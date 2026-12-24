@@ -16,6 +16,8 @@ the levels, the grade and the new texts.  It changes no value of a layout; the
 three restores weren't repeated for it.  Stage 1, the same day, held the readers
 against eleven more real backups and their dumps.  Of the values it changed only
 `/etc/default/grub.d` can reach these three layouts, and they stayed the same.
+Stage 2 restored eleven backups of whole systems, and the user approved the output
+on 2026-12-24 (mondo-testing.md, "Stage 2: what came out").
 
 How sure each fact is:
 
@@ -1214,7 +1216,9 @@ layout.  `mondo/tests/matrix.tsv` has a row for each guest of each Linux system
 that bko-holt restores: whether Mondo can make a backup there, the guest's
 disks, what `layout` answers, and the grade.  The program has the file built in,
 and the tests hold it to holt's `SUPPORTED` and to the fixtures: a row can be
-`proven` only with the records of the backup that was restored.
+`proven` only with the records of the backup that was restored.  Since 2026-12-24
+there are 14 such rows, of 11 of the 19 systems that `layout` takes and of MX Linux 25
+(mondo-testing.md, "In one screen").
 
 | `name` | When | Line |
 |---|---|---|
@@ -1222,7 +1226,7 @@ and the tests hold it to holt's `SUPPORTED` and to the fixtures: a row can be
 | `proven_other_disks` | it has one, but not with such disks | Restores of this system have been tested, but not with disks like these (UEFI, FAT). |
 | `proven_other_records` | it has one with such disks, but this backup has no usable list of partitions in Mondo's log.  With other disks too, the line above goes on: `..., and not from a backup without a usable log of Mondo's.` | Restores of this system have been tested, but not from a backup without a usable log of Mondo's. |
 | `unsure` | [`os_release_copy`] and [`os_answered`]: whatever the copy or the user says | It isn't sure which system this is, so nothing can be said of tests with it. |
-| the same | the version is one that was tested, but the codename isn't that version's (`CODENAMES` in `grade.rs`) | Its os-release has the version 24.04 with the codename resolute, which don't belong together, so nothing can be said of tests with it. |
+| the same | the version is one that was tested, but the codename isn't that version's (`CODENAMES` in `grade.rs`), on MX Linux too | Its os-release has the version 24.04 with the codename resolute, which don't belong together, so nothing can be said of tests with it. |
 | `records` | only its records were tested.  No row has that yet | No Mondo backup of this system has been restored in a test yet; only its records were tested. |
 | `modelled` | everything else that is taken | No Mondo backup of this system has been tested.  Keep the old disk until the restored system has started. |
 
@@ -1246,8 +1250,9 @@ sectors, more than one disk, each kind of file system, swap, LVM, stripes.  A
 machine is proven if **one** proven row has all of its words, and LVM is on both
 or on neither.  Less than was proven is fine otherwise, since each file system
 of the proven one was made, filled and read.  Two rows aren't added up: BIOS
-with XFS and UEFI with ext4 don't prove UEFI with XFS.  In brackets is what the
-nearest proven row lacks, or `no LVM`.  A kind of file system without a word is
+with XFS and UEFI with ext4 don't prove UEFI with XFS.  A row counts for every machine
+with its words: `rocky10` was never backed up, but `rocky10-old` has the same words.  In
+brackets is what the nearest proven row lacks, or `no LVM`.  A kind of file system without a word is
 never proven.
 
 Not in the words, so not on the page: how big a disk is, how many partitions
@@ -2122,9 +2127,9 @@ kept names, the small files.  Under 200 KB together, made by `cut.py` beside the
 sets with bsdtar and shares nothing with the reader.  It reads members packed with
 gzip, bzip2, xz, lzma and lzop, the last by the program, and says so where that isn't
 installed; `cut.py --self-test` packs one of each and reads it back, and a test runs
-that.  Seven backups of whole systems of stage 2, `debian13-4kn`, `debian13-old`,
-`devuan6`, `elementary8`, `kali-old-kernel`, `mx25` and `ubuntu26-uefi`, each with a dump,
-are beside them.  Eleven more, each with a bko-holt dump of the same boot, are of stage 1 of mondo-testing.md: backups of
+that.  Twelve backups of whole systems of stage 2, each with a dump, are beside them: the
+eleven whose restores were approved, and `kali-old-kernel`, by which no row goes.  Eleven
+more, each with a bko-holt dump of the same boot, are of stage 1 of mondo-testing.md: backups of
 `/etc` alone, with the names read in the guest.  Three of those are held against
 their dumps (`tests/model.rs`), eight must be refused with their true reason.  Each directory is a
 `Backup` without media (`gather::fixture::load`).  An ignored test compares
@@ -2149,7 +2154,7 @@ argument, and the point is gone, but for `lvm_layout`, which is about the places
 too.  The page of each has no line of over 80 characters.
 
 **Room** (`layout/room.rs`): the real `elementary8` gets the warning, with its numbers,
-and the seven others that fitted don't; the words for `--fit` on a dozen layouts, each made
+and the 13 others that fitted don't; the words for `--fit` on a dozen layouts, each made
 from one that has them by one change; the size that a new disk has to have; the three
 answers of `check --layout`, by the bytes and by the inodes; how many inodes each kind of
 file system has; one that is mounted twice.  What `unpack` does about it: mondo-unpack.md, "Tests".
@@ -2157,8 +2162,10 @@ file system has; one that is mounted twice.  What `unpack` does about it: mondo-
 **The matrix** (`layout/grade.rs`): its form; every Linux row of holt's
 `SUPPORTED` is in it and nothing else, by reading `holt/src/osrel.rs`; a row
 has a grade exactly where `SYSTEMS` has the system; each `proven` row has a
-fixture of that system, and its words are those of the fixture's layout; and the
-grade of machines that differ from it in one thing.  What the rows say about
+fixture of that guest and system, and its words are those of the fixture's layout; each
+backup of a whole system among the fixtures (those with `room`) has such a row; which
+systems are proven, by name; and the grade of machines that differ from them in one
+thing.  What the rows say about
 systems without records of Mondo's is tested on modelled ones: mondo-testing.md,
 "Tier 1".
 
@@ -2388,7 +2395,7 @@ For the user:
    layout, and a `--map` for every disk by its link in `/dev/disk/by-id`, also
    with one disk only.
 6. **The three restores** ("Restored for real"): their output was approved by
-   the user on 2026-12-22.
+   the user on 2026-12-22.  That of the eleven of stage 2 was on 2026-12-24.
 
 For later: LUKS, btrfs, md and thin volumes; a file system on a whole disk;
 systemd-boot; 3.3's log and records, of which there is no backup yet; Mondo's
@@ -2399,5 +2406,6 @@ the tests are written by hand, not by those versions), the names
 libfdisk 2.26 to 2.37 prints, `mdstat` with an array other than RAID 10, a raidtab,
 a CSV with a mark, `i-want-my-lvm` with its `lvcreate` lines, and the restore with
 `mke2fs.conf`s that have `orphan_file` rest on source or on knowledge of the tools,
-not on a backup.  A layout with more disks than one, UEFI with FAT and LVM
-together, or a disk of another size hasn't been restored for real.  Real hardware hasn't been tried.
+not on a backup.  A layout with more disks than one hasn't been restored for real, nor
+one onto a smaller disk.  UEFI with FAT and LVM together, and a larger disk, were
+restored once: `elementary8`, on a disk 4 GiB larger.  Real hardware hasn't been tried.

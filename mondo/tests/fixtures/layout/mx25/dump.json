@@ -5,7 +5,7 @@
     "name": "bko-holt",
     "version": "0.2.6"
   },
-  "generated": "2026-12-24T00:32:56Z",
+  "generated": "2026-12-24T06:43:34Z",
   "privileged": true,
   "host": {
     "hostname": "mx25",
@@ -68,7 +68,7 @@
         "read_only": false,
         "discard": true,
         "links": [
-          "/dev/disk/by-diskseq/1",
+          "/dev/disk/by-diskseq/10",
           "/dev/disk/by-path/pci-0000:00:04.0",
           "/dev/disk/by-path/virtio-pci-0000:00:04.0"
         ],
@@ -98,7 +98,7 @@
             "uuid": "e020991a-01",
             "matches_kernel": true,
             "links": [
-              "/dev/disk/by-diskseq/1-part1",
+              "/dev/disk/by-diskseq/10-part1",
               "/dev/disk/by-partuuid/e020991a-01",
               "/dev/disk/by-path/pci-0000:00:04.0-part/by-partnum/1",
               "/dev/disk/by-path/pci-0000:00:04.0-part/by-partuuid/e020991a-01",
@@ -180,7 +180,7 @@
             "uuid": "e020991a-02",
             "matches_kernel": true,
             "links": [
-              "/dev/disk/by-diskseq/1-part2",
+              "/dev/disk/by-diskseq/10-part2",
               "/dev/disk/by-partuuid/e020991a-02",
               "/dev/disk/by-path/pci-0000:00:04.0-part/by-partnum/2",
               "/dev/disk/by-path/pci-0000:00:04.0-part/by-partuuid/e020991a-02",
@@ -220,7 +220,7 @@
             "uuid": "e020991a-03",
             "matches_kernel": true,
             "links": [
-              "/dev/disk/by-diskseq/1-part3",
+              "/dev/disk/by-diskseq/10-part3",
               "/dev/disk/by-partuuid/e020991a-03",
               "/dev/disk/by-path/pci-0000:00:04.0-part/by-partnum/3",
               "/dev/disk/by-path/pci-0000:00:04.0-part/by-partuuid/e020991a-03",
@@ -239,10 +239,10 @@
               "block_size": 4096,
               "blocks": 3407616,
               "size_bytes": 13957595136,
-              "free_blocks": 1237974,
+              "free_blocks": 1237970,
               "reserved_blocks": 170380,
               "inodes": 851968,
-              "free_inodes": 521427,
+              "free_inodes": 521425,
               "inode_size": 256,
               "inodes_per_group": 8192,
               "blocks_per_group": 32768,
@@ -297,11 +297,11 @@
         "read_only": false,
         "discard": true,
         "links": [
-          "/dev/disk/by-diskseq/10",
+          "/dev/disk/by-diskseq/11",
           "/dev/disk/by-label/mondo-work",
           "/dev/disk/by-path/pci-0000:00:05.0",
           "/dev/disk/by-path/virtio-pci-0000:00:05.0",
-          "/dev/disk/by-uuid/7c4ecf43-5036-4bcb-b24f-1ebb26305581"
+          "/dev/disk/by-uuid/695f6164-e40f-44a0-9fc5-26f8d8ebe5f7"
         ],
         "holders": [],
         "slaves": [],
@@ -314,7 +314,7 @@
         "content": {
           "type": "ext4",
           "usage": "filesystem",
-          "uuid": "7c4ecf43-5036-4bcb-b24f-1ebb26305581",
+          "uuid": "695f6164-e40f-44a0-9fc5-26f8d8ebe5f7",
           "label": "mondo-work",
           "version": "1.0",
           "block_size": 4096,
@@ -355,8 +355,8 @@
           "creator_os": "Linux",
           "reserved_gdt_blocks": 1024,
           "default_hash": "half_md4",
-          "hash_seed": "84e701d8-87f4-4579-abf0-476f4fa84ca0",
-          "mkfs_time": 1798072238,
+          "hash_seed": "8f016495-932c-494d-94e5-16cde90b293e",
+          "mkfs_time": 1798094301,
           "last_mounted_on": "/mnt/work",
           "flex_bg_size": 16,
           "descriptor_size": 64,
@@ -437,8 +437,8 @@
         "options": "rw,relatime",
         "super_options": "rw",
         "size_bytes": 13704519680,
-        "used_bytes": 8633782272,
-        "available_bytes": 4372860928
+        "used_bytes": 8633798656,
+        "available_bytes": 4372844544
       },
       {
         "target": "/boot",
@@ -744,7 +744,7 @@
     "posix_rule": "EST5EDT,M3.2.0,M11.1.0",
     "utc_offset_seconds": -18000,
     "abbreviation": "EST",
-    "measured_at": "2026-12-24T00:32:56Z",
+    "measured_at": "2026-12-24T06:43:34Z",
     "rtc": "utc",
     "rtc_from": "/etc/adjtime"
   },

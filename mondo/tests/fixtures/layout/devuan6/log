@@ -1,6 +1,6 @@
 DBG1: [Main] libmondo-devices.c->mr_make_devlist_from_pathlist#2114: exclude_paths is now '|/mnt/work'
 DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1549: include_paths = '/'
-DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1570: Excluding paths = '/var/cache/mondo||/mnt/work/tmp/mondo.tmp.C9MU8w|/mnt/work/scratch/mondo.scratch.kiVnVl|.|..|/mnt/cdrom|/mnt/floppy|/media|/tmp|/selinux|/proc|/sys|/run|/dev/shm|/var/cache/mindi||/mnt/work|'
+DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1570: Excluding paths = '/var/cache/mondo||/mnt/work/tmp/mondo.tmp.ufzZll|/mnt/work/scratch/mondo.scratch.sr3xOH|.|..|/mnt/cdrom|/mnt/floppy|/media|/tmp|/selinux|/proc|/sys|/run|/dev/shm|/var/cache/mindi||/mnt/work|'
 INFO: Found isolinux.bin at /usr/share/syslinux/isolinux.bin
 INFO: LVM set to v2
 ----------
@@ -8,7 +8,7 @@ mount result:
 -------------
 sysfs on /sys type sysfs (rw,nosuid,nodev,noexec,relatime)
 proc on /proc type proc (rw,nosuid,nodev,noexec,relatime)
-udev on /dev type devtmpfs (rw,nosuid,relatime,size=1988276k,nr_inodes=497069,mode=755,inode64)
+udev on /dev type devtmpfs (rw,nosuid,relatime,size=1988280k,nr_inodes=497070,mode=755,inode64)
 devpts on /dev/pts type devpts (rw,nosuid,noexec,relatime,gid=5,mode=600,ptmxmode=000)
 tmpfs on /run type tmpfs (rw,nosuid,nodev,noexec,relatime,size=401540k,mode=755,inode64)
 /dev/vda3 on / type ext3 (rw,relatime,errors=remount-ro)
@@ -73,9 +73,9 @@ df result:
 Filesystem     Type       1K-blocks    Used Available Use% Mounted on
 sysfs          sysfs              0       0         0    - /sys
 proc           proc               0       0         0    - /proc
-udev           devtmpfs     1988276       0   1988276   0% /dev
+udev           devtmpfs     1988280       0   1988280   0% /dev
 devpts         devpts             0       0         0    - /dev/pts
-tmpfs          tmpfs         401540     392    401148   1% /run
+tmpfs          tmpfs         401540     396    401144   1% /run
 /dev/vda3      ext3        13460416 1634164  11137460  13% /
 tmpfs          tmpfs           5120       0      5120   0% /run/lock
 securityfs     securityfs         0       0         0    - /sys/kernel/security
@@ -83,17 +83,17 @@ pstore         pstore             0       0         0    - /sys/fs/pstore
 tmpfs          tmpfs        1203040       0   1203040   0% /dev/shm
 /dev/vda1      ext4          964900  101404    797144  12% /boot
 none           cgroup2            0       0         0    - /sys/fs/cgroup
-/dev/vdb       ext4        32716560   40280  32659896   1% /mnt/work
+/dev/vdb       ext4        32716560   40284  32659892   1% /mnt/work
 tmpfs          tmpfs         401536       0    401536   0% /run/user/0
 -------------
 df -i result:
 ----------
 Filesystem      Inodes IUsed   IFree IUse% Mounted on
-udev            497069   359  496710    1% /dev
-tmpfs           501922   400  501522    1% /run
+udev            497070   359  496711    1% /dev
+tmpfs           501923   401  501522    1% /run
 /dev/vda3       861568 43192  818376    6% /
-tmpfs           501922     1  501921    1% /run/lock
-tmpfs           501922     2  501920    1% /dev/shm
+tmpfs           501923     1  501922    1% /run/lock
+tmpfs           501923     2  501921    1% /dev/shm
 /dev/vda1        62464   361   62103    1% /boot
 /dev/vdb       2097152   657 2096495    1% /mnt/work
 tmpfs           100384     1  100383    1% /run/user/0
@@ -219,5 +219,5 @@ Units: sectors of 1 * 512 = 512 bytes
 Sector size (logical/physical): 512 bytes / 4096 bytes
 I/O size (minimum/optimal): 4096 bytes / 4096 bytes
 ----------------
-mv: cannot stat '/tmp/mindi.LHa6t2pzEt/*': No such file or directory
-mv: cannot stat '/tmp/mindi.LHa6t2pzEt/.??*': No such file or directory
+mv: cannot stat '/tmp/mindi.CB2l1V7nA5/*': No such file or directory
+mv: cannot stat '/tmp/mindi.CB2l1V7nA5/.??*': No such file or directory

@@ -1049,7 +1049,7 @@ fn partial() -> Vec<(&'static str, Backup, Vec<u8>, &'static [&'static str])> {
             "some directories alone",
             some,
             some_log,
-            &["ext_features", "part_saved", "system_unproven"],
+            &["ext_features", "part_saved"],
         ),
         (
             "a list of files",
@@ -1327,50 +1327,31 @@ fn refused() -> Vec<(&'static str, Backup, &'static str)> {
 /// The real backups with a dump that a layout is made of, among the fixtures:
 /// the name, what the tests call it, as there are modelled guests too, and the
 /// open points it has.
-const MADE: [(&str, &str, &[&str]); 10] = [
+const MADE: [(&str, &str, &[&str]); 15] = [
     ("debian12", "the real debian12", &["ext_features"]),
     (
         "debian13-4kn",
         "the real debian13-4kn",
-        &[
-            "ext_features",
-            "fat_bits",
-            "efi_entry",
-            "not_known",
-            "system_unproven",
-        ],
+        &["ext_features", "fat_bits", "efi_entry", "not_known"],
     ),
-    (
-        "debian13-old",
-        "the real debian13-old",
-        &["ext_features", "system_unproven"],
-    ),
-    (
-        "devuan6",
-        "the real devuan6",
-        &["ext_features", "system_unproven"],
-    ),
+    ("debian13-old", "the real debian13-old", &["ext_features"]),
+    ("devuan6", "the real devuan6", &["ext_features"]),
     (
         "elementary8",
         "the real elementary8",
-        &[
-            "ext_features",
-            "efi_entry",
-            "system_unproven",
-            "may_not_fit",
-        ],
+        &["ext_features", "efi_entry", "may_not_fit"],
     ),
+    ("kali", "the real kali", &["ext_features", "efi_entry"]),
     (
         "kali-old-kernel",
         "the real kali-old-kernel",
-        &["ext_features", "efi_entry", "system_unproven"],
+        &["ext_features", "efi_entry"],
     ),
-    (
-        "mx25",
-        "the real mx25",
-        &["ext_features", "system_unproven"],
-    ),
+    ("mint22-ext4", "the real mint22-ext4", &["ext_features"]),
+    ("mx25", "the real mx25", &["ext_features"]),
+    ("neon24", "the real neon24", &["ext_features", "efi_entry"]),
     ("rocky10-lvm", "the real rocky10-lvm", &["xfs_features"]),
+    ("rocky10-old", "the real rocky10-old", &["xfs_features"]),
     (
         "ubuntu24-uefi",
         "the real ubuntu24-uefi",
@@ -1379,8 +1360,9 @@ const MADE: [(&str, &str, &[&str]); 10] = [
     (
         "ubuntu26-uefi",
         "the real ubuntu26-uefi",
-        &["ext_features", "efi_entry", "system_unproven"],
+        &["ext_features", "efi_entry"],
     ),
+    ("zorin18-ext4", "the real zorin18-ext4", &["ext_features"]),
 ];
 
 /// Those that no layout can be made of.
@@ -1536,22 +1518,55 @@ fn damage_of_the_running_kernels_name_is_told_of() {
     assert!(t.wrong.is_empty(), "{:#?}", t.wrong);
 }
 
-/// One wrong bit makes the version of Ubuntu 26.04 that of the release that was
+/// One wrong bit makes the version of Ubuntu 26.04 that of another release that was
 /// tested.
 #[test]
 fn damage_that_makes_another_release_of_it_is_told_of() {
     let (_, m) = model::taken().find(|t| t.0 == "ubuntu26-uefi").unwrap();
     let good = made_of(&m.backup).unwrap();
-    assert!(all_open(&good).contains(&"system_unproven"));
+    assert!(!all_open(&good).contains(&"system_unproven"));
     let mut b = m.backup.clone();
     let from = "VERSION_ID=\"26.04\"";
     let to = "VERSION_ID=\"24.04\"";
     swap_text(&mut b.files, "usr/lib/os-release", from, to);
     let v = made_of(&b).unwrap();
     assert_eq!(at(&v, "/os/version_id").as_str(), Some("24.04"));
+    assert!(all_open(&v).contains(&"system_unproven"));
     let mut t = Tally::default();
     t.run(&b, &good, &["damaged file usr/lib/os-release"], String::new);
     assert!(t.wrong.is_empty(), "{:#?}", t.wrong);
+}
+
+/// A line of os-release that is there, but says nothing any more.
+#[test]
+fn an_empty_line_of_os_release_is_told_of() {
+    const FILE: &str = "usr/lib/os-release";
+    let mut all = Tally::default();
+    for (guest, name, _) in MADE {
+        let b = fixture::load(guest);
+        let good = made_of(&b).unwrap();
+        let Some(Small::Bytes(text)) = b.files.get(FILE) else {
+            panic!("{name}: no {FILE}");
+        };
+        let text = String::from_utf8(text.clone()).unwrap();
+        let mut t = Tally::default();
+        for line in text.lines() {
+            let Some((key, _)) = line.split_once('=') else {
+                continue;
+            };
+            for empty in [format!("{key}="), format!("{key}=\"\"")] {
+                let mut c = b.clone();
+                let lines = text.lines().map(|l| if l == line { &empty } else { l });
+                let lines = lines.collect::<Vec<_>>().join("\n");
+                c.files.insert(FILE.into(), Small::Bytes(lines.into()));
+                let source = format!("damaged file {FILE}");
+                t.run(&c, &good, &[&source], || format!(" ({empty})"));
+            }
+        }
+        assert!(t.runs > 10, "{name}: {} runs", t.runs);
+        all.add(name, t);
+    }
+    all.end("all");
 }
 
 #[test]
@@ -1585,8 +1600,7 @@ fn nothing_of_the_real_guests_goes_in_silence() {
     }
     // None is forgotten here.
     let made = MADE.map(|m| m.0).into_iter();
-    let made = made.chain(REFUSED.map(|r| r.0));
-    let all: BTreeSet<&str> = made.chain(model::NOT_KEPT).collect();
+    let all: BTreeSet<&str> = made.chain(REFUSED.map(|r| r.0)).collect();
     assert_eq!(all, model::calibrated_guests().collect());
 }
 

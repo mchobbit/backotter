@@ -92,15 +92,17 @@ fn files(work: &Work<'_>, section: &Value, out: &mut Unknown) {
         Some(_) => "no os-release says it".into(),
         None => lacks("/etc/os-release", &facts.os_release),
     };
+    // A line without a value says as little as none.
+    let says = |k: &str| os.and_then(|o| o.get(k)).is_some_and(|v| !v.is_empty());
     let key = "VERSION_CODENAME";
-    if work.family == Family::Debian && os.is_none_or(|o| !o.contains_key(key)) {
+    if work.family == Family::Debian && !says(key) {
         let why = os_lacks();
         let text = format!("the name of the system's version, {key} ({why})");
         out.add(["/os/version_codename".into()], text);
     }
     // Kali is taken without it; the others are told by it.
     let key = "VERSION_ID";
-    if os.is_some_and(|o| !o.contains_key(key)) {
+    if os.is_some() && !says(key) {
         let why = os_lacks();
         let text = format!("the system's version, {key} ({why})");
         out.add(["/os/version_id".into()], text);
@@ -436,12 +438,17 @@ mod tests {
         let what = "the name of the system's version, VERSION_CODENAME (/etc/os-release \
                     doesn't say)";
         is(&f, what, &["/os/version_codename"]);
+        // The line is there, and empty.
+        here(&mut f.os_release).insert("VERSION_CODENAME".into(), String::new());
+        is(&f, what, &["/os/version_codename"]);
         // All others are refused without it.
         let mut f = deb();
         here(&mut f.os_release).insert("ID".into(), "kali".into());
         assert_eq!(said(&f).0, [""; 0]);
         here(&mut f.os_release).remove("VERSION_ID");
         let what = "the system's version, VERSION_ID (/etc/os-release doesn't say)";
+        is(&f, what, &["/os/version_id"]);
+        here(&mut f.os_release).insert("VERSION_ID".into(), String::new());
         is(&f, what, &["/os/version_id"]);
         // Without the file nothing was set; with it, something was.
         let mut f = deb();

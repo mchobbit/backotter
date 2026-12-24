@@ -59,9 +59,8 @@ fn rows() -> impl Iterator<Item = Row> {
     all_rows().filter(|r| dump_text(r.guest).is_some())
 }
 
-/// The dump of GUEST.  For `mint22-ext4` and `zorin18-ext4`, which the matrix
-/// has and nobody has installed yet, that of `mint22` and `zorin18` with their
-/// root on ext4.
+/// The dump of GUEST.  For `mint22-ext4` and `zorin18-ext4`, which bko-holt's
+/// dumps lack, that of `mint22` and `zorin18` with their root on ext4.
 fn dump_text(guest: &str) -> Option<String> {
     let corpus = here("../holt/tests/corpus");
     let read = |g: &str| std::fs::read_to_string(corpus.join(g).join("src.json")).ok();
@@ -310,16 +309,6 @@ pub(super) fn calibrated_guests() -> impl Iterator<Item = &'static str> {
     lines.filter_map(|l| l.split('\t').next())
 }
 
-/// Those of them whose records aren't here: they had nothing that another's
-/// don't.
-pub(super) const NOT_KEPT: [&str; 5] = [
-    "kali",
-    "mint22-ext4",
-    "neon24",
-    "rocky10-old",
-    "zorin18-ext4",
-];
-
 /// The kinds of disks (`WORDS` in src/layout/grade.rs) for which a real backup's
 /// records had the text that make.py writes: `model/calibrated.tsv`, which
 /// calibrate.py writes.
@@ -487,9 +476,16 @@ fn not_as_expected(runs: &[Run]) -> Vec<String> {
     let mut wrong = Vec::new();
     for r in all_rows() {
         for x in runs.iter().filter(|x| x.guest == r.guest) {
-            if x.result.0 != r.expect {
+            // Where logical partitions are, only the log tells.
+            let logical = r.disks.split(' ').any(|w| w == "logical");
+            let expect = if x.how == NO_LOG && logical && r.expect == "made" {
+                "needs_log"
+            } else {
+                r.expect
+            };
+            if x.result.0 != expect {
                 let (code, text) = &x.result;
-                let (guest, how, expect) = (r.guest, x.how, r.expect);
+                let (guest, how) = (r.guest, x.how);
                 wrong.push(format!("{guest} {how}: {code}, not {expect}: {text}"));
             }
         }
@@ -807,7 +803,7 @@ fn what_goes_by_a_wrong_block_size_is_told_with_it() {
     // As it is once in 64 times with blocks of 1024.
     let rows = here_mut(&mut f.df);
     let boot = rows.iter_mut().find(|r| r.target == "/boot").unwrap();
-    (boot.total, boot.available) = (988_716, 823_052);
+    (boot.total, boot.used, boot.available) = (988_716, 110_368, 823_052);
     let v = make::make(&f, &Answers::default()).unwrap();
     let content = "/storage/disks/0/partitions/0/content";
     let of = |v: &Value, key: &str| {
@@ -982,7 +978,7 @@ fn a_fixture_is_cut_from_any_kind_of_set() {
 
 /// Every real backup among the fixtures that came with a dump has the text that
 /// make.py writes, but for what calibrate.py allows with a reason, and is in its
-/// list.  That has two more.
+/// list.  That has no others.
 #[test]
 fn the_real_records_are_as_the_model_writes_them() {
     let all = std::fs::read_dir(here("tests/fixtures/layout")).unwrap();
@@ -1008,7 +1004,7 @@ fn the_real_records_are_as_the_model_writes_them() {
     let names: BTreeSet<&str> = names.collect();
     assert!(names.len() >= 11);
     let listed: BTreeSet<&str> = calibrated_guests().collect();
-    assert_eq!(names, &listed - &NOT_KEPT.into());
+    assert_eq!(names, listed);
 }
 
 /// A dump has the size of the small grub.cfg on the ESP, but not its text.  What

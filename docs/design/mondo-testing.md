@@ -19,10 +19,10 @@ started alone.  The last fixes of the reviews came after that; they changed
 nothing in these three layouts.  Stage 1 is done too: records modelled for every
 guest with a dump, and held against eleven small real backups made for it ("The
 calibration: what came out", "Tier 1: what came out").  Nothing new was restored in
-it.  Stage 2 has run: all eleven cells pass ("Stage 2: what came out").  The user hasn't
-approved yet what these restores write, so `matrix.tsv` still has three of the 19 as proven;
-with the approval it is eleven.  Stages 3 to 7 are a plan.  "Today" below means before stage 0, unless a line says
-otherwise.
+it.  Stage 2 is done: all eleven cells pass ("Stage 2: what came out"), and the user
+approved what these restores write on 2026-12-24.  So eleven of the 19 are proven, and
+MX Linux 25 with a row of its own.  Stages 3 to 7 are a plan.  "Today" below means
+before stage 0, unless a line says otherwise.
 
 ## In one screen
 
@@ -42,11 +42,17 @@ system has:
 | records only | `layout` was tested on records real Mondo wrote there; nothing was restored |
 | modelled | only on records we wrote ourselves from a dump of the system |
 
-Today 3 of the 19 are proven: Debian 12, Ubuntu 24.04 and Rocky 10, each with
-one plain layout.  The other 16 are accepted by name, with no test behind them:
-6 have a guest (a test VM of ours) whose disks `layout` should take, 8 only
-have guests whose disks it refuses (btrfs, encryption, F2FS, NILFS2), and 2
-have no guest.
+Since 2026-12-24 11 of the 19 are proven, with plain disks:
+
+- since stage 0 Debian 12, Ubuntu 24.04 and Rocky 10;
+- since stage 2 Debian 13, Ubuntu 26.04, Linux Mint 22, Zorin OS 18, KDE neon 24,
+  elementary OS 8, Devuan 6 and Kali.
+
+Debian 13 and Rocky 10 have two layouts each, the others one.  MX Linux 25 is proven too.
+It isn't one of the 19: it goes by Debian's name, and has its own row.
+
+The other 8 are accepted by name, with no test behind them: 6 only have guests (test
+VMs of ours) whose disks `layout` refuses (btrfs, encryption), and 2 have no guest.
 
 **Stages.**  A *cell* is one guest backed up by real Mondo, restored onto empty
 disks, booted and compared.  Times are guest time for one pass without
@@ -56,7 +62,7 @@ failures ("Estimates").
 |---|---|---|---|---|
 | 0 | the gate before erasing; the warnings; the "never silent" rule, made strict | 0 | minutes, no guest | 3 |
 | 1 | records modelled from the guests' dumps; 13 small real backups to check the model (done) | 0 | 1 h | 3 |
-| 2 | the 19: those with plain disks; two old file systems | 11 | 6 h | 11 |
+| 2 | the 19: those with plain disks; two old file systems (done) | 11 | 6 h | 11 |
 | 3 | btrfs, F2FS, NILFS2 | 6 | 3 h | 12 |
 | 4 | encrypted disks; the rest of the 19 | 14 | 9 h | 19 |
 | 5 | software RAID, several disks, thin volumes | 5 | 3 h | 19 |
@@ -197,7 +203,7 @@ can't be read or isn't there, where the copy in `/usr/lib` was used
 kind of table, logical partitions, 4096-byte sectors, more than one disk, kinds
 of file systems, LVM, stripes.  One proven row must have all that the machine
 has, and LVM must be on both or on neither (mondo-layout.md, "How well it is
-tested").  So a UEFI Debian 12 isn't proven by the BIOS one, and Debian 13 not
+tested").  So a UEFI Debian 12 isn't proven by the BIOS one, and Debian 14 not
 at all.
 
 ### The levels of today's codes
@@ -244,7 +250,9 @@ begin: a damaged number passed unseen ("Never silent").
 sets come back as separate files, and 9.7 GiB of files became 12.5 GiB on a root file
 system of 11.4 GiB.  `unpack` stopped after 76 s, with the disk already erased.  Now the
 page warns before that, but only where the number of sets makes it likely; of the
-fixtures and the whole backups there are so far, that is `elementary8` alone.
+fixtures and the whole backups there are so far, that is `elementary8` alone.  (That was
+the first backup of it.  The one that was restored in the end had 9.8 GiB, and they became
+12.5 on a larger disk.)
 mondo-layout.md, "Room".
 
 Two came out of a review on 2026-12-24.  `part_saved` (`loss` or `start`): a backup of some
@@ -419,10 +427,9 @@ volumes.  Now each is known by its own files, whatever is on its disks:
 | TrueNAS | `/data/freenas-v1.db` or `/usr/local/bin/truenas-grub.py`, as bko-holt knows it (`holt/src/truenas.rs`) | the same |
 | MX Linux | `/etc/mx-version` | restored as the Debian it is, with a line on the page and rows of its own in the matrix: a proven Debian 13 says nothing of MX, nor MX of Debian |
 
-**That MX has `/etc/mx-version` is knowledge, not seen**: a dump has no list of
-files, so `make.py` puts it there, and no test here can tell whether the guest has
-it.  Look in the `mx25` cell of stage 2.  Without it MX passes as Debian 13, as
-before.  antiX has Debian's `ID` too and still passes as Debian (knowledge; none
+**That MX has `/etc/mx-version` was knowledge until stage 2**: a dump has no list of
+files, so `make.py` puts it there.  The real backup of `mx25` has it.  Without it MX
+passes as Debian 13, as before.  antiX has Debian's `ID` too and still passes as Debian (knowledge; none
 was ever seen here).
 
 Since stage 2 Backup Server and Mail Gateway are refused.  Before that, Backup
@@ -563,10 +570,12 @@ All 61 are below.
 Someone who really used Mondo on a "workaround" machine must have found the
 same trick, so such backups will be rare.
 
-Mondo has run on eight of them: Debian 12 and 13, Ubuntu 24.04 and 26.04, Mint 22,
-Rocky 10, Fedora 44 and EndeavourOS ("Stage 1").  **Today** is what `layout` does
-with that guest since stage 1, on modelled records where there is a dump; "real" where
-Mondo's own records of that guest gave the same.  **Target** "records" means tier 2 without a
+Mondo has run on fourteen of them: Debian 12 and 13, Ubuntu 24.04 and 26.04, Mint 22,
+Rocky 10, Fedora 44 and EndeavourOS ("Stage 1"), and MX Linux 25, Zorin 18, neon 24,
+elementary 8, Devuan 6 and Kali ("Stage 2").  **Today** is what `layout` does
+with that guest since stage 2, on modelled records where there is a dump; "real" where
+Mondo's own records of that guest gave the same; "**proven**" where such a backup was
+restored and the user approved it.  **Target** "records" means tier 2 without a
 restore.  Guests' layouts are from their dumps in `holt/tests/corpus`; "no
 dump" means from the build script or design document, and that tier 1 can't
 model it until a dump was taken.  "held": Test2 doesn't restore this guest yet
@@ -578,8 +587,9 @@ model it until a dump was taken.  "held": Test2 doesn't restore this guest yet
 |---|---|---|---|---|---|
 | Debian 12 | `debian12`: BIOS, MBR, ext4 | native, real | **proven** | keep | 0 |
 | | `truenas25`: ZFS, an appliance, ESP not mounted | no | `os_unsupported` | refused as TrueNAS: done | 1 |
-| Debian 13 | `mx25`: BIOS, MBR, ext2 `/`, ext4 `/boot` | native | passes, as MX Linux | proven | 2 |
-| | `debian13-4kn`: UEFI, 4096-byte sectors, ext4 | native | passes | proven | 2 |
+| Debian 13 | `mx25`: BIOS, MBR, ext2 `/`, ext4 `/boot` | native, real | **proven**, as MX Linux | keep | 2 |
+| | `debian13-4kn`: UEFI, 4096-byte sectors, ext4 | native, real | **proven** | keep | 2 |
+| | `debian13-old`: BIOS, MBR with logical partitions, ext4 as an older system made it; from `testvm/mondo/made.sh`, no guest of its own | native, real | **proven** | keep | 2 |
 | | `debian13`: BIOS, MBR, btrfs, one sv | native, real | `btrfs` | proven | 3 |
 | | `debian13-stack`: UEFI, 2 disks, RAID 1, on it LUKS2, LVM, ext4 `/`, XFS `/srv`; 2 ESPs | native | `luks` | proven | 5 |
 | | `debian13-hostile`: UEFI, LUKS opened by a key file in `/`, ext4, XFS | workaround: `PARTLABEL="..."` in fstab, at which Mindi stops; real without it | `luks` | proven | 4 |
@@ -589,25 +599,26 @@ model it until a dump was taken.  "held": Test2 doesn't restore this guest yet
 | Ubuntu 24 | `ubuntu24-uefi`: UEFI, ext4 | native, real | **proven** | keep | 0 |
 | | `ubuntu24-luks`: UEFI, LUKS, LVM, ext4 | native, real | `luks` | proven | 4 |
 | | `ubuntu24`: BIOS, ZFS | not settled | `zfs` | refused | 1 |
-| Ubuntu 26 | `ubuntu26-uefi`: UEFI, ext4 | native | passes | proven | 2 |
+| Ubuntu 26 | `ubuntu26-uefi`: UEFI, ext4 | native, real | **proven** | keep | 2 |
 | | `ubuntu26-luks`: LUKS, LVM, ext4 | native | `luks` | proven | 4 |
 | | `lubuntu2604`: LUKS2 ext4, dracut; no dump, held | native | `luks` | proven | 4 |
 | | `kubuntu2604` (chopin only): LUKS2, btrfs, 3 sv; no dump, held | native | `luks` | proven | 4 |
 | | `linuxlite82` (chopin only): LUKS1 ext4, LUKS1 swap; no dump | native | `luks` | proven | 4 |
 | | `ubuntu26-raid`: UEFI, 4 disks, RAID 10, LVM, ext4 | native, real | `md` | proven | 5 |
 | | `ubuntu26-zfs`, `ubuntu26-zfsmirror` | not settled | `zfs` | refused | 1 |
-| Linux Mint 22 | a variant with ext4, to build | native | passes | proven | 2 |
+| Linux Mint 22 | `mint22-ext4`: BIOS, MBR, ext4; from `made.sh` | native, real | **proven** | keep | 2 |
 | | `mint22`: BIOS, MBR, F2FS | native, real | `fs_unsupported` | proven | 3 |
-| Zorin OS 18 | a variant with ext4, to build | native | passes | proven | 2 |
+| Zorin OS 18 | `zorin18-ext4`: BIOS, MBR, ext4; from `made.sh` | native, real | **proven** | keep | 2 |
 | | `zorin18`: BIOS, MBR, NILFS2 | native | `fs_unsupported` | proven | 3 |
-| KDE neon 24 | `neon24`: UEFI, ext4, swap file | native | passes | proven | 2 |
-| elementary OS 8 | `elementary8`: UEFI, LVM, ext4 | native | passes | proven | 2 |
+| KDE neon 24 | `neon24`: UEFI, ext4, swap file | native, real | **proven** | keep | 2 |
+| elementary OS 8 | `elementary8`: UEFI, LVM, ext4 | native, real | **proven**, on a disk 4 GiB larger | keep | 2 |
 | | `elementary8-luks`: LUKS, LVM | native | `luks` | proven | 4 |
 | TUXEDO OS 24 | `tuxedo` (cinqcent only): UEFI, ext3 `/boot`, LUKS2, LVM, ext4; no dump, held | native | `luks` | proven | 4 |
-| Devuan 6 | `devuan6`: BIOS, MBR, ext3, ext4 `/boot`, sysvinit | native | passes | proven | 2 |
-| Kali | `kali`: UEFI, ext4, no shim | native | passes | proven | 2 |
+| Devuan 6 | `devuan6`: BIOS, MBR, ext3, ext4 `/boot`, sysvinit | native, real | **proven** | keep | 2 |
+| Kali | `kali`: UEFI, ext4, no shim | native, real | **proven** | keep | 2 |
 | Rocky 10 | `rocky10-lvm`: BIOS, GPT, XFS, LVM | native, real | **proven** | keep | 0 |
-| | `rocky10`: BIOS, MBR, XFS | native | passes | records | 2 |
+| | `rocky10`: BIOS, MBR, XFS | native | passes | records; not done | 2 |
+| | `rocky10-old`: the system of `rocky10` on XFS without the newer features; from `made.sh` | native, real | **proven** | keep | 2 |
 | | `rocky10-raid5`: BIOS, 3 disks, RAID 1 `/boot`, RAID 5 with LVM, XFS | native | `md` | proven | 5 |
 | | `rocky10-thinlvm`: thin volumes; held | native, real | `lvm_segment` | proven | 5 |
 | AlmaLinux 10 | `alma` (cinqcent only): LUKS2, LVM, XFS; no dump | native | `luks` | proven | 4 |
@@ -620,11 +631,9 @@ model it until a dump was taken.  "held": Test2 doesn't restore this guest yet
 | Nobara 44 | none found on the hosts; LUKS2, LVM, ext4 | native | `luks` | proven | 4 |
 | Ultramarine 45 | `ultramarine45` (chopin, copland): LUKS2, btrfs, SELinux; no dump, held | native | `luks` | proven | 4 |
 
-The variants: `testvm/make-from-live.sh` takes the root file system as an
-argument (seen), so `mint ext4` and `zorin ext4` give the disks most users of
-these two have.  They are built in a work directory, not added as guests.  The
-script makes file systems with the build host's `mkfs` (seen); for these two it
-must be the live system's own ("Counting guesses").
+The variants `mint22-ext4` and `zorin18-ext4` have the disks most users of these two
+have.  `testvm/mondo/made.sh` copies the system of `mint22` and `zorin18` onto ext4 that
+their own `mkfs` makes ("Counting guesses").  They aren't added as guests.
 
 ### 19 more with GRUB 2
 
@@ -974,10 +983,13 @@ The real `mondoarchive` runs in the guest.  Its records become a fixture.
 - **There now**: beside `deb`, `ubuefi` and `rlvm` the eleven of stage 1, each under
   190 KB with its whole dump.  Three are made (`debian12`, `rocky10-lvm`,
   `ubuntu24-uefi`), eight refused for their true reason; all join in "Never silent".
-  And seven whole backups of stage 2, all made: `debian13-4kn` (212 KB), `elementary8`
-  (280), `debian13-old` (176), `devuan6` (168), `kali-old-kernel` (180), `mx25` (184) and
-  `ubuntu26-uefi` (224).  Those of `kali`, `mint22-ext4`, `neon24`, `rocky10-old` and
-  `zorin18-ext4` have nothing that these don't, and aren't kept.  `elementary8` was refused at first: without fdisk on the guest
+  And twelve whole backups of stage 2, all made.  Eleven are those that were restored
+  and approved, one for each proven row: `debian13-4kn` (220 KB), `debian13-old` (180),
+  `devuan6` (172), `elementary8` (288), `kali` (188), `mint22-ext4` (200), `mx25` (196),
+  `neon24` (228), `rocky10-old` (208), `ubuntu26-uefi` (232) and `zorin18-ext4` (180).
+  The twelfth, `kali-old-kernel` (180), is of the first round.  It was restored too, but
+  its cell didn't pass, and no row goes by it.  `elementary8` was refused at first:
+  without fdisk on the guest
   Mindi has no size for a PV (mondo-layout.md, "A size of -1").  Of a whole backup the
   fixture also has `room`: how many sets have files on which directories.
 - **With each**: `truth.txt`, as today, and `dump.json`, a `bko-holt dump` of
@@ -1144,7 +1156,7 @@ The cells of stage 2 are in `guesses.tsv` too.  New there, on real machines:
 | Guess | Wrong on | What it was, and what it did |
 |---|---|---|
 | `running_kernel`, without the log | `kali-old-kernel` | an older kernel than the newest was running.  The page names it as one that may have been it |
-| `ext_features`: features | `debian13-old`, `devuan6`, `kali-old-kernel`, `ubuntu26-uefi` | `orphan_file` that it hadn't, or no `metadata_csum_seed` that it had: mondo-layout.md, "Not decided: what else tells the features".  All of them started |
+| `ext_features`: features | `debian13-old`, `devuan6`, `kali` with either kernel, `ubuntu26-uefi` | `orphan_file` that it hadn't, or no `metadata_csum_seed` that it had: mondo-layout.md, "Not decided: what else tells the features".  All of them started |
 | the same: block size | none | `/boot` of `debian13-old` had 1024 and not 4096: by `df`, so it isn't a guess any more.  `free_blocks`, `reserved_blocks` and the size of the groups went by the wrong one, in silence |
 
 **What follows from a guessed block size** counts as wrong in the same way as the block
@@ -1269,7 +1281,7 @@ Before stage 0 `mondo/src/layout/whole.rs` tested a weaker rule (seen):
    and pair, and of each file every line, but no more than 150 places to cut it
    and 250 bits to flip.  Since stage 1 the 13 modelled machines that `layout`
    takes join in ("Tier 1"), and the real backups that it takes, three of stage 1 and
-   seven of stage 2: each source of them alone in the normal test, all the rest with `--ignored`.
+   twelve of stage 2: each source of them alone in the normal test, all the rest with `--ignored`.
 7. Twenty-three machines that must be refused.  Eight are the real backups of stage 1
    with LUKS, btrfs, md, F2FS, a thin pool or a system that isn't taken.  Fifteen are
    made: LUKS below LVM (four ways of naming
@@ -1308,6 +1320,13 @@ two backups of less than a whole system it is 557,686 runs.  One was silent the 
 the log of a backup with `-J`, cut off in its second line (the table below).  Since that was
 mended, none, in about 15 minutes; nor in 203,532 runs with up to 8000 flips and 6000 cuts, on
 those two and on `deb`, `ubuefi` and `rlvm`.
+
+With the fixtures of all eleven cells it is 621,091 runs (2026-12-24).  One was silent the
+first time: the os-release of `mint22-ext4`, cut off right behind `VERSION_CODENAME=`.  A line
+that is there and says nothing passed for one that says something, and the layout had no
+codename without a word.  On Kali an empty `VERSION_ID=` did the same.  Both are told of now
+(`not_known`), and a test empties each line of os-release on every real machine that is
+taken.  Since that was mended, none, in 891 s.
 
 **The lists.**  Both say why, by source and kind of value, and an entry that no
 run of the full test needs is a failure.  A note is enough for one kind: a
@@ -1434,7 +1453,7 @@ output of that kind of restore.
 **The matrix as a file.**  Section 2 goes into `mondo/tests/matrix.tsv`:
 system, guest, stage, expected result, who made its file systems, grade.  A test
 fails if a Linux row of `SUPPORTED` is missing there, or if a grade "proven" has
-no fixture.  `layout` takes its grade line from the same file, so page and tests
+no fixture, one of another guest, or other disks than its fixture.  `layout` takes its grade line from the same file, so page and tests
 can't differ.  Built in stage 0.  A row has a guest's disks too, from its dump
 where there is one, and whether Mondo can make a backup there.  Its column
 `expect` is this section's "Today", and `mondo/tests/model.rs` holds it to that
@@ -1495,9 +1514,11 @@ code and fixtures may go ahead.
 
 ### Stage 2: the 19, plain disks
 
+Done on 2026-12-24.  This was the plan:
+
 - **Cells**: `mx25`, `debian13-4kn`, `ubuntu26-uefi`, `neon24`, `elementary8`,
   `devuan6`, `kali`, Mint and Zorin with ext4, `debian13-old`, `rocky10-old`.
-  Records only: `rocky10`.
+  Records only: `rocky10`.  (Not done: its system was restored as `rocky10-old`.)
 - **Code**: `testvm/mondo/`; `os_unknown` and `reference` as in the table (built:
   "The two of stage 2"); what the cells turn up.
 - **Done when** all eleven pass.  Then 11 of the 19 are proven: Debian 12 and
@@ -1512,8 +1533,11 @@ code and fixtures may go ahead.
 #### Stage 2: what came out
 
 2026-12-24.  Each cell is a real Mondo backup of the guest, restored onto blank disks by the
-steps that the page prints, started alone, and compared with the source by `judge.py`.  The
-records aren't in the repository.
+steps that the page prints, started alone, and compared with the source by `judge.py`.
+
+**The user approved what these restores write on 2026-12-24.**  With that the eleven are
+`proven` in `matrix.tsv`, each with the records of the backup that was restored as its
+fixture.  The rest of what the cells left isn't in the repository.
 
 | Cell | Result |
 |---|---|
@@ -1531,6 +1555,17 @@ records aren't in the repository.
 - **In the first round three failed**: `debian13-old` (`/boot` got blocks of 4096 bytes, not
   1024), `rocky10-old` and `mx25` (a lost hole each).  All three are mended.
 - **No unit failed that hadn't before**, and mounts, swap and packages are the same.
+- **`elementary8` needed a larger disk.**  Its files don't fit on one of the old size,
+  since names of hard links come back as separate files.  It is proven on a disk 4 GiB
+  larger, and on no other.
+- **The two old ones have rows of their own.**  `debian13-old` is Debian 13 as well, but
+  with BIOS, an MBR and logical partitions, which `debian13-4kn` hasn't.  `rocky10-old` is
+  the system of the guest `rocky10` on other file systems.  `rocky10` itself was never
+  backed up, so its row stays `modelled`.  But a grade goes by the system and the kinds of
+  its disks, so a Rocky 10 with BIOS, an MBR, XFS and swap is proven now.  Which features
+  its XFS had is still a guess and an open point (`xfs_features`).
+  By the same rule a Debian 13 with UEFI and sectors of 512 bytes is proven by
+  `debian13-4kn`: 512 is no word of its own, and all other proven disks had it.
 - **Never tried in a cell**: a target with too few inodes; real Proxmox Backup Server and Mail
   Gateway machines; an old kernel on file systems that got newer features.
 
@@ -1745,18 +1780,19 @@ under the 80 GiB that must stay free.
 mondo-options.md question 14 still recommends refusing LUKS; it changes when
 decision 1 is made.
 
-**Approvals.**  The user approved on 2026-12-22 what the restores write now.
-Stages 2 to 7 each add a kind of output, and each needs its own approval, with
-the fsmeta comparison in hand.
+**Approvals.**  The user approved on 2026-12-22 what the restores wrote then, and
+on 2026-12-24 what those of stage 2 write.  Stages 3 to 7 each add a kind of output,
+and each needs its own approval, with the fsmeta comparison in hand.
 
 ### Not settled
 
 - Whether Mondo builds and runs on musl, and on any system but the eight of
-  stage 1.
+  stage 1 and the six that stage 2 added.
 - Whether Mindi finishes on a system with NILFS2, JFS or ZFS as `/`.  It has no
   refusal for them (source).
 - Whether a `/` that holds more than `/etc` is backed up without a fault on the
-  systems that are new since stage 1: their backups had `/etc` alone.
+  systems of stage 1 that weren't in stage 2, Fedora 44 and EndeavourOS: their
+  backups had `/etc` alone.
 - Whether a device excluded with `-E` stays in the mountlist: Mindi calls
   `mr-read-all-link` for that, which its source hasn't got, and the logs say
   `command not found`.  No guest had such a device in its fstab.

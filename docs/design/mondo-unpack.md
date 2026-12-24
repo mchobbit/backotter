@@ -9,7 +9,10 @@ backup".  The crate is `mondo/`; it has no dependencies.
 Status: built.  It has restored six real backups as root in virtual machines,
 and three of the restored systems were booted ("Results").  The user approved
 its restore output on 2026-12-22, first as it was at commit 8b85a1bb, then with
-the three changes made after it ("Changed since the first approval").
+the three changes made after it ("Changed since the first approval").  On
+2026-12-24 eleven more backups were restored in VMs, and all eleven systems booted
+(mondo-testing.md, "Stage 2: what came out").  The user approved that output the
+same day, with the two changes made before it ("Changed on 2026-12-24").
 
 How sure each format fact is:
 
@@ -604,7 +607,7 @@ looked at.
 `rpmdb.sqlite` has its 4 KiB hole, as on the source.  On `mx25` (ext2) `locale-archive` has
 140 KiB of holes where the source had 36: the contents are the same, but blocks of zeros that
 were written on the source became holes too, as above.  `judge.py` doesn't show such a gain
-in a file that had holes before.  The user hasn't approved the restored output yet.
+in a file that had holes before.  The user approved the restored output on 2026-12-24.
 
 ## Attribute lists
 
@@ -1289,8 +1292,9 @@ Kinds of test:
   three known names (`tests/real_media.rs`).  The `unpack` is compared by hand
   with `fsmeta.py`'s record of the source: "Results".
 
-The farm's cells are in mondo-options.md, "Testing".  The first restore judged
-on the farm needs the user's approval, as any new restore output does.
+The farm's cells are in mondo-options.md, "Testing".  The first restores judged
+on the farm, those of stage 2, were approved by the user on 2026-12-24.  Any new
+restore output needs approval again.
 
 ## Results
 
@@ -1403,10 +1407,10 @@ source only in the kinds of things listed above, and in two of systemd's
 temporary directories under `/var/tmp`, gone from the source by the time its
 record was made.
 
-### Changed on 2026-12-24, not approved yet
+### Changed on 2026-12-24
 
-A restore writes two things differently.  The user decided on both on 2026-12-24; the output
-hasn't been compared by `fsmeta.py` in a VM and approved yet ("Holes").
+A restore writes two things differently.  The user decided on both on 2026-12-24.  The
+output was compared by `fsmeta.py` in VMs ("Holes"), and the user approved it the same day.
 
 1. On XFS the zeros that `unpack` passes over in a long file, and star's own holes, are
    holes at the end, not extents that nobody wrote.  That goes for the last block of a file

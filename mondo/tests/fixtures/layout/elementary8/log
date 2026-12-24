@@ -1,6 +1,6 @@
 DBG1: [Main] libmondo-devices.c->mr_make_devlist_from_pathlist#2114: exclude_paths is now '|/mnt/work'
 DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1549: include_paths = '/'
-DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1570: Excluding paths = '/var/cache/mondo||/mnt/work/tmp/mondo.tmp.ediFfr|/mnt/work/scratch/mondo.scratch.q3gA2R|.|..|/mnt/cdrom|/mnt/floppy|/media|/tmp|/selinux|/proc|/sys|/run|/dev/shm|/var/cache/mindi||/mnt/work|'
+DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1570: Excluding paths = '/var/cache/mondo||/mnt/work/tmp/mondo.tmp.eeRU8q|/mnt/work/scratch/mondo.scratch.0pscKw|.|..|/mnt/cdrom|/mnt/floppy|/media|/tmp|/selinux|/proc|/sys|/run|/dev/shm|/var/cache/mindi||/mnt/work|'
 INFO: Found isolinux.bin at /usr/share/syslinux/isolinux.bin
 INFO: LVM set to v2
 ----------
@@ -8,7 +8,7 @@ mount result:
 -------------
 sysfs on /sys type sysfs (rw,nosuid,nodev,noexec,relatime)
 proc on /proc type proc (rw,nosuid,nodev,noexec,relatime)
-udev on /dev type devtmpfs (rw,nosuid,relatime,size=1895752k,nr_inodes=473938,mode=755,inode64)
+udev on /dev type devtmpfs (rw,nosuid,relatime,size=1895748k,nr_inodes=473937,mode=755,inode64)
 devpts on /dev/pts type devpts (rw,nosuid,noexec,relatime,gid=5,mode=620,ptmxmode=000)
 tmpfs on /run type tmpfs (rw,nosuid,nodev,noexec,relatime,size=391676k,mode=755,inode64)
 /dev/mapper/data-root on / type ext4 (rw,relatime)
@@ -19,7 +19,7 @@ cgroup2 on /sys/fs/cgroup type cgroup2 (rw,nosuid,nodev,noexec,relatime,nsdelega
 none on /sys/fs/pstore type pstore (rw,nosuid,nodev,noexec,relatime)
 efivarfs on /sys/firmware/efi/efivars type efivarfs (rw,nosuid,nodev,noexec,relatime)
 bpf on /sys/fs/bpf type bpf (rw,nosuid,nodev,noexec,relatime,mode=700)
-systemd-1 on /proc/sys/fs/binfmt_misc type autofs (rw,relatime,fd=32,pgrp=1,timeout=0,minproto=5,maxproto=5,direct,pipe_ino=5302)
+systemd-1 on /proc/sys/fs/binfmt_misc type autofs (rw,relatime,fd=32,pgrp=1,timeout=0,minproto=5,maxproto=5,direct,pipe_ino=3461)
 hugetlbfs on /dev/hugepages type hugetlbfs (rw,nosuid,nodev,relatime,pagesize=2M)
 mqueue on /dev/mqueue type mqueue (rw,nosuid,nodev,noexec,relatime)
 debugfs on /sys/kernel/debug type debugfs (rw,nosuid,nodev,noexec,relatime)
@@ -28,7 +28,7 @@ fusectl on /sys/fs/fuse/connections type fusectl (rw,nosuid,nodev,noexec,relatim
 configfs on /sys/kernel/config type configfs (rw,nosuid,nodev,noexec,relatime)
 /dev/vda1 on /boot/efi type vfat (rw,relatime,fmask=0077,dmask=0077,codepage=437,iocharset=iso8859-1,shortname=mixed,errors=remount-ro)
 binfmt_misc on /proc/sys/fs/binfmt_misc type binfmt_misc (rw,nosuid,nodev,noexec,relatime)
-tmpfs on /run/user/0 type tmpfs (rw,nosuid,nodev,relatime,size=391676k,nr_inodes=97919,mode=700,inode64)
+tmpfs on /run/user/0 type tmpfs (rw,nosuid,nodev,relatime,size=391672k,nr_inodes=97918,mode=700,inode64)
 /dev/vdb on /mnt/work type ext4 (rw,relatime,discard)
 No file /etc/raidtab
 -------------
@@ -86,12 +86,12 @@ df result:
 Filesystem            Type        1K-blocks     Used Available Use% Mounted on
 sysfs                 sysfs               0        0         0    - /sys
 proc                  proc                0        0         0    - /proc
-udev                  devtmpfs      1895752        0   1895752   0% /dev
+udev                  devtmpfs      1895748        0   1895748   0% /dev
 devpts                devpts              0        0         0    - /dev/pts
 tmpfs                 tmpfs          391676     1104    390572   1% /run
-/dev/mapper/data-root ext4         11992592 10199608   1161996  90% /
+/dev/mapper/data-root ext4         11992592 10257556   1104048  91% /
 securityfs            securityfs          0        0         0    - /sys/kernel/security
-tmpfs                 tmpfs         1958380        0   1958380   0% /dev/shm
+tmpfs                 tmpfs         1958372        0   1958372   0% /dev/shm
 tmpfs                 tmpfs            5120        0      5120   0% /run/lock
 cgroup2               cgroup2             0        0         0    - /sys/fs/cgroup
 none                  pstore              0        0         0    - /sys/fs/pstore
@@ -106,19 +106,19 @@ fusectl               fusectl             0        0         0    - /sys/fs/fuse
 configfs              configfs            0        0         0    - /sys/kernel/config
 /dev/vda1             vfat           284088    17712    266376   7% /boot/efi
 binfmt_misc           binfmt_misc         0        0         0    - /proc/sys/fs/binfmt_misc
-tmpfs                 tmpfs          391676      168    391508   1% /run/user/0
-/dev/vdb              ext4         32716560   105088  32595088   1% /mnt/work
+tmpfs                 tmpfs          391672      168    391504   1% /run/user/0
+/dev/vdb              ext4         32716560   105096  32595080   1% /mnt/work
 -------------
 df -i result:
 ----------
 Filesystem             Inodes  IUsed   IFree IUse% Mounted on
-tmpfs                  489595    767  488828    1% /run
-/dev/mapper/data-root  768544 292052  476492   39% /
-tmpfs                  489595      1  489594    1% /dev/shm
-tmpfs                  489595      3  489592    1% /run/lock
+tmpfs                  489593    767  488826    1% /run
+/dev/mapper/data-root  768544 292075  476469   39% /
+tmpfs                  489593      1  489592    1% /dev/shm
+tmpfs                  489593      3  489590    1% /run/lock
 efivarfs                    0      0       0     - /sys/firmware/efi/efivars
 /dev/vda1                   0      0       0     - /boot/efi
-tmpfs                   97919    119   97800    1% /run/user/0
+tmpfs                   97918    119   97799    1% /run/user/0
 /dev/vdb              2097152   1201 2095951    1% /mnt/work
 -------------
 -------------
@@ -253,5 +253,5 @@ Units: sectors of 1 * 512 = 512 bytes
 Sector size (logical/physical): 512 bytes / 4096 bytes
 I/O size (minimum/optimal): 4096 bytes / 4096 bytes
 ----------------
-mv: cannot stat '/tmp/mindi.PAYfFITqsR/*': No such file or directory
-mv: cannot stat '/tmp/mindi.PAYfFITqsR/.??*': No such file or directory
+mv: cannot stat '/tmp/mindi.3YbtmkPaKz/*': No such file or directory
+mv: cannot stat '/tmp/mindi.3YbtmkPaKz/.??*': No such file or directory

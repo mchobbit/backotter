@@ -575,12 +575,12 @@ pub(super) mod tests {
         assert!(why(&f).contains(WHY) && !why(&f).contains(snaps));
     }
 
-    /// The whole backup whose files didn't fit on a disk of the old size: 12804 MiB
+    /// The whole backup whose files didn't fit on a disk of the old size: 12794 MiB
     /// were in use on a larger one.
     #[test]
     fn the_real_one_that_did_not_fit_is_warned_of() {
         let (what, risk) = point(&real("elementary8"), &[]).unwrap();
-        let want = "the files may not fit on / (ext4 on data/root).  It holds 11.4 GiB, of which 9.7 \
+        let want = "the files may not fit on / (ext4 on data/root).  It holds 11.4 GiB, of which 9.8 \
                     GiB were in use, and restored they may take about 13.2 GiB";
         assert_eq!(what, want);
         assert!(risk.contains("`--fit vda=fill-lv`"), "{risk}");
@@ -598,9 +598,15 @@ pub(super) mod tests {
             "debian13-4kn",
             "debian13-old",
             "devuan6",
+            "kali",
+            "mint22-ext4",
+            "mx25",
+            "neon24",
             "rocky10-lvm",
+            "rocky10-old",
             "ubuntu24-uefi",
             "ubuntu26-uefi",
+            "zorin18-ext4",
         ] {
             assert_eq!(point(&real(name), &[]), None, "{name}");
         }

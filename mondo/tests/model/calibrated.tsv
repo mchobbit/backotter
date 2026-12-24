@@ -14,8 +14,6 @@ rocky10-thinlvm	2026-12-23
 ubuntu24-luks	2026-12-23
 ubuntu24-uefi	2026-12-23
 ubuntu26-raid	2026-12-23
-debian13-4kn	2026-12-23
-elementary8	2026-12-23
 debian13-old	2026-12-24
 devuan6	2026-12-24
 kali	2026-12-24
@@ -26,3 +24,5 @@ zorin18-ext4	2026-12-24
 neon24	2026-12-24
 mx25	2026-12-24
 mint22-ext4	2026-12-24
+debian13-4kn	2026-12-24
+elementary8	2026-12-24

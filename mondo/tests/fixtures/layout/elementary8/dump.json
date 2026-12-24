@@ -5,7 +5,7 @@
     "name": "bko-holt",
     "version": "0.2.6"
   },
-  "generated": "2026-12-23T21:24:20Z",
+  "generated": "2026-12-24T06:56:10Z",
   "privileged": true,
   "host": {
     "hostname": "elementary8",
@@ -253,7 +253,7 @@
           "/dev/disk/by-label/mondo-work",
           "/dev/disk/by-path/pci-0000:00:04.0",
           "/dev/disk/by-path/virtio-pci-0000:00:04.0",
-          "/dev/disk/by-uuid/e9f4ae39-f27f-4dc9-9720-64a3cba6a52d"
+          "/dev/disk/by-uuid/2de6302d-ae65-4e07-b7ec-ad324cf26ee0"
         ],
         "holders": [],
         "slaves": [],
@@ -266,13 +266,13 @@
         "content": {
           "type": "ext4",
           "usage": "filesystem",
-          "uuid": "e9f4ae39-f27f-4dc9-9720-64a3cba6a52d",
+          "uuid": "2de6302d-ae65-4e07-b7ec-ad324cf26ee0",
           "label": "mondo-work",
           "version": "1.0",
           "block_size": 4096,
           "blocks": 8388608,
           "size_bytes": 34359738368,
-          "free_blocks": 8171062,
+          "free_blocks": 8171061,
           "reserved_blocks": 0,
           "inodes": 2097152,
           "free_inodes": 2096654,
@@ -304,8 +304,8 @@
           "creator_os": "Linux",
           "reserved_gdt_blocks": 1024,
           "default_hash": "half_md4",
-          "hash_seed": "7272967f-2806-4557-a382-189b1537df08",
-          "mkfs_time": 1798060972,
+          "hash_seed": "58043e04-bf6d-4a5a-b7c2-60c7613e2964",
+          "mkfs_time": 1798095053,
           "last_mounted_on": "/mnt/work",
           "flex_bg_size": 16,
           "descriptor_size": 64,
@@ -349,10 +349,10 @@
           "block_size": 4096,
           "blocks": 3073024,
           "size_bytes": 12587106304,
-          "free_blocks": 448413,
+          "free_blocks": 433924,
           "reserved_blocks": 153651,
           "inodes": 768544,
-          "free_inodes": 476505,
+          "free_inodes": 476482,
           "inode_size": 256,
           "inodes_per_group": 8176,
           "blocks_per_group": 32768,
@@ -567,8 +567,8 @@
         "options": "rw,relatime",
         "super_options": "rw",
         "size_bytes": 12280414208,
-        "used_bytes": 10443714560,
-        "available_bytes": 1190567936
+        "used_bytes": 10503061504,
+        "available_bytes": 1131220992
       },
       {
         "target": "/boot/efi",
@@ -593,8 +593,8 @@
         "options": "rw,relatime",
         "super_options": "rw,discard",
         "size_bytes": 33501757440,
-        "used_bytes": 33087488,
-        "available_bytes": 33451892736
+        "used_bytes": 33091584,
+        "available_bytes": 33451888640
       }
     ],
     "physical_root": "/",
@@ -2353,7 +2353,7 @@
     "posix_rule": "UTC0",
     "utc_offset_seconds": 0,
     "abbreviation": "UTC",
-    "measured_at": "2026-12-23T21:24:20Z",
+    "measured_at": "2026-12-24T06:56:10Z",
     "rtc": "utc",
     "rtc_from": "/etc/adjtime"
   },

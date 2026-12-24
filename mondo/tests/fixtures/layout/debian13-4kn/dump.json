@@ -5,7 +5,7 @@
     "name": "bko-holt",
     "version": "0.2.6"
   },
-  "generated": "2026-12-23T21:55:14Z",
+  "generated": "2026-12-24T07:10:17Z",
   "privileged": true,
   "host": {
     "hostname": "debian13-4kn",
@@ -260,7 +260,7 @@
               "block_size": 4096,
               "blocks": 1703675,
               "size_bytes": 6978252800,
-              "free_blocks": 1300483,
+              "free_blocks": 1300482,
               "reserved_blocks": 85183,
               "inodes": 425984,
               "free_inodes": 396130,
@@ -342,7 +342,7 @@
           "/dev/disk/by-label/mondo-work",
           "/dev/disk/by-path/pci-0000:00:04.0",
           "/dev/disk/by-path/virtio-pci-0000:00:04.0",
-          "/dev/disk/by-uuid/23e0c32e-0af8-4972-84ec-09370f66c7c7"
+          "/dev/disk/by-uuid/2653977c-9895-418d-8d11-ce5469a3dcc3"
         ],
         "holders": [],
         "slaves": [],
@@ -355,7 +355,7 @@
         "content": {
           "type": "ext4",
           "usage": "filesystem",
-          "uuid": "23e0c32e-0af8-4972-84ec-09370f66c7c7",
+          "uuid": "2653977c-9895-418d-8d11-ce5469a3dcc3",
           "label": "mondo-work",
           "version": "1.0",
           "block_size": 4096,
@@ -396,8 +396,8 @@
           "creator_os": "Linux",
           "reserved_gdt_blocks": 1024,
           "default_hash": "half_md4",
-          "hash_seed": "a7e9d70b-3fe4-4531-919b-a132a766e458",
-          "mkfs_time": 1798062858,
+          "hash_seed": "adbbca68-7d01-4733-bcb3-19c45a4ba247",
+          "mkfs_time": 1798096156,
           "last_mounted_on": "/mnt/work",
           "flex_bg_size": 16,
           "descriptor_size": 64,
@@ -459,8 +459,8 @@
         "options": "rw,relatime",
         "super_options": "rw,errors=remount-ro",
         "size_bytes": 6770958336,
-        "used_bytes": 1444179968,
-        "available_bytes": 4961091584
+        "used_bytes": 1444184064,
+        "available_bytes": 4961087488
       },
       {
         "target": "/boot/efi",
@@ -865,7 +865,7 @@
     "posix_rule": "UTC0",
     "utc_offset_seconds": 0,
     "abbreviation": "UTC",
-    "measured_at": "2026-12-23T21:55:14Z",
+    "measured_at": "2026-12-24T07:10:17Z",
     "rtc": "utc",
     "rtc_from": "default"
   },

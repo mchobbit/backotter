@@ -94,17 +94,22 @@ tier	guest	expect	result	right	wrong	gaps	uncalibrated
 2	debian13	btrfs	btrfs	-	-	-	-
 2	debian13-4kn	made	made	3 (14)	1 (4)	209 (198)	-
 2	debian13-hostile	luks	luks	-	-	-	-
-2	debian13-old	-	made	5 (0)	3 (0)	234 (0)	-
+2	debian13-old	made	made	5 (0)	3 (0)	234 (0)	-
 2	devuan6	made	made	5 (20)	1 (2)	177 (169)	-
 2	elementary8	made	made	3 (15)	1 (3)	576 (566)	-
 2	endeavouros-grub	os_unsupported	os_unsupported	-	-	-	-
 2	fedora44	btrfs	btrfs	-	-	-	-
+2	kali	made	made	2 (17)	1 (3)	202 (192)	-
 2	kali-old-kernel	-	made	2 (14)	1 (6)	202 (192)	-
 2	mint22	fs_unsupported	fs_unsupported	-	-	-	-
+2	mint22-ext4	made	made	6 (23)	0 (0)	188 (180)	-
 2	mx25	made	made	5 (22)	1 (1)	185 (177)	-
+2	neon24	made	made	3 (14)	1 (3)	196 (187)	-
 2	rocky10-lvm	made	made	4 (16)	0 (4)	246 (232)	-
+2	rocky10-old	made	made	2 (17)	2 (2)	187 (174)	-
 2	rocky10-thinlvm	lvm_segment	lvm_segment	-	-	-	-
 2	ubuntu24-luks	luks	luks	-	-	-	-
 2	ubuntu24-uefi	made	made	4 (15)	0 (2)	194 (185)	-
 2	ubuntu26-raid	md	md	-	-	-	-
 2	ubuntu26-uefi	made	made	3 (14)	1 (3)	194 (185)	-
+2	zorin18-ext4	made	made	6 (22)	0 (0)	184 (176)	-

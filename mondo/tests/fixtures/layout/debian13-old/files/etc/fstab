@@ -9,11 +9,11 @@
 #
 # <file system> <mount point>   <type>  <options>       <dump>  <pass>
 # / ext4 defaults /dev/vda3 during installation
-UUID=d5515dac-15b0-487c-9288-82c39eb09148 /               ext4   defaults 0       0
+UUID=2c445e08-8dc4-4871-b4e6-51fce408079b /               ext4   defaults 0       0
 # /boot was on /dev/vda1 during installation
-UUID=d4efb556-23d9-451a-899e-1513a50ebee1 /boot           ext4    defaults        0       2
+UUID=18315f69-e8e6-46fa-bbb6-3d61e4cbb38a /boot           ext4    defaults        0       2
 # swap was on /dev/vda2 during installation
-UUID=b1a47b9f-0fb0-470d-ba6c-44dcd1e8d7cb none            swap    sw              0       0
+UUID=c24c7369-48ab-40a7-8c54-ea15c1174d49 none            swap    sw              0       0
 /dev/sr0        /media/cdrom0   udf,iso9660 user,noauto     0       0
 /dev/sr1        /media/cdrom1   udf,iso9660 user,noauto     0       0
-UUID=e586b717-6d5f-4023-8c0b-c275798ffe38 /home ext4 defaults 0 2
+UUID=7ddca24c-6a15-493c-921b-76ffe25dc041 /home ext4 defaults 0 2

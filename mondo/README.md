@@ -86,13 +86,16 @@ system had.  An unattended restore goes on only after `--check` ended with 0.
   volumes.  LUKS, btrfs, ZFS and md are refused, by any sign of them in the
   backup, and so are systems that bko-holt doesn't know.  `tests/matrix.tsv`
   lists the Linux systems it knows, what `layout` answers there and how well
-  that is tested; most rows are not tested at all.  A backup that is refused,
+  that is tested; for most rows no backup was ever restored.  A backup that is refused,
   or one of some directories alone, has no layout; `unpack --target DIR` can
-  still restore its files, with an empty file system mounted at DIR.  The
-  layouts of three real backups agree with the machines, and bko-holt plans
-  them.  All three have made the disks again, in virtual machines, and the
-  systems started: Debian 12 with BIOS, Ubuntu 24.04 with UEFI and Secure Boot,
-  and Rocky Linux 10 on LVM with SELinux.
+  still restore its files, with an empty file system mounted at DIR.
+- Real backups of 12 systems have made the disks again, in virtual machines,
+  and the systems started: Debian 12 and 13, Ubuntu 24.04 (with Secure Boot)
+  and 26.04, Linux Mint 22, Zorin OS 18, KDE neon 24, elementary OS 8, Devuan
+  6, Kali, Rocky Linux 10 (on LVM and without, with SELinux) and MX Linux 25.
+  Each had the kinds of disks that `tests/matrix.tsv` names, and `layout` says
+  so where a machine has others.  elementary OS needed a larger disk than it
+  had.  No real hardware has been tried.
 - What the backup never held can't come back: fractions of seconds in times,
   inode flags, most holes in files of up to 64 MiB, hard links between file sets, and in
   an afio backup made without Mondo's `-z` all xattrs, ACLs, capabilities and
@@ -105,9 +108,10 @@ system had.  An unattended restore goes on only after `--check` ended with 0.
 - A star backup without Mondo's `-z` lacks the ACLs of each file set that star
   had to write twice, as it does when a file was gone or has a name in another
   set.  Mondo leaves them out the second time.
-- It has restored six real backups so far, all made by Mondo 3.2.2: four of one
-  Debian 12 system (afio with gzip, bzip2 and lzop, and star), and one each of
-  Ubuntu 24.04 (afio) and Rocky Linux 10 (star).
+- All the real backups that it has restored so far were made by Mondo 3.2.2:
+  four of one Debian 12 system (afio with gzip, bzip2 and lzop, and star), one
+  each of Ubuntu 24.04 (afio) and Rocky Linux 10 (star), and the eleven of
+  stage 2 in `docs/design/mondo-testing.md`.
 
 ## Building and testing
 
@@ -118,9 +122,10 @@ it can't.  `BKO_MONDO_AFIO` and `BKO_MONDO_STAR` name afio and star for the
 tests that compare with them; `tests/real_media.rs` says how to read a real
 backup.
 
-`tests/fixtures/layout` holds three real backups, cut down to what `layout`
-reads, with the layout and bko-holt's plan of each; its README says how they
-were cut.  bko-holt plans them in `holt/tests/mondo_layouts.rs`.
+`tests/fixtures/layout` holds real backups, cut down to what `layout` reads,
+among them the one behind each `proven` row of `tests/matrix.tsv`; its README
+says how they were cut.  The first three have their layout and bko-holt's plan
+of it beside them, and bko-holt plans them in `holt/tests/mondo_layouts.rs`.
 
 The design, with the reason for each rule: `docs/design/mondo-unpack.md` and
 `docs/design/mondo-layout.md`.  What is planned: `docs/design/mondo-testing.md`.

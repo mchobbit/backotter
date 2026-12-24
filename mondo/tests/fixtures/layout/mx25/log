@@ -1,6 +1,6 @@
 DBG1: [Main] libmondo-devices.c->mr_make_devlist_from_pathlist#2114: exclude_paths is now '|/mnt/work'
 DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1549: include_paths = '/'
-DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1570: Excluding paths = '/var/cache/mondo||/mnt/work/tmp/mondo.tmp.6U58KN|/mnt/work/scratch/mondo.scratch.py2eVH|.|..|/mnt/cdrom|/mnt/floppy|/media|/tmp|/selinux|/proc|/sys|/run|/dev/shm|/var/cache/mindi||/mnt/work|'
+DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1570: Excluding paths = '/var/cache/mondo||/mnt/work/tmp/mondo.tmp.sbRKtZ|/mnt/work/scratch/mondo.scratch.bodnyb|.|..|/mnt/cdrom|/mnt/floppy|/media|/tmp|/selinux|/proc|/sys|/run|/dev/shm|/var/cache/mindi||/mnt/work|'
 INFO: Found isolinux.bin at /usr/share/syslinux/isolinux.bin
 INFO: LVM set to v2
 ----------
@@ -43,12 +43,12 @@ cat /proc/partitions:
 -------------
 major minor  #blocks  name
 
+   2        0          4 fd0
  254        0   16777216 vda
  254        1    1048576 vda1
  254        2    2097152 vda2
  254        3   13630464 vda3
  254       16   33554432 vdb
-   2        0          4 fd0
   11        0    1048575 sr0
    1        0      16384 ram0
    1        1      16384 ram1
@@ -79,8 +79,8 @@ sysfs          sysfs              0       0         0    - /sys
 proc           proc               0       0         0    - /proc
 udev           devtmpfs     1934584       0   1934584   0% /dev
 devpts         devpts             0       0         0    - /dev/pts
-tmpfs          tmpfs         401540    3972    397568   1% /run
-/dev/vda3      ext2        13383320 8431848   4269952  67% /
+tmpfs          tmpfs         401540    3980    397560   1% /run
+/dev/vda3      ext2        13383320 8431864   4269936  67% /
 tmpfs          tmpfs           5120       0      5120   0% /run/lock
 securityfs     securityfs         0       0         0    - /sys/kernel/security
 pstore         pstore             0       0         0    - /sys/fs/pstore
@@ -88,15 +88,15 @@ tmpfs          tmpfs        1222500       0   1222500   0% /dev/shm
 /dev/vda1      ext4          996780  475292    452676  52% /boot
 rpc_pipefs     rpc_pipefs         0       0         0    - /run/rpc_pipefs
 cgroup2        cgroup2            0       0         0    - /sys/fs/cgroup
-/dev/vdb       ext4        32716560   81184  32618992   1% /mnt/work
+/dev/vdb       ext4        32716560   81180  32618996   1% /mnt/work
 tmpfs          tmpfs         401536       0    401536   0% /run/user/0
 -------------
 df -i result:
 ----------
 Filesystem      Inodes  IUsed   IFree IUse% Mounted on
 udev            483646    419  483227    1% /dev
-tmpfs           501922    563  501359    1% /run
-/dev/vda3       851968 330550  521418   39% /
+tmpfs           501922    565  501357    1% /run
+/dev/vda3       851968 330552  521416   39% /
 tmpfs           501922      2  501920    1% /run/lock
 tmpfs           501922      2  501920    1% /dev/shm
 /dev/vda1        65536    581   64955    1% /boot
@@ -110,6 +110,8 @@ fi
 -------------
 Full fdisk info
 ---------------
+
+
 Disk /dev/vda: 16 GiB, 17179869184 bytes, 33554432 sectors
 Units: sectors of 1 * 512 = 512 bytes
 Sector size (logical/physical): 512 bytes / 512 bytes
@@ -224,5 +226,5 @@ Units: sectors of 1 * 512 = 512 bytes
 Sector size (logical/physical): 512 bytes / 4096 bytes
 I/O size (minimum/optimal): 4096 bytes / 4096 bytes
 ----------------
-mv: cannot stat '/tmp/mindi.tNCxJoVaIz/*': No such file or directory
-mv: cannot stat '/tmp/mindi.tNCxJoVaIz/.??*': No such file or directory
+mv: cannot stat '/tmp/mindi.r6gU6RfKBr/*': No such file or directory
+mv: cannot stat '/tmp/mindi.r6gU6RfKBr/.??*': No such file or directory

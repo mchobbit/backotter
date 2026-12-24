@@ -5,7 +5,7 @@
     "name": "bko-holt",
     "version": "0.2.6"
   },
-  "generated": "2026-12-23T22:12:20Z",
+  "generated": "2026-12-24T07:51:52Z",
   "privileged": true,
   "host": {
     "hostname": "devuan6",
@@ -287,7 +287,7 @@
         "links": [
           "/dev/disk/by-diskseq/10",
           "/dev/disk/by-label/mondo-work",
-          "/dev/disk/by-uuid/f08e0e44-abf9-4e09-8479-3f1d13d0ad6e"
+          "/dev/disk/by-uuid/1f584286-e5c2-4ad9-8f7d-dc4c5382f77e"
         ],
         "holders": [],
         "slaves": [],
@@ -300,13 +300,13 @@
         "content": {
           "type": "ext4",
           "usage": "filesystem",
-          "uuid": "f08e0e44-abf9-4e09-8479-3f1d13d0ad6e",
+          "uuid": "1f584286-e5c2-4ad9-8f7d-dc4c5382f77e",
           "label": "mondo-work",
           "version": "1.0",
           "block_size": 4096,
           "blocks": 8388608,
           "size_bytes": 34359738368,
-          "free_blocks": 8170796,
+          "free_blocks": 8170795,
           "reserved_blocks": 0,
           "inodes": 2097152,
           "free_inodes": 2096653,
@@ -341,8 +341,8 @@
           "creator_os": "Linux",
           "reserved_gdt_blocks": 1024,
           "default_hash": "half_md4",
-          "hash_seed": "bb9a68f2-386f-4d75-abfc-53f0fed8a3f0",
-          "mkfs_time": 1798063823,
+          "hash_seed": "ecb89b71-e49b-4bb9-856e-a43281ccf131",
+          "mkfs_time": 1798098582,
           "last_mounted_on": "/mnt/work",
           "flex_bg_size": 16,
           "descriptor_size": 64,
@@ -448,8 +448,8 @@
         "options": "rw,relatime",
         "super_options": "rw,discard",
         "size_bytes": 33501757440,
-        "used_bytes": 34177024,
-        "available_bytes": 33450803200
+        "used_bytes": 34181120,
+        "available_bytes": 33450799104
       }
     ],
     "physical_root": "/",
@@ -689,7 +689,7 @@
     "posix_rule": "UTC0",
     "utc_offset_seconds": 0,
     "abbreviation": "UTC",
-    "measured_at": "2026-12-23T22:12:20Z",
+    "measured_at": "2026-12-24T07:51:52Z",
     "rtc": "utc",
     "rtc_from": "/etc/adjtime"
   },

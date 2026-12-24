@@ -1,6 +1,6 @@
 DBG1: [Main] libmondo-devices.c->mr_make_devlist_from_pathlist#2114: exclude_paths is now '|/mnt/work'
 DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1549: include_paths = '/'
-DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1570: Excluding paths = '/var/cache/mondo||/mnt/work/tmp/mondo.tmp.mfWdfE|/mnt/work/scratch/mondo.scratch.YMF6B7|.|..|/mnt/cdrom|/mnt/floppy|/media|/tmp|/selinux|/proc|/sys|/run|/dev/shm|/var/cache/mindi||/mnt/work|'
+DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1570: Excluding paths = '/var/cache/mondo||/mnt/work/tmp/mondo.tmp.TkuJ6X|/mnt/work/scratch/mondo.scratch.GBfHpQ|.|..|/mnt/cdrom|/mnt/floppy|/media|/tmp|/selinux|/proc|/sys|/run|/dev/shm|/var/cache/mindi||/mnt/work|'
 INFO: Found isolinux.bin at /usr/share/syslinux/isolinux.bin
 INFO: LVM set to v2
 ----------
@@ -17,12 +17,12 @@ tmpfs on /dev/shm type tmpfs (rw,nosuid,nodev,inode64)
 cgroup2 on /sys/fs/cgroup type cgroup2 (rw,nosuid,nodev,noexec,relatime,nsdelegate,memory_recursiveprot)
 pstore on /sys/fs/pstore type pstore (rw,nosuid,nodev,noexec,relatime)
 bpf on /sys/fs/bpf type bpf (rw,nosuid,nodev,noexec,relatime,mode=700)
-systemd-1 on /proc/sys/fs/binfmt_misc type autofs (rw,relatime,fd=41,pgrp=1,timeout=0,minproto=5,maxproto=5,direct,pipe_ino=3762)
-tmpfs on /run/lock type tmpfs (rw,nosuid,nodev,noexec,relatime,size=5120k,inode64)
-debugfs on /sys/kernel/debug type debugfs (rw,nosuid,nodev,noexec,relatime)
+systemd-1 on /proc/sys/fs/binfmt_misc type autofs (rw,relatime,fd=41,pgrp=1,timeout=0,minproto=5,maxproto=5,direct,pipe_ino=3209)
 mqueue on /dev/mqueue type mqueue (rw,nosuid,nodev,noexec,relatime)
-hugetlbfs on /dev/hugepages type hugetlbfs (rw,nosuid,nodev,relatime,pagesize=2M)
+debugfs on /sys/kernel/debug type debugfs (rw,nosuid,nodev,noexec,relatime)
 tracefs on /sys/kernel/tracing type tracefs (rw,nosuid,nodev,noexec,relatime)
+tmpfs on /run/lock type tmpfs (rw,nosuid,nodev,noexec,relatime,size=5120k,inode64)
+hugetlbfs on /dev/hugepages type hugetlbfs (rw,nosuid,nodev,relatime,pagesize=2M)
 tmpfs on /run/credentials/systemd-journald.service type tmpfs (ro,nosuid,nodev,noexec,relatime,nosymfollow,size=1024k,nr_inodes=1024,mode=700,inode64,noswap)
 fusectl on /sys/fs/fuse/connections type fusectl (rw,nosuid,nodev,noexec,relatime)
 configfs on /sys/kernel/config type configfs (rw,nosuid,nodev,noexec,relatime)
@@ -30,8 +30,8 @@ tmpfs on /tmp type tmpfs (rw,nosuid,nodev,nr_inodes=1048576,inode64)
 /dev/vda7 on /home type ext4 (rw,relatime)
 /dev/vda1 on /boot type ext4 (rw,relatime)
 binfmt_misc on /proc/sys/fs/binfmt_misc type binfmt_misc (rw,nosuid,nodev,noexec,relatime)
-tmpfs on /run/credentials/getty@tty1.service type tmpfs (ro,nosuid,nodev,noexec,relatime,nosymfollow,size=1024k,nr_inodes=1024,mode=700,inode64,noswap)
 tmpfs on /run/credentials/serial-getty@ttyS0.service type tmpfs (ro,nosuid,nodev,noexec,relatime,nosymfollow,size=1024k,nr_inodes=1024,mode=700,inode64,noswap)
+tmpfs on /run/credentials/getty@tty1.service type tmpfs (ro,nosuid,nodev,noexec,relatime,nosymfollow,size=1024k,nr_inodes=1024,mode=700,inode64,noswap)
 tmpfs on /run/user/0 type tmpfs (rw,nosuid,nodev,relatime,size=401536k,nr_inodes=100384,mode=700,inode64)
 /dev/vdb on /mnt/work type ext4 (rw,relatime,discard)
 No file /etc/raidtab
@@ -40,7 +40,7 @@ No file /etc/mdadm.conf
 -------------
 cat /proc/cmdline
 -------------
-BOOT_IMAGE=/vmlinuz-6.12.121+deb13-amd64 root=UUID=d5515dac-15b0-487c-9288-82c39eb09148 ro console=tty0 console=ttyS0,115200n8 quiet
+BOOT_IMAGE=/vmlinuz-6.12.121+deb13-amd64 root=UUID=2c445e08-8dc4-4871-b4e6-51fce408079b ro console=tty0 console=ttyS0,115200n8 quiet
 -------------
 cat /proc/swaps:
 -------------
@@ -92,29 +92,29 @@ proc           proc                0       0         0    - /proc
 udev           devtmpfs      1985836       0   1985836   0% /dev
 devpts         devpts              0       0         0    - /dev/pts
 tmpfs          tmpfs          401540     568    400972   1% /run
-/dev/vda6      ext4          9727252 1572544   7614036  18% /
+/dev/vda6      ext4          9727252 1572560   7614020  18% /
 securityfs     securityfs          0       0         0    - /sys/kernel/security
 tmpfs          tmpfs         2007692       0   2007692   0% /dev/shm
 cgroup2        cgroup2             0       0         0    - /sys/fs/cgroup
 pstore         pstore              0       0         0    - /sys/fs/pstore
 bpf            bpf                 0       0         0    - /sys/fs/bpf
 systemd-1      -                   -       -         -    - /proc/sys/fs/binfmt_misc
-tmpfs          tmpfs            5120       0      5120   0% /run/lock
-debugfs        debugfs             0       0         0    - /sys/kernel/debug
 mqueue         mqueue              0       0         0    - /dev/mqueue
-hugetlbfs      hugetlbfs           0       0         0    - /dev/hugepages
+debugfs        debugfs             0       0         0    - /sys/kernel/debug
 tracefs        tracefs             0       0         0    - /sys/kernel/tracing
+tmpfs          tmpfs            5120       0      5120   0% /run/lock
+hugetlbfs      hugetlbfs           0       0         0    - /dev/hugepages
 tmpfs          tmpfs            1024       0      1024   0% /run/credentials/systemd-journald.service
 fusectl        fusectl             0       0         0    - /sys/fs/fuse/connections
 configfs       configfs            0       0         0    - /sys/kernel/config
 tmpfs          tmpfs         2007692       0   2007692   0% /tmp
 /dev/vda7      ext4          2939168      24   2761992   1% /home
-/dev/vda1      ext4           988715  110368    823051  12% /boot
+/dev/vda1      ext4           988715  110367    823052  12% /boot
 binfmt_misc    binfmt_misc         0       0         0    - /proc/sys/fs/binfmt_misc
-tmpfs          tmpfs            1024       0      1024   0% /run/credentials/getty@tty1.service
 tmpfs          tmpfs            1024       0      1024   0% /run/credentials/serial-getty@ttyS0.service
+tmpfs          tmpfs            1024       0      1024   0% /run/credentials/getty@tty1.service
 tmpfs          tmpfs          401536       4    401532   1% /run/user/0
-/dev/vdb       ext4         32716560   66892  32633284   1% /mnt/work
+/dev/vdb       ext4         32716560   66912  32633264   1% /mnt/work
 -------------
 df -i result:
 ----------
@@ -128,10 +128,10 @@ tmpfs             1024     1    1023    1% /run/credentials/systemd-journald.ser
 tmpfs          1048576    10 1048566    1% /tmp
 /dev/vda7       804000    11  803989    1% /home
 /dev/vda1        64000   359   63641    1% /boot
-tmpfs             1024     1    1023    1% /run/credentials/getty@tty1.service
 tmpfs             1024     1    1023    1% /run/credentials/serial-getty@ttyS0.service
+tmpfs             1024     1    1023    1% /run/credentials/getty@tty1.service
 tmpfs           100384    19  100365    1% /run/user/0
-/dev/vdb       2097152  4163 2092989    1% /mnt/work
+/dev/vdb       2097152  4164 2092988    1% /mnt/work
 -------------
 -------------
 INFO: /boot/grub/grub.cfg content
@@ -145,7 +145,7 @@ Units: sectors of 1 * 512 = 512 bytes
 Sector size (logical/physical): 512 bytes / 512 bytes
 I/O size (minimum/optimal): 512 bytes / 512 bytes
 Disklabel type: dos
-Disk identifier: 0x549fbd70
+Disk identifier: 0x936f29d6
 
 Device     Boot    Start      End  Sectors  Size Id Type
 /dev/vda1  *        2048  2050047  2048000 1000M 83 Linux
@@ -256,5 +256,5 @@ Units: sectors of 1 * 512 = 512 bytes
 Sector size (logical/physical): 512 bytes / 4096 bytes
 I/O size (minimum/optimal): 4096 bytes / 4096 bytes
 ----------------
-mv: cannot stat '/tmp/mindi.DEe4qkepwH/*': No such file or directory
-mv: cannot stat '/tmp/mindi.DEe4qkepwH/.??*': No such file or directory
+mv: cannot stat '/tmp/mindi.uomrUVwvYE/*': No such file or directory
+mv: cannot stat '/tmp/mindi.uomrUVwvYE/.??*': No such file or directory

@@ -295,6 +295,16 @@ pub(crate) mod fixture {
             .join(name)
     }
 
+    /// Every backup here whose restore was approved, sorted.  Only these have the file
+    /// `room`.  kali-old-kernel hasn't: its medium is gone, and its test didn't pass.
+    pub(crate) fn whole() -> Vec<String> {
+        let all = std::fs::read_dir(dir("")).unwrap().map(Result::unwrap);
+        let all = all.filter(|d| d.path().join("room").exists());
+        let mut all: Vec<_> = all.map(|d| d.file_name().into_string().unwrap()).collect();
+        all.sort_unstable();
+        all
+    }
+
     fn text(path: &Path) -> String {
         std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
     }

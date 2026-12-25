@@ -429,26 +429,21 @@ impl Store {
     /// `backotter-store` document (another program's folder, or a store
     /// of a later schema); or a write failed.
     pub fn open(top: &Path, now: &str) -> Result<Self, String> {
-        let fs = Dir::open(top)?;
-        let store = fs.sub(STORE, 0o755)?;
-        match store.read(STORE_JSON, STORE_JSON_MAX)? {
-            Some(b) => {
-                let t = String::from_utf8(b)
-                    .map_err(|_| format!("{} isn't text", store.shown(STORE_JSON).display()))?;
-                check_store_json(&t).map_err(|e| {
-                    format!(
-                        "{} {e}: not a store this tool writes into",
-                        store.shown(STORE_JSON).display()
-                    )
-                })?;
-            }
-            None => store.write(STORE_JSON, store_json(now).as_bytes(), 0o644)?,
+        // autorewritten
+        let store = Dir::open(top)?.sub(STORE, 0o755)?;
+        if let Some(json) = store.read(STORE_JSON, STORE_JSON_MAX)? {
+            let path = store.shown(STORE_JSON);
+            let shown = path.display();
+            let text = String::from_utf8(json).map_err(|_| format!("{shown} isn't text"))?;
+            check_store_json(&text)
+                .map_err(|e| format!("{shown} {e}: not a store this tool writes into"))?;
+        } else {
+            store.write(STORE_JSON, store_json(now).as_bytes(), 0o644)?;
         }
         store.write_if_missing(README, STORE_README.as_bytes(), 0o644)?;
-        let machines = store.sub(MACHINES, 0o755)?;
         Ok(Store {
-            path: store.shown.clone(),
-            machines,
+            machines: store.sub(MACHINES, 0o755)?,
+            path: store.shown,
         })
     }
 

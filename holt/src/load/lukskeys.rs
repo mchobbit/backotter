@@ -311,6 +311,42 @@ impl Builder<'_> {
         o
     }
 
+    /// The key slot and luksAddKey's cost options for crypttab's key file K
+    /// of the LUKS container NAME, as the dump found them
+    /// (`content.crypttab_key_file`).  None without that record, or with one
+    /// of another file, of a slot the header hasn't or a token holds, or not
+    /// crypttab's own `key-slot=` (PIN): `key_file_keyslot_cost`'s rule then.
+    /// The slot is None where it isn't luksAddKey's to say: with PIN, which
+    /// is said already, and where --key-file's key (GIVEN) made the
+    /// container in the one slot the source had.
+    pub(crate) fn tabbed_key(&self, name: &str, k: &str, pin: Option<u64>, given: bool) -> Option<(Option<u64>, Vec<String>)> {
+        let c = self.luks_content(name)?;
+        let e = c.get("crypttab_key_file").filter(|e| e.get("key_file").and_then(Value::as_str) == Some(k))?;
+        let max = slots_of(c.get("version").and_then(Value::as_str).unwrap_or("2"));
+        let slot = e
+            .get("slot")
+            .and_then(Value::as_u64)
+            .filter(|n| *n < max && !crate::lukskeys::token_slots(c).contains(n) && pin.is_none_or(|p| p == *n))?;
+        let r = Recorded {
+            path: k.to_string(),
+            slot: Some(slot),
+            iterations: e
+                .get("iterations")
+                .and_then(Value::as_u64)
+                .filter(|i| (1000..=u64::from(u32::MAX)).contains(i)),
+        };
+        // LUKS2's as `key_file_keyslot_cost` words it, the hash with it.
+        let ks = c.get("keyslots").and_then(Value::as_array).into_iter().flatten().find(|k| k.get_u64_lenient("id") == Some(slot));
+        let cost = match ks {
+            Some(k) => super::commands::luks2_keyslot_cost(c, k),
+            None => self.recorded_cost(name, &r),
+        };
+        let alone = given && self.source_open_keyslots(name).is_none_or(|n| n < 2);
+        cost.iter()
+            .any(|o| o.starts_with("--pbkdf-force-iterations="))
+            .then(|| (Some(slot).filter(|_| pin.is_none() && !alone), cost))
+    }
+
     /// What the plan says of where U comes from: `UntabbedKey::origin`,
     /// but dracut's `install_items` for a hook file on a dracut system
     /// (`MocaccinoOS`), whose key file isn't mkinitcpio's.

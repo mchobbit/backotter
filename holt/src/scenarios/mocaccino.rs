@@ -564,17 +564,18 @@ fn mocaccino_key_slot_and_image_cases() {
     assert!(!asm.contains("luksAddKey") && !bt.contains("luksAddKey"), "{asm}{bt}");
     assert!(!b.notes.iter().any(|n| n.contains("install_items")), "{:?}", b.notes);
     // crypttab naming the key file: crypttab's (GRUB cryptodisk's), the
-    // field changes nothing.  Neither the record nor `opens` tries a key
-    // file there (no cryptsetup run): the container is left out of
-    // `opens`, load's crypttab steps cover it.
+    // field changes nothing.  The record tries it once, for its keyslot
+    // (`content.crypttab_key_file`), and `opens` doesn't: the container is
+    // left out of it, load's crypttab steps cover it.
     let t = mocaccino(true);
     t.file("/etc/crypttab", format!("{m} UUID={LUKS} /crypto_keyfile.bin luks\n"));
     let r = runner(&t);
     let calls = r.calls.clone();
     let tab = run(&t, true, r);
-    assert!(cryptsetup_calls(&calls).is_empty(), "{:?}", calls.borrow());
+    assert_eq!(cryptsetup_calls(&calls), [KEY_FILES_TEST]);
     assert_eq!(tab.at(&["boot", "initramfs", "dracut_key", "opens"]).map(Value::compact).as_deref(), Some("{}"));
-    assert!(tab.at(&LUKS_CONTENT).and_then(|c| c.get("key_files")).is_none());
+    let c = tab.at(&LUKS_CONTENT).unwrap();
+    assert!(c.get("key_files").is_none() && c.at(&["crypttab_key_file", "slot"]).and_then(Value::as_u64) == Some(1));
     let (a, b) = (plan(&tab, &[]), plan(&without(&tab, "dracut_key"), &[]));
     assert_eq!(plan_text_of(a.stage(Stage::Assemble)), plan_text_of(b.stage(Stage::Assemble)));
     assert!(!plan_text_of(a.stage(Stage::Boot)).contains("install_items"));

@@ -6399,9 +6399,15 @@ impl Builder<'_> {
         // temporary key out of the way still, so the passphrase and the
         // key file take the lowest slots, as they did there.
         let recorded_slot = untabbed.as_ref().filter(|u| u.recorded).and_then(|u| u.slot);
-        let (mut format_slot, mut ask_slot) = match untabbed.as_ref().filter(|u| u.recorded) {
-            Some(u) if key.is_some() => super::lukskeys::slots_around(
-                u.slot,
+        // So too crypttab's key file, where the dump found its slot.
+        let around = match (&untabbed, &tab_key) {
+            (Some(u), _) => u.recorded.then_some(u.slot),
+            (None, Some(k)) if tab_restorable(k) => self.tabbed_key(&name, k, None, given).and_then(|(n, _)| n).map(Some),
+            _ => None,
+        };
+        let (mut format_slot, mut ask_slot) = match around {
+            Some(slot) if key.is_some() => super::lukskeys::slots_around(
+                slot,
                 crate::lukskeys::slots_of(&version),
                 given,
             ),
@@ -14561,10 +14567,14 @@ impl Builder<'_> {
             // The keyslot costs what the source's did (key_file_keyslot_cost),
             // not what cryptsetup benchmarks here.  A key file the dump
             // found in its own keyslot has that keyslot's cost already
-            // (`slot_opts`, load/lukskeys.rs): that one, not a guess.
+            // (`slot_opts`, load/lukskeys.rs): that one, not a guess; so
+            // crypttab's, with its number, where the dump recorded it.
+            let tabbed = if hook { None } else { self.tabbed_key(&name, &k, pin, self.opts.key_file(&open_as).is_some()) };
             let recorded_cost = untabbed.as_ref().is_some_and(|u| !u.cost.is_empty());
             let mut new_slice: String = (if recorded_cost {
                 Vec::new()
+            } else if let Some((_, cost)) = &tabbed {
+                cost.clone()
             } else {
                 key_file_keyslot_cost(&header, &version, pin)
             })
@@ -14576,7 +14586,7 @@ impl Builder<'_> {
                     .iter()
                     .map(|(n, v)| format!(" --new-{n}={}", shell_quote(v))),
             );
-            if let Some(n) = pin {
+            if let Some(n) = pin.or(tabbed.and_then(|(n, _)| n)) {
                 new_slice.push_str(&format!(" --key-slot={n}"));
             }
             let key_test = |key: &str, u: &str, opens: &str, not: &str| match pin {

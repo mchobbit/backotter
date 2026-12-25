@@ -25,7 +25,7 @@ use std::fmt;
 use std::fmt::Write as _;
 
 /// The mark's file.
-pub fn marker() -> String {
+pub(crate) fn marker() -> String {
     format!("{RUN_DIR}/kept.for")
 }
 
@@ -41,7 +41,7 @@ pub fn marker() -> String {
 /// them, not the tree's (audit cmds2-5).  The atimes' list stays after a
 /// boot stage that ended too: run again, it still has the restore's, and the
 /// tree may have those of what read it since.
-pub fn groups() -> [(&'static str, Vec<String>); 4] {
+pub(crate) fn groups() -> [(&'static str, Vec<String>); 4] {
     let at = |names: &[&str]| names.iter().map(|n| format!("{RUN_DIR}/{n}")).collect();
     let grub = super::grubmeta::list_path();
     [
@@ -272,7 +272,7 @@ impl Mark {
 
     /// Every file removed, then the mark as THEN.  A kill in between leaves
     /// one that says so: what is left is never taken for anybody's.
-    fn clear(sys: &Sys, then: Self) -> Result<(), String> {
+    fn clear(sys: &Sys, then: &Self) -> Result<(), String> {
         if !there(sys).is_empty() {
             let clearing = Self {
                 clearing: true,
@@ -379,7 +379,7 @@ pub(crate) fn made_anew(new: &Restore, sys: &Sys) -> Result<Option<String>, Stri
         lost: mark.lost,
         ..Mark::default()
     };
-    Mark::clear(sys, then)?;
+    Mark::clear(sys, &then)?;
     Ok(matters(&gone).then(|| {
         format!(
             "note: what {RUN_DIR} had for the boot stage of {of} went with the tree it was of: {}",
@@ -461,13 +461,15 @@ pub(crate) fn take(
         return then.write(sys);
     }
     // (A tree of its own that is new has no use for its old one's.)
-    if !had.is_empty() && !mark.clearing && !(anew && same == Same::Yes) {
+    let own_old = anew && same == Same::Yes;
+    let unsaid = !mark.clearing && !own_old;
+    if unsaid && !had.is_empty() {
         let (what, warns) = (had.join(", "), matters(&had));
         say(discarded(mark.of.as_ref(), same, &what, warns), warns);
         then.lost
             .extend(mark.of.filter(|_| warns).map(|of| (of, what)));
     }
-    Mark::clear(sys, then)
+    Mark::clear(sys, &then)
 }
 
 /// What to say when WHAT is discarded, kept for the restore OF, which is or

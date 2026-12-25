@@ -9,7 +9,7 @@
 //! nothing, and reads nothing but the LUKS2 headers the dump kept.
 
 use super::coverage::{self, Dev};
-use super::sources::label_pools;
+use super::sources::labels_taken;
 use super::stored::stored;
 use super::{Refusals, Setup};
 use crate::config::LeftOut;
@@ -72,10 +72,9 @@ pub fn refused(layout: &Value, devs: &[Dev], setup: &Setup<'_>) -> Refusals {
     let mut r = Refusals::default();
     let left_out = coverage::left_out(devs, setup);
     // (`coverage::pools` refuses a pool that load has no way through for.)
-    let judged: Vec<String> = label_pools(layout)
-        .iter()
-        .map(|p| commands::not_imported(&p.name))
-        .collect();
+    let judged = labels_taken(layout).into_iter().flatten();
+    let judged = judged.filter(|t| !left_out.contains(&t.dev));
+    let judged: Vec<String> = judged.map(|t| t.refusal()).collect();
     for p in problems(&stored(layout, setup)) {
         if ANSWERED.contains(&p.code) || judged.contains(&p.text) {
             continue;

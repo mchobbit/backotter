@@ -1592,6 +1592,55 @@ fn p5_in_place_a_stale_pool_on_luks_or_md_is_not_erased_unasked() {
     assert!(stale(&zfs_stale_plan(&on_part(&vm5), &tm, &[]).0).is_empty());
 }
 
+/// Labels of another pool of the imported rpool's name, or rpool's own on a
+/// device that it no longer has, under an xfs that is there now: load's
+/// question about the pool alone (`--accept-empty`) would give the xfs up, and
+/// on another disk it wasn't made at all.  Refused, whatever is accepted.
+#[test]
+fn an_xfs_over_labels_of_rpool_is_refused() {
+    use crate::load::codes::ProblemCode;
+    use crate::probe::xfs;
+    for (guid, which) in [
+        (900, "a ZFS pool rpool that wasn't imported when the dump was made (the imported rpool is another)"),
+        (777, "ZFS pool rpool, which was imported without it when the dump was made"),
+    ] {
+        for (mounted, holds) in [(true, "is in use (xfs mounted at /srv)"), (false, "has the signature of xfs too")] {
+            let (t, mut runner) = zfs_root_tree();
+            zfs_answer_more(&mut runner, "zpool get ", "\nguid\t777\t-\n");
+            let label = format!(
+                r#"{{"version": 5000, "name": "rpool", "state": 0, "txg": 9, "pool_guid": {guid}, "top_guid": 2, "guid": 2,
+                "vdev_children": 1, "vdev_tree": {{"type": "disk", "id": 0, "guid": 2, "path": "/dev/vdb1", "ashift": 9}}}}"#
+            );
+            zfs_more_disk(&t, "vdb", 16, Some(&label));
+            let mut img = std::fs::read(t.p("/dev/vdb")).unwrap();
+            img[2048 * 512..2048 * 512 + 4096].copy_from_slice(&xfs::sample::image("srv")[..4096]);
+            t.disk("vdb", "254:16", &img, 512)
+                .partition("vdb", "vdb1", "254:17", 1, 2048, 16384, &img);
+            if mounted {
+                let m = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+                t.file("/proc/self/mountinfo", m + "90 26 254:17 / /srv rw - xfs /dev/vdb1 rw\n");
+            }
+            let v = run(&t, true, runner);
+            let why = format!("vdb1 has the labels of {which}, and {holds}");
+            let warned = super::warning_texts(&v);
+            let warned = warned.iter().filter(|w| w.starts_with(&format!("ZFS: {why}, and bko-holt load refuses")));
+            assert_eq!(warned.count(), 1, "{why}");
+            let r = zfs_stale_rescue(&t, "rescue-under-xfs", &img);
+            for extra in [&[][..], &["--accept-empty", "vdb1"]] {
+                let in_place = zfs_stale_plan(&v, &r, extra).0;
+                let onto = zfs_plan_onto(v.clone(), &[("vda", "sdq"), ("vdb", "sdr")], extra);
+                assert!(onto.zfs_set_aside.is_empty(), "{why}");
+                for p in [in_place, onto.coded_problems().0] {
+                    let of_it = |p: &&crate::load::codes::Problem| p.text.starts_with(&why);
+                    let of_it: Vec<_> = p.iter().filter(of_it).map(|p| p.code).collect();
+                    assert_eq!(of_it, [ProblemCode::Other], "{p:?}");
+                    assert!(!p.iter().any(|p| p.code == ProblemCode::ZfsStalePool), "{p:?}");
+                }
+            }
+        }
+    }
+}
+
 /// zfs-6's other half: a hot spare's label on a device no imported pool
 /// has as its spare (`zpool remove` leaves it) isn't refused either; it is
 /// said, and nothing is made there.

@@ -791,6 +791,7 @@ fn entry<'v>(v: &'v Value, n: &str) -> Option<&'v Value> {
         "md_arrays",
         "dm_devices",
         "loop_devices",
+        "other_devices",
     ]
     .iter()
     .flat_map(|k| v.arr_at(&["storage", k]))
@@ -846,24 +847,23 @@ fn in_use(v: &Value, n: &str, ty: Option<&str>) -> Option<String> {
     }
 }
 
-/// A device with the labels of a pool that isn't imported, and with something
-/// else on it (`pool_device_taken`).
-pub struct Taken {
-    pub dev: String,
-    /// What the dump shows it in use for; None: it isn't, and has the
-    /// signature `other`.
-    pub used: Option<String>,
-    /// The signature on it other than ZFS's.
-    pub other: Option<String>,
+/// What a device with a pool's labels, which has something else on it now, is
+/// said to be (`pool_device_taken`).
+pub(crate) enum Now {
+    /// What the dump shows it in use for.
+    InUse(String),
+    /// It isn't in use, and has this signature too.
+    Has(String),
+    /// The dump has no such device.
+    Gone,
 }
 
-/// The first of a pool's devices ON, a pool that dump V has the labels of and
-/// that wasn't imported, that has something else on it: it is in use, or has
-/// another signature.  mkswap, `mkfs.xfs -K` and `mkfs.ntfs -Q` leave an older
-/// pool's labels, and the dump then takes the device for the pool's.  Load and
-/// bko-backup give such a pool up on nobody's word: what is there now would
-/// go with it.
-pub fn pool_device_taken(v: &Value, on: &[String]) -> Option<Taken> {
+/// The first of ON, the devices that dump V found a pool's labels on, that has
+/// something else on it: it is in use, or has another signature; or that the
+/// dump doesn't describe.  Not one of SKIP.  mkswap, `mkfs.xfs -K` and
+/// `mkfs.ntfs -Q` leave an older pool's labels, and the dump then takes the
+/// device for the pool's (`load::commands::label_taken`).
+pub(crate) fn pool_device_taken(v: &Value, on: &[String], skip: &[String]) -> Option<(String, Now)> {
     // (An md member, a multipath disk's path: what is on it is the pool's.)
     let below = |n: &String| {
         let (mut at, mut i) = (vec![n.clone()], 0);
@@ -884,14 +884,14 @@ pub fn pool_device_taken(v: &Value, on: &[String]) -> Option<Taken> {
         }
         at[1..].iter().any(|u| on.contains(u))
     };
-    on.iter().filter(|n| !below(n)).find_map(|n| {
+    on.iter().filter(|n| !skip.contains(n) && !below(n)).find_map(|n| {
         let other = other_signature(v, n);
-        let used = in_use(v, n, other);
-        (used.is_some() || other.is_some()).then(|| Taken {
-            dev: n.clone(),
-            used,
-            other: other.map(str::to_string),
-        })
+        let now = match (entry(v, n), in_use(v, n, other)) {
+            (None, _) => Now::Gone,
+            (_, Some(used)) => Now::InUse(used),
+            _ => Now::Has(other?.to_string()),
+        };
+        Some((n.clone(), now))
     })
 }
 
@@ -973,12 +973,22 @@ pub(crate) fn idle_pool_warnings(sys: &Sys, fam: Option<Family>, v: &Value) {
     // alone.
     let idle = crate::load::commands::unimported_pools(zfs, v.arr_at(&["storage", "dm_devices"]));
     let mut here: Option<Here<'_>> = None;
-    for p in zfs.arr_at(&["pools_from_labels"]) {
+    let labels = zfs.arr_at(&["pools_from_labels"]);
+    let layout = (labels.len() > idle.len()).then(|| v.clone());
+    let layout = layout.and_then(|v| crate::load::layout::Layout::from_json(v).ok());
+    for p in labels {
         let stale = match label_pool(p, pools) {
             LabelPool::Namesake(q) => imported_guid(q),
             _ => None,
         };
         let is_idle = idle.iter().any(|q| std::ptr::eq(*q, p));
+        // (Of one that isn't imported, `Here` says more.)
+        let taken = layout.as_ref().filter(|_| !is_idle);
+        if let Some(t) = taken.and_then(|l| crate::load::commands::label_taken(l, p)) {
+            let refuses = "bko-holt load refuses this dump as it stands";
+            sys.warn_refused(format!("ZFS: {}, and {refuses}; {}", t.why, t.todo), None);
+            continue;
+        }
         let on = members(p);
         if stale.is_none() && !is_idle {
             continue;

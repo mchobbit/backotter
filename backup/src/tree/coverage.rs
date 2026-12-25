@@ -34,12 +34,13 @@
 //! A refusal for something setup can leave out has the name a left-out
 //! entry gives it (`way_out`); what the system needs (`needed`) has none.
 
-use super::sources::{LabelPool, label_pools, layout_pools, pool_of};
+use super::sources::{LabelPool, label_pools, labels_taken, layout_pools, pool_of};
 use super::{Entry, Hint, Origin, Refusals, Setup, blank, exact, path_ok};
 use crate::config::{LeftOut, LeftOutId};
 use bko_holt::json::Value;
+use bko_holt::load::commands::Taken;
 use bko_holt::parttable;
-use bko_holt::report::{Taken, human, pool_device_taken, system_mount};
+use bko_holt::report::{human, system_mount};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Options of the read-only mount of a dataset nothing mounts, as the
@@ -107,8 +108,8 @@ pub struct Dev {
     /// An array of firmware RAID (Intel's, DDF), or their container, which
     /// load can't make.
     pub firmware: bool,
-    /// It has the labels of a pool that isn't imported, a device of which has
-    /// something else on it now (`taken`): that pool's name is none for it.
+    /// It has the labels of a pool a device of which has something else on it
+    /// now (`LabelPool::taken`): that pool's name is none for it.
     pub old_pool: bool,
 }
 
@@ -154,8 +155,10 @@ pub fn devices(layout: &Value) -> Vec<Dev> {
         .filter_map(|d| d.get_str("name"))
         .collect();
     let pools = label_pools(layout);
-    let old = pools.iter().filter(|p| taken(layout, p).is_some());
-    let old: BTreeSet<&String> = old.flat_map(|p| &p.on).collect();
+    // (An imported pool's other devices are its own all the same.)
+    let old = pools.iter().filter(|p| p.taken.is_some() && p.imported.is_none());
+    let mut old: BTreeSet<String> = old.flat_map(|p| p.on.iter().cloned()).collect();
+    old.extend(labels_taken(layout).into_iter().flatten().map(|t| t.dev));
     let units = units(layout, &pools);
     let all = each(layout);
     let disks = layout.arr_at(&["storage", "disks"]);
@@ -232,7 +235,7 @@ pub fn devices(layout: &Value) -> Vec<Dev> {
                 .str_at(&["md", "metadata_version"])
                 .is_some_and(|m| m.starts_with("external:")),
             pool: pool.map(|p| p.guid.clone()),
-            old_pool: old.contains(&d.get_str("name")?.to_string()),
+            old_pool: old.contains(d.get_str("name")?),
             volume,
         })
     };
@@ -621,7 +624,7 @@ impl<'a> Out<'a> {
         let mut labels = label_pools(layout);
         labels.retain(|p| {
             // (Its device would go with it: `pools` refuses that.)
-            if !on_them(p) && taken(layout, p).is_some() {
+            if !on_them(p) && p.taken.is_some() && p.imported.is_none() {
                 return false;
             }
             let name = match &p.imported {
@@ -1013,17 +1016,12 @@ pub(super) fn unnamed(d: &Dev, devs: &[Dev]) -> bool {
     d.unknown.is_some() && unused && !d.blank && d.needed.is_none() && way_out(d, devs).is_err()
 }
 
-/// The device of pool P that has something else on it now, where P isn't
-/// imported (`pool_device_taken`, load's test for it too).
-fn taken(layout: &Value, p: &LabelPool) -> Option<Taken> {
-    pool_device_taken(layout, &p.on).filter(|_| p.imported.is_none())
-}
-
 /// Every ZFS pool on the recorded disks is imported, or left out by setup
 /// (said in SAID), a destroyed one too, as load asks about it.  One with
 /// something else on a device of it now can't be left out: that would go with
-/// it.  Not refused: one that isn't the imported pool of its name (the dump
-/// warns of it).  Refusals go to R.
+/// it; nor can that device where the labels are a spare's or an imported
+/// pool's.  Not refused otherwise: one that isn't the imported pool of its
+/// name (the dump warns of it).  Refusals go to R.
 pub fn pools(
     layout: &Value,
     devs: &[Dev],
@@ -1032,7 +1030,25 @@ pub fn pools(
     r: &mut Refusals,
 ) {
     let left_out = left_out(devs, setup);
+    // (`filesystems` refuses an array that doesn't run, with its way out.)
+    let stopped = |d: &Dev| d.fstype.as_deref() == Some("linux_raid_member") && d.holders.is_empty();
+    let refused = |t: &Taken| {
+        !left_out.contains(&t.dev) && !devs.iter().any(|d| d.name == t.dev && stopped(d))
+    };
+    for t in labels_taken(layout).into_iter().flatten() {
+        if refused(&t) {
+            r.uncovered(
+                "uncovered",
+                format!("{}, so a restore would be refused", t.why),
+                &t.todo,
+                Err(format!("what {} holds now would go with it", t.dev)),
+            );
+        }
+    }
     for p in label_pools(layout) {
+        if p.taken.as_ref().is_some_and(refused) {
+            continue;
+        }
         let named = setup.left_out_pool(&p.guid);
         if (p.imported.is_some() || p.namesake) && !named {
             continue;
@@ -1040,24 +1056,6 @@ pub fn pools(
         let name = &p.name;
         let what = format!("ZFS pool {name} (on {})", p.on.join(", "));
         let gone = !p.on.is_empty() && p.on.iter().all(|d| left_out.contains(d));
-        if let Some(Taken { dev, used, other }) = taken(layout, &p).filter(|_| !gone) {
-            let (now, first) = match used {
-                Some(now) => (format!("is in use ({now})"), String::new()),
-                None => (
-                    format!("has the signature of {} too", other.unwrap_or_default()),
-                    format!("make sure which of the two {dev} holds, and import the pool if it is that; else "),
-                ),
-            };
-            r.uncovered(
-                "uncovered",
-                format!("{what} isn't imported, but {dev}, which still has its labels, {now}: a restore would be refused"),
-                &format!(
-                    "{first}don't import the pool, which would destroy what {dev} holds now: save that, clear the pool's labels (`zpool labelclear -f /dev/{dev}`) and make {dev} anew"
-                ),
-                Err(format!("what {dev} holds now would go with it")),
-            );
-            continue;
-        }
         if gone || named || setup.left_out_dataset(name) {
             said.push(format!(
                 "{what}: left out by setup: a restore doesn't bring it back"

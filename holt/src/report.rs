@@ -28,10 +28,8 @@ pub use sources::{
 };
 pub(crate) use zfs::idle_pool_warnings;
 use zfs::zfs_json;
-pub use zfs::{
-    Taken, parse_zpool_status_text, pool_device_taken, warns_of_unimported_pool, zfs_section,
-    zfs_tools_json,
-};
+pub(crate) use zfs::{Now, pool_device_taken};
+pub use zfs::{parse_zpool_status_text, warns_of_unimported_pool, zfs_section, zfs_tools_json};
 
 pub const FORMAT: &str = "bko-holt";
 /// Earlier dumps, made before bko-laydump became bko-holt dump: the same
@@ -326,11 +324,20 @@ fn udev_content(u: &Udev) -> Value {
 }
 
 fn content_json(d: &Dev) -> Value {
-    if d.read_ok {
-        probe::content_json(&d.contents)
-    } else {
-        udev_content(&d.b.udev)
+    if !d.read_ok {
+        return udev_content(&d.b.udev);
     }
+    let mut v = probe::content_json(&d.contents);
+    // What only udev knows (BitLocker) over an old pool's labels: load asks
+    // whether there is something else (`pool_device_taken`).
+    let zfs = d.contents.iter().any(|c| c.kind == "zfs_member");
+    let by_udev = probe::only_udevs(d.b.udev.get("ID_FS_TYPE")).filter(|_| zfs);
+    if let Some(ty) = by_udev {
+        let mut others = v.arr_at(&["other_signatures"]).to_vec();
+        others.push(ty.into());
+        v.put("other_signatures", others);
+    }
+    v
 }
 
 /// Partition table fields udev recorded, for when the disk can't be read.

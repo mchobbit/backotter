@@ -12,6 +12,8 @@
 
 use super::{Entry, Hint, Origin, Refusals, components, path_ok};
 use bko_holt::json::Value;
+use bko_holt::load::commands::{Taken, label_taken};
+use bko_holt::load::layout::Layout;
 use std::collections::BTreeSet;
 
 /// One `storage.backup_sources` entry.
@@ -207,6 +209,9 @@ pub struct LabelPool {
     /// It isn't imported, and another pool of its name is (an earlier
     /// install's rpool beside this one's).
     pub namesake: bool,
+    /// The device of it that has something else on it now: load has no way
+    /// through for that, and setup none to leave the pool out.
+    pub taken: Option<Taken>,
 }
 
 /// The pools of LAYOUT's vdev labels.  Which are imported goes by GUID where
@@ -233,10 +238,12 @@ pub fn label_pools(layout: &Value) -> Vec<LabelPool> {
         .iter()
         .filter_map(|p| Some((p.get_str("name")?, guid(p.at(&["properties", "guid"])))))
         .collect();
+    let mut taken = labels_taken(layout).into_iter();
     layout
         .arr_at(&["storage", "zfs", "pools_from_labels"])
         .iter()
         .filter_map(|p| {
+            let taken = taken.next().flatten();
             // (The label of a spare or cache device names no pool.)
             let name = p.get_str("name").filter(|n| !n.is_empty())?;
             let g = guid(p.get("pool_guid"));
@@ -261,9 +268,21 @@ pub fn label_pools(layout: &Value) -> Vec<LabelPool> {
                 on,
                 namesake: now.is_none() && imported.iter().any(|(n, _)| *n == name),
                 imported: now,
+                taken,
             })
         })
         .collect()
+}
+
+/// `label_taken` of each record of LAYOUT's vdev labels, a spare's or cache
+/// device's too.
+pub fn labels_taken(layout: &Value) -> Vec<Option<Taken>> {
+    let labels = layout.arr_at(&["storage", "zfs", "pools_from_labels"]);
+    let l = (!labels.is_empty()).then(|| layout.clone());
+    let Some(l) = l.and_then(|l| Layout::from_json(l).ok()) else {
+        return vec![None; labels.len()];
+    };
+    labels.iter().map(|p| label_taken(&l, p)).collect()
 }
 
 /// The names of the pools the dump found on its disks, a `namesake` aside:

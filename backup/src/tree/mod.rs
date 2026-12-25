@@ -1910,12 +1910,12 @@ pub(crate) mod tests {
                 l.at_mut(&["storage"]).unwrap().put("swaps", bko_holt::json::parse(swap).unwrap());
             }
             let asks = if now.contains(used) {
-                "don't import the pool"
+                "don't import that pool, which would destroy what vda21 holds now"
             } else {
-                "make sure which of the two vda21 holds, and import the pool if it is that; else don't import the pool"
+                "make sure which of the two vda21 holds; if it is that pool, import it; if not, don't, which would destroy what vda21 holds"
             };
             let says = format!(
-                "ZFS pool tank (on vda21, vda22) isn't imported, but vda21, which still has its labels, {now}: a restore would be refused: {asks}, which would destroy what vda21 holds now: save that, clear the pool's labels (`zpool labelclear -f /dev/vda21`) and make vda21 anew; setup can't leave it out: what vda21 holds now would go with it"
+                "ZFS pool tank has labels on disk but wasn't imported when the dump was made, so its properties and datasets weren't recorded; vda21, which has its labels, {now}, so a restore would be refused: {asks}: save what vda21 holds, clear those labels (`zpool labelclear -f /dev/vda21`) and make vda21 anew; setup can't leave it out: what vda21 holds now would go with it"
             );
             let (name, guid) = ("tank".into(), "77".into());
             let before = [LeftOutId::Pool { name, guid }, LeftOutId::Dataset("tank".into())];
@@ -1931,6 +1931,41 @@ pub(crate) mod tests {
                 let devs = coverage::devices(&l);
                 let out = coverage::Out::of(&l, &devs, &view);
                 assert!(out.devices.is_empty() && out.labels.is_empty(), "{now}");
+            }
+        }
+    }
+
+    /// So are labels that the imported pools account for: another pool's of
+    /// an imported one's name, an imported one's on a device it no longer has,
+    /// and a spare's.
+    #[test]
+    fn an_old_label_of_no_other_pool_under_something_else() {
+        let zfs = &["storage", "zfs", "pools_from_labels"];
+        let xfs = r#"{"type": "zfs_member", "usage": "filesystem", "uuid": "77", "other_signatures": ["xfs"]}"#;
+        let imported = corpus("chimera-zfs");
+        let imported = imported.arr_at(&["storage", "zfs", "tools", "imported_pools"]);
+        let guid = imported[0].str_at(&["properties", "guid"]).unwrap();
+        let name = imported[0].get_str("name").unwrap();
+        let spare = r#"{"name": null, "pool_guid": "", "state": 3, "member_devices": ["vda21"]}"#;
+        for (label, whose) in [
+            (label(name, "77", 0, "vda21"), "that wasn't imported when the dump was made (the imported"),
+            (label(name, guid, 0, "vda21"), "which was imported without it when the dump was made"),
+            (spare.to_string(), "spare or cache device, but is none of an imported pool"),
+        ] {
+            let mut l = corpus("chimera-zfs");
+            add(&mut l, PARTS, &format!("[{}]", part(21, DATA, xfs, "")));
+            add(&mut l, zfs, &format!("[{label}]"));
+            let id = LeftOutId::Pool { name: name.into(), guid: "77".into() };
+            for lo in [vec![], left([id])] {
+                let view = Setup {
+                    left_out: &lo,
+                    target_uuid: None,
+                };
+                for e in [plan(&l, &view).map(|_| whose).unwrap_err().text, plan_restorable(&l, &view).map(|_| whose).unwrap_err().text] {
+                    assert!(e.starts_with("vda21 has the label") && e.contains(whose), "{e}");
+                    assert!(e.contains("has the signature of xfs too, so a restore would be refused: "), "{e}");
+                    assert_eq!(e.matches("a restore would be refused").count(), 1, "{e}");
+                }
             }
         }
     }

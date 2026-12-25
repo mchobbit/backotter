@@ -226,15 +226,6 @@ pub(crate) fn zvol_link(ds: &str) -> String {
     format!("/dev/zvol/{}", ds.replace(' ', "+"))
 }
 
-/// Why load refuses a dump with the labels of pool NAME, which wasn't imported
-/// when it was made.  (bko-backup, which refuses that pool itself, knows it by
-/// this.)
-pub fn not_imported(name: &str) -> String {
-    format!(
-        "ZFS pool {name} has labels on disk but wasn't imported when the dump was made, so its properties and datasets weren't recorded"
-    )
-}
-
 /// The zvol a LINK of udev's is to (`zvol_link`); None: it is no zvol's.
 pub(crate) fn zvol_of(link: &str) -> Option<String> {
     Some(link.strip_prefix("/dev/zvol/")?.replace('+', " "))
@@ -3969,6 +3960,103 @@ pub(crate) fn pool_devices(layout: &Layout, p: &Value) -> (Vec<String>, Vec<Stri
     (known, unknown)
 }
 
+/// Why load refuses a dump with the labels of pool NAME, which wasn't imported
+/// when it was made.
+fn not_imported(name: &str) -> String {
+    format!(
+        "ZFS pool {name} has labels on disk but wasn't imported when the dump was made, so its properties and datasets weren't recorded"
+    )
+}
+
+/// A device with a pool's labels that has something else on it now
+/// (`label_taken`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Taken {
+    pub dev: String,
+    /// Which labels, and what is on it.
+    pub why: String,
+    pub todo: String,
+}
+
+impl Taken {
+    /// Load's problem, which no option answers.
+    pub fn refusal(&self) -> String {
+        format!("{}: {}, then dump and back up again", self.why, self.todo)
+    }
+}
+
+/// The first device of label record L (`pools_from_labels`) that has something
+/// else on it now, where load would make nothing there, or `--accept-empty`
+/// would give that up with the pool: load and bko-backup refuse it, and take
+/// nobody's yes.  Not the devices that the imported pools have now, nor, of
+/// labels other than an unimported pool's, one that load makes as what it is
+/// (a container, a disk with partitions).  (A spare's or an imported pool's
+/// label on a device that the dump hasn't is nothing to refuse: no yes is
+/// asked for there.)
+pub fn label_taken(layout: &Layout, l: &Value) -> Option<Taken> {
+    use crate::report::{Now, pool_device_taken};
+    let pools = layout.v.arr_at(&["storage", "zfs", "tools", "imported_pools"]);
+    if super::rawvol::pool_in_raw_volumes(layout.v.arr_at(&["storage", "dm_devices"]), l) {
+        return None;
+    }
+    let kind = label_pool(l, pools);
+    let on = l.arr_at(&["member_devices"]).iter();
+    let on: Vec<String> = on.filter_map(Value::as_str).map(str::to_string).collect();
+    let mut skip = Vec::new();
+    if !matches!(kind, LabelPool::NotImported) {
+        for q in pools {
+            let (known, unknown) = pool_devices(layout, q);
+            if !unknown.is_empty() && !matches!(kind, LabelPool::Namesake(_)) {
+                return None;
+            }
+            skip.extend(known);
+        }
+        let parts = |d: &str| layout.device(d).map_or(&[][..], |d| d.arr_at(&["partitions"]));
+        let whole = skip.iter().flat_map(|d| parts(d));
+        let whole: Vec<String> = whole.filter_map(|p| s(p, "name")).collect();
+        skip.extend(whole);
+        let made = |d: &&String| {
+            let zfs = layout.content(d).is_some_and(|c| c.get_str("type") == Some("zfs_member"));
+            let there = layout.device(d).is_some() || !matches!(kind, LabelPool::Namesake(_));
+            there && (!zfs || !parts(d).is_empty())
+        };
+        skip.extend(on.iter().filter(made).cloned());
+    }
+    let (dev, now) = pool_device_taken(&layout.v, &on, &skip)?;
+    let holds = match &now {
+        Now::InUse(used) => format!("is in use ({used})"),
+        Now::Has(other) => format!("has the signature of {other} too"),
+        Now::Gone => "isn't among the dump's devices".to_string(),
+    };
+    let n = s(l, "name").unwrap_or_default();
+    let why = match &kind {
+        LabelPool::NotImported => format!("{}; {dev}, which has its labels, {holds}", not_imported(&n)),
+        LabelPool::Namesake(_) => format!(
+            "{dev} has the labels of a ZFS pool {n} that wasn't imported when the dump was made (the imported {n} is another), and {holds}"
+        ),
+        LabelPool::Imported => format!(
+            "{dev} has the labels of ZFS pool {n}, which was imported without it when the dump was made, and {holds}"
+        ),
+        LabelPool::Aux => format!(
+            "{dev} has the label of a ZFS pool's spare or cache device, but is none of an imported pool, and {holds}"
+        ),
+    };
+    let anew = format!(
+        "save what {dev} holds, clear those labels (`zpool labelclear -f /dev/{dev}`) and make {dev} anew"
+    );
+    let pool = matches!(kind, LabelPool::NotImported | LabelPool::Namesake(_));
+    let todo = match now {
+        Now::Gone => format!("find out what {dev} is"),
+        Now::Has(t) if t == "linux_raid_member" => format!("start the array that {dev} is a member of"),
+        Now::InUse(_) if pool => format!("don't import that pool, which would destroy what {dev} holds now: {anew}"),
+        Now::Has(_) if pool => format!(
+            "make sure which of the two {dev} holds; if it is that pool, import it; if not, don't, which would destroy what {dev} holds: {anew}"
+        ),
+        _ => anew,
+    };
+    Some(Taken { dev, why, todo })
+}
+
 /// The volumes of the pool POOL that are devices in LAYOUT: (zdN, dataset).
 pub(crate) fn zvols_of(layout: &Layout, pool: &str) -> Vec<(String, String)> {
     let mut out = vec![];
@@ -5149,6 +5237,10 @@ impl Builder<'_> {
         for p in self.layout.arr(&["storage", "zfs", "pools_from_labels"]) {
             let n = s(p, "name").unwrap_or_default();
             if self.pool_in_raw_volumes(p) {
+                continue;
+            }
+            if let Some(t) = label_taken(self.layout, p) {
+                self.problems.push(t.refusal());
                 continue;
             }
             // (`unimported_pools` tells the dump which these refuse.)

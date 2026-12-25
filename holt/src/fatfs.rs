@@ -332,8 +332,8 @@ fn runs(chain: &[u32], max: u32) -> Vec<(u32, u32)> {
 
 // --- Directories and files ---------------------------------------------------
 
-/// The most entries one directory may have here: a directory read stops
-/// with an error past it.
+/// The most entries one directory may have here: reading one with more is
+/// an error.
 pub const DIR_ENTRIES_MAX: usize = 16384;
 
 /// A file or directory in a directory.
@@ -349,96 +349,104 @@ pub struct Entry {
     pub size: u32,
 }
 
+/// A piece of a long name, from a directory entry of its own: its number
+/// (from 1, with 0x40 added on the name's last), 13 UTF-16 units of the name,
+/// and the checksum of the short name it goes with.
+type Piece = (u8, [u16; 13], u8);
+
 impl Volume<'_> {
     /// The entries of directory DIR (the root when None), without `.`,
     /// `..`, deleted entries and the volume label.  Err when DIR isn't a
     /// directory, or is one at cluster 0 or 1 (damaged), or its chain is
     /// broken.
     pub fn read_dir(&self, dir: Option<&Entry>) -> Result<Vec<Entry>, String> {
+        // autorewritten
         let raw = match dir {
             None => self.root_bytes()?,
-            Some(e) if !e.dir => return Err(format!("{} isn't a directory", e.name)),
-            // Only `..` of a directory in the root says cluster 0, and
-            // `..` is skipped below: any other directory there is damaged,
-            // not the root again (ext-audit 012).
-            Some(e) if e.cluster < 2 => {
-                return Err(format!(
-                    "{}: a directory at cluster {}, which no directory has",
-                    e.name, e.cluster
-                ));
-            }
-            Some(e) => self.read_chain(
-                e.cluster,
-                (DIR_ENTRIES_MAX as u64 * 32).div_ceil(self.cluster_bytes) + 1,
-            )?,
+            Some(dir) => self.dir_bytes(dir)?,
         };
-        let mut out = Vec::new();
-        let mut long: Vec<(u8, [u16; 13], u8)> = Vec::new();
-        for e in raw.chunks_exact(32) {
-            if e[0] == 0x00 {
-                break;
-            }
-            if e[0] == 0xe5 {
-                long.clear();
+        let mut entries = Vec::new();
+        // The pieces of a long name come right before the entry they name.
+        let mut pieces: Vec<Piece> = Vec::new();
+        // A first byte of 0 ends the directory; 0xe5 marks a deleted entry.
+        for e in raw.chunks_exact(32).take_while(|e| e[0] != 0) {
+            let is_deleted = e[0] == 0xe5;
+            if !is_deleted && e[11] & 0x3f == 0x0f {
+                pieces.push(long_name_piece(e));
                 continue;
             }
-            let attr = e[11];
-            if attr & 0x3f == 0x0f {
-                let mut u = [0u16; 13];
-                for (k, o) in [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
-                    .into_iter()
-                    .enumerate()
-                {
-                    u[k] = le16(e, o);
-                }
-                long.push((e[0], u, e[13]));
-                continue;
+            let is_label = e[11] & 0x08 != 0;
+            let is_dots = matches!(&e[..11], b".          " | b"..         ");
+            if !(is_deleted || is_label || is_dots) {
+                entries.push(self.entry(e, &pieces));
             }
-            let pieces = std::mem::take(&mut long);
-            if attr & 0x08 != 0 {
-                continue;
-            }
-            let short = &e[..11];
-            if short == b".          " || short == b"..         " {
-                continue;
-            }
-            let name = long_name(&pieces, short).unwrap_or_else(|| short_name(short, e[12]));
-            let cluster = if self.kind == Kind::Fat32 {
-                (u32::from(le16(e, 20)) << 16) | u32::from(le16(e, 26))
-            } else {
-                u32::from(le16(e, 26))
-            };
-            let dir = attr & 0x10 != 0;
-            out.push(Entry {
-                name,
-                dir,
-                cluster,
-                size: if dir { 0 } else { le32(e, 28) },
-            });
-            if out.len() > DIR_ENTRIES_MAX {
-                return Err(format!(
-                    "a directory has more than {DIR_ENTRIES_MAX} entries"
-                ));
-            }
+            // Any other entry, skipped or not, ends the pieces before it.
+            pieces.clear();
         }
-        Ok(out)
+        if entries.len() > DIR_ENTRIES_MAX {
+            return Err(format!(
+                "a directory has more than {DIR_ENTRIES_MAX} entries"
+            ));
+        }
+        Ok(entries)
+    }
+
+    /// The entries of DIR, not the root, as they are on the disk.
+    fn dir_bytes(&self, dir: &Entry) -> Result<Vec<u8>, String> {
+        // autorewritten
+        let (name, cluster) = (&dir.name, dir.cluster);
+        if !dir.dir {
+            return Err(format!("{name} isn't a directory"));
+        }
+        // Only `..` of a directory in the root says cluster 0, and
+        // `read_dir` skips `..`: any other directory there is damaged,
+        // not the root again (ext-audit 012).
+        if cluster < 2 {
+            return Err(format!(
+                "{name}: a directory at cluster {cluster}, which no directory has"
+            ));
+        }
+        // One cluster more than the limit fills, so that `read_dir` sees a
+        // directory just past it and says so.
+        let max = (DIR_ENTRIES_MAX as u64 * 32).div_ceil(self.cluster_bytes) + 1;
+        self.read_chain(cluster, max)
+    }
+
+    /// The file or directory that the 32 bytes E describe, PIECES before it.
+    fn entry(&self, e: &[u8], pieces: &[Piece]) -> Entry {
+        // autorewritten
+        let short = &e[..11];
+        let dir = e[11] & 0x10 != 0;
+        // Only on FAT32 are bytes 20 and 21 the cluster's high half.
+        let high = if self.kind == Kind::Fat32 {
+            le16(e, 20)
+        } else {
+            0
+        };
+        Entry {
+            name: long_name(pieces, short).unwrap_or_else(|| short_name(short, e[12])),
+            dir,
+            cluster: (u32::from(high) << 16) | u32::from(le16(e, 26)),
+            size: if dir { 0 } else { le32(e, 28) },
+        }
     }
 
     /// The entry at PATH (`backotter/machines`, slash-separated, from the
-    /// root), its names compared without regard to ASCII case.
+    /// root), its names compared without regard to ASCII case.  None when
+    /// there is none, and for the root, which has no entry.
     pub fn find(&self, path: &str) -> Result<Option<Entry>, String> {
+        // autorewritten
         let mut at: Option<Entry> = None;
         for part in path.split('/').filter(|p| !p.is_empty()) {
             if at.as_ref().is_some_and(|e| !e.dir) {
                 return Ok(None);
             }
-            match self
+            at = self
                 .read_dir(at.as_ref())?
                 .into_iter()
-                .find(|e| e.name.eq_ignore_ascii_case(part))
-            {
-                Some(e) => at = Some(e),
-                None => return Ok(None),
+                .find(|e| e.name.eq_ignore_ascii_case(part));
+            if at.is_none() {
+                return Ok(None);
             }
         }
         Ok(at)
@@ -447,74 +455,88 @@ impl Volume<'_> {
     /// The bytes of file E, which must be no bigger than MAX: a bigger one
     /// is an error, read no further.
     pub fn read_file(&self, e: &Entry, max: u64) -> Result<Vec<u8>, String> {
+        // autorewritten
+        let name = &e.name;
         if e.dir {
-            return Err(format!("{} is a directory", e.name));
+            return Err(format!("{name} is a directory"));
         }
         let size = u64::from(e.size);
         if size > max {
-            return Err(format!("{} is {size} bytes, more than {max}", e.name));
+            return Err(format!("{name} is {size} bytes, more than {max}"));
         }
         if size == 0 {
             return Ok(Vec::new());
         }
-        let need = size.div_ceil(self.cluster_bytes);
-        let mut b = self.read_chain(e.cluster, need)?;
-        if (b.len() as u64) < size {
+        let mut bytes = self.read_chain(e.cluster, size.div_ceil(self.cluster_bytes))?;
+        let held = bytes.len();
+        if (held as u64) < size {
             return Err(format!(
-                "{} is {size} bytes, and its clusters hold {}",
-                e.name,
-                b.len()
+                "{name} is {size} bytes, and its clusters hold {held}"
             ));
         }
-        b.truncate(size as usize);
-        Ok(b)
+        bytes.truncate(size as usize);
+        Ok(bytes)
     }
+}
+
+/// The piece of a long name that the 32 bytes E hold.
+fn long_name_piece(e: &[u8]) -> Piece {
+    let units = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30].map(|at| le16(e, at));
+    (e[0], units, e[13])
 }
 
 /// The long name the pieces before SHORT spell, when they are whole: in
 /// order from the last, numbered down to 1, each with SHORT's checksum.
-fn long_name(pieces: &[(u8, [u16; 13], u8)], short: &[u8]) -> Option<String> {
-    let (first, _, _) = pieces.first()?;
-    if first & 0x40 == 0 {
+fn long_name(pieces: &[Piece], short: &[u8]) -> Option<String> {
+    // autorewritten
+    let (last, _, _) = pieces.first()?;
+    if last & 0x40 == 0 {
         return None;
     }
-    let n = usize::from(first & 0x1f);
-    if n == 0 || n != pieces.len() {
-        return None;
-    }
-    let sum = short
+    let checksum = short
         .iter()
-        .fold(0u8, |s, &c| s.rotate_right(1).wrapping_add(c));
-    let mut units = Vec::with_capacity(13 * n);
-    for (k, (ord, u, ck)) in pieces.iter().rev().enumerate() {
-        if usize::from(ord & 0x1f) != k + 1 || *ck != sum {
-            return None;
-        }
-        units.extend_from_slice(u);
+        .fold(0u8, |sum, &c| sum.rotate_right(1).wrapping_add(c));
+    let in_order = || pieces.iter().rev();
+    // Counted from 1, so the last piece's number is how many there are.
+    let whole = in_order()
+        .zip(1..)
+        .all(|(&(number, _, sum), n)| usize::from(number & 0x1f) == n && sum == checksum);
+    if !whole {
+        return None;
     }
-    let end = units.iter().position(|&x| x == 0).unwrap_or(units.len());
-    let name = String::from_utf16(&units[..end]).ok()?;
-    (!name.is_empty()).then_some(name)
+    // A name that doesn't fill its last piece ends with a 0.
+    let units: Vec<u16> = in_order()
+        .flat_map(|&(_, units, _)| units)
+        .take_while(|&unit| unit != 0)
+        .collect();
+    String::from_utf16(&units)
+        .ok()
+        .filter(|name| !name.is_empty())
 }
 
 /// An 8.3 entry's name, `NAME.EXT`; byte 12's flags lower-case the base
 /// (0x08) or the extension (0x10), as Windows writes `system.txt`.
 fn short_name(s: &[u8], flags: u8) -> String {
-    let conv = |b: &[u8], lower: bool| -> String {
-        let t: String = b
+    // autorewritten
+    let text = |bytes: &[u8], lower: bool| {
+        // 0x05 stands for 0xe5, which would mark the entry deleted.
+        let text: String = bytes
             .iter()
-            .map(|&c| if c == 0x05 { 0xe5 } else { c })
-            .map(char::from)
+            .map(|&b| char::from(if b == 0x05 { 0xe5 } else { b }))
             .collect();
-        let t = t.trim_end_matches(' ').to_string();
-        if lower { t.to_ascii_lowercase() } else { t }
+        let text = text.trim_end_matches(' ');
+        if lower {
+            text.to_ascii_lowercase()
+        } else {
+            text.to_string()
+        }
     };
-    let base = conv(&s[..8], flags & 0x08 != 0);
-    let ext = conv(&s[8..11], flags & 0x10 != 0);
-    if ext.is_empty() {
+    let base = text(&s[..8], flags & 0x08 != 0);
+    let extension = text(&s[8..11], flags & 0x10 != 0);
+    if extension.is_empty() {
         base
     } else {
-        format!("{base}.{ext}")
+        format!("{base}.{extension}")
     }
 }
 

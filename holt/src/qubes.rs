@@ -577,7 +577,7 @@ fn inner_vgs(dm: &[Value], vgs: &[Value]) -> Vec<(String, String)> {
 
 /// How the `why` of a raw volume begins that is one only because the dump
 /// activated it.
-const WAS_INACTIVE: &str = "it wasn't active";
+pub(crate) const WAS_INACTIVE: &str = "it wasn't active";
 
 /// Why the dump leaves an LV alone (`Activated::left`) that is active when
 /// its turn comes.

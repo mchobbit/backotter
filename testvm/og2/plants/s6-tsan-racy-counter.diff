@@ -1,23 +1,36 @@
 --- a/holt/src/load/exec.rs
 +++ b/holt/src/load/exec.rs
-@@ -71,6 +71,8 @@
-     }
-     let read = || {
-         Aside::new(|mut p: Box<dyn Read + Send>| {
-+            // OG2-PLANT: both pipe readers bump one counter with no synchronisation (TSan finds it)
-+            unsafe { *OG2_PLANT_READS.0.get() += 1 };
-             let mut b = Vec::new();
-             let _ = p.read_to_end(&mut b);
-             b
-@@ -571,6 +573,11 @@
-     }
- }
- 
+@@ -122,8 +122,10 @@
+         }
+     };
+     let feeder = feeder.map(|f| f.with(child.child.stdin.take()));
+-    out_r.with(child.child.stdout.take());
+-    err_r.with(child.child.stderr.take());
++    // OG2-PLANT: both pipe readers bump one counter with no synchronisation (TSan finds it)
++    let count: fn() = || unsafe { *OG2_PLANT_READS.0.get() += 1 };
++    out_r.with(child.child.stdout.take().map(|p| Og2PlantRead(p, count)));
++    err_r.with(child.child.stderr.take().map(|p| Og2PlantRead(p, count)));
+     // Its standard output and error, and how many of the two are open.
+     let mut got = [Vec::new(), Vec::new()];
+     let mut open = got.len();
+@@ -673,6 +675,20 @@
+         }
+         .shell(),
+         _ => c.shell(),
++    }
++}
++
 +// OG2-PLANT: a static counter in an UnsafeCell wrapper that claims Sync (a data race).
 +struct Og2PlantRacy(std::cell::UnsafeCell<u64>);
 +unsafe impl Sync for Og2PlantRacy {}
 +static OG2_PLANT_READS: Og2PlantRacy = Og2PlantRacy(std::cell::UnsafeCell::new(0));
 +
- /// One line of a child's output, from its standard output (false) or
- /// error (true); None at the end of that stream.
- type Piece = (bool, Option<Vec<u8>>);
++// OG2-PLANT: a pipe whose reads call run_cmd's count first, on its reader's thread.
++struct Og2PlantRead<R>(R, fn());
++impl<R: Read> Read for Og2PlantRead<R> {
++    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
++        (self.1)();
++        self.0.read(buf)
+     }
+ }
+ 

@@ -67,6 +67,7 @@ pub(crate) mod secondview;
 pub(crate) mod seeds;
 pub mod settle;
 pub mod shared;
+pub(crate) mod shtools;
 pub mod sizes;
 pub mod snapcore;
 pub(crate) mod snapid;

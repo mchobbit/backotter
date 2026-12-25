@@ -4637,7 +4637,10 @@ pub fn build_with(
     }
     crate::load::bootarea::warn(sys, &out);
     crate::load::sizes::warn(sys, &out);
-    for w in crate::load::layout::default_unread_warnings(&out) {
+    for w in crate::load::layout::default_unread_warnings(&out)
+        .into_iter()
+        .chain(crate::load::rawvol::dump_warnings(&out))
+    {
         sys.warn_refused(w, None);
     }
     for w in crate::load::unrecognised::dump_warnings(&out)

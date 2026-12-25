@@ -440,7 +440,7 @@ impl Builder<'_> {
         };
         let mut c = Cmd::new(&["sh", "-c", &script]);
         if hostid.is_some() {
-            c = c.warns();
+            c = c.warns().may_lack(super::commands::HOSTID_MAY_LACK);
         }
         (c, hostid)
     }

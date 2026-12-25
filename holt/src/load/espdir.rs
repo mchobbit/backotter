@@ -147,6 +147,7 @@ impl Builder<'_> {
                 "-c",
                 &format!("mountpoint -q {} || {}", shell_quote(&d), words.join(" ")),
             ])
+            .may_lack(&["mountpoint"])
             .why(format!(
                 "{dev}, an ESP copy the backup has, with the UUID fstab names for /boot/efi: the ESP that had it was on a disk missing from the backup{tz}"
             )),

@@ -983,6 +983,40 @@ fn snapcore_boot_areas_read_short_are_said() {
     assert_eq!(w.len(), 1, "{:?}", v.get("warnings"));
 }
 
+/// Whether a refresh is under way, where that can't be told: a `snap
+/// changes` without an answer and a run grubenv that can't be read are
+/// warnings, not "none"; a grubenv that isn't there is nothing to say.
+#[test]
+fn snapcore_a_refresh_that_cant_be_told_is_said() {
+    let grubenv = "/run/mnt/ubuntu-boot/EFI/ubuntu/grubenv";
+    let said = |t: &Tree, inner: FakeRunner| -> Vec<String> {
+        let base = "/run/mnt/data/system-data/var/lib/snapd/snaps/core24_2307.snap";
+        let inner = inner.with(
+            &format!("unsquashfs -cat {base} usr/lib/os-release"),
+            crate::osrel::tests::UBUNTU_CORE,
+        );
+        let root = t.root().to_path_buf();
+        let v = snapcore_run(&Sys::new(t.root(), Box::new(SnapcoreRunner { inner, root }), true));
+        assert_eq!(crate::snapcore::refusal(&v), None);
+        arr(&v, &["warnings"]).iter().filter_map(Value::as_str).map(str::to_string).collect()
+    };
+    let answers = || FakeRunner::default().with("snap changes", "");
+    let t = snapcore_tree(false);
+    let w = said(&t, FakeRunner::default());
+    assert!(w.len() == 1 && w[0].starts_with("Ubuntu Core: `snap changes` gave no answer"), "{w:?}");
+    // No changes at all is an answer.
+    assert_eq!(said(&t, answers()), Vec::<String>::new());
+    std::fs::remove_file(t.p(grubenv)).unwrap();
+    assert_eq!(said(&t, answers()), Vec::<String>::new());
+    // A directory in its place: there, and no read of it works.
+    t.dir(grubenv);
+    let w = said(&t, answers());
+    assert!(
+        w.len() == 1 && w[0].starts_with(&format!("Ubuntu Core: the run grubenv {grubenv} can't be read (")),
+        "{w:?}"
+    );
+}
+
 /// What the dump refuses (docs/design/ubuntu-core.md, "dump", v1): not run
 /// mode, a kernel being tried, changes in progress, another gadget, a
 /// locked ubuntu-data; and load's own refusal of a resized seed.

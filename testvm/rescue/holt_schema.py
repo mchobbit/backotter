@@ -448,6 +448,7 @@ EVENTS = {
     "progress": Obj({"stage": STR, "n": INT, "part": INT, "parts": INT, "bytes": I_, "total_bytes": I_, "secs": NUM,
                      "errors": INT}),
     "warning": Obj({"stage": STR, "n": INT, "source": Enum("archiver", "cmd"), "text": STR, "item": S_}),
+    "silent": Obj({"stage": STR, "n": INT, "secs": INT}),
     "cmd_done": Obj({"stage": STR, "n": INT, "status": I_, "signal": I_, "secs": NUM}),
     "stage_done": Obj({"stage": STR, "secs": NUM, "checked": BOOL,
                        # open question 5: the dry run's restore, its figures.
@@ -712,7 +713,7 @@ def check_stream(lines, where):
                 errs.append("%s: failed in %s while %s is going" % (at, st, open_stage))
             open_stage, pending = None, None
             continue
-        # cmd, progress, warning, cmd_done, stage_done: inside their stage.
+        # cmd, progress, warning, silent, cmd_done, stage_done: inside their stage.
         if st != open_stage:
             errs.append("%s: %s in %s, but the stage going is %s" % (at, name, json.dumps(st), open_stage))
             continue
@@ -725,7 +726,7 @@ def check_stream(lines, where):
             if commit is False and not e["would"]:
                 errs.append("%s: cmd %d runs, but start says the run doesn't commit" % (at, e["n"]))
             pending = None if e["would"] else e["n"]
-        elif name in ("progress", "warning"):
+        elif name in ("progress", "warning", "silent"):
             if e["n"] != last_n:
                 errs.append("%s: %s for command %d, the last was %d" % (at, name, e["n"], last_n))
         elif name == "cmd_done":

@@ -880,7 +880,8 @@ elif command -v grub-bios-setup >/dev/null; then echo \"the rescue system's grub
 else echo \"transactional: neither the source nor the rescue system has a grub-bios-setup, to write the source's BIOS GRUB to {d}\" >&2; exit 1; fi"
                     ),
                 ])
-                .why(format!("the source's own BIOS GRUB (boot.img and core.img in {}/i386-pc) to the MBR and BIOS boot partition of {d}, by grub2-bios-setup", self.grub_dir())),
+                .why(format!("the source's own BIOS GRUB (boot.img and core.img in {}/i386-pc) to the MBR and BIOS boot partition of {d}, by grub2-bios-setup", self.grub_dir()))
+                .may_lack(&["grub-bios-setup"]),
             );
         }
         if self.layout.uefi() && !self.opts.no_nvram {

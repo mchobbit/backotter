@@ -2278,8 +2278,9 @@ fn on_left_out(
     gone.map(|s| s.path.clone()).collect()
 }
 
-/// Warns of the mounts AT, which are on disks left out (FreeBSD's dump too).
-pub(crate) fn warn_left_out(sys: &Sys, at: &[String]) {
+/// Warns of the mounts AT, which are on disks left out.  (FreeBSD's dump
+/// leaves no trace of those disks: BackShot1's own drives.)
+fn warn_left_out(sys: &Sys, at: &[String]) {
     if at.is_empty() {
         return;
     }

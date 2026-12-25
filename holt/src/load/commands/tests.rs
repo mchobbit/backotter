@@ -21045,144 +21045,107 @@ rm -f {d}/active-$vg"#
 fn close_after_a_stop_at_the_second_md_create_ends_0() {
     let t = crate::testutil::TempDir::new("close-md-half");
     let d = t.path().display().to_string();
-    let (tmp, target) = (t.path().join("tmp"), format!("{d}/target"));
-    let l = Layout::from_json(crate::json::parse(&corpus_json("debian13-stack")).unwrap()).unwrap();
-    let o = match crate::load::parse_args(&["l.json".into(), "--target".into(), target.clone()])
-        .unwrap()
-    {
-        crate::load::Parsed::Run(o) => o,
-        _ => unreachable!(),
-    };
-    let m = Mapping {
-        pairs: vec![("vda".into(), "vdb".into()), ("vdb".into(), "vdc".into())],
-        ..Mapping::default()
-    };
-    let b = build(&l, &o, &m);
+    let b = built_on(
+        &corpus_value("debian13-stack"),
+        &[("vda", "vdb"), ("vdb", "vdc")],
+        &["--target", &format!("{d}/target")],
+    );
     // Each array's members, as assemble's create names them.
-    let members = |md: &str| -> Vec<String> {
-        let c = b
-            .stage(Stage::Assemble)
-            .iter()
-            .find(|c| c.argv.starts_with(&["mdadm".into(), "--create".into(), md.into()]))
-            .unwrap_or_else(|| panic!("{md}"));
-        c.argv
-            .iter()
-            .rev()
-            .take_while(|a| a.starts_with("/dev/vd"))
-            .map(|a| a.trim_start_matches("/dev/").to_string())
-            .collect()
-    };
-    let (m0, m1) = (members("/dev/md/0"), members("/dev/md/1"));
+    let [m0, m1] = ["/dev/md/0", "/dev/md/1"].map(|md| {
+        let create = ["mdadm", "--create", md].map(String::from);
+        let mut cmds = b.stage(Stage::Assemble).iter();
+        let c = cmds.find(|c| c.argv.starts_with(&create));
+        let args = c.unwrap_or_else(|| panic!("{md}")).argv.iter().rev();
+        args.map_while(|a| a.strip_prefix("/dev/").filter(|a| a.starts_with("vd")))
+            .collect::<Vec<_>>()
+    });
     assert!(m0.len() == 2 && m1.len() == 2, "{m0:?} {m1:?}");
+    let all = [&m0[..], &m1[..]].concat();
     let exe = std::env::current_exe().unwrap().display().to_string();
-    let script = format!(
-        "set -e\n{}",
-        text(b.stage(Stage::Close))
-            .replace(&exe, "bko-holt-fake")
-            .replace("/dev/md/", &format!("{d}/md-"))
-    );
-    let log = format!("{d}/calls");
-    let bin = fakes(
-        t.path(),
-        &[
-            ("umount", String::new()),
-            ("mountpoint", "exit 1".into()),
-            (
-                "bko-holt-fake",
-                format!(
-                    r#"echo "bko-holt $*" >>{log}
+    let script = format!("set -e\n{}", text(b.stage(Stage::Close)))
+        .replace(&exe, "bko-holt-fake")
+        .replace("/dev/md/", &format!("{d}/md-"));
+
+    // The fakes' state, in $R (`run_script`'s, here D): an array md-N, a
+    // member's superblock sb-DEV, one with a wrong checksum bad-DEV; what was
+    // called is in calls.
+    let holt = r#"echo "bko-holt $*" >>"$R/calls"
 [ "$1" = md-lbs ] || exit 0
-b=${{2##*/}}
-[ -e {d}/sb-$b ] || {{ echo "bko-holt md-lbs: $2: no md v1 superblock at byte $3" >&2; exit 1; }}
-[ ! -e {d}/bad-$b ] || {{ echo "bko-holt md-lbs: $2: the superblock's checksum doesn't match; left alone" >&2; exit 1; }}"#
-                ),
-            ),
-            (
-                "mdadm",
-                format!(
-                    r#"echo "mdadm $*" >>{log}
+fail() { echo "bko-holt md-lbs: $1" >&2; exit 1; }
+[ -e "$R/sb-${2##*/}" ] || fail "$2: no md v1 superblock at byte $3"
+[ ! -e "$R/bad-${2##*/}" ] || fail "$2: the superblock's checksum doesn't match; left alone""#;
+    let mdadm = r#"echo "mdadm $*" >>"$R/calls"
+fail() { echo "mdadm: $1" >&2; exit 1; }
 case $1 in
---stop) [ -e "$2" ] || {{ echo "mdadm: error opening $2: No such file or directory" >&2; exit 1; }}
-    rm "$2" ;;
---examine) b=${{2##*/}}
-    [ -e {d}/sb-$b ] || {{ echo "mdadm: No md superblock detected on $2." >&2; exit 1; }} ;;
-esac"#
-                ),
-            ),
-            (
-                "cryptsetup",
-                r#"[ "$1" = status ] || { echo "Device $2 not found" >&2; exit 4; }
-echo "/dev/mapper/$2 is inactive."; exit 4"#
-                    .into(),
-            ),
-            ("vgs", r#"for vg; do :; done; echo "Volume group \"$vg\" not found" >&2; exit 5"#.into()),
-            ("vgchange", "exit 5".into()),
-            ("lvs", "exit 5".into()),
-            ("lvchange", "exit 5".into()),
-            ("udevadm", String::new()),
-            ("nsenter", String::new()),
-            ("sleep", String::new()),
-        ],
-    );
+--stop) [ -e "$2" ] || fail "error opening $2: No such file or directory"; rm "$2" ;;
+--examine) [ -e "$R/sb-${2##*/}" ] || fail "No md superblock detected on $2." ;;
+esac"#;
+    let cryptsetup = r#"[ "$1" = status ] || { echo "Device $2 not found" >&2; exit 4; }
+echo "/dev/mapper/$2 is inactive."; exit 4"#;
+    let vgs = r#"for vg; do :; done; echo "Volume group \"$vg\" not found" >&2; exit 5"#;
+    let tools = [
+        ("bko-holt-fake", holt),
+        ("mdadm", mdadm),
+        ("cryptsetup", cryptsetup),
+        ("vgs", vgs),
+        ("vgchange", "exit 5"),
+        ("lvs", "exit 5"),
+        ("lvchange", "exit 5"),
+        ("mountpoint", "exit 1"),
+        ("umount", ""),
+        ("udevadm", ""),
+        ("nsenter", ""),
+        ("sleep", ""),
+    ];
+    let bin = fakes(t.path(), &tools.map(|(name, body)| (name, body.into())));
+
     let put = |f: &str| std::fs::write(t.path().join(f), "").unwrap();
-    let gone = |f: &str| {
-        let _ = std::fs::remove_file(t.path().join(f));
+    let make = |md: &str, members: &[&str]| {
+        put(md);
+        members.iter().for_each(|x| put(&format!("sb-{x}")));
     };
     let close = || {
+        let log = t.path().join("calls");
         let _ = std::fs::remove_file(&log);
-        let o = run_script(&script, &bin, t.path(), &tmp, None);
-        (
-            o.status.success(),
-            String::from_utf8_lossy(&o.stdout).into_owned(),
-            String::from_utf8_lossy(&o.stderr).into_owned(),
-            std::fs::read_to_string(&log).unwrap_or_default(),
-        )
+        let o = run_script(&script, &bin, t.path(), &t.path().join("tmp"), None);
+        let [out, err] = [&o.stdout, &o.stderr].map(|s| String::from_utf8_lossy(s).into_owned());
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        (o.status.success(), out, err, calls)
     };
-    let lbs = |calls: &str, m: &str| calls.contains(&format!("bko-holt md-lbs /dev/{m} "));
+    // The members that md-lbs was run on.
+    let set = |calls: &str| {
+        let mut on = all.clone();
+        on.retain(|x| calls.contains(&format!("bko-holt md-lbs /dev/{x} ")));
+        on
+    };
 
     // Assemble made md/0 and stopped at md/1's create: md/1's members have
     // no superblock and there is no md/1.
-    put("md-0");
-    for x in &m0 {
-        put(&format!("sb-{x}"));
-    }
+    make("md-0", &m0);
     let (ok, out, err, calls) = close();
     assert!(ok, "a stop at the second create: {err}\n{out}\n{calls}\n{script}");
     assert!(!t.path().join("md-0").exists(), "{calls}");
-    for x in &m0 {
-        assert!(lbs(&calls, x), "{x}: {calls}");
-    }
+    assert_eq!(set(&calls), m0, "{calls}");
     for x in &m1 {
-        assert!(!lbs(&calls, x), "{x}: {calls}");
-        assert!(
-            out.contains(&format!("/dev/{x}: no md superblock (its array wasn't made), nothing to set\n")),
-            "{x}: {out}"
-        );
+        let skipped = format!("/dev/{x}: no md superblock (its array wasn't made), nothing to set\n");
+        assert!(out.contains(&skipped), "{x}: {out}");
     }
     assert!(out.contains(&format!("{d}/md-1: not there, nothing to stop\n")), "{out}");
 
     // Both arrays made (a normal close, or a stop after the creates): every
     // member set, as before.
-    put("md-0");
-    put("md-1");
-    for x in &m1 {
-        put(&format!("sb-{x}"));
-    }
+    make("md-0", &m0);
+    make("md-1", &m1);
     let (ok, out, err, calls) = close();
     assert!(ok, "both made: {err}\n{out}\n{calls}");
-    for x in m0.iter().chain(&m1) {
-        assert!(lbs(&calls, x), "{x}: {calls}");
-    }
+    assert_eq!(set(&calls), all, "{calls}");
     assert!(!out.contains("nothing to set"), "{out}");
 
     // A superblock md-lbs won't touch still fails close, loudly.
     put(&format!("bad-{}", m1[0]));
     let (ok, out, err, calls) = close();
-    assert!(
-        !ok && err.contains(&format!("bko-holt md-lbs: /dev/{}: the superblock's checksum doesn't match", m1[0])),
-        "a bad superblock: {err}\n{out}\n{calls}"
-    );
-    gone(&format!("bad-{}", m1[0]));
+    let refusal = format!("bko-holt md-lbs: /dev/{}: the superblock's checksum doesn't match", m1[0]);
+    assert!(!ok && err.contains(&refusal), "a bad superblock: {err}\n{out}\n{calls}");
 }
 
 /// Audit r2rerun-4: Try again and `--through` run the whole format stage

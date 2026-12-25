@@ -1777,6 +1777,7 @@ fn handle_at(
     p: &Path,
     flags: std::os::raw::c_int,
 ) -> io::Result<Handle> {
+    use std::os::raw::{c_int, c_long};
     let nr = linux::NAME_TO_HANDLE_AT.ok_or_else(|| {
         io::Error::other("name_to_handle_at's number isn't known on this architecture")
     })?;
@@ -1786,7 +1787,7 @@ fn handle_at(
         handle_type: 0,
         f_handle: [0; MAX_HANDLE],
     };
-    let mut mount_id: std::os::raw::c_int = 0;
+    let mut mount_id: c_int = 0;
     // SAFETY: name_to_handle_at(dirfd, path, handle, mount_id, flags): the
     // path is NUL-terminated, FH is a struct file_handle whose handle_bytes
     // says how many bytes follow it (MAX_HANDLE_SZ, all writable), and
@@ -1794,30 +1795,24 @@ fn handle_at(
     let rc = unsafe {
         linux::syscall(
             nr,
-            std::os::raw::c_long::from(dirfd.unwrap_or(linux::AT_FDCWD)),
+            c_long::from(dirfd.unwrap_or(linux::AT_FDCWD)),
             c.as_ptr(),
             &raw mut fh,
             &raw mut mount_id,
-            std::os::raw::c_long::from(flags),
+            c_long::from(flags),
         )
     };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    let n = (fh.handle_bytes as usize).min(MAX_HANDLE);
-    let ty = u8::try_from(fh.handle_type)
-        .ok()
-        .filter(|t| *t != 0xff)
-        .ok_or_else(|| {
-            io::Error::other(format!(
-                "handle type {} doesn't fit overlayfs's byte",
-                fh.handle_type
-            ))
-        })?;
-    Ok(Handle {
-        ty,
-        fid: fh.f_handle[..n].to_vec(),
-    })
+    let fid = fh.f_handle[..MAX_HANDLE.min(fh.handle_bytes as usize)].to_vec();
+    match u8::try_from(fh.handle_type) {
+        Ok(ty) if ty != 0xff => Ok(Handle { ty, fid }),
+        _ => Err(io::Error::other(format!(
+            "handle type {} doesn't fit overlayfs's byte",
+            fh.handle_type
+        ))),
+    }
 }
 
 /// FD's own handle.

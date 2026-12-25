@@ -717,7 +717,9 @@ pub(crate) fn mounts_btrfs(v: &Value, l: &Value) -> bool {
 }
 
 /// The mount points of fstab's lines for the btrfs FS that name no
-/// subvolume, / first: its default subvolume is what they mount.
+/// subvolume, / first: its default subvolume is what they mount.  Not of one
+/// of type `auto` that is noauto where the dump had nothing mounted: load
+/// needn't refuse the layout for that.
 pub(crate) fn mounts_of_the_default(v: &Value, fs: &Value) -> Vec<String> {
     let devs = fs.get("devices").and_then(Value::as_array);
     let on = |d: &str| devs.is_some_and(|a| a.iter().any(|x| x.as_str() == Some(d)));
@@ -727,6 +729,13 @@ pub(crate) fn mounts_of_the_default(v: &Value, fs: &Value) -> Vec<String> {
         .into_iter()
         .flatten()
         .filter(|e| may_mount_btrfs(e))
+        .filter(|e| {
+            let is_noauto = s(e, "options").is_some_and(|o| o.split(',').any(|x| x == "noauto"));
+            let at = s(e, "file").unwrap_or_default();
+            !is_noauto
+                || s(e, "type").as_deref() == Some("btrfs")
+                || super::unlisted::was_mounted(v, &at)
+        })
         .filter(|e| s(e, "resolves_to").is_some_and(|d| on(&d)))
         .filter(|e| {
             !s(e, "options").is_some_and(|o| {

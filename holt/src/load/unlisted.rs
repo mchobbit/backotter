@@ -115,9 +115,9 @@ pub(crate) fn gone_subvolume(v: &Value, l: &Value) -> Option<String> {
         return None;
     }
     let opts = crate::mounts::unescape(l.get_str("options").unwrap_or_default());
-    let opt = |k: &str| opts.split(',').find_map(|o| o.strip_prefix(k));
-    let path = opt("subvol=").map(names_in);
-    let id = opt("subvolid=").map(str::parse::<u64>).transpose().ok()?;
+    let path = last_value(&opts, "subvol=").map(names_in);
+    let id = last_value(&opts, "subvolid=").map(str::parse::<u64>);
+    let id = id.transpose().ok()?;
     // (The kernel takes 0 for the top level too.)
     let id = id.map(|i| if i == 0 { 5 } else { i });
     let said = match (&path, id) {
@@ -158,6 +158,21 @@ pub(crate) fn gone_subvolume(v: &Value, l: &Value) -> Option<String> {
     (can_tell && !was_there).then_some(said)
 }
 
+/// The value of the option K (`subvol=`) in OPTS, fstab's options, as mount
+/// has it: the last one's, without the quotes that it may be in, where a comma
+/// is part of it.
+fn last_value<'a>(opts: &'a str, k: &str) -> Option<&'a str> {
+    let mut quoted = false;
+    let ends = |c: char| {
+        quoted ^= c == '"';
+        c == ',' && !quoted
+    };
+    let all: Vec<&str> = opts.split(ends).collect();
+    let last = all.iter().rev().find_map(|o| o.strip_prefix(k))?;
+    let bare = last.strip_prefix('"').and_then(|x| x.strip_suffix('"'));
+    Some(bare.unwrap_or(last))
+}
+
 /// The names in P, the path of a btrfs subvolume, each with its white space as
 /// a dump lists it.
 fn names_in(p: &str) -> Vec<String> {
@@ -166,6 +181,15 @@ fn names_in(p: &str) -> Vec<String> {
         .filter(|n| !matches!(*n, "" | "."))
         .map(|n| n.split_whitespace().collect::<Vec<_>>().join(" "))
         .collect()
+}
+
+/// Whether dump V has a mount or a backup source at AT.
+pub(crate) fn was_mounted(v: &Value, at: &str) -> bool {
+    let is_at = |list: &str, k: &str| {
+        let mut all = v.arr_at(&["storage", list]).iter();
+        all.any(|e| e.get_str(k).map(covered::trim) == Some(covered::trim(at)))
+    };
+    is_at("mounts", "target") || is_at("backup_sources", "path")
 }
 
 /// A backup source the running system had mounted where no fstab line
@@ -382,20 +406,10 @@ impl Builder<'_> {
         if !opts.contains(&"noauto") || opts.contains(&"x-systemd.automount") {
             return None;
         }
-        let sources = self
-            .layout
-            .v
-            .at(&["storage", "backup_sources"])
-            .and_then(Value::as_array)?;
+        let v = &self.layout.v;
+        v.at(&["storage", "backup_sources"])?.as_array()?;
         let at = trim(file);
-        let here = |v: &Value, k: &str| s(v, k).is_some_and(|p| trim(&p) == at);
-        if sources.iter().any(|b| here(b, "path"))
-            || self
-                .layout
-                .arr(&["storage", "mounts"])
-                .iter()
-                .any(|m| here(m, "target"))
-        {
+        if was_mounted(v, &at) {
             return None;
         }
         let esp = self
@@ -468,13 +482,19 @@ impl Builder<'_> {
     }
 
     pub(crate) fn is_gone(&self, l: &Value) -> bool {
-        gone_subvolume(&self.dumped.v, l).is_some()
+        self.gone(l).is_some()
+    }
+
+    /// `gone_subvolume` of L, by the mounts the dump found
+    /// (`elsewhere::settle` takes some out).
+    fn gone(&self, l: &Value) -> Option<String> {
+        gone_subvolume(&self.dumped.v, l)
     }
 
     /// `gone_subvolume` of E, fstab's line at FILE, on SRC (a source name),
     /// said in a note; true when it isn't mounted for the restore.
     pub(crate) fn gone_line(&mut self, e: &Value, file: &str, src: &str) -> bool {
-        let Some(subvol) = gone_subvolume(&self.dumped.v, e) else {
+        let Some(subvol) = self.gone(e) else {
             return false;
         };
         self.notes.push(format!(
@@ -686,9 +706,10 @@ impl Builder<'_> {
                 .collect();
             // U itself hides what it is mounted over: a subvolume by hand at
             // a directory above its own place (@/var/www/html at /var/www)
-            // doesn't show at that place.
+            // doesn't show at that place.  Not one that was hidden itself.
+            let was_seen = !self.may_be_hidden(&u);
             let hides = |at: &str, via: &str| {
-                at != u.path && under_dir(at, &u.path) && under_dir(&u.path, via)
+                was_seen && at != u.path && under_dir(at, &u.path) && under_dir(&u.path, via)
             };
             let shown = |cover: &[String]| {
                 let mut shown = shown_at(ms, &sv, cover);
@@ -1025,7 +1046,7 @@ impl Builder<'_> {
                 continue;
             };
             let file = trim(&file);
-            if self.skips(e)
+            if elsewhere::skips(e)
                 || !have.contains(&file)
                 || matches!(s(e, "type").as_deref(), Some("swap" | "zfs"))
                 || mounts_btrfs(&self.layout.v, e)

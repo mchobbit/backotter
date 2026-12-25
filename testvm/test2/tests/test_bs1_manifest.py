@@ -55,6 +55,7 @@ def put(root, rel, content=""):
     p = Path(root) / rel
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(content)
+    p.chmod(0o644)  # not the umask's: tests name the old mode, and a moved mode is a change
     return p
 
 
@@ -2569,8 +2570,7 @@ class PuppyChurn(unittest.TestCase):
     def reload(self):
         # load writes its log anew (by a rename here).
         self.boot()
-        new = self.root / self.SAVE / "bko-holt/load.log.new"
-        new.write_text("this restore's log\n")
+        new = put(self.root, f"{self.SAVE}/bko-holt/load.log.new", "this restore's log\n")
         os.replace(new, self.root / self.SAVE / "bko-holt/load.log")
         t = time.time() + 100
         os.utime(self.root / self.SAVE / "bko-holt/load.log", (t, t))

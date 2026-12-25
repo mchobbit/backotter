@@ -299,7 +299,7 @@ pub(crate) fn encrypt_hook_key(sys: &Sys) -> Option<Value> {
 /// The systems (os-release's ID) whose Calamares puts /crypto_keyfile.bin
 /// into dracut's `install_items` with crypttab's key field `none`, and whose
 /// restore gives that file its keyslot back (`dracut_key`).
-pub(crate) const DRACUT_KEY_SYSTEMS: [&str; 1] = ["mocaccinoos"];
+pub(crate) const DRACUT_KEY_SYSTEMS: [&str; 2] = ["mocaccinoos", "openmamba"];
 
 /// The words of every `install_items` assignment in dracut's
 /// configuration CONF (dracut.conf and its drop-ins, in order): `+=` adds,
@@ -2826,7 +2826,8 @@ mod tests {
         // Exit 2: false.  Exit 1 (an older cryptsetup without the option),
         // or no answer: unknown.
         assert_eq!(opens(crate::sys::FakeRunner::default().exits(&guarded, 2)).0, Some(format!(r#"{{"{u}":false}}"#)));
-        let (o, _, w) = opens(crate::sys::FakeRunner::default().exits(&guarded, 1));
+        let on_source = guarded.replace(crate::lukscopy::fake_node("/dev/vda2"), "/dev/vda2");
+        let (o, _, w) = opens(crate::sys::FakeRunner::default().exits(&guarded, 1).exits(&on_source, 1));
         assert_eq!(o.as_ref(), Some(&null));
         assert!(w.iter().any(|w| w.contains("failed (exit 1)")), "{w:?}");
         let (o, _, w) = opens(crate::sys::FakeRunner::default());

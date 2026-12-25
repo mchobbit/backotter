@@ -236,7 +236,7 @@ fn plan(v: &Value, extra: &[&str]) -> Built {
 }
 
 /// V without FIELD in the object at PATH.
-fn without_in(v: &Value, path: &[&str], field: &str) -> Value {
+pub(super) fn without_in(v: &Value, path: &[&str], field: &str) -> Value {
     let mut v = v.clone();
     if let Some(Value::Obj(x)) = v.at_mut(path) {
         x.retain(|(k, _)| k != field);
@@ -406,7 +406,7 @@ fn mocaccino_guest() {
     let (asm, bt) = (plan_text_of(b.stage(Stage::Assemble)), plan_text_of(b.stage(Stage::Boot)));
     assert!(!asm.contains("luksAddKey") && !asm.contains(&format!("of={tmp} ")), "{asm}");
     assert!(bt.contains(&format!("# {m}: the restored key file /crypto_keyfile.bin (dracut's install_items, which carries it into the initramfs), a keyslot beside --key-file's")), "{bt}");
-    assert!(bt.contains("cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb2 /mnt/bko-target/crypto_keyfile.bin"), "{bt}");
+    assert!(bt.contains("cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb2 \"$k\""), "{bt}");
 }
 
 /// A dump with both records of the key file's keyslot (merge of

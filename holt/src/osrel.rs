@@ -366,6 +366,15 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // (crate::qubes).  VERSION_ID="4.3": by the major here, and 4.2 or older
     // refused by its minor in check_supported (docs/design/qubes.md).
     ("qubes", "4", "Qubes OS 4.3"),
+    // openmamba (an independent RPM distribution, dnf5, rpmdb in
+    // /var/lib/rpm; no ID_LIKE): Calamares's install, a LUKS1 root holding
+    // /boot (GRUB cryptodisk, its plain grub-* names, no shim) with
+    // btrfs's @ subvolumes and snapper, host-only dracut
+    // (docs/design/openmamba.md).  Rolling: VERSION_ID is the snapshot's
+    // month (2026.11), so "*"; OPENMAMBA_MILESTONE=rolling required in
+    // check_supported.  Load remakes its initramfs with dracut -H
+    // (OPENMAMBA_DRACUT_EACH_KERNEL), as its kernel package does.
+    ("openmamba", "*", "openmamba"),
     // Arch-based, rolling.
     ("omarchy", "*", "Omarchy"),
     // KaOS (its own repositories, not Arch's; dinit, dracut without its
@@ -667,6 +676,20 @@ pub fn check_supported(os: Option<&OsRelease>) -> Result<(), String> {
             os.get("OSTREE_VERSION").unwrap_or("")
         ));
     }
+    // openmamba: its rolling distribution only, by OPENMAMBA_MILESTONE
+    // (its row takes any VERSION_ID, the snapshot's month).  Its earlier
+    // fixed releases (another milestone) weren't tested, nor an os-release
+    // that names none (docs/design/openmamba.md).
+    if id == "openmamba" && os.get("OPENMAMBA_MILESTONE") != Some("rolling") {
+        return Err(format!(
+            "this is {} (ID=openmamba, VERSION_ID={ver}, {}), and bko-holt dump supports only openmamba's rolling distribution (OPENMAMBA_MILESTONE=rolling)",
+            os.get("PRETTY_NAME").unwrap_or("openmamba").trim(),
+            os.get("OPENMAMBA_MILESTONE").map_or_else(
+                || "no OPENMAMBA_MILESTONE".to_string(),
+                |m| format!("OPENMAMBA_MILESTONE={m}")
+            )
+        ));
+    }
     // Peppermint OS: its Devuan edition only, by VERSION_CODENAME (its row
     // is by ID, as it has no VERSION_ID).
     if !peppermint_codename_ok(id, os.get("VERSION_CODENAME")) {
@@ -821,6 +844,7 @@ pub(crate) mod tests {
         assert!(supported("pclinuxos", "2026"));
         assert!(supported("openmandriva", "26.09"));
         assert!(supported("qubes", "4.3"));
+        assert!(supported("openmamba", "2026.11"));
         assert!(supported("omarchy", "3.1"));
         assert!(supported("kaos", "2026.11"));
         assert!(supported("endeavouros", ""));
@@ -1108,6 +1132,37 @@ pub(crate) mod tests {
         ] {
             assert!(check_supported(Some(&parse(t))).is_err(), "{t}");
         }
+    }
+
+    /// openmamba's /usr/lib/os-release (/etc/os-release links to it), as
+    /// `openmamba-livecd-en-snapshot-20261210.x86_64.iso`'s squashfs has it
+    /// (read 2026-12-15): `VERSION_ID` the snapshot's month, no `ID_LIKE`
+    /// (docs/design/openmamba.md).
+    pub(crate) const OPENMAMBA: &str = "NAME=openmamba\nVERSION=\"2026.11 (rolling)\"\nID=openmamba\nVERSION_ID=\"2026.11\"\nPRETTY_NAME=\"openmamba Linux 2026.11 for x86_64 (rolling)\"\nANSI_COLOR=\"0;32\"\nCPE_NAME=\"cpe:/o:openmamba:openmamba:2026.11\"\nHOME_URL=\"https://openmamba.org/\"\nBUG_REPORT_URL=\"https://forum.openmamba.org/\"\nOPENMAMBA_MILESTONE=\"rolling\"\nOPENMAMBA_CODENAME=\"rolling\"\nOPENMAMBA_FORUM_URL=\"https://forum.openmamba.org/\"\nOPENMAMBA_GIT_URL=\"https://git.openmamba.org/openmamba\"\n";
+
+    #[test]
+    fn openmamba() {
+        let o = parse(OPENMAMBA);
+        assert_eq!(o.get("ID"), Some("openmamba"));
+        assert_eq!(o.get("VERSION_ID"), Some("2026.11"));
+        assert_eq!(o.get("ID_LIKE"), None);
+        assert_eq!(o.get("OPENMAMBA_MILESTONE"), Some("rolling"));
+        assert!(check_supported(Some(&o)).is_ok());
+        // Rolling: every snapshot's VERSION_ID, and none (the row; the
+        // milestone is check_supported's, below).
+        for v in ["2026.11", "2026.12", "2027.01", ""] {
+            assert!(supported("openmamba", v), "{v}");
+        }
+        assert!(supported_names().contains("Qubes OS 4.3, openmamba, Omarchy"));
+        // Not by its likeness.
+        assert!(check_supported(Some(&parse("ID=openmamba-ish\nID_LIKE=openmamba\nVERSION_ID=2026.11\n"))).is_err());
+        // The rolling distribution only (OPENMAMBA_MILESTONE): not a fixed
+        // release's milestone, nor an os-release that names none.
+        assert!(check_supported(Some(&parse("ID=openmamba\nVERSION_ID=2026.12\nOPENMAMBA_MILESTONE=rolling\n"))).is_ok());
+        let e = check_supported(Some(&parse(&OPENMAMBA.replace("OPENMAMBA_MILESTONE=\"rolling\"", "OPENMAMBA_MILESTONE=\"2.5\"")))).unwrap_err();
+        assert!(e.contains("OPENMAMBA_MILESTONE=2.5") && e.contains("only openmamba's rolling distribution"), "{e}");
+        let e = check_supported(Some(&parse(&OPENMAMBA.replace("OPENMAMBA_MILESTONE=\"rolling\"\n", "")))).unwrap_err();
+        assert!(e.contains(", no OPENMAMBA_MILESTONE)") && e.contains("only openmamba's rolling distribution"), "{e}");
     }
 
     /// Peppermint OS's Devuan edition, /usr/lib/os-release as

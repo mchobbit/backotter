@@ -55,6 +55,7 @@ mod nobara;
 mod not_in_backup;
 mod obarun;
 mod openindiana;
+mod openmamba;
 mod openmandriva;
 mod ostree;
 mod parrot;

@@ -19,11 +19,21 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   and never revert, stash, reset or commit another session's uncommitted work.
   Commit under the lock: `until mkdir /tmp/bko-commit.lock 2>/dev/null; do sleep 3; done; git commit ...; rmdir /tmp/bko-commit.lock`.
 - Source-code changes (bko-holt, the forks, scripts, test tools) are made by
-  Max-effort subagents or workflow agents; reviews run at Max too (user,
-  2026-12-23): pass `effort: "max"` on every Agent call and workflow agent.
-  Never use ultra. Every such subagent runs on Opus: pass
+  subagents or workflow agents.
+- Effort: every subagent, workflow agent and session (forks included) that
+  Claude starts runs at High, whatever its job (user, 2026-12-24): pass
+  `effort: "high"` on every Agent call and workflow agent, and set High on
+  every session you start. Never low, medium, xhigh, max or ultra, unless the
+  user names another level for that piece of work. The sessions the user
+  launches are theirs to set (usually Medium): don't let an agent or session
+  inherit that. This overrides any other level in an older doc or spec.
+  Exception (user, 2026-12-24): the helpers that OtterGrind1's and
+  RescueGrind1's scripts set to `low` (waiting, set commands, usage checks)
+  stay at low.
+- Source-code writers, reviews, fixers and spec writers run on Opus: pass
   `model: "opus"` on the Agent call (and in workflow agent definitions), never
-  inherit the parent's model.
+  inherit the parent's model. On the Agent tool a hook
+  (`.claude/hooks/require-opus.sh`) requires Opus for every High agent.
 - Restore fidelity comes first. Whatever a restore writes must keep exactly what
   the source had: mode, owner, SELinux label, xattrs, ACLs, inodes and links,
   symlinks, timestamps. Hardening (private modes, temp-then-rename, refusing
@@ -92,7 +102,7 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   dirs there.
 
 ## Testing
-- Test loops exist to debug: every FAIL, HARNESS or flake gets a Max-effort
+- Test loops exist to debug: every FAIL, HARNESS or flake gets a High-effort
   fixer at once, grouped by cause. Not fixed: bugs in another session's
   uncommitted work, and items needing the user (report those).
 - Token cuts: never read a whole log, console or report (grep, tail, jq);

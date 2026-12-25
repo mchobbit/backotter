@@ -806,8 +806,8 @@ fn unread_default_subvolumes(v: &mut Value) {
                     arr("mounted_subvolumes")
                         .find(|m| s(m, "target").as_deref() == Some(t.as_str()))
                         .and_then(|m| s(m, "subvol"))
-                })
-                .map(|p| strip(&p))?;
+                        .map(|sv| crate::covered::subvol_at(v, &t, &sv))
+                })?;
             let id = if path.is_empty() {
                 5
             } else {

@@ -769,7 +769,9 @@ directory (with the rest mounted nowhere, `load` refuses to erase that rest on
 the source's own disk unless `--accept-empty` names it), or a btrfs
 subvolume the dump doesn't list, gets a note; a
 filesystem mounted whole at two paths is restored at the one that holds
-its files only, the other left out of the restore (`src/load/unlisted.rs`).
+its files only, the other left out of the restore, but for what was mounted
+below it (`src/load/unlisted.rs`).  It isn't left out where something is
+mounted below it and the first may not show all its files.
 A line of fstab at whose place nothing was mounted at the dump isn't mounted
 for the restore either (but `/`, an ESP and what the boot stage needs): what
 the backup has there goes into the filesystem below, and a note says so.

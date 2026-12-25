@@ -737,7 +737,8 @@ impl<'a> Builder<'a> {
         points.extend(sets.filter(|p| p.starts_with('/')).map(trim));
         let line = |l: &Value| {
             let device = l.get_str("resolves_to")?;
-            let subvol = covered::subvol_by(v, device, l.get_str("options").unwrap_or_default());
+            let opts = crate::mounts::unescape(l.get_str("options").unwrap_or_default());
+            let subvol = covered::subvol_by(v, device, &opts);
             Some(Dir {
                 fs: self.fs_on(device),
                 path: join("/", &subvol),
@@ -794,7 +795,10 @@ impl<'a> Builder<'a> {
         let e = Obj::new()
             .set("device", device)
             .set("fstype", ty)
-            .set("super_options", format!("subvol={subvol}"))
+            .set(
+                "super_options",
+                format!("subvol={}", covered::as_kernel(&subvol)),
+            )
             .set("root", subvol);
         self.restored(e.build())
     }
@@ -1031,7 +1035,10 @@ fn mount_of(s: &Value) -> Value {
         .set("device", s.get_str("device"))
         .set("fstype", s.get_str("fstype"))
         .set("source", s.get_str("source"))
-        .set("root", subvol.unwrap_or("/"))
+        .set(
+            "root",
+            format!("/{}", subvol.map(covered::bare).unwrap_or_default()),
+        )
         .set_some("super_options", subvol.map(|sv| format!("subvol={sv}")))
         .build()
 }

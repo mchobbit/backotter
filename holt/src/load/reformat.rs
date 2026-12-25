@@ -23,7 +23,7 @@ pub use crate::fsprofiles::kernel_version;
 use crate::fsprofiles::{EXT4_BASE, XFS_PROFILES};
 use crate::json::{Obj, Value};
 use crate::load::shared::{self, Mount};
-use crate::mounts::{last_value, mount_point, unescape};
+use crate::mounts::{last_value, mount_point, split_options, unescape};
 
 /// The types --reformat converts between.
 pub const TYPES: [&str; 3] = ["ext4", "xfs", "btrfs"];
@@ -329,14 +329,18 @@ pub fn grub_path(v: &Value, c: &Change, path: &str, relative: bool) -> Option<St
 /// The options of a reformatted filesystem's fstab entry: the generic ones
 /// kept, the rest dropped (and returned).
 pub fn generic_options(o: &str) -> (String, Vec<String>) {
-    let (mut keep, mut drop) = (Vec::new(), Vec::new());
-    for x in o.split(',').filter(|x| !x.is_empty()) {
+    let (all, open) = split_options(o);
+    let mut keep = Vec::new();
+    let mut drop: Vec<String> = Vec::new();
+    for x in all.into_iter().filter(|x| !x.is_empty()) {
         if GENERIC_OPTIONS.contains(&x) || x.starts_with("x-") || x.starts_with("comment=") {
             keep.push(x.to_string());
         } else {
             drop.push(x.to_string());
         }
     }
+    // (One whose quote isn't closed would take the options after it with it.)
+    drop.extend(open.map(str::to_string));
     (
         if keep.is_empty() {
             "defaults".to_string()
@@ -1141,6 +1145,19 @@ fn one_change(
     // Another filesystem mounted at or above a path covers it: the backup
     // holds that one's files there (audit meta-1).
     let others = shared::backup_mount_points(v);
+    let (mounts, unread) = super::unlisted::as_read(v, &[&n.src], &mounts, &others);
+    for u in unread.iter().filter(|u| !u.bare().is_empty()) {
+        let Some(from) = &u.from else {
+            r.notes.push(format!("{what}: {}", u.lost()));
+            continue;
+        };
+        r.notes.push(format!(
+            "{what}: {}: the backup has its files under {from}, and there they are restored; move them to {} afterwards",
+            u.text(),
+            u.bare().join(" and ")
+        ));
+        r.mount_points.push(from.clone());
+    }
     let (unmounted, nested, snapshots) =
         classify_subvolumes(&n.fs, &mounts, &others, &mounted_subs);
     // Those the backup doesn't hold though they lie below a mount: another
@@ -2401,6 +2418,15 @@ mod tests {
             )
         );
         assert_eq!(generic_options("subvol=@").0, "defaults");
+        // A comma in quotes; and a quote that isn't closed, which would hide the
+        // options after it.
+        assert_eq!(
+            generic_options("x-a=\"b,c\",subvol=\"/a,ro\",noatime,x-b=\"d,nofail"),
+            (
+                "x-a=\"b,c\",noatime".to_string(),
+                vec!["subvol=\"/a,ro\"".to_string(), "x-b=\"d,nofail".to_string()]
+            )
+        );
         assert_eq!(kernel_version("6.18.60-1-lts"), Some((6, 18)));
         assert_eq!(package_version("1:1.47.2-3"), Some((1, 47)));
     }

@@ -216,15 +216,42 @@ fn label(d: &Value) -> String {
 pub(crate) fn subvol(e: &Value) -> Option<String> {
     let o = e.get_str("super_options").unwrap_or_default();
     (e.get_str("fstype") == Some("btrfs"))
-        .then(|| o.split(',').find_map(|x| x.strip_prefix("subvol=")))
+        .then(|| mounts::kernel_subvol(o))
         .flatten()
         .map(bare)
 }
 
-/// A subvolume as `storage.mounts` and `storage.backup_sources` write it,
-/// without its slashes and escapes.
+/// A subvolume as the kernel writes it, and with it `storage.mounts`,
+/// `storage.backup_sources` and `storage.btrfs`' `mounted_subvolumes`, without
+/// its slashes and escapes.
 pub(crate) fn bare(subvol: &str) -> String {
     mounts::unescape(subvol).trim_matches('/').to_string()
+}
+
+/// The other way round.  (`bare` needs no more escaped than this.)
+pub(crate) fn as_kernel(subvol: &str) -> String {
+    format!("/{}", subvol.trim_matches('/').replace('\\', "\\134"))
+}
+
+/// The subvolume of the btrfs that dump V says was mounted at AT, SAID in one of
+/// its lists, without its slashes and escapes.  An older dump may have cut that at
+/// a comma; the mount's own entry has all of it.
+pub(crate) fn subvol_at(v: &Value, at: &str, said: &str) -> String {
+    let said = bare(said);
+    let here = v.arr_at(&["storage", "mounts"]).iter();
+    let here = here.filter(|e| e.get_str("target").map(trim) == Some(trim(at)));
+    let all: Vec<String> = here.filter_map(subvol).collect();
+    let is_cut = |sv: &&String| sv.strip_prefix(&said).is_some_and(|x| x.starts_with(','));
+    match all.iter().find(is_cut) {
+        Some(whole) if !all.contains(&said) => whole.clone(),
+        _ => said,
+    }
+}
+
+/// `subvol_at` of S, a backup source of dump V.
+pub(crate) fn source_subvol(v: &Value, s: &Value) -> Option<String> {
+    let at = s.get_str("from").or(s.get_str("path")).unwrap_or_default();
+    Some(subvol_at(v, at, s.get_str("subvol")?))
 }
 
 /// What of its filesystem a mount shows, where it isn't all of it: of a
@@ -415,7 +442,7 @@ fn seen_apart(v: &Value, all: &[Mount], e: &Value, m: &Mount, c: &Mount) -> Seen
         .filter(|p| {
             is_read(&Mount {
                 root: (*p).clone(),
-                super_options: format!("subvol={p}"),
+                super_options: format!("subvol={}", as_kernel(p)),
                 ..m.clone()
             })
         })
@@ -1270,7 +1297,7 @@ pub(crate) fn put_back(v: &mut Value) {
         let path = trim(line.and_then(|l| l.get_str("file")).unwrap_or(at));
         let here = sources.iter().position(|s| s.get_str("path") == Some(path));
         let instead = here.map(|i| sources[i].clone());
-        let its = |s: &Value| is_it(s) && s.get_str("subvol").map(bare) == subvol(e);
+        let its = |s: &Value| is_it(s) && source_subvol(v, s) == subvol(e);
         if instead.as_ref().is_some_and(|s| ostree || its(s)) {
             continue;
         }
@@ -1280,7 +1307,7 @@ pub(crate) fn put_back(v: &mut Value) {
             .set("device", e.get_str("device"))
             .set("fstype", of("fstype"))
             .set("source", of("source"))
-            .set("subvol", subvol(e).map(|sv| format!("/{sv}")))
+            .set("subvol", subvol(e).map(|sv| as_kernel(&sv)))
             .set(INSTEAD, instead)
             .build();
         if let Some(i) = here {

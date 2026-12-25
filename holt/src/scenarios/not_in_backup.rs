@@ -4061,9 +4061,19 @@ fn of_two_at_one_place_the_dump_says_which_was_seen() {
 
 /// What a plan leaves out of the restore of what the backup has.
 fn left_out(b: &Built) -> Vec<String> {
+    let out = globs(b).into_iter().filter(|(out, _)| *out);
+    out.map(|(_, g)| g).collect()
+}
+
+/// The same, with what is let through again below that: whether it is left out.
+fn globs(b: &Built) -> Vec<(bool, String)> {
     let of = |c: &Cmd| {
-        let g = c.why.as_ref()?.strip_prefix("leave out ")?;
-        Some(g.split_once(" too (")?.0.to_string())
+        let why = c.why.as_ref()?;
+        if let Some(g) = why.strip_prefix("leave out ") {
+            return Some((true, g.split_once(" too (")?.0.to_string()));
+        }
+        let g = why.strip_prefix("but restore ")?;
+        Some((false, g.split_once(" (")?.0.to_string()))
     };
     b.stage(Stage::Restore).iter().filter_map(of).collect()
 }
@@ -4915,10 +4925,17 @@ fn no_disk_is_lost_in_silence_whatever_hides_which() {
             is.mount(char::from(dev.as_bytes()[2] - 7), at);
         }
         let out = left_out(&b);
-        // (One without `/**` leaves out the directory itself alone.)
+        // (One without `/**` leaves out the directory itself alone; the last that
+        // matches counts.)
         let is_out = |at: &str| {
-            let mut all = out.iter().filter_map(|g| g.strip_suffix("/**"));
-            all.any(|dir| at == dir || at.starts_with(&format!("{dir}/")))
+            let is_its = |(_, g): &(bool, String)| {
+                let dir = g.strip_suffix("/**");
+                dir.is_some_and(|dir| at == dir || at.starts_with(&format!("{dir}/")))
+            };
+            globs(&b)
+                .iter()
+                .rfind(|g| is_its(g))
+                .is_some_and(|(out, _)| *out)
         };
         for (d, _) in disks {
             let read = was.seen(d);

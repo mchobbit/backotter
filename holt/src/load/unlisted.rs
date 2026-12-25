@@ -29,8 +29,10 @@
 //! A filesystem mounted whole at two paths is restored at the first only
 //! (an fstab one before any other, else the first by path): the second's
 //! contents are left out of the restore, as the btrfs aliases' are, and
-//! the restored system mounts it again where it wants it.  (Of one that
-//! another mount hid at one of the two see load/elsewhere.rs.)  An fstab line
+//! the restored system mounts it again where it wants it.  What was mounted
+//! below the second is let through again; but where the first may lack files
+//! that the second shows, neither is left out (`leave_seconds_out`).  (Of one
+//! that another mount hid at one of the two see load/elsewhere.rs.)  An fstab line
 //! that mounts it elsewhere but wasn't mounted when backed up
 //! holds none of its files: it isn't mounted for the restore (below,
 //! audit cmds2-7), its files come back through the mount by hand, and
@@ -89,10 +91,10 @@ use super::commands::{Builder, Cmd, safe_target_subpath};
 use super::elsewhere;
 use super::landing::{Dir, Goes, Landing, There, Told};
 use super::layout::{may_mount_btrfs, mounts_btrfs};
-use super::shared::{self, glob_literal, under_dir};
+use super::shared::{self, glob_literal, glob_path, under_dir};
 use crate::covered::{self, Seen};
 use crate::json::Value;
-use crate::mounts::last_value;
+use crate::mounts::{last_value, split_options};
 use std::collections::BTreeSet;
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -209,7 +211,7 @@ impl Unlisted {
     fn whole(&self) -> bool {
         let r = self.root.trim_matches('/');
         match (&self.fstype[..], &self.subvol) {
-            ("btrfs", Some(sv)) => r == sv.trim_matches('/'),
+            ("btrfs", Some(sv)) => r == sv,
             ("btrfs", None) => true,
             _ => r.is_empty(),
         }
@@ -223,6 +225,98 @@ impl Unlisted {
     /// and, on btrfs, the subvolume.
     fn identity(&self) -> (String, String) {
         (self.device.clone(), self.subvol.clone().unwrap_or_default())
+    }
+}
+
+/// A subvolume that an older dump doesn't have among the backup's sources, though
+/// it was mounted (`as_read`).
+#[derive(Debug)]
+pub(crate) struct Unread {
+    pub subvol: String,
+    /// Where fstab mounts it.
+    pub at: Vec<String>,
+    /// Where the backup has its files, if anywhere: another mount may have hidden
+    /// that.
+    pub from: Option<String>,
+}
+
+/// MOUNTS, those of the btrfs on DEVS by fstab, as the backup was read from them.
+/// Dumps used to take a subvolume with a space, a comma or a backslash in its
+/// name for a directory of the mount that shows it too (`alias_of`), and named no
+/// source where it was itself mounted: the backup of such a dump V has its files
+/// through that other mount, so here it is mounted there.  With those subvolumes.
+/// OTHERS: `shared::backup_mount_points`.
+pub(crate) fn as_read(
+    v: &Value,
+    devs: &[&str],
+    mounts: &[shared::Mount],
+    others: &[String],
+) -> (Vec<shared::Mount>, Vec<Unread>) {
+    let its = |e: &&Value| e.get_str("device").is_some_and(|d| devs.contains(&d));
+    let of = |list: &str| v.arr_at(&["storage", list]).iter().filter(its);
+    let read: Vec<String> = of("backup_sources")
+        .filter_map(|s| covered::source_subvol(v, s))
+        .collect();
+    let taken = |e: &&Value| e.get("alias_of").is_some() && covered::directory(e).is_empty();
+    let taken = of("mounts").filter(taken).filter_map(covered::subvol);
+    let unread: BTreeSet<String> = taken.filter(|sv| !read.contains(sv)).collect();
+    let is_unread = |m: &shared::Mount| unread.contains(&m.subvol);
+
+    let mut as_read: Vec<shared::Mount> = mounts.to_vec();
+    as_read.retain(|m| !is_unread(m));
+    let cover: Vec<String> = as_read.iter().map(|m| m.target.clone()).collect();
+    let cover = [&cover, others].concat();
+    // (Not where another mount was on top, whose files the backup has there.)
+    let is_source = |m: &shared::Mount| {
+        of("backup_sources").any(|s| {
+            s.get(covered::INSTEAD).is_none()
+                && s.get_str("path").map(trim) == Some(trim(&m.target))
+                && covered::source_subvol(v, s).as_ref() == Some(&m.subvol)
+        })
+    };
+    let views: Vec<shared::Mount> = as_read.iter().filter(|m| is_source(m)).cloned().collect();
+    let mut found = Vec::new();
+    for subvol in unread.iter().cloned() {
+        let at = mounts.iter().filter(|m| m.subvol == subvol);
+        let at: Vec<String> = at.map(|m| trim(&m.target)).collect();
+        let from = shown_at(&views, &subvol, &cover).into_iter().next();
+        let from = from.map(|(from, _)| from);
+        if !at.is_empty() {
+            found.push(Unread { subvol, at, from });
+        }
+    }
+    for u in &found {
+        let at = u.from.as_ref().map_or(&u.at[..], std::slice::from_ref);
+        as_read.extend(at.iter().map(|target| shared::Mount {
+            target: target.clone(),
+            subvol: u.subvol.clone(),
+        }));
+    }
+    (as_read, found)
+}
+
+impl Unread {
+    /// Where fstab mounts it and the backup hasn't its files.
+    pub(crate) fn bare(&self) -> Vec<&str> {
+        let at = self.at.iter().map(String::as_str);
+        at.filter(|p| self.from.as_deref() != Some(p)).collect()
+    }
+
+    /// The start of its note: what is wrong at `bare`.
+    pub(crate) fn text(&self) -> String {
+        format!(
+            "the dump, one of an older bko-holt, doesn't list {} among what a backup reads, as subvolume {} is mounted there and has a space, a comma or a backslash in its name",
+            self.bare().join(" and "),
+            self.subvol
+        )
+    }
+
+    /// The note of one that the backup hasn't anywhere.
+    pub(crate) fn lost(&self) -> String {
+        format!(
+            "WARNING: {}, and nothing else that it lists shows that subvolume's files: unless the backup has them there all the same, they are in no backup, and it comes back EMPTY",
+            self.text()
+        )
     }
 }
 
@@ -319,13 +413,24 @@ pub(crate) struct Twice {
 pub(crate) enum Second {
     /// It is left out of the restore.
     Out,
+    /// The same, but for these.
+    But(Vec<String>),
     /// The same, and it isn't that filesystem's: with this mounted over it.
     Hidden(String),
-    /// Something is mounted below, at this place, so it can't be left out.
+    /// Something is mounted below, at this place, and there may be files that
+    /// the backup has nowhere else: none is left out.
     Below(String),
 }
 
 impl Twice {
+    /// Where the second place shows what the first one has at P.
+    fn at_second(&self, p: &str) -> String {
+        let rest = p.strip_prefix(self.first.trim_end_matches('/'));
+        format!("{}{}", self.at, rest.unwrap_or(p))
+            .trim_end_matches('/')
+            .to_string()
+    }
+
     /// Its note; whether it is so of FIRST: `is_back`.
     fn text(&self, is_back: bool) -> String {
         let Self {
@@ -335,7 +440,11 @@ impl Twice {
             (Second::Out, true) => format!(
                 "{what} was mounted at {first} and at {at} when backed up: its files are restored at {first} only, {at} left an empty directory (the restored system mounts it again where it wants it)"
             ),
-            (Second::Out, false) => format!(
+            (Second::But(kept), true) => format!(
+                "{what} was mounted at {first} and at {at} when backed up: its files are restored at {first} only, and what the backup has under {at} is left out, but for {} (the restored system mounts it again where it wants it)",
+                kept.join(", and for ")
+            ),
+            (Second::Out | Second::But(_), false) => format!(
                 "{what} was mounted at {at} when backed up: its files there are left out of the restore"
             ),
             (Second::Below(below), true) => format!(
@@ -807,17 +916,16 @@ impl Builder<'_> {
             let root = m.and_then(|m| s(m, "root")).unwrap_or_else(|| "/".into());
             let options = m
                 .map(|m| {
-                    format!(
-                        "{},{}",
-                        s(m, "options").unwrap_or_default(),
-                        s(m, "super_options").unwrap_or_default()
-                    )
+                    // (Without the name of a btrfs subvolume, the last of them: that
+                    // may have commas.)
+                    let its = s(m, "super_options").unwrap_or_default();
+                    let its = its.split(",subvol=").next().unwrap_or_default();
+                    format!("{},{its}", s(m, "options").unwrap_or_default())
                 })
                 .unwrap_or_default();
             let subvol = (fstype == "btrfs")
-                .then(|| s(b, "subvol"))
-                .flatten()
-                .map(|v| v.trim_matches('/').to_string());
+                .then(|| covered::source_subvol(&self.layout.v, b))
+                .flatten();
             out.push(Unlisted {
                 path,
                 from,
@@ -830,6 +938,48 @@ impl Builder<'_> {
         }
         out.sort_by(|a, b| a.path.cmp(&b.path));
         out
+    }
+
+    /// `as_read` for the plan of the btrfs UUID, said.  The mount stage mounts
+    /// those subvolumes where fstab has them, and the restore fills them through
+    /// the other mount.  What the backup has at fstab's place itself, a bare
+    /// directory as a rule, is left out, so that it doesn't stand for the
+    /// subvolume's root.
+    pub(crate) fn mounts_as_read(
+        &mut self,
+        uuid: &str,
+        devs: &[String],
+        mounts: &[shared::Mount],
+        others: &[String],
+    ) -> Vec<shared::Mount> {
+        let devs: Vec<&str> = devs.iter().map(String::as_str).collect();
+        let (mounts, unread) = as_read(&self.layout.v, &devs, mounts, others);
+        for u in &unread {
+            let mut at = u.bare();
+            if at.is_empty() {
+                continue;
+            }
+            let Some(from) = &u.from else {
+                self.notes.push(format!("btrfs {uuid}: {}", u.lost()));
+                continue;
+            };
+            at.retain(|p| *p != "/");
+            let globs = at.iter().map(|p| format!("!{}", glob_literal(p)));
+            self.unlisted_globs.extend(globs);
+            let itself = if at.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; of {} itself what the backup has is left out, so that it doesn't stand for the subvolume's root, but files in it, if the backup has any, go onto that subvolume too",
+                    at.join(" and ")
+                )
+            };
+            self.notes.push(format!(
+                "btrfs {uuid}: {}: its files are restored through {from}, where the backup has them, onto the same subvolume{itself}",
+                u.text()
+            ));
+        }
+        mounts
     }
 
     /// The btrfs filesystem on DEVS (its devices), with the subvolumes
@@ -919,7 +1069,7 @@ impl Builder<'_> {
                 // restored there, as without the mount by hand (a shared
                 // snapshot stays one).
                 out.push((u.path.clone(), BtrfsWay::Twice(at)));
-            } else {
+            } else if self.subvol_option(&u).is_some() {
                 // fstab's mounts of it that weren't mounted when backed
                 // up (noauto) hold none of its files: its files are at
                 // its path.
@@ -1001,6 +1151,13 @@ impl Builder<'_> {
                     (None, None) => {
                         let why = "the dump doesn't say which btrfs subvolume it was";
                         self.unlisted_empty(u, &what, why);
+                        continue;
+                    }
+                    (None, Some(sv)) if self.subvol_option(u).is_none() => {
+                        let why = format!(
+                            "mount can't be given the name of its subvolume {sv}, for the quotes in it"
+                        );
+                        self.unlisted_empty(u, &what, &why);
                         continue;
                     }
                     (None, Some(sv)) => {
@@ -1221,9 +1378,8 @@ impl Builder<'_> {
                 let path = trim(&s(b, "path")?);
                 let dev = s(b, "device")?;
                 let sv = (s(b, "fstype").as_deref() == Some("btrfs"))
-                    .then(|| s(b, "subvol"))
+                    .then(|| covered::source_subvol(&self.layout.v, b))
                     .flatten()
-                    .map(|v| v.trim_matches('/').to_string())
                     .unwrap_or_default();
                 let its = (dev, sv);
                 let is_held =
@@ -1305,7 +1461,7 @@ impl Builder<'_> {
 
     /// U, WHAT the filesystem it is, mounted at FIRST already: left out of
     /// the restore at its own path, unless something of ALL or HAVE is
-    /// mounted below it (restored through it, so it can't be).  Where
+    /// mounted below it (`leave_seconds_out` looks at those again).  Where
     /// another mount hid it at FIRST, that gets what was seen there instead,
     /// and load/covered.rs says so; where at its own path, what is left out
     /// isn't its files.
@@ -1365,6 +1521,112 @@ impl Builder<'_> {
         self.unlisted_globs.extend(left_out);
     }
 
+    /// Leaves out of the restore what the backup has of a filesystem at a second
+    /// mount with something mounted below it (`Second::Below`) as well, but not
+    /// what was mounted there: if it has all of that at the first place too
+    /// (`is_all_at_first`), and MS, the mount stage's mounts, have the filesystem
+    /// there.
+    pub(crate) fn leave_seconds_out(&mut self, ms: &[(String, Cmd)]) {
+        let is_below = |t: &Twice| matches!(t.why, Second::Below(_));
+        if !self.last.twice.iter().any(is_below) {
+            return;
+        }
+        let globs = self.tree_globs(ms);
+        let landing = self.landing(ms, &globs);
+        let is_out =
+            |t: &Twice| is_below(t) && landing.shows(&t.first, &t.dir) && self.is_all_at_first(t);
+        let is_out: Vec<bool> = self.last.twice.iter().map(is_out).collect();
+        let mut points: BTreeSet<String> = shared::backup_mount_points(&self.layout.v)
+            .iter()
+            .map(|p| trim(p))
+            .collect();
+        points.extend(ms.iter().map(|(p, _)| trim(p)));
+        for (t, is_out) in self.last.twice.iter().zip(&is_out) {
+            if *is_out || matches!(t.why, Second::Out) {
+                points.remove(&t.at);
+            }
+        }
+        let mut twice = std::mem::take(&mut self.last.twice);
+        for (t, _) in twice.iter_mut().zip(is_out).filter(|(_, out)| *out) {
+            let was = t.text(true);
+            let below = points.iter().filter(|p| **p != t.at && under_dir(p, &t.at));
+            let below: Vec<&str> = below.map(String::as_str).collect();
+            self.unlisted_globs
+                .push(format!("!{}/**", glob_literal(&t.at)));
+            for p in &below {
+                // (What is left out below that stays out.)
+                let dir = glob_literal(p);
+                let its = globs.iter().filter(|g| under_dir(glob_path(g), &dir));
+                self.unlisted_globs
+                    .extend([format!("{dir}/**"), dir.clone()]);
+                self.unlisted_globs.extend(its.cloned());
+            }
+            let mut kept = Vec::new();
+            if !below.is_empty() {
+                kept.push(format!(
+                    "what was mounted below it, at {}",
+                    below.join(" and ")
+                ));
+            }
+            if let Some(own) = self.under_itself(t) {
+                self.unlisted_globs
+                    .push(format!("{}/**", glob_literal(&own)));
+                kept.push(format!(
+                    "the files, if any, that the directory {} has under that mount, which are in {own}",
+                    t.at
+                ));
+            }
+            t.why = if kept.is_empty() {
+                Second::Out
+            } else {
+                Second::But(kept)
+            };
+            for n in self.notes.iter_mut().filter(|n| **n == was) {
+                *n = t.text(true);
+            }
+            let mut told = self.last.told.iter_mut();
+            if let Some(x) = told.find(|x| x.at == t.at && x.there == There::Below) {
+                x.there = There::Out;
+            }
+        }
+        self.last.twice = twice;
+    }
+
+    /// Whether the backup has all the files of T's filesystem at its first place:
+    /// not what another mount hides there and none at the second.  A dump that
+    /// doesn't say what it had hidden (`covered::RECORDED`) can't tell.
+    fn is_all_at_first(&self, t: &Twice) -> bool {
+        let v = &self.dumped.v;
+        let entries = v.arr_at(&["storage", "mounts"]);
+        let targets = || {
+            entries
+                .iter()
+                .filter_map(|e| e.get_str("target").map(covered::trim))
+        };
+        let is_seen = |p: &str| {
+            let mut below = targets().filter(|n| *n != t.at && under_dir(n, &t.at));
+            under_dir(p, &t.at) && !below.any(|n| under_dir(p, n))
+        };
+        // (What is at or below the second place itself: `under_itself`.)
+        let mut hides =
+            targets().filter(|p| *p != t.first && under_dir(p, &t.first) && !under_dir(p, &t.at));
+        let mut over = v.arr_at(&["storage", covered::MOUNTED_OVER]).iter();
+        v.at(&["storage", covered::RECORDED]).is_some()
+            && !hides.any(|p| is_seen(&t.at_second(p)))
+            && !over.any(|m| covered::over(m).2.into_iter().any(is_seen))
+    }
+
+    /// Where T's second place shows what that is mounted over, if that is a
+    /// directory of the same filesystem (`mount --rbind / /mnt/r`: /mnt/r/mnt/r).
+    fn under_itself(&self, t: &Twice) -> Option<String> {
+        let entries = self.dumped.arr(&["storage", "mounts"]).iter();
+        let targets = entries.filter_map(|e| e.get_str("target").map(covered::trim));
+        let own = t.at_second(&t.at);
+        let mut above = targets.filter(|n| *n != t.first && *n != t.at && under_dir(n, &t.first));
+        let is_on_it = t.at != t.first && under_dir(&t.at, &t.first);
+        (is_on_it && !above.any(|n| under_dir(&t.at, n))).then_some(own)
+    }
+
     /// Corrects `unlisted_twice`'s notes of the filesystems whose files don't
     /// come back at their first mount, as the restore mounts another there, by
     /// LANDING, where the files of the backup go: what becomes of those at the
@@ -1419,11 +1681,7 @@ impl Builder<'_> {
         };
         match ty {
             "btrfs" => {
-                match u.subvol.as_deref() {
-                    Some("") => o.push("subvolid=5".into()),
-                    Some(sv) => o.push(format!("subvol=/{sv}")),
-                    None => {}
-                }
+                o.extend(self.subvol_option(u));
                 let c: Vec<String> = src
                     .iter()
                     .filter(|x| {
@@ -1495,6 +1753,34 @@ impl Builder<'_> {
         } else {
             o.join(",")
         }
+    }
+
+    /// The option that mounts U's subvolume of a btrfs: its name in quotes where
+    /// that has a comma, or its ID where no quotes help, as it has one itself.
+    /// (It gets the source's ID: `btrfs_inside`.)  None: neither can be given.
+    fn subvol_option(&self, u: &Unlisted) -> Option<String> {
+        let sv = u.subvol.as_deref()?;
+        if sv.is_empty() {
+            return Some("subvolid=5".into());
+        }
+        let path = format!("/{sv}");
+        let is_read = |o: &String| {
+            let (all, open) = split_options(o);
+            all.len() == 1 && open.is_none() && last_value(o, "subvol=") == Some(&path[..])
+        };
+        let named = [format!("subvol={path}"), format!("subvol=\"{path}\"")];
+        let named = named.into_iter().find(is_read);
+        named.or_else(|| {
+            let fs = covered::btrfs(&self.layout.v, &[&u.device])?;
+            let mut subs = fs.arr_at(&["subvolumes"]).iter();
+            let its = subs.find(|x| {
+                let path = x.get_str("path").unwrap_or_default();
+                path.trim_start_matches("<FS_TREE>/") == sv
+            });
+            // (Format fills gaps of up to 4096 IDs: it has the source's up to there.)
+            let id = its?.get_u64("id")?;
+            (id <= 4096).then(|| format!("subvolid={id}"))
+        })
     }
 
     /// The external log the format stage makes U's XFS with, here

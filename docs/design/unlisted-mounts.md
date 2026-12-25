@@ -41,7 +41,16 @@ GRUB work.
   but makes no filesystem on (NTFS, exFAT).
 - **A filesystem mounted at two paths** is restored at the first (fstab's,
   else the first by path). The second path is left out with a `!PATH/**`
-  glob, and a note says so.
+  glob, and a note says so. (Since 2026-12-25 also where something was mounted
+  below the second, as with `mount --rbind / /mnt/r`: that is let through again.
+  Not where the dump has files that only the second shows, or is an older one,
+  which can't tell: then both go back, the second's into the filesystem below.)
+- **A btrfs subvolume's name** may have a space, a tab or a backslash, which the
+  kernel writes as `\040`, `\011` and `\134`, or a comma (`\054` on newer kernels).
+  The dump keeps the kernel's spelling in `subvol` and `super_options`, and
+  `covered::bare` decodes it. Dumps from before 2026-12-25 took such a subvolume for
+  a directory of another mount that shows it: `unlisted::as_read` finds where their
+  backups have its files.
 - **btrfs subvolumes** mounted by hand join the shared-snapshot plan.
 - **An unmounted fstab line of the same filesystem** is handled: the files are
   restored where the backup has them, and the filesystem isn't mounted at the

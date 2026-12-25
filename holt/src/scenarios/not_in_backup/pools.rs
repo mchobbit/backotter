@@ -118,7 +118,11 @@ fn a_pool_beside_a_raw_volume_on_other_own_trees() {
 
 /// KDE Linux with `lvm_disk`'s nas on sdk1, and CONTENT on sdk2 beside it.
 fn kde_sdk2(content: &[u8]) -> Tree {
-    let t = kdelinux::kdelinux_tree(true);
+    with_sdk2(kdelinux::kdelinux_tree(true), content)
+}
+
+/// T with the same.
+fn with_sdk2(t: Tree, content: &[u8]) -> Tree {
     lvm_disk(&t, &[]);
     let mut img = std::fs::read(t.p("/dev/sdk")).unwrap();
     img.resize(144 * MIB, 0);
@@ -169,6 +173,35 @@ fn a_pool_on_a_partition_beside_a_raw_volume_is_refused() {
     assert!(!takes(&v, &t, &[SYS, SDK], &[]).0);
     let (ok, text) = takes(&v, &t, &[SYS], &["--leave-out-disk", "sdk"]);
     assert!(ok && !text.contains("zpool create"), "{text}");
+}
+
+/// So on `SteamOS`, where the dump names the option as load does; beside a disk
+/// with a pool alone, which keeps load from leaving out either, neither does.
+#[test]
+fn a_steamos_dump_says_what_load_does_of_a_disk_with_a_pool() {
+    let st = steamos::Steam::default();
+    for alone in [false, true] {
+        let t = with_sdk2(steamos::steamos_tree(st), &label(777, 0, "sdk2"));
+        if alone {
+            pool_disk(&t, "sdl", (8, 176), &pool("old", 888, 1, "sdl1"));
+        }
+        let v = run(&t, true, with_tank(steamos::steamos_runner(st), "sdk2"));
+        let p = refused_disks(&planned_on(&v, "vda"));
+        assert_eq!(p.len(), 1, "{p:?}");
+        let (disks, option) = if alone {
+            (vec![], None)
+        } else {
+            (vec!["sdk"], Some("--leave-out-disk"))
+        };
+        assert_eq!(disks_in(&p[0], "disks"), disks);
+        let said = refusals(&v);
+        let of_sdk = |(w, _): &&(String, _)| w.starts_with("SteamOS: disk sdk isn't the system's");
+        let of_sdk: Vec<_> = said.iter().filter(of_sdk).collect();
+        assert_eq!(of_sdk.len(), 1, "{said:?}");
+        let (w, accept) = of_sdk[0];
+        assert_eq!(accept.as_deref(), option, "{w}");
+        assert_eq!(w.contains("--leave-out-disk sdk"), !alone, "{w}");
+    }
 }
 
 /// Where load can't leave the disks out, load and dump say the same way out,

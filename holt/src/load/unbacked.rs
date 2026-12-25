@@ -226,7 +226,8 @@ fn other_disks(layout: &Layout) -> Option<(Vec<(String, String)>, Vec<String>)> 
 /// `dump`'s warning for the report V, whose backup is its system's own tree,
 /// of the used disks that load refuses it for (`other_disk_problems`), with
 /// the option that answers it (`Sys::warn_refused`): none where load can't
-/// leave them out, and what to do then (`cant_leave_out`).  `SteamOS` says it itself.
+/// leave them out, and what to do then (`cant_leave_out`).
+/// `SteamOS` has its own (`steamos::dump_warnings`).
 pub(crate) fn dump_warning(v: &Value) -> Option<(String, Option<&'static str>)> {
     let (os, _) = own_tree(v)?;
     let layout = Layout::from_json(v.clone()).ok()?;

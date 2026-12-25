@@ -4919,6 +4919,7 @@ pub fn build_with(
     }
     for w in crate::load::unrecognised::dump_warnings(&out)
         .into_iter()
+        .chain(crate::load::steamos::dump_warnings(&out))
         .chain(crate::load::unbacked::dump_warning(&out))
         .chain(crate::load::unbacked::pool_warnings(&out))
     {

@@ -1394,6 +1394,17 @@ for d in ${{LEAVE_OUT[@]+"${{LEAVE_OUT[@]}}"}}; do left_out_words "$d"; done
         self.assertEqual(self.calls()[-1], f"load {self.t}/layout.json --target /mnt/bko-target --json", "a plan: nothing mapped, nothing written")
         self.assertIn("left out (--leave-out-disk): sdk", (self.t / "work" / "run.log").read_text())
 
+    def test_a_problem_without_disks_hides_no_other(self):
+        """load says a ZFS pool that no --leave-out-disk answers first, with no
+        `disks` (--accept-empty is for it): the disk to leave out is asked
+        about all the same.  Alone, it asks nothing."""
+        pool = dict(self.PROBLEM, disks=[], system=[], images=[], text="Ubuntu Core: the ZFS pool tank on nas/share, ...")
+        self.plan(pool, self.PROBLEM)
+        r = self.run_bash("y\n")
+        self.assertIn("LEFT=sdk\n", r.stdout, r.stdout + r.stderr)
+        self.plan(pool)
+        self.assertEqual(self.run_bash("").stdout, "LEFT=\n")
+
     def test_no_is_the_default(self):
         self.plan(self.PROBLEM)
         for answer in ("\n", "n\n", "no\n", "leave\n"):

@@ -1271,7 +1271,9 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   raw volume's image of (an LV that is a virtual machine's disk) but not the
   files that were mounted beside it, or (2026-12-25) of a ZFS pool that was
   imported there; left out, that image isn't written
-  either.  SRC is the layout's name for it (`sdb`, or
+  either.  Such a pool whose disk can't be left out, as it has a device on the
+  system's disk too, is refused until `--accept-empty` names one of its
+  devices.  SRC is the layout's name for it (`sdb`, or
   `disk/by-id/ata-X` where `dump --disk` was given a link).  Each stage
   needs the same.  Any other system's (2026-12-22, load/unmakeable.rs): a
   disk whose partition table load can't make and that the system doesn't

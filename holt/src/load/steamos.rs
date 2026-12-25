@@ -711,7 +711,7 @@ impl Builder<'_> {
         if !others.is_empty() && !system.is_empty() {
             let names: Vec<String> = others.iter().map(|(n, _)| n.clone()).collect();
             let what: Vec<&str> = others.iter().map(|(_, d)| d.as_str()).collect();
-            let stuck = self.cant_leave_out(&names, &system);
+            let stuck = super::unbacked::cant_leave_out(self.layout, &names, &system);
             let tree = "the eight SteamOS partitions only";
             let text = self.images_text("SteamOS", tree, &others, stuck.as_deref());
             let text = text.unwrap_or_else(|| {

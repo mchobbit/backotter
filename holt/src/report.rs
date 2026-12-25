@@ -4768,6 +4768,7 @@ pub fn build_with(
     for w in crate::load::unrecognised::dump_warnings(&out)
         .into_iter()
         .chain(crate::load::unbacked::dump_warning(&out))
+        .chain(crate::load::unbacked::pool_warnings(&out))
     {
         sys.warn_refused(w.0, w.1);
     }

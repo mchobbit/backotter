@@ -5140,7 +5140,12 @@ impl Builder<'_> {
             }
             if !matches!(pool, LabelPool::Imported) {
                 let t = format!("ZFS pool {n} has labels on disk but wasn't imported when the dump was made, so its properties and datasets weren't recorded");
-                let LabelPool::Namesake(q) = pool else {
+                // (Or that of one that --leave-out-disk took: `drop_pools`.)
+                let namesake = match pool {
+                    LabelPool::Namesake(q) => Some(q),
+                    _ => p.get("left_out_namesake"),
+                };
+                let Some(q) = namesake else {
                     self.problems.push(t);
                     continue;
                 };

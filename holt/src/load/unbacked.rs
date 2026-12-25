@@ -170,8 +170,9 @@ pub(crate) fn holds_no_source(layout: &Layout, devs: &[String], disk: &str) -> b
 ///     backup of that disk can have is in this one, and it is made.
 ///
 /// Disks that can only be left out together (`Layout::tied_disks`) are named
-/// together.  With one of the tree's own among them there is no way out, and
-/// `Builder::unbacked_note` alone says what comes back empty.
+/// together.  With one of the tree's own among them there is no way out:
+/// `Builder::unbacked_note` says what comes back empty, and `kept_pools` has
+/// the pools.
 pub(crate) fn outside(layout: &Layout) -> Vec<String> {
     let devs = source_devices(layout);
     let files = tree_devices(layout);
@@ -220,35 +221,28 @@ fn other_disks(layout: &Layout) -> Option<(Vec<(String, String)>, Vec<String>)> 
 /// `dump`'s warning for the report V, whose backup is its system's own tree,
 /// of the used disks that load refuses it for (`other_disk_problems`), with
 /// the option that answers it (`Sys::warn_refused`): none where load can't
-/// leave them out (one with a ZFS pool's label, or with a part of what is on
-/// the system's disk too).  `SteamOS` says it itself.
+/// leave them out, and what to do then (`cant_leave_out`).  `SteamOS` says it itself.
 pub(crate) fn dump_warning(v: &Value) -> Option<(String, Option<&'static str>)> {
     let (os, _) = own_tree(v)?;
     let layout = Layout::from_json(v.clone()).ok()?;
     let (others, system) = other_disks(&layout)?;
     let (names, what): (Vec<String>, Vec<String>) = others.into_iter().unzip();
-    let accept = layout
-        .leave_out_disks(&names)
-        .problems
-        .is_empty()
-        .then_some("--leave-out-disk");
+    let stuck = cant_leave_out(&layout, &names, &system);
+    let accept = stuck.is_none().then_some("--leave-out-disk");
     let flag = accept.map_or_else(String::new, |a| {
         format!(" unless given {a} {}", names.join(&format!(" {a} ")))
     });
+    let images = raw_images_on(&layout, &names).map_or_else(String::new, |(images, _)| {
+        format!(", and the backup has only the {images}")
+    });
     // (dump --only-disk refuses to leave out a volume group in use, as one with
     // raw volumes is.)
-    let (images, again) = match raw_images_on(&layout, &names) {
-        Some((images, _)) => (
-            format!(", and the backup has only the {images}"),
-            String::new(),
-        ),
-        None => (
-            String::new(),
-            format!(
-                ";{} dump again with --only-disk {}",
-                if accept.is_some() { " or" } else { "" },
-                system.join(" --only-disk ")
-            ),
+    let again = match stuck {
+        Some(todo) => format!("; {todo}"),
+        None if !images.is_empty() => String::new(),
+        None => format!(
+            "; or dump again with --only-disk {}",
+            system.join(" --only-disk ")
         ),
     };
     let text = format!(
@@ -397,6 +391,141 @@ fn mounted_outside(layout: &Layout, esps: bool) -> Vec<Lost> {
         }
     }
     out
+}
+
+/// What was in use on its devices (`mounted_outside`), within a sentence.
+fn lost_text(layout: &Layout, Lost { on, at, pool }: &Lost) -> String {
+    let c = layout.content(&on[0]);
+    let of = |k: &str| c.and_then(|c| s(c, k));
+    let what = pool.as_ref().map(|p| format!("ZFS pool {p}"));
+    let what = what.unwrap_or_else(|| {
+        let ty = of("type").unwrap_or_else(|| "filesystem".into());
+        let label = of("label").map(|l| format!(" \"{l}\"")).unwrap_or_default();
+        ty + &label
+    });
+    let was = if at.is_empty() {
+        "imported".to_string()
+    } else {
+        format!("mounted at {}", at.join(", "))
+    };
+    let on = on
+        .iter()
+        .map(|d| lv_name(layout, d).unwrap_or_else(|| d.clone()));
+    let on: Vec<String> = on.collect();
+    format!("the {what} on {}, which was {was}", on.join(" and "))
+}
+
+/// What to do about the disks NAMES, which `disk_not_in_backup` refuses,
+/// where load can't leave them out (`Layout::leave_out_disks`: one has a
+/// ZFS pool's label): why, and to dump again with the system's, SYSTEM,
+/// alone; within a sentence.  None: it can.
+pub(crate) fn cant_leave_out(l: &Layout, names: &[String], system: &[String]) -> Option<String> {
+    if l.leave_out_disks(names).problems.is_empty() {
+        return None;
+    }
+    let of = |d: &&Disk| names.contains(&d.name) && l.label_keeps(d);
+    let zfs = l.disks.iter().filter(of).map(|d| d.name.as_str());
+    let zfs: Vec<&str> = zfs.collect();
+    let why = if zfs.is_empty() {
+        String::new()
+    } else {
+        format!(", as a ZFS pool's vdev is on {}", zfs.join(" and on "))
+    };
+    // (dump --only-disk refuses to leave out a volume group in use.)
+    let on = |g: &&Value| {
+        let mut pvs = g.arr_at(&["physical_volumes"]).iter();
+        pvs.any(|p| s(p, "device").is_some_and(|d| l.on_disks(&d, names, 0)))
+    };
+    let vgs = l.arr(&["storage", "lvm", "volume_groups"]).iter();
+    let vgs: Vec<String> = vgs.filter(on).filter_map(|g| s(g, "name")).collect();
+    // (Nor does load take a dump with a pool that was imported on them.)
+    let pools = l.arr(&["storage", "zfs", "tools", "imported_pools"]).iter();
+    let pools = pools.filter(|p| {
+        let (on, _) = super::commands::pool_devices(l, p);
+        on.iter().any(|d| l.on_disks(d, names, 0))
+    });
+    let pools: Vec<String> = pools.filter_map(|p| s(p, "name")).collect();
+    let steps = [
+        ("ZFS pool", "zpool export", pools),
+        ("volume group", "vgchange -an", vgs),
+    ];
+    let steps = steps.iter().filter(|(_, _, on)| !on.is_empty());
+    let (what, how): (Vec<&str>, Vec<String>) = steps
+        .map(|(what, how, on)| (*what, format!("`{how} {}`", on.join(" "))))
+        .unzip();
+    let first = if what.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " once no {} there is in use ({})",
+            what.join(" or "),
+            how.join(", then ")
+        )
+    };
+    Some(format!(
+        "load can't leave {} out{why}: dump again with --only-disk {}{first}",
+        if names.len() == 1 { "it" } else { "them" },
+        system.join(" --only-disk ")
+    ))
+}
+
+/// The imported pools of an own-tree system (`mounted_outside`) that a restore
+/// would make again empty on another disk than its tree's, but that no disk
+/// `outside` has is on: their disks can't be left out.  The pool has a device
+/// on the tree's disk too, if only a cache, or the backup has a raw partition's
+/// image of its disk.  For each, what is said of it, and its devices, by the
+/// name that --accept-empty is told first.
+fn kept_pools(layout: &Layout) -> Vec<(String, Vec<String>)> {
+    let Some((os, tree)) = own_tree(&layout.v) else {
+        return Vec::new();
+    };
+    let out = outside(layout);
+    let raw = crate::rawpart::of_layout(&layout.v);
+    let mut files = tree_devices(layout);
+    files.retain(|d| !raw.iter().any(|(n, _, _)| n == d));
+    let used = layout.disks.iter().filter(|d| d.used);
+    let mut others: Vec<String> = used.map(|d| d.name.clone()).collect();
+    others.retain(|d| holds_no_source(layout, &files, d));
+    let on = |x: &Lost, disks: &[String]| x.on.iter().any(|d| layout.on_disks(d, disks, 0));
+    let mut lost = mounted_outside(layout, false);
+    lost.retain(|x| x.pool.is_some() && on(x, &others) && !on(x, &out));
+    let said = lost.into_iter().map(|x| {
+        let what = lost_text(layout, &x);
+        let text = format!("{os}: {what}, isn't in the backup ({tree}) and would come back EMPTY");
+        let first = lv_name(layout, &x.on[0]).unwrap_or_else(|| x.on[0].clone());
+        let names = x.on.iter().flat_map(|d| names_of(layout, d));
+        (text, std::iter::once(first).chain(names).collect())
+    });
+    said.collect()
+}
+
+/// `dump`'s warnings for the report V, whose backup is its system's own tree,
+/// of the imported pools that load refuses it for: `kept_pools`, and one with a
+/// device that the dump doesn't have, as one still imported on a disk that
+/// --only-disk left out; with the option that answers it.
+pub(crate) fn pool_warnings(v: &Value) -> Vec<(String, Option<&'static str>)> {
+    let Some((os, _)) = crate::covered::tree_of(v) else {
+        return Vec::new();
+    };
+    let Ok(layout) = Layout::from_json(v.clone()) else {
+        return Vec::new();
+    };
+    let kept = kept_pools(&layout).into_iter().map(|(text, names)| {
+        let text = format!(
+            "{text}: bko-holt load refuses this layout unless given --accept-empty {}",
+            names[0]
+        );
+        (text, Some("--accept-empty"))
+    });
+    let pools = layout
+        .arr(&["storage", "zfs", "tools", "imported_pools"])
+        .iter();
+    let unknown = pools.filter_map(|p| {
+        let (_, unknown) = super::commands::pool_devices(&layout, p);
+        let name = s(p, "name").filter(|_| !unknown.is_empty())?;
+        Some((format!("{os}: the ZFS pool {name} is imported, but the dump has no device for its {}: bko-holt load refuses this layout; its files aren't in the backup, so export it (`zpool export {name}`), then dump and back up again", unknown.join(" and ")), None))
+    });
+    kept.chain(unknown).collect()
 }
 
 /// The disks and partitions that SRC is on, through the LUKS containers, LVs
@@ -2020,6 +2149,10 @@ impl Builder<'_> {
             lost.is_some_and(|(_, _, mounted)| !mounted) || hidden()
         }) || self.closed_container(dev)
             || self.accepts_beside(dev)
+            || kept_pools(self.layout)
+                .iter()
+                .flat_map(|x| &x.1)
+                .any(|n| n == dev)
             || super::seeds::is_seed(&self.layout.v, dev)
     }
 
@@ -2088,17 +2221,36 @@ impl Builder<'_> {
     /// restore would erase their targets and leave them empty.
     /// `--leave-out-disk` leaves one out of the layout, and so out of this
     /// check; with it the raw volumes on it, whose images the backup has.
+    /// And one for each of `kept_pools`, until `--accept-empty` names it.
     pub(crate) fn other_disk_problems(&mut self) {
         let Some((os, tree)) = own_tree(&self.layout.v) else {
             return;
         };
+        for (text, names) in kept_pools(self.layout) {
+            if names.iter().any(|n| self.opts.accept_empty.contains(n)) {
+                self.notes
+                    .push(format!("{text}: --accept-empty was given for it"));
+                continue;
+            }
+            let text = format!(
+                "{text}; load can't leave its disks out, as they have what the backup is of too: copy off what it holds, then give --accept-empty {} to restore with the pool made anew, empty",
+                names[0]
+            );
+            self.coded(
+                Problem::new(ProblemCode::DiskNotInBackup, text)
+                    .with("disks", Vec::<String>::new())
+                    .with("system", Vec::<String>::new())
+                    .with("os", os)
+                    .with("images", Value::Arr(Vec::new())),
+            );
+        }
         // No disk holds the tree: the dump's own problems say why (its
         // refusals); every filesystem gets the note below.
         let Some((others, system)) = other_disks(self.layout) else {
             return;
         };
         let out: Vec<String> = others.iter().map(|(n, _)| n.clone()).collect();
-        let stuck = self.cant_leave_out(&out, &system);
+        let stuck = cant_leave_out(self.layout, &out, &system);
         let text = self.images_text(os, tree, &others, stuck.as_deref());
         let text = text.unwrap_or_else(|| {
             let what: Vec<&str> = others.iter().map(|(_, d)| d.as_str()).collect();
@@ -2128,43 +2280,6 @@ impl Builder<'_> {
         );
     }
 
-    /// What to do about the disks NAMES, which `disk_not_in_backup` refuses,
-    /// where load can't leave them out (`Layout::leave_out_disks`: one has a
-    /// ZFS pool's label): why, and to dump again with the system's, SYSTEM,
-    /// alone; within a sentence.  None: it can.
-    pub(crate) fn cant_leave_out(&self, names: &[String], system: &[String]) -> Option<String> {
-        let l = self.layout;
-        if l.leave_out_disks(names).problems.is_empty() {
-            return None;
-        }
-        let of = |d: &&Disk| names.contains(&d.name) && d.has_pool_label();
-        let zfs = l.disks.iter().filter(of).map(|d| d.name.as_str());
-        let zfs: Vec<&str> = zfs.collect();
-        let why = if zfs.is_empty() {
-            String::new()
-        } else {
-            format!(", as a ZFS pool's vdev is on {}", zfs.join(" and on "))
-        };
-        // (dump --only-disk refuses to leave out a volume group in use.)
-        let on = |g: &&Value| {
-            let mut pvs = g.arr_at(&["physical_volumes"]).iter();
-            pvs.any(|p| s(p, "device").is_some_and(|d| l.on_disks(&d, names, 0)))
-        };
-        let vgs = l.arr(&["storage", "lvm", "volume_groups"]).iter();
-        let vgs: Vec<String> = vgs.filter(on).filter_map(|g| s(g, "name")).collect();
-        let first = if vgs.is_empty() {
-            String::new()
-        } else {
-            let vgs = vgs.join(" ");
-            format!(" once no volume group there is in use (`vgchange -an {vgs}`)")
-        };
-        Some(format!(
-            "load can't leave {} out{why}: dump again with --only-disk {}{first}",
-            if names.len() == 1 { "it" } else { "them" },
-            system.join(" --only-disk ")
-        ))
-    }
-
     /// What `disk_not_in_backup` says of OTHERS, disks that system OS's backup,
     /// TREE, has only images of (each one's name, and its description): those
     /// images, what would come back empty beside them, and what to do (STUCK:
@@ -2187,7 +2302,7 @@ impl Builder<'_> {
         };
         let mut lost = mounted_outside(self.layout, false);
         lost.retain(|x| self.layout.on_disks(&x.on[0], &names, 0));
-        let lost: Vec<String> = lost.iter().map(|x| self.lost_mount(x)).collect();
+        let lost: Vec<String> = lost.iter().map(|x| lost_text(self.layout, x)).collect();
         let empty = if lost.is_empty() {
             String::new()
         } else {
@@ -2207,28 +2322,6 @@ impl Builder<'_> {
             "{os}: the dump has {} too, of which the backup has only the {images}: {its} files aren't in the backup ({tree}), so a restore would erase {targets} and write nothing back but {that}{empty}; {todo}",
             what.join("; ")
         ))
-    }
-
-    /// What was in use on its devices (`mounted_outside`), within a sentence.
-    fn lost_mount(&self, Lost { on, at, pool }: &Lost) -> String {
-        let c = self.layout.content(&on[0]);
-        let of = |k: &str| c.and_then(|c| s(c, k));
-        let what = pool.as_ref().map(|p| format!("ZFS pool {p}"));
-        let what = what.unwrap_or_else(|| {
-            let ty = of("type").unwrap_or_else(|| "filesystem".into());
-            let label = of("label").map(|l| format!(" \"{l}\"")).unwrap_or_default();
-            ty + &label
-        });
-        let was = if at.is_empty() {
-            "imported".to_string()
-        } else {
-            format!("mounted at {}", at.join(", "))
-        };
-        let on = on
-            .iter()
-            .map(|d| self.lv_name(d).unwrap_or_else(|| d.clone()));
-        let on: Vec<String> = on.collect();
-        format!("the {what} on {}, which was {was}", on.join(" and "))
     }
 
     /// SRC, a filesystem C format makes, when no backup source has it:

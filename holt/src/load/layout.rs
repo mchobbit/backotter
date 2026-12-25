@@ -89,9 +89,8 @@ impl Disk {
         s + ")"
     }
 
-    /// Whether it has a ZFS pool's label, on itself or on a partition: load
-    /// can't leave it out then (`Layout::leave_out_disks`).
-    pub(crate) fn has_pool_label(&self) -> bool {
+    /// Whether it has a ZFS pool's label, on itself or on a partition.
+    fn has_pool_label(&self) -> bool {
         let mut on = std::iter::once(&self.content).chain(self.parts.iter().map(|p| &p.content));
         on.any(|c| c.get_str("type") == Some("zfs_member"))
     }
@@ -1444,6 +1443,14 @@ impl Layout {
         }
     }
 
+    /// Whether a ZFS pool's label on D keeps load from leaving it out
+    /// (`leave_out_disks`): not where the backup has an image of what is beside
+    /// it, as without that no option would restore such a backup.
+    pub(crate) fn label_keeps(&self, d: &Disk) -> bool {
+        let devs = super::unbacked::source_devices(self);
+        d.has_pool_label() && super::unbacked::holds_no_source(self, &devs, &d.name)
+    }
+
     /// Where the datasets of the ZFS pool NAME were mounted.
     pub(crate) fn pool_mounts(&self, name: &str) -> Vec<String> {
         let mounts = self.arr(&["storage", "mounts"]).iter();
@@ -1531,7 +1538,12 @@ impl Layout {
                     _ => {}
                 }
                 let of = label_pool(l, &gone);
-                if there.is_empty() && matches!(of, LabelPool::NotImported) {
+                if there.is_empty() && !matches!(of, LabelPool::Imported) {
+                    // (Another pool that has the name: `Builder::items` takes
+                    // it as beside that one.)
+                    if let LabelPool::Namesake(p) = of {
+                        l.put("left_out_namesake", p.clone());
+                    }
                     return true;
                 }
                 if !kept.is_empty() {
@@ -1556,8 +1568,8 @@ impl Layout {
     /// disk that holds none of it (`holds_no_source`) or that a restore isn't
     /// to make all the same (`outside`); any other's, a disk
     /// whose table load can't make and the system doesn't need
-    /// (load/unmakeable.rs).  Never one with a ZFS pool's label; a pool that is
-    /// on such a disk otherwise goes with it (`drop_pools`).
+    /// (load/unmakeable.rs).  Not one that a ZFS pool's label keeps
+    /// (`label_keeps`); a pool on any other goes with it (`drop_pools`).
     pub fn leave_out_disks(&self, names: &[String]) -> LeftOut {
         let mut v = self.v.clone();
         let mut notes = Vec::new();
@@ -1625,7 +1637,7 @@ impl Layout {
                     }
                 },
             };
-            if d.has_pool_label() {
+            if self.label_keeps(d) {
                 problems.push(format!("--leave-out-disk {n}: it holds a ZFS pool's vdev, which load can't leave out on {os}; dump again with --only-disk naming the system's disk"));
                 continue;
             }

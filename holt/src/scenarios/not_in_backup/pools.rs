@@ -116,29 +116,211 @@ fn a_pool_beside_a_raw_volume_on_other_own_trees() {
     }
 }
 
-/// One on a partition beside the volume group's: refused too, though load can't
-/// leave out a disk with a pool's label on a partition, and says so.
-#[test]
-fn a_pool_on_a_partition_beside_a_raw_volume_is_refused() {
+/// KDE Linux with `lvm_disk`'s nas on sdk1, and CONTENT on sdk2 beside it.
+fn kde_sdk2(content: &[u8]) -> Tree {
     let t = kdelinux::kdelinux_tree(true);
     lvm_disk(&t, &[]);
     let mut img = std::fs::read(t.p("/dev/sdk")).unwrap();
     img.resize(144 * MIB, 0);
     mbr_entry(&mut img[..512], 1, 0, 0x83, 147_456, 131_072);
-    let label = zfs::pack::vdev(64 * MIB, &pool("tank", 777, 0, "sdk2"));
-    put(&mut img, 147_456, &label);
+    put(&mut img, 147_456, content);
     t.disk("sdk", "8:160", &img, 512)
         .partition("sdk", "sdk1", "8:161", 1, 2048, 143_360, &img)
         .partition("sdk", "sdk2", "8:162", 2, 147_456, 131_072, &img);
-    let r = with_tank(kdelinux::kdelinux_runner(), "sdk2");
-    let v = run(&t, true, r);
+    t
+}
+
+/// The label of the pool tank, GUID and STATE (1: exported), on DEV.
+fn label(guid: u64, state: u64, dev: &str) -> Vec<u8> {
+    zfs::pack::vdev(64 * MIB, &pool("tank", guid, state, dev))
+}
+
+/// Whether load of V takes ARGS on disks of the machine T itself (`itself`),
+/// and what it prints.
+fn takes(v: &Value, t: &Tree, disks: &[(&str, &str)], more: &[&str]) -> (bool, String) {
+    let args = in_place(disks);
+    let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+    args.extend(more);
+    let (code, text) = load(v, &itself(t, disks), &args);
+    assert!(
+        code == EXIT_OK || code == EXIT_PLAN_PROBLEMS,
+        "{code}: {text}"
+    );
+    (code == EXIT_OK, text)
+}
+
+const SYS: (&str, &str) = ("nvme0n1", "vdc");
+const SDK: (&str, &str) = ("sdk", "vdd");
+
+/// One on a partition beside the volume group's: refused too, and its disk can
+/// be left out, though the pool's label is on it: no other option would restore
+/// a backup that is there already.  A disk with a pool alone still can't be.
+#[test]
+fn a_pool_on_a_partition_beside_a_raw_volume_is_refused() {
+    let t = kde_sdk2(&label(777, 0, "sdk2"));
+    let v = run(&t, true, with_tank(kdelinux::kdelinux_runner(), "sdk2"));
     let p = refused_disks(&planned_on(&v, "nvme0n1"));
     assert_eq!(p.len(), 1, "{p:?}");
-    assert_eq!(disks_in(&p[0], "disks"), Vec::<String>::new());
-    let says = ", and the ZFS pool tank on sdk2, which was imported, would come back EMPTY; load can't leave it out, as a ZFS pool's vdev is on sdk: dump again with --only-disk nvme0n1 once no volume group there is in use (`vgchange -an nas`)";
-    assert!(p[0].text.ends_with(says), "{}", p[0].text);
+    assert_eq!(disks_in(&p[0], "disks"), ["sdk"]);
+    let says = ", and the ZFS pool tank on sdk2, which was imported, would come back EMPTY; to leave the disk out ";
+    assert!(p[0].text.contains(says), "{}", p[0].text);
     let (w, accept) = dump_warning(&v).unwrap();
-    assert!(accept.is_none() && w.contains("sdk (144 MiB)"), "{w}");
+    assert_eq!(accept, Some("--leave-out-disk"), "{w}");
+    assert!(!takes(&v, &t, &[SYS, SDK], &[]).0);
+    let (ok, text) = takes(&v, &t, &[SYS], &["--leave-out-disk", "sdk"]);
+    assert!(ok && !text.contains("zpool create"), "{text}");
+}
+
+/// Where load can't leave the disks out, load and dump say the same way out,
+/// with the pool to export; followed but for that, dump says what is left.
+#[test]
+fn a_pool_to_export_before_the_disks_are_left_out_of_a_dump() {
+    let t = kdelinux::kdelinux_tree(true);
+    share_disk(&t, true);
+    pool_disk(&t, "sdl", (8, 176), &pool("tank", 777, 0, "sdl1"));
+    let r = || with_tank(kdelinux::kdelinux_runner(), "sdl1");
+    let v = run(&t, true, r());
+    let way = "load can't leave them out, as a ZFS pool's vdev is on sdl: dump again with --only-disk nvme0n1 once no ZFS pool or volume group there is in use (`zpool export tank`, then `vgchange -an nas`)";
+    let p = refused_disks(&planned_on(&v, "nvme0n1"));
+    assert!(p.len() == 1 && p[0].text.ends_with(way), "{p:?}");
+    let (w, accept) = dump_warning(&v).unwrap();
+    assert!(accept.is_none() && w.ends_with(way), "{w}");
+    let t = kdelinux::kdelinux_tree(true);
+    pool_disk(&t, "sdl", (8, 176), &pool("tank", 777, 0, "sdl1"));
+    let v = dump_of(&t, r(), &["nvme0n1"], &[]);
+    let said = "KDE Linux: the ZFS pool tank is imported, but the dump has no device for its /dev/sdl1: bko-holt load refuses this layout; its files aren't in the backup, so export it (`zpool export tank`), then dump and back up again";
+    assert_eq!(refusals(&v), [(said.to_string(), None)]);
+    assert!(!takes(&v, &t, &[SYS], &[]).0);
+    let v = dump_of(&t, kdelinux::kdelinux_runner(), &["nvme0n1"], &[]);
+    assert_eq!(refusals(&v), []);
+    assert!(takes(&v, &t, &[SYS], &[]).0);
+}
+
+/// One whose disk can't be left out, as a device of it is on the tree's disk
+/// too (a cache alone, or half of a mirror), or as the backup has the image of
+/// a raw partition beside it: dump warns of it, and load refuses it, until
+/// --accept-empty names one of its devices.
+#[test]
+fn a_pool_whose_disk_cant_be_left_out_is_refused_until_accepted() {
+    const USR: &str = "8484680c-9521-48c6-9c11-b0720656f69e";
+    const ZFS: &str = "6a898cc3-1dd2-11b2-99a6-080020736631";
+    let dev = |d: &str| {
+        format!(r#""/dev/{d}": {{"name": "/dev/{d}", "vdev_type": "disk", "path": "/dev/{d}"}}"#)
+    };
+    let two = |cache: bool| {
+        let t = kdelinux::kdelinux_tree(true);
+        tank_disk(&t, cache);
+        let aux = crate::json::parse(r#"{"version": 5000, "state": 4, "guid": 5}"#).unwrap();
+        let on = if cache {
+            zfs::pack::vdev(64 * MIB, &aux)
+        } else {
+            label(777, 0, "x")
+        };
+        let p = extra_of(&t, "nvme0n1", None, [ZFS, "zfs"], &on);
+        let share = "mapper/nas-share";
+        let mut r = kdelinux::kdelinux_runner();
+        r.answers.extend(if cache {
+            let more = format!(r#", "l2cache": {{{}}}"#, dev(&p));
+            imported_with("tank", 777, share, &more).answers
+        } else {
+            let mut r = imported("tank", 777, share);
+            let status = r.answers.iter_mut().find(|(k, _)| k.starts_with("zpool status"));
+            let status = status.unwrap().1;
+            let one = dev(share);
+            let mirror = format!(
+                r#""mirror-0": {{"name": "mirror-0", "vdev_type": "mirror", "vdevs": {{{one}, {}}}}}"#,
+                dev(&p)
+            );
+            *status = status.replace(&one, &mirror);
+            r.answers
+        });
+        let v = run(&t, true, r);
+        (t, v, format!("nas/share and {p}"), "nas/share", p)
+    };
+    let usr = {
+        let t = kdelinux::kdelinux_tree(true);
+        let mut img = vec![0u8; 80 * MIB];
+        let id = |n: u8| format!("{n}a7a7a7a-1111-4222-8333-444455556666");
+        let (a, b, disk_guid) = (id(7), id(8), id(9));
+        let parts = vec![
+            (USR, a.as_str(), 2048, 4095, 0, "usr"),
+            (LINUX, b.as_str(), 4096, 4096 + 131_071, 0, "data"),
+        ];
+        write_gpt(
+            &mut img,
+            512,
+            &GptSpec {
+                disk_guid: &disk_guid,
+                parts,
+            },
+        );
+        img[MIB..MIB + 10].copy_from_slice(b"some bytes");
+        put(&mut img, 4096, &label(777, 0, "sdk2"));
+        t.disk("sdk", "8:160", &img, 512)
+            .partition("sdk", "sdk1", "8:161", 1, 2048, 2048, &img)
+            .partition("sdk", "sdk2", "8:162", 2, 4096, 131_072, &img);
+        mounted(&t, TANK);
+        let v = run(&t, true, with_tank(kdelinux::kdelinux_runner(), "sdk2"));
+        (t, v, "sdk2".to_string(), "sdk2", "sdk2".to_string())
+    };
+    for (t, v, on, name, other) in [two(true), two(false), usr] {
+        let said = refusals(&v);
+        assert_eq!(said.len(), 1, "{on}: {said:?}");
+        let (w, accept) = &said[0];
+        assert!(
+            w.contains(&format!("the ZFS pool tank on {on}, which was ")),
+            "{w}"
+        );
+        let end = format!(
+            "would come back EMPTY: bko-holt load refuses this layout unless given --accept-empty {name}"
+        );
+        assert!(w.ends_with(&end), "{w}");
+        assert_eq!(accept.as_deref(), Some("--accept-empty"));
+        let p = refused_disks(&planned_on(&v, "nvme0n1"));
+        assert_eq!(p.len(), 1, "{on}: {p:?}");
+        assert_eq!(disks_in(&p[0], "disks"), Vec::<String>::new());
+        let (ok, text) = takes(&v, &t, &[SYS, SDK], &[]);
+        assert!(!ok && text.contains(&p[0].text), "{on}: {text}");
+        for name in [name, other.as_str()] {
+            let (ok, text) = takes(&v, &t, &[SYS, SDK], &["--accept-empty", name]);
+            assert!(ok && text.contains("zpool create"), "{name}: {text}");
+        }
+    }
+}
+
+/// An exported pool on the system's disk that has the imported one's name isn't
+/// that one: load leaves the other disk out, and does with the exported pool as
+/// it did.
+#[test]
+fn a_namesake_on_the_system_disk_does_not_keep_the_disk_in() {
+    let t = kdelinux::kdelinux_tree(true);
+    tank_disk(&t, true);
+    let ty = "6a898cc3-1dd2-11b2-99a6-080020736631";
+    extra_of(
+        &t,
+        "nvme0n1",
+        None,
+        [ty, "zfs"],
+        &label(888, 1, "nvme0n1p3"),
+    );
+    let r = with_tank(kdelinux::kdelinux_runner(), "mapper/nas-share");
+    let v = run(&t, true, r);
+    let l = Layout::from_json(v.clone()).unwrap();
+    let left = l.leave_out_disks(&["sdk".to_string()]);
+    assert_eq!(left.problems, Vec::<String>::new());
+    let (_, accept) = dump_warning(&v).unwrap();
+    assert_eq!(accept, Some("--leave-out-disk"));
+    // It has its own refusal, where it is, as before.
+    let left = ["--leave-out-disk", "sdk"];
+    let args = ["--map", "nvme0n1=vdc", left[0], left[1]];
+    let (code, text) = load(&v, &rescue(&["vdc"]), &args);
+    assert!(code == EXIT_OK && !text.contains("zpool create"), "{text}");
+    let stale = "nvme0n1p3: the exported ZFS pool tank (GUID 888) is on ";
+    let (ok, text) = takes(&v, &t, &[SYS], &left);
+    assert!(!ok && text.contains(stale), "{text}");
+    let accept = [left[0], left[1], "--accept-empty", "nvme0n1p3"];
+    let (ok, text) = takes(&v, &t, &[SYS], &accept);
+    assert!(ok, "{text}");
 }
 
 /// A pool whose devices the dump doesn't know is refused as on any system, the

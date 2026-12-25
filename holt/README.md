@@ -597,7 +597,9 @@ hand, then `--only boot`.
   is all that a backup has of a data disk: where a filesystem was mounted
   beside the LV, or a ZFS pool imported, `load` refuses that disk, as it would
   come back empty, until `--leave-out-disk` names it; the image isn't written
-  then (`src/load/unbacked.rs`).  A partition of your own on the system's disk
+  then (`src/load/unbacked.rs`).  A pool with a device on the system's disk too
+  can't be left out: `--accept-empty` with one of its devices has it made
+  empty.  A partition of your own on the system's disk
   (KDE Linux, Tiny Hat, Ubuntu Core) isn't in the backup either, mounted or
   not: it comes back empty, `dump` warns of it, and `load` refuses to erase it
   on the source's own disk unless `--accept-empty` names it, whatever its type

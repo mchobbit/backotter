@@ -15780,6 +15780,98 @@ fn lvm_devices_file_is_the_restored_one_after_a_boot_stage_run_again() {
     );
 }
 
+/// The boot stage's save and put-back of LVM's devices file, killed after
+/// each of their steps, `cp` and `rm` half way too, and the stage run again:
+/// the tree ends with the restored file and its directories' times.
+#[test]
+fn the_lvm_devices_file_survives_a_kill_at_every_step() {
+    if std::process::Command::new("bash").args(["-c", "true"]).output().is_err() {
+        eprintln!("skipped: no bash");
+        return;
+    }
+    let t = crate::testutil::TempDir::new("lvm-kill");
+    let (root, run) = (t.path().join("target"), t.path().join("run"));
+    let b = built_from(
+        &corpus_json("rocky10-lvm"),
+        &["--target", root.to_str().unwrap()],
+    );
+    let saved = format!("{RUN_DIR}/lvm-devices");
+    let cmds: Vec<String> = b
+        .stage(Stage::Boot)
+        .iter()
+        .filter(|c| c.argv.len() == 3 && c.argv[2].contains(&saved))
+        .map(|c| c.argv[2].replace(RUN_DIR, run.to_str().unwrap()))
+        .collect();
+    let [save, back] = &cmds[..] else {
+        panic!("{cmds:?}")
+    };
+    // `cp` makes the directory, then what is in it; `rm` takes each operand
+    // by itself, a directory's contents first.  Killed at the Nth command.
+    let killed_at = |script: &str, n: usize| {
+        let prelude = "set -T; n=0; \
+            cp() { mkdir -p \"$3\"; command cp -a \"$2/.\" \"$3\"; }; \
+            rm() { shift; for i; do [ ! -d \"$i\" ] || command rm -rf \"$i\"/*; command rm -rf \"$i\"; done; }; ";
+        let trap = format!("trap 'n=$((n+1)); [ $n -le {n} ] || kill -9 $$' DEBUG; ");
+        let o = std::process::Command::new("bash")
+            .args(["-c", &format!("{prelude}{trap}{script}")])
+            .output()
+            .unwrap();
+        let ended = o.status.code().is_some();
+        assert!(!ended || o.status.success(), "{o:?}");
+        !ended
+    };
+    let sh = |script: &str| {
+        let o = std::process::Command::new("sh").args(["-c", script]).output().unwrap();
+        assert!(o.status.success(), "{script}: {o:?}");
+    };
+    let (etc, devices) = (root.join("etc/lvm"), root.join("etc/lvm/devices/system.devices"));
+    let restored = "IDTYPE=sys_wwid IDNAME=source-disk DEVNAME=/dev/vda3\n";
+    let fresh = || {
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&run);
+        std::fs::create_dir_all(devices.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(&devices, restored).unwrap();
+        age(devices.parent().unwrap());
+        age(&etc)
+    };
+    let lvm = || {
+        // LVM writes a new file and renames it.
+        std::fs::remove_file(&devices).unwrap_or(());
+        std::fs::create_dir_all(devices.parent().unwrap()).unwrap();
+        std::fs::write(&devices, "the rescue system's").unwrap();
+    };
+    for in_back in [false, true] {
+        let mut kills = 0;
+        loop {
+            let was = fresh();
+            let killed = if in_back {
+                sh(save);
+                lvm();
+                killed_at(back, kills)
+            } else {
+                killed_at(save, kills)
+            };
+            if !killed {
+                break;
+            }
+            sh(save);
+            lvm();
+            sh(back);
+            assert_eq!(
+                std::fs::read_to_string(&devices).ok().as_deref(),
+                Some(restored),
+                "killed in the {} after {kills} steps",
+                if in_back { "put-back" } else { "save" }
+            );
+            assert_eq!(mtime(&etc), was);
+            assert_eq!(std::fs::read_dir(&run).unwrap().count(), 0);
+            kills += 1;
+        }
+        assert!(kills > 5, "{kills}");
+    }
+}
+
 /// cmds2-6: debconf names only disk 1, and grub-install was run on disk 2 of
 /// the md RAID1 by hand (ubuntu26-zfsmirror: /boot is md0 over both disks,
 /// GRUB's boot.img and core in both MBRs).  The partition stage blanks disk

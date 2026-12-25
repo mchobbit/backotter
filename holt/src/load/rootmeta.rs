@@ -837,7 +837,7 @@ mod sys {
 
     // SAFETY: each libc's prototypes on Linux (glibc, musl): utimensat(2),
     // ioctl(2) (variadic, the request as IoctlReq), llistxattr(2),
-    // lgetxattr(2), lsetxattr(2) and lremovexattr(2); on a 64-bit
+    // lgetxattr(2), lsetxattr(2), lremovexattr(2) and syscall(2); on a 64-bit
     // architecture timespec is Timespec's layout.
     unsafe extern "C" {
         pub(super) fn utimensat(
@@ -862,6 +862,7 @@ mod sys {
             flags: c_int,
         ) -> c_int;
         pub(super) fn lremovexattr(path: *const c_char, name: *const c_char) -> c_int;
+        pub(super) fn syscall(number: std::os::raw::c_long, ...) -> std::os::raw::c_long;
     }
 }
 
@@ -914,6 +915,49 @@ pub(super) fn chmod_file(p: &Path, mode: u32) -> io::Result<()> {
         return Err(io::Error::other("not a regular file"));
     }
     f.set_permissions(std::fs::Permissions::from_mode(mode))
+}
+
+/// When P, not followed, was made (statx(2)'s birth time: seconds and
+/// nanoseconds), where the file system says it (`grub-meta`).  By syscall(2):
+/// std's `Metadata::created` has none on musl.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(super) fn born(p: &Path) -> Option<(i64, i64)> {
+    use std::os::raw::{c_int, c_long, c_uint};
+    const STATX: c_long = if cfg!(target_arch = "x86_64") { 332 } else { 291 };
+    const AT_FDCWD: c_int = -100;
+    const AT_SYMLINK_NOFOLLOW: c_int = 0x100;
+    const STATX_BTIME: c_uint = 0x800;
+    let c = cpath(p).ok()?;
+    // struct statx: 256 bytes, u64s at most, stx_mask first, stx_btime at 80
+    // (an i64, then a u32).
+    let mut buf = [0u64; 32];
+    // SAFETY: the kernel's statx(dirfd, path, flags, mask, buf): c is
+    // NUL-ended, and buf is as long and as aligned as a struct statx.
+    let r = unsafe {
+        sys::syscall(
+            STATX,
+            AT_FDCWD,
+            c.as_ptr(),
+            AT_SYMLINK_NOFOLLOW,
+            STATX_BTIME,
+            buf.as_mut_ptr(),
+        )
+    };
+    // Little-endian, as both architectures are here.
+    let mask = c_uint::try_from(buf[0] & 0xffff_ffff).ok()?;
+    let nsec = i64::try_from(buf[11] & 0xffff_ffff).ok()?;
+    (r == 0 && mask & STATX_BTIME != 0).then_some((i64::from_ne_bytes(buf[10].to_ne_bytes()), nsec))
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+pub(super) fn born(_p: &Path) -> Option<(i64, i64)> {
+    None
 }
 
 /// The value of P's extended attribute NAME, P not followed (`grub-meta`).

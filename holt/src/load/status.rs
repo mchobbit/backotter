@@ -93,26 +93,71 @@ fn boot_done_here(layout: &Layout, mapping: &target::Mapping, sys: &Sys) -> bool
     sys.exists(&boot_marker()) && boot_began_here(layout, mapping, sys)
 }
 
-/// What the boot stage keeps in `RUN_DIR` of the restored tree for its own
-/// run and puts back at its end: LVM's devices directory and its parent's
-/// mtime (commands.rs, `boot`), with their .new names while they're made;
-/// and the metadata of the files in GRUB's directory (load/grubmeta.rs,
-/// which also says whose list it is, and removes it itself at its end).
-/// A boot stage that stopped or failed between leaves them, and a run again
-/// keeps them, not the tree's (audit cmds2-5).  A restore or partition
-/// stage that runs removes them (exec.rs): the tree is a new one, maybe
-/// another layout's.
-pub fn boot_kept_copies() -> [String; 6] {
-    let k = format!("{RUN_DIR}/lvm-devices");
+/// Which restore the `boot_kept` files are of (`kept_text`).  Written as a
+/// committed restore stage begins (it lists the atimes) and as a boot stage
+/// does.  A boot stage that finds another's here, or none, removes those
+/// files before it writes its own (exec.rs); a partition, format or restore
+/// stage removes them in any case: the tree is a new one.
+pub fn kept_marker() -> String {
+    format!("{RUN_DIR}/kept.for")
+}
+
+/// `restore_mark_text`, and where the tree is mounted: the atimes' list has
+/// its paths.
+pub fn kept_text(layout: &Layout, mapping: &target::Mapping, tree: &str) -> String {
+    format!("{}tree {tree}\n", restore_mark_text(layout, mapping))
+}
+
+/// What load keeps in `RUN_DIR` of a restored tree for the boot stage to put
+/// back, each with what it is for a message, its paths in the order they
+/// have to go in (first what says the rest is whole):
+/// - LVM's devices directory and its parent's mtime (commands.rs, `boot`),
+///   with their .new names while they're made;
+/// - the metadata of the files in GRUB's directory (load/grubmeta.rs);
+/// - the times of `EasyOS`'s running flags (load/easyos.rs, `flags_cmd`);
+/// - every path's atime (commands.rs, `atimes_script`).
+///
+/// A boot stage that stopped or failed leaves them, and a run again keeps
+/// them, not the tree's (audit cmds2-5).  The atimes' list stays after a
+/// boot stage that ended too: run again, it still has the restore's, and the
+/// tree may have those of what read it since.
+pub fn boot_kept() -> [(&'static str, Vec<String>); 4] {
+    let at = |names: &[&str]| names.iter().map(|n| format!("{RUN_DIR}/{n}")).collect();
+    let grub = super::grubmeta::list_path();
     [
-        format!("{k}.parent"),
-        format!("{k}.parent.new"),
-        format!("{k}.new"),
-        k,
-        super::grubmeta::list_path(),
-        format!("{}.new", super::grubmeta::list_path()),
+        (
+            "LVM's devices file",
+            at(&[
+                "lvm-devices.parent",
+                "lvm-devices.parent.new",
+                "lvm-devices.new",
+                "lvm-devices",
+            ]),
+        ),
+        (
+            "the metadata of GRUB's files",
+            vec![format!("{grub}.new"), grub],
+        ),
+        (
+            "the times of EasyOS's running flags",
+            super::easyos::flags_refs().into(),
+        ),
+        (
+            ATIMES,
+            at(&[
+                "atimes.before.gz",
+                "atimes.before.gz.part",
+                "atimes.before.dev.gz",
+                "atimes.before.dev.gz.part",
+                "atimes.before.run.gz",
+                "atimes.before.run.gz.part",
+            ]),
+        ),
     ]
 }
+
+/// The one of `boot_kept` that every boot stage leaves.
+pub const ATIMES: &str = "the files' atimes";
 
 /// Written with `restore_mark_text` as a committed partition, assemble or
 /// format stage begins, and removed after its last command and its

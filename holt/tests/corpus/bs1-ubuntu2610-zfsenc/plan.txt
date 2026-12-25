@@ -174,7 +174,7 @@ umount --recursive /mnt/bko-target/sys
 umount --recursive /mnt/bko-target/proc
 umount --recursive /mnt/bko-target/dev
 # the restored LVM devices file, put back
-sh -c '[ ! -d /run/bko-holt/lvm-devices ] || { rm -rf /mnt/bko-target/etc/lvm/devices && cp -a /run/bko-holt/lvm-devices /mnt/bko-target/etc/lvm/devices && touch -r /run/bko-holt/lvm-devices.parent /mnt/bko-target/etc/lvm && rm -rf /run/bko-holt/lvm-devices /run/bko-holt/lvm-devices.parent; }'
+sh -c '[ ! -d /run/bko-holt/lvm-devices ] || { rm -rf /mnt/bko-target/etc/lvm/devices && cp -a /run/bko-holt/lvm-devices /mnt/bko-target/etc/lvm/devices && touch -r /run/bko-holt/lvm-devices.parent /mnt/bko-target/etc/lvm && rm -f /run/bko-holt/lvm-devices.parent && rm -rf /run/bko-holt/lvm-devices; }'
 # /boot/grub: the files GRUB's programs made anew get back the mode, owner, ACLs and other extended attributes they were restored with (a SELinux label only where a file has none)
 bko-holt grub-meta back /mnt/bko-target /boot/grub
 # the atimes this stage's reads changed, put back

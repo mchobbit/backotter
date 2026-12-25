@@ -161,8 +161,8 @@ fn live(e: &Value) -> bool {
 }
 
 /// Where `flags_cmd` keeps the times it puts back, in `RUN_DIR` (gone at a
-/// reboot; the format and restore stages remove them,
-/// `easyos_flags_clear`, so a boot stage never meets another load's): the
+/// reboot; the format and restore stages remove them, `easyos_flags_clear`,
+/// and so does another restore's boot stage, status.rs `boot_kept`): the
 /// working directory's (before `.fsckme.flg` goes), `.XLOADED`'s while its
 /// bytes aren't read yet (`.new`), and `.XLOADED`'s once they were `true`.
 pub(crate) fn flags_refs() -> [String; 3] {

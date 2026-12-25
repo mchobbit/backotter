@@ -24185,3 +24185,64 @@ fn volume_group_sizes_that_cannot_be_are_refused() {
     let e = vg_metadata(&v(&set("pe_count", &u64::MAX.to_string()))).unwrap_err();
     assert!(e.contains("pe_count of ") && e.contains(" past 2^64 bytes"), "{e}");
 }
+
+/// Where the boot stage runs grub-install or grub-mkconfig, the metadata of
+/// the files in GRUB's directory is kept before anything of it runs in the
+/// chroot, and put back after the last step that writes there (setfiles
+/// too), before the atimes (load/grubmeta.rs); nowhere else.
+#[test]
+fn grubs_files_get_their_metadata_back_after_grub_install() {
+    let corpus = |name: &str| {
+        std::fs::read_to_string(format!(
+            "{}/tests/corpus/{name}/src.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    };
+    for (name, dir) in [
+        ("mx25", "/boot/grub"),
+        ("debian13", "/boot/grub"),
+        ("arch", "/boot/grub"),
+        ("endeavouros-grub", "/boot/grub"),
+        ("nixos2605", "/boot/grub"),
+        ("fedora44", "/boot/grub2"),
+        ("fedora44-uefi", "/boot/grub2"),
+        ("tumbleweed", "/boot/grub2"),
+        ("mageia10", "/boot/grub2"),
+        // Nothing there runs GRUB's programs.
+        ("aerynos", ""),
+        ("omarchy", ""),
+        ("solus49", ""),
+        ("kinoite44", ""),
+        ("microos", ""),
+        ("deepin25", ""),
+        ("guix15", ""),
+        ("freebsd15", ""),
+        ("omnios58", ""),
+    ] {
+        let b = built_from(&corpus(name), &[]);
+        let bt: Vec<String> = b
+            .stage(Stage::Boot)
+            .iter()
+            .filter(|c| !c.is_note())
+            .map(|c| c.argv.join(" "))
+            .collect();
+        let at = |what: &str| -> Vec<usize> {
+            (0..bt.len()).filter(|&i| bt[i].contains(what)).collect()
+        };
+        if dir.is_empty() {
+            assert!(at("grub-meta").is_empty(), "{name}: {bt:#?}");
+            continue;
+        }
+        let (keep, back) = (
+            at(&format!(" grub-meta keep /mnt/bko-target {dir}")),
+            at(&format!(" grub-meta back /mnt/bko-target {dir}")),
+        );
+        assert_eq!((keep.len(), back.len()), (1, 1), "{name}: {bt:#?}");
+        let (keep, back) = (keep[0], back[0]);
+        let in_chroot = at("chroot /mnt/bko-target");
+        assert!(keep < in_chroot[0] && *in_chroot.last().unwrap() < back, "{name}: {bt:#?}");
+        let atimes = at("atimes.before");
+        assert_eq!((atimes[0] + 1, back + 1), (keep, atimes[1]), "{name}: {bt:#?}");
+    }
+}

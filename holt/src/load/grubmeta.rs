@@ -9,7 +9,7 @@
 //! grub.efi, core.img, load.cfg and the modules again; an older
 //! grub-mkconfig renames its new grub.cfg over the old one (2.12 writes
 //! into it).  A new file has the mode the umask gives it, root's user and
-//! group, and none of the old one's ACLs, SELinux label or other extended
+//! group, and none of the old one's ACLs, `SELinux` label or other extended
 //! attributes.  MX Linux's installer runs under umask 0002: its core.efi,
 //! grub.efi and load.cfg are 0664, and came back 0644 (docs/design/mx.md).
 //!
@@ -130,7 +130,13 @@ impl Sys for Real {
 /// The regular files below DIR, through its directories (mounts too) but no
 /// symbolic link, into OUT, each as its path below BASE; what can't be read
 /// into WARNED.
-fn walk(base: &Path, dir: &Path, sys: &mut impl Sys, out: &mut Vec<Kept>, warned: &mut Vec<String>) {
+fn walk(
+    base: &Path,
+    dir: &Path,
+    sys: &mut impl Sys,
+    out: &mut Vec<Kept>,
+    warned: &mut Vec<String>,
+) {
     let mut names = Vec::new();
     match std::fs::read_dir(dir) {
         Ok(d) => {
@@ -486,10 +492,10 @@ mod tests {
         std::fs::symlink_metadata(p).unwrap().mode() & 0o7777
     }
 
-    /// A restored MX's /boot/grub (docs/design/mx.md) in D/t, and the
+    /// A restored MX's /boot/grub (docs/design/mx.md) in TMP/t, and the
     /// list's path.
-    fn mx(d: &TempDir) -> (String, PathBuf, PathBuf) {
-        let t = d.path().join("t");
+    fn mx(tmp: &TempDir) -> (String, PathBuf, PathBuf) {
+        let t = tmp.path().join("t");
         let g = t.join("boot/grub");
         for f in ["core.efi", "grub.efi", "load.cfg"] {
             put(&g.join("x86_64-efi").join(f), "source", 0o664);
@@ -497,7 +503,11 @@ mod tests {
         put(&g.join("x86_64-efi/normal.mod"), "source", 0o644);
         put(&g.join("grubenv"), "source", 0o664);
         put(&g.join("grub.cfg"), "source", 0o600);
-        (t.to_string_lossy().into_owned(), g, d.path().join("grub-meta"))
+        (
+            t.to_string_lossy().into_owned(),
+            g,
+            tmp.path().join("grub-meta"),
+        )
     }
 
     /// What grub-install under umask 022 leaves: new files, 0644.
@@ -509,8 +519,8 @@ mod tests {
 
     #[test]
     fn grub_installs_new_files_get_the_restored_modes() {
-        let d = TempDir::new("grub-meta-mx");
-        let (t, g, list) = mx(&d);
+        let tmp = TempDir::new("grub-meta-mx");
+        let (t, g, list) = mx(&tmp);
         let (said, warned) = keep(&list, &t, "/boot/grub", &mut Real).unwrap();
         assert_eq!(said, "the metadata of 6 files in /boot/grub kept");
         assert!(warned.is_empty(), "{warned:?}");
@@ -529,14 +539,22 @@ mod tests {
         let r = back(&list, &t, "/boot/grub", &mut Real);
         assert!(r.warned.is_empty(), "{r:?}");
         assert_eq!((r.done.len(), r.same, r.gone), (4, 2, 0), "{r:?}");
-        assert!(r.done.iter().any(|l| l.ends_with("load.cfg: mode 0664 (was 0644)")), "{r:?}");
+        assert!(
+            r.done
+                .iter()
+                .any(|l| l.ends_with("load.cfg: mode 0664 (was 0644)")),
+            "{r:?}"
+        );
         for f in ["core.efi", "grub.efi", "load.cfg"] {
             assert_eq!(mode(&efi.join(f)), 0o664, "{f}");
         }
         assert_eq!(mode(&g.join("grub.cfg")), 0o600);
         // grub-install's content and times stay.
         let after = std::fs::metadata(efi.join("core.efi")).unwrap();
-        assert_eq!(std::fs::read_to_string(efi.join("core.efi")).unwrap(), "load");
+        assert_eq!(
+            std::fs::read_to_string(efi.join("core.efi")).unwrap(),
+            "load"
+        );
         assert_eq!(
             (after.mtime(), after.mtime_nsec(), after.ino()),
             (before.mtime(), before.mtime_nsec(), before.ino())
@@ -550,8 +568,8 @@ mod tests {
     /// each run again: the list is the first run's.
     #[test]
     fn a_run_again_keeps_the_first_runs_list() {
-        let d = TempDir::new("grub-meta-again");
-        let (t, g, list) = mx(&d);
+        let tmp = TempDir::new("grub-meta-again");
+        let (t, g, list) = mx(&tmp);
         let core = g.join("x86_64-efi/core.efi");
         keep(&list, &t, "/boot/grub", &mut Real).unwrap();
         let first = std::fs::read(&list).unwrap();
@@ -570,10 +588,10 @@ mod tests {
     /// again doesn't take grub-install's files for the source's.
     #[test]
     fn no_directory_is_an_empty_list() {
-        let d = TempDir::new("grub-meta-none");
-        let t = d.path().join("t");
+        let tmp = TempDir::new("grub-meta-none");
+        let t = tmp.path().join("t");
         std::fs::create_dir_all(t.join("boot")).unwrap();
-        let (ts, list) = (t.to_string_lossy().into_owned(), d.path().join("l"));
+        let (ts, list) = (t.to_string_lossy().into_owned(), tmp.path().join("l"));
         keep(&list, &ts, "/boot/grub", &mut Real).unwrap();
         grub_install(&t.join("boot/grub"));
         keep(&list, &ts, "/boot/grub", &mut Real).unwrap();
@@ -587,9 +605,9 @@ mod tests {
     #[test]
     fn links_never_lead_out_of_the_tree() {
         use std::os::unix::fs::symlink;
-        let d = TempDir::new("grub-meta-links");
-        let (t, g, list) = mx(&d);
-        let out = d.path().join("outside");
+        let tmp = TempDir::new("grub-meta-links");
+        let (t, g, list) = mx(&tmp);
+        let out = tmp.path().join("outside");
         put(&out.join("core.efi"), "host", 0o600);
         put(&out.join("f"), "host", 0o600);
         std::fs::rename(&g, Path::new(&t).join("real-grub")).unwrap();
@@ -611,7 +629,10 @@ mod tests {
         // grub.cfg, and grub.efi, load.cfg and normal.mod, not in OUT.
         assert_eq!(r.gone, 4, "{r:?}");
         assert_eq!(r.warned.len(), 2, "{r:?}");
-        assert_eq!((mode(&out.join("f")), mode(&out.join("core.efi"))), (0o600, 0o600));
+        assert_eq!(
+            (mode(&out.join("f")), mode(&out.join("core.efi"))),
+            (0o600, 0o600)
+        );
     }
 
     #[test]
@@ -624,8 +645,17 @@ mod tests {
             xattrs,
         };
         let files = vec![
-            k(b"a\tb\nc \xff", vec![("user.a =\n".into(), vec![0, 9, 10, 255])]),
-            k(b"d/e", vec![("user.empty".into(), Vec::new()), ("security.selinux".into(), b"l\0".to_vec())]),
+            k(
+                b"a\tb\nc \xff",
+                vec![("user.a =\n".into(), vec![0, 9, 10, 255])],
+            ),
+            k(
+                b"d/e",
+                vec![
+                    ("user.empty".into(), Vec::new()),
+                    ("security.selinux".into(), b"l\0".to_vec()),
+                ],
+            ),
             k(b"f", Vec::new()),
         ];
         let b = list_bytes(&files);
@@ -635,21 +665,75 @@ mod tests {
         for bad in ["", "x\0", "bko-holt grub-meta 2\0"] {
             assert_eq!(parse_list(bad.as_bytes()), None, "{bad:?}");
         }
-        for bad in ["0644 0 0\t/etc/x", "0644 0 0\t../x", "0644 0 0\t", "0644 0\tx", "99 0 0\tx", "0644 0 0 zz=\tx", "10644 0 0\tx"] {
+        for bad in [
+            "0644 0 0\t/etc/x",
+            "0644 0 0\t../x",
+            "0644 0 0\t",
+            "0644 0\tx",
+            "99 0 0\tx",
+            "0644 0 0 zz=\tx",
+            "10644 0 0\tx",
+        ] {
             assert_eq!(parse_record(bad.as_bytes()), None, "{bad:?}");
         }
         // A damaged or missing list says so and changes nothing.
-        let d = TempDir::new("grub-meta-bad");
-        let (t, g, list) = mx(&d);
+        let tmp = TempDir::new("grub-meta-bad");
+        let (t, g, list) = mx(&tmp);
         grub_install(&g);
         for write in [false, true] {
             if write {
                 std::fs::write(&list, "x").unwrap();
             }
             let r = back(&list, &t, "/boot/grub", &mut Real);
-            assert!(r.warned.len() == 1 && r.warned[0].contains("NOT put back"), "{r:?}");
+            assert!(
+                r.warned.len() == 1 && r.warned[0].contains("NOT put back"),
+                "{r:?}"
+            );
             assert_eq!(mode(&g.join("x86_64-efi/core.efi")), 0o644);
         }
+    }
+
+    /// An ACL and a user attribute, through the kernel (skipped, and said,
+    /// where the test's file system has none).
+    #[test]
+    fn an_acl_and_an_attribute_come_back_for_real() {
+        let tmp = TempDir::new("grub-meta-acl");
+        let (t, g, list) = mx(&tmp);
+        let core = g.join("x86_64-efi/core.efi");
+        // u::rw- u:12345:r-- g::r-- m::rw- o::r--, as the kernel has it.
+        let mut acl = vec![2, 0, 0, 0];
+        for (tag, perm, id) in [
+            (1u16, 6u16, u32::MAX),
+            (2, 4, 12345),
+            (4, 4, u32::MAX),
+            (16, 6, u32::MAX),
+            (32, 4, u32::MAX),
+        ] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(perm.to_le_bytes());
+            acl.extend(id.to_le_bytes());
+        }
+        let want = [
+            ("system.posix_acl_access", acl),
+            ("user.bko", b"x\0y".to_vec()),
+        ];
+        for (n, v) in &want {
+            if let Err(e) = Real.set_xattr(&core, n, v) {
+                eprintln!("skipped: {n}: {e}");
+                return;
+            }
+        }
+        assert_eq!(mode(&core), 0o664);
+        keep(&list, &t, "/boot/grub", &mut Real).unwrap();
+        grub_install(&g);
+        Real.set_xattr(&core, "user.new", b"n").unwrap();
+        let r = back(&list, &t, "/boot/grub", &mut Real);
+        assert!(r.warned.is_empty(), "{r:?}");
+        let mut now = Real.xattrs(&core).unwrap();
+        now.retain(|(n, _)| n != "security.selinux");
+        now.sort();
+        assert_eq!(now, want.map(|(n, v)| (n.to_string(), v)));
+        assert_eq!(mode(&core), 0o664);
     }
 
     /// Files by path, for what a test's user can't set; a call named in
@@ -662,7 +746,7 @@ mod tests {
     }
 
     impl Fake {
-        fn call(&mut self, name: &str, arg: String) -> io::Result<()> {
+        fn call(&mut self, name: &str, arg: &str) -> io::Result<()> {
             self.calls.push(format!("{name} {arg}"));
             if self.fails.contains(&name) {
                 return Err(io::Error::from_raw_os_error(1));
@@ -670,7 +754,9 @@ mod tests {
             Ok(())
         }
         fn at(&mut self, p: &Path) -> io::Result<&mut (Stat, Xattrs)> {
-            self.files.get_mut(p).ok_or_else(|| io::ErrorKind::NotFound.into())
+            self.files
+                .get_mut(p)
+                .ok_or_else(|| io::ErrorKind::NotFound.into())
         }
     }
 
@@ -682,26 +768,26 @@ mod tests {
             self.at(p).map(|f| f.1.clone())
         }
         fn set_xattr(&mut self, p: &Path, name: &str, value: &[u8]) -> io::Result<()> {
-            self.call("set", name.into())?;
+            self.call("set", name)?;
             let f = self.at(p)?;
             f.1.retain(|(n, _)| n != name);
             f.1.push((name.into(), value.to_vec()));
             Ok(())
         }
         fn remove_xattr(&mut self, p: &Path, name: &str) -> io::Result<()> {
-            self.call("remove", name.into())?;
+            self.call("remove", name)?;
             self.at(p)?.1.retain(|(n, _)| n != name);
             Ok(())
         }
         fn chown(&mut self, p: &Path, uid: u32, gid: u32) -> io::Result<()> {
-            self.call("chown", format!("{uid}:{gid}"))?;
+            self.call("chown", &format!("{uid}:{gid}"))?;
             let st = &mut self.at(p)?.0;
             // As the kernel does.
             (st.uid, st.gid, st.mode) = (uid, gid, st.mode & !0o6000);
             Ok(())
         }
         fn chmod(&mut self, p: &Path, mode: u32) -> io::Result<()> {
-            self.call("chmod", format!("{mode:o}"))?;
+            self.call("chmod", &format!("{mode:o}"))?;
             let st = &mut self.at(p)?.0;
             st.mode = (st.mode & S_IFMT) | mode;
             Ok(())
@@ -717,14 +803,27 @@ mod tests {
             mode: 0o4664,
             uid: 5,
             gid: 6,
-            xattrs: vec![x("security.selinux", b"boot_t"), x("system.posix_acl_access", b"acl"), x("user.same", b"s")],
+            xattrs: vec![
+                x("security.selinux", b"boot_t"),
+                x("system.posix_acl_access", b"acl"),
+                x("user.same", b"s"),
+            ],
         };
         let fake = |fails: &[&'static str]| Fake {
             files: BTreeMap::from([(
                 base.join("f"),
                 (
-                    Stat { mode: S_IFREG | 0o4664, uid: 0, gid: 0 },
-                    vec![x("security.selinux", b"other_t"), x("user.same", b"s"), x("user.new", b"n"), x("btrfs.compression", b"zstd")],
+                    Stat {
+                        mode: S_IFREG | 0o4664,
+                        uid: 0,
+                        gid: 0,
+                    },
+                    vec![
+                        x("security.selinux", b"other_t"),
+                        x("user.same", b"s"),
+                        x("user.new", b"n"),
+                        x("btrfs.compression", b"zstd"),
+                    ],
                 ),
             )]),
             calls: Vec::new(),
@@ -736,7 +835,13 @@ mod tests {
         // The mode was right till chown took its setuid off.
         assert_eq!(
             sys.calls,
-            ["chown 5:6", "set security.selinux", "set system.posix_acl_access", "remove user.new", "chmod 4664"]
+            [
+                "chown 5:6",
+                "set security.selinux",
+                "set system.posix_acl_access",
+                "remove user.new",
+                "chmod 4664"
+            ]
         );
         assert!(r.warned.is_empty() && r.done.len() == 1, "{r:?}");
         // Again: nothing to do.

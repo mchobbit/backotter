@@ -92,6 +92,7 @@ use super::layout::{may_mount_btrfs, mounts_btrfs};
 use super::shared::{self, glob_literal, under_dir};
 use crate::covered::{self, Seen};
 use crate::json::Value;
+use crate::mounts::last_value;
 use std::collections::BTreeSet;
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -161,21 +162,6 @@ pub(crate) fn gone_subvolume(v: &Value, l: &Value) -> Option<String> {
     let was_there =
         of("mounts").any(|m| here(m, "target")) || of("backup_sources").any(|b| here(b, "path"));
     (can_tell && !was_there).then_some(said)
-}
-
-/// The value of the option K (`subvol=`) in OPTS, fstab's options, as mount
-/// has it: the last one's, without the quotes that it may be in, where a comma
-/// is part of it.
-fn last_value<'a>(opts: &'a str, k: &str) -> Option<&'a str> {
-    let mut quoted = false;
-    let ends = |c: char| {
-        quoted ^= c == '"';
-        c == ',' && !quoted
-    };
-    let all: Vec<&str> = opts.split(ends).collect();
-    let last = all.iter().rev().find_map(|o| o.strip_prefix(k))?;
-    let bare = last.strip_prefix('"').and_then(|x| x.strip_suffix('"'));
-    Some(bare.unwrap_or(last))
 }
 
 /// The names in P, the path of a btrfs subvolume, each with its white space as

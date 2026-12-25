@@ -1323,6 +1323,98 @@ fn a_snapshot_by_hand_above_its_own_place() {
     assert!(ms.iter().any(is_its), "{ms:?}");
 }
 
+/// The plan of what MAKE gives for a line's options is the same with K=VALUE in
+/// quotes, or after another K (WRONG), as with it alone, but for the option as
+/// that line has it.
+fn same_as_plain(k: &str, value: &str, wrong: &str, make: &dyn Fn(&str) -> Value) {
+    let plain = format!("{k}={value}");
+    let want = vda_plan(&make(&plain));
+    assert!(want.problems.is_empty(), "{:?}", want.problems);
+    for said in [
+        format!(r#"{k}="{value}""#),
+        format!("{k}={wrong},{plain}"),
+        format!(r#"{k}="{wrong}",{k}="{value}""#),
+    ] {
+        let b = vda_plan(&make(&said.replace('"', r#"\""#)));
+        for st in Stage::ALL {
+            let mut cmds = b.stage(st).to_vec();
+            for a in cmds.iter_mut().flat_map(|c| &mut c.argv) {
+                *a = a.replace(&said, &plain);
+            }
+            assert_eq!(text(&cmds), text(want.stage(st)), "{said}: {st:?}");
+        }
+        assert_eq!(b.notes, want.notes, "{said}");
+        assert_eq!(b.problems, want.problems, "{said}");
+    }
+}
+
+/// A snapshot that is made only because a line mounts it.
+#[test]
+fn quoted_and_repeated_subvol_of_a_snapshot() {
+    for sv in [TIMESHIFT, SNAPPER] {
+        same_as_plain("subvol", sv, "@rootfs", &|o| {
+            let subs = ["@rootfs/.snapshots", sv];
+            let mut v = luks_btrfs(&subs, &[("/mnt/old", sv)]);
+            dm1_line(&mut v, "/mnt/old", "btrfs", &format!("ro,{o}"));
+            v
+        });
+    }
+}
+
+#[test]
+fn quoted_and_repeated_subvolid_of_a_snapshot() {
+    same_as_plain("subvolid", "300", "256", &|o| {
+        let mut v = luks_btrfs(&[TIMESHIFT], &[("/mnt/old", TIMESHIFT)]);
+        dm1_line(&mut v, "/mnt/old", "btrfs", &format!("ro,{o}"));
+        v
+    });
+}
+
+/// Mounted at the dump, or for the restore only: not said to be made without its
+/// files.
+#[test]
+fn quoted_and_repeated_subvol_of_a_plain_subvolume() {
+    for at in [&[("/data", "@data")][..], &[]] {
+        same_as_plain("subvol", "@data", "@rootfs", &|o| {
+            let mut v = luks_btrfs(&["@data"], at);
+            let opts = format!("x-systemd.automount,{o}");
+            dm1_line(&mut v, "/data", "btrfs", &opts);
+            v
+        });
+    }
+}
+
+/// Without their list, the subvolumes made are those that fstab's lines name.
+#[test]
+fn quoted_and_repeated_subvol_without_a_subvolume_list() {
+    same_as_plain("subvol", "@data", "@old", &|o| {
+        let mut v = luks_btrfs(&[], &[("/data", "@data")]);
+        dm1_line(&mut v, "/data", "btrfs", o);
+        without_a_list(&mut v);
+        v
+    });
+}
+
+/// A line of a mount that another one hid.
+#[test]
+fn quoted_and_repeated_subvol_of_a_hidden_mount() {
+    let make = |o: &str| {
+        let at = [("/var/www", "@www"), ("/var", "@var")];
+        let mut v = luks_btrfs(&["@var", "@www"], &at);
+        dm1_line(&mut v, "/var", "btrfs", "subvol=@var");
+        dm1_line(&mut v, "/var/www", "btrfs", o);
+        let by = r#"{"target": "/var", "source": "/dev/mapper/cryptroot", "fstype": "btrfs", "device": "dm-1", "root": "/@var", "subvol": "@var", "seen": null}"#;
+        for m in arr(&mut v, &["storage", "mounts"]) {
+            if m.get_str("target") == Some("/var/www") {
+                m.put("covered_by", parse(by).unwrap());
+            }
+        }
+        v
+    };
+    same_as_plain("subvol", "@www", "@var", &make);
+    same_as_plain("subvolid", "301", "300", &make);
+}
+
 /// The note of `dm1_line`'s at /mnt/old whose subvolume, SUBVOL, was gone.
 fn gone_note(subvol: &str) -> String {
     format!(

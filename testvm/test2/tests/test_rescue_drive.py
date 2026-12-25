@@ -8,6 +8,7 @@ config-part.py's partition tables (GPT and MBR) and its system.json; img-boot.py
 
 import importlib.util
 import os
+import shlex
 import shutil
 import socket
 import struct
@@ -18,6 +19,7 @@ import time
 import types
 import unittest
 import uuid
+from unittest import mock
 
 WT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 HT = os.path.join(WT, "testvm", "holttest1d")
@@ -36,15 +38,34 @@ rd = load("rescue_drive", os.path.join(HT, "rescue-drive.py"))
 cp = load("config_part", os.path.join(HT, "config-part.py"))
 
 
-def rescue_bin():
+def stale(binary, rescue):
+    """BINARY (RESCUE/target/KIND/bko-rescue) is older than what it is built from: the sources that
+    cargo lists beside it (bko-rescue.d: holt's json.rs too, not the unit tests' files, for which
+    cargo build makes no new one), Cargo.toml and Cargo.lock.  So is one with no such list, or with
+    another checkout's, or with a source that is gone."""
+    try:
+        with open(binary + ".d", encoding="utf-8") as f:
+            srcs = [os.path.realpath(p) for p in shlex.split(f.readline().partition(": ")[2])]
+        if os.path.realpath(os.path.join(rescue, "src", "main.rs")) not in srcs:
+            return True
+        srcs += [os.path.join(rescue, n) for n in ("Cargo.toml", "Cargo.lock")]
+        return os.path.getmtime(binary) < max(map(os.path.getmtime, srcs))
+    except FileNotFoundError:
+        return True
+
+
+def rescue_bin(rescue=os.path.join(WT, "rescue")):
+    """(the bko-rescue to drive, None), or (None, why there is none)."""
     b = os.environ.get("BKO_RESCUE_BIN")
     if b:
-        return b
-    for kind in ("debug", "release"):
-        p = os.path.join(WT, "rescue", "target", kind, "bko-rescue")
-        if os.path.exists(p):
-            return p
-    return None
+        return b, None
+    built = [p for p in (os.path.join(rescue, "target", kind, "bko-rescue") for kind in ("debug", "release")) if os.path.exists(p)]
+    for p in built:
+        if not stale(p, rescue):
+            return p, None
+    if built:
+        return None, f"{built[0]} is older than its sources: run `cargo build` in rescue/ (`cargo clean` first if that builds nothing)"
+    return None, "no bko-rescue built (rescue/target)"
 
 
 def drain(d, secs=5):
@@ -64,13 +85,68 @@ def drain(d, secs=5):
             return
 
 
+class Binary(unittest.TestCase):
+    """Which built bko-rescue the flows drive: never one older than its sources."""
+
+    def setUp(self):
+        self.rescue = os.path.join(tempfile.mkdtemp(prefix="rd bin-"), "rescue")
+        self.addCleanup(shutil.rmtree, os.path.dirname(self.rescue), True)
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("BKO_RESCUE_BIN", None)
+        for n in ("src/main.rs", "src/tests.rs", "Cargo.toml", "Cargo.lock"):
+            self.file(n, 100)
+
+    def file(self, name, mtime, text=""):
+        p = os.path.join(self.rescue, name)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.utime(p, (mtime, mtime))
+        return p
+
+    def build(self, kind, mtime):
+        p = self.file(f"target/{kind}/bko-rescue", mtime)
+        self.file(f"target/{kind}/bko-rescue.d", mtime, "%s: %s\n" % tuple(
+            x.replace(" ", "\\ ") for x in (p, os.path.join(self.rescue, "src/main.rs"))))
+        return p
+
+    def test_a_fresh_one_debug_first(self):
+        self.assertEqual(rescue_bin(self.rescue), (None, "no bko-rescue built (rescue/target)"))
+        release = self.build("release", 300)
+        self.assertEqual(rescue_bin(self.rescue), (release, None))
+        debug = self.build("debug", 200)
+        self.assertEqual(rescue_bin(self.rescue), (debug, None))
+        self.file("src/tests.rs", 400)      # cargo build makes no new one for it
+        self.assertEqual(rescue_bin(self.rescue), (debug, None))
+        self.file("src/main.rs", 250)
+        self.assertEqual(rescue_bin(self.rescue), (release, None))
+
+    def test_a_stale_one_is_named(self):
+        debug = self.build("debug", 200)
+        for n in ("src/main.rs", "Cargo.toml", "Cargo.lock"):
+            with self.subTest(n):
+                self.file(n, 300)
+                b, why = rescue_bin(self.rescue)
+                self.assertIsNone(b)
+                self.assertIn(debug, why)
+                self.assertIn("`cargo build` in rescue/", why)
+                self.file(n, 100)
+        self.assertEqual(rescue_bin(self.rescue), (debug, None))
+        os.unlink(debug + ".d")
+        self.assertIsNone(rescue_bin(self.rescue)[0])
+        os.environ["BKO_RESCUE_BIN"] = debug        # taken as given
+        self.assertEqual(rescue_bin(self.rescue), (debug, None))
+
+
 class Flows(unittest.TestCase):
     """The flows against the fake bko-holt's recorded restore of debian13-stack's disks."""
 
     def setUp(self):
-        self.bin = rescue_bin()
+        self.bin, why = rescue_bin()
         if not self.bin:
-            self.skipTest("no bko-rescue built (rescue/target)")
+            self.skipTest(why)
         self.app = load("app_test", os.path.join(RESCUE, "app-test.py"))
         self.app.BIN = os.path.abspath(self.bin)
         self.app.FAILS.clear()

@@ -168,7 +168,8 @@ bko-holt load layout.json --map vda=/dev/sdb --fit vda=fill  # grow / to fill a 
 refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
 `VERSION_ID`, or uname's where there's no os-release) is:
 
-- Linux: Debian 12 and 13 (Proxmox VE 9 on it, ZFS root; TrueNAS CE 25.10 on 12, its boot environments),
+- Linux: Debian 12 and 13 (Proxmox VE 9 on it, ZFS root; TrueNAS CE 25.10 on 12, its boot environments;
+  antiX 26.1 on 13, runit and legacy BIOS, docs/design/antix.md),
   Debian 14 (forky; while it is testing, by VERSION_CODENAME=forky with no VERSION_ID, which sid in forky's cycle shares; docs/design/debian14.md), Devuan 6,
   Peppermint OS (Devuan excalibur) (its Devuan edition only, by VERSION_CODENAME;
   `src/load/peppermint.rs`), Ubuntu 24.04 and 26.04, Linux Mint 22,

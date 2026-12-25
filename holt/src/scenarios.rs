@@ -14,6 +14,7 @@ use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 
 mod anduinos;
+mod antix;
 mod audit_md_probe;
 mod audit_probe;
 mod audit_r2bugreport;

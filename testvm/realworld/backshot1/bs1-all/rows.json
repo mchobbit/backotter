@@ -1857,6 +1857,34 @@
    "waiting": "its OS branch os/mocaccino isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
   },
   {
+   "id": "bs-antix",
+   "os": "antiX 26.1",
+   "stack": "minstall replay, legacy BIOS: MBR, ext4 / (bootable p1) and a 3 GiB swap partition, GRUB i386-pc in the MBR and the gap after it, runit, no LUKS",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "antix-bootstrap.sh",
+    "args": [],
+    "inputs": [],
+    "ok": "",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "a100",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [],
+   "est_min": 0,
+   "notes": "holt restores it as Debian 13. BackShot1's first BIOS/MBR machine: the A100 needs CSM on (F1) for this run and UEFI again after, and `backshot1 cycle` refuses BIOS sources (BootNext), so the README's manual flow. QEMU rehearsal passed 2026-12-12 under SeaBIOS, all three boots (os/antix 7def3c52). Open: ext4's check interval (`-i1m`) is lost on restore, fix awaiting the user (docs/design/antix.md).",
+   "mode": "steps",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": false,
+   "waiting": "os/antix is merged early (2026-12-25), before its gate (docs/os-branches.md): the A100 run waits for the user's go, and its legacy-BIOS boot is one that bs1-all doesn't drive (BootNext); the row isn't filled in yet (script args, inputs, ok marker, est.)"
+  },
+  {
    "id": "bs-openmandriva",
    "os": "OpenMandriva ROME 26.09",
    "stack": "Calamares replay, LUKS1 ext4 with /boot inside, GRUB cryptodisk; family A",

@@ -145,7 +145,7 @@ Haiku; Redox and Sculpt OS from Linux):
   device isn't known: no dumpe2fs answer) it refuses (exit 1).
   A dump's `backup_sources` hint names it for every such filesystem a
   backup mounts itself (`ABRoot`'s init LV and other root, SteamOS's other
-  slot, Ubuntu Core's partitions), beside the clean-log `options`, as the
+  slot, Ubuntu Core's partitions, openKylin's noauto /backup), beside the clean-log `options`, as the
   state may change between dump and backup; its last word is the mount
   point, which a backup mounting elsewhere replaces with its own.  dump's
   own mounts of those filesystems go the same way, and leave one unread
@@ -168,26 +168,36 @@ bko-holt load layout.json --map vda=/dev/sdb --fit vda=fill  # grow / to fill a 
 refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
 `VERSION_ID`, or uname's where there's no os-release) is:
 
-- Linux: Debian 12 and 13 (Proxmox VE 9 on it, ZFS root; TrueNAS CE 25.10 on 12, its boot environments),
+- Linux: Debian 12 and 13 (Proxmox VE 9 on it, ZFS root; TrueNAS CE 25.10 on 12, its boot environments;
+  antiX 26.1 on 13, runit and legacy BIOS, docs/design/antix.md),
   Debian 14 (forky; while it is testing, by VERSION_CODENAME=forky with no VERSION_ID, which sid in forky's cycle shares; docs/design/debian14.md), Devuan 6,
   Peppermint OS (Devuan excalibur) (its Devuan edition only, by VERSION_CODENAME;
   `src/load/peppermint.rs`), Ubuntu 24.04 and 26.04, Linux Mint 22,
+  Linux Mint 27 (Ubuntu 26.04 underneath with initramfs-tools; live-installer's
+  encrypted install: LUKS2 ext4 / without LVM, ext4 /boot, a swapfile; docs/design/mint27.md),
   SparkyLinux 8 (Debian 13 underneath, its Calamares encrypted install: /boot inside LUKS1; docs/design/sparky.md),
   Pop!_OS 24.04, Vanilla OS 3, Zorin OS 18, KDE neon 24.04, AnduinOS 2, elementary OS 8, TUXEDO OS 24.04, Arch Linux, CachyOS, Artix Linux, Omarchy,
   EndeavourOS, Manjaro, Garuda Linux, BigLinux, Alpine Linux 3, AerynOS, Solus 4, Void Linux (also on a ZFS root with ZFSBootMenu, its boot environments), Chimera Linux,
+  Parrot OS 7 (any 7.x, Debian 13 trixie underneath; its Calamares install, LUKS1 with /boot inside, btrfs @ and @home; docs/design/parrot.md),
   KaOS (dinit, dracut, Limine; docs/design/kaos.md), Obarun Linux (66, mkinitcpio, GRUB; docs/design/obarun.md),
-  Gentoo Linux, PikaOS 4, Kali Linux, KDE Linux (its testing edition, RootFSv3 with etc-mstack only, `src/sysupdate.rs`,
+  Nitrux 7 (its Calamares layout with UEFI boot, NX Overlayroot on or off: the real XFS root read
+  where overlayroot mounts it, never the tmpfs upper, restored with nothing regenerated;
+  refused while NUTS applies an update; `src/nitrux.rs`, `src/load/nitrux.rs`, docs/design/nitrux.md),
+  Gentoo Linux, MocaccinoOS (luet, mocaccino-dracut, GRUB from a LUKS1 root), PikaOS 4, Kali Linux, KDE Linux (its testing edition, RootFSv3 with etc-mstack only, `src/sysupdate.rs`,
   docs/design/kde-linux.md), SteamOS 3 (any 3.x; its two A/B slots, `src/steamos.rs`,
   docs/design/steamos.md), GNOME OS 51 (its systemd-sysupdate A/B `/usr`,
   erofs on dm-verity, as raw GPT partitions, `src/sysupdate/gnomeos.rs`;
   `load` by `src/load/gnomeos.rs`, the root's LUKS2 header kept; `master`,
-  50 and 52 refused; docs/design/gnome-os.md), Fedora 44 and 45, Ultramarine 45 (a Fedora 45 remix, its Anaconda install; docs/design/ultramarine.md), Nobara 44 (a Fedora 44 remix, its Calamares install; docs/design/nobara.md), Bazzite 44, Rocky Linux 10, AlmaLinux 10 (Rocky 10's EL10 base, shim in EFI/almalinux; docs/design/alma.md), CentOS Stream 10 (the EL10 base, shim in EFI/centos, three LUKS2 partitions without LVM; docs/design/centos.md), Mageia 10 (urpmi, GRUB 2 without shim, docs/design/mageia.md), PCLinuxOS (any VERSION_ID, which is the year; Red Hat's nash mkinitrd, GRUB 2 without shim; its root not on LUKS, LVM or md, docs/design/pclinuxos.md), openSUSE
+  50 and 52 refused; docs/design/gnome-os.md), Fedora 44 and 45, Ultramarine 45 (a Fedora 45 remix, its Anaconda install; docs/design/ultramarine.md), Nobara 44 (a Fedora 44 remix, its Calamares install; docs/design/nobara.md), Bazzite 44, Rocky Linux 10, AlmaLinux 10 (Rocky 10's EL10 base, shim in EFI/almalinux; docs/design/alma.md), CentOS Stream 10 (the EL10 base, shim in EFI/centos, three LUKS2 partitions without LVM; docs/design/centos.md), Mageia 10 (urpmi, GRUB 2 without shim, docs/design/mageia.md), PCLinuxOS (any VERSION_ID, which is the year; Red Hat's nash mkinitrd, GRUB 2 without shim; its root not on LUKS, LVM or md, docs/design/pclinuxos.md), OpenMandriva Lx ROME (any VERSION_ID, which follows the rolling snapshot, with VERSION_CODENAME=rome, not Rock; GRUB 2 without shim, dracut with libarchive's bsdcpio; docs/design/openmandriva.md), openSUSE
   Tumbleweed, openSUSE Leap 16, openSUSE MicroOS and Aeon (transactional-update, any snapshot: their own boot arm,
   docs/design/aeon.md), NixOS 26.05 and Guix System (no VERSION_ID; its store GRUB-less, docs/design/guix.md),
   Slackware 15 (and -current, by its VERSION_CODENAME, at VERSION_ID 15.0 or
   16.0 and on x86_64 only; any other development tree refused,
   docs/design/slackware.md), Qubes OS 4.3 (dom0, `src/qubes.rs`; 4.2 and
-  older refused), Ubuntu Core 24 (`src/snapcore.rs`), Tiny Hat 1 (1.0.7
+  older refused),
+  openmamba (rolling, any snapshot: its Calamares install, LUKS1 root with
+  /boot, btrfs @ subvolumes and snapper, host-only dracut; docs/design/openmamba.md),
+  Ubuntu Core 24 (`src/snapcore.rs`), Tiny Hat 1 (1.0.7
   and later, x86_64, and the 32-bit i686 image offline only, restored from
   the 64-bit rescue image: a written image whose backup is its three partitions,
   TINYHAT, the ESP and THDATA, `src/tinyhat.rs`; live, or offline by `dump
@@ -203,8 +213,8 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   EasyOS 7.5 (7.5.3 checked, the amd64 drive image as installed, the
   session on the drive, not in zram: its backup is the image's FAT and the
   ext4 holding the working directory, `src/easyos.rs`; live, or offline by
-  `dump --disk`, docs/design/easyos.md)
-  and deepin 25 (its immutable system as the installer makes it, with UEFI
+  `dump --disk`, docs/design/easyos.md),
+  deepin 25 (its immutable system as the installer makes it, with UEFI
   boot, encrypted or not: ostree checkouts and layers on `/` and
   `/persistent`, taken as they are on disk and restored verbatim, nothing
   regenerated; refused while it is writable, or a deploy, a merge or a
@@ -213,12 +223,19 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   keeps an encrypted one's LUKS2 header); a LUKS volume that crypttab opens with a
   key file needs its header kept or `--key-file`, as `load` makes no keyslot
   of a file in deepin's layers; `src/deepin.rs`, `src/load/deepin.rs`,
-  docs/design/deepin.md);
-- ostree (image-mode) systems among them: Bazzite 44, and Fedora's atomic
-  desktops (Silverblue and Kinoite 44, which say `fedora 44`; not 45), told apart
+  docs/design/deepin.md), and openKylin 3.0 (3.0 SP1 checked:
+  kylin's ostree with its own overlays, on LVM inside an SM4 LUKS2
+  container, or on plain GPT partitions from its installer's custom
+  mode: XFS physical root, btrfs /data, ext4 /srv and noauto /backup;
+  docs/design/openkylin.md, openkylin-custom.md);
+- ostree (image-mode) systems among them: Bazzite 44, Fedora's atomic
+  desktops (Silverblue and Kinoite 44, which say `fedora 44`; not 45), and
+  openKylin 3.0, told apart
   by ostree's own markers (`src/ostree.rs`).  `load` version 1 refuses
-  some of their layouts: BIOS boot, LUKS, LVM, no separate /boot, composefs
-  `verity` or `signed` ("What load does" below);
+  some of their layouts: BIOS boot, LUKS and LVM unless the system is
+  openKylin (whose update-initramfs makes its own initramfs under
+  /boot/ostree), no
+  separate /boot, composefs `verity` or `signed` ("What load does" below);
 - ABRoot v2 (Vanilla OS 3, `src/abroot.rs`): two read-only roots on LVM
   thin LVs, the init LV with both roots' kernels, /var and /etc's overlay.
   `dump` reads the root that isn't running and the init LV through its own
@@ -531,7 +548,9 @@ hand, then `--only boot`.
 - `storage.backup_sources`: the filesystems a whole-system backup reads,
   each at the path fstab mounts it (`path`) and where the running system
   has it (`from`), aliases left out; `storage.physical_root` is the one at
-  `/`.  On ostree `/` is read from /sysroot and `/home` from /var/home.
+  `/`.  On ostree `/` is read from /sysroot and `/home` from /var/home
+  (openKylin's custom-mode `/srv` from /var/srv, where systemd mounts it
+  through the deployment's `srv -> var/srv` link).
   A mount that another one hides isn't one: its files can't be read there
   (older dumps than 2026-12-24 have it all the same).
   A raw volume or partition is one of them too (`fstype` `raw`, no `from`):
@@ -544,7 +563,8 @@ hand, then `--only boot`.
   too), which must be dumped and backed up again.  The rescue stick's backup makes
   these images itself.
   Any other without a `from` (ABRoot's other root, the datasets of a ZFS
-  boot environment that isn't booted) is mounted at `path` for the backup as
+  boot environment that isn't booted, openKylin's backup LV at fstab's
+  `noauto` /backup) is mounted at `path` for the backup as
   its `mount` says, read-only: by its `command` where it has one.
 - On illumos `storage.backup_sources` are the mounted ZFS datasets, and those
   of each boot environment that isn't booted, at `/var/run/bko-be/NAME`.  Run
@@ -619,6 +639,41 @@ hand, then `--only boot`.
   `cryptdevice=` names by its device whose source header had two keyslots
   or more.  Not written for `sd-encrypt`, a
   `cryptkey=` on a device, or with no `cryptdevice=`.
+- `boot.initramfs.dracut_key`, with dracut only: a key file dracut's
+  `install_items` carries into the initramfs (/crypto_keyfile.bin, or
+  `rd.luks.key=`'s path when it names no key device) for the containers
+  the boot entries name by `rd.luks.uuid=` or `rd.luks.name=UUID=`:
+  `file`, `present`, `luks_uuid` (each UUID, `luks-` taken off) and,
+  with the file there and the dump run as root (not under --sysroot),
+  `opens` (each UUID whose LUKS device the dump found and crypttab gives
+  no key as load reads it, by the open mapping's name or `UUID=`, nothing
+  tried there; a key file that isn't plain, a link on its path, empty or
+  over 8 MiB, is tried nowhere, null and a warning: true where the
+  dump's one read-only test of the file there, `cryptsetup open
+  --test-passphrase --verbose --key-file=FILE DEVICE`, the same that
+  `content.key_files` records, opened a key slot no token holds, false
+  on its exit 2, null where it tried and the answer isn't known, a dump
+  warning saying why).  dracut's configuration is read as
+  dracut reads it (/etc/dracut.conf, then /etc/dracut.conf.d and
+  /usr/lib/dracut/dracut.conf.d sorted together, /etc shadowing).
+  MocaccinoOS's Calamares writes crypttab's key field as `none`, puts
+  /crypto_keyfile.bin in the LUKS1 root's second keyslot and in
+  `install_items`; `load` gives that keyslot back as for `encrypt_key`,
+  for each container under / so named that `opens` says the key file
+  opened; with `opens` false or null, or no `opens` (an older dump, no
+  root), a note and none.
+  Where `content.key_files` names the file too, that keyslot goes back
+  as the record says (its number, its cost): one keyslot either way.
+- `boot.initramfs.mocaccino_dracut`, on MocaccinoOS (os-release's
+  `ID=mocaccinoos`, which wins over its /etc/gentoo-release): whether
+  /usr/bin/mocaccino-dracut is there; `load` remakes its
+  /boot/initramfs-TYPE-ARCH-K with it.  `boot.initramfs.mocaccino_dracut_conf`,
+  with /etc/mocaccino-dracut.conf there: which of mocaccino-dracut's
+  variables it names (`source` where it sources a file or runs eval; null
+  when unreadable); `load` refuses one that can move or rename the images.
+  Its generator is `dracut`, and `boot.packages` are luet's (`luet search
+  --installed --quiet .`, as root, on a private copy of luet's database:
+  luet opens it read-write).
 - `boot.gentoo`, on Gentoo only: `chost` (the CHOST most packages were
   built for) and `split_usr` (/bin not a link into /usr); with
   installkernel's `bls` layout, `bls` (the ESP the entries were read on,
@@ -630,10 +685,14 @@ hand, then `--only boot`.
   so load re-keys them as crypttab's; `key_type` is the container's own
   or the top-level `cryptsetup_key_type`, and a container with one
   (gpg's) needs --key-file.
-- `boot.ostree`, on an ostree system (Fedora's atomic desktops, Bazzite):
-  the booted deployment, every deployment, the loader entries and the
-  deployment each leads to, composefs's and the repository's settings,
-  bootupd's state file, grubenv's boot counting keys, and bootc's image.
+- `boot.ostree`, on an ostree system (Fedora's atomic desktops, Bazzite,
+  openKylin): the booted deployment, every deployment, the loader entries
+  and the deployment each leads to, composefs's and the repository's
+  settings, bootupd's state file, whether `update-initramfs` writes under
+  /boot/ostree (`update_initramfs_ostree`), grubenv's boot counting keys,
+  and bootc's image; on openKylin, the backup sources' mount points the
+  physical root lacks (`mount_points_absent`: /data, which the installer
+  makes in the deployment only).
 
 ## What load does
 
@@ -726,8 +785,29 @@ Its boot stage regenerates nothing and runs no chroot: /boot, the ESP and
 initramfs and deployment are in the restored tree, makes the UEFI entries,
 writes its log with /var/log's SELinux label, and puts the atimes back
 (`src/load/ostree.rs`).  Version 1 refuses composefs `verity` or `signed`,
-required fs-verity, BIOS boot, LUKS, LVM, and an fstab without `/` or
-without a separate /boot.
+required fs-verity, BIOS boot, and an fstab without `/` or without a
+separate /boot; and LUKS and LVM, except on openKylin, which makes its own
+initramfs under /boot/ostree: there the container and the volume groups
+are made again with the source's UUIDs, cipher (SM4 too) and key size, and
+the initramfs restored as it was opens them by a passphrase, its crypttab
+and keyscript inside it.  A crypttab key file, a TPM2, FIDO2 or PKCS#11
+token, mkinitcpio's encrypt-hook key file, a crypttab device not named by
+`UUID=`, `PARTUUID=`, `PARTLABEL=`, `LABEL=` or a logical volume's path,
+or no cryptsetup-initramfs is still refused there.  A mount point the
+source's physical root lacked (`mount_points_absent`) is made for the
+restore and removed again by the boot stage.  With `MODULES=dep`
+(openKylin's initramfs.conf; conf.d's files count as mkinitramfs reads
+them), that
+initramfs has the drivers of the source's disk only, so a target on
+another transport (NVMe to virtio-blk, say), or one whose transport can't
+be told, is refused (docs/design/openkylin.md, "bko-holt support").
+
+On any system, a LUKS cipher that isn't AES (SM4, serpent, twofish,
+adiantum) on a disk being restored is tried on the rescue first: the
+partition stage makes, opens and closes a throwaway container of that
+cipher, key and sector size in /run/bko-holt before it writes a disk, and
+stops there if the rescue's kernel or cryptsetup can't use it (LUKS2 with
+integrity: a note, no probe).
 
 On illumos, the boot environments that aren't booted come back from their
 backup sources: each mounted at `/var/run/bko-be/NAME` under the target for

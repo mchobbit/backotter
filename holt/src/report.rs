@@ -23,7 +23,8 @@ pub(crate) use btrfs::{COMPRESSION_UNREAD, Record, btrfs_allocation, some_of, to
 pub use btrfs::{btrfs_reachable_path, parse_btrfs_qgroups, parse_btrfs_subvol_line};
 pub(crate) use sources::runtime_keystores;
 pub use sources::{
-    BackupSource, MountHint, backup_sources, not_backed_up, unmatched_fstab, zfs_mounted_twice,
+    BackupSource, MountHint, backup_sources, kylin_backup, not_backed_up, unmatched_fstab,
+    zfs_mounted_twice,
 };
 pub(crate) use zfs::idle_pool_warnings;
 use zfs::zfs_json;
@@ -2476,6 +2477,52 @@ fn warn_one_wwn(sys: &Sys, devs: &[Dev], only: &[String]) {
     }
 }
 
+/// openKylin (docs/design/openkylin.md, "bko-holt support", "Mount points
+/// the physical root lacks"): its fstab is the deployment's, and
+/// kylin-os-installer makes /data's mount point in the deployment only, so
+/// the physical root (PHYS, the root LV at /sysroot), which load mounts
+/// fstab's tree on, has none.  The backup SOURCES' paths whose mount point
+/// is on the physical root (no other source but / holds it) and that PHYS
+/// has no directory at: load makes them to mount on and takes them away
+/// after the restore, so the restored root holds what the source's did; a
+/// backup's tree (`BackShot1`'s make_tree) makes them likewise for its binds.
+fn mount_points_absent(sys: &Sys, phys: &str, sources: &[BackupSource]) -> Vec<String> {
+    let paths: Vec<&str> = sources
+        .iter()
+        .filter(|s| s.fstype != "raw")
+        .map(|s| s.path.trim_end_matches('/'))
+        .filter(|p| p.starts_with('/'))
+        .collect();
+    let base = phys.trim_end_matches('/');
+    let mut out: Vec<String> = paths
+        .iter()
+        .filter(|p| !paths.iter().any(|q| q != *p && p.starts_with(&format!("{q}/"))))
+        .filter(|p| !sys.is_dir(&format!("{base}{p}")))
+        .map(|p| (*p).to_string())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Whether device NAME sits on ONLY's disks alone (--only-disk's, kernel
+/// names; every device when ONLY is empty): a whole disk among them, a
+/// partition of one, or a stacked device (dm, md) whose slaves all do.  A
+/// slave DEVS doesn't have (a partition of a disk --only-disk left out)
+/// doesn't.
+fn on_kept_disks(devs: &[Dev], name: &str, only: &[String]) -> bool {
+    fn walk(devs: &[Dev], name: &str, only: &[String], depth: usize) -> bool {
+        let Some(d) = devs.iter().find(|d| d.b.name == name) else {
+            return false;
+        };
+        if !d.b.slaves.is_empty() {
+            return depth < 16 && d.b.slaves.iter().all(|s| walk(devs, s, only, depth + 1));
+        }
+        only.contains(d.b.parent.as_ref().unwrap_or(&d.b.name))
+    }
+    only.is_empty() || walk(devs, name, only, 0)
+}
+
 /// storage.swaps: /proc/swaps, with each swap partition's device.
 fn swaps_json(sys: &Sys, ctx: &Ctx<'_>) -> Vec<Value> {
     sys.read("/proc/swaps")
@@ -3698,7 +3745,13 @@ pub fn build_with(
             v
         })
         .collect();
-    let fstab_entries = sys.read("/etc/fstab").map(|t| mounts::parse_fstab(&t));
+    // Nitrux under NX Overlayroot (crate::nitrux): /etc/fstab is
+    // overlayroot's rewrite; the installer's, crypttab and dmcrypt are the
+    // real root's, at /media/root-ro.
+    let real_etc = |p: &str| crate::nitrux::real_path(os, &mountinfo, p);
+    let fstab_entries = sys
+        .read(&real_etc("/etc/fstab"))
+        .map(|t| mounts::parse_fstab(&t));
     // Each entry's device, and why where more than one holds its name: the
     // one `resolves_to` and the backup sources both go by.
     let fstab_noted: Vec<(&mounts::FstabEntry, Option<String>, Option<Ambiguous>)> = fstab_entries
@@ -3820,6 +3873,34 @@ pub fn build_with(
         .collect();
     if !tree_sources.is_empty() {
         sources.extend(tree_sources);
+        sources.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+    // openKylin's noauto /backup (report/sources.rs `kylin_backup`): with
+    // the read-only mount a backup makes for it, as ABRoot's init LV.  Under
+    // --only-disk, only a device whose whole disks are all ONLY's
+    // (`on_kept_disks`).
+    let unmounted_fs = |kname: &str| {
+        let d = devs.iter().find(|d| d.b.name == kname)?;
+        if !ctx.mounts_of(sys, d).is_empty()
+            || d.fs_usage().as_deref() != Some("filesystem")
+            || !on_kept_disks(&devs, kname, only)
+        {
+            return None;
+        }
+        let ty = d.fs_type().filter(|t| !t.is_empty() && t != "swap")?;
+        let node =
+            d.b.dm_name
+                .as_ref()
+                .map_or_else(|| d.b.dev_path(), |n| format!("/dev/mapper/{n}"));
+        Some((node, ty))
+    };
+    if let Some(kb) = kylin_backup(
+        os.and_then(|o| o.get("ID")),
+        &fstab_resolved,
+        &sources,
+        &unmounted_fs,
+    ) {
+        sources.push(kb);
         sources.sort_by(|a, b| a.path.cmp(&b.path));
     }
     // ABRoot (crate::abroot): its filesystems by label, as ABRoot finds
@@ -4073,6 +4154,22 @@ pub fn build_with(
             .find(|d| d.b.name == name)
             .and_then(Dev::fs_uuid)
     });
+    // Nitrux (crate::nitrux): NX_ROOT read at /media/root-ro as `/`, the
+    // binds at /Users and /System left out.
+    let nitrux = crate::nitrux::read(sys, os, &mountinfo, &mut sources, &|name| {
+        let d = devs.iter().find(|d| d.b.name == name);
+        // The LUKS container it's opened from, if it is.
+        let under = d
+            .filter(|d| d.b.slaves.len() == 1)
+            .and_then(|d| devs.iter().find(|u| u.b.name == d.b.slaves[0]))
+            .filter(|u| u.fs_type().as_deref() == Some("crypto_LUKS"));
+        crate::nitrux::Fs {
+            uuid: d.and_then(Dev::fs_uuid),
+            label: d.and_then(Dev::fs_label),
+            fstype: d.and_then(Dev::fs_type),
+            luks: under.and_then(Dev::fs_uuid),
+        }
+    });
     let want_luks: Vec<String> = snapcore
         .as_ref()
         .map(|sc| sc.luks.clone())
@@ -4089,6 +4186,14 @@ pub fn build_with(
             .collect();
         let luks2 = crate::luksheader::luks2_names(&[&disks, &md, &dm]);
         crate::deepin::header_note(sys, &luks2, &kept);
+    }
+    if nitrux.is_some() {
+        let kept: Vec<String> = luks_headers
+            .iter()
+            .filter_map(|h| h.str_at(&["device"]).map(str::to_string))
+            .collect();
+        let luks2 = crate::luksheader::luks2_names(&[&disks, &md, &dm]);
+        crate::nitrux::header_note(sys, &luks2, &kept);
     }
     if let Some(g) = gnomeos.as_mut() {
         g.require_headers(
@@ -4160,7 +4265,7 @@ pub fn build_with(
         let from: Vec<Value> = sources.iter().map(BackupSource::to_json).collect();
         let lines = fstab_resolved.iter();
         let lines: Vec<Value> = lines.map(|(e, d)| e.to_json(d.as_deref())).collect();
-        let tab = mounts::parse_crypttab(&sys.read("/etc/crypttab").unwrap_or_default());
+        let tab = mounts::parse_crypttab(&sys.read(&real_etc("/etc/crypttab")).unwrap_or_default());
         let tab = tab.iter();
         let tab: Vec<Value> = tab
             .map(|e| e.to_json(ctx.resolve(sys, &e.device).as_deref()))
@@ -4215,7 +4320,7 @@ pub fn build_with(
     crate::qubes::warn_unmounted_lvs(sys, &lvm, &dm, &lvs, only, qubes.as_ref(), dom0);
     warn_unbuildable(sys, &[&disks, &md, &dm], &luks_headers, &fstab_resolved);
     warn_unread_vgs(sys, &[&disks, &md, &dm], &lvm);
-    let crypttab: Value = match sys.read("/etc/crypttab") {
+    let crypttab: Value = match sys.read(&real_etc("/etc/crypttab")) {
         Some(t) => Value::Arr(
             mounts::parse_crypttab(&t)
                 .iter()
@@ -4239,17 +4344,24 @@ pub fn build_with(
     // (Calamares's /crypto_keyfile.bin beside a `none`), each tried on a
     // copy of the header and recorded with its key slot (crate::lukskeys).
     {
-        let hook = crate::keyboard::encrypt_hook_key(sys)
+        // The initramfs's own key files: mkinitcpio's encrypt hook's, and
+        // dracut's `install_items` one (an `rd.luks.key=` path: the
+        // record must hold it with its slot, load's `untabbed_key` takes
+        // it over /crypto_keyfile.bin).
+        let keys: Vec<String> = crate::keyboard::encrypt_hook_key(sys)
             .filter(|k| k.get("present").and_then(Value::as_bool) == Some(true))
-            .and_then(|k| k.get("file").and_then(Value::as_str).map(str::to_string));
-        crate::lukskeys::record(sys, &mut [&mut disks, &mut md, &mut dm], &crypttab, hook.as_deref());
+            .and_then(|k| k.get("file").and_then(Value::as_str).map(str::to_string))
+            .into_iter()
+            .chain(crate::keyboard::dracut_key_file(sys))
+            .collect();
+        crate::lukskeys::record(sys, &mut [&mut disks, &mut md, &mut dm], &crypttab, &keys);
     }
     // OpenRC's dmcrypt (gentoo-finish.md GF6a): its entries resolved as
     // crypttab's are, each key file's presence (one on remdev='s
     // removable device, or under a key mode dmcrypt refuses, isn't looked
     // for), and what wasn't a plain setting.  Left out when
     // the file has nothing but comments (the package's stock file).
-    let dmcrypt: Option<Value> = sys.read("/etc/conf.d/dmcrypt").and_then(|t| {
+    let dmcrypt: Option<Value> = sys.read(&real_etc("/etc/conf.d/dmcrypt")).and_then(|t| {
         let (entries, other) = mounts::parse_dmcrypt(&t);
         if entries.is_empty() && other.is_empty() {
             return None;
@@ -4423,10 +4535,25 @@ pub fn build_with(
         )
         .set_some("qubes", qubes);
     let ostree_json = ostree.then(|| {
-        crate::ostree::json(
-            sys,
-            physical_root.as_deref().unwrap_or(crate::ostree::SYSROOT),
-        )
+        let phys = physical_root.as_deref().unwrap_or(crate::ostree::SYSROOT);
+        let mut v = crate::ostree::json(sys, phys);
+        // openKylin: the mount points the physical root lacks
+        // (`mount_points_absent`), which load removes again after the
+        // restore.  Only there, so no other dump changes.
+        if os.and_then(|o| o.get("ID")) == Some("openkylin") {
+            if let Value::Obj(o) = &mut v {
+                o.push((
+                    "mount_points_absent".into(),
+                    Value::Arr(
+                        mount_points_absent(sys, phys, &sources)
+                            .into_iter()
+                            .map(Value::from)
+                            .collect(),
+                    ),
+                ));
+            }
+        }
+        v
     });
     let proxmox =
         crate::boot::proxmox_boot_json(sys, &packages, &|spec: &str| ctx.resolve(sys, spec), &esps);
@@ -4523,6 +4650,7 @@ pub fn build_with(
     let boot = crate::qubes::add_to_boot(boot, crate::qubes::xen_json(sys));
     let boot = crate::sysupdate::add_to_boot(boot, sysupdate.as_ref());
     let boot = crate::deepin::add_to_boot(boot, deepin.as_ref());
+    let boot = crate::nitrux::add_to_boot(boot, nitrux.as_ref());
     let boot = cbm_esps(boot, &ctx, sys, &packages, &fstab_resolved);
     let boot = mark_gpt_auto_esps(boot, sys, &packages, &fstab_resolved);
     // The keyboard and the time zone (crate::keyboard, crate::tz; RT10l).

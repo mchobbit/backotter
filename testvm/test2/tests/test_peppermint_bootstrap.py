@@ -1675,7 +1675,7 @@ class Guest(unittest.TestCase):
         # ht1.sh types a guest's console-passphrase at every boot, and reads
         # its vm-run-options and id_ed25519 from ~/backotter-work/vms/GUEST.
         ht1 = (TESTVM / "holttest1d" / "ht1.sh").read_text()
-        for f in ("console-passphrase", 'gkey=$W/vms/$G/id_ed25519', '$W/vms/$G/vm-run-options', "W=/home/m/backotter-work"):
+        for f in ("console-passphrase", 'gkey=$GD/id_ed25519', '$GD/vm-run-options', "W=/home/m/backotter-work"):
             self.assertIn(f, ht1)
 
 

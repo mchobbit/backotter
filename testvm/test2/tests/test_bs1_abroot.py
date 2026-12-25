@@ -550,8 +550,11 @@ echo "$s"
         for tool in ("head", "wc", "sed"):
             if not (self.bin / tool).exists():
                 os.symlink(shutil.which(tool), self.bin / tool)
-        lib = bash_functions(BS1 / "bs1-common", "system_settled")
-        return subprocess.run([shutil.which("bash"), "-c", f'RC_M=/nonexistent\n{lib}\nsystem_settled'],
+        # systemd is PID 1 (is_systemd_booted): a /proc/1 of the test's.
+        (self.t / "pid1").mkdir(exist_ok=True)
+        (self.t / "pid1" / "comm").write_text("systemd\n")
+        lib = bash_functions(BS1 / "bs1-common", "pid1_name", "is_systemd_booted", "system_settled")
+        return subprocess.run([shutil.which("bash"), "-c", f'RC_M=/nonexistent PID1="{self.t}/pid1"\n{lib}\nsystem_settled'],
                               capture_output=True, text=True, timeout=30,
                               env={"PATH": f"{self.bin}:/bin:/usr/bin", "LC_ALL": "C", "OSTYPE": "linux-gnu"})
 
@@ -601,7 +604,10 @@ echo "$s"
         for tool in ("head", "wc", "sed"):
             if not (self.bin / tool).exists():
                 os.symlink(shutil.which(tool), self.bin / tool)
-        lib = bash_functions(BS1 / "bs1-common", "system_settled") + "\n" + bash_functions(BS1 / "bs1-verify", "boot_finished")
+        (self.t / "pid1").mkdir(exist_ok=True)
+        (self.t / "pid1" / "comm").write_text("systemd\n")
+        lib = (f'PID1="{self.t}/pid1"\n' + bash_functions(BS1 / "bs1-common", "pid1_name", "is_systemd_booted", "system_settled")
+               + "\n" + bash_functions(BS1 / "bs1-verify", "boot_finished"))
         # bs1-verify's own lines, with check() as it is less its log.
         v = (BS1 / "bs1-verify").read_text()
         script = (f'RC_M=/nonexistent\nfails=0\nsay() {{ echo "SAY: $*"; }}\n'

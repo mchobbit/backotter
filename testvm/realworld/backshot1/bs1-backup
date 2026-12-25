@@ -92,6 +92,21 @@
 # (/etc/apt/apt.conf.d/99lastore-token.conf) is in no record: the manifest
 # has its entry without a hash.
 #
+# On Nitrux's NX Overlayroot (docs/design/nitrux.md; bs1-common's
+# is_overlayroot) / is an overlay whose lower, the real root (XFS on LUKS),
+# is mounted read-only at /media/root-ro and whose upper is a tmpfs.  The
+# tree is the layout's: the real root at / from /media/root-ro, the ESP,
+# /home and /var/lib; never the merged / nor the upper, whose changes the
+# next boot drops.  The root-on-disk check is of /media/root-ro, and the
+# baseline's fstab is the real root's (the running /etc/fstab is
+# overlayroot's rewrite).  NUTS, Nitrux's updater, has no service or timer
+# to hold: only a person starts it.  So both the preflight and phase 1 stop
+# while it is at work or an update it installed waits for its reboot
+# (nuts_busy), and phase 1 fails if it ran during the backup (nuts_state
+# before and after: its lock and reboot mark, its writers, the real root's
+# ro, /home/.nuts/xfs).  The baseline gains overlayroot.txt (the kernel
+# line's overlayroot= and the real root's filesystem), for bs1-verify.
+#
 # Raw volumes (Nobara's nobara_reserve: docs/design/nobara.md G7; bs1-common's
 # rawvol_stream) are LVs the dump lists as their bytes (fstype raw, from null,
 # at /.bko-holt/raw/VG/LV.img).  Phase 1 makes /.bko-holt/raw in the running
@@ -132,6 +147,13 @@
 # the coverage check; never the merged /.  It stops at once when the
 # session is in zram (bs1-common's easyos_session_check, bko-holt dump's
 # reason).  The root-on-disk check is of the working partition.
+#
+# On openKylin (docs/design/openkylin.md, "bko-holt support": ostree on
+# LVM) fstab's noauto /backup (the backup LV) is mounted by nothing: once
+# the layout is there, phase 1 mounts it read-only under RO_MOUNTS by the
+# dump's mount hint, then the coverage check.  The physical root has no
+# /data mount point: the tree makes it there for its bind and takes it away
+# again (boot.ostree.mount_points_absent, bs1-common ostree_mount_points).
 #
 # On Proxmox VE with proxmox-boot-tool (docs/design/proxmox.md) the ESPs in
 # /etc/kernel/proxmox-boot-uuids are mounted by nothing and aren't backed up:
@@ -235,7 +257,9 @@ fi
 
 # The private directory dump writes LUKS2 headers to (phase 1's, below).
 hdr=
-trap '[[ -z $hdr ]] || rm -rf "$hdr"; rawvol_unstage; rawpart_unstage; drop_tree' EXIT
+# drop_tree fails when a mount point the tree made stays (bs1-common): so
+# does the run then.
+trap '[[ -z $hdr ]] || rm -rf "$hdr"; rawvol_unstage; rawpart_unstage; drop_tree || exit 1' EXIT
 trap 'die "interrupted"' INT TERM HUP
 hold_awake "bs1-backup${1:+ $1}: a suspend would cut the controller's SSH"
 
@@ -447,10 +471,28 @@ if is_ostree || is_abroot || is_steamos || is_sysupdate; then
         ! systemctl is-active -q "$u.service" || die "$u.service is running: an update may be under way; wait for it to finish"
     done
 fi
+# openkylin_ith: openKylin with its ostree-aware initramfs-tools (bs1-luks's
+# lk_ostree_ith: update-initramfs writes under /boot/ostree/).  bs1-adopt
+# records family D with the generator initramfs-tools there (lk_generator,
+# af8b550b), which bko-holt dump calls prebuilt (its load refuses ostree
+# with LUKS: the restore remakes nothing there), so unlock_check takes that
+# pairing here and nowhere else.
+openkylin_ith() {
+    local u
+    is_openkylin || return 1
+    u=$(command -v update-initramfs) || return 1
+    grep -qF /boot/ostree "$u" 2>/dev/null
+}
+# Nitrux: NUTS has nothing to stop for a boot; not while it is at work.
+if is_overlayroot; then
+    why=$(nuts_busy) || die "$why"
+    [[ -z $why ]] || say "$why"
+fi
 # unlock_check LAYOUT: unlock_mode's lines, after checking the drive's key
 # against every LUKS volume and the record's initramfs generator against
 # the dump's (not for family N: bko-holt's dump names no generator on
-# NixOS); false with the reason if one fails.
+# NixOS; openKylin's initramfs-tools record against the dump's prebuilt:
+# openkylin_ith); false with the reason if one fails.
 unlock_check() {
     local key=$HERE/keys/disk-passphrase gen dumped
     if [[ -n $(luks_devices "$disk") ]]; then
@@ -466,7 +508,10 @@ unlock_check() {
     gen=$(luks_rec generator) || gen=
     if [[ -n $gen && $(luks_rec family) =~ ^[SDEBPR]$ ]]; then
         dumped=$(python3 -c 'import json, sys; print(((json.load(open(sys.argv[1])).get("boot") or {}).get("initramfs") or {}).get("generator") or "")' "$1")
-        [[ $dumped == "$gen" ]] || { echo "$LUKS_REC was written for $gen's initramfs, but bko-holt dump says ${dumped:-none}: bs1-adopt again"; return 1; }
+        if [[ $dumped != "$gen" ]] && ! { [[ $gen == initramfs-tools && $dumped == prebuilt && $(luks_rec family) == D ]] && openkylin_ith; }; then
+            echo "$LUKS_REC was written for $gen's initramfs, but bko-holt dump says ${dumped:-none}: bs1-adopt again"
+            return 1
+        fi
     fi
     # Family U (KDE Linux): its addon on the ESP, which the backup takes.
     if [[ $(luks_rec family) == U && ! -f $(luks_rec esp)/$(luks_rec image) ]]; then
@@ -662,7 +707,7 @@ if [[ ${1:-} == --preflight ]]; then
     hdr_at=$SYS_RUN
     if is_puppy || is_easyos; then puppy_scratch "$RO_MOUNTS"; hdr_at=$RO_MOUNTS; fi
     hdr=$(mktemp -d "$hdr_at/bs1-hdr.XXXXXX") || die "can't make a directory for the LUKS2 headers"
-    trap 'rm -rf "$hdr"; drop_tree' EXIT
+    trap 'rm -rf "$hdr"; drop_tree || exit 1' EXIT
     # dump refuses a system it doesn't support: a Bazzite that moved to 45 stops here.
     # shellcheck disable=SC2046
     "$BIN/bko-holt" dump --only-disk "$disk" $(dump_flags "$hdr") >"$tmp" || { rm -f "$tmp"; die "bko-holt dump failed"; }
@@ -715,6 +760,9 @@ if [[ ${1:-} == --preflight ]]; then
         say "sysupdate image $(. /etc/os-release && echo "${IMAGE_ID:-?} ${IMAGE_VERSION:-?}"): phase 1 stops and masks $SYSUPDATE_MASK for this boot (--runtime)"
         h=$(cd "$hdr" && ls 2>/dev/null | tr '\n' ' ')
         [[ -z $h ]] || say "LUKS2 headers the dump keeps (beside phase 1's layout, for load): $h"
+    fi
+    if is_overlayroot; then
+        say "NX Overlayroot (overlayroot=$(sed -n 's/^overlayroot=//p' <(overlayroot_record))): the tree is the real root at $OVL_RO (as /), the ESP, /home and /var/lib, never the merged / nor its tmpfs upper; this boot's changes under / that aren't in the real root aren't backed up, as the next boot drops them"
     fi
     if is_deepin; then
         why=$(deepin_preflight "$tmp") || { rm -f "$tmp"; die "$why"; }
@@ -795,10 +843,22 @@ if is_deepin; then
     deepin_hold_updates
     deepin_moved >"$RUN/baseline/deepin-before.txt" 2>&1 || die "bs1-deepin state failed: $(tail -n 2 "$RUN/baseline/deepin-before.txt")"
 fi
+# Nitrux: what a NUTS run would change, now; again after the backup.
+is_overlayroot && nuts_state >"$RUN/baseline/nuts-before.txt"
 hold_snapshotters
 
 # Before the tree is mounted, so the layout doesn't list its binds.
 step "the layout"
+# A mount point an earlier run's tree made in the physical root and left
+# there (ostree_mount_points), gone before the dump looks: it would list
+# the path as there (boot.ostree.mount_points_absent), the restore would
+# make it again (another inode and birth time) and bs1-verify would blame
+# the restore.  One recorded that is still there (not empty, mounted on,
+# not the directory made, or no way to tell): the physical root still
+# carries a harness's directory, or may, and isn't backed up.
+if is_ostree && ! tree_made_leftovers; then
+    die "a mount point an earlier run's tree recorded is still in the physical root (said above): not backed up until it's checked and its record line deleted"
+fi
 if [[ -n $(dump_flags x) ]]; then
     hdr=$(mktemp -d "$SYS_RUN/bs1-hdr.XXXXXX") || die "can't make a directory for the LUKS2 headers"
 fi
@@ -841,6 +901,17 @@ if [[ ${unlock%%:*} == attended ]]; then
 fi
 if is_ostree; then
     why=$(ostree_preflight "$RUN/layout.json") || die "$why"
+fi
+if is_ostree && kylin_backup_dev >/dev/null; then
+    # openKylin's noauto /backup (bs1-common kylin_backup_hinted),
+    # read-only by the layout's mount hint, for the room count and the
+    # tree; then nothing on the disk may be left unmounted.  Here, at the
+    # top level: what mount_hints and must print would end up in
+    # space_in_use's number, and a die in its $(...) would stop nothing.
+    step "openKylin's /backup, read-only"
+    kylin_backup_hinted "$disk" "$RUN/layout.json"
+    findmnt -rno TARGET,SOURCE,FSTYPE,OPTIONS | grep -F "$RO_MOUNTS/" | tee -a "$LOG" || true
+    check_coverage "$disk"
 fi
 if is_abroot; then
     why=$(abroot_preflight "$RUN/layout.json") || die "$why"
@@ -953,7 +1024,12 @@ else
     lsblk -o NAME,SIZE,TYPE,TRAN,FSTYPE,LABEL,UUID,PARTUUID,MOUNTPOINTS,MODEL,SERIAL >"$B/lsblk.txt" 2>&1
     sfdisk -d "/dev/$disk" >"$B/sfdisk.txt" 2>&1
 fi
-cp /etc/fstab "$B/fstab" 2>/dev/null
+# overlayroot's /etc/fstab is its rewrite: the real one is the real root's.
+if is_overlayroot; then cp "${OVL_RO%/}/etc/fstab" "$B/fstab" 2>/dev/null; else cp /etc/fstab "$B/fstab" 2>/dev/null; fi
+if is_overlayroot; then
+    overlayroot_record >"$B/overlayroot.txt"
+    say "NX Overlayroot: $(paste -sd ' ' "$B/overlayroot.txt") (baseline/overlayroot.txt, for verify)"
+fi
 swap_names >"$B/swap-names.txt"
 lvmid_record >"$B/lvmid.txt" 2>&1
 grep -q '^EMBED ' "$B/lvmid.txt" && say "GRUB embeds an lvmid: $(awk '$1 == "EMBED" { print $2 " " $3 }' "$B/lvmid.txt" | tr '\n' ' ')"
@@ -1099,6 +1175,13 @@ if is_deepin; then
     cmp -s "$RUN/baseline/deepin-before.txt" "$RUN/baseline/deepin-after.txt" ||
         die "a deployment, a kernel or grub.cfg moved during the backup, or a package job ran: $(diff "$RUN/baseline/deepin-before.txt" "$RUN/baseline/deepin-after.txt" | grep '^[<>]' | head -n 4 | tr '\n' ' ')"
     say "deepin: the deployments, grub.cfg and the kernels on /boot didn't move during the backup"
+fi
+if is_overlayroot; then
+    nuts_state >"$RUN/baseline/nuts-after.txt"
+    cmp -s "$RUN/baseline/nuts-before.txt" "$RUN/baseline/nuts-after.txt" ||
+        die "NUTS ran during the backup (its lock, reboot mark, writers, the real root's ro or /home/.nuts/xfs moved): $(diff "$RUN/baseline/nuts-before.txt" "$RUN/baseline/nuts-after.txt" | grep '^[<>]' | head -n 4 | tr '\n' ' ')"
+    why=$(nuts_busy) || die "$why"
+    say "Nitrux: NUTS didn't run during the backup"
 fi
 
 step "checking the backup (reading all of its data)"

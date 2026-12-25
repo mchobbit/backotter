@@ -632,6 +632,11 @@ pub struct Mapping {
     /// run with --erase tell the table load wrote from the source's own
     /// disk as found.
     pub records: Vec<(String, String)>,
+    /// (target kernel name, transport: `BlockDev::transport`) of each
+    /// target in `pairs` whose transport could be told: what an initramfs
+    /// built for the source's disk alone needs to find it (initramfs-tools'
+    /// MODULES=dep on openKylin's ostree, load/ostree.rs).
+    pub transports: Vec<(String, String)>,
     /// The layout's NTFS and exFAT devices (which the format stage leaves
     /// empty) whose target node holds that filesystem now, on a disk this
     /// run doesn't partition: the source's own disk in place (a resume, an
@@ -676,6 +681,14 @@ impl Mapping {
                 .find(|(s, _)| s == src)
                 .map_or(own, |&(_, b)| b)
         })
+    }
+
+    /// The transport of target TGT (a kernel name), when it was told.
+    pub fn transport_of(&self, tgt: &str) -> Option<&str> {
+        self.transports
+            .iter()
+            .find(|(t, _)| t == tgt)
+            .map(|(_, x)| x.as_str())
     }
 }
 
@@ -890,6 +903,9 @@ fn map_disks(layout: &Layout, opts: &Options, system: &System, sys: &Sys) -> Map
         let unknown = unknown.filter(|_| !load_wiped(layout, d, t, sys));
         check_target(d, t, opts, &ours, own, recorded, wrote, unknown, &mut m, sys);
         m.pairs.push((d.name.clone(), t.b.name.clone()));
+        if let Some(x) = t.b.transport() {
+            m.transports.push((t.b.name.clone(), x));
+        }
         m.target_bytes.push((d.name.clone(), t.b.size_bytes));
     }
     // A pool of the layout's name imported here, but not from the targets

@@ -104,6 +104,11 @@
 # what the change predicts; the source's btrfs read-only snapshots are then
 # left out by design, so one missing after the restore isn't a FAIL.
 #
+# HT_GUEST_DIR=DIR reads the guest from DIR (an absolute path, named GUEST,
+# holding GUEST.qcow2 and the files ~/backotter-work/vms/GUEST would hold)
+# instead of ~/backotter-work/vms/GUEST: a guest built on one host and not
+# in the vm-store (an OS branch's: parrot7, docs/design/parrot.md "The
+# parrot7 guest").  The report's note: line names it.
 # HT_HOLT_BIN=DIR takes bko-holt from DIR/bko-holt, else DIR/linux/bko-holt
 # (DIR/PLATFORM/bko-holt in ht1-bsd.sh), instead of holt-bin's: HoltTest2's
 # builds (T2_HOST_ROOT/holt-bin/CODE) or a set laid out as holt-bin is; a
@@ -716,7 +721,14 @@ if [[ -n $JSON_RUN ]]; then
 fi
 # t2-only-end
 
-gkey=$W/vms/$G/id_ed25519
+# GD: the guest's folder (HT_GUEST_DIR's, else vms/GUEST).
+GD=$W/vms/$G
+if [[ -n ${HT_GUEST_DIR:-} ]]; then
+    GD=${HT_GUEST_DIR%/}
+    [[ $GD == /* && ${GD##*/} == "$G" && -f $GD/$G.qcow2 ]] ||
+        { echo "ht1: HT_GUEST_DIR=$HT_GUEST_DIR: an absolute path to a folder named $G, with $G.qcow2 in it" >&2; exit 2; }
+fi
+gkey=$GD/id_ed25519
 rkey=$W/vms/$RESCUER/id_ed25519
 # The guest's disks (vm-run-options' --disk, after its own image) and
 # firmware options (--uefi and the like, for the source and restored boots).
@@ -724,14 +736,14 @@ rkey=$W/vms/$RESCUER/id_ed25519
 # --guest-tpm state (GTPM: aeon's aeon.tpm, which its disk's key is sealed
 # to) too: the source boots on a copy of it, the restored disk on a new
 # machine's TPM (gvars; docs/design/aeon.md, A4).
-imgs=("$W/vms/$G/$G.qcow2") fw=() GVFROM="" GTPM=""
-if [[ -f $W/vms/$G/vm-run-options ]]; then
-    read -ra o < "$W/vms/$G/vm-run-options"
+imgs=("$GD/$G.qcow2") fw=() GVFROM="" GTPM=""
+if [[ -f $GD/vm-run-options ]]; then
+    read -ra o < "$GD/vm-run-options"
     for ((i = 0; i < ${#o[@]}; i++)); do
         case ${o[i]} in
-        --disk) d=${o[++i]}; [[ $d == /* ]] || d=$W/vms/$G/$d; imgs+=("$d") ;;
-        --guest-vars) d=${o[++i]}; [[ $d == /* ]] || d=$W/vms/$G/$d; GVFROM=$d ;;
-        --guest-tpm) d=${o[++i]}; [[ $d == /* ]] || d=$W/vms/$G/$d; GTPM=$d ;;
+        --disk) d=${o[++i]}; [[ $d == /* ]] || d=$GD/$d; imgs+=("$d") ;;
+        --guest-vars) d=${o[++i]}; [[ $d == /* ]] || d=$GD/$d; GVFROM=$d ;;
+        --guest-tpm) d=${o[++i]}; [[ $d == /* ]] || d=$GD/$d; GTPM=$d ;;
         *) fw+=("${o[i]}") ;;
         esac
     done
@@ -838,7 +850,7 @@ fi
 # OVMF_CODE_4M.fd's), and not for BackShot2, whose NVRAM is its own (tier 2's
 # shared store, judge.py's --nvram-kept and --new-uuids); otherwise each boot
 # has a fresh store, as ever.  GV_ENTRY: the store has an entry on a disk.
-GVARS=${GVFROM:-$W/vms/$G/uefi-vars.fd} GV_ENTRY=0
+GVARS=${GVFROM:-$GD/uefi-vars.fd} GV_ENTRY=0
 ((uefi)) && [[ $VARIANT != bs2 && -f $GVARS && " ${fw[*]} " == *" --no-secure-boot "* ]] || GVARS=""
 [[ -n $GVARS ]] && command -v virt-fw-vars >/dev/null &&
     virt-fw-vars -i "$GVARS" --print 2>/dev/null | grep -qE '^Boot[0-9A-F]{4} .*devpath=Partition\(' && GV_ENTRY=1
@@ -919,7 +931,7 @@ PY
 # A recovery-key (aeon: tik's, which its kept LUKS2 header still has) serves
 # vm-mount and load too, and is typed at the restored disk's prompts: its
 # TPM2 token doesn't unseal on a new machine's TPM (gvars).
-gpass=""; for f in console-passphrase zfs-passphrase luks-passphrase luks-keyfile recovery-key; do [[ -f $W/vms/$G/$f ]] && gpass=$W/vms/$G/$f && break; done
+gpass=""; for f in console-passphrase zfs-passphrase luks-passphrase luks-keyfile recovery-key; do [[ -f $GD/$f ]] && gpass=$GD/$f && break; done
 # t2-only: guest-key
 # HT_GUEST_KEY=FILE (README "Comparison runs"; R11's prep/zfs-r11-vault.pass): the
 # guest's key when vms/GUEST has none, for a source a prep encrypted: it is gpass, so
@@ -946,12 +958,29 @@ HT_BULK+=(rawpart-stage restored-same.tpm restored-same-vars.fd restored-setup-v
 HT_BULK+=('source-zbm-*-vars.fd' 'restored-zbm-*-vars.fd')   # (ZFSBootMenu's menu boots: zbm_menu_boot)
 HT_BULK+=(dst-booted.qcow2)   # (Tiny Hat's restored boots kept on an overlay: tinyhat_verify)
 [[ $VARIANT != bs2 ]] || HT_BULK+=(rescuer-vars.fd)   # (a resumed UEFI rescuer's NVRAM)
+# t2-only: luks-vm
+# A LUKS volume whose cipher this host's kernel lacks (the openkylin guest's
+# sm4-xts-plain64: the farm's Debian kernels have no SM4) is opened by
+# vm-mount in a helper VM, this run's rescuer image booted on an overlay of
+# its own (vm-luks-vm, in R/luks-vm), whose kernel has it, and the opened
+# volume comes back here as an nbd device: the backup's, verify's and the
+# restored journal's mounts then go on here as for any guest
+# (docs/design/openkylin.md "HoltTest guest").  The helper is up only while
+# such a mount is, never with another VM of the run's, so it takes the run's
+# SSH port.  vm-mount asks for it only where a volume's cipher is missing
+# here: every other guest's volumes open on this host as ever.  (A t2-only
+# block, which keys no HoltTest cell.)
+if [[ -n $gpass && $VARIANT != img && $VARIANT != bs2 && $RKERN == 0 ]]; then
+    export VM_LUKS_VM_IMAGE=$RESCUER_IMG VM_LUKS_VM_KEY=$rkey VM_LUKS_VM_PORT=$PORT VM_LUKS_VM_DIR=$R/luks-vm VM_LUKS_VM_OPTS="${rfw[*]}"
+    HT_BULK+=(luks-vm)
+fi
+# t2-only-end
 HT_ZIP=(src-meta.json dst-meta.json)
 # t2-only: json
 [[ -z $JSON_RUN ]] || HT_ZIP+=(dst-meta-json.json)
 # t2-only-end
 # Settings that change what a run checks, or its rescuer: its report names them.
-dbg=""; for v in HT_QUICK HT_THROUGH HT_RESUME HT_KEEP HT_FAIL_AT HT_RESCUER HT_RESCUER_IMG HT_RESCUER_UEFI_IMG HT_SOURCE_PREP HT_BOOT_EACH_DISK HT_NVRAM HT_REFORMAT HT_POOLS HT_GNOMEOS_D_NOSB; do [[ -z ${!v:-} ]] || dbg+=" $v=${!v}"; done
+dbg=""; for v in HT_QUICK HT_THROUGH HT_RESUME HT_KEEP HT_FAIL_AT HT_RESCUER HT_RESCUER_IMG HT_RESCUER_UEFI_IMG HT_SOURCE_PREP HT_BOOT_EACH_DISK HT_NVRAM HT_REFORMAT HT_POOLS HT_GNOMEOS_D_NOSB HT_GUEST_DIR; do [[ -z ${!v:-} ]] || dbg+=" $v=${!v}"; done
 [[ -z $dbg ]] || ht_note "set for debugging or tests:$dbg"
 # t2-only: luksunread
 [[ -z $LUNREAD ]] || ht_note "set for a test:${HT_KEEP_LUKS:+ HT_KEEP_LUKS=1}${HT_LOAD_ARGS:+ HT_LOAD_ARGS=$HT_LOAD_ARGS}"
@@ -1428,6 +1457,11 @@ rf_health() {
 # so run kaos1 compared nothing with nothing ("as the source's ()").  Where
 # neither tells (a PID 1 that is only "init"), systemctl decides.  66
 # (Obarun) goes by PID 1's name, 66-scandir, and its `66` command.
+# OpenRC shows a supervise-daemon service up as "[ started 00:00:04 (0) ]"
+# (its uptime and restarts; Nitrux 7's dbus, NetworkManager, elogind ...):
+# started, as a plain "[ started ]" (before: "down" on both sides); and a
+# "Stacked Runlevel: NAME" line (Nitrux's async, stacked on default) is no
+# service: its services count in the runlevel it is stacked on.
 BOOTSTATE='if grep -qs "^DISTRO_NAME_NORMAL=.EasyOS" /etc/DISTRO_SPECS; then
     # EasyOS (BusyBox init): /etc/rc.d/rc[.]services starts each executable
     # /etc/init.d script; until it ends (300 s at most), then the daemons of
@@ -1470,7 +1504,7 @@ elif [ "$(cat /proc/1/comm 2>/dev/null)" = runit ]; then
 elif command -v rc-status >/dev/null; then
     echo openrc
     i=0; while [ $i -lt 300 ] && { grep -qsxE "openrc|rc" /proc/[0-9]*/comm || rc-status -a 2>/dev/null | grep -q "\[ *starting"; }; do sleep 1; i=$((i + 1)); done; [ $i = 0 ] || echo "bootstate: waited ${i} s for openrc" >&2
-    { rc-status -a | awk "/^Runlevel: / {lv=\$2; next} /^Dynamic Runlevel: / {lv=\$3; next} (lv == \"sysinit\" || lv == \"boot\" || lv == \"default\" || lv == \"needed/wanted\") && !/\\[ *started *\\]/ {print \"down \" \$1}"
+    { rc-status -a | awk "/^Runlevel: / {lv=\$2; next} /^Dynamic Runlevel: / {lv=\$3; next} /^Stacked Runlevel: / {next} (lv == \"sysinit\" || lv == \"boot\" || lv == \"default\" || lv == \"needed/wanted\") && !/\\[ *started( [^]]*)?\\]/ {print \"down \" \$1}"
       rc-status --crashed | sed "s/^/crashed /"; } | sort
 elif command -v dinitctl >/dev/null; then
     echo dinit
@@ -1660,6 +1694,59 @@ keyfiles_check() {  # the restored guest's, against the source's
         bad "crypttab's key files: $(echo "$lost" | sed 's/^ok //' | tr '\n' ';' | sed 's/;$//; s/;/; /g') on the source, not on the restored system ($(grep -vE '^(ok |end$)' "$R/logs/restored-keyfiles.txt" | tr '\n' ' '))"
     fi
 }
+# Parrot OS 7 (parrot7: Calamares's LUKS1 with /boot inside, GRUB
+# cryptodisk, /crypto_keyfile.bin in the initramfs; docs/design/parrot.md,
+# "bko-holt support").  What HoltTest must show there that no other check
+# does (KEYFILES has the key file and the passphrase opening the volume and
+# the initramfs asking nothing; the dumps the LUKS1 header, its two slots
+# and their first one's iterations; fsmeta the key file's bytes and mode,
+# the initrds' mode, /boot's C flag, fstab, crypttab, /etc/default/grub,
+# grub.d/grub.cfg and lightdm.conf): PARROT_BOOT (parrot-boot.sh, its lines) records which slot each
+# key opens and every slot's iterations, each initrd's key file and
+# crypttab, /boot's flags (fsmeta's judge lets btrfs's m go) and its
+# compression property, the cryptomount -u GRUB's image embeds (load's
+# grub-install writes it again) and the ESP's EFI/ directories;
+# parrot_record adds the serial console's GRUB and initramfs prompts and
+# the NVRAM entry the guest booted through (NVBOOT: the restored disk boots
+# from a copy of the source's store, so the source's entry must still find
+# GRUB on the restored ESP).
+# parrot_check holds the restored disk's record to the source's (judge.py
+# parrot): a DIFF fails; a KNOWN line (load's key slots numbered 1 and 2
+# where the source's are 0 and 1, and the key file's slot at load's own
+# benchmarked cost) passes, printed as a note for the user to decide at the
+# fsmeta/judge review.
+parrot=0; case $G in parrot*) parrot=1 ;; esac
+PARROT_BOOT=$(<"$HERE/parrot-boot.sh")
+parrot_record() {  # parrot_record source|restored KEY SERIAL-LOG
+    ((parrot)) || return 0
+    local f=$R/logs/$1-parrot.txt
+    if [[ -n $gpass && $gpass != */luks-keyfile ]]; then sshk "$2" "$PARROT_BOOT" < "$gpass" > "$f" 2>&1; else sshk "$2" "$PARROT_BOOT" < /dev/null > "$f" 2>&1; fi
+    { echo "grub-prompts $(grep -aci 'enter passphrase for' "$3")"; echo "initramfs-prompts $(grep -aci 'please unlock disk' "$3")"
+      printf 'nvram '; sshk "$2" "$NVBOOT" 2>&1 | head -1; } >> "$f"
+}
+parrot_check() {  # the restored guest's, against the source's
+    ((parrot)) || return 0
+    parrot_record restored "$1" "$R/logs/restored-serial.log"
+    local out rc l
+    out=$(python3 "$HERE/judge.py" parrot "$R/logs/source-parrot.txt" "$R/logs/restored-parrot.txt" 2>&1); rc=$?
+    printf '%s\n' "$out" > "$R/logs/judge-parrot.txt"
+    while IFS= read -r l; do say "note: $G: ${l#KNOWN } (KNOWN: a difference load makes by design, approved pending: the user decides at the fsmeta/judge review; logs/judge-parrot.txt)"; done < <(grep '^KNOWN ' <<<"$out")
+    if ((rc == 0)); then
+        ok "$G: $(tail -n 1 <<<"$out")"
+    else
+        bad "$G: $(grep '^DIFF ' <<<"$out" | sed 's/^DIFF //' | head -n 5 | tr '\n' ';' | sed 's/;$//; s/;/; /g') (logs/judge-parrot.txt)"
+    fi
+}
+# Parrot with HT_NVRAM=1: load's own NVRAM entry (made with the source's
+# label, for the ID the source's entry has) in the rescuer's NVRAM.
+parrot_nvram_check() {
+    ((parrot)) && [[ ${HT_NVRAM:-} == 1 ]] || return 0
+    if grep -qiE '^Boot[0-9A-F]{4}\*? Parrot[[:space:]].*EFI.Parrot.grubx64\.efi' "$R/logs/rescuer-nvram.txt"; then
+        ok "$G: load made NVRAM's Parrot entry for \\EFI\\Parrot\\grubx64.efi (HT_NVRAM=1, logs/rescuer-nvram.txt)"
+    else
+        bad "$G: no NVRAM entry Parrot for \\EFI\\Parrot\\grubx64.efi after load (HT_NVRAM=1, logs/rescuer-nvram.txt)"
+    fi
+}
 # A guest whose vm-run-options enroll a MOK (--mok: AnduinOS's GRUB, signed
 # on the machine with its own key) boots with Secure Boot on, the source and
 # the restored disk alike (both take the guest's options; BackShot2's tier 2
@@ -1670,7 +1757,7 @@ mok=0; [[ " ${fw[*]} " == *" --mok "* ]] && mok=1
 # its own; docs/design/leap16.md, L5) must boot under Secure Boot too, the
 # source and the restored disk alike: sb_check wants "SecureBoot enabled".
 sbreq=0; case $G in leap16*) [[ $uefi == 1 && " ${fw[*]} " != *" --no-secure-boot "* ]] && sbreq=1 ;; esac
-MOKCERT=$W/vms/$G/$G-mok.der
+MOKCERT=$GD/$G-mok.der
 SBSTATE='mokutil --sb-state 2>&1; [ -f /var/lib/shim-signed/mok/MOK.der ] && mokutil --test-key /var/lib/shim-signed/mok/MOK.der 2>&1; true'
 # BackShot2's tier 2 (ht1-bs2.sh's bs2_setup) boots every guest, a --mok one
 # too, with --no-secure-boot (the firmware without Secure Boot): there the
@@ -2675,6 +2762,109 @@ done
 [ "$n" = 1 ] || { echo "$n BLS entries lead to a deployment other than the booted $b" >&2; exit 1; }
 grub2-editenv /boot/grub2/grubenv set default="$id" && echo "$id"'
 OSTREE_UNSET='grub2-editenv /boot/grub2/grubenv unset default'
+# t2-only: kylin
+# openKylin (docs/design/openkylin.md "HoltTest guest": both guests,
+# openkylin and openkylin-custom, whose /boot is the second partition too,
+# the openkylin* glob below) boots Debian's GRUB
+# from (,gpt2)/grub: grub-editenv, /boot/grub/grubenv (there, empty, from
+# the install), and a grub.cfg (ostree's, in /boot/loader, linked from
+# /boot/grub) made by grub-mkconfig, whose header boots next_entry once and
+# empties it, and whose 41_custom sources /boot/grub/custom.cfg last.  Its
+# 15_ostree (kylin's grub2-generate) writes one plain entry, the default
+# deployment's; the other deployment has only "Factory Restore", in the
+# submenu "System Restore Mode", whose factory-restore argument has kylin's
+# initramfs (systemkybackup) ask y/n on Plymouth and then wipe the system
+# back to the factory deployment.  So no grub.cfg entry boots it plainly
+# (oky1: next_entry 3, the Factory Restore entry counted as top-level, was
+# no top-level entry, and GRUB booted the default).  OSTREE_OTHER there
+# writes custom.cfg with one entry, --id bko-ht1-rollback: the body of the
+# grub.cfg entry whose ostree= leads to the deployment other than the
+# booted one (a plain one if there is, else the restore one), less
+# kybackup's mode arguments (backup, restore, restore-retain-userdata,
+# rollback-backup, factory-restore, ostree-factory-restore), refused if its
+# linux line still has "backup" or "restore" in it (system-layer's test);
+# then sets next_entry to that ID.  It refuses an existing custom.cfg, no
+# grubenv, or one with a next_entry.  OSTREE_UNSET deletes custom.cfg (only
+# ht1.sh's) and takes the emptied next_entry out again, which leaves
+# grubenv byte for byte as it was; KYLIN_GRUBENV (grubenv's sha256 and
+# custom.cfg's absence) is ostree_source's proof.  (A t2-only block, which
+# keys no HoltTest cell.)
+case $G in
+openkylin*)
+OSTREE_OTHER='g=/boot/grub; u=$g/custom.cfg; id=bko-ht1-rollback; set -f
+b=$(readlink -f "$(tr " " "\n" </proc/cmdline | sed -n "s/^ostree=//p")")
+[ -f "$g/grub.cfg" ] || { echo "no $g/grub.cfg" >&2; exit 1; }
+[ -s "$g/grubenv" ] || { echo "no $g/grubenv: GRUB would load none" >&2; exit 1; }
+[ ! -e "$u" ] || { echo "$u is there already" >&2; exit 1; }
+! grub-editenv "$g/grubenv" list | grep -q "^next_entry=" || { echo "$g/grubenv has a next_entry already" >&2; exit 1; }
+in=0; d=""; plain=""; kept=""
+while IFS= read -r l; do
+    t=${l#"${l%%[![:space:]]*}"}
+    case $t in
+    "menuentry "*) in=1; body=""; o=""; mode=""; continue ;;
+    "}"*) [ "$in" = 1 ] || continue; in=0 ;;
+    *)  [ "$in" = 1 ] || continue
+        case $t in
+        linux[[:space:]]*)
+            s=""
+            for w in $t; do
+                case $w in
+                ostree=*) o=${w#ostree=} ;;
+                backup|restore|restore-retain-userdata|rollback-backup|factory-restore|ostree-factory-restore) mode="$mode $w"; continue ;;
+                esac
+                s="${s:+$s }$w"
+            done
+            t=$s ;;
+        esac
+        body="$body$t
+"
+        continue ;;
+    esac
+    [ -n "$o" ] || continue
+    r=$(readlink -f "$o"); [ "$r" != "$b" ] || continue
+    [ -z "$d" ] || [ "$d" = "$r" ] || { echo "GRUB entries of $g/grub.cfg lead to $d and $r, besides the booted $b" >&2; exit 1; }
+    d=$r
+    if [ -z "$mode" ]; then [ -n "$plain" ] || plain=$body; else [ -n "$kept" ] || kept=$body; fi
+done < "$g/grub.cfg"
+[ -n "$d" ] || { echo "0 GRUB entries of $g/grub.cfg lead to a deployment other than the booted $b" >&2; exit 1; }
+body=${plain:-$kept}
+! printf "%s" "$body" | grep -E "^linux[[:space:]]" | grep -qE "backup|restore" || { echo "the entry for $d keeps a restore-mode argument" >&2; exit 1; }
+if ! { echo "# bko-ht1: one boot of $d (ht1.sh OSTREE_OTHER); OSTREE_UNSET deletes this file"
+        echo "menuentry \"bko-ht1: $(basename "$d")\" --id $id {"
+        printf "%s" "$body"
+        echo "}"; } > "$u" || ! sync || ! grub-editenv "$g/grubenv" set next_entry=$id; then
+    rm -f "$u"; exit 1
+fi
+echo "$id"'
+OSTREE_UNSET='g=/boot/grub; u=$g/custom.cfg
+if [ -e "$u" ]; then head -n 1 "$u" | grep -q "^# bko-ht1: " || { echo "$u is not made by ht1.sh" >&2; exit 1; }; rm -f "$u"; fi
+grub-editenv "$g/grubenv" unset next_entry && sync'
+KYLIN_GRUBENV='sha256sum </boot/grub/grubenv; if [ -e /boot/grub/custom.cfg ]; then echo "custom.cfg $(sha256sum </boot/grub/custom.cfg)"; else echo "no custom.cfg"; fi'
+;;
+esac
+# kylin_lacks_check: the restored physical root lacks the mount points the
+# source's did, no more and no fewer, as vm-mount says of each ("vm-mount:
+# openKylin: the physical root lacks: LIST", in the backup's and verify's
+# mount logs): a directory load left in it (/data) shows nowhere else, as
+# vm-mount's tree has the mount on it.  An openkylin guest whose backup
+# log has no such line fails; any other guest has none.
+KYLIN_LACKS='vm-mount: openKylin: the physical root lacks: '
+kylin_lacks_check() {
+    local src dst
+    src=$(grep -h "^$KYLIN_LACKS" "$R/logs/backup-mount.log" 2>/dev/null | tail -n 1)
+    dst=$(grep -h "^$KYLIN_LACKS" "$R/logs/verify-mount.log" 2>/dev/null | tail -n 1)
+    if [[ -z $src ]]; then
+        [[ $G != openkylin* ]] || bad "openKylin: the source's mount said nothing of the mount points its physical root lacks (logs/backup-mount.log)"
+        return 0
+    fi
+    src=${src#"$KYLIN_LACKS"} dst=${dst#"$KYLIN_LACKS"}
+    if [[ $dst == "$src" ]]; then
+        ok "openKylin: the restored physical root lacks the source's mount points, no more and no fewer: $src"
+    else
+        bad "openKylin: the restored physical root lacks ${dst:-(vm-mount said nothing of it)}, the source's $src (logs/backup-mount.log, logs/verify-mount.log)"
+    fi
+}
+# t2-only-end
 # The source's baseline: its two BLS entries (B5 and B6 need the two
 # deployments B1 built), each deployment booted, and the default again for
 # the dump, with grubenv as it was.  The rollback reboots in the same QEMU,
@@ -2693,6 +2883,9 @@ ostree_source() {
     [[ $ne == 2 ]] || { bad "ostree: the source has ${ne:-no} BLS entries, not the default's and the rollback's"; return 1; }
     sshk "$gkey" "$OSTREE_STATE" > "$L/source-ostree-first.txt" 2>&1
     sshk "$gkey" 'sha256sum </boot/grub2/grubenv' > "$L/source-grubenv-before.txt" 2>&1
+# t2-only: kylin
+    [[ $G != openkylin* ]] || sshk "$gkey" "$KYLIN_GRUBENV" > "$L/source-grubenv-before.txt" 2>&1
+# t2-only-end
     id=$(sshk "$gkey" "$OSTREE_OTHER" 2>"$L/source-ostree-other.err") ||
         { bad "ostree: no rollback entry on the source: $(tail -1 "$L/source-ostree-other.err")"; return 1; }
     vm_reboot "$gkey" || { bad "ostree: the source's rollback entry $id boots (no SSH; logs/source-serial.log)"; return 1; }
@@ -2706,6 +2899,9 @@ ostree_source() {
     vm_wait "$gkey" || { bad "ostree: the source boots its default entry again (no SSH; logs/source-serial-3.log)"; return 1; }
     sshk "$gkey" "$OSTREE_STATE" > "$L/source-ostree.txt" 2>&1
     sshk "$gkey" 'sha256sum </boot/grub2/grubenv' > "$L/source-grubenv-after.txt" 2>&1
+# t2-only: kylin
+    [[ $G != openkylin* ]] || sshk "$gkey" "$KYLIN_GRUBENV" > "$L/source-grubenv-after.txt" 2>&1
+# t2-only-end
     a=$(sed -n 's/^deployment //p' "$L/source-ostree.txt") r=$(sed -n 's/^deployment //p' "$L/source-ostree-rollback.txt")
     if [[ -z $a || -z $r || $a == "$r" ]]; then
         bad "ostree: the source's rollback boot ($id) booted ${r:-nothing}, its default ${a:-nothing}"; return 1
@@ -3263,6 +3459,56 @@ PY
     export VM_MOUNT_GNOMEOS_USR=no VM_MOUNT_GNOMEOS_ESP_OPTS=$o
     say "note: gnomeos: vm-mount here without /usr (VM_MOUNT_GNOMEOS_USR=no) and the ESP with -o ${o:-nothing more} (the source dump's FAT time, as load mounts it)"
 }
+# t2-only: mx254luks
+# MX 25.4's private guest (docs/design/mx.md, "HoltTest"; no Test2 cell has it, and
+# another guest's run does nothing here).  mx_env, for every vm-mount of its disks here
+# (backup, verify, the restored journal):
+# - VM_MOUNT_CRYPTTAB=1: /home, a LUKS volume of its own that fstab names by its
+#   crypttab name, is mounted too, and a mount of fstab's that isn't there fails
+#   vm-mount, and so the run.  Run mxl1 had /home on neither side, and only
+#   vm-mount's logs said so.
+# - VM_MOUNT_FAT_OPTS: the ESP's FAT time option as load's fat_time_option has it from
+#   the source's dump (as gnomeos_env's).  sysvinit's hwclock gives MX's kernel the
+#   time zone (Paris: sys_tz_minuteswest -60), so load writes the ESP with
+#   time_offset=60, and read without it here its files are an hour newer than the
+#   source's (mxl1: EFI/debian).
+# Exit 1 (a FAIL said) when the dump can't say.
+mx_env() {
+    [[ $G == mx254luks ]] || return 0
+    local o
+    o=$(python3 -I - "$R/dumps/src.json" 2> "$R/logs/mx-env.err" <<'PY'
+import json, sys
+st = json.load(open(sys.argv[1])).get("storage") or {}
+m = next((m for m in st.get("mounts") or [] if m.get("target") == "/boot/efi" and m.get("fstype") == "vfat"), None)
+if m is None:
+    sys.exit("no vfat mount at /boot/efi in the dump")
+named = [o for o in (str(m.get("options") or "") + "," + str(m.get("super_options") or "")).split(",") if o.startswith(("tz=", "time_offset="))]
+tz = st.get("sys_tz_minuteswest")
+if named:
+    print(named[0])
+elif isinstance(tz, int) and not isinstance(tz, bool) and abs(tz) <= 24 * 60:
+    print("tz=UTC" if tz == 0 else f"time_offset={-tz}")
+else:
+    sys.exit(f"no time zone of the source's kernel in the dump (sys_tz_minuteswest {tz})")
+PY
+    ) || { bad "mx254luks: the ESP's time option from the source's dump (dumps/src.json): $(tail -n 1 "$R/logs/mx-env.err")"; return 1; }
+    rm -f "$R/logs/mx-env.err"
+    export VM_MOUNT_CRYPTTAB=1 VM_MOUNT_FAT_OPTS=$o
+    say "note: mx254luks: vm-mount here with every mount of fstab's or none (VM_MOUNT_CRYPTTAB=1), and the ESP with -o $o (the source dump's FAT time, as load mounts it)"
+}
+# mx_home: /home's own files are in both fsmeta records, so the comparison is of them too.
+mx_home() {
+    [[ $G == mx254luks ]] || return 0
+    local w n=()
+    # (The record is one long line of JSON, {"PATH": {...}, ...}: a line a brace, for grep's sake.)
+    for w in src dst; do n+=("$(zstd -dcfq "$(ht_meta "$w")" 2>/dev/null | tr '{' '\n' | grep -acE '"home/tester/([^"\]|\\.)+": $')"); done
+    if ((n[0] > 0 && n[1] > 0)); then
+        ok "mx254luks: /home, a LUKS volume of its own, is compared too: ${n[0]} paths under home/tester in the source's record, ${n[1]} in the restored disk's"
+    else
+        bad "mx254luks: /home isn't compared: ${n[0]} paths under home/tester in the source's record, ${n[1]} in the restored disk's (logs/backup-mount.log, logs/verify-mount.log)"
+    fi
+}
+# t2-only-end
 # WHO VERSION: the running guest's next boot is VERSION's UKI (judge.py
 # gnomeos-oneshot's bootctl set-oneshot, the entry ID `bootctl list` gives
 # its first profile), a reboot in the same QEMU.  Exit 1 (a FAIL said) when
@@ -4347,6 +4593,7 @@ phase_source() {
     easyos_source
     sshk "$gkey" "$LVMID" > "$R/logs/source-lvmid.txt" 2>&1
     keyfiles_record source "$gkey" "$R/logs/source-serial.log"
+    parrot_record source "$gkey" "$R/logs/source-serial.log"
     ((mok || sbreq)) && sshk "$gkey" "$SBSTATE" > "$R/logs/source-sbstate.txt" 2>&1
     selinux_record source "$gkey"
     ((solus)) && sshk "$gkey" "$SOLUS_LOADER" > "$R/logs/source-loader.txt" 2>&1
@@ -4446,6 +4693,9 @@ phase_backup() {
     tinyhat_env || return
     easyos_env || return
     gnomeos_env || return
+# t2-only: mx254luks
+    mx_env || return
+# t2-only-end
     rm -rf "$S/repo"; head -c 24 /dev/urandom | base64 > "$S/repo-password"
     mkdir -p "$SRC_MP"
     local key=(); [[ -n $gpass ]] && key=(--key "$gpass")
@@ -5044,6 +5294,7 @@ PY
     sshk "$rkey" 'cat /run/bko-holt/log/load.log' > "$R/logs/rebuild-load.log"
     ! gnomeos_is || gnomeos_load_check
     [[ ${HT_NVRAM:-} != 1 ]] || sshk "$rkey" 'efibootmgr -v' > "$R/logs/rescuer-nvram.txt" 2>&1
+    parrot_nvram_check
     [[ $VARIANT != bs2 ]] || bs2_after_load
     [[ ${HT_KEEP:-} == 1 ]] && { kept_or_down; return; }
     # (bs2: QEMU quits once the targets are let go of and synced: ht1-bs2.sh.)
@@ -5199,6 +5450,9 @@ verify_tree() {
         esp_record "$DST_MP" dst >> "$R/logs/esp-record.log" 2>&1 || bad "record the restored ESPs that nothing mounts (logs/esp-record.log)"
         truenas_record "$DST_MP" dst
         mok_check "$DST_MP"
+# t2-only: kylin
+        kylin_lacks_check
+# t2-only-end
 # t2-only: rolog
         [[ -z $ROLOG ]] || rolog_restored_tree
 # t2-only-end
@@ -5206,6 +5460,9 @@ verify_tree() {
         tu_record_dst "$DST_MP"
         (trap '' TERM INT HUP; exec "$T/vm-umount" "$DST_MP") >> "$R/logs/verify-mount.log" 2>&1; HT_MOUNTED=
         python3 "$T/compare/fsmeta.py" compare "$(ht_meta src)" "$(ht_meta dst)" > "$R/logs/fsmeta-compare.txt" 2>&1
+# t2-only: mx254luks
+        mx_home
+# t2-only-end
         # (--reformat onto btrfs: the source's swap files, which load makes again NOCOW.)
         swapsof=(); [[ ${#REFORMAT[@]} -eq 0 || ! -f $R/dumps/src.json ]] || swapsof=(--swap-files-of "$R/dumps/src.json")
         # (Tiny Hat: the source's dump says its architecture, and so the ESP's loader.)
@@ -5249,6 +5506,9 @@ phase_verify() {
     tinyhat_env || return
     easyos_env || return
     gnomeos_env || return
+# t2-only: mx254luks
+    mx_env || return
+# t2-only-end
     pools_keep   # (HT_POOLS's kept disks: boot_each_disk)
     [[ $VARIANT != bs2 ]] || bs2_verify_begin
     # A rescuer HT_KEEP left up has the targets open.
@@ -5335,6 +5595,7 @@ phase_verify() {
     easyos_record restored "$gkey"; easyos_compare restored
     lvmid_check "$gkey"
     keyfiles_check "$gkey"
+    parrot_check "$gkey"
     sb_check "$gkey"
     selinux_check "$gkey"
     solus_loader_check "$gkey"

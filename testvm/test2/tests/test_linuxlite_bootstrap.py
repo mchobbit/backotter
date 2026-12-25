@@ -1721,7 +1721,7 @@ class Guest(Base):
         self.assertIn('[[ $SBUS == virtio || $SBUS == nvme ]]', ht1)
         self.assertIn("for f in console-passphrase zfs-passphrase", ht1)
         # A uefi-vars.fd in the guest dir would be booted on (GVARS): none is written, one there is refused.
-        self.assertIn("GVARS=${GVFROM:-$W/vms/$G/uefi-vars.fd}", ht1)
+        self.assertIn("GVARS=${GVFROM:-$GD/uefi-vars.fd}", ht1)
         self.assertNotRegex(MTEXT, r"(?m)^[^#]*(cp|install)[^\n]*uefi-vars\.fd")
         self.assertIn("[[ -e uefi-vars.fd ]] && die", MTEXT)
         vmrun = (TESTVM / "vm-run").read_text()

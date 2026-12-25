@@ -359,6 +359,18 @@ peppermint) cmd=(asm $T/make-peppermint.sh peppermint "$SRC/peppermint_devuan-am
 # scratch in /mnt/bko-ram and the disk in W: reserve 8 12 (make-sparky.sh;
 # docs/design/sparky.md "The farm guest (sparky)").
 sparky) cmd=(asm $T/make-sparky.sh sparky "$IN/sparky-8.4/sparkylinux-8.4-x86_64-xfce.iso" $IN/sparky-rescue/rescue-test.img "$W") ;;
+# parrot7: BackShot1's parrot-bootstrap.sh (Calamares 3.3.14's "Erase disk" +
+# "Encrypt system": LUKS1 with /boot inside, btrfs @ and @home, GRUB
+# cryptodisk, replayed from the ISO's own squashfs) from Parrot OS 7.5's
+# Parrot-home-7.5_amd64.iso in /bkoscratch/rebuild-inputs/parrot7 (its sha256
+# pinned in the bootstrap, signed-hashes.txt beside it), on a rescue image
+# from "make-img.sh --test" in /bkoscratch/rebuild-inputs/parrot7-rescue; the
+# ISO's packages, and openssh-server from deb.parrotsec.io at the rebuild; a
+# new LUKS passphrase, console-passphrase (typed at GRUB), each build.  It
+# installs in an 8 GiB VM, with ~6 GiB of scratch in /mnt/bko-ram and the
+# disk in W: reserve 8 12.  (Unpublished so far: docs/design/parrot.md, "The
+# parrot7 guest".)
+parrot7)    cmd=(asm $T/make-parrot.sh parrot7 "$SRC/Parrot-home-7.5_amd64.iso" $IN/parrot7-rescue/rescue-test.img "$W") ;;
 # pearos2611: BackShot1's pearos-bootstrap.sh (Calamares 3.4.2's "Erase disk"
 # + "Encrypt system": LUKS1 with /boot inside, GRUB cryptodisk, replayed from
 # the ISO's own squashfs) from pearOS NiceC0re 2026.11's ISO in
@@ -519,7 +531,7 @@ esac
 if [ $MODE = build ] && ss -ltnH "sport = :$((2230 + SLOT))" | grep -q .; then echo "port $((2230 + SLOT)) is taken" >&2; exit 2; fi
 # The ISO: the recipe's .iso argument, wherever options put it.
 ISO="" what=ISO
-case $G in mx25|mint22|pop24|zorin18|neon24|elementary8|elementary8-luks|anduinos2|solus49|mageia10|mageia10-luks|kubuntu2604|lubuntu2604|peppermint|sparky|pearos2611|tuxedo|deepin25|ultramarine45|debian14)
+case $G in mx25|mint22|pop24|zorin18|neon24|elementary8|elementary8-luks|anduinos2|solus49|mageia10|mageia10-luks|kubuntu2604|lubuntu2604|peppermint|sparky|pearos2611|parrot7|tuxedo|deepin25|ultramarine45|debian14)
     for a in "${cmd[@]}"; do case $a in *.iso) ISO=$a ;; esac; done ;;
 proxmox9|proxmox9-mirror) ISO=$IN/proxmox9/proxmox-ve_9.2-1.iso ;;
 truenas25|truenas25-mirror) ISO=$IN/truenas25/TrueNAS-SCALE-25.10.6.iso ;;

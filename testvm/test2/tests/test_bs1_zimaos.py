@@ -250,7 +250,7 @@ slot_a_booted() {{ :; }}
 drive_guard() {{ :; }}
 this_host() {{ echo g3; }}
 boot_current() {{ echo 0002; }}
-is_puppy() {{ false; }}; is_easyos() {{ false; }}; is_dinit() {{ false; }}
+is_puppy() {{ false; }}; is_easyos() {{ false; }}; is_dinit() {{ false; }}; is_systemd_booted() {{ true; }}
 """ + M.function(COMMON, "failed_units")
                       + zfuncs("env_of", "grubenv_keys", "mark_good_wait", "helper_count", "live_get_all", "rauc_status", "rauc_plain", "check", "same", "host_is",
                                "no_first_boot_arg", "condition_false", "same_generations", "new_failed", "rauc_same", "word_boot_check")

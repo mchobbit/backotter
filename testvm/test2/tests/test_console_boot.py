@@ -98,6 +98,24 @@ class ConsoleBoot(unittest.TestCase):
         rc, _ = self.run_guest("\x1b[H\x1b[J\x1b[25;1HGELI Passphrase: ")
         self.assertEqual(rc, 0)
 
+    def test_decrypt_keyctls_prompt(self):
+        # MX Linux 25.4 with two LUKS volumes (docs/design/mx.md): cryptroot runs crypttab's
+        # keyscript, whose words these are; a wrong key gets them again.
+        mx = "Caching passphrase for luks-1b2c3d4e-5f60-4718-92a3-b4c5d6e7f809: "
+        self.assertEqual(self.run_guest(mx)[0], 0)
+        self.assertEqual(self.run_guest(mx, wrong=1)[0], 0)
+        prompt = load().PROMPT
+        # /home's volume, opened from the keyring, asks nothing; nor is the prompt one once
+        # something else has come after it.
+        for text in ("Using cached passphrase for luks-1b2c3d4e-5f60-4718-92a3-b4c5d6e7f809.\n",
+                     mx + "\nluks-1b2c3d4e-5f60-4718-92a3-b4c5d6e7f809: opening\n"):
+            self.assertIsNone(prompt.search(text.encode()), text)
+        # The prompts it knew before are known as they were.
+        for text in ("Please unlock disk vda3_crypt: ", "GELI Passphrase for disk0p4 ", "GELI Passphrase: ",
+                     "\nPassphrase: ", "Enter passphrase for hd0,gpt2 (x): ", "Please enter recovery key for disk root: "):
+            self.assertIsNotNone(prompt.search(text.encode()), text)
+        self.assertIsNone(prompt.search(b"no passphrase: here"))
+
     def test_debian_prompt_again_within_the_guard(self):
         rc, _ = self.run_guest("Please unlock disk sda3_crypt: ", wrong=1)
         self.assertEqual(rc, 0)

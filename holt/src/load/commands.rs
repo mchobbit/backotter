@@ -345,6 +345,26 @@ impl Cmd {
         }
     }
 
+    /// The words of the `mount` command C runs: its argv, or, for one
+    /// run by `sh -c '...; exec "$@"' sh mount ...` (load/ostree.rs
+    /// `ostree_absent_mount_cmds`), the words after `sh`.  None for any
+    /// other command.
+    pub fn mount_argv(&self) -> Option<&[String]> {
+        match self.argv.as_slice() {
+            [m, ..] if m == "mount" => Some(&self.argv),
+            [sh, c, script, zero, m, ..]
+                if sh == "sh"
+                    && c == "-c"
+                    && zero == "sh"
+                    && m == "mount"
+                    && script.ends_with("; exec \"$@\"") =>
+            {
+                Some(&self.argv[4..])
+            }
+            _ => None,
+        }
+    }
+
     pub fn note(text: impl Into<String>) -> Self {
         Self {
             why: Some(text.into()),
@@ -815,6 +835,12 @@ pub(crate) enum HookKey {
     Add(String),
     /// None is, and the plan says why.
     Note(String),
+    /// None is for the file (its path in the restored tree), and the plan
+    /// says why: the dump tried dracut's key file on the container and it
+    /// didn't open it, or the answer isn't known.  No record of key files
+    /// (`content.key_files`) stands in for that answer
+    /// (`Builder::untabbed_key`).
+    Refused(String, String),
 }
 
 /// LUKS2's persistent activation flags (the header's `config.flags`, as
@@ -2477,6 +2503,53 @@ pub(crate) const DRACUT_EACH_KERNEL_TAB: &str = concat!(
     "[ \"$s\" -eq 0 ] || exit \"$s\"; n=$((n + 1)); done; [ \"$n\" -gt 0 ]"
 );
 
+/// openmamba's (docs/design/openmamba.md, "Kernel and initramfs"):
+/// `DRACUT_EACH_KERNEL` with `--hostonly` (dracut's -H) and each kernel's
+/// image named, /boot/initramfs-K.img (`i`).  openmamba's dracut (113) has
+/// no host-only default (no configuration file sets `hostonly`: the
+/// subdirectories of /usr/lib/dracut/dracut.conf.d it ships aren't read),
+/// and every image the system makes is host-only by its command line: the
+/// installer's (Calamares's dracut module, `dracut -f -H`) and each kernel
+/// package's %posttrans (`dracut -H -f -q /boot/initramfs-K.img K`).
+/// Without it the boot stage would make a generic image, every module and
+/// firmware in it, which GRUB then reads through the LUKS1 root at every
+/// boot.  The image is named as %posttrans names it, where grub.cfg loads
+/// it: left to itself, dracut could pick /boot/efi/MACHINE-ID/K/initrd or
+/// /lib/modules/K/initrd (as for Gentoo, `DRACUT_ONE_IMAGE`), and GRUB would
+/// go on loading the restored image, not the remade one.  lsinitrd
+/// reads that same file, so the remade image keeps the restored one's
+/// modules and resume, as `DRACUT_EACH_KERNEL`'s do.  Only the option and
+/// the image's name differ (a unit test holds it to that).
+pub(crate) const OPENMAMBA_DRACUT_EACH_KERNEL: &str = concat!(
+    "n=0; for k in /lib/modules/*; do [ -d \"$k/kernel\" ] || continue; ",
+    "i=\"/boot/initramfs-${k##*/}.img\"; ",
+    dracut_keep_read!("\"$i\"", "-f etc/cmdline.d/95resume.conf \"$i\""),
+    "dracut --force --hostonly ",
+    dracut_keep_args!(),
+    " \"$i\" \"${k##*/}\"; ",
+    dracut_keep_done!(),
+    "[ \"$s\" -eq 0 ] || exit \"$s\"; n=$((n + 1)); done; [ \"$n\" -gt 0 ]"
+);
+
+/// `OPENMAMBA_DRACUT_EACH_KERNEL` for a source with a crypttab (its
+/// "Encrypt system" install): `DRACUT_EACH_KERNEL_TAB` with `--hostonly`
+/// on each of its dracut runs, each kernel's image named and read as there.
+pub(crate) const OPENMAMBA_DRACUT_EACH_KERNEL_TAB: &str = concat!(
+    dracut_tab_fns!(),
+    "n=0; for k in /lib/modules/*; do [ -d \"$k/kernel\" ] || continue; ",
+    "i=\"/boot/initramfs-${k##*/}.img\"; ",
+    dracut_keep_read!("\"$i\"", "-f etc/cmdline.d/95resume.conf \"$i\""),
+    dracut_tab_read!("-f etc/crypttab \"$i\""),
+    dracut_keep_tab!(
+        "--hostonly ",
+        " \"$i\" \"${k##*/}\"",
+        "-f etc/crypttab \"$i\""
+    ),
+    dracut_keep_done!(),
+    dracut_tab_warn!("of kernel ${k##*/}"),
+    "[ \"$s\" -eq 0 ] || exit \"$s\"; n=$((n + 1)); done; [ \"$n\" -gt 0 ]"
+);
+
 /// `DRACUT_ONE_IMAGE`'s script, with PRE before what it reads and POST
 /// after dracut (`s` its status), before its exit.  With `tab`, for a source
 /// with a crypttab: the crypttab lines kept too (`dracut_keep_tab`!), so PRE
@@ -2514,6 +2587,88 @@ macro_rules! dracut_one_image {
         )
     };
 }
+
+/// sh functions that read a dracut image where lsinitrd can't
+/// (docs/design/openmandriva.md, "The initramfs and bsdcpio"): `bko_skip
+/// IMAGE` finds what reads past an early cpio (uncompressed, with
+/// `early_cpio` or microcode in it), dracut's skipcpio, in `bko_y` (empty
+/// when there is none to read past), and is 2, with a message, when there
+/// is one and no skipcpio; `bko_main IMAGE`, the image's main archive,
+/// still compressed; `bko_ls IMAGE`, its names (no leading ./), by
+/// libarchive's bsdtar, which takes any compression.  `bko_ls` is 2 when a
+/// tool is missing (no bsdtar, or `bko_skip`'s 2), 1 when bsdtar fails,
+/// even after some names (a partial listing is no listing: its status is
+/// taken before sed's).  `OpenMandriva`'s cpio is bsdcpio, which has no
+/// --to-stdout: there lsinitrd lists an image but reads no file of it, so
+/// its "dracut modules:" section is empty and -f prints nothing, and it
+/// exits non-zero.  The same reading as openmandriva-bootstrap.sh's
+/// `initrd_read`, which its rehearsal ran.  POSIX sh (no pipefail): the
+/// scripts run as `chroot T sh -c`.
+macro_rules! dracut_bsdtar_read {
+    () => {
+        concat!(
+            "bko_skip() { bko_y=; case $(head -c 6 \"$1\" | tr -d '\\000') in 07070[12]) ",
+            "if bsdtar -tf \"$1\" | grep -Eqx '(\\./)?(early_cpio|kernel/[^/]+/microcode/[^/]+\\.bin)'; then ",
+            "for y in /usr/lib/dracut/skipcpio /usr/lib/dracut/src/skipcpio/skipcpio; do [ -x \"$y\" ] && { bko_y=$y; return 0; }; done; ",
+            "echo \"$1 starts with an early cpio, but there's no /usr/lib/dracut/skipcpio to read past it\" >&2; return 2; fi ;; esac; }; ",
+            "bko_main() { bko_skip \"$1\" || return; if [ -n \"$bko_y\" ]; then \"$bko_y\" \"$1\"; else cat \"$1\"; fi; }; ",
+            "bko_ls() { command -v bsdtar >/dev/null || { echo \"there's no bsdtar to read $1 with\" >&2; return 2; }; bko_skip \"$1\" || return; ",
+            "bko_t=$(bko_main \"$1\" | bsdtar -tf -) || return 1; printf '%s\\n' \"$bko_t\" | sed 's|^\\./||'; }; "
+        )
+    };
+}
+
+/// `dracut_bsdtar_read`!, for rewrite.rs's image check.
+pub(crate) const DRACUT_BSDTAR_READ: &str = dracut_bsdtar_read!();
+
+/// `OpenMandriva`'s `DRACUT_EACH_KERNEL` (docs/design/openmandriva.md): the
+/// same dracut for each kernel, with what it keeps of the restored image
+/// read by `dracut_bsdtar_read`! instead of lsinitrd: the kernel modules
+/// still in the tree from the names, the resume module from the image's
+/// `modules.txt` (lsinitrd's own places, in its order) and its
+/// `95resume.conf`.  dracut is still `--force --kver`, so its configuration
+/// is the restored system's: `calamares-luks.conf`'s `install_items` (the
+/// key file and crypttab) go in as on the source.
+///
+/// The image is `/boot/initrd-K.img`, where `OpenMandriva`'s dracut writes.
+/// When that isn't there, a line says so, and the image read is the one
+/// dracut 112's `lsinitrd -k K` would find (its
+/// `find_initrd_for_kernel_version`, in its order: `{/efi,/boot,/boot/efi}/
+/// ID/K/initrd` with ID `Default` or the machine-id, `/lib/modules/K/initrd`
+/// and `initramfs.img`, `/boot/initramfs-K.img`,
+/// `/usr/lib/modules/K/initramfs.img`, then the first of
+/// `/boot/initr*K*`); with none, dracut makes one with nothing kept, as
+/// `DRACUT_EACH_KERNEL` does where lsinitrd finds no image.
+///
+/// An image that is there but can't be read (bsdtar fails, even after some
+/// names, or lists nothing) says so and is made again without them, as
+/// `DRACUT_EACH_KERNEL` does with one lsinitrd can't read.  A missing tool
+/// is not that: with no bsdtar, or an early cpio and no skipcpio, the step
+/// stops (2) before dracut, with a message, since remaking a host-only
+/// image here would drop the source's storage drivers and resume.
+pub(crate) const DRACUT_EACH_KERNEL_BSDTAR: &str = concat!(
+    dracut_bsdtar_read!(),
+    "n=0; for k in /lib/modules/*; do [ -d \"$k/kernel\" ] || continue; i=\"/boot/initrd-${k##*/}.img\"; l=; m=; a=; f=; ",
+    "if [ ! -f \"$i\" ]; then if [ -d \"/efi/Default\" ] || [ -d \"/boot/Default\" ] || [ -d \"/boot/efi/Default\" ]; then u=Default; ",
+    "elif [ -s \"/etc/machine-id\" ]; then read -r u < \"/etc/machine-id\"; [ \"$u\" != uninitialized ] || u=Default; else u=Default; fi; ",
+    "j=; for g in \"/efi/$u/${k##*/}/initrd\" \"/boot/$u/${k##*/}/initrd\" \"/boot/efi/$u/${k##*/}/initrd\" \"$k/initrd\" \"$k/initramfs.img\" \"/boot/initramfs-${k##*/}.img\" \"/usr/lib/modules/${k##*/}/initramfs.img\"; do [ -f \"$g\" ] && { j=$g; break; }; done; ",
+    "[ -n \"$j\" ] || for g in \"/boot/\"initr*\"${k##*/}\"*; do [ -f \"$g\" ] && j=$g; break; done; ",
+    "if [ -n \"$j\" ]; then echo \"${k##*/} has no $i: read $j instead, the image lsinitrd -k finds\" >&2; i=$j; ",
+    "else echo \"${k##*/} has no $i, nor an image where lsinitrd -k looks: dracut makes one with no kernel modules or resume kept\" >&2; fi; fi; ",
+    "if [ -f \"$i\" ]; then l=$(bko_ls \"$i\"); e=$?; ",
+    "[ \"$e\" -ne 2 ] || { echo \"$i: not read, for want of the tool above: stopped before dracut, which would make it again without its kernel modules and resume\" >&2; exit 2; }; ",
+    "[ \"$e\" -eq 0 ] && [ -n \"$l\" ] || { l=; echo \"$i: bsdtar can't read it: made again without its kernel modules and resume kept\" >&2; }; fi; ",
+    "for p in $(printf '%s\\n' \"$l\" | sed -n 's|^\\(\\(usr/\\)*lib/modules/[^ ]*\\.ko[.a-z0-9]*\\)$|\\1|p'); do [ -e \"/$p\" ] && b=${p##*/} && m=\"$m ${b%%.ko*}\"; done; ",
+    "for d in lib64/dracut lib/dracut usr/lib64/dracut usr/lib/dracut; do printf '%s\\n' \"$l\" | grep -qxF \"$d/modules.txt\" || continue; ",
+    "if bko_main \"$i\" 2>/dev/null | bsdtar -xOf - \"$d/modules.txt\" 2>/dev/null | grep -qx resume; then a=resume; ",
+    "r=$(bko_main \"$i\" 2>/dev/null | bsdtar -xOf - etc/cmdline.d/95resume.conf 2>/dev/null); ",
+    "[ -z \"$r\" ] || { f=$(mktemp) && printf '%s\\n' \"$r\" > \"$f\"; } || exit; fi; break; done; ",
+    "dracut --force --kver \"${k##*/}\" ",
+    dracut_keep_args!(),
+    "; ",
+    dracut_keep_done!(),
+    "[ \"$s\" -eq 0 ] || exit \"$s\"; n=$((n + 1)); done; [ \"$n\" -gt 0 ]"
+);
 
 /// `DRACUT_EACH_KERNEL`'s dracut for one kernel and one image, both named:
 /// `sh -c DRACUT_ONE_IMAGE sh KVER IMAGE`.  Gentoo's (`gentoo_initramfs)`:
@@ -2640,6 +2795,77 @@ pub(crate) const KAOS_DRACUT: &str = concat!(
     "else dracut -f --no-hostonly-cmdline \"$i\" --kver \"$v\" && dracut -f --no-hostonly --no-hostonly-cmdline \"$j\" --kver \"$v\"; s=$?; fi; ",
     "u || { echo \"KaOS: $c not taken away again\" >&2; [ \"$s\" -ne 0 ] || s=1; }; ",
     "if [ \"$s\" -eq 0 ]; then for x in \"$i\" \"$j\"; do [ -s \"$x\" ] && [ \"$x\" -nt \"$w\" ] || { echo \"KaOS: $x wasn't remade\" >&2; s=1; }; done; fi; ",
+    "exit \"$s\""
+);
+
+/// `MocaccinoOS` (docs/design/mocaccino.md, load/mocaccino.rs): each
+/// kernel's image `/boot/initramfs-TYPE-ARCH-K` (its kernel
+/// `/boot/kernel-TYPE-ARCH-K`, K ending in `-mocaccino`) remade as its
+/// installer and kernel packages make it, by `mocaccino-dracut
+/// --rebuild-all` (host-only dracut without its systemd modules, under
+/// that name; /etc/mocaccino-dracut.conf read if there, the plan refusing
+/// one that renames or moves the images), never dracut's own choice of
+/// path (`DRACUT_EACH_KERNEL`'s /boot/initramfs-K.img, which
+/// `MocaccinoOS`'s GRUB `10_linux` wouldn't pick).  Not `--force`: that
+/// makes an image (of type `vanilla`) for a kernel that had none, a file
+/// the source hadn't; without it mocaccino-dracut rebuilds only the
+/// kernels that have an image, each under its own type, and says "No
+/// image ... found" of the others.
+///
+/// What `KAOS_DRACUT` keeps, kept the same way, since mocaccino-dracut takes
+/// no dracut arguments: every restored image's kernel modules still in the
+/// tree (`dracut_keep_read`!) and its resume module go into the drop-in
+/// `/etc/dracut.conf.d/zz-bko-holt-keep.conf` while it runs (with more than
+/// one kernel, only the modules every one of them has, by `modinfo -k`, so
+/// none makes dracut fail), removed after with dracut.conf.d's mtime put
+/// back.  So does an image's etc/cmdline.d/95resume.conf (host-only
+/// dracut's `resume=`, from the source's swap), as `kernel_cmdline+=`
+/// (dracut writes it to etc/cmdline.d/01-default.conf): the images must
+/// agree on it, and it must be letters, digits, spaces and `=/:._,+-`.
+///
+/// mocaccino-dracut swallows each kernel's dracut failure and exits 0, so
+/// the checks after are the only guard: each image must be newer than a
+/// mark made before (2 s back), and hold what the restored one held of
+/// dracut's crypt module and each PATH (`sh -c MOCACCINO_DRACUT sh
+/// PATH...`: /etc/crypttab, the key file `install_items` carries;
+/// lsinitrd lists them without the /) and each word of its 95resume.conf
+/// (in 95resume.conf or 01-default.conf); and /boot must have no
+/// `initramfs-*` it hadn't before.  Else the step fails.
+/// Only kernels with an image are looked at; none is a failure.  The
+/// drop-in and the temporary files go on every exit, a signal's too, as in
+/// `KAOS_DRACUT`.
+pub(crate) const MOCACCINO_DRACUT: &str = concat!(
+    "d=/etc/dracut.conf.d; c=$d/zz-bko-holt-keep.conf; w=; e=; x=; g=; o=; B=; ",
+    "u() { trap '' HUP INT TERM; [ -n \"$g\" ] || return 0; g=; rm -f \"$c\" || return; if [ -n \"$o\" ]; then rmdir \"$d\" && touch -r \"$e\" /etc; else touch -r \"$e\" \"$d\"; fi; }; ",
+    "trap 'u || echo \"MocaccinoOS: $c not taken away again\" >&2; rm -f \"$w\" \"$e\" \"$x\" \"$B\"' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; ",
+    "command -v mocaccino-dracut >/dev/null || { echo \"MocaccinoOS: no mocaccino-dracut in the restored system\" >&2; exit 1; }; ",
+    "h() { r=; printf '%s\\n' \"$l\" | sed -n '/^dracut modules:$/,/^=/p' | grep -qx crypt && r=crypt; for p in \"$@\"; do p=${p#/}; printf '%s\\n' \"$l\" | awk -v f=\"$p\" '$NF == f { y = 1 } END { exit !y }' && r=\"$r $p\"; done; printf '%s\\n' \"$r\"; }; ",
+    "w=$(mktemp) && x=$(mktemp) && B=$(mktemp) && touch -d \"@$(($(date +%s) - 2))\" \"$w\" || exit; ",
+    "for F in /boot/initramfs-*; do [ -e \"$F\" ] || [ -L \"$F\" ] || continue; printf '%s\\n' \"$F\"; done > \"$B\" || exit; ",
+    "M=; A=; K=; P=; n=0; ",
+    "for z in /boot/kernel-*-mocaccino; do [ -f \"$z\" ] || continue; i=/boot/initramfs-${z#/boot/kernel-}; [ -f \"$i\" ] || continue; ",
+    "k=${z#/boot/kernel-}; k=${k#*-}; k=${k#*-}; ",
+    dracut_keep_read!("\"$i\""),
+    "v=; [ -z \"$a\" ] || v=$(lsinitrd -f etc/cmdline.d/95resume.conf \"$i\" 2>/dev/null | tr -s ' \\t\\n' '   '); v=${v# }; v=${v% }; ",
+    "case $v in *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789=/:._,+\\ -]*) echo \"MocaccinoOS: $i's etc/cmdline.d/95resume.conf has more than letters, digits, spaces and =/:._,+-, not for $c\" >&2; exit 1 ;; esac; ",
+    "if [ -n \"$v\" ]; then if [ -z \"$P\" ]; then P=$v; elif [ \"$P\" != \"$v\" ]; then echo \"MocaccinoOS: the restored images' etc/cmdline.d/95resume.conf differ ($P; $v): one drop-in can't keep both\" >&2; exit 1; fi; fi; ",
+    "M=\"$M $m\"; [ -z \"$a\" ] || A=resume; K=\"$K $k\"; n=$((n + 1)); printf '%s|%s|%s\\n' \"$i\" \"$(h \"$@\")\" \"$v\" >> \"$x\" || exit; done; ",
+    "[ \"$n\" -gt 0 ] || { echo \"MocaccinoOS: no /boot/kernel-*-mocaccino with its /boot/initramfs-*: no image of mocaccino-dracut's to remake\" >&2; exit 1; }; ",
+    "m=; for b in $(printf '%s\\n' $M | sort -u); do y=1; if [ \"$n\" -gt 1 ]; then for k in $K; do modinfo -k \"$k\" \"$b\" >/dev/null 2>&1 || { y=; break; }; done; fi; [ -z \"$y\" ] || m=\"$m $b\"; done; ",
+    "if [ -n \"$m$A$P\" ] && [ ! -e \"$c\" ] && [ ! -L \"$c\" ] && { [ -d \"$d\" ] || { [ ! -e \"$d\" ] && [ ! -L \"$d\" ]; }; }; then ",
+    "case $m in *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_\\ -]*) echo \"MocaccinoOS: a kernel module in a restored image has a name outside [A-Za-z0-9_-], not for $c\" >&2; exit 1 ;; esac; ",
+    "e=$(mktemp) || exit; ",
+    "if [ -d \"$d\" ]; then touch -r \"$d\" \"$e\" && g=1 || exit; else trap '' HUP INT TERM; touch -r /etc \"$e\" && mkdir \"$d\" && o=1 && g=1 || exit; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; fi; ",
+    "{ [ -z \"$m\" ] || printf 'add_drivers+=\" %s \"\\n' \"${m# }\"; [ -z \"$A\" ] || printf 'add_dracutmodules+=\" %s \"\\n' \"$A\"; [ -z \"$P\" ] || printf 'kernel_cmdline+=\" %s \"\\n' \"$P\"; } > \"$c\" || exit 1; fi; ",
+    "mocaccino-dracut --rebuild-all </dev/null; s=$?; ",
+    "u || { echo \"MocaccinoOS: $c not taken away again\" >&2; [ \"$s\" -ne 0 ] || s=1; }; ",
+    "if [ \"$s\" -eq 0 ]; then while IFS='|' read -r i r v; do ",
+    "[ -s \"$i\" ] && [ \"$i\" -nt \"$w\" ] || { echo \"MocaccinoOS: $i wasn't remade\" >&2; s=1; continue; }; ",
+    "l=$(lsinitrd \"$i\" 2>/dev/null); q=\" $(h \"$@\") \"; ",
+    "for p in $r; do case $q in *\" $p \"*) ;; *) echo \"MocaccinoOS: the remade $i has no $p, which the restored one had\" >&2; s=1 ;; esac; done; ",
+    "[ -z \"$v\" ] || { q=\" $( { lsinitrd -f etc/cmdline.d/95resume.conf \"$i\"; lsinitrd -f etc/cmdline.d/01-default.conf \"$i\"; } 2>/dev/null | tr -s ' \\t\\n' '   ') \"; ",
+    "for p in $v; do case $q in *\" $p \"*) ;; *) echo \"MocaccinoOS: the remade $i has no $p on its command line (etc/cmdline.d), which the restored one had\" >&2; s=1 ;; esac; done; }; done < \"$x\"; fi; ",
+    "for F in /boot/initramfs-*; do [ -e \"$F\" ] || [ -L \"$F\" ] || continue; grep -Fqx -e \"$F\" \"$B\" || { echo \"MocaccinoOS: $F is new: mocaccino-dracut made an image the restored system hadn't\" >&2; s=1; }; done; ",
     "exit \"$s\""
 );
 
@@ -3038,9 +3264,153 @@ fn write_bytes(dev: &str, at: usize, bytes: &[u8]) -> Cmd {
     )
 }
 
+/// A LUKS cipher the partition stage tries before any disk is written
+/// (`cipher_probes`), as the container's luksFormat will use it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CipherProbe {
+    /// The LUKS version, 1 or 2.
+    pub version: u8,
+    pub cipher: String,
+    /// The volume key's bits.
+    pub bits: Option<u64>,
+    /// LUKS2's encryption sector size (`--sector-size`).
+    pub sector: Option<u64>,
+}
+
+/// The LUKS ciphers that aren't AES of LAYOUT's containers that RESTORED
+/// says are on disks being restored (by the container's device name) and
+/// that load makes and opens (`Builder::luks`), each once.  Not one that was
+/// closed when the dump was made: load makes nothing on its partition, and
+/// needs no cipher for that.  AES is every rescue kernel's (and
+/// `cipher_null`, an OPAL drive's container, is no cipher to miss); another
+/// (openKylin's sm4-xts-plain64, serpent, twofish, adiantum) may be missing
+/// from the rescue's kernel or unusable by its cryptsetup.  The notes: a container
+/// passed over, with why (a LUKS version that isn't 1 or 2; LUKS2 with
+/// authenticated encryption, whose probe would need `--integrity` and a
+/// dm-integrity format of its own).
+pub(crate) fn non_aes_ciphers(
+    layout: &Layout,
+    restored: &dyn Fn(&str) -> bool,
+) -> (Vec<CipherProbe>, Vec<String>) {
+    let mut out: Vec<CipherProbe> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    for d in super::layout::all_devices(&layout.v) {
+        let Some(c) = d
+            .get("content")
+            .filter(|c| c.get("type").and_then(Value::as_str) == Some("crypto_LUKS"))
+        else {
+            continue;
+        };
+        let name = s(d, "name").unwrap_or_default();
+        let is_opened = layout.arr(&["storage", "dm_devices"]).iter().any(|dm| {
+            let dm_name = dm.get_str("name").unwrap_or_default();
+            dm.str_at(&["dm", "target"]) == Some("crypt")
+                && layout.slaves(dm_name).first() == Some(&name)
+                && layout.random_key_crypt(dm_name).is_none()
+        });
+        if !is_opened || !restored(&name) {
+            continue;
+        }
+        let version = match s(c, "version").as_deref() {
+            Some("1") => 1u8,
+            Some("2") | None => 2,
+            Some(v) => {
+                notes.push(format!(
+                    "LUKS on {name}: version {v:?}, neither 1 nor 2: no cipher probe before the disks are written"
+                ));
+                continue;
+            }
+        };
+        let seg = c.at(&["segments", "0"]).cloned().unwrap_or(Value::Null);
+        let (cipher, bits, sector) = if version == 1 {
+            (s(c, "cipher"), num(c, "key_bits"), None)
+        } else {
+            let ks = luks_passphrase_keyslot(c);
+            (
+                s(&seg, "encryption"),
+                num(&ks, "key_bits")
+                    .or_else(|| c.at(&["keyslots", "0"]).and_then(|k| num(k, "key_bits"))),
+                num(&seg, "sector_size"),
+            )
+        };
+        let Some(cipher) = cipher.filter(|x| !x.is_empty() && !x.starts_with("aes-") && !x.starts_with("cipher_null")) else {
+            continue;
+        };
+        if let Some(i) = s(&seg, "integrity").filter(|i| !i.is_empty()) {
+            notes.push(format!(
+                "LUKS2 on {name}: {cipher} with integrity {i}: no cipher probe before the disks are written (it would need --integrity and a dm-integrity format of its own)"
+            ));
+            continue;
+        }
+        let e = CipherProbe {
+            version,
+            cipher,
+            bits,
+            sector,
+        };
+        if !out.contains(&e) {
+            out.push(e);
+        }
+    }
+    (out, notes)
+}
+
+/// The partition stage's first steps for PROBES (`non_aes_ciphers`): a
+/// throwaway container of each cipher, key and sector size made in
+/// `RUN_DIR`, opened and closed, before anything is written to a disk, so
+/// a rescue whose kernel or cryptsetup can't use it stops here, not after
+/// wipefs.  Not `cryptsetup benchmark`: it goes through `AF_ALG` only,
+/// which kernel 7.3's `af_alg_restrict` (1 by default) refuses for SM4,
+/// where luksFormat and open fall back to dm-crypt
+/// (docs/design/openkylin.md, "SM4 on the `BackOtter` rescue").  A close
+/// that fails says so, not that the cipher is unusable.  The 17 MiB that
+/// luksFormat writes (LUKS2's header and keyslots take 16) are written
+/// first, so that a full /run is dd's error, not the cipher's.  Nothing for
+/// an AES-only layout.
+pub(crate) fn cipher_probes(probes: &[CipherProbe]) -> Vec<Cmd> {
+    probes
+        .iter()
+        .map(|p| {
+            let f = format!("{RUN_DIR}/cipher-probe.img");
+            let n = "bko-holt-cipher-probe";
+            let ks = p.bits.map(|b| format!(" --key-size={b}")).unwrap_or_default();
+            let ss = p
+                .sector
+                .map(|b| format!(" --sector-size={b}"))
+                .unwrap_or_default();
+            let what = match p.bits {
+                Some(b) => format!("{} ({b}-bit key)", p.cipher),
+                None => p.cipher.clone(),
+            };
+            let q = shell_quote(&p.cipher);
+            let ty = shell_quote(&format!("luks{}", p.version));
+            let msg = shell_quote(&format!(
+                "the rescue can't use the LUKS cipher {what} the source's container has: its kernel lacks it for dm-crypt, or its cryptsetup can't make a keyslot with it; nothing was written to a disk; restore from a rescue that has it"
+            ));
+            let closing = shell_quote(&format!(
+                "the cipher probe's mapping {n} (LUKS cipher {what}, which works here) wouldn't close: close it (cryptsetup close {n}) and run the stage again; nothing was written to a disk"
+            ));
+            let script = format!(
+                "f={f}; n={n}; trap 'cryptsetup close $n 2>/dev/null; rm -f $f' EXIT; cryptsetup close $n 2>/dev/null; mkdir -p -m 700 {RUN_DIR} && rm -f $f && dd if=/dev/zero of=$f bs=1M count=17 status=none && truncate -s 32M $f || exit 1; printf bko-holt-probe | cryptsetup luksFormat --batch-mode --type={ty} --cipher={q}{ks}{ss} --pbkdf=pbkdf2 --pbkdf-force-iterations=1000 --key-file=- $f && printf bko-holt-probe | cryptsetup open --key-file=- $f $n || {{ echo {msg} >&2; exit 1; }}; cryptsetup close $n || {{ echo {closing} >&2; exit 1; }}"
+            );
+            Cmd::new(&["sh", "-c", &script]).why(format!(
+                "LUKS cipher {what}: the rescue makes, opens and closes a throwaway container with it before any disk is written"
+            ))
+        })
+        .collect()
+}
+
 impl Builder<'_> {
     fn partition(&mut self) -> Vec<Cmd> {
-        let mut out = release_cmds(&self.names.mapping.release);
+        let restored = |n: &str| {
+            self.disks_under(n)
+                .iter()
+                .any(|d| self.names.mapping.target_of(d).is_some())
+        };
+        let (probes, notes) = non_aes_ciphers(self.layout, &restored);
+        self.notes.extend(notes);
+        let mut out = cipher_probes(&probes);
+        out.extend(release_cmds(&self.names.mapping.release));
         if let Some(fam) = self.fam {
             out.extend(self.other_partition(fam));
             return out;
@@ -4358,7 +4728,22 @@ impl Builder<'_> {
     /// header had two keyslots or more that no token holds (LUKS1's active
     /// ones): the passphrase's and the key file's, as pearOS's Calamares
     /// makes them; with one, the key file had none of its own there.
+    ///
+    /// dracut's the same way (`boot.initramfs.dracut_key`, `MocaccinoOS`'s
+    /// Calamares: crypttab's key field `none`, /crypto_keyfile.bin in
+    /// `install_items` and in the LUKS1 root's second keyslot), but for
+    /// which containers and on what evidence: each container under / an
+    /// `rd.luks.uuid=` names (dracut opens them all, so no one-container
+    /// rule), and only one the key file opened when the dump tried it
+    /// (`dracut_key.opens`), never by a keyslot count; a dump that didn't
+    /// try (older, or without root) gives a note and no keyslot, and one
+    /// that tried, where the file didn't open it or the answer isn't known
+    /// (null), `Refused`.
     pub(crate) fn encrypt_hook_key(&self, name: &str, open_as: &str) -> Option<HookKey> {
+        // dracut's key file: only on the systems approved for it (`dracut_key_restored`).
+        if !self.dracut_key_restored() {
+            return None;
+        }
         let dm = self
             .layout
             .arr(&["storage", "dm_devices"])
@@ -4373,13 +4758,12 @@ impl Builder<'_> {
             .layout
             .crypttab_entry(dm_name, uuid.as_deref())
             .or_else(|| self.layout.crypttab_entry(open_as, uuid.as_deref()));
-        if tab
-            .and_then(|e| s(e, "key_file"))
-            .is_some_and(|k| !matches!(k.as_str(), "none" | "-" | ""))
-        {
+        // The dump's `dracut_key.opens` leaves out the container this
+        // finds a key for, by the same rule (`layout::crypttab_line`).
+        if tab.is_some_and(crate::load::layout::crypttab_gives_key) {
             return None;
         }
-        let (file, present, values) = self.layout.encrypt_hook_key()?;
+        let (file, present, values, dracut) = self.layout.encrypt_hook_key()?;
         let root = self
             .layout
             .arr(&["storage", "mounts"])
@@ -4396,16 +4780,45 @@ impl Builder<'_> {
         }
         named.sort();
         named.dedup_by(|a, b| a.0 == b.0);
-        if named.len() > 1 {
+        // dracut opens every rd.luks.uuid= container, and the dump says of
+        // each whether the key file opens it: no one-container rule there.
+        if named.len() > 1 && !dracut {
             let mut list: Vec<String> = named.iter().map(|(_, c)| format!("cryptdevice={c}")).collect();
             list.sort();
             return Some(HookKey::Note(format!("{open_as}: the boot entries name more than one container under / ({}), and mkinitcpio's encrypt hook opens one: no keyslot of its key file {file} (FILES=) is added", list.join(", "))));
         }
         if !present {
+            if dracut {
+                return Some(HookKey::Note(format!("{open_as}: dracut's install_items names {file}, but there was no such file when the dump was made: no keyslot of it is added")));
+            }
             return Some(HookKey::Note(format!("{open_as}: mkinitcpio's FILES= names {file} for its encrypt hook, but there was no such file when the dump was made: no keyslot of it is added, and the restored initramfs asks for the passphrase, as the source's did")));
         }
         if !restorable_key_file(&file) {
+            if dracut {
+                return Some(HookKey::Note(format!("{open_as}: dracut's install_items carries {file:?}, which isn't a file the restore brings back: no keyslot of it is added")));
+            }
             return Some(HookKey::Note(format!("{open_as}: mkinitcpio's encrypt hook opens it with {file:?} (FILES=), which isn't a file the restore brings back: no keyslot of it is added, and the restored initramfs asks for the passphrase")));
+        }
+        if dracut {
+            // Evidence, not a keyslot count: the dump tried the key file
+            // on the source's container (`dracut_key.opens`).
+            let uuid = named.iter().find(|(n, _)| n == name).map(|(_, c)| c.trim_start_matches("UUID=").to_string())?;
+            return Some(match self.layout.dracut_key_opens(&uuid) {
+                Some(Some(true)) => HookKey::Add(file),
+                Some(Some(false)) => {
+                    let note = format!("{open_as}: dracut's install_items carries {file}, but it didn't open the source's container when the dump tried it (cryptsetup open --test-passphrase), so the key file had no keyslot there: no keyslot of it is added");
+                    HookKey::Refused(file, note)
+                }
+                Some(None) => {
+                    let note = format!("{open_as}: dracut's install_items carries {file}, and the dump tried whether it opens the source's container (cryptsetup open --test-passphrase), but the answer isn't known (the dump's warnings say why): no keyslot of it is added, as the source may have had none");
+                    HookKey::Refused(file, note)
+                }
+                // Tried elsewhere, not here: the dump didn't find the
+                // container's device (it leaves out only that, and one
+                // crypttab gives a key, which returned above).
+                None if self.layout.v.at(&["boot", "initramfs", "dracut_key", "opens"]).is_some() => HookKey::Note(format!("{open_as}: dracut's install_items carries {file}, but the dump didn't try whether it opens the source's container (it didn't find the container's device): no keyslot of it is added, as the source may have had none")),
+                None => HookKey::Note(format!("{open_as}: dracut's install_items carries {file}, but the dump didn't try whether it opens the source's container (a dump made before it did, or without root or cryptsetup): no keyslot of it is added, as the source may have had none")),
+            });
         }
         match self.source_open_keyslots(name) {
             Some(n) if n >= 2 => Some(HookKey::Add(file)),
@@ -4415,6 +4828,13 @@ impl Builder<'_> {
                 if n == Some(1) { "" } else { "s" },
             ))),
         }
+    }
+
+    /// Whether a hook key file (`encrypt_hook_key`) is dracut's
+    /// `install_items`' (`MocaccinoOS`), not mkinitcpio's FILES=: the plan's
+    /// words for it.
+    pub(crate) fn hook_by_dracut(&self) -> bool {
+        self.layout.str_at(&["boot", "initramfs", "generator"]) == Some("dracut")
     }
 
     /// The LUKS UUID of the container dm device NAME: its header's, else
@@ -4434,6 +4854,56 @@ impl Builder<'_> {
                     .and_then(Value::as_str)
                     .map(str::to_string)
             })
+    }
+
+    /// Whether `encrypt_hook_key` may give dracut's `install_items` key
+    /// file (`boot.initramfs.dracut_key`) its keyslot back: on openmamba
+    /// (docs/design/openmamba.md, "What bko-holt has") and `MocaccinoOS`
+    /// (os/mocaccino's, docs/design/mocaccino.md), the systems whose
+    /// restore output the user approved it for, whose Calamares puts
+    /// `/crypto_keyfile.bin` into the LUKS1 root's second keyslot and
+    /// calamares-luks.conf's `install_items`.  Any other dracut system gets
+    /// no keyslot of it and no note, as before the field: its plan is
+    /// unchanged.  mkinitcpio's key file (pearOS) isn't gated here.
+    fn dracut_key_restored(&self) -> bool {
+        self.layout.str_at(&["boot", "initramfs", "generator"]) != Some("dracut")
+            || self.layout.str_at(&["os", "id"]).is_some_and(|id| crate::keyboard::DRACUT_KEY_SYSTEMS.contains(&id))
+    }
+
+    /// The plan's note for the root's container on a system
+    /// `dracut_key_restored` approves (openmamba, `MocaccinoOS`) whose
+    /// dracut dump has no `boot.initramfs.dracut_key` (made by a build
+    /// before the field, or whose dump found no key file in
+    /// `install_items`): `encrypt_hook_key` then has nothing to go by, and
+    /// load makes the new passphrase's keyslot alone.  For the container
+    /// NAME (opened as `open_as`, its LUKS UUID `uuid`) when crypttab gives it
+    /// no key file (the caller's test), it's under / (`reaches`: the
+    /// installer's luksbootkeyfile keys the root's container only), and
+    /// the source's header had two keyslots or more no token holds
+    /// (`source_open_keyslots`): the other may have been the installer's
+    /// `/crypto_keyfile.bin`.  None elsewhere, and wherever the dump has the
+    /// field (`encrypt_hook_key` adds the keyslot or says why not).
+    fn dracut_key_unrecorded_note(&self, name: &str, open_as: &str, uuid: Option<&str>) -> Option<String> {
+        if !self.hook_by_dracut()
+            || !self.dracut_key_restored()
+            || self.layout.v.at(&["boot", "initramfs", "dracut_key"]).is_some()
+        {
+            return None;
+        }
+        let root = self
+            .layout
+            .arr(&["storage", "mounts"])
+            .iter()
+            .find(|m| m.get("target").and_then(Value::as_str) == Some("/"))
+            .and_then(|m| s(m, "device"))?;
+        if !self.reaches(root, name) {
+            return None;
+        }
+        let n = self.source_open_keyslots(name).filter(|n| *n >= 2)?;
+        let dev = uuid.map_or_else(|| "DEVICE".to_string(), |u| format!("/dev/disk/by-uuid/{u}"));
+        Some(format!(
+            "{open_as}: the source's LUKS header had {n} keyslots, and the dump recorded no key file for them (no boot.initramfs.dracut_key: a dump from an older bko-holt, or none found in dracut's install_items), so load makes only the new passphrase's: a key file the source opened it with, such as the installer's /crypto_keyfile.bin, opens nothing until its keyslot is added again (on the restored system: cryptsetup luksAddKey {dev} /crypto_keyfile.bin)"
+        ))
     }
 
     /// The keyslots of the source's LUKS header under the container NAME
@@ -5679,6 +6149,14 @@ impl Builder<'_> {
             None
         };
         let hook_key = untabbed.as_ref().map(|u| u.path.clone());
+        // A dracut dump with no record of its key file, on the systems
+        // that would get its keyslot back (`dracut_key_unrecorded_note`).
+        if tab_key.is_none() && !keyctl && hook_key.is_none() {
+            let uuid = s(&c, "uuid");
+            if let Some(n) = self.dracut_key_unrecorded_note(&name, &open_as, uuid.as_deref()) {
+                self.notes.push(n);
+            }
+        }
         let unlock = match &tab_key {
             None => "passphrase",
             Some(_) if keyctl => "passphrase",
@@ -5792,7 +6270,9 @@ impl Builder<'_> {
                     "700",
                     &format!("{RUN_DIR}/keys"),
                 ]));
-                let why = if u.hook {
+                let why = if u.hook && self.hook_by_dracut() {
+                    format!("{open_as}: the source had a keyslot of the key file {k}, which dracut's install_items carries into the initramfs; until that's restored, a temporary key, and a new passphrase beside it")
+                } else if u.hook {
                     format!("{open_as}: mkinitcpio's encrypt hook unlocks it with the key file {k} (FILES=) on the restored system; until that's restored, a temporary key, and a new passphrase beside it")
                 } else {
                     format!("{open_as}: the key file {k} ({}) gets its key slot back once it's restored; until then a temporary key, and a new passphrase beside it", u.origin())
@@ -5893,6 +6373,10 @@ impl Builder<'_> {
                 );
                 add.push(dev.clone());
                 let why = match &untabbed {
+                    Some(u) if u.hook && self.hook_by_dracut() => format!(
+                        "{open_as}: crypttab gives it no key file, and dracut's install_items carries {}, whose keyslot the source had: asks for the new passphrase, a keyslot beside the key file's, as the source had",
+                        u.path
+                    ),
                     Some(u) if u.hook => format!(
                         "{open_as}: crypttab gives it no key file, and mkinitcpio's encrypt hook opens it with {} (FILES=): asks for the new passphrase, a keyslot beside the key file's, as the source had",
                         u.path
@@ -6049,6 +6533,89 @@ impl Builder<'_> {
             .chain(ran)
             .find(|v| super::reformat::package_version(v).is_none_or(|n| n >= (2, 13)))
             .map(str::to_string)
+    }
+
+    /// `OpenMandriva` Lx ROME (docs/design/openmandriva.md): no shim, GRUB 2
+    /// as grub2-install wrote it, dracut over libarchive's bsdcpio.
+    pub(crate) fn is_openmandriva(&self) -> bool {
+        self.layout.str_at(&["os", "id"]) == Some("openmandriva")
+    }
+
+    /// The UUIDs of the LUKS containers GRUB reads /boot through (as
+    /// `grub_reads_boot_through`: `GRUB_ENABLE_CRYPTODISK=y`, the file
+    /// system of /boot, else of /, at any depth), in the order found.
+    fn boot_luks_uuids(&self) -> Vec<String> {
+        let mut uuids = Vec::new();
+        if self.layout.str_at(&["boot", "loader", "name"]) != Some("grub")
+            || self
+                .layout
+                .str_at(&["boot", "grub", "default_grub", "GRUB_ENABLE_CRYPTODISK"])
+                != Some("y")
+        {
+            return uuids;
+        }
+        let mounts = self.layout.arr(&["storage", "mounts"]);
+        let mount = |t: &str| {
+            mounts
+                .iter()
+                .find(|m| m.get("target").and_then(Value::as_str) == Some(t))
+        };
+        let Some(dev) = mount("/boot").or_else(|| mount("/")).and_then(|m| s(m, "device")) else {
+            return uuids;
+        };
+        let mut todo = vec![dev];
+        let mut seen = BTreeSet::new();
+        while let Some(d) = todo.pop() {
+            if !seen.insert(d.clone()) {
+                continue;
+            }
+            if let Some(c) = self.layout.content(&d) {
+                if s(c, "type").as_deref() == Some("crypto_LUKS") {
+                    if let Some(u) = s(c, "uuid").filter(|u| !uuids.contains(u)) {
+                        uuids.push(u);
+                    }
+                }
+            }
+            todo.extend(self.layout.slaves(&d));
+        }
+        uuids
+    }
+
+    /// `OpenMandriva` (docs/design/openmandriva.md, "Boot"): with /boot inside
+    /// a LUKS container GRUB reads (`boot_luks_uuids`), the grubx64.efi
+    /// grub2-install has just written, LOADER (the rescue system's path;
+    /// SHOWN, its path on the ESP),
+    /// must open it: grub2-install embeds `cryptomount -u` with the
+    /// container's UUID (without its dashes, as grub-probe gives it; with
+    /// them, as older GRUBs did), which load made again with the source's.
+    /// The boot stage stops here when it doesn't, rather than leave a
+    /// machine that stops in grub rescue.  None without such a container.
+    fn cryptomount_check(&self, loader: &str, shown: &str) -> Option<Cmd> {
+        let uuids = self.boot_luks_uuids();
+        if uuids.is_empty() {
+            return None;
+        }
+        let q = shell_quote(loader);
+        let script: Vec<String> = uuids
+            .iter()
+            .filter(|u| u.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+            .map(|u| {
+                let msg = format!("{loader}: no `cryptomount -u {u}` in it: GRUB couldn't open /boot's LUKS container");
+                format!(
+                    "grep -aqiE 'cryptomount -u ({}|{u})' {q} || {{ printf '%s\\n' {} >&2; exit 1; }}",
+                    u.replace('-', ""),
+                    shell_quote(&msg)
+                )
+            })
+            .collect();
+        if script.is_empty() {
+            return None;
+        }
+        Some(Cmd::new(&["sh", "-c", &script.join("; ")]).why(format!(
+            "OpenMandriva: /boot is inside LUKS {}: the new {} must open it (its embedded cryptomount -u)",
+            uuids.join(", "),
+            shown
+        )))
     }
 
     /// Whether the source device DEV sits on the device-mapper device NAME,
@@ -10702,6 +11269,36 @@ impl Builder<'_> {
         });
     }
 
+    /// The type the mount stage mounts fstab entry E (at FILE, on SRC) with:
+    /// fstab's TY, except fstab's `none` on a device that isn't a bind or
+    /// a move (openKylin's `UUID=... /data none rw,relatime`), where the
+    /// kernel has no file system "none" to mount: the file system the dump
+    /// found on SRC, said in a note.  The restored fstab is the source's,
+    /// unchanged.
+    fn fstab_none_type(&mut self, e: &Value, file: &str, src: &str, ty: String) -> String {
+        if ty != "none"
+            || s(e, "options")
+                .unwrap_or_default()
+                .split(',')
+                .any(|o| matches!(o, "bind" | "rbind" | "move"))
+        {
+            return ty;
+        }
+        let Some(found) = self
+            .layout
+            .content(src)
+            .filter(|c| s(c, "usage").as_deref() == Some("filesystem"))
+            .and_then(|c| s(c, "type"))
+            .filter(|t| t != "swap" && !t.is_empty())
+        else {
+            return ty;
+        };
+        self.notes.push(format!(
+            "fstab's {file} has type none on {src}, which isn't a bind: mounted for the restore as {found}, the file system the dump found there; fstab comes back as it was"
+        ));
+        found
+    }
+
     /// The device (kernel name) the dump's mounts show at FILE, for fstab
     /// entry E of type TY whose spec didn't resolve: the file system itself
     /// (no bind or alias: its root, or the btrfs subvolume E's `subvol=`
@@ -11191,6 +11788,7 @@ impl Builder<'_> {
                     s(e, "spec").unwrap_or_default()
                 ));
             }
+            let ty = self.fstab_none_type(e, &file, &src, ty);
             // The options as libmount gives them to the kernel on the
             // source: fstab(5)'s octal escapes decoded (`subvol=@VirtualBox\040VMs`
             // is the subvolume `@VirtualBox VMs`); `mount -o` on a command
@@ -11562,6 +12160,12 @@ impl Builder<'_> {
                 .push("nothing in fstab or the ZFS datasets mounts /".into());
         }
         self.last.mounts.clone_from(&ms);
+        // openKylin's mount points the physical root lacks (load/ostree.rs).
+        let absent = if self.fam.is_none() {
+            super::ostree::absent_mount_points(self.layout)
+        } else {
+            Vec::new()
+        };
         let mut out = Vec::new();
         for (p, mut c) in ms {
             let dir = if p == "/" {
@@ -11571,6 +12175,10 @@ impl Builder<'_> {
             };
             self.fat_time(&p, &mut c);
             self.mount_points.push(dir.clone());
+            if c.argv[0] == "mount" && absent.contains(&p) {
+                out.extend(self.ostree_absent_mount_cmds(&p, &dir, c));
+                continue;
+            }
             if c.argv[0] == "mount" || out_mkdir.contains(&dir) {
                 out.push(Cmd::new(&["mkdir", "-p", &dir]));
             }
@@ -11997,7 +12605,10 @@ impl Builder<'_> {
             out.extend(self.root_meta_cmds());
             return with_repo_env(out, &repo_env, repo);
         }
-        let mut out = pre;
+        // openKylin: the mount points the boot stage takes away, mounted
+        // (load/ostree.rs).
+        let mut out = self.ostree_absent_guards();
+        out.extend(pre);
         out.extend(self.shared_ro_off());
         out.push(Cmd {
             argv: a,
@@ -12764,6 +13375,9 @@ impl Builder<'_> {
         if let Some(d) = super::deepin::of(&self.layout.v) {
             return self.deepin_boot(&d.clone());
         }
+        if let Some(n) = super::nitrux::of(&self.layout.v) {
+            return self.nitrux_boot(&n.clone());
+        }
         if let Some(o) = super::ostree::of(&self.layout.v) {
             return self.ostree_boot(&o.clone());
         }
@@ -12897,6 +13511,7 @@ impl Builder<'_> {
         let slackware = self.layout.str_at(&["os", "id"]) == Some("slackware");
         let mageia = self.layout.str_at(&["os", "id"]) == Some("mageia");
         let pclinuxos = self.is_pclinuxos();
+        let openmandriva = self.is_openmandriva();
         let solus = self.solus_cbm();
         let truenas = self.truenas().is_some();
         if let Some(why) = self.foreign_package_list() {
@@ -12904,6 +13519,10 @@ impl Builder<'_> {
         } else if truenas {
             // Each boot environment's initrd came back with it (the truenas
             // arm's note says so).
+        } else if self.is_mocaccino() {
+            // MocaccinoOS (load/mocaccino.rs): mocaccino-dracut's images.
+            let cmds = self.mocaccino_initramfs(&t);
+            out.extend(cmds);
         } else if gentoo {
             self.gentoo_out_of_scope();
             let cmds = self.gentoo_initramfs(&t);
@@ -13144,8 +13763,13 @@ impl Builder<'_> {
             // pclinuxos.md): it has no shim, and via_shim says how the
             // source booted, not that shim is installed (a Fedora whose
             // entry boots grubx64.efi itself is false, and stays here).
+            // Nor OpenMandriva's (docs/design/openmandriva.md), the same way:
+            // no shim, its grubx64.efi grub2-install's own image.
             ("grub", true)
-                if self.grub_dir() == "/boot/grub2" && (via_shim || !mageia) && !pclinuxos =>
+                if self.grub_dir() == "/boot/grub2"
+                    && (via_shim || !mageia)
+                    && !pclinuxos
+                    && !openmandriva =>
             {
                 // GRUB 2 through shim (Fedora, Rocky, openSUSE Tumbleweed
                 // and Leap): grub2-install refuses EFI on Fedora (it can't
@@ -13235,6 +13859,28 @@ impl Builder<'_> {
                         self.notes.push(format!("PCLinuxOS: the source booted through shim, which PCLinuxOS doesn't have: grub2-install's EFI/{id}/{} is unsigned, so with Secure Boot on it must be signed again by hand", n.grub));
                     }
                 }
+                // OpenMandriva Lx ROME's the same way (docs/design/
+                // openmandriva.md, "Boot"): Calamares's bootloader module ran
+                // grub2-install with --bootloader-id=OpenMandriva_Lx_[GRUB]
+                // (the brackets are the ID's; the argv takes them as they
+                // are, the printed plan quotes them), and with /boot inside
+                // the LUKS1 root its image holds `cryptomount -u` for that
+                // container (checked after, `cryptomount_check`).  The entry
+                // is made below by efibootmgr; the fallback copy
+                // (installEFIFallback) is renewed only where the source had
+                // it a copy of GRUB, as for any other.
+                let cryptomount = if openmandriva {
+                    self.notes.push(format!("OpenMandriva: GRUB 2 without shim, so grub2-install writes EFI/{id}/{} again (the restored one is the source's image, its prefix and any cryptomount as they were); the boot entry is made by efibootmgr", n.grub));
+                    if via_shim {
+                        self.notes.push(format!("OpenMandriva: the source booted through shim, which OpenMandriva doesn't have: grub2-install's EFI/{id}/{} is unsigned, so with Secure Boot on it must be signed again by hand", n.grub));
+                    }
+                    self.cryptomount_check(
+                        &format!("{t}{esp}/EFI/{id}/{}", n.grub),
+                        &format!("EFI/{id}/{}", n.grub),
+                    )
+                } else {
+                    None
+                };
                 // via_shim says how the source was started: of an entry
                 // passed over, not whether EFI/ID has a shim to copy.
                 let via_shim = if passed_over {
@@ -13406,6 +14052,7 @@ impl Builder<'_> {
                         ..Cmd::default()
                     });
                 }
+                out.extend(cryptomount);
                 if renew {
                     out.push(
                         Cmd::new(&[
@@ -13742,7 +14389,11 @@ impl Builder<'_> {
             // warning the terminal sees; the step goes on (the temporary
             // key is still removed, the new passphrase's slot stays):
             // crypttab doesn't name the file, and nothing at boot needs it.
-            let recorded = untabbed.as_ref().is_some_and(|u| u.recorded);
+            // So too dracut's install_items file, whose keyslot only the
+            // dump's test gives (`dracut_key.opens`); mkinitcpio's FILES=
+            // file the dump didn't record is the hook's, as before.
+            let dracut_hook = self.hook_by_dracut();
+            let recorded = untabbed.as_ref().is_some_and(|u| u.recorded || (u.hook && dracut_hook));
             let skipped = format!("{open_as}: the restored {k} is not a regular file in the restored tree reached through no link (above): no key slot of it is added");
             let e = tab.unwrap_or(Value::Null);
             // A kept header (luks_keep_header) has the source's keyslots,
@@ -13820,7 +14471,7 @@ impl Builder<'_> {
                 .map(|(n, v)| format!(" --{n}={}", shell_quote(v)))
                 .collect();
             let of_hook = match &untabbed {
-                Some(u) => format!(" ({})", u.origin()),
+                Some(u) => format!(" ({})", self.untabbed_origin(u)),
                 None => String::new(),
             };
             if let Some(given) = self.opts.key_file(&open_as) {
@@ -14825,6 +15476,17 @@ impl Builder<'_> {
                 {
                     Cmd::new(&["chroot", t, "sh", "-c", KAOS_DRACUT])
                 }
+                // openmamba: host-only, each kernel's image named, as its
+                // installer and kernel package run dracut
+                // (OPENMAMBA_DRACUT_EACH_KERNEL).
+                Some("dracut") if self.layout.str_at(&["os", "id"]) == Some("openmamba") => {
+                    if self.has_crypttab() {
+                        Cmd::new(&["chroot", t, "sh", "-c", OPENMAMBA_DRACUT_EACH_KERNEL_TAB])
+                            .warns()
+                    } else {
+                        Cmd::new(&["chroot", t, "sh", "-c", OPENMAMBA_DRACUT_EACH_KERNEL])
+                    }
+                }
                 Some("mkinitcpio") => Cmd::new(&["chroot", t, "mkinitcpio", "-P"]),
                 // EndeavourOS with GRUB (eos-dracut) and Garuda
                 // (garuda-dracut-support) both name each initramfs after its
@@ -14841,6 +15503,10 @@ impl Builder<'_> {
                         true => Cmd::new(&["chroot", t, "sh", "-c", DRACUT_REBUILD_RESUME]),
                         false => Cmd::new(&["chroot", t, "dracut-rebuild"]),
                     }
+                }
+                // OpenMandriva: lsinitrd can't read its images (bsdcpio).
+                Some("dracut") if self.is_openmandriva() => {
+                    Cmd::new(&["chroot", t, "sh", "-c", DRACUT_EACH_KERNEL_BSDTAR])
                 }
                 Some("dracut") if self.has_crypttab() => {
                     Cmd::new(&["chroot", t, "sh", "-c", DRACUT_EACH_KERNEL_TAB]).warns()

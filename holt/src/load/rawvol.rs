@@ -766,7 +766,7 @@ impl Builder<'_> {
     }
 
     /// `crate::qubes::is_volatile` by the dump.
-    fn volatile(&self, vg: &str, lv: &str) -> bool {
+    pub(super) fn volatile(&self, vg: &str, lv: &str) -> bool {
         let q = self.layout.v.at(&["storage", "qubes"]);
         crate::qubes::is_volatile(q, self.is_qubes(), vg, lv)
     }
@@ -1203,8 +1203,9 @@ impl Builder<'_> {
         self.notes.push(format!(
             "{vg}/{lv}: its {ty} is made anew and stays empty: it was mounted nowhere when the dump was made (a running container's is mounted in the container alone), so no backup of files has what was on it; back that up another way"
         ));
-        // (Beside an own tree it is refused where a target holds it.)
-        self.unbacked.extend(Unbacked::beside(self.layout, src));
+        // (Refused where a target holds it.)
+        let lost = Unbacked::beside(self.layout, src).or_else(|| self.lost_lv(src, c));
+        self.unbacked.extend(lost);
     }
 
     /// Whether the backup has files of the filesystem C on SRC: it was

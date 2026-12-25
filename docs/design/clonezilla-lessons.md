@@ -144,7 +144,9 @@ CL8 first.
     earlier restore's is made anew), and for a container the dump found
     closed (a LUKS container, an md member of no running array), which load
     makes nothing on; for these too where the container's place can't be
-    read.  Since 2026-12-24
+    read.  Since 2026-12-25 (the user) also for one on an LV, or in LUKS whose
+    header the dump kept, though an earlier restore's looks the same there.
+    Since 2026-12-24
     so is one that another mount hid, and on KDE Linux, Tiny Hat and Ubuntu
     Core a partition of the user's own on the system's disk, of any type,
     mounted or not, in LUKS, on LVM or on md too (dump warns of an

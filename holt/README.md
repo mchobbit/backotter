@@ -592,7 +592,10 @@ hand, then `--only boot`.
   group, one `/etc/pve/storage.cfg` gives as shared) or that aren't plain
   thin, linear or striped ones stay as they are, with a warning; `load`
   refuses a layout with an LV nothing read unless `--accept-empty VG/LV`
-  lets it come back empty.
+  lets it come back empty.  A filesystem on an LV that was active but mounted
+  nowhere (a running container's), only in part, or hidden, is refused too, on
+  the source's own disk, until `--accept-empty VG/LV` names each; what an
+  earlier restore made there looks the same, so a second one asks again.
   A guest's volume group straight on an active LV, with no LV of its own
   active, makes that LV raw too.  On a system whose backup is its own
   partitions (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core), such an image

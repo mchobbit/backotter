@@ -500,8 +500,8 @@ fn a_filesystem_on_layers_beside_steamos_is_warned_of() {
     }
 }
 
-/// Elsewhere all is as it was: the dump's one warning of such volumes, load's
-/// note, and no refusal.
+/// Elsewhere the dump's one warning of such volumes and load's note are as they
+/// were; load refuses it in place too (on_lvm.rs).
 #[test]
 fn an_unmounted_lv_of_an_ordinary_system_is_said_as_before() {
     let t = machine("not-in-backup-layers", "", "");
@@ -516,7 +516,7 @@ fn an_unmounted_lv_of_an_ordinary_system_is_said_as_before() {
     let disks = [("sda", "vdc"), ("sdk", "vdd")];
     let (on, args) = (itself(&t, &disks), in_place(&disks));
     let p = only_copies(&v, &on, &args, &[]);
-    assert_eq!(p.len(), 0, "{p:?}");
+    assert_eq!(p.len(), 1, "{p:?}");
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let note = "nas/data: its ext4 is made anew and stays empty: it was mounted nowhere when the dump was made (a running container's is mounted in the container alone), so no backup of files has what was on it; back that up another way";
     assert!(load(&v, &on, &args).1.contains(note));

@@ -1027,7 +1027,15 @@ fn a27_an_unmounted_filesystem_on_md_or_luks_is_not_erased_in_place() {
         "luks_headers",
         vec![crate::json::Obj::new().set("device", "sdk1").set("file", "sdk1.luks").build()],
     );
-    assert!(only_copy_of(&kept, &t, &[], "dm-9").is_empty());
+    let p = only_copy_of(&kept, &t, &[], "dm-9");
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(p[0].field("undated"), Some(&Value::Bool(true)));
+    assert!(
+        p[0].text.contains("dm-9: its ext4 \"data\" is on /dev/vdc1 right now, in LUKS (or one that a restore has made there since: it doesn't show which)"),
+        "{}",
+        p[0].text
+    );
+    assert!(only_copy_of(&kept, &t, &["--accept-empty", "dm-9"], "dm-9").is_empty());
     // A dump that doesn't say which luksFormat made it.
     let bare = luks_salted(LUKS_U, 0);
     let (src0, v0) = container_source("only-copy-in-luks-bare", &bare, "");
@@ -1035,7 +1043,7 @@ fn a27_an_unmounted_filesystem_on_md_or_luks_is_not_erased_in_place() {
     let t = rescue_of(&src0, "rescue-in-luks-bare", &mbr_disk(&bare));
     assert!(only_copy_of(&vb, &t, &[], "dm-9").is_empty());
 
-    // An LV over sdk1: vgcfgrestore puts it back; the note alone.
+    // An LV over sdk1, whose PV isn't there (it is: not_in_backup/on_lvm.rs).
     let pv = crate::json::parse(
         r#"{"type": "LVM2_member", "usage": "raid", "uuid": "bkoLVM-0000-0000-0000-0000-0000-0000aa", "label": null, "version": "LVM2 001"}"#,
     )

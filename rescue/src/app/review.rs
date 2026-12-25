@@ -1018,6 +1018,8 @@ impl App {
                 s::LUKS_UNREAD_TODO.to_string()
             } else if fs.is_some() && x.unread.is_some() {
                 s::UNREAD_TODO.to_string()
+            } else if fs.is_some() && !x.lvs.is_empty() {
+                s::ONLY_COPY_LVS_TODO.to_string()
             } else if fs.is_some() && x.seed_of.is_some() {
                 s::only_copy_seed_todo(x.why.is_some(), x.seed_of_several())
             } else if fs.is_some() && x.code == "only_copy" {
@@ -1057,6 +1059,17 @@ impl App {
                 Ok(_) => Go::Stay,
                 Err(g) => g,
             },
+            // Several LVs: each its own question, until a No.
+            (Go::Swap(Step::Review), None, None, Some(_)) if !x.lvs.is_empty() => {
+                for lv in &x.lvs {
+                    let Some(dev) = lv.dev.clone().filter(|d| !d.is_empty()) else { continue };
+                    let g = self.only_copy_question(ui, lv, &dev);
+                    if !self.accept_empty.contains(&dev) {
+                        return g;
+                    }
+                }
+                Go::Stay
+            }
             (Go::Swap(Step::Review), None, None, Some(dev)) => {
                 let (title, text, yes) = self.accept_empty_words(x, &dev);
                 if x.code == "zfs_stale_pool" && !self.accept_empty_pools.contains(&dev) {
@@ -1074,12 +1087,8 @@ impl App {
                     }
                     return g;
                 }
-                if x.code == "only_copy" && !lack.empties() {
-                    let g = self.accept_empty(ui, dev.clone(), title, &text, yes);
-                    if self.accept_empty.contains(&dev) {
-                        self.accept_empty_part.push(dev);
-                    }
-                    return g;
+                if x.code == "only_copy" {
+                    return self.only_copy_question(ui, x, &dev);
                 }
                 if x.code == plan::BOOT_AREA_MISSING {
                     let g = self.accept_empty(ui, dev.clone(), title, &text, yes);
@@ -1092,6 +1101,16 @@ impl App {
             }
             (g, _, _, _) => g,
         }
+    }
+
+    /// Whether `only_copy`'s DEV may be erased.
+    fn only_copy_question(&mut self, ui: &mut dyn Ui, x: &plan::Problem, dev: &str) -> Go {
+        let (title, text, yes) = self.accept_empty_words(x, dev);
+        let g = self.accept_empty(ui, dev.to_string(), title, &text, yes);
+        if !plan::Lack::of(x).empties() && self.accept_empty.iter().any(|d| d == dev) {
+            self.accept_empty_part.push(dev.to_string());
+        }
+        g
     }
 
     /// The question for `only_copy`'s, `fs_unrecognised`'s,

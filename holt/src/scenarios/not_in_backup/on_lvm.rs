@@ -1,0 +1,236 @@
+// ---- a filesystem on an LV that no backup has all of ----
+//
+// The user, 2026-12-25: refused in a restore in place as on a partition, mounted
+// nowhere, in part or hidden, until --accept-empty VG/LV; those of several LVs
+// in one problem.  Before, a note alone, as vgcfgrestore gives an earlier
+// restore's volume group the same UUIDs.
+
+use super::*;
+use crate::load::{EXIT_OK, EXIT_PLAN_PROBLEMS};
+
+const DISKS: [(&str, &str); 3] = [("sda", "vdc"), ("sdk", "vdd"), ("sdl", "vde")];
+const NOWHERE: &str = "it was mounted nowhere when the dump was made (a running container's is mounted in the container alone), so no backup of files has what is on it";
+const SINCE: &str = "(or one that a restore has made there since: it doesn't show which)";
+
+fn strs(a: &[String]) -> Vec<&str> {
+    a.iter().map(String::as_str).collect()
+}
+
+/// An ext4 of 5 extents of 4 MiB.
+fn small(id: u8, label: &str) -> Vec<u8> {
+    let mut e = ext4(id, label);
+    e[1024 + 4..][..4].copy_from_slice(&5120u32.to_le_bytes());
+    e
+}
+
+fn swap() -> Vec<u8> {
+    let mut b = vec![0u8; 8192];
+    b[1024..1028].copy_from_slice(&1u32.to_le_bytes());
+    b[1028..1032].copy_from_slice(&1023u32.to_le_bytes());
+    b[1036..1052].copy_from_slice(&[0x77; 16]);
+    b[4086..4096].copy_from_slice(b"SWAPSPACE2");
+    b
+}
+
+/// The mount ID, of the directory DIR of the filesystem on NR (DEV), at AT.
+fn mount(id: u32, (nr, dev): (&str, &str), dir: &str, at: &str) -> String {
+    format!("{id} 1 {nr} {dir} {at} rw,relatime - ext4 {dev} rw")
+}
+const SHARE: (&str, &str) = ("251:21", "/dev/mapper/nas-share");
+
+#[test]
+fn in_place_one_on_an_lv_is_refused_until_accepted() {
+    let over = mount(92, ("8:177", "/dev/sdl1"), "/", "/srv").replacen(" 1 ", " 91 ", 1);
+    let restore = "and the restore would erase it and make it anew";
+    let give = "before restoring onto /dev/vdd, or give --accept-empty nas/share to restore";
+    for (mounts, why, text) in [
+        (
+            vec![],
+            "unmounted",
+            format!(
+                "{NOWHERE}: this may be its only copy, {restore}, EMPTY; mount it to see what it holds, and back up again (or copy that off) {give} with it made anew empty"
+            ),
+        ),
+        (
+            vec![mount(91, SHARE, "/sub", "/mnt/y")],
+            "part",
+            format!(
+                "it was mounted at /mnt/y (only its directory /sub) when the dump was made, and the files beside that nowhere, so no backup of files has those: this may be their only copy, and the restore would erase them; mount it whole, then dump and back up again (or copy off what it holds) {give} without them"
+            ),
+        ),
+        (
+            vec![mount(91, SHARE, "/", "/srv"), over],
+            "hidden",
+            format!(
+                "it was hidden when the dump was made, mounted at /srv, with /dev/sdl1 (ext4 \"new\") mounted over it, so no backup of files has what is on it: this may be its only copy, {restore} without those files; "
+            ),
+        ),
+    ] {
+        let t = machine("not-in-backup-on-lvm", "", "");
+        share_disk(&t, false);
+        data_disk(&t, "sdl", (8, 176), &mbr_disk(&ext4(0x55, "new")));
+        for m in &mounts {
+            mounted(&t, m);
+        }
+        if why != "hidden" {
+            mounted(&t, &mount(93, ("8:177", "/dev/sdl1"), "/", "/mnt/new"));
+        }
+        let v = run(&t, true, FakeRunner::default());
+        let said = warning_texts(&v);
+        let said: Vec<&String> = said.iter().filter(|w| w.contains("nas/share")).collect();
+        assert_eq!(said.len(), 1, "{why}: {said:?}");
+        assert!(!said[0].contains("dm-21"), "{said:?}");
+
+        let (on, args) = (itself(&t, &DISKS), in_place(&DISKS));
+        let p = only_copies(&v, &on, &args, &[]);
+        assert_eq!(p.len(), 1, "{why}: {p:?}");
+        let start = format!(
+            "nas/share: its ext4 \"share\" is on /dev/vdd1 right now, on LVM {SINCE}, but "
+        );
+        assert!(
+            p[0].text.starts_with(&format!("{start}{text}")),
+            "{why}: {}",
+            p[0].text
+        );
+        let field = |k: &str| p[0].str_field(k).unwrap_or("none");
+        assert_eq!(
+            ["dev", "target", "why"].map(field),
+            ["nas/share", "vdd", why]
+        );
+        assert_eq!(p[0].field("undated"), Some(&Value::Bool(true)));
+        assert!(p[0].field("lvs").is_none());
+        let (code, text) = load(&v, &on, &strs(&args));
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{text}");
+        for name in ["nas/share", "dm-21", "nas-share"] {
+            let (code, text) = load(
+                &v,
+                &on,
+                &[&strs(&args)[..], &["--accept-empty", name]].concat(),
+            );
+            assert_eq!(code, EXIT_OK, "{name}: {text}");
+            // (mke2fs's heading has the kernel's name, as every other one's.)
+            let said = |l: &str| l.contains("dm-21") && l != "# dm-21: ext4 \"share\"";
+            assert!(!text.lines().any(said), "{text}");
+        }
+
+        // Onto blank disks: nothing is asked, and naming it is no mistake.
+        let blank = rescue(&["vdc", "vdd", "vde"]);
+        let maps = ["--map", "sda=vdc", "--map", "sdk=vdd", "--map", "sdl=vde"];
+        for more in [&[][..], &["--accept-empty", "nas/share"]] {
+            let (code, text) = load(&v, &blank, &[&maps[..], more].concat());
+            assert_eq!(code, EXIT_OK, "{why}: {text}");
+            assert!(!text.contains("only copy"), "{why}: {text}");
+        }
+    }
+}
+
+/// Mounted whole anywhere, nothing is asked, a bind beside that or not.
+#[test]
+fn one_on_an_lv_that_is_mounted_whole_is_no_matter() {
+    for bind in [false, true] {
+        let t = machine("not-in-backup-on-lvm-whole", "", "");
+        share_disk(&t, true);
+        if bind {
+            mounted(&t, &mount(92, SHARE, "/sub", "/mnt/y"));
+        }
+        let v = run(&t, true, FakeRunner::default());
+        let (on, args) = (itself(&t, &DISKS[..2]), in_place(&DISKS[..2]));
+        assert_eq!(only_copies(&v, &on, &args, &[]).len(), 0);
+        assert!(!warning_texts(&v).iter().any(|w| w.contains("nas/share")));
+        let named = problems(&v, &on, &args, &["--accept-empty", "nas/share"]);
+        assert_eq!(named.len(), 1, "not one to accept: {named:?}");
+    }
+}
+
+/// As on Proxmox: two running containers' volumes, one of the host's own that
+/// is mounted, swap, and a virtual machine's disk, which the backup has an image
+/// of.  One problem names the two; each takes its own --accept-empty.
+#[test]
+fn in_place_the_lvs_of_two_containers_are_one_problem() {
+    let t = machine("not-in-backup-on-lvm-two", "", "");
+    lvm_disk(
+        &t,
+        &[
+            ("c100", 5, small(0x44, "")),
+            ("c101", 5, small(0x55, "web")),
+            ("own", 5, small(0x66, "own")),
+            ("swap", 1, swap()),
+        ],
+    );
+    mounted(
+        &t,
+        &mount(91, ("251:23", "/dev/mapper/nas-own"), "/", "/srv"),
+    );
+    let v = run(&t, true, FakeRunner::default());
+    let (on, args) = (itself(&t, &DISKS[..2]), in_place(&DISKS[..2]));
+    let p = only_copies(&v, &on, &args, &[]);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(
+        p[0].text,
+        format!(
+            "2 LVs with files that no backup has are on /dev/vdd1 right now (or ones that a restore has made there since: it doesn't show which): nas/c100 (ext4), nas/c101 (ext4 \"web\"), each: {NOWHERE}; this may be the only copy of those files, and the restore would erase them; mount those that are this system's own, then dump and back up again (or copy off what they hold) before restoring onto /dev/vdd, or give --accept-empty nas/c100 --accept-empty nas/c101 to restore without those files"
+        )
+    );
+    assert_eq!(p[0].str_field("dev"), Some("nas/c100"));
+    let lvs = p[0].field("lvs").and_then(Value::as_array).unwrap();
+    let devs: Vec<_> = lvs.iter().filter_map(|l| l.get_str("dev")).collect();
+    assert_eq!(devs, ["nas/c100", "nas/c101"]);
+    assert!(lvs.iter().all(|l| l.get_str("code") == Some("only_copy")
+        && l.get_str("why") == Some("unmounted")
+        && l.get_bool("undated") == Some(true)));
+
+    let one = ["--accept-empty", "nas/c100"];
+    let p = only_copies(&v, &on, &args, &one);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert!(
+        p[0].text.starts_with("nas/c101: its ext4 \"web\" is on "),
+        "{}",
+        p[0].text
+    );
+    assert!(p[0].field("lvs").is_none());
+    let both = [&one[..], &["--accept-empty", "nas/c101"]].concat();
+    let (code, text) = load(&v, &on, &[&strs(&args)[..], &both].concat());
+    assert_eq!(code, EXIT_OK, "{text}");
+}
+
+/// Those on several disks of a volume group too, each with its own reason.
+#[test]
+fn in_place_lvs_on_two_disks_are_one_problem() {
+    let t = machine("not-in-backup-on-lvm-disks", "", "");
+    let lvs = [("a", 16, 0, ext4(0x44, "a")), ("b", 16, 1, ext4(0x55, "b"))];
+    lvm_disks(&t, 2, &lvs);
+    mounted(
+        &t,
+        &mount(91, ("251:22", "/dev/mapper/nas-b"), "/sub", "/mnt/y"),
+    );
+    let v = run(&t, true, FakeRunner::default());
+    let (on, args) = (itself(&t, &DISKS), in_place(&DISKS));
+    let p = only_copies(&v, &on, &args, &[]);
+    assert_eq!(p.len(), 1, "{p:?}");
+    for says in [
+        "2 LVs with files that no backup has are on /dev/vdd1 and /dev/vde1 right now",
+        &format!(
+            ": nas/a (ext4 \"a\"): {NOWHERE}; nas/b (ext4 \"b\"): it was mounted at /mnt/y (only its directory /sub) when"
+        ),
+        "so no backup of files has those (mount it whole); this may be",
+        "before restoring onto /dev/vdd and /dev/vde, or give --accept-empty nas/a --accept-empty nas/b to",
+    ] {
+        assert!(p[0].text.contains(says), "{says}: {}", p[0].text);
+    }
+}
+
+/// No recorded machine has such an LV.
+#[test]
+fn no_recorded_machine_is_asked_about_an_lv() {
+    for name in recorded() {
+        let v = super::super::corpus_dump(&name);
+        if crate::covered::tree_of(&v).is_some() {
+            continue;
+        }
+        let layout = Layout::from_json(v.clone()).unwrap();
+        let lv = |d: &str| crate::load::unbacked::lv_name(&layout, d);
+        let all = planned(&v).unbacked;
+        let all: Vec<_> = all.iter().filter_map(|x| lv(&x.dev)).collect();
+        assert!(all.is_empty(), "{name}: {all:?}");
+    }
+}

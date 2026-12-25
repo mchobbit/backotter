@@ -1,0 +1,78 @@
+ BackOtter rescue                                                         Review
+                                                                                
+                                                                                
+  ┌──────────────────── Problem: the plan has a problem ─────────────────────┐  
+  │                                                                          │  
+  │ What happened: bko-holt found a problem with the plan, so the restore    │  
+  │ can't start: 3 LVs with files that no backup has are on /dev/sdb3 right  │  
+  │ now: pve/vm-100-disk-0 (ext4), pve/vm-101-disk-0 (ext4), each: it was    │  
+  │ mounted nowhere; pve/data (ext4): it was mounted in part                 │  
+  │                                                                          │  
+  │ Why: bko-holt checks everything before it writes anything, and stops at  │  
+  │ the first thing it can't do as the backup was.                           │  
+  │                                                                          │  
+  │ What can be done: If you can do without what is on them, let the restore │  
+  │ erase them and make them anew: each is asked about on its own.  Else     │  
+  │ stop here: mount them and back up again, or copy off what they hold.     │  
+  │                                                                          │  
+  │ Your backup is safe: nothing in it has been changed.                     │  
+  │                                                                          │  
+  │ < It may be erased >   < Try again >   < Shell >   < Report >   < Back > │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+                                                                                
+                                                                                
+ Left/Right: button | Enter: Try again | s: shell | r: report | Esc: back       
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddddddddddddddddddddddddDDDDDDDDDDDDDddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+D 0;1;7;30;47
+b 0;37;44
+d 0;30;47
+s 0;40
+ BackOtter rescue                                                         Review
+                                                                                
+                                                                                
+  +-------------------- Problem: the plan has a problem ---------------------+  
+  |                                                                          |  
+  | What happened: bko-holt found a problem with the plan, so the restore    |  
+  | can't start: 3 LVs with files that no backup has are on /dev/sdb3 right  |  
+  | now: pve/vm-100-disk-0 (ext4), pve/vm-101-disk-0 (ext4), each: it was    |  
+  | mounted nowhere; pve/data (ext4): it was mounted in part                 |  
+  |                                                                          |  
+  | Why: bko-holt checks everything before it writes anything, and stops at  |  
+  | the first thing it can't do as the backup was.                           |  
+  |                                                                          |  
+  | What can be done: If you can do without what is on them, let the restore |  
+  | erase them and make them anew: each is asked about on its own.  Else     |  
+  | stop here: mount them and back up again, or copy off what they hold.     |  
+  |                                                                          |  
+  | Your backup is safe: nothing in it has been changed.                     |  
+  |                                                                          |  
+  | < It may be erased >   < Try again >   < Shell >   < Report >   < Back > |  
+  +--------------------------------------------------------------------------+  
+                                                                                
+                                                                                
+ Left/Right: button | Enter: Try again | s: shell | r: report | Esc: back       

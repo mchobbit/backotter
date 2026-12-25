@@ -222,26 +222,3 @@ fn in_place_an_ntfs_with_only_a_bind_of_it_mounted_is_refused() {
         "{named:?}"
     );
 }
-
-/// On LVM neither: load only notes it there, as one that nothing had mounted
-/// (load/unbacked.rs `marked_under`).
-#[test]
-fn on_lvm_neither_the_dump_nor_load_asks() {
-    for bind in [
-        "",
-        "91 1 251:21 /sub /mnt/y rw - ext4 /dev/mapper/nas-share rw",
-    ] {
-        let t = machine("not-in-backup-partly-lvm", "", "");
-        share_disk(&t, false);
-        if !bind.is_empty() {
-            mounted(&t, bind);
-        }
-        let v = run(&t, true, FakeRunner::default());
-        assert!(part_warnings(&v).is_empty());
-        let (on, args) = (itself(&t, &DISKS[..2]), in_place(&DISKS[..2]));
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let (code, text) = load(&v, &on, &args);
-        assert_eq!(code, EXIT_OK, "{text}");
-        assert!(text.contains("/dev/mapper/nas-share 65536k\n"), "{text}");
-    }
-}

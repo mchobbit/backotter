@@ -763,9 +763,10 @@ def lacks(why, dev, none):
         return "When the backup was made, only part of it was mounted, so the backup has only part of its files"
     return "The backup has none of its files, or not all of them"
 said, less, seeds = {}, set(), {}
-for p in (d.get("problems") if isinstance(d, dict) else None) or []:
-    if not isinstance(p, dict):
-        continue
+problems = [p for p in (d.get("problems") if isinstance(d, dict) else None) or [] if isinstance(p, dict)]
+# (Of several LVs, one problem with each one'"'"'s own in it.)
+problems = [q for p in problems for q in (p.get("lvs") if isinstance(p.get("lvs"), list) else []) or [p] if isinstance(q, dict)]
+for p in problems:
     code = p.get("code")
     dev = p.get("lv") if code in ("lv_unread", "raw_image_missing") else p.get("dev") if code in ("only_copy", "fs_unrecognised", "zfs_stale_pool", "boot_area_missing") else None
     if dev not in want or dev in said:

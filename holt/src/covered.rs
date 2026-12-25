@@ -721,8 +721,11 @@ fn subject(v: &Value, e: &Value) -> String {
         .and_then(|d| d.str_at(&["content", "type"]))
         .or(e.get_str("fstype"))
         .unwrap_or_default();
-    let shown = match d.and_then(|d| d.str_at(&["dm", "dm_name"])) {
-        Some(m) if m != name => format!("{name} ({m})"),
+    let dm = |k: &str| d.and_then(|d| d.str_at(&["dm", k]));
+    let shown = match (dm("vg"), dm("lv"), dm("dm_name")) {
+        // (As --accept-empty takes it.)
+        (Some(vg), Some(lv), _) => format!("{vg}/{lv}"),
+        (_, _, Some(m)) if m != name => format!("{name} ({m})"),
         _ => name.to_string(),
     };
     let label = d.map(label).unwrap_or_default();
@@ -841,12 +844,12 @@ pub(crate) fn parts_at(parts: &[&Value]) -> String {
 
 /// A warning for each filesystem (of a btrfs, each subvolume) of dump V with
 /// `only_parts` mounted that load refuses to make anew on its own disk
-/// (load/unbacked.rs `partly_mounted`): not of one on LVM (`marked_under`).
+/// (load/unbacked.rs `partly_mounted`, `refusable`).
 pub(crate) fn part_warnings(v: &Value) -> Vec<String> {
     let layout = crate::load::layout::Layout::from_json(v.clone());
     let refused = |dev: &&str| {
-        let under = |l| crate::load::unbacked::marked_under(l, dev, 0);
-        layout.as_ref().is_ok_and(|l| !under(l).is_empty())
+        let can = |l| crate::load::unbacked::refusable(l, dev);
+        layout.as_ref().is_ok_and(can)
     };
     let entries = v.arr_at(&["storage", "mounts"]);
     let found = Hidden::of(v).found;

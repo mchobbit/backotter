@@ -874,6 +874,8 @@ impl Builder<'_> {
                     "only its directory {} was mounted there (a bind mount, its filesystem not mounted whole), and load mounts whole filesystems",
                     u.root
                 );
+                let on = self.lv_name(&u.device).unwrap_or_else(|| u.device.clone());
+                let what = format!("the {} on {on}", u.fstype);
                 self.unlisted_empty(u, &what, &why);
                 continue;
             }

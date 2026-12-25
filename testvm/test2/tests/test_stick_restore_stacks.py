@@ -1639,6 +1639,23 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
             f"It isn't known whether the old ZFS pool rpool of vdc1 is still on /dev/vdd: {why}.  It was not imported when the backup was made, so the backup has nothing of it, and this may be the only copy.  The restore erases that disk: what was on it is lost.",
         ], r.stdout + r.stderr)
 
+    def test_several_lvs_in_one_problem(self):
+        """only_copy of several LVs (2026-12-25): each one's own is in
+        `lvs`, with its words and its place among the empty or the others."""
+        lv = dict(self.ONLY_COPY, mount="", undated=True, why="unmounted", way="mount it")
+        a, b = dict(lv, dev="pve/vm-100-disk-0"), dict(lv, dev="pve/vm-101-disk-0")
+        c = dict(lv, dev="pve/data", type="xfs", why="part", way="mount it whole")
+        self.plan(dict(a, text="3 LVs ...", lvs=[a, b, c]))
+        names = [x["dev"] for x in (a, b, c)]
+        r = self.run_bash(names, "y\n", then="accept_empty_words; accept_empty_confirm")
+        w = self.words(r)
+        for name, words in zip(names, w, strict=True):
+            self.assertTrue(words.startswith(f"{name} ("), words)
+            self.assertIn("It can't be told whether that is the old one, with its files, or one that an earlier restore made", words)
+        self.assertIn("It was mounted nowhere when the backup was made", w[1])
+        self.assertIn("only part of it was mounted", w[2])
+        self.assertIn("--accept-empty: restoring with pve/vm-100-disk-0 pve/vm-101-disk-0 EMPTY, the files on them lost, and without the files the backup doesn't have of pve/data, those files lost\n", (self.t / "work" / "run.log").read_text())
+
     def test_a_boot_area_in_plain_words(self):
         """boot_area_missing (2026-12-22): its dev, what, why, boots,
         loader and again; the question says boot files or code, not files

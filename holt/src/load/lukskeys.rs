@@ -333,7 +333,7 @@ impl Builder<'_> {
             iterations: e
                 .get("iterations")
                 .and_then(Value::as_u64)
-                .filter(|i| (1000..=u64::from(super::luks1digest::ITERATIONS_MAX)).contains(i)),
+                .filter(|i| (1000..=u64::from(u32::MAX)).contains(i)),
         };
         // LUKS2's as `key_file_keyslot_cost` words it, the hash with it.
         let ks = c.get("keyslots").and_then(Value::as_array).into_iter().flatten().find(|k| k.get_u64_lenient("id") == Some(slot));

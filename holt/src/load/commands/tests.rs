@@ -19465,8 +19465,11 @@ fn crypttabs_key_file_gets_its_recorded_slot_back() {
     let (all, add) = luks1(r#", "crypttab_key_file": {"key_file": "/etc/keys/data.key", "slot": 7, "iterations": 2000000}"#);
     assert!(all.contains(" --key-slot=6 --key-file=") && add.contains(" --pbkdf-force-iterations=2000000 --key-slot=7 /dev/vdb2 "), "{all}");
     assert_eq!(luks1(&rec("7")), luks1(""), "no iterations: a benchmark, as before");
-    let wild = r#", "crypttab_key_file": {"key_file": "/etc/keys/data.key", "slot": 7, "iterations": 10000001}"#;
-    assert_eq!(luks1(wild), luks1(""), "more than luks1digest::ITERATIONS_MAX");
+    let wild = r#", "crypttab_key_file": {"key_file": "/etc/keys/data.key", "slot": 7, "iterations": 4294967296}"#;
+    assert_eq!(luks1(wild), luks1(""), "more than a LUKS1 header holds");
+    // A fast machine's count, past luks1digest::ITERATIONS_MAX.
+    let (_, add) = luks1(&wild.replace("4294967296", "12000000"));
+    assert!(add.contains(" --pbkdf-force-iterations=12000000 --key-slot=7 "), "{add}");
     // An argon2 slot: the source's hash too (the digest's), as without a record.
     let h = header(&format!("{ARGON2_SLOT0}, {T5}"), &format!(r#", "digest_hashes": ["sha512"]{}"#, rec("1")));
     let (_, add) = plan(&h, &["luks"], given);

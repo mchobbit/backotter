@@ -3102,8 +3102,8 @@ it took 30 s together (one dump warning names the containers); a dump of a
 OpenRC's dmcrypt or ugrd's config names, not crypttab.  A test that failed
 otherwise is a dump warning.  load ignores a record of another file than
 the crypttab line's, of a slot the header hasn't or a token holds, of
-another slot than crypttab's own `key-slot=`, and a LUKS1 count above
-10000000.  layload.md, "Keys follow the original system".
+another slot than crypttab's own `key-slot=`, and a LUKS1 count that
+a header can't hold (32 bits).  layload.md, "Keys follow the original system".
 
 ### A GELI key file behind a link (2026-12-21)
 

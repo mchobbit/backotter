@@ -687,7 +687,7 @@ impl Opener<'_> {
         let mut imported = Vec::new();
         for p in &self.pools {
             let o = self.cmd(&["zpool", "get", "-H", "-o", "value", "bootfs", p]);
-            let b = o.stdout.trim();
+            let b = o.stdout.trim_end_matches('\n');
             let mut props = Obj::new();
             if o.ok() && !b.is_empty() && b != "-" {
                 props.put("bootfs", b);

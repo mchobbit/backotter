@@ -23,9 +23,9 @@ when a stick can't read a machine's dump.  A bko-holt from before 2026-11-26
 names none; it reads dump schema 1 only, and the marker says [1].  Its
 `features` go in as `holt_features` (holt-json.md's open question 21), so the
 backup tool can warn when a stick's bko-holt lacks one its backups need
-(`snapshot_layout`, `layouts_since`); the image's boot test checks them
+(`snapshot_layout`, `layouts_since`, `repo_file`); the image's boot test checks them
 against its bko-holt's.  A bko-holt without `layouts_since` (open question
-32) is said on standard error, not refused.
+32), or another of WANTED_FEATURES, is said on standard error, not refused.
 
 Needs: python3 3.11 or later, mkfs.vfat (dosfstools), mtools.
 """
@@ -71,10 +71,15 @@ REQUIRED_FEATURES = {
 # bko-rescue stops an sftp address at Repository (holt-json.md's open question
 # 50).  The image round refuses a holt-bin older than its rescue-bin needs
 # (img_round.py's RESCUE_HOLT_FLOORS); this says it of any marker's bko-holt.
+# repo_file, so it restores from a REST server that wants a login: without it
+# bko-rescue stops such a server at Repository, and bko-backup warns of the
+# stick at every write (bko-backup.md, BB12).
 WANTED_FEATURES = {
     "layouts_since": ("tell a backup whose check failed from an older one (holt-json.md's open question 32; "
                       "the backup tool warns at each write to such a stick)", "385dda00"),
     "ssh_key": ("restore from an sftp server with bko-rescue (holt-json.md's open question 50)", "dd49f613"),
+    "repo_file": ("restore from a REST server that wants a login with bko-rescue (bko-backup.md, BB12; "
+                  "bko-backup warns at each write to such a stick)", "ea96aaaa"),
 }
 PLATFORMS = ("linux", "freebsd", "netbsd", "openbsd", "dragonfly", "illumos", "haiku")
 HERE = os.path.dirname(os.path.abspath(__file__))

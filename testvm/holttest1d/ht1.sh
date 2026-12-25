@@ -198,12 +198,17 @@ fi
 # as ever.  HT_RESCUE_BIN=FILE puts FILE on the image as its bko-rescue (and this copy's
 # bko-store beside it), for a bko-rescue newer than the pin's; HT_RESCUE_HOLT=FILE puts FILE
 # there as its bko-holt, and the dumps are FILE's too.
+# HT_RESCUE_REST=1 (bko-backup.md, BB12): the repository is reached over a REST server of
+# this run's own on the host's loopback (10.0.2.2 from the image) that wants a login;
+# system.json has its address with the user's name and no password, which is typed at
+# bko-rescue's "Log in to", a wrong one first; afterwards nothing on the image, its config
+# partition, any command line sampled during the restore or the run's logs may hold it.
 # Plain mode, in GUEST-rescue, is HoltTest2's cell GUEST+rescue; full mode, in
-# GUEST-rescue-full, is no cell and writes no Test2 ledger row.  In a Test2 run (T2_CELLS)
-# the two aren't the pin's but what the next image will carry: rescue-bin's bko-rescue
-# (stick/img-refresh-rescue.sh's set) and the run's own bko-holt (HT_HOLT_BIN's, CODE's
-# build).  (A t2-only block, as these below: only the +rescue cells key them, and they do
-# nothing in another run.)
+# GUEST-rescue-full, and HT_RESCUE_REST=1 are no cell and write no Test2 ledger row.  In a
+# Test2 run (T2_CELLS) the two binaries aren't the pin's but what the next image will carry:
+# rescue-bin's bko-rescue (stick/img-refresh-rescue.sh's set) and the run's own bko-holt
+# (HT_HOLT_BIN's, CODE's build).  (A t2-only block, as these below: only the +rescue cells
+# key them, and they do nothing in another run.)
 RESCUE="" RESCUE_UI="" RESCUE_FAILED=""
 if [[ ${HT_VARIANT:-} == rescue ]]; then
     RESCUE_UI=${HT_RESCUE_UI:-plain}
@@ -211,6 +216,10 @@ if [[ ${HT_VARIANT:-} == rescue ]]; then
     [[ -z ${T2_CELLS:-} ]] || export HT_RESCUE_BIN=${HT_RESCUE_BIN:-$W/rescue-bin/$PLAT/bko-rescue}
     for v in HT_RESCUE_BIN HT_RESCUE_HOLT; do
         [[ -z ${!v:-} || ( -f ${!v} && -x ${!v} ) ]] || { echo "ht1: $v: no executable ${!v}" >&2; exit 2; }
+    done
+    [[ -z ${HT_RESCUE_REST:-} || $HT_RESCUE_REST == 1 ]] || { echo "ht1: HT_RESCUE_REST: 1 or unset, not $HT_RESCUE_REST" >&2; exit 2; }
+    for c in ${HT_RESCUE_REST:+restic-rest-server setpriv}; do
+        command -v "$c" >/dev/null || { echo "ht1: HT_RESCUE_REST: no $c on $(hostname -s)" >&2; exit 2; }
     done
     # (The variant's own inputs: checked here, and their sha256s in logs/manifest.txt.)
     RESCUE_INPUTS=("$HERE/config-part.py" "$HERE/rescue-drive.py" "$HERE/img-boot.py" "$T/rescue/drive.py" "$T/rescue/screen.py"
@@ -224,6 +233,8 @@ if [[ ${HT_VARIANT:-} == rescue ]]; then
     RESCUE=1 HT_VARIANT=img
     if [[ $RESCUE_UI != plain ]]; then
         ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_RESCUE_UI=$RESCUE_UI is no cell's run: the +rescue cells are plain mode's)" >&2; }
+    elif [[ -n ${HT_RESCUE_REST:-} ]]; then
+        ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_RESCUE_REST=1 is no cell's run: the +rescue cells' repository is on the share)" >&2; }
     fi
 fi
 # t2-only-end
@@ -4878,11 +4889,95 @@ print(hosts[0])' 2>>"$log")
     if [[ -z $RESCUE_HOST || -z $id ]]; then
         harness "config partition: the backup's hostname and repository ID couldn't be read (logs/rescue-config.log: $(tail -n 1 "$log"))"; return 1
     fi
-    local iid
+    local iid url=/mnt/share/repo
+    if [[ -n ${HT_RESCUE_REST:-} ]]; then
+        rest_up || return 1
+        url=rest:http://bko@10.0.2.2:$REST_PORT/repo/
+    fi
     iid=$(python3 -B "$HERE/config-part.py" "$R/rescuer.qcow2" --layout "$S/layout.json" --hostname "$RESCUE_HOST" \
-              --repo-url /mnt/share/repo --repo-id "$id" --out "$R/logs/system.json" 2>>"$log") ||
+              --repo-url "$url" --repo-id "$id" --out "$R/logs/system.json" 2>>"$log") ||
         { harness "config partition: config-part.py (logs/rescue-config.log: $(tail -n 1 "$log"))"; return 1; }
-    ok "config partition: $RESCUE_HOST's system.json (install ID $iid, the source's dump as its layout, the share's repository $id) on the image's BACKOTTER partition, in the overlay"
+    ok "config partition: $RESCUE_HOST's system.json (install ID $iid, the source's dump as its layout, the repository $id at $url) on the image's BACKOTTER partition, in the overlay"
+}
+# HT_RESCUE_REST's server: restic-rest-server over S (its /repo) on a free loopback port,
+# with one login of this run's (user bko; its password in R/rest, 0700, with characters an
+# address must encode), checked to take it and no other.  REST_PORT, REST_PID.  It dies with
+# this shell; rest_down stops it by its PID.
+rest_up() {
+    local d=$R/rest c="" i
+    rest_down; rm -rf "$d"
+    (umask 077 && mkdir -p "$d" && python3 -I - "$d" <<'EOS'
+import base64, hashlib, secrets, sys, urllib.parse
+d = sys.argv[1]
+pw = "bb12/%s@%s%%:x" % (secrets.token_hex(8), secrets.token_hex(8))
+open(d + "/password", "w").write(pw)
+# What to look for: its two random parts, which every form of it has.
+open(d + "/forms", "w").write("\n".join([pw[5:21], pw[22:38]]) + "\n")
+open(d + "/htpasswd", "w").write("bko:{SHA}" + base64.b64encode(hashlib.sha1(pw.encode()).digest()).decode() + "\n")
+EOS
+    ) || { harness "rest-server: its login couldn't be made"; return 1; }
+    REST_PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    setpriv --pdeathsig TERM "$(type -P restic-rest-server)" --path "$S" --listen "127.0.0.1:$REST_PORT" \
+        --htpasswd-file "$d/htpasswd" --log "$R/logs/rest-access.log" </dev/null >"$R/logs/rest-server.log" 2>&1 &
+    REST_PID=$!
+    for ((i = 0; i < 30; i++)); do
+        c=$(rest_codes "$d/password"); [[ $c == none* ]] || break
+        sleep 1
+    done
+    [[ $c == "200 401 401" ]] || { harness "rest-server on 127.0.0.1:$REST_PORT: HTTP $c for the run's login, a wrong one and none, not 200 401 401 (logs/rest-server.log)"; return 1; }
+    ok "rest-server up on 127.0.0.1:$REST_PORT: it takes this run's login, and refuses a wrong one and none"
+}
+rest_codes() {
+    python3 -I - "$REST_PORT" "$1" <<'EOS'
+import base64, sys, urllib.error, urllib.request
+pw = open(sys.argv[2]).read()
+op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def code(login):
+    h = {"Authorization": "Basic " + base64.b64encode(login.encode()).decode()} if login else {}
+    try:
+        return op.open(urllib.request.Request("http://127.0.0.1:%s/repo/config" % sys.argv[1], headers=h), timeout=10).status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except OSError:
+        return "none"
+print(code("bko:" + pw), code("bko:not " + pw), code(None))
+EOS
+}
+rest_down() {
+    [[ -n ${REST_PID:-} ]] || return 0
+    kill "$REST_PID" 2>/dev/null; wait "$REST_PID" 2>/dev/null
+    REST_PID=
+}
+# HT_RESCUE_REST: where the login's password may not be, with the rescuer still up at Done:
+# anywhere on the image (bko-rescue's session file, repo-url, had it until bko-holt's
+# --wipe-secret took it before the boot stage's programs: one left there is a failed wipe), the
+# config partition (raw), the command lines sampled during the restore (logs/rescue/argv.txt)
+# and this run's logs.  The forms go over ssh's stdin, never in a command line.
+rest_secret_check() {
+    local forms=$R/rest/forms f found
+    [[ $(sshk "$rkey" 'cat > /dev/null; echo up' < "$forms") == up ]] || { harness "rest-server: the image didn't answer for the login's search"; return; }
+    found=$(sshk "$rkey" 'cat > /dev/shm/bb12-forms; grep -rlaF -D skip -f /dev/shm/bb12-forms /run /tmp /var /etc /root /mnt/backotter* /dev/shm 2>/dev/null | grep -v "^/dev/shm/bb12-forms$" | while read -r f; do stat -c "%a %n" "$f"; done; d=$(blkid -L BACKOTTER) && { grep -qaF -f /dev/shm/bb12-forms "$d" && echo "on the config partition $d"; echo "looked: $d"; }; journalctl --no-pager -o cat 2>/dev/null | grep -qF -f /dev/shm/bb12-forms && echo "in the journal"; rm -f /dev/shm/bb12-forms' < "$forms" 2>&1)
+    printf '%s\n' "$found" > "$R/logs/rescue/login-found.txt"
+    grep -q '^looked: /dev/' <<<"$found" || harness "rest-server: the config partition wasn't searched for the login (logs/rescue/login-found.txt)"
+    # (A repo-url still in the session's folder, restlogin.rs's file, is one of these: not wiped.)
+    f=$(grep -v '^looked: ' <<<"$found")
+    [[ -z $f ]] && ok "the login's password: nowhere on the image at Done (bko-rescue's session file with it wiped), nor on its config partition or in its journal" ||
+        bad "the login's password is on the image: ${f//$'\n'/; } (logs/rescue/login-found.txt)"
+    if [[ $(grep -c rustic "$R/logs/rescue/argv.txt") -gt 0 && $(grep -c -- --repo-file "$R/logs/rescue/argv.txt") -gt 0 ]]; then
+        ok "$(wc -l < "$R/logs/rescue/argv.txt") command lines sampled on the image during the restore, bko-holt's --repo-file and rustic-bko's among them"
+    else
+        bad "the command lines sampled on the image have no bko-holt --repo-file or no rustic-bko (logs/rescue/argv.txt)"
+    fi
+    f=$(grep -rlaF -f "$forms" "$R/logs")
+    [[ -z $f ]] && ok "the login's password is in none of this run's logs (command lines, system.json, transcript, load.log, the stick's machines/)" ||
+        bad "the login's password is in ${f//$'\n'/ }"
+    local refused reads
+    refused=$(grep -c '" 401 .*"rustic"$' "$R/logs/rest-access.log"); reads=$(grep -cE '"GET /repo/data/.*" 20[06] .*"rustic"$' "$R/logs/rest-access.log")
+    if ((refused > 0 && reads > 0)); then
+        ok "rest-server: rustic-bko's wrong login refused (401, $refused), and $reads reads of the repository's data with the right one"
+    else
+        bad "rest-server's access log: $refused requests of rustic-bko's refused, $reads reads of the repository's data: neither may be 0 (logs/rest-access.log)"
+    fi
 }
 # HT_VARIANT=rescue's rebuild (RT14), with the rescuer up, the share mounted and the decoy
 # (DECOY) made: the image's own bko-rescue said (logs/rescue-image.txt) and this copy's
@@ -4938,10 +5033,23 @@ rescue_rebuild() {
         pp=(--passphrase-file "$gpass")
     fi
     rm -rf "$R/logs/rescue"
+    local login=() sampler=
+    if [[ -n ${HT_RESCUE_REST:-} ]]; then
+        login=(--login-file "$R/rest/password" --login-wrong)
+        mkdir -p "$R/logs/rescue"
+        # Every command line the image has while bko-rescue runs, once each, ten looks a second.
+        TMO=4600 sshk "$rkey" 'rm -f /run/bb12-stop; while [ ! -e /run/bb12-stop ]; do for p in /proc/[0-9]*/cmdline; do tr "\000\n" "  " < $p 2>/dev/null; echo; done; sleep 0.1; done 2>/dev/null | awk "!s[\$0]++ { print; fflush() }"' \
+            > "$R/logs/rescue/argv.txt" 2>/dev/null </dev/null &
+        sampler=$!
+    fi
     timeout 4500 python3 -B "$HERE/rescue-drive.py" --socket "$IMG_BOOT_RELAY" --ui "$RESCUE_UI" --hostname "$RESCUE_HOST" \
-        --password-file "$S/repo-password" "${pp[@]}" --map "$(IFS=,; echo "${pairs[*]}")" --out "$R/logs/rescue" \
+        --password-file "$S/repo-password" "${pp[@]}" "${login[@]}" --map "$(IFS=,; echo "${pairs[*]}")" --out "$R/logs/rescue" \
         --restart "setsid -f systemctl --no-block restart serial-getty@ttyS0.service" --timeout 3600 > "$R/logs/rescue-drive.log" 2>&1
     rc=$?
+    if [[ -n $sampler ]]; then
+        sshk "$rkey" 'touch /run/bb12-stop' || kill "$sampler" 2>/dev/null
+        wait "$sampler" 2>/dev/null
+    fi
     why=$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d.get("why") or "", "|", " ".join(d.get("profile", {}).get(k, "?").split()[0] for k in ("mode", "lines", "colour")) if d.get("profile") else "")' \
               "$R/logs/rescue/result.json" 2>/dev/null)
     if ((rc == 0)); then
@@ -4955,6 +5063,7 @@ rescue_rebuild() {
     # its restore logs), read-only.
     sshk "$rkey" 'd=$(blkid -L BACKOTTER) && mkdir -p /tmp/bko-rt14-cp && mount -o ro "$d" /tmp/bko-rt14-cp && { tar -C /tmp/bko-rt14-cp -cf - backotter/machines; r=$?; umount /tmp/bko-rt14-cp; exit $r; }' \
         > "$R/logs/rescue/stick-machines.tar" 2>/dev/null || say "note: the config partition's machines/ couldn't be copied (logs/rescue/stick-machines.tar)"
+    [[ -z ${HT_RESCUE_REST:-} ]] || rest_secret_check
     # (blkid's own exit said beside its output: 2, no label or filesystem, is a lost decoy, a
     # FAIL; only no answer at all, ssh's, is the harness's.)
     local out label
@@ -4977,6 +5086,8 @@ rescue_rebuild() {
         fi
     fi
     vm_down "$rkey"
+    rest_down
+    rm -rf "$R/rest"
     rm -f "$R/rescuer.qcow2" "$R/img-key" "$R/img-key.pub" "$IMG_BOOT_RELAY"
 }
 # t2-only-end

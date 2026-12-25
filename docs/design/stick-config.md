@@ -1166,7 +1166,11 @@ passwords.
 Cheap sticks yanked mid-write are how FAT gets corrupted.  `backotter stick
 repair` makes the same checks as a write (marker present, the config partition's
 number and size as recorded) and runs `fsck.vfat -a` on the config partition.
-Only if that fails, and only after the user confirms, it reformats the config
+When the file system is then clean, its label and serial are the recorded ones
+and only `stick.json` is bad, it writes that file again, nothing else, and asks
+nothing (decided by the user, 2026-12-22; bko-backup.md, "Stick update").
+Only if more than that is wrong, or that file can't be written, and only
+after the user confirms, it reformats the config
 partition with the recorded label and serial and writes `stick.json` again,
 keeping `stick_id` if it could still be read.  It is the one command that
 formats anything, and it never touches the rest of the stick.
@@ -1205,6 +1209,12 @@ compares `system.json`'s `requirements` with the marker:
   document, with its words; a marker with no `holt_features` is warned
   too.  marker.py only says so on standard error, so an image built from
   an older holt-bin is still made;
+- when system.json's repository is on a rest-server that wants a login (a
+  user's name in its address), the marker's `holt_features` should list
+  `repo_file` (bko-backup.md, BB12, 2026-12-22): without it the stick
+  can't log in, and bko-rescue stops at Repository.  `schema_warnings`
+  gives `rest_login_unsupported`, for a marker with no `holt_features`
+  too;
 - for kernel modules, the backup tool can't check the stick's module list from
   the marker alone; schema 1 only warns when the machine runs a newer kernel
   series than the stick (say 7.2 against 7.0);

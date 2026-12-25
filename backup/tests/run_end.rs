@@ -648,9 +648,12 @@ fn a_failed_third_dump_is_one_more_finding() {
         }
         if fails {
             tags.push("inconsistent:layout");
-            why.push(
-                "the layout couldn't be read a third time (bko-holt dump: lsblk was killed by signal 2)",
-            );
+            // (A signal the dump took is the run's: `dump_failed`.)
+            why.push(if signal == Signal::Dump {
+                "the layout couldn't be read a third time (stopped by a signal)"
+            } else {
+                "the layout couldn't be read a third time (bko-holt dump: lsblk was killed by signal 2)"
+            });
         }
         (t.third_fails, t.signal) = (fails, signal);
         let (done, rep, result, log) = t.run(false);

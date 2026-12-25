@@ -98,7 +98,7 @@ pub(super) fn planned(v: &Value) -> Built {
 /// The same, with load's options ARGS.
 pub(super) fn planned_with(v: &Value, args: &[&str]) -> Built {
     let l = Layout::from_json(v.clone()).unwrap();
-    let pairs = l
+    let pairs: Vec<(String, String)> = l
         .disks
         .iter()
         .filter(|d| d.used)
@@ -110,6 +110,16 @@ pub(super) fn planned_with(v: &Value, args: &[&str]) -> Built {
             )
         })
         .collect();
+    // (As the partition stage records them.)
+    let record = |(d, target): &(String, String)| {
+        let made = l.str_at(&["generated"]).unwrap_or("-");
+        let text = format!(
+            "layout {} {made}\nsource {d}\ntarget {target} size=1 serial= wwid=\ntable -\n",
+            l.hostname()
+        );
+        (crate::load::target::table_record(target), text)
+    };
+    let records = pairs.iter().map(record).collect();
     let args: Vec<String> = ["l.json"]
         .iter()
         .chain(args)
@@ -123,6 +133,7 @@ pub(super) fn planned_with(v: &Value, args: &[&str]) -> Built {
         &o,
         &Mapping {
             pairs,
+            records,
             ..Mapping::default()
         },
     )

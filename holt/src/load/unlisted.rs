@@ -313,7 +313,8 @@ pub(crate) struct BareDisk {
     /// The external log here, of an XFS.
     log: Option<String>,
     /// What the partition stage's record of each of its disks starts with, by
-    /// target (`target::record_head`).
+    /// target (`target::record_head`): another disk that has the target's name now
+    /// isn't load's to change.
     records: Vec<(String, String)>,
     /// Those directories, from AT on.
     dirs: Vec<String>,
@@ -341,7 +342,11 @@ impl BareDisk {
     pub(crate) fn is_made(&self) -> String {
         let is_its = |(name, head): &(String, String)| {
             let record = shell_quote(&target::table_record(name));
-            format!("[ \"$(head -n 2 {record})\" = {} ]", shell_quote(head))
+            format!(
+                "[ \"$(head -n {} {record})\" = {} ]",
+                target::RECORD_HEAD,
+                shell_quote(head)
+            )
         };
         let all: Vec<String> = self.records.iter().map(is_its).collect();
         match &all[..] {
@@ -373,7 +378,7 @@ impl BareDisk {
 const MAKE_DIRS: &str = r#"run=$1 dev=$2 opts=$3 at=$4 n=$5; shift 5
 m=$run/bare made=$n
 while [ "$n" -gt 0 ]; do
-  [ "$(head -n 2 "$run/partitioned/$1" 2>/dev/null)" = "$2" ] || made=0
+  [ "$(head -n 3 "$run/partitioned/$1" 2>/dev/null)" = "$2" ] || made=0
   shift 2; n=$((n - 1))
 done
 all=; for d; do all="$all${all:+, }$at$d"; done
@@ -692,7 +697,10 @@ impl Builder<'_> {
     fn records_of(&self, src: &str) -> Vec<(String, String)> {
         let record = |d: &String| {
             let target = self.names.mapping.target_of(d)?;
-            Some((target.to_string(), target::record_head(self.layout, d)))
+            let path = target::table_record(target);
+            let mut records = self.names.mapping.records.iter();
+            let (_, its) = records.find(|(p, _)| *p == path)?;
+            Some((target.to_string(), target::record_head(its)))
         };
         let all: Option<Vec<_>> = self.disks_under(src).iter().map(record).collect();
         all.unwrap_or_default()

@@ -1364,20 +1364,22 @@ fn an_unmounted_disk_is_changed_only_if_load_made_it() {
         };
         let dir = run.join("bare/data/a'b");
         // The record is of the partition stage's; another backup's isn't its.
-        let head = |disk: &str| {
-            let layout = crate::load::layout::Layout::from_json(v.clone()).unwrap();
-            crate::load::target::record_head(&layout, disk)
-        };
-        let target = step.argv.iter().position(|a| *a == head("sdk")).unwrap();
-        let record = run.join("partitioned").join(&step.argv[target - 1]);
+        let its = step.argv.iter().position(|a| a.contains("\nsource sdk\n"));
+        let (target, head) = (&step.argv[its.unwrap() - 1], &step.argv[its.unwrap()]);
+        assert!(head.lines().count() == 3 && head.contains(&format!("\ntarget {target} size=")));
+        let record = run.join("partitioned").join(target);
         std::fs::create_dir_all(record.parent().unwrap()).unwrap();
         for text in [
             None,
-            Some(head("sdl")),
-            Some(head("sdk").replacen("layout ", "layout x", 1)),
+            Some(head.replace("\nsource sdk\n", "\nsource sdl\n")),
+            Some(head.replacen("layout ", "layout x", 1)),
+            // (Another disk has the target's name now.)
+            Some(head.replace(" size=", " size=1")),
+            Some(head.replace(" serial=", " serial=x")),
+            Some(head.clone() + "x"),
         ] {
             if let Some(text) = text {
-                std::fs::write(&record, text + "\ntarget x\n").unwrap();
+                std::fs::write(&record, text + "\ntable x\n").unwrap();
             }
             let (out, err) = ask("", "");
             assert!(out.is_empty() && !dir.exists(), "{out}");
@@ -1391,7 +1393,7 @@ fn an_unmounted_disk_is_changed_only_if_load_made_it() {
                 "{err}"
             );
         }
-        std::fs::write(&record, head("sdk") + "\ntarget x\n").unwrap();
+        std::fs::write(&record, head.clone() + "\ntable x\n").unwrap();
         // What fails is a warning.
         for (mount, umount) in [("exit 32", ""), ("", "[ $1 = -l ]")] {
             let (_, err) = ask(mount, umount);
@@ -1455,10 +1457,15 @@ fn only_directories_get_labels() {
     assert_eq!(ask(""), "", "load didn't make it");
     let i = script.find("/partitioned/").unwrap() + "/partitioned/".len();
     let target = script[i..].split(')').next().unwrap();
-    let layout = crate::load::layout::Layout::from_json(with_a_bare_disk(&t, false)).unwrap();
-    let head = crate::load::target::record_head(&layout, "sdk");
+    let head = script.split_once(" = '").unwrap().1;
+    let head = head.split_once("' ]").unwrap().0;
+    assert_eq!(head.lines().count(), 3, "{head}");
     std::fs::create_dir_all(run.join("partitioned")).unwrap();
-    std::fs::write(run.join("partitioned").join(target), head + "\ntarget x\n").unwrap();
+    std::fs::write(
+        run.join("partitioned").join(target),
+        format!("{head}\ntable x\n"),
+    )
+    .unwrap();
     let its = format!(
         "labels -r {0} /contexts {0}/srv\n",
         run.join("mount-points").display()

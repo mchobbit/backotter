@@ -11,8 +11,8 @@
 
 use super::codes::{Problem, ProblemCode};
 use super::commands::{
-    Builder, Cmd, Thin, ThinLv, ThinPool, ZERO_HEAD, ZERO_TAIL, lvm_argv, lvm_size,
-    no_autoactivation, thin_of, zero, zero_disk,
+    Builder, Cmd, LabelPool, Thin, ThinLv, ThinPool, ZERO_HEAD, ZERO_TAIL, label_pool, lvm_argv,
+    lvm_size, no_autoactivation, pool_devices, thin_of, zero, zero_disk,
 };
 use super::layout::Layout;
 use super::unbacked::Unbacked;
@@ -248,7 +248,9 @@ enum RawUnder {
     Unused(String),
     /// A btrfs nothing mounted: a dump can't tell its devices.
     Unmounted,
-    /// A ZFS pool: no dump can tell its members.
+    /// A ZFS pool: ZFS shows nothing on its members, so a dump of the
+    /// unchanged system gives the same; the dump's warning says what to
+    /// change first (`dump_warnings`).
     Zfs,
 }
 
@@ -459,7 +461,8 @@ impl Builder<'_> {
                 );
                 out.push(
                     Cmd::new(&["sh", "-c", &script])
-                        .why(format!("{dev} ({name}): zeros where it isn't zero ({why})")),
+                        .why(format!("{dev} ({name}): zeros where it isn't zero ({why})"))
+                        .may_lack(&["udevadm"]),
                 );
                 continue;
             }
@@ -469,7 +472,7 @@ impl Builder<'_> {
             let script = raw_write_script(&dump, &exe, &dev, bytes, 1 << 20, &image, &sha);
             out.push(Cmd::new(&["sh", "-c", &script]).why(format!(
                 "{image} written to {dev} ({name}, a raw partition: {why}), only the chunks that differ, its {bytes} bytes and SHA-256 checked against the dump's"
-            )).archiver());
+            )).archiver().may_lack(&["udevadm"]));
         }
     }
 
@@ -529,7 +532,7 @@ impl Builder<'_> {
             // The archiver's dump runs inside it (holt-json.md: the plan's
             // `archiver`, the stop's SIGINT); its stdout is the image, so
             // it keeps --no-progress under --json too.
-            let c = Cmd::new(&["sh", "-c", &script]).why(format!("{image} written to {dev}, only the chunks that differ from what it holds{checked} ({why})")).archiver();
+            let c = Cmd::new(&["sh", "-c", &script]).why(format!("{image} written to {dev}, only the chunks that differ from what it holds{checked} ({why})")).archiver().may_lack(&["udevadm"]);
             Cmd {
                 planned_argv: (plain != script)
                     .then(|| ["sh", "-c", &plain].map(str::to_string).to_vec()),
@@ -1462,7 +1465,8 @@ impl Layout {
     /// whose PV or member it is, a btrfs made over it with a device that
     /// isn't raw.  Its image would be written under that, which then writes
     /// into the image with its own key or layout (immutable-1).  A group or
-    /// pool that lies in raw volumes alone isn't made, nor is a plain
+    /// pool that lies in raw volumes alone isn't made (an imported pool is:
+    /// `imported_on_raw`), nor is a plain
     /// dm-crypt (`dmcrypt_problems` refuses one with a real key, and leaves
     /// a random-key one to crypttab).
     fn made_on_raw(&self, src: &str) -> Vec<(String, RawUnder)> {
@@ -1540,6 +1544,21 @@ impl Layout {
         out
     }
 
+    /// The imported pools with raw volume SRC among their devices that lie in
+    /// raw volumes alone, as `made_on_raw` gives the others: load makes an
+    /// imported pool (`Builder::items`) wherever its labels are.
+    fn imported_on_raw(&self, src: &str) -> Vec<(String, RawUnder)> {
+        let pools = self.arr(&["storage", "zfs", "tools", "imported_pools"]);
+        self.arr(&["storage", "zfs", "pools_from_labels"])
+            .iter()
+            .filter(|l| l.arr_at(&["member_devices"]).iter().any(|m| m.as_str() == Some(src)))
+            .filter(|l| self.pool_in_raw_volumes(l) && matches!(label_pool(l, pools), LabelPool::Imported))
+            // (Not a thin snapshot of a device, which has its labels.)
+            .filter(|_| pools.iter().any(|p| pool_devices(self, p).0.iter().any(|d| d == src)))
+            .map(|l| (format!("ZFS pool {}", s(l, "name").unwrap_or_default()), RawUnder::Zfs))
+            .collect()
+    }
+
     /// Why a dump took SRC raw though volume group VG (named G) has it as
     /// a PV: only an active LV of the group on SRC is a holder a dump
     /// sees, so only that makes it a dump from before `stacked_in_use`.
@@ -1601,6 +1620,100 @@ impl Layout {
     }
 }
 
+/// What makes LV FULL, raw for WHY as its thin snapshots or its origin make it
+/// so, one that a pool can be on; None for any other WHY.
+pub(crate) fn not_thin(full: &str, why: &str) -> Option<String> {
+    if let Some(origin) = why.strip_prefix("a thin snapshot of ") {
+        return Some(format!("remove {origin} and any thin snapshots of {full} (lvremove), if nothing needs them"));
+    }
+    (why == "the origin of thin snapshots").then(|| format!("remove the thin snapshots of {full} (lvremove), if nothing needs them"))
+}
+
+/// `dump`'s warnings for the report V of what `Builder::raw_stack_problems`
+/// refuses it for of ZFS, asked of the same two lists, for a backup that has
+/// the volumes' images: each with what gives a dump that load takes.  Not of
+/// a pool that isn't imported, one with an imported pool's name too, which the
+/// dump says already (`report::idle_pool_warnings`).  Only a snapshot of a
+/// device the pool is known to have is said to be a copy to remove: any other
+/// volume may be the only one with its data.  Nor of one on a disk that load
+/// refuses until it is left out, which the dump says too
+/// (`unbacked::without_outside`).
+pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if v.arr_at(&["storage", "zfs", "pools_from_labels"]).is_empty() {
+        return out;
+    }
+    let Ok(l) = Layout::from_json(v.clone()) else {
+        return out;
+    };
+    let l = super::unbacked::without_outside(&l).unwrap_or(l);
+    let tree = crate::covered::tree_of(v);
+    let pool = |p: &Value| format!("ZFS pool {}", s(p, "name").unwrap_or_default());
+    let dm = l.arr(&["storage", "dm_devices"]);
+    let zfs = l.v.at(&["storage", "zfs"]).unwrap_or(&Value::Null);
+    let labels = zfs.arr_at(&["pools_from_labels"]);
+    let imported = zfs.arr_at(&["tools", "imported_pools"]);
+    // The LV that the thin LV FULL is a snapshot of, and its device.
+    let origin_of = |full: &str| {
+        let d = dm.iter().find(|d| raw_lv(d).as_deref() == Some(full))?;
+        let o = d.at(&["raw_volume", "why"])?.as_str()?.strip_prefix("a thin snapshot of ")?;
+        Some((o.to_string(), s(dm.iter().find(|d| raw_lv(d).as_deref() == Some(o))?, "name")?))
+    };
+    for d in l.raw_dms() {
+        let Some(full) = raw_lv(&d) else { continue };
+        let name = s(&d, "name").unwrap_or_default();
+        let why = d.str_at(&["raw_volume", "why"]).unwrap_or_default();
+        let partly = l.made_on_raw(&name).into_iter().map(|x| (x, false));
+        let whole = l.imported_on_raw(&name).into_iter().map(|x| (x, true));
+        for ((what, under), whole) in partly.chain(whole) {
+            if !matches!(under, RawUnder::Zfs) {
+                continue;
+            }
+            let has = |x: &&Value| x.arr_at(&["member_devices"]).iter().any(|m| m.as_str() == Some(&name));
+            let Some(label) = labels.iter().find(|x| pool(x) == what && has(x)) else {
+                continue;
+            };
+            let raw = format!("{full}, a raw volume ({why})");
+            let refuses = "so load would take the volume for a part of it: bko-holt load refuses this layout";
+            // (By the labels' GUID: another imported pool may have the name.)
+            let p = match label_pool(label, imported) {
+                LabelPool::NotImported | LabelPool::Namesake(_) => continue,
+                LabelPool::Imported => imported.iter().find(|p| matches!(label_pool(label, std::slice::from_ref(*p)), LabelPool::Imported)),
+                LabelPool::Aux => {
+                    out.push(format!("the labels on {raw}, are a hot spare's or a cache device's, so load would take the volume for a part of a pool: bko-holt load refuses this layout; take it out of its pool (`zpool remove`), if it is in one, and clear its labels (`zpool labelclear`); then dump and back up again"));
+                    continue;
+                }
+            };
+            let Some(p) = p else { continue };
+            let what = pool(p);
+            let n = s(p, "name").unwrap_or_default();
+            let (devs, unknown) = pool_devices(&l, p);
+            if !devs.contains(&name) {
+                let origins = std::iter::successors(origin_of(&full), |(o, _)| origin_of(o));
+                let copy = origins.take(dm.len()).any(|(_, d)| devs.contains(&d));
+                out.push(if devs.is_empty() && unknown.is_empty() {
+                    format!("the dump doesn't know the devices of {what}, but its labels are on {raw}, {refuses}; make `zpool status -P {n}` work; then dump and back up again")
+                } else if copy {
+                    format!("{what} isn't on {raw}, but its labels are, {refuses}; remove {full} (lvremove), if nothing needs it; then dump and back up again")
+                } else {
+                    format!("the dump doesn't show {what} on {raw}, but its labels are, {refuses}; see what it is (`zpool status -P {n}`) before you change it")
+                });
+                continue;
+            }
+            let fix = not_thin(&full, why).unwrap_or_else(|| format!("take {full} out of the pool (`zpool replace` or `zpool detach`)"));
+            let export = format!("if the system can do without the pool, export it (`zpool export {n}`) until the backup is made, which then has it in the volume's image");
+            let ways = match tree {
+                _ if !whole => fix,
+                None => format!("{fix}, or, {export}"),
+                // (That has none of its files otherwise.)
+                Some((os, tree)) => format!("{export} (the backup of {os} is its own tree, {tree}, and has none of the pool's files), or, if it can't, {fix}"),
+            };
+            out.push(format!("{what} is on {raw}, whose image would be written over the pool load makes there: bko-holt load refuses this layout; {ways}; then dump and back up again"));
+        }
+    }
+    out
+}
+
 impl Builder<'_> {
     /// A raw volume that assemble or format makes something on
     /// (`made_on_raw`).  Load would make that, restore its files through
@@ -1636,7 +1749,13 @@ impl Builder<'_> {
             let image = image.unwrap_or_default();
             let listed = self.opts.raw_images.as_ref();
             let missing = listed.is_some_and(|l| !l.holds(image));
-            for (what, under) in self.layout.made_on_raw(&name) {
+            let mut made = self.layout.made_on_raw(&name);
+            // (Not where no image is written: `accepted`, whose pool is made
+            // and filled as any other.)
+            if !missing && !self.accepted.contains(&format!("{vg}/{lv}")) {
+                made.extend(self.layout.imported_on_raw(&name));
+            }
+            for (what, under) in made {
                 let again = match under {
                     RawUnder::Zfs => "nothing else gives its content back",
                     _ => "the source must be dumped and backed up again",
@@ -1647,7 +1766,7 @@ impl Builder<'_> {
                     RawUnder::Inactive(g, lvs) => format!("(none of volume group {g}'s LVs on it ({}) was active when the dump was made, so the dump couldn't tell that the group uses {vg}/{lv}: activate them and dump again)", lvs.join(", ")),
                     RawUnder::Unused(g) => format!("(no LV of volume group {g} has extents on it, so no dump can tell that the group uses {vg}/{lv}, and a dump again gives the same: take it out of the group (vgreduce) before the dump)"),
                     RawUnder::Unmounted => format!("(nothing mounted the btrfs when the dump was made, so the dump couldn't tell that it uses {vg}/{lv}: mount it and dump again)"),
-                    RawUnder::Zfs => format!("(ZFS shows nothing on a pool's members, so the dump can't tell that the pool uses {vg}/{lv}, and a dump again gives the same: bko-holt load can't restore this pool)"),
+                    RawUnder::Zfs => format!("(ZFS shows nothing on a pool's members, so a dump takes {vg}/{lv} raw even with a pool on it, and a dump of the unchanged system gives the same: the dump's warning says what to change first; an older dump has no such warning: usually, remove the thin snapshots of the LV the pool is on (lvremove), if nothing needs them, then dump and back up again)"),
                 };
                 if missing {
                     let text = format!(

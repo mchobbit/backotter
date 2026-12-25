@@ -298,7 +298,8 @@ impl Builder<'_> {
         out.push(
             Cmd::new(&["sh", "-c", &check_script(&t, d)])
                 .why("the kernel and initramfs of each GRUB entry, and each deployment's checkout, base and layers, are in the restored tree; the filesystems have the UUIDs they're looked for by")
-                .warns(),
+                .warns()
+                .may_lack(&["findmnt"]),
         );
         if self.layout.uefi() && !self.opts.no_nvram {
             out.extend(self.efi_entries());

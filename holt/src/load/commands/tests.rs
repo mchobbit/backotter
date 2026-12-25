@@ -8111,6 +8111,7 @@ fn leap16_uefi_grub_through_shim() {
         closed: vec![],
         noauto_btrfs: BTreeMap::new(),
         left_empty_paths: vec![],
+        restore_options: vec![],
         hidden: crate::covered::Hidden::default(),
         moved: vec![],
         moved_globs: vec![],
@@ -11100,6 +11101,7 @@ fn zfs_create_time_properties() {
         closed: vec![],
         noauto_btrfs: BTreeMap::new(),
         left_empty_paths: vec![],
+        restore_options: vec![],
         hidden: crate::covered::Hidden::default(),
         moved: vec![],
         moved_globs: vec![],
@@ -12089,6 +12091,7 @@ fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
         closed: vec![],
         noauto_btrfs: BTreeMap::new(),
         left_empty_paths: vec![],
+        restore_options: vec![],
         hidden: crate::covered::Hidden::default(),
         moved: vec![],
         moved_globs: vec![],
@@ -13587,6 +13590,10 @@ fn odd_names_are_shown_as_they_are() {
         &renamed("anduinos2", &[], ""),
         &["--repo", "/srv/r", "--archiver", &arch],
     );
+    // What the plan asks the archiver for: the shared snapshots' too.
+    for o in ["--numeric-id", "--target-metadata", "--strict-exit", "--exact", "--clone-from"] {
+        assert!(b.restore_options.iter().any(|x| x == o), "{o}: {:?}", b.restore_options);
+    }
     // (exec.rs tells the step by these words.)
     let s = script_with(&b, " restore --help > ");
     std::fs::create_dir_all(dir.path().join("run")).unwrap();

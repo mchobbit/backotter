@@ -285,10 +285,11 @@ impl Opener<'_> {
     }
 
     /// Whether REL (/boot, /efi) is a real empty directory of the tree,
-    /// with nothing mounted on it.
+    /// with nothing mounted on it.  One that can't be listed isn't: an ESP
+    /// over it would hide its files.
     fn empty_dir(&self, rel: &str) -> bool {
         let p = format!("{}{rel}", self.o.altroot);
-        self.safe_target(rel) && !super::close::is_mounted(self.h, &p) && self.h.list(&p).is_empty()
+        self.safe_target(rel) && !super::close::is_mounted(self.h, &p) && self.h.empty(&p) == Some(true)
     }
 
     /// clr-boot-manager's ESP, as `cbm_esps` in the dump finds it: the one

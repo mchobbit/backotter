@@ -160,8 +160,17 @@ impl Tree {
     }
     /// This test's binary at its own path: load runs itself (a hidden
     /// helper such as the boot stage's `log-copy`) as
-    /// `std::env::current_exe()`, which a rescue system has installed.
+    /// `std::env::current_exe()`, which a rescue system has installed.  With
+    /// it the tools load's scripts run, those the test hasn't put in
+    /// /usr/sbin already.
     pub fn bko_holt(&self) -> &Self {
+        for p in crate::load::shtools::TOOLS {
+            if p.starts_with('/') {
+                self.file(p, "");
+            } else if !self.p(&format!("/usr/sbin/{p}")).exists() {
+                self.file(&format!("/usr/bin/{p}"), "");
+            }
+        }
         let exe = std::env::current_exe().unwrap();
         self.file(&exe.to_string_lossy(), "")
     }

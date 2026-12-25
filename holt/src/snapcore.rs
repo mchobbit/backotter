@@ -784,7 +784,13 @@ pub fn read(sys: &Sys, disks: &[Value], dm: &[Value], own: &crate::covered::OwnP
     // ubuntu-boot: the run GRUB's environment, the run-mode kernel.
     let boot_env = boot
         .as_ref()
-        .and_then(|b| sys.read_bytes(&format!("{b}/{GRUBENV}")))
+        .and_then(|b| {
+            let f = format!("{b}/{GRUBENV}");
+            sys.read_or_why(&f).unwrap_or_else(|why| {
+                sys.warn(format!("Ubuntu Core: the run grubenv {f} can't be read ({why}), so whether a kernel refresh is being tried (its kernel_status) can't be told, and a backup made during one can mix two states: see that none is under way (`snap changes`), or dump and back up again"));
+                None
+            })
+        })
         .map(|b| parse_grubenv(&b))
         .unwrap_or_default();
     let kernel_status = boot_env.some("kernel_status");
@@ -928,8 +934,13 @@ pub fn read(sys: &Sys, disks: &[Value], dm: &[Value], own: &crate::covered::OwnP
     // snapd's changes under way (a refresh mid-way): the live backup would
     // be of a system half-refreshed.
     let changes = sys
-        .run("snap", &["changes"])
+        .ask("snap", &["changes"])
         .map(|o| changes_in_progress(&o));
+    // No answer isn't "none".  Not a refusal: only snapd makes changes, and
+    // one that doesn't run makes none.
+    if changes.is_none() && sys.runs_commands() && sys.installed("snap") {
+        sys.warn("Ubuntu Core: `snap changes` gave no answer, so whether a refresh is under way can't be told, and a backup made during one can mix two states: see that none is once snapd answers, or dump and back up again");
+    }
     if let Some(c) = changes.as_ref().filter(|c| !c.is_empty()) {
         refusals.push(format!(
             "Ubuntu Core: `snap changes` shows {} change(s) in progress ({}): a refresh may be mid-way; wait until they're done (`snap refresh --hold` keeps new ones away during a backup), then dump again",

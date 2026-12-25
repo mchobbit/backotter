@@ -616,7 +616,7 @@ if [ "$p" = "$CUT" ]; then exit 1; fi
             let t = crate::testutil::TempDir::new("full-run");
             let over = Asked::new(name, "/opt", &["/top/opt"]).over;
             let line = r#"-rw 0 "f" {"type":"file","path":"/top/opt/f"}"#;
-            let body = format!("echo '{line}'; ls {} >&2; exit 0", t.path().display());
+            let body = format!("echo '{line}'; cd '{}'; ls >seen", t.path().display());
             let bin = fakes(t.path(), &[(name, body)]);
             let c = ask(&over, &[name.to_string()], name, "s");
             let (globs, out) = asked(t.path(), "**\n", &[&c], &bin);
@@ -624,6 +624,10 @@ if [ "$p" = "$CUT" ]; then exit 1; fi
                 out.status.success() && globs.contains("!/opt/**"),
                 "{out:?}"
             );
+            // (The archiver says what is there while it lists.)
+            let there = std::fs::read_to_string(t.path().join("seen")).unwrap();
+            assert!(there.lines().any(|l| l == "restore.ls.err"), "{there}");
+            assert!(!there.lines().any(|l| l == "restore.ls"), "{there}");
             let kept = t.path().join("restore.ls.names");
             std::os::unix::fs::symlink("/dev/full", &kept).unwrap();
             let (globs, out) = asked(t.path(), "**\n", &[&c], &bin);

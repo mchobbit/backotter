@@ -1590,7 +1590,10 @@ test fail.  After the second review 22 more, in the rules that it changed.  Seve
 first.  Three only a random machine beyond the first 1,500 would have shown; two are about a
 second btrfs that the backup has no files from; and nothing tested what is said of a btrfs
 without the log, nor `verify`'s new check.  Each has a test now, and each of the 22 makes at
-least one fail.
+least one fail.  For what was mounted on top of a file system it was 21.  Without the call
+that tells of it 12 tests fail, among them the second and the random machines.  One passed at
+first: that a btrfs is told of twice.  It has a test now, and each of the 21 makes at least one
+fail.
 
 ### Failures
 

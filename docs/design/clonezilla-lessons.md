@@ -123,7 +123,8 @@ CL8 first.
     load's plan has a `not_restored` WARNING note (load/unbacked.rs); an
     own-tree system's other disk is a plan problem with `--leave-out-disk`,
     as SteamOS's (since 2026-12-24 also one that the backup has a raw
-    volume's image of, where a filesystem beside it was mounted). ESPs
+    volume's image of, where a filesystem beside it was mounted, and since
+    2026-12-25 where a ZFS pool beside it was imported). ESPs
     and unmounted LVs are left out of that note (the boot stage refills
     an ESP; such an LV has its own), but for an ESP that fstab has at
     /boot, the kernels on it; a mounted LV that isn't in an own tree has

@@ -40,6 +40,7 @@ mod in_place;
 mod layers;
 mod lost_halves;
 mod net;
+mod pools;
 
 /// The plan's notes that a filesystem comes back with nothing in it
 /// (`not_restored`).

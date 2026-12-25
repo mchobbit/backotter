@@ -595,9 +595,9 @@ hand, then `--only boot`.
   active, makes that LV raw too.  On a system whose backup is its own
   partitions (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core), such an image
   is all that a backup has of a data disk: where a filesystem was mounted
-  beside the LV, `load` refuses that disk, as it would come back empty, until
-  `--leave-out-disk` names it; the image isn't written then
-  (`src/load/unbacked.rs`).  A partition of your own on the system's disk
+  beside the LV, or a ZFS pool imported, `load` refuses that disk, as it would
+  come back empty, until `--leave-out-disk` names it; the image isn't written
+  then (`src/load/unbacked.rs`).  A partition of your own on the system's disk
   (KDE Linux, Tiny Hat, Ubuntu Core) isn't in the backup either, mounted or
   not: it comes back empty, `dump` warns of it, and `load` refuses to erase it
   on the source's own disk unless `--accept-empty` names it, whatever its type

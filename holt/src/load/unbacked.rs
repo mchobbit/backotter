@@ -44,7 +44,8 @@
 //!     untouched (`other_disk_problems`; layout.rs `leave_out_disks`).  So
 //!     is one that the backup has only raw volumes' images of, where a
 //!     filesystem beside them was mounted (the user's call of 2026-12-24;
-//!     `outside`).
+//!     `outside`), or a ZFS pool there was imported, with a dataset of it
+//!     mounted or not (the user, 2026-12-25).
 //!
 //! `SteamOS` has its own of both (load/steamos.rs `steamos_layout_problems`).
 //! An LV mounted nowhere has its own note (rawvol.rs `unmounted_lv_note`),
@@ -164,9 +165,9 @@ pub(crate) fn holds_no_source(layout: &Layout, devs: &[String], disk: &str) -> b
 /// files on them aren't in the backup:
 ///   - those that hold none of its sources (`holds_no_source`);
 ///   - those whose only sources are raw volumes (a virtual machine's disk on
-///     LVM), where a filesystem beside them was mounted: it would come back
-///     empty.  With nothing mounted there, what a backup of that disk can
-///     have is in this one, and it is made.
+///     LVM), where a filesystem beside them was mounted, or a ZFS pool
+///     imported: it would come back empty.  With neither there, what a
+///     backup of that disk can have is in this one, and it is made.
 ///
 /// Disks that can only be left out together (`Layout::tied_disks`) are named
 /// together.  With one of the tree's own among them there is no way out, and
@@ -179,7 +180,7 @@ pub(crate) fn outside(layout: &Layout) -> Vec<String> {
     let empty = |d: &str| {
         let d = [d.to_string()];
         holds_no_source(layout, &devs, &d[0])
-            || lost.iter().any(|(on, _)| layout.on_disks(&on[0], &d, 0))
+            || lost.iter().any(|x| layout.on_disks(&x.on[0], &d, 0))
     };
     let used: Vec<&str> = layout
         .disks
@@ -341,17 +342,28 @@ fn in_an_image(layout: &Layout, raw: &[String], dev: &str, depth: usize) -> bool
             && under.iter().all(|x| in_an_image(layout, raw, x, depth + 1)))
 }
 
-/// The filesystems that were mounted when an own-tree system's dump was made
-/// but that no source of the backup is on: the devices of each (a btrfs's
-/// all), and where it was mounted.  Not one that was read at the tree's own
-/// place (load/covered.rs), or that is inside a raw volume's image; an ESP
-/// only with ESPS (the module doc).
-fn mounted_outside(layout: &Layout, esps: bool) -> Vec<(Vec<String>, Vec<String>)> {
+/// A filesystem or ZFS pool of `mounted_outside`.
+struct Lost {
+    /// Its devices (a btrfs's or a pool's all; never none).
+    on: Vec<String>,
+    /// Where it was mounted; empty: a pool with no dataset mounted.
+    at: Vec<String>,
+    /// The pool's name.
+    pool: Option<String>,
+}
+
+/// The filesystems that were mounted, and the ZFS pools that were imported,
+/// when an own-tree system's dump was made but that no source of the backup is
+/// on.  Not one that was read at the tree's own place (load/covered.rs), or
+/// that is inside a raw volume's image; an ESP only with ESPS (the module doc).
+/// Nor a pool that the dump knows no device of, which load can't make and
+/// refuses on any system.
+fn mounted_outside(layout: &Layout, esps: bool) -> Vec<Lost> {
     let v = &layout.v;
     let sources = source_devices(layout);
     let raw = raw_volumes(layout);
     let hidden = crate::covered::Hidden::of(v);
-    let mut out: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    let mut out: Vec<Lost> = Vec::new();
     for e in layout.arr(&["storage", "mounts"]) {
         let devs = crate::covered::devices(v, e);
         let devs: Vec<String> = devs.iter().map(ToString::to_string).collect();
@@ -365,9 +377,23 @@ fn mounted_outside(layout: &Layout, esps: bool) -> Vec<(Vec<String>, Vec<String>
         {
             continue;
         }
-        match out.iter_mut().find(|(d, _)| d.contains(&devs[0])) {
-            Some((_, all)) => all.push(at),
-            None => out.push((devs, vec![at])),
+        match out.iter_mut().find(|x| x.on.contains(&devs[0])) {
+            Some(x) => x.at.push(at),
+            None => out.push(Lost {
+                on: devs,
+                at: vec![at],
+                pool: None,
+            }),
+        }
+    }
+    // (The mount of a dataset names no device.)
+    for p in layout.arr(&["storage", "zfs", "tools", "imported_pools"]) {
+        let (on, _) = super::commands::pool_devices(layout, p);
+        if !on.iter().all(|d| in_an_image(layout, &raw, d, 0)) {
+            let name = s(p, "name").unwrap_or_default();
+            let at = layout.pool_mounts(&name);
+            let pool = Some(name);
+            out.push(Lost { on, at, pool });
         }
     }
     out
@@ -464,8 +490,8 @@ pub(crate) fn extra_at(layout: &Layout, src: &str) -> Option<Vec<String>> {
         return None;
     }
     let mut outside = mounted_outside(layout, true).into_iter();
-    if let Some((_, at)) = outside.find(|(on, _)| on.iter().any(|d| d == src)) {
-        return Some(at);
+    if let Some(x) = outside.find(|x| x.on.iter().any(|d| d == src)) {
+        return Some(x.at);
     }
     // One read at a place of the tree's own is mounted too; and what is on a
     // device with holders isn't a filesystem's files.
@@ -2160,11 +2186,8 @@ impl Builder<'_> {
             ("their", "their targets", "the disks")
         };
         let mut lost = mounted_outside(self.layout, false);
-        lost.retain(|(on, _)| self.layout.on_disks(&on[0], &names, 0));
-        let lost: Vec<String> = lost
-            .iter()
-            .map(|(on, at)| self.lost_mount(on, at))
-            .collect();
+        lost.retain(|x| self.layout.on_disks(&x.on[0], &names, 0));
+        let lost: Vec<String> = lost.iter().map(|x| self.lost_mount(x)).collect();
         let empty = if lost.is_empty() {
             String::new()
         } else {
@@ -2186,22 +2209,26 @@ impl Builder<'_> {
         ))
     }
 
-    /// The filesystem on the devices ON that was mounted at each of AT
-    /// (`mounted_outside`), within a sentence.
-    fn lost_mount(&self, on: &[String], at: &[String]) -> String {
+    /// What was in use on its devices (`mounted_outside`), within a sentence.
+    fn lost_mount(&self, Lost { on, at, pool }: &Lost) -> String {
         let c = self.layout.content(&on[0]);
         let of = |k: &str| c.and_then(|c| s(c, k));
-        let ty = of("type").unwrap_or_else(|| "filesystem".into());
-        let label = of("label").map(|l| format!(" \"{l}\"")).unwrap_or_default();
+        let what = pool.as_ref().map(|p| format!("ZFS pool {p}"));
+        let what = what.unwrap_or_else(|| {
+            let ty = of("type").unwrap_or_else(|| "filesystem".into());
+            let label = of("label").map(|l| format!(" \"{l}\"")).unwrap_or_default();
+            ty + &label
+        });
+        let was = if at.is_empty() {
+            "imported".to_string()
+        } else {
+            format!("mounted at {}", at.join(", "))
+        };
         let on = on
             .iter()
             .map(|d| self.lv_name(d).unwrap_or_else(|| d.clone()));
         let on: Vec<String> = on.collect();
-        format!(
-            "the {ty}{label} on {}, which was mounted at {}",
-            on.join(" and "),
-            at.join(", ")
-        )
+        format!("the {what} on {}, which was {was}", on.join(" and "))
     }
 
     /// SRC, a filesystem C format makes, when no backup source has it:

@@ -1444,6 +1444,16 @@ impl Layout {
         }
     }
 
+    /// Where the datasets of the ZFS pool NAME were mounted.
+    pub(crate) fn pool_mounts(&self, name: &str) -> Vec<String> {
+        let mounts = self.arr(&["storage", "mounts"]).iter();
+        mounts
+            .filter(|m| s(m, "fstype").as_deref() == Some("zfs"))
+            .filter(|m| s(m, "source").is_some_and(|x| x.split('/').next() == Some(name)))
+            .filter_map(|m| s(m, "target"))
+            .collect()
+    }
+
     /// Takes the ZFS pools on the disks OUT out of V (this layout's JSON),
     /// imported or known by their labels alone, and adds their volumes (zdN)
     /// to OUT, for `drop_disks`.  Only where the backup is the system's own
@@ -1488,13 +1498,7 @@ impl Layout {
                 split(&name, &kept);
                 continue;
             }
-            let mounts = self.arr(&["storage", "mounts"]).iter();
-            let at: Vec<String> = mounts
-                .filter(|m| s(m, "fstype").as_deref() == Some("zfs"))
-                .filter(|m| s(m, "source").is_some_and(|x| pool_part(&x) == name))
-                .filter_map(|m| s(m, "target"))
-                .collect();
-            note(&name, &on, &at);
+            note(&name, &on, &self.pool_mounts(&name));
             for (zvol, _) in zvols_of(self, &name) {
                 let parts = self.device(&zvol).and_then(|d| d.get("partitions"));
                 let parts = parts.and_then(Value::as_array).into_iter().flatten();

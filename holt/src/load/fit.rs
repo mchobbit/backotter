@@ -900,24 +900,32 @@ fn above(v: &Value, devs: &[String]) -> Vec<String> {
     out
 }
 
-/// The dump's mount of what's on source device DEV (vda3), or else of what
-/// sits on it (a LUKS mapping, an LV, an array), nearest first and the
-/// shortest mount point of those: None where nothing on it was mounted.
-fn mount_entry<'a>(v: &'a Value, dev: &str) -> Option<&'a Value> {
-    let mounts: Vec<&Value> = v
-        .at(&["storage", "mounts"])
+/// The dump's mounts, and whether another hid each: then its size and the space
+/// in use there are those of what was seen in its place.
+fn mounts(v: &Value) -> impl Iterator<Item = (&Value, bool)> {
+    let hidden = super::elsewhere::taken_for_hidden(v);
+    v.at(&["storage", "mounts"])
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .collect();
+        .enumerate()
+        .map(move |(i, m)| (m, hidden.contains(&i)))
+}
+
+/// The dump's mount of what's on source device DEV (vda3), or else of what
+/// sits on it (a LUKS mapping, an LV, an array), nearest first and the
+/// shortest mount point of those, one that was hidden last, and whether it was:
+/// None where nothing on it was mounted.
+fn mount_entry<'a>(v: &'a Value, dev: &str) -> Option<(&'a Value, bool)> {
+    let mounts: Vec<(&Value, bool)> = mounts(v).collect();
     let mut level = vec![dev.to_string()];
     for _ in 0..5 {
         let here = mounts
             .iter()
-            .filter(|m| s(m, "device").is_some_and(|d| level.contains(&d)))
-            .min_by_key(|m| s(m, "target").map_or(usize::MAX, |t| t.len()));
+            .filter(|(m, _)| s(m, "device").is_some_and(|d| level.contains(&d)))
+            .min_by_key(|(m, hidden)| (*hidden, s(m, "target").map_or(usize::MAX, |t| t.len())));
         if let Some(m) = here {
-            return Some(m);
+            return Some(*m);
         }
         level = above(v, &level);
         if level.is_empty() {
@@ -929,7 +937,13 @@ fn mount_entry<'a>(v: &'a Value, dev: &str) -> Option<&'a Value> {
 
 /// Where what's on source device DEV was mounted (`mount_entry`).
 pub fn mount_of(v: &Value, dev: &str) -> Option<String> {
-    mount_entry(v, dev).and_then(|m| s(m, "target"))
+    mount_entry(v, dev).and_then(|(m, _)| s(m, "target"))
+}
+
+/// The space in use there; None too where every mount of it was hidden.
+pub fn used_at_mount(v: &Value, dev: &str) -> Option<u64> {
+    let (m, hidden) = mount_entry(v, dev)?;
+    u(m, "used_bytes").filter(|_| !hidden)
 }
 
 /// The one pool of POOLS (`pools_from_labels` or `imported_pools`) that
@@ -1328,7 +1342,6 @@ pub fn verdict(v: &Value, disk: &str, node: &str, size_bytes: u64) -> Verdict {
         .max(512);
     let (src, new) = (source_size(v, disk), size_bytes - size_bytes % sector);
     let big = largest(v, disk);
-    let at = big.as_ref().and_then(|(n, _, _)| mount_entry(v, n));
     let mut out = Verdict {
         source: disk.to_string(),
         verdict: "same",
@@ -1336,12 +1349,12 @@ pub fn verdict(v: &Value, disk: &str, node: &str, size_bytes: u64) -> Verdict {
         fill: false,
         change_pct: None,
         partition: big.as_ref().map(|b| b.0.clone()),
-        mount: at.and_then(|m| s(m, "target")),
+        mount: big.as_ref().and_then(|b| mount_of(v, &b.0)),
         old_bytes: big.as_ref().map(|b| b.2),
         new_bytes: None,
-        used_bytes: at
-            .and_then(|m| u(m, "used_bytes"))
-            .or_else(|| big.as_ref().and_then(|b| used_beyond_mounts(v, &b.0))),
+        used_bytes: big
+            .as_ref()
+            .and_then(|b| used_at_mount(v, &b.0).or_else(|| used_beyond_mounts(v, &b.0))),
         margin_bytes: None,
         needed_bytes: None,
         most_bytes: None,
@@ -2792,17 +2805,11 @@ impl One<'_> {
         Ok(())
     }
 
-    /// What a filesystem holds and what it has free: the mount the dump
-    /// recorded, else the superblock's own free blocks.
+    /// What a filesystem holds and what it has free: a mount the dump
+    /// recorded, but for a hidden one, else the superblock's own free blocks.
     fn usage(&self, dev: &str, c: &Value) -> Option<(u64, u64)> {
-        for m in self
-            .v
-            .at(&["storage", "mounts"])
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            if s(m, "device").as_deref() == Some(dev) {
+        for (m, hidden) in mounts(self.v) {
+            if !hidden && s(m, "device").as_deref() == Some(dev) {
                 if let (Some(size), Some(used)) = (u(m, "size_bytes"), u(m, "used_bytes")) {
                     return Some((used, size.saturating_sub(used)));
                 }

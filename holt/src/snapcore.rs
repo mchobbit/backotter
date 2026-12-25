@@ -559,8 +559,9 @@ fn boot_areas(sys: &Sys, disk: &Value) -> Result<Value, String> {
 }
 
 /// boot.snapcore of a running Ubuntu Core.  DISKS and DM are the dump's
-/// storage.disks and `storage.dm_devices`.
-pub fn read(sys: &Sys, disks: &[Value], dm: &[Value]) -> Dump {
+/// storage.disks and `storage.dm_devices`; OWN tells whether another disk is
+/// over one of the four.
+pub fn read(sys: &Sys, disks: &[Value], dm: &[Value], own: &crate::covered::OwnPlaces<'_>) -> Dump {
     let (found, mut refusals) = find(disks, dm);
     let get = |name: &str| found.iter().find(|(r, _)| r.name == name).map(|(_, f)| f);
     for r in ROLES {
@@ -568,7 +569,9 @@ pub fn read(sys: &Sys, disks: &[Value], dm: &[Value]) -> Dump {
             refusals.push(format!("Ubuntu Core: no partition is named {} (the pc gadget's four are ubuntu-seed, ubuntu-boot, ubuntu-save and ubuntu-data)", r.partlabel));
         }
     }
-    // Each role's filesystem at its run-mode mount point.
+    // Each role's filesystem at its run-mode mount point.  One that another
+    // disk hides there isn't read.
+    let mut hidden = Vec::new();
     let mut parts = Vec::new();
     let mut sources = Vec::new();
     let mut luks = Vec::new();
@@ -591,6 +594,11 @@ pub fn read(sys: &Sys, disks: &[Value], dm: &[Value]) -> Dump {
         if !there && !locked {
             refusals.push(format!("Ubuntu Core: {} ({}) isn't mounted at {}: dump runs in Ubuntu Core's run mode, where snap-bootstrap mounts it there", r.partlabel, f.device(), r.at));
         }
+        let dev = f.fs().and_then(|v| Found::s(v, &["name"]));
+        if let Some(why) = dev.and_then(|d| own.refusal("Ubuntu Core", d, r.at)) {
+            refusals.push(why);
+            hidden.push(r.name);
+        }
         let fstype = f.fs_s("type").unwrap_or_default();
         let uuid = f.fs_s("uuid");
         if let Some(node) = f.node() {
@@ -600,11 +608,7 @@ pub fn read(sys: &Sys, disks: &[Value], dm: &[Value]) -> Dump {
             sources.push(BackupSource {
                 path: r.at.to_string(),
                 from: there.then(|| r.at.to_string()),
-                device: f
-                    .fs()
-                    .and_then(|v| v.get("name"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
+                device: dev.map(str::to_string),
                 fstype: fstype.clone(),
                 source: node,
                 subvol: None,
@@ -682,6 +686,7 @@ pub fn read(sys: &Sys, disks: &[Value], dm: &[Value]) -> Dump {
     }
     let base = |name: &str| {
         get(name)
+            .filter(|_| !hidden.contains(&name))
             .filter(|f| {
                 f.mounted_at()
                     .iter()
@@ -779,7 +784,13 @@ pub fn read(sys: &Sys, disks: &[Value], dm: &[Value]) -> Dump {
     // ubuntu-boot: the run GRUB's environment, the run-mode kernel.
     let boot_env = boot
         .as_ref()
-        .and_then(|b| sys.read_bytes(&format!("{b}/{GRUBENV}")))
+        .and_then(|b| {
+            let f = format!("{b}/{GRUBENV}");
+            sys.read_or_why(&f).unwrap_or_else(|why| {
+                sys.warn(format!("Ubuntu Core: the run grubenv {f} can't be read ({why}), so whether a kernel refresh is being tried (its kernel_status) can't be told, and a backup made during one can mix two states: see that none is under way (`snap changes`), or dump and back up again"));
+                None
+            })
+        })
         .map(|b| parse_grubenv(&b))
         .unwrap_or_default();
     let kernel_status = boot_env.some("kernel_status");
@@ -923,8 +934,13 @@ pub fn read(sys: &Sys, disks: &[Value], dm: &[Value]) -> Dump {
     // snapd's changes under way (a refresh mid-way): the live backup would
     // be of a system half-refreshed.
     let changes = sys
-        .run("snap", &["changes"])
+        .ask("snap", &["changes"])
         .map(|o| changes_in_progress(&o));
+    // No answer isn't "none".  Not a refusal: only snapd makes changes, and
+    // one that doesn't run makes none.
+    if changes.is_none() && sys.runs_commands() && sys.installed("snap") {
+        sys.warn("Ubuntu Core: `snap changes` gave no answer, so whether a refresh is under way can't be told, and a backup made during one can mix two states: see that none is once snapd answers, or dump and back up again");
+    }
     if let Some(c) = changes.as_ref().filter(|c| !c.is_empty()) {
         refusals.push(format!(
             "Ubuntu Core: `snap changes` shows {} change(s) in progress ({}): a refresh may be mid-way; wait until they're done (`snap refresh --hold` keeps new ones away during a backup), then dump again",

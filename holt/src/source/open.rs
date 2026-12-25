@@ -2656,11 +2656,45 @@ impl<'a> Opener<'a> {
 
     // ZFS ------------------------------------------------------------------
 
-    /// The pool member DEV's own ID, from its first label.
-    fn zfs_vdev(&self, dev: &str) -> Option<String> {
+    /// What the pool member DEV's first label says of it and its pool.
+    fn zfs_label(&self, dev: &str) -> Option<Value> {
         let b = self.h.read_dev(dev, 512 << 10)?;
         let c = crate::probe::zfs::probe(&crate::bytes::MemSource(b))?;
-        c.details.build().get_str("vdev_guid").map(str::to_string)
+        Some(c.details.build())
+    }
+
+    /// Those of MEMBERS that are of none of POOLS, the pools `zpool import`
+    /// lists (it passes over a destroyed one, and one imported already),
+    /// into `unmounted`: nothing on them is opened.  Not a spare or a cache
+    /// device, which holds no files of its own, nor a disk with partitions:
+    /// what labels it shows are its last one's, or left from before them.
+    fn zfs_unlisted(&mut self, members: &[String], pools: &[parse::ScanPool]) {
+        for m in members {
+            if self.dev(m).is_some_and(|d| !d.children.is_empty()) {
+                continue;
+            }
+            let why = if let Some(l) = self.zfs_label(m) {
+                let is = |k: &str| l.get_str(k).unwrap_or("?").to_string();
+                let (id, state) = (is("pool_guid"), is("pool_state"));
+                if matches!(state.as_str(), "spare" | "l2cache") || pools.iter().any(|p| p.id == id) {
+                    continue;
+                }
+                format!(
+                    "it is of ZFS pool {} (ID {id}, {state}), which zpool import doesn't list: not opened, not backed up",
+                    is("pool_name")
+                )
+            } else {
+                "its ZFS label can't be read, so whether a pool opened here has it can't be told: if none has, it is not backed up".into()
+            };
+            self.unmounted.push(
+                Obj::new()
+                    .set("kind", "filesystem")
+                    .set("name", m.as_str())
+                    .set("fstype", "zfs_member")
+                    .set("why", why)
+                    .build(),
+            );
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2678,9 +2712,11 @@ impl<'a> Opener<'a> {
         // nothing.  (A disk's label may be its last partition's too.)
         let mut seen: Vec<(&String, String)> = Vec::new();
         for m in &members {
-            let Some(id) = self.zfs_vdev(m) else {
+            let label = self.zfs_label(m);
+            let Some(id) = label.as_ref().and_then(|l| l.get_str("vdev_guid")) else {
                 continue;
             };
+            let id = id.to_string();
             let on = |a: &str, b: &String| self.dev(a).is_some_and(|d| d.children.contains(b));
             if let Some((a, _)) = seen
                 .iter()
@@ -2822,6 +2858,7 @@ impl<'a> Opener<'a> {
                     .build(),
             );
         }
+        self.zfs_unlisted(&members, &pools);
         self.settle();
         self.keystores()?;
         self.zfs_keys()
@@ -5081,15 +5118,19 @@ impl<'a> Opener<'a> {
             let got = self.probe(
                 &["mount", "-t", "zfs", "-o", opts, ds, &probe],
                 &probe,
-                |s| s.h.list(&probe).is_empty(),
+                |s| s.h.empty(&probe),
             )?;
             match got {
-                Some(true) => self.note(format!(
+                Some(Some(true)) => self.note(format!(
                     "ZFS {ds} ({what}) isn't mounted and holds no files: nothing to back up"
                 )),
-                Some(false) => unmounted(
+                Some(Some(false)) => unmounted(
                     self,
                     format!("{what}: not mounted, not backed up; it holds files"),
+                ),
+                Some(None) => unmounted(
+                    self,
+                    format!("{what}: not mounted, not backed up; its files can't be listed, so whether it holds any can't be told"),
                 ),
                 None => unmounted(
                     self,
@@ -5391,7 +5432,8 @@ impl<'a> Opener<'a> {
             if hidden.iter().any(|h| below(rel, &h.2)) {
                 continue;
             }
-            let files = !self.h.list(mp).is_empty();
+            // (Not to be listed counts as holding some.)
+            let files = self.h.empty(mp) != Some(true);
             self.note(format!(
                 "{}ZFS {ds}'s mount point {rel} isn't a directory on fstab's {file} ({src}), so the installed system mounts {file} over it: mounted before {file}, as there, its files are hidden under {file}{}",
                 if files { "WARNING: " } else { "" },

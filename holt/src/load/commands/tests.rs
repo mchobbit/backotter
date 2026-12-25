@@ -7423,7 +7423,7 @@ fn no_step_shows_the_repositorys_password() {
         ),
         (
             "rclone::smb,host=hyrule,pass=Tr1f@0rce w1sdom:castle",
-            "rclone::smb,host=hyrule,pass=REDACTED:castle",
+            "rclone::smb,host=hyrule,pass=REDACTED",
         ),
     ];
     let dump = |guest: &str| {
@@ -8091,6 +8091,7 @@ fn leap16_uefi_grub_through_shim() {
     };
     let b = Builder {
         layout: &l,
+        dumped: &l,
         opts: &o,
         names: Names {
             layout: &l,
@@ -8134,6 +8135,12 @@ fn leap16_uefi_grub_through_shim() {
         closed: vec![],
         noauto_btrfs: BTreeMap::new(),
         left_empty_paths: vec![],
+        restore_options: vec![],
+        hidden: crate::covered::Hidden::default(),
+        moved: vec![],
+        moved_globs: vec![],
+        moved_dirs: vec![],
+        last: crate::load::landing::Last::default(),
     };
     assert_eq!(b.bootloader_id(), "opensuse");
     assert_eq!(
@@ -11074,6 +11081,7 @@ fn zfs_create_time_properties() {
     let m = Mapping::default();
     let mut b = Builder {
         layout: &l,
+        dumped: &l,
         opts: &o,
         names: Names {
             layout: &l,
@@ -11117,6 +11125,12 @@ fn zfs_create_time_properties() {
         closed: vec![],
         noauto_btrfs: BTreeMap::new(),
         left_empty_paths: vec![],
+        restore_options: vec![],
+        hidden: crate::covered::Hidden::default(),
+        moved: vec![],
+        moved_globs: vec![],
+        moved_dirs: vec![],
+        last: crate::load::landing::Last::default(),
     };
     let props = b.ds_props(&ds, false);
     assert!(
@@ -11491,7 +11505,6 @@ fn sfdisk_script_refuses_what_would_break_a_line() {
         bootable: false,
         extended: false,
         logical: false,
-        in_place: None,
         content: Value::Null,
     };
     let disk = |kind: TableKind, id: Option<&str>, p: Part| Disk {
@@ -11593,7 +11606,6 @@ fn sfdisk_script_keeps_a_gpts_tail_on_a_bigger_disk() {
             bootable: false,
             extended: false,
             logical: false,
-            in_place: None,
             content: Value::Null,
         }],
         content: Value::Null,
@@ -11668,7 +11680,6 @@ fn sfdisk_names_set_from_argv() {
             bootable: false,
             extended: false,
             logical: false,
-            in_place: None,
             content: Value::Null,
         })
         .collect();
@@ -12082,6 +12093,7 @@ fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
     };
     let mut b = Builder {
         layout: &l,
+        dumped: &l,
         opts: &o,
         names: Names {
             layout: &l,
@@ -12125,6 +12137,12 @@ fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
         closed: vec![],
         noauto_btrfs: BTreeMap::new(),
         left_empty_paths: vec![],
+        restore_options: vec![],
+        hidden: crate::covered::Hidden::default(),
+        moved: vec![],
+        moved_globs: vec![],
+        moved_dirs: vec![],
+        last: crate::load::landing::Last::default(),
     };
     let mut out = vec![];
     b.vg(vg, &mut out);
@@ -13618,6 +13636,10 @@ fn odd_names_are_shown_as_they_are() {
         &renamed("anduinos2", &[], ""),
         &["--repo", "/srv/r", "--archiver", &arch],
     );
+    // What the plan asks the archiver for: the shared snapshots' too.
+    for o in ["--numeric-id", "--target-metadata", "--strict-exit", "--exact", "--clone-from"] {
+        assert!(b.restore_options.iter().any(|x| x == o), "{o}: {:?}", b.restore_options);
+    }
     // (exec.rs tells the step by these words.)
     let s = script_with(&b, " restore --help > ");
     std::fs::create_dir_all(dir.path().join("run")).unwrap();

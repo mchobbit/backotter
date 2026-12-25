@@ -817,6 +817,19 @@ fn guix_bios_guest() {
     let x = run(&t, true, guix_bios_runner());
     assert!(x.at(&["boot", "store", "core_img_part"]).unwrap().is_null());
     assert!(guix_plan(&x, &[]).problems.is_empty());
+    // One that can't be read (a directory in its place): the same, with why.
+    let t = guix_bios();
+    std::fs::remove_file(t.p("/boot/grub/i386-pc/core.img")).unwrap();
+    t.dir("/boot/grub/i386-pc/core.img");
+    let x = run(&t, true, guix_bios_runner());
+    assert!(
+        arr(&x, &["warnings"]).iter().any(|w| w
+            .as_str()
+            .unwrap_or("")
+            .starts_with("Guix: /boot/grub/i386-pc/core.img can't be read (")),
+        "{:?}",
+        x.get("warnings")
+    );
     // One that isn't GRUB's: none, and a warning.
     let t = guix_bios();
     t.file("/boot/grub/i386-pc/core.img", vec![0u8; 4096]);

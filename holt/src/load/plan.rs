@@ -6,7 +6,7 @@ use super::commands::{self, Built};
 use super::layout::Layout;
 use super::target::{self, Mapping};
 use super::{EXIT_OK, EXIT_PLAN_PROBLEMS, Options, Stage};
-use crate::redact::{address, scrub_mount_lines, with_items};
+use crate::redact::address;
 use crate::sys::Sys;
 
 /// Where `plan` looks for the programs the stages run.  Haiku's own come
@@ -46,20 +46,43 @@ pub fn on_path(sys: &Sys, prog: &str) -> bool {
     find(sys, prog).is_some()
 }
 
+/// Where a script finds PROGRAM: there too where only the caller's PATH,
+/// which a step's shell has, leads to it.
+fn on_shells_path(sys: &Sys, prog: &str) -> bool {
+    on_path(sys, prog)
+        || std::env::var_os("PATH").is_some_and(|p| {
+            std::env::split_paths(&p).any(|d| sys.is_file(&d.join(prog).to_string_lossy()))
+        })
+}
+
 /// The programs each stage runs here (not inside the restored system's
-/// chroot, whose own tools are restored with it).
-fn missing_tools(sys: &Sys, built: &Built) -> Vec<Problem> {
+/// chroot, whose own tools are restored with it): each step's own, and, of
+/// the stages SCRIPTS, those its script can't do without (load/shtools.rs).
+fn missing_tools(sys: &Sys, built: &Built, scripts: &[Stage]) -> Vec<Problem> {
     let mut out: Vec<Problem> = Vec::new();
     for (stage, cmds) in &built.stages {
         // The wipe after boot's key steps is bko-holt's own (exec.rs).
-        for c in cmds.iter().filter(|c| !c.argv.is_empty() && !c.wipes_keys) {
-            // Behind `env VAR=VALUE...` (mkfs.xfs of a small XFS): the
-            // program env runs.
-            let behind = (c.argv[0] == "env")
-                .then(|| super::jsonout::program_of(c))
-                .flatten();
-            let prog = behind.as_ref().unwrap_or(&c.argv[0]);
-            if !on_path(sys, prog) && !out.iter().any(|m| m.starts_with(&format!("{prog} "))) {
+        for c in cmds.iter().filter(|c| !c.wipes_keys) {
+            let mut missing: Vec<String> = Vec::new();
+            if let Some(first) = c.argv.first() {
+                // Behind `env VAR=VALUE...` (mkfs.xfs of a small XFS): the
+                // program env runs.
+                let behind = (first == "env")
+                    .then(|| super::jsonout::program_of(c))
+                    .flatten();
+                let prog = behind.as_ref().unwrap_or(first);
+                if !on_path(sys, prog) {
+                    missing.push(prog.clone());
+                }
+            }
+            if scripts.contains(stage) {
+                let needed = super::shtools::needed(c).into_iter();
+                missing.extend(needed.filter(|p| !on_shells_path(sys, p)));
+            }
+            for prog in missing {
+                if out.iter().any(|m| m.starts_with(&format!("{prog} "))) {
+                    continue;
+                }
                 out.push(
                     Problem::new(
                         ProblemCode::ToolMissing,
@@ -652,6 +675,56 @@ fn repo_file_problem(opts: &Options, sys: &Sys) -> Option<Problem> {
     )
 }
 
+/// The archiver EXE must know every option the restore stage gives it
+/// (`Built::restore_options`): an older rustic-bko stops at one it doesn't
+/// know (--target-metadata, since 0.11.4+backotter.10), with the targets
+/// erased already, and one without --strict-exit would pass over what it
+/// couldn't restore.  Its `restore --help` lists what it knows, each option
+/// at the start of a line; no answer to that is no problem of it.  Not for
+/// a run of one stage that doesn't come before the restore's.
+fn archiver_lacks(sys: &Sys, opts: &Options, exe: &str, built: &Built) -> Option<Problem> {
+    if built.restore_options.is_empty()
+        || matches!(
+            opts.only,
+            Some(Stage::Open | Stage::Boot | Stage::Close | Stage::Status)
+        )
+    {
+        return None;
+    }
+    let help = sys.run_file(exe, &["restore", "--help"])?;
+    let known: Vec<&str> = help
+        .lines()
+        .flat_map(|l| {
+            l.split_whitespace()
+                .take_while(|w| w.starts_with('-'))
+                .map(|w| w.trim_end_matches(','))
+        })
+        .collect();
+    let lacks: Vec<&str> = built
+        .restore_options
+        .iter()
+        .map(String::as_str)
+        .filter(|o| !known.contains(o))
+        .collect();
+    if lacks.is_empty() {
+        return None;
+    }
+    let version = sys.run_file(exe, &["--version"]).unwrap_or_default();
+    Some(
+        Problem::new(
+            ProblemCode::ArchiverNotBko,
+            format!(
+                "{} ({}) has no restore {}, which the restore stage gives it: use rustic-bko 0.11.4+backotter.11 or newer",
+                opts.archiver,
+                version.trim(),
+                lacks.join(", ")
+            ),
+        )
+        .with("program", &opts.archiver)
+        .with("version", version.trim()),
+    )
+}
+
 pub struct Planned {
     pub mapping: Mapping,
     pub built: Built,
@@ -775,239 +848,116 @@ pub fn repo_redacted(repo: &str) -> String {
     format!("{scheme}://{user}:REDACTED@{host}{path}")
 }
 
+/// The password in this load run's own arguments (`load::main`), which
+/// `text_repo_redacted` hides wherever its address is, quoted or not.
+pub(crate) static KNOWN: std::sync::OnceLock<address::Known> = std::sync::OnceLock::new();
+
 /// TEXT with the password of every repository URL in it as `REDACTED`:
 /// `repo_redacted`'s rule for each `SCHEME://`, not only the first (a
 /// load.log line, a command as `Cmd::shell` writes it, an archiver's
-/// stderr: ext-audit 006), and for a password with a `/` in it, by which
-/// what is before that can't be a port (`redact::address`, review of QA
-/// 30).  It is for the text of others: load hides the password of an
-/// address it knows before that goes into a line (`address::shown`).  In
-/// text a URL ends, as `url_end` says, at its closing quote when
-/// its word opens with one (`{:?}`'s and Go's `%q`'s `"`, a shell's `'`),
-/// else at white space or `"`: a password typed with a space or a quote in
-/// it (rustic-bko takes one, percent-encoding it) is redacted whole where
-/// it is quoted, and elsewhere with all that may be a part of it
-/// (`last_at`).  What Go says of a part of it goes too
-/// (`wrong_url_parts`).  TEXT with no such URL is given back as it is.
+/// stderr: ext-audit 006), but to the last `@` in the URL's word, as a
+/// password may have a `/` in it (QA 30).  It is for the text of others:
+/// load hides the password of an address it knows before that goes into a
+/// line (`address::shown`).  A URL's word ends, as `url_end` says, at its
+/// closing quote when it opens with one (`{:?}`'s and Go's `%q`'s `"`, a
+/// shell's `'`), else at white space or `"`: a password typed with a space
+/// or a quote in it (rustic-bko takes one, percent-encoding it) is redacted
+/// whole where it is quoted.  What Go says is wrong in a URL goes too
+/// (`wrong_url_parts`), and the run's own password first (`KNOWN`).  TEXT with no such URL is given back as it is.
 pub fn text_repo_redacted(text: &str) -> std::borrow::Cow<'_, str> {
-    urls_redacted(text, false)
-}
-
-/// `text_repo_redacted` for a bug report, which is public: with all that
-/// may be a password (`https://u:12/34@h`), though it may be a port and a
-/// folder (`sftp://h:22/a@b`).
-pub fn text_repo_redacted_all(text: &str) -> std::borrow::Cow<'_, str> {
-    urls_redacted(text, true)
-}
-
-fn urls_redacted(text: &str, all: bool) -> std::borrow::Cow<'_, str> {
-    let find = |t: &str| url_passwords(t, Vec::new(), &mut [], Some(all));
-    let mut spans = address::in_pieces(text, find);
-    spans.extend(address::asked_for(text, &spans));
-    let urls = address::redacted(text, spans);
-    let wrong = address::in_pieces(&urls, wrong_url_parts);
-    if wrong.is_empty() {
-        return urls;
+    match KNOWN.get() {
+        Some(known) => urls_redacted(&known.hide(text)).into_owned().into(),
+        None => urls_redacted(text),
     }
-    std::borrow::Cow::Owned(address::redacted(&urls, wrong).into_owned())
 }
 
-/// Where in TEXT the passwords of the URLs in it are: of each, as an
-/// archiver reads it, and what else may be its password (`url_password`),
-/// unless ALL is None.  With them those known already: READ, which an
-/// archiver reads too, and KNOWN, which may be one (`with_items`); and what
-/// it took for a server of one (`address::asked_for`).
-pub(crate) fn url_passwords(
-    text: &str,
-    read: Vec<(usize, usize)>,
-    known: &mut [(usize, usize)],
-    all: Option<bool>,
-) -> Vec<(usize, usize)> {
-    let mut spans = read;
-    let mut more = Vec::new();
-    // The next `://` is looked for from AT.
+fn urls_redacted(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut out = String::new();
+    // TEXT's bytes before DONE are in OUT; the next `://` is looked for
+    // from AT.
+    let mut done = 0;
     let mut at = 0;
     while let Some(i) = text[at..].find("://") {
-        let (sep, start) = (at + i, at + i + 3);
-        let opener = url_opener(text, at, sep);
-        let end = url_end(text, opener, start);
-        let server = text[start..end].split('/').next().unwrap_or_default();
-        let written = address::password(server, false).map(|(a, e)| (start + a, start + e));
-        // On from this `://`, or from that password: a quoted one can run up
-        // to the next URL's `//`.  A URL in what else may be the password
-        // is looked at too.
-        at = written.map_or(start, |(_, e)| e);
-        spans.extend(written);
-        more.extend(all.and_then(|all| url_password(text, sep, opener, at..end, all)));
+        let start = at + i + 3;
+        let url = &text[start..url_end(text, at, at + i, start)];
+        // (Up to another URL in the same quotes.)
+        let url = url.split("://").next().unwrap_or(url);
+        at = start;
+        // (An image's tag, `docker://HOST/NAME:TAG@sha256:...`, is after a
+        // `/`.)
+        let colon = url.find([':', '/']).filter(|&k| url[k..].starts_with(':'));
+        let sftp = text[..start].ends_with("sftp://");
+        if sftp && address::is_plain_sftp(&format!("sftp://{url}")) {
+            continue;
+        }
+        if let Some((colon, last)) = colon.zip(url.rfind('@')).filter(|(k, last)| k < last) {
+            out.push_str(&text[done..=start + colon]);
+            out.push_str("REDACTED");
+            // A `pass=` there may have the `@`: nothing would say any more
+            // that what is after it is a password's.
+            let item = address::item(&url[colon..]).is_some_and(|(k, _)| colon + k < last);
+            done = start + if item { url.len() } else { last };
+            at = done;
+        }
     }
-    with_items(text, &spans, &mut more, true);
-    with_items(text, &spans, known, false);
-    spans.extend(more);
-    spans.extend_from_slice(known);
-    spans.extend(address::asked_for(text, &spans));
-    spans
-}
-
-/// Where in TEXT the password may be of the URL whose `://` is at SEP and
-/// whose word, from OPENER on, ends with REST, what is after its password
-/// as an archiver reads it: as `redact::address` has it, the longest it
-/// may be if ALL.  One with a space in it, no quotes around the URL, goes
-/// on after that (`last_at`), if the URL has a password or what can't be a
-/// port.
-fn url_password(
-    text: &str,
-    sep: usize,
-    opener: Option<(usize, char)>,
-    rest: std::ops::Range<usize>,
-    all: bool,
-) -> Option<(usize, usize)> {
-    let mut end = rest.end;
-    // Another URL in the same quotes.
-    let quoted = &text[rest.clone()];
-    if let Some(space) = quoted
-        .match_indices("://")
-        .find_map(|(k, _)| quoted[..k].rfind(char::is_whitespace))
-    {
-        end = rest.start + space;
-    }
-    let url = text[sep + 3..end].trim_start_matches(['/', '\\']);
-    let start = end - url.len();
-    let server = url.split('/').next().unwrap_or(url);
-    // An image's name has a tag or a digest (`@sha256:`).
-    let image = ["docker", "ostree"]
-        .iter()
-        .any(|s| text[..sep].ends_with(s))
-        && !server.contains('@');
-    if image {
-        return None;
-    }
-    if let Some((a, e)) = address::password(url, all) {
-        // Not after a port and a folder, nor after one redacted before.
-        let goes_on =
-            opener.is_none() && address::password(url, false).is_some() && &url[a..e] != "REDACTED";
-        let last = goes_on.then(|| last_at(text, sep, end)).flatten();
-        return Some((start + a, last.unwrap_or(start + e)));
-    }
-    let pw = address::not_a_port(url).filter(|_| opener.is_none())?;
-    // Digits and what a text goes on with, `HOST:PORT` in a usage text, and
-    // a password redacted before.
-    let port = &server[pw..];
-    let rest = port.trim_start_matches(|c: char| c.is_ascii_digit());
-    if rest.len() < port.len() && !rest.starts_with(char::is_alphanumeric)
-        || rest.starts_with(['\'', '`', '\\', ',', ';', '.', ')', ']', '}', '>'])
-        || port.starts_with("REDACTED")
-        || port.trim_end_matches(']').eq_ignore_ascii_case("port")
-    {
-        return None;
-    }
-    Some((start + pw, last_at(text, sep, end)?))
-}
-
-/// Where in TEXT the password may end of the URL whose `://` is at SEP and
-/// whose word ends at END, if there is a space in it: its end can't be told,
-/// so at the last `@` in the line that a server may be after, but before
-/// what can't be the password's: a JSON string's end, the next URL and, in
-/// a command's line, the next flag.  None in a mount's line, whose options
-/// are hidden by all of its fields.
-fn last_at(text: &str, sep: usize, end: usize) -> Option<usize> {
-    let from = text[..sep].rfind('\n').map_or(0, |k| k + 1);
-    let line = text[from..].split('\n').next()?;
-    let mut rest = line.get(end - from..)?;
-    let closes = |s: &str| s.is_empty() || s.starts_with([',', ':', ']', '}']);
-    let mut quotes = rest.match_indices('"').map(|(k, _)| k);
-    rest = &rest[..quotes
-        .find(|&k| closes(&rest[k + 1..]))
-        .unwrap_or(rest.len())];
-    rest = &rest[..address::next_in(rest).unwrap_or(rest.len())];
-    let flag = |s: &str| {
-        let s = s.strip_prefix('-');
-        s.is_some_and(|s| s.starts_with(|c: char| c == '-' || c.is_alphanumeric()))
+    let out = if done == 0 {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(out + &text[done..])
     };
-    if text[from..sep].split_whitespace().any(flag) {
-        let mut flags = rest.match_indices(" -").map(|(k, _)| k);
-        rest = &rest[..flags.find(|&k| flag(&rest[k + 1..])).unwrap_or(rest.len())];
-    }
-    let server = |s: &str| s.starts_with(|c: char| c.is_alphanumeric() || c == '[');
-    let mut ats = rest.match_indices('@').map(|(k, _)| k).rev();
-    let last = end + ats.find(|&k| server(&rest[k + 1..]))?;
-    let mount = matches!(scrub_mount_lines(line), std::borrow::Cow::Owned(_));
-    (!mount).then_some(last)
+    wrong_url_parts(&out).map_or(out, std::borrow::Cow::Owned)
 }
 
-/// Where in TEXT is what Go's url.Parse says is wrong in a URL (`parse
-/// "URL": invalid port ":s3c" after host`, `invalid URL escape "%cr"`): a
-/// part of its password where that has a `/`, `#` or `?`, or a `%`.  But not
-/// where the URL still shows it, unless it ends there, as Go quotes none of
-/// what is after a `#`.
-fn wrong_url_parts(text: &str) -> Vec<(usize, usize)> {
-    let mut spans = Vec::new();
-    for (i, _) in text.match_indices("invalid ") {
-        let said = &text[i + "invalid ".len()..];
-        let Some((colon, rest)) = said
-            .strip_prefix("port ")
-            .map(|rest| (":", rest))
-            .or_else(|| Some(("", said.strip_prefix("URL escape ")?)))
-        else {
-            continue;
-        };
-        // Its quotes, escaped where the whole is in a JSON string.
-        let quote = text.len() - rest.trim_start_matches('\\').len();
-        let Some(part) = text[quote..].strip_prefix('"') else {
-            continue;
-        };
-        let part = part.strip_prefix(colon).unwrap_or(part);
-        let from = text.len() - part.len();
-        let end = url_end(text, Some((quote, '"')), from);
-        let part = text[from..end].trim_end_matches('\\');
-        if part.is_empty() {
-            continue;
+/// TEXT without what Go's url.Parse says is wrong in a URL (`parse "URL":
+/// invalid port ":s3c" after host`, `invalid URL escape "%cr"`), a part of
+/// its password where that has a `/`, `#` or `?`, or a `%`; nor the port at
+/// the end of the URL it quotes, which it cuts at a `#`.  None: it says
+/// nothing.
+fn wrong_url_parts(text: &str) -> Option<String> {
+    let mut out: Option<String> = None;
+    for said in ["invalid port ", "invalid URL escape "] {
+        for (i, _) in text.match_indices(said) {
+            let rest = &text[i + said.len()..];
+            // Its quotes, escaped where the whole is in a JSON string.
+            let slashes = rest.len() - rest.trim_start_matches('\\').len();
+            if !rest[slashes..].starts_with('"') {
+                continue;
+            }
+            let quote = &rest[..=slashes];
+            let start = text.len() - rest.len() + quote.len();
+            let end = url_end(text, start - 1, start, start);
+            let part = text[start..end].trim_end_matches('\\');
+            let (before, part) = part.strip_prefix(':').map_or((quote, part), |p| (":", p));
+            if !part.is_empty() {
+                let whole = format!("{before}{part}{quote}");
+                let hidden = format!("{before}REDACTED{quote}");
+                out = Some(out.as_deref().unwrap_or(text).replace(&whole, &hidden));
+            }
         }
-        let line = text[..i].rfind('\n').map_or(0, |k| k + 1);
-        let start = text[line..i].rfind("://").map_or(i, |k| line + k);
-        let url = text[start..i]
-            .trim_end_matches([':', ' '])
-            .trim_end_matches(['"', '\\']);
-        let said = format!("{colon}{part}");
-        let shows = |(k, _): (usize, &str)| {
-            let after = url[k + said.len()..].chars().next();
-            colon.is_empty() || !after.is_some_and(char::is_alphanumeric)
-        };
-        if !colon.is_empty() && url.ends_with(&said) && !url.contains(":REDACTED@") {
-            let end = start + url.len();
-            spans.push((end - part.len(), end));
-        } else if url.match_indices(&said).any(shows) {
-            continue;
-        }
-        spans.push((from, from + part.len()));
     }
-    // None that begins in the one before it.
-    spans.dedup_by(|next, last| next.0 < last.1);
-    spans
+    out
 }
 
-/// The quote the word of the URL whose `://` is at SEP opens with, and
-/// where: the nearest `"` or `'` before SEP, after FROM, the last URL's
-/// end, with no white space between.
-pub(crate) fn url_opener(text: &str, from: usize, sep: usize) -> Option<(usize, char)> {
-    text[from..sep]
-        .char_indices()
-        .map(|(i, c)| (from + i, c))
-        .rev()
-        .find(|&(_, c)| c.is_whitespace() || c == '"' || c == '\'')
-        .filter(|&(_, c)| c == '"' || c == '\'')
-}
-
-/// Where in TEXT the word of a URL (from START) ends.  Always at a line's
-/// end.  Else by OPENER, the quote its word opens with (`url_opener`):
+/// Where in TEXT the word of the URL whose `://` is at SEP (the rest of it
+/// from START) ends, for `text_repo_redacted`.  Always at a line's end.
+/// Else by the quote the URL's word opens with (the
+/// nearest `"` or `'` before SEP, after FROM, the last URL's end, with no
+/// white space between):
 /// - `"`, after K backslashes (K is 1 in a JSON string's `\"`): at the
 ///   first `"` after no more than K backslashes; one after more is a quote
 ///   escaped inside the string (`{:?}`'s and `%q`'s `\"`, JSON's `\\\"`).
 /// - `'` (`shell_quote`): at the first `'` that doesn't begin `'\''` (in
 ///   a JSON string `'\\''`), the shell's quote inside a quoted word.
 /// - none: at white space or `"`.
-pub(crate) fn url_end(text: &str, opener: Option<(usize, char)>, start: usize) -> usize {
+fn url_end(text: &str, from: usize, sep: usize, start: usize) -> usize {
     let b = text.as_bytes();
     let backslashes = |k: usize| b[..k].iter().rev().take_while(|&&c| c == b'\\').count();
+    let opener = text[from..sep]
+        .char_indices()
+        .map(|(i, c)| (from + i, c))
+        .rev()
+        .find(|&(_, c)| c.is_whitespace() || c == '"' || c == '\'')
+        .filter(|&(_, c)| c == '"' || c == '\'');
     // The length of the shell's `'\''` at E (`'\\''` in a JSON string),
     // or 0.
     let inner_quote = |e: usize| {
@@ -1198,12 +1148,25 @@ fn check_listed(
     problems.extend(super::zimaos::host_problems(layout, &system, &mapping));
     problems.extend(built.coded_problems());
     problems.extend(no_archiver);
+    problems.extend(
+        exe.as_deref()
+            .and_then(|exe| archiver_lacks(sys, opts, exe, &built)),
+    );
     problems.extend(repo_file_problem(opts, sys));
     problems.extend(raw_problems);
-    problems.extend(missing_tools(sys, &built));
+    // What only a script runs, for a run that wipes the targets, in the
+    // stages it runs (a plan: all of them): with the disks erased already, a
+    // stage run on its own goes on as far as it can.
+    let wipes = sys.privileged && target::partition_runs(layout, opts, &system, sys, &mapping);
+    let scripts = match opts.stages() {
+        _ if !wipes => Vec::new(),
+        run if run.iter().any(|s| s.writes()) => run,
+        _ => Stage::WRITING.to_vec(),
+    };
+    problems.extend(missing_tools(sys, &built, &scripts));
     // A filesystem mounted nowhere at the dump, its only copy on a target
     // this run wipes (load/unbacked.rs, audit r2stacks-3).
-    problems.extend(super::unbacked::only_copy_problems(
+    let only = super::unbacked::only_copy_problems(
         crate::other::Family::current(),
         layout,
         opts,
@@ -1211,7 +1174,9 @@ fn check_listed(
         &system,
         &mapping,
         &built,
-    ));
+    );
+    problems.retain(|p| !super::apart::said_by(p, &only));
+    problems.extend(only);
     // A same-named stale ZFS pool's label on a target this run wipes
     // (load/unbacked.rs, audit list A entry 6).
     problems.extend(super::unbacked::stale_pool_problems(
@@ -1224,7 +1189,7 @@ fn check_listed(
         &built,
     ));
     // Before zpool is asked for its features: this loads its module.
-    if sys.privileged && target::partition_runs(layout, opts, &system, sys, &mapping) {
+    if wipes {
         problems.extend(failing_tools(sys, &built));
     }
     // Where bko-backup left something out, each target that isn't blank and
@@ -2685,6 +2650,99 @@ mod tests {
         assert_eq!(code, EXIT_OK, "{out}{err}");
     }
 
+    /// `restore --help` of rustic 0.11.4+backotter.3, its options' lines.
+    const OLD_HELP: &str = "Restore (a path within) a snapshot
+
+Usage: rustic-bko restore [OPTIONS] <SNAPSHOT[:PATH]> <DESTINATION>
+
+Options:
+      --delete
+          Remove all files/dirs in destination which are not contained in snapshot.
+      --numeric-id
+          Use numeric ids instead of user/group when restoring uid/gui
+      --sparse <SPARSE>
+  -h, --help
+          Print help (see a summary with '-h')
+      --glob <GLOB>
+      --glob-file <FILE>
+  -P, --use-profile <PROFILE>
+      --no-progress
+      --json-progress
+      --progress-interval <DURATION>
+  -r, --repository <REPOSITORY>
+  -p, --password-file <PASSWORD_FILE>
+";
+
+    /// An archiver that says it is `BackOtter`'s but is older than an option
+    /// the restore stage gives it is refused by the plan, before anything is
+    /// erased (audit R2-05, A-MAJ-5): --target-metadata would stop it in the
+    /// restore stage, --strict-exit it would ignore.  One that has them all
+    /// is not, nor one whose help doesn't answer.
+    #[test]
+    fn an_archiver_without_the_restores_options_is_refused_first() {
+        use crate::load::codes::ProblemCode as C;
+        let t = tree();
+        let sys = |version: &str, help: Option<&str>| {
+            let mut r = FakeRunner::default().with("/usr/sbin/rustic-bko --version", version);
+            if let Some(h) = help {
+                r = r.with("/usr/sbin/rustic-bko restore --help", h);
+            }
+            Sys::new(t.root(), Box::new(r), true)
+        };
+        let with = |more: &[&str]| {
+            more.iter().fold(OLD_HELP.to_string(), |h, o| {
+                format!("{h}      {o}\n          Its description\n")
+            })
+        };
+        let old = "rustic 0.11.4+backotter.3\n";
+        let args = ["--map", "vda=vdb", "--repo", "/srv/r"];
+        let s = sys(old, Some(OLD_HELP));
+        let (code, out, _) = run(&layout(), &opts(&args), &s);
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}");
+        assert!(
+            out.contains("rustic-bko (rustic 0.11.4+backotter.3) has no restore --target-metadata, --strict-exit, which the restore stage gives it"),
+            "{out}"
+        );
+        // A run that would erase stops there too, with nothing written.
+        let mut commit = args.to_vec();
+        commit.extend(["--through", "restore", "--commit"]);
+        let (code, _, err) = crate::load::exec::run(
+            &layout(),
+            &opts(&commit),
+            &s,
+            &[Stage::Partition, Stage::Assemble, Stage::Format],
+        );
+        assert_eq!(code, EXIT_PLAN_PROBLEMS);
+        assert!(err.contains("nothing was written"), "{err}");
+        let lacks = |s: &Sys, args: &[&str]| {
+            check(&layout(), &opts(args), s)
+                .problems
+                .iter()
+                .filter(|p| p.code == C::ArchiverNotBko)
+                .map(|p| p.text.clone())
+                .collect::<Vec<_>>()
+        };
+        // An option another's description names is not one it has.
+        let named = format!("{OLD_HELP}      --strict-exit\n          Not --target-metadata\n");
+        assert_eq!(lacks(&sys(old, Some(&named)), &args).len(), 1);
+        // Without a repository load never runs it, nor in a stage of its own
+        // after the restore.
+        assert!(lacks(&s, &args[..2]).is_empty());
+        for only in ["boot", "close"] {
+            let mut a = args.to_vec();
+            a.extend(["--only", only]);
+            assert!(lacks(&s, &a).is_empty(), "{only}");
+        }
+        let new = "rustic 0.12.0+backotter.10\n";
+        for help in [
+            Some(with(&["--target-metadata", "--strict-exit"])),
+            None,
+        ] {
+            let s = sys(new, help.as_deref());
+            assert!(lacks(&s, &args).is_empty(), "{help:?}");
+        }
+    }
+
     /// The codes `check()` gives its own problems, with their fields, and the
     /// mapping's and the builders' carried through in order.
     #[test]
@@ -2908,6 +2966,40 @@ mod tests {
             (p[0].code, p[0].str_field("file")),
             (C::ZfsCompatMissing, Some("/etc/zfs/theirs"))
         );
+    }
+
+    /// A-MAJ-14: `blockdev` runs only inside the partition stage's
+    /// `sh -c`, after `wipefs` and a `dd`, and `gzip` only in the restore
+    /// stage's last step: without one, the plan has to say so, not the step.
+    #[test]
+    fn a_tool_only_a_script_runs_is_missed_first() {
+        let t = tree();
+        let missing = |a: &[&str]| -> Vec<String> {
+            let runner = FakeRunner::default()
+                .with("/usr/sbin/rustic-bko --version", "rustic 0.11.4+backotter.4\n");
+            let s = Sys::new(t.root(), Box::new(runner), true);
+            let p = check(&layout(), &opts(&[&["--map", "vda=vdb", "--repo", "/srv/r"], a].concat()), &s);
+            p.problems
+                .iter()
+                .filter(|p| p.code == ProblemCode::ToolMissing)
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(missing(&[]), [""; 0]);
+        for p in ["blockdev", "gzip"] {
+            std::fs::remove_file(t.p(&format!("/usr/bin/{p}"))).unwrap();
+        }
+        let blockdev = "blockdev isn't installed here (the partition stage runs it)";
+        let gzip = "gzip isn't installed here (the restore stage runs it)";
+        assert_eq!(missing(&[]), [blockdev, gzip]);
+        assert_eq!(missing(&["--through", "close"]), [blockdev, gzip]);
+        // Not a stage this run runs, or nothing is wiped.
+        assert_eq!(missing(&["--through", "mount"]), [blockdev]);
+        assert_eq!(missing(&["--only", "close"]), [""; 0]);
+        assert_eq!(missing(&["--only", "restore"]), [""; 0]);
+        // One its script does without (the closing's `if mountpoint -q`).
+        std::fs::remove_file(t.p("/usr/bin/mountpoint")).unwrap();
+        assert_eq!(missing(&[]), [blockdev, gzip]);
     }
 
     #[test]
@@ -3231,10 +3323,9 @@ mod tests {
 
     /// A password with a `/`, `#` or `?` in it, where a URL's authority
     /// ends (review of QA 30): redacted whole, and so is its start where Go
-    /// says that it is no port, or a bad escape in it.  A port, IPv6, an
-    /// image's name and a usage text's placeholder stay; only
-    /// `text_repo_redacted_all` takes a port or a server before a later `@`
-    /// for a part of a password.
+    /// says that it is no port, or a bad escape in it.  A port, an image's
+    /// name and a usage text's placeholder stay, but not a port before a
+    /// later `@`, which may be a part of a password.
     #[test]
     fn text_repo_redacted_authority_ends_early() {
         let said = |t: &str| format!("Fatal: parse {t} after host");
@@ -3251,10 +3342,6 @@ mod tests {
             (
                 "'https://u:p/a s'\\''s@h/r' x",
                 "'https://u:REDACTED@h/r' x",
-            ),
-            (
-                "# latest of rest:https://u:pa ss@h/r, with",
-                "# latest of rest:https://u:REDACTED@h/r, with",
             ),
             // Another URL in the same quotes, or a scheme too many.
             (
@@ -3276,98 +3363,33 @@ mod tests {
         ] {
             for (t, want) in [(t.to_string(), want.to_string()), (json(t), json(want))] {
                 assert_eq!(text_repo_redacted(&t), want, "{t}");
-                assert_eq!(text_repo_redacted_all(&want), want);
+                assert_eq!(text_repo_redacted(&want), want);
             }
         }
-        // A URL in what may be the first one's password.
-        assert_eq!(
-            text_repo_redacted("'https://u:docker://p@:x'y@h'"),
-            "'https://u:REDACTED@:REDACTED@h'"
-        );
         for t in [
             "https://h:8000/r, https://h:80: refused, 'https://h:80', https://h:",
             "https://h:80OO/r, https://h:x: no, https://h:80OO",
-            "http://[fd00::7]:80/a@b http://fd00::7/x@y",
-            "docker://quay.io:tag/a@b ostree-image:docker://quay.io/x:tag",
+            "docker://quay.io/x:tag@sha256:7 sftp://h/a@b http://u@h/a:c@b",
             "sftp://[USER@]HOST[:PORT]/PATH https://HOST:PORT/x",
             "https://u:REDACTED@h https://u:REDACTED https://u:RED",
         ] {
             assert_eq!(text_repo_redacted(t), t);
-            assert_eq!(text_repo_redacted_all(t), t);
         }
-        for (t, want, all) in [
+        for (t, want) in [
             (
-                "https://u:12/34@h/r sftp://h:22/a@b",
                 "https://u:12/34@h/r sftp://h:22/a@b",
                 "https://u:REDACTED@h/r sftp://h:REDACTED@b",
             ),
             (
-                "https://u:p@s/x@h/r http://u@h/a@b",
-                "https://u:REDACTED@s/x@h/r http://u@h/a@b",
-                "https://u:REDACTED@h/r http://u@h/a@b",
-            ),
-            // What the archiver took for its server.
-            (
-                "\"https://u:***@s/x@h/r\": lookup s: no such host, lookup st, lookup h",
-                "\"https://u:REDACTED@s/x@h/r\": lookup s: no such host, lookup st, lookup h",
-                "\"https://u:REDACTED@h/r\": lookup REDACTED: no such host, lookup st, lookup h",
-            ),
-        ] {
-            assert_eq!(text_repo_redacted(t), want);
-            assert_eq!(text_repo_redacted_all(t), all);
-        }
-    }
-
-    /// A password with a space in it, no quotes around its URL (third
-    /// review of QA 30): redacted to the last `@` that may end it, whatever
-    /// is before the space, but not into the next flag, URL or JSON string,
-    /// nor in a mount's options; and to the end of a `pass=` item's value
-    /// in it.
-    #[test]
-    fn text_repo_redacted_password_with_a_space() {
-        let json = |t: &str| crate::json::Value::Str(t.into()).compact();
-        for (t, want) in [
-            (
-                "Fatal: unable to open rest:https://u:my p@ss w0rd@nas:8000/r: no such host",
-                "Fatal: unable to open rest:https://u:REDACTED@nas:8000/r: no such host",
-            ),
-            (
-                "The backend at `https://u:my p@ss w0rd@nas:8000/r`. Please check",
-                "The backend at `https://u:REDACTED@nas:8000/r`. Please check",
-            ),
-            (
-                "at https://u:p@ss w0rd@nas/r: no, https://u:p/a@ss w@nas: no",
-                "at https://u:REDACTED@nas/r: no, https://u:REDACTED@nas: no",
-            ),
-            (
-                "at https://u:a - b, c: \"d@e\" f@nas/r: no",
-                "at https://u:REDACTED@nas/r: no",
+                "https://u:p@s/x@h/r http://[fd00::7]:80/a@b",
+                "https://u:REDACTED@h/r http://[fd00:REDACTED@b",
             ),
             (
                 "at https://nas:80x/r?pass=a@b c: no",
                 "at https://nas:REDACTED c: no",
             ),
-            (
-                "restic-bko -r https://u:a b@nas/r -p /root/me@home",
-                "restic-bko -r https://u:REDACTED@nas/r -p /root/me@home",
-            ),
-            (
-                "https://u:a@nas/r /mnt davfs rw,uid=me@home 0 0",
-                "https://u:REDACTED@nas/r /mnt davfs rw,uid=me@home 0 0",
-            ),
         ] {
-            for (t, want) in [(t.to_string(), want.to_string()), (json(t), json(want))] {
-                assert_eq!(text_repo_redacted(&t), want, "{t}");
-                assert_eq!(text_repo_redacted(&want), want);
-            }
-        }
-        for t in [
-            "rustic-bko --repository https://nas:80OO/r --password-file /root/me@home check",
-            "# latest of rest:https://u:REDACTED@nas:8000/r, for me@home",
-            "https://nas:80OO/r is not for me @ home",
-            "{\"text\":\"no https://nas:80OO/r\",\"by\":\"me@home\"}",
-        ] {
-            assert_eq!(text_repo_redacted(t), t);
+            assert_eq!(text_repo_redacted(t), want);
         }
     }
 

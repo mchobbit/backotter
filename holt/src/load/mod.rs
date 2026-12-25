@@ -16,6 +16,7 @@ pub mod abroot;
 #[cfg(test)]
 mod again;
 pub(crate) mod anew;
+pub(crate) mod apart;
 pub mod archcap;
 pub mod archprofile;
 pub mod atimesback;
@@ -24,9 +25,11 @@ pub(crate) mod bootarea;
 pub mod codes;
 pub mod easyos;
 pub mod commands;
+pub(crate) mod covered;
 pub mod deepin;
 pub mod dmcrypt;
 pub mod efidedupe;
+pub(crate) mod elsewhere;
 pub mod espdir;
 pub mod exec;
 pub mod fatset;
@@ -38,6 +41,7 @@ pub mod jsonout;
 pub mod kdelinux;
 pub mod kernelfs;
 pub mod keptwipe;
+pub(crate) mod landing;
 pub mod layout;
 pub(crate) mod left_out;
 pub mod logcopy;
@@ -63,6 +67,7 @@ pub mod rootmeta;
 pub(crate) mod seeds;
 pub mod settle;
 pub mod shared;
+pub(crate) mod shtools;
 pub mod sizes;
 pub mod snapcore;
 pub(crate) mod snapid;
@@ -273,10 +278,11 @@ pub struct Options {
     /// (inactive then), or a raw volume whose image the backup hasn't and
     /// that load makes nothing on, may come back empty (load/rawvol.rs), or
     /// a mounted device with nothing recognised on it may be left empty and unmounted
-    /// (load/unrecognised.rs), or a filesystem mounted nowhere at the dump
-    /// whose only copy a target holds, or may hold, may be made anew, empty
-    /// (load/unbacked.rs `only_copy_problems`), or a stale same-named ZFS
-    /// pool's device a target holds may be erased (`stale_pool_problems`),
+    /// (load/unrecognised.rs), or a filesystem mounted nowhere at the dump,
+    /// or hidden, or outside an own tree, whose only copy a target holds, or
+    /// may hold, may be made anew, empty (load/unbacked.rs
+    /// `only_copy_problems`), or a stale same-named ZFS pool's device a
+    /// target holds may be erased (`stale_pool_problems`),
     /// or a boot area the dump holds no copy of may come back without it
     /// (load/bootarea.rs), or a target (`/dev/vdb`) though something isn't
     /// in the backup (load/left_out.rs).
@@ -510,12 +516,17 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     the system mounts and that bko-holt recognised nothing on
                     (GEFS, ReiserFS) gets no filesystem and isn't mounted,
                     rather than being a problem.  Not /.  Or a filesystem
-                    mounted nowhere when the dump was made, so not in the
-                    backup, whose only copy a target holds now (the
-                    source's own disk): made anew, empty, rather than being
-                    a problem.  Or the seed device a btrfs is built on: it
-                    comes back empty, and all the files go to the btrfs's
-                    own device.  Or a device of an exported ZFS pool with an
+                    mounted nowhere when the dump was made, or hidden by
+                    another mount, or a partition of your own beside those of
+                    KDE Linux, Tiny Hat or Ubuntu Core (or a LUKS container,
+                    LV or md array there), so not in the backup,
+                    whose only copy a target holds now (the source's own
+                    disk): made anew, without those files, rather than being
+                    a problem.  Such a partition of your own of a type that
+                    load can't make (UFS) is left empty, on any target.  Or
+                    the seed device a btrfs is built on: it comes back empty,
+                    and all the files go to the btrfs's own device.  Or
+                    a device of an exported ZFS pool with an
                     imported pool's name but another GUID (not in the
                     backup) whose label a target this run wipes holds now:
                     erased with the rest, rather than being a problem.  Or a
@@ -594,9 +605,10 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     card, a data disk) and whose files aren't in the
                     backup, gets no target and isn't made; a target that is
                     that disk is refused.  Without it, a layout with such a
-                    disk is a problem; give every stage the same.  Any other
-                    system's: a disk whose partition table load can't make
-                    (the plan says so) and that the system doesn't need
+                    disk is a problem; give every stage the same.  An image
+                    the backup has of an LV on it isn't written either.  Any
+                    other system's: a disk whose partition table load can't
+                    make (the plan says so) and that the system doesn't need
   --only-disk DISK  a disk attached here that load may use (repeat for
                     more); every other disk here is left alone: never a
                     target, never written.  --only-disk nvme0n1
@@ -976,9 +988,13 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                 }
                 o.json = true;
             }
-            s if s.starts_with('-') => return Err(format!("unknown argument {s:?}")),
+            s if s.starts_with('-') => {
+                let s = crate::redact::address::refused(s);
+                return Err(format!("unknown argument {s:?}"));
+            }
             s => {
                 if layout.is_some() {
+                    let s = crate::redact::address::refused(s);
                     return Err(format!("one layout file only, not also {s:?}"));
                 }
                 layout = Some(s.to_string());
@@ -1040,6 +1056,7 @@ pub fn cap_from_env(o: &mut Options) -> Result<(), String> {
 }
 
 pub fn main(args: &[String]) -> u8 {
+    let _ = plan::KNOWN.set(crate::redact::address::Known::of(args));
     let (mut code, mut err) = or_panicked(|| main_inner(args));
     if let Some(e) = crate::print::lost() {
         err += &format!("bko-holt: standard output: {e}\n");

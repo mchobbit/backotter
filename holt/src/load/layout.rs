@@ -58,11 +58,6 @@ pub struct Part {
     pub bootable: bool,
     pub extended: bool,
     pub logical: bool,
-    /// Where this run leaves the target's table as it is, on Haiku its node
-    /// in the target's directory (other/haiku.rs `find_in_place`), on NetBSD
-    /// its wedge's name (other/load.rs `find_wedges`), or why it has none
-    /// there.
-    pub in_place: Option<Result<String, String>>,
     pub content: Value,
 }
 
@@ -92,6 +87,13 @@ impl Disk {
             s += &format!(", serial {n}");
         }
         s + ")"
+    }
+
+    /// Whether it has a ZFS pool's label, on itself or on a partition: load
+    /// can't leave it out then (`Layout::leave_out_disks`).
+    pub(crate) fn has_pool_label(&self) -> bool {
+        let mut on = std::iter::once(&self.content).chain(self.parts.iter().map(|p| &p.content));
+        on.any(|c| c.get_str("type") == Some("zfs_member"))
     }
 }
 
@@ -194,7 +196,6 @@ fn part(v: &Value, sector: u64) -> Option<Part> {
         bootable: b(v, "bootable"),
         extended: b(v, "extended"),
         logical: b(v, "logical"),
-        in_place: None,
         content: v.get("content").cloned().unwrap_or(Value::Null),
     })
 }
@@ -953,15 +954,15 @@ impl Layout {
         }
         crate::wholedisk::fat_layout(&mut v);
         super::seeds::without_label(&mut v);
-        let mut disks = read_disks(&v)?;
+        let disks = read_disks(&v)?;
         pv_on_md_member(&mut v);
         btrfs_load_makes(&mut v);
-        crate::other::haiku::rename_parts(&mut v, &mut disks);
         mbr_efi_entry_devices(&mut v, &disks);
         dracut_for_an_empty_list(&mut v);
         read_only_by_property(&mut v);
         unread_default_subvolumes(&mut v);
         unread_slots(&mut v);
+        crate::covered::put_back(&mut v);
         Ok(Self { v, disks })
     }
 
@@ -1261,9 +1262,50 @@ impl Layout {
                 .any(|s| self.on_disks(s, disks, depth + 1))
     }
 
+    /// DISK and the disks that can only be left out with it: something is on
+    /// both that `drop_disks` or `drop_pools` can't do half of.
+    pub(crate) fn tied_disks(&self, disk: &str) -> Vec<String> {
+        use super::commands::{aux_label, pool_devices};
+        let mut spans: Vec<Vec<String>> = Vec::new();
+        for (list, devs) in [
+            (&["storage", "md_arrays"][..], &["md", "members"][..]),
+            (&["storage", "lvm", "volume_groups"], &["physical_volumes"]),
+            (&["storage", "dm_devices"], &["slaves"]),
+            (&["storage", "btrfs"], &["devices"]),
+        ] {
+            spans.extend(self.arr(list).iter().map(|x| {
+                let devs = x.arr_at(devs).iter();
+                devs.filter_map(|d| d.as_str().or(d.get_str("device")))
+                    .map(str::to_string)
+                    .collect()
+            }));
+        }
+        let pools = self.arr(&["storage", "zfs", "tools", "imported_pools"]);
+        spans.extend(pools.iter().map(|p| pool_devices(self, p).0));
+        // (One record has the spares and caches of every pool.)
+        let labels = self.arr(&["storage", "zfs", "pools_from_labels"]).iter();
+        spans.extend(labels.filter(|l| !aux_label(l)).map(|l| {
+            let on = l.arr_at(&["member_devices"]).iter();
+            on.filter_map(Value::as_str).map(str::to_string).collect()
+        }));
+        let on = |devs: &[String], disks: &[String]| devs.iter().any(|d| self.on_disks(d, disks, 0));
+        let mut out = vec![disk.to_string()];
+        loop {
+            let more = self.disks.iter().map(|d| &d.name).find(|n| {
+                let it = std::slice::from_ref(*n);
+                !out.contains(n) && spans.iter().any(|x| on(x, &out) && on(x, it))
+            });
+            match more {
+                Some(n) => out.push(n.clone()),
+                None => return out,
+            }
+        }
+    }
+
     /// Takes `OUT_DISKS` out of V (this layout's JSON), with the md arrays,
     /// volume groups, device-mapper devices and btrfs filesystems on them;
-    /// one that is on a kept disk too is a problem of FLAG's.
+    /// one that is on a kept disk too is a problem of FLAG's
+    /// (`tied_disks` goes by the same four, and by `drop_pools`' pools).
     fn drop_disks(
         &self,
         v: &mut Value,
@@ -1464,7 +1506,8 @@ impl Layout {
     /// docs/design/steamos.md): `SteamOS`'s only, whose backup is its eight
     /// partitions, and only a disk that holds none of those; likewise the
     /// other systems whose backup is their own tree (load/unbacked.rs), a
-    /// disk that holds none of it (`holds_no_source`); any other's, a disk
+    /// disk that holds none of it (`holds_no_source`) or that a restore isn't
+    /// to make all the same (`outside`); any other's, a disk
     /// whose table load can't make and the system doesn't need
     /// (load/unmakeable.rs).  Never one with a ZFS pool's label; a pool that is
     /// on such a disk otherwise goes with it (`drop_pools`).
@@ -1478,6 +1521,8 @@ impl Layout {
         // a disk none of the tree is on, likewise.
         let own = super::unbacked::own_tree(&self.v);
         let tree_devs = super::unbacked::source_devices(self);
+        let outside = own.map(|_| super::unbacked::outside(self));
+        let outside = outside.unwrap_or_default();
         for n in names {
             let Some(d) = self.disk(n) else {
                 problems.push(format!("--leave-out-disk {n}: the layout has no disk {n}"));
@@ -1497,7 +1542,9 @@ impl Layout {
                     "SteamOS"
                 }
                 (None, Some((os, _))) => {
-                    if !super::unbacked::holds_no_source(self, &tree_devs, n) {
+                    if !super::unbacked::holds_no_source(self, &tree_devs, n)
+                        && !outside.contains(n)
+                    {
                         let on: Vec<String> = self
                             .arr(&["storage", "backup_sources"])
                             .iter()
@@ -1513,6 +1560,7 @@ impl Layout {
                         ));
                         continue;
                     }
+                    then = super::unbacked::images_stay(self, n) + &then;
                     os
                 }
                 (None, None) => match super::unmakeable::leave_out(self, n) {
@@ -1530,10 +1578,7 @@ impl Layout {
                     }
                 },
             };
-            if std::iter::once(&d.content)
-                .chain(d.parts.iter().map(|p| &p.content))
-                .any(|c| s(c, "type").as_deref() == Some("zfs_member"))
-            {
+            if d.has_pool_label() {
                 problems.push(format!("--leave-out-disk {n}: it holds a ZFS pool's vdev, which load can't leave out on {os}; dump again with --only-disk naming the system's disk"));
                 continue;
             }
@@ -2005,6 +2050,57 @@ mod tests {
         assert!(dumped(&vg((most >> 22) + 1)).is_some_and(|w| w.starts_with("root: the layout gives extent_count ")));
         assert_eq!(dumped(&vg(most >> 22)), None);
         assert_eq!(dumped(&cloud), None);
+    }
+
+    #[test]
+    fn disks_that_go_together() {
+        let disk = |n: &str| {
+            format!(
+                r#"{{"name": "{n}", "partitions": [{{"name": "{n}1", "number": 1, "start_lba": 2048, "sectors": 2048, "type": "0x83"}}]}}"#
+            )
+        };
+        let disks: Vec<String> = [
+            "sda", "sdb", "sdc", "sdd", "sde", "sdf", "sdg", "sdh", "sdi", "sdj", "sdk",
+        ]
+        .map(disk)
+        .to_vec();
+        // An array on sda and sdb, a volume group on it and sdc; a btrfs on
+        // sde and on the container on sdd; the group on sdf has another PV,
+        // which is on nothing here.  A pool on the container on sdh and on sdi,
+        // and one known by its labels alone on sdj and sdk; the record of the
+        // spares and caches ties none.
+        let l = Layout::from_json(
+            crate::json::parse(&format!(
+                r#"{{"format": "bko-holt", "schema": 1, "os": {{"id": "debian", "version_id": "13"}}, "storage": {{"disks": [{}],
+                    "md_arrays": [{{"name": "md0", "md": {{"members": [{{"device": "sda1"}}, {{"device": "sdb1"}}]}}}}],
+                    "lvm": {{"volume_groups": [
+                        {{"name": "a", "physical_volumes": [{{"name": "pv0", "device": "md0"}}, {{"name": "pv1", "device": "sdc1"}}]}},
+                        {{"name": "b", "physical_volumes": [{{"name": "pv0", "device": "sdf1"}}, {{"name": "pv1", "device": null}}]}}]}},
+                    "dm_devices": [{{"name": "dm-0", "slaves": ["sdd1"]}}, {{"name": "dm-1", "slaves": ["sdh1"], "dm": {{"dm_name": "tank"}}}}],
+                    "btrfs": [{{"uuid": "u", "devices": ["dm-0", "sde1"]}}],
+                    "zfs": {{"tools": {{"imported_pools": [{{"name": "tank", "vdevs": {{"vdevs": {{"tank": {{"vdev_type": "root", "vdevs": {{
+                            "a": {{"vdev_type": "disk", "path": "/dev/mapper/tank"}}, "b": {{"vdev_type": "disk", "path": "/dev/sdi1"}}}}}}}}}}}}]}},
+                        "pools_from_labels": [
+                            {{"name": "old", "pool_guid": "8", "state": 1, "member_devices": ["sdj1", "sdk1"]}},
+                            {{"name": null, "pool_guid": null, "state": 4, "member_devices": ["sdf1", "sdg1"]}}]}}}}}}"#,
+                disks.join(", ")
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        for (disk, with) in [
+            ("sda", &["sda", "sdb", "sdc"][..]),
+            ("sdc", &["sdc", "sda", "sdb"]),
+            ("sdd", &["sdd", "sde"]),
+            ("sde", &["sde", "sdd"]),
+            ("sdf", &["sdf"]),
+            ("sdg", &["sdg"]),
+            ("sdh", &["sdh", "sdi"]),
+            ("sdi", &["sdi", "sdh"]),
+            ("sdk", &["sdk", "sdj"]),
+        ] {
+            assert_eq!(l.tied_disks(disk), with, "{disk}");
+        }
     }
 
     #[test]

@@ -1207,6 +1207,22 @@ impl Sys {
         }
     }
 
+    /// `read_bytes` where a file that can't be read isn't one that isn't
+    /// there: Ok(None) without one, Err with why it can't be read (nothing
+    /// is warned of here).
+    ///
+    /// # Errors
+    ///
+    /// Any failure but that there is no such file.
+    pub fn read_or_why(&self, abs: &str) -> Result<Option<Vec<u8>>, String> {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        match crate::bytes::read_bounded(&self.p(abs), READ_MAX) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     /// Whether the files at A and B hold the same bytes, read a piece at a
     /// time whatever their size; None if either can't be read.
     pub fn same_bytes(&self, a: &str, b: &str) -> Option<bool> {

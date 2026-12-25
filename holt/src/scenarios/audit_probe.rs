@@ -92,6 +92,11 @@ pub(super) fn with_sda(name: &str, fstab: &str, mounts: &str, len: usize) -> Tre
 /// load's plan for dump V, every disk it uses on a target of its own (sdq
 /// on, in the dump's order).
 pub(super) fn planned(v: &Value) -> Built {
+    planned_with(v, &[])
+}
+
+/// The same, with load's options ARGS.
+pub(super) fn planned_with(v: &Value, args: &[&str]) -> Built {
     let l = Layout::from_json(v.clone()).unwrap();
     let pairs = l
         .disks
@@ -105,7 +110,12 @@ pub(super) fn planned(v: &Value) -> Built {
             )
         })
         .collect();
-    let Ok(Parsed::Run(o)) = parse_args(&["l.json".to_string()]) else {
+    let args: Vec<String> = ["l.json"]
+        .iter()
+        .chain(args)
+        .map(ToString::to_string)
+        .collect();
+    let Ok(Parsed::Run(o)) = parse_args(&args) else {
         unreachable!()
     };
     commands::build(

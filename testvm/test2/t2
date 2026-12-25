@@ -708,14 +708,16 @@ UNIT_DIRS = (os.path.join(HERE, "tests"), os.path.join(CHECKOUT, "testvm", "back
 # A test file no dir's test_*.py takes in, in the same pool: judge.py's own.
 UNIT_FILES = (os.path.join(CHECKOUT, "testvm", "holttest1d", "judge-test.py"),)
 # The longest test files (170 to 72 s of CPU on the Mac, 2026-12-23; test_bs1_all waits more than
-# it works; test_bs1_d7, which a Mac skips, is one of Bigfoot's longest): the pool starts them
+# it works; test_bs1_d7, which a Mac skips, is one of Bigfoot's longest; test_ht1_programs, 88 s
+# on 2026-12-24, is so small a file that it would start among the last): the pool starts them
 # first, so that none of them ends long after the others, and first of all the five that draw
 # BackShot2's cases between them.  An order gone stale costs time only: the self-test names its
 # six longest.  But a file renamed or removed must leave the list, or test_selftest fails.
 UNIT_FIRST = ("test_family_smoke.py", "test_families.py", "test_family_content.py", "test_bs2_reformat.py",
               "test_family_other.py", "test_bs1_d7.py", "test_bs1_testbeds.py", "test_plan.py", "test_bs1_steps.py",
               "test_bs1_luks.py", "test_bs1_all.py", "test_bs1_zimaos.py", "test_round_dist.py", "test_bs1_to_stick.py",
-              "test_img_refresh.py", "test_stick_restore_anydisk.py", "test_vm_update.py", "test_img_round_run.py")
+              "test_img_refresh.py", "test_stick_restore_anydisk.py", "test_vm_update.py", "test_img_round_run.py",
+              "test_ht1_programs.py")
 # One test file, by unittest's loader: "pool" leaves out the ids given (and what is under
 # them), "alone" runs only those, and fails when one names no test.  It prints what
 # python -m unittest prints.

@@ -670,14 +670,15 @@ references are to files and functions.
   what nothing here has open (`unopened`), a running virtual machine's
   straight on its disk: a closed LUKS container, a member of no md array in
   the dump, a PV of no group in it, or a device of a ZFS pool that isn't
-  imported, for which load refuses the dump (said in a warning of its own,
-  `ZFS: VG/LV (pool NAME): ...`). Of one a guest activated while the dump
+  imported, for which load refuses the dump (said in a warning of its own
+  alone, `ZFS: the ZFS pool NAME (GUID N) on ... isn't imported: ...`,
+  `idle_pool_warnings`). Of one a guest activated while the dump
   ran (left as any running guest's, above), which the dump never read,
   whatever else it holds but swap: a PV of a group the dump has, an XFS's
   external log, a cache device, any other type. Not named: a raw
   volume, an LV of a VG that lies in raw volumes, a layer of an LV, a classic
   snapshot, a volatile volume; nor a pool's with an imported one's name
-  (`stale_pool_warnings` says it). (The rescue stick's backup stops before its
+  (a warning of its own says it). (The rescue stick's backup stops before its
   dump: `source open` refuses a filesystem nothing mounts, `uncovered`.)
 - **Thin usage** (`thin_usage`): `data_used_bytes` and
   `metadata_used_bytes` on each pool and `mapped_bytes` on each thin LV,
@@ -755,10 +756,11 @@ references are to files and functions.
   dump from before `stacked_in_use` has, so dump again; a group whose LVs
   on it (by their segments' PVs, `vg_under`) were inactive or a btrfs
   nothing mounted a dump again has too, so activate them or mount it
-  first; a group no LV of which has extents on it (a PV of free space) or
-  a ZFS pool any dump has (nothing on it, or ZFS shows nothing on its
-  members), so take the PV out of the group first, or bko-holt can't
-  restore the pool. So too where the backup has no image of the volume,
+  first; a group no LV of which has extents on it (a PV of free space) any
+  dump has, so take the PV out of the group first; a ZFS pool any dump of the
+  unchanged system has (ZFS shows nothing on its members), so change first
+  what the dump's warning says (`dump_warnings`: usually, remove the thin
+  snapshots of the LV the pool is on), then dump and back up again. So too where the backup has no image of the volume,
   with `--accept-empty` or without it (2026-12-24): nothing would be written
   under what load makes there, but of an older dump's btrfs fstab may name
   the raw device, which `mount` leaves out, and a plan can't say which parts
@@ -803,7 +805,13 @@ references are to files and functions.
   (Proxmox's lvm2 is patched), a snapshot doesn't inherit it, and
   vgcfgrestore keeps the group's and the linear LVs'.
 - **A VG or ZFS pool in raw volumes alone** isn't made (`in_raw_volumes`):
-  it comes back with their bytes.
+  it comes back with their bytes.  But a pool that was imported is made (on
+  an LV with a thin snapshot, say), and its files are restored into it: it is
+  refused like the others above where the image is to be written
+  (`imported_on_raw`, 2026-12-24).  The dump says so of any pool on a raw
+  volume that load refuses it for, and what helps (`dump_warnings`; of one
+  that isn't imported, or only has an imported one's name,
+  `idle_pool_warnings`).
 - **Without `--repo`** neither snapshots nor raw volumes are made;
   `thin_by_hand_note` says so.
 - **`--fit-largest`** (`load/fit.rs`): pools and thin LVs hold no extents

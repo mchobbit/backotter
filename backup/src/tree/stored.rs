@@ -14,7 +14,7 @@ use super::{Setup, blank, restorable};
 use crate::config::LeftOutId;
 use bko_holt::json::Value;
 use bko_holt::load;
-use bko_holt::report::unimported_pool_words;
+use bko_holt::report::warns_of_unimported_pool;
 use std::collections::BTreeSet;
 
 const SOURCES: &[&str] = &["storage", "backup_sources"];
@@ -176,9 +176,11 @@ pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
     let mut over = load::refusals_warned(layout);
     over.retain(|w| !refused.contains(w));
     let pools = layout.arr_at(LABELS).iter().filter(|p| pool_out(p));
-    let pools: Vec<String> = pools.map(unimported_pool_words).collect();
+    let pools: Vec<&Value> = pools.collect();
     let is_over = |w: Option<&str>| {
-        w.is_some_and(|w| over.iter().any(|o| o == w) || pools.iter().any(|p| w.starts_with(p)))
+        w.is_some_and(|w| {
+            over.iter().any(|o| o == w) || pools.iter().any(|p| warns_of_unimported_pool(w, p))
+        })
     };
     drop_from(&mut l, &["warnings"], &|w| is_over(w.as_str()));
     drop_from(&mut l, &["restore_refused"], &|r| {

@@ -86,7 +86,8 @@ struct Fake {
     busy_exports: RefCell<BTreeMap<String, u32>>,
     /// Loop devices `losetup --find` gave out (/dev/loop9 the first).
     loops: RefCell<u32>,
-    /// Files that are there and can't be read: why.
+    /// Files that are there and can't be read, and directories that can't be
+    /// listed (by path, or by the source mounted there): why.
     bad: BTreeMap<String, String>,
 }
 
@@ -207,6 +208,13 @@ impl Fake {
             .collect()
     }
 
+    /// Whether the directory PATH can't be listed (`bad`).
+    fn unlisted(&self, path: &str) -> bool {
+        let mounts = self.mounts.borrow();
+        let at = mounts.iter().rev().find(|m| m.target == path);
+        self.bad.contains_key(path) || at.is_some_and(|m| self.bad.contains_key(&m.source))
+    }
+
     fn mount_rec(&self, argv: &[&str]) -> Option<MountRec> {
         let n = argv.len();
         if argv.first() == Some(&"zfs") {
@@ -304,6 +312,9 @@ impl Fake {
                     m.fstype != "zfs" || !(m.source == p || m.source.starts_with(&format!("{p}/")))
                 });
                 Out::text("")
+            }
+            "zpool" if w("list") && w("guid") => {
+                Out::fail(1, &format!("cannot open '{}': no such pool", argv[argv.len() - 1]))
             }
             "blockdev" if w("--getro") => {
                 let d = argv[argv.len() - 1];
@@ -581,6 +592,9 @@ impl Host for Fake {
     }
 
     fn list(&self, path: &str) -> Vec<String> {
+        if self.unlisted(path) {
+            return Vec::new();
+        }
         if let Some(v) = self.holders.borrow().get(path) {
             return v.clone();
         }
@@ -602,6 +616,10 @@ impl Host for Fake {
         v.sort();
         v.dedup();
         v
+    }
+
+    fn empty(&self, path: &str) -> Option<bool> {
+        (!self.unlisted(path)).then(|| self.list(path).is_empty())
     }
 
     fn mkdir(&self, path: &str) -> Result<(), String> {
@@ -2364,7 +2382,74 @@ fn zfs_fake(health: &str) -> Fake {
         .text(&["lsblk", "-J", "-s", "-p", "-o", "NAME,KNAME,TYPE", "/dev/vda1"], &tree(&[n("/dev/vda1", "part", "").kid(n("/dev/vda", "disk", ""))]));
     f.zfs_mp.insert("rpool/ROOT/void".into(), ALT.into());
     f.zfs_mp.insert("rpool/home".into(), format!("{ALT}/home"));
+    f.dev_bytes.insert(
+        "/dev/vda3".into(),
+        zfs_label(r#"{"version":5000,"name":"rpool","state":0,"txg":4,"pool_guid":777,"guid":43}"#),
+    );
     f
+}
+
+/// A ZFS pool member whose label's configuration is CFG.
+fn zfs_label(cfg: &str) -> Vec<u8> {
+    crate::probe::zfs::pack::vdev(1 << 20, &crate::json::parse(cfg).unwrap())
+}
+
+/// A member of a pool `zpool import` doesn't list is in none of the pools
+/// opened, so its files aren't in the backup: it is in `unmounted`.  So is
+/// one whose label can't be read; not a spare, which holds none, nor a disk
+/// with partitions that still shows an old pool's label.
+#[test]
+fn a_member_of_a_pool_that_isnt_listed_is_named() {
+    let old = r#"{"version":5000,"name":"tank","state":2,"txg":4,"pool_guid":5,"guid":44}"#;
+    let ours = r#"{"version":5000,"name":"rpool","state":0,"txg":4,"pool_guid":777,"guid":44}"#;
+    let spare = r#"{"version":5000,"state":3,"guid":44}"#;
+    let cases = [
+        (Some(old), "", vec!["ZFS pool tank (ID 5, destroyed)"]),
+        (None, "", vec!["label can't be read"]),
+        (Some(ours), "", vec![]),
+        (Some(spare), "", vec![]),
+        (Some(ours), "zfs_member", vec![]),
+    ];
+    for (label, whole, want) in cases {
+        let t = tree(&[n("/dev/vda", "disk", whole)
+            .kid(n("/dev/vda1", "part", "vfat").uuid("EF"))
+            .kid(n("/dev/vda3", "part", "zfs_member"))
+            .kid(n("/dev/vda4", "part", "zfs_member"))]);
+        let mut scan = vec!["zpool", "import"];
+        let mut import = vec!["zpool", "import", "-f", "-N", "-o", "readonly=on", "-R", ALT];
+        for v in [&mut scan, &mut import] {
+            if !whole.is_empty() {
+                v.extend(["-d", "/dev/vda"]);
+            }
+            v.extend(["-d", "/dev/vda3", "-d", "/dev/vda4"]);
+        }
+        import.push("777");
+        let mut f = zfs_fake("ONLINE")
+            .exact(&lsblk_key(&[]), Out::text(&t))
+            .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+            .text(&scan, "   pool: rpool\n     id: 777\n  state: ONLINE\n")
+            .text(&import, "");
+        if let Some(l) = label {
+            f.dev_bytes.insert("/dev/vda4".into(), zfs_label(l));
+        }
+        if !whole.is_empty() {
+            f.dev_bytes.insert("/dev/vda".into(), zfs_label(old));
+        }
+        let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+        ok_or_show(c, &v, &f);
+        let un: Vec<(&str, &str)> = v
+            .get_arr("unmounted")
+            .unwrap()
+            .iter()
+            .filter(|u| u.get_str("kind") == Some("filesystem"))
+            .map(|u| (u.get_str("name").unwrap(), u.get_str("why").unwrap()))
+            .collect();
+        assert_eq!(un.len(), want.len(), "{label:?}: {un:?}");
+        for ((name, why), w) in un.iter().zip(want) {
+            assert_eq!(*name, "/dev/vda4");
+            assert!(why.contains(w) && why.contains("not backed up"), "{why}");
+        }
+    }
 }
 
 #[test]
@@ -3592,6 +3677,12 @@ fn the_close_exports_only_the_pool_it_opened() {
     assert_eq!(c, 1);
     assert!(v.compact().contains("gives no ID for the pool rpool"), "{}", v.pretty());
     assert!(!f.called("zpool export") && !f.called("blockdev --setrw"));
+    // Nor when zpool can't say at all: that isn't "no such pool".
+    let f = f.exact(&key(own), Out::fail(1, "internal error: failed to initialize ZFS library"));
+    let (c, v) = super::close(&f, STATE);
+    assert_eq!(c, 1, "{}", v.pretty());
+    assert!(v.compact().contains("whether the pool rpool is still imported"), "{}", v.pretty());
+    assert!(!f.called("blockdev --setrw") && f.files.borrow().contains_key(STATE));
     let f = f.text(own, "888\n");
     let (c, v) = super::close(&f, STATE);
     assert_eq!(c, 0, "{}", v.pretty());
@@ -3920,6 +4011,10 @@ fn a_text_file_with_a_byte_that_isnt_utf8_is_read() {
         assert_eq!(h.read(&at(p)), None, "{p}");
         assert!(h.unreadable(&at(p)).is_some(), "{p}");
     }
+    // A directory: empty, not, or not to be listed.
+    assert_eq!(h.empty(&at("dir")), Some(true));
+    assert_eq!(h.empty(at("dir").trim_end_matches("/dir")), Some(false));
+    assert_eq!(h.empty(&at("none")), None);
     // A layer's whiteout: deleted in the installed system.
     let made = std::process::Command::new("mknod")
         .args([&at("gone"), "c", "0", "0"])
@@ -5137,7 +5232,7 @@ fn a_disk_by_two_paths_is_refused_and_opens_by_one() {
     };
     let zfs = || {
         let mut f = zfs_fake("ONLINE");
-        let cfg = r#"{"version":5000,"name":"rpool","state":0,"txg":4,"pool_guid":7,"guid":43}"#;
+        let cfg = r#"{"version":5000,"name":"rpool","state":0,"txg":4,"pool_guid":777,"guid":43}"#;
         let cfg = crate::json::parse(cfg).unwrap();
         for d in ["/dev/vda3", "/dev/vdb3"] {
             f.dev_bytes
@@ -8019,7 +8114,8 @@ fn esp_masks_and_shared_lib_names_parse_grep_output() {
 
 /// Solus: clr-boot-manager's ESP (its GPT name ESP) at /boot, which
 /// nothing else mounts; over a /boot of the root that holds files, it goes
-/// where it hides nothing (the tree's /run).
+/// where it hides nothing (the tree's /run).  So it does over one that
+/// can't be listed, which isn't an empty one.
 #[test]
 fn clr_boot_managers_esp_is_mounted_at_boot() {
     let f = esp_machine(
@@ -8038,26 +8134,30 @@ fn clr_boot_managers_esp_is_mounted_at_boot() {
     let (c, _) = super::close(&f, STATE);
     assert_eq!(c, 0);
     all_closed(&f, &["/dev/vda"]);
-    let f = esp_machine(
-        &[
-            ("etc/fstab", "UUID=R1 / ext4 defaults 0 1\n"),
-            ("boot/stray", "x"),
-            ("usr/bin/clr-boot-manager", ""),
-        ],
-        false,
-        "ESP",
-    );
-    f.dirs.borrow_mut().insert(format!("{ALT}/run"));
-    let (c, v) = open(&f, &opts(&["vda"], &[]));
-    ok_or_show(c, &v, &f);
-    assert_eq!(
-        extra_kinds(&v),
-        [(
-            "esp_copy".to_string(),
-            "/run/bko-esp/0a0a0a0a-0000-4000-8000-000000000001".to_string()
-        )]
-    );
-    assert!(!f.mounted().contains(&format!("{ALT}/boot")));
+    let eio = (format!("{ALT}/boot"), "Input/output error (os error 5)".to_string());
+    for unlisted in [None, Some(eio)] {
+        let mut f = esp_machine(
+            &[
+                ("etc/fstab", "UUID=R1 / ext4 defaults 0 1\n"),
+                ("boot/stray", "x"),
+                ("usr/bin/clr-boot-manager", ""),
+            ],
+            false,
+            "ESP",
+        );
+        f.bad.extend(unlisted);
+        f.dirs.borrow_mut().insert(format!("{ALT}/run"));
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        ok_or_show(c, &v, &f);
+        assert_eq!(
+            extra_kinds(&v),
+            [(
+                "esp_copy".to_string(),
+                "/run/bko-esp/0a0a0a0a-0000-4000-8000-000000000001".to_string()
+            )]
+        );
+        assert!(!f.mounted().contains(&format!("{ALT}/boot")));
+    }
 }
 
 /// vanilla3: ABRoot's init LV (abroot.json's thinInitVolume) at
@@ -8633,13 +8733,14 @@ fn a_legacy_or_none_zfs_dataset_fstab_doesnt_name_isnt_passed_over_in_silence() 
 
 #[test]
 fn legacy_and_none_datasets_are_looked_into_and_those_with_files_listed() {
-    let f = zfs_fake("ONLINE")
+    let mut f = zfs_fake("ONLINE")
         .zfs_list(
             "name,canmount,mountpoint,keystatus,mounted",
             &format!(
                 "rpool\toff\tnone\t-\tno\nrpool/ROOT/void\tnoauto\t{ALT}\tavailable\tyes\nrpool/ROOT/old\tnoauto\t{ALT}\tavailable\tno\n\
                  rpool/home\ton\t{ALT}/home\tavailable\tno\nrpool/varlog\ton\tlegacy\t-\tno\nrpool/lxd\tnoauto\tlegacy\t-\tno\nrpool/empty\ton\tnone\t-\tno\n\
-                 rpool/locked\ton\tlegacy\tunavailable\tno\nrpool/bad\ton\tnone\t-\tno\nrpool/lf\ton\tlegacy\t-\tno\nrpool/gone\toff\tlegacy\t-\tno\n"
+                 rpool/locked\ton\tlegacy\tunavailable\tno\nrpool/bad\ton\tnone\t-\tno\nrpool/lf\ton\tlegacy\t-\tno\nrpool/gone\toff\tlegacy\t-\tno\n\
+                 rpool/eio\ton\tlegacy\t-\tno\n"
             ),
         )
         .content(
@@ -8653,6 +8754,7 @@ fn legacy_and_none_datasets_are_looked_into_and_those_with_files_listed() {
         .content("rpool/lxd", &[("c1/rootfs/etc/hostname", "")])
         .content("rpool/lf", &[("x", "")])
         .words(&["mount", "-t", "zfs", "rpool/bad"], Out::fail(1, "cannot mount"));
+    f.bad.insert("rpool/eio".into(), "Input/output error (os error 5)".into());
     let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
     ok_or_show(c, &v, &f);
     let un: Vec<(String, String)> = v
@@ -8670,10 +8772,12 @@ fn legacy_and_none_datasets_are_looked_into_and_those_with_files_listed() {
     let names: Vec<&str> = un.iter().map(|u| u.0.as_str()).collect();
     // The fstab line's is mounted; canmount=off is never mounted (the
     // container datasets), as before.
-    assert_eq!(names, ["rpool/varlog", "rpool/lxd", "rpool/locked", "rpool/bad"], "{un:?}");
+    assert_eq!(names, ["rpool/varlog", "rpool/lxd", "rpool/locked", "rpool/eio", "rpool/bad"], "{un:?}");
+    // Not to be listed isn't empty.
+    assert!(un[3].1.contains("can't be listed") && un[3].1.contains("not backed up"), "{un:?}");
     assert!(un[0].1.contains("mountpoint=legacy") && un[0].1.contains("holds files"), "{un:?}");
     assert!(un[2].1.contains("key isn't loaded"), "{un:?}");
-    assert!(un[3].1.contains("mountpoint=none") && un[3].1.contains("won't mount"), "{un:?}");
+    assert!(un[4].1.contains("mountpoint=none") && un[4].1.contains("won't mount"), "{un:?}");
     let notes = v.get_arr("notes").unwrap();
     assert!(
         notes.iter().any(|n| n.compact().contains("rpool/empty") && n.compact().contains("no files")),
@@ -8989,18 +9093,23 @@ fn a_dataset_and_a_line_at_one_path_are_one_with_a_slash_too_many() {
 /// mounted first as there, with a note.
 #[test]
 fn a_dataset_the_fstab_parent_hides_is_mounted_first_with_a_note_not_refused() {
-    for (child, home, media) in [
-        (false, "/home", "/home/media"),
-        (true, "/home", "/home/media"),
-        (false, "/home/", "/home/media"),
-        (false, "/home", "/home/media/"),
-        (false, "/home", "//home//media"),
+    // UNLISTED: its files can't be listed, which isn't "it holds none".
+    for (child, home, media, unlisted) in [
+        (false, "/home", "/home/media", false),
+        (true, "/home", "/home/media", false),
+        (false, "/home/", "/home/media", false),
+        (false, "/home", "/home/media/", false),
+        (false, "/home", "//home//media", false),
+        (false, "/home", "/home/media", true),
     ] {
         let fstab =
             format!("UUID=EF /boot/efi vfat defaults 0 0\nUUID=HOME {home} ext4 defaults 0 2\n");
         let mut f = zfs_media_order(false, true, child)
             .content("rpool/ROOT/void", &[("etc/fstab", &fstab)]);
         media_at(&mut f, media);
+        if unlisted {
+            f.bad.insert("rpool/media".into(), "Input/output error (os error 5)".into());
+        }
         let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
         ok_or_show(c, &v, &f);
         let mut want = vec![

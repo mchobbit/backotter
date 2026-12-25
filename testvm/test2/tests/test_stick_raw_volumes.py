@@ -693,7 +693,7 @@ printf 'WORDS %s\\n' "${{ACC_WORDS[@]}}"
 
     def test_a_scripts_y_is_not_for_a_volume_it_never_named(self):
         f = f"""set -uo pipefail
-LOG=/dev/null REASON= ACCEPT=(sda3 v/a) MISSING=(v/a)
+LOG=/dev/null REASON= ACCEPT=(sda3 v/a) MISSING=(v/a) ACC_HOW=(EMPTY EMPTY)
 say() {{ echo "$*"; }}
 die() {{ echo "DIED: $*"; exit 1; }}
 {function(self.TEXT, "accept_empty_confirm")}

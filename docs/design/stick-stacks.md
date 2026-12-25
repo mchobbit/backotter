@@ -511,7 +511,9 @@ Where it departs from the plan:
   opened and has partitions: its files are backed up, but load makes no
   partitions in an array, so it doesn't restore that layout.
 - Inactive boot environments (canmount noauto, mountpoint /) are listed in
-  `unmounted`, so the caller can say they aren't backed up.
+  `unmounted`, so the caller can say they aren't backed up.  So is a ZFS
+  member of a pool that `zpool import` doesn't list (kind `filesystem`,
+  fstype `zfs_member`).
 
 Review fixes (2026-12-08, after f676ca61's two reviews):
 

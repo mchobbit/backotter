@@ -497,6 +497,91 @@ pub fn needed_by_system(sys: &Sys, names: &[String], swap: bool) -> Vec<(String,
     out
 }
 
+/// Whether the pool imported as POOL stands on a disk of ONLY, those of the
+/// dump, by STATUS (`zpool status -P`) and the GEOM tree: so also one inside
+/// GELI, which the disks' own labels don't show.  Its data devices alone
+/// say so: with only a log or the like there, it is another disk's pool.  A
+/// disk of neither ONLY nor SEEN (diskinfo has no answer) is no disk of the
+/// dump.  Some(false) for a pool that isn't imported; None when it can't be
+/// told.
+fn on_kept_disk(
+    sys: &Sys,
+    pool: &str,
+    status: Option<&str>,
+    seen: &[ReadDisk],
+    only: &[String],
+) -> Option<bool> {
+    let mut aux = false;
+    let lines: Vec<&str> = status?
+        .lines()
+        .filter(|l| {
+            match l.trim() {
+                "logs" | "special" | "dedup" | "cache" | "spares" => aux = true,
+                t if t.starts_with("pool:") => aux = false,
+                _ => {}
+            }
+            !aux
+        })
+        .collect();
+    let pools = crate::load::target::parse_zpool_status(&lines.join("\n"));
+    let Some((_, vdevs)) = pools.into_iter().find(|(n, _)| n == pool) else {
+        return Some(false);
+    };
+    let on = disks_of(sys, &vdevs, seen);
+    (!on.is_empty()).then(|| on.iter().any(|d| only.contains(d)))
+}
+
+/// The disks VDEVS (`zpool status -P`'s paths) stand on, by the GEOM tree,
+/// else by the labels of SEEN.
+fn disks_of(sys: &Sys, vdevs: &[String], seen: &[ReadDisk]) -> Vec<String> {
+    let geom = geom_disks(&sys.ask("sysctl", &["-n", "kern.geom.conftxt"]).unwrap_or_default());
+    let mut on: Vec<String> = Vec::new();
+    for v in vdevs {
+        let p = v.strip_prefix("/dev/").unwrap_or(v);
+        match geom.iter().find(|(n, _)| n == p) {
+            Some((_, disks)) => on.extend(disks.iter().cloned()),
+            None => on.extend(
+                seen.iter()
+                    .filter(|d| resolve(v, std::slice::from_ref(*d)).is_some())
+                    .map(|d| d.0.name.clone()),
+            ),
+        }
+    }
+    on
+}
+
+/// Warns of each imported pool of the dump (its OS and STORAGE) with a vdev
+/// on a disk of LEFT_OUT that load refuses the dump for, as it has no such
+/// device (`unknown_vdevs`, load's own check).
+fn warn_split_pools(sys: &Sys, os: Value, storage: Value, seen: &[ReadDisk], left_out: &[String]) {
+    let v = Obj::new()
+        .set("format", crate::report::FORMAT)
+        .set("schema", crate::report::SCHEMA)
+        .set("os", os)
+        .set("storage", storage);
+    let Ok(l) = crate::load::layout::Layout::from_json(v.build()) else {
+        return;
+    };
+    for p in l.v.arr_at(&["storage", "zfs", "tools", "imported_pools"]) {
+        let (mut vdevs, mut disks) = (Vec::new(), Vec::new());
+        for x in crate::load::commands::unknown_vdevs(&l, p) {
+            let mut on = disks_of(sys, std::slice::from_ref(&x), seen);
+            on.retain(|d| left_out.contains(d));
+            if !on.is_empty() {
+                vdevs.push(x);
+            }
+            disks.extend(on);
+        }
+        if vdevs.is_empty() {
+            continue;
+        }
+        disks.sort();
+        disks.dedup();
+        let (n, disks) = (p.get_str("name").unwrap_or("?"), disks.join(" and "));
+        sys.warn_refused(format!("ZFS: the pool {n} is in this dump, but its {} is on {disks}, left out of this dump: bko-holt load refuses this layout; dump with {disks} too, or, if the system can do without the pool, export it (`zpool export {n}`) and leave out every disk it is on (it isn't in the backup then); then back up again", vdevs.join(", ")), None);
+    }
+}
+
 pub fn report(
     sys: &Sys,
     fam: Family,
@@ -529,12 +614,10 @@ pub(crate) fn in_pools(name: &str, pools: &[String]) -> bool {
 }
 
 /// The zfs section without the pools in `pools` (--only-disk's, of the
-/// disks left out): their label pools, zpool.cache entries, imported pools
-/// and datasets.  (`zfs_section`, given them, says nothing of them either.)
-/// The labels of another pool of such a name (exported, on a disk that is
-/// kept) stay: told by the GUID (QA 22).
+/// disks left out): their zpool.cache entries, imported pools and datasets.
+/// (`zfs_section`, given them, says nothing of them either.)  Its label
+/// pools are the chosen disks' own, also one with such a name inside GELI.
 pub fn drop_pools(mut zfs: Value, pools: &[String]) -> Value {
-    use crate::load::commands::guid_text;
     if pools.is_empty() {
         return zfs;
     }
@@ -543,22 +626,11 @@ pub fn drop_pools(mut zfs: Value, pools: &[String]) -> Value {
             .and_then(Value::as_str)
             .is_some_and(|n| in_pools(n, pools))
     };
-    let guids: Vec<String> = zfs
-        .arr_at(&["tools", "imported_pools"])
-        .iter()
-        .filter(|p| named(p))
-        .filter_map(|p| guid_text(p.at(&["properties", "guid"])))
-        .collect();
-    let label = |l: &Value| match guid_text(l.get("pool_guid")) {
-        Some(g) => guids.contains(&g),
-        None => named(l),
-    };
     let Value::Obj(o) = &mut zfs else {
         return zfs;
     };
     for (k, v) in o.iter_mut() {
         match (k.as_str(), v) {
-            ("pools_from_labels", Value::Arr(a)) => a.retain(|p| !label(p)),
             ("zpool_cache", Value::Obj(c)) => c.retain(|(n, _)| !in_pools(n, pools)),
             ("tools", Value::Obj(t)) => {
                 for (k, v) in t.iter_mut() {
@@ -666,7 +738,7 @@ pub fn report_only(
                     .chain(whole[i].iter())
             }),
     );
-    let out_pools: Vec<String> = label_pools(
+    let mut out_pools: Vec<String> = label_pools(
         seen.iter()
             .enumerate()
             .filter(|(_, (d, _, _))| left_out.contains(&d.name))
@@ -679,6 +751,29 @@ pub fn report_only(
     .into_iter()
     .filter(|p| !kept_pools.contains(p))
     .collect();
+    // The pool imported under such a name may be another one, on a chosen
+    // disk inside GELI: it stays.
+    let mut elsewhere: Vec<String> = Vec::new();
+    if !out_pools.is_empty() {
+        let status = sys.ask("zpool", &["status", "-P"]);
+        out_pools.retain(|p| {
+            let mounted = |m: &mounts::FstabEntry| m.vfstype == "zfs" && in_pools(&m.spec, std::slice::from_ref(p));
+            match on_kept_disk(sys, p, status.as_deref(), &seen, only) {
+                Some(kept) => !kept,
+                None if mount_list.iter().any(mounted) => {
+                    sys.warn(format!("ZFS: a disk left out has the labels of a pool {p}, and `zpool status -P` doesn't say whether the pool {p} that is mounted here is that one or another on the disks of this dump: the dump keeps it and its mounts; if it is on the disk left out, export it (`zpool export {p}`), then dump and back up again"));
+                    false
+                }
+                None => true,
+            }
+        });
+        // Those left out that are imported.
+        elsewhere = crate::load::target::parse_zpool_status(status.as_deref().unwrap_or_default())
+            .into_iter()
+            .map(|(n, _)| n)
+            .filter(|n| out_pools.contains(n))
+            .collect();
+    }
     let under = |path: &str, top: &str| {
         path == top
             || path
@@ -879,8 +974,23 @@ pub fn report_only(
             ))
         })
         .collect();
-    let member_refs: Vec<(String, &Content)> =
-        members.iter().map(|(n, c)| (n.clone(), c)).collect();
+    // A label inside GELI on a chosen disk with the name of a pool imported
+    // from the disks left out is an old pool's, or a log of that one: load
+    // refuses no dump for it (as with those disks in the dump too), so it is
+    // left out, and said.
+    let member_refs: Vec<(String, &Content)> = members
+        .iter()
+        .filter(|(dev, c)| {
+            let label = |k: &str| c.extra.as_ref().filter(|_| c.kind == "zfs_member").and_then(|e| e.get(k));
+            let Some(p) = label("name").and_then(Value::as_str).filter(|n| elsewhere.iter().any(|e| e == n)) else {
+                return true;
+            };
+            let guid = label("pool_guid").and_then(Value::as_u64).map_or(String::new(), |g| format!(" (GUID {g})"));
+            sys.warn(format!("ZFS: {dev} has the labels of a pool {p}{guid}, and the pool {p} that is imported is on the disks left out: the dump has neither, so what the pool on {dev} holds isn't in the backup, and load makes nothing on {dev}; if it is another pool and holds data, import it under another name without mounting it (`zpool import -N GUID NEWNAME`), see that its datasets would hide no files of this system, mount them, then dump and back up again"));
+            false
+        })
+        .map(|(n, c)| (n.clone(), c))
+        .collect();
     let zfs = drop_pools(
         crate::report::zfs_section(
             sys,
@@ -891,7 +1001,6 @@ pub fn report_only(
         ),
         &out_pools,
     );
-    crate::report::unimported_pool_warnings(sys, &zfs, &[], &[], true);
     let storage = Obj::new()
         .set("disks", disks_json)
         .set("mounts", mounts_json)
@@ -912,6 +1021,9 @@ pub fn report_only(
                 })
                 .collect::<Vec<_>>(),
         );
+    if !left_out.is_empty() {
+        warn_split_pools(sys, super::os_json(sys, fam, os), storage.clone().build(), &seen, &left_out);
+    }
     let mut evidence = vec![format!(
         "machdep.bootmethod says {}",
         firmware.to_uppercase()

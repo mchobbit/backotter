@@ -244,7 +244,9 @@ overwritten (the shared lines).
 - **Refuses** (v1):
   - mode not `run`;
   - `kernel_status` `try` or `trying`, or `snap changes` in progress,
-    since a live backup would be mid-refresh: a plan note says to wait;
+    since a live backup would be mid-refresh: a plan note says to wait
+    (a warning when `snap changes` gives no answer, or the run grubenv
+    can't be read);
   - a non-pc gadget;
   - FDE without the volume opened (it names the
     `recovery-key-file` step).

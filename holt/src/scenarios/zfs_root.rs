@@ -474,7 +474,8 @@ fn pools_not_imported_are_marked_as_load_refuses_them() {
         let v = dump(of, answers);
         let marked: Vec<String> = super::refusals(&v)
             .iter()
-            .filter_map(|(t, _)| t.split_once(" have the pool ")?.1.split(' ').next().map(str::to_string))
+            .filter_map(|(t, _)| t.split_once(" have the pool ").or_else(|| t.split_once(" ZFS pool ")))
+            .filter_map(|(_, of)| of.split(' ').next().map(str::to_string))
             .collect();
         let b = zfs_plan_onto(v, &[("vda", "sdq"), ("vdb", "sdr")], &[]);
         let load: Vec<String> = b
@@ -834,7 +835,7 @@ fn a14_in_place_a_stale_same_named_pool_is_not_erased_unasked() {
         "not the imported rpool (GUID 777)",
         "no backup has it",
         "erase it",
-        "zpool import",
+        "zpool import -N 900 NEWNAME",
         "--accept-empty vdb1",
     ] {
         assert!(s[0].text.contains(w), "{w:?}: {}", s[0].text);
@@ -1340,7 +1341,7 @@ fn p5_in_place_a_stale_pool_on_luks_or_md_is_not_erased_unasked() {
         "not the imported rpool (GUID 777)",
         "no backup has it",
         "the partition stage wipes /dev/vdd, and with it that LUKS container",
-        "zpool import 900 NEWNAME",
+        "zpool import -N 900 NEWNAME",
         "--accept-empty dm-9",
     ] {
         assert!(s[0].text.contains(w), "{w:?}: {}", s[0].text);

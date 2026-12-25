@@ -687,16 +687,28 @@ fn var_json(sys: &Sys, base: &str, o: &mut Obj) {
     o.put("dirlock", !sys.list(&join(base, DIRLOCK)).is_empty());
 }
 
-/// Whether systemd says UNIT is active.
-fn active(sys: &Sys, unit: &str) -> bool {
-    sys.run_any("systemctl", &["is-active", unit])
-        .is_some_and(|o| o.trim() == "active")
+/// Whether systemd says UNIT is active, or being started; None when it gives
+/// no answer (where commands run and there is a systemctl).
+fn active(sys: &Sys, unit: &str) -> Option<bool> {
+    if !sys.runs_commands() || !sys.installed("systemctl") {
+        return Some(false);
+    }
+    match sys.run_any("systemctl", &["is-active", unit])?.trim() {
+        "" => None,
+        state => Some(matches!(state, "active" | "activating")),
+    }
 }
 
 /// boot.steamos for a running `SteamOS` system: OS is os-release's ID, DISKS
-/// the dump's.  None when this isn't `SteamOS`, or `/` isn't on rootfs-A or
-/// rootfs-B (said).
-pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump> {
+/// the dump's; OWN tells whether another disk is over one of the eight, which
+/// refuses the dump (`refusal`).  None when this isn't `SteamOS`, or `/` isn't
+/// on rootfs-A or rootfs-B (said).
+pub(crate) fn read(
+    sys: &Sys,
+    os: Option<&str>,
+    disks: &[Value],
+    own: &crate::covered::OwnPlaces<'_>,
+) -> Option<Dump> {
     if os != Some(OS_ID) {
         return None;
     }
@@ -756,9 +768,12 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
     // An update running: dump makes no mounts of its own (RAUC writes the
     // other slot's partitions raw); the plan refuses such a dump anyway.
     let (rauc, atomupd) = (active(sys, "rauc.service"), active(sys, "atomupd.service"));
-    let skip = rauc;
+    let skip = rauc == Some(true);
     if skip {
         sys.warn_refused("SteamOS: rauc.service is active (an update is being written): the other slot's partitions weren't mounted to read them, and load refuses this dump; dump again once it has finished", None);
+    }
+    if rauc.is_none() {
+        sys.warn("SteamOS: systemctl gave no answer about rauc.service, so whether an update is being written can't be told: if one is, the other slot is half-written in this backup; see that none is, or dump and back up again");
     }
 
     // The ESP.
@@ -826,7 +841,7 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
         .set("sync_trigger_slot", sync.filter(|t| !t.is_empty()))
         .set("rauc_active", rauc)
         .set("atomupd_active", atomupd);
-    let json = Obj::new()
+    let mut json = Obj::new()
         .set("self", slf.as_str())
         .set("other", oth)
         .set("roles", roles.iter().map(Role::json).collect::<Vec<_>>())
@@ -882,6 +897,10 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
         })
         .collect();
     sources.sort_by(|a, b| a.path.cmp(&b.path));
+    let refusals = own.refusals("SteamOS", &sources);
+    if !refusals.is_empty() {
+        json.put("refusals", refusals);
+    }
     Some(Dump {
         json,
         sources,
@@ -1021,6 +1040,17 @@ fn read_slot<'a>(
         profiles,
         top_level,
     }
+}
+
+/// Why a dump can't be used, when it's `SteamOS`'s and refused.
+pub(crate) fn refusal(v: &Value) -> Option<String> {
+    let r: Vec<&str> = v
+        .at(&["boot", "steamos", "refusals"])
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    (!r.is_empty()).then(|| r.join("; "))
 }
 
 /// BOOT (the dump's boot section) with boot.steamos in it and the other

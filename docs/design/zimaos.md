@@ -634,7 +634,8 @@ noted; 7 is moot after step 0):
   2026-12-23: before, the problem named it and load refused it. A disk with
   a ZFS pool's label in the dump can't be left out, on ZimaOS as on the
   other systems (steamos.md); a pool in a LUKS container on it, or over an
-  older table, goes with it.
+  older table, goes with it. Mounted over p7 or p8 itself, a data disk
+  refuses the live dump (`covered`, since 2026-12-24).
 
 ## Open questions
 

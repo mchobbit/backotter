@@ -1812,12 +1812,12 @@ pub(crate) mod tests {
             );
             // The dump's warning of it goes with it, not another pool's.
             let mut l = l;
-            let warning = |on: &str| {
+            let warning = |guid: &str, on: &str| {
                 format!(
-                    "ZFS: the labels on {on} have the pool tank exported, and it isn't imported here, so the dump records none of its settings or datasets; bko-holt load refuses this dump: import it"
+                    "ZFS: the exported ZFS pool tank (GUID {guid}) on {on} isn't imported: nothing in it is in the backup, and bko-holt load refuses this dump: import it"
                 )
             };
-            let both = [warning("vda21"), warning("vdb1")];
+            let both = [warning("77", "vda21"), warning("88", "vdb1")];
             l.put("warnings", both.to_vec());
             let marks = both
                 .iter()

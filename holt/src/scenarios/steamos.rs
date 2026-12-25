@@ -1173,6 +1173,32 @@ fn steamos_update_running() {
     assert!(source(&v, "/var/mnt").get("mount").is_some());
 }
 
+/// RAUC being started is an update about to be written, as one running; no
+/// word of it from systemctl isn't "no": said, and recorded as unknown.
+#[test]
+fn steamos_update_starting_or_unknown() {
+    const ASKED: &str = "systemctl is-active rauc.service";
+    let st = Steam::default();
+    let refused = |v: &Value| v.at(&["boot", "steamos", "mounts_skipped"]) == Some(&Value::Bool(true));
+    let (v, w) = steamos_dump_with(st, steamos_runner(st).with(ASKED, "activating\n"));
+    assert!(refused(&v) && w.iter().any(|x| x.starts_with("SteamOS: rauc.service is active")), "{w:?}");
+    // It couldn't be asked (killed at the time limit), or systemd gave it no
+    // answer: nothing on standard output.
+    let mut silent = steamos_runner(st);
+    silent.answers.remove(ASKED);
+    for r in [silent, steamos_runner(st).with(ASKED, "")] {
+        let (v, w) = steamos_dump_with(st, r);
+        assert!(
+            w.iter().any(|x| x.starts_with("SteamOS: systemctl gave no answer about rauc.service")),
+            "{w:?}"
+        );
+        assert_eq!(v.at(&["boot", "steamos", "pending", "rauc_active"]), Some(&Value::Null));
+        assert!(!refused(&v));
+    }
+    let (_, w) = steamos_dump(st);
+    assert!(!w.iter().any(|x| x.contains("rauc.service")), "{w:?}");
+}
+
 /// Not SteamOS's layout: / on a partition by another name.
 #[test]
 fn steamos_found_only_by_roles() {
@@ -1187,7 +1213,8 @@ fn steamos_found_only_by_roles() {
     // load refuses such a layout whatever it is given: the dump marks it.
     let t = Tree::new("steamos-no-roles");
     let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-    assert!(crate::steamos::read(&sys, Some("steamos"), &disks).is_none());
+    let own = crate::covered::OwnPlaces::new(&sys, &[], &|_| None, &|_| None);
+    assert!(crate::steamos::read(&sys, Some("steamos"), &disks, &own).is_none());
     let r = Value::from(sys.restore_refused().unwrap());
     let r = r.as_array().unwrap();
     assert!(
@@ -2400,9 +2427,9 @@ fn steamos_dump_warns_of_another_disk() {
         s(&v, &["storage", "disks", "1", "content", "type"]),
         "zfs_member"
     );
-    // (The pool is refused for itself too: no zpool here says it is imported.)
+    // (The pool is refused for itself too: it isn't imported.)
     let r = super::refusals(&v);
-    assert!(r.len() == 2 && r[1].0.contains("on vdb have the pool tank in use"), "{r:?}");
+    assert!(r.len() == 2 && r[1].0.contains("the ZFS pool tank (GUID 7) on vdb isn't imported"), "{r:?}");
     let (text, option) = r[0].clone();
     assert!(text.starts_with("SteamOS: disk vdb") && option.is_none(), "{text}");
     assert!(

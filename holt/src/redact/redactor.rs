@@ -1,7 +1,6 @@
 use crate::json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
-use super::passwords::Passwords;
 use super::scrub::{
     MOUNT_OPTION_KEYS, MOUNT_OPTIONS_MARK, PASSWORD_MARK, Values, is_secret_key, mount_entry,
     scrub_recovery_keys, scrub_secrets_as,
@@ -39,12 +38,6 @@ pub struct Redactor {
     /// The pseudonyms of report-bug's stripped strings (`Kind::Id` entries
     /// the summary counts on their own line).
     pub(super) stripped: Vec<String>,
-    /// The repositories' addresses with a password in them, hidden before
-    /// anything else.
-    pub(super) passwords: Passwords,
-    /// The originals the summary never prints: parts of an address that
-    /// may be parts of its password (`Collector::learn_unlisted`).
-    pub(super) unlisted: BTreeSet<String>,
 }
 
 impl Redactor {
@@ -94,14 +87,7 @@ impl Redactor {
     /// `s` with every identifier replaced.
     #[must_use = "the redacted copy is the one to show; the original still holds the identifiers"]
     pub fn text(&self, s: &str) -> String {
-        // Of a URL no one told us of, what may be a password's start too.
-        crate::load::plan::text_repo_redacted_all(&self.text_with(s, true, false)).into_owned()
-    }
-
-    /// S with every password hidden, a repository's and a `password=`'s, and
-    /// nothing else: for the person at the terminal.
-    pub fn without_passwords(&self, s: &str) -> String {
-        scrub_secrets_as(&self.passwords.hide_all(s), Values::Text).into_owned()
+        self.text_with(s, true, false)
     }
 
     /// An object key (the topology's are text; EFI variables' hold GUIDs).
@@ -118,15 +104,11 @@ impl Redactor {
 
     /// `text_with`, a password's value ended as MODE says.
     fn text_as(&self, s: &str, words: bool, key: bool, mode: Values) -> String {
-        // A repository's password first, --no-redact or not: the rules
-        // after this one could take a part of it for something else.
-        let s = &self.passwords.hide(s);
         let s = &scrub_recovery_keys(s);
         // Nor a network mount's options, nor a password (pass=, secret=
         // and the like), nor a URL's password, --no-redact or not
         // (RustAudit1 HD1-01, audit r2bugreport-3, P-7): load's rule.
         let s = &scrub_secrets_as(s, mode);
-        let s = &self.passwords.hide_starts(s);
         let b = s.as_bytes();
         let mut out: Vec<u8> = Vec::with_capacity(b.len());
         let mut i = 0;
@@ -525,12 +507,11 @@ impl Redactor {
                 .iter()
                 .any(|e| self.stripped.contains(&e.pseudonym) && x.contains(&e.original))
         };
-        let listed = |x: &str| !self.unlisted.contains(x) && !hidden(x);
         let mut s = String::new();
         if by.is_empty() {
             s += "Redacted: nothing (no identifiers found)\n";
         } else {
-            s += "Redacted (each replaced by the same pseudonym wherever the file names it):\n";
+            s += "Redacted (each replaced by the same pseudonym everywhere in the file):\n";
             for (k, es) in &by {
                 // Stripped strings are other identifiers, but none of those
                 // the plural names: a line of their own, never shown.
@@ -551,20 +532,17 @@ impl Redactor {
                 if originals && k.shown() {
                     let mut list: Vec<String> = es
                         .iter()
-                        .filter(|e| listed(&e.original))
                         .take(8)
+                        .filter(|e| !hidden(&e.original))
                         .map(|e| {
                             let orig = crate::load::plan::repo_redacted(&e.original);
                             format!("{orig} -> {}", e.pseudonym)
                         })
                         .collect();
-                    let more = es.len() > list.len();
-                    if !list.is_empty() {
-                        if more {
-                            list.push("...".to_string());
-                        }
-                        s += &format!(": {}", list.join(", "));
+                    if es.len() > list.len() {
+                        list.push("...".to_string());
                     }
+                    s += &format!(": {}", list.join(", "));
                 }
                 s.push('\n');
             }
@@ -573,7 +551,7 @@ impl Redactor {
         s += "  filesystem types, device names (sda1, nvme0n1p2), the device topology, disk\n";
         s += "  models, pool, VG and LV names, mount points, package versions";
         let mut kept: BTreeMap<Kind, Vec<String>> = BTreeMap::new();
-        for (k, w, why) in self.kept.iter().filter(|(_, w, _)| listed(w)) {
+        for (k, w, why) in self.kept.iter().filter(|(_, w, _)| !hidden(w)) {
             kept.entry(*k).or_default().push(format!("{w:?} ({why})"));
         }
         for (k, ws) in &kept {

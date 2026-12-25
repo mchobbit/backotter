@@ -10587,7 +10587,7 @@ mod tests {
         t.file("/usr/sbin/rustic-bko", "");
         let lay = layout_of(&l);
         let fine = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Ok(Vec::new());
-        let [parent, parent_new, new, dir] = status::boot_kept_copies();
+        let [parent, parent_new, new, dir, grub, grub_new] = status::boot_kept_copies();
         for (name, stage, gone) in [
             ("assemble", Stage::Assemble, false),
             ("restore", Stage::Restore, true),
@@ -10598,14 +10598,16 @@ mod tests {
             )
             .file(&format!("{new}/system.devices"), "")
             .file(&parent, "")
-            .file(&parent_new, "");
+            .file(&parent_new, "")
+            .file(&grub, "")
+            .file(&grub_new, "");
             let a = opts_of(&[
                 "--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", "--only", name,
                 "--commit",
             ]);
             let (code, out, err) = run_with(&lay, &a, &s, &[stage], &fine);
             assert_eq!(code, EXIT_OK, "{name}: {out}{err}");
-            for k in [&parent, &parent_new, &new, &dir] {
+            for k in [&parent, &parent_new, &new, &dir, &grub, &grub_new] {
                 assert_eq!(t.p(k).exists(), !gone, "{name}: {k}");
             }
         }

@@ -173,7 +173,7 @@ pub struct RootMeta {
     pub projid: Option<u32>,
 }
 
-fn hex_decode(s: &str) -> Option<Vec<u8>> {
+pub(super) fn hex_decode(s: &str) -> Option<Vec<u8>> {
     if s.len() % 2 != 0 {
         return None;
     }
@@ -183,7 +183,7 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn hex_encode(b: &[u8]) -> String {
+pub(super) fn hex_encode(b: &[u8]) -> String {
     use std::fmt::Write;
     b.iter()
         .fold(String::with_capacity(b.len() * 2), |mut s, x| {
@@ -837,8 +837,8 @@ mod sys {
 
     // SAFETY: each libc's prototypes on Linux (glibc, musl): utimensat(2),
     // ioctl(2) (variadic, the request as IoctlReq), llistxattr(2),
-    // lsetxattr(2) and lremovexattr(2); on a 64-bit architecture timespec
-    // is Timespec's layout.
+    // lgetxattr(2), lsetxattr(2) and lremovexattr(2); on a 64-bit
+    // architecture timespec is Timespec's layout.
     unsafe extern "C" {
         pub(super) fn utimensat(
             dirfd: c_int,
@@ -848,6 +848,12 @@ mod sys {
         ) -> c_int;
         pub(super) fn ioctl(fd: c_int, request: IoctlReq, ...) -> c_int;
         pub(super) fn llistxattr(path: *const c_char, list: *mut c_char, size: usize) -> isize;
+        pub(super) fn lgetxattr(
+            path: *const c_char,
+            name: *const c_char,
+            value: *mut c_void,
+            size: usize,
+        ) -> isize;
         pub(super) fn lsetxattr(
             path: *const c_char,
             name: *const c_char,
@@ -877,19 +883,63 @@ fn rc(r: std::os::raw::c_int) -> io::Result<()> {
 /// P opened (read-only, a directory, not followed) for its ioctls.
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn open_dir(p: &Path) -> io::Result<std::fs::File> {
+    open_unfollowed(p, true)
+}
+
+/// P opened read-only, not followed; with DIR, only a directory.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn open_unfollowed(p: &Path, dir: bool) -> io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     // O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK, the same on every Linux
     // architecture holt builds for but arm's and aarch64's O_DIRECTORY and
     // O_NOFOLLOW (0o40000, 0o100000 there).
-    let (dir, nofollow) = if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
+    let (directory, nofollow) = if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
         (0o40_000, 0o100_000)
     } else {
         (0o200_000, 0o400_000)
     };
     std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(dir | nofollow | 0o4000)
+        .custom_flags(if dir { directory } else { 0 } | nofollow | 0o4000)
         .open(p)
+}
+
+/// The regular file P's mode set, P not followed (`grub-meta`,
+/// load/grubmeta.rs).
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub(super) fn chmod_file(p: &Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let f = open_unfollowed(p, false)?;
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    f.set_permissions(std::fs::Permissions::from_mode(mode))
+}
+
+/// The value of P's extended attribute NAME, P not followed (`grub-meta`).
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub(super) fn get_xattr(p: &Path, name: &str) -> io::Result<Vec<u8>> {
+    let c = cpath(p)?;
+    let n = std::ffi::CString::new(name).map_err(|_| io::Error::from_raw_os_error(22))?;
+    // XATTR_SIZE_MAX, the most a value holds.
+    let mut buf = vec![0u8; 65536];
+    // SAFETY: c and n are NUL-ended; buf is writable for its length, which
+    // is passed.
+    let got =
+        unsafe { sys::lgetxattr(c.as_ptr(), n.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    let got = usize::try_from(got).map_err(|_| io::Error::last_os_error())?;
+    buf.truncate(got);
+    Ok(buf)
+}
+
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+pub(super) fn chmod_file(_p: &Path, _mode: u32) -> io::Result<()> {
+    Err(io::Error::other("not on this system"))
+}
+
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+pub(super) fn get_xattr(_p: &Path, _name: &str) -> io::Result<Vec<u8>> {
+    Err(io::Error::other("not on this system"))
 }
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]

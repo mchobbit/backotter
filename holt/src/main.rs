@@ -130,13 +130,14 @@ SOURCE_DATE_EPOCH, when set, fixes the report's timestamp.
 /// under `BKO_HOLT_NO_COMMIT` they refuse to run at all (load never runs them
 /// without --commit, which the variable refuses, so only a bug or a hand
 /// would).
-const WRITING_HELPERS: [&str; 16] = [
+const WRITING_HELPERS: [&str; 17] = [
     "snapcore-boot-areas",
     "boot-areas",
     "md-lbs",
     "umount-tree",
     "efi-dedupe",
     "grub-prefix",
+    "grub-meta",
     "luks1-digest",
     "raw-write",
     "write-table",
@@ -259,6 +260,7 @@ fn command(args: &[String]) -> ExitCode {
         Some("umount-tree") => ExitCode::from(bko_holt::load::umounttree::main(&args[1..])),
         Some("efi-dedupe") => ExitCode::from(bko_holt::load::efidedupe::main(&args[1..])),
         Some("grub-prefix") => ExitCode::from(bko_holt::load::grubprefix::main(&args[1..])),
+        Some("grub-meta") => ExitCode::from(bko_holt::load::grubmeta::main(&args[1..])),
         Some("luks1-digest") => ExitCode::from(bko_holt::load::luks1digest::main(&args[1..])),
         Some("raw-write") => ExitCode::from(bko_holt::load::rawvol::main(&args[1..])),
         // Reads and writes nothing but its report: load's boot stage on

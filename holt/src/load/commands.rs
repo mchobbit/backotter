@@ -13597,6 +13597,7 @@ impl Builder<'_> {
         // set it, is kept here and put back at the end.
         out.extend(self.root_atime_remount(&t));
         out.push(self.atimes_cmd(&t, "if-missing"));
+        let kept_at = out.len();
         out.extend(self.rewrite_cmd(false));
         // LVM's devices file (RHEL, Fedora): LVM run in the chroot (by dracut)
         // would record the rescue system's names for the PVs in it; it's
@@ -14345,6 +14346,10 @@ impl Builder<'_> {
             out.push(Cmd::new(&["umount", "--recursive", &format!("{t}/{d}")]));
         }
         out.push(lvm_devices_back);
+        // What grub-install and grub-mkconfig made anew in GRUB's directory
+        // gets back the restored files' metadata (load/grubmeta.rs): after
+        // the SELinux labels above, before the atimes.
+        self.grub_meta_around(&t, kept_at, &mut out);
         out.extend(self.boot_tail(&t));
         out
     }

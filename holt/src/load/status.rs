@@ -95,18 +95,22 @@ fn boot_done_here(layout: &Layout, mapping: &target::Mapping, sys: &Sys) -> bool
 
 /// What the boot stage keeps in `RUN_DIR` of the restored tree for its own
 /// run and puts back at its end: LVM's devices directory and its parent's
-/// mtime (commands.rs, `boot`), with their .new names while they're made.
+/// mtime (commands.rs, `boot`), with their .new names while they're made;
+/// and the metadata of the files in GRUB's directory (load/grubmeta.rs),
+/// which stays there after the stage too.
 /// A boot stage that stopped or failed between leaves them, and a run again
 /// keeps them, not the tree's (audit cmds2-5).  A restore or partition
 /// stage that runs removes them (exec.rs): the tree is a new one, maybe
 /// another layout's.
-pub fn boot_kept_copies() -> [String; 4] {
+pub fn boot_kept_copies() -> [String; 6] {
     let k = format!("{RUN_DIR}/lvm-devices");
     [
         format!("{k}.parent"),
         format!("{k}.parent.new"),
         format!("{k}.new"),
         k,
+        super::grubmeta::list_path(),
+        format!("{}.new", super::grubmeta::list_path()),
     ]
 }
 

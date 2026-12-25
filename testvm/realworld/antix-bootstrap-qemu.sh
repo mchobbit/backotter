@@ -72,7 +72,7 @@ TDEV=nvme0n1 SIZE=40G           # the target disk
 SIZE_SECTORS=83886080           # SIZE in 512-byte sectors, as SeaBIOS's log gives it
 SWAP_SECTORS=6291456            # antix-bootstrap.sh's SWAP_MIB, 3072 MiB
 KV=6.6.139-antix.1-amd64-smp    # antiX's "Modern" kernel, update-grub's first entry
-BIG=mybig512                    # bs1.conf's BACKUP_LABEL, as the Thinkpad's (thinkpad.conf)
+BIG=mybig512                    # bs1.conf's BACKUP_LABEL, as the A100's was
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/antix
 KD=$B/backshot1/keys
@@ -82,7 +82,7 @@ die() { echo "antix-bootstrap-qemu: $*" >&2; exit 1; }
 check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
 # What `backshot1 stage` copies of BackShot1's onto the drive (its scp line,
 # but the binaries: bs1-adopt needs none).
-BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi"
+BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi hold xcheck zimaos"
 
 mkdir -p "$W"
 W=$(cd "$W" && pwd)
@@ -135,7 +135,7 @@ vm() {      # vm NAME rescue|antix: starts QEMU in the background
     antix) d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL,bootindex=1"
               "${stick[@]}" -device "usb-storage,bus=usb.0,drive=stick,bootindex=2" "${big[@]}") ;;
     esac
-    python3 -c 'import socket, sys; socket.socket().bind(("127.0.0.1", int(sys.argv[1])))' "$PORT" 2>/dev/null ||
+    python3 -c 'import socket, sys; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen()' "$PORT" 2>/dev/null ||
         die "127.0.0.1:$PORT is taken (another session's VM?): give another PORT"
     # No pflash: QEMU's own SeaBIOS.  opt/org.seabios/pci64=no: with RAM
     # above 4 GiB (8 GiB on q35) SeaBIOS 1.17 moves every 64-bit BAR above

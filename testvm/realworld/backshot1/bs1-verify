@@ -1148,12 +1148,12 @@ if is_deepin; then
         test "$rc" = 0 -a "$(head -n 1 "$O/boot-check.txt")" = "booted: the default deployment $(sed -n 's/^booted //p' "$B/deepin.txt" 2>/dev/null)"
 fi
 
-say "$strict_out"
-say "$layout_out"
 # ostree: the tree's mount points the physical root lacks taken away
 # again (drop_tree; at the exit too, but the result must count it).
 if is_ostree; then check "the tree's mount points are gone from the physical root again" drop_tree; fi
 
+say "$strict_out"
+say "$layout_out"
 if [[ $fails -eq 0 ]]; then r=PASS; else r="FAIL: $fails checks"; fi
 [[ $na -eq 0 ]] || r+=" ($na not applicable, NOT checked: see n/a in verify.log)"
 echo "$r" >"$ATTEMPT/RESULT"

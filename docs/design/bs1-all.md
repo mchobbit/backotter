@@ -113,8 +113,8 @@ Decided 2026-12-14 (decision 5). What it means:
 
 Show that today's `bko-holt` and `rustic-bko` (one build of each, staged on
 all three drives) do a full bare-metal round trip on real machines for every
-row of `testvm/realworld/backshot1/bs1-all/rows.json`: 55 library rows and 13
-bootstrap rows, 8 more set aside (rows.json `waiting`, below). The
+row of `testvm/realworld/backshot1/bs1-all/rows.json`: 56 library rows and 14
+bootstrap rows, 12 more set aside (rows.json `waiting`, below). The
 FreeBSD lane's four rows are outside rows.json ("The FreeBSD block").
 
 ## Testbeds and lanes
@@ -122,7 +122,7 @@ FreeBSD lane's four rows are outside rows.json ("The FreeBSD block").
 | Lane | conf | Disk | Limits that steer rows | Rows (est. min) |
 |---|---|---|---|---|
 | a100 | `a100.conf` | Samsung 512 GB `S7XMNF0Y787118` | Secure Boot off (since 2026-12-01); its own runs from mybig512 (KDE Linux's from the REST server) | 36 library, 1 bootstrap (1089) |
-| x13 | `x13.conf` | Micron 256 GB `214532A60C34` | 256 GB disk; stick in a laptop port, never a hub; USB Ethernet only | 13 library, 2 bootstrap (609) |
+| x13 | `x13.conf` | Micron 256 GB `214532A60C34` | 256 GB disk; stick in a laptop port, never a hub; USB Ethernet only | 14 library, 3 bootstrap (716) |
 | g3 | `g3.conf` | TWSC 512 GB SATA `TTSMA259LX00914` | the stick's switch (README, "g3's switch"); full runs so far: TUXEDO, ZimaOS, CentOS, Debian 14, Obarun, PCLinuxOS, Linux Lite, Nobara (btrfs; LVM, the default) | 6 library, 10 bootstrap (995) |
 
 The minutes are rows.json's `est_min` summed. A library row's figure is the
@@ -277,16 +277,16 @@ NAME, "serial": SERIAL}}, "rows": [ROW...]}`. A row:
 | `waiting` | string | set aside, and why: the driver skips the row |
 | `notes` | string | |
 
-**Classifying the 37 bootstraps.** A bootstrap row runs when the driver can do
+**Classifying the 42 bootstraps.** A bootstrap row runs when the driver can do
 it end to end from the stick, a person typing a passphrase at a boot being the
 one exception (NEED-PASSPHRASE). Anything else a person must do, an input the
 farm doesn't have, support that isn't on main, or hardware only another
 testbed has sets it aside with `waiting`:
 
-- 15 are covered by a library row (no reinstall): debian14, deepin, gentoo
-  (two runs), guix, kaos, kdelinux, linuxlite, mageia, neon, obarun, pika,
+- 16 are covered by a library row (no reinstall): debian14, deepin, gentoo
+  (two runs), guix, kaos, kdelinux, linuxlite, mageia, neon, nitrux, obarun, pika,
   slackware, steamos, tuxedo, void-zbm.
-- 13 are bootstrap rows: alma, anduinos, centos, easyos, kubuntu, lubuntu, nobara,
+- 14 are bootstrap rows: alma, anduinos, centos, easyos, kubuntu, lubuntu, mint27, nobara,
   pclinuxos, pearos, peppermint, puppy, sparky, ultramarine. Six of them have a passing library
   run (Kubuntu, EasyOS, Puppy, pearOS, AlmaLinux, Peppermint), but on
   mybig512 alone: they are newer than the 2026-12-06 copy. If that later
@@ -295,9 +295,12 @@ testbed has sets it aside with `waiting`:
   `lib-nobara-g3` (2026-12-20, the installer's btrfs layout) and
   `lib-nobara-lvm-g3` (2026-12-21, the default layout: LVM with the raw
   volume); `bs-nobara` stays, as the default layout's install.
-- 8 wait: mocaccino, openmandriva,
-  parrot, q4os and xubuntu have their support on an OS branch not
-  merged into main; zimaos's is merged (2026-12-16), but BackShot1 backs
+- 12 wait: mocaccino, openmandriva, openmamba, parrot, q4os and antix came
+  with their OS branches' early merge (2026-12-25), before their gates
+  (docs/os-branches.md), and no testbed has run them; openkylin's two layouts
+  (merged that day too, the gate met with the custom one) ran on the A100 by
+  hand and have no estimate; xubuntu has its support on an OS branch not
+  merged into main (MX 25.4, merged early too, has no row yet); zimaos's is merged (2026-12-16), but BackShot1 backs
   ZimaOS up offline only (`cycle-offline`), which bs1-all doesn't drive, and
   its row isn't filled in yet; rhel needs bko-holt support, a rehearsal and
   the user's DVD; FreeBSD (`bs-freebsd`) stays `waiting` in rows.json, as

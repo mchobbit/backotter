@@ -1877,7 +1877,7 @@
     "B"
    ],
    "first_boot_typed": false,
-   "waiting": "its OS branch os/mocaccino isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
+   "waiting": "os/mocaccino is merged early (2026-12-25), before its gate (docs/os-branches.md): its run on a testbed waits for the user's go; the row isn't filled in yet (script args, inputs, ok marker, est.)"
   },
   {
    "id": "bs-antix",
@@ -1948,7 +1948,7 @@
     "B"
    ],
    "first_boot_typed": true,
-   "waiting": "its OS branch os/openkylin isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
+   "waiting": "os/openkylin is merged (2026-12-25), its gate met with the custom layout; both layouts' rows ran by hand on the A100 (notes): waits for an estimate and the user's go"
   },
   {
    "id": "bs-openkylin-custom",
@@ -1992,7 +1992,7 @@
     "B"
    ],
    "first_boot_typed": false,
-   "waiting": "its OS branch os/openkylin isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
+   "waiting": "os/openkylin is merged (2026-12-25), its gate met with the custom layout; both layouts' rows ran by hand on the A100 (notes): waits for an estimate and the user's go"
   },
   {
    "id": "bs-openmandriva",
@@ -2020,7 +2020,7 @@
     "B"
    ],
    "first_boot_typed": false,
-   "waiting": "its OS branch os/openmandriva isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
+   "waiting": "os/openmandriva is merged early (2026-12-25), before its gate (docs/os-branches.md): its run on a testbed waits for the user's go; the row isn't filled in yet (script args, inputs, ok marker, est.)"
   },
   {
    "id": "bs-openmamba",
@@ -2049,7 +2049,7 @@
    ],
    "prompts": 2,
    "first_boot_typed": false,
-   "waiting": "its OS branch os/openmamba isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
+   "waiting": "os/openmamba is merged early (2026-12-25), before its gate (docs/os-branches.md): its run on a testbed waits for the user's go; the row isn't filled in yet (script args, inputs, ok marker, est.)"
   },
   {
    "id": "bs-parrot",
@@ -2077,7 +2077,7 @@
     "B"
    ],
    "first_boot_typed": false,
-   "waiting": "its OS branch os/parrot isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
+   "waiting": "os/parrot is merged early (2026-12-25), before its gate (docs/os-branches.md): its run on a testbed waits for the user's go; the row isn't filled in yet (script args, inputs, ok marker, est.)"
   },
   {
    "id": "bs-q4os",
@@ -2105,7 +2105,7 @@
     "B"
    ],
    "first_boot_typed": false,
-   "waiting": "its OS branch os/q4os isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
+   "waiting": "os/q4os is merged early (2026-12-25), before its gate (docs/os-branches.md): bko-holt doesn't support Q4OS yet; the row isn't filled in yet (script args, inputs, ok marker, est.)"
   },
   {
    "id": "bs-xubuntu",

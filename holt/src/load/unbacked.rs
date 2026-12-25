@@ -54,7 +54,7 @@
 //!     out, as one on the system's own disk (a partition, an LV or a LUKS
 //!     container there): a plan problem on any target, `disk_not_in_backup`
 //!     too, unless `--accept-empty` names it (`kept_pools`; the user,
-//!     2026-12-25).
+//!     2026-12-25).  Not one that load can't make, which it refuses for that.
 //!
 //! `SteamOS` has its own of both (load/steamos.rs `steamos_layout_problems`).
 //! An LV mounted nowhere has its own note (rawvol.rs `unmounted_lv_note`),
@@ -480,33 +480,101 @@ pub(crate) fn cant_leave_out(l: &Layout, names: &[String], system: &[String]) ->
     ))
 }
 
+/// Adds to OUT the disks and partitions that DEVS, a pool's devices, are on,
+/// through a volume of another pool and a partition of an array too (which
+/// `Layout::on_disks` doesn't follow).  Whether load makes all that is between:
+/// no partition of an array or of a volume, and no mapping but an LV and a LUKS
+/// container (commands.rs `items`).
+fn pool_is_on(layout: &Layout, devs: &[String], depth: usize, out: &mut Vec<String>) -> bool {
+    use super::commands::{pool_devices, vdev_refusals, zvols_of};
+    let pools = layout.arr(&["storage", "zfs", "tools", "imported_pools"]);
+    let has = |z: &str, d: &str| {
+        let parts = layout.device(z).map(|z| z.arr_at(&["partitions"]));
+        let mut parts = parts.into_iter().flatten();
+        parts.any(|p| p.get_str("name") == Some(d))
+    };
+    let mut made = true;
+    for d in devs {
+        if is_leaf(layout, d) {
+            out.push(d.clone());
+            continue;
+        }
+        let volume = pools.iter().find_map(|p| {
+            let of = zvols_of(layout, p.get_str("name")?).into_iter();
+            let mut of = of.map(|(z, _)| z);
+            of.find(|z| z == d || has(z, d)).map(|z| (p, z))
+        });
+        let (under, makes) = if let Some((p, z)) = volume {
+            let makes = z == *d && vdev_refusals(layout, p).is_empty();
+            (pool_devices(layout, p).0, makes)
+        } else if let Some(array) = array_of_partition(layout, d) {
+            (vec![array], false)
+        } else {
+            let under = layout.slaves(d);
+            let on = under.first().and_then(|u| layout.content(u));
+            let luks = on.and_then(|c| c.get_str("type")) == Some("crypto_LUKS");
+            let dm = layout.device(d).and_then(|x| x.str_at(&["dm", "target"]));
+            let makes = dm.is_none_or(|t| t == "lvm" || (t == "crypt" && luks));
+            (under, makes)
+        };
+        let below = depth >= 8 || pool_is_on(layout, &under, depth + 1, out);
+        made &= makes && below;
+    }
+    made
+}
+
+/// One of `kept_pools`.
+struct Kept {
+    /// What is said of it.
+    text: String,
+    /// Its devices, by the name that --accept-empty is told first.
+    names: Vec<String>,
+    /// Whether load can make it.  If not, load refuses the layout for that, and
+    /// --accept-empty is no answer.
+    made: bool,
+}
+
 /// The imported pools of an own-tree system (`mounted_outside`) that a restore
 /// would make again empty, but that no disk `outside` has is on: their disks
 /// can't be left out.  The pool is on the tree's disk, wholly or with a device
 /// alone, if only a cache, or the backup has a raw partition's image of its
-/// disk.  (None of these systems has its tree on ZFS.)  For each, what is said
-/// of it, and its devices, by the name that --accept-empty is told first.
-fn kept_pools(layout: &Layout) -> Vec<(String, Vec<String>)> {
+/// disk.  (None of these systems has its tree on ZFS.)  Not one with a device
+/// that the dump doesn't have, which has its own refusal (`pool_warnings`).
+fn kept_pools(layout: &Layout) -> Vec<Kept> {
     let Some((os, tree)) = own_tree(&layout.v) else {
         return Vec::new();
     };
     let out = outside(layout);
-    let mut lost = mounted_outside(layout, false);
-    lost.retain(|x| x.pool.is_some() && !x.on.iter().any(|d| layout.on_disks(d, &out, 0)));
-    let said = lost.into_iter().map(|x| {
+    let pools = layout.arr(&["storage", "zfs", "tools", "imported_pools"]);
+    let kept = mounted_outside(layout, false).into_iter().filter_map(|x| {
+        let name = x.pool.as_deref()?;
+        let p = pools.iter().find(|p| p.get_str("name") == Some(name))?;
+        let mut on = Vec::new();
+        let made = pool_is_on(layout, &x.on, 0, &mut on)
+            && super::commands::vdev_refusals(layout, p).is_empty();
+        if on.iter().any(|d| layout.on_disks(d, &out, 0))
+            || !super::commands::unknown_vdevs(layout, p).is_empty()
+        {
+            return None;
+        }
         let what = lost_text(layout, &x);
-        let text = format!("{os}: {what}, isn't in the backup ({tree}) and would come back EMPTY");
+        let empty = made.then_some(" and would come back EMPTY");
+        let empty = empty.unwrap_or_default();
         let first = lv_name(layout, &x.on[0]).unwrap_or_else(|| x.on[0].clone());
         let names = x.on.iter().flat_map(|d| names_of(layout, d));
-        (text, std::iter::once(first).chain(names).collect())
+        Some(Kept {
+            text: format!("{os}: {what}, isn't in the backup ({tree}){empty}"),
+            names: std::iter::once(first).chain(names).collect(),
+            made,
+        })
     });
-    said.collect()
+    kept.collect()
 }
 
 /// `dump`'s warnings for the report V, whose backup is its system's own tree,
 /// of the imported pools that load refuses it for: `kept_pools`, and one with a
 /// device that the dump doesn't have, as one still imported on a disk that
-/// --only-disk left out; with the option that answers it.
+/// --only-disk left out; with the option that answers it, if one does.
 pub(crate) fn pool_warnings(v: &Value) -> Vec<(String, Option<&'static str>)> {
     let Some((os, _)) = crate::covered::tree_of(v) else {
         return Vec::new();
@@ -514,7 +582,10 @@ pub(crate) fn pool_warnings(v: &Value) -> Vec<(String, Option<&'static str>)> {
     let Ok(layout) = Layout::from_json(v.clone()) else {
         return Vec::new();
     };
-    let kept = kept_pools(&layout).into_iter().map(|(text, names)| {
+    let kept = kept_pools(&layout).into_iter().map(|Kept { text, names, made }| {
+        if !made {
+            return (format!("{text}, and bko-holt load refuses this layout, whatever option it is given, as it can't make that pool again: copy off what it holds, take it and what it is on away, then dump and back up again"), None);
+        }
         let text = format!(
             "{text}: bko-holt load refuses this layout unless given --accept-empty {}",
             names[0]
@@ -525,7 +596,7 @@ pub(crate) fn pool_warnings(v: &Value) -> Vec<(String, Option<&'static str>)> {
         .arr(&["storage", "zfs", "tools", "imported_pools"])
         .iter();
     let unknown = pools.filter_map(|p| {
-        let (_, unknown) = super::commands::pool_devices(&layout, p);
+        let unknown = super::commands::unknown_vdevs(&layout, p);
         let name = s(p, "name").filter(|_| !unknown.is_empty())?;
         Some((format!("{os}: the ZFS pool {name} is imported, but the dump has no device for its {}: bko-holt load refuses this layout; its files aren't in the backup, so export it (`zpool export {name}`), then dump and back up again", unknown.join(" and ")), None))
     });
@@ -2158,8 +2229,7 @@ impl Builder<'_> {
             || self.accepts_beside(dev)
             || kept_pools(self.layout)
                 .iter()
-                .flat_map(|x| &x.1)
-                .any(|n| n == dev)
+                .any(|x| x.made && x.names.iter().any(|n| n == dev))
             || super::seeds::is_seed(&self.layout.v, dev)
     }
 
@@ -2275,12 +2345,14 @@ impl Builder<'_> {
     /// restore would erase their targets and leave them empty.
     /// `--leave-out-disk` leaves one out of the layout, and so out of this
     /// check; with it the raw volumes on it, whose images the backup has.
-    /// And one for each of `kept_pools`, until `--accept-empty` names it.
+    /// And one for each of `kept_pools`, until `--accept-empty` names it; one
+    /// that load can't make has load's own problem for that.
     pub(crate) fn other_disk_problems(&mut self) {
         let Some((os, tree)) = own_tree(&self.layout.v) else {
             return;
         };
-        for (text, names) in kept_pools(self.layout) {
+        let kept = kept_pools(self.layout).into_iter().filter(|x| x.made);
+        for Kept { text, names, .. } in kept {
             if names.iter().any(|n| self.opts.accept_empty.contains(n)) {
                 self.notes
                     .push(format!("{text}: --accept-empty was given for it"));

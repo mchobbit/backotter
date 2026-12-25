@@ -419,6 +419,188 @@ fn two_pools_on_the_systems_own_disk_are_each_accepted_alone() {
     }
 }
 
+/// KDE Linux's answers and R's.
+fn kde_and(r: FakeRunner) -> FakeRunner {
+    let mut k = kdelinux::kdelinux_runner();
+    k.answers.extend(r.answers);
+    k
+}
+
+/// How `zpool status` has the vdev DEV.
+fn vdev(dev: &str) -> String {
+    format!(r#""/dev/{dev}": {{"name": "/dev/{dev}", "vdev_type": "disk", "path": "/dev/{dev}"}}"#)
+}
+
+/// The pool tank imported on a vdev TY-0 of A and B.
+fn paired(ty: &str, a: &str, b: &str) -> FakeRunner {
+    let mut r = imported("tank", 777, a);
+    let mut all = r.answers.iter_mut();
+    let status = all.find(|(k, _)| k.starts_with("zpool status")).unwrap().1;
+    let both = format!(
+        r#""{ty}-0": {{"name": "{ty}-0", "vdev_type": "{ty}", "vdevs": {{{}, {}}}}}"#,
+        vdev(a),
+        vdev(b)
+    );
+    *status = status.replace(&vdev(a), &both);
+    r
+}
+
+/// An MBR disk of 66 MiB with CONTENT on its one partition.
+fn whole(content: &[u8]) -> Vec<u8> {
+    let mut img = vec![0u8; 66 * MIB];
+    mbr_entry(&mut img[..512], 0, 0, 0x83, 2048, 131_072);
+    put(&mut img, 2048, content);
+    img
+}
+
+/// The options that answer what the dump V says load refuses.
+fn answers(v: &Value) -> Vec<Option<String>> {
+    refusals(v).into_iter().map(|(_, a)| a).collect()
+}
+
+const LEAVE: &str = "--leave-out-disk";
+const EMPTY: &str = "--accept-empty";
+
+/// One on a volume of another pool, or on a partition of an array, is on that
+/// one's disks: on a data disk it is left out with it and has no refusal of its
+/// own; a volume's on the system's disk has.
+#[test]
+fn a_pool_on_a_volume_or_an_arrays_partition_is_on_the_disks_under_it() {
+    let inner = zfs::pack::vdev(64 * MIB, &pool("inner", 999, 0, "zd0"));
+    // (ZFS makes partitions on a volume that it is given whole.)
+    for (own, part) in [(false, false), (false, true), (true, false), (true, true)] {
+        let t = kdelinux::kdelinux_tree(true);
+        let on = if own {
+            extra_of(&t, "nvme0n1", None, [ZFS, "zfs"], &label(777, 0, "x"))
+        } else {
+            tank_disk(&t, false);
+            "mapper/nas-share".to_string()
+        };
+        let dev = if part {
+            let img = whole(&inner);
+            t.disk("zd0", "230:0", &img, 512)
+                .partition("zd0", "zd0p1", "259:9", 1, 2048, 131_072, &img);
+            "zd0p1"
+        } else {
+            t.disk("zd0", "230:0", &inner, 512);
+            "zd0"
+        };
+        t.file("/run/udev/data/b230:0", "S:zvol/tank/vol\n");
+        let mut r = imported("tank", 777, &on);
+        r.answers.extend(imported("inner", 999, dev).answers);
+        let r = r.with("zpool list -H -o name", "tank\ninner\n");
+        let v = run(&t, true, kde_and(r));
+        let what = format!("{own} {part}: {:?}", refusals(&v));
+        let options = |all: &[Option<&str>]| {
+            let all: Vec<_> = all.iter().map(|a| a.map(String::from)).collect();
+            assert_eq!(answers(&v), all, "{what}");
+        };
+        if !own {
+            options(&[Some(LEAVE)]);
+            assert_eq!(refused_disks(&planned_on(&v, "nvme0n1")).len(), 1, "{what}");
+            let (ok, text) = takes(&v, &t, &[SYS], &[LEAVE, "sdk"]);
+            assert!(ok && !text.contains("zpool create"), "{what}: {text}");
+            continue;
+        }
+        options(&[Some(EMPTY), Some(EMPTY).filter(|_| !part)]);
+        let [kept, _] = kept_and_others(&v, &itself(&t, &[SYS]), &in_place(&[SYS]), &[]);
+        assert_eq!(kept.len(), if part { 1 } else { 2 }, "{what}: {kept:?}");
+        assert!(!takes(&v, &t, &[SYS], &[EMPTY, &on]).0, "{what}");
+        if !part {
+            let (ok, text) = takes(&v, &t, &[SYS], &[EMPTY, &on, EMPTY, dev]);
+            assert!(ok, "{what}: {text}");
+            let made = text.lines().filter(|l| l.contains("zpool create"));
+            assert_eq!(made.count(), 2, "{text}");
+        }
+    }
+    let img = whole(&label(777, 0, "md0p1"));
+    let t = kdelinux::kdelinux_tree(true);
+    data_disk(&t, "sdk", (8, 160), &mbr_disk(&[0u8; 512]));
+    data_disk(&t, "sdl", (8, 176), &mbr_disk(&[0u8; 512]));
+    array(&t, "1.2", &["sdk1", "sdl1"], &img);
+    t.partition("md0", "md0p1", "259:0", 1, 2048, 131_072, &img);
+    let v = run(&t, true, kde_and(imported("tank", 777, "md0p1")));
+    assert_eq!(answers(&v), [Some(LEAVE.to_string())], "{:?}", refusals(&v));
+    assert_eq!(refused_disks(&planned_on(&v, "nvme0n1")).len(), 1);
+}
+
+/// One on the system's disk that load can't make, whatever it is told, isn't
+/// said to come back empty with --accept-empty: load has its own refusal, and
+/// the dump names no option.
+#[test]
+fn a_pool_that_load_cant_make_is_not_one_to_accept() {
+    let kde = || kdelinux::kdelinux_tree(true);
+    let own = |t: &Tree| extra_of(t, "nvme0n1", None, [ZFS, "zfs"], &label(777, 0, "x"));
+    let array = {
+        let t = kde();
+        let img = whole(&label(777, 0, "md0p1"));
+        layers::On::Md.put(&t, "nvme0n1", &img, None);
+        t.partition("md0", "md0p1", "259:0", 1, 2048, 131_072, &img);
+        let v = run(&t, true, kde_and(imported("tank", 777, "md0p1")));
+        let why = "which nothing in this layout makes";
+        (t, v, "md0p1".to_string(), why)
+    };
+    let plain = {
+        let t = kde();
+        let dev = extra_of(&t, "nvme0n1", None, [LINUX, ""], &[7u8; 512]);
+        t.disk("dm-30", "251:30", &label(777, 0, "mapper/secret"), 512)
+            .file("/sys/block/dm-30/dm/name", "secret\n")
+            .file("/sys/block/dm-30/dm/uuid", "CRYPT-PLAIN-secret\n")
+            .symlink("/dev/mapper/secret", "../dm-30")
+            .file(&format!("/sys/block/dm-30/slaves/{dev}"), "")
+            .file(&format!("/sys/block/nvme0n1/{dev}/holders/dm-30"), "");
+        let v = run(&t, true, kde_and(imported("tank", 777, "mapper/secret")));
+        let why = "(plain dm-crypt isn't supported)";
+        (t, v, "dm-30".to_string(), why)
+    };
+    let special = {
+        let t = kde();
+        let p = own(&t);
+        let b = label(777, 0, "y");
+        let q = extra_of(&t, "nvme0n1", None, [ZFS, "zfs"], &b);
+        let more = format!(r#", "special": {{{}}}"#, vdev(&q));
+        let v = run(&t, true, kde_and(imported_with("tank", 777, &p, &more)));
+        (t, v, p, "has special vdevs; version 1 doesn't make them")
+    };
+    // (Its other half's disk was left out of the dump.)
+    let half = {
+        let t = kde();
+        pool_disk(&t, "sdl", (8, 176), &pool("tank", 777, 0, "sdl1"));
+        let p = own(&t);
+        let r = kde_and(paired("mirror", &p, "sdl1"));
+        let v = dump_of(&t, r, &["nvme0n1"], &[]);
+        let why = "ZFS vdev /dev/sdl1 isn't a device the layout knows";
+        (t, v, p, why)
+    };
+    for (t, v, dev, why) in [array, plain, special, half] {
+        let said = refusals(&v);
+        assert_eq!(answers(&v), [None], "{why}: {said:?}");
+        assert!(!said[0].0.contains(EMPTY), "{why}: {said:?}");
+        let [kept, _] = kept_and_others(&v, &itself(&t, &[SYS]), &in_place(&[SYS]), &[]);
+        assert_eq!(kept, Vec::<String>::new(), "{why}");
+        for more in [&[][..], &[EMPTY, dev.as_str()]] {
+            let (ok, text) = takes(&v, &t, &[SYS], more);
+            assert!(!ok && text.contains(why), "{why} {more:?}: {text}");
+        }
+    }
+}
+
+/// Of a pool dumped during `zpool replace`, load makes the one device that it
+/// has once that is over, so the other's disk may be left out of the dump: the
+/// pool is made, empty, once accepted, and the dump says that alone.
+#[test]
+fn a_replaced_device_not_in_the_dump_leaves_a_pool_to_accept() {
+    let t = kdelinux::kdelinux_tree(true);
+    pool_disk(&t, "sdl", (8, 176), &pool("tank", 777, 0, "sdl1"));
+    let p = extra_of(&t, "nvme0n1", None, [ZFS, "zfs"], &label(777, 0, "x"));
+    let r = kde_and(paired("replacing", "sdl1", &p));
+    let v = dump_of(&t, r, &["nvme0n1"], &[]);
+    assert_eq!(answers(&v), [Some(EMPTY.to_string())], "{:?}", refusals(&v));
+    assert!(!takes(&v, &t, &[SYS], &[]).0);
+    let (ok, text) = takes(&v, &t, &[SYS], &[EMPTY, &p]);
+    assert!(ok && text.contains("zpool create"), "{text}");
+}
+
 /// `SteamOS` only warns of one on its own disk, as of any partition of the
 /// user's own there (the user, 2026-12-24).
 #[test]

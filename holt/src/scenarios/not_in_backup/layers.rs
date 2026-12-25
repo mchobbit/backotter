@@ -115,7 +115,7 @@ fn reiserfs() -> Vec<u8> {
 
 /// How a filesystem beside the tree is on its partition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum On {
+pub(super) enum On {
     Lv,
     LvInLuks,
     LuksOnLv,
@@ -159,7 +159,7 @@ impl On {
     }
 
     /// FS beside the tree on DISK of T like that, mounted at AT; its partition.
-    fn put(self, t: &Tree, disk: &str, fs: &[u8], at: Option<&str>) -> String {
+    pub(super) fn put(self, t: &Tree, disk: &str, fs: &[u8], at: Option<&str>) -> String {
         let luks = || luks::sample::luks2(ID, "");
         let crypt = |name: &str| format!("CRYPT-LUKS2-{}-{name}", ID.replace('-', ""));
         let first = match self {

@@ -603,7 +603,8 @@ hand, then `--only boot`.
   come back empty, until `--leave-out-disk` names it; the image isn't written
   then (`src/load/unbacked.rs`).  A pool on the system's own disk, wholly or
   with one device, can't be left out: `load` refuses it, on new disks too,
-  until `--accept-empty` with one of its devices has it made empty.  A partition of your own on the system's disk
+  until `--accept-empty` with one of its devices has it made empty (one that
+  `load` can't make, as on plain dm-crypt, it refuses for that).  A partition of your own on the system's disk
   (KDE Linux, Tiny Hat, Ubuntu Core) isn't in the backup either, mounted or
   not: it comes back empty, `dump` warns of it, and `load` refuses to erase it
   on the source's own disk unless `--accept-empty` names it, whatever its type

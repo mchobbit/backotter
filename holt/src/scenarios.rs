@@ -52,6 +52,7 @@ mod nobara;
 mod not_in_backup;
 mod obarun;
 mod openindiana;
+mod openmandriva;
 mod ostree;
 mod pclinuxos;
 mod peppermint;

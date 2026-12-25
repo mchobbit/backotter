@@ -2517,6 +2517,88 @@ macro_rules! dracut_one_image {
     };
 }
 
+/// sh functions that read a dracut image where lsinitrd can't
+/// (docs/design/openmandriva.md, "The initramfs and bsdcpio"): `bko_skip
+/// IMAGE` finds what reads past an early cpio (uncompressed, with
+/// `early_cpio` or microcode in it), dracut's skipcpio, in `bko_y` (empty
+/// when there is none to read past), and is 2, with a message, when there
+/// is one and no skipcpio; `bko_main IMAGE`, the image's main archive,
+/// still compressed; `bko_ls IMAGE`, its names (no leading ./), by
+/// libarchive's bsdtar, which takes any compression.  `bko_ls` is 2 when a
+/// tool is missing (no bsdtar, or `bko_skip`'s 2), 1 when bsdtar fails,
+/// even after some names (a partial listing is no listing: its status is
+/// taken before sed's).  `OpenMandriva`'s cpio is bsdcpio, which has no
+/// --to-stdout: there lsinitrd lists an image but reads no file of it, so
+/// its "dracut modules:" section is empty and -f prints nothing, and it
+/// exits non-zero.  The same reading as openmandriva-bootstrap.sh's
+/// `initrd_read`, which its rehearsal ran.  POSIX sh (no pipefail): the
+/// scripts run as `chroot T sh -c`.
+macro_rules! dracut_bsdtar_read {
+    () => {
+        concat!(
+            "bko_skip() { bko_y=; case $(head -c 6 \"$1\" | tr -d '\\000') in 07070[12]) ",
+            "if bsdtar -tf \"$1\" | grep -Eqx '(\\./)?(early_cpio|kernel/[^/]+/microcode/[^/]+\\.bin)'; then ",
+            "for y in /usr/lib/dracut/skipcpio /usr/lib/dracut/src/skipcpio/skipcpio; do [ -x \"$y\" ] && { bko_y=$y; return 0; }; done; ",
+            "echo \"$1 starts with an early cpio, but there's no /usr/lib/dracut/skipcpio to read past it\" >&2; return 2; fi ;; esac; }; ",
+            "bko_main() { bko_skip \"$1\" || return; if [ -n \"$bko_y\" ]; then \"$bko_y\" \"$1\"; else cat \"$1\"; fi; }; ",
+            "bko_ls() { command -v bsdtar >/dev/null || { echo \"there's no bsdtar to read $1 with\" >&2; return 2; }; bko_skip \"$1\" || return; ",
+            "bko_t=$(bko_main \"$1\" | bsdtar -tf -) || return 1; printf '%s\\n' \"$bko_t\" | sed 's|^\\./||'; }; "
+        )
+    };
+}
+
+/// `dracut_bsdtar_read`!, for rewrite.rs's image check.
+pub(crate) const DRACUT_BSDTAR_READ: &str = dracut_bsdtar_read!();
+
+/// `OpenMandriva`'s `DRACUT_EACH_KERNEL` (docs/design/openmandriva.md): the
+/// same dracut for each kernel, with what it keeps of the restored image
+/// read by `dracut_bsdtar_read`! instead of lsinitrd: the kernel modules
+/// still in the tree from the names, the resume module from the image's
+/// `modules.txt` (lsinitrd's own places, in its order) and its
+/// `95resume.conf`.  dracut is still `--force --kver`, so its configuration
+/// is the restored system's: `calamares-luks.conf`'s `install_items` (the
+/// key file and crypttab) go in as on the source.
+///
+/// The image is `/boot/initrd-K.img`, where `OpenMandriva`'s dracut writes.
+/// When that isn't there, a line says so, and the image read is the one
+/// dracut 112's `lsinitrd -k K` would find (its
+/// `find_initrd_for_kernel_version`, in its order: `{/efi,/boot,/boot/efi}/
+/// ID/K/initrd` with ID `Default` or the machine-id, `/lib/modules/K/initrd`
+/// and `initramfs.img`, `/boot/initramfs-K.img`,
+/// `/usr/lib/modules/K/initramfs.img`, then the first of
+/// `/boot/initr*K*`); with none, dracut makes one with nothing kept, as
+/// `DRACUT_EACH_KERNEL` does where lsinitrd finds no image.
+///
+/// An image that is there but can't be read (bsdtar fails, even after some
+/// names, or lists nothing) says so and is made again without them, as
+/// `DRACUT_EACH_KERNEL` does with one lsinitrd can't read.  A missing tool
+/// is not that: with no bsdtar, or an early cpio and no skipcpio, the step
+/// stops (2) before dracut, with a message, since remaking a host-only
+/// image here would drop the source's storage drivers and resume.
+pub(crate) const DRACUT_EACH_KERNEL_BSDTAR: &str = concat!(
+    dracut_bsdtar_read!(),
+    "n=0; for k in /lib/modules/*; do [ -d \"$k/kernel\" ] || continue; i=\"/boot/initrd-${k##*/}.img\"; l=; m=; a=; f=; ",
+    "if [ ! -f \"$i\" ]; then if [ -d \"/efi/Default\" ] || [ -d \"/boot/Default\" ] || [ -d \"/boot/efi/Default\" ]; then u=Default; ",
+    "elif [ -s \"/etc/machine-id\" ]; then read -r u < \"/etc/machine-id\"; [ \"$u\" != uninitialized ] || u=Default; else u=Default; fi; ",
+    "j=; for g in \"/efi/$u/${k##*/}/initrd\" \"/boot/$u/${k##*/}/initrd\" \"/boot/efi/$u/${k##*/}/initrd\" \"$k/initrd\" \"$k/initramfs.img\" \"/boot/initramfs-${k##*/}.img\" \"/usr/lib/modules/${k##*/}/initramfs.img\"; do [ -f \"$g\" ] && { j=$g; break; }; done; ",
+    "[ -n \"$j\" ] || for g in \"/boot/\"initr*\"${k##*/}\"*; do [ -f \"$g\" ] && j=$g; break; done; ",
+    "if [ -n \"$j\" ]; then echo \"${k##*/} has no $i: read $j instead, the image lsinitrd -k finds\" >&2; i=$j; ",
+    "else echo \"${k##*/} has no $i, nor an image where lsinitrd -k looks: dracut makes one with no kernel modules or resume kept\" >&2; fi; fi; ",
+    "if [ -f \"$i\" ]; then l=$(bko_ls \"$i\"); e=$?; ",
+    "[ \"$e\" -ne 2 ] || { echo \"$i: not read, for want of the tool above: stopped before dracut, which would make it again without its kernel modules and resume\" >&2; exit 2; }; ",
+    "[ \"$e\" -eq 0 ] && [ -n \"$l\" ] || { l=; echo \"$i: bsdtar can't read it: made again without its kernel modules and resume kept\" >&2; }; fi; ",
+    "for p in $(printf '%s\\n' \"$l\" | sed -n 's|^\\(\\(usr/\\)*lib/modules/[^ ]*\\.ko[.a-z0-9]*\\)$|\\1|p'); do [ -e \"/$p\" ] && b=${p##*/} && m=\"$m ${b%%.ko*}\"; done; ",
+    "for d in lib64/dracut lib/dracut usr/lib64/dracut usr/lib/dracut; do printf '%s\\n' \"$l\" | grep -qxF \"$d/modules.txt\" || continue; ",
+    "if bko_main \"$i\" 2>/dev/null | bsdtar -xOf - \"$d/modules.txt\" 2>/dev/null | grep -qx resume; then a=resume; ",
+    "r=$(bko_main \"$i\" 2>/dev/null | bsdtar -xOf - etc/cmdline.d/95resume.conf 2>/dev/null); ",
+    "[ -z \"$r\" ] || { f=$(mktemp) && printf '%s\\n' \"$r\" > \"$f\"; } || exit; fi; break; done; ",
+    "dracut --force --kver \"${k##*/}\" ",
+    dracut_keep_args!(),
+    "; ",
+    dracut_keep_done!(),
+    "[ \"$s\" -eq 0 ] || exit \"$s\"; n=$((n + 1)); done; [ \"$n\" -gt 0 ]"
+);
+
 /// `DRACUT_EACH_KERNEL`'s dracut for one kernel and one image, both named:
 /// `sh -c DRACUT_ONE_IMAGE sh KVER IMAGE`.  Gentoo's (`gentoo_initramfs)`:
 /// its 01-gentoo.conf is host-only too, so the image IMAGE was (read by
@@ -6051,6 +6133,89 @@ impl Builder<'_> {
             .chain(ran)
             .find(|v| super::reformat::package_version(v).is_none_or(|n| n >= (2, 13)))
             .map(str::to_string)
+    }
+
+    /// `OpenMandriva` Lx ROME (docs/design/openmandriva.md): no shim, GRUB 2
+    /// as grub2-install wrote it, dracut over libarchive's bsdcpio.
+    pub(crate) fn is_openmandriva(&self) -> bool {
+        self.layout.str_at(&["os", "id"]) == Some("openmandriva")
+    }
+
+    /// The UUIDs of the LUKS containers GRUB reads /boot through (as
+    /// `grub_reads_boot_through`: `GRUB_ENABLE_CRYPTODISK=y`, the file
+    /// system of /boot, else of /, at any depth), in the order found.
+    fn boot_luks_uuids(&self) -> Vec<String> {
+        let mut uuids = Vec::new();
+        if self.layout.str_at(&["boot", "loader", "name"]) != Some("grub")
+            || self
+                .layout
+                .str_at(&["boot", "grub", "default_grub", "GRUB_ENABLE_CRYPTODISK"])
+                != Some("y")
+        {
+            return uuids;
+        }
+        let mounts = self.layout.arr(&["storage", "mounts"]);
+        let mount = |t: &str| {
+            mounts
+                .iter()
+                .find(|m| m.get("target").and_then(Value::as_str) == Some(t))
+        };
+        let Some(dev) = mount("/boot").or_else(|| mount("/")).and_then(|m| s(m, "device")) else {
+            return uuids;
+        };
+        let mut todo = vec![dev];
+        let mut seen = BTreeSet::new();
+        while let Some(d) = todo.pop() {
+            if !seen.insert(d.clone()) {
+                continue;
+            }
+            if let Some(c) = self.layout.content(&d) {
+                if s(c, "type").as_deref() == Some("crypto_LUKS") {
+                    if let Some(u) = s(c, "uuid").filter(|u| !uuids.contains(u)) {
+                        uuids.push(u);
+                    }
+                }
+            }
+            todo.extend(self.layout.slaves(&d));
+        }
+        uuids
+    }
+
+    /// `OpenMandriva` (docs/design/openmandriva.md, "Boot"): with /boot inside
+    /// a LUKS container GRUB reads (`boot_luks_uuids`), the grubx64.efi
+    /// grub2-install has just written, LOADER (the rescue system's path;
+    /// SHOWN, its path on the ESP),
+    /// must open it: grub2-install embeds `cryptomount -u` with the
+    /// container's UUID (without its dashes, as grub-probe gives it; with
+    /// them, as older GRUBs did), which load made again with the source's.
+    /// The boot stage stops here when it doesn't, rather than leave a
+    /// machine that stops in grub rescue.  None without such a container.
+    fn cryptomount_check(&self, loader: &str, shown: &str) -> Option<Cmd> {
+        let uuids = self.boot_luks_uuids();
+        if uuids.is_empty() {
+            return None;
+        }
+        let q = shell_quote(loader);
+        let script: Vec<String> = uuids
+            .iter()
+            .filter(|u| u.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+            .map(|u| {
+                let msg = format!("{loader}: no `cryptomount -u {u}` in it: GRUB couldn't open /boot's LUKS container");
+                format!(
+                    "grep -aqiE 'cryptomount -u ({}|{u})' {q} || {{ printf '%s\\n' {} >&2; exit 1; }}",
+                    u.replace('-', ""),
+                    shell_quote(&msg)
+                )
+            })
+            .collect();
+        if script.is_empty() {
+            return None;
+        }
+        Some(Cmd::new(&["sh", "-c", &script.join("; ")]).why(format!(
+            "OpenMandriva: /boot is inside LUKS {}: the new {} must open it (its embedded cryptomount -u)",
+            uuids.join(", "),
+            shown
+        )))
     }
 
     /// Whether the source device DEV sits on the device-mapper device NAME,
@@ -12900,6 +13065,7 @@ impl Builder<'_> {
         let slackware = self.layout.str_at(&["os", "id"]) == Some("slackware");
         let mageia = self.layout.str_at(&["os", "id"]) == Some("mageia");
         let pclinuxos = self.is_pclinuxos();
+        let openmandriva = self.is_openmandriva();
         let solus = self.solus_cbm();
         let truenas = self.truenas().is_some();
         if let Some(why) = self.foreign_package_list() {
@@ -13147,8 +13313,13 @@ impl Builder<'_> {
             // pclinuxos.md): it has no shim, and via_shim says how the
             // source booted, not that shim is installed (a Fedora whose
             // entry boots grubx64.efi itself is false, and stays here).
+            // Nor OpenMandriva's (docs/design/openmandriva.md), the same way:
+            // no shim, its grubx64.efi grub2-install's own image.
             ("grub", true)
-                if self.grub_dir() == "/boot/grub2" && (via_shim || !mageia) && !pclinuxos =>
+                if self.grub_dir() == "/boot/grub2"
+                    && (via_shim || !mageia)
+                    && !pclinuxos
+                    && !openmandriva =>
             {
                 // GRUB 2 through shim (Fedora, Rocky, openSUSE Tumbleweed
                 // and Leap): grub2-install refuses EFI on Fedora (it can't
@@ -13238,6 +13409,28 @@ impl Builder<'_> {
                         self.notes.push(format!("PCLinuxOS: the source booted through shim, which PCLinuxOS doesn't have: grub2-install's EFI/{id}/{} is unsigned, so with Secure Boot on it must be signed again by hand", n.grub));
                     }
                 }
+                // OpenMandriva Lx ROME's the same way (docs/design/
+                // openmandriva.md, "Boot"): Calamares's bootloader module ran
+                // grub2-install with --bootloader-id=OpenMandriva_Lx_[GRUB]
+                // (the brackets are the ID's; the argv takes them as they
+                // are, the printed plan quotes them), and with /boot inside
+                // the LUKS1 root its image holds `cryptomount -u` for that
+                // container (checked after, `cryptomount_check`).  The entry
+                // is made below by efibootmgr; the fallback copy
+                // (installEFIFallback) is renewed only where the source had
+                // it a copy of GRUB, as for any other.
+                let cryptomount = if openmandriva {
+                    self.notes.push(format!("OpenMandriva: GRUB 2 without shim, so grub2-install writes EFI/{id}/{} again (the restored one is the source's image, its prefix and any cryptomount as they were); the boot entry is made by efibootmgr", n.grub));
+                    if via_shim {
+                        self.notes.push(format!("OpenMandriva: the source booted through shim, which OpenMandriva doesn't have: grub2-install's EFI/{id}/{} is unsigned, so with Secure Boot on it must be signed again by hand", n.grub));
+                    }
+                    self.cryptomount_check(
+                        &format!("{t}{esp}/EFI/{id}/{}", n.grub),
+                        &format!("EFI/{id}/{}", n.grub),
+                    )
+                } else {
+                    None
+                };
                 // via_shim says how the source was started: of an entry
                 // passed over, not whether EFI/ID has a shim to copy.
                 let via_shim = if passed_over {
@@ -13409,6 +13602,7 @@ impl Builder<'_> {
                         ..Cmd::default()
                     });
                 }
+                out.extend(cryptomount);
                 if renew {
                     out.push(
                         Cmd::new(&[
@@ -14844,6 +15038,10 @@ impl Builder<'_> {
                         true => Cmd::new(&["chroot", t, "sh", "-c", DRACUT_REBUILD_RESUME]),
                         false => Cmd::new(&["chroot", t, "dracut-rebuild"]),
                     }
+                }
+                // OpenMandriva: lsinitrd can't read its images (bsdcpio).
+                Some("dracut") if self.is_openmandriva() => {
+                    Cmd::new(&["chroot", t, "sh", "-c", DRACUT_EACH_KERNEL_BSDTAR])
                 }
                 Some("dracut") if self.has_crypttab() => {
                     Cmd::new(&["chroot", t, "sh", "-c", DRACUT_EACH_KERNEL_TAB]).warns()

@@ -38,6 +38,7 @@ pub(crate) mod lukskeys;
 pub mod lzma;
 pub mod mdsb;
 pub mod mounts;
+pub(crate) mod nitrux;
 pub mod osrel;
 pub(crate) mod ostree;
 pub mod other;
@@ -215,6 +216,7 @@ pub fn dump_with(
         .or_else(|| sysupdate::refusal(&v))
         .or_else(|| steamos::refusal(&v))
         .or_else(|| deepin::refusal(&v))
+        .or_else(|| nitrux::refusal(&v))
         .or_else(|| report::refusal(&v))
         .or_else(|| sys.source().and_then(|s| report::tree_bes_refusal(s, &v)))
     {

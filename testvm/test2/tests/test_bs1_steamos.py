@@ -1543,7 +1543,7 @@ class TestCommon(unittest.TestCase):
     def test_updaters_and_gates(self):
         common = (BS1 / "bs1-common").read_text()
         self.assertRegex(common, r'(?m)^UPDATERS="[^"]*\batomupd rauc\b')
-        self.assertIn("if is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy || is_easyos; then", common)
+        self.assertIn("if is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy || is_easyos || is_overlayroot; then", common)
         self.assertIn("if is_abroot || is_steamos || is_puppy || is_easyos; then mount_hints", common)
 
 

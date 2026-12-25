@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# Open a guest's LUKS volume inside a helper VM, for vm-mount, when this
+# host's kernel lacks the volume's cipher: the openkylin HoltTest guest's
+# sm4-xts-plain64 on the farm's Debian kernels (Chopin's 7.2.12+deb13 has
+# CONFIG_CRYPTO_SM4_GENERIC unset and no sm4 module), whose dm-crypt can't
+# map it (docs/design/openkylin.md, "HoltTest guest").  The helper is a
+# rescuer (HoltTest's own, whose Ubuntu kernel has SM4): it opens the volume,
+# and hands the opened volume back to this host as a block device, so that
+# everything after the LUKS step (LVM, the mounts, the backup, fsmeta) runs
+# here as for any guest.  Run as root:
+#
+#   vm-luks-vm needs DEVICE
+#       exit 0, printing the missing ones, when DEVICE is a LUKS volume one of
+#       whose ciphers (a data segment's or a keyslot's) this host's kernel
+#       lacks: its base cipher (sm4 of sm4-xts-plain64) is in no `name` line
+#       of /proc/crypto after `modprobe crypto-BASE`.  1 when the host has
+#       them all; 2 when DEVICE's header can't be read.  Writes nothing.
+#   vm-luks-vm open DEVICE KEYFILE ro|rw DIR
+#       boots the helper with DEVICE as its second disk (virtio, serial
+#       bkoluks; read-only for ro), opens the volume there with KEYFILE (the
+#       passphrase, its newlines dropped, as vm-mount gives it: on ssh's
+#       stdin, never on a command line), serves the opened volume over NBD on
+#       a unix socket in the helper (vm-luks-nbd.py), forwards that socket
+#       here (ssh -L, a socket in /run/vm-luks-vm named by DIR's hash: a
+#       unix socket's path has 108 bytes at most), and attaches it to a free /dev/nbdN
+#       (qemu-nbd, read-only for ro, under vm-mount's nbd lock).  Prints
+#       /dev/nbdN.  DIR (made here; must not exist) keeps the helper's
+#       overlay, logs and pids for close.
+#   vm-luks-vm close DIR
+#       undoes open, whatever part of it was done: the nbd device detached,
+#       the forward stopped, the helper powered off (then TERM, then KILL:
+#       only this DIR's QEMU and ssh, by their command lines), DIR removed.
+#       Nothing left to undo is no error.
+#
+# The helper, from the caller's environment (ht1.sh sets these):
+#   VM_LUKS_VM_IMAGE   its disk image, booted through an overlay in DIR (never written)
+#   VM_LUKS_VM_KEY     the ssh key of its root
+#   VM_LUKS_VM_PORT    its SSH port on 127.0.0.1 (vm-run's SSH_PORT)
+#   VM_LUKS_VM_OPTS    more vm-run options (--uefi for a UEFI rescuer)
+#   VM_LUKS_VM_MEMORY  MiB (default 3072: argon2id's 1 GiB with room)
+# VM_LUKS_VM_PROC_CRYPTO names another /proc/crypto (tests only).
+#
+# The helper's kernel must have the cipher (its own `modprobe crypto-BASE`),
+# and python3 (vm-luks-nbd.py's).  Everything runs in the helper's /run: the
+# volume's plaintext never touches a file of this host's but the guest's
+# own image, through the nbd device, as vm-mount's host path would.
+set -euo pipefail
+
+HERE=$(dirname "$(realpath "$0")")
+VM_RUN=${VM_LUKS_VM_RUN:-$HERE/vm-run}
+PROC_CRYPTO=${VM_LUKS_VM_PROC_CRYPTO:-/proc/crypto}
+SOCK_IN=/run/bko-luks-nbd.sock      # the helper's NBD socket
+MAP=bkoluks                         # the helper's mapping, and its disk's serial
+NBD_LOCK=/run/lock/backotter-nbd.lock
+SOCK_DIR=${VM_LUKS_VM_SOCK_DIR:-/run/vm-luks-vm}   # the forwards' sockets here
+# sock_of DIR: DIR's socket here.
+sock_of() { echo "$SOCK_DIR/$(printf '%s' "$1" | sha256sum | cut -c1-16).sock"; }
+
+die() { echo "vm-luks-vm: $*" >&2; exit 2; }
+
+# luks_ciphers: the cipher specs of the luksDump on stdin, one a line: LUKS2's
+# data segments' (cipher:) and keyslots' (Cipher:), LUKS1's name-mode.
+luks_ciphers() {
+    awk '/^Cipher name:/ { n = $3 } /^Cipher mode:/ { m = $3 }
+         /^[ \t]+cipher:[ \t]/ { print $2 } /^[ \t]+Cipher:[ \t]/ { print $2 }
+         END { if (n != "") print n "-" m }' | sort -u
+}
+# cipher_base SPEC: the kernel's name for SPEC's cipher (aes of
+# aes-xts-plain64); a kernel crypto API spec (capi:...) has none: exit 1.
+cipher_base() {
+    case $1 in capi:*|"") return 1 ;; esac
+    echo "${1%%-*}"
+}
+# host_has BASE: this host's kernel has the cipher BASE, loaded by its alias
+# if it is a module.
+host_has() {
+    modprobe -q "crypto-$1" >/dev/null 2>&1 || true
+    awk -F: -v c="$1" '$1 ~ /^name[ \t]*$/ { v = $2; gsub(/^[ \t]+|[ \t]+$/, "", v); if (v == c) f = 1 } END { exit !f }' "$PROC_CRYPTO"
+}
+
+cmd_needs() {
+    local dump c b miss=()
+    dump=$(cryptsetup luksDump "$1" 2>/dev/null) || return 2
+    for c in $(luks_ciphers <<<"$dump"); do
+        b=$(cipher_base "$c") || continue
+        host_has "$b" || miss+=("$c")
+    done
+    ((${#miss[@]})) || return 1
+    echo "${miss[*]}"
+}
+
+# vssh DIR CMD...: CMD as root on DIR's helper (its key and port), under timeout.
+vssh() {
+    local d=$1; shift
+    timeout "${TMO:-120}" ssh -q -i "$(cat "$d/key")" -p "$(cat "$d/port")" -o BatchMode=yes -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -o ServerAliveInterval=15 root@127.0.0.1 "$@"
+}
+# owned PIDFILE PATTERN: the PID in PIDFILE, while that process's command line has PATTERN.
+owned() {
+    local p
+    p=$(cat "$1" 2>/dev/null) || return 1
+    [[ $p =~ ^[0-9]+$ ]] && tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null | grep -qF -- "$2" && echo "$p"
+}
+# detached CMD...: exec CMD with no descriptor but 0-2, in a subshell of its
+# own (ht1.sh's copies of its caller's stdout and stderr, a lock: none of
+# them held by the helper's QEMU or the forward, which outlive this script).
+detached() {
+    local fd
+    for fd in /proc/self/fd/*; do fd=${fd##*/}; ((fd > 2)) && eval "exec $fd>&-"; done 2>/dev/null
+    exec "$@"
+}
+# fail DIR WHAT: what open got to, with the helper's console tail, then exit 2.
+fail() {
+    echo "vm-luks-vm: $2" >&2
+    [[ ! -s $1/serial.log ]] || { echo "vm-luks-vm: the helper's console ($1/serial.log), last lines:" >&2; tail -n 15 "$1/serial.log" | tr -d '\r' >&2; }
+    exit 2
+}
+
+cmd_open() {
+    local dev=$1 key=$2 mode=$3 dir=$4 img=${VM_LUKS_VM_IMAGE:-} vkey=${VM_LUKS_VM_KEY:-} port=${VM_LUKS_VM_PORT:-}
+    local mem=${VM_LUKS_VM_MEMORY:-3072} vopts=() fmt ro="" roflag=() rocs="" nbd="" b
+    [[ $mode == ro || $mode == rw ]] || die "open: ro or rw, not $mode"
+    [[ $dev =~ ^/dev/[A-Za-z0-9/_.+-]+$ && -b $dev ]] || die "open: $dev isn't a block device"
+    [[ -f $key ]] || die "open: no key file $key"
+    [[ -n $img && -f $img ]] || die "open: VM_LUKS_VM_IMAGE: no helper image ${img:-given}"
+    [[ -n $vkey && -f $vkey ]] || die "open: VM_LUKS_VM_KEY: no ssh key ${vkey:-given}"
+    [[ $port =~ ^[0-9]+$ ]] || die "open: VM_LUKS_VM_PORT: not a port: ${port:-none}"
+    [[ $mem =~ ^[0-9]+$ ]] || die "open: VM_LUKS_VM_MEMORY: not MiB: $mem"
+    read -ra vopts <<<"${VM_LUKS_VM_OPTS:-}"
+    [[ ! -e $dir && ! -L $dir ]] || die "open: $dir exists"
+    mkdir -p "$(dirname "$dir")"
+    mkdir -m 700 "$dir"
+    dir=$(realpath "$dir")
+    touch "$dir/.vm-luks-vm"
+    echo "$port" >"$dir/port"
+    realpath "$vkey" >"$dir/key"
+    [[ $mode == rw ]] || { ro=,readonly=on roflag=(--read-only) rocs=--readonly; }
+    fmt=$(qemu-img info --output=json "$img" | python3 -c 'import json, sys; print(json.load(sys.stdin)["format"])') ||
+        fail "$dir" "can't read $img"
+    qemu-img create -q -f qcow2 -b "$(realpath "$img")" -F "$fmt" "$dir/helper.qcow2" || fail "$dir" "no overlay of $img"
+    # (vm-run in the background, its own session: it waits for QEMU.)
+    (export SSH_PORT=$port; detached setsid -f "$VM_RUN" ${vopts[@]+"${vopts[@]}"} --memory "$mem" --cpus 2 --serial-log "$dir/serial.log" "$dir/helper.qcow2" -- \
+        -drive "if=none,id=$MAP,format=raw,cache=none,file=$dev$ro" -device "virtio-blk-pci,drive=$MAP,serial=$MAP" \
+        -pidfile "$dir/qemu.pid" </dev/null >"$dir/vm-run.log" 2>&1)
+    local up=no
+    for _ in $(seq 300); do
+        TMO=8 vssh "$dir" true 2>/dev/null && { up=yes; break; }
+        sleep 1
+    done
+    [[ $up == yes ]] || fail "$dir" "the helper never answered on SSH (port $port; $dir/vm-run.log: $(tail -n 2 "$dir/vm-run.log" 2>/dev/null | tr '\n' ' '))"
+    # The volume opened there (its own cipher module first), nothing else of the helper's touched.
+    tr -d '\n' <"$key" | vssh "$dir" "d=/dev/disk/by-id/virtio-$MAP; for i in \$(seq 30); do [ -b \$d ] && break; sleep 1; done
+        [ -b \$d ] || { echo \"no \$d\"; exit 1; }
+        for c in \$(cryptsetup luksDump \$d | awk '/^[ \\t]+[Cc]ipher:[ \\t]/ { print \$2 }' | sed 's/-.*//' | sort -u); do modprobe -q crypto-\$c 2>/dev/null || true; done
+        cryptsetup open $rocs --key-file - \$d $MAP" >"$dir/open.log" 2>&1 ||
+        fail "$dir" "the helper couldn't open $dev: $(tail -n 3 "$dir/open.log" | tr '\n' ' ')"
+    vssh "$dir" "cat > /run/bko-luks-nbd.py" <"$HERE/vm-luks-nbd.py" || fail "$dir" "couldn't copy vm-luks-nbd.py to the helper"
+    vssh "$dir" "command -v python3 >/dev/null || { echo 'the helper has no python3'; exit 1; }
+        rm -f $SOCK_IN; setsid -f python3 /run/bko-luks-nbd.py ${roflag[*]} $SOCK_IN /dev/mapper/$MAP </dev/null >/run/bko-luks-nbd.log 2>&1
+        for i in \$(seq 50); do [ -S $SOCK_IN ] && exit 0; sleep 0.2; done; cat /run/bko-luks-nbd.log; exit 1" >"$dir/serve.log" 2>&1 ||
+        fail "$dir" "the helper's NBD server didn't start: $(tail -n 3 "$dir/serve.log" | tr '\n' ' ')"
+    # The socket here, for as long as the mount lives (a day at most).
+    local sock; sock=$(sock_of "$dir")
+    mkdir -p "$SOCK_DIR" && chmod 700 "$SOCK_DIR"
+    rm -f "$sock"
+    (detached timeout 86400 ssh -N -i "$(cat "$dir/key")" -p "$port" -o BatchMode=yes -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=8 \
+        -o ExitOnForwardFailure=yes -L "$sock:$SOCK_IN" root@127.0.0.1 </dev/null >"$dir/forward.log" 2>&1) &
+    echo $! >"$dir/forward.pid"
+    for _ in $(seq 150); do [[ -S $sock ]] && break; sleep 0.2; done
+    [[ -S $sock ]] || fail "$dir" "no forward of the helper's socket ($(tail -n 2 "$dir/forward.log" | tr '\n' ' '))"
+    [[ -d /sys/module/nbd ]] || modprobe nbd max_part=16
+    # (vm-mount's lock: finding a free device and attaching it is one step.)
+    exec 9>"$NBD_LOCK"
+    flock 9
+    for b in /sys/block/nbd*; do
+        [[ -n ${VM_MOUNT_NBD:-} && " $VM_MOUNT_NBD " != *" ${b##*/} "* ]] && continue
+        [[ -e $b/pid ]] || { nbd=/dev/${b##*/}; break; }
+    done
+    [[ -n $nbd ]] || { flock -u 9; fail "$dir" "no free /dev/nbd device"; }
+    qemu-nbd --connect="$nbd" --format=raw ${roflag[@]+"${roflag[@]}"} "nbd+unix:///?socket=$sock" ||
+        { flock -u 9; fail "$dir" "qemu-nbd couldn't attach the helper's export to $nbd"; }
+    echo "$nbd" >"$dir/nbd"
+    flock -u 9
+    exec 9>&-
+    for _ in $(seq 40); do [[ $(blockdev --getsize64 "$nbd" 2>/dev/null || echo 0) -gt 0 ]] && break; sleep 0.25; done
+    [[ $(blockdev --getsize64 "$nbd" 2>/dev/null || echo 0) -gt 0 ]] || fail "$dir" "$nbd has no size"
+    echo "$nbd"
+}
+
+cmd_close() {
+    local dir=$1 nbd b pid p sock
+    if [[ ! -e $dir ]]; then return 0; fi
+    [[ -f $dir/.vm-luks-vm ]] || die "close: $dir isn't a vm-luks-vm directory"
+    dir=$(realpath "$dir")
+    sock=$(sock_of "$dir")
+    # The nbd device, while it is still this export's (vm-umount's "nbd" line detaches it first).
+    if nbd=$(cat "$dir/nbd" 2>/dev/null) && [[ $nbd == /dev/nbd* ]]; then
+        b=/sys/block/${nbd#/dev/}
+        if pid=$(owned "$b/pid" "$sock"); then
+            pid=$(awk '/^Tgid:/ { print $2 }' "/proc/$pid/status" 2>/dev/null || echo "$pid")
+            qemu-nbd --disconnect "$nbd" >/dev/null 2>&1 || true
+            for _ in $(seq 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+        fi
+    fi
+    if p=$(owned "$dir/forward.pid" "$sock"); then
+        kill "$p" 2>/dev/null || true
+        for _ in $(seq 50); do kill -0 "$p" 2>/dev/null || break; sleep 0.2; done
+    fi
+    if p=$(owned "$dir/qemu.pid" "$dir/helper.qcow2"); then
+        TMO=20 vssh "$dir" 'sync; systemctl poweroff || poweroff' >/dev/null 2>&1 || true
+        for _ in $(seq 60); do kill -0 "$p" 2>/dev/null || break; sleep 1; done
+        if kill -0 "$p" 2>/dev/null; then
+            kill "$p" 2>/dev/null || true
+            for _ in $(seq 10); do kill -0 "$p" 2>/dev/null || break; sleep 1; done
+            kill -9 "$p" 2>/dev/null || true
+            sleep 1
+        fi
+    fi
+    rm -f "$sock"
+    rm -rf -- "$dir"
+}
+
+[[ $# -ge 1 ]] || die "usage: vm-luks-vm needs DEVICE | open DEVICE KEYFILE ro|rw DIR | close DIR"
+case $1 in
+    needs) [[ $# -eq 2 ]] || die "usage: vm-luks-vm needs DEVICE"; rc=0; cmd_needs "$2" || rc=$?; exit "$rc" ;;
+    open) [[ $# -eq 5 ]] || die "usage: vm-luks-vm open DEVICE KEYFILE ro|rw DIR"
+          [[ $EUID -eq 0 ]] || die "open: must run as root"
+          cmd_open "$2" "$3" "$4" "$5" ;;
+    close) [[ $# -eq 2 ]] || die "usage: vm-luks-vm close DIR"; cmd_close "$2" ;;
+    *) die "usage: vm-luks-vm needs DEVICE | open DEVICE KEYFILE ro|rw DIR | close DIR" ;;
+esac

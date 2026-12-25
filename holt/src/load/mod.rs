@@ -51,6 +51,8 @@ pub(crate) mod luksunread;
 pub mod mkinitfs;
 pub mod mkinitrd_rh;
 pub(crate) mod misread;
+pub mod mocaccino;
+pub mod nitrux;
 pub mod open;
 pub mod ostree;
 pub mod peppermint;

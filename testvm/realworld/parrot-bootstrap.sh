@@ -322,6 +322,17 @@ grub_default_rewrite() {
         END { for (i = 1; i <= n; i++) if (!(k[i] in done)) print k[i] "=" v[k[i]] }' "$1"
 }
 
+# grub_cfg_boots CFG KVER: CFG has a line "linux /boot/vmlinuz-KVER ARGS"
+# (or /@/boot/..., btrfs's subvolume): leading white space, linux, the path,
+# then white space. KVER is a string, not a pattern: Parrot's kernels are
+# named like 7.2.11+parrot7.1-amd64.
+grub_cfg_boots() {
+    KVER=$2 awk 'BEGIN { FS = "[ \t\r\f\v]+" }
+        { sub(/^[ \t\r\f\v]+/, "") }
+        $1 == "linux" && NF > 2 && ($2 == "/boot/vmlinuz-" ENVIRON["KVER"] || $2 == "/@/boot/vmlinuz-" ENVIRON["KVER"]) { f = 1 }
+        END { exit !f }' "$1"
+}
+
 # locale_gen_rewrite FILE LOCALE: FILE as the localecfg module leaves
 # /etc/locale.gen: unchanged, then a "Locales enabled by Calamares" block
 # with each commented-out line for LOCALE (and en_US.UTF-8) that no active
@@ -886,6 +897,8 @@ PY
 greeter=$(find "$T/usr/share/xgreeters" -mindepth 1 -maxdepth 1 -name '*.desktop' -printf '%f\n' | LC_ALL=C sort | head -n 1)
 [[ -n $greeter ]] || die "the image has no lightdm greeter"
 greeter=${greeter%.desktop}
+# (it goes into sed's replacement below: no & or \)
+[[ $greeter =~ ^[A-Za-z0-9._+-]+$ ]] || die "the image's lightdm greeter \"$greeter\" isn't a plain name"
 echo "    lightdm: user-session=$de, greeter-session=$greeter"
 live sed -i -e "s/^.*user-session=.*/user-session=$de/" "$TL/etc/lightdm/lightdm.conf"
 live sed -i -e "s/^.*greeter-session=.*/greeter-session=$greeter/" "$TL/etc/lightdm/lightdm.conf"
@@ -984,11 +997,11 @@ else
 fi
 in_root grub-mkconfig -o /boot/grub/grub.cfg 2>"$W/grub-mkconfig.log" || { tail -n 10 "$W/grub-mkconfig.log"; die "grub-mkconfig failed"; }
 cfg=$T/boot/grub/grub.cfg
-grep -qE "^[[:space:]]*linux[[:space:]]+(/@)?/boot/vmlinuz-${kver}[[:space:]]" "$cfg" || die "/boot/grub/grub.cfg doesn't boot /boot/vmlinuz-$kver"
+grub_cfg_boots "$cfg" "$kver" || die "/boot/grub/grub.cfg doesn't boot /boot/vmlinuz-$kver"
 grep -qE "^[[:space:]]*cryptomount -u ($nodash|$LUKS_UUID)" "$cfg" || die "/boot/grub/grub.cfg has no cryptomount for the root's volume"
 ! grep -q '^[[:space:]]*menuentry .*(on /dev/' "$cfg" || die "/boot/grub/grub.cfg lists another disk's system (os-prober ran)"
 partuuid=$(blkid -s PARTUUID -o value "$ESP")
-efibootmgr -v | grep -iF "\\EFI\\$EFI_ID\\grubx64.efi" | grep -qi "$partuuid" ||
+efibootmgr -v | grep -iF "\\EFI\\$EFI_ID\\grubx64.efi" | grep -qiF "$partuuid" ||
     die "grub-install made no NVRAM entry for EFI/$EFI_ID/grubx64.efi on $ESP ($partuuid)"
 
 # --- plymouthcfg (no conf: nothing), initramfscfg, initramfs --------------------------------

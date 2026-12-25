@@ -129,7 +129,9 @@
 #      same command line for the first boot, LK_U_FIRST_REL: adopt removes
 #      it once its own addon is there (lk_u_first_off).
 #   A  attended: anything else (non-systemd dracut under systemd or without
-#      GRUB's /etc/default/grub, mkinitfs, ostree, deepin if told so), and
+#      GRUB's /etc/default/grub, mkinitfs, ostree but openKylin's, whose
+#      initramfs-tools writes the image its boot entry loads: D,
+#      lk_ostree_ith; deepin if told so), and
 #      any install but Guix whose GRUB reads /boot from a LUKS volume (it
 #      asks before Linux, whatever opens the volume after: lk_grub_luks).
 #      Nothing changes; the record says why.
@@ -156,6 +158,11 @@ LK_BLS_DIRS="/usr/lib/kernel/cmdline.d /etc/kernel/cmdline.d"
 LK_BLS_FILE=/etc/kernel/cmdline.d/90-backshot1-luks.cmdline
 LK_BLS_ESP="/efi /boot /boot/efi"
 LK_CMDLINE=/proc/cmdline
+# ostree: its marker (what an ostree system's initramfs leaves, and
+# deepin's), and openKylin's ostree-release (its update-initramfs takes the
+# os name from it: lk_ostree_ith).
+LK_OSTREE_BOOTED=/run/ostree-booted
+LK_OSTREE_RELEASE=/etc/ostree-release
 # Where crypttab, sd-encrypt's crypttab.initramfs, mkinitcpio's drop-ins and
 # the remade images are (the unit tests' fake root moves them).
 LK_CRYPTTAB=/etc/crypttab
@@ -195,8 +202,6 @@ LK_CUR_ROOT=
 # KaOS (docs/design/kaos.md): os-release, and linux's pacman hook script
 # (99-linux.hook's), which makes the two images Limine's entries boot.
 LK_OS_RELEASE=/etc/os-release
-# What an ostree system's initramfs leaves (and deepin's).
-LK_OSTREE_BOOTED=/run/ostree-booted
 LK_KAOS_HOOK=/usr/share/libalpm/scripts/dracut-install
 # What bs1-unlock-key runs in booster's image, as busybox applets (the
 # preinit links them under /backshot1-bin), and those adopt requires of
@@ -334,11 +339,58 @@ lk_put() {
     lk_say "wrote $file"
 }
 
+lk_ostree() { [[ -e $LK_OSTREE_BOOTED ]]; }
+
+# lk_ostree_initrd: on ostree, the initramfs the booted BLS entry loads (the
+# entry in LK_GB_ENTRIES whose options have /proc/cmdline's ostree=), as a
+# path under LK_BOOT, when it is an initramfs-KVER.img in
+# LK_BOOT/ostree/OSNAME-BOOTCSUM/ and is there; OSNAME as openKylin's
+# update-initramfs takes it, LK_OSTREE_RELEASE's first version='s value up
+# to its first colon.  False otherwise.
+lk_ostree_initrd() {
+    local o e i osname
+    o=$(tr -s '[:space:]' '\n' <"$LK_CMDLINE" | sed -n 's/^ostree=//p' | head -n 1)
+    osname=$(sed -n 's/^version=//p' "$LK_OSTREE_RELEASE" 2>/dev/null | head -n 1)
+    osname=${osname%%:*}
+    [[ -n $o && -n $osname && $osname != */* ]] || return 1
+    for e in "$LK_GB_ENTRIES"/*.conf; do
+        [[ -f $e ]] || continue
+        sed -n 's/^options[[:space:]]//p' "$e" | tr -s '[:space:]' '\n' | grep -qxF "ostree=$o" || continue
+        i=$(sed -n 's/^initrd[[:space:]]\{1,\}//p' "$e" | head -n 1)
+        i=${i%%[[:space:]]*}
+        # Relative to the boot partition, or to / when /boot is on it.
+        i=${i#/boot/}; i=/${i#/}
+        [[ $i == /ostree/"$osname"-*/initramfs-*.img && $i != */../* && $i != /ostree/"$osname"-*/*/* ]] || return 1
+        [[ -f $LK_BOOT$i ]] || return 1
+        echo "$LK_BOOT$i"
+        return 0
+    done
+    return 1
+}
+
+# lk_ostree_ith: an ostree system whose initramfs-tools writes the image its
+# booted entry loads, as openKylin's (docs/design/openkylin.md, "Rehearsal
+# ten"): its update-initramfs is ostree-aware (it writes under /boot/ostree/,
+# into OSNAME-BOOTCSUM/initramfs-KVER.img, as kernel updates do), and the
+# booted BLS entry's initrd is such an image (lk_ostree_initrd).  Stock
+# initramfs-tools (/boot/initrd.img-KVER, which no ostree entry loads) and
+# dracut's systems (Bazzite, Fedora's atomic desktops: the image's own
+# initramfs) fail it.  lk_check then makes sure that image was remade.
+lk_ostree_ith() {
+    local u
+    u=$(command -v update-initramfs) || return 1
+    grep -qF /boot/ostree "$u" 2>/dev/null || return 1
+    lk_ostree_initrd >/dev/null
+}
+
 # The initramfs generator, in the order holt's initramfs_json (and so the
-# restore's boot stage) picks it.
+# restore's boot stage) picks it; but on ostree, openKylin's initramfs-tools
+# (lk_ostree_ith), which holt calls prebuilt too (its load refuses ostree
+# with LUKS: the restore remakes nothing there).
 lk_generator() {
     # deepin has /run/ostree-booted too, and initramfs-tools like any Debian.
-    if { [[ -e $LK_OSTREE_BOOTED ]] && ! lk_deepin; } || compgen -G '/usr/lib/kernel/*.initrd' >/dev/null; then echo prebuilt
+    if lk_ostree && ! lk_deepin && lk_ostree_ith; then echo initramfs-tools
+    elif { lk_ostree && ! lk_deepin; } || compgen -G '/usr/lib/kernel/*.initrd' >/dev/null; then echo prebuilt
     # NixOS builds its initrd with the system (bko-holt's dump names none).
     elif [[ -e /etc/NIXOS ]]; then echo nixos
     # Guix System: its initrd is built with the system too (family G).
@@ -463,7 +515,7 @@ lk_remake() {
         ;;
     # AerynOS (family B): the initramfs comes with the kernel; blsforme
     # writes the boot entries, the command line from cmdline.d with them.
-    prebuilt) [[ ! -e /run/ostree-booted ]] && command -v moss >/dev/null && moss boot sync ;;
+    prebuilt) ! lk_ostree && command -v moss >/dev/null && moss boot sync ;;
     # As adopt_nixos in bs1-adopt.  (bko-holt's restore runs nothing on a
     # NixOS UEFI system: it boots the initrd the backed-up ESP has.)
     nixos) nixos-rebuild switch ;;
@@ -637,10 +689,12 @@ lk_luks_volumes() {
 }
 
 # lk_early NAME: does the initramfs open it?  It's under /, /usr or a swap
-# device (resume).
+# device (resume), or on ostree the physical root, /sysroot (openKylin's /
+# and /usr may be its overlays).
 lk_early() {
-    local src
-    for src in $(findmnt -nro SOURCE /) $(findmnt -nro SOURCE /usr 2>/dev/null) $(swapon --show=NAME --noheadings 2>/dev/null); do
+    local src sys=
+    lk_ostree && sys=$(findmnt -nro SOURCE /sysroot 2>/dev/null)
+    for src in $(findmnt -nro SOURCE /) $(findmnt -nro SOURCE /usr 2>/dev/null) $sys $(swapon --show=NAME --noheadings 2>/dev/null); do
         src=${src%%\[*}
         [[ $src == /dev/* ]] || continue
         lsblk -snlo NAME "$src" 2>/dev/null | grep -xF "$1" >/dev/null && return 0
@@ -2671,7 +2725,7 @@ luks_adopt() {
         fi
     done <<<"$vols"
     lk_say "the drive's key opens every LUKS volume on $disk"
-    if [[ -e /etc/NIXOS && ! -e /run/ostree-booted ]]; then
+    if [[ -e /etc/NIXOS ]] && ! lk_ostree; then
         lk_nixos "$vols" "$fstype"
         return
     fi
@@ -2693,7 +2747,8 @@ luks_adopt() {
     cmdline=$(cat "$LK_CMDLINE")
     # deepin: attended only when told so (above, "deepin").
     if lk_deepin && ! lk_deepin_unlock; then family=A reason="deepin asks for the passphrase by its own keyscript (usec-askpass), which reads no key file, and BS1_DEEPIN_UNLOCK=no keeps it (bs1-adopt without that puts BackShot1's in its place)"
-    elif [[ -e $LK_OSTREE_BOOTED ]] && ! lk_deepin; then family=A reason="ostree (bko-holt load refuses LUKS there)"
+    # ostree: attended, but openKylin's initramfs-tools (family D, below).
+    elif lk_ostree && ! lk_deepin && [[ $gen != initramfs-tools ]]; then family=A reason="ostree (bko-holt load refuses LUKS there)"
     # Vanilla OS: /sbin/init is ABRoot's wrapper, whose hook
     # /usr/share/init.d/090-abroot-unlock-var.sh asks for /var's passphrase
     # through Plymouth (abroot unlock-var) before systemd starts; its
@@ -3262,6 +3317,13 @@ lk_check() {
         imgs=$(lk_images "$3")
     fi
     [[ -n $imgs ]] || { lk_err "can't find the remade initramfs in /boot, /efi or the ESP"; return 1; }
+    # D on ostree (openKylin; not deepin, whose initramfs-tools is any
+    # Debian's): the image the booted entry loads is one of them.
+    if [[ $family == D ]] && lk_ostree && ! lk_deepin; then
+        img=$(lk_ostree_initrd) || { lk_err "the booted ostree entry's initramfs isn't under $LK_BOOT/ostree/ any more"; return 1; }
+        img=$(readlink -f "$img")
+        grep -qxF "$img" <<<"$imgs" || { lk_err "update-initramfs didn't remake $img, the initramfs the booted ostree entry loads"; return 1; }
+    fi
     while read -r img; do
         [[ -f $img ]] || { lk_err "$img isn't there"; bad=1; continue; }
         if [[ $family == S && $img == */EFI/Linux/*.efi ]]; then

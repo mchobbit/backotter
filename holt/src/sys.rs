@@ -50,6 +50,17 @@ pub trait Runner {
         self.run_archiver(path, args, env, false)
     }
 
+    /// As `run`, with ENV's variables set in its environment besides
+    /// `run`'s own (luet's temporary, cache and log paths, pointed into
+    /// bko-holt's own directory: `crate::boot::luet_packages`).  Fails
+    /// closed: a runner that doesn't set ENV runs nothing here (None), so
+    /// a command that needs ENV to keep its writes off the source is never
+    /// run without it.
+    fn run_env(&self, prog: &str, args: &[&str], env: &[(&str, &str)]) -> Option<String> {
+        let _ = (prog, args, env);
+        None
+    }
+
     /// The command's standard output whatever its exit status, for a tool
     /// that prints what's wanted and fails anyway (NetBSD's disklabel on a
     /// disk without a label: it prints the made-up one).
@@ -158,6 +169,10 @@ pub(crate) const SYSTEM_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin:/run/current
 
 impl Runner for RealRunner {
     fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
+        self.run_env(prog, args, &[])
+    }
+
+    fn run_env(&self, prog: &str, args: &[&str], env: &[(&str, &str)]) -> Option<String> {
         if prog.contains('/') {
             return None;
         }
@@ -165,7 +180,7 @@ impl Runner for RealRunner {
             .split(':')
             .map(|d| Path::new(d).join(prog))
             .find(|p| p.is_file())?;
-        self.exec(&exe, args)
+        self.exec(&exe, args, env)
     }
 
     fn run_file(&self, path: &str, args: &[&str]) -> Option<String> {
@@ -173,7 +188,7 @@ impl Runner for RealRunner {
         if !p.is_absolute() || !p.is_file() {
             return None;
         }
-        self.exec(p, args)
+        self.exec(p, args, &[])
     }
 
     fn run_archiver(
@@ -204,7 +219,7 @@ impl Runner for RealRunner {
             .split(':')
             .map(|d| Path::new(d).join(prog))
             .find(|p| p.is_file())?;
-        self.exec_status(&exe, args).map(|(out, _)| out)
+        self.exec_status(&exe, args, &[]).map(|(out, _)| out)
     }
 
     fn run_code(&self, prog: &str, args: &[&str]) -> Option<(String, i32)> {
@@ -215,7 +230,7 @@ impl Runner for RealRunner {
             .split(':')
             .map(|d| Path::new(d).join(prog))
             .find(|p| p.is_file())?;
-        let (out, st) = self.exec_full(&exe, args)?;
+        let (out, st) = self.exec_full(&exe, args, &[])?;
         st.code().map(|c| (out, c))
     }
 
@@ -283,22 +298,22 @@ fn archiver_said(
 }
 
 impl RealRunner {
-    fn exec(&self, exe: &Path, args: &[&str]) -> Option<String> {
-        match self.exec_status(exe, args)? {
+    fn exec(&self, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> Option<String> {
+        match self.exec_status(exe, args, env)? {
             (out, true) => Some(out),
             _ => None,
         }
     }
 
     /// Standard output, and whether it exited 0 (None: it couldn't run, or
-    /// ran out of time).
-    fn exec_status(&self, exe: &Path, args: &[&str]) -> Option<(String, bool)> {
-        self.exec_full(exe, args).map(|(out, st)| (out, st.success()))
+    /// ran out of time).  ENV's variables are set after PATH and `LC_ALL`.
+    fn exec_status(&self, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> Option<(String, bool)> {
+        self.exec_full(exe, args, env).map(|(out, st)| (out, st.success()))
     }
 
     /// Standard output, and its exit status (None: it couldn't run, or ran
-    /// out of time).
-    fn exec_full(&self, exe: &Path, args: &[&str]) -> Option<(String, std::process::ExitStatus)> {
+    /// out of time).  ENV's variables are set after PATH and `LC_ALL`.
+    fn exec_full(&self, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> Option<(String, std::process::ExitStatus)> {
         // Read stdout on a thread so a chatty command can't block on a full
         // pipe while we wait for it, capped so a runaway tool cannot OOM:
         // a byte past the cap, so output cut short is known as such.
@@ -313,6 +328,7 @@ impl RealRunner {
             .args(args)
             .env("PATH", SYSTEM_PATH)
             .env("LC_ALL", "C")
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -604,12 +620,19 @@ pub const ZFS_NAMES: &str =
 /// has no answer for fails (`run_code`: with the status `exits` gives it,
 /// else it couldn't run); a program named by `without` isn't installed.
 /// `calls`, every command asked, is shared: a test keeps a clone of it to
-/// read once the runner is boxed in a `Sys`.
+/// read once the runner is boxed in a `Sys`.  `envs` the same for each
+/// `run_env`'s command and its variables; `act`, when set, is called with
+/// them (none for `run`'s) before the answer, as the command's own doings
+/// (a test's fake luet writing where its variables, or luet's defaults,
+/// point).
 #[derive(Default)]
 pub struct FakeRunner {
     pub answers: HashMap<String, String>,
     pub calls: std::rc::Rc<RefCell<Vec<String>>>,
     pub missing: Vec<String>,
+    pub envs: std::rc::Rc<RefCell<Vec<(String, Vec<(String, String)>)>>>,
+    #[allow(clippy::type_complexity)]
+    pub act: Option<std::rc::Rc<dyn Fn(&str, &[(&str, &str)])>>,
     /// `run_code`'s status for a command with no answer.
     pub exits: HashMap<String, i32>,
     /// The command a Ctrl-C comes with (`Runner::stopped`).
@@ -617,6 +640,22 @@ pub struct FakeRunner {
 }
 
 impl FakeRunner {
+    /// The command recorded in `calls`, `act` called as it (with ENV), and
+    /// its answer: `run`'s and `run_env`'s one way, so a command moved from
+    /// one to the other acts the same.
+    fn answer(&self, prog: &str, args: &[&str], env: &[(&str, &str)]) -> Option<String> {
+        let key = fake_key(prog, args);
+        self.calls.borrow_mut().push(key.clone());
+        if !self.installed(prog) {
+            return None;
+        }
+        if let Some(act) = &self.act {
+            act(&key, env);
+        }
+        let own = || (key == ZFS_NAMES).then(|| self.zfs_names()).flatten();
+        self.answers.get(&key).cloned().or_else(own)
+    }
+
     /// CMD fails with STATUS (for `run_code`; `run` says None).
     pub fn exits(mut self, cmd: &str, status: i32) -> Self {
         self.exits.insert(cmd.to_string(), status);
@@ -681,13 +720,16 @@ fn fake_key(prog: &str, args: &[&str]) -> String {
 
 impl Runner for FakeRunner {
     fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
+        self.answer(prog, args, &[])
+    }
+
+    fn run_env(&self, prog: &str, args: &[&str], env: &[(&str, &str)]) -> Option<String> {
         let key = fake_key(prog, args);
-        self.calls.borrow_mut().push(key.clone());
-        if !self.installed(prog) {
-            return None;
-        }
-        let own = || (key == ZFS_NAMES).then(|| self.zfs_names()).flatten();
-        self.answers.get(&key).cloned().or_else(own)
+        self.envs.borrow_mut().push((
+            key,
+            env.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect(),
+        ));
+        self.answer(prog, args, env)
     }
 
     fn run_code(&self, prog: &str, args: &[&str]) -> Option<(String, i32)> {
@@ -808,6 +850,11 @@ pub struct Sys {
     /// LUKS header's backup) is left out, and nothing is made in the tree
     /// for one.
     runs_commands: bool,
+    /// `crate::lukskeys::test_key`'s answers, by key file and device: the
+    /// dump tries a key file on a LUKS device once, and its record
+    /// (`content.key_files`) and `boot.initramfs.dracut_key.opens` both
+    /// read that one answer.
+    key_tests: RefCell<HashMap<(String, String), crate::lukskeys::KeyTest>>,
 }
 
 impl Sys {
@@ -827,6 +874,7 @@ impl Sys {
             xattrs: HashMap::new(),
             hung: Vec::new(),
             runs_commands: true,
+            key_tests: RefCell::new(HashMap::new()),
         }
     }
 
@@ -1455,6 +1503,11 @@ impl Sys {
         self.runner.run_within(prog, args, limit)
     }
 
+    /// As `run`, with ENV's variables set; see `Runner::run_env`.
+    pub fn run_env(&self, prog: &str, args: &[&str], env: &[(&str, &str)]) -> Option<String> {
+        self.runner.run_env(prog, args, env)
+    }
+
     /// Runs a system tool and keeps its output even when it fails; see
     /// `Runner::run_any`.
     pub fn run_any(&self, prog: &str, args: &[&str]) -> Option<String> {
@@ -1609,6 +1662,17 @@ impl Sys {
                 })
                 .collect()
         })
+    }
+
+    /// The answer `crate::lukskeys::test_key` kept for the key file and
+    /// device of ID, when it has tried them.
+    pub(crate) fn key_test(&self, id: &(String, String)) -> Option<crate::lukskeys::KeyTest> {
+        self.key_tests.borrow().get(id).copied()
+    }
+
+    /// Keeps `crate::lukskeys::test_key`'s answer T for ID.
+    pub(crate) fn keep_key_test(&self, id: (String, String), t: crate::lukskeys::KeyTest) {
+        self.key_tests.borrow_mut().insert(id, t);
     }
 
     /// F(AT) with DEV (as `mount` takes it) mounted read-only at AT, a
@@ -2710,6 +2774,23 @@ mod tests {
     use super::*;
     use crate::testutil::Tree;
     use std::cmp::Ordering;
+
+    /// `run_env` fails closed: a runner that only answers `run` runs
+    /// nothing with an env it can't set; a --sysroot runs no command.
+    #[test]
+    fn run_env_fails_closed() {
+        struct Plain;
+        impl Runner for Plain {
+            fn run(&self, _: &str, _: &[&str]) -> Option<String> {
+                Some("ran".into())
+            }
+        }
+        assert_eq!(Plain.run("luet", &[]).as_deref(), Some("ran"));
+        assert_eq!(Plain.run_env("luet", &[], &[("TMPDIR", "/x")]), None);
+        let t = Tree::new("run-env");
+        assert!(Sys::new(t.root(), Box::new(FakeRunner::default()), true).runs_commands());
+        assert!(!Sys::sysroot(t.root(), true).runs_commands());
+    }
 
     /// A --sysroot's `tree_handle` asks the kernel only where a filesystem
     /// is mounted (the copy in a test tree isn't).

@@ -74,8 +74,19 @@ too small for that.
 - **initramfs** writes `calamares-safe-initramfs.conf` (`UMASK=0077`) and
   runs `update-initramfs -k all -c -t`. cryptsetup-initramfs then opens
   root, and the swap for resume, from the key file with no prompt. Its
-  `RESUME=auto` takes the largest active swap. The script makes sure that
-  is the swap volume and not the stick's zram.
+  `RESUME=auto` takes the largest `/dev` entry of `/proc/swaps`. The
+  script swaps the volume on from the stick's own root, not chrooted into
+  the live root: the kernel names a swap there by its path from the
+  namespace's root, so a chrooted swapon shows up as
+  `/run/bko-q4os/live/dev/dm-N`, which that `^/dev/` match skips (rehearsal
+  run 2). Once the swap volume is on, the script turns the stick's own
+  swaps (its zram) off until the end, through systemctl where a unit holds
+  them. It knows the swap volume by its major:minor, under any name. Then
+  it checks the swap volume is the largest `/dev` swap, on the stick and
+  again as the target's chroot sees it before update-initramfs. A swapoff
+  that fails (no room for what the swap holds) stops the run. The stick's
+  swaps come back on at the end and in the cleanup after an error
+  (rehearsal run 1 found the zram larger than the swap volume).
 - **grubcfg** has `overwrite: false`, so it edits the image's
   `/etc/default/grub` in place. `GRUB_CMDLINE_LINUX_DEFAULT` becomes
   `'quiet cryptdevice=UUID=<R>:luks-<R> root=/dev/mapper/luks-<R> resume=/dev/mapper/luks-<S> loglevel=3 systemd.log_color=0 systemd.show_status=1'`.
@@ -164,8 +175,9 @@ What is new for Q4OS:
   users.conf's groups. Any difference stops the run before the disk is
   touched.
 - **Both volumes and the swap.** The swap is sized from the machine's
-  MemTotal (`swap_bytes`), swapped on, and checked to be the largest swap.
-  The teardown swaps it off and closes both volumes.
+  MemTotal (`swap_bytes`), swapped on, and checked to be the largest swap
+  once the stick's own swaps are off. The teardown turns the stick's swaps
+  back on, swaps the volume off and closes both volumes.
 - **After update-initramfs, the initramfs itself is checked.** It must be
   mode 600 and hold the key file, `etc/crypttab`, and `cryptroot/crypttab`
   lines that open both maps with the key file.
@@ -256,7 +268,8 @@ mybig512, 8 GiB of RAM, and OVMF's Secure Boot build with an empty store.
 There are three boots:
 
 1. **rescue:** stages the script, the ISO and the keys as on mybig512, runs
-   q4os-bootstrap.sh, and checks the teardown. It then checks the NVRAM
+   q4os-bootstrap.sh, and checks the teardown (the stick's own swaps on
+   again among it). It then checks the NVRAM
    entry for `\EFI\Q4OS_Andromeda\shimx64.efi`.
 2. **q4os:** the disk and the drive. console-boot.py types the passphrase
    at GRUB's prompt on the serial console, and nothing else is typed:
@@ -275,11 +288,22 @@ There are three boots:
 3. **q4os-nodrive:** the disk alone, typed. Checks `UNLOCK=attended`, and
    that the passphrase is in no file.
 
-**Not run yet.** It waits for the user's go.
+**2026-12-12, czerny: PASS** (third run, 47 checks, three boots), with the
+Dec 12 test rescue image
+(`images/linux/test/backotter-live-linux-dev.20261212.cf9c247-amd64.img`),
+`cmp-run.sh --reserve 8 12` in `/mnt/bko-ram`, `WEAR_TAG=q4os:rehearse`,
+`DISK_DIR=/bkoscratch/q4os-wt`, from `~/backotter-work/q4os-wt` (branch
+`os/q4os`). The first two runs failed in the bootstrap's swap handling: the
+stick's zram was the largest swap (8f34b32d), and the swap volume, swapped
+on in the live chroot, was then taken for a stick swap (7db778b0). The
+install took 265 s. bs1-adopt recorded `family=A generator=initramfs-tools`
+with both volumes own and GRUB's reason, and `bs1-verify --unlock` said
+`UNLOCK=attended`. Records: `/bkoscratch/q4os-r3-pass` on czerny (the
+failed runs': `/bkoscratch/q4os-r1-fail`, `/bkoscratch/q4os-r2-fail`).
 
 ## Real run (the Thinkpad)
 
-**Not done. It waits for the rehearsal.** Stage `q4os-bootstrap.sh` and the
+**Not done. It waits for the user's go** (the rehearsal has passed). Stage `q4os-bootstrap.sh` and the
 ISO in `backshot1/q4os/` on mybig512, next to `backshot1/keys/`. Then, on the
 stick:
 

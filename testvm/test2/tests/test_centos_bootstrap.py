@@ -1554,7 +1554,7 @@ class GuestOut(unittest.TestCase):
     def test_ht1_reads_this_folder(self):
         # ht1.sh's guest folder, W/vms/GUEST: the files guest_dir makes.
         ht1 = HT1.read_text()
-        for want in ('imgs=("$W/vms/$G/$G.qcow2")', "gkey=$W/vms/$G/id_ed25519", 'read -ra o < "$W/vms/$G/vm-run-options"',
-                     "GVARS=${GVFROM:-$W/vms/$G/uefi-vars.fd}", '" ${fw[*]} " == *" --no-secure-boot "*',
+        for want in ('imgs=("$GD/$G.qcow2")', "gkey=$GD/id_ed25519", 'read -ra o < "$GD/vm-run-options"',
+                     "GVARS=${GVFROM:-$GD/uefi-vars.fd}", '" ${fw[*]} " == *" --no-secure-boot "*',
                      "grep -qE '^Boot[0-9A-F]{4} .*devpath=Partition\\(' && GV_ENTRY=1"):
             self.assertIn(want, ht1)

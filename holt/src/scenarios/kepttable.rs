@@ -184,24 +184,27 @@ fn a_copy_in_no_use_keeps_its_table() {
 /// the btrfs, so the other keeps its older table, and the option works.
 #[test]
 fn one_of_two_beside_a_disk_load_can_leave_out() {
+    // autorewritten
+    // In the superblock: the number of devices, then this one's ID and UUID.
     let mut one = btrfs::sample::image("b", 0);
     one[0x10088] = 2;
     let mut two = one.clone();
     (two[0x100c9], two[0x1010b]) = (2, 2);
     let mut grub = lost(512, &one);
-    let boot = crate::bootcode::samples::grub2_boot_img(1);
-    grub[..440].copy_from_slice(&boot[..440]);
+    grub[..440].copy_from_slice(&crate::bootcode::samples::grub2_boot_img(1)[..440]);
+    let over_table = all_over(&two, 0);
+    let members = "/sys/fs/btrfs/b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf/devices";
     let used = "23 22 0:55 / /srv rw - btrfs /dev/sdb rw\n";
     for (fstab, mounts) in [("", ""), ("/dev/sdb /srv btrfs defaults 0 0\n", used)] {
         let dump = || {
             let t = with_sda("kepttable-beside", fstab, mounts, 2 << 20);
-            t.disk("sdb", "8:16", &grub, 512)
-                .disk("sdc", "8:32", &all_over(&two, 0), 512);
-            roomy(&t, &["sdb", "sdc"]);
-            for n in ["sdb", "sdc"].iter().filter(|_| !mounts.is_empty()) {
-                let on = "/sys/fs/btrfs/b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf/devices";
-                t.file(&format!("{on}/{n}"), "");
+            for (name, devno, img) in [("sdb", "8:16", &grub), ("sdc", "8:32", &over_table)] {
+                t.disk(name, devno, img, 512);
+                if !mounts.is_empty() {
+                    t.file(&format!("{members}/{name}"), "");
+                }
             }
+            roomy(&t, &["sdb", "sdc"]);
             run(&t, true, FakeRunner::default())
         };
         let (v, old) = (dump(), as_before::dumps(dump));
@@ -209,10 +212,8 @@ fn one_of_two_beside_a_disk_load_can_leave_out() {
         assert_eq!(with_args(&old, &leave_out), [""; 0], "{fstab}");
         assert_eq!(with_args(&v, &leave_out), [""; 0], "{fstab}");
         assert_eq!(with_args(&v, &[]).len(), 1, "{fstab}");
-        assert_eq!(
-            disk(&v, "sdc").get("partition_table"),
-            disk(&old, "sdc").get("partition_table")
-        );
+        let [table, was] = [&v, &old].map(|d| disk(d, "sdc").get("partition_table"));
+        assert_eq!(table, was, "{fstab}");
         let w = warning_texts(&v);
         let said = |w: &String| w.starts_with("sdc: btrfs is on the disk itself");
         assert!(w.iter().any(said), "{fstab}: {w:?}");

@@ -1040,6 +1040,14 @@ mod tests {
             !m.contains("ro=vfs") && !m.contains(" /mnt/bko-target/etc\n"),
             "{m}"
         );
+        let mut auto = v.clone();
+        let line = auto.at_mut(&["storage", "fstab", "0"]).unwrap();
+        line.put("type", "auto");
+        let by_auto = plan(&auto, &["--repo", "/srv/repo"]);
+        assert_eq!(
+            text(by_auto.stage(Stage::Mount)).replace("-t auto", "-t btrfs"),
+            m
+        );
         // Boot: nothing regenerated, nothing chrooted, nothing relabelled
         // but the log.
         let bt = text(b.stage(Stage::Boot));

@@ -642,6 +642,11 @@ cover (audit cmds2-1, cmds2-7; load/unlisted.rs):
   - any line of a dump without backup sources, which can't tell, and one
     without `noauto` where none is of `/`, on ostree, on a system whose
     backup is its own tree, and off Linux.
+- A line that names a btrfs subvolume (`subvol=`, `subvolid=`) that the
+  source didn't have either (a deleted snapshot's, with `nofail`) isn't
+  mounted, with a Note: its mount would fail after the disks were written.
+  Only where the dump lists that btrfs's subvolumes, every one that was
+  mounted among them, and nothing of that btrfs was mounted there; never /.
 
 A btrfs whose superblock has `compress_zstd` while no compression property
 and no fstab `compress` option says so is mounted with

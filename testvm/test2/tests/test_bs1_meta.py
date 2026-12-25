@@ -292,16 +292,20 @@ class Known(Case):
         self.reported("etc/cups/cupsd.conf", row(**{M.OVL_ORIGIN: b"x"}), row(extra="bb"), "xattrs: ")
 
     def test_loads_boot_stage(self):
-        # gentoo-2.18-20261201-135939; zorin-18-20261116-181641 and MX.
-        for rels, was, now, who in ((["boot/initramfs-6.18.40-gentoo-dist.img"], FILE, "0o100600", "load's dracut made the initramfs again, 0600"),
-                                    ([f"boot/grub/x86_64-efi/{f}" for f in ("core.efi", "grub.efi", "load.cfg")] + ["boot/grub/i386-pc/core.img"],
-                                     "0o100664", FILE, "load's grub-install made its image again, 0644")):
-            for rel in rels:
-                self.again(rel, dict(mode=was), dict(mode=now), who)
-                for a, b in ((row(now), row(was, extra="bb")), (row(was), row(now, uid=5, extra="bb")), (row(was), row("0o100666", extra="bb"))):
-                    self.reported(rel, a, b, f"changed: {rel} (")
-        for rel in ("boot/grub/grub.cfg", "boot/grub/x86_64-efi/normal.mod", "boot/vmlinuz-6.18"):
+        # gentoo-2.18-20261201-135939.
+        rel, was, now = "boot/initramfs-6.18.40-gentoo-dist.img", FILE, "0o100600"
+        self.again(rel, dict(mode=was), dict(mode=now), "load's dracut made the initramfs again, 0600")
+        for a, b in ((row(now), row(was, extra="bb")), (row(was), row(now, uid=5, extra="bb")), (row(was), row("0o100666", extra="bb"))):
+            self.reported(rel, a, b, f"changed: {rel} (")
+        # What grub-install and update-grub make anew has the source's mode
+        # (bko-holt grub-meta; 0664 in zorin-18-20261116-181641 and MX): a
+        # new content passes, another mode doesn't.
+        for rel in [f"boot/grub/x86_64-efi/{f}" for f in ("core.efi", "grub.efi", "load.cfg", "normal.mod")] + [
+                "boot/grub/i386-pc/core.img", "boot/grub/grub.cfg"]:
+            rc, out = self.compare({rel: row("0o100664")}, {rel: row("0o100664", extra="bb")})
+            self.assertEqual(rc, 0, out)
             self.reported(rel, row("0o100664"), row(extra="bb"), f"changed: {rel} (mode ")
+        self.reported("boot/vmlinuz-6.18", row("0o100664"), row(extra="bb"), "changed: boot/vmlinuz-6.18 (mode ")
 
     def test_as_the_running_system_has_it(self):
         # deepin's var is persistent/var: accounts-daemon's file is there.

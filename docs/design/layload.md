@@ -925,6 +925,20 @@ efivarfs bound in):
      image at `EFI/BOOT/BOOTX64.EFI`, a note says the copy won't boot by
      itself.
 5. UEFI boot entries (see "UEFI boot entries").
+6. Where step 4 ran `grub-install`, `update-grub` or `grub-mkconfig` (or
+   Fedora's `grub2-` ones), the files they made anew get their metadata back
+   (`bko-holt grub-meta`, `load/grubmeta.rs`).  A new file has the mode of
+   load's umask, root's owner and no ACLs or label of its own: MX's 0664
+   core.efi, grub.efi and load.cfg came back 0644.  `grub-meta keep`, before
+   the chroot, lists the mode, owner and extended attributes (SELinux label
+   and ACLs among them) of each regular file in /boot/grub or /boot/grub2 in
+   `RUN_DIR/grub-meta`.  `grub-meta back`, after the SELinux labels and
+   before the atimes are put back, sets what differs.  A stage run again uses
+   the first run's list, and a partition or restore stage removes it.  What
+   can't be put back is a warning.  A file the backup hadn't got keeps what
+   GRUB gave it, and contents and mtimes stay the new ones.  A rescue system
+   started again after a boot stage that stopped halfway has lost the list,
+   as it has the other things kept in `RUN_DIR`.
 
 On ABRoot (Vanilla OS 3, `boot.abroot`: docs/design/vanillaos.md) the
 stage runs none of 1 to 4 and no chroot.  The master grub.cfg on /boot,

@@ -61,7 +61,6 @@ use super::apart::{self, Apart, Holds};
 use super::codes::{Note, NoteCode, Problem, ProblemCode};
 use super::commands::{Builder, Built};
 use super::layout::{Disk, Layout};
-use super::shared::under_dir;
 use super::target::{Mapping, System, TargetDisk};
 use super::{Options, Stage};
 use crate::blockdev::BlockDev;
@@ -986,7 +985,7 @@ pub(super) fn array_runs(layout: &Layout, src: &str) -> bool {
 /// same header back, so an earlier restore's is not told apart from the
 /// source's), nor through LVM or another device-mapper target
 /// (vgcfgrestore puts the same metadata back).
-fn marked_under(layout: &Layout, dev: &str, depth: usize) -> Vec<String> {
+pub(crate) fn marked_under(layout: &Layout, dev: &str, depth: usize) -> Vec<String> {
     let mut out = Vec::new();
     if is_leaf(layout, dev) {
         out.push(dev.to_string());
@@ -2429,34 +2428,19 @@ impl Builder<'_> {
         self.coded_note(n);
     }
 
-    /// SRC, if only directories of its filesystem (of a btrfs: of a subvolume)
-    /// were mounted when the dump was made, by binds, and all of it nowhere.
-    /// Not one that another mount hid (load/covered.rs), nor an ESP.  Its note
-    /// is load/unlisted.rs's.
+    /// SRC, if only directories of its filesystem were mounted when the dump was
+    /// made (`covered::only_parts`; the dump warns of it: `part_warnings`).  Its
+    /// note is load/unlisted.rs's.
     fn partly_mounted(&self, src: &str) -> Option<Unbacked> {
-        let v = &self.dumped.v;
-        let own_tree = covered::tree_of(v).is_some();
-        if own_tree || self.is_hidden(src) || self.layout.device(src).is_some_and(is_esp) {
-            return None;
-        }
-        let its = v.arr_at(&["storage", "mounts"]).iter();
-        let its = its.filter(|e| covered::devices(v, e).contains(&src));
-        let (whole, mut parts): (Vec<&Value>, Vec<&Value>) =
-            its.partition(|e| covered::directory(e).is_empty());
-        let root = |e: &Value| s(e, "root").unwrap_or_default();
-        parts.retain(|e| !whole.iter().any(|w| under_dir(&root(e), &root(w))));
-        let on = covered::devices(v, parts.first()?);
-        let mut read = source_devices(self.dumped).into_iter();
-        read.find(|d| on.contains(&d.as_str()))?;
-        let at = |e: &&Value| Some(format!("at {}{}", s(e, "target")?, covered::directory(e)));
-        let at: Vec<String> = parts.iter().filter_map(at).collect();
+        let parts = covered::only_parts(&self.dumped.v, src, self.is_hidden(src));
+        parts.first()?;
         Some(Unbacked {
             dev: src.to_string(),
             mount: fstab_line(self.layout, src).1,
             lack: Lack::Part,
             why: format!(
                 "it was mounted {} when the dump was made, and the files beside that nowhere, so no backup of files has those",
-                at.join(" and ")
+                covered::parts_at(&parts)
             ),
             copy: "their only copy",
             then: "erase them".to_string(),

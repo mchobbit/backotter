@@ -23,6 +23,20 @@ fn refusal(places: &str) -> String {
     )
 }
 
+/// What the dump V says of such filesystems.
+fn part_warnings(v: &Value) -> Vec<String> {
+    let mut w = warning_texts(v);
+    w.retain(|w| w.contains("the files beside that nowhere"));
+    w
+}
+
+/// The dump's warning where sdk1 was mounted as PLACES say.
+fn warning(places: &str) -> String {
+    format!(
+        "sdk1 holds ext4 \"old\" that is mounted {places}, and the files beside that nowhere: no backup of files has those, and a restore won't bring them back; if there are any, mount it whole, then dump and back up again, or back them up another way"
+    )
+}
+
 /// The commands of a printed plan, without its notes.
 fn commands(text: &str) -> Vec<&str> {
     text.lines().filter(|l| !l.starts_with("#   - ")).collect()
@@ -55,6 +69,7 @@ fn in_place_a_disk_with_only_a_bind_of_it_mounted_is_refused() {
         let p = only_copies(&v, &on, &args, &[]);
         assert_eq!(p.len(), 1, "{fstab}{mounts}{p:?}");
         assert_eq!(p[0].text, refusal(places));
+        assert_eq!(part_warnings(&v), [warning(places)]);
         assert_eq!(why_and_way(&p[0]), ("part", Some("mount it whole")));
         let field = |k: &str| p[0].str_field(k).unwrap_or("none");
         assert_eq!(
@@ -86,6 +101,7 @@ fn in_place_a_disk_with_only_a_bind_of_it_mounted_is_refused() {
         let v = hidden_dump(&t, fstab, &format!("{mounts}{OTHER_DISK}"), &["sdk"]);
         let left = in_place(&[DISKS[0], DISKS[2]]);
         assert_eq!(only_copies(&v, &on, &left, &[]).len(), 0, "{fstab}{mounts}");
+        assert!(part_warnings(&v).is_empty(), "{fstab}{mounts}");
     }
 }
 
@@ -110,6 +126,7 @@ fn a_bind_of_a_disk_that_is_mounted_whole_is_no_matter() {
         let v = hidden_dump(&t, "", &format!("{mounts}{OTHER_DISK}"), &[]);
         let p = only_copies(&v, &on, &args, &[]);
         assert_eq!(p.len(), 0, "{mounts}{p:?}");
+        assert!(part_warnings(&v).is_empty(), "{mounts}");
         let more = ["--accept-empty", "sdk1"];
         let named = problems(&v, &on, &args, &more);
         assert_eq!(named.len(), 1, "{mounts}: not one to accept: {named:?}");
@@ -119,6 +136,7 @@ fn a_bind_of_a_disk_that_is_mounted_whole_is_no_matter() {
     let p = only_copies(&v, &on, &args, &[]);
     assert_eq!(p.len(), 1, "{p:?}");
     assert_eq!(p[0].str_field("why"), Some("hidden"));
+    assert!(part_warnings(&v).is_empty() && !hidden_warnings(&v).is_empty());
 }
 
 /// Of a btrfs, a subvolume of which only a directory was mounted; not one that
@@ -157,6 +175,10 @@ fn a_btrfs_subvolume_with_only_a_bind_of_it_mounted_is_refused() {
         let disks = [("vda", "vdc")];
         let p = only_copies(&v, &itself(&t, &disks), &in_place(&disks), &[]);
         assert_eq!(p.len(), usize::from(refused), "{mounts:?}: {p:?}");
+        let said = part_warnings(&v);
+        assert_eq!(said.len(), usize::from(refused), "{mounts:?}: {said:?}");
+        let its = " whose subvolume @media is mounted at /mnt/films (only its directory /@media/films), and ";
+        assert!(said.iter().all(|w| w.contains(&its)), "{said:?}");
         for p in p {
             assert_eq!(why_and_way(&p), ("part", Some("mount it whole")));
             assert!(
@@ -172,7 +194,9 @@ fn a_btrfs_subvolume_with_only_a_bind_of_it_mounted_is_refused() {
 #[test]
 fn no_recorded_machine_has_only_a_part_of_a_disk_mounted() {
     for name in recorded() {
-        let b = planned(&super::super::corpus_dump(&name));
+        let v = super::super::corpus_dump(&name);
+        assert!(crate::covered::part_warnings(&v).is_empty(), "{name}");
+        let b = planned(&v);
         let part = |x: &&crate::load::unbacked::Unbacked| x.lack.as_str() == "part";
         assert!(!b.unbacked.iter().any(|x| part(&x)), "{name}");
     }
@@ -189,6 +213,7 @@ fn in_place_an_ntfs_with_only_a_bind_of_it_mounted_is_refused() {
     let p = only_copies(&v, &on, &args, &[]);
     assert_eq!(p.len(), 1, "{p:?}");
     assert_eq!(why_and_way(&p[0]), ("part", Some("mount it whole")));
+    assert_eq!(part_warnings(&v).len(), 1);
     let accept = ["--accept-empty", "sdk1"];
     assert_eq!(only_copies(&v, &on, &args, &accept).len(), 0);
     let named = problems(&v, &on, &args, &accept);
@@ -196,4 +221,27 @@ fn in_place_an_ntfs_with_only_a_bind_of_it_mounted_is_refused() {
         !named.iter().any(|p| p.text.contains("--accept-empty")),
         "{named:?}"
     );
+}
+
+/// On LVM neither: load only notes it there, as one that nothing had mounted
+/// (load/unbacked.rs `marked_under`).
+#[test]
+fn on_lvm_neither_the_dump_nor_load_asks() {
+    for bind in [
+        "",
+        "91 1 251:21 /sub /mnt/y rw - ext4 /dev/mapper/nas-share rw",
+    ] {
+        let t = machine("not-in-backup-partly-lvm", "", "");
+        share_disk(&t, false);
+        if !bind.is_empty() {
+            mounted(&t, bind);
+        }
+        let v = run(&t, true, FakeRunner::default());
+        assert!(part_warnings(&v).is_empty());
+        let (on, args) = (itself(&t, &DISKS[..2]), in_place(&DISKS[..2]));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (code, text) = load(&v, &on, &args);
+        assert_eq!(code, EXIT_OK, "{text}");
+        assert!(text.contains("/dev/mapper/nas-share 65536k\n"), "{text}");
+    }
 }

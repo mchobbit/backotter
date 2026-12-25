@@ -1456,7 +1456,7 @@ fn whole_setup_with_a_rest_login() {
     // written, and said that it can't log in.
     let mut old = Fixture::with_stick("sdc", StickKind::Usb);
     let marker = bko_backup::stick::fixture::marker();
-    let before = marker.replace(", \"repo_file\"]", "]");
+    let before = marker.replace(", \"repo_file\"", "");
     assert_ne!(before, marker);
     old.marker_text("/dev/sdc1", &before);
     t.stick = Some(old);

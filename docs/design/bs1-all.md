@@ -204,8 +204,8 @@ Per row, rows.json's `unlock` says which way:
 - `attended`: typed at the restored boot (family A, the ZFS keystore). The label
   doesn't matter; it stays the testbed's own. Ubuntu 26.10's row adopts after A
   (Q8), so its B is hands-free on the testbed's own label.
-- `drive`: a run or install adopted to this testbed's own drive (KaOS has
-  none, TUXEDO and Obarun on g3, deepin on the x13 and KDE Linux on the A100
+- `drive`: a run or install adopted to this testbed's own drive (KaOS and
+  Nitrux have none, TUXEDO and Obarun on g3, deepin on the x13 and KDE Linux on the A100
   do, every bootstrap after its
   adopt).
 - `own`: LUKS that opens by itself, with no drive and no one typing: GNOME
@@ -365,7 +365,8 @@ many rows of each lane need a person.
   ask for the passphrase (rows.json).
 - **x13:** Vanilla OS (typed once per restored boot, steps mode), KaOS (the
   same), Kubuntu (typed at its first boot only), pearOS (typed at every
-  boot); then deepin (its own run, drive unlock; its rollback entry, typed
+  boot), Nitrux (its own run, typed once at GRUB at every restored boot,
+  steps mode); then deepin (its own run, drive unlock; its rollback entry, typed
   and then a question to leave alone, isn't booted), SteamOS (its own run,
   no LUKS; its other slot isn't booted: `reboot-other` is no driver step),
   GNOME OS (its own run, its TPM2 token unlocks: unlock `own`; steps mode, as
@@ -457,7 +458,7 @@ Then, in order:
 
 0. **Read-only checks and the tools** (the session, no wipe):
    - each lane: `backshot1 --on LANE where`, `drive-info`, `entries` (the
-     baseline count), `list` (KaOS's, deepin's and SteamOS's runs on the x13's drive,
+     baseline count), `list` (KaOS's, deepin's, SteamOS's and Nitrux's runs on the x13's drive,
      TUXEDO's on g3's, KDE Linux's on the A100's);
    - the tools: HoltTest2's static build of main's head and the promoted
      rustic-bko, into `~/backotter-work/bs1all/tools-STAMP/` with
@@ -1036,7 +1037,7 @@ unattended stretch, now per lane.
   no `~/backotter-work/backshot1-runs/`: the REST runs so far were driven
   from Bigfoot, the controller now (decision 5); what it needs by hand is
   in the README ("BackShot1All", "On Bigfoot"). KaOS's, TUXEDO's, deepin's,
-  SteamOS's and KDE Linux's records come from their testbeds' drives by
+  SteamOS's, KDE Linux's and Nitrux's records come from their testbeds' drives by
   `save-run`; if a stick was written anew since, they wait.
 - **OS branches** that still edit the old table (those not merged yet)
   will conflict with this file at their merge: their row is rows.json's (drop

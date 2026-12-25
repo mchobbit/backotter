@@ -277,7 +277,7 @@ fn parrot_guest() {
     // key (or, that gone, the passphrase asked for), then the temporary
     // key removed; the passphrase's keyslot stays.
     let add = bt
-        .find(&format!("cryptsetup open --test-passphrase --key-file=/mnt/bko-target/crypto_keyfile.bin /dev/vdb2 2>/dev/null; s=$?; case $s in 0) : ;; 2) if [ -e {tmp} ]; then cryptsetup luksAddKey --key-file={tmp} /dev/vdb2 /mnt/bko-target/crypto_keyfile.bin; else cryptsetup luksAddKey /dev/vdb2 /mnt/bko-target/crypto_keyfile.bin; fi || exit ;; "))
+        .find(&format!("sh -c '{}cryptsetup open --test-passphrase --key-file=\"$k\" /dev/vdb2 2>/dev/null; s=$?; case $s in 0) : ;; 2) if [ -e {tmp} ]; then cryptsetup luksAddKey --key-file={tmp} /dev/vdb2 \"$k\"; else cryptsetup luksAddKey /dev/vdb2 \"$k\"; fi || exit ;; ", super::key_or_fail_kept("/crypto_keyfile.bin", &name, "/dev/vdb2", crate::keylink::Kept::TempOr("the passphrase GRUB asks for", None))))
         .expect(&bt);
     // No swap, so no resume= to keep: plain update-initramfs.
     let initramfs = bt
@@ -347,7 +347,7 @@ fn parrot_guest() {
     );
     let bt = plan_text_of(b.stage(Stage::Boot));
     let add = bt
-        .find(" 2) cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb2 /mnt/bko-target/crypto_keyfile.bin ;; ")
+        .find(&format!(" 2) cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb2 \"$k\" || {} ;; ", super::given_add_failed("/root/disk-passphrase", &name, "/dev/vdb2", "/crypto_keyfile.bin")))
         .expect(&bt);
     let initramfs = bt
         .find("chroot /mnt/bko-target update-initramfs -u -k all\n")

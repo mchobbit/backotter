@@ -122,6 +122,14 @@
 # /home and /root are empty directories, and its /etc only has fstab.  They
 # are overlays of layers in both filesystems and binds of /persistent's;
 # vm-chroot puts them together.
+# Nitrux 7 (docs/design/nitrux.md: nitrux7), found by ID=nitrux in the root's
+# os-release: its fstab names /, /home and /var/lib by their LUKS mappings
+# (Calamares' /dev/mapper/luks-UUID), each taken here as the volume --key
+# opened from the crypttab line of that name.  MOUNTPOINT gets the four
+# filesystems bko-holt's dump lists: NX_ROOT at / as it is on disk (the
+# running system's /media/root-ro; overlayroot's / is a tmpfs over it),
+# NX_HOME at /home, NX_VAR_LIB at /var/lib and the ESP at /boot/efi; one
+# missing fails the mount.
 # EasyOS (docs/design/easyos.md: easyos), found by a FAT partition of an MBR
 # disk whose limine.conf names wkg_uuid=UUID, UUID an ext4 partition of the
 # same disk: there is no root filesystem (/ is an overlay the initrd makes of
@@ -725,6 +733,8 @@ resolve() {
     local spec=$1 p k
     # A logical volume by one of the guest's own names for it (above).
     [[ -n ${lvdev[$spec]:-} ]] && { echo "${lvdev[$spec]}"; return; }
+    # Nitrux: a LUKS volume by the guest's own mapping name (crypt_mapped).
+    if [[ -n ${nitrux:-} && $spec == /dev/mapper/* ]] && p=$(crypt_mapped "${spec#/dev/mapper/}"); then echo "$p"; return; fi
     # fstab(5)'s octal escapes (a space is \040: debian13-hostile's
     # PARTLABEL=data,\040"x"), and udev's \xNN in a /dev/disk/by-* name.
     if [[ $spec == *\\* ]]; then
@@ -764,6 +774,22 @@ print(re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), s) if s
         esac
     done
     return 1
+}
+# Nitrux (docs/design/nitrux.md, "HoltTest (N4)"; nitrux, set below once /
+# is mounted): its installer's fstab names /, /home and /var/lib by their
+# LUKS mappings, Calamares' /dev/mapper/luks-UUID, which are the guest's
+# names, not this host's (open_luks names them vm-mount-PID-PARTITION).
+# crypt_mapped NAME: the volume open_luks opened for the guest's crypttab
+# line NAME (its source resolved among this image's partitions), on stdout;
+# fails when there is none.
+crypt_mapped() {
+    local tab src p
+    tab=$(guest_file "$mp" /etc/crypttab) || return 1
+    src=$(awk -v n="$1" '!/^[[:space:]]*(#|$)/ && $1 == n { print $2; exit }' "$tab")
+    [[ -n $src && $src != /dev/mapper/* ]] || return 1
+    p=$(resolve "$src") || return 1
+    [[ $(blkid -s TYPE -o value "$p" 2>/dev/null || true) == crypto_LUKS && -b /dev/mapper/vm-mount-$$-${p##*/} ]] || return 1
+    echo "/dev/mapper/vm-mount-$$-${p##*/}"
 }
 
 # mount_fs DEVICE TARGET [OPTIONS]; read-only mounts must not replay a
@@ -1715,6 +1741,7 @@ if [[ ${VM_MOUNT_CRYPTTAB:-} == 1 ]]; then
         lvdev[/dev/mapper/$name]=$p
     done < <(awk '!/^[[:space:]]*(#|$)/ { print $1, $2 }' "$crypttab")
 fi
+# t2-only-end
 # t2-only: kylin
 # openKylin (docs/design/openkylin.md "HoltTest guest"): its fstab mounts
 # /data (and /backup, below) on the running deployment's root, and the tree
@@ -1757,6 +1784,11 @@ fi
 # deepin (above): its ESP is noauto, and its fstab's binds are not of the tree.
 deepin=""
 if [[ $fstab_file == "$mp/etc/fstab" && -d $mp/ostree/deploy/deepin/deploy ]] && [[ -n $(fstab_line "$fstab_file" /persistent) ]]; then deepin=yes; fi
+# Nitrux (crypt_mapped, above): NX_ROOT is / as it is on disk, the real root
+# (overlayroot's tmpfs upper is a running system's only).
+nitrux=""
+if [[ $fstab_file == "$mp/etc/fstab" ]] && osr=$(guest_file "$mp" /etc/os-release || guest_file "$mp" /usr/lib/os-release) &&
+    grep -qxE 'ID="?nitrux"?' "$osr"; then nitrux=yes; fi
 while read -r spec target type options; do
     if [[ -n $deepin ]]; then
         [[ ,$options, != *,bind,* ]] || continue
@@ -1790,6 +1822,7 @@ if [[ ${VM_MOUNT_CRYPTTAB:-} == 1 ]]; then
         mountpoint -q "$mp$target" || { undo; die "VM_MOUNT_CRYPTTAB=1: fstab's $target ($spec) isn't mounted (above)"; }
     done < <(awk '!/^[[:space:]]*(#|$)/ { print $1, $2, $3, $4 }' "$fstab_file")
 fi
+# t2-only-end
 # t2-only: kylin
 # openKylin's /backup (kylin's backup tool's LV), fstab's noauto: bko-holt
 # dump backs it up at /backup by a mount hint (holt/src/report/sources.rs,
@@ -1813,6 +1846,12 @@ if [[ -n $deepin ]]; then
     done
     deepin=$(python3 -I "$(dirname "$(realpath "$0")")/ostree_paths.py" deepin "$mp" | sed -n 's/^deployment //p') && [[ -n $deepin ]] ||
         { undo; die "deepin: its default deployment can't be put together (above)"; }
+fi
+# Nitrux: the four filesystems bko-holt's dump lists, or none.
+if [[ -n $nitrux ]]; then
+    for t in home var/lib boot/efi; do
+        mountpoint -q "$mp/$t" || { undo; die "Nitrux: /$t isn't mounted: its filesystem isn't on this image, or its LUKS volume isn't open (--key)"; }
+    done
 fi
 
 # TrueNAS (docs/design/truenas.md): what its middleware and a backup of the
@@ -1935,6 +1974,7 @@ if [[ -n $gnomeos_root ]]; then
     if [[ -n $gnomeos_usr ]]; then u="/usr of version $gnomeos_usr (dm-verity, read-only)"; else u="no /usr (VM_MOUNT_GNOMEOS_USR=no)"; fi
     echo "GNOME OS: the root's btrfs top level at /, the ESP at /boot, $u; /etc is its overlay's upper alone (vm-chroot puts it together)"
 fi
+[[ -z $nitrux ]] || echo "Nitrux: NX_ROOT at / (the real root: no overlayroot), NX_HOME at /home, NX_VAR_LIB at /var/lib, the ESP at /boot/efi"
 [[ -z $deepin ]] || echo "deepin: Roota at /, _dde_data at /persistent; the default deployment is $deepin; /usr, /opt, /etc, /var, /home and /root are put together at boot (vm-chroot does it)"
 [[ -z $steamos ]] || echo "SteamOS: slot $steamos_self at /, slot $steamos_other at /var/mnt"
 [[ -z $snapcore ]] || echo "Ubuntu Core: no root filesystem; the gadget's four partitions at /run/mnt/{ubuntu-seed,ubuntu-boot,ubuntu-save,data} on a read-only tmpfs"

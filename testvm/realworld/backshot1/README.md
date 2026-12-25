@@ -2425,6 +2425,48 @@ the raw partitions, and:
   it stays, named.  If the ESP isn't mounted at `/boot`, the file can't be
   seen: own and `--luks-off` stop there, changing nothing.
 
+## Nitrux: NX Overlayroot and NUTS
+
+docs/design/nitrux.md.  `/` is an overlay (source `overlayroot`) whose lower,
+the real root (XFS on LUKS), is mounted read-only at `/media/root-ro`, and
+whose upper is a tmpfs: what this boot changes under `/` is gone at the next
+one.  bs1-adopt writes its own changes through into the real root
+(`overlayroot_persist`).  `is_overlayroot` in bs1-common tells it, for every
+step:
+
+- **The tree** is the layout's: the real root at `/` from `/media/root-ro`,
+  the ESP, `/home` and `/var/lib`; never the merged `/` nor the upper.  The
+  root-on-disk checks (preflight, verify) ask for `/media/root-ro`.  The
+  baseline's `fstab` is the real root's (the running one is overlayroot's
+  rewrite), and `overlayroot.txt` records the kernel line's `overlayroot=`
+  and the real root's filesystem, which verify wants again.
+- **NUTS** has no service or timer to hold: only a person starts an update.
+  The preflight, phase 1 and verify stop while it is at work (its agent,
+  an `overlayroot-chroot`, `xfsdump`, its lock with `nuts-helper` alive) or
+  while an update it installed waits for its reboot (`nuts_busy`); a stale
+  lock and a real root left read/write are warnings.  Phase 1 fails if NUTS
+  ran during the backup (`nuts-before.txt`, `nuts-after.txt`).  Don't start
+  an update on the testbed during a run.
+- **Unlocking** is attended (family A): GRUB asks for the root's
+  passphrase, since `/boot` is inside it.
+- **verify** looks for the restore's log at
+  `/media/root-ro/var/log/bko-holt`; the restored boot's upper starts empty,
+  and nothing compares it.
+- **OpenRC, not systemd**: PID 1 is OpenRC's, and `/usr/bin/systemctl` is a
+  Python stand-in (docker-systemctl-replacement), whose `is-system-running`
+  says `offline`.  Every step takes systemd for there only when it is PID 1
+  (`is_systemd_booted` in bs1-common, by `pid1_name`, as `--detach` asks),
+  so "the boot finished" and "no unit fails" are n/a, as on any init they
+  can't judge.  A baseline from before this whose `failed-units-by.txt`
+  says `systemd` is n/a too, and the log line says why.
+- **No package database**: the installer's undebianize removed dpkg's, and
+  `dpkg-query` is a script of Nitrux's that prints a refusal banner whose
+  art changes each run.  `package_list` says so and records `nitrux
+  VERSION_ID` (os-release, or the real root's) instead.  A baseline from
+  before this whose `packages.txt` holds that banner ("is not supported on
+  the host system") makes "the package list is unchanged" n/a; any other
+  difference still fails.
+
 ## Raw volumes: Nobara's nobara_reserve
 
 Nobara 44's installer makes `nobara_reserve`, a read-only LV with no file

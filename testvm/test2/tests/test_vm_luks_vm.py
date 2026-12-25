@@ -493,7 +493,7 @@ class KylinLacks(unittest.TestCase):
 
     def test_ht1_checks_it_in_verify(self):
         text = HT1.read_text()
-        verify = text[text.index("phase_verify() {"):]
+        verify = text[text.index("\nverify_tree() {"):]
         verify = verify[:verify.index("\n}\n")]
         call = "# t2-only: kylin\n        kylin_lacks_check\n# t2-only-end\n"
         self.assertIn(call, verify)

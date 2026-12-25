@@ -253,6 +253,7 @@ class Wiring(Tree):
 mp={root} root=/dev/r fstab_file={root}/etc/fstab legacy_root= ostree_dep=
 {line}
 subvol_opts() {{ cat >/dev/null; }}
+guest_file() {{ [[ -f $1$2 ]] && echo "$1$2"; }}
 resolve() {{ [[ $1 == UUID=* ]] && echo "/dev/${{1#UUID=}}"; }}
 mount_fs() {{ echo "$1 ${{2#"$mp"}}"; }}
 {loop}echo "deepin=$deepin"

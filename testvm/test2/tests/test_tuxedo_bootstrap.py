@@ -938,7 +938,7 @@ class Guest(unittest.TestCase):
         # copies of uefi-vars.fd with --no-secure-boot (GVARS), and reads its
         # vm-run-options and id_ed25519 from ~/backotter-work/vms/GUEST.
         ht1 = (TESTVM / "holttest1d" / "ht1.sh").read_text()
-        for f in ("console-passphrase", 'gkey=$W/vms/$G/id_ed25519', '$W/vms/$G/vm-run-options', "W=/home/m/backotter-work",
+        for f in ("console-passphrase", 'gkey=$GD/id_ed25519', '$GD/vm-run-options', "W=/home/m/backotter-work",
                   '--guest-vars) d=${o[++i]}', "devpath=Partition\\(", '" --no-secure-boot "'):
             self.assertIn(f, ht1)
 

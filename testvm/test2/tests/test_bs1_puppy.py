@@ -108,15 +108,19 @@ class NoSystemd(Common):
     def setUp(self):
         super().setUp()
         exe(self.bin / "systemctl", f"#!/bin/sh\necho \"systemctl $*\" >>{self.log}\necho bad.service\n")
+        # Even were systemd PID 1 (is_systemd_booted), Puppy is Puppy.
+        (self.t / "pid1").mkdir()
+        (self.t / "pid1" / "comm").write_text("systemd\n")
+        self.sd = f'PID1="{self.t}/pid1"\n{function(COMMON, "pid1_name")}{function(COMMON, "is_systemd_booted")}'
 
     def test_failed_units_and_snapshotters(self):
-        r = self.bash(self.common("failed_units", "hold_snapshotters", pre="SNAPSHOTTERS=snapper-timeline")
+        r = self.bash(self.common("failed_units", "hold_snapshotters", pre="SNAPSHOTTERS=snapper-timeline\n" + self.sd)
                       + "failed_units\nhold_snapshotters\n")
         self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
         self.assertEqual(self.logged(), [])
 
     def test_elsewhere_as_before(self):
-        r = self.bash(self.common("failed_units", pupstate=None) + "failed_units")
+        r = self.bash(self.common("failed_units", pupstate=None, pre=self.sd) + "failed_units")
         self.assertEqual(r.stdout, "bad.service\n", r.stderr)
 
     def settled(self, script):
@@ -267,7 +271,7 @@ class Scripts(unittest.TestCase):
 
     def test_common_gates(self):
         t = COMMON.read_text()
-        self.assertIn("if is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy || is_easyos; then", t)
+        self.assertIn("if is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy || is_easyos || is_overlayroot; then", t)
         self.assertRegex(t, r'(?m)^PUPSTATE=/etc/rc\.d/PUPSTATE$')
         self.assertRegex(t, r'(?m)^PUPPY_SAVE_AT=/initrd/mnt/dev_save$')
 

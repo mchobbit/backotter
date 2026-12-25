@@ -93,7 +93,7 @@ class Mounts(Case):
         lines = [next(x for x in VM_MOUNT.splitlines() if x.startswith(f"{n}() {{")) for n in ("fstab_line", "subvol_opts", "die")]
         script = "\n".join([
             "set -euo pipefail",
-            f"mp={mp} fstab_file={mp}/etc/fstab legacy_root= TAGS={self.t}/tags LOG={log}",
+            f"mp={mp} fstab_file={mp}/etc/fstab legacy_root= ostree_dep= TAGS={self.t}/tags LOG={log}",
             "root=/dev/mapper/vm-mount-$$-nbd0p3",
             f"parts=({' '.join(parts or self.TAGS)})", 'parts=("${parts[@]//PID/$$}")',
             "declare -A lvdev=() raid_uuid=()",

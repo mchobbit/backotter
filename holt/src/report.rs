@@ -3745,7 +3745,13 @@ pub fn build_with(
             v
         })
         .collect();
-    let fstab_entries = sys.read("/etc/fstab").map(|t| mounts::parse_fstab(&t));
+    // Nitrux under NX Overlayroot (crate::nitrux): /etc/fstab is
+    // overlayroot's rewrite; the installer's, crypttab and dmcrypt are the
+    // real root's, at /media/root-ro.
+    let real_etc = |p: &str| crate::nitrux::real_path(os, &mountinfo, p);
+    let fstab_entries = sys
+        .read(&real_etc("/etc/fstab"))
+        .map(|t| mounts::parse_fstab(&t));
     // Each entry's device, and why where more than one holds its name: the
     // one `resolves_to` and the backup sources both go by.
     let fstab_noted: Vec<(&mounts::FstabEntry, Option<String>, Option<Ambiguous>)> = fstab_entries
@@ -4148,6 +4154,22 @@ pub fn build_with(
             .find(|d| d.b.name == name)
             .and_then(Dev::fs_uuid)
     });
+    // Nitrux (crate::nitrux): NX_ROOT read at /media/root-ro as `/`, the
+    // binds at /Users and /System left out.
+    let nitrux = crate::nitrux::read(sys, os, &mountinfo, &mut sources, &|name| {
+        let d = devs.iter().find(|d| d.b.name == name);
+        // The LUKS container it's opened from, if it is.
+        let under = d
+            .filter(|d| d.b.slaves.len() == 1)
+            .and_then(|d| devs.iter().find(|u| u.b.name == d.b.slaves[0]))
+            .filter(|u| u.fs_type().as_deref() == Some("crypto_LUKS"));
+        crate::nitrux::Fs {
+            uuid: d.and_then(Dev::fs_uuid),
+            label: d.and_then(Dev::fs_label),
+            fstype: d.and_then(Dev::fs_type),
+            luks: under.and_then(Dev::fs_uuid),
+        }
+    });
     let want_luks: Vec<String> = snapcore
         .as_ref()
         .map(|sc| sc.luks.clone())
@@ -4164,6 +4186,14 @@ pub fn build_with(
             .collect();
         let luks2 = crate::luksheader::luks2_names(&[&disks, &md, &dm]);
         crate::deepin::header_note(sys, &luks2, &kept);
+    }
+    if nitrux.is_some() {
+        let kept: Vec<String> = luks_headers
+            .iter()
+            .filter_map(|h| h.str_at(&["device"]).map(str::to_string))
+            .collect();
+        let luks2 = crate::luksheader::luks2_names(&[&disks, &md, &dm]);
+        crate::nitrux::header_note(sys, &luks2, &kept);
     }
     if let Some(g) = gnomeos.as_mut() {
         g.require_headers(
@@ -4235,7 +4265,7 @@ pub fn build_with(
         let from: Vec<Value> = sources.iter().map(BackupSource::to_json).collect();
         let lines = fstab_resolved.iter();
         let lines: Vec<Value> = lines.map(|(e, d)| e.to_json(d.as_deref())).collect();
-        let tab = mounts::parse_crypttab(&sys.read("/etc/crypttab").unwrap_or_default());
+        let tab = mounts::parse_crypttab(&sys.read(&real_etc("/etc/crypttab")).unwrap_or_default());
         let tab = tab.iter();
         let tab: Vec<Value> = tab
             .map(|e| e.to_json(ctx.resolve(sys, &e.device).as_deref()))
@@ -4290,7 +4320,7 @@ pub fn build_with(
     crate::qubes::warn_unmounted_lvs(sys, &lvm, &dm, &lvs, only, qubes.as_ref(), dom0);
     warn_unbuildable(sys, &[&disks, &md, &dm], &luks_headers, &fstab_resolved);
     warn_unread_vgs(sys, &[&disks, &md, &dm], &lvm);
-    let crypttab: Value = match sys.read("/etc/crypttab") {
+    let crypttab: Value = match sys.read(&real_etc("/etc/crypttab")) {
         Some(t) => Value::Arr(
             mounts::parse_crypttab(&t)
                 .iter()
@@ -4331,7 +4361,7 @@ pub fn build_with(
     // removable device, or under a key mode dmcrypt refuses, isn't looked
     // for), and what wasn't a plain setting.  Left out when
     // the file has nothing but comments (the package's stock file).
-    let dmcrypt: Option<Value> = sys.read("/etc/conf.d/dmcrypt").and_then(|t| {
+    let dmcrypt: Option<Value> = sys.read(&real_etc("/etc/conf.d/dmcrypt")).and_then(|t| {
         let (entries, other) = mounts::parse_dmcrypt(&t);
         if entries.is_empty() && other.is_empty() {
             return None;
@@ -4620,6 +4650,7 @@ pub fn build_with(
     let boot = crate::qubes::add_to_boot(boot, crate::qubes::xen_json(sys));
     let boot = crate::sysupdate::add_to_boot(boot, sysupdate.as_ref());
     let boot = crate::deepin::add_to_boot(boot, deepin.as_ref());
+    let boot = crate::nitrux::add_to_boot(boot, nitrux.as_ref());
     let boot = cbm_esps(boot, &ctx, sys, &packages, &fstab_resolved);
     let boot = mark_gpt_auto_esps(boot, sys, &packages, &fstab_resolved);
     // The keyboard and the time zone (crate::keyboard, crate::tz; RT10l).

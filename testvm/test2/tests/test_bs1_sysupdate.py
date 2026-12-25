@@ -475,7 +475,7 @@ class TestCommon(unittest.TestCase):
         self.assertNotIn("fwupd", m.group(1))
         self.assertRegex(t, r'(?m)^UPDATER_DAEMONS="systemd-sysupdated fwupd"')
         self.assertRegex(t, r'(?m)^SYSUPDATE_MASK="[^"]*fwupd\.service')
-        self.assertIn("if is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy || is_easyos; then", t)
+        self.assertIn("if is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy || is_easyos || is_overlayroot; then", t)
 
     def test_package_list(self):
         su = self.bin / "systemd-sysupdate"

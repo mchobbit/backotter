@@ -304,6 +304,15 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // Rolling, Arch-based.
     ("cachyos", "", "CachyOS"),
     ("void", "", "Void Linux"),
+    // Nitrux 7 (ID=nitrux, ID_LIKE=linux, VERSION_ID="7.0.0"): Debian
+    // testing underneath with no dpkg database (its installer's undebianize
+    // removes it), OpenRC, an XFS root and f2fs /home and /var/lib each in
+    // LUKS2, the root read-only under NX Overlayroot's tmpfs overlay
+    // (crate::nitrux).  The backup is the real filesystems at their own
+    // places, restored with nothing regenerated and no chroot
+    // (load/nitrux.rs, docs/design/nitrux.md).  By the major (decision 1);
+    // a Nitrux whose overlay isn't that layout is refused by dump.
+    ("nitrux", "7", "Nitrux 7"),
     ("nixos", "26", "NixOS 26.05"),
     // A store system as NixOS is (crate::store), rolling between releases
     // (guix pull): os-release has no VERSION_ID (docs/design/guix.md,
@@ -868,6 +877,7 @@ pub(crate) mod tests {
         assert!(supported("anduinos", "2"));
         assert!(supported("kali", "2026.4"));
         assert!(supported("parrot", "7.5"));
+        assert!(supported("nitrux", "7.0.0"));
         assert!(supported("kde-linux", "202611"));
         assert!(supported("steamos", "3.7"));
         assert!(supported("org.gnome.os", "51"));
@@ -1093,6 +1103,25 @@ pub(crate) mod tests {
             "ID=deepin\nVERSION_ID=\"23\"\n",
             "ID=Deepin\nVERSION_ID=\"20.9\"\n",
             "ID=uos\nID_LIKE=deepin\nVERSION_ID=\"25\"\n",
+        ] {
+            assert!(check_supported(Some(&parse(t))).is_err(), "{t}");
+        }
+    }
+
+    /// Nitrux 7.0.0's os-release (its ISO's squashfs and run 7's installed
+    /// system alike; docs/design/nitrux.md).
+    #[test]
+    fn nitrux() {
+        let o = parse(crate::scenarios::nitrux::OS_RELEASE);
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(crate::nitrux::is_nitrux(Some(&o)));
+        assert!(supported_names().contains("Nitrux 7"));
+        // By the major (decision 1); not 6, nor another system by its likeness.
+        assert!(check_supported(Some(&parse("ID=nitrux\nVERSION_ID=\"7.1.0\"\n"))).is_ok());
+        for t in [
+            "ID=nitrux\nVERSION_ID=\"6.0.0\"\n",
+            "ID=nitrux\nVERSION_ID=\"8.0.0\"\n",
+            "ID=debian\nID_LIKE=nitrux\nVERSION_ID=\"7\"\n",
         ] {
             assert!(check_supported(Some(&parse(t))).is_err(), "{t}");
         }

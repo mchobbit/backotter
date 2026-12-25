@@ -974,6 +974,29 @@
    "prompts": 1
   },
   {
+   "id": "lib-nitrux-x13",
+   "os": "Nitrux 7.0.0",
+   "stack": "NX Overlayroot (tmpfs upper over the XFS real root at /media/root-ro): ESP, LUKS2 argon2id on root, /home and /var/lib, GRUB cryptodisk, OpenRC; family A",
+   "kind": "library",
+   "run": "nitrux-7.0.0-20261215-205248",
+   "origin_serial": "214532A60C34",
+   "lane": "x13",
+   "attended": true,
+   "unlock": "attended",
+   "extra_checks": [
+    "luks-uuid"
+   ],
+   "est_min": 32,
+   "notes": "Not in the old table (x13 pass 2026-12-16: phase2 0 differences, verify PASS with 3 n/a, 175347 files compared; nitrux.md, \"BackShot1 on x13\"). Already on the REST server; its record is on the x13's drive (label bs1-x13) and Bigfoot's controller: the lane's save-run copies it here. Installed by nitrux-bootstrap.sh; no bootstrap row (decision 1). Typed at every restored boot: GRUB asks once (the initramfs opens /home and /var/lib), so wait-host waits at the prompt until a person types. Its verify needs 6b142046 (OpenRC isn't systemd; no dpkg database). est., from that run's timestamps (the testbed's clock): A 12 (stick 2, plan 1, restore 6: 21:06:08 to phase2's PASS at 21:11:29, boot and verify 3: verify3 took 42 s, 02:03:10-02:03:52; the first verify's 5 min wait for systemctl's state is gone since 6b142046) + B 20 (preflight and phase 1 8, 20:52:48-21:00:19, its backup 57 s, then as A).",
+   "mode": "steps",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "prompts": 1,
+   "import": "none"
+  },
+  {
    "id": "lib-deepin-x13",
    "os": "deepin 25.3.0",
    "stack": "immutable (ostree checkouts and overlays on / and /persistent): 300M ESP, 4G ext4 /boot, LUKS2 System > LVM (swap, Roota, _dde_data, ext4), shim+GRUB; family D in place of deepin's usec-askpass",

@@ -180,6 +180,9 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   EndeavourOS, Manjaro, Garuda Linux, BigLinux, Alpine Linux 3, AerynOS, Solus 4, Void Linux (also on a ZFS root with ZFSBootMenu, its boot environments), Chimera Linux,
   Parrot OS 7 (any 7.x, Debian 13 trixie underneath; its Calamares install, LUKS1 with /boot inside, btrfs @ and @home; docs/design/parrot.md),
   KaOS (dinit, dracut, Limine; docs/design/kaos.md), Obarun Linux (66, mkinitcpio, GRUB; docs/design/obarun.md),
+  Nitrux 7 (its Calamares layout with UEFI boot, NX Overlayroot on or off: the real XFS root read
+  where overlayroot mounts it, never the tmpfs upper, restored with nothing regenerated;
+  refused while NUTS applies an update; `src/nitrux.rs`, `src/load/nitrux.rs`, docs/design/nitrux.md),
   Gentoo Linux, MocaccinoOS (luet, mocaccino-dracut, GRUB from a LUKS1 root), PikaOS 4, Kali Linux, KDE Linux (its testing edition, RootFSv3 with etc-mstack only, `src/sysupdate.rs`,
   docs/design/kde-linux.md), SteamOS 3 (any 3.x; its two A/B slots, `src/steamos.rs`,
   docs/design/steamos.md), GNOME OS 51 (its systemd-sysupdate A/B `/usr`,

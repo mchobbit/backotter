@@ -488,7 +488,7 @@ class QueueCantWhy(unittest.TestCase):
         firmware options), HOSTSBV is sbverify where root's PATH has it, and the runner's start
         line says which."""
         q, h = rd(QUEUE), rd(os.path.join(HT, "ht1.sh"))
-        self.assertIn('read -ra o < "$W/vms/$G/vm-run-options"', h)
+        self.assertIn('read -ra o < "$GD/vm-run-options"', h)
         self.assertIn('mok=0; [[ " ${fw[*]} " == *" --mok "* ]] && mok=1', h)
         self.assertIn('sbverify --cert "$pem" "$f"', h)
         self.assertIn('read -ra o < "$W/vms/$1/vm-run-options"; [[ " ${o[*]-} " == *" --mok "* ]]', q)

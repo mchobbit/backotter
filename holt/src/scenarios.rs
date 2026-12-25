@@ -51,6 +51,7 @@ mod mint27;
 mod mocaccino;
 mod mountviews;
 mod neon;
+pub(crate) mod nitrux;
 mod nobara;
 mod not_in_backup;
 mod obarun;
@@ -1138,6 +1139,7 @@ const DUMPS: &[Dump] = &[
     ("mint27", mint27::mint27_dump),
     ("deepin", deepin::deepin_dump),
     ("deepin_plain", deepin::deepin_plain_dump),
+    ("nitrux", nitrux::nitrux_dump),
     ("slackware15", || {
         run(&slackware::slackware15(), true, FakeRunner::default())
     }),

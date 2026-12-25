@@ -7399,7 +7399,7 @@ fn no_step_shows_the_repositorys_password() {
         ),
         (
             "rclone::smb,host=hyrule,pass=Tr1f@0rce w1sdom:castle",
-            "rclone::smb,host=hyrule,pass=REDACTED:castle",
+            "rclone::smb,host=hyrule,pass=REDACTED",
         ),
     ];
     let dump = |guest: &str| {
@@ -11461,7 +11461,6 @@ fn sfdisk_script_refuses_what_would_break_a_line() {
         bootable: false,
         extended: false,
         logical: false,
-        in_place: None,
         content: Value::Null,
     };
     let disk = |kind: TableKind, id: Option<&str>, p: Part| Disk {
@@ -11563,7 +11562,6 @@ fn sfdisk_script_keeps_a_gpts_tail_on_a_bigger_disk() {
             bootable: false,
             extended: false,
             logical: false,
-            in_place: None,
             content: Value::Null,
         }],
         content: Value::Null,
@@ -11638,7 +11636,6 @@ fn sfdisk_names_set_from_argv() {
             bootable: false,
             extended: false,
             logical: false,
-            in_place: None,
             content: Value::Null,
         })
         .collect();

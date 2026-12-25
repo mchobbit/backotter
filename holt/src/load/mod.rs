@@ -948,9 +948,13 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                 }
                 o.json = true;
             }
-            s if s.starts_with('-') => return Err(format!("unknown argument {s:?}")),
+            s if s.starts_with('-') => {
+                let s = crate::redact::address::refused(s);
+                return Err(format!("unknown argument {s:?}"));
+            }
             s => {
                 if layout.is_some() {
+                    let s = crate::redact::address::refused(s);
                     return Err(format!("one layout file only, not also {s:?}"));
                 }
                 layout = Some(s.to_string());
@@ -1006,6 +1010,7 @@ pub fn cap_from_env(o: &mut Options) -> Result<(), String> {
 }
 
 pub fn main(args: &[String]) -> u8 {
+    let _ = plan::KNOWN.set(crate::redact::address::Known::of(args));
     let (mut code, mut err) = or_panicked(|| main_inner(args));
     if let Some(e) = crate::print::lost() {
         err += &format!("bko-holt: standard output: {e}\n");

@@ -12,13 +12,12 @@ use crate::load::target::{self, System, TargetDisk};
 use crate::load::{Options, RUN_DIR, shell_quote as q};
 use crate::mounts::{self, Mount};
 use crate::sys::Sys;
-use std::borrow::Cow;
 
 /// The node of partition `n` of target disk `t` (a source partition of `d`).
 /// NetBSD names a GPT's partitions as wedges, dkN in the order it finds
 /// them: they're named by their wedge name (NAME=), which mount and newfs
-/// take: `wedge_names`, or in a table that stays `find_wedges`.  An MBR
-/// partition that holds a disklabel has no node of its own.
+/// take (`wedge_names`).  An MBR partition that holds a disklabel has no node
+/// of its own.
 pub fn part_node(fam: Family, d: &Disk, t: &str, n: u32) -> String {
     match fam {
         Family::FreeBsd | Family::DragonFly => match d.table.as_ref().map(|t| t.kind) {
@@ -33,10 +32,7 @@ pub fn part_node(fam: Family, d: &Disk, t: &str, n: u32) -> String {
             wedge_names(d)
                 .into_iter()
                 .find(|w| w.part.number == n)
-                .and_then(|w| match &w.part.in_place {
-                    Some(there) => there.clone().ok(),
-                    None => w.name,
-                }),
+                .and_then(|w| w.name),
         ) {
             (Some(TableKind::Gpt), Some(w)) => format!("NAME={w}"),
             _ => format!("/dev/{t}mbr{n}"),
@@ -191,61 +187,23 @@ pub fn wedge_clashes(
     out
 }
 
-/// Finds the wedge of each GPT partition of the NetBSD layout `l` on a target
-/// whose table this run leaves as it is: the one at its sectors there.
-/// `wedge_names` can't tell: an entry made since the dump, before one of the
-/// dump's with its GPT name, may have that name, and the dump's its GUID, or
-/// be gone.  So one that isn't in the table there, or has no wedge there, has
-/// no name; it keeps that of `wedge_names` only where dkctl doesn't say.
-pub(crate) fn find_wedges(
-    l: &mut Cow<'_, Layout>,
-    system: &System,
-    m: &target::Mapping,
-    sys: &Sys,
-) {
-    if m.partition_runs || Family::of_layout(&l.v) != Some(Family::NetBsd) {
-        return;
-    }
-    let gpt = |d: &Disk| d.table.as_ref().map(|t| t.kind) == Some(TableKind::Gpt);
-    for (src, tgt) in &m.pairs {
-        let i = l.disks.iter().position(|d| d.name == *src && gpt(d));
-        let (Some(i), Some(t)) = (i, system.disk(tgt)) else {
-            continue;
-        };
-        // (Nothing on a blank one to take for another, as on Haiku.)
-        if t.blank() {
-            continue;
-        }
-        let said = sys.run("dkctl", &[tgt, "listwedges"]).unwrap_or_default();
-        let wedge = |l: &str| {
-            let (_, name, at) = super::labelled::parse_wedges(l).pop()?;
-            let (_, sectors) = l.rsplit_once(" blocks at ")?.0.rsplit_once(", ")?;
-            Some((name, at, sectors.parse::<u64>().ok()?))
-        };
-        let wedges: Vec<(String, u64, u64)> = said.lines().filter_map(wedge).collect();
-        // Whether those are all: a name with a newline in it can't be read.
-        let head = |l: &str| {
-            let ends = [" wedges:", " wedge:", ": no wedges configured"];
-            ends.iter().any(|e| l.ends_with(e))
-        };
-        let all = !said.is_empty() && said.lines().all(|l| head(l) || wedge(l).is_some());
-        for p in &mut l.to_mut().disks[i].parts {
-            let there = wedges
-                .iter()
-                .find(|w| (w.1, w.2) == (p.start_lba, p.sectors));
-            p.in_place = match there {
-                _ if target::number_in_place(p, t).is_none() => {
-                    Some(Err(target::not_in_place(p, t)))
-                }
-                Some((name, _, _)) => Some(Ok(name.clone())),
-                None => all.then(|| {
-                    Err(format!(
-                        "NetBSD has no wedge of it (`dkctl {tgt} makewedges` looks for them again)"
-                    ))
-                }),
-            };
-        }
-    }
+/// Whether dkctl lists the wedges of `tgt`, which has the GPT of `d`, and one
+/// of `d`'s partitions isn't there by its name (`wedge_names`) at its sectors:
+/// the kernel can still have the wedges of an older table, and newfs and
+/// mount would go to one of those.
+pub(crate) fn stale_wedges(d: &Disk, tgt: &str, sys: &Sys) -> bool {
+    let said = sys.run("dkctl", &[tgt, "listwedges"]).unwrap_or_default();
+    let wedge = |l: &str| {
+        let (_, name, at) = super::labelled::parse_wedges(l).pop()?;
+        let (_, sectors) = l.rsplit_once(" blocks at ")?.0.rsplit_once(", ")?;
+        Some((name, at, sectors.parse::<u64>().ok()?))
+    };
+    let wedges: Vec<(String, u64, u64)> = said.lines().filter_map(wedge).collect();
+    !said.is_empty()
+        && wedge_names(d).into_iter().any(|w| {
+            w.name
+                .is_some_and(|n| !wedges.contains(&(n, w.part.start_lba, w.part.sectors)))
+        })
 }
 
 /// The node of the disklabel partition `src` of source disk `d` on target
@@ -2811,6 +2769,7 @@ mod tests {
         27_262_909,
         "AlpineBSD",
     );
+    const NONE: &str = "00000000-0000-0000-0000-000000000000";
     /// One made since the dump, in an entry that was empty, with ROOT's name.
     const NEW: Entry = (
         "bc000000-0000-4000-8000-000000000005",
@@ -2819,13 +2778,17 @@ mod tests {
         "AlpineBSD",
     );
 
-    /// alpinebsd's dump with an empty third entry, whose place NEW takes.
+    /// alpinebsd's dump with an empty third entry, whose place NEW takes, of a
+    /// disk with the entries EFI, SWAP and ROOT.
     fn alpinebsd_with_room() -> Layout {
         let mut v = alpinebsd().v;
         let parts = v.at_mut(&["storage", "disks", "0", "partitions"]);
         let parts = parts.and_then(Value::as_array_mut).unwrap();
-        parts[1].put("sectors", SWAP.2);
-        parts[2].put("number", 4_u64);
+        for (p, (n, e)) in parts.iter_mut().zip([(1_u64, EFI), (2, SWAP), (4, ROOT)]) {
+            p.put("number", n);
+            p.put("sectors", e.2);
+            p.put("uuid", e.0);
+        }
         Layout::from_json(v).unwrap()
     }
 
@@ -2840,18 +2803,25 @@ mod tests {
     }
 
     /// `load --only ONLY --erase` of L in place, on a disk with the GPT
-    /// entries NOW (none: a blank one) whose wedges dkctl says are SAID: the
-    /// steps of that stage, and the problems of the plan's steps.
+    /// entries NOW, by number (none: a blank one), whose wedges dkctl says are
+    /// SAID: the steps of that stage, and the plan's problems.
     fn on_wedges(
         l: &Layout,
-        now: &[Entry],
-        said: Option<&str>,
+        now: &[(u32, Entry)],
+        said: &str,
         only: crate::load::Stage,
     ) -> (Vec<String>, Vec<String>) {
         use crate::parttable::build::{GptSpec, write_gpt};
-        let ty = |i: usize| l.disks[0].parts[i.min(2)].ptype.as_str();
-        let part = |(i, e): (usize, &Entry)| (ty(i), e.0, e.1, e.1 + e.2 - 1, 0, e.3);
-        let parts = now.iter().enumerate().map(part).collect();
+        // (An entry of no type is empty.)
+        let part = |n: u32| match now.iter().find(|e| e.0 == n) {
+            Some((_, e)) => {
+                let ty = l.disks[0].parts[(n as usize - 1).min(2)].ptype.as_str();
+                (ty, e.0, e.1, e.1 + e.2 - 1, 0, e.3)
+            }
+            None => (NONE, NONE, 0, 0, 0, ""),
+        };
+        let parts = (1..=now.iter().map(|e| e.0).max().unwrap_or(0)).map(part);
+        let parts = parts.collect();
         let disk_guid = "bc000000-0000-4000-8000-000000000001";
         let mut img = vec![0; 1 << 20];
         if !now.is_empty() {
@@ -2863,245 +2833,138 @@ mod tests {
             .disk("sdq", "8:0", &img, 512)
             .file("/sys/block/sdq/size", "33554432\n");
         // (As NetBSD's scan names them.)
-        for (n, e) in (1..).zip(now) {
+        for (n, e) in now {
             t.partition(
                 "sdq",
                 &format!("sdq:{n}"),
                 &format!("8:{n}"),
-                n,
+                *n,
                 e.1,
                 e.2,
                 &[],
             );
         }
-        let r = FakeRunner::default();
-        let r = match said {
-            Some(said) => r.with("dkctl sdq listwedges", said),
-            None => r,
-        };
+        let r = FakeRunner::default().with("dkctl sdq listwedges", said);
         let sys = Sys::new(t.root(), Box::new(r), true);
         let mut o = opts();
         o.maps = vec![("ld0".into(), "sdq".into())];
         (o.only, o.erase) = (Some(only), vec!["sdq".into()]);
-        let b = crate::load::plan::check(l, &o, &sys).built;
-        let steps = b.stage(only).iter().map(|c| c.argv.join(" "));
-        let problems = b.problems.iter().map(ToString::to_string);
+        let p = crate::load::plan::check(l, &o, &sys);
+        let steps = p.built.stage(only).iter().map(|c| c.argv.join(" "));
+        // (Of the table and its wedges, not of tools this machine lacks.)
+        let problems = p.problems.iter().map(ToString::to_string);
+        let problems = problems.filter(|p| p.starts_with("ld0 -> /dev/sdq: "));
         (steps.collect(), problems.collect())
     }
 
-    /// A partition made since the dump, in an entry that was empty, with the
-    /// GPT name of a later one has that one's wedge name, and the later one
-    /// its GUID (found with QA 28).  On a table that stays each partition is
-    /// made and mounted on the wedge at its sectors, whatever its name.
+    /// A new partition can have the GPT name of one of the dump's, and so its
+    /// wedge name, and the kernel can still have the wedges of an older table
+    /// (QA 28).  So a run that leaves the table as it is needs the dump's
+    /// there, and its wedges; where dkctl doesn't say, only the table.
     #[test]
-    fn a_partition_in_place_is_the_wedge_at_its_sectors() {
+    fn a_table_that_stays_has_to_be_the_dumps_with_its_wedges() {
         use crate::load::Stage;
         let l = alpinebsd_with_room();
-        let wedges = [EFI, SWAP, NEW, (ROOT.0, ROOT.1, ROOT.2, ROOT.0)].map(|e| (e.3, e.2, e.1));
-        for (only, tool) in [(Stage::Format, "newfs "), (Stage::Mount, "mount -t ffs ")] {
-            let now = [EFI, SWAP, NEW, ROOT];
-            let (steps, problems) = on_wedges(&l, &now, Some(&listed(&wedges)), only);
-            let on: Vec<_> = steps.iter().filter(|c| c.starts_with(tool)).collect();
-            let root = |c: &&String| c.split(' ').any(|w| w == format!("NAME={}", ROOT.0));
-            assert!(on.len() == 1 && on.iter().all(root), "{on:?}: {problems:?}");
-        }
-    }
-
-    /// Where dkctl lists a disk's wedges and none is at a partition's place,
-    /// or its table has nothing there, the partition's name is no way to it:
-    /// a new one may have that, and would be formatted or mounted for it (QA
-    /// 28).  A step that needs the partition is refused, which says what is
-    /// there now.  By its name only where dkctl doesn't say.
-    #[test]
-    fn a_partition_with_no_wedge_at_its_place_is_refused() {
-        use crate::load::Stage;
-        const DATA: Entry = (
-            "bc000000-0000-4000-8000-000000000006",
-            6_291_490,
-            2_097_152,
-            "data",
-        );
-        const MORE: Entry = (
-            "bc000000-0000-4000-8000-000000000007",
-            10_485_760,
-            2_097_152,
-            "data",
-        );
-        let l = alpinebsd_with_room();
-        // Two partitions of one name, the second's wedge named by its GUID.
-        let mut two = l.v.clone();
-        let parts = two.at_mut(&["storage", "disks", "0", "partitions"]);
-        let parts = parts.and_then(Value::as_array_mut).unwrap();
-        let root = parts.pop().unwrap();
-        for (i, e) in [NEW, DATA, MORE].iter().enumerate() {
-            let mut p = root.clone();
-            p.put("name", format!("dk{}", i + 2));
-            p.put("number", i as u64 + 3);
-            for (k, x) in [("start_lba", e.1), ("sectors", e.2)] {
-                p.put(k, x);
-            }
-            for (k, x) in [("uuid", e.0), ("partlabel", e.3)] {
-                p.put(k, x);
-            }
-            parts.push(p);
-        }
-        let two = Layout::from_json(two).unwrap();
-        let at = |e: Entry, start: u64, sectors: u64| (e.0, start, sectors, e.3);
-        let by = |e: Entry| (e.3, e.2, e.1);
-        let guid = |e: Entry| (e.0, e.2, e.1);
-        let is = |e: &str| {
-            format!(
-                "dk2: the dump has it at sectors 6291490-33554398, and {e} there now on /dev/sdq, "
-            )
+        let dumps = vec![(1, EFI), (2, SWAP), (4, ROOT)];
+        let with = |more: (u32, Entry)| {
+            let mut t = dumps.clone();
+            t.retain(|e| e.0 != more.0);
+            t.push(more);
+            t
         };
-        let no_wedge = "dk2: NetBSD has no wedge of it ".to_string();
-        let (moved, small) = (at(ROOT, 10_485_760, 4096), at(ROOT, 6_291_490, 4096));
-        let big = at(ROOT, 4_194_338, 29_360_061);
-        let esp = at(EFI, 2048, 2_095_104);
-        let (format, mount, boot) = (Stage::Format, Stage::Mount, Stage::Boot);
+        let by = |e: Entry| (e.3, e.2, e.1);
+        let wedges = listed(&[by(EFI), by(SWAP), by(ROOT)]);
+        let table = Some("its partition table isn't the dump's");
+        let stale = Some("NetBSD's wedges of it aren't those of its partition table");
         let mut wrong = Vec::new();
-        for (what, l, now, said, onlys, want) in [
+        for (what, now, said, want) in [
+            ("the dump's", dumps.clone(), wedges.clone(), None),
+            ("dkctl doesn't say", dumps.clone(), String::new(), None),
             (
-                "root deleted, another of its name",
-                &l,
-                vec![EFI, SWAP, NEW],
-                listed(&[by(EFI), by(SWAP), by(NEW)]),
-                [format, mount],
-                Err(is("no partition is")),
-            ),
-            (
-                "root moved, another of its name",
-                &l,
-                vec![EFI, SWAP, NEW, moved],
-                listed(&[by(EFI), by(SWAP), by(NEW), guid(moved)]),
-                [format, mount],
-                Err(is("partition 4 (sectors 10485760-10489855) is")),
-            ),
-            (
-                "root resized, another of its name",
-                &l,
-                vec![EFI, SWAP, NEW, small],
-                listed(&[by(EFI), by(SWAP), by(NEW), guid(small)]),
-                [format, mount],
-                Err(is("partition 4 (sectors 6291490-6295585) is")),
-            ),
-            (
-                "root grown to its front",
-                &l,
-                vec![EFI, SWAP, big],
-                listed(&[by(EFI), by(SWAP), by(big)]),
-                [format, mount],
-                Err(is("partition 3 (sectors 4194338-33554398) is")),
-            ),
-            (
-                "two where root was",
-                &l,
-                vec![EFI, SWAP, small, moved],
-                listed(&[by(EFI), by(SWAP), by(small)]),
-                [format, mount],
-                Err(is(
-                    "partition 3 (sectors 6291490-6295585), partition 4 (sectors 10485760-10489855) are",
-                )),
-            ),
-            (
-                "another of root's name, and no wedge of root",
-                &l,
-                vec![EFI, SWAP, NEW, ROOT],
-                listed(&[by(EFI), by(SWAP), by(NEW)]),
-                [format, mount],
-                Err(no_wedge.clone()),
-            ),
-            (
-                "root's wedge is of an older table",
-                &l,
-                vec![EFI, SWAP, NEW, ROOT],
-                listed(&[by(EFI), by(SWAP), by(small)]),
-                [format, mount],
-                Err(no_wedge.clone()),
-            ),
-            (
-                "no wedges",
-                &l,
-                vec![EFI, SWAP, NEW, ROOT],
+                "a blank disk",
+                vec![],
                 "/dev/rsdq: no wedges configured\n".into(),
-                [format, mount],
-                Err(no_wedge),
+                None,
             ),
             (
-                "the first of two of one name deleted",
-                &two,
-                vec![EFI, SWAP, NEW, MORE],
-                listed(&[by(EFI), by(SWAP), by(NEW), by(MORE)]),
-                [format, format],
-                Err("dk3: the dump has it at sectors 6291490-8388641, and no partition is there now on /dev/sdq, ".into()),
+                "a new one of root's name",
+                with((3, NEW)),
+                listed(&[
+                    by(EFI),
+                    by(SWAP),
+                    by(NEW),
+                    (ROOT.0, ROOT.2, ROOT.1),
+                ]),
+                table,
             ),
             (
-                "the ESP resized",
-                &l,
-                vec![esp, SWAP, NEW, ROOT],
-                listed(&[by(esp), by(SWAP), by(NEW), guid(ROOT)]),
-                [boot, boot],
-                Err("dk0: the dump has it at sectors 34-2097185, and partition 1 (sectors 2048-2097151) is there now on /dev/sdq, ".into()),
+                "root moved",
+                with((4, (ROOT.0, 10_485_760, 4096, ROOT.3))),
+                wedges.clone(),
+                table,
             ),
             (
-                "the ESP resized, which a mount of root doesn't need",
-                &l,
-                vec![esp, SWAP, NEW, ROOT],
-                listed(&[by(esp), by(SWAP), by(NEW), guid(ROOT)]),
-                [mount, mount],
-                Ok(ROOT.0),
+                "root resized",
+                with((4, (ROOT.0, ROOT.1, 4096, ROOT.3))),
+                wedges.clone(),
+                table,
+            ),
+            (
+                "root deleted",
+                vec![(1, EFI), (2, SWAP)],
+                wedges.clone(),
+                table,
             ),
             (
                 "root's name changed",
-                &l,
-                vec![EFI, SWAP, NEW, (ROOT.0, ROOT.1, ROOT.2, "bsd")],
-                listed(&[by(EFI), by(SWAP), by(NEW), ("bsd", ROOT.2, ROOT.1)]),
-                [format, mount],
-                Ok("bsd"),
+                with((4, (ROOT.0, ROOT.1, ROOT.2, "bsd"))),
+                wedges.clone(),
+                table,
             ),
             (
-                "dkctl doesn't say",
-                &l,
-                vec![EFI, SWAP, NEW, ROOT],
-                String::new(),
-                [format, mount],
-                Ok("AlpineBSD"),
+                "another partition where root was",
+                with((4, (NEW.0, ROOT.1, ROOT.2, ROOT.3))),
+                wedges.clone(),
+                table,
             ),
             (
-                "a wedge's line can't be read",
-                &l,
-                vec![EFI, SWAP, NEW, ROOT],
-                listed(&[by(EFI), by(SWAP), ("Alpine\nBSD", ROOT.2, ROOT.1)]),
-                [format, mount],
-                Ok("AlpineBSD"),
+                "root's wedge is of an older table",
+                dumps.clone(),
+                listed(&[by(EFI), by(SWAP), (ROOT.3, 4096, ROOT.1)]),
+                stale,
             ),
             (
-                "a blank disk",
-                &l,
-                vec![],
+                "a wedge of root's name elsewhere",
+                dumps.clone(),
+                listed(&[by(EFI), by(SWAP), by(NEW)]),
+                stale,
+            ),
+            (
+                "no wedges",
+                dumps.clone(),
                 "/dev/rsdq: no wedges configured\n".into(),
-                [format, mount],
-                Ok("AlpineBSD"),
+                stale,
             ),
         ] {
-            for only in onlys {
-                let (steps, problems) = on_wedges(l, &now, Some(&said), only);
-                let on = |n: &str| {
-                    let node = format!("NAME={n}");
-                    steps.iter().any(|c| c.split(' ').any(|w| w == node))
-                };
-                let as_wanted = match &want {
-                    Ok(name) => problems.is_empty() && on(name),
-                    Err(why) => {
-                        let way = "with --erase /dev/sdq would make it anew, and lose what is on that disk now";
-                        problems.len() == 1
-                            && problems[0].starts_with(why.as_str())
-                            && problems[0].ends_with(way)
+            for only in [Stage::Format, Stage::Mount, Stage::Restore, Stage::Boot] {
+                let (steps, problems) = on_wedges(&l, &now, &said, only);
+                let as_wanted = match want {
+                    None => {
+                        let named = |c: &String| c.contains("NAME=AlpineBSD");
+                        problems.is_empty()
+                            && (steps.iter().any(named)
+                                || matches!(only, Stage::Restore | Stage::Boot))
                     }
+                    Some(why) => problems.len() == 1 && problems[0].contains(why),
                 };
                 if !as_wanted {
-                    let steps: Vec<_> = steps.iter().filter(|c| c.contains("NAME=")).collect();
                     wrong.push(format!("{what}, {only:?}: {problems:?}, {steps:?}"));
+                }
+            }
+            for only in [Stage::Status, Stage::Close, Stage::Partition] {
+                let problems = on_wedges(&l, &now, &said, only).1;
+                if !problems.is_empty() {
+                    wrong.push(format!("{what}, {only:?}: {problems:?}"));
                 }
             }
         }

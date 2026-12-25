@@ -2046,28 +2046,26 @@ in the environment, in a document or in an event.  Only their paths do.
    shell's `'...'`, a JSON string of either) ends at its closing quote,
    so a password typed with a space or a quote in it is redacted whole.
    So is one with a `/`, `#` or `?` in it, where a URL's server part
-   ends, and its start where Go says what is wrong with it (`invalid
-   port ":…" after host`, `invalid URL escape "%…"`; review of QA 30).
-   Where no quotes say where such a URL ends (an archiver's error), all
-   that may be its password goes, to the last `@` in the line.  Load's own
-   lines don't depend on that: an address load knows (`--repo`'s value
-   among the arguments, in a step's command and in its reason) is redacted
-   by itself before it goes into one, whatever its form.  Only what is
-   shown is: the archiver is given it as it is, and `plan_sha256` is of
-   that.
-   A mistyped port with no `@` after it is no password, and stays
-   (`https://nas:80OO/castle`); so do a remote's or a bucket's name and
-   folder (`rclone:gdrive:me@home`, `b2:bucket:me@home`), which have none
-   but in an rclone remote's options (`pass=`, a URL's).
-   An argument that is an address, however
-   mistyped (`res:https://`), is redacted whole in `last-load.json`, as
-   is one in several arguments (a password with a space, no quotes around
-   it): to the last `@` that may end its password, in `https://nas:80/a@b`
-   too, which may be a server, its port and a folder, and which load's
-   output has as given.  So is, in the archiver's errors there, what it
-   took for the server and the folder of a password with an `@` and then
-   a `/` in it (`lookup ss: no such host` for `p@ss/w0rd`).  The whole
-   rule is in one place, `redact/address.rs`.
+   ends: all from its first `:` to the last `@` before the URL's end goes,
+   and what Go says is wrong with it (`invalid port ":…" after host`,
+   `invalid URL escape "%…"`; review of QA 30).  With no quotes a URL ends
+   at white space.  Load's own lines don't depend on that: an address load
+   knows (`--repo`'s value among the arguments, in a step's command and in
+   its reason) is redacted by itself before it goes into one, and in an
+   archiver's words its password goes wherever it stands as in the address
+   (`:PASSWORD@`; `plan::KNOWN`).
+   Only what is shown is: the archiver is given it as it is, and
+   `plan_sha256` is of that.
+   The rule for an address load knows is in `redact/address.rs` and guesses
+   nothing: from the `:` after the login name to the last `@`, and from a
+   `pass=` or `secret=` in it to its end.  So a folder with an `@` after a
+   port goes too (`https://nas:80/me@home` is `https://nas:REDACTED@home`);
+   a remote's or a bucket's name and folder (`rclone:gdrive:me@home`,
+   `b2:bucket:me@home`) and `sftp:HOST:/me@home` stay, as does an `sftp://`
+   address with a login name that load takes, which has no password.  `last-load.json`
+   has the run's arguments and its error output so.  Of arguments load
+   refuses it, and load's message, have the flags' names and the .json
+   layout only: any other may be a password.
    The plan text mode prints has it `REDACTED` too: whoever runs its
    commands by hand puts it back.
 10. **Core dumps:** under `--json` bko-holt sets `RLIMIT_CORE` to 0 for
@@ -2179,7 +2177,7 @@ lists every one.
 | `bystander_touched` | target.rs `bystander_problems`: a node the layout makes (`/dev/md/NAME`, an inactive array's too, `/dev/mapper/NAME`, `/dev/VG/LV`, a pool by its name here; OpenBSD's `DUID.a`, by the disklabel UID of a disk or of a softraid volume on one) is there already and isn't wholly on the targets, or a Proxmox ESP's volume ID is on a bystander (proxmox-boot-tool finds ESPs by `/dev/disk/by-uuid`) | `target` (the disk that is no target), `flag` (null when neither flag leaves it alone), `dev` (a pool: its name) | the shell (the text has the commands that close it), or disconnect that disk |
 | `pool_left_out` | target.rs `left_out_pool_problems` | `disk`, `pool` | another disk |
 | `wedge_clash` | other/load.rs | `disk`, `target` | the shell |
-| `layout_inconsistent` | sizes.rs: sizes in the dump that can't be made here, a damaged dump's most often.  `problems`: a filesystem, swap, LUKS container or md member bigger than its device, or an XFS whose geometry or internal log mkfs.xfs won't make.  What load makes nothing of (`unmade`: a raw volume's or raw partition's content, a ZFS volume's, NTFS and so on) is held to its device's size too, but not to what mkfs.xfs makes; what a thin pool's own devices show, a thin LV's superblock that may be bigger than the pool, is held to neither.  The dump marks each of these in `restore_refused`, by the same check (`warn`).  `past_target`, only where this run writes the table: what sfdisk would refuse after the wipe, a partition that ends past what its table on the target can hold (an MBR's: the disk's end; a GPT's: the last usable LBA it gets there), or a GPT whose last usable LBA is past the last one sfdisk gives it there.  commands.rs `luks`: a LUKS container assemble would make anew whose recorded UUID isn't one, so luksFormat would refuse it after the wipe.  other/haiku.rs `layout_problems` (2026-12-23): a Haiku dump by an older bko-holt, which misnumbered the partitions of a disk with an empty entry before a used one in its table, where which of them is Haiku's own can't be told (any other such dump load renumbers, with a note) | `dev` (the device or the partition); from `past_target` `disk` with it, or `disk` with `number` (a partition with no name) or with `last_usable_lba` (the GPT's own) | report |
+| `layout_inconsistent` | sizes.rs: sizes in the dump that can't be made here, a damaged dump's most often.  `problems`: a filesystem, swap, LUKS container or md member bigger than its device, or an XFS whose geometry or internal log mkfs.xfs won't make.  What load makes nothing of (`unmade`: a raw volume's or raw partition's content, a ZFS volume's, NTFS and so on) is held to its device's size too, but not to what mkfs.xfs makes; what a thin pool's own devices show, a thin LV's superblock that may be bigger than the pool, is held to neither.  The dump marks each of these in `restore_refused`, by the same check (`warn`).  `past_target`, only where this run writes the table: what sfdisk would refuse after the wipe, a partition that ends past what its table on the target can hold (an MBR's: the disk's end; a GPT's: the last usable LBA it gets there), or a GPT whose last usable LBA is past the last one sfdisk gives it there.  commands.rs `luks`: a LUKS container assemble would make anew whose recorded UUID isn't one, so luksFormat would refuse it after the wipe.  other/haiku.rs `layout_problems` (2026-12-23): a Haiku dump by an older bko-holt, which misnumbered the partitions of a disk with an empty entry before a used one in its table, or with logical ones (one of a disk where the numbers are the same loads) | `dev` (the device or the partition); from `past_target` `disk` with it, or `disk` with `number` (a partition with no name) or with `last_usable_lba` (the GPT's own) | report |
 | `fit_refused` | fit.rs `one` (about 50 refusal sites) | `disk`, `target`, `reason` (`other_family`, `no_table`, `no_partition`, `tied`, `logical`, `moves_bytes`, `fat_start`, `mbr_reach`, `table_too_small`, `inodes`, `xfs_ag`, `kept_luks_header`, `swap`, `member` (an md or ZFS member), `multi_device` (btrfs), `fs_unsupported`, `raw_partition` (a raw GPT partition, crate::rawpart: its size is exact), `no_usage`, `other`); an unknown or `other` reason shows the text | another disk |
 | `fit_over_pct` | fit.rs `one` | `disk`, `target`, `needed_pct`, `given_pct` | a second plan with the needed percentage |
 | `data_wont_fit` | fit.rs `data_fits` (new figures) | `disk`, `target`, `dev`, `mount`, `used_bytes`, `margin_bytes`, `needed_bytes`, `most_bytes` | another disk |
@@ -2306,9 +2304,7 @@ load/seeds.rs), and `other` (among them, audit B5's
 WARNING notes on BIOS boot code a restore doesn't write back: a disk that
 boots by BIOS too, GRUB in a partition behind another MBR's code, a hybrid
 MBR, a Puppy booted by BIOS; layload.md, "BIOS boot code that isn't
-written back"; and, of a Haiku dump by an older bko-holt, the partitions
-load renumbered, and a WARNING where that dump lacks the EFI system
-partition's files: other/haiku.rs `layout_notes`).  Done's
+written back").  Done's
 "after the first start" lines come from `token`, `pool_renamed`,
 `reformat` and the `tokens` list.
 
@@ -3458,33 +3454,16 @@ once.
   with more columns), each list of options (`a=b,c`) is.  load's own
   output and log hide the same (Common rules).
 - The password in an address among the reported run's own arguments is
-  `REDACTED` wherever the report, its summary or its notes have it,
-  `--no-redact` or not (`redact::Passwords`; review of QA 30).  It is
-  found by its place, after the login name and before the server, after
-  its option's name for an rclone remote's (`pass=`), and wherever the
-  address stands as it was given; and
-  never replaced as a word: one that is a word of the report's too would
-  be told by the gaps.  So is its start, as far as it is named, where a
-  URL's server part, or what Go quotes of a URL, ends at
-  a `/`, `#` or `?`: the archivers and ssh then take the login name for
-  the server, and digits for its port (`connect to host USER port 1234`).
-  An address that can be read in two ways (`https://nas:80/a@b`: a login
-  and its password, or a server, its port and a folder) is read in both,
-  and the summary doesn't print what that teaches.  `--repo`'s value may
-  lack its scheme, or a slash of it (`zelda:PASSWORD@hyrule:/castle`,
-  `https:/zelda:...`).  In the `command:` line and the plan's, the value
-  of a flag load doesn't know (`-p PASSWORD`) and a second layout file are
-  `REDACTED`, unless it is a `.json` file, a device or an address with its
-  scheme; so are they where load refuses them.
-- A repository's login name, server or folder, or a relative key file's
-  name, that is a word of bko-holt's help or of the dump's is replaced
-  only where it stands as that (`restic@`, `//repo.`, `'storage'`,
-  `--ssh-key disk`; review of QA 30): `restic-bko`, `--repo` and the JSON
-  keys stay.  Those three do too for an sftp repository's login name and
-  server, a log's `OPENDAL_USER=restic` among them, which are replaced
-  wherever else they are a word (`authentication failures for restic`).
-  The names a certificate error lists (`valid for A, not B`) are
-  hostnames, the server's own.
+  `REDACTED` in the report, `--no-redact` or not, by the rule for an
+  address load knows ("Secrets", above; `redact::address::Known`): in what
+  the run said, wherever it stands as in its address (`:PASSWORD@`), never
+  as a word, as one that is a word of the report's too would be told by the
+  gaps.  So an archiver may still name a piece of a password it took for a
+  server (`lookup ss: no such host` for `p@ss/w0rd`), and in a file of
+  another run's (`--attach`, `--stderr`) a password with a space, or in an
+  address without `://`, isn't seen.  The `command:` line of a run whose
+  arguments load refused has the flags' names and the .json layout only, and
+  the report no plan of it.
 
 ## What each screen needs, and where it comes from
 

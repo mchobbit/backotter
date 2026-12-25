@@ -337,7 +337,7 @@ fn zfs_legacy(layout: &Value, ds: &str) -> bool {
 }
 
 /// The tree's entries an LVM snapshot could be made of: on an LV
-/// directly, not btrfs, mounted read-write by the system; each with why it
+/// directly, not btrfs, mounted whole and read-write by the system; each with why it
 /// is read live all the same, when its mount reads differently from a
 /// snapshot's (`view_differs`).
 fn lvm_candidates<'a>(layout: &Value, entries: &'a [Entry]) -> Vec<lvm::Candidate<'a>> {
@@ -348,7 +348,10 @@ fn lvm_candidates<'a>(layout: &Value, entries: &'a [Entry]) -> Vec<lvm::Candidat
             let Origin::Live { from } = &e.origin else {
                 return None;
             };
-            if ro_super(layout, from) {
+            // (A bind of a directory: the snapshot would show all of it there.
+            // The tree refuses it, `tree_partial`.)
+            let dir = mount_at(layout, from).and_then(|m| m.get_str("root"));
+            if ro_super(layout, from) || dir.is_some_and(|r| r != "/") {
                 return None;
             }
             let (vg, lv) = lv_of(layout, e)?;
@@ -1319,6 +1322,18 @@ mod tests {
             );
             assert_eq!(p.groups.len(), 1, "/home still snapshotted");
         }
+        // A bind of a directory of it: live, for the tree to refuse.
+        let mut l = json(&base).unwrap();
+        assert_eq!(lvm_candidates(&l, &tree(&l).entries).len(), 2);
+        let mounts = l
+            .at_mut(&["storage", "mounts"])
+            .and_then(Value::as_array_mut);
+        for m in mounts.unwrap() {
+            if m.get_str("target") == Some("/home") {
+                m.put("root", "/u");
+            }
+        }
+        assert_eq!(lvm_candidates(&l, &tree(&l).entries).len(), 1);
         let p = sp(&base.replacen(r#""has_journal","#, r#""has_journal","encrypt","#, 1));
         assert!(
             p.said.iter().any(|s| s.contains("fscrypt encryption")),

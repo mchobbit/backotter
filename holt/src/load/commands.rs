@@ -3278,11 +3278,13 @@ pub(crate) struct CipherProbe {
 }
 
 /// The LUKS ciphers that aren't AES of LAYOUT's containers that RESTORED
-/// says are on disks being restored (by the container's device name), each
-/// once.  AES is every rescue kernel's (and `cipher_null`, an OPAL drive's
-/// container, is no cipher to miss); another (openKylin's
-/// sm4-xts-plain64, serpent, twofish, adiantum) may be missing from the
-/// rescue's kernel or unusable by its cryptsetup.  The notes: a container
+/// says are on disks being restored (by the container's device name) and
+/// that load makes and opens (`Builder::luks`), each once.  Not one that was
+/// closed when the dump was made: load makes nothing on its partition, and
+/// needs no cipher for that.  AES is every rescue kernel's (and
+/// `cipher_null`, an OPAL drive's container, is no cipher to miss); another
+/// (openKylin's sm4-xts-plain64, serpent, twofish, adiantum) may be missing
+/// from the rescue's kernel or unusable by its cryptsetup.  The notes: a container
 /// passed over, with why (a LUKS version that isn't 1 or 2; LUKS2 with
 /// authenticated encryption, whose probe would need `--integrity` and a
 /// dm-integrity format of its own).
@@ -3300,7 +3302,13 @@ pub(crate) fn non_aes_ciphers(
             continue;
         };
         let name = s(d, "name").unwrap_or_default();
-        if !restored(&name) {
+        let is_opened = layout.arr(&["storage", "dm_devices"]).iter().any(|dm| {
+            let dm_name = dm.get_str("name").unwrap_or_default();
+            dm.str_at(&["dm", "target"]) == Some("crypt")
+                && layout.slaves(dm_name).first() == Some(&name)
+                && layout.random_key_crypt(dm_name).is_none()
+        });
+        if !is_opened || !restored(&name) {
             continue;
         }
         let version = match s(c, "version").as_deref() {
@@ -3355,8 +3363,10 @@ pub(crate) fn non_aes_ciphers(
 /// which kernel 7.3's `af_alg_restrict` (1 by default) refuses for SM4,
 /// where luksFormat and open fall back to dm-crypt
 /// (docs/design/openkylin.md, "SM4 on the `BackOtter` rescue").  A close
-/// that fails says so, not that the cipher is unusable.  Nothing for an
-/// AES-only layout.
+/// that fails says so, not that the cipher is unusable.  The 17 MiB that
+/// luksFormat writes (LUKS2's header and keyslots take 16) are written
+/// first, so that a full /run is dd's error, not the cipher's.  Nothing for
+/// an AES-only layout.
 pub(crate) fn cipher_probes(probes: &[CipherProbe]) -> Vec<Cmd> {
     probes
         .iter()
@@ -3381,7 +3391,7 @@ pub(crate) fn cipher_probes(probes: &[CipherProbe]) -> Vec<Cmd> {
                 "the cipher probe's mapping {n} (LUKS cipher {what}, which works here) wouldn't close: close it (cryptsetup close {n}) and run the stage again; nothing was written to a disk"
             ));
             let script = format!(
-                "f={f}; n={n}; trap 'cryptsetup close $n 2>/dev/null; rm -f $f' EXIT; cryptsetup close $n 2>/dev/null; mkdir -p -m 700 {RUN_DIR} && rm -f $f && truncate -s 32M $f || exit 1; printf bko-holt-probe | cryptsetup luksFormat --batch-mode --type={ty} --cipher={q}{ks}{ss} --pbkdf=pbkdf2 --pbkdf-force-iterations=1000 --key-file=- $f && printf bko-holt-probe | cryptsetup open --key-file=- $f $n || {{ echo {msg} >&2; exit 1; }}; cryptsetup close $n || {{ echo {closing} >&2; exit 1; }}"
+                "f={f}; n={n}; trap 'cryptsetup close $n 2>/dev/null; rm -f $f' EXIT; cryptsetup close $n 2>/dev/null; mkdir -p -m 700 {RUN_DIR} && rm -f $f && dd if=/dev/zero of=$f bs=1M count=17 status=none && truncate -s 32M $f || exit 1; printf bko-holt-probe | cryptsetup luksFormat --batch-mode --type={ty} --cipher={q}{ks}{ss} --pbkdf=pbkdf2 --pbkdf-force-iterations=1000 --key-file=- $f && printf bko-holt-probe | cryptsetup open --key-file=- $f $n || {{ echo {msg} >&2; exit 1; }}; cryptsetup close $n || {{ echo {closing} >&2; exit 1; }}"
             );
             Cmd::new(&["sh", "-c", &script]).why(format!(
                 "LUKS cipher {what}: the rescue makes, opens and closes a throwaway container with it before any disk is written"

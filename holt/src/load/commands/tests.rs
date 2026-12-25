@@ -19470,6 +19470,30 @@ fn the_dropped_keyslot_note_is_only_where_one_is_dropped() {
     assert!(!said(&built_from(&data_luks(&two, None, &["luks"]), &[])));
 }
 
+/// The partition stage tries the cipher of a container that load makes, not
+/// that of one that was closed when the dump was made, on whose partition it
+/// makes nothing: a rescue without SM4 restores that layout.
+#[test]
+fn a_closed_luks_containers_cipher_isnt_tried() {
+    let sm4 = r#", "segments": [{"id": "0", "type": "crypt", "offset": "16777216", "size": "dynamic", "encryption": "sm4-xts-plain64", "sector_size": 512}], "keyslots": [{"id": "0", "type": "luks2", "key_bits": 256, "kdf": "pbkdf2", "kdf_hash": "sha256", "kdf_iterations": 1000}], "tokens": []"#;
+    let tries = |b: &Built| {
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        every_command(b).matches("cipher-probe.img").count()
+    };
+    let open = built_from(&data_luks(sm4, None, &["luks"]), &[]);
+    assert_eq!(tries(&open), 1);
+    let cmds = every_command(&open);
+    assert!(cmds.find("--cipher=sm4-xts-plain64") < cmds.find("wipefs"), "{cmds}");
+    let closed = swapped(&sample::bios_mbr(), BIOS_SWAP_FSTAB, "");
+    let closed = swapped(&closed, BIOS_SWAP, &data_content(sm4));
+    let closed = swapped(
+        &closed,
+        r#""crypttab": null"#,
+        &data_crypttab("vda2", None, &["luks", "noauto"]),
+    );
+    assert_eq!(tries(&built_from(&closed, &[])), 0);
+}
+
 /// crypto-1's note names the container's crypttab line, and none is given
 /// for a container that was open (data_luks).  The close check's own
 /// test of it (`status::crypt_over`) agrees.

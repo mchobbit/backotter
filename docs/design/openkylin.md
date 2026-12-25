@@ -1248,7 +1248,8 @@ record: same to same passes with a note.
 
 **The cipher, tried before the disk is written** (any system, not ostree
 only). For every LUKS container on a disk being restored whose cipher isn't
-AES, the partition stage first makes a throwaway container of that cipher,
+AES and that was open at the dump (load makes nothing on one that was closed),
+the partition stage first makes a throwaway container of that cipher,
 key size and (LUKS2) sector size in `/run/bko-holt/cipher-probe.img`
 (`luksFormat` with PBKDF2 at 1000 iterations, `open`, `close`), before any
 wipefs or sfdisk, and stops with "the rescue can't use the LUKS cipher ..."

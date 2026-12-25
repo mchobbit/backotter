@@ -330,20 +330,22 @@ class Read(unittest.TestCase):
         return json.loads(out.getvalue())
 
     def test_a_hosts_with_a_copy_of_the_tree_or_none(self):
+        # autorewritten
+        def write(path, data):
+            os.makedirs(os.path.dirname(path))
+            with open(path, "wb") as f:
+                f.write(data)
+
         self.asked = []
+        torn = b'{torn "cell":"gate:holt"\n{"cell":"gate:holt","id":"x","t":"2027","v":1,"c":"bad"}\n'
         with tempfile.TemporaryDirectory() as self.d:
             env = types.SimpleNamespace(io=types.SimpleNamespace(script=self.script), copy={"cage": "~/copy/X"}, host_root="~/test2",
                                         copy_root="~/copy")
             for h, copy in (("cage", "X"), ("chopin", "X"), ("czerny", "another")):
-                os.makedirs(os.path.join(self.d, h, "copy", copy))
-                os.makedirs(os.path.join(self.d, h, "test2", "ledger"))
-                with open(os.path.join(self.d, h, "copy", copy, "T2-COPY.json"), "w", encoding="utf-8") as f:
-                    json.dump(dict(TREE, id=copy), f)
-                with open(os.path.join(self.d, h, "test2", "ledger", h + ".jsonl"), "wb") as f:
-                    for c, t in ((HOLT, T1), (HOLT, T3), (SELF, T3)):
-                        r = row(c, t, v=1, host=h, reasons=[HOLT])
-                        f.write(ledger.encode(dict(r, c=ledger.row_c(r))))
-                    f.write(b'{torn "cell":"gate:holt"\n{"cell":"gate:holt","id":"x","t":"2027","v":1,"c":"bad"}\n')
+                rows = [row(c, t, v=1, host=h, reasons=[HOLT]) for c, t in ((HOLT, T1), (HOLT, T3), (SELF, T3))]
+                lines = [ledger.encode(dict(r, c=ledger.row_c(r))) for r in rows]
+                write(f"{self.d}/{h}/copy/{copy}/T2-COPY.json", json.dumps(dict(TREE, id=copy)).encode())
+                write(f"{self.d}/{h}/test2/ledger/{h}.jsonl", b"".join(lines) + torn)
             for h, tree in (("cage", TREE), ("chopin", TREE), ("czerny", None)):
                 got, t = gate.rows_since(env, h, HOLT, T2)
                 self.assertEqual(([(r["host"], r["cell"], r["t"]) for r in got], t), ([(h, HOLT, T3)], tree))

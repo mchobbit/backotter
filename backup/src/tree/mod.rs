@@ -2367,6 +2367,42 @@ pub(crate) mod tests {
         assert_eq!(shown(&plan(&usb, &left).unwrap()), ["/ /dev/vda1 live"]);
     }
 
+    /// A file system hidden by a mount over a directory above its mount point:
+    /// the dump has it as no source (holt's covered.rs), so it is refused as
+    /// one hidden at its own path is.  Not where its files are read at another
+    /// place.
+    #[test]
+    fn a_mount_hidden_by_one_above_it() {
+        let l = |seen: &str, more: &str| {
+            let text = r#"{"storage": {"disks": [{"name": "vda", "partitions": [
+                {"name": "vda1", "mounted_at": ["/"],
+                 "content": {"type": "ext4", "usage": "filesystem", "uuid": "U-1"}},
+                {"name": "vda2", "mounted_at": ["/data/x"],
+                 "content": {"type": "ext4", "usage": "filesystem", "uuid": "U-2"}},
+                {"name": "vda3", "mounted_at": ["/data"],
+                 "content": {"type": "ext4", "usage": "filesystem", "uuid": "U-3"}}]}],
+                "covered_by_recorded": true,
+                "mounts": [
+                {"target": "/data/x", "device": "vda2", "source": "/dev/vda2", "fstype": "ext4",
+                 "covered_by": {"target": "/data", "source": "/dev/vda3", "fstype": "ext4", "device": "vda3"SEEN}}],
+                "backup_sources": [
+                {"path": "/", "from": "/", "device": "vda1", "fstype": "ext4", "source": "/dev/vda1"},
+                {"path": "/data", "from": "/data", "device": "vda3", "fstype": "ext4", "source": "/dev/vda3"}MORE]}}"#;
+            bko_holt::json::parse(&text.replace("SEEN", seen).replace("MORE", more)).unwrap()
+        };
+        let s = plan(&l("", ""), &NONE).unwrap_err();
+        assert_eq!((s.exit, s.code), (Exit::Refused, "uncovered"));
+        assert!(
+            s.text.starts_with(
+                "vda2 (ext4, UUID U-2) is mounted at /data/x, under another file system"
+            ),
+            "{}",
+            s.text
+        );
+        let bind = r#", {"path": "/x", "from": "/x", "device": "vda2", "fstype": "ext4", "source": "/dev/vda2"}"#;
+        plan(&l(r#", "seen": "all""#, bind), &NONE).unwrap();
+    }
+
     /// QA 22 and 42: setup can leave a file system at such a path out, as
     /// anything else no backup would have, unless it is in the tree at a
     /// path that can be named too: that would go with it.

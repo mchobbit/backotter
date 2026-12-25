@@ -63,6 +63,9 @@ pub struct Dev {
     pub mounted: bool,
     /// Where the system mounts it (the dump's `mounted_at`).
     pub mounted_at: Vec<String>,
+    /// Those of them where another mount hid it, one over a directory above
+    /// too, so that files of it are in no backup (the dump's `covered_by`).
+    pub hidden: Vec<String>,
     /// What is open on it, by kernel name (a LUKS mapping, an md array,
     /// LVM volumes).
     pub holders: Vec<String>,
@@ -117,6 +120,20 @@ impl Dev {
     }
 }
 
+/// `Dev::hidden` of the device NAME.
+fn hidden(layout: &Value, name: &str) -> Vec<String> {
+    layout
+        .arr_at(&["storage", "mounts"])
+        .iter()
+        .filter(|m| m.get_str("device") == Some(name))
+        .filter(|m| {
+            m.at(&["covered_by", "target"]).is_some()
+                && m.str_at(&["covered_by", "seen"]) != Some("all")
+        })
+        .filter_map(|m| m.get_str("target").map(str::to_string))
+        .collect()
+}
+
 /// Every device the layout describes: the disks, md arrays and
 /// device-mapper devices, their partitions, loop devices, and the rest.
 pub fn devices(layout: &Value) -> Vec<Dev> {
@@ -162,6 +179,7 @@ pub fn devices(layout: &Value) -> Vec<Dev> {
             label: s(&["content", "label"]),
             mounted: !d.arr_at(&["mounted_at"]).is_empty(),
             mounted_at: l("mounted_at"),
+            hidden: hidden(layout, d.get_str("name")?),
             holders: l("holders"),
             member: d
                 .str_at(&["content", "device", "uuid"])
@@ -1073,6 +1091,10 @@ fn hidden_at(d: &Dev, devs: &[Dev], entries: &[Entry]) -> Option<String> {
             None if !exact(p) => {
                 first.get_or_insert_with(|| p.clone());
             }
+            // Nor has it one that a mount above its place hides.
+            None if d.hidden.contains(p) => {
+                first.get_or_insert_with(|| p.clone());
+            }
             // A mount the tree has no entry at (an alias in another
             // mount, the keystore the dump leaves out) or one of D's own.
             _ => return None,
@@ -1530,6 +1552,7 @@ mod tests {
             } else {
                 Vec::new()
             },
+            hidden: Vec::new(),
             holders: vec!["dm-9".into()],
             member: Some(format!("m-{name}")),
             members: (ty == "btrfs").then_some(2),

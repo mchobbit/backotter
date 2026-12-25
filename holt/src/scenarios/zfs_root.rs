@@ -1622,9 +1622,15 @@ fn an_xfs_over_labels_of_rpool_is_refused() {
             }
             let v = run(&t, true, runner);
             let why = format!("vdb1 has the labels of {which}, and {holds}");
+            // The dump says once that load refuses it, and marks it so.
+            let refuses = |w: &&str| {
+                w.starts_with("ZFS: ") && w.contains("vdb1") && w.contains("bko-holt load refuses this dump as it stands")
+            };
             let warned = super::warning_texts(&v);
-            let warned = warned.iter().filter(|w| w.starts_with(&format!("ZFS: {why}, and bko-holt load refuses")));
-            assert_eq!(warned.count(), 1, "{why}");
+            let warned = warned.iter().map(|w| &**w).filter(refuses).count();
+            let marked = v.arr_at(&["restore_refused"]).iter();
+            let marked = marked.filter_map(|r| r.get_str("text")).filter(refuses).count();
+            assert_eq!((warned, marked), (1, 1), "{why}");
             let r = zfs_stale_rescue(&t, "rescue-under-xfs", &img);
             for extra in [&[][..], &["--accept-empty", "vdb1"]] {
                 let in_place = zfs_stale_plan(&v, &r, extra).0;

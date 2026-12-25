@@ -1940,21 +1940,25 @@ pub(crate) mod tests {
     /// and a spare's.
     #[test]
     fn an_old_label_of_no_other_pool_under_something_else() {
-        let zfs = &["storage", "zfs", "pools_from_labels"];
+        let zfs = &["storage", "zfs", "pools_from_labels"][..];
         let xfs = r#"{"type": "zfs_member", "usage": "filesystem", "uuid": "77", "other_signatures": ["xfs"]}"#;
         let imported = corpus("chimera-zfs");
         let imported = imported.arr_at(&["storage", "zfs", "tools", "imported_pools"]);
-        let guid = imported[0].str_at(&["properties", "guid"]).unwrap();
         let name = imported[0].get_str("name").unwrap();
         let spare = r#"{"name": null, "pool_guid": "", "state": 3, "member_devices": ["vda21"]}"#;
         for (label, whose) in [
             (label(name, "77", 0, "vda21"), "that wasn't imported when the dump was made (the imported"),
-            (label(name, guid, 0, "vda21"), "which was imported without it when the dump was made"),
+            // (The dump has one record of each pool.)
+            (String::new(), "which was imported without it when the dump was made"),
             (spare.to_string(), "spare or cache device, but is none of an imported pool"),
         ] {
             let mut l = corpus("chimera-zfs");
             add(&mut l, PARTS, &format!("[{}]", part(21, DATA, xfs, "")));
-            add(&mut l, zfs, &format!("[{label}]"));
+            if label.is_empty() {
+                add(&mut l, &[zfs, &["0", "member_devices"]].concat(), r#"["vda21"]"#);
+            } else {
+                add(&mut l, zfs, &format!("[{label}]"));
+            }
             let id = LeftOutId::Pool { name: name.into(), guid: "77".into() };
             for lo in [vec![], left([id])] {
                 let view = Setup {
@@ -1967,6 +1971,23 @@ pub(crate) mod tests {
                     assert_eq!(e.matches("a restore would be refused").count(), 1, "{e}");
                 }
             }
+            // Its partition left out by hand: the dump's warning goes with it.
+            // (Not where its labels are those of the pool with / on it.)
+            if label.is_empty() {
+                continue;
+            }
+            let taken = sources::labels_taken(&l).into_iter().flatten().next().unwrap();
+            l.put("warnings", vec![Value::from(format!("ZFS: {}, and so on", taken.why))]);
+            let partuuid = "bc000000-0000-4000-8000-000000000021".into();
+            let holds = "zfs_member 77".into();
+            let lo = left([LeftOutId::Held { partuuid, holds }]);
+            let view = Setup {
+                left_out: &lo,
+                target_uuid: None,
+            };
+            let refused = plan_restorable(&l, &view).err().map(|e| e.text);
+            assert_eq!(refused, None, "{whose}");
+            assert!(stored::stored(&l, &view).arr_at(&["warnings"]).is_empty(), "{whose}");
         }
     }
 

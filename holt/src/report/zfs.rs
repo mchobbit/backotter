@@ -982,11 +982,12 @@ pub(crate) fn idle_pool_warnings(sys: &Sys, fam: Option<Family>, v: &Value) {
             _ => None,
         };
         let is_idle = idle.iter().any(|q| std::ptr::eq(*q, p));
-        // (Of one that isn't imported, `Here` says more.)
         let taken = layout.as_ref().filter(|_| !is_idle);
-        if let Some(t) = taken.and_then(|l| crate::load::commands::label_taken(l, p)) {
-            let refuses = "bko-holt load refuses this dump as it stands";
-            sys.warn_refused(format!("ZFS: {}, and {refuses}; {}", t.why, t.todo), None);
+        let taken = taken.and_then(|l| crate::load::commands::label_taken(l, p));
+        // (Of another pool than the imported ones, `Here` says more.)
+        if let Some(t) = taken.as_ref().filter(|_| stale.is_none()) {
+            let text = format!("ZFS: {}, and {REFUSES}; {}", t.why, t.todo);
+            sys.warn_refused(text, None);
             continue;
         }
         let on = members(p);
@@ -1006,8 +1007,8 @@ pub(crate) fn idle_pool_warnings(sys: &Sys, fam: Option<Family>, v: &Value) {
         let raw = |n: &&str| here.raw(n).is_some();
         match &stale {
             Some(live) if on.is_empty() || !on.iter().all(raw) => {
-                let text = here.stale_pool(p, live);
-                if on.iter().any(raw) {
+                let text = here.stale_pool(p, live, taken.is_some());
+                if taken.is_some() || on.iter().any(raw) {
                     sys.warn_refused(text, None);
                 } else {
                     sys.warn(text);
@@ -1074,6 +1075,8 @@ fn import_args(p: &Value, new: Option<&str>) -> String {
 fn it_or_them<T>(list: &[T]) -> &'static str {
     if list.len() == 1 { "it" } else { "them" }
 }
+
+const REFUSES: &str = "bko-holt load refuses this dump as it stands";
 
 /// Two systems that both have a pool imported each write over what the
 /// other wrote.
@@ -1206,8 +1209,8 @@ impl Here<'_> {
     /// WARNING note) and refuses to wipe it in place (load/unbacked.rs
     /// `stale_pool_problems`; audit list A entry 6).  Said now, while saving
     /// it is cheapest, and with the care that any pool to be imported takes
-    /// (`idle_pool_warnings`).
-    fn stale_pool(&self, p: &Value, live: &str) -> String {
+    /// (`idle_pool_warnings`).  TAKEN: load refuses it (`label_taken`).
+    fn stale_pool(&self, p: &Value, live: &str, taken: bool) -> String {
         let name = p.get_str("name").unwrap_or_default();
         let guid = crate::load::commands::guid_text(p.get("pool_guid")).unwrap_or_default();
         let (all, on) = (members(p), self.top(&members(p)));
@@ -1222,10 +1225,11 @@ impl Here<'_> {
         let raw: Vec<String> = all.iter().filter_map(|n| Some(self.raw(n)?.0)).collect();
         let refuses = (!raw.is_empty()).then(|| {
             format!(
-                "its labels are on {} too, taken as raw, which load would take for a part of the imported one: bko-holt load refuses this dump as it stands",
+                "its labels are on {} too, taken as raw, which load would take for a part of the imported one: {REFUSES}",
                 raw.join(", ")
             )
         });
+        let refuses = refuses.or_else(|| taken.then(|| REFUSES.to_string()));
         if !used.is_empty() {
             let who = format!("{} (GUID {guid})", shown(name));
             let isnt = format!(

@@ -9,7 +9,7 @@
 //! older than this tool, so the layout itself must be right.
 
 use super::coverage::{self, Dev, Out};
-use super::sources::{LabelPool, pool_of};
+use super::sources::{LabelPool, labels_taken, pool_of};
 use super::{Setup, blank, restorable};
 use crate::config::LeftOutId;
 use bko_holt::json::Value;
@@ -177,9 +177,13 @@ pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
     over.retain(|w| !refused.contains(w));
     let pools = layout.arr_at(LABELS).iter().filter(|p| pool_out(p));
     let pools: Vec<&Value> = pools.collect();
+    let old = labels_taken(layout).into_iter().flatten();
+    let old: Vec<_> = old.filter(|t| left(Some(&t.dev))).collect();
     let is_over = |w: Option<&str>| {
         w.is_some_and(|w| {
-            over.iter().any(|o| o == w) || pools.iter().any(|p| warns_of_unimported_pool(w, p))
+            over.iter().any(|o| o == w)
+                || pools.iter().any(|p| warns_of_unimported_pool(w, p))
+                || old.iter().any(|t| w.starts_with(&format!("ZFS: {}", t.why)))
         })
     };
     drop_from(&mut l, &["warnings"], &|w| is_over(w.as_str()));

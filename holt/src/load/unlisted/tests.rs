@@ -1679,6 +1679,7 @@ fn the_roots_line_is_never_skipped() {
 /// dump misread refuses this one too, as it does any that isn't mounted.
 #[test]
 fn a_misread_line_whose_subvolume_was_gone_is_refused() {
+    // autorewritten
     for (when, refused) in [
         ("nofail", true),
         ("noauto,x-systemd.automount", true),

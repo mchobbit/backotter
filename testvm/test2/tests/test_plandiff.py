@@ -41,6 +41,7 @@ class Sections(unittest.TestCase):
         self.assertEqual(secs["trailer"][0], "# Nothing was written.  To run it: ...")
 
     def test_stages_changed(self):
+        # autoreviewed: original kept
         self.assertEqual(plandiff.stages(OLD, OLD), [])
         self.assertEqual(plandiff.stages(OLD, OLD.replace("mkfs.ext4", "mkfs.xfs")), ["format"])
         self.assertEqual(plandiff.stages(OLD, OLD.replace("exit 0", "exit 4")), ["trailer"])

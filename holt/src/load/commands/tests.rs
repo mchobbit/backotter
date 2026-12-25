@@ -21043,6 +21043,7 @@ rm -f {d}/active-$vg"#
 /// refuses (its checksum) still fails close.
 #[test]
 fn close_after_a_stop_at_the_second_md_create_ends_0() {
+    // autorewritten
     let t = crate::testutil::TempDir::new("close-md-half");
     let d = t.path().display().to_string();
     let b = built_on(

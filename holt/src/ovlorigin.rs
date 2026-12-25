@@ -1777,6 +1777,7 @@ fn handle_at(
     p: &Path,
     flags: std::os::raw::c_int,
 ) -> io::Result<Handle> {
+    // autorewritten
     use std::os::raw::{c_int, c_long};
     let nr = linux::NAME_TO_HANDLE_AT.ok_or_else(|| {
         io::Error::other("name_to_handle_at's number isn't known on this architecture")

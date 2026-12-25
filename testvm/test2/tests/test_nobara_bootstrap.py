@@ -1638,6 +1638,7 @@ class GuestLayout(unittest.TestCase):
             self.assertTrue(s.endswith("\n    exit $fail"))
 
     def fake_guest(self, swap, name, subvols=None, lvm=False, vda4=None, crypttab=None, cmdline=None):
+        # autorewritten
         """The btrfs check run against a faked guest (its commands faked,
         its files under self.t/r); returns (exit, output)."""
         root = self.t / "r"

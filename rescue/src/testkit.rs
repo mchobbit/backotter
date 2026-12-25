@@ -466,6 +466,7 @@ mod tests {
 
     #[test]
     fn the_checker_keeps_what_the_screen_shows() {
+        // autoreviewed: original kept
         let mut c = Checker::new(rules(Lines::Dec, true, Caps::ALL));
         c.feed(b"\x1b[2;3H\x1b[0;1;37;44mA\x1b(0q \x1b(B\x1b[0mz");
         assert_eq!(c.result(), Ok(()));

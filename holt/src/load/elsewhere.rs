@@ -77,7 +77,7 @@ pub(crate) fn skips(l: &Value) -> bool {
 /// Whether the boot stage needs at AT what the fstab of dump V has there: at one
 /// of `BOOT`'s places, on an ESP, or where a system with transactional-update
 /// notes which of its snapshots booted.
-fn for_the_boot(v: &Value, at: &str) -> bool {
+pub(super) fn for_the_boot(v: &Value, at: &str) -> bool {
     let is_there = |(dir, below): &(&str, bool)| at == *dir || *below && under_dir(at, dir);
     let is_esp = |l: &Value| {
         let device = l.get_str("resolves_to").and_then(|d| find_device(v, d));

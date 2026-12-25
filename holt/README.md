@@ -454,7 +454,16 @@ hand, then `--only boot`.
   mounts: one without `covered_by` there wasn't hidden, or nothing is lost by
   it.  Of an older dump, which has neither (before 2026-12-24),
   `load` takes the later one to have been on top, and says so ("as far as
-  this older dump shows").  Where the backup is the system's own
+  this older dump shows").  `mounted_over`, in `storage`, only there where it
+  has any (Linux, since 2026-12-25): the mounts of a memory filesystem or an
+  overlay, which `mounts` doesn't list, over a directory with files that
+  another mount shows, as a btrfs's top level does (`target`, `fstype`, and
+  `seen_at`, the places where they are seen).  Both `dump` and `load` warn that
+  `load` doesn't put those files back at `target`: what it restores there is what
+  the backup has there, and the others are to be restored by hand from one of
+  `seen_at`, if the backup has that.  Not at /tmp, /var/tmp, /run, /dev, /proc or
+  /sys, nor where only directories are below, nor for an overlay with layers in
+  that directory.  Where the backup is the system's own
   partitions (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS,
   SteamOS), `dump` refuses (exit 3) when another disk is mounted over one of
   them: the backup would have that disk's files as the system's.  An fstab

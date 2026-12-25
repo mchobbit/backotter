@@ -247,7 +247,7 @@ fn under_gpt(d: &Value, linux: bool) -> bool {
 }
 
 /// Whether load mounts fstab's line E all the same when it is `noauto`
-/// (`Builder::noauto_unmounted_kind`).
+/// (`Builder::unmounted_kind`).
 fn mounted_anyway(e: &Value) -> bool {
     let at = s(e, "file").unwrap_or_default();
     has_option(e, &["x-systemd.automount"])

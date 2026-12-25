@@ -2299,6 +2299,18 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   temporary key or whose passphrase is a key group's: a note each, no
   slot of it added.  A second recorded file on another slot: a note, no
   slot (one key file per container).
+- Where the dump recorded which slot crypttab's key file opens
+  (`content.crypttab_key_file`, holt-json.md; 2026-12-25), that file's
+  keyslot goes back with the source's number and cost: LUKS1 the recorded
+  iterations, LUKS2 that keyslot's KDF, memory, threads and time (or PBKDF2
+  hash and iterations).  The other keys keep out of its number as for a
+  recorded `key_files` slot, above: the temporary key takes the highest
+  other slot, the passphrase GRUB asks for (or `--key-file`'s) the lowest;
+  their costs stay as they were.  Where the source had that one slot only
+  and `--key-file` gives a key, that key has slot 0 and the file
+  cryptsetup's choice.  crypttab's `key-slot=` decides the numbers where it
+  is there.  With no record, or one that doesn't fit, all is as in the next
+  items: the cheapest keyslot's cost (LUKS1: a benchmark).
 - Every key file the boot stage gives a keyslot (crypttab's, the encrypt
   hook's, a recorded one) is read as the restored system reads it: each
   symbolic link on its path followed inside the restored tree, as a chroot
@@ -2358,7 +2370,7 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   header or loop file.
 - The restored keyslots of such a container (as on Manjaro's GRUB-read
   path, and the hook's without a recorded slot) aren't the source's slot
-  for slot (a recorded `key_files` slot is, above): without `--key-file`, slot 0 is
+  for slot (a recorded one is, above): without `--key-file`, slot 0 is
   empty once the temporary key is removed, slot 1 is the new passphrase
   (LUKS2: at the cost the rule above gives it on the GRUB-read path, else
   the source's first keyslot's; LUKS1: its PBKDF2

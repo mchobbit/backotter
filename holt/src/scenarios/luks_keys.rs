@@ -1502,3 +1502,43 @@ fn luks_key_file_behind_a_link() {
         "{bt}"
     );
 }
+
+/// A dump that finds crypttab's key file in slot 1 of a LUKS1 container
+/// (`luks1_header`: 1000000 iterations there, 7598376 in the passphrase's
+/// slot 0), and its restore: slot 1 again, at its own iterations; the
+/// passphrase's as before.  With the key file gone, nothing is tried and
+/// the plan is an older dump's.
+#[test]
+fn a_dump_records_crypttabs_key_file_and_load_puts_it_back() {
+    use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
+    let on = if cfg!(target_os = "linux") { "/proc/PID/fd/N" } else { "/dev/vda3" };
+    let test = format!("cryptsetup open --test-passphrase --verbose --key-file=/etc/keys/root.key {on}");
+    let run_with = |there: bool| {
+        let t = elementary_with(true, true);
+        t.file("/etc/crypttab", "cryptdata UUID=e1e01005-6b0a-4d6c-9a2e-8f7e1d2c3b4a /etc/keys/root.key luks\n");
+        if there {
+            t.file("/etc/keys/root.key", vec![7u8; 64]);
+        }
+        let r = FakeRunner::default().with(&test, "Key slot 1 unlocked.\nCommand successful.\n");
+        let calls = r.calls.clone();
+        let v = run(&t, true, r);
+        let tried = calls.borrow().iter().filter(|c| **c == test).count();
+        let rec = v.at(&["storage", "disks", "0", "partitions", "2", "content", "crypttab_key_file"]).map(Value::compact);
+        let l = Layout::from_json(v).unwrap();
+        let args = ["l.json", "--key-file", "cryptdata=/root/disk-passphrase"].map(String::from);
+        let Ok(Parsed::Run(o)) = crate::load::parse_args(&args) else {
+            unreachable!()
+        };
+        let b = commands::build(&l, &o, &Mapping { pairs: vec![("vda".into(), "vdb".into())], ..Mapping::default() });
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        (tried, rec, plan_text_of(b.stage(Stage::Assemble)), plan_text_of(b.stage(Stage::Boot)))
+    };
+    let (tried, rec, asm, boot) = run_with(true);
+    assert_eq!((tried, rec.as_deref()), (1, Some(r#"{"key_file":"/etc/keys/root.key","slot":1,"iterations":1000000}"#)));
+    let add = "cryptsetup luksAddKey --key-file=/root/disk-passphrase";
+    assert!(boot.contains(&format!("{add} --pbkdf-force-iterations=1000000 --key-slot=1 /dev/vdb3 ")), "{boot}");
+    let (tried, rec, asm0, boot0) = run_with(false);
+    assert_eq!((tried, rec), (0, None));
+    assert_eq!(asm, asm0);
+    assert!(boot0.contains(&format!("{add} /dev/vdb3 ")), "{boot0}");
+}

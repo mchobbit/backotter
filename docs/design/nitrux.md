@@ -1400,14 +1400,21 @@ had 15 GiB of RAM disk free), `HT_PORT=2698`. Records:
 
 ## Key-file keyslot cost (user-approved 2026-12-15)
 
-**Not on `main` yet (2026-12-25).** `os/nitrux` was merged early without this
-keyslot code (2c1d0ad5, 47e2c3c4: the source's cost and number for the key
-file's keyslot, told by elimination, and the note on a keyslot's memory):
-`main` had its own by then (LUKS2: the cost of the source's keyslot that asks
-for the least memory, the first on a tie, 8010806e; LUKS1: a benchmark; a key
-file the dump found in its own keyslot: that one's, `load/lukskeys.rs`), and what a restore writes for the other
-systems stays as `main` has it until the user decides.  On Nitrux the key
-file's keyslot then gets keyslot 0's 6 iterations, not keyslot 1's 5.
+**On `main` in another way (2026-12-25).** `os/nitrux` was merged without
+its keyslot code (2c1d0ad5, 47e2c3c4), which told the key file's keyslot by
+elimination, in load: `main` had its own rule by then (8010806e, LUKS2: the
+cost of the source's keyslot that asks for the least memory, the first on a
+tie; LUKS1: a benchmark). The user then agreed to a small redo on that rule:
+the dump finds out which keyslot crypttab's key file opens, by one test of
+the file on each container (`content.crypttab_key_file`, holt-json.md "The
+key slot of crypttab's key file"), and load gives it that number and cost
+(`tabbed_key`, holt/src/load/lukskeys.rs; layload.md, "Keys follow the
+original system"). On Nitrux: keyslot 1 at its own 5 iterations, not at
+keyslot 0's 6. Without the record (an older dump, a file that opens nothing,
+too costly a test) `main`'s rule stands; elimination isn't used, and there
+is no `luks_pbkdf` note for it, no `keyslots_iterations` and no
+`keyslots_numbers`. The rest of this section is the decision and the branch's
+way, kept as the record of both.
 
 The user's decision on nx1's one cause ("Yes, fix for all"): when load adds
 a restored key file's keyslot (`restored_key_files`) to a LUKS container it

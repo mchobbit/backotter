@@ -3080,6 +3080,28 @@ boot stage resolves the key file again in the restored tree
 (`bko-holt key-path`): the backup is taken apart from the dump.
 `key_file_resolved` is redacted as `key_file` is.
 
+### The key slot of crypttab's key file (2026-12-25)
+
+`crypttab_key_file` in the content of a LUKS container that a crypttab
+line gives a key file: which key slot that file opened when the dump was
+made (crate::lukskeys), so that a restore can give it that slot's number
+and cost again: `{"key_file": PATH, "slot": N, "iterations": COUNT}`.
+`iterations` (that slot's PBKDF2 count, read from the header) is LUKS1's
+only; of a LUKS2 slot, the cost is in the content's `keyslots`.  Nothing of
+the key file but its path is recorded.  The dump tries the file once, with
+`cryptsetup open --test-passphrase` on a private copy of the header; that
+takes about as long as unlocking does, for each slot tried before the
+file's own too.  Absent, and load then takes the cost and number it takes
+for a dump made before this existed: the file isn't there, isn't a plain
+file with no link on its path, or opened no slot (or a token's, or
+cryptsetup named none); crypttab reads a part of it (`keyfile-offset=`,
+`keyfile-size=`); more than four slots no token holds, or less than twice
+the memory available that the largest slot asks for; a dump of a
+`--sysroot`, or not as root.  A test that failed otherwise is a dump
+warning.  load ignores a record of another file than the crypttab line's,
+of a slot the header hasn't or a token holds, or of another slot than
+crypttab's own `key-slot=`.  layload.md, "Keys follow the original system".
+
 ### A GELI key file behind a link (2026-12-21)
 
 `keyfile_links` in a partition's `geli` record: for each of `keyfiles`

@@ -19411,6 +19411,91 @@ fn the_restored_key_files_keyslot_costs_what_the_sources_did() {
     );
 }
 
+/// The dump's record of crypttab's key file (`content.crypttab_key_file`):
+/// its keyslot goes back with the source's number and cost, in all three
+/// luksAddKeys, whatever the cheapest keyslot is; luksFormat's key and the
+/// new passphrase keep out of that number, at the cost they had without the
+/// record.  A record that doesn't fit (another file, a slot the header
+/// hasn't or a token holds, not crypttab's key-slot=, no cost) counts as
+/// none: the plan of an older dump.
+#[test]
+fn crypttabs_key_file_gets_its_recorded_slot_back() {
+    const T5: &str = r#"{"id": "1", "type": "luks2", "key_bits": 512, "kdf": "argon2id", "kdf_time": 5, "kdf_memory": 1048576, "kdf_cpus": 4}"#;
+    const T5_COST: &str = "--pbkdf=argon2id --pbkdf-memory=1048576 --pbkdf-parallel=4 --pbkdf-force-iterations=5";
+    const PB_COST: &str = "--pbkdf=pbkdf2 --hash=sha256 --pbkdf-force-iterations=2000000";
+    let key = Some("/etc/keys/data.key");
+    let given = &["--key-file", "data=/root/pass"][..];
+    let rec = |slot: &str| format!(r#", "crypttab_key_file": {{"key_file": "/etc/keys/data.key", "slot": {slot}}}"#);
+    let header = |slots: &str, more: &str| format!(r#", "keyslots": [{slots}], "tokens": []{more}"#);
+    let plan = |h: &str, opts: &[&str], extra: &[&str]| {
+        let b = built_from(&data_luks(h, key, opts), extra);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let adds = boot_key_adds(&b);
+        assert_eq!(adds.len(), 1, "{adds:#?}");
+        let format = every_command(&b).lines().find(|l| l.contains("luksFormat")).unwrap().to_string();
+        (format, adds[0].clone())
+    };
+    // The key file in slot 1 (argon2id time 5, or PBKDF2) beside a
+    // passphrase's slot 0 (time 4): the temporary key in slot 31.
+    for (slot1, cost) in [(T5, T5_COST), (PBKDF2_SLOT1, PB_COST)] {
+        let h = header(&format!("{ARGON2_SLOT0}, {slot1}"), &rec("1"));
+        let (f, add) = plan(&h, &["luks"], &[]);
+        assert!(f.contains(" --pbkdf-force-iterations=4 ") && f.contains(" --key-slot=31 --key-file="), "{f}");
+        assert!(add.contains(&format!("luksAddKey --key-file={RUN_DIR}/keys/data {cost} --key-slot=1 /dev/vdb2 ")), "{add}");
+        let (f, add) = plan(&h, &["luks"], given);
+        assert!(f.contains(" --pbkdf-force-iterations=4 ") && !f.contains("--key-slot"), "{f}");
+        assert!(add.contains(&format!("luksAddKey --key-file=/root/pass {cost} --key-slot=1 /dev/vdb2 ")), "{add}");
+    }
+    // In slot 0: --key-file's key goes in slot 1; the source's only slot:
+    // its key has it, and the key file cryptsetup's choice.
+    let (f, add) = plan(&header(&format!("{ARGON2_SLOT0}, {T5}"), &rec("0")), &["luks"], given);
+    assert!(f.contains(" --key-slot=1 --key-file=/root/pass ") && add.contains("--pbkdf-force-iterations=4 --key-slot=0 "), "{f}{add}");
+    let alone = header(ARGON2_SLOT0, &rec("0"));
+    let (f, add) = plan(&alone, &["luks"], given);
+    assert!(!f.contains("--key-slot") && add.contains("--pbkdf-force-iterations=4 /dev/vdb2 "), "{f}{add}");
+    let (f, add) = plan(&alone, &["luks"], &[]);
+    assert!(f.contains(" --key-slot=31 ") && add.contains("--pbkdf-force-iterations=4 --key-slot=0 "), "{f}{add}");
+    // LUKS1: the recorded iterations.
+    let luks1 = |more: &str| {
+        let h = format!(r#", "keyslots_active": 8, "keyslot_iterations": 1075462{more}"#);
+        let j = data_luks(&h, key, &["luks"]).replace(r#""version": "2""#, r#""version": "1""#);
+        let b = built_from(&j, &[]);
+        (every_command(&b), boot_key_adds(&b)[0].clone())
+    };
+    let (all, add) = luks1(r#", "crypttab_key_file": {"key_file": "/etc/keys/data.key", "slot": 7, "iterations": 2000000}"#);
+    assert!(all.contains(" --key-slot=6 --key-file=") && add.contains(" --pbkdf-force-iterations=2000000 --key-slot=7 /dev/vdb2 "), "{all}");
+    assert_eq!(luks1(&rec("7")), luks1(""), "no iterations: a benchmark, as before");
+    // crypttab's key-slot= names it too: as it says, once.
+    let two = |more: &str| header(&format!("{ARGON2_SLOT0}, {T5}"), more);
+    let (f, add) = plan(&two(&rec("1")), &["luks", "key-slot=1"], &[]);
+    assert!(f.contains(" --key-slot=0 ") && add.contains(&format!("{T5_COST} --key-slot=1 /dev/vdb2 ")), "{f}{add}");
+    // Records that don't fit: the plan of a dump without one.
+    let other = rec("1").replace("data.key", "old.key");
+    for bad in [other.as_str(), &rec("32"), &rec("2"), &rec("null"), &rec("\"1\""), r#", "crypttab_key_file": 5"#] {
+        assert_eq!(plan(&two(bad), &["luks"], &[]), plan(&two(""), &["luks"], &[]), "{bad}");
+    }
+    let opts = &["luks", "key-slot=0"][..];
+    assert_eq!(plan(&two(&rec("1")), opts, &[]), plan(&two(""), opts, &[]));
+    let token = |more: &str| two(more).replace(r#""tokens": []"#, r#""tokens": [{"id": "0", "type": "systemd-recovery", "keyslots": ["1"]}]"#);
+    assert_eq!(plan(&token(&rec("1")), &["luks"], &[]), plan(&token(""), &["luks"], &[]));
+    // GRUB reads /boot through it: the new passphrase in slot 0, the key
+    // file in slot 1, with the temporary key and without.
+    let grub = |more: &str| {
+        let j = grub_luks_layout(&format!("{ARGON2_SLOT0}, {PBKDF2_SLOT1}"), Some("/etc/keys/root.key"), GRUB_212);
+        built_from(&swapped(&j, r#""tokens": []}, "x""#, &format!(r#""tokens": []{more}}}, "x""#)), &[])
+    };
+    let b = grub(&rec("1").replace("data.key", "root.key"));
+    let add = &boot_key_adds(&b)[0];
+    assert!(
+        add.contains(&format!("luksAddKey --key-file={RUN_DIR}/keys/cryptroot {PB_COST} --key-slot=1 /dev/vdb3 "))
+            && add.contains(&format!("else cryptsetup luksAddKey {PB_COST} --key-slot=1 /dev/vdb3 ")),
+        "{add}"
+    );
+    let ask = root_passphrase(&b);
+    assert!(ask.contains(" --key-slot=0 "), "{ask}");
+    assert_eq!(ask.replace(" --key-slot=0", ""), root_passphrase(&grub("")));
+}
+
 /// The boot key step's test of one keyslot (`luks_key_test_slot`), run by
 /// sh with a `cryptsetup` that exits CODE: 0 runs "opens"; 1 (that keyslot
 /// is empty) and 2 (it holds another key) run "not"; anything else fails

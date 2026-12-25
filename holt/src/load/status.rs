@@ -96,8 +96,8 @@ fn boot_done_here(layout: &Layout, mapping: &target::Mapping, sys: &Sys) -> bool
 /// What the boot stage keeps in `RUN_DIR` of the restored tree for its own
 /// run and puts back at its end: LVM's devices directory and its parent's
 /// mtime (commands.rs, `boot`), with their .new names while they're made;
-/// and the metadata of the files in GRUB's directory (load/grubmeta.rs),
-/// which stays there after the stage too.
+/// and the metadata of the files in GRUB's directory (load/grubmeta.rs,
+/// which also says whose list it is, and removes it itself at its end).
 /// A boot stage that stopped or failed between leaves them, and a run again
 /// keeps them, not the tree's (audit cmds2-5).  A restore or partition
 /// stage that runs removes them (exec.rs): the tree is a new one, maybe

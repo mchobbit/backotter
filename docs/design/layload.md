@@ -928,17 +928,26 @@ efivarfs bound in):
 6. Where step 4 ran `grub-install`, `update-grub` or `grub-mkconfig` (or
    Fedora's `grub2-` ones), the files they made anew get their metadata back
    (`bko-holt grub-meta`, `load/grubmeta.rs`).  A new file has the mode of
-   load's umask, root's owner and no ACLs or label of its own: MX's 0664
+   load's umask, root's owner and no ACLs of its own: MX's 0664
    core.efi, grub.efi and load.cfg came back 0644.  `grub-meta keep`, before
-   the chroot, lists the mode, owner and extended attributes (SELinux label
-   and ACLs among them) of each regular file in /boot/grub or /boot/grub2 in
+   the chroot, lists the mode, owner and extended attributes (ACLs among
+   them) of each regular file in /boot/grub or /boot/grub2 in
    `RUN_DIR/grub-meta`.  `grub-meta back`, after the SELinux labels and
-   before the atimes are put back, sets what differs.  A stage run again uses
-   the first run's list, and a partition or restore stage removes it.  What
-   can't be put back is a warning.  A file the backup hadn't got keeps what
-   GRUB gave it, and contents and mtimes stay the new ones.  A rescue system
-   started again after a boot stage that stopped halfway has lost the list,
-   as it has the other things kept in `RUN_DIR`.
+   before the atimes are put back, sets what differs, and removes the list.
+   The policy's labels stay: the kept one goes only on a file without any.
+   What can't be put back is a warning, and the list stays then.  A file the
+   backup hadn't got keeps what GRUB gave it, and contents and mtimes stay
+   the new ones.
+   A boot stage run again after one that stopped uses that one's list for
+   the files GRUB may have written since, by their mtimes; any other is
+   listed as it is now, for the tree may have been restored anew by hand.
+   The list says whose it is (what boot.started says, the target directory
+   and GRUB's): another restore's is discarded, with a warning.  A
+   partition, format or restore stage removes it.  A rescue system started
+   again after a boot stage that stopped halfway has lost the list, and load
+   can't say so: boot.started and the other marks were in `RUN_DIR` too, and
+   in the tree GRUB's newer files look the same after a stage that ended.
+   That boot stage run again leaves those files the mode GRUB gave them.
 
 On ABRoot (Vanilla OS 3, `boot.abroot`: docs/design/vanillaos.md) the
 stage runs none of 1 to 4 and no chroot.  The master grub.cfg on /boot,

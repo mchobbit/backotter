@@ -5,8 +5,9 @@
 
 use super::btrfs::tests::{MOUNTED, ROOTFS, SECOND, by_hands, second};
 use super::btrfs::{self, KIND};
+use super::fdisk::TableKind;
 use super::testing::*;
-use super::{Facts, make};
+use super::{Facts, Found, make};
 use crate::json::{Obj, Value, parse};
 use crate::target;
 use crate::unpack::is_mounted;
@@ -84,13 +85,18 @@ const PLACES: [&str; 15] = [
     "/var",
 ];
 
-/// So many of them, always the same.
-fn by_chance(many: usize) -> Vec<Machine> {
+/// Random numbers below what is asked for, always the same ones.
+fn dice() -> impl FnMut(usize) -> usize {
     let mut seed: u64 = 1;
-    let mut next = |n: usize| {
+    move |n: usize| {
         seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
         usize::try_from((seed >> 33) % n as u64).unwrap()
-    };
+    }
+}
+
+/// So many of them, always the same.
+fn by_chance(many: usize) -> Vec<Machine> {
+    let mut next = dice();
     (0..many).map(|i| one(i, &mut next)).collect()
 }
 
@@ -606,6 +612,195 @@ fn what_is_said_of_the_files_is_what_the_kernel_would_show() {
     for code in ["mount_empty", "subvolume_differs"] {
         assert!(all[code] > many / 10, "{code}: {}", all[code]);
     }
+}
+
+/// What fstab has on `vdb` in the machines below.
+const PLAIN: [(&str, &str, &str); 4] = [
+    ("vdb1", "/srv", "ext4"),
+    ("vdb2", "/srv/data", "xfs"),
+    ("vdb3", "/srv/data/in", "vfat"),
+    ("vdb4", "/opt", "ext4"),
+];
+
+/// A machine with plain file systems in fstab, and all kinds of things on top of them, or
+/// mounted instead.  In MOUNTS each has its name in the log.
+fn plain(i: usize, next: &mut impl FnMut(usize) -> usize) -> Machine {
+    let mut facts = deb();
+    let table = [
+        "1 2048 2097152 83",
+        "2 2099200 2097152 83",
+        "3 4196352 2097152 b",
+        "4 6293504 2097152 83",
+    ];
+    let vdb = disk(
+        "/dev/vdb",
+        12_884_901_888,
+        TableKind::Dos,
+        "11223344",
+        &table,
+    );
+    here(&mut facts.fdisk)[1] = vdb;
+    here(&mut facts.mounts).retain(|m| m.source != "/dev/vdb");
+    let mut mounts: Vec<(String, String, &str)> = Vec::new();
+    for (n, (dev, at, kind)) in PLAIN.into_iter().enumerate() {
+        let id = match kind {
+            "vfat" => "1234-ABCD".into(),
+            _ => format!("48334649-cf12-462e-ac15-00000000000{n}"),
+        };
+        row(&mut facts, &format!("/dev/{dev} {at} {kind} 1048576 {id}"));
+        let auto = next(5) == 0;
+        let options = if auto {
+            "noauto,x-systemd.automount"
+        } else {
+            "noauto"
+        };
+        line(&mut facts, &format!("/dev/{dev} {at} {kind} {options}"));
+        if auto {
+            mounts.push(("systemd-1".into(), at.into(), "autofs"));
+        }
+        if next(4) > 0 {
+            mounts.push((format!("/dev/{dev}"), at.into(), kind));
+        }
+        below(&mut facts, &at[1..], [0, 7, 7, 7][next(4)]);
+    }
+    for _ in 0..next(5) {
+        let at = ["/srv", "/srv/data", "/srv/data/in", "/opt", "/mnt/a"][next(5)];
+        let (source, kind) = match next(6) {
+            0 => ("tmpfs".into(), "tmpfs"),
+            1 => ("/dev/vdc1".into(), "ext4"),
+            2 => ("box:/srv".into(), "nfs4"),
+            3 => ("/dev/vda3".into(), "ext4"),
+            _ => {
+                let (dev, _, kind) = PLAIN[next(4)];
+                (format!("/dev/{dev}"), kind)
+            }
+        };
+        mounts.push((source, at.into(), kind));
+    }
+    below(&mut facts, "mnt/a", [0, 7][next(2)]);
+    for (source, at, kind) in &mounts {
+        mount(&mut facts, &format!("{source} {at} {kind} rw"));
+    }
+    let kinds: BTreeMap<String, &str> = mounts.iter().map(|m| (m.0.clone(), m.2)).collect();
+    let mounts = mounts.iter().map(|(source, at, _)| Mount {
+        on: source.clone(),
+        at: at.clone(),
+        path: String::new(),
+    });
+    let mounts: Vec<Mount> = mounts.collect();
+    // `df` has numbers of what can be seen alone.
+    for m in seen(&mounts).iter().filter(|m| m.on != "systemd-1") {
+        free(&mut facts, &m.on, &m.at, 1000, 10, 990);
+        here(&mut facts.df).last_mut().unwrap().kind = kinds[&m.on].into();
+    }
+    match next(4) {
+        0 => facts.mounts = Found::Absent,
+        1 => facts.df = Found::Absent,
+        _ => {}
+    }
+    Machine {
+        name: format!("plain-{i}"),
+        facts,
+        mounts,
+    }
+}
+
+/// Of each place in the fstab of M, one of `plain`, whether V's page says that the files from
+/// there were in something else, held against what the kernel would have shown.  Counts what
+/// there was to say.
+fn plain_faults(m: &Machine, v: &Value, some: &mut usize) -> Vec<String> {
+    let before = seen(&m.mounts);
+    let all = v.arr_at(&["mondo", "open"]).iter();
+    let texts: Vec<[&str; 2]> = all
+        .map(|o| ["what", "risk"].map(|k| o.get_str(k).unwrap_or("")))
+        .collect();
+    let files = |at: &str| m.facts.names.below[&at[1..]] > 0;
+    let in_fstab = |o: &Mount| {
+        PLAIN
+            .iter()
+            .any(|p| o.at == p.1 && o.on == format!("/dev/{}", p.0))
+    };
+    let listed = m.facts.mounts.here().is_some();
+    let mut out = Vec::new();
+    for (dev, at, kind) in PLAIN {
+        let own = |o: &&Mount| o.on == format!("/dev/{dev}");
+        let over = m.mounts.iter().filter(own).any(|o| o.at == at);
+        let top = spot(&before, at).map(|s| s.0);
+        let top = top.filter(|t| !own(t) && t.on != "systemd-1" && files(at));
+        // Nor can `df` alone tell that one of these wasn't mounted later.
+        let mut lines = m.facts.fstab.here().unwrap().iter();
+        let auto = lines.any(|l| l.file == at && l.options.ends_with(",x-systemd.automount"));
+        let top = top.filter(|t| t.at == at || listed || !auto);
+        // What is above it by fstab is no more than where it wasn't mounted.
+        let top = top.filter(|t| t.at == at || (listed && over) || !in_fstab(t));
+        let says = format!(" has the {kind} on {dev} at {at}: the files that the backup has from");
+        let on_top = format!(
+            ", on top of the {kind} on {dev} that /etc/fstab has at {at}: the files that the \
+             backup has from there go into that {kind}"
+        );
+        let said = texts
+            .iter()
+            .filter(|t| t[0].contains(&says) || t[0].contains(&on_top));
+        let said: Vec<_> = said.collect();
+        // Where the mountlist and `mount` are at odds, that is what is told.
+        let odd = format!("not known: what was mounted at {at}");
+        let odd = texts.iter().any(|t| t[0] == odd);
+        let Some(top) = top else {
+            if !said.is_empty() {
+                out.push(format!("nothing was on top at {at}: {said:?}"));
+            }
+            continue;
+        };
+        *some += 1;
+        let [[what, risk]] = said[..] else {
+            if !odd || !said.is_empty() {
+                out.push(format!(
+                    "{} at {} is on top at {at}: {said:?}",
+                    top.on, top.at
+                ));
+            }
+            continue;
+        };
+        let by = if top.at == at {
+            format!("{at} was {}", top.on)
+        } else {
+            format!("{at} was a directory of {}", top.on)
+        };
+        let place = format!("which was mounted at {}", top.at);
+        let there = top.at == at || what.contains(&place);
+        if odd || !what.starts_with(&by) || !there || what.contains(" on top ") != (listed && over)
+        {
+            out.push(format!("{at}: {what}, but it was {top:?}"));
+        }
+        let also = before.iter().filter(own).filter(|o| files(&o.at));
+        let also: Vec<&str> = also.map(|o| &*o.at).collect();
+        let none = risk.starts_with(&format!("what was in the {kind} on {dev} itself isn't"));
+        if none != also.is_empty() || !also.iter().all(|a| risk.contains(a)) {
+            out.push(format!("{at}: {risk}, but it was to be seen at {also:?}"));
+        }
+    }
+    out
+}
+
+/// The same for an ext4, an XFS and a FAT: what was on top of them during the backup.
+#[test]
+fn what_was_on_top_is_said_where_the_kernel_would_show_it() {
+    let mut next = dice();
+    let (mut bad, mut some) = (Vec::new(), 0);
+    let many = many();
+    for i in 0..many {
+        let m = plain(i, &mut next);
+        match layout(&m) {
+            Ok(v) => {
+                let of = plain_faults(&m, &v, &mut some);
+                bad.extend(of.first().map(|f| m.shown(f)));
+            }
+            Err(why) => bad.push(m.shown(&why)),
+        }
+    }
+    let first = bad.iter().take(12).cloned().collect::<Vec<_>>().join("\n");
+    assert!(bad.is_empty(), "{} of {many}:\n{first}", bad.len());
+    assert!(some > many / 2, "{some}");
 }
 
 /// How many random machines there are.

@@ -90,6 +90,23 @@ fn mounted() -> Vec<Machine> {
             }),
             &[],
         ),
+        // Something was on top of what fstab has, and that was to be seen elsewhere or not.
+        (
+            case(data_disk(3, ID), |f| {
+                mount(f, "/dev/vdb1 /srv ext4 rw");
+                mount(f, "tmpfs /srv tmpfs rw");
+            }),
+            &[],
+        ),
+        (
+            case(data_disk(3, ID), |f| {
+                mount(f, "/dev/vdb1 /srv ext4 rw");
+                mount(f, "/dev/vdb1 /mnt/b ext4 rw");
+                below(f, "mnt/b", 9);
+                mount(f, "tmpfs /srv tmpfs rw");
+            }),
+            &[],
+        ),
     ]
 }
 
@@ -421,7 +438,7 @@ fn machines() -> Vec<Machine> {
 /// Code, level and what a wrong guess leads to.  Who changes a text reads
 /// here whether its level is still right; more than one line of a code is more
 /// than one text.
-const TABLE: [(&str, Level, &str); 92] = [
+const TABLE: [(&str, Level, &str); 94] = [
     (
         "may_not_fit",
         Level::Stop,
@@ -486,6 +503,16 @@ const TABLE: [(&str, Level, &str); 92] = [
         "not_mounted",
         Level::Stop,
         "its files go into the file system above it, and are hidden there when it is mounted again; if they don't fit there, the restore stops halfway",
+    ),
+    (
+        "not_mounted",
+        Level::Stop,
+        "what was in the ext4 on vdb1 itself isn't in this backup: it must come from another one.  The files from /srv go into it instead; if they don't fit there, the restore stops halfway",
+    ),
+    (
+        "not_mounted",
+        Level::Stop,
+        "of the ext4 on vdb1 itself this backup has only what was to be seen at /mnt/b.  The files from /srv go into it instead; if they don't fit there, the restore stops halfway",
     ),
     (
         "may_not_fit",

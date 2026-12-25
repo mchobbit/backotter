@@ -2,10 +2,12 @@
 //! the files of a btrfs go.  docs/design/mondo-layout.md, "btrfs", "Mounted by hand".
 
 use super::Facts;
-use super::btrfs::{KIND, Tree, idle, is_in, trim};
+use super::btrfs::{KIND, Tree, idle, is_below, is_in, trim};
 use super::left;
 use super::make::Work;
 use super::refuse::files_at;
+use super::tables::share;
+use crate::entry::show;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A directory of a file system: its device, and the path from its top level, without a
@@ -68,6 +70,164 @@ fn ups(at: &str) -> impl Iterator<Item = &str> {
         next = up.filter(|u| !u.is_empty());
         Some(own)
     })
+}
+
+/// One line of the log's lists: what was mounted, where, and as which type.
+type Line<'a> = (&'a str, &'a str, &'a str);
+
+/// What the files were in that the backup has from a place, where that isn't what fstab has
+/// there.
+pub(super) struct Top<'a> {
+    pub source: &'a str,
+    pub kind: &'a str,
+    /// Where it was mounted: at the place itself, or further up.
+    pub by: &'a str,
+    /// Whether the list has what fstab says at the place too, so that it was hidden.
+    pub over: bool,
+}
+
+impl Top<'_> {
+    /// It, as the log has it, seen from the place AT.
+    pub(super) fn shown(&self, at: &str) -> String {
+        let (source, kind) = (show(self.source.as_bytes()), show(self.kind.as_bytes()));
+        let what = if [self.kind, "none"].contains(&self.source) {
+            kind
+        } else {
+            format!("{source} ({kind})")
+        };
+        if self.by == trim(at) {
+            return what;
+        }
+        let by = show(self.by.as_bytes());
+        format!("a directory of {what}, which was mounted at {by}")
+    }
+}
+
+/// What was on top of the file system on the device NAME at PLACE, where fstab has it, or was
+/// there instead of it.  `None` too where that one wasn't mounted at all and nothing else took
+/// its place, and where the log doesn't say for certain what was there.
+pub(super) fn on_top<'a>(work: &Work<'a>, name: &str, place: &str) -> Option<Top<'a>> {
+    let facts = work.facts;
+    let place = trim(place);
+    // What is mounted over `/` no program sees that runs already, though both lists have it.
+    if place == "/" {
+        return None;
+    }
+    let is_own = |l: &Line<'_>| work.device(l.0).as_deref() == Some(name);
+    let mounts = facts.mounts.here().map_or(&[][..], |m| m);
+    let lines = mounts.iter();
+    let lines: Vec<Line<'a>> = lines
+        .map(|m| (&*m.source, trim(&m.target), &*m.fstype))
+        .collect();
+    let over = lines.iter().any(|l| l.1 == place && is_own(l));
+    // `df` has numbers only of what can be seen.
+    let df = facts.df.here().into_iter().flatten();
+    let df: Vec<Line<'a>> = df
+        .map(|d| (&*d.device, trim(&d.target), &*d.kind))
+        .collect();
+    let there: Vec<_> = df.iter().filter(|l| l.1 == place).collect();
+    let own = there.iter().filter(|l| is_own(l)).count();
+    let top = match there.last() {
+        Some(l) if own == 0 => **l,
+        Some(_) if own == there.len() => return None,
+        None if facts.mounts.here().is_none() => above(work, &df, place)?,
+        last => {
+            let i = seen_at(facts, &lines, place)?;
+            let l = lines[i];
+            // The list doesn't say what is mounted at the first look.
+            let mut later = lines[i + 1..].iter().filter(|l| l.2 == "autofs");
+            if later.any(|a| is_below(place, a.1) && is_below(a.1, l.1)) {
+                return None;
+            }
+            if is_own(&l) && last.is_none() {
+                // `df` should have it then.  What that has instead can be missing here.
+                above(work, &df, place).filter(|l| !lines.contains(l))?
+            } else {
+                Some(l).filter(|l| l.1 == place || over || !by_fstab(work, l))?
+            }
+        }
+    };
+    let (source, by, kind) = top;
+    // Its options are only in the list of mounts.
+    let mut same = mounts
+        .iter()
+        .filter(|m| m.source == source && trim(&m.target) == by);
+    let options = same.next_back().map_or("", |m| &*m.options);
+    let known = !is_own(&top) && !another_name(source) && !shows(&top, options, place);
+    known.then_some(Top {
+        source,
+        kind,
+        by,
+        over,
+    })
+}
+
+/// Which of LINES, those of `mount`, was to be seen at PLACE or nearest above it, but for `/`.
+fn seen_at(facts: &Facts, lines: &[Line<'_>], place: &str) -> Option<usize> {
+    let seen = visible(facts);
+    let last = |p| (0..lines.len()).rfind(|&i| seen[i] && lines[i].1 == p);
+    ups(place).find_map(last)
+}
+
+/// What was mounted above PLACE by DF, which has nothing there, if fstab hasn't got it.
+fn above<'a>(work: &Work<'_>, df: &[Line<'a>], place: &str) -> Option<Line<'a>> {
+    let mut lines = work.facts.fstab.here().into_iter().flatten();
+    let own = lines.find(|f| trim(&f.file) == place)?;
+    // One that is mounted at the first look can have come after the list was made.
+    if own.options.split(',').any(|o| o == "x-systemd.automount") {
+        return None;
+    }
+    let up = ups(place).find_map(|p| df.iter().rfind(|l| l.1 == p));
+    up.filter(|l| !by_fstab(work, l)).copied()
+}
+
+/// Whether fstab has L where that was mounted.
+fn by_fstab(work: &Work<'_>, l: &Line<'_>) -> bool {
+    let (source, at, kind) = *l;
+    let device = work.device(source);
+    if device.is_some() && work.at(at) == device.as_deref() {
+        return true;
+    }
+    let mut lines = work.facts.fstab.here().into_iter().flatten();
+    let same = |f: &str| f == kind && !source.starts_with("/dev/");
+    lines.any(|f| trim(&f.file) == at && (f.spec == source || same(&f.fstype)))
+}
+
+/// Whether SOURCE can be a name of any device: `mount` shows the one that the kernel or an
+/// initramfs used.
+fn another_name(source: &str) -> bool {
+    let all = ["/dev/block/", "/dev/disk/", "/dev/dm-", "/dev/root"];
+    all.iter().any(|n| source.starts_with(n))
+}
+
+/// Whether L, mounted with OPTIONS, shows the files that are at PLACE below it, as an overlay
+/// or gocryptfs does it: then its source or its options name that, or something in it.
+fn shows(l: &Line<'_>, options: &str, place: &str) -> bool {
+    let (source, _, kind) = *l;
+    let words = source.split(':').chain(options.split([',', ':', '=']));
+    let mut dirs = words.filter(|w| w.starts_with('/'));
+    let other = source.starts_with("/dev/") || share(source, kind);
+    !other && dirs.any(|w| is_below(trim(w), place))
+}
+
+/// Where else the file system on NAME could be seen than at PLACE, with files in the backup.
+pub(super) fn also_seen<'a>(work: &Work<'a>, name: &str, place: &str) -> BTreeSet<&'a str> {
+    let facts = work.facts;
+    let mounts = facts
+        .mounts
+        .here()
+        .into_iter()
+        .flatten()
+        .zip(visible(facts));
+    let mounts = mounts
+        .filter(|(_, v)| *v)
+        .map(|(m, _)| (&m.source, &m.target));
+    let df = facts.df.here().into_iter().flatten();
+    let all = mounts.chain(df.map(|d| (&d.device, &d.target)));
+    let own = all.filter(|(d, _)| work.device(d).as_deref() == Some(name));
+    let own = own.map(|(_, at)| trim(at));
+    own.filter(|at| *at != trim(place) && files_at(facts, at) > 0)
+        .collect()
 }
 
 /// PATH with REST below it.

@@ -5,7 +5,7 @@ use super::facts::Facts;
 use super::make::{NO_RECORD, Words, Work, guid};
 use super::mountlist::MountRow;
 use super::tables::{FstabLine, Mounted, share};
-use super::{Level, Whence, btrfs, fs, refuse, signs, volumes};
+use super::{Level, Whence, btrfs, flow, fs, refuse, signs, volumes};
 use crate::entry::show;
 use crate::json::{Obj, Value};
 use crate::report::Refusal;
@@ -243,6 +243,7 @@ pub(super) fn plan(work: &mut Work<'_>) -> Result<Refs, Refusal> {
     other_words(work);
     open.say(work);
     unmounted(work, &refs.fstab);
+    covered(work, &refs.fstab);
     unused(work, &refs.fstab);
     refs.mounts = mounts(work);
     refs.swaps = work
@@ -979,6 +980,9 @@ fn other_words(work: &mut Work<'_>) {
 /// file system it goes into.  A snap binds a few dictionaries.
 const MANY: u64 = 1000;
 
+/// What it leads to where they don't.
+const HALFWAY: &str = "if they don't fit there, the restore stops halfway";
+
 /// What was mounted and `load` doesn't mount, each with its mount point.
 #[derive(Default)]
 struct Unmounted<'a> {
@@ -1097,7 +1101,6 @@ fn unmounted(work: &mut Work<'_>, fstab: &[Value]) {
         );
         work.marks.note("mounted_twice", text);
     }
-    let halfway = "if they don't fit there, the restore stops halfway";
     let mut open = |from, what: String, why: &str, risk: String| {
         let words = Words {
             what,
@@ -1114,7 +1117,7 @@ fn unmounted(work: &mut Work<'_>, fstab: &[Value]) {
             from,
             format!("mounted, but not by /etc/fstab: {}", list(by_hand)),
             "/etc/fstab has no line for it, but the backup has files of it",
-            format!("its files go into the file system above it; {halfway}"),
+            format!("its files go into the file system above it; {HALFWAY}"),
         );
     }
     if !many.is_empty() {
@@ -1122,7 +1125,7 @@ fn unmounted(work: &mut Work<'_>, fstab: &[Value]) {
             from,
             format!("mounted in a second place too: {}", list(many)),
             "`load` doesn't mount it there, but the backup has many or big files from there",
-            format!("those files go into the file system above it once more; {halfway}"),
+            format!("those files go into the file system above it once more; {HALFWAY}"),
         );
     }
     if !shares.is_empty() {
@@ -1132,7 +1135,7 @@ fn unmounted(work: &mut Work<'_>, fstab: &[Value]) {
             "`load` doesn't mount it, but the backup has files of it",
             format!(
                 "its files go into the file system above it, and are hidden there when it is \
-                 mounted again; {halfway}"
+                 mounted again; {HALFWAY}"
             ),
         );
     }
@@ -1151,9 +1154,74 @@ fn unmounted(work: &mut Work<'_>, fstab: &[Value]) {
             ),
             "Mondo's log, which has it, is missing or can't be used",
             format!(
-                "its files go into the file system above it, and aren't encrypted there; {halfway}"
+                "its files go into the file system above it, and aren't encrypted there; {HALFWAY}"
             ),
         );
+    }
+}
+
+/// Where a line of FSTAB, the layout's, has a file system and the files that the backup has
+/// from there were in something else, mounted on top of it or above.  They go into that file
+/// system, and its own aren't in the backup.  `btrfs` has said it of its own.
+fn covered(work: &mut Work<'_>, fstab: &[Value]) {
+    let facts = work.facts;
+    let lines = || facts.fstab.here().into_iter().flatten();
+    // `load` leaves these out, so that nothing goes into them.
+    let idle = |at: &str| {
+        btrfs::some_by_hand(work) && lines().any(|l| l.file == at && btrfs::idle(work, l))
+    };
+    let mut all = Vec::new();
+    for l in fstab {
+        let (Some(at), Some(name)) = (l.get_str("file"), l.get_str("resolves_to")) else {
+            continue;
+        };
+        let kind = work.contents.get(name).map_or("", |c| &c.kind);
+        if !at.starts_with('/') || ["", btrfs::KIND].contains(&kind) || idle(at) {
+            continue;
+        }
+        let some = refuse::files_at(facts, at) > 0;
+        // `mounts` tells of two records that contradict each other.
+        let mut own = facts.mounts.here().into_iter().flatten();
+        let odd = own.any(|m| m.target == at && work.device(&m.source).is_some());
+        if !some || odd && elsewhere(work, at).is_some() {
+            continue;
+        }
+        let Some(top) = flow::on_top(work, name, at) else {
+            continue;
+        };
+        let (shown, own) = (
+            show(at.as_bytes()),
+            format!("the {kind} on {}", work.called(name)),
+        );
+        let has = if top.over {
+            format!("on top of {own} that /etc/fstab has at {shown}")
+        } else {
+            format!("and /etc/fstab has {own} at {shown}")
+        };
+        let what = format!(
+            "{shown} was {}, {has}: the files that the backup has from there go into that {kind}",
+            top.shown(at)
+        );
+        let also = flow::also_seen(work, name, at);
+        let also: Vec<String> = also.iter().map(|a| show(a.as_bytes())).collect();
+        let gone = if also.is_empty() {
+            format!("what was in {own} itself isn't in this backup: it must come from another one")
+        } else {
+            let also = also.join(" and ");
+            format!("of {own} itself this backup has only what was to be seen at {also}")
+        };
+        let risk = format!("{gone}.  The files from {shown} go into it instead; {HALFWAY}");
+        all.push((what, risk));
+    }
+    for (what, risk) in all {
+        let words = Words {
+            what,
+            why: "Mondo saves what is on top, and `load` mounts what /etc/fstab says".into(),
+            risk,
+            ..Words::default()
+        };
+        let from = (Whence::Log, "Mondo's log");
+        work.marks.left_out("not_mounted", Vec::new(), from, words);
     }
 }
 
@@ -2024,6 +2092,370 @@ mod tests {
                 assert_eq!(got.contains(&want[0]), listed, "{kind}");
                 assert!(got.iter().any(|g| g.0.starts_with("not known: whether")));
             }
+        }
+    }
+
+    /// `data_disk` with KIND at PLACE, FILES from there, and the lines MOUNTS.
+    fn over(place: &str, kind: &str, mounts: &[&str], files: u64) -> Facts {
+        let mut f = deb();
+        data_disk(&mut f, place);
+        here(&mut f.mountlist).last_mut().unwrap().format = kind.into();
+        here(&mut f.fstab).last_mut().unwrap().fstype = kind.into();
+        mounts.iter().for_each(|m| mount(&mut f, m));
+        below(&mut f, &place[1..], files);
+        f
+    }
+
+    /// The same mounts as `df` has them: only what can be seen has numbers.
+    fn by_df(f: &mut Facts, source: &str, at: &str, kind: &str) {
+        free(f, source, at, 1000, 10, 990);
+        here(&mut f.df).last_mut().unwrap().kind = kind.into();
+    }
+
+    /// The backup has the files of what was on top.  That was said of a btrfs alone.
+    #[test]
+    fn what_was_mounted_on_top_of_a_place_in_fstab_is_told_of() {
+        let risk = "what was in the ext4 on vdb1 itself isn't in this backup: it must come from \
+                    another one.  The files from /srv go into it instead; if they don't fit \
+                    there, the restore stops halfway";
+        for (source, kind, shown) in [
+            ("/dev/vdc1", "xfs", "/dev/vdc1 (xfs)"),
+            ("/dev/loop3", "squashfs", "/dev/loop3 (squashfs)"),
+            // `mount --bind` of a directory of `/`.
+            ("/dev/vda3", "ext4", "/dev/vda3 (ext4)"),
+            ("tmpfs", "tmpfs", "tmpfs"),
+            ("none", "tmpfs", "tmpfs"),
+            ("scratch", "tmpfs", "scratch (tmpfs)"),
+            // The other machine's place can have the same name.
+            ("box:/srv", "nfs4", "box:/srv (nfs4)"),
+            ("ann@box:/srv", "fuse.sshfs", "ann@box:/srv (fuse.sshfs)"),
+        ] {
+            let top = format!("{source} /srv {kind} rw");
+            let own = "/dev/vdb1 /srv ext4 rw";
+            let go = "the files that the backup has from there go into that ext4";
+            let hid = format!(
+                "/srv was {shown}, on top of the ext4 on vdb1 that /etc/fstab has at /srv: {go}"
+            );
+            let instead =
+                format!("/srv was {shown}, and /etc/fstab has the ext4 on vdb1 at /srv: {go}");
+            let mut f = over("/srv", "ext4", &[own, &top], 12);
+            // By either list, or both.
+            assert_eq!(not_mounted(&made(&f, &[])), [(&hid[..], risk)], "{source}");
+            by_df(&mut f, source, "/srv", kind);
+            assert_eq!(not_mounted(&made(&f, &[])), [(&hid[..], risk)], "{source}");
+            f.mounts = Found::Absent;
+            assert_eq!(not_mounted(&made(&f, &[])), [(&instead[..], risk)]);
+            // With neither nobody can say.
+            f.df = Found::Absent;
+            let v = made(&f, &[]);
+            let got = not_mounted(&v);
+            assert_eq!(got.len(), 1);
+            assert!(got[0].0.starts_with("not known: whether"), "{got:?}");
+            // What fstab has wasn't there at all, as with `noauto`.
+            let mut f = over("/srv", "ext4", &[&top], 12);
+            by_df(&mut f, source, "/srv", kind);
+            assert_eq!(not_mounted(&made(&f, &[])), [(&instead[..], risk)]);
+        }
+        // Without `df` two records are at odds here, and that is told of already.
+        let f = over("/srv", "ext4", &["/dev/vda3 /srv ext4 rw"], 12);
+        let v = made(&f, &[]);
+        assert_eq!(not_mounted(&v), []);
+        let all = v.arr_at(&["mondo", "open"]).iter();
+        let mut what = all.filter_map(|o| o.get_str("what"));
+        assert!(what.any(|w| w == "not known: what was mounted at /srv"));
+    }
+
+    #[test]
+    fn what_was_on_top_is_told_of_for_every_file_system() {
+        for kind in ["ext2", "ext3", "ext4", "xfs", "vfat", "f2fs", "nilfs2"] {
+            let own = format!("/dev/vdb1 /srv {kind} rw");
+            let f = over("/srv", kind, &[&own, "tmpfs /srv tmpfs rw"], 12);
+            let v = made(&f, &[]);
+            let [(what, risk)] = not_mounted(&v)[..] else {
+                panic!("{kind}");
+            };
+            assert!(what.ends_with(&format!(" go into that {kind}")), "{what}");
+            let own = format!("what was in the {kind} on vdb1 itself isn't in this backup");
+            assert!(risk.starts_with(&own), "{risk}");
+        }
+        // Of the system's own places, and a volume by its name.
+        let mut f = deb();
+        mount(&mut f, "tmpfs /boot tmpfs rw");
+        here(&mut f.df).retain(|d| d.target != "/boot");
+        let v = made(&f, &[]);
+        assert!(
+            not_mounted(&v)[0].0.contains("the ext4 on vda1 that"),
+            "{:?}",
+            not_mounted(&v)
+        );
+        let mut f = ubuefi();
+        mount(&mut f, "/dev/sda1 /boot/efi vfat rw");
+        here(&mut f.df).retain(|d| d.target != "/boot/efi");
+        let v = made(&f, &[]);
+        assert!(not_mounted(&v)[0].0.contains("the vfat on vda1 that"));
+        let mut f = rlvm();
+        data_group(&mut f, "data", &["all"]);
+        row(&mut f, &format!("/dev/mapper/data-all /data ext4 lvm {ID}"));
+        line(&mut f, "/dev/data/all /data ext4 defaults 2");
+        below(&mut f, "data", 12);
+        mount(&mut f, "/dev/mapper/data-all /data ext4 rw");
+        assert_eq!(not_mounted(&made(&f, &[])), []);
+        mount(&mut f, "tmpfs /data tmpfs rw");
+        let v = made(&f, &[]);
+        assert!(not_mounted(&v)[0].0.contains(" on data/all that"));
+    }
+
+    /// Then what fstab has further down can't be seen either.
+    #[test]
+    fn what_was_mounted_above_a_place_in_fstab_is_told_of() {
+        let own = "/dev/vdb1 /srv/data ext4 rw";
+        let go = "the files that the backup has from there go into that ext4";
+        for (source, kind, shown) in [
+            ("tmpfs", "tmpfs", "tmpfs"),
+            ("/dev/vdc1", "ext4", "/dev/vdc1 (ext4)"),
+            ("box:/x", "nfs4", "box:/x (nfs4)"),
+        ] {
+            let was = format!("/srv/data was a directory of {shown}, which was mounted at /srv");
+            let hid =
+                format!("{was}, on top of the ext4 on vdb1 that /etc/fstab has at /srv/data: {go}");
+            let instead = format!("{was}, and /etc/fstab has the ext4 on vdb1 at /srv/data: {go}");
+            let top = format!("{source} /srv {kind} rw");
+            let mut f = over("/srv/data", "ext4", &[own, &top], 12);
+            let what = |f: &Facts| -> Vec<String> {
+                let v = made(f, &[]);
+                not_mounted(&v).iter().map(|o| o.0.to_string()).collect()
+            };
+            assert_eq!(what(&f), [&hid[..]]);
+            by_df(&mut f, source, "/srv", kind);
+            assert_eq!(what(&f), [&hid[..]]);
+            f.mounts = Found::Absent;
+            assert_eq!(what(&f), [&instead[..]]);
+            let f = over("/srv/data", "ext4", &[&top], 12);
+            assert_eq!(what(&f), [&instead[..]]);
+            // The other way round nothing is hidden.
+            let f = over("/srv/data", "ext4", &[&top, own], 12);
+            assert_eq!(what(&f), [""; 0]);
+            // The one above has a place of its own, and what it hides has another.
+            let mut f = over("/srv/data", "ext4", &[own, &top], 12);
+            below(&mut f, "srv", 3);
+            let all = what(&f);
+            assert_eq!(all.len(), if kind == "tmpfs" { 1 } else { 2 });
+            assert_eq!(all.last(), Some(&hid));
+        }
+    }
+
+    /// Nothing is claimed that isn't so, or that the log doesn't have.
+    #[test]
+    fn an_ordinary_mount_is_nothing_on_top() {
+        let own = "/dev/vdb1 /srv ext4 rw";
+        let auto = "systemd-1 /srv autofs rw,fd=40,direct";
+        for (why, mounts) in [
+            ("alone", &[own][..]),
+            ("it is there twice", &[own, own]),
+            (
+                "a directory of its own over it",
+                &[own, "/dev/vdb1 /srv ext4 rw,noatime"],
+            ),
+            ("made at the first look", &[auto, own]),
+            ("or later than the list", &[auto]),
+            ("over something else", &["tmpfs /srv tmpfs rw", own]),
+            (
+                "over something else, further up",
+                &["tmpfs /srv tmpfs rw", auto],
+            ),
+            ("further down", &[own, "tmpfs /srv/tmp tmpfs rw"]),
+            ("beside it", &[own, "tmpfs /srv2 tmpfs rw"]),
+            // Told of by `not_known`: the log doesn't have it.
+            ("it wasn't there, nor was anything else", &[]),
+            // That can be a name of its own.
+            (
+                "by its UUID",
+                &["/dev/disk/by-uuid/48334649-cf12-462e-ac15-000000000001 /srv ext4 rw"],
+            ),
+            // These show its own files.
+            (
+                "an overlay",
+                &[
+                    own,
+                    "overlay /srv overlay rw,lowerdir=/srv,upperdir=/var/a,workdir=/var/b",
+                ],
+            ),
+            ("gocryptfs", &[own, "/srv/.enc /srv fuse.gocryptfs rw"]),
+            ("a mergerfs", &[own, "/srv:/mnt/b /srv fuse.mergerfs rw"]),
+        ] {
+            let f = over("/srv", "ext4", mounts, 12);
+            assert_eq!(not_mounted(&made(&f, &[])), [], "{why}");
+        }
+        // One further up that fstab has too.
+        for (spec, kind) in [("tmpfs", "tmpfs"), ("box:/x", "nfs")] {
+            let mut f = over(
+                "/srv/data",
+                "ext4",
+                &[&format!("{spec} /srv {kind} rw")],
+                12,
+            );
+            line(&mut f, &format!("{spec} /srv {kind} defaults"));
+            assert_eq!(not_mounted(&made(&f, &[])), []);
+        }
+        // An overlay of others is one, and so is what `df` alone has.
+        let other = "overlay /srv overlay rw,lowerdir=/mnt/a,upperdir=/mnt/b,workdir=/mnt/c";
+        let f = over("/srv", "ext4", &[own, other], 12);
+        assert_eq!(not_mounted(&made(&f, &[])).len(), 1);
+        // `df` has its own numbers there: then the other list is damaged.
+        for top in ["/dev/vdc1 /srv ext4 rw", "tmpfs /srv tmpfs rw"] {
+            for mounts in [&[own, top][..], &[top]] {
+                let mut f = over("/srv", "ext4", mounts, 12);
+                by_df(&mut f, "/dev/vdb1", "/srv", "ext4");
+                assert_eq!(not_mounted(&made(&f, &[])), []);
+            }
+        }
+        let mut f = over("/srv", "ext4", &[own], 12);
+        by_df(&mut f, "/dev/vda1", "/srv", "ext4");
+        let v = made(&f, &[]);
+        assert_eq!(not_mounted(&v), []);
+        assert!(all_open(&v).contains(&"not_known"));
+        // One further up that only `df` has: the other list has lost it.
+        let mut f = over("/srv/data", "ext4", &["/dev/vdb1 /srv/data ext4 rw"], 12);
+        by_df(&mut f, "tmpfs", "/srv", "tmpfs");
+        assert_eq!(not_mounted(&made(&f, &[])).len(), 1);
+        // With it `df` has lost the numbers of what is on top of that.
+        here(&mut f.mounts).insert(
+            0,
+            Mounted {
+                source: "tmpfs".into(),
+                target: "/srv".into(),
+                fstype: "tmpfs".into(),
+                options: "rw".into(),
+            },
+        );
+        assert_eq!(not_mounted(&made(&f, &[])), []);
+        // An older `df` has numbers for both: then the order decides.
+        let top = "tmpfs /srv tmpfs rw";
+        for (mounts, some) in [([own, top], 1), ([top, own], 0)] {
+            let mut f = over("/srv", "ext4", &mounts, 12);
+            by_df(&mut f, "/dev/vdb1", "/srv", "ext4");
+            by_df(&mut f, "tmpfs", "/srv", "tmpfs");
+            assert_eq!(not_mounted(&made(&f, &[])).len(), some);
+        }
+        // What is mounted over `/` hides nothing from a program that runs already (run).
+        for over in ["tmpfs / tmpfs rw", "/dev/vdc1 / ext4 rw"] {
+            let mut f = deb();
+            mount(&mut f, over);
+            assert_eq!(not_mounted(&made(&f, &[])), []);
+            here(&mut f.df)[0].device = over.split_once(' ').unwrap().0.into();
+            assert_eq!(not_mounted(&made(&f, &[])), []);
+        }
+    }
+
+    /// `load` doesn't mount this one, where something else on a btrfs was mounted by hand.
+    #[test]
+    fn nothing_goes_into_what_load_leaves_out() {
+        let mut f = on_btrfs(&[
+            ("/", "subvol=@rootfs", "subvolid=256,subvol=/@rootfs"),
+            ("/mnt/x", "", "subvolid=300,subvol=/@x"),
+        ]);
+        data_disk(&mut f, "/srv");
+        mount(&mut f, "tmpfs /srv tmpfs rw");
+        below(&mut f, "srv", 12);
+        assert_eq!(not_mounted(&made(&f, &[])).len(), 1);
+        here(&mut f.fstab).last_mut().unwrap().options = "noauto".into();
+        assert_eq!(not_mounted(&made(&f, &[])), []);
+    }
+
+    /// Some of it can be in the backup from another place.
+    #[test]
+    fn what_was_hidden_can_have_been_seen_elsewhere() {
+        let own = "/dev/vdb1 /srv ext4 rw";
+        let tops = [own, "/dev/vdb1 /mnt/b ext4 rw", "tmpfs /srv tmpfs rw"];
+        let mut f = over("/srv", "ext4", &tops, 12);
+        let risk = |f: &Facts| not_mounted(&made(f, &[]))[0].1.to_string();
+        assert!(risk(&f).starts_with("what was in the ext4 on vdb1 itself isn't in this backup"));
+        below(&mut f, "mnt/b", 40);
+        let want = "of the ext4 on vdb1 itself this backup has only what was to be seen at \
+                    /mnt/b.  The files from /srv go into it instead; if they don't fit there, the \
+                    restore stops halfway";
+        assert_eq!(risk(&f), want);
+        // But not if that was hidden too.
+        mount(&mut f, "tmpfs /mnt tmpfs rw");
+        assert!(risk(&f).starts_with("what was in the ext4 on vdb1 itself isn't in this backup"));
+    }
+
+    /// Without files there `mount_empty` has it, and says why.
+    #[test]
+    fn what_was_on_top_can_have_had_no_files() {
+        let why = |mounts: &[&str], place: &str| {
+            let f = over(place, "ext4", mounts, 0);
+            let v = made(&f, &["vdb.use=yes"]);
+            assert_eq!(not_mounted(&v), []);
+            told(&v, "mount_empty", "why").to_string()
+        };
+        let rest = "the backup has no files of it, and nothing shows whether there were any";
+        let own = "/dev/vdb1 /srv/data ext4 rw";
+        assert_eq!(
+            why(&[own], "/srv/data"),
+            format!("it was mounted, but {rest}")
+        );
+        assert_eq!(
+            why(&[own, "tmpfs /srv/data tmpfs rw"], "/srv/data"),
+            format!("during the backup /srv/data was tmpfs, so {rest}")
+        );
+        assert_eq!(
+            why(&[own, "/dev/vdc1 /srv ext4 rw"], "/srv/data"),
+            format!(
+                "during the backup /srv/data was a directory of /dev/vdc1 (ext4), which was \
+                 mounted at /srv, so {rest}"
+            )
+        );
+    }
+
+    /// What was larger can fill what is there now: that is counted where it goes.
+    #[test]
+    fn the_room_counts_what_was_on_top() {
+        let tops = ["/dev/vdb1 /srv ext4 rw", "/dev/vdc1 /srv ext4 rw"];
+        let mut f = over("/srv", "ext4", &tops, 500_000);
+        assert!(!all_open(&made(&f, &[])).contains(&"may_not_fit"));
+        f.names.sets.insert(vec!["srv".into()], 200);
+        let v = made(&f, &[]);
+        assert!(told(&v, "may_not_fit", "what").contains("/srv"));
+        assert_eq!(not_mounted(&v).len(), 1);
+    }
+
+    /// Each has its own side of it: where the subvolume's files go, and what is lost below.
+    #[test]
+    fn a_subvolume_on_top_of_an_ext4_is_told_of_from_both_sides() {
+        let mut f = on_btrfs(&[("/", "subvol=@rootfs", "subvolid=256,subvol=/@rootfs")]);
+        data_disk(&mut f, "/srv");
+        mount(&mut f, "/dev/vdb1 /srv ext4 rw");
+        mount(&mut f, "/dev/vda3 /srv btrfs rw,subvolid=260,subvol=/@srv");
+        below(&mut f, "srv", 12);
+        let v = made(&f, &[]);
+        assert!(told(&v, "mount_empty", "what").contains("subvolume @srv"));
+        let want = "/srv was /dev/vda3 (btrfs), on top of the ext4 on vdb1 that ";
+        assert!(not_mounted(&v)[0].0.starts_with(want));
+        assert_eq!(not_mounted(&v).len(), 1);
+    }
+
+    /// What was on top of a btrfs's own place is told of there, and once.
+    #[test]
+    fn what_was_on_top_of_a_btrfs_is_told_of_once() {
+        let places = [
+            ("/", "subvol=@rootfs", "subvolid=256,subvol=/@rootfs"),
+            ("/srv", "subvol=@srv", "subvolid=260,subvol=/@srv"),
+        ];
+        for top in ["tmpfs /srv tmpfs rw", "/dev/vdc1 /srv xfs rw"] {
+            let mut f = on_btrfs(&places);
+            below(&mut f, "srv", 12);
+            let differs = |v: &Value| {
+                let all = v.arr_at(&["mondo", "open"]).iter();
+                let all = all.filter(|o| o.get_str("code") == Some("subvolume_differs"));
+                all.count()
+            };
+            assert_eq!(differs(&made(&f, &[])), 0);
+            mount(&mut f, top);
+            let v = made(&f, &[]);
+            let what = told(&v, "subvolume_differs", "what");
+            assert!(what.contains("/srv"), "{what}");
+            assert_eq!((differs(&v), not_mounted(&v).len()), (1, 0), "{top}");
         }
     }
 

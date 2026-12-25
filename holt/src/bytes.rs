@@ -323,39 +323,37 @@ impl FileSource {
     }
 
     fn raw_read_exact(&self, offset: u64, len: usize) -> Vec<u8> {
+        // autorewritten
         // O_DIRECT also wants the memory it reads into aligned.
         let spare = if self.direct { BLOCK as usize } else { 0 };
         let mut buf = vec![0u8; len.saturating_add(spare)];
-        let pad = if self.direct {
-            buf.as_ptr().align_offset(BLOCK as usize).min(spare)
-        } else {
-            0
-        };
+        let pad = buf.as_ptr().align_offset(BLOCK as usize).min(spare);
+        let room = &mut buf[pad..pad + len];
         // tmpfs, where the tests run, takes a direct read that a disk refuses.
         debug_assert!(
             !self.direct
                 || (offset % BLOCK == 0
                     && (len as u64 % BLOCK == 0 || offset + len as u64 == self.size)
-                    && buf[pad..].as_ptr().align_offset(BLOCK as usize) == 0),
+                    && room.as_ptr().align_offset(BLOCK as usize) == 0),
             "unaligned O_DIRECT read: {offset}+{len}"
         );
-        let mut file = &self.file;
+        let (mut file, mut fallback) = (&self.file, self.cached.as_ref());
         let mut got = 0;
         while got < len {
             let at = offset + got as u64;
-            match self.read_some(file, &mut buf[pad + got..pad + len], at) {
+            match self.read_some(file, &mut room[got..], at) {
                 Ok(0) => break,
                 Ok(n) => got += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => match &self.cached {
-                    Some(c) if !std::ptr::eq(file, c) => file = c,
-                    _ => {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    let Some(cached) = fallback.take() else {
                         if at < self.size {
                             self.failed.get_or_init(|| (at, e.to_string()));
                         }
                         break;
-                    }
-                },
+                    };
+                    file = cached;
+                }
             }
         }
         buf.truncate(pad + got);

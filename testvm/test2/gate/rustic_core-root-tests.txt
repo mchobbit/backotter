@@ -19,7 +19,8 @@
 #
 # BIN is the test binary (the crate, or the file in tests/), TEST its whole
 # name.  Reviewed against rustic_core 3cece1b2f (branch backotter) on
-# 2026-12-23: 26 tests, 25 left out.  Every temporary directory below is
+# 2026-12-23, and what its tests changed since against 387854aa on 2026-12-25:
+# 28 tests, 25 left out.  Every temporary directory below is
 # tempfile::tempdir's, under TMPDIR, in the script's reserved RAM directory;
 # every LoopMount or loop_* image is a sparse file there, mounted with mount -o
 # loop and unmounted when the test drops it; test repositories are in memory.
@@ -44,6 +45,7 @@ run rustic_core backend::osattrs::sparse::tests::hidden_holes_real_files ext4 # 
 run rustic_core backend::osattrs::sparse::tests::zfs_holes_left_alone zfs # in BKO_TEST_ZFS_DIR, on the script's pool: an 8 MiB file of zeros, made read-only
 run rustic_core backend::osattrs::sparse::tests::btrfs_allocates_only_nocow btrfs # in BKO_TEST_BTRFS_DIR, on the script's btrfs: three 4 MiB files, chattr +C on two
 run rustic_core backend::osattrs::sparse::tests::has_holes_generic_seek_hole jfs # in BKO_TEST_GENERIC_SEEK_HOLE_DIR, on the script's JFS: a sparse 32 MiB file and one of 1 MiB
+run rustic_core commands::restore::exact::tests::part_names_a_temporary_file_left # one file with a second name in a directory of its tempdir, made append-only (chattr +a) while one rename in it is refused; it takes the flag off before its checks; tmpfs has the flag; nothing is mounted
 run rustic_core commands::restore::fresh::tests::target_fresh_with_a_mount_in_it # two tmpfs mounts (mount -t tmpfs) at directories it makes below its tempdir; files and directories in them; both unmounted before its checks
 run integration integration::restore::test_restore_xfs_options # loop_xfs: a 320 MiB XFS image; two restores into it, xfs_io chattr +t on a restored directory between them
 run integration integration::restore::test_restore_xfs_options_stopped # loop_xfs: a 320 MiB XFS image; restores into it, one planned and dropped, one that fails midway; xfs_io chattr +t on a restored directory
@@ -52,6 +54,7 @@ run integration integration::restore::test_restore_delete_leaves_a_case_variant 
 run integration integration::restore::test_restore_exact_flags_left_where_nothing_changes # exact restores into its tempdir over a file made immutable and a directory made append-only there (chattr +i, +a); it takes the flags off again; nothing is mounted
 run integration integration::restore::test_restore_exact_flags_back_on_other_names # an exact restore into its tempdir over a file made immutable (chattr +i) that has a name in a second tempdir; it takes the flag off both names; nothing is mounted
 run integration integration::restore::test_restore_exact_delete_link_group_in_the_way # an exact --delete restore into its tempdir over two hard-linked files made immutable there (chattr +i); it takes the flag off every name in that directory; nothing is mounted
+run integration integration::restore::test_restore_files_with_the_same_inode_number_at_one_place # a directory of its tempdir bind-mounted (mount --bind) on another one there; nine restores into that tempdir, plain, --delete and --exact; unmounted when the test drops it; no loop device, and no file system of its own needed
 
 # m runs these in full: they return as root, who can read or write what they make unreadable or read-only
 out integration integration::backup::test_backup_counts_what_it_left_out

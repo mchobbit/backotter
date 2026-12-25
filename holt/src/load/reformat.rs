@@ -1607,8 +1607,9 @@ mod tests {
         .unwrap()
     }
 
-    /// A line's subvol= or subvolid= in quotes, and after another one, is read
-    /// as it is alone: @home is folded, not left out as mounted nowhere.
+    /// A line's subvol= or subvolid= in quotes, after another one, or before one
+    /// from a quote on that isn't closed, is read as it is alone: @home is
+    /// folded, not left out as mounted nowhere.
     #[test]
     fn quoted_and_repeated_subvol() {
         let with = |home: &str| {
@@ -1629,6 +1630,8 @@ mod tests {
             "subvol=/@,subvol=/@home",
             r#"subvolid="257""#,
             "subvolid=256,subvolid=257",
+            r#"subvol=/@home,subvol="/@"#,
+            r#"subvolid=257,x="a,subvolid=256"#,
         ] {
             assert_eq!(with(said), want, "{said}");
         }

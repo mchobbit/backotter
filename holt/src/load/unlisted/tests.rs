@@ -1324,8 +1324,8 @@ fn a_snapshot_by_hand_above_its_own_place() {
 }
 
 /// The plan of what MAKE gives for a line's options is the same with K=VALUE in
-/// quotes, or after another K (WRONG), as with it alone, but for the option as
-/// that line has it.
+/// quotes, after another K (WRONG), or before one from a quote on that isn't
+/// closed, as with it alone, but for the option as that line has it.
 fn same_as_plain(k: &str, value: &str, wrong: &str, make: &dyn Fn(&str) -> Value) {
     let plain = format!("{k}={value}");
     let want = vda_plan(&make(&plain));
@@ -1334,6 +1334,8 @@ fn same_as_plain(k: &str, value: &str, wrong: &str, make: &dyn Fn(&str) -> Value
         format!(r#"{k}="{value}""#),
         format!("{k}={wrong},{plain}"),
         format!(r#"{k}="{wrong}",{k}="{value}""#),
+        format!(r#"{plain},{k}="{wrong}"#),
+        format!(r#"{plain},x="a,{k}={wrong}"#),
     ] {
         let b = vda_plan(&make(&said.replace('"', r#"\""#)));
         for st in Stage::ALL {

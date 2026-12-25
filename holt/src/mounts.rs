@@ -30,14 +30,18 @@ pub fn unescape(s: &str) -> String {
 
 /// The value of the option K (`subvol=`) in OPTS, fstab's options without their
 /// escapes, as mount has it: the last one's, without the quotes that it may be
-/// in, where a comma is part of it.
+/// in, where a comma is part of it.  An option whose quote isn't closed is none,
+/// nor is any after it.
 pub(crate) fn last_value<'a>(opts: &'a str, k: &str) -> Option<&'a str> {
     let mut quoted = false;
     let ends = |c: char| {
         quoted ^= c == '"';
         c == ',' && !quoted
     };
-    let all: Vec<&str> = opts.split(ends).collect();
+    let mut all: Vec<&str> = opts.split(ends).collect();
+    if quoted {
+        all.pop();
+    }
     let last = all.iter().rev().find_map(|o| o.strip_prefix(k))?;
     let bare = last.strip_prefix('"').and_then(|x| x.strip_suffix('"'));
     Some(bare.unwrap_or(last))
@@ -788,6 +792,24 @@ pub fn parse_mdadm_conf(text: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As mount 2.41.5 has them.
+    #[test]
+    fn last_value_as_mount_has_it() {
+        for (opts, value) in [
+            ("ro,k=a", Some("a")),
+            ("k=a,k=b", Some("b")),
+            (r#"k=a,k="b,c",ro"#, Some("b,c")),
+            (r#"k=a,k="b"#, Some("a")),
+            (r#"k=a,k="b,k=c"#, Some("a")),
+            (r#"k=a,x="b,k=c"#, Some("a")),
+            (r#"k=a,k=b""#, Some("a")),
+            (r#"k=a,k="b",c""#, Some("b")),
+            (r#"x="a,k=b"#, None),
+        ] {
+            assert_eq!(last_value(opts, "k="), value, "{opts}");
+        }
+    }
 
     const MOUNTINFO: &str = "22 1 0:21 / /sys rw,nosuid,nodev,noexec,relatime shared:7 - sysfs sysfs rw
 26 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme1n1p2 rw,errors=remount-ro

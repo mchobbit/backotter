@@ -14883,7 +14883,7 @@ impl Builder<'_> {
     }
 
     /// Whether some fstab line mounting the btrfs FS gives a `compress`
-    /// option (compress=, compress-force=): not one whose subvolume was gone.
+    /// option (compress=, compress-force=).
     fn btrfs_fstab_compresses(&self, fs: &Value) -> bool {
         let devs: Vec<&str> = fs
             .get("devices")
@@ -14894,7 +14894,6 @@ impl Builder<'_> {
             .collect();
         self.layout.arr(&["storage", "fstab"]).iter().any(|e| {
             may_mount_btrfs(e)
-                && !self.is_gone(e)
                 && s(e, "resolves_to").is_some_and(|d| devs.contains(&d.as_str()))
                 && s(e, "options").is_some_and(|o| {
                     o.split(',').any(|x| {

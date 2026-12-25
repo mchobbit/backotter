@@ -669,6 +669,20 @@ impl Builder<'_> {
         its.any(|m| is_others || m.guessed && is_unsure)
     }
 
+    /// Whether U was hidden where it was mounted, or, by an older dump, may have
+    /// been.
+    pub(crate) fn may_be_hidden(&self, u: &Unlisted) -> bool {
+        let v = &self.dumped.v;
+        let is_it = |e: &Value| {
+            target(e) == trim(&u.from)
+                && e.get_str("device") == Some(&u.device)
+                && covered::subvol(e) == u.subvol
+        };
+        let last = v.arr_at(&["storage", "mounts"]).iter().rposition(is_it);
+        let by = self.hidden_by(&u.from, &u.device, u.subvol.as_deref());
+        by.is_some() || covered::is_older(v) && last.is_some_and(|i| in_doubt(v, i))
+    }
+
     /// The mount points at and below which the backup doesn't have U, if that is a
     /// btrfs subvolume that is one of `moved`, though another mount of the btrfs
     /// shows it there: those of anything else that was mounted.

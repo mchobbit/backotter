@@ -257,6 +257,26 @@ pub(crate) fn dump_warning(v: &Value) -> Option<(String, Option<&'static str>)> 
     Some((text, accept))
 }
 
+/// LAYOUT without the disks that load refuses it for until --leave-out-disk
+/// names them, which the dump says with that option (`dump_warning`, and
+/// `SteamOS`'s own): nothing on those is refused for anything else then.  None:
+/// it has none, or load can't leave them out.
+pub(crate) fn without_outside(layout: &Layout) -> Option<Layout> {
+    let names: Vec<String> = if let Some(st) = super::steamos::of(&layout.v) {
+        let other = |d: &&Disk| d.used && super::steamos::roles_on(st, d).is_empty();
+        let others: Vec<&Disk> = layout.disks.iter().filter(other).collect();
+        if others.len() == layout.disks.iter().filter(|d| d.used).count() {
+            return None;
+        }
+        others.into_iter().map(|d| d.name.clone()).collect()
+    } else {
+        own_tree(&layout.v)?;
+        other_disks(layout)?.0.into_iter().map(|(n, _)| n).collect()
+    };
+    let left = layout.leave_out_disks(&names);
+    (!names.is_empty() && left.problems.is_empty()).then_some(left.layout)
+}
+
 /// The devices of LAYOUT's raw volumes, whose images the backup has
 /// (`crate::qubes`).
 fn raw_volumes(layout: &Layout) -> Vec<String> {

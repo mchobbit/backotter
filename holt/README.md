@@ -347,9 +347,10 @@ system.
 
 bko-holt never copies file data itself.  `load`'s `restore` stage runs
 rustic-bko with `RUSTIC_STRICT_EXIT=true` (its `--strict-exit`, from
-0.11.4+backotter.8; an older one ignores the variable), so a restore that
-couldn't set metadata or make a special file exits 1 and fails the stage,
-as restic-bko's would; without `--repo`, run `--through mount`, restore by
+0.11.4+backotter.8; an older one ignores the variable, and the plan refuses
+it, as it does one without `--target-metadata`), so a restore that couldn't
+set metadata or make a special file exits 1 and fails the stage, as
+restic-bko's would; without `--repo`, run `--through mount`, restore by
 hand, then `--only boot`.
 
 ## What dump reports

@@ -1343,7 +1343,7 @@ mod tests {
         for tool in tools.split(' ') {
             t.file(&format!("/usr/sbin/{tool}"), "");
         }
-        t.file(&std::env::current_exe().unwrap().to_string_lossy(), "");
+        t.bko_holt();
         let version = "/usr/sbin/rustic-bko --version";
         let runner = crate::sys::FakeRunner::default().with(version, "rustic 0.11.4+backotter.4\n");
         let sys = Sys::new(t.root(), Box::new(runner), true);

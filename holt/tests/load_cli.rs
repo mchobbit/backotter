@@ -147,7 +147,9 @@ fn text_that_was_cut_short_doesnt_end_with_0() {
     check(&[], "plan", 4);
     // A plan without problems: with its tools, as root in a user namespace,
     // which some systems have off.
-    for tool in ["wipefs", "dd", "sh", "udevadm", "sfdisk", "mke2fs", "mkdir", "mount", "bash", "chroot", "umount"] {
+    for tool in ["wipefs", "dd", "sh", "udevadm", "sfdisk", "mke2fs", "mkdir", "mount", "bash", "chroot", "umount",
+        // What only its scripts run (load/shtools.rs).
+        "awk", "blockdev", "cat", "cmp", "comm", "cp", "find", "grep", "gzip", "ls", "mktemp", "mv", "readlink", "rm", "rmdir", "sort", "stat", "touch"] {
         t.file(&format!("/usr/bin/{tool}"), "");
     }
     t.file(exe, "");

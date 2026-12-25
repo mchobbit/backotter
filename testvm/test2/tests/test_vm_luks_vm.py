@@ -203,7 +203,7 @@ class NbdServer(Base):
     SIZE = 1 << 20
 
     def serve(self, *flags):
-        d = self.tmpdir()
+        d = shtools.sock_dir(self)
         dev = d / "dev"
         dev.write_bytes(bytes(range(256)) * (self.SIZE // 256))
         sock = d / "s.sock"

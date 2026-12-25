@@ -45,7 +45,7 @@
     "dmi_uuid": null,
     "boot_mode": "bios",
     "efivars": false,
-    "arch": "aarch64",
+    "arch": "x86_64",
     "privileged": true,
     "same_machine": false
   },

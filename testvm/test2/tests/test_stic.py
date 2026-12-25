@@ -740,17 +740,16 @@ class Plan:
 
 class RunCtx:
     def __init__(self, mac_dir):
-        self.checkout = REPO
+        # autorewritten
+        self.checkout, self.drive = REPO, DRIVE
         self.hosts = ["chopin"]
         self.facts = {"chopin": {}}
         self.ledger = []
-        with open(os.path.join(REPO, "testvm", "test2", "classes.json")) as f:
-            self.classes = json.load(f)
-        self.drive = DRIVE
+        self.classes = load_json(os.path.join(REPO, "testvm", "test2", "classes.json"))
+        root, copy = "/home/m/backotter-work/t2core-p4", "6fff54b"
         self.options = {"run": {"id": MARK, "word": "SticTest2 rel4", "mac_dir": mac_dir, "hosts": ["chopin"],
-                                "host_root": "/home/m/backotter-work/t2core-p4/state",
-                                "copy": {"id": "6fff54b", "path": "/home/m/backotter-work/t2core-p4/copy/6fff54b",
-                                         "commit": "6fff54b" + "0" * 33, "dirty": {}}}}
+                                "host_root": f"{root}/state",
+                                "copy": {"id": copy, "path": f"{root}/copy/{copy}", "commit": copy + "0" * 33, "dirty": {}}}}
 
 
 class Proc:

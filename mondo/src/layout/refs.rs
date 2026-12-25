@@ -2101,7 +2101,9 @@ mod tests {
         data_disk(&mut f, place);
         here(&mut f.mountlist).last_mut().unwrap().format = kind.into();
         here(&mut f.fstab).last_mut().unwrap().fstype = kind.into();
-        mounts.iter().for_each(|m| mount(&mut f, m));
+        for m in mounts {
+            mount(&mut f, m);
+        }
         below(&mut f, &place[1..], files);
         f
     }
@@ -2442,7 +2444,7 @@ mod tests {
             ("/", "subvol=@rootfs", "subvolid=256,subvol=/@rootfs"),
             ("/srv", "subvol=@srv", "subvolid=260,subvol=/@srv"),
         ];
-        for top in ["tmpfs /srv tmpfs rw", "/dev/vdc1 /srv xfs rw"] {
+        for (source, kind) in [("tmpfs", "tmpfs"), ("/dev/vdc1", "xfs")] {
             let mut f = on_btrfs(&places);
             below(&mut f, "srv", 12);
             let differs = |v: &Value| {
@@ -2451,11 +2453,13 @@ mod tests {
                 all.count()
             };
             assert_eq!(differs(&made(&f, &[])), 0);
-            mount(&mut f, top);
+            mount(&mut f, &format!("{source} /srv {kind} rw"));
+            here(&mut f.df).retain(|d| d.target != "/srv");
+            by_df(&mut f, source, "/srv", kind);
             let v = made(&f, &[]);
             let what = told(&v, "subvolume_differs", "what");
             assert!(what.contains("/srv"), "{what}");
-            assert_eq!((differs(&v), not_mounted(&v).len()), (1, 0), "{top}");
+            assert_eq!((differs(&v), not_mounted(&v).len()), (1, 0), "{source}");
         }
     }
 

@@ -93,72 +93,6 @@ fn boot_done_here(layout: &Layout, mapping: &target::Mapping, sys: &Sys) -> bool
     sys.exists(&boot_marker()) && boot_began_here(layout, mapping, sys)
 }
 
-/// Which restore the `boot_kept` files are of (`kept_text`).  Written as a
-/// committed restore stage begins (it lists the atimes) and as a boot stage
-/// does.  A boot stage that finds another's here, or none, removes those
-/// files before it writes its own (exec.rs); a partition, format or restore
-/// stage removes them in any case: the tree is a new one.
-pub fn kept_marker() -> String {
-    format!("{RUN_DIR}/kept.for")
-}
-
-/// `restore_mark_text`, and where the tree is mounted: the atimes' list has
-/// its paths.
-pub fn kept_text(layout: &Layout, mapping: &target::Mapping, tree: &str) -> String {
-    format!("{}tree {tree}\n", restore_mark_text(layout, mapping))
-}
-
-/// What load keeps in `RUN_DIR` of a restored tree for the boot stage to put
-/// back, each with what it is for a message, its paths in the order they
-/// have to go in (first what says the rest is whole):
-/// - LVM's devices directory and its parent's mtime (commands.rs, `boot`),
-///   with their .new names while they're made;
-/// - the metadata of the files in GRUB's directory (load/grubmeta.rs);
-/// - the times of `EasyOS`'s running flags (load/easyos.rs, `flags_cmd`);
-/// - every path's atime (commands.rs, `atimes_script`).
-///
-/// A boot stage that stopped or failed leaves them, and a run again keeps
-/// them, not the tree's (audit cmds2-5).  The atimes' list stays after a
-/// boot stage that ended too: run again, it still has the restore's, and the
-/// tree may have those of what read it since.
-pub fn boot_kept() -> [(&'static str, Vec<String>); 4] {
-    let at = |names: &[&str]| names.iter().map(|n| format!("{RUN_DIR}/{n}")).collect();
-    let grub = super::grubmeta::list_path();
-    [
-        (
-            "LVM's devices file",
-            at(&[
-                "lvm-devices.parent",
-                "lvm-devices.parent.new",
-                "lvm-devices.new",
-                "lvm-devices",
-            ]),
-        ),
-        (
-            "the metadata of GRUB's files",
-            vec![format!("{grub}.new"), grub],
-        ),
-        (
-            "the times of EasyOS's running flags",
-            super::easyos::flags_refs().into(),
-        ),
-        (
-            ATIMES,
-            at(&[
-                "atimes.before.gz",
-                "atimes.before.gz.part",
-                "atimes.before.dev.gz",
-                "atimes.before.dev.gz.part",
-                "atimes.before.run.gz",
-                "atimes.before.run.gz.part",
-            ]),
-        ),
-    ]
-}
-
-/// The one of `boot_kept` that every boot stage leaves.
-pub const ATIMES: &str = "the files' atimes";
-
 /// Written with `restore_mark_text` as a committed partition, assemble or
 /// format stage begins, and removed after its last command and its
 /// settle (and the partition stage's records), before its read-back: while
@@ -315,6 +249,23 @@ struct DiskFiles {
     known: bool,
     /// Another disk that is there has the same.
     twin: bool,
+}
+
+/// What tells target T from other disks, whatever its name, and whether that
+/// does: not where it has no serial and no WWID, or another of SYSTEM's disks
+/// has the same.
+pub(crate) fn disk_identity(
+    t: &target::TargetDisk,
+    system: &target::System,
+    sys: &Sys,
+) -> (String, bool) {
+    let files = DiskFiles::of("", t, system, sys);
+    let (serial, wwid) = target::kernel_identity(sys, t);
+    let size = target::kernel_size(sys, t);
+    (
+        format!("size={size} serial={serial} wwid={wwid}"),
+        files.known && !files.twin,
+    )
 }
 
 impl DiskFiles {

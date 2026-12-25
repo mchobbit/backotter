@@ -13279,7 +13279,7 @@ fn snapshot_path(snapshot: &str, path: &str) -> (String, String) {
 /// it).  The apart lists are written before the main list is renamed, each
 /// the same way, so the main list's being there says they are done too.
 /// "if-missing" finds only a list of its own restore's: any other is gone
-/// before the boot stage's first step (status.rs, `boot_kept`).  Its own
+/// before the boot stage's first step (load/kept.rs).  Its own
 /// stays after a boot stage that ended, for one run again: what read the
 /// tree since (load's own look at it as the stage ended, for one) changed
 /// atimes that a new list would take for the source's.
@@ -13625,7 +13625,7 @@ impl Builder<'_> {
         // that first: a run again after a stop in between takes the file
         // from the tree, where it's back by then, never a copy half gone.
         // Another restore's copy is gone before this stage's first step
-        // (status.rs, `boot_kept`).
+        // (load/kept.rs).
         let devdir = format!("{t}/etc/lvm/devices");
         let (qdevdir, qlvm) = (shell_quote(&devdir), shell_quote(&format!("{t}/etc/lvm")));
         let kept = format!("{RUN_DIR}/lvm-devices");

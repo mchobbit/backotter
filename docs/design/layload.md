@@ -217,25 +217,41 @@ others:
 | `restore.started`, `restore.done` | as `restore` begins, and ends: the snapshot | as `partition` begins; the first also as `format` ends, the second as `assemble`, `format` or `restore` begins | whether the session's last copy is whole; `next` |
 | `boot.started`, `boot.done` | as `boot` begins, and ends: the session's last one, whose the first says | as `restore` begins (under `--json`, `partition` too) or `format` ends; the second also as `boot` begins | `boot`'s row; `next` |
 | `keys.done` | once `boot`'s key steps have run | as `partition`, `assemble` or `restore` begins | they aren't run again |
-| `kept.for` | as `restore` or `boot` begins | as `partition` or `format` begins | whose the files are that `boot` puts back (below) |
+| `kept.for` | as `boot` begins, and once `restore`'s copy has ended; as `partition` or `format` begins on the same disks: that it did | once `partition` or `format` has ended well on the same disks | whose the files are that `boot` puts back (below) |
 | `opened` | as `open` ends | as `partition` begins | `next` |
 | `partitioned.boot`, `format.began` (Haiku) | as `partition`, or `format`, begins and ends | the second as `partition` begins | whether the system restarted since; which disk it is; that what is in the partitions is older |
 
-`kept.for` says which restore (the layout with its dump time, the targets, and
-where the tree is mounted) the files are of that load keeps in `RUN_DIR` for
-the boot stage to put back (`status.rs`, `boot_kept`): LVM's devices file
+`kept.for` says which restore the files are of that load keeps in `RUN_DIR`
+for the boot stage to put back (`load/kept.rs`): LVM's devices file
 (`lvm-devices`, its directory's time beside it), the metadata of GRUB's files
 (`grub-meta`), the times of EasyOS's running flags, and every path's atime
 (`atimes.before.gz`).  A boot stage that stopped leaves them, and one run
 again for the same restore uses them, for the tree has by then what the first
-one's programs wrote.  A boot stage of another restore removes them before its
-first step, and says which; where there was more than the atimes, in a
-warning, as the other restore's own boot stage, run again, then lacks them.  A
-`partition`, `format` or `restore` that begins removes them too.  The atimes'
-list stays when the boot stage ends, for one run again: a new one would have
-the atimes that load's own look at the tree gave.  No mark tells that a tree
-was restored anew by hand, for the same layout and targets, after a boot stage
-that stopped: LVM's file and the atimes are the first copy's then.
+one's programs wrote.
+
+- The same restore is the same layout (host and dump time) on the same disks,
+  by size, serial number and WWID, whatever their names are now.  A disk that
+  has neither number, or has another's, goes by its name too; under another
+  name it can't be told, and counts as another, which the warning says.  Where
+  the tree is mounted matters to the atimes alone, which are listed again.
+- `partition` and `format` remove the files only once they have ended well, and
+  `restore` only once its copy has: one that failed first (a wrong password)
+  has cost nothing.  Until `partition` or `format` ends, the mark has a
+  `since` line, which goes again where the stage failed and what is on the
+  disks is as it was.  Where it stays (a stage that failed part way, or was
+  killed), nothing tells whether the tree is another one by now: `boot` uses
+  the files, and warns.
+- `boot`, or `restore` after its copy, removes another restore's files, and
+  says which before it does: in a warning where there was more than the
+  atimes.  The mark keeps a `lost` line for it, so that the other restore's
+  own boot stage says so too.  While they are removed the mark says
+  `clearing`: after a kill then, what is left is no one's.
+- The atimes' list stays when the boot stage ends, for one run again: a new one
+  would have the atimes that load's own look at the tree gave.
+- No mark tells that a tree was restored anew by hand, for the same layout and
+  targets, after a boot stage that stopped: LVM's file and the atimes are the
+  first copy's then.  Nor do the printed commands ask, run by hand: the plan
+  names the files to remove first where they are another restore's.
 
 `left` goes by contents (`load/anew.rs`).  A UUID or a name doesn't tell who
 made what is there, nor what was put into it since: an earlier restore of

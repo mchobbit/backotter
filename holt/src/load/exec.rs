@@ -21,6 +21,7 @@ use super::anew;
 use super::codes::{FailureCode, Problems};
 use super::commands::Cmd;
 use super::jsonout::{self, FailFacts};
+use super::kept;
 use super::keptwipe;
 use super::layout::Layout;
 use super::status::{self, State};
@@ -1928,6 +1929,13 @@ fn run_core(
             })
         };
         if !opts.commit {
+            if s == Stage::Boot && !opts.json {
+                let (m, sy) = (&p.mapping, &p.system);
+                let this = kept::Restore::of(layout, m, sy, &opts.target, sys);
+                if let Some(text) = kept::by_hand(&this, sys) {
+                    out += &format!("# WARNING: {text}\n");
+                }
+            }
             match dry_stage(
                 s,
                 cmds,
@@ -2044,6 +2052,12 @@ fn run_core(
             };
             mark_left(sys, &status::disk_marks(anew::LEFT, &text, m, sy, sys), &p)
         };
+        // What load keeps for the boot stage (load/kept.rs): the restore that
+        // begins, whether the mark says only since this stage began that the
+        // tree may be gone, and the warnings the events don't have yet.
+        let this = kept::Restore::of(layout, m, sy, &opts.target, sys);
+        let doubted = std::cell::Cell::new(false);
+        let mut discarded: Vec<String> = Vec::new();
         let part_way = |log: &mut Option<std::fs::File>, begun: bool| {
             if s == Stage::Format {
                 unmount_format_leftovers(layout, sys, log);
@@ -2065,7 +2079,12 @@ fn run_core(
             } else {
                 write_left(Some(false))
             };
-            if let Err(e) = marked {
+            let kept = if doubted.get() && before.as_ref().is_some_and(still) {
+                kept::not_begun(sys)
+            } else {
+                Ok(())
+            };
+            if let Err(e) = marked.and(kept) {
                 log_line(log, &format!("note: {e}"));
             }
         };
@@ -2095,17 +2114,6 @@ fn run_core(
             }
         }
         log_line(&mut log, &format!("==== stage {}", s.name()));
-        // A new tree (or new disks): nothing kept of an earlier one's files
-        // is this tree's (audit cmds2-5).  The restore stage lists the
-        // atimes, for its own boot stage.
-        let kept_for = status::kept_text(layout, &p.mapping, &opts.target);
-        let mut discarded = None;
-        if matches!(s, Stage::Partition | Stage::Format | Stage::Restore) {
-            let of = (s == Stage::Restore).then_some(kept_for.as_str());
-            if let Err(e) = clear_boot_kept(sys, of) {
-                log_line(&mut log, &format!("note: {e}"));
-            }
-        }
         // Assemble or format makes what the copy is in anew (a text run with
         // --erase over a finished restore, or an array again, as nothing else
         // here runs them then): this session's copy is no longer complete, so
@@ -2264,15 +2272,12 @@ fn run_core(
         if s == Stage::Boot {
             let _ = std::fs::remove_file(sys.p(&status::boot_marker()));
             // What another restore's stages kept isn't this tree's.
-            let mut only_ours = || {
-                let of = sys.read(&status::kept_marker());
-                if of.as_deref() != Some(&kept_for) {
-                    let gone = clear_boot_kept(sys, Some(&kept_for))?;
-                    discarded = discarded_text(of.as_deref(), &gone);
-                }
-                write_mark(sys, &status::boot_started_marker(), &mark)
+            let mut say = |text: String, warns: bool| {
+                said_of_kept(s, text, warns, &mut log, &mut out, &mut err, &mut discarded);
             };
-            if let Err(e) = only_ours() {
+            let taken = kept::take(&this, false, sys, &mut say)
+                .and_then(|()| write_mark(sys, &status::boot_started_marker(), &mark));
+            if let Err(e) = taken {
                 log_line(&mut log, &format!("FAILED: {e}"));
                 ev.fail(
                     jsonout::failed_event(
@@ -2286,7 +2291,7 @@ fn run_core(
                     ),
                     t0,
                 );
-                return (EXIT_FAILED, out, format!("bko-holt load: boot: {e}\n"));
+                return (EXIT_FAILED, out, err + &format!("bko-holt load: boot: {e}\n"));
             }
         }
         // Close's commands take the mounts down, and umount reports no
@@ -2331,6 +2336,27 @@ fn run_core(
                 log_line(&mut log, &format!("note: {e}"));
             }
         }
+        if before.is_some() && s != Stage::Assemble {
+            match kept::begins(s.name(), &this, sys) {
+                Ok(only_now) => doubted.set(only_now),
+                Err(e) => {
+                    log_line(&mut log, &format!("FAILED: {e}"));
+                    ev.fail(
+                        jsonout::failed_event(
+                            Some(s.name()),
+                            None,
+                            FailureCode::WriteFailed,
+                            None,
+                            &FailFacts::default(),
+                            &e,
+                            log_at,
+                        ),
+                        t0,
+                    );
+                    return (EXIT_FAILED, out, format!("bko-holt load: {}: {e}\n", s.name()));
+                }
+            }
+        }
         // The restore's copy is its first archiver command but the check of
         // the archiver's options.  Where it wrote nothing (an ID the archiver
         // doesn't know, a repository it can't open), what is there isn't of
@@ -2340,6 +2366,8 @@ fn run_core(
         // own files ready.
         let ready = |c: &Cmd| c.write.is_some() || c.argv.first().is_some_and(|p| p == "mkdir");
         let any_before = |n: usize| cmds[..n].iter().any(|c| !c.is_note() && !ready(c));
+        let copies = |c: &Cmd| c.archiver && !asks_restore_help(c);
+        let last_copy = cmds.iter().rposition(copies).filter(|_| s == Stage::Restore);
         for (i, c) in cmds.iter().enumerate() {
             // A stop is taken between commands.
             if ev.stop_asked() {
@@ -2374,27 +2402,20 @@ fn run_core(
                 at.part,
             ));
             hook::note(|h| h.n = Some(at.n));
-            // Said with the stage's first command: the events have a warning
-            // only while one runs.
-            if let Some((text, matters)) = discarded.take() {
-                log_line(&mut log, &text);
-                if matters {
-                    ev.emit(
-                        jsonout::event("warning")
-                            .set("stage", s.name())
-                            .set("n", at.n)
-                            .set("source", "cmd")
-                            .set("text", text.as_str())
-                            .set("item", Value::Null)
-                            .build(),
-                    );
-                    err += &format!("bko-holt load: {}: {text}\n", s.name());
-                } else {
-                    out += &format!("# {text}\n");
-                }
+            // The events have a warning only while a command runs.
+            for text in std::mem::take(&mut discarded) {
+                ev.emit(
+                    jsonout::event("warning")
+                        .set("stage", s.name())
+                        .set("n", at.n)
+                        .set("source", "cmd")
+                        .set("text", text)
+                        .set("item", Value::Null)
+                        .build(),
+                );
             }
             let tree = sys.p(&opts.target);
-            let copy = !copied && c.archiver && !asks_restore_help(c);
+            let copy = !copied && copies(c);
             let held = if copy { treestate::of(&tree) } else { None };
             let cmd_t0 = Instant::now();
             // The wipe after boot's key steps is bko-holt's own (no `rm`
@@ -2562,6 +2583,29 @@ fn run_core(
                         t0,
                     );
                     return (EXIT_FAILED, out, err);
+                }
+            }
+            // The whole tree is new: what an earlier boot stage kept goes,
+            // and this restore's own list of the atimes comes next.
+            if last_copy == Some(i) {
+                let mut say = |text: String, warns: bool| {
+                    said_of_kept(s, text, warns, &mut log, &mut out, &mut err, &mut discarded);
+                };
+                if let Err(e) = kept::take(&this, true, sys, &mut say) {
+                    log_line(&mut log, &format!("FAILED: {e}"));
+                    ev.fail(
+                        jsonout::failed_event(
+                            Some(s.name()),
+                            None,
+                            FailureCode::WriteFailed,
+                            None,
+                            &FailFacts::default(),
+                            &e,
+                            log_at,
+                        ),
+                        t0,
+                    );
+                    return (EXIT_FAILED, out, err + &format!("bko-holt load: restore: {e}\n"));
                 }
             }
         }
@@ -2832,6 +2876,16 @@ fn run_core(
                     );
                     return (EXIT_FAILED, out, format!("bko-holt load: restore: {e}\n"));
                 }
+            }
+        }
+        if before.is_some() && s != Stage::Assemble {
+            match kept::made_anew(&this, sys) {
+                Ok(None) => {}
+                Ok(Some(text)) => {
+                    log_line(&mut log, &text);
+                    out += &format!("# {text}\n");
+                }
+                Err(e) => log_line(&mut log, &format!("note: {e}")),
             }
         }
         out += &format!("# {} done\n", s.name());
@@ -3601,69 +3655,37 @@ fn settle_stage(
 
 /// A copy mark (`status::restore_started_marker`) at PATH, through SYS (the
 /// host's `RUN_DIR`, or a test's tree).
-fn write_mark(sys: &Sys, path: &str, text: &str) -> Result<(), String> {
+pub(super) fn write_mark(sys: &Sys, path: &str, text: &str) -> Result<(), String> {
     write_file(&sys.p(path).to_string_lossy(), text, false)
 }
 
 /// Removes the mark at PATH, where it is.
-fn forget_mark(sys: &Sys, path: &str) -> Result<(), String> {
+pub(super) fn forget_mark(sys: &Sys, path: &str) -> Result<(), String> {
     match std::fs::remove_file(sys.p(path)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{path}: {e}")),
         _ => Ok(()),
     }
 }
 
-/// `status::boot_kept`'s files removed through SYS, a directory with what's
-/// in it, and what of them there was.  The mark that says whose they are then
-/// says OF, or goes.
-fn clear_boot_kept(sys: &Sys, of: Option<&str>) -> Result<Vec<&'static str>, String> {
-    let mut gone = Vec::new();
-    for (what, paths) in status::boot_kept() {
-        for k in paths {
-            let p = sys.p(&k);
-            let removed = match std::fs::symlink_metadata(&p) {
-                Ok(m) if m.is_dir() => std::fs::remove_dir_all(&p),
-                Ok(_) => std::fs::remove_file(&p),
-                Err(_) => continue,
-            };
-            removed.map_err(|e| format!("{k}: {e}"))?;
-            if gone.last() != Some(&what) {
-                gone.push(what);
-            }
-        }
-    }
-    let mark = status::kept_marker();
-    match of {
-        Some(of) => write_mark(sys, &mark, of)?,
-        None => forget_mark(sys, &mark)?,
-    }
-    Ok(gone)
-}
-
-/// What a boot stage says when it has removed GONE, kept for the restore that
-/// OF names (`status::kept_text`), and whether it matters to that one: its
-/// atimes alone are there after a boot stage that ended, too.
-fn discarded_text(of: Option<&str>, gone: &[&str]) -> Option<(String, bool)> {
-    let matters = gone.iter().any(|g| *g != status::ATIMES);
-    let whose = of.map_or_else(
-        || "a restore that can't be told any more".to_string(),
-        |of| format!("another restore ({})", of.lines().collect::<Vec<_>>().join(", ")),
-    );
-    let cost = if matters {
-        "; if that one's boot stage is run again, it can't put back what an earlier run of it changed of them"
+/// TEXT, what `kept::take` says in stage S, at once in the log and where the
+/// run's text goes, whatever becomes of the stage, and a warning (WARNS) in
+/// EVENTS too, for the next command's.
+fn said_of_kept(
+    s: Stage,
+    text: String,
+    warns: bool,
+    log: &mut Option<std::fs::File>,
+    out: &mut String,
+    err: &mut String,
+    events: &mut Vec<String>,
+) {
+    log_line(log, &text);
+    if warns {
+        *err += &format!("bko-holt load: {}: {text}\n", s.name());
+        events.push(text);
     } else {
-        ""
-    };
-    (!gone.is_empty()).then(|| {
-        (
-            format!(
-                "{}: what {RUN_DIR} had for the boot stage of {whose} is discarded: {}{cost}",
-                if matters { "warning" } else { "note" },
-                gone.join(", ")
-            ),
-            matters,
-        )
-    })
+        *out += &format!("# {text}\n");
+    }
 }
 
 /// Assemble run again over an earlier attempt of it that didn't end (QA 3):
@@ -10657,7 +10679,7 @@ mod tests {
         t.file("/usr/sbin/rustic-bko", "");
         let lay = layout_of(&l);
         let fine = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Ok(Vec::new());
-        let kept: Vec<String> = status::boot_kept().into_iter().flat_map(|k| k.1).collect();
+        let kept: Vec<String> = kept::groups().into_iter().flat_map(|k| k.1).collect();
         let dir = format!("{RUN_DIR}/lvm-devices");
         for (name, stage, gone) in [
             ("assemble", Stage::Assemble, false),
@@ -10681,6 +10703,9 @@ mod tests {
             }
         }
     }
+
+    const KEPT_FOR: &str = "/run/bko-holt/kept.for";
+    const DEVICES: &str = "/mnt/bko-target/etc/lvm/devices/system.devices";
 
     /// The fixture of the leftovers' tests: `restored` with what the boot
     /// stage of `sample::bios_mbr` runs, and the layouts of two restores
@@ -10788,8 +10813,7 @@ mod tests {
     }
 
     /// Everything else kept so: after A's boot stage, whether it ended or
-    /// stopped, B's finds none of it, nor does one with the tree elsewhere;
-    /// A's own run again finds it all.
+    /// stopped, B's finds none of it; A's own run again finds it all.
     #[test]
     fn a_boot_stage_finds_only_its_own_restores_kept_files() {
         let kept = [
@@ -10829,78 +10853,317 @@ mod tests {
     /// atimes alone, which every boot stage leaves, are only noted.
     #[test]
     fn what_is_discarded_is_a_warning_event_where_it_matters() {
-        let (t, s, lay, _) = two_restores("load-exec-kept-events");
+        let (t, s, a, b) = two_restores("load-exec-kept-events");
         let never = || false;
-        let boot = || {
-            let a = ["--map", "vda=vdb", "--only", "boot", "--commit", "--json"];
+        let boot = |lay: &Layout| {
+            let a = [
+                "--map", "vda=vdb", "--erase", "/dev/vdb", "--only", "boot", "--commit", "--json",
+            ];
             let fine: Step<'_> = &|_, _, _, _, _| Ok(Vec::new());
-            let (code, evs, err) = events_with(&lay, &a, &s, &[Stage::Boot], fine, &never);
+            let (code, evs, err) = events_with(lay, &a, &s, &[Stage::Boot], fine, &never);
             assert_eq!(code, EXIT_OK, "{err}{evs:?}");
             assert_order(&evs);
             let w = of_kind(&evs, "warning");
             w.iter().map(|w| w.get_str("text").unwrap().to_string()).collect::<Vec<_>>()
         };
-        let put = |of: &str, files: &[&str]| {
-            t.file(&status::kept_marker(), of);
+        let put = |files: &[&str]| {
             for f in files {
                 t.file(&format!("{RUN_DIR}/{f}"), "x");
             }
         };
-        put("layout a 2026\ntarget vda vdb\ntree /t\n", &["grub-meta", "atimes.before.gz"]);
-        let said = boot();
+        assert!(boot(&a).is_empty());
+        put(&["grub-meta", "atimes.before.gz"]);
+        let said = boot(&b);
         assert!(
             said.len() == 1
-                && said[0].contains("another restore (layout a 2026, target vda vdb, tree /t)")
+                && said[0].contains("another restore (layout deb13 ")
+                && said[0].contains(", target vda vdb, tree /mnt/bko-target)")
                 && said[0].contains("the metadata of GRUB's files, the files' atimes; if"),
             "{said:?}"
         );
-        put("layout a 2026\n", &["atimes.before.gz"]);
-        assert!(boot().is_empty());
+        assert_eq!(boot(&a).len(), 1, "its own were discarded");
+        put(&["atimes.before.gz"]);
+        assert!(boot(&b).is_empty());
         assert!(!t.p(&format!("{RUN_DIR}/atimes.before.gz")).exists());
         // An older bko-holt's, which say nothing.
-        std::fs::remove_file(t.p(&status::kept_marker())).unwrap();
-        t.file(&format!("{RUN_DIR}/lvm-devices.parent"), "");
-        let said = boot();
+        std::fs::remove_file(t.p(KEPT_FOR)).unwrap();
+        put(&["lvm-devices.parent"]);
+        let said = boot(&a);
         assert!(said.len() == 1 && said[0].contains("can't be told"), "{said:?}");
     }
 
-    /// The partition, format and restore stages take all of it away as they
-    /// begin, and the restore stage's own atimes list is its boot stage's.
+    /// A committed run of STAGE of LAY, its commands run by STEP.
+    fn stage_with(
+        s: &Sys,
+        lay: &Layout,
+        stage: Stage,
+        step: &dyn Fn(&Cmd, &mut Option<std::fs::File>, &Sys) -> Result<Vec<String>, String>,
+    ) -> (u8, String, String) {
+        let o = opts_of(&[
+            "--map", "vda=vdb", "--erase", "/dev/vdb", "--repo", "/srv/r", "--password-file",
+            "/k/pw", "--only", stage.name(), "--commit",
+        ]);
+        run_with(lay, &o, s, &[stage], &step)
+    }
+
+    /// `two_restores`, and A's boot stage stopped with LVM's devices file
+    /// kept: the tree's own names the rescue system's disks.
+    fn stopped_with_lvm(name: &str) -> (Tree, Sys, Layout, Layout) {
+        let (t, s, a, b) = two_restores(name);
+        t.file(DEVICES, "A's");
+        let (code, _, err) = boot_with_lvm(&t, &s, &a, &|| Err("stopped".into()));
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        assert_eq!(s.read(DEVICES).as_deref(), Some("the rescue system's"));
+        (t, s, a, b)
+    }
+
+    /// A's boot stage to its end: what the devices file says then, and the
+    /// lines about what was kept.
+    fn boot_to_its_end(t: &Tree, s: &Sys, lay: &Layout) -> (String, Vec<String>) {
+        let (code, out, err) = boot_with_lvm(t, s, lay, &|| Ok(Vec::new()));
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        let of = |l: &&str| l.contains("warning:");
+        let said = err.lines().filter(of).map(str::to_string).collect();
+        (s.read(DEVICES).unwrap_or_default(), said)
+    }
+
+    /// A partition, format or restore stage that fails before it changed
+    /// anything (a wrong password, a disk that is busy) costs the boot stage
+    /// nothing that it had kept.
     #[test]
-    fn a_new_tree_has_nothing_an_earlier_one_kept() {
+    fn a_stage_that_changed_nothing_loses_nothing_kept() {
         for stage in [Stage::Partition, Stage::Format, Stage::Restore] {
             let name = stage.name();
-            let (t, s, a, _) = two_restores(&format!("load-exec-new-tree-{name}"));
-            let kept = ["atimes.before.gz", "lvm-devices.parent", "lvm-devices/f", "grub-meta"]
-                .map(|f| format!("{RUN_DIR}/{f}"));
-            for f in &kept {
-                t.file(f, "x");
-            }
-            let o = opts_of(&[
-                "--map", "vda=vdb", "--erase", "/dev/vdb", "--repo", "/srv/r",
-                "--password-file", "/k/pw", "--only", name, "--commit",
-            ]);
-            let left = Cell::new(None);
-            let step = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
-                if left.get().is_none() {
-                    left.set(Some(kept.iter().filter(|f| t.p(f).exists()).count()));
+            let (t, s, a, _) = stopped_with_lvm(&format!("load-exec-kept-nothing-{name}"));
+            let ran = Cell::new(false);
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                if stage == Stage::Restore && !c.archiver {
+                    return Ok(Vec::new());
                 }
-                t.file(&kept[0], "new");
+                ran.set(true);
+                Err("it failed".into())
+            };
+            let (code, out, err) = stage_with(&s, &a, stage, &step);
+            assert!(code == EXIT_FAILED && ran.get(), "{name}: {out}{err}");
+            let (now, said) = boot_to_its_end(&t, &s, &a);
+            assert_eq!(now, "A's", "{name}: {said:?}");
+            assert_eq!(said, Vec::<String>::new(), "{name}");
+        }
+    }
+
+    /// A restore that wrote part of the tree, or was killed as it did, hasn't
+    /// put the devices file back for sure: the one kept is still good.
+    #[test]
+    fn a_restore_part_way_loses_nothing_kept() {
+        let (t, s, a, _) = stopped_with_lvm("load-exec-kept-part-restore");
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            if !c.archiver {
+                return Ok(Vec::new());
+            }
+            t.file("/mnt/bko-target/etc/hostname", "a");
+            Err("the repository went away".into())
+        };
+        let (code, _, err) = stage_with(&s, &a, Stage::Restore, &step);
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        assert_eq!(boot_to_its_end(&t, &s, &a), ("A's".into(), Vec::new()));
+    }
+
+    /// A partition or format stage that changed something and failed, or was
+    /// killed whatever it had done: nothing tells whose the tree is, so what
+    /// was kept is used, and that is said.
+    #[test]
+    fn a_stage_part_way_leaves_what_was_kept_and_a_warning() {
+        for (stage, killed) in [
+            (Stage::Partition, false),
+            (Stage::Partition, true),
+            (Stage::Format, false),
+            (Stage::Format, true),
+        ] {
+            let name = format!("{}-{killed}", stage.name());
+            let (t, s, a, _) = stopped_with_lvm(&format!("load-exec-kept-part-{name}"));
+            let mark = RefCell::new(None);
+            let step = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                *mark.borrow_mut() = Some(s.read(KEPT_FOR).unwrap_or_default());
+                if !killed {
+                    // The boot partition is another file system.
+                    let mut img = crate::probe::ext::sample::image(0, 0, 0, "");
+                    img[1024 + 120] ^= 1;
+                    t.file("/dev/vdb1", img);
+                }
+                Err("it failed".into())
+            };
+            let (code, _, err) = stage_with(&s, &a, stage, &step);
+            assert_eq!(code, EXIT_FAILED, "{name}: {err}");
+            if killed {
+                t.file(KEPT_FOR, mark.take().unwrap());
+            }
+            let (now, said) = boot_to_its_end(&t, &s, &a);
+            assert_eq!(now, "A's", "{name}: {said:?}");
+            assert!(
+                said.len() == 1
+                    && said[0].contains(&format!("a {} stage began", stage.name()))
+                    && said[0].contains("LVM's devices file"),
+                "{name}: {said:?}"
+            );
+        }
+    }
+
+    /// Once the format stage has ended, or the restore stage's copy, the tree
+    /// what was kept is of has gone, and that goes too; the restore stage's
+    /// own atimes list is its boot stage's.
+    #[test]
+    fn a_new_tree_has_nothing_an_earlier_one_kept() {
+        for stage in [Stage::Format, Stage::Restore] {
+            let name = stage.name();
+            let (t, s, a, _) = stopped_with_lvm(&format!("load-exec-new-tree-{name}"));
+            let list = format!("{RUN_DIR}/atimes.before.gz");
+            t.file(&list, "old");
+            let at_list = Cell::new(None);
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                if c.argv.last().is_some_and(|a| a.contains("atimes.before")) {
+                    at_list.set(Some(t.p(&list).exists()));
+                    t.file(&list, "new");
+                }
+                mkfs_leaves(&t, &a, c);
                 Ok(Vec::new())
             };
-            let (_, out, err) = run_with(&a, &o, &s, &[stage], &step);
-            assert_eq!(left.get(), Some(0), "{name}: {out}{err}");
-            if stage == Stage::Restore {
-                let seen = Cell::new(false);
-                let step = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
-                    seen.set(s.read(&kept[0]).as_deref() == Some("new"));
-                    Ok(Vec::new())
-                };
-                let o = opts_of(&["--map", "vda=vdb", "--only", "boot", "--commit"]);
-                let (code, out, err) = run_with(&a, &o, &s, &[Stage::Boot], &step);
-                assert!(code == EXIT_OK && seen.get(), "{out}{err}");
-            }
+            let (code, out, err) = stage_with(&s, &a, stage, &step);
+            assert_eq!(code, EXIT_OK, "{name}: {out}{err}");
+            assert!(!t.p(&format!("{RUN_DIR}/lvm-devices")).exists(), "{name}");
+            let restore = stage == Stage::Restore;
+            assert_eq!(at_list.get(), restore.then_some(false), "{name}");
+            assert_eq!(s.read(&list).as_deref(), restore.then_some("new"), "{name}");
+            t.file(DEVICES, "the new tree's");
+            let (now, said) = boot_to_its_end(&t, &s, &a);
+            assert_eq!((now.as_str(), said), ("the new tree's", Vec::new()), "{name}");
+            assert_eq!(s.read(&list).as_deref(), restore.then_some("new"), "{name}");
         }
+    }
+
+    /// Another restore's copy needs the place: what that discards is said by
+    /// that stage, and by the boot stage it was kept for.
+    #[test]
+    fn a_restore_says_what_it_discards_and_so_does_the_other_boot_stage() {
+        let (t, s, a, b) = stopped_with_lvm("load-exec-kept-restore-b");
+        let fine = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Ok(Vec::new());
+        let (code, out, err) = stage_with(&s, &b, Stage::Restore, &fine);
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert!(
+            err.contains("another restore (layout deb13 ") && err.contains("LVM's devices file"),
+            "{err}"
+        );
+        t.file(DEVICES, "B's");
+        assert_eq!(boot_to_its_end(&t, &s, &b), ("B's".into(), Vec::new()));
+        t.file(DEVICES, "the rescue system's");
+        let (_, said) = boot_to_its_end(&t, &s, &a);
+        assert!(
+            said.len() == 1 && said[0].contains("earlier boot stage of this restore stopped"),
+            "{said:?}"
+        );
+        // Said once: its own are kept anew.
+        assert_eq!(boot_to_its_end(&t, &s, &a).1, Vec::<String>::new());
+    }
+
+    /// What was kept is a restore's onto a disk, whatever the name it has
+    /// now, and wherever the tree is mounted; only the atimes' list has its
+    /// paths.  Another disk under the same name is another restore's.
+    #[test]
+    fn a_disk_under_another_name_is_the_same_one() {
+        let serial = "/sys/block/vdb/serial";
+        let list = format!("{RUN_DIR}/atimes.before.gz");
+        let run = |name: &str, first: &str, change: &dyn Fn(&Tree, &Sys)| {
+            let (t, s, a, _) = two_restores(&format!("load-exec-kept-{name}"));
+            t.file(serial, first).file(DEVICES, "A's");
+            let (code, _, err) = boot_with_lvm(&t, &s, &a, &|| Err("stopped".into()));
+            assert_eq!(code, EXIT_FAILED, "{err}");
+            t.file(&list, "x");
+            change(&t, &s);
+            let (now, said) = boot_to_its_end(&t, &s, &a);
+            (now, said, t.p(&list).exists())
+        };
+        // As it was when the disk was vdc, or the tree elsewhere.
+        let mark = |t: &Tree, s: &Sys, from: &str, to: &str| {
+            let was = s.read(KEPT_FOR).unwrap();
+            assert!(was.contains(from), "{was}");
+            t.file(KEPT_FOR, was.replace(from, to));
+        };
+        let renamed = |t: &Tree, s: &Sys| mark(t, s, "target vda vdb", "target vda vdc");
+        let moved = |t: &Tree, s: &Sys| mark(t, s, "tree /mnt/bko-target", "tree /mnt/old");
+        let swapped = |t: &Tree, _: &Sys| _ = t.file(serial, "S2");
+        let (now, said, listed) = run("renamed", "S1", &renamed);
+        assert_eq!((now.as_str(), said, listed), ("A's", Vec::new(), true));
+        let (now, said, listed) = run("moved", "S1", &moved);
+        assert_eq!((now.as_str(), said, listed), ("A's", Vec::new(), false));
+        let (now, said, _) = run("swapped", "S1", &swapped);
+        assert_eq!(now, "the rescue system's");
+        assert!(said.len() == 1 && said[0].contains("another restore ("), "{said:?}");
+        // Nothing but its name tells this disk from another.
+        let (now, said, _) = run("no-serial", "", &renamed);
+        assert_eq!(now, "the rescue system's");
+        assert!(
+            said.len() == 1 && said[0].contains("may be this very one"),
+            "{said:?}"
+        );
+    }
+
+    /// What a boot stage discards of another restore's is said and logged
+    /// though it is stopped before its first command.
+    #[test]
+    fn a_stop_before_the_first_command_hides_no_discard() {
+        let (_t, s, _, b) = stopped_with_lvm("load-exec-kept-stop");
+        let args = [
+            "--map", "vda=vdb", "--erase", "/dev/vdb", "--only", "boot", "--commit", "--json",
+        ];
+        let none: Step<'_> = &|c, _, _, _, _| panic!("ran: {}", c.shell());
+        let stop = || s.read(KEPT_FOR).is_some_and(|m| m.starts_with("layout other "));
+        let (code, _, err) = events_with(&b, &args, &s, &[Stage::Boot], none, &stop);
+        assert_eq!(code, EXIT_STOPPED, "{err}");
+        assert!(err.contains("LVM's devices file"), "{err}");
+        let log = s.read(&format!("{RUN_DIR}/log/load.log")).unwrap();
+        assert!(log.contains("LVM's devices file"), "{log}");
+    }
+
+    /// One that can't go on part way through that: the other restore's boot
+    /// stage says that its own were discarded, and uses no half of them.
+    #[test]
+    fn a_discard_part_way_is_said_by_the_other_boot_stage() {
+        use std::os::unix::fs::PermissionsExt;
+        let (t, s, a, b) = stopped_with_lvm("load-exec-kept-half");
+        let dir = t.p(&format!("{RUN_DIR}/lvm-devices"));
+        let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o500);
+        if std::fs::write(dir.join("root"), "").is_ok() {
+            eprintln!("skipped: root may remove anything");
+            return;
+        }
+        let (code, _, err) = boot_with_lvm(&t, &s, &b, &|| Ok(Vec::new()));
+        mode(0o700);
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        let (_, said) = boot_to_its_end(&t, &s, &a);
+        assert!(
+            said.iter().any(|l| l.contains("earlier boot stage of this restore stopped")),
+            "{said:?}"
+        );
+    }
+
+    /// The printed commands ask nothing: run by hand for B, they would put
+    /// back A's, so the plan says what to remove first.
+    #[test]
+    fn a_printed_boot_stage_says_what_another_restore_kept() {
+        let (_t, s, a, b) = stopped_with_lvm("load-exec-kept-printed");
+        let print = |lay: &Layout| {
+            let o = opts_of(&["--map", "vda=vdb", "--only", "boot"]);
+            let (code, out, err) = run(lay, &o, &s, &[Stage::Boot]);
+            assert_eq!(code, EXIT_OK, "{out}{err}");
+            out
+        };
+        assert!(!print(&a).contains("run by hand would use"));
+        let out = print(&b);
+        assert!(
+            out.contains("run by hand would use")
+                && out.contains(&format!("rm -rf {RUN_DIR}/lvm-devices.parent {RUN_DIR}/lvm-devices")),
+            "{out}"
+        );
     }
 
     /// The partition stage forgets each table's record before it writes, so

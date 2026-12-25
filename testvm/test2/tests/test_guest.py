@@ -2879,9 +2879,9 @@ class HostJobEnv(unittest.TestCase):
             n = 0
 
             def sh(self, host, cmd, timeout=60, input=None):
-                if "pswpout" in cmd:
+                if "/proc/swaps" in cmd:
                     IO.n += 1
-                    return 0, f"{IO.n * 10}\n", ""
+                    return 0, f"swap_out {IO.n * 40960} disk:sda3\n", ""
                 if "python3" in cmd:
                     return 0, "1234\n", ""
                 return 0, "", ""

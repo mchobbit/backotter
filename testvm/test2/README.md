@@ -624,14 +624,17 @@ failed at (so the same word again runs the rest), after a rerun that passed, onc
 2 runs (`fails`) have FAILed since its last PASS, or a `+rescue` cell's, which may be
 bko-rescue's own.  The plan's `first wave` note names them all.
 The swap rule is per host (run.py's `HostHolds`, since 2026-11-18): a host whose swap-out
-over the last 10 min is over 1 GiB is held, and only it: nothing new starts there, its
+to a real disk over the last 10 min is over 1 GiB is held, and only it: nothing new starts there, its
 running jobs go on, and its queued cells go to the other hosts that can take them under
 each family's placement rules (SticTest2: drive.py `--hold-file`; HoltTest2: the queue's
 `max-HOST` at 0, so the other runners take the todo's lines and a line only that host may
 run waits; GuestTest2: the job waits for another host it may run on; ImgTest2's placed
 images wait for their host).  The host starts again once held 15 min with at most 0.25 GiB
-swapped out over the window (the hysteresis); a hold that lasts 2 h is run-wide, the old
-stop-starts.  Swap-out since the run began no longer counts, nor swap in use.  The
+swapped out to disk over the window (the hysteresis); a hold that lasts 2 h is run-wide, the old
+stop-starts.  Swap-out since the run began no longer counts, nor swap in use.  Only what
+reaches a disk counts (since 2026-12-25; t2lib/swap.py): the bytes written to each swap
+partition, never zram's (compressed RAM); where that can't be told (a swap file, a zram with a
+backing device) every page swapped out counts, as before (`pswpout`).  The
 composite's families share the holds; each report lists them as `swap rule:` notes, and a
 hold is no stop (a run whose cells all ran elsewhere passes).  Defaults, overridable in
 classes.json policy.stop: `swap_out_gib` 1, `swap_window_min` 10, `swap_clear_gib` 0.25,

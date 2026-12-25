@@ -280,6 +280,7 @@ class FactsHost(unittest.TestCase):
         self.assertEqual((p["tctl_c"], p["nvme_c"]), (47.75, {"nvme0": 32.85}))
         self.assertEqual((p["ram"]["mounted"], p["ram"]["reserve_rows"], p["ram"]["wait_rows"]), (True, 2, 0))
         self.assertEqual((p["mem_available_kib"], p["swap_used_kib"], p["pswpout"]), (57495328, 2244, 18062))
+        self.assertEqual(p["swap_out"], {"how": "all", "bytes": 18062 * os.sysconf("SC_PAGE_SIZE")})   # no /proc/swaps
         self.assertTrue(p["kvm"])
         self.assertEqual(p["diskstats"], {"nvme0n1": {"model": "FAKE_NVME_2TB", "sectors_written": 568163601},
                                           "sda": {"model": "FAKE_SATA_1TB", "sectors_written": 4000}})

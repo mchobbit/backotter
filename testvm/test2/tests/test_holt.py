@@ -1231,8 +1231,8 @@ class FakeRemote:
         self.files[host][todo] = "".join(x + "\n" for x in lines if x not in took)
         return took
 
-    def pswpout(self, host):
-        return 0
+    def swap_out(self, host):
+        return "disk:", 0
 
     def tag_bytes(self, host, prefix, since):
         return 0

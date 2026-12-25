@@ -555,7 +555,7 @@ class Runs(unittest.TestCase):
         g = run.RunGuards(pol)
         self.assertIsNone(g.feed_host("stic", "h", swap_out_bytes=2 << 30))
         self.assertFalse(g.tripped())
-        self.assertIn("swapped out in the last 10 min", g.held()["h"])
+        self.assertIn("swapped out to disk in the last 10 min", g.held()["h"])
         self.assertEqual(run.StopEngine("holt", pol, guards=g).held(), g.held())
         self.assertTrue(run.StopEngine("holt", pol, guards=g).may_start())
         # a per-family stop leaves the guards alone

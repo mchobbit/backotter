@@ -131,7 +131,7 @@ import time
 
 from . import holtbuild
 from . import hosts as hosts_table
-from . import keys, utc_now
+from . import keys, swap, utc_now
 from .rows_holt import backfill_row, cell_of, gv_of
 
 _STAMP = re.compile(r"t2[a-z]-(\d{8}T\d{4}-[0-9a-f]{4})(?:-img)?(?:-r\d)?\Z")   # (stic.py's: a run id's stamp)
@@ -659,12 +659,10 @@ with open(todo + ".lock", "a") as lk:
         from . import hostjob
         return hostjob.host_seen(self, host)
 
-    def pswpout(self, host):
-        rc, out, _ = self.sh(host, "awk '$1 == \"pswpout\" { print $2 }' /proc/vmstat", timeout=30)
-        try:
-            return int(out.strip()) * 4096 if rc == 0 else None
-        except ValueError:
-            return None
+    def swap_out(self, host):
+        """HOST's swap-out to disk since its boot, (how, bytes) (hostjob.swap_out's), or None."""
+        from . import hostjob
+        return hostjob.swap_out(self, host)
 
     def tag_bytes(self, host, prefix, since, by_tag=False, kept=False):
         """Bytes this run's jobs wrote to physical disks (jobs.log lines whose tag= starts
@@ -2155,9 +2153,9 @@ class Runner:
                 self.act(qrun, hostjob.feed_seen(self.rs.stops, h, seen))
                 if seen is None:
                     continue
-            sw = self.remote.pswpout(h)
-            if sw is not None and h not in self.swap0:
-                self.swap0[h] = sw
+            base = self.swap0.get(h)
+            swapped = swap.since(self.swap0, h, self.remote.swap_out(h))
+            if self.swap0.get(h) != base:
                 self.state["swap0"] = self.swap0
             allowed, kept, ours, old = None, 0, None, False
             try:
@@ -2201,8 +2199,7 @@ class Runner:
             if kept:
                 kw["kept"] = kept
             try:
-                what = self.rs.stops.feed_host(h, swap_out_bytes=(sw - self.swap0[h]) if sw is not None else None,
-                                               ours_bytes=ours, **kw)
+                what = self.rs.stops.feed_host(h, swap_out_bytes=swapped, ours_bytes=ours, **kw)
             except Exception as e:   # noqa: BLE001 - a feed that fails stops nothing, but says so (once)
                 what = "ok"
                 msg = f"host checks on {h}: the stop rules' feed failed: {type(e).__name__}: {e}"

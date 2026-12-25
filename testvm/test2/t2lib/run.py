@@ -817,8 +817,9 @@ def allowed_note(allowed, counted, kept=0):
 
 
 class HostHolds:
-    """The swap rule, per host (1.9, revised 2026-11-18).  A host whose swap-out over the
-    last swap_window_min minutes (10) is over swap_out_gib (1 GiB) is held: nothing new
+    """The swap rule, per host (1.9, revised 2026-11-18).  A host whose swap-out to a
+    real disk (swap.py; zram, which is compressed RAM, isn't counted since 2026-12-25) over
+    the last swap_window_min minutes (10) is over swap_out_gib (1 GiB) is held: nothing new
     starts there, its running jobs go on, and its queued cells go to the hosts that can take
     them (each runner's own placement rules).  It starts again once it has been held
     swap_hold_min minutes (15) and its swap-out over the window is at most swap_clear_gib
@@ -880,7 +881,7 @@ class HostHolds:
         h = self.holds.get(host)
         if h is None:
             if g > self.trip_b:
-                why = f"{host}: {g / GIB:.2f} GiB swapped out in the last {win} min"
+                why = f"{host}: {g / GIB:.2f} GiB swapped out to disk in the last {win} min"
                 self.holds[host] = {"since": now, "why": why}
                 self.said.append(f"held {why}: nothing new started there, its cells went to the other hosts "
                                  f"({utc_now()})")
@@ -889,7 +890,7 @@ class HostHolds:
         if held_s >= self.min_s and g <= self.clear_b:
             del self.holds[host]
             self.said.append(f"{host}: started again after {held_s / 60:.0f} min held "
-                             f"({g / GIB:.2f} GiB swapped out in the last {win} min; {utc_now()})")
+                             f"({g / GIB:.2f} GiB swapped out to disk in the last {win} min; {utc_now()})")
             return None
         if held_s >= self.max_s and host not in self.escalated:
             self.escalated.add(host)

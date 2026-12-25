@@ -101,6 +101,7 @@ import time
 from . import harness_stop, mac_root, utc_now
 from . import facts as factsmod
 from . import report
+from . import swap as swapmod
 
 DRIVE = os.path.join("testvm", "stictest1", "drive.py")
 POLL = 30
@@ -277,8 +278,8 @@ class Stops:
 
 # Run on a host after wear.py's own functions (stdin, read only): this run's bytes on
 # the physical disks by its wear tags in jobs.log (R22: never other sessions'), and
-# the host's pswpout counter.
-HOST_LOAD = r'''
+# the host's swap-out to disk (facts_host.swap_out, sent with it).
+HOST_LOAD = swapmod.CODE + r'''
 _d = json.loads(_T2_DATA)
 _run, _lo = _d["run"], _d.get("lo")
 _jobs = read_jobs(_d.get("log") or DEFAULT_LOG) or []
@@ -288,15 +289,6 @@ for _j in _jobs:
     if (_run in _p or _run + "-r2" in _p) and (_lo is None or (_j.t or 0) >= _lo):
         _ours += _j.physical_bytes()
         _kept += _j.kept_bytes()   # a job's SSD scratch (scratch=ssd) and a failed run's kept state (keep=)
-_sw = None
-try:
-    with open("/proc/vmstat") as _f:
-        for _l in _f:
-            if _l.startswith("pswpout "):
-                _sw = int(_l.split()[1])
-except OSError:
-    pass
-import os as _os
 _boot = _up = None   # the host rule's look (run.HostWatch): the boot id and the uptime
 try:
     with open("/proc/sys/kernel/random/boot_id") as _f:
@@ -305,7 +297,7 @@ try:
         _up = float(_f.read().split()[0])
 except (OSError, ValueError, IndexError):
     pass
-sys.stdout.write(json.dumps({"ours": _ours, "kept": _kept, "pswpout": _sw, "page": _os.sysconf("SC_PAGE_SIZE"),
+sys.stdout.write(json.dumps({"ours": _ours, "kept": _kept, "swap_out": swap_out(),
                              "boot": _boot, "up_s": _up}) + "\n")
 '''
 
@@ -451,7 +443,7 @@ class Env:
         return r.rc == 0, r.errtext.strip()[-300:]
 
     def host_load(self, host, run, lo):
-        """{ours, kept, pswpout, page, boot, up_s} on HOST (R22's inputs, and the host rule's look;
+        """{ours, kept, swap_out, boot, up_s} on HOST (R22's inputs, and the host rule's look;
         kept: the part of ours the write rule leaves out, wear.Job.kept_bytes: the jobs' SSD
         scratch, scratch=ssd, and failed runs' kept state, keep=),
         {"answer": False} when HOST didn't answer (the ssh failed or timed out), or None."""
@@ -1078,20 +1070,19 @@ class SticRun:
                 n += 1
         self.log(f"resume: {n} row(s) of the run's first part counted again by the stop rules")
 
-    def swap0(self, host, now_pages):
-        """pswpout at the run's start on HOST: the facts the run began with, else the first reading."""
+    def swapped(self, host, now):
+        """The bytes swapped out to disk on HOST since the run's start (the facts the run began
+        with, else the first reading) at NOW (swap.reading's), or None."""
         with self.mu:
             base = self.state.setdefault("swap0", {})
-            if host not in base:
+            if not isinstance(base.get(host), list):    # (an older run's: a bare pswpout)
                 opts = getattr(self.ctx, "options", None) or {}
                 for f in ((opts.get("facts_start") or {}).get(host), (self.ctx.facts or {}).get(host)):
-                    v = ((f or {}).get("preflight") or {}).get("pswpout")
-                    if isinstance(v, int):
-                        base[host] = v
+                    v = swapmod.reading(((f or {}).get("preflight") or {}).get("swap_out"))
+                    if v is not None:
+                        base[host] = list(v)
                         break
-                else:
-                    base[host] = now_pages
-            return base[host]
+            return swapmod.since(base, host, now)
 
     def check_hosts(self):
         """R22's host rules: swap-out on a host (HostHolds: it holds that host alone), and this
@@ -1118,9 +1109,7 @@ class SticRun:
                     self.act(ans, said[-1][len(ans):].lstrip(": ") if said else f"{h}: held by the host rule")
             if got.get("answer") is False:
                 continue
-            sw = got.get("pswpout")
-            base = self.swap0(h, sw) if isinstance(sw, int) else None
-            swap = (sw - base) * int(got.get("page") or 4096) if isinstance(sw, int) and isinstance(base, int) else None
+            swap = self.swapped(h, swapmod.reading(got.get("swap_out")))
             ours, kept = got.get("ours"), got.get("kept")
             kept = kept if isinstance(kept, (int, float)) and kept > 0 else 0
             with self.mu:

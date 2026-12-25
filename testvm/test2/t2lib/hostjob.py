@@ -16,7 +16,8 @@
                         the first check, and the bytes this run's wear tags wrote (and kept,
                         keep=), into rs.stops.feed_host (and so RunGuards)
     host_seen(io, host), host_state(io, host)
-                        a look at HOST: None (no answer) or {boot, up_s}; with its pswpout
+                        a look at HOST: None (no answer) or {boot, up_s}; with its
+                        swap-out to disk (swap.py)
     host_lost(stops, host, start, end, seen=None, text=None)
                         why a harness-class result on HOST is the host's going away, or None
     wait_back(stops, host, seen, sleep, max_s, log=None, cancelled=None)
@@ -36,6 +37,8 @@ import shlex
 import subprocess
 import sys
 import time
+
+from . import swap
 
 CMP_RUN = "~/backotter-work/cmp-run.sh"
 POLL_S = 15
@@ -516,39 +519,33 @@ print(total, kept)
 
 
 # A look at a host for the host rule (run.HostWatch): it answered (the ssh ran: this always
-# exits 0), its boot id and its uptime; and its pswpout for the swap rule, in the same ssh.
-STATE_CMD = ("printf 'pswpout '; awk '$1 == \"pswpout\" { print $2 }' /proc/vmstat 2>/dev/null; echo; "
+# exits 0), its boot id and its uptime; and its swap-out to disk for the swap rule, in the same ssh.
+STATE_CMD = (swap.CMD + " 2>/dev/null; echo; "
              "printf 'boot '; cat /proc/sys/kernel/random/boot_id 2>/dev/null; echo; "
              "printf 'up '; cut -d' ' -f1 /proc/uptime 2>/dev/null; echo; exit 0")
 NO_ANSWER_RX = re.compile(r"\bno answer from (\S+) in \d+ polls")
 
 
 def parse_state(text):
-    """STATE_CMD's output -> ({boot, up_s}, pswpout bytes or None).  An answer without its
+    """STATE_CMD's output -> ({boot, up_s}, swap-out (how, bytes) or None).  An answer without its
     lines (a fake host, a host with no /proc) is still an answer: boot and up_s None."""
-    seen, sw, first = {"boot": None, "up_s": None}, None, None
+    seen = {"boot": None, "up_s": None}
     for line in str(text or "").splitlines():
         k, _, v = line.strip().partition(" ")
         v = v.strip()
-        if first is None and line.strip():
-            first = line.strip()
-        if k == "pswpout" and v.isdigit():
-            sw = int(v) * 4096
-        elif k == "boot" and re.fullmatch(r"[0-9a-fA-F-]{8,64}", v):
+        if k == "boot" and re.fullmatch(r"[0-9a-fA-F-]{8,64}", v):
             seen["boot"] = v
         elif k == "up":
             try:
                 seen["up_s"] = float(v)
             except ValueError:
                 pass
-    if sw is None and first and first.isdigit():   # a bare pswpout (pswpout()'s own form)
-        sw = int(first) * 4096
-    return seen, sw
+    return seen, swap.parse(text)
 
 
 def host_state(io, host):
-    """(seen, pswpout bytes): SEEN None when HOST didn't answer (the ssh failed or timed out),
-    else {boot, up_s} (run.HostWatch.feed's); the bytes swapped out since its boot, or None."""
+    """(seen, swap-out): SEEN None when HOST didn't answer (the ssh failed or timed out),
+    else {boot, up_s} (run.HostWatch.feed's); swap.parse's (how, bytes) since its boot, or None."""
     try:
         rc, out, _ = io.sh(host, STATE_CMD, timeout=30)
     except Exception:   # noqa: BLE001 - an ssh that can't be made is no answer
@@ -650,13 +647,10 @@ def _settle_s(stops):
     return 300.0
 
 
-def pswpout(io, host):
-    """Bytes swapped out on HOST since its boot, or None."""
-    rc, out, _ = io.sh(host, "awk '$1 == \"pswpout\" { print $2 }' /proc/vmstat", timeout=30)
-    try:
-        return int(out.strip()) * 4096 if rc == 0 else None
-    except (ValueError, AttributeError):
-        return None
+def swap_out(io, host):
+    """HOST's swap-out to disk since its boot (swap.parse's (how, bytes)), or None."""
+    rc, out, _ = io.sh(host, swap.CMD, timeout=30)
+    return swap.parse(out) if rc == 0 else None
 
 
 def tag_bytes_kept(io, host, prefix, since):
@@ -715,8 +709,7 @@ def host_checks(env, rs, tag_prefix, t0):
             said.append(what)
         if seen is None:   # no answer: nothing more to read there this time
             continue
-        if sw is not None and h not in swap0:
-            swap0[h] = sw
+        swapped = swap.since(swap0, h, sw)
         ours, kept = tag_bytes_kept(env.io, h, tag_prefix, t0 - 60)
         if ours is not None:    # env.kept {host: bytes}: the report's budget line says it
             km = getattr(env, "kept", None)
@@ -728,8 +721,7 @@ def host_checks(env, rs, tag_prefix, t0):
                 km.pop(h, None)
         kw = {"kept": kept} if kept else {}    # (an engine of the older signature takes no KEPT)
         try:
-            what = rs.stops.feed_host(h, swap_out_bytes=(sw - swap0[h]) if sw is not None else None, ours_bytes=ours,
-                                      **kw)
+            what = rs.stops.feed_host(h, swap_out_bytes=swapped, ours_bytes=ours, **kw)
         except Exception as e:   # noqa: BLE001 - a stop rule that can't be fed doesn't end the run
             env.log(f"{h}: host checks: {type(e).__name__}: {e}")
             continue

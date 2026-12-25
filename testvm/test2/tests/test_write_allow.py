@@ -166,8 +166,8 @@ class FakeRemote:
     def __init__(self, by):
         self.by, self.asked = by, []
 
-    def pswpout(self, host):
-        return 0
+    def swap_out(self, host):
+        return "disk:", 0
 
     def tag_bytes(self, host, prefix, since, by_tag=False):
         self.asked.append((host, prefix, by_tag))
@@ -290,15 +290,15 @@ class CompositeGuards(unittest.TestCase):
         class Swappy(FakeRemote):
             n = 0
 
-            def pswpout(self, host):
+            def swap_out(self, host):
                 Swappy.n += 1
-                return 0 if Swappy.n <= 2 else 3 * run.GIB
+                return "disk:sda3", 0 if Swappy.n <= 2 else 3 * run.GIB
         r = self.runner([V3], {"chopin": {f"{PREFIX}:vanilla3": int(1e9)}}, remote=Swappy)
         r.host_checks(RUN)
         r.host_checks(RUN)
         self.assertEqual(r.acted, ["ok", "ok", "ok", "ok"])          # swap holds its host: no stop
         self.assertEqual(sorted(r.rs.stops.held()), ["chopin", "cinqcent"])
-        self.assertIn("swapped out in the last 10 min", r.rs.stops.held()["chopin"])
+        self.assertIn("swapped out to disk in the last 10 min", r.rs.stops.held()["chopin"])
         self.assertEqual(r.rs.stops.stops, [])
         self.assertFalse(r.rs.stops.guards.tripped())
 

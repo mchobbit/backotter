@@ -425,9 +425,9 @@ class Engines(unittest.TestCase):
 
 class HostJob(unittest.TestCase):
     def test_parse_state(self):
-        seen, sw = hostjob.parse_state(f"pswpout 10\n\nboot {A}\n\nup 1234.56\n\n")
-        self.assertEqual((seen, sw), ({"boot": A, "up_s": 1234.56}, 40960))
-        self.assertEqual(hostjob.parse_state("7\n"), ({"boot": None, "up_s": None}, 28672))   # a bare pswpout
+        seen, sw = hostjob.parse_state(f"swap_out 40960 disk:sda3\n\nboot {A}\n\nup 1234.56\n\n")
+        self.assertEqual((seen, sw), ({"boot": A, "up_s": 1234.56}, ("disk:sda3", 40960)))
+        self.assertEqual(hostjob.parse_state("7\n"), ({"boot": None, "up_s": None}, None))   # not its line
         self.assertEqual(hostjob.parse_state(""), ({"boot": None, "up_s": None}, None))
 
     def test_host_state_no_answer(self):
@@ -435,11 +435,11 @@ class HostJob(unittest.TestCase):
             def sh(self, host, cmd, timeout=60, input=None):
                 self.cmd = cmd
                 return (255, "", "ssh: connect to host chopin.local port 22: Host is down") if host == "chopin" \
-                    else (0, f"pswpout 1\nboot {A}\nup 5\n", "")
+                    else (0, f"swap_out 4096 disk:\nboot {A}\nup 5\n", "")
         io = IO()
         self.assertEqual(hostjob.host_state(io, "chopin"), (None, None))
-        self.assertEqual(hostjob.host_state(io, "cage"), ({"boot": A, "up_s": 5.0}, 4096))
-        self.assertIn("pswpout", io.cmd)
+        self.assertEqual(hostjob.host_state(io, "cage"), ({"boot": A, "up_s": 5.0}, ("disk:", 4096)))
+        self.assertIn("/proc/swaps", io.cmd)
         self.assertIn("boot_id", io.cmd)
 
     def test_host_lost_text_and_a_look(self):
@@ -463,7 +463,7 @@ class HostJob(unittest.TestCase):
             def sh(self, host, cmd, timeout=60, input=None):
                 if host == "chopin" and state["down"]:
                     return 255, "", "Host is down"
-                return 0, f"pswpout 0\nboot {A}\nup 99999\n", ""
+                return 0, f"swap_out 0 disk:\nboot {A}\nup 99999\n", ""
         s = run.StopEngine("guest", POL)
         c = Clock()
         s.watch.clock = c
@@ -758,7 +758,7 @@ class Stic(unittest.TestCase):
         r.state = {"t0": c.t}
         r.ctx = types.SimpleNamespace(options={}, facts={})
         r.save = lambda: None
-        loads = {"chopin": {"answer": False}, "cage": {"pswpout": 0, "ours": 0, "page": 4096, "boot": A, "up_s": 9e5}}
+        loads = {"chopin": {"answer": False}, "cage": {"swap_out": {"how": "disk:sda3", "bytes": 0}, "ours": 0, "boot": A, "up_s": 9e5}}
         r.env = types.SimpleNamespace(host_load=lambda h, run_, lo: loads[h])
         r.check_hosts()
         c.t += 2 * MIN
@@ -907,13 +907,13 @@ class Gate(unittest.TestCase):
         def state_sh(host, cmd, timeout=60, input=None):
             if "boot_id" in cmd and host == state["host"]:
                 if state["phase"] == "up":
-                    return 0, f"pswpout 0\nboot {A}\nup 86400\n", ""
+                    return 0, f"swap_out 0 disk:\nboot {A}\nup 86400\n", ""
                 if state["phase"] == "down":
                     state["down"] += 1
                     if state["down"] >= 3:
                         state["phase"] = "back"
                     return 255, "", "Host is down"
-                return 0, f"pswpout 0\nboot {B}\nup 30\n", ""
+                return 0, f"swap_out 0 disk:\nboot {B}\nup 30\n", ""
             return sh(host, cmd, timeout, input)
         io.sh = state_sh
         env, _ = tgate.env_with(io, ["gate:bin:abi"])
@@ -941,7 +941,7 @@ class Gate(unittest.TestCase):
         """The host answers again with the same boot: attempt 1's job may still run there."""
         io = tgate.FakeIO()
         sh = io.sh
-        io.sh = lambda host, cmd, timeout=60, input=None: ((0, f"pswpout 0\nboot {A}\nup 86400\n", "")
+        io.sh = lambda host, cmd, timeout=60, input=None: ((0, f"swap_out 0 disk:\nboot {A}\nup 86400\n", "")
                                                            if "boot_id" in cmd else sh(host, cmd, timeout, input))
         env, _ = tgate.env_with(io, ["gate:bin:abi"])
         h = env.host_for("gate:bin:abi")   # (the tie's host since F13)

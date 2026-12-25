@@ -414,7 +414,7 @@ rerun. What each rests on:
 | 1 | `out/prove.log`, the runs' `results.jsonl`, `out/cN-verdicts.txt` (`og2 findings`, the stop test's finds included) |
 | 2 | a bundle's regress test before and after its fix commit, `og2 replay` |
 | 3 | `og2 fork-prompt`, the pinned object's size and mtime |
-| 4 | `testvm/compare/wear-report.py` by `og2:` tag on each host; "swap rule" is t2's own (testvm/test2/README.md, `HostHolds`: more than 1 GiB swapped out in 10 min, zram counted, holds the host): a `swap rule:` note in a t2 report; cmp-run.sh's wait lines |
+| 4 | `testvm/compare/wear-report.py` by `og2:` tag on each host; "swap rule" is t2's own (testvm/test2/README.md, `HostHolds`: more than 1 GiB swapped out to a real disk in 10 min, zram not counted, holds the host): a `swap rule:` note in a t2 report; cmp-run.sh's wait lines |
 | 5 | `runs/RUNstop/stop-test.json`, `out/claim.log`, REPORT.md's last section |
 
 The fixers' cargo builds are tagged `holt-warm:TAG`, not `og2:`; the report

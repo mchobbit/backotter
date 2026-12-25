@@ -235,7 +235,7 @@ class SsdScratch(unittest.TestCase):
         r.plan = types.SimpleNamespace(cells=[types.SimpleNamespace(cell=c) for c in ("holt:endeavouros", "holt:mx25")])
         real = self.remote()
         # (the real tag_bytes and its host script; no look at the host: these hosts aren't there)
-        r.remote = types.SimpleNamespace(tag_bytes=real.tag_bytes, pswpout=lambda host: 0, touched=[])
+        r.remote = types.SimpleNamespace(tag_bytes=real.tag_bytes, swap_out=lambda host: ("disk:", 0), touched=[])
         r.remote.touch = lambda h, path: r.remote.touched.append((h, path))
         r.state = holt.State(os.path.join(tmp, "holt.json"))
         r.state["queues"] = {OG_RUN: {}}
@@ -394,8 +394,8 @@ class KeptRemote:
     def __init__(self, by, kept):
         self.by, self.kb, self.asked = by, kept, []
 
-    def pswpout(self, host):
-        return 0
+    def swap_out(self, host):
+        return "disk:", 0
 
     def tag_bytes(self, host, prefix, since, by_tag=False, kept=False):
         self.asked.append((host, by_tag, kept))
@@ -507,8 +507,8 @@ class GuestHostChecks(unittest.TestCase):
 
         class IO:
             def sh(self, host, cmd, timeout=60, input=None):
-                if "pswpout" in cmd:
-                    return 0, "0\n", ""
+                if "/proc/swaps" in cmd:
+                    return 0, "swap_out 0 disk:\n", ""
                 return 0, ("1500000000 1000000000\n" if host == "chopin" else "7\n"), ""
         rs = types.SimpleNamespace(stops=Stops(), hosts=["chopin", "cinqcent"])
         env = types.SimpleNamespace(io=IO(), hosts=["chopin", "cinqcent"], log=lambda m: None)
@@ -519,7 +519,7 @@ class GuestHostChecks(unittest.TestCase):
     def test_a_real_engine(self):
         class IO:
             def sh(self, host, cmd, timeout=60, input=None):
-                return (0, "0\n", "") if "pswpout" in cmd else (0, f"{UC24_TOTAL} {UC24_KEPT}\n", "")
+                return (0, "swap_out 0 disk:\n", "") if "/proc/swaps" in cmd else (0, f"{UC24_TOTAL} {UC24_KEPT}\n", "")
         s = run.StopEngine("guest", POL, guards=run.RunGuards(POL))
         rs = types.SimpleNamespace(stops=s, hosts=["cinqcent"])
         env = types.SimpleNamespace(io=IO(), hosts=["cinqcent"], log=lambda m: None)

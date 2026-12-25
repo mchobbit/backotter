@@ -296,6 +296,51 @@ def room(work, mounted):
     return {"room": [float(after.group(1)), float(after.group(2))], "waiting": int(waiting.group(1))}
 
 
+def swap_out(root=""):
+    """The bytes swapped out to a real disk since the boot: {"how": "disk:NAMES", "bytes": N}, the
+    writes to each swap partition that isn't zram (compressed RAM), 0 when there is none.  Where
+    that can't be told (a swap file, a zram with a backing device, a partition whose writes can't
+    be read) {"how": "all", ...}: pswpout, zram's pages too.  None when that can't be read either.
+    ROOT: a fake root's path.  Self-contained: t2lib/swap.py sends this source to the hosts."""
+    import os
+    import re
+
+    def read(path):
+        with open(root + path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+
+    try:
+        lines = read("/proc/swaps").splitlines()
+        if not lines or not lines[0].startswith("Filename"):
+            raise ValueError("/proc/swaps")
+        names, total = [], 0
+        for line in lines[1:]:
+            if not line.strip():
+                continue
+            path, kind = line.split()[:2]
+            if kind != "partition":
+                raise ValueError(path)
+            name = os.path.basename(os.path.realpath(root + path))
+            if re.fullmatch(r"zram[0-9]+", name):
+                try:
+                    backing = read("/sys/block/" + name + "/backing_dev").strip()
+                except FileNotFoundError:    # a kernel without zram writeback
+                    backing = "none"
+                if backing != "none":
+                    raise ValueError(name)
+                continue
+            total += int(read("/sys/class/block/" + name + "/stat").split()[6]) * 512    # sectors written
+            names.append(name)
+        return {"how": "disk:" + ",".join(sorted(names)), "bytes": total}
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        m = re.search(r"^pswpout ([0-9]+)$", read("/proc/vmstat"), re.M)
+    except OSError:
+        m = None
+    return {"how": "all", "bytes": int(m.group(1)) * os.sysconf("SC_PAGE_SIZE")} if m else None
+
+
 def preflight(user, work=None):
     p = {}
     tctl, nvme = None, {}
@@ -321,7 +366,8 @@ def preflight(user, work=None):
     mi = meminfo()
     p["mem_available_kib"] = mi.get("MemAvailable")
     p["swap_used_kib"] = (mi["SwapTotal"] - mi["SwapFree"]) if "SwapTotal" in mi and "SwapFree" in mi else None
-    p["pswpout"] = None
+    p["swap_out"] = swap_out(ROOT)    # the swap rule's base (run.HostHolds)
+    p["pswpout"] = None               # every page swapped out, zram's too: a record only
     for line in (text(R("/proc/vmstat")) or "").split("\n"):
         if line.startswith("pswpout "):
             p["pswpout"] = int(line.split()[1])

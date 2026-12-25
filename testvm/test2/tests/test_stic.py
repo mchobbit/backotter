@@ -1406,25 +1406,25 @@ class TestSticRunHosts(unittest.TestCase):
             return f.read()
 
     def test_swap_out(self):
-        res, env = self.run_with([{"pswpout": 100, "ours": 0, "page": 4096},
-                                  {"pswpout": 100 + (2 << 30) // 4096, "ours": 0, "page": 4096}])
+        res, env = self.run_with([{"swap_out": {"how": "disk:sda3", "bytes": 100}, "ours": 0},
+                                  {"swap_out": {"how": "disk:sda3", "bytes": 100 + (2 << 30)}, "ours": 0}])
         self.assertEqual(res["stops"], [])                       # a host's swap stops no run
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "stop")))
-        self.assertEqual(self.hold_file(), "chopin chopin: 2.00 GiB swapped out in the last 10 min\n")
+        self.assertEqual(self.hold_file(), "chopin chopin: 2.00 GiB swapped out to disk in the last 10 min\n")
         self.assertEqual(res["exit"], 0)
         argv = env.argvs[0]
         self.assertEqual(argv[argv.index("--hold-file") + 1], os.path.join(self.tmp, "hold"))
 
     def test_swap_base_from_the_run_start_facts(self):
         ctx = RunCtx(self.tmp)
-        ctx.options["facts_start"] = {"chopin": {"preflight": {"pswpout": 10}}}
-        res, env = self.run_with([{"pswpout": 10 + (1 << 30) // 4096 + 1, "ours": 0, "page": 4096}], ctx)
+        ctx.options["facts_start"] = {"chopin": {"preflight": {"pswpout": 7, "swap_out": {"how": "disk:sda3", "bytes": 10}}}}
+        res, env = self.run_with([{"swap_out": {"how": "disk:sda3", "bytes": 10 + (1 << 30) + 4096}, "ours": 0}], ctx)
         self.assertEqual(res["stops"], [])
-        self.assertTrue(self.hold_file().startswith("chopin chopin: 1.00 GiB swapped out"), self.hold_file())
+        self.assertTrue(self.hold_file().startswith("chopin chopin: 1.00 GiB swapped out to disk"), self.hold_file())
 
     def test_write_budget_counts_our_jobs_only(self):
-        res, env = self.run_with([{"pswpout": 0, "ours": 3.9e9, "page": 4096},
-                                  {"pswpout": 0, "ours": 4.2e9, "page": 4096}])
+        res, env = self.run_with([{"swap_out": {"how": "disk:sda3", "bytes": 0}, "ours": 3.9e9},
+                                  {"swap_out": {"how": "disk:sda3", "bytes": 0}, "ours": 4.2e9}])
         self.assertEqual(res["stops"], ["stop-starts: chopin: this run's jobs wrote 4.20 GB, over 4 GB"])
 
     def test_under_run_pys_stop_engine(self):
@@ -1433,16 +1433,16 @@ class TestSticRunHosts(unittest.TestCase):
         sr = stic.SticRun(RunCtx(self.tmp), Plan([]), FakeEnv({}))
         sr.engine = eng
         sr.setup()
-        sr.env.loads = [{"pswpout": 0, "ours": 0, "page": 4096}, {"pswpout": (3 << 30) // 4096, "ours": 0, "page": 4096}]
+        sr.env.loads = [{"swap_out": {"how": "disk:sda3", "bytes": 0}, "ours": 0}, {"swap_out": {"how": "disk:sda3", "bytes": 3 << 30}, "ours": 0}]
         sr.check_hosts()
         sr.check_hosts()
         self.assertEqual(sr.stops, [])
-        self.assertTrue(eng.held()["chopin"].startswith("chopin: 3.00 GiB swapped out in the last 10 min"), eng.held())
+        self.assertTrue(eng.held()["chopin"].startswith("chopin: 3.00 GiB swapped out to disk in the last 10 min"), eng.held())
         self.assertEqual(sr.state["held"], eng.held())
         self.assertTrue(self.hold_file().startswith("chopin chopin: 3.00 GiB"))
 
     def test_no_host_figures_stop_nothing(self):
-        res, env = self.run_with([None, {"pswpout": None, "ours": None}])
+        res, env = self.run_with([None, {"swap_out": None, "ours": None}])
         self.assertEqual((res["stops"], res["exit"]), ([], 0))
 
     def test_write_budget_leaves_out_ssd_scratch(self):
@@ -1450,10 +1450,10 @@ class TestSticRunHosts(unittest.TestCase):
         line's scratch=ssd: img-speed F9) wrote there on purpose; the write rule leaves it
         out, as HoltTest2's does.  debian13-zfs on choubox (t2s-20261208T1133-0a63) wrote
         33.13 GB that way and stopped the round's starts and its reruns."""
-        res, env = self.run_with([{"pswpout": 0, "ours": 33.13e9, "kept": 33.13e9, "page": 4096},
-                                  {"pswpout": 0, "ours": 33.15e9, "kept": 33.13e9, "page": 4096}])
+        res, env = self.run_with([{"swap_out": {"how": "disk:sda3", "bytes": 0}, "ours": 33.13e9, "kept": 33.13e9},
+                                  {"swap_out": {"how": "disk:sda3", "bytes": 0}, "ours": 33.15e9, "kept": 33.13e9}])
         self.assertEqual((res["stops"], res["exit"]), ([], 0))
-        res, env = self.run_with([{"pswpout": 0, "ours": 37.2e9, "kept": 33.0e9, "page": 4096}])
+        res, env = self.run_with([{"swap_out": {"how": "disk:sda3", "bytes": 0}, "ours": 37.2e9, "kept": 33.0e9}])
         self.assertEqual(res["stops"], ["stop-starts: chopin: this run's jobs wrote 37.20 GB (33.00 GB of it a failed "
                                         "run's kept state or a job's SSD scratch on /bkoscratch, not counted; 4.20 GB "
                                         "counted), over 4 GB"])
@@ -1464,7 +1464,7 @@ class TestSticRunHosts(unittest.TestCase):
         sr = stic.SticRun(RunCtx(self.tmp), Plan([]), FakeEnv({}))
         sr.engine = eng
         sr.setup()
-        sr.env.loads = [{"pswpout": 0, "ours": 33.13e9, "kept": 33.13e9, "page": 4096}]
+        sr.env.loads = [{"swap_out": {"how": "disk:sda3", "bytes": 0}, "ours": 33.13e9, "kept": 33.13e9}]
         sr.check_hosts()
         self.assertEqual((sr.stops, eng.stops), ([], []))
         self.assertEqual(sr.state["host_load"]["chopin"]["kept_bytes"], 33.13e9)

@@ -27,11 +27,10 @@
 //! nothing.  And of a file rustic-bko lists the file itself, by its name alone, as
 //! it does a directory with one file of that name: only that has it below it.
 
+use super::RUN_DIR;
 use super::commands::Cmd;
 use super::rawvol::{is_restic, snapshot_path};
 use super::shared::glob_literal;
-use super::{RUN_DIR, shell_quote};
-use std::path::Path;
 
 /// A place where such a one was.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,6 +249,8 @@ pub(crate) fn ask(over: &Over, prefix: &[String], archiver: &str, snapshot: &str
 pub(crate) mod tests {
     use super::*;
     use crate::load::commands::tests::fakes;
+    use crate::load::shell_quote;
+    use std::path::Path;
 
     /// The glob file with LINES once CMDS (`ask`'s) ran, by the archiver BIN has;
     /// and how the last of them ended.

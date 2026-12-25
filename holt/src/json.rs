@@ -708,35 +708,35 @@ impl Parser<'_> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn parse_error_display() {
-        let e = parse("[1,").unwrap_err();
-        assert_eq!(e.to_string(), format!("{} at byte 3", e.message));
-        let d: &dyn std::error::Error = &e;
-        assert_eq!(d.to_string(), e.to_string());
+    /// TEXT's value; TEXT must parse.
+    #[track_caller]
+    fn read(text: &str) -> Value {
+        match parse(text) {
+            Ok(v) => v,
+            Err(e) => panic!("refused {text:?}: {e}"),
+        }
     }
 
-    #[test]
-    fn scalars_print() {
-        assert_eq!(Value::Null.compact(), "null");
-        assert_eq!(Value::Bool(true).compact(), "true");
-        assert_eq!(Value::Bool(false).compact(), "false");
-        assert_eq!(Value::Int(-5).compact(), "-5");
-        assert_eq!(Value::UInt(u64::MAX).compact(), "18446744073709551615");
-        assert_eq!(Value::Float(1.5).compact(), "1.5");
-        assert_eq!(Value::Float(2.0).compact(), "2.0");
-        assert_eq!(Value::Float(f64::NAN).compact(), "null");
-        assert_eq!(Value::Float(f64::INFINITY).compact(), "null");
+    /// TEXT's error; TEXT must not parse.
+    #[track_caller]
+    fn refusal(text: &str) -> ParseError {
+        match parse(text) {
+            Ok(v) => panic!("accepted {text:?} as {v:?}"),
+            Err(e) => e,
+        }
     }
+
+    // --- Values ---
 
     #[test]
     fn numbers_compare_by_value() {
+        // autorewritten
         // RustAudit1 H1-03: the reader's UInt and a probe's Int are one number.
-        assert_eq!(parse("5").unwrap(), Value::from(5i32));
+        assert_eq!(read("5"), Value::from(5i32));
         assert_eq!(Value::Int(0), Value::UInt(0));
         assert_eq!(Value::UInt(7), Value::Int(7));
         assert_eq!(
-            parse("[1,{\"a\":2}]").unwrap(),
+            read(r#"[1,{"a":2}]"#),
             Value::Arr(vec![
                 Value::Int(1),
                 Value::Obj(vec![("a".into(), Value::Int(2))])
@@ -744,24 +744,179 @@ mod tests {
         );
         assert_ne!(Value::Int(-1), Value::UInt(u64::MAX));
         assert_ne!(Value::Int(5), Value::UInt(6));
+        assert_ne!(Value::Int(5), Value::UInt(4));
         assert_ne!(Value::Int(5), Value::Float(5.0));
         assert_ne!(Value::Int(0), Value::Null);
         assert_ne!(Value::Float(f64::NAN), Value::Float(f64::NAN));
-        assert_eq!(Value::Str("x".into()), Value::from("x"));
+    }
+
+    #[test]
+    fn conversions_into_a_value() {
+        assert_eq!(Value::from("x"), Value::Str("x".into()));
+        assert_eq!(Value::from(-3i32), Value::Int(-3));
+        assert_eq!(Value::from(None::<u32>), Value::Null);
+        assert_eq!(Value::from(Some(7u32)), Value::UInt(7));
+        assert_eq!(
+            Value::from(vec![1u8, 2]),
+            Value::Arr(vec![Value::UInt(1), Value::UInt(2)])
+        );
+    }
+
+    #[test]
+    fn accessors_refuse_other_kinds() {
+        // autorewritten
+        assert_eq!(Value::Int(4).as_u64(), Some(4));
+        assert_eq!(Value::Int(0).as_u64(), Some(0));
+        assert_eq!(Value::Int(-4).as_u64(), None);
+        assert_eq!(Value::UInt(4).as_i64(), Some(4));
+        assert_eq!(Value::UInt(i64::MAX as u64).as_i64(), Some(i64::MAX));
+        assert_eq!(Value::UInt(1 << 63).as_i64(), None);
+        assert_eq!(Value::UInt(u64::MAX).as_i64(), None);
+        assert_eq!(Value::Null.as_str(), None);
+        assert_eq!(Value::Null.as_array(), None);
+        assert_eq!(Value::Null.as_object(), None);
+        assert_eq!(Value::Null.get("x"), None);
+    }
+
+    #[test]
+    fn typed_getters() {
+        // autorewritten
+        let v = read(r#"{"s": "x", "n": 7, "b": true, "a": [null], "in": {"n": 8}, "n": 9}"#);
+        assert_eq!(v.get_str("s"), Some("x"));
+        assert_eq!(v.get_u64("n"), Some(7), "the first of two");
+        assert_eq!(v.get_bool("b"), Some(true));
+        assert_eq!(v.get_arr("a"), Some(&vec![Value::Null]));
+        assert_eq!(v.str_at(&["s"]), Some("x"));
+        assert_eq!(v.u64_at(&["in", "n"]), Some(8));
+        assert_eq!(v.bool_at(&["b"]), Some(true));
+        assert_eq!(v.arr_at(&["a"]), [Value::Null]);
+        assert_eq!(v.arr_at(&["s"]), []);
+    }
+
+    #[test]
+    fn get_u64_is_strict_and_get_u64_lenient_reads_text_too() {
+        // autorewritten
+        // (KEY's value, get_u64, get_u64_lenient)
+        for (json, strict, lenient) in [
+            ("7", Some(7), Some(7)),
+            ("-1", None, None),
+            ("1.5", None, None),
+            ("true", None, None),
+            (r#""2048""#, None, Some(2048)),
+            (r#""+5""#, None, Some(5)),
+            (r#""0x1f""#, None, Some(31)),
+            (r#""0X1f""#, None, None),
+            (r#""0x+1f""#, None, None),
+            (r#""0x-1""#, None, None),
+            (r#""0x""#, None, None),
+            (r#""""#, None, None),
+            (r#""-1""#, None, None),
+            (r#"" 1""#, None, None),
+            (r#""12a""#, None, None),
+            (r#""12abc""#, None, None),
+            (r#""18446744073709551616""#, None, None),
+        ] {
+            let v = read(&format!(r#"{{"key": {json}}}"#));
+            assert_eq!(v.get_u64("key"), strict, "get_u64 of {json}");
+            assert_eq!(v.get_u64_lenient("key"), lenient, "lenient of {json}");
+            assert_eq!(v.get_u64("none"), None);
+            assert_eq!(v.get_u64_lenient("none"), None);
+        }
+    }
+
+    #[test]
+    fn get_mut_and_at_mut_reach_inside() {
+        // autorewritten
+        let mut v = read(r#"{"a": {"b": [1, {"c": "x"}]}, "d": 2}"#);
+        *v.at_mut(&["a", "b", "1", "c"]).unwrap() = Value::from("y");
+        assert_eq!(v.str_at(&["a", "b", "1", "c"]), Some("y"));
+
+        for missing in [&["a", "b", "2"][..], &["a", "b", "x"], &["d", "e"]] {
+            assert_eq!(v.at_mut(missing), None, "{missing:?}");
+        }
+        let mut whole = v.clone();
+        assert_eq!(v.at_mut(&[]), Some(&mut whole), "an empty path");
+
+        v.get_mut("a")
+            .and_then(|a| a.get_mut("b"))
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .push(Value::Null);
+        assert_eq!(v.compact(), r#"{"a":{"b":[1,{"c":"y"},null]},"d":2}"#);
+        assert_eq!(v.arr_at(&["a", "b"]).len(), 3);
+    }
+
+    #[test]
+    fn put_replaces_in_place_or_adds_at_the_end() {
+        let mut v = read(r#"{"a": {"b": []}, "d": 2}"#);
+        v.put("a", 1u64);
+        v.put("e", "z");
+        assert_eq!(v.compact(), r#"{"a":1,"d":2,"e":"z"}"#);
+    }
+
+    #[test]
+    fn a_number_has_nothing_to_change_inside() {
+        let mut n = Value::from(3u64);
+        n.put("a", 1u64);
+        assert_eq!(n, Value::from(3u64));
+        assert_eq!(n.get_mut("a"), None);
+        assert_eq!(n.as_array_mut(), None);
+    }
+
+    // --- Obj ---
+
+    #[test]
+    fn obj_set_replaces_in_place() {
+        let o = Obj::new().set("a", 1u8).set("b", 2u8).set("a", 3u8);
+        assert_eq!(o.build().compact(), r#"{"a":3,"b":2}"#);
+    }
+
+    #[test]
+    fn obj_leaves_out_none() {
+        let mut o = Obj::new().set_some("x", None::<u8>);
+        o.put_some("x", None::<u8>);
+        assert!(o.is_empty());
+        o = o.set_some("y", Some("z"));
+        assert!(!o.is_empty());
+        assert_eq!(o.clone().build().compact(), r#"{"y":"z"}"#);
+        o.put_some("w", Some(1u8));
+        assert_eq!(o.build().compact(), r#"{"y":"z","w":1}"#);
+    }
+
+    // --- Printing ---
+
+    #[test]
+    fn scalars_print() {
+        // autorewritten
+        for (v, text) in [
+            (Value::Null, "null"),
+            (Value::Bool(true), "true"),
+            (Value::Bool(false), "false"),
+            (Value::Int(-5), "-5"),
+            (Value::UInt(u64::MAX), "18446744073709551615"),
+            (Value::Float(1.5), "1.5"),
+            (Value::Float(2.0), "2.0"),
+            (Value::Float(-0.0), "-0.0"),
+            (Value::Float(f64::NAN), "null"),
+            (Value::Float(f64::INFINITY), "null"),
+        ] {
+            assert_eq!(v.compact(), text, "{v:?}");
+        }
     }
 
     #[test]
     fn strings_escape() {
-        let v = Value::from("a\"b\\c\nd\re\tf\u{8}\u{c}\u{1}\u{7f}é😀");
+        let v = Value::from("a\"b\\c\nd\re\tf\u{8}\u{c}\u{1}\u{1f} \u{7f}é😀");
         assert_eq!(
             v.compact(),
-            "\"a\\\"b\\\\c\\nd\\re\\tf\\b\\f\\u0001\\u007fé😀\""
+            r#""a\"b\\c\nd\re\tf\b\f\u0001\u001f \u007fé😀""#
         );
-        assert_eq!(parse(&v.compact()).unwrap(), v);
+        assert_eq!(read(&v.compact()), v);
     }
 
     #[test]
     fn pretty_layout() {
+        // autorewritten
         let v = Obj::new()
             .set("a", 1u32)
             .set("list", vec!["x", "y"])
@@ -770,160 +925,99 @@ mod tests {
             .set("nested", Obj::new().set("k", Value::Null))
             .set("objs", vec![Obj::new().set("n", 1u8).build()])
             .build();
-        let expected = "{\n  \"a\": 1,\n  \"list\": [\"x\", \"y\"],\n  \"empty\": [],\n  \"eo\": {},\n  \"nested\": {\n    \"k\": null\n  },\n  \"objs\": [\n    {\n      \"n\": 1\n    }\n  ]\n}\n";
+        let expected = r#"{
+  "a": 1,
+  "list": ["x", "y"],
+  "empty": [],
+  "eo": {},
+  "nested": {
+    "k": null
+  },
+  "objs": [
+    {
+      "n": 1
+    }
+  ]
+}
+"#;
         assert_eq!(v.pretty(), expected);
-        assert_eq!(parse(&v.pretty()).unwrap(), v);
+        assert_eq!(read(&v.pretty()), v);
     }
 
     #[test]
     fn long_scalar_arrays_break_lines() {
         let words: Vec<String> = (0..40).map(|i| format!("feature{i}")).collect();
-        let v = Value::from(words.clone());
+        let v = Value::from(words);
         let p = v.pretty();
-        assert!(p.starts_with("[\n  \"feature0\",\n"));
-        assert_eq!(parse(&p).unwrap(), v);
+        assert!(p.starts_with("[\n  \"feature0\",\n"), "{p}");
+        assert_eq!(read(&p), v);
     }
 
     #[test]
-    fn u64_readers() {
-        let v = parse(r#"{"n": 7, "neg": -1, "dec": "2048", "plus": "+5", "hex": "0x1f", "HEX": "0X1f", "bad": "12a", "sp": " 1", "f": 1.5, "b": true, "tneg": "-1", "junk": "12abc", "hplus": "0x+1f", "hneg": "0x-1", "h0": "0x", "e": "", "big": "18446744073709551616"}"#).unwrap();
-        let all = |f: fn(&Value, &str) -> Option<u64>| {
-            [
-                "n", "neg", "dec", "plus", "hex", "HEX", "bad", "sp", "f", "b", "none", "tneg",
-                "junk", "hplus", "hneg", "h0", "e", "big",
-            ]
-            .map(|k| f(&v, k))
-        };
-        let no = [None; 7];
-        assert_eq!(
-            all(Value::get_u64).to_vec(),
-            [
-                [
-                    Some(7),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None
-                ]
-                .as_slice(),
-                &no
-            ]
-            .concat()
-        );
-        assert_eq!(
-            all(Value::get_u64_lenient).to_vec(),
-            [
-                [
-                    Some(7),
-                    None,
-                    Some(2048),
-                    Some(5),
-                    Some(31),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None
-                ]
-                .as_slice(),
-                &no
-            ]
-            .concat()
-        );
+    fn a_line_holds_100_columns_without_the_spaces_after_commas() {
+        // ["x...",1] is WIDTH columns wide when printed compact.
+        let array =
+            |width: usize| Value::from(vec![Value::from("x".repeat(width - 6)), 1u8.into()]);
+        assert_eq!(array(100).compact().len(), 100);
+        assert_eq!(array(100).pretty().lines().count(), 1);
+        assert_eq!(array(101).pretty().lines().count(), 4);
+        // Inside an array the indent of 2 counts.
+        let nested = |width| Value::from(vec![array(width)]).pretty().lines().count();
+        assert_eq!(nested(98), 3);
+        assert_eq!(nested(99), 6);
     }
 
-    #[test]
-    fn mutable_accessors() {
-        let mut v = parse(r#"{"a": {"b": [1, {"c": "x"}]}, "d": 2}"#).unwrap();
-        *v.at_mut(&["a", "b", "1", "c"]).unwrap() = Value::from("y");
-        assert_eq!(
-            v.at(&["a", "b", "1", "c"]).and_then(Value::as_str),
-            Some("y")
-        );
-        assert!(v.at_mut(&["a", "b", "2"]).is_none());
-        assert!(v.at_mut(&["a", "b", "x"]).is_none());
-        assert!(v.at_mut(&["d", "e"]).is_none());
-        assert_eq!(v.at_mut(&[]).map(|x| x.compact()), Some(v.compact()));
-        v.get_mut("a")
-            .and_then(|a| a.get_mut("b"))
-            .and_then(Value::as_array_mut)
-            .unwrap()
-            .push(Value::Null);
-        assert_eq!(v.arr_at(&["a", "b"]).len(), 3);
-        // put replaces in place, else adds at the end; not an object: nothing.
-        v.put("a", 1u64);
-        v.put("e", "z");
-        assert_eq!(v.compact(), r#"{"a":1,"d":2,"e":"z"}"#);
-        let mut n = Value::from(3u64);
-        n.put("a", 1u64);
-        assert_eq!(n, Value::from(3u64));
-        assert!(n.get_mut("a").is_none() && n.as_array_mut().is_none());
-    }
-
-    #[test]
-    fn obj_set_replaces_in_place() {
-        let o = Obj::new().set("a", 1u8).set("b", 2u8).set("a", 3u8);
-        assert_eq!(o.build().compact(), "{\"a\":3,\"b\":2}");
-        let o = Obj::new()
-            .set_some("x", None::<u8>)
-            .set_some("y", Some("z"));
-        assert_eq!(o.build().compact(), "{\"y\":\"z\"}");
-    }
-
-    #[test]
-    fn option_and_vec_into() {
-        assert_eq!(Value::from(None::<u32>), Value::Null);
-        assert_eq!(Value::from(Some(7u32)), Value::UInt(7));
-        assert_eq!(
-            Value::from(vec![1u8, 2]),
-            Value::Arr(vec![Value::UInt(1), Value::UInt(2)])
-        );
-        assert_eq!(Value::from(-3i32), Value::Int(-3));
-    }
+    // --- Parsing ---
 
     #[test]
     fn parse_basics() {
-        let v = parse(r#" { "a" : [1, -2, 3.5, 1e3, true, false, null, "s"], "b": {} } "#).unwrap();
-        assert_eq!(v.at(&["a", "0"]), Some(&Value::UInt(1)));
-        assert_eq!(v.at(&["a", "1"]), Some(&Value::Int(-2)));
-        assert_eq!(v.at(&["a", "2"]), Some(&Value::Float(3.5)));
-        assert_eq!(v.at(&["a", "3"]), Some(&Value::Float(1000.0)));
+        // autorewritten
+        let v = read(r#" { "a" : [1, -2, 3.5, 1e3, true, false, null, "s"], "b": {} } "#);
+        for (index, expected) in [
+            ("0", Some(Value::UInt(1))),
+            ("1", Some(Value::Int(-2))),
+            ("2", Some(Value::Float(3.5))),
+            ("3", Some(Value::Float(1000.0))),
+            ("4", Some(Value::Bool(true))),
+            ("5", Some(Value::Bool(false))),
+            ("6", Some(Value::Null)),
+            ("7", Some(Value::from("s"))),
+            ("99", None),
+            ("x", None),
+        ] {
+            assert_eq!(v.at(&["a", index]), expected.as_ref(), "a[{index}]");
+        }
         assert_eq!(v.at(&["a", "4"]).and_then(Value::as_bool), Some(true));
         assert!(v.at(&["a", "6"]).unwrap().is_null());
         assert_eq!(v.at(&["a", "7"]).and_then(Value::as_str), Some("s"));
         assert_eq!(v.get("b"), Some(&Value::Obj(vec![])));
-        assert_eq!(v.at(&["a", "99"]), None);
-        assert_eq!(v.at(&["a", "x"]), None);
+        assert_eq!(read("\t[\r\n1 ,\t2\n]\r"), read("[1,2]"), "white space");
+        assert_eq!(read("[1E+3,5e-1]"), read("[1000.0,0.5]"), "exponents");
     }
 
     #[test]
     fn parse_big_numbers() {
-        assert_eq!(
-            parse("18446744073709551615").unwrap(),
-            Value::UInt(u64::MAX)
-        );
-        assert_eq!(parse("-9223372036854775808").unwrap(), Value::Int(i64::MIN));
-        assert_eq!(
-            parse("18446744073709551616").unwrap(),
-            Value::Float(18_446_744_073_709_551_616.0)
-        );
+        // autorewritten
+        for (text, expected) in [
+            ("18446744073709551615", Value::UInt(u64::MAX)),
+            ("-9223372036854775808", Value::Int(i64::MIN)),
+            (
+                "18446744073709551616",
+                Value::Float(18_446_744_073_709_551_616.0),
+            ),
+        ] {
+            assert_eq!(read(text), expected, "{text}");
+        }
     }
 
     #[test]
     fn parse_refuses_a_number_past_f64() {
+        // autorewritten
         // OtterGrind2 346ac003824e5f46: these were read as an infinity, which
         // prints as null.  An integer past u64 goes the same way.
         let long = "9".repeat(400);
         for bad in ["2E367", "-2E367", "1e309", "[1, 2e999]", &long] {
-            let e = parse(bad).unwrap_err();
-            assert_eq!(e.message, "number out of range", "{bad}");
+            assert_eq!(refusal(bad).message, "number out of range", "{bad}");
         }
         // The largest there are, and what rounds to zero, still read and
         // print back as they are.
@@ -934,84 +1028,95 @@ mod tests {
             "1e-400",
             "-0.0",
         ] {
-            let v = parse(ok).unwrap();
-            assert_eq!(parse(&v.compact()).unwrap(), v, "{ok}");
-            assert_eq!(parse(&v.pretty()).unwrap(), v, "{ok}");
+            let v = read(ok);
+            assert_eq!(read(&v.compact()), v, "{ok}");
+            assert_eq!(read(&v.pretty()), v, "{ok}");
         }
     }
 
     #[test]
     fn parse_unicode_escapes() {
+        assert_eq!(read(r#""\u00e9\ud83d\ude00\/""#), Value::from("é😀/"));
+        assert_eq!(read(r#""\u012f\u012F""#), Value::from("įį"));
+        // The first and the last pair of surrogates.
         assert_eq!(
-            parse(r#""\u00e9\ud83d\ude00\/""#).unwrap(),
-            Value::from("é😀/")
+            read(r#""\ud800\udc00\udbff\udfff""#),
+            Value::from("\u{10000}\u{10ffff}")
         );
-        assert!(parse(r#""\ud83d""#).is_err());
-        assert!(parse(r#""\ude00""#).is_err());
-        assert!(parse(r#""\ud83d\u0041""#).is_err());
-        assert!(parse(r#""\u12""#).is_err());
-        assert!(parse(r#""\uzzzz""#).is_err());
     }
 
     #[test]
     fn parse_wants_four_hex_digits_after_u() {
+        // autorewritten
         // from_str_radix takes a '+': "\\u+12f" was read as U+012F.
         for bad in [
             r#""\u+12f""#,
             r#""\u-12f""#,
             r#""\u 12f""#,
             r#""\u12g0""#,
+            r#""\uzzzz""#,
             r#""\ud83d\u+c00""#,
-            "\"\\u12é\"",
+            r#""\u12é""#,
         ] {
-            assert_eq!(parse(bad).unwrap_err().message, "bad \\u escape", "{bad}");
+            assert_eq!(refusal(bad).message, "bad \\u escape", "{bad}");
         }
-        assert_eq!(parse(r#""\u012f\u012F""#).unwrap(), Value::from("įį"));
     }
 
     #[test]
-    fn parse_rejects_bad_input() {
-        for bad in [
-            "",
-            "{",
-            "[1,]",
-            "{\"a\" 1}",
-            "{\"a\":1,}",
-            "01",
-            "1.",
-            "1e",
-            "-",
-            "tru",
-            "\"abc",
-            "\"a\u{1}\"",
-            "[1 2]",
-            "{1:2}",
-            "\"\\x\"",
-            "1 2",
-            "nul",
-            ".5",
+    fn parse_errors_say_what_and_where() {
+        // autorewritten
+        for (bad, error) in [
+            ("", "unexpected end at byte 0"),
+            ("[1,", "unexpected end at byte 3"),
+            ("[1,]", "unexpected character at byte 3"),
+            ("tru", "unexpected character at byte 0"),
+            ("nul", "unexpected character at byte 0"),
+            (".5", "unexpected character at byte 0"),
+            ("1 2", "trailing characters at byte 2"),
+            ("[1 2]", "expected ',' or ']' at byte 3"),
+            // Objects
+            ("{", "expected a key at byte 1"),
+            ("{1:2}", "expected a key at byte 1"),
+            (r#"{"a":1,}"#, "expected a key at byte 7"),
+            (r#"{"a" 1}"#, "expected ':' at byte 5"),
+            (r#"{"a":1 2}"#, "expected ',' or '}' at byte 7"),
+            // Numbers
+            ("-", "expected digits at byte 1"),
+            ("01", "leading zero at byte 2"),
+            ("1.", "expected fraction digits at byte 2"),
+            ("1e", "expected exponent digits at byte 2"),
+            ("1e309", "number out of range at byte 5"),
+            // Strings
+            ("\"abc", "unterminated string at byte 4"),
+            ("\"\\", "unterminated escape at byte 2"),
+            ("\"a\u{1}\"", "control character in string at byte 3"),
+            ("\"\u{1f}\"", "control character in string at byte 2"),
+            (r#""\x""#, "bad escape at byte 3"),
+            (r#""\uzzzz""#, "bad \\u escape at byte 3"),
+            (r#""\u12""#, "short \\u escape at byte 3"),
+            (r#""\ud83d""#, "lone surrogate at byte 7"),
+            (r#""\ude00""#, "lone surrogate at byte 7"),
+            (r#""\ud83d\u0041""#, "bad surrogate pair at byte 13"),
         ] {
-            assert!(parse(bad).is_err(), "accepted {bad:?}");
+            assert_eq!(refusal(bad).to_string(), error, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn parse_error_display() {
+        let e = refusal("[1,");
+        assert_eq!(e.to_string(), format!("{} at byte 3", e.message));
+        let d: &dyn std::error::Error = &e;
+        assert_eq!(d.to_string(), e.to_string());
     }
 
     #[test]
     fn parse_depth_limit() {
-        let deep = "[".repeat(MAX_DEPTH + 1) + &"]".repeat(MAX_DEPTH + 1);
-        assert_eq!(parse(&deep).unwrap_err().message, "nested too deeply");
-        let ok = "[".repeat(MAX_DEPTH) + &"]".repeat(MAX_DEPTH);
-        assert!(parse(&ok).is_ok());
-    }
-
-    #[test]
-    fn accessors() {
-        assert_eq!(Value::Int(4).as_u64(), Some(4));
-        assert_eq!(Value::Int(-4).as_u64(), None);
-        assert_eq!(Value::UInt(4).as_i64(), Some(4));
-        assert_eq!(Value::UInt(u64::MAX).as_i64(), None);
-        assert_eq!(Value::Null.as_str(), None);
-        assert_eq!(Value::Null.as_array(), None);
-        assert_eq!(Value::Null.as_object(), None);
-        assert_eq!(Value::Null.get("x"), None);
+        let nested = |depth| "[".repeat(depth) + &"]".repeat(depth);
+        assert_eq!(refusal(&nested(MAX_DEPTH + 1)).message, "nested too deeply");
+        read(&nested(MAX_DEPTH));
+        // Only what is open counts, not what was closed before it.
+        let closed = r#"[[],{},{"a":[1]}]"#;
+        read(&format!("[{}]", vec![closed; MAX_DEPTH].join(",")));
     }
 }

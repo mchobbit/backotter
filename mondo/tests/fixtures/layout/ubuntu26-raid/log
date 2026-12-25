@@ -1,0 +1,358 @@
+DBG1: [Main] libmondo-devices.c->mr_make_devlist_from_pathlist#2114: exclude_paths is now '|/mnt/work'
+DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1549: include_paths = '/'
+DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1570: Excluding paths = '/var/cache/mondo||/mnt/work/tmp/mondo.tmp.M4VsgH|/mnt/work/scratch/mondo.scratch.mf2gID|.|..|/mnt/cdrom|/mnt/floppy|/media|/tmp|/selinux|/proc|/sys|/run|/dev/shm|/var/cache/mindi||/mnt/work|'
+INFO: Found isolinux.bin at /usr/share/syslinux/isolinux.bin
+INFO: LVM set to v2
+----------
+mount result:
+-------------
+tmpfs on /run type tmpfs (rw,nosuid,nodev,size=678340k,nr_inodes=819200,mode=755,inode64)
+/dev/mapper/ubuntu--vg-ubuntu--lv on / type ext4 (rw,relatime,stripe=256)
+devtmpfs on /dev type devtmpfs (rw,nosuid,size=1635624k,nr_inodes=408906,mode=755,inode64)
+tmpfs on /dev/shm type tmpfs (rw,nosuid,nodev,inode64,usrquota)
+devpts on /dev/pts type devpts (rw,nosuid,noexec,relatime,gid=5,mode=600,ptmxmode=000)
+sysfs on /sys type sysfs (rw,nosuid,nodev,noexec,relatime)
+securityfs on /sys/kernel/security type securityfs (rw,nosuid,nodev,noexec,relatime)
+cgroup2 on /sys/fs/cgroup type cgroup2 (rw,nosuid,nodev,noexec,relatime,nsdelegate,memory_recursiveprot,memory_hugetlb_accounting)
+none on /sys/fs/pstore type pstore (rw,nosuid,nodev,noexec,relatime)
+efivarfs on /sys/firmware/efi/efivars type efivarfs (rw,nosuid,nodev,noexec,relatime)
+bpf on /sys/fs/bpf type bpf (rw,nosuid,nodev,noexec,relatime,mode=700)
+configfs on /sys/kernel/config type configfs (rw,nosuid,nodev,noexec,relatime)
+proc on /proc type proc (rw,nosuid,nodev,noexec,relatime)
+systemd-1 on /proc/sys/fs/binfmt_misc type autofs (rw,relatime,fd=35,pgrp=1,timeout=0,minproto=5,maxproto=5,direct,pipe_ino=7129)
+mqueue on /dev/mqueue type mqueue (rw,nosuid,nodev,noexec,relatime)
+hugetlbfs on /dev/hugepages type hugetlbfs (rw,nosuid,nodev,relatime,pagesize=2M)
+debugfs on /sys/kernel/debug type debugfs (rw,nosuid,nodev,noexec,relatime)
+tracefs on /sys/kernel/tracing type tracefs (rw,nosuid,nodev,noexec,relatime)
+none on /run/credentials/systemd-journald.service type tmpfs (ro,nosuid,nodev,noexec,relatime,nosymfollow,size=1024k,nr_inodes=1024,mode=700,inode64,noswap)
+fusectl on /sys/fs/fuse/connections type fusectl (rw,nosuid,nodev,noexec,relatime)
+none on /run/credentials/systemd-resolved.service type tmpfs (ro,nosuid,nodev,noexec,relatime,nosymfollow,size=1024k,nr_inodes=1024,mode=700,inode64,noswap)
+/dev/vda1 on /boot/efi type vfat (rw,relatime,fmask=0022,dmask=0022,codepage=437,iocharset=iso8859-1,shortname=mixed,errors=remount-ro)
+/var/lib/snapd/snaps/core24_1643.snap on /snap/core24/1643 type squashfs (ro,nodev,relatime,errors=continue,threads=single,x-gdu.hide,x-gvfs-hide)
+/var/lib/snapd/snaps/hwctl_123.snap on /snap/hwctl/123 type squashfs (ro,nodev,relatime,errors=continue,threads=single,x-gdu.hide,x-gvfs-hide)
+/var/lib/snapd/snaps/snapd_27710.snap on /snap/snapd/27710 type squashfs (ro,nodev,relatime,errors=continue,threads=single,x-gdu.hide,x-gvfs-hide)
+tmpfs on /tmp type tmpfs (rw,nosuid,nodev,size=1695844k,nr_inodes=1048576,inode64,usrquota)
+binfmt_misc on /proc/sys/fs/binfmt_misc type binfmt_misc (rw,nosuid,nodev,noexec,relatime)
+none on /run/credentials/systemd-networkd.service type tmpfs (ro,nosuid,nodev,noexec,relatime,nosymfollow,size=1024k,nr_inodes=1024,mode=700,inode64,noswap)
+tmpfs on /run/user/0 type tmpfs (rw,nosuid,nodev,relatime,size=339168k,nr_inodes=84792,mode=700,inode64)
+tmpfs on /run/snapd/ns type tmpfs (rw,nosuid,nodev,size=678340k,nr_inodes=819200,mode=755,inode64)
+nsfs on /run/snapd/ns/hwctl.mnt type nsfs (rw)
+/dev/vde on /mnt/work type ext4 (rw,relatime)
+none on /run/credentials/getty@tty1.service type tmpfs (ro,nosuid,nodev,noexec,relatime,nosymfollow,size=1024k,nr_inodes=1024,mode=700,inode64,noswap)
+none on /run/credentials/serial-getty@ttyS0.service type tmpfs (ro,nosuid,nodev,noexec,relatime,nosymfollow,size=1024k,nr_inodes=1024,mode=700,inode64,noswap)
+No file /etc/raidtab
+-------------
+No file /etc/mdadm.conf
+-------------
+cat /proc/cmdline
+-------------
+BOOT_IMAGE=/boot/vmlinuz-7.0.0-30-generic root=/dev/mapper/ubuntu--vg-ubuntu--lv ro console=tty0 console=ttyS0,115200n8 crashkernel=2G-4G:320M,4G-32G:512M,32G-64G:1024M,64G-128G:2048M,128G-:4096M
+-------------
+cat /proc/swaps:
+-------------
+Filename				Type		Size		Used		Priority
+/dev/dm-1                               partition	2097148		0		-1
+-------------
+cat /proc/mdstat:
+-------------
+Personalities : [raid10] 
+md0 : active raid10 vda2[0] vdb2[1] vdd2[3] vdc2[2]
+      31434752 blocks super 1.2 512K chunks 2 near-copies [4/4] [UUUU]
+      
+unused devices: <none>
+-------------
+cat /proc/partitions:
+-------------
+major minor  #blocks  name
+
+   7        0      68408 loop0
+   7        1       1544 loop1
+   7        2      51304 loop2
+ 253        0   16777216 vda
+ 253        1    1048576 vda1
+ 253        2   15726592 vda2
+ 253       16   16777216 vdb
+ 253       17    1048576 vdb1
+ 253       18   15726592 vdb2
+ 253       32   16777216 vdc
+ 253       33    1048576 vdc1
+ 253       34   15726592 vdc2
+ 253       48   16777216 vdd
+ 253       49    1048576 vdd1
+ 253       50   15726592 vdd2
+ 253       64   24117248 vde
+   9        0   31434752 md0
+  11        0    1048575 sr0
+ 252        0   29335552 dm-0
+ 252        1    2097152 dm-1
+   1        0      65536 ram0
+   1        1      65536 ram1
+   1        2      65536 ram2
+   1        3      65536 ram3
+   1        4      65536 ram4
+   1        5      65536 ram5
+   1        6      65536 ram6
+   1        7      65536 ram7
+   1        8      65536 ram8
+   1        9      65536 ram9
+   1       10      65536 ram10
+   1       11      65536 ram11
+   1       12      65536 ram12
+   1       13      65536 ram13
+   1       14      65536 ram14
+   1       15      65536 ram15
+-------------
+cat /proc/filesystems:
+-------------
+-------------
+kqemu vxfen
+-------------
+df result:
+----------
+Filesystem                        Type        1K-blocks    Used Available Use% Mounted on
+tmpfs                             tmpfs          678340    1200    677140   1% /run
+/dev/mapper/ubuntu--vg-ubuntu--lv ext4         28698660 3452600  23762900  13% /
+devtmpfs                          devtmpfs      1635624       0   1635624   0% /dev
+tmpfs                             tmpfs         1695840       0   1695840   0% /dev/shm
+devpts                            devpts              0       0         0    - /dev/pts
+sysfs                             sysfs               0       0         0    - /sys
+securityfs                        securityfs          0       0         0    - /sys/kernel/security
+cgroup2                           cgroup2             0       0         0    - /sys/fs/cgroup
+none                              pstore              0       0         0    - /sys/fs/pstore
+efivarfs                          efivarfs          256      37       215  15% /sys/firmware/efi/efivars
+bpf                               bpf                 0       0         0    - /sys/fs/bpf
+configfs                          configfs            0       0         0    - /sys/kernel/config
+proc                              proc                0       0         0    - /proc
+systemd-1                         -                   -       -         -    - /proc/sys/fs/binfmt_misc
+mqueue                            mqueue              0       0         0    - /dev/mqueue
+hugetlbfs                         hugetlbfs           0       0         0    - /dev/hugepages
+debugfs                           debugfs             0       0         0    - /sys/kernel/debug
+tracefs                           tracefs             0       0         0    - /sys/kernel/tracing
+none                              tmpfs            1024       0      1024   0% /run/credentials/systemd-journald.service
+fusectl                           fusectl             0       0         0    - /sys/fs/fuse/connections
+none                              tmpfs            1024       0      1024   0% /run/credentials/systemd-resolved.service
+/dev/vda1                         vfat          1046508    6452   1040056   1% /boot/efi
+/dev/loop0                        squashfs        68480   68480         0 100% /snap/core24/1643
+/dev/loop1                        squashfs         1664    1664         0 100% /snap/hwctl/123
+/dev/loop2                        squashfs        51328   51328         0 100% /snap/snapd/27710
+tmpfs                             tmpfs         1695844       0   1695844   0% /tmp
+binfmt_misc                       binfmt_misc         0       0         0    - /proc/sys/fs/binfmt_misc
+none                              tmpfs            1024       0      1024   0% /run/credentials/systemd-networkd.service
+tmpfs                             tmpfs          339168       8    339160   1% /run/user/0
+tmpfs                             tmpfs          678340    1200    677140   1% /run/snapd/ns
+nsfs                              nsfs                0       0         0    - /run/snapd/ns/hwctl.mnt
+/dev/vde                          ext4         23562640   38028  22302368   1% /mnt/work
+none                              tmpfs            1024       0      1024   0% /run/credentials/getty@tty1.service
+none                              tmpfs            1024       0      1024   0% /run/credentials/serial-getty@ttyS0.service
+-------------
+df -i result:
+----------
+Filesystem                         Inodes  IUsed   IFree IUse% Mounted on
+tmpfs                              819200   1017  818183    1% /run
+/dev/mapper/ubuntu--vg-ubuntu--lv 1835008 111758 1723250    7% /
+tmpfs                              423960      1  423959    1% /dev/shm
+efivarfs                                0      0       0     - /sys/firmware/efi/efivars
+none                                 1024      1    1023    1% /run/credentials/systemd-journald.service
+none                                 1024      1    1023    1% /run/credentials/systemd-resolved.service
+/dev/vda1                               0      0       0     - /boot/efi
+tmpfs                             1048576     19 1048557    1% /tmp
+none                                 1024      1    1023    1% /run/credentials/systemd-networkd.service
+tmpfs                               84792     37   84755    1% /run/user/0
+/dev/vde                          1507328    597 1506731    1% /mnt/work
+none                                 1024      1    1023    1% /run/credentials/getty@tty1.service
+none                                 1024      1    1023    1% /run/credentials/serial-getty@ttyS0.service
+-------------
+-------------
+INFO: /boot/grub/grub.cfg content
+set prefix=($root)'/boot/grub'
+configfile $prefix/grub.cfg
+-------------
+Full fdisk info
+---------------
+Disk /dev/loop0: 66.8 MiB, 70049792 bytes, 136816 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 512 bytes
+I/O size (minimum/optimal): 512 bytes / 512 bytes
+
+
+Disk /dev/loop1: 1.51 MiB, 1581056 bytes, 3088 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 512 bytes
+I/O size (minimum/optimal): 512 bytes / 512 bytes
+
+
+Disk /dev/loop2: 50.1 MiB, 52535296 bytes, 102608 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 512 bytes
+I/O size (minimum/optimal): 512 bytes / 512 bytes
+
+
+Disk /dev/vda: 16 GiB, 17179869184 bytes, 33554432 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 512 bytes
+I/O size (minimum/optimal): 512 bytes / 512 bytes
+Disklabel type: gpt
+Disk identifier: 4363D3D5-DA78-474B-9036-898BF285DB32
+
+Device       Start      End  Sectors Size Type
+/dev/vda1     2048  2099199  2097152   1G EFI System
+/dev/vda2  2099200 33552383 31453184  15G Linux filesystem
+
+
+Disk /dev/vdb: 16 GiB, 17179869184 bytes, 33554432 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 512 bytes
+I/O size (minimum/optimal): 512 bytes / 512 bytes
+Disklabel type: gpt
+Disk identifier: 721E53B8-655B-408F-B40C-E0CD34F03E9C
+
+Device       Start      End  Sectors Size Type
+/dev/vdb1     2048  2099199  2097152   1G EFI System
+/dev/vdb2  2099200 33552383 31453184  15G Linux filesystem
+
+
+Disk /dev/vdc: 16 GiB, 17179869184 bytes, 33554432 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 512 bytes
+I/O size (minimum/optimal): 512 bytes / 512 bytes
+Disklabel type: gpt
+Disk identifier: 712B3BEF-DCFB-4FAB-BD04-466E316D58BF
+
+Device       Start      End  Sectors Size Type
+/dev/vdc1     2048  2099199  2097152   1G EFI System
+/dev/vdc2  2099200 33552383 31453184  15G Linux filesystem
+
+
+Disk /dev/vdd: 16 GiB, 17179869184 bytes, 33554432 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 512 bytes
+I/O size (minimum/optimal): 512 bytes / 512 bytes
+Disklabel type: gpt
+Disk identifier: 204DB10F-575A-499A-AD94-A3BF8A44D2BA
+
+Device       Start      End  Sectors Size Type
+/dev/vdd1     2048  2099199  2097152   1G EFI System
+/dev/vdd2  2099200 33552383 31453184  15G Linux filesystem
+
+
+Disk /dev/vde: 23 GiB, 24696061952 bytes, 48234496 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 512 bytes
+I/O size (minimum/optimal): 512 bytes / 512 bytes
+
+
+Disk /dev/md0: 29.98 GiB, 32189186048 bytes, 62869504 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 512 bytes
+I/O size (minimum/optimal): 524288 bytes / 1048576 bytes
+
+
+Disk /dev/mapper/ubuntu--vg-ubuntu--lv: 27.98 GiB, 30039605248 bytes, 58671104 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 512 bytes
+I/O size (minimum/optimal): 524288 bytes / 1048576 bytes
+
+
+Disk /dev/mapper/ubuntu--vg-swap: 2 GiB, 2147483648 bytes, 4194304 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 512 bytes
+I/O size (minimum/optimal): 524288 bytes / 1048576 bytes
+
+
+Disk /dev/ram0: 64 MiB, 67108864 bytes, 131072 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 4096 bytes
+I/O size (minimum/optimal): 4096 bytes / 4096 bytes
+
+
+Disk /dev/ram1: 64 MiB, 67108864 bytes, 131072 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 4096 bytes
+I/O size (minimum/optimal): 4096 bytes / 4096 bytes
+
+
+Disk /dev/ram2: 64 MiB, 67108864 bytes, 131072 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 4096 bytes
+I/O size (minimum/optimal): 4096 bytes / 4096 bytes
+
+
+Disk /dev/ram3: 64 MiB, 67108864 bytes, 131072 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 4096 bytes
+I/O size (minimum/optimal): 4096 bytes / 4096 bytes
+
+
+Disk /dev/ram4: 64 MiB, 67108864 bytes, 131072 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 4096 bytes
+I/O size (minimum/optimal): 4096 bytes / 4096 bytes
+
+
+Disk /dev/ram5: 64 MiB, 67108864 bytes, 131072 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 4096 bytes
+I/O size (minimum/optimal): 4096 bytes / 4096 bytes
+
+
+Disk /dev/ram6: 64 MiB, 67108864 bytes, 131072 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 4096 bytes
+I/O size (minimum/optimal): 4096 bytes / 4096 bytes
+
+
+Disk /dev/ram7: 64 MiB, 67108864 bytes, 131072 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 4096 bytes
+I/O size (minimum/optimal): 4096 bytes / 4096 bytes
+
+
+Disk /dev/ram8: 64 MiB, 67108864 bytes, 131072 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 4096 bytes
+I/O size (minimum/optimal): 4096 bytes / 4096 bytes
+
+
+Disk /dev/ram9: 64 MiB, 67108864 bytes, 131072 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 4096 bytes
+I/O size (minimum/optimal): 4096 bytes / 4096 bytes
+
+
+Disk /dev/ram10: 64 MiB, 67108864 bytes, 131072 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 4096 bytes
+I/O size (minimum/optimal): 4096 bytes / 4096 bytes
+
+
+Disk /dev/ram11: 64 MiB, 67108864 bytes, 131072 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 4096 bytes
+I/O size (minimum/optimal): 4096 bytes / 4096 bytes
+
+
+Disk /dev/ram12: 64 MiB, 67108864 bytes, 131072 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 4096 bytes
+I/O size (minimum/optimal): 4096 bytes / 4096 bytes
+
+
+Disk /dev/ram13: 64 MiB, 67108864 bytes, 131072 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 4096 bytes
+I/O size (minimum/optimal): 4096 bytes / 4096 bytes
+
+
+Disk /dev/ram14: 64 MiB, 67108864 bytes, 131072 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 4096 bytes
+I/O size (minimum/optimal): 4096 bytes / 4096 bytes
+
+
+Disk /dev/ram15: 64 MiB, 67108864 bytes, 131072 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 4096 bytes
+I/O size (minimum/optimal): 4096 bytes / 4096 bytes
+----------------
+mv: cannot stat '/tmp/mindi.U4JzWaxkgE/*': No such file or directory
+mv: cannot stat '/tmp/mindi.U4JzWaxkgE/.??*': No such file or directory

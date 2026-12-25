@@ -27,6 +27,7 @@ pub mod disksel;
 pub mod easyos;
 pub(crate) mod efi;
 pub mod fatfs;
+pub mod fsprofiles;
 pub mod json;
 pub(crate) mod keyboard;
 pub mod keylink;
@@ -35,6 +36,15 @@ pub(crate) mod lukscopy;
 pub mod luksfetch;
 pub mod luksheader;
 pub(crate) mod lukskeys;
+// A parser of on-disk bytes: here a panic is a damaged disk crashing a restore
+// (RA3).  Said here, for mondo/ compiles the file too, with its own lints.
+#[warn(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation,
+    clippy::unwrap_used
+)]
+pub(crate) mod lvmtext;
 pub mod lzma;
 pub mod mdsb;
 pub mod mounts;

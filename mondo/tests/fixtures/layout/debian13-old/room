@@ -1,0 +1,8 @@
+sets 1 /	/boot	/etc	/home
+sets 1 /	/etc	/var
+sets 1 /	/usr
+sets 1 /	/usr	/var
+sets 2 /boot
+sets 51 /usr
+sets 9 /var
+big 314572800 /

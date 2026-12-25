@@ -1,0 +1,14 @@
+Samples from Mondo Rescue's own tests (mondo/test in its source), unchanged:
+
+  mountlist-md.txt, mountlist-mpath.txt, mountlist-simple.txt, raidtab-md.txt
+                  as in Mondo 3.2.2
+  mdstat.txt      as in the later development source (3.3): a terminal's text,
+                  with the output of `cat /proc/mdstat` and of
+                  `mdadm --detail /dev/md0`
+
+mondo/src/layout reads them as real machines' records: they show rows that none
+of our own fixtures has.
+
+Mondo Rescue is free software, copyright its authors, under the GNU General
+Public License, version 2 or (at your option) any later version.  BackOtter
+takes it under version 3 or later, its own (LICENSE).

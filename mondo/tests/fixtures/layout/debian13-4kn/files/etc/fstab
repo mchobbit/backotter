@@ -1,0 +1,4 @@
+# Written by BackOtter's make-debian-hostile.sh --4kn.
+UUID=cdb2c337-d98b-4f83-bf50-ec8897da2634 / ext4 errors=remount-ro 0 1
+UUID=678B-A85C /boot/efi vfat umask=0077 0 1
+UUID=14ba1628-70da-428f-b6bd-8edfdaff7c46 none swap sw 0 0

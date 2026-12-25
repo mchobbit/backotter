@@ -1,0 +1,862 @@
+//! Disks, tables and partitions without a log: from the mountlist alone.
+//! What the log still has of `/proc/partitions`, or in a form of fdisk that
+//! rounds, is used too.
+
+use super::disks::{self, BIOS_BOOT, Disk, ESP, LINUX, LVM, Part, SWAP, Starts};
+use super::facts::Facts;
+use super::fdisk::{self, TableKind};
+use super::make::{Words, Work, guid, made_guid, made_hex, signature};
+use super::mountlist::{MountRow, RowSize};
+use super::{Level, Whence, refs, refuse, show};
+use crate::report::Refusal;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+const MIB: u64 = 1 << 20;
+const MOUNTLIST: &str = "mountlist.txt";
+const PROC: &str = "/proc/partitions in Mondo's log";
+const FDISK: &str = "fdisk in Mondo's log";
+
+/// The guesses about all the disks, by their code: one of each is enough to
+/// read.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Guessed {
+    paths: BTreeMap<&'static str, Vec<String>>,
+    /// What the text names, by code.
+    said: BTreeMap<&'static str, Vec<String>>,
+}
+
+impl Guessed {
+    fn add(&mut self, code: &'static str, path: String, said: String) {
+        self.paths.entry(code).or_default().push(path);
+        let all = self.said.entry(code).or_default();
+        if !all.contains(&said) {
+            all.push(said);
+        }
+    }
+}
+
+/// A partition before it has a place.
+struct Wanted {
+    number: u32,
+    bytes: u64,
+    kind: Option<&'static str>,
+    /// Where its size is from; `None` for one that is made up.
+    from: Option<(Whence, &'static str)>,
+}
+
+/// The disk NAME, of which fdisk's block D has no table that can be used.
+///
+/// # Errors
+///
+/// `needs_log` where nothing can be worked out, or an answer that can't be.
+pub(super) fn disk(
+    work: &mut Work<'_>,
+    d: Option<&fdisk::Disk>,
+    name: &str,
+    at: usize,
+    boot: &Starts,
+) -> Result<Disk, Refusal> {
+    let facts = work.facts;
+    let path = format!("/storage/disks/{at}");
+    let known = d
+        .and_then(|d| d.sector_size)
+        .filter(|s| matches!(s, 512 | 4096));
+    let backup = known.map(|s| (u64::from(s), FDISK));
+    let sector = disks::answer_sector(work, name, &path, backup).or(known.map(Into::into));
+    let sector = sector.unwrap_or_else(|| {
+        let path = format!("{path}/logical_sector_size");
+        work.nolog.add("sector_size", path, name.into());
+        512
+    });
+    let starts_here = disks::boot_name(facts).as_deref() == Some(name);
+    let is_boot = !work.uefi && boot.name.as_ref().map_or(starts_here, |b| b == name);
+    let gpt = table(work, d, name, &path, boot.recorded.as_deref() == Some(name))?;
+    let mut wanted = wanted(facts, name, work.uefi, gpt, is_boot);
+    if !gpt {
+        // Where a logical one lies can't be told from anything.
+        let extended = |w: &Wanted| w.number > 4 || w.bytes == 1024;
+        if wanted.iter().any(extended) {
+            return Err(needs_log(&format!(
+                "the disk {name} has logical partitions"
+            )));
+        }
+    }
+    if is_boot && gpt && !wanted.iter().any(|w| w.kind == Some(BIOS_BOOT)) {
+        let have: BTreeSet<u32> = wanted.iter().map(|w| w.number).collect();
+        let number = (1..=u32::MAX).find(|n| !have.contains(n)).unwrap_or(1);
+        wanted.push(Wanted {
+            number,
+            bytes: MIB,
+            kind: Some(BIOS_BOOT),
+            from: None,
+        });
+        wanted.sort_by_key(|w| w.number);
+    }
+    let parts = place(work, &wanted, name, &path, (gpt, sector))?;
+    let bytes = size(work, d, name, &path, (sector, gpt, &parts))?;
+    if !gpt && bytes / sector > u64::from(u32::MAX) {
+        return Err(needs_log(&format!("the disk {name} is too big for an MBR")));
+    }
+    let id = id(work, d, name, &path, gpt)?;
+    let mut disk = Disk {
+        name: name.into(),
+        bytes,
+        sector,
+        gpt,
+        id,
+        model: d.and_then(|d| d.model.clone()),
+        parts,
+        grub: false,
+    };
+    if !gpt && !work.uefi {
+        let row = |m: &str| rows(facts, name).find(|(_, r)| r.mount == m);
+        let number = row("/boot").or_else(|| row("/")).map(|(n, _)| n);
+        for (j, p) in disk.parts.iter_mut().enumerate() {
+            if Some(p.number) == number {
+                p.active = true;
+                let path = format!("{path}/partitions/{j}/bootable");
+                work.nolog.add("bootable", path, p.name.clone());
+            }
+        }
+    }
+    Ok(disk)
+}
+
+fn needs_log(why: &str) -> Refusal {
+    Refusal::new(
+        "needs_log",
+        format!(
+            "the partition table can't be worked out without the list of partition tables in \
+             Mondo's log: {why}"
+        ),
+    )
+}
+
+/// The rows of the mountlist on the disk NAME, by their partition's number.
+fn rows<'a>(facts: &'a Facts, name: &'a str) -> impl Iterator<Item = (u32, &'a MountRow)> {
+    facts
+        .mountlist
+        .here()
+        .into_iter()
+        .flatten()
+        .filter_map(move |r| {
+            let (disk, n) = disks::split(r.device.strip_prefix("/dev/")?)?;
+            (disk == name).then_some((n, r))
+        })
+}
+
+/// Whether the table is GPT.
+fn table(
+    work: &mut Work<'_>,
+    d: Option<&fdisk::Disk>,
+    name: &str,
+    path: &str,
+    loader: bool,
+) -> Result<bool, Refusal> {
+    let facts = work.facts;
+    let path = format!("{path}/partition_table/type");
+    let log = match d.and_then(|d| d.table.as_ref()) {
+        Some(TableKind::Gpt) => Some("gpt"),
+        Some(TableKind::Dos) => Some("dos"),
+        _ => None,
+    };
+    let set = format!("{name}.table");
+    if let Some(given) = work.asked.get(&set) {
+        work.marks
+            .answered(&set, path, given, log.map(|l| (l, FDISK)));
+        return Ok(given == "gpt");
+    }
+    if let Some(t) = log {
+        work.marks.value(path, Whence::Log, FDISK);
+        return Ok(t == "gpt");
+    }
+    // GRUB's core is right behind an MBR, and in a partition on GPT.
+    let core = facts.mbr.here().filter(|m| loader && m.grub);
+    let by_core = core.map(|m| m.core_sector != 1);
+    let by_grub = disks::grub_says(facts).map(|t| t == "gpt");
+    let gpt = if work.uefi {
+        Some(true)
+    } else {
+        by_core.or(by_grub).or(work.disks.first().map(|d| d.gpt))
+    };
+    let both = by_core.zip(by_grub).filter(|(a, b)| !work.uefi && a != b);
+    let on_this = disks::boot_name(facts).as_deref() == Some(name);
+    if let Some((a, b)) = both.filter(|_| on_this) {
+        let kind = |gpt| if gpt { "gpt" } else { "dos" };
+        return Err(Refusal::new(
+            "records_disagree",
+            format!(
+                "the partition table of {name} is {} by BOOTLOADER.MBR, but {} by grub.cfg.  If \
+                 one is right, give `--set {set}=...`",
+                kind(a),
+                kind(b)
+            ),
+        ));
+    }
+    if gpt.is_some() {
+        work.nolog.add("table", path, name.into());
+    } else {
+        let why = format!("whether the partition table of {name} is GPT or an MBR");
+        work.marks.need(set, why, None);
+    }
+    // While the answer is missing, the one with fewer limits.
+    Ok(gpt.unwrap_or(true))
+}
+
+/// The partitions some record names, by their numbers.
+fn wanted(facts: &Facts, name: &str, uefi: bool, gpt: bool, boot: bool) -> Vec<Wanted> {
+    let mut all: BTreeMap<u32, Wanted> = BTreeMap::new();
+    for (number, r) in rows(facts, name) {
+        let esp = facts.esps.iter().any(|e| e.mount == r.mount) && r.format == "vfat";
+        let kind = match r.format.as_str() {
+            _ if esp && uefi => ESP,
+            "swap" => SWAP,
+            "lvm" => LVM,
+            _ => LINUX,
+        };
+        let device = &r.device;
+        let mut swaps = facts.swaps.here().into_iter().flatten();
+        let used = !r.swap_size() || swaps.any(|s| s.path == *device);
+        let kib = match r.size {
+            // The page with the header isn't in /proc/swaps' size.
+            RowSize::Kib(k) if r.swap_size() => k.saturating_add(4),
+            RowSize::Kib(k) => k,
+            RowSize::Lvm | RowSize::Raid | RowSize::Unknown => 0,
+        };
+        let from = (used && kib > 0).then_some((Whence::Record, MOUNTLIST));
+        all.entry(number).or_insert(Wanted {
+            number,
+            bytes: kib.saturating_mul(1024),
+            kind: Some(kind),
+            from,
+        });
+    }
+    for (n, kib) in facts.partitions.here().into_iter().flatten() {
+        let Some((_, number)) = disks::split(n).filter(|(d, _)| *d == name) else {
+            continue;
+        };
+        let bytes = kib.saturating_mul(1024);
+        let w = all.entry(number).or_insert(Wanted {
+            number,
+            bytes,
+            kind: None,
+            from: None,
+        });
+        (w.bytes, w.from) = (bytes, Some((Whence::Log, PROC)));
+    }
+    let mut all: Vec<Wanted> = all.into_values().collect();
+    // One that small has no other use.
+    let small = |w: &&mut Wanted| w.kind.is_none() && w.bytes <= 2 * MIB;
+    if let Some(w) = all.iter_mut().find(|w| gpt && boot && small(w)) {
+        w.kind = Some(BIOS_BOOT);
+    }
+    all
+}
+
+/// The partitions one after the other, in the order of their numbers.
+fn place(
+    work: &mut Work<'_>,
+    wanted: &[Wanted],
+    disk: &str,
+    path: &str,
+    (gpt, sector): (bool, u64),
+) -> Result<Vec<Part>, Refusal> {
+    let big = || needs_log(&format!("the sizes on {disk} are too big for any disk"));
+    let step = MIB / sector;
+    let (mut parts, mut next): (Vec<Part>, u64) = (Vec::new(), step);
+    for w in wanted {
+        let name = disks::part_name(disk, w.number);
+        let path = format!("{path}/partitions/{}", parts.len());
+        let before = parts.last().map_or(0, |p| p.number);
+        if w.number > before + 1 {
+            let gap = disks::part_name(disk, before + 1);
+            work.nolog.said.entry("gaps").or_default().push(gap);
+        }
+
+        let set = format!("{name}.start");
+        let start = if let Some(n) = work.asked.number(&set) {
+            let at = format!("{path}/start_lba");
+            work.marks.answered(&set, at, &n.to_string(), None);
+            n
+        } else {
+            work.nolog
+                .add("starts", format!("{path}/start_lba"), disk.into());
+            next
+        };
+
+        let set = format!("{name}.sectors");
+        let recorded = w.bytes.div_ceil(sector);
+        let sectors = if let Some(n) = work.asked.number(&set) {
+            let backup = (recorded.to_string(), w.from.map_or("", |f| f.1));
+            let backup = w.from.map(|_| (backup.0.as_str(), backup.1));
+            let at = format!("{path}/sectors");
+            work.marks.answered(&set, at, &n.to_string(), backup);
+            n
+        } else if let Some((from, source)) = w.from {
+            work.marks.value(format!("{path}/sectors"), from, source);
+            recorded
+        } else if w.bytes == 0 {
+            let why = format!("how many sectors {name} had");
+            work.marks.need(set, why, None);
+            step
+        } else {
+            work.nolog
+                .add("starts", format!("{path}/sectors"), disk.into());
+            if w.kind == Some(SWAP) {
+                work.nolog
+                    .said
+                    .entry("idle")
+                    .or_default()
+                    .push(name.clone());
+            }
+            recorded
+        };
+        let end = start.checked_add(sectors).ok_or_else(big)?;
+        next = end.checked_next_multiple_of(step).ok_or_else(big)?;
+
+        let kind = kind(work, w, &name, gpt, &path)?;
+        let uuid = disks::given_uuid(work, &name, gpt, &path)?;
+        parts.push(Part {
+            name,
+            number: w.number,
+            start,
+            sectors,
+            kind,
+            active: false,
+            uuid,
+            label: None,
+        });
+    }
+    Ok(parts)
+}
+
+fn kind(
+    work: &mut Work<'_>,
+    w: &Wanted,
+    name: &str,
+    gpt: bool,
+    path: &str,
+) -> Result<String, Refusal> {
+    let set = format!("{name}.type");
+    let path = format!("{path}/type");
+    if let Some(given) = disks::given_kind(work, &set, gpt)? {
+        work.marks.answered(&set, path, &given, None);
+        return Ok(given);
+    }
+    let guid = w.kind.unwrap_or(LINUX);
+    let code = if guid == BIOS_BOOT {
+        "bios_boot"
+    } else {
+        "types"
+    };
+    work.nolog.add(code, path, name.into());
+    let mbr = match guid {
+        ESP => "0xef",
+        SWAP => "0x82",
+        LVM => "0x8e",
+        _ => "0x83",
+    };
+    Ok(if gpt { guid } else { mbr }.into())
+}
+
+fn size(
+    work: &mut Work<'_>,
+    d: Option<&fdisk::Disk>,
+    name: &str,
+    path: &str,
+    (sector, gpt, parts): (u64, bool, &[Part]),
+) -> Result<u64, Refusal> {
+    let path = format!("{path}/size_bytes");
+    let proc = disks::kib_of(work.facts, name).and_then(|k| k.checked_mul(1024));
+    let log = d.map(|d| (d.bytes, FDISK)).or(proc.map(|p| (p, PROC)));
+    let set = format!("{name}.sectors");
+    if let Some(n) = work.asked.number(&set) {
+        let backup = log.map(|(b, s)| ((b / sector).to_string(), s));
+        let backup = backup.as_ref().map(|(b, s)| (b.as_str(), *s));
+        work.marks.answered(&set, path, &n.to_string(), backup);
+        return n.checked_mul(sector).ok_or_else(|| {
+            Refusal::new(
+                super::make::USAGE,
+                format!("--set {set}={n}: no disk is that big"),
+            )
+        });
+    }
+    if let Some((bytes, source)) = log {
+        work.marks.value(path, Whence::Log, source);
+        return Ok(bytes);
+    }
+    work.nolog.add("disk_size", path, name.into());
+    let end = parts
+        .iter()
+        .map(|p| p.start.saturating_add(p.sectors))
+        .max();
+    // Not a sector more: `load` refuses a disk that is smaller than this, and
+    // the old one itself must do.  GPT has a second copy at the end, of 128
+    // entries and a header.
+    let copy = if gpt { 128 * 128 / sector + 1 } else { 0 };
+    let end = end.unwrap_or(0).checked_add(copy);
+    let bytes = end.and_then(|e| e.checked_mul(sector));
+    bytes.ok_or_else(|| needs_log(&format!("the sizes on {name} are too big for any disk")))
+}
+
+fn id(
+    work: &mut Work<'_>,
+    d: Option<&fdisk::Disk>,
+    name: &str,
+    path: &str,
+    gpt: bool,
+) -> Result<String, Refusal> {
+    let facts = work.facts;
+    let path = disks::id_path(path, gpt);
+    let log = d.and_then(|d| d.id.as_deref());
+    let log = log.and_then(|i| if gpt { guid(i) } else { signature(i) });
+    let loader = facts.config.here().and_then(|c| c.loader_device.as_deref());
+    let own = loader.and_then(|l| l.strip_prefix("/dev/")) == Some(name);
+    let mbr = facts.mbr.here().filter(|m| own && !gpt && m.signature != 0);
+    let mbr = mbr.map(|m| format!("{:08x}", m.signature));
+    let known = mbr
+        .map(|m| (m, Whence::Record, "BOOTLOADER.MBR"))
+        .or(log.map(|l| (l, Whence::Log, FDISK)));
+    let set = format!("{name}.id");
+    if let Some(given) = disks::given_id(work, &set, gpt)? {
+        let backup = known.as_ref().map(|(k, _, s)| (k.as_str(), *s));
+        work.marks.answered(&set, path, &given, backup);
+        return Ok(given);
+    }
+    if let Some((id, from, source)) = known {
+        work.marks.value(path, from, source);
+        return Ok(id);
+    }
+    work.nolog.add("disk_id", path, name.into());
+    Ok(if gpt {
+        made_guid(facts, name)
+    } else {
+        // 0 would be none.
+        let hex = made_hex(facts, name);
+        signature(&hex[..8]).unwrap_or_else(|| "00000001".into())
+    })
+}
+
+/// The values at PATHS, the guesses called CODE, as the text names them; and
+/// the answers that change them.
+fn used(work: &Work<'_>, code: &str, paths: &[String]) -> (String, Vec<String>) {
+    let mut said: Vec<String> = Vec::new();
+    let mut change = Vec::new();
+    for path in paths {
+        // `/storage/disks/I/KEY` or `/storage/disks/I/partitions/J/KEY`.
+        let mut steps = path.split('/').skip(3);
+        let index = |s: Option<&str>| s.and_then(|s| s.parse::<usize>().ok());
+        let Some(d) = index(steps.next()).and_then(|i| work.disks.get(i)) else {
+            continue;
+        };
+        let j = index(steps.nth(1));
+        let part = j.and_then(|j| d.parts.get(j));
+        let (text, answer) = match (code, part) {
+            ("table", _) => {
+                let (is, other) = if d.gpt {
+                    ("GPT", "dos")
+                } else {
+                    ("MBR", "gpt")
+                };
+                (
+                    format!("{} {is}", d.name),
+                    format!("{}.table={other}", d.name),
+                )
+            }
+            ("disk_id", _) => (
+                format!("{} {}", d.name, d.id),
+                format!("{}.id={}", d.name, d.id),
+            ),
+            ("disk_size", _) => {
+                let n = d.bytes / d.sector.max(1);
+                (
+                    format!("{} {}, {n} sectors", d.name, show::size(d.bytes)),
+                    format!("{}.sectors={n}", d.name),
+                )
+            }
+            ("sector_size", _) => (String::new(), format!("{}.sector-size=4096", d.name)),
+            ("starts", Some(p)) => {
+                let text = format!("{} at sector {}, {} long", p.name, p.start, p.sectors);
+                let answer = if path.ends_with("/sectors") {
+                    format!("{}.sectors={}", p.name, p.sectors)
+                } else {
+                    format!("{}.start={}", p.name, p.start)
+                };
+                (text, answer)
+            }
+            ("types", Some(p)) => (
+                format!("{} {}", p.name, show::type_name(&p.kind)),
+                format!("{}.type={}", p.name, p.kind),
+            ),
+            // Nothing sets the others.
+            _ => continue,
+        };
+        // A start and a size of one partition are named together.
+        if !said.contains(&text) {
+            said.push(text);
+        }
+        change.push(answer);
+    }
+    (said.join("; "), change)
+}
+
+/// Whether fstab or a command line has a PARTUUID in the form an MBR gives:
+/// it is made from the disk's id.
+fn mbr_partuuid(work: &Work<'_>) -> bool {
+    let of_mbr = |spec: &str| {
+        refs::tag(spec, "PARTUUID").is_some_and(|u| {
+            let parts = u.split_once('-');
+            parts
+                .is_some_and(|(id, n)| signature(id).is_some() && !n.is_empty() && !n.contains('-'))
+        })
+    };
+    let lines = work.facts.fstab.here().into_iter().flatten();
+    lines.into_iter().any(|l| of_mbr(&l.spec))
+        || refuse::command_lines(work.facts)
+            .iter()
+            .flat_map(|(_, c)| c.iter())
+            .filter_map(|(_, v)| v.as_deref())
+            .any(of_mbr)
+}
+
+/// Why most of these are guesses.  The page says more of it once.
+pub(super) const ONLY_LOG: &str = "only Mondo's log has it";
+
+/// One open point for each kind of guess, over all disks.
+pub(super) fn guesses(work: &mut Work<'_>) {
+    let mut all = std::mem::take(&mut work.nolog);
+    let gaps = all.said.remove("gaps").unwrap_or_default();
+    let mut gaps = if gaps.is_empty() {
+        String::new()
+    } else {
+        format!("; there may have been a partition {} too", gaps.join(", "))
+    };
+    let idle = all.said.remove("idle").unwrap_or_default();
+    if !idle.is_empty() {
+        let _ = write!(
+            gaps,
+            "; the size of the swap {} may be one that Mondo made up",
+            idle.join(", ")
+        );
+    }
+    let why = if work.facts.fdisk.here().is_none() {
+        ONLY_LOG
+    } else {
+        "Mondo's log has it only in a form that can't be used"
+    };
+    let named = mbr_partuuid(work);
+    // In the order of the design's list.
+    for code in [
+        "table",
+        "disk_id",
+        "disk_size",
+        "sector_size",
+        "starts",
+        "types",
+        "bios_boot",
+        "bootable",
+    ] {
+        let Some(paths) = all.paths.remove(code) else {
+            continue;
+        };
+        let on = all.said.remove(code).unwrap_or_default().join(", ");
+        let (used, change) = used(work, code, &paths);
+        let (what, risk) = match code {
+            "table" => (
+                format!("the kind of partition table: {used}"),
+                "the machine doesn't start from the disk",
+            ),
+            "disk_id" => (
+                format!("a new disk id: {used}"),
+                if named {
+                    "PARTUUID=, as fstab or the kernel command line has it, is made of the old \
+                     one, and doesn't find its partition"
+                } else {
+                    "what names the old one doesn't find it"
+                },
+            ),
+            "disk_size" => (
+                format!("the size of the disk, just what the partitions need: {used}"),
+                "a disk may be taken that is too small for something that no record has",
+            ),
+            "sector_size" => (
+                format!("512-byte sectors on {on}"),
+                "on a disk with 4096-byte sectors the partitions aren't where the table says",
+            ),
+            "starts" => (
+                format!("the partitions of {on} lie one after the other, by number: {used}{gaps}"),
+                "they aren't where they were; a partition that isn't recorded is lost",
+            ),
+            "types" => (
+                format!("the types go by what is on the partitions: {used}"),
+                "a partition with a special use isn't known by its type",
+            ),
+            "bios_boot" => (
+                format!("{on} is the BIOS boot partition, 1 MiB"),
+                "GRUB has no place for its core, and the machine doesn't start",
+            ),
+            _ => (
+                format!("{on} has the active flag"),
+                "an old BIOS doesn't start from the disk",
+            ),
+        };
+        let words = Words {
+            what,
+            why: why.into(),
+            risk: risk.into(),
+            change,
+            level: (code == "disk_id" && named).then_some(Level::Start),
+        };
+        let from = match code {
+            "sector_size" => (Whence::Default, "the usual size"),
+            _ => (Whence::Derived, MOUNTLIST),
+        };
+        work.marks.guess(code, paths, from, words);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::fdisk::Form;
+    use super::super::mountlist::RowSize;
+    use super::super::testing::*;
+    use super::super::{Bad, Found, NotUnderstood};
+    use crate::json::Value;
+
+    fn part(v: &Value, i: usize) -> (u64, u64, u64, String) {
+        let p = &v.arr_at(&["storage", "disks", "0", "partitions"])[i];
+        let get = |k| p.get_u64(k).unwrap();
+        let kind = p.get_str("type").unwrap().to_string();
+        (get("number"), get("start_lba"), get("sectors"), kind)
+    }
+
+    const LINUX: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+
+    #[test]
+    fn an_mbr_is_worked_out_from_the_mountlist() {
+        let v = made(&no_log(deb()), &[]);
+        assert_eq!(part(&v, 0), (1, 2048, 1_998_848, "0x83".into()));
+        assert_eq!(part(&v, 2).3, "0x83");
+        // The made-up size of a swap that `/proc/swaps` doesn't confirm.
+        assert_eq!(part(&v, 1), (2, 2_000_896, 3_999_744, "0x82".into()));
+        assert!(
+            at(&v, "/storage/disks/0/partitions/0/bootable")
+                .as_bool()
+                .unwrap()
+        );
+        let id = "/storage/disks/0/partition_table/disk_signature";
+        assert_eq!(at(&v, id).as_str(), Some("6fbfc5db"));
+        assert_eq!(from(&v, id), "record");
+        assert_eq!(
+            open(&v),
+            [
+                "bootable",
+                "disk_size",
+                "ext_features",
+                "ext_inodes",
+                "not_known",
+                "not_mounted",
+                "running_kernel",
+                "sector_size",
+                "starts",
+                "table",
+                "types"
+            ]
+        );
+        // That size may be one that Mindi made up.
+        let all = v.arr_at(&["mondo", "open"]);
+        let starts = all.iter().find(|o| o.get_str("code") == Some("starts"));
+        let what = starts.unwrap().get_str("what").unwrap();
+        assert!(what.contains("size of the swap vda2 may be one"), "{what}");
+    }
+
+    #[test]
+    fn the_old_disk_is_never_too_small() {
+        // Its size is what the partitions need, and with GPT 33 sectors more:
+        // many an installer leaves nothing behind the last one.
+        for (f, copy) in [(deb(), 0), (ubuefi(), 33), (rlvm(), 33)] {
+            let v = made(&no_log(f.clone()), &[]);
+            let parts = at(&v, "/storage/disks/0/partitions").as_array().unwrap();
+            let (_, start, sectors, _) = part(&v, parts.len() - 1);
+            let size = |v: &Value| at(v, "/storage/disks/0/size_bytes").as_u64().unwrap();
+            assert_eq!(size(&v), (start + sectors + copy) * 512);
+            assert!(size(&v) <= size(&made(&f, &[])));
+        }
+    }
+
+    #[test]
+    fn a_bios_boot_partition_is_put_into_the_gap() {
+        let v = made(&no_log(rlvm()), &[]);
+        let kind = "21686148-6449-6e6f-744e-656564454649";
+        assert_eq!(part(&v, 0), (1, 2048, 2048, kind.into()));
+        assert_eq!(part(&v, 1), (2, 4096, 2_097_152, LINUX.into()));
+        assert_eq!(part(&v, 2).1, 2_101_248);
+        let open = open(&v);
+        for code in ["bios_boot", "disk_id", "lvm_unchecked", "starts"] {
+            assert!(open.contains(&code), "{code}: {open:?}");
+        }
+        assert!(!open.contains(&"bootable"), "{open:?}");
+    }
+
+    #[test]
+    fn uefi_means_gpt_and_an_esp() {
+        let v = made(&no_log(ubuefi()), &[]);
+        let esp = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+        assert_eq!(part(&v, 0), (1, 2048, 1_562_624, esp.into()));
+        assert!(open(&v).contains(&"fat_bits"));
+        assert!(!open(&v).contains(&"bios_boot"));
+        // The same backup gives the same made-up GUID.
+        let id = |v: &Value| at(v, "/storage/disks/0/partition_table/disk_guid").clone();
+        assert_eq!(id(&v), id(&made(&no_log(ubuefi()), &[])));
+        let mut other = no_log(ubuefi());
+        other.records_sha256 = "0".repeat(64);
+        assert_ne!(id(&v), id(&made(&other, &[])));
+    }
+
+    #[test]
+    fn a_gap_in_the_numbers_stays_and_is_told_of() {
+        let mut f = no_log(ubuefi());
+        here(&mut f.mountlist)[0].device = "/dev/vda4".into();
+        let v = made(&f, &[]);
+        assert_eq!(part(&v, 1).0, 4);
+        let all = v.arr_at(&["mondo", "open"]);
+        let starts = all.iter().find(|o| o.get_str("code") == Some("starts"));
+        let what = starts.unwrap().get_str("what").unwrap();
+        assert!(what.contains("vda2"), "{what}");
+    }
+
+    #[test]
+    fn what_cannot_be_worked_out_is_refused() {
+        let mut f = no_log(deb());
+        here(&mut f.mountlist)[0].device = "/dev/vda5".into();
+        refused(&f, &[], "needs_log", "logical partitions");
+        // The log can be there without it.
+        let list = "without the list of partition tables in Mondo's log";
+        refused(&f, &[], "needs_log", list);
+        let mut f = no_log(deb());
+        here(&mut f.mountlist)[0].size = RowSize::Kib(3 << 30);
+        refused(&f, &[], "needs_log", "too big for an MBR");
+    }
+
+    #[test]
+    fn the_table_is_asked_for_where_nothing_tells_it() {
+        let mut f = no_log(deb());
+        f.mbr = Found::Absent;
+        for g in f.grub_cfg.values_mut() {
+            if let Found::Here(g) = g {
+                g.modules.clear();
+            }
+        }
+        let s = stopped(&f, &[]);
+        assert_eq!(s.why.code, "needs_answer");
+        assert_eq!(s.needs[0].name, "vda.table");
+        assert!(s.why.text.contains("--set vda.table="), "{}", s.why.text);
+        let v = made(&f, &["vda.table=dos"]);
+        assert!(!open(&v).contains(&"table"));
+        assert!(open(&v).contains(&"disk_id"));
+        // Then with a BIOS boot partition.
+        let v = made(&f, &["vda.table=gpt"]);
+        assert_eq!(part(&v, 3).0, 4);
+    }
+
+    #[test]
+    fn answers_take_the_place_of_guesses() {
+        let set = [
+            "vda.table=dos",
+            "vda.id=11223344",
+            "vda.sectors=33554432",
+            "vda.sector-size=512",
+            "vda1.start=2048",
+            "vda1.type=0x83",
+            "vda2.start=2000896",
+            "vda2.sectors=3999744",
+            "vda2.type=0x82",
+            "vda3.start=6000640",
+            "vda3.type=0x83",
+        ];
+        let v = made(&no_log(deb()), &set);
+        assert_eq!(
+            open(&v),
+            [
+                "bootable",
+                "ext_features",
+                "ext_inodes",
+                "not_known",
+                "not_mounted",
+                "overruled",
+                "running_kernel"
+            ]
+        );
+        let overruled = v.arr_at(&["mondo", "open"]);
+        let one = overruled
+            .iter()
+            .find(|o| o.get_str("code") == Some("overruled"));
+        let what = one.unwrap().get_str("what").unwrap();
+        assert!(what.contains("6fbfc5db"), "{what}");
+    }
+
+    #[test]
+    fn what_is_left_of_the_log_is_used() {
+        // /proc/partitions knows the disk's size, and a partition that no
+        // row has.
+        let mut f = rlvm();
+        f.fdisk = Found::Absent;
+        let v = made(&f, &[]);
+        assert_eq!(
+            at(&v, "/storage/disks/0/size_bytes").as_u64(),
+            Some(17_179_869_184)
+        );
+        assert_eq!(from(&v, "/storage/disks/0/size_bytes"), "log");
+        assert_eq!(part(&v, 0).2, 2048);
+        assert_eq!(from(&v, "/storage/disks/0/partitions/0/sectors"), "log");
+        assert!(!open(&v).contains(&"disk_size"));
+
+        // An old form of fdisk's has the size, the sectors and the GUID.
+        let mut f = rlvm();
+        let d = vda(&mut f);
+        (d.form, d.parts) = (Form::Rounded, Vec::new());
+        let v = made(&f, &[]);
+        let id = "/storage/disks/0/partition_table/disk_guid";
+        assert_eq!(from(&v, id), "log");
+        let open = open(&v);
+        assert!(
+            !open.contains(&"sector_size") && !open.contains(&"table"),
+            "{open:?}"
+        );
+        assert!(open.contains(&"starts"));
+    }
+
+    #[test]
+    fn text_that_is_not_understood_is_not_a_missing_log() {
+        let mut f = deb();
+        f.fdisk = Found::Bad(Bad::NotUnderstood(NotUnderstood {
+            what: "the log's fdisk section".into(),
+            line: 0,
+            text: "no disk in it".into(),
+        }));
+        refused(&f, &[], "not_understood", "no disk in it");
+        // One that is cut off is.
+        f.fdisk = bad("cut off");
+        let v = made(&f, &[]);
+        assert!(notes(&v).contains(&"not_read"));
+    }
+
+    #[test]
+    fn grub_in_the_mbr_and_grub_cfg_must_agree() {
+        let mut f = no_log(deb());
+        for g in f.grub_cfg.values_mut() {
+            if let Found::Here(g) = g {
+                g.modules = ["part_gpt".to_string()].into();
+            }
+        }
+        refused(&f, &[], "records_disagree", "--set vda.table=");
+        assert!(open(&made(&f, &["vda.table=dos"])).contains(&"starts"));
+    }
+
+    #[test]
+    fn a_table_is_no_answer_to_a_partition() {
+        let f = no_log(deb());
+        refused(&f, &["vda.table=gpt", "vda1.type=0x83"], "usage", "a GUID");
+    }
+}

@@ -22,7 +22,8 @@
 //!     list A item 8, A27's md and LUKS exclusions).  So are, since
 //!     2026-12-24 (the user's calls), one that was mounted but that another
 //!     mount hid, or whose rest no backup has (its note is
-//!     load/covered.rs's), and on KDE Linux, Tiny Hat and Ubuntu Core one on
+//!     load/covered.rs's; since 2026-12-25 also where only a directory of it
+//!     was mounted, `partly_mounted`), and on KDE Linux, Tiny Hat and Ubuntu Core one on
 //!     the system's own disk that isn't of its tree, mounted or not, whatever
 //!     its type (`extra_partition`), in LUKS, on LVM or on md too, and what
 //!     load makes nothing of there (apart.rs);
@@ -69,6 +70,7 @@ use super::target::{Mapping, System, TargetDisk};
 use super::{Options, Stage};
 use crate::blockdev::BlockDev;
 use crate::bytes::ByteSource;
+use crate::covered;
 use crate::json::{Obj, Value};
 use crate::other::Family;
 use crate::parttable::Table;
@@ -988,7 +990,7 @@ pub(super) fn array_runs(layout: &Layout, src: &str) -> bool {
 /// same header back, so an earlier restore's is not told apart from the
 /// source's), nor through LVM or another device-mapper target
 /// (vgcfgrestore puts the same metadata back).
-fn marked_under(layout: &Layout, dev: &str, depth: usize) -> Vec<String> {
+pub(crate) fn marked_under(layout: &Layout, dev: &str, depth: usize) -> Vec<String> {
     let mut out = Vec::new();
     if is_leaf(layout, dev) {
         out.push(dev.to_string());
@@ -1149,6 +1151,8 @@ pub enum Lack {
     /// Another mount hid it, or subvolumes of it, but the backup has others of
     /// its files.
     HiddenPart,
+    /// Only directories of it were mounted: the backup has those.
+    Part,
     /// It isn't of the system's own tree, which is all that a backup of that
     /// system ever has.
     OwnTree,
@@ -1160,6 +1164,7 @@ impl Lack {
             Self::Unmounted => "unmounted",
             Self::Hidden => "hidden",
             Self::HiddenPart => "hidden_part",
+            Self::Part => "part",
             Self::OwnTree => "own_tree",
         }
     }
@@ -1987,7 +1992,7 @@ fn stacked_stale_problem(
 impl Builder<'_> {
     /// Whether --accept-empty's DEV names a filesystem format makes anew
     /// that `only_copy` may refuse: it was mounted nowhere when the dump was
-    /// made, or another mount hid it, or it is an `extra_partition`, by any of
+    /// made, or only in part, or another mount hid it, or it is an `extra_partition`, by any of
     /// `names_of`; or a container the dump found closed, or a btrfs's seed
     /// device (load/seeds.rs).
     pub(crate) fn accepts_unbacked(&self, dev: &str) -> bool {
@@ -1996,7 +2001,7 @@ impl Builder<'_> {
             let hidden = || {
                 (LEFT_EMPTY.contains(&ty.as_str()) || FILLED.contains(&ty.as_str()))
                     && !marked_under(self.layout, dev, 0).is_empty()
-                    && self.is_hidden(dev)
+                    && (self.is_hidden(dev) || self.partly_mounted(dev).is_some())
             };
             let lost = self.unbacked(dev, c);
             lost.is_some_and(|(_, _, mounted)| !mounted) || hidden()
@@ -2374,6 +2379,7 @@ impl Builder<'_> {
     /// a btrfs of several: a mounted one with an LV among them is said once,
     /// the others named.  Of an NTFS or exFAT format says it itself.
     pub(crate) fn unbacked_note(&mut self, src: &str, c: &Value) {
+        self.unbacked.extend(self.partly_mounted(src));
         if s(c, "type").is_some_and(|t| LEFT_EMPTY.contains(&t.as_str())) {
             self.unbacked.extend(Unbacked::beside(self.layout, src));
             return;
@@ -2475,5 +2481,26 @@ impl Builder<'_> {
             n = n.with("mount", file.as_str());
         }
         self.coded_note(n);
+    }
+
+    /// SRC, if only directories of its filesystem were mounted when the dump was
+    /// made (`covered::only_parts`; the dump warns of it: `part_warnings`).  Its
+    /// note is load/unlisted.rs's.
+    fn partly_mounted(&self, src: &str) -> Option<Unbacked> {
+        let parts = covered::only_parts(&self.dumped.v, src, self.is_hidden(src));
+        parts.first()?;
+        Some(Unbacked {
+            dev: src.to_string(),
+            mount: fstab_line(self.layout, src).1,
+            lack: Lack::Part,
+            why: format!(
+                "it was mounted {} when the dump was made, and the files beside that nowhere, so no backup of files has those",
+                covered::parts_at(&parts)
+            ),
+            copy: "their only copy",
+            then: "erase them".to_string(),
+            way: Some("mount it whole".to_string()),
+            accepted: "without them",
+        })
     }
 }

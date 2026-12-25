@@ -1571,6 +1571,7 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
         for why, lacks, of in (
             ("hidden", "When the backup was made, something else was mounted over it and hid it, so the backup has none of its files", "their only copy"),
             ("hidden_part", "When the backup was made, something else was mounted over some of its files and hid them, so the backup has only part of them", "the only copy of those it doesn't have"),
+            ("part", "When the backup was made, only part of it was mounted, so the backup has only part of its files", "the only copy of those it doesn't have"),
             ("own_tree", "A backup of this system holds the system's own partitions only, and vdc isn't one of them, so the backup has none of its files", "their only copy"),
             ("left_out", "The backup has none of its files, or not all of them", "the only copy of those it doesn't have"),
         ):
@@ -1716,6 +1717,9 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
             ("hidden_part", "unmount what hides it",
              "the backup has only part of its files: when it was made, something else was mounted over some of them and hid them.  This is the only copy of the files the backup doesn't have.  ",
              self.LESS, "  To keep them, answer no, unmount what hides it, then back up again, or copy off what it holds."),
+            ("part", "mount it whole",
+             "the backup has only part of its files: when it was made, only part of it was mounted.  This is the only copy of the files the backup doesn't have.  ",
+             self.LESS, "  To keep them, answer no, mount it whole, then back up again, or copy off what it holds."),
             ("own_tree", None,
              "that is its only copy: a backup of this system holds the system's own partitions only, and sdb2 isn't one of them.  So the backup has none of its files, though it was mounted.  ",
              self.EMPTY, self.COPY + ": a new backup of this system wouldn't have them either."),

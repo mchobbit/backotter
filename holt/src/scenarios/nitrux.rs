@@ -309,9 +309,19 @@ fn tree() -> Tree {
     t
 }
 
+/// The dump's test of `/crypto_keyfile.bin`, which opens keyslot 1 of each
+/// container.
+fn runner() -> FakeRunner {
+    (2..=5).fold(FakeRunner::default(), |r, n| {
+        let node = format!("/dev/nvme0n1p{n}");
+        let test = format!("cryptsetup open --test-passphrase --verbose --key-file=/crypto_keyfile.bin {}", crate::lukscopy::fake_node(&node));
+        r.with(&test, "Key slot 1 unlocked.\nCommand successful.\n")
+    })
+}
+
 /// The dump of `tree()`.
 pub(super) fn nitrux_dump() -> Value {
-    run(&tree(), true, FakeRunner::default())
+    run(&tree(), true, runner())
 }
 
 fn plan(v: &Value, extra: &[&str]) -> Built {
@@ -339,7 +349,7 @@ fn stage(b: &Built, st: Stage) -> String {
 fn dump_with(edit: impl FnOnce(&Tree)) -> Value {
     let t = tree();
     edit(&t);
-    run(&t, true, FakeRunner::default())
+    run(&t, true, runner())
 }
 
 fn paths(v: &Value) -> Vec<String> {
@@ -569,22 +579,21 @@ fn nitrux_plan() {
     }
     assert!(boot.contains("Nitrux: $n kernels"), "{boot}");
     assert!(boot.contains(&format!("luksAddKey --key-file={RUN_DIR}/keys/luks-")), "{boot}");
-    // The key file's keyslot gets the cost of the source's least costly
-    // keyslot (`key_file_keyslot_cost`, main's of 2026-12-16), here keyslot
-    // 0's 6 iterations, where os/nitrux's own (elimination, and the source's
-    // keyslot numbers; docs/design/nitrux.md, "Key-file keyslot cost") had
-    // keyslot 1's 5.  Not brought here with os/nitrux's early merge.
-    let cost = "--pbkdf=argon2id --pbkdf-memory=1048576 --pbkdf-parallel=4 --pbkdf-force-iterations=6 --hash=sha256";
+    // The key file's keyslot is the source's 1 again, at its 5 iterations,
+    // as the dump found it (`content.crypttab_key_file`; docs/design/nitrux.md,
+    // "Key-file keyslot cost"), not at keyslot 0's 6; the temporary key is
+    // out of its way.
+    let cost = "--pbkdf=argon2id --pbkdf-memory=1048576 --pbkdf-parallel=4 --pbkdf-force-iterations=5 --hash=sha256 --key-slot=1";
     let asm = stage(&b, Stage::Assemble);
     for u in [ROOT_LUKS, HOME_LUKS, VARLIB_LUKS] {
-        assert!(asm.contains(&format!("--uuid={u} --key-file={RUN_DIR}/keys/luks-{u} ")), "{u}: {asm}");
+        assert!(asm.contains(&format!("--uuid={u} --key-slot=31 --key-file={RUN_DIR}/keys/luks-{u} ")), "{u}: {asm}");
         assert!(
             boot.contains(&format!("cryptsetup luksAddKey --key-file={RUN_DIR}/keys/luks-{u} {cost} ")),
             "{u}: {boot}"
         );
     }
     // --key-file (the typed passphrase): luksFormat's keyslot 0 is its, the
-    // key file's beside it, cryptsetup's next free one: the source's 1.
+    // key file's the source's 1.
     let gb = plan(&v, &["--key-file", &format!("luks-{ROOT_LUKS}=/root/disk-passphrase")]);
     assert!(stage(&gb, Stage::Assemble).contains(&format!("--uuid={ROOT_LUKS} --key-file=/root/disk-passphrase ")));
     let given = stage(&gb, Stage::Boot);

@@ -3748,6 +3748,13 @@ fn the_question_of_an_only_copy_says_why_the_backup_has_not_its_files() {
             change: comes_without,
             golden: Some("part"),
         },
+        Case {
+            problem: Some(|p| only_copy_as(p, "part", Some("mount it whole"), "it was mounted at /mnt/y (only its directory /sub) when the dump was made, and the files beside that nowhere, so no backup of files has those: this is their only copy")),
+            title: part,
+            says: ["the backup has only part of its files: when it was made, only part of it was mounted.  This is the only copy of the files the backup doesn't have.", "mount it whole, then back up again, or copy off what it holds.", without],
+            change: comes_without,
+            golden: None,
+        },
         // No simple way to have it in the next backup.
         Case {
             problem: Some(|p| only_copy_as(p, "hidden", None, &format!("{HID} no backup of files has what is on it: this is its only copy"))),

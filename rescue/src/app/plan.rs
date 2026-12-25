@@ -117,6 +117,8 @@ pub enum Lack {
     Hidden,
     /// The same, but the backup has part of its files.
     HiddenPart,
+    /// Only directories of it were mounted (binds): the backup has those.
+    Part,
     /// It isn't one of the system's own partitions, all that a backup of that
     /// system has.
     OwnTree,
@@ -141,6 +143,7 @@ impl Lack {
             Some("unmounted") => Lack::UnmountedApart,
             Some("hidden") => Lack::Hidden,
             Some("hidden_part") => Lack::HiddenPart,
+            Some("part") => Lack::Part,
             Some("own_tree") => Lack::OwnTree,
             Some(_) => Lack::Unknown,
         }

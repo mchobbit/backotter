@@ -7,6 +7,7 @@
 //! gone load makes that or refuses the layout.  A list, kept there, of what
 //! load refuses fell behind load's refusals each time one was added.
 
+use super::codes::{Problem, ProblemCode};
 use super::commands;
 use super::layout::{FORMATS, Layout, impossible_numbers};
 use super::target::Mapping;
@@ -130,11 +131,22 @@ fn plan(mut storage: Value) -> Says {
         }
         .shell()
     };
+    // (The text of a pool that isn't imported names its devices: with one of
+    // them gone it is still the same reason, `Says` are compared by them.)
+    let reason = |p: &Problem| match p.code {
+        ProblemCode::ZfsNotImported => format!(
+            "{} {} {}",
+            p.code.as_str(),
+            p.str_field("pool").unwrap_or_default(),
+            p.str_field("guid").unwrap_or_default()
+        ),
+        _ => p.text.clone(),
+    };
     // (`build` says this one only where it has no other problem.)
     let nowhere = b.nowhere.iter().map(|d| format!("{d} has no device"));
     Says {
         refuses: sizes
-            .chain(b.problems.iter().cloned())
+            .chain(b.coded_problems().iter().map(reason))
             .chain(nowhere)
             .collect(),
         steps: steps.map(bare).collect(),

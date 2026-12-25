@@ -703,6 +703,7 @@
     "tree:testvm/test2/tests/fixtures/**",
     "tree:testvm/test2/tests/farm/**",
     "tree:testvm/backshot2/**",
+    "tree:testvm/bko-backup-proof/**",
     "testvm/og2/og2lib/*.py",
     "tree:testvm/og2/*",
     "tree:testvm/og2/fuzz/*",

@@ -535,6 +535,10 @@ root).*  Where this section left it open:
   `only_copy`).  A
   pool that wasn't imported and wasn't left out, only forgotten, needs
   `--accept-empty` on any disk (`zfs_not_imported`); bko-rescue asks.
+  Neither setup nor load takes such a pool as left out while a device of it
+  has something else on it, in use or not (`report::pool_device_taken`:
+  mkswap and `mkfs.xfs -K` leave an old pool's labels): that would go with
+  it.  The refusal says what is there, and not to import the pool.
 - A partition with nothing bko-holt recognises on it (`content` null in the
   dump: BitLocker, ReiserFS, APFS, HFS+; QA 10) is one of those, by its
   PARTUUID, as the backup would say nothing of it and a restore would make
@@ -3007,6 +3011,9 @@ tests/tree_root.rs).*  Where this spec left it open:
   `leap16` (snapper), `ubuntu26-zfs`, `debian13-stack`, `void-zbm-enc`
   (inactive BE by hint), `solus49`.  Targets: a second virtual disk, and
   a rest-server on the host, with and without a login.
+  *Built so far:* the proofs of BB5 to BB7, by HoltTest1's round trip:
+  testvm/bko-backup-proof/ (its README.md says what each proves and how to
+  run one).
 - **Planted faults** (the proof that the checks bite; each must end as
   stated, nothing left mounted or snapshotted, no hook left pending):
 

@@ -455,7 +455,7 @@ pub(crate) fn subvolumes(v: &Value, devs: &[&str]) -> Vec<String> {
 }
 
 /// Dump V's btrfs on one of DEVS.
-fn btrfs<'a>(v: &'a Value, devs: &[&str]) -> Option<&'a Value> {
+pub(crate) fn btrfs<'a>(v: &'a Value, devs: &[&str]) -> Option<&'a Value> {
     v.arr_at(&["storage", "btrfs"]).iter().find(|f| {
         let on = f.arr_at(&["devices"]).iter().filter_map(Value::as_str);
         on.into_iter().any(|d| devs.contains(&d))

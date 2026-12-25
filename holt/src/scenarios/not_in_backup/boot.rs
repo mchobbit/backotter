@@ -641,9 +641,9 @@ fn one_isnt_left_to_a_place_where_it_was_hidden() {
     }
 }
 
-/// Nor to one that fstab has where another subvolume was mounted: its files are
-/// in the backup at its own place only, and what was seen there is said to go
-/// onto fstab's.
+/// Nor to one that fstab has where another subvolume was mounted, whatever type
+/// its line gives: its files are in the backup at its own place only, and what
+/// was seen there is said to go onto fstab's.
 #[test]
 fn one_isnt_left_to_a_mount_that_was_another_subvolumes() {
     let t = machine();
@@ -672,15 +672,17 @@ fn one_isnt_left_to_a_mount_that_was_another_subvolumes() {
             ('b', "/@b", "/mnt/y"),
             ('m', "/", "/srv"),
         ];
-        let b = plan(&dump_with(&t, &(fstab, &mounts)));
-        assert_eq!(mounts_of(&b), ["/boot sdu1", "/mnt/y sdu1", "/srv sdt1"]);
-        assert_eq!(globs(&b), [glob]);
-        let back = back_at("/mnt/y", what, "/srv", by, "goes back onto sdm1");
-        assert_eq!(moved_notes(&b), [back]);
-        assert_eq!(warnings_of(&b), [says]);
-        let out = "; the backup's /boot itself (the btrfs \"old\" on sdn1 was mounted there) is left out, so that it doesn't stand for the filesystem's root, but files in it, if the backup has any, go onto the btrfs on sdn1";
-        let is_out = b.notes.iter().any(|n| n.ends_with(out));
-        assert_eq!(is_out, glob == "!/boot", "{:#?}", b.notes);
+        for fstab in [fstab.replace(" btrfs ", " auto "), fstab] {
+            let b = plan(&dump_with(&t, &(fstab, &mounts)));
+            assert_eq!(mounts_of(&b), ["/boot sdu1", "/mnt/y sdu1", "/srv sdt1"]);
+            assert_eq!(globs(&b), [glob]);
+            let back = back_at("/mnt/y", what, "/srv", by, "goes back onto sdm1");
+            assert_eq!(moved_notes(&b), [back]);
+            assert_eq!(warnings_of(&b), [&says[..]]);
+            let out = "; the backup's /boot itself (the btrfs \"old\" on sdn1 was mounted there) is left out, so that it doesn't stand for the filesystem's root, but files in it, if the backup has any, go onto the btrfs on sdn1";
+            let is_out = b.notes.iter().any(|n| n.ends_with(out));
+            assert_eq!(is_out, glob == "!/boot", "{:#?}", b.notes);
+        }
     }
 }
 

@@ -23,6 +23,7 @@
 //! Both work the change out again from LAYOUT and the --reformats
 //! (`reformat::work_out`), exactly as load did.
 
+use super::layout::mounts_btrfs;
 use super::reformat::{self, Change};
 use crate::json::Value;
 use crate::mounts;
@@ -2140,7 +2141,7 @@ pub fn main(args: &[String]) -> u8 {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .any(|e| e.get("type").and_then(Value::as_str) == Some("btrfs"));
+        .any(|e| mounts_btrfs(&edited, e));
     let mut run = Run {
         t: target.trim_end_matches('/'),
         log: String::new(),
@@ -2986,6 +2987,44 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
             std::fs::read_to_string(format!("{root}/boot/efi/EFI/AnduinOS/grub.cfg")).unwrap(),
             fresh
         );
+    }
+
+    /// The btrfs / made an ext4: mkinitcpio.conf keeps btrfs for another that
+    /// a line mounts by `btrfs` or by `auto`, and loses it where none is left.
+    #[test]
+    fn mkinitcpio_keeps_another_btrfs() {
+        let conf = "MODULES=()\nBINARIES=()\nHOOKS=(base btrfs filesystems)\n";
+        let uuid = "0b0e2c6e-1111-4222-8333-444455556666";
+        for (ty, content, keeps) in [
+            ("btrfs", "btrfs", true),
+            ("auto", "btrfs", true),
+            ("auto", "ext4", false),
+        ] {
+            let mut v = crate::json::parse(&crate::load::layout::sample::bios_mbr()).unwrap();
+            let on = ["storage", "disks", "0", "partitions", "0", "content"];
+            v.at_mut(&on).unwrap().put("type", content);
+            let boot = v.at_mut(&["storage", "fstab", "1"]).unwrap();
+            boot.put("type", ty);
+            let t = crate::testutil::TempDir::new("rewrite-mkinitcpio");
+            let target = t.path().to_string_lossy().into_owned();
+            let w = |p: &str, s: &str| {
+                let f = format!("{target}{p}");
+                std::fs::create_dir_all(Path::new(&f).parent().unwrap()).unwrap();
+                std::fs::write(&f, s).unwrap();
+                f
+            };
+            let layout = w("/layout.json", &v.pretty());
+            let fstab = format!(
+                "UUID=b7b7b7b7-0000-4000-8000-000000000003 / btrfs defaults,subvol=@rootfs 0 0\nUUID={uuid} /boot {ty} defaults 0 2\n"
+            );
+            w("/etc/fstab", &fstab);
+            let read = w("/etc/mkinitcpio.conf", conf);
+            let args = [layout, target.clone(), "--reformat".into(), "/=ext4".into()];
+            assert_eq!(main(&args), 0, "{ty} {content}");
+            let is = std::fs::read_to_string(read).unwrap();
+            assert_eq!(is == conf, keeps, "{ty} {content}: {is}");
+            assert_eq!(is.contains("btrfs"), keeps, "{ty} {content}: {is}");
+        }
     }
 
     #[test]

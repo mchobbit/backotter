@@ -74,10 +74,16 @@
 //! all the same (the boot stage writes the loader there), with a note that
 //! the backup has none of their files.  A dump without backup sources (an
 //! older one) can't tell: mounted, as before.
+//!
+//! Nor is a line mounted whose btrfs subvolume the source didn't have either
+//! (`gone_subvolume`; the user, 2026-12-25): a deleted snapshot's, which
+//! `nofail` or `noauto` lets a system start with.  Its mount would fail here,
+//! after the disks were written, and nothing be restored.
 
 use super::commands::{Builder, Cmd, safe_target_subpath};
-use super::elsewhere::skips;
+use super::elsewhere;
 use super::landing::{Dir, Landing, There, Told};
+use super::layout::{may_mount_btrfs, mounts_btrfs};
 use super::shared::{self, glob_literal, under_dir};
 use crate::covered::{self, Seen};
 use crate::json::Value;
@@ -95,6 +101,71 @@ fn trim(p: &str) -> String {
     } else {
         t.to_string()
     }
+}
+
+/// The btrfs subvolume that L, a line of dump V's fstab, names and its btrfs
+/// didn't have, as a note says it.  None where the dump can't tell: it doesn't
+/// list the subvolumes, or lists fewer than were mounted, or has no mount of
+/// that btrfs, through one of which it reads them.  Nor where that btrfs was
+/// mounted there all the same (the subvolume renamed since).  Nor of /, without
+/// which there is nothing to restore onto.
+pub(crate) fn gone_subvolume(v: &Value, l: &Value) -> Option<String> {
+    let at = l.get_str("file").map(covered::trim)?;
+    if !at.starts_with('/') || at == "/" || !may_mount_btrfs(l) {
+        return None;
+    }
+    let opts = crate::mounts::unescape(l.get_str("options").unwrap_or_default());
+    let opt = |k: &str| opts.split(',').find_map(|o| o.strip_prefix(k));
+    let path = opt("subvol=").map(names_in);
+    let id = opt("subvolid=").map(str::parse::<u64>).transpose().ok()?;
+    // (The kernel takes 0 for the top level too.)
+    let id = id.map(|i| if i == 0 { 5 } else { i });
+    let said = match (&path, id) {
+        (Some(p), Some(i)) => format!("{} with ID {i}", p.join("/")),
+        (Some(p), None) => p.join("/"),
+        (None, Some(i)) => format!("ID {i}"),
+        // The default subvolume: there is always one.
+        (None, None) => return None,
+    };
+
+    let dev = l.get_str("resolves_to")?;
+    let subs = covered::btrfs(v, &[dev])?.get("subvolumes")?.as_array()?;
+    let names_and_id = |s: &Value| {
+        let p = s.get_str("path").unwrap_or_default();
+        (names_in(p), s.get_u64("id"))
+    };
+    let listed: Vec<(Vec<String>, Option<u64>)> = subs.iter().map(names_and_id).collect();
+    let is_it = |(p, i): &(Vec<String>, Option<u64>)| {
+        path.as_ref().is_none_or(|x| x == p) && (id.is_none() || i.is_none() || *i == id)
+    };
+    let is_top = path.as_ref().map_or(id == Some(5), Vec::is_empty);
+    let has_dots = path.iter().flatten().any(|n| n == "..");
+    if is_top || has_dots || listed.iter().any(is_it) {
+        return None;
+    }
+
+    // This btrfs's entries in the dump's list K, of mounts or backup sources.
+    let its = |e: &&Value| covered::devices(v, e).contains(&dev);
+    let of = |k: &str| v.arr_at(&["storage", k]).iter().filter(its);
+    let is_unlisted = |m: &Value| {
+        let sv = names_in(&covered::subvol(m).unwrap_or_default());
+        !sv.is_empty() && !listed.iter().any(|(p, _)| *p == sv)
+    };
+    let here = |e: &Value, k: &str| e.get_str(k).map(covered::trim) == Some(at);
+    let can_tell = of("mounts").next().is_some() && !of("mounts").any(is_unlisted);
+    let was_there =
+        of("mounts").any(|m| here(m, "target")) || of("backup_sources").any(|b| here(b, "path"));
+    (can_tell && !was_there).then_some(said)
+}
+
+/// The names in P, the path of a btrfs subvolume, each with its white space as
+/// a dump lists it.
+fn names_in(p: &str) -> Vec<String> {
+    p.trim_start_matches("<FS_TREE>/")
+        .split('/')
+        .filter(|n| !matches!(*n, "" | "."))
+        .map(|n| n.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
 }
 
 /// A backup source the running system had mounted where no fstab line
@@ -390,6 +461,29 @@ impl Builder<'_> {
         true
     }
 
+    /// Whether the restore doesn't mount L, a line of fstab, wherever it is:
+    /// by load/elsewhere.rs, or as its subvolume was gone (`gone_subvolume`).
+    pub(crate) fn skips(&self, l: &Value) -> bool {
+        elsewhere::skips(l) || self.is_gone(l)
+    }
+
+    pub(crate) fn is_gone(&self, l: &Value) -> bool {
+        gone_subvolume(&self.dumped.v, l).is_some()
+    }
+
+    /// `gone_subvolume` of E, fstab's line at FILE, on SRC (a source name),
+    /// said in a note; true when it isn't mounted for the restore.
+    pub(crate) fn gone_line(&mut self, e: &Value, file: &str, src: &str) -> bool {
+        let Some(subvol) = gone_subvolume(&self.dumped.v, e) else {
+            return false;
+        };
+        self.notes.push(format!(
+            "fstab's {} ({src}) names btrfs subvolume {subvol}, which the source didn't have either when it was dumped, so it isn't mounted for the restore; the restored fstab still lists it, as the source's did",
+            trim(file)
+        ));
+        true
+    }
+
     /// Whether this layout's tree is fstab's (`fstab_tree`).
     fn fstab_tree(&self) -> bool {
         self.fam.is_none() && fstab_tree(&self.layout.v)
@@ -474,7 +568,7 @@ impl Builder<'_> {
             .layout
             .arr(&["storage", "fstab"])
             .iter()
-            .filter(|e| !skips(e))
+            .filter(|e| !self.skips(e))
             .filter_map(|e| s(e, "file"))
             .filter(|f| f.starts_with('/'))
             .map(|f| trim(&f))
@@ -564,7 +658,7 @@ impl Builder<'_> {
                 self.layout
                     .arr(&["storage", "fstab"])
                     .iter()
-                    .filter(|e| !skips(e))
+                    .filter(|e| !self.skips(e))
                     .filter_map(|e| s(e, "file")),
             )
             .filter(|p| p.starts_with('/'))
@@ -590,14 +684,24 @@ impl Builder<'_> {
                 .chain(points.iter().cloned())
                 .filter(|p| *p != u.path)
                 .collect();
-            let shown = shown_at(ms, &sv, &cover);
+            // U itself hides what it is mounted over: a subvolume by hand at
+            // a directory above its own place (@/var/www/html at /var/www)
+            // doesn't show at that place.
+            let hides = |at: &str, via: &str| {
+                at != u.path && under_dir(at, &u.path) && under_dir(&u.path, via)
+            };
+            let shown = |cover: &[String]| {
+                let mut shown = shown_at(ms, &sv, cover);
+                shown.retain(|(at, via)| !hides(at, via));
+                shown
+            };
             let is_read =
                 |m: &&shared::Mount| held.contains(&m.target) && !self.isnt_read_by(m, &u);
-            if shown.iter().any(|(at, _)| *at == u.path) {
+            if shown(&cover).iter().any(|(at, _)| *at == u.path) {
                 out.push((u.path.clone(), BtrfsWay::Through));
             } else if let Some(m) = ms.iter().filter(is_read).find(|m| m.subvol == sv) {
                 out.push((u.path.clone(), BtrfsWay::Twice(m.target.clone())));
-            } else if let Some((at, _)) = shown_at(ms, &sv, &[cover, self.not_read_at(&u)].concat())
+            } else if let Some((at, _)) = shown(&[cover, self.not_read_at(&u)].concat())
                 .into_iter()
                 .find(|(_, via)| ms.iter().filter(is_read).any(|m| m.target == *via))
             {
@@ -921,9 +1025,10 @@ impl Builder<'_> {
                 continue;
             };
             let file = trim(&file);
-            if skips(e)
+            if self.skips(e)
                 || !have.contains(&file)
-                || matches!(s(e, "type").as_deref(), Some("btrfs" | "swap" | "zfs"))
+                || matches!(s(e, "type").as_deref(), Some("swap" | "zfs"))
+                || mounts_btrfs(&self.layout.v, e)
                 || out.iter().any(|(_, p, _)| *p == file)
             {
                 continue;

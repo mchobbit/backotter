@@ -631,6 +631,11 @@ cover (audit cmds2-1, cmds2-7; load/unlisted.rs):
   below it, /efi and an ESP are mounted all the same, since the boot stage
   writes there, with a Note that the backup has none of their files.  A
   dump without backup sources can't tell, and mounts it.
+- A line that names a btrfs subvolume (`subvol=`, `subvolid=`) that the
+  source didn't have either (a deleted snapshot's, with `nofail`) isn't
+  mounted, with a Note: its mount would fail after the disks were written.
+  Only where the dump lists that btrfs's subvolumes, every one that was
+  mounted among them, and nothing of that btrfs was mounted there; never /.
 
 A btrfs whose superblock has `compress_zstd` while no compression property
 and no fstab `compress` option says so is mounted with

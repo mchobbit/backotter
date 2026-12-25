@@ -1033,3 +1033,375 @@ fn btrfs_forced_zstd_beats_nodatacow() {
         b.notes
     );
 }
+
+/// An fstab line for `luks_btrfs`'s btrfs: at FILE, its type TY.
+fn dm1_line(v: &mut Value, file: &str, ty: &str, opts: &str) {
+    add(
+        v,
+        &["storage", "fstab"],
+        &format!(
+            r#"{{"spec": "UUID=b7b7b7b7-0000-4000-8000-000000000003", "file": "{file}", "type": "{ty}", "options": "{opts}", "freq": 0, "passno": 0, "resolves_to": "dm-1"}}"#
+        ),
+    );
+}
+
+/// The plan of what MAKE gives for a line's type is the same for `auto`, and
+/// for a list, as for `btrfs`, but for that line's `-t`.
+fn same_as_btrfs(make: &dyn Fn(&str) -> Value) {
+    let want = vda_plan(&make("btrfs"));
+    assert!(want.problems.is_empty(), "{:?}", want.problems);
+    for ty in ["auto", "btrfs,auto", "ext4,btrfs"] {
+        let b = vda_plan(&make(ty));
+        for st in Stage::ALL {
+            let got = text(b.stage(st)).replace(&format!("-t {ty} "), "-t btrfs ");
+            assert_eq!(got, text(want.stage(st)), "{ty}: {st:?}");
+        }
+        assert_eq!(b.notes, want.notes, "{ty}");
+        assert_eq!(b.problems, want.problems, "{ty}");
+    }
+}
+
+const TIMESHIFT: &str = "timeshift-btrfs/snapshots/2026-11-15_10-00-01/@";
+const SNAPPER: &str = "@rootfs/.snapshots/1/snapshot";
+
+/// A Timeshift snapshot isn't made, unless a line of fstab mounts it, as this
+/// one of type `auto`: with the snapshot not made, its mount failed.
+#[test]
+fn auto_line_of_a_timeshift_snapshot() {
+    let make = |ty: &str| {
+        let mut v = luks_btrfs(&[TIMESHIFT], &[("/mnt/old", TIMESHIFT)]);
+        dm1_line(&mut v, "/mnt/old", ty, &format!("ro,subvol={TIMESHIFT}"));
+        v
+    };
+    same_as_btrfs(&make);
+    let b = vda_plan(&make("auto"));
+    let made = format!("/{TIMESHIFT}\n");
+    let f = text(b.stage(Stage::Format));
+    assert!(f.contains(&made), "{f}");
+}
+
+#[test]
+fn auto_line_of_a_snapper_snapshot() {
+    same_as_btrfs(&|ty| {
+        let subs = ["@rootfs/.snapshots", SNAPPER];
+        let mut v = luks_btrfs(&subs, &[("/mnt/old", SNAPPER)]);
+        dm1_line(&mut v, "/mnt/old", ty, &format!("ro,subvol={SNAPPER}"));
+        v
+    });
+}
+
+/// Its mount failed before the dump, or was taken off (nofail): mounted for
+/// the restore all the same, so the snapshot is made.
+#[test]
+fn auto_line_not_mounted_when_dumped() {
+    same_as_btrfs(&|ty| {
+        let mut v = luks_btrfs(&[TIMESHIFT], &[]);
+        dm1_line(
+            &mut v,
+            "/mnt/old",
+            ty,
+            &format!("nofail,subvol={TIMESHIFT}"),
+        );
+        v
+    });
+}
+
+#[test]
+fn auto_line_of_a_plain_subvolume() {
+    same_as_btrfs(&|ty| {
+        let mut v = luks_btrfs(&["@data"], &[("/data", "@data")]);
+        dm1_line(&mut v, "/data", ty, "subvol=@data");
+        v
+    });
+}
+
+#[test]
+fn auto_line_of_the_top_level() {
+    same_as_btrfs(&|ty| {
+        let at = [("/data", "@data"), ("/mnt/top", "")];
+        let mut v = luks_btrfs(&["@data", TIMESHIFT], &at);
+        dm1_line(&mut v, "/data", "btrfs", "subvol=@data");
+        dm1_line(&mut v, "/mnt/top", ty, "subvolid=5");
+        v
+    });
+}
+
+/// The top level mounted by hand, and a line of a subvolume that wasn't: that
+/// line isn't taken for one of the top level.
+#[test]
+fn auto_line_beside_the_top_level_by_hand() {
+    same_as_btrfs(&|ty| {
+        let mut v = luks_btrfs(&["@data"], &[("/mnt/top", "")]);
+        dm1_line(&mut v, "/data", ty, "nofail,subvol=@data");
+        v
+    });
+}
+
+#[test]
+fn auto_line_of_the_root() {
+    same_as_btrfs(&|ty| {
+        let mut v = luks_btrfs(&["@rootfs/.snapshots", SNAPPER], &[]);
+        for e in arr(&mut v, &["storage", "fstab"]) {
+            if e.get_str("file") == Some("/") {
+                e.put("type", ty);
+            }
+        }
+        v
+    });
+}
+
+/// A layout without its subvolumes' list (its dump couldn't read them).
+#[test]
+fn auto_line_without_a_subvolume_list() {
+    same_as_btrfs(&|ty| {
+        let mut v = luks_btrfs(&[], &[]);
+        dm1_line(&mut v, "/data", ty, "nofail,subvol=@data");
+        without_a_list(&mut v);
+        v
+    });
+}
+
+fn without_a_list(v: &mut Value) {
+    let fs = v.at_mut(&["storage", "btrfs", "0"]).unwrap();
+    fs.put("subvolumes", Value::Null);
+}
+
+/// A btrfs whose compression only an `auto` line gives keeps to that line's
+/// (`btrfs_forces_zstd`), and one that nothing gives is forced on an `auto`
+/// line too.
+#[test]
+fn auto_line_of_a_compressed_btrfs() {
+    for opts in ["subvol=@data,compress=zstd:1", "subvol=@data"] {
+        same_as_btrfs(&|ty| {
+            let mut v = luks_btrfs(&["@data"], &[("/data", "@data")]);
+            dm1_line(&mut v, "/data", ty, opts);
+            compressed(&mut v);
+            v
+        });
+    }
+}
+
+/// `luks_btrfs`'s btrfs written through zstd, with no property that says so.
+fn compressed(v: &mut Value) {
+    let c = v.at_mut(&["storage", "dm_devices", "0", "content"]);
+    let features = parse(r#"["compress_zstd"]"#).unwrap();
+    c.unwrap().put("features", features);
+    for sv in arr(v, &["storage", "btrfs", "0", "subvolumes"]) {
+        sv.put("properties", parse("{}").unwrap());
+    }
+}
+
+/// @rootfs/var/www/html mounted by hand at /var/www, a directory above its
+/// own place: that mount hides /var/www/html, so the backup has the files at
+/// /var/www only.  Mounted there, nothing left out.
+#[test]
+fn a_nested_subvolume_by_hand_above_its_own_place() {
+    let sv = "@rootfs/var/www/html";
+    let b = vda_plan(&luks_btrfs(&[sv], &[("/var/www", sv)]));
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let r = text(b.stage(Stage::Restore));
+    assert!(!r.contains("!/var/www"), "{r}");
+    let ms = mounts(&b);
+    let is_its = |m: &String| {
+        m.contains(&format!("subvol=/{sv},")) && m.ends_with(" /mnt/bko-target/var/www")
+    };
+    assert!(ms.iter().any(is_its), "{ms:?}");
+    let only = b.notes.iter().any(|n| n.contains("/var/www/html only"));
+    assert!(!only, "{:?}", b.notes);
+}
+
+/// The same with a second mount by hand of it, at /srv/www: restored at the
+/// first by path, the other left out.
+#[test]
+fn a_nested_subvolume_by_hand_above_its_own_place_and_elsewhere() {
+    let sv = "@rootfs/var/www/html";
+    let b = vda_plan(&luks_btrfs(&[sv], &[("/srv/www", sv), ("/var/www", sv)]));
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let r = text(b.stage(Stage::Restore));
+    assert!(!r.contains("!/srv/www"), "{r}");
+    assert!(r.contains("!/var/www/**\n"), "{r}");
+    let ms = mounts(&b);
+    let is_its = |m: &String| m.ends_with(" /mnt/bko-target/srv/www");
+    assert!(ms.iter().any(is_its), "{ms:?}");
+}
+
+/// A snapper snapshot by hand at /.snapshots, above its own place.
+#[test]
+fn a_snapshot_by_hand_above_its_own_place() {
+    let subs = ["@rootfs/.snapshots", SNAPPER];
+    let b = vda_plan(&luks_btrfs(&subs, &[("/.snapshots", SNAPPER)]));
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let r = text(b.stage(Stage::Restore));
+    assert!(!r.contains("!/.snapshots/**"), "{r}");
+    let ms = mounts(&b);
+    let is_its = |m: &String| m.ends_with(" /mnt/bko-target/.snapshots");
+    assert!(ms.iter().any(is_its), "{ms:?}");
+}
+
+/// The note of `dm1_line`'s at /mnt/old whose subvolume, SUBVOL, was gone.
+fn gone_note(subvol: &str) -> String {
+    format!(
+        "fstab's /mnt/old (dm-1) names btrfs subvolume {subvol}, which the source didn't have either when it was dumped, so it isn't mounted for the restore; the restored fstab still lists it, as the source's did"
+    )
+}
+
+/// V with a line at /mnt/old, of type TY and with OPTS, that names SUBVOL,
+/// which was gone: the plan is V's own, and says so.
+fn skips_the_line(v: &Value, ty: &str, opts: &str, subvol: &str) {
+    let want = vda_plan(v);
+    let mut v = v.clone();
+    dm1_line(&mut v, "/mnt/old", ty, opts);
+    let mut b = vda_plan(&v);
+    for st in Stage::ALL {
+        let got = text(b.stage(st));
+        assert_eq!(got, text(want.stage(st)), "{ty} {opts}: {st:?}");
+    }
+    assert_eq!(b.problems, want.problems, "{ty} {opts}");
+    let note = gone_note(subvol);
+    let at = b.notes.iter().position(|n| *n == note);
+    let at = at.unwrap_or_else(|| panic!("{ty} {opts}: {:?}", b.notes));
+    b.notes.remove(at);
+    assert_eq!(b.notes, want.notes, "{ty} {opts}");
+}
+
+/// A line that names a subvolume the source didn't have either (a deleted
+/// snapshot's): its mount failed after the disks were written, and nothing
+/// was restored.
+#[test]
+fn a_line_whose_subvolume_was_gone_is_skipped() {
+    let mut v = luks_btrfs(&["@data"], &[("/data", "@data")]);
+    // The backup drive's btrfs is another.
+    let drive = r#"{"target": "/mnt/drive", "source": "/dev/sdb1", "fstype": "btrfs", "device": null, "root": "/@backup", "options": "rw", "super_options": "rw,subvol=/@backup"}"#;
+    add(&mut v, &["storage", "mounts"], drive);
+    let ts = format!("nofail,subvol={TIMESHIFT}");
+    for (opts, subvol) in [
+        (&ts[..], TIMESHIFT),
+        ("noauto,ro,subvol=/@old/", "@old"),
+        ("noauto,x-systemd.automount,subvol=@old", "@old"),
+        (r"nofail,subvol=@my\\040old", "@my old"),
+        ("nofail,subvolid=299", "ID 299"),
+        ("nofail,subvolid=299,subvol=@old", "@old with ID 299"),
+        // (Made again since, by another ID: no kernel mounts that.)
+        ("nofail,subvolid=299,subvol=@data", "@data with ID 299"),
+    ] {
+        for ty in ["btrfs", "auto"] {
+            skips_the_line(&v, ty, opts, subvol);
+        }
+    }
+}
+
+/// Nothing goes by the mount that such a line would make: not what a
+/// subvolume shows below it, nor (an older dump's) what the backup read.
+/// Nor by its options.
+#[test]
+fn nothing_goes_by_a_line_whose_subvolume_was_gone() {
+    let nested = "@rootfs/mnt/old/vm";
+    let mut v = luks_btrfs(&[nested], &[("/mnt/vm", nested)]);
+    skips_the_line(&v, "btrfs", "nofail,subvol=@old", "@old");
+    let sources = v.at_mut(&["storage"]).unwrap();
+    sources.put("backup_sources", Value::Null);
+    skips_the_line(&v, "btrfs", "nofail,subvol=@old", "@old");
+
+    let mut v = luks_btrfs(&["@data"], &[("/data", "@data")]);
+    compressed(&mut v);
+    let opts = "nofail,compress=zstd,subvol=@old";
+    skips_the_line(&v, "btrfs", opts, "@old");
+}
+
+/// Another filesystem was mounted by hand where such a line is: it is mounted
+/// there, as where fstab has no line.
+#[test]
+fn a_mount_by_hand_where_a_subvolume_was_gone() {
+    let mut v = luks_btrfs(&[], &[]);
+    let parts = arr(&mut v, &["storage", "disks", "0", "partitions"]);
+    let mut c = parts[0].get("content").unwrap().clone();
+    c.put("uuid", "e4e4e4e4-0000-4000-8000-000000000005");
+    parts[1].put("content", c);
+    arr(&mut v, &["storage", "fstab"]).retain(|l| l.get_str("type") != Some("swap"));
+    mounted(&mut v, "/mnt/old", "vda2", "ext4", "/", "rw");
+    skips_the_line(&v, "btrfs", "nofail,subvol=@old", "@old");
+    dm1_line(&mut v, "/mnt/old", "btrfs", "nofail,subvol=@old");
+    let ms = mounts(&vda_plan(&v));
+    let by_hand = "mount -t ext4 -o defaults /dev/vdb2 /mnt/bko-target/mnt/old";
+    assert!(ms.contains(&by_hand.to_string()), "{ms:?}");
+}
+
+/// What fstab mounts below such a line's place is mounted there, in the
+/// filesystem below.
+#[test]
+fn a_mount_below_where_a_subvolume_was_gone() {
+    let mut v = luks_btrfs(&["@data"], &[("/mnt/old/data", "@data")]);
+    dm1_line(&mut v, "/mnt/old/data", "btrfs", "subvol=@data");
+    skips_the_line(&v, "btrfs", "nofail,subvol=@old", "@old");
+    dm1_line(&mut v, "/mnt/old", "btrfs", "nofail,subvol=@old");
+    let b = vda_plan(&v);
+    let m = text(b.stage(Stage::Mount));
+    assert!(m.contains("mkdir -p /mnt/bko-target/mnt/old/data\n"), "{m}");
+    assert!(m.contains(" /mnt/bko-target/mnt/old/data\n"), "{m}");
+}
+
+/// A line is mounted as ever where its subvolume is there, though load makes
+/// it only for that line, or where the dump doesn't show that it was gone.
+#[test]
+fn a_line_whose_subvolume_may_be_there_is_mounted() {
+    let old = [("/mnt/old", "@new")];
+    let list = luks_btrfs(&["@data", TIMESHIFT, "@my data"], &[]);
+    let mut none = list.clone();
+    without_a_list(&mut none);
+    // The list lacks one that was mounted.
+    let part = luks_btrfs(&[], &[("/data", "@data")]);
+    let mut no_mounts = list.clone();
+    let storage = no_mounts.at_mut(&["storage"]).unwrap();
+    storage.put("mounts", Value::Arr(vec![]));
+    // Of another name by now, but mounted there.
+    let renamed = luks_btrfs(&["@new"], &old);
+    let ts = format!("nofail,subvol={TIMESHIFT}");
+    for (what, v, opts) in [
+        ("listed", &list, "nofail,subvol=@data"),
+        ("listed", &list, "nofail,subvol=/@data/"),
+        ("listed", &list, "nofail,subvolid=300"),
+        ("listed", &list, "nofail,subvolid=300,subvol=/@data"),
+        // (The list has one space of any number.)
+        ("listed", &list, r"nofail,subvol=@my\\040\\040data"),
+        ("a snapshot not in the backup", &list, &ts),
+        ("the top level", &list, "nofail,subvol=/"),
+        ("the top level", &list, "nofail,subvolid=5"),
+        ("the top level", &list, "nofail,subvolid=0"),
+        ("the default", &list, "nofail"),
+        ("no list", &none, "nofail,subvol=@old"),
+        ("part of the list", &part, "nofail,subvol=@old"),
+        ("no mounts", &no_mounts, "nofail,subvol=@old"),
+        ("renamed", &renamed, "nofail,subvol=@old"),
+    ] {
+        for ty in ["btrfs", "auto"] {
+            let mut v = v.clone();
+            dm1_line(&mut v, "/mnt/old", ty, opts);
+            let b = vda_plan(&v);
+            let ms = mounts(&b);
+            let is_its = |m: &String| {
+                m.starts_with(&format!("mount -t {ty} ")) && m.ends_with(" /mnt/bko-target/mnt/old")
+            };
+            assert!(ms.iter().any(is_its), "{what}, {ty} {opts}: {ms:?}");
+            let gone = b.notes.iter().any(|n| n.contains("didn't have either"));
+            assert!(!gone, "{what}, {ty} {opts}: {:?}", b.notes);
+        }
+    }
+}
+
+/// Never /: that is said by the mount that fails.
+#[test]
+fn the_roots_line_is_never_skipped() {
+    let mut v = luks_btrfs(&["@data"], &[("/data", "@data")]);
+    let is_root = |e: &Value, k: &str| e.get_str(k) == Some("/");
+    arr(&mut v, &["storage", "mounts"]).retain(|m| !is_root(m, "target"));
+    arr(&mut v, &["storage", "backup_sources"]).retain(|b| !is_root(b, "path"));
+    for l in arr(&mut v, &["storage", "fstab"]) {
+        if is_root(l, "file") {
+            l.put("options", "subvol=@old");
+        }
+    }
+    let b = vda_plan(&v);
+    let ms = mounts(&b);
+    let is_its = |m: &String| m.contains("subvol=@old") && m.ends_with(" /mnt/bko-target");
+    assert!(ms.iter().any(is_its), "{ms:?}");
+}

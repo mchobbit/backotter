@@ -7236,8 +7236,9 @@ fn a_hidden_subvolume_made_empty_says_what_covers_it() {
 }
 
 /// `BigLinux`'s btrfs-fix: on a btrfs /boot, /boot and /usr/share/grub
-/// defragmented uncompressed once grub.cfg is written; not with an
-/// ext4 /boot, nor on another system.
+/// defragmented uncompressed once grub.cfg is written, whatever type fstab
+/// has it by; not with an ext4 /boot, nor on another system.  (A line whose
+/// subvolume was gone makes no /boot a btrfs.)
 #[test]
 fn biglinux_boot_uncompressed() {
     let big = sample::bios_mbr().replace(
@@ -7259,6 +7260,25 @@ fn biglinux_boot_uncompressed() {
     assert!(cfg < boot && boot < grub, "{bt}");
     assert!(b.stage(Stage::Boot).iter().any(|c| c.why.as_deref()
         == Some("/boot uncompressed, as BigLinux's installer leaves it (its btrfs-fix)")));
+    let auto = big.replace(boot_line, "").replace(
+        r#""type": "btrfs", "options""#,
+        r#""type": "auto", "options""#,
+    );
+    assert_eq!(text(built_from(&auto, &[]).stage(Stage::Boot)), bt);
+    // An ext4 /, and a line for a btrfs /boot whose subvolume was gone.
+    let gone = big
+        .replace(r#""file": "/boot""#, r#""file": "/""#)
+        .replace(
+            r#""file": "/", "type": "btrfs", "options": "defaults,subvol=@rootfs""#,
+            r#""file": "/boot", "type": "btrfs", "options": "nofail,subvol=@boot""#,
+        )
+        .replace(
+            r#""mounts": []"#,
+            r#""mounts": [{"target": "/data", "fstype": "btrfs", "device": "vda3", "root": "/@rootfs", "super_options": "rw,subvol=/@rootfs"}]"#,
+        );
+    let b = built_from(&gone, &[]);
+    assert!(b.notes.iter().any(|n| n.contains("didn't have either")));
+    assert!(!text(b.stage(Stage::Boot)).contains("defragment"));
     let deb = sample::bios_mbr().replace(boot_line, "");
     assert!(!text(built_from(&deb, &[]).stage(Stage::Boot)).contains("defragment"));
 }

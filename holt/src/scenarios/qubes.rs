@@ -1109,6 +1109,19 @@ fn qubes_refusals() {
     );
     check(w, "Qubes OS on btrfs");
     let mut w = v.clone();
+    let root = w.str_at(&["storage", "fstab", "0", "resolves_to"]);
+    let root = root.unwrap().to_string();
+    let dms = w.at_mut(&["storage", "dm_devices"]).unwrap();
+    let mut dms = dms.as_array_mut().unwrap().iter_mut();
+    let dm = dms.find(|d| d.get_str("name") == Some(&root)).unwrap();
+    dm.get_mut("content").unwrap().put("type", "btrfs");
+    set_in(
+        &mut w,
+        &["storage", "fstab", "0", "type"],
+        Value::from("auto"),
+    );
+    check(w, "Qubes OS on btrfs");
+    let mut w = v.clone();
     set_at(&mut w, &["os", "version_id"], Value::from("4.2"));
     check(w, "restores Qubes OS 4.3 and later only");
 }

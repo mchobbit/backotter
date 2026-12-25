@@ -701,6 +701,21 @@ fn dracut_for_an_empty_list(v: &mut Value) {
     }
 }
 
+/// Whether L, a line of fstab, can mount a btrfs by its type: `btrfs`, `auto`,
+/// or a list with either.  The caller has seen that its device has one.
+pub(crate) fn may_mount_btrfs(l: &Value) -> bool {
+    let types = l.get_str("type").unwrap_or_default();
+    types.split(',').any(|t| matches!(t, "btrfs" | "auto"))
+}
+
+/// Whether L, a line of layout V's fstab, mounts a btrfs: by its type, or
+/// by its device where that leaves it open.
+pub(crate) fn mounts_btrfs(v: &Value, l: &Value) -> bool {
+    let on = l.get_str("resolves_to").and_then(|d| device_in(v, d));
+    let is_btrfs = on.is_some_and(|d| d.str_at(&["content", "type"]) == Some("btrfs"));
+    l.get_str("type") == Some("btrfs") || is_btrfs && may_mount_btrfs(l)
+}
+
 /// The mount points of fstab's lines for the btrfs FS that name no
 /// subvolume, / first: its default subvolume is what they mount.
 pub(crate) fn mounts_of_the_default(v: &Value, fs: &Value) -> Vec<String> {
@@ -711,7 +726,7 @@ pub(crate) fn mounts_of_the_default(v: &Value, fs: &Value) -> Vec<String> {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|e| s(e, "type").as_deref() == Some("btrfs"))
+        .filter(|e| may_mount_btrfs(e))
         .filter(|e| s(e, "resolves_to").is_some_and(|d| on(&d)))
         .filter(|e| {
             !s(e, "options").is_some_and(|o| {
@@ -1962,6 +1977,29 @@ pub mod sample {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A line's type tells whether it mounts a btrfs, or its device does.
+    #[test]
+    fn which_lines_of_fstab_mount_a_btrfs() {
+        let v = crate::json::parse(&sample::bios_mbr()).unwrap();
+        let is = |ty: &str, dev: &str| {
+            let l = format!(r#"{{"type": "{ty}", "resolves_to": "{dev}"}}"#);
+            mounts_btrfs(&v, &crate::json::parse(&l).unwrap())
+        };
+        for ty in ["btrfs", "auto", "btrfs,auto", "ext4,btrfs"] {
+            assert!(is(ty, "vda3"), "{ty}");
+        }
+        assert!(is("btrfs", "sdz1"));
+        assert!(!is("auto", "vda1") && !is("auto", "sdz1") && !is("ext4,btrfs", "vda1"));
+        assert!(!is("ext4", "vda3") && !is("btrfs2", "vda3"));
+
+        let mut v = v.clone();
+        let root = v.at_mut(&["storage", "fstab", "0"]).unwrap();
+        root.put("type", "auto");
+        root.put("options", "defaults");
+        let fs = v.at(&["storage", "btrfs", "0"]).unwrap();
+        assert_eq!(mounts_of_the_default(&v, fs), ["/"]);
+    }
 
     #[test]
     fn the_schema_dump_writes_is_one_load_reads() {

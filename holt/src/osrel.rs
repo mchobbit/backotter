@@ -156,7 +156,14 @@ pub fn openindiana_release(text: &str) -> Option<OsRelease> {
 /// (initramfs-tools, GRUB through shim in EFI/debian, update-grub); while it
 /// is testing its os-release has no `VERSION_ID`, so `VERSION_CODENAME=forky`
 /// says which it is (`debian_forky`, docs/design/debian14.md); sid in forky's
-/// cycle has the same os-release and is taken as Debian 14 too.  GNU Guix System is a store system, as
+/// cycle has the same os-release and is taken as Debian 14 too.
+/// Parrot OS 7 (Debian 13 trixie with its
+/// own archive, `ID_LIKE=debian`) boots as Kali does: initramfs-tools, GRUB
+/// without shim in EFI/Parrot; its Calamares install keeps /boot inside a
+/// LUKS1 root (`GRUB_ENABLE_CRYPTODISK=y`) with btrfs @ and @home, and the
+/// crypttab key file `/crypto_keyfile.bin` in the initramfs, which load's
+/// generic LUKS steps bring back (docs/design/parrot.md); no `HoltTest`
+/// guest yet.  GNU Guix System is a store system, as
 /// NixOS is (`crate::store)`: each generation's kernel and initrd are store
 /// items that GRUB reads from /, so nothing is rebuilt, and on BIOS the
 /// source's own boot.img and core.img are written to the new disk by the
@@ -414,6 +421,12 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // archive: VERSION_ID is the snapshot's year.release (2026.3), as
     // AerynOS's is, so every snapshot (docs/design/kali.md, decision 2).
     ("kali", "*", "Kali Linux"),
+    // Parrot OS 7 "echo" (Debian 13 trixie underneath, ID_LIKE=debian, its
+    // own archive deb.parrotsec.io): VERSION_ID is the point release
+    // ("7.5"), taken by its major, so every 7.x, all on trixie.  An 8 (a new
+    // Debian base) is checked before it's claimed; never by ID_LIKE, and not
+    // 6.x (Debian 12, lorikeet), untested (docs/design/parrot.md).
+    ("parrot", "7", "Parrot OS 7"),
     // Rolling, Alpha: VERSION_ID is the daily build (202611270255), as
     // AerynOS's is a snapshot.  systemd-sysupdate with erofs /usr files on
     // a btrfs top level (crate::sysupdate): its markers, not this row, keep
@@ -816,6 +829,7 @@ pub(crate) mod tests {
         assert!(supported("pika", "4"));
         assert!(supported("anduinos", "2"));
         assert!(supported("kali", "2026.4"));
+        assert!(supported("parrot", "7.5"));
         assert!(supported("kde-linux", "202611"));
         assert!(supported("steamos", "3.7"));
         assert!(supported("org.gnome.os", "51"));
@@ -1465,10 +1479,7 @@ pub(crate) mod tests {
         assert_eq!(o.get("PRETTY_NAME"), Some("Kali GNU/Linux Rolling"));
         assert_eq!(o.get("ANSI_COLOR"), Some("1;31"));
         assert!(check_supported(Some(&o)).is_ok());
-        assert!(
-            supported_names()
-                .contains("AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14")
-        );
+        assert!(supported_names().contains("AnduinOS 2, Kali Linux, "));
         // Rolling (decision 2): every snapshot, the next year's too, and
         // one with no VERSION_ID at all.
         for v in ["2026.4", "2027.1", "2025.4"] {
@@ -1494,6 +1505,56 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&parse("ID=pentestos\nID_LIKE=\"kali debian\"\nVERSION_ID=\"2026.3\"\nVERSION_CODENAME=kali-rolling\n"))).is_err());
         // Debian testing itself (no VERSION_ID), even on Kali's codename.
         assert!(check_supported(Some(&parse("ID=debian\nVERSION_CODENAME=kali-rolling\nPRETTY_NAME=\"Debian GNU/Linux forky/sid\"\n"))).is_err());
+    }
+
+    /// Parrot OS 7.5's /etc/os-release, as the rehearsal's installed system
+    /// had it (`Parrot-home-7.5_amd64.iso`, run 3 on cinqcent, 2026-12-12;
+    /// docs/design/parrot.md).
+    pub(crate) const PARROT: &str = "PRETTY_NAME=\"Parrot Security 7.5 (echo)\"\nNAME=\"Parrot Security\"\nVERSION_ID=\"7.5\"\nVERSION=\"7.5 (echo)\"\nVERSION_CODENAME=echo\nDEBIAN_VERSION_FULL=13.6\nID=parrot\nID_LIKE=debian\nHOME_URL=\"https://www.parrotsec.org/\"\nSUPPORT_URL=\"https://www.parrotsec.org/docs\"\nBUG_REPORT_URL=\"https://gitlab.com/parrotsec/\"\n";
+
+    #[test]
+    fn parrot() {
+        let o = parse(PARROT);
+        assert_eq!(o.get("ID"), Some("parrot"));
+        assert_eq!(o.get("ID_LIKE"), Some("debian"));
+        assert_eq!(o.get("VERSION_ID"), Some("7.5"));
+        assert_eq!(o.get("VERSION_CODENAME"), Some("echo"));
+        assert_eq!(o.get("DEBIAN_VERSION_FULL"), Some("13.6"));
+        assert_eq!(o.get("PRETTY_NAME"), Some("Parrot Security 7.5 (echo)"));
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(supported("parrot", "7.5"));
+        assert!(SUPPORTED.contains(&("parrot", "7", "Parrot OS 7")));
+        // Every 7.x point release (all on trixie), and a bare 7.
+        for v in ["7.0", "7.4", "7.6", "7"] {
+            assert!(
+                check_supported(Some(&parse(
+                    &PARROT.replace("\"7.5\"", &format!("\"{v}\""))
+                )))
+                .is_ok(),
+                "{v}"
+            );
+        }
+        // Not 6.x (Debian 12) nor an 8 until it's tested, and not one
+        // without a VERSION_ID.
+        for v in ["6.4", "8.0", "8"] {
+            let e = check_supported(Some(&parse(
+                &PARROT.replace("\"7.5\"", &format!("\"{v}\"")),
+            )))
+            .unwrap_err();
+            assert!(
+                e.contains(&format!("(ID=parrot, VERSION_ID={v})")) && e.contains("Parrot OS 7"),
+                "{e}"
+            );
+        }
+        assert!(
+            check_supported(Some(&parse(&PARROT.replace("VERSION_ID=\"7.5\"\n", "")))).is_err()
+        );
+        // Not by its likeness: Debian 13's VERSION_ID under another ID that
+        // names parrot in ID_LIKE, or Parrot's own codename on Debian.
+        assert!(check_supported(Some(&parse("ID=parrot-remix\nID_LIKE=\"parrot debian\"\nVERSION_ID=\"7.5\"\nVERSION_CODENAME=echo\n"))).is_err());
+        assert!(check_supported(Some(&parse("ID=debian\nVERSION_CODENAME=echo\n"))).is_err());
+        // Debian 13 stays as it was.
+        assert!(check_supported(Some(&parse("ID=debian\nVERSION_ID=\"13\"\n"))).is_ok());
     }
 
     /// Guix System's /etc/os-release, as gnu/system.scm writes it (a link

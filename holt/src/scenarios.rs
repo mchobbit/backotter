@@ -56,6 +56,7 @@ mod obarun;
 mod openindiana;
 mod openmandriva;
 mod ostree;
+mod parrot;
 mod pclinuxos;
 mod peppermint;
 mod pikaos;

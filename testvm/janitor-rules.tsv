@@ -135,6 +135,7 @@
 /bkoscratch/kdl-k1	parked	days=2	archive-then-delete	attic	*	KDE Linux, paused to 2027-01-11
 {HOME}/backotter-work/kdl-k1-*	parked	days=2	archive-then-delete	attic
 /bkoscratch/kubuntu2604-build	parked	days=30	archive-then-delete	attic	chopin	kubuntu2604's first build (make-kubuntu.sh, 2026-12-10), not published: vm-store publish from it, or rebuild
+/bkoscratch/parrot-wt	parked	days=30	archive-then-delete	attic	*	os/parrot's rehearsal logs and parrot7, HoltTest1's unpublished guest in vms/parrot7 (make-parrot.sh, the user's choice 2026-12-12; ht1.sh HT_GUEST_DIR): the main machine publishes it or rebuilds; above /bkoscratch/*-wt, whose 21 days would take the guest
 /bkoscratch/pearos2611-build	parked	days=30	archive-then-delete	attic	chopin	pearos2611's first build (make-pearos.sh, os/pearos), until vm-store publish takes it into vms/: publish from it, or rebuild
 /bkoscratch/lubuntu-wt	parked	days=30	archive-then-delete	attic	*	os/lubuntu's farm guest build (make-lubuntu.sh: vms/lubuntu2604, its logs) and its HoltTest1 logs, not published: vm-store publish from it, or rebuild; ~/backotter-work/vms/lubuntu2604 may link here
 /bkoscratch/deepin25-stage	parked	days=30	archive-then-delete	attic	cinqcent	deepin25's farm guest folder (2026-12-14, docs/design/deepin.md "The farm guest"), behind the by-hand link ~/backotter-work/vms/deepin25 until vm-store publishes it from Chopin's vms/deepin25: then remove the link and the folder, and run vm-store link deepin25 here

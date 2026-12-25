@@ -451,55 +451,86 @@ impl std::fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
+/// How many arrays and objects may be open at once: the parser recurses, and
+/// a hostile text must not run it out of stack.
 const MAX_DEPTH: usize = 256;
 
 pub fn parse(text: &str) -> Result<Value, ParseError> {
+    // autorewritten
     let mut p = Parser {
-        s: text.as_bytes(),
-        i: 0,
+        text,
+        pos: 0,
         depth: 0,
     };
-    p.ws();
+    p.skip_space();
     let v = p.value()?;
-    p.ws();
-    if p.i != p.s.len() {
+    p.skip_space();
+    if p.pos != text.len() {
         return Err(p.err("trailing characters"));
     }
     Ok(v)
 }
 
+/// Each method that reads something starts at its first byte and leaves `pos`
+/// just after it.
 struct Parser<'a> {
-    s: &'a [u8],
-    i: usize,
+    text: &'a str,
+    /// In bytes, as `ParseError::offset`.
+    pos: usize,
     depth: usize,
 }
 
 impl Parser<'_> {
     fn err(&self, message: &'static str) -> ParseError {
         ParseError {
-            offset: self.i,
+            offset: self.pos,
             message,
         }
     }
-    fn ws(&mut self) {
-        while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.s.get(self.i) {
-            self.i += 1;
+
+    /// What is still to be read.  Bytes, as `string` steps through a
+    /// character byte by byte, and a `str` can't be cut inside one.
+    fn rest(&self) -> &[u8] {
+        &self.text.as_bytes()[self.pos..]
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.rest().first().copied()
+    }
+
+    /// Takes one byte.  `at_end` is the error when there is none.
+    fn next(&mut self, at_end: &'static str) -> Result<u8, ParseError> {
+        let c = self.peek().ok_or_else(|| self.err(at_end))?;
+        self.pos += 1;
+        Ok(c)
+    }
+
+    /// Takes TOKEN if it comes next, and says whether it did.
+    fn eat(&mut self, token: &str) -> bool {
+        let found = self.rest().starts_with(token.as_bytes());
+        if found {
+            self.pos += token.len();
+        }
+        found
+    }
+
+    fn skip_space(&mut self) {
+        while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.peek() {
+            self.pos += 1;
         }
     }
-    fn eat(&mut self, lit: &str) -> bool {
-        if self.s[self.i..].starts_with(lit.as_bytes()) {
-            self.i += lit.len();
-            true
-        } else {
-            false
-        }
-    }
+
     fn value(&mut self) -> Result<Value, ParseError> {
-        match self.s.get(self.i) {
+        // autorewritten
+        match self.peek() {
             None => Err(self.err("unexpected end")),
-            Some(b'{') => self.object(),
-            Some(b'[') => self.array(),
-            Some(b'"') => Ok(Value::Str(self.string()?)),
+            Some(b'{') => self
+                .list("}", "expected ',' or '}'", Self::member)
+                .map(Value::Obj),
+            Some(b'[') => self
+                .list("]", "expected ',' or ']'", Self::value)
+                .map(Value::Arr),
+            Some(b'"') => self.string().map(Value::Str),
             Some(b't') if self.eat("true") => Ok(Value::Bool(true)),
             Some(b'f') if self.eat("false") => Ok(Value::Bool(false)),
             Some(b'n') if self.eat("null") => Ok(Value::Null),
@@ -507,192 +538,169 @@ impl Parser<'_> {
             Some(_) => Err(self.err("unexpected character")),
         }
     }
-    fn enter(&mut self) -> Result<(), ParseError> {
+
+    /// An array or object, from its opening bracket to CLOSE.  ITEM reads one
+    /// element; UNCLOSED is the error when neither a comma nor CLOSE follows it.
+    fn list<T>(
+        &mut self,
+        close: &str,
+        unclosed: &'static str,
+        item: impl Fn(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<Vec<T>, ParseError> {
+        // autorewritten
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             return Err(self.err("nested too deeply"));
         }
-        Ok(())
-    }
-    fn object(&mut self) -> Result<Value, ParseError> {
-        self.enter()?;
-        self.i += 1;
-        let mut kv = Vec::new();
-        self.ws();
-        if self.eat("}") {
-            self.depth -= 1;
-            return Ok(Value::Obj(kv));
-        }
-        loop {
-            self.ws();
-            if self.s.get(self.i) != Some(&b'"') {
-                return Err(self.err("expected a key"));
+        self.pos += 1; // the opening bracket
+        let mut items = Vec::new();
+        self.skip_space();
+        if !self.eat(close) {
+            loop {
+                self.skip_space();
+                items.push(item(self)?);
+                self.skip_space();
+                if self.eat(close) {
+                    break;
+                }
+                if !self.eat(",") {
+                    return Err(self.err(unclosed));
+                }
             }
-            let k = self.string()?;
-            self.ws();
-            if !self.eat(":") {
-                return Err(self.err("expected ':'"));
-            }
-            self.ws();
-            let v = self.value()?;
-            kv.push((k, v));
-            self.ws();
-            if self.eat(",") {
-                continue;
-            }
-            if self.eat("}") {
-                break;
-            }
-            return Err(self.err("expected ',' or '}'"));
         }
         self.depth -= 1;
-        Ok(Value::Obj(kv))
+        Ok(items)
     }
-    fn array(&mut self) -> Result<Value, ParseError> {
-        self.enter()?;
-        self.i += 1;
-        let mut a = Vec::new();
-        self.ws();
-        if self.eat("]") {
-            self.depth -= 1;
-            return Ok(Value::Arr(a));
+
+    /// One `"key": value` of an object.
+    fn member(&mut self) -> Result<(String, Value), ParseError> {
+        // autorewritten
+        if self.peek() != Some(b'"') {
+            return Err(self.err("expected a key"));
         }
+        let key = self.string()?;
+        self.skip_space();
+        if !self.eat(":") {
+            return Err(self.err("expected ':'"));
+        }
+        self.skip_space();
+        Ok((key, self.value()?))
+    }
+
+    fn string(&mut self) -> Result<String, ParseError> {
+        // autorewritten
+        self.pos += 1; // the opening quote
+        let mut out = String::new();
         loop {
-            self.ws();
-            a.push(self.value()?);
-            self.ws();
-            if self.eat(",") {
-                continue;
+            let start = self.pos;
+            while !matches!(self.peek(), None | Some(b'"' | b'\\' | 0..0x20)) {
+                self.pos += 1;
             }
-            if self.eat("]") {
-                break;
+            out.push_str(&self.text[start..self.pos]);
+            match self.next("unterminated string")? {
+                b'"' => return Ok(out),
+                b'\\' => out.push(self.escaped_char()?),
+                _ => return Err(self.err("control character in string")),
             }
-            return Err(self.err("expected ',' or ']'"));
         }
-        self.depth -= 1;
-        Ok(Value::Arr(a))
     }
+
+    /// The character that an escape stands for, from just after its backslash.
+    fn escaped_char(&mut self) -> Result<char, ParseError> {
+        // autorewritten
+        match self.next("unterminated escape")? {
+            c @ (b'"' | b'\\' | b'/') => Ok(char::from(c)),
+            b'b' => Ok('\u{8}'),
+            b'f' => Ok('\u{c}'),
+            b'n' => Ok('\n'),
+            b'r' => Ok('\r'),
+            b't' => Ok('\t'),
+            b'u' => self.unicode_escape(),
+            _ => Err(self.err("bad escape")),
+        }
+    }
+
+    /// The rest of a `\u` escape, from its digits.  They are one UTF-16 unit:
+    /// a character past U+FFFF is two escapes, a high surrogate and a low one.
+    fn unicode_escape(&mut self) -> Result<char, ParseError> {
+        // autorewritten
+        let unit = self.hex4()?;
+        let code_point = if (0xd800..0xdc00).contains(&unit) {
+            if !self.eat("\\u") {
+                return Err(self.err("lone surrogate"));
+            }
+            let low = self.hex4()?;
+            if !(0xdc00..0xe000).contains(&low) {
+                return Err(self.err("bad surrogate pair"));
+            }
+            0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00)
+        } else {
+            unit
+        };
+        // All that isn't a character by now is a low surrogate that came first.
+        char::from_u32(code_point).ok_or_else(|| self.err("lone surrogate"))
+    }
+
     fn hex4(&mut self) -> Result<u32, ParseError> {
-        let h = self
-            .s
-            .get(self.i..self.i + 4)
+        // autorewritten
+        let digits = self
+            .rest()
+            .get(..4)
             .ok_or_else(|| self.err("short \\u escape"))?;
-        // Digits only: from_str_radix would take "+12f".
-        let n = h
-            .iter()
-            .try_fold(0, |n, &c| Some(n << 4 | char::from(c).to_digit(16)?))
-            .ok_or_else(|| self.err("bad \\u escape"))?;
-        self.i += 4;
+        // Digit by digit: from_str_radix would take "+12f".
+        let mut n = 0;
+        for &c in digits {
+            let digit = char::from(c).to_digit(16);
+            n = n * 16 + digit.ok_or_else(|| self.err("bad \\u escape"))?;
+        }
+        self.pos += 4;
         Ok(n)
     }
-    fn string(&mut self) -> Result<String, ParseError> {
-        self.i += 1; // opening quote
-        let mut out: Vec<u8> = Vec::new();
-        loop {
-            let c = *self
-                .s
-                .get(self.i)
-                .ok_or_else(|| self.err("unterminated string"))?;
-            self.i += 1;
-            match c {
-                b'"' => break,
-                b'\\' => {
-                    let e = *self
-                        .s
-                        .get(self.i)
-                        .ok_or_else(|| self.err("unterminated escape"))?;
-                    self.i += 1;
-                    let ch = match e {
-                        b'"' => '"',
-                        b'\\' => '\\',
-                        b'/' => '/',
-                        b'b' => '\u{8}',
-                        b'f' => '\u{c}',
-                        b'n' => '\n',
-                        b'r' => '\r',
-                        b't' => '\t',
-                        b'u' => {
-                            let hi = self.hex4()?;
-                            let cp = if (0xd800..0xdc00).contains(&hi) {
-                                if !self.eat("\\u") {
-                                    return Err(self.err("lone surrogate"));
-                                }
-                                let lo = self.hex4()?;
-                                if !(0xdc00..0xe000).contains(&lo) {
-                                    return Err(self.err("bad surrogate pair"));
-                                }
-                                0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00)
-                            } else if (0xdc00..0xe000).contains(&hi) {
-                                return Err(self.err("lone surrogate"));
-                            } else {
-                                hi
-                            };
-                            char::from_u32(cp).ok_or_else(|| self.err("bad code point"))?
-                        }
-                        _ => return Err(self.err("bad escape")),
-                    };
-                    let mut buf = [0u8; 4];
-                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                }
-                c if c < 0x20 => return Err(self.err("control character in string")),
-                c => out.push(c),
-            }
-        }
-        String::from_utf8(out).map_err(|_| self.err("invalid UTF-8"))
-    }
+
     fn number(&mut self) -> Result<Value, ParseError> {
-        let start = self.i;
-        if self.s.get(self.i) == Some(&b'-') {
-            self.i += 1;
-        }
-        let digits = |p: &mut Parser<'_>| {
-            let s = p.i;
-            while let Some(b'0'..=b'9') = p.s.get(p.i) {
-                p.i += 1;
-            }
-            p.i - s
-        };
-        let int_start = self.i;
-        if digits(self) == 0 {
-            return Err(self.err("expected digits"));
-        }
-        if self.s[int_start] == b'0' && self.i - int_start > 1 {
+        // autorewritten
+        let start = self.pos;
+        self.eat("-");
+        let first_digit = self.peek();
+        let whole_digits = self.digits("expected digits")?;
+        if first_digit == Some(b'0') && whole_digits > 1 {
             return Err(self.err("leading zero"));
         }
-        let mut float = false;
-        if self.s.get(self.i) == Some(&b'.') {
-            self.i += 1;
-            float = true;
-            if digits(self) == 0 {
-                return Err(self.err("expected fraction digits"));
-            }
+        if self.eat(".") {
+            self.digits("expected fraction digits")?;
         }
-        if let Some(b'e' | b'E') = self.s.get(self.i) {
-            self.i += 1;
-            float = true;
-            if let Some(b'+' | b'-') = self.s.get(self.i) {
-                self.i += 1;
+        if self.eat("e") || self.eat("E") {
+            if !self.eat("+") {
+                self.eat("-");
             }
-            if digits(self) == 0 {
-                return Err(self.err("expected exponent digits"));
-            }
+            self.digits("expected exponent digits")?;
         }
-        let text =
-            std::str::from_utf8(&self.s[start..self.i]).map_err(|_| self.err("bad number"))?;
-        if !float {
-            if let Ok(n) = text.parse::<u64>() {
-                return Ok(Value::UInt(n));
-            }
-            if let Ok(n) = text.parse::<i64>() {
-                return Ok(Value::Int(n));
-            }
+        let text = &self.text[start..self.pos];
+        if let Ok(n) = text.parse() {
+            return Ok(Value::UInt(n));
         }
+        if let Ok(n) = text.parse() {
+            return Ok(Value::Int(n));
+        }
+        // It has a fraction or an exponent, or is an integer past 64 bits.
         match text.parse::<f64>() {
             Ok(f) if f.is_finite() => Ok(Value::Float(f)),
             // Past f64 `parse` gives an infinity, which no JSON text is.
-            Ok(_) => Err(self.err("number out of range")),
-            Err(_) => Err(self.err("bad number")),
+            _ => Err(self.err("number out of range")),
         }
+    }
+
+    /// Skips a run of digits and gives its length.  MISSING is the error when
+    /// there isn't even one.
+    fn digits(&mut self, missing: &'static str) -> Result<usize, ParseError> {
+        let start = self.pos;
+        while let Some(b'0'..=b'9') = self.peek() {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err(self.err(missing));
+        }
+        Ok(self.pos - start)
     }
 }
 

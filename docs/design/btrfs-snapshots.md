@@ -466,6 +466,56 @@ There is no option for it.
 | (b) a read-only snapshot of `@home`, mounted by hand | made empty; all files written | a snapshot of `@home`; filled in place if the ID can't be kept |
 | (c) the root is itself a snapshot, after a rollback | in the main restore | the same: it is at `/` |
 
+### What is live, and what may fail
+
+The live system is restored first and must be complete.  A snapshot that fails
+must not cost it.  Live is:
+- what is mounted where the system needs it to start, whatever its record says;
+- the default subvolume, and what it is made from (a transactional system's
+  slots);
+- an unmounted snapshot below whose place something is mounted: the files of
+  what is mounted there come back only with it (the second fault, below);
+- every snapshot of a system whose tree isn't fstab's (KDE Linux, SteamOS,
+  ABRoot ...), as any of them may be a slot;
+- a snapshot that fstab mounts as what may be a part of the system (a read-only
+  `/srv/www`).  It is filled in place before any other snapshot.
+
+A writable snapshot that nothing mounts, a container's for example, isn't live
+by this.  Nor is a snapshot on an fstab line if Timeshift or snapper made it, if
+it is mounted below `/mnt` or `/media`, or if it is read-only and the line has
+`nofail` or `noauto`.  So Timeshift's at `/mnt/old` isn't live.
+
+### When a snapshot fails
+
+`Cmd::late` marks the steps of what isn't live (`load/late.rs`).  If one fails:
+- The stage goes on with the next snapshot, and `boot` still runs.
+- A failed snapshot with a mount is emptied, not deleted.  Its ID stays, and
+  fstab's line for it still mounts, so the restored system starts.  A failed one
+  without a mount is deleted.  So neither can be taken for a good one.  If that
+  fails too, the message says that what is there is not complete.
+- If the cause is lack of space (or a quota), no other snapshot is made, and
+  each of those is named as well.
+- Each is named as it fails and again at the end of the run.  The names are
+  kept in `RUN_DIR/snapshots.failed` until a restore, format or partition stage
+  runs.  While they are there, a run with `--through` (Try again) runs `restore`
+  again, though the live system's copy is complete, and `boot` after it.  A run
+  without the `restore` stage names them too.
+- The exit status is 1, as when a stage fails.  Under `--json`, `failed` has the
+  code `snapshots_failed`.
+
+Two limits:
+- If a full disk leaves no room even for an empty subvolume, one that wasn't
+  made yet isn't there, and an fstab line without `nofail` for it stops the
+  start.  The run names it all the same.
+- What isn't marked still ends the stage: the live system's own steps.
+
+**If the snapshots move to a stage after `boot`**
+(docs/design/backup-all-snapshots.md), the steps can move as they are, but the
+live tree has changed by then: `boot` writes fstab, crypttab, the initramfs, the
+boot loader's files and `/var/log/bko-holt`.  A changed UUID keeps a file's
+size, so `--clone-from` could take such a file for the backup's.  Then load must
+always read back what an archiver without the fix below cloned.
+
 ### The wrong clone source
 
 `--clone-from PATH=DIR` takes a file below DIR as the backup's if the path and
@@ -522,8 +572,8 @@ directory isn't empty.
 
 ### What was run
 
-Unit and plan tests: `load/shared/mounted_tests.rs`, and one in
-`status.rs`.  No golden plan changed.
+Unit and plan tests: `load/shared/mounted_tests.rs`, `load/late.rs`, and one
+each in `exec.rs` and `status.rs`.  No golden plan changed.
 
 The plans' own steps on a real btrfs (Copland, 2026-12-25, rustic-bko
 0.12.0+backotter.11): `@rootfs` (70 MB) with a Timeshift snapshot on an fstab
@@ -543,6 +593,10 @@ source.
 - Without the second restore, a file that `/home` hides in the root gave the
   snapshot wrong contents.  With it, all were right.
 - Restored a second time over the first: IDs kept and nothing mounted twice.
+- An archiver that failed, and a full disk: the live system stayed exact, the
+  failed snapshot was empty with its ID and still mounted.  A second restore
+  completed it.  (The steps were the plan's; a script ran them, in place of
+  `exec.rs`.)
 
 ### What is still to be checked
 

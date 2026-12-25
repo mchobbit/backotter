@@ -43,6 +43,7 @@ pub mod kdelinux;
 pub mod kernelfs;
 pub mod keptwipe;
 pub(crate) mod landing;
+pub mod late;
 pub mod layout;
 pub(crate) mod left_out;
 pub mod logcopy;
@@ -665,6 +666,8 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     as snapshots of the one before them or of the live
                     subvolume, then only their changes restored, so they
                     share their extents; needs rustic-bko's restore --exact.
+                    One that fails is left out and named, and load ends
+                    with 1; the live system is restored all the same.
                     copy: each is restored in full.  Give every stage
                     the same (format and restore must agree); to restore
                     by hand, give copy
@@ -676,8 +679,8 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     must have, else it is a plan problem
   -h, --help        show this help
 
-Exit status: 0 done, 1 a stage failed (or the text of a plan, a status or a
-run without --commit was cut short), 2 bad arguments, 3 the layout isn't one
+Exit status: 0 done, 1 a stage or a btrfs snapshot failed (or the text of a
+plan, a status or a run without --commit was cut short), 2 bad arguments, 3 the layout isn't one
 bko-holt can load, 4 plan found problems.
 ";
 

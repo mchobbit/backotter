@@ -522,6 +522,12 @@ fn names_pair(text: &str, layout: &Layout, src: &str, tgt: &str) -> bool {
     l.next() == Some(head.as_str()) && l.any(|x| x == pair)
 }
 
+/// The btrfs snapshots that the restore stage left out, as each failed, a line
+/// for each (load/late.rs).
+pub fn snapshots_failed_marker() -> String {
+    format!("{RUN_DIR}/snapshots.failed")
+}
+
 /// The copy's complete mark: see `restore_started_marker`.
 pub fn restore_done_marker() -> String {
     format!("{RUN_DIR}/restore.done")

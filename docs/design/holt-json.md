@@ -562,7 +562,7 @@ Unchanged, plus 5 under `--json` only and 6 on Haiku:
 | Exit | Meaning | Under `--json` |
 |---|---|---|
 | 0 | done (plan: no problems) | as text |
-| 1 | a stage failed; `--commit` not allowed here; another load is running (J8); or the text or document of a plan, a status or a run without `--commit`, which is its result, was cut short | `failed`, then `end` |
+| 1 | a stage failed; the live system is restored but not all of its btrfs snapshots (`snapshots_failed`); `--commit` not allowed here; another load is running (J8); or the text or document of a plan, a status or a run without `--commit`, which is its result, was cut short | `failed`, then `end` |
 | 2 | bad arguments, an unreadable layout, `BKO_HOLT_NO_COMMIT` refusing `--commit` | `bko-holt-error` |
 | 3 | a layout load can't take (not JSON, another format or schema, unsupported OS, another architecture) | `bko-holt-error` |
 | 4 | plan problems: nothing written.  Also when a stage, as its turn comes, would make anew or copy over what a restore or another backup may be in, or mount what is older than the partition stage, which an array or a container showed only once it was open, or what an assemble or format stage that stopped has left (J10, J19): the stages before it ran, and it wrote nothing | the plan with `problems`; for a writing run, `start`, `problems`, `end` (as a stage's turn comes, `problems` after its `stage`) |
@@ -2343,6 +2343,7 @@ written back").  Done's
 | `no_restored_tree` | `boot` with no restored system in the tree (`--commit`) | Try again from Restore |
 | `commit_refused` | `--commit` under `--sysroot` or not as root.  On Haiku (RT14) also a committed stage from partition on when the boot can't be told from the next (no identity at `/.bko-holt-boot-id`: `stage` partition or later), or, after partition, when the restart mark names no boot by its identity (an older bko-holt's `boot SECS`, by the clock, or a `boot_id` that is no identity): whether a restart came since can't be checked, so nothing is written, again and again; the text says to run the partition stage again from the shell (it erases the targets), restart, then go on (bko-rescue: Resume), and bko-rescue's Failure says the way on is the shell's (`REFUSED_TODO`) | internal |
 | `write_failed` | a file load writes (a record, `boot.done`, a step's file), or a stage's writes not on the disks: a syncfs or fsync error, a file system the kernel made read-only, a ZFS pool suspended (holt/src/load/settle.rs) | report |
+| `snapshots_failed` | the live system is restored, but not all of its btrfs snapshots; `text` names each and why.  It comes at the end of the run, after the last stage's `stage_done` (`boot` and `close` ran).  The same run again restores again.  Each was a `warning` as it failed (btrfs-snapshots.md, "When a snapshot fails") | the general help text; Try again from Restore |
 | `lock_held` | another load holds the lock (J8); a `start`, then this, then `end` | wait, or the shell |
 | `internal` | a panic | report |
 

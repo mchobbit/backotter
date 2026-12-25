@@ -600,14 +600,19 @@ fn what_fstab_mounts_as_a_part_is_live() {
     };
     let b = repo_plan(&by("/srv/www", ""));
     assert!(note(&b, "@b (at /srv/www)").contains("maybe as a working part"));
+    let r = b.stage(Stage::Restore);
     let (www, a) = (filled_at(&b, "@b"), filled_at(&b, "@a"));
-    assert!(www < a);
+    assert!(www < a && r[www].late.is_none() && r[a].late.is_some());
     for (place, opts) in [
         ("/media/b", ""),
         ("/srv/www", ",nofail"),
         ("/srv/www", ",noauto"),
     ] {
         let b = repo_plan(&by(place, opts));
+        assert!(
+            b.stage(Stage::Restore)[filled_at(&b, "@b")].late.is_some(),
+            "{place}{opts}"
+        );
         assert_eq!(b.mounted_later.len(), 2, "{place}{opts}");
     }
     // (Timeshift's, writable, wherever the line has it.)
@@ -618,12 +623,99 @@ fn what_fstab_mounts_as_a_part_is_live() {
     );
     let b = repo_plan(&v);
     assert_eq!(b.mounted_later.len(), 1);
+    assert!(b.stage(Stage::Restore)[filled_at(&b, TS)].late.is_some());
 }
 
 /// Where the step that fills SUB is.
 fn filled_at(b: &Built, sub: &str) -> usize {
     let its = |c: &Cmd| c.archiver && c.argv.last() == Some(&format!("{TOP}/{sub}"));
     b.stage(Stage::Restore).iter().position(its).unwrap()
+}
+
+/// Whose failure ends the stage: that of what the restored system may start
+/// from, the default subvolume and what it is made from, not another
+/// snapshot's.
+#[test]
+fn the_default_subvolume_is_live() {
+    let v = |default: u64| {
+        let mut v = layout(
+            &[
+                (258, "@s/1", 256, true),
+                (259, "@s/2", 258, true),
+                (260, "@s/3", 256, true),
+            ],
+            &[("/mnt/top", "")],
+            &[],
+        );
+        let fs = v.at_mut(&["storage", "btrfs", "0"]).unwrap();
+        fs.put(
+            "default_subvolume",
+            parse(&format!(r#"{{"id": {default}}}"#)).unwrap(),
+        );
+        v
+    };
+    let marked = |b: &Built| -> Vec<bool> {
+        let its = |n: &str| at(b, &format!("d={TOP}/@s/{n};"));
+        ["1", "2", "3"]
+            .map(|n| b.stage(Stage::Restore)[its(n)].late.is_some())
+            .to_vec()
+    };
+    assert_eq!(marked(&repo_plan(&v(5))), [true, true, true]);
+    assert_eq!(marked(&repo_plan(&v(259))), [false, false, true]);
+    // The top level's mount is for a live one too then.
+    let opens = |b: &Built| {
+        let mut its = b
+            .stage(Stage::Restore)
+            .iter()
+            .filter(|c| c.argv.first().is_some_and(|p| p == "mount"));
+        its.next().unwrap().late.is_some()
+    };
+    assert!(opens(&repo_plan(&v(5))) && !opens(&repo_plan(&v(259))));
+}
+
+/// @data is mounted below the place of @s/1, a snapshot that isn't mounted: its
+/// files come back with the snapshot's only.  The live system isn't whole
+/// without them, so a failure of that one ends the stage.
+#[test]
+fn one_with_a_mount_below_is_live() {
+    let v = layout(
+        &[
+            (257, "@home", 0, false),
+            (258, "@s", 0, false),
+            (259, "@s/1", 257, true),
+            (260, "@s/2", 257, true),
+            (261, "@data", 0, false),
+        ],
+        &[
+            ("/home", "@home"),
+            ("/snaps", "@s"),
+            ("/snaps/1/user", "@data"),
+        ],
+        &[
+            ("/home", "subvol=@home"),
+            ("/snaps", "subvol=@s"),
+            ("/snaps/1/user", "subvol=@data"),
+        ],
+    );
+    let b = repo_plan(&v);
+    let is_late = |n: &str| {
+        let its = at(&b, &format!("d={TOP}/@s/{n};"));
+        b.stage(Stage::Restore)[its].late.is_some()
+    };
+    assert!(!is_late("1") && is_late("2"));
+}
+
+/// Where the system goes by images or slots of its own, no snapshot is known
+/// not to be one: a failure ends the stage, as before.
+#[test]
+fn any_may_be_a_slot() {
+    for (os, is_late) in [("kdelinux", false), ("tumbleweed", true)] {
+        let p = format!("{}/tests/corpus/{os}/src.json", env!("CARGO_MANIFEST_DIR"));
+        let b = repo_plan(&parse(&std::fs::read_to_string(p).unwrap()).unwrap());
+        let r = b.stage(Stage::Restore);
+        assert!(text(r).contains("--clone-from"), "{os}");
+        assert_eq!(r.iter().any(|c| c.late.is_some()), is_late, "{os}");
+    }
 }
 
 /// Where a live subvolume may hold what the backup hasn't at that path: below
@@ -993,12 +1085,13 @@ fn it_is_mounted_once_it_is_there() {
 }
 
 /// The snapshot is made of the live one with its ID, also where one before it
-/// took none; an earlier attempt's is kept.  The directory it is in keeps its
-/// times.
+/// took none; an earlier attempt's is kept; one that failed is left empty, with
+/// its ID.  The directory it is in keeps its times.
 #[test]
-fn it_is_made() {
+fn it_is_made_and_emptied() {
     let plan = repo_plan(&timeshift());
     let make = step(&plan, &format!("sh {TOP}/{TS} {TOP}/@rootfs "));
+    let undo = make.late.as_ref().and_then(|l| l.undo.as_deref()).unwrap();
     let b = Bench::new("make");
     b.write("next", "256");
     b.write(&Bench::top("@rootfs/a"), "live");
@@ -1022,4 +1115,32 @@ fn it_is_made() {
     let (ok, out) = b.run(make);
     assert!(ok && out.contains("an earlier attempt's"), "{out}");
     assert_eq!(b.log("btrfs subvolume snapshot").len(), 3);
+    // Failed: emptied, and its ID stays.
+    assert!(b.run(undo).0 && kept());
+    assert!(at.exists() && !at.join("a").exists());
+    assert_eq!(id(), format!("258 {}", at.display()));
+    // Not made at all: an empty one, with the ID.
+    std::fs::remove_dir(&at).unwrap();
+    b.write("subvolumes", "");
+    b.write("next", "257");
+    b.write("no-snapshot", "");
+    assert!(!b.run(make).0);
+    assert!(b.run(undo).0 && at.exists());
+    assert_eq!(id(), format!("258 {}", at.display()));
+}
+
+/// An unmounted one that failed is taken away, with what was made in it.
+#[test]
+fn an_unmounted_one_is_taken_away() {
+    let v = layout(&[(258, "@s/1", 256, true)], &[("/mnt/top", "")], &[]);
+    let plan = repo_plan(&v);
+    let c = step(&plan, &format!("d={TOP}/@s/1;"));
+    let undo = c.late.as_ref().and_then(|l| l.undo.as_deref()).unwrap();
+    let b = Bench::new("away");
+    let at = b.path(&Bench::top("@s/1"));
+    std::fs::create_dir_all(at.join("x")).unwrap();
+    // A directory that isn't a subvolume stays.
+    assert!(b.run(undo).0 && at.exists());
+    b.write("subvolumes", &format!("{}\n", at.display()));
+    assert!(b.run(undo).0 && !at.exists() && at.parent().unwrap().exists());
 }

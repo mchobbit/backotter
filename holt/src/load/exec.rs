@@ -23,6 +23,7 @@ use super::commands::Cmd;
 use super::grubmeta;
 use super::jsonout::{self, FailFacts};
 use super::keptwipe;
+use super::late::{self, Late, Run, Turn};
 use super::layout::Layout;
 use super::status::{self, State};
 use super::treestate;
@@ -411,6 +412,23 @@ fn stderr_tail(err: &str) -> Vec<&str> {
 /// has no config file, which sits above its last 5 lines) after the
 /// status: `PROG failed (STATUS): CAUSE`.
 fn failed_text(
+    c: &Cmd,
+    prog: &str,
+    status: &std::process::ExitStatus,
+    err: &str,
+    tail: &[&str],
+) -> String {
+    let mut text = failed_as_said(c, prog, status, err, tail);
+    // (What becomes of the snapshots after it goes by that: load/late.rs.)
+    let no_space = late::no_space(err).filter(|x| c.late.is_some() && !text.contains(x));
+    if let Some(x) = no_space {
+        text.push_str(&format!("\n    {x}"));
+    }
+    text
+}
+
+/// `failed_text`, but that the disk is full where its last lines don't say it.
+fn failed_as_said(
     c: &Cmd,
     prog: &str,
     status: &std::process::ExitStatus,
@@ -1804,7 +1822,9 @@ fn run_core(
         // --through skips what's done already; --only does what it's told.
         if opts.through.is_some() {
             let (st, why) = state_of(layout, opts, sys, s);
-            if st == State::Nothing || (st == State::Done && !wiped) {
+            // (A restore that lacks snapshots: tried again.)
+            let lacks = s == Stage::Restore && snapshots_failed(sys, &mark).is_some();
+            if st == State::Nothing || (st == State::Done && !wiped && !lacks) {
                 skipped.push((s, st));
                 out += &format!("# ---- {}: {} already\n", s.name(), st_word(st));
                 ev.emit(
@@ -2325,6 +2345,7 @@ fn run_core(
         // Whether anything ran before the Nth command, but what gets load's
         // own files ready.
         let ready = |c: &Cmd| c.write.is_some() || c.argv.first().is_some_and(|p| p == "mkdir");
+        let mut late = Run::default();
         let any_before = |n: usize| cmds[..n].iter().any(|c| !c.is_note() && !ready(c));
         for (i, c) in cmds.iter().enumerate() {
             // A stop is taken between commands.
@@ -2351,6 +2372,50 @@ fn run_core(
                 n: i + 1,
                 part: part_of(c),
             };
+            if let Some(l) = &c.late {
+                let not_made = match late.turn(l) {
+                    Turn::Run => None,
+                    Turn::Skip => Some(None),
+                    Turn::Fail(why) => Some(Some(why)),
+                };
+                if let Some(why) = not_made {
+                    let line = c.shell().trim_end().replace('\n', " / ");
+                    log_line(
+                        &mut log,
+                        &format!("skipped (its snapshot isn't restored): {line}"),
+                    );
+                    // What takes it away is the command here then.
+                    if let Some(why) = why {
+                        let undo = late.fail(l, &why);
+                        if let Some(u) = undo {
+                            ev.emit(jsonout::cmd_event(
+                                s.name(),
+                                at.n,
+                                cmds.len(),
+                                u,
+                                false,
+                                None,
+                            ));
+                        }
+                        let text =
+                            snapshot_failed(&mut late, l, &why, undo, &mut log, sys, ev, &at, step);
+                        err += &format!("bko-holt load: {}: {text}\n", s.name());
+                        if undo.is_some() {
+                            ev.emit(warning_event(&at, &text));
+                            ev.emit(
+                                jsonout::event("cmd_done")
+                                    .set("stage", s.name())
+                                    .set("n", at.n)
+                                    .set("status", Value::Null)
+                                    .set("signal", Value::Null)
+                                    .set("secs", 0u64)
+                                    .build(),
+                            );
+                        }
+                    }
+                    continue;
+                }
+            }
             ev.emit(jsonout::cmd_event(
                 s.name(),
                 at.n,
@@ -2436,6 +2501,24 @@ fn run_core(
                             return (EXIT_FAILED, out, format!("bko-holt load: boot: {text}\n"));
                         }
                     }
+                }
+                // A snapshot's, with the live system there: the rest goes on.
+                Err(f)
+                    if c.late.is_some()
+                        && !f.stopped
+                        && !ev.stop_asked()
+                        && crate::sys::term_taken().is_none() =>
+                {
+                    log_line(&mut log, &format!("FAILED: {}", f.text));
+                    if let Some(l) = &c.late {
+                        let undo = late.fail(l, &f.text);
+                        let text = snapshot_failed(
+                            &mut late, l, &f.text, undo, &mut log, sys, ev, &at, step,
+                        );
+                        err += &format!("bko-holt load: {}: {text}\n", s.name());
+                        ev.emit(warning_event(&at, &text));
+                    }
+                    ev.emit(done(f.facts.status, f.facts.signal));
                 }
                 Err(f) => {
                     ev.emit(done(f.facts.status, f.facts.signal));
@@ -2533,6 +2616,13 @@ fn run_core(
             }
         }
         hook::note(|h| h.n = None);
+        if !late.failed.is_empty() {
+            let text = format!("{mark}{}", late.mark());
+            let marked = write_mark(sys, &status::snapshots_failed_marker(), &text);
+            if let Err(e) = marked {
+                log_line(&mut log, &format!("note: {e}"));
+            }
+        }
         // What the stage wrote, on the disks (settle.rs): a write the disk
         // refused in the kernel's writeback fails the stage here, not a
         // later one, before its records and marks say it's done.
@@ -2822,6 +2912,36 @@ fn run_core(
     }
     if !opts.commit {
         out += "\n# Nothing was written: add --commit to run these.\n";
+    }
+    // The snapshots that aren't there, this run's restore stage's or an
+    // earlier one's: a run that was to restore them didn't do all of it.
+    let marked = snapshots_failed(sys, &mark);
+    if let Some(lines) = marked.filter(|_| opts.commit) {
+        for l in lines.lines() {
+            err += &format!("bko-holt load: WARNING: {l}\n");
+        }
+        if stages.contains(&Stage::Restore) {
+            let n = lines.lines().count();
+            let text = format!(
+                "the live system is restored, but {n} of its btrfs snapshots' steps failed, named above; to try the snapshots again, run the restore stage again and the stages after it, as --through does"
+            );
+            log_line(&mut log, &format!("FAILED: {text}"));
+            err += &format!("bko-holt load: {text}\n");
+            err += &format!("bko-holt load: the log is {RUN_DIR}/log/load.log\n");
+            ev.fail(
+                jsonout::failed_event(
+                    Some(Stage::Restore.name()),
+                    None,
+                    FailureCode::SnapshotsFailed,
+                    None,
+                    &FailFacts::default(),
+                    &format!("{text}:\n{}", lines.trim_end()),
+                    log_at,
+                ),
+                t0,
+            );
+            return (EXIT_FAILED, out, err);
+        }
     }
     ev.end(EXIT_OK, false, t0);
     (EXIT_OK, out, err)
@@ -3686,12 +3806,58 @@ fn mark_left(sys: &Sys, marks: &[(String, String)], p: &plan::Planned) -> Result
     old.try_for_each(|f| forget_mark(sys, f))
 }
 
+/// What the restore stage of the backup and targets that MARK names
+/// (`status::restore_mark_text`) left out, a line for each snapshot.
+fn snapshots_failed(sys: &Sys, mark: &str) -> Option<String> {
+    let text = sys.read(&status::snapshots_failed_marker())?;
+    text.strip_prefix(mark).map(str::to_string)
+}
+
 /// Removes the marks of a copy begun on P's targets.
 fn forget_copy(sys: &Sys, p: &plan::Planned) {
+    let _ = forget_mark(sys, &status::snapshots_failed_marker());
     let _ = forget_mark(sys, &status::restore_started_marker());
     for m in status::disk_marked(status::COPIED, &p.mapping, &p.system, sys) {
         let _ = forget_mark(sys, &m);
     }
+}
+
+/// The step of L, a snapshot's, failed with the text WHY, or can't be run for
+/// that reason: UNDO, by STEP, takes away what was made of the snapshot, and the
+/// stage goes on.  What the run says of it.
+#[allow(clippy::too_many_arguments)] // the run's, as `step` takes them
+fn snapshot_failed(
+    late: &mut Run,
+    l: &Late,
+    why: &str,
+    undo: Option<&Cmd>,
+    log: &mut Option<std::fs::File>,
+    sys: &Sys,
+    ev: &mut Events<'_>,
+    at: &At,
+    step: Step<'_>,
+) -> String {
+    if let Some(Err(e)) = undo.map(|c| step(c, log, sys, ev, at)) {
+        late.not_taken_away(&e.text);
+    }
+    let what = l.name.as_ref().map_or_else(
+        || format!("a step for the snapshots of the btrfs {}", l.fs),
+        |n| format!("the btrfs snapshot {n}"),
+    );
+    let text = format!("WARNING: {what} failed, and the restore goes on without it: {why}");
+    log_line(log, &text);
+    text
+}
+
+/// The `warning` event of the command at AT that says TEXT.
+fn warning_event(at: &At, text: &str) -> Value {
+    jsonout::event("warning")
+        .set("stage", at.stage.name())
+        .set("n", at.n)
+        .set("source", "cmd")
+        .set("text", jsonout::clipped(text, 4096))
+        .set("item", Value::Null)
+        .build()
 }
 
 /// The restore stage ended before its copy wrote anything: its MARKS name
@@ -5661,6 +5827,190 @@ mod tests {
             .remove(0);
         t.file(&path, text);
         (t, s, l)
+    }
+
+    /// A snapshot that fails costs the live system nothing: what was made of it
+    /// is taken away, the restore stage ends, and its copy is complete; but the
+    /// run ends with status 1, naming it as it failed and again at the end, and
+    /// a run with --through restores again, though the copy is complete; one of
+    /// a later stage names it too.  Without room, no
+    /// other snapshot is made.  What fails of the live system ends the stage.
+    #[test]
+    fn a_failed_snapshot_keeps_the_live_system() {
+        let (t, s, _) = restored("load-exec-late", "/usr/sbin/rustic-bko");
+        t.file("/usr/sbin/rustic-bko", "");
+        t.file("/proc/self/mountinfo", "36 35 253:19 / /mnt/bko-target rw,relatime - btrfs /dev/vdb3 rw\n37 36 253:17 / /mnt/bko-target/boot rw,relatime - ext4 /dev/vdb1 rw\n38 36 253:19 / /mnt/bko-target/home rw,relatime - btrfs /dev/vdb3 rw\n");
+        let v = crate::load::shared::mounted_tests::two_snapshots();
+        let lay = Layout::from_json(v).unwrap();
+        let a = [
+            "--map",
+            "vda=vdb",
+            "--repo",
+            "/srv/r",
+            "--password-file",
+            "/k/pw",
+            "--only",
+            "restore",
+            "--commit",
+        ];
+        let ran = RefCell::new(Vec::new());
+        // The step that has WHAT fails, saying WHY.
+        let failing = |what: &'static str, why: &'static str| {
+            let ran = &ran;
+            ran.borrow_mut().clear();
+            move |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                let text = c.shell();
+                ran.borrow_mut().push(text.clone());
+                if text.contains(what) {
+                    Err(why.to_string())
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+        };
+        let ran_it = |what: &str| ran.borrow().iter().any(|c| c.contains(what));
+        let done = t.p(&status::restore_done_marker());
+        let marked = t.p(&status::snapshots_failed_marker());
+        let restore = [Stage::Restore];
+        let first = "latest:/mnt/a ";
+        let bad = "sh failed (exit status: 1):\n    the repository is damaged";
+        let (code, _, err) = run_with(&lay, &opts_of(&a), &s, &restore, &failing(first, bad));
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        assert!(done.exists() && marked.exists(), "{err}");
+        assert!(
+            ran_it("-mindepth 1 -delete") && ran_it("latest:/mnt/b "),
+            "{err}"
+        );
+        assert!(
+            !ran_it("sh /mnt/bko-target/mnt/a --run mount")
+                && ran_it("sh /mnt/bko-target/mnt/b --run mount")
+        );
+        assert!(ran_it("umount /run/bko-holt/btrfs/") && ran_it("atimes.before"));
+        let said = "restore: WARNING: the btrfs snapshot @a failed, and the restore goes on without it: sh failed";
+        let again = "WARNING: the btrfs snapshot @a is NOT restored, and /mnt/a is empty: sh failed (exit status: 1)\n";
+        let (x, y) = (err.find(said), err.find(again));
+        assert!(x.is_some() && x < y && !err.contains("@b"), "{err}");
+        assert!(
+            err.contains("the live system is restored, but 1 of its"),
+            "{err}"
+        );
+        // --through restores again, and says it again while it fails.
+        for mkfs in [
+            ["mke2fs", "/dev/vdb1"],
+            ["mkswap", "/dev/vdb2"],
+            ["mkfs.btrfs", "/dev/vdb3"],
+        ] {
+            mkfs_leaves(&t, &lay, &Cmd::new(&mkfs));
+        }
+        let mut through = a.to_vec();
+        through[6..8].copy_from_slice(&["--through", "restore"]);
+        let stages = [
+            Stage::Partition,
+            Stage::Assemble,
+            Stage::Format,
+            Stage::Mount,
+            Stage::Restore,
+        ];
+        let nothing = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Ok(Vec::new());
+        let o = opts_of(&through);
+        let (code, out, err) = run_with(&lay, &o, &s, &stages, &failing(first, bad));
+        assert!(out.contains("# ---- mount: done already"), "{out}{err}");
+        assert!(
+            ran_it("latest:/mnt/b ") && code == EXIT_FAILED && err.contains(again),
+            "{err}"
+        );
+        // A run without that stage names it; one onto other disks, or of
+        // another backup, doesn't.
+        let mount = opts_of(&[&a[..6], &["--only", "mount", "--commit"]].concat());
+        let (code, _, err) = run_with(&lay, &mount, &s, &[Stage::Mount], &nothing);
+        assert!(code == EXIT_OK && err.contains(again), "{err}");
+        let of_this = std::fs::read_to_string(&marked).unwrap();
+        std::fs::write(
+            &marked,
+            of_this.replacen("target vda vdb", "target vda vdc", 1),
+        )
+        .unwrap();
+        let (code, _, err) = run_with(&lay, &mount, &s, &[Stage::Mount], &nothing);
+        assert!(code == EXIT_OK && !err.contains("@a"), "{err}");
+        std::fs::write(&marked, of_this).unwrap();
+        // Made at last: done, and skipped from then on.
+        let (code, _, err) = run_with(&lay, &o, &s, &stages, &nothing);
+        assert!(code == EXIT_OK && !marked.exists(), "{err}");
+        let (code, out, err) = run_with(&lay, &o, &s, &stages, &nothing);
+        assert!(out.contains("# ---- restore: done already"), "{out}{err}");
+        assert_eq!(code, EXIT_OK, "{err}");
+        // Without room: the other isn't begun, but left empty too.
+        let full = "sh failed (exit status: 1):\n    btrfs: No space left on device";
+        let (code, _, err) = run_with(&lay, &opts_of(&a), &s, &restore, &failing(first, full));
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        assert!(done.exists() && !ran_it("latest:/mnt/b "), "{err}");
+        assert_eq!(
+            ran.borrow()
+                .iter()
+                .filter(|c| c.contains("-mindepth 1 -delete"))
+                .count(),
+            2
+        );
+        assert!(
+            err.contains(
+                "snapshot @b is NOT restored, and /mnt/b is empty: not made, as there was no room"
+            ),
+            "{err}"
+        );
+        // Under --json: each event in its place, then `failed`, `end`.
+        let mut j = a.to_vec();
+        j.push("--json");
+        let never = || false;
+        let step = failing(first, full);
+        let jstep =
+            |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys, _: &mut Events<'_>, _: &At| {
+                step(c, &mut None, &s).map_err(StepFail::of_text)
+            };
+        let (code, evs, _) = events_with(&lay, &j, &s, &restore, &jstep, &never);
+        assert_eq!(code, EXIT_FAILED);
+        assert_order(&evs);
+        assert_eq!(of_kind(&evs, "warning").len(), 2);
+        let n = names(&evs);
+        assert_eq!(n[n.len() - 3..], ["stage_done", "failed", "end"]);
+        let f = &evs[evs.len() - 2];
+        assert_eq!(f.get_str("code"), Some("snapshots_failed"));
+        assert!(
+            f.get_str("text")
+                .is_some_and(|x| x.contains("@a") && x.contains("@b"))
+        );
+        // Not taken away: that is said.
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            let fails = [first, "-mindepth 1 -delete"]
+                .iter()
+                .any(|x| c.shell().contains(x));
+            if fails {
+                Err("sh failed".to_string())
+            } else {
+                Ok(Vec::new())
+            }
+        };
+        let (_, _, err) = run_with(&lay, &opts_of(&a), &s, &restore, &step);
+        assert!(
+            err.contains("what is there of it is NOT complete and must be deleted"),
+            "{err}"
+        );
+        // The live system's failure ends the stage, with no snapshot made.
+        let live = " latest /mnt/bko-target";
+        let (code, _, err) = run_with(&lay, &opts_of(&a), &s, &restore, &failing(live, bad));
+        assert!(
+            code == EXIT_FAILED && !done.exists() && !marked.exists(),
+            "{err}"
+        );
+        assert!(
+            !ran_it("latest:/mnt/") && !err.contains("snapshot @"),
+            "{err}"
+        );
+        // All of them made: a success.
+        let (code, _, err) = run_with(&lay, &opts_of(&a), &s, &restore, &nothing);
+        assert!(
+            code == EXIT_OK && done.exists() && !marked.exists(),
+            "{err}"
+        );
     }
 
     /// Under --json, --through skips restore only with this session's

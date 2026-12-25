@@ -588,23 +588,22 @@ fn records_7a_latin1_ext_label() {
 /// under it land on the file system below.
 #[test]
 fn records_7b_latin1_mount_point() {
-    let uuid = format!("UUID={DATA_UUID}");
+    // autorewritten
+    let spec = format!("UUID={DATA_UUID}");
+    let lossy = |s: &String| s.contains('\u{fffd}');
     for point in [&b"/srv/donnees"[..], b"/srv/donn\xe9es"] {
-        let t = ext_data_tree(b"data", uuid.as_bytes(), point);
+        let t = ext_data_tree(b"data", spec.as_bytes(), point);
         let v = run(&t, true, bios_btrfs_runner());
         let b = plan(&v, &[("vda", "vdx"), ("vdc", "vdy")]);
-        let m = cmds(&b, Stage::Mount, "mount")
+        let mount = cmds(&b, Stage::Mount, "mount")
             .find(|c| c.argv.iter().any(|a| a == "/dev/vdy"))
             .unwrap_or_else(|| panic!("no mount of /dev/vdy: {:?}", b.stage(Stage::Mount)));
-        let dir = m.argv.last().map(String::as_str).unwrap_or_default();
-        let told = said(&v, &b)
-            .iter()
-            .any(|x| x.contains("UTF-8") || x.contains('\u{fffd}'));
+        let dir = mount.argv.last().unwrap();
+        let texts = said(&v, &b);
         assert!(
-            !dir.contains('\u{fffd}') || told,
-            "source mount point {:?}: mounted at {dir:?}, and nothing says so\nsaid {:#?}",
-            point.escape_ascii().to_string(),
-            said(&v, &b)
+            !lossy(dir) || texts.iter().any(|x| lossy(x) || x.contains("UTF-8")),
+            "source mount point \"{}\": mounted at {dir:?}, and nothing says so\nsaid {texts:#?}",
+            point.escape_ascii()
         );
     }
 }

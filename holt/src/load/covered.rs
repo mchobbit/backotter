@@ -45,7 +45,6 @@
 
 use super::codes::{Note, NoteCode};
 use super::commands::{Builder, Cmd};
-use super::elsewhere::skips;
 use super::landing::{Goes, Landing, There, Told};
 use super::shared::under_dir;
 use super::unbacked::{Lack, Unbacked};
@@ -241,7 +240,8 @@ impl Builder<'_> {
         let mut devs = of("fstab", "resolves_to").chain(of("mounts", "device"));
         let d = devs.find(|d| self.names.dev(d).as_deref() == Some(what))?;
         let name = self.lv_name(d).unwrap_or_else(|| d.to_string());
-        if c.argv.iter().any(|a| a == "btrfs") {
+        let content = self.layout.content(d);
+        if content.and_then(|c| c.get_str("type")) == Some("btrfs") {
             let sv = covered::subvol_by(v, d, opts);
             if !sv.is_empty() {
                 return Some((format!("subvolume {sv} of {name}"), Some(d)));
@@ -663,7 +663,7 @@ impl Builder<'_> {
         let gnome = super::gnomeos::of(v).is_some();
         let fstab = v.arr_at(&["storage", "fstab"]);
         let line = |p: &Place<'_>, of: &dyn Fn(&Value) -> bool| {
-            let mut lines = fstab.iter().filter(|l| !gnome && !skips(l));
+            let mut lines = fstab.iter().filter(|l| !gnome && !self.skips(l));
             lines.any(|l| l.get_str("file").map(trim) == Some(p.path) && of(l))
         };
         // (Else load/unlisted.rs says why nothing is mounted there, and GNOME

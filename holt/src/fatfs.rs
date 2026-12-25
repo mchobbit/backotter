@@ -181,140 +181,153 @@ pub fn boot_ids(b: &[u8]) -> (Option<u32>, Option<String>) {
 /// 128 KiB of it; a FAT32 of 2 TiB with 32 KiB clusters 256 MiB).
 const FAT_MAX: u64 = 16 << 20;
 
-/// The most `read_chain` reads at once.
-const RUN_MAX: usize = 1 << 20;
+/// The most `read_chain` reads at once: two of the largest clusters.
+const RUN_MAX: u64 = 1 << 20;
 
 impl Volume<'_> {
+    /// The first FAT, read when first asked for.  A failure is kept too: it
+    /// isn't tried again.
     fn fat(&self) -> Result<&[u8], String> {
-        let r = self.fat.get_or_init(|| {
-            let need = match self.kind {
-                Kind::Fat12 => (u64::from(self.clusters) + 2) * 3 / 2 + 1,
-                Kind::Fat16 => (u64::from(self.clusters) + 2) * 2,
-                Kind::Fat32 => (u64::from(self.clusters) + 2) * 4,
-            }
-            .min(self.fat_bytes);
-            if need > FAT_MAX {
-                return Err(format!(
-                    "its FAT is {need} bytes, more than this reads ({FAT_MAX})"
-                ));
-            }
-            self.src
-                .read_exact_at(self.fat_start, need as usize)
-                .ok_or_else(|| "its FAT can't be read".to_string())
-        });
-        r.as_deref().map_err(Clone::clone)
+        self.fat
+            .get_or_init(|| self.read_first_fat())
+            .as_deref()
+            .map_err(Clone::clone)
     }
 
-    /// The cluster after C in its chain: None at the chain's end.  A free,
-    /// bad or out-of-range entry is an error: a chain never reaches one.
-    fn next(&self, c: u32) -> Result<Option<u32>, String> {
-        let fat = self.fat()?;
-        let i = c as usize;
-        let v = match self.kind {
-            Kind::Fat12 => {
-                let o = i + i / 2;
-                let x = u32::from(le16(fat, o));
-                if o + 2 > fat.len() {
-                    return Err("a cluster chain leaves the FAT".into());
-                }
-                if i % 2 == 0 { x & 0xfff } else { x >> 4 }
-            }
-            Kind::Fat16 => {
-                if i * 2 + 2 > fat.len() {
-                    return Err("a cluster chain leaves the FAT".into());
-                }
-                u32::from(le16(fat, i * 2))
-            }
-            Kind::Fat32 => {
-                if i * 4 + 4 > fat.len() {
-                    return Err("a cluster chain leaves the FAT".into());
-                }
-                le32(fat, i * 4) & 0x0fff_ffff
-            }
+    /// The first FAT, as much of it as the clusters have entries.
+    fn read_first_fat(&self) -> Result<Vec<u8>, String> {
+        // autorewritten
+        // Entries 0 and 1 are no cluster's.
+        let entries = u64::from(self.clusters) + 2;
+        let need = match self.kind {
+            Kind::Fat12 => entries * 3 / 2 + 1,
+            Kind::Fat16 => entries * 2,
+            Kind::Fat32 => entries * 4,
         };
-        let end = match self.kind {
-            Kind::Fat12 => 0xff8,
-            Kind::Fat16 => 0xfff8,
-            Kind::Fat32 => 0x0fff_fff8,
-        };
-        if v >= end {
-            return Ok(None);
-        }
-        if v < 2 || v > self.clusters + 1 {
+        let need = need.min(self.fat_bytes);
+        if need > FAT_MAX {
             return Err(format!(
-                "cluster {c}'s FAT entry ({v:#x}) is free, bad or past the volume's end"
+                "its FAT is {need} bytes, more than this reads ({FAT_MAX})"
             ));
         }
-        Ok(Some(v))
+        self.src
+            .read_exact_at(self.fat_start, need as usize)
+            .ok_or_else(|| "its FAT can't be read".into())
+    }
+
+    /// Whether the volume has a cluster C: they are numbered from 2.
+    fn has_cluster(&self, c: u32) -> bool {
+        (2..=self.clusters + 1).contains(&c)
+    }
+
+    /// The cluster after C, one the volume has, in its chain: None at the
+    /// chain's end.  A free, bad or out-of-range entry is an error: a chain
+    /// never reaches one.
+    fn next(&self, c: u32) -> Result<Option<u32>, String> {
+        // autorewritten
+        let fat = self.fat()?;
+        let i = c as usize;
+        // C's entry is inside the FAT: `open` checked that every cluster's
+        // is.  (Past its end le16 and le32 would give 0, a free cluster.)
+        let (entry, end_mark) = match self.kind {
+            Kind::Fat12 => {
+                // Two entries share three bytes: the even one has the low bits.
+                let bits = u32::from(le16(fat, i + i / 2));
+                let entry = if i % 2 == 0 { bits & 0xfff } else { bits >> 4 };
+                (entry, 0xff8)
+            }
+            Kind::Fat16 => (u32::from(le16(fat, i * 2)), 0xfff8),
+            // The top four bits are reserved.
+            Kind::Fat32 => (le32(fat, i * 4) & 0x0fff_ffff, 0x0fff_fff8),
+        };
+        if entry >= end_mark {
+            Ok(None)
+        } else if self.has_cluster(entry) {
+            Ok(Some(entry))
+        } else {
+            Err(format!(
+                "cluster {c}'s FAT entry ({entry:#x}) is free, bad or past the volume's end"
+            ))
+        }
     }
 
     /// The clusters of the chain from FIRST, at most MAX of them.
     fn chain(&self, first: u32, max: u64) -> Result<Vec<u32>, String> {
-        if first < 2 || first > self.clusters + 1 {
+        // autorewritten
+        if !self.has_cluster(first) {
             return Err(format!(
                 "a file starts at cluster {first}, which the volume hasn't"
             ));
         }
-        let mut out = vec![first];
-        let mut c = first;
-        while let Some(n) = self.next(c)? {
-            // Longer than the volume has clusters: it loops.
-            if out.len() as u64 >= max || out.len() > self.clusters as usize {
+        // A chain with more clusters than the volume must loop.
+        let max = max.min(u64::from(self.clusters));
+        let mut chain = vec![first];
+        let mut last = first;
+        while let Some(next) = self.next(last)? {
+            if chain.len() as u64 >= max {
                 return Err("a cluster chain is longer than its file, or loops".into());
             }
-            out.push(n);
-            c = n;
+            chain.push(next);
+            last = next;
         }
-        Ok(out)
+        Ok(chain)
     }
 
+    /// Where cluster C (2 or more) starts.
     fn cluster_offset(&self, c: u32) -> u64 {
         self.data_start + u64::from(c - 2) * self.cluster_bytes
     }
 
+    /// The bytes of the chain from FIRST, at most `MAX_CLUSTERS` long.
+    ///
     /// Each run of adjacent clusters is one read, up to `RUN_MAX` bytes: on a
     /// BSD's or illumos' raw device, with no readahead, a 64 MiB
     /// system.json read a cluster at a time is 16384 USB reads.
     fn read_chain(&self, first: u32, max_clusters: u64) -> Result<Vec<u8>, String> {
+        // autorewritten
+        let chain = self.chain(first, max_clusters)?;
+        let run_max = (RUN_MAX / self.cluster_bytes) as u32;
         let mut out = Vec::new();
-        for (c, n) in runs(
-            &self.chain(first, max_clusters)?,
-            (RUN_MAX as u64 / self.cluster_bytes).max(1) as u32,
-        ) {
-            let b = self
+        for (c, count) in runs(&chain, run_max) {
+            let len = u64::from(count) * self.cluster_bytes;
+            let run = self
                 .src
-                .read_exact_at(
-                    self.cluster_offset(c),
-                    n as usize * self.cluster_bytes as usize,
-                )
+                .read_exact_at(self.cluster_offset(c), len as usize)
                 .ok_or_else(|| format!("cluster {c} can't be read"))?;
-            out.extend_from_slice(&b);
+            out.extend_from_slice(&run);
         }
         Ok(out)
     }
 
+    /// The root directory's bytes: a chain on FAT32, else at a fixed place.
     fn root_bytes(&self) -> Result<Vec<u8>, String> {
         if self.kind == Kind::Fat32 {
+            // One cluster more than the limit fills, so that `read_dir` sees
+            // a directory just past it and says so.
             let max = (DIR_ENTRIES_MAX as u64 * 32).div_ceil(self.cluster_bytes) + 1;
             return self.read_chain(self.root_cluster, max);
         }
+        let (offset, len) = self.root;
         self.src
-            .read_exact_at(self.root.0, self.root.1 as usize)
-            .ok_or_else(|| "the root directory can't be read".to_string())
+            .read_exact_at(offset, len as usize)
+            .ok_or_else(|| "the root directory can't be read".into())
     }
 }
 
 /// CHAIN as runs of adjacent clusters (the first, how many), each at most
 /// MAX long.
 fn runs(chain: &[u32], max: u32) -> Vec<(u32, u32)> {
-    let mut out: Vec<(u32, u32)> = Vec::new();
+    // autorewritten
+    let mut runs: Vec<(u32, u32)> = Vec::new();
     for &c in chain {
-        match out.last_mut() {
-            Some((s, n)) if *n < max && u64::from(*s) + u64::from(*n) == u64::from(c) => *n += 1,
-            _ => out.push((c, 1)),
+        match runs.last_mut() {
+            Some((first, count)) if *count < max && first.checked_add(*count) == Some(c) => {
+                *count += 1;
+            }
+            _ => runs.push((c, 1)),
         }
     }
-    out
+    runs
 }
 
 // --- Directories and files ---------------------------------------------------

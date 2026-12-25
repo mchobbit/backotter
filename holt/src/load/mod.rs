@@ -661,9 +661,10 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     It changes how fast the restore goes, not what it writes
   --btrfs-snapshots shared|copy
                     shared (the default): btrfs snapshots in the backup
-                    (snapper's) are made as snapshots of the one before
-                    them, then only their changes restored, so they share
-                    their extents; needs rustic-bko's restore --exact.
+                    (snapper's, or a mounted one of Timeshift's) are made
+                    as snapshots of the one before them or of the live
+                    subvolume, then only their changes restored, so they
+                    share their extents; needs rustic-bko's restore --exact.
                     copy: each is restored in full.  Give every stage
                     the same (format and restore must agree); to restore
                     by hand, give copy

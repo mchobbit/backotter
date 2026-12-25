@@ -635,6 +635,51 @@ impl Builder<'_> {
             .is_some_and(|p| self.stays_at(p))
     }
 
+    /// Why the backup may not have all of the files of M, a mount of the btrfs on
+    /// DEVS, at its mount point, or something else's with them; None: it has.
+    /// By the dump as it is, not by load's copy, which hidden mounts aren't in.
+    pub(crate) fn not_held(&self, devs: &[String], m: &shared::Mount) -> Option<String> {
+        let (v, at) = (&self.dumped.v, trim(&m.target));
+        if super::ostree::of(v).is_some() {
+            return Some(
+                "on an ostree system load doesn't share a mounted snapshot's files".into(),
+            );
+        }
+        let device = |e: &Value| {
+            e.get_str("device")
+                .is_some_and(|d| devs.iter().any(|x| x == d))
+        };
+        let mut sources = v.arr_at(&["storage", "backup_sources"]).iter();
+        let is_there = |e: &&Value| e.get_str("path").map(trim) == Some(at);
+        let read = sources.find(is_there).filter(|e| {
+            device(e) && e.get_str("subvol").map(covered::bare).as_deref() == Some(&m.subvol)
+        });
+        let Some(from) = read.and_then(|e| e.get_str("from")).map(trim) else {
+            return Some("the dump doesn't say that the backup read it there".into());
+        };
+        let entries = v.arr_at(&["storage", "mounts"]);
+        let mut its = entries.iter().enumerate().filter(|(_, e)| {
+            // (What an automount shows is mounted over it.)
+            target(e) == from && e.get_str("fstype") != Some("autofs")
+        });
+        let is_it = |e: &Value| {
+            device(e) && is_whole(e) && covered::subvol(e).as_deref() == Some(&m.subvol)
+        };
+        let known = match (its.next(), its.next()) {
+            (Some((i, e)), None) if is_it(e) => Some((i, e)),
+            _ => None,
+        };
+        let Some((i, e)) = known else {
+            return Some("the dump doesn't show it alone mounted there".into());
+        };
+        let device = e.get_str("device").unwrap_or_default();
+        let is_hidden = self.is_hidden_at(from, device)
+            || self.is_moved(device, Some(&m.subvol))
+            || self.stays_at(at)
+            || covered::is_older(v) && in_doubt(v, i);
+        is_hidden.then(|| "another mount hid it when backed up, or may have".into())
+    }
+
     /// Whether the restore mounts another filesystem at AT, though the backup has
     /// the files of one of `moved` there, that of ITS (`Unlisted::identity`).
     pub(crate) fn has_another(&self, (device, subvol): &(String, String), at: &str) -> bool {

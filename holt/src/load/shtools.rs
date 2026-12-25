@@ -102,6 +102,10 @@ const VARIABLES: &[&str] = &["$l", "\"$l\"", "\"${BKO_HOLT:-bko-holt}\""];
 /// A script's own arguments, as a command of it.
 const ARGS: &str = "\"$@\"";
 
+/// What stands before the command that a script runs as its `"$@"`, once it has
+/// taken its own arguments off, and this with them.
+pub(crate) const RUN: &str = "--run";
+
 /// The tools C's scripts can't do without, each once.
 pub(crate) fn needed(c: &Cmd) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -171,8 +175,11 @@ fn in_script(script: &str, args: &[String], out: &mut Vec<String>) {
     for w in r.words {
         if w == ARGS {
             // Behind what the script takes off them first (a disk, the
-            // target), the chroot's is the only command.
-            let from = args.iter().position(|a| a == "chroot").unwrap_or(0);
+            // target), the chroot's is the only command, but where `RUN`
+            // says where it is.
+            let run = args.iter().position(|a| a == RUN).map(|i| i + 1);
+            let chroot = || args.iter().position(|a| a == "chroot");
+            let from = run.or_else(chroot).unwrap_or(0);
             in_argv(&args[from..], out);
         } else if !r.functions.contains(&w) {
             out.push(w);

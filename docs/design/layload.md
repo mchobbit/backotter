@@ -572,7 +572,8 @@ live on.
   one a snapshot of the one before it and restores only its changes, so they
   share their extents; quotas go on after them
   (docs/design/btrfs-snapshots.md; `--btrfs-snapshots copy` restores each in
-  full instead).  Timeshift's snapshots (`timeshift-btrfs/snapshots/NAME/@*`
+  full instead).  So does a snapshot with a mount of its own, which `restore`
+  then mounts.  Timeshift's snapshots (`timeshift-btrfs/snapshots/NAME/@*`
   at the top level, where no mount reaches them: BigLinux,
   docs/design/biglinux.md) are outside the backup, so they are not made
   (an empty one would only be deleted by Timeshift as incomplete); the

@@ -4,6 +4,7 @@
 //! main restore leaves out, and the IDs they get.  Pure: the commands are
 //! commands.rs's.
 
+use crate::covered::trim;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A subvolume, as the layout lists it.
@@ -51,6 +52,46 @@ pub struct Shared {
     /// `/etc`, one per slot: docs/design/aeon.md): made right after it,
     /// parents first, and filled by its restore.
     pub children: Vec<Child>,
+    /// It has a mount of its own (`Own`), at `backup`: the restore stage
+    /// mounts it there once it is made.
+    pub mounted: bool,
+}
+
+/// A mounted snapshot: a subvolume with a mount of its own that is a copy of
+/// a live one (docs/design/btrfs-snapshots.md, "Mounted snapshots").
+#[derive(Debug, Clone, PartialEq)]
+pub struct Own {
+    pub path: String,
+    /// The source's ID.
+    pub id: Option<u64>,
+    /// Its mount point, where the backup holds its contents.
+    pub at: String,
+    /// The live subvolume it is made from, and may clone from: its mount
+    /// point and its path.
+    pub live: (String, String),
+    pub readonly: bool,
+    /// Maybe a working part of the system (`Facts::is_part`).
+    pub is_part: bool,
+}
+
+/// What `mounted_snapshots` has to know of the system besides its subvolumes
+/// and mounts.
+pub struct Facts<'a> {
+    /// Every subvolume the layout lists, those load doesn't make included:
+    /// the links between snapshots run through them too.
+    pub all: &'a [Sub],
+    /// Whether the system needs what is mounted at a place to start (`/`,
+    /// /usr): never a snapshot to make later, whatever its record says.
+    pub is_needed: &'a dyn Fn(&str) -> bool,
+    /// Why the backup may not hold a mounted subvolume's own files, all of
+    /// them, at its mount point; None: it does.
+    pub not_held: &'a dyn Fn(&Mount) -> Option<String>,
+    /// Whether fstab mounts it as what may be a working part of the system, a
+    /// read-only /srv/www: restored with the live subvolumes then, before
+    /// any snapshot, so filled in place.
+    pub is_part: &'a dyn Fn(&Own) -> bool,
+    /// What goes by a mounted snapshot's ID, so that it has to keep it.
+    pub needs_id: &'a dyn Fn(&Own) -> Option<String>,
 }
 
 /// A subvolume nested in a shared snapshot that is a snapper slot.  Its
@@ -90,6 +131,16 @@ pub struct Plan {
     /// which is the source's ID order but after a rollback, and the
     /// families interleaved by source ID, each after its base.
     pub shared: Vec<Shared>,
+    /// The mounted snapshots that, made again as snapshots, would lose an ID
+    /// something goes by: made by format and mounted by the mount stage, as
+    /// any subvolume, and filled by the restore stage before `shared`,
+    /// cloning what the live subvolume has.
+    pub filled: Vec<Own>,
+    /// The filesystem's mounts, as `plan_among` was given them.
+    pub mounts: Vec<Mount>,
+    /// The main restore may write a live subvolume's files from two places
+    /// of the backup (an alias that isn't left out).
+    pub written_twice: bool,
     pub notes: Vec<String>,
 }
 
@@ -147,12 +198,94 @@ impl Plan {
             .iter()
             .flat_map(|a| alias_globs(a, &self.mount_points))
             .collect();
+        for s in &self.shared {
+            let at = glob_literal(&s.backup);
+            // One mounted later: not its directory either, which would go on
+            // the directory of the filesystem below.
+            if s.mounted {
+                g.push(format!("!{at}"));
+            }
+            g.push(format!("!{at}/**"));
+        }
         g.extend(
-            self.shared
+            self.filled
                 .iter()
-                .map(|s| format!("!{}/**", glob_literal(&s.backup))),
+                .map(|f| format!("!{}/**", glob_literal(&f.at))),
         );
         g
+    }
+
+    /// The mounted snapshot that the restore stage makes, and so mounts, at
+    /// the mount point AT.
+    pub fn made_later_at(&self, at: &str) -> Option<&Shared> {
+        self.shared
+            .iter()
+            .find(|s| s.mounted && trim(&s.backup) == trim(at))
+    }
+
+    /// The paths from the top level, in the live subvolume LIVE (its mount
+    /// point and path), at and below which it may hold something else than
+    /// the backup has there, so that the archiver could take a wrong file
+    /// for one to clone (`clone_sources` goes by path and size): under
+    /// another mount, and where GLOBS, the main restore's, leave something
+    /// out.  There the main restore writes nothing from the path that the
+    /// archiver goes by, and what is there came another way (an alias's
+    /// mount points, let through).  For the snapshot ME, which the archiver
+    /// itself passes over.  `MOUNT_POINTS`: the mount stage's, as paths of the
+    /// restored system.  None: it can't be told.
+    pub fn unsure_places(
+        &self,
+        live: &(String, String),
+        me: &str,
+        mount_points: &[String],
+        globs: &[String],
+    ) -> Option<Vec<String>> {
+        let (at, sub) = (trim(&live.0), live.1.as_str());
+        let own = |p: &str| {
+            self.shared.iter().any(|s| s.mounted && s.path == p)
+                || self.filled.iter().any(|f| f.path == p)
+        };
+        // Written from two places: a subvolume of the region mounted twice.
+        let twice = self.mounts.iter().any(|m| {
+            let same = self.mounts.iter().filter(|o| o.subvol == m.subvol);
+            under(&m.subvol, sub) && !own(&m.subvol) && same.count() > 1
+        });
+        if twice || self.written_twice {
+            return None;
+        }
+        let points = self.mount_points.iter().chain(mount_points);
+        let mut at_risk: BTreeSet<String> = points.map(|p| trim(p).to_string()).collect();
+        for g in globs.iter().filter_map(|g| g.strip_prefix('!')) {
+            let p = literal(g.strip_suffix("/**").unwrap_or(g))?;
+            // The live subvolume itself left out, or what it lies in.
+            if under_dir(at, trim(&p)) {
+                return None;
+            }
+            at_risk.insert(trim(&p).to_string());
+        }
+        let mut out: BTreeSet<String> = BTreeSet::new();
+        for p in at_risk.iter().filter(|p| *p != at && under_dir(p, at)) {
+            let rest = p[at.trim_end_matches('/').len()..].trim_start_matches('/');
+            let here = join_sub(sub, rest);
+            // What is mounted there is the subvolume that lies there.
+            let its_place = |m: &Mount| trim(&m.target) == p && m.subvol == here;
+            // Another snapshot's place: nothing is there before it is made,
+            // and it is made exact from there after.  A mounted one's files
+            // are read at its mount point: the same if nothing could write
+            // to it.
+            let made = |s: &Shared| under(&here, &s.path) && (!s.mounted || s.readonly);
+            let filled = |f: &Own| under(&here, &f.path) && f.readonly;
+            let is_sure = under(&here, me)
+                || self.mounts.iter().any(its_place)
+                || self.shared.iter().any(made)
+                || self.filled.iter().any(filled);
+            if !is_sure {
+                out.insert(here);
+            }
+        }
+        let all = out.clone();
+        out.retain(|p| !all.iter().any(|o| o != p && under(p, o)));
+        Some(out.into_iter().collect())
     }
 
     /// Whether `globs` lets a path through again (a glob without `!`).
@@ -322,6 +455,21 @@ pub(crate) fn glob_literal(path: &str) -> String {
     out
 }
 
+/// The path that the pattern P alone matches (`glob_literal`'s inverse); None:
+/// it isn't one path's.
+fn literal(p: &str) -> Option<String> {
+    let mut out = String::with_capacity(p.len());
+    let mut cs = p.chars();
+    while let Some(c) = cs.next() {
+        match c {
+            '\\' => out.push(cs.next()?),
+            '*' | '?' | '[' | ']' | '{' | '}' => return None,
+            c => out.push(c),
+        }
+    }
+    out.starts_with('/').then_some(out)
+}
+
 /// The mount points among MOUNT_POINTS strictly below the alias ALIAS:
 /// the backup holds there what was mounted there, another filesystem or
 /// another subvolume, not the aliased subvolume's files (audit meta-1).
@@ -390,6 +538,15 @@ fn join(target: &str, rest: &str) -> String {
         format!("/{rest}")
     } else {
         format!("{target}/{rest}")
+    }
+}
+
+/// REST below the subvolume OUTER, as a path from the top level.
+fn join_sub(outer: &str, rest: &str) -> String {
+    if outer.is_empty() {
+        rest.to_string()
+    } else {
+        format!("{outer}/{rest}")
     }
 }
 
@@ -532,6 +689,12 @@ pub fn plan(subs: &[Sub], mounts: &[Mount]) -> Plan {
 /// a path another filesystem covers holds its files, not a subvolume's),
 /// and the IDs everything gets.
 pub fn plan_among(subs: &[Sub], mounts: &[Mount], others: &[String]) -> Plan {
+    plan_making(subs, mounts, others, &[])
+}
+
+/// `plan_among`, with the mounted snapshots OWN made after the main restore
+/// too, each from its live subvolume.
+fn plan_making(subs: &[Sub], mounts: &[Mount], others: &[String], own: &[Own]) -> Plan {
     let mount_points: BTreeSet<String> = mounts
         .iter()
         .map(|m| m.target.clone())
@@ -541,16 +704,24 @@ pub fn plan_among(subs: &[Sub], mounts: &[Mount], others: &[String]) -> Plan {
         aliases: aliases(mounts, others),
         alias_mounts: alias_mounts(mounts, others),
         mount_points: mount_points.into_iter().collect(),
+        mounts: mounts.to_vec(),
         ..Plan::default()
     };
-    let mounted: BTreeSet<&str> = mounts.iter().map(|m| m.subvol.as_str()).collect();
+    // Those the main restore fills: the mounted ones but OWN.
+    let is_own = |p: &str| own.iter().any(|o| o.path == p);
+    let has_mount = |p: &str| mounts.iter().any(|m| m.subvol == p);
+    let mounted: BTreeSet<&str> = mounts
+        .iter()
+        .map(|m| m.subvol.as_str())
+        .filter(|p| !is_own(p))
+        .collect();
     let by_uuid: BTreeMap<&str, &Sub> = subs
         .iter()
         .filter_map(|s| Some((s.uuid.as_deref()?, s)))
         .collect();
     let mut cands: Vec<&Sub> = subs
         .iter()
-        .filter(|s| !mounted.contains(s.path.as_str()))
+        .filter(|s| !has_mount(&s.path))
         .filter(|s| {
             s.parent_uuid
                 .as_deref()
@@ -572,7 +743,12 @@ pub fn plan_among(subs: &[Sub], mounts: &[Mount], others: &[String]) -> Plan {
         )
     });
     let cand_paths: BTreeSet<String> = cands.iter().map(|s| s.path.clone()).collect();
-    let mut accepted: Vec<(String, Shared)> = Vec::new(); // (family, shared)
+    // (family, shared).  First OWN, each a family of its own: what they are
+    // made from is mounted, and others may be made from them.
+    let mut accepted: Vec<(String, Shared)> = own
+        .iter()
+        .map(|o| (format!("mounted:{}", o.path), of_own(o)))
+        .collect();
     for s in cands {
         let Some(backup) = backup_path(mounts, others, &s.path) else {
             continue;
@@ -586,7 +762,7 @@ pub fn plan_among(subs: &[Sub], mounts: &[Mount], others: &[String]) -> Plan {
             .collect();
         if let Some(i) = inner
             .iter()
-            .find(|i| snapper_slot(&s.path).is_none() || mounted.contains(i.path.as_str()))
+            .find(|i| snapper_slot(&s.path).is_none() || has_mount(&i.path))
         {
             plan.notes.push(format!("{}: {} is nested in it, so it is restored as a full copy, not as a snapshot sharing its extents", s.path, i.path));
             continue;
@@ -618,7 +794,6 @@ pub fn plan_among(subs: &[Sub], mounts: &[Mount], others: &[String]) -> Plan {
             }
             None => origin
                 .as_ref()
-                .filter(|o| mounted.contains(o.as_str()))
                 .and_then(|o| mounts.iter().find(|m| &m.subvol == o))
                 .map(|m| (m.target.clone(), m.subvol.clone())),
         };
@@ -681,6 +856,7 @@ pub fn plan_among(subs: &[Sub], mounts: &[Mount], others: &[String]) -> Plan {
                 readonly: s.readonly,
                 clone_from: anchor,
                 children,
+                mounted: false,
             },
         ));
     }
@@ -726,6 +902,203 @@ pub fn plan_among(subs: &[Sub], mounts: &[Mount], others: &[String]) -> Plan {
         plan.shared.push(a);
     }
     plan
+}
+
+/// The mounted snapshot O as one the restore stage makes, from its live
+/// subvolume.
+fn of_own(o: &Own) -> Shared {
+    Shared {
+        path: o.path.clone(),
+        id: o.id,
+        new_id: 0,
+        placeholders: vec![],
+        backup: o.at.clone(),
+        base: o.live.1.clone(),
+        readonly: o.readonly,
+        clone_from: Some(o.live.clone()),
+        children: vec![],
+        mounted: true,
+    }
+}
+
+/// `plan_among`, with the mounted snapshots made after the main restore as
+/// well (`mounted_snapshots`); one that would lose an ID something goes by is
+/// filled in place (`Plan::filled`).
+pub fn plan_mounted(subs: &[Sub], mounts: &[Mount], others: &[String], f: &Facts<'_>) -> Plan {
+    let (own, notes) = mounted_snapshots(mounts, others, f);
+    // Those filled in place, with what goes by their IDs.
+    let parts = own.iter().filter(|o| o.is_part);
+    let mut kept: BTreeMap<String, String> =
+        parts.map(|o| (o.path.clone(), String::new())).collect();
+    let mut plan = loop {
+        let make = own.iter().filter(|o| !kept.contains_key(&o.path));
+        let make: Vec<Own> = make.cloned().collect();
+        let plan = plan_making(subs, mounts, others, &make);
+        // One filled in place is made by format, which can cost another its
+        // ID: all over again.
+        let moved = |o: &&Own| plan.get(&o.path).is_some_and(|x| x.id != Some(x.new_id));
+        let lost: Vec<(String, String)> = make
+            .iter()
+            .filter(moved)
+            .filter_map(|o| Some((o.path.clone(), (f.needs_id)(o)?)))
+            .collect();
+        if lost.is_empty() {
+            break plan;
+        }
+        kept.extend(lost);
+    };
+    plan.notes.extend(notes);
+    // (The live ones before the snapshots.)
+    let (parts, rest): (Vec<Own>, Vec<Own>) = own.into_iter().partition(|o| o.is_part);
+    for o in parts.into_iter().chain(rest) {
+        let Some(why) = kept.get(&o.path) else {
+            continue;
+        };
+        if o.is_part {
+            plan.notes.push(format!(
+                "{} (at {}): a snapshot that fstab mounts, maybe as a working part of the system: restored as the live subvolumes are, before any snapshot, and so filled in place; it shares with {} the files that are the same in both",
+                o.path, o.at, o.live.1
+            ));
+            plan.filled.push(o);
+            continue;
+        }
+        let id = o.id.map_or_else(String::new, |i| format!(" {i}"));
+        plan.notes.push(format!(
+            "{} (at {}): made again as a snapshot of {}, it would lose its ID{id}, and {why}: so it is filled in place instead, and shares with {} only the files that are the same in both",
+            o.path, o.at, o.live.1, o.live.1
+        ));
+        plan.filled.push(o);
+    }
+    plan
+}
+
+/// NAME of `timeshift-btrfs/snapshots/NAME/@...`, where Timeshift keeps the
+/// subvolumes of its snapshot NAME (its date): writable ones.
+pub(crate) fn timeshift_name(path: &str) -> Option<&str> {
+    let (name, sub) = path
+        .strip_prefix("timeshift-btrfs/snapshots/")?
+        .split_once('/')?;
+    (!name.is_empty() && sub.starts_with('@') && !sub.contains('/')).then_some(name)
+}
+
+/// Whether S is a copy by its own record: read-only, or one of Timeshift's.
+/// Not by its parent's UUID, which a live subvolume has too, once a snapshot
+/// was put in its place (a rollback).
+fn is_copy(s: &Sub) -> bool {
+    s.readonly || timeshift_name(&s.path).is_some()
+}
+
+/// The mounted snapshots the restore can make from a live subvolume, in ID
+/// order; and a note for each other mounted one that is a snapshot, which is
+/// restored in full.
+fn mounted_snapshots(
+    mounts: &[Mount],
+    others: &[String],
+    f: &Facts<'_>,
+) -> (Vec<Own>, Vec<String>) {
+    let mut all: Vec<&Sub> = f.all.iter().collect();
+    all.sort_by_key(|s| (s.id.unwrap_or(u64::MAX), s.path.clone()));
+    let has_one = |s: &Sub| s.uuid.is_some() && f.all.iter().any(|o| o.parent_uuid == s.uuid);
+    let (mut out, mut notes) = (Vec::new(), Vec::new());
+    for s in all {
+        let its: Vec<&Mount> = mounts.iter().filter(|m| m.subvol == s.path).collect();
+        let Some(m) = its.first() else { continue };
+        // (Read-only, with no link to another: no snapshot, or an older dump
+        // that doesn't say.)
+        let is_linked = s.parent_uuid.is_some() || has_one(s);
+        if !is_copy(s)
+            || !is_linked && timeshift_name(&s.path).is_none()
+            || its.iter().any(|m| (f.is_needed)(trim(&m.target)))
+        {
+            continue;
+        }
+        match live_of(s, &its, mounts, others, f) {
+            Ok(live) => {
+                let mut o = Own {
+                    path: s.path.clone(),
+                    id: s.id,
+                    at: trim(&m.target).to_string(),
+                    live,
+                    readonly: s.readonly,
+                    is_part: false,
+                };
+                o.is_part = (f.is_part)(&o);
+                out.push(o);
+            }
+            Err(why) => notes.push(format!(
+                "{} (at {}): {why}, so it is restored as a full copy, not as a snapshot sharing its extents",
+                s.path, m.target
+            )),
+        }
+    }
+    (out, notes)
+}
+
+/// The live subvolume that the mounted snapshot S, whose mounts are ITS, can
+/// be made from: its mount point and its path; or why there is none.
+fn live_of(
+    s: &Sub,
+    its: &[&Mount],
+    mounts: &[Mount],
+    others: &[String],
+    f: &Facts<'_>,
+) -> Result<(String, String), String> {
+    let m = its[0];
+    if let Some(second) = its.get(1) {
+        return Err(format!("it is mounted at {} too", second.target));
+    }
+    let mut rest = f.all.iter().filter(|o| o.path != s.path);
+    if let Some(i) = rest.find(|o| under(&o.path, &s.path)) {
+        return Err(format!("{} is nested in it", i.path));
+    }
+    // Where the restored tree shows it: at its mount, and as an alias.
+    let mut shown = vec![m.target.clone()];
+    let aliases = alias_mounts(mounts, others).into_iter();
+    shown.extend(aliases.filter(|(_, at)| *at == m.target).map(|(a, _)| a));
+    let is_in = |p: &str| {
+        let mut all = shown.iter().map(|at| trim(at));
+        all.any(|at| trim(p) != at && under_dir(trim(p), at))
+    };
+    let mut points = mounts.iter().map(|m| &m.target).chain(others);
+    if let Some(p) = points.find(|p| is_in(p)) {
+        return Err(format!("{p} is mounted below it"));
+    }
+    if let Some(why) = (f.not_held)(m) {
+        return Err(why);
+    }
+    let mut uuids: Vec<&str> = f.all.iter().filter_map(|o| o.uuid.as_deref()).collect();
+    uuids.sort_unstable();
+    if uuids.windows(2).any(|w| w[0] == w[1]) {
+        return Err("two of the filesystem's subvolumes have one UUID".into());
+    }
+    let live = |o: &Sub| {
+        let is_root = |m: &Mount| m.subvol == o.path && trim(&m.target) == "/";
+        let m = mounts.iter().find(|m| m.subvol == o.path)?;
+        let is_live = !is_copy(o) || mounts.iter().any(is_root);
+        (is_live && (f.not_held)(m).is_none())
+            .then(|| (trim(&m.target).to_string(), o.path.clone()))
+    };
+    // The nearest by the links between snapshots, either way.
+    let mut seen: BTreeSet<&str> = BTreeSet::from([s.path.as_str()]);
+    let mut step: Vec<&Sub> = vec![s];
+    while !step.is_empty() {
+        let is_next = |o: &&Sub| {
+            let mut from = step.iter();
+            !seen.contains(o.path.as_str())
+                && from.any(|x| {
+                    x.uuid.is_some() && x.uuid == o.parent_uuid
+                        || o.uuid.is_some() && o.uuid == x.parent_uuid
+                })
+        };
+        let mut next: Vec<&Sub> = f.all.iter().filter(is_next).collect();
+        next.sort_by_key(|o| (o.id.unwrap_or(u64::MAX), o.path.clone()));
+        if let Some(found) = next.iter().find_map(|o| live(o)) {
+            return Ok(found);
+        }
+        seen.extend(next.iter().map(|o| o.path.as_str()));
+        step = next;
+    }
+    Err("no live subvolume that it is a snapshot of, or that was made from it, is mounted where the backup has it".into())
 }
 
 /// A subvolume with the source's ID ID gets it here when NEXT is the next
@@ -840,6 +1213,9 @@ fn merge(accepted: &[(String, Shared)], mut next: u64, keeping_first: bool) -> V
     }
     out
 }
+
+#[cfg(test)]
+pub(crate) mod mounted_tests;
 
 #[cfg(test)]
 mod tests {

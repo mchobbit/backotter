@@ -1249,6 +1249,9 @@ pub(crate) fn read_as<'a>(
     // boot environments and the tree ESPs first).
     let boot_ran = boot_began_here(layout, &mapping, sys);
     let mut unmounted = tree_unmounted(&unmounted_all, &opts.target, be_dir, bes_apart || boot_ran);
+    // Mounted snapshots that aren't there yet: the restore stage mounts them.
+    let later = |p: &String| built.mounted_later.contains(p) && unmounted_all.contains(p);
+    unmounted.retain(|p| !later(p));
     // openKylin's mount points its physical root lacks (load/ostree.rs
     // `absent_mount_points`): the boot stage unmounts them too.  As the
     // mount stage's guard: only once a restored tree is there (ostree's
@@ -1271,7 +1274,7 @@ pub(crate) fn read_as<'a>(
     let total = built
         .mount_points
         .iter()
-        .filter(|p| !(bes_apart && in_be_dir(p, &opts.target, be_dir)))
+        .filter(|p| !(bes_apart && in_be_dir(p, &opts.target, be_dir)) && !later(p))
         .count();
     out.push((
         Stage::Mount,
@@ -4579,6 +4582,39 @@ mod tests {
             .find(|r| r.0 == Stage::Close)
             .unwrap();
         assert_ne!(close.2, "still open", "{close:?}");
+    }
+
+    /// The mounted snapshots that the restore stage makes don't keep the mount
+    /// stage from being done; the system's own do, and with `--btrfs-snapshots
+    /// copy`, where the mount stage mounts them, they do too.
+    #[test]
+    fn a_snapshot_not_made_yet_is_not_missing() {
+        let t = rescue_j("status-mounted-later", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let v = crate::load::shared::mounted_tests::two_snapshots();
+        record(&t, &v.compact(), &s);
+        formatted(&t);
+        mounted(&t);
+        let lay = Layout::from_json(v).unwrap();
+        let mount = |a: &[&str]| {
+            let all = rows(&lay, &opts_j(&[&["--map", "vda=vdb"], a].concat()), &s).0;
+            all.into_iter().find(|r| r.0 == Stage::Mount).unwrap()
+        };
+        let live = "36 35 253:19 / /mnt/bko-target rw,relatime - btrfs /dev/vdb3 rw\n37 36 253:17 / /mnt/bko-target/boot rw,relatime - ext4 /dev/vdb1 rw\n";
+        let home = "38 36 253:19 / /mnt/bko-target/home rw,relatime - btrfs /dev/vdb3 rw\n";
+        t.file("/proc/self/mountinfo", live);
+        let r = mount(&[]);
+        assert!(
+            r.1 != State::Done && r.2 == "not mounted: /mnt/bko-target/home",
+            "{r:?}"
+        );
+        t.file("/proc/self/mountinfo", format!("{live}{home}"));
+        assert_eq!(mount(&[]).1, State::Done, "{:?}", mount(&[]));
+        let r = mount(&["--btrfs-snapshots", "copy"]);
+        assert!(
+            r.1 != State::Done && r.2.contains("/mnt/bko-target/mnt/a"),
+            "{r:?}"
+        );
     }
 
     // ---- restore fidelity: what a mutation run found no test held ----------

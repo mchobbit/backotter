@@ -693,7 +693,7 @@ impl Builder<'_> {
     }
 
     /// Whether this layout's tree is fstab's (`fstab_tree`).
-    fn fstab_tree(&self) -> bool {
+    pub(crate) fn fstab_tree(&self) -> bool {
         self.fam.is_none() && fstab_tree(&self.layout.v)
     }
 

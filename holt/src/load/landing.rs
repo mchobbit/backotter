@@ -584,9 +584,12 @@ impl<'a> Builder<'a> {
         for f in v.arr_at(&["storage", "btrfs"]) {
             let plan = f.get_str("uuid").and_then(|u| self.btrfs.get(u));
             let device = f.arr_at(&["devices"]).iter().find_map(Value::as_str);
-            for s in plan.into_iter().flat_map(|p| &p.shared) {
-                let own = self.place_on(device.unwrap_or_default(), &s.path);
-                apart.insert(trim(&s.backup).to_string(), own);
+            let shared = plan.into_iter().flat_map(|p| &p.shared);
+            let filled = plan.into_iter().flat_map(|p| &p.filled);
+            let all = shared.map(|s| (&s.backup, &s.path));
+            for (at, path) in all.chain(filled.map(|f| (&f.at, &f.path))) {
+                let own = self.place_on(device.unwrap_or_default(), path);
+                apart.insert(trim(at).to_string(), own);
             }
         }
         let remade = all_devices(v).filter(|d| d.at(&["content", "reformatted_from"]).is_some());

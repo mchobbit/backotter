@@ -19422,7 +19422,7 @@ fn the_restored_key_files_keyslot_costs_what_the_sources_did() {
 fn crypttabs_key_file_gets_its_recorded_slot_back() {
     const T5: &str = r#"{"id": "1", "type": "luks2", "key_bits": 512, "kdf": "argon2id", "kdf_time": 5, "kdf_memory": 1048576, "kdf_cpus": 4}"#;
     const T5_COST: &str = "--pbkdf=argon2id --pbkdf-memory=1048576 --pbkdf-parallel=4 --pbkdf-force-iterations=5";
-    const PB_COST: &str = "--pbkdf=pbkdf2 --hash=sha256 --pbkdf-force-iterations=2000000";
+    const PB_COST: &str = "--pbkdf=pbkdf2 --pbkdf-force-iterations=2000000 --hash=sha256";
     let key = Some("/etc/keys/data.key");
     let given = &["--key-file", "data=/root/pass"][..];
     let rec = |slot: &str| format!(r#", "crypttab_key_file": {{"key_file": "/etc/keys/data.key", "slot": {slot}}}"#);
@@ -19465,6 +19465,12 @@ fn crypttabs_key_file_gets_its_recorded_slot_back() {
     let (all, add) = luks1(r#", "crypttab_key_file": {"key_file": "/etc/keys/data.key", "slot": 7, "iterations": 2000000}"#);
     assert!(all.contains(" --key-slot=6 --key-file=") && add.contains(" --pbkdf-force-iterations=2000000 --key-slot=7 /dev/vdb2 "), "{all}");
     assert_eq!(luks1(&rec("7")), luks1(""), "no iterations: a benchmark, as before");
+    let wild = r#", "crypttab_key_file": {"key_file": "/etc/keys/data.key", "slot": 7, "iterations": 10000001}"#;
+    assert_eq!(luks1(wild), luks1(""), "more than luks1digest::ITERATIONS_MAX");
+    // An argon2 slot: the source's hash too (the digest's), as without a record.
+    let h = header(&format!("{ARGON2_SLOT0}, {T5}"), &format!(r#", "digest_hashes": ["sha512"]{}"#, rec("1")));
+    let (_, add) = plan(&h, &["luks"], given);
+    assert!(add.contains(&format!("{T5_COST} --hash=sha512 --key-slot=1 /dev/vdb2 ")), "{add}");
     // crypttab's key-slot= names it too: as it says, once.
     let two = |more: &str| header(&format!("{ARGON2_SLOT0}, {T5}"), more);
     let (f, add) = plan(&two(&rec("1")), &["luks", "key-slot=1"], &[]);

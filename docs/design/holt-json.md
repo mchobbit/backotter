@@ -3096,11 +3096,14 @@ for a dump made before this existed: the file isn't there, isn't a plain
 file with no link on its path, or opened no slot (or a token's, or
 cryptsetup named none); crypttab reads a part of it (`keyfile-offset=`,
 `keyfile-size=`); more than four slots no token holds, or less than twice
-the memory available that the largest slot asks for; a dump of a
-`--sysroot`, or not as root.  A test that failed otherwise is a dump
-warning.  load ignores a record of another file than the crypttab line's,
-of a slot the header hasn't or a token holds, or of another slot than
-crypttab's own `key-slot=`.  layload.md, "Keys follow the original system".
+the memory available that the largest slot asks for; the key tests before
+it took 30 s together (one dump warning names the containers); a dump of a
+`--sysroot`, or not as root.  Nor is there one for a key file that only
+OpenRC's dmcrypt or ugrd's config names, not crypttab.  A test that failed
+otherwise is a dump warning.  load ignores a record of another file than
+the crypttab line's, of a slot the header hasn't or a token holds, of
+another slot than crypttab's own `key-slot=`, and a LUKS1 count above
+10000000.  layload.md, "Keys follow the original system".
 
 ### A GELI key file behind a link (2026-12-21)
 

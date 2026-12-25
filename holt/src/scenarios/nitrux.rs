@@ -583,7 +583,7 @@ fn nitrux_plan() {
     // as the dump found it (`content.crypttab_key_file`; docs/design/nitrux.md,
     // "Key-file keyslot cost"), not at keyslot 0's 6; the temporary key is
     // out of its way.
-    let cost = "--pbkdf=argon2id --pbkdf-memory=1048576 --pbkdf-parallel=4 --pbkdf-force-iterations=5 --key-slot=1";
+    let cost = "--pbkdf=argon2id --pbkdf-memory=1048576 --pbkdf-parallel=4 --pbkdf-force-iterations=5 --hash=sha256 --key-slot=1";
     let asm = stage(&b, Stage::Assemble);
     for u in [ROOT_LUKS, HOME_LUKS, VARLIB_LUKS] {
         assert!(asm.contains(&format!("--uuid={u} --key-slot=31 --key-file={RUN_DIR}/keys/luks-{u} ")), "{u}: {asm}");

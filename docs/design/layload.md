@@ -2302,8 +2302,9 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
 - Where the dump recorded which slot crypttab's key file opens
   (`content.crypttab_key_file`, holt-json.md; 2026-12-25), that file's
   keyslot goes back with the source's number and cost: LUKS1 the recorded
-  iterations, LUKS2 that keyslot's KDF, memory, threads and time (or PBKDF2
-  hash and iterations).  The other keys keep out of its number as for a
+  iterations, LUKS2 that keyslot's KDF, memory, threads and time (or
+  iterations), and its PBKDF2's hash or else the volume key digest's, as
+  without the record.  The other keys keep out of its number as for a
   recorded `key_files` slot, above: the temporary key takes the highest
   other slot, the passphrase GRUB asks for (or `--key-file`'s) the lowest;
   their costs stay as they were.  Where the source had that one slot only

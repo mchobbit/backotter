@@ -330,9 +330,17 @@ impl Builder<'_> {
         let r = Recorded {
             path: k.to_string(),
             slot: Some(slot),
-            iterations: e.get("iterations").and_then(Value::as_u64).filter(|i| (1000..=u64::from(u32::MAX)).contains(i)),
+            iterations: e
+                .get("iterations")
+                .and_then(Value::as_u64)
+                .filter(|i| (1000..=u64::from(super::luks1digest::ITERATIONS_MAX)).contains(i)),
         };
-        let cost = self.recorded_cost(name, &r);
+        // LUKS2's as `key_file_keyslot_cost` words it, the hash with it.
+        let ks = c.get("keyslots").and_then(Value::as_array).into_iter().flatten().find(|k| k.get_u64_lenient("id") == Some(slot));
+        let cost = match ks {
+            Some(k) => super::commands::luks2_keyslot_cost(c, k),
+            None => self.recorded_cost(name, &r),
+        };
         let alone = given && self.source_open_keyslots(name).is_none_or(|n| n < 2);
         cost.iter()
             .any(|o| o.starts_with("--pbkdf-force-iterations="))

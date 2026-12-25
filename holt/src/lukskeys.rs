@@ -25,7 +25,8 @@
 //! object): load otherwise takes the cheapest slot's cost.  Not tried, so
 //! nothing recorded and load's rule as it was: a file that isn't plain
 //! (below), one crypttab reads a part of (`keyfile-offset=`,
-//! `keyfile-size=`), and a test that costs too much (`affordable`).
+//! `keyfile-size=`), a test that costs too much (`affordable`), and those
+//! left once the tests have taken `TESTS_LIMIT` (a warning names them).
 //!
 //! The candidates for `key_files` are tried on the other containers: those
 //! no crypttab line names a key for (its key field `none`, `-` or empty, or
@@ -63,6 +64,7 @@
 
 use crate::json::{Obj, Value};
 use crate::sys::Sys;
+use std::time::{Duration, Instant};
 
 /// Calamares's luksbootkeyfile key file.
 pub(crate) const CALAMARES_KEY_FILE: &str = "/crypto_keyfile.bin";
@@ -70,6 +72,10 @@ pub(crate) const CALAMARES_KEY_FILE: &str = "/crypto_keyfile.bin";
 /// cryptsetup's default largest key file (`--keyfile-size`'s default
 /// limit, 8 MiB): a larger one isn't a key file it reads whole.
 const KEY_FILE_MAX: u64 = 8 << 20;
+
+/// How long the dump's key tests may take, all containers together, before
+/// crypttab's key files are tried no more (`record`).
+const TESTS_LIMIT: Duration = Duration::from_secs(30);
 
 /// The key slots LUKS1 has.
 const LUKS1_SLOTS: u64 = 8;
@@ -299,6 +305,11 @@ fn affordable(sys: &Sys, version: &str, content: &Value) -> bool {
 /// crypttab's other key files) that open it (`test_key`), each with the
 /// key slot it opened.
 pub(crate) fn record(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Value, initramfs_keys: &[String]) {
+    record_within(sys, sections, crypttab, initramfs_keys, TESTS_LIMIT);
+}
+
+/// `record`, with LIMIT for `TESTS_LIMIT`.
+fn record_within(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Value, initramfs_keys: &[String], limit: Duration) {
     if !sys.privileged || !sys.runs_commands() {
         return;
     }
@@ -332,7 +343,8 @@ pub(crate) fn record(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Val
         }
         e.build()
     };
-    let each = |d: &mut Value| {
+    let (mut spent, mut late) = (Duration::ZERO, Vec::new());
+    let mut each = |d: &mut Value| {
         let Some(name) = d.get("name").and_then(Value::as_str).map(str::to_string) else {
             return;
         };
@@ -357,9 +369,16 @@ pub(crate) fn record(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Val
         // key steps cover it, and only which slot the file opens is asked.
         if let Some((_, Some(k), whole)) = tab.iter().find(|(to, k, _)| to.as_deref() == Some(name.as_str()) && k.is_some()) {
             if *whole && plain_file(sys, k) && sys.installed("cryptsetup") && affordable(sys, &version, c) {
+                if spent >= limit {
+                    late.push(node);
+                    return;
+                }
+                let start = Instant::now();
                 let on = crate::lukscopy::Header::new(sys, &node);
                 let else_ = "its key slot may come back with another number and cost";
-                if let KeyTest::Opens(Some(n)) = test_key_for(sys, k, &on, &version, c, else_) {
+                let tested = test_key_for(sys, k, &on, &version, c, else_);
+                spent += start.elapsed();
+                if let KeyTest::Opens(Some(n)) = tested {
                     let e = entry(k, Some(n), &version, &node);
                     if let Some(c) = d.get_mut("content") {
                         c.put("crypttab_key_file", e);
@@ -368,6 +387,7 @@ pub(crate) fn record(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Val
             }
             return;
         }
+        let start = Instant::now();
         let header = crate::lukscopy::Header::new(sys, &node);
         let mut found = Vec::new();
         for k in &candidates {
@@ -376,6 +396,7 @@ pub(crate) fn record(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Val
             };
             found.push(entry(k, slot, &version, &node));
         }
+        spent += start.elapsed();
         if !found.is_empty() {
             if let Some(c) = d.get_mut("content") {
                 c.put("key_files", Value::Arr(found));
@@ -391,6 +412,9 @@ pub(crate) fn record(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Val
                 }
             }
         }
+    }
+    if !late.is_empty() {
+        sys.warn(format!("crypttab's key file wasn't tried on {}: the tests before took {} s or more; its key slot there may come back with another number and cost", late.join(", "), limit.as_secs()));
     }
 }
 
@@ -692,6 +716,16 @@ mod tests {
         ] {
             assert_eq!(one(d, keyed, opens("vda3", 0)), (None, 0, vec![]));
         }
+        // No time left for them: neither is tried, and one line says so.
+        let r = opens("vda3", 0);
+        let calls = r.calls.clone();
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        let slots = [(0, "pbkdf2", 0)];
+        let mut ds = vec![disk(vec![with_slots("vda2", "[]", &slots), with_slots("vda3", "[]", &slots)])];
+        record_within(&sys, &mut [&mut ds], &keyed, &[], Duration::ZERO);
+        assert!(calls.borrow().is_empty() && !ds[0].compact().contains("crypttab_key_file"), "{:?}", calls.borrow());
+        let w = sys.warnings();
+        assert!(w.len() == 1 && w[0].starts_with("crypttab's key file wasn't tried on /dev/vda2, /dev/vda3: "), "{w:?}");
     }
 
     /// A crypttab line giving a device a key (by its device, resolved):

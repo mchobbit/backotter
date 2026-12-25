@@ -580,9 +580,39 @@ pub mod testimg {
         pub first: u32,
     }
 
+    /// Offsets and sizes in bytes.
+    impl Geometry {
+        fn fat_offset(&self, copy: usize) -> usize {
+            (self.reserved + copy * self.fatsz) * 512
+        }
+
+        fn root_offset(&self) -> usize {
+            self.fat_offset(2)
+        }
+
+        fn root_bytes(&self) -> usize {
+            self.root_entries * 32
+        }
+
+        fn cluster_offset(&self, c: u32) -> usize {
+            self.root_offset() + self.root_bytes() + (c as usize - 2) * self.cluster_bytes()
+        }
+
+        fn cluster_bytes(&self) -> usize {
+            self.spc * 512
+        }
+    }
+
+    /// Directory records' attributes.
+    const LABEL: u8 = 0x08;
+    const LONG_NAME: u8 = 0x0f;
+    const DIRECTORY: u8 = 0x10;
+    const ARCHIVE: u8 = 0x20;
+
     /// The image: TOTAL sectors, the boot sector's SERIAL and LABEL, the
     /// root's NODES.
     pub fn fat16(total: u16, serial: u32, label: &str, nodes: &[Node]) -> Vec<u8> {
+        // autoreviewed: original kept
         let g = Geometry {
             kind: Kind::Fat16,
             total: u32::from(total),
@@ -598,205 +628,222 @@ pub mod testimg {
     /// An image of geometry G, its boot sector's SERIAL and LABEL, the
     /// root's NODES.
     pub fn fat(g: Geometry, serial: u32, label: &str, nodes: &[Node]) -> Vec<u8> {
-        let mut img = boot(g, serial, label);
-        let root_off = (g.reserved + 2 * g.fatsz) * 512;
-        let data_off = root_off + g.root_entries * 32;
+        // autorewritten
         let mut b = Builder {
-            img: &mut img,
+            img: boot(g, serial, label),
             g,
-            data_off,
             next: g.first,
-            serial: 0,
+            short_names: 0,
         };
-        let (media, end) = match g.kind {
-            Kind::Fat12 => (0xff8, 0xfff),
-            Kind::Fat16 => (0xfff8, 0xffff),
-            Kind::Fat32 => (0x0fff_fff8, 0x0fff_ffff),
-        };
-        b.set_fat(0, media);
-        b.set_fat(1, end);
+        // The entries of clusters 0 and 1, which don't exist: the media byte
+        // (0xf8) with all higher bits set, and an end mark.
+        b.set_fat(0, b.end_mark() - 7);
+        b.set_fat(1, b.end_mark());
+
         let mut root = Vec::new();
         if !label.is_empty() {
-            let mut l = [b' '; 11];
-            l[..label.len()].copy_from_slice(label.as_bytes());
-            let mut e = [0u8; 32];
-            e[..11].copy_from_slice(&l);
-            e[11] = 0x08;
-            root.extend_from_slice(&e);
+            root.extend(b.record(label, LABEL, 0, 0));
         }
-        for n in nodes {
-            root.extend(b.node(n));
+        for node in nodes {
+            root.extend(b.node(node));
         }
         if g.kind == Kind::Fat32 {
-            let cb = g.spc * 512;
-            root.resize(root.len().div_ceil(cb).max(1) * cb, 0);
-            let c = b.store(&root);
-            b.img[44..48].copy_from_slice(&c.to_le_bytes());
+            let cluster = b.store_dir(root);
+            put(&mut b.img, 44, &cluster.to_le_bytes());
         } else {
-            assert!(root.len() <= g.root_entries * 32);
-            b.img[root_off..root_off + root.len()].copy_from_slice(&root);
+            assert!(root.len() <= g.root_bytes());
+            put(&mut b.img, g.root_offset(), &root);
         }
-        img
+        b.img
+    }
+
+    /// Writes BYTES into BUF at offset AT.
+    fn put(buf: &mut [u8], at: usize, bytes: &[u8]) {
+        buf[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// NAME, a short name or a label, filled up with spaces.
+    fn padded(name: &str) -> [u8; 11] {
+        let mut field = [b' '; 11];
+        put(&mut field, 0, name.as_bytes());
+        field
     }
 
     /// The boot sector of such a volume, the rest zeros.
     fn boot(g: Geometry, serial: u32, label: &str) -> Vec<u8> {
+        // autorewritten
         let mut img = vec![0u8; g.total as usize * 512];
-        let b = &mut img[..512];
-        b[0..3].copy_from_slice(&[0xeb, 0x3c, 0x90]);
-        b[3..11].copy_from_slice(b"mkfs.fat");
-        b[11..13].copy_from_slice(&512u16.to_le_bytes());
-        b[13] = g.spc as u8;
-        b[14..16].copy_from_slice(&(g.reserved as u16).to_le_bytes());
-        b[16] = 2;
-        b[17..19].copy_from_slice(&(g.root_entries as u16).to_le_bytes());
+        put(&mut img, 0, &[0xeb, 0x3c, 0x90]);
+        put(&mut img, 3, b"mkfs.fat");
+        put(&mut img, 11, &512u16.to_le_bytes());
+        img[13] = g.spc as u8;
+        put(&mut img, 14, &(g.reserved as u16).to_le_bytes());
+        img[16] = 2; // FATs
+        put(&mut img, 17, &(g.root_entries as u16).to_le_bytes());
         match u16::try_from(g.total) {
-            Ok(t) if g.kind != Kind::Fat32 => b[19..21].copy_from_slice(&t.to_le_bytes()),
-            _ => b[32..36].copy_from_slice(&g.total.to_le_bytes()),
+            Ok(total) if g.kind != Kind::Fat32 => put(&mut img, 19, &total.to_le_bytes()),
+            _ => put(&mut img, 32, &g.total.to_le_bytes()),
         }
-        b[21] = 0xf8;
-        let ebr = if g.kind == Kind::Fat32 {
-            b[36..40].copy_from_slice(&(g.fatsz as u32).to_le_bytes());
+        img[21] = 0xf8; // the media byte: a hard disk
+        // The extended boot record comes after FAT32's own fields.
+        let record = if g.kind == Kind::Fat32 {
+            put(&mut img, 36, &(g.fatsz as u32).to_le_bytes());
             64
         } else {
-            b[22..24].copy_from_slice(&(g.fatsz as u16).to_le_bytes());
+            put(&mut img, 22, &(g.fatsz as u16).to_le_bytes());
             36
         };
-        b[ebr + 2] = 0x29;
-        b[ebr + 3..ebr + 7].copy_from_slice(&serial.to_le_bytes());
-        let mut l = *b"NO NAME    ";
-        if !label.is_empty() {
-            l = [b' '; 11];
-            l[..label.len()].copy_from_slice(label.as_bytes());
-        }
-        b[ebr + 7..ebr + 18].copy_from_slice(&l);
-        b[ebr + 18..ebr + 26].copy_from_slice(match g.kind {
+        let label = if label.is_empty() { "NO NAME" } else { label };
+        let kind = match g.kind {
             Kind::Fat12 => b"FAT12   ",
             Kind::Fat16 => b"FAT16   ",
             Kind::Fat32 => b"FAT32   ",
-        });
-        b[510] = 0x55;
-        b[511] = 0xaa;
+        };
+        img[record + 2] = 0x29;
+        put(&mut img, record + 3, &serial.to_le_bytes());
+        put(&mut img, record + 7, &padded(label));
+        put(&mut img, record + 18, kind);
+        put(&mut img, 510, &[0x55, 0xaa]);
         img
     }
 
-    struct Builder<'a> {
-        img: &'a mut Vec<u8>,
+    struct Builder {
+        img: Vec<u8>,
         g: Geometry,
-        data_off: usize,
+        /// The next cluster to store in.
         next: u32,
-        serial: u16,
+        /// How many short names were given out: each is the next number.
+        short_names: u16,
     }
 
-    impl Builder<'_> {
+    impl Builder {
+        /// The FAT entry of a chain's last cluster.
+        fn end_mark(&self) -> u32 {
+            match self.g.kind {
+                Kind::Fat12 => 0xfff,
+                Kind::Fat16 => 0xffff,
+                Kind::Fat32 => 0x0fff_ffff,
+            }
+        }
+
+        /// Makes cluster C's entry V in both FATs.
         fn set_fat(&mut self, c: u32, v: u32) {
-            let c = c as usize;
-            for f in 0..2 {
-                let base = (self.g.reserved + f * self.g.fatsz) * 512;
+            // autorewritten
+            let i = c as usize;
+            let low = v as u16;
+            for copy in 0..2 {
+                let fat = self.g.fat_offset(copy);
                 match self.g.kind {
                     Kind::Fat12 => {
-                        let o = base + c + c / 2;
-                        let (lo, hi) = (self.img[o], self.img[o + 1]);
-                        let (lo, hi) = if c % 2 == 0 {
-                            (v as u8, (hi & 0xf0) | ((v >> 8) as u8 & 0x0f))
+                        // Two entries share three bytes: keep the other's
+                        // half of the middle one.
+                        let at = fat + i + i / 2;
+                        let old = crate::bytes::le16(&self.img, at);
+                        let new = if i % 2 == 0 {
+                            (old & 0xf000) | (low & 0x0fff)
                         } else {
-                            ((lo & 0x0f) | ((v << 4) as u8), (v >> 4) as u8)
+                            (old & 0x000f) | (low << 4)
                         };
-                        self.img[o] = lo;
-                        self.img[o + 1] = hi;
+                        put(&mut self.img, at, &new.to_le_bytes());
                     }
-                    Kind::Fat16 => self.img[base + 2 * c..base + 2 * c + 2]
-                        .copy_from_slice(&(v as u16).to_le_bytes()),
-                    Kind::Fat32 => {
-                        self.img[base + 4 * c..base + 4 * c + 4].copy_from_slice(&v.to_le_bytes());
-                    }
+                    Kind::Fat16 => put(&mut self.img, fat + 2 * i, &low.to_le_bytes()),
+                    Kind::Fat32 => put(&mut self.img, fat + 4 * i, &v.to_le_bytes()),
                 }
             }
         }
 
         /// DATA in a new chain of clusters: its first (0 when empty).
         fn store(&mut self, data: &[u8]) -> u32 {
+            // autorewritten
             if data.is_empty() {
                 return 0;
             }
-            let cb = self.g.spc * 512;
-            let end = match self.g.kind {
-                Kind::Fat12 => 0xfff,
-                Kind::Fat16 => 0xffff,
-                Kind::Fat32 => 0x0fff_ffff,
-            };
-            let n = data.len().div_ceil(cb);
             let first = self.next;
-            for k in 0..n {
-                let c = first + k as u32;
-                let o = self.data_off + (c as usize - 2) * cb;
-                let piece = &data[k * cb..((k + 1) * cb).min(data.len())];
-                self.img[o..o + piece.len()].copy_from_slice(piece);
-                self.set_fat(c, if k + 1 == n { end } else { c + 1 });
+            for piece in data.chunks(self.g.cluster_bytes()) {
+                let c = self.next;
+                put(&mut self.img, self.g.cluster_offset(c), piece);
+                self.set_fat(c, c + 1);
+                self.next += 1;
             }
-            self.next += n as u32;
+            self.set_fat(self.next - 1, self.end_mark());
             first
         }
 
-        /// The directory entries for N, long-name pieces first.
-        fn node(&mut self, n: &Node) -> Vec<u8> {
-            let cb = self.g.spc * 512;
-            let (name, cluster, size, attr) = match n {
-                Node::File(name, data) => {
-                    (name.clone(), self.store(data), data.len() as u32, 0x20u8)
-                }
-                Node::Dir(name, kids) => {
-                    let mut d = vec![0u8; 64];
-                    d[..11].copy_from_slice(b".          ");
-                    d[11] = 0x10;
-                    d[32..43].copy_from_slice(b"..         ");
-                    d[43] = 0x10;
-                    for k in kids {
-                        d.extend(self.node(k));
+        /// A directory's RECORDS in a new chain, zeros after them to fill its
+        /// last cluster (at least one cluster): its first.
+        fn store_dir(&mut self, mut records: Vec<u8>) -> u32 {
+            let len = records.len().max(1);
+            records.resize(len.next_multiple_of(self.g.cluster_bytes()), 0);
+            self.store(&records)
+        }
+
+        /// The directory records for NODE, long-name pieces first.
+        fn node(&mut self, node: &Node) -> Vec<u8> {
+            // autorewritten
+            let (name, attr, cluster, size) = match node {
+                Node::File(name, data) => (name, ARCHIVE, self.store(data), data.len() as u32),
+                Node::Dir(name, nodes) => {
+                    let mut records = Vec::new();
+                    records.extend(self.record(".", DIRECTORY, 0, 0));
+                    records.extend(self.record("..", DIRECTORY, 0, 0));
+                    for node in nodes {
+                        records.extend(self.node(node));
                     }
-                    d.resize(d.len().div_ceil(cb) * cb, 0);
-                    (name.clone(), self.store(&d), 0, 0x10u8)
+                    (name, DIRECTORY, self.store_dir(records), 0)
                 }
             };
-            self.serial += 1;
-            let short = format!("BKO{:05}   ", self.serial);
-            let short = short.as_bytes();
-            let sum = short
-                .iter()
-                .fold(0u8, |s, &c| s.rotate_right(1).wrapping_add(c));
-            let units: Vec<u16> = name.encode_utf16().collect();
-            let pieces = units.len().div_ceil(13);
-            let mut out = Vec::new();
-            for p in (0..pieces).rev() {
-                let mut e = [0u8; 32];
-                e[0] = (p as u8 + 1) | if p + 1 == pieces { 0x40 } else { 0 };
-                e[11] = 0x0f;
-                e[13] = sum;
-                for (k, o) in [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let i = p * 13 + k;
-                    let u = match i.cmp(&units.len()) {
-                        std::cmp::Ordering::Less => units[i],
-                        std::cmp::Ordering::Equal => 0,
-                        std::cmp::Ordering::Greater => 0xffff,
-                    };
-                    e[o..o + 2].copy_from_slice(&u.to_le_bytes());
-                }
-                out.extend_from_slice(&e);
-            }
-            let mut e = [0u8; 32];
-            e[..11].copy_from_slice(short);
-            e[11] = attr;
-            if self.g.kind == Kind::Fat32 {
-                e[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
-            }
-            e[26..28].copy_from_slice(&(cluster as u16).to_le_bytes());
-            e[28..32].copy_from_slice(&size.to_le_bytes());
-            out.extend_from_slice(&e);
-            out
+            self.short_names += 1;
+            let short = format!("BKO{:05}", self.short_names);
+
+            let mut records = long_name(name, &short);
+            records.extend(self.record(&short, attr, cluster, size));
+            records
         }
+
+        /// The directory record with the short name or label SHORT.
+        fn record(&self, short: &str, attr: u8, cluster: u32, size: u32) -> [u8; 32] {
+            // autorewritten
+            let mut record = [0u8; 32];
+            put(&mut record, 0, &padded(short));
+            record[11] = attr;
+            if self.g.kind == Kind::Fat32 {
+                put(&mut record, 20, &((cluster >> 16) as u16).to_le_bytes());
+            }
+            put(&mut record, 26, &(cluster as u16).to_le_bytes());
+            put(&mut record, 28, &size.to_le_bytes());
+            record
+        }
+    }
+
+    /// The directory records that give SHORT the long name NAME: 13 UTF-16
+    /// units in each, the name's last piece first.
+    fn long_name(name: &str, short: &str) -> Vec<u8> {
+        // autorewritten
+        let short_sum = padded(short)
+            .iter()
+            .fold(0u8, |sum, &c| sum.rotate_right(1).wrapping_add(c));
+        let mut units: Vec<u16> = name.encode_utf16().collect();
+        // A last piece that isn't full: a 0, then 0xffff.
+        if units.len() % 13 != 0 {
+            units.push(0);
+            units.resize(units.len().next_multiple_of(13), 0xffff);
+        }
+        let mut records = Vec::new();
+        for (i, piece) in units.chunks(13).enumerate().rev() {
+            let mut record = [0u8; 32];
+            record[0] = i as u8 + 1;
+            if records.is_empty() {
+                record[0] |= 0x40; // the name's last piece
+            }
+            record[11] = LONG_NAME;
+            record[13] = short_sum;
+            let offsets = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+            for (at, unit) in offsets.into_iter().zip(piece) {
+                put(&mut record, at, &unit.to_le_bytes());
+            }
+            records.extend(record);
+        }
+        records
     }
 }
 

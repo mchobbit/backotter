@@ -281,7 +281,7 @@ pub struct Options {
     /// that load makes nothing on, may come back empty (load/rawvol.rs), or
     /// a mounted device with nothing recognised on it may be left empty and unmounted
     /// (load/unrecognised.rs), or a filesystem mounted nowhere at the dump,
-    /// or hidden, or outside an own tree, whose only copy a target holds, or
+    /// or only in part, or hidden, or outside an own tree, whose only copy a target holds, or
     /// may hold, may be made anew, empty (load/unbacked.rs
     /// `only_copy_problems`), or a stale same-named ZFS pool's device a
     /// target holds may be erased (`stale_pool_problems`),
@@ -518,10 +518,11 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     the system mounts and that bko-holt recognised nothing on
                     (GEFS, ReiserFS) gets no filesystem and isn't mounted,
                     rather than being a problem.  Not /.  Or a filesystem
-                    mounted nowhere when the dump was made, or hidden by
-                    another mount, or a partition of your own beside those of
-                    KDE Linux, Tiny Hat or Ubuntu Core (or a LUKS container,
-                    LV or md array there), so not in the backup,
+                    mounted nowhere when the dump was made, or only in part
+                    (a bind of a directory), or hidden by another mount, or a
+                    partition of your own beside those of KDE Linux, Tiny Hat
+                    or Ubuntu Core (or a LUKS container, LV or md array
+                    there), so not in the backup,
                     whose only copy a target holds now (the source's own
                     disk): made anew, without those files, rather than being
                     a problem.  Such a partition of your own of a type that

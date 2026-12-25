@@ -462,7 +462,9 @@ hand, then `--only boot`.
   another place, where `load` puts them back).  Where it hasn't all of them
   `dump` warns of it, and `load` says what comes back, and refuses to erase
   the only copy, on the source's own disk, unless `--accept-empty` names it
-  (`src/covered.rs`, `src/load/covered.rs`).  Of two mounts at one place
+  (`src/covered.rs`, `src/load/covered.rs`).  `dump` warns too of a disk of
+  which only a directory was mounted, a bind, where `load` would refuse to erase
+  the files beside that.  Of two mounts at one place
   each has `covered_by`: null for the one that was seen, `seen` `all` for a
   hidden one that loses nothing.  Where no other mount has it, one that was
   seen, and mounted elsewhere too, has null if the order of the mounts makes
@@ -756,9 +758,14 @@ log; f2fs compression); the restored fstab stays the source's, without
 it.  A device load doesn't write (the backup drive, a network or memory
 filesystem) is left as before; one it writes but makes no filesystem on
 (NTFS, exFAT, `--accept-empty`, a raw image), a bind mount of only a
-directory, or a btrfs subvolume the dump doesn't list, gets a note; a
+directory (with the rest mounted nowhere, `load` refuses to erase that rest on
+the source's own disk unless `--accept-empty` names it), or a btrfs
+subvolume the dump doesn't list, gets a note; a
 filesystem mounted whole at two paths is restored at the one that holds
 its files only, the other left out of the restore (`src/load/unlisted.rs`).
+A line of fstab at whose place nothing was mounted at the dump isn't mounted
+for the restore either (but `/`, an ESP and what the boot stage needs): what
+the backup has there goes into the filesystem below, and a note says so.
 
 A filesystem that another mount hid at one place (a second disk mounted
 over /srv, with fstab's line for the first at /srv/data), but that was

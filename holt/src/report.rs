@@ -4930,6 +4930,9 @@ pub fn build_with(
     }
     idle_pool_warnings(sys, None, &out);
     crate::covered::warn(sys, &mountinfo, &layout_mounts, &own_places, &mut out);
+    for w in crate::covered::part_warnings(&out) {
+        sys.warn(w);
+    }
     out.put("warnings", sys.warnings());
     if let Some(r) = sys.restore_refused() {
         out.put("restore_refused", r);

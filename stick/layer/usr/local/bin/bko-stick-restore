@@ -769,6 +769,8 @@ def lacks(why, dev, none):
         return "When the backup was made, something else was mounted over it and hid it, so the backup has " + none
     if why == "hidden_part":
         return "When the backup was made, something else was mounted over some of its files and hid them, so the backup has only part of them"
+    if why == "part":
+        return "When the backup was made, only part of it was mounted, so the backup has only part of its files"
     return "The backup has none of its files, or not all of them"
 said, less, seeds = {}, set(), {}
 for p in (d.get("problems") if isinstance(d, dict) else None) or []:
@@ -822,7 +824,9 @@ for p in (d.get("problems") if isinstance(d, dict) else None) or []:
                 has = "that is its only copy: when the backup was made, something else was mounted over it and hid it, so the backup has none of its files"
             elif why == "hidden_part":
                 has = "the backup has only part of its files: when it was made, something else was mounted over some of them and hid them.  This is the only copy of the files the backup doesn'"'"'t have"
-            if why in ("hidden", "hidden_part") and way:
+            elif why == "part":
+                has = "the backup has only part of its files: when it was made, only part of it was mounted.  This is the only copy of the files the backup doesn'"'"'t have"
+            if why in ("hidden", "hidden_part", "part") and way:
                 end = "  To keep them, answer no, %s, then back up again, or copy off what it holds." % way
         lost = "anew without them: they are lost" if dev in less else "anew, EMPTY: its files are lost"
         said[dev] = "%s%s is%s now, and %s.  The restore erases it and makes it %s.%s" % (dev, what, on, has, lost, end)

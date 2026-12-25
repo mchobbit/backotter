@@ -1443,15 +1443,15 @@ pub fn only_copy_todo(lack: Lack, way: Option<&str>) -> String {
         Lack::Unmounted => return ONLY_COPY_TODO.to_string(),
         Lack::Hidden => "If you can do without what is on it, let the restore erase it and make it anew without its files.",
         Lack::UnmountedApart | Lack::OwnTree => "If you can do without what is on it, let the restore erase it and make it anew, empty.",
-        Lack::HiddenPart | Lack::Unknown => "If you can do without the files the backup doesn't have, let the restore erase it and make it anew without them.",
+        Lack::HiddenPart | Lack::Part | Lack::Unknown => "If you can do without the files the backup doesn't have, let the restore erase it and make it anew without them.",
     };
     format!("{go_on}  Else stop here: {}.", only_copy_keep(lack, way))
 }
 /// How to keep the files of one: WAY, what bko-holt says to do for the next
-/// backup to have them, only where it was hidden: no backup ever has them
+/// backup to have them, only where it was hidden or mounted in part: no backup ever has them
 /// where it isn't the system's own.
 fn only_copy_keep(lack: Lack, way: Option<&str>) -> String {
-    match way.filter(|_| matches!(lack, Lack::Hidden | Lack::HiddenPart)) {
+    match way.filter(|_| matches!(lack, Lack::Hidden | Lack::HiddenPart | Lack::Part)) {
         Some(w) => format!("{w}, then back up again, or copy off what it holds"),
         None => "copy off what it holds, or back it up another way".to_string(),
     }
@@ -1461,7 +1461,7 @@ pub const ONLY_COPY_TITLE: &str = "Erase its only copy?";
 pub const ONLY_COPY_PART_TITLE: &str = "Erase what the backup lacks?";
 pub fn only_copy_title(lack: Lack) -> &'static str {
     match lack {
-        Lack::HiddenPart | Lack::Unknown => ONLY_COPY_PART_TITLE,
+        Lack::HiddenPart | Lack::Part | Lack::Unknown => ONLY_COPY_PART_TITLE,
         _ => ONLY_COPY_TITLE,
     }
 }
@@ -1482,6 +1482,7 @@ pub fn only_copy(lack: Lack, dev: &str, ty: Option<&str>, mount: Option<&str>, d
         Lack::UnmountedApart => "and that is its only copy: it was mounted nowhere when the backup was made, so the backup has none of its files.".to_string(),
         Lack::Hidden => "and that is its only copy: when the backup was made, something else was mounted over it and hid it, so the backup has none of its files.".to_string(),
         Lack::HiddenPart => "and the backup has only part of its files: when it was made, something else was mounted over some of them and hid them.  This is the only copy of the files the backup doesn't have.".to_string(),
+        Lack::Part => "and the backup has only part of its files: when it was made, only part of it was mounted.  This is the only copy of the files the backup doesn't have.".to_string(),
         Lack::OwnTree => format!("and that is its only copy: a backup of this system holds the system's own partitions only, and {dev} isn't one of them.  So the backup has none of its files, though it was mounted."),
         Lack::Unknown => "and the backup has none of its files, or not all of them.  This is the only copy of the files the backup doesn't have.".to_string(),
     };
@@ -1577,10 +1578,11 @@ fn lacks(lack: Lack, dev: &str) -> (String, &'static str) {
         Lack::Unmounted | Lack::UnmountedApart => "It was mounted nowhere when the backup was made, so the backup has none of its files".to_string(),
         Lack::Hidden => "When the backup was made, something else was mounted over it and hid it, so the backup has none of its files".to_string(),
         Lack::HiddenPart => "When the backup was made, something else was mounted over some of its files and hid them, so the backup has only part of them".to_string(),
+        Lack::Part => "When the backup was made, only part of it was mounted, so the backup has only part of its files".to_string(),
         Lack::OwnTree => format!("A backup of this system holds the system's own partitions only, and {dev} isn't one of them, so the backup has none of its files"),
         Lack::Unknown => "The backup has none of its files, or not all of them".to_string(),
     };
-    let of = if matches!(lack, Lack::HiddenPart | Lack::Unknown) { "the only copy of those it doesn't have" } else { "their only copy" };
+    let of = if matches!(lack, Lack::HiddenPart | Lack::Part | Lack::Unknown) { "the only copy of those it doesn't have" } else { "their only copy" };
     (why, of)
 }
 /// `only_copy` where it can't be told whether what is there is the one the dump
@@ -2673,6 +2675,7 @@ mod tests {
             only_copy(Lack::Unmounted, "sdb2", None, None, None, None),
             only_copy(Lack::Hidden, "sdb2", None, None, None, Some("mount it elsewhere")),
             only_copy(Lack::HiddenPart, "sdb2", None, None, None, None),
+            only_copy(Lack::Part, "sdb2", None, None, None, Some("mount it whole")),
             only_copy(Lack::OwnTree, "sdb2", None, None, None, None),
             only_copy(Lack::UnmountedApart, "sdb2", None, None, None, None),
             only_copy(Lack::Unknown, "sdb2", None, None, None, None),
@@ -2698,6 +2701,7 @@ mod tests {
             only_copy_undated(Lack::Unmounted, "sdb2", Some("vfat"), Some("/data"), Some("the WDC WD20EFRX-68EUZN0 (sdb)"), None),
             only_copy_undated(Lack::Hidden, "sdb2", None, None, None, Some("mount it elsewhere")),
             only_copy_undated(Lack::HiddenPart, "sdb2", None, None, None, None),
+            only_copy_undated(Lack::Part, "sdb2", None, None, None, Some("mount it whole")),
             only_copy_undated(Lack::OwnTree, "sdb2", None, None, None, None),
             only_copy_undated(Lack::UnmountedApart, "sdb2", None, None, None, None),
             only_copy_undated(Lack::Unknown, "sdb2", None, None, None, None),

@@ -13278,6 +13278,11 @@ fn snapshot_path(snapshot: &str, path: &str) -> (String, String) {
 /// ignored, as it always was: a btrfs loop it won't go into is an error to
 /// it).  The apart lists are written before the main list is renamed, each
 /// the same way, so the main list's being there says they are done too.
+/// "if-missing" finds only a list of its own restore's: any other is gone
+/// before the boot stage's first step (status.rs, `boot_kept`).  Its own
+/// stays after a boot stage that ended, for one run again: what read the
+/// tree since (load's own look at it as the stage ended, for one) changed
+/// atimes that a new list would take for the source's.
 /// "restore" fails on a list missing, cut short or damaged (gzip's CRC); an
 /// after list cut short only sends atimes-back more records, each set to
 /// the atime the restore gave it.  "before" also removes the uncompressed
@@ -13616,14 +13621,17 @@ impl Builder<'_> {
         // stopped or failed between the two leaves the chroot's rewrite in
         // the tree, and a run again keeps the first run's copy, not that.
         // The copy is made under .new names and renamed, the parent's
-        // mtime last (it says the copy is whole); the put-back removes it,
-        // and so do the restore and partition stages (exec.rs: a new tree).
+        // mtime last (it says the copy is whole).  The put-back removes
+        // that first: a run again after a stop in between takes the file
+        // from the tree, where it's back by then, never a copy half gone.
+        // Another restore's copy is gone before this stage's first step
+        // (status.rs, `boot_kept`).
         let devdir = format!("{t}/etc/lvm/devices");
         let (qdevdir, qlvm) = (shell_quote(&devdir), shell_quote(&format!("{t}/etc/lvm")));
         let kept = format!("{RUN_DIR}/lvm-devices");
         out.push(Cmd::new(&["sh", "-c", &format!("[ ! -e {kept}.parent ] || exit 0; rm -rf {kept} {kept}.new {kept}.parent.new; [ ! -d {qdevdir} ] || {{ cp -a {qdevdir} {kept}.new && touch -r {qlvm} {kept}.parent.new && mv {kept}.new {kept} && mv {kept}.parent.new {kept}.parent; }}")]).why("the restored LVM devices file, kept (unless a boot stage that didn't end kept it)"));
         let lvm_devices_back =
-            Cmd::new(&["sh", "-c", &format!("[ ! -d {kept} ] || {{ rm -rf {qdevdir} && cp -a {kept} {qdevdir} && touch -r {kept}.parent {qlvm} && rm -rf {kept} {kept}.parent; }}")]).why("the restored LVM devices file, put back");
+            Cmd::new(&["sh", "-c", &format!("[ ! -d {kept} ] || {{ rm -rf {qdevdir} && cp -a {kept} {qdevdir} && touch -r {kept}.parent {qlvm} && rm -f {kept}.parent && rm -rf {kept}; }}")]).why("the restored LVM devices file, put back");
         for d in ["dev", "proc", "sys", "run"] {
             out.push(Cmd::new(&[
                 "mount",

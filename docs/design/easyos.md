@@ -368,8 +368,9 @@ Deviations from the plan, each with its reason:
      write), and otherwise leaves `.XLOADED` with its own times and drops
      the save. The format and restore stages remove the saves
      (`easyos_flags_clear`; the restore's after the archiver, before the
-     atimes are listed), so no save of another load in the same rescue
-     boot, nor of an earlier restore, is used.
+     atimes are listed), and so does the boot stage of another restore, so
+     no save of another load in the same rescue boot, nor of an earlier
+     restore, is used.
    - Said: a plan note and the step's comment in `--plan-only` ("EasyOS:
      dumped running, so the restored working directory's running flags are
      reset as a clean shutdown leaves them: ..."); the step prints

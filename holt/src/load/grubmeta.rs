@@ -17,20 +17,19 @@
 //! mode, owner, group and extended attributes of each regular file in
 //! TARGET's DIR to `RUN_DIR/grub-meta`.  With no DIR in the tree the list is
 //! empty, and written all the same.  `back` removes the list once it has put
-//! all of it back.  So one that is there is of a boot stage that stopped
-//! between the two, or of a `back` that couldn't do it all, and the tree may
-//! have grub-install's files.  `keep` uses it only for a run again of the
-//! same restore's boot stage: the list says which it is (`identity`: what
-//! boot.started says, the layout with its dump time and the targets, then
-//! TARGET and DIR).  Any other is discarded, with a warning.  A partition,
-//! format or restore stage removes the list (exec.rs).
+//! all of it back.  So one that is there is of a run of this boot stage that
+//! stopped between the two, or whose `back` couldn't do it all, and the tree
+//! may have grub-install's files.  It is this restore's: load removes any
+//! other's before the stage's first step (status.rs, `boot_kept`), and a
+//! partition, format or restore stage every one.
 //!
 //! The same layout's tree may also have been restored anew by hand, which no
 //! mark tells.  So `keep` takes from the old list only what GRUB's programs
-//! may have changed (`merged`): the files gone since, and those written since
-//! the first run's `keep`, which their mtime tells.  An archiver gives the
-//! source's mtime back, so any other file has the metadata it was restored
-//! with, by the last restore.
+//! may have made anew (`merged`): a file that is gone, or that is another
+//! one than the list was made of, unless an archiver put it there.  That
+//! shows in the file alone: it has the mtime the list has, or one from
+//! before it was made, which a file's writer never leaves.  No clock of an
+//! earlier run is asked, which may have been set since.
 //!
 //! `back`, after the stage's last write in the tree and before the atimes
 //! are put back, gives each file of the list that is still a regular file
@@ -57,7 +56,6 @@
 use super::RUN_DIR;
 use super::rewrite::resolve_in_target;
 use super::rootmeta::{self, Stat, Sys as _, hex_decode, hex_encode, managed};
-use super::status::boot_started_marker;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io;
@@ -66,7 +64,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// The list's first record.
-const HEAD: &[u8] = b"bko-holt grub-meta 2";
+const HEAD: &str = "bko-holt grub-meta 3";
 
 /// The setfiles step's attribute (see above).
 const LABEL: &str = "security.selinux";
@@ -74,8 +72,8 @@ const LABEL: &str = "security.selinux";
 /// ENODATA: no such extended attribute.
 const ENODATA: i32 = 61;
 
-/// How much earlier than the clock a file system may date a write, in
-/// seconds: FAT keeps two, an ext4 with small inodes one.
+/// How much earlier than it was made a file may be dated by its file system,
+/// in seconds: FAT keeps an mtime to two.
 const COARSE: i64 = 2;
 
 type Xattrs = Vec<(String, Vec<u8>)>;
@@ -105,15 +103,19 @@ struct Kept {
     /// It has attributes that couldn't be read, so one that isn't in
     /// `xattrs` may still be the source's.
     unread: bool,
+    file: File,
 }
 
-/// The list: which boot stage's it is (`identity`), when that stage's first
-/// `keep` began (seconds since 1970), and the files.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct List {
-    id: String,
-    since: i64,
-    files: Vec<Kept>,
+/// A time: seconds since 1970, and nanoseconds.
+type Time = (i64, i64);
+
+/// Which file it is: its inode, when that was made (None: its file system or
+/// this system doesn't say), and when its contents were last written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct File {
+    ino: u64,
+    born: Option<Time>,
+    written: Time,
 }
 
 /// The calls on one path, never following it.
@@ -195,14 +197,26 @@ fn xattrs_of(p: &Path, sys: &mut impl Sys, warned: &mut Vec<String>) -> (Xattrs,
     (xattrs, some)
 }
 
+/// Which file P is; what can't be told is as if it were another.
+fn file_of(p: &Path) -> File {
+    let Ok(m) = std::fs::symlink_metadata(p) else {
+        return File::default();
+    };
+    File {
+        ino: m.ino(),
+        born: rootmeta::born(p),
+        written: (m.mtime(), m.mtime_nsec()),
+    }
+}
+
 /// The regular files below DIR, through its directories (mounts too) but no
-/// symbolic link, into OUT, each as its path below BASE and with its mtime;
-/// what can't be read into WARNED.
+/// symbolic link, into OUT, each as its path below BASE; what can't be read
+/// into WARNED.
 fn walk(
     base: &Path,
     dir: &Path,
     sys: &mut impl Sys,
-    out: &mut Vec<(Kept, i64)>,
+    out: &mut Vec<Kept>,
     warned: &mut Vec<String>,
 ) {
     let mut names = Vec::new();
@@ -230,32 +244,43 @@ fn walk(
         match st.mode & S_IFMT {
             S_IFDIR => walk(base, &p, sys, out, warned),
             S_IFREG => {
-                let mtime = std::fs::symlink_metadata(&p).map_or(0, |m| m.mtime());
                 let (xattrs, unread) = xattrs_of(&p, sys, warned);
-                let kept = Kept {
+                out.push(Kept {
                     path: p.strip_prefix(base).unwrap_or(&p).to_path_buf(),
                     mode: st.mode & 0o7777,
                     uid: st.uid,
                     gid: st.gid,
                     xattrs,
                     unread,
-                };
-                out.push((kept, mtime));
+                    file: file_of(&p),
+                });
             }
             _ => {}
         }
     }
 }
 
-/// The list's bytes: records ended by NUL, the first `HEAD`, then its
-/// identity and its time, then for each file `MODE UID GID[
-/// NAME=VALUE]...[ ?]`, the mode octal, each attribute's name and value hex
-/// and `?` for `unread`, a tab and its path.
-fn list_bytes(l: &List) -> Vec<u8> {
-    let mut b = [HEAD, b"\0", l.id.as_bytes(), b"\0"].concat();
-    b.extend(format!("{}\0", l.since).bytes());
-    for k in &l.files {
-        b.extend(format!("{:04o} {} {}", k.mode, k.uid, k.gid).bytes());
+/// The list's bytes: records ended by NUL, the first `HEAD` and how many
+/// files follow, then for each `MODE UID GID INO BORN WRITTEN[
+/// NAME=VALUE]...[ ?]`, the mode octal, the times `SECONDS.NANOSECONDS` (`-`:
+/// none), each attribute's name and value hex and `?` for `unread`, a tab and
+/// its path.
+fn list_bytes(files: &[Kept]) -> Vec<u8> {
+    let time = |(s, n): Time| format!("{s}.{n}");
+    let mut b = format!("{HEAD} {}\0", files.len()).into_bytes();
+    for k in files {
+        let born = k.file.born.map_or_else(|| "-".to_string(), time);
+        b.extend(
+            format!(
+                "{:04o} {} {} {} {born} {}",
+                k.mode,
+                k.uid,
+                k.gid,
+                k.file.ino,
+                time(k.file.written)
+            )
+            .bytes(),
+        );
         for (n, v) in &k.xattrs {
             b.extend(format!(" {}={}", hex_encode(n.as_bytes()), hex_encode(v)).bytes());
         }
@@ -284,6 +309,18 @@ fn parse_record(r: &[u8]) -> Option<Kept> {
     let mode = u32::from_str_radix(words.next()?, 8).ok()?;
     let uid = words.next()?.parse().ok()?;
     let gid = words.next()?.parse().ok()?;
+    let time = |w: &str| {
+        let (s, n) = w.split_once('.')?;
+        Some((s.parse().ok()?, n.parse().ok()?))
+    };
+    let file = File {
+        ino: words.next()?.parse().ok()?,
+        born: match words.next()? {
+            "-" => None,
+            w => Some(time(w)?),
+        },
+        written: time(words.next()?)?,
+    };
     let xattrs = words
         .map(|w| {
             let (n, v) = w.split_once('=')?;
@@ -297,19 +334,17 @@ fn parse_record(r: &[u8]) -> Option<Kept> {
         gid,
         xattrs,
         unread: whole.is_some(),
+        file,
     })
 }
 
-/// `list_bytes` read back.
-fn parse_list(b: &[u8]) -> Option<List> {
+/// `list_bytes` read back; None when it isn't a whole one.
+fn parse_list(b: &[u8]) -> Option<Vec<Kept>> {
     let mut records = b.strip_suffix(b"\0")?.split(|&c| c == 0);
-    if records.next() != Some(HEAD) {
-        return None;
-    }
-    let id = String::from_utf8(records.next()?.to_vec()).ok()?;
-    let since = std::str::from_utf8(records.next()?).ok()?.parse().ok()?;
-    let files = records.map(parse_record).collect::<Option<_>>()?;
-    Some(List { id, since, files })
+    let head = std::str::from_utf8(records.next()?).ok()?;
+    let n: usize = head.strip_prefix(HEAD)?.strip_prefix(' ')?.parse().ok()?;
+    let files = records.map(parse_record).collect::<Option<Vec<_>>>()?;
+    (files.len() == n).then_some(files)
 }
 
 /// TARGET's DIR as a chroot at TARGET finds it; None when no directory is
@@ -319,28 +354,27 @@ fn grub_dir(target: &str, dir: &str) -> Result<Option<PathBuf>, String> {
     Ok(d.filter(|d| std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir())))
 }
 
-/// Which boot stage's list it is: STARTED, what boot.started says
-/// (`status::restore_mark_text`, which load writes as each boot stage
-/// begins), then TARGET and DIR.
-fn identity(started: &str, target: &str, dir: &str) -> String {
-    format!("{started}tree {target} {dir}\n").replace('\0', "")
-}
-
-/// ID on one line, for a message.
-fn whose(id: &str) -> String {
-    id.lines().collect::<Vec<_>>().join(", ")
+/// Whether GRUB's programs may have made NOW since the list was made, where
+/// it had WAS at its path.  Not when it has WAS's contents still, or is the
+/// same file (what writes into one leaves its metadata), nor when an archiver
+/// gave it an mtime from before it was made.
+fn made_anew(now: &File, was: Option<&File>) -> bool {
+    let same = was.is_some_and(|was| {
+        now.written == was.written
+            || (now.born.is_some() && (now.ino, now.born) == (was.ino, was.born))
+    });
+    !same && now.born.is_none_or(|b| now.written.0 + COARSE >= b.0)
 }
 
 /// The files for the list of a run again: OLD's where GRUB's programs may
-/// have written since `since` or taken the file away, else as FOUND.  One
-/// they made that OLD hasn't got is theirs, and isn't listed.
-fn merged(old: List, found: Vec<(Kept, i64)>) -> Vec<Kept> {
-    let since = old.since;
-    let mut old: BTreeMap<_, _> = old.files.into_iter().map(|k| (k.path.clone(), k)).collect();
+/// have made the file anew (`made_anew`) or taken it away, else as FOUND.
+/// One they made that OLD hasn't got is theirs, and isn't listed.
+fn merged(old: Vec<Kept>, found: Vec<Kept>) -> Vec<Kept> {
+    let mut old: BTreeMap<_, _> = old.into_iter().map(|k| (k.path.clone(), k)).collect();
     let mut files = Vec::new();
-    for (now, mtime) in found {
+    for now in found {
         let was = old.remove(&now.path);
-        files.extend(if mtime >= since - COARSE {
+        files.extend(if made_anew(&now.file, was.as_ref().map(|k| &k.file)) {
             was
         } else {
             Some(now)
@@ -350,65 +384,33 @@ fn merged(old: List, found: Vec<(Kept, i64)>) -> Vec<Kept> {
     files
 }
 
-/// `keep` for the restore that boot.started's text STARTED names ("": none
-/// does, so no list can be known for its own): what it did, and its
-/// warnings.
+/// `keep`: what it did, and its warnings.
 fn keep(
     list: &Path,
-    started: &str,
     target: &str,
     dir: &str,
     sys: &mut impl Sys,
 ) -> Result<(String, Vec<String>), String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let id = identity(started, target, dir);
     let (mut found, mut warned) = (Vec::new(), Vec::new());
-    let mut discarded = |why: &str| {
+    let old = match std::fs::read(list) {
+        Ok(b) => parse_list(&b).ok_or_else(|| "not a whole list of this bko-holt's".to_string()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.to_string()),
+    };
+    let again = list.exists() && old.is_ok();
+    let old = old.unwrap_or_else(|e| {
         warned.push(format!(
-            "{}: {why}: discarded, and a new one is made",
+            "{}: {e}: discarded, and a new one is made: a file in {dir} that an earlier run of this boot stage made anew keeps the mode, owner and attributes GRUB gave it",
             list.display()
         ));
-    };
-    let old = match std::fs::read(list).map(|b| parse_list(&b)) {
-        Ok(Some(l)) if l.id == id && !started.is_empty() => Some(l),
-        Ok(Some(l)) => {
-            discarded(&format!(
-                "the list of another boot stage that didn't end ({}), not of this one ({})",
-                whose(&l.id),
-                whose(&id)
-            ));
-            None
-        }
-        Ok(None) => {
-            discarded("not a list of this bko-holt's");
-            None
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => {
-            discarded(&e.to_string());
-            None
-        }
-    };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        Vec::new()
+    });
     if let Some(d) = grub_dir(target, dir)? {
         walk(&d, &d, sys, &mut found, &mut warned);
     }
-    let again = if old.is_some() {
-        ", with the list of this boot stage's earlier run, which stopped"
-    } else {
-        ""
-    };
-    let new = List {
-        since: old.as_ref().map_or(now, |l| l.since),
-        files: match old {
-            Some(l) => merged(l, found),
-            None => found.into_iter().map(|(k, _)| k).collect(),
-        },
-        id,
-    };
+    let files = if again { merged(old, found) } else { found };
     // Whole under its name, or not there.
     let part = list.with_extension("new");
     let write = || {
@@ -418,14 +420,19 @@ fn keep(
             .create_new(true)
             .mode(0o600)
             .open(&part)?;
-        f.write_all(&list_bytes(&new))?;
+        f.write_all(&list_bytes(&files))?;
         std::fs::rename(&part, list)
     };
     write().map_err(|e| format!("{}: {e}", list.display()))?;
     Ok((
         format!(
-            "the metadata of {} files in {dir} kept{again}",
-            new.files.len()
+            "the metadata of {} files in {dir} kept{}",
+            files.len(),
+            if again {
+                ", with an earlier run's list"
+            } else {
+                ""
+            }
         ),
         warned,
     ))
@@ -526,15 +533,12 @@ fn back_one(base: &Path, k: &Kept, sys: &mut impl Sys, r: &mut Report) {
     }
 }
 
-/// `back` for the restore that STARTED names (`keep`).  The list goes once
-/// it is all put back; with a warning it stays, for a run again.
-fn back(list: &Path, started: &str, target: &str, dir: &str, sys: &mut impl Sys) -> Report {
+/// `back`.  The list goes once it is all put back; with a warning it stays,
+/// for a run again.
+fn back(list: &Path, target: &str, dir: &str, sys: &mut impl Sys) -> Report {
     let mut r = Report::default();
-    let id = identity(started, target, dir);
-    let files = match std::fs::read(list).map(|b| parse_list(&b)) {
-        Ok(Some(l)) if l.id == id => Ok(l.files),
-        Ok(Some(l)) => Err(format!("another boot stage's list ({})", whose(&l.id))),
-        Ok(None) => Err("not a list of grub-meta's".to_string()),
+    let files = match std::fs::read(list) {
+        Ok(b) => parse_list(&b).ok_or_else(|| "not a whole list of grub-meta's".to_string()),
         Err(e) => Err(e.to_string()),
     };
     let files = match files {
@@ -569,15 +573,13 @@ fn back(list: &Path, started: &str, target: &str, dir: &str, sys: &mut impl Sys)
 pub fn main(args: &[String]) -> u8 {
     let list = list_path();
     let list = Path::new(&list);
-    let started = std::fs::read_to_string(boot_started_marker()).unwrap_or_default();
     let warn = |w: &[String]| {
         for w in w {
             eprintln!("warning: bko-holt grub-meta: {w}");
         }
     };
     match args {
-        [what, target, dir] if what == "keep" => match keep(list, &started, target, dir, &mut Real)
-        {
+        [what, target, dir] if what == "keep" => match keep(list, target, dir, &mut Real) {
             Ok((said, warned)) => {
                 println!("grub-meta: {said}");
                 warn(&warned);
@@ -589,7 +591,7 @@ pub fn main(args: &[String]) -> u8 {
             }
         },
         [what, target, dir] if what == "back" => {
-            let r = back(list, &started, target, dir, &mut Real);
+            let r = back(list, target, dir, &mut Real);
             for d in &r.done {
                 println!("grub-meta: {d}");
             }
@@ -648,10 +650,6 @@ mod tests {
     use crate::testutil::TempDir;
     use std::os::unix::fs::PermissionsExt;
 
-    /// What boot.started says as a boot stage of restore A, or B, begins.
-    const A: &str = "layout a 2026-12-24T10:00:00Z\ntarget vda vdb\n";
-    const B: &str = "layout b 2026-12-24T11:00:00Z\ntarget sda vdc\n";
-
     fn put(p: &Path, content: &str, mode: u32) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         let _ = std::fs::remove_file(p);
@@ -701,7 +699,7 @@ mod tests {
     fn grub_installs_new_files_get_the_restored_modes() {
         let tmp = TempDir::new("grub-meta-mx");
         let (t, g, list) = mx(&tmp);
-        let (said, warned) = keep(&list, A, &t, "/boot/grub", &mut Real).unwrap();
+        let (said, warned) = keep(&list, &t, "/boot/grub", &mut Real).unwrap();
         assert_eq!(said, "the metadata of 6 files in /boot/grub kept");
         assert!(warned.is_empty(), "{warned:?}");
         assert_eq!(mode(&list), 0o600);
@@ -716,7 +714,7 @@ mod tests {
         };
         let right = ["x86_64-efi/normal.mod", "x86_64-efi/new.mod", "grubenv"];
         let was = right.map(untouched);
-        let r = back(&list, A, &t, "/boot/grub", &mut Real);
+        let r = back(&list, &t, "/boot/grub", &mut Real);
         assert!(r.warned.is_empty(), "{r:?}");
         assert_eq!((r.done.len(), r.same, r.gone), (4, 2, 0), "{r:?}");
         assert!(
@@ -742,7 +740,7 @@ mod tests {
         // Not in the backup: grub-install's mode; already right: not touched.
         assert_eq!(mode(&efi.join("new.mod")), 0o644);
         assert_eq!(right.map(untouched), was);
-        // All put back: no other boot stage finds the list.
+        // All put back.
         assert!(!list.exists());
     }
 
@@ -760,7 +758,7 @@ mod tests {
         ] {
             let (t, g, list) = mx(&tmp);
             let efi = g.join("x86_64-efi");
-            keep(&list, A, &t, "/boot/grub", &mut Real).unwrap();
+            keep(&list, &t, "/boot/grub", &mut Real).unwrap();
             if stopped != "before grub-install" {
                 grub_install(&g);
             }
@@ -771,58 +769,23 @@ mod tests {
                     std::fs::Permissions::from_mode(0o664),
                 )
                 .unwrap(),
-                "after back" => _ = back(&list, A, &t, "/boot/grub", &mut Real),
+                "after back" => _ = back(&list, &t, "/boot/grub", &mut Real),
                 _ => {}
             }
             assert_eq!(list.exists(), stopped != "after back", "{stopped}");
             // Run again, and stopped again after grub-install; then to its end.
             for _ in 0..2 {
-                let (_, warned) = keep(&list, A, &t, "/boot/grub", &mut Real).unwrap();
+                let (_, warned) = keep(&list, &t, "/boot/grub", &mut Real).unwrap();
                 assert!(warned.is_empty(), "{stopped}: {warned:?}");
                 grub_install(&g);
             }
-            let r = back(&list, A, &t, "/boot/grub", &mut Real);
+            let r = back(&list, &t, "/boot/grub", &mut Real);
             assert!(r.warned.is_empty(), "{stopped}: {r:?}");
             for f in ["core.efi", "grub.efi", "load.cfg"] {
                 assert_eq!(mode(&efi.join(f)), 0o664, "{stopped}: {f}");
             }
             assert_eq!(mode(&g.join("grub.cfg")), 0o600, "{stopped}");
             assert!(!list.exists(), "{stopped}");
-        }
-    }
-
-    /// A list that a boot stage of restore A left is nothing to another
-    /// one's: B's, A's on another TARGET or with another DIR, or one that no
-    /// boot.started names.
-    #[test]
-    fn another_restores_list_is_discarded() {
-        for (name, started, at, dir) in [
-            ("b", B, "t", "/boot/grub"),
-            ("target", A, "u", "/boot/grub"),
-            ("dir", A, "t", "/boot/grub2"),
-            ("none", "", "t", "/boot/grub"),
-        ] {
-            let tmp = TempDir::new(&format!("grub-meta-other-{name}"));
-            let (t, g, list) = mx(&tmp);
-            // A 0600 grub.cfg is the first restore's, 0644 this one's.
-            keep(&list, A, &t, "/boot/grub", &mut Real).unwrap();
-            std::fs::remove_dir_all(&g).unwrap();
-            let t = tmp.path().join(at);
-            let g = t.join(&dir[1..]);
-            let t = t.to_string_lossy();
-            for (f, m) in [("grub.cfg", 0o644), ("x86_64-efi/core.efi", 0o640)] {
-                restore(&g.join(f), m);
-            }
-            let (_, warned) = keep(&list, started, &t, dir, &mut Real).unwrap();
-            grub_install(&g);
-            let r = back(&list, started, &t, dir, &mut Real);
-            assert_eq!(mode(&g.join("grub.cfg")), 0o644, "{name}: {r:?}");
-            assert_eq!(mode(&g.join("x86_64-efi/core.efi")), 0o640, "{name}: {r:?}");
-            assert!(
-                warned.len() == 1 && warned[0].contains("another boot stage"),
-                "{name}: {warned:?}"
-            );
-            assert!(r.warned.is_empty() && !list.exists(), "{name}: {r:?}");
         }
     }
 
@@ -833,23 +796,114 @@ mod tests {
     fn a_tree_restored_anew_by_hand_has_its_own_modes() {
         let tmp = TempDir::new("grub-meta-anew");
         let (t, g, list) = mx(&tmp);
-        keep(&list, A, &t, "/boot/grub", &mut Real).unwrap();
+        keep(&list, &t, "/boot/grub", &mut Real).unwrap();
         grub_install(&g);
         put(&g.join("grub.cfg"), "load", 0o444);
         let core = g.join("x86_64-efi/core.efi");
         restore(&g.join("grub.cfg"), 0o644);
         restore(&core, 0o640);
         restore(&g.join("added.cfg"), 0o604);
-        keep(&list, A, &t, "/boot/grub", &mut Real).unwrap();
+        keep(&list, &t, "/boot/grub", &mut Real).unwrap();
         grub_install(&g);
         put(&g.join("added.cfg"), "load", 0o644);
-        let r = back(&list, A, &t, "/boot/grub", &mut Real);
+        let r = back(&list, &t, "/boot/grub", &mut Real);
         assert!(r.warned.is_empty(), "{r:?}");
         assert_eq!(mode(&g.join("grub.cfg")), 0o644);
         assert_eq!(mode(&core), 0o640);
         assert_eq!(mode(&g.join("added.cfg")), 0o604);
         // Not restored again: the first restore's.
         assert_eq!(mode(&g.join("x86_64-efi/load.cfg")), 0o664);
+    }
+
+    /// Which files of a run again GRUB's programs may have made: told from the
+    /// file and the list's alone, so a clock set back or on since that run
+    /// (by hand, or by NTP as the rescue system gets a network) says nothing.
+    #[test]
+    fn a_clock_set_between_two_runs_costs_no_file_its_mode() {
+        let day = 86_400;
+        let f = |ino: u64, born: Option<i64>, written: i64| File {
+            ino,
+            born: born.map(|b| (b, 7)),
+            written: (written, 9),
+        };
+        // Written on day 1, restored on day 10.
+        let was = f(5, Some(10 * day), day);
+        for (what, now, anew) in [
+            ("as it was", was, false),
+            ("GRUB's, later", f(6, Some(11 * day), 11 * day), true),
+            (
+                "GRUB's, the clock set back",
+                f(6, Some(9 * day), 9 * day),
+                true,
+            ),
+            (
+                "GRUB's, with the old inode's number",
+                f(5, Some(9 * day), 9 * day),
+                true,
+            ),
+            (
+                "GRUB's, written for a while",
+                f(6, Some(9 * day), 9 * day + 60),
+                true,
+            ),
+            (
+                "GRUB's, where none says when it was made",
+                f(5, None, 9 * day),
+                true,
+            ),
+            ("GRUB's, on FAT", f(6, Some(9 * day + 1), 9 * day), true),
+            ("written into", f(5, Some(10 * day), 9 * day), false),
+            ("restored again", f(6, Some(9 * day), day), false),
+            (
+                "restored of a later backup",
+                f(6, Some(11 * day), 2 * day),
+                false,
+            ),
+        ] {
+            assert_eq!(made_anew(&now, Some(&was)), anew, "{what}");
+        }
+        // One the list hasn't got: GRUB's, or a later backup's.
+        assert!(made_anew(&f(6, Some(9 * day), 9 * day), None));
+        assert!(!made_anew(&f(6, Some(9 * day), 2 * day), None));
+        // The list has the restored mode for the one, and what the other has.
+        let k = |mode: u32, file: File| Kept {
+            path: "f".into(),
+            mode,
+            uid: 0,
+            gid: 0,
+            xattrs: Vec::new(),
+            unread: false,
+            file,
+        };
+        for (now, mode) in [
+            (f(6, Some(9 * day), 9 * day), 0o664),
+            (f(6, Some(9 * day), 2 * day), 0o644),
+        ] {
+            let l = merged(vec![k(0o664, was)], vec![k(0o644, now)]);
+            assert_eq!((l.len(), l[0].mode), (1, mode));
+        }
+    }
+
+    /// When a file was made is known here (skipped, and said, where the
+    /// test's file system doesn't have it), as std's glibc has it.
+    #[test]
+    fn born_is_the_files_birth_time() {
+        let tmp = TempDir::new("grub-meta-born");
+        let p = tmp.path().join("f");
+        restore(&p, 0o644);
+        let Ok(want) = std::fs::metadata(&p).unwrap().created() else {
+            eprintln!("skipped: no birth time");
+            return;
+        };
+        let want = want.duration_since(std::time::UNIX_EPOCH).unwrap();
+        let (s, n) = rootmeta::born(&p).unwrap();
+        assert_eq!(
+            (s.unsigned_abs(), n),
+            (want.as_secs(), want.subsec_nanos().into())
+        );
+        assert!(!made_anew(&file_of(&p), None));
+        put(&p, "", 0o644);
+        assert!(made_anew(&file_of(&p), None));
     }
 
     /// No GRUB directory in the restored tree: an empty list, so a run
@@ -860,12 +914,12 @@ mod tests {
         let t = tmp.path().join("t");
         std::fs::create_dir_all(t.join("boot")).unwrap();
         let (ts, list) = (t.to_string_lossy().into_owned(), tmp.path().join("l"));
-        keep(&list, A, &ts, "/boot/grub", &mut Real).unwrap();
+        keep(&list, &ts, "/boot/grub", &mut Real).unwrap();
         grub_install(&t.join("boot/grub"));
-        keep(&list, A, &ts, "/boot/grub", &mut Real).unwrap();
+        keep(&list, &ts, "/boot/grub", &mut Real).unwrap();
         let l = parse_list(&std::fs::read(&list).unwrap()).unwrap();
-        assert_eq!(l.files, Vec::new());
-        let r = back(&list, A, &ts, "/boot/grub", &mut Real);
+        assert_eq!(l, Vec::new());
+        let r = back(&list, &ts, "/boot/grub", &mut Real);
         assert_eq!(r, Report::default());
     }
 
@@ -885,7 +939,7 @@ mod tests {
         let g = Path::new(&t).join("real-grub");
         symlink(out.join("f"), g.join("env")).unwrap();
         symlink(&out, g.join("dir")).unwrap();
-        let (said, _) = keep(&list, A, &t, "/boot/grub", &mut Real).unwrap();
+        let (said, _) = keep(&list, &t, "/boot/grub", &mut Real).unwrap();
         assert_eq!(said, "the metadata of 6 files in /boot/grub kept");
         // A file, then a directory, that became a link since.
         std::fs::remove_file(g.join("grubenv")).unwrap();
@@ -893,7 +947,7 @@ mod tests {
         std::fs::remove_file(g.join("grub.cfg")).unwrap();
         std::fs::remove_dir_all(g.join("x86_64-efi")).unwrap();
         symlink(&out, g.join("x86_64-efi")).unwrap();
-        let r = back(&list, A, &t, "/boot/grub", &mut Real);
+        let r = back(&list, &t, "/boot/grub", &mut Real);
         assert_eq!((r.done.len(), r.same), (0, 0), "{r:?}");
         // grub.cfg, and grub.efi, load.cfg and normal.mod, not in OUT.
         assert_eq!(r.gone, 4, "{r:?}");
@@ -912,6 +966,11 @@ mod tests {
             uid: 1000,
             gid: 4_294_967_294,
             unread: xattrs.is_empty(),
+            file: File {
+                ino: u64::MAX,
+                born: (!xattrs.is_empty()).then_some((-2, 5)),
+                written: (-1, 999_999_999),
+            },
             xattrs,
         };
         let files = vec![
@@ -928,31 +987,35 @@ mod tests {
             ),
             k(b"f", Vec::new()),
         ];
-        let l = List {
-            id: identity(A, "/t", "/boot/grub"),
-            since: -5,
-            files,
-        };
-        let b = list_bytes(&l);
-        assert_eq!(parse_list(&b), Some(l));
+        let b = list_bytes(&files);
+        assert_eq!(parse_list(&b), Some(files));
         // Cut short, and not one.
         assert_eq!(parse_list(&b[..b.len() - 2]), None);
+        // And cut between two records.
+        for (i, _) in b
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| **c == 0 && i + 1 < b.len())
+        {
+            assert_eq!(parse_list(&b[..=i]), None, "{i}");
+        }
         for bad in [
             "",
             "x\0",
-            "bko-holt grub-meta 1\0",
             "bko-holt grub-meta 2\0",
+            "bko-holt grub-meta 3\0",
         ] {
             assert_eq!(parse_list(bad.as_bytes()), None, "{bad:?}");
         }
         for bad in [
-            "0644 0 0\t/etc/x",
-            "0644 0 0\t../x",
-            "0644 0 0\t",
-            "0644 0\tx",
-            "99 0 0\tx",
-            "0644 0 0 zz=\tx",
-            "10644 0 0\tx",
+            "0644 0 0 7 - 1.0\t/etc/x",
+            "0644 0 0 7 - 1.0\t../x",
+            "0644 0 0 7 - 1.0\t",
+            "0644 0 0\tx",
+            "0644 0 0 7 1 1.0\tx",
+            "99 0 0 7 - 1.0\tx",
+            "0644 0 0 7 - 1.0 zz=\tx",
+            "10644 0 0 7 - 1.0\tx",
         ] {
             assert_eq!(parse_record(bad.as_bytes()), None, "{bad:?}");
         }
@@ -964,7 +1027,7 @@ mod tests {
             if write {
                 std::fs::write(&list, "x").unwrap();
             }
-            let r = back(&list, A, &t, "/boot/grub", &mut Real);
+            let r = back(&list, &t, "/boot/grub", &mut Real);
             assert!(
                 r.warned.len() == 1 && r.warned[0].contains("NOT put back"),
                 "{r:?}"
@@ -972,7 +1035,7 @@ mod tests {
             assert_eq!(mode(&g.join("x86_64-efi/core.efi")), 0o644);
         }
         // `keep` says so too, and makes a new one.
-        let (_, warned) = keep(&list, A, &t, "/boot/grub", &mut Real).unwrap();
+        let (_, warned) = keep(&list, &t, "/boot/grub", &mut Real).unwrap();
         assert!(
             warned.len() == 1 && warned[0].contains("discarded"),
             "{warned:?}"
@@ -1011,10 +1074,10 @@ mod tests {
             }
         }
         assert_eq!(mode(&core), 0o664);
-        keep(&list, A, &t, "/boot/grub", &mut Real).unwrap();
+        keep(&list, &t, "/boot/grub", &mut Real).unwrap();
         grub_install(&g);
         Real.set_xattr(&core, "user.new", b"n").unwrap();
-        let r = back(&list, A, &t, "/boot/grub", &mut Real);
+        let r = back(&list, &t, "/boot/grub", &mut Real);
         assert!(r.warned.is_empty(), "{r:?}");
         let (mut now, _) = xattrs_of(&core, &mut Real, &mut Vec::new());
         now.retain(|(n, _)| n != LABEL);
@@ -1119,6 +1182,7 @@ mod tests {
             uid: 5,
             gid: 6,
             unread: false,
+            file: File::default(),
             xattrs: vec![x("system.posix_acl_access", b"acl"), x("user.same", b"s")],
         };
         let fake = |fails: &[&'static str]| Fake {
@@ -1187,6 +1251,7 @@ mod tests {
             gid: 0,
             xattrs: kept,
             unread,
+            file: File::default(),
         };
         let mut sys = Fake {
             files: BTreeMap::from([(base.join("f"), (st, now))]),
@@ -1277,7 +1342,7 @@ mod tests {
             let (t, g, kept) = mx(&tmp);
             let core = g.join("x86_64-efi/core.efi");
             let mut sys = Unreadable { list };
-            let (said, warned) = keep(&kept, A, &t, "/boot/grub", &mut sys).unwrap();
+            let (said, warned) = keep(&kept, &t, "/boot/grub", &mut sys).unwrap();
             assert_eq!(said, "the metadata of 6 files in /boot/grub kept");
             assert!(
                 warned.len() == 1
@@ -1287,7 +1352,7 @@ mod tests {
             );
             grub_install(&g);
             sys.list = false;
-            let r = back(&kept, A, &t, "/boot/grub", &mut sys);
+            let r = back(&kept, &t, "/boot/grub", &mut sys);
             assert!(r.warned.is_empty(), "{r:?}");
             assert_eq!(mode(&core), 0o664);
         }

@@ -217,8 +217,25 @@ others:
 | `restore.started`, `restore.done` | as `restore` begins, and ends: the snapshot | as `partition` begins; the first also as `format` ends, the second as `assemble`, `format` or `restore` begins | whether the session's last copy is whole; `next` |
 | `boot.started`, `boot.done` | as `boot` begins, and ends: the session's last one, whose the first says | as `restore` begins (under `--json`, `partition` too) or `format` ends; the second also as `boot` begins | `boot`'s row; `next` |
 | `keys.done` | once `boot`'s key steps have run | as `partition`, `assemble` or `restore` begins | they aren't run again |
+| `kept.for` | as `restore` or `boot` begins | as `partition` or `format` begins | whose the files are that `boot` puts back (below) |
 | `opened` | as `open` ends | as `partition` begins | `next` |
 | `partitioned.boot`, `format.began` (Haiku) | as `partition`, or `format`, begins and ends | the second as `partition` begins | whether the system restarted since; which disk it is; that what is in the partitions is older |
+
+`kept.for` says which restore (the layout with its dump time, the targets, and
+where the tree is mounted) the files are of that load keeps in `RUN_DIR` for
+the boot stage to put back (`status.rs`, `boot_kept`): LVM's devices file
+(`lvm-devices`, its directory's time beside it), the metadata of GRUB's files
+(`grub-meta`), the times of EasyOS's running flags, and every path's atime
+(`atimes.before.gz`).  A boot stage that stopped leaves them, and one run
+again for the same restore uses them, for the tree has by then what the first
+one's programs wrote.  A boot stage of another restore removes them before its
+first step, and says which; where there was more than the atimes, in a
+warning, as the other restore's own boot stage, run again, then lacks them.  A
+`partition`, `format` or `restore` that begins removes them too.  The atimes'
+list stays when the boot stage ends, for one run again: a new one would have
+the atimes that load's own look at the tree gave.  No mark tells that a tree
+was restored anew by hand, for the same layout and targets, after a boot stage
+that stopped: LVM's file and the atimes are the first copy's then.
 
 `left` goes by contents (`load/anew.rs`).  A UUID or a name doesn't tell who
 made what is there, nor what was put into it since: an earlier restore of
@@ -944,11 +961,12 @@ efivarfs bound in):
    backup hadn't got keeps what GRUB gave it, and contents and mtimes stay
    the new ones.
    A boot stage run again after one that stopped uses that one's list for
-   the files GRUB may have written since, by their mtimes; any other is
-   listed as it is now, for the tree may have been restored anew by hand.
-   The list says whose it is (what boot.started says, the target directory
-   and GRUB's): another restore's is discarded, with a warning.  A
-   partition, format or restore stage removes it.  A rescue system started
+   the files GRUB may have made anew since: another file than the list was
+   made of (its inode and birth time), that wasn't given an mtime from
+   before it was made, as an archiver does.  Any other is listed as it is
+   now, for the tree may have been restored anew by hand.  No clock of the
+   earlier run is asked.  A list that isn't whole is discarded, with a
+   warning.  Whose the list is: "The marks", `kept.for`.  A rescue system started
    again after a boot stage that stopped halfway has lost the list, and load
    can't say so: boot.started and the other marks were in `RUN_DIR` too, and
    in the tree GRUB's newer files look the same after a stage that ended.

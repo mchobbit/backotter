@@ -12,6 +12,11 @@
 //! system's.  There the system's module refuses the dump (`OwnPlaces`), and
 //! nothing more is said of it here.
 //!
+//! What isn't in the mount table of the dump, as it is no disk's (a memory
+//! filesystem, an overlay), may be over a directory of one.  Where another mount
+//! shows that directory's files (a btrfs's top level), `dump` and `load` warn that
+//! they are to be restored from there by hand (`mounted_over`).
+//!
 //! Nothing is said, as nothing is lost, of
 //!   - one that is seen all the same, at another place or in what covers it:
 //!     a bind of the same tree, systemd-sysext's overlay on a /usr of its own,
@@ -40,6 +45,7 @@ use crate::report::BackupSource;
 use crate::sys::Sys;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 
 /// What of a hidden mount's files a backup has all the same.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1017,9 +1023,117 @@ pub(crate) fn warn(
             entries[i].put("covered_by", by);
         }
     }
+    let under = mounted_over(sys, all, v);
+    for (at, ty, views) in under.iter().map(over) {
+        sys.warn(format!(
+            "{at}: {ty} is mounted over the disk's own files there: a backup of what is seen at {at} doesn't have them; if it has {}, they are in that, and `bko-holt load` may leave it to you to restore them from there by hand",
+            views.join(" or ")
+        ));
+    }
     if let Some(storage) = v.at_mut(&["storage"]) {
         storage.put(RECORDED, true);
+        if !under.is_empty() {
+            storage.put(MOUNTED_OVER, under);
+        }
     }
+}
+
+/// In `storage`: `mounted_over`'s.
+pub(crate) const MOUNTED_OVER: &str = "mounted_over";
+
+/// Where what is under a memory filesystem or an overlay is stale by nature, or
+/// the kernel's and the boot's to make.
+const STALE: [&str; 8] = [
+    "/tmp",
+    "/var/tmp",
+    "/run",
+    "/var/run",
+    "/var/lock",
+    "/dev",
+    "/proc",
+    "/sys",
+];
+
+/// The mounts of ALL that are no disk's (a memory filesystem, an overlay), over a
+/// directory with files of one that a backup of dump V reads: with the places
+/// where other mounts show that directory, as the top level of a btrfs does.
+/// Without any the dump can't see it, and nothing is said.  Not an overlay with
+/// layers in the directory: what is seen there may be its files.
+fn mounted_over(sys: &Sys, all: &[Mount], v: &Value) -> Vec<Value> {
+    let sources = v.arr_at(&["storage", "backup_sources"]).iter();
+    let sources = sources.filter(|s| s.get_str("from") == s.get_str("path"));
+    let sources: Vec<&str> = sources.filter_map(|s| s.get_str("from")).collect();
+    let is_read = |m: &Mount| {
+        mounts::is_layout_mount(m) && sources.contains(&&m.target[..]) && !mounts::hidden(all, m)
+    };
+    let on = |m: &Mount| all.iter().find(|p| p.id == m.parent && p.id != m.id);
+    let mut out = Vec::new();
+    for m in all {
+        let is_stale = |d: &&str| m.target == **d || mounts::below(d, &m.target);
+        let is_none = mounts::is_layout_mount(m) || m.fstype == "autofs";
+        if is_none || STALE.iter().any(is_stale) || m.views_in(&m.target) || mounts::hidden(all, m)
+        {
+            continue;
+        }
+        // (Two may be stacked there.)
+        let mut under = std::iter::successors(on(m), |b| on(b));
+        let below = under.find(|b| b.target != m.target || mounts::is_layout_mount(b));
+        let Some(below) = below.filter(|b| b.target != m.target && is_read(b)) else {
+            continue;
+        };
+        let rest = m.target.strip_prefix(below.target.trim_end_matches('/'));
+        let dir = below.root.trim_end_matches('/').to_string() + rest.unwrap_or(&m.target);
+        let shown = |x: &Mount| {
+            let rest = dir.strip_prefix(x.root.trim_end_matches('/'))?;
+            let at = format!("{}{rest}", x.target.trim_end_matches('/'));
+            let is_same = x.devno == below.devno && x.fstype == below.fstype;
+            let is_seen =
+                |n: &Mount| n.parent != x.id || !(n.target == at || mounts::below(&n.target, &at));
+            (x.id != below.id
+                && is_same
+                && (rest.is_empty() || rest.starts_with('/'))
+                && is_read(x)
+                && all.iter().all(is_seen)
+                && sys.look_within(&at, None, has_files) == Some(true))
+            .then(|| Value::from(at))
+        };
+        let views: Vec<Value> = all.iter().filter_map(shown).collect();
+        if !views.is_empty() {
+            let one = Obj::new().set("target", &m.target[..]);
+            out.push(
+                one.set("fstype", &m.fstype[..])
+                    .set("seen_at", views)
+                    .build(),
+            );
+        }
+    }
+    out
+}
+
+/// Whether DIR has anything but directories in it, at any depth.
+fn has_files(dir: &Path) -> bool {
+    let all = dir.read_dir().into_iter().flatten().flatten();
+    all.into_iter().any(|e| match e.file_type() {
+        Ok(ty) if ty.is_dir() => has_files(&e.path()),
+        ty => ty.is_ok(),
+    })
+}
+
+/// Of M, one of `mounted_over`'s: the place, what was mounted there, and where else
+/// its files were seen.
+pub(crate) fn over(m: &Value) -> (&str, String, Vec<&str>) {
+    let ty = m.get_str("fstype").unwrap_or_default();
+    let a = if ty.starts_with(['a', 'e', 'i', 'o']) {
+        "an"
+    } else {
+        "a"
+    };
+    let views = m.arr_at(&["seen_at"]).iter().filter_map(Value::as_str);
+    (
+        m.get_str("target").unwrap_or_default(),
+        format!("{a} {ty}"),
+        views.collect(),
+    )
 }
 
 /// In `storage`, true: the dump has looked for hidden mounts (`warn`), so that
@@ -1248,7 +1362,7 @@ fn by_order(entries: &[Value]) -> Vec<Mount> {
         .map(|(i, e)| {
             let at = e.get_str("target").unwrap_or_default();
             let above = || {
-                let mut dirs = std::path::Path::new(at).ancestors().skip(1);
+                let mut dirs = Path::new(at).ancestors().skip(1);
                 dirs.find_map(|d| last.get(d.to_str()?).copied())
             };
             let on = before.insert(at, i).or_else(above);

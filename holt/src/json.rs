@@ -291,16 +291,19 @@ impl Obj {
     }
 }
 
+// --- Printing -----------------------------------------------------------------
+
 impl Value {
     /// The report's layout: two-space indents, and arrays of scalars that fit
     /// on one line kept on one line.
     pub fn pretty(&self) -> String {
         let mut out = String::new();
-        write_value(self, 0, &mut out);
+        write_pretty(self, 0, &mut out);
         out.push('\n');
         out
     }
 
+    /// All on one line, without spaces.
     pub fn compact(&self) -> String {
         let mut out = String::new();
         write_compact(self, &mut out);
@@ -308,7 +311,9 @@ impl Value {
     }
 }
 
+/// Appends S to OUT as a JSON string, quotes included.
 pub fn escape(s: &str, out: &mut String) {
+    // autorewritten
     out.push('"');
     for c in s.chars() {
         match c {
@@ -319,8 +324,8 @@ pub fn escape(s: &str, out: &mut String) {
             '\t' => out.push_str("\\t"),
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 || c == '\u{7f}' => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+            c if c.is_ascii_control() => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
             }
             c => out.push(c),
         }
@@ -328,9 +333,9 @@ pub fn escape(s: &str, out: &mut String) {
     out.push('"');
 }
 
-fn write_scalar(v: &Value, out: &mut String) {
+fn write_compact(v: &Value, out: &mut String) {
+    // autorewritten
     match v {
-        Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Int(n) => {
             let _ = write!(out, "{n}");
@@ -338,19 +343,70 @@ fn write_scalar(v: &Value, out: &mut String) {
         Value::UInt(n) => {
             let _ = write!(out, "{n}");
         }
-        Value::Float(f) => {
-            if f.is_finite() {
-                let s = format!("{f}");
-                out.push_str(&s);
-                if !s.contains(['.', 'e', 'E']) {
-                    out.push_str(".0");
-                }
-            } else {
-                out.push_str("null");
+        Value::Float(f) if f.is_finite() => {
+            let _ = write!(out, "{f}");
+            // Rust prints 2.0 as "2", which would read back as an integer.
+            if f.fract() == 0.0 {
+                out.push_str(".0");
             }
         }
+        // JSON has no infinity and no NaN.
+        Value::Null | Value::Float(_) => out.push_str("null"),
         Value::Str(s) => escape(s, out),
-        Value::Arr(_) | Value::Obj(_) => write_compact(v, out),
+        Value::Arr(a) => {
+            out.push('[');
+            write_separated(a, ",", out, write_compact);
+            out.push(']');
+        }
+        Value::Obj(o) => {
+            out.push('{');
+            write_separated(o, ",", out, |(k, v), out| {
+                escape(k, out);
+                out.push(':');
+                write_compact(v, out);
+            });
+            out.push('}');
+        }
+    }
+}
+
+/// The widest an array may be to stay on one line: its indent and its
+/// `compact` text, so the key before it and the spaces after its commas
+/// aren't counted.
+const INLINE_WIDTH: usize = 100;
+
+/// Writes V, whose first line is already indented by INDENT spaces.
+fn write_pretty(v: &Value, indent: usize, out: &mut String) {
+    // autorewritten
+    let inner = indent + 2;
+    match v {
+        Value::Arr(a) if a.iter().all(is_scalar) && indent + v.compact().len() <= INLINE_WIDTH => {
+            out.push('[');
+            write_separated(a, ", ", out, write_compact);
+            out.push(']');
+        }
+        Value::Arr(a) if !a.is_empty() => {
+            out.push('[');
+            write_separated(a, ",", out, |item, out| {
+                new_line(inner, out);
+                write_pretty(item, inner, out);
+            });
+            new_line(indent, out);
+            out.push(']');
+        }
+        Value::Obj(o) if !o.is_empty() => {
+            out.push('{');
+            write_separated(o, ",", out, |(k, v), out| {
+                new_line(inner, out);
+                escape(k, out);
+                out.push_str(": ");
+                write_pretty(v, inner, out);
+            });
+            new_line(indent, out);
+            out.push('}');
+        }
+        // A scalar, "[]" or "{}".
+        _ => write_compact(v, out),
     }
 }
 
@@ -358,93 +414,24 @@ fn is_scalar(v: &Value) -> bool {
     !matches!(v, Value::Arr(_) | Value::Obj(_))
 }
 
-const INLINE_WIDTH: usize = 100;
-
-fn write_value(v: &Value, indent: usize, out: &mut String) {
-    match v {
-        Value::Arr(a) if a.is_empty() => out.push_str("[]"),
-        Value::Obj(o) if o.is_empty() => out.push_str("{}"),
-        Value::Arr(a) => {
-            if a.iter().all(is_scalar) {
-                let mut line = String::new();
-                write_compact(v, &mut line);
-                if line.len() + indent <= INLINE_WIDTH {
-                    // write_compact has no spaces; add one after each comma
-                    // between elements for readability.
-                    out.push('[');
-                    for (i, e) in a.iter().enumerate() {
-                        if i > 0 {
-                            out.push_str(", ");
-                        }
-                        write_scalar(e, out);
-                    }
-                    out.push(']');
-                    return;
-                }
-            }
-            out.push_str("[\n");
-            for (i, e) in a.iter().enumerate() {
-                pad(indent + 2, out);
-                write_value(e, indent + 2, out);
-                if i + 1 < a.len() {
-                    out.push(',');
-                }
-                out.push('\n');
-            }
-            pad(indent, out);
-            out.push(']');
+fn write_separated<T>(
+    items: &[T],
+    separator: &str,
+    out: &mut String,
+    write_item: impl Fn(&T, &mut String),
+) {
+    // autorewritten
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(separator);
         }
-        Value::Obj(o) => {
-            out.push_str("{\n");
-            for (i, (k, e)) in o.iter().enumerate() {
-                pad(indent + 2, out);
-                escape(k, out);
-                out.push_str(": ");
-                write_value(e, indent + 2, out);
-                if i + 1 < o.len() {
-                    out.push(',');
-                }
-                out.push('\n');
-            }
-            pad(indent, out);
-            out.push('}');
-        }
-        _ => write_scalar(v, out),
+        write_item(item, out);
     }
 }
 
-fn write_compact(v: &Value, out: &mut String) {
-    match v {
-        Value::Arr(a) => {
-            out.push('[');
-            for (i, e) in a.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_compact(e, out);
-            }
-            out.push(']');
-        }
-        Value::Obj(o) => {
-            out.push('{');
-            for (i, (k, e)) in o.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                escape(k, out);
-                out.push(':');
-                write_compact(e, out);
-            }
-            out.push('}');
-        }
-        _ => write_scalar(v, out),
-    }
-}
-
-fn pad(n: usize, out: &mut String) {
-    for _ in 0..n {
-        out.push(' ');
-    }
+fn new_line(indent: usize, out: &mut String) {
+    out.push('\n');
+    out.extend(std::iter::repeat_n(' ', indent));
 }
 
 // --- Parsing ------------------------------------------------------------------

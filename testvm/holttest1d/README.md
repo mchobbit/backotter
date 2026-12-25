@@ -2238,9 +2238,11 @@ All three drivers write the same way, through `ht1-lib.sh`:
   test each (`testvm/test2/tests/test_ht1_programs.py`): the `cmp-*` rigs',
   `fault-prep-test.sh`, `ht1-bsd-test.sh`, `ht1-json-test.py` and, on a
   Linux controller only (it reads `/proc`), `ht1-snap-test.sh` without an
-  IMAGE.  By hand still: `ht1-lib-test.sh` on a host, after a change of
-  `ht1-lib.sh`, `ht1.sh`, `ht1-queue.sh` or `ram-size.sh`, and
-  `ht1-snap-test.sh IMAGE`.
+  IMAGE.  That file runs three programs from outside this directory too
+  (`compare/rt-decoder-test.sh`, `go-netbsd-fix-test.sh` and
+  `rolog/make-dirty-test.sh`).  By hand
+  still: `ht1-lib-test.sh` on a host, after a change of `ht1-lib.sh`,
+  `ht1.sh`, `ht1-queue.sh` or `ram-size.sh`, and `ht1-snap-test.sh IMAGE`.
 
 Each run also records, in `logs/`:
 

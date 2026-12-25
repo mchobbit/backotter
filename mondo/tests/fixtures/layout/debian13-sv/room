@@ -1,0 +1,9 @@
+sets 46 /
+sets 1 /	/boot	/home
+sets 1 /	/etc	/var
+sets 1 /	/srv/byhand	/usr
+sets 1 /	/usr	/var
+sets 3 /boot
+sets 53 /usr
+sets 9 /var
+big 314572800 /

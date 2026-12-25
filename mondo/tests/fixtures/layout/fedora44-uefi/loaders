@@ -1,0 +1,4 @@
+1036008 351e131d3c4a636704e9cae7d1296baf8a05beca9922cfebbfa48933c9bf1ad3 boot/efi/EFI/BOOT/BOOTX64.EFI
+4153768 937365096bcb96b6a1fd79c772d11460e0a8cc0031b6596af7a9ad28c7dcd02f boot/efi/EFI/fedora/grubx64.efi
+1036008 351e131d3c4a636704e9cae7d1296baf8a05beca9922cfebbfa48933c9bf1ad3 boot/efi/EFI/fedora/shim.efi
+1036008 351e131d3c4a636704e9cae7d1296baf8a05beca9922cfebbfa48933c9bf1ad3 boot/efi/EFI/fedora/shimx64.efi

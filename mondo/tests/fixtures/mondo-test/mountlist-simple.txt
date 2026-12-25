@@ -1,0 +1,5 @@
+/dev/sda1 / ext4 388693 d5374121-469a-4d18-9a7a-e8af6c7ccbc4
+/dev/sda8 /home ext3 66777140 7c8ac730-2704-49ee-a824-e7b372897ca7
+/dev/sda5 /usr ext4 6040288 983cd0eb-455c-4962-9763-b0ebd38cbbd4
+/dev/sda6 /var ext4 687796 fce66147-7acf-45c8-81af-8ecefe3de107
+/dev/sda7 swap swap 3068372 6f852e66-1431-47d7-ab8f-56c179ba9b49

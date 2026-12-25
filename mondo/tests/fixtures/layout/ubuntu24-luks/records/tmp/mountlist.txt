@@ -1,0 +1,4 @@
+/dev/dm-0 lvm lvm 14142464 cHJb0Q-H7MJ-dxDh-laYi-hiZR-8N0r-c62Aed
+/dev/ubuntu-vg/ubuntu-lv / ext4 lvm ef24147f-a302-474c-a87b-7d376fe5826b
+/dev/vda2 /boot ext4 1835008 811cc938-cf7f-44af-8e0a-6f2cfba8b490
+/dev/vda1 /boot/efi vfat 781312 DFD3-B738

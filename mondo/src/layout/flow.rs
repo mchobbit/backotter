@@ -1,0 +1,179 @@
+//! What was at each place during the backup, and what is there for the restore: so where
+//! the files of a btrfs go.  docs/design/mondo-layout.md, "btrfs", "Mounted by hand".
+
+use super::Facts;
+use super::btrfs::{KIND, Tree, idle, is_in, trim};
+use super::left;
+use super::make::Work;
+use super::refuse::files_at;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A directory of a file system: its device, and the path from its top level, without a
+/// slash at either end.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Spot {
+    pub on: String,
+    pub path: String,
+}
+
+/// What the backup has from one place, down to the next one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Flow {
+    /// Without a slash at the end.
+    pub at: String,
+    /// What was there.  `None`: a mount of which no record says what it showed.
+    pub from: Option<Spot>,
+    /// Where that was mounted: here or further up.  Empty: no record says it.
+    pub by: String,
+    /// What the files go into.
+    pub to: Option<Spot>,
+    /// Whether there are any.  `None`: only that there are some here or beside it.
+    pub files: Option<bool>,
+}
+
+impl Flow {
+    /// Whether they go into what they were in.
+    pub(super) fn stays(&self) -> bool {
+        self.from.is_some() && self.from == self.to
+    }
+}
+
+/// Which of `mount`'s lines could be seen during the backup.  What is mounted later at the
+/// same place, or above it, hides one.  Not `/`: the initramfs moves what it has mounted
+/// there, so that `/` comes after `/proc`.  Nor what stands for a mount that is made at the
+/// first look.
+pub(super) fn visible(facts: &Facts) -> Vec<bool> {
+    let all = facts.mounts.here().map_or(&[][..], |m| m);
+    let mut later: BTreeSet<&str> = BTreeSet::new();
+    let mut out: Vec<bool> = Vec::new();
+    for m in all.iter().rev() {
+        let at = trim(&m.target);
+        let auto = m.fstype == "autofs";
+        out.push(!auto && !ups(at).any(|p| later.contains(p)));
+        if !auto {
+            later.insert(at);
+        }
+    }
+    // Only the last of several at `/` is there.
+    out.reverse();
+    out
+}
+
+/// The place AT and all above it but `/`, from the lowest; for `/` itself that.
+fn ups(at: &str) -> impl Iterator<Item = &str> {
+    let mut next = Some(at);
+    std::iter::from_fn(move || {
+        let own = next?;
+        let up = own.rfind('/').map(|i| &own[..i]);
+        next = up.filter(|u| !u.is_empty());
+        Some(own)
+    })
+}
+
+/// PATH with REST below it.
+fn below(path: &str, rest: &str) -> String {
+    let rest = rest.trim_start_matches('/');
+    match (path, rest) {
+        (p, "") => p.into(),
+        ("", r) => r.into(),
+        (p, r) => format!("{p}/{r}"),
+    }
+}
+
+/// What is mounted at each place.
+type Mounts = BTreeMap<String, Option<Spot>>;
+
+/// What is at the place AT where ALL are mounted, and at which of them.
+fn at<'a>(all: &'a Mounts, place: &str) -> Option<(&'a String, Option<Spot>)> {
+    let mut up = ups(place).chain(["/"]);
+    let (own, spot) = up.find_map(|p| all.get_key_value(p))?;
+    let rest = &place[own.trim_end_matches('/').len()..];
+    let spot = spot.as_ref().map(|s| Spot {
+        on: s.on.clone(),
+        path: below(&s.path, rest),
+    });
+    Some((own, spot))
+}
+
+/// Whether the backup has files from PLACE.  Only mount points have a number.
+fn has_files(facts: &Facts, place: &str) -> Option<bool> {
+    let counted = |p: &str| facts.names.below.contains_key(p.trim_start_matches('/'));
+    if place == "/" {
+        return Some(true);
+    }
+    if counted(place) {
+        return Some(files_at(facts, place) > 0);
+    }
+    let up = ups(place).find(|p| counted(p)).unwrap_or("/");
+    let none = left::not_read(facts, place) || (up != "/" && files_at(facts, up) == 0);
+    none.then_some(false)
+}
+
+/// The flows of each of TREES, in the order of their places.  Where the log's list of mounts
+/// has nothing, not even `/`, the place had what fstab says.
+pub(super) fn all(work: &Work<'_>, trees: &[Tree]) -> Vec<Vec<Flow>> {
+    let facts = work.facts;
+    let rows = facts.mounts.here().map_or(&[][..], |m| m);
+    let mut seen = Mounts::new();
+    for (m, _) in rows.iter().zip(visible(facts)).filter(|(_, v)| *v) {
+        let on = work.device(&m.source).unwrap_or_else(|| m.source.clone());
+        let tree = trees.iter().find(|t| t.device == on && m.fstype == KIND);
+        let path = tree.map_or(Some(String::new()), |t| t.shown.get(&m.target).cloned());
+        let spot = path.map(|path| Spot { on, path });
+        seen.insert(trim(&m.target).into(), spot);
+    }
+    let mut back = Mounts::new();
+    let mut add = |at: &str, on: &str, path: &str| {
+        let (on, path) = (on.to_string(), path.to_string());
+        back.insert(trim(at).into(), Some(Spot { on, path }));
+    };
+    let some = trees.iter().any(|t| !t.by_hand.is_empty());
+    let lines = || facts.fstab.here().into_iter().flatten();
+    for (name, c) in work.contents.iter().filter(|(_, c)| c.kind != KIND) {
+        let idle = |at: &String| some && lines().any(|l| l.file == *at && idle(work, l));
+        let places = c.mounts().filter(|at| at.starts_with('/') && !idle(at));
+        places.for_each(|at| add(at, name, ""));
+    }
+    for t in trees {
+        let lines = t.listed.iter().filter(|(at, _)| !t.left.contains(*at));
+        lines.for_each(|(at, path)| add(at, &t.device, path));
+        for at in &t.by_hand {
+            let shown = t.shown.iter().find(|(s, _)| trim(s) == at);
+            if let Some((_, path)) = shown {
+                add(at, &t.device, path);
+            }
+        }
+    }
+    // And where a subvolume shows in one around it.
+    let mut places: BTreeSet<String> = seen.keys().chain(back.keys()).cloned().collect();
+    for (at, spot) in seen.iter().chain(&back) {
+        let Some(spot) = spot else { continue };
+        let tree = trees.iter().find(|t| t.device == spot.on);
+        let inner = tree.into_iter().flat_map(|t| &t.subvolumes);
+        for s in inner.filter(|s| s.path != spot.path && is_in(&s.path, &spot.path)) {
+            let rest = s.path[spot.path.len()..].trim_start_matches('/');
+            places.insert(format!("{}/{rest}", at.trim_end_matches('/')));
+        }
+    }
+    let flow = |place: &String| {
+        let to = at(&back, place).and_then(|(_, to)| to);
+        let (by, from) = match at(&seen, place) {
+            Some((by, from)) => (by.clone(), from),
+            None => (String::new(), to.clone()),
+        };
+        Flow {
+            at: place.clone(),
+            from,
+            by,
+            to,
+            files: has_files(facts, place),
+        }
+    };
+    let flows: Vec<Flow> = places.iter().map(flow).collect();
+    let on = |s: &Option<Spot>, t: &Tree| s.as_ref().is_some_and(|s| s.on == t.device);
+    let own = |t: &Tree| {
+        let own = flows.iter().filter(|f| on(&f.from, t) || on(&f.to, t));
+        own.cloned().collect()
+    };
+    trees.iter().map(own).collect()
+}

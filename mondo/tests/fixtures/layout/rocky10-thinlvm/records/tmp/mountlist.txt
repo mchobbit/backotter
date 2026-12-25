@@ -1,0 +1,4 @@
+/dev/vda3 lvm lvm 15725568 9euQTP-rxdY-qLTO-xweq-nBxx-Lpg0-U6O1QX
+/dev/mapper/rl_rocky10--thinlvm-root / xfs lvm 2628a050-b30a-410c-a55f-2613e199665f
+/dev/vda2 /boot xfs 1048576 88f318c1-639b-41a5-8e06-727e53a61b3e
+/dev/mapper/rl_rocky10--thinlvm-swap swap swap lvm cd1e93eb-1518-44d6-b138-40afd77e8043

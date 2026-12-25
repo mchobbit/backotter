@@ -19,141 +19,14 @@
 
 use super::codes::{Note, NoteCode, Notes, Problem, ProblemCode, Problems};
 use super::layout::{find_device, for_each_device_mut};
+pub use crate::fsprofiles::kernel_version;
+use crate::fsprofiles::{EXT4_BASE, XFS_PROFILES};
 use crate::json::{Obj, Value};
 use crate::load::shared::{self, Mount};
 use crate::mounts::mount_point;
 
 /// The types --reformat converts between.
 pub const TYPES: [&str; 3] = ["ext4", "xfs", "btrfs"];
-
-/// mkfs.xfs's kernel profiles (/`usr/share/xfsprogs/mkfs/lts_X.Y.conf)`: the
-/// oldest kernel each is for, and the features it turns on, by the names
-/// bko-holt's XFS probe gives them (format reads the new filesystem back
-/// and holds it to these: load/readback.rs).  A v5 (crc) superblock always
-/// has ftype, lazysbcount, attr2 and projid32bit.  exchange, parent and
-/// metadir are in none of them: `commands::mkfs_xfs` names them off.
-const XFS_PROFILES: [((u32, u32), &[&str]); 7] = [
-    (
-        (4, 19),
-        &[
-            "lazysbcount",
-            "attr2",
-            "projid32bit",
-            "crc",
-            "finobt",
-            "ftype",
-            "sparse",
-        ],
-    ),
-    (
-        (5, 4),
-        &[
-            "lazysbcount",
-            "attr2",
-            "projid32bit",
-            "crc",
-            "finobt",
-            "reflink",
-            "ftype",
-            "sparse",
-        ],
-    ),
-    (
-        (5, 10),
-        &[
-            "lazysbcount",
-            "attr2",
-            "projid32bit",
-            "crc",
-            "finobt",
-            "reflink",
-            "ftype",
-            "sparse",
-        ],
-    ),
-    (
-        (5, 15),
-        &[
-            "lazysbcount",
-            "attr2",
-            "projid32bit",
-            "crc",
-            "finobt",
-            "reflink",
-            "inobtcount",
-            "ftype",
-            "sparse",
-            "bigtime",
-        ],
-    ),
-    (
-        (6, 1),
-        &[
-            "lazysbcount",
-            "attr2",
-            "projid32bit",
-            "crc",
-            "finobt",
-            "reflink",
-            "inobtcount",
-            "ftype",
-            "sparse",
-            "bigtime",
-        ],
-    ),
-    (
-        (6, 6),
-        &[
-            "lazysbcount",
-            "attr2",
-            "projid32bit",
-            "crc",
-            "finobt",
-            "rmapbt",
-            "reflink",
-            "inobtcount",
-            "ftype",
-            "sparse",
-            "bigtime",
-            "nrext64",
-        ],
-    ),
-    (
-        (6, 12),
-        &[
-            "lazysbcount",
-            "attr2",
-            "projid32bit",
-            "crc",
-            "finobt",
-            "rmapbt",
-            "reflink",
-            "inobtcount",
-            "ftype",
-            "sparse",
-            "bigtime",
-            "nrext64",
-        ],
-    ),
-];
-
-/// ext4's features as e2fsprogs 1.43 to 1.46 make them by default.
-const EXT4_BASE: [&str; 14] = [
-    "has_journal",
-    "ext_attr",
-    "resize_inode",
-    "dir_index",
-    "filetype",
-    "extent",
-    "64bit",
-    "flex_bg",
-    "sparse_super",
-    "large_file",
-    "huge_file",
-    "dir_nlink",
-    "extra_isize",
-    "metadata_csum",
-];
 
 /// Mount options any filesystem takes; every other one is the old type's.
 const GENERIC_OPTIONS: [&str; 20] = [
@@ -266,12 +139,6 @@ fn arr<'a>(v: &'a Value, path: &[&str]) -> &'a [Value] {
     v.at(path)
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice)
-}
-
-/// "6.18.60-1-lts" -> (6, 18).
-pub fn kernel_version(v: &str) -> Option<(u32, u32)> {
-    let mut it = v.split(|c: char| !c.is_ascii_digit());
-    Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
 }
 
 /// "1.47.4-1" -> (1, 47).

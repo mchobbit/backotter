@@ -1,0 +1,4 @@
+# Written by BackOtter's make-from-live.sh
+/dev/mapper/data-root / ext4 defaults 0 1
+UUID=C82D-DD11 /boot/efi vfat umask=0077 0 2
+/dev/mapper/data-swap none swap sw 0 0

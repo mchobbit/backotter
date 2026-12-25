@@ -1,0 +1,2 @@
+/dev/vda1 /efi vfat 2097152 FD59-F5CC
+/dev/vda2 / ext4 23066624 9bf631d0-e085-4d2f-a1f8-80fedd53dca5

@@ -1,11 +1,9 @@
 # MX Linux 25.4 on the A100 (BackShot1)
 
-**2026-12-25: rehearsed in QEMU, every step of it passed. The A100 is next.**
-The first run failed on two faults of BackShot1's own checks. Both are fixed,
-and the second half passed when it ran again (see "Rehearsal"). HoltTest1 is
-open: its guest is built, and the first run, mxl1, failed on the comparison of
-the files alone. Two of the three causes were the harness's and are fixed. The
-third, three file modes, is the user's to decide (see "Run mxl1"). On `os/mx`:
+**2026-12-25: BackShot1 on the A100 passed: install, backup, one restore
+round and verify, nothing unexpected (see "Real run").** Before it, the QEMU
+rehearsal passed, and HoltTest1 run mxl2 differed in three file modes alone,
+which the user accepted that day (see "Run mxl2"). On `os/mx`:
 `testvm/realworld/mx-bootstrap.sh`, its rehearsal `mx-bootstrap-qemu.sh`, the
 guest's builder `testvm/make-mx.sh`, their unit tests
 (`testvm/test2/tests/test_mx_bootstrap.py`), BackShot1's two fixes
@@ -502,7 +500,7 @@ It is private: not registered (`classes.json`, `rebuild-one.sh`) and not
 published. The farm's own `mx25` is MX 25.3 on a BIOS disk without LUKS.
 **Built on chopin on 2026-12-25, at the first try:** the install took 345 s,
 every check is `ok`, and the disk is 8.2 GiB (`/bkoscratch/mx-wt/vms/mx254luks`).
-HoltTest1 hasn't passed yet; see "Run mxl1".
+HoltTest1's result: "Run mxl2".
 
 The guest is installed by the rehearsal's first half (`MX_GUEST=mx254luks`,
 set only by make-mx.sh): the rescue boot with its refusals and checks, then
@@ -587,7 +585,7 @@ reads it as UTC, on both sides. So `EFI/debian` and its `grub.cfg` came out
 vm-mount gets load's option for this guest, from the source's dump, as GNOME
 OS's does. BackShot1 backs up the running system, so its comparison was right.
 
-**Three modes, still open (3 of the 7).** In `/boot/grub/x86_64-efi`,
+**Three modes, accepted as they are (3 of the 7).** In `/boot/grub/x86_64-efi`,
 `core.efi`, `grub.efi` and `load.cfg` are 0664 on the source and 0644 on the
 restored disk. This is what load really writes: its boot stage runs
 grub-install again, under umask 022, and that makes the three anew. The source
@@ -606,6 +604,25 @@ vm-mount's and ht1.sh's lines for this are in blocks marked
 registered cell. Without the markers, vm-mount's alone would re-key 100 cells
 each of HoltTest2 and GuestTest2, and `stic:qubes43`; ht1.sh's 121 of
 HoltTest2. If the guest is ever registered, these markers have to go as well.
+
+### Run mxl2 (2026-12-25, chopin): three modes, accepted
+
+With the same `bko-holt` and the two harness fixes. `RESULT FAIL (1)`, and the
+one FAIL is `fsmeta: DIFF mode: 3`: `core.efi`, `grub.efi` and `load.cfg` in
+`/boot/grub/x86_64-efi`, 0664 on the source and 0644 restored. Everything else
+agreed:
+
+- 285,340 paths. None is missing, and the only added ones are load's own log
+  and its directory. 342 differences are the boot stage's, by rule.
+- /home is in it: all 124 records are the same on both sides.
+- The dumps: 0 differences in 961 fields, 23 of them ignored by rule.
+- One passphrase prompt at each boot, and the same services down as on the
+  source and as in the hand check.
+- Peak: 15.8 GiB of RAM disk, 2.6 GiB of memory.
+
+**The user accepted this output on 2026-12-25.** Giving the three files the
+source's modes after grub-install is left as a separate change to holt: it
+changes restore output, so it needs its own approval and comparison.
 
 ### The commands
 
@@ -681,24 +698,46 @@ ht1.sh's other uses of `systemctl` don't matter for this guest. It powers
 guests off with `poweroff`, and a plain run never calls its
 `systemctl reboot`. judge.py has no rule about the init.
 
-## Real run
+## Real run on the A100: PASS (2026-12-25)
 
-Only after the user says so, on the serial the user confirms
-(S7XMNF0Y787118).
+The user approved the restore output and the erasing of S7XMNF0Y787118 for
+this run. Driven from Bigfoot, from `testvm/realworld` of `os/mx` at
+561c8b098, `TMPDIR` in `~/backotter-work/mx-a100/tmp`. Logs:
+`~/backotter-work/mx-a100/`; the run's record:
+`~/backotter-work/backshot1-runs/S7XMNF0Y787118/debian-13-20261225-091458`.
+Tools: the `bko-holt` of mxl2 (76092fbf7056) and rustic 0.12.0+backotter.8
+(7098bc27ea65).
 
-1. Put `mx-bootstrap.sh`, the ISO and the keys on the drive, from the booted
-   stick (testvm/realworld/backshot1/README.md, "Putting a bootstrap on the
-   drive"): the first two in `backshot1/mx/`.
-2. On the stick, as root, with a network (openssh-server):
+1. Before: the disk held the finished Lubuntu test and nothing else, and
+   nobody used the machine. `stage`, `drive-check`, `to-stick`.
+2. The install, 16 minutes with the copy of the ISO:
 
    ```
-   mx-bootstrap.sh S7XMNF0Y787118 /mnt/bs1-backup/backshot1/mx/MX-25.4_Xfce_x64.iso /mnt/bs1-backup/backshot1/keys a100
+   backshot1 --on a100 bootstrap bs-mx mx-bootstrap.sh --erase-serial S7XMNF0Y787118 \
+       --input chopin:/bkoscratch/rebuild-inputs/mx254/MX-25.4_Xfce_x64.iso \
+       --ok BKO-MX-INSTALL-OK --limit 90 -- \
+       '{SERIAL}' '{INPUT:MX-25.4_Xfce_x64.iso}' '{KEYS}' '{HOST}'
    ```
 
-   It erases the disk and ends with `BKO-MX-INSTALL-OK`. The host name is
-   `a100`, `SOURCE_HOST` in `a100.conf`.
-3. Boot MX and type the passphrase. Then `backshot1 --on a100 wait-host`,
-   `stage TOOLS_DIR` and `adopt`, and the run itself.
+3. `reboot`. The passphrase was typed once, at the A100. MX came up through
+   its own entry, "MX Linux" (`EFI/MX/shimx64.efi`), with /, /home, the swap
+   file and zram, and LightDM.
+4. `stage`, `adopt`, `restart` with nothing typed: `UNLOCK=drive` for both
+   volumes. `hold on`, `preflight`: OK.
+5. `phase1 --detach`: PHASE 1 OK, all of the backup's data read back.
+6. `cycle debian-13-20261225-091458 1 --erase-serial S7XMNF0Y787118 --hold`:
+   PASS in 8 minutes. Before the first boot, the strict comparison of the
+   files and the comparison of the layouts had no differences. After it,
+   285,372 files: missing 0, added 4, changed 375, xattrs 0, none unexpected.
+   The three GRUB modes are the "expected" ones here too. Both volumes were
+   opened by the drive. 51 firmware entries before and after.
+7. `xcheck ... --half R luks-uuid`: PASS, both volumes.
+
+Not checked: whether a service fails that didn't before the backup, `n/a`
+under sysvinit. Not run: a second round with load's own wipe
+(`--load-wipes`, bs1-all's half B), since the approval was for one round.
+
+The A100 is left on the restored MX, adopted, hold on.
 
 ## Unverified assumptions
 

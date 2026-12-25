@@ -2707,6 +2707,9 @@ fn run_core(
                 );
                 return (EXIT_FAILED, out, format!("bko-holt load: boot: {text}\n"));
             }
+            if let Err(e) = kept::not_begun(sys) {
+                log_line(&mut log, &format!("note: {e}"));
+            }
         }
         // Every command ran and is on the disks: the stage is no longer
         // under way, and its read-back decides.
@@ -2879,7 +2882,7 @@ fn run_core(
             }
         }
         if before.is_some() && s != Stage::Assemble {
-            match kept::made_anew(&this, sys) {
+            match kept::made_anew(&this, s == Stage::Format, sys) {
                 Ok(None) => {}
                 Ok(Some(text)) => {
                     log_line(&mut log, &text);
@@ -11005,6 +11008,83 @@ mod tests {
                     && said[0].contains("LVM's devices file"),
                 "{name}: {said:?}"
             );
+            // Its end shows that the tree is the one they were of.
+            t.file(&format!("{RUN_DIR}/atimes.before.gz"), "x");
+            assert!(!s.read(KEPT_FOR).unwrap().contains("since"), "{name}");
+        }
+    }
+
+    /// The mark of a stage that began goes too where nothing is kept any
+    /// more: what is kept next is of the tree that is there.
+    #[test]
+    fn a_stage_that_began_counts_only_for_what_was_kept_then() {
+        let (t, s, a, _) = stopped_with_lvm("load-exec-kept-since");
+        let was = s.read(KEPT_FOR).unwrap();
+        t.file(KEPT_FOR, was.replace("end\n", "since format\nend\n"));
+        std::fs::remove_file(t.p(&format!("{RUN_DIR}/lvm-devices.parent"))).unwrap();
+        std::fs::remove_dir_all(t.p(&format!("{RUN_DIR}/lvm-devices"))).unwrap();
+        for _ in 0..2 {
+            let (code, _, err) = boot_with_lvm(&t, &s, &a, &|| Err("stopped".into()));
+            assert_eq!(code, EXIT_FAILED, "{err}");
+            assert!(!err.contains("warning:"), "{err}");
+        }
+    }
+
+    /// A disk that has only its name to tell it, made anew, may be another
+    /// one than what was kept is of: that one's boot stage says it is gone.
+    /// Not where a serial number tells, nor once the restore is made anew.
+    #[test]
+    fn a_disk_made_anew_by_its_name_alone_leaves_word() {
+        for (serial, again, says) in [("", false, 1), ("S1", false, 0), ("", true, 0)] {
+            let name = format!("{serial}-{again}");
+            let (t, s, a, b) = two_restores(&format!("load-exec-kept-name-{name}"));
+            t.file("/sys/block/vdb/serial", serial).file(DEVICES, "A's");
+            let (code, _, err) = boot_with_lvm(&t, &s, &a, &|| Err("stopped".into()));
+            assert_eq!(code, EXIT_FAILED, "{err}");
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                mkfs_leaves(&t, &b, c);
+                Ok(Vec::new())
+            };
+            let (code, out, err) = stage_with(&s, &b, Stage::Format, &step);
+            assert_eq!(code, EXIT_OK, "{name}: {out}{err}");
+            let sure = out.contains("went with the tree it was of");
+            assert_eq!(sure, !serial.is_empty(), "{name}: {out}");
+            if again {
+                let (code, out, err) = stage_with(&s, &a, Stage::Format, &step);
+                assert_eq!(code, EXIT_OK, "{name}: {out}{err}");
+            }
+            let (_, said) = boot_to_its_end(&t, &s, &a);
+            assert_eq!(said.len(), says, "{name}: {said:?}");
+            assert!(said.iter().all(|l| l.contains("what may be this restore")), "{said:?}");
+        }
+    }
+
+    /// What may be this restore's, its disk under another name, is said to
+    /// be gone once, and never after a restore or format has made it anew.
+    #[test]
+    fn what_may_be_its_own_is_said_once() {
+        for stage in [None, Some(Stage::Restore), Some(Stage::Format)] {
+            let name = stage.map_or("boot", Stage::name);
+            let (t, s, a, b) = two_restores(&format!("load-exec-kept-once-{name}"));
+            t.file(DEVICES, "A's");
+            let (code, _, err) = boot_with_lvm(&t, &s, &a, &|| Err("stopped".into()));
+            assert_eq!(code, EXIT_FAILED, "{err}");
+            // B's boot stage discards it; then A's disk has another name.
+            assert_eq!(boot_to_its_end(&t, &s, &b).1.len(), 1);
+            let was = s.read(KEPT_FOR).unwrap();
+            let (now, lost) = was.split_once("lost ").unwrap();
+            t.file(KEPT_FOR, format!("{now}lost {}", lost.replace(" vdb ", " vdc ")));
+            if let Some(stage) = stage {
+                let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                    mkfs_leaves(&t, &a, c);
+                    Ok(Vec::new())
+                };
+                let (code, out, err) = stage_with(&s, &a, stage, &step);
+                assert_eq!(code, EXIT_OK, "{name}: {out}{err}");
+            }
+            let said = boot_to_its_end(&t, &s, &a).1;
+            assert_eq!(said.len(), usize::from(stage.is_none()), "{name}: {said:?}");
+            assert_eq!(boot_to_its_end(&t, &s, &a).1, Vec::<String>::new(), "{name}");
         }
     }
 
@@ -11057,7 +11137,7 @@ mod tests {
         t.file(DEVICES, "the rescue system's");
         let (_, said) = boot_to_its_end(&t, &s, &a);
         assert!(
-            said.len() == 1 && said[0].contains("earlier boot stage of this restore stopped"),
+            said.len() == 1 && said[0].contains("earlier boot stage of what may be this restore"),
             "{said:?}"
         );
         // Said once: its own are kept anew.
@@ -11141,29 +11221,42 @@ mod tests {
         assert_eq!(code, EXIT_FAILED, "{err}");
         let (_, said) = boot_to_its_end(&t, &s, &a);
         assert!(
-            said.iter().any(|l| l.contains("earlier boot stage of this restore stopped")),
+            said.iter().any(|l| l.contains("earlier boot stage of what may be this restore")),
             "{said:?}"
         );
     }
 
     /// The printed commands ask nothing: run by hand for B, they would put
-    /// back A's, so the plan says what to remove first.
+    /// back A's, so the plan says what to remove first.  Where the files may
+    /// be this restore's own, it says that they must stay then.
     #[test]
     fn a_printed_boot_stage_says_what_another_restore_kept() {
-        let (_t, s, a, b) = stopped_with_lvm("load-exec-kept-printed");
+        let (t, s, a, b) = stopped_with_lvm("load-exec-kept-printed");
         let print = |lay: &Layout| {
             let o = opts_of(&["--map", "vda=vdb", "--only", "boot"]);
             let (code, out, err) = run(lay, &o, &s, &[Stage::Boot]);
             assert_eq!(code, EXIT_OK, "{out}{err}");
-            out
+            let said = out.lines().find(|l| l.contains("run by hand"));
+            said.unwrap_or_default().to_string()
         };
-        assert!(!print(&a).contains("run by hand would use"));
-        let out = print(&b);
+        let own = |l: &str| l.contains("may be this restore's own") && l.contains("must stay");
+        assert_eq!(print(&a), "");
+        let said = print(&b);
         assert!(
-            out.contains("run by hand would use")
-                && out.contains(&format!("rm -rf {RUN_DIR}/lvm-devices.parent {RUN_DIR}/lvm-devices")),
-            "{out}"
+            said.contains("another restore (layout deb13 ")
+                && said.contains(&format!(
+                    "rm -rf {RUN_DIR}/lvm-devices.parent {RUN_DIR}/lvm-devices {KEPT_FOR}"
+                ))
+                && !own(&said),
+            "{said}"
         );
+        let was = s.read(KEPT_FOR).unwrap();
+        t.file(KEPT_FOR, was.replace(" vdb ", " vdc "));
+        assert!(own(&print(&a)), "another name");
+        t.file(KEPT_FOR, &was[..was.len() - 5]);
+        assert!(own(&print(&a)), "damaged");
+        std::fs::remove_file(t.p(KEPT_FOR)).unwrap();
+        assert!(own(&print(&a)), "none");
     }
 
     /// The partition stage forgets each table's record before it writes, so

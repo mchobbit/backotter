@@ -240,18 +240,23 @@ one's programs wrote.
   `since` line, which goes again where the stage failed and what is on the
   disks is as it was.  Where it stays (a stage that failed part way, or was
   killed), nothing tells whether the tree is another one by now: `boot` uses
-  the files, and warns.
+  the files, and warns; the line goes once `boot` has ended well, or where
+  nothing is kept any more.
 - `boot`, or `restore` after its copy, removes another restore's files, and
   says which before it does: in a warning where there was more than the
   atimes.  The mark keeps a `lost` line for it, so that the other restore's
-  own boot stage says so too.  While they are removed the mark says
+  own boot stage says so too, once where only the name of its disk is another.
+  `partition` and `format` write one as well where only its name tells the
+  disk.  Once `restore`, or `format`, has made that restore's tree anew, its
+  line goes.  While they are removed the mark says
   `clearing`: after a kill then, what is left is no one's.
 - The atimes' list stays when the boot stage ends, for one run again: a new one
   would have the atimes that load's own look at the tree gave.
 - No mark tells that a tree was restored anew by hand, for the same layout and
   targets, after a boot stage that stopped: LVM's file and the atimes are the
   first copy's then.  Nor do the printed commands ask, run by hand: the plan
-  names the files to remove first where they are another restore's.
+  names the files to remove first where they are another restore's, and says
+  where they may be this one's own, which must stay.
 
 `left` goes by contents (`load/anew.rs`).  A UUID or a name doesn't tell who
 made what is there, nor what was put into it since: an earlier restore of

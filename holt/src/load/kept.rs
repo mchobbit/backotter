@@ -184,6 +184,14 @@ impl Restore {
         out
     }
 
+    /// Whether a disk of O's is one of this restore's, told by its serial
+    /// number or WWID, not by its name.
+    fn surely_shares(&self, o: &Self) -> bool {
+        let sure = |d: &&Disk| d.sure;
+        let mut mine = self.disks.iter().filter(sure);
+        mine.any(|d| o.disks.iter().filter(sure).any(|x| d.id == x.id))
+    }
+
     /// The mark's lines of it.
     fn text(&self) -> String {
         let mut s = format!("layout {}\n", self.layout);
@@ -206,6 +214,15 @@ impl fmt::Display for Restore {
     }
 }
 
+/// What was discarded of a restore, for its boot stage to say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Lost {
+    of: Restore,
+    what: String,
+    /// A boot stage of one that may be it has said so.
+    said: bool,
+}
+
 /// What `kept.for` says.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Mark {
@@ -216,8 +233,7 @@ struct Mark {
     since: Option<String>,
     /// The files are being removed: what is left of them is no one's.
     clearing: bool,
-    /// What was discarded of other restores, for their boot stages.
-    lost: Vec<(Restore, String)>,
+    lost: Vec<Lost>,
 }
 
 impl Mark {
@@ -235,9 +251,13 @@ impl Mark {
                 None if line == "clearing" => mark.clearing = true,
                 Some(("layout", l)) => mark.of = Some(parse_restore(l, &mut lines)?),
                 Some(("since", stage)) => mark.since = Some(stage.into()),
-                Some(("lost", what)) => {
+                Some((word @ ("lost" | "lost-said"), what)) => {
                     let l = lines.next()?.strip_prefix("layout ")?;
-                    mark.lost.push((parse_restore(l, &mut lines)?, what.into()));
+                    mark.lost.push(Lost {
+                        of: parse_restore(l, &mut lines)?,
+                        what: what.into(),
+                        said: word == "lost-said",
+                    });
                 }
                 _ => return None,
             }
@@ -253,8 +273,9 @@ impl Mark {
         if self.clearing {
             s += "clearing\n";
         }
-        for (of, what) in &self.lost {
-            let _ = write!(s, "lost {what}\n{}", of.text());
+        for l in &self.lost {
+            let word = if l.said { "lost-said" } else { "lost" };
+            let _ = write!(s, "{word} {}\n{}", l.what, l.of.text());
         }
         s + "end\n"
     }
@@ -358,34 +379,52 @@ pub(crate) fn begins(stage: &str, new: &Restore, sys: &Sys) -> Result<bool, Stri
     mark.write(sys).map(|()| true)
 }
 
-/// That stage changed nothing after all.
+/// That stage changed nothing after all, or a boot stage has ended since: the
+/// files are of the tree that is there.
 pub(crate) fn not_begun(sys: &Sys) -> Result<(), String> {
     let mut mark = Mark::read(sys);
-    mark.since = None;
+    if mark.since.take().is_none() {
+        return Ok(());
+    }
     mark.write(sys)
 }
 
-/// A partition or format stage has made NEW's disks anew: what is of a tree
-/// that was there goes, and what to say of that.  Not where that can't be
-/// told: then the mark has what `begins` wrote.
-pub(crate) fn made_anew(new: &Restore, sys: &Sys) -> Result<Option<String>, String> {
+/// A partition or format stage has made NEW's disks anew, and with TREE the
+/// file systems too: what is of a tree that was there goes, and what to say
+/// of that.  Not where the disks may be others by their names: then the mark
+/// has what `begins` wrote.  Under the same name, but with nothing else to
+/// tell them, it goes and the mark has it (`Mark::lost`).
+pub(crate) fn made_anew(new: &Restore, tree: bool, sys: &Sys) -> Result<Option<String>, String> {
     let mut mark = Mark::read(sys);
-    mark.lost.retain(|(of, _)| of.shares(new) != Same::Yes);
+    // One's own tree is new: nothing in it is changed.
+    let over = |of: &Restore| of.surely_shares(new) || tree && of.same(new) != Same::No;
+    mark.lost.retain(|l| !over(&l.of));
     let Some(of) = mark.of.take_if(|of| of.shares(new) == Same::Yes) else {
         return mark.write(sys).map(|()| None);
     };
     let gone = there(sys);
-    let then = Mark {
+    let (what, sure) = (gone.join(", "), of.surely_shares(new));
+    let text = format!(
+        "note: what {RUN_DIR} had for the boot stage of {of} {}: {what}",
+        if sure {
+            "went with the tree it was of"
+        } else {
+            "is discarded: the disk made anew has that one's name, and no serial number or WWID of its own to tell whether it is that one"
+        }
+    );
+    let mut then = Mark {
         lost: mark.lost,
         ..Mark::default()
     };
+    if !over(&of) && matters(&gone) {
+        then.lost.push(Lost {
+            of,
+            what,
+            said: false,
+        });
+    }
     Mark::clear(sys, &then)?;
-    Ok(matters(&gone).then(|| {
-        format!(
-            "note: what {RUN_DIR} had for the boot stage of {of} went with the tree it was of: {}",
-            gone.join(", ")
-        )
-    }))
+    Ok(matters(&gone).then_some(text))
 }
 
 /// The place is NEW's from here: as its boot stage begins, or, with a new
@@ -406,43 +445,47 @@ pub(crate) fn take(
         of: Some(new.clone()),
         ..Mark::default()
     };
-    for (of, what) in mark.lost {
-        let same = of.same(new);
-        if !anew && same != Same::No {
+    for mut l in mark.lost {
+        let same = l.of.same(new);
+        // Its tree is new: nothing in it is changed.
+        if anew && same != Same::No {
+            continue;
+        }
+        if same == Same::Yes || same == Same::Maybe && !l.said {
             say(
                 format!(
-                    "warning: an earlier boot stage of {} stopped, and what it had kept is gone, discarded for another restore's: {what}; what it changed of them stays changed in this tree: --only restore, then --only boot, puts that right",
-                    if same == Same::Yes {
+                    "warning: an earlier boot stage of {} stopped, and what it had kept is gone, discarded for another restore or as the disk was made anew: {}; what it changed of them stays changed in this tree, if it is that one's: --only restore, then --only boot, puts that right",
+                    if l.of.surely_shares(new) {
                         "this restore".into()
                     } else {
-                        format!("what may be this restore ({of})")
-                    }
+                        format!("what may be this restore ({})", l.of)
+                    },
+                    l.what
                 ),
                 true,
             );
+            l.said = true;
         }
         // Killed while it discarded them: said again.
         if mark.clearing && same == Same::No {
-            say(discarded(Some(&of), Same::No, &what, true), true);
+            say(discarded(Some(&l.of), Same::No, &l.what, true), true);
         }
         if same != Same::Yes {
-            then.lost.push((of, what));
+            then.lost.push(l);
         }
     }
     let same = mark.of.as_ref().map_or(Same::Maybe, |of| of.same(new));
     if same == Same::Yes && !mark.clearing && !anew {
-        if let Some(stage) = &mark.since {
-            if !had.is_empty() {
-                let warns = matters(&had);
-                say(
-                    format!(
-                        "{}: a {stage} stage began on this restore's disks after an earlier boot stage had kept {}, and didn't end: whether the tree is still the one they are of can't be told, and they are used; if the tree was made anew since by hand, they are the earlier one's",
-                        if warns { "warning" } else { "note" },
-                        had.join(", ")
-                    ),
-                    warns,
-                );
-            }
+        if let Some(stage) = mark.since.as_ref().filter(|_| !had.is_empty()) {
+            let warns = matters(&had);
+            say(
+                format!(
+                    "{}: a {stage} stage began on this restore's disks after an earlier boot stage had kept {}, and didn't end: whether the tree is still the one they are of can't be told, and they are used; if the tree was made anew since by hand, they are the earlier one's",
+                    if warns { "warning" } else { "note" },
+                    had.join(", ")
+                ),
+                warns,
+            );
             then.since.clone_from(&mark.since);
         }
         let was = mark.of.map(|of| of.tree).unwrap_or_default();
@@ -466,8 +509,11 @@ pub(crate) fn take(
     if unsaid && !had.is_empty() {
         let (what, warns) = (had.join(", "), matters(&had));
         say(discarded(mark.of.as_ref(), same, &what, warns), warns);
-        then.lost
-            .extend(mark.of.filter(|_| warns).map(|of| (of, what)));
+        then.lost.extend(mark.of.filter(|_| warns).map(|of| Lost {
+            of,
+            what,
+            said: same == Same::Maybe,
+        }));
     }
     Mark::clear(sys, &then)
 }
@@ -498,30 +544,35 @@ fn discarded(of: Option<&Restore>, same: Same, what: &str, warns: bool) -> Strin
 }
 
 /// For who runs NEW's printed boot stage by hand, which doesn't ask whose the
-/// files are: what to remove first.
+/// files are: what to remove first, or, where they may be NEW's own and the
+/// only good copy, when.
 pub(crate) fn by_hand(new: &Restore, sys: &Sys) -> Option<String> {
     let mark = Mark::read(sys);
-    if !mark.clearing && mark.of.as_ref().is_some_and(|of| of.same(new) == Same::Yes) {
+    let same = mark.of.as_ref().map_or(Same::Maybe, |of| of.same(new));
+    if same == Same::Yes && !mark.clearing {
         return None;
     }
     let is = |k: &String| std::fs::symlink_metadata(sys.p(k)).is_ok();
     let paths = groups().into_iter().flat_map(|g| g.1).filter(is);
-    let paths: Vec<String> = paths.collect();
-    let whose = mark.of.map_or_else(
-        || "a restore that can't be told".to_string(),
-        |of| format!("another restore ({of})"),
-    );
-    (!paths.is_empty()).then(|| {
-        format!(
-            "these commands run by hand would use what an earlier boot stage of {whose} kept (load --commit removes it): first run rm -rf {}",
-            paths.join(" ")
-        )
+    let paths = paths.collect::<Vec<_>>().join(" ");
+    if paths.is_empty() {
+        return None;
+    }
+    Some(match mark.of {
+        // (The mark too: what is there later may be these commands' own.)
+        Some(of) if same == Same::No && !mark.clearing => format!(
+            "these commands run by hand would use what an earlier boot stage of another restore ({of}) kept (load --commit removes it): before their first run, not one after they stopped, run rm -rf {paths} {}",
+            marker()
+        ),
+        _ => format!(
+            "{RUN_DIR} has what an earlier boot stage kept, which these commands run by hand use, and whose it is can't be told: it may be this restore's own, and the only good copy, which must stay; only if another system was restored in this session, first run rm -rf {paths}"
+        ),
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Disk, Mark, Restore, Same};
+    use super::{Disk, Lost, Mark, Restore, Same};
 
     fn restore(disks: &[(&str, &str, bool, &str)]) -> Restore {
         let disks = disks.iter().map(|&(src, name, sure, id)| Disk {
@@ -567,6 +618,9 @@ mod tests {
         };
         assert_eq!(two("x", "y").same(&other), Same::No);
         assert_eq!(two("x", "y").shares(&other), Same::Yes);
+        // Told by its number, or by its name alone.
+        assert!(two("x", "y").surely_shares(&other));
+        assert!(!one("vdb", false, "").surely_shares(&one("vdb", false, "")));
     }
 
     /// The mark reads back as written; one cut short, or an older bko-holt's,
@@ -579,7 +633,13 @@ mod tests {
             of: Some(r.clone()),
             since: Some("format".into()),
             clearing: true,
-            lost: vec![(r.clone(), "x, y".into()), (r, "z".into())],
+            lost: [("x, y", false), ("z", true)]
+                .map(|(what, said)| Lost {
+                    of: r.clone(),
+                    what: what.into(),
+                    said,
+                })
+                .into(),
         };
         let text = mark.text();
         assert_eq!(Mark::parse(&text), Some(mark));

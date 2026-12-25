@@ -262,6 +262,11 @@ Read from the code, so the protocol is built on what's there.
   entries of `storage.mounts`, holt/README.md).  `load` takes a dump with
   neither for an older one, which doesn't tell what was hidden, and goes by the
   order and the sizes of its mounts.
+- `storage.mounted_over` (2026-12-25, Linux only, left out where empty): the
+  mounts that are no disk's (a tmpfs, an overlay) over a directory of a disk with
+  files in it, which another mount shows: `target`, `fstype`, and `seen_at`, the
+  places where they are seen (holt/README.md).  `load` has a WARNING note for each
+  whose files don't come back, and does nothing else by it.
 - No keyboard: nothing in `holt/src` reads `vconsole.conf`,
   `/etc/default/keyboard` or any keymap file.  (Since RT10l the dump's
   `keyboard` section: `src/keyboard.rs`.)

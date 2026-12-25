@@ -28,6 +28,21 @@ pub fn unescape(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// The value of the option K (`subvol=`) in OPTS, fstab's options without their
+/// escapes, as mount has it: the last one's, without the quotes that it may be
+/// in, where a comma is part of it.
+pub(crate) fn last_value<'a>(opts: &'a str, k: &str) -> Option<&'a str> {
+    let mut quoted = false;
+    let ends = |c: char| {
+        quoted ^= c == '"';
+        c == ',' && !quoted
+    };
+    let all: Vec<&str> = opts.split(ends).collect();
+    let last = all.iter().rev().find_map(|o| o.strip_prefix(k))?;
+    let bare = last.strip_prefix('"').and_then(|x| x.strip_suffix('"'));
+    Some(bare.unwrap_or(last))
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Mount {
     pub id: u32,

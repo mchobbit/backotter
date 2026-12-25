@@ -23,7 +23,7 @@ pub use crate::fsprofiles::kernel_version;
 use crate::fsprofiles::{EXT4_BASE, XFS_PROFILES};
 use crate::json::{Obj, Value};
 use crate::load::shared::{self, Mount};
-use crate::mounts::mount_point;
+use crate::mounts::{last_value, mount_point, unescape};
 
 /// The types --reformat converts between.
 pub const TYPES: [&str; 3] = ["ext4", "xfs", "btrfs"];
@@ -369,28 +369,24 @@ pub fn fstab_type(ty: &str, from: &str, to: &str) -> String {
 /// A btrfs mount's subvolume path from its options (subvol=/@ -> "@"), or
 /// by subvolid= from the filesystem's list; "" for the top level.
 fn mounted_subvolume(options: &str, fs: &Value) -> String {
-    for o in options.split(',') {
-        if let Some(p) = o.strip_prefix("subvol=") {
-            // fstab's \040 decoded, as libmount does (audit records-2).
-            return crate::mounts::unescape(p).trim_matches('/').to_string();
+    // fstab's \040 decoded, as libmount does (audit records-2).
+    let opts = unescape(options);
+    if let Some(p) = last_value(&opts, "subvol=") {
+        return p.trim_matches('/').to_string();
+    }
+    if let Some(id) = last_value(&opts, "subvolid=").and_then(|i| i.parse::<u64>().ok()) {
+        if id == 5 {
+            return String::new();
         }
-        if let Some(id) = o
-            .strip_prefix("subvolid=")
-            .and_then(|i| i.parse::<u64>().ok())
+        if let Some(p) = arr(fs, &["subvolumes"])
+            .iter()
+            .find(|x| x.get("id").and_then(Value::as_u64) == Some(id))
+            .and_then(|x| s(x, "path"))
         {
-            if id == 5 {
-                return String::new();
-            }
-            if let Some(p) = arr(fs, &["subvolumes"])
-                .iter()
-                .find(|x| x.get("id").and_then(Value::as_u64) == Some(id))
-                .and_then(|x| s(x, "path"))
-            {
-                return p
-                    .trim_start_matches("<FS_TREE>/")
-                    .trim_matches('/')
-                    .to_string();
-            }
+            return p
+                .trim_start_matches("<FS_TREE>/")
+                .trim_matches('/')
+                .to_string();
         }
     }
     // No option: the default subvolume.
@@ -1609,6 +1605,33 @@ mod tests {
            "packages": {"xfsprogs": "7.2.1-1", "e2fsprogs": "1.47.4-1", "btrfs-progs": "7.3-1"}}}"#,
         )
         .unwrap()
+    }
+
+    /// A line's subvol= or subvolid= in quotes, and after another one, is read
+    /// as it is alone: @home is folded, not left out as mounted nowhere.
+    #[test]
+    fn quoted_and_repeated_subvol() {
+        let with = |home: &str| {
+            let j = eos().compact();
+            let quoted = home.replace('"', r#"\""#);
+            assert!(j.contains("subvol=/@home,"), "{j}");
+            let j = j.replace("subvol=/@home,", &format!("{quoted},"));
+            let v = crate::json::parse(&j).unwrap();
+            let r = work_out(&v, &re(&[("/", "xfs")]));
+            assert!(r.problems.is_empty(), "{:?}", r.problems);
+            let path = grub_path(&v, &r.changes[0], "/@home/grub", false);
+            (r, path)
+        };
+        let want = with("subvol=/@home");
+        assert_eq!(want.1.as_deref(), Some("/home/grub"));
+        for said in [
+            r#"subvol="/@home""#,
+            "subvol=/@,subvol=/@home",
+            r#"subvolid="257""#,
+            "subvolid=256,subvolid=257",
+        ] {
+            assert_eq!(with(said), want, "{said}");
+        }
     }
 
     fn re(a: &[(&str, &str)]) -> Vec<(String, String)> {

@@ -487,12 +487,11 @@ pub(crate) fn devices<'a>(v: &'a Value, e: &'a Value) -> Vec<&'a str> {
 /// The subvolume of dump V's btrfs on DEV that a mount with the options OPTS
 /// shows, without its slashes ("": the top level).
 pub(crate) fn subvol_by(v: &Value, dev: &str, opts: &str) -> String {
-    let opt = |k: &str| opts.split(',').find_map(|o| o.strip_prefix(k));
-    if let Some(sv) = opt("subvol=") {
+    if let Some(sv) = mounts::last_value(opts, "subvol=") {
         return sv.trim_matches('/').to_string();
     }
     let fs = btrfs(v, &[dev]).unwrap_or(&Value::Null);
-    let id = opt("subvolid=").and_then(|i| i.parse().ok());
+    let id = mounts::last_value(opts, "subvolid=").and_then(|i| i.parse().ok());
     let id = id.or_else(|| fs.at(&["default_subvolume", "id"])?.as_u64());
     let mut all = fs.arr_at(&["subvolumes"]).iter();
     all.find(|s| s.get_u64("id") == id)

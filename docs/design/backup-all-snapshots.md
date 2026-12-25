@@ -1,6 +1,8 @@
 # Every btrfs snapshot backed up and restored, unless the user says no
 
-Status: **proposed 2026-12-25, not built**.  ZFS has its own document,
+Status: proposed 2026-12-25, not built.  **Stages 1 and 2 agreed by the user
+2026-12-25** (relayed), to be built after a separate review; the rest is a
+proposal.  ZFS has its own document,
 [backup-all-zfs-snapshots.md](backup-all-zfs-snapshots.md), whose stages come
 after these.  Mounted snapshots that share with the live system are designed
 in [btrfs-snapshots.md](btrfs-snapshots.md), "Mounted snapshots"; this builds
@@ -15,6 +17,13 @@ Decided by the user, 2026-12-25 (relayed by the coordinating session):
   one fails, the live system is kept and a clear warning shown.
 - There is a space check before the disk is erased.  The backup records each
   subvolume's and snapshot's size for it.
+- If not all snapshots fit, load goes on with a clear warning: it keeps some
+  space free for the live system, skips the snapshots that would use it,
+  prefers the newest, and names the skipped ones before the erase and again at
+  the end.  `--no-space-check` turns the check's refusal into a warning.
+- A snapshot that fails because the disk is full is deleted; one that fails
+  for another reason is kept under its temporary name.
+- A read-only snapshot on a `nofail` or `noauto` fstab line isn't live.
 - An archiver compares a file's contents with the backup's before it clones
   the file.
 - Later, backups also record the sizes of large folders (last stage).
@@ -30,6 +39,10 @@ Everything else here is a recommendation.
   under "The live system first".
 - **TOP**: the private mount of a btrfs's top level (`subvolid=5,noatime`)
   that load works through.
+- **Unit**: what is restored or skipped together: a snapshot with all that is
+  nested in it.  The subvolumes of one Timeshift date, one Nobara job or one
+  entry of AnduinOS's snapshot manager are one unit: `@` without its `@home`
+  is no restore point.
 
 ## What is lost today
 
@@ -143,7 +156,7 @@ A parent UUID says nothing here: a root after a rollback, and `@` after a
 Timeshift restore, have one and are live by 1.  In doubt a subvolume is live.
 Everything else waits for `snapshots`: first the unreached subvolumes that
 aren't snapshots (they may be the only copy of something, so they get the room
-first), then the snapshots in the source's ID order.
+first), then the snapshots, in the chain's order of today (`plan_among`).
 
 A live subvolume that is unreached or is now a shared snapshot (a default slot
 waiting for a reboot; `@` when the source was booted into a snapshot) is
@@ -170,14 +183,9 @@ the firmware starts the machine; the tests do that.
 ### The `snapshots` stage
 
 1. Mount TOP, with the compression options of the target's own mounts.
-2. Hold back room for the live system: an unnamed file (`O_TMPFILE`,
-   `fallocate`) of 1 GiB or 5 % of what is in use, whichever is more (fit.rs's
-   margin).  It vanishes if load dies.  If there isn't that much, no snapshot
-   is begun.
-3. For each subvolume, in order:
-   - Stop here if btrfs has under 1 GiB left for metadata
-     (`BTRFS_IOC_SPACE_INFO`): running out of that can turn the whole file
-     system read-only.
+2. Hold the reserve and choose what is made ("When not all of them fit").
+3. For each subvolume chosen, in the chain's order:
+   - Check the room again.
    - The base is the nearest relative already restored: today's rule, then
      parent-UUID links in either direction.  So an old root shares with the
      live one.  Without a relative it is made empty and restored in full.
@@ -189,7 +197,7 @@ the firmware starts the machine; the tests do that.
    `--exact` or `--delete` (the live subvolumes are in TOP), with `!X` and
    `!X/**` for each reached subvolume X.  Files that lie directly beside a
    snapshot, in a directory of its own (`info.xml`, `info.json`,
-   `owner.json`), come last and only for snapshots that were made.  So Snapper
+   `owner.json`), come last and only for units made whole.  So Snapper
    and Timeshift list no snapshot that isn't there.  The main restore leaves
    `/.snapshots/N/info.xml` to this step.
 5. Always, whatever failed: placeholders deleted, quotas turned on, TOP
@@ -211,11 +219,94 @@ Bases still share, since `--exact` compares everything.  Files that moved
 since are written in full, and the plan says so.  How load tells the two
 archivers apart is for the session that prepares the patches to propose.
 
+### When not all of them fit
+
+Per btrfs; each has its own room.
+
+**The reserve** is what the live system keeps free: 10 % of the file system
+made here, but not more than the source had free, and at least 1 GiB.  Under
+10 % free bko-backup makes no snapshots and reads the file system live, so the
+restored system shouldn't start below that.  The source's own free space caps
+it because what fitted a disk has to fit one of the same size.
+
+**The choice** goes through the units newest first, the ones that aren't
+snapshots before all others.  A unit is taken if its size fits what is left
+above the reserve; if not, it is **skipped, and the older ones are still
+tried**.  Not stopping at the first is the user's rule as put to them, and it
+helps where it matters: one snapshot taken while a 50 GiB file existed must
+not cost all those before it.
+
+- *Size* is `adds_most_bytes` ("What the backup records"), measured in this
+  same order.  So the sum over the first N is right for every N, however many
+  are left out after them and in whatever order they are then made.
+- After a skipped unit K, a later one may hold files it shared with K alone.
+  At most that is K's `adds_most_bytes` less its `only_most_bytes`, so that
+  difference is taken off the room once, when the next unit is taken.
+- **Newest is the highest subvolume ID.**  btrfs gives a new subvolume a higher
+  ID than any there, so IDs compare across Snapper's root and home, Timeshift
+  and plain ones; every dump has them; no clock is involved.  A unit's is the
+  highest of its members'.  Creation times aren't in the dump,
+  come from a clock that may be wrong, and after a restore are all that day's.
+  The one flaw: what an earlier restore made late (below) has a higher ID than
+  its age.
+
+**When it is made.**  In the plan, from the estimate: that names what will be
+skipped before the erase.  Again as the stage begins, from the free space that
+is really there, now that the live system is on the disk.  If the two differ
+the stage says so.
+
+**Then they are made in the chain's order**, oldest of the chosen first, which
+keeps the IDs in order.  Bases are found among those made, by the same rule:
+the oldest chosen one starts from the live subvolume.
+
+**What is left over is used.**  `adds_most_bytes` is the cautious figure, so
+there is often room at the end.  The stage then chooses again among the
+skipped ones, from the real free space, until nothing more is chosen.  These
+come after newer ones, so their IDs are out of order; the end says so.
+
+**While one is written**, its estimate may be wrong.  Two things hold the
+reserve:
+
+- *Data*: an unnamed file of the reserve's size (`O_TMPFILE`, `fallocate`),
+  held until the stage ends.  The archiver gets `ENOSPC` at the reserve, not
+  at a full disk.  The file is gone if load dies.
+- *Metadata*, which no file can hold: load looks each second at btrfs's own
+  figures (`BTRFS_IOC_SPACE_INFO`) and stops its archiver when metadata and
+  unallocated space together have under 1 GiB left.  Without that btrfs can
+  turn the whole file system read-only.
+
+The unit being made is then deleted.  Since the chain begins with the oldest,
+going on as before could lose the newest: so from here the stage makes the
+rest **one at a time, newest first**.  At the second such failure it ends.
+
+**Without figures** (an older backup, or `why` is set): if the source's whole
+use and the reserve fit here, all are made in the chain's order.  Otherwise
+one at a time, newest first, from the start, and the plan says that it can't
+tell which.
+
+**Never skipped**: what the default boot entry, fstab or the default subvolume
+name, since that is live.  Another boot entry of a skipped snapshot is dead
+and named with it.  A subvolume nested in a skipped one is skipped with it; one
+that needs an unmounted subvolume around it is only taken together with that.
+
+**Told apart**: a skipped unit gives exit status 7, like a failed one.  One
+left out by choice (`--fs-snapshots none`) doesn't.
+
+| Again | What is chosen |
+|---|---|
+| Try again, `--only snapshots` | anew, from the free space now, among all that aren't there under their real names.  Nothing is written if nothing fits.  One that hit the reserve is tried again only if there is more room than then |
+| `--through boot` | the stage doesn't run; the end says so |
+| A new restore to a bigger disk | everything afresh, by that disk's size; nothing is remembered from the smaller one |
+| `--no-space-check` | the same choice and the same reserve; only the refusal becomes a warning |
+
+ZFS needs the same choice, by `createtxg`; its document must take this up
+before its snapshots are built.
+
 ### When a snapshot fails
 
 | Cause | That one | The others |
 |---|---|---|
-| No room (`ENOSPC`, or the limits in 2 and 3) | deleted, `btrfs subvolume sync` | not begun |
+| No room: it reached the reserve | deleted, `btrfs subvolume sync` | one at a time, newest first; the second time none |
 | Anything else (a damaged backup file, an attribute refused) | kept as `.bko-holt-new-<ID>`, read-only | go on; one based on it takes the next nearest relative |
 | Not in the backup | never made, never made empty | go on |
 
@@ -228,19 +319,23 @@ name and place keep Snapper, Timeshift and btrbk from taking it for a good one.
 - The end shows, with each name and reason:
 
   ```
-  WARNING: your system was restored and is complete, but 2 of its 14
+  WARNING: your system was restored and is complete, but 3 of its 14
   snapshots were not:
-    timeshift-btrfs/snapshots/2026-12-01_10-00-01/@: no room left on the disk
-    timeshift-btrfs/snapshots/2026-12-08_10-00-01/@: not begun, no room left
-  They are still in the backup.  "Try again" does only the missing ones.
+    timeshift-btrfs/snapshots/2026-11-02_10-00-01 (@, @home): skipped, no room
+    timeshift-btrfs/snapshots/2026-11-09_10-00-01 (@, @home): skipped, no room
+    .snapshots/12: failed: a file in the backup is damaged; what could be
+      restored is in .bko-holt-new-311
+  11.9 GiB were kept free for the system.  All 3 are still in the backup.
+  "Try again" does only the missing ones.
   ```
 
-- `--json`: `snapshot_failed` per snapshot (`path`, `cause`, `kept_as`), and
-  `snapshots_missing` in `end`.
+- `--json`: `snapshot_skipped` and `snapshot_failed` per snapshot (`path`,
+  `cause`, `kept_as`), and `snapshots_missing` in `end`; the plan has
+  `snapshots_skipped`.
 - **Try again** runs only this stage: what has its real name stays, a
   `.bko-holt-new-<ID>` is made exact again (today's "earlier attempt" branch),
-  the rest is made.  After a restart, `--only open` and `--only snapshots` do
-  the same.  Where room was the cause it offers to leave snapshots out.
+  the rest is chosen anew.  After a restart, `--only open` and `--only
+  snapshots` do the same.
 - A snapshot's own dead boot entry (grub-btrfs, Limine, Nobara's) is named
   with it.
 
@@ -266,15 +361,19 @@ Quotas are never turned on.  Where they are on, their figures are recorded as
 today but not used: "exclusive" misses what two snapshots share and the live
 system no longer has.  `used_bytes` (statvfs) counts the whole btrfs, with its
 snapshots.  So the dump measures itself: it walks each subvolume's inode and
-extent items (`BTRFS_IOC_TREE_SEARCH_V2`, metadata only), **in load's restore
-order**, keeping one bit per 4 KiB of extents already seen (32 MiB of memory
-per TiB of data).  `btrfs filesystem du` can't count in that order.
+extent items (`BTRFS_IOC_TREE_SEARCH_V2`, metadata only), **the live ones
+first, then the others in the order load chooses them**: those that aren't
+snapshots, then the snapshots, each newest first (the same code decides both).
+It keeps one bit per 4 KiB of extents already seen (32 MiB of memory per TiB
+of data) and a hash of each file's list of extents, with the subvolume it was
+first seen in.  `btrfs filesystem du` can't count in an order.
 
 | Field | In | Meaning |
 |---|---|---|
 | `full_bytes`, `full_disk_bytes` | each subvolume's `space` | its data as files hold it, and as compressed on the source; no holes |
-| `adds_bytes`, `adds_disk_bytes` | each not live | extents no earlier one has |
-| `adds_most_bytes`, `adds_most_disk_bytes` | each not live | the whole of every file that differs from its base's |
+| `adds_bytes`, `adds_disk_bytes` | each not live | extents that neither the live system nor one before it has |
+| `adds_most_bytes`, `adds_most_disk_bytes` | each not live | the whole of every file whose list of extents no file of the live system or of one before it has |
+| `only_most_bytes`, `only_most_disk_bytes` | each not live | of these, the files no later one has either |
 | `live_bytes`, `live_disk_bytes`, `live_sure_bytes` | the btrfs's `space` | the live system alone |
 | `all_bytes`, `all_disk_bytes` | the same | live, plus every `adds_most_bytes` |
 | `metadata_bytes`, `secs`, `why` | the same | all copies of the metadata in use; how long it took; why something is null |
@@ -287,8 +386,17 @@ last stage fit beside these without changing them.
 `--clone-from` shares whole files only.  Tumbleweed shows it: snapshot 3 held
 0.2 MiB of its own on the source and 52.0 MiB after the restore; the seven
 wrote 145 MiB together (btrfs-snapshots.md).  The lower figure alone is too
-low; full sizes (7 × 1.1 GiB) are far too high.  The higher one also covers an
-archiver without the clone check, except for renamed directories.
+low; full sizes (7 × 1.1 GiB) are far too high.
+
+**Why newest first.**  Measured in the chain's order, the oldest carries what
+all the others share, so dropping it would change every other figure by an
+unknown amount.  Newest first, each figure already assumes that nothing after
+it is there.  Neither figure depends on which base load takes.
+
+The higher one can still be too low: a file that changed and changed back, or
+a directory that was renamed, in snapshots only (the clone source is the live
+system); any renamed directory, with an archiver that has no clone check.  The
+reserve holds against those.
 
 `live_sure_bytes` is what the live files take *at least*.  If nothing
 compresses on the target: all their data, but not that of files with holes,
@@ -300,7 +408,7 @@ as not compressible.
   subvolumes come first, so their figures are there soonest.
 - If time runs out, the dump isn't root's, or the ioctl fails, the figures not
   reached are null and `why` says so.  A backup never fails for this.
-- The state is the dump's, a little before the files are read; the margin
+- The state is the dump's, a little before the files are read; the reserve
   covers that.  bko-backup measures its own snapshots, so there it is exact.
 - The fields go in holt-json.md.  Older loads ignore them; a newer one takes
   their absence as "not recorded".  They hold no names, so redaction passes
@@ -316,13 +424,15 @@ tests show the pair too wide to be useful, that command is the next step.
 
 **Older backups**: first the dump's own numbers.  If the whole source btrfs
 (`bytes_used`, or `uncompressed_bytes` where nothing compresses) and the
-margin fit, all fits, and nothing is read.  That is the usual case, a disk no
+reserve fit, all fits, and nothing is read.  That is the usual case, a disk no
 smaller.  Otherwise load runs `rustic-bko ls --json --long` over the backup
-and adds up sizes: the live paths, and per snapshot the files whose size or
-mtime differ from its base's.  That fetches the backup's trees, which the
-restore fetches again (these runs use `--no-cache`).  On a slow link it may
-take minutes; nobody has measured it.  The plan-only run does the same, since
-its answer has to be the committed run's.
+and adds up sizes: the live paths, and per snapshot, in that order, the files
+whose path, size and mtime neither the live system nor one before it has.  That
+is `adds_most_bytes` nearly, and `only_most_bytes` comes with it, so the
+choice works as above.  It fetches the backup's trees, which the restore
+fetches again (these runs use `--no-cache`).  On a slow link it may take
+minutes; nobody has measured it.  The plan-only run does the same, since its
+answer has to be the committed run's.
 
 At the check in the source:
 
@@ -338,23 +448,22 @@ Per target btrfs, before anything is written, in a plan and a real run alike.
 *Size* is what the file system made here can hold: its devices, divided by
 the data profile's copies.  *Need* uses the compressed figures if the target
 compresses (`btrfs_forces_zstd`, a compression property, or fstab), else the
-uncompressed ones, plus the metadata.  *Margin* is fit.rs's: 1 GiB or 5 %,
-whichever is more.
+uncompressed ones, plus the metadata.  The *reserve* is the one from "When not
+all of them fit".
 
 | Case, first match | Load |
 |---|---|
 | `live_sure_bytes` > size | **refuses** |
-| live need + margin > size | warns: the live system may not fit |
-| that + every `adds` > size | warns: the snapshots don't all fit; names the option |
-| that + every `adds_most` > size | warns: they may not all fit; names the option |
+| live need + reserve > size | warns: the live system may not fit, and no snapshot will |
+| some units aren't chosen | warns, and names each: *won't fit* if it wouldn't by `adds_bytes` either, else *is tried last* |
 | else | one line with the figures |
 | no figures | warns only if the source used more than the target holds |
 
-- **Load goes on when only the snapshots don't fit.**  The user's rule nearly
-  decides it: live first, and a snapshot that fails only warns.  Whoever
+- **Load goes on when only the snapshots don't fit** (decided).  Whoever
   started it may be away, and a stopped restore is worse than one without some
-  snapshots.  bko-rescue shows the warning before it asks to erase.  Still an
-  open choice (1).
+  snapshots.  bko-rescue shows the warning before it asks to erase.
+- `--no-space-check` makes the refusal a warning (decided), in case the check
+  is wrong.  The choice and the reserve stay.
 - **Never refused, only warned about**: a backup that left folders out of this
   file system or was partial (the figures are the source's); thin pools; any
   other file system type, where fit.rs's refusal for a shrink stays as it is.
@@ -391,15 +500,20 @@ and the top level's `uncompressed_bytes` problem, for dumps without figures.
 
 The snapshots' warning, not a refusal:
 
-> WARNING: btrfs UUID: the live system (61.2 GiB) fits the 119.0 GiB made
-> here; its 14 snapshots need 81.4 to 96.0 GiB more and don't.  The live
-> system is restored first and made bootable, then snapshots while 3.1 GiB
-> stay free.  Those left are named at the end (exit status 7).
-> `--fs-snapshots none` restores without them.
+> WARNING: btrfs UUID: not all 14 snapshots fit.  The file system made here
+> holds 119.0 GiB; the live system takes 61.2 GiB, and 11.9 GiB are kept free
+> for it.  That leaves 45.9 GiB; the snapshots need 81.4 to 96.0 GiB.  The live
+> system comes first, then the newest snapshots that fit.  These 5 don't:
+> timeshift-btrfs/snapshots/2026-11-02_10-00-01: won't fit (…)
+> .snapshots/3: is tried last, if there is room (…)
+> They stay in the backup and are named again at the end (exit status 7).
+> `--fs-snapshots none` restores no snapshot at all.
 
 **By itself**: this stage brings load's `--fs-snapshots none` for the
-snapshots saved today, so that the option exists.  Until live-first is in, the
-warning says instead that load would stop before the system starts.
+snapshots saved today, so that the option exists.  The choice and the reserve
+are stage 1's; alone, stage 1 has no figures and goes by "Without figures".
+Alone, this stage only warns, and says that load would stop before the system
+starts.
 
 ## Leaving snapshots out
 
@@ -487,8 +601,8 @@ Each can be tested and merged by itself.
 
 | | What | Done when |
 |---|---|---|
-| 1 | **Live first**, for the snapshots saved today: the `snapshots` stage, the completeness check, room held back, the failure rule, exit 7, Try again | the failure tests below pass on Tumbleweed and Garuda |
-| 2 | **The space check**, with the recorded sizes (btrfs and ZFS) and load's `--fs-snapshots none` | the estimate tests below give their errors |
+| 1 (agreed) | **Live first**, for the snapshots saved today: the `snapshots` stage, the completeness check, the reserve and the choice, the failure rule, exit 7, Try again | the failure tests below pass on Tumbleweed and Garuda |
+| 2 (agreed) | **The space check**, with the recorded sizes (btrfs and ZFS), the skipped ones named before the erase, `--no-space-check` and load's `--fs-snapshots none` | the estimate tests below give their errors |
 | 3 | **Restore of unreached subvolumes**: the row, step 4, `NotMade` replaced | BigLinux with a hand-made row |
 | 4 | **The dump and the backup tools** write the row: stick, BackShot1, then bko-backup | BigLinux and Nobara end to end |
 | 5 | **Leaving out**: the switch at the backup, patterns, kinds, tags, the screens | plan and dump name each one left out |
@@ -531,9 +645,17 @@ fixes and the space check.
 **Failures for real, then start the system** (HoltTest1, Tumbleweed unless
 named):
 
-- a target too small for the snapshots: the live system starts, the margin is
-  free, the rest named, exit 7, no `.bko-holt-new-*`, `snapper list` shows
-  only whole ones;
+- a target too small for the snapshots: the live system starts, the reserve is
+  free, the newest are there, the skipped ones are those the plan named (or
+  fewer), exit 7, no `.bko-holt-new-*`, `snapper list` shows only whole ones;
+- one with a big file of its own in the middle: it is skipped, older ones are
+  made;
+- figures made too low by hand: the archiver stops at the reserve, that one is
+  deleted, the rest come newest first, the file system stays writable;
+- a disk of the source's size, the source 97 % full: every snapshot is made;
+- no figures and a small disk: the newest are made;
+- after a small disk: Try again with room freed adds the next ones; a second
+  restore to a big disk makes all;
 - a data file of the repository damaged that only one snapshot uses: that one
   kept apart and named, the others good; then repaired, and Try again finishes;
 - a snapshot at the base of others fails: the others are still right;
@@ -556,16 +678,26 @@ size and time kept, right in every snapshot; a subvolume name with a space,
 reads no unchanged file.
 
 **Units**: the live rule per line, with BigLinux, Tumbleweed, Garuda, MicroOS,
-Aeon and a rollback; each row of the version table; golden plans change only
+Aeon and a rollback; the choice against every subset of a small made-up set
+(never more than the room, never an older one taken where a newer one of its
+size was skipped); each row of the version table; golden plans change only
 for `biglinux`, and for systems with shared snapshots by the new stage.
 
-## Open choices
+## Choices
+
+Decided by the user, 2026-12-25 (relayed):
+
+| | Choice | Decision |
+|---|---|---|
+| 1 | Only the snapshots don't fit | go on with a clear warning; reserve, newest first, names before and after |
+| 2 | A way past the new refusal | `--no-space-check` |
+| 3 | A snapshot that failed for another reason than room | kept under its temporary name; deleted if the disk is full |
+| 4 | A read-only snapshot on a `nofail` or `noauto` fstab line | not live |
+
+Open:
 
 | | Choice | Recommended |
 |---|---|---|
-| 1 | Only the snapshots don't fit: go on or stop? | go on, with the warning before the erase |
-| 2 | A way past the new refusal (`--no-space-check`)? | yes: it makes the refusal a warning, in case the check is wrong |
-| 3 | A snapshot that failed for another reason than room: keep it apart, or delete it? | keep it |
-| 4 | A read-only snapshot on a `nofail` or `noauto` fstab line: live or not? | not live |
 | 5 | Skip reading back equal trees (stage 6)? | yes, but decide with stage 1's times |
-| 6 | The limit for measuring: 60 s? | yes, checked by the test with 1000 snapshots |
+| 6 | The limit for measuring: 60 s?  Stage 2 needs some limit | yes, checked by the test with 1000 snapshots |
+| 7 | The reserve: 10 % of the file system, at most what the source had free, at least 1 GiB? | yes |

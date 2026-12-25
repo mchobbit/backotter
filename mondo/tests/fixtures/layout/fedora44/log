@@ -1,6 +1,6 @@
 DBG1: [Main] libmondo-devices.c->mr_make_devlist_from_pathlist#2114: exclude_paths is now '|/mnt/work'
 DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1549: include_paths = '/'
-DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1570: Excluding paths = '/var/cache/mondo||/mnt/work/tmp/mondo.tmp.FFiylD|/mnt/work/scratch/mondo.scratch.OCbaaf|.|..|/mnt/cdrom|/mnt/floppy|/media|/tmp|/selinux|/proc|/sys|/run|/dev/shm|/var/cache/mindi||/mnt/work|'
+DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1570: Excluding paths = '/var/cache/mondo||/mnt/work/tmp/mondo.tmp.gFiZq7|/mnt/work/scratch/mondo.scratch.8hCMGX|.|..|/mnt/cdrom|/mnt/floppy|/media|/tmp|/selinux|/proc|/sys|/run|/dev/shm|/var/cache/mindi||/mnt/work|'
 INFO: Found isolinux.bin at /usr/share/syslinux/isolinux.bin
 INFO: LVM set to v2
 ----------
@@ -19,22 +19,22 @@ configfs on /sys/kernel/config type configfs (rw,nosuid,nodev,noexec,relatime)
 proc on /proc type proc (rw,nosuid,nodev,noexec,relatime)
 tmpfs on /run type tmpfs (rw,nosuid,nodev,seclabel,size=798424k,nr_inodes=819200,mode=755,inode64)
 selinuxfs on /sys/fs/selinux type selinuxfs (rw,nosuid,noexec,relatime)
-systemd-1 on /proc/sys/fs/binfmt_misc type autofs (rw,relatime,fd=41,pgrp=1,timeout=0,minproto=5,maxproto=5,direct,pipe_ino=6534)
+systemd-1 on /proc/sys/fs/binfmt_misc type autofs (rw,relatime,fd=41,pgrp=1,timeout=0,minproto=5,maxproto=5,direct,pipe_ino=7333)
+debugfs on /sys/kernel/debug type debugfs (rw,nosuid,nodev,noexec,relatime,seclabel)
 mqueue on /dev/mqueue type mqueue (rw,nosuid,nodev,noexec,relatime,seclabel)
+hugetlbfs on /dev/hugepages type hugetlbfs (rw,nosuid,nodev,relatime,seclabel,pagesize=2M)
 fusectl on /sys/fs/fuse/connections type fusectl (rw,nosuid,nodev,noexec,relatime)
 tracefs on /sys/kernel/tracing type tracefs (rw,nosuid,nodev,noexec,relatime,seclabel)
-hugetlbfs on /dev/hugepages type hugetlbfs (rw,nosuid,nodev,relatime,seclabel,pagesize=2M)
-debugfs on /sys/kernel/debug type debugfs (rw,nosuid,nodev,noexec,relatime,seclabel)
 none on /run/credentials/systemd-journald.service type tmpfs (ro,nosuid,nodev,noexec,relatime,nosymfollow,seclabel,size=1024k,nr_inodes=1024,mode=700,inode64,noswap)
 none on /run/credentials/systemd-resolved.service type tmpfs (ro,nosuid,nodev,noexec,relatime,nosymfollow,seclabel,size=1024k,nr_inodes=1024,mode=700,inode64,noswap)
+tmpfs on /tmp type tmpfs (rw,nosuid,nodev,seclabel,nr_inodes=1048576,inode64,usrquota)
 /dev/vda3 on /home type btrfs (rw,relatime,seclabel,compress=zstd:1,discard=async,space_cache=v2,subvolid=256,subvol=/home)
 /dev/vda1 on /boot type ext4 (rw,relatime,seclabel)
-tmpfs on /tmp type tmpfs (rw,nosuid,nodev,seclabel,nr_inodes=1048576,inode64,usrquota)
 sunrpc on /var/lib/nfs/rpc_pipefs type rpc_pipefs (rw,relatime)
 none on /run/credentials/serial-getty@ttyS0.service type tmpfs (ro,nosuid,nodev,noexec,relatime,nosymfollow,seclabel,size=1024k,nr_inodes=1024,mode=700,inode64,noswap)
 none on /run/credentials/getty@tty1.service type tmpfs (ro,nosuid,nodev,noexec,relatime,nosymfollow,seclabel,size=1024k,nr_inodes=1024,mode=700,inode64,noswap)
 tmpfs on /run/user/0 type tmpfs (rw,nosuid,nodev,relatime,seclabel,size=399212k,nr_inodes=99803,mode=700,inode64)
-/dev/vdb on /mnt/work type ext4 (rw,relatime,seclabel)
+/dev/vdb on /mnt/work type ext4 (rw,relatime,seclabel,discard)
 binfmt_misc on /proc/sys/fs/binfmt_misc type binfmt_misc (rw,nosuid,nodev,noexec,relatime)
 No file /etc/raidtab
 -------------
@@ -63,7 +63,7 @@ major minor  #blocks  name
  253        1    1048576 vda1
  253        2    2097152 vda2
  253        3   13630464 vda3
- 253       16   24117248 vdb
+ 253       16   33554432 vdb
   11        0    1048575 sr0
  251        0    3991552 zram0
    1        0      16384 ram0
@@ -91,7 +91,7 @@ kqemu vxfen
 df result:
 ----------
 Filesystem     Type        1K-blocks    Used Available Use% Mounted on
-/dev/vda3      btrfs        13630464 2082816  11181008  16% /
+/dev/vda3      btrfs        13630464 2390936  10873976  19% /
 devtmpfs       devtmpfs         4096       0      4096   0% /dev
 tmpfs          tmpfs         1996060       0   1996060   0% /dev/shm
 devpts         devpts              0       0         0    - /dev/pts
@@ -105,39 +105,39 @@ proc           proc                0       0         0    - /proc
 tmpfs          tmpfs          798424    1020    797404   1% /run
 selinuxfs      selinuxfs           0       0         0    - /sys/fs/selinux
 systemd-1      -                   -       -         -    - /proc/sys/fs/binfmt_misc
+debugfs        debugfs             0       0         0    - /sys/kernel/debug
 mqueue         mqueue              0       0         0    - /dev/mqueue
+hugetlbfs      hugetlbfs           0       0         0    - /dev/hugepages
 fusectl        fusectl             0       0         0    - /sys/fs/fuse/connections
 tracefs        tracefs             0       0         0    - /sys/kernel/tracing
-hugetlbfs      hugetlbfs           0       0         0    - /dev/hugepages
-debugfs        debugfs             0       0         0    - /sys/kernel/debug
 none           tmpfs            1024       0      1024   0% /run/credentials/systemd-journald.service
 none           tmpfs            1024       0      1024   0% /run/credentials/systemd-resolved.service
-/dev/vda3      btrfs        13630464 2082816  11181008  16% /home
-/dev/vda1      ext4           996780  472772    455196  51% /boot
 tmpfs          tmpfs         1996060       0   1996060   0% /tmp
+/dev/vda3      btrfs        13630464 2390936  10873976  19% /home
+/dev/vda1      ext4           996780  472772    455196  51% /boot
 sunrpc         rpc_pipefs          0       0         0    - /var/lib/nfs/rpc_pipefs
 none           tmpfs            1024       0      1024   0% /run/credentials/serial-getty@ttyS0.service
 none           tmpfs            1024       0      1024   0% /run/credentials/getty@tty1.service
 tmpfs          tmpfs          399212       4    399208   1% /run/user/0
-/dev/vdb       ext4         23562640   36436  22303960   1% /mnt/work
+/dev/vdb       ext4         32716560   46528  32653648   1% /mnt/work
 binfmt_misc    binfmt_misc         0       0         0    - /proc/sys/fs/binfmt_misc
 -------------
 df -i result:
 ----------
 Filesystem      Inodes IUsed   IFree IUse% Mounted on
 /dev/vda3            0     0       0     - /
-devtmpfs        492604   520  492084    1% /dev
+devtmpfs        492604   521  492083    1% /dev
 tmpfs           499015     1  499014    1% /dev/shm
-tmpfs           819200   824  818376    1% /run
+tmpfs           819200   826  818374    1% /run
 none              1024     2    1022    1% /run/credentials/systemd-journald.service
 none              1024     2    1022    1% /run/credentials/systemd-resolved.service
+tmpfs          1048576    24 1048552    1% /tmp
 /dev/vda3            0     0       0     - /home
 /dev/vda1        65536   380   65156    1% /boot
-tmpfs          1048576    24 1048552    1% /tmp
 none              1024     2    1022    1% /run/credentials/serial-getty@ttyS0.service
 none              1024     2    1022    1% /run/credentials/getty@tty1.service
 tmpfs            99803    22   99781    1% /run/user/0
-/dev/vdb       1507328   597 1506731    1% /mnt/work
+/dev/vdb       2097152   748 2096404    1% /mnt/work
 -------------
 Full fdisk info
 ---------------
@@ -154,7 +154,7 @@ Device     Boot   Start      End  Sectors Size Id Type
 /dev/vda3       6293504 33554431 27260928  13G 83 Linux
 
 
-Disk /dev/vdb: 23 GiB, 24696061952 bytes, 48234496 sectors
+Disk /dev/vdb: 32 GiB, 34359738368 bytes, 67108864 sectors
 Units: sectors of 1 * 512 = 512 bytes
 Sector size (logical/physical): 512 bytes / 512 bytes
 I/O size (minimum/optimal): 512 bytes / 512 bytes
@@ -261,5 +261,5 @@ Units: sectors of 1 * 512 = 512 bytes
 Sector size (logical/physical): 512 bytes / 4096 bytes
 I/O size (minimum/optimal): 4096 bytes / 4096 bytes
 ----------------
-mv: cannot stat '/tmp/mindi.KCPyWUpLiD/*': No such file or directory
-mv: cannot stat '/tmp/mindi.KCPyWUpLiD/.??*': No such file or directory
+mv: cannot stat '/tmp/mindi.5UEkBfnxk1/*': No such file or directory
+mv: cannot stat '/tmp/mindi.5UEkBfnxk1/.??*': No such file or directory

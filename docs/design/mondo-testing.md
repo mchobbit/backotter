@@ -5,7 +5,7 @@ doesn't say" to "makes an educated guess and says so", and how that is tested
 with every Linux system bko-holt supports.  It builds on mondo-layout.md,
 mondo-unpack.md and mondo-options.md.
 
-Status, 2026-12-24: stage 0 is built, with the strict rule in
+Status, 2026-12-25: stage 0 is built, with the strict rule in
 `mondo/src/layout/silent.rs` ("Never silent").
 What was run for it: the unit and command tests, the rule in full (183,365 runs,
 none silent), holt's plan of the three accepted layouts and its refusal of the
@@ -20,11 +20,11 @@ nothing in these three layouts.  Stage 1 is done too: records modelled for every
 guest with a dump, and held against eleven small real backups made for it ("The
 calibration: what came out", "Tier 1: what came out").  Nothing new was restored in
 it.  Stage 2 is done: all eleven cells pass ("Stage 2: what came out"), and the user
-approved what these restores write on 2026-12-24.  So eleven of the 19 are proven, and
-MX Linux 25 with a row of its own.  Of stage 3 `layout`, the model and the cells' scripts
-are built, and its six cells restored systems that started: five pass, and `zorin18` differs
-by one journal.  What they wrote isn't approved yet ("Stage 3: what is built").  Stages 4 to 7 are a plan.  "Today" below means before stage
-0, unless a line says otherwise.
+approved what these restores write on 2026-12-24.  Stage 3 is done as well: its six cells
+restored systems that started, five pass, and `zorin18` differs by one journal, where the
+source's own disk is behind ("Stage 3: what came out").  The user approved what they write on
+2026-12-25.  So twelve of the 19 are proven, and MX Linux 25 with a row of its own.  Stages 4
+to 7 are a plan.  "Today" below means before stage 0, unless a line says otherwise.
 
 ## In one screen
 
@@ -44,18 +44,20 @@ system has:
 | records only | `layout` was tested on records real Mondo wrote there; nothing was restored |
 | modelled | only on records we wrote ourselves from a dump of the system |
 
-Since 2026-12-24 11 of the 19 are proven, with plain disks:
+Since 2026-12-25 12 of the 19 are proven, none with encrypted disks or RAID:
 
 - since stage 0 Debian 12, Ubuntu 24.04 and Rocky 10;
 - since stage 2 Debian 13, Ubuntu 26.04, Linux Mint 22, Zorin OS 18, KDE neon 24,
-  elementary OS 8, Devuan 6 and Kali.
+  elementary OS 8, Devuan 6 and Kali;
+- since stage 3 Fedora 44, with `/` on btrfs.
 
-Debian 13 and Rocky 10 have two layouts each, the others one.  MX Linux 25 is proven too.
+Debian 13 has four layouts, two of them on btrfs.  Rocky 10 and Fedora 44 have two each, and so
+have Mint, whose second is on F2FS, and Zorin, whose second is on NILFS2.  The others have
+one.  MX Linux 25 is proven too.
 It isn't one of the 19: it goes by Debian's name, and has its own row.
 
-The other 8 are accepted by name, with no restore behind them.  Since stage 3 `layout`
-takes Fedora 44's disks, on real records.  5 only have guests (test VMs of ours) whose
-disks it refuses (encryption), and 2 have no guest.
+The other 7 are accepted by name, with no restore behind them.  5 only have guests (test VMs
+of ours) whose disks `layout` refuses (encryption), and 2 have no guest.
 
 **Stages.**  A *cell* is one guest backed up by real Mondo, restored onto empty
 disks, booted and compared.  Times are guest time for one pass without
@@ -66,7 +68,7 @@ failures ("Estimates").
 | 0 | the gate before erasing; the warnings; the "never silent" rule, made strict | 0 | minutes, no guest | 3 |
 | 1 | records modelled from the guests' dumps; 13 small real backups to check the model (done) | 0 | 1 h | 3 |
 | 2 | the 19: those with plain disks; two old file systems (done) | 11 | 6 h | 11 |
-| 3 | btrfs, F2FS, NILFS2 | 6 | 3 h | 12 |
+| 3 | btrfs, F2FS, NILFS2 (done) | 6 | 3 h | 12 |
 | 4 | encrypted disks; the rest of the 19 | 14 | 9 h | 19 |
 | 5 | software RAID, several disks, thin volumes | 5 | 3 h | 19 |
 | 6 | 19 more systems that start with GRUB | 19 | 10 h | 19, and up to 19 more |
@@ -206,8 +208,9 @@ can't be read or isn't there, where the copy in `/usr/lib` was used
 "Disks like these" is decided by what kinds of disks were proven: firmware,
 kind of table, logical partitions, 4096-byte sectors, more than one disk, kinds
 of file systems, LVM, stripes.  One proven row must have all that the machine
-has, and LVM must be on both or on neither (mondo-layout.md, "How well it is
-tested").  So a UEFI Debian 12 isn't proven by the BIOS one, and Debian 14 not
+has, and LVM must be on both or on neither.  Since stage 3 the same goes for a `/` on btrfs,
+F2FS or NILFS2, and such a file system anywhere else is one more kind of disk (mondo-layout.md,
+"How well it is tested").  So a UEFI Debian 12 isn't proven by the BIOS one, and Debian 14 not
 at all.
 
 ### The levels of today's codes
@@ -488,11 +491,12 @@ of mounts nobody can tell it from the system's, and then it is refused too.
 dump of a Linux system in bko-holt's corpus as the backup that Mondo would have
 made there ("Tier 1").  A row of the matrix is then answered as it says, a
 `made` one also without the log and without crypttab; and no dump of any system
-is refused for something that its disks don't have.  Three `made` rows have no
-dump: for Mint and Zorin on ext4 those of the same systems on F2FS and NILFS2
-stand in, with an ext4 of the same size; Fedora 45 has none.  (A rougher form of
-this was `layout/corpus.rs` in stage 0; the model does all it did, so it is
-gone.)
+is refused for something that its disks don't have.  Six `made` rows have no
+dump there: for Mint and Zorin on ext4 those of the same systems on F2FS and NILFS2
+stand in, with an ext4 of the same size; of `debian13-old`, `debian13-sv` and
+`rocky10-old`, which `made.sh` makes, the restored backups are among the fixtures;
+Fedora 45 has none.  (A rougher form of this was `layout/corpus.rs` in stage 0; the
+model does all it did, so it is gone.)
 
 Too strict on purpose: `/etc/lvm/backup` or `system.devices` that still has a
 group on an encrypted disk which is no longer there.  The user can only go on
@@ -587,8 +591,7 @@ Rocky 10, Fedora 44 and EndeavourOS ("Stage 1"), and MX Linux 25, Zorin 18, neon
 elementary 8, Devuan 6 and Kali ("Stage 2").  **Today** is what `layout` does
 with that guest since stage 2, on modelled records where there is a dump; "real" where
 Mondo's own records of that guest gave the same; "**proven**" where such a backup was
-restored and the user approved it; "restored, not approved" where the cell passed and the
-user hasn't approved it yet.  **Target** "records" means tier 2 without a
+restored and the user approved it.  **Target** "records" means tier 2 without a
 restore.  Guests' layouts are from their dumps in `holt/tests/corpus`; "no
 dump" means from the build script or design document, and that tier 1 can't
 model it until a dump was taken.  "held": Test2 doesn't restore this guest yet
@@ -603,8 +606,8 @@ model it until a dump was taken.  "held": Test2 doesn't restore this guest yet
 | Debian 13 | `mx25`: BIOS, MBR, ext2 `/`, ext4 `/boot` | native, real | **proven**, as MX Linux | keep | 2 |
 | | `debian13-4kn`: UEFI, 4096-byte sectors, ext4 | native, real | **proven** | keep | 2 |
 | | `debian13-old`: BIOS, MBR with logical partitions, ext4 as an older system made it; from `testvm/mondo/made.sh`, no guest of its own | native, real | **proven** | keep | 2 |
-| | `debian13`: BIOS, MBR, btrfs, one sv | native, real | passes; restored, not approved | proven | 3 |
-| | `debian13-sv`: the system of `debian13` with 7 sv, 3 of them mounted; from `made.sh` | native, real | passes; restored, not approved | proven | 3 |
+| | `debian13`: BIOS, MBR, btrfs, one sv | native, real | **proven** | keep | 3 |
+| | `debian13-sv`: the system of `debian13` with 7 sv, 3 of them mounted; from `made.sh` | native, real | **proven** | keep | 3 |
 | | `debian13-stack`: UEFI, 2 disks, RAID 1, on it LUKS2, LVM, ext4 `/`, XFS `/srv`; 2 ESPs | native | `luks` | proven | 5 |
 | | `debian13-hostile`: UEFI, LUKS opened by a key file in `/`, ext4, XFS | workaround: `PARTLABEL="..."` in fstab, at which Mindi stops; real without it | `luks` | proven | 4 |
 | | `debian13-zfs`: BIOS, ZFS | not settled | `zfs` | refused | 1 |
@@ -621,9 +624,9 @@ model it until a dump was taken.  "held": Test2 doesn't restore this guest yet
 | | `ubuntu26-raid`: UEFI, 4 disks, RAID 10, LVM, ext4 | native, real | `md` | proven | 5 |
 | | `ubuntu26-zfs`, `ubuntu26-zfsmirror` | not settled | `zfs` | refused | 1 |
 | Linux Mint 22 | `mint22-ext4`: BIOS, MBR, ext4; from `made.sh` | native, real | **proven** | keep | 2 |
-| | `mint22`: BIOS, MBR, F2FS | native, real | passes; restored, not approved | proven | 3 |
+| | `mint22`: BIOS, MBR, F2FS | native, real | **proven** | keep | 3 |
 | Zorin OS 18 | `zorin18-ext4`: BIOS, MBR, ext4; from `made.sh` | native, real | **proven** | keep | 2 |
-| | `zorin18`: BIOS, MBR, NILFS2 | native, real | passes; restored, one journal differs; not approved | proven | 3 |
+| | `zorin18`: BIOS, MBR, NILFS2 | native, real | **proven**; one journal differs | keep | 3 |
 | KDE neon 24 | `neon24`: UEFI, ext4, swap file | native, real | **proven** | keep | 2 |
 | elementary OS 8 | `elementary8`: UEFI, LVM, ext4 | native, real | **proven**, on a disk 4 GiB larger | keep | 2 |
 | | `elementary8-luks`: LUKS, LVM | native | `luks` | proven | 4 |
@@ -637,8 +640,8 @@ model it until a dump was taken.  "held": Test2 doesn't restore this guest yet
 | | `rocky10-thinlvm`: thin volumes; held | native, real | `lvm_segment` | proven | 5 |
 | AlmaLinux 10 | `alma` (cinqcent only): LUKS2, LVM, XFS; no dump | native | `luks` | proven | 4 |
 | CentOS Stream 10 | `centos` (cinqcent only): XFS on 3 LUKS2 partitions; no dump | native | `luks` | proven | 4 |
-| Fedora 44 | `fedora44`: BIOS, MBR, btrfs, 3 sv, 2 of them mounted, ext4 `/boot` | native, real | passes; restored, not approved | proven | 3 |
-| | `fedora44-uefi`: UEFI, btrfs, XFS `/boot` | native, real | passes; restored, not approved | proven | 3 |
+| Fedora 44 | `fedora44`: BIOS, MBR, btrfs, 3 sv, 2 of them mounted, ext4 `/boot` | native, real | **proven** | keep | 3 |
+| | `fedora44-uefi`: UEFI, btrfs, XFS `/boot` | native, real | **proven** | keep | 3 |
 | | `fedora44-raid`: UEFI, 2 disks, RAID 1 for all, the ESP too (metadata 1.0), btrfs | native | `md` | proven | 5 |
 | | `kinoite44`: an ostree system with Fedora's name | no | `os_unsupported` | refused: done | 1 |
 | Fedora 45 | none found; to build | native | by its disks | proven | 4 |
@@ -767,7 +770,7 @@ usual**.  The rare ones, and combinations, are tested on records.
 | LUKS | below LVM, below btrfs, plain; 1 and 2; a key file in the backup; swap with a random key; on RAID | 4; on RAID: `debian13-stack` (5) | a key file elsewhere, TPM, a name without a digit (Mindi leaves it out of the mountlist: source) |
 | Disks | 1, 2, 3, 4 | 5 | a data disk without files |
 | Target disk | same size; larger; smaller | larger: `kali` (2) | smaller: `load --fit` and its refusal |
-| Archive | afio or star; gzip, bzip2, lzop, none | unpacked: done.  Stage 2 alternates | lzma: `debian13` (3); `.xz` of 3.3 |
+| Archive | afio or star; gzip, bzip2, lzop, lzma, none | unpacked: done.  Stage 2 alternates; lzma: `debian13` (3) | `.xz` of 3.3 |
 | Slices | a file cut into pieces | one 300 MB file in each source | damaged slices: exist in `unpack`'s tests |
 | Media | one ISO; several; a directory | several ISOs: `ubuntu26-uefi` (2) | missing and mixed media: exist |
 | SELinux | labels in the backup | done; `fedora44`, `centos` | star without them: `no_labels` |
@@ -952,6 +955,9 @@ well.  What they showed:
 - Mondo records no subvolume, default subvolume, read-only flag, snapshot, `chattr +C` or
   feature of a btrfs.  What else it lacks is in mondo-layout.md, "btrfs".
 
+**The cells of stage 3** (2026-12-25): the whole backups of the six that were restored agree
+with the model too, and brought nothing that it hadn't.
+
 **What the real records, and the model corrected by them, showed of `layout`**:
 
 | Fault | Now |
@@ -986,7 +992,9 @@ The corrected rows:
 The column `mkfs` (who made the file systems) is filled in for the 19, from the
 scripts that build the guests.  With stage 3 the five rows with btrfs, F2FS and NILFS2 on
 one disk give `made`, and `fedora44-raid` `md` instead of `btrfs`: with its btrfs taken,
-RAID is the reason.  No row became `proven`.
+RAID is the reason.  These five are `proven` since 2026-12-25, and so is `debian13-sv`, whose
+row is new and has no dump in the corpus.  `fedora44-raid` was never restored, and stays as it
+was.
 
 **Faults of `layout` that the model found**, each fixed, with a test:
 
@@ -1046,17 +1054,19 @@ The real `mondoarchive` runs in the guest.  Its records become a fixture.
 
 - **Where**: `mondo/tests/fixtures/layout/NAME/`, cut by the `cut.py` that is
   there.  NAME is the guest's.  Up to 300 KB each.
-- **There now**: beside `deb`, `ubuefi` and `rlvm` the eleven of stage 1, each under 190 KB
-  with its whole dump.  Three were made (`debian12`, `rocky10-lvm`, `ubuntu24-uefi`), eight
-  refused for their true reason, five of them still; all join in "Never silent". And twelve
+- **There now**: beside `deb`, `ubuefi` and `rlvm` eight of the eleven of stage 1, each under
+  270 KB with its whole dump.  Three are made (`debian12`, `rocky10-lvm`, `ubuntu24-uefi`), five
+  refused for their true reason; all join in "Never silent".  And twelve
   whole backups of stage 2, all made.  Eleven are those that were restored and approved, one
   for each proven row: `debian13-4kn` (220 KB), `debian13-old` (180), `devuan6` (172),
   `elementary8` (288), `kali` (188), `mint22-ext4` (200), `mx25` (196), `neon24` (228),
   `rocky10-old` (208), `ubuntu26-uefi` (232) and `zorin18-ext4` (180). The twelfth,
   `kali-old-kernel` (180), is of the first round.  It was restored too, but its cell didn't
-  pass, and no row goes by it.  Stage 3 adds three backups of `/etc`: `debian13-sv` (172),
-  `fedora44-uefi` (232) and `zorin18` (168), all made, and of stage 1 `debian13`, `fedora44`
-  and `mint22` are now made too.  `elementary8` was refused at first: without fdisk on the
+  pass, and no row goes by it.  And the six whole ones of stage 3, all made, restored and
+  approved, one for each proven row: `debian13` (180), `debian13-sv` (184), `fedora44` (224),
+  `fedora44-uefi` (240), `mint22` (204) and `zorin18` (176).  Until 2026-12-25 backups of `/etc`
+  alone had these names, three from stage 1 and three made for stage 3.  `elementary8` was
+  refused at first: without fdisk on the
   guest Mindi has no size for a PV (mondo-layout.md, "A size of -1").  Of a whole backup the
   fixture also has `room`: how many sets have files on which directories.
 - **With each**: `truth.txt`, as today, and `dump.json`, a `bko-holt dump` of
@@ -1384,8 +1394,8 @@ Before stage 0 `mondo/src/layout/whole.rs` tested a weaker rule (seen):
    damage in eleven in the normal test, all with `--ignored`. "All" is every source and
    pair, and of each file every line, but no more than 150 places to cut it and 250 bits to
    flip.  Since stage 1 the modelled machines that `layout` takes join in ("Tier 1"), 13 and
-   since stage 3 18, and the real backups that it takes, 21 now: six of stage 1, twelve of
-   stage 2 and three of stage 3: each source of them alone in the normal test, all the rest
+   since stage 3 18, and the real backups that it takes, 21 now: three of stage 1, twelve of
+   stage 2 and six of stage 3: each source of them alone in the normal test, all the rest
    with `--ignored`.
 7. Twenty machines that must be refused.  Five are the real backups of stage 1
    with LUKS, md, a thin pool or a system that isn't taken.  (Three with btrfs and F2FS are
@@ -1446,16 +1456,26 @@ type made an extended one; and a disk that fdisk's damaged list hadn't got any m
 `/proc/partitions` has.  With them it is 779,520 runs, none silent; again so on 2026-12-25,
 after the second review.
 
+With the records of the six restored backups of stage 3 for those of `/etc` alone it is 782,392
+runs, in 173 s (2026-12-25).  One was silent the first time: a bit in the type of the mount by
+hand on `debian13-sv`, whose log is longer now, so that another of its bits was flipped.
+`btrfs` became `ctrfs`, and `mounts` in the layout has that word.  The page did tell of the
+mount: `not_mounted` was there with its place, since such a mount is none of the btrfs's.  The
+test didn't know that this point tells of it, so what was mended is the test's list, and
+another test flips each bit of that word.  Since then none is silent.
+
 **The lists.**  Both say why, by source and kind of value, and an entry that no
 run of the full test needs is a failure.  A note is enough for one kind: a
 `RESUME=` that names no swap of the layout (`not_found`); at worst the first
 start waits half a minute.  In two cases an open point with another path tells of it:
 `shimx64.efi` that is gone (`efi_shim`, or `efi_fallback` if GRUB is gone too) and
-`grubx64.efi` where there is no shim (`efi_fallback`).  Since stage 3 there are three more
+`grubx64.efi` where there is no shim (`efi_fallback`).  Since stage 3 there are four more
 for btrfs: a subvolume that was mounted by hand, whose one record, the log, is damaged or
 gone (`btrfs_lost` lists the subvolumes that are made, or `mount_empty` says that it stays
 empty); a place that a damaged fstab hasn't got any more, or has under another name
-(`fstab_differs`); and one that the log and fstab have differently (`subvolume_differs`).
+(`fstab_differs`); one that the log and fstab have differently (`subvolume_differs`); and a
+mount by hand whose type is damaged in the log, so that it is none of the btrfs's any more
+(`not_mounted` names its place, 2026-12-25).
 Nothing at all is said in 42 cases:
 
 | What was done | Value | Why nobody can notice, or needs to |
@@ -1713,7 +1733,7 @@ fixture.  The rest of what the cells left isn't in the repository.
 
 - Files that changed while Mondo ran are as Mondo read them.  Those made after its list are
   missing, and some deleted meanwhile are back, also those that the system's own clean-up
-  deleted ("Stage 3: what is built").
+  deleted ("Stage 3: what came out").
 - The contents of `/tmp`, `/run` and other mounted places, and a file with a newline in its
   name, aren't in the backup.
 - Access times and `chattr` flags are lost.  Other times lose the fraction of a second, but
@@ -1742,6 +1762,8 @@ And by system (the files that the test itself planted aren't counted):
 
 ### Stage 3: btrfs, F2FS, NILFS2
 
+Done on 2026-12-25.  This was the plan:
+
 - **Cells**: `debian13`, `debian13-sv`, `fedora44`, `fedora44-uefi`, `mint22`,
   `zorin18`.
 - **Done when** all six pass, and Fedora 44 is proven: 12 of 19.
@@ -1749,18 +1771,13 @@ And by system (the files that the test itself planted aren't counted):
 
 #### Stage 3: what is built
 
-2026-12-25.  **The six cells have run**: each system was restored and started, systemd
-`running`, both Fedoras with SELinux enforcing.  Five pass.  `zorin18` differs by one
-journal, below.  The user hasn't approved yet what they wrote, so no row is `proven`.  They
-ran with the program from before the review below.  What there is:
-
 - **`layout`** takes these file systems (mondo-layout.md, "btrfs", "F2FS and NILFS2").  The
   six guests' layouts are made from real records, five of them also from modelled ones, and
   no value differs from the dump in silence.  `bko-holt load` plans all six without a
   problem (run, on a copy of holt whose test had their names).
 - **`unpack`** refuses a btrfs whose mounts don't show the layout's subvolumes
   (mondo-unpack.md, "Refusals").  What it writes is unchanged.
-- **A review** of the same day found ten faults in it, mended since.  The worst: a subvolume
+- **A review** of 2026-12-24 found ten faults in it, mended since.  The worst: a subvolume
   mounted by hand that is reachable at its own place too was in `backup_sources`, `load`
   didn't mount it, and `unpack` stopped with the disks already erased.  The six guests'
   layouts kept every value; four have longer texts.
@@ -1774,11 +1791,38 @@ ran with the program from before the review below.  What there is:
 - **Real records**: `debian13-sv`, `fedora44-uefi` and `zorin18` of `/etc` alone, and of
   `debian13-sv` also a backup of everything, up to the point where the `bko-mondo` of that
   day refused a btrfs.  It is the source of mondo-layout.md's table, "What a backup has of it".
+  The fixtures are of the cells' backups now ("Tier 2").
 - **The cells' scripts** have the six guests, their options ("The backup recipe") and the
   judge for subvolumes ("The judge of a cell").  The rescue system for BIOS has the ids of
   `debian13`'s disk, so for that cell it gets new ones first.
 
-**What a restore will lose**, by the records and the plan, and what the page says of it:
+#### Stage 3: what came out
+
+2026-12-25.  Each cell is a real Mondo backup of the whole guest, restored and compared like
+those of stage 2.  Each system was restored and started, systemd `running`, both Fedoras with
+SELinux enforcing.
+
+**The user approved what these restores write on 2026-12-25.**  With that the six are `proven`
+in `matrix.tsv`, each with the records of the backup that was restored as its fixture, and
+Fedora 44 is the twelfth of the 19.
+
+| Cell | Result |
+|---|---|
+| `debian13`, `debian13-sv`, `fedora44`, `fedora44-uefi`, `mint22` | pass |
+| `zorin18` | differs by one journal, below: the source's own disk is behind |
+
+- **Which code**: they ran with the program from before the two reviews above.  The layouts
+  that the present code makes of the same six backups have the same values, and the reviews
+  changed nothing that `unpack` writes.
+- **`zorin18` ran twice**, the second time to keep the source's disk and the archives for the
+  proof below.  The fixture is of the first run.
+- **What it proves**: `/` on btrfs for Debian 13 and Fedora 44, on F2FS for Mint 22, on NILFS2
+  for Zorin 18, each with `/boot` on ext4, or on XFS (`fedora44-uefi`).  No other system with
+  such disks is proven by it, nor these with `/boot` or only data on them, nor `/` in the top
+  level of a btrfs (mondo-layout.md, "How well it is tested").
+
+**What a restore loses**, and what the page says of it.  This was written before the restores,
+by the records and the plan, and the comparison found nothing against it:
 
 | Lost | Where | On the page |
 |---|---|---|
@@ -1786,8 +1830,20 @@ ran with the program from before the review below.  What there is:
 | read-only flags, quotas, `chattr +C`, shared data | `debian13-sv` | `btrfs_lost` |
 | what lay in the top level beside the subvolumes, if anything did | the four with btrfs | `btrfs_lost` |
 | the default subvolume, if it wasn't what is guessed | `debian13-sv` | `btrfs_default` |
-| a label that nothing names | `fedora44-uefi` | the note `no_label` |
+| a label that nothing names | `fedora44`, `fedora44-uefi` | the note `no_label` |
 | checkpoints | `zorin18` | `nilfs2_checkpoints` |
+
+What differs after every restore is in "Stage 2: what came out".  By system, besides (the files
+that the test itself planted aren't counted):
+
+| Cell | Besides |
+|---|---|
+| `debian13` | `metadata_csum_seed` off on `/boot`; 2 files' holes filled |
+| `debian13-sv` | the same feature off; `@old`, which no directory led to, is lost with its 3 files; the snapshot and two nested subvolumes are plain directories, so 1.62 GB are in use instead of 1.14; the default subvolume is the top level |
+| `fedora44` | 1,163 names of hard links are separate files; the subvolume `var/lib/portables` is a directory; 1 file's holes filled |
+| `fedora44-uefi` | 1,150 names of hard links are separate files; the same subvolume; `exchange` and `parent` off on the XFS of `/boot`; new GUIDs and no names of the partitions; 1 file's holes filled |
+| `mint22` | `orphan_file` and `metadata_csum_seed` off on `/boot`; 11 files' holes filled |
+| `zorin18` | the same two features off; 490 names of hard links are separate files |
 
 **What the comparison found besides** (all measured on the six cells; none of it is on the
 page):
@@ -1801,6 +1857,9 @@ page):
   | `debian13-sv` | 4,850 | 0 |
   | `fedora44` | 3 | 73 |
   | `fedora44-uefi` | 14 | 8,617 |
+
+  On these three btrfs also has its own mark `m`, for "tried, and it doesn't get smaller", on
+  other files than before.  `lsattr` shows it.
 
 - **The UUID of a btrfs's device** is new, on all four.  It isn't the file system's own UUID,
   which is the old one.
@@ -1985,8 +2044,9 @@ under the 80 GiB that must stay free.
 mondo-options.md question 14 still recommends refusing LUKS; it changes when
 decision 1 is made.
 
-**Approvals.**  The user approved on 2026-12-22 what the restores wrote then, and
-on 2026-12-24 what those of stage 2 write.  Stages 3 to 7 each add a kind of output,
+**Approvals.**  The user approved on 2026-12-22 what the restores wrote then,
+on 2026-12-24 what those of stage 2 write, and on 2026-12-25 what those of stage 3 write.
+Stages 4 to 7 each add a kind of output,
 and each needs its own approval, with the fsmeta comparison in hand.
 
 ### Not settled
@@ -1995,13 +2055,11 @@ and each needs its own approval, with the fsmeta comparison in hand.
   stage 1 and the six that stage 2 added.
 - Whether Mindi finishes on a system with JFS or ZFS as `/`.  It has no
   refusal for them (source).  With NILFS2 it does (real, `zorin18`).
-- Whether a system on btrfs, F2FS or NILFS2 starts after a restore from Mondo.
 - Whether what mkfs.btrfs makes for the rescue system's kernel suits the GRUB of an older
   system: its features go by the restored one's kernel, but its other choices are the rescue
   system's.
-- Whether a `/` that holds more than `/etc` is backed up without a fault on the
-  systems of stage 1 that weren't in stage 2, Fedora 44 and EndeavourOS: their
-  backups had `/etc` alone.  (On btrfs it is, on `debian13-sv`.)
+- Whether a `/` that holds more than `/etc` is backed up without a fault on
+  EndeavourOS: its backup had `/etc` alone.  (On Fedora 44 it is, since stage 3.)
 - Whether a device excluded with `-E` stays in the mountlist: Mindi calls
   `mr-read-all-link` for that, which its source hasn't got, and the logs say
   `command not found`.  No guest had such a device in its fstab.

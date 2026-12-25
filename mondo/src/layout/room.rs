@@ -643,10 +643,15 @@ pub(super) mod tests {
             "ubuefi",
             "rlvm",
             "debian12",
+            "debian13",
             "debian13-4kn",
             "debian13-old",
+            "debian13-sv",
             "devuan6",
+            "fedora44",
+            "fedora44-uefi",
             "kali",
+            "mint22",
             "mint22-ext4",
             "mx25",
             "neon24",
@@ -654,6 +659,7 @@ pub(super) mod tests {
             "rocky10-old",
             "ubuntu24-uefi",
             "ubuntu26-uefi",
+            "zorin18",
             "zorin18-ext4",
         ] {
             assert_eq!(point(&real(name), &[]), None, "{name}");

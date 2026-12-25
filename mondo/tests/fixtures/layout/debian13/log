@@ -1,6 +1,6 @@
 DBG1: [Main] libmondo-devices.c->mr_make_devlist_from_pathlist#2114: exclude_paths is now '|/mnt/work'
 DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1549: include_paths = '/'
-DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1570: Excluding paths = '/var/cache/mondo||/mnt/work/tmp/mondo.tmp.NFbtC6|/mnt/work/scratch/mondo.scratch.mWyv6W|.|..|/mnt/cdrom|/mnt/floppy|/media|/tmp|/selinux|/proc|/sys|/run|/dev/shm|/var/cache/mindi||/mnt/work|'
+DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1570: Excluding paths = '/var/cache/mondo||/mnt/work/tmp/mondo.tmp.ppEMDL|/mnt/work/scratch/mondo.scratch.yAU3X7|.|..|/mnt/cdrom|/mnt/floppy|/media|/tmp|/selinux|/proc|/sys|/run|/dev/shm|/var/cache/mindi||/mnt/work|'
 INFO: Found isolinux.bin at /usr/share/syslinux/isolinux.bin
 INFO: LVM set to v2
 ----------
@@ -17,22 +17,22 @@ tmpfs on /dev/shm type tmpfs (rw,nosuid,nodev,inode64)
 cgroup2 on /sys/fs/cgroup type cgroup2 (rw,nosuid,nodev,noexec,relatime,nsdelegate,memory_recursiveprot)
 pstore on /sys/fs/pstore type pstore (rw,nosuid,nodev,noexec,relatime)
 bpf on /sys/fs/bpf type bpf (rw,nosuid,nodev,noexec,relatime,mode=700)
-systemd-1 on /proc/sys/fs/binfmt_misc type autofs (rw,relatime,fd=41,pgrp=1,timeout=0,minproto=5,maxproto=5,direct,pipe_ino=772)
-tmpfs on /run/lock type tmpfs (rw,nosuid,nodev,noexec,relatime,size=5120k,inode64)
-hugetlbfs on /dev/hugepages type hugetlbfs (rw,nosuid,nodev,relatime,pagesize=2M)
-debugfs on /sys/kernel/debug type debugfs (rw,nosuid,nodev,noexec,relatime)
+systemd-1 on /proc/sys/fs/binfmt_misc type autofs (rw,relatime,fd=41,pgrp=1,timeout=0,minproto=5,maxproto=5,direct,pipe_ino=1341)
 mqueue on /dev/mqueue type mqueue (rw,nosuid,nodev,noexec,relatime)
+tmpfs on /run/lock type tmpfs (rw,nosuid,nodev,noexec,relatime,size=5120k,inode64)
 tracefs on /sys/kernel/tracing type tracefs (rw,nosuid,nodev,noexec,relatime)
+debugfs on /sys/kernel/debug type debugfs (rw,nosuid,nodev,noexec,relatime)
+hugetlbfs on /dev/hugepages type hugetlbfs (rw,nosuid,nodev,relatime,pagesize=2M)
 tmpfs on /run/credentials/systemd-journald.service type tmpfs (ro,nosuid,nodev,noexec,relatime,nosymfollow,size=1024k,nr_inodes=1024,mode=700,inode64,noswap)
-fusectl on /sys/fs/fuse/connections type fusectl (rw,nosuid,nodev,noexec,relatime)
 configfs on /sys/kernel/config type configfs (rw,nosuid,nodev,noexec,relatime)
+fusectl on /sys/fs/fuse/connections type fusectl (rw,nosuid,nodev,noexec,relatime)
 tmpfs on /tmp type tmpfs (rw,nosuid,nodev,nr_inodes=1048576,inode64)
 /dev/vda1 on /boot type ext4 (rw,relatime)
 binfmt_misc on /proc/sys/fs/binfmt_misc type binfmt_misc (rw,nosuid,nodev,noexec,relatime)
-tmpfs on /run/credentials/getty@tty1.service type tmpfs (ro,nosuid,nodev,noexec,relatime,nosymfollow,size=1024k,nr_inodes=1024,mode=700,inode64,noswap)
 tmpfs on /run/credentials/serial-getty@ttyS0.service type tmpfs (ro,nosuid,nodev,noexec,relatime,nosymfollow,size=1024k,nr_inodes=1024,mode=700,inode64,noswap)
+tmpfs on /run/credentials/getty@tty1.service type tmpfs (ro,nosuid,nodev,noexec,relatime,nosymfollow,size=1024k,nr_inodes=1024,mode=700,inode64,noswap)
 tmpfs on /run/user/0 type tmpfs (rw,nosuid,nodev,relatime,size=401536k,nr_inodes=100384,mode=700,inode64)
-/dev/vdb on /mnt/work type ext4 (rw,relatime)
+/dev/vdb on /mnt/work type ext4 (rw,relatime,discard)
 No file /etc/raidtab
 -------------
 No file /etc/mdadm.conf
@@ -57,7 +57,7 @@ major minor  #blocks  name
  254        1     999424 vda1
  254        2    1999872 vda2
  254        3   13775872 vda3
- 254       16   24117248 vdb
+ 254       16   33554432 vdb
   11        0    1048575 sr0
    1        0      16384 ram0
    1        1      16384 ram1
@@ -89,44 +89,44 @@ proc           proc                0       0         0    - /proc
 udev           devtmpfs      1986016       0   1986016   0% /dev
 devpts         devpts              0       0         0    - /dev/pts
 tmpfs          tmpfs          401540     560    400980   1% /run
-/dev/vda3      btrfs        13775872 1285744  12030768  10% /
+/dev/vda3      btrfs        13775872 1594464  11722560  12% /
 securityfs     securityfs          0       0         0    - /sys/kernel/security
 tmpfs          tmpfs         2007692       0   2007692   0% /dev/shm
 cgroup2        cgroup2             0       0         0    - /sys/fs/cgroup
 pstore         pstore              0       0         0    - /sys/fs/pstore
 bpf            bpf                 0       0         0    - /sys/fs/bpf
 systemd-1      -                   -       -         -    - /proc/sys/fs/binfmt_misc
-tmpfs          tmpfs            5120       0      5120   0% /run/lock
-hugetlbfs      hugetlbfs           0       0         0    - /dev/hugepages
-debugfs        debugfs             0       0         0    - /sys/kernel/debug
 mqueue         mqueue              0       0         0    - /dev/mqueue
+tmpfs          tmpfs            5120       0      5120   0% /run/lock
 tracefs        tracefs             0       0         0    - /sys/kernel/tracing
+debugfs        debugfs             0       0         0    - /sys/kernel/debug
+hugetlbfs      hugetlbfs           0       0         0    - /dev/hugepages
 tmpfs          tmpfs            1024       0      1024   0% /run/credentials/systemd-journald.service
-fusectl        fusectl             0       0         0    - /sys/fs/fuse/connections
 configfs       configfs            0       0         0    - /sys/kernel/config
+fusectl        fusectl             0       0         0    - /sys/fs/fuse/connections
 tmpfs          tmpfs         2007692       0   2007692   0% /tmp
 /dev/vda1      ext4           964900  110440    788108  13% /boot
 binfmt_misc    binfmt_misc         0       0         0    - /proc/sys/fs/binfmt_misc
-tmpfs          tmpfs            1024       0      1024   0% /run/credentials/getty@tty1.service
 tmpfs          tmpfs            1024       0      1024   0% /run/credentials/serial-getty@ttyS0.service
+tmpfs          tmpfs            1024       0      1024   0% /run/credentials/getty@tty1.service
 tmpfs          tmpfs          401536       4    401532   1% /run/user/0
-/dev/vdb       ext4         23562640   46424  22293972   1% /mnt/work
+/dev/vdb       ext4         32716560   40168  32660008   1% /mnt/work
 -------------
 df -i result:
 ----------
 Filesystem      Inodes IUsed   IFree IUse% Mounted on
-udev            496504   422  496082    1% /dev
-tmpfs           501923   603  501320    1% /run
+udev            496504   424  496080    1% /dev
+tmpfs           501923   605  501318    1% /run
 /dev/vda3            0     0       0     - /
 tmpfs           501923     1  501922    1% /dev/shm
 tmpfs           501923     2  501921    1% /run/lock
 tmpfs             1024     1    1023    1% /run/credentials/systemd-journald.service
 tmpfs          1048576    10 1048566    1% /tmp
 /dev/vda1        62464   360   62104    1% /boot
-tmpfs             1024     1    1023    1% /run/credentials/getty@tty1.service
 tmpfs             1024     1    1023    1% /run/credentials/serial-getty@ttyS0.service
+tmpfs             1024     1    1023    1% /run/credentials/getty@tty1.service
 tmpfs           100384    19  100365    1% /run/user/0
-/dev/vdb       1507328  2172 1505156    1% /mnt/work
+/dev/vdb       2097152   659 2096493    1% /mnt/work
 -------------
 -------------
 INFO: /boot/grub/grub.cfg content
@@ -150,7 +150,7 @@ Device     Boot   Start      End  Sectors  Size Id Type
 /dev/vda3       6000640 33552383 27551744 13.1G 83 Linux
 
 
-Disk /dev/vdb: 23 GiB, 24696061952 bytes, 48234496 sectors
+Disk /dev/vdb: 32 GiB, 34359738368 bytes, 67108864 sectors
 Units: sectors of 1 * 512 = 512 bytes
 Sector size (logical/physical): 512 bytes / 512 bytes
 I/O size (minimum/optimal): 512 bytes / 512 bytes
@@ -251,5 +251,5 @@ Units: sectors of 1 * 512 = 512 bytes
 Sector size (logical/physical): 512 bytes / 4096 bytes
 I/O size (minimum/optimal): 4096 bytes / 4096 bytes
 ----------------
-mv: cannot stat '/tmp/mindi.bIrrTPPpUv/*': No such file or directory
-mv: cannot stat '/tmp/mindi.bIrrTPPpUv/.??*': No such file or directory
+mv: cannot stat '/tmp/mindi.wZ1eFNzOrt/*': No such file or directory
+mv: cannot stat '/tmp/mindi.wZ1eFNzOrt/.??*': No such file or directory

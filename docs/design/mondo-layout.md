@@ -20,7 +20,8 @@ Stage 2 restored eleven backups of whole systems, and the user approved the outp
 on 2026-12-24 (mondo-testing.md, "Stage 2: what came out").
 Stage 3, on the same day, made layouts of btrfs, F2FS and NILFS2, which were refused before
 ("btrfs", "F2FS and NILFS2").  They are held against dumps, and six such systems were restored
-in VMs and started; the user hasn't approved the output yet.
+in VMs and started.  The user approved that output on 2026-12-25 (mondo-testing.md, "Stage 3:
+what came out").
 
 How sure each fact is:
 
@@ -28,7 +29,8 @@ How sure each fact is:
   whole: `deb` (Debian 12, BIOS, MBR, ext4, swap), `ubuefi` (Ubuntu
   24.04, UEFI, GPT, ESP, ext4, swap file) and `rlvm` (Rocky 10, BIOS, GPT, XFS
   `/boot`, XFS root and swap on LVM, SELinux).  Eleven are of `/etc` alone, with
-  full records, named as our test guests: mondo-testing.md, "Stage 1";
+  full records, named as our test guests: mondo-testing.md, "Stage 1".  Stages 2 and 3
+  added whole ones: "Tests";
 - **run**: tried here;
 - **source**: read in Mondo, Mindi, util-linux or bko-holt, not run.
 
@@ -834,7 +836,7 @@ alone say nothing: a removed kernel often leaves some behind.
 ### btrfs
 
 Built on 2026-12-24 (`layout/btrfs.rs`, `layout/mkfs.rs`).  Four such systems were restored
-in VMs that day and started (mondo-testing.md, "Stage 3: what is built").  What is said of a
+in VMs that day and started (mondo-testing.md, "Stage 3: what came out").  What is said of a
 restore here was written before, from bko-holt's plan and from knowledge, where it doesn't
 say "seen".
 
@@ -908,7 +910,7 @@ line has is lost, with the note `no_label`, as for every file system (real,
 options have it for all files that are written, and the attribute lists have the property
 `btrfs.compression` of single files (real).  That is the setting: which files are packed
 goes by the kernel that writes them, and differed after each restore onto a btrfs with
-compression (seen; mondo-testing.md, "Stage 3: what is built").  The UUID that the btrfs's
+compression (seen; mondo-testing.md, "Stage 3: what came out").  The UUID that the btrfs's
 device has of its own, beside the file system's, is new each time too; nothing in fstab or
 GRUB goes by it.  Neither is an open point.
 
@@ -1425,8 +1427,8 @@ layout.  `mondo/tests/matrix.tsv` has a row for each guest of each Linux system
 that bko-holt restores: whether Mondo can make a backup there, the guest's
 disks, what `layout` answers, and the grade.  The program has the file built in,
 and the tests hold it to holt's `SUPPORTED` and to the fixtures: a row can be
-`proven` only with the records of the backup that was restored.  Since 2026-12-24
-there are 14 such rows, of 11 of the 19 systems that `layout` takes and of MX Linux 25
+`proven` only with the records of the backup that was restored.  Since 2026-12-25
+there are 20 such rows, of 12 of the 19 systems that `layout` takes and of MX Linux 25
 (mondo-testing.md, "In one screen").
 
 | `name` | When | Line |
@@ -1458,14 +1460,36 @@ are a set of words: BIOS or UEFI, MBR or GPT, logical partitions, 4096-byte
 sectors, more than one disk, each kind of file system, swap, LVM, stripes.  A
 machine is proven if **one** proven row has all of its words, and LVM is on both
 or on neither.  Less than was proven is fine otherwise, since each file system
-of the proven one was made, filled and read.  Two rows aren't added up: BIOS
+of the proven one was made, filled and read (but see btrfs, below).  Two rows aren't added up: BIOS
 with XFS and UEFI with ext4 don't prove UEFI with XFS.  A row counts for every machine
 with its words: `rocky10` was never backed up, but `rocky10-old` has the same words.  In
 brackets is what the nearest proven row lacks, or `no LVM`.  A kind of file system without a word is
 never proven.
 
+**btrfs, F2FS and NILFS2** were each restored in one way only: `/` on it, and `/boot` on ext4
+or XFS.  So these three have more words than one (2026-12-25, `ROOTS` in `grade.rs`).  Their
+own word means that `/` is on it, in a row of the matrix too, if that is `proven`.  Each of
+these is new to every proven row, and is named so on the page:
+
+| Where it is | On the page |
+|---|---|
+| GRUB reads `/boot` from it, be it `/boot`'s own or `/`'s | `/boot on btrfs`, `/boot on F2FS`, `/boot on NILFS2` |
+| it isn't `/`'s, such as a disk for data | `btrfs elsewhere than at /`, and so for the two others |
+| `/` is the top level of a btrfs, no subvolume | `/ in the top level of a btrfs` |
+
+And as with LVM, a machine has its `/` on such a file system or not, and so must the proven row:
+`/ not on btrfs`, `/ not on F2FS`, `/ not on NILFS2`.  Without that a Fedora 44 with `/` on
+ext4 would have been called tested, since `fedora44` has an ext4: for `/boot`.  Two rows still
+aren't added up: Debian 13 was restored with `/` on ext4 and with `/` on btrfs, but one with `/`
+on ext4 and data on btrfs wasn't.  What is proven on one system says nothing of another: btrfs
+counts on Debian 13 and Fedora 44, F2FS on Linux Mint 22, NILFS2 on Zorin OS 18.
+
+ext2, ext3, ext4 and XFS have one word each, wherever they are.  So by the rule of "less is
+fine" a Devuan 6 with `/` on ext4 counts as tested, though `devuan6` had its `/` on ext3 and
+only `/boot` on ext4.
+
 Not in the words, so not on the page: how big a disk is, how many partitions
-or volumes there are, and which kernel or GRUB the system has.
+or volumes there are, which subvolumes a btrfs has, and which kernel or GRUB the system has.
 
 All lines but the first are open points too: `system_unproven`.
 
@@ -2371,11 +2395,13 @@ kept names, the small files.  Under 200 KB together, made by `cut.py` beside the
 sets with bsdtar and shares nothing with the reader.  It reads members packed with
 gzip, bzip2, xz, lzma and lzop, the last by the program, and says so where that isn't
 installed; `cut.py --self-test` packs one of each and reads it back, and a test runs
-that.  Twelve backups of whole systems of stage 2, each with a dump, are beside them: the
-eleven whose restores were approved, and `kali-old-kernel`, by which no row goes.  Eleven
-more, each with a bko-holt dump of the same boot, are of stage 1 of mondo-testing.md: backups of
-`/etc` alone, with the names read in the guest.  Stage 3 added three like them, of `debian13-sv`,
-`fedora44-uefi` and `zorin18`.  Nine of these fourteen are held against
+that.  Eighteen backups of whole systems, each with a dump, are beside them: the
+eleven of stage 2 whose restores were approved, `kali-old-kernel`, by which no row goes, and
+the six of stage 3 (`debian13`, `debian13-sv`, `fedora44`, `fedora44-uefi`, `mint22`,
+`zorin18`).  Eight more, each with a bko-holt dump of the same boot, are of stage 1 of
+mondo-testing.md: backups of `/etc` alone, with the names read in the guest.  (Until 2026-12-25
+those of stage 3 were like them; then they were cut anew from the backups that were restored.)
+All eighteen and three of these eight are held against
 their dumps (`tests/model.rs`), five must be refused with their true reason.  Each directory is a
 `Backup` without media (`gather::fixture::load`).  An ignored test compares
 them with what the reader makes of the media in `BKO_MONDO_LAYOUT_MEDIA`.
@@ -2399,7 +2425,7 @@ argument, and the point is gone, but for `lvm_layout`, which is about the places
 too.  The page of each has no line of over 80 characters.
 
 **Room** (`layout/room.rs`): the real `elementary8` gets the warning, with its numbers,
-and the 13 others that fitted don't; the words for `--fit` on a dozen layouts, each made
+and the 19 others that fitted don't; the words for `--fit` on a dozen layouts, each made
 from one that has them by one change; the size that a new disk has to have; the three
 answers of `check --layout`, by the bytes and by the inodes; how many inodes each kind of
 file system has; one that is mounted twice.  What `unpack` does about it: mondo-unpack.md, "Tests".
@@ -2410,7 +2436,8 @@ has a grade exactly where `SYSTEMS` has the system; each `proven` row has a
 fixture of that guest and system, and its words are those of the fixture's layout; each
 backup of a whole system among the fixtures (those with `room`) has such a row; which
 systems are proven, by name; and the grade of machines that differ from them in one
-thing.  What the rows say about
+thing, with btrfs, F2FS and NILFS2 on systems where they were restored and where they weren't.
+What the rows say about
 systems without records of Mondo's is tested on modelled ones: mondo-testing.md,
 "Tier 1".
 
@@ -2640,7 +2667,8 @@ For the user:
    layout, and a `--map` for every disk by its link in `/dev/disk/by-id`, also
    with one disk only.
 6. **The three restores** ("Restored for real"): their output was approved by
-   the user on 2026-12-22.  That of the eleven of stage 2 was on 2026-12-24.
+   the user on 2026-12-22.  That of the eleven of stage 2 was on 2026-12-24, and that of the
+   six of stage 3 on 2026-12-25.
 
 7. **What stage 3 chose** (2026-12-24; "btrfs", "F2FS and NILFS2").  Each is the safest way
    that was seen, for the user to change:
@@ -2670,8 +2698,8 @@ For later: LUKS, md, thin volumes and a btrfs on several devices; a file system 
 systemd-boot; 3.3's log and records, of which there is no backup yet; Mondo's
 own `-x` images.
 
-Not proven: btrfs, F2FS and NILFS2, until the user has approved what the six restores
-wrote; every row for a missing log, the older fdisk forms (their texts in
+Not proven: btrfs, F2FS and NILFS2 in any other place than the six restores had them ("How
+well it is tested"); every row for a missing log, the older fdisk forms (their texts in
 the tests are written by hand, not by those versions), the names
 libfdisk 2.26 to 2.37 prints, `mdstat` with an array other than RAID 10, a raidtab,
 a CSV with a mark, `i-want-my-lvm` with its `lvcreate` lines, and the restore with

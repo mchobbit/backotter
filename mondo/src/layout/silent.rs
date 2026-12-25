@@ -7,7 +7,7 @@ use super::judge::{
     Blocks, Change, Gap, LVM_HINT, Said, changes, in_sectors_of, judge, mute, named, says, value,
 };
 use super::logfile::{self, Log};
-use super::testing::{all_open, at};
+use super::testing::{all_open, at, told};
 use super::{
     Answers, Bad, Found, Names, Note, Small, Stop, facts, homes, make, model, names, refs,
 };
@@ -25,7 +25,7 @@ const NOTED: [(&str, &str); 1] = [
 
 /// An open point that has another path tells of the change: how the source was
 /// changed and which, the kind of value, and the codes, one of which must be there.
-const TOLD: [(&str, &str, &[&str]); 14] = [
+const TOLD: [(&str, &str, &[&str]); 15] = [
     (
         "missing file boot/efi/EFI/*/shimx64.efi",
         ESP_FILES,
@@ -52,6 +52,9 @@ const TOLD: [(&str, &str, &[&str]); 14] = [
     ),
     // The mount of that one itself.
     ("damaged log", MOUNTS, NOT_THERE),
+    // With another type it is none of the btrfs's: `load` doesn't mount it, and the point
+    // names the place.
+    ("damaged log", "/storage/mounts/*/fstype", &["not_mounted"]),
     // What fstab has is mounted there too, if the log doesn't show it.
     (
         "damaged file etc/fstab",
@@ -1211,7 +1214,14 @@ fn others() -> Vec<(&'static str, Backup, &'static [&'static str])> {
         40,
     );
     also_at(&mut b, "/srv/x", "", "subvolid=300,subvol=/@x", 12);
-    all.push(("a btrfs and more by hand", b, BTRFS));
+    let open = &[
+        "ext_features",
+        "btrfs_default",
+        "btrfs_features",
+        "btrfs_lost",
+        "system_unproven",
+    ];
+    all.push(("a btrfs and more by hand", b, open));
 
     // It had two devices of one size, or may have had, and the type of the other says nothing.
     let mut b = on_btrfs("subvol=@rootfs", shown, "subvol=@rootfs");
@@ -1580,7 +1590,6 @@ const BTRFS: &[&str] = &[
     "btrfs_default",
     "btrfs_features",
     "btrfs_lost",
-    "system_unproven",
 ];
 
 /// The real backups with a dump that a layout is made of, among the fixtures:
@@ -1611,7 +1620,6 @@ const MADE: [(&str, &str, &[&str]); 21] = [
             "mount_empty",
             "btrfs_features",
             "btrfs_lost",
-            "system_unproven",
         ],
     ),
     (
@@ -1623,7 +1631,6 @@ const MADE: [(&str, &str, &[&str]); 21] = [
             "btrfs_features",
             "btrfs_lost",
             "efi_entry",
-            "system_unproven",
         ],
     ),
     ("kali", "the real kali", &["ext_features", "efi_entry"]),
@@ -1635,7 +1642,7 @@ const MADE: [(&str, &str, &[&str]); 21] = [
     (
         "mint22",
         "the real mint22",
-        &["ext_features", "f2fs_features", "system_unproven"],
+        &["ext_features", "f2fs_features"],
     ),
     ("mint22-ext4", "the real mint22-ext4", &["ext_features"]),
     ("mx25", "the real mx25", &["ext_features"]),
@@ -1655,12 +1662,7 @@ const MADE: [(&str, &str, &[&str]); 21] = [
     (
         "zorin18",
         "the real zorin18",
-        &[
-            "ext_features",
-            "nilfs2_features",
-            "nilfs2_checkpoints",
-            "system_unproven",
-        ],
+        &["ext_features", "nilfs2_features", "nilfs2_checkpoints"],
     ),
     ("zorin18-ext4", "the real zorin18-ext4", &["ext_features"]),
 ];
@@ -1796,6 +1798,30 @@ fn damage_of_what_lvm_counts_is_told_of() {
         let quiet = format!("/storage/lvm/volume_groups/*/{quiet}");
         assert!(t.used.contains(&(LVM_FILE, &quiet[..])), "{:?}", t.used);
     }
+}
+
+/// The type of a mount by hand, which only the log has.  Of the 250 bits that the full test
+/// flips in the log one was in it, by chance.
+#[test]
+fn a_mount_by_hand_with_a_damaged_type_is_told_of() {
+    let b = fixture::load("debian13-sv");
+    let good = made_of(&b).unwrap();
+    let text = String::from_utf8(fixture::log("debian13-sv")).unwrap();
+    let line = "/dev/vda3 on /srv/byhand type btrfs (";
+    let at = text.find(line).unwrap() + line.len() - "btrfs (".len();
+    let mut t = Tally::default();
+    for bit in 0..8 * "btrfs".len() {
+        let mut bad = text.clone().into_bytes();
+        bad[at + bit / 8] ^= 1 << (bit % 8);
+        let mut c = b.clone();
+        c.log = logfile::read(&mut bad.as_slice()).unwrap_or_default();
+        t.run(&c, &good, &["damaged log"], || format!(" (bit {bit})"));
+        // Its files go into a directory of /, and the page says where that is.
+        let v = made_of(&c).unwrap();
+        let what = told(&v, "not_mounted", "what");
+        assert!(what.contains("/dev/vda3 at /srv/byhand"), "{bit}: {what}");
+    }
+    assert!(t.wrong.is_empty(), "{:#?}", t.wrong);
 }
 
 /// One wrong bit makes a kernel's version none.

@@ -1,6 +1,6 @@
 DBG1: [Main] libmondo-devices.c->mr_make_devlist_from_pathlist#2114: exclude_paths is now '|/mnt/work'
 DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1549: include_paths = '/'
-DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1570: Excluding paths = '/var/cache/mondo||/mnt/work/tmp/mondo.tmp.kHRGex|/mnt/work/scratch/mondo.scratch.6K8vba|.|..|/mnt/cdrom|/mnt/floppy|/media|/tmp|/selinux|/proc|/sys|/run|/dev/shm|/var/cache/mindi||/mnt/work|'
+DBG2: [Main] libmondo-filelist.c->mondo_makefilelist#1570: Excluding paths = '/var/cache/mondo||/mnt/work/tmp/mondo.tmp.aWgUs8|/mnt/work/scratch/mondo.scratch.6MT8nZ|.|..|/mnt/cdrom|/mnt/floppy|/media|/tmp|/selinux|/proc|/sys|/run|/dev/shm|/var/cache/mindi||/mnt/work|'
 INFO: Found isolinux.bin at /usr/share/syslinux/isolinux.bin
 INFO: LVM set to v2
 ----------
@@ -18,17 +18,17 @@ tmpfs on /run/lock type tmpfs (rw,nosuid,nodev,noexec,relatime,size=5120k,inode6
 cgroup2 on /sys/fs/cgroup type cgroup2 (rw,nosuid,nodev,noexec,relatime,nsdelegate,memory_recursiveprot)
 none on /sys/fs/pstore type pstore (rw,nosuid,nodev,noexec,relatime)
 bpf on /sys/fs/bpf type bpf (rw,nosuid,nodev,noexec,relatime,mode=700)
-systemd-1 on /proc/sys/fs/binfmt_misc type autofs (rw,relatime,fd=32,pgrp=1,timeout=0,minproto=5,maxproto=5,direct,pipe_ino=3599)
+systemd-1 on /proc/sys/fs/binfmt_misc type autofs (rw,relatime,fd=32,pgrp=1,timeout=0,minproto=5,maxproto=5,direct,pipe_ino=308)
 hugetlbfs on /dev/hugepages type hugetlbfs (rw,nosuid,nodev,relatime,pagesize=2M)
-debugfs on /sys/kernel/debug type debugfs (rw,nosuid,nodev,noexec,relatime)
 mqueue on /dev/mqueue type mqueue (rw,nosuid,nodev,noexec,relatime)
+debugfs on /sys/kernel/debug type debugfs (rw,nosuid,nodev,noexec,relatime)
 tracefs on /sys/kernel/tracing type tracefs (rw,nosuid,nodev,noexec,relatime)
 fusectl on /sys/fs/fuse/connections type fusectl (rw,nosuid,nodev,noexec,relatime)
 configfs on /sys/kernel/config type configfs (rw,nosuid,nodev,noexec,relatime)
 /dev/vda1 on /boot type ext4 (rw,relatime)
 binfmt_misc on /proc/sys/fs/binfmt_misc type binfmt_misc (rw,nosuid,nodev,noexec,relatime)
 tmpfs on /run/user/0 type tmpfs (rw,nosuid,nodev,relatime,size=400464k,nr_inodes=100116,mode=700,inode64)
-/dev/vdb on /mnt/work type ext4 (rw,relatime)
+/dev/vdb on /mnt/work type ext4 (rw,relatime,discard)
 No file /etc/raidtab
 -------------
 No file /etc/mdadm.conf
@@ -40,7 +40,7 @@ BOOT_IMAGE=/vmlinuz-7.0.0-43-generic root=UUID=64962903-fd78-434b-9633-b73fd5eba
 cat /proc/swaps:
 -------------
 Filename				Type		Size		Used		Priority
-/dev/vda2                               partition	2097148		0		-1
+/dev/vda2                               partition	2097148		8		-1
 -------------
 cat /proc/mdstat:
 -------------
@@ -55,7 +55,7 @@ major minor  #blocks  name
  253        1    1048576 vda1
  253        2    2097152 vda2
  253        3   13630464 vda3
- 253       16   24117248 vdb
+ 253       16   33554432 vdb
   11        0    1048575 sr0
    2        0          4 fd0
    1        0      65536 ram0
@@ -87,36 +87,36 @@ sysfs          sysfs               0       0         0    - /sys
 proc           proc                0       0         0    - /proc
 udev           devtmpfs      1469672       0   1469672   0% /dev
 devpts         devpts              0       0         0    - /dev/pts
-tmpfs          tmpfs          400468    1044    399424   1% /run
-/dev/vda3      nilfs2       13623292 9330684   3604480  73% /
+tmpfs          tmpfs          400468    1060    399408   1% /run
+/dev/vda3      nilfs2       13623292 9773052   3162112  76% /
 securityfs     securityfs          0       0         0    - /sys/kernel/security
-tmpfs          tmpfs         2002336       4   2002332   1% /dev/shm
+tmpfs          tmpfs         2002332       4   2002328   1% /dev/shm
 tmpfs          tmpfs            5120       0      5120   0% /run/lock
 cgroup2        cgroup2             0       0         0    - /sys/fs/cgroup
 none           pstore              0       0         0    - /sys/fs/pstore
 bpf            bpf                 0       0         0    - /sys/fs/bpf
 systemd-1      -                   -       -         -    - /proc/sys/fs/binfmt_misc
 hugetlbfs      hugetlbfs           0       0         0    - /dev/hugepages
-debugfs        debugfs             0       0         0    - /sys/kernel/debug
 mqueue         mqueue              0       0         0    - /dev/mqueue
+debugfs        debugfs             0       0         0    - /sys/kernel/debug
 tracefs        tracefs             0       0         0    - /sys/kernel/tracing
 fusectl        fusectl             0       0         0    - /sys/fs/fuse/connections
 configfs       configfs            0       0         0    - /sys/kernel/config
 /dev/vda1      ext4           996780  227632    700336  25% /boot
 binfmt_misc    binfmt_misc         0       0         0    - /proc/sys/fs/binfmt_misc
 tmpfs          tmpfs          400464      84    400380   1% /run/user/0
-/dev/vdb       ext4         23562640   36640  22303756   1% /mnt/work
+/dev/vdb       ext4         32716560   77220  32622956   1% /mnt/work
 -------------
 df -i result:
 ----------
 Filesystem       Inodes  IUsed    IFree IUse% Mounted on
-tmpfs            500584    730   499854    1% /run
-/dev/vda3      33554432 303777 33250655    1% /
-tmpfs            500584      2   500582    1% /dev/shm
-tmpfs            500584      2   500582    1% /run/lock
+tmpfs            500583    745   499838    1% /run
+/dev/vda3      33554432 303837 33250595    1% /
+tmpfs            500583      2   500581    1% /dev/shm
+tmpfs            500583      2   500581    1% /run/lock
 /dev/vda1         65536    369    65167    1% /boot
 tmpfs            100116     75   100041    1% /run/user/0
-/dev/vdb        1507328    585  1506743    1% /mnt/work
+/dev/vdb        2097152    952  2096200    1% /mnt/work
 -------------
 -------------
 INFO: /boot/grub/grub.cfg content
@@ -138,7 +138,7 @@ Device     Boot   Start      End  Sectors Size Id Type
 /dev/vda3       6293504 33554431 27260928  13G 83 Linux
 
 
-Disk /dev/vdb: 23 GiB, 24696061952 bytes, 48234496 sectors
+Disk /dev/vdb: 32 GiB, 34359738368 bytes, 67108864 sectors
 Units: sectors of 1 * 512 = 512 bytes
 Sector size (logical/physical): 512 bytes / 512 bytes
 I/O size (minimum/optimal): 512 bytes / 512 bytes
@@ -239,5 +239,5 @@ Units: sectors of 1 * 512 = 512 bytes
 Sector size (logical/physical): 512 bytes / 4096 bytes
 I/O size (minimum/optimal): 4096 bytes / 4096 bytes
 ----------------
-mv: cannot stat '/tmp/mindi.D6QjSLALoQ/*': No such file or directory
-mv: cannot stat '/tmp/mindi.D6QjSLALoQ/.??*': No such file or directory
+mv: cannot stat '/tmp/mindi.ntRf85MvlM/*': No such file or directory
+mv: cannot stat '/tmp/mindi.ntRf85MvlM/.??*': No such file or directory

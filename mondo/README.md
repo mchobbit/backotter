@@ -89,15 +89,17 @@ system had.  An unattended restore goes on only after `--check` ended with 0.
   well that is tested; for most rows no backup was ever restored.  A backup that is refused,
   or one of some directories alone, has no layout; `unpack --target DIR` can still restore
   its files, with an empty file system mounted at DIR.
-- btrfs, F2FS and NILFS2 are new here: six such systems were restored in virtual machines and
-  started, and what was written isn't approved yet.  Mondo doesn't record btrfs
+- btrfs, F2FS and NILFS2 were restored only with `/` on them and `/boot` on ext4 or XFS; for
+  any other place `layout` says that it wasn't tested.  Mondo doesn't record btrfs
   subvolumes: `layout` makes those that fstab, the log or the loader name, and says
   which.  Any other one and a snapshot come back as directories, or not at all, and what lay
   beside the subvolumes in a top level that nothing mounted is gone.
-- Real backups of 12 systems have made the disks again, in virtual machines,
-  and the systems started: Debian 12 and 13, Ubuntu 24.04 (with Secure Boot)
-  and 26.04, Linux Mint 22, Zorin OS 18, KDE neon 24, elementary OS 8, Devuan
-  6, Kali, Rocky Linux 10 (on LVM and without, with SELinux) and MX Linux 25.
+- Real backups of 13 systems have made the disks again, in virtual machines,
+  and the systems started: Debian 12 and 13 (13 also on btrfs), Ubuntu 24.04
+  (with Secure Boot) and 26.04, Linux Mint 22 (also on F2FS), Zorin OS 18 (also
+  on NILFS2), KDE neon 24, elementary OS 8, Devuan 6, Kali, Rocky Linux 10 (on
+  LVM and without, with SELinux), Fedora 44 (on btrfs, with SELinux) and MX
+  Linux 25.
   Each had the kinds of disks that `tests/matrix.tsv` names, and `layout` says
   so where a machine has others.  elementary OS needed a larger disk than it
   had.  No real hardware has been tried.
@@ -116,7 +118,7 @@ system had.  An unattended restore goes on only after `--check` ended with 0.
 - All the real backups that it has restored so far were made by Mondo 3.2.2:
   four of one Debian 12 system (afio with gzip, bzip2 and lzop, and star), one
   each of Ubuntu 24.04 (afio) and Rocky Linux 10 (star), and the eleven of
-  stage 2 in `docs/design/mondo-testing.md`.
+  stage 2 and six of stage 3 in `docs/design/mondo-testing.md`.
 
 ## Building and testing
 

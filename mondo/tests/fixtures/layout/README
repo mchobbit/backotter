@@ -14,20 +14,12 @@ Each was made by
 with bsdtar 3.7.4.  Never change what is in them by hand: the tests do that to
 a copy in memory.
 
-Fourteen more are named as the test guests they are of.  They came with a dump of
-the same boot, and `layout` takes only the first nine:
+Eight more are named as the test guests they are of.  They came with a dump of
+the same boot, and `layout` takes only the first three:
 
   debian12          as deb, without mdadm and lvm2
   rocky10-lvm       as rlvm, after an update
   ubuntu24-uefi     as ubuefi
-  debian13          btrfs, one subvolume
-  debian13-sv       the same system on a btrfs with seven: @rootfs and @home in fstab,
-                    @byhand mounted by hand, @old seen nowhere, one nested, .snapshots
-                    and a snapshot in it.  The default one is @rootfs
-  fedora44          btrfs, three subvolumes, two of them in fstab
-  fedora44-uefi     btrfs, one of two subvolumes in fstab; /boot on XFS
-  mint22            F2FS
-  zorin18           NILFS2
   ubuntu24-luks     LVM on LUKS
   debian13-hostile  LUKS opened by a key file; more file systems.  Its fstab had
                     PARTLABEL="...", at which Mindi stops, so that line was changed
@@ -45,10 +37,11 @@ which facts.sh doesn't look at.  Each was made by
 
   python3 -I ../../model/calibrate.py --keep DIR RECORDS-OF-THE-GUEST
 
-And twelve of the whole system (docs/design/mondo-testing.md, "Stage 2").  `layout` takes
-them all.  All but kali-old-kernel are the backups that were restored in the end, whose
-output the user approved on 2026-12-24.  Each of these is what a `proven` row of
-../../matrix.tsv goes by, as deb, ubuefi and rlvm are:
+And eighteen of the whole system (docs/design/mondo-testing.md, "Stage 2" and "Stage 3").
+`layout` takes them all.  All but kali-old-kernel are the backups that were restored in the
+end, whose output the user approved, on 2026-12-24 that of stage 2 and on 2026-12-25 that of
+stage 3.  Each of these is what a `proven` row of ../../matrix.tsv goes by, as deb, ubuefi
+and rlvm are.  Of stage 2:
 
   debian13-4kn      Debian 13, UEFI, a disk with sectors of 4096 bytes
   debian13-old      Debian 13 on a disk that an older system had made: /boot with blocks
@@ -69,14 +62,25 @@ output the user approved on 2026-12-24.  Each of these is what a `proven` row of
   ubuntu26-uefi     Ubuntu 26.04, UEFI, three snaps mounted
   zorin18-ext4      Zorin OS 18 copied onto ext4, BIOS; afio, gzip
 
+Of stage 3, each with /boot on ext4 but for fedora44-uefi:
+
+  debian13          Debian 13, BIOS, / on btrfs, one subvolume; afio, lzma
+  debian13-sv       the same system on a btrfs with seven: @rootfs and @home in fstab,
+                    @byhand mounted by hand, @old seen nowhere, one nested, .snapshots
+                    and a snapshot in it.  The default one is @rootfs; star, bzip2
+  fedora44          Fedora 44, BIOS, btrfs, three subvolumes, two of them in fstab; afio,
+                    bzip2
+  fedora44-uefi     Fedora 44, UEFI, btrfs, one of two subvolumes in fstab; /boot on XFS;
+                    afio, nothing packed
+  mint22            Linux Mint 22.3, BIOS, / on F2FS; afio, gzip
+  zorin18           Zorin OS 18, BIOS, / on NILFS2; afio, lzop
+
 They were cut from the medium's records, lists and slices 0 by the same calibrate.py.
 kali-old-kernel's medium is gone: the names of the directories at the top, which the
 filter didn't take then, have the sets of the same guest's other backup, in which all
 386 names that both have are in the same set.  It has none of the files that say which
 release a system is but os-release (`etc/debian_version`, `etc/lsb-release` and the like):
-the filter takes them only since then.  All others have those their system has, but for
-fedora44's `usr/lib/fedora-release`, to which `etc/redhat-release` is a link: the guest's
-record doesn't have what is in it, so it isn't in `names` either.
+the filter takes them only since then.  All others have those their system has.
 
   serial    archives/SERIAL-STRING
   records/  members of images/all.tar.gz

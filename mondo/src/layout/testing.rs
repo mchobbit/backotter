@@ -678,7 +678,7 @@ pub(crate) fn no_log(mut f: Facts) -> Facts {
     f
 }
 
-/// F as a system of Red Hat's family that nobody restored in a test.
+/// F, a `deb`, as a system of Red Hat's family that was never restored with `/` on ext4.
 pub(crate) fn red_hat(f: &mut Facts) {
     f.os_release = shell(&[
         ("ID", "fedora"),

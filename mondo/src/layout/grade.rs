@@ -3,7 +3,7 @@
 
 use super::make::{Words, Work};
 use super::names::MX;
-use super::{OpenKind, Whence};
+use super::{OpenKind, Whence, btrfs};
 use crate::entry::show;
 use crate::json::{Obj, Value};
 use std::collections::BTreeSet;
@@ -50,7 +50,7 @@ pub(super) fn matrix() -> impl Iterator<Item = Row> {
 }
 
 /// What disks can be like, and the word for each on the page.
-const WORDS: [(&str, &str); 23] = [
+const WORDS: [(&str, &str); 30] = [
     ("bios", "BIOS"),
     ("uefi", "UEFI"),
     ("mbr", "an MBR"),
@@ -65,8 +65,15 @@ const WORDS: [(&str, &str); 23] = [
     ("vfat", "FAT"),
     ("swap", "a swap partition"),
     ("btrfs", "btrfs"),
+    ("btrfs_top", "/ in the top level of a btrfs"),
+    ("btrfs_boot", "/boot on btrfs"),
+    ("btrfs_else", "btrfs elsewhere than at /"),
     ("f2fs", "F2FS"),
+    ("f2fs_boot", "/boot on F2FS"),
+    ("f2fs_else", "F2FS elsewhere than at /"),
     ("nilfs2", "NILFS2"),
+    ("nilfs2_boot", "/boot on NILFS2"),
+    ("nilfs2_else", "NILFS2 elsewhere than at /"),
     ("jfs", "JFS"),
     ("zfs", "ZFS"),
     ("lvm", "LVM"),
@@ -76,12 +83,28 @@ const WORDS: [(&str, &str); 23] = [
     ("md", "RAID"),
 ];
 
+/// The file systems that were restored with `/` on them and with `/boot` on another,
+/// and in no other way.  Their own word says that `/` is on one; the others are for
+/// where GRUB reads the kernel from it, and for one that isn't `/`'s.  A row of the
+/// matrix that isn't proven has the first for any place.
+const ROOTS: [(&str, &str, &str); 3] = [
+    ("btrfs", "btrfs_boot", "btrfs_else"),
+    ("f2fs", "f2fs_boot", "f2fs_else"),
+    ("nilfs2", "nilfs2_boot", "nilfs2_else"),
+];
+
 /// A proven restore says something about a machine only if that has nothing on
 /// its disks that the proven one hadn't.  With less it is as good: each of its
 /// file systems was made, filled and read.  But a system that was on LVM and
 /// now isn't, or the other way round, starts in another way, so these must be
-/// on both or on neither.
-const SAME: [&str; 1] = ["lvm"];
+/// on both or on neither.  So must a `/` on one of `ROOTS`: what else the proven
+/// machine had was never what it started from.  The word for one that isn't:
+const SAME: [(&str, &str); 4] = [
+    ("lvm", "no LVM"),
+    ("btrfs", "/ not on btrfs"),
+    ("f2fs", "/ not on F2FS"),
+    ("nilfs2", "/ not on NILFS2"),
+];
 
 /// How the disks of the layout in WORK are, by `WORDS`.  A file system that has
 /// no word there is one that no restore was ever proven with.
@@ -105,9 +128,26 @@ fn disks<'a>(work: &'a Work<'_>) -> BTreeSet<&'a str> {
     if work.volumes.groups.iter().any(striped) {
         all.insert("stripes");
     }
-    let kinds = work.contents.values().map(|c| c.kind.as_str());
-    // Its group was looked at.
-    all.extend(kinds.filter(|k| *k != "LVM2_member"));
+    let boot = work.boot_device();
+    for (name, c) in &work.contents {
+        let kind = c.kind.as_str();
+        match ROOTS.iter().find(|r| r.0 == kind) {
+            Some((_, on_it, other)) => {
+                all.insert(if c.is_at("/") { kind } else { *other });
+                all.extend((boot == Some(name.as_str())).then_some(*on_it));
+            }
+            // Its group was looked at.
+            None if kind == "LVM2_member" => {}
+            None => {
+                all.insert(kind);
+            }
+        }
+    }
+    let at_top = |t: &btrfs::Tree| {
+        let path = t.listed.get("/").or_else(|| t.shown.get("/"));
+        path.is_some_and(String::is_empty)
+    };
+    all.extend(work.trees.iter().any(at_top).then_some("btrfs_top"));
     all
 }
 
@@ -121,13 +161,13 @@ fn striped(group: &Value) -> bool {
 /// of `WORDS`.
 fn untested(have: &BTreeSet<&str>, proven: &BTreeSet<&str>) -> Vec<String> {
     let new = |w: &str| have.contains(w) && !proven.contains(w);
-    let gone = |w: &str| SAME.contains(&w) && proven.contains(w) && !have.contains(w);
+    let gone = |w: &str| proven.contains(w) && !have.contains(w);
     let known = WORDS.iter().filter(|(w, _)| new(w));
     let known = known.map(|(_, name)| (*name).to_string());
     let odd = have.iter().filter(|h| WORDS.iter().all(|(w, _)| w != *h));
     let odd = odd.map(|h| show(h.as_bytes()));
-    let less = WORDS.iter().filter(|(w, _)| gone(w));
-    let less = less.map(|(_, name)| format!("no {name}"));
+    let less = SAME.iter().filter(|(w, _)| gone(w));
+    let less = less.map(|(_, name)| (*name).to_string());
     known.chain(odd).chain(less).collect()
 }
 
@@ -298,6 +338,7 @@ pub(super) fn plan(work: &mut Work<'_>) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use super::super::btrfs::tests::ROOTFS;
     use super::super::fdisk::{Disk, TableKind};
     use super::super::gather::fixture;
     use super::super::mountlist::RowSize;
@@ -473,6 +514,7 @@ mod tests {
             "Debian 12",
             "Debian 13",
             "Devuan 6",
+            "Fedora 44",
             "KDE neon",
             "Kali Linux",
             "Linux Mint 22",
@@ -528,9 +570,11 @@ mod tests {
             let f = facts::read(&fixture::load(name));
             let os = f.os_release.here().unwrap();
             let (id, version) = (&os["ID"][..], &os["VERSION_ID"][..]);
+            // Rocky has no line for it, and Fedora an empty one.
             let own = os.get("VERSION_CODENAME").map(String::as_str);
+            let own = own.filter(|c| !c.is_empty());
             assert_eq!(codename_of(id, version), own, "{name}");
-            assert!(own.is_some() || id == "rocky", "{name}");
+            assert!(own.is_some() || ["rocky", "fedora"].contains(&id), "{name}");
             used.extend(own.map(|c| (id.to_string(), c.to_string())));
         }
         let all = CODENAMES.map(|c| (c.0.to_string(), c.2.to_string()));
@@ -706,6 +750,110 @@ mod tests {
             json::parse(two).unwrap(),
         );
         but(&f, "striped volumes");
+    }
+
+    /// btrfs, F2FS and NILFS2 were each restored on some systems, with `/` on them and
+    /// `/boot` on ext4 or XFS.  That says nothing of another system with such disks, nor of
+    /// the same one with other disks, nor of `/boot` or a data disk on one.
+    #[test]
+    fn a_file_system_of_stage_3_is_proven_where_it_was_restored_and_nowhere_else() {
+        let on = |id: &str, version: &str, kind: &str| {
+            let mut f = match kind {
+                "btrfs" => on_btrfs(&[ROOTFS]),
+                _ => deb(),
+            };
+            if ["f2fs", "nilfs2"].contains(&kind) {
+                root_is(&mut f, kind, "rw,relatime");
+            }
+            match id {
+                "fedora" => red_hat(&mut f),
+                _ => named(&mut f, id, version),
+            }
+            f
+        };
+        let but = |f: &Facts, what: &str| {
+            let v = made(f, &[]);
+            if what.is_empty() {
+                assert_eq!(of(f).0, "proven");
+                assert!(!all_open(&v).contains(&"system_unproven"));
+                return;
+            }
+            let text = format!(
+                "Restores of this system have been tested, but not with disks like these ({what})."
+            );
+            assert_eq!(of(f), ("proven_other_disks".into(), text.clone()));
+            assert_eq!(told(&v, "system_unproven", "what"), text);
+        };
+        for (id, version, kind, what) in [
+            ("debian", "13", "btrfs", ""),
+            ("debian", "13", "f2fs", "F2FS"),
+            ("debian", "13", "nilfs2", "NILFS2"),
+            // By debian13-old, not by debian13.
+            ("debian", "13", "ext4", ""),
+            ("debian", "12", "btrfs", "btrfs"),
+            ("linuxmint", "22.3", "f2fs", ""),
+            ("linuxmint", "22.3", "btrfs", "btrfs"),
+            ("linuxmint", "22.3", "nilfs2", "NILFS2"),
+            ("linuxmint", "22.3", "ext4", ""),
+            ("zorin", "18", "nilfs2", ""),
+            ("zorin", "18", "btrfs", "btrfs"),
+            ("zorin", "18", "f2fs", "F2FS"),
+            ("zorin", "18", "ext4", ""),
+            ("fedora", "44", "btrfs", ""),
+            ("fedora", "44", "f2fs", "F2FS, / not on btrfs"),
+            // Both of Fedora's have an ext4 or an XFS, for `/boot`.
+            ("fedora", "44", "ext4", "/ not on btrfs"),
+            ("devuan", "6", "btrfs", "btrfs"),
+        ] {
+            but(&on(id, version, kind), what);
+        }
+        assert_eq!(of(&on("debian", "14", "btrfs")).0, "modelled");
+
+        // `/` in the top level, as Debian's installer had it before it made @rootfs.
+        let mut f = on_btrfs(&[("/", "defaults", "subvolid=5,subvol=/")]);
+        named(&mut f, "debian", "13");
+        but(&f, "/ in the top level of a btrfs");
+        // `/boot` in `/`, for GRUB to read.
+        for (id, version, kind, name) in [
+            ("debian", "13", "btrfs", "btrfs"),
+            ("linuxmint", "22.3", "f2fs", "F2FS"),
+            ("zorin", "18", "nilfs2", "NILFS2"),
+        ] {
+            let mut f = on(id, version, kind);
+            here(&mut f.mountlist).retain(|r| r.mount != "/boot");
+            here(&mut f.fstab).retain(|l| l.file != "/boot");
+            here(&mut f.mounts).retain(|m| m.target != "/boot");
+            here(&mut f.df).retain(|r| r.target != "/boot");
+            here(&mut f.df_inodes).retain(|r| r.device != "/dev/vda1");
+            vda(&mut f).parts.remove(0);
+            f.partitions = Found::Absent;
+            for g in f.grub_cfg.values_mut() {
+                here(g).fs_uuids = [ROOT.to_string()].into();
+            }
+            but(&f, &format!("/boot on {name}"));
+        }
+        // `/` on ext4 and data on a btrfs: Debian 13 was restored with either, but not so.
+        let mut f = on("debian", "13", "ext4");
+        let id = "11111111-2222-3333-4444-555555555555";
+        row(&mut f, &format!("/dev/vda4 /srv btrfs 1048576 {id}"));
+        line(&mut f, &format!("UUID={id} /srv btrfs defaults"));
+        mount(
+            &mut f,
+            "/dev/vda4 /srv btrfs rw,relatime,space_cache=v2,subvolid=5,subvol=/",
+        );
+        below(&mut f, "srv", 5);
+        let parts = [
+            "*1 2048 1998848 83",
+            "2 2000896 3999744 82",
+            "3 6000640 20000000 83",
+            "4 26001408 2097152 83",
+        ];
+        vda(&mut f).parts = disk("/dev/vda", 0, TableKind::Dos, "", &parts).parts;
+        here(&mut f.mountlist)[0].size = RowSize::Kib(10_000_000);
+        f.partitions = Found::Absent;
+        f.df = Found::Absent;
+        f.df_inodes = Found::Absent;
+        but(&f, "btrfs elsewhere than at /");
     }
 
     /// The backups that were restored had Mondo's log, whole.

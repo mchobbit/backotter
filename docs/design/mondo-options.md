@@ -364,7 +364,7 @@ apply:
   at all (real, `debian13-sv`).  The setting for compression does come back, with the mount
   options, and with the property `btrfs.compression`, which is an attribute (real).  Which
   files are packed doesn't: the kernel that writes them decides that for each file anew
-  (mondo-testing.md, "Stage 3: what is built").
+  (mondo-testing.md, "Stage 3: what came out").
 - The UUID that a btrfs's device has of its own: it is new.  The file system's UUID, which
   fstab and GRUB go by, is the old one.
 - NILFS2's checkpoints and snapshots.  It has no attributes and no ACLs, so there are none to
@@ -431,16 +431,17 @@ Workarounds the trial needed, none of which changes the format:
   ISO's own boot wasn't tried.
 
 Not covered by this trial: UEFI, GPT, LVM, star, bzip2, lzop, several media,
-SELinux and other distributions, which have been tried since (mondo-unpack.md,
-"Results"); md, lzma and older versions of Mondo, which haven't; and btrfs, of which only the
-records have been read (mondo-testing.md, "Stage 3").
+SELinux, lzma, btrfs and other distributions, which have been tried since (mondo-unpack.md,
+"Results"; mondo-testing.md, "Stage 2" and "Stage 3"); md and older versions of Mondo, which
+haven't.
 
 ### First version
 
 Linux, BIOS and UEFI; ext2/3/4, XFS, FAT and swap, on plain partitions or
 LVM; full backups on ISO files, a network share or a Mondo USB stick; afio
 and star; every compressor Mondo offers.  Since 2026-12-24 `layout` also takes btrfs on one
-device, F2FS and NILFS2 (restored in VMs, the output not approved yet).  md RAID comes next.
+device, F2FS and NILFS2 (restored in VMs, the output approved by the user on 2026-12-25).
+md RAID comes next.
 
 Refused with a message: tape, differential backups (they need the full one
 first), LUKS, ZFS and other operating systems.  A CD or DVD set can be read

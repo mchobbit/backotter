@@ -5,7 +5,7 @@
     "name": "bko-holt",
     "version": "0.2.6"
   },
-  "generated": "2026-12-23T16:57:20Z",
+  "generated": "2026-12-24T19:21:03Z",
   "privileged": true,
   "host": {
     "hostname": "fedora44",
@@ -45,7 +45,7 @@
         "vda2 (partition, 2 GiB) swap": {},
         "vda3 (partition, 13 GiB) btrfs \"fedora\" on /, /home": {}
       },
-      "vdb (disk, 23 GiB) ext4 on /mnt/work": {}
+      "vdb (disk, 32 GiB) ext4 \"mondo-work\" on /mnt/work": {}
     },
     "disks": [
       {
@@ -239,13 +239,13 @@
               "label": "fedora",
               "version": null,
               "total_bytes": 13957595136,
-              "bytes_used": 2286125056,
+              "bytes_used": 2354053120,
               "num_devices": 1,
               "sector_size": 4096,
               "node_size": 16384,
               "stripe_size": 4096,
               "checksum": "crc32c",
-              "generation": 161,
+              "generation": 165,
               "features": [
                 "mixed_backref",
                 "compress_zstd",
@@ -259,7 +259,7 @@
                 "devid": 1,
                 "uuid": "8ad49380-e7e6-47b4-b0d9-a7e0940e07b4",
                 "total_bytes": 13957595136,
-                "bytes_used": 4848615424
+                "bytes_used": 5922357248
               }
             },
             "mounted_at": ["/", "/home"]
@@ -285,8 +285,8 @@
         "path": "/dev/vdb",
         "kind": "disk",
         "devno": "253:16",
-        "size_bytes": 24696061952,
-        "size": "23 GiB",
+        "size_bytes": 34359738368,
+        "size": "32 GiB",
         "logical_sector_size": 512,
         "physical_sector_size": 512,
         "model": null,
@@ -301,9 +301,10 @@
         "discard": true,
         "links": [
           "/dev/disk/by-diskseq/2",
+          "/dev/disk/by-label/mondo-work",
           "/dev/disk/by-path/pci-0000:00:05.0",
           "/dev/disk/by-path/virtio-pci-0000:00:05.0",
-          "/dev/disk/by-uuid/ac3afab0-ca69-4ee6-b0a1-e6a527a90870"
+          "/dev/disk/by-uuid/c4598218-5b77-4b22-a23a-71cb69825599"
         ],
         "holders": [],
         "slaves": [],
@@ -316,16 +317,16 @@
         "content": {
           "type": "ext4",
           "usage": "filesystem",
-          "uuid": "ac3afab0-ca69-4ee6-b0a1-e6a527a90870",
-          "label": null,
+          "uuid": "c4598218-5b77-4b22-a23a-71cb69825599",
+          "label": "mondo-work",
           "version": "1.0",
           "block_size": 4096,
-          "blocks": 6029312,
-          "size_bytes": 24696061952,
-          "free_blocks": 5890142,
-          "reserved_blocks": 301465,
-          "inodes": 1507328,
-          "free_inodes": 1507316,
+          "blocks": 8388608,
+          "size_bytes": 34359738368,
+          "free_blocks": 8170702,
+          "reserved_blocks": 0,
+          "inodes": 2097152,
+          "free_inodes": 2096653,
           "inode_size": 256,
           "inodes_per_group": 8192,
           "blocks_per_group": 32768,
@@ -357,8 +358,8 @@
           "creator_os": "Linux",
           "reserved_gdt_blocks": 1024,
           "default_hash": "half_md4",
-          "hash_seed": "be4937c0-4627-4d5d-a570-5e9ee224c41a",
-          "mkfs_time": 1798044980,
+          "hash_seed": "78ea194f-c91c-4c2b-8e4f-6398b83fc075",
+          "mkfs_time": 1798139973,
           "last_mounted_on": "/mnt/work",
           "flex_bg_size": 16,
           "descriptor_size": 64,
@@ -412,7 +413,7 @@
         "links": [
           "/dev/disk/by-diskseq/5",
           "/dev/disk/by-label/zram0",
-          "/dev/disk/by-uuid/cb8ad1bb-37e5-48e6-8552-498b808b0925"
+          "/dev/disk/by-uuid/df9c8601-7177-42d3-aaf9-88e5bc68e266"
         ],
         "holders": [],
         "slaves": [],
@@ -421,7 +422,7 @@
         "content": {
           "type": "swap",
           "usage": "other",
-          "uuid": "cb8ad1bb-37e5-48e6-8552-498b808b0925",
+          "uuid": "df9c8601-7177-42d3-aaf9-88e5bc68e266",
           "label": "zram0",
           "version": "1",
           "page_size": 4096,
@@ -485,7 +486,7 @@
           },
           {
             "id": 257,
-            "gen": 161,
+            "gen": 165,
             "parent": 5,
             "top_level": 5,
             "parent_uuid": null,
@@ -530,8 +531,8 @@
         "options": "rw,relatime",
         "super_options": "rw,seclabel,compress=zstd:1,discard=async,space_cache=v2,subvolid=257,subvol=/root",
         "size_bytes": 13957595136,
-        "used_bytes": 2125733888,
-        "available_bytes": 11455897600
+        "used_bytes": 2448310272,
+        "available_bytes": 11134992384
       },
       {
         "target": "/home",
@@ -543,8 +544,8 @@
         "options": "rw,relatime",
         "super_options": "rw,seclabel,compress=zstd:1,discard=async,space_cache=v2,subvolid=256,subvol=/home",
         "size_bytes": 13957595136,
-        "used_bytes": 2125733888,
-        "available_bytes": 11455897600
+        "used_bytes": 2448310272,
+        "available_bytes": 11134992384
       },
       {
         "target": "/boot",
@@ -567,10 +568,10 @@
         "device": "vdb",
         "root": "/",
         "options": "rw,relatime",
-        "super_options": "rw,seclabel",
-        "size_bytes": 24128143360,
-        "used_bytes": 34553856,
-        "available_bytes": 22842011648
+        "super_options": "rw,seclabel,discard",
+        "size_bytes": 33501757440,
+        "used_bytes": 34562048,
+        "available_bytes": 33450418176
       }
     ],
     "physical_root": "/",
@@ -891,7 +892,7 @@
     "posix_rule": "UTC0",
     "utc_offset_seconds": 0,
     "abbreviation": "UTC",
-    "measured_at": "2026-12-23T16:57:20Z",
+    "measured_at": "2026-12-24T19:21:03Z",
     "rtc": "utc",
     "rtc_from": "/etc/adjtime"
   },

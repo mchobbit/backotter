@@ -12,7 +12,9 @@ its restore output on 2026-12-22, first as it was at commit 8b85a1bb, then with
 the three changes made after it ("Changed since the first approval").  On
 2026-12-24 eleven more backups were restored in VMs, and all eleven systems booted
 (mondo-testing.md, "Stage 2: what came out").  The user approved that output the
-same day, with the two changes made before it ("Changed on 2026-12-24").
+same day, with the two changes made before it ("Changed on 2026-12-24").  Six more, on
+btrfs, F2FS and NILFS2, were restored in VMs that day and started ("btrfs, F2FS and
+NILFS2").  The user approved that output on 2026-12-25.
 
 How sure each format fact is:
 
@@ -1364,8 +1366,8 @@ Kinds of test:
   with `fsmeta.py`'s record of the source: "Results".
 
 The farm's cells are in mondo-options.md, "Testing".  The first restores judged
-on the farm, those of stage 2, were approved by the user on 2026-12-24.  Any new
-restore output needs approval again.
+on the farm, those of stage 2, were approved by the user on 2026-12-24, those of stage 3
+on 2026-12-25.  Any new restore output needs approval again.
 
 ## Results
 
@@ -1494,8 +1496,9 @@ record was made.
 
 Stage 3 of mondo-testing.md.  Its six cells restored such systems, and each started: systemd
 `running`, both Fedoras with SELinux enforcing (seen).  Five pass; `zorin18` differs by one
-journal (mondo-testing.md, "Stage 3: what is built").  That was the program from before the
-review of 2026-12-24.  The user hasn't approved the output yet.
+journal, where the source's own disk is behind (mondo-testing.md, "Stage 3: what came out").
+That was the program from before the review of 2026-12-24, which changed nothing that `unpack`
+writes.  **The user approved the output on 2026-12-25.**
 
 - `unpack` writes to them as to any other file system; the subvolumes are made and mounted
   by `load`.  Only the refusal of a wrong subvolume and the numbers of "Room" are new.
@@ -1515,7 +1518,7 @@ review of 2026-12-24.  The user hasn't approved the output yet.
   say, and the property holds for what is written later.  star's own come earlier: below.
 - Which files btrfs packs isn't as on the source, though the mount options are: that goes by
   the kernel that writes.  The contents are the same (seen; the numbers are in
-  mondo-testing.md, "Stage 3: what is built").
+  mondo-testing.md, "Stage 3: what came out").
 - NILFS2 has no attributes and no ACLs.  Its lists have none, and that is no loss.
 - `chattr +C` is an inode flag, which no archive has: lost, as all of them.
 
@@ -1563,10 +1566,11 @@ ACL are empty.  Restored whole there, before and after, its 51,648 paths are the
 same in contents, owner, mode, times, blocks, links and every attribute, and the
 attributes, `security.*` and XFS's `trusted.*` too, are the source's.
 
-Not proven yet: other `trusted.*` attributes than XFS's; a btrfs, F2FS or NILFS2 target (on btrfs
-a directory's `btrfs.compression`, which star stores, is set before its files
-are made, and they may take it over: from knowledge of btrfs, not run); lzma and
-xz sets made by Mondo; star 1.5's own sets; other distributions and Mondo
+Not proven yet: other `trusted.*` attributes than XFS's; a star set with a file that had no
+`btrfs.compression` in a directory that has it (star stores that of the directory, it is set
+before the files are made, and they may take it over: from knowledge of btrfs, not run.  On
+`debian13-sv` a directory and its file both had it, and have it again: seen); xz sets
+made by Mondo (its lzma ones were on `debian13`); star 1.5's own sets; other distributions and Mondo
 versions; i386's slice 0 from a real machine.
 
 ## Open points

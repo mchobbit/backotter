@@ -95,7 +95,7 @@ tier	guest	expect	result	right	wrong	gaps	uncalibrated
 2	debian13-4kn	made	made	3 (14)	1 (4)	209 (198)	-
 2	debian13-hostile	luks	luks	-	-	-	-
 2	debian13-old	made	made	5 (0)	3 (0)	234 (0)	-
-2	debian13-sv	-	made	8 (23)	2 (3)	204 (184)	-
+2	debian13-sv	made	made	8 (23)	2 (3)	204 (184)	-
 2	devuan6	made	made	5 (20)	1 (2)	177 (169)	-
 2	elementary8	made	made	3 (15)	1 (3)	576 (566)	-
 2	endeavouros-grub	os_unsupported	os_unsupported	-	-	-	-

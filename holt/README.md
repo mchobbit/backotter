@@ -451,20 +451,15 @@ hand, then `--only boot`.
   it.  Of an older dump, which has neither (before 2026-12-24),
   `load` takes the later one to have been on top, and says so ("as far as
   this older dump shows").  `mounted_over`, in `storage`, only there where it
-  has any (Linux, since 2026-12-24): the mounts of a memory filesystem or an
+  has any (Linux, since 2026-12-25): the mounts of a memory filesystem or an
   overlay, which `mounts` doesn't list, over a directory with files that
-  another mount shows, as a btrfs's top level does (`target`, `source`,
-  `fstype`, and `seen_at`, where a backup of all that is mounted has those
-  files).  `load` restores them from there into the directory, and leaves out
-  what the backup has at the place itself; its restore stage asks the backup
-  first, there and then at any other mount of that btrfs that shows them, and
-  where that has no files at any (these mounts were left out of
-  it), restores the place as the backup has it, and warns, unless the dump saw
-  only directories there (`only_directories`).  It also warns of what the backup
-  has at the place itself and not where the files come from, unless that was in a
-  tmpfs or ramfs alone.
-  Not those at /dev, /proc, /sys and /run,
-  nor an overlay with layers in that directory.  Where the backup is the system's own
+  another mount shows, as a btrfs's top level does (`target`, `fstype`, and
+  `seen_at`, the places where they are seen).  Both `dump` and `load` warn that
+  `load` doesn't put those files back at `target`: what it restores there is what
+  the backup has there, and the others are to be restored by hand from one of
+  `seen_at`, if the backup has that.  Not at /tmp, /var/tmp, /run, /dev, /proc or
+  /sys, nor where only directories are below, nor for an overlay with layers in
+  that directory.  Where the backup is the system's own
   partitions (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS,
   SteamOS), `dump` refuses (exit 3) when another disk is mounted over one of
   them: the backup would have that disk's files as the system's.  An fstab

@@ -1122,7 +1122,7 @@ fn clear_dead_dry_dests(run: &std::path::Path) {
 /// shared snapshot's script (its btrfs commands write) included.  The plan
 /// (its text, its document, `plan_sha256`) is unchanged.
 fn dry_archiver_cmd(c: &Cmd, archiver: &str, stage: &[Cmd], dest: &str) -> Option<Cmd> {
-    if !copies(c) || c.write.is_some() || c.check.is_some() {
+    if !c.archiver || asks_restore_help(c) || c.write.is_some() || c.check.is_some() {
         return None;
     }
     let argv: &[String] = match c.argv.as_slice() {
@@ -1361,32 +1361,6 @@ fn writes_efi_vars(c: &Cmd) -> bool {
     named(&["grub-install", "grub2-install"])
         && efi_target
         && !c.argv.iter().any(|a| a == "--no-nvram")
-}
-
-/// Whether step C copies something out of the backup: it runs the archiver, and
-/// not only to ask it something.
-fn copies(c: &Cmd) -> bool {
-    c.archiver && !c.asks && !asks_restore_help(c)
-}
-
-/// Whether step C only gets load's own files ready, or asks the backup something
-/// for them.
-fn only_readies(c: &Cmd) -> bool {
-    c.write.is_some() || c.asks || c.argv.first().is_some_and(|p| p == "mkdir")
-}
-
-/// Which of the archiver's steps among CMDS each is, as they come, and how many
-/// there are: not those that only ask the backup something (`Cmd::asks`).
-fn parts_of(cmds: &[Cmd]) -> impl FnMut(&Cmd) -> Option<(usize, usize)> + use<> {
-    let is_part = |c: &Cmd| c.archiver && !c.asks;
-    let parts = cmds.iter().filter(|c| is_part(c)).count();
-    let mut part = 0;
-    move |c| {
-        is_part(c).then(|| {
-            part += 1;
-            (part, parts)
-        })
-    }
 }
 
 /// Whether step C is the check of the archiver's restore options (its
@@ -1919,7 +1893,14 @@ fn run_core(
             h.n = None;
         });
         let stage_t0 = Instant::now();
-        let mut part_of = parts_of(cmds);
+        let parts = cmds.iter().filter(|c| c.archiver).count();
+        let mut part = 0;
+        let mut part_of = |c: &Cmd| {
+            c.archiver.then(|| {
+                part += 1;
+                (part, parts)
+            })
+        };
         if !opts.commit {
             match dry_stage(
                 s,
@@ -2314,8 +2295,10 @@ fn run_core(
         // doesn't know, a repository it can't open), what is there isn't of
         // the snapshot the marks name.
         let mut copied = s != Stage::Restore || there == snap;
-        // Whether anything ran before the Nth command, but what gets ready.
-        let any_before = |n: usize| cmds[..n].iter().any(|c| !c.is_note() && !only_readies(c));
+        // Whether anything ran before the Nth command, but what gets load's
+        // own files ready.
+        let ready = |c: &Cmd| c.write.is_some() || c.argv.first().is_some_and(|p| p == "mkdir");
+        let any_before = |n: usize| cmds[..n].iter().any(|c| !c.is_note() && !ready(c));
         for (i, c) in cmds.iter().enumerate() {
             // A stop is taken between commands.
             if ev.stop_asked() {
@@ -2351,7 +2334,7 @@ fn run_core(
             ));
             hook::note(|h| h.n = Some(at.n));
             let tree = sys.p(&opts.target);
-            let copy = !copied && copies(c);
+            let copy = !copied && c.archiver && !asks_restore_help(c);
             let held = if copy { treestate::of(&tree) } else { None };
             let cmd_t0 = Instant::now();
             // The wipe after boot's key steps is bko-holt's own (no `rm`
@@ -2947,7 +2930,7 @@ fn dry_stage(
         let mut v = jsonout::cmd_event(s.name(), i + 1, cmds.len(), c, true, part);
         if runs.is_some() {
             v.put("runs_dry", true);
-        } else if dry_restore && copies(c) {
+        } else if dry_restore && c.archiver && !asks_restore_help(c) {
             dry.not_run += 1;
         }
         ev.emit(v);
@@ -8790,66 +8773,6 @@ mod tests {
         assert!(of_kind(&evs, "stage_done").is_empty());
         assert!(!t.p(&dry_dest()).exists());
         assert!(err.contains("restore: "), "{err}");
-    }
-
-    /// The question whether the backup has the files under a memory filesystem is
-    /// no copy: neither one of the archiver's parts, nor one that the dry run
-    /// says it didn't run.
-    #[test]
-    fn a_question_is_no_copy() {
-        use super::super::secondview;
-        let t0 = Tree::new("load-exec-dry-asks");
-        let archiver = fake_dry_archiver(&t0, 0);
-        let t = Tree::new("load-exec-asks");
-        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
-        let over = secondview::Over {
-            place: secondview::tests::place("/opt", "tmpfs"),
-            at: "/opt".into(),
-            views: vec!["/top/opt".into()],
-            globs: vec!["!/opt".into(), "!/opt/**".into()],
-            below: vec![],
-        };
-        let prefix = [archiver.clone(), "--repository".into(), "/srv/r".into()];
-        let restore = |of: &str| {
-            let argv = [&archiver[..], "--repository", "/srv/r", "restore", of, "/mnt/bko-target"];
-            Cmd::new(&argv).archiver()
-        };
-        let cmds = [
-            secondview::ask(&over, &prefix, &archiver, "latest"),
-            restore("latest"),
-            // (Another copy: the dry run runs the first alone.)
-            Cmd::script("exec \"$@\"", &["x"]).archiver(),
-        ];
-        // Nor does it begin the copy: one that fails after it wrote nothing.
-        assert!(!copies(&cmds[0]) && only_readies(&cmds[0]));
-        assert!(copies(&cmds[1]) && !only_readies(&cmds[1]));
-        let mut parts = parts_of(&cmds);
-        let parts: Vec<_> = cmds.iter().map(&mut parts).collect();
-        assert_eq!(parts, [None, Some((1, 2)), Some((2, 2))]);
-        let opts = opts_of(&["--repo", "/srv/r", "--password-file", "/k/pw", "--archiver", &archiver]);
-        let lines = RefCell::new(Vec::new());
-        let never = || false;
-        let end = {
-            let mut sink = |l: &str| lines.borrow_mut().push(crate::json::parse(l).unwrap());
-            dry_stage(
-                Stage::Restore,
-                &cmds,
-                &opts,
-                &s,
-                &mut Events::to(&mut sink, &never).dry_archiver(true),
-                &mut None,
-                &mut String::new(),
-                &mut parts_of(&cmds),
-                Instant::now(),
-                None,
-            )
-        };
-        assert!(matches!(end, DryEnd::Done));
-        let evs = lines.into_inner();
-        let asked = &of_kind(&evs, "cmd")[0];
-        assert!(asked.get("archiver").is_none_or(Value::is_null), "{asked:?}");
-        let w = of_kind(&evs, "stage_done")[0].get("would_restore").unwrap();
-        assert_eq!((w.get_u64("ran"), w.get_u64("not_run")), (Some(1), Some(1)));
     }
 
     /// A --commit run is unchanged by the dry run's flag: the archiver's

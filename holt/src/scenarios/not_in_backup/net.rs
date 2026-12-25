@@ -347,8 +347,6 @@ fn subvolumes(was: &Table) -> FakeRunner {
 struct Backup<'t> {
     was: &'t Table,
     sources: BTreeSet<String>,
-    /// Where the dump has a memory filesystem that was over files.
-    over: BTreeSet<String>,
     /// The dump records of no mount what hid it, or that nothing did.
     is_older: bool,
 }
@@ -360,10 +358,6 @@ impl<'t> Backup<'t> {
         Self {
             was,
             sources: sources.map(str::to_string).collect(),
-            over: crate::covered::places_over(v)
-                .into_iter()
-                .map(|o| o.at)
-                .collect(),
             is_older: crate::covered::is_older(v),
         }
     }
@@ -390,7 +384,7 @@ impl<'t> Backup<'t> {
         let source = self.source(p);
         let over = self.was.under(self.was.top(p)).into_iter();
         let mut over = over.take_while(|m| m.id != source.id);
-        over.any(|m| m.files.0 != 't' || self.hides(m) || self.over.contains(&m.at))
+        over.any(|m| m.files.0 != 't' || self.hides(m))
     }
 
     /// Whether T, a memory filesystem's mount, which has no line in the dump,
@@ -484,34 +478,16 @@ fn restored(v: &Value, b: &Built) -> Table {
 }
 
 /// What the restore of plan B lets through and leaves out, but for the backup
-/// tool's own files, of a backup that has files wherever the plan asks.
+/// tool's own files.
 pub(super) fn globs(b: &Built) -> Vec<String> {
-    globs_by(b, "echo f")
-}
-
-/// The same of a backup of which SCRIPT gives the names of the files that the
-/// archiver lists.
-fn globs_by(b: &Built, script: &str) -> Vec<String> {
-    use crate::load::commands::tests::fakes;
-    use crate::load::secondview::tests::asked;
-    let stage = b.stage(Stage::Restore);
-    let is_ask = |c: &&Cmd| c.argv.get(2).is_some_and(|s| s.contains("/restore.ls "));
-    let asks: Vec<&Cmd> = stage.iter().filter(is_ask).collect();
     let mut out = Vec::new();
-    for c in stage {
+    for c in b.stage(Stage::Restore) {
         let file = c.write.as_ref().filter(|w| w.ends_with("restore.globs"));
-        let mut lines = file.and(c.stdin.clone()).unwrap_or_default();
-        if file.is_some() && !asks.is_empty() {
-            let t = crate::testutil::TempDir::new("asked-globs");
-            let long = r#"case " $* " in *" --long "*) sed 's/.*/-rw 0 0 "&" /';; *) cat;; esac"#;
-            let script =
-                format!("out=$({script}) || exit 1\n[ -z \"$out\" ] || echo \"$out\" | {long}");
-            let bin = fakes(t.path(), &[("rustic-bko", script)]);
-            let (now, last) = asked(t.path(), &lines, &asks, &bin);
-            assert!(last.status.success(), "{last:?}");
-            lines = now;
-        }
-        out.extend(lines.lines().map(str::to_string));
+        let lines = file
+            .and(c.stdin.as_ref())
+            .into_iter()
+            .flat_map(|s| s.lines());
+        out.extend(lines.map(str::to_string));
         let its = c.argv.windows(2).filter(|a| a[0] == "--glob");
         out.extend(its.map(|a| a[1].clone()));
     }
@@ -973,334 +949,6 @@ fn no_file_goes_elsewhere_in_silence() {
     assert!(warned > 10, "{warned} states with files that go astray");
 }
 
-/// The same where every directory has files: under a memory filesystem too, which
-/// the dump then has if another mount shows them.
-#[test]
-fn no_file_under_a_memory_filesystem_is_lost_in_silence() {
-    let t = machine();
-    let places = PLACES.into_iter().chain(BOOTS);
-    for p in places.chain(["/srv/sub", "/mnt/x/sub", "/home/sub"]) {
-        for below in BELOW {
-            t.file(&join(&join(p, below), "f"), "");
-        }
-    }
-    let mut any = Random(7);
-    let mut under = 0;
-    for i in 0..120 {
-        let (lines, mut was) = state(&mut any);
-        // More that is seen twice, and more over it.
-        let whole = any.of(&['b', 'b', 'k', 'l']);
-        was.mount((whole, "/".into()), any.of(&["/mnt/x", "/mnt/y"]));
-        for _ in 0..2 {
-            let at = join(any.of(&PLACES[..7]), any.of(&["data", "sub", "in"]));
-            was.mount(('t', "/".into()), &at);
-        }
-        let fstab: String = lines.iter().map(|l| l.text.as_str()).collect();
-        let v = dump_of(&t, &fstab, &was);
-        let b = planned_with(&v, &["--repo", "/r"]);
-        let case = Case::new(&lines, &was, &v, &b);
-        let faults = [case.unsaid(), case.untrue()].concat();
-        assert!(faults.is_empty(), "{}", shown(i, &faults, &fstab, &was, &b));
-        under += usize::from(!crate::covered::places_over(&v).is_empty());
-    }
-    assert!(under > 10, "{under} states with files under such a one");
-}
-
-/// Files under a memory filesystem, or under an overlay of other directories, are
-/// in the backup where the top level of their btrfs shows them, below the
-/// subvolume that is left out there as it is mounted by itself.  They go back from
-/// there, as those under a disk do.
-#[test]
-fn files_under_a_memory_filesystem_come_back() {
-    const TMPFS: &str = "40 30 0:55 / /srv/data rw - tmpfs tmpfs rw\n";
-    const OVER: &str = "0:58 / /srv/data rw - overlay overlay rw,lowerdir=";
-    let a = "30 22 0:33 /@a /srv rw - btrfs /dev/sdn1 rw,subvolid=256,subvol=/@a\n";
-    let top = "31 22 0:33 / /mnt/top rw - btrfs /dev/sdn1 rw,subvolid=5,subvol=/\n";
-    let twice = TMPFS.to_string() + "41 40 0:57 / /srv/data rw - tmpfs tmpfs rw\n";
-    let overlay = |dirs: &str| format!("40 30 {OVER}{dirs},workdir=/w\n");
-    let disk = "42 40 8:161 / /srv/data/k rw - ext4 /dev/sdk1 rw\n";
-    // (What is seen at the place itself isn't those files, or is them again.)
-    let through = [
-        "!/srv/data",
-        "!/srv/data/**",
-        "/mnt/top/@a/data",
-        "/mnt/top/@a/data/**",
-    ];
-    let root = "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n";
-    for (over, fstype) in [
-        (TMPFS.to_string(), Some("tmpfs")),
-        (twice, Some("tmpfs")),
-        (TMPFS.to_string() + disk, Some("tmpfs")),
-        (overlay("/a:/b,upperdir=/c"), Some("overlay")),
-        // What is seen there may be those files.
-        (overlay("/srv/data:/b"), None),
-        (overlay("/a,upperdir=/srv/data/up"), None),
-        // The automounter's: what it mounts there, a backup reads.
-        (
-            "40 30 0:59 / /srv/data rw - autofs systemd-1 rw\n".into(),
-            None,
-        ),
-        (String::new(), None),
-    ] {
-        for (has_files, is_seen) in [(true, true), (false, true), (true, false)] {
-            let t = machine();
-            t.dir("/mnt/top/@a/data");
-            if has_files {
-                t.file("/mnt/top/@a/data/f", "");
-            }
-            let top = if is_seen { top } else { "" };
-            t.file("/proc/self/mountinfo", format!("{root}{a}{top}{over}"));
-            t.file(
-                "/etc/fstab",
-                format!(
-                    "UUID={} / ext4 errors=remount-ro 0 1\n{}",
-                    uuid(0x11),
-                    subvol_line("/@a", "/srv")
-                ),
-            );
-            let asked = Table(vec![Mount {
-                id: 31,
-                parent: 22,
-                files: ('b', "/".into()),
-                at: "/mnt/top".into(),
-            }]);
-            let v = dump(&t, subvolumes(&asked), &[]);
-            let is = fstype.filter(|_| has_files && is_seen);
-            let recorded = v.arr_at(&["storage", crate::covered::MOUNTED_OVER]).iter();
-            let recorded: Vec<String> = recorded.map(Value::compact).collect();
-            let one = is.map(|ty| {
-                format!(
-                    r#"{{"target":"/srv/data","source":"{ty}","fstype":"{ty}","seen_at":"/mnt/top/@a/data"}}"#
-                )
-            });
-            assert_eq!(recorded, one.into_iter().collect::<Vec<_>>(), "{over}");
-            let b = planned_with(&v, &["--repo", "/r"]);
-            assert!(b.problems.is_empty(), "{:?}", b.problems);
-            assert!(last_notes(&b).is_empty(), "{:#?}", b.notes);
-            let globs = globs(&b);
-            let at = |g: &str| globs.iter().position(|x| x == g);
-            assert_eq!(at("!/mnt/top/@a/**").is_some(), is_seen, "{globs:?}");
-            for g in through {
-                assert_eq!(at(g).is_some(), is.is_some(), "{over}{globs:?}");
-            }
-            assert!(is.is_none() || at(through[2]) > at("!/mnt/top/@a/**"));
-            assert!(is.is_none() || globs[..3] == ["**", through[0], through[1]]);
-            // Without that mount in the backup, what it has at the place is.
-            let none = "case $* in *:/) ;; *) exit 1;; esac";
-            let old = globs_by(&b, none);
-            assert!(!old.contains(&through[0].into()), "{over}{old:?}");
-            assert!(is.is_none() || old == [&globs[..1], &old[1..]].concat());
-            assert_eq!(globs.len() > old.len(), is.is_some());
-            assert!(old.iter().all(|g| globs.contains(g)), "{globs:?} {old:?}");
-            // What was mounted below is restored.
-            for g in ["/srv/data/k", "/srv/data/k/**"] {
-                let is_below = is.is_some() && over.contains("/srv/data/k ");
-                assert_eq!(at(g) > at("!/srv/data/**"), is_below, "{globs:?}");
-            }
-            let says = is.map(|ty| {
-                let a = if ty == "overlay" { "an" } else { "a" };
-                format!(
-                    "{a} {ty} was mounted at /srv/data when the source was dumped, over a directory with files: if the backup has files at /mnt/top/@a/data, they are restored into it from there, and what the backup has at /srv/data itself is left out; if not, /srv/data comes back as the backup has it (the restore stage asks the backup, and says so)"
-                )
-            });
-            let said = b
-                .notes
-                .iter()
-                .filter(|n| n.contains(" over a directory with files: "));
-            assert_eq!(said.collect::<Vec<_>>(), says.iter().collect::<Vec<_>>());
-            // Nothing is mounted for the restore where it was.
-            let made = places(&b);
-            assert!(!made.iter().any(|p| p.ends_with(" /srv/data")), "{made:?}");
-        }
-    }
-}
-
-/// Of an ext4 that was mounted at two places the restore has only one.  Files that
-/// the backup has at the other alone, as a memory filesystem was over them, don't
-/// come back: a WARNING says so.
-#[test]
-fn files_under_a_memory_filesystem_that_dont_come_back_are_said() {
-    let t = machine();
-    t.file("/mnt/y/data/f", "");
-    let mounts = [
-        ('k', "/", "/srv"),
-        ('k', "/", "/mnt/y"),
-        ('t', "/", "/srv/data"),
-    ];
-    let b = plan_of(&t, &(fstab_line(0x66, "/srv"), &mounts));
-    let text = format!(
-        "{FIRST} is made anew, but what the backup has of it under /mnt/y/data (if anything) is left out of the restore (what it has at /srv/data goes into that directory instead: if nothing was mounted there in the tree that was backed up, those are the same files, and nothing is missing); to have that on it again, restore it there by hand afterwards"
-    );
-    assert_eq!(last_notes(&b), [text], "{:#?}", b.notes);
-    // Nor where the btrfs that shows them comes back as an ext4, without its top
-    // level's view: what is at the place itself does.
-    let t = machine();
-    reformat_tools(&t);
-    t.file("/srv/k/@a/data/f", "");
-    let mounts = [
-        ('b', "/@a", "/srv"),
-        ('b', "/", "/srv/k"),
-        ('t', "/", "/srv/data"),
-    ];
-    let lines = subvol_line("/@a", "/srv") + &subvol_line("/", "/srv/k");
-    let v = dump_with(&t, &(lines, &mounts));
-    let b = planned_with(&reformatted(v, "/srv", "ext4"), &["--repo", "/r"]);
-    assert!(b.problems.is_empty(), "{:?}", b.problems);
-    let notes = last_notes(&b);
-    let its = notes.iter().find(|n| n.contains(" under /srv/k/@a/data "));
-    let says =
-        " is left out of the restore (what it has at /srv/data goes into that directory instead: ";
-    assert!(its.is_some_and(|n| n.contains(says)), "{:#?}", b.notes);
-    assert!(!globs(&b).contains(&"!/srv/data".into()));
-}
-
-/// Of two mounts that show the files under a memory filesystem the restore takes
-/// one, the first that the backup has files of: a link restored twice is an error.
-#[test]
-fn files_under_a_memory_filesystem_come_back_once() {
-    let t = machine();
-    t.file("/mnt/x/@a/data/f", "").file("/mnt/y/@a/data/f", "");
-    let mounts = [
-        ('b', "/@a", "/srv"),
-        ('b', "/", "/mnt/x"),
-        ('b', "/", "/mnt/y"),
-        ('t', "/", "/srv/data"),
-    ];
-    let tops = subvol_line("/", "/mnt/x") + &subvol_line("/", "/mnt/y");
-    let v = dump_with(&t, &(subvol_line("/@a", "/srv") + &tops, &mounts));
-    let all = v.arr_at(&["storage", crate::covered::MOUNTED_OVER]);
-    let from = all[0].get_str("seen_at").unwrap();
-    let b = planned_with(&v, &["--repo", "/r"]);
-    let views = ["/mnt/x/@a/data", "/mnt/y/@a/data"];
-    let other = views.into_iter().find(|v| *v != from).unwrap();
-    let only_y =
-        "case $* in *:/) echo mnt;; *:/mnt) echo y;; *:/mnt/y/*) echo f;; *) exit 1;; esac";
-    let only_x = &only_y.replace('y', "x");
-    let scripts = [("echo f", from), (only_x, views[0]), (only_y, views[1])];
-    for (script, one) in scripts {
-        let globs = globs_by(&b, script);
-        let is_there = |v: &&&str| !is_out(&globs, &format!("{v}/f"));
-        let there: Vec<_> = views.iter().filter(is_there).collect();
-        assert_eq!(there, [&one], "{script}: {globs:?}");
-        assert!(is_out(&globs, "/srv/data/f") && !is_out(&globs, "/srv/f"));
-    }
-    // (With none, the first directory is all that may be there.)
-    let globs = globs_by(&b, "case $* in *:/) echo etc;; *) exit 1;; esac");
-    assert!(!is_out(&globs, "/srv/data/f") && is_out(&globs, &format!("{other}/f")));
-    let says = format!(" at {from} or {other}, they are restored into it from one of these, ");
-    assert!(b.notes.iter().any(|n| n.contains(&says)), "{:#?}", b.notes);
-    // By hand it is as in a restore by load.
-    let b = planned_with(&v, &[]);
-    let asks = format!(
-        "if the backup has files at {from}, or else at {other}, restore those into /srv/data, "
-    );
-    let is_it = |c: &Cmd| c.why.as_ref().is_some_and(|w| w.contains(&asks));
-    assert!(
-        b.stage(Stage::Restore).iter().any(is_it),
-        "{:?}",
-        b.stage(Stage::Restore)
-    );
-}
-
-/// Such a mount that another one hid shows others' files in the backup, or what it
-/// shows is left out as that other one's: it isn't asked for them.  If there is no
-/// other, the place itself comes back.
-#[test]
-fn others_files_arent_taken_for_those_under_a_memory_filesystem() {
-    let t = machine();
-    for v in ["/mnt/x", "/opt/w"] {
-        t.file(&format!("{v}/@a/in/f"), "");
-    }
-    let (home, x, w) = (
-        ('b', "/@a", "/home"),
-        ('b', "/", "/mnt/x"),
-        ('b', "/", "/opt/w"),
-    );
-    let (disk, over_x) = (('k', "/", "/mnt/x"), ('k', "/", "/mnt"));
-    let (memory, w_too) = (('t', "/", "/home/in"), ('b', "/@a", "/opt/w"));
-    t.file("/opt/w/in/f", "");
-    let its = |views: &[&str]| {
-        views
-            .iter()
-            .map(|v| format!("{v}/@a/in"))
-            .collect::<Vec<_>>()
-    };
-    let top = subvol_line("/", "/mnt/x");
-    for (line, mounts, views) in [
-        // The disk goes back to /mnt/x, and the btrfs' mount there and any second
-        // one of it are left out.
-        ("/mnt/x", vec![home, disk, x, w, memory], vec![]),
-        ("/mnt/x", vec![home, disk, x, memory], vec![]),
-        ("/mnt/x", vec![home, x, w, memory], vec![]),
-        // The disk alone was at /mnt/x, or above it, over the btrfs' mount.
-        ("/mnt/x", vec![home, disk, w, memory], its(&["/opt/w"])),
-        ("/mnt", vec![home, x, over_x, w, memory], its(&["/opt/w"])),
-        ("/mnt", vec![home, x, w_too, memory, over_x], vec![]),
-        ("", vec![home, x, over_x, w, memory], its(&["/opt/w"])),
-        ("", vec![home, x, w, memory], its(&["/mnt/x", "/opt/w"])),
-    ] {
-        let lines = match line {
-            "" => top.clone() + &subvol_line("/", "/opt/w"),
-            "/mnt" => fstab_line(0x66, "/mnt") + &top,
-            at => fstab_line(0x66, at),
-        };
-        let lines = subvol_line("/@a", "/home") + &lines;
-        let b = planned_with(&dump_with(&t, &(lines, &mounts)), &["--repo", "/r"]);
-        assert!(b.problems.is_empty(), "{mounts:?} {:?}", b.problems);
-        let asks = b.stage(Stage::Restore).iter().filter(|c| c.asks);
-        let mut asked: Vec<String> = asks
-            .flat_map(|c| {
-                c.argv[13..]
-                    .iter()
-                    .step_by(2)
-                    .take(c.argv[12].parse().unwrap())
-            })
-            .cloned()
-            .collect();
-        asked.sort();
-        assert_eq!(asked, views, "{mounts:?}");
-        for script in ["echo f", "exit 1"] {
-            let globs = globs_by(
-                &b,
-                &format!("case $* in *:/) echo etc;; *) {script};; esac"),
-            );
-            let there = views.iter().filter(|v| !is_out(&globs, &format!("{v}/f")));
-            let is_back = !is_out(&globs, "/home/in/f");
-            let has = script == "echo f" && !views.is_empty();
-            assert_eq!(is_back, !has, "{mounts:?} {globs:?}");
-            assert!(
-                views.is_empty() || there.count() == 1,
-                "{mounts:?} {globs:?}"
-            );
-        }
-    }
-}
-
-/// Where a memory filesystem was over directories without a file, the dump says so.
-#[test]
-fn directories_alone_under_a_memory_filesystem_are_said_to_be() {
-    let t = machine();
-    let mounts = [
-        ('b', "/@a", "/srv"),
-        ('b', "/", "/mnt/x"),
-        ('t', "/", "/srv/data"),
-    ];
-    let lines = subvol_line("/@a", "/srv") + &subvol_line("/", "/mnt/x");
-    t.dir("/mnt/x/@a/data/d/e");
-    for is_bare in [true, false] {
-        if !is_bare {
-            t.file("/mnt/x/@a/data/d/e/f", "");
-        }
-        let v = dump_with(&t, &(lines.clone(), &mounts));
-        let over = crate::covered::places_over(&v);
-        assert_eq!(over.len(), 1);
-        assert_eq!(over[0].only_dirs, is_bare);
-        let b = planned_with(&v, &["--repo", "/r"]);
-        let mut asks = b.stage(Stage::Restore).iter().filter(|c| c.asks);
-        assert_eq!(asks.next().unwrap().argv[9].is_empty(), is_bare);
-    }
-}
-
 /// A layout: fstab's lines after the root's, and what was mounted, one after the
 /// other: which directory of which filesystem, and where.
 type Layouts<'a> = (String, &'a [(char, &'a str, &'a str)]);
@@ -1455,7 +1103,9 @@ fn files_at_an_unmounted_fstab_place_go_back() {
     let t = machine();
     let (k, l) = (|at| fstab_line(0x66, at), |at| fstab_line(0x44, at));
     let not_mounted = |line: &str| {
-        format!("fstab's /srv/data ({line}) wasn't mounted, as fstab spells it, when the source was dumped")
+        format!(
+            "fstab's /srv/data ({line}) wasn't mounted, as fstab spells it, when the source was dumped"
+        )
     };
     let through = |at: &str| {
         format!(", so it isn't mounted for the restore: its files come back through {at}, where ")
@@ -1681,6 +1331,116 @@ fn an_unmounted_disk_lacks_the_mount_points_below_it() {
             .find(|n| n.starts_with("fstab's /srv (sdk1) "));
         assert_eq!(its.unwrap().contains(lacks), is_said, "{lines}{its:?}");
         assert!(is_said || !b.notes.iter().any(|n| n.contains("no directory for")));
+    }
+}
+
+/// Files under a memory filesystem or an overlay, which another mount showed: the
+/// dump and load warn, naming each such place, and nothing else of the plan is any
+/// different.
+#[test]
+fn files_under_a_memory_filesystem_are_said() {
+    let a = ('b', "/@a", "/srv");
+    let (x, y) = (('b', "/", "/mnt/x"), ('b', "/", "/mnt/y"));
+    let over = |at| ('t', "/", at);
+    let (at_x, at_y) = ("/mnt/x/@a/data", "/mnt/y/@a/data");
+    for (mounts, files, views) in [
+        (vec![a, x, over("/srv/data")], vec!["d/f"], vec![at_x]),
+        (
+            vec![a, x, y, over("/srv/data")],
+            vec!["f"],
+            vec![at_x, at_y],
+        ),
+        // Two of them, or a disk below.
+        (
+            vec![
+                a,
+                x,
+                over("/srv/data"),
+                over("/srv/data"),
+                ('k', "/", "/srv/data/k"),
+            ],
+            vec!["f"],
+            vec![at_x],
+        ),
+        // Only directories, nothing seen of it, or no such mount.
+        (vec![a, x, over("/srv/data")], vec![], vec![]),
+        (vec![a, over("/srv/data")], vec!["f"], vec![]),
+        (vec![a, x], vec!["f"], vec![]),
+        // Another mount hides the one that showed it.
+        (
+            vec![a, x, ('k', "/", "/mnt/x"), over("/srv/data")],
+            vec!["f"],
+            vec![],
+        ),
+        // An ext4 that comes back by the other place, with these files.
+        (
+            vec![
+                ('k', "/", "/mnt/x/@a"),
+                ('k', "/", "/srv"),
+                over("/srv/data"),
+            ],
+            vec!["f"],
+            vec![],
+        ),
+    ] {
+        let t = machine();
+        for v in [at_x, at_y] {
+            t.dir(&format!("{v}/d/e"));
+            for f in &files {
+                t.file(&format!("{v}/{f}"), "");
+            }
+        }
+        let line = match mounts[0].0 {
+            'k' => fstab_line(0x66, "/mnt/x/@a"),
+            _ => subvol_line("/@a", "/srv"),
+        };
+        let v = dump_with(&t, &(line, &mounts));
+        let said = |all: &[String], what: &str| -> Vec<String> {
+            all.iter().filter(|n| n.contains(what)).cloned().collect()
+        };
+        let warnings = v.arr_at(&["warnings"]).iter();
+        let warnings: Vec<String> = warnings
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect();
+        let warned = said(&warnings, " over the disk's own files there");
+        let b = planned_with(&v, &["--repo", "/r"]);
+        let notes = said(&b.notes, "the disk's own files in ");
+        let from = views.join(" or ");
+        if views.is_empty() {
+            assert!(notes.is_empty(), "{mounts:?}{notes:?}");
+            continue;
+        }
+        assert_eq!(
+            warned,
+            [format!(
+                "/srv/data: a tmpfs is mounted over the disk's own files there: a backup of what is seen at /srv/data doesn't have them; if it has {from}, they are in that, and `bko-holt load` may leave it to you to restore them from there by hand"
+            )]
+        );
+        assert_eq!(
+            notes,
+            [format!(
+                "WARNING: the disk's own files in /srv/data were under a tmpfs when the source was dumped. What is restored at /srv/data is what the backup has at /srv/data: not those files, unless the backup was made without that mount. If the backup has {from}, the disk's own files are in it: if they are missing from /srv/data after the restore, restore them from there by hand"
+            )]
+        );
+        let mut without = v.clone();
+        let Some(Value::Obj(storage)) = without.at_mut(&["storage"]) else {
+            panic!("no storage");
+        };
+        storage.retain(|(k, _)| k != crate::covered::MOUNTED_OVER);
+        let old = planned_with(&without, &["--repo", "/r"]);
+        assert_eq!(format!("{:?}", b.stages), format!("{:?}", old.stages));
+    }
+    // What is stale by nature, or the kernel's.
+    for at in ["/tmp", "/var/tmp", "/run/k", "/dev/shm"] {
+        let t = machine();
+        t.file(&format!("/mnt/x/@a{at}/f"), "");
+        let mounts = [('b', "/@a", "/"), x, over(at)];
+        let v = dump_with(&t, &(String::new(), &mounts));
+        assert!(
+            v.at(&["storage", crate::covered::MOUNTED_OVER]).is_none(),
+            "{at}"
+        );
     }
 }
 

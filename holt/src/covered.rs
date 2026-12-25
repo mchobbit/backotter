@@ -13,9 +13,9 @@
 //! nothing more is said of it here.
 //!
 //! What isn't in the mount table of the dump, as it is no disk's (a memory
-//! filesystem, an overlay), may be over a directory of one.  Of a btrfs whose top
-//! level is mounted too a backup has that directory's files there, and `dump`
-//! records so (`mounted_over`), for load to put them back.
+//! filesystem, an overlay), may be over a directory of one.  Where another mount
+//! shows that directory's files (a btrfs's top level), `dump` and `load` warn that
+//! they are to be restored from there by hand (`mounted_over`).
 //!
 //! Nothing is said, as nothing is lost, of
 //!   - one that is seen all the same, at another place or in what covers it:
@@ -44,7 +44,7 @@ use crate::mounts::{self, Mount};
 use crate::report::BackupSource;
 use crate::sys::Sys;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 /// What of a hidden mount's files a backup has all the same.
@@ -1023,126 +1023,117 @@ pub(crate) fn warn(
             entries[i].put("covered_by", by);
         }
     }
-    let over = mounted_over(sys, all, v);
+    let under = mounted_over(sys, all, v);
+    for (at, ty, views) in under.iter().map(over) {
+        sys.warn(format!(
+            "{at}: {ty} is mounted over the disk's own files there: a backup of what is seen at {at} doesn't have them; if it has {}, they are in that, and `bko-holt load` may leave it to you to restore them from there by hand",
+            views.join(" or ")
+        ));
+    }
     if let Some(storage) = v.at_mut(&["storage"]) {
         storage.put(RECORDED, true);
-        if !over.is_empty() {
-            storage.put(MOUNTED_OVER, over);
+        if !under.is_empty() {
+            storage.put(MOUNTED_OVER, under);
         }
     }
 }
 
-/// In `storage`: the mounts that are no source of a backup, over a directory with
-/// files that it has all the same, at another place (`mounted_over`).
+/// In `storage`: `mounted_over`'s.
 pub(crate) const MOUNTED_OVER: &str = "mounted_over";
 
-/// The mounts of ALL that no backup of dump V reads (a memory filesystem, an
-/// overlay), over a directory that has files: a backup has those only where
-/// another mount shows that directory, as the top level of a btrfs does
-/// (`seen_at`).  `storage.mounts` doesn't list them, and nothing is said where no
-/// mount does.  Not those at /dev, /proc, /sys and /run (`is_for_the_dump`), nor an
-/// overlay with layers in the directory, as what is seen there may be its files.
+/// Where what is under a memory filesystem or an overlay is stale by nature, or
+/// the kernel's and the boot's to make.
+const STALE: [&str; 8] = [
+    "/tmp",
+    "/var/tmp",
+    "/run",
+    "/var/run",
+    "/var/lock",
+    "/dev",
+    "/proc",
+    "/sys",
+];
+
+/// The mounts of ALL that are no disk's (a memory filesystem, an overlay), over a
+/// directory with files of one that a backup of dump V reads: with the places
+/// where other mounts show that directory, as the top level of a btrfs does.
+/// Without any the dump can't see it, and nothing is said.  Not an overlay with
+/// layers in the directory: what is seen there may be its files.
 fn mounted_over(sys: &Sys, all: &[Mount], v: &Value) -> Vec<Value> {
     let sources = v.arr_at(&["storage", "backup_sources"]).iter();
     let sources = sources.filter(|s| s.get_str("from") == s.get_str("path"));
-    let sources: HashSet<&str> = sources.filter_map(|s| s.get_str("from")).collect();
+    let sources: Vec<&str> = sources.filter_map(|s| s.get_str("from")).collect();
     let is_read = |m: &Mount| {
-        mounts::is_layout_mount(m) && sources.contains(&m.target[..]) && !mounts::hidden(all, m)
+        mounts::is_layout_mount(m) && sources.contains(&&m.target[..]) && !mounts::hidden(all, m)
     };
     let on = |m: &Mount| all.iter().find(|p| p.id == m.parent && p.id != m.id);
-    let has_files = |at: &str| {
-        let look = |p: &Path| p.read_dir().is_ok_and(|mut d| d.next().is_some());
-        sys.look_within(at, None, look) == Some(true)
-    };
-    let is_bare = |at: &str| sys.look_within(at, None, only_directories) == Some(true);
     let mut out = Vec::new();
     for m in all {
-        let is_none = mounts::is_layout_mount(m) || m.fstype == "autofs" || is_for_the_dump(m);
-        if is_none || m.views_in(&m.target) || mounts::hidden(all, m) {
+        let is_stale = |d: &&str| m.target == **d || mounts::below(d, &m.target);
+        let is_none = mounts::is_layout_mount(m) || m.fstype == "autofs";
+        if is_none || STALE.iter().any(is_stale) || m.views_in(&m.target) || mounts::hidden(all, m)
+        {
             continue;
         }
         // (Two may be stacked there.)
-        let mut below = on(m);
-        while let Some(b) = below.filter(|b| b.target == m.target && !mounts::is_layout_mount(b)) {
-            below = on(b);
-        }
+        let mut under = std::iter::successors(on(m), |b| on(b));
+        let below = under.find(|b| b.target != m.target || mounts::is_layout_mount(b));
         let Some(below) = below.filter(|b| b.target != m.target && is_read(b)) else {
             continue;
         };
-        let dir = mounts::path_on(below, &m.target);
+        let rest = m.target.strip_prefix(below.target.trim_end_matches('/'));
+        let dir = below.root.trim_end_matches('/').to_string() + rest.unwrap_or(&m.target);
         let shown = |x: &Mount| {
-            let is_same = x.devno == below.devno && x.fstype == below.fstype;
             let rest = dir.strip_prefix(x.root.trim_end_matches('/'))?;
             let at = format!("{}{rest}", x.target.trim_end_matches('/'));
-            let is_there =
-                x.id != below.id && is_same && (rest.is_empty() || rest.starts_with('/'));
+            let is_same = x.devno == below.devno && x.fstype == below.fstype;
             let is_seen =
                 |n: &Mount| n.parent != x.id || !(n.target == at || mounts::below(&n.target, &at));
-            (is_there && is_read(x) && all.iter().all(is_seen)).then_some(at)
+            (x.id != below.id
+                && is_same
+                && (rest.is_empty() || rest.starts_with('/'))
+                && is_read(x)
+                && all.iter().all(is_seen)
+                && sys.look_within(&at, None, has_files) == Some(true))
+            .then(|| Value::from(at))
         };
-        if let Some(at) = all.iter().filter_map(shown).find(|at| has_files(at)) {
+        let views: Vec<Value> = all.iter().filter_map(shown).collect();
+        if !views.is_empty() {
             let one = Obj::new().set("target", &m.target[..]);
-            let one = one
-                .set("source", &m.source[..])
-                .set("fstype", &m.fstype[..]);
-            let bare = is_bare(&at);
-            let mut one = one.set("seen_at", at).build();
-            if bare {
-                one.put(ONLY_DIRECTORIES, true);
-            }
-            out.push(one);
+            out.push(
+                one.set("fstype", &m.fstype[..])
+                    .set("seen_at", views)
+                    .build(),
+            );
         }
     }
     out
 }
 
-/// In an entry of those, true: the directory below had directories in it, and
-/// nothing else.
-const ONLY_DIRECTORIES: &str = "only_directories";
-
-/// Whether there is nothing but directories in DIR, at any depth.  (No other
-/// mount is below it; and what can't be read may be more.)
-fn only_directories(dir: &Path) -> bool {
-    let mut dirs = vec![dir.to_path_buf()];
-    while let Some(d) = dirs.pop() {
-        let Ok(all) = d.read_dir() else {
-            return false;
-        };
-        for e in all {
-            match e.and_then(|e| Ok((e.file_type()?.is_dir(), e.path()))) {
-                Ok((true, p)) => dirs.push(p),
-                _ => return false,
-            }
-        }
-    }
-    true
+/// Whether DIR has anything but directories in it, at any depth.
+fn has_files(dir: &Path) -> bool {
+    let all = dir.read_dir().into_iter().flatten().flatten();
+    all.into_iter().any(|e| match e.file_type() {
+        Ok(ty) if ty.is_dir() => has_files(&e.path()),
+        ty => ty.is_ok(),
+    })
 }
 
-/// A place in a dump's `MOUNTED_OVER`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PlaceOver {
-    pub at: String,
-    /// Where the files below it are.
-    pub seen_at: String,
-    /// The type of the mount there.
-    pub fstype: String,
-    /// There were no files below it, but directories.
-    pub only_dirs: bool,
-}
-
-/// Those of dump V.
-pub(crate) fn places_over(v: &Value) -> Vec<PlaceOver> {
-    let one = |m: &Value| {
-        let of = |k: &str| m.get_str(k).unwrap_or_default();
-        Some(PlaceOver {
-            at: trim(m.get_str("target")?).to_string(),
-            seen_at: trim(of("seen_at")).to_string(),
-            fstype: of("fstype").to_string(),
-            only_dirs: m.get(ONLY_DIRECTORIES) == Some(&Value::Bool(true)),
-        })
+/// Of M, one of `mounted_over`'s: the place, what was mounted there, and where else
+/// its files were seen.
+pub(crate) fn over(m: &Value) -> (&str, String, Vec<&str>) {
+    let ty = m.get_str("fstype").unwrap_or_default();
+    let a = if ty.starts_with(['a', 'e', 'i', 'o']) {
+        "an"
+    } else {
+        "a"
     };
-    let all = v.arr_at(&["storage", MOUNTED_OVER]).iter();
-    all.filter_map(one).collect()
+    let views = m.arr_at(&["seen_at"]).iter().filter_map(Value::as_str);
+    (
+        m.get_str("target").unwrap_or_default(),
+        format!("{a} {ty}"),
+        views.collect(),
+    )
 }
 
 /// In `storage`, true: the dump has looked for hidden mounts (`warn`), so that

@@ -137,12 +137,6 @@ fn programs(c: &Cmd) -> Vec<String> {
         in_script(script, &[], &mut out);
         return out;
     }
-    // (What a question runs as its `"$@"` is the archiver, behind arguments of the
-    // script's own.)
-    if let (true, Some(script)) = (c.asks, c.argv.get(2)) {
-        in_script(script, &[], &mut out);
-        return out;
-    }
     in_argv(&c.argv, &mut out);
     if !out.is_empty() {
         out.remove(0);
@@ -520,10 +514,6 @@ mod tests {
         assert_eq!(programs(&c), ["shift", "blockdev", "chroot"]);
         let c = Cmd::script("\"$@\" 2>e; cat e", &["rustic-bko", "restore"]);
         assert_eq!(programs(&c), ["rustic-bko", "cat"]);
-        // A question's are not a command's.
-        let mut c = Cmd::script("d=$1; shift; \"$@\" | grep x", &["/run/bko-holt", "rustic-bko", "ls"]);
-        c.asks = true;
-        assert_eq!(programs(&c), ["shift", "grep"]);
         // Behind another program, and in the restored system.
         let c = Cmd::new(&["unshare", "--mount", "sh", "-c", "mount x && exec chroot /t a"]);
         assert_eq!(programs(&c), ["mount", "chroot"]);

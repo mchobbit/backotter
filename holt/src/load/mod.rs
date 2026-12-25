@@ -63,7 +63,6 @@ pub mod reformat;
 pub mod release;
 pub mod rewrite;
 pub mod rootmeta;
-pub(crate) mod secondview;
 pub(crate) mod seeds;
 pub mod settle;
 pub mod shared;

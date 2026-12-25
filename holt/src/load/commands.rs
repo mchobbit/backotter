@@ -265,9 +265,6 @@ pub struct Cmd {
     /// restore, the msdosfs roots' wrapper, each shared snapshot's script
     /// (holt-json.md: the plan's `archiver`, the stop's SIGINT).
     pub archiver: bool,
-    /// With `archiver`: it runs it only to ask the backup something
-    /// (load/secondview.rs), and copies nothing: none of the stage's parts.
-    pub asks: bool,
     /// For an assemble or format step: the source disks what it makes sits
     /// on, from the builder's own device graph (`Builder::disks_under`), for
     /// the plan's per-target `writes` (`plan::would_run`).  Empty for a step
@@ -10276,10 +10273,7 @@ impl Builder<'_> {
     /// (`ro_shared`: no atime can be put back there).
     fn atime_dirs(&self) -> Vec<String> {
         let (t, ro) = (&self.opts.target, self.ro_shared());
-        // (And what a memory filesystem was over: load/secondview.rs.)
-        let over = crate::covered::places_over(&self.layout.v).into_iter();
-        let mut mount_points = self.tree_mount_points();
-        mount_points.extend(over.map(|o| o.at));
+        let mount_points = self.tree_mount_points();
         self.btrfs
             .values()
             .flat_map(|p| p.looped_mount_points(&mount_points))
@@ -11639,14 +11633,6 @@ impl Builder<'_> {
                     None => format!("but restore {g} (what was mounted there goes back onto that)"),
                 })
             }));
-            // What was under a memory filesystem or an overlay.
-            let made: Vec<String> = self.last.mounts.iter().map(|(p, _)| p.clone()).collect();
-            v.extend(self.over(&made).iter().map(|o| {
-                Cmd::note(format!(
-                    "if the backup has files at {}, restore those into {}, and leave out what it has at {} itself (a memory filesystem or an overlay was mounted over them there)",
-                    o.views.join(", or else at "), o.at, o.at
-                ))
-            }));
             return v;
         };
         // rustic-bko's empty profile (archprofile.rs), in every archiver
@@ -11700,17 +11686,12 @@ impl Builder<'_> {
         // /usr/local, which only the alias shows), right after the
         // aliases' exclusions, so that what --pools, --reformat and the
         // rest leave out after them stays out.
-        // (And what a memory filesystem was over: load/secondview.rs.)
-        let made = self.tree_mount_points();
-        let over = self.over(&made);
-        let mut alias_mps: Vec<String> = self
+        let mount_points = self.tree_mount_points();
+        let alias_mps: Vec<String> = self
             .btrfs
             .values()
-            .flat_map(|p| p.alias_mount_point_globs(&made, &over))
+            .flat_map(|p| p.alias_mount_point_globs(&mount_points))
             .collect();
-        let others: Vec<String> = super::secondview::other_views(&over).collect();
-        let is_one_each = others.is_empty();
-        alias_mps.extend(others);
         let alias_mps_any = !alias_mps.is_empty();
         // What the aliases' and shared snapshots' exclusions leave out below
         // those directories stays out, and a directory below that comes
@@ -11812,11 +11793,7 @@ impl Builder<'_> {
         globs.extend(pool_globs);
         globs.extend(reformat_globs);
         globs.extend(twice_globs);
-        debug_assert!(
-            !is_one_each || super::secondview::globs_of(&over).chain(globs.iter().cloned()).eq(self.last.globs.iter().cloned()),
-            "load/landing.rs goes by these: {:?}",
-            self.last.globs
-        );
+        debug_assert_eq!(globs, self.last.globs, "load/landing.rs goes by these");
         globs.extend(raw_globs);
         globs.extend(puppy_globs);
         // ZimaOS (load/zimaos.rs), live: p7's work_etc restored empty.
@@ -11899,7 +11876,7 @@ impl Builder<'_> {
                 a.extend(["--glob".into(), g.clone()]);
             }
         } else {
-            let file = super::secondview::glob_file();
+            let file = format!("{RUN_DIR}/restore.globs");
             if !run_dir_made {
                 pre.push(Cmd::new(&["mkdir", "-p", "-m", "700", RUN_DIR]));
             }
@@ -11987,10 +11964,6 @@ impl Builder<'_> {
             pre.push(
                 Cmd::write_file(&file, globs.iter().map(|g| format!("{g}\n")).collect()).why(why),
             );
-            // What was under a memory filesystem or an overlay: where the backup
-            // has that, the file gets more globs.
-            let ask = |o| super::secondview::ask(o, &dump_prefix, &self.opts.archiver, &self.opts.snapshot);
-            pre.extend(over.iter().rev().map(ask));
             a.extend(["--glob-file".into(), file]);
         }
         a.extend([self.opts.snapshot.clone(), self.opts.target.clone()]);

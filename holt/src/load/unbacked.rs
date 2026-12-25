@@ -49,7 +49,12 @@
 //!     is one that the backup has only raw volumes' images of, where a
 //!     filesystem beside them was mounted (the user's call of 2026-12-24;
 //!     `outside`), or a ZFS pool there was imported, with a dataset of it
-//!     mounted or not (the user, 2026-12-25).
+//!     mounted or not (the user, 2026-12-25);
+//!   - on an own-tree system, an imported ZFS pool whose disk can't be left
+//!     out, as one on the system's own disk (a partition, an LV or a LUKS
+//!     container there): a plan problem on any target, `disk_not_in_backup`
+//!     too, unless `--accept-empty` names it (`kept_pools`; the user,
+//!     2026-12-25).
 //!
 //! `SteamOS` has its own of both (load/steamos.rs `steamos_layout_problems`).
 //! An LV mounted nowhere has its own note (rawvol.rs `unmounted_lv_note`),
@@ -476,25 +481,18 @@ pub(crate) fn cant_leave_out(l: &Layout, names: &[String], system: &[String]) ->
 }
 
 /// The imported pools of an own-tree system (`mounted_outside`) that a restore
-/// would make again empty on another disk than its tree's, but that no disk
-/// `outside` has is on: their disks can't be left out.  The pool has a device
-/// on the tree's disk too, if only a cache, or the backup has a raw partition's
-/// image of its disk.  For each, what is said of it, and its devices, by the
-/// name that --accept-empty is told first.
+/// would make again empty, but that no disk `outside` has is on: their disks
+/// can't be left out.  The pool is on the tree's disk, wholly or with a device
+/// alone, if only a cache, or the backup has a raw partition's image of its
+/// disk.  (None of these systems has its tree on ZFS.)  For each, what is said
+/// of it, and its devices, by the name that --accept-empty is told first.
 fn kept_pools(layout: &Layout) -> Vec<(String, Vec<String>)> {
     let Some((os, tree)) = own_tree(&layout.v) else {
         return Vec::new();
     };
     let out = outside(layout);
-    let raw = crate::rawpart::of_layout(&layout.v);
-    let mut files = tree_devices(layout);
-    files.retain(|d| !raw.iter().any(|(n, _, _)| n == d));
-    let used = layout.disks.iter().filter(|d| d.used);
-    let mut others: Vec<String> = used.map(|d| d.name.clone()).collect();
-    others.retain(|d| holds_no_source(layout, &files, d));
-    let on = |x: &Lost, disks: &[String]| x.on.iter().any(|d| layout.on_disks(d, disks, 0));
     let mut lost = mounted_outside(layout, false);
-    lost.retain(|x| x.pool.is_some() && on(x, &others) && !on(x, &out));
+    lost.retain(|x| x.pool.is_some() && !x.on.iter().any(|d| layout.on_disks(d, &out, 0)));
     let said = lost.into_iter().map(|x| {
         let what = lost_text(layout, &x);
         let text = format!("{os}: {what}, isn't in the backup ({tree}) and would come back EMPTY");

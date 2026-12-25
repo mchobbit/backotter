@@ -137,7 +137,13 @@ fn extra_of(t: &Tree, disk: &str, at: Option<&str>, [ty, fstype]: [&str; 2], fs:
             (ty, id, first, last, p.attributes, p.name.as_str())
         });
         let mut parts: Vec<_> = own.collect();
-        parts.push((ty, MINE, start, start + SECTORS - 1, 0, "mine"));
+        let second = parts.iter().any(|p| p.1.eq_ignore_ascii_case(MINE));
+        let (id, name) = if second {
+            ("6b6b6b6b-1111-4222-8333-444455556666", "mine2")
+        } else {
+            (MINE, "mine")
+        };
+        parts.push((ty, id, start, start + SECTORS - 1, 0, name));
         let n = parts.len();
         // The backup table at the old end goes; the MBR's code stays.
         img[was - 33 * 512..was].fill(0);
@@ -5945,11 +5951,18 @@ fn that_take_extra() -> [(&'static str, &'static str, Tree); 3] {
 
 /// The dump of T, the tree of OS among those.
 fn dump_of_os(os: &str, t: &Tree) -> Value {
-    match os {
-        "KDE Linux" => run(t, true, kdelinux::kdelinux_runner()),
-        "Tiny Hat" => run(t, true, tinyhat::runner("/dev/vda2", "/dev/vda3")),
-        _ => ubuntu_core::snapcore_run(&ubuntu_core::snapcore_sys(t, "")),
-    }
+    dump_of_os_with(os, t, FakeRunner::default())
+}
+
+/// The same, where the commands that MORE has answers for give those.
+fn dump_of_os_with(os: &str, t: &Tree, more: FakeRunner) -> Value {
+    let mut r = match os {
+        "KDE Linux" => kdelinux::kdelinux_runner(),
+        "Tiny Hat" => tinyhat::runner("/dev/vda2", "/dev/vda3"),
+        _ => return ubuntu_core::snapcore_run(&ubuntu_core::snapcore_sys_with(t, "", more)),
+    };
+    r.answers.extend(more.answers);
+    run(t, true, r)
 }
 
 /// Why the dump V of an own-tree system is refused, if it is.

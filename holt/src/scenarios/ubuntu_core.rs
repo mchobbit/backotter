@@ -350,8 +350,13 @@ impl crate::sys::Runner for SnapcoreRunner {
 }
 
 pub(super) fn snapcore_sys(t: &Tree, changes: &str) -> Sys {
+    snapcore_sys_with(t, changes, FakeRunner::default())
+}
+
+/// The same, where the commands that MORE has answers for give those.
+pub(super) fn snapcore_sys_with(t: &Tree, changes: &str, more: FakeRunner) -> Sys {
     let base = "/run/mnt/data/system-data/var/lib/snapd/snaps/core24_2307.snap";
-    let inner = FakeRunner::default()
+    let inner = more
         .with(&format!("unsquashfs -cat {base} usr/lib/os-release"), crate::osrel::tests::UBUNTU_CORE)
         .with("snap changes", &format!("ID   Status  Spawn               Ready               Summary\n1    Done    today at 12:30 UTC  today at 12:31 UTC  Initialize system state\n{changes}"));
     Sys::new(

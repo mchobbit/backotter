@@ -236,7 +236,6 @@ fn a_pool_to_export_before_the_disks_are_left_out_of_a_dump() {
 #[test]
 fn a_pool_whose_disk_cant_be_left_out_is_refused_until_accepted() {
     const USR: &str = "8484680c-9521-48c6-9c11-b0720656f69e";
-    const ZFS: &str = "6a898cc3-1dd2-11b2-99a6-080020736631";
     let dev = |d: &str| {
         format!(r#""/dev/{d}": {{"name": "/dev/{d}", "vdev_type": "disk", "path": "/dev/{d}"}}"#)
     };
@@ -321,11 +320,152 @@ fn a_pool_whose_disk_cant_be_left_out_is_refused_until_accepted() {
     }
 }
 
+/// The type of a partition with a ZFS pool.
+const ZFS: &str = "6a898cc3-1dd2-11b2-99a6-080020736631";
+
+/// Load's problems of V on T with ARGS and MORE: the texts of
+/// `disk_not_in_backup`, and of the others.
+fn kept_and_others(v: &Value, t: &Tree, args: &[String], more: &[&str]) -> [Vec<String>; 2] {
+    let p = problems(v, t, args, more).into_iter();
+    let (kept, other): (Vec<_>, Vec<_>) = p.partition(|p| p.code == ProblemCode::DiskNotInBackup);
+    [kept, other].map(|p| p.into_iter().map(|p| p.text).collect())
+}
+
+/// One wholly on the system's own disk, with a dataset mounted or not (the
+/// user, 2026-12-25): the dump warns of it, and load refuses it, in place and
+/// onto a new disk, until --accept-empty names it; then it is made, empty, and
+/// a note says so.
+#[test]
+fn a_pool_on_the_systems_own_disk_is_refused_until_accepted() {
+    for at_tank in [true, false] {
+        for (os, disk, t) in that_take_extra() {
+            let dev = extra_of(&t, disk, None, [ZFS, "zfs"], &label(777, 0, "x"));
+            if at_tank {
+                mounted(&t, TANK);
+            }
+            let v = dump_of_os_with(os, &t, imported("tank", 777, &dev));
+            assert_eq!(dump_refused(&v), None, "{os}");
+            let (_, tree) = crate::load::unbacked::own_tree(&v).unwrap();
+            let was = if at_tank {
+                "mounted at /tank"
+            } else {
+                "imported"
+            };
+            let what = format!(
+                "{os}: the ZFS pool tank on {dev}, which was {was}, isn't in the backup ({tree}) and would come back EMPTY"
+            );
+            let warned = format!(
+                "{what}: bko-holt load refuses this layout unless given --accept-empty {dev}"
+            );
+            let accept = Some("--accept-empty".to_string());
+            assert_eq!(refusals(&v), [(warned, accept)], "{os}");
+            let refused = format!(
+                "{what}; load can't leave its disks out, as they have what the backup is of too: copy off what it holds, then give --accept-empty {dev} to restore with the pool made anew, empty"
+            );
+            let disks = [(disk, "vdc")];
+            let new = ["--map".to_string(), format!("{disk}=vdc")];
+            for (on, args) in [
+                (itself(&t, &disks), in_place(&disks)),
+                (rescue(&["vdc"]), new.to_vec()),
+            ] {
+                let [kept, other] = kept_and_others(&v, &on, &args, &[]);
+                assert_eq!(kept, std::slice::from_ref(&refused), "{os} {args:?}");
+                let yes = ["--accept-empty", dev.as_str()];
+                let [kept, still] = kept_and_others(&v, &on, &args, &yes);
+                assert_eq!((kept, &still), (vec![], &other), "{os} {args:?}");
+                // (The other two's partitions are too small for what is in them.)
+                let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+                assert_eq!(load(&v, &on, &args).0, EXIT_PLAN_PROBLEMS, "{os}");
+                args.extend(yes);
+                let (code, text) = load(&v, &on, &args);
+                assert_eq!(code == EXIT_OK, os == "KDE Linux", "{os}: {text}");
+                let note = format!("{what}: --accept-empty was given for it");
+                assert!(text.contains(&note), "{os}: {text}");
+                if code == EXIT_OK {
+                    assert!(text.contains("zpool create"), "{text}");
+                }
+            }
+        }
+    }
+}
+
+/// Of two there, --accept-empty for one doesn't answer for the other.
+#[test]
+fn two_pools_on_the_systems_own_disk_are_each_accepted_alone() {
+    // (Tiny Hat's MBR has no room for two more partitions.)
+    let all = that_take_extra().into_iter();
+    for (os, disk, t) in all.filter(|x| x.0 != "Tiny Hat") {
+        let vault = zfs::pack::vdev(64 * MIB, &pool("vault", 888, 0, "y"));
+        let a = extra_of(&t, disk, None, [ZFS, "zfs"], &label(777, 0, "x"));
+        let b = extra_of(&t, disk, None, [ZFS, "zfs"], &vault);
+        let mut r = imported("tank", 777, &a);
+        r.answers.extend(imported("vault", 888, &b).answers);
+        let r = r.with("zpool list -H -o name", "tank\nvault\n");
+        let v = dump_of_os_with(os, &t, r);
+        assert_eq!(refusals(&v).len(), 2, "{os}: {:?}", refusals(&v));
+        let disks = [(disk, "vdc")];
+        let (on, args) = (itself(&t, &disks), in_place(&disks));
+        let left = |yes: &[&String]| {
+            let yes = yes.iter().flat_map(|d| ["--accept-empty", d.as_str()]);
+            let yes: Vec<&str> = yes.collect();
+            let [kept, _] = kept_and_others(&v, &on, &args, &yes);
+            let of = |p: &String| ["tank", "vault"].map(|n| p.contains(&format!("pool {n} on ")));
+            kept.iter().map(of).collect::<Vec<_>>()
+        };
+        assert_eq!(left(&[]).len(), 2, "{os}");
+        assert_eq!(left(&[&a]), [[false, true]], "{os}");
+        assert_eq!(left(&[&b]), [[true, false]], "{os}");
+        assert_eq!(left(&[&a, &b]).len(), 0, "{os}");
+    }
+}
+
+/// `SteamOS` only warns of one on its own disk, as of any partition of the
+/// user's own there (the user, 2026-12-24).
+#[test]
+fn a_pool_on_steamos_own_disk_is_only_warned_of() {
+    let st = steamos::Steam::default();
+    for at_tank in [true, false] {
+        let t = steamos::steamos_tree(st);
+        let dev = extra_of(&t, "vda", None, [ZFS, "zfs"], &label(777, 0, "x"));
+        if at_tank {
+            mounted(&t, TANK);
+        }
+        let v = run(&t, true, with_tank(steamos::steamos_runner(st), &dev));
+        assert_eq!(refusals(&v), []);
+        let b = plan_on(&Layout::from_json(v.clone()).unwrap(), &[("vda", "vdb")]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let says = format!(
+            "SteamOS: WARNING: {dev} (zfs_member) of the system's disk is not in the backup, which is the eight SteamOS partitions only: "
+        );
+        let notes = b.notes.iter().filter(|n| n.starts_with(&says));
+        assert_eq!(notes.count(), 1, "{:?}", b.notes);
+        assert!(commands(&b).iter().any(|c| c.contains("zpool create")));
+    }
+}
+
+/// No own-tree system has its own tree on ZFS: none of them, as it is, has a
+/// pool that is refused or warned of.
+#[test]
+fn an_own_tree_alone_has_no_pool_to_refuse() {
+    for (os, disk, v) in own_trees(&|t| share_disk(t, false)) {
+        assert_eq!(crate::load::unbacked::pool_warnings(&v), [], "{os}");
+        let zfs = crate::load::unbacked::source_devices(&Layout::from_json(v.clone()).unwrap())
+            .into_iter()
+            .filter(|d| {
+                let l = Layout::from_json(v.clone()).unwrap();
+                l.content(d).and_then(|c| c.get_str("type").map(str::to_string)).as_deref()
+                    == Some("zfs_member")
+            });
+        assert_eq!(zfs.count(), 0, "{os}");
+        let p = refused_disks(&planned_on(&v, disk));
+        assert!(p.iter().all(|p| !p.text.contains("ZFS pool")), "{os}: {p:?}");
+    }
+}
+
 /// Such a pool and one that wasn't imported, on LVs of one disk: each has its
 /// own refusal, and --accept-empty for one doesn't answer the other's.
 #[test]
 fn a_kept_pool_and_one_not_imported_are_each_accepted_alone() {
-    const ZFS: &str = "6a898cc3-1dd2-11b2-99a6-080020736631";
     let t = kdelinux::kdelinux_tree(true);
     let on = |cfg: &Value| zfs::pack::vdev(64 * MIB, cfg);
     let old = on(&pool("old", 888, 1, "mapper/nas-old"));
@@ -386,12 +526,11 @@ fn a_kept_pool_and_one_not_imported_are_each_accepted_alone() {
 fn a_namesake_on_the_system_disk_does_not_keep_the_disk_in() {
     let t = kdelinux::kdelinux_tree(true);
     tank_disk(&t, true);
-    let ty = "6a898cc3-1dd2-11b2-99a6-080020736631";
     extra_of(
         &t,
         "nvme0n1",
         None,
-        [ty, "zfs"],
+        [ZFS, "zfs"],
         &label(888, 1, "nvme0n1p3"),
     );
     let r = with_tank(kdelinux::kdelinux_runner(), "mapper/nas-share");

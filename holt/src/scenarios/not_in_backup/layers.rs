@@ -521,3 +521,56 @@ fn an_unmounted_lv_of_an_ordinary_system_is_said_as_before() {
     let note = "nas/data: its ext4 is made anew and stays empty: it was mounted nowhere when the dump was made (a running container's is mounted in the container alone), so no backup of files has what was on it; back that up another way";
     assert!(load(&v, &on, &args).1.contains(note));
 }
+
+/// So is an imported ZFS pool, on any disk: `--accept-empty` takes any name of
+/// what it is on, and then load makes it, empty.
+#[test]
+fn a_pool_on_layers_beside_an_own_tree_is_refused_until_accepted() {
+    for on in EVERY {
+        for (os, disk, t) in that_take_extra() {
+            let (mib, node) = match on {
+                Lv | LvInLuks => (44, "mapper/mvg-mine"),
+                LuksOnLv | LuksInLuks => (41, "mapper/mine"),
+                Md => (60, "md0"),
+            };
+            let img = zfs::pack::vdev(mib * MIB, &pool("tank", 777, 0, node));
+            let dev = on.put(&t, disk, &img, None);
+            let v = dump_of_os_with(os, &t, imported("tank", 777, node));
+            let what = format!("{os} {on:?}");
+            assert_eq!(dump_refused(&v), None, "{what}");
+            let (name, _, names, _) = on.said();
+            let said = super::super::refusals(&v);
+            let of_it = said.iter().filter(|(w, accept)| {
+                w.contains(&format!("the ZFS pool tank on {name}, which was imported"))
+                    && w.ends_with(&format!(" unless given --accept-empty {name}"))
+                    && accept.as_deref() == Some("--accept-empty")
+            });
+            assert_eq!(of_it.count(), 1, "{what}: {said:?}");
+            let disks = [(disk, "vdc")];
+            let new = ["--map".to_string(), format!("{disk}=vdc")];
+            for (it, args) in [
+                (itself(&t, &disks), in_place(&disks)),
+                (rescue(&["vdc"]), new.to_vec()),
+            ] {
+                let of_it = |more: &[&str]| {
+                    let mut p = problems(&v, &it, &args, more);
+                    p.retain(|p| p.code == ProblemCode::DiskNotInBackup);
+                    p.len()
+                };
+                assert_eq!(of_it(&[]), 1, "{what} {args:?}");
+                for name in names.iter().chain([&dev.as_str()]) {
+                    assert_eq!(of_it(&["--accept-empty", name]), 0, "{what} {name}");
+                    let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    args.extend(["--accept-empty", name]);
+                    let (code, text) = load(&v, &it, &args);
+                    if os == "KDE Linux" {
+                        assert_eq!(code, EXIT_OK, "{what} {name}: {text}");
+                        assert!(text.contains("zpool create"), "{what} {name}: {text}");
+                    } else {
+                        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{what} {name}: {text}");
+                    }
+                }
+            }
+        }
+    }
+}

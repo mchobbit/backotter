@@ -15,13 +15,7 @@ use std::cell::OnceCell;
 
 pub mod used;
 
-/// The most of the first FAT this reads into memory (a 256 MiB FAT16 has
-/// 128 KiB of it; a FAT32 of 2 TiB with 32 KiB clusters 256 MiB).
-const FAT_MAX: u64 = 16 << 20;
-
-/// The most entries one directory may have here: a directory read stops
-/// with an error past it.
-pub const DIR_ENTRIES_MAX: usize = 16384;
+// --- The volume --------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -30,20 +24,8 @@ pub enum Kind {
     Fat32,
 }
 
-/// A file or directory in a directory.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Entry {
-    /// Its long name, or its short one (`NAME.EXT`, lower-cased as the
-    /// entry's case flags say).
-    pub name: String,
-    pub dir: bool,
-    /// Its first cluster (0 for an empty file).
-    pub cluster: u32,
-    /// Its size in bytes (0 for a directory).
-    pub size: u32,
-}
-
-/// An open FAT volume.
+/// An open FAT volume.  On the disk: the reserved sectors (the boot sector
+/// first), the FATs, FAT12/16's root directory, the data clusters.
 pub struct Volume<'a> {
     src: &'a dyn ByteSource,
     pub kind: Kind,
@@ -52,14 +34,19 @@ pub struct Volume<'a> {
     /// The boot sector's label, trailing spaces dropped.
     pub boot_label: Option<String>,
     cluster_bytes: u64,
+    /// The first FAT's offset.
     fat_start: u64,
+    /// The size of each FAT.
     fat_bytes: u64,
     /// FAT12/16's fixed root directory: its offset and size.
     root: (u64, u64),
+    /// FAT32's root directory: its first cluster (0 on FAT12/16).
     root_cluster: u32,
+    /// The offset of cluster 2, the first there is.
     data_start: u64,
     /// How many data clusters there are (2 to clusters + 1 are valid).
     clusters: u32,
+    /// The first FAT, or why it can't be had, once it has been asked for.
     fat: OnceCell<Result<Vec<u8>, String>>,
 }
 
@@ -67,87 +54,87 @@ impl<'a> Volume<'a> {
     /// The volume on SRC, from its boot sector.  An error says why it isn't
     /// a FAT file system this can read.
     pub fn open(src: &'a dyn ByteSource) -> Result<Self, String> {
-        let b = src
+        // autorewritten
+        let boot = src
             .read_exact_at(0, 512)
             .ok_or("its first sector can't be read")?;
-        if b[510] != 0x55 || b[511] != 0xaa || !(b[0] == 0xeb || b[0] == 0xe9) {
+        if !matches!(boot[0], 0xeb | 0xe9) || boot[510..] != [0x55, 0xaa] {
             return Err("no FAT boot sector".into());
         }
-        let bps = u64::from(le16(&b, 11));
-        let spc = u64::from(u8_at(&b, 13));
-        let reserved = u64::from(le16(&b, 14));
-        let fats = u64::from(u8_at(&b, 16));
-        let root_entries = u64::from(le16(&b, 17));
-        let total16 = u64::from(le16(&b, 19));
-        let fatsz16 = u64::from(le16(&b, 22));
-        let total32 = u64::from(le32(&b, 32));
-        if !matches!(bps, 512 | 1024 | 2048 | 4096)
-            || spc == 0
-            || !spc.is_power_of_two()
-            || reserved == 0
-            || fats == 0
-            || fats > 4
+        // Its fields, by offset.  In 64 bits, no sum or product below overflows.
+        let byte = |at| u64::from(u8_at(&boot, at));
+        let word = |at| u64::from(le16(&boot, at));
+        let dword = |at| u64::from(le32(&boot, at));
+
+        let sector_bytes = word(11);
+        let cluster_sectors = byte(13);
+        let reserved_sectors = word(14);
+        let fats = byte(16);
+        let root_entries = word(17);
+        if !matches!(sector_bytes, 512 | 1024 | 2048 | 4096)
+            || !cluster_sectors.is_power_of_two()
+            || reserved_sectors == 0
+            || !(1..=4).contains(&fats)
         {
             return Err("its boot sector's geometry isn't FAT's".into());
         }
-        let fatsz = if fatsz16 != 0 {
-            fatsz16
-        } else {
-            u64::from(le32(&b, 36))
-        };
-        let total = if total16 != 0 { total16 } else { total32 };
-        if fatsz == 0 || total == 0 {
+
+        // Each size has a 16-bit field, and a 32-bit one used when that is 0.
+        // Only FAT32 gives its FAT's size in 32 bits.
+        let is_fat32 = word(22) == 0;
+        let fat_sectors = if is_fat32 { dword(36) } else { word(22) };
+        let total_sectors = if word(19) == 0 { dword(32) } else { word(19) };
+        if fat_sectors == 0 || total_sectors == 0 {
             return Err("its boot sector gives no FAT size or no size".into());
         }
-        let root_sectors = (root_entries * 32).div_ceil(bps);
-        let meta = reserved + fats * fatsz + root_sectors;
-        let clusters = total
-            .checked_sub(meta)
-            .ok_or("its FATs are bigger than the volume")?
-            / spc;
-        let kind = if fatsz16 == 0 {
-            Kind::Fat32
-        } else if clusters < 4085 {
-            Kind::Fat12
-        } else {
-            Kind::Fat16
-        };
-        if total * bps > src.size() {
+
+        let first_root_sector = reserved_sectors + fats * fat_sectors;
+        let root_sectors = (root_entries * 32).div_ceil(sector_bytes);
+        let first_data_sector = first_root_sector + root_sectors;
+        let data_sectors = total_sectors
+            .checked_sub(first_data_sector)
+            .ok_or("its FATs are bigger than the volume")?;
+        let volume_bytes = total_sectors * sector_bytes;
+        if volume_bytes > src.size() {
             return Err(format!(
-                "its boot sector says {} bytes, and the partition has {}",
-                total * bps,
+                "its boot sector says {volume_bytes} bytes, and the partition has {}",
                 src.size()
             ));
         }
-        let clusters = u32::try_from(clusters).map_err(|_| "too many clusters".to_string())?;
-        if clusters == 0 || clusters > 0x0fff_fff5 {
+        let Ok(clusters @ 1..=0x0fff_fff5) = u32::try_from(data_sectors / cluster_sectors) else {
             return Err("no data clusters, or more than FAT32 has".into());
-        }
-        let (serial, boot_label) = boot_ids(&b);
-        let entry_bits = match kind {
-            Kind::Fat12 => 12,
-            Kind::Fat16 => 16,
-            Kind::Fat32 => 32,
         };
+
+        let (kind, entry_bits) = match clusters {
+            _ if is_fat32 => (Kind::Fat32, 32),
+            ..4085 => (Kind::Fat12, 12),
+            _ => (Kind::Fat16, 16),
+        };
+        let fat_bytes = fat_sectors * sector_bytes;
         // The FAT itself must hold an entry for every cluster.
-        if fatsz * bps * 8 < (u64::from(clusters) + 2) * entry_bits {
+        if fat_bytes * 8 < (u64::from(clusters) + 2) * entry_bits {
             return Err("its FAT is too small for its clusters".into());
         }
+
+        let (serial, boot_label) = boot_ids(&boot);
         Ok(Volume {
             src,
             kind,
             serial,
             boot_label,
-            cluster_bytes: bps * spc,
-            fat_start: reserved * bps,
-            fat_bytes: fatsz * bps,
-            root: ((reserved + fats * fatsz) * bps, root_sectors * bps),
-            root_cluster: if kind == Kind::Fat32 {
-                le32(&b, 44) & 0x0fff_ffff
+            cluster_bytes: cluster_sectors * sector_bytes,
+            fat_start: reserved_sectors * sector_bytes,
+            fat_bytes,
+            root: (
+                first_root_sector * sector_bytes,
+                root_sectors * sector_bytes,
+            ),
+            root_cluster: if is_fat32 {
+                le32(&boot, 44) & 0x0fff_ffff
             } else {
                 0
             },
-            data_start: meta * bps,
+            data_start: first_data_sector * sector_bytes,
             clusters,
             fat: OnceCell::new(),
         })
@@ -161,21 +148,43 @@ impl<'a> Volume<'a> {
 
     /// The root directory's volume-label entry, the label people see.
     pub fn dir_label(&self) -> Option<String> {
-        let raw = self.root_bytes().ok()?;
-        for e in raw.chunks_exact(32) {
-            match e[0] {
-                0x00 => return None,
-                0xe5 => continue,
-                _ => {}
-            }
-            let attr = e[11];
-            if attr & 0x0f != 0x0f && attr & 0x08 != 0 && attr & 0x10 == 0 {
-                return crate::bytes::label(&e[..11]);
-            }
-        }
-        None
+        // By its attributes: a label, not a directory, and not a piece of a
+        // long name, which has all of the low four.
+        let is_label = |attr: u8| attr & 0x18 == 0x08 && attr & 0x0f != 0x0f;
+        self.root_bytes()
+            .ok()?
+            .chunks_exact(32)
+            // A first byte of 0 ends the directory; 0xe5 marks a deleted entry.
+            .take_while(|entry| entry[0] != 0)
+            .find(|entry| entry[0] != 0xe5 && is_label(entry[11]))
+            .and_then(|entry| crate::bytes::label(&entry[..11]))
     }
+}
 
+/// A FAT boot sector B's volume serial and label, from its extended boot
+/// record: at FAT32's offsets when it gives no 16-bit FAT size (as
+/// `Volume::open` tells FAT32), else FAT12/16's.  None for each without
+/// the record's signature.  For a reader of the first sector only.
+pub fn boot_ids(b: &[u8]) -> (Option<u32>, Option<String>) {
+    let record = if le16(b, 22) == 0 { 64 } else { 36 };
+    if u8_at(b, record + 2) != 0x29 {
+        return (None, None);
+    }
+    let serial = le32(b, record + 3);
+    let label = crate::bytes::label(sub(b, record + 7, 11));
+    (Some(serial), label)
+}
+
+// --- Clusters ----------------------------------------------------------------
+
+/// The most of the first FAT this reads into memory (a 256 MiB FAT16 has
+/// 128 KiB of it; a FAT32 of 2 TiB with 32 KiB clusters 256 MiB).
+const FAT_MAX: u64 = 16 << 20;
+
+/// The most `read_chain` reads at once.
+const RUN_MAX: usize = 1 << 20;
+
+impl Volume<'_> {
     fn fat(&self) -> Result<&[u8], String> {
         let r = self.fat.get_or_init(|| {
             let need = match self.kind {
@@ -293,7 +302,41 @@ impl<'a> Volume<'a> {
             .read_exact_at(self.root.0, self.root.1 as usize)
             .ok_or_else(|| "the root directory can't be read".to_string())
     }
+}
 
+/// CHAIN as runs of adjacent clusters (the first, how many), each at most
+/// MAX long.
+fn runs(chain: &[u32], max: u32) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for &c in chain {
+        match out.last_mut() {
+            Some((s, n)) if *n < max && u64::from(*s) + u64::from(*n) == u64::from(c) => *n += 1,
+            _ => out.push((c, 1)),
+        }
+    }
+    out
+}
+
+// --- Directories and files ---------------------------------------------------
+
+/// The most entries one directory may have here: a directory read stops
+/// with an error past it.
+pub const DIR_ENTRIES_MAX: usize = 16384;
+
+/// A file or directory in a directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// Its long name, or its short one (`NAME.EXT`, lower-cased as the
+    /// entry's case flags say).
+    pub name: String,
+    pub dir: bool,
+    /// Its first cluster (0 for an empty file).
+    pub cluster: u32,
+    /// Its size in bytes (0 for a directory).
+    pub size: u32,
+}
+
+impl Volume<'_> {
     /// The entries of directory DIR (the root when None), without `.`,
     /// `..`, deleted entries and the volume label.  Err when DIR isn't a
     /// directory, or is one at cluster 0 or 1 (damaged), or its chain is
@@ -415,37 +458,6 @@ impl<'a> Volume<'a> {
     }
 }
 
-/// The most `read_chain` reads at once.
-const RUN_MAX: usize = 1 << 20;
-
-/// CHAIN as runs of adjacent clusters (the first, how many), each at most
-/// MAX long.
-fn runs(chain: &[u32], max: u32) -> Vec<(u32, u32)> {
-    let mut out: Vec<(u32, u32)> = Vec::new();
-    for &c in chain {
-        match out.last_mut() {
-            Some((s, n)) if *n < max && u64::from(*s) + u64::from(*n) == u64::from(c) => *n += 1,
-            _ => out.push((c, 1)),
-        }
-    }
-    out
-}
-
-/// A FAT boot sector B's volume serial and label, from its extended boot
-/// record: at FAT32's offsets when it gives no 16-bit FAT size (as
-/// `Volume::open` tells FAT32), else FAT12/16's.  None for each without
-/// the record's signature.  For a reader of the first sector only.
-pub fn boot_ids(b: &[u8]) -> (Option<u32>, Option<String>) {
-    let ebr = if le16(b, 22) == 0 { 64 } else { 36 };
-    if u8_at(b, ebr + 2) != 0x29 {
-        return (None, None);
-    }
-    (
-        Some(le32(b, ebr + 3)),
-        crate::bytes::label(sub(b, ebr + 7, 11)),
-    )
-}
-
 /// The long name the pieces before SHORT spell, when they are whole: in
 /// order from the last, numbered down to 1, each with SHORT's checksum.
 fn long_name(pieces: &[(u8, [u16; 13], u8)], short: &[u8]) -> Option<String> {
@@ -492,6 +504,8 @@ fn short_name(s: &[u8], flags: u8) -> String {
         format!("{base}.{ext}")
     }
 }
+
+// --- Images for tests --------------------------------------------------------
 
 /// FAT images for tests: FAT16 laid out as `mkfs.fat -F 16` does
 /// (512-byte sectors, 4 sectors a cluster, 512 root entries), FAT12 and
@@ -750,6 +764,8 @@ pub mod testimg {
         }
     }
 }
+
+// --- Tests -------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

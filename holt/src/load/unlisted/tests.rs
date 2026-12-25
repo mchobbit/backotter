@@ -1415,7 +1415,10 @@ fn a_line_of_a_second_device_whose_subvolume_was_gone() {
     arr(&mut v, &["storage", "disks", "0", "partitions"])[1].put("content", c);
     arr(&mut v, &["storage", "fstab"]).retain(|l| l.get_str("type") != Some("swap"));
     arr(&mut v, &["storage", "btrfs", "0", "devices"]).push("vda2".into());
-    for (opts, gone) in [("nofail,subvol=@old", true), ("nofail,subvol=@data", false)] {
+    for (opts, gone) in [
+        ("nofail,subvol=@old", true),
+        ("x-systemd.automount,subvol=@data", false),
+    ] {
         let mut v = v.clone();
         dm1_line(&mut v, "/mnt/old", "btrfs", opts);
         let l = arr(&mut v, &["storage", "fstab"]).last_mut().unwrap();
@@ -1537,8 +1540,9 @@ fn a_line_whose_subvolume_may_be_there_isnt_taken_for_gone() {
         ("renamed, hidden", &hidden, "nofail,subvol=@old"),
     ] {
         let auto = format!("x-systemd.automount,{opts}");
-        let is_renamed = what == "renamed";
-        for (opts, is_mounted) in [(&auto[..], true), (opts, is_renamed)] {
+        // (Where it was hidden, the backup has what is below.)
+        let was_seen = what.starts_with("renamed") && what != "renamed, hidden";
+        for (opts, is_mounted) in [(&auto[..], true), (opts, was_seen)] {
             for ty in ["btrfs", "auto"] {
                 let mut v = v.clone();
                 dm1_line(&mut v, "/mnt/old", ty, opts);

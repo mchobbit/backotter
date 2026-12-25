@@ -862,7 +862,7 @@ mod sys {
             flags: c_int,
         ) -> c_int;
         pub(super) fn lremovexattr(path: *const c_char, name: *const c_char) -> c_int;
-        pub(super) fn syscall(number: std::os::raw::c_long, ...) -> std::os::raw::c_long;
+        pub(super) fn syscall(number: c_long, ...) -> c_long;
     }
 }
 

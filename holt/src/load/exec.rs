@@ -10806,7 +10806,9 @@ mod tests {
             let step = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
                 let there = || kept.iter().filter(|f| t.p(f).exists()).count();
                 found.borrow_mut().get_or_insert_with(there);
-                kept.iter().for_each(|f| _ = t.file(f, "x"));
+                for f in &kept {
+                    t.file(f, "x");
+                }
                 if stops { Err("stopped".into()) } else { Ok(Vec::new()) }
             };
             let o = opts_of(&["--map", "vda=vdb", "--only", "boot", "--commit"]);
@@ -10840,7 +10842,9 @@ mod tests {
         };
         let put = |of: &str, files: &[&str]| {
             t.file(&status::kept_marker(), of);
-            files.iter().for_each(|f| _ = t.file(&format!("{RUN_DIR}/{f}"), "x"));
+            for f in files {
+                t.file(&format!("{RUN_DIR}/{f}"), "x");
+            }
         };
         put("layout a 2026\ntarget vda vdb\ntree /t\n", &["grub-meta", "atimes.before.gz"]);
         let said = boot();
@@ -10869,7 +10873,9 @@ mod tests {
             let (t, s, a, _) = two_restores(&format!("load-exec-new-tree-{name}"));
             let kept = ["atimes.before.gz", "lvm-devices.parent", "lvm-devices/f", "grub-meta"]
                 .map(|f| format!("{RUN_DIR}/{f}"));
-            kept.iter().for_each(|f| _ = t.file(f, "x"));
+            for f in &kept {
+                t.file(f, "x");
+            }
             let o = opts_of(&[
                 "--map", "vda=vdb", "--erase", "/dev/vdb", "--repo", "/srv/r",
                 "--password-file", "/k/pw", "--only", name, "--commit",

@@ -12341,6 +12341,9 @@ fn unresolved_fstab_fallback_only_where_it_is_the_mount() {
     for (opts, root, mounted) in [
         ("subvol=@home", "/@home", true),
         ("subvol=/@home", "/@home", true),
+        (r#"subvol=\"@home\""#, "/@home", true),
+        ("subvol=@old,subvol=@home", "/@home", true),
+        ("subvol=@old,subvol=@home", "/@old", false),
         ("noatime,subvol=@home", "/@old", false),
         ("subvol=@home", "/", false),
         ("subvolid=257", "/@home", false),

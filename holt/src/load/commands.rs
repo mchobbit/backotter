@@ -14,6 +14,7 @@ use super::target::Mapping;
 use super::{Options, RUN_DIR, Stage, shell_quote};
 use crate::json::Value;
 use crate::keylink;
+use crate::mounts::last_value;
 use crate::redact::address;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -10207,11 +10208,7 @@ impl Builder<'_> {
             }
             // fstab's \040 decoded, as libmount does (audit records-2).
             let o = crate::mounts::unescape(&s(e, "options").unwrap_or_default());
-            names.extend(
-                o.split(',')
-                    .filter_map(|x| x.strip_prefix("subvol="))
-                    .map(strip),
-            );
+            names.extend(last_value(&o, "subvol=").map(strip));
         }
         names.extend(
             fs.get("mounted_subvolumes")
@@ -10707,15 +10704,11 @@ impl Builder<'_> {
                 });
                 // fstab's \040 decoded, as libmount does (audit records-2).
                 let o = crate::mounts::unescape(&s(e, "options").unwrap_or_default());
-                let opt = |k: &str| {
-                    o.split(',')
-                        .find_map(|x| x.strip_prefix(k).map(str::to_string))
-                };
                 let subvol = match (
-                    opt("subvol="),
-                    opt("subvolid=").and_then(|i| i.parse().ok()),
+                    last_value(&o, "subvol="),
+                    last_value(&o, "subvolid=").and_then(|i| i.parse().ok()),
                 ) {
-                    (Some(p), _) => Some(strip(&p)),
+                    (Some(p), _) => Some(strip(p)),
                     (None, Some(id)) => by_id(id),
                     // transactional-update's /: the booted slot, which the
                     // mount stage mounts (a pending update's default isn't).
@@ -11487,8 +11480,7 @@ impl Builder<'_> {
             return None;
         }
         let opts = crate::mounts::unescape(&s(e, "options").unwrap_or_default());
-        let subvol = opts.split(',').find_map(|o| o.strip_prefix("subvol="));
-        let root = match subvol {
+        let root = match last_value(&opts, "subvol=") {
             Some(v) => format!("/{}", v.trim_start_matches('/')),
             None if opts.split(',').any(|o| o.starts_with("subvolid=")) => return None,
             None => "/".to_string(),

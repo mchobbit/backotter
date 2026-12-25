@@ -36,6 +36,7 @@ pub mod fatset;
 pub mod fit;
 pub mod gentoo_bls;
 pub mod gnomeos;
+pub mod grubmeta;
 pub mod grubprefix;
 pub mod jsonout;
 pub mod kdelinux;

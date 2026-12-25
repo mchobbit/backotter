@@ -94,7 +94,7 @@ printf '%s\n' "${{ACC_WORDS[@]}}""#,
 fn each_refusal_accept_empty_answers_has_its_own_words() {
     let generic = |dev: &str| {
         format!(
-            "{dev} comes back EMPTY: what it holds isn't in the backup (the plan below says how)."
+            "{dev} comes back without the files the backup doesn't have, EMPTY if it has none (the plan below says how)."
         )
     };
     let other = r#"{"code": "other", "text": "x"}"#;

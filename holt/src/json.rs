@@ -23,13 +23,14 @@ pub enum Value {
 
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
+        // autorewritten
         match (self, other) {
             (Self::Null, Self::Null) => true,
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::Int(a), Self::Int(b)) => a == b,
             (Self::UInt(a), Self::UInt(b)) => a == b,
             (Self::Int(a), Self::UInt(b)) | (Self::UInt(b), Self::Int(a)) => {
-                u64::try_from(*a).is_ok_and(|a| a == *b)
+                u64::try_from(*a) == Ok(*b)
             }
             (Self::Float(a), Self::Float(b)) => a == b,
             (Self::Str(a), Self::Str(b)) => a == b,
@@ -41,6 +42,8 @@ impl PartialEq for Value {
 }
 
 impl Value {
+    /// The value of KEY (the first, if it is there twice) when this is an
+    /// object that has it.
     pub fn get(&self, key: &str) -> Option<&Self> {
         match self {
             Self::Obj(kv) => kv.iter().find(|(k, _)| k == key).map(|(_, v)| v),
@@ -50,19 +53,13 @@ impl Value {
 
     /// `get` along a path of keys and array indexes ("partitions", "0", "uuid").
     pub fn at(&self, path: &[&str]) -> Option<&Self> {
-        let mut v = self;
-        for p in path {
-            v = match v {
-                Self::Arr(a) => a.get(p.parse::<usize>().ok()?)?,
-                Self::Obj(_) => v.get(p)?,
-                _ => return None,
-            };
-        }
-        Some(v)
+        path.iter().try_fold(self, |v, step| match v {
+            Self::Arr(a) => a.get(step.parse::<usize>().ok()?),
+            _ => v.get(step),
+        })
     }
 
-    /// `get`, for writing: the value of KEY (its first, as `get` reads)
-    /// when this is an object that has it.
+    /// `get`, for writing.
     pub fn get_mut(&mut self, key: &str) -> Option<&mut Self> {
         match self {
             Self::Obj(kv) => kv.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v),
@@ -70,29 +67,22 @@ impl Value {
         }
     }
 
-    /// `at`, for writing: the value along PATH (keys and array indexes).
+    /// `at`, for writing.
     pub fn at_mut(&mut self, path: &[&str]) -> Option<&mut Self> {
-        let mut v = self;
-        for p in path {
-            v = match v {
-                Self::Arr(a) => a.get_mut(p.parse::<usize>().ok()?)?,
-                Self::Obj(_) => v.get_mut(p)?,
-                _ => return None,
-            };
-        }
-        Some(v)
+        path.iter().try_fold(self, |v, step| match v {
+            Self::Arr(a) => a.get_mut(step.parse::<usize>().ok()?),
+            _ => v.get_mut(step),
+        })
     }
 
     /// Sets KEY of an object as `Obj::put` does: an earlier value of KEY is
     /// replaced in place, else KEY is added at the end.  Nothing happens
     /// to a value that isn't an object.
     pub fn put(&mut self, key: &str, v: impl Into<Self>) {
-        if let Self::Obj(kv) = self {
-            let v = v.into();
-            match kv.iter_mut().find(|(k, _)| k == key) {
-                Some(slot) => slot.1 = v,
-                None => kv.push((key.to_string(), v)),
-            }
+        if let Some(old) = self.get_mut(key) {
+            *old = v.into();
+        } else if let Self::Obj(kv) = self {
+            kv.push((key.to_string(), v.into()));
         }
     }
 
@@ -106,7 +96,7 @@ impl Value {
     pub fn as_u64(&self) -> Option<u64> {
         match *self {
             Self::UInt(n) => Some(n),
-            Self::Int(n) if n >= 0 => Some(n as u64),
+            Self::Int(n) => u64::try_from(n).ok(),
             _ => None,
         }
     }
@@ -114,7 +104,7 @@ impl Value {
     pub fn as_i64(&self) -> Option<i64> {
         match *self {
             Self::Int(n) => Some(n),
-            Self::UInt(n) if n <= i64::MAX as u64 => Some(n as i64),
+            Self::UInt(n) => i64::try_from(n).ok(),
             _ => None,
         }
     }
@@ -168,18 +158,13 @@ impl Value {
     /// one: numbers only.
     pub fn get_u64_lenient(&self, key: &str) -> Option<u64> {
         match self.get(key)? {
-            // from_str_radix takes a '+' too: "0x+1f" isn't a spelling.
-            Self::Str(t) => t.strip_prefix("0x").map_or_else(
-                || t.parse().ok(),
-                |h| {
-                    if h.bytes().all(|c| c.is_ascii_hexdigit()) {
-                        u64::from_str_radix(h, 16).ok()
-                    } else {
-                        None
-                    }
-                },
-            ),
-            x => x.as_u64(),
+            Self::Str(text) => match text.strip_prefix("0x") {
+                // from_str_radix takes a '+' too: "0x+1f" isn't a spelling.
+                Some(hex) if hex.starts_with('+') => None,
+                Some(hex) => u64::from_str_radix(hex, 16).ok(),
+                None => text.parse().ok(),
+            },
+            other => other.as_u64(),
         }
     }
 
@@ -208,39 +193,17 @@ impl Value {
             .and_then(Self::as_array)
             .map_or(&[], Vec::as_slice)
     }
-
-    /// The report's layout: two-space indents, and arrays of scalars that fit
-    /// on one line kept on one line.
-    pub fn pretty(&self) -> String {
-        let mut out = String::new();
-        write_value(self, 0, &mut out);
-        out.push('\n');
-        out
-    }
-
-    pub fn compact(&self) -> String {
-        let mut out = String::new();
-        write_compact(self, &mut out);
-        out
-    }
 }
 
-macro_rules! from_uint {
-    ($($t:ty),*) => {$(
+macro_rules! from_integers {
+    ($variant:ident($wide:ty): $($t:ty),*) => {$(
         impl From<$t> for Value {
-            fn from(n: $t) -> Value { Value::UInt(n as u64) }
+            fn from(n: $t) -> Self { Self::$variant(n as $wide) }
         }
     )*};
 }
-macro_rules! from_int {
-    ($($t:ty),*) => {$(
-        impl From<$t> for Value {
-            fn from(n: $t) -> Value { Value::Int(n as i64) }
-        }
-    )*};
-}
-from_uint!(u8, u16, u32, u64, usize);
-from_int!(i8, i16, i32, i64);
+from_integers!(UInt(u64): u8, u16, u32, u64, usize);
+from_integers!(Int(i64): i8, i16, i32, i64);
 
 impl From<bool> for Value {
     fn from(b: bool) -> Self {
@@ -321,6 +284,23 @@ impl Obj {
     }
     pub fn build(self) -> Value {
         Value::Obj(self.0)
+    }
+}
+
+impl Value {
+    /// The report's layout: two-space indents, and arrays of scalars that fit
+    /// on one line kept on one line.
+    pub fn pretty(&self) -> String {
+        let mut out = String::new();
+        write_value(self, 0, &mut out);
+        out.push('\n');
+        out
+    }
+
+    pub fn compact(&self) -> String {
+        let mut out = String::new();
+        write_compact(self, &mut out);
+        out
     }
 }
 

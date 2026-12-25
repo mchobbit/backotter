@@ -8803,6 +8803,7 @@ mod tests {
         let t = Tree::new("load-exec-asks");
         let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
         let over = secondview::Over {
+            place: secondview::tests::place("/opt", "tmpfs"),
             at: "/opt".into(),
             views: vec!["/top/opt".into()],
             globs: vec!["!/opt".into(), "!/opt/**".into()],

@@ -362,7 +362,7 @@ impl<'t> Backup<'t> {
             sources: sources.map(str::to_string).collect(),
             over: crate::covered::places_over(v)
                 .into_iter()
-                .map(|(p, _)| p)
+                .map(|o| o.at)
                 .collect(),
             is_older: crate::covered::is_older(v),
         }
@@ -1200,6 +1200,105 @@ fn files_under_a_memory_filesystem_come_back_once() {
         "{:?}",
         b.stage(Stage::Restore)
     );
+}
+
+/// Such a mount that another one hid shows others' files in the backup, or what it
+/// shows is left out as that other one's: it isn't asked for them.  If there is no
+/// other, the place itself comes back.
+#[test]
+fn others_files_arent_taken_for_those_under_a_memory_filesystem() {
+    let t = machine();
+    for v in ["/mnt/x", "/opt/w"] {
+        t.file(&format!("{v}/@a/in/f"), "");
+    }
+    let (home, x, w) = (
+        ('b', "/@a", "/home"),
+        ('b', "/", "/mnt/x"),
+        ('b', "/", "/opt/w"),
+    );
+    let (disk, over_x) = (('k', "/", "/mnt/x"), ('k', "/", "/mnt"));
+    let (memory, w_too) = (('t', "/", "/home/in"), ('b', "/@a", "/opt/w"));
+    t.file("/opt/w/in/f", "");
+    let its = |views: &[&str]| {
+        views
+            .iter()
+            .map(|v| format!("{v}/@a/in"))
+            .collect::<Vec<_>>()
+    };
+    let top = subvol_line("/", "/mnt/x");
+    for (line, mounts, views) in [
+        // The disk goes back to /mnt/x, and the btrfs' mount there and any second
+        // one of it are left out.
+        ("/mnt/x", vec![home, disk, x, w, memory], vec![]),
+        ("/mnt/x", vec![home, disk, x, memory], vec![]),
+        ("/mnt/x", vec![home, x, w, memory], vec![]),
+        // The disk alone was at /mnt/x, or above it, over the btrfs' mount.
+        ("/mnt/x", vec![home, disk, w, memory], its(&["/opt/w"])),
+        ("/mnt", vec![home, x, over_x, w, memory], its(&["/opt/w"])),
+        ("/mnt", vec![home, x, w_too, memory, over_x], vec![]),
+        ("", vec![home, x, over_x, w, memory], its(&["/opt/w"])),
+        ("", vec![home, x, w, memory], its(&["/mnt/x", "/opt/w"])),
+    ] {
+        let lines = match line {
+            "" => top.clone() + &subvol_line("/", "/opt/w"),
+            "/mnt" => fstab_line(0x66, "/mnt") + &top,
+            at => fstab_line(0x66, at),
+        };
+        let lines = subvol_line("/@a", "/home") + &lines;
+        let b = planned_with(&dump_with(&t, &(lines, &mounts)), &["--repo", "/r"]);
+        assert!(b.problems.is_empty(), "{mounts:?} {:?}", b.problems);
+        let asks = b.stage(Stage::Restore).iter().filter(|c| c.asks);
+        let mut asked: Vec<String> = asks
+            .flat_map(|c| {
+                c.argv[13..]
+                    .iter()
+                    .step_by(2)
+                    .take(c.argv[12].parse().unwrap())
+            })
+            .cloned()
+            .collect();
+        asked.sort();
+        assert_eq!(asked, views, "{mounts:?}");
+        for script in ["echo f", "exit 1"] {
+            let globs = globs_by(
+                &b,
+                &format!("case $* in *:/) echo etc;; *) {script};; esac"),
+            );
+            let there = views.iter().filter(|v| !is_out(&globs, &format!("{v}/f")));
+            let is_back = !is_out(&globs, "/home/in/f");
+            let has = script == "echo f" && !views.is_empty();
+            assert_eq!(is_back, !has, "{mounts:?} {globs:?}");
+            assert!(
+                views.is_empty() || there.count() == 1,
+                "{mounts:?} {globs:?}"
+            );
+        }
+    }
+}
+
+/// Where a memory filesystem was over directories without a file, the dump says so.
+#[test]
+fn directories_alone_under_a_memory_filesystem_are_said_to_be() {
+    let t = machine();
+    let mounts = [
+        ('b', "/@a", "/srv"),
+        ('b', "/", "/mnt/x"),
+        ('t', "/", "/srv/data"),
+    ];
+    let lines = subvol_line("/@a", "/srv") + &subvol_line("/", "/mnt/x");
+    t.dir("/mnt/x/@a/data/d/e");
+    for is_bare in [true, false] {
+        if !is_bare {
+            t.file("/mnt/x/@a/data/d/e/f", "");
+        }
+        let v = dump_with(&t, &(lines.clone(), &mounts));
+        let over = crate::covered::places_over(&v);
+        assert_eq!(over.len(), 1);
+        assert_eq!(over[0].only_dirs, is_bare);
+        let b = planned_with(&v, &["--repo", "/r"]);
+        let mut asks = b.stage(Stage::Restore).iter().filter(|c| c.asks);
+        assert_eq!(asks.next().unwrap().argv[9].is_empty(), is_bare);
+    }
 }
 
 /// A line of fstab names the place where its filesystem was mounted in another way:

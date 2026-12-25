@@ -5,6 +5,7 @@
 //! commands.rs's.
 
 use super::secondview::Over;
+use crate::covered::PlaceOver;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A subvolume, as the layout lists it.
@@ -185,20 +186,20 @@ impl Plan {
     /// mount between) is one.  A glob without `!` means every path must be
     /// let through by one: the caller puts `**` first.
     ///
-    /// So do the places OVER, with where the dump saw the files of each: of more
-    /// aliases that show one, only the first is let through (`bare_views`), as the
-    /// same files restored twice fail on a symlink.
+    /// So do the places OVER (`Builder::over`'s): of more aliases that show one,
+    /// only the first of its views is let through, as the same files restored twice
+    /// fail on a symlink.
     pub fn alias_mount_point_globs(
         &self,
         mount_points: &[String],
-        over: &[(String, String)],
+        over: &[Over],
     ) -> Vec<String> {
-        let places = over.iter().map(|(p, _)| p.clone());
+        let places = over.iter().map(|o| o.at.clone());
         let all: Vec<String> = mount_points.iter().cloned().chain(places).collect();
         let mut bare = bare_mount_points(self.alias_mounts.iter(), &all);
-        for (p, seen_at) in over.iter().filter(|(p, _)| !mount_points.contains(p)) {
-            for other in self.bare_views(p, seen_at, &bare).iter().skip(1) {
-                bare.remove(other);
+        for o in over.iter().filter(|o| !mount_points.contains(&o.at)) {
+            for other in self.views(&o.at).filter(|v| *v != o.views[0]) {
+                bare.remove(&other);
             }
         }
         bare.iter()
@@ -226,19 +227,19 @@ impl Plan {
         all
     }
 
-    /// Those of the places OVER of `covered::mounted_over`, with where the dump saw
-    /// the files of each, whose files come back through an alias
-    /// (`alias_mount_point_globs`), if the backup has them there.  Then what it has
+    /// Those of the places OVER of `covered::mounted_over` whose files come back
+    /// through an alias (`alias_mount_point_globs`), if the backup has them there.  Then what it has
     /// at such a place itself is left out, its directory with it, by globs that go
     /// before all others.  It may be of the memory filesystem that was seen there,
     /// or be the same files a second time.  But what was mounted below it (one of
     /// MOUNT_POINTS) is restored all the same.
-    pub(crate) fn over(&self, over: &[(String, String)], mount_points: &[String]) -> Vec<Over> {
-        let places = over.iter().map(|(p, _)| p.clone());
+    pub(crate) fn over(&self, over: &[PlaceOver], mount_points: &[String]) -> Vec<Over> {
+        let places = over.iter().map(|o| o.at.clone());
         let all: Vec<String> = mount_points.iter().cloned().chain(places).collect();
         let bare = bare_mount_points(self.alias_mounts.iter(), &all);
-        let one = |(p, seen_at): &(String, String)| {
-            let views = self.bare_views(p, seen_at, &bare);
+        let one = |place: &PlaceOver| {
+            let p = &place.at;
+            let views = self.bare_views(p, &place.seen_at, &bare);
             let g = glob_literal(p);
             let mut globs = vec![format!("!{g}"), format!("!{g}/**")];
             let mut below = Vec::new();
@@ -247,9 +248,9 @@ impl Plan {
                 globs.extend([g.clone(), format!("{g}/**")]);
                 below.push(rest_of(m, p).trim_start_matches('/').to_string());
             }
-            let at = p.clone();
             let over = Over {
-                at,
+                place: place.clone(),
+                at: p.clone(),
                 views,
                 globs,
                 below,

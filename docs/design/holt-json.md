@@ -262,13 +262,16 @@ Read from the code, so the protocol is built on what's there.
   order and the sizes of its mounts.
 - `storage.mounted_over` (2026-12-24, Linux only, left out where empty): the
   mounts that no backup reads (a tmpfs, an overlay), over a directory whose
-  files another mount shows: `target`, `source`, `fstype`, `seen_at`
-  (holt/README.md).  For each that `load` restores from there, the restore stage
-  has an `archiver` command before the restore's own, which lists `seen_at` in the
-  snapshot, and then the other mounts of that btrfs that show the directory, and
+  files another mount shows: `target`, `source`, `fstype`, `seen_at`, and
+  `only_directories` (true, else left out) where that directory had only
+  directories in it (holt/README.md).  For each that `load` restores from there,
+  the restore stage has an `archiver` command before the restore's own, which lists
+  `seen_at` in the snapshot, and then the other mounts of that btrfs that show the directory, and
   changes `restore.globs` if one has files (load/secondview.rs).  Where none has, a
-  `warning` event says so (`source` `cmd`), and so for what the backup has at
-  `target` and not there: how many names, and the first five.  The command copies
+  `warning` event says so (`source` `cmd`), but not with `only_directories`; and
+  so for what the backup has at `target` and not there: how many names, and the
+  first five; not where `fstype` is tmpfs or ramfs and no file is at both, as that
+  was in memory.  The command copies
   nothing, so its `cmd` event has no `archiver` part, and it is none of `not_run`.
   A dry run doesn't run it: its figures are of a backup without those files at
   `seen_at`.

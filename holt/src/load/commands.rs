@@ -10310,7 +10310,7 @@ impl Builder<'_> {
         // (And what a memory filesystem was over: load/secondview.rs.)
         let over = crate::covered::places_over(&self.layout.v).into_iter();
         let mut mount_points = self.tree_mount_points();
-        mount_points.extend(over.map(|(p, _)| p));
+        mount_points.extend(over.map(|o| o.at));
         self.btrfs
             .values()
             .flat_map(|p| p.looped_mount_points(&mount_points))
@@ -11735,13 +11735,12 @@ impl Builder<'_> {
         // rest leave out after them stays out.
         // (And what a memory filesystem was over: load/secondview.rs.)
         let made = self.tree_mount_points();
-        let over_places = crate::covered::places_over(&self.layout.v);
+        let over = self.over(&made);
         let mut alias_mps: Vec<String> = self
             .btrfs
             .values()
-            .flat_map(|p| p.alias_mount_point_globs(&made, &over_places))
+            .flat_map(|p| p.alias_mount_point_globs(&made, &over))
             .collect();
-        let over = self.over(&made);
         let others: Vec<String> = super::secondview::other_views(&over).collect();
         let is_one_each = others.is_empty();
         alias_mps.extend(others);

@@ -251,6 +251,13 @@ fn by_directory(globs: &[String]) -> HashMap<String, (usize, bool)> {
     out
 }
 
+/// Whether GLOBS (`by_directory`'s) leave out what is in P: the last of all that
+/// have it says so.
+fn is_left_out(globs: &HashMap<String, (usize, bool)>, p: &str) -> bool {
+    let last = upwards(p).filter_map(|d| globs.get(d)).max();
+    last.is_some_and(|(_, is_out)| *is_out)
+}
+
 impl<'v> Landing<'v> {
     /// The place that the backup has P from; None: the dump doesn't tell whose
     /// files those are.
@@ -283,8 +290,7 @@ impl<'v> Landing<'v> {
         if let Some((at, own)) = nearest(&self.apart, p) {
             return Goes::On(at, Some(own.dir.at(from(p, at))));
         }
-        let last = upwards(p).filter_map(|d| self.globs.get(d)).max();
-        if last.is_some_and(|(_, is_out)| *is_out) {
+        if is_left_out(&self.globs, p) {
             return Goes::Out;
         }
         match nearest(&self.mounts, p) {
@@ -538,8 +544,8 @@ impl<'a> Builder<'a> {
     /// their order.
     /// (Those of `over` as if the backup has all of that, at the first place.)
     pub(super) fn tree_globs(&self, ms: &[(String, Cmd)]) -> Vec<String> {
-        let over = covered::places_over(&self.layout.v);
         let made: Vec<String> = ms.iter().map(|(p, _)| p.clone()).collect();
+        let over = self.over(&made);
         let mut globs: Vec<String> = self.btrfs.values().flat_map(Plan::globs).collect();
         let through = self.btrfs.values();
         let through = through
@@ -547,8 +553,14 @@ impl<'a> Builder<'a> {
             .collect();
         let through = let_through_in_order(&globs, through);
         globs.extend(through);
-        globs.splice(0..0, secondview::globs_of(&self.over(&made)));
-        globs.extend(self.left_out_pool_globs());
+        globs.splice(0..0, secondview::globs_of(&over));
+        globs.extend(self.later_globs());
+        globs
+    }
+
+    /// Those of them after the btrfs plans' own.
+    fn later_globs(&self) -> Vec<String> {
+        let mut globs = self.left_out_pool_globs();
         globs.extend(self.left_empty_globs());
         let reformat = self.layout.arr(&["load_reformat", "restore_globs"]).iter();
         globs.extend(reformat.filter_map(Value::as_str).map(str::to_string));
@@ -556,18 +568,55 @@ impl<'a> Builder<'a> {
         globs
     }
 
-    /// `Plan::over`, with MADE, the mount stage's mount points.
+    /// `Plan::over`, with MADE, the mount stage's mount points.  Without the views
+    /// that a later glob leaves out all the same, and those where the dump saw
+    /// something else than the place's directory (another mount hid that one, or it
+    /// wasn't mounted): what the backup has there are others' files.  A place
+    /// without any view left comes back as the backup has it.
     pub(super) fn over(&self, made: &[String]) -> Vec<Over> {
         let v = &self.layout.v;
         let over = covered::places_over(v);
         let all: BTreeSet<String> = backup_mount_points(v)
             .into_iter()
             .chain(made.iter().cloned())
-            .filter(|p| !over.iter().any(|(at, _)| at == p))
+            .filter(|p| !over.iter().any(|o| o.at == *p))
             .collect();
         let all: Vec<String> = all.into_iter().collect();
         let plans = self.btrfs.values();
-        plans.flat_map(|p| p.over(&over, &all)).collect()
+        let mut out: Vec<Over> = plans.flat_map(|p| p.over(&over, &all)).collect();
+        if out.is_empty() {
+            return out;
+        }
+        let later = by_directory(&self.later_globs());
+        let (places, unread) = self.places();
+        let entries = self.dumped.arr(&["storage", "mounts"]);
+        let hidden = Hidden::of(&self.dumped.v);
+        // The directory seen at V.  None: the dump doesn't tell, or (true) it was a
+        // memory filesystem's or the like.
+        let seen = |v: &str| {
+            let Some((at, place)) = nearest(&places, v) else {
+                return (None, false);
+            };
+            // (Or a mount that is no source of a backup.)
+            let other = || hidden.seen_at(entries, at).map(|e| self.dir_of(e));
+            let dir = match place {
+                Some(x) => (!x.in_doubt).then(|| x.dir.clone()),
+                None => other(),
+            };
+            let is_none = dir.is_none() && unread.contains(at);
+            (dir.map(|d| d.at(from(v, at))), is_none)
+        };
+        for o in &mut out {
+            let (its, _) = seen(&o.place.seen_at);
+            let is_others = |v: &String| {
+                let (there, is_none) = seen(v);
+                let is_other = its.is_some() && there.is_some() && there != its;
+                *v != o.place.seen_at && (is_none || is_other)
+            };
+            o.views.retain(|v| !is_left_out(&later, v) && !is_others(v));
+        }
+        out.retain(|o| !o.views.is_empty());
+        out
     }
 
     /// Notes on the files that were under a memory filesystem or an overlay, and
@@ -703,7 +752,7 @@ impl<'a> Builder<'a> {
         let covers = covers.chain(self.moved.iter().filter_map(|m| m.by.as_ref()));
         let covers = covers.filter(|c| !listed.contains(&(&c.target, &c.source)));
         let covers = covers.map(|c| (&c.target[..], true));
-        let covers = covers.chain(memory.iter().map(|(p, _)| (&p[..], true)));
+        let covers = covers.chain(memory.iter().map(|o| (&o.at[..], true)));
         // (Of what is on none of its disks, a share's directory say, no dump
         // records what hid it.  The order tells that.)
         let is_under = |e: &Value| {
@@ -1013,9 +1062,9 @@ impl<'a> Builder<'a> {
     /// nothing was mounted.
     fn instead(&self, landing: &Landing<'_>, x: &View<'_>) -> String {
         let all = covered::places_over(&self.layout.v);
-        let mut its = all.iter().filter(|(_, seen)| under_dir(&x.at, seen));
-        let its = its.find_map(|(at, seen)| {
-            let place = join(at, from(&x.at, seen));
+        let mut its = all.iter().filter(|o| under_dir(&x.at, &o.seen_at));
+        let its = its.find_map(|o| {
+            let place = join(&o.at, from(&x.at, &o.seen_at));
             landing
                 .is_back(&x.dir, &landing.goes(&place))
                 .then_some(place)

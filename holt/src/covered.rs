@@ -1054,6 +1054,7 @@ fn mounted_over(sys: &Sys, all: &[Mount], v: &Value) -> Vec<Value> {
         let look = |p: &Path| p.read_dir().is_ok_and(|mut d| d.next().is_some());
         sys.look_within(at, None, look) == Some(true)
     };
+    let is_bare = |at: &str| sys.look_within(at, None, only_directories) == Some(true);
     let mut out = Vec::new();
     for m in all {
         let is_none = mounts::is_layout_mount(m) || m.fstype == "autofs" || is_for_the_dump(m);
@@ -1084,18 +1085,64 @@ fn mounted_over(sys: &Sys, all: &[Mount], v: &Value) -> Vec<Value> {
             let one = one
                 .set("source", &m.source[..])
                 .set("fstype", &m.fstype[..]);
-            out.push(one.set("seen_at", at).build());
+            let bare = is_bare(&at);
+            let mut one = one.set("seen_at", at).build();
+            if bare {
+                one.put(ONLY_DIRECTORIES, true);
+            }
+            out.push(one);
         }
     }
     out
 }
 
-/// Where dump V has such mounts, and where the files below each are.
-pub(crate) fn places_over(v: &Value) -> Vec<(String, String)> {
+/// In an entry of those, true: the directory below had directories in it, and
+/// nothing else.
+const ONLY_DIRECTORIES: &str = "only_directories";
+
+/// Whether there is nothing but directories in DIR, at any depth.  (No other
+/// mount is below it; and what can't be read may be more.)
+fn only_directories(dir: &Path) -> bool {
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        let Ok(all) = d.read_dir() else {
+            return false;
+        };
+        for e in all {
+            match e.and_then(|e| Ok((e.file_type()?.is_dir(), e.path()))) {
+                Ok((true, p)) => dirs.push(p),
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+/// A place in a dump's `MOUNTED_OVER`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlaceOver {
+    pub at: String,
+    /// Where the files below it are.
+    pub seen_at: String,
+    /// The type of the mount there.
+    pub fstype: String,
+    /// There were no files below it, but directories.
+    pub only_dirs: bool,
+}
+
+/// Those of dump V.
+pub(crate) fn places_over(v: &Value) -> Vec<PlaceOver> {
+    let one = |m: &Value| {
+        let of = |k: &str| m.get_str(k).unwrap_or_default();
+        Some(PlaceOver {
+            at: trim(m.get_str("target")?).to_string(),
+            seen_at: trim(of("seen_at")).to_string(),
+            fstype: of("fstype").to_string(),
+            only_dirs: m.get(ONLY_DIRECTORIES) == Some(&Value::Bool(true)),
+        })
+    };
     let all = v.arr_at(&["storage", MOUNTED_OVER]).iter();
-    let of = |m: &Value, k: &str| m.get_str(k).map(|p| trim(p).to_string());
-    all.filter_map(|m| Some((of(m, "target")?, of(m, "seen_at").unwrap_or_default())))
-        .collect()
+    all.filter_map(one).collect()
 }
 
 /// In `storage`, true: the dump has looked for hidden mounts (`warn`), so that

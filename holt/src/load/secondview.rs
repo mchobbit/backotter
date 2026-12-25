@@ -13,7 +13,8 @@
 //! first, until one has files:
 //!   - one has: the globs for that go into the restore's glob file, and what the
 //!     place itself has beyond that is said in a warning, as it isn't restored;
-//!   - none has: the file stays as it is without them, and a warning says so;
+//!   - none has: the file stays as it is without them, and a warning says so, if
+//!     the dump saw any;
 //!   - it can't be told: the stage fails.
 //!
 //! Only that one, or else the first that is a directory, is let through: the same
@@ -31,10 +32,13 @@ use super::RUN_DIR;
 use super::commands::Cmd;
 use super::rawvol::{is_restic, snapshot_path};
 use super::shared::glob_literal;
+use crate::covered::PlaceOver;
 
 /// A place where such a one was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Over {
+    /// What the dump says of it.
+    pub place: PlaceOver,
     pub at: String,
     /// Where its files come back from: the first of these where the backup has any.
     pub views: Vec<String>,
@@ -87,13 +91,20 @@ fn listing(prefix: &[String], archiver: &str, snapshot: &str) -> Vec<String> {
 
 /// The script of `ask`: $1 RUN_DIR, $2 the place, $3 what goes before a path to name
 /// it in the snapshot, $4 the globs, $5 `Over::below` as a listing has it, $6 the
-/// warning that there are no files, $7 whose listing it is, $8 how many views; then
-/// each view and the globs that let it through; then the archiver's listing, up to
-/// the path.
+/// warning that there are no files, if any, $7 whose listing it is, $8 the type of
+/// what was mounted there, $9 how many views; then each view and the globs that let
+/// it through; then the archiver's listing, up to the path.
 ///
 /// `names` has a line for each name below $1: `d` or `f` (all else), and the path
-/// from there on, as the listing escapes it; or `x`, if $1 is no directory.
-const ASK: &str = r#"d=$1 at=$2 snap=$3 globs=$4 below=$5 none=$6 how=$7 n=$8; shift 8
+/// from there on, as the listing escapes it; or `x`, if $1 is no directory.  Its
+/// last line is a dot, which a full /run cuts off with some awks unsaid.  A listing
+/// goes straight into it, as one of a million files is too much for a small /run:
+/// the archiver's exit status comes by descriptor 3.
+///
+/// What was in a tmpfs or a ramfs is lost with it at any shutdown, and the plan's
+/// note says that it is left out: a warning only where the backup may be of a tree
+/// without it, which has the same files at both places.
+const ASK: &str = r#"d=$1 at=$2 snap=$3 globs=$4 below=$5 none=$6 how=$7 type=$8 n=$9; shift 9
 f=$d/restore.globs l=$d/restore.ls found= view= kept= drop=
 nl='
 '
@@ -105,6 +116,7 @@ tree() {
   esac
 }
 dir() { p=$1; shift $((1 + 2 * n)); "$@" "$snap$p"; }
+long() { p=$1; shift $((1 + 2 * n)); "$@" --long --numeric-uid-gid "$snap$p"; }
 names() {
   P=$1 HOW=$how awk '
     BEGIN { p = ENVIRON["P"]; k = gsub("/", "/", p); restic = ENVIRON["HOW"] == "restic" }
@@ -121,7 +133,8 @@ names() {
       name = substr($0, RSTART + 1, RLENGTH - 2)
       is_dir = /^d/
     }
-    { print (is_dir ? "d" : "f") " " name }'
+    { print (is_dir ? "d" : "f") " " name }
+    END { print "." }'
 }
 absent() {
   [ "$how" != restic ] || return 1
@@ -133,26 +146,37 @@ absent() {
   done
   return 1
 }
-no_dir() {
-  q=$1 b=${1##*/}; shift
-  [ "$how" != restic ] && [ "$(grep -c '' "$l.names")" = 1 ] &&
-    [ "$(dir "$q" "$@" 2>/dev/null)" = "$b" ] && ! dir "$q/$b" "$@" >/dev/null 2>&1
+is_dir() {
+  q=$1 b=${1##*/} up=${1%/*}; shift
+  [ "$how" != restic ] && [ "$(head -n 3 "$l.names" | grep -c '')" = 2 ] || return 0
+  c=$(dir "$q" "$@" 2>"$l.err") || return 2
+  [ "$c" = "$b" ] || return 0
+  long "${up:-/}" "$@" >"$l.dir" 2>"$l.err" || return 2
+  c=$(NAME=$(sed -n '1s/^..//p' "$l.names") awk '
+    match($0, /"([^"\\]|\\.)*"/) && substr($0, RSTART + 1, RLENGTH - 2) == ENVIRON["NAME"] { print substr($0, 1, 1); exit }' "$l.dir")
+  case $c in d) return 0 ;; ?) return 1 ;; esac
+  return 2
+}
+stop() {
+  rm -f "$l.err" "$l.names" "$l.dir"
+  printf '%s\n' "bko-holt: $1" >&2
+  exit 1
+}
+unknown() {
+  tail -n 20 "$l.err" >&2
+  stop "couldn't find out whether the backup has files at $from, which are to be restored into $at"
 }
 while [ "$n" -gt 0 ]; do
   from=$1 lets=$2 n=$((n - 1)) has=other; shift 2
   if [ -z "$found" ]; then
-    whole=1
-    tree "$from" "$@" >"$l" 2>"$l.err" || whole=
-    names "$from" <"$l" >"$l.names" || exit 1
+    rc=$({ { tree "$from" "$@" 2>"$l.err"; echo $? >&3; } | names "$from" >"$l.names"; } 3>&1) && [ "$(tail -n 1 "$l.names")" = . ] ||
+      stop "couldn't write the names that the backup has at $from into $d, to find out whether there are files that are to be restored into $at: is there no space left?"
     if grep -q '^x' "$l.names"; then :
     elif grep -q '^f' "$l.names"; then
-      if [ -z "$whole" ] || ! no_dir "$from" "$@"; then has=yes; fi
-    elif [ -n "$whole" ] || absent "$from" "$@"; then has=no
-    else
-      cat "$l.err" >&2
-      printf '%s\n' "bko-holt: couldn't find out whether the backup has files at $from, which are to be restored into $at" >&2
-      exit 1
-    fi
+      is_dir "$from" "$@"
+      case $? in 0) has=yes ;; 1) ;; *) unknown ;; esac
+    elif [ "$rc" = 0 ] || absent "$from" "$@"; then has=no
+    else unknown; fi
   fi
   case $has in
   yes) [ -z "$kept" ] || drop=$drop$nl$kept; found=1 view=$from kept=$lets ;;
@@ -163,35 +187,41 @@ done
 if [ -n "$drop" ]; then
   { grep -vxF -e "${drop#"$nl"}" "$f" >"$f.new" && mv "$f.new" "$f"; } || exit 1
 fi
-if [ -z "$found" ]; then printf '%s\n' "$none" >&2
+if [ -z "$found" ]; then [ -z "$none" ] || printf '%s\n' "$none" >&2
 else
   { { printf '%s\n' '**' "$globs"; tail -n +2 "$f"; } >"$f.new" && mv "$f.new" "$f"; } || exit 1
-  if [ -n "$whole" ] && { tree "$at" "$@" >"$l" 2>"$l.err" || absent "$at" "$@"; }; then
-    names "$at" <"$l" | AT=$at VIEW=$view BELOW=$below awk '
-      BEGIN { k = split(ENVIRON["BELOW"], below, "\n") }
+  [ "$rc" = 0 ] && said=$({ { tree "$at" "$@" 2>"$l.err"; echo $? >&3; } | names "$at" | AT=$at VIEW=$view BELOW=$below TYPE=$type awk '
+      BEGIN { k = split(ENVIRON["BELOW"], below, "\n"); type = ENVIRON["TYPE"] }
+      $0 == "." { ends++; next }
       { name = substr($0, 3) }
       /^x/ { name = ENVIRON["AT"]; sub(".*/", "", name) }
-      !at { has[name]; next }
-      name in has { next }
+      !at { has[name] = /^f/; next }
+      name in has { if (/^f/ && has[name]) both = 1; next }
       {
         for (i = 1; i <= k; i++) if (index(name "/", below[i] "/") == 1) next
         if (length(name) > 200) name = substr(name, 1, 200) "..."
         if (++c <= 5) few = few (c > 1 ? ", " : "") "\"" name "\""
       }
       END {
-        if (c) print "bko-holt: warning: the backup has " c (c > 1 ? " names" : " name") " at " ENVIRON["AT"] " that it does not have at " ENVIRON["VIEW"] ", where the files of that directory are restored from, so " (c > 1 ? "these are" : "this is") " not restored: " few (c > 5 ? ", ..." : "") " (of the memory filesystem or overlay that was mounted there, or left out of the backup at " ENVIRON["VIEW"] ")"
-      }' "$l.names" at=1 - >&2
+        if (ends != 2) exit 1
+        if (!c || !both && (type == "tmpfs" || type == "ramfs")) exit
+        view = ENVIRON["VIEW"]
+        print "bko-holt: warning: not restored: " c " name" (c > 1 ? "s" : "") " that the backup has at " ENVIRON["AT"] " but not at " view ", where that directory\047s files come back from: " few (c > 5 ? " and " c - 5 " more" : "") ". As a rule " (c > 1 ? "they were" : "it was") " in the " type " mounted there. If part of " view " was left out of the backup, restore " (c > 1 ? "them" : "it") " by hand."
+      }' "$l.names" at=1 -; } 3>&1) && case $said in 0*) ;; *) absent "$at" "$@" ;; esac
+  if [ $? = 0 ]; then
+    case $said in *"$nl"*) printf '%s\n' "${said#*"$nl"}" >&2 ;; esac
   else
     tail -n 5 "$l.err" >&2
     printf '%s\n' "bko-holt: warning: couldn't find out whether the backup has more at $at than at $view, where the files of that directory are restored from: that isn't restored" >&2
   fi
 fi
-rm -f "$l" "$l.err" "$l.names" "$l.dir""#;
+rm -f "$l.err" "$l.names" "$l.dir""#;
 
 /// The step that asks SNAPSHOT for OVER's files, and puts its globs right after
 /// the glob file's first line, `**`: so of more places the last is asked first.
 pub(crate) fn ask(over: &Over, prefix: &[String], archiver: &str, snapshot: &str) -> Cmd {
     let Over {
+        place,
         at,
         views,
         globs,
@@ -213,10 +243,14 @@ pub(crate) fn ask(over: &Over, prefix: &[String], archiver: &str, snapshot: &str
         }
     };
     let below: Vec<&str> = below.iter().map(|p| &p[1..p.len() - 1]).collect();
-    let none = format!(
-        "bko-holt: warning: the backup has no files at {}, so {at} is restored as the backup has it: a memory filesystem or an overlay was mounted there when the source was dumped, so that may be what was in that, and not the files of the directory below it",
-        views.join(" or ")
-    );
+    // (Nothing is lost where there were none.)
+    let none = match place.only_dirs {
+        true => String::new(),
+        false => format!(
+            "bko-holt: warning: the backup has no files at {}, so {at} is restored as the backup has it: a memory filesystem or an overlay was mounted there when the source was dumped, so that may be what was in that, and not the files of the directory below it",
+            views.join(" or ")
+        ),
+    };
     let mut args = [
         RUN_DIR,
         at,
@@ -225,6 +259,7 @@ pub(crate) fn ask(over: &Over, prefix: &[String], archiver: &str, snapshot: &str
         &below.join("\n"),
         &none,
         how,
+        &place.fstype,
         &views.len().to_string(),
     ]
     .map(String::from)
@@ -286,7 +321,7 @@ echo "$*" >>"$LOG"
 case " $* " in *" -P "*" --repository "*" --no-progress ls "*"s:"*) ;; *) echo "Usage" >&2; exit 2;; esac
 d=$TREE${p#s:}
 if [ -n "$BROKEN" ] && [ "${p#s:}" = "$BROKEN" ]; then printf 'Message:\nFailed to read the pack.\n' >&2; exit 1; fi
-if [ -n "$DOWN" ]; then echo 'Backoff failed' >&2; exit 1; fi
+if [ -n "$DOWN" ] && [ "$(grep -c '' "$LOG")" -ge "$DOWN" ]; then echo 'Backoff failed' >&2; exit 1; fi
 [ -e "$d" ] || [ -L "$d" ] || { printf 'Message:\nNode `x` not found in tree.\n' >&2; exit 1; }
 if [ -d "$d" ] && [ ! -L "$d" ]; then cd "$d"; else cd "${d%/*}"; only=${d##*/}; fi
 case " $* " in *" --recursive --long --numeric-uid-gid "*)
@@ -295,6 +330,11 @@ case " $* " in *" --recursive --long --numeric-uid-gid "*)
     printf '%s %8s %8s %9s 24 Dec 2026 22:35 "%s" %s\n' $t 0 0 1 "$(printf '%s\n' "$x" | sed 's/[\\"]/\\&/g')" "$to"
   done
   if [ -n "$CUT" ] && [ "${p#s:}" = "$CUT" ]; then echo 'Failed to read the pack.' >&2; exit 1; fi ;;
+*" --long --numeric-uid-gid "*)
+  ls -A | while IFS= read -r x; do
+    t=-rw-r--r--; [ ! -d "$x" ] || t=drwxr-xr-x; [ ! -L "$x" ] || t=lrwxrwxrwx
+    printf '%s 0 0 1 24 Dec 2026 22:35 "%s"\n' $t "$(printf '%s\n' "$x" | sed 's/[\\"]/\\&/g')"
+  done ;;
 *) if [ -n "$only" ]; then echo "$only"; else ls -A; fi ;;
 esac
 "#;
@@ -320,7 +360,8 @@ if [ "$p" = "$CUT" ]; then exit 1; fi
         dir: crate::testutil::TempDir,
         name: &'static str,
         over: Over,
-        /// What the archiver can't list: that place, all, or not to its end.
+        /// What the archiver can't list: that place, all from that call on, or not
+        /// to its end.
         broken: String,
         down: &'static str,
         cut: String,
@@ -333,6 +374,7 @@ if [ "$p" = "$CUT" ]; then exit 1; fi
                 std::fs::create_dir_all(dir.path().join(d)).unwrap();
             }
             let over = Over {
+                place: place(at, "overlay"),
                 at: at.into(),
                 views: views.iter().map(ToString::to_string).collect(),
                 globs: vec![format!("!{at}"), format!("!{at}/**")],
@@ -440,6 +482,16 @@ if [ "$p" = "$CUT" ]; then exit 1; fi
         }
     }
 
+    /// AT, where one of the type FSTYPE was mounted over files.
+    pub(crate) fn place(at: &str, fstype: &str) -> PlaceOver {
+        PlaceOver {
+            at: at.into(),
+            seen_at: String::new(),
+            fstype: fstype.into(),
+            only_dirs: false,
+        }
+    }
+
     const TOOLS: [&str; 2] = ["rustic-bko", "restic-bko"];
 
     /// The snapshot has the files at the other mount, or not, or can't be asked:
@@ -524,6 +576,68 @@ if [ "$p" = "$CUT" ]; then exit 1; fi
                 assert_eq!(err, "");
             }
         }
+        // Which of the two it is takes more than one listing: if the second fails,
+        // or the third, it can't be told.
+        for is_dir in [false, true] {
+            let mut a = Asked::new("rustic-bko", "/opt", &["/top/opt"]);
+            a.file(if is_dir { "/top/opt/opt" } else { "/top/opt" });
+            for down in ["2", "3"] {
+                a.down = down;
+                let (globs, code, err, _) = a.ask();
+                assert_eq!((globs, code), (a.globs(false, Some("/top/opt")), Some(1)));
+                let says = "Backoff failed\nbko-holt: couldn't find out whether the backup has files at /top/opt, ";
+                assert!(err.starts_with(says), "{err}");
+            }
+        }
+    }
+
+    /// Where the dump saw no files, but directories, nothing is lost if the backup
+    /// has none: no warning.
+    #[test]
+    fn no_warning_of_directories_alone() {
+        for name in TOOLS {
+            let mut a = Asked::new(name, "/opt", &["/top/opt"]);
+            a.dir("/top/opt/d").file("/opt/f");
+            for only_dirs in [false, true] {
+                a.over.place.only_dirs = only_dirs;
+                let (globs, code, err, _) = a.ask();
+                assert_eq!((globs, code), (a.globs(false, Some("/top/opt")), Some(0)));
+                assert_eq!(err.is_empty(), only_dirs, "{err}");
+            }
+        }
+    }
+
+    /// A listing isn't kept in /run; and where the names in it don't fit there, the
+    /// step ends with that.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_full_run_is_said() {
+        for name in TOOLS {
+            let t = crate::testutil::TempDir::new("full-run");
+            let over = Asked::new(name, "/opt", &["/top/opt"]).over;
+            let line = r#"-rw 0 "f" {"type":"file","path":"/top/opt/f"}"#;
+            let body = format!("echo '{line}'; ls {} >&2; exit 0", t.path().display());
+            let bin = fakes(t.path(), &[(name, body)]);
+            let c = ask(&over, &[name.to_string()], name, "s");
+            let (globs, out) = asked(t.path(), "**\n", &[&c], &bin);
+            assert!(
+                out.status.success() && globs.contains("!/opt/**"),
+                "{out:?}"
+            );
+            let kept = t.path().join("restore.ls.names");
+            std::os::unix::fs::symlink("/dev/full", &kept).unwrap();
+            let (globs, out) = asked(t.path(), "**\n", &[&c], &bin);
+            assert_eq!(
+                (&globs[..], out.status.code()),
+                ("**\n", Some(1)),
+                "{out:?}"
+            );
+            let err = String::from_utf8(out.stderr).unwrap();
+            let says = "bko-holt: couldn't write the names that the backup has at /top/opt into ";
+            let last = err.lines().last().unwrap();
+            assert!(last.starts_with(says) && last.ends_with(": is there no space left?"));
+            assert!(!kept.is_symlink());
+        }
     }
 
     /// Of more places the first that has files is let through, never two; else the
@@ -575,20 +689,18 @@ if [ "$p" = "$CUT" ]; then exit 1; fi
             a.file(r#"/opt/da"ta2"#);
             let (now, code, err, _) = a.ask();
             assert_eq!((&now, code), (&globs, Some(0)));
-            let says = r#"bko-holt: warning: the backup has 1 name at /opt that it does not have at /top/opt, where the files of that directory are restored from, so this is not restored: "da\"ta2" ("#;
-            assert!(err.starts_with(says) && err.lines().count() == 1, "{err}");
+            let says = r#"bko-holt: warning: not restored: 1 name that the backup has at /opt but not at /top/opt, where that directory's files come back from: "da\"ta2". As a rule it was in the overlay mounted there. If part of /top/opt was left out of the backup, restore it by hand."#;
+            assert_eq!(err, format!("{says}\n"));
             let long = "n".repeat(250);
             for i in 0..40 {
                 a.file(&format!("/opt/cache/{i:02}{long}"));
             }
             let (now, code, err, _) = a.ask();
             assert_eq!((&now, code), (&globs, Some(0)));
-            assert!(err.contains(" has 42 names at /opt that "), "{err}");
-            let says = r#" not restored: "cache", "cache/00nnn"#;
-            assert!(
-                err.contains(says) && err.contains(r#"nnn...", ... ("#),
-                "{err}"
-            );
+            assert!(err.contains(" not restored: 42 names that "), "{err}");
+            let says = r#" come back from: "cache", "cache/00nnn"#;
+            let then = r#"nnn..." and 37 more. As a rule they were in "#;
+            assert!(err.contains(says) && err.contains(then), "{err}");
             assert!(err.lines().count() == 1 && err.len() < 1600, "{err}");
             // Neither's listing may fail; what there is of the first still counts.
             for cut in ["/opt", "/top/opt"] {
@@ -605,11 +717,34 @@ if [ "$p" = "$CUT" ]; then exit 1; fi
         }
     }
 
+    /// What was in a tmpfs or a ramfs alone is not said; but where the backup has a
+    /// file at both places, it may be of a tree without that.
+    #[test]
+    fn what_was_in_memory_alone_is_not_said() {
+        for name in TOOLS {
+            for (fstype, is_memory) in [("tmpfs", true), ("ramfs", true), ("overlay", false)] {
+                let mut a = Asked::new(name, "/opt", &["/top/opt"]);
+                a.over.place = place("/opt", fstype);
+                a.file("/top/opt/f").dir("/top/opt/d").link("/top/opt/x");
+                a.file("/opt/new").dir("/opt/d").dir("/opt/x");
+                let (globs, code, err, _) = a.ask();
+                assert_eq!((globs, code), (a.globs(true, Some("/top/opt")), Some(0)));
+                assert_eq!(err.is_empty(), is_memory, "{fstype}: {err}");
+                a.file("/opt/f");
+                let says = format!(
+                    r#": "new". As a rule it was in the {fstype} mounted there. If part of /top/opt "#
+                );
+                assert!(a.ask().2.contains(&says));
+            }
+        }
+    }
+
     /// Of two places each is asked, and their globs stay in the plan's order.
     #[test]
     fn two_places_stay_in_order() {
         let t = crate::testutil::TempDir::new("second-views");
         let over = ["/a", "/a/b"].map(|at| Over {
+            place: place(at, "tmpfs"),
             at: at.into(),
             views: vec![format!("/top{at}")],
             globs: vec![format!("!{at}"), format!("!{at}/**")],

@@ -459,8 +459,10 @@ hand, then `--only boot`.
   what the backup has at the place itself; its restore stage asks the backup
   first, there and then at any other mount of that btrfs that shows them, and
   where that has no files at any (these mounts were left out of
-  it), restores the place as the backup has it, and warns.  It also warns of
-  what the backup has at the place itself and not where the files come from.
+  it), restores the place as the backup has it, and warns, unless the dump saw
+  only directories there (`only_directories`).  It also warns of what the backup
+  has at the place itself and not where the files come from, unless that was in a
+  tmpfs or ramfs alone.
   Not those at /dev, /proc, /sys and /run,
   nor an overlay with layers in that directory.  Where the backup is the system's own
   partitions (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS,

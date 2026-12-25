@@ -100,6 +100,9 @@ time.
   seen at the place itself is left out if the backup has files at the alias,
   which the restore stage asks it for: `Plan::over`, load/secondview.rs.  Of
   more aliases that show such a place only the first with files is let through.
+  One that the restore leaves out all the same (its place goes to another
+  filesystem), or where the dump saw another directory (a mount hid the alias's),
+  is none of them; with none left the place comes back as the backup has it.
 - **Backup path** of an unmounted subvolume: where the backup holds its
   contents.  That is the mount point of the deepest mounted subvolume of the
   same filesystem that contains it, plus the rest of its path, provided no

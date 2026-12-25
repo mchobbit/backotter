@@ -18,6 +18,9 @@ against eleven more real backups and their dumps.  Of the values it changed only
 `/etc/default/grub.d` can reach these three layouts, and they stayed the same.
 Stage 2 restored eleven backups of whole systems, and the user approved the output
 on 2026-12-24 (mondo-testing.md, "Stage 2: what came out").
+Stage 3, on the same day, made layouts of btrfs, F2FS and NILFS2, which were refused before
+("btrfs", "F2FS and NILFS2").  They are held against dumps, and six such systems were restored
+in VMs and started; the user hasn't approved the output yet.
 
 How sure each fact is:
 
@@ -53,9 +56,9 @@ turns off every feature the layout doesn't list.
 
 ## What the first version takes
 
-ext2, ext3, ext4, XFS, FAT and swap, on partitions or on linear and striped
-LVs; BIOS and UEFI; MBR and GPT; GRUB 2; x86-64; the systems below.  All else
-is refused ("Refusals").
+ext2, ext3, ext4, XFS, btrfs on one device, F2FS, NILFS2, FAT and swap, on
+partitions or on linear and striped LVs; BIOS and UEFI; MBR and GPT; GRUB 2;
+x86-64; the systems below.  All else is refused ("Refusals").
 
 The systems are fewer than bko-holt's.  Many of holt's need fields in the
 layout that only a live system can give (boot entries, snapshots, stores).  A
@@ -292,13 +295,15 @@ Real:
 - A device can have several rows.  One counts: the one that is mounted there;
   of those a directory of the system before one with files in the backup, before
   any other.
-- Two forms are kept apart, as rows that nothing can be made of: `-1`, Mindi's
+- One form is kept apart, as a row that nothing can be made of: `-1`, Mindi's
   sign that it found no size, which every array has unless Mindi wrote a raidtab
   (source; real, `ubuntu26-raid`), and every PV if there is no fdisk ("A size of
-  -1"); and the doubled lines it writes for a file system
-  that fstab mounts in N places, N of 2 or more, as btrfs subvolumes are.  On btrfs
-  or an array those are refused by that name.  Anything else with such a row is
-  `not_understood`, with the line.  Real, `fedora44`, whose fstab has `/` and `/home`
+  -1").  On an array that is refused by that name.  Anything else with such a row is
+  `not_understood`, with the line.
+- A file system that fstab mounts in N places, N of 2 or more, as btrfs subvolumes are,
+  gets doubled lines.  Of a btrfs they have all that is needed, so each is taken as a
+  right row, and which mount point counts is found out elsewhere ("btrfs"); of any other
+  type they are `not_understood`.  Real, `fedora44`, whose fstab has `/` and `/home`
   on `/dev/vda3`:
 
   ```
@@ -586,6 +591,10 @@ lost, not that there was none, shows in `insmod gettext`, which only a menu in
 some language has, and in a file that ends before its first `menuentry` or
 `blscfg`: [`not_known`].
 
+On btrfs one question goes to all entries, but for `os-prober`'s: which subvolume each names
+for this `/`, or that it names none ("btrfs").  An entry for another root device doesn't
+count.
+
 The versions of the kernels on its lines `linux` are taken too, from the part
 that `10_linux` made, since `30_os-prober`'s are of another system.  Those that
 aren't in the backup are [`kernel_missing`].
@@ -822,6 +831,185 @@ no setting that comes back.  A kernel that the command line, GRUB's menu or a fi
 lacks its image or its modules, isn't in the list: [`kernel_missing`].  Modules
 alone say nothing: a removed kernel often leaves some behind.
 
+### btrfs
+
+Built on 2026-12-24 (`layout/btrfs.rs`, `layout/mkfs.rs`).  Four such systems were restored
+in VMs that day and started (mondo-testing.md, "Stage 3: what is built").  What is said of a
+restore here was written before, from bko-holt's plan and from knowledge, where it doesn't
+say "seen".
+
+**What a backup has of it.**  Mindi 3.0.2 writes nothing about subvolumes (source).  Mondo
+looks for files by their names alone, with `opendir` and `lstat`, and never at the device
+they are on (`open_and_list_dir` in `libmondo-filelist.c`, source).  Real, `debian13-sv`, a
+backup of everything:
+
+| On the old machine | In the backup |
+|---|---|
+| a subvolume that fstab mounts, or that somebody mounted by hand | its files, at the place where it was mounted |
+| one below `/` that nothing mounts (`srv/nested`, `.snapshots`) | all of its files, in an ordinary directory |
+| a snapshot that a directory leads to (`.snapshots/1/snapshot`) | all of it once more, 36,512 names.  Subvolumes in it are empty directories |
+| one that no directory leads to (`@old`) | nothing |
+
+So the third kind takes room, as files of its own: mondo-unpack.md, "Hard links".
+
+**Which subvolumes are made**: those that some record names, for a place or as `/`.  The
+records are fstab (`subvol=`, `subvolid=`; of two the last counts, as for the kernel: below),
+`mount` in the log, `rootflags=` in the kernel command line of the log, and in GRUB's and
+the loader's files, there of each entry for this `/`, but not of what `os-prober` found.
+One with a `$` in it is GRUB's to fill in, and says nothing.  `mount` doesn't mark a comma in
+a name: only what `mount` itself writes after it is cut off (`user=ann`, `_netdev`, `x-...`).
+A subvolume gets its old ID, if a record has it.  All records are held against each other:
+
+| What they say | |
+|---|---|
+| one path with two IDs, or one ID with two paths | refused, `records_disagree` |
+| an ID below 256 that isn't 5, the top level, or from 2^48 on, which the kernel gives none (its source); a name of more than 255 bytes | refused, `not_understood` |
+| fstab has another subvolume for `/` than every loader's file | refused, `records_disagree`: it would start one without files |
+| only some entries of the boot menu have another one for `/` | [`subvolume_differs`], `start`: these entries find no system |
+| at a place something else was there than what is mounted for the restore: another subvolume, another file system on top, something further up that hid the place, or nothing of the btrfs | [`subvolume_differs`], `loss`: the files go into the one that is there for the restore, by fstab mostly, since `load` and the restored system mount that.  It names both, and where the files of the other one are.  If the backup has files of two that go into one, it says that they are mixed, and that of two with one name the one stays that comes later in the backup |
+| one has only an ID in every record that knows it | [`btrfs_names`]: it is made as `subvolid-258` |
+| fstab names none for two places, and two different ones were there | refused, `btrfs`: only one can be the default |
+
+**Two names on one line.**  The kernel takes the last `subvol=` or `subvolid=` of a line, and
+cleans the path (`./@home`, `@h//u`); `load` takes the first `subvol=`, before any
+`subvolid=`, and cleans less.  So the layout's line has only the one that counts, as `load`
+reads it, with the note `fstab_twice` where there were two.  The backup's own `/etc/fstab`
+stays as it is.
+
+`load` numbers subvolumes from 256 on, and makes and deletes one for each ID that it
+passes over, 4096 in a row at most.  Not more than 65,536 in all are asked of it here: from
+the first one that would need more, the layout has no IDs.  One that can't get its ID gets
+another, and `btrfs_lost` names it.  If fstab or a loader's file goes by that ID, or it has
+to be the default subvolume, it is refused, `btrfs`.
+
+**The default subvolume** is what a mount without `subvol=` shows.  Mondo doesn't record it
+at all, so it is always an open point, [`btrfs_default`], with the ID that is set:
+
+| What is known | Value | Level |
+|---|---|---|
+| a loader's entry for this `/` names none, whatever the others and the log's command line have: with that entry this decides whether the system starts | where `/` is | `start` |
+| fstab names none for a place, and the log shows which one was there | that one | `differs`: it can have been changed since.  With such an entry too: `start` |
+| the same for `/`, but the log lacks the mounts or the command line, and no loader's file names one | where `/` was | `start` |
+| fstab names none for a place, and nothing says which one was there | the top level | `start` for `/`, else `differs` |
+| fstab names one for `/`, but no command line does | that one: the kernel most likely found it as the default | `start` |
+| only the log's command line names none, and `/` was where fstab has it | that one | `differs` |
+| each place is named | the top level, as mkfs has it | `differs` |
+
+**What no record has** is always the open point [`btrfs_lost`].  It lists the subvolumes that
+are made, with their IDs, and says that any other one comes back as a directory, or not at
+all; that a snapshot comes back as one more copy; and that quotas, read-only subvolumes,
+`chattr +C` and what files shared are gone.  Where no record has the top level mounted, it
+says that what lay in that beside the subvolumes is gone too: files there, or a directory
+such as Timeshift's `timeshift-btrfs`.  A mount of it below `/run`, as Timeshift and desktops
+leave behind, doesn't count: Mondo saves nothing of `/run`.  Fedora's `root/var/lib/portables` is such a
+subvolume, empty, and nothing names it (real).  A label that no line of fstab or command
+line has is lost, with the note `no_label`, as for every file system (real,
+`fedora44-uefi`: `fedora_fedora44-uefi`).  Compression isn't in that list: the mount
+options have it for all files that are written, and the attribute lists have the property
+`btrfs.compression` of single files (real).  That is the setting: which files are packed
+goes by the kernel that writes them, and differed after each restore onto a btrfs with
+compression (seen; mondo-testing.md, "Stage 3: what is built").  The UUID that the btrfs's
+device has of its own, beside the file system's, is new each time too; nothing in fstab or
+GRUB goes by it.  Neither is an open point.
+
+**The top directory.**  If nothing mounts the top level, no record has its mode, owner and
+times, nor those of directories in it that lead to a subvolume.  They are as `load` makes
+them, new.  That isn't an open point: nobody sees them on the running system.
+
+**How it is made**: [`btrfs_features`], what mkfs.btrfs turns on by itself.  That goes by the
+release of btrfs-progs, which no record has.  Each is made for the kernel of its number, so
+the number of the oldest installed kernel stands for it.  A kernel from elsewhere, such as
+from backports, can be newer than the system's btrfs-progs, and the open point says so.
+
+| btrfs-progs | Features |
+|---|---|
+| any | `extended_iref`, `skinny_metadata` |
+| 5.15 or later | `no_holes`, `free_space_tree`.  The latter goes by `space_cache`, as below |
+| 6.19 or later | `block_group_tree` (btrfs-progs' own documents).  Not on Ubuntu's family, whose btrfs-progs are older than its newest kernels |
+
+With `space_cache=v1`, `space_cache` or `nospace_cache` the kernel doesn't mount a btrfs that
+has the free space tree (its source).  So the tree is made or not by what `mount` shows, else
+by the options in fstab and, for `/`, in `rootflags=`: without it as soon as one line has the
+old way, since with `space_cache=v2` the kernel makes the tree by itself.
+
+Nodes have 16 KiB, sectors 4 KiB, the checksum is crc32c, metadata are there twice, and data
+once, or twice if `df` counts half of the device.  Of the dumps of our 15 guests with btrfs
+that show their kernel's version, two (`biglinux`, `void-musl`) have a kernel 6.18 beside newer
+btrfs-progs, and `block_group_tree`, which this rule leaves out: an older kernel's btrfs, which
+each newer one reads.  Neither is among the systems that are taken.  Under 109 MiB, or 229 MiB
+with the data twice, is `fs_small`: mkfs.btrfs 7.3 makes none on less (run, on a plain file).
+
+**One device.**  Which devices belong to a btrfs no record says.  It is refused, `btrfs`,
+wherever one shows more than one: `device=` in fstab, the mounts or a command line; two
+devices with one UUID; another device for the same place in `mount` or `df` than in the
+mountlist; `df` with more room than the device has; GRUB's module for btrfs, where no other
+record has one.  Where another one can't be ruled out it is [`btrfs_devices`], `loss`: `df`
+with less room than the device has; no list of the disks; or a disk, a partition or a volume
+that nothing in the backup knows.  btrfs asks for no type, so each partition counts, but for
+an ESP, GRUB's (BIOS boot, PReP), Microsoft's reserved one, an extended one with others in it,
+and one of LVM's type that LVM's file names.  What fdisk's list lacks `/proc/partitions` can
+have.  A btrfs on LUKS or RAID is refused for that.
+
+**Mounted by hand.**  A subvolume that somebody had mounted, without a line in fstab, has
+its files in the backup at that place.  `load` mounts what the layout's `backup_sources`
+lists, but not each: it passes over a place where the files get into the subvolume anyway, or
+that the backup has them from twice (`unlisted_btrfs` in holt/src/load/unlisted.rs).  The
+layout decides by the same rule, in the order of the places, and has only those in the list
+that `load` mounts: `unpack` looks for each, and would stop with the disks already erased.
+A place that `mount` lists several times counts once, by its last line.  What is mounted
+later at a place, or further up, hides what was there, and Mondo saw only what was on top.
+
+| Where it was | | |
+|---|---|---|
+| at a place where no other mount shows it (`@x` at `/srv/x`) | mounted for the restore; the restored system doesn't | the note `mounted_by_hand` |
+| at its own place in a subvolume that is mounted (`@rootfs/srv/nested` at `/srv/nested`) | not mounted; its files go into it all the same | the note `mounted_by_hand` |
+| elsewhere, and it can be reached at its own place too, or is mounted there: a nested one or a snapshot at `/mnt/nested`, `@x` beside the top level at `/mnt/top`, a directory of a nested one bound somewhere, `@home` at `/mnt/h` | not mounted.  If its own place could be seen, the backup has its files twice: from there they go into it, from the second place they become plain files in the one above | the note `mounted_twice`, or [`not_mounted`] if they are many or big, as for a bind mount ("fstab and mounts") |
+| the same, but its own place was left out of the backup, or was hidden: `@rootfs/var/www/html` at `/var/www`, which itself hides `/var/www/html`; `@rootfs/srv/n` at `/mnt/n`, with something else at `/srv` | the subvolume gets none of its files.  The backup has them from the second place alone, where they become plain files | [`mount_empty`], `loss`, which names both places and what hid the one |
+| somewhere that shows another subvolume for the restore than it did: the top level at `/mnt/top`, with something else on `/mnt/top/@x` | mounted, and the files go into what is there now | [`subvolume_differs`], `loss`, as above |
+| a snapshot at Snapper's place (`.snapshots/N/snapshot`) that `load` doesn't mount | not made as a subvolume: `load` makes those from a restic repository alone.  Its files come back in directories | [`subvolume_differs`], `loss` |
+
+Hard links between the two copies become copies.  What the backup has comes back in each
+row, but for one case: where the files of two subvolumes go into one, only the later of two
+with one name stays.  What was hidden during the backup isn't in it, and the point says so.
+With such a list `load` also passes over a line of fstab with `noauto` whose place
+had nothing mounted, and what was there goes into the file system above, as it was.  If that
+line names a snapshot of Timeshift's (`timeshift-btrfs/snapshots/NAME/@`) and nothing that is
+mounted shows it, `load` doesn't make it, and the layout hasn't got it: [`mount_empty`].  One with
+a comma in its name that `load` would have to mount is refused, `btrfs`: it does that with
+`subvol=`, which the comma ends.  Checked against bko-holt's own plans, on named machines and
+on random ones: mondo-testing.md, "Random machines".
+
+mondo-unpack.md, "Two more systems", has what becomes of the mount point.  Another file system
+that was mounted by hand stays `not_mounted`.
+
+**A swap file** on btrfs works only with the attribute `chattr +C`, which no archive has.  It
+comes back with its contents and can't be used: [`swap_file`], `loss`, with the command that
+makes it anew.
+
+**GRUB's own block.**  GRUB from 2.14 on keeps some of its variables in the first MiB of a
+btrfs, where no file is, and `grubenv` says so (`env_block=512+1`).  A new btrfs has nothing
+there, and GRUB would complain at each start.  So the layout has an empty `grub_env_block`,
+which `load` writes, and [`grub_env`] says that what was in it is gone.  With another place,
+or a `grubenv` that can't be read, none is made, and it says that.  Seen in the dumps of
+three guests; none of them is among the systems that are taken.
+
+### F2FS and NILFS2
+
+Mondo records nothing of how they were made.  Mindi finishes with either as `/`, and its
+mountlist has an ordinary row (real, `mint22` and `zorin18`).
+
+| | F2FS | NILFS2 |
+|---|---|---|
+| how it is made | [`f2fs_features`]: blocks of 4096 bytes and no extra feature, but those that a mount option needs: `compression`, `project_quota` and, for `inline_xattr_size=`, `flexible_inline_xattr`, each with `extra_attr` (from the kernel's source) | [`nilfs2_features`]: blocks of 4096 bytes, or of 1024 or 2048 if `df` shows that; 2048 of them in a segment, unless `df`'s total goes with one other number alone; 5 % of the segments kept free; no features |
+| the level | `start` | `start` |
+| what is gone | what `encrypt`, `casefold` and the like were used for: in the same point | [`nilfs2_checkpoints`], `loss`: checkpoints and snapshots.  The backup has the files as they were that day |
+| at least | 44 MiB (mkfs.f2fs 1.16.0, run) | 16 segments and one block: 128 MiB and 4 KiB with blocks of 4096 bytes, 2048 in a segment (mkfs.nilfs2 2.2.11, run) |
+
+Right on both guests, but neither was made by its installer, so `guesses.tsv` doesn't count
+them.  NILFS2 has no extended attributes and no ACLs at all, so none can be missing.  A
+smaller `df` than the device allows is said in the same point: the file system is made as
+large as its device.
+
 ### LVM
 
 | Value | From |
@@ -948,7 +1136,8 @@ option is wrong.  A copy that can't be used is named in the note `not_read`.
 
 A line that is there twice for the same device is used once, with a note,
 `fstab_twice`.  With two devices the one in `mount result:` is right; without
-it, `records_disagree`.
+it, `records_disagree`.  One line with two subvolumes has the same note
+("btrfs").
 
 A type in fstab agrees with a device's if it is the same; `auto` with any; a
 list (`vfat,ext4`) with each in it; `msdos` and `dos` with vfat; `ext4` with
@@ -1044,6 +1233,11 @@ Without any in the layout `load` makes none, and the machine may not start
 | Name | What | If it is wrong |
 |---|---|---|
 | `ext_features`, `xfs_features` | as above | GRUB or the kernel can't read the file system.  With another block size: every number that goes by it |
+| `btrfs_features`, `f2fs_features`, `nilfs2_features` | what each one's own mkfs turns on by itself: "btrfs", "F2FS and NILFS2" | GRUB or the kernel can't read it, or an option in fstab doesn't work |
+| `btrfs_default` | the default subvolume | the kernel or the initramfs looks for `/` in the wrong one, or a mount without a name shows other files |
+| `btrfs_devices` | the btrfs was on this device alone, where another one can't be ruled out | the files may not fit, and nothing is on two disks any more |
+| `btrfs_names` | made up names for subvolumes of which only the ID is known | what names one by its old name doesn't find it |
+| `subvolume_differs` | fstab is right, though something else was mounted there | the files are in the other subvolume, or mixed with those of that one |
 | `ext_inodes` | mkfs decides | the restore can run out of inodes |
 | `fat_bits` | FAT32 | old firmware may not read the ESP |
 | `fs_uuid` | a new UUID: the old one isn't recorded.  Or the mountlist's, where GRUB's files look for another | what names the old one doesn't find it |
@@ -1077,8 +1271,13 @@ come back.
 | `empty_partition` | a partition on a used disk that isn't in the backup.  It is made, empty.  Not for BIOS boot, PReP and Microsoft reserved, which are made empty by right |
 | `empty_lv` | the same for an LV |
 | `disk_left_out` | a data disk or a volume group that isn't in the backup isn't made: above.  If a line of fstab without `nofail` and `noauto` names it, the system waits for it at boot and may stop there: `start` |
-| `mount_empty` | a file system on a disk of the layout with no files in the backup, though fstab mounts it.  The target is erased, and it comes back empty.  The text goes by what the log shows ("Empty file systems"): it may have been empty, or there were files, and whether the user excluded it.  If it was empty for certain there is a note instead, `was_empty` |
+| `mount_empty` | a file system on a disk of the layout, or a subvolume of a btrfs, with no files in the backup, though fstab mounts it or it was mounted.  The target is erased, and it comes back empty.  The text goes by what the log shows ("Empty file systems"): it may have been empty, or there were files, and whether the user excluded it.  If it was empty for certain there is a note instead, `was_empty` |
 | `mount_missing` | fstab mounts something that no record has: above.  With `nofail` or `noauto`, and files there: the line stays and does nothing, and the files go into the file system above, `loss`.  Or it mounts a file system that is made empty (`vdb.use=yes`) with its log or its data on another device (`logdev=` and the like): it is made on one, so it doesn't mount until that option is gone from fstab |
+| `btrfs_lost` | of a btrfs all that no record has: which other subvolumes and snapshots there were, quotas and more ("btrfs").  Every btrfs has this point |
+| `subvolume_differs` | some entries of the boot menu have another subvolume for `/`, which will have no files.  Or the files of one go into another ("btrfs").  Or a snapshot at Snapper's place that was mounted by hand comes back in directories |
+| `swap_file` | a swap file on btrfs, which can't be used until it is made anew |
+| `grub_env` | what GRUB kept in its own block of a btrfs |
+| `nilfs2_checkpoints` | the checkpoints and snapshots of a NILFS2 |
 | `kernel_missing` | a kernel that GRUB's menu, the command line or a file in `/boot` names has no image or no modules in the backup: it won't start.  `config-` and `System.map-` count only if no `grub.cfg` names kernels, or one can't be read: on Ubuntu they are of the package with the modules, and stay when the image is removed |
 | `no_entries` | GRUB takes its menu from `/boot/loader/entries` (`blscfg` in `grub.cfg`, or `GRUB_ENABLE_BLSCFG=true`), and the backup has no file there.  Nothing makes them again: Rocky's `/etc/grub.d/10_linux` only reads them (read in the real backup) |
 | `efi_shim` | `shimx64.efi` was on the ESP and isn't in the backup: with Secure Boot on, the machine doesn't start |
@@ -1102,8 +1301,9 @@ from Mondo in a test, or none with such disks ("How well it is tested").
 doesn't say what it was worked out from.
 
 There is one open point of a name, however many disks it is about, but for
-`overruled`, `mount_missing` (one for each line of fstab) and `not_mounted` (one
-for each kind of mount).
+`overruled`, `mount_missing` (one for each line of fstab), `not_mounted` (one
+for each kind of mount), and `btrfs_default`, `btrfs_names`, `subvolume_differs` and
+`mount_empty` of a btrfs (one for each file system or subvolume).
 
 **Empty file systems.**  `df -i` shows how many inodes are in use.  Some are the file
 system's own, so an empty one has a fixed number (run, with mke2fs 1.47.2 and mkfs.xfs):
@@ -1112,7 +1312,7 @@ system's own, so an empty one has a fixed number (run, with mke2fs 1.47.2 and mk
 |---|---|
 | ext2, ext3, ext4 | 11, with `/lost+found`.  12 or 13 with `orphan_file` or project quotas |
 | XFS | 3, up to 6 with quotas |
-| FAT | `df -i` has no numbers |
+| FAT, btrfs | `df -i` has no numbers.  An empty subvolume is never called empty for certain |
 
 With no more in use than that (11 and 3) it was empty, if Mondo looked there at all: that
 is a note.  With 12 it isn't said, since 12 can be one file.  And if the directory was
@@ -1126,9 +1326,9 @@ Each open point has a level, by the worst that a wrong guess leads to:
 | Level | Heading on the page | Codes |
 |---|---|---|
 | `stop` | If one of these is wrong, the restore can stop halfway, with the disks already erased: | `ext_inodes`, `lvm_layout`, `lvm_unchecked`, `disk_size`, `not_mounted`, `may_not_fit`; `overruled` for a size (`vda.sectors`, `vda2.sectors`, `VG/LV.extents`) |
-| `start` | If one of these is wrong, the restored system may not start: | `ext_features`, `xfs_features`, `fat_bits`, `fs_uuid`, `boot_disk`, `efi_entry`, `efi_fallback`, `generator`, `table`, `sector_size`, `types`, `bios_boot`, `bootable`, `hardware_name`, `device_name`, `mount_missing`, `fstab_differs`, `kernel_missing`, `no_entries`, `efi_shim`, `efi_grub`, `no_labels`, `os_release_copy`, `os_answered`, `system_unproven`, any other `overruled` |
-| `loss` | These will be gone or unprotected after the restore: | `part_saved`, `starts`, `disk_left_out`, `mount_empty`, `empty_partition`, `empty_lv`, `efi_fallback_owner`, `encrypted_home` |
-| `differs` | These may differ from the old machine: | `lvm_uuids`, `lvm_start`, `running_kernel`, `not_known`, `disk_id`, `much_kept`, `not_understood` |
+| `start` | If one of these is wrong, the restored system may not start: | `ext_features`, `xfs_features`, `btrfs_features`, `btrfs_default` where it decides which one `/` is, `f2fs_features`, `nilfs2_features`, `subvolume_differs` of the boot menu, `fat_bits`, `fs_uuid`, `boot_disk`, `efi_entry`, `efi_fallback`, `generator`, `table`, `sector_size`, `types`, `bios_boot`, `bootable`, `hardware_name`, `device_name`, `mount_missing`, `fstab_differs`, `kernel_missing`, `no_entries`, `efi_shim`, `efi_grub`, `no_labels`, `os_release_copy`, `os_answered`, `system_unproven`, any other `overruled` |
+| `loss` | These will be gone or unprotected after the restore: | `part_saved`, `starts`, `disk_left_out`, `mount_empty`, `empty_partition`, `empty_lv`, `efi_fallback_owner`, `encrypted_home`, `btrfs_lost`, `btrfs_devices`, `subvolume_differs`, `swap_file`, `nilfs2_checkpoints` |
+| `differs` | These may differ from the old machine: | `lvm_uuids`, `lvm_start`, `running_kernel`, `not_known`, `disk_id`, `much_kept`, `not_understood`, `btrfs_names`, any other `btrfs_default`, `grub_env` |
 
 `disk_id` is `start` if fstab or a kernel command line has a `PARTUUID=` in the
 form an MBR gives, which is made from the disk's id.  `disk_left_out` is `start`
@@ -1185,6 +1385,15 @@ it.  It counts for itself before it writes, with a margin.
 - the words for bko-holt's `--fit` that give the new room of a larger disk to that file
   system.  They have to be in **each** `load` command.
 
+**btrfs, F2FS and NILFS2.**  What they hold is said in mondo-unpack.md, "What a new file
+system holds".  Of a btrfs nobody can tell it beforehand: it compresses files, and gives
+room to its own tables in large pieces.  So its answer is never that the files don't fit,
+and that they do only where even the upper bound fits without an eighth of it, or 3 GiB if
+that is less, for those tables.  In between, the page and `check --layout` say that it can't
+be told beforehand, and why.  All subvolumes of one btrfs are one place, with its room once.
+`--fit` can make all three larger.  A smaller disk is refused by `load` itself, before it
+writes: the layout doesn't say how much of them was in use (run, `--fit vda=10`).
+
 **Too few inodes.**  Split hard links need more inodes than the source had.  `load` makes an
 ext file system with the number that the layout has, also on a larger disk (`ext_resized` in
 `holt/src/load/fit.rs`), so neither a larger disk nor `--fit` helps, and there is no `--set`
@@ -1202,12 +1411,12 @@ it does what is said:
 | `vda=fill-lv` | it is mounted at `/`, on an LV of a group whose one PV is that partition, in linear segments, and no snapshot has to do with it |
 | none | anything else: `/boot` on a partition of its own, `/home` on an LV, two PVs, logical partitions, two partitions of one size, FAT |
 
-And for both ext or XFS that fills its device to the last block, since `load` grows no
-other.  Where there are none the page says so, and names the other way: `unpack --target`
-into a larger file system.  `--fit` can also make a partition smaller and so another
-larger, but by hand, and the page doesn't try to explain that.  Compared with bko-holt's
-own `fit_each` on all layouts of the tests (124 file systems, 63 with words): the same
-answer each time.
+And for both an ext or XFS that fills its device to the last block, or a btrfs, F2FS or
+NILFS2, since `load` grows no other.  Where there are none the page says so, and names the
+other way: `unpack --target` into a larger file system.  `--fit` can also make a partition
+smaller and so another larger, but by hand, and the page doesn't try to explain that.
+Compared with bko-holt's own `fit_each` on all layouts of the tests (124 file systems, 63
+with words): the same answer each time.
 
 ### How well it is tested
 
@@ -1268,7 +1477,8 @@ that was dropped, a mount point that the mountlist had wrong (`mount_point`), a
 line of fstab that is null with `noauto`, a swap file with `resume_offset`, a
 small source that couldn't be read or a check that so
 couldn't be made (`not_read`), a second place of a file system with few and
-small files (`mounted_twice`), a kernel without
+small files or of a subvolume (`mounted_twice`), a subvolume that was mounted by hand
+(`mounted_by_hand`), a kernel without
 a file in `/boot/loader/entries` (`no_entry`), an LVM file from before 2010
 without `metadata_copies` (`lvm_old`), a file system that was empty and is again
 (`was_empty`), a kernel newer than the one that ran (`newer_kernel`), what Mondo left out
@@ -1285,7 +1495,8 @@ flag of the protective MBR on BIOS and GPT; Mondo doesn't record it.
 `/mnt/floppy`, `/tmp`, `/selinux`, `/proc`, `/sys`, `/run`, `/dev/shm`, `/var/cache/mondo`
 and `/var/cache/mindi`, by the path and whatever is mounted there (source, and the line
 `Excluding paths = '...'` in the log of every real backup).  After that come the paths that
-the user excluded (`-E`).  The restored system has none of it.  Every layout has the note `left_out`:
+the user excluded (`-E`).  The restored system has none of it.  What is mounted anywhere else
+is saved, a file system of the kernel's own too (mondo-unpack.md, "Mount points").  Every layout has the note `left_out`:
 
 ```
 not in the backup, so gone after a restore: whatever was in /media, which Mondo
@@ -1409,8 +1620,9 @@ unpack --target DIR`".  `unpack` refuses a directory that nothing is mounted at.
 | `partial_backup` | the backup doesn't hold the whole system: ... is missing (it was made with `-I ...` or `-E ...`) |
 | `partition_image` | ... was saved as a partition image (`-x`), which can't be restored |
 | `luks` | ... is encrypted (...), or: is most likely encrypted (...).  The backup doesn't hold what is needed to make that again |
-| `zfs`, `btrfs`, `md`, `multipath`, `dmraid` | ... is on ..., which `bko-mondo layout` can't make yet (...) |
-| `fs_unsupported` | ... has the file system ..., which isn't one of ext2, ext3, ext4, xfs, vfat and swap.  Or: it has its log or its data on another device (`logdev=`, `rtdev=`, `journal_path=`, `journal_dev=` in fstab or the mounts).  An empty one is no reason: `mount_missing` |
+| `zfs`, `md`, `multipath`, `dmraid` | ... is on ..., which `bko-mondo layout` can't make yet (...) |
+| `btrfs` | a btrfs is on more than one device, which `bko-mondo layout` can't make yet: ....  Or: what can't be made of its subvolumes ("btrfs") |
+| `fs_unsupported` | ... has the file system ..., which isn't one of ext2, ext3, ext4, xfs, btrfs, f2fs, nilfs2, vfat and swap.  Or: it has its log or its data on another device (`logdev=`, `rtdev=`, `journal_path=`, `journal_dev=` in fstab or the mounts).  An empty one is no reason: `mount_missing` |
 | `whole_disk` | ... is a whole disk without partitions, used for ... |
 | `lvm_segment` | the volume ... is of the type ...; only linear and striped ones can be made |
 | `lvm_stale` | `/etc/lvm/backup/...` isn't the volume group as it was at the backup: ... |
@@ -1490,9 +1702,10 @@ What tells them:
   that is gone but whose group is known, and one that was mounted by hand
   without files in the backup.  Without this `load` would make an empty container
   and only note it, or a plain disk where an encrypted one was.
-- **zfs**, **btrfs**: the type in the mountlist, fstab, `mount result:` or `df`
-  for a mount point of the system, and ZFS for any; `root=ZFS=`; `zpool.cache` in
+- **zfs**: the type in the mountlist, fstab, `mount result:` or `df`
+  for any mount point; `root=ZFS=`; `zpool.cache` in
   the names; GRUB's module; a ZFS partition that nothing uses.
+- **btrfs** on more than one device: "btrfs", "One device".
 - **md**: a `raid` row, an array in mdstat, `ARRAY` in mdadm.conf, a line in
   raidtab, `/dev/md*` anywhere, `rd.md.uuid`, GRUB's modules `mdraid09` and
   `mdraid1x`, an unused partition of RAID's type.
@@ -1510,7 +1723,7 @@ What tells them:
   looked at before `os_unknown`, as all else of `refuse::check` is, and before
   `arch`; before `arch` a missing GRUB
   directory alone doesn't count, since other machines start without one.  Before
-  any of it is called partial, the signs of LUKS, ZFS, btrfs, RAID and multipath
+  any of it is called partial, the signs of LUKS, ZFS, RAID and multipath
   are looked for in what can be read: a system on ZFS with an ESP that isn't
   mounted lacks a loader too, and ZFS is the reason that helps.
 
@@ -1559,9 +1772,13 @@ and `--accept` use it on the file.
    KiB or more; with `fat_bits` 32 there is room for 8 clusters of the given
    size, or for 65525 sectors where none is given; with 12 there are at most
    4084 clusters, with 16 from 4085 to 65524.  Swap has 40 KiB or more,
-   and a `page_size` of 4096, if any.
-9. Labels: ext 16 bytes, XFS 12, FAT 11, swap 15.  FAT's has no character that
-   mkfs.fat refuses.
+   and a `page_size` of 4096, if any.  btrfs has only features that `load` passes on,
+   `block_group_tree` not without `free_space_tree` and `no_holes`, a known checksum, nodes
+   and sectors of a size that goes together, no more bytes than the device, and as
+   `grub_env_block` an empty object, if any.  F2FS and NILFS2 have known features, a block
+   size and no more than the device holds.
+9. Labels: ext 16 bytes, XFS 12, FAT 11, swap 15, btrfs 255, F2FS 512, NILFS2 80.  FAT's
+   has no character that mkfs.fat refuses.
 10. LVM: names in LVM's letters, ids in its form (letters, digits, `!` and
     `#`: LVM makes none with the last two, but takes them), an extent size that is
     a power of two or a multiple of 128 KiB, `striped` segments only, that
@@ -1589,6 +1806,13 @@ and `--accept` use it on the file.
 16. Every string is free of control characters and under 4 KiB.  Not in
     `mondo`, which `load` doesn't read.  Characters that can't be seen are no
     fault, since a name may have them; they are shown ("What the user sees").
+
+17. Each btrfs is in `storage.btrfs` once, with its UUID and one device.  Each of its
+    subvolumes has a path of its own, and an ID from 256 on of its own, if any.  The
+    default one is one of them or the top level.  What fstab and `mounts` name of it is
+    there.
+18. `backup_sources`, if it is there, has `/`, and nothing that `mounts` hasn't, and each
+    place once.
 
 In the first form a fault is `self_check`, exit 3; of a file it is
 `layout_bad`.  All faults are given, not the first alone.
@@ -1713,6 +1937,23 @@ disk has `"boot_code": {"kind": "grub2"}`, and `efi` is null.  An LV, of
 with `volume_groups` as `vg_summary` gives them and `device` added to each PV,
 and the PV's partition as `{"type": "LVM2_member", "uuid": "Opv0gf-..."}`.
 
+A btrfs, of `debian13-sv`: its content, its entry in `storage.btrfs`, and what is there
+only since `/srv/byhand` was mounted by hand, `backup_sources` and `root` in `mounts`:
+
+```
+"content": {"type": "btrfs", "uuid": "44827fdc-...", "label": null,
+  "features": ["extended_iref", "skinny_metadata", "no_holes"],
+  "compat_ro_features": ["free_space_tree"], "checksum": "crc32c",
+  "node_size": 16384, "sector_size": 4096, "total_bytes": 14106492928}
+"btrfs": [{"uuid": "44827fdc-...", "devices": ["vda3"],
+  "allocation_profiles": {"data": ["single"], "metadata": ["dup"], "system": ["dup"]},
+  "subvolumes": [{"id": 256, "path": "@rootfs"}, {"id": 257, "path": "@home"},
+                 {"id": 258, "path": "@byhand"}],
+  "default_subvolume": {"id": 5}}]
+"backup_sources": [{"path": "/srv/byhand", "from": "/srv/byhand", "device": "vda3",
+  "fstype": "btrfs", "source": "/dev/vda3", "subvol": "/@byhand"}, ...]
+```
+
 ## Checking and accepting
 
 `--check FILE`:
@@ -1825,8 +2066,8 @@ write: `not_a_layout`, `layout_old`, `layout_other_backup`, `layout_bad`,
 `layout_not_accepted`, and what `layout` itself refuses a backup for.  It also
 compares the mounts below the target with the layout's fstab: each line with a
 `resolves_to`, other than swap, must be a mount there, of that type
-[`target`].  `noauto` lines count too, since `load` mounts them, and ext2 to ext4 count as
-one type.  Else `/boot`'s files could go into the root file system.  At its end
+[`target`].  `noauto` lines count too, but for those that `load` leaves out
+(mondo-unpack.md, "Refusals"), and ext2 to ext4 count as one type.  Else `/boot`'s files could go into the root file system.  At its end
 `unpack` lists the open points of the levels `start` and `loss` once more, under
 "Check these now:" (mondo-unpack.md, "The report").  Without
 the option `unpack` stays as it is.
@@ -2065,22 +2306,25 @@ types that `Facts` is made of are shared.
 |---|---|
 | `layout/refuse.rs` | `SYSTEMS`, `type_agrees`, every "not in this version" |
 | `layout/system.rs` | which system it is where no os-release says it: what other files say, and `--set os=` |
-| `layout/signs.rs` | signs of encryption, RAID, btrfs and ZFS, in every source that can have one |
+| `layout/signs.rs` | signs of encryption, RAID and ZFS, in every source that can have one |
 | `layout/disks.rs`, `layout/nolog.rs` | tables and partitions, with and without a log; disks left out |
 | `layout/volumes.rs` | LVM |
 | `layout/fs.rs` | contents, features.  With it holt's `fsprofiles.rs`, declared here by `#[path]` |
+| `layout/btrfs.rs` | the subvolumes of a btrfs and all that is said of it |
+| `layout/flow.rs` | what was at each place during the backup and what is there for the restore, so where a btrfs's files go |
+| `layout/mkfs.rs` | how a btrfs, an F2FS and a NILFS2 are made |
 | `layout/refs.rs`, `layout/boot.rs` | fstab and references; everything under `boot` |
 | `layout/homes.rs` | directories that were encrypted for themselves |
 | `layout/left.rs` | what Mondo left out by its path; what it saved of mounted images |
 | `layout/room.rs` | the layout's file systems and what they hold; whether the files may not fit; the words for `--fit`.  The count is `room.rs`'s, one directory up |
 | `layout/grade.rs`, `tests/matrix.tsv` | how well such a system with such disks is tested; the file it says that by |
 | `layout/assemble.rs`, `layout/make.rs` | the JSON with its `mondo` block; the order of it all |
-| `layout/verify.rs`, `layout/breaks.rs` | the 16 checks; tests of them by someone else |
+| `layout/verify.rs`, `layout/breaks.rs` | the 18 checks; tests of them by someone else |
 | `layout/accept.rs`, `layout/show.rs` | the token, `--check`, `--accept`; the text |
 | `layout/run.rs`, `layout/file.rs` | the command from the media to the report; the file read, put in place and replaced |
 | `cli.rs`, `render.rs`, `sys.rs`, `unpack.rs` | the command line, the documents, `renameat2`, `unpack --layout` |
 | `layout/unknown.rs` | what the machine had and nothing in the backup says: `not_known` |
-| `layout/testing.rs`, `layout/whole.rs`, `layout/levels.rs`, `layout/silent.rs` | (tests) `Facts` by hand; both halves together; code, level and text; the rule "never silent" |
+| `layout/testing.rs`, `layout/whole.rs`, `layout/levels.rs`, `layout/silent.rs`, `layout/chance.rs` | (tests) `Facts` by hand; both halves together; code, level and text; the rule "never silent" |
 | `layout/judge.rs`, `tests/model.rs`, `tests/model/` | (tests) a layout against a dump; the records Mondo would have made on the guests that have one: mondo-testing.md, "Tier 1".  `tests/model.rs` is a module of the library's tests, not a program |
 
 ### Where they meet
@@ -2117,7 +2361,7 @@ show::text(&Value, Option<&Judged>, &mut dyn Write) -> io::Result<()>
 
 ## Tests
 
-**Unit**: each parser with its real text and with each refusal; each of the 16
+**Unit**: each parser with its real text and with each refusal; each of the 18
 checks with a layout that breaks only that one, twice over by two people; each
 row of the "from" tables with its sources there, missing and in disagreement.
 
@@ -2130,8 +2374,9 @@ installed; `cut.py --self-test` packs one of each and reads it back, and a test 
 that.  Twelve backups of whole systems of stage 2, each with a dump, are beside them: the
 eleven whose restores were approved, and `kali-old-kernel`, by which no row goes.  Eleven
 more, each with a bko-holt dump of the same boot, are of stage 1 of mondo-testing.md: backups of
-`/etc` alone, with the names read in the guest.  Three of those are held against
-their dumps (`tests/model.rs`), eight must be refused with their true reason.  Each directory is a
+`/etc` alone, with the names read in the guest.  Stage 3 added three like them, of `debian13-sv`,
+`fedora44-uefi` and `zorin18`.  Nine of these fourteen are held against
+their dumps (`tests/model.rs`), five must be refused with their true reason.  Each directory is a
 `Backup` without media (`gather::fixture::load`).  An ignored test compares
 them with what the reader makes of the media in `BKO_MONDO_LAYOUT_MEDIA`.
 
@@ -2146,7 +2391,7 @@ through `--check` and `unpack --layout`; a layout of schema 1; the printed
 steps, that no page has `--hash` or a line of over 80 characters, and `load`
 only for an accepted one; `--hash` with a terminal.
 
-**Levels** (`layout/levels.rs`): 50 machines, with and without answers, whose
+**Levels** (`layout/levels.rs`): 63 machines, with and without answers, whose
 layouts have every code between them.  Each pair of code and text must be in the
 table with its level, and each line of the table in some layout.  And each
 `--set` that a point offers is given back to `layout`: it is never a wrong
@@ -2180,7 +2425,7 @@ the other firmware entries.  And bko-holt's own dumps of the three guests
 layout differs has an open point, or a note that names the partition (labels,
 and the names of GPT partitions), or is one of 12 kinds listed with a reason.
 What a dump has and a layout never has is listed too, in eight groups with a
-reason each, and 21 kinds that a tool makes in its usual way must have the
+reason each, and 27 kinds that a tool makes in its usual way must have the
 usual value on these machines: ext's `errors=continue`, XFS's `imax_pct` 25.
 Of the 12, five are of another day; two say the same in another way; the rest is
 a CD drive, the rescue kernel, the size of small files on the ESP, who wrote
@@ -2225,24 +2470,24 @@ partition; dracut on Ubuntu; each `--set`.
 **LVM for real**: the group made without `/etc/lvm/backup` goes through
 `vgcfgrestore` and `vgchange` on a loop device, once, by hand.
 
-**Never silent** (`layout/silent.rs`): what is removed from the three fixtures
-or damaged in them, and in twelve machines made from them (encrypted homes, a
-data disk that isn't made, a system without a proof, a backup without labels, an
-encrypted stick mounted by hand, a GRUB that may open encrypted disks, a file over
-GRUB's settings, a share and a second place, a volume by its link, files where a
-disk would be, a backup of some directories alone, one made from a list of files) and two without os-release, with the user's answer, gives a
-refusal, the same layout, or an open point for each value that changed: its path
-is there, and its text isn't in the undamaged layout and has the new value.
-mondo-testing.md, "Never silent", has the rule, its short lists and what
-can't be noticed.  Taken away, or made unreadable, is each source alone and each
-pair of them; damaged is each file with a line removed, doubled, swapped with the
-next, cut at up to 150 lengths, and with up to 250 bits flipped.  One pair and
-one damage in eleven by default, all with `--ignored`.  Twenty-three more machines,
-eight of them real, are encrypted, on RAID, btrfs, ZFS, F2FS or a thin pool, or of a
-system that isn't taken: with any source or pair of sources gone
-they stay refused, or the page says what they were.  The 13 modelled machines
-that are taken join in: every source of them alone in the normal test, all the
-rest with `--ignored`.
+**Never silent** (`layout/silent.rs`): what is removed from the three fixtures or damaged in
+them, and in fifteen machines made from them (encrypted homes, a data disk that isn't made,
+a system without a proof, a backup without labels, an encrypted stick mounted by hand, a
+GRUB that may open encrypted disks, a file over GRUB's settings, a share and a second place,
+a volume by its link, files where a disk would be, a backup of some directories alone, one
+made from a list of files, a btrfs whose default subvolume is `/`, one with subvolumes
+mounted by hand, one beside a partition that could be its second half) and two without os-release, with the user's answer, gives a refusal, the
+same layout, or an open point for each value that changed: its path is there, and its text
+isn't in the undamaged layout and has the new value. mondo-testing.md, "Never silent", has
+the rule, its short lists and what can't be noticed.  Taken away, or made unreadable, is
+each source alone and each pair of them; damaged is each file with a line removed, doubled,
+swapped with the next, cut at up to 150 lengths, and with up to 250 bits flipped; of a
+btrfs's lines in the log's mounts each bit of a subvolume's name and ID.  One pair and one
+damage in eleven by default, all with `--ignored`.  Twenty more machines, five of them real,
+are encrypted, on RAID, ZFS, a btrfs of two disks or a thin pool, or of a system that isn't
+taken: with any source or pair of sources gone they stay refused, or the page says what they
+were.  The 18 modelled machines that are taken join in: every source of them alone in the
+normal test, all the rest with `--ignored`.
 
 **The command**: exit statuses, `--output` on a file, a link and a full file
 system, `BKO_HOLT_NO_COMMIT` (exit 4 with `--accept` too: the file is still a
@@ -2397,11 +2642,36 @@ For the user:
 6. **The three restores** ("Restored for real"): their output was approved by
    the user on 2026-12-22.  That of the eleven of stage 2 was on 2026-12-24.
 
-For later: LUKS, btrfs, md and thin volumes; a file system on a whole disk;
+7. **What stage 3 chose** (2026-12-24; "btrfs", "F2FS and NILFS2").  Each is the safest way
+   that was seen, for the user to change:
+   - records that contradict each other about a subvolume or its ID are refused, not
+     decided;
+   - if the log shows another subvolume at a place than fstab has, the files go by fstab,
+     also where they are then mixed with that one's own;
+   - of two subvolumes on one line of fstab the last counts, as for the kernel;
+   - `unpack` refuses a target where a btrfs shows another subvolume than the layout has;
+   - what was mounted by hand is mounted for the restore only if it is a btrfs subvolume, and
+     only where `load` does that; its files from a second place become plain files;
+   - a snapshot at Snapper's place that somebody had mounted by hand comes back in directories,
+     since bko-holt makes one there only from a restic repository;
+   - a subvolume with a comma in its name that was mounted by hand is refused;
+   - one loader's entry that names no subvolume decides the default one, whatever the others
+     have;
+   - an empty block for GRUB is written where `grubenv` asks for one;
+   - a swap file on btrfs comes back without `chattr +C`, and can't be used until it is made
+     anew.
+
+8. **Something mounted on top of an ext4's or XFS's place in fstab** (2026-12-25, tried on a
+   modelled machine): the backup has the files of what was on top, they go into the file
+   system that fstab has there, and nothing is said of it.  On btrfs it is said.  This is
+   older than stage 3 and isn't mended.
+
+For later: LUKS, md, thin volumes and a btrfs on several devices; a file system on a whole disk;
 systemd-boot; 3.3's log and records, of which there is no backup yet; Mondo's
 own `-x` images.
 
-Not proven: every row for a missing log, the older fdisk forms (their texts in
+Not proven: btrfs, F2FS and NILFS2, until the user has approved what the six restores
+wrote; every row for a missing log, the older fdisk forms (their texts in
 the tests are written by hand, not by those versions), the names
 libfdisk 2.26 to 2.37 prints, `mdstat` with an array other than RAID 10, a raidtab,
 a CSV with a mark, `i-want-my-lvm` with its `lvcreate` lines, and the restore with

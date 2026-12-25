@@ -5,8 +5,10 @@
 
 use super::Fault;
 use super::assemble::{DRAFT, READY};
+use super::btrfs;
 use super::refs::{hardware, unhex};
 use super::refuse::{self, Family};
+use super::tables::unescape;
 use super::volumes;
 use crate::json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,6 +73,28 @@ const XFS: [&str; 12] = [
     "nrext64",
 ];
 
+/// Those of a btrfs that `load` passes to mkfs, and those of them that the kernel
+/// can read past.
+const BTRFS: [&str; 3] = ["extended_iref", "skinny_metadata", "no_holes"];
+const BTRFS_RO: [&str; 2] = ["free_space_tree", "block_group_tree"];
+/// What mkfs.f2fs can turn on without a table of its own.
+const F2FS: [&str; 11] = [
+    "encrypt",
+    "extra_attr",
+    "project_quota",
+    "inode_checksum",
+    "flexible_inline_xattr",
+    "quota",
+    "inode_crtime",
+    "lost_found",
+    "verity",
+    "sb_checksum",
+    "compression",
+];
+/// The ID of a btrfs's top level, and of the first subvolume in it.
+const TOP: u64 = 5;
+const FIRST: u64 = 256;
+
 /// All that is wrong with LAYOUT; nothing if it can be used.
 pub fn structure(layout: &Value) -> Vec<Fault> {
     let mut v = Verify {
@@ -83,6 +107,8 @@ pub fn structure(layout: &Value) -> Vec<Fault> {
     v.volumes();
     v.contents();
     v.fstab();
+    v.btrfs();
+    v.sources();
     v.boot();
     if let Some(all) = layout.as_object() {
         for (key, value) in all.iter().filter(|(k, _)| k != "mondo") {
@@ -717,6 +743,9 @@ impl<'a> Verify<'a> {
             let (ok, most) = match kind {
                 "ext2" | "ext3" | "ext4" => (guid(uuid), 16),
                 "xfs" => (guid(uuid), 12),
+                "btrfs" => (guid(uuid), 255),
+                "f2fs" => (guid(uuid), 512),
+                "nilfs2" => (guid(uuid), 80),
                 "swap" => (guid(uuid), 15),
                 "vfat" => (fat(uuid) && uuid != "0000-0000", 11),
                 "LVM2_member" => (lvm_id(uuid), 0),
@@ -747,6 +776,7 @@ impl<'a> Verify<'a> {
             }
             match kind {
                 "ext2" | "ext3" | "ext4" | "xfs" => file_system(c, kind, d, &mut say),
+                "btrfs" | "f2fs" | "nilfs2" => other_system(c, kind, d, &mut say),
                 "vfat" => fat_size(c, d, &mut say),
                 "swap" => {
                     if d.bytes < 40 << 10 {
@@ -817,6 +847,124 @@ impl<'a> Verify<'a> {
         }
         let text = "has no line for / with a device of the layout";
         self.need(root, "/storage/fstab", text);
+    }
+
+    /// Check 17: `storage.btrfs` has each btrfs once, with every subvolume that
+    /// something mounts.
+    fn btrfs(&mut self) {
+        let layout = self.layout;
+        let mut left: BTreeSet<&str> = {
+            let all = self.devices.iter();
+            let own = |d: &Device<'_>| d.content.and_then(|c| c.get_str("type")) == Some("btrfs");
+            all.filter(|(_, d)| own(d)).map(|(n, _)| &n[..]).collect()
+        };
+        let mut faults: Vec<(String, String)> = Vec::new();
+        for (i, b) in layout.arr_at(&["storage", "btrfs"]).iter().enumerate() {
+            let path = format!("/storage/btrfs/{i}");
+            let mut say = |at: String, text: &str| faults.push((at, text.into()));
+            let [name] = b.arr_at(&["devices"]) else {
+                say(format!("{path}/devices"), "isn't one device");
+                continue;
+            };
+            let name = name.as_str().unwrap_or("");
+            if !left.remove(name) {
+                say(
+                    format!("{path}/devices"),
+                    "is no btrfs in the layout, or is there twice",
+                );
+                continue;
+            }
+            let content = self.devices.get(name).and_then(|d| d.content);
+            if content.and_then(|c| c.get_str("uuid")) != b.get_str("uuid") {
+                say(format!("{path}/uuid"), "isn't that of its device");
+            }
+            for of in ["data", "metadata"] {
+                let list = b.arr_at(&["allocation_profiles", of]);
+                if !matches!(list, [p] if matches!(p.as_str(), Some("single" | "dup"))) {
+                    let at = format!("{path}/allocation_profiles/{of}");
+                    say(at, "is neither single nor dup");
+                }
+            }
+            // Path and ID of each, with the top level.
+            let mut all: Vec<(&str, Option<u64>)> = vec![("", Some(TOP))];
+            for (j, s) in b.arr_at(&["subvolumes"]).iter().enumerate() {
+                let at = format!("{path}/subvolumes/{j}");
+                let (sub, id) = (s.get_str("path").unwrap_or(""), s.get("id"));
+                let part = |p: &str| !matches!(p, "" | "." | "..") && p.len() <= 255;
+                if !sub.split('/').all(part) {
+                    say(format!("{at}/path"), "is no path of a subvolume");
+                } else if all.iter().any(|a| a.0 == sub) {
+                    say(format!("{at}/path"), "is there twice");
+                }
+                let id = id.filter(|n| !n.is_null());
+                let number = id.and_then(Value::as_u64).filter(|n| *n >= FIRST);
+                if id.is_some() && number.is_none() {
+                    say(format!("{at}/id"), "is no ID of a subvolume");
+                } else if number.is_some() && all.iter().any(|a| a.1 == number) {
+                    say(format!("{at}/id"), "is there twice");
+                }
+                all.push((sub, number));
+            }
+            let default = b.at(&["default_subvolume", "id"]).and_then(Value::as_u64);
+            if default.is_none() || !all.iter().any(|a| a.1 == default) {
+                let at = format!("{path}/default_subvolume/id");
+                say(at, "is the ID of none of its subvolumes");
+            }
+            let on = |v: &Value, key: &str| v.get_str(key) == Some(name);
+            let lines = layout.arr_at(&["storage", "fstab"]).iter().enumerate();
+            for (k, l) in lines.filter(|(_, l)| on(l, "resolves_to")) {
+                if let Some(fault) = names_one(layout, l, &all) {
+                    say(format!("/storage/fstab/{k}/options"), fault);
+                }
+            }
+            let mounts = layout.arr_at(&["storage", "mounts"]).iter().enumerate();
+            for (k, m) in mounts.filter(|(_, m)| on(m, "device")) {
+                let root = m.get_str("root").map(|r| r.trim_matches('/'));
+                if root.is_some_and(|r| !all.iter().any(|a| a.0 == r)) {
+                    let at = format!("/storage/mounts/{k}/root");
+                    say(at, "is no subvolume of its btrfs");
+                }
+            }
+        }
+        for name in left {
+            let at = self.devices[name].path.clone();
+            faults.push((at, "is a btrfs that isn't in storage.btrfs".into()));
+        }
+        for (path, text) in faults {
+            self.say(&path, text);
+        }
+    }
+
+    /// Check 18: `load` mounts what `storage.backup_sources` has, so each must be one
+    /// of `storage.mounts`, and `/` among them.
+    fn sources(&mut self) {
+        let layout = self.layout;
+        let all = layout.arr_at(&["storage", "backup_sources"]);
+        let mounts = layout.arr_at(&["storage", "mounts"]);
+        let mut seen = BTreeSet::new();
+        for (i, s) in all.iter().enumerate() {
+            let path = format!("/storage/backup_sources/{i}");
+            let same = |m: &Value| {
+                let key = |a: &str, b: &str| s.get_str(a).is_some() && s.get_str(a) == m.get_str(b);
+                let at = key("path", "target") && key("from", "target");
+                at && key("device", "device")
+                    && key("fstype", "fstype")
+                    && s.get_str("subvol") == m.get_str("root")
+            };
+            let there = mounts.iter().any(same);
+            self.need(there, &path, "isn't as storage.mounts has it");
+            let once = seen.insert(s.get_str("path").unwrap_or(""));
+            self.need(once, &path, "is there twice");
+        }
+        let root = all.is_empty() || seen.contains("/");
+        self.need(root, "/storage/backup_sources", "doesn't have /");
+        let own = self.devices.iter();
+        let own = own.filter_map(|(name, d)| Some((name, d.content?)));
+        let own = own.filter(|(_, c)| c.get_str("type") == Some(btrfs::KIND));
+        let not = own.flat_map(|(name, c)| btrfs::not_mounted(layout, name, c));
+        let not: Vec<String> = not.collect();
+        let text = format!("has what `load` doesn't mount: {}", not.join(", "));
+        self.need(not.is_empty(), "/storage/backup_sources", &text);
     }
 
     /// The device of the layout that SPEC names.
@@ -1152,6 +1300,95 @@ fn file_system(c: &Value, kind: &str, d: &Device<'_>, say: &mut dyn FnMut(&str, 
     }
 }
 
+/// Check 8 for the others: what `load` tells mkfs of a btrfs, an F2FS or a NILFS2.
+fn other_system(c: &Value, kind: &str, d: &Device<'_>, say: &mut dyn FnMut(&str, &str)) {
+    const UNKNOWN: &str = "have one that isn't known";
+    const SECTOR: &str = "is no size for this type, or less than a sector of the disk";
+    const LARGE: &str = "is more than the device has";
+    let number = |key: &str| c.get_u64(key).unwrap_or(0);
+    let list = |key: &str| -> Vec<&str> {
+        let all = c.arr_at(&[key]).iter();
+        all.map(|f| f.as_str().unwrap_or("")).collect()
+    };
+    let known = |key: &str, all: &[&str]| list(key).iter().all(|f| all.contains(f));
+    let some = |key: &str| c.get(key).and_then(Value::as_array).is_some();
+    if !some("features") {
+        say("/features", "are missing");
+    }
+    let block = number("block_size");
+    match kind {
+        "btrfs" => {
+            if !known("features", &BTRFS) {
+                say("/features", UNKNOWN);
+            }
+            let ro = list("compat_ro_features");
+            if !some("compat_ro_features") || !known("compat_ro_features", &BTRFS_RO) {
+                say("/compat_ro_features", UNKNOWN);
+            }
+            // The kernel doesn't take the one without the others.
+            let needs = ro.contains(&"free_space_tree") && list("features").contains(&"no_holes");
+            if ro.contains(&"block_group_tree") && !needs {
+                let text = "have block_group_tree without free_space_tree and no_holes";
+                say("/compat_ro_features", text);
+            }
+            let sector = number("sector_size");
+            if sector != 4096 || d.sector > sector {
+                say(
+                    "/sector_size",
+                    "isn't 4096, or less than a sector of the disk",
+                );
+            }
+            let node = number("node_size");
+            if !node.is_power_of_two() || !(4096..=65536).contains(&node) {
+                say("/node_size", "is no size for this type");
+            }
+            let sums = ["crc32c", "xxhash", "sha256", "blake2"];
+            if !c.get_str("checksum").is_some_and(|s| sums.contains(&s)) {
+                say("/checksum", "is none that btrfs has");
+            }
+            let block = c.get("grub_env_block");
+            if block.is_some_and(|b| b.as_object().is_none_or(|o| !o.is_empty())) {
+                say("/grub_env_block", "isn't the empty one that is made");
+            }
+            if number("total_bytes") > d.bytes {
+                say("/total_bytes", LARGE);
+            }
+        }
+        "f2fs" => {
+            if !known("features", &F2FS) {
+                say("/features", UNKNOWN);
+            }
+            if block != 4096 || d.sector > block {
+                say("/block_size", SECTOR);
+            }
+            if number("blocks")
+                .checked_mul(block)
+                .is_none_or(|b| b > d.bytes)
+            {
+                say("/blocks", LARGE);
+            }
+        }
+        _ => {
+            if !known("features", &["block_count"]) {
+                say("/features", UNKNOWN);
+            }
+            if !matches!(block, 1024 | 2048 | 4096) || d.sector > block {
+                say("/block_size", SECTOR);
+            }
+            let per = number("blocks_per_segment");
+            if !per.is_power_of_two() || per < 16 {
+                say("/blocks_per_segment", "is no size for a segment");
+            }
+            if !(1..100).contains(&number("reserved_segments_percentage")) {
+                say("/reserved_segments_percentage", "is no part of 100");
+            }
+            if number("size_bytes") > d.bytes {
+                say("/size_bytes", LARGE);
+            }
+        }
+    }
+}
+
 /// Check 8 for FAT.
 fn fat_size(c: &Value, d: &Device<'_>, say: &mut dyn FnMut(&str, &str)) {
     let bits = c.get("fat_bits").filter(|v| !v.is_null());
@@ -1191,9 +1428,37 @@ fn fat_size(c: &Value, d: &Device<'_>, say: &mut dyn FnMut(&str, &str)) {
     }
 }
 
+/// What is wrong with the subvolume that L, a line of LAYOUT's fstab for a btrfs, names.
+/// ALL are the path and the ID of each that it has.
+fn names_one(layout: &Value, l: &Value, all: &[(&str, Option<u64>)]) -> Option<&'static str> {
+    let options = l.get_str("options").unwrap_or("");
+    if btrfs::for_load(options).is_some() {
+        return Some("name a subvolume in a way that `load` reads as another");
+    }
+    let last = |key: &str| {
+        let mut own = options.split(',').filter_map(|o| o.strip_prefix(key));
+        own.next_back()
+    };
+    let sub = last("subvol=").and_then(unescape);
+    let sub = sub.map(|s| s.trim_matches('/').to_string());
+    let id = last("subvolid=").map(|n| match n.parse() {
+        Ok(0) => Some(TOP),
+        n => n.ok(),
+    });
+    let fits = |a: &(&str, Option<u64>)| {
+        sub.as_ref().is_none_or(|s| s == a.0) && id.is_none_or(|n| n == a.1)
+    };
+    // A line that `load` passes over can name one that it doesn't make.
+    let gone = sub.as_ref().is_some_and(|s| btrfs::timeshift(s));
+    let gone = gone && btrfs::passed_over(layout, l);
+    let some = sub.is_some() || id.is_some();
+    (some && !gone && !all.iter().any(fits))
+        .then_some("name a subvolume that its btrfs doesn't have")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::testing::{deb, made, rlvm, set, ubuefi};
+    use super::super::testing::{deb, made, on_btrfs, rlvm, root_is, set, ubuefi};
     use super::*;
     use crate::json;
 
@@ -1222,6 +1487,28 @@ mod tests {
         Deb,
         Efi,
         Lvm,
+        /// With `/` on btrfs, on F2FS and on NILFS2.
+        Btr,
+        F2,
+        Nil,
+    }
+
+    /// Each M's layout.
+    fn all_made() -> [Value; 6] {
+        let btrfs = on_btrfs(&[
+            ("/", "subvol=@rootfs", "subvolid=256,subvol=/@rootfs"),
+            ("/home", "subvol=@home", "subvolid=257,subvol=/@home"),
+            ("/srv/x", "", "subvolid=258,subvol=/@x"),
+            // `load` wouldn't mount this one.
+            ("/srv/y", "", "subvolid=257,subvol=/@home"),
+        ]);
+        let of = |kind| {
+            let mut f = deb();
+            root_is(&mut f, kind, "rw");
+            f
+        };
+        let all = [deb(), ubuefi(), rlvm(), btrfs, of("f2fs"), of("nilfs2")];
+        all.map(|f| made(&f, &[]))
     }
 
     enum Do {
@@ -1239,7 +1526,7 @@ mod tests {
 
     #[allow(clippy::too_many_lines)]
     fn cases() -> Vec<Case> {
-        use M::{Deb, Efi, Lvm};
+        use M::{Btr, Deb, Efi, F2, Lvm, Nil};
         let p = "/storage/disks/0/partitions/0";
         vec![
             (1, Deb, Put("/format", "\"x\""), "/format"),
@@ -1422,7 +1709,7 @@ mod tests {
             (
                 7,
                 Deb,
-                Put("/storage/disks/0/partitions/0/content/type", "\"btrfs\""),
+                Put("/storage/disks/0/partitions/0/content/type", "\"jfs\""),
                 "/type",
             ),
             (
@@ -1878,19 +2165,357 @@ mod tests {
                 Put("/storage/mounts/0/options", "\"a\\u001bb\""),
                 "/mounts/0/options",
             ),
+            (
+                8,
+                Btr,
+                Put(
+                    "/storage/disks/0/partitions/2/content/features",
+                    r#"["raid56"]"#,
+                ),
+                "content/features",
+            ),
+            (
+                8,
+                Btr,
+                Put(
+                    "/storage/disks/0/partitions/2/content/compat_ro_features",
+                    r#"["verity"]"#,
+                ),
+                "content/compat_ro_features",
+            ),
+            (
+                8,
+                Btr,
+                Put(
+                    "/storage/disks/0/partitions/2/content/compat_ro_features",
+                    r#"["block_group_tree"]"#,
+                ),
+                "content/compat_ro_features",
+            ),
+            (
+                8,
+                Btr,
+                Put("/storage/disks/0/partitions/2/content/sector_size", "16384"),
+                "content/sector_size",
+            ),
+            (
+                8,
+                Btr,
+                Put("/storage/disks/0/partitions/2/content/node_size", "2048"),
+                "content/node_size",
+            ),
+            (
+                8,
+                Btr,
+                Put("/storage/disks/0/partitions/2/content/node_size", "5000"),
+                "content/node_size",
+            ),
+            (
+                8,
+                Btr,
+                Put("/storage/disks/0/partitions/2/content/checksum", r#""md5""#),
+                "content/checksum",
+            ),
+            (
+                8,
+                Btr,
+                Put(
+                    "/storage/disks/0/partitions/2/content/total_bytes",
+                    "99999999999999",
+                ),
+                "content/total_bytes",
+            ),
+            (
+                8,
+                F2,
+                Put(
+                    "/storage/disks/0/partitions/2/content/features",
+                    r#"["zoned"]"#,
+                ),
+                "content/features",
+            ),
+            (
+                8,
+                F2,
+                Put("/storage/disks/0/partitions/2/content/block_size", "1024"),
+                "content/block_size",
+            ),
+            (
+                8,
+                F2,
+                Put("/storage/disks/0/partitions/2/content/blocks", "99999999"),
+                "content/blocks",
+            ),
+            (
+                8,
+                Nil,
+                Put("/storage/disks/0/partitions/2/content/features", r#"["x"]"#),
+                "content/features",
+            ),
+            (
+                8,
+                Nil,
+                Put("/storage/disks/0/partitions/2/content/block_size", "512"),
+                "content/block_size",
+            ),
+            (
+                8,
+                Nil,
+                Put(
+                    "/storage/disks/0/partitions/2/content/blocks_per_segment",
+                    "100",
+                ),
+                "content/blocks_per_segment",
+            ),
+            (
+                8,
+                Nil,
+                Put(
+                    "/storage/disks/0/partitions/2/content/blocks_per_segment",
+                    "8",
+                ),
+                "content/blocks_per_segment",
+            ),
+            (
+                8,
+                Nil,
+                Put(
+                    "/storage/disks/0/partitions/2/content/reserved_segments_percentage",
+                    "0",
+                ),
+                "content/reserved_segments_percentage",
+            ),
+            (
+                8,
+                Nil,
+                Put(
+                    "/storage/disks/0/partitions/2/content/size_bytes",
+                    "99999999999999",
+                ),
+                "content/size_bytes",
+            ),
+            (
+                8,
+                Btr,
+                Drop("/storage/disks/0/partitions/2/content/features"),
+                "content/features",
+            ),
+            (
+                8,
+                F2,
+                Drop("/storage/disks/0/partitions/2/content/features"),
+                "content/features",
+            ),
+            (
+                8,
+                Nil,
+                Drop("/storage/disks/0/partitions/2/content/features"),
+                "content/features",
+            ),
+            (
+                8,
+                Btr,
+                Drop("/storage/disks/0/partitions/2/content/compat_ro_features"),
+                "content/compat_ro_features",
+            ),
+            // `load` takes the first of two.
+            (
+                17,
+                Btr,
+                Put(
+                    "/storage/fstab/4/options",
+                    r#""subvol=@home,subvol=@rootfs""#,
+                ),
+                "/fstab/4/options",
+            ),
+            (
+                17,
+                Btr,
+                Put("/storage/btrfs/0/devices", r#"["vda3", "vda1"]"#),
+                "/btrfs/0/devices",
+            ),
+            (
+                17,
+                Btr,
+                Put("/storage/btrfs/0/devices", r#"["vda1"]"#),
+                "/btrfs/0/devices",
+            ),
+            (
+                17,
+                Btr,
+                Put(
+                    "/storage/btrfs/0/uuid",
+                    r#""7e57ab1e-0000-4000-8000-000000000001""#,
+                ),
+                "/btrfs/0/uuid",
+            ),
+            (
+                17,
+                Btr,
+                Put("/storage/btrfs/0/allocation_profiles/data", r#"["raid1"]"#),
+                "/allocation_profiles/data",
+            ),
+            (
+                17,
+                Btr,
+                Put("/storage/btrfs/0/allocation_profiles/metadata", "[]"),
+                "/allocation_profiles/metadata",
+            ),
+            (
+                17,
+                Btr,
+                Put("/storage/btrfs/0/subvolumes/1/path", r#""a/../b""#),
+                "/subvolumes/1/path",
+            ),
+            (
+                17,
+                Btr,
+                Put("/storage/btrfs/0/subvolumes/1/path", r#""""#),
+                "/subvolumes/1/path",
+            ),
+            (
+                17,
+                Btr,
+                Put("/storage/btrfs/0/subvolumes/1/path", r#""@rootfs""#),
+                "/subvolumes/1/path",
+            ),
+            (
+                17,
+                Btr,
+                Put("/storage/btrfs/0/subvolumes/1/id", "256"),
+                "/subvolumes/1/id",
+            ),
+            (
+                17,
+                Btr,
+                Put("/storage/btrfs/0/subvolumes/1/id", "255"),
+                "/subvolumes/1/id",
+            ),
+            (
+                17,
+                Btr,
+                Put("/storage/btrfs/0/subvolumes/1/id", r#""x""#),
+                "/subvolumes/1/id",
+            ),
+            (
+                17,
+                Btr,
+                Put("/storage/btrfs/0/default_subvolume/id", "300"),
+                "/default_subvolume/id",
+            ),
+            (
+                17,
+                Btr,
+                Drop("/storage/btrfs/0/default_subvolume/id"),
+                "/default_subvolume/id",
+            ),
+            (
+                17,
+                Btr,
+                Put("/storage/fstab/4/options", r#""subvol=@gone""#),
+                "/fstab/4/options",
+            ),
+            (
+                17,
+                Btr,
+                Put("/storage/fstab/4/options", r#""subvolid=300""#),
+                "/fstab/4/options",
+            ),
+            (
+                17,
+                Btr,
+                Put(
+                    "/storage/fstab/4/options",
+                    r#""subvolid=257,subvol=@rootfs""#,
+                ),
+                "/fstab/4/options",
+            ),
+            (17, Btr, Put("/storage/btrfs", "[]"), "/partitions/2"),
+            (
+                17,
+                Btr,
+                Push("/storage/btrfs", r#"{"devices": ["vda3"]}"#),
+                "/btrfs/1/devices",
+            ),
+            (
+                18,
+                Btr,
+                Put("/storage/backup_sources/2/subvol", r#""/@rootfs""#),
+                "/backup_sources/2",
+            ),
+            (
+                18,
+                Btr,
+                Put("/storage/backup_sources/2/device", r#""vda1""#),
+                "/backup_sources/2",
+            ),
+            (
+                18,
+                Btr,
+                Put("/storage/backup_sources/2/path", r#""/hom""#),
+                "/backup_sources/2",
+            ),
+            (
+                18,
+                Btr,
+                Put("/storage/backup_sources/2/from", r#""/hom""#),
+                "/backup_sources/2",
+            ),
+            (
+                18,
+                Btr,
+                Put("/storage/backup_sources/2/fstype", r#""ext4""#),
+                "/backup_sources/2",
+            ),
+            (
+                18,
+                Btr,
+                Push("/storage/backup_sources", r#"{"path": "/"}"#),
+                "/backup_sources/4",
+            ),
+            (
+                18,
+                Btr,
+                Drop("/storage/backup_sources/1"),
+                "/backup_sources",
+            ),
+            (
+                18,
+                Btr,
+                Push(
+                    "/storage/backup_sources",
+                    r#"{"path": "/srv/y", "from": "/srv/y", "device": "vda3",
+                    "fstype": "btrfs", "source": "/dev/vda3", "subvol": "/@home"}"#,
+                ),
+                "/backup_sources",
+            ),
         ]
     }
 
     #[test]
     fn the_real_layouts_have_no_fault() {
-        for f in [deb(), ubuefi(), rlvm()] {
-            assert_eq!(structure(&made(&f, &[])), []);
+        for v in all_made() {
+            assert_eq!(structure(&v), []);
+        }
+    }
+
+    /// What GRUB had in its own block no record has.
+    #[test]
+    fn a_block_of_grubs_is_made_empty() {
+        let v = &all_made()[M::Btr as usize];
+        for (block, faults) in [("{}", 0), (r#"{"next_entry":"1"}"#, 1), ("null", 1)] {
+            let mut v = v.clone();
+            let c = v.at_mut(&["storage", "disks", "0", "partitions", "2", "content"]);
+            let Some(Value::Obj(all)) = c else { panic!() };
+            all.push(("grub_env_block".into(), json::parse(block).unwrap()));
+            let found = structure(&v);
+            assert_eq!(found.len(), faults, "{block}: {found:?}");
         }
     }
 
     #[test]
     fn each_check_finds_what_it_is_for() {
-        let good = [deb(), ubuefi(), rlvm()].map(|f| made(&f, &[]));
+        let good = all_made();
         let mut seen = BTreeSet::new();
         for (check, machine, change, path) in cases() {
             let mut v = good[machine as usize].clone();
@@ -1915,7 +2540,7 @@ mod tests {
         }
         assert_eq!(
             seen.into_iter().collect::<Vec<_>>(),
-            (1..=16).collect::<Vec<_>>()
+            (1..=18).collect::<Vec<_>>()
         );
     }
 

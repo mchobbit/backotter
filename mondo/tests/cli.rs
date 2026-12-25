@@ -2021,8 +2021,11 @@ fn what_cannot_be_made_again_is_refused_by_its_code() {
         fs::write(b.dir(1).join("images/all.tar.gz"), run(&mut tar, b"")).unwrap();
         b
     };
+    let b = records("deb", "/dev/vda3 / ext4", "/dev/vda3 / zfs");
+    check(&b, "zfs", "/ is on ZFS");
+    // One that can be made, but the log has another there.
     let b = records("deb", "/dev/vda3 / ext4", "/dev/vda3 / btrfs");
-    check(&b, "btrfs", "btrfs");
+    check(&b, "records_disagree", "btrfs");
     let b = records("deb", "/dev/vda1 /boot ext4", "/dev/vda1 image ntfs");
     check(&b, "partition_image", "/dev/vda1");
     let b = records("deb", "/dev/vda3 / ext4", "/dev/vda3 / ext4 much");

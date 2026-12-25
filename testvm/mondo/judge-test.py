@@ -2,16 +2,20 @@
 """Tests judge.py: the records of real cells must be judged as they were, and a fault
 planted in them must be found, each by itself.
 
-  judge-test.py RECORDS [SUB] [PATTERN]    RECORDS/GUEST/SUB are kept cells; only the
-                                           plants whose names match PATTERN
+  judge-test.py RECORDS [SUB] [PATTERN]    RECORDS/GUEST/SUB are kept cells, of stage 2 or
+                                           of stage 3; only the plants whose names match
+                                           PATTERN
 
 Nothing in RECORDS is changed: a plant works on a directory of links, in which the file
 that it changes is a copy, or on the two file records in memory.  It ends with 1 if a
 plant passes, or fails for another reason than its own.
 
+No kept cell of stage 2 has a btrfs: `btrfs` below makes debian13-4kn one with the
+subvolumes of debian13-sv, on both sides, and the plants for those go on from there.
+
 The records aren't in the repository.  Those of debian13-4kn, zorin18-ext4, neon24,
 elementary8, ubuntu26-uefi and rocky10-old are needed, and judged too are the others of
-WANT that are there.
+WANT that are there.  Of stage 3 all of WANT3 are needed; they have a real btrfs or NILFS2.
 """
 import copy
 import gzip
@@ -39,6 +43,10 @@ WANT = {
     "rocky10-old": [("COMPARE", "holes lost.*rpmdb")],
     "ubuntu26-uefi": [],
 }
+# The cells of stage 3.  NILFS2 showed Mondo a journal as it was in memory, with 4 bytes that
+# never reached the source's disk: no document names that.
+JOURNAL = [("COMPARE", "files: content 1 no document names it.*/system@d3050f7fd826485fb170084dbb480df0-000000000000368a-00066032de14ad32.journal$")]
+WANT3 = {"debian13": [], "debian13-sv": [], "fedora44": [], "fedora44-uefi": [], "mint22": [], "zorin18": JOURNAL, "zorin18-2": JOURNAL}
 # What they must say "as Mondo read it" of, and of nothing else: a file whose mode was
 # changed while Mondo ran, and the labels of what was mounted on four directories, and
 # of one that Mondo left out.
@@ -46,6 +54,8 @@ AS_READ = {"ubuntu26-uefi": ["files: mode .*etc/fwupd/fwupd.conf: source 0640; a
            "rocky10-old": [f"files: selinux .*was mounted there.* {p}: .*{t}_t:s0; restored .*{t}_t:s0" for p, t in
                            (("proc", "proc"), ("sys", "sysfs"), ("dev", "device"), ("run", "var_run"))] +
                           ["files: selinux .*no label on its top directory.* mnt/work: source .*mnt_t:s0; Mondo's xattr list none; restored none"]}
+AS_READ |= {g: ["files: selinux .*was mounted there.* var/lib/nfs/rpc_pipefs: .*var_lib_nfs_t:s0; .*rpc_pipefs_t:s0; restored .*rpc_pipefs_t:s0"] +
+            [f"files: selinux .* {p}: " for p in ("proc", "sys", "dev", "run", "tmp", "mnt/work")] for g in ("fedora44", "fedora44-uefi")}
 BAD = judge.HARNESS, "SILENT", "COMPARE"
 # What judge.py reads.  What it writes there too must not be a link to a kept file.
 READS = [*(f"{w}-{x}" for w in ("src", "dst") for x in ("dump.json", "meta.json.gz", "state.txt", "changed")),
@@ -66,11 +76,11 @@ class Cell:
             if os.path.exists(f"{self.kept}/{n}"):
                 os.symlink(os.path.realpath(f"{self.kept}/{n}"), f"{into}/{n}")
         c.files = copy.copy(self.files)
-        c.files.a, c.files.b, c.files.d = dict(self.files.a), dict(self.files.b), into
+        c.files.a, c.files.b, c.files.d, c.files.volumes = dict(self.files.a), dict(self.files.b), into, copy.deepcopy(self.files.volumes)
         return c
 
     def judged(self):
-        return judge.judged(self.dir, TESTVM, self.guest, self.earlier, self.files)
+        return judge.judged(self.dir, TESTVM, re.sub(r"-2$", "", self.guest), self.earlier, self.files)
 
     # What a plant does.
     def own(self, name):
@@ -103,6 +113,11 @@ class Cell:
             change(v)
             return json.dumps(v)
         self.text(name, both)
+
+    def dumps(self, change, names=("src-dump.json", "dst-dump.json", "layout.json")):
+        """CHANGE gets `storage` of each."""
+        for n in names:
+            self.json(n, lambda v: change(v["storage"]))
 
     def disk(self, change, name="dst-dump.json"):
         self.json(name, lambda v: change(v["storage"]["disks"][0]["partitions"]))
@@ -165,6 +180,10 @@ def section(name, lines):
     return lambda t: re.sub(rf"(^== {name}\n)(?:(?!== ).*\n)*", lambda m: m[1] + lines, t, flags=re.M)
 
 
+def swaps(src, dst):
+    return several(*(text(f"{w}-state.txt", section("swaps", x)) for w, x in (("src", src), ("dst", dst))))
+
+
 def grub(c):
     for p in [p for p in c.files.b if re.match(r"boot/grub/(x86_64-efi|i386-pc)/.*\.mod$", p)]:
         c.lose(p)
@@ -219,9 +238,233 @@ def initrd(cell):
     return next(p for p, v in cell.files.a.items() if p.startswith("boot/initrd.img-") and v["type"] == "file")
 
 
+# ---- A btrfs.
+
+SUBS = [  # path, id, read-only, a snapshot of, where the tree shows it; the first three the layout has
+    ("@rootfs", 256, False, None, "/"), ("@home", 257, False, None, "/home"), ("@byhand", 258, False, None, None),
+    ("@old", 259, False, None, None), ("@rootfs/srv/nested", 260, False, None, "/srv/nested"), ("@rootfs/.snapshots", 261, False, None, "/.snapshots"),
+    ("@rootfs/.snapshots/1/snapshot", 262, True, "@rootfs", "/.snapshots/1/snapshot")]
+FS, MIB = "cdb2c337-d98b-4f83-bf50-ec8897da2634", 1 << 20
+HAND = "mounted, but not by /etc/fstab: /dev/vda3 at /srv/byhand"
+
+
+def beside(*on):
+    """What bko-mondo says of what lies in the top level: its own words, out of its source."""
+    text = re.search(r'"(\.  N[^"]*\btop level itself\b[^"]*)"', open(f"{TESTVM}/../mondo/src/layout/btrfs.rs").read())[1]
+    return re.sub(r"\\\n\s*", "", text).replace("{}", ", ".join(on))
+
+
+def btrfs(*plants, kept=True, more=(), what=None, default=256, points=True, said="", lost=""):
+    """The / of debian13-4kn as a btrfs, and then PLANTS.  The layout has the first three
+    of SUBS, as bko-mondo makes it, or without KEPT two, so that what was in @byhand is in
+    a directory; and MORE of them by their paths.  WHAT: the words of btrfs_lost; or SAID,
+    what it says beside the list, and LOST, what it ends with."""
+    def plant(c):
+        mine = [v for v in SUBS if v[0] in ("@rootfs", "@home", *(["@byhand"] if kept else []), *more)]
+        file = {"type": "file", "mode": 0o640, "uid": 1, "gid": 4, "mtime": 10**18, "size": 5, "blocks": 0, "sha256": "f", "holes": False, "hole_blocks": 0, "xattrs": {}, "flags": 0, "btrfs": True}
+        top = {"type": "dir", "mode": 0o750, "uid": 0, "gid": 0, "mtime": 10**18, "xattrs": {}, "flags": 0}
+
+        def storage(subs, default, hand, layout=False):
+            def change(st):
+                chosen = ["default_subvol"] if default != 5 and not layout else []
+                more_ = [] if layout else ["compress_zstd", *chosen]
+                st["btrfs"] = [{"uuid": FS, "devices": ["vda3"], "allocation_profiles": {"data": ["single"]}, "default_subvolume": {"id": default},
+                                "subvolumes": [{"id": n, "path": p} if layout and p in ("@rootfs", "@home", "@byhand") else
+                                               {"id": n, "gen": n, "path": "<FS_TREE>/" + p, "readonly": ro, "parent_uuid": "x" if of else None} for p, n, ro, of, _ in subs],
+                                **({} if layout else {"label": None, "features": ["free_space_tree", "no_holes", *more_], "mounted_subvolumes": [{"target": "/", "subvol": "/@rootfs"}]})}]
+                st["disks"][0]["partitions"][2]["content"] = {"type": "btrfs", "uuid": FS, "label": None, "features": [*([] if layout else ["mixed_backref", "big_metadata"]), "no_holes", *more_],
+                                                              "compat_ro_features": ["free_space_tree", *([] if layout else ["free_space_tree_valid"])]}
+                if not layout:
+                    st["disks"][0]["partitions"][2]["mounted_at"] = ["/", "/home", *(["/srv/byhand"] if hand else [])]
+                    st["disks"][0]["partitions"][2]["content"].update(num_devices=1, device={"devid": 1, "uuid": "94a415d0-e252-4362-aa38-8b6d9bb369c8" if hand else "8dfcf706-0647-4697-b175-5f5551fcdbe4", "total_bytes": 1 << 33})
+                root = next(m for m in st["mounts"] if m["target"] == "/")
+                st["mounts"].remove(root)
+                for at_, p, n in [("/", "@rootfs", 256), ("/home", "@home", 257), *([("/srv/byhand", "@byhand", 258)] if hand else [])]:
+                    options = f"compress=zstd:1,subvolid={n},subvol=/{p}"
+                    st["mounts"].append({**root, "target": at_, "fstype": "btrfs", "root": "/" + p, "options": "rw,relatime",
+                                         **({"options": "rw,relatime," + options} if layout else {"super_options": "rw," + options})})
+                if hand or not layout:      # the layout has it only for what was mounted by hand
+                    st["backup_sources"] = [{"path": m["target"], "from": m["target"], "device": m["device"], "fstype": m["fstype"], "source": m["source"],
+                                             "subvol": m["root"] if m["fstype"] == "btrfs" else None} for m in st["mounts"]]
+            return change
+        c.dumps(storage(SUBS, 256, True), ["src-dump.json"])
+        c.dumps(storage(mine, default, False), ["dst-dump.json"])
+        c.dumps(storage(mine, default, kept, True), ["layout.json"])
+        # What unpack.out says of the ext4 has to stay, but it may not excuse a btrfs.
+        c.json("layout.json", lambda v: next(o for o in v["mondo"]["open"] if o["code"] == "ext_features").update(paths=["/storage/disks/0/partitions/0/content/block_size"]))
+        if points:
+            only = "on vda3 only these subvolumes are made: " + ", ".join(f"{v[0]} (ID {v[1]})" for v in mine)
+            only += said + ".  Any other one that could be reached from / comes back as a directory with its files, a snapshot as one more copy of them; one that couldn't isn't in the backup" + lost
+            c.json("layout.json", lambda v: v["mondo"]["open"].extend([
+                {"code": "btrfs_lost", "kind": "left_out", "paths": [f"/storage/btrfs/0/{k}" for k in ("subvolumes", "quota_enabled", "qgroups")], "what": what or only},
+                *([] if kept else [{"code": "not_mounted", "kind": "possible", "paths": [], "what": HAND}])]))
+        for w in "src", "dst":
+            c.text(f"{w}-state.txt", lambda t: t.replace("/ /dev/vda3 ext4 rw,relatime,errors=remount-ro\n",
+                "/ /dev/vda3[/@rootfs] btrfs rw,relatime,subvolid=256,subvol=/@rootfs\n").replace("== swaps", "/home /dev/vda3[/@home] btrfs rw,relatime,subvolid=257,subvol=/@home\n== swaps"))
+        f = c.files
+        f.by_hand, f.sets = {"/srv/byhand": "@byhand"}, {**f.sets, "srv/byhand": {1}, "srv/byhand/file": {1}}
+
+        def side(subs, default, files):
+            return {"mounts": {"/": {"type": "btrfs", "subvolume": "@rootfs"}, "/home": {"type": "btrfs", "subvolume": "@home"}, "/boot/efi": {"type": "vfat", "subvolume": None}},
+                    "beneath": {"/home": [], "/boot/efi": []}, "packed": [], "grubenv": {"files": {}, "blocks": {"/": None}},
+                    "btrfs": {"/": {"uuid": FS, "default": next((p for p, n, *_ in subs if n == default), ""), "files": {".": dict(top), **{x: dict(top if "/" not in x else file) for x in files}},
+                                    "subvolumes": {p: {"id": n, "readonly": ro, "snapshot_of": of, "place": at_} for p, n, ro, of, at_ in subs}}}}
+        there = [p for p, *_ in mine if p in ("@byhand", "@old")]
+        f.volumes = [side(SUBS, 256, ["@byhand", "@byhand/file", "@old", "@old/file"]), side(mine, default, [x for p in there for x in (p, p + "/file")])]
+        for rec in f.a, f.b:
+            rec["srv/byhand"] = dict(top)
+        if not kept:
+            f.b["srv/byhand/file"] = dict(file)
+        for p in plants:
+            p(c)
+    return plant
+
+
+def subs(which, change):
+    """CHANGE gets the list of the subvolumes of WHICH: "dst", "src" or "layout"; and as
+    volumes.py has them."""
+    def plant(c):
+        c.dumps(lambda st: change(st["btrfs"][0]["subvolumes"]), [{"layout": "layout.json"}.get(which, f"{which}-dump.json")])
+        if which != "layout":
+            v = c.files.volumes[which == "dst"]["btrfs"]["/"]["subvolumes"]
+            now = [{"id": x["id"], "path": "<FS_TREE>/" + p, "readonly": x["readonly"], "parent_uuid": x["snapshot_of"], "place": x["place"]} for p, x in v.items()]
+            change(now)
+            v.clear()
+            v.update({x["path"].removeprefix("<FS_TREE>/"): {"id": x["id"], "readonly": x["readonly"], "snapshot_of": x["parent_uuid"], "place": x.get("place")} for x in now})
+    return plant
+
+
+def drop(path):
+    return lambda v: v.remove(next(x for x in v if x["path"].endswith(path)))
+
+
+def set_(path, **new):
+    return lambda v: next(x for x in v if x["path"].endswith(path)).update(new)
+
+
+def read(change, side="dst"):
+    """CHANGE gets what volumes.py read of that SIDE."""
+    return lambda c: change(c.files.volumes[side == "dst"])
+
+
+def plain(v):
+    """A file in the top level of the btrfs, and one in a directory there."""
+    file = {**v["@byhand/file"]}
+    v.update({"plain": dict(file), "plains": dict(v["@byhand"]), "plains/file": dict(file)})
+
+
+def numbers(c):
+    """The new number of @home in the mounts too, where its IDs are."""
+    for n in "dst-dump.json", "layout.json":
+        c.text(n, lambda t: t.replace("subvolid=257", "subvolid=300"))
+    c.text("dst-state.txt", lambda t: t.replace("subvolid=257", "subvolid=300"))
+
+
+def env(*lines):
+    return ("# GRUB Environment Block\n" + "".join(x + "\n" for x in lines)).ljust(512, "#")
+
+
+def block(src=None, dst=None, layout=None, point=False):
+    """GRUB's own block in the btrfs, as volumes.py read it on both sides, and what the
+    LAYOUT has; and a POINT that names it."""
+    def plant(c):
+        for v, text_ in zip(c.files.volumes, (src, dst)):
+            v["grubenv"]["blocks"]["/"] = text_
+        for name, some in ("src-dump.json", src and {"next_entry": "1"}), ("dst-dump.json", dst and {}), ("layout.json", layout):
+            if some is not None:
+                c.disk(lambda p: p[2]["content"].update(grub_env_block=some), name)
+        if point:
+            c.json("layout.json", lambda v: v["mondo"]["open"].append({"code": "grub_env", "kind": "left_out", "what": "GRUB's own block in the btrfs on vda3 is made empty",
+                                                                       "paths": ["/storage/disks/0/partitions/2/content/grub_env_block"]}))
+    return btrfs(plant)
+
+
+def grubenv(p, dst, src=env("saved_entry=0")):
+    """Another content of the grubenv P after the restore."""
+    def plant(c):
+        c.path(p, sha256="planted")
+        for v, text_ in zip(c.files.volumes, (src, dst)):
+            v["grubenv"]["files"][p] = text_
+    return plant
+
+
+def files(change, side="dst"):
+    return read(lambda v: change(v["btrfs"]["/"]["files"]), side)
+
+
+def small(c):
+    """The hundred smallest files that came back as they were: up to 8 KiB."""
+    some = [(e["size"], p) for p, e in c.files.a.items() if e["type"] == "file" and e["size"] and c.files.b.get(p, {}).get("sha256") == e["sha256"]]
+    return [p for _, p in sorted(some)[:100]]
+
+
+def compressed(n):
+    """btrfs had compressed those, and N of them aren't now."""
+    def plant(c):
+        some = small(c)
+        for v, names in zip(c.files.volumes, (some, some[n:])):
+            v["packed"] = names
+    return plant
+
+
+def marked(n):
+    """The first N of those files have btrfs's own mark now: tried, and no smaller for it."""
+    def plant(c):
+        for p in small(c)[:n]:
+            c.path(p, btrfs=True, flags=(c.files.b[p].get("flags") or 0) | 0x400)
+    return plant
+
+
+def unpack(old, new):
+    return text("restore/unpack.out", lambda t: t.replace(old, new, 1))
+
+
+def unpacked_all(n=None, flags=None):
+    """The N largest files that btrfs had compressed, or all, aren't now; with FLAGS on each."""
+    def plant(c):
+        src, dst = c.files.volumes
+        some = sorted((p for p in src["packed"] if c.files.a[p].get("sha256") == c.files.b.get(p, {}).get("sha256")), key=lambda p: -c.files.a[p]["size"])[:n]
+        dst["packed"] = sorted(set(dst["packed"]) - set(some))
+        for p in some if flags is not None else ():
+            c.path(p, flags=(c.files.b[p].get("flags") or 0) | flags)
+    return plant
+
+
+def lists(p, like):
+    """P as restored, and in Mondo's list, as LIKE is."""
+    def plant(c):
+        c.files.b[p] = dict(c.files.b[like])
+        c.files.sets = {**c.files.sets, p: c.files.sets[like]}
+    return plant
+
+
+def lists_not(p):
+    return lambda c: setattr(c.files, "sets", {k: v for k, v in c.files.sets.items() if k != p})
+
+
+def unmounted(at):
+    return lambda c: setattr(c.files, "kernels", {k: v for k, v in c.files.kernels.items() if k != at})
+
+
+def loader(cell):
+    """A loader entry that the boot stage wrote anew, with other contents."""
+    a, b = cell.files.a, cell.files.b
+    return next(p for p in sorted(b) if re.match(r"boot/loader/entries/.*\.conf$", p) and a[p]["sha256"] != b[p]["sha256"])
+
+
+def of_loader(plant):
+    return lambda c: plant(loader(c))(c)
+
+
+NOCOW = 0x800000        # chattr's C
+SNAP = "@rootfs/.snapshots/1/snapshot"
+GONE, NOPOINT, SUBS_OFF = "is lost", "no open point names what became", "restored subvolumes aren't what the layout says"
+
+SV, FU, ZN, RPC, QUEUE = "debian13-sv", "fedora44-uefi", "zorin18", "var/lib/nfs/rpc_pipefs", "dev/mqueue/nilfs-cleanerq-64771"
 KN, ZO, NE, EL, UB, RO = "debian13-4kn", "zorin18-ext4", "neon24", "elementary8", "ubuntu26-uefi", "rocky10-old"
 FW = "etc/fwupd/fwupd.conf"
 BIG = "srv/awkward/a/big", "srv/awkward/zz/big2"
+ENV = "boot/grub/grubenv"
 ACL, AN_ACL = "system.posix_acl_access", "0200000001000600ffffffff020006000100000004000400ffffffff10000600ffffffff20000400ffffffff"
 ISNT, NOTHING, ENTRIES = "isn't what the layout says", "neither an open point nor a note", "firmware's entries"
 CUT = "no whole record of its state"
@@ -249,6 +492,13 @@ PLANTS = [
     ("/boot: a value that the layout doesn't have", ZO, content(0, inodes_per_group=999), "SILENT", NOTHING + ".*inodes_per_group"),
     ("swap: another UUID", KN, content(1, uuid="00000000-0000-4000-8000-000000000000"), "SILENT", ISNT + ".*uuid"),
     ("a partition that is smaller", KN, lambda c: c.disk(lambda p: p[2].update(sectors=p[2]["sectors"] - 256)), "SILENT", ISNT + ".*sectors"),
+    ("a swap in memory, which the layout has too", KN, lambda c: (c.dumps(lambda st: st["swaps"].append(
+        {"file": "/dev/zram0", "type": "partition", "size_bytes": 4096, "device": "zram0"}), ["src-dump.json", "dst-dump.json"]),
+        c.dumps(lambda st: st["swaps"].append({"file": "/dev/zram0", "type": "partition"}), ["layout.json"])), None, ""),
+    ("a swap in memory, which the layout doesn't have", KN, lambda c: c.dumps(lambda st: st["swaps"].append(
+        {"file": "/dev/zram0", "type": "partition", "size_bytes": 4096, "device": "zram0"}), ["src-dump.json", "dst-dump.json"]), None, ""),
+    ("a swap more", KN, lambda c: c.dumps(lambda st: st["swaps"].append({"file": "/dev/vda4", "type": "partition", "size_bytes": 4096, "device": "vda4"}), ["src-dump.json", "dst-dump.json"]),
+     "SILENT", ISNT + ".*swaps: .*2 of them"),
     ("a partition more", KN, lambda c: c.disk(lambda p: p.append({**p[2], "name": "vda4", "number": 4})), "SILENT", ISNT + ".*4 of them"),
     ("LVM: a volume that didn't grow as far as it should", EL, lambda c: c.json("dst-dump.json", lambda v: v["storage"]["dm_devices"][0].update(
         size_bytes=v["storage"]["dm_devices"][0]["size_bytes"] - (4 << 20))), "SILENT", r"dm_devices\.0\.size_bytes"),
@@ -296,6 +546,10 @@ PLANTS = [
         ("has nothing of SELinux", section("selinux", ""), ".*selinux is empty"),
         ("has no kernel", section("note", ""), ""))),
     ("dst-state.txt: nothing of the packages", ZO, text("dst-state.txt", section("packages", "")), "COMPARE", "packages: - "),
+    ("a swap in memory, 4 MiB larger now", KN, swaps("/dev/zram0 partition 3899388\n", "/dev/zram0 partition 3903484\n"), None, ""),
+    ("a swap in memory, a tenth smaller now", KN, swaps("/dev/zram0 partition 3899388\n", "/dev/zram0 partition 3509449\n"), "COMPARE", "swaps: - .*3899388"),
+    ("a swap in memory, and none now", KN, swaps("/dev/zram0 partition 3899388\n", "nothing\n"), "COMPARE", "swaps: - .*3899388"),
+    ("a swap on the disk, 4 MiB larger now", KN, swaps("/dev/vda4 partition 3899388\n", "/dev/vda4 partition 3903484\n"), "COMPARE", "swaps: - .*3899388"),
     ("dst-state.txt: nothing of the swaps", KN, text("dst-state.txt", section("swaps", "")), "COMPARE", "swaps: - "),
     ("today's guest.sh", KN, todays, None, ""),
     ("today's guest.sh: an empty section", KN, several(todays, text("dst-state.txt", section("packages", ""))), judge.HARNESS, CUT + ".*packages is empty"),
@@ -401,7 +655,151 @@ PLANTS = [
      "COMPARE", "its checksum is wrong"),
     ("unpack.out: more than it lists", KN, text("restore/unpack.out", lambda t: t.replace("Notes (11):", "Notes (99):")), "COMPARE", "doesn't list all"),
     ("unpack.out: a point that isn't the layout's", KN, text("restore/unpack.out", lambda t: t.replace("  FAT32 on vda1", "  FAT16 on vda1")), "COMPARE", "no open point"),
+    # What GRUB notes for itself: in grubenv, and from 2.14 on in a btrfs.
+    ("grubenv: another content", KN, path(ENV, sha256="planted"), "COMPARE", "files: content.*no document names it.*boot/grub/grubenv"),
+    ("grubenv: another entry, on btrfs", KN, btrfs(grubenv(ENV, env("saved_entry=1", "x=y"))), "COMPARE", "files: content.*boot/grub/grubenv .saved_entry: 0 -> 1, x: None -> y"),
+    ("grubenv: it isn't there", KN, lose(ENV), "COMPARE", "files: missing.*boot/grub/grubenv"),
+    ("grubenv: written on the source after the backup began", KN, lambda c: (c.path(ENV, sha256="planted"), c.path(ENV, "a", mtime=c.files.start + 10**9)), None, ""),
+    ("GRUB's block: none on either side", KN, block(), None, ""),
+    ("GRUB's block: made empty, as the layout and a point say", KN, block(env("next_entry=1"), env(), {}, True), None, ""),
+    ("GRUB's block: made empty, and no point says so", KN, block(env("next_entry=1"), env(), {}), "SILENT", "no open point names what became of GRUB's own block.*vda3: next_entry=1 -> an empty one"),
+    ("GRUB's block: the layout has one, and it isn't there", KN, block(env("next_entry=1"), None, {}, True), "SILENT", "GRUB's own block in the btrfs isn't what the layout says.*vda3: none and not an empty one"),
+    ("GRUB's block: it is there, and the layout has none", KN, block(env(), env()), "SILENT", "GRUB's own block in the btrfs isn't what the layout says.*vda3: an empty one and not none"),
+    ("GRUB's block: it has something that nobody wrote there", KN, block(env(), env("next_entry=2"), {}, True), "SILENT", "GRUB's own block.*vda3: next_entry=2 and not an empty one"),
+    ("GRUB's block: lost, and nobody says so", KN, block(env("next_entry=1")), "SILENT", "no open point names what became of GRUB's own block.*vda3: next_entry=1 -> none"),
+    ("GRUB's block: nobody looked", KN, btrfs(read(lambda v: v.pop("grubenv"))), "HARNESS", "read nothing of GRUB's grubenv"),
+    # btrfs: subvolumes, by their paths.
+    ("btrfs: as the layout says", KN, btrfs(), None, ""),
+    ("btrfs: what was mounted by hand is a directory", KN, btrfs(kept=False), None, ""),
+    ("btrfs: the snapshot is one again", KN, btrfs(more=(SNAP, "@rootfs/.snapshots")), None, ""),
+    ("btrfs: no open point", KN, btrfs(points=False), "SILENT", f"{NOPOINT}.*@old {GONE}, and 2 files.*nested {GONE}"),
+    ("btrfs: @home is lost, and the point doesn't name it", KN, btrfs(*(subs(w, drop("@home")) for w in ("layout", "dst"))), "SILENT", f"{NOPOINT}.*@home {GONE}"),
+    ("btrfs: @home is lost, and the point names another", KN, btrfs(*(subs(w, drop("@home")) for w in ("layout", "dst")), what="subvolumes: /@home2, x/@home, @home.old"), "SILENT", f"{NOPOINT}.*@home {GONE}"),
+    ("btrfs: @home is lost, and the layout has it", KN, btrfs(subs("dst", drop("@home"))), "SILENT", f"{SUBS_OFF}.*@home: the layout has it"),
+    ("btrfs: @byhand is lost, and no point names its place", KN, btrfs(lambda c: c.json("layout.json", lambda v: v["mondo"]["open"][-1].update(what="mounted by hand: /dev/vda3 at /srv/byhand2")), kept=False),
+     "SILENT", f"{NOPOINT}.*@byhand {GONE}"),
+    ("btrfs: a subvolume more than the layout has", KN, btrfs(subs("dst", lambda v: v.append({"id": 270, "path": "<FS_TREE>/@more", "readonly": False, "parent_uuid": None}))),
+     "SILENT", f"{SUBS_OFF}.*@more: it is there"),
+    ("btrfs: a subvolume more than the source has", KN, btrfs(*(subs(w, lambda v: v.append({"id": 270, "path": "<FS_TREE>/@more", "readonly": False, "parent_uuid": None})) for w in ("layout", "dst")), points=False),
+     "SILENT", f"{NOPOINT}.*@more, which the source doesn't have"),
+    ("btrfs: a subvolume more than the source has, with the usual points", KN, btrfs(*(subs(w, lambda v: v.append({"id": 270, "path": "<FS_TREE>/@more", "readonly": False, "parent_uuid": None})) for w in ("layout", "dst"))),
+     "SILENT", f"{NOPOINT} of these subvolumes\\s+subvolume @more, which the source doesn't have(?!;)"),
+    ("btrfs: @home can't be written, with the usual points", KN, btrfs(subs("dst", set_("@home", readonly=True))), "SILENT", f"{NOPOINT} of these subvolumes\\s+subvolume @home: readonly False -> True(?!;)"),
+    ("btrfs: @home couldn't be written, with the usual points", KN, btrfs(subs("src", set_("@home", readonly=True))), "SILENT", f"{NOPOINT} of these subvolumes\\s+subvolume @home: readonly True -> False(?!;)"),
+    ("btrfs: @home was a snapshot, with the usual points", KN, btrfs(subs("src", set_("@home", parent_uuid="@old"))), "SILENT", f"{NOPOINT} of these subvolumes\\s+subvolume @home: snapshot True -> False(?!;)"),
+    ("btrfs: another default subvolume than the layout's", KN, btrfs(lambda c: c.dumps(lambda st: st["btrfs"][0]["default_subvolume"].update(id=257), ["dst-dump.json"]), read(lambda v: v["btrfs"]["/"].update(default="@home"))),
+     "SILENT", f"{SUBS_OFF}.*default subvolume is @home and not @rootfs"),
+    ("btrfs: the top is the default one, and no point says so", KN, btrfs(default=5), "SILENT", f"{NOPOINT}.*default subvolume: @rootfs -> the top"),
+    ("btrfs: the top is the default one, and a point says so", KN, btrfs(lambda c: c.json("layout.json", lambda v: v["mondo"]["open"].append(
+        {"code": "btrfs_default", "kind": "guess", "paths": ["/storage/btrfs/0/default_subvolume/id"], "what": "the default subvolume of the btrfs on vda3: the top level (ID 5)"})), default=5), None, ""),
+    ("btrfs: @home is the default one, and the point says it is the top", KN, btrfs(lambda c: c.json("layout.json", lambda v: v["mondo"]["open"].append(
+        {"code": "btrfs_default", "kind": "guess", "paths": ["/storage/btrfs/0/default_subvolume/id"], "what": "the default subvolume of the btrfs on vda3: the top level (ID 5)"})), default=257), "SILENT", f"{NOPOINT}.*default subvolume: @rootfs -> @home"),
+    ("btrfs: @home is the default one, and the point says so", KN, btrfs(lambda c: c.json("layout.json", lambda v: v["mondo"]["open"].append(
+        {"code": "btrfs_default", "kind": "guess", "paths": ["/storage/btrfs/0/default_subvolume/id"], "what": "the default subvolume of the btrfs on vda3: @home (ID 257)"})), default=257), None, ""),
+    ("btrfs: the snapshot can be written", KN, btrfs(subs("dst", set_("/snapshot", readonly=False)), more=(SNAP, "@rootfs/.snapshots")), "SILENT", f"{SUBS_OFF}.*snapshot: readonly False and not True"),
+    ("btrfs: the snapshot is an ordinary subvolume", KN, btrfs(subs("dst", set_("/snapshot", parent_uuid=None)), more=(SNAP, "@rootfs/.snapshots")), "SILENT", f"{SUBS_OFF}.*snapshot: snapshot False and not True"),
+    ("btrfs: another number", KN, btrfs(subs("dst", set_("@home", id=300))), "SILENT", f"{SUBS_OFF}.*@home: id 300 and not 257"),
+    ("btrfs: another number, and the layout has the source's wrong", KN, btrfs(*(subs(w, set_("@home", id=300)) for w in ("layout", "dst")), points=False), "SILENT", f"{NOPOINT}.*@home: id 257 -> 300"),
+    *((f"btrfs: another number, with the usual points, {how}", KN, btrfs(*(subs(w, set_("@home", id=300)) for w in ("layout", "dst")), numbers, said=said), word, says) for how, said, word, says in (
+        ("which have the source's", "", "SILENT", f"{NOPOINT} of these subvolumes\\s+subvolume @home: id 257 -> 300(?!;)"), ("which say it of another", ", with new IDs for @home2, @", "SILENT", f"{NOPOINT}.*@home: id 257 -> 300"),
+        ("which say so", ", with new IDs for @byhand, @home", None, ""))),
+    # What lies in the top level, beside the subvolumes: Mondo never sees it.
+    ("btrfs: a file in the top level is lost, and no point says so", KN, btrfs(files(plain, "src")), "COMPARE", "files: missing.*no document names it.*btrfs:/plain, btrfs:/plains, btrfs:/plains/file$"),
+    ("btrfs: a file in the top level is lost, and the point says so", KN, btrfs(files(plain, "src"), lost=beside("vda3")), None, ""),
+    ("btrfs: a file in the top level is lost, and the point says so of two btrfs", KN, btrfs(files(plain, "src"), lost=beside("vdb1", "vda3")), None, ""),
+    *((f"btrfs: a file in the top level is lost, and the point says so of {on} only", KN, btrfs(files(plain, "src"), lost=beside(on)), "COMPARE",
+       "files: missing.*no document names it.*btrfs:/plain, btrfs:/plains, btrfs:/plains/file$") for on in ("vdb1", "vda", "vda31")),
+    ("btrfs: a file in the top level is lost, and the point says so, but not of files", KN, btrfs(files(plain, "src"), lost=re.sub(r"\bfiles?\b", "what", beside("vda3"))), "COMPARE",
+     "files: missing.*no document names it.*btrfs:/plain, btrfs:/plains, btrfs:/plains/file$"),
+    ("btrfs: a file in the top level is another, and the point says that such are lost", KN, btrfs(files(plain, "src"), files(plain), files(lambda v: v["plain"].update(sha256="planted")), lost=beside("vda3")),
+     "COMPARE", "files: content.*btrfs:/plain$"),
+    ("btrfs: a file of @byhand is lost, and the point says that those in the top level are", KN, btrfs(files(lambda v: v.pop("@byhand/file")), lost=beside("vda3")), "COMPARE", "files: missing.*btrfs:/@byhand/file$"),
+    ("a file in / is lost", KN, lambda c: c.path("planted", "a", **c.files.a["etc/hostname"]), "COMPARE", "files: missing.* planted$"),
+    ("btrfs: /home shows a directory of /", KN, btrfs(read(lambda v: v["mounts"].pop("/home")), read(lambda v: v["btrfs"]["/"]["subvolumes"]["@home"].update(place=None))),
+     "SILENT", f"{SUBS_OFF}.*/home: no mount or subvolume and not btrfs @home"),
+    ("btrfs: /home shows another subvolume", KN, btrfs(read(lambda v: v["mounts"]["/home"].update(subvolume="@byhand"))), "SILENT", f"{SUBS_OFF}.*/home: btrfs @byhand and not btrfs @home"),
+    ("btrfs: /home shows another subvolume when it runs", KN, btrfs(text("dst-state.txt", lambda t: t.replace("subvolid=257,subvol=/@home", "subvolid=258,subvol=/@byhand"))), "COMPARE", "mounts: .*@byhand"),
+    ("btrfs: a file below the mount point of /home", KN, btrfs(read(lambda v: v["beneath"]["/home"].append("user/file"))), "COMPARE", "restored below a mount point.*/home user/file"),
+    ("btrfs: a file of the source below the mount point of /home", KN, btrfs(read(lambda v: v["beneath"]["/home"].append("user/file"), "src")), "COMPARE", "below a mount point on the source.*/home user/file"),
+    ("btrfs: @byhand is empty", KN, btrfs(files(lambda v: v.pop("@byhand/file"))), "COMPARE", "files: missing.*btrfs:/@byhand/file"),
+    ("btrfs: @byhand is empty, and its file in the directory", KN, btrfs(files(lambda v: v.pop("@byhand/file")), lambda c: c.path("srv/byhand/file", **c.files.volumes[0]["btrfs"]["/"]["files"]["@byhand/file"])),
+     "COMPARE", "files: (missing.*btrfs:/@byhand/file|extra.*srv/byhand/file)"),
+    ("btrfs: a file of @byhand has other contents", KN, btrfs(files(lambda v: v["@byhand/file"].update(sha256="0"))), "COMPARE", "files: content.*btrfs:/@byhand/file"),
+    ("btrfs: a file of @byhand has another owner", KN, btrfs(files(lambda v: v["@byhand/file"].update(uid=0))), "COMPARE", "files: owner.*btrfs:/@byhand/file"),
+    ("btrfs: the directory for @byhand is without its file", KN, btrfs(lose("srv/byhand/file"), kept=False), "COMPARE", "files: missing.*srv/byhand/file"),
+    ("btrfs: a file at the top, which nothing mounts", KN, btrfs(files(lambda v: v.update({"stray": v["@byhand/file"]}))), "COMPARE", "files: extra.*btrfs:/stray"),
+    ("btrfs: the top has another mode", KN, btrfs(files(lambda v: v["."].update(mode=0o700))), "COMPARE", r"files: mode.*btrfs:/\."),
+    ("btrfs: the top has another time", KN, btrfs(files(lambda v: v["."].update(mtime=5 * 10**17))), None, ""),
+    ("btrfs: /srv/byhand has another time", KN, btrfs(path("srv/byhand", mtime=5 * 10**17)), None, ""),
+    ("btrfs: /srv/byhand has another mode", KN, btrfs(path("srv/byhand", mode=0o700)), "COMPARE", "files: mode.*srv/byhand"),
+    ("btrfs: 2 of 100 files aren't compressed", KN, btrfs(compressed(2)), None, ""),
+    ("btrfs: 3 of 100 files aren't compressed, and have btrfs's mark", KN, btrfs(compressed(3), marked(3)), None, ""),
+    ("btrfs: 6 of 100 files aren't compressed, and 3 have btrfs's mark", KN, btrfs(compressed(6), marked(3)), "COMPARE", "files: compression lost 3"),
+    ("btrfs: the source isn't mounted elsewhere, the restored one lacks /home", KN, btrfs(lambda c: c.disk(lambda p: p[2].update(mounted_at=["/"]))), "SILENT", NOTHING + ".*mounted_at -/home"),
+    ("btrfs: the device's number", KN, btrfs(lambda c: c.disk(lambda p: p[2]["content"]["device"].update(devid=2))), "SILENT", NOTHING + ".*content.device.devid"),
+    ("btrfs: the restored device has no UUID", KN, btrfs(lambda c: c.disk(lambda p: p[2]["content"]["device"].update(uuid=None))), "SILENT", NOTHING + ".*content.device.uuid"),
+    ("btrfs: 3 of 100 files aren't compressed", KN, btrfs(compressed(3)), "COMPARE", "files: compression lost 3"),
+    ("btrfs: chattr's C is there, and wasn't", KN, btrfs(path("etc/hostname", flags=NOCOW)), "COMPARE", "files: inode flags.*etc/hostname"),
+    ("btrfs: chattr's C is lost", KN, btrfs(path("etc/hostname", "a", flags=NOCOW)), None, ""),
+    ("btrfs: the compression property is lost", KN, btrfs(path("etc/hostname", "a", xattrs={"btrfs.compression": "7a737464"})), "COMPARE", "files: other-xattr.*etc/hostname"),
+    ("btrfs: a preallocated file isn't", KN, btrfs(path("etc/services", "a", btrfs=True, flags=NOCOW), path("etc/services", btrfs=True, blocks=0)), "COMPARE", "files: allocation lost.*etc/services"),
+    ("btrfs: the dump and volumes.py disagree", KN, btrfs(read(lambda v: v["btrfs"]["/"]["subvolumes"].pop("@old"), "src")), judge.HARNESS, "the source: @old"),
+    ("btrfs: they disagree on the default one", KN, btrfs(read(lambda v: v["btrfs"]["/"].update(default="@home"))), judge.HARNESS, "the restored system: the default one"),
+    ("btrfs: nothing of volumes.py of the restored disks", KN, btrfs(lambda c: c.files.volumes.__setitem__(1, None)), judge.HARNESS, "not both sides"),
+    ("btrfs: a label is lost, and a note names it", KN, btrfs(lambda c: c.dumps(lambda st: st["btrfs"][0].update(label="data"), ["src-dump.json"])), None, ""),
+    ("btrfs: a label is lost, and no note names it", KN, btrfs(lambda c: c.dumps(lambda st: st["btrfs"][0].update(label="data"), ["src-dump.json"]), notes(lambda n: [] if n["code"] == "no_label" else [n])),
+     "SILENT", NOTHING + r".*btrfs\.0\.label"),
+    ("btrfs: other profiles", KN, btrfs(lambda c: c.dumps(lambda st: st["btrfs"][0].update(allocation_profiles={"data": ["dup"]}), ["dst-dump.json"])), "SILENT", ISNT + ".*allocation_profiles"),
+    *((f"btrfs: a feature that no record of Mondo's has, {how}", KN, btrfs(lambda c: c.dumps(lambda st: (st["btrfs"][0]["features"].append("block_group_tree"),
+        st["disks"][0]["partitions"][2]["content"]["compat_ro_features"].append("block_group_tree")), ["src-dump.json"]), *point), word, says) for how, point, word, says in (
+        ("and a point says so", [lambda c: c.json("layout.json", lambda v: v["mondo"]["open"].append(
+            {"code": "btrfs_features", "kind": "guess", "paths": ["/storage/disks/0/partitions/2/content/compat_ro_features"], "what": "features"}))], None, ""),
+        ("and none says so", [], "SILENT", NOTHING + ".*btrfs.0.features -block_group_tree.*compat_ro_features -block_group_tree"))),
+    ("btrfs: the layout mounts another subvolume at /srv/byhand", KN, btrfs(lambda c: c.dumps(lambda st: st["mounts"][-1].update(root="/@home"), ["layout.json"])),
+     "SILENT", "mounts another subvolume.*/srv/byhand: @home and not @byhand"),
+    ("btrfs: the layout mounts something that nobody had mounted", KN, btrfs(lambda c: c.dumps(lambda st: st["mounts"].append({**st["mounts"][-1], "target": "/srv/more"}), ["layout.json"])), "SILENT", ISNT + ".*mounts"),
+    ("a NILFS2's checkpoints, and there is no NILFS2", KN, lambda c: c.json("layout.json", lambda v: v["mondo"]["open"].append(
+        {"code": "nilfs2_checkpoints", "kind": "left_out", "paths": [], "what": "the checkpoints and snapshots of the NILFS2 on vda3"})), "COMPARE", "open point nilfs2_checkpoints"),
+    ("a NILFS2's checkpoints, of another partition", KN, lambda c: (c.dumps(lambda st: st["disks"][0]["partitions"][2].update(content={"type": "nilfs2", "uuid": FS, "label": None})), c.json("layout.json", lambda v: v["mondo"]["open"].append(
+        {"code": "nilfs2_checkpoints", "kind": "loss", "paths": [], "what": "the checkpoints and snapshots of the NILFS2 on vda1"}))), "COMPARE", "open point nilfs2_checkpoints"),
+    ("a NILFS2's checkpoints", KN, lambda c: (c.dumps(lambda st: st["disks"][0]["partitions"][2].update(content={"type": "nilfs2", "uuid": FS, "label": None})), c.json("layout.json", lambda v: v["mondo"]["open"].append(
+        {"code": "nilfs2_checkpoints", "kind": "left_out", "paths": [], "what": "the checkpoints and snapshots of the NILFS2 on vda3"}))), None, ""),
+    ("btrfs: a feature that the layout has is missing", KN, btrfs(lambda c: c.disk(lambda p: p[2]["content"].update(features=["mixed_backref"]))), "SILENT", ISNT + ".*features"),
+    ("btrfs: a feature that only the kernel says", KN, btrfs(lambda c: c.dumps(lambda st: st["btrfs"][0]["features"].append("raid56"), ["dst-dump.json"]), lambda c: c.json("layout.json", lambda v: v["mondo"]["open"].append(
+        {"code": "btrfs_features", "kind": "guess", "paths": ["/storage/disks/0/partitions/2/content/features"], "what": "features"}))), "SILENT", NOTHING + ".*btrfs.0.features .raid56"),
+    ("btrfs: a feature that the layout doesn't have", KN, btrfs(lambda c: c.disk(lambda p: p[2]["content"]["features"].append("raid56"))), "SILENT", ISNT + ".*features.*raid56"),
+    ("btrfs: a read-only feature that the layout has is missing", KN, btrfs(lambda c: c.disk(lambda p: p[2]["content"].update(compat_ro_features=["free_space_tree_valid"]))), "SILENT", ISNT + ".*compat_ro_features"),
     ("unpack.out: another end", KN, text("restore/unpack.out", lambda t: t.replace("Finished, but", "Stopped, and")), "COMPARE", "its last line"),
+    # ---- The cells of stage 3: what the documents name, and faults beside it.
+    ("rpc_pipefs: an entry that the document doesn't name", FU, lists(f"{RPC}/nfs/clnt1", f"{RPC}/nfs"), "COMPARE", "files: extra 1 no document.*rpc_pipefs/nfs/clnt1$"),
+    ("rpc_pipefs: a file with something in it", FU, path(f"{RPC}/gssd/clntXX/info", size=5), "COMPARE", "files: extra 1 no document.*clntXX/info$"),
+    ("rpc_pipefs: a file instead of the FIFO", FU, path(f"{RPC}/gssd/clntXX/gssd", type="file", size=0), "COMPARE", "files: extra 1 no document.*clntXX/gssd$"),
+    ("rpc_pipefs: an entry that Mondo's list lacks", FU, lists_not(f"{RPC}/nfsd"), "COMPARE", "files: extra 1 no document.*rpc_pipefs/nfsd$"),
+    ("rpc_pipefs: the log has no such mount", FU, unmounted(RPC), "COMPARE", "files: extra 12 no document"),
+    ("rpc_pipefs: the log has no such mount, and the time", FU, unmounted(RPC), "COMPARE", "files: mtime .dirs. 1 no document.*rpc_pipefs$"),
+    ("rpc_pipefs: another label than the mount's", FU, label(RPC, "etc_t"), "COMPARE", "files: selinux .*no document.*rpc_pipefs"),
+    ("rpc_pipefs: a time after the backup began", FU, path(RPC, mtime=2 * 10**18), "COMPARE", "files: mtime .dirs. 1 no document.*rpc_pipefs$"),
+    ("rpc_pipefs: the directory's mode", FU, path(RPC, mode=0o700), "COMPARE", "files: mode.*rpc_pipefs"),
+    ("the directory beside rpc_pipefs has another time", FU, path("var/lib/nfs", mtime=10**18), "COMPARE", "files: mtime .dirs. 1 no document.*var/lib/nfs$"),
+    ("boot stage: another type on a loader entry", FU, of_loader(lambda p: label(p, "etc_t")), "COMPARE", "files: selinux 1 no document.*loader/entries"),
+    ("boot stage: another user on a loader entry", FU, of_loader(lambda p: xattr(p, "security.selinux", b"user_u:object_r:boot_t:s0\0".hex())), "COMPARE", "files: selinux 1 no document.*loader/entries"),
+    ("boot stage: another user on a loader entry that it left as it was", FU, of_loader(lambda p: lambda c: c.path(p, sha256=c.files.a[p]["sha256"])), "COMPARE", "files: selinux 1 no document.*loader/entries"),
+    ("boot stage: the policy's user on another file of /boot", FU, lambda c: label(next(p for p in sorted(c.files.b) if p.startswith("boot/config-")), "boot_t")(c), "COMPARE", "files: selinux 1 no document.*boot/config-"),
+    ("FAT: another attribute", FU, unpack("/boot/efi/EFI: security.selinux: Not", "/boot/efi/EFI: user.planted: Not"), "COMPARE", "unpack 1 .*user.planted: Not supported"),
+    ("FAT: another error", FU, unpack("/boot/efi/EFI: security.selinux: Not supported (os error 95)", "/boot/efi/EFI: security.selinux: Permission denied (os error 13)"), "COMPARE", "unpack 1 .*Permission denied"),
+    ("FAT: the same of a file that isn't on a FAT", FU, unpack("/boot/efi/EFI: security.selinux", "/boot/grub2: security.selinux"), "COMPARE", "unpack 1 .*security.selinux: Not supported.*boot/grub2"),
+    ("FAT: Mondo's list has another label", FU, listed("xattr", "boot/efi/EFI", lambda r: r.replace(b"dosfs_t".hex(), b"etc_t\0\0".hex())), "COMPARE", "unpack 1 .*security.selinux: Not supported.*boot/efi/EFI$"),
+    ("mqueue: the queue of another device", ZN, several(lists("dev/mqueue/nilfs-cleanerq-64772", QUEUE), lose(QUEUE)), "COMPARE", "files: extra 1 no document.*cleanerq-64772$"),
+    ("mqueue: another queue", ZN, lists("dev/mqueue/planted", QUEUE), "COMPARE", "files: extra 1 no document.*mqueue/planted$"),
+    ("mqueue: a queue of another size", ZN, path(QUEUE, size=81), "COMPARE", "files: extra 1 no document.*cleanerq-64771$"),
+    ("mqueue: the log has no such mount", ZN, unmounted("dev/mqueue"), "COMPARE", "files: extra 1 no document.*cleanerq-64771$"),
+    ("tmpfiles: the directory wasn't changed while Mondo ran", ZN, before("var/cache/man/cs"), "COMPARE", "files: extra 1 no document.*man/cs/index.db$"),
+    ("tmpfiles: a file that Mondo's list lacks", ZN, lists_not("var/cache/man/cs/index.db"), "COMPARE", "files: extra 1 no document.*man/cs/index.db$"),
+    ("tmpfiles: a file is missing there", ZN, lose("var/cache/man/de/index.db"), "COMPARE", "files: missing 1 no document.*man/de/index.db$"),
+    ("compression: nothing is, and each file has btrfs's mark", SV, unpacked_all(flags=0x400), "COMPARE", "files: compression lost"),
+    ("compression: the 600 largest aren't", SV, unpacked_all(600), "COMPARE", "files: compression lost 600"),
+    ("compression: the 600 largest aren't, and have btrfs's mark", SV, unpacked_all(600, 0x400), "COMPARE", "files: compression lost 600"),
+    ("compression: the largest isn't, and has btrfs's mark", SV, unpacked_all(1, 0x400), "COMPARE", "files: compression lost 1 "),
 ]
 
 
@@ -425,7 +823,7 @@ def tests(job):
 
     if first:
         # Each row that fails must be one that is known, and each that is known must be there.
-        want, bad = WANT[guest], run(None)
+        want, bad = {**WANT, **WANT3}[guest], run(None)
         told(len(bad) == len(want) and all(any(r[0] == w and re.search(s, row(r)) for r in bad) for w, s in want),
              "the kept cell: " + (", ".join(s for _, s in want) if want else "PASS"), bad)
         want = AS_READ.get(guest, [])
@@ -440,15 +838,16 @@ def tests(job):
 
 
 def stamps(records):
-    return {p: (s.st_mtime_ns, s.st_size) for guest in WANT for d, _, names in os.walk(f"{records}/{guest}") for p in (f"{d}/{n}" for n in names) for s in [os.lstat(p)]}
+    return {p: (s.st_mtime_ns, s.st_size) for guest in [*WANT, *WANT3] for d, _, names in os.walk(f"{records}/{guest}") for p in (f"{d}/{n}" for n in names) for s in [os.lstat(p)]}
 
 
 def main(records, sub="", pattern=""):
+    want = WANT3 if os.path.exists(f"{records}/fedora44-uefi/{sub}") else WANT
     jobs, t0, before = [], time.time(), stamps(records)
     assert len({p[0] for p in PLANTS}) == len(PLANTS)
-    for guest in WANT:
+    for guest in want:
         plants = [i for i, p in enumerate(PLANTS) if p[1] == guest and re.search(pattern, p[0])]
-        if plants or not pattern and os.path.exists(f"{records}/{guest}/{sub}"):
+        if plants or not pattern and (want is WANT3 or os.path.exists(f"{records}/{guest}/{sub}")):
             jobs += [((records, guest, sub), not i, plants[i:i + 12]) for i in range(0, len(plants) or 1, 12)]
     done = []
     with multiprocessing.Pool(min(4, os.cpu_count())) as pool:      # up to 2 GiB each

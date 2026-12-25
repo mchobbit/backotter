@@ -1,0 +1,901 @@
+{
+  "format": "bko-holt",
+  "schema": 1,
+  "tool": {
+    "name": "bko-holt",
+    "version": "0.2.6"
+  },
+  "generated": "2026-12-24T17:04:34Z",
+  "privileged": true,
+  "host": {
+    "hostname": "deb13",
+    "machine_id": "bd000000000040008000000000000001",
+    "dmi": {
+      "sys_vendor": "QEMU",
+      "product_name": "Standard PC (i440FX + PIIX, 1996)",
+      "product_version": "pc-i440fx-11.1",
+      "board_vendor": null,
+      "board_name": null,
+      "bios_vendor": "SeaBIOS",
+      "bios_version": "1.17.0-debian-1.17.0-1~bpo13+1",
+      "bios_date": "04/01/2014",
+      "product_uuid": null,
+      "chassis_type": "1"
+    },
+    "virtualization": "kvm"
+  },
+  "os": {
+    "id": "debian",
+    "version_id": "13",
+    "version_codename": "trixie",
+    "pretty_name": "Debian GNU/Linux 13 (trixie)",
+    "debian_version": "13.8",
+    "kernel_release": "6.12.121+deb13-amd64",
+    "kernel_version": "#1 SMP PREEMPT_DYNAMIC Debian 6.12.121-1 (2026-12-06)",
+    "architecture": "x86_64",
+    "machine": "x86_64"
+  },
+  "firmware": {
+    "mode": "bios"
+  },
+  "storage": {
+    "topology": {
+      "vda (disk, 16 GiB, dos)": {
+        "vda1 (partition, 976 MiB) ext4 on /boot": {},
+        "vda2 (partition, 1.9 GiB) swap": {},
+        "vda3 (partition, 13.1 GiB) btrfs on /, /home, /srv/byhand": {}
+      },
+      "vdb (disk, 23 GiB) ext4 on /mnt/work": {}
+    },
+    "disks": [
+      {
+        "name": "vda",
+        "path": "/dev/vda",
+        "kind": "disk",
+        "devno": "254:0",
+        "size_bytes": 17179869184,
+        "size": "16 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "model": null,
+        "vendor": "0x1af4",
+        "serial": null,
+        "wwid": null,
+        "firmware_revision": null,
+        "transport": "virtio",
+        "rotational": true,
+        "removable": false,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/9",
+          "/dev/disk/by-path/pci-0000:00:04.0",
+          "/dev/disk/by-path/virtio-pci-0000:00:04.0"
+        ],
+        "holders": [],
+        "slaves": [],
+        "partition_table": {
+          "type": "dos",
+          "sector_size": 512,
+          "disk_signature": "f02c52ec",
+          "problems": []
+        },
+        "partitions": [
+          {
+            "name": "vda1",
+            "path": "/dev/vda1",
+            "devno": "254:1",
+            "number": 1,
+            "start_lba": 2048,
+            "sectors": 1998848,
+            "start_bytes": 1048576,
+            "size_bytes": 1023410176,
+            "type": "0x83",
+            "type_name": "Linux",
+            "bootable": true,
+            "logical": false,
+            "extended": false,
+            "uuid": "f02c52ec-01",
+            "matches_kernel": true,
+            "links": [
+              "/dev/disk/by-diskseq/9-part1",
+              "/dev/disk/by-partuuid/f02c52ec-01",
+              "/dev/disk/by-path/pci-0000:00:04.0-part/by-partnum/1",
+              "/dev/disk/by-path/pci-0000:00:04.0-part/by-partuuid/f02c52ec-01",
+              "/dev/disk/by-path/pci-0000:00:04.0-part/by-uuid/4f4c74ae-e8c7-477c-847f-cf4f51cc9ffe",
+              "/dev/disk/by-path/pci-0000:00:04.0-part1",
+              "/dev/disk/by-path/virtio-pci-0000:00:04.0-part1",
+              "/dev/disk/by-uuid/4f4c74ae-e8c7-477c-847f-cf4f51cc9ffe"
+            ],
+            "holders": [],
+            "content": {
+              "type": "ext4",
+              "usage": "filesystem",
+              "uuid": "4f4c74ae-e8c7-477c-847f-cf4f51cc9ffe",
+              "label": null,
+              "version": "1.0",
+              "block_size": 4096,
+              "blocks": 249856,
+              "size_bytes": 1023410176,
+              "free_blocks": 213615,
+              "reserved_blocks": 12492,
+              "inodes": 62464,
+              "free_inodes": 62104,
+              "inode_size": 256,
+              "inodes_per_group": 7808,
+              "blocks_per_group": 32768,
+              "first_data_block": 0,
+              "revision": 1,
+              "features": [
+                "has_journal",
+                "ext_attr",
+                "resize_inode",
+                "dir_index",
+                "orphan_file",
+                "filetype",
+                "needs_recovery",
+                "extent",
+                "64bit",
+                "flex_bg",
+                "metadata_csum_seed",
+                "sparse_super",
+                "large_file",
+                "huge_file",
+                "dir_nlink",
+                "extra_isize",
+                "metadata_csum",
+                "orphan_present"
+              ],
+              "state": "clean",
+              "has_errors": false,
+              "errors_behavior": "continue",
+              "creator_os": "Linux",
+              "reserved_gdt_blocks": 121,
+              "default_hash": "half_md4",
+              "hash_seed": "03c8f63c-e812-42cf-ab4d-30c0e96c559d",
+              "mkfs_time": 1798131607,
+              "last_mounted_on": "/boot",
+              "flex_bg_size": 16,
+              "descriptor_size": 64,
+              "min_extra_isize": 32,
+              "want_extra_isize": 32,
+              "journal_inode": 8
+            },
+            "mounted_at": ["/boot"]
+          },
+          {
+            "name": "vda2",
+            "path": "/dev/vda2",
+            "devno": "254:2",
+            "number": 2,
+            "start_lba": 2000896,
+            "sectors": 3999744,
+            "start_bytes": 1024458752,
+            "size_bytes": 2047868928,
+            "type": "0x82",
+            "type_name": "Linux swap / Solaris",
+            "bootable": false,
+            "logical": false,
+            "extended": false,
+            "uuid": "f02c52ec-02",
+            "matches_kernel": true,
+            "links": [
+              "/dev/disk/by-diskseq/9-part2",
+              "/dev/disk/by-partuuid/f02c52ec-02",
+              "/dev/disk/by-path/pci-0000:00:04.0-part/by-partnum/2",
+              "/dev/disk/by-path/pci-0000:00:04.0-part/by-partuuid/f02c52ec-02",
+              "/dev/disk/by-path/pci-0000:00:04.0-part/by-uuid/2b18e9f6-5d04-46ed-8a48-10c38d5496cc",
+              "/dev/disk/by-path/pci-0000:00:04.0-part2",
+              "/dev/disk/by-path/virtio-pci-0000:00:04.0-part2",
+              "/dev/disk/by-uuid/2b18e9f6-5d04-46ed-8a48-10c38d5496cc"
+            ],
+            "holders": [],
+            "content": {
+              "type": "swap",
+              "usage": "other",
+              "uuid": "2b18e9f6-5d04-46ed-8a48-10c38d5496cc",
+              "label": null,
+              "version": "1",
+              "page_size": 4096,
+              "last_page": 499967,
+              "size_bytes": 2047868928,
+              "bad_pages": 0
+            },
+            "mounted_at": []
+          },
+          {
+            "name": "vda3",
+            "path": "/dev/vda3",
+            "devno": "254:3",
+            "number": 3,
+            "start_lba": 6000640,
+            "sectors": 27551744,
+            "start_bytes": 3072327680,
+            "size_bytes": 14106492928,
+            "type": "0x83",
+            "type_name": "Linux",
+            "bootable": false,
+            "logical": false,
+            "extended": false,
+            "uuid": "f02c52ec-03",
+            "matches_kernel": true,
+            "links": [
+              "/dev/disk/by-diskseq/9-part3",
+              "/dev/disk/by-partuuid/f02c52ec-03",
+              "/dev/disk/by-path/pci-0000:00:04.0-part/by-partnum/3",
+              "/dev/disk/by-path/pci-0000:00:04.0-part/by-partuuid/f02c52ec-03",
+              "/dev/disk/by-path/pci-0000:00:04.0-part/by-uuid/44827fdc-b097-473d-89f8-9147d27b0b29",
+              "/dev/disk/by-path/pci-0000:00:04.0-part3",
+              "/dev/disk/by-path/virtio-pci-0000:00:04.0-part3",
+              "/dev/disk/by-uuid/44827fdc-b097-473d-89f8-9147d27b0b29"
+            ],
+            "holders": [],
+            "content": {
+              "type": "btrfs",
+              "usage": "filesystem",
+              "uuid": "44827fdc-b097-473d-89f8-9147d27b0b29",
+              "label": null,
+              "version": null,
+              "total_bytes": 14106492928,
+              "bytes_used": 715182080,
+              "num_devices": 1,
+              "sector_size": 4096,
+              "node_size": 16384,
+              "stripe_size": 4096,
+              "checksum": "crc32c",
+              "generation": 27,
+              "features": [
+                "mixed_backref",
+                "default_subvol",
+                "compress_zstd",
+                "big_metadata",
+                "extended_iref",
+                "skinny_metadata",
+                "no_holes"
+              ],
+              "compat_ro_features": ["free_space_tree", "free_space_tree_valid"],
+              "device": {
+                "devid": 1,
+                "uuid": "aaa5260b-86a3-4e67-9fea-4c5ecc65133b",
+                "total_bytes": 14106492928,
+                "bytes_used": 3783262208
+              }
+            },
+            "mounted_at": ["/", "/home", "/srv/byhand"]
+          }
+        ],
+        "boot_code": {
+          "kind": "grub2",
+          "first_bytes": "eb639000000000000000000000000000",
+          "grub_core_lba": 1,
+          "grub_boot_drive": "0xff",
+          "grub_core_present": true,
+          "grub_core_in": "post-mbr-gap",
+          "post_mbr_gap": {
+            "sectors": 2047,
+            "nonzero_sectors_in_first_mib": 112
+          }
+        },
+        "content": null,
+        "mounted_at": []
+      },
+      {
+        "name": "vdb",
+        "path": "/dev/vdb",
+        "kind": "disk",
+        "devno": "254:16",
+        "size_bytes": 24696061952,
+        "size": "23 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "model": null,
+        "vendor": "0x1af4",
+        "serial": null,
+        "wwid": null,
+        "firmware_revision": null,
+        "transport": "virtio",
+        "rotational": true,
+        "removable": false,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/10",
+          "/dev/disk/by-path/pci-0000:00:05.0",
+          "/dev/disk/by-path/virtio-pci-0000:00:05.0",
+          "/dev/disk/by-uuid/f19a0656-1663-449c-8c10-98ea4297051c"
+        ],
+        "holders": [],
+        "slaves": [],
+        "partition_table": null,
+        "partitions": [],
+        "boot_code": {
+          "kind": "none",
+          "first_bytes": "00000000000000000000000000000000"
+        },
+        "content": {
+          "type": "ext4",
+          "usage": "filesystem",
+          "uuid": "f19a0656-1663-449c-8c10-98ea4297051c",
+          "label": null,
+          "version": "1.0",
+          "block_size": 4096,
+          "blocks": 6029312,
+          "size_bytes": 24696061952,
+          "free_blocks": 5890142,
+          "reserved_blocks": 301465,
+          "inodes": 1507328,
+          "free_inodes": 1507316,
+          "inode_size": 256,
+          "inodes_per_group": 8192,
+          "blocks_per_group": 32768,
+          "first_data_block": 0,
+          "revision": 1,
+          "features": [
+            "has_journal",
+            "ext_attr",
+            "resize_inode",
+            "dir_index",
+            "orphan_file",
+            "filetype",
+            "needs_recovery",
+            "extent",
+            "64bit",
+            "flex_bg",
+            "metadata_csum_seed",
+            "sparse_super",
+            "large_file",
+            "huge_file",
+            "dir_nlink",
+            "extra_isize",
+            "metadata_csum",
+            "orphan_present"
+          ],
+          "state": "clean",
+          "has_errors": false,
+          "errors_behavior": "continue",
+          "creator_os": "Linux",
+          "reserved_gdt_blocks": 1024,
+          "default_hash": "half_md4",
+          "hash_seed": "d5ab2a22-94c5-4b5d-ae8a-0e74aeaf7e40",
+          "mkfs_time": 1798131837,
+          "last_mounted_on": "/mnt/work",
+          "flex_bg_size": 16,
+          "descriptor_size": 64,
+          "min_extra_isize": 32,
+          "want_extra_isize": 32,
+          "journal_inode": 8
+        },
+        "mounted_at": ["/mnt/work"]
+      }
+    ],
+    "md_arrays": [],
+    "dm_devices": [],
+    "loop_devices": [],
+    "other_devices": [
+      {
+        "name": "fd0",
+        "path": "/dev/fd0",
+        "kind": "floppy",
+        "devno": "2:0",
+        "size_bytes": 4096,
+        "size": "4 KiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": false,
+        "links": [],
+        "holders": [],
+        "slaves": [],
+        "partition_table": null,
+        "partitions": [],
+        "content": null,
+        "mounted_at": []
+      },
+      {
+        "name": "sr0",
+        "path": "/dev/sr0",
+        "kind": "rom",
+        "devno": "11:0",
+        "size_bytes": 1073741312,
+        "size": "1024 MiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": true,
+        "discard": false,
+        "links": [
+          "/dev/cdrom",
+          "/dev/disk/by-diskseq/13",
+          "/dev/disk/by-id/ata-QEMU_DVD-ROM_QM00003",
+          "/dev/disk/by-path/pci-0000:00:01.1-ata-2",
+          "/dev/disk/by-path/pci-0000:00:01.1-ata-2.0"
+        ],
+        "holders": [],
+        "slaves": [],
+        "partition_table": null,
+        "partitions": [],
+        "content": null,
+        "mounted_at": []
+      }
+    ],
+    "lvm": {
+      "volume_groups": []
+    },
+    "zfs": {
+      "pools_from_labels": [],
+      "zpool_cache": null,
+      "tools": null
+    },
+    "btrfs": [
+      {
+        "uuid": "44827fdc-b097-473d-89f8-9147d27b0b29",
+        "label": null,
+        "devices": ["vda3"],
+        "mounted": true,
+        "features": [
+          "compress_zstd",
+          "default_subvol",
+          "extended_iref",
+          "free_space_tree",
+          "no_holes",
+          "skinny_metadata"
+        ],
+        "allocation_profiles": {
+          "data": ["single"],
+          "metadata": ["dup"],
+          "system": ["dup"]
+        },
+        "mounted_subvolumes": [
+          {
+            "target": "/",
+            "subvol": "/@rootfs"
+          },
+          {
+            "target": "/home",
+            "subvol": "/@home"
+          },
+          {
+            "target": "/srv/byhand",
+            "subvol": "/@byhand"
+          }
+        ],
+        "subvolumes": [
+          {
+            "id": 256,
+            "gen": 27,
+            "parent": 5,
+            "top_level": 5,
+            "parent_uuid": null,
+            "uuid": "067f3f17-133c-314a-b86c-2e81b99af01a",
+            "path": "<FS_TREE>/@rootfs",
+            "readonly": false,
+            "properties": {
+              "ro": "false"
+            }
+          },
+          {
+            "id": 257,
+            "gen": 19,
+            "parent": 5,
+            "top_level": 5,
+            "parent_uuid": null,
+            "uuid": "c456eca6-1726-fe4a-87ea-738625d5ec95",
+            "path": "<FS_TREE>/@home",
+            "readonly": false,
+            "properties": {
+              "ro": "false"
+            }
+          },
+          {
+            "id": 258,
+            "gen": 9,
+            "parent": 5,
+            "top_level": 5,
+            "parent_uuid": null,
+            "uuid": "db1db5ef-5d76-9f4d-b89e-b1f3dc5fdb9a",
+            "path": "<FS_TREE>/@byhand",
+            "readonly": false,
+            "properties": {
+              "ro": "false"
+            }
+          },
+          {
+            "id": 259,
+            "gen": 9,
+            "parent": 5,
+            "top_level": 5,
+            "parent_uuid": null,
+            "uuid": "df7f25eb-2f0f-bb49-9e6d-fed952041054",
+            "path": "<FS_TREE>/@old",
+            "readonly": false,
+            "properties": null
+          },
+          {
+            "id": 260,
+            "gen": 19,
+            "parent": 256,
+            "top_level": 256,
+            "parent_uuid": null,
+            "uuid": "4ac653ae-4d73-634d-a173-0184b9bda455",
+            "path": "@rootfs/srv/nested",
+            "readonly": false,
+            "properties": {
+              "ro": "false"
+            }
+          },
+          {
+            "id": 261,
+            "gen": 18,
+            "parent": 256,
+            "top_level": 256,
+            "parent_uuid": null,
+            "uuid": "5b870d12-9964-4440-85c5-ff2a6d2a833f",
+            "path": "@rootfs/.snapshots",
+            "readonly": false,
+            "properties": {
+              "ro": "false"
+            }
+          },
+          {
+            "id": 262,
+            "gen": 18,
+            "parent": 261,
+            "top_level": 261,
+            "parent_uuid": "067f3f17-133c-314a-b86c-2e81b99af01a",
+            "uuid": "4bb90cba-edde-6a48-9986-8e981f993c38",
+            "path": "<FS_TREE>/@rootfs/.snapshots/1/snapshot",
+            "readonly": true,
+            "properties": {
+              "ro": "true"
+            }
+          }
+        ],
+        "default_subvolume": {
+          "id": 256,
+          "gen": 27,
+          "top_level": 5,
+          "path": "@rootfs"
+        },
+        "top_level": null,
+        "quota_enabled": false,
+        "qgroups": null
+      }
+    ],
+    "xfs_external_logs": [],
+    "mounts": [
+      {
+        "target": "/",
+        "source": "/dev/vda3",
+        "fstype": "btrfs",
+        "devno": "0:27",
+        "device": "vda3",
+        "root": "/@rootfs",
+        "options": "rw,relatime",
+        "super_options": "rw,compress=zstd:1,discard=async,space_cache=v2,subvolid=256,subvol=/@rootfs",
+        "size_bytes": 14106492928,
+        "used_bytes": 809963520,
+        "available_bytes": 12875132928
+      },
+      {
+        "target": "/home",
+        "source": "/dev/vda3",
+        "fstype": "btrfs",
+        "devno": "0:27",
+        "device": "vda3",
+        "root": "/@home",
+        "options": "rw,relatime",
+        "super_options": "rw,compress=zstd:1,discard=async,space_cache=v2,subvolid=257,subvol=/@home",
+        "size_bytes": 14106492928,
+        "used_bytes": 809963520,
+        "available_bytes": 12875132928
+      },
+      {
+        "target": "/boot",
+        "source": "/dev/vda1",
+        "fstype": "ext4",
+        "devno": "254:1",
+        "device": "vda1",
+        "root": "/",
+        "options": "rw,relatime",
+        "super_options": "rw",
+        "size_bytes": 988057600,
+        "used_bytes": 113090560,
+        "available_bytes": 807022592
+      },
+      {
+        "target": "/mnt/work",
+        "source": "/dev/vdb",
+        "fstype": "ext4",
+        "devno": "254:16",
+        "device": "vdb",
+        "root": "/",
+        "options": "rw,relatime",
+        "super_options": "rw",
+        "size_bytes": 24128143360,
+        "used_bytes": 34168832,
+        "available_bytes": 22842396672
+      },
+      {
+        "target": "/srv/byhand",
+        "source": "/dev/vda3",
+        "fstype": "btrfs",
+        "devno": "0:27",
+        "device": "vda3",
+        "root": "/@byhand",
+        "options": "rw,relatime",
+        "super_options": "rw,compress=zstd:1,discard=async,space_cache=v2,subvolid=258,subvol=/@byhand",
+        "size_bytes": 14106492928,
+        "used_bytes": 809963520,
+        "available_bytes": 12875132928
+      }
+    ],
+    "physical_root": "/",
+    "backup_sources": [
+      {
+        "path": "/",
+        "from": "/",
+        "device": "vda3",
+        "fstype": "btrfs",
+        "source": "/dev/vda3",
+        "subvol": "/@rootfs"
+      },
+      {
+        "path": "/boot",
+        "from": "/boot",
+        "device": "vda1",
+        "fstype": "ext4",
+        "source": "/dev/vda1",
+        "subvol": null
+      },
+      {
+        "path": "/home",
+        "from": "/home",
+        "device": "vda3",
+        "fstype": "btrfs",
+        "source": "/dev/vda3",
+        "subvol": "/@home"
+      },
+      {
+        "path": "/mnt/work",
+        "from": "/mnt/work",
+        "device": "vdb",
+        "fstype": "ext4",
+        "source": "/dev/vdb",
+        "subvol": null
+      },
+      {
+        "path": "/srv/byhand",
+        "from": "/srv/byhand",
+        "device": "vda3",
+        "fstype": "btrfs",
+        "source": "/dev/vda3",
+        "subvol": "/@byhand"
+      }
+    ],
+    "swaps": [
+      {
+        "file": "/dev/vda2",
+        "type": "partition",
+        "size_bytes": 2047864832,
+        "used_bytes": 0,
+        "priority": -2,
+        "device": "vda2"
+      }
+    ],
+    "fstab": [
+      {
+        "spec": "UUID=44827fdc-b097-473d-89f8-9147d27b0b29",
+        "file": "/",
+        "type": "btrfs",
+        "options": "defaults,compress=zstd:1,subvol=@rootfs",
+        "freq": 0,
+        "passno": 0,
+        "resolves_to": "vda3"
+      },
+      {
+        "spec": "UUID=4f4c74ae-e8c7-477c-847f-cf4f51cc9ffe",
+        "file": "/boot",
+        "type": "ext4",
+        "options": "defaults",
+        "freq": 0,
+        "passno": 2,
+        "resolves_to": "vda1"
+      },
+      {
+        "spec": "UUID=2b18e9f6-5d04-46ed-8a48-10c38d5496cc",
+        "file": "none",
+        "type": "swap",
+        "options": "sw",
+        "freq": 0,
+        "passno": 0,
+        "resolves_to": "vda2"
+      },
+      {
+        "spec": "/dev/sr0",
+        "file": "/media/cdrom0",
+        "type": "udf,iso9660",
+        "options": "user,noauto",
+        "freq": 0,
+        "passno": 0,
+        "resolves_to": "sr0"
+      },
+      {
+        "spec": "/dev/sr1",
+        "file": "/media/cdrom1",
+        "type": "udf,iso9660",
+        "options": "user,noauto",
+        "freq": 0,
+        "passno": 0,
+        "resolves_to": null
+      },
+      {
+        "spec": "UUID=44827fdc-b097-473d-89f8-9147d27b0b29",
+        "file": "/home",
+        "type": "btrfs",
+        "options": "defaults,compress=zstd:1,subvol=@home",
+        "freq": 0,
+        "passno": 0,
+        "resolves_to": "vda3"
+      }
+    ],
+    "crypttab": null,
+    "mdadm_conf": null,
+    "sys_tz_minuteswest": 0
+  },
+  "boot": {
+    "loader": {
+      "name": "grub",
+      "firmware": "bios",
+      "via_shim": false,
+      "package": "grub-pc",
+      "evidence": ["vda's MBR holds GRUB 2's boot.img", "package grub-pc is installed"]
+    },
+    "efi": null,
+    "esps": [],
+    "grub": {
+      "dir": "/boot/grub",
+      "installed_platforms": ["i386-pc"],
+      "grub_cfg": {
+        "entries": [
+          "Debian GNU/Linux",
+          "Advanced options for Debian GNU/Linux>Debian GNU/Linux, with Linux 6.12.121+deb13-amd64",
+          "Advanced options for Debian GNU/Linux>Debian GNU/Linux, with Linux 6.12.121+deb13-amd64 (recovery mode)",
+          "Advanced options for Debian GNU/Linux>Debian GNU/Linux, with Linux 6.12.118+deb13-amd64",
+          "Advanced options for Debian GNU/Linux>Debian GNU/Linux, with Linux 6.12.118+deb13-amd64 (recovery mode)",
+          "UEFI Firmware Settings"
+        ],
+        "search_uuids": ["4f4c74ae-e8c7-477c-847f-cf4f51cc9ffe"],
+        "modules": [
+          "all_video",
+          "efi_gop",
+          "efi_uga",
+          "ieee1275_fb",
+          "vbe",
+          "vga",
+          "video_bochs",
+          "video_cirrus",
+          "gzio",
+          "part_msdos",
+          "ext2",
+          "bli"
+        ],
+        "default_linux": "/vmlinuz-6.12.121+deb13-amd64 root=UUID=44827fdc-b097-473d-89f8-9147d27b0b29 ro rootflags=subvol=@rootfs console=tty0 console=ttyS0,115200n8 quiet",
+        "default_initrd": "/initrd.img-6.12.121+deb13-amd64",
+        "lang": null
+      },
+      "grubenv": {},
+      "default_grub": {
+        "GRUB_DEFAULT": "0",
+        "GRUB_TIMEOUT": "5",
+        "GRUB_DISTRIBUTOR": "`( . /etc/os-release && echo ${NAME} )`",
+        "GRUB_CMDLINE_LINUX_DEFAULT": "quiet",
+        "GRUB_CMDLINE_LINUX": "console=tty0 console=ttyS0,115200n8",
+        "GRUB_TERMINAL": "serial",
+        "GRUB_SERIAL_COMMAND": "serial --unit=0 --speed=115200 --word=8 --parity=no --stop=1"
+      },
+      "debconf": {
+        "grub-pc/install_devices": "/dev/vda",
+        "grub-pc/install_devices_empty": "false",
+        "grub-pc/timeout": "5",
+        "grub2/enable_os_prober": "false",
+        "grub2/gnumach_cmdline": "console=tty0 console=ttyS0,115200n8",
+        "grub2/linux_cmdline": "console=tty0 console=ttyS0,115200n8",
+        "grub2/linux_cmdline_default": "quiet"
+      }
+    },
+    "systemd_boot": null,
+    "kernels": {
+      "installed": [
+        {
+          "version": "6.12.118+deb13-amd64",
+          "vmlinuz_bytes": 12179392,
+          "initrd_bytes": 37545280,
+          "config": true,
+          "running": false,
+          "modules_installed": true
+        },
+        {
+          "version": "6.12.121+deb13-amd64",
+          "vmlinuz_bytes": 12195776,
+          "initrd_bytes": 37578485,
+          "config": true,
+          "running": true,
+          "modules_installed": true
+        }
+      ],
+      "symlinks": {
+        "/vmlinuz": "boot/vmlinuz-6.12.121+deb13-amd64",
+        "/vmlinuz.old": "boot/vmlinuz-6.12.118+deb13-amd64",
+        "/initrd.img": "boot/initrd.img-6.12.121+deb13-amd64",
+        "/initrd.img.old": "boot/initrd.img-6.12.118+deb13-amd64"
+      }
+    },
+    "cmdline": {
+      "raw": "BOOT_IMAGE=/vmlinuz-6.12.121+deb13-amd64 root=UUID=44827fdc-b097-473d-89f8-9147d27b0b29 ro rootflags=subvol=@rootfs console=tty0 console=ttyS0,115200n8 quiet",
+      "words": [
+        "BOOT_IMAGE=/vmlinuz-6.12.121+deb13-amd64",
+        "root=UUID=44827fdc-b097-473d-89f8-9147d27b0b29",
+        "ro",
+        "rootflags=subvol=@rootfs",
+        "console=tty0",
+        "console=ttyS0,115200n8",
+        "quiet\n"
+      ],
+      "storage": {
+        "BOOT_IMAGE": "/vmlinuz-6.12.121+deb13-amd64",
+        "root": "UUID=44827fdc-b097-473d-89f8-9147d27b0b29",
+        "ro": "",
+        "rootflags": "subvol=@rootfs"
+      }
+    },
+    "kernel_cmdline_file": null,
+    "initramfs": {
+      "generator": "initramfs-tools",
+      "modules": "most",
+      "compress": "zstd",
+      "resume": "UUID=2b18e9f6-5d04-46ed-8a48-10c38d5496cc",
+      "crypttab_in_initramfs": false
+    },
+    "packages": {
+      "grub-pc": "2.12-9+deb13u4",
+      "grub-pc-bin": "2.12-9+deb13u4",
+      "grub2-common": "2.12-9+deb13u4",
+      "grub-common": "2.12-9+deb13u4",
+      "os-prober": "1.83",
+      "linux-image-amd64": "6.12.121-1",
+      "initramfs-tools": "0.148.4",
+      "btrfs-progs": "6.14-1",
+      "e2fsprogs": "1.47.2-3+b12",
+      "dosfstools": "4.2-1.2",
+      "linux-base": "4.12.1"
+    }
+  },
+  "keyboard": {
+    "console": null,
+    "boot_prompt": {
+      "where": "none",
+      "builder": null,
+      "native": null,
+      "us_fallback": null,
+      "why": "no encrypted container asks for a passphrase at start-up",
+      "xkb": null
+    },
+    "prompts": [],
+    "xkb": null,
+    "desktop": null,
+    "at_setup": null,
+    "canonical": null,
+    "notes": []
+  },
+  "time": {
+    "zone": "Etc/UTC",
+    "zone_from": "symlink",
+    "zone_file": "/etc/localtime",
+    "posix_rule": "UTC0",
+    "utc_offset_seconds": 0,
+    "abbreviation": "UTC",
+    "measured_at": "2026-12-24T17:04:34Z",
+    "rtc": "utc",
+    "rtc_from": "default"
+  },
+  "warnings": []
+}

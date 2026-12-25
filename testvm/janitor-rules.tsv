@@ -54,6 +54,7 @@
 {HOME}/backotter-work/tools	infra	-	keep	-
 {HOME}/backotter-work/mondo-files	infra	-	keep	-	*	the fixed set of files of testvm/mondo/recipe.sh (SUMS) and a static bko-holt: FILES and HOLT of records.sh, FILES of cell.sh
 {HOME}/backotter-work/mondo-s2-wt	infra	-	keep	-	*	the copy that testvm/mondo/cell.sh runs from: testvm/, code/ (mondo/ and holt/ of the commit under test) and bin/; the user removes it after stage 2
+{HOME}/backotter-work/mondo-s3-wt	infra	-	keep	-	*	the copy that testvm/mondo/cell.sh runs from: testvm/, code/ (mondo/ and holt/ of the commit under test) and bin/; the user removes it after stage 3
 {HOME}/backotter-work/t2	infra	-	keep	-
 {HOME}/backotter-work/logs	infra	-	keep	-
 {HOME}/backotter-work/server	infra	-	keep	-
@@ -96,6 +97,8 @@
 /mnt/bko-ram/mondo-s1-*	record	-	report	-	*	records.sh's overlays and work disk, one dir a guest; listed only: /mnt/bko-ram is protected (records.sh deletes them itself, after a failure too)
 /bkoscratch/mondo-s2/*	record	days=14	archive-then-delete	results	*	one guest's cell from testvm/mondo/cell.sh (its OUT): records, layout, dumps, fsmeta lists, comparison, result.json; after a failure also state/, its disks and ISO files (up to 25 GB), which want deleting by hand once it is understood
 /mnt/bko-ram/mondo-s2-*	record	-	report	-	*	cell.sh's disks, one dir a guest; listed only: /mnt/bko-ram is protected (cell.sh deletes them after a pass and moves them to /bkoscratch/mondo-s2/GUEST/state after a failure)
+/bkoscratch/mondo-s3/*	record	days=14	archive-then-delete	results	*	one guest's cell from testvm/mondo/cell.sh (its OUT): records, layout, dumps, fsmeta lists, volumes.py's, comparison, result.json; after a failure also state/, its disks and ISO files (up to 25 GB), which want deleting by hand once it is understood
+/mnt/bko-ram/mondo-s3-*	record	-	report	-	*	cell.sh's disks, one dir a guest; listed only: /mnt/bko-ram is protected (cell.sh deletes them after a pass and moves them to /bkoscratch/mondo-s3/GUEST/state after a failure)
 /bkoscratch/deepin-rehearse	record	days=14	archive-then-delete	results	*	deepin-bootstrap-qemu.sh's DISK_DIR (NVMe image) and a failed run's WORK_DIR moved here by hand; a PASS deletes the bulk
 /mnt/bko-ram/deepin-rehearse	record	-	report	-	*	deepin-bootstrap-qemu.sh's WORK_DIR; listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/deepin-rehearse)
 /bkoscratch/debian14-rehearse	record	days=14	archive-then-delete	results	*	debian14-bootstrap-qemu.sh's DISK_DIR (NVMe image) and a failed run's WORK_DIR moved here by hand; a PASS deletes the bulk

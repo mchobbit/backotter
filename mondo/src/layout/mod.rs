@@ -25,8 +25,12 @@ pub mod assemble;
 pub mod boot;
 #[cfg(test)]
 mod breaks;
+pub mod btrfs;
+#[cfg(test)]
+mod chance;
 pub mod disks;
 pub mod file;
+pub mod flow;
 pub mod fs;
 pub mod grade;
 pub mod homes;
@@ -36,6 +40,7 @@ pub mod left;
 #[cfg(test)]
 mod levels;
 pub mod make;
+pub mod mkfs;
 #[cfg(test)]
 #[path = "../../tests/model.rs"]
 mod model;

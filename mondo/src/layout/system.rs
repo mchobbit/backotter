@@ -458,7 +458,8 @@ pub(super) fn answered<'a>(
     }
     // The layout needs one of the two, and Kali has no other codename.
     let codename = "VERSION_CODENAME";
-    if system.1 == "*" && !os.contains_key(codename) {
+    // An empty line is as good as none.
+    if system.1 == "*" && os.get(codename).is_none_or(String::is_empty) {
         os.insert(codename.into(), "kali-rolling".into());
         keys.push("version_codename");
     }
@@ -515,6 +516,23 @@ mod tests {
     use super::super::{Answers, NotUnderstood};
     use super::*;
     use crate::json::Value;
+
+    /// A line without a value is as good as none.
+    #[test]
+    fn an_empty_codename_is_no_codename() {
+        for os in [
+            &[("VERSION_CODENAME", "")][..],
+            &[("NAME", "Kali GNU/Linux"), ("VERSION_CODENAME", "")],
+            &[("NAME", "Kali GNU/Linux")],
+        ] {
+            let v = made(&with(deb(), shell(os)), &["os=kali"]);
+            assert_eq!(at(&v, "/os/version_codename"), &Value::from("kali-rolling"));
+            assert_eq!(
+                told(&v, "os_answered", "what"),
+                "the system is kali, as you say"
+            );
+        }
+    }
 
     /// F, whose os-release is FOUND.
     fn with(f: Facts, found: Found<super::super::conf::Shell>) -> Facts {

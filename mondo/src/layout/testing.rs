@@ -194,6 +194,7 @@ fn grub(modules: &str, uuids: &str, line: &str, lang: Option<&str>) -> Found<Gru
         menu: true,
         bls: false,
         kernels: BTreeSet::new(),
+        entries: Vec::new(),
     })
 }
 
@@ -687,6 +688,48 @@ pub(crate) fn red_hat(f: &mut Facts) {
     keep(f, "boot/grub2/grub.cfg usr/bin/dracut");
     let all = std::mem::take(&mut f.grub_cfg).into_values();
     f.grub_cfg = all.map(|g| ("/boot/grub2/grub.cfg".into(), g)).collect();
+}
+
+/// F, a `deb`, with KIND instead of the ext4 for `/`, as `mount` and `df` have it.
+pub(crate) fn root_is(f: &mut Facts, kind: &str, options: &str) {
+    let rows = here(&mut f.mountlist).iter_mut();
+    let own = rows.filter(|r| r.mount == "/");
+    own.for_each(|r| r.format = kind.into());
+    let lines = here(&mut f.fstab).iter_mut().filter(|l| l.file == "/");
+    lines.for_each(|l| (l.fstype, l.options) = (kind.into(), "defaults".into()));
+    let mounts = here(&mut f.mounts).iter_mut().filter(|m| m.target == "/");
+    mounts.for_each(|m| (m.fstype, m.options) = (kind.into(), options.into()));
+    here(&mut f.df_inodes).retain(|r| r.target != "/dev/vda3" && r.device != "/dev/vda3");
+    let kib = match kind {
+        "btrfs" => 13_775_872,
+        "f2fs" => 13_773_824,
+        _ => 13_770_748,
+    };
+    let df = here(&mut f.df).iter_mut().filter(|r| r.target == "/");
+    df.for_each(|r| (r.kind, r.total) = (kind.into(), kib));
+}
+
+/// A `deb` with `/` and more on one btrfs: MOUNT, what fstab has as its options, and
+/// what `mount` shows; either may be empty, and then that has no line for it.
+pub(crate) fn on_btrfs(all: &[(&str, &str, &str)]) -> Facts {
+    let mut f = deb();
+    root_is(&mut f, "btrfs", "rw");
+    here(&mut f.fstab).retain(|l| l.file != "/");
+    here(&mut f.mounts).retain(|m| m.target != "/");
+    for (at, listed, shown) in all {
+        if !listed.is_empty() {
+            line(&mut f, &format!("UUID={ROOT} {at} btrfs {listed}"));
+        }
+        if !shown.is_empty() {
+            let shown = format!("rw,relatime,space_cache=v2,{shown}");
+            mount(&mut f, &format!("/dev/vda3 {at} btrfs {shown}"));
+        }
+        if *at != "/" {
+            free(&mut f, "/dev/vda3", at, 13_775_872, 1_932_948, 10_814_892);
+            below(&mut f, at.trim_matches('/'), 77);
+        }
+    }
+    f
 }
 
 /// The first disk of F's log.

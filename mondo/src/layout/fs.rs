@@ -11,7 +11,9 @@ use super::facts::Facts;
 use super::make::{MADE_UP, USAGE, Words, Work, fs_uuid, made_guid, made_hex};
 use super::mountlist::MountRow;
 use super::tables::{FstabLine, InodeRow, Mounted};
-use super::{Found, NotUnderstood, OpenKind, Whence, boot, left, refs, refuse, volumes};
+use super::{
+    Found, NotUnderstood, OpenKind, Whence, boot, btrfs, left, mkfs, refs, refuse, volumes,
+};
 use crate::entry::show;
 use crate::report::Refusal;
 use fsprofiles::{EXT4_BASE, XFS_PROFILES, kernel_version};
@@ -32,6 +34,8 @@ pub(super) struct Content {
     pub label: Option<String>,
     /// Where it was mounted; for swap `None`.
     pub mount: Option<String>,
+    /// Where fstab has a btrfs as well.
+    pub more: Vec<String>,
     pub features: Vec<&'static str>,
     pub block_size: Option<u64>,
     pub inode_size: Option<u64>,
@@ -41,11 +45,35 @@ pub(super) struct Content {
     pub reserved_blocks: Option<u64>,
     pub fat_bits: Option<u64>,
     pub cluster: Option<u64>,
+    /// Those of a btrfs that an older kernel can read it without.
+    pub compat_ro: Vec<&'static str>,
+    pub node_size: Option<u64>,
+    /// A btrfs's own, not the disk's.
+    pub sector_size: Option<u64>,
+    pub checksum: Option<&'static str>,
+    /// How often a btrfs has the data: `single` or `dup`.
+    pub data: &'static str,
+    pub blocks_per_segment: Option<u64>,
+    /// Of a NILFS2, in percent.
+    pub reserved: Option<u64>,
+    /// The size, where the blocks don't say it.
+    pub bytes: Option<u64>,
+    /// Whether GRUB has a block of its own in a btrfs.
+    pub env_block: bool,
 }
 
 impl Content {
     pub(super) fn ext(&self) -> bool {
         self.kind.starts_with("ext")
+    }
+
+    /// Every place it is mounted at.
+    pub(super) fn mounts(&self) -> impl Iterator<Item = &String> {
+        self.mount.iter().chain(&self.more)
+    }
+
+    pub(super) fn is_at(&self, mount: &str) -> bool {
+        self.mounts().any(|m| m == mount)
     }
 }
 
@@ -81,7 +109,7 @@ impl Placed<'_> {
 }
 
 /// Whether L names the device of ROW by what the records have of it.
-fn names(l: &FstabLine, row: &MountRow) -> bool {
+pub(super) fn names(l: &FstabLine, row: &MountRow) -> bool {
     let tagged = |t: &str| {
         let value = refs::tag(&l.spec, t);
         value.is_some_and(|v| row.id.as_ref().is_some_and(|i| i.eq_ignore_ascii_case(&v)))
@@ -101,23 +129,33 @@ pub(super) fn put_right(facts: &Facts) -> Cow<'_, Facts> {
     for m in facts.mounts.here().into_iter().flatten() {
         on.entry(volumes::one_name(&m.source)).or_default().push(m);
     }
-    let mut right = Vec::new();
+    let (mut right, mut firsts) = (Vec::new(), Vec::new());
     for (i, row) in facts.mountlist.here().into_iter().flatten().enumerate() {
         if matches!(row.mount.as_str(), "lvm" | "raid" | "image") {
             continue;
         }
         let on = on.get(&volumes::one_name(&row.device));
-        if let Some((at, kind)) = place(facts, row, on.map_or(&[], |o| o)) {
+        let on: &[&Mounted] = on.map_or(&[], |o| o);
+        if format_of(facts, row) == btrfs::KIND {
+            if let Some(at) = first_place(facts, row, on) {
+                firsts.push((i, at));
+            }
+            continue;
+        }
+        if let Some((at, kind)) = place(facts, row, on) {
             // With the line of a swap Mindi has taken its type too.
             let kind = Some(kind).filter(|_| row.format == "swap");
             right.push((i, at.to_string(), kind.map(ToString::to_string)));
         }
     }
-    if right.is_empty() {
+    if right.is_empty() && firsts.is_empty() {
         return Cow::Borrowed(facts);
     }
     let mut facts = facts.clone();
     if let Found::Here(rows) = &mut facts.mountlist {
+        for (i, at) in firsts {
+            rows[i].mount = at;
+        }
         for (i, at, kind) in right {
             let row = &mut rows[i];
             row.listed = Some(std::mem::replace(&mut row.mount, at));
@@ -127,6 +165,49 @@ pub(super) fn put_right(facts: &Facts) -> Cow<'_, Facts> {
         }
     }
     Cow::Owned(facts)
+}
+
+/// Of all the places where the btrfs of ROW is mounted the one that it goes by, if
+/// ROW has another: Mindi writes that of the first line of fstab into each row.  It
+/// is `/` if that is one, else one that must come back.  ON is where `mount` has it.
+fn first_place(facts: &Facts, row: &MountRow, on: &[&Mounted]) -> Option<String> {
+    let rows = facts.mountlist.here().into_iter().flatten();
+    let own = volumes::one_name(&row.device);
+    let rows: Vec<_> = rows
+        .filter(|r| volumes::one_name(&r.device) == own)
+        .collect();
+    let lines = facts.fstab.here().into_iter().flatten();
+    let lines = lines.filter(|l| l.file.starts_with('/'));
+    let lines = lines.filter(|l| refuse::type_agrees(&l.fstype, btrfs::KIND));
+    let hardware =
+        |l: &&FstabLine| refs::hardware(&l.spec) && on.iter().any(|m| m.target == l.file);
+    let lines: Vec<&FstabLine> = lines
+        .filter(|l| hardware(l) || rows.iter().any(|r| names(l, r)))
+        .collect();
+    // One mounted by hand counts by its files, and not by what the system has there.
+    let rank = |listed: bool, at: &str| {
+        let files = refuse::files_at(facts, at) > 0;
+        let system = listed && refuse::system_dir(at);
+        (at == "/", files || system, listed, system, files)
+    };
+    let listed = lines.iter().map(|l| (true, l.file.as_str()));
+    // Where fstab has something else, `load` mounts that.
+    let fstab = || facts.fstab.here().into_iter().flatten();
+    let free = |at: &str| !fstab().any(|l| l.file == at);
+    let mounted = on.iter().filter(|m| m.target == "/" || free(&m.target));
+    let mounted = mounted.map(|m| (false, m.target.as_str()));
+    let all = listed.chain(mounted).filter(|(_, at)| at.starts_with('/'));
+    // The first of those that are alike.
+    let mut best: Option<(bool, &str)> = None;
+    for new in all {
+        if best.is_none_or(|b| rank(new.0, new.1) > rank(b.0, b.1)) {
+            best = Some(new);
+        }
+    }
+    let (listed, best) = best.filter(|b| b.1 != row.mount)?;
+    let same = lines.iter().any(|l| l.file == row.mount);
+    let same = same && rank(true, &row.mount) == rank(listed, best);
+    (!same).then(|| best.into())
 }
 
 /// Where the file system of ROW was mounted, and its type there, if not where
@@ -217,6 +298,9 @@ pub(super) fn plan(work: &mut Work<'_>) -> Result<(), Refusal> {
     ext(work, &names)?;
     xfs(work, &names)?;
     fat(work, &names);
+    btrfs::plan(work)?;
+    mkfs::f2fs(work, &names);
+    mkfs::nilfs2(work, &names)?;
     larger_than_blocks(work);
     empty(work);
     Ok(())
@@ -335,6 +419,10 @@ fn least(kind: &str) -> Option<u64> {
         "vfat" => Some(64 << 10),
         // `EXT_BLOCKS` of the smallest.
         "ext2" | "ext3" | "ext4" => Some(EXT_BLOCKS << 10),
+        "btrfs" => Some(btrfs::LEAST),
+        "f2fs" => Some(mkfs::F2FS_LEAST),
+        // By its segments, which come later.
+        "nilfs2" => Some(mkfs::nilfs2_least(1024, 16)),
         _ => None,
     }
 }
@@ -342,7 +430,7 @@ fn least(kind: &str) -> Option<u64> {
 /// mke2fs makes one with fewer blocks only at times.
 const EXT_BLOCKS: u64 = 128;
 
-fn small(called: &str, kind: &str, device: u64, least: u64) -> Refusal {
+pub(super) fn small(called: &str, kind: &str, device: u64, least: u64) -> Refusal {
     Refusal::new(
         "fs_small",
         format!(
@@ -367,6 +455,19 @@ fn missing(work: &Work<'_>, row: &MountRow) -> Result<(), Refusal> {
         "disk_unreadable",
         format!("the records name {name}, but the disk's partition table in the log hasn't it"),
     ))
+}
+
+/// The bytes that the label of a KIND has room for.
+fn longest(kind: &str) -> usize {
+    match kind {
+        "xfs" => 12,
+        "vfat" => 11,
+        "swap" => 15,
+        "btrfs" => 255,
+        "f2fs" => 512,
+        "nilfs2" => 80,
+        _ => 16,
+    }
 }
 
 /// UUID and label of ROW's file system, from the mountlist and fstab.
@@ -397,21 +498,22 @@ fn names_of(
     // only the one that says so.
     let one = all
         .first()
-        .filter(|_| all.len() == 1 && mount.starts_with('/'));
+        .filter(|_| all.len() == 1 && mount.starts_with('/'))
+        .filter(|l| kind != btrfs::KIND || !btrfs::others(work, name, l));
     let line = own.or(one).copied();
     let spec = |tag| line.and_then(|l| refs::tag(&l.spec, tag));
-    let mut label = spec("LABEL").map(|l| (l, "/etc/fstab"));
+    // Each line of a btrfs can name it another way.
+    let other = |tag| {
+        let btrfs = kind == btrfs::KIND;
+        btrfs.then(|| btrfs::named_by(work, name, tag)).flatten()
+    };
+    let (other_label, other_uuid) = (other("LABEL"), other("UUID"));
+    let mut label = spec("LABEL").or(other_label).map(|l| (l, "/etc/fstab"));
     if mount == "/" && label.is_none() {
         label = refs::root(facts, "LABEL").map(|l| (l, "the kernel command line"));
     }
     if let Some((l, source)) = &label {
-        let most = match kind {
-            "xfs" => 12,
-            "vfat" => 11,
-            "swap" => 15,
-            _ => 16,
-        };
-        if l.is_empty() || l.len() > most {
+        if l.is_empty() || l.len() > longest(kind) {
             return Err(NotUnderstood {
                 what: (*source).into(),
                 line: line.map_or(0, |l| l.line),
@@ -438,7 +540,8 @@ fn names_of(
     let mut parts = parts.iter().flatten();
     let recorded = recorded.filter(|i| !parts.any(|p| p.eq_ignore_ascii_case(i)));
     let recorded = recorded.and_then(|i| fs_uuid(kind, i));
-    let listed = spec("UUID").and_then(|u| fs_uuid(kind, &u));
+    let listed = spec("UUID").or(other_uuid);
+    let listed = listed.and_then(|u| fs_uuid(kind, &u));
     let set = format!("{called}.fs-uuid");
     let path = format!("{at}/content/uuid");
     if let Some(given) = work.asked.get(&set) {
@@ -630,7 +733,11 @@ fn has(work: &Work<'_>, uuid: &str) -> bool {
 fn twice(work: &Work<'_>) -> Result<(), Refusal> {
     let all: Vec<_> = work.contents.iter().collect();
     for (i, (a, x)) in all.iter().enumerate() {
-        if let Some((b, _)) = all[..i].iter().find(|(_, y)| y.uuid == x.uuid) {
+        if let Some((b, y)) = all[..i].iter().find(|(_, y)| y.uuid == x.uuid) {
+            if x.kind == btrfs::KIND && y.kind == btrfs::KIND {
+                let why = format!("{} and {} have its UUID", work.called(b), work.called(a));
+                return Err(btrfs::several(&why));
+            }
             return Err(Refusal::new(
                 "records_disagree",
                 format!(
@@ -659,7 +766,7 @@ pub(super) fn bytes(work: &Work<'_>, name: &str) -> u64 {
 
 /// `df`'s total, used and available of NAME, in bytes.  Not where the total is more
 /// than the device has, so that one of them is wrong.
-fn df(work: &Work<'_>, name: &str) -> Option<(u64, u64, u64)> {
+pub(super) fn df(work: &Work<'_>, name: &str) -> Option<(u64, u64, u64)> {
     let mount = work.contents.get(name)?.mount.as_deref();
     let rows = work.facts.df.here()?.iter();
     let own = rows.filter(|r| work.device(&r.device).as_deref() == Some(name));
@@ -684,7 +791,7 @@ fn df_inodes<'a>(work: &Work<'a>, name: &str) -> Option<&'a InodeRow> {
 /// counts in whole blocks, also what it takes off for the file system itself, so
 /// each number is a multiple of the block size.  It says nothing against smaller
 /// ones.
-fn most(work: &Work<'_>, name: &str) -> u64 {
+pub(super) fn most(work: &Work<'_>, name: &str) -> u64 {
     let all = df(work, name).map_or(0, |(total, used, available)| total | used | available);
     1u64.checked_shl(all.trailing_zeros()).unwrap_or(u64::MAX)
 }
@@ -744,7 +851,7 @@ fn disks_of(work: &Work<'_>, name: &str) -> Vec<(usize, u64)> {
 
 /// The bytes in a sector of NAME, the biggest of the disks it is on: no block
 /// can be smaller.
-fn sector(work: &Work<'_>, name: &str) -> u64 {
+pub(super) fn sector(work: &Work<'_>, name: &str) -> u64 {
     let all = disks_of(work, name).into_iter().map(|d| d.1);
     all.max().unwrap_or(512)
 }
@@ -791,7 +898,7 @@ pub(super) fn is_kernel(v: &str) -> bool {
             .is_some_and(|(a, _)| a.parse::<u32>().is_ok())
 }
 
-fn oldest(facts: &Facts) -> Option<(u32, u32)> {
+pub(super) fn oldest(facts: &Facts) -> Option<(u32, u32)> {
     boot::kernels(facts)
         .iter()
         .filter_map(|v| kernel_version(v))
@@ -1381,7 +1488,7 @@ fn fat(work: &mut Work<'_>, names: &[String]) {
     }
 }
 
-const LOST: &str = "what was there is lost: it must come from another backup";
+pub(super) const LOST: &str = "what was there is lost: it must come from another backup";
 /// The same where the records don't show that there was something.
 const PERHAPS_LOST: &str = "if something was there, it is lost: it must come from another backup";
 
@@ -1398,6 +1505,22 @@ fn inodes_of_none(kind: &str) -> Option<(u64, u64)> {
     }
 }
 
+/// Why the backup has no files from MOUNT, as far as its records tell.
+fn excluded(facts: &Facts, mount: &str) -> &'static str {
+    if left::is_excluded(facts, mount) {
+        "it was mounted, but excluded when the backup was made"
+    } else {
+        "it was mounted, but the backup has no files of it"
+    }
+}
+
+/// The same where no record counts the files that were there, and what to do.
+pub(super) fn why_empty(facts: &Facts, mount: &str) -> (String, &'static str) {
+    let why = excluded(facts, mount);
+    let why = format!("{why}, and nothing shows whether there were any");
+    (why, PERHAPS_LOST)
+}
+
 /// The file system of KIND on NAME, mounted at MOUNT, of which the backup has
 /// no files.  It is only sure that there weren't any where Mondo looked there and
 /// the log shows no more in use than an empty one has.
@@ -1406,11 +1529,7 @@ fn without_files(work: &mut Work<'_>, name: &str, mount: &str, kind: &str) {
     let used = df_inodes(work, name).and_then(|r| r.used);
     let on = format!("{} ({})", work.called(name), show(mount.as_bytes()));
     let own = used.zip(inodes_of_none(kind));
-    let excluded = if left::is_excluded(facts, mount) {
-        "it was mounted, but excluded when the backup was made"
-    } else {
-        "it was mounted, but the backup has no files of it"
-    };
+    let excluded = excluded(facts, mount);
     let (why, risk) = match own {
         Some((used, (least, _))) if used <= least && left::was_read(facts, mount) => {
             let text = format!(
@@ -1434,10 +1553,7 @@ fn without_files(work: &mut Work<'_>, name: &str, mount: &str, kind: &str) {
             );
             (why, LOST)
         }
-        None => {
-            let why = format!("{excluded}, and nothing shows whether there were any");
-            (why, PERHAPS_LOST)
-        }
+        None => why_empty(facts, mount),
     };
     let words = Words {
         what: format!("{on} gets a new, empty file system"),
@@ -1470,7 +1586,8 @@ fn empty(work: &mut Work<'_>) {
             lvs.push((l.name.clone(), was(&l.name).unwrap_or_default()));
         }
     }
-    for (name, c) in &work.contents {
+    // `btrfs` has said it of each subvolume.
+    for (name, c) in work.contents.iter().filter(|c| c.1.kind != btrfs::KIND) {
         let empty = |m: &&String| *m != "/" && refuse::files_at(facts, m) == 0;
         if let Some(m) = c.mount.as_ref().filter(empty) {
             mounts.push((name.clone(), m.clone(), c.kind.clone()));

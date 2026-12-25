@@ -951,6 +951,7 @@ fn the_calibration_sees_every_change() {
         "fedora44",
         "fedora44-raid",
         "elementary8-luks",
+        "anduinos2",
     ];
     python.args(guests.map(|g| here("../holt/tests/corpus").join(g).join("src.json")));
     let out = python.output().expect("this test needs python3");
@@ -1010,7 +1011,6 @@ fn the_real_records_are_as_the_model_writes_them() {
 /// A dump has the size of the small grub.cfg on the ESP, but not its text.  What
 /// make.py writes there has that size on every machine that is taken: so it is
 /// known where GRUB's own directory is without a real backup of each.
-/// Red Hat's is written by its installer, and make.py has no words for it.
 #[test]
 fn the_small_grub_cfg_on_the_esp_has_the_size_that_the_dump_says() {
     let (mut wrong, mut right) = (Vec::new(), BTreeSet::new());
@@ -1020,7 +1020,7 @@ fn the_small_grub_cfg_on_the_esp_has_the_size_that_the_dump_says() {
             for f in esp.arr_at(&["contents", "files"]) {
                 let path = f.get_str("path").unwrap();
                 let small = path.ends_with("/grub.cfg") && path.split('/').count() == 3;
-                if !small || path.contains("/fedora/") {
+                if !small {
                     continue;
                 }
                 let name = format!("{}/{path}", at.trim_start_matches('/'));
@@ -1037,8 +1037,13 @@ fn the_small_grub_cfg_on_the_esp_has_the_size_that_the_dump_says() {
         }
     }
     assert_eq!(wrong, [""; 0]);
-    let both = ["elementary8", "ubuntu24-uefi", "debian13-4kn"];
-    assert!(both.iter().all(|g| right.contains(g)), "{right:?}");
+    let all = [
+        "elementary8",
+        "ubuntu24-uefi",
+        "debian13-4kn",
+        "fedora44-uefi",
+    ];
+    assert!(all.iter().all(|g| right.contains(g)), "{right:?}");
 }
 
 /// `autotests = false`, for this file's sake, would leave out a new test program
@@ -1093,7 +1098,6 @@ fn true_of(d: &Value) -> BTreeSet<&'static str> {
     }
     add("md", !storage("md_arrays").is_empty());
     for m in storage("mounts") {
-        add("btrfs", m.get_str("fstype") == Some("btrfs"));
         add("zfs", m.get_str("fstype") == Some("zfs"));
     }
     all
@@ -1122,4 +1126,36 @@ fn no_dump_is_taken_for_what_it_is_not() {
     }
     assert_eq!(wrong, [""; 0]);
     assert!(plain >= 30 && others >= 30, "{plain} {others}");
+}
+
+/// Systems that aren't taken have a btrfs with more in it: snapper's snapshots, a
+/// default subvolume that is one, GRUB's own block.  As one that is taken, nothing of
+/// that goes in silence.
+#[test]
+fn the_btrfs_of_other_systems_has_no_silent_difference() {
+    let models = models();
+    for (guest, id, version, count, block) in [
+        ("anduinos2", "ubuntu", "26.04", 6, true),
+        ("leap16", "fedora", "44", 10, true),
+        ("tumbleweed", "fedora", "44", 8, false),
+    ] {
+        let m = &models.iter().find(|(g, _)| *g == guest).unwrap().1;
+        let mut f = facts::read(&m.backup);
+        f.os_release = super::testing::shell(&[("ID", id), ("VERSION_ID", version)]);
+        let v = make::make(&f, &Answers::default());
+        let v = v.unwrap_or_else(|s| panic!("{guest}: {s:?}"));
+        let of = |s: &String| {
+            ["btrfs", "/content/", "/mounts/"]
+                .iter()
+                .any(|k| s.contains(k))
+        };
+        let silent = judge(&v, &m.dump, &[]).silent();
+        let silent: Vec<String> = silent.into_iter().filter(of).collect();
+        assert_eq!(silent, [""; 0], "{guest}");
+        let trees = v.arr_at(&["storage", "btrfs"]);
+        assert_eq!(trees[0].arr_at(&["subvolumes"]).len(), count, "{guest}");
+        let open = v.arr_at(&["mondo", "open"]).iter();
+        let mut open = open.filter_map(|o| o.get_str("code"));
+        assert_eq!(open.any(|c| c == "grub_env"), block, "{guest}");
+    }
 }

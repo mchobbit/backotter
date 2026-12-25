@@ -171,11 +171,13 @@ fn mounted(work: &Work<'_>, mounts: &[Value], out: &mut Unknown) {
         }
     }
     let mut all = Vec::new();
-    for (name, c) in &work.contents {
-        let Some(mount) = &c.mount else { continue };
+    let each = work.contents.iter();
+    for (name, c, mount) in each.flat_map(|(n, c)| c.mounts().map(move |m| (n, c, m))) {
         let on = on.get(name.as_str()).map_or(&[][..], |o| o);
         let mut lines = facts.fstab.here().into_iter().flatten();
-        let away = on.is_empty() && lines.any(|l| l.file == *mount && by_hand(l));
+        // Each subvolume of a btrfs is mounted for itself.
+        let none = on.is_empty() || c.kind == super::btrfs::KIND;
+        let away = none && lines.any(|l| l.file == *mount && by_hand(l));
         if away || on.contains(&mount.as_str()) {
             continue;
         }

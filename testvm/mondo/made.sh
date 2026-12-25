@@ -4,10 +4,19 @@
 # file systems made on purpose.  Runs in the rescue system, as root, from cell.sh; the
 # guest's disk is only read, and what comes out is never published.
 #
+# debian13-sv is btrfs.  By subvolume, from the top of the file system:
+#   @rootfs   /, and the default one (the top is, where nobody chose another)
+#   @home     /home, in fstab
+#   @byhand   what guest.sh by-hand mounts at /srv/byhand; fstab hasn't got it
+#   @old      nothing mounts it, and no directory leads to it
+#   @rootfs/srv/nested             nothing mounts it: it is seen as a directory of /
+#   @rootfs/.snapshots             the same, as snapper has it
+#   @rootfs/.snapshots/1/snapshot  a snapshot of /, read-only: every file once more
+#
 #   made.sh NAME GUEST-DISK BLANK-DISK
 #
 # The file systems are made by the guest's own mkfs, as its installer would make
-# them.  All four guests have /boot, swap and / on an MBR disk and start by BIOS.
+# them.  All the guests have /boot, swap and / on an MBR disk and start by BIOS.
 set -eu -o pipefail
 NAME=$1 FROM=$2 TO=$3 HERE=$(cd "$(dirname "$0")" && pwd) A=/mnt/tree B=/mnt/made
 
@@ -15,6 +24,7 @@ NAME=$1 FROM=$2 TO=$3 HERE=$(cd "$(dirname "$0")" && pwd) A=/mnt/tree B=/mnt/mad
 # (Slaves, or taking them away would take the rescue system's own.)
 for d in dev proc sys; do mount --rbind --make-rslave /$d $A/$d; done
 own() { chroot $A "$@"; }
+opts=defaults
 
 case $NAME in
 debian13-old)
@@ -37,6 +47,18 @@ mint22-ext4 | zorin18-ext4)
     sfdisk -d "$FROM" | sed '/^label-id/d' | sfdisk -q "$TO"
     boot=1 swap=2 root=3 home=""
     make() { for p in $boot $root; do own mkfs.ext4 -q -F "$TO$p"; done; } ;;
+debian13-sv)
+    sfdisk -d "$FROM" | sed '/^label-id/d' | sfdisk -q "$TO"
+    boot=1 swap=2 root=3 home=3 opts=defaults,compress=zstd:1
+    make() {
+        own mkfs.ext4 -q -F "$TO$boot"
+        own mkfs.btrfs -q -f "$TO$root"
+        mkdir -p $B; mount "$TO$root" $B
+        for v in @rootfs @home @byhand @old; do btrfs -q subvolume create $B/$v; done
+        for v in @byhand @old; do echo "in $v" > $B/$v/file; ln $B/$v/file $B/$v/link; done
+        btrfs subvolume set-default $B/@rootfs
+        umount $B
+    } ;;
 *) echo "made.sh doesn't know $NAME" >&2; exit 2 ;;
 esac
 udevadm settle
@@ -44,8 +66,10 @@ make
 own mkswap -q "$TO$swap"
 
 # The files: all that cp keeps is owners, modes, times, links, holes and attributes.
-mkdir -p $B; mount "$TO$root" $B
-[ -z "$home" ] || { mkdir $B/home; mount "$TO$home" $B/home; }
+# (sv PATH: the options that choose a subvolume, for debian13-sv.)
+sv() { [ "$NAME" != debian13-sv ] || echo ",subvol=$1"; }
+mkdir -p $B; mount -o "$opts$(sv @rootfs)" "$TO$root" $B
+[ -z "$home" ] || { mkdir $B/home; mount -o "$opts$(sv @home)" "$TO$home" $B/home; }
 cp -a -x --sparse=always $A/. $B/
 mount "$TO$boot" $B/boot; cp -a -x --sparse=always $A/boot/. $B/boot/
 
@@ -56,9 +80,9 @@ for p in "1 $boot" "2 $swap" "3 $root"; do
     read -r was is <<< "$p"
     sed -i "s/$(id "$FROM$was")/$(id "$TO$is")/g" "${texts[@]}"
 done
-case $NAME in *-old) type=$(blkid -p -s TYPE -o value "$TO$root") ;; *) type=ext4 ;; esac
-sed -i -E "s,^(\S+\s+/\s+)\S+(\s+)\S+,\1$type\2defaults," $B/etc/fstab
-[ -z "$home" ] || echo "UUID=$(id "$TO$home") /home ext4 defaults 0 2" >> $B/etc/fstab
+type=$(blkid -p -s TYPE -o value "$TO$root")
+sed -i -E "s|^([^# ]\S*\s+/\s+)\S+(\s+)\S+|\1$type\2$opts$(sv @rootfs)|" $B/etc/fstab
+[ -z "$home" ] || echo "UUID=$(id "$TO$home") /home $type $opts$(sv @home) 0 $([ "$type" = btrfs ] && echo 0 || echo 2)" >> $B/etc/fstab
 
 # Started by the system's own GRUB, with an initramfs of its own.
 for d in dev proc sys; do mount --rbind --make-rslave /$d $B/$d; done
@@ -75,6 +99,20 @@ else
     chroot $B grub-install --target=i386-pc "$TO"; chroot $B update-grub
 fi
 [ ! -e $hidden ] || umount $hidden
+if [ "$NAME" = debian13-sv ]; then
+    # What only btrfs has.
+    mkdir $B/srv/byhand $B/srv/nocow $B/srv/packed
+    chattr +C $B/srv/nocow; head -c 3M /dev/urandom > $B/srv/nocow/image
+    btrfs property set $B/srv/packed compression zstd; seq 200000 > $B/srv/packed/numbers
+    echo "in @home" > $B/home/file
+    btrfs -q subvolume create $B/srv/nested; mkdir -m 2750 $B/srv/nested/dir
+    echo "in nested" > $B/srv/nested/file; ln $B/srv/nested/file $B/srv/nested/dir/link; chown -R daemon:adm $B/srv/nested/dir
+    btrfs -q subvolume create $B/.snapshots; chmod 750 $B/.snapshots; mkdir $B/.snapshots/1
+    btrfs -q subvolume snapshot -r $B $B/.snapshots/1/snapshot
+    # Only the snapshot has this one still, and only / has the other.
+    rm $B/srv/packed/numbers; seq 100000 > $B/srv/packed/fewer
+    btrfs subvolume list -pqu $B; btrfs subvolume get-default $B
+fi
 for d in dev proc sys; do umount -R -l $A/$d $B/$d; done
 umount -R $B; umount -R $A
 sfdisk -d "$TO"; blkid "$TO"*

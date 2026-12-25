@@ -265,8 +265,93 @@ fn full(f: Facts, dirs: &[&str], n: u64) -> Facts {
     })
 }
 
+/// Those with a btrfs, an F2FS or a NILFS2.
+fn other_systems() -> Vec<Machine> {
+    const ROOTFS: (&str, &str, &str) = ("/", "subvol=@rootfs", "subvolid=256,subvol=/@rootfs");
+    const TIMESHIFT: (&str, &str) = (
+        "noauto,subvol=/timeshift-btrfs/snapshots/1/@",
+        "subvolid=261,subvol=/timeshift-btrfs/snapshots/1/@",
+    );
+    let home = |listed, shown| on_btrfs(&[ROOTFS, ("/home", listed, shown)]);
+    let named = || {
+        case(on_btrfs(&[ROOTFS]), |f| {
+            let line = cmdline(&format!("root=UUID={ROOT} rootflags=subvol=@rootfs ro"));
+            f.cmdline = Found::Here(line.clone());
+            f.grub_cfg
+                .values_mut()
+                .for_each(|g| here(g).cmdline = line.clone());
+        })
+    };
+    // With `/boot`, and a block of GRUB's own.
+    let whole = |block: &str| {
+        case(on_btrfs(&[ROOTFS]), |f| {
+            here(&mut f.fstab).retain(|l| l.file != "/boot");
+            here(&mut f.mounts).retain(|m| m.target != "/boot");
+            here(&mut f.mountlist).retain(|m| m.mount != "/boot");
+            f.env_block = Found::Here(block.into());
+        })
+    };
+    let is = |kind| case(deb(), |f| root_is(f, kind, "rw"));
+    let all = vec![
+        // Only fstab names the subvolume of `/`, and then the kernel's line too.
+        home("subvol=@home", "subvolid=257,subvol=/@home"),
+        named(),
+        // Where fstab has another one than was there, and where nothing was there.
+        home("subvol=@new", "subvolid=257,subvol=/@home"),
+        home("subvol=@home", ""),
+        // The boot menu has an old one, and fstab one by its number.
+        case(named(), |f| {
+            let mut old = f.grub_cfg.values().next().unwrap().clone();
+            here(&mut old).cmdline = cmdline(&format!("root=UUID={ROOT} rootflags=subvol=@old"));
+            f.loader_entries.insert("old.conf".into(), old);
+        }),
+        home("subvolid=300", ""),
+        // Mounted by hand, and its own place is excluded.
+        case(home("", "subvolid=259,subvol=/@rootfs/srv/nested"), |f| {
+            f.exclude = Some("|/srv/nested".into());
+        }),
+        // One of Snapper's snapshots, and both of these elsewhere too.
+        home("", "subvolid=259,subvol=/@rootfs/.snapshots/1/snapshot"),
+        on_btrfs(&[
+            ROOTFS,
+            ("/home", "subvol=@new", "subvolid=257,subvol=/@home"),
+            ("/mnt/a", "", "subvolid=258,subvol=/@new"),
+            ("/mnt/b", "", "subvolid=257,subvol=/@home"),
+        ]),
+        // Files of two subvolumes go into one, and one's own place was hidden.
+        on_btrfs(&[
+            ROOTFS,
+            ("/home", "subvol=@new", "subvolid=257,subvol=/@home"),
+            ("/mnt/top", "", "subvolid=5,subvol=/"),
+        ]),
+        on_btrfs(&[
+            ROOTFS,
+            ("/srv/n", "subvol=@n", "subvolid=258,subvol=/@n"),
+            ("/srv", "", "subvolid=259,subvol=/@srv"),
+        ]),
+        // A snapshot of Timeshift's that was somewhere else than its line says.
+        on_btrfs(&[
+            ROOTFS,
+            ("/snap", TIMESHIFT.0, ""),
+            ("/mnt/x", "", "subvolid=260,subvol=/@x"),
+            ("/srv", "subvol=@srv", TIMESHIFT.1),
+        ]),
+        no_log(on_btrfs(&[ROOTFS])),
+        whole("9+1"),
+        case(whole("512+1"), |f| {
+            line(f, "/swap/file none swap sw");
+        }),
+        is("f2fs"),
+        is("nilfs2"),
+        full(on_btrfs(&[ROOTFS]), &[""], 2000),
+        full(is("nilfs2"), &[""], 2000),
+    ];
+    all.into_iter().map(|f| (f, &[][..])).collect()
+}
+
 fn machines() -> Vec<Machine> {
     let mut all = overruled();
+    all.append(&mut other_systems());
     all.append(&mut guessed());
     all.append(&mut mounted());
     all.append(&mut partial());
@@ -336,7 +421,7 @@ fn machines() -> Vec<Machine> {
 /// Code, level and what a wrong guess leads to.  Who changes a text reads
 /// here whether its level is still right; more than one line of a code is more
 /// than one text.
-const TABLE: [(&str, Level, &str); 68] = [
+const TABLE: [(&str, Level, &str); 92] = [
     (
         "may_not_fit",
         Level::Stop,
@@ -401,6 +486,11 @@ const TABLE: [(&str, Level, &str); 68] = [
         "not_mounted",
         Level::Stop,
         "its files go into the file system above it, and are hidden there when it is mounted again; if they don't fit there, the restore stops halfway",
+    ),
+    (
+        "may_not_fit",
+        Level::Stop,
+        "`unpack` stops for want of room, with the disks already erased.  Before that, `bko-mondo check --layout FILE` counts how much room the files need: it reads the whole backup, about as long as `unpack`, and writes nothing.  If they don't fit, restore onto a larger disk, with `--fit vda=fill` in each `bko-holt load` command: / gets the new room",
     ),
     (
         "system_unproven",
@@ -603,6 +693,16 @@ const TABLE: [(&str, Level, &str); 68] = [
         "if something was there, it is lost: it must come from another backup",
     ),
     (
+        "mount_empty",
+        Level::Loss,
+        "nothing is gone, but the restored system looks for these files elsewhere: then move them",
+    ),
+    (
+        "mount_empty",
+        Level::Loss,
+        "timeshift-btrfs/snapshots/1/@ has its files in the backup from /srv, and they go into @srv",
+    ),
+    (
         "empty_partition",
         Level::Loss,
         "what was there is lost: it must come from another backup",
@@ -633,6 +733,51 @@ const TABLE: [(&str, Level, &str); 68] = [
         "anyone who has the disk can read them; encrypt them again after the restore",
     ),
     (
+        "btrfs_lost",
+        Level::Loss,
+        "gone are snapshots as such, and which subvolumes were read-only, quotas, settings such as `chattr +C`, and what files shared.  Snapper, Docker or `btrfs send` don't find what they made",
+    ),
+    (
+        "subvolume_differs",
+        Level::Loss,
+        "what was in @new isn't in the backup, and @home doesn't get its files back",
+    ),
+    (
+        "subvolume_differs",
+        Level::Loss,
+        "they were in the file system above, and what was in @home isn't in the backup",
+    ),
+    (
+        "subvolume_differs",
+        Level::Loss,
+        "they were in the file system above, and what was in subvolid-300 isn't in the backup",
+    ),
+    (
+        "subvolume_differs",
+        Level::Loss,
+        "@new has its files in the backup from /mnt/a, where they become plain files, and @home gets its files from /mnt/b",
+    ),
+    (
+        "subvolume_differs",
+        Level::Loss,
+        "Snapper doesn't find them, and their files take their room once more",
+    ),
+    (
+        "btrfs_devices",
+        Level::Loss,
+        "if there was another device, the files may not fit on this one, and nothing is on two disks any more",
+    ),
+    (
+        "swap_file",
+        Level::Loss,
+        "the restored system has no swap there, and says so when it starts.  Then delete the file and make it anew: `btrfs filesystem mkswapfile --size SIZE FILE`",
+    ),
+    (
+        "nilfs2_checkpoints",
+        Level::Loss,
+        "what was only in a checkpoint or a snapshot is gone",
+    ),
+    (
         "lvm_uuids",
         Level::Differs,
         "what names one of the old ids doesn't find it",
@@ -651,6 +796,46 @@ const TABLE: [(&str, Level, &str); 68] = [
         "disk_id",
         Level::Start,
         "PARTUUID=, as fstab or the kernel command line has it, is made of the old one, and doesn't find its partition",
+    ),
+    (
+        "btrfs_default",
+        Level::Start,
+        "if it was another one, the kernel or its initramfs looks for / in the wrong subvolume",
+    ),
+    (
+        "btrfs_features",
+        Level::Start,
+        "the system doesn't start if its GRUB or its kernel can't read one of them",
+    ),
+    (
+        "subvolume_differs",
+        Level::Start,
+        "an entry with another one finds no system there: choose one that has this one",
+    ),
+    (
+        "subvolume_differs",
+        Level::Loss,
+        "@new gets its files from /mnt/top/@new, and @home gets its files from /mnt/top/@home.  What the backup has from /mnt/top/@new goes into @new too, so that the files are mixed there: of two with one name the one that comes later in the backup stays",
+    ),
+    (
+        "subvolume_differs",
+        Level::Loss,
+        "they were in that, and what was in @n isn't in the backup",
+    ),
+    (
+        "subvolume_differs",
+        Level::Loss,
+        "what was in @srv isn't in the backup, and timeshift-btrfs/snapshots/1/@ doesn't get its files back",
+    ),
+    (
+        "f2fs_features",
+        Level::Start,
+        "with others, such as `encrypt` or `casefold`, what used them is gone.  If / mounts it with an option for one, it isn't mounted, and the system doesn't start",
+    ),
+    (
+        "nilfs2_features",
+        Level::Start,
+        "the system doesn't start if its GRUB or its kernel can't read it so",
     ),
     (
         "much_kept",
@@ -676,6 +861,26 @@ const TABLE: [(&str, Level, &str); 68] = [
         "not_understood",
         Level::Differs,
         "what only this file says is not in the layout; a file of the system's own comes back as it was",
+    ),
+    (
+        "btrfs_default",
+        Level::Differs,
+        "a mount that names no subvolume shows other files than on the old machine.  `btrfs subvolume set-default` changes it, also later",
+    ),
+    (
+        "btrfs_names",
+        Level::Differs,
+        "what names one by its old name doesn't find it.  `mv` renames it, also later",
+    ),
+    (
+        "grub_env",
+        Level::Differs,
+        "gone is what GRUB noted there at a start, such as the entry for the next one",
+    ),
+    (
+        "grub_env",
+        Level::Differs,
+        "GRUB can complain at each start that its environment block is invalid",
     ),
 ];
 
@@ -703,7 +908,7 @@ fn a_code_has_one_level_and_its_text_says_why() {
         let line = TABLE.iter().any(|t| (t.0, t.1) == (code, level));
         assert!(line, "{code}");
     }
-    assert_eq!(LEVELS.len(), 47);
+    assert_eq!(LEVELS.len(), 58);
 }
 
 /// A console has 80 columns, and breaks a longer line in a word.

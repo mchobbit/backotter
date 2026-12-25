@@ -80,10 +80,12 @@ else
 fi
 
 # The records that the judge wants beside today's layout.
-for f in "$D"/{src,dst}-{dump.json,meta.json.gz,state.txt,changed,df} "$D"/{backup-start,media,medium,restore,fit,took.tsv,mib,ram-mib}; do
+for f in "$D"/{src,dst}-{dump.json,meta.json.gz,volumes.json.gz,state.txt,changed,df} "$D"/{by-hand,backup-start,media,medium,restore,fit,took.tsv,mib,ram-mib}; do
     [[ ! -e $f ]] || ln -s "../${f##*/}" "$O/"
 done
-rc=0; python3 -I -B "$HERE/judge.py" cell "$O" "$T" "$G" earlier > "$O/comparison.txt" || rc=$?
+# The cells of stage 2 are from before some of these.
+earlier=(); [[ -e $D/by-hand ]] || earlier=(earlier)
+rc=0; python3 -I -B "$HERE/judge.py" cell "$O" "$T" "$G" "${earlier[@]}" > "$O/comparison.txt" || rc=$?
 case $rc in 0) word=PASS ;; 3) word=SILENT ;; 4) word=COMPARE ;; *) word=HARNESS ;; esac
 [[ $word != PASS ]] || grep -q "^the same" "$O/layout-same" || word="PASS, but not of this layout"
 python3 -I - "$D/result.json" <<'P' > "$O/args"

@@ -28,6 +28,9 @@ pub struct GrubFacts {
     pub bls: bool,
     /// The versions of this system's own kernels, of all its entries.
     pub kernels: BTreeSet<String>,
+    /// The entries after the first, but those of `os-prober`: the name of each, and its
+    /// command line.  One can be another system's all the same.
+    pub entries: Vec<(String, Cmdline)>,
 }
 
 impl GrubFacts {
@@ -46,6 +49,7 @@ pub fn scan(what: &str, text: &[u8]) -> Result<GrubFacts, NotUnderstood> {
     let mut out = GrubFacts::default();
     // Until the first entry, in it, after it.
     let (mut before, mut inside) = (true, false);
+    let mut first_read = false;
     let others = section(text, "os-prober");
     for row in rows(what, text) {
         let (n, line) = row?;
@@ -61,7 +65,7 @@ pub fn scan(what: &str, text: &[u8]) -> Result<GrubFacts, NotUnderstood> {
         match first {
             // `submenu` holds entries: the first is still to come, unless
             // there was one.
-            "menuentry" if before => (before, inside) = (false, true),
+            "menuentry" if before => (before, inside, first_read) = (false, true, true),
             "blscfg" => before = false,
             "menuentry" | "submenu" | "}" if !before => inside = false,
             _ => {}
@@ -105,6 +109,11 @@ pub fn scan(what: &str, text: &[u8]) -> Result<GrubFacts, NotUnderstood> {
         }
     }
     out.kernels = kernels(text);
+    out.entries = entries(text, &others);
+    // What `cmdline` has.
+    if first_read {
+        out.entries.remove(0);
+    }
     Ok(out)
 }
 
@@ -158,6 +167,32 @@ fn kernels(text: &[u8]) -> BTreeSet<String> {
         let version = version.filter(|v| plain(v) && is_kernel(v));
         if all.len() < WORDS_MAX {
             all.extend(version.map(ToString::to_string));
+        }
+    }
+    all
+}
+
+/// The entries of TEXT that aren't on the lines OTHERS.
+fn entries(text: &[u8], others: &Range<u32>) -> Vec<(String, Cmdline)> {
+    let mut all: Vec<(String, Cmdline)> = Vec::new();
+    let lines = text.split(|&b| b == b'\n').map(String::from_utf8_lossy);
+    for (n, l) in (1..).zip(lines) {
+        let l = l.trim();
+        let (first, rest) = l.split_once([' ', '\t']).unwrap_or((l, ""));
+        if others.contains(&n) {
+            continue;
+        }
+        if first == "menuentry" && all.len() < WORDS_MAX {
+            let rest = rest.trim_start();
+            let name = match rest.chars().next() {
+                Some(q @ ('\'' | '"')) => rest[1..].split(q).next(),
+                _ => rest.split_ascii_whitespace().next(),
+            };
+            all.push((name.unwrap_or_default().into(), Cmdline::new()));
+        } else if matches!(first, "linux" | "linux16" | "linuxefi") {
+            if let Some((_, line)) = all.last_mut().filter(|(_, l)| l.is_empty()) {
+                line.extend(options(rest).into_iter().skip(1).take(WORDS_MAX));
+            }
         }
     }
     all
@@ -377,6 +412,21 @@ mod tests {
         let words: Vec<_> = g.cmdline.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(words, ["root", "x", "ro"]);
         assert_eq!(values(&g, "x"), ["a b"]);
+        // But each further entry's own words, by its name.
+        let own = |(name, line): &(String, Cmdline)| {
+            let root = line.iter().find(|(k, _)| k == "root");
+            (name.clone(), root.and_then(|(_, v)| v.clone()))
+        };
+        let all: Vec<_> = g.entries.iter().map(own).collect();
+        let is = |a: &str, b: &str| (a.to_string(), Some(b.to_string()));
+        assert_eq!(all, [is("B", "/dev/b")]);
+        let g = scan("x", b"blscfg\nmenuentry 'A' {\nlinux /a root=/dev/a\n}\n").unwrap();
+        assert_eq!(
+            g.entries.iter().map(own).collect::<Vec<_>>(),
+            [is("A", "/dev/a")]
+        );
+        let g = scan("x", probed(PROBED[0]).as_bytes()).unwrap();
+        assert_eq!(g.entries, []);
         // Without its `}` the next one ends it.
         let g = scan(
             "x",

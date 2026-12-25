@@ -10,10 +10,12 @@
 # down what the backup leaves out, mondoarchive runs.  The results go to
 # OUT/GUEST: `result` is MADE or BACKUP (Mondo made none) or HARNESS, and why.
 #
-# With -R among the options star is built, and -G -3 (gzip) isn't the default.
+# -G -3 (gzip) is added unless the options have -R, with which star is built, or another
+# compressor: -Y, -L or -0.
 # PREP, a shell command, runs in the guest first, for a change that Mondo or
 # Mindi itself asks its user for; WITHOUT names wrappers of recipe.sh to leave
-# out, for a control run; AS names the results then.
+# out, for a control run; AS names the results then.  IMAGE is the disk of a made source
+# of GUEST (cell.sh NAME made), and AS its name.
 set -u
 G=$1; shift
 W=$HOME/backotter-work HERE=$(cd "$(dirname "$0")" && pwd) T=$(cd "$(dirname "$0")/.." && pwd)
@@ -22,7 +24,7 @@ R=/mnt/bko-ram/mondo-s1-$G O=${OUT:-/bkoscratch/mondo-s1}/${AS:-$G}
 KEY=$W/vms/$G/id_ed25519 WORK=/mnt/work t0=$SECONDS
 export SSH_PORT=${SSH_PORT:-2790} TMPDIR=$R
 opts=("$@"); star=""
-if [[ " $* " == *" -R "* ]]; then star=star; else opts+=(-G -3); fi
+case " $* " in *" -R "*) star=star ;; *" -Y "* | *" -L "* | *" -0 "*) ;; *) opts+=(-G -3) ;; esac
 
 mkdir -p "$O" && mkdir "$R" || exit 1
 say() { echo "$((SECONDS - t0)) s: $*" | tee -a "$O/times.txt"; }
@@ -48,7 +50,7 @@ trap finish EXIT
 fail() { echo "$1: $2" | tee "$O/result"; exit 1; }
 
 # The guest's disks, each below an overlay, and its firmware options.
-imgs=("$W/vms/$G/$G.qcow2") fw=() o=()
+imgs=("${IMAGE:-$W/vms/$G/$G.qcow2}") fw=() o=()
 [[ ! -f $W/vms/$G/vm-run-options ]] || read -ra o < "$W/vms/$G/vm-run-options"
 for ((i = 0; i < ${#o[@]}; i++)); do
     case ${o[i]} in

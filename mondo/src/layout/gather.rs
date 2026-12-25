@@ -392,6 +392,8 @@ pub(crate) mod fixture {
             };
             if file == Small::Unreadable(IS_DIR.into()) {
                 b.dirs.insert(n.clone());
+            } else if file == Small::Absent && names::GRUBENV.contains(&&n[..]) {
+                // Those cut before 2026-12-24 lack it: none had `env_block`.
             } else if names::small(n).is_some() {
                 assert_ne!(file, Small::Absent, "{}: {n}", dir.display());
                 b.files.insert(n.clone(), file);

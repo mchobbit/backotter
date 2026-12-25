@@ -25,7 +25,7 @@ const NOTED: [(&str, &str); 1] = [
 
 /// An open point that has another path tells of the change: how the source was
 /// changed and which, the kind of value, and the codes, one of which must be there.
-const TOLD: [(&str, &str, &[&str]); 2] = [
+const TOLD: [(&str, &str, &[&str]); 14] = [
     (
         "missing file boot/efi/EFI/*/shimx64.efi",
         ESP_FILES,
@@ -37,7 +37,36 @@ const TOLD: [(&str, &str, &[&str]); 2] = [
         ESP_FILES,
         &["efi_fallback"],
     ),
+    ("missing files ", BY_HAND[0], NOT_THERE),
+    ("missing files ", BY_HAND[1], NOT_THERE),
+    ("missing log", BY_HAND[0], NOT_THERE),
+    ("unreadable log", BY_HAND[0], NOT_THERE),
+    ("damaged log", BY_HAND[0], NOT_THERE),
+    ("damaged log", BY_HAND[1], NOT_THERE),
+    // Under another name.
+    ("damaged log", "/storage/backup_sources/*/subvol", NOT_THERE),
+    (
+        "damaged file etc/fstab",
+        "/storage/backup_sources/*/subvol",
+        &["subvolume_differs"],
+    ),
+    // The mount of that one itself.
+    ("damaged log", MOUNTS, NOT_THERE),
+    // What fstab has is mounted there too, if the log doesn't show it.
+    (
+        "damaged file etc/fstab",
+        "/storage/backup_sources/*",
+        &["fstab_differs"],
+    ),
+    // A place that a damaged fstab doesn't have any more is one by hand.
+    ("damaged file etc/fstab", BY_HAND[0], &["fstab_differs"]),
+    ("damaged file etc/fstab", BY_HAND[1], &["fstab_differs"]),
 ];
+/// What a layout has only for a subvolume that was mounted by hand, so that `load`
+/// mounts it too: if that one isn't made, the list of those that are says it, and if
+/// it has no files, that it stays empty.
+const BY_HAND: [&str; 2] = ["/storage/backup_sources", "/storage/mounts/*/root"];
+const NOT_THERE: &[&str] = &["btrfs_lost", "mount_empty"];
 
 /// Where nobody could notice: how the source was changed, the source, the kind
 /// of value, and why.
@@ -47,7 +76,7 @@ const TOLD: [(&str, &str, &[&str]); 2] = [
 /// source is the only one that has the value, and what it says after the damage
 /// is as good as what it said before.  `unreadable`: that it can't be read is
 /// told in any case, only not what became of this value.
-const QUIET: [(&str, &str, &str); 37] = [
+const QUIET: [(&str, &str, &str); 42] = [
     (
         "missing file etc/initramfs-tools/conf.d/resume",
         "/boot/initramfs/resume",
@@ -62,6 +91,7 @@ const QUIET: [(&str, &str, &str); 37] = [
     (ESP_EXTRA[1], ESP_FILES, NOT_NEEDED),
     (ESP_EXTRA[2], ESP_FILES, NOT_NEEDED),
     (ESP_EXTRA[3], ESP_FILES, NOT_NEEDED),
+    (ESP_EXTRA[4], ESP_FILES, NOT_NEEDED),
     (
         "missing file boot/efi/EFI/ubuntu/grub/",
         ESP_FILES,
@@ -76,6 +106,22 @@ const QUIET: [(&str, &str, &str); 37] = [
         "missing file boot/efi/EFI/",
         "/boot/esps/*/contents/files/*/same_as",
         "the other file, that it was a copy of, is the missing one",
+    ),
+    (
+        "unreadable file boot/efi/EFI/",
+        "/boot/esps/*/contents/files/*/same_as",
+        "it is a copy of a third one too, and that is named now",
+    ),
+    (
+        "damaged file boot/grub/grubenv",
+        GRUB_ENV,
+        "the restored system has the file as it is, and by that GRUB looks for no such block",
+    ),
+    (
+        "missing file boot/grub/grubenv",
+        GRUB_ENV,
+        "GRUB looks for that block only where grubenv says so, and the restored system has \
+         none either",
     ),
     (
         "damaged file etc/hostname",
@@ -152,6 +198,12 @@ const QUIET: [(&str, &str, &str); 37] = [
         "/storage/disks/*/partition_table/disk_guid",
         "another GUID: the backup has it nowhere else",
     ),
+    // Only if that is so: `excused`.
+    (
+        "damaged log",
+        SWAPS,
+        "a swap in memory: the system makes it itself when it starts, and `load` makes none",
+    ),
     (LVM_FILE, "/storage/lvm/volume_groups/*/id", LVM_ID),
     (
         LVM_FILE,
@@ -211,12 +263,14 @@ const QUIET: [(&str, &str, &str); 37] = [
     ("missing file etc/lvm/backup/", LVM_HINT, LVM_OLD_NAME),
     ("unreadable file etc/lvm/backup/", LVM_HINT, LVM_OLD_NAME),
 ];
+const GRUB_ENV: &str = "/storage/disks/*/partitions/*/content/grub_env_block";
+const SWAPS: &str = "/storage/swaps/*";
 const VOLUME_UUID: &str = "/storage/dm_devices/*/content/uuid";
-/// The one value that is as good as before when it is lost from a damaged file.
+/// One that is as good as before when it is lost from a damaged file.
 const MAY_BE_LOST: &str = "/boot/grub/default_grub/GRUB_ENABLE_CRYPTODISK";
 const ESP_FILES: &str = "/boot/esps/*/contents/files/*";
 /// Neither the shim nor the GRUB of the system's own directory: those are told of.
-const ESP_EXTRA: [&str; 4] = [
+const ESP_EXTRA: [&str; 5] = [
     // For firmware without an entry: shim again, and what it starts.
     "missing file boot/efi/EFI/BOOT/",
     // Only for the keys of a machine's owner, and to make lost entries again.
@@ -224,6 +278,8 @@ const ESP_EXTRA: [&str; 4] = [
     "missing file boot/efi/EFI/*/fbx64.efi",
     // The entry's name.
     "missing file boot/efi/EFI/*/BOOTX64.CSV",
+    // Red Hat's second name for its shimx64.efi, which the entry has.
+    "missing file boot/efi/EFI/*/shim.efi",
 ];
 const NOT_NEEDED: &str = "it doesn't come back, and the entry that is made starts without it";
 const DF_FREE: &str = "`df`'s numbers still go together: no more than the device has, and the \
@@ -286,7 +342,13 @@ fn excused(
         // With files below it `not_mounted` is there: refs.rs has the tests.
         let fine = fine || *kind == MOUNTS && c.old.is_none();
         let used = || c.old.as_ref().is_some_and(|u| looked_up(b, u));
-        from && c.kind == *kind && fine && !(*kind == VOLUME_UUID && used())
+        // It can be gone, or another number.
+        let zram = |v: &Value| v.get_str("file").is_some_and(|f| f.contains("/zram"));
+        let zram = [&c.old, &c.new].into_iter().flatten().all(zram);
+        let fine = fine || *kind == SWAPS || *kind == GRUB_ENV;
+        let sure = *kind != VOLUME_UUID || !used();
+        let sure = sure && (*kind != SWAPS || zram);
+        from && c.kind == *kind && fine && sure
     });
     let quiet = quiet.map(|(source, kind, _)| (*source, *kind));
     let noted = noted.map(|(kind, code)| (*code, *kind));
@@ -369,6 +431,10 @@ fn wrong_reason(s: &Stop, sources: &[&str]) -> Option<String> {
     (!named).then(|| format!("the refusal doesn't name it: {}", why.text))
 }
 
+/// What is gone though no value of a layout shows it: where the undamaged run says so, each
+/// one must.  A code, and words of its text.
+const UNSEEN: [(&str, &str); 1] = [("btrfs_lost", "in the top level itself")];
+
 const NO_LOG_SAYS: &str = "more was left out when the backup was made isn't known without";
 
 /// How a run with SOURCES changed went against GOOD, the undamaged one: what
@@ -413,6 +479,16 @@ fn faults(
         let still = now.open.iter().any(|p| p.0 == *code);
         if !still && (paths.is_empty() || paths.iter().any(here)) {
             out.push(format!("the open point {code} is gone"));
+        }
+    }
+    for (code, words) in UNSEEN {
+        let says = |s: &Said| {
+            s.open
+                .iter()
+                .any(|(c, t, _)| c == code && t.contains(words))
+        };
+        if says(&before) && !says(&now) {
+            out.push(format!("{code} doesn't say any more: {words}"));
         }
     }
     let new = now.new_to(&before);
@@ -861,6 +937,80 @@ fn damaged(b: &Backup, set: Set, log: Option<Vec<u8>>, step: usize, only: &str) 
     t
 }
 
+/// Two guests whose log and fstab have much of a btrfs.
+const WITH_SUBVOLUMES: [&str; 2] = ["debian13-sv", "fedora44"];
+
+/// Every bit of what the log and fstab of the guest NAME say of subvolumes, or one of
+/// STEP: `damaged` hits few of them.
+fn subvolume_bits(name: &str, step: usize) -> Tally {
+    let (b, log) = (fixture::load(name), fixture::log(name));
+    let good = made_of(&b).unwrap();
+    let Small::Bytes(fstab) = b.files["etc/fstab"].clone() else {
+        panic!("{name}")
+    };
+    let (mut t, mut n) = (Tally::default(), 0);
+    for (source, text) in [("damaged log", log), ("damaged file etc/fstab", fstab)] {
+        let lines = String::from_utf8_lossy(&text).into_owned();
+        let mut bits = Vec::new();
+        for (i, _) in lines.match_indices("subvol") {
+            let line = lines[i..].split([')', ' ', '\n']).next().unwrap();
+            bits.extend(i * 8..(i + line.len()) * 8);
+        }
+        assert!(bits.len() > 200, "{name}: {source}");
+        for bit in bits {
+            n += 1;
+            if n % step != 0 {
+                continue;
+            }
+            let mut bad = text.clone();
+            bad[bit / 8] ^= 1 << (bit % 8);
+            let how = first_change(&text, &bad);
+            let mut c = b.clone();
+            if source == "damaged log" {
+                c.log = logfile::read(&mut bad.as_slice()).unwrap();
+            } else {
+                c.files.insert("etc/fstab".into(), Small::Bytes(bad));
+            }
+            t.run(&c, &good, &[source], || how.clone());
+        }
+    }
+    t
+}
+
+#[test]
+fn each_bit_of_a_subvolumes_name_and_id_counts() {
+    for name in WITH_SUBVOLUMES {
+        subvolume_bits(name, 5).end(name);
+    }
+}
+
+type Section = fn(&mut Log) -> &mut Found<Vec<u8>>;
+
+/// That there was another device only the log's list of disks shows.
+#[test]
+fn each_bit_of_another_devices_line_counts() {
+    let mut all = others().into_iter();
+    let (name, b, _) = all.find(|o| o.0 == TWO_DEVICES).unwrap();
+    let good = made_of(&b).unwrap();
+    let mut t = Tally::default();
+    let sections: [Section; 2] = [|l| &mut l.fdisk, |l| &mut l.partitions];
+    for of in sections {
+        let Found::Here(text) = of(&mut b.clone().log).clone() else {
+            panic!("{name}");
+        };
+        let start = text.windows(3).position(|w| w == b"vdc").unwrap();
+        for bit in start * 8..text.len() * 8 {
+            let mut bad = text.clone();
+            bad[bit / 8] ^= 1 << (bit % 8);
+            let how = first_change(&text, &bad);
+            let mut c = b.clone();
+            *of(&mut c.log) = Found::Here(bad);
+            t.run(&c, &good, &["damaged log"], || how.clone());
+        }
+    }
+    t.end(name);
+}
+
 /// Adds TEXT to the file or record NAME of each of ALL that has it.
 fn add_to(all: [&mut BTreeMap<String, Small>; 2], name: &str, text: &str) {
     for m in all {
@@ -883,6 +1033,49 @@ fn swap_text(m: &mut BTreeMap<String, Small>, name: &str, from: &str, to: &str) 
     let text = String::from_utf8(b.clone()).unwrap();
     assert!(text.contains(from), "{name}: {from}");
     *b = text.replace(from, to).into();
+}
+
+/// The UUID of deb's `/`.
+const ROOT: &str = "UUID=5dac49a0-9320-405a-8aea-f90d880a43b0";
+
+/// A deb whose `/` is on a btrfs: what fstab has as its options, what `mount` lists
+/// after the common ones, and what the kernel was told.
+fn on_btrfs(listed: &str, shown: &str, flags: &str) -> Backup {
+    let mut b = fixture::load("deb");
+    let line = format!("{ROOT} /               ext4    errors=remount-ro");
+    everywhere(&mut b, &line, &format!("{ROOT} / btrfs {listed}"));
+    everywhere(&mut b, "/dev/vda3 / ext4", "/dev/vda3 / btrfs");
+    let mount = format!("/dev/vda3 on / type btrfs (rw,relatime,space_cache=v2,{shown})");
+    let old = "/dev/vda3 on / type ext4 (rw,relatime,errors=remount-ro)";
+    everywhere(&mut b, old, &mount);
+    // df has the size of the device, and `df -i` nothing.
+    let df = "/dev/vda3      ext4         13453016 1932948  10814892  16% /";
+    let new = "/dev/vda3      btrfs        13775872 1932948  10814892  16% /";
+    everywhere(&mut b, df, new);
+    let inodes = "/dev/vda3      861568 42053 819515    5% /";
+    everywhere(&mut b, inodes, "/dev/vda3           0     0      0     - /");
+    if !flags.is_empty() {
+        let root = format!("root={ROOT} ro");
+        everywhere(&mut b, &root, &format!("{root} rootflags={flags}"));
+    }
+    b
+}
+
+/// B's btrfs at AT too, with FILES there, by fstab if LISTED isn't empty.
+fn also_at(b: &mut Backup, at: &str, listed: &str, shown: &str, files: u64) {
+    if !listed.is_empty() {
+        let line = format!("{ROOT} {at} btrfs {listed} 0 0\n");
+        add_to([&mut b.files, &mut b.records], "etc/fstab", &line);
+        // Mindi has a row for each line of fstab with the device, and all are doubled.
+        let row = format!("/dev/vda3 {at} btrfs 13775872 {}\n", &ROOT[5..]);
+        let own = [&mut b.records, &mut BTreeMap::new()];
+        add_to(own, "tmp/mountlist.txt", &row);
+    }
+    let mount = format!("/dev/vda3 on {at} type btrfs (rw,relatime,space_cache=v2,{shown})\n");
+    add_lines(&mut b.log.mounts, &mount);
+    let row = format!("/dev/vda3 btrfs 13775872 1932948 10814892 16% {at}\n");
+    add_lines(&mut b.log.df, &row);
+    b.names.below.insert(at[1..].into(), files);
 }
 
 /// Machines with what the three don't have, and their open points: those
@@ -1007,6 +1200,57 @@ fn others() -> Vec<(&'static str, Backup, &'static [&'static str])> {
     b.names.below.insert("mnt/usb".into(), 40);
     let open = &["ext_features", "mount_missing"];
     all.push(("files where a disk would be", b, open));
+
+    let shown = "subvolid=256,subvol=/@rootfs";
+    let mut b = on_btrfs("subvol=@rootfs", shown, "subvol=@rootfs");
+    also_at(
+        &mut b,
+        "/home",
+        "subvol=@home",
+        "subvolid=257,subvol=/@home",
+        40,
+    );
+    also_at(&mut b, "/srv/x", "", "subvolid=300,subvol=/@x", 12);
+    all.push(("a btrfs and more by hand", b, BTRFS));
+
+    // It had two devices of one size, or may have had, and the type of the other says nothing.
+    let mut b = on_btrfs("subvol=@rootfs", shown, "subvol=@rootfs");
+    let size = 13_775_872;
+    let row = format!(" 254       32   14680064 vdc\n 254       33   {size} vdc1\n");
+    add_lines(&mut b.log.partitions, &row);
+    let end = 2047 + size * 2;
+    let table = format!(
+        "Disk /dev/vdc: 14 GiB, 15032385536 bytes, 29360128 sectors\n\
+         Units: sectors of 1 * 512 = 512 bytes\n\
+         Sector size (logical/physical): 512 bytes / 512 bytes\n\
+         I/O size (minimum/optimal): 512 bytes / 512 bytes\n\
+         Disklabel type: dos\nDisk identifier: 0x6fbfc5dc\n\n\
+         Device     Boot Start      End  Sectors  Size Id Type\n\
+         /dev/vdc1        2048 {end} {} 13.1G  7 HPFS/NTFS/exFAT\n\n",
+        size * 2
+    );
+    add_lines(&mut b.log.fdisk, &table);
+    all.push((TWO_DEVICES, b, TWO_OPEN));
+
+    // No name in fstab, and `/boot` on it (deb's own is `/data` here), with a block of GRUB's own.
+    let mut b = on_btrfs("defaults", shown, "");
+    everywhere(&mut b, " /boot ", " /data ");
+    everywhere(&mut b, "% /boot\n", "% /data\n");
+    everywhere(&mut b, "vda1  *       2048", "vda1          2048");
+    everywhere(&mut b, "vda3       6000640", "vda3  *    6000640");
+    b.names.below.insert("data".into(), 0);
+    let env = "# GRUB Environment Block\nenv_block=512+1\n";
+    add_file(&mut b, "boot/grub/grubenv", env);
+    let open = &[
+        "ext_features",
+        "btrfs_default",
+        "btrfs_features",
+        "btrfs_lost",
+        "grub_env",
+        "mount_empty",
+        "system_unproven",
+    ];
+    all.push(("a btrfs by its default subvolume", b, open));
     all
 }
 
@@ -1289,16 +1533,12 @@ fn refused() -> Vec<(&'static str, Backup, &'static str)> {
     add_device(&mut b, "/dev/md0", "md0", 13_775_872);
     all.push(("/ on md0", b, "md"));
 
-    let mut b = fixture::load("deb");
-    everywhere(&mut b, "/dev/vda3 / ext4", "/dev/vda3 / btrfs");
-    everywhere(
-        &mut b,
-        "/dev/vda3 on / type ext4",
-        "/dev/vda3 on / type btrfs",
-    );
-    everywhere(&mut b, "/               ext4", "/               btrfs");
-    everywhere(&mut b, "/dev/vda3      ext4", "/dev/vda3      btrfs");
-    all.push(("/ on btrfs", b, "btrfs"));
+    // Each of three records shows the second device by itself.
+    let shown = "subvolid=256,subvol=/@rootfs";
+    let two = "device=/dev/vda3,device=/dev/vdc,subvol=@rootfs";
+    let mut b = on_btrfs(two, shown, "subvol=@rootfs");
+    everywhere(&mut b, "btrfs        13775872 ", "btrfs        22164480 ");
+    all.push(("a btrfs on two disks", b, "btrfs"));
 
     let mut b = fixture::load("ubuefi");
     let id = "/dev/disk/by-uuid/29c1c826-d4e3-460d-bc21-c0c1df419ae1 / ext4 defaults 0 1\n";
@@ -1324,28 +1564,78 @@ fn refused() -> Vec<(&'static str, Backup, &'static str)> {
     all
 }
 
+const TWO_DEVICES: &str = "a btrfs that may be on two";
+const TWO_OPEN: &[&str] = &[
+    "ext_features",
+    "btrfs_default",
+    "btrfs_features",
+    "btrfs_devices",
+    "btrfs_lost",
+    "system_unproven",
+];
+
+/// The open points of a system on btrfs, with `/boot` on ext4.
+const BTRFS: &[&str] = &[
+    "ext_features",
+    "btrfs_default",
+    "btrfs_features",
+    "btrfs_lost",
+    "system_unproven",
+];
+
 /// The real backups with a dump that a layout is made of, among the fixtures:
 /// the name, what the tests call it, as there are modelled guests too, and the
 /// open points it has.
-const MADE: [(&str, &str, &[&str]); 15] = [
+const MADE: [(&str, &str, &[&str]); 21] = [
     ("debian12", "the real debian12", &["ext_features"]),
     (
         "debian13-4kn",
         "the real debian13-4kn",
         &["ext_features", "fat_bits", "efi_entry", "not_known"],
     ),
+    ("debian13", "the real debian13", BTRFS),
     ("debian13-old", "the real debian13-old", &["ext_features"]),
+    ("debian13-sv", "the real debian13-sv", BTRFS),
     ("devuan6", "the real devuan6", &["ext_features"]),
     (
         "elementary8",
         "the real elementary8",
         &["ext_features", "efi_entry", "may_not_fit"],
     ),
+    (
+        "fedora44",
+        "the real fedora44",
+        &[
+            "ext_features",
+            "btrfs_default",
+            "mount_empty",
+            "btrfs_features",
+            "btrfs_lost",
+            "system_unproven",
+        ],
+    ),
+    (
+        "fedora44-uefi",
+        "the real fedora44-uefi",
+        &[
+            "xfs_features",
+            "btrfs_default",
+            "btrfs_features",
+            "btrfs_lost",
+            "efi_entry",
+            "system_unproven",
+        ],
+    ),
     ("kali", "the real kali", &["ext_features", "efi_entry"]),
     (
         "kali-old-kernel",
         "the real kali-old-kernel",
         &["ext_features", "efi_entry"],
+    ),
+    (
+        "mint22",
+        "the real mint22",
+        &["ext_features", "f2fs_features", "system_unproven"],
     ),
     ("mint22-ext4", "the real mint22-ext4", &["ext_features"]),
     ("mx25", "the real mx25", &["ext_features"]),
@@ -1362,16 +1652,23 @@ const MADE: [(&str, &str, &[&str]); 15] = [
         "the real ubuntu26-uefi",
         &["ext_features", "efi_entry"],
     ),
+    (
+        "zorin18",
+        "the real zorin18",
+        &[
+            "ext_features",
+            "nilfs2_features",
+            "nilfs2_checkpoints",
+            "system_unproven",
+        ],
+    ),
     ("zorin18-ext4", "the real zorin18-ext4", &["ext_features"]),
 ];
 
 /// Those that no layout can be made of.
-const REFUSED: [(&str, &str); 8] = [
-    ("debian13", "btrfs"),
+const REFUSED: [(&str, &str); 5] = [
     ("debian13-hostile", "luks"),
     ("endeavouros-grub", "os_unsupported"),
-    ("fedora44", "btrfs"),
-    ("mint22", "fs_unsupported"),
     ("rocky10-thinlvm", "lvm_segment"),
     ("ubuntu24-luks", "luks"),
     ("ubuntu26-raid", "md"),
@@ -1611,9 +1908,8 @@ fn still_refused(b: &Backup, code: &str, step: usize) -> Tally {
     let reason = match code {
         "luks" => "encrypted",
         "zfs" => "ZFS",
-        "btrfs" => "btrfs",
+        "btrfs" => "more than one device",
         "md" => "RAID",
-        "fs_unsupported" => "f2fs",
         "lvm_segment" => "thin",
         // Nothing else of such a machine is odd.
         "os_unsupported" => "which system",
@@ -1738,7 +2034,10 @@ fn nothing_at_all_goes_in_silence() {
             });
         }
     });
-    let t = whole.into_inner().unwrap();
+    let mut t = whole.into_inner().unwrap();
+    for name in WITH_SUBVOLUMES {
+        t.add(name, subvolume_bits(name, 1));
+    }
     eprintln!("{} runs in {} s", t.runs, started.elapsed().as_secs());
     t.end("");
     // What nobody needs only hides the next fault.

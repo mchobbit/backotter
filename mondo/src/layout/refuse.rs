@@ -164,29 +164,26 @@ pub fn type_agrees(fstab: &str, content: &str) -> bool {
 
 /// Whether FORMAT, as the mountlist has it, is one that can be made.
 pub(super) fn can_make(format: &str) -> bool {
-    matches!(format, "ext2" | "ext3" | "ext4" | "xfs" | "vfat" | "swap")
+    const ALL: [&str; 9] = [
+        "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "nilfs2", "vfat", "swap",
+    ];
+    ALL.contains(&format)
 }
 
 /// Why WHAT, with the file system FORMAT, can't come back.
 pub(super) fn bad_format(what: &str, format: &str) -> Refusal {
-    let later = |code, name: &str| {
-        Refusal::new(
-            code,
-            format!("{what} is on {name}, which `bko-mondo layout` can't make yet"),
-        )
-    };
-    match format {
-        "zfs" => later("zfs", "ZFS"),
-        "btrfs" => later("btrfs", "btrfs"),
-        _ => Refusal::new(
-            "fs_unsupported",
-            format!(
-                "{what} has the file system {}, which isn't one of ext2, ext3, ext4, xfs, vfat \
-                 and swap",
-                show(format.as_bytes())
-            ),
-        ),
+    if format == "zfs" {
+        let text = format!("{what} is on ZFS, which `bko-mondo layout` can't make yet");
+        return Refusal::new("zfs", text);
     }
+    Refusal::new(
+        "fs_unsupported",
+        format!(
+            "{what} has the file system {}, which isn't one of ext2, ext3, ext4, xfs, btrfs, \
+             f2fs, nilfs2, vfat and swap",
+            show(format.as_bytes())
+        ),
+    )
 }
 
 /// Everything that can be refused before a disk is looked at.
@@ -241,7 +238,7 @@ fn all_else(facts: &Facts) -> Result<(), Refusal> {
     // No other record says for certain that nothing was encrypted.
     facts.crypttab.needed()?;
     signs::check(facts)?;
-    // Only now: such a row mostly comes from RAID or btrfs, and that says more.
+    // Only now: such a row mostly comes from RAID, and that says more.
     if let Some(row) = super::mountlist::odd(rows) {
         return Err(no_size(facts, row).unwrap_or_else(|| row.not_understood().into()));
     }
@@ -627,8 +624,9 @@ mod tests {
         assert_eq!(code(&f), "partial_backup");
         on(&mut f, "zfs");
         assert_eq!(code(&f), "zfs");
+        // This one can be made, but nothing names it.
         on(&mut f, "btrfs");
-        assert_eq!(code(&f), "btrfs");
+        assert_eq!(code(&f), "partial_backup");
         let mut f = ubuefi();
         f.esps.clear();
         f.mdstat = Found::Here(vec!["md0".into()]);
@@ -941,12 +939,6 @@ mod tests {
                 "zpool.cache",
             ),
             (
-                "btrfs",
-                deb,
-                |f| line(f, "UUID=1 /var btrfs subvol=v"),
-                "/var",
-            ),
-            (
                 "md",
                 deb,
                 |f| f.mdstat = Found::Here(vec!["md0".into()]),
@@ -998,17 +990,6 @@ mod tests {
                 "mpath1p1",
             ),
             // The rows that can't be used, as Mindi writes them.
-            (
-                "btrfs",
-                deb,
-                |f| {
-                    rows(
-                        f,
-                        b"/dev/vda3 / btrfs btrfs 9\nx    \n/dev/vda3 / btrfs btrfs 9\nx    \n",
-                    );
-                },
-                "/ is on btrfs",
-            ),
             (
                 "md",
                 deb,

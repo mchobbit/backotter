@@ -10,7 +10,7 @@ tier	guest	expect	result	right	wrong	gaps	uncalibrated
 1	truenas25	os_unsupported	os_unsupported	-	-	-	zfs
 1	mx25	made	made	5 (21)	1 (1)	174 (166)	-
 1	debian13-4kn	made	made	3 (14)	1 (4)	203 (192)	-
-1	debian13	btrfs	btrfs	-	-	-	-
+1	debian13	made	made	9 (24)	1 (2)	169 (160)	-
 1	debian13-stack	luks	luks	-	-	-	-
 1	debian13-hostile	luks	luks	-	-	-	-
 1	debian13-zfs	zfs	zfs	-	-	-	zfs
@@ -25,9 +25,9 @@ tier	guest	expect	result	right	wrong	gaps	uncalibrated
 1	ubuntu26-zfs	zfs	zfs	-	-	-	zfs
 1	ubuntu26-zfsmirror	zfs	zfs	-	-	-	zfs
 1	mint22-ext4	made	made	4 (20)	2 (2)	176 (169)	-
-1	mint22	fs_unsupported	fs_unsupported	-	-	-	-
+1	mint22	made	made	4 (19)	1 (1)	162 (152)	-
 1	zorin18-ext4	made	made	4 (20)	2 (2)	176 (169)	-
-1	zorin18	fs_unsupported	fs_unsupported	-	-	-	nilfs2
+1	zorin18	made	made	6 (21)	1 (1)	158 (148)	-
 1	neon24	made	made	3 (14)	1 (3)	188 (179)	-
 1	elementary8	made	made	3 (14)	1 (3)	554 (544)	-
 1	elementary8-luks	luks	luks	-	-	-	-
@@ -36,9 +36,9 @@ tier	guest	expect	result	right	wrong	gaps	uncalibrated
 1	rocky10-lvm	made	made	4 (16)	0 (3)	233 (220)	-
 1	rocky10	made	made	4 (19)	0 (0)	180 (167)	-
 1	rocky10-raid5	md	md	-	-	-	-
-1	fedora44	btrfs	btrfs	-	-	-	-
-1	fedora44-uefi	btrfs	btrfs	-	-	-	-
-1	fedora44-raid	btrfs	btrfs	-	-	-	-
+1	fedora44	made	made	9 (26)	1 (1)	191 (175)	-
+1	fedora44-uefi	made	made	9 (23)	1 (3)	222 (206)	-
+1	fedora44-raid	md	md	-	-	-	-
 1	kinoite44	os_unsupported	os_unsupported	-	-	-	-
 1	arch	os_unsupported	os_unsupported	-	-	-	-
 1	pearos2611	os_unsupported	os_unsupported	-	-	-	-
@@ -91,17 +91,19 @@ tier	guest	expect	result	right	wrong	gaps	uncalibrated
 1	guix15-lvm	os_unsupported	os_unsupported	-	-	-	-
 1	guix15-zfs	os_unsupported	os_unsupported	-	-	-	-
 2	debian12	made	made	6 (21)	0 (1)	183 (175)	-
-2	debian13	btrfs	btrfs	-	-	-	-
+2	debian13	made	made	9 (24)	1 (2)	176 (167)	-
 2	debian13-4kn	made	made	3 (14)	1 (4)	209 (198)	-
 2	debian13-hostile	luks	luks	-	-	-	-
 2	debian13-old	made	made	5 (0)	3 (0)	234 (0)	-
+2	debian13-sv	-	made	8 (23)	2 (3)	204 (184)	-
 2	devuan6	made	made	5 (20)	1 (2)	177 (169)	-
 2	elementary8	made	made	3 (15)	1 (3)	576 (566)	-
 2	endeavouros-grub	os_unsupported	os_unsupported	-	-	-	-
-2	fedora44	btrfs	btrfs	-	-	-	-
+2	fedora44	made	made	10 (27)	0 (0)	198 (182)	-
+2	fedora44-uefi	made	made	9 (23)	1 (3)	234 (218)	-
 2	kali	made	made	2 (17)	1 (3)	202 (192)	-
 2	kali-old-kernel	-	made	2 (14)	1 (6)	202 (192)	-
-2	mint22	fs_unsupported	fs_unsupported	-	-	-	-
+2	mint22	made	made	4 (20)	1 (1)	173 (163)	-
 2	mint22-ext4	made	made	6 (23)	0 (0)	188 (180)	-
 2	mx25	made	made	5 (22)	1 (1)	185 (177)	-
 2	neon24	made	made	3 (14)	1 (3)	196 (187)	-
@@ -112,4 +114,5 @@ tier	guest	expect	result	right	wrong	gaps	uncalibrated
 2	ubuntu24-uefi	made	made	4 (15)	0 (2)	194 (185)	-
 2	ubuntu26-raid	md	md	-	-	-	-
 2	ubuntu26-uefi	made	made	3 (14)	1 (3)	194 (185)	-
+2	zorin18	made	made	6 (21)	1 (1)	165 (155)	-
 2	zorin18-ext4	made	made	6 (22)	0 (0)	184 (176)	-

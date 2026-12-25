@@ -59,7 +59,7 @@ SMALL = """etc/fstab etc/os-release usr/lib/os-release etc/hostname etc/crypttab
     etc/lvm/devices/system.devices etc/mke2fs.conf boot/grub/grub.cfg
     boot/grub2/grub.cfg etc/debian_version etc/lsb-release etc/redhat-release
     etc/rocky-release etc/almalinux-release etc/centos-release
-    usr/lib/fedora-release""".split()
+    usr/lib/fedora-release boot/grub/grubenv boot/grub2/grubenv""".split()
 THERE = """ostree etc/multipath.conf etc/zfs/zpool.cache usr/bin/dracut
     usr/lib/dracut/dracut-init.sh usr/sbin/mkinitramfs
     usr/share/initramfs-tools/hooks var/lib/dpkg/info/dracut.md5sums

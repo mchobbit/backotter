@@ -73,7 +73,7 @@ ALLOWED = [
     ("log df", r"\S+ \S+ \d+ (\d+ \d+ +\d+%) /.*", "files are written all the time"),
     ("log df_inodes", rf"(?:{'|'.join(map(re.escape, VIRTUAL))}) .*",
      "a dump leaves out what is on no disk"),
-    ("log df_inodes", r"f2fs .*", "a dump doesn't say how many inodes F2FS has"),
+    ("log df_inodes", r"(?:f2fs|nilfs2) .*", "a dump doesn't say how many inodes these have"),
     ("log df_inodes", r"\S+ /\S+ \d+ (\d+ \d+ +\d+%) /.*", "files are written all the time"),
     ("log fdisk", r"Disk model: .*", "the name of the drive, which no layout uses"),
     ("os-release", r"(?!(?:ID|VERSION_ID|VERSION_CODENAME|PRETTY_NAME)=).*",
@@ -110,6 +110,7 @@ PARTS = {
     "lvm backup": "only its values are compared: its frame and its times aren't in a dump",
     "BOOTLOADER.MBR": "only its first 16 bytes, where GRUB's core is, and the disk's signature are"
                       " compared: a dump has no more",
+    "grubenv": "only its env_block is compared: make.py leaves out one without it",
     "kernel/cmdline": "only its words are compared: a dump doesn't have the space at the end",
 }
 
@@ -225,6 +226,11 @@ def in_force(data):
         if eq and re.fullmatch(r"\w+", k):
             last[k] = v
     return [f"{k}={v}" for k, v in sorted(last.items())]
+
+
+def env_block(data):
+    """All that `layout` reads in grubenv."""
+    return [l for l in text(data).split("\n") if l.startswith("env_block=")]
 
 
 def in_any_order(data):
@@ -361,6 +367,8 @@ FORMS = [
     ("files/etc/lvm/devices/system.devices", "system.devices", plain),
     ("files/boot/grub/grub.cfg", "grub.cfg", grub),
     ("files/boot/grub2/grub.cfg", "grub.cfg", grub),
+    ("files/boot/grub/grubenv", "grubenv", env_block),
+    ("files/boot/grub2/grubenv", "grubenv", env_block),
     ("odd", "odd", plain),
 ]
 
@@ -514,6 +522,8 @@ def compare(real, model, dump):
             who = "model" if name in model else "real"
             # An empty file and none are the same to `layout`.
             has = (real.get(name) or model.get(name) or b"").strip()
+            if record == "grubenv":
+                has = env_block(has)
             out.append((name, [f"{who}:  only there"] if has else [], {}))
             continue
         one(name, record, form(real[name]), form(model[name]))
@@ -834,13 +844,14 @@ def tenth(data, dirs):
 # makes one.
 FAULTS = [
     ("BOOTX64.CSV", lambda d: d.replace("shimx64".encode("utf-16-le"), "shimx65".encode("utf-16-le"))),
-    ("ESP's grub.cfg", lambda d: d.replace(b"/grub'", b"/grub2'")),
+    ("ESP's grub.cfg", lambda d: d.replace(b"configfile $prefix", b"configfile $root")),
     ("kernel/cmdline", lambda d: d.replace(b"root=", b"boot=")),
     ("selinux/config", lambda d: d.replace(b"enforcing", b"disabled")),
     ("system.devices", lambda d: d.replace(b"IDTYPE=devname", b"IDTYPE=crypt_uuid")),
     ("default/grub", lambda d: d + b"\nGRUB_ENABLE_CRYPTODISK=maybe\n"),
     ("odd", lambda d: d + b"l boot/vmlinuz\n"),
     ("grub.cfg", lambda d: d + b"\ninsmod luks9\n"),
+    ("grubenv", lambda d: d.replace(b"env_block=512", b"env_block=640")),
     ("lvm backup", lambda d: d.replace(b"extent_count = ", b"extent_count = 1")),
     ("BOOTLOADER.MBR", lambda d: b"\0" + d[1:]),
 ]

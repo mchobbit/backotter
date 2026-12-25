@@ -1167,6 +1167,26 @@ pub(crate) mod tests {
         assert_eq!(got[5..], alone[4..]);
     }
 
+    /// A file in a snapshot of btrfs has the number of the file it is a snapshot of, its
+    /// owner, link count and times, and another device.
+    #[test]
+    fn a_snapshots_files_are_no_links_to_those_it_is_of() {
+        let h = |dev| [dev, 300, 0o100_644, 0, 0, 2, 1, 5];
+        let set = [
+            old(h(0x2d), b"usr/a", b"data"),
+            old(h(0x2d), b"usr/b", b""),
+            old(h(0x31), b"snap/usr/a", b"data"),
+            old(h(0x31), b"snap/usr/b", b""),
+            trailer(0),
+        ];
+        let (all, end) = sound(set.concat(), None);
+        let kinds: Vec<_> = all.iter().map(|m| m.0.kind.clone()).collect();
+        let to = |n: &[u8]| Kind::HardLink { to: rel(n) };
+        let want = [Kind::File, to(b"usr/a"), Kind::File, to(b"snap/usr/a")];
+        assert_eq!(kinds, want);
+        assert!(end.split_links.is_empty());
+    }
+
     #[test]
     fn a_link_count_of_65536_is_0_in_the_header() {
         let h = |nlink| [1, 7, 0o100_644, 0, 0, nlink, 1, 5];

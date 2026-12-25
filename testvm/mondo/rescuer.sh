@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # What cell.sh runs in the rescue system, as root (docs/design/mondo-testing.md,
-# "Tier 3: a real restore").  bko-mondo, bko-holt and fsmeta.py lie beside this
-# script.
+# "Tier 3: a real restore").  bko-mondo, bko-holt, fsmeta.py and volumes.py lie beside
+# this script.
 #
 #   rescuer.sh record OUT.json.gz DISK...   fsmeta's record of the system on DISKs,
-#                   mounted read-only as its own fstab says; with SINCE=SECONDS
-#                   also the paths changed since then, NUL after each, in `changed`
+#                   mounted read-only as its own fstab says, and that of volumes.py in
+#                   volumes.json.gz; with SINCE=SECONDS also the paths changed since
+#                   then, NUL after each, in `changed`
 #   rescuer.sh mount DISK...         only that, at /mnt/tree
 #   rescuer.sh media                 mount the disk with the backup, and its ISO files
 #   rescuer.sh keep                  the records of the media, as tar on stdout: all but
@@ -44,7 +45,7 @@ mount_tree() {
     done < <(lsblk -nrpo PATH,FSTYPE "$@" | awk '$2 ~ /^(ext[234]|xfs|btrfs|f2fs|nilfs2|jfs)$/ && !s[$1]++ {print $1}')
     mountpoint -q $T || { echo "no file system of $* has an fstab"; return 1; }
     # In the order of the directories, so that none is hidden by a later one.
-    while read -r spec at _ opts; do
+    while read -r spec at _ opts _; do
         spec=${spec//\"/}
         # On these disks alone: the rescue system can have the same file systems.
         case $spec in
@@ -52,7 +53,7 @@ mount_tree() {
         /dev/*) p=$spec ;;
         *) p=$(lsblk -nPpo PATH,UUID,LABEL,PARTUUID,PARTLABEL "$@" | grep -F " ${spec%%=*}=\"${spec#*=}\"" | head -n 1 | cut -d'"' -f2) ;;
         esac
-        mount -o "ro$(grep -o ',subvol=[^,]*' <<< ",$opts" | head -n 1)" "$p" "$T$at" || return 1
+        mount -o "ro$(grep -oE ',subvol(id)?=[^,]*' <<< ",$opts" | head -n 1)" "$p" "$T$at" || return 1
     done < <(awk '!/^[ \t]*#/ && $2 ~ /^\/./ && $3 != "swap" && $4 !~ /(^|,)(noauto|bind)(,|$)/ && $1 ~ /^(UUID=|LABEL=|PARTUUID=|PARTLABEL=|\/dev\/)/ {print $2, $0}' $T/etc/fstab |
         sort -k1,1 | cut -d' ' -f2-)
     findmnt -rn -o TARGET,SOURCE,FSTYPE | grep "^$T"
@@ -72,7 +73,7 @@ media() {
 medium_args() { printf '%s\n' "$M"/* | sort -V | sed 'i --media'; }
 
 # The names whose contents cut.py takes from a set.
-WANTED='^/?(etc/(fstab|os-release|(debian_|lsb-|redhat-|rocky-|almalinux-|centos-)(version|release)|hostname|crypttab|raidtab|mke2fs\.conf|default/grub|default/grub\.d/.*|mdadm\.conf|mdadm/mdadm\.conf|kernel/cmdline|selinux/config|initramfs-tools/conf\.d/resume|lvm/devices/system\.devices|lvm/backup/.*)|usr/lib/(os|fedora)-release|boot/grub2?/grub\.cfg|boot/loader/entries/.*|(boot/efi|efi|boot)/[Ee][Ff][Ii]/.*)$'
+WANTED='^/?(etc/(fstab|os-release|(debian_|lsb-|redhat-|rocky-|almalinux-|centos-)(version|release)|hostname|crypttab|raidtab|mke2fs\.conf|default/grub|default/grub\.d/.*|mdadm\.conf|mdadm/mdadm\.conf|kernel/cmdline|selinux/config|initramfs-tools/conf\.d/resume|lvm/devices/system\.devices|lvm/backup/.*)|usr/lib/(os|fedora)-release|boot/grub2?/(grub\.cfg|grubenv)|boot/loader/entries/.*|(boot/efi|efi|boot)/[Ee][Ff][Ii]/.*)$'
 # Of lines DIR NAME, one of each NAME, as tar.
 packed() { sort -u -k2 | awk '{print "-C" $1 "\n" $2}' | tar -cf - --mode=u+w -T -; }
 keep() {
@@ -153,6 +154,7 @@ record)
     o=$2; shift 2
     mount_tree "$@" > out/record-mounts 2>&1 || { cat out/record-mounts >&2; exit 1; }
     python3 -B fsmeta.py record $T "$o" > out/record.out 2>&1; rc=$?
+    python3 -B volumes.py $T volumes.json.gz || rc=1
     # Beside it, what was changed since then, times and modes too.
     [ -z "${SINCE:-}" ] || find $T -newerct "@$SINCE" -printf '%P\0' > changed || rc=1
     umount -R $T; vgchange -qan > /dev/null 2>&1; exit $rc ;;

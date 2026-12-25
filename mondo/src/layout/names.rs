@@ -103,7 +103,7 @@ pub(super) const MAIL_GATEWAY: &str = "Proxmox Mail Gateway";
 pub(super) const MX: &str = "etc/mx-version";
 
 /// And for what is in them.
-pub(super) const SMALL: [&str; 14] = [
+pub(super) const SMALL: [&str; 16] = [
     "etc/fstab",
     "etc/os-release",
     "usr/lib/os-release",
@@ -118,7 +118,11 @@ pub(super) const SMALL: [&str; 14] = [
     "etc/initramfs-tools/conf.d/resume",
     "etc/lvm/devices/system.devices",
     "etc/mke2fs.conf",
+    GRUBENV[0],
+    GRUBENV[1],
 ];
+/// Where GRUB keeps what it notes at a start.
+pub(super) const GRUBENV: [&str; 2] = ["boot/grub/grubenv", "boot/grub2/grubenv"];
 
 /// The files beside os-release that say what system it is.  One that is a link leads
 /// to another of them.

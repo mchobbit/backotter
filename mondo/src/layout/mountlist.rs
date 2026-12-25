@@ -17,7 +17,7 @@ pub struct MountRow {
     pub id: Option<String>,
     pub line: u32,
     /// The line, if nothing can be made from this row: it only tells what was
-    /// there, so that the refusal can name RAID or btrfs, and not the line.
+    /// there, so that the refusal can name RAID or ZFS, and not the line.
     pub odd: Option<String>,
 }
 
@@ -81,12 +81,15 @@ pub fn parse(text: &[u8]) -> Result<Vec<MountRow>, NotUnderstood> {
             read += 1;
         }
         let same = kinds(&words);
+        // Of a btrfs all is there, with the size and the id: one file system,
+        // however often fstab mounts it.
+        let whole = words.len() == 4 + same && words[2] == "btrfs";
         if same > 1 {
             words.drain(3..2 + same);
         }
         let row = row(&words, n).filter(|_| out.len() < ROWS_MAX);
         let mut row = row.ok_or_else(|| bad(WHAT, n, line))?;
-        if same > 1 || row.size == RowSize::Unknown {
+        if same > 1 && !whole || row.size == RowSize::Unknown {
             row.odd = Some(line.into());
         }
         out.push(row);
@@ -242,11 +245,13 @@ mod tests {
                 assert_eq!((&r.mount[..], &r.format[..]), ("/", "btrfs"));
                 assert_eq!(r.size, RowSize::Kib(13_630_464));
                 assert_eq!(r.id.as_deref(), Some("3e6b"));
-                assert!(r.odd.is_some());
+                assert_eq!(r.odd, None);
             }
             assert_eq!((&rows[n].mount[..], &rows[n].odd), ("/boot", &None));
-            assert_eq!(odd(&rows).unwrap().line, 1);
         }
+        // Of no other type: for them Mindi prints one.
+        let text = "/dev/vda3 / ext4 ext4 13630464\n3e6b    \n".repeat(2);
+        assert!(parse(text.as_bytes()).is_ok_and(|r| odd(&r).is_some()));
         // Cut off in the middle.
         for text in [
             "/dev/vda3 / btrfs btrfs 5",

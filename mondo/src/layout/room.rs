@@ -2,6 +2,7 @@
 //! records alone only that they may not.  docs/design/mondo-layout.md, "Room".
 
 use super::assemble;
+use super::btrfs;
 use super::facts::Facts;
 use super::left;
 use super::make::{Words, Work};
@@ -10,7 +11,7 @@ use super::tables::DfRow;
 use super::{Answers, OpenKind, Whence};
 use crate::json::{Obj, Value};
 use crate::render::plain;
-use crate::room::{Fits, Holds, Need, PER_SET, Volume, on, rough};
+use crate::room::{BTRFS, Fits, Holds, Need, PER_SET, Volume, on, rough};
 
 const GIB: u64 = 1 << 30;
 
@@ -57,6 +58,9 @@ impl Fill {
         let (need, holds) = (self.need, self.place.holds);
         let fits = match self.fits() {
             Fits::Yes => "they fit",
+            Fits::Unsure if self.place.volume.is_btrfs() => {
+                "whether they fit can't be told beforehand"
+            }
             Fits::Unsure => "that is too close to say whether they fit",
             Fits::No => "they don't fit",
         };
@@ -88,7 +92,7 @@ impl Fill {
         if self.need.fits_files(holds) != Fits::Yes {
             return Some(more_inodes(&self.place.mounted(), self.need.files));
         }
-        let gain = gain(self.need, holds.bytes);
+        let gain = gain(self.need, holds.bytes, &self.place.volume);
         (self.fits() != Fits::Yes).then(|| self.place.remedy(Some(gain)))
     }
 
@@ -173,22 +177,28 @@ pub fn more_inodes(at: &str, files: u64) -> String {
 }
 
 /// How much larger a disk has to be for NEED on a file system that holds HOLDS: with
-/// something to spare, in whole GiB.
-pub fn gain(need: Need, holds: u64) -> u64 {
+/// something to spare, in whole GiB.  V is that file system.
+pub fn gain(need: Need, holds: u64, v: &Volume) -> u64 {
     let need = need.most.max(need.likely);
     let lacks = need.saturating_sub(holds);
     // The new room is a file system's too, and it isn't to be full at once.
-    let more = lacks / 20 + need / 100 * 4;
+    let share = if v.is_btrfs() { 7 } else { 20 };
+    let more = lacks / share + need / 100 * 4;
     lacks.saturating_add(more).div_ceil(GIB).max(1) * GIB
 }
 
-/// The file systems of LAYOUT that fstab mounts, the root first.
+/// The file systems of LAYOUT that fstab mounts, or that were mounted by hand, the root
+/// first.
 pub fn places(facts: &Facts, layout: &Value) -> Vec<Place> {
-    let lines = layout.arr_at(&["storage", "fstab"]).iter();
-    let mut all: Vec<(&str, Place)> = lines
-        .filter_map(|l| {
-            let at = l.get_str("file").filter(|f| f.starts_with('/'))?;
-            let device = l.get_str("resolves_to")?;
+    let fstab = layout.arr_at(&["storage", "fstab"]).iter();
+    let fstab = fstab.filter(|l| !btrfs::passed_over(layout, l));
+    let fstab = fstab.map(|l| (l.get_str("file"), l.get_str("resolves_to")));
+    let by_hand = layout.arr_at(&["storage", "backup_sources"]).iter();
+    let by_hand = by_hand.map(|l| (l.get_str("path"), l.get_str("device")));
+    let mut all: Vec<(&str, Place)> = by_hand
+        .chain(fstab)
+        .filter_map(|(at, device)| {
+            let (at, device) = (at.filter(|f| f.starts_with('/'))?, device?);
             Some((device, place(facts, layout, device, at)?))
         })
         .collect();
@@ -306,6 +316,19 @@ fn new_holds(v: &Volume, content: &Value, bytes: u64, total: Option<u64>) -> u64
             let full = v.block.saturating_mul(8192).min(all / 20);
             all.saturating_sub(trees).saturating_sub(full + 5 * MIB)
         }
+        "btrfs" | "nilfs2" => {
+            let all = total.unwrap_or(bytes);
+            all.saturating_sub(v.kept(all))
+        }
+        // From knowledge of mkfs.f2fs: it looks for the smallest number of segments, of 2 MiB,
+        // that its cleaner can do with, and has tables besides.  `df` counts all of that as
+        // room, and as used.
+        "f2fs" => {
+            let segments = bytes / (2 * MIB);
+            let own = ((2 * segments).isqrt() + 16) * 2 * MIB;
+            let all = total.unwrap_or(bytes);
+            all.saturating_sub(own).saturating_sub(bytes / 100 * 3)
+        }
         // FAT has its root among the data.
         _ => {
             let all = total.unwrap_or(bytes / 100 * 98);
@@ -343,6 +366,9 @@ fn place(facts: &Facts, layout: &Value, name: &str, at: &str) -> Option<Place> {
         (Some(vg), Some(lv)) => format!("{vg}/{lv}"),
         _ => name.into(),
     };
+    // A btrfs that writes its data twice has half the room.
+    let copies = copies(layout, content);
+    let bytes = bytes / copies;
     // `df` can't be of a file system that the user gave another size.  What it leaves
     // out are the file system's own tables, at most a tenth or so.
     let row = facts.df.here().into_iter().flatten();
@@ -360,16 +386,30 @@ fn place(facts: &Facts, layout: &Value, name: &str, at: &str) -> Option<Place> {
         at: at.into(),
         also: Vec::new(),
         called: format!("{kind} on {called}"),
-        volume,
         holds: Holds {
             bytes: holds,
-            most: total.unwrap_or(bytes),
+            most: if volume.is_btrfs() {
+                u64::MAX
+            } else {
+                total.unwrap_or(bytes)
+            },
             files,
             most_files,
         },
+        volume,
         used: kib(|r| r.used),
         fit: fit(layout, name, at),
     })
+}
+
+/// How often the file system with CONTENT writes the data of a file.
+fn copies(layout: &Value, content: &Value) -> u64 {
+    let uuid = content.get_str("uuid");
+    let mut all = layout.arr_at(&["storage", "btrfs"]).iter();
+    let own = all.find(|b| uuid.is_some() && b.get_str("uuid") == uuid);
+    let data = own.map(|b| b.arr_at(&["allocation_profiles", "data"]));
+    let twice = data.is_some_and(|d| d.iter().any(|p| p.as_str() == Some("dup")));
+    1 + u64::from(twice)
 }
 
 /// The partition or the volume NAME, and its size.
@@ -392,13 +432,16 @@ fn device<'a>(layout: &'a Value, name: &str) -> Option<(&'a Value, u64)> {
 fn fit(layout: &Value, name: &str, at: &str) -> Option<String> {
     let (own, bytes) = device(layout, name)?;
     let content = own.get("content")?;
-    // It makes these larger, and only where they fill their device.
-    if !matches!(content.get_str("type")?, "ext2" | "ext3" | "ext4" | "xfs") {
-        return None;
-    }
-    let blocks = content.get_u64("blocks")?;
-    if blocks.checked_mul(content.get_u64("block_size")?)? != bytes {
-        return None;
+    // It makes these larger, and the first ones only where they fill their device.
+    match content.get_str("type")? {
+        "ext2" | "ext3" | "ext4" | "xfs" => {
+            let blocks = content.get_u64("blocks")?;
+            if blocks.checked_mul(content.get_u64("block_size")?)? != bytes {
+                return None;
+            }
+        }
+        "btrfs" | "f2fs" | "nilfs2" => {}
+        _ => return None,
     }
     let volume = own.get("dm").is_some();
     let part = if volume {
@@ -494,13 +537,18 @@ pub(super) fn plan(work: &mut Work<'_>, layout: &mut Value, answers: &Answers) {
     } else {
         ""
     };
+    let trees = if short.iter().any(|(p, _)| p.volume.is_btrfs()) {
+        format!(".  But {BTRFS}")
+    } else {
+        String::new()
+    };
     let words = Words {
         what: format!(
             "the files may not fit on {}",
             all.join(".  And they may not fit on ")
         ),
         why: format!(
-            "{WHY}{snaps}.  There are {sets} sets, and most hold about {} each",
+            "{WHY}{snaps}.  There are {sets} sets, and most hold about {} each{trees}",
             size(PER_SET)
         ),
         risk: format!(
@@ -935,12 +983,13 @@ pub(super) mod tests {
             most: likely + likely / 50,
             ..Need::default()
         };
+        let ext4 = Volume::new("ext4", 4096);
         // Of elementary8.
-        assert_eq!(gain(need(13_396_553_728), 12_263_636_992), 2 * GIB);
+        assert_eq!(gain(need(13_396_553_728), 12_263_636_992, &ext4), 2 * GIB);
         for likely in [1, GIB, 50 * GIB - 1, 50 * GIB, 7000 * GIB + 5] {
             for holds in [likely, likely - likely / 7, likely / 3] {
                 // Of new room the file system takes some for itself.
-                let new = holds + gain(need(likely), holds) / 1000 * 984;
+                let new = holds + gain(need(likely), holds, &ext4) / 1000 * 984;
                 let fits = need(likely).fits(Holds {
                     bytes: new,
                     most: new,
@@ -948,7 +997,108 @@ pub(super) mod tests {
                     most_files: 0,
                 });
                 assert_eq!(fits, Fits::Yes, "{likely} {holds}");
+                // A btrfs keeps an eighth of it.
+                let btrfs = Volume::new("btrfs", 4096);
+                let more = gain(need(likely), holds, &btrfs);
+                let holds = Holds {
+                    bytes: holds + more - btrfs.kept(more),
+                    most: u64::MAX,
+                    files: 0,
+                    most_files: 0,
+                };
+                assert_eq!(need(likely).fits(holds), Fits::Yes, "{likely} {holds:?}");
             }
+        }
+    }
+
+    /// `/` and `/home` are subvolumes of one btrfs, and have its room once; what was
+    /// mounted by hand too.
+    #[test]
+    fn a_btrfs_is_one_place_whatever_is_mounted_of_it() {
+        let mut f = on_btrfs(&[
+            ("/", "subvol=@", "subvolid=256,subvol=/@"),
+            ("/home", "subvol=@home", "subvolid=257,subvol=/@home"),
+            ("/srv/x", "", "subvolid=258,subvol=/@x"),
+        ]);
+        let v = made(&f, &[]);
+        let all = places(&f, &v);
+        let root = of(&all, "/").clone();
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert_eq!(root.also, ["/home", "/srv/x"]);
+        assert_eq!(root.called, "btrfs on vda3");
+        let total = 13_775_872 * 1024;
+        assert_eq!(root.holds.bytes, total - total / 8);
+        // It can hold more than it shows.
+        assert_eq!((root.holds.most, root.holds.files), (u64::MAX, u64::MAX));
+        assert_eq!(root.fit.as_deref(), Some("vda=fill"));
+        assert_eq!(root.used, Some(1_932_948 << 10));
+        // Twice as much for all data.
+        for d in here(&mut f.df)
+            .iter_mut()
+            .filter(|d| d.device == "/dev/vda3")
+        {
+            d.total /= 2;
+        }
+        let half = of(&places(&f, &made(&f, &[])), "/").holds.bytes;
+        assert_eq!(half, total / 2 - total / 16);
+        // Without `df` it goes by the layout.
+        here(&mut f.df).clear();
+        assert_eq!(of(&places(&f, &v), "/").holds.bytes, root.holds.bytes);
+
+        // Never a `No`, and never a `Yes` that isn't sure.
+        let fill = |likely, most| Fill {
+            place: root.clone(),
+            need: Need {
+                likely,
+                least: likely,
+                most,
+                ..Need::default()
+            },
+        };
+        assert_eq!(fill(5 * GIB, 6 * GIB).fits(), Fits::Yes);
+        let much = fill(50 * GIB, 60 * GIB);
+        assert_eq!(much.fits(), Fits::Unsure);
+        let end = "and it holds 11.5 GiB: whether they fit can't be told beforehand";
+        assert!(much.text().ends_with(end), "{}", much.text());
+        assert!(much.remedy().unwrap().contains("`--fit vda=fill`"));
+        assert_eq!(fill(10 * GIB, 12 * GIB).fits(), Fits::Unsure);
+    }
+
+    #[test]
+    fn a_btrfs_that_may_be_too_small_is_warned_of_with_what_is_unknown() {
+        let mut f = on_btrfs(&[("/", "subvol=@", "subvolid=256,subvol=/@")]);
+        assert_eq!(point(&f, &[]), None);
+        sets(&mut f, "usr", 900);
+        let (what, risk) = point(&f, &[]).unwrap();
+        assert!(
+            what.starts_with("the files may not fit on / (btrfs on vda3)"),
+            "{what}"
+        );
+        assert!(risk.contains("`--fit vda=fill`"), "{risk}");
+        let v = made(&f, &[]);
+        assert!(told(&v, CODE, "why").ends_with(BTRFS));
+    }
+
+    /// The real ones: what `df` had in all is more than there is for files.
+    #[test]
+    fn an_f2fs_and_a_nilfs2_keep_some_for_their_cleaners() {
+        for (kind, total, less) in [
+            // 6727 segments, of which mkfs.f2fs keeps some 130, and 3 % for its tables.
+            (
+                "f2fs",
+                13_773_824_u64,
+                131 * (2 << 20) + (27_551_744 * 512 / 100 * 3),
+            ),
+            ("nilfs2", 13_770_748, 13_770_748 * 1024 / 100 * 8),
+        ] {
+            let mut f = deb();
+            root_is(&mut f, kind, "rw");
+            let v = made(&f, &[]);
+            let root = of(&places(&f, &v), "/").clone();
+            assert_eq!(root.holds.bytes, total * 1024 - less, "{kind}");
+            // No file takes less there than its blocks.
+            assert_eq!(root.holds.most, total * 1024, "{kind}");
+            assert_eq!(root.fit.as_deref(), Some("vda=fill"), "{kind}");
         }
     }
 

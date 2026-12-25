@@ -81,14 +81,19 @@ system had.  An unattended restore goes on only after `--check` ended with 0.
 - Partition images (`-x`) are listed and never written.
 - It restores files.  Partitions, file systems and the boot loader are
   bko-holt's part.
-- `layout` is for whole x86-64 systems that start with GRUB 2, with ext2 to
-  ext4, XFS, FAT and swap on GPT or MBR partitions or on linear or striped LVM
-  volumes.  LUKS, btrfs, ZFS and md are refused, by any sign of them in the
-  backup, and so are systems that bko-holt doesn't know.  `tests/matrix.tsv`
-  lists the Linux systems it knows, what `layout` answers there and how well
-  that is tested; for most rows no backup was ever restored.  A backup that is refused,
-  or one of some directories alone, has no layout; `unpack --target DIR` can
-  still restore its files, with an empty file system mounted at DIR.
+- `layout` is for whole x86-64 systems that start with GRUB 2, with ext2 to ext4, XFS, FAT,
+  swap, F2FS, NILFS2 and btrfs of one device, on GPT or MBR partitions or on linear or
+  striped LVM volumes.  LUKS, ZFS, md and a btrfs of several devices are refused, by any
+  sign of them in the backup, and so are systems that bko-holt doesn't know.
+  `tests/matrix.tsv` lists the Linux systems it knows, what `layout` answers there and how
+  well that is tested; for most rows no backup was ever restored.  A backup that is refused,
+  or one of some directories alone, has no layout; `unpack --target DIR` can still restore
+  its files, with an empty file system mounted at DIR.
+- btrfs, F2FS and NILFS2 are new here: six such systems were restored in virtual machines and
+  started, and what was written isn't approved yet.  Mondo doesn't record btrfs
+  subvolumes: `layout` makes those that fstab, the log or the loader name, and says
+  which.  Any other one and a snapshot come back as directories, or not at all, and what lay
+  beside the subvolumes in a top level that nothing mounted is gone.
 - Real backups of 12 systems have made the disks again, in virtual machines,
   and the systems started: Debian 12 and 13, Ubuntu 24.04 (with Secure Boot)
   and 26.04, Linux Mint 22, Zorin OS 18, KDE neon 24, elementary OS 8, Devuan

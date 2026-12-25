@@ -7,7 +7,7 @@ use super::gather::{Backup, has_children};
 use super::grubcfg::{self, GrubFacts};
 use super::lvm::{self, LvmCommands, VgText};
 use super::mountlist::{self, MountRow};
-use super::names::{RELEASES, esp, vendor};
+use super::names::{GRUBENV, RELEASES, esp, vendor};
 use super::tables::{self, DfRow, FstabLine, InodeRow, Mbr, Mounted, Swap};
 use super::{Bad, Found, Names, NotUnderstood, Note, Small, system};
 use crate::media::{IS_DIR, IS_LINK};
@@ -80,6 +80,8 @@ pub struct Facts {
     pub lvm_devices: Found<Vec<LvmDevice>>,
     /// `/boot/grub/grub.cfg` and `/boot/grub2/grub.cfg`, by path.
     pub grub_cfg: BTreeMap<String, Found<GrubFacts>>,
+    /// What GRUB's grubenv has as `env_block`: where in a btrfs GRUB notes more.
+    pub env_block: Found<String>,
     /// By the file's name in `/boot/loader/entries`.
     pub loader_entries: BTreeMap<String, Found<GrubFacts>>,
     pub esps: Vec<Esp>,
@@ -247,6 +249,7 @@ pub fn read(backup: &Backup) -> Facts {
         lvm_backups: b.below("etc/lvm/backup/", lvm::backup),
         lvm_devices: b.file("etc/lvm/devices/system.devices", lvm_devices),
         grub_cfg: b.grub_cfg(),
+        env_block: b.env_block(),
         loader_entries: b.below("boot/loader/entries/", |name, t| {
             grubcfg::scan(&format!("/boot/loader/entries/{name}"), t)
         }),
@@ -339,6 +342,7 @@ impl Source<'_> {
         for (first, path) in [
             ("etc/mdadm/mdadm.conf", "etc/mdadm.conf"),
             ("etc/os-release", "usr/lib/os-release"),
+            (GRUBENV[0], GRUBENV[1]),
         ] {
             let link = matches!(files.get(first), Some(Small::Unreadable(w)) if w == IS_LINK);
             let why = why(files.get(path)).filter(|_| there(first) && !link);
@@ -497,6 +501,23 @@ impl Source<'_> {
                 (name, found)
             })
             .collect()
+    }
+
+    /// A link leads to the ESP, which no such block is on.
+    fn env_block(&self) -> Found<String> {
+        let block = |t: &[u8]| {
+            let mut lines = t.split(|b| *b == b'\n');
+            let block = lines.find_map(|l| l.strip_prefix(b"env_block="));
+            Ok(block.map_or_else(String::new, conf::legible))
+        };
+        let link = |w: &Small| matches!(w, Small::Unreadable(why) if why == IS_LINK);
+        let mut there = GRUBENV
+            .iter()
+            .filter(|p| self.0.files.get(**p).is_some_and(|f| !link(f)));
+        match there.next().map(|p| self.file(p, block)) {
+            Some(Found::Here(b)) if b.is_empty() => Found::Absent,
+            found => found.unwrap_or(Found::Absent),
+        }
     }
 
     fn esps(&self) -> Vec<Esp> {

@@ -3,7 +3,10 @@
 # "Tier 3: a real restore").
 #
 #   guest.sh awkward   files that a backup program can get wrong, below
-#                      /srv/awkward and /var/lib/awkward
+#                      /srv/awkward and /var/lib/awkward.  Says so if the file system
+#                      has no attributes and no ACLs (NILFS2): they are left out then
+#   guest.sh by-hand   mounts what only somebody at the keyboard has mounted: debian13-sv's
+#                      subvolume @byhand.  Says where; "nothing" on every other guest
 #   guest.sh state     what must be the same before the backup and after the
 #                      restore, as text.  Lines below "== note" may differ.  No
 #                      section is empty: "nothing" says that nothing was found.
@@ -14,19 +17,26 @@ export LC_ALL=C.UTF-8
 
 awkward() {
     set -e
+    local attr="" acl=""       # or ":", which does nothing
     mkdir -p /srv/awkward/{a,zz} /var/lib/awkward; cd /srv/awkward
+    # Only where the file system can't, not where a tool fails.
+    : > zz/try
+    if ! LC_ALL=C setfattr -n user.bko -v 1 zz/try 2> zz/said; then
+        grep -q "Operation not supported" zz/said; attr=: acl=:; echo "no attributes on $(stat -f -c %T .)"
+    fi
+    rm zz/try zz/said
     echo plain > a/plain; touch -d '2020-02-02 02:02:02.123456789 UTC' a/plain
     # Links: in one directory, in two, and far enough away for another set.
     echo hard > a/hard1; ln a/hard1 a/hard2; ln a/hard1 zz/hard3; ln a/hard1 /var/lib/awkward/hard4
     ln -s ../a/plain zz/link; ln -s /nonexistent zz/dangling; ln -s /srv/awkward/a zz/absolute
     touch -h -d '2019-01-01 UTC' zz/link
     # Attributes, with a value of odd bytes, and a capability (cap_net_raw+ep).
-    echo x > a/xattr; setfattr -n user.bko -v hello a/xattr; setfattr -n user.bytes -v 0x00ff0a3d a/xattr
-    setfattr -n trusted.bko -v t a/xattr
-    cp /bin/true a/cap; setfattr -n security.capability -v 0x0100000200200000000000000000000000000000 a/cap
+    echo x > a/xattr; $attr setfattr -n user.bko -v hello a/xattr; $attr setfattr -n user.bytes -v 0x00ff0a3d a/xattr
+    $attr setfattr -n trusted.bko -v t a/xattr
+    cp /bin/true a/cap; $attr setfattr -n security.capability -v 0x0100000200200000000000000000000000000000 a/cap
     # ACLs, by a name and by a number that has none, and a directory's default.
-    echo acl > a/acl; setfacl -m u:daemon:rw,g:4242:r a/acl
-    mkdir a/dacl; setfacl -d -m g:adm:rx a/dacl; echo in > a/dacl/in
+    echo acl > a/acl; $acl setfacl -m u:daemon:rw,g:4242:r a/acl
+    mkdir a/dacl; $acl setfacl -d -m g:adm:rx a/dacl; echo in > a/dacl/in
     cp /bin/true a/suid; chown daemon:adm a/suid; chmod 4750 a/suid
     echo owner > a/owner; chown 12345:54321 a/owner
     mkfifo a/fifo; mknod a/null c 1 3; mkdir -m 1777 a/sticky; mkdir -m 2700 a/setgid; : > a/empty
@@ -36,7 +46,7 @@ awkward() {
     echo L > "a/$(printf 'l%.0s' {1..255})"
     # One of 300 MB, which Mondo cuts into slices, with two names.
     dd if=/dev/urandom of=a/big bs=1M count=300 status=none
-    chown daemon:adm a/big; chmod 640 a/big; setfattr -n user.big -v yes a/big; setfacl -m u:4242:r a/big
+    chown daemon:adm a/big; chmod 640 a/big; $attr setfattr -n user.big -v yes a/big; $acl setfacl -m u:4242:r a/big
     touch -d '2021-03-03 03:03:03.987654321 UTC' a/big; ln a/big zz/big2
     # Holes, in a long file and in a short one; and zeros that are none.
     truncate -s 200M a/sparse; printf end | dd of=a/sparse bs=1 seek=209715197 conv=notrunc status=none
@@ -44,6 +54,11 @@ awkward() {
     head -c 1M /dev/zero > a/zeros
     chattr +i a/empty || :
     sync
+}
+
+by_hand() {
+    local dev; dev=$(findmnt -nro SOURCE /); dev=${dev%%[[]*}
+    if [ -d /srv/byhand ]; then mount -o subvol=@byhand "$dev" /srv/byhand && echo /srv/byhand; else echo nothing; fi
 }
 
 something() { grep -a . || echo nothing; }
@@ -94,6 +109,7 @@ state() {
 
 case ${1:-} in
 awkward) awkward ;;
+by-hand) by_hand ;;
 state) state ;;
 *) sed -n '2,/^set /s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
 esac

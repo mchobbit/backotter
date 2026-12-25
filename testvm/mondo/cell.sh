@@ -16,8 +16,8 @@
 # one of the document's results, the stage, the first error line, the times.  After
 # a pass the disks and ISO files are deleted.  After a failure they are kept in
 # OUT/GUEST/state if they have less than KEEP MiB (5000), and `restore` goes on from
-# the backup that is there.  `made` only makes such a source, starts it,
-# reads it, and leaves its disk there.
+# the backup that is there.  `made` only makes such a source, starts it, adds the
+# awkward files, reads it, and leaves its disk there.
 #
 # If the files don't fit onto a disk of the source's size, that is a result: UNPACK,
 # or ROOM if the page's own count said so, or that it isn't certain, before a disk was
@@ -26,6 +26,16 @@
 #
 #   ROOM=D      what was reserved, in GiB (8).  If the backup and the restored disk
 #               won't fit into that, the cell ends after the backup.
+#               That count comes after the backup, and nothing stops the cell during it,
+#               though it is largest at the backup's end, when the sets lie there twice, as
+#               files and in the ISO file: with little or no packing, or on btrfs.  So take
+#               D from what was measured (2026-12-24, MiB: the peak of R, and that count
+#               once the source's disks are gone; D has to hold both), and M=5:
+#                 debian13       4840   5270: 6     debian13-sv   4511   5132: 6
+#                 fedora44      10359   8100: 11 (with 8 it took 2.1 GiB too much)
+#                 fedora44-uefi 14330  13069: 15, its sets aren't packed
+#                 mint22        18384  22096: 22    zorin18      16947  21941: 22
+#                 mint22-ext4   21903  20702: 22    zorin18-ext4 19797  18551: 21
 #   SSD=1       then the ISO files are read from the SSD instead.  Off: heavy work
 #               belongs in the RAM disk (CLAUDE.md).
 #   MORE=N FIT=...  target disks N GiB larger than the source's, and the options
@@ -37,21 +47,25 @@ set -u
 G=${1:?GUEST} FROM=${2:-}
 W=$HOME/backotter-work HERE=$(cd "$(dirname "$0")" && pwd) T=$(cd "$(dirname "$0")/.." && pwd)
 FILES=${FILES:-$W/mondo-files} CODE=${CODE:-$(dirname "$T")/code}; BIN=$(dirname "$CODE")/bin
-R=/mnt/bko-ram/mondo-s2-$G O=${OUT:-/bkoscratch/mondo-s2}/$G; S=$O/state
+R=/mnt/bko-ram/mondo-s3-$G O=${OUT:-/bkoscratch/mondo-s3}/$G; S=$O/state
 SRC=$W/vms/$G WORK=/mnt/work RESC=/bkoscratch/holttest1d/rescuer t0=$SECONDS
 export SSH_PORT=${SSH_PORT:-3890} TMPDIR=$R LC_ALL=C.UTF-8
 WORK_BYTES=34359738368     # by its size the guest knows the disk for the backup
 
-# How the backup is made.  Each kind of set and of media is there in stage 2.
+# How the backup is made.  Each kind of set and of media is there in stage 2, but for
+# lzma, which is debian13's.
 # bzip2, which is Mondo's default, takes 9 s a set where gzip takes 2: a small one.
 # Each medium has the kernel, its modules and all firmware (up to 1.4 GB), so that
 # small media make a big backup.  The big guests take two or three of these.
 case $G in
 mx25 | mint22-ext4) opts=(-L -3 -s 4480m) ;;
 devuan6) opts=(-s 4480m) ;;
-kali) opts=(-0 -s 4480m) ;;                                # not compressed
-debian13-old) opts=(-R -s 4480m) ;;                        # star, bzip2
+kali | fedora44-uefi) opts=(-0 -s 4480m) ;;                # not compressed
+debian13-old | debian13-sv) opts=(-R -s 4480m) ;;          # star, bzip2
 rocky10-old) opts=(-R -G -3 -s 4480m) ;;
+debian13) opts=(-Y -3 -s 4480m) ;;                         # lzma
+fedora44) opts=(-3 -s 4480m) ;;                            # bzip2
+zorin18) opts=(-L -3 -s 4480m) ;;
 # Four media of the usual size and the restored system, 14.8 and 12.9 GiB, are too much
 # for the RAM disk; two hold 2.7 GiB less.
 elementary8) opts=(-G -3 -s 8960m) ;;
@@ -152,7 +166,7 @@ watch=$!
 
 # The guest's disks, each below an overlay; its firmware and block sizes.
 base=$G
-[[ -d $SRC ]] || { base=${G%-old}; base=${base%-ext4}; SRC=$W/vms/$base; }
+[[ -d $SRC ]] || { base=${G%-old}; base=${base%-ext4}; base=${base%-sv}; SRC=$W/vms/$base; }
 imgs=("$SRC/$base.qcow2") fw=() blocks=() o=()
 [[ ! -f $SRC/vm-run-options ]] || read -ra o < "$SRC/vm-run-options"
 for ((i = 0; i < ${#o[@]}; i++)); do
@@ -193,8 +207,11 @@ rescuer() {
     up "$rkey" "$log" "${fw[@]}" "${vars[@]}" "${rsizes[@]}" --qemu-options "$R/nonic" "${a[@]}" "$R/resc.qcow2" -- \
         -nic "user,ipv6=off,restrict=on,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22" \
         -smbios "type=11,value=io.systemd.credential.binary:systemd.unit-dropin.systemd-networkd-wait-online.service=$nowait" "$@"
-    tar -cf - -C "$BIN" bko-mondo bko-holt -C "$HERE" rescuer.sh -C "$T/compare" fsmeta.py |
+    tar -cf - -C "$BIN" bko-mondo bko-holt -C "$HERE" rescuer.sh volumes.py -C "$T/compare" fsmeta.py |
         on "$rkey" 'mkdir -p /root/cell && tar -xf - -C /root/cell --no-same-owner' || fail HARNESS "copying the tools"
+    # The one for UEFI hasn't got them all.
+    case " ${opts[*]} " in *" -0 "*) d=true ;; *" -G "*) d=gzip ;; *" -L "*) d=true ;; *" -Y "*) d=xz ;; *) d=bzip2 ;; esac
+    [[ $log == ids || $log == make ]] || on "$rkey" "command -v $d" > /dev/null || fail HARNESS "the rescue system has no $d for the sets"
     if [[ -d $O/lzop ]]; then     # bko-mondo looks in /usr/bin
         tar -cf - -C "$O/lzop" lzop liblzo2.so.2 | on "$rkey" 'tar -xf - -C /root/cell --no-same-owner; cd /root/cell
             [ -e /usr/lib/x86_64-linux-gnu/liblzo2.so.2 ] || mv liblzo2.so.2 /usr/lib/x86_64-linux-gnu/
@@ -214,13 +231,22 @@ step_error() {
     echo "$n ended with $c: $(cat "$O/restore/$n".{out,err} | grep . | tail -n 1 | cut -c1-300)"
 }
 
-# The rescue system for UEFI has the ids of ubuntu26-uefi's disk: for that guest it
-# gets new ones first, alone in its machine.
-if [[ $G == ubuntu26-uefi ]]; then
+# The rescue system for UEFI has the ids of ubuntu26-uefi's disk, and the one for BIOS
+# those of debian13's: for that guest it gets new ones first.  The one for UEFI does so
+# itself, alone in its machine; the other's / is btrfs, whose id can't be changed while
+# it is mounted, and so the one for UEFI does it.
+case $G in
+ubuntu26-uefi)
     rescuer ids
     on "$rkey" 'bash -s' < "$HERE/new-ids.sh" > "$O/new-ids.log" 2>&1 || fail HARNESS "new-ids.sh: $(tail -n 1 "$O/new-ids.log")"
-    down; rm -f "${R:?}/vars.fd"; mv "$R/resc.qcow2" "$R/resc-ids.qcow2"; resc=$R/resc-ids.qcow2
-fi
+    down; rm -f "${R:?}/vars.fd"; mv "$R/resc.qcow2" "$R/resc-ids.qcow2"; resc=$R/resc-ids.qcow2 ;;
+debian13)
+    qemu-img create -q -f qcow2 -F qcow2 -b "$resc" "$R/resc-ids.qcow2" || fail HARNESS "no overlay on $resc"
+    keep=("$rkey"); resc=$RESC/rescuer-uefi.qcow2 rkey=$W/vms/ubuntu26-uefi/id_ed25519 fw=(--uefi)
+    rescuer ids --disk "$R/resc-ids.qcow2"
+    on "$rkey" 'bash -s /dev/vdb' < "$HERE/new-ids.sh" > "$O/new-ids.log" 2>&1 || fail HARNESS "new-ids.sh: $(tail -n 1 "$O/new-ids.log")"
+    down; resc=$R/resc-ids.qcow2 rkey=${keep[0]} fw=() ;;
+esac
 
 # A made source: the guest's system on a new disk, which takes its overlay's place.
 if [[ $base != "$G" && $FROM != restore ]]; then
@@ -239,7 +265,11 @@ if [[ $base != "$G" && $FROM != restore ]]; then
 fi
 if [[ $FROM == made ]]; then
     up "$gkey" made "${fw[@]}" "${sizes[@]}" "${srcs[1]}"
+    # (Else recipe.sh sees to these two.)
+    TMO=600 on "$gkey" 'command -v setfattr && command -v setfacl || { apt-get -q update; apt-get -y -q install attr acl; } || dnf -y install attr acl' > "$O/install.log" 2>&1 || fail HARNESS "no setfattr or setfacl"
+    TMO=600 on "$gkey" 'bash -s awkward' < "$HERE/guest.sh" > "$O/awkward.log" 2>&1 || fail HARNESS "awkward files: $(tail -n 1 "$O/awkward.log")"
     TMO=1500 on "$gkey" 'bash -s state' < "$HERE/guest.sh" > "$O/src-state.txt" 2>&1 || fail HARNESS "state of the source: $(tail -n 1 "$O/src-state.txt")"
+    on "$gkey" 'bash -s by-hand' < "$HERE/guest.sh" > "$O/by-hand" || fail HARNESS "what is mounted by hand"
     TMO=600 on "$gkey" 'cat > /root/bko-holt; chmod 755 /root/bko-holt; /root/bko-holt dump' < "$BIN/bko-holt" > "$O/src-dump.json" 2> "$O/src-dump.err" || fail HARNESS "bko-holt dump: $(tail -n 1 "$O/src-dump.err")"
     down
 fi
@@ -274,6 +304,7 @@ if [[ -z $FROM ]]; then
     s=$SECONDS
     TMO=600 on "$gkey" "$WORK/recipe/guest.sh awkward" > "$O/awkward.log" 2>&1 || fail HARNESS "awkward files: $(tail -n 1 "$O/awkward.log")"
     TMO=1500 on "$gkey" "$WORK/recipe/guest.sh state" > "$O/src-state.txt" 2>&1 || fail HARNESS "state of the source: $(tail -n 1 "$O/src-state.txt")"
+    on "$gkey" "$WORK/recipe/guest.sh by-hand" > "$O/by-hand" || fail HARNESS "what is mounted by hand"
     took "files, state" $((SECONDS - s)); s=$SECONDS
     on "$gkey" 'df -B1 --output=target,size,used,avail,itotal,iused -x tmpfs -x devtmpfs -x efivarfs -x squashfs' > "$O/src-df" || fail HARNESS "df of the source"
     # From here on nothing changes in the guest but by itself and by Mondo.  ext4
@@ -295,6 +326,7 @@ if [[ -z $FROM ]]; then
     on "$gkey" "rm -r $WORK/{tmp,scratch}; sync; fstrim $WORK; umount $WORK" || fail HARNESS "the work disk is busy"
     used=$(on "$gkey" "df -m --output=source,used -x tmpfs -x devtmpfs -x efivarfs -x squashfs | sort -u -k 1,1 | awk '\$2 ~ /^[0-9]+\$/ {n += \$2} END {print n}'")
     [[ $used == [1-9]* ]] || fail HARNESS "df of the source once more"
+    [[ $G != *-sv ]] || used=$((used * 2))     # its snapshot comes back as files of its own
     down
 fi
 
@@ -307,6 +339,7 @@ if [[ ! -s $O/src-meta.json.gz ]]; then
     if ! on "$rkey" 'cat /root/cell/meta.json.gz' > "$O/src-meta.part" || ! gzip -t < "$O/src-meta.part"; then
         fail HARNESS "the source's fsmeta didn't come back whole"
     fi
+    on "$rkey" 'cat /root/cell/volumes.json.gz' > "$O/src-volumes.json.gz" && gzip -t < "$O/src-volumes.json.gz" || fail HARNESS "the source's subvolumes didn't come back whole"
     mv "$O/src-meta.part" "$O/src-meta.json.gz"
     [[ ! -s $O/backup-start ]] || on "$rkey" 'cat /root/cell/changed' > "$O/src-changed" || fail HARNESS "the list of what changed on the source"
     took "fsmeta of the source" $((SECONDS - s)); down
@@ -384,6 +417,7 @@ TMO=1800 r record /root/cell/meta.json.gz "${devs[@]}" > "$O/dst-record.log" 2>&
 if ! on "$rkey" 'cat /root/cell/meta.json.gz' > "$O/dst-meta.json.gz" || ! gzip -t < "$O/dst-meta.json.gz"; then
     fail HARNESS "the target's fsmeta didn't come back whole"
 fi
+on "$rkey" 'cat /root/cell/volumes.json.gz' > "$O/dst-volumes.json.gz" && gzip -t < "$O/dst-volumes.json.gz" || fail HARNESS "the target's subvolumes didn't come back whole"
 took "fsmeta of the target" $((SECONDS - s))
 # Where a file's mode or owner differs that was changed while Mondo ran, judge.py looks
 # at what the archive has.

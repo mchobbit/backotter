@@ -1702,6 +1702,26 @@ pub(crate) mod tests {
         assert_eq!(got[0].0.path.bytes(), [&[b'p'; 130][..], b"/name"].concat());
     }
 
+    /// Whether two names are one file only star's own link says, not the numbers it
+    /// stores: a file in a snapshot of btrfs has the inode number of the one it is of.
+    #[test]
+    fn two_files_with_one_inode_number_are_two() {
+        let of = |dev: &[u8]| {
+            let numbers = [("SCHILY.dev", dev), ("SCHILY.ino", b"300")];
+            pax(&[numbers[0], numbers[1], ("SCHILY.nlink", b"2")])
+        };
+        let tar = [
+            of(b"45"),
+            member(b'0', b"usr/a", b"data"),
+            of(b"49"),
+            member(b'0', b"snap/usr/a", b"data"),
+            end(),
+        ];
+        let (got, _) = sound(plain(tar.concat()));
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(|g| g.0.kind == Kind::File));
+    }
+
     #[test]
     fn members_that_give_no_file_are_named_and_passed_over() {
         let tar = [

@@ -1,6 +1,7 @@
 //! The finished JSON: the layout's keys in one order, and its `mondo` block.
 
 use super::boot::Boot;
+use super::btrfs;
 use super::disks::{Disk, Part};
 use super::fs::Content;
 use super::make::Work;
@@ -21,6 +22,17 @@ pub const SCHEMA: u64 = 2;
 pub(super) fn layout(work: &Work<'_>, boot: Boot, answers: &Answers) -> Value {
     let disks: Vec<Value> = work.disks.iter().map(|d| disk(work, d)).collect();
     let dm: Vec<Value> = work.volumes.lvs.iter().map(|l| volume(work, l)).collect();
+    let mut storage = Obj::new().set("disks", disks).set("dm_devices", dm).set(
+        "lvm",
+        Obj::new().set("volume_groups", work.volumes.groups.clone()),
+    );
+    if !work.trees.is_empty() {
+        storage.put("btrfs", btrfs::section(work));
+    }
+    let sources = btrfs::sources(work, &boot.refs.mounts);
+    if !sources.is_empty() {
+        storage.put("backup_sources", sources);
+    }
     Obj::new()
         .set("format", format(work, answers))
         .set("schema", 1u64)
@@ -30,13 +42,7 @@ pub(super) fn layout(work: &Work<'_>, boot: Boot, answers: &Answers) -> Value {
         .set("firmware", boot.firmware)
         .set(
             "storage",
-            Obj::new()
-                .set("disks", disks)
-                .set("dm_devices", dm)
-                .set(
-                    "lvm",
-                    Obj::new().set("volume_groups", work.volumes.groups.clone()),
-                )
+            storage
                 .set("fstab", boot.refs.fstab)
                 .set("mounts", boot.refs.mounts)
                 .set("swaps", boot.refs.swaps),
@@ -106,9 +112,20 @@ fn content(c: Option<&Content>) -> Value {
         return o.build();
     }
     o.put("label", c.label.as_deref());
-    if !c.features.is_empty() {
+    // None is what these are made with; of ext and XFS it isn't so.
+    let none = matches!(c.kind.as_str(), "btrfs" | "f2fs" | "nilfs2");
+    if none || !c.features.is_empty() {
         o.put("features", c.features.clone());
     }
+    if c.kind == btrfs::KIND {
+        o.put("compat_ro_features", c.compat_ro.clone());
+        o.put_some("checksum", c.checksum);
+    }
+    let bytes = if c.kind == btrfs::KIND {
+        "total_bytes"
+    } else {
+        "size_bytes"
+    };
     for (key, value) in [
         ("block_size", c.block_size),
         ("inode_size", c.inode_size),
@@ -118,8 +135,16 @@ fn content(c: Option<&Content>) -> Value {
         ("reserved_blocks", c.reserved_blocks),
         ("fat_bits", c.fat_bits),
         ("sectors_per_cluster", c.cluster),
+        ("node_size", c.node_size),
+        ("sector_size", c.sector_size),
+        ("blocks_per_segment", c.blocks_per_segment),
+        ("reserved_segments_percentage", c.reserved),
+        (bytes, c.bytes),
     ] {
         o.put_some(key, value);
+    }
+    if c.env_block {
+        o.put("grub_env_block", Obj::new().build());
     }
     if c.kind == "swap" {
         // x86-64 has no other.
@@ -131,7 +156,8 @@ fn content(c: Option<&Content>) -> Value {
 fn volume(work: &Work<'_>, l: &Lv) -> Value {
     let c = work.contents.get(&l.name);
     // A list, as in a dump.
-    let mounted: Vec<String> = c.and_then(|c| c.mount.clone()).into_iter().collect();
+    let mounted = c.into_iter().flat_map(Content::mounts);
+    let mounted: Vec<String> = mounted.cloned().collect();
     Obj::new()
         .set("name", l.name.as_str())
         .set("size_bytes", l.bytes)
@@ -161,7 +187,9 @@ fn mondo(work: &Work<'_>, answers: &Answers) -> Value {
     };
     let note = |code: &str, text: &str| Obj::new().set("code", code).set("text", text).build();
     let notes = facts.notes.iter().chain(&work.marks.notes);
+    // An empty line is as good as none.
     let pretty = facts.os_release.here().and_then(|o| o.get("PRETTY_NAME"));
+    let pretty = pretty.filter(|p| !p.trim().is_empty());
     Obj::new()
         .set("schema", SCHEMA)
         .set("version", env!("CARGO_PKG_VERSION"))

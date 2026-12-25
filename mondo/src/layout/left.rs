@@ -191,6 +191,11 @@ pub(super) fn is_excluded(facts: &Facts, at: &str) -> bool {
     walk.seen(at) == Seen::Passed && all.iter().any(|e| in_dir(e, at))
 }
 
+/// Whether Mondo passed over the directory AT, for whichever reason.
+pub(super) fn not_read(facts: &Facts, at: &str) -> bool {
+    Walk::of(facts).seen(at) != Seen::Read
+}
+
 /// Whether it is certain that Mondo looked at the directory AT, so that what
 /// the backup lacks there wasn't there.
 pub(super) fn was_read(facts: &Facts, at: &str) -> bool {

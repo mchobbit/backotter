@@ -1,10 +1,34 @@
 #!/usr/bin/env bash
-# Gives the running rescue system (Ubuntu, UEFI, / on ext4) new ids for its file
-# systems, so that a disk with the same ones can be in the machine with it.
-# cell.sh runs it as root on an overlay, with no other disk there.
+# Gives a rescue system new ids for its file systems, so that a disk with the same ones
+# can be in the machine with it.  cell.sh runs it as root in the one for UEFI (Ubuntu,
+# / on ext4), on an overlay.
+#
+#   new-ids.sh          the running system itself, with no other disk there
+#   new-ids.sh DISK     the other one, for BIOS (Debian 13, / on btrfs), whose disk is DISK
 set -eu -o pipefail
-root=$(findmnt -no SOURCE /) esp=$(findmnt -no SOURCE /boot/efi)
 id() { blkid -p -s UUID -o value "$1"; }
+
+if [ $# = 1 ]; then
+    A=/mnt/other; mkdir -p $A; new=() root="" boot=""
+    while read -r p type; do
+        was=$(id "$p")
+        case $type in
+        btrfs) btrfstune -f -u "$p"; root=$p ;;
+        ext4) e2fsck -fp "$p" || [ $? = 1 ]; tune2fs -U random "$p"; boot=$p ;;
+        swap) swaplabel -U "$(cat /proc/sys/kernel/random/uuid)" "$p" ;;
+        *) echo "$type on $p?" >&2; exit 1 ;;
+        esac
+        new+=(-e "s/$was/$(id "$p")/g")
+    done < <(lsblk -nrpo PATH,FSTYPE "$1" | awk 'NF == 2')
+    mount -o subvol=@rootfs "$root" $A; mount "$boot" $A/boot
+    for f in $A/etc/fstab $A/etc/initramfs-tools/conf.d/resume $A/boot/grub/grub.cfg; do [ ! -e $f ] || sed -i "${new[@]}" $f; done
+    for d in dev proc sys; do mount --rbind --make-rslave /$d $A/$d; done
+    chroot $A update-initramfs -u -k all        # it waits for the swap to resume from
+    for d in dev proc sys; do umount -R -l $A/$d; done
+    umount -R $A; echo "${new[*]}"; exit
+fi
+
+root=$(findmnt -no SOURCE /) esp=$(findmnt -no SOURCE /boot/efi)
 r0=$(id "$root") e0=$(id "$esp")
 tune2fs -U random "$root"      # online: the checksums go by metadata_csum_seed
 umount /boot/efi

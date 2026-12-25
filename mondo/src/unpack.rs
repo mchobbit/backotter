@@ -5,6 +5,7 @@ use crate::check::{Listing, NO_MD5, known, no_checksum, no_data};
 use crate::codec::Tools;
 use crate::entry::{Entry, Kind, RelPath, Time, no_slash, show};
 use crate::json::Value;
+use crate::layout::btrfs;
 use crate::media::{Media, SetFile};
 use crate::meta::{self, Later, Names};
 use crate::progress::Progress;
@@ -26,7 +27,10 @@ pub struct Outcome {
 
 /// Each file system that LAYOUT's fstab mounts from its own disks is one of
 /// MOUNTS, of its type.  Else `/boot`'s files, say, would go into the root
-/// file system, and nothing would say so.  `load` mounts the `noauto` ones too.
+/// file system, and nothing would say so.  `load` mounts the `noauto` ones too,
+/// but for those that it leaves out itself (`left_out`).  Of a btrfs the right
+/// subvolume has to be there, for the same reason; and what was mounted by hand
+/// counts like a line of fstab.
 ///
 /// # Errors
 ///
@@ -37,8 +41,13 @@ pub fn is_mounted(layout: &Value, mounts: &[Mount]) -> Result<(), Refusal> {
     let all: Vec<&Value> = parts
         .chain(layout.arr_at(&["storage", "dm_devices"]))
         .collect();
-    for l in layout.arr_at(&["storage", "fstab"]) {
-        let (Some(on), Some(file)) = (l.get_str("resolves_to"), l.get_str("file")) else {
+    let fstab = layout.arr_at(&["storage", "fstab"]).iter();
+    let fstab = fstab.filter(|l| !left_out(layout, l, mounts));
+    let fstab = fstab.map(|l| (l.get_str("resolves_to"), l.get_str("file"), l));
+    let by_hand = layout.arr_at(&["storage", "backup_sources"]).iter();
+    let by_hand = by_hand.map(|l| (l.get_str("device"), l.get_str("path"), l));
+    for (on, file, l) in fstab.chain(by_hand) {
+        let (Some(on), Some(file)) = (on, file) else {
             continue;
         };
         if !file.starts_with('/') {
@@ -52,7 +61,23 @@ pub fn is_mounted(layout: &Value, mounts: &[Mount]) -> Result<(), Refusal> {
         let ext = |t: &str| matches!(t, "ext2" | "ext3" | "ext4");
         let same = |t: &str| t == want || (ext(t) && ext(want));
         // Of two on one place the later one is what is seen.
+        let subvolume = device
+            .filter(|_| want == btrfs::KIND)
+            .and_then(|d| btrfs::wanted(layout, d.get("content")?, l));
+        let other = |m: &Mount| {
+            let is = m.root.strip_prefix(b"/").unwrap_or(&m.root);
+            subvolume.as_ref().is_some_and(|w| w.as_bytes() != is)
+        };
         let why = match mounts.iter().rfind(|m| m.at.bytes() == at) {
+            Some(m) if same(&m.fstype) && other(m) => {
+                let text = format!(
+                    "the layout has {} of a btrfs at {}, and in the target that shows {} of it",
+                    btrfs::the(&subvolume.unwrap_or_default()),
+                    show(file.as_bytes()),
+                    show(&m.root)
+                );
+                return Err(Refusal::new("target", text));
+            }
             Some(m) if same(&m.fstype) => continue,
             Some(m) => format!("is of the type {}", show(m.fstype.as_bytes())),
             None => "isn't mounted".into(),
@@ -65,6 +90,13 @@ pub fn is_mounted(layout: &Value, mounts: &[Mount]) -> Result<(), Refusal> {
         return Err(Refusal::new("target", text));
     }
     Ok(())
+}
+
+/// Whether L, a line of LAYOUT's fstab that MOUNTS lack, is one that `load` leaves out.
+fn left_out(layout: &Value, l: &Value, mounts: &[Mount]) -> bool {
+    let at = l.get_str("file").unwrap_or_default().trim_matches('/');
+    let there = mounts.iter().any(|m| m.at.bytes() == at.as_bytes());
+    !there && btrfs::passed_over(layout, l)
 }
 
 pub fn run(media: &Media, tools: &Tools, target: &mut Target, progress: &mut Progress) -> Outcome {
@@ -465,6 +497,7 @@ pub(crate) mod tests {
         let mount = |at: &str, fstype: &str| Mount {
             at: rel(at),
             dev: Vec::new(),
+            root: b"/".into(),
             fstype: fstype.into(),
             dir: fs::File::open("/").unwrap(),
             fat: false,
@@ -491,6 +524,97 @@ pub(crate) mod tests {
         let v = testing::made(&testing::rlvm(), &[]);
         assert!(is_mounted(&v, &[mount(".", "ext4"), mount("boot", "xfs")]).is_err());
         is_mounted(&v, &[mount(".", "xfs"), mount("boot", "xfs")]).unwrap();
+    }
+
+    /// Of a btrfs the subvolume must be the layout's: else its files go into another one,
+    /// and nothing says so.
+    #[test]
+    fn a_btrfs_must_show_the_subvolumes_of_the_layout() {
+        use crate::layout::testing::{below, here, made, on_btrfs, ubuefi};
+        let mount = |at: &str, root: &str, fstype: &str| Mount {
+            at: rel(at),
+            dev: Vec::new(),
+            root: root.into(),
+            fstype: fstype.into(),
+            dir: fs::File::open("/").unwrap(),
+            fat: false,
+            noted: false,
+        };
+        let mut f = on_btrfs(&[
+            ("/", "defaults", "subvolid=256,subvol=/@rootfs"),
+            ("/home", "subvolid=257", "subvolid=257,subvol=/@home"),
+            ("/srv/x", "", "subvolid=258,subvol=/@x"),
+            ("/old", "noauto,subvol=@old", ""),
+            ("/boot/old", "noauto,subvol=@old", ""),
+        ]);
+        // The backup's files from `/old` are the directory's own.
+        let with_files = made(&f, &[]);
+        let mut part = f.clone();
+        here(&mut part.mounts).retain(|m| m.target != "/");
+        let root = here(&mut part.fstab).iter_mut().find(|l| l.file == "/");
+        root.unwrap().options = "subvol=@rootfs".into();
+        let part = made(&part, &[]);
+        below(&mut f, "old", 0);
+        let v = made(&f, &[]);
+        let all = || {
+            vec![
+                mount("boot", "/", "ext4"),
+                mount(".", "/@rootfs", "btrfs"),
+                mount("home", "/@home", "btrfs"),
+                mount("srv/x", "/@x", "btrfs"),
+                mount("boot/old", "/@old", "btrfs"),
+            ]
+        };
+        // `/old` isn't there: `load` leaves out what wasn't mounted, but for /boot.
+        is_mounted(&v, &all()).unwrap();
+        is_mounted(&with_files, &all()).unwrap();
+        // Where the log's list isn't whole it can have been there: it is mounted for them.
+        let e = is_mounted(&part, &all()).unwrap_err();
+        assert!(e.text.contains("btrfs at /old, and"), "{}", e.text);
+        let why = |change: &dyn Fn(&mut Vec<Mount>)| {
+            let mut mounts = all();
+            change(&mut mounts);
+            let e = is_mounted(&v, &mounts).unwrap_err();
+            assert_eq!(e.code, "target");
+            e.text
+        };
+        for (i, at, want) in [
+            (1, "/", "the subvolume @rootfs"),
+            (2, "/home", "the subvolume @home"),
+            (3, "/srv/x", "the subvolume @x"),
+        ] {
+            for other in ["/", "/@other"] {
+                let text = why(&|m| m[i].root = other.into());
+                let want = format!(
+                    "the layout has {want} of a btrfs at {at}, and in the target that shows \
+                     {other} of it"
+                );
+                assert_eq!(text, want);
+            }
+        }
+        for i in [2, 3, 4] {
+            let text = why(&|m| drop(m.remove(i)));
+            assert!(
+                text.ends_with("and in the target that isn't mounted"),
+                "{text}"
+            );
+        }
+        // It is there, but not as it should be.
+        let text = why(&|m| m.push(mount("old", "/@home", "btrfs")));
+        assert!(text.contains("@old of a btrfs at /old"), "{text}");
+
+        // Without one by hand `load` mounts every line, and so it was before.
+        let f = on_btrfs(&[
+            ("/", "subvol=@", "subvolid=256,subvol=/@"),
+            ("/old", "noauto,subvol=@old", ""),
+        ]);
+        let v = made(&f, &[]);
+        let two = || vec![mount("boot", "/", "ext4"), mount(".", "/@", "btrfs")];
+        assert!(is_mounted(&v, &two()).unwrap_err().text.contains("at /old"));
+        // What is mounted of another file system is no concern of this.
+        let v = made(&ubuefi(), &[]);
+        let bound = [mount(".", "/x", "ext4"), mount("boot/efi", "/y", "vfat")];
+        is_mounted(&v, &bound).unwrap();
     }
 
     fn file(path: &str) -> Step {
@@ -621,6 +745,26 @@ pub(crate) mod tests {
             cut: None,
             had_holes: true,
         }
+    }
+
+    /// A snapshot of btrfs has each big file once more: all is the same but the device.
+    #[test]
+    fn a_big_file_and_the_one_in_a_snapshot_are_two() {
+        let of = |dev, name| {
+            let mut b = big_file(name, 5, 4);
+            (b.info.dev, b.info.nlink) = (dev, 2);
+            b.info
+        };
+        let mut bigs = Bigs::default();
+        let all = [(45, "/a"), (45, "/b"), (49, "/snap/a"), (49, "/snap/b")];
+        let all = all.map(|(dev, name)| of(dev, name));
+        assert_eq!(all.each_ref().map(|i| bigs.file(i).unwrap()), [0, 0, 1, 1]);
+        for (i, name) in all.iter().zip(["a", "b", "snap/a", "snap/b"]) {
+            bigs.add(i, &RelPath::clean(name.as_bytes()).unwrap());
+        }
+        let mut names: Vec<usize> = bigs.names.values().map(|n| n.1.len()).collect();
+        names.sort_unstable();
+        assert_eq!(names, [2, 2]);
     }
 
     #[test]

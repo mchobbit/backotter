@@ -1,6 +1,7 @@
 //! From facts and answers to a layout: the order of it all, the answers, and
 //! what the deciding parts share.
 
+use super::btrfs::Tree;
 use super::disks::Disk;
 use super::facts::Facts;
 use super::fs::Content;
@@ -51,7 +52,7 @@ pub(super) struct Words {
 
 /// The level of every code: docs/design/mondo-testing.md, "The levels of
 /// today's codes".  The tests hold each to its text.
-pub(super) const LEVELS: [(&str, Level); 47] = [
+pub(super) const LEVELS: [(&str, Level); 58] = [
     ("ext_inodes", Level::Stop),
     ("lvm_layout", Level::Stop),
     ("lvm_unchecked", Level::Stop),
@@ -61,6 +62,11 @@ pub(super) const LEVELS: [(&str, Level); 47] = [
     ("system_unproven", Level::Start),
     ("ext_features", Level::Start),
     ("xfs_features", Level::Start),
+    ("btrfs_features", Level::Start),
+    // Better where the restored system says itself which one it means: `btrfs::default`.
+    ("btrfs_default", Level::Start),
+    ("f2fs_features", Level::Start),
+    ("nilfs2_features", Level::Start),
     ("fat_bits", Level::Start),
     ("fs_uuid", Level::Start),
     ("boot_disk", Level::Start),
@@ -86,6 +92,12 @@ pub(super) const LEVELS: [(&str, Level); 47] = [
     // Worse for a size: `risk`.
     ("overruled", Level::Start),
     ("starts", Level::Loss),
+    // Worse for the boot menu's: `btrfs::say_loaders`.
+    ("subvolume_differs", Level::Loss),
+    ("btrfs_devices", Level::Loss),
+    ("btrfs_lost", Level::Loss),
+    ("swap_file", Level::Loss),
+    ("nilfs2_checkpoints", Level::Loss),
     // Worse where the restored system would wait for it: `refs::not_made`.  As
     // `mount_missing` is better where it doesn't, but files are concerned.
     ("disk_left_out", Level::Loss),
@@ -96,6 +108,8 @@ pub(super) const LEVELS: [(&str, Level); 47] = [
     ("empty_lv", Level::Loss),
     ("efi_fallback_owner", Level::Loss),
     ("encrypted_home", Level::Loss),
+    ("btrfs_names", Level::Differs),
+    ("grub_env", Level::Differs),
     ("lvm_uuids", Level::Differs),
     ("lvm_start", Level::Differs),
     ("running_kernel", Level::Differs),
@@ -474,6 +488,8 @@ pub(super) struct Work<'a> {
     pub nolog: nolog::Guessed,
     /// By the device's name in the layout, `vda2` or `dm-0`.
     pub contents: BTreeMap<String, Content>,
+    /// What is in each btrfs, as `storage.btrfs` has them.
+    pub trees: Vec<Tree>,
 }
 
 impl Work<'_> {
@@ -511,7 +527,7 @@ impl Work<'_> {
     /// The device whose file system was at MOUNT.
     pub(super) fn at(&self, mount: &str) -> Option<&str> {
         let mut all = self.contents.iter();
-        let found = all.find(|(_, c)| c.mount.as_deref() == Some(mount))?;
+        let found = all.find(|(_, c)| c.is_at(mount))?;
         Some(found.0)
     }
 
@@ -606,6 +622,7 @@ fn make_it(facts: &Facts, answers: &Answers) -> Result<Value, Stop> {
         lv_names: BTreeMap::new(),
         nolog: nolog::Guessed::default(),
         contents: BTreeMap::new(),
+        trees: Vec::new(),
     };
     let boot = decide(&mut work);
     // What a stage refuses after an answer was missing may only be for want
@@ -748,6 +765,7 @@ fn unread(work: &mut Work<'_>) {
         bad("mdadm.conf", &f.mdadm),
         bad("/etc/hostname", &f.hostname),
         bad("/etc/default/grub", &f.default_grub),
+        bad("grubenv", &f.env_block),
         bad("/etc/kernel/cmdline", &f.kernel_cmdline),
         bad("/etc/selinux/config", &f.selinux),
         bad("/etc/initramfs-tools/conf.d/resume", &f.resume),

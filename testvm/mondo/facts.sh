@@ -38,10 +38,12 @@ mapfile -t ext < <(lsblk -nro PATH,FSTYPE | awk '$2 ~ /^ext/ && !s[$1]++ {print 
     if findmnt -t btrfs > /dev/null; then
         run btrfs filesystem show
         for m in $(findmnt -nro TARGET -t btrfs); do
-            run btrfs subvolume list -a "$m"; run btrfs subvolume get-default "$m"; run btrfs filesystem df "$m"
+            run btrfs subvolume list -apqu "$m"; run btrfs subvolume list -r "$m"
+            run btrfs subvolume get-default "$m"; run btrfs filesystem df "$m"; run btrfs qgroup show "$m"
         done
     fi
     for d in $(blkid -t TYPE=f2fs -o device); do run dump.f2fs "$d" < /dev/null; done
+    for d in $(blkid -t TYPE=nilfs2 -o device); do run nilfs-tune -l "$d"; run lscp -r -n 20 "$d"; done
     run uname -a
     run cat /proc/cmdline
 } > "$O/truth.txt" 2>&1
@@ -56,7 +58,9 @@ SMALL='etc/fstab etc/os-release usr/lib/os-release etc/hostname etc/crypttab
     etc/mdadm.conf etc/mdadm/mdadm.conf etc/raidtab etc/default/grub
     etc/kernel/cmdline etc/selinux/config etc/initramfs-tools/conf.d/resume
     etc/lvm/devices/system.devices etc/mke2fs.conf boot/grub/grub.cfg
-    boot/grub2/grub.cfg'
+    boot/grub2/grub.cfg etc/debian_version etc/lsb-release etc/redhat-release
+    etc/rocky-release etc/almalinux-release etc/centos-release
+    usr/lib/fedora-release boot/grub/grubenv boot/grub2/grubenv'
 esp() { find /boot/efi /boot /efi -xdev -ipath "*/efi/*" -type f 2>/dev/null | sort -u; }
 {
     for f in $SMALL; do echo "/$f"; done

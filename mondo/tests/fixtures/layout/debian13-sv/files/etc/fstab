@@ -1,0 +1,19 @@
+# /etc/fstab: static file system information.
+#
+# Use 'blkid' to print the universally unique identifier for a
+# device; this may be used with UUID= as a more robust way to name devices
+# that works even if disks are added and removed. See fstab(5).
+#
+# systemd generates mount units based on this file, see systemd.mount(5).
+# Please run 'systemctl daemon-reload' after making changes here.
+#
+# <file system> <mount point>   <type>  <options>       <dump>  <pass>
+# / btrfs defaults,compress=zstd:1,subvol=@rootfs /dev/vda3 during installation
+UUID=44827fdc-b097-473d-89f8-9147d27b0b29 /               btrfs   defaults,compress=zstd:1,subvol=@rootfs 0       0
+# /boot was on /dev/vda1 during installation
+UUID=4f4c74ae-e8c7-477c-847f-cf4f51cc9ffe /boot           ext4    defaults        0       2
+# swap was on /dev/vda2 during installation
+UUID=2b18e9f6-5d04-46ed-8a48-10c38d5496cc none            swap    sw              0       0
+/dev/sr0        /media/cdrom0   udf,iso9660 user,noauto     0       0
+/dev/sr1        /media/cdrom1   udf,iso9660 user,noauto     0       0
+UUID=44827fdc-b097-473d-89f8-9147d27b0b29 /home btrfs defaults,compress=zstd:1,subvol=@home 0 0

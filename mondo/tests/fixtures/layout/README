@@ -14,15 +14,20 @@ Each was made by
 with bsdtar 3.7.4.  Never change what is in them by hand: the tests do that to
 a copy in memory.
 
-Eleven more are named as the test guests they are of.  They came with a dump of
-the same boot, and `layout` takes only the first three:
+Fourteen more are named as the test guests they are of.  They came with a dump of
+the same boot, and `layout` takes only the first nine:
 
   debian12          as deb, without mdadm and lvm2
   rocky10-lvm       as rlvm, after an update
   ubuntu24-uefi     as ubuefi
   debian13          btrfs, one subvolume
+  debian13-sv       the same system on a btrfs with seven: @rootfs and @home in fstab,
+                    @byhand mounted by hand, @old seen nowhere, one nested, .snapshots
+                    and a snapshot in it.  The default one is @rootfs
   fedora44          btrfs, three subvolumes, two of them in fstab
+  fedora44-uefi     btrfs, one of two subvolumes in fstab; /boot on XFS
   mint22            F2FS
+  zorin18           NILFS2
   ubuntu24-luks     LVM on LUKS
   debian13-hostile  LUKS opened by a key file; more file systems.  Its fstab had
                     PARTLABEL="...", at which Mindi stops, so that line was changed

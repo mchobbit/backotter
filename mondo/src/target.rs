@@ -55,6 +55,8 @@ pub struct Mount {
     pub at: RelPath,
     /// `major:minor`.  Two with the same are one file system, mounted twice.
     pub dev: Vec<u8>,
+    /// Which directory of the file system it shows: `/`, or a btrfs subvolume's path.
+    pub root: Vec<u8>,
     pub fstype: String,
     /// Opened before anything is written: `sys::sync_fs` on it then gives
     /// every write error of the run.
@@ -271,6 +273,7 @@ struct Row {
     /// `major:minor`, one for the whole file system: `st_dev` differs from
     /// one btrfs subvolume to the next.
     dev: Vec<u8>,
+    root: Vec<u8>,
     at: Vec<u8>,
     read_only: bool,
     fstype: String,
@@ -285,7 +288,8 @@ fn parse_mounts(table: &[u8]) -> Vec<Row> {
             let mut f = line.split(|&b| b == b' ');
             let id = std::str::from_utf8(f.next()?).ok()?.parse().ok()?;
             let dev = f.nth(1)?.to_vec();
-            let at = unescape(f.nth(1)?);
+            let root = unescape(f.next()?);
+            let at = unescape(f.next()?);
             let options = f.next()?;
             f.by_ref().find(|&x| x == b"-")?;
             let fstype = String::from_utf8_lossy(f.next()?).into_owned();
@@ -294,6 +298,7 @@ fn parse_mounts(table: &[u8]) -> Vec<Row> {
             Some(Row {
                 id,
                 dev,
+                root,
                 at,
                 read_only: ro(options) || ro(super_options),
                 fstype,
@@ -402,6 +407,7 @@ fn open_mounts(root: &File, table: &[Row], top: &[u8]) -> Result<Vec<Mount>, Str
         mounts.push(Mount {
             at,
             dev: row.dev.clone(),
+            root: row.root.clone(),
             fstype: row.fstype.clone(),
             dir,
             fat: [sys::MSDOS_SUPER_MAGIC, sys::EXFAT_SUPER_MAGIC].contains(&kind),
@@ -545,16 +551,21 @@ mod tests {
 90 22 8:1 / /mnt/t rw - ext4 /dev/sda1 rw\n\
 91 90 8:2 / /mnt/t/boot rw master:7 propagate_from:2 - ext4 /dev/sda2 rw\n\
 92 22 8:3 / /mnt/t\\040x rw - ext4 /dev/sda3 ro,relatime\n\
+93 22 0:40 /@a\\040b/c /mnt/u rw - btrfs /dev/sda4 rw,subvolid=257,subvol=/@a\\040b/c\n\
 short line\n";
 
     #[test]
     fn mountinfo_is_read_with_its_escapes_and_optional_fields() {
         let t = parse_mounts(TABLE);
-        assert_eq!(t.len(), 5);
+        assert_eq!(t.len(), 6);
         let row = |i: usize| (t[i].at.as_slice(), t[i].read_only);
         assert_eq!(row(3), (&b"/mnt/t/boot"[..], false));
         assert_eq!(row(4), (&b"/mnt/t x"[..], true));
         assert_eq!((t[3].id, &t[3].dev[..]), (91, &b"8:2"[..]));
+        assert_eq!(
+            (&t[3].root[..], &t[5].root[..]),
+            (&b"/"[..], &b"/@a b/c"[..])
+        );
         assert_eq!(unescape(b"a\\134b\\0\\777"), b"a\\b\\0\\777");
     }
 
@@ -577,6 +588,7 @@ short line\n";
             t.push(Row {
                 id: 99,
                 dev: dev.to_vec(),
+                root: b"/".to_vec(),
                 at: b"/mnt/t/x".to_vec(),
                 read_only: false,
                 fstype: fstype.into(),

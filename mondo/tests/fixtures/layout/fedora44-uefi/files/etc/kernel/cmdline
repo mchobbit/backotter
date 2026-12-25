@@ -1,0 +1,1 @@
+root=UUID=8a7d4d40-e045-46d9-af39-667f1e4f99e1 ro rootflags=subvol=root console=tty0 console=ttyS0,115200n8 

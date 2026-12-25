@@ -5,7 +5,7 @@ use super::facts::Facts;
 use super::make::{NO_RECORD, Words, Work, guid};
 use super::mountlist::MountRow;
 use super::tables::{FstabLine, Mounted, share};
-use super::{Level, Whence, refuse, signs, volumes};
+use super::{Level, Whence, btrfs, fs, refuse, signs, volumes};
 use crate::entry::show;
 use crate::json::{Obj, Value};
 use crate::report::Refusal;
@@ -140,7 +140,7 @@ enum How {
 
 /// The device SPEC names, and how.  AT is the mount point it is for.
 fn resolve(work: &Work<'_>, spec: &str, at: Option<&str>) -> Option<(String, How)> {
-    let content = |f: &dyn Fn(&super::fs::Content) -> bool| {
+    let content = |f: &dyn Fn(&fs::Content) -> bool| {
         let mut all = work.contents.iter().filter(|(_, c)| f(c));
         all.next().map(|(n, _)| (n.clone(), How::Safe))
     };
@@ -186,6 +186,11 @@ fn resolve(work: &Work<'_>, spec: &str, at: Option<&str>) -> Option<(String, How
         How::Safe
     };
     Some((name, how))
+}
+
+/// Whether SPEC names the device NAME, which has a file system.
+pub(super) fn is_on(work: &Work<'_>, spec: &str, name: &str) -> bool {
+    resolve(work, spec, None).is_some_and(|(n, _)| n == name)
 }
 
 /// Whether SPEC of a line of fstab names a disk's file system, not a network
@@ -568,23 +573,46 @@ fn fstab(work: &mut Work<'_>, open: &mut Named) -> Result<Vec<Value>, Refusal> {
         .filter(|(i, _)| keep[*i])
         .map(|x| x.1)
     {
-        if name.is_some() {
+        let mut options = l.options.clone();
+        if let Some(name) = &name {
             let path = format!("/storage/fstab/{}/resolves_to", out.len());
             work.marks.value(path, Whence::File, "/etc/fstab");
+            if work.contents[name].kind == btrfs::KIND {
+                options = one_subvolume(work, l).unwrap_or(options);
+            }
         }
-        out.push(
-            Obj::new()
-                .set("spec", l.spec.as_str())
-                .set("file", l.file.as_str())
-                .set("type", l.fstype.as_str())
-                .set("options", l.options.as_str())
-                .set("freq", u64::from(l.freq))
-                .set("passno", u64::from(l.passno))
-                .set("resolves_to", name)
-                .build(),
-        );
+        out.push(line_value(l, options, name));
     }
     Ok(out)
+}
+
+/// The line L as the layout has it, with OPTIONS, for the device NAME.
+fn line_value(l: &FstabLine, options: String, name: Option<String>) -> Value {
+    Obj::new()
+        .set("spec", l.spec.as_str())
+        .set("file", l.file.as_str())
+        .set("type", l.fstype.as_str())
+        .set("options", options)
+        .set("freq", u64::from(l.freq))
+        .set("passno", u64::from(l.passno))
+        .set("resolves_to", name)
+        .build()
+}
+
+/// The options of L, a line for a btrfs, where `load` would read them in another way than
+/// the kernel: with the one subvolume that counts.
+fn one_subvolume(work: &mut Work<'_>, l: &FstabLine) -> Option<String> {
+    let options = btrfs::for_load(&l.options)?;
+    if btrfs::names_two(&l.options) {
+        let text = format!(
+            "/etc/fstab names more than one subvolume for {} (`{}`): the kernel takes the last \
+             one, and so does the restore",
+            show(l.file.as_bytes()),
+            show(l.options.as_bytes())
+        );
+        work.marks.note("fstab_twice", text);
+    }
+    Some(options)
 }
 
 /// The lines of /etc/fstab against Mondo's own copy of it, which it took a
@@ -654,7 +682,7 @@ fn agrees(work: &Work<'_>, l: &FstabLine, name: &str) -> Result<(), Refusal> {
         return Ok(());
     };
     if !refuse::type_agrees(&l.fstype, &c.kind) {
-        return Err(super::fs::disagree(
+        return Err(fs::disagree(
             &format!("the file system at {file}"),
             (&c.kind, "mountlist.txt"),
             (&l.fstype, "/etc/fstab"),
@@ -662,7 +690,7 @@ fn agrees(work: &Work<'_>, l: &FstabLine, name: &str) -> Result<(), Refusal> {
         ));
     }
     // `fs` has put right what Mindi got wrong.
-    let there = |c: &super::fs::Content| c.mount.as_ref() == Some(&l.file);
+    let there = |c: &fs::Content| c.is_at(&l.file);
     let other = work.contents.iter().find(|(_, c)| there(c));
     let Some((other, _)) = other.filter(|_| !there(c)) else {
         return Ok(());
@@ -673,7 +701,7 @@ fn agrees(work: &Work<'_>, l: &FstabLine, name: &str) -> Result<(), Refusal> {
         (row.as_str(), "mountlist.txt"),
         (line.as_str(), "/etc/fstab"),
     );
-    Err(super::fs::disagree(&what, row, line, None))
+    Err(fs::disagree(&what, row, line, None))
 }
 
 /// A line that nothing in the backup answers, for something the system can
@@ -817,7 +845,7 @@ fn once(
                 let line = |k: usize| format!("line {} of /etc/fstab", lines[k].line);
                 let what = format!("the device of {file}");
                 let (a, b) = ((of(j), line(j)), (of(i), line(i)));
-                return Err(super::fs::disagree(&what, (&a.0, &a.1), (&b.0, &b.1), None));
+                return Err(fs::disagree(&what, (&a.0, &a.1), (&b.0, &b.1), None));
             }
         }
         keep[drop] = false;
@@ -848,7 +876,7 @@ fn root_words(work: &Work<'_>, fstab: &[Value], open: &mut Named) -> Result<(), 
             return Err(Refusal::new("reference", text));
         };
         if name != own {
-            return Err(super::fs::disagree(
+            return Err(fs::disagree(
                 "the device of /",
                 (&work.called(&own), "/etc/fstab"),
                 (&work.called(&name), &what),
@@ -976,6 +1004,10 @@ impl<'a> Unmounted<'a> {
         let resolved = fstab.iter().filter(|l| l.get_str("resolves_to").is_some());
         let mut listed: BTreeSet<&str> = resolved.filter_map(|l| l.get_str("file")).collect();
         listed.extend(bound.clone().map(|l| l.file.as_str()));
+        for t in &work.trees {
+            let own = t.by_hand.iter().chain(t.through.keys());
+            listed.extend(own.map(|at| &at[..]));
+        }
 
         let rows = facts.mountlist.here().into_iter().flatten();
         let rows = rows.map(|r| (r.device.as_str(), r.mount.as_str(), r.format.as_str()));
@@ -984,17 +1016,33 @@ impl<'a> Unmounted<'a> {
         let df = facts.df.here().into_iter().flatten();
         let all = all.chain(df.map(|d| (d.device.as_str(), d.target.as_str(), d.kind.as_str())));
         let seen: BTreeSet<_> = all.clone().map(|(d, at, _)| (d, at)).collect();
+        // One that was hidden has no files, and one that has all that there is of a subvolume
+        // is told of with that.
+        let told = |d: &str, at: &str| {
+            let name = work.device(d);
+            let tree = work.trees.iter().find(|t| Some(&t.device) == name.as_ref());
+            let hidden = |t: &btrfs::Tree| t.hidden.iter().any(|(h, _)| h == at);
+            tree.is_some_and(|t| {
+                t.only.contains(btrfs::trim(at)) || (hidden(t) && !t.shown.contains_key(at))
+            })
+        };
         // At the place it has in the layout too: `mount --bind`, as snaps do it.
         let twice = |d: &str, at: &str| {
-            let c = work.device(d).and_then(|n| work.contents.get(&n));
-            let own = c.and_then(|c| c.mount.as_deref());
+            let Some(name) = work.device(d) else {
+                return false;
+            };
+            // Another place of a btrfs can have other files.
+            if let Some(t) = work.trees.iter().find(|t| t.device == name) {
+                return t.twice.contains_key(btrfs::trim(at));
+            }
+            let own = work.contents.get(&name).and_then(|c| c.mount.as_deref());
             own.is_some_and(|m| m != at && seen.contains(&(d, m)))
         };
         let mut out = Self::default();
         for (d, at, kind) in rows.chain(all).filter(|m| !listed.contains(m.1)) {
             let to = if share(d, kind) {
                 &mut out.shares
-            } else if !disk(d) {
+            } else if !disk(d) || told(d, at) {
                 continue;
             } else if twice(d, at) {
                 &mut out.again
@@ -1136,6 +1184,12 @@ fn elsewhere(work: &Work<'_>, target: &str) -> Option<(&'static str, String)> {
     let df = facts.df.here().into_iter().flatten();
     let df = df.map(|d| ("`df` in Mondo's log", &d.device, &d.target));
     let rows = facts.mountlist.here().into_iter().flatten();
+    // That of a btrfs is the place of its line in fstab, mounted or not.
+    let lines = || facts.fstab.here().into_iter().flatten();
+    let rows = rows.filter(|r| {
+        fs::format_of(facts, r) != btrfs::KIND
+            || !lines().any(|l| l.file == r.mount && fs::names(l, r))
+    });
     let rows = rows.map(|r| ("mountlist.txt", &r.device, &r.mount));
     let other = df.chain(rows).find(|(_, _, at)| *at == target);
     let (by, name) = other.and_then(|(by, d, _)| Some((by, work.device(d)?)))?;
@@ -1174,15 +1228,32 @@ fn mounts(work: &mut Work<'_>) -> Vec<Value> {
         }
         let path = format!("/storage/mounts/{}", out.len());
         work.marks.value(path, Whence::Log, "mount in Mondo's log");
-        out.push(
-            Obj::new()
-                .set("source", m.source.as_str())
-                .set("device", name)
-                .set("target", m.target.as_str())
-                .set("fstype", m.fstype.as_str())
-                .set("options", m.options.as_str())
-                .build(),
+        let root = btrfs::root_at(work, &name, &m.target);
+        let mut o = Obj::new()
+            .set("source", m.source.as_str())
+            .set("device", name)
+            .set("target", m.target.as_str())
+            .set("fstype", m.fstype.as_str())
+            .set("options", m.options.as_str());
+        o.put_some("root", root);
+        out.push(o.build());
+    }
+    for (name, at, options) in btrfs::not_shown(work, &out) {
+        let path = format!("/storage/mounts/{}", out.len());
+        work.marks.value(path, Whence::File, "/etc/fstab");
+        let lv = work.volumes.lvs.iter().find(|l| l.name == name);
+        let source = lv.map_or_else(
+            || format!("/dev/{name}"),
+            |l| format!("/dev/mapper/{}", l.dm_name),
         );
+        let mut o = Obj::new()
+            .set("source", source)
+            .set("device", name.as_str())
+            .set("target", at.as_str())
+            .set("fstype", work.contents[&name].kind.as_str())
+            .set("options", options);
+        o.put_some("root", btrfs::root_at(work, &name, &at));
+        out.push(o.build());
     }
     out
 }

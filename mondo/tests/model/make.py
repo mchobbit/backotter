@@ -1047,8 +1047,8 @@ def esp_grub_cfg(m, esp, folder):
     grub-install writes it (util/grub-install.c): it opens what GRUB's own directory is
     on, and has a name for the device only where that isn't a plain partition.  That
     directory is below /boot, or beside this file (`--boot-directory`: elementary's
-    installer).  Red Hat's is written by the installer, in other words; no real backup
-    had one yet."""
+    installer).  Red Hat's is written by the installer, in other words: as in the real
+    backup of fedora44-uefi."""
     files = {f["path"] for f in (esp.get("contents") or {}).get("files") or []}
     if folder + "/grub/grub.cfg" in files:
         on, here, opens, hint = m.devices.get(esp.get("device")) or {}, f"/{folder}/grub", "", ""
@@ -1058,6 +1058,9 @@ def esp_grub_cfg(m, esp, folder):
         hint = "" if hint.startswith("hd") else hint + " "
         here = "/grub" if any(x["target"] == "/boot" for x in m.mounts) else "/boot/grub"
     uuid = (on.get("content") or {}).get("uuid") or ""
+    if ((m.boot.get("grub") or {}).get("dir") or "").endswith("grub2"):
+        return (f"search --no-floppy --root-dev-only --fs-uuid --set=dev {uuid}\n"
+                f"set prefix=($dev){here}2\nexport $prefix\nconfigfile $prefix/grub.cfg\n")
     return (f"{opens}search.fs_uuid {uuid} root {hint}\nset prefix=($root)'{here}'\n"
             "configfile $prefix/grub.cfg\n")
 
@@ -1241,6 +1244,11 @@ def boot_files(m, t):
         order = [v for v in [first, *running, *versions] if v and v in images]
         t.add(folder + "/grub.cfg", grub_cfg(m, list(dict.fromkeys(order)), images))
         m.templates.append(f"the frame of {folder}/grub.cfg")
+        # Only where it says something of the file system.
+        noted = grub.get("grubenv") or {}
+        if noted.get("env_block"):
+            t.add(folder + "/grubenv", "# GRUB Environment Block\n" + "".join(
+                f"{k}={v}\n" for k, v in noted.items()) + "#" * 900)
     settings = grub.get("default_grub") or {}
     if settings:
         # The dump has the values in force, those of /etc/default/grub.d among them.

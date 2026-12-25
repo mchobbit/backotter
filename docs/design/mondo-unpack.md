@@ -167,7 +167,12 @@ The target [all `target` but the first]:
   only these;
 - with `--layout`: a file system of the layout's fstab that isn't mounted at its
   place in the target, or is of another type.  ext2 to ext4 count as one type,
-  and `noauto` lines count too, since `load` mounts them.
+  and `noauto` lines count too.  Only if the layout has `backup_sources`, `load` leaves those
+  out that weren't mounted during the backup, but for `/boot`, what is below it and an ESP,
+  and then they don't count.  The same for what `backup_sources` lists that was mounted by
+  hand: each of these `load` mounts (mondo-layout.md, "btrfs");
+- with `--layout`, a btrfs that shows another subvolume at its place than the layout has
+  there, by the mount table: its files would go into the wrong one.
 
 And last, once the target is known: a file system that the files don't fit on
 [`no_room`], "Room".
@@ -313,7 +318,8 @@ What is wrong with a file (its data, owner, mode, times, attributes) is wrong
 under each of its names, so each has its own line.
 
 Two names can be on two file systems of the target, when it's laid out
-otherwise than the source was.  Then the link can't be made (EXDEV).  Nor can
+otherwise than the source was, or in two subvolumes of a btrfs.  Then the link can't be made
+(EXDEV).  Nor can
 it on a file system without links (FAT: EPERM) or past the most one file can
 have (ext4: 65000, EMLINK).  The name then becomes a file of its own: the
 first one's data, its own header's metadata (star repeats the xattrs and ACLs
@@ -326,6 +332,12 @@ the second one's own slices could be damaged.
 Past the memory for all this ("Memory") a name isn't remembered.  A later one
 that finds no name then is `link_target`, though afio's and the big files'
 data are written.
+
+**A snapshot's files are no links to those it is of.**  They have the same inode numbers and
+often the same times, but another device number (real, `debian13-sv`).  afio's headers and
+slice 0 have that number, and `unpack` compares it; star makes its links itself and stores no
+such numbers (seen in one of its sets).  So each comes back as a file of its own.  Three tests
+have such a pair, one for afio, one for star and one for big files.
 
 Names in different sets are separate files in the backup and stay so.  afio
 records the link count, so a group with fewer names in its set than its count
@@ -417,7 +429,8 @@ something was mounted during the backup, Mondo saw the top directory of **that**
 and not the directory below it.  So a mount point comes back with the owner, the mode, the
 times and the attributes of what was mounted on it, its SELinux label among them.  This
 also goes for the mount points of what was left out (`-E`): of these Mondo saves the directory
-itself, only nothing that is in it.
+itself, only nothing that is in it.  And for btrfs: a subvolume's top directory gets what that
+subvolume had.
 
 Seen on `rocky10-old`, by its records and Mondo's lists.  Its own directories below the mounts
 had other labels or none:
@@ -447,6 +460,38 @@ doesn't say so, since nothing is missing from what the backup has.
 - **What helps**: `restorecon /mnt/work` on the restored system, which sets the label that
   the system's own rules have for that path; or a relabel of everything, `touch
   /.autorelabel` and a restart.  (Not run.)
+
+### What the kernel shows in a mount
+
+**Mondo saves what a mounted file system of the kernel's own shows, wherever its lists have
+it, and `unpack` restores that as ordinary directories, files, FIFOs, links and device
+nodes.**  Mondo goes by the path alone and never by what is mounted there (source,
+`libmondo-filelist.c`: the types that its `find` passes over, `rpc_pipefs` and `mqueue`
+among them, are only for the progress display).  So nothing of it is saved below the paths
+that Mondo never saves (mondo-layout.md, "Paths that Mondo leaves out"), and everything
+elsewhere.  The lists of the 20 whole backups kept from stages 2 and 3 have (seen):
+
+| Place | What is mounted | Backups | In the lists, beside the place itself |
+|---|---|---|---|
+| `/dev` | devtmpfs | 20 | 356 to 496 nodes, links and directories |
+| `/dev/pts` | devpts | 20 | `ptmx` |
+| `/dev/hugepages` | hugetlbfs | 18 | nothing |
+| `/dev/mqueue` | mqueue | 18 | nothing, but on `zorin18` with NILFS2: `nilfs-cleanerq-64771`, the queue of its cleaner, a file of 80 bytes |
+| `/var/lib/nfs/rpc_pipefs` | rpc_pipefs | 2, both Fedoras | 12: ten directories, the FIFO `gssd/clntXX/gssd` and the empty file `gssd/clntXX/info` |
+| `/proc`, `/sys`, `/run`, `/dev/shm`, `/tmp`, and what is mounted below them, such as `/run/rpc_pipefs` on Debian's family | | 20 | nothing |
+
+An image such as a snap goes by the same rule ("Mounted snaps").  From the source, not seen:
+so do a container's `overlay` and a FUSE such as `/var/lib/lxcfs`, if mounted at the time.
+
+- **What the source doesn't have**: these entries on the disk itself, below the mount.  The
+  place itself comes back as it was with the file system mounted (above):
+  `/var/lib/nfs/rpc_pipefs` with the time of the mount and the label `rpc_pipefs_t`, where the
+  directory below had an older time and `var_lib_nfs_t`.
+- **What that does**: nothing while the same is mounted there again, which hides it.  The
+  restored Fedoras mounted `rpc_pipefs` again and `zorin18` `/dev/mqueue` (seen, on their
+  consoles), and every system mounts `/dev`.  It takes a few inodes.  Where a system no longer
+  mounts it, these are plain files without a function and can be deleted (from knowledge).
+- Neither the page nor the report says so: `unpack` can't tell such a file from another.
 
 ## Mounted snaps
 
@@ -938,11 +983,12 @@ restore").  So this is found out before the first write, in two steps:
 | the map of its blocks, on ext2 and ext3 and on an ext4 without `extent` | the full one, for the blocks it has | no | as if it had no holes |
 | the list of its pieces elsewhere, for a file with holes | no | no | a piece for each block |
 | a directory, or a symbolic link of 60 bytes or more | one block | no | and two entries for each name |
-| an inode | on XFS and JFS, which make them among the data: 512 bytes, or what the layout says | there 256 bytes, or what the layout says | 4 KiB on btrfs, F2FS and what isn't known |
+| an inode | on XFS and JFS, which make them among the data: 512 bytes, or what the layout says.  F2FS: a block.  NILFS2: 256 bytes.  btrfs and what isn't known: 1 KiB | on XFS and JFS 256 bytes, or what the layout says; on F2FS a block | on NILFS2 512 bytes, on btrfs and what isn't known 4 KiB |
 | attributes and ACLs that don't fit the inode | no | no | blocks of their own |
 
 - An ext4 can keep a file of up to 1 KiB in its inode (`inline_data`).  With a layout it is
-  known whether it does; without one such files are left out of "at least".
+  known whether it does; without one such files are left out of "at least".  F2FS keeps one of
+  up to 3692 bytes in the block of its inode; "at most" has a block more for it.
 - FAT has no holes and no links: a file counts its length there, and each name is a copy.
 - A path that comes twice counts once.  A file counts as long as one of its names is left:
   when a later set replaces one of two, the data stay.
@@ -966,7 +1012,13 @@ So there are three answers for the bytes:
 |---|---|
 | "at least" is more than there is | `unpack` refuses [`no_room`], and has written nothing |
 | "at most" and 3 % more fit | nothing is said |
-| in between, or a file system that packs data or shares them (btrfs) | `unpack` says so on stderr and goes on.  A dry run has a note, `little_room` |
+| in between, or a file system that packs data, shares them (btrfs) or finds room later (NILFS2) | `unpack` says so on stderr and goes on.  A dry run has a note, `little_room` |
+
+**A btrfs is never said to be too small**, and to be large enough only when even "at most"
+fits, without an eighth of the free room, 3 GiB at the most, that its own tables may take.  Its
+text says why: "It can't be told beforehand: a btrfs can compress files, and then they take
+less; and what its own tables will take isn't known either".  On NILFS2 8 % of the free room
+is kept back in the same way, for its cleaner.
 
 **Inodes** are counted beside that: each file, directory, link and device once for all its
 names, against the free ones that `statfs` names.  ext4 has a fixed number of them, and a
@@ -974,7 +1026,8 @@ disk with very many small files can run out of them first; the copies of split h
 need more than the source had.  Too few for certain is `no_room` too, and a larger disk
 doesn't help by itself: bko-holt's `--fit` keeps the number.  The remedy is a file system
 made by hand with `mkfs.ext4 -N`, with a tenth more than needed, and `unpack --target` into
-it.  btrfs and FAT have no such number and say 0, which isn't compared.  On a tmpfs each further
+it.  btrfs and FAT have no such number and say 0, which isn't compared; nor is F2FS's, which
+is only its free blocks once more.  On a tmpfs each further
 name of a file takes one more (run), and counts.
 
 A test puts 6000 made up members, in any order and on two file systems, through the count
@@ -1037,6 +1090,9 @@ taken off (`new_holds` in `layout/room.rs`):
 | ext4 | the journal as `mke2fs` makes it, the inodes, 1 % and 1 MiB | 4096 blocks or 2 %, which it keeps from root too and doesn't tell |
 | ext2, ext3 | the same; ext2 has no journal | 1 MiB |
 | FAT | 2 % | one cluster, for its root |
+| btrfs | half of all, if data are kept twice | an eighth, 3 GiB at the most |
+| F2FS | nothing | the segments that its cleaner keeps, and 3 % for its tables.  From knowledge of `mkfs.f2fs`; `df` counts both as room |
+| NILFS2 | nothing | 8 % |
 
 `df`'s total counts only as far as the first column allows: an XFS made years ago can have a
 log of 10 MiB, and the new one has 64.  Measured on new file systems, on 2026-12-24, with
@@ -1058,8 +1114,9 @@ one, what `mke2fs` makes for a device of that size.
 
 **What "it fits" rests on**, since a disk is erased on it: the numbers of the table are
 upper bounds for ext2, ext3, ext4, XFS and FAT, and the 3 % are for what the file system
-itself adds.  For btrfs and F2FS the 4 KiB for each file are from knowledge of their trees,
-not run.  Two kinds can take more: an ext4 with `bigalloc` gives a file whole clusters, 64
+itself adds.  For btrfs, F2FS and NILFS2 all numbers are from knowledge, not run.  One
+measurement goes with them: 303,000 files copied onto a new NILFS2 took 7480 MiB, and 7752 on
+the source.  Two kinds can take more: an ext4 with `bigalloc` gives a file whole clusters, 64
 KiB as a rule, and an XFS made with `-n size=64k` gives a directory such blocks.  No layout
 from Mondo's records has them, so that is only for a target that was made by hand.
 
@@ -1110,6 +1167,20 @@ FAT keeps no owner, mode, link or xattr.  On a file system of that type
 system, not a line a file (`file_system_limit`), and times are compared to
 2 seconds.  A hard link becomes a copy ("Hard links").  A symbolic link, device or xattr that can't be made there is
 `not_created` or `xattr` as anywhere.
+
+**SELinux labels on an ESP.**  With SELinux the kernel shows one label for everything on a FAT,
+`dosfs_t`, which it takes from the policy at each mount.  Nothing of it is on the disk.
+`getfattr` sees it, so Mondo's list has it for each path, and FAT refuses it.  `unpack` then
+has a line for each path, and ends with exit 4 and "the restore is incomplete".  Seen on
+`fedora44-uefi`, 12 of them:
+
+```
+  /boot/efi/EFI/fedora/grub.cfg: security.selinux: Not supported (os error 95) (set 0)
+```
+
+Nothing is missing there: the restored system shows the label again as soon as it mounts the
+ESP (from knowledge; the comparison reads the ESP without SELinux).  Another attribute on FAT
+would be a real loss, though Linux's FAT has none (from knowledge).  Open: "Open points", 4.
 
 ## The report
 
@@ -1356,11 +1427,11 @@ VMs on chopin.  Four backups, all made by Mondo 3.2.2 itself:
 - star 1.6 no longer knows the `-xattr` Mondo 3.2.2 passes, so that backup
   was made through a wrapper that passes `-xattr-linux`.
 
-### Two more systems, on disks made by `layout`
+### Two more systems
 
-The same day, `ubuefi` and `rlvm`, each into file systems that `bko-holt load`
-had made on a blank disk from the layout of `bko-mondo layout` (mondo-layout.md,
-"Restored for real"):
+On disks made by `layout`.  The same day, `ubuefi` and `rlvm`, each into file systems that
+`bko-holt load` had made on a blank disk from the layout of `bko-mondo layout`
+(mondo-layout.md, "Restored for real"):
 
 | Backup | Sets | `unpack` | Target |
 |---|---|---|---|
@@ -1385,6 +1456,18 @@ only these differ:
 Everywhere else owners, modes, ACLs, capabilities, SELinux labels and all other
 attributes are the same, the root directory's too.
 
+One more difference of this kind is there on btrfs (2026-12-24, seen on `debian13-sv`):
+**the time of a place where something was mounted by hand**.  Where somebody
+had mounted a subvolume at `/srv/byhand`, the backup has the owner, the mode and the time of
+that subvolume's top, and `unpack` gives them to it.  Mondo never saw the directory below it.
+`load` makes that anew, and the restored system, which doesn't mount the subvolume, shows it:
+empty, of the time of the restore, `root`'s and with mode 755.  The report can't say so, since
+the backup doesn't know.  At a place that `load` passes over, since the backup has the files of
+that subvolume from its own place too, nothing is mounted: `unpack` makes the directory
+with the owner, mode and time of the subvolume's top, and the second copy of the files in it.
+A file with several names has them in two subvolumes then, so the names there are copies
+("Hard links").
+
 `rlvm`'s report said more than was true, now fixed: three sets were called
 damaged for the old bytes behind them ("Sets that star wrote twice"), though each
 of their files came back right, and the root's name in the two lists of set 0 was
@@ -1407,6 +1490,35 @@ source only in the kinds of things listed above, and in two of systemd's
 temporary directories under `/var/tmp`, gone from the source by the time its
 record was made.
 
+### btrfs, F2FS and NILFS2
+
+Stage 3 of mondo-testing.md.  Its six cells restored such systems, and each started: systemd
+`running`, both Fedoras with SELinux enforcing (seen).  Five pass; `zorin18` differs by one
+journal (mondo-testing.md, "Stage 3: what is built").  That was the program from before the
+review of 2026-12-24.  The user hasn't approved the output yet.
+
+- `unpack` writes to them as to any other file system; the subvolumes are made and mounted
+  by `load`.  Only the refusal of a wrong subvolume and the numbers of "Room" are new.
+- **The SELinux user of what the boot stage writes anew** (both Fedoras, seen).  `load`'s boot
+  stage makes the initramfs images again, and the loader entries in `/boot/loader/entries`.
+  They are new files, made in a rescue system without SELinux, so they have no label, and
+  `setfiles` gives them the policy's: `system_u:object_r:boot_t:s0`.  Three images and three
+  entries had `unconfined_u:object_r:boot_t:s0` on the source, as whatever `root` installs in
+  a session has.  The type is the same, and by that the targeted policy decides (from
+  knowledge).  Files the stage doesn't write anew keep what they had, the kernels beside them
+  `unconfined_u` too.  Any restore by `bko-holt` on such a system does this, not only Mondo's.
+- What Mondo saved from mounted file systems of the kernel's, `rpc_pipefs` and `mqueue`, comes
+  back as files: "What the kernel shows in a mount".
+- The labels of an ESP can't be set, and need not be: "FAT".
+- The property `btrfs.compression` is in Mondo's attribute list (real, `debian13-sv`).  The
+  lists come after all files, so from an afio set the files are packed as the mount options
+  say, and the property holds for what is written later.  star's own come earlier: below.
+- Which files btrfs packs isn't as on the source, though the mount options are: that goes by
+  the kernel that writes.  The contents are the same (seen; the numbers are in
+  mondo-testing.md, "Stage 3: what is built").
+- NILFS2 has no attributes and no ACLs.  Its lists have none, and that is no loss.
+- `chattr +C` is an inode flag, which no archive has: lost, as all of them.
+
 ### Changed on 2026-12-24
 
 A restore writes two things differently.  The user decided on both on 2026-12-24.  The
@@ -1418,15 +1530,16 @@ output was compared by `fsmeta.py` in VMs ("Holes"), and the user approved it th
 2. A big file from ext2 or ext3 whose block count shows a hole behind the file system's own
    blocks gets its holes back.
 
-Nothing else changed.  The three trial backups were unpacked by the program before and
-after, as root on Linux 6.19 (arm64): the Debian 12 one and `ubuefi` onto ext4, `rlvm` onto
-XFS.  Their 42,757, 142,267 and 51,647 paths are the same in names, types, contents
-(`sha256`), length, blocks, holes, owner, mode, times, links, link groups and every
-attribute, and so are the reports, but for the new words of the note `made_sparse`.  None of
-the three has a file that the two changes are about.
-They were unpacked again, by the program before and after the last block of a file was
-rounded up and the count of "Room" was redone: identical trees and reports (but for the
-time and the directory's name in them), and the same number of free blocks and inodes, but for one block
+Nothing else changed that is written.  (Stage 3 adds a refusal, for a btrfs that shows
+another subvolume than the layout has: "Refusals".)  The three trial backups were unpacked
+by the program before and after, as root on Linux 6.19 (arm64): the Debian 12 one and
+`ubuefi` onto ext4, `rlvm` onto XFS.  Their 42,757, 142,267 and 51,647 paths are the same in
+names, types, contents (`sha256`), length, blocks, holes, owner, mode, times, links, link
+groups and every attribute, and so are the reports, but for the new words of the note
+`made_sparse`.  None of the three has a file that the two changes are about. They were
+unpacked again, by the program before and after the last block of a file was rounded up and
+the count of "Room" was redone: identical trees and reports (but for the time and the
+directory's name in them), and the same number of free blocks and inodes, but for one block
 of `ubuefi`'s `/`, the file system's own.
 
 ### Changed since the first approval
@@ -1450,7 +1563,7 @@ ACL are empty.  Restored whole there, before and after, its 51,648 paths are the
 same in contents, owner, mode, times, blocks, links and every attribute, and the
 attributes, `security.*` and XFS's `trusted.*` too, are the source's.
 
-Not proven yet: other `trusted.*` attributes than XFS's; a btrfs target (there
+Not proven yet: other `trusted.*` attributes than XFS's; a btrfs, F2FS or NILFS2 target (on btrfs
 a directory's `btrfs.compression`, which star stores, is set before its files
 are made, and they may take it over: from knowledge of btrfs, not run); lzma and
 xz sets made by Mondo; star 1.5's own sets; other distributions and Mondo
@@ -1465,3 +1578,8 @@ versions; i386's slice 0 from a real machine.
 2. ia64, and slice 0 from Mondo before 512-byte names: refused until someone
    has a sample.
 3. Whether the image carries the three programs (above).
+4. One note instead of a line for each path where a FAT refuses `security.selinux` ("FAT"), as
+   for owners and modes there (`file_system_limit`).  It's right, since the backup's label was
+   never on the disk, and it would make a Fedora with UEFI end with exit 0 if nothing else is
+   wrong.  Only for this attribute, on this file system, with this error.  It changes the
+   report and the exit status, not what is written.  Not built.

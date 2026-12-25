@@ -76,7 +76,7 @@ pub(super) fn judge(ours: &Value, dump: &Value, more: &[Gap]) -> Judged {
     in_sectors_of(ours, &mut dump);
     let said = Said::of(ours);
     let mut kinds = BTreeSet::new();
-    every_kind(ours, "", &mut kinds);
+    every_kind(ours, String::new(), &mut kinds);
     let mut out = Judged::default();
     let word = |v: Option<&Value>| {
         let t = v.map_or("-".into(), Value::compact);
@@ -156,7 +156,7 @@ pub(super) fn judge(ours: &Value, dump: &Value, more: &[Gap]) -> Judged {
                 "the dump has the superblock's count, which is old while it is mounted; the log \
                  has `df`'s",
             );
-        } else if let Some(k) = never(&c, &kinds) {
+        } else if let Some(k) = never(ours, &c, &kinds) {
             out.never.insert(k);
             found.class = Class::Gap("no layout has such a value");
         } else if let Some(g) = GAPS.iter().chain(more).find(|e| fits(e, &c)) {
@@ -305,17 +305,51 @@ pub(super) fn never_had() -> impl Iterator<Item = &'static str> {
 }
 
 /// The entry of `NEVER` or `ORDINARY` for C, a value that isn't among the
-/// KINDS that the layout has.
-fn never(c: &Change, kinds: &BTreeSet<String>) -> Option<&'static str> {
-    if c.new.is_some() || kinds.contains(&c.kind) {
+/// KINDS that the layout OURS has.
+fn never(ours: &Value, c: &Change, kinds: &BTreeSet<String>) -> Option<&'static str> {
+    let (own, of) = own_kind(ours, c);
+    if c.new.is_some() || kinds.contains(&own) {
         return None;
     }
     let kind = short(&c.kind);
+    // With the type of file system that alone has it so.
+    let typed = kind.replace("content/", &format!("{}/", of.unwrap_or_default()));
+    let is = |k: &str| k == kind || k == typed;
     let old = c.old.as_ref().map(Value::compact);
-    let ordinary = |e: &&(&str, &str)| e.0 == kind && old.as_deref() == Some(e.1);
+    let ordinary = |e: &&(&str, &str)| is(e.0) && old.as_deref() == Some(e.1);
     let mut never = NEVER.iter().flat_map(|e| e.1.split(' '));
     let ordinary = ORDINARY.iter().find(ordinary).map(|e| e.0);
-    never.find(|k| *k == kind).or(ordinary)
+    never.find(|k| is(k)).or(ordinary)
+}
+
+/// The type of the file system or the mount V: what an ext4 has says nothing of what
+/// an XFS should.
+fn type_of(v: &Value) -> Option<&str> {
+    let mount = v.get_str("fstype");
+    let content = v.get("uuid").and_then(|_| v.get_str("type"));
+    mount.or_else(|| content.filter(|t| !t.contains('-')))
+}
+
+/// The kind of C as `every_kind` has it, and the type of what it is of.
+fn own_kind<'a>(ours: &'a Value, c: &Change) -> (String, Option<&'a str>) {
+    let (mut v, mut kind, mut of) = (Some(ours), String::new(), None);
+    for step in c.path.split('/').skip(1) {
+        of = v.and_then(type_of);
+        let list = v.is_some_and(|v| v.as_array().is_some());
+        kind = one_step(&kind, of, if list { "*" } else { step });
+        v = v.and_then(|v| v.at(&[step]));
+    }
+    // One that a list lacks has the list's path.
+    if c.kind.ends_with("/*") && !kind.ends_with("/*") {
+        kind.push_str("/*");
+    }
+    (kind, of)
+}
+
+/// The kind of what is at STEP in a thing of KIND, a file system of the type OF.
+fn one_step(kind: &str, of: Option<&str>, step: &str) -> String {
+    let of = of.map_or_else(String::new, |t| format!("<{t}>"));
+    format!("{kind}{of}/{step}")
 }
 
 /// A value that is another one than in the layout it is held against.
@@ -350,6 +384,7 @@ fn name_of(v: &Value) -> Option<String> {
         "version",
         "number",
         "start_extent",
+        "uuid",
     ];
     dm.map(Into::into).or_else(|| {
         let of = |k: &&str| v.get(k).filter(|v| !v.is_null());
@@ -405,7 +440,8 @@ pub(super) fn walk(
             return;
         }
         // In which order the features are listed means nothing.
-        let same = kind.ends_with("/content/features") && words(n) == words(o);
+        let list = ["/content/features", "/content/compat_ro_features"];
+        let same = list.iter().any(|l| kind.ends_with(l)) && words(n) == words(o);
         if same || n.compact() == o.compact() {
             return;
         }
@@ -750,7 +786,7 @@ fn beside(said: &Said, c: &Change, used: &BTreeSet<&str>) -> bool {
             let names = parts.filter_map(|p| p.get_str("name")).collect();
             (names, "whether the machine had more disks")
         }
-        "/storage/mounts/*" => {
+        "/storage/mounts/*" | "/storage/backup_sources/*" => {
             let names: Vec<&str> = old.get_str("device").into_iter().collect();
             (names, "whether something was mounted")
         }
@@ -791,6 +827,8 @@ pub(super) const NEVER: [(&str, &str); 8] = [
          table/sector_size content/size_bytes content/usage \
          content/version content/revision content/format_version content/version_flags \
          content/vg_name content/vg_uuid content/device_size /storage/swaps/*/device \
+         /storage/btrfs/*/label /storage/btrfs/*/features /storage/btrfs/*/mounted_subvolumes \
+         /storage/btrfs/*/default_subvolume/path /storage/btrfs/*/default_subvolume/top_level \
          /storage/swaps/*/size_bytes /storage/mounts/*/size_bytes /storage/topology \
          /os/pretty_name /boot/loader/evidence \
          /storage/lvm/volume_groups/*/logical_volumes/*/active_device",
@@ -802,7 +840,9 @@ pub(super) const NEVER: [(&str, &str); 8] = [
          part/mounted_at part/matches_kernel table/backup_header table/primary_header_ok \
          table/problems table/backup_at_end content/free_inodes content/state \
          content/has_errors content/bad_pages content/mkfs_time content/last_mounted_on \
-         content/creator_os /storage/mounts/*/available_bytes /storage/mounts/*/used_bytes \
+         content/creator_os content/bytes_used content/generation /storage/btrfs/*/mounted \
+         /storage/btrfs/*/default_subvolume/gen /boot/cmdline/storage/rootflags \
+         /storage/mounts/*/available_bytes /storage/mounts/*/used_bytes \
          /storage/mounts/*/devno /storage/mounts/*/root /storage/mounts/*/super_options \
          /storage/swaps/*/used_bytes /boot/efi/boot_current /boot/efi/loader_interface \
          /boot/efi/shim_variables /os/kernel_version /boot/cmdline/raw /boot/cmdline/words \
@@ -858,11 +898,12 @@ pub(super) const NEVER: [(&str, &str); 8] = [
          content/inodes_per_group content/sectors_per_track \
          content/journal_inode content/label_sector content/last_page content/log_blocks \
          content/metadata_areas content/oem_name content/reserved_gdt_blocks \
-         content/root_cluster content/total_sectors content/log_incompat_features",
+         content/root_cluster content/total_sectors content/log_incompat_features \
+         content/segments content/segment_count",
     ),
     (
         "new, and a note says so or nothing goes by it",
-        "part/uuid content/hash_seed",
+        "part/uuid content/hash_seed content/device",
     ),
     (
         "none here; where there is one the backup is refused, or a note names it",
@@ -874,7 +915,7 @@ pub(super) const NEVER: [(&str, &str); 8] = [
 /// What a layout never has either, but `load` or the tool it runs makes: with
 /// this value, unless told another one.  Mondo doesn't record any of these, so
 /// a machine with another value gets this one.
-pub(super) const ORDINARY: [(&str, &str); 21] = [
+pub(super) const ORDINARY: [(&str, &str); 27] = [
     ("table/entry_count", "128"),
     ("table/entry_size", "128"),
     ("content/errors_behavior", r#""continue""#),
@@ -896,6 +937,12 @@ pub(super) const ORDINARY: [(&str, &str); 21] = [
     ("content/fats", "2"),
     ("content/media", r#""0xf8""#),
     ("content/reserved_sectors", "32"),
+    ("content/num_devices", "1"),
+    ("content/stripe_size", "4096"),
+    ("nilfs2/inode_size", "128"),
+    ("f2fs/blocks_per_segment", "512"),
+    ("content/segments_per_section", "1"),
+    ("content/sections_per_zone", "1"),
 ];
 
 /// KIND as `NEVER` and `ORDINARY` have it.
@@ -969,6 +1016,10 @@ pub(super) fn as_layout(mut dump: Value) -> Value {
             parts.into_iter().flatten().for_each(unmounted);
         }
     }
+    trees(&mut dump);
+    if dump.str_at(&["os", "version_codename"]) == Some("") {
+        set(&mut dump, "/os/version_codename", Value::Null);
+    }
     // GRUB's `en@quot.mo` looks like a mail address, so the dumps of the corpus
     // have seven files of one name.
     let esps = dump.at_mut(&["boot", "esps"]);
@@ -994,6 +1045,51 @@ pub(super) fn as_layout(mut dump: Value) -> Value {
         set(m, "/options", all.join(","));
     }
     dump
+}
+
+/// Each btrfs of DUMP as a layout has it: its subvolumes by their path from the top
+/// level, and without what says how it was used, or that nobody can turn off.
+fn trees(dump: &mut Value) {
+    const TOP: &str = "<FS_TREE>/";
+    const NOT: [&str; 5] = [
+        "mixed_backref",
+        "big_metadata",
+        "compress_zstd",
+        "default_subvol",
+        "free_space_tree_valid",
+    ];
+    let all = dump.at_mut(&["storage", "btrfs"]);
+    for b in all.and_then(Value::as_array_mut).into_iter().flatten() {
+        let list = b.at_mut(&["subvolumes"]).and_then(Value::as_array_mut);
+        for s in list.into_iter().flatten() {
+            let path = s.get_str("path").unwrap_or_default();
+            let path = path.strip_prefix(TOP).unwrap_or(path).to_string();
+            set(s, "/path", path);
+        }
+    }
+    let mut of = |list: &str| {
+        let all = dump.at_mut(&["storage", list]);
+        for d in all.and_then(Value::as_array_mut).into_iter().flatten() {
+            unlisted(d, &NOT);
+            let parts = d.at_mut(&["partitions"]).and_then(Value::as_array_mut);
+            parts.into_iter().flatten().for_each(|p| unlisted(p, &NOT));
+        }
+    };
+    of("disks");
+    of("dm_devices");
+}
+
+/// The btrfs on D, a dump's device, without the features in NOT.
+fn unlisted(d: &mut Value, not: &[&str]) {
+    if d.str_at(&["content", "type"]) != Some("btrfs") {
+        return;
+    }
+    for key in ["features", "compat_ro_features"] {
+        let list = d.at_mut(&["content", key]).and_then(Value::as_array_mut);
+        if let Some(all) = list {
+            all.retain(|f| !f.as_str().is_some_and(|f| not.contains(&f)));
+        }
+    }
 }
 
 /// Where OURS has a disk of OLD with sectors of another size, which is a
@@ -1046,13 +1142,14 @@ fn unmounted(d: &mut Value) {
     }
 }
 
-/// The kind of every value in V.
-pub(super) fn every_kind(v: &Value, at: &str, out: &mut BTreeSet<String>) {
-    out.insert(at.into());
+/// The kind of every value in V, with the types of file systems.
+fn every_kind(v: &Value, at: String, out: &mut BTreeSet<String>) {
+    let of = type_of(v);
     for (k, v) in v.as_object().into_iter().flatten() {
-        every_kind(v, &format!("{at}/{k}"), out);
+        every_kind(v, one_step(&at, of, k), out);
     }
     for v in v.as_array().into_iter().flatten() {
-        every_kind(v, &format!("{at}/*"), out);
+        every_kind(v, one_step(&at, None, "*"), out);
     }
+    out.insert(at);
 }

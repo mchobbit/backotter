@@ -1,6 +1,6 @@
-//! Signs of encryption, ZFS, btrfs and RAID, in every source that can have
-//! one.  No layout has any of these: a sign nobody looks at gives a plain disk
-//! where an encrypted one was.
+//! Signs of encryption, ZFS and RAID, in every source that can have one.  No
+//! layout has any of these: a sign nobody looks at gives a plain disk where an
+//! encrypted one was.  Of a btrfs on several devices: `btrfs::alone`.
 
 use super::conf::Cmdline;
 use super::facts::Facts;
@@ -8,13 +8,13 @@ use super::fdisk::{Disk, PartKind};
 use super::grubcfg::GrubFacts;
 use super::mountlist::{MountRow, RowSize};
 use super::refuse::{GRUB_LINES, bad_format, can_make, command_lines, needed, words};
-use super::{Found, fs, volumes};
+use super::{Found, btrfs, fs, volumes};
 use crate::entry::show;
 use crate::report::Refusal;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Encryption, ZFS, btrfs and RAID, by every source that can be read.
+/// Encryption, ZFS and RAID, by every source that can be read.
 pub(super) fn check(facts: &Facts) -> Result<(), Refusal> {
     let seen = Seen::of(facts);
     seen.luks()?;
@@ -367,17 +367,24 @@ impl<'a> Seen<'a> {
         if self.facts.names.kept.contains_key("etc/zfs/zpool.cache") {
             return on("a pool (/etc/zfs/zpool.cache is there)", "zfs");
         }
-        for fs in ["zfs", "btrfs"] {
-            // A pool is no device, so what is below its mount point counts as
-            // files of the file system above.
-            let mut uses = self.uses.iter();
-            let u = uses.find(|u| (u.needed || fs == "zfs") && u.format == fs);
-            if let Some(u) = u {
-                return on(&show(u.mount.as_bytes()), fs);
-            }
-            if let Some(m) = self.module(&[fs]) {
-                return on(&format!("/boot (grub.cfg loads {m})"), fs);
-            }
+        // A pool is no device, so what is below its mount point counts as files of
+        // the file system above.
+        if let Some(u) = self.uses.iter().find(|u| u.format == "zfs") {
+            return on(&show(u.mount.as_bytes()), "zfs");
+        }
+        if let Some(m) = self.module(&["zfs"]) {
+            return on(&format!("/boot (grub.cfg loads {m})"), "zfs");
+        }
+        // GRUB reads one that no record has.
+        let known = self.uses.iter().any(|u| u.format == btrfs::KIND);
+        if let Some(m) = self.module(&[btrfs::KIND]).filter(|_| !known) {
+            return Err(Refusal::new(
+                btrfs::KIND,
+                format!(
+                    "grub.cfg loads GRUB's module {m}, so that /boot is on a btrfs, but no other \
+                     record has one"
+                ),
+            ));
         }
         let zfs = |k: &PartKind| matches!(k, PartKind::Gpt(n) if n.contains("ZFS"));
         if let Some(p) = self.unused(zfs) {

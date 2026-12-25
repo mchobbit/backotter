@@ -506,6 +506,24 @@ Notes (5):
         assert!(got.lines().all(|l| l.chars().count() <= WIDTH), "{got}");
     }
 
+    /// Without a name for people the first line has the ID and the version, also where the
+    /// name's line is empty.
+    #[test]
+    fn an_empty_name_is_no_name() {
+        let mut f = deb();
+        let first = |f: &Facts| of(f).lines().next().unwrap().to_string();
+        assert!(first(&f).starts_with("Backup of deb12: Debian GNU/Linux 12 (bookworm), made"));
+        let mut all = Vec::new();
+        for name in [None, Some(""), Some("  ")] {
+            let os = here(&mut f.os_release);
+            os.remove("PRETTY_NAME");
+            os.extend(name.map(|n| ("PRETTY_NAME".to_string(), n.to_string())));
+            all.push(first(&f));
+        }
+        let want = "Backup of deb12: debian 12, made Tue Dec 22 06:19:58 AM UTC 2026";
+        assert_eq!(all, [want; 3]);
+    }
+
     #[test]
     fn the_uuids_are_in_the_rows_where_there_is_room() {
         let row = |uuid: &str| ["vda1", "1 GiB", "Linux", "vfat", "/boot", uuid].map(Into::into);

@@ -42,6 +42,9 @@ const LINKED_MAX: usize = 1 << 20;
 /// Files up to this long can be in the inode itself.
 const INLINE: u64 = 1 << 10;
 
+/// F2FS keeps files up to this long in their inodes, at most.
+const F2FS_INLINE: u64 = 3692;
+
 /// An ext inode holds a symbolic link up to this long.
 const FAST_LINK: usize = 59;
 
@@ -175,14 +178,14 @@ fn volumes<'a>(mounts: &'a [Mount], places: &[Place]) -> Vec<(&'a Mount, Volume,
             ..v
         };
         let holds = Holds {
-            bytes: free.bytes,
+            bytes: free.bytes - v.kept(free.bytes),
             most: if v.takes_all() {
                 free.bytes.saturating_add(v.made())
             } else {
                 u64::MAX
             },
-            files: free.files,
-            most_files: free.files,
+            files: v.inodes(free.files),
+            most_files: v.inodes(free.files),
         };
         all.push((m, v, holds));
     }
@@ -256,11 +259,18 @@ fn judge(
     }
     let lacks = lacks.join(".  And ");
     if fits == Fits::Unsure {
-        return Ok(Some(format!("the files may not fit on {name}: {lacks}")));
+        let why = if v.is_btrfs() {
+            format!(".  It can't be told beforehand: {BTRFS}")
+        } else {
+            String::new()
+        };
+        return Ok(Some(format!(
+            "the files may not fit on {name}: {lacks}{why}"
+        )));
     }
     let remedy = match place {
         _ if files => more_inodes(&v.show(), need.files),
-        Some(p) => p.remedy(Some(gain(need, p.holds.bytes))),
+        Some(p) => p.remedy(Some(gain(need, p.holds.bytes, v))),
         None => "restore into a larger one.  `bko-mondo check --layout FILE` says what makes it \
                  larger"
             .into(),
@@ -271,6 +281,10 @@ fn judge(
     );
     Err(Refusal::new("no_room", text))
 }
+
+/// Why nobody can say what a btrfs has room for.
+pub(crate) const BTRFS: &str = "a btrfs can compress files, and then they take less; and what its own \
+                                tables will take isn't known either";
 
 /// A file system that files are to go to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,6 +316,10 @@ enum Way {
     Fat,
     /// In memory.
     Tmpfs,
+    /// Each has a block of its own, with room for a small file too, as on F2FS.
+    Nodes,
+    /// NILFS2: nothing is written over, and a cleaner makes room later.
+    Log,
     /// All small things are in trees that are full to nobody knows what degree.
     Trees,
 }
@@ -319,7 +337,7 @@ impl Volume {
                 256
             },
             inode_least: 256,
-            packs: kind == "ext4",
+            packs: matches!(kind, "ext4" | "f2fs"),
             map: matches!(kind, "ext2" | "ext3"),
         }
     }
@@ -330,6 +348,8 @@ impl Volume {
             "xfs" | "jfs" => Way::Among,
             "vfat" | "msdos" | "exfat" => Way::Fat,
             "tmpfs" => Way::Tmpfs,
+            "f2fs" => Way::Nodes,
+            "nilfs2" => Way::Log,
             _ => Way::Trees,
         }
     }
@@ -346,10 +366,38 @@ impl Volume {
         all.join(" and ")
     }
 
-    /// Whether a file takes all the room that its data have.  Some can pack them, or have
-    /// two files share them.
+    /// Whether a file takes all the room that its data have, and there is no more than
+    /// `statfs` says.  Some can pack them, or have two files share them, and a cleaner can
+    /// find more.
     fn takes_all(&self) -> bool {
-        self.way() != Way::Trees
+        !matches!(self.way(), Way::Log | Way::Trees)
+    }
+
+    /// Whether it is one of which nobody can say what it has room for: `BTRFS`.
+    pub(crate) fn is_btrfs(&self) -> bool {
+        self.kind == "btrfs"
+    }
+
+    /// What of so many FREE bytes may not be for files.
+    pub(crate) fn kept(&self, free: u64) -> u64 {
+        const GIB: u64 = 1 << 30;
+        match self.way() {
+            // It gives room to data or to its trees in pieces of up to a GiB, and the trees
+            // have all twice.
+            Way::Trees if self.is_btrfs() => (free / 8).min(3 * GIB),
+            // It keeps 5 % for its cleaner, and has a list of all blocks.
+            Way::Log => free / 100 * 8,
+            _ => 0,
+        }
+    }
+
+    /// How many inodes there are where `statfs` says N.  F2FS counts its free blocks.
+    fn inodes(&self, n: u64) -> u64 {
+        if self.way() == Way::Nodes {
+            u64::MAX
+        } else {
+            n
+        }
     }
 
     /// What each file, directory or link takes for itself: at least, about, and at most.
@@ -357,8 +405,11 @@ impl Volume {
         match self.way() {
             Way::Among => [self.inode_least, self.inode, self.inode],
             Way::Apart | Way::Fat | Way::Tmpfs => [0; 3],
-            // F2FS has a block for each.  btrfs has some hundred bytes, twice.
-            Way::Trees => [0, 0, 4096],
+            Way::Nodes => [self.block; 3],
+            // An inode has 128 bytes.
+            Way::Log => [0, 256, 512],
+            // btrfs has some hundred bytes, twice.
+            Way::Trees => [0, 1024, 4096],
         }
     }
 
@@ -377,8 +428,9 @@ impl Volume {
         match self.way() {
             Way::Apart if bytes > self.inode.saturating_sub(160) => blocks(bytes),
             Way::Among if bytes > self.inode / 5 => blocks(bytes).saturating_add(self.block),
+            Way::Nodes if bytes > 150 => blocks(bytes),
             Way::Trees => bytes.saturating_mul(2),
-            Way::Apart | Way::Among | Way::Fat | Way::Tmpfs => 0,
+            Way::Apart | Way::Among | Way::Fat | Way::Tmpfs | Way::Nodes | Way::Log => 0,
         }
     }
 
@@ -400,14 +452,20 @@ impl Volume {
             What::Dir | What::Full | What::Long => (1, 0, 0),
             What::File => {
                 let whole = held.len.div_ceil(self.block);
-                let least = if self.packs && held.len <= INLINE {
-                    0
-                } else {
-                    held.blocks
-                };
+                let nodes = self.way() == Way::Nodes;
+                let inline = if nodes { F2FS_INLINE } else { INLINE };
+                let packed = self.packs && held.len <= inline;
+                let least = if packed { 0 } else { held.blocks };
+                if nodes && packed {
+                    return own_in_node(self.block, held.blocks);
+                }
                 let per = self.block / 4;
                 let (map, most) = if self.map {
                     (map_blocks(held.blocks, per), map_blocks(whole, per))
+                } else if matches!(self.way(), Way::Nodes | Way::Log) {
+                    let (few, each) = if nodes { (870, 1000) } else { (6, 200) };
+                    let of = |n: u64| if n > few { n.div_ceil(each) + 2 } else { 0 };
+                    (of(held.blocks), of(whole))
                 } else if held.blocks < whole {
                     // Each block can be a piece of its own, at most 16 bytes in a list.
                     (0, held.blocks.saturating_mul(16).div_ceil(self.block) + 1)
@@ -432,6 +490,18 @@ impl Volume {
     }
 }
 
+/// What a file that F2FS keeps in its inode takes: that BLOCK, and the BLOCKS of its data
+/// if it isn't kept there after all.
+fn own_in_node(block: u64, blocks: u64) -> Need {
+    Need {
+        likely: block,
+        least: block,
+        most: block.saturating_mul(1 + blocks),
+        files: 1,
+        least_files: 1,
+    }
+}
+
 /// What a name so LONG takes in its directory, at most: blocks of names can be half
 /// empty, and XFS has a second list of them.
 fn in_directory(long: usize) -> u64 {
@@ -444,7 +514,7 @@ pub struct Need {
     /// All that is counted: the blocks of the files, of the directories and of the long
     /// symbolic links, and the inodes where those take room for data.
     pub likely: u64,
-    /// No ext, XFS or FAT can do with less.
+    /// No ext, XFS, FAT or F2FS can do with less.
     pub least: u64,
     /// With what the directories and attributes can take, and the file system for each
     /// file.
@@ -1379,8 +1449,11 @@ pub(crate) mod tests {
             ("ext4", 0, 0, 0),
             ("vfat", 0, 0, 0),
             ("tmpfs", 0, 0, 0),
-            ("btrfs", 0, 0, 4096),
-            ("f2fs", 0, 0, 4096),
+            ("btrfs", 0, 1024, 4096),
+            ("f2fs", 4096, 4096, 4096),
+            ("nilfs2", 0, 256, 512),
+            // One that nobody thought of.
+            ("reiserfs", 0, 1024, 4096),
         ] {
             let mut room = Room::new(vec![volume(kind, &[""])]);
             put(&mut room, "f", 0, &[1; 100]);
@@ -1394,6 +1467,53 @@ pub(crate) mod tests {
         }
         // Twice an entry of ext4's or XFS's, with its number and the list of them.
         assert_eq!((in_directory(1), in_directory(255)), (50, 558));
+    }
+
+    /// F2FS has a block for each file, with room for a small one in it.
+    #[test]
+    fn a_small_file_on_f2fs_takes_one_block() {
+        let need = |len: usize| {
+            let mut room = Room::new(vec![Volume {
+                at: vec![Vec::new()],
+                ..Volume::new("f2fs", 4 * KIB)
+            }]);
+            put(&mut room, "f", 0, &vec![1; len]);
+            let need = room.needs().next().unwrap();
+            let names = in_directory(1);
+            [need.likely, need.least, need.most - names].map(|n| n / (4 * KIB))
+        };
+        assert_eq!(need(100), [1, 1, 2]);
+        assert_eq!(need(3692), [1, 1, 2]);
+        assert_eq!(need(3693), [2, 2, 2]);
+        assert_eq!(need(40_000), [11, 11, 11]);
+        // With so many blocks others have to list them.
+        assert_eq!(need(870 * 4096), [871, 871, 871]);
+        assert_eq!(need(871 * 4096), [875, 872, 875]);
+    }
+
+    /// btrfs can hold more than it shows, and NILFS2 finds room later: neither ever makes a
+    /// `No` of its own, nor a `Yes` with what they keep.
+    #[test]
+    fn what_a_file_system_keeps_for_itself_is_no_room() {
+        const GIB: u64 = 1 << 30;
+        let kept = |kind: &str, n: u64| Volume::new(kind, 4096).kept(n);
+        assert_eq!(kept("btrfs", 8 * GIB), GIB);
+        assert_eq!(kept("btrfs", 800 * GIB), 3 * GIB);
+        assert_eq!(kept("nilfs2", 100 * GIB), GIB * 8);
+        for kind in ["ext4", "xfs", "vfat", "tmpfs", "f2fs", "jfs"] {
+            assert_eq!(kept(kind, 100 * GIB), 0, "{kind}");
+        }
+        let sure = |kind: &str| Volume::new(kind, 4096).takes_all();
+        assert_eq!(
+            ["btrfs", "nilfs2", "f2fs", "ext4"].map(sure),
+            [false, false, true, true]
+        );
+        // F2FS says how many nodes there may be by its free blocks.
+        let inodes = |kind: &str| Volume::new(kind, 4096).inodes(5);
+        assert_eq!(
+            ["btrfs", "nilfs2", "f2fs", "ext4"].map(inodes),
+            [5, 5, u64::MAX, 5]
+        );
     }
 
     #[test]
@@ -1582,6 +1702,7 @@ pub(crate) mod tests {
         assert_eq!([most("xfs", 40), most("xfs", 100)], [0, 8192]);
         assert_eq!(most("xfs", 5000), 12_288);
         assert_eq!([most("btrfs", 40), most("tmpfs", 9000)], [160, 0]);
+        assert_eq!([most("f2fs", 40), most("f2fs", 200)], [0, 4096]);
     }
 
     #[test]
@@ -1684,6 +1805,7 @@ pub(crate) mod tests {
         let m = Mount {
             at: rel("."),
             dev: Vec::new(),
+            root: b"/".into(),
             fstype: "ext4".into(),
             dir: std::fs::File::open("/").unwrap(),
             fat: false,
@@ -1715,6 +1837,19 @@ pub(crate) mod tests {
                     bytes), and up to 11 MiB (11534336 bytes) with their directories and \
                     attributes, and 11 MiB (11534336 bytes) are free";
         assert_eq!(close, want);
+        // Of a btrfs nobody can say it.
+        let v = volume("btrfs", &[""]);
+        let holds = Holds {
+            bytes: MIB,
+            most: u64::MAX,
+            files: u64::MAX,
+            most_files: u64::MAX,
+        };
+        let text = judge(&m, &v, holds, need, None).unwrap().unwrap();
+        assert!(
+            text.ends_with(&format!("are free.  It can't be told beforehand: {BTRFS}")),
+            "{text}"
+        );
         let text = of(20 * MIB, 999).unwrap_err().text;
         let start = "the files don't fit on / and /srv (ext4): they are 1000 files, directories \
                      and links, and 999 inodes are free.";

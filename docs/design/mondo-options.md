@@ -196,7 +196,8 @@ snapshot of the 3.3 branch) and checked first against one real backup, a Debian
 12 guest's ("The trial by hand", below), then against five more: three of that
 guest in other formats, one of Ubuntu 24.04 and one of Rocky Linux 10
 (mondo-unpack.md, "Results").  All are 3.2.2's.  What none of them had is still
-from the source alone: btrfs, md, lzma, tape and the 3.3 branch, for example.
+from the source alone: tape and the 3.3 branch, for example.  Of btrfs, F2FS, NILFS2 and md
+there are real records since (mondo-testing.md), but no restore.
 
 ### How it fits bko-holt
 
@@ -238,7 +239,7 @@ In `all.tar.gz`, under `tmp/`:
   name and device, number of file sets, whether the backup is differential.
 - `i-want-my-lvm`: LVM as the commands that would make it.
 - `create-btrfs-subvol`, `mount-btrfs-subvol`: btrfs subvolumes, again as
-  commands.
+  commands.  Only 3.3 writes them.  3.2.2 has nothing about subvolumes (source and real).
 - `filelist.full.gz`, `biggielist.txt`: every file, and the big ones.
 
 md RAID is recorded only as an old-style `etc/raidtab`, which Mondo makes from
@@ -282,6 +283,8 @@ is preferred to `i-want-my-lvm`.
 
 Neither that file nor the two btrfs scripts is ever run.  They are parsed,
 and a line that isn't understood stops the restore with that line shown.
+(The btrfs scripts aren't read yet: `layout` knows no backup of 3.3's, and takes subvolumes
+from fstab, the log and the loader.  mondo-layout.md, "btrfs".)
 
 UUIDs and labels are put back wherever Mondo recorded them, so fstab and the
 boot loader still match.
@@ -352,7 +355,20 @@ apply:
 - Holes in files of up to 64 MiB, but for what star saved as sparse.  Larger files get
   theirs back, though one that was on ext4 not always one of a few KiB (mondo-unpack.md,
   "Holes").  The contents are the same; the file takes the room of a full one.
-- Inode flags such as immutable.
+- Inode flags such as immutable, and btrfs's `chattr +C`.  A swap file on btrfs needs that
+  one, and has to be made anew.
+- What only btrfs has: that a directory was a subvolume or a snapshot, if nothing mounted it;
+  what lay beside the subvolumes in a top level that nothing mounted;
+  that one was read-only; which one was the default; quotas; data that files shared.  A
+  snapshot below `/` comes back as one more copy, a subvolume that no directory leads to not
+  at all (real, `debian13-sv`).  The setting for compression does come back, with the mount
+  options, and with the property `btrfs.compression`, which is an attribute (real).  Which
+  files are packed doesn't: the kernel that writes them decides that for each file anew
+  (mondo-testing.md, "Stage 3: what is built").
+- The UUID that a btrfs's device has of its own: it is new.  The file system's UUID, which
+  fstab and GRUB go by, is the old one.
+- NILFS2's checkpoints and snapshots.  It has no attributes and no ACLs, so there are none to
+  lose.
 - What a swap file held.  It comes back as Mondo read it, and the system wrote on into it
   without changing its time, so it can differ from the source's at the same time and
   length (`neon24`, `/swapfile`).  Nothing reads it again: swap starts empty.
@@ -363,7 +379,8 @@ apply:
   the file is never backed up.
 - Mondo's layout code handles neither LUKS nor ZFS.  The first version refuses
   such a backup with a message (open question 14).
-- Files that changed while Mondo ran are as Mondo caught them.
+- Files that changed while Mondo ran are as Mondo caught them.  What was deleted after Mondo
+  had made its list, by a clean-up of the system's own for example, is there again.
 
 The judge has to know this too.  Such a restore is compared with what the
 backup holds, not with the source machine, and is never counted as a
@@ -415,13 +432,15 @@ Workarounds the trial needed, none of which changes the format:
 
 Not covered by this trial: UEFI, GPT, LVM, star, bzip2, lzop, several media,
 SELinux and other distributions, which have been tried since (mondo-unpack.md,
-"Results"); btrfs, md, lzma and older versions of Mondo, which haven't.
+"Results"); md, lzma and older versions of Mondo, which haven't; and btrfs, of which only the
+records have been read (mondo-testing.md, "Stage 3").
 
 ### First version
 
 Linux, BIOS and UEFI; ext2/3/4, XFS, FAT and swap, on plain partitions or
 LVM; full backups on ISO files, a network share or a Mondo USB stick; afio
-and star; every compressor Mondo offers.  btrfs and md RAID come next.
+and star; every compressor Mondo offers.  Since 2026-12-24 `layout` also takes btrfs on one
+device, F2FS and NILFS2 (restored in VMs, the output not approved yet).  md RAID comes next.
 
 Refused with a message: tape, differential backups (they need the full one
 first), LUKS, ZFS and other operating systems.  A CD or DVD set can be read
@@ -468,7 +487,8 @@ Restoring Mondo backups is separate and needs none of the steps above:
    and results in mondo-layout.md).  Three real backups restored onto blank
    disks with it, and all three booted.
 4. `bko-store scan` and bko-rescue's screens.
-5. btrfs, encrypted disks, then md RAID, in the stages of mondo-testing.md.
+5. btrfs (built, and restored in VMs), encrypted disks, then md RAID, in the stages of
+   mondo-testing.md.
 
 ## Open questions
 

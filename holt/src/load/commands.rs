@@ -3775,10 +3775,19 @@ fn leaf(
 const VDEV: &str = "ZFS vdev ";
 const UNKNOWN: &str = " isn't a device the layout knows";
 
-/// The paths of the imported pool P's vdevs that `Builder::pool` refuses the
-/// plan for, as LAYOUT has no such device: asked of what it asks.  The dump
-/// says so of those on a disk it left out (`crate::other::freebsd`).
-pub(crate) fn unknown_vdevs(layout: &Layout, p: &Value) -> Vec<String> {
+/// `Builder::pool`'s problems with the classes of vdev of pool NAME (P) that
+/// version 1 doesn't make.
+fn unmade_classes(name: &str, p: &Value) -> Vec<String> {
+    ["special", "dedup"]
+        .iter()
+        .filter(|k| p.at(&["vdevs", k]).is_some_and(|v| !v.is_null()))
+        .map(|k| format!("ZFS pool {name} has {k} vdevs; version 1 doesn't make them"))
+        .collect()
+}
+
+/// What `Builder::pool` refuses the plan for of the imported pool P's vdevs,
+/// whatever the targets: asked of what it asks.
+pub(crate) fn vdev_refusals(layout: &Layout, p: &Value) -> Vec<String> {
     let mapping = Mapping::default();
     let names = Names {
         layout,
@@ -3789,11 +3798,18 @@ pub(crate) fn unknown_vdevs(layout: &Layout, p: &Value) -> Vec<String> {
     let mut probs = vec![];
     let root = p.at(&["vdevs", "vdevs"]).and_then(Value::as_object);
     let root = root.and_then(|o| o.first()).and_then(|(_, r)| r.get("vdevs"));
-    let more = ["logs", "l2cache", "spares"].map(|k| p.at(&["vdevs", k]));
+    let more = ["logs", "l2cache", "spares", "special", "dedup"].map(|k| p.at(&["vdevs", k]));
     for t in root.into_iter().chain(more.into_iter().flatten()) {
         vdev_words(&names, t, "", &mut vec![], &mut vec![], &mut probs, &mut vec![]);
     }
+    probs.extend(unmade_classes(&s(p, "name").unwrap_or_default(), p));
     probs
+}
+
+/// The paths of those that LAYOUT has no device for.  The dump says so, of
+/// those on a disk it left out too (`crate::other::freebsd`).
+pub(crate) fn unknown_vdevs(layout: &Layout, p: &Value) -> Vec<String> {
+    vdev_refusals(layout, p)
         .iter()
         .filter_map(|t| t.strip_prefix(VDEV)?.strip_suffix(UNKNOWN))
         .map(str::to_string)
@@ -3882,7 +3898,8 @@ pub(crate) enum LabelPool<'a> {
     Aux,
     /// One of POOLS.
     Imported,
-    /// Another pool than this one of POOLS, which has its name.
+    /// Another pool than this one of POOLS, which has its name; or than one
+    /// that --leave-out-disk took (`left_out_namesake`, `Layout::drop_pools`).
     Namesake(&'a Value),
     /// None of POOLS: the dump has none of its settings or datasets, so
     /// load refuses it.
@@ -3891,7 +3908,7 @@ pub(crate) enum LabelPool<'a> {
 
 /// By GUID where both have one: a stale exported pool of the same name (an
 /// earlier install's rpool) isn't the imported one (audit zfs-3).
-pub(crate) fn label_pool<'a>(l: &Value, pools: &'a [Value]) -> LabelPool<'a> {
+pub(crate) fn label_pool<'a>(l: &'a Value, pools: &'a [Value]) -> LabelPool<'a> {
     if aux_label(l) {
         return LabelPool::Aux;
     }
@@ -3905,7 +3922,8 @@ pub(crate) fn label_pool<'a>(l: &Value, pools: &'a [Value]) -> LabelPool<'a> {
     if pools.iter().any(is) {
         return LabelPool::Imported;
     }
-    pools.iter().find(|q| named(q)).map_or(LabelPool::NotImported, LabelPool::Namesake)
+    let namesake = pools.iter().find(|q| named(q)).or_else(|| l.get("left_out_namesake"));
+    namesake.map_or(LabelPool::NotImported, LabelPool::Namesake)
 }
 
 /// The label records of the dump's ZFS section ZFS that `Builder::items`
@@ -7501,13 +7519,7 @@ impl Builder<'_> {
                 twice.iter().map(|d| d.as_str()).collect::<Vec<_>>().join(", ")
             ));
         }
-        for k in ["special", "dedup"] {
-            if p.at(&["vdevs", k]).is_some_and(|v| !v.is_null()) {
-                probs.push(format!(
-                    "ZFS pool {name} has {k} vdevs; version 1 doesn't make them"
-                ));
-            }
-        }
+        probs.extend(unmade_classes(&name, p));
         self.problems.extend(probs);
         let mut a = vec![
             "zpool".to_string(),

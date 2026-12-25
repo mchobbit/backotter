@@ -127,6 +127,31 @@ pub fn roles_on(st: &Value, d: &super::layout::Disk) -> Vec<&'static str> {
         .collect()
 }
 
+/// `dump`'s warnings for the report V of a `SteamOS` system: each other disk in
+/// use (a Steam Deck's SD card), whose files aren't in the backup, with the
+/// option that answers it; none where load leaves them all in
+/// (`steamos_layout_problems`).
+pub(crate) fn dump_warnings(v: &Value) -> Vec<(String, Option<&'static str>)> {
+    let layout = of(v).and_then(|_| super::layout::Layout::from_json(v.clone()).ok());
+    let Some((st, layout)) = of(v).zip(layout) else {
+        return Vec::new();
+    };
+    let used = layout.disks.iter().filter(|d| d.used);
+    let (system, others): (Vec<_>, Vec<_>) = used.partition(|d| !roles_on(st, d).is_empty());
+    let names = |l: &[&super::layout::Disk]| l.iter().map(|d| d.name.clone()).collect();
+    let (system, others): (Vec<String>, Vec<String>) = (names(&system), names(&others));
+    let stuck = super::unbacked::cant_leave_out(&layout, &others, &system).is_some();
+    let accept = (!stuck).then_some("--leave-out-disk");
+    let only = system.join(" --only-disk ");
+    let said = others.iter().map(|n| {
+        let unless = accept.map_or_else(String::new, |a| {
+            format!(" unless it is told to leave that disk out ({a} {n})")
+        });
+        (format!("SteamOS: disk {n} isn't the system's, so its files are not in the backup, and a restore would leave it empty: load refuses this layout{unless}; a dump with --only-disk {only} doesn't list it"), accept)
+    });
+    said.collect()
+}
+
 /// Slot X's boot record's own loader, as the dump found it: the value, and
 /// whether it was a program on that slot's efi partition (None: the record
 /// names none, or the dump is from before bko-holt looked).
@@ -711,7 +736,7 @@ impl Builder<'_> {
         if !others.is_empty() && !system.is_empty() {
             let names: Vec<String> = others.iter().map(|(n, _)| n.clone()).collect();
             let what: Vec<&str> = others.iter().map(|(_, d)| d.as_str()).collect();
-            let stuck = self.cant_leave_out(&names, &system);
+            let stuck = super::unbacked::cant_leave_out(self.layout, &names, &system);
             let tree = "the eight SteamOS partitions only";
             let text = self.images_text("SteamOS", tree, &others, stuck.as_deref());
             let text = text.unwrap_or_else(|| {

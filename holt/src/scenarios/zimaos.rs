@@ -2013,7 +2013,7 @@ fn zimaos_a_pools_disk() {
         .unwrap();
     assert_eq!(accept, &None);
     assert!(
-        said.ends_with("bko-holt load refuses this layout; dump again with --only-disk vda"),
+        said.ends_with("bko-holt load refuses this layout; load can't leave it out, as a ZFS pool's vdev is on sdk: dump again with --only-disk vda"),
         "{said}"
     );
     // With one that can be left out, there is a choice.

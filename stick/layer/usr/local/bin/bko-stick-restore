@@ -634,12 +634,14 @@ for p in d.get("problems") or []:
     # disks is on any of them.
     images = [i for i in p.get("images") or [] if isinstance(i, dict)]
     on = lambda i: i.get("disks") if isinstance(i.get("disks"), list) and i.get("disks") else ds
+    # Without disks, one that leaving a disk out does not answer (a ZFS pool to
+    # accept empty): the next may name some.
     if ds:
         print((os or "system") + "\t" + " ".join(ds) + ("\t" + named([i.get("name") for i in images]) if images else ""))
         for x in ds:
             if any(x in on(i) for i in images):
                 print(x + "\t" + named([i.get("name") for i in images if x in on(i)]))
-    break' "$doc" "$LAYOUT_NAME" 2>>"$LOG") || return 0
+        break' "$doc" "$LAYOUT_NAME" 2>>"$LOG") || return 0
     [[ -n $line ]] || return 0
     IFS=$'\t' read -r os names image <<<"${line%%$'\n'*}"
     for n in $names; do

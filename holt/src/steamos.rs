@@ -445,16 +445,6 @@ pub(crate) fn find(disks: &[Value]) -> Option<(String, Vec<Role>, Vec<String>)> 
     None
 }
 
-/// Those of ROLES that are partitions of the disk D (a dump's).
-fn on_disk<'a>(d: &'a Value, roles: &'a [Role]) -> impl Iterator<Item = &'a Role> {
-    d.get("partitions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|p| p.get("name").and_then(Value::as_str))
-        .filter_map(|n| roles.iter().find(|r| r.dev == n))
-}
-
 /// F(BASE) with ROLE readable at BASE: where the running system mounts it,
 /// else a read-only mount of dump's own (unless `MAY_MOUNT` is false: an
 /// update is running), removed after, which reads its current state and
@@ -731,39 +721,6 @@ pub(crate) fn read(
             ),
             None,
         );
-    }
-    // Another disk in use (a Steam Deck's SD card): not in the backup.
-    let system = disks
-        .iter()
-        .find(|d| on_disk(d, &roles).next().is_some())
-        .and_then(|d| d.get("name").and_then(Value::as_str))
-        .unwrap_or("the system's");
-    for d in disks.iter().filter(|d| {
-        !crate::rawpart::unmapped_kind(d)
-            && ["partition_table", "content"]
-                .iter()
-                .any(|k| d.get(k).is_some_and(|v| !v.is_null()))
-            && on_disk(d, &roles).next().is_none()
-    }) {
-        let n = d.get("name").and_then(Value::as_str).unwrap_or("?");
-        // (load leaves out no disk with a pool's label: `Layout::leave_out_disks`.)
-        let zfs = std::iter::once(d)
-            .chain(
-                d.get("partitions")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten(),
-            )
-            .any(|x| x.at(&["content", "type"]).and_then(Value::as_str) == Some("zfs_member"));
-        let (unless, accept) = if zfs {
-            (String::new(), None)
-        } else {
-            (
-                format!(" unless it is told to leave that disk out (--leave-out-disk {n})"),
-                Some("--leave-out-disk"),
-            )
-        };
-        sys.warn_refused(format!("SteamOS: disk {n} isn't the system's, so its files are not in the backup, and a restore would leave it empty: load refuses this layout{unless}; a dump with --only-disk {system} doesn't list it"), accept);
     }
     // An update running: dump makes no mounts of its own (RAUC writes the
     // other slot's partitions raw); the plan refuses such a dump anyway.

@@ -1116,7 +1116,7 @@ fn files_at_an_unmounted_fstab_place_go_back() {
     const HAS: &str = "the backup has them; ";
     let back = |disk: &str, then: &str| {
         format!(
-            "what the backup has under /srv/data is the filesystem below's own, and goes back there; the restored system mounts {disk} there, as fstab says, and those files are {then}"
+            "what the backup has under /srv/data is as a rule the filesystem below's own, and goes back there; the restored system mounts {disk} there, as fstab says, and those files are {then}"
         )
     };
     let by_itself = "on sdl1, which it doesn't mount at /srv by itself";

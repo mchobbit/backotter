@@ -40,6 +40,7 @@ mod in_place;
 mod layers;
 mod lost_halves;
 mod net;
+mod partly;
 
 /// The plan's notes that a filesystem comes back with nothing in it
 /// (`not_restored`).
@@ -4830,7 +4831,7 @@ fn a_hidden_disk_gets_nothing_of_what_was_at_fstabs_place_for_it() {
     let n = hidden_notes(&b);
     let start = "sdk1: WARNING: its ext4 \"old\" is made anew, EMPTY: it was mounted at /srv, with ";
     assert!(n.len() == 1 && n[0].text.starts_with(start), "{n:?}");
-    let says = "fstab's /data (sdk1) wasn't mounted, as fstab spells it, when the source was dumped: the backup has none of its files, so it is made empty and not mounted for the restore; what the backup has under /data is the filesystem below's own, and goes back there; the restored system mounts sdk1 there, as fstab says, and those files are then below it, on sda1";
+    let says = "fstab's /data (sdk1) wasn't mounted, as fstab spells it, when the source was dumped: the backup has none of its files, so it is made empty and not mounted for the restore; what the backup has under /data is as a rule the filesystem below's own, and goes back there; the restored system mounts sdk1 there, as fstab says, and those files are then below it, on sda1";
     assert!(b.notes.iter().any(|n| n == says), "{:#?}", b.notes);
 }
 

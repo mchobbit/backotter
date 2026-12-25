@@ -320,7 +320,7 @@ impl UnmountedLine {
     /// What it says of what the backup has at its place, of what is below that.
     fn goes_back(&self) -> String {
         let at = &self.at;
-        format!("what the backup has under {at} is the filesystem below's own, and goes back there")
+        format!("what the backup has under {at} is as a rule the filesystem below's own, and goes back there")
     }
 }
 

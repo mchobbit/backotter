@@ -4239,10 +4239,17 @@ pub fn build_with(
     // (Calamares's /crypto_keyfile.bin beside a `none`), each tried on a
     // copy of the header and recorded with its key slot (crate::lukskeys).
     {
-        let hook = crate::keyboard::encrypt_hook_key(sys)
+        // The initramfs's own key files: mkinitcpio's encrypt hook's, and
+        // dracut's `install_items` one (an `rd.luks.key=` path: the
+        // record must hold it with its slot, load's `untabbed_key` takes
+        // it over /crypto_keyfile.bin).
+        let keys: Vec<String> = crate::keyboard::encrypt_hook_key(sys)
             .filter(|k| k.get("present").and_then(Value::as_bool) == Some(true))
-            .and_then(|k| k.get("file").and_then(Value::as_str).map(str::to_string));
-        crate::lukskeys::record(sys, &mut [&mut disks, &mut md, &mut dm], &crypttab, hook.as_deref());
+            .and_then(|k| k.get("file").and_then(Value::as_str).map(str::to_string))
+            .into_iter()
+            .chain(crate::keyboard::dracut_key_file(sys))
+            .collect();
+        crate::lukskeys::record(sys, &mut [&mut disks, &mut md, &mut dm], &crypttab, &keys);
     }
     // OpenRC's dmcrypt (gentoo-finish.md GF6a): its entries resolved as
     // crypttab's are, each key file's presence (one on remdev='s

@@ -180,7 +180,7 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   EndeavourOS, Manjaro, Garuda Linux, BigLinux, Alpine Linux 3, AerynOS, Solus 4, Void Linux (also on a ZFS root with ZFSBootMenu, its boot environments), Chimera Linux,
   Parrot OS 7 (any 7.x, Debian 13 trixie underneath; its Calamares install, LUKS1 with /boot inside, btrfs @ and @home; docs/design/parrot.md),
   KaOS (dinit, dracut, Limine; docs/design/kaos.md), Obarun Linux (66, mkinitcpio, GRUB; docs/design/obarun.md),
-  Gentoo Linux, PikaOS 4, Kali Linux, KDE Linux (its testing edition, RootFSv3 with etc-mstack only, `src/sysupdate.rs`,
+  Gentoo Linux, MocaccinoOS (luet, mocaccino-dracut, GRUB from a LUKS1 root), PikaOS 4, Kali Linux, KDE Linux (its testing edition, RootFSv3 with etc-mstack only, `src/sysupdate.rs`,
   docs/design/kde-linux.md), SteamOS 3 (any 3.x; its two A/B slots, `src/steamos.rs`,
   docs/design/steamos.md), GNOME OS 51 (its systemd-sysupdate A/B `/usr`,
   erofs on dm-verity, as raw GPT partitions, `src/sysupdate/gnomeos.rs`;
@@ -614,6 +614,41 @@ hand, then `--only boot`.
   `cryptdevice=` names by its device whose source header had two keyslots
   or more.  Not written for `sd-encrypt`, a
   `cryptkey=` on a device, or with no `cryptdevice=`.
+- `boot.initramfs.dracut_key`, with dracut only: a key file dracut's
+  `install_items` carries into the initramfs (/crypto_keyfile.bin, or
+  `rd.luks.key=`'s path when it names no key device) for the containers
+  the boot entries name by `rd.luks.uuid=` or `rd.luks.name=UUID=`:
+  `file`, `present`, `luks_uuid` (each UUID, `luks-` taken off) and,
+  with the file there and the dump run as root (not under --sysroot),
+  `opens` (each UUID whose LUKS device the dump found and crypttab gives
+  no key as load reads it, by the open mapping's name or `UUID=`, nothing
+  tried there; a key file that isn't plain, a link on its path, empty or
+  over 8 MiB, is tried nowhere, null and a warning: true where the
+  dump's one read-only test of the file there, `cryptsetup open
+  --test-passphrase --verbose --key-file=FILE DEVICE`, the same that
+  `content.key_files` records, opened a key slot no token holds, false
+  on its exit 2, null where it tried and the answer isn't known, a dump
+  warning saying why).  dracut's configuration is read as
+  dracut reads it (/etc/dracut.conf, then /etc/dracut.conf.d and
+  /usr/lib/dracut/dracut.conf.d sorted together, /etc shadowing).
+  MocaccinoOS's Calamares writes crypttab's key field as `none`, puts
+  /crypto_keyfile.bin in the LUKS1 root's second keyslot and in
+  `install_items`; `load` gives that keyslot back as for `encrypt_key`,
+  for each container under / so named that `opens` says the key file
+  opened; with `opens` false or null, or no `opens` (an older dump, no
+  root), a note and none.
+  Where `content.key_files` names the file too, that keyslot goes back
+  as the record says (its number, its cost): one keyslot either way.
+- `boot.initramfs.mocaccino_dracut`, on MocaccinoOS (os-release's
+  `ID=mocaccinoos`, which wins over its /etc/gentoo-release): whether
+  /usr/bin/mocaccino-dracut is there; `load` remakes its
+  /boot/initramfs-TYPE-ARCH-K with it.  `boot.initramfs.mocaccino_dracut_conf`,
+  with /etc/mocaccino-dracut.conf there: which of mocaccino-dracut's
+  variables it names (`source` where it sources a file or runs eval; null
+  when unreadable); `load` refuses one that can move or rename the images.
+  Its generator is `dracut`, and `boot.packages` are luet's (`luet search
+  --installed --quiet .`, as root, on a private copy of luet's database:
+  luet opens it read-write).
 - `boot.gentoo`, on Gentoo only: `chost` (the CHOST most packages were
   built for) and `split_usr` (/bin not a link into /usr); with
   installkernel's `bls` layout, `bls` (the ESP the entries were read on,

@@ -2,7 +2,7 @@
 """Rehearse BackShot1 in QEMU: the real scripts, the way the laptop will run them.
 
 Usage: bs1-qemu.py TEST_IMG GUEST_DIR TOOLS_DIR WORK_DIR [--port N] [--nic-slot2] [--reformat MOUNT=TYPE]... [--load-wipes] [--bystander] [--rolog DIR]
-                   [--rest-repo URL [--rest-password FILE]] [--detach [--ssh-drop]] [--adopted]
+                   [--rest-repo URL [--rest-password FILE]] [--detach [--ssh-drop]] [--adopted] [--luks-grub] [--source-probe FILE]
 
 TEST_IMG is an image from "make-img.sh --test".  GUEST_DIR is a UEFI test guest
 (vms/ubuntu26-uefi), attached as NVMe with its writes in WORK_DIR.  TOOLS_DIR has
@@ -112,6 +112,12 @@ own first boot (and an attended run's restored boots) on the serial console
 (omarchy/type-luks-passphrase.py: Plymouth asks on the screen), at 25, 50
 and 80 s or --luks-type-at's seconds (KDE Linux's rehearsal: none during
 systemd-boot's menu, whose keys are hot keys).
+--luks-grub, for GRUB that opens /boot from LUKS and asks first, on the
+serial console (MocaccinoOS: docs/design/mocaccino.md): console-boot.py
+answers GRUB there, and with --luks-monitor the keyboard's rounds start
+only once GRUB's console says a key slot opened ("Slot N opened"), for an
+initramfs that may ask again behind Plymouth; the source's first boot and
+the restored boots are waited for 900 s, not 420.
 --strip-embedded-key first takes a guest's own key file out of crypttab and
 the initramfs (gentoo-systemd, chimera-uefi), so it asks like the A100.
 --luks-delays S,S,... are the seconds after power-on at which --luks-monitor
@@ -132,6 +138,12 @@ from it with nothing typed (--luks-typed then answers only (c) and an
 attended run's restored boots); this run's first bs1-adopt is a second
 one, which must change none of the LUKS files, and the source's boot must
 say UNLOCK=drive.
+
+--source-probe FILE: a shell script, run as root on the source before
+"bs1-backup --preflight" and again after bs1-backup; each line it prints
+goes into the log as "probe before: LINE" or "probe after: LINE", for the
+caller to compare (mocaccino-bootstrap-qemu.sh: luet's database untouched
+by the dump, no copy of it left in /run/bko-holt).
 
 --nic-slot2 puts the network card in PCI slot 2, ahead of the USB controller,
 where vm-run puts it (enp0s2, not enp0s4), for a guest whose firewall names
@@ -353,6 +365,15 @@ def abroot_pick(menu):
 # The entry the firmware booted through, from efivarfs (no efibootmgr needed).
 NVBOOT = os.path.join(HERE, "..", "..", "holttest1d", "nvboot-efivars.sh")
 TYPE_LUKS = os.path.join(HERE, "..", "..", "omarchy", "type-luks-passphrase.py")
+# --luks-grub with --luks-monitor: the keyboard typer (the rest of the
+# arguments) waits, up to 300 s, for GRUB's console ($1) to say a key slot
+# opened, so no key lands in GRUB's own prompt; then its rounds, after these
+# delays, for an initramfs that asks behind Plymouth (mocaccino-bootstrap-
+# qemu.sh's typer_after_grub).
+AFTER_GRUB = (r'end=$(($(date +%s) + 300)); '
+              r"""until grep -qaE 'Slot [0-9]+ opened' "$1" 2>/dev/null || [ "$(date +%s)" -ge "$end" ]; do sleep 2; done; """
+              r'shift; exec "$@"')
+GRUB_KEYS_DELAYS = (10, 20, 30, 45, 60, 90, 120, 160)
 # --strip-embedded-key: crypttab's key files become none, and leave the
 # initramfs (dracut's install_items, cryptsetup-initramfs's KEYFILE_PATTERN)
 # and the disk; the initramfs is remade as bko-holt load would.  Plain sh, and
@@ -1104,6 +1125,8 @@ def main():
     ap.add_argument("--earlier-restore", action="store_true", help="back up a system that shows it was restored once before (its /var/log/bko-holt)")
     ap.add_argument("--luks-typed", action="store_true", help="the guest asks for its LUKS passphrase at boot: answer its first boot")
     ap.add_argument("--luks-monitor", action="store_true", help="with --luks-typed: type it on the keyboard through QEMU's monitor (Plymouth: omarchy)")
+    ap.add_argument("--luks-grub", action="store_true", help="with --luks-typed: GRUB asks first on the serial console (console-boot.py); with --luks-monitor the keyboard waits for GRUB's \"Slot N opened\" (mocaccino)")
+    ap.add_argument("--source-probe", metavar="FILE", help="a shell script run as root on the source before the preflight and after bs1-backup; its lines logged as 'probe before: ' and 'probe after: '")
     ap.add_argument("--luks-delays", metavar="S,S,...", default="25,50,80", help="with --luks-monitor: when to type, in seconds after power-on (default 25,50,80)")
     ap.add_argument("--deepin-unlock", action="store_true", help="deepin: bs1-adopt as by default, so that the drive's key unlocks it (hands-free), not with BS1_DEEPIN_UNLOCK=no; needs --luks-typed --luks-monitor too")
     ap.add_argument("--luks-type-at", type=lambda s: tuple(float(x) for x in s.replace(",", " ").split()), metavar="'S S ...'",
@@ -1137,6 +1160,13 @@ def main():
         ap.error("--luks-delays: seconds, like 25,50,80")
     typed_at = tuple(int(x) for x in a.luks_delays.split(","))
     os.makedirs(a.work, exist_ok=True)
+    # GRUB's own unlock (its software PBKDF2 and AES) before Linux even
+    # starts: a first answer takes longer.
+    up_s = 900 if a.luks_grub else 420
+    probe_script = None
+    if a.source_probe:
+        with open(a.source_probe) as f:
+            probe_script = f.read()
     dirty = rolog_targets(os.path.join(a.rolog, "targets.tsv")) if a.rolog else []
     if a.rolog and sorted(t["target"] for t in dirty) != sorted(ROLOG_AT):
         sys.exit(f"--rolog: want the targets {' '.join(ROLOG_AT)} in {a.rolog}/targets.tsv")
@@ -1326,6 +1356,10 @@ def main():
             return Vm(cmd, log)
         print(f"  ({name}: the passphrase is typed when asked)", flush=True)
         if a.luks_monitor:
+            if a.luks_grub:
+                # GRUB on the serial console first, then the keyboard.
+                typer = ["sh", "-c", AFTER_GRUB, "sh", log, sys.executable, TYPE_LUKS, sock, passfile, *map(str, GRUB_KEYS_DELAYS)]
+                return Vm([sys.executable, CONSOLE_BOOT, log, passfile, "--", *cmd], f"{w}/console-{name}.wrapper.log", typer, lambda: ssh_banner(a.port))
             delays = delays or a.luks_type_at or typed_at
             return Vm(cmd, log, [sys.executable, TYPE_LUKS, sock, passfile, *map(str, delays)], lambda: ssh_banner(a.port))
         return Vm([sys.executable, CONSOLE_BOOT, log, passfile, "--", *cmd], f"{w}/console-{name}.wrapper.log")
@@ -1411,7 +1445,7 @@ def main():
     # --adopted: the drive opens it, nothing typed (checked below: UNLOCK=drive).
     vm = boot("source", [internal_disk(internal, True), usb_drive], a.luks_typed and not a.adopted)
     root = Ssh(key, a.port, "root")
-    if not root.up(vm.proc):
+    if not root.up(vm.proc, timeout=up_s):
         vm.stop()
         sys.exit("the source guest never answered")
     if a.strip_embedded_key:
@@ -1560,6 +1594,14 @@ def main():
         if fails:
             return failed(vm)
 
+    def source_probe(when):
+        """--source-probe's script on the source, its lines logged."""
+        if probe_script is None:
+            return
+        _, out = root.run(probe_script, 300)
+        for ln in out.splitlines():
+            print(f"probe {when}: {ln}", flush=True)
+
     def mdns_up():
         end = time.monotonic() + 60
         while time.monotonic() < end:
@@ -1621,6 +1663,7 @@ def main():
         print("== rolog: the dirty filesystems, before the preflight", flush=True)
         rolog_state(root, dirty, "before the preflight")
         loops = rolog_left(root)
+    source_probe("before")
     rc, out = root.show("bash /mnt/bs1-backup/backshot1/bs1-backup --preflight")
     check(rc == 0, "bs1-backup --preflight passes")
     if dirty:
@@ -1711,6 +1754,7 @@ def main():
                 check(out.strip() == t["token"], f"the snapshot holds {ROLOG_AT[t['target']]}/{t['file']} with its token: {out.strip()[:80] or 'nothing'}")
             rolog_state(root, dirty, "after bs1-backup")
             rolog_left(root, loops)
+    source_probe("after")
     root.run("umount /mnt/bs1-backup; " + POWEROFF)
     vm.wait_off()
     if dirty:
@@ -1797,7 +1841,7 @@ def main():
         # pool.  On ostree / is a composefs overlay, and the disk is /sysroot's
         # (not on deepin, whose / is the disk's).
         # On EasyOS / is an overlay: the working partition's (EASYOS_ROOT).
-        up = root.up(vm.proc, f"r=/; [ -e /run/ostree-booted ] && [ ! -e {DEEPIN_STATUS} ] && r=/sysroot; {EASYOS_ROOT}findmnt -no FSTYPE $r | grep -qx zfs || lsblk -snlo NAME \"$(findmnt -n -o SOURCE $r | sed 's/\\[.*//')\" | grep -qx {dev}")
+        up = root.up(vm.proc, f"r=/; [ -e /run/ostree-booted ] && [ ! -e {DEEPIN_STATUS} ] && r=/sysroot; {EASYOS_ROOT}findmnt -no FSTYPE $r | grep -qx zfs || lsblk -snlo NAME \"$(findmnt -n -o SOURCE $r | sed 's/\\[.*//')\" | grep -qx {dev}", up_s)
         check(up, "the restored system boots " + ("by itself" if a.bios else "from the disk's removable-media loader, as the source did," if by_firmware else "from NVRAM") + " and answers")
         if up:
             check(host_key_is_pinned(), "the restored system presents the fixed host key")

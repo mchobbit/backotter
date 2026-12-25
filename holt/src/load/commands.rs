@@ -815,6 +815,12 @@ pub(crate) enum HookKey {
     Add(String),
     /// None is, and the plan says why.
     Note(String),
+    /// None is for the file (its path in the restored tree), and the plan
+    /// says why: the dump tried dracut's key file on the container and it
+    /// didn't open it, or the answer isn't known.  No record of key files
+    /// (`content.key_files`) stands in for that answer
+    /// (`Builder::untabbed_key`).
+    Refused(String, String),
 }
 
 /// LUKS2's persistent activation flags (the header's `config.flags`, as
@@ -2727,6 +2733,77 @@ pub(crate) const KAOS_DRACUT: &str = concat!(
     "exit \"$s\""
 );
 
+/// `MocaccinoOS` (docs/design/mocaccino.md, load/mocaccino.rs): each
+/// kernel's image `/boot/initramfs-TYPE-ARCH-K` (its kernel
+/// `/boot/kernel-TYPE-ARCH-K`, K ending in `-mocaccino`) remade as its
+/// installer and kernel packages make it, by `mocaccino-dracut
+/// --rebuild-all` (host-only dracut without its systemd modules, under
+/// that name; /etc/mocaccino-dracut.conf read if there, the plan refusing
+/// one that renames or moves the images), never dracut's own choice of
+/// path (`DRACUT_EACH_KERNEL`'s /boot/initramfs-K.img, which
+/// `MocaccinoOS`'s GRUB `10_linux` wouldn't pick).  Not `--force`: that
+/// makes an image (of type `vanilla`) for a kernel that had none, a file
+/// the source hadn't; without it mocaccino-dracut rebuilds only the
+/// kernels that have an image, each under its own type, and says "No
+/// image ... found" of the others.
+///
+/// What `KAOS_DRACUT` keeps, kept the same way, since mocaccino-dracut takes
+/// no dracut arguments: every restored image's kernel modules still in the
+/// tree (`dracut_keep_read`!) and its resume module go into the drop-in
+/// `/etc/dracut.conf.d/zz-bko-holt-keep.conf` while it runs (with more than
+/// one kernel, only the modules every one of them has, by `modinfo -k`, so
+/// none makes dracut fail), removed after with dracut.conf.d's mtime put
+/// back.  So does an image's etc/cmdline.d/95resume.conf (host-only
+/// dracut's `resume=`, from the source's swap), as `kernel_cmdline+=`
+/// (dracut writes it to etc/cmdline.d/01-default.conf): the images must
+/// agree on it, and it must be letters, digits, spaces and `=/:._,+-`.
+///
+/// mocaccino-dracut swallows each kernel's dracut failure and exits 0, so
+/// the checks after are the only guard: each image must be newer than a
+/// mark made before (2 s back), and hold what the restored one held of
+/// dracut's crypt module and each PATH (`sh -c MOCACCINO_DRACUT sh
+/// PATH...`: /etc/crypttab, the key file `install_items` carries;
+/// lsinitrd lists them without the /) and each word of its 95resume.conf
+/// (in 95resume.conf or 01-default.conf); and /boot must have no
+/// `initramfs-*` it hadn't before.  Else the step fails.
+/// Only kernels with an image are looked at; none is a failure.  The
+/// drop-in and the temporary files go on every exit, a signal's too, as in
+/// `KAOS_DRACUT`.
+pub(crate) const MOCACCINO_DRACUT: &str = concat!(
+    "d=/etc/dracut.conf.d; c=$d/zz-bko-holt-keep.conf; w=; e=; x=; g=; o=; B=; ",
+    "u() { trap '' HUP INT TERM; [ -n \"$g\" ] || return 0; g=; rm -f \"$c\" || return; if [ -n \"$o\" ]; then rmdir \"$d\" && touch -r \"$e\" /etc; else touch -r \"$e\" \"$d\"; fi; }; ",
+    "trap 'u || echo \"MocaccinoOS: $c not taken away again\" >&2; rm -f \"$w\" \"$e\" \"$x\" \"$B\"' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; ",
+    "command -v mocaccino-dracut >/dev/null || { echo \"MocaccinoOS: no mocaccino-dracut in the restored system\" >&2; exit 1; }; ",
+    "h() { r=; printf '%s\\n' \"$l\" | sed -n '/^dracut modules:$/,/^=/p' | grep -qx crypt && r=crypt; for p in \"$@\"; do p=${p#/}; printf '%s\\n' \"$l\" | awk -v f=\"$p\" '$NF == f { y = 1 } END { exit !y }' && r=\"$r $p\"; done; printf '%s\\n' \"$r\"; }; ",
+    "w=$(mktemp) && x=$(mktemp) && B=$(mktemp) && touch -d \"@$(($(date +%s) - 2))\" \"$w\" || exit; ",
+    "for F in /boot/initramfs-*; do [ -e \"$F\" ] || [ -L \"$F\" ] || continue; printf '%s\\n' \"$F\"; done > \"$B\" || exit; ",
+    "M=; A=; K=; P=; n=0; ",
+    "for z in /boot/kernel-*-mocaccino; do [ -f \"$z\" ] || continue; i=/boot/initramfs-${z#/boot/kernel-}; [ -f \"$i\" ] || continue; ",
+    "k=${z#/boot/kernel-}; k=${k#*-}; k=${k#*-}; ",
+    dracut_keep_read!("\"$i\""),
+    "v=; [ -z \"$a\" ] || v=$(lsinitrd -f etc/cmdline.d/95resume.conf \"$i\" 2>/dev/null | tr -s ' \\t\\n' '   '); v=${v# }; v=${v% }; ",
+    "case $v in *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789=/:._,+\\ -]*) echo \"MocaccinoOS: $i's etc/cmdline.d/95resume.conf has more than letters, digits, spaces and =/:._,+-, not for $c\" >&2; exit 1 ;; esac; ",
+    "if [ -n \"$v\" ]; then if [ -z \"$P\" ]; then P=$v; elif [ \"$P\" != \"$v\" ]; then echo \"MocaccinoOS: the restored images' etc/cmdline.d/95resume.conf differ ($P; $v): one drop-in can't keep both\" >&2; exit 1; fi; fi; ",
+    "M=\"$M $m\"; [ -z \"$a\" ] || A=resume; K=\"$K $k\"; n=$((n + 1)); printf '%s|%s|%s\\n' \"$i\" \"$(h \"$@\")\" \"$v\" >> \"$x\" || exit; done; ",
+    "[ \"$n\" -gt 0 ] || { echo \"MocaccinoOS: no /boot/kernel-*-mocaccino with its /boot/initramfs-*: no image of mocaccino-dracut's to remake\" >&2; exit 1; }; ",
+    "m=; for b in $(printf '%s\\n' $M | sort -u); do y=1; if [ \"$n\" -gt 1 ]; then for k in $K; do modinfo -k \"$k\" \"$b\" >/dev/null 2>&1 || { y=; break; }; done; fi; [ -z \"$y\" ] || m=\"$m $b\"; done; ",
+    "if [ -n \"$m$A$P\" ] && [ ! -e \"$c\" ] && [ ! -L \"$c\" ] && { [ -d \"$d\" ] || { [ ! -e \"$d\" ] && [ ! -L \"$d\" ]; }; }; then ",
+    "case $m in *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_\\ -]*) echo \"MocaccinoOS: a kernel module in a restored image has a name outside [A-Za-z0-9_-], not for $c\" >&2; exit 1 ;; esac; ",
+    "e=$(mktemp) || exit; ",
+    "if [ -d \"$d\" ]; then touch -r \"$d\" \"$e\" && g=1 || exit; else trap '' HUP INT TERM; touch -r /etc \"$e\" && mkdir \"$d\" && o=1 && g=1 || exit; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; fi; ",
+    "{ [ -z \"$m\" ] || printf 'add_drivers+=\" %s \"\\n' \"${m# }\"; [ -z \"$A\" ] || printf 'add_dracutmodules+=\" %s \"\\n' \"$A\"; [ -z \"$P\" ] || printf 'kernel_cmdline+=\" %s \"\\n' \"$P\"; } > \"$c\" || exit 1; fi; ",
+    "mocaccino-dracut --rebuild-all </dev/null; s=$?; ",
+    "u || { echo \"MocaccinoOS: $c not taken away again\" >&2; [ \"$s\" -ne 0 ] || s=1; }; ",
+    "if [ \"$s\" -eq 0 ]; then while IFS='|' read -r i r v; do ",
+    "[ -s \"$i\" ] && [ \"$i\" -nt \"$w\" ] || { echo \"MocaccinoOS: $i wasn't remade\" >&2; s=1; continue; }; ",
+    "l=$(lsinitrd \"$i\" 2>/dev/null); q=\" $(h \"$@\") \"; ",
+    "for p in $r; do case $q in *\" $p \"*) ;; *) echo \"MocaccinoOS: the remade $i has no $p, which the restored one had\" >&2; s=1 ;; esac; done; ",
+    "[ -z \"$v\" ] || { q=\" $( { lsinitrd -f etc/cmdline.d/95resume.conf \"$i\"; lsinitrd -f etc/cmdline.d/01-default.conf \"$i\"; } 2>/dev/null | tr -s ' \\t\\n' '   ') \"; ",
+    "for p in $v; do case $q in *\" $p \"*) ;; *) echo \"MocaccinoOS: the remade $i has no $p on its command line (etc/cmdline.d), which the restored one had\" >&2; s=1 ;; esac; done; }; done < \"$x\"; fi; ",
+    "for F in /boot/initramfs-*; do [ -e \"$F\" ] || [ -L \"$F\" ] || continue; grep -Fqx -e \"$F\" \"$B\" || { echo \"MocaccinoOS: $F is new: mocaccino-dracut made an image the restored system hadn't\" >&2; s=1; }; done; ",
+    "exit \"$s\""
+);
+
 /// initramfs-tools' update-initramfs, with the resume device kept.  With
 /// RESUME unset (or auto), its resume hook picks the largest swap in
 /// /proc/swaps, and writes it into the image (conf/conf.d/zz-resume-auto),
@@ -4442,6 +4519,17 @@ impl Builder<'_> {
     /// header had two keyslots or more that no token holds (LUKS1's active
     /// ones): the passphrase's and the key file's, as pearOS's Calamares
     /// makes them; with one, the key file had none of its own there.
+    ///
+    /// dracut's the same way (`boot.initramfs.dracut_key`, `MocaccinoOS`'s
+    /// Calamares: crypttab's key field `none`, /crypto_keyfile.bin in
+    /// `install_items` and in the LUKS1 root's second keyslot), but for
+    /// which containers and on what evidence: each container under / an
+    /// `rd.luks.uuid=` names (dracut opens them all, so no one-container
+    /// rule), and only one the key file opened when the dump tried it
+    /// (`dracut_key.opens`), never by a keyslot count; a dump that didn't
+    /// try (older, or without root) gives a note and no keyslot, and one
+    /// that tried, where the file didn't open it or the answer isn't known
+    /// (null), `Refused`.
     pub(crate) fn encrypt_hook_key(&self, name: &str, open_as: &str) -> Option<HookKey> {
         let dm = self
             .layout
@@ -4457,13 +4545,12 @@ impl Builder<'_> {
             .layout
             .crypttab_entry(dm_name, uuid.as_deref())
             .or_else(|| self.layout.crypttab_entry(open_as, uuid.as_deref()));
-        if tab
-            .and_then(|e| s(e, "key_file"))
-            .is_some_and(|k| !matches!(k.as_str(), "none" | "-" | ""))
-        {
+        // The dump's `dracut_key.opens` leaves out the container this
+        // finds a key for, by the same rule (`layout::crypttab_line`).
+        if tab.is_some_and(crate::load::layout::crypttab_gives_key) {
             return None;
         }
-        let (file, present, values) = self.layout.encrypt_hook_key()?;
+        let (file, present, values, dracut) = self.layout.encrypt_hook_key()?;
         let root = self
             .layout
             .arr(&["storage", "mounts"])
@@ -4480,16 +4567,45 @@ impl Builder<'_> {
         }
         named.sort();
         named.dedup_by(|a, b| a.0 == b.0);
-        if named.len() > 1 {
+        // dracut opens every rd.luks.uuid= container, and the dump says of
+        // each whether the key file opens it: no one-container rule there.
+        if named.len() > 1 && !dracut {
             let mut list: Vec<String> = named.iter().map(|(_, c)| format!("cryptdevice={c}")).collect();
             list.sort();
             return Some(HookKey::Note(format!("{open_as}: the boot entries name more than one container under / ({}), and mkinitcpio's encrypt hook opens one: no keyslot of its key file {file} (FILES=) is added", list.join(", "))));
         }
         if !present {
+            if dracut {
+                return Some(HookKey::Note(format!("{open_as}: dracut's install_items names {file}, but there was no such file when the dump was made: no keyslot of it is added")));
+            }
             return Some(HookKey::Note(format!("{open_as}: mkinitcpio's FILES= names {file} for its encrypt hook, but there was no such file when the dump was made: no keyslot of it is added, and the restored initramfs asks for the passphrase, as the source's did")));
         }
         if !restorable_key_file(&file) {
+            if dracut {
+                return Some(HookKey::Note(format!("{open_as}: dracut's install_items carries {file:?}, which isn't a file the restore brings back: no keyslot of it is added")));
+            }
             return Some(HookKey::Note(format!("{open_as}: mkinitcpio's encrypt hook opens it with {file:?} (FILES=), which isn't a file the restore brings back: no keyslot of it is added, and the restored initramfs asks for the passphrase")));
+        }
+        if dracut {
+            // Evidence, not a keyslot count: the dump tried the key file
+            // on the source's container (`dracut_key.opens`).
+            let uuid = named.iter().find(|(n, _)| n == name).map(|(_, c)| c.trim_start_matches("UUID=").to_string())?;
+            return Some(match self.layout.dracut_key_opens(&uuid) {
+                Some(Some(true)) => HookKey::Add(file),
+                Some(Some(false)) => {
+                    let note = format!("{open_as}: dracut's install_items carries {file}, but it didn't open the source's container when the dump tried it (cryptsetup open --test-passphrase), so the key file had no keyslot there: no keyslot of it is added");
+                    HookKey::Refused(file, note)
+                }
+                Some(None) => {
+                    let note = format!("{open_as}: dracut's install_items carries {file}, and the dump tried whether it opens the source's container (cryptsetup open --test-passphrase), but the answer isn't known (the dump's warnings say why): no keyslot of it is added, as the source may have had none");
+                    HookKey::Refused(file, note)
+                }
+                // Tried elsewhere, not here: the dump didn't find the
+                // container's device (it leaves out only that, and one
+                // crypttab gives a key, which returned above).
+                None if self.layout.v.at(&["boot", "initramfs", "dracut_key", "opens"]).is_some() => HookKey::Note(format!("{open_as}: dracut's install_items carries {file}, but the dump didn't try whether it opens the source's container (it didn't find the container's device): no keyslot of it is added, as the source may have had none")),
+                None => HookKey::Note(format!("{open_as}: dracut's install_items carries {file}, but the dump didn't try whether it opens the source's container (a dump made before it did, or without root or cryptsetup): no keyslot of it is added, as the source may have had none")),
+            });
         }
         match self.source_open_keyslots(name) {
             Some(n) if n >= 2 => Some(HookKey::Add(file)),
@@ -4499,6 +4615,13 @@ impl Builder<'_> {
                 if n == Some(1) { "" } else { "s" },
             ))),
         }
+    }
+
+    /// Whether a hook key file (`encrypt_hook_key`) is dracut's
+    /// `install_items`' (`MocaccinoOS`), not mkinitcpio's FILES=: the plan's
+    /// words for it.
+    pub(crate) fn hook_by_dracut(&self) -> bool {
+        self.layout.str_at(&["boot", "initramfs", "generator"]) == Some("dracut")
     }
 
     /// The LUKS UUID of the container dm device NAME: its header's, else
@@ -5876,7 +5999,9 @@ impl Builder<'_> {
                     "700",
                     &format!("{RUN_DIR}/keys"),
                 ]));
-                let why = if u.hook {
+                let why = if u.hook && self.hook_by_dracut() {
+                    format!("{open_as}: the source had a keyslot of the key file {k}, which dracut's install_items carries into the initramfs; until that's restored, a temporary key, and a new passphrase beside it")
+                } else if u.hook {
                     format!("{open_as}: mkinitcpio's encrypt hook unlocks it with the key file {k} (FILES=) on the restored system; until that's restored, a temporary key, and a new passphrase beside it")
                 } else {
                     format!("{open_as}: the key file {k} ({}) gets its key slot back once it's restored; until then a temporary key, and a new passphrase beside it", u.origin())
@@ -5977,6 +6102,10 @@ impl Builder<'_> {
                 );
                 add.push(dev.clone());
                 let why = match &untabbed {
+                    Some(u) if u.hook && self.hook_by_dracut() => format!(
+                        "{open_as}: crypttab gives it no key file, and dracut's install_items carries {}, whose keyslot the source had: asks for the new passphrase, a keyslot beside the key file's, as the source had",
+                        u.path
+                    ),
                     Some(u) if u.hook => format!(
                         "{open_as}: crypttab gives it no key file, and mkinitcpio's encrypt hook opens it with {} (FILES=): asks for the new passphrase, a keyslot beside the key file's, as the source had",
                         u.path
@@ -13073,6 +13202,10 @@ impl Builder<'_> {
         } else if truenas {
             // Each boot environment's initrd came back with it (the truenas
             // arm's note says so).
+        } else if self.is_mocaccino() {
+            // MocaccinoOS (load/mocaccino.rs): mocaccino-dracut's images.
+            let cmds = self.mocaccino_initramfs(&t);
+            out.extend(cmds);
         } else if gentoo {
             self.gentoo_out_of_scope();
             let cmds = self.gentoo_initramfs(&t);
@@ -13939,7 +14072,11 @@ impl Builder<'_> {
             // warning the terminal sees; the step goes on (the temporary
             // key is still removed, the new passphrase's slot stays):
             // crypttab doesn't name the file, and nothing at boot needs it.
-            let recorded = untabbed.as_ref().is_some_and(|u| u.recorded);
+            // So too dracut's install_items file, whose keyslot only the
+            // dump's test gives (`dracut_key.opens`); mkinitcpio's FILES=
+            // file the dump didn't record is the hook's, as before.
+            let dracut_hook = self.hook_by_dracut();
+            let recorded = untabbed.as_ref().is_some_and(|u| u.recorded || (u.hook && dracut_hook));
             let skipped = format!("{open_as}: the restored {k} is not a regular file in the restored tree reached through no link (above): no key slot of it is added");
             let e = tab.unwrap_or(Value::Null);
             // A kept header (luks_keep_header) has the source's keyslots,
@@ -14017,7 +14154,7 @@ impl Builder<'_> {
                 .map(|(n, v)| format!(" --{n}={}", shell_quote(v)))
                 .collect();
             let of_hook = match &untabbed {
-                Some(u) => format!(" ({})", u.origin()),
+                Some(u) => format!(" ({})", self.untabbed_origin(u)),
                 None => String::new(),
             };
             if let Some(given) = self.opts.key_file(&open_as) {

@@ -2163,6 +2163,47 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   crypttab.initramfs and `rd.luks.key=`, not FILES's file by itself), a
   `cryptkey=` on a device, or another FILES entry no `cryptkey=rootfs:`
   names; nor for a dump made before the field existed (2026-12-12).
+- The same for a container crypttab gives no key file whose keyslot the
+  key file dracut's `install_items` carries had (the dump's
+  `boot.initramfs.dracut_key`: /crypto_keyfile.bin, or `rd.luks.key=`'s
+  path with no key device, in `install_items`; MocaccinoOS's Calamares,
+  docs/design/mocaccino.md; recorded only on the systems
+  `keyboard::DRACUT_KEY_SYSTEMS` names, any other dracut system's dump and
+  restore being as before the field): each container under / that an `rd.luks.uuid=`
+  (or `rd.luks.name=UUID=`) of the boot entries names by its LUKS UUID
+  (dracut opens them all: no one-container rule), and only where the dump
+  found that the key file opens it (`dracut_key.opens`, `cryptsetup open
+  --test-passphrase`), never by a keyslot count.  A dump without `opens`
+  (older, or not as root, or under --sysroot) gets a note and no keyslot;
+  so does one whose `opens` leaves the container out (its device not
+  found), its note saying that.
+  `opens` is the answer of the dump's one test of that file on that
+  device, the same one its `content.key_files` record (below) reads
+  (`crate::lukskeys::test_key`, run once per key file and device; a
+  container crypttab gives a key by load's own rule is left out, nothing
+  tried: the line `Layout::crypttab_entry` takes for it, named as its
+  open mapping or `UUID=` it, the one rule both use,
+  `load::layout::crypttab_line`; a line naming its device another way,
+  `/dev/vda2`, isn't load's line, and that container is tried; a key
+  file that isn't a plain file, the record's rule `plain_file`, is tried
+  nowhere: null and a warning): true
+  where cryptsetup's exit 0 named a key slot no token holds (on a header
+  where no token holds a key slot, LUKS1 as MocaccinoOS's, exit 0
+  alone), false on exit 2,
+  and null (tried, the answer unknown) for anything else: a token's slot,
+  no slot named beside a token, another exit (no memory for argon2), the
+  time limit, a header the dump can't read, a key file that isn't a
+  plain one; a dump warning says why.  A
+  LUKS2 header where a token (systemd-tpm2's) holds a key slot is tried
+  with `--disable-external-tokens`, so a token is never that evidence.  A
+  null gets a note saying the dump tried and the answer isn't known, and
+  no keyslot; nor does a record naming the file stand in for a false or
+  null `opens` by its keyslot count.  Whether that
+  initramfs opens it with the file by itself (crypttab says `none`, no
+  `rd.luks.key=`) doesn't matter: the keyslot was the source's.  Where
+  the dump's `content.key_files` names that file too (below), it is the
+  same one key file: its slot goes back as the record says (the slot
+  number, the cost), one `luksAddKey` either way.
 - A container crypttab gives no key (`none`, `-`, empty, or no line) that
   a key file opened on the source though nothing at boot reads it
   (Calamares's luksbootkeyfile with crypttab's `none`: Linux Lite 8.2's
@@ -2172,7 +2213,9 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   known only by trying it, so dump tries (`crate::lukskeys`, as root, not
   under --sysroot): on each LUKS device no crypttab line gives a key, each
   candidate (`/crypto_keyfile.bin`, `boot.initramfs.encrypt_key`'s file,
-  and the key files crypttab names for other containers; an absolute path
+  `boot.initramfs.dracut_key`'s file (an `rd.luks.key=` path need not be
+  /crypto_keyfile.bin), and the key files crypttab names for other
+  containers; an absolute path
   written plainly (no `//`, `/./`, `..` or trailing `/`), not under /dev,
   /proc, /sys or /run, a regular file of 1 byte to 8 MiB, no symbolic link
   on its path) with `cryptsetup open --test-passphrase --verbose
@@ -2185,21 +2228,34 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   other failure or the time limit (no memory for an argon2 slot, a
   cryptsetup older than 2.4 on a LUKS2 header with tokens) is a dump
   warning naming the device and file, and nothing is recorded of it.
+  Each file is tried on a device once (`lukskeys::test_key`):
+  `dracut_key.opens` (above) is that same answer, but for a slot a token
+  holds, or none named beside a token's: unknown there, with a warning.
   What opened is recorded in the device's content: `key_files`, each
   `{"key_file", "slot", "iterations"}` (the slot from cryptsetup's "Key
-  slot N unlocked.", null when it doesn't say; `iterations`, LUKS1 only,
+  slot N unlocked.", null when it doesn't say, only on a header where no
+  token holds a key slot; `iterations`, LUKS1 only,
   that slot's PBKDF2 count read from the header).  No field when nothing
   opened, when nothing was tried (--sysroot, not root), and in a dump made
   before it existed (2026-12-20): load then adds nothing new, the plan
   exactly as before (the hook's file above as it was).  So a judge
   comparison needs both dumps live and as root.
   load (`load/lukskeys.rs`) acts on the record only.  It takes
-  mkinitcpio's hook file when the record names it (when two recorded files
+  mkinitcpio's hook file (or dracut's `install_items` one, above) when
+  the record names it (when two recorded files
   hold the same key, one slot, the hook's is kept), else the first
-  recorded file; a hook file the record doesn't name gets no slot (a
-  note).  Only when the source's header had two keyslots or more no token
-  holds, as the hook's needs: with one (the key file's alone), a note, and
-  the container gets the new passphrase alone.  It makes the container as
+  recorded file (with dracut, its `install_items` file first when the
+  record has it though `dracut_key` gives a note, unless `opens` said
+  false or null for it: then never that file, and the plan has the
+  refusal's note, not one to add it by hand; mkinitcpio's hook file gets
+  no such preference, the first recorded file as before); a hook file the
+  record doesn't name gets no slot (a note).  With an `rd.luks.key=` file and a
+  `/crypto_keyfile.bin` that both open the container, dracut's file gets
+  its recorded slot and `/crypto_keyfile.bin` a note (add it by hand).
+  Only when the source's header had two keyslots or more no token holds,
+  as the hook's needs (dracut's file: `dracut_key.opens` instead, above,
+  never a count): with one (the key file's alone), a note, and the
+  container gets the new passphrase alone.  It makes the container as
   the hook's above: the temporary key and a new passphrase (assemble's,
   or `--key-file`'s), and `boot` adds the restored file and removes the
   temporary key.  The slots are the source's: the key file goes back in
@@ -2223,7 +2279,10 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   link (`bko-holt key-path --expect`, below); if not, it adds no slot of
   it, prints a `warning:` the terminal sees, and goes on (the temporary key is still removed, the new
   passphrase's slot stays: crypttab doesn't name the file, so nothing at
-  boot needs it).  A recorded path the restore doesn't bring back or not
+  boot needs it; an initramfs that carries it asks for the passphrase
+  instead).  The same check guards dracut's `install_items` key file,
+  recorded or not (its keyslot comes from the dump's test,
+  `dracut_key.opens`).  A recorded path the restore doesn't bring back or not
   written plainly, a slot the LUKS version hasn't or a token holds, a
   `key_files` that isn't a list, a container whose name can't keep a
   temporary key or whose passphrase is a key group's: a note each, no

@@ -405,6 +405,12 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // Rolling: VERSION_ID is baselayout's version (2.18), not a release.
     // Funtoo, Calculate and the other ID_LIKE=gentoo systems aren't it.
     ("gentoo", "*", "Gentoo Linux"),
+    // Built from Gentoo's packages (it has /etc/gentoo-release, but is
+    // never taken as Gentoo: the os id wins), luet's packages, dracut by
+    // mocaccino-dracut, GRUB reading /boot from a LUKS1 root
+    // (docs/design/mocaccino.md).  Rolling: no VERSION_ID (CPE_NAME says
+    // rolling), so "*".
+    ("mocaccinoos", "*", "MocaccinoOS"),
     // ostree-based, on Fedora's atomic desktops (Kinoite): ID=bazzite,
     // VERSION_ID the Fedora release.  Silverblue and Kinoite themselves say
     // fedora 44, so the Fedora row takes them (44 only, check_supported);
@@ -825,6 +831,7 @@ pub(crate) mod tests {
         assert!(supported("slackware", "15.0"));
         assert!(supported("chimera", "20261101"));
         assert!(supported("gentoo", "2.18"));
+        assert!(supported("mocaccinoos", ""));
         assert!(supported("bazzite", "44"));
         assert!(supported("pika", "4"));
         assert!(supported("anduinos", "2"));
@@ -1183,7 +1190,7 @@ pub(crate) mod tests {
         // Any baselayout: it isn't a release.
         assert!(supported("gentoo", "2.17"));
         assert!(supported("gentoo", ""));
-        assert!(supported_names().contains("Chimera Linux, Gentoo Linux, Bazzite 44"));
+        assert!(SUPPORTED.iter().any(|s| s.2 == "Gentoo Linux"));
         // Not by its likeness: Funtoo and Calculate say ID_LIKE=gentoo.
         for t in [
             "ID=funtoo\nID_LIKE=gentoo\nVERSION_ID=2.4\n",

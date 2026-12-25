@@ -296,6 +296,295 @@ pub(crate) fn encrypt_hook_key(sys: &Sys) -> Option<Value> {
     )
 }
 
+/// The systems (os-release's ID) whose Calamares puts /crypto_keyfile.bin
+/// into dracut's `install_items` with crypttab's key field `none`, and whose
+/// restore gives that file its keyslot back (`dracut_key`).
+pub(crate) const DRACUT_KEY_SYSTEMS: [&str; 1] = ["mocaccinoos"];
+
+/// The words of every `install_items` assignment in dracut's
+/// configuration CONF (dracut.conf and its drop-ins, in order): `+=` adds,
+/// `=` starts over; a comment cut off, quotes trimmed.
+fn dracut_install_items(conf: &str) -> Vec<String> {
+    let mut items: Vec<String> = Vec::new();
+    for l in conf.lines() {
+        let l = l.split('#').next().unwrap_or("").trim();
+        let (add, v) = match (l.strip_prefix("install_items+="), l.strip_prefix("install_items=")) {
+            (Some(v), _) => (true, v),
+            (None, Some(v)) => (false, v),
+            _ => continue,
+        };
+        if !add {
+            items.clear();
+        }
+        items.extend(
+            v.trim_matches(|c| matches!(c, '"' | '\'' | ' '))
+                .split_whitespace()
+                .map(str::to_string),
+        );
+    }
+    items
+}
+
+/// `boot.initramfs.dracut_key` (docs/design/mocaccino.md): a key file
+/// dracut's `install_items` carries into the initramfs for the containers
+/// the boot entries name by `rd.luks.uuid=` (or `rd.luks.name=UUID=NAME`),
+/// which crypttab may not name.  `MocaccinoOS`'s Calamares (luksbootkeyfile,
+/// dracutlukscfg) writes crypttab's key field as `none`, puts
+/// /crypto_keyfile.bin into a second keyslot of the LUKS1 root, and
+/// `install_items+=" /etc/crypttab /crypto_keyfile.bin "` into
+/// /etc/dracut.conf.d/calamares-luks.conf: the container has the key
+/// file's keyslot beside the passphrase's, and load must give it back.
+/// (Whether its initramfs opens / with the file by itself, crypttab saying
+/// `none` and no `rd.luks.key=`, isn't known; the keyslot is the source's
+/// either way.)
+///
+/// `{"file", "present" (a file at the dump), "luks_uuid": [each distinct
+/// UUID of the boot entries' `rd.luks.uuid=` (`luks-` taken off) and
+/// `rd.luks.name=UUID=`, as `boot_cmdlines` gives them], "opens"}`, the
+/// last with the file there, as root: for each UUID, whether the key file
+/// opens that container (`dracut_key_opens`: true, false, or null where
+/// the answer isn't known: the dump tried and couldn't tell, or the file
+/// isn't a plain one it tries).  The configuration is read
+/// as dracut reads it (`dracut_conf`).  The file:
+/// `rd.luks.key=`'s path when it names one in the initramfs (no key
+/// device), else /crypto_keyfile.bin; either must be in `install_items`.
+/// None: the file not there, an `rd.luks.key=` on a key device or two
+/// different ones, or no container named.
+pub(crate) fn dracut_key(sys: &Sys) -> Option<Value> {
+    let (file, uuids) = dracut_key_parts(sys)?;
+    let present = sys.is_file(&file);
+    let mut o = Obj::new()
+        .set("file", file.as_str())
+        .set("present", present)
+        .set("luks_uuid", uuids.clone());
+    if present {
+        o.put_some("opens", dracut_key_opens(sys, &file, &uuids));
+    }
+    Some(o.build())
+}
+
+/// `dracut_key`'s file, when it is there: one of the candidates
+/// `crate::lukskeys::record` tries (an `rd.luks.key=` path the initramfs
+/// opens its containers with need not be /crypto_keyfile.bin, and the
+/// record must hold it with its slot, `Builder::untabbed_key`).  No
+/// cryptsetup run here.
+pub(crate) fn dracut_key_file(sys: &Sys) -> Option<String> {
+    dracut_key_parts(sys).map(|(f, _)| f).filter(|f| sys.is_file(f))
+}
+
+/// `dracut_key`'s file and container UUIDs, as it says them: None where it
+/// is None.
+///
+/// Only on `DRACUT_KEY_SYSTEMS`: any other dracut system's dump, and so its
+/// restore, is as before the field.
+fn dracut_key_parts(sys: &Sys) -> Option<(String, Vec<String>)> {
+    if !crate::osrel::read(sys).is_some_and(|o| o.get("ID").is_some_and(|id| DRACUT_KEY_SYSTEMS.contains(&id))) {
+        return None;
+    }
+    let items = dracut_install_items(&dracut_conf(sys));
+    // The boot entries' command lines only, never /proc/cmdline (as
+    // `encrypt_hook_key`'s).
+    let lines = boot_cmdlines(sys);
+    let words: Vec<&str> = lines.iter().flat_map(|l| l.split_whitespace()).collect();
+    let mut keys: Vec<&str> = words.iter().filter_map(|w| w.strip_prefix("rd.luks.key=")).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let file = match keys.as_slice() {
+        [] => "/crypto_keyfile.bin",
+        [k] => {
+            let mut it = k.split(':');
+            let path = it.next().unwrap_or("");
+            if it.next().is_some_and(|d| !d.is_empty()) || !path.starts_with('/') {
+                return None;
+            }
+            path
+        }
+        _ => return None,
+    };
+    if !items.iter().any(|f| f == file) {
+        return None;
+    }
+    let mut uuids: Vec<String> = Vec::new();
+    for w in &words {
+        let u = if let Some(u) = w.strip_prefix("rd.luks.uuid=") {
+            u
+        } else if let Some(n) = w.strip_prefix("rd.luks.name=") {
+            n.split('=').next().unwrap_or("")
+        } else {
+            continue;
+        };
+        let u = u.strip_prefix("luks-").unwrap_or(u);
+        if !u.is_empty() && !uuids.iter().any(|x| x.eq_ignore_ascii_case(u)) {
+            uuids.push(u.to_string());
+        }
+    }
+    if uuids.is_empty() {
+        return None;
+    }
+    Some((file.to_string(), uuids))
+}
+
+/// dracut's configuration as dracut itself reads it: /etc/dracut.conf,
+/// then the drop-ins (`*.conf`) of /etc/dracut.conf.d and
+/// /usr/lib/dracut/dracut.conf.d merged into one list sorted by file name
+/// (dracut's `dropindirs_sort`: `sort -Vu`, here `natural_cmp`), an /etc
+/// file shadowing the /usr/lib one of the same name (a link to /dev/null
+/// there masks it).  `with_dropins` reads one directory after another,
+/// unsorted between them and with no shadowing, which `install_items`'
+/// resets (`=`) would get wrong.
+fn dracut_conf(sys: &Sys) -> String {
+    const DIRS: [&str; 2] = ["/etc/dracut.conf.d", "/usr/lib/dracut/dracut.conf.d"];
+    let mut t = small(sys, "/etc/dracut.conf").unwrap_or_default();
+    let mut names: Vec<String> = DIRS
+        .iter()
+        .flat_map(|d| sys.list(d))
+        .filter(|f| f.ends_with(".conf"))
+        .collect();
+    names.sort_by(|a, b| crate::sys::natural_cmp(a, b));
+    names.dedup();
+    for f in names {
+        let Some(p) = DIRS
+            .iter()
+            .map(|d| format!("{d}/{f}"))
+            .find(|p| sys.exists(p) || sys.readlink(p).is_some())
+        else {
+            continue;
+        };
+        t.push('\n');
+        t.push_str(&small(sys, &p).unwrap_or_default());
+    }
+    t
+}
+
+/// `dracut_key`'s `opens`: for each container UUID whose LUKS device the
+/// dump finds (`luks_device_of`), whether the key file FILE opens it: the
+/// evidence that the source's header had a keyslot of the key file, which
+/// load needs before it adds one.  The answer is `crate::lukskeys::test_key`'s
+/// (the dump's record of key files asked it first, `content.key_files`,
+/// and a device it tried isn't tried again): true where cryptsetup opened
+/// a key slot no token holds (LUKS1, or LUKS2 where no token holds a key
+/// slot: where it opened it at all), false on its exit 2 (no key
+/// available), null where it isn't known (a token's slot, no slot said
+/// beside a token's, another failure, the time limit, a LUKS header the
+/// dump can't read, or a key file that isn't plain, below: a dump warning
+/// says why, and load adds no keyslot).
+/// A UUID whose device the dump doesn't find is left out, and so is one
+/// crypttab gives a key by load's own rule (`crypttab_keys_it`: the line
+/// named as its open mapping, or `UUID=` it): load's crypttab key steps
+/// cover that one and never read `opens`, so nothing is tried.  A line
+/// that names the device another way (`/dev/vda2`) isn't load's line for
+/// it, and the container is tried as any other: load gives it the key
+/// file's keyslot from this answer.  A FILE that isn't a plain file
+/// (`crate::lukskeys::plain_file`: a symbolic link on its path, empty, or
+/// over 8 MiB, the rule the record tries files by) is tried nowhere: each
+/// container's answer is null, and a dump warning says why (load adds no
+/// keyslot).  None (no field) under --sysroot (no command runs), without
+/// root (the key file is root's), or without cryptsetup: load then adds no
+/// keyslot.
+fn dracut_key_opens(sys: &Sys, file: &str, uuids: &[String]) -> Option<Value> {
+    if !sys.privileged || !sys.runs_commands() || !sys.installed("cryptsetup") {
+        return None;
+    }
+    let tab: Vec<Value> = sys
+        .read("/etc/crypttab")
+        .map(|t| crate::mounts::parse_crypttab(&t).iter().map(|e| e.to_json(None)).collect())
+        .unwrap_or_default();
+    let plain = crate::lukskeys::plain_file(sys, file);
+    let mut o = Obj::new();
+    for u in uuids {
+        let Some((dev, mapping)) = luks_device_of(sys, u) else {
+            continue;
+        };
+        if crypttab_keys_it(&tab, mapping.as_deref(), u) {
+            continue;
+        }
+        o.put(u, if plain { dracut_key_opens_one(sys, file, &dev) } else { None });
+    }
+    let o = o.build();
+    if !plain && o.as_object().is_some_and(|x| !x.is_empty()) {
+        sys.warn(format!(
+            "dracut's key file {file} isn't a plain file (a symbolic link on its path, empty, or over 8 MiB): whether it opens the containers rd.luks.uuid= names wasn't tried, and a restore gives it no keyslot"
+        ));
+    }
+    Some(o)
+}
+
+/// Whether a line of TAB (/etc/crypttab, in the dump's shape) gives a key
+/// to the container of LUKS UUID U, open as MAPPING: the line load takes
+/// for it (`crate::load::layout::crypttab_line`, by MAPPING or `UUID=U`)
+/// gives a key (`crypttab_gives_key`).  load's open name is the dump's
+/// mapping name (`dm.dm_name`); with no open mapping, only `UUID=U`.
+fn crypttab_keys_it(tab: &[Value], mapping: Option<&str>, u: &str) -> bool {
+    use crate::load::layout::{crypttab_gives_key, crypttab_line};
+    // No mapping: a name no line can have (crypttab's first field is one
+    // word, never empty).
+    crypttab_line(tab, mapping.unwrap_or(""), Some(u)).is_some_and(crypttab_gives_key)
+}
+
+/// Whether the key file FILE opens the LUKS device DEV, as
+/// `dracut_key_opens` says: None where it isn't known.  The record's
+/// answer first, when it tried them (`crate::lukskeys::kept_test`): no
+/// header read for it.
+fn dracut_key_opens_one(sys: &Sys, file: &str, dev: &str) -> Option<bool> {
+    let answer = |t| match t {
+        crate::lukskeys::KeyTest::Opens(_) => Some(true),
+        crate::lukskeys::KeyTest::NotKey => Some(false),
+        crate::lukskeys::KeyTest::Unknown => None,
+        t => {
+            let why = match t {
+                crate::lukskeys::KeyTest::Token(n) => format!("opened key slot {n}, which a token holds"),
+                _ => "succeeded but didn't say which key slot opened, and a token of the header holds one".to_string(),
+            };
+            sys.warn(format!("{dev}: cryptsetup's test of dracut's key file {file} {why}: whether it is a key of the container isn't known, and a restore gives it no keyslot by that"));
+            None
+        }
+    };
+    if let Some(t) = crate::lukskeys::kept_test(sys, file, dev) {
+        return answer(t);
+    }
+    let Some(head) = sys.open_dev(dev).and_then(|s| crate::probe::luks::probe(&s)) else {
+        sys.warn(format!(
+            "{dev}: its LUKS header couldn't be read, so whether dracut's key file {file} opens it (and no token does) isn't known: a restore gives the key file no keyslot there"
+        ));
+        return None;
+    };
+    let version = head.version.clone().unwrap_or_default();
+    let on = crate::lukscopy::Header::new(sys, dev);
+    answer(crate::lukskeys::test_key(sys, file, &on, &version, &head.details.build()))
+}
+
+/// The LUKS device (/dev/NAME) of the container whose LUKS UUID is UUID,
+/// and its open mapping's name: the one device under the open dm-crypt
+/// mapping whose dm uuid (`CRYPT-LUKS1-HEX-NAME`, `CRYPT-LUKS2-...`)
+/// carries it, with that mapping's name (/sys/block/DM/dm/name, the
+/// dump's `dm.dm_name`), else udev's /dev/disk/by-uuid/UUID, with none.
+/// None for a UUID that isn't one (hex digits and dashes only), or no such
+/// device.
+fn luks_device_of(sys: &Sys, uuid: &str) -> Option<(String, Option<String>)> {
+    if uuid.is_empty() || !uuid.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+        return None;
+    }
+    let hex: String = uuid.chars().filter(|&c| c != '-').collect();
+    for d in sys.list("/sys/block") {
+        let Some(u) = sys.read_trim(&format!("/sys/block/{d}/dm/uuid")) else {
+            continue;
+        };
+        let Some(rest) = u.strip_prefix("CRYPT-LUKS1-").or_else(|| u.strip_prefix("CRYPT-LUKS2-")) else {
+            continue;
+        };
+        if !rest.split('-').next().is_some_and(|h| h.eq_ignore_ascii_case(&hex)) {
+            continue;
+        }
+        if let [one] = sys.list(&format!("/sys/block/{d}/slaves")).as_slice() {
+            if crate::sys::safe_dev_name(one) {
+                return Some((format!("/dev/{one}"), sys.read_trim(&format!("/sys/block/{d}/dm/name"))));
+            }
+        }
+    }
+    let by = format!("/dev/disk/by-uuid/{uuid}");
+    sys.exists(&by).then_some((by, None))
+}
+
 fn linux_console(sys: &Sys) -> Console {
     let cmdline = boot_cmdline_keymap(sys);
     let found = |source: &str, native: Option<String>| Console {
@@ -2290,6 +2579,282 @@ mod tests {
 
     fn sys_of(t: &crate::testutil::Tree) -> Sys {
         Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true)
+    }
+
+    /// `boot.initramfs.dracut_key`'s configuration as dracut reads it:
+    /// /etc/dracut.conf, then the drop-ins of /etc/dracut.conf.d and
+    /// /usr/lib/dracut/dracut.conf.d sorted together by name, an /etc file
+    /// shadowing the /usr/lib one of its name; `install_items=` starting
+    /// over, `+=` adding.  And `opens`: the key file tried on each
+    /// container's device as root, not without root.
+    #[test]
+    fn dracut_key_conf_as_dracut_reads_it() {
+        let u = "40c0ffee-6b0a-4d6c-9a2e-8f7e1d2c3b4a";
+        let grub = format!("GRUB_CMDLINE_LINUX_DEFAULT='quiet rd.luks.uuid={u}'\n");
+        let add = "install_items+=\" /etc/crypttab /crypto_keyfile.bin \"\n";
+        let key = |files: &[(&str, &str)]| {
+            let t = crate::testutil::Tree::new("kb-dracut-key");
+            t.file("/etc/os-release", "ID=mocaccinoos\n").file("/etc/default/grub", &grub).file("/crypto_keyfile.bin", "k");
+            for (f, c) in files {
+                t.file(f, *c);
+            }
+            dracut_key(&sys_of(&t)).map(|v| v.compact())
+        };
+        let found = Some(format!(r#"{{"file":"/crypto_keyfile.bin","present":true,"luks_uuid":["{u}"],"opens":{{}}}}"#));
+        assert_eq!(key(&[("/etc/dracut.conf.d/calamares-luks.conf", add)]), found);
+        // A later drop-in's `=` starts over, wherever it lives: /usr/lib's
+        // 90-reset.conf comes after /etc's 10-key.conf.
+        let reset = "install_items=\" /etc/crypttab \"\n";
+        assert_eq!(key(&[("/etc/dracut.conf.d/10-key.conf", add), ("/usr/lib/dracut/dracut.conf.d/90-reset.conf", reset)]), None);
+        // An earlier one doesn't: /usr/lib's 05-reset.conf before /etc's 10-key.conf.
+        assert_eq!(key(&[("/etc/dracut.conf.d/10-key.conf", add), ("/usr/lib/dracut/dracut.conf.d/05-reset.conf", reset)]), found);
+        // /etc/dracut.conf comes first of all.
+        assert_eq!(key(&[("/etc/dracut.conf.d/10-reset.conf", reset), ("/etc/dracut.conf", add)]), None);
+        assert_eq!(key(&[("/etc/dracut.conf", reset), ("/etc/dracut.conf.d/10-key.conf", add)]), found);
+        // /etc's file shadows /usr/lib's of the same name.
+        assert_eq!(key(&[("/usr/lib/dracut/dracut.conf.d/50-key.conf", add), ("/etc/dracut.conf.d/50-key.conf", "# masked\n")]), None);
+        assert_eq!(key(&[("/usr/lib/dracut/dracut.conf.d/50-key.conf", add)]), found);
+        // Not a .conf: not read.
+        assert_eq!(key(&[("/etc/dracut.conf.d/key.conf.bak", add)]), None);
+
+        // `opens`: cryptsetup on the device under the open dm-crypt mapping
+        // the UUID is of; without root, not tried (no field).
+        let t = crate::testutil::Tree::new("kb-dracut-key-opens");
+        t.file("/etc/os-release", "ID=mocaccinoos\n").file("/etc/default/grub", &grub)
+            .file("/crypto_keyfile.bin", "k")
+            .file("/etc/dracut.conf.d/calamares-luks.conf", add)
+            .file("/sys/block/dm-0/dm/uuid", format!("CRYPT-LUKS1-{}-luks-{u}\n", u.replace('-', "")))
+            .file("/sys/block/dm-0/slaves/vda2", "")
+            .file("/dev/vda2", luks1_head());
+        let try_it = format!("cryptsetup open --test-passphrase --verbose --key-file=/crypto_keyfile.bin {}", crate::lukscopy::fake_node("/dev/vda2"));
+        let opens = |sys: &Sys, calls: &std::rc::Rc<std::cell::RefCell<Vec<String>>>| {
+            let v = dracut_key(sys).unwrap();
+            let c = calls.borrow().clone();
+            (v.get("opens").map(Value::compact), c)
+        };
+        let run = |privileged: bool, r: crate::sys::FakeRunner| {
+            let calls = r.calls.clone();
+            opens(&Sys::new(t.root(), Box::new(r), privileged), &calls)
+        };
+        // LUKS1 opened (no slot said: no token there could have): true.
+        let (o, c) = run(true, crate::sys::FakeRunner::default().with(&try_it, ""));
+        assert_eq!(o, Some(format!(r#"{{"{u}":true}}"#)));
+        assert_eq!(c, std::slice::from_ref(&try_it));
+        // Exit 2: false.  No answer (the time limit) or exit 1: tried,
+        // the answer unknown (null), never false.
+        assert_eq!(run(true, crate::sys::FakeRunner::default().exits(&try_it, 2)).0, Some(format!(r#"{{"{u}":false}}"#)));
+        assert_eq!(run(true, crate::sys::FakeRunner::default()).0, Some(format!(r#"{{"{u}":null}}"#)));
+        assert_eq!(run(true, crate::sys::FakeRunner::default().exits(&try_it, 1)).0, Some(format!(r#"{{"{u}":null}}"#)));
+        // No cryptsetup, not root, or --sysroot (no command runs): not
+        // tried (no field), nothing run.
+        assert_eq!(run(true, crate::sys::FakeRunner::default().without("cryptsetup")).0, None);
+        let (o, c) = run(false, crate::sys::FakeRunner::default().with(&try_it, ""));
+        assert_eq!(o, None);
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(dracut_key(&Sys::sysroot(t.root(), true)).unwrap().get("opens"), None);
+        // The dump's record tried the file on the device first: its answer,
+        // no second cryptsetup run (one per key file and device).
+        let r = crate::sys::FakeRunner::default().with(&try_it, "Key slot 1 unlocked.\n");
+        let calls = r.calls.clone();
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        assert_eq!(crate::lukskeys::test_key(&sys, "/crypto_keyfile.bin", &crate::lukscopy::Header::new(&sys, "/dev/vda2"), "1", &Value::Null), crate::lukskeys::KeyTest::Opens(Some(1)));
+        assert_eq!(opens(&sys, &calls), (Some(format!(r#"{{"{u}":true}}"#)), vec![try_it.clone()]));
+        // crypttab, read by load's rule (`crate::load::layout::crypttab_line`):
+        // a line load takes for the container (its open mapping's name, or
+        // `UUID=` it) that gives a key leaves the container out, nothing
+        // tried (load's crypttab key steps cover it, never `opens`).  A
+        // line naming the device another way (`/dev/vda2`, which the
+        // record, made first, resolves and tries nothing on) isn't load's:
+        // tried here, load's evidence for the key file's keyslot.  A line
+        // with no key, or a keyless line load finds first: tried.
+        t.file("/sys/block/dm-0/dm/name", format!("luks-{u}\n"));
+        let record = |crypttab: &str, tab: &str| {
+            t.file("/etc/crypttab", crypttab);
+            let r = crate::sys::FakeRunner::default().with(&try_it, "");
+            let calls = r.calls.clone();
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let mut none: Vec<Value> = Vec::new();
+            crate::lukskeys::record(&sys, &mut [&mut none], &crate::json::parse(tab).unwrap(), &[]);
+            opens(&sys, &calls)
+        };
+        let keyed = r#"[{"resolves_to":"vda2","key_file":"/etc/keys/root.key"}]"#;
+        let left_out = (Some("{}".to_string()), vec![]);
+        let tried = (Some(format!(r#"{{"{u}":true}}"#)), vec![try_it.clone()]);
+        assert_eq!(record(&format!("luks-{u} /dev/vda2 /etc/keys/root.key luks\n"), keyed), left_out);
+        assert_eq!(record(&format!("cryptroot UUID={} /etc/keys/root.key luks\n", u.to_ascii_uppercase()), keyed), left_out);
+        assert_eq!(record(&format!("luks-{u} UUID={u} keyname luks,keyscript=decrypt_keyctl\n"), keyed), left_out);
+        assert_eq!(record("cryptroot /dev/vda2 /etc/keys/root.key luks\n", keyed), tried);
+        assert_eq!(record(&format!("cryptroot PARTUUID=40c0ffee-0000-4000-8000-000000000002 /etc/keys/root.key luks\nother UUID={u}-x /k luks\n"), keyed), tried);
+        assert_eq!(record(&format!("luks-{u} UUID={u} none luks\n"), r#"[{"resolves_to":"vda2","key_file":null}]"#), tried);
+        assert_eq!(record(&format!("luks-{u} UUID={u} -\nagain UUID={u} /etc/keys/root.key\n"), keyed), tried);
+        std::fs::remove_file(t.p("/etc/crypttab")).unwrap();
+        // Not a UUID (a path, say): no device looked for.
+        assert_eq!(luks_device_of(&sys_of(&t), "../../vda2"), None);
+        assert_eq!(luks_device_of(&sys_of(&t), &u.to_ascii_uppercase()), Some(("/dev/vda2".to_string(), Some(format!("luks-{u}")))));
+        // Not open: udev's link, no mapping (only `UUID=` finds its line).
+        let closed = crate::testutil::Tree::new("kb-dracut-key-closed");
+        closed.file("/dev/vda2", "").symlink(&format!("/dev/disk/by-uuid/{u}"), "../../vda2");
+        assert_eq!(luks_device_of(&sys_of(&closed), u), Some((format!("/dev/disk/by-uuid/{u}"), None)));
+        assert!(crypttab_keys_it(&crate::json::parse(&format!(r#"[{{"name":"x","device":"UUID={u}","key_file":"/k"}}]"#)).unwrap().as_array().unwrap().clone(), None, u));
+        assert!(!crypttab_keys_it(&crate::json::parse(r#"[{"name":"cryptroot","device":"/dev/vda2","key_file":"/k"}]"#).unwrap().as_array().unwrap().clone(), None, u));
+    }
+
+    /// dracut's key file is tried only as the record tries files
+    /// (`crate::lukskeys::plain_file`): a symbolic link (to the system's
+    /// own file, or absolute), a link above it, an empty file or one over
+    /// 8 MiB is tried nowhere (no cryptsetup run): each container's answer
+    /// is null, a warning says why, and load adds no keyslot.
+    #[test]
+    fn dracut_key_opens_plain_file_only() {
+        let u = "40c0ffee-6b0a-4d6c-9a2e-8f7e1d2c3b4a";
+        let t = crate::testutil::Tree::new("kb-dracut-key-plain");
+        t.file("/etc/os-release", "ID=mocaccinoos\n").file("/etc/default/grub", format!("GRUB_CMDLINE_LINUX_DEFAULT='quiet rd.luks.uuid={u}'\n"))
+            .file("/etc/dracut.conf.d/calamares-luks.conf", "install_items+=\" /crypto_keyfile.bin /etc/keys/k.bin \"\n")
+            .file("/sys/block/dm-0/dm/uuid", format!("CRYPT-LUKS1-{}-luks-{u}\n", u.replace('-', "")))
+            .file("/sys/block/dm-0/slaves/vda2", "")
+            .file("/dev/vda2", luks1_head())
+            .file("/etc/keys/real.bin", vec![7u8; 2048]);
+        let try_it = format!("cryptsetup open --test-passphrase --verbose --key-file=/crypto_keyfile.bin {}", crate::lukscopy::fake_node("/dev/vda2"));
+        let opens = || {
+            let r = crate::sys::FakeRunner::default().with(&try_it, "Key slot 1 unlocked.\n");
+            let calls = r.calls.clone();
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let v = dracut_key(&sys).unwrap();
+            let c = calls.borrow().clone();
+            (v.get("present").cloned(), v.get("opens").map(Value::compact), c, sys.warnings())
+        };
+        let null = Some(format!(r#"{{"{u}":null}}"#));
+        let refused = |what: &str| {
+            let (present, o, c, w) = opens();
+            assert_eq!(present, Some(Value::Bool(true)), "{what}");
+            assert_eq!(o, null, "{what}");
+            assert!(c.is_empty(), "{what}: {c:?}");
+            assert!(w.iter().any(|w| w.contains("dracut's key file /crypto_keyfile.bin isn't a plain file")), "{what}: {w:?}");
+        };
+        t.symlink("/crypto_keyfile.bin", "etc/keys/real.bin");
+        refused("a relative link");
+        // (An absolute link, here to the tree's own file: the dump reads
+        // the tree at /, where /etc/keys/real.bin is that.)
+        t.symlink("/crypto_keyfile.bin", &t.p("/etc/keys/real.bin").display().to_string());
+        refused("an absolute link");
+        std::fs::remove_file(t.p("/crypto_keyfile.bin")).unwrap();
+        t.file("/crypto_keyfile.bin", vec![7u8; 9 << 20]);
+        refused("over 8 MiB");
+        std::fs::remove_file(t.p("/crypto_keyfile.bin")).unwrap();
+        t.file("/crypto_keyfile.bin", "");
+        let (present, o, c, _) = opens();
+        // An empty file: dracut_key's `present` is is_file's (true), the
+        // test isn't made.
+        assert_eq!((present, o, c.is_empty()), (Some(Value::Bool(true)), null.clone(), true));
+        // A plain file: tried, true.
+        std::fs::remove_file(t.p("/crypto_keyfile.bin")).unwrap();
+        t.file("/crypto_keyfile.bin", vec![7u8; 2048]);
+        let (_, o, c, w) = opens();
+        assert_eq!(o, Some(format!(r#"{{"{u}":true}}"#)));
+        assert_eq!(c, std::slice::from_ref(&try_it));
+        assert!(w.is_empty(), "{w:?}");
+        // A link above it (rd.luks.key= naming /etc/keys/k.bin, /etc/keys
+        // a link): not plain either.
+        t.file("/etc/default/grub", format!("GRUB_CMDLINE_LINUX_DEFAULT='quiet rd.luks.uuid={u} rd.luks.key=/etc/keys/k.bin'\n"))
+            .file("/srv/keys/k.bin", vec![7u8; 64]);
+        std::fs::rename(t.p("/etc/keys"), t.p("/etc/keys.old")).unwrap();
+        t.symlink("/etc/keys", "../srv/keys");
+        let r = crate::sys::FakeRunner::default();
+        let calls = r.calls.clone();
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        let v = dracut_key(&sys).unwrap();
+        assert_eq!(v.get("file").and_then(Value::as_str), Some("/etc/keys/k.bin"));
+        assert_eq!(v.get("opens").map(Value::compact), null);
+        assert!(calls.borrow().is_empty(), "{:?}", calls.borrow());
+        // No container found: no answer, and no warning about one.
+        let sys = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        std::fs::remove_dir_all(t.p("/sys/block/dm-0")).unwrap();
+        assert_eq!(dracut_key(&sys).unwrap().get("opens").map(Value::compact).as_deref(), Some("{}"));
+        assert!(sys.warnings().is_empty(), "{:?}", sys.warnings());
+    }
+
+    /// A LUKS1 header with nothing but its magic and version: what
+    /// `dracut_key_opens` reads before it tries the key file.
+    fn luks1_head() -> Vec<u8> {
+        let mut h = vec![0u8; 4096];
+        h[0..6].copy_from_slice(b"LUKS\xba\xbe");
+        h[6..8].copy_from_slice(&1u16.to_be_bytes());
+        h
+    }
+
+    /// `dracut_key.opens` never takes a token's work for the key file's
+    /// (`crate::lukskeys::test_key`, the record's own test).  A LUKS2
+    /// header with a token (systemd-tpm2's, holding slot 0): tried with
+    /// `--verbose --disable-external-tokens`, true only on exit 0 with a
+    /// slot no token holds; the token's slot, no slot said, or a failure
+    /// other than exit 2 are unknown (null) with a warning; exit 2 is
+    /// false.  LUKS2 with no token: no `--disable-external-tokens`, as
+    /// LUKS1.  A header the dump can't read: unknown, nothing run.
+    #[test]
+    fn dracut_key_opens_token_guard() {
+        let u = "40c0ffee-6b0a-4d6c-9a2e-8f7e1d2c3b4a";
+        let t = crate::testutil::Tree::new("kb-dracut-key-token");
+        t.file("/etc/os-release", "ID=mocaccinoos\n").file("/etc/default/grub", format!("GRUB_CMDLINE_LINUX_DEFAULT='quiet rd.luks.uuid={u}'\n"))
+            .file("/crypto_keyfile.bin", "k")
+            .file("/etc/dracut.conf.d/calamares-luks.conf", "install_items+=\" /crypto_keyfile.bin \"\n")
+            .file("/sys/block/dm-0/dm/uuid", format!("CRYPT-LUKS2-{}-luks-{u}\n", u.replace('-', "")))
+            .file("/sys/block/dm-0/slaves/vda2", "")
+            .file("/dev/vda2", crate::probe::luks::sample::luks2(u, ""));
+        let plain = format!("cryptsetup open --test-passphrase --verbose --key-file=/crypto_keyfile.bin {}", crate::lukscopy::fake_node("/dev/vda2"));
+        let guarded = format!("cryptsetup open --test-passphrase --verbose --key-file=/crypto_keyfile.bin --disable-external-tokens {}", crate::lukscopy::fake_node("/dev/vda2"));
+        let opens = |r: crate::sys::FakeRunner| {
+            let calls = r.calls.clone();
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let v = dracut_key(&sys).unwrap();
+            let c = calls.borrow().clone();
+            (v.get("opens").map(Value::compact), c, sys.warnings())
+        };
+        let null = format!(r#"{{"{u}":null}}"#);
+        // The token's slot 0 unlocked: unknown, said.
+        let (o, c, w) = opens(crate::sys::FakeRunner::default().with(&plain, "").with(&guarded, "Key slot 0 unlocked.\nCommand successful.\n"));
+        assert_eq!(o.as_ref(), Some(&null));
+        assert_eq!(c, std::slice::from_ref(&guarded));
+        assert!(w.iter().any(|w| w.contains("opened key slot 0, which a token holds")), "{w:?}");
+        // No slot said: unknown.
+        let (o, _, w) = opens(crate::sys::FakeRunner::default().with(&guarded, "Command successful.\n"));
+        assert_eq!(o.as_ref(), Some(&null));
+        assert!(w.iter().any(|w| w.contains("didn't say which key slot")), "{w:?}");
+        // A slot of its own: true.
+        let (o, _, w) = opens(crate::sys::FakeRunner::default().with(&guarded, "Key slot 1 unlocked.\nCommand successful.\n"));
+        assert_eq!(o, Some(format!(r#"{{"{u}":true}}"#)));
+        assert!(w.is_empty(), "{w:?}");
+        // Exit 2: false.  Exit 1 (an older cryptsetup without the option),
+        // or no answer: unknown.
+        assert_eq!(opens(crate::sys::FakeRunner::default().exits(&guarded, 2)).0, Some(format!(r#"{{"{u}":false}}"#)));
+        let (o, _, w) = opens(crate::sys::FakeRunner::default().exits(&guarded, 1));
+        assert_eq!(o.as_ref(), Some(&null));
+        assert!(w.iter().any(|w| w.contains("failed (exit 1)")), "{w:?}");
+        let (o, _, w) = opens(crate::sys::FakeRunner::default());
+        assert_eq!(o.as_ref(), Some(&null));
+        assert!(w.iter().any(|w| w.contains("didn't finish")), "{w:?}");
+        // LUKS2 with no token: no --disable-external-tokens, as LUKS1.
+        t.file("/dev/vda2", crate::probe::luks::sample::luks2_plain(u, ""));
+        let (o, c, _) = opens(crate::sys::FakeRunner::default().with(&plain, ""));
+        assert_eq!(o, Some(format!(r#"{{"{u}":true}}"#)));
+        assert_eq!(c, std::slice::from_ref(&plain));
+        // No header the dump reads: unknown, nothing run.
+        t.file("/dev/vda2", vec![0u8; 4096]);
+        let (o, c, w) = opens(crate::sys::FakeRunner::default().with(&plain, ""));
+        assert_eq!(o.as_ref(), Some(&null));
+        assert!(c.is_empty(), "{c:?}");
+        assert!(w.iter().any(|w| w.contains("LUKS header couldn't be read")), "{w:?}");
+        // The record's answer, kept, comes before the header is read: a
+        // header read failing after it changes nothing, and says nothing.
+        t.file("/dev/vda2", crate::probe::luks::sample::luks2_plain(u, ""));
+        let r = crate::sys::FakeRunner::default().with(&plain, "Key slot 1 unlocked.\n");
+        let calls = r.calls.clone();
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        let h = crate::json::parse(r#"{"tokens":[]}"#).unwrap();
+        assert_eq!(crate::lukskeys::test_key(&sys, "/crypto_keyfile.bin", &crate::lukscopy::Header::new(&sys, "/dev/vda2"), "2", &h), crate::lukskeys::KeyTest::Opens(Some(1)));
+        t.file("/dev/vda2", vec![0u8; 4096]);
+        assert_eq!(dracut_key(&sys).unwrap().get("opens").map(Value::compact), Some(format!(r#"{{"{u}":true}}"#)));
+        assert_eq!(*calls.borrow(), std::slice::from_ref(&plain));
+        assert!(sys.warnings().is_empty(), "{:?}", sys.warnings());
     }
 
     /// `boot.initramfs.encrypt_key` (docs/design/pearos.md): pearOS's

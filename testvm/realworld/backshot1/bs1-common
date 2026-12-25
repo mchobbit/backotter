@@ -1802,12 +1802,61 @@ is_mocaccino() {
     [[ $id == mocaccinoos ]] && return 0
     [[ -e /etc/gentoo-release && ! -d /var/db/pkg ]] && command -v luet >/dev/null
 }
+# luet_db: luet's system database file, found as bko-holt's luet_db finds it
+# (holt/src/boot/packages.rs): system.database_path of /etc/luet/luet.yaml
+# (MocaccinoOS: /var/luet/db; absolute, no ".."), else luet's own defaults
+# /var/luet/db and /var/cache/luet, each with its luet.db; the first that is
+# a file.
+luet_db() {
+    local d
+    while IFS= read -r d; do
+        [[ -f $d/luet.db ]] && { printf '%s\n' "$d/luet.db"; return 0; }
+    done < <(awk '
+        { sub(/ #.*/, ""); sub(/[ \t\r]+$/, "") }
+        /^[ \t]*$/ || /^[ \t]*#/ { next }
+        !/^[ \t]/ { sys = ($0 == "system:"); next }
+        { s = $0; sub(/^[ \t]+/, "", s) }
+        sys && index(s, "database_path:") == 1 {
+            v = substr(s, 15); gsub(/^[ \t]+|[ \t]+$/, "", v); gsub(/^["\047]+|["\047]+$/, "", v)
+            if (v !~ /^\// || v ~ /(^|\/)\.\.(\/|$)/) next
+            sub(/\/+$/, "", v); print v
+        }' /etc/luet/luet.yaml 2>/dev/null || :; printf '%s\n' /var/luet/db /var/cache/luet)
+    return 1
+}
 # luet_packages: what luet has installed, by its own database, offline:
 # `search --installed` reads only the system database, never a repository.
 # --quiet prints CATEGORY/NAME-VERSION, one a line; any other line luet
-# prints (a log line) is dropped.
+# prints (a log line) is dropped.  Never on the system's own database: luet
+# opens its bolt file read-write and makes directories beside it, which
+# changed luet.db's sha256 and mtime during bs1-backup (and would on the
+# restored system before bs1-verify's manifest; docs/design/mocaccino.md,
+# rehearsal run 5).  So, as bko-holt does, luet reads a copy of luet.db in a
+# new mode-700 directory /run/bs1-luet.XXXXXX (--system-dbpath, with
+# --system-target / so luet.yaml's rootfs can't move it), and everything
+# else luet could write goes there too: its temporary directories
+# (system.tmpdir_base, which luet removes at its end, and TMPDIR), its
+# package cache directory (luet's master joins even an absolute
+# pkgs_cache_path to the database path: $t/db/$t/cache, in $t all the same),
+# its log file (off, by the environment and by `--logfile ""`, for a luet
+# that ignores the environment's; one without that flag fails, listing
+# nothing; its path there too) and no lock.  The directory goes on every
+# exit.  Fails, listing nothing, without
+# the database, when the copy can't be made, or when luet fails
+# (package_list then says so).
 luet_packages() {
-    luet search --installed --quiet . | grep -E '^[^[:space:]/]+/[^[:space:]]+$'
+    (
+        db=$(luet_db) || exit 1
+        size=$(wc -c <"$db") && (( size <= 1073741824 )) || exit 1
+        umask 077
+        t=$(mktemp -d /run/bs1-luet.XXXXXX) || exit 1
+        trap 'rm -rf -- "$t"' EXIT
+        trap 'exit 1' HUP INT TERM
+        mkdir "$t/db" "$t/tmp" && cp -- "$db" "$t/db/luet.db" || exit 1
+        out=$(TMPDIR="$t/tmp" LUET_SYSTEM__TMPDIR_BASE="$t/tmp/tmpluet" LUET_SYSTEM__PKGS_CACHE_PATH="$t/cache" \
+            LUET_LOGGING__ENABLE_LOGFILE=false LUET_LOGGING__PATH="$t/luet.log" LUET_NOLOCK=true \
+            luet search --installed --quiet --logfile "" --system-dbpath "$t/db" --system-target / . </dev/null) || exit 1
+        grep -E '^[^[:space:]/]+/[^[:space:]]+$' <<<"$out"
+    )
 }
 
 package_list() {
@@ -1818,7 +1867,8 @@ package_list() {
     elif is_easyos; then easyos_packages
     elif is_puppy; then puppy_packages
     # MocaccinoOS before Gentoo: it has /etc/gentoo-release too.  A line that
-    # says so if luet lists nothing (bs1-backup runs this under set -e).
+    # says so if luet lists nothing or can't (no database, no copy of it, luet
+    # failed): bs1-backup runs this under set -e.
     elif is_mocaccino; then luet_packages || echo "luet listed no installed packages"
     # Gentoo first: Portage keeps no list but its database's directories, and
     # dpkg or rpm may be emerged there as tools.  CATEGORY/PF, one a line.

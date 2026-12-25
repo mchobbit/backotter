@@ -1268,8 +1268,12 @@ fn initramfs_json_esps(
         || ["/usr/lib64/kernel", "/usr/lib/kernel"]
             .iter()
             .any(|d| sys.list(d).iter().any(|f| f.starts_with(SOLUS_INITRD)));
+    // MocaccinoOS: mocaccino-dracut's dracut, whatever luet names its package.
+    let mocaccino = !ostree && is_mocaccino(sys);
     let generator = if let Some(g) = gentoo_generator.as_deref() {
         Some(g)
+    } else if mocaccino {
+        Some("dracut")
     } else if prebuilt {
         Some("prebuilt")
     } else if has("mkinitcpio") {
@@ -1328,7 +1332,76 @@ fn initramfs_json_esps(
     if generator == Some("mkinitcpio") {
         o.put_some("encrypt_key", crate::keyboard::encrypt_hook_key(sys));
     }
+    // dracut's install_items carrying a key file crypttab doesn't name
+    // (MocaccinoOS's Calamares): likewise only where there is one.
+    if generator == Some("dracut") {
+        o.put_some("dracut_key", crate::keyboard::dracut_key(sys));
+    }
+    // MocaccinoOS: whether its mocaccino-dracut is there, which load runs.
+    if mocaccino {
+        o.put("mocaccino_dracut", sys.is_file(MOCACCINO_DRACUT));
+        o.put_some("mocaccino_dracut_conf", mocaccino_dracut_conf(sys));
+    }
     o.build()
+}
+
+/// `MocaccinoOS`'s initramfs maker (docs/design/mocaccino.md).
+pub(crate) const MOCACCINO_DRACUT: &str = "/usr/bin/mocaccino-dracut";
+
+/// The file mocaccino-dracut sources first, which can set its variables.
+pub(crate) const MOCACCINO_DRACUT_CONF: &str = "/etc/mocaccino-dracut.conf";
+
+/// mocaccino-dracut's variables that /etc/mocaccino-dracut.conf can set
+/// (`${VAR:-default}` in the script): where its images go and what they
+/// and the kernels are called, then dracut's arguments.
+pub(crate) const MOCACCINO_DRACUT_VARS: [&str; 7] = [
+    "MOCACCINO_INITRD_DIR",
+    "MOCACCINO_INITRD_PREFIX",
+    "MOCACCINO_KERNEL_PREFIX",
+    "MOCACCINO_INITRD_SUFFIX",
+    "MOC_DEFAULT_KTYPE",
+    "MOC_ARCH",
+    "MOCACCINO_DRACUT_COMMON_ARGS",
+];
+
+/// `boot.initramfs.mocaccino_dracut_conf`: with /etc/mocaccino-dracut.conf
+/// there, which of `MOCACCINO_DRACUT_VARS` it names (any line that isn't a
+/// comment with the name as a word: bash sources the file, so a name
+/// anywhere may set it), and "source" where it sources another file or
+/// runs eval, which could set anything; null when it can't be read.
+/// None without the file.
+pub(crate) fn mocaccino_dracut_conf(sys: &Sys) -> Option<Value> {
+    if !sys.exists(MOCACCINO_DRACUT_CONF) && sys.readlink(MOCACCINO_DRACUT_CONF).is_none() {
+        return None;
+    }
+    let Some(t) = sys.read(MOCACCINO_DRACUT_CONF) else {
+        return Some(Value::Null);
+    };
+    let mut named: Vec<&str> = Vec::new();
+    for l in t.lines() {
+        let l = l.trim_start();
+        if l.starts_with('#') {
+            continue;
+        }
+        let words: Vec<&str> = l
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|w| !w.is_empty())
+            .collect();
+        for v in MOCACCINO_DRACUT_VARS {
+            if words.contains(&v) && !named.contains(&v) {
+                named.push(v);
+            }
+        }
+        let dot = l.split([';', '&', '|', '(', '{']).any(|c| {
+            let c = c.trim_start();
+            c == "." || c.starts_with(". ") || c.starts_with(".\t")
+        });
+        let sources = dot || words.contains(&"source") || words.contains(&"eval");
+        if sources && !named.contains(&"source") {
+            named.push("source");
+        }
+    }
+    Some(Value::Arr(named.into_iter().map(Value::from).collect()))
 }
 
 /// Debian's initramfs-tools' tool, which other generators' packages put

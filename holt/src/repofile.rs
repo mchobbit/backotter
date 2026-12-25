@@ -1,0 +1,571 @@
+//! `--repo-file FILE`: a rest-server's repository whose address holds a
+//! login, for load, luks-headers and snapshot-layout
+//! (docs/design/bko-backup.md, "Secrets", build step BB12).
+//!
+//! FILE is one line, `rest:http[s]://USER:PASSWORD@HOST[:PORT]/PATH`, the
+//! password percent-encoded, in a regular file only bko-holt's own user may
+//! read (0600).  `--repo` refuses such an address, since a command line is
+//! anyone's to read (`ps`); here only FILE's path is ever in an argument, a
+//! plan, an event, a log or a record.  A step that runs the archiver has
+//! `BKO_REPO_FILE=FILE` among its variables (`args`), and bko-holt reads
+//! FILE as it starts the process (`for_env`) and hands the address over in
+//! the process's own environment: `RUSTIC_REPOSITORY`, which rustic-bko
+//! reads, and `RESTIC_REPOSITORY`, restic-bko's.  What the archiver writes
+//! on standard error, and on standard output where that is logged, loses
+//! the login's password, in every form it could have (`Address::scrub`),
+//! before a log or a message has it.  Only an address whose password
+//! `url_password` finds is taken (`rest_address`): one with a raw '/' in it,
+//! say, would be quoted whole by the archiver as an address it can't read.
+//!
+//! The address is bko-holt's own input: nothing of it goes into the
+//! restored system.
+
+use std::path::Path;
+use std::process::Command;
+
+/// The variable of an archiver step that names FILE.  A path, never the
+/// address: a step's variables are shown with it.
+pub const ENV: &str = "BKO_REPO_FILE";
+
+/// The variables the archivers read the repository from.
+const GIVEN: [&str; 2] = ["RUSTIC_REPOSITORY", "RESTIC_REPOSITORY"];
+
+/// The variable ARCHIVER, one of the two, reads it from.
+pub fn given_to(archiver: &str) -> &'static str {
+    GIVEN[usize::from(crate::load::rawvol::is_restic(archiver))]
+}
+
+/// What stands for the repository in `Options::repo` and `Fetch::repo` with
+/// `--repo-file`: that there is one, and where from.  Never given to an
+/// archiver (`args`).
+pub const STANDS_FOR: &str = "the rest-server repository --repo-file names";
+
+/// FILE is one address: more than this is something else.
+const MAX: u64 = 4096;
+
+/// An address with its login, wiped from memory when dropped; never shown
+/// (`Debug` says what it is only).
+pub struct Address(String);
+
+impl Drop for Address {
+    fn drop(&mut self) {
+        crate::recovery::zeroize_string(&mut self.0);
+    }
+}
+
+impl std::fmt::Debug for Address {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Address(..)")
+    }
+}
+
+impl Address {
+    /// The address given to the archiver CMD starts, in its environment.
+    pub fn set(&self, cmd: &mut Command) {
+        for k in GIVEN {
+            cmd.env(k, &self.0);
+        }
+    }
+
+    /// TEXT, what an archiver wrote, with the login's password as
+    /// `REDACTED`: as the address holds it, decoded, and encoded again.
+    pub fn scrub(&self, text: &[u8]) -> Vec<u8> {
+        let mut forms = url_password(&self.0).map(forms).unwrap_or_default();
+        let mut out = text.to_vec();
+        for f in &forms {
+            out = replaced(&out, f.as_bytes(), b"REDACTED");
+        }
+        forms.iter_mut().for_each(crate::recovery::zeroize_string);
+        out
+    }
+}
+
+/// Each form a password PW, as a URL holds it, may be written in; the
+/// longest first, so that one that holds another goes whole.
+fn forms(pw: &str) -> Vec<String> {
+    let mut v = vec![pw.to_string()];
+    if let Some(raw) = percent_decode(pw) {
+        v.push(percent_encode(raw.as_bytes()));
+        v.push(raw);
+    }
+    v.retain(|f| !f.is_empty());
+    v.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    v.dedup();
+    v
+}
+
+/// HAY with every FIND (not empty) as WITH.
+fn replaced(hay: &[u8], find: &[u8], with: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(hay.len());
+    let mut i = 0;
+    while i < hay.len() {
+        if hay[i..].starts_with(find) {
+            out.extend_from_slice(with);
+            i += find.len();
+        } else {
+            out.push(hay[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// BYTES percent-encoded for a URL's userinfo: every byte but RFC 3986's
+/// unreserved characters as `%XX` (upper-case hex).
+pub fn percent_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-') {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 15)]));
+        }
+    }
+    out
+}
+
+/// S with each `%XX` decoded; None when one is cut short or not hex, or
+/// the bytes aren't UTF-8 (rustic-bko would write them lossily: the
+/// encoded form is the one to look for then).
+pub fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = b.get(i + 1..i + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            out.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The password of URL's login (`SCHEME://USER:PASSWORD@HOST/...`), as
+/// the URL holds it; None without one.
+pub fn url_password(url: &str) -> Option<&str> {
+    let rest = url.split_once("://")?.1;
+    let authority = rest.split_once('/').map_or(rest, |(a, _)| a);
+    let (userinfo, _) = authority.rsplit_once('@')?;
+    let (_, pw) = userinfo.split_once(':')?;
+    (!pw.is_empty()).then_some(pw)
+}
+
+/// The parts of a rest-server's address that `rest_address` took.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RestAddress<'a> {
+    /// The login, `USER[:PASSWORD]`, as the address holds it.
+    pub login: Option<&'a str>,
+    /// The server's name, or its IP address (an IPv6 one without its
+    /// brackets).
+    pub host: &'a str,
+    /// Its port's digits.
+    pub port: Option<&'a str>,
+    /// What follows the server's name and port, without its first '/'.
+    pub path: &'a str,
+}
+
+/// The parts of ADDRESS, `rest:http[s]://[USER[:PASSWORD]@]HOST[:PORT][/PATH]`,
+/// a rest-server's whose login no reader takes for anything else: a URL
+/// parser ends the server's part at the first '/', '?', '#' or '\\' (the url
+/// crate's, rustic-bko's), so a password with one of them raw would be read
+/// as a server's name, missed by `url_password` and quoted whole in
+/// rustic-bko's error.  bko-backup's config and setup go by it too.
+///
+/// # Errors
+///
+/// What it holds that it may not (a noun phrase, which never quotes it).
+pub fn rest_address(address: &str) -> Result<RestAddress<'_>, &'static str> {
+    let rest = address
+        .strip_prefix("rest:http://")
+        .or_else(|| address.strip_prefix("rest:https://"))
+        .ok_or("no rest:http:// or rest:https:// address")?;
+    if address.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("more than one line, or white space (percent-encode it in a password)");
+    }
+    if address.contains(['?', '#', '\\']) {
+        return Err("a '?', '#' or '\\' (percent-encode it in a password)");
+    }
+    let (server, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if path.contains('@') {
+        return Err("an '@' after the server's name (percent-encode a '/' in a password)");
+    }
+    let (login, host) = match server.rsplit_once('@') {
+        Some((l, h)) => (Some(l), h),
+        None => (None, server),
+    };
+    if let Some(l) = login {
+        if l.is_empty() || l.starts_with(':') {
+            return Err("a login without a user's name");
+        }
+        if !login_chars_ok(l) {
+            return Err("a login with a character RFC 3986 doesn't allow raw (percent-encode it)");
+        }
+    }
+    if host.is_empty() || host.starts_with(':') {
+        return Err("an address without a server's name");
+    }
+    let (host, port) = if let Some(v6) = host.strip_prefix('[') {
+        match v6.split_once(']') {
+            Some((h, "")) => (h, None),
+            Some((h, p)) => (
+                h,
+                Some(
+                    p.strip_prefix(':')
+                        .ok_or("more than a port after an IPv6 address")?,
+                ),
+            ),
+            None => return Err("an IPv6 address without its ']'"),
+        }
+    } else {
+        host.split_once(':')
+            .map_or((host, None), |(h, p)| (h, Some(p)))
+    };
+    if port.is_some_and(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return Err("a port that isn't a number");
+    }
+    Ok(RestAddress {
+        login,
+        host,
+        port,
+        path,
+    })
+}
+
+/// Whether LOGIN (`USER[:PASSWORD]`) holds only what RFC 3986 allows in a
+/// URL's userinfo raw: unreserved characters, sub-delims, ':' and
+/// well-formed `%XX`.
+fn login_chars_ok(login: &str) -> bool {
+    let b = login.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' => {
+                if !b
+                    .get(i + 1..i + 3)
+                    .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))
+                {
+                    return false;
+                }
+                i += 3;
+            }
+            c if c.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:".contains(&c) => i += 1,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether ADDRESS is a rest-server's, as FILE must hold it.  The reason (a
+/// clause) never quotes it.
+fn address_ok(address: &str) -> Result<(), String> {
+    if !(address.starts_with("rest:http://") || address.starts_with("rest:https://")) {
+        return Err("doesn't hold a rest-server's address (rest:http://... or rest:https://...); give any other repository with --repo".into());
+    }
+    rest_address(address)
+        .map(drop)
+        .map_err(|e| format!("holds {e}"))
+}
+
+/// The address in the file at REAL, or why it can't be used (a clause that
+/// follows the file's name; never what the file holds).  Opened once and
+/// checked open, so no other file can take its place in between.
+pub fn read(real: &Path) -> Result<Address, String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let is_link = || std::fs::symlink_metadata(real).is_ok_and(|m| m.file_type().is_symlink());
+    if is_link() {
+        return Err("is a symbolic link, which is refused".into());
+    }
+    // Not through a link, and without waiting: a FIFO put there would hold
+    // the open for good.
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(crate::sys::nofollow_nonblock().unwrap_or(0))
+        .open(real)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => "isn't there".to_string(),
+            _ => format!("can't be read ({e})"),
+        })?;
+    let m = f.metadata().map_err(|e| format!("can't be read ({e})"))?;
+    if !m.file_type().is_file() {
+        return Err("isn't a regular file".into());
+    }
+    let me = crate::sys::euid();
+    if m.uid() != me {
+        return Err(format!("is owned by uid {}, not bko-holt's {me}", m.uid()));
+    }
+    if m.mode() & 0o077 != 0 {
+        return Err(format!(
+            "has mode {:o}: it holds a login, so only its owner may read it (0600)",
+            m.mode() & 0o7777
+        ));
+    }
+    if m.len() > MAX {
+        return Err(format!("is {} bytes, no one address", m.len()));
+    }
+    // At its full size from the start: no regrowth leaves a copy behind.
+    let mut text = Address(String::with_capacity(MAX as usize + 1));
+    f.take(MAX + 1)
+        .read_to_string(&mut text.0)
+        .map_err(|e| format!("can't be read ({e})"))?;
+    let line = text.0.strip_suffix('\n').unwrap_or(&text.0);
+    let line = Address(line.strip_suffix('\r').unwrap_or(line).to_string());
+    address_ok(&line.0)?;
+    Ok(line)
+}
+
+/// Why `--repo-file FILE` can't be used, or None: it is an absolute path,
+/// and `read` takes it (at REAL, FILE as a `Sys` sees it).
+pub fn unusable(file: &str, real: &Path) -> Option<String> {
+    if !file.starts_with('/') {
+        return Some("isn't an absolute path".into());
+    }
+    read(real).err()
+}
+
+/// The address for a process that runs with a step's variables ENV: None
+/// without `--repo-file`'s among them.
+pub fn for_env(env: &[(String, String)]) -> Result<Option<Address>, String> {
+    let Some((_, file)) = env.iter().rev().find(|(k, _)| k == ENV) else {
+        return Ok(None);
+    };
+    if !file.starts_with('/') {
+        return Err(format!("--repo-file {file}: isn't an absolute path"));
+    }
+    read(Path::new(file))
+        .map(Some)
+        .map_err(|e| format!("--repo-file {file}: it {e}"))
+}
+
+/// What an archiver step's command line and variables name the repository
+/// with: FLAG and REPO (`crate::sftp::archiver_repo`'s, with KEY); with
+/// `--repo-file` (FILE), nothing on the command line and `ENV`.
+pub fn args(
+    archiver: &str,
+    flag: &str,
+    repo: &str,
+    file: Option<&str>,
+    key: Option<&str>,
+) -> (Vec<String>, Vec<(String, String)>) {
+    if let Some(f) = file {
+        return (Vec::new(), vec![(ENV.to_string(), f.to_string())]);
+    }
+    let (repo, env) = crate::sftp::archiver_repo(archiver, repo, key);
+    (vec![flag.to_string(), repo], env)
+}
+
+/// The repository luks-headers' and snapshot-layout's `--repo REPO` or
+/// `--repo-file FILE` name (one of the two; WHAT it is for), as `Fetch`
+/// has it, or why not.  Under --json (JSON) FILE is also in a private
+/// directory, as load's key files are (holt-json.md, "Secrets" 4).
+pub(crate) fn chosen(
+    repo: Option<String>,
+    file: Option<&str>,
+    json: bool,
+    what: &str,
+) -> Result<String, String> {
+    let Some(f) = file else {
+        let repo = repo.ok_or_else(|| format!("--repo REPO: the repository {what}"))?;
+        if crate::load::plan::repo_has_password(&repo) {
+            return Err("--repo: the repository's URL holds a password; a rest-server's login goes in --repo-file FILE, never on the command line".into());
+        }
+        return Ok(repo);
+    };
+    if repo.is_some() {
+        return Err("--repo and --repo-file: give one".into());
+    }
+    if let Some(why) = unusable(f, Path::new(f)) {
+        return Err(format!("--repo-file {f}: it {why}"));
+    }
+    if json {
+        let sys = crate::sys::Sys::host();
+        if let Some((_, why)) = crate::load::plan::key_file_unsafe(&sys, f, false) {
+            return Err(format!(
+                "--repo-file {f}: {why}; under --json it must be a private file of bko-holt's own user"
+            ));
+        }
+    }
+    Ok(STANDS_FOR.to_string())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::testutil::TempDir;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// An address whose login's password needs encoding, and that
+    /// password's forms.
+    pub(crate) const ADDRESS: &str = "rest:http://bko:s3%40cr%2fet@nas.local:8000/m";
+    pub(crate) const PASSWORD: [&str; 3] = ["s3%40cr%2fet", "s3%40cr%2Fet", "s3@cr/et"];
+
+    /// FILE's path in D, holding TEXT, with MODE.
+    pub(crate) fn file(d: &TempDir, name: &str, text: &str, mode: u32) -> String {
+        let p = d.path().join(name);
+        std::fs::write(&p, text).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        p.display().to_string()
+    }
+
+    #[test]
+    fn a_private_file_with_one_address() {
+        let d = TempDir::new("repofile-read");
+        let ok = file(&d, "ok", &format!("{ADDRESS}\n"), 0o600);
+        let a = read(Path::new(&ok)).unwrap();
+        assert_eq!(a.0, ADDRESS);
+        assert_eq!(format!("{a:?}"), "Address(..)");
+        // No login, and an owner-only read: fine too.
+        let plain = file(&d, "plain", "rest:https://nas/m", 0o400);
+        assert_eq!(read(Path::new(&plain)).unwrap().0, "rest:https://nas/m");
+        let why = |text: &str, mode: u32| {
+            let e = read(Path::new(&file(&d, "bad", text, mode))).unwrap_err();
+            assert!(!PASSWORD.iter().any(|p| e.contains(p)), "{e}");
+            std::fs::remove_file(d.path().join("bad")).unwrap();
+            e
+        };
+        assert!(why(ADDRESS, 0o640).contains("mode 640"));
+        assert!(why(ADDRESS, 0o604).contains("mode 604"));
+        assert!(why("", 0o600).contains("rest-server's address"));
+        for other in ["/srv/s3@cr/et", "sftp://u:s3%40cr%2fet@h/x", "s3@cr/et"] {
+            assert!(why(other, 0o600).contains("--repo"), "{other}");
+        }
+        assert!(why(&format!("{ADDRESS}\n{ADDRESS}\n"), 0o600).contains("one line"));
+        assert!(why("rest:http://u:s3@cr et@h/x", 0o600).contains("white space"));
+        assert!(why("rest:http://u:s3%40cr%2fet@/x", 0o600).contains("server's name"));
+        // A password with a character that ends the server's part, raw, is
+        // missed by `url_password`, so it would be in what rustic-bko says
+        // of an address it can't read: never taken.
+        for (bad, say) in [
+            ("rest:http://u:s3/hush@nas/m", "after the server's name"),
+            ("rest:http://u:8000/hush@nas/m", "after the server's name"),
+            ("rest:http://u:s3?hush@nas/m", "'?'"),
+            ("rest:http://u:s3#hush@nas/m", "'?'"),
+            ("rest:http://u:s3\\hush@nas/m", "'?'"),
+            ("rest:http://u:s3/hush", "port"),
+            ("rest:http://u:hush@nas:80x/m", "port"),
+            ("rest:http://u:hush@nas:/m", "port"),
+            ("rest:http://u:hush@[::1/m", "IPv6"),
+            ("rest:http://u:hush@[::1]x/m", "IPv6"),
+            ("rest:http://u:hu@sh@nas/m", "RFC 3986"),
+            ("rest:http://u:hush%4@nas/m", "RFC 3986"),
+            ("rest:http://u:hush\"@nas/m", "RFC 3986"),
+            ("rest:http://:hush@nas/m", "user's name"),
+        ] {
+            let e = why(bad, 0o600);
+            assert!(e.contains(say), "{bad}: {e}");
+            for p in ["hush", "s3", "nas", "hu@"] {
+                assert!(!e.contains(p), "{bad}: {e}");
+            }
+        }
+        for good in [
+            "rest:http://u:p%2Fs%3fs!$&'()*+,;=~@nas:8000/m",
+            "rest:https://u:hush@[::1]:8000",
+            "rest:https://u@nas/",
+        ] {
+            assert_eq!(address_ok(good), Ok(()), "{good}");
+            assert_eq!(url_password(good).is_some(), good.contains("u:"), "{good}");
+        }
+        assert!(why(&format!("{ADDRESS}{}", "x".repeat(5000)), 0o600).contains("no one address"));
+        assert_eq!(read(&d.path().join("none")).unwrap_err(), "isn't there");
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&ok, &link).unwrap();
+        assert!(read(&link).unwrap_err().contains("symbolic link"));
+        assert!(read(d.path()).unwrap_err().contains("regular file"));
+        assert!(unusable("k", Path::new(&ok)).unwrap().contains("absolute"));
+        assert_eq!(unusable(&ok, Path::new(&ok)), None);
+    }
+
+    #[test]
+    fn given_in_the_environment_only() {
+        let d = TempDir::new("repofile-env");
+        let f = file(&d, "url", ADDRESS, 0o600);
+        let (argv, env) = args("rustic-bko", "--repository", STANDS_FOR, Some(&f), None);
+        assert_eq!(
+            (argv, env.clone()),
+            (vec![], vec![(ENV.to_string(), f.clone())])
+        );
+        assert_eq!(
+            args("rustic-bko", "--repository", "/srv/r", None, None),
+            (
+                vec!["--repository".to_string(), "/srv/r".to_string()],
+                vec![]
+            )
+        );
+        assert!(for_env(&[]).unwrap().is_none());
+        let mut c = Command::new("sh");
+        c.args([
+            "-c",
+            r#"printf '%s\n%s\n' "$RUSTIC_REPOSITORY" "$RESTIC_REPOSITORY""#,
+        ]);
+        for_env(&env).unwrap().unwrap().set(&mut c);
+        assert!(!format!("{:?}", c.get_args()).contains("nas.local"));
+        let out = String::from_utf8(c.output().unwrap().stdout).unwrap();
+        assert_eq!(out, format!("{ADDRESS}\n{ADDRESS}\n"));
+        let e = for_env(&[(ENV.to_string(), "/nowhere/url".into())]).unwrap_err();
+        assert_eq!(e, "--repo-file /nowhere/url: it isn't there");
+        assert!(for_env(&[(ENV.to_string(), "url".into())]).is_err());
+    }
+
+    #[test]
+    fn every_form_of_the_password_goes() {
+        let a = Address(ADDRESS.to_string());
+        for p in PASSWORD {
+            let out = a.scrub(format!("at {p}, {p}\u{e9}\n").as_bytes());
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                "at REDACTED, REDACTED\u{e9}\n"
+            );
+        }
+        assert_eq!(a.scrub(b"\xff nothing"), b"\xff nothing");
+        // No password: nothing to look for.
+        let none = Address("rest:http://u:@nas/r".into());
+        assert_eq!(none.scrub(b"u nas"), b"u nas");
+    }
+
+    #[test]
+    fn percent_encoding() {
+        assert_eq!(percent_encode(b"a-Z_0.9~"), "a-Z_0.9~");
+        assert_eq!(percent_encode(b"p@ss w/rd:%"), "p%40ss%20w%2Frd%3A%25");
+        assert_eq!(percent_decode("p%40ss%2fx").as_deref(), Some("p@ss/x"));
+        for bad in ["bad%4", "bad%zz", "bad%+1", "%ff"] {
+            assert_eq!(percent_decode(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn one_of_repo_and_repo_file() {
+        let d = TempDir::new("repofile-chosen");
+        let f = file(&d, "url", ADDRESS, 0o600);
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let c =
+            |r: Option<&str>, f: Option<&str>, json| chosen(r.map(String::from), f, json, "it is");
+        assert_eq!(c(Some("/r"), None, true).as_deref(), Ok("/r"));
+        assert_eq!(c(None, Some(&f), true).as_deref(), Ok(STANDS_FOR));
+        assert!(c(None, None, false).unwrap_err().contains("--repo REPO"));
+        assert!(
+            c(Some("/r"), Some(&f), false)
+                .unwrap_err()
+                .contains("give one")
+        );
+        let e = c(Some(ADDRESS), None, false).unwrap_err();
+        assert!(e.contains("--repo-file") && !e.contains("s3"), "{e}");
+        // In a directory others may enter: text mode only.
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(c(None, Some(&f), false).is_ok());
+        assert!(
+            c(None, Some(&f), true)
+                .unwrap_err()
+                .contains("directory of mode")
+        );
+    }
+}

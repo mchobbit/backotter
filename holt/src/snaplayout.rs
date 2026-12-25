@@ -41,8 +41,8 @@ pub const SNAPSHOT_SYSTEM_MAX: u64 = crate::LAYOUT_MAX + crate::stick::SYSTEM_MA
 /// The archiver load runs unless --archiver says.
 const DEFAULT_ARCHIVER: &str = "rustic-bko";
 
-pub const USAGE: &str = "Usage: bko-holt snapshot-layout OUT --repo REPO [--password-file FILE]
-                             [--ssh-key FILE] [--snapshot ID] [--install-id ID]
+pub const USAGE: &str = "Usage: bko-holt snapshot-layout OUT --repo REPO|--repo-file FILE
+                             [--password-file FILE] [--ssh-key FILE] [--snapshot ID] [--install-id ID]
                              [--archiver PROGRAM] [--json]
 
 Writes the disk layout a snapshot's own system.json carries (the bko-holt
@@ -55,6 +55,8 @@ OUT must be a new file in a directory of bko-holt's own user that no one else
 may enter; it is written with mode 0600.
 
   --repo REPO          the repository (as load's --repo)
+  --repo-file FILE     instead: the file that holds a rest-server's address,
+                       login included (as load's --repo-file)
   --password-file FILE its password (under --json, required: nothing asks;
                        without it the archiver asks on the terminal)
   --ssh-key FILE       the private key that logs in to an sftp repository's
@@ -330,6 +332,7 @@ fn schemas() -> String {
 pub fn main(args: &[String]) -> u8 {
     const VALUE_FLAGS: &[&str] = &[
         "--repo",
+        "--repo-file",
         "--password-file",
         "--ssh-key",
         "--snapshot",
@@ -358,6 +361,7 @@ pub fn main(args: &[String]) -> u8 {
     }
     let mut pos: Vec<String> = Vec::new();
     let mut repo = None;
+    let mut repo_file = None;
     let mut password_file = None;
     let mut ssh_key = None;
     let mut snapshot = None;
@@ -368,6 +372,7 @@ pub fn main(args: &[String]) -> u8 {
         let slot = match a.as_str() {
             a if jsonout::is_json_flag(a) => continue,
             "--repo" => &mut repo,
+            "--repo-file" => &mut repo_file,
             "--password-file" => &mut password_file,
             "--ssh-key" => &mut ssh_key,
             "--snapshot" => &mut snapshot,
@@ -407,22 +412,11 @@ pub fn main(args: &[String]) -> u8 {
             ),
         );
     }
-    let Some(repo) = repo else {
-        return refuse(
-            2,
-            E::BadArgs,
-            say("--repo REPO: the repository the snapshot is in"),
-        );
+    let what = "the snapshot is in";
+    let repo = match crate::repofile::chosen(repo, repo_file.as_deref(), json, what) {
+        Ok(r) => r,
+        Err(e) => return refuse(2, E::BadArgs, say(&e)),
     };
-    if crate::load::plan::repo_has_password(&repo) {
-        return refuse(
-            2,
-            E::BadArgs,
-            say(
-                "--repo: the repository's URL holds a password; it goes in --password-file FILE, never on the command line",
-            ),
-        );
-    }
     let archiver = archiver.unwrap_or_else(|| DEFAULT_ARCHIVER.to_string());
     if let Some(why) =
         crate::sftp::args_refused(&archiver, Some(&repo), ssh_key.as_deref(), json)
@@ -464,6 +458,7 @@ pub fn main(args: &[String]) -> u8 {
     let ask = Ask {
         fetch: Fetch {
             repo,
+            repo_file,
             password_file,
             ssh_key,
             snapshot: snapshot.unwrap_or_else(|| "latest".to_string()),
@@ -581,6 +576,7 @@ mod tests {
         let ask = Ask {
             fetch: Fetch {
                 repo: "sftp://nas/bko".into(),
+                repo_file: None,
                 password_file: Some("/k/pw".into()),
                 ssh_key: Some("/k/ssh-key".into()),
                 snapshot: "1a2b3c4d".into(),
@@ -789,6 +785,7 @@ mod tests {
     fn the_path_dumped_is_the_archivers() {
         let f = |snapshot: &str, archiver: &str| Fetch {
             repo: "/r".into(),
+            repo_file: None,
             password_file: Some("/k/pw".into()),
             ssh_key: None,
             snapshot: snapshot.into(),

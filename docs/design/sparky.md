@@ -508,7 +508,9 @@ Remove the `vms/sparky` link when done. The user approves `report.txt`,
   and the passphrase each open the volume, the initramfs asked nothing.
 - **The key slots**: their numbers and the key file slot's iterations may
   differ ("Known restore differences"). Whether ht1.sh's load gives
-  `--key-file` or asks decides which numbers to expect.
+  `--key-file` or asks decides which numbers to expect. Since the keyslot
+  fix (2026-12-16; not on `main` as of 2026-12-25) both are the source's on
+  either path.
 
 ## Real run (the A100)
 
@@ -652,6 +654,17 @@ to `--key-slot=1`, so slot 7 is the one removed. That changes restore output
 for every LUKS cryptodisk restore that adds a key file (Manjaro's and
 Parrot's as well as Sparky's). It needs the user's approval and an
 fsmeta/judge comparison.
+
+**Update (2026-12-16): these differences are gone.** The keyslot fix made on
+`os/nitrux` (`own_slots`, `key_file_keyslot_cost`) puts the temporary key in
+a slot the source doesn't use (`--key-slot=2` here), the asked passphrase in
+slot 0 and the key file in slot 1, the key file at the source slot's
+iterations (`--pbkdf-force-iterations`). The restored slots and costs now
+match the source. HoltTest1 `sj1` PASSed (fsmeta and judge 0 differences),
+and the user approved the restore output on 2026-12-16
+(`docs/design/nitrux.md`, "Sparky's key slots with the keyslot fix").
+That fix isn't on `main` (2026-12-25; docs/design/nitrux.md, "Key-file keyslot
+cost"): there the differences above still stand.
 
 ## Another system's fallback on Ubuntu's GRUB: the comparison (2026-12-14)
 

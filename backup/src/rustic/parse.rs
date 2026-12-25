@@ -1,0 +1,1319 @@
+//! What rustic-bko writes, read: `snapshots --json`, `backup --json`, `cat
+//! config`, `list packs`, `check`'s findings, `backup --help`, and the
+//! errors that say a repository or a file isn't there.  Every form here
+//! was read from rustic-bko 0.12.0+backotter.8 (docs/design/bko-backup.md,
+//! BB2).
+
+use bko_holt::json::{self, Value};
+
+/// One snapshot as `snapshots --json` and `backup --json` give it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    /// 64 hex digits.
+    pub id: String,
+    /// The ID it was first saved with, when a tag change (or another
+    /// rewrite) saved it anew; rustic keeps the first one through later
+    /// rewrites.  None for one never saved anew (rustic-bko's own
+    /// `original`, its ID, is left out).
+    pub original: Option<String>,
+    /// Its root tree's ID; empty when the list doesn't give one.
+    pub tree: String,
+    /// As rustic-bko wrote it (RFC 3339, its offset the system's).
+    pub time: String,
+    /// The same time in UTC: seconds since 1970 and nanoseconds.
+    pub utc: (i64, u32),
+    pub hostname: String,
+    pub label: String,
+    pub paths: Vec<String>,
+    pub tags: Vec<String>,
+    /// `summary.error_count`: files or directories the backup couldn't
+    /// read (rustic writes it only when it isn't 0).
+    pub error_count: u64,
+}
+
+impl Snapshot {
+    pub fn has_tag(&self, tag: &str) -> bool {
+        self.tags.iter().any(|t| t == tag)
+    }
+
+    /// The ID it was first saved with: `original`, else its own.
+    pub fn first_id(&self) -> &str {
+        self.original.as_deref().unwrap_or(&self.id)
+    }
+}
+
+/// Whether S is a whole ID: 64 lower-case hex digits.
+pub fn is_id(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether S is an ID or the start of one (8 to 64 lower-case hex
+/// digits), as rustic-bko's messages shorten them.
+pub fn is_id_prefix(s: &str) -> bool {
+    (8..=64).contains(&s.len()) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn text(v: &Value, key: &str, what: &str) -> Result<String, String> {
+    v.get_str(key)
+        .map(str::to_string)
+        .ok_or_else(|| format!("{what}: no {key:?} string"))
+}
+
+fn strings(v: &Value, key: &str, what: &str) -> Result<Vec<String>, String> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Arr(a)) => a
+            .iter()
+            .map(|x| {
+                x.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("{what}: {key:?} holds a non-string"))
+            })
+            .collect(),
+        Some(_) => Err(format!("{what}: {key:?} isn't a list")),
+    }
+}
+
+/// One snapshot object.
+///
+/// # Errors
+///
+/// A field it must have is missing or of the wrong kind.
+pub fn snapshot(v: &Value) -> Result<Snapshot, String> {
+    let id = text(v, "id", "snapshot")?;
+    if !is_id(&id) {
+        return Err(format!("snapshot: id {id:?} isn't an ID"));
+    }
+    let what = format!("snapshot {}", &id[..8]);
+    let original = match v.get("original") {
+        None | Some(Value::Null) => None,
+        Some(o) => {
+            let o = o
+                .as_str()
+                .filter(|o| is_id(o))
+                .ok_or_else(|| format!("{what}: original isn't an ID"))?;
+            // `snapshots --json` writes a snapshot never saved anew with
+            // its own ID as its original; `backup --json` writes none.
+            (o != id).then(|| o.to_string())
+        }
+    };
+    let time = text(v, "time", &what)?;
+    let utc = utc(&time).ok_or_else(|| format!("{what}: time {time:?} isn't RFC 3339"))?;
+    let error_count = v
+        .at(&["summary", "error_count"])
+        .map_or(Some(0), Value::as_u64);
+    Ok(Snapshot {
+        original,
+        tree: v.get_str("tree").unwrap_or_default().to_string(),
+        utc,
+        hostname: v.get_str("hostname").unwrap_or_default().to_string(),
+        label: v.get_str("label").unwrap_or_default().to_string(),
+        paths: strings(v, "paths", &what)?,
+        tags: strings(v, "tags", &what)?,
+        error_count: error_count
+            .ok_or_else(|| format!("{what}: summary.error_count isn't a count"))?,
+        time,
+        id,
+    })
+}
+
+/// `snapshots --json`: a list of groups (`{"group_key", "snapshots"}`),
+/// or of snapshots; every snapshot, oldest first (by time, then ID).
+///
+/// # Errors
+///
+/// It isn't such a list.
+pub fn snapshots(out: &str) -> Result<Vec<Snapshot>, String> {
+    let v = json::parse(out.trim()).map_err(|e| format!("snapshots --json: {e:?}"))?;
+    let Value::Arr(items) = v else {
+        return Err("snapshots --json: not a list".into());
+    };
+    let mut all = Vec::new();
+    for item in &items {
+        match item.get("snapshots") {
+            Some(Value::Arr(group)) => {
+                for s in group {
+                    all.push(snapshot(s)?);
+                }
+            }
+            Some(_) => return Err("snapshots --json: a group's snapshots isn't a list".into()),
+            None => all.push(snapshot(item)?),
+        }
+    }
+    all.sort_by(|a, b| a.utc.cmp(&b.utc).then_with(|| a.id.cmp(&b.id)));
+    Ok(all)
+}
+
+/// The ID a snapshot first saved as FIRST has now, among SNAPS: FIRST
+/// itself while it is there, else the newest snapshot whose `original`
+/// is FIRST (bko-store's `renamed`).
+pub fn renamed<'a>(snaps: &'a [Snapshot], first: &str) -> Option<&'a Snapshot> {
+    if let Some(s) = snaps.iter().find(|s| s.id == first) {
+        return Some(s);
+    }
+    snaps
+        .iter()
+        .filter(|s| s.original.as_deref() == Some(first))
+        .max_by(|a, b| a.utc.cmp(&b.utc))
+}
+
+/// The snapshot ID as a tag change left it, by the snapshots BEFORE and
+/// AFTER the change: the one saved by it (not there before, its first ID
+/// that of ID), else ID itself (it was tagged so already, and nothing was
+/// saved).  Never an older copy of it (`renamed` takes the first one),
+/// which a tag change that was cut short leaves in the repository.
+pub fn retagged<'a>(before: &[Snapshot], after: &'a [Snapshot], id: &str) -> Option<&'a Snapshot> {
+    let first = before.iter().find(|s| s.id == id)?.first_id();
+    after
+        .iter()
+        .find(|s| s.first_id() == first && !before.iter().any(|b| b.id == s.id))
+        .or_else(|| after.iter().find(|s| s.id == id))
+}
+
+/// The repository's config as `cat config` writes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoConfig {
+    /// 64 hex digits: system.json's `repository_id`.
+    pub id: String,
+    pub version: u64,
+}
+
+/// `cat config`'s standard output.
+///
+/// # Errors
+///
+/// No config document, or one without an ID.
+pub fn repo_config(out: &str) -> Result<RepoConfig, String> {
+    let v = json::parse(out.trim()).map_err(|e| format!("cat config: {e:?}"))?;
+    let id = text(&v, "id", "cat config")?;
+    if !is_id(&id) {
+        return Err(format!("cat config: id {id:?} isn't an ID"));
+    }
+    let version = v
+        .get_u64("version")
+        .ok_or("cat config: no version number")?;
+    Ok(RepoConfig { id, version })
+}
+
+/// `list packs`: one `PackId(HEX)` (or bare HEX) a line; every whole ID.
+///
+/// # Errors
+///
+/// A line that isn't blank and isn't a whole pack ID: an output of
+/// another form must fail, never give a shorter list (Run step 14 would
+/// read fewer packs).
+pub fn pack_ids(out: &str) -> Result<Vec<String>, String> {
+    let mut ids = Vec::new();
+    for l in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let id = l
+            .strip_prefix("PackId(")
+            .and_then(|r| r.strip_suffix(')'))
+            .unwrap_or(l);
+        if !is_id(id) {
+            return Err(format!("list packs: {l:?} isn't a whole pack ID"));
+        }
+        ids.push(id.to_string());
+    }
+    Ok(ids)
+}
+
+/// The whole IDs of `list indexpacks`'s OUT, one pack a line (`TYPE ID
+/// SIZE TIME`, the ID bare or as `PackId(ID)`): the packs the index names,
+/// whether the backend has them or not (`check --repair`: a pack lost from
+/// the backend, or one an earlier repair moved out, is in this list and
+/// not in `list packs`').
+///
+/// # Errors
+///
+/// A line that isn't blank and doesn't carry a whole pack ID second: an
+/// output of another form must fail, never give a shorter list.
+pub fn index_pack_ids(out: &str) -> Result<Vec<String>, String> {
+    index_packs(out, |_| true)
+}
+
+/// `index_pack_ids`, only the tree packs (TYPE `Tree`).
+///
+/// # Errors
+///
+/// As `index_pack_ids`.
+pub fn index_tree_pack_ids(out: &str) -> Result<Vec<String>, String> {
+    index_packs(out, |tpe| tpe == "Tree")
+}
+
+/// The packs of `list indexpacks`'s OUT whose type WANTED takes.
+fn index_packs(out: &str, wanted: impl Fn(&str) -> bool) -> Result<Vec<String>, String> {
+    let mut ids: Vec<String> = Vec::new();
+    for l in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let mut words = l.split_whitespace();
+        let tpe = words.next().unwrap_or("");
+        let w = words.next().unwrap_or("");
+        let id = w
+            .strip_prefix("PackId(")
+            .and_then(|r| r.strip_suffix(')'))
+            .unwrap_or(w);
+        if !is_id(id) {
+            return Err(format!(
+                "list indexpacks: {l:?} doesn't name a whole pack ID"
+            ));
+        }
+        if wanted(tpe) && !ids.iter().any(|x| x == id) {
+            ids.push(id.to_string());
+        }
+    }
+    Ok(ids)
+}
+
+/// The packs in AFTER that BEFORE hasn't (Run step 14: the packs a prune
+/// wrote, `list packs` after it less the list before it), sorted, each
+/// once.
+pub fn added_packs(before: &[String], after: &[String]) -> Vec<String> {
+    let before: std::collections::BTreeSet<&str> = before.iter().map(String::as_str).collect();
+    let added: std::collections::BTreeSet<&str> = after
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !before.contains(p))
+        .collect();
+    added.into_iter().map(str::to_string).collect()
+}
+
+/// How many `[ERROR]` or `[WARN]` lines a call's result lists (each
+/// list), beyond which they are only counted (all are in the log).
+pub const MAX_LISTED: usize = 100_000;
+
+/// What a check finding says about a pack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackTrouble {
+    /// Its bytes fail their hash, MAC or length, or the backend's file
+    /// isn't the size the index gives: damaged data (`error checking
+    /// pack`, `Hash mismatch`, `size computed by index`).
+    Corrupt,
+    /// It couldn't be read (`error reading pack`, `Error reading file
+    /// Type: Pack`): a backend or transport failure as well as damage;
+    /// the finding's line says which kind of error it was.  On a local
+    /// repository the driver reads such a pack once more (`Lost`).
+    Unreadable,
+    /// It couldn't be read twice, and the drive a local repository is on
+    /// still answers: a bad sector (`Rustic::check`).
+    Lost,
+    /// The index names it and the backend hasn't it (`... is referenced
+    /// by the index ... but not present!`); or a pack `check_packs` was
+    /// told to read is only in the index (`pack ID: named to be read, but
+    /// it is not in the repository, only in the index`, by its whole ID).
+    Missing,
+    /// A pack `check_packs` was told to read that the index hasn't (`pack
+    /// ID: named to be read, but the index has no such pack`, by its whole
+    /// ID), whether the backend has it or not: no blob the index gives is
+    /// in it, so nothing later reuses it, and it isn't damage; but the
+    /// named read didn't happen (the list is stale: a pack a later prune
+    /// marked for deletion or deleted, or one not yet indexed), so Run
+    /// step 14 owes a whole read (`read-all`) instead.
+    NotIndexed,
+    /// The pack read intact but the index's entry for it is wrong
+    /// (header, blob type or offset): `repair index` mends it.
+    IndexOnly,
+    /// The local cache's copy differs from the backend's, or couldn't be
+    /// read: the repository's copy may be fine.
+    Cache,
+    /// No damage: a pack the index doesn't name (a stopped backup's
+    /// leftover; `not referenced in index`), a pack with no time set, a
+    /// hot data pack, or a finding of a form not known here.
+    Other,
+}
+
+impl PackTrouble {
+    /// Whether the pack's data in the repository is lost or damaged.
+    pub fn is_damage(self) -> bool {
+        matches!(
+            self,
+            PackTrouble::Corrupt | PackTrouble::Missing | PackTrouble::Lost
+        )
+    }
+}
+
+/// A check finding that names a pack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackFinding {
+    /// As written: often the first 8 hex digits (`list_packs` gives the
+    /// whole ID).
+    pub id: String,
+    pub kind: PackTrouble,
+    /// The finding (its first line, `[ERROR] ` or `[WARN] ` taken off).
+    pub line: String,
+}
+
+/// What `check` found, from its standard error (each line already
+/// filtered), read a line at a time (`add`), so a long run of per-file
+/// findings can't push the pack findings out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Findings {
+    /// Its `[ERROR]` lines, the first `MAX_LISTED`.
+    pub errors: Vec<String>,
+    /// Its `[WARN]` lines, the first `MAX_LISTED`.
+    pub warnings: Vec<String>,
+    /// `[ERROR]` and `[WARN]` lines counted but not listed.
+    pub left_out: usize,
+    /// Every finding that names a pack, once for each pack and kind, in
+    /// order.
+    pub packs: Vec<PackFinding>,
+    /// Blobs a snapshot needs that the index hasn't (`... is missing in
+    /// index`): after a pack is taken out of the index, the snapshots
+    /// that used it.
+    pub missing_blobs: usize,
+    /// Trees a snapshot needs that the index hasn't, at the top (`error
+    /// checking trees : ...`, whose message, on the lines after it, says
+    /// `Tree ID ... not found in index`): a snapshot whose root tree went
+    /// with a damaged pack.  Its check stops there, so no `is missing in
+    /// index` line is written for it.
+    pub missing_trees: usize,
+    /// Trees that couldn't be walked for another reason (`error checking
+    /// trees : ...`: a tree pack that can't be read, or whose bytes are
+    /// wrong).  The check stops there too, before it reads or names a pack.
+    pub unread_trees: usize,
+    /// The last `[ERROR]` line was `error checking trees` and its message
+    /// hasn't yet been read.
+    in_trees_error: bool,
+}
+
+impl Findings {
+    /// Reads one line of `check`'s standard error.
+    pub fn add(&mut self, line: &str) {
+        let tree_missing = |l: &str| l.contains("Tree ID") && l.contains("not found in index");
+        let (is_err, rest) = if let Some(r) = line.strip_prefix("[ERROR] ") {
+            (true, r)
+        } else if let Some(r) = line.strip_prefix("[WARN] ") {
+            (false, r)
+        } else {
+            // A message's later lines: only a tree error's are read.
+            if self.in_trees_error && tree_missing(line) {
+                self.missing_trees += 1;
+                self.unread_trees -= 1;
+                self.in_trees_error = false;
+            }
+            return;
+        };
+        self.in_trees_error = false;
+        if is_err && rest.starts_with("error checking trees") {
+            if tree_missing(rest) {
+                self.missing_trees += 1;
+            } else {
+                self.unread_trees += 1;
+                self.in_trees_error = true;
+            }
+        }
+        let list = if is_err {
+            &mut self.errors
+        } else {
+            &mut self.warnings
+        };
+        if list.len() < MAX_LISTED {
+            list.push(rest.to_string());
+        } else {
+            self.left_out += 1;
+        }
+        if rest.contains("is missing in index") {
+            self.missing_blobs += 1;
+        }
+        if let Some(id) = named_pack(rest) {
+            let kind = pack_trouble(rest);
+            if !self.packs.iter().any(|p| p.id == id && p.kind == kind) {
+                self.packs.push(PackFinding {
+                    id,
+                    kind,
+                    line: rest.to_string(),
+                });
+            }
+        }
+    }
+
+    /// The packs whose data is lost or damaged (`PackTrouble::is_damage`),
+    /// each once, in order.
+    pub fn damaged(&self) -> Vec<&str> {
+        let mut ids: Vec<&str> = Vec::new();
+        for p in self.packs.iter().filter(|p| p.kind.is_damage()) {
+            if !ids.contains(&p.id.as_str()) {
+                ids.push(&p.id);
+            }
+        }
+        ids
+    }
+
+    /// The named packs the index hasn't (`PackTrouble::NotIndexed`, whole
+    /// IDs), each once, in order: a `check_packs` that found these owes a
+    /// whole read (Run step 14), not damage.
+    pub fn not_indexed(&self) -> Vec<&str> {
+        let mut ids: Vec<&str> = Vec::new();
+        for p in self
+            .packs
+            .iter()
+            .filter(|p| p.kind == PackTrouble::NotIndexed)
+        {
+            if !ids.contains(&p.id.as_str()) {
+                ids.push(&p.id);
+            }
+        }
+        ids
+    }
+
+    /// The findings of packs that couldn't be read.
+    pub fn unreadable(&self) -> impl Iterator<Item = &PackFinding> {
+        self.packs
+            .iter()
+            .filter(|p| p.kind == PackTrouble::Unreadable)
+    }
+
+    /// The pack findings of OTHER, a later check's, added to these.
+    pub fn add_packs(&mut self, other: Findings) {
+        for e in other.errors {
+            if named_pack(&e).is_some() && !self.errors.contains(&e) {
+                self.errors.push(e);
+            }
+        }
+        for p in other.packs {
+            if !self.packs.iter().any(|q| q.id == p.id && q.kind == p.kind) {
+                self.packs.push(p);
+            }
+        }
+    }
+
+    /// NOW, what a second read of some packs found (none for one that is
+    /// whole), in the place of the findings that name those packs NAMES.
+    pub fn read_again(
+        &mut self,
+        names: &std::collections::BTreeSet<String>,
+        now: Vec<PackFinding>,
+    ) {
+        self.packs.retain(|p| !names.contains(&p.id));
+        self.errors
+            .retain(|e| !named_pack(e).is_some_and(|id| names.contains(&id)));
+        for f in now {
+            self.errors.push(f.line.clone());
+            self.packs.push(f);
+        }
+    }
+}
+
+/// `check`'s findings in its standard error LINES.
+pub fn findings(lines: &[String]) -> Findings {
+    let mut f = Findings::default();
+    for l in lines {
+        f.add(l);
+    }
+    f
+}
+
+/// What a finding (REST, its level taken off) that names a pack says of
+/// it, by `rustic_core`'s `CheckError` texts (commands/check.rs).
+fn pack_trouble(rest: &str) -> PackTrouble {
+    use PackTrouble as T;
+    if rest.contains("Type: Pack, Id: ") {
+        return if rest.starts_with("Cached file ") || rest.starts_with("Error reading cached file ")
+        {
+            T::Cache
+        } else if rest.starts_with("Error reading file ") {
+            T::Unreadable
+        } else if rest.starts_with("cold file for hot file ") {
+            T::Missing
+        } else {
+            T::Other
+        };
+    }
+    if rest.starts_with("error reading pack ") {
+        T::Unreadable
+    } else if rest.starts_with("error checking pack ") {
+        T::Corrupt
+    } else if rest.contains(": named to be read, but the index has no such pack") {
+        T::NotIndexed
+    } else if (rest.contains("is referenced by the index") && rest.contains("but not present"))
+        || rest.contains(": named to be read, but ")
+    {
+        T::Missing
+    } else if rest.contains("not referenced in index") {
+        T::Other
+    } else if rest.contains("Header length in pack file")
+        || rest.contains("Header from pack file does not match the index")
+        || rest.contains("blob type does not match")
+        || rest.contains("offset in index")
+    {
+        T::IndexOnly
+    } else if rest.contains("Hash mismatch")
+        || rest.contains("data size does not match")
+        || rest.contains("size computed by index")
+        || rest.contains("Actual uncompressed length")
+    {
+        T::Corrupt
+    } else {
+        T::Other
+    }
+}
+
+/// The pack a check finding names: `... pack ID ...`, `hot pack ID`, or
+/// `Type: Pack, Id: ID`.
+fn named_pack(line: &str) -> Option<String> {
+    let word = |s: &str| {
+        let id: String = s
+            .chars()
+            .take_while(char::is_ascii_hexdigit)
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        is_id_prefix(&id).then_some(id)
+    };
+    if let Some(i) = line.find("Type: Pack, Id: ") {
+        return word(&line[i + "Type: Pack, Id: ".len()..]);
+    }
+    let mut at = 0;
+    while let Some(i) = line[at..].find("pack ") {
+        let start = at + i;
+        // "pack" as a word of its own (not "unpack", "packs").
+        let before_ok = start == 0
+            || !line[..start]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
+        if before_ok {
+            if let Some(id) = word(&line[start + 5..]) {
+                return Some(id);
+            }
+        }
+        at = start + 5;
+    }
+    None
+}
+
+/// Whether a backup's `[WARN]` line (W, its level taken off) is about its
+/// parent snapshot, not about the system's files: `rustic_core`'s archiver
+/// (archiver/parent.rs) gives these when the index lacks blobs the parent
+/// used (a damaged pack taken out, open question 19) and reads the file
+/// again whole, or when a parent tree can't be loaded and reads that
+/// folder without a parent.  Nothing is left out of the snapshot, but
+/// rustic-bko 0.12.0+backotter.10 counts each as incomplete, so the backup
+/// exits 3 under strict exit.
+pub fn is_parent_warning(w: &str) -> bool {
+    (w.starts_with("missing blobs in index for unchanged file ")
+        && w.ends_with("; re-reading file"))
+        || w.starts_with("ignoring error when loading parent tree ")
+}
+
+/// Whether a backup that saved its snapshot is partial (Run step 9): it
+/// exited 3 (EXIT3), and not only for its parent: UNREADABLE warnings
+/// other than the PARENT ones, or source errors (`summary.error_count`).
+/// An exit 3 with no warning at all is partial: nothing says it isn't.
+pub fn partial(exit3: bool, unreadable: usize, parent: usize, error_count: u64) -> bool {
+    exit3 && (unreadable > 0 || error_count > 0 || parent == 0)
+}
+
+/// Whether `backup --help` (HELP) offers `--add-file`, which every
+/// backup needs to carry its own layout (decision 3; bko-stick-backup's
+/// check).
+pub fn has_add_file(help: &str) -> bool {
+    help.contains("--add-file")
+}
+
+/// Whether standard error says the repository has no config (rustic's
+/// "No repository config file found"): nothing at that path, or, for a
+/// REST server, any answer to `HEAD config` but a success (rustic's REST
+/// backend takes a 401, 403 or 500 the same as a 404).
+pub fn says_no_config(lines: &[String]) -> bool {
+    lines
+        .iter()
+        .any(|l| l.contains("No repository config file found"))
+}
+
+/// Whether standard error says the password opens no key.
+pub fn says_wrong_password(lines: &[String]) -> bool {
+    lines.iter().any(|l| {
+        l.contains("The password that has been entered, seems to be incorrect")
+            || l.contains("No suitable key found for the given password")
+    })
+}
+
+/// Whether standard error says the server couldn't be reached at all
+/// (rustic's REST backend gives up after its backoff: refused, no route,
+/// no such host, TLS).
+pub fn says_unreachable(lines: &[String]) -> bool {
+    lines
+        .iter()
+        .any(|l| l.contains("error sending request for url") || l.contains("Backoff failed"))
+}
+
+/// Whether `dump`'s standard error says the path isn't in the snapshot
+/// (``Node `NAME` not found in tree.``).
+pub fn says_not_in_tree(lines: &[String]) -> bool {
+    lines
+        .iter()
+        .any(|l| l.trim_start().starts_with("Node `") && l.contains("` not found in tree"))
+}
+
+/// Whether standard error says a repository's file couldn't be written for
+/// want of room: the drive full (ENOSPC), a quota used up (EDQUOT), or a
+/// rest-server that has either (507).  Not a `[WARN]`: that is the cache's
+/// disk, the system's own.
+pub fn says_no_room(lines: &[String]) -> bool {
+    const WORDS: [&str; 3] = [
+        "(os error 28)",
+        "(os error 122)",
+        "507 Insufficient Storage",
+    ];
+    lines
+        .iter()
+        .filter(|l| !l.starts_with("[WARN]"))
+        .any(|l| WORDS.iter().any(|w| l.contains(w)))
+}
+
+/// What a `prune` says it does, in bytes as its sizes round them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PruneSaid {
+    /// What no snapshot uses (`total prune:`, packs in no index among it):
+    /// deleted now with `--instant-delete`, else marked.
+    pub unused: u64,
+    /// What an earlier prune marked at least 23 hours ago (`complete
+    /// deletion:`): deleted.
+    pub due: u64,
+    /// What one marked later (`keep marked:`): deleted too with
+    /// `--instant-delete`, else kept until then.
+    pub young: u64,
+    /// `nothing to do!`: no index written, so nothing was marked, not even
+    /// the packs in no index.
+    pub idle: bool,
+}
+
+/// `prune`'s `[INFO]` lines; None when they don't say it.
+pub fn prune_said(lines: &[String]) -> Option<PruneSaid> {
+    let info = |what: &str| {
+        lines
+            .iter()
+            .find_map(|l| l.strip_prefix("[INFO]")?.trim_start().strip_prefix(what))
+    };
+    let size = |what: &str| size_of(info(what)?.rsplit(',').next()?);
+    Some(PruneSaid {
+        unused: size("total prune:")?,
+        due: size("- complete deletion:")?,
+        young: size("- keep marked:")?,
+        idle: info("nothing to do!").is_some(),
+    })
+}
+
+/// A size as rustic writes it (`0 B`, `132.7 MiB`), in bytes.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "rounded to a tenth of its unit already"
+)]
+fn size_of(text: &str) -> Option<u64> {
+    let (n, unit) = text.trim().split_once(' ')?;
+    let power = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+        .iter()
+        .position(|u| *u == unit)?;
+    let n: f64 = n.parse().ok()?;
+    let bytes = n * (1u64 << (10 * power)) as f64;
+    (bytes.is_finite() && bytes >= 0.0).then_some(bytes.round() as u64)
+}
+
+/// The line that says most about a failure: the `Message:` paragraph's
+/// first line, else the last `error:` line, else the last line that isn't
+/// rustic's boilerplate.
+pub fn last_word(lines: &[String]) -> String {
+    let boiler = |l: &str| {
+        let t = l.trim();
+        t.is_empty()
+            || t.starts_with("[INFO]")
+            || t.starts_with("Backtrace:")
+            || t.starts_with("disabled backtrace")
+            || t == "Some additional details ..."
+            || t.starts_with("For more information, see")
+    };
+    if let Some(i) = lines.iter().position(|l| l.trim() == "Message:") {
+        if let Some(m) = lines[i + 1..].iter().find(|l| !boiler(l)) {
+            return m.trim().to_string();
+        }
+    }
+    if let Some(e) = lines.iter().rev().find(|l| l.starts_with("error:")) {
+        return e.trim().to_string();
+    }
+    lines
+        .iter()
+        .rev()
+        .find(|l| !boiler(l))
+        .map(|l| l.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// TEXT, an RFC 3339 time (`YYYY-MM-DDTHH:MM:SS[.F][Z|±HH:MM]`), in UTC:
+/// seconds since 1970 and nanoseconds.
+pub fn utc(text: &str) -> Option<(i64, u32)> {
+    let bytes = text.as_bytes();
+    let num = |range: std::ops::Range<usize>| -> Option<i64> {
+        let digits = bytes.get(range)?;
+        if !digits.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(digits).ok()?.parse().ok()
+    };
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let (year, month, day) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (hour, minute, second) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let mut at = 19;
+    let mut nanos: u32 = 0;
+    if bytes.get(at) == Some(&b'.') {
+        at += 1;
+        let start = at;
+        while let Some(&digit) = bytes.get(at).filter(|c| c.is_ascii_digit()) {
+            if at - start < 9 {
+                nanos = nanos * 10 + u32::from(digit - b'0');
+            }
+            at += 1;
+        }
+        if at == start {
+            return None;
+        }
+        for _ in (at - start)..9 {
+            nanos *= 10;
+        }
+    }
+    let offset = match bytes.get(at) {
+        Some(b'Z' | b'z') if at + 1 == bytes.len() => 0,
+        Some(&sign @ (b'+' | b'-')) if at + 6 == bytes.len() && bytes[at + 3] == b':' => {
+            let (oh, om) = (num(at + 1..at + 3)?, num(at + 4..at + 6)?);
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            let east = oh * 3600 + om * 60;
+            if sign == b'-' { -east } else { east }
+        }
+        _ => return None,
+    };
+    let secs =
+        days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second - offset;
+    Some((secs, nanos))
+}
+
+/// Days from 1970-01-01 to Y-M-D (proleptic Gregorian).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "58e6d50e46218b9aa5f58b62ee74ac5c2198bea560ccca33c48aa8ba4e1d7a01";
+    const B: &str = "7c2c22f2f2304352068eb776886da960c44e99e24cb02589bc5b3f027edce2af";
+    const C: &str = "65a5cd1d78354fedc8867ba09276a2d8a255e86d0f01078072334baef40f1c15";
+
+    fn snap_json(id: &str, time: &str, tags: &str, extra: &str) -> String {
+        format!(
+            r#"{{"time":"{time}","program_version":"rustic 0.12.0+backotter.8","tree":"e1","paths":["/"],"hostname":"h1","username":"","uid":0,"gid":0,"tags":[{tags}]{extra},"id":"{id}"}}"#
+        )
+    }
+
+    #[test]
+    fn times() {
+        assert_eq!(utc("1970-01-01T00:00:00Z"), Some((0, 0)));
+        assert_eq!(
+            utc("2026-12-16T03:01:04.38034483+01:00"),
+            Some((1_797_386_464, 380_344_830))
+        );
+        assert_eq!(
+            utc("2026-12-16T02:01:04.38034483Z").unwrap().0,
+            1_797_386_464
+        );
+        assert_eq!(utc("2000-03-01T00:00:00-00:30").unwrap().0, 951_870_600);
+        assert_eq!(
+            utc("2026-12-16T03:01:04.1234567891Z").unwrap().1,
+            123_456_789
+        );
+        for bad in [
+            "",
+            "2026-12-16",
+            "2026-12-16T03:01:04",
+            "2026-13-16T03:01:04Z",
+            "2026-12-16T03:01:04.Z",
+            "2026-12-16T03:01:04+0100",
+            "2026-12-16T03:01:04Zx",
+        ] {
+            assert_eq!(utc(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn snapshots_grouped_or_flat() {
+        let grouped = format!(
+            r#"[{{"group_key":{{"hostname":"h1","label":"","paths":["/"]}},"snapshots":[{},{}]}}]"#,
+            snap_json(
+                B,
+                "2026-12-16T03:01:05+01:00",
+                r#""bko-unchecked""#,
+                &format!(r#","original":"{A}""#)
+            ),
+            snap_json(
+                C,
+                "2026-12-16T02:01:04Z",
+                r#""bko-unchecked","excluded:/x""#,
+                r#","summary":{"error_count":2,"files_new":1}"#
+            ),
+        );
+        let s = snapshots(&grouped).unwrap();
+        // Oldest first: C (02:01:04Z) before B (02:01:05Z).
+        assert_eq!(
+            s.iter().map(|s| &s.id[..8]).collect::<Vec<_>>(),
+            ["65a5cd1d", "7c2c22f2"]
+        );
+        assert_eq!(s[0].error_count, 2);
+        assert!(s[0].has_tag("excluded:/x"));
+        assert_eq!(s[1].original.as_deref(), Some(A));
+        assert_eq!(s[1].first_id(), A);
+        assert_eq!(s[0].first_id(), C);
+        assert_eq!(s[1].paths, ["/"]);
+        // Its own ID as its original (rustic-bko's for one never saved
+        // anew): none.
+        let flat = format!(
+            "[{}]\n",
+            snap_json(
+                A,
+                "2026-12-16T03:01:04Z",
+                "",
+                &format!(r#","original":"{A}""#)
+            )
+        );
+        let f = snapshots(&flat).unwrap();
+        assert_eq!(f[0].original, None);
+        assert_eq!(f[0].first_id(), A);
+        assert_eq!(f[0].tags, Vec::<String>::new());
+        assert_eq!(f[0].error_count, 0);
+        assert_eq!(snapshots("[]").unwrap(), []);
+        for bad in [
+            "",
+            "{}",
+            r#"[{"snapshots":{}}]"#,
+            r#"[{"id":"x","time":"2026-12-16T03:01:04Z"}]"#,
+            &format!(r#"[{{"id":"{A}"}}]"#),
+            &format!(r#"[{{"id":"{A}","time":"2026-12-16T03:01:04Z","tags":"x"}}]"#),
+            &format!(r#"[{{"id":"{A}","time":"2026-12-16T03:01:04Z","original":"abc"}}]"#),
+        ] {
+            assert!(snapshots(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn renamed_as_bko_store() {
+        let mk = |id: &str, orig: Option<&str>, t: i64| Snapshot {
+            id: id.into(),
+            original: orig.map(Into::into),
+            tree: String::new(),
+            time: String::new(),
+            utc: (t, 0),
+            hostname: String::new(),
+            label: String::new(),
+            paths: vec![],
+            tags: vec![],
+            error_count: 0,
+        };
+        let snaps = [
+            mk(A, None, 1),
+            mk(B, Some(C), 2),
+            mk(&"d".repeat(64), Some(C), 3),
+        ];
+        assert_eq!(renamed(&snaps, A).unwrap().id, A);
+        assert_eq!(renamed(&snaps, C).unwrap().id, "d".repeat(64));
+        assert!(renamed(&snaps, &"e".repeat(64)).is_none());
+    }
+
+    /// A tag change on ID is followed to what it saved, also with an older
+    /// copy of the snapshot there: the first one itself, or one saved
+    /// from it.
+    #[test]
+    fn retagged_past_an_older_copy() {
+        let d = "d".repeat(64);
+        let mk = |id: &str, orig: Option<&str>, tag: &str| {
+            let orig = orig.map_or_else(String::new, |o| format!(r#","original":"{o}""#));
+            let tag = format!(r#","tags":["{tag}"]{orig}"#);
+            let s = snap_json(id, "2026-12-16T03:01:04Z", "", &tag);
+            snapshot(&json::parse(&s).unwrap()).unwrap()
+        };
+        let old = mk(A, None, "bko-unchecked");
+        let id = |s: Option<&Snapshot>| s.map(|s| s.id.clone());
+        // B, first saved as A, now D; A beside it, or not.
+        let before = [old.clone(), mk(B, Some(A), "x")];
+        let after = [old.clone(), mk(&d, Some(A), "y")];
+        assert_eq!(id(retagged(&before, &after, B)), Some(d.clone()));
+        assert_eq!(id(retagged(&before[1..], &after[1..], B)), Some(d.clone()));
+        // The older copy itself changed, the newer one beside it.
+        let after = [before[1].clone(), mk(&d, Some(A), "y")];
+        assert_eq!(id(retagged(&before, &after, A)), Some(d));
+        // Tagged so already: nothing saved, B as it was.
+        assert_eq!(id(retagged(&before, &before, B)), Some(B.into()));
+        // Gone, and nothing new; or not there at all.
+        assert_eq!(id(retagged(&before, &before[..1], B)), None);
+        assert_eq!(id(retagged(&before, &before, C)), None);
+    }
+
+    #[test]
+    fn configs() {
+        let c = repo_config(&format!(
+            "{{\"version\":2,\"id\":\"{A}\",\"chunker_polynomial\":\"3f281b98d6bf63\"}}\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            c,
+            RepoConfig {
+                id: A.into(),
+                version: 2
+            }
+        );
+        assert!(repo_config("").is_err());
+        assert!(repo_config(r#"{"version":2,"id":"eede"}"#).is_err());
+        assert!(repo_config(&format!(r#"{{"id":"{A}"}}"#)).is_err());
+    }
+
+    #[test]
+    fn packs_listed() {
+        let out = format!("PackId({A})\n {B}\n\n");
+        assert_eq!(pack_ids(&out).unwrap(), [A, B]);
+        assert_eq!(pack_ids("").unwrap(), Vec::<String>::new());
+        // A line of another form fails the list, never shortens it.
+        for bad in [
+            format!("PackId({A})\nPackId(short)\n"),
+            format!("{A}\nPackId({B}) mark\n"),
+            format!("Pack {A}\n"),
+        ] {
+            assert!(pack_ids(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    fn lines(s: &str) -> Vec<String> {
+        s.lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn check_findings() {
+        use PackTrouble as T;
+        // As rustic-bko 0.12.0+backotter.8 wrote them for a pack whose
+        // bytes were changed, then for the same pack taken out of the
+        // index; and rustic_core's other pack findings.
+        let err = lines(
+            "[INFO] using config /run/bko-backup/archiver-profile.toml\n\
+             [ERROR] Cached file Type: Pack, Id: 1d5d6697 is not identical to backend!\n\
+             [ERROR] error checking pack 0a5a616e : `rustic_core` experienced an error related to `cryptographic operations`.\n\
+             \n\
+             Message:\n\
+             Data decryption failed, MAC check failed.\n\
+             [ERROR] file \"big\" blob a189d4ee is missing in index\n\
+             [ERROR] file \"s\" blob 4c47b3e8 is missing in index\n\
+             [WARN] pack 0a5a616e not referenced in index. Can be a parallel backup job. To repair: 'rustic repair index'.\n\
+             [ERROR] pack 99aa00bb: Hash mismatch. Computed hash: 0123abcd\n\
+             [ERROR] pack 12345678 mark: None is referenced by the index with size 1234 but not present! To repair: 'rustic repair index'.\n\
+             [ERROR] error reading pack 2222aaaa : `rustic_core` experienced an error related to `the backend`.\n\
+             [ERROR] pack 3333bbbb: Header from pack file does not match the index\n\
+             [ERROR] pack 4444cccc: No time is set! Run prune to correct this!\n\
+             [ERROR] pack 99aa00bb: Hash mismatch. Computed hash: 0123abcd\n\
+             error: `rustic_core` experienced an error related to `the repository`.\n",
+        );
+        let f = findings(&err);
+        assert_eq!(
+            f.packs
+                .iter()
+                .map(|p| (p.id.as_str(), p.kind))
+                .collect::<Vec<_>>(),
+            [
+                ("1d5d6697", T::Cache),
+                ("0a5a616e", T::Corrupt),
+                ("0a5a616e", T::Other),
+                ("99aa00bb", T::Corrupt),
+                ("12345678", T::Missing),
+                ("2222aaaa", T::Unreadable),
+                ("3333bbbb", T::IndexOnly),
+                ("4444cccc", T::Other),
+            ]
+        );
+        assert_eq!(f.damaged(), ["0a5a616e", "99aa00bb", "12345678"]);
+        let u: Vec<_> = f.unreadable().collect();
+        assert_eq!(u.len(), 1);
+        assert!(u[0].line.contains("`the backend`"), "{:?}", u[0]);
+        assert_eq!(f.errors.len(), 10);
+        assert_eq!(f.warnings.len(), 1);
+        assert_eq!(f.left_out, 0);
+        assert_eq!(f.missing_blobs, 2);
+        // A stopped backup's leftover pack, and a cache that differs: no
+        // damage.
+        let benign = findings(&lines(
+            "[WARN] pack 0a5a616e not referenced in index. Can be a parallel backup job. To repair: 'rustic repair index'.\n\
+             [ERROR] Cached file Type: Pack, Id: 1d5d6697 is not identical to backend!\n",
+        ));
+        assert_eq!(benign.packs.len(), 2);
+        assert_eq!(benign.damaged(), Vec::<&str>::new());
+        assert_eq!(findings(&lines("[INFO] all good\n")), Findings::default());
+        // Not "pack" as a word, or no ID after it.
+        let none = findings(&lines(
+            "[ERROR] unpack deadbeef failed\n[ERROR] packs 1234abcd\n[ERROR] pack none\n",
+        ));
+        assert_eq!(none.packs, Vec::<PackFinding>::new());
+    }
+
+    #[test]
+    fn named_packs_findings() {
+        use PackTrouble as T;
+        // As rustic-bko 0.12.0+backotter.10 writes them for
+        // --read-data-packs-from.
+        let f = findings(&lines(&format!(
+            "[INFO] reading the 2 named packs in full, and no other\n\
+             [ERROR] pack {A}: named to be read, but the index has no such pack\n\
+             [ERROR] pack 12345678 mark: None is referenced by the index with size 9 but not present! To repair: 'rustic repair index'.\n\
+             [ERROR] pack {B}: named to be read, but it is not in the repository, only in the index\n"
+        )));
+        assert_eq!(
+            f.packs
+                .iter()
+                .map(|p| (p.id.as_str(), p.kind))
+                .collect::<Vec<_>>(),
+            [
+                (A, T::NotIndexed),
+                ("12345678", T::Missing),
+                (B, T::Missing)
+            ]
+        );
+        // Not in the index: stale, a whole read owed, not damage.
+        assert_eq!(f.damaged(), ["12345678", B]);
+        assert_eq!(f.not_indexed(), [A]);
+        assert_eq!(
+            findings(&lines("[INFO] x\n")).not_indexed(),
+            Vec::<&str>::new()
+        );
+    }
+
+    #[test]
+    fn added() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            added_packs(&s(&[A, "x"]), &s(&[B, A, B, "c"])),
+            s(&[B, "c"])
+        );
+        assert_eq!(added_packs(&s(&[A, B]), &s(&[B])), Vec::<String>::new());
+        assert_eq!(added_packs(&[], &s(&[A])), s(&[A]));
+    }
+
+    #[test]
+    fn index_packs_listed() {
+        let out = format!(
+            "Data PackId({A}) 1234 2026-12-16 10:00:00\nTree {B} 99 \n\nData PackId({A}) 1 x\n"
+        );
+        assert_eq!(index_pack_ids(&out).unwrap(), [A, B]);
+        assert_eq!(index_tree_pack_ids(&out).unwrap(), [B]);
+        assert_eq!(index_pack_ids("").unwrap(), Vec::<String>::new());
+        for bad in [
+            "Data PackId(short) 1 x\n".to_string(),
+            format!("{A}\n"),
+            "Data\n".to_string(),
+        ] {
+            assert!(index_pack_ids(&bad).is_err(), "{bad:?}");
+            assert!(index_tree_pack_ids(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// A snapshot whose root tree's pack was taken out: `rustic_core`'s
+    /// `ErrorCheckingTrees`, its message on the lines after.
+    #[test]
+    fn trees_missing_from_the_index() {
+        let f = findings(&lines(
+            "[ERROR] error checking trees : `rustic_core` experienced an error related to `internal operations`.\n\
+             \n\
+             Message:\n\
+             Tree ID `0a5a616e` not found in index\n\
+             [ERROR] check found errors!\n",
+        ));
+        assert_eq!((f.missing_trees, f.unread_trees), (1, 0));
+        assert_eq!(f.missing_blobs, 0);
+        // Another tree error (a backend failure) isn't one.
+        let f = findings(&lines(
+            "[ERROR] error checking trees : `rustic_core` experienced an error related to `backend`.\n\
+             Message:\n\
+             reading failed\n\
+             [WARN] Tree ID `x` not found in index\n\
+             Tree ID `0a5a616e` not found in index\n",
+        ));
+        assert_eq!((f.missing_trees, f.unread_trees), (0, 1));
+        let f = findings(&lines(
+            "[ERROR] error checking trees : Tree ID `0a5a616e` not found in index\n",
+        ));
+        assert_eq!((f.missing_trees, f.unread_trees), (1, 0));
+    }
+
+    /// What a pack's second read found takes the place of every finding
+    /// that names it, and of no other.
+    #[test]
+    fn packs_read_again() {
+        let mut f = findings(&lines(
+            "[ERROR] error reading pack aaaaaaaa : the backend\n\
+             [ERROR] error checking pack aaaaaaaa : Hash mismatch\n\
+             [ERROR] check found errors!\n",
+        ));
+        assert_eq!(f.damaged(), ["aaaaaaaa"]);
+        f.add_packs(findings(&lines(
+            "[ERROR] error checking trees : the backend\n\
+             [ERROR] error reading pack aaaaaaaa : the backend\n\
+             [ERROR] error reading pack bbbbbbbb : the backend\n",
+        )));
+        assert_eq!(f.packs.len(), 3);
+        assert_eq!((f.errors.len(), f.unread_trees), (4, 0));
+        let names = std::iter::once("aaaaaaaa".to_string()).collect();
+        let lost = PackFinding {
+            id: A.into(),
+            kind: PackTrouble::Lost,
+            line: format!("pack {A}, read once more: Input/output error"),
+        };
+        let mut again = f.clone();
+        again.read_again(&names, vec![lost.clone()]);
+        assert_eq!(again.damaged(), [A]);
+        assert_eq!(again.unreadable().count(), 1);
+        assert_eq!(again.errors.last(), Some(&lost.line));
+        // Whole: no finding is left of it.
+        f.read_again(&names, Vec::new());
+        assert!(f.damaged().is_empty());
+        assert_eq!(
+            f.errors,
+            [
+                "check found errors!",
+                "error reading pack bbbbbbbb : the backend"
+            ]
+        );
+    }
+
+    #[test]
+    fn findings_listed_up_to_a_limit() {
+        let mut f = Findings::default();
+        f.add("[ERROR] pack 12345678 mark: None is referenced by the index with size 1 but not present!");
+        for _ in 0..MAX_LISTED + 5 {
+            f.add("[ERROR] file \"x\" blob a189d4ee is missing in index");
+        }
+        assert_eq!(f.errors.len(), MAX_LISTED);
+        assert_eq!(f.left_out, 6);
+        assert_eq!(f.missing_blobs, MAX_LISTED + 5);
+        assert_eq!(f.damaged(), ["12345678"]);
+    }
+
+    #[test]
+    fn messages() {
+        let absent = lines(
+            "[INFO] using config /p.toml\nerror: `rustic_core` experienced an error related to `the configuration`.\n\nMessage:\nNo repository config file found for `rest:http://bko:***@127.0.0.1:18431/auth/r/`. Please check the repository.\n\n\nSome additional details ...\n\nBacktrace:\ndisabled backtrace (set 'RUST_BACKTRACE=\"1\"' environment variable to enable)\n",
+        );
+        assert!(says_no_config(&absent));
+        assert!(!says_wrong_password(&absent));
+        assert!(last_word(&absent).starts_with("No repository config file found"));
+        let wrong = lines(
+            "error: `rustic_core` experienced an error related to `credentials handling`.\n\nMessage:\nThe password that has been entered, seems to be incorrect. No suitable key found for the given password. Please check your password and try again.\n",
+        );
+        assert!(says_wrong_password(&wrong));
+        let gone = lines(
+            "[WARN] Error error sending request for url (http://127.0.0.1:9/x/config) at 1s, retrying\nerror: `rustic_core` experienced an error related to `the backend`.\n\nMessage:\nBackoff failed, please check the logs for more information.\n",
+        );
+        assert!(says_unreachable(&gone));
+        assert!(!says_no_config(&gone));
+        let node = lines("Message:\nNode `nope` not found in tree.\n\nWe believe this is a bug\n");
+        assert!(says_not_in_tree(&node));
+        assert!(!says_not_in_tree(&absent));
+        assert_eq!(
+            last_word(&lines(
+                "[INFO] x\nerror: the argument '--json' cannot be used with '--all'\n\nUsage: ...\n"
+            )),
+            "error: the argument '--json' cannot be used with '--all'"
+        );
+        assert_eq!(
+            last_word(&lines("[INFO] x\nsomething odd\n\n")),
+            "something odd"
+        );
+        assert_eq!(last_word(&[]), "");
+        assert!(has_add_file("      --add-file <PATH=FILE>\n"));
+        assert!(!has_add_file("      --as-path <PATH>\n"));
+    }
+
+    /// A full drive's or server's words, as rustic-bko .10 gives them: the
+    /// cause stands far from the message and before the last line.
+    #[test]
+    fn no_room_left() {
+        let drive = "[ERROR] error backing up /run/bko-backup/tree: `rustic_core` experienced an error related to `input/output operations`.\n\nMessage:\nFailed to write to the buffer: `/run/bko-backup/machine/repo/data/9a/9a00-tmp-`. Please check the file and try again.\n\n\nCaused by:\nNo space left on device (os error 28)\n : (source: Os { code: 28, kind: StorageFull, message: \"No space left on device\" })\n\nBacktrace:\ndisabled backtrace (set 'RUST_BACKTRACE=\"1\"' environment variable to enable)\nerror: Not all snapshots were generated successfully!\n";
+        assert!(says_no_room(&lines(drive)));
+        for (from, to) in [
+            (
+                "No space left on device (os error 28)",
+                "Disk quota exceeded (os error 122)",
+            ),
+            (
+                "No space left on device (os error 28)",
+                "HTTP status server error (507 Insufficient Storage) for url (http://127.0.0.1:8000/m/data/9a00)",
+            ),
+        ] {
+            assert!(says_no_room(&lines(&drive.replace(from, to))), "{to}");
+        }
+        let other = drive.replace(
+            "No space left on device (os error 28)",
+            "Input/output error (os error 5)",
+        );
+        assert!(!says_no_room(&lines(&other)));
+        // The cache's disk is the system's: a warning, not the target's.
+        assert!(!says_no_room(&lines(
+            "[WARN] Error in cache backend writing Index,9a00: No space left on device (os error 28)\nerror: something else\n"
+        )));
+    }
+
+    #[test]
+    fn what_a_prune_frees() {
+        let said = "[INFO] repository local:/r: password is correct.\n[INFO] to repack:          0 packs,          0 blobs,        0 B\n[INFO] this removes:                         0 blobs,        0 B\n[INFO] to delete:          2 packs,         12 blobs,   30.0 MiB\n[INFO] unindexed:          5 packs,         ?? blobs,  132.7 MiB\n[INFO] total prune:                         12 blobs,  162.7 MiB\n[INFO] remaining:                          118 blobs,   12.1 MiB\n[INFO] unused size after prune:        0 B (0.00% of remaining size)\n[INFO] packs marked for deletion:          3,    1.5 GiB\n[INFO]  - complete deletion:               2,    1.0 GiB\n[INFO]  - keep marked:                     1,  512 KiB\n[INFO]  - recover:                         0,        0 B\n";
+        let want = PruneSaid {
+            unused: 170_603_315,
+            due: 1 << 30,
+            young: 512 << 10,
+            idle: false,
+        };
+        assert_eq!(prune_said(&lines(said)), Some(want));
+        assert_eq!(
+            prune_said(&lines(&format!("{said}[INFO] nothing to do!\n"))),
+            Some(PruneSaid { idle: true, ..want })
+        );
+        assert_eq!(prune_said(&lines(&said.replace("MiB", "MB"))), None);
+        assert_eq!(prune_said(&lines("[INFO] nothing to do!\n")), None);
+    }
+
+    /// After a damaged pack is taken out, the next backup's parent
+    /// warnings make rustic-bko exit 3 with nothing left out: not partial.
+    #[test]
+    fn parent_warnings_are_not_partial() {
+        assert!(is_parent_warning(
+            "missing blobs in index for unchanged file /run/bko-backup/tree/etc/a b; re-reading file"
+        ));
+        assert!(is_parent_warning(
+            "ignoring error when loading parent tree 1234abcd: blob not found"
+        ));
+        assert!(!is_parent_warning(
+            "- error: archival /etc/shadow: Permission denied (os error 13)"
+        ));
+        assert!(!is_parent_warning(
+            "missing blobs in index for unchanged file /x"
+        ));
+        assert!(!partial(false, 3, 0, 1));
+        assert!(!partial(true, 0, 2, 0));
+        assert!(partial(true, 1, 2, 0));
+        assert!(partial(true, 0, 2, 1));
+        assert!(partial(true, 0, 0, 0));
+    }
+}

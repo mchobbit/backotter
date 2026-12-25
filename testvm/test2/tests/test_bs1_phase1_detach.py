@@ -187,7 +187,7 @@ class Phase1Detach(unittest.TestCase):
         """--detach is handled before the traps and hold_awake, and alone."""
         text = (BS1 / "bs1-backup").read_text()
         at = text.index("if [[ ${1:-} == --detach ]]; then")
-        self.assertLess(at, text.index("rawvol_unstage; rawpart_unstage; drop_tree' EXIT"))
+        self.assertLess(at, text.index("rawvol_unstage; rawpart_unstage; drop_tree || exit 1' EXIT"))
         self.assertLess(at, text.index("\nhold_awake "))
         self.assertIn('phase1_detach "$SYS_RUN/backotter" "$(readlink -f "$0")"', text)
 

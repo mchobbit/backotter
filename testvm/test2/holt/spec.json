@@ -54,6 +54,7 @@
         "testvm/holttest1d/prep/tumbleweed-snapper.sh": "ht1.sh's default HT_SOURCE_PREP for leap16* (snapper's chain, the old root and a rolled-back default: docs/design/leap16.md L5)",
         "testvm/holttest1d/prep/easyos-overlay.sh": "ht1.sh's default HT_SOURCE_PREP for easyos* (a whiteout and an opaque directory in EasyOS's session; the guest is in Czerny's cache alone, not in Test2: testvm/holttest1d/README.md)",
         "testvm/holttest1d/grub-menu.py": "guests whose older slots ht1-tu.sh boots through GRUB's serial snapshot submenu (vm_up's GRUB_MENU: microos)",
+        "testvm/holttest1d/parrot-boot.sh": "parrot* guests, whose boot chain ht1.sh records with it (PARROT_BOOT: parrot_record, for them alone; docs/design/parrot.md); none is registered",
         "testvm/holttest1d/nvboot-efivars.sh": "the UEFI guests (firmware uefi, classes.json holt.uefi): ht1.sh inlines it in NVBOOT, which runs only with a GVARS store (ht1.sh: uefi and --no-secure-boot) and reads the booted entry from efivarfs where efibootmgr is missing (Guix System)"
       }
     },

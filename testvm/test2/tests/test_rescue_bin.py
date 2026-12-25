@@ -88,7 +88,7 @@ class RescueCheck(unittest.TestCase):
         self.assertEqual((bad, warn), ({}, []))
         self.assertEqual(seen[0], (H40, R40))   # holt's is asked to be an ancestor of rescue's
         # Then the newest floor rescue's has, and holt's has it too.
-        self.assertEqual(seen[1:], [("dd49f613", R40), ("dd49f613", H40)])
+        self.assertEqual(seen[1:], [("ea96aaaa", R40), ("ea96aaaa", H40)])
 
     def line(self, order, unknown=()):
         """An ancestor over the commits ORDER, oldest first, each the parent of the next; one in
@@ -107,13 +107,15 @@ class RescueCheck(unittest.TestCase):
         floors = [f for f, _ in reversed(R.RESCUE_HOLT_FLOORS)]   # oldest first
         cases = [
             # holt before every floor, rescue after them all: the newest named.
-            ([old] + floors + [new], "dd49f613"),
+            ([old] + floors + [new], "ea96aaaa"),
+            # holt with the sftp features, rescue asking for repo_file (bko-backup.md, BB12).
+            (floors[:-1] + [old, "ea96aaaa", new], "ea96aaaa"),
             # rescue between --ssh-key and the features: --ssh-key named.
-            ([old, "3997e3e5", "e6ad44ee", "b45ce8d2", new, "dd49f613"], "b45ce8d2"),
+            ([old, "3997e3e5", "e6ad44ee", "b45ce8d2", new, "dd49f613", "ea96aaaa"], "b45ce8d2"),
             # holt with --only-disk and --wipe-secret, rescue with --ssh-key.
-            (["3997e3e5", "e6ad44ee", old, "b45ce8d2", new, "dd49f613"], "b45ce8d2"),
+            (["3997e3e5", "e6ad44ee", old, "b45ce8d2", new, "dd49f613", "ea96aaaa"], "b45ce8d2"),
             # holt before --only-disk only.
-            ([old, "3997e3e5", new, "e6ad44ee", "b45ce8d2", "dd49f613"], "3997e3e5"),
+            ([old, "3997e3e5", new, "e6ad44ee", "b45ce8d2", "dd49f613", "ea96aaaa"], "3997e3e5"),
         ]
         for order, named in cases:
             with self.subTest(named=named, order=order):
@@ -128,7 +130,7 @@ class RescueCheck(unittest.TestCase):
         floors = [f for f, _ in reversed(R.RESCUE_HOLT_FLOORS)]
         for order in (floors + [old, new],                      # both after every floor
                       [old, new] + floors,                      # both before every floor
-                      ["3997e3e5", "e6ad44ee", old, new, "b45ce8d2", "dd49f613"]):   # the same floors
+                      ["3997e3e5", "e6ad44ee", old, new, "b45ce8d2", "dd49f613", "ea96aaaa"]):   # the same floors
             with self.subTest(order=order):
                 bad, warn = R.rescue_check({"netbsd": commits(holt=old, rescue=new)}, ["netbsd"], self.line(order))
                 self.assertEqual((bad, warn), ({}, []))
@@ -138,21 +140,21 @@ class RescueCheck(unittest.TestCase):
         commit: the older floors are checked."""
         old, new = "1" * 40, "2" * 40
         order = ["3997e3e5", "e6ad44ee", "b45ce8d2", old, new]
-        bad, _ = R.rescue_check({"netbsd": commits(holt=old, rescue=new)}, ["netbsd"], self.line(order, unknown=("dd49f613",)))
+        bad, _ = R.rescue_check({"netbsd": commits(holt=old, rescue=new)}, ["netbsd"], self.line(order, unknown=("dd49f613", "ea96aaaa")))
         self.assertEqual(bad, {})
         order = ["3997e3e5", "e6ad44ee", old, "b45ce8d2", new]
-        bad, _ = R.rescue_check({"netbsd": commits(holt=old, rescue=new)}, ["netbsd"], self.line(order, unknown=("dd49f613",)))
+        bad, _ = R.rescue_check({"netbsd": commits(holt=old, rescue=new)}, ["netbsd"], self.line(order, unknown=("dd49f613", "ea96aaaa")))
         self.assertIn("predates b45ce8d2", bad["netbsd"])
 
     def test_a_floor_git_cant_place_under_holt_refuses(self):
         old, new = "1" * 40, "2" * 40
 
         def ancestor(a, b):
-            if (a, b) == ("dd49f613", old):
+            if (a, b) == ("ea96aaaa", old):
                 return "git: timed out"
             return True
         bad, _ = R.rescue_check({"netbsd": commits(holt=old, rescue=new)}, ["netbsd"], ancestor)
-        self.assertIn("can't tell whether dd49f613 is an ancestor of 1111111: git: timed out", bad["netbsd"])
+        self.assertIn("can't tell whether ea96aaaa is an ancestor of 1111111: git: timed out", bad["netbsd"])
 
     def test_rescues_older_features_came_after_the_flags(self):
         """Open question 50: bko-rescue (app/mod.rs ONLY_DISK_FEATURES, WIPE_SECRET_FEATURES) takes a
@@ -1131,7 +1133,7 @@ class PromoteRescue(unittest.TestCase):
 
     def test_a_default_promotion_takes_it(self):
         r = self.pb("--dry-run", "cage")
-        self.assertIn("promoting bko-bin, cmp-bin, holt-bin, rescue-bin from chopin", r.stdout)
+        self.assertIn("promoting bko-bin, cmp-bin, holt-bin, rescue-bin, backup-bin from chopin", r.stdout)
         self.assertIn("cage rescue-bin: would copy 7 of 7 files", r.stdout)
 
     def test_none_on_the_source_fails_the_set_and_the_rest_goes(self):

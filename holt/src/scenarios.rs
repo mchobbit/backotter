@@ -14,6 +14,7 @@ use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 
 mod anduinos;
+mod antix;
 mod audit_md_probe;
 mod audit_probe;
 mod audit_r2bugreport;
@@ -46,13 +47,21 @@ mod linuxlite;
 mod luks_keys;
 mod mageia;
 mod mdwhole;
+mod mint27;
+mod mocaccino;
 mod mountviews;
 mod neon;
+pub(crate) mod nitrux;
 mod nobara;
 mod not_in_backup;
 mod obarun;
 mod openindiana;
+mod openkylin;
+mod openkylin_custom;
+mod openmamba;
+mod openmandriva;
 mod ostree;
+mod parrot;
 mod pclinuxos;
 mod peppermint;
 mod pikaos;
@@ -1127,8 +1136,10 @@ const DUMPS: &[Dump] = &[
         run(&elementary(true), true, FakeRunner::default())
     }),
     ("tuxedo", tuxedo::tuxedo_dump),
+    ("mint27", mint27::mint27_dump),
     ("deepin", deepin::deepin_dump),
     ("deepin_plain", deepin::deepin_plain_dump),
+    ("nitrux", nitrux::nitrux_dump),
     ("slackware15", || {
         run(&slackware::slackware15(), true, FakeRunner::default())
     }),

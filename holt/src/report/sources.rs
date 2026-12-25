@@ -267,6 +267,51 @@ pub(crate) fn runtime_keystores(
         .collect()
 }
 
+/// openKylin's /backup (docs/design/openkylin.md, "bko-holt support";
+/// the user's decision, 2026-12-13): the backup LV (ext4 `KYLIN-BACKUP`)
+/// the installer's `set_backup` fills (`backup/current`, `backup/snapshots`)
+/// and kylin's backup tool writes to, which fstab mounts `noauto`, so
+/// nothing has it mounted at dump time.  As `ABRoot`'s init LV
+/// (`crate::abroot`), a source with no `from`, at /backup, with the
+/// read-only mount a backup makes there; load mounts it from fstab for the
+/// restore.  Only on `openKylin` (os-release's ID `openkylin`), for
+/// fstab's `noauto` /backup whose device resolved, when no source has
+/// /backup already.  `FS_OF` gives the resolved device's (node, type) when
+/// it holds a file system that nothing mounts.
+pub fn kylin_backup(
+    os_id: Option<&str>,
+    fstab: &[(&mounts::FstabEntry, Option<String>)],
+    sources: &[BackupSource],
+    fs_of: &dyn Fn(&str) -> Option<(String, String)>,
+) -> Option<BackupSource> {
+    const AT: &str = "/backup";
+    if os_id != Some("openkylin") || sources.iter().any(|s| s.path == AT) {
+        return None;
+    }
+    let (_, dev) = fstab.iter().find(|(e, r)| {
+        e.file.trim_end_matches('/') == AT
+            && r.is_some()
+            && e.options.split(',').any(|o| o == "noauto")
+    })?;
+    let dev = dev.clone()?;
+    let (node, fstype) = fs_of(&dev)?;
+    Some(BackupSource {
+        path: AT.to_string(),
+        from: None,
+        device: Some(dev),
+        fstype: fstype.clone(),
+        source: node.clone(),
+        subvol: None,
+        mount: Some(MountHint {
+            options: crate::rolog::clean_options(&fstype).to_string(),
+            command: crate::rolog::hint_command(&fstype, &node, AT),
+            device: node,
+            fstype,
+        }),
+        note: Some("openKylin's /backup (kylin's backup tool's LV), which fstab mounts noauto: not mounted on the running system; a backup mounts it read-only here as `mount` says (its `command`, `bko-holt ro-mount`, for an ext4: the options alone read stale files if it wasn't cleanly unmounted), reads it, and unmounts it; load mounts it from fstab for the restore".into()),
+    })
+}
+
 /// A ZFS dataset mounted at more than one path, its whole tree each time
 /// (`TrueNAS`'s boot-pool/.system/cores, at /var/db/system/cores and
 /// /var/lib/systemd/coredump): backed up once, at its first path, whose
@@ -294,5 +339,88 @@ pub fn zfs_mounted_twice(sources: &mut Vec<BackupSource>) {
             ));
         }
         i += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// openKylin's noauto /backup gets a source with a read-only mount
+    /// hint; not on another system, not without `noauto`, not when its
+    /// device holds no unmounted file system, not when a source has
+    /// /backup already, not when fstab's spec didn't resolve.
+    #[test]
+    fn kylin_backup_only_for_openkylins_noauto_backup() {
+        let e = |file: &str, opts: &str| mounts::FstabEntry {
+            spec: "UUID=f9111213-1415-1617-1819-1a1b1c1d1e1f".into(),
+            file: file.into(),
+            vfstype: "ext4".into(),
+            options: opts.into(),
+            freq: 0,
+            passno: 0,
+        };
+        let noauto = e("/backup", "noauto");
+        let auto = e("/backup", "defaults");
+        let fs = |k: &str| {
+            (k == "dm-3").then(|| {
+                (
+                    "/dev/mapper/kylin--vg-backup".to_string(),
+                    "ext4".to_string(),
+                )
+            })
+        };
+        let none = |_: &str| None;
+        let tab = vec![(&noauto, Some("dm-3".to_string()))];
+        let kb = kylin_backup(Some("openkylin"), &tab, &[], &fs).unwrap();
+        assert_eq!(
+            (
+                kb.path.as_str(),
+                kb.from.as_deref(),
+                kb.device.as_deref(),
+                kb.fstype.as_str()
+            ),
+            ("/backup", None, Some("dm-3"), "ext4")
+        );
+        let m = kb.mount.unwrap();
+        assert_eq!(m.device, "/dev/mapper/kylin--vg-backup");
+        assert_eq!(m.options, crate::rolog::clean_options("ext4"));
+        assert_eq!(
+            m.command.unwrap(),
+            [
+                "bko-holt",
+                "ro-mount",
+                "/dev/mapper/kylin--vg-backup",
+                "/backup"
+            ]
+        );
+        assert!(kylin_backup(Some("debian"), &tab, &[], &fs).is_none());
+        assert!(kylin_backup(None, &tab, &[], &fs).is_none());
+        assert!(
+            kylin_backup(Some("openkylin"), &[(&auto, Some("dm-3".into()))], &[], &fs).is_none()
+        );
+        assert!(kylin_backup(Some("openkylin"), &[(&noauto, None)], &[], &fs).is_none());
+        assert!(kylin_backup(Some("openkylin"), &tab, &[], &none).is_none());
+        let other = e("/srv", "noauto");
+        assert!(
+            kylin_backup(
+                Some("openkylin"),
+                &[(&other, Some("dm-3".into()))],
+                &[],
+                &fs
+            )
+            .is_none()
+        );
+        let have = BackupSource {
+            path: "/backup".into(),
+            from: Some("/backup".into()),
+            device: Some("dm-3".into()),
+            fstype: "ext4".into(),
+            source: "/dev/mapper/kylin--vg-backup".into(),
+            subvol: None,
+            mount: None,
+            note: None,
+        };
+        assert!(kylin_backup(Some("openkylin"), &tab, &[have], &fs).is_none());
     }
 }

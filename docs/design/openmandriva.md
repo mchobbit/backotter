@@ -459,6 +459,20 @@ have. The bootstrap replaces them, as "Then come the BackShot1 additions"
 says; the image's `ssh-keygen -A` (OpenSSH 10.5p1) also makes an
 `ssh_host_mldsa44_ed25519_key`, which no `HostKey` line names.
 
+**Third run (clementi, 2026-12-11): PASS**, with da203a68's fixes, from
+the `--test` rescue image `backotter-live-linux-dev.20261209.f5c0310`.
+All three boots ran (rescue, omv, omv-nodrive): 47 checks ok, none
+failed. The bootstrap passed its `cryptomount -u` grep of `grubx64.efi`.
+The omv boot asked for the passphrase at GRUB only. bs1-adopt gave the
+family A record twice, the second run changing nothing. On the nodrive
+boot `bs1-verify --unlock` said `UNLOCK=attended`, no unit failed, and
+the passphrase was in no file of `/etc`, `/root`, `/var/log` or `/boot`.
+So sshd.socket and sshd.service both enabled (bs1-adopt's
+`start_service`, see "Other repo changes") failed no unit. The pass
+deleted the bulk. Logs, screens and keys are in
+`clementi:/bkoscratch/openmandriva-wt/run3`. The failed runs' state is in
+`run1` and `run2` next to it (18 GB each, no janitor rule yet).
+
 ### The initramfs and bsdcpio
 
 OpenMandriva's `/usr/bin/cpio` is libarchive's bsdcpio (package
@@ -525,27 +539,41 @@ Boot it, typing the passphrase at GRUB. Then run bs1-adopt, and do the
 backup and restore by hand (attended). The A100's spice-vdagent is removed
 by the post script, as on a real install.
 
-## Other repo changes OpenMandriva support needs (not made)
+## Other repo changes OpenMandriva support needs (described, not made unless marked done)
 
-- **holt/src/osrel.rs:** `SUPPORTED` needs a row such as
-  `("openmandriva", "*", "OpenMandriva Lx ROME")`. It must match by ID: ROME
-  is rolling, `VERSION_ID` follows the snapshot, and there is no `ID_LIKE`.
-  The existing tests assert that `ID=openmandriva` is refused, in the
-  Mageia and PCLinuxOS cases, and need changing with it. Pinning
-  `VERSION_CODENAME=rome` would keep out OpenMandriva Rock, whose tools
-  differ by release.
-- **holt/src/load/commands.rs:** with no shim (`via_shim` false) and not
-  Mageia, OpenMandriva falls into the "UEFI GRUB 2 through shim (Fedora,
-  Rocky, openSUSE)" arm, which only remakes grub.cfg. But its `grubx64.efi`
-  is grub2-install's own image, with `cryptomount -u <LUKS UUID>` built in
-  for `/boot` inside LUKS. A restore that gives the volume a new LUKS UUID
-  needs grub2-install rerun with `--no-nvram`, as the Mageia arm does
-  (excluded the way `!pclinuxos` is). The bootloader ID
-  `OpenMandriva_Lx_[GRUB]` has brackets, which the command must quote. The
-  initramfs is `/boot/initrd-<KVER>.img`, the same naming as Mageia's. The
-  remake must keep `calamares-luks.conf`'s key file in it.
-- **holt/src/redact/tables.rs (optional):** an entry in `SYSTEMS` for
-  OpenMandriva, if the redaction tables name systems this way.
+- **holt/src/osrel.rs (done, os/openmandriva):** `SUPPORTED` has the row
+  `("openmandriva", "*", "OpenMandriva Lx ROME")`, by ID: ROME is rolling,
+  `VERSION_ID` follows the snapshot, and there is no `ID_LIKE`.
+  `openmandriva_not_rome()` keeps out any other codename (Rock) or none:
+  `check_supported` refuses the dump, and load's layout check
+  (holt/src/load/layout.rs) refuses such a dump too. The Mageia and
+  PCLinuxOS tests no longer expect `ID=openmandriva` refused; the
+  `openmandriva` test holds the ISO's os-release. holt/README.md lists it.
+- **holt/src/load/commands.rs (done, os/openmandriva):** OpenMandriva is
+  kept out of the "UEFI GRUB 2 through shim (Fedora, Rocky, openSUSE)" arm
+  (`!openmandriva`, as `!pclinuxos`), whatever `via_shim` says, and takes
+  the GRUB arm Mageia takes (mageia.md, decision 5):
+  `grub2-install --target=x86_64-efi --efi-directory=/boot/efi
+  '--bootloader-id=OpenMandriva_Lx_[GRUB]' --no-nvram` (the ID is the
+  source's, from its boot entry or ESP; it goes to grub2-install as one
+  argv word, and the printed plan quotes it). With
+  `GRUB_ENABLE_CRYPTODISK=y` and `/boot` inside LUKS, a step right after it
+  (`cryptomount_check`) greps the new grubx64.efi for `cryptomount -u` with
+  the container's UUID (without dashes, or with them) and stops the boot
+  stage if it isn't there. load makes the container again with the
+  source's UUID, so that is the UUID GRUB must name. `EFI/BOOT/BOOTX64.EFI`
+  is renewed as a copy of the new grubx64.efi only when the dump's ESP
+  inventory says the source had it as a byte copy (any system's rule). The
+  NVRAM entry is the source's, made by efibootmgr; grub.cfg is remade by
+  grub2-mkconfig. Notes: "OpenMandriva: GRUB 2 without shim, ...", and an
+  unsigned-GRUB note when the source booted through somebody's shim.
+  The key file's keyslot and the passphrase GRUB asks for are load's
+  existing Calamares LUKS1 handling (crypttab's key file, `cryptodisk`).
+  Scenario: holt/src/scenarios/openmandriva.rs.
+- **holt/src/redact/tables.rs (optional, not made):** `SYSTEMS` is
+  `release_label`'s list of the first words of release media's volume
+  labels ("mageia-10-x86_64"). OpenMandriva's ISO volume label isn't
+  recorded here; add its first word once it is read off the ISO (`blkid`).
 - **testvm/realworld/backshot1/bs1-adopt:** `start_service ssh sshd`
   enables and restarts `sshd.service`. On OpenMandriva, `sshd.socket` has
   `Conflicts=sshd.service`, so the restart stops the socket. It works, since
@@ -560,24 +588,250 @@ by the post script, as on a real install.
   leaves (and a pass's logs and keys) has no rule yet.
 - **docs/design/bs1-all.md and the backshot1 README:** a row for
   OpenMandriva ROME (attended, family A) once the real run is done.
-- **bko-holt and bsdcpio:** holt runs the target's `lsinitrd`, which can't
-  read files here (see "The initramfs and bsdcpio"). rewrite.rs's image
-  check needs lsinitrd to exit 0, so it fails loudly on every image.
-  commands.rs's `dracut_keep_read` (`DRACUT_EACH_KERNEL`,
-  `DRACUT_ONE_IMAGE`) and `DRACUT_REBUILD_RESUME` find the "dracut modules:"
-  section empty. So they never keep the resume module or its
-  `95resume.conf`, and say nothing. The kernel modules come from the
-  listing, which works. mkinitrd_rh.rs is reached only with Red Hat's
-  mkinitrd installed, which OpenMandriva doesn't have.
-- **bko-holt restore fidelity:** check on the first restore that it gives
-  back:
-  - the `/crypto_keyfile.bin` key slot, and crypttab naming the key file
-  - the initramfs remade with the key file inside
-  - grub2-install rerun for the new LUKS UUID
-  - the `EFI/BOOT/bootx64.efi` fallback
+- **bko-holt and bsdcpio (done, os/openmandriva):** holt ran the target's
+  `lsinitrd`, which can't read files here (see "The initramfs and
+  bsdcpio"). Now, for `os.id` openmandriva only:
+  - the boot stage's dracut is `DRACUT_EACH_KERNEL_BSDTAR`: the same
+    `dracut --force --kver K` per kernel, with what it keeps of
+    `/boot/initrd-K.img` read the way openmandriva-bootstrap.sh's
+    `initrd_read` reads it (skipcpio past an early cpio, then bsdtar): the
+    kernel modules still in the tree, the resume module from `modules.txt`
+    and its `95resume.conf`. With no `/boot/initrd-K.img`, a line says so
+    and the image read is the one dracut 112's `lsinitrd -k K` would find,
+    in its order (`{/efi,/boot,/boot/efi}/ID/K/initrd`, ID `Default` or the
+    machine-id; `/lib/modules/K/initrd` and `initramfs.img`;
+    `/boot/initramfs-K.img`; `/usr/lib/modules/K/initramfs.img`; the first
+    `/boot/initr*K*`); with none, dracut makes one plain, said too. An
+    image that is there but can't be read (bsdtar fails, even after some
+    names, or lists nothing) is remade plain, with a message on stderr. A
+    missing tool (no bsdtar, or an early cpio and no skipcpio) stops the
+    step before dracut (exit 2), with a message. dracut runs with the restored
+    configuration, so `calamares-luks.conf`'s `install_items`
+    (`/crypto_keyfile.bin`, `/etc/crypttab`) go in as on the source;
+    nothing in holt writes a dracut.conf.d file or passes `-o`, `--omit`
+    or `--conf` for it.
+  - rewrite.rs's image check (`--reformat`) lists the images with bsdtar
+    (`bsdtar_list_script`), not lsinitrd.
+  - Every other system keeps lsinitrd and `DRACUT_EACH_KERNEL`, byte for
+    byte. `DRACUT_ONE_IMAGE` (Gentoo, PCLinuxOS's dracut images) and
+    `DRACUT_REBUILD_RESUME` (EndeavourOS's and Garuda's dracut-rebuild)
+    are never reached on OpenMandriva and are unchanged. mkinitrd_rh.rs
+    is reached only with Red Hat's mkinitrd, which OpenMandriva doesn't
+    have.
+- **bko-holt restore fidelity:** the changes above change restore output
+  for OpenMandriva only. The user approved them (2026-12-12) on two
+  conditions: no other system's restore output changes, and an fsmeta/judge
+  comparison is done. The plan for it is "holt support: fsmeta/judge
+  comparison" below; the A100's first restore checks the four points
+  listed there.
 
-  A fix there changes restore output, so it needs the user's approval and an
-  fsmeta/judge comparison.
+## holt support: fsmeta/judge comparison
+
+### What is already proven without the farm
+
+- **Plans.** holt/tests/golden_plans.rs plans every corpus dump
+  (holt/tests/corpus/GUEST/src.json, real HoltTest1 dumps) again and
+  compares it with the kept plan.txt, byte for byte. It passed with this
+  change and no plan re-blessed: mageia10 (and `mageia10+reformat-xfs`),
+  pclinuxos, pclinuxos-bios, the shim guests fedora44-uefi, fedora44-raid,
+  fedora44-arm64 and leap16, and every other guest plan the same commands
+  as before. plan_json.rs holds each plan.json the same way.
+- **Scenarios.** holt/src/scenarios/mageia.rs and pclinuxos.rs pass
+  unchanged (`DRACUT_EACH_KERNEL`, grub2-install with their IDs, no
+  cryptomount step). holt/src/scenarios/openmandriva.rs holds
+  OpenMandriva's plan. Every changed code path is gated on
+  `os.id == "openmandriva"`.
+- **grub2-install without `--force`.** The installer passes `--force`
+  ("Boot"); holt doesn't, as for Mageia. The ISO's
+  `usr/bin/grub2-install` is GRUB without Fedora's patch that refuses EFI
+  installs: the binary has no "should not be used for EFI" or Secure Boot
+  text, so it runs without `--force`, and holt's call is fine.
+- **The run:** `testvm/holt-warm test linux-og-omv -- --no-fail-fast`
+  (2026-12-12): lib 1599 passed, 0 failed, 6 ignored; every integration
+  test binary (golden_plans, plan_json, readme and the rest) ok.
+
+So on any other system the commands load runs are the same strings as
+before, and the restore output can only differ by what differs between
+any two runs (times, the remade initramfs's and grub.cfg's bytes). The
+farm comparison below checks that on the restored disks.
+
+### The adversarial review (2026-12-12) and its fixes
+
+The review of 33d6e7f2 found these, all on OpenMandriva-only paths. The
+fixes changed no other system's commands: golden_plans.rs and plan_json.rs
+pass without a re-bless, and `DRACUT_EACH_KERNEL` is unchanged.
+
+1. **A missing tool made a silently degraded image.** With no bsdtar, or an
+   early cpio and no `/usr/lib/dracut/skipcpio`, the image was unreadable,
+   so `DRACUT_EACH_KERNEL_BSDTAR` remade it plain and the step succeeded.
+   On a source with `hostonly=yes`, that remake in the rescue system drops
+   the storage drivers and the resume module. Now `bko_ls` is 2 for a
+   missing tool, and the step stops (exit 2) before dracut with a message.
+   A bad image (bsdtar fails) is still remade plain with a message, and a
+   missing image is still a plain dracut, as with GNU cpio's lsinitrd.
+2. **Only `/boot/initrd-K.img`, and silence without it.** Now a line says
+   the kernel K has no `/boot/initrd-K.img` and what is done instead: the
+   image `lsinitrd -k K` would find is read, in lsinitrd's order (dracut
+   112's `find_initrd_for_kernel_version`; see "bko-holt and bsdcpio"),
+   or, with none, dracut makes one with nothing kept.
+3. **sed's status, not bsdtar's.** `l=$(bko_ls ...)` took sed's exit
+   status, so a partial listing (bsdtar failing midway) counted. The
+   scripts run as `chroot T sh -c` (POSIX sh, no pipefail), so `bko_ls`
+   now keeps bsdtar's listing and status first and runs sed after. This
+   fixes rewrite.rs's `bsdtar_list_script` too.
+
+Tests (holt/src/load/commands/tests.rs, rewrite.rs) run the scripts under
+fakes, in dash, bash and busybox sh: no bsdtar, no skipcpio with an early
+cpio, each of lsinitrd's other places and none, and bsdtar failing after
+some names.
+
+### The farm comparison (the user's to run)
+
+Old holt: `origin/main` before this branch's holt commits (the merge base,
+`git merge-base os/openmandriva origin/main`). New holt: this branch's
+head. Each guest is restored twice **from one backup**, with ht1-debug.sh
+(testvm/holttest1d/ht1-debug.sh: `setup` dumps and backs up once; `build
+SRC` builds bko-holt from SRC; `full` is the whole rebuild; `verify` is
+HoltTest1's verify: fsmeta.py's record of the restored disk, judge.py fs
+against the source, the restored disk booted and dumped, judge.py against
+the source's dump). Then the two restores are compared with each other.
+
+Guests (all HoltTest1 Linux guests with a golden plan):
+
+| Guest | Why | ram-sizes.tsv D M |
+|---|---|---|
+| mageia10 | the Mageia GRUB arm and dracut's `/boot/initrd-K.img`, which OpenMandriva now shares | 6 4 |
+| pclinuxos | the `!pclinuxos` arm next to `!openmandriva`, `DRACUT_ONE_IMAGE`'s neighbour | 18 4 |
+| fedora44-uefi | the Fedora shim arm OpenMandriva left: grub.cfg only | 6 4 |
+
+(mageia10-luks is a SticTest1 cell, not a HoltTest1 guest, so it can't be
+restored this way. ht1-debug.sh's `setup` reserves ram-size.sh's D plus
+2 GiB, and 6 GiB of memory.)
+
+On Bigfoot, in the os/openmandriva worktree:
+
+```sh
+cd ~/git/backotter-os-openmandriva
+OLD=$(git merge-base HEAD origin/main)
+G=mageia10                       # then pclinuxos, then fedora44-uefi
+H=$(testvm/pick-host --reserve 8 6 --guest $G --needs rescuer --needs debs)   # D + 2, as setup reserves; prints the ssh target
+rsync -a --delete --exclude target ./ "$H":~/backotter-work/omv-wt/
+ssh "$H" 'rm -rf ~/backotter-work/omv-old-src && mkdir -p ~/backotter-work/omv-old-src'
+git archive "$OLD" holt | ssh "$H" 'tar -x -C ~/backotter-work/omv-old-src'
+```
+
+(pclinuxos: `--reserve 20 6`.) Then on `$H`, as m, with the absolute
+path (cmp-run.sh runs from ~/backotter-work), one guest at a time:
+
+```sh
+D=$HOME/backotter-work/omv-wt/testvm/holttest1d/ht1-debug.sh
+K=$HOME/backotter-work/omv-cmp/$G; mkdir -p $K/old $K/new
+R=/mnt/bko-ram/holttest1d/debug/$G
+$D $G setup                                   # source + backup, once
+$D $G build $HOME/backotter-work/omv-old-src/holt
+$D $G full && $D $G verify
+cp -a $R/report.txt $R/logs $R/dumps $R/dst-meta.json.zst $K/old/
+$D $G build $HOME/backotter-work/omv-wt/holt
+$D $G full && $D $G verify
+cp -a $R/report.txt $R/logs $R/dumps $R/dst-meta.json.zst $K/new/
+cp -a $R/src-meta.json.zst $K/
+$D $G done                                    # frees the reservation
+```
+
+setup takes its reservation with `WEAR_TAG=ht1dbg:$G` (ht1-debug.sh's
+own). Use `HT_PORT=2696` (2690-2699 are for runs by hand) if another
+by-hand run on `$H` holds 2698.
+
+Then, on `$H`:
+
+```sh
+C=$HOME/backotter-work/omv-wt/testvm/compare/fsmeta.py
+J=$HOME/backotter-work/omv-wt/testvm/holttest1d/judge.py
+grep '^RESULT' $K/old/report.txt $K/new/report.txt           # both PASS
+python3 $C compare $K/old/dst-meta.json.zst $K/new/dst-meta.json.zst
+python3 $J fs $C $K/old/dst-meta.json.zst $K/new/dst-meta.json.zst
+python3 $J $K/old/dumps/dst.json $K/new/dumps/dst.json
+for s in partition assemble format mount restore boot close; do
+    diff <(grep -v '^#' $K/old/logs/rebuild-$s.out) <(grep -v '^#' $K/new/logs/rebuild-$s.out)
+done
+```
+
+What passes:
+
+- both runs `RESULT: PASS` (each restore held to the source by fsmeta and
+  judge, as in any HoltTest1 run);
+- `judge.py fs` old against new exits 0: every path the same but what
+  load's boot stage writes by design (judge.py's `BOOT_STAGE` and its
+  per-system rules: the initramfs images, /boot/grub2, the ESP's GRUB
+  files, /var/log/bko-holt). `fsmeta.py compare` lists only such paths
+  (the remade images' bytes and times differ from run to run);
+- `judge.py` old dump against new dump exits 0;
+- the stage outputs differ only in times and sizes, never in a command
+  (judge the diff by eye; the logs hold load's output, not only the plan).
+
+guest_judge.py (testvm/test2/t2lib) judges a guest image's hook output in
+GuestTest2, not a restore, so it has no part here. A new arm of it is
+needed only when an OpenMandriva guest joins the farm.
+
+**Result (2026-12-12): PASS on all three.** Old holt 25848b09 (the merge
+base) against new holt 564adb39 (with the review fixes 545a8448). Each
+guest was backed up once and restored twice:
+
+| Guest | Host | Both RESULT | judge.py fs | judge.py dump | fsmeta content diffs | stage diffs |
+|---|---|---|---|---|---|---|
+| mageia10 | cinqcent | PASS, PASS | 0 differences (307 boot stage) | 0 of 757 fields | the two initrds, load.log | none |
+| pclinuxos | cinqcent | PASS, PASS | 0 differences (412 boot stage) | 0 of 768 fields | the two initrds, load.log | none |
+| fedora44-uefi | chopin | PASS, PASS | 0 differences (19 boot stage) | 0 of 706 fields | load.log | none |
+
+No command in any stage's output changed. The other differences are
+mtimes and atimes of what the boot stage writes by design. The kept
+results are in `~/backotter-work/omv-cmp/<guest>/` on each host, and the
+driver's logs in Bigfoot's `~/backotter-work/omv-cmp-logs/`. A by-hand
+`ssh … bash -s` heredoc lost its last lines to a command reading stdin,
+so each run's `ht1-debug.sh … done` was run by hand afterwards. All three
+reservations are freed.
+
+**Approved by the user (2026-12-21)**, as the gate in docs/os-branches.md
+requires.
+
+### OpenMandriva itself: the A100's BackShot1 restore
+
+There is no OpenMandriva farm guest, so the first real check is the
+Thinkpad's BackShot1 restore (family A, attended; "Real run" above), with
+this branch's bko-holt. Besides `bs1-verify RUN` (the file comparison
+against the backup's manifest) and the passphrase typed once at GRUB,
+check on the restored system (`D` the root's partition, `K` the kernel):
+
+1. **The key slot:** `cryptsetup luksDump D` shows two keyslots (the typed
+   passphrase's, and the key file's);
+   `cryptsetup open --test-passphrase --key-file /crypto_keyfile.bin D`
+   exits 0; `stat -c '%a %U' /crypto_keyfile.bin` is `600 root`.
+2. **crypttab:** `/etc/crypttab` is the source's line,
+   `luks-<U> UUID=<U> /crypto_keyfile.bin luks`, and
+   `cryptsetup luksUUID D` is still `<U>`.
+3. **The initramfs:** load's log (`/run/bko-holt/log/load.log` on the
+   rescue system, or the saved copy) shows the boot stage's
+   `DRACUT_EACH_KERNEL_BSDTAR` step and no "bsdtar can't read it"
+   message; `/boot/initrd-K.img` is newer than the restore and
+   `/boot/initrd0.img` still links to it; and the image holds the key
+   file and crypttab:
+   `/usr/lib/dracut/skipcpio /boot/initrd-K.img | bsdtar -tf - | grep -Ex '(\./)?(crypto_keyfile\.bin|etc/crypttab)'`
+   prints both. (No early cpio: `bsdtar -tf /boot/initrd-K.img` instead.)
+   The boot itself proves it: one prompt, at GRUB, and none from the
+   initramfs.
+4. **grub2-install, rerun:** load's log shows `grub2-install ...
+   '--bootloader-id=OpenMandriva_Lx_[GRUB]' --no-nvram` and the
+   cryptomount check after it passing;
+   `grep -ac "cryptomount -u $(cryptsetup luksUUID D | tr -d -)" '/boot/efi/EFI/OpenMandriva_Lx_[GRUB]/grubx64.efi'`
+   is at least 1; `efibootmgr -v` has the entry for
+   `\EFI\OpenMandriva_Lx_[GRUB]\grubx64.efi` on the restored ESP.
+5. **bootx64.efi:** `sha256sum /boot/efi/EFI/BOOT/bootx64.efi '/boot/efi/EFI/OpenMandriva_Lx_[GRUB]/grubx64.efi'`
+   gives one hash twice (OpenMandriva has no `cmp`); the firmware's
+   fallback boots it (one boot with the NVRAM entry moved last, if the
+   time allows).
+
+Anything else that differs from the source is a fidelity bug for this
+branch's report, not the restore's to excuse.
 
 ## Open questions
 
@@ -590,9 +844,12 @@ These can only be settled by a rehearsal or a look at a real install:
 - **The hash method:** libxcrypt's default prefix should be `$y$` on
   OpenMandriva. The rehearsal checks it. The ctypes code was checked
   against Debian's libxcrypt (`$y$`).
-- **grub2-install's embedded config:** that its `grubx64.efi` holds a
-  greppable `cryptomount -u <UUID>` is inferred from GRUB 2.12's
-  `load.cfg`. The script stops if it doesn't, so a false stop is possible.
+- **grub2-install's embedded config (settled):** its `grubx64.efi` holds a
+  greppable `cryptomount -u <UUID>`. openmandriva-bootstrap.sh dies at
+  line 1035 when the grep finds none, and the rehearsal runs that reached
+  grub2-install passed it (the first run stopped earlier, at the image
+  read after dracut, line 992). holt's `cryptomount_check` greps the same
+  way, so it can't stop falsely on this GRUB.
 - **GRUB_DEFAULT=saved with GRUB_SAVEDEFAULT=true** (the image's) and
   grubenv inside LUKS: GRUB may print an error after the menu on each boot.
   console-boot.py nudges Enter after 30 s if the console stalls.

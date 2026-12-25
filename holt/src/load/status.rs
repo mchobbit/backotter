@@ -95,18 +95,22 @@ fn boot_done_here(layout: &Layout, mapping: &target::Mapping, sys: &Sys) -> bool
 
 /// What the boot stage keeps in `RUN_DIR` of the restored tree for its own
 /// run and puts back at its end: LVM's devices directory and its parent's
-/// mtime (commands.rs, `boot`), with their .new names while they're made.
+/// mtime (commands.rs, `boot`), with their .new names while they're made;
+/// and the metadata of the files in GRUB's directory (load/grubmeta.rs),
+/// which stays there after the stage too.
 /// A boot stage that stopped or failed between leaves them, and a run again
 /// keeps them, not the tree's (audit cmds2-5).  A restore or partition
 /// stage that runs removes them (exec.rs): the tree is a new one, maybe
 /// another layout's.
-pub fn boot_kept_copies() -> [String; 4] {
+pub fn boot_kept_copies() -> [String; 6] {
     let k = format!("{RUN_DIR}/lvm-devices");
     [
         format!("{k}.parent"),
         format!("{k}.parent.new"),
         format!("{k}.new"),
         k,
+        super::grubmeta::list_path(),
+        format!("{}.new", super::grubmeta::list_path()),
     ]
 }
 
@@ -1145,7 +1149,7 @@ pub(crate) fn read_as<'a>(
         .run("zfs", &["list", "-H", "-o", "name"])
         .map(|o| {
             o.lines()
-                .map(|l| l.trim().to_string())
+                .map(str::to_string)
                 .filter(|d| {
                     imported
                         .iter()
@@ -1241,12 +1245,29 @@ pub(crate) fn read_as<'a>(
     // part of the mount stage's row, which would want it run again, and
     // `zfs mount` refuses what's mounted.
     let bes_apart = fam == Some(Family::Illumos);
-    let unmounted = tree_unmounted(
-        &unmounted_all,
-        &opts.target,
-        be_dir,
-        bes_apart || boot_began_here(layout, &mapping, sys),
-    );
+    // The boot stage ran here, or began (boot.started: it unmounts the inactive
+    // boot environments and the tree ESPs first).
+    let boot_ran = boot_began_here(layout, &mapping, sys);
+    let mut unmounted = tree_unmounted(&unmounted_all, &opts.target, be_dir, bes_apart || boot_ran);
+    // openKylin's mount points its physical root lacks (load/ostree.rs
+    // `absent_mount_points`): the boot stage unmounts them too.  As the
+    // mount stage's guard: only once a restored tree is there (ostree's
+    // MARKER), so a boot.done left from an earlier load on a new target
+    // doesn't call the mount stage done.
+    if boot_ran
+        && sys.exists(&format!(
+            "{}/{}",
+            opts.target.trim_end_matches('/'),
+            super::ostree::MARKER
+        ))
+    {
+        let absent = super::ostree::absent_mount_points(layout);
+        let t = opts.target.trim_end_matches('/');
+        unmounted.retain(|p| {
+            !p.strip_prefix(t)
+                .is_some_and(|rel| absent.iter().any(|a| a == rel))
+        });
+    }
     let total = built
         .mount_points
         .iter()
@@ -2798,6 +2819,47 @@ mod tests {
         assert!(target::vdev_on_targets(&sys_linux, &["sda"], "dm-0"));
         assert!(!target::vdev_on_targets(&sys_linux, &["sda"], "dm-1"));
         assert!(!target::vdev_on_targets(&sys_linux, &["sda"], "sdaa1"));
+    }
+
+    /// ZFS allows a space at a name's end: such a dataset, there, isn't
+    /// one of those format has still to make.
+    #[test]
+    fn a_dataset_whose_name_ends_in_a_space_is_there() {
+        let t = Tree::new("load-status-zfs-space");
+        t.disk("vdb", "253:16", &[], 512)
+            .file("/sys/block/vdb/size", "33554432\n")
+            .partition("vdb", "vdb3", "253:19", 3, 2048, 65536, &[])
+            .file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        let corpus = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/corpus/debian13-zfs/src.json"
+        );
+        let json = std::fs::read_to_string(corpus)
+            .unwrap()
+            .replace("\"rpool/srv\"", "\"rpool/my srv \"");
+        let l = Layout::from_json(crate::json::parse(&json).unwrap()).unwrap();
+        let there: Vec<&str> = l
+            .arr(&["storage", "zfs", "tools", "datasets"])
+            .iter()
+            .filter_map(|d| d.get_str("name"))
+            .collect();
+        assert!(there.contains(&"rpool/my srv "), "{there:?}");
+        let zfs = FakeRunner::default()
+            .with("zpool list -H -o name,altroot", "rpool\t/mnt/bko-target\n")
+            .with(
+                "zpool status -P",
+                "  pool: rpool\nconfig:\n\trpool  ONLINE\n\t  /dev/vdb3  ONLINE\n",
+            )
+            .with("zfs list -H -o name", &(there.join("\n") + "\n"));
+        let s = Sys::new(t.root(), Box::new(zfs), true);
+        let args = ["l.json".into(), "--map".into(), "vda=vdb".into()];
+        let Ok(Parsed::Run(o)) = parse_args(&args) else {
+            unreachable!()
+        };
+        let (rows, _) = rows(&l, &o, &s);
+        let format = rows.iter().find(|r| r.0 == Stage::Format).unwrap();
+        assert_eq!(format.2, "not made yet: /dev/vdb1 (ext4), /dev/vdb2 (swap)");
     }
 
     /// tn6-3: the boot stage unmounts the inactive BEs it restored; after

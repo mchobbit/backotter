@@ -37,7 +37,9 @@ What an OS branch never does: run `testvm/sync-hosts.sh` (it tests from a
 images to the vm-store, add farm guests, or commit to the forks. Those go in
 its report. Shared files (`holt/src/osrel.rs`, `holt/src/load/commands.rs`,
 `holt/src/scenarios.rs`, `testvm/realworld/backshot1/bs1-*`) are touched in
-small, self-contained hunks, so two OS branches merge cleanly.
+small, self-contained hunks, so two OS branches merge cleanly. Tests must not
+hard-code the full SUPPORTED list or a new name's neighbours in it: check
+membership (`SUPPORTED.iter().any(..)`), in the OS's own scenario file.
 
 ## The prompt
 

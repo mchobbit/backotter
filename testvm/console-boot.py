@@ -23,6 +23,13 @@ import threading
 import time
 
 PROMPT = re.compile(rb"(?i)(please unlock disk [^\n]*:|geli passphrase for \S+|geli passphrase:|(?:^|\n)passphrase:|enter passphrase[^\n]*|enter recovery key for disk [^\n]*)\s*$")
+# t2-only: mx254luks
+# cryptsetup's decrypt_keyctl, crypttab's keyscript of MX Linux with two LUKS volumes, asks in
+# the initramfs in words of its own: "Caching passphrase for NAME: " (docs/design/mx.md,
+# "HoltTest").  No registered guest asks so, and this block keys no cell of theirs; once one
+# does, its two marker lines have to go.
+PROMPT = re.compile(PROMPT.pattern + rb"|caching passphrase for [^\n]*:\s*$")
+# t2-only-end
 # The FreeBSD kernel's GELI prompt (a root provider not unlocked by the
 # loader).  It comes out while devices are still attaching, other lines after
 # it, and uart0 attaching after it reset the port: keys typed at once were

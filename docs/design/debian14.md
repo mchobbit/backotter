@@ -384,3 +384,16 @@ Gate evidence: rehearsal PASS (cinqcent, third run); adversarial review
 (368 from the boot stage) and the one judged diff, the key-file keyslot's
 argon2 cost on /home and tank (approved by the user 2026-12-15); BackShot1
 PASS on g3 as above. Row `lib-debian14-g3` in bs1-all/rows.json.
+
+Update (2026-12-16): the judged difference is gone. With the key-file
+keyslot cost fix (os/nitrux, 2c1d0ad5 and 47e2c3c4), HoltTest1 dj1 (cinqcent,
+bko-holt from os/nitrux c2257b1f) gave RESULT PASS: fsmeta 0 differences
+(the same 368 from the boot stage), judge 0 differences, 30 ignored, of 1222
+fields. The key-file slot 1 on /home and on tank is now argon2id with 1048576
+KiB and 4 CPUs, as the source's (deb14a had 937031 and 882039 KiB, 2 CPUs).
+The user approved this restore output on 2026-12-16. Records:
+`cinqcent:/bkoscratch/holttest1d/dj1/debian14/`; see docs/design/nitrux.md.
+That fix isn't on `main` (2026-12-25; docs/design/nitrux.md, "Key-file keyslot
+cost"): there `key_file_keyslot_cost` (8010806e) gives a LUKS2 key file's
+keyslot the cost of the source's keyslot that asks for the least memory, and
+dj1 hasn't been run with it.

@@ -42,6 +42,7 @@
       "only_disk",
       "wipe_secret",
       "ssh_key",
+      "repo_file",
       "loop_mounts"
     ]
   },

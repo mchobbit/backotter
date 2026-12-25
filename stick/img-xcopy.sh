@@ -19,7 +19,8 @@
 # build there): taken from this host's holt-bin/P/bko-holt, refused when that
 # is no longer the image's, copied to DEST by temp name, checked there by its
 # sha256 and renamed, COMMIT gone in between; then DEST's holt-bin/SHA256SUMS
-# is written anew by temp name and rename, as img-refresh-holt.sh writes it.
+# is written anew by temp name and rename, as img-refresh-holt.sh writes it
+# (a linux-arm64/bko-holt there keeps its line).
 # There it holds images/.lock-P and holt-bin's flock, as that script does.  A
 # platform whose holt-bin wasn't brought along still gets its done.exit (its
 # pin then writes bins-stale, and says what it wanted), but counts as failed.
@@ -137,7 +138,7 @@ holt_along() {
     tmp=.bko-holt.xcopy.$st.$$
     rsync -a --rsync-path="mkdir -p $DH/$p && flock -n $DI/.lock-$p rsync" "$H/$p/bko-holt" "$D:$DH/$p/$tmp" ||
         { echo "the rsync of $H/$p/bko-holt failed"; return 1; }
-    land bko-holt "$DH" linux,freebsd,netbsd,openbsd,dragonfly,illumos,haiku "$p" "$want" "$c" "$tmp" || return 1
+    land bko-holt "$DH" linux,linux-arm64,freebsd,netbsd,openbsd,dragonfly,illumos,haiku "$p" "$want" "$c" "$tmp" || return 1
     echo "DEST's holt-bin/$p is bko-holt ${want:0:12}, commit ${c:0:7}"
 }
 # DEST's rescue-bin/P: the bko-rescue and COMMIT the image P was built with.

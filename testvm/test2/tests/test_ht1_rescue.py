@@ -158,6 +158,19 @@ class Rows(Case):
                 self.assertIn("no Test2 ledger row (HT_RESCUE_UI=full is no cell's run", r.stderr)
             self.assertEqual(self.run_blocks(path, guest, plat, {"HT_RESCUE_UI": "mouse"}).returncode, 2)
 
+    def test_a_run_over_a_rest_server_is_no_cells_run(self):
+        """ht1.sh's HT_RESCUE_REST=1 in plain mode: its directory is the cell's, its repository isn't."""
+        for name in ("restic-rest-server", "setpriv"):
+            self.exe(self.bin / name, "#!/bin/sh\n")
+        path, guest, plat = self.DRIVERS[0]
+        for env in ({}, self.t2_env()):
+            r = self.run_blocks(path, guest, plat, dict(env, HT_RESCUE_REST="1"))
+            self.assertEqual(r.returncode, 0, r)
+            self.assertIn(f"GV={guest}-rescue\n", r.stdout)
+            self.assertNotIn("row", r.stdout.split())
+            self.assertIn("no Test2 ledger row (HT_RESCUE_REST=1 is no cell's run", r.stderr)
+        self.assertEqual(self.run_blocks(path, guest, plat, {"HT_RESCUE_REST": "yes"}).returncode, 2)
+
     def test_the_manifest_names_the_one_driven(self):
         """logs/manifest.txt's sha256 lines: the driver's inputs, and the bko-rescue this run drives."""
         for path, guest, plat in self.DRIVERS:

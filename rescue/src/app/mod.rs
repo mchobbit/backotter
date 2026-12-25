@@ -28,6 +28,7 @@
 //! - Everything from outside is cleaned before it is shown (`Clean`).
 
 pub mod disks;
+pub mod drive;
 pub mod holt_args;
 pub mod hostkey;
 pub mod keyboard;
@@ -36,6 +37,7 @@ pub mod pending;
 pub mod plan;
 pub mod repo;
 pub mod report;
+pub mod restlogin;
 pub mod restore;
 pub mod review;
 pub mod scan;
@@ -92,6 +94,9 @@ pub const WIPE_SECRET_FEATURES: &[&str] = &["wipe_secret", "stick_boot_default"]
 /// 49): every restore from an sftp server needs it.  No older feature
 /// implies it.
 pub const SSH_KEY_FEATURES: &[&str] = &["ssh_key"];
+/// `--repo-file`: a rest-server whose address holds a login (bko-backup.md,
+/// BB12).  No older feature implies it.
+pub const REPO_FILE_FEATURES: &[&str] = &["repo_file"];
 
 /// The api document's schema this reads, and the documents it needs.
 pub const API_SCHEMA: u64 = 1;
@@ -154,6 +159,9 @@ pub enum Step {
     Machine,
     Location,
     Network,
+    /// A machine's backup drive looked for on this computer's disks
+    /// (drive.rs), before the password; asked for when it isn't there.
+    Drive,
     Repository,
     /// An sftp server's login: the key file (keys only).
     Login,
@@ -252,8 +260,9 @@ pub struct App {
     pub(crate) found: Option<Vec<scan::Store>>,
     /// Why that scan gave no answer, when it failed: not "no backups".
     pub(crate) found_failed: Option<String>,
-    /// The filesystems that scan couldn't look in.
-    pub(crate) found_skipped: Vec<String>,
+    /// The file systems that scan couldn't read read-only (its
+    /// `skipped`): a machine's drive among them is said (drive.rs).
+    pub(crate) found_skipped: Vec<scan::Skipped>,
     /// The row of `found` chosen.
     pub(crate) found_pick: Option<usize>,
     /// The store chosen there, while it is the target (kept when the
@@ -276,6 +285,9 @@ pub struct App {
     /// (`release_stores`): chosen again in the list looked for anew.
     pub(crate) rescan_pick: Option<String>,
     pub(crate) location: Option<Place>,
+    /// The chosen machine's backup drive, found (drive.rs): its
+    /// repository is the target.
+    pub(crate) drive_at: Option<drive::At>,
     /// The hostname picked on "Which machine?".
     pub(crate) host: Option<String>,
     pub keyboard: Keyboard,
@@ -286,6 +298,9 @@ pub struct App {
     /// the bug report's strip file).
     pub(crate) ssh_key: Option<PathBuf>,
     pub(crate) ssh_key_typed: String,
+    /// A rest-server's address as the stick has it, and the session's 0600
+    /// file with the same address and its login's password (restlogin.rs).
+    pub(crate) rest_login: Option<(String, PathBuf)>,
     /// A run's `keys_done` wiped the session's secrets (holt-json.md's open
     /// question 25, approved 2026-12-10 by the user): the password, the ssh
     /// key and the passphrases are gone, and the runs after it (Try again,
@@ -348,7 +363,9 @@ pub struct App {
     pub(crate) keys: Vec<(String, Vec<String>, PathBuf)>,
     /// Advanced's filesystems: (mount point, type).
     pub(crate) reformat: Vec<(String, String)>,
-    /// The LVs (`VG/LV`) the user agreed may come back empty.
+    /// What the user agreed may come back empty or be erased, as
+    /// `--accept-empty` names it: an LV (`VG/LV`), a device, or, as long as
+    /// the disks chosen stay the same, a target (`/dev/sdb`).
     pub(crate) accept_empty: Vec<String>,
     /// Those of them that hold an old ZFS pool (`zfs_stale_pool`): Review
     /// says each is erased, not that it comes back empty.
@@ -429,6 +446,9 @@ pub struct App {
     /// and 50): it takes `--ssh-key` and an sftp repository.  Without it
     /// Repository stops at an sftp address, before anything is typed.
     pub(crate) holt_ssh_key: bool,
+    /// Its api document lists `repo_file`: it takes `--repo-file`.  Without
+    /// it Repository stops at a rest-server's address with a login.
+    pub(crate) holt_repo_file: bool,
     /// The Restore: its runs, the one running, how they ended.
     pub(crate) restore: Option<restore::Restore>,
     /// What bko-holt warned of in the restore's runs, for its last screen.
@@ -476,11 +496,13 @@ impl App {
             store_wrong: false,
             rescan_pick: None,
             location: None,
+            drive_at: None,
             host: None,
             keyboard: Keyboard::new(can),
             password: None,
             ssh_key: None,
             ssh_key_typed: String::new(),
+            rest_login: None,
             secrets_wiped: false,
             other_run: None,
             key_retry: None,
@@ -532,6 +554,7 @@ impl App {
             lv_refused: Vec::new(),
             holt_since: false,
             holt_ssh_key: false,
+            holt_repo_file: false,
             restore: None,
             warned: restore::Warned::default(),
             attach: Vec::new(),
@@ -562,6 +585,7 @@ impl App {
                     Step::Machine => self.machine_screen(ui),
                     Step::Location => self.location_screen(ui),
                     Step::Network => self.network(ui),
+                    Step::Drive => self.drive_screen(ui),
                     Step::Repository => self.repository(ui),
                     Step::Login => self.login(ui),
                     Step::Recovery => self.recovery(ui),
@@ -620,6 +644,7 @@ impl App {
             FIT_FEATURE => self.fit_per_disk,
             FIT_FILL_LV_FEATURE => self.fit_fill_lv,
             "ssh_key" => self.holt_ssh_key,
+            "repo_file" => self.holt_repo_file,
             "only_disk" | "wipe_secret" => self.version.is_some(),
             _ => false,
         }
@@ -706,6 +731,7 @@ impl App {
                 self.fit_fill_lv = a.fit_fill_lv;
                 self.holt_since = a.holt_since;
                 self.holt_ssh_key = a.ssh_key;
+                self.holt_repo_file = a.repo_file;
             }
             Err(why) => return self.holt_problem(ui, why),
         }
@@ -903,10 +929,14 @@ impl App {
         if let Some(p) = self.password.take() {
             sys::wipe_file(&p);
         }
+        if let Some((_, f)) = self.rest_login.take() {
+            sys::wipe_file(&f);
+        }
         self.tries = 0;
         self.snaps.clear();
         self.snap = None;
         self.recovery_note = None;
+        self.drive_at = None;
         self.forget_disks();
     }
 
@@ -960,8 +990,24 @@ impl App {
             return Some(Target { name: Clean::line(&st.disk, cap::LINE), place: repo::place(&st.top)?, repository_id: None });
         }
         let m = self.chosen()?;
+        // A drive by its file system: the repository found on it (none
+        // until it is: Step::Drive).
+        if m.drive.is_some() {
+            let at = self.drive_at.as_ref()?;
+            return Some(Target { name: m.name(), place: at.place.clone(), repository_id: m.repository_id.clone() });
+        }
         let place = repo::place(m.repo_url.as_deref()?)?;
         Some(Target { name: m.name(), place, repository_id: m.repository_id.clone() })
+    }
+
+    /// Where the chosen machine's drive was found, while its repository
+    /// is the target.
+    pub(crate) fn drive_target(&self) -> Option<&drive::At> {
+        if self.location.is_some() || self.store.is_some() {
+            return None;
+        }
+        self.chosen().filter(|m| m.drive.is_some())?;
+        self.drive_at.as_ref()
     }
 
     /// The store's machine chosen, if one is.
@@ -988,6 +1034,12 @@ impl App {
     pub(crate) fn ssh_key_for(&self, url: &str) -> Option<PathBuf> {
         repo::sftp(url)?;
         self.ssh_key.clone()
+    }
+
+    /// The file bko-holt (`--repo-file`) and rustic-bko read URL from: the
+    /// session's, once URL's login was typed; None for any other address.
+    pub(crate) fn repo_file_for(&self, url: &str) -> Option<PathBuf> {
+        self.rest_login.as_ref().filter(|(u, _)| u == url).map(|(_, f)| f.clone())
     }
 
     /// The chosen snapshot's one path when it isn't `/`: an old stick's
@@ -1018,6 +1070,10 @@ impl App {
     /// To Repository, or to Network first when the server can't be
     /// reached (the images try wired DHCP before any screen).
     fn on_to_repository(&mut self) -> Go {
+        // A machine's drive: looked for first.
+        if self.location.is_none() && self.store.is_none() && self.drive_at.is_none() && self.chosen().is_some_and(|m| m.drive.is_some()) {
+            return Go::To(Step::Drive);
+        }
         let Some(t) = self.target() else { return Go::Stay };
         if let Some(h) = &t.place.host {
             if !self.sys.reachable(h, t.place.port, NET_MS) {
@@ -1079,7 +1135,13 @@ impl App {
         // What it couldn't unmount stays as it was: a target's partition
         // then says it is in use, as it would for any other mount.
         let _ = wait(self.sys.start(scan::release_cmd(&prog, keep.as_deref())), &mut *self.sys);
+        // A machine's drive found, its mount not the one kept: looked for
+        // again when it is next the target.
+        if self.drive_at.as_ref().is_some_and(|a| keep.as_deref() != Some(a.place.url.as_str())) {
+            self.drive_at = None;
+        }
         self.found = None;
+        self.found_skipped.clear();
         self.rescan_pick = picked;
     }
 
@@ -1143,7 +1205,7 @@ impl App {
         } else if let Some(w) = &self.found_failed {
             Some(s::scan_failed(Clean::line(w, 120).as_str()))
         } else if !self.found_skipped.is_empty() {
-            let names: Vec<String> = self.found_skipped.iter().map(|d| Clean::line(d.trim_start_matches("/dev/"), 24).as_str().to_string()).collect();
+            let names: Vec<String> = self.found_skipped.iter().map(|k| Clean::line(k.device.trim_start_matches("/dev/"), 24).as_str().to_string()).collect();
             Some(s::scan_skipped(&names))
         } else {
             None
@@ -1208,6 +1270,90 @@ impl App {
             Answer::Ok(Chosen::Typed(t)) => self.typed_address(&t),
             Answer::Button(B_KEYBOARD) => self.keyboard_screen(ui),
             Answer::Back if by_itself => Go::Stay,
+            a => Go::of(a),
+        }
+    }
+
+    // ---- The backup drive (drive.rs) ----
+
+    /// The chosen machine's backup drive, by its file system: looked for
+    /// among the backups found on this computer's disks (the scan, once a
+    /// session), then on to the password.  Not there, or locked: said, with
+    /// Look again (the scan's mounts released and looked for anew, so a drive
+    /// plugged in since is found; after the shell too), Type a location, the
+    /// shell and Back.
+    fn drive_screen(&mut self, ui: &mut dyn Ui) -> Go {
+        let Some(m) = self.chosen().cloned() else { return Go::Back };
+        let Some(d) = m.drive.clone() else { return Go::Swap(Step::Repository) };
+        if self.drive_at.is_some() {
+            return Go::Swap(Step::Repository);
+        }
+        let can_look = self.sys.which(scan::PROGRAM).is_some();
+        if let Some(g) = self.scan(ui) {
+            return g;
+        }
+        let stores = self.found.clone().unwrap_or_default();
+        let look = {
+            let sys = &self.sys;
+            drive::find(&d, &stores, &self.found_skipped, &|p| sys.real_path(p))
+        };
+        let (name, words) = (m.name(), d.words());
+        let text = match look {
+            drive::Look::Found(at) => {
+                self.drive_at = Some(at);
+                // Not on the history: Back from the password is Machine.
+                return Go::Swap(Step::Repository);
+            }
+            _ if !can_look => s::drive_cant_look(name.as_str(), &words),
+            drive::Look::Missing => {
+                // No disk's serial: its file system is on a mapping, a LUKS
+                // container's perhaps (a backup from before it was named).
+                let encrypted = d.luks_uuid.is_none() && d.serial.is_none();
+                let failed = self.found_failed.as_ref().map(|w| format!("\n\n{}", s::scan_failed(Clean::line(w, 120).as_str())));
+                s::drive_missing(name.as_str(), &words) + failed.as_deref().unwrap_or(if encrypted { s::DRIVE_IF_ENCRYPTED } else { "" })
+            }
+            drive::Look::NotOnIt { disk } => s::drive_no_backups(name.as_str(), &words, Clean::line(&disk, cap::LINE).as_str()),
+            drive::Look::CantRead { disk, why } => {
+                s::drive_cant_read(name.as_str(), &words, Clean::line(&disk, cap::LINE).as_str(), why.as_deref().map(|w| Clean::line(w, cap::LINE)).as_ref().map(Clean::as_str))
+            }
+            drive::Look::Locked { device, unlocked } => {
+                // Its passphrase is typed in the shell, before any here.
+                if !unlocked {
+                    if let Some(g) = self.offer(ui) {
+                        return g;
+                    }
+                }
+                let how = if unlocked { s::drive_unlocked } else { s::drive_locked };
+                how(name.as_str(), &words, Clean::line(&device, cap::LINE).as_str(), Clean::line(&drive::mapping(&device), cap::LINE).as_str())
+            }
+            drive::Look::Copies(disks) => {
+                let disks: Vec<String> = disks.iter().map(|x| Clean::line(x, 48).as_str().to_string()).collect();
+                s::drive_copies(name.as_str(), &words, &disks)
+            }
+            drive::Look::Several(n) => s::drive_several(name.as_str(), &words, n),
+        };
+        let mut msg = Message::new(Chrome::ours(s::SCR_REPOSITORY, s::DRIVE_TITLE), Clean::text(&text, cap::PROBLEM));
+        msg.buttons = Vec::new();
+        if can_look {
+            msg.buttons.push(Button::other(s::BTN_LOOK_AGAIN, None, B_TRY));
+        }
+        msg.buttons.extend([Button::other(s::BTN_TYPE_LOCATION, None, B_LOCATION), Button::shell(), Button::back()]);
+        match ui.message(&msg) {
+            Answer::Button(B_TRY) | Answer::Ok(()) if can_look => {
+                // The scan's mounts released (nothing kept: no target
+                // yet), the disks looked at again.
+                self.release_stores();
+                Go::Stay
+            }
+            // The shell may unlock or mount it: looked for anew after it.
+            Answer::Shell => {
+                self.release_stores();
+                Go::Shell
+            }
+            Answer::Button(B_LOCATION) | Answer::Ok(()) => {
+                self.location_why = None;
+                Go::Swap(Step::Location)
+            }
             a => Go::of(a),
         }
     }
@@ -1283,7 +1429,7 @@ impl App {
     /// The keyboard line under a password, and why it is as it is.
     pub(crate) fn keyboard_line(&self) -> String {
         let name = self.chosen().map(|m| m.name().as_str().to_string()).unwrap_or_else(|| "this machine".to_string());
-        let backup = self.chosen().and_then(|m| keyboard::canonical(m.keyboard.as_ref()));
+        let backup = self.chosen().and_then(|m| keyboard::password(m.keyboard.as_ref()));
         if self.wh.ssh {
             return s::KEYBOARD_SSH.to_string();
         }
@@ -1312,9 +1458,10 @@ impl App {
         line
     }
 
-    /// The keyboard offer, once per machine, before the first password:
-    /// when the machine's backup names a layout this stick has and it
-    /// isn't the one set now.
+    /// The keyboard offer, once per machine, before the first password (a
+    /// locked drive's passphrase, typed in the shell, is one): when the
+    /// machine's backup names a layout this stick has and it isn't the one
+    /// set now.
     fn offer(&mut self, ui: &mut dyn Ui) -> Option<Go> {
         let m = self.chosen()?.clone();
         // Once per machine: by its install ID, or its row when it has none.
@@ -1322,7 +1469,9 @@ impl App {
         if !self.keyboard.can_change || self.keyboard.offered.contains(&key) {
             return None;
         }
-        let named = keyboard::canonical(m.keyboard.as_ref())?;
+        // The layout the password was typed on (setup's answer), else the
+        // machine's own.
+        let named = keyboard::password(m.keyboard.as_ref())?;
         // A variant this stick hasn't: its base layout, saying so.
         let (want, missing) = match (named.row(), &named.variant) {
             (Some(_), _) => (named.clone(), None),
@@ -1390,6 +1539,11 @@ impl App {
         if repo::sftp(&t.place.url).is_some() && !self.holt_ssh_key {
             return self.problem(ui, Problem::holt_no_sftp(&t));
         }
+        // A login a bko-holt without `repo_file` can't be given.
+        let login = restlogin::login(&t.place.url);
+        if login.is_some() && !self.holt_repo_file {
+            return self.problem(ui, Problem::holt_no_login(&t));
+        }
         // An sftp server's key, before anything is typed (hostkey.rs).
         if let Some(g) = self.host_key(ui, &t) {
             return g;
@@ -1399,15 +1553,34 @@ impl App {
                 return g;
             }
         }
+        // A rest-server's login first, its password apart from the
+        // repository's.
+        if let Some(l) = login.filter(|_| self.repo_file_for(&t.place.url).is_none()) {
+            return self.rest_password(ui, &t, &l);
+        }
         if std::mem::take(&mut self.retry_open) && self.password.is_some() {
             return self.open(ui, &t);
         }
         let url = Clean::line(&t.place.url, cap::LINE);
-        let mut text = match &t.place.host {
+        let at = self.drive_target().cloned();
+        let on_drive = at.as_ref().map(|a| Clean::line(&a.disk, cap::LINE));
+        let mut text = match (&t.place.host, on_drive) {
             // A store found on a disk, its machine not known yet.
-            None if self.store.is_some() && self.location.is_none() => s::store_kept(t.name.as_str(), url.as_str()),
-            Some(h) => s::kept_at(t.name.as_str(), Clean::line(h, cap::HOSTNAME).as_str(), url.as_str()),
-            None => s::kept_in(t.name.as_str(), url.as_str()),
+            (None, _) if self.store.is_some() && self.location.is_none() => s::store_kept(t.name.as_str(), url.as_str()),
+            (Some(h), _) => s::kept_at(t.name.as_str(), Clean::line(h, cap::HOSTNAME).as_str(), url.as_str()),
+            // The machine's backup drive, found (drive.rs).
+            // Read-only only when its mount is; a guess by its hints said.
+            (None, Some(disk)) => {
+                let a = at.as_ref().expect("on a drive");
+                let mut x = if a.read_only { s::kept_on_drive(t.name.as_str(), disk.as_str(), url.as_str()) } else { s::kept_on_drive_rw(t.name.as_str(), disk.as_str(), url.as_str()) };
+                if !a.by_uuid {
+                    let uuid = self.chosen().and_then(|m| m.drive.as_ref()).map(|d| Clean::line(&d.uuid, 64)).unwrap_or_default();
+                    x.push_str("\n\n");
+                    x.push_str(&s::drive_guessed(uuid.as_str()));
+                }
+                x
+            }
+            (None, None) => s::kept_in(t.name.as_str(), url.as_str()),
         };
         text.push_str("\n\n");
         let kb = self.keyboard_line();
@@ -1508,7 +1681,8 @@ impl App {
         let place = t.place.host.as_deref().unwrap_or(&t.place.url).to_string();
         let shown = Clean::line(&place, cap::HOSTNAME);
         let key = self.ssh_key.clone();
-        let c = repo::cmd(&rustic, &t.place.url, &pw, &["cat", "config"], repo::CONFIG_MAX, key.as_deref());
+        let login = self.repo_file_for(&t.place.url);
+        let c = repo::cmd(&rustic, &t.place.url, &pw, &["cat", "config"], repo::CONFIG_MAX, key.as_deref(), login.as_deref());
         let out = match self.run_job(ui, s::SCR_REPOSITORY, s::OPENING_TITLE, o(&s::opening(t.name.as_str(), shown.as_str())), c) {
             Ok(x) => x,
             Err(g) => return g,
@@ -1527,7 +1701,7 @@ impl App {
             repo::IdCheck::Differs => return self.problem(ui, Problem::repo(Code::IdMismatch, t, None)),
             repo::IdCheck::CantCheck => return self.problem(ui, Problem::repo(Code::IdMismatch, t, Some(s::id_unchecked(t.name.as_str())))),
         }
-        let c = repo::cmd(&rustic, &t.place.url, &pw, &["snapshots", "--json"], repo::SNAPSHOTS_MAX, key.as_deref());
+        let c = repo::cmd(&rustic, &t.place.url, &pw, &["snapshots", "--json"], repo::SNAPSHOTS_MAX, key.as_deref(), login.as_deref());
         let out = match self.run_job(ui, s::SCR_REPOSITORY, s::OPENING_TITLE, o(&s::listing(t.name.as_str())), c) {
             Ok(x) => x,
             Err(g) => return g,
@@ -1606,7 +1780,7 @@ impl App {
                 continue;
             };
             let mt = Target { name: f.name(), place, repository_id: None };
-            let c = repo::cmd(&rustic, &f.repo, &pw, &["cat", "config"], repo::CONFIG_MAX, self.ssh_key.as_deref());
+            let c = repo::cmd(&rustic, &f.repo, &pw, &["cat", "config"], repo::CONFIG_MAX, self.ssh_key.as_deref(), None);
             let out = match self.run_job(ui, s::SCR_REPOSITORY, s::OPENING_TITLE, o(&s::opening_store(mt.name.as_str(), disk.as_str())), c) {
                 Ok(x) => x,
                 Err(g) => return g,
@@ -1623,7 +1797,7 @@ impl App {
                 }
                 None => {}
             }
-            let c = repo::cmd(&rustic, &f.repo, &pw, &["snapshots", "--json"], repo::SNAPSHOTS_MAX, self.ssh_key.as_deref());
+            let c = repo::cmd(&rustic, &f.repo, &pw, &["snapshots", "--json"], repo::SNAPSHOTS_MAX, self.ssh_key.as_deref(), None);
             let out = match self.run_job(ui, s::SCR_REPOSITORY, s::OPENING_TITLE, o(&s::listing(mt.name.as_str())), c) {
                 Ok(x) => x,
                 Err(g) => return g,
@@ -1821,6 +1995,9 @@ impl App {
     /// password kept is tried again.
     fn login(&mut self, ui: &mut dyn Ui) -> Go {
         let Some(t) = self.target() else { return Go::Back };
+        if let Some(l) = restlogin::login(&t.place.url) {
+            return self.rest_password(ui, &t, &l);
+        }
         let Some(sf) = repo::sftp(&t.place.url) else { return Go::Back };
         let host = Clean::line(&sf.host, cap::HOSTNAME);
         let user = sf.user.clone().unwrap_or_else(|| "root".to_string());
@@ -1852,6 +2029,50 @@ impl App {
                     }
                 }
             }
+            a => Go::of(a),
+        }
+    }
+
+    /// A rest-server's login L: its password, typed on a screen of its own
+    /// (rescue-screens.md, "A server that wants a login"), kept with the
+    /// address in the session's 0600 file (restlogin.rs).  From Repository,
+    /// before the repository's password; from a problem's < Log in again >,
+    /// after which the password kept is tried again.
+    fn rest_password(&mut self, ui: &mut dyn Ui, t: &Target, l: &restlogin::Login) -> Go {
+        let host = Clean::line(&l.host, cap::HOSTNAME);
+        let user = Clean::line(&l.user, cap::HOSTNAME);
+        let full = ui.full_screen();
+        let mut text = s::rest_login_text(t.name.as_str(), host.as_str(), user.as_str());
+        text.push_str("\n\n");
+        text.push_str(if full { s::REST_LOGIN_TYPE } else { s::REST_LOGIN_TYPE_PLAIN });
+        let mut d = Password::new(Chrome::ours(s::SCR_REPOSITORY, &s::login_title(host.as_str())), Clean::text(&text, cap::PROBLEM));
+        d.after = Clean::text(&format!("{}\n\n{}", s::REST_LOGIN_AFTER, self.keyboard_line()), cap::PROBLEM);
+        d.buttons = vec![Button::ok()];
+        if self.keyboard.can_change {
+            d.buttons.push(Button::other(s::BTN_KEYBOARD, None, B_KEYBOARD));
+        }
+        d.buttons.push(Button::back());
+        match ui.password(&d) {
+            Answer::Ok(secret) => {
+                if secret.is_empty() {
+                    return Go::Stay;
+                }
+                let kept = match restlogin::Address::new(&t.place.url, &secret) {
+                    Some(a) => self.session.bytes_file(restlogin::FILE, a.bytes()).map_err(|e| e.to_string()),
+                    None => Err(s::REST_LOGIN_TOO_LONG.to_string()),
+                };
+                drop(secret);
+                match kept {
+                    Ok(f) => self.rest_login = Some((t.place.url.clone(), f)),
+                    Err(e) => return self.failed_here(ui, s::SESSION_FAILED, &e),
+                }
+                if self.step == Step::Login {
+                    self.retry_open = true;
+                    return Go::Back;
+                }
+                Go::Stay
+            }
+            Answer::Button(B_KEYBOARD) => self.keyboard_screen(ui),
             a => Go::of(a),
         }
     }
@@ -2223,7 +2444,8 @@ impl App {
         v.retain(|(x, _)| *x != Xkb::unknown());
         if let Some(m) = self.chosen() {
             let whose = s::whose(m.name().as_str());
-            let mut own: Vec<Xkb> = keyboard::canonical(m.keyboard.as_ref()).into_iter().collect();
+            let mut own: Vec<Xkb> = keyboard::password(m.keyboard.as_ref()).into_iter().collect();
+            own.extend(keyboard::canonical(m.keyboard.as_ref()));
             own.extend(keyboard::desktop(m.keyboard.as_ref()));
             for x in own.into_iter().filter(|x| x.row().is_some()) {
                 match v.iter_mut().find(|(y, _)| *y == x) {
@@ -2426,7 +2648,7 @@ impl Problem {
             ),
             Code::Error | Code::WrongPassword => (s::ERROR_TITLE, s::error_what(name), s::ERROR_WHY, s::ERROR_TODO, Vec::new(), true),
         };
-        Problem {
+        let mut p = Problem {
             code: code.name(),
             screen: s::SCR_REPOSITORY,
             title: title.to_string(),
@@ -2436,7 +2658,24 @@ impl Problem {
             fixes,
             again,
             back: None,
+        };
+        // A rest-server: rustic-bko says "no repository" of a login it was
+        // refused too, so both are said, and the login can be typed again.
+        if matches!(code, Code::NotFound | Code::LoginFailed) && t.place.url.starts_with("rest:") {
+            match restlogin::login(&t.place.url) {
+                Some(l) => {
+                    p.why = s::rest_refused_why(Clean::line(&l.user, cap::HOSTNAME).as_str());
+                    p.todo = s::REST_REFUSED_TODO.to_string();
+                    // Its one fix: no room for < Type a location > too.
+                    p.fixes = vec![(s::BTN_LOG_IN_AGAIN.to_string(), Go::To(Step::Login))];
+                }
+                None => {
+                    p.why = s::REST_NO_LOGIN_WHY.to_string();
+                    p.todo = s::REST_NO_LOGIN_TODO.to_string();
+                }
+            }
         }
+        p
     }
 
     /// A command line this bko-holt would refuse, for want of api feature
@@ -2473,6 +2712,21 @@ impl Problem {
             fixes: vec![(s::BTN_TYPE_LOCATION.to_string(), Go::To(Step::Location)), (s::BTN_MACHINE.to_string(), Go::Reset(Step::Machine))],
             again: false,
             back: Some(Go::Back),
+        }
+    }
+
+    /// A rest-server's address with a login, and a bko-holt that can't be
+    /// given one (no `repo_file` in its api: bko-backup.md, BB12), as
+    /// `holt_no_sftp`.
+    pub(crate) fn holt_no_login(t: &Target) -> Problem {
+        let url = Clean::line(&t.place.url, cap::LINE).as_str().to_string();
+        Problem {
+            title: s::HOLT_NO_LOGIN_TITLE.to_string(),
+            code: "holt_no_login",
+            what: s::holt_no_login_what(t.name.as_str(), &url),
+            why: s::HOLT_NO_LOGIN_WHY.to_string(),
+            todo: s::HOLT_NO_LOGIN_TODO.to_string(),
+            ..Problem::holt_no_sftp(t)
         }
     }
 
@@ -2588,7 +2842,7 @@ fn store_why(j: usize, code: Code, out: &Output, words: Option<&'static str>) ->
 /// A machine's state, in words.
 fn state_words(m: &stick::Machine) -> &'static str {
     match m.state.as_str() {
-        "ok" if m.repo_url.is_none() => s::STATE_NO_REPO,
+        "ok" if m.repo_url.is_none() && m.drive.is_none() => s::STATE_NO_REPO,
         "ok" if m.hostname.is_some() => s::STATE_BAD_REPO,
         "ok" => s::STATE_OTHER,
         "checksum_bad" => s::STATE_CHECKSUM_BAD,
@@ -2703,6 +2957,8 @@ pub(crate) struct Api {
     /// `--only-disk` and, in a run that may write, `--wipe-secret` are
     /// needed by every restore: without them `api` refuses.
     pub ssh_key: bool,
+    /// It takes `--repo-file` (`REPO_FILE_FEATURES`).
+    pub repo_file: bool,
 }
 
 /// `--version --json`: its version, its RUN_DIR and what of the later
@@ -2744,8 +3000,8 @@ pub(crate) fn api(x: &Output, dry_run: bool) -> Result<Api, String> {
     if !dry_run && !any(WIPE_SECRET_FEATURES) {
         return Err(s::holt_lacks(s::LACKS_WIPE_SECRET));
     }
-    let ssh_key = any(SSH_KEY_FEATURES);
-    Ok(Api { version, run_dir, snapshot_layouts, fit_per_disk, fit_fill_lv, holt_since, ssh_key })
+    let (ssh_key, repo_file) = (any(SSH_KEY_FEATURES), any(REPO_FILE_FEATURES));
+    Ok(Api { version, run_dir, snapshot_layouts, fit_per_disk, fit_fill_lv, holt_since, ssh_key, repo_file })
 }
 
 /// The recovery document's verdict, in words.

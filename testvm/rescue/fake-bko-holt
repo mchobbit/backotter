@@ -278,6 +278,7 @@ def refuse_commit(value, argv):
 # and fit_per_disk were listed, --wipe-secret before stick_boot_default).
 FLAG_FEATURES = {
     "--ssh-key": ("ssh_key",),
+    "--repo-file": ("repo_file",),
     "--wipe-secret": ("wipe_secret", "stick_boot_default"),
     "--only-disk": ("only_disk", "open_stage", "fit_per_disk"),
     "--fit": ("fit_per_disk",),

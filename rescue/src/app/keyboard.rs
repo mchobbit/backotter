@@ -142,6 +142,20 @@ pub fn canonical(kb: Option<&Value>) -> Option<Xkb> {
     Some(Xkb { layout, variant })
 }
 
+/// The layout the backup's repository password was typed on, as
+/// `bko-backup setup` asked it (`keyboard.at_setup`, XKB names: BB7b);
+/// else the machine's own (`canonical`).  `at_setup` `"ssh"` (typed over
+/// SSH, on another computer's keyboard) or null names none of its own.
+pub fn password(kb: Option<&Value>) -> Option<Xkb> {
+    if let Some(a) = kb.and_then(|k| k.get("at_setup")) {
+        if let Some(layout) = a.get_str("layout").filter(|l| xkb_name(l)) {
+            let variant = a.get_str("variant").filter(|v| xkb_name(v)).map(str::to_string);
+            return Some(Xkb { layout: layout.to_string(), variant });
+        }
+    }
+    canonical(kb)
+}
+
 /// The other layouts its users' desktops had, in order (`desktop[].layouts`).
 pub fn desktop(kb: Option<&Value>) -> Vec<Xkb> {
     let mut v: Vec<Xkb> = Vec::new();
@@ -433,6 +447,19 @@ mod tests {
         let bad = crate::json::parse(r#"{"canonical": {"layout": "de; rm -rf /", "variant": null}}"#).unwrap();
         assert_eq!(canonical(Some(&bad)), None);
         assert_eq!(canonical(None), None);
+        // The password's layout: setup's answer first, then the machine's.
+        let at = crate::json::parse(
+            r#"{"at_setup": {"layout": "fr", "variant": "bepo"}, "canonical": {"layout": "de", "variant": null}}"#,
+        )
+        .unwrap();
+        assert_eq!(password(Some(&at)), Some(Xkb { layout: "fr".into(), variant: Some("bepo".into()) }));
+        let plain = crate::json::parse(r#"{"at_setup": {"layout": "fr", "variant": ""}}"#).unwrap();
+        assert_eq!(password(Some(&plain)), Some(Xkb { layout: "fr".into(), variant: None }));
+        for other in [r#""ssh""#, "null", r#"{"layout": "F R"}"#] {
+            let k = crate::json::parse(&format!(r#"{{"at_setup": {other}, "canonical": {{"layout": "de"}}}}"#)).unwrap();
+            assert_eq!(password(Some(&k)), Some(Xkb { layout: "de".into(), variant: None }), "{other}");
+        }
+        assert_eq!(password(None), None);
         assert!(LAYOUTS.iter().all(|l| xkb_name(l.layout) && l.variant.is_none_or(xkb_name)));
         assert!(NATIVE.is_empty(), "open question 11 decides the table");
     }

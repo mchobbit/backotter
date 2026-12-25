@@ -369,7 +369,11 @@ DUMP = Obj({"format": Const("bko-holt"), "schema": Const(SCHEMA), "keyboard": Op
 MACHINE = Obj({"install_id": STR, "path": STR, "state": Enum(*MACHINE_STATES), "why": S_, "schema": I_,
                "known_schema": BOOL, "hostname": S_, "os": Obj({"id": S_, "version_id": S_}), "written": S_,
                "sequence": I_, "dmi_uuid": S_, "this_computer": BOOL,
-               "repository": Or(NULL, Obj({"kind": S_, "url": S_})), "repository_id": S_,
+               "repository": Or(NULL, Obj({"kind": S_, "url": S_,
+                                           # drive: bko-backup's local drive by its file
+                                           # system (holt-json.md, 2026-12-22), else absent.
+                                           "drive": Opt(Obj({"uuid": S_, "label": S_, "serial": S_,
+                                                             "fstype": S_, "path": S_}))})), "repository_id": S_,
                "keyboard": Or(NULL, KEYBOARD_ROW), "time": Or(NULL, TIME_ROW), "password_hint": S_,
                # layout: Opt, as recordings from before open question 18
                # don't carry it; null when the file couldn't be judged.

@@ -1,0 +1,804 @@
+{
+  "format": "bko-holt",
+  "schema": 1,
+  "tool": {
+    "name": "bko-holt",
+    "version": "0.2.6"
+  },
+  "generated": "2026-12-23T16:26:32Z",
+  "privileged": true,
+  "host": {
+    "hostname": "endeavouros-grub",
+    "machine_id": "bd000000000040008000000000000001",
+    "dmi": {
+      "sys_vendor": "QEMU",
+      "product_name": "Standard PC (Q35 + ICH9, 2009)",
+      "product_version": "pc-q35-11.1",
+      "board_vendor": null,
+      "board_name": null,
+      "bios_vendor": "Debian distribution of EDK II",
+      "bios_version": "2025.02-8+deb13u1",
+      "bios_date": "11/08/2025",
+      "product_uuid": null,
+      "chassis_type": "1"
+    },
+    "virtualization": "kvm"
+  },
+  "os": {
+    "id": "endeavouros",
+    "version_id": null,
+    "version_codename": null,
+    "pretty_name": "EndeavourOS",
+    "debian_version": null,
+    "kernel_release": "7.3.8-arch1-1",
+    "kernel_version": "#1 SMP PREEMPT_DYNAMIC Sun, 06 Dec 2026 12:15:27 +0000",
+    "architecture": "x86_64",
+    "machine": "x86_64"
+  },
+  "firmware": {
+    "mode": "uefi",
+    "platform_size": 64,
+    "efi_arch": "x64",
+    "secure_boot": null,
+    "setup_mode": null,
+    "efivars_readable": true
+  },
+  "storage": {
+    "topology": {
+      "vda (disk, 24 GiB, gpt)": {
+        "vda1 (partition, 2 GiB) vfat \"EFI\" on /efi": {},
+        "vda2 (partition, 22 GiB) ext4 on /": {}
+      },
+      "vdb (disk, 23 GiB) ext4 on /mnt/work": {}
+    },
+    "disks": [
+      {
+        "name": "vda",
+        "path": "/dev/vda",
+        "kind": "disk",
+        "devno": "254:0",
+        "size_bytes": 25769803776,
+        "size": "24 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "model": null,
+        "vendor": "0x1af4",
+        "serial": null,
+        "wwid": null,
+        "firmware_revision": null,
+        "transport": "virtio",
+        "rotational": true,
+        "removable": false,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/1",
+          "/dev/disk/by-path/pci-0000:00:03.0",
+          "/dev/disk/by-path/virtio-pci-0000:00:03.0"
+        ],
+        "holders": [],
+        "slaves": [],
+        "partition_table": {
+          "type": "gpt",
+          "sector_size": 512,
+          "disk_guid": "8d93288a-6f15-4a11-bc90-3a1419ef419d",
+          "revision": "1.0",
+          "header_size": 92,
+          "first_usable_lba": 2048,
+          "last_usable_lba": 50331614,
+          "entries_lba": 2,
+          "entry_count": 128,
+          "entry_size": 128,
+          "primary_header_ok": true,
+          "backup_header": "ok",
+          "backup_lba": 50331647,
+          "backup_at_end": true,
+          "protective_mbr": {
+            "present": true,
+            "hybrid": false,
+            "entries": [
+              {
+                "number": 1,
+                "start_lba": 1,
+                "sectors": 50331647,
+                "start_bytes": 512,
+                "size_bytes": 25769803264,
+                "type": "0xee",
+                "type_name": "GPT",
+                "bootable": false,
+                "logical": false,
+                "extended": false,
+                "uuid": "00000000-01"
+              }
+            ]
+          },
+          "problems": []
+        },
+        "partitions": [
+          {
+            "name": "vda1",
+            "path": "/dev/vda1",
+            "devno": "254:1",
+            "number": 1,
+            "start_lba": 2048,
+            "end_lba": 4196351,
+            "sectors": 4194304,
+            "start_bytes": 1048576,
+            "size_bytes": 2147483648,
+            "type": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+            "type_name": "EFI System",
+            "uuid": "d00f2637-deed-4f33-a210-eb9058d868cc",
+            "partlabel": "EFI",
+            "attributes": "0x0000000000000000",
+            "attribute_flags": [],
+            "matches_kernel": true,
+            "links": [
+              "/dev/disk/by-designator/esp",
+              "/dev/disk/by-diskseq/1-part1",
+              "/dev/disk/by-label/EFI",
+              "/dev/disk/by-partlabel/EFI",
+              "/dev/disk/by-partuuid/d00f2637-deed-4f33-a210-eb9058d868cc",
+              "/dev/disk/by-path/pci-0000:00:03.0-part/by-label/EFI",
+              "/dev/disk/by-path/pci-0000:00:03.0-part/by-partlabel/EFI",
+              "/dev/disk/by-path/pci-0000:00:03.0-part/by-partnum/1",
+              "/dev/disk/by-path/pci-0000:00:03.0-part/by-partuuid/d00f2637-deed-4f33-a210-eb9058d868cc",
+              "/dev/disk/by-path/pci-0000:00:03.0-part/by-uuid/FD59-F5CC",
+              "/dev/disk/by-path/pci-0000:00:03.0-part1",
+              "/dev/disk/by-path/virtio-pci-0000:00:03.0-part1",
+              "/dev/disk/by-uuid/FD59-F5CC"
+            ],
+            "holders": [],
+            "content": {
+              "type": "vfat",
+              "usage": "filesystem",
+              "uuid": "FD59-F5CC",
+              "label": "EFI",
+              "version": "FAT32",
+              "fat_bits": 32,
+              "bytes_per_sector": 512,
+              "sectors_per_cluster": 8,
+              "cluster_size": 4096,
+              "reserved_sectors": 32,
+              "fats": 2,
+              "fat_sectors": 4088,
+              "total_sectors": 4194288,
+              "size_bytes": 2147475456,
+              "clusters": 523260,
+              "hidden_sectors": 2048,
+              "sectors_per_track": 63,
+              "heads": 16,
+              "media": "0xf8",
+              "oem_name": "mkfs.fat",
+              "root_cluster": 2,
+              "fsinfo_sector": 1,
+              "backup_boot_sector": 6,
+              "boot_sector_label": "EFI"
+            },
+            "mounted_at": ["/efi"]
+          },
+          {
+            "name": "vda2",
+            "path": "/dev/vda2",
+            "devno": "254:2",
+            "number": 2,
+            "start_lba": 4196352,
+            "end_lba": 50329599,
+            "sectors": 46133248,
+            "start_bytes": 2148532224,
+            "size_bytes": 23620222976,
+            "type": "0fc63daf-8483-4772-8e79-3d69d8477de4",
+            "type_name": "Linux filesystem",
+            "uuid": "9a3ee37e-fb80-4b05-b94a-8511b0070238",
+            "partlabel": "endeavouros",
+            "attributes": "0x0000000000000000",
+            "attribute_flags": [],
+            "matches_kernel": true,
+            "links": [
+              "/dev/disk/by-diskseq/1-part2",
+              "/dev/disk/by-partlabel/endeavouros",
+              "/dev/disk/by-partuuid/9a3ee37e-fb80-4b05-b94a-8511b0070238",
+              "/dev/disk/by-path/pci-0000:00:03.0-part/by-partlabel/endeavouros",
+              "/dev/disk/by-path/pci-0000:00:03.0-part/by-partnum/2",
+              "/dev/disk/by-path/pci-0000:00:03.0-part/by-partuuid/9a3ee37e-fb80-4b05-b94a-8511b0070238",
+              "/dev/disk/by-path/pci-0000:00:03.0-part/by-uuid/9bf631d0-e085-4d2f-a1f8-80fedd53dca5",
+              "/dev/disk/by-path/pci-0000:00:03.0-part2",
+              "/dev/disk/by-path/virtio-pci-0000:00:03.0-part2",
+              "/dev/disk/by-uuid/9bf631d0-e085-4d2f-a1f8-80fedd53dca5"
+            ],
+            "holders": [],
+            "content": {
+              "type": "ext4",
+              "usage": "filesystem",
+              "uuid": "9bf631d0-e085-4d2f-a1f8-80fedd53dca5",
+              "label": null,
+              "version": "1.0",
+              "block_size": 4096,
+              "blocks": 5766656,
+              "size_bytes": 23620222976,
+              "free_blocks": 3313786,
+              "reserved_blocks": 288332,
+              "inodes": 1441792,
+              "free_inodes": 1121205,
+              "inode_size": 256,
+              "inodes_per_group": 8192,
+              "blocks_per_group": 32768,
+              "first_data_block": 0,
+              "revision": 1,
+              "features": [
+                "has_journal",
+                "ext_attr",
+                "resize_inode",
+                "dir_index",
+                "orphan_file",
+                "filetype",
+                "needs_recovery",
+                "extent",
+                "64bit",
+                "flex_bg",
+                "metadata_csum_seed",
+                "sparse_super",
+                "large_file",
+                "huge_file",
+                "dir_nlink",
+                "extra_isize",
+                "metadata_csum",
+                "orphan_present"
+              ],
+              "state": "clean",
+              "has_errors": false,
+              "errors_behavior": "continue",
+              "creator_os": "Linux",
+              "reserved_gdt_blocks": 1024,
+              "default_hash": "half_md4",
+              "hash_seed": "a0a4115f-8914-4031-ae5e-10bc109c1397",
+              "mkfs_time": 1794232277,
+              "last_mounted_on": "/sysroot",
+              "flex_bg_size": 16,
+              "descriptor_size": 64,
+              "min_extra_isize": 32,
+              "want_extra_isize": 32,
+              "journal_inode": 8
+            },
+            "mounted_at": ["/"]
+          }
+        ],
+        "boot_code": {
+          "kind": "none",
+          "first_bytes": "00000000000000000000000000000000",
+          "post_mbr_gap": {
+            "sectors": 2047,
+            "nonzero_sectors_in_first_mib": 2
+          }
+        },
+        "content": null,
+        "mounted_at": []
+      },
+      {
+        "name": "vdb",
+        "path": "/dev/vdb",
+        "kind": "disk",
+        "devno": "254:16",
+        "size_bytes": 24696061952,
+        "size": "23 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "model": null,
+        "vendor": "0x1af4",
+        "serial": null,
+        "wwid": null,
+        "firmware_revision": null,
+        "transport": "virtio",
+        "rotational": true,
+        "removable": false,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/2",
+          "/dev/disk/by-path/pci-0000:00:04.0",
+          "/dev/disk/by-path/virtio-pci-0000:00:04.0",
+          "/dev/disk/by-uuid/c4998536-0afa-4b27-ba42-9477d91bf7b0"
+        ],
+        "holders": [],
+        "slaves": [],
+        "partition_table": null,
+        "partitions": [],
+        "boot_code": {
+          "kind": "none",
+          "first_bytes": "00000000000000000000000000000000"
+        },
+        "content": {
+          "type": "ext4",
+          "usage": "filesystem",
+          "uuid": "c4998536-0afa-4b27-ba42-9477d91bf7b0",
+          "label": null,
+          "version": "1.0",
+          "block_size": 4096,
+          "blocks": 6029312,
+          "size_bytes": 24696061952,
+          "free_blocks": 5890652,
+          "reserved_blocks": 301465,
+          "inodes": 1507328,
+          "free_inodes": 1507316,
+          "inode_size": 256,
+          "inodes_per_group": 8192,
+          "blocks_per_group": 32768,
+          "first_data_block": 0,
+          "revision": 1,
+          "features": [
+            "has_journal",
+            "ext_attr",
+            "resize_inode",
+            "dir_index",
+            "orphan_file",
+            "filetype",
+            "needs_recovery",
+            "extent",
+            "64bit",
+            "flex_bg",
+            "metadata_csum_seed",
+            "sparse_super",
+            "large_file",
+            "huge_file",
+            "dir_nlink",
+            "extra_isize",
+            "metadata_csum",
+            "orphan_present"
+          ],
+          "state": "clean",
+          "has_errors": false,
+          "errors_behavior": "continue",
+          "creator_os": "Linux",
+          "reserved_gdt_blocks": 1024,
+          "default_hash": "half_md4",
+          "hash_seed": "4f52c3e0-77cb-4c29-be06-7de59b102d08",
+          "mkfs_time": 1798043172,
+          "last_mounted_on": "/mnt/work",
+          "flex_bg_size": 16,
+          "descriptor_size": 64,
+          "min_extra_isize": 32,
+          "want_extra_isize": 32,
+          "journal_inode": 8
+        },
+        "mounted_at": ["/mnt/work"]
+      }
+    ],
+    "md_arrays": [],
+    "dm_devices": [],
+    "loop_devices": [],
+    "other_devices": [
+      {
+        "name": "sr0",
+        "path": "/dev/sr0",
+        "kind": "rom",
+        "devno": "11:0",
+        "size_bytes": 1073741312,
+        "size": "1024 MiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": true,
+        "discard": false,
+        "links": [
+          "/dev/cdrom",
+          "/dev/disk/by-diskseq/4",
+          "/dev/disk/by-id/ata-QEMU_DVD-ROM_QM00005",
+          "/dev/disk/by-path/pci-0000:00:1f.2-ata-3",
+          "/dev/disk/by-path/pci-0000:00:1f.2-ata-3.0"
+        ],
+        "holders": [],
+        "slaves": [],
+        "partition_table": null,
+        "partitions": [],
+        "content": null,
+        "mounted_at": []
+      }
+    ],
+    "lvm": {
+      "volume_groups": []
+    },
+    "zfs": {
+      "pools_from_labels": [],
+      "zpool_cache": null,
+      "tools": null
+    },
+    "btrfs": [],
+    "xfs_external_logs": [],
+    "mounts": [
+      {
+        "target": "/",
+        "source": "/dev/vda2",
+        "fstype": "ext4",
+        "devno": "254:2",
+        "device": "vda2",
+        "root": "/",
+        "options": "rw,noatime",
+        "super_options": "rw",
+        "size_bytes": 23069147136,
+        "used_bytes": 9511776256,
+        "available_bytes": 12359585792
+      },
+      {
+        "target": "/efi",
+        "source": "/dev/vda1",
+        "fstype": "vfat",
+        "devno": "254:1",
+        "device": "vda1",
+        "root": "/",
+        "options": "rw,relatime",
+        "super_options": "rw,fmask=0137,dmask=0027,codepage=437,iocharset=ascii,shortname=mixed,utf8,errors=remount-ro",
+        "size_bytes": 2143272960,
+        "used_bytes": 352256,
+        "available_bytes": 2142920704
+      },
+      {
+        "target": "/mnt/work",
+        "source": "/dev/vdb",
+        "fstype": "ext4",
+        "devno": "254:16",
+        "device": "vdb",
+        "root": "/",
+        "options": "rw,relatime",
+        "super_options": "rw",
+        "size_bytes": 24128143360,
+        "used_bytes": 31563776,
+        "available_bytes": 22845001728
+      }
+    ],
+    "physical_root": "/",
+    "backup_sources": [
+      {
+        "path": "/",
+        "from": "/",
+        "device": "vda2",
+        "fstype": "ext4",
+        "source": "/dev/vda2",
+        "subvol": null
+      },
+      {
+        "path": "/efi",
+        "from": "/efi",
+        "device": "vda1",
+        "fstype": "vfat",
+        "source": "/dev/vda1",
+        "subvol": null
+      },
+      {
+        "path": "/mnt/work",
+        "from": "/mnt/work",
+        "device": "vdb",
+        "fstype": "ext4",
+        "source": "/dev/vdb",
+        "subvol": null
+      }
+    ],
+    "swaps": [],
+    "fstab": [
+      {
+        "spec": "UUID=FD59-F5CC",
+        "file": "/efi",
+        "type": "vfat",
+        "options": "fmask=0137,dmask=0027",
+        "freq": 0,
+        "passno": 2,
+        "resolves_to": "vda1"
+      },
+      {
+        "spec": "UUID=9bf631d0-e085-4d2f-a1f8-80fedd53dca5",
+        "file": "/",
+        "type": "ext4",
+        "options": "noatime",
+        "freq": 0,
+        "passno": 1,
+        "resolves_to": "vda2"
+      },
+      {
+        "spec": "tmpfs",
+        "file": "/tmp",
+        "type": "tmpfs",
+        "options": "defaults,noatime,mode=1777",
+        "freq": 0,
+        "passno": 0,
+        "resolves_to": null
+      }
+    ],
+    "crypttab": [],
+    "mdadm_conf": {
+      "arrays": [],
+      "settings": {
+        "device": "partitions"
+      }
+    },
+    "sys_tz_minuteswest": 0
+  },
+  "boot": {
+    "loader": {
+      "name": "grub",
+      "firmware": "uefi",
+      "via_shim": false,
+      "package": null,
+      "evidence": ["LoaderInfo says \"GRUB 2.16\""]
+    },
+    "efi": {
+      "boot_current": "0001",
+      "boot_next": null,
+      "boot_order": ["0000", "0001", "0002", "0003", "0004", "0005", "0006", "0007"],
+      "timeout_seconds": 0,
+      "entries": [
+        {
+          "number": "0000",
+          "load_option_hex": "090100002c0055006900410070007000000004071400c9bdb87cebf8344faaea3ee4af6516a10406140021aa2c4614760345836e8ab6f46623317fff0400",
+          "description": "UiApp",
+          "active": true,
+          "hidden": true,
+          "category": "app",
+          "in_boot_order": 0,
+          "device_path": ["Fv(7cb8bdc9-f8eb-4f34-aaea-3ee4af6516a1)/FvFile(462caa21-7614-4503-836e-8ab6f4662331)"],
+          "file": null,
+          "optional_data_bytes": 0
+        },
+        {
+          "number": "0001",
+          "load_option_hex": "010000001600550045004600490020004d006900730063002000440065007600690063006500000002010c00d041030a000000000101060000037fff04004eac0881119f594d850ee21a522c59b2",
+          "description": "UEFI Misc Device",
+          "active": true,
+          "hidden": false,
+          "category": "boot",
+          "in_boot_order": 1,
+          "device_path": ["PciRoot(0x0)/Pci(0x3,0x0)"],
+          "file": null,
+          "optional_data_bytes": 16
+        },
+        {
+          "number": "0002",
+          "load_option_hex": "010000001600550045004600490020004d00690073006300200044006500760069006300650020003200000002010c00d041030a000000000101060000047fff04004eac0881119f594d850ee21a522c59b2",
+          "description": "UEFI Misc Device 2",
+          "active": true,
+          "hidden": false,
+          "category": "boot",
+          "in_boot_order": 2,
+          "device_path": ["PciRoot(0x0)/Pci(0x4,0x0)"],
+          "file": null,
+          "optional_data_bytes": 16
+        },
+        {
+          "number": "0003",
+          "load_option_hex": "0100000056005500450046004900200050005800450076003400200028004d00410043003a003500320035003400300030003100320033003400350036002900000002010c00d041030a00000000010106000002030b2500525400123456000000000000000000000000000000000000000000000000000001030c1b0000000000000000000000000000000000000000000000007fff04004eac0881119f594d850ee21a522c59b2",
+          "description": "UEFI PXEv4 (MAC:525400123456)",
+          "active": true,
+          "hidden": false,
+          "category": "boot",
+          "in_boot_order": 3,
+          "device_path": ["PciRoot(0x0)/Pci(0x2,0x0)/MAC()/IPv4()"],
+          "file": null,
+          "optional_data_bytes": 16
+        },
+        {
+          "number": "0004",
+          "load_option_hex": "0100000077005500450046004900200050005800450076003600200028004d00410043003a003500320035003400300030003100320033003400350036002900000002010c00d041030a00000000010106000002030b2500525400123456000000000000000000000000000000000000000000000000000001030d3c0000000000000000000000000000000000000000000000000000000000000000000000000000000040000000000000000000000000000000007fff04004eac0881119f594d850ee21a522c59b2",
+          "description": "UEFI PXEv6 (MAC:525400123456)",
+          "active": true,
+          "hidden": false,
+          "category": "boot",
+          "in_boot_order": 4,
+          "device_path": ["PciRoot(0x0)/Pci(0x2,0x0)/MAC()/IPv6()"],
+          "file": null,
+          "optional_data_bytes": 16
+        },
+        {
+          "number": "0005",
+          "load_option_hex": "010000005a0055004500460049002000480054005400500076003400200028004d00410043003a003500320035003400300030003100320033003400350036002900000002010c00d041030a00000000010106000002030b2500525400123456000000000000000000000000000000000000000000000000000001030c1b000000000000000000000000000000000000000000000000031804007fff04004eac0881119f594d850ee21a522c59b2",
+          "description": "UEFI HTTPv4 (MAC:525400123456)",
+          "active": true,
+          "hidden": false,
+          "category": "boot",
+          "in_boot_order": 5,
+          "device_path": ["PciRoot(0x0)/Pci(0x2,0x0)/MAC()/IPv4()/Uri()"],
+          "file": null,
+          "optional_data_bytes": 16
+        },
+        {
+          "number": "0006",
+          "load_option_hex": "010000007b0055004500460049002000480054005400500076003600200028004d00410043003a003500320035003400300030003100320033003400350036002900000002010c00d041030a00000000010106000002030b2500525400123456000000000000000000000000000000000000000000000000000001030d3c000000000000000000000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000031804007fff04004eac0881119f594d850ee21a522c59b2",
+          "description": "UEFI HTTPv6 (MAC:525400123456)",
+          "active": true,
+          "hidden": false,
+          "category": "boot",
+          "in_boot_order": 6,
+          "device_path": ["PciRoot(0x0)/Pci(0x2,0x0)/MAC()/IPv6()/Uri()"],
+          "file": null,
+          "optional_data_bytes": 16
+        },
+        {
+          "number": "0007",
+          "load_option_hex": "010000002c00450046004900200049006e007400650072006e0061006c0020005300680065006c006c00000004071400c9bdb87cebf8344faaea3ee4af6516a10406140083a5047c3e9e1c4fad65e05268d0b4d17fff0400",
+          "description": "EFI Internal Shell",
+          "active": true,
+          "hidden": false,
+          "category": "boot",
+          "in_boot_order": 7,
+          "device_path": ["Fv(7cb8bdc9-f8eb-4f34-aaea-3ee4af6516a1)/FvFile(7c04a583-9e3e-4f1c-ad65-e05268d0b4d1)"],
+          "file": null,
+          "optional_data_bytes": 0
+        }
+      ],
+      "loader_interface": {
+        "loader_info": "GRUB 2.16",
+        "loader_device_partuuid": "d00f2637-deed-4f33-a210-eb9058d868cc",
+        "loader_image_identifier": null,
+        "loader_entry_selected": null,
+        "loader_entry_default": null,
+        "stub_info": null
+      },
+      "shim_variables": []
+    },
+    "esps": [
+      {
+        "device": "vda1",
+        "mounted_at": "/efi",
+        "contents": {
+          "files": [
+            {
+              "path": "EFI/boot/bootx64.efi",
+              "size": 167936,
+              "same_as": "EFI/endeavouros/grubx64.efi"
+            },
+            {
+              "path": "EFI/endeavouros/grubx64.efi",
+              "size": 167936,
+              "same_as": "EFI/boot/bootx64.efi"
+            }
+          ],
+          "debian_grub_stub": null
+        }
+      }
+    ],
+    "grub": {
+      "dir": "/boot/grub",
+      "installed_platforms": ["x86_64-efi"],
+      "grub_cfg": {
+        "entries": [
+          "Arch Linux",
+          "Advanced options for Arch Linux>Arch Linux, with Linux linux",
+          "Advanced options for Arch Linux>Arch Linux, with Linux linux (fallback initramfs)",
+          "UEFI Firmware Settings",
+          "UiApp (EFI BootNext)",
+          "UEFI Misc Device (EFI BootNext)",
+          "UEFI PXEv4 (MAC:525400123456) (EFI BootNext)",
+          "UEFI PXEv6 (MAC:525400123456) (EFI BootNext)",
+          "UEFI HTTPv4 (MAC:525400123456) (EFI BootNext)",
+          "UEFI HTTPv6 (MAC:525400123456) (EFI BootNext)",
+          "EFI Internal Shell (EFI BootNext)"
+        ],
+        "search_uuids": ["9bf631d0-e085-4d2f-a1f8-80fedd53dca5"],
+        "modules": [
+          "part_gpt",
+          "part_msdos",
+          "efi_gop",
+          "all_video",
+          "ieee1275_fb",
+          "vbe",
+          "vga",
+          "video_bochs",
+          "video_cirrus",
+          "ext2",
+          "gfxterm",
+          "gzio",
+          "bli"
+        ],
+        "default_linux": "/boot/vmlinuz-linux root=UUID=9bf631d0-e085-4d2f-a1f8-80fedd53dca5 rw nvme_load=YES nowatchdog console=tty0 console=ttyS0,115200n8",
+        "default_initrd": "/boot/intel-ucode.img /boot/amd-ucode.img /boot/initramfs-linux.img",
+        "lang": null
+      },
+      "grubenv": {},
+      "default_grub": {
+        "GRUB_DEFAULT": "0",
+        "GRUB_TIMEOUT": "5",
+        "GRUB_DISTRIBUTOR": "Arch",
+        "GRUB_CMDLINE_LINUX_DEFAULT": "nvme_load=YES nowatchdog console=tty0 console=ttyS0,115200n8",
+        "GRUB_CMDLINE_LINUX": "",
+        "GRUB_PRELOAD_MODULES": "part_gpt part_msdos",
+        "GRUB_TIMEOUT_STYLE": "menu",
+        "GRUB_TERMINAL_INPUT": "console",
+        "GRUB_GFXMODE": "auto",
+        "GRUB_GFXPAYLOAD_LINUX": "keep",
+        "GRUB_DISABLE_RECOVERY": "true"
+      },
+      "debconf": null
+    },
+    "systemd_boot": null,
+    "kernels": {
+      "installed": [
+        {
+          "version": "linux",
+          "vmlinuz_bytes": 17469952,
+          "initrd_bytes": 34513327,
+          "config": false,
+          "running": false,
+          "modules_installed": false
+        }
+      ],
+      "symlinks": {}
+    },
+    "cmdline": {
+      "raw": "BOOT_IMAGE=/boot/vmlinuz-linux root=UUID=9bf631d0-e085-4d2f-a1f8-80fedd53dca5 rw nvme_load=YES nowatchdog console=tty0 console=ttyS0,115200n8",
+      "words": [
+        "BOOT_IMAGE=/boot/vmlinuz-linux",
+        "root=UUID=9bf631d0-e085-4d2f-a1f8-80fedd53dca5",
+        "rw",
+        "nvme_load=YES",
+        "nowatchdog",
+        "console=tty0",
+        "console=ttyS0,115200n8\n"
+      ],
+      "storage": {
+        "BOOT_IMAGE": "/boot/vmlinuz-linux",
+        "root": "UUID=9bf631d0-e085-4d2f-a1f8-80fedd53dca5",
+        "rw": ""
+      }
+    },
+    "kernel_cmdline_file": null,
+    "initramfs": {
+      "generator": "dracut",
+      "modules": null,
+      "compress": null,
+      "resume": null,
+      "crypttab_in_initramfs": true
+    },
+    "packages": {
+      "efibootmgr": "18-4",
+      "dracut": "113_eos-1",
+      "mdadm": "4.6-2",
+      "lvm2": "2.03.44-1",
+      "thin-provisioning-tools": "1.3.4-1",
+      "cryptsetup": "2.8.9-1",
+      "btrfs-progs": "7.3-1",
+      "xfsprogs": "7.2.1-1",
+      "e2fsprogs": "1.47.4-1",
+      "dosfstools": "4.2-5",
+      "exfatprogs": "1.4.5-1",
+      "ntfs-3g": "2026.11.30-1",
+      "jfsutils": "1.1.15-9",
+      "f2fs-tools": "1.17.0-1",
+      "grub": "2:2.16-1",
+      "linux": "7.3.8.arch1-1",
+      "eos-dracut": "1.8-1",
+      "dmraid": "1.0.0.rc16.3-15"
+    }
+  },
+  "keyboard": {
+    "console": {
+      "source": "/etc/vconsole.conf",
+      "native": "us",
+      "cmdline": null
+    },
+    "boot_prompt": {
+      "where": "none",
+      "builder": null,
+      "native": null,
+      "us_fallback": null,
+      "why": "no encrypted container asks for a passphrase at start-up",
+      "xkb": null
+    },
+    "prompts": [],
+    "xkb": null,
+    "desktop": null,
+    "at_setup": null,
+    "canonical": {
+      "layout": "us",
+      "variant": null,
+      "from": "console"
+    },
+    "notes": []
+  },
+  "time": {
+    "zone": "UTC",
+    "zone_from": "symlink",
+    "zone_file": "/etc/localtime",
+    "posix_rule": "UTC0",
+    "utc_offset_seconds": 0,
+    "abbreviation": "UTC",
+    "measured_at": "2026-12-23T16:26:32Z",
+    "rtc": "utc",
+    "rtc_from": "/etc/adjtime"
+  },
+  "warnings": []
+}

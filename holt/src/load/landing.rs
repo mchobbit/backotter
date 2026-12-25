@@ -393,6 +393,13 @@ impl<'v> Landing<'v> {
         views.find(|x| self.is_back(dir, &x.goes)).map(|x| x.at)
     }
 
+    /// Whether the backup has files of DIR, or of a directory below it.
+    pub(super) fn has_part_of(&self, dir: &Dir) -> bool {
+        let places = self.of.get(&dir.fs).into_iter().flatten();
+        let mut shown = places.filter_map(|p| self.places.get(p)?.as_ref());
+        shown.any(|place| under_dir(&place.dir.path, &dir.path)) || !self.views(dir).is_empty()
+    }
+
     /// Whether X's directory was there: a mount showed it.  (One below may not
     /// be, or have no files.)
     fn has_any(&self, x: &View<'_>) -> bool {
@@ -543,6 +550,23 @@ impl<'a> Builder<'a> {
         globs.extend(reformat.filter_map(Value::as_str).map(str::to_string));
         globs.extend([&self.unlisted_globs[..], &self.moved_globs].concat());
         globs
+    }
+
+    /// Warnings of the files that were under a memory filesystem or an overlay
+    /// (`covered::mounted_over`), but for those that come back by MS, the mount
+    /// stage's mounts, from where another mount showed them.
+    pub(super) fn over_notes(&mut self, ms: &[(String, Cmd)]) {
+        let all = self.layout.arr(&["storage", covered::MOUNTED_OVER]);
+        if all.is_empty() {
+            return;
+        }
+        let landing = self.landing(ms, &self.tree_globs(ms));
+        let mut all: Vec<_> = all.iter().map(covered::over).collect();
+        all.retain(|(_, _, views)| !views.iter().any(|v| landing.is_home(v)));
+        self.notes.extend(all.iter().map(|(at, ty, views)| format!(
+            "WARNING: the disk's own files in {at} were under {ty} when the source was dumped. What is restored at {at} is what the backup has at {at}: not those files, unless the backup was made without that mount. If the backup has {}, the disk's own files are in it: if they are missing from {at} after the restore, restore them from there by hand",
+            views.join(" or ")
+        )));
     }
 
     /// Where the files of the backup go with MS, the mount stage's mounts, and

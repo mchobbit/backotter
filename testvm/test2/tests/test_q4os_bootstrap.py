@@ -236,7 +236,7 @@ class Pins(unittest.TestCase):
 
     def test_exec_order(self):
         # The installer's exec sequence, as the script replays it.
-        order = ["luks_volume \"$ROOTP\"", "live swapon", "mount -t ext4 -o defaults", "live rsync -aHAXSr",
+        order = ["luks_volume \"$ROOTP\"", '\nswapon "/dev/mapper/$SMAP"\n', "mount -t ext4 -o defaults", "live rsync -aHAXSr",
                  "luksAddKey", "run_job dpkg-unsafe-io ", "run_job sources-media ", "systemd-machine-id-setup",
                  "fstab_text \"$ESP_UUID\"", "x11_keyboard_text us >", "locale_gen_rewrite \"$T", "useradd -m",
                  "printf '[Autologin]", "/run/systemd/resolve/resolv.conf ]]", "in_root hwclock",
@@ -285,8 +285,24 @@ class Pins(unittest.TestCase):
         # cryptsetup-initramfs's RESUME=auto takes the largest active swap:
         # checked before the target is mounted and before update-initramfs.
         self.assertEqual(TEXT.count("grep '^/dev/' /proc/swaps | sort -rnk3 | head -n 1"), 2)
-        self.assertLess(TEXT.index("live swapon"), TEXT.index("grep '^/dev/' /proc/swaps"))
+        on = '\nswapon "/dev/mapper/$SMAP"\n'
+        self.assertLess(TEXT.index(on), TEXT.index("grep '^/dev/' /proc/swaps"))
+        # Rehearsal run 2: the swapon runs from the stick's root, not in the
+        # live root (/proc/swaps would name it $L/dev/dm-N, which
+        # get_resume_devno's ^/dev/ skips); the second check is the target's
+        # view, update-initramfs's.
+        self.assertNotIn("live swapon", TEXT)
+        self.assertEqual(TEXT.count(on), 1)
+        self.assertIn('big=$(in_root sh -c "grep \'^/dev/\' /proc/swaps | sort -rnk3 | head -n 1 | cut -d \' \' -f 1")\n',
+                      TEXT)
+        self.assertEqual(TEXT.count('same_dev "$big" "/dev/mapper/$SMAP" ||'), 2)
         self.assertLess(TEXT.rindex("grep '^/dev/' /proc/swaps"), TEXT.index("in_root update-initramfs"))
+        # The stick's own swaps (its zram) go off after the swap volume's
+        # swapon and before the first check, once, keeping the swap volume.
+        off = 'host_swaps_off "$PROC_SWAPS" "/dev/mapper/$SMAP"\n'
+        self.assertEqual(TEXT.count(off), 1)
+        self.assertLess(TEXT.index(on), TEXT.index(off))
+        self.assertLess(TEXT.index(off), TEXT.index("grep '^/dev/' /proc/swaps"))
 
 
 class Swap(Base):
@@ -297,6 +313,157 @@ class Swap(Base):
     def test_rehearsal_and_a100(self):
         # QEMU's 8 GiB (MemTotal a little under), and the A100's 8 GiB.
         self.assertEqual(self.out("swap_bytes 8135464"), f"{int(8 * 1024 ** 3 * 1.1 + 0.5)}\n")
+
+
+class StickSwaps(unittest.TestCase):
+    """The stick's own swaps (its zram) off from the swap volume's swapon to
+    the end, the swap volume kept on: a unit's swap goes off and on through
+    systemctl, a bare one by swapoff and swapon with its priority."""
+
+    HEAD = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
+    KEEP = "/dev/mapper/" + SMAP
+    # A fake stat -Lc '%F %t:%T': the swap volume is dm-1 (fd:1), under
+    # either name /proc/swaps may give it.
+    STAT = ("stat() { local f; for f; do :; done; case $f in "
+            f"/dev/dm-1|/run/bko-q4os/live/dev/dm-1|/dev/mapper/{SMAP}) echo 'block special file fd:1' ;; "
+            "/dev/dm-2) echo 'block special file fd:2' ;; /dev/zram0) echo 'block special file fc:0' ;; "
+            "/dev/sdb2) echo 'block special file 8:12' ;; /swapfile) echo 'regular file 0:0' ;; "
+            "/odd) echo 'regular file fd:1' ;; *) return 1 ;; esac; }\n")
+
+    def swaps(self, *entries):
+        return self.HEAD + "".join(f"{d:<40}\tpartition\t4018552\t\t{u}\t\t{p}\n" for d, u, p in entries)
+
+    def run_sh(self, before, after, body, units=(), fail="", path=None):
+        """before: /proc/swaps when the swaps go off; after: when they come
+        back; units: the active swap units; fail: a systemctl verb or
+        swapoff that fails.  Returns rc, stdout, stderr, the commands run."""
+        t = Path(tempfile.mkdtemp(prefix="q4-swaps-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        (t / "before").write_text(before)
+        (t / "after").write_text(after)
+        log = t / "log"
+        log.write_text("")
+        stubs = (f"LOG={log}\n"
+                 + self.STAT +
+                 "swapoff() { echo \"swapoff $*\" >>\"$LOG\"; " + ("return 1; " if fail == "swapoff" else "") + "}\n"
+                 "swapon() { echo \"swapon $*\" >>\"$LOG\"; }\n")
+        if path is None:
+            stubs += ("systemd-escape() { [ \"$1 $2\" = '-p --suffix=swap' ] || return 1; local p=${3#/}; "
+                      "printf '%s.swap\\n' \"${p//\\//-}\"; }\n"
+                      "systemctl() { case $1 in show) [ \"$2 $3\" = '--property=ActiveState --value' ] || return 1; "
+                      f"case ' {' '.join(units)} ' in *\" $4 \"*) echo active ;; *) echo inactive ;; esac ;; "
+                      f"{fail or 'no-such-verb'}) echo \"systemctl $*\" >>\"$LOG\"; return 1 ;; "
+                      "*) echo \"systemctl $*\" >>\"$LOG\" ;; esac; }\n")
+        script = ("set -euo pipefail\nHOST_SWAPS=()\n" + function("die") + function("same_dev") + function("swap_unit") +
+                  function("host_swaps_off") + function("host_swaps_back") + stubs +
+                  f"PROC_SWAPS={t}/after\n" + body.replace("BEFORE", f"{t}/before {self.KEEP}"))
+        env = None
+        if path is not None:
+            # No systemd at all: only the tools the functions need.
+            (t / "bin").mkdir()
+            for tool in ("tail", "awk"):
+                os.symlink(shutil.which(tool), t / "bin" / tool)
+            env = {"PATH": str(t / "bin")}
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30, env=env)
+        return r.returncode, r.stdout, r.stderr, log.read_text().splitlines()
+
+    def test_zram_off_and_on_through_systemctl_the_swap_volume_kept(self):
+        # Rehearsal run 1: the stick's zram0 larger than the swap volume.
+        before = self.swaps(("/dev/zram0", 2048, 100), ("/dev/dm-1", 0, -2))
+        after = self.swaps(("/dev/zram0", 0, 100), ("/dev/dm-1", 0, -2))
+        rc, out, err, cmds = self.run_sh(before, after, 'host_swaps_off BEFORE\nprintf "<%s>\\n" "${HOST_SWAPS[@]}"\n'
+                                         'host_swaps_back\necho "left: ${#HOST_SWAPS[@]}"\n', units=["dev-zram0.swap"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(err, "")
+        self.assertEqual(cmds, ["systemctl stop dev-zram0.swap", "systemctl start dev-zram0.swap"])
+        self.assertEqual(out.splitlines(), [
+            "the stick's swap /dev/zram0 is off until the end (priority 100, 2048 kB were in use, dev-zram0.swap)",
+            "</dev/zram0 100 dev-zram0.swap>", "the stick's swap /dev/zram0 is on again", "left: 0"])
+
+    def test_bare_swaps_by_swapoff_and_swapon(self):
+        # No unit holds them: swapoff, then swapon with the priority it had
+        # (none for the kernel's own negative count).  The swap volume stays.
+        before = self.swaps(("/dev/sdb2", 0, 5), ("/dev/dm-1", 0, -3), ("/swapfile", 0, -2))
+        after = self.swaps(("/dev/sdb2", 0, 5), ("/dev/dm-1", 0, -3), ("/swapfile", 0, -4))
+        rc, out, err, cmds = self.run_sh(before, after, "host_swaps_off BEFORE\nhost_swaps_back\n")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(err, "")
+        self.assertEqual(cmds, ["swapoff /dev/sdb2", "swapoff /swapfile", "swapon -p 5 /dev/sdb2", "swapon /swapfile"])
+
+    def test_no_systemd(self):
+        zram = self.swaps(("/dev/zram0", 0, 100))
+        rc, out, err, cmds = self.run_sh(zram, zram, "host_swaps_off BEFORE\nhost_swaps_back\n", path="bare")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(cmds, ["swapoff /dev/zram0", "swapon -p 100 /dev/zram0"])
+
+    def test_only_the_swap_volume(self):
+        for name in ("/dev/dm-1", self.KEEP, "/run/bko-q4os/live/dev/dm-1"):
+            rc, out, err, cmds = self.run_sh(self.swaps((name, 0, -2)), self.swaps((name, 0, -2)),
+                                             "host_swaps_off BEFORE\nhost_swaps_back\necho done\n")
+            self.assertEqual((rc, out, err, cmds), (0, "done\n", "", []), name)
+
+    def test_rehearsal_run_2_live_prefixed_swap_volume_kept(self):
+        # Run 2: the swap volume swapped on in the live root showed in
+        # /proc/swaps as /run/bko-q4os/live/dev/dm-1, a systemd swap unit
+        # of its own; only the zram goes off.
+        before = self.swaps(("/dev/zram0", 0, 100), ("/run/bko-q4os/live/dev/dm-1", 0, -1))
+        units = ["dev-zram0.swap", "run-bko\\x2dq4os-live-dev-dm\\x2d1.swap"]
+        rc, out, err, cmds = self.run_sh(before, before, "host_swaps_off BEFORE\nhost_swaps_back\n", units=units)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(err, "")
+        self.assertEqual(cmds, ["systemctl stop dev-zram0.swap", "systemctl start dev-zram0.swap"])
+        self.assertNotIn("dm-1", out)
+
+    def test_same_dev(self):
+        for a, b, want in (("/dev/dm-1", self.KEEP, 0), ("/run/bko-q4os/live/dev/dm-1", self.KEEP, 0),
+                           (self.KEEP, self.KEEP, 0), ("/dev/dm-2", self.KEEP, 1), ("/dev/zram0", self.KEEP, 1),
+                           ("/odd", self.KEEP, 1), ("/swapfile", "/odd", 1), ("/gone", self.KEEP, 1),
+                           ("", self.KEEP, 1), ("", "", 1)):
+            r = subprocess.run([BASH, "-c", self.STAT + function("same_dev") + f"same_dev '{a}' '{b}'"],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, want, (a, b, r.stderr))
+
+    def test_back_only_warns(self):
+        zram = self.swaps(("/dev/zram0", 0, 100))
+        body = "host_swaps_off BEFORE\nhost_swaps_back\necho done\n"
+        rc, out, err, _ = self.run_sh(zram, self.HEAD, body, units=["dev-zram0.swap"])
+        self.assertEqual((rc, out.splitlines()[-1]), (0, "done"), err)
+        self.assertIn("the stick's swap /dev/zram0 isn't on again", err)
+        rc, out, err, _ = self.run_sh(zram, self.swaps(("/dev/zram0", 0, 50)), body, units=["dev-zram0.swap"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("the stick's swap /dev/zram0 is on again with priority 50, not 100", err)
+        rc, out, err, _ = self.run_sh(zram, self.HEAD, body, units=["dev-zram0.swap"], fail="start")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("couldn't start dev-zram0.swap (/dev/zram0) again", err)
+
+    def test_off_stops_when_a_swap_stays_on(self):
+        # A swapoff with no room for what the swap holds stops the run; the
+        # ones already off are recorded for the cleanup to bring back.
+        before = self.swaps(("/dev/sdb2", 10, 5), ("/dev/zram0", 3000000, 100))
+        body = "trap 'host_swaps_back' EXIT\nhost_swaps_off BEFORE\necho past\n"
+        rc, out, err, cmds = self.run_sh(before, before, body, units=["dev-zram0.swap"], fail="stop")
+        self.assertEqual(rc, 1)
+        self.assertNotIn("past", out)
+        self.assertIn("couldn't stop the stick's swap /dev/zram0 (dev-zram0.swap, 3000000 kB in use", err)
+        self.assertEqual(cmds, ["swapoff /dev/sdb2", "systemctl stop dev-zram0.swap", "swapon -p 5 /dev/sdb2"])
+        rc, out, err, _ = self.run_sh(self.swaps(("/dev/sdb2", 10, 5)), self.HEAD, "host_swaps_off BEFORE\necho past\n",
+                                      fail="swapoff", path="bare")
+        self.assertEqual(rc, 1)
+        self.assertIn("couldn't turn the stick's swap /dev/sdb2 off (10 kB in use", err)
+
+    def test_cleanup_and_the_end_bring_them_back(self):
+        cleanup = function("cleanup")
+        self.assertLess(cleanup.index("host_swaps_back"), cleanup.index('swapoff "$SWAPON"'))
+        end = TEXT[TEXT.index("trap - EXIT"):]
+        self.assertLess(end.index("host_swaps_back"), end.index('swapoff "$SWAPON"'))
+        self.assertIn('HOST_SWAPS=() PROC_SWAPS=/proc/swaps\n', TEXT)
+        self.assertLess(TEXT.index("HOST_SWAPS=() PROC_SWAPS"), TEXT.index("trap cleanup EXIT"))
+
+    def test_rehearsal_checks_them_back_on(self):
+        self.assertIn("stick_swaps=$(on backotter 'swapon --show=NAME --noheadings --raw | sort'", QTEXT)
+        self.assertLess(QTEXT.index("stick_swaps=$("), QTEXT.index("q4os-bootstrap.sh $SERIAL"))
+        self.assertIn("check \"the stick's own swaps are on again", QTEXT)
+        self.assertIn("check \"no swap of the target is on\"", QTEXT)
 
 
 class Layout(Base):

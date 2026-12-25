@@ -1298,7 +1298,7 @@ class Wiring(unittest.TestCase):
             (Path(d) / "run/baseline/failed-units.txt").write_text("".join(u + "\n" for u in baseline))
             script = f"""
                 say() {{ echo "$*"; }}
-                is_puppy() {{ false; }}; is_easyos() {{ false; }}; is_dinit() {{ false; }}
+                is_puppy() {{ false; }}; is_easyos() {{ false; }}; is_dinit() {{ false; }}; is_systemd_booted() {{ true; }}
                 is_deepin() {{ {"true" if deepin else "false"}; }}
                 is_sysupdate() {{ false; }}
                 touched=

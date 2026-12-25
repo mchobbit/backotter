@@ -1091,8 +1091,8 @@ fn auto_line_of_a_snapper_snapshot() {
     });
 }
 
-/// Its mount failed before the dump, or was taken off (nofail): mounted for
-/// the restore all the same, so the snapshot is made.
+/// Its mount failed before the dump, or was taken off (nofail): not mounted
+/// for the restore either (`line_unmounted`), whatever its type.
 #[test]
 fn auto_line_not_mounted_when_dumped() {
     same_as_btrfs(&|ty| {
@@ -1478,10 +1478,12 @@ fn a_mount_below_where_a_subvolume_was_gone() {
     assert!(m.contains(" /mnt/bko-target/mnt/old/data\n"), "{m}");
 }
 
-/// A line is mounted as ever where its subvolume is there, though load makes
-/// it only for that line, or where the dump doesn't show that it was gone.
+/// A line isn't taken for one of a subvolume that was gone where that is there,
+/// or where the dump doesn't show that it was gone: mounted at the first access
+/// (so nothing was, when the source was dumped), it is mounted as ever; else
+/// `line_unmounted` says of it, if nothing was mounted there, why it isn't.
 #[test]
-fn a_line_whose_subvolume_may_be_there_is_mounted() {
+fn a_line_whose_subvolume_may_be_there_isnt_taken_for_gone() {
     let old = [("/mnt/old", "@new")];
     let list = luks_btrfs(&["@data", TIMESHIFT, "@my data", "@a,b"], &[]);
     let mut none = list.clone();
@@ -1534,17 +1536,25 @@ fn a_line_whose_subvolume_may_be_there_is_mounted() {
         ("renamed, a source", &by_source, "nofail,subvol=@old"),
         ("renamed, hidden", &hidden, "nofail,subvol=@old"),
     ] {
-        for ty in ["btrfs", "auto"] {
-            let mut v = v.clone();
-            dm1_line(&mut v, "/mnt/old", ty, opts);
-            let b = vda_plan(&v);
-            let ms = mounts(&b);
-            let is_its = |m: &String| {
-                m.starts_with(&format!("mount -t {ty} ")) && m.ends_with(" /mnt/bko-target/mnt/old")
-            };
-            assert!(ms.iter().any(is_its), "{what}, {ty} {opts}: {ms:?}");
-            let gone = b.notes.iter().any(|n| n.contains("didn't have either"));
-            assert!(!gone, "{what}, {ty} {opts}: {:?}", b.notes);
+        let auto = format!("x-systemd.automount,{opts}");
+        let is_renamed = what == "renamed";
+        for (opts, is_mounted) in [(&auto[..], true), (opts, is_renamed)] {
+            for ty in ["btrfs", "auto"] {
+                let mut v = v.clone();
+                dm1_line(&mut v, "/mnt/old", ty, opts);
+                let b = vda_plan(&v);
+                let ms = mounts(&b);
+                let is_its = |m: &String| {
+                    m.starts_with(&format!("mount -t {ty} "))
+                        && m.ends_with(" /mnt/bko-target/mnt/old")
+                };
+                let is = ms.iter().any(is_its);
+                assert_eq!(is, is_mounted, "{what}, {ty} {opts}: {ms:?}");
+                let says = |s: &str| b.notes.iter().any(|n| n.contains(s));
+                assert!(!says("didn't have either"), "{what}, {opts}: {:?}", b.notes);
+                let unmounted = says("fstab's /mnt/old (dm-1") && says("wasn't mounted, as fstab");
+                assert_eq!(unmounted, !is_mounted, "{what}, {opts}: {:?}", b.notes);
+            }
         }
     }
 }
@@ -1565,4 +1575,31 @@ fn the_roots_line_is_never_skipped() {
     let ms = mounts(&b);
     let is_its = |m: &String| m.contains("subvol=@old") && m.ends_with(" /mnt/bko-target");
     assert!(ms.iter().any(is_its), "{ms:?}");
+}
+
+/// A line whose subvolume was gone isn't mounted, but what refuses one that the
+/// dump misread refuses this one too, as it does any that isn't mounted.
+#[test]
+fn a_misread_line_whose_subvolume_was_gone_is_refused() {
+    let v = luks_btrfs(&["@data"], &[("/data", "@data")]);
+    for (opts, refused) in [
+        ("nofail,X-mount.subdir=x,subvol=@old", true),
+        (
+            "noauto,x-systemd.automount,X-mount.subdir=x,subvol=@old",
+            true,
+        ),
+        ("noauto,X-mount.subdir=x,subvol=@old", false),
+    ] {
+        let mut v = v.clone();
+        dm1_line(&mut v, "/mnt/old", "btrfs", opts);
+        let b = vda_plan(&v);
+        assert!(
+            b.notes.contains(&gone_note("@old")),
+            "{opts}: {:?}",
+            b.notes
+        );
+        let is = |p: &str| p.contains("fstab's /mnt/old mounts with X-mount.subdir");
+        let is = b.problems.iter().any(|p| is(p));
+        assert_eq!(is, refused, "{opts}: {:?}", b.problems);
+    }
 }

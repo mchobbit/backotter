@@ -39,6 +39,10 @@ pub struct Cmd {
     pub args: Vec<OsString>,
     /// Added to the small environment (PATH, LC_ALL=C).
     pub env: Vec<(String, String)>,
+    /// The session's file with a rest-server's address, its login's
+    /// password in it (restlogin.rs): read as the program starts, given to
+    /// it in its environment alone, and taken out of what it says.
+    pub repo_file: Option<PathBuf>,
     /// Bytes for its standard input through a pipe (the recovery words);
     /// None is /dev/null.  Kept in a `Secret`, wiped after the write.
     pub stdin: Option<Secret>,
@@ -53,7 +57,7 @@ pub struct Cmd {
 
 impl Cmd {
     pub fn new(prog: &Path, args: Vec<OsString>) -> Cmd {
-        Cmd { prog: prog.to_path_buf(), args, env: Vec::new(), stdin: None, stdout_max: 64 * 1024, timeout_ms: 120_000, unit: None }
+        Cmd { prog: prog.to_path_buf(), args, env: Vec::new(), repo_file: None, stdin: None, stdout_max: 64 * 1024, timeout_ms: 120_000, unit: None }
     }
 
     /// The command line, for raw output and tests: the program and its
@@ -226,6 +230,12 @@ pub trait Sys {
     /// device, nothing mounted (pending.rs); None when it isn't one or
     /// can't be read.
     fn fat_id(&self, _dev: &Path) -> Option<super::pending::FatId> {
+        None
+    }
+    /// PATH with every link resolved (a `/dev/disk/by-uuid/UUID` to the
+    /// device it names: drive.rs); None when it isn't there or can't be
+    /// told.
+    fn real_path(&self, _path: &Path) -> Option<PathBuf> {
         None
     }
     /// The known_hosts file ssh reads for us: `~/.ssh/known_hosts` in our
@@ -433,6 +443,8 @@ pub fn end_ssh_masters(dir: &Path, ssh: &Path) {
 
 struct RealJob {
     child: Option<Child>,
+    /// What its standard error must not say (`Cmd::repo_file`).
+    address: Option<super::restlogin::Address>,
     ssh: SshState,
     out: PathBuf,
     err: PathBuf,
@@ -469,7 +481,7 @@ impl RealJob {
         Output {
             code,
             stdout: if over { Vec::new() } else { stdout },
-            stderr,
+            stderr: self.address.as_ref().map_or_else(|| stderr.clone(), |a| a.scrub(&stderr)),
             too_big: over,
             timed_out: self.timed_out,
             not_started: None,
@@ -847,6 +859,14 @@ impl Sys for RealSys {
             Ok(x) => x,
             Err(e) => return Box::new(Done(Output::failed_to_start(format!("its output files: {e}")))),
         };
+        let address = match c.repo_file.as_deref().map(super::restlogin::Address::read).transpose() {
+            Ok(a) => a,
+            Err(e) => {
+                wipe_file(&out);
+                wipe_file(&err);
+                return Box::new(Done(Output::failed_to_start(format!("the server's login, as it was typed: {e}"))));
+            }
+        };
         let ssh = SshState::new(&self.scratch, self.n);
         let mut cmd = Command::new(&c.prog);
         cmd.args(&c.args)
@@ -856,6 +876,9 @@ impl Sys for RealSys {
             .stdout(o)
             .stderr(e)
             .process_group(0);
+        if let Some(a) = &address {
+            cmd.envs([a.vars()]);
+        }
         ssh.set(&mut cmd);
         let mut child = match cmd.spawn() {
             Ok(ch) => ch,
@@ -872,6 +895,7 @@ impl Sys for RealSys {
         drop(c.stdin);
         Box::new(RealJob {
             child: Some(child),
+            address,
             ssh,
             out,
             err,
@@ -1025,6 +1049,10 @@ impl Sys for RealSys {
         super::pending::read_fat_id(dev)
     }
 
+    fn real_path(&self, path: &Path) -> Option<PathBuf> {
+        std::fs::canonicalize(path).ok()
+    }
+
     fn room(&self, dir: &Path) -> Option<(u64, u64)> {
         crate::term::ffi::free_room(dir).ok()
     }
@@ -1115,8 +1143,9 @@ pub fn wipe_file(path: &Path) {
 
 /// The secret files a session writes (holt-json.md's open question 25):
 /// the repository's password (typed, or from the recovery words), the
-/// sftp login's key file, and each passphrase's `kN`.
-pub const SECRET_NAMES: &[&str] = &["password", "recovery-password", "ssh-key"];
+/// sftp login's key file, a rest-server's address with its login's
+/// password (restlogin.rs), and each passphrase's `kN`.
+pub const SECRET_NAMES: &[&str] = &["password", "recovery-password", "ssh-key", super::restlogin::FILE];
 
 /// Whether NAME is one of a session's secret files: `SECRET_NAMES`, or
 /// `k` and digits (review.rs's passphrase files).
@@ -1335,7 +1364,7 @@ mod tests {
     fn secrets_wiped_after_the_key_steps() {
         let d = scratch("secrets");
         let s = Session { dir: d.clone(), keep: Some(None) };
-        for n in ["password", "recovery-password", "ssh-key", "k0", "k12"] {
+        for n in ["password", "recovery-password", "ssh-key", "repo-url", "k0", "k12"] {
             s.secret_file(n, &Secret::from_bytes(b"hunter2")).unwrap();
         }
         for n in ["events-1", "layout.json", "host-key", "keymap", "kx", "k"] {
@@ -1343,7 +1372,7 @@ mod tests {
         }
         assert!(!is_secret_name("k") && !is_secret_name("kx") && !is_secret_name("k1234567") && is_secret_name("k3"));
         let gone = wipe_secrets(&d);
-        assert_eq!(gone, ["k0", "k12", "password", "recovery-password", "ssh-key"]);
+        assert_eq!(gone, ["k0", "k12", "password", "recovery-password", "repo-url", "ssh-key"]);
         let mut left: Vec<String> = fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         left.sort();
         assert_eq!(left, ["events-1", "host-key", "k", "keymap", "kx", "layout.json"]);
@@ -1652,6 +1681,36 @@ mod tests {
         assert_eq!(fs::metadata(&ev).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(sys.start_load(Cmd::new(Path::new("/bin/true"), Vec::new()), How::Child, &ev, &er).is_err(), "never a file that was there");
         drop(j);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A rest-server's login (restlogin.rs): the address, password and all,
+    /// in the program's environment, not in its arguments, and the password
+    /// in nothing it says; without its file the program isn't started.
+    #[test]
+    fn a_login_is_given_in_the_environment_and_taken_out_of_what_is_said() {
+        let base = scratch("login");
+        let mut sys = RealSys::new(base.clone(), base.clone());
+        let file = base.join("repo-url");
+        fs::write(&file, "rest:http://m:p%40ss@nas:8000/x").unwrap();
+        let mut run = || {
+            let script = "printf %s \"$RUSTIC_REPOSITORY\"; echo \"p@ss refused at $RUSTIC_REPOSITORY\" >&2; exit 1";
+            let mut c = Cmd::new(Path::new("/bin/sh"), vec!["-c".into(), script.into()]);
+            c.repo_file = Some(file.clone());
+            assert!(!c.line().contains("ss@nas") && c.env.is_empty());
+            let mut j = sys.start(c);
+            loop {
+                if let Some(o) = j.poll() {
+                    break o;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let o = run();
+        assert_eq!(o.stdout, b"rest:http://m:p%40ss@nas:8000/x");
+        assert_eq!(o.stderr_text(), "REDACTED refused at rest:http://m:REDACTED@nas:8000/x\n");
+        fs::remove_file(&file).unwrap();
+        assert!(run().not_started.is_some_and(|w| w.contains("the server's login")));
         let _ = fs::remove_dir_all(&base);
     }
 

@@ -11,8 +11,10 @@ files, dracutlukscfg's file, the users module's /etc/hosts, the kernel's
 name as mocaccino-dracut reads it, settings.conf's exec sequence, the
 passphrase file's shape.  The rehearsal: what it stages (`backshot1
 stage`'s scripts), its three boots, family A (attended) as bs1-luks and
-backshot1 have it.  No root, no disk: the script stops at its root check.
-Runs on bash 3.2."""
+backshot1 have it; with TOOLS_DIR its restore round (bs1-qemu.py
+--luks-grub --source-probe, then restored-check): the arguments, its
+checks' helpers on samples of the dump, the plan and the probe.  No root,
+no disk: the script stops at its root check.  Runs on bash 3.2."""
 
 import os
 import re
@@ -683,7 +685,7 @@ class Scripts(unittest.TestCase):
     def test_qemu_usage(self):
         r = subprocess.run([BASH, str(QEMU)], capture_output=True, text=True, timeout=30)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("usage: mocaccino-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]", r.stderr)
+        self.assertIn("usage: mocaccino-bootstrap-qemu.sh TEST_IMG ISO [TOOLS_DIR] WORK_DIR [PORT]", r.stderr)
 
     def test_qemu_drive_layout(self):
         self.assertIn("P=$B/backshot1/mocaccino", QTEXT)
@@ -692,25 +694,78 @@ class Scripts(unittest.TestCase):
         self.assertIn("BKO-MOCACCINO-INSTALL-OK", QTEXT)
         self.assertIn("BKO-MOCACCINO-INSTALL-OK", TEXT)
 
-    def test_sshd_T_match_is_case_blind(self):
-        # MocaccinoOS 26.12's sshd -T prints "PermitRootLogin prohibit-password"
-        # (rehearsal): the keyword matches in any case, the line still whole;
-        # the same for every rehearsal with this check.
-        cases = (("PermitRootLogin prohibit-password", 0), ("permitrootlogin prohibit-password", 0),
-                 ("PermitRootLogin without-password", 0), ("permitrootlogin without-password", 0),
-                 ("PermitRootLogin yes", 1), ("permitrootlogin no", 1),
-                 ("PermitRootLogin prohibit-password-x", 1), ("# permitrootlogin prohibit-password", 1))
-        pat = re.compile(r"""check "sshd -T: [^"]*" grep (-q\w*) '([^']*)' "\$W/\$n-sshd\.txt"$""", re.M)
-        seen = []
-        for q in sorted(QEMU.parent.glob("*-bootstrap-qemu.sh")):
-            for flags, rx in pat.findall(q.read_text()):
-                seen.append(q.name)
-                self.assertIn("x", flags, q.name)
-                for line, want in cases:
-                    r = subprocess.run(["grep", flags, rx], input=line + "\n", text=True, capture_output=True)
-                    self.assertEqual(r.returncode, want, f"{q.name}: {line}")
-        self.assertIn(QEMU.name, seen)
+    # The rehearsals' sshd -T root-login check, in either form:
+    #   check "sshd -T: ..." grep -q.. 'RX' "$W/$n-sshd.txt"
+    #   checkv "sshd -T: ..." SHOW grep -q.. 'RX' "$W/$n-sshd.txt"
+    # (checkv NAME SHOW CMD...: SHOW, "..." or '...', is what a failure prints).
+    SSHD_T = re.compile(
+        r"""^\s*(?:check "sshd -T: [^"]*"|checkv "sshd -T: [^"]*" (?:"(?:[^"\\]|\\.)*"|'[^']*'))"""
+        r""" grep (-q\w*) '([^']*)' "\$W/\$n-sshd\.txt"\s*$""", re.M)
+    # Any check or checkv line of that name on the same file: each must parse.
+    SSHD_T_ANY = re.compile(r"""^\s*checkv? "sshd -T: .*"\$W/\$n-sshd\.txt"\s*$""", re.M)
+    # MocaccinoOS 26.12's sshd -T prints "PermitRootLogin prohibit-password"
+    # (rehearsal): the keyword matches in any case, the line still whole.
+    SSHD_T_CASES = (("PermitRootLogin prohibit-password", 0), ("permitrootlogin prohibit-password", 0),
+                    ("PermitRootLogin without-password", 0), ("permitrootlogin without-password", 0),
+                    ("PermitRootLogin yes", 1), ("permitrootlogin no", 1),
+                    ("PermitRootLogin prohibit-password-x", 1), ("# permitrootlogin prohibit-password", 1),
+                    ("xpermitrootlogin prohibit-password", 1))
 
+    def sshd_T_misses(self, flags, rx):
+        """The sample lines on which grep FLAGS RX's status isn't the one wanted."""
+        if "x" not in flags:
+            return ["no -x"]
+        miss = []
+        for line, want in self.SSHD_T_CASES:
+            r = subprocess.run(["grep", flags, rx], input=line + "\n", text=True, capture_output=True)
+            if r.returncode != want:
+                miss.append(line)
+        return miss
+
+    def test_sshd_T_check_forms(self):
+        # Both forms parse, SHOW in either quoting; unrelated checkv lines don't.
+        found = (
+            """    check "sshd -T: permitrootlogin prohibit-password/without-password (root by key only)" grep -qixE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"\n"""
+            """    checkv "sshd -T: permitrootlogin prohibit-password/without-password (root by key only)" "@cat '$W/$n-sshd.txt'" grep -qixE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"\n"""
+            """    checkv "sshd -T: root by key" 'grep -i "^permitrootlogin" /etc/ssh/sshd_config' grep -qxE '(permitrootlogin|PermitRootLogin) (prohibit-password|without-password)' "$W/$n-sshd.txt"\n"""
+            """    checkv "sshd -T: root by key" "@echo \\"$(cat '$W/$n-sshd.txt')\\"" grep -qixE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"\n""")
+        got = self.SSHD_T.findall(found)
+        self.assertEqual(len(got), 4, got)
+        self.assertEqual(len(self.SSHD_T_ANY.findall(found)), 4)
+        for flags, rx in got:
+            self.assertEqual(self.sshd_T_misses(flags, rx), [], rx)
+        unrelated = (
+            """    checkv "bs1-adopt passes" "@echo 'exit $rc'; tail -n 15 '$W/adopt.log'" test "$rc" = 0\n"""
+            """    checkv "the record: family A (attended)" "@cat '$W/luks-record.txt'" grep -qE "$(want_family_a)" "$W/luks-record.txt"\n"""
+            """    checkv "hostname is $HOST" 'cat /etc/hostname' grep -qixE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"\n"""
+            """    check "sshd -T: PubkeyAuthentication yes" grep -qixE 'pubkeyauthentication yes' "$W/kaos-sshd.txt"\n"""
+            """    check "sshd -T: x" "@cat '$W/$n-sshd.txt'" grep -qixE 'permitrootlogin prohibit-password' "$W/$n-sshd.txt"\n"""
+            """    checkv "sshd -T: x" grep -qixE 'permitrootlogin prohibit-password' "$W/$n-sshd.txt"\n""")
+        self.assertEqual(self.SSHD_T.findall(unrelated), [])
+        # Near misses in either form are caught: case-sensitive, no -x, too loose.
+        for line in (
+                """    checkv "sshd -T: r" "@cat '$W/$n-sshd.txt'" grep -qxE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"\n""",
+                """    checkv "sshd -T: r" "@cat '$W/$n-sshd.txt'" grep -qiE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"\n""",
+                """    checkv "sshd -T: r" "@cat '$W/$n-sshd.txt'" grep -qixE 'permitrootlogin .*' "$W/$n-sshd.txt"\n""",
+                """    check "sshd -T: r" grep -qxE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"\n"""):
+            (flags, rx), = self.SSHD_T.findall(line)
+            self.assertNotEqual(self.sshd_T_misses(flags, rx), [], line)
+
+    def test_sshd_T_match_is_case_blind(self):
+        # Every rehearsal with this check, check or checkv form.
+        seen, bad = [], []
+        for q in sorted(QEMU.parent.glob("*-bootstrap-qemu.sh")):
+            text = q.read_text()
+            got = self.SSHD_T.findall(text)
+            self.assertEqual(len(got), len(self.SSHD_T_ANY.findall(text)),
+                             f"{q.name}: an sshd -T check on $n-sshd.txt this test can't read")
+            for flags, rx in got:
+                seen.append(q.name)
+                miss = self.sshd_T_misses(flags, rx)
+                if miss:
+                    bad.append(f"{q.name}: grep {flags} '{rx}': {miss}")
+        self.assertEqual(bad, [])
+        self.assertIn(QEMU.name, seen)
 
 def exe(path, text):
     Path(path).write_text(text)
@@ -873,7 +928,8 @@ class RehearsalBs1(unittest.TestCase):
             self.assertIn(want, QTEXT)
         # No drive-only boot: family A unlocks nothing from the drive.
         self.assertNotIn("UNLOCK=drive", QTEXT)
-        self.assertEqual(len(re.findall(r"^\s*vm \S+", QTEXT, re.M)), 3)
+        # The three, and the restore round's restored-check (TOOLS_DIR).
+        self.assertEqual(re.findall(r"^\s*vm (\S+)", QTEXT, re.M), ["rescue", "mocaccino", "mocaccino-nodrive", "restored-check"])
         for f in ("console-boot.py", "omarchy/type-luks-passphrase.py"):
             self.assertTrue((TESTVM / f).is_file(), f)
 
@@ -921,9 +977,10 @@ class RehearsalBs1(unittest.TestCase):
             exe(b / "python3", f"#!/bin/sh\nprintf '%s\\n' \"$@\" >{log}\n")
             exe(b / "qemu-system-x86_64", f"#!/bin/sh\nprintf '%s\\n' qemu \"$@\" >{log}\n")
             head = re.search(r"^SERIAL=BKOMOCTEST.*?^KD=.*?\n", QTEXT, re.M | re.S).group(0)
-            for args, wrapped in (("mocaccino drive typed", True), ("rescue rescue", False), ("mocaccino-nodrive - typed", True)):
+            for args, wrapped in (("mocaccino drive typed", True), ("rescue rescue", False), ("mocaccino-nodrive - typed", True),
+                                  ("restored-check restored typed", True)):
                 log.unlink(missing_ok=True)
-                r = subprocess.run([BASH, "-c", f"set -euo pipefail\nW={t} OVMF=/o PORT=2993 INTERNAL=/i.qcow2 HERE=/h PASS=/p\n"
+                r = subprocess.run([BASH, "-c", f"set -euo pipefail\nW={t} OVMF=/o PORT=2993 INTERNAL=/i.qcow2 HERE=/h PASS=/p RD=/rd\n"
                                     f"{head}{function('vm', QTEXT)}vm {args}\nwait\n"],
                                    capture_output=True, text=True, timeout=30,
                                    env={"PATH": f"{b}:/usr/bin:/bin", "LC_ALL": "C"})
@@ -938,7 +995,392 @@ class RehearsalBs1(unittest.TestCase):
                     self.assertIn(f"file:{t}/console-{name}.log", argv)
                 drives = " ".join(argv)
                 self.assertEqual("usb-storage,bus=usb.0,drive=big" in drives, args.split()[1] in ("drive", "rescue"))
-                self.assertIn("nvme,drive=internal,serial=BKOMOCTEST", drives)
+                if args.split()[1] == "restored":
+                    # bs1-qemu.py's restored disk, drive, NVRAM and firmware
+                    # (rw1a: no Secure Boot code, no SMM).
+                    self.assertIn("file=/rd/internal.qcow2", drives)
+                    self.assertIn("nvme,drive=internal,serial=BKOINTERNAL", drives)
+                    self.assertIn("file=/rd/drive.qcow2", drives)
+                    self.assertIn("usb-storage,bus=usb.0,drive=bs1drive,serial=BKOBACKUPA", drives)
+                    self.assertIn("if=pflash,format=raw,unit=1,file=/rd/vars.fd", drives)
+                    self.assertIn("file=/o/OVMF_CODE_4M.fd", drives)
+                    self.assertNotIn("secboot", drives)
+                    self.assertEqual(argv[argv.index("-machine") + 1], "q35")
+                else:
+                    self.assertIn("nvme,drive=internal,serial=BKOMOCTEST", drives)
+                    self.assertIn(f"if=pflash,format=raw,unit=1,file={t}/vars.fd", drives)
+                    self.assertIn("file=/o/OVMF_CODE_4M.secboot.fd", drives)
+
+
+
+# A plan's boot stage as bko-holt load prints it for this install with
+# bs1-restore's --key-file (holt/src/scenarios/mocaccino.rs's lines; the
+# script elided).
+PLAN = """# bko-holt load plan for /mnt/bs1-backup/backshot1/runs/r/layout.json
+#
+# Disks:
+#   nvme0n1 -> /dev/nvme0n1
+
+# ---- assemble ----
+cryptsetup luksFormat --type luks1 --uuid=UUID --key-file=/mnt/bs1-backup/backshot1/keys/disk-passphrase /dev/nvme0n1p2
+
+# ---- boot ----
+# luks-UUID: the restored key file /crypto_keyfile.bin (dracut's install_items, which carries it into the initramfs), a keyslot beside --key-file's
+cryptsetup luksAddKey --key-file=/mnt/bs1-backup/backshot1/keys/disk-passphrase /dev/nvme0n1p2 /mnt/bko-target/crypto_keyfile.bin
+# MocaccinoOS: /boot/initramfs-vanilla-x86_64-6.18.65-mocaccino remade by mocaccino-dracut --rebuild-all (each kernel with an image, under its own type; none made for a kernel without one)
+chroot /mnt/bko-target sh -c 'd=/etc/dracut.conf.d; mocaccino-dracut --rebuild-all </dev/null; s=$?' sh /etc/crypttab /crypto_keyfile.bin
+chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=Mocaccino_Linux --no-nvram
+# the fallback loader, EFI/boot/bootx64.efi, a copy of GRUB on the source, renewed with it
+cp /mnt/bko-target/boot/efi/EFI/Mocaccino_Linux/grubx64.efi /mnt/bko-target/boot/efi/EFI/boot/bootx64.efi
+GRUB_DISABLE_OS_PROBER=true chroot /mnt/bko-target grub-mkconfig -o /boot/grub/grub.cfg
+efibootmgr --quiet --create --disk /dev/nvme0n1 --part 1 --label Mocaccino_Linux --loader '\\EFI\\Mocaccino_Linux\\grubx64.efi'
+
+# ---- close ----
+umount -R /mnt/bko-target
+
+# Nothing was written."""
+
+PROBE_BEFORE = """luetdb /var/luet/db/luet.db 1f2e3d 2026-12-12_10:00:00.123456789_+0000
+luetcopies 
+initramfs initramfs-vanilla-x86_64-6.18.65-mocaccino 1765533600
+link Initrd initramfs-vanilla-x86_64-6.18.65-mocaccino
+link bzImage kernel-vanilla-x86_64-6.18.65-mocaccino
+dracutconfd 2026-12-12_09:00:00.000000000_+0000
+keepconf 0
+"""
+
+
+# LUKS_KEYS's output on a LUKS1 container as MocaccinoOS's installer makes
+# it (run 7's slots: the passphrase's 0, the key file's 1).
+LUKS1_RAW = """== passphrase
+Key slot 0 unlocked.
+Command successful.
+rc 0
+== keyfile
+Key slot 1 unlocked.
+Command successful.
+rc 0
+== luksDump
+LUKS header information for /dev/nvme0n1p2
+
+Version:       \t1
+Cipher name:   \taes
+Cipher mode:   \txts-plain64
+Hash spec:     \tsha256
+Payload offset:\t4096
+MK bits:       \t512
+MK digest:     \t1a 2b 3c 4d 5e 6f 70 81 92 a3 b4 c5 d6 e7 f8 09 1a 2b 3c 4d
+MK salt:       \t11 22 33 44 55 66 77 88 99 00 aa bb cc dd ee ff
+               \t11 22 33 44 55 66 77 88 99 00 aa bb cc dd ee ff
+MK iterations: \t123456
+UUID:          \te142fb5b-2c2a-4969-80dd-8ea729c1b683
+
+Key Slot 0: ENABLED
+\tIterations:         \t2007843
+\tSalt:               \t3c 4d 5e 6f 70 81 92 a3 b4 c5 d6 e7 f8 09 1a 2b
+\t                      \t3c 4d 5e 6f 70 81 92 a3 b4 c5 d6 e7 f8 09 1a 2b
+\tKey material offset:\t8
+\tAF stripes:            \t4000
+Key Slot 1: ENABLED
+\tIterations:         \t1000
+\tSalt:               \t01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10
+\t                      \t01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10
+\tKey material offset:\t512
+\tAF stripes:            \t4000
+""" + "".join(f"Key Slot {n}: DISABLED\n" for n in range(2, 8)) + "rc 0\n"
+
+LUKS2_RAW = """== passphrase
+Key slot 0 unlocked.
+rc 0
+== keyfile
+Key slot 1 unlocked.
+rc 0
+== luksDump
+LUKS header information
+Version:       \t2
+UUID:          \te142fb5b-2c2a-4969-80dd-8ea729c1b683
+
+Data segments:
+  0: crypt
+\toffset: 16777216 [bytes]
+Keyslots:
+  0: luks2
+\tKey:        512 bits
+\tPBKDF:      argon2id
+\tTime cost:  4
+  1: luks2
+\tPBKDF:      pbkdf2
+\tIterations: 1000
+Tokens:
+Digests:
+  0: pbkdf2
+\tIterations: 99999
+rc 0
+"""
+
+
+class RehearsalRestoreRound(unittest.TestCase):
+    """The restore round (TOOLS_DIR): its arguments, bs1-qemu.py's flags it
+    needs, and its checks' helpers, run from the script's text on samples."""
+
+    def bash(self, body, **kw):
+        return subprocess.run([BASH, "-c", "set -euo pipefail\n" + body], capture_output=True, text=True, timeout=30, **kw)
+
+    def files(self, **texts):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        for name, text in texts.items():
+            Path(d, name).write_text(text)
+        return d
+
+    def test_arguments_old_and_new_forms(self):
+        block = re.search(r"^USAGE=.*?^PORT=.*?\n", QTEXT, re.M | re.S).group(0)
+        for args, want in (("img iso /w", "TOOLS= W=/w PORT=2996"),
+                           ("img iso /w 3001", "TOOLS= W=/w PORT=3001"),
+                           ("img iso /t /w", "TOOLS=/t W=/w PORT=2996"),
+                           ("img iso /t /w 3001", "TOOLS=/t W=/w PORT=3001")):
+            r = self.bash(f"set -- {args}\n{block}echo \"TOOLS=$TOOLS W=$W PORT=$PORT\"")
+            self.assertEqual(r.stdout.strip(), want, args + r.stderr)
+        r = self.bash(f"set -- a b c d e f\n{block}echo ran")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("[TOOLS_DIR] WORK_DIR", r.stderr)
+
+    def test_tools_dir_must_hold_this_branchs_bko_holt(self):
+        d = self.files(img="x", iso="x")
+        tools = Path(d, "tools")
+        tools.mkdir()
+        exe(tools / "rustic-bko", "#!/bin/sh\necho rustic-bko 0\n")
+        for body, want in (("#!/bin/sh\necho bko-holt 0\n", "has no MocaccinoOS initramfs step"),):
+            exe(tools / "bko-holt", body)
+            r = subprocess.run([BASH, str(QEMU), f"{d}/img", f"{d}/iso", str(tools), f"{d}/w"],
+                               capture_output=True, text=True, timeout=30, env={**os.environ, "DISK_DIR": f"{d}/disk"})
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(want, r.stderr)
+            self.assertFalse(Path(d, "w", "keys").exists(), "refused before anything is made")
+        r = subprocess.run([BASH, str(QEMU), f"{d}/img", f"{d}/iso", f"{d}/nosuch", f"{d}/w"], capture_output=True, text=True, timeout=30,
+                           env={**os.environ, "DISK_DIR": f"{d}/disk"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("no TOOLS_DIR", r.stderr)
+        # bs1-qemu.py's disks never in WORK_DIR (the RAM disk).
+        env = {k: v for k, v in os.environ.items() if k != "DISK_DIR"}
+        r = subprocess.run([BASH, str(QEMU), f"{d}/img", f"{d}/iso", str(tools), f"{d}/w"], capture_output=True, text=True, timeout=30, env=env)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("needs DISK_DIR", r.stderr)
+        # The refusal reads what os/mocaccino's binary has: its step's text.
+        self.assertIn('"mocaccino-dracut --rebuild-all </dev/null; s=$?; "',
+                      (TESTVM.parent / "holt" / "src" / "load" / "commands.rs").read_text())
+
+    def test_bs1_qemu_call(self):
+        self.assertIn('python3 "$HERE/backshot1/bs1-qemu.py" "$IMG" "$G" "$TOOLS" "$RD" --port "$BS1_PORT" --luks-typed --luks-monitor --luks-grub \\\n'
+                      '        --source-probe "$W/source-probe.sh"', QTEXT)
+        for want in ('ln -s "$INTERNAL" "$G/mocaccino.qcow2"', 'cp "$W/vars.fd" "$G/uefi-vars.fd"', 'cp "$PASS" "$G/console-passphrase"',
+                     'echo "--uefi --no-secure-boot" >"$G/vm-run-options"', "RD=$D/bs1", "BS1_PORT=${BS1_PORT:-3096}",
+                     "grep -qx '  (LUKS: A)'", "grep -qx 'UNLOCK=attended'", '"$RD/console-restored1.log"'):
+            self.assertIn(want, QTEXT)
+        port = re.search(r"^BS1_PORT=\$\{BS1_PORT:-(\d+)\}", QTEXT, re.M).group(1)
+        for other in (TESTVM / "realworld").glob("*-bootstrap-qemu.sh"):
+            self.assertNotRegex(other.read_text(), rf"PORT=\$\{{\d:-{port}\}}", other.name)
+
+    def test_bs1_qemu_luks_grub_and_source_probe(self):
+        q = (BS1 / "bs1-qemu.py").read_text()
+        for flag in ('"--luks-grub"', '"--source-probe"'):
+            self.assertIn(flag, q)
+        self.assertIn('source_probe("before")\n    rc, out = root.show("bash /mnt/bs1-backup/backshot1/bs1-backup --preflight")', q)
+        self.assertIn('source_probe("after")\n    root.run("umount /mnt/bs1-backup; " + POWEROFF)', q)
+        self.assertIn('print(f"probe {when}: {ln}", flush=True)', q)
+        # The keyboard waits for GRUB's console to say a key slot opened.
+        m = re.search(r"^AFTER_GRUB = \((.*?)\)\n", q, re.M | re.S)
+        code = "".join(eval(x) for x in re.findall(r"r'[^']*'|r\"\"\".*?\"\"\"", m.group(1), re.S))  # noqa: S307 (our own literals)
+        d = self.files(log="GRUB\r\nSlot 1 opened\r\n", empty="nothing yet")
+        r = subprocess.run(["sh", "-c", code, "sh", f"{d}/log", "echo", "typed"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(r.stdout, "typed\n")
+        p = subprocess.Popen(["sh", "-c", code, "sh", f"{d}/empty", "echo", "typed"], stdout=subprocess.PIPE, text=True)
+        time.sleep(3)
+        self.assertIsNone(p.poll(), "it waits while GRUB hasn't opened a key slot")
+        with open(f"{d}/empty", "a") as f:
+            f.write("\nSlot 0 opened\n")
+        self.assertEqual(p.communicate(timeout=10)[0], "typed\n")
+
+    def test_source_probe_is_plain_sh(self):
+        probe = re.search(r"^SOURCE_PROBE='([^']*)'$", QTEXT, re.M).group(1)
+        r = subprocess.run(["sh", "-n"], input=probe, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        keys = {ln.split()[0] for ln in probe.splitlines() if "echo \"" in ln for ln in [ln[ln.index('echo "') + 6:]]}
+        self.assertEqual(keys, {"luetdb", "luetcopies", "initramfs", "link", "dracutconfd", "keepconf"})
+
+    def helpers(self, *names):
+        return "".join(function(n, QTEXT) for n in names)
+
+    def test_same_and_remade(self):
+        newer = PROBE_BEFORE.replace("1765533600", "1765540000")
+        d = self.files(before=PROBE_BEFORE, after=PROBE_BEFORE, restored=newer,
+                       touched=PROBE_BEFORE.replace("1f2e3d", "999999"), copies=PROBE_BEFORE.replace("luetcopies ", "luetcopies /run/bko-holt/luet-db.42 "),
+                       old=PROBE_BEFORE, extra=newer + "initramfs initramfs-6.18.65-mocaccino.img 1765540000\n",
+                       nolink=newer.replace("link Initrd initramfs-vanilla-x86_64-6.18.65-mocaccino", "link Initrd -"),
+                       empty="")
+        h = self.helpers("fields", "same", "remade")
+
+        def ok(call):
+            return self.bash(h + call).returncode == 0
+        self.assertTrue(ok(f"same luetdb {d}/before {d}/after"))
+        self.assertFalse(ok(f"same luetdb {d}/before {d}/touched"))
+        self.assertFalse(ok(f"same luetdb {d}/empty {d}/empty"), "no database read is no proof")
+        self.assertEqual(self.bash(h + f"fields luetcopies {d}/after").stdout.strip(), "")
+        self.assertEqual(self.bash(h + f"fields luetcopies {d}/copies").stdout.strip(), "/run/bko-holt/luet-db.42")
+        self.assertTrue(ok(f"remade {d}/before {d}/restored"))
+        self.assertFalse(ok(f"remade {d}/before {d}/old"), "not remade: the same mtime")
+        self.assertFalse(ok(f"remade {d}/before {d}/extra"), "a new image")
+        self.assertFalse(ok(f"remade {d}/empty {d}/restored"))
+        self.assertTrue(ok(f"same link {d}/before {d}/restored"))
+        self.assertFalse(ok(f"same link {d}/before {d}/nolink"))
+        self.assertTrue(ok(f"same dracutconfd {d}/before {d}/restored"))
+        # The round's own check of the copies: a line, and nothing on it.
+        self.assertIn("! grep -q '^luetcopies .*[^ ]'", QTEXT)
+
+    def test_luet_copies_of_both_readers(self):
+        """Rehearsal run 5: bs1-common's package list changed luet.db during
+        bs1-backup.  The probe lists the copies of bko-holt's dump and of
+        bs1-common's luet_packages; the restored system's luet.db must be the
+        source's after bs1-verify's package list, with no copy left; and
+        bs1-backup's packages.txt is luet's list, read from its copy."""
+        probe = re.search(r"^SOURCE_PROBE='([^']*)'$", QTEXT, re.M).group(1)
+        self.assertIn("ls -d /run/bko-holt/luet-db.* /run/bs1-luet.* 2>/dev/null", probe)
+        self.assertIn('same luetdb "$W/probe-before.txt" "$W/probe-restored.txt"', QTEXT)
+        self.assertIn("! grep -q '^luetcopies .*[^ ]' '$W/probe-restored.txt'", QTEXT)
+        self.assertIn("baseline/packages.txt' >\"$W/bs1-packages.txt\"", QTEXT)
+        self.assertIn("grep -qE '^[^[:space:]/]+/[^[:space:]]+$' \"$W/bs1-packages.txt\"", QTEXT)
+        # The packages.txt check: luet's lines yes, the fallback line no.
+        for text, want in (("apps/grub-2.16-r2+3\nlayers/system-x-0.20261210\n", 0), ("luet listed no installed packages\n", 1)):
+            d = self.files(p=text)
+            r = subprocess.run(["grep", "-qE", "^[^[:space:]/]+/[^[:space:]]+$", f"{d}/p"])
+            self.assertEqual(r.returncode, want, text)
+
+    def test_dump_checks(self):
+        import json
+        u = UUID
+        good = {"boot": {"packages": {"dracut": "112+1", "grub": "2.12+5"},
+                         "initramfs": {"generator": "dracut", "dracut_key": {"file": "/crypto_keyfile.bin", "present": True,
+                                                                             "luks_uuid": [u], "opens": {u: True}}}}}
+        d = self.files(good=json.dumps(good),
+                       no=json.dumps({**good, "boot": {**good["boot"], "initramfs": {"dracut_key": {"opens": {u: False}}}}}),
+                       older=json.dumps({"boot": {"packages": {}, "initramfs": {"dracut_key": {"present": True}}}}),
+                       bad="not json")
+        h = self.helpers("dracut_key_opens", "packages_filled")
+        self.assertEqual(self.bash(h + f"dracut_key_opens {d}/good {u}").returncode, 0)
+        for f in ("no", "older", "bad"):
+            self.assertNotEqual(self.bash(h + f"dracut_key_opens {d}/{f} {u}").returncode, 0, f)
+        self.assertNotEqual(self.bash(h + f"dracut_key_opens {d}/good 00000000-0000-0000-0000-000000000000").returncode, 0)
+        self.assertEqual(self.bash(h + f"packages_filled {d}/good").returncode, 0)
+        self.assertNotEqual(self.bash(h + f"packages_filled {d}/older").returncode, 0)
+
+    def test_plan_boot_in_order(self):
+        lines = PLAN.splitlines()
+
+        def run(text):
+            d = self.files(plan=text)
+            return self.bash(self.helpers("boot_stage", "plan_boot_in_order") + f"plan_boot_in_order {d}/plan")
+        r = run(PLAN)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r"^luksAddKey 2, mocaccino-dracut 4, grub-install 5, cp 7, grub-mkconfig 8, efibootmgr 9$")
+        i = {k: next(n for n, ln in enumerate(lines) if k in ln and not ln.startswith("#"))
+             for k in ("luksAddKey", "mocaccino-dracut", "grub-install", "cp ", "grub-mkconfig", "efibootmgr")}
+        # Each one missing, or out of order, fails; so does --force anywhere.
+        for k, n in i.items():
+            self.assertNotEqual(run("\n".join(lines[:n] + lines[n + 1:])).returncode, 0, f"without {k}")
+        swapped = list(lines)
+        swapped[i["grub-install"]], swapped[i["mocaccino-dracut"]] = swapped[i["mocaccino-dracut"]], swapped[i["grub-install"]]
+        self.assertNotEqual(run("\n".join(swapped)).returncode, 0, "grub-install before the initramfs")
+        self.assertNotEqual(run(PLAN.replace("--no-nvram", "--no-nvram --force")).returncode, 0)
+        self.assertNotEqual(run(PLAN.replace("--rebuild-all </dev/null", "--rebuild-all --force </dev/null")).returncode, 0)
+        self.assertNotEqual(run(PLAN.replace("--bootloader-id=Mocaccino_Linux", "--bootloader-id=Mocaccino")).returncode, 0)
+        # A comment that names --force is no command.
+        self.assertEqual(run(PLAN.replace("# MocaccinoOS:", "# MocaccinoOS (no --force):")).returncode, 0)
+        # Only the boot stage counts: the same lines in another stage don't.
+        moved = PLAN.replace("# ---- boot ----", "# ---- mount ----")
+        self.assertNotEqual(run(moved).returncode, 0)
+
+    def luks_keys_text(self):
+        return re.search(r"^LUKS_KEYS='(.*?)'$", QTEXT, re.M | re.S).group(1)
+
+    def test_luks_summary_luks1(self):
+        r = self.bash(self.helpers("luks_summary") + "luks_summary", input=LUKS1_RAW)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "version 1\n"
+                         "slot 0: enabled iterations=2007843 opens=passphrase\n"
+                         "slot 1: enabled iterations=1000 opens=keyfile\n"
+                         + "".join(f"slot {n}: disabled iterations=- opens=-\n" for n in range(2, 8))
+                         + "passphrase: rc=0 slot=0\nkeyfile: rc=0 slot=1\n")
+        # Both keys in one slot; the passphrase refused.
+        both = LUKS1_RAW.replace("Key slot 1 unlocked.", "Key slot 0 unlocked.")
+        refused = LUKS1_RAW.replace("Key slot 0 unlocked.\nCommand successful.\nrc 0",
+                                    "No key available with this passphrase.\nrc 2")
+        out = self.bash(self.helpers("luks_summary") + "luks_summary", input=both).stdout
+        self.assertIn("slot 0: enabled iterations=2007843 opens=passphrase+keyfile\n", out)
+        self.assertIn("slot 1: enabled iterations=1000 opens=-\n", out)
+        out = self.bash(self.helpers("luks_summary") + "luks_summary", input=refused).stdout
+        self.assertIn("slot 0: enabled iterations=2007843 opens=-\n", out)
+        self.assertIn("passphrase: rc=2 slot=-\n", out)
+
+    def test_luks_summary_luks2_and_nothing(self):
+        r = self.bash(self.helpers("luks_summary") + "luks_summary", input=LUKS2_RAW)
+        self.assertEqual(r.stdout, "version 2\n"
+                         "slot 0: enabled iterations=- opens=passphrase\n"
+                         "slot 1: enabled iterations=1000 opens=keyfile\n"
+                         "passphrase: rc=0 slot=0\nkeyfile: rc=0 slot=1\n", "a digest's Iterations is no slot's")
+        r = self.bash(self.helpers("luks_summary") + "luks_summary", input="ssh: connect refused\n")
+        self.assertEqual(r.stdout, "version -\npassphrase: rc=- slot=-\nkeyfile: rc=- slot=-\n")
+
+    def test_luks_keys_is_plain_sh_passphrase_on_stdin(self):
+        code = self.luks_keys_text()
+        r = subprocess.run(["sh", "-n"], input=code, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(re.findall(r"--key-file=\S+", code), ["--key-file=-", "--key-file=/crypto_keyfile.bin"])
+        self.assertEqual(code.count("</dev/null"), 2, "only the passphrase's open reads stdin")
+        self.assertLess(code.index("--key-file=-"), code.index("luksDump"))
+        self.assertIn('luks_keys "$W/luks-source.txt" /dev/nvme0n1p2 source\n', QTEXT)
+        self.assertIn('luks_keys "$W/luks-restored.txt" "$dev" restored\n', QTEXT)
+        self.assertIn('raw=$(on root "d=\'$2\'; $LUKS_KEYS" <"$PASS" 2>&1 || true)', QTEXT)
+        # The source's, before bs1-adopt; the restored, after dev= is read.
+        self.assertLess(QTEXT.index('luks_keys "$W/luks-source.txt"'), QTEXT.index("adopt mocaccino\n"))
+        self.assertLess(QTEXT.index("dev=$(sed -n 's/^dev //p'"), QTEXT.index('luks_keys "$W/luks-restored.txt"'))
+
+    def test_luks_keys_writes_the_file(self):
+        """luks_keys with ssh replaced by a local sh and a fake cryptsetup:
+        the file's form, the passphrase only on stdin and in no file."""
+        pw = "abc123def456ghi789jkl012"
+        d = self.files(PASS=pw, dump=LUKS1_RAW.split("== luksDump\n")[1].rsplit("rc 0", 1)[0])
+        b = Path(d, "bin")
+        b.mkdir()
+        exe(b / "cryptsetup", f"""#!/bin/sh
+echo "$*" >>{d}/argv
+case "$*" in
+*luksDump*) cat {d}/dump ;;
+*--key-file=-*) if [ "$(cat)" = "$(cat {d}/PASS)" ]; then echo "Key slot 0 unlocked."; echo "Command successful."; exit 0; fi
+                echo "No key available with this passphrase."; exit 2 ;;
+*--key-file=/crypto_keyfile.bin*) echo "Key slot 1 unlocked."; echo "Command successful." ;;
+esac
+""")
+        body = (f'fails=()\nPASS={d}/PASS\nLUKS_KEYS=\'{self.luks_keys_text()}\'\n'
+                'on() { shift; sh -c "$1"; }\n'
+                + self.helpers("check", "luks_summary", "luks_keys")
+                + f'luks_keys {d}/luks-source.txt /dev/nvme0n1p2 source\necho "fails=${{#fails[@]}}"\n')
+        r = self.bash(body, env={**os.environ, "PATH": f"{b}:{os.environ['PATH']}"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("  ok    the passphrase is not in luks-source.txt\n", r.stdout)
+        self.assertIn("        slot 0: enabled iterations=2007843 opens=passphrase\n", r.stdout)
+        self.assertTrue(r.stdout.endswith("fails=0\n"), r.stdout)
+        text = Path(d, "luks-source.txt").read_text()
+        head, raw = text.split("\n\n", 1)
+        self.assertEqual(head.splitlines()[0], "# source: /dev/nvme0n1p2, cryptsetup luksDump and the slot each key opens"
+                         " (open --test-passphrase --verbose)")
+        self.assertEqual(head.splitlines()[1:4], ["version 1", "slot 0: enabled iterations=2007843 opens=passphrase",
+                                                  "slot 1: enabled iterations=1000 opens=keyfile"])
+        self.assertEqual(head.splitlines()[-2:], ["passphrase: rc=0 slot=0", "keyfile: rc=0 slot=1"])
+        self.assertTrue(raw.startswith("== passphrase\nKey slot 0 unlocked.\n"), raw)
+        self.assertIn("Key Slot 7: DISABLED\n", raw)
+        self.assertNotIn(pw, text)
+        self.assertNotIn(pw, Path(d, "argv").read_text())
+        self.assertIn("--key-file=- /dev/nvme0n1p2", Path(d, "argv").read_text())
 
 
 if __name__ == "__main__":

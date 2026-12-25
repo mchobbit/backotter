@@ -530,8 +530,8 @@ Once `x13.local` answers again:
 
 A check that can't look is `n/a`, counted in RESULT and not as passed.  So are
 "the boot finished" and "no unit fails" under OpenRC, runit, s6 and sysvinit;
-Slackware, PCLinuxOS, Puppy and EasyOS have the first alone, Shepherd the
-second alone, systemd, dinit and FreeBSD both.
+Slackware, PCLinuxOS, Puppy, EasyOS and MX Linux's sysvinit have the first
+alone, Shepherd the second alone, systemd, dinit and FreeBSD both.
 
 On an ostree system, then the rollback, as below:
 
@@ -709,6 +709,152 @@ are left out: their files are in the physical root already.
   Then reboot: GRUB starts the default again by itself, and `backshot1
   check-boot NAME` must say so.  Each check adds a line to the restore's
   `BOOTS`.  Nothing on the laptop is written for this but by GRUB itself.
+
+### openKylin 3.0 SP1: ostree without rpm-ostree
+
+openKylin (os-release `ID=openkylin` with `/run/ostree-booted`;
+docs/design/openkylin.md, docs/design/openkylin-custom.md) is an ostree
+system with none of Fedora's tools: no rpm-ostree, composefs, SELinux or
+bootupd, and Debian's GRUB.  Its `/` is the booted deployment's directory
+bound from the physical root, its stateroot `openkylin`, `/boot/loader` ->
+`loader.0`.  bs1-ostree and bs1-verify have an openKylin arm (`is_openkylin`
+in each; section 8.2 of openkylin-custom.md):
+
+- **Preflight** reads `ostree admin status`: no `(staged)` deployment, and
+  the first one listed (the next boot's) is the booted `*` one; then the
+  btrfs subvolumes as above.  Output it can't read is a refusal.
+- **The record** (`deployments.txt`) has `selinux -` and no `rpm-ostree`
+  lines (rpm-ostree, getenforce and grub2-editenv are optional there), its
+  grubenv from `grub-editenv /boot/grub/grubenv list`, and one more line,
+  `rootfs TYPE`, the physical root's file system type.
+- **verify** checks, instead of the composefs overlay, that `/` is the
+  booted deployment (findmnt's FSROOT `/ostree/deploy/openkylin/deploy/C.N`)
+  on a file system of the baseline's `rootfs` type; it leaves out
+  rpm-ostree's list, `rpm-ostree status`, `bootupctl` and `bootupd-state`.
+  The rest stays: `ostree fsck`, `ostree admin status`, the deployments, BLS
+  entries, loader, command line, link counts, the deployments' `lsattr -d`
+  (their immutable flag, which the restore puts back after filling them),
+  btrfs space and grubenv's `boot_counter`.
+- **check-boot** wants that same `/`, and `ostree admin status`'s
+  deployments (stateroot, checksum and serial, in order) to be the
+  baseline's, none staged, with the booted one (from the kernel's
+  `ostree=`) marked `*`.  The command line is the booted BLS entry's
+  `options` followed by the words GRUB adds after them (kylin's
+  `15_ostree` writes `/etc/default/grub`'s `GRUB_CMDLINE_LINUX` and
+  `_DEFAULT` there: `quiet splash loglevel=0 ... resume=UUID=...` on the
+  A100), the same words as at the baseline's boot (its `cmdline` less its
+  entry's options; a baseline whose command line doesn't start with them is
+  compared exactly, as elsewhere).  And `/boot/grub` must hold nothing of
+  `reboot-other`'s (below): no `custom.cfg` whose first line is
+  `# bko-bs1: `, no `next_entry` in grubenv the baseline's record lacks.
+- **The rollback boots too**, unattended (`bs1-kylin-other`, sent over SSH
+  on stdin as `bs1-release` is; the design is ht1.sh's for the HoltTest
+  guests, docs/design/openkylin.md, "How openKylin's GRUB picks the entry").
+  openKylin has no tool that boots the other deployment once, and its
+  grub.cfg has no plain entry for the rollback (only "Factory Restore", whose
+  `factory-restore` would wipe the system back to the factory state after a
+  y/n on Plymouth), so after `verify` passes:
+
+      backshot1 --on a100 reboot-other          the rollback, once
+      backshot1 --on a100 check-boot NAME       BOOT: rollback: PASS
+      backshot1 --on a100 restart               the default again
+      backshot1 --on a100 check-boot NAME       BOOT: default: PASS
+
+  `reboot-other` checks it is openKylin, then (`set`) writes
+  `/boot/grub/custom.cfg`, first line `# bko-bs1: one boot of DEPLOYMENT`,
+  with one entry, `--id bko-bs1-rollback`: the body of grub.cfg's entry
+  for the rollback, less kybackup's mode words (refused if `backup` or
+  `restore` is still on its `linux` line); then `grub-editenv
+  /boot/grub/grubenv set next_entry=bko-bs1-rollback`.  It refuses, and
+  changes nothing, unless this boot is the default (`ostree admin
+  status`'s first, booted), the entry leads to the deployment listed second
+  (the rollback) and to no third, grubenv is there and not empty, and there
+  is no `custom.cfg` and no `next_entry` yet, and unless the rollback would
+  answer over SSH: kylin keeps an /etc (and /usr) overlay per deployment
+  (`ostree/pkgs/ovl-CSUM.N/etc-ovl`, its live upper by `system-ovl.conf`'s
+  Mode, as bs1-manifest reads it), and openkylin-bootstrap.sh's SSH is only
+  in the default's, so the rollback's /etc must have the default's fixed
+  host key (byte for byte: the driver pins it), `sshd_config`, every
+  `sshd_config.d` file, the ssh units the default enables and fstab's
+  `/root` and `/data` lines (root's `authorized_keys`), and its /usr
+  `sbin/sshd`.  Else `set` says the rollback has no SSH from this driver:
+  booted, it couldn't answer, and `check-boot NAME` couldn't reach it
+  either, so boot it at the console (the GRUB menu at the machine) and
+  look, or skip it.  The rollback is never given SSH (it is the restored
+  system as the source had it).  On the A100 (2026-12-21) the rollback
+  (.0) of a bootstrap install, armed before this check, booted to the
+  desktop but never answered SSH (the driver timed out after 600 s; the
+  user rebooted it at the console); `reboot-other --undo` cleaned up and
+  `check-boot` on the default said `BOOT: default: PASS`.  So on such an
+  install the four lines above stop at `reboot-other`'s refusal.  When `set`
+  passes, the drive is let go and the next boot waited for, as `restart`
+  does.  GRUB boots the entry once
+  and empties `next_entry`; in that boot `reboot-other` deletes its
+  `custom.cfg` and unsets `next_entry` (`undo`: `/boot/grub` byte for byte
+  as before, the install's empty 1024-byte grubenv), and fails unless the
+  deployment booted is the one it set.  So the way back needs nothing of
+  its own: `next_entry` is one-shot, and a plain `restart` (or any reboot,
+  by hand too) starts the default.  Only the restored system's
+  `/boot/grub/custom.cfg` and grubenv are written, for one boot, after
+  `verify` passed.
+
+  Should `reboot-other` stop before the rollback boot is up (the drive not
+  let go, the boot not answering, its SSH refused: then the console, and a
+  reboot by hand starts the default), `backshot1 --on a100 reboot-other
+  --undo` takes out what is left, in any boot: `custom.cfg` only if its
+  first line is ours, `next_entry` only if it is ours or the empty one GRUB
+  leaves (another's is left alone, and `--undo` fails).  Run it before any
+  later `verify`: until then the manifest sees `custom.cfg` added and
+  grubenv changed, and `check-boot` fails on them.  `stage` again first
+  where the drive's `bs1-ostree` is older than this (2026-12-21): the
+  command-line and leftover checks are in it.
+- `/backup` (KYLIN-BACKUP) is fstab's `noauto`: `bko-holt dump` lists it
+  with a read-only mount hint, and the tree mounts it so
+  (`kylin_backup_hinted`); before the dump, `check_coverage` names it and
+  passes over it.  `/data` isn't in the physical root: the tree makes that
+  mount point and takes it away again (`ostree_mount_points`, `drop_tree`).
+- **The manifest** (`bs1-manifest`'s `OPENKYLIN_*`, on a baseline with
+  `ostree/pkgs/system-ovl.conf` and the default deployment's
+  `ostree/pkgs/ovl-C.N`): the initramfs mounts `/etc`, `/usr` and
+  `/var/lib` as overlays whose uppers depend on `system-ovl.conf`'s
+  `[General] Mode`: in maintain mode (forced while
+  `MaintainSub=preinstall`, as on the A100) that directory's
+  `etc-ovl/etc-tmpupper`, `usr-ovl/usr-tmpupper` and
+  `var-ovl/var-tmpupper/lib`; in user mode (`normal`) `etc-ovl/etc-upper`
+  and `var-ovl/var-upper/lib`, `/usr` read-only.  The manifest records the
+  mode in a first row (`/openkylin-mode`); a baseline from before that row
+  takes the restored side's where `system-ovl.conf` has the baseline's
+  bytes.  Only where the mode is known and the same on both sides are
+  that mode's `/etc` and `/var/lib` uppers matched as `etc/` and `var/`;
+  `data/root` and `data/home` as `root/` and `home/`; the overlays'
+  `work/work` scratch (emptied at every mount) is expected.  The other
+  mode's uppers (in user mode the tmpupper holds what a failed switch
+  didn't save yet), the usr upper, the lower layers and the rollback
+  deployment's `ovl-C.N` get no exceptions.  openKylin's own boot writes (each seen
+  again at a plain reboot of the restored system): the same bytes again
+  for ostree-maintain's `system-ovl.conf`, kaiming's `browsers.conf`,
+  package list and repository summary, four `/etc` files and `/invaild
+  path`; `kare-copy-config.sh`'s `ln -sfn` cups links in
+  `/opt/system/{lib,resource}/cups` with the same target; other bytes
+  (same mode and owner) in kaiming's `last_deferred_cleanup_boot_id`, two
+  `/etc` files and two logs.  Run `openkylin-3.0-20261220-183353` (custom
+  layout, the A100): 227 changed, 48 added and 5 missing paths, all of them
+  that boot's or written by the live system during the backup.
+
+Two layouts, two rows of `bs1-all/rows.json`, both by
+`openkylin-bootstrap.sh` on the a100 lane, steps mode:
+
+- `bs-openkylin`: the installer's default, LUKS2 (SM4) -> LVM `kylin-vg`
+  with an ext4 root, data, backup and swap; family D, typed once at the
+  first boot.
+- `bs-openkylin-custom` (`--layout custom`): the installer's custom
+  partition mode, unencrypted: GPT, ESP, 2G ext4 `/boot`, XFS root with the
+  ostree sysroot, ext4 noauto `/backup`, btrfs `/data` (with `/home` and
+  `/root` bound from it), an ext4 partition at `/srv` (mounted at
+  `/var/srv`), a swap partition.  Nothing typed.
+
+Both wait for os/openkylin's merge.  openKylin's updater units are not in
+bs1-common's `UPDATERS` yet (open: the rehearsal names them).
 
 ## PikaOS: rEFInd and booster
 
@@ -2279,6 +2425,48 @@ the raw partitions, and:
   it stays, named.  If the ESP isn't mounted at `/boot`, the file can't be
   seen: own and `--luks-off` stop there, changing nothing.
 
+## Nitrux: NX Overlayroot and NUTS
+
+docs/design/nitrux.md.  `/` is an overlay (source `overlayroot`) whose lower,
+the real root (XFS on LUKS), is mounted read-only at `/media/root-ro`, and
+whose upper is a tmpfs: what this boot changes under `/` is gone at the next
+one.  bs1-adopt writes its own changes through into the real root
+(`overlayroot_persist`).  `is_overlayroot` in bs1-common tells it, for every
+step:
+
+- **The tree** is the layout's: the real root at `/` from `/media/root-ro`,
+  the ESP, `/home` and `/var/lib`; never the merged `/` nor the upper.  The
+  root-on-disk checks (preflight, verify) ask for `/media/root-ro`.  The
+  baseline's `fstab` is the real root's (the running one is overlayroot's
+  rewrite), and `overlayroot.txt` records the kernel line's `overlayroot=`
+  and the real root's filesystem, which verify wants again.
+- **NUTS** has no service or timer to hold: only a person starts an update.
+  The preflight, phase 1 and verify stop while it is at work (its agent,
+  an `overlayroot-chroot`, `xfsdump`, its lock with `nuts-helper` alive) or
+  while an update it installed waits for its reboot (`nuts_busy`); a stale
+  lock and a real root left read/write are warnings.  Phase 1 fails if NUTS
+  ran during the backup (`nuts-before.txt`, `nuts-after.txt`).  Don't start
+  an update on the testbed during a run.
+- **Unlocking** is attended (family A): GRUB asks for the root's
+  passphrase, since `/boot` is inside it.
+- **verify** looks for the restore's log at
+  `/media/root-ro/var/log/bko-holt`; the restored boot's upper starts empty,
+  and nothing compares it.
+- **OpenRC, not systemd**: PID 1 is OpenRC's, and `/usr/bin/systemctl` is a
+  Python stand-in (docker-systemctl-replacement), whose `is-system-running`
+  says `offline`.  Every step takes systemd for there only when it is PID 1
+  (`is_systemd_booted` in bs1-common, by `pid1_name`, as `--detach` asks),
+  so "the boot finished" and "no unit fails" are n/a, as on any init they
+  can't judge.  A baseline from before this whose `failed-units-by.txt`
+  says `systemd` is n/a too, and the log line says why.
+- **No package database**: the installer's undebianize removed dpkg's, and
+  `dpkg-query` is a script of Nitrux's that prints a refusal banner whose
+  art changes each run.  `package_list` says so and records `nitrux
+  VERSION_ID` (os-release, or the real root's) instead.  A baseline from
+  before this whose `packages.txt` holds that banner ("is not supported on
+  the host system") makes "the package list is unchanged" n/a; any other
+  difference still fails.
+
 ## Raw volumes: Nobara's nobara_reserve
 
 Nobara 44's installer makes `nobara_reserve`, a read-only LV with no file
@@ -3178,6 +3366,50 @@ firmware's entries after each round, as `cycle` does. It reads the drive
 only from the stick, so it checks the run (an offline ZimaOS backup, UEFI)
 after the first `to-stick`. The reboots are BootNext's.
 
+## Legacy BIOS sources: antiX 26.1, from the stick
+
+antiX 26.1 (docs/design/antix.md) is the first source booted by legacy
+BIOS: the A100 with CSM on, an MBR (dos) disk, GRUB for i386-pc in the MBR
+and the gap after it, ext4 / and a 3 GiB swap partition, no LUKS, runit as
+PID 1 and no systemd.  Its os-release is Debian 13's, so bko-holt restores
+it by Debian's path (`grub-install --target=i386-pc` onto the disk debconf
+names) and the run is named `debian-13-DATE`.  Its installer, minstall, is
+a GUI; `antix-bootstrap.sh` does what it does, from the stick:
+
+    sudo bash /mnt/bs1-backup/backshot1/antix/antix-bootstrap.sh SERIAL \
+        /mnt/bs1-backup/backshot1/antix/antiX-26.1_x64-full.iso /mnt/bs1-backup/backshot1/keys thinkpad
+
+(`testvm/realworld/antix-bootstrap.sh`, copied to the drive's
+`backshot1/antix/` beside the ISO, whose sha256 the script pins; the ISO is
+in `/bkoscratch/rebuild-inputs/antix26` on Chopin).  It erases the disk with
+that serial (never a USB disk), runs the ISO's own parted, mkfs, cp,
+live-to-installed, grub-install and update-grub from a tmpfs overlay of its
+squashfs, adds the controller's key, the fixed host key and avahi-daemon's
+runit link, and ends with `BKO-ANTIX-INSTALL-OK`.  It needs no network.
+
+Before it, in the A100's F1 setup: Secure Boot off, CSM (Legacy support)
+on, boot mode "Legacy first" or "Auto" (not UEFI only), and the NVMe's
+legacy entry before USB in the boot order.  Set it back before the next
+UEFI source.
+
+There is no NVRAM and no BootNext, so `to-stick` and `cycle` refuse (their
+messages point here) and a round goes by hand:
+
+- `stage`, `adopt` (runit: `/etc/service`), `preflight` and `phase1` as
+  usual;
+- reboot the laptop and pick the stick in the F12 menu (by UEFI or by
+  legacy: the restore writes the BIOS loader either way), then
+  `find-rescue`, `plan` and `phase2`;
+- `reboot`: F12's pick was for one boot, so the firmware's boot order
+  brings up the NVMe; then `wait-host` (its efibootmgr line prints nothing)
+  and `verify`.  bs1-verify skips the ESP entry check and the systemd
+  checks.
+
+`testvm/realworld/antix-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]`
+rehearses the install, the antiX boot and `bs1-adopt` under SeaBIOS (NVMe
+serial BKOANXTEST, the fake mybig512).  Written 2026-12-12, not yet run;
+the A100 hasn't been run either.
+
 ## Keeping a library of backups
 
 Each backup is a run of its own, named after the distro and the time:
@@ -3877,6 +4109,9 @@ On Linux Lite (a baseline with `etc/llver`; `LINUXLITE_REMADE`, user,
 at every boot, and the hicolor `256x256/apps/ubuntu-logo-icon.png` link,
 which `etc/cron.hourly/logo` removes and links again; a new mtime only, the
 same bytes or target, mode and owner.
+On openKylin, its overlay uppers are matched as `/etc` and `/var/lib`, and
+its own boot writes have their lists (`OPENKYLIN_*`; "openKylin 3.0 SP1"
+above).
 Some of the ESP is held to its bytes although the rest of it may change
 (`KEPT`): on AnduinOS (a baseline with `EFI/AnduinOS/shimx64.efi`) shim,
 MokManager and the GRUB signed with the machine's own MOK, in

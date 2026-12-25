@@ -12,6 +12,11 @@
 //! system's.  There the system's module refuses the dump (`OwnPlaces`), and
 //! nothing more is said of it here.
 //!
+//! What isn't in the mount table of the dump, as it is no disk's (a memory
+//! filesystem, an overlay), may be over a directory of one.  Where another mount
+//! shows that directory's files (a btrfs's top level), `dump` and `load` warn that
+//! they are to be restored from there by hand (`mounted_over`).
+//!
 //! Nothing is said, as nothing is lost, of
 //!   - one that is seen all the same, at another place or in what covers it:
 //!     a bind of the same tree, systemd-sysext's overlay on a /usr of its own,
@@ -35,11 +40,13 @@
 use crate::blockdev::{self, BlockDev, Kind};
 use crate::json::{Obj, Value};
 use crate::load::layout::find_device;
+use crate::load::shared::under_dir;
 use crate::mounts::{self, Mount};
 use crate::report::BackupSource;
 use crate::sys::Sys;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 
 /// What of a hidden mount's files a backup has all the same.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -714,8 +721,11 @@ fn subject(v: &Value, e: &Value) -> String {
         .and_then(|d| d.str_at(&["content", "type"]))
         .or(e.get_str("fstype"))
         .unwrap_or_default();
-    let shown = match d.and_then(|d| d.str_at(&["dm", "dm_name"])) {
-        Some(m) if m != name => format!("{name} ({m})"),
+    let dm = |k: &str| d.and_then(|d| d.str_at(&["dm", k]));
+    let shown = match (dm("vg"), dm("lv"), dm("dm_name")) {
+        // (As --accept-empty takes it.)
+        (Some(vg), Some(lv), _) => format!("{vg}/{lv}"),
+        (_, _, Some(m)) if m != name => format!("{name} ({m})"),
         _ => name.to_string(),
     };
     let label = d.map(label).unwrap_or_default();
@@ -803,6 +813,59 @@ pub(crate) fn directory(e: &Value) -> String {
         Some(p) if p.starts_with("only") => format!(" ({p})"),
         _ => String::new(),
     }
+}
+
+/// The mounts of the filesystem on DEV that show only directories of it (of a
+/// btrfs: of a subvolume), binds, where no mount of dump V shows what those are
+/// in: a backup of files has nothing beside them.  None of one that another
+/// mount hid (HIDDEN), of an ESP, nor beside an own tree.
+pub(crate) fn only_parts<'a>(v: &'a Value, dev: &str, hidden: bool) -> Vec<&'a Value> {
+    let its = v.arr_at(&["storage", "mounts"]).iter();
+    let its = its.filter(|e| devices(v, e).contains(&dev));
+    let (whole, mut parts): (Vec<&Value>, Vec<&Value>) = its.partition(|e| directory(e).is_empty());
+    let root = |e: &'a Value| e.get_str("root").unwrap_or_default();
+    parts.retain(|e| !whole.iter().any(|w| under_dir(root(e), root(w))));
+    let from = v.arr_at(&["storage", "backup_sources"]).iter();
+    let from: Vec<&str> = from.filter_map(|b| b.get_str("device")).collect();
+    let read = |e: &Value| devices(v, e).iter().any(|d| from.contains(d));
+    let first = parts.first().copied();
+    if hidden || tree_of(v).is_some() || first.is_none_or(|e| is_esp(v, e) || !read(e)) {
+        parts.clear();
+    }
+    parts
+}
+
+/// Where PARTS (`only_parts`) were mounted, and what each shows.
+pub(crate) fn parts_at(parts: &[&Value]) -> String {
+    let at = |e: &&Value| Some(format!("at {}{}", e.get_str("target")?, directory(e)));
+    let at: Vec<String> = parts.iter().filter_map(at).collect();
+    at.join(" and ")
+}
+
+/// A warning for each filesystem (of a btrfs, each subvolume) of dump V with
+/// `only_parts` mounted that load refuses to make anew on its own disk
+/// (load/unbacked.rs `partly_mounted`, `refusable`).
+pub(crate) fn part_warnings(v: &Value) -> Vec<String> {
+    let layout = crate::load::layout::Layout::from_json(v.clone());
+    let refused = |dev: &&str| {
+        let can = |l| crate::load::unbacked::refusable(l, dev);
+        layout.as_ref().is_ok_and(can)
+    };
+    let entries = v.arr_at(&["storage", "mounts"]);
+    let found = Hidden::of(v).found;
+    let hidden = groups(entries, &found);
+    let hidden: Vec<&str> = hidden.iter().flat_map(|g| devices(v, g[0].0)).collect();
+    let warning = |e: &Value| {
+        let dev = e.get_str("device").filter(refused)?;
+        let mut parts = only_parts(v, dev, hidden.contains(&dev));
+        parts.retain(|p| identity(p) == identity(e));
+        std::ptr::eq(*parts.first()?, e).then(|| format!(
+            "{} mounted {}, and the files beside that nowhere: no backup of files has those, and a restore won't bring them back; if there are any, mount it whole, then dump and back up again, or back them up another way",
+            subject(v, e),
+            parts_at(&parts)
+        ))
+    };
+    entries.iter().filter_map(warning).collect()
 }
 
 /// Whether E, an entry of `storage.mounts`, shows what was mounted at its place
@@ -1017,9 +1080,117 @@ pub(crate) fn warn(
             entries[i].put("covered_by", by);
         }
     }
+    let under = mounted_over(sys, all, v);
+    for (at, ty, views) in under.iter().map(over) {
+        sys.warn(format!(
+            "{at}: {ty} is mounted over the disk's own files there: a backup of what is seen at {at} doesn't have them; if it has {}, they are in that, and `bko-holt load` may leave it to you to restore them from there by hand",
+            views.join(" or ")
+        ));
+    }
     if let Some(storage) = v.at_mut(&["storage"]) {
         storage.put(RECORDED, true);
+        if !under.is_empty() {
+            storage.put(MOUNTED_OVER, under);
+        }
     }
+}
+
+/// In `storage`: `mounted_over`'s.
+pub(crate) const MOUNTED_OVER: &str = "mounted_over";
+
+/// Where what is under a memory filesystem or an overlay is stale by nature, or
+/// the kernel's and the boot's to make.
+const STALE: [&str; 8] = [
+    "/tmp",
+    "/var/tmp",
+    "/run",
+    "/var/run",
+    "/var/lock",
+    "/dev",
+    "/proc",
+    "/sys",
+];
+
+/// The mounts of ALL that are no disk's (a memory filesystem, an overlay), over a
+/// directory with files of one that a backup of dump V reads: with the places
+/// where other mounts show that directory, as the top level of a btrfs does.
+/// Without any the dump can't see it, and nothing is said.  Not an overlay with
+/// layers in the directory: what is seen there may be its files.
+fn mounted_over(sys: &Sys, all: &[Mount], v: &Value) -> Vec<Value> {
+    let sources = v.arr_at(&["storage", "backup_sources"]).iter();
+    let sources = sources.filter(|s| s.get_str("from") == s.get_str("path"));
+    let sources: Vec<&str> = sources.filter_map(|s| s.get_str("from")).collect();
+    let is_read = |m: &Mount| {
+        mounts::is_layout_mount(m) && sources.contains(&&m.target[..]) && !mounts::hidden(all, m)
+    };
+    let on = |m: &Mount| all.iter().find(|p| p.id == m.parent && p.id != m.id);
+    let mut out = Vec::new();
+    for m in all {
+        let is_stale = |d: &&str| m.target == **d || mounts::below(d, &m.target);
+        let is_none = mounts::is_layout_mount(m) || m.fstype == "autofs";
+        if is_none || STALE.iter().any(is_stale) || m.views_in(&m.target) || mounts::hidden(all, m)
+        {
+            continue;
+        }
+        // (Two may be stacked there.)
+        let mut under = std::iter::successors(on(m), |b| on(b));
+        let below = under.find(|b| b.target != m.target || mounts::is_layout_mount(b));
+        let Some(below) = below.filter(|b| b.target != m.target && is_read(b)) else {
+            continue;
+        };
+        let rest = m.target.strip_prefix(below.target.trim_end_matches('/'));
+        let dir = below.root.trim_end_matches('/').to_string() + rest.unwrap_or(&m.target);
+        let shown = |x: &Mount| {
+            let rest = dir.strip_prefix(x.root.trim_end_matches('/'))?;
+            let at = format!("{}{rest}", x.target.trim_end_matches('/'));
+            let is_same = x.devno == below.devno && x.fstype == below.fstype;
+            let is_seen =
+                |n: &Mount| n.parent != x.id || !(n.target == at || mounts::below(&n.target, &at));
+            (x.id != below.id
+                && is_same
+                && (rest.is_empty() || rest.starts_with('/'))
+                && is_read(x)
+                && all.iter().all(is_seen)
+                && sys.look_within(&at, None, has_files) == Some(true))
+            .then(|| Value::from(at))
+        };
+        let views: Vec<Value> = all.iter().filter_map(shown).collect();
+        if !views.is_empty() {
+            let one = Obj::new().set("target", &m.target[..]);
+            out.push(
+                one.set("fstype", &m.fstype[..])
+                    .set("seen_at", views)
+                    .build(),
+            );
+        }
+    }
+    out
+}
+
+/// Whether DIR has anything but directories in it, at any depth.
+fn has_files(dir: &Path) -> bool {
+    let all = dir.read_dir().into_iter().flatten().flatten();
+    all.into_iter().any(|e| match e.file_type() {
+        Ok(ty) if ty.is_dir() => has_files(&e.path()),
+        ty => ty.is_ok(),
+    })
+}
+
+/// Of M, one of `mounted_over`'s: the place, what was mounted there, and where else
+/// its files were seen.
+pub(crate) fn over(m: &Value) -> (&str, String, Vec<&str>) {
+    let ty = m.get_str("fstype").unwrap_or_default();
+    let a = if ty.starts_with(['a', 'e', 'i', 'o']) {
+        "an"
+    } else {
+        "a"
+    };
+    let views = m.arr_at(&["seen_at"]).iter().filter_map(Value::as_str);
+    (
+        m.get_str("target").unwrap_or_default(),
+        format!("{a} {ty}"),
+        views.collect(),
+    )
 }
 
 /// In `storage`, true: the dump has looked for hidden mounts (`warn`), so that
@@ -1248,7 +1419,7 @@ fn by_order(entries: &[Value]) -> Vec<Mount> {
         .map(|(i, e)| {
             let at = e.get_str("target").unwrap_or_default();
             let above = || {
-                let mut dirs = std::path::Path::new(at).ancestors().skip(1);
+                let mut dirs = Path::new(at).ancestors().skip(1);
                 dirs.find_map(|d| last.get(d.to_str()?).copied())
             };
             let on = before.insert(at, i).or_else(above);

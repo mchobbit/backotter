@@ -87,28 +87,35 @@ impl Listing {
     }
 }
 
+/// What names REPO to OPTS's archiver, and the variables that go with it
+/// (`crate::repofile::args`): an sftp repository's, rustic-bko's opendal:sftp
+/// (crate::sftp), and --repo-file's, which is in the variables alone.
+fn repo_words(opts: &Options, repo: &str) -> (Vec<String>, Vec<(String, String)>) {
+    let restic = super::rawvol::is_restic(&opts.archiver);
+    crate::repofile::args(
+        &opts.archiver,
+        if restic { "--repo" } else { "--repository" },
+        repo,
+        opts.repo_file.as_deref(),
+        opts.ssh_key.as_deref(),
+    )
+}
+
 /// The archiver's arguments before its command's: its repository, REPO.
 pub(crate) fn repo_args(opts: &Options, repo: &str) -> Vec<String> {
-    let restic = super::rawvol::is_restic(&opts.archiver);
     // rustic-bko's empty profile first (archprofile.rs).
     let mut a = super::archprofile::args(&opts.archiver);
-    // An sftp repository: rustic-bko's opendal:sftp (crate::sftp; its
-    // variables: `repo_env`).
-    let (repo, _) = crate::sftp::archiver_repo(&opts.archiver, repo, opts.ssh_key.as_deref());
-    a.extend([
-        if restic { "--repo" } else { "--repository" }.to_string(),
-        repo,
-    ]);
+    a.extend(repo_words(opts, repo).0);
     if let Some(p) = &opts.password_file {
         a.extend(["--password-file".to_string(), p.clone()]);
     }
     a
 }
 
-/// The variables it runs with then: an sftp repository's, and the thread
-/// cap, as the restore's (archcap.rs).
+/// The variables it runs with then: an sftp repository's, --repo-file's,
+/// and the thread cap, as the restore's (archcap.rs).
 pub(crate) fn repo_env(opts: &Options, repo: &str) -> Vec<(String, String)> {
-    let mut env = crate::sftp::archiver_repo(&opts.archiver, repo, opts.ssh_key.as_deref()).1;
+    let mut env = repo_words(opts, repo).1;
     env.extend(super::archcap::env(opts.archiver_threads));
     env
 }
@@ -179,7 +186,7 @@ fn images(layout: &Layout) -> Vec<Image> {
 
 /// Whether this run, or the run this plan is for, reads the images yet: not
 /// one of the stages after restore alone.
-fn before_restore(opts: &Options) -> bool {
+pub(super) fn before_restore(opts: &Options) -> bool {
     opts.stages()
         .iter()
         .any(|s| *s == Stage::Plan || (s.writes() && *s <= Stage::Restore))

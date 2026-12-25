@@ -1,0 +1,26 @@
+# Rest-server addresses bko-rescue opens (yes) or refuses (no): `place` in
+# rescue/src/app/repo.rs.  A machine whose backups are at one it refuses
+# can't be chosen on the rescue stick, so bko-backup's setup takes no other
+# (`rescue_opens` in backup/src/config.rs).  A test of each crate reads this
+# file: a change of one rule without the other fails there.
+yes rest:http://nas:8000/m
+yes rest:https://nas_1.local/m/
+yes rest:https://m@backup.example:65535/0f1e2d3c
+yes rest:https://xn--bcher-kva.example/m
+yes rest:https://nas/bücher
+yes rest:http://192.0.2.7:1/m
+yes rest:http://[::1]/m
+yes rest:http://m@[fd00::5]:8000/m
+yes rest:https://nas/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+no  rest:https://bücher.example/m
+no  rest:https://b%C3%BCcher.example/m
+no  rest:https://m@bücher.example:8000/m
+no  rest:http://nas*1/m
+no  rest:http://nas,nas2/m
+no  rest:http://-nas/m
+no  rest:http://[fe80::1%25eth0]/m
+no  rest:http://[]/m
+no  rest:http://nas:0/m
+no  rest:http://nas:65536/m
+no  rest:https://nas/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+no  rest:https://nas/üüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüü

@@ -58,7 +58,16 @@
 # Resuming: each phase done is recorded in WORK_DIR/.upgrade-state; with
 # RESUME=1, a run whose WORK_DIR has the image and that file goes on from the
 # first phase not done (a fresh boot stands in for a reboot that didn't
-# happen).  The build disk is kept when a run fails, for that.
+# happen).  The build disk is kept when a run fails, for that.  A guest step
+# that already wrote its exit status on the build disk (it finished after the
+# host stopped waiting) isn't run again: an exit 0 is taken as done (its logs
+# collected), any other fails the run as it would have.  A step with no exit
+# status there is started again, with the newest src-upgrade-guest.sh (each
+# step copies it in).
+#
+# Each guest step runs detached; the host polls it over ssh every 30 s, and
+# gives up when no ssh login has worked for 20 minutes while QEMU runs (the
+# guest's sshd broken, or the guest hung), rather than at the step's deadline.
 #
 # From the environment: SRC_COMMIT (full hash; default the 4.1.0 release's,
 # below), SRC_BRANCH (stable/4.1), SRC_VERSION (4.1.0), SRC_URL (GitHub's
@@ -236,12 +245,13 @@ poweroff_guest() {
 }
 # The build disk: GPT, /usr/src (6 GB) and /usr/obj (the rest), UFS with TRIM
 # (so that what the build deletes is freed in the disk image, under
-# --discard), by label.
+# --discard), by label.  fsck -p first: a run that failed may have left the
+# guest powered off hard (a clean file system is skipped at once).
 mount_build_disk() {
     gsh 'set -e
 mkdir -p /usr/src /usr/obj
-mount | grep -q " on /usr/src (ufs" || mount /dev/gpt/bkosrc /usr/src
-mount | grep -q " on /usr/obj (ufs" || mount /dev/gpt/bkoobj /usr/obj
+mount | grep -q " on /usr/src (ufs" || { fsck -t ufs -p /dev/gpt/bkosrc; mount /dev/gpt/bkosrc /usr/src; }
+mount | grep -q " on /usr/obj (ufs" || { fsck -t ufs -p /dev/gpt/bkoobj; mount /dev/gpt/bkoobj /usr/obj; }
 test -f /usr/obj/bko/guest.sh'
 }
 collect_logs() {
@@ -250,22 +260,40 @@ collect_logs() {
         echo "src-upgrade: couldn't copy the guest's logs" >&2
 }
 # Run src-upgrade-guest.sh's STEP in the guest, detached, and wait for its
-# exit status (HOURS at most).
+# exit status (HOURS at most; no working ssh for 20 minutes fails it sooner).
+# With RESUME=1, a STEP.rc already on the build disk is the step's status.
 step() {   # STEP HOURS
-    local s=$1 deadline=$((SECONDS + $2 * 3600)) rc="" last=$SECONDS
+    local s=$1 deadline=$((SECONDS + $2 * 3600)) rc="" last=$SECONDS ok=$SECONDS
+    if [[ ${RESUME:-} == 1 ]]; then
+        rc=$(T=60 vm_ssh "cat /usr/obj/bko/$s.rc 2>/dev/null || true") || die "could not look for $s's exit status"
+        if [[ -n $rc ]]; then
+            say "$s already ran in the guest (exit $rc): not running it again"
+            collect_logs
+            [[ $rc == 0 ]] || die "$s failed (exit $rc); see $work/logs/guest/$s.log"
+            return 0
+        fi
+        T=60 vm_ssh "test -e /usr/obj/bko/$s.log" &&
+            say "$s was started before but left no exit status: running it again"
+    fi
     begin "$s"
+    vm_put "$here/src-upgrade-guest.sh" /usr/obj/bko/guest.sh 755
     # daemon(8) keeps its own stdout and stderr: on the ssh session's, ssh
     # would wait for the whole step.
     T=60 vm_ssh "rm -f /usr/obj/bko/$s.rc && cd /usr/src && J=$BUILD_CPUS daemon -o /usr/obj/bko/$s.log /bin/sh /usr/obj/bko/guest.sh $s </dev/null >/dev/null 2>&1" ||
         die "could not start $s"
     while :; do
         sleep 30
-        if rc=$(VM_SSH_CONNECT_TIMEOUT=20 T=60 vm_ssh "cat /usr/obj/bko/$s.rc 2>/dev/null || true" 2>/dev/null) &&
-           [[ -n $rc ]]; then
-            break
+        if rc=$(VM_SSH_CONNECT_TIMEOUT=20 T=60 vm_ssh "cat /usr/obj/bko/$s.rc 2>/dev/null || true" 2>/dev/null); then
+            ok=$SECONDS
+            [[ -n $rc ]] && break
         fi
         kill -0 "$VM_PID" 2>/dev/null || die "QEMU exited during $s"
         [[ $SECONDS -lt $deadline ]] || { collect_logs; die "$s didn't finish in $2 hours"; }
+        if [[ $((SECONDS - ok)) -ge 1200 ]]; then
+            collect_logs
+            tail -n 5 "$bootdir/serial.log" 2>/dev/null | sed 's/^/src-upgrade: console: /' >&2 || true
+            die "no ssh login to the guest has worked for 20 minutes during $s, though QEMU runs: its sshd likely takes no logins (e.g. a world installed under a running sshd) or the guest hung; see $work/$bootdir/serial.log.  $s may have finished in the guest: RESUME=1 boots it afresh and takes its exit status from the build disk"
+        fi
         if [[ $((SECONDS - last)) -ge 900 ]]; then
             last=$SECONDS
             VM_SSH_CONNECT_TIMEOUT=20 T=60 vm_ssh "tail -n 1 /usr/obj/bko/$s.log" 2>/dev/null |

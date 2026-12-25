@@ -1,0 +1,4 @@
+/dev/md0 lvm lvm -1 2unLSp-iCya-862n-rSDh-H9KP-8k41-m6m0dn
+/dev/ubuntu-vg/ubuntu-lv / ext4 lvm bedbb64c-506d-4f10-a95b-79ecf13aa02d
+/dev/vda1 /boot/efi vfat 1048576 C92A-80C8
+/dev/ubuntu-vg/swap swap swap lvm 57297403-02f0-443c-8db6-07a95c2ae887

@@ -43,8 +43,10 @@ GRUB work.
   else the first by path). The second path is left out with a `!PATH/**`
   glob, and a note says so.
 - **btrfs subvolumes** mounted by hand join the shared-snapshot plan.
-- **An unmounted fstab line of the same filesystem** (`noauto`) is handled:
-  the files are restored where the backup has them.
+- **An unmounted fstab line of the same filesystem** is handled: the files are
+  restored where the backup has them, and the filesystem isn't mounted at the
+  line's place (`noauto` lines; since 2026-12-24 the others too:
+  docs/design/layload.md).
 - **Systems that changed (no golden plan changed):**
   - The gpt-auto ESP case (`scenarios::espcopies`): an ESP at `/efi` with
     no fstab line is now mounted for the restore. Before, it came back

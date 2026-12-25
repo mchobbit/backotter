@@ -45,8 +45,8 @@ pub const SOURCE_OPEN_PATH: &str = "/.bko-holt/source-open.json";
 /// The archiver load runs unless --archiver says.
 const DEFAULT_ARCHIVER: &str = "rustic-bko";
 
-pub const USAGE: &str = "Usage: bko-holt luks-headers LAYOUT DIR --repo REPO [--password-file FILE]
-                             [--ssh-key FILE] [--snapshot ID] [--archiver PROGRAM]
+pub const USAGE: &str = "Usage: bko-holt luks-headers LAYOUT DIR --repo REPO|--repo-file FILE
+                             [--password-file FILE] [--ssh-key FILE] [--snapshot ID] [--archiver PROGRAM]
                              [--json]
 
 Fetches the LUKS2 headers the dump LAYOUT kept (storage.luks_headers: dump
@@ -60,6 +60,8 @@ of bko-holt's own user that no one else may enter; it is made with mode
 fetched or isn't the dump's, nothing is left: DIR is removed.
 
   --repo REPO          the repository (as load's --repo)
+  --repo-file FILE     instead: the file that holds a rest-server's address,
+                       login included (as load's --repo-file)
   --password-file FILE its password (under --json, required: nothing asks;
                        without it the archiver asks on the terminal)
   --ssh-key FILE       the private key that logs in to an sftp repository's
@@ -177,6 +179,9 @@ pub fn repo_path(file: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct Fetch {
     pub repo: String,
+    /// --repo-file FILE, whose address `repo` then only stands for
+    /// (crate::repofile).
+    pub repo_file: Option<String>,
     pub password_file: Option<String>,
     /// --ssh-key FILE: the key that logs in to an sftp repository's server
     /// (crate::sftp).
@@ -200,11 +205,22 @@ impl Fetch {
         !self.stdin_null && self.password_file.is_none()
     }
 
+    /// What names the repository to the archiver: its arguments and its
+    /// variables (`crate::repofile::args`).
+    fn repo_args(&self) -> (Vec<String>, Vec<(String, String)>) {
+        crate::repofile::args(
+            &self.archiver,
+            "--repository",
+            &self.repo,
+            self.repo_file.as_deref(),
+            self.ssh_key.as_deref(),
+        )
+    }
+
     /// The variables the archiver runs with: an sftp repository's
-    /// (crate::sftp), and the thread cap's (load/archcap.rs), else none.
+    /// (crate::sftp) or --repo-file's (crate::repofile), and the thread cap's (load/archcap.rs), else none.
     pub fn env(&self) -> Vec<(String, String)> {
-        let mut env =
-            crate::sftp::archiver_repo(&self.archiver, &self.repo, self.ssh_key.as_deref()).1;
+        let mut env = self.repo_args().1;
         env.extend(crate::load::archcap::env(self.archiver_threads));
         env
     }
@@ -232,9 +248,7 @@ impl Fetch {
     pub fn argv_path(&self, path: &str) -> Vec<String> {
         let mut pre = vec![self.archiver.clone()];
         pre.extend(crate::load::archprofile::args(&self.archiver));
-        let (repo, _) =
-            crate::sftp::archiver_repo(&self.archiver, &self.repo, self.ssh_key.as_deref());
-        pre.extend(["--repository".to_string(), repo]);
+        pre.extend(self.repo_args().0);
         if let Some(p) = &self.password_file {
             pre.extend(["--password-file".to_string(), p.clone()]);
         }
@@ -428,6 +442,8 @@ pub(crate) fn run_dump_within(
     let prog = argv
         .first()
         .ok_or_else(|| DumpFailed::fetch("no archiver".into()))?;
+    // --repo-file's address, read now (crate::repofile).
+    let address = crate::repofile::for_env(env).map_err(DumpFailed::fetch)?;
     // Standard error in a thread of its own, so a full pipe there can't
     // stop the dump (its last 16 KiB kept).  Where there's a LIMIT, its
     // output too: both are left behind with what still has the pipes (a
@@ -454,6 +470,9 @@ pub(crate) fn run_dump_within(
     } else {
         Stdio::piped()
     });
+    if let Some(a) = &address {
+        a.set(&mut c);
+    }
     if stdin_null {
         c.stdin(Stdio::null());
     }
@@ -485,6 +504,10 @@ pub(crate) fn run_dump_within(
     let err = match limit {
         Some(limit) => err_of.recv_timeout(limit).unwrap_or_default(),
         None => err_of.recv().unwrap_or_default(),
+    };
+    let err = match &address {
+        Some(a) => a.scrub(&err),
+        None => err,
     };
     let fail = |body: &mut Vec<u8>, why: DumpFailed| {
         crate::recovery::zeroize_bytes(body);
@@ -613,6 +636,7 @@ pub fn fetch(entries: &[Entry], dir: &Path, f: &Fetch) -> Result<Vec<Value>, (E,
 pub fn main(args: &[String]) -> u8 {
     const VALUE_FLAGS: &[&str] = &[
         "--repo",
+        "--repo-file",
         "--password-file",
         "--ssh-key",
         "--snapshot",
@@ -639,6 +663,7 @@ pub fn main(args: &[String]) -> u8 {
     }
     let mut pos: Vec<String> = Vec::new();
     let mut repo = None;
+    let mut repo_file = None;
     let mut password_file = None;
     let mut ssh_key = None;
     let mut snapshot = None;
@@ -648,6 +673,7 @@ pub fn main(args: &[String]) -> u8 {
         let slot = match a.as_str() {
             a if jsonout::is_json_flag(a) => continue,
             "--repo" => &mut repo,
+            "--repo-file" => &mut repo_file,
             "--password-file" => &mut password_file,
             "--ssh-key" => &mut ssh_key,
             "--snapshot" => &mut snapshot,
@@ -690,17 +716,11 @@ pub fn main(args: &[String]) -> u8 {
                 .into(),
         );
     };
-    let Some(repo) = repo else {
-        return refuse(
-            2,
-            E::BadArgs,
-            "bko-holt luks-headers: --repo REPO: the repository the headers are fetched from"
-                .into(),
-        );
+    let what = "the headers are fetched from";
+    let repo = match crate::repofile::chosen(repo, repo_file.as_deref(), json, what) {
+        Ok(r) => r,
+        Err(e) => return refuse(2, E::BadArgs, format!("bko-holt luks-headers: {e}")),
     };
-    if crate::load::plan::repo_has_password(&repo) {
-        return refuse(2, E::BadArgs, "bko-holt luks-headers: --repo: the repository's URL holds a password; it goes in --password-file FILE, never on the command line".into());
-    }
     let archiver = archiver.unwrap_or_else(|| DEFAULT_ARCHIVER.to_string());
     if let Some(why) =
         crate::sftp::args_refused(&archiver, Some(&repo), ssh_key.as_deref(), json)
@@ -769,6 +789,7 @@ pub fn main(args: &[String]) -> u8 {
     let snapshot = snapshot.unwrap_or_else(|| "latest".to_string());
     let f = Fetch {
         repo,
+        repo_file,
         password_file,
         ssh_key,
         snapshot: snapshot.clone(),
@@ -931,6 +952,7 @@ mod tests {
     fn fetcher(arch: &Path, snapshot: &str) -> Fetch {
         Fetch {
             repo: "sftp://nas/bko".into(),
+            repo_file: None,
             password_file: Some("/k/pw".into()),
             ssh_key: None,
             snapshot: snapshot.into(),
@@ -1227,6 +1249,40 @@ mod tests {
         assert_eq!(code, E::HeaderFetchFailed, "{why}");
         assert!(
             why.contains("exited 1: error: it wrote more than it should"),
+            "{why}"
+        );
+    }
+
+    /// --repo-file (crate::repofile): the address in the archiver's
+    /// environment, not its arguments, and its login in no line said.
+    #[test]
+    fn a_repo_files_address_is_given_in_the_environment() {
+        use crate::repofile::tests::{ADDRESS, PASSWORD, file};
+        let (d, _, _) = rig();
+        let at = file(&d, "url", ADDRESS, 0o600);
+        let arch = d.path().join("rustic");
+        std::fs::write(
+            &arch,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *rest:*|*--repository*) echo argv >&2; exit 9;; esac\n[ \"$RUSTIC_REPOSITORY\" = '{ADDRESS}' ] || exit 8\necho 'error: login {}' >&2\nexit 1\n",
+                PASSWORD[2]
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&arch, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let f = Fetch {
+            repo: crate::repofile::STANDS_FOR.into(),
+            repo_file: Some(at.clone()),
+            ..fetcher(&arch, "latest")
+        };
+        let list = entries(&layout(vec![h("luks2-header-a.img", b"A")])).unwrap();
+        let (code, why) = fetch(&list, &d.path().join("h"), &f).unwrap_err();
+        assert_eq!(code, E::HeaderFetchFailed);
+        assert!(why.contains("exited 1: error: login REDACTED"), "{why}");
+        std::fs::remove_file(&at).unwrap();
+        let (_, why) = fetch(&list, &d.path().join("h"), &f).unwrap_err();
+        assert!(
+            why.contains(&format!("--repo-file {at}: it isn't there")),
             "{why}"
         );
     }

@@ -299,6 +299,11 @@ impl<'a> Header<'a> {
         Self { node, copies, copy }
     }
 
+    /// The device it is of.
+    pub(crate) fn node(&self) -> &str {
+        self.node
+    }
+
     /// RUN's answer (cryptsetup, on the path it is given) for the copy.
     /// Where there is none, or cryptsetup FAILED on it, for the source
     /// itself, if cryptsetup writes nothing there; else why it wasn't run.

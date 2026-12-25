@@ -1,0 +1,11 @@
+# file: mnt/t/l/back\134slash nl\012 cr\015 tab	 ÿ
+system.posix_acl_access=0sAgAAAAEABgD/////AgAHAAEAAAAEAAQA/////wgABACiDwAAEAAEAP////8gAAQA/////w==
+user.x=0sAP8=
+
+# file: mnt/t/l/plain
+user.a\075b\134c\012d=0sAQ==
+user.empty=0s
+
+# file: mnt/t/l/d
+system.posix_acl_default=0sAgAAAAEABwD/////BAAFAP////8IAAUABAAAABAABQD/////IAAFAP////8=
+

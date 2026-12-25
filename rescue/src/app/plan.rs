@@ -90,7 +90,12 @@ pub const NOT_IN_BACKUP: &str = "disk_not_in_backup";
 /// And `BOOT_AREA_MISSING`.
 /// `only_copy` and `zfs_stale_pool` also where that isn't known (`unread`,
 /// `undated`).
-pub const ACCEPT_EMPTY_CODES: &[&str] = &["only_copy", "fs_unrecognised", "zfs_stale_pool", BOOT_AREA_MISSING];
+/// `only_copy` is also for a disk here (`/dev/sda`) that isn't blank, where
+/// the backup names what bko-backup left out (`left_out`, QA 22).
+/// And `zfs_not_imported` (QA 2): a pool that wasn't imported when the dump
+/// was made (bko-backup's setup can leave one out); a yes restores without
+/// it.
+pub const ACCEPT_EMPTY_CODES: &[&str] = &["only_copy", "fs_unrecognised", "zfs_stale_pool", "zfs_not_imported", BOOT_AREA_MISSING];
 
 /// A boot area the backup has no copy of, as the dump couldn't read it or
 /// it was too big to keep (holt-json.md, "Plan problems"; the user's
@@ -112,6 +117,8 @@ pub enum Lack {
     Hidden,
     /// The same, but the backup has part of its files.
     HiddenPart,
+    /// Only directories of it were mounted (binds): the backup has those.
+    Part,
     /// It isn't one of the system's own partitions, all that a backup of that
     /// system has.
     OwnTree,
@@ -136,6 +143,7 @@ impl Lack {
             Some("unmounted") => Lack::UnmountedApart,
             Some("hidden") => Lack::Hidden,
             Some("hidden_part") => Lack::HiddenPart,
+            Some("part") => Lack::Part,
             Some("own_tree") => Lack::OwnTree,
             Some(_) => Lack::Unknown,
         }
@@ -383,10 +391,10 @@ pub struct Problem {
     pub os: Option<String>,
     /// `disk_not_in_backup`'s: what the backup has images of on `disks`.
     pub images: Vec<Image>,
-    /// `only_copy`'s, `fs_unrecognised`'s and `zfs_stale_pool`'s
-    /// (`ACCEPT_EMPTY_CODES`): the device, as `--accept-empty` takes it
-    /// (`sda3`, `VG/LV`).  `luks_unread`'s too, as
-    /// `--accept-luks-defaults` takes it.
+    /// `only_copy`'s, `fs_unrecognised`'s, `zfs_stale_pool`'s and
+    /// `zfs_not_imported`'s (`ACCEPT_EMPTY_CODES`): the device, as
+    /// `--accept-empty` takes it (`sda3`, `VG/LV`; `/dev/sda`, a disk here).
+    /// `luks_unread`'s too, as `--accept-luks-defaults` takes it.
     pub dev: Option<String>,
     /// `luks_unread`'s: false where `--accept-luks-defaults` can't make it.
     pub accept: Option<bool>,
@@ -408,9 +416,13 @@ pub struct Problem {
     /// `fs_unrecognised`'s: what names it (`fstab`, `mounted`,
     /// `backup_sources`).
     pub by: Option<String>,
+    /// `only_copy`'s for a disk here: what bko-backup left out, in words.
+    pub left_out: Option<String>,
     /// `zfs_stale_pool`'s: the pool's name (the imported pool's too).
+    /// `zfs_not_imported`'s: the pool's.
     pub pool: Option<String>,
-    /// `zfs_stale_pool`'s: the stale pool's GUID.
+    /// `zfs_stale_pool`'s: the stale pool's GUID.  `zfs_not_imported`'s:
+    /// the pool's.
     pub guid: Option<String>,
     /// `zfs_stale_pool`'s: the imported pool's GUID, the one the backup has.
     pub live_guid: Option<String>,
@@ -427,6 +439,9 @@ pub struct Problem {
     /// `only_copy`'s: it can't be told whether what is there is the one the
     /// dump found or one an earlier restore made.
     pub undated: bool,
+    /// `only_copy`'s, where it is of several LVs: each one's own, the first
+    /// being the one that the other fields are of.
+    pub lvs: Vec<Problem>,
     /// `BOOT_AREA_MISSING`'s: `esp`, `boot_code`, `mbr`, `gap` or
     /// `boot_areas`.
     pub what: Option<String>,
@@ -448,7 +463,7 @@ pub struct Image {
 }
 
 /// A plan problem from bko-holt's JSON (holt-json.md, "Plan problems").
-fn problem(p: &Value) -> Problem {
+pub(crate) fn problem(p: &Value) -> Problem {
     let disks = strs(p, "disks");
     // (One that doesn't say which disk it is on is on any of them.)
     let on = |i: &Value| Some(strs(i, "disks")).filter(|d| !d.is_empty()).unwrap_or_else(|| disks.clone());
@@ -472,6 +487,7 @@ fn problem(p: &Value) -> Problem {
         way: st(p, "way").filter(|w| !w.is_empty()),
         seed_of: st(p, "seed_of"),
         by: st(p, "by"),
+        left_out: st(p, "left_out"),
         pool: st(p, "pool"),
         guid: st(p, "guid"),
         live_guid: st(p, "live_guid"),
@@ -479,6 +495,7 @@ fn problem(p: &Value) -> Problem {
         container_at: st(p, "container_at"),
         unread: st(p, "unread"),
         undated: p.get_bool("undated") == Some(true),
+        lvs: p.arr_at(&["lvs"]).iter().map(problem).collect(),
         what: st(p, "what"),
         boots: st(p, "boots"),
         loader: p.get_bool("loader") == Some(true),
@@ -851,6 +868,12 @@ impl Status {
         self.resume_stages.first().is_some_and(|x| x == "open")
     }
 
+    /// And none of its runs wipes a disk or makes anything on one.
+    pub fn only_opens(&self) -> bool {
+        let makes = |x: &String| ["partition", "assemble", "format"].contains(&x.as_str());
+        self.opens() && !self.resume_stages.iter().any(makes)
+    }
+
     /// A stage is done only when status says `done` (any other word,
     /// known or not, isn't).
     pub fn done(&self, stage: &str) -> bool {
@@ -950,6 +973,11 @@ mod tests {
         assert!(st.go_on && st.opens() && st.work_found(), "{st:?}");
         assert_eq!(st.earlier, ["vdb"]);
         assert_eq!(st.resume_stages, ["open", "mount", "restore", "boot", "close"]);
+        assert!(st.only_opens());
+        for x in ["partition", "assemble", "format"] {
+            let st = read_status(&doc(&format!(r#"["open", "{x}", "close"]"#), t)).unwrap();
+            assert!(st.opens() && !st.only_opens(), "{x}");
+        }
         // The source's own disk is no evidence (J19), nor a disk without
         // the layout's table.
         let same = r#"[{"source": "vda", "node": "vdb", "ours": true, "same_identity": true, "recorded": false}]"#;
@@ -967,7 +995,7 @@ mod tests {
         // From a bko-holt before RT10o: no stages, next's way.
         let old = json::parse(r#"{"schema": 1, "next": "mount", "stages": [], "resume": {"go_on": true, "why": []}}"#).unwrap();
         let st = read_status(&old).unwrap();
-        assert!(st.go_on && !st.opens() && st.resume_stages.is_empty());
+        assert!(st.go_on && !st.opens() && !st.only_opens() && st.resume_stages.is_empty());
         // A stage this doesn't run: no Go on, and why.
         let st = read_status(&doc(r#"["open", "unlock", "close"]"#, t)).unwrap();
         assert!(!st.go_on && st.resume_stages.is_empty() && st.why_not[0].contains("(unlock)"), "{st:?}");

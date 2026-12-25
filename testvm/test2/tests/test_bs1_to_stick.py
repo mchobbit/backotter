@@ -164,6 +164,7 @@ internal_disk() {{ cat {t}/internal 2>/dev/null || echo nvme0n1; }}
 disk_of() {{ case $1 in /dev/sdy*) echo sdy ;; *) echo sdz ;; esac; }}
 DISK_SYS={t.resolve()}/sys
 STICK_SWITCH=${{STICK_SWITCH:-}}
+is_systemd_booted() {{ return 1; }}
 """ + "".join(common_function(f) for f in ("disk_serial", "stick_words", "find_stick", "same_bytes")))
         # g3's switch (bs1-stick-switch), which only STICK_SWITCH=yes runs.
         shutil.copy(BS1 / "bs1-stick-switch", self.here)

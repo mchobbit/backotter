@@ -776,7 +776,8 @@ other sessions' runs.
      ISO, and img-media. No `--builder`: Chopin and Czerny alone keep
      vms/freebsd15-builder ("Big and small hosts" above).
 7. **Binaries.** First run `testvm/promote-bins.sh --dry-run NAME`, then
-   `testvm/promote-bins.sh NAME`. This copies bko-bin, cmp-bin and holt-bin
+   `testvm/promote-bins.sh NAME`. This copies bko-bin, cmp-bin, holt-bin,
+   rescue-bin and backup-bin (bko-backup's bundle, when Chopin has one)
    from Chopin, each file checked by sha256. Then, for each round still in use,
    run `stick/build-round.sh --dist-only --dist-hosts NAME ROUND`. A
    SticTest2 run refuses a ROUND that a host in use lacks.

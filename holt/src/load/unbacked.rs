@@ -22,7 +22,8 @@
 //!     list A item 8, A27's md and LUKS exclusions).  So are, since
 //!     2026-12-24 (the user's calls), one that was mounted but that another
 //!     mount hid, or whose rest no backup has (its note is
-//!     load/covered.rs's), and on KDE Linux, Tiny Hat and Ubuntu Core one on
+//!     load/covered.rs's; since 2026-12-25 also where only a directory of it
+//!     was mounted, `partly_mounted`), and on KDE Linux, Tiny Hat and Ubuntu Core one on
 //!     the system's own disk that isn't of its tree, mounted or not, whatever
 //!     its type (`extra_partition`), in LUKS, on LVM or on md too, and what
 //!     load makes nothing of there (apart.rs);
@@ -38,6 +39,10 @@
 //!     LUKS or md, the container whose wipe erases it, a plan problem,
 //!     `zfs_stale_pool`, unless `--accept-empty` names its device
 //!     (`stale_pool_problems`, audit list A entry 6; review-today P-5);
+//!   - a ZFS pool that wasn't imported when the dump was made, nor another
+//!     of its name: a plan problem, `zfs_not_imported`, unless
+//!     `--accept-empty` names one of its devices (`pool_not_imported`); with
+//!     something else on one of them, no answer takes it;
 //!   - on an own-tree system, a whole other disk none of the tree is on: a
 //!     plan problem, as `SteamOS`'s (the user's call of 2026-12-03,
 //!     docs/design/steamos.md), with `--leave-out-disk` to leave it
@@ -48,13 +53,14 @@
 //!
 //! `SteamOS` has its own of both (load/steamos.rs `steamos_layout_problems`).
 //! An LV mounted nowhere has its own note (rawvol.rs `unmounted_lv_note`),
-//! and beside an own tree the same refusal; a mounted one left out of an own
+//! and the same refusal (`lost_lv`, `as_one`: the user, 2026-12-25); a mounted one left out of an own
 //! tree gets `unbacked_note`'s.  One that another mount hid, mounted but not
 //! read, is load/covered.rs's.  An ESP is left to the boot stage, which puts
 //! the boot loader back into it (an unmounted one is the rule on Proxmox,
 //! `TrueNAS` and a mirror's other ESPs), but for another system's beside an own
 //! tree (`extra_esp`); an fstab one that wasn't mounted is said by the dump,
-//! and one at /boot, whose kernels nothing puts back, here too.
+//! and one at /boot, whose kernels nothing puts back, here too.  What
+//! bko-backup left out has a question of its own (left_out.rs).
 
 use super::apart::{self, Apart, Holds};
 use super::codes::{Note, NoteCode, Problem, ProblemCode};
@@ -64,6 +70,7 @@ use super::target::{Mapping, System, TargetDisk};
 use super::{Options, Stage};
 use crate::blockdev::BlockDev;
 use crate::bytes::ByteSource;
+use crate::covered;
 use crate::json::{Obj, Value};
 use crate::other::Family;
 use crate::parttable::Table;
@@ -693,7 +700,7 @@ const YOUNG: u64 = 10_000;
 ///     one; a new one soon reaches that of a young one (`YOUNG`);
 ///   - bcachefs: its internal UUID, which format can't choose;
 ///   - NTFS and exFAT: load makes none;
-///   - what a filesystem beside an own tree is in or on: a member of an md
+///   - what a filesystem beside an own tree, or one `unmarked`, is in or on: a member of an md
 ///     array by the time that was made, a LUKS container by its `format_id`
 ///     unless KEPT (the dump kept its header, which load puts back), an LVM
 ///     physical volume by nothing;
@@ -982,7 +989,7 @@ pub(super) fn array_runs(layout: &Layout, src: &str) -> bool {
 /// on.  None for a LUKS header the dump kept (luksHeaderRestore puts the
 /// same header back, so an earlier restore's is not told apart from the
 /// source's), nor through LVM or another device-mapper target
-/// (vgcfgrestore puts the same metadata back).
+/// (vgcfgrestore puts the same metadata back): `unmarked`.
 fn marked_under(layout: &Layout, dev: &str, depth: usize) -> Vec<String> {
     let mut out = Vec::new();
     if is_leaf(layout, dev) {
@@ -1013,6 +1020,22 @@ fn marked_under(layout: &Layout, dev: &str, depth: usize) -> Vec<String> {
         return marked_under(layout, x, depth + 1);
     }
     out
+}
+
+/// Whether what tells an earlier restore's from the source's isn't there of the
+/// filesystem on SRC (`marked_under`): on an LV, or in a LUKS container on a
+/// disk or partition whose header the dump kept.  Then `only_copy` goes by what
+/// is under it (`held_of`), and may ask again after a restore (the user,
+/// 2026-12-25).  Not in a LUKS container on an LV; an own tree has its own rule.
+fn unmarked(layout: &Layout, src: &str) -> bool {
+    let kept = |x: &String| is_leaf(layout, x) && crate::luksheader::kept(&layout.v, x).is_some();
+    covered::tree_of(&layout.v).is_none()
+        && (lv_name(layout, src).is_some() || layout.slaves(src).iter().any(kept))
+}
+
+/// Whether `only_copy_problems` can refuse a filesystem on DEV.
+pub(crate) fn refusable(layout: &Layout, dev: &str) -> bool {
+    unmarked(layout, dev) || !marked_under(layout, dev, 0).is_empty()
 }
 
 /// Where `held_now` found a container: the target's device that holds it
@@ -1144,6 +1167,8 @@ pub enum Lack {
     /// Another mount hid it, or subvolumes of it, but the backup has others of
     /// its files.
     HiddenPart,
+    /// Only directories of it were mounted: the backup has those.
+    Part,
     /// It isn't of the system's own tree, which is all that a backup of that
     /// system ever has.
     OwnTree,
@@ -1155,6 +1180,7 @@ impl Lack {
             Self::Unmounted => "unmounted",
             Self::Hidden => "hidden",
             Self::HiddenPart => "hidden_part",
+            Self::Part => "part",
             Self::OwnTree => "own_tree",
         }
     }
@@ -1319,7 +1345,7 @@ fn held_of<'a>(
         lack => lack,
     };
     // In LUKS there, on LVM or on md, that is what a target shows.
-    let on = if beside {
+    let on = if beside || unmarked(layout, src) {
         under(layout, src)
     } else {
         vec![src.clone()]
@@ -1413,10 +1439,12 @@ fn held_of<'a>(
 /// 8, A27's md and LUKS exclusions) by the container under it
 /// (`marked_under`): refused where a target holds that container right now
 /// as the dump found it, made at the same time (`same_container`; an
-/// earlier restore's is made anew).  Not through LVM, nor in a LUKS
-/// container whose header the dump kept, nor for a LUKS header from a dump
-/// that doesn't say which luksFormat made it (`format_id`): the note alone.
-/// Beside an own tree those are refused too (`held_of`).
+/// earlier restore's is made anew).  On an LV, or in a LUKS container whose
+/// header the dump kept, by what is under it, which an earlier restore's has
+/// too (`unmarked`, `held_of`; the user, 2026-12-25): the text says so, and
+/// those on LVs are one problem (`as_one`).  Not in a LUKS container on an LV,
+/// nor for a LUKS header from a dump that doesn't say which luksFormat made it
+/// (`format_id`): the note alone.  Beside an own tree those are refused too.
 ///
 /// And a container the dump found closed, which load makes nothing on
 /// (BUILT's `closed`: a LUKS container no crypt device was open on, crypto-1;
@@ -1439,7 +1467,7 @@ pub(crate) fn only_copy_problems(
     mapping: &Mapping,
     built: &Built,
 ) -> Vec<Problem> {
-    let mut out = Vec::new();
+    let (mut out, mut lvs) = (Vec::new(), Vec::new());
     if built.unbacked.is_empty() && built.closed.is_empty() {
         return out;
     }
@@ -1454,6 +1482,9 @@ pub(crate) fn only_copy_problems(
     let apart = apart::all(layout);
     for x in &built.unbacked {
         let src = &x.dev;
+        if super::left_out::is(layout, src) {
+            continue;
+        }
         let holds = apart.iter().find(|a| a.dev == *src).map(|a| &a.holds);
         let names = names_of(layout, src);
         if names.iter().any(|n| opts.accept_empty.contains(n)) {
@@ -1470,7 +1501,8 @@ pub(crate) fn only_copy_problems(
         if !wipes && !FILLED.contains(&ty.as_str()) {
             continue;
         }
-        if disk_of(layout, src).is_none() && !beside_the_tree(layout, src) {
+        let unmarked = unmarked(layout, src);
+        if disk_of(layout, src).is_none() && !beside_the_tree(layout, src) && !unmarked {
             out.extend(c.and_then(|c| stacked_only_copy(layout, sys, &wiped, x, c)));
             continue;
         }
@@ -1504,14 +1536,101 @@ pub(crate) fn only_copy_problems(
             }
         };
         let mut p = x.problem(text, &dev, t, &ty);
-        match held {
+        match &held {
             Ok((_, is)) if !is.sure => p = p.with("undated", true),
             Ok(_) => {}
-            Err(why) => p = p.with("unread", why),
+            Err(why) => p = p.with("unread", why.as_str()),
         }
-        out.push(p);
+        if unmarked && lv_name(layout, src).is_some() {
+            let name = format!("{dev} ({ty}{label})");
+            lvs.push(LostLv { x, dev, name, on, held, p });
+        } else {
+            out.push(p);
+        }
     }
+    out.extend(as_one(lvs));
     out
+}
+
+/// An LV that `only_copy_problems` refuses.
+struct LostLv<'a> {
+    x: &'a Unbacked,
+    /// As `--accept-empty` takes it, and with its filesystem.
+    dev: String,
+    name: String,
+    /// The target, and what is there (`held_of`).
+    on: String,
+    held: Result<(String, Is), String>,
+    /// The problem, if it is the only one.
+    p: Problem,
+}
+
+/// The problems of LVS: one for all that a target holds, or may hold, alike,
+/// with the first one's fields, and each one's own problem in `lvs`.
+fn as_one(lvs: Vec<LostLv<'_>>) -> Vec<Problem> {
+    let how = |l: &LostLv<'_>| l.held.clone().map(|(_, is)| is);
+    let mut groups: Vec<Vec<LostLv<'_>>> = Vec::new();
+    for l in lvs {
+        match groups.iter_mut().find(|g| how(&g[0]) == how(&l)) {
+            Some(g) => g.push(l),
+            None => groups.push(vec![l]),
+        }
+    }
+    let one = |g: Vec<LostLv<'_>>| match g.as_slice() {
+        [only] => only.p.clone(),
+        all => {
+            let own = all.iter().map(|l| l.p.to_json()).collect();
+            let text = lvs_text(all);
+            Problem { text, ..all[0].p.clone() }.with("lvs", Value::Arr(own))
+        }
+    };
+    groups.into_iter().map(one).collect()
+}
+
+/// What the problem of LVS, several, says.
+fn lvs_text(lvs: &[LostLv<'_>]) -> String {
+    let each = |of: &dyn Fn(&LostLv<'_>) -> String| {
+        let mut all: Vec<String> = Vec::new();
+        for l in lvs.iter().map(of) {
+            if !all.contains(&l) {
+                all.push(l);
+            }
+        }
+        all
+    };
+    // (What to do for each but one mounted nowhere: that is said of all.)
+    let why = |l: &LostLv<'_>| match &l.x.way {
+        Some(way) if l.x.lack != Lack::Unmounted => format!("{} ({way})", l.x.why),
+        _ => l.x.why.clone(),
+    };
+    let list = each(&why).into_iter().map(|w| {
+        let names = lvs.iter().filter(|l| why(l) == w);
+        let names: Vec<&str> = names.map(|l| l.name.as_str()).collect();
+        let each = if names.len() > 1 { ", each" } else { "" };
+        format!("{}{each}: {w}", names.join(", "))
+    });
+    let list = list.collect::<Vec<_>>().join("; ");
+    let on = each(&|l| l.on.clone()).join(" and ");
+    let flags = each(&|l| format!("--accept-empty {}", l.dev)).join(" ");
+    let what = format!("{} LVs with files that no backup has", lvs.len());
+    let is = match &lvs[0].held {
+        Ok((_, is)) => is,
+        Err(why) => {
+            return format!(
+                "{why}, so it isn't known whether {what} are still on {on}: {list}; copy off what can still be read of {on}, or restore onto another disk, or give {flags} to restore without those files"
+            );
+        }
+    };
+    let (says, be) = if is.sure {
+        (is.says, "is")
+    } else {
+        (" (or ones that a restore has made there since: it doesn't show which)", "may be")
+    };
+    let at = each(&|l| l.held.as_ref().map_or(String::new(), |(at, _)| at.clone()));
+    format!(
+        "{what} are on {} right now{says}: {list}; this {be} the only copy of those files, and the restore would erase them; mount those that are this system's own, then dump and back up again (or copy off what they hold) before restoring onto {on}, or give {flags} to restore without those files",
+        at.join(" and ")
+    )
 }
 
 /// `only_copy_problems`' problem for X, a filesystem C on an md array or in a
@@ -1979,20 +2098,32 @@ fn stacked_stale_problem(
 impl Builder<'_> {
     /// Whether --accept-empty's DEV names a filesystem format makes anew
     /// that `only_copy` may refuse: it was mounted nowhere when the dump was
-    /// made, or another mount hid it, or it is an `extra_partition`, by any of
-    /// `names_of`; or a container the dump found closed, or a btrfs's seed
-    /// device (load/seeds.rs).
+    /// made, or only in part, or another mount hid it, or it is an `extra_partition`, by any of
+    /// `names_of`, as is one that is `unmarked`; or a container the dump found
+    /// closed, or a btrfs's seed device (load/seeds.rs).
     pub(crate) fn accepts_unbacked(&self, dev: &str) -> bool {
-        self.layout.content(dev).is_some_and(|c| {
-            let ty = s(c, "type").unwrap_or_default();
-            let hidden = || {
-                (LEFT_EMPTY.contains(&ty.as_str()) || FILLED.contains(&ty.as_str()))
-                    && !marked_under(self.layout, dev, 0).is_empty()
-                    && self.is_hidden(dev)
-            };
-            let lost = self.unbacked(dev, c);
-            lost.is_some_and(|(_, _, mounted)| !mounted) || hidden()
-        }) || self.closed_container(dev)
+        let lost = |n: &str| {
+            self.layout.content(n).is_some_and(|c| {
+                let ty = s(c, "type").unwrap_or_default();
+                let hidden = || {
+                    (LEFT_EMPTY.contains(&ty.as_str()) || FILLED.contains(&ty.as_str()))
+                        && refusable(self.layout, n)
+                        && (self.is_hidden(n) || self.partly_mounted(n).is_some())
+                };
+                let lost = self.unbacked(n, c);
+                lost.is_some_and(|(_, _, mounted)| !mounted)
+                    || self.lost_lv(n, c).is_some()
+                    || hidden()
+            })
+        };
+        let dms = self.layout.arr(&["storage", "dm_devices"]).iter();
+        let mut dms = dms.filter_map(|d| d.get_str("name"));
+        let named = |n: &str| {
+            unmarked(self.layout, n) && names_of(self.layout, n).iter().any(|x| x == dev)
+        };
+        lost(dev)
+            || dms.any(|n| named(n) && !self.is_raw_volume(n) && lost(n))
+            || self.closed_container(dev)
             || self.accepts_beside(dev)
             || super::seeds::is_seed(&self.layout.v, dev)
     }
@@ -2054,6 +2185,53 @@ impl Builder<'_> {
             "crypto_LUKS" => (leaf || md) && !on("dm_devices", true),
             "linux_raid_member" => leaf && !on("md_arrays", false) && !array_runs(self.layout, src),
             _ => false,
+        }
+    }
+
+    /// Pool NAME of label record P, which wasn't imported when the dump was
+    /// made (WHY), nor was another of its name: a plan problem unless
+    /// --accept-empty names one of its devices, then a note; a destroyed one
+    /// too.  (One with something else on a device has no way through:
+    /// `label_taken`.)  Nothing is made on its devices, so status's close check
+    /// doesn't look for its label there (`Built::zfs_set_aside`).
+    pub(crate) fn pool_not_imported(&mut self, p: &Value, name: &str, why: &str) {
+        let on: Vec<String> = p
+            .get("member_devices")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        let devs = on.join(", ");
+        let asked: Vec<String> = on
+            .iter()
+            .filter(|d| self.opts.accept_empty.contains(d))
+            .cloned()
+            .collect();
+        if asked.is_empty() {
+            let dev = on.first().map_or("", String::as_str);
+            self.coded(
+                Problem::new(
+                    ProblemCode::ZfsNotImported,
+                    format!(
+                        "{why}: no backup has what is in it, and load would make nothing on {devs}; import it, then dump and back up again, or give --accept-empty {dev} to restore without it, {devs} left empty"
+                    ),
+                )
+                .with("dev", dev)
+                .with("pool", name)
+                .with("guid", s(p, "pool_guid").unwrap_or_default()),
+            );
+            return;
+        }
+        self.accepted.extend(asked);
+        self.notes.push(format!(
+            "--accept-empty: ZFS pool {name} (on {devs}) isn't made again: it wasn't imported when the dump was made, so no backup has what was in it, and whatever the target holds there is erased"
+        ));
+        for d in on {
+            if !self.zfs_set_aside.contains(&d) {
+                self.zfs_set_aside.push(d);
+            }
         }
     }
 
@@ -2298,6 +2476,31 @@ impl Builder<'_> {
         lv_name(self.layout, src)
     }
 
+    /// SRC, if it is an LV with a filesystem C that load makes, or leaves empty,
+    /// and that was mounted nowhere when the dump was made; not a Qubes volatile
+    /// volume, a snapshot (its origin at another time), nor a layer of an LV.
+    pub(crate) fn lost_lv(&self, src: &str, c: &Value) -> Option<Unbacked> {
+        let ty = s(c, "type")?;
+        let name = self.lv_name(src)?;
+        let (vg, lv) = name.split_once('/')?;
+        let layer = |n: &str| self.layout.device(n).and_then(|d| d.str_at(&["dm", "lv_layer"]));
+        let snapshot = || self.layout.slaves(src).iter().any(|x| layer(x) == Some("cow"));
+        let is_one = (FILLED.contains(&ty.as_str()) || LEFT_EMPTY.contains(&ty.as_str()))
+            && unmarked(self.layout, src)
+            && self.names.dev(src).is_some()
+            && layer(src).is_none()
+            && !snapshot()
+            && !self.has_files(src, c)
+            && !self.volatile(vg, lv);
+        is_one.then(|| {
+            Unbacked::nowhere(
+                self.layout,
+                src,
+                "it was mounted nowhere when the dump was made (a running container's is mounted in the container alone)",
+            )
+        })
+    }
+
     /// Whether an LV is among DEVS, a filesystem's devices.
     fn on_lv(&self, devs: &[String]) -> bool {
         devs.iter().any(|n| self.lv_name(n).is_some())
@@ -2319,6 +2522,7 @@ impl Builder<'_> {
     /// a btrfs of several: a mounted one with an LV among them is said once,
     /// the others named.  Of an NTFS or exFAT format says it itself.
     pub(crate) fn unbacked_note(&mut self, src: &str, c: &Value) {
+        self.unbacked.extend(self.partly_mounted(src));
         if s(c, "type").is_some_and(|t| LEFT_EMPTY.contains(&t.as_str())) {
             self.unbacked.extend(Unbacked::beside(self.layout, src));
             return;
@@ -2420,5 +2624,26 @@ impl Builder<'_> {
             n = n.with("mount", file.as_str());
         }
         self.coded_note(n);
+    }
+
+    /// SRC, if only directories of its filesystem were mounted when the dump was
+    /// made (`covered::only_parts`; the dump warns of it: `part_warnings`).  Its
+    /// note is load/unlisted.rs's.
+    fn partly_mounted(&self, src: &str) -> Option<Unbacked> {
+        let parts = covered::only_parts(&self.dumped.v, src, self.is_hidden(src));
+        parts.first()?;
+        Some(Unbacked {
+            dev: src.to_string(),
+            mount: fstab_line(self.layout, src).1,
+            lack: Lack::Part,
+            why: format!(
+                "it was mounted {} when the dump was made, and the files beside that nowhere, so no backup of files has those",
+                covered::parts_at(&parts)
+            ),
+            copy: "their only copy",
+            then: "erase them".to_string(),
+            way: Some("mount it whole".to_string()),
+            accepted: "without them",
+        })
     }
 }

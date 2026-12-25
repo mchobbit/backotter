@@ -83,6 +83,12 @@ while read -r kind name; do
              rm -f "$f" ;;
         loop) losetup -d "$name" || die "could not detach $name" ;;
         nbd) wait_detach "$name" ;;
+# t2-only: luks-vm
+        # The helper VM a LUKS volume was opened in (vm-mount's open_luks,
+        # vm-luks-vm), once its export's nbd device (the line after it) is
+        # detached: the helper powered off, its forward stopped, its DIR gone.
+        luksvm) "$(dirname "$(realpath "$0")")/vm-luks-vm" close "$name" || die "could not stop the helper VM of $name" ;;
+# t2-only-end
     esac
 done < <(tail -n +2 "$state" | tac)
 dev=$(head -n 1 "$state")

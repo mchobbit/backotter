@@ -1,0 +1,1554 @@
+//! The rustic-bko driver (docs/design/bko-backup.md, build step BB2):
+//! every call bko-backup makes to the bundle's rustic-bko, as a child
+//! process (decision 3), never linked.
+//!
+//! - Every call gets the empty `-P` profile (made here, in the run's
+//!   private directory), `--no-progress`, the password file and the
+//!   cache (`--cache-dir`, or `--no-cache`: every `check`, which with a
+//!   cache would compare it with itself).
+//! - The repository goes in `RUSTIC_REPOSITORY`, never on argv (no `-r`),
+//!   so a REST login's URL, password included, stays out of `ps`; the
+//!   login's password is filtered out of rustic-bko's standard error
+//!   (redact.rs, bs1-rustic's filter ported).
+//! - `RUSTIC_STRICT_EXIT=true` on every call: a backup that couldn't read
+//!   everything exits 3 with its snapshot saved; an interrupt exits 130.
+//! - The environment is only that (and `PATH`, `LC_ALL=C`): the caller's
+//!   `RUSTIC_*` and `RESTIC_*` variables never reach it.
+//! - Version gate: `backup --help` must offer `--add-file`.
+//! - On a local repository a pack counts as damaged only while the drive
+//!   answers, and one a check couldn't read is read once more (local.rs).
+//!
+//! Each call's standard error goes, filtered, to the log the driver is
+//! given, under the command line it ran.
+
+pub mod argv;
+pub mod exec;
+pub mod local;
+pub mod parse;
+pub mod redact;
+
+pub use argv::{AddFile, Backup, Cache, Glob, ReadData, TagChange, UNCHECKED};
+pub use exec::End;
+pub use parse::{Findings, PackFinding, PackTrouble, PruneSaid, RepoConfig, Snapshot};
+
+use exec::{Call, Ran};
+use local::{Drive, LocalDrive, PackRead};
+use redact::Redactor;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// The empty profile's name in the run's private directory (as bko-holt
+/// load's, load/archprofile.rs).
+pub const PROFILE: &str = "archiver-profile.toml";
+
+/// The packs a check reads by name, listed in the run's private directory
+/// (`Rustic::check`, when the trees can't be walked).
+const BY_NAME: &str = "packs-by-name";
+
+/// The children's `PATH`.
+pub const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// How long a probe (`cat config`) may take: rustic-bko's REST backend
+/// retries a server it can't reach for about 31 s before it gives up.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(180);
+/// `snapshots_after_stop`'s time limit, and that of all the calls after
+/// `Rustic::after_stop` together: a stopped run doesn't wait long.
+pub const AFTER_STOP: Duration = Duration::from_secs(60);
+
+const KIB: u64 = 1024;
+const MIB: u64 = 1024 * KIB;
+
+/// A REST login's URL, password included: held, never shown.
+pub struct Secret(String);
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        bko_holt::recovery::zeroize_string(&mut self.0);
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", crate::state::without_password(&self.0))
+    }
+}
+
+/// Where the repository is.
+#[derive(Debug)]
+pub enum Repo {
+    /// A directory (on the target drive, mounted).
+    Local(PathBuf),
+    /// A rest-server URL with no password (none, or a login whose
+    /// password the server doesn't ask for).
+    Rest(String),
+    /// A rest-server URL with its login's password, read from the 0600
+    /// file `rest-url` (Secrets).
+    RestLogin(Secret),
+}
+
+impl Repo {
+    /// # Errors
+    ///
+    /// PATH isn't absolute and UTF-8.
+    pub fn local(path: impl Into<PathBuf>) -> Result<Self, String> {
+        let path = path.into();
+        match path.to_str() {
+            Some(s) if s.starts_with('/') && !s.chars().any(char::is_control) => {
+                Ok(Repo::Local(path))
+            }
+            _ => Err(format!(
+                "the repository {}: not an absolute path",
+                path.display()
+            )),
+        }
+    }
+
+    /// # Errors
+    ///
+    /// URL isn't a rest-server URL, or holds a password.
+    pub fn rest(url: &str) -> Result<Self, String> {
+        crate::config::rest_url_ok(url, false)?;
+        Ok(Repo::Rest(url.to_string()))
+    }
+
+    /// URL, a login's without its password, with that password, PW (as
+    /// typed, not percent-encoded): setup's, before `rest-url` is written.
+    ///
+    /// # Errors
+    ///
+    /// URL isn't a rest-server URL with a login, or holds a password.
+    pub fn rest_with_password(url: &str, pw: &str) -> Result<Self, String> {
+        crate::config::rest_url_ok(url, false)?;
+        let full = crate::state::with_password(url, pw).ok_or("no login's user name in it")?;
+        let full = Secret(full);
+        crate::config::rest_url_ok(&full.0, true)?;
+        Ok(Repo::RestLogin(full))
+    }
+
+    /// The same repository again, for another driver.
+    #[must_use]
+    pub fn again(&self) -> Self {
+        match self {
+            Repo::Local(p) => Repo::Local(p.clone()),
+            Repo::Rest(u) => Repo::Rest(u.clone()),
+            Repo::RestLogin(s) => Repo::RestLogin(Secret(s.0.clone())),
+        }
+    }
+
+    /// The bytes of the state's `rest-url` file, for a REST login.
+    pub fn rest_url_bytes(&self) -> Option<Vec<u8>> {
+        match self {
+            Repo::RestLogin(s) => Some(format!("{}\n", s.0).into_bytes()),
+            Repo::Local(_) | Repo::Rest(_) => None,
+        }
+    }
+
+    /// The URL in FILE (the state's `rest-url`: the tool's own, 0600).
+    ///
+    /// # Errors
+    ///
+    /// FILE isn't such a file, or doesn't hold a rest-server URL.
+    pub fn rest_login(file: &Path) -> Result<Self, String> {
+        let (Some(dir), Some(name)) = (file.parent(), file.file_name().and_then(|n| n.to_str()))
+        else {
+            return Err(format!("{}: not a file's path", file.display()));
+        };
+        let mut text = crate::state::read_own(dir, name, 4096)?
+            .ok_or_else(|| format!("{} isn't there", file.display()))?;
+        let url = Secret(text.trim_end_matches('\n').to_string());
+        bko_holt::recovery::zeroize_string(&mut text);
+        crate::config::rest_url_ok(&url.0, true).map_err(|e| format!("{}: {e}", file.display()))?;
+        Ok(Repo::RestLogin(url))
+    }
+
+    /// As it may be shown (no password).
+    pub fn shown(&self) -> String {
+        match self {
+            Repo::Local(p) => p.display().to_string(),
+            Repo::Rest(u) => u.clone(),
+            Repo::RestLogin(s) => format!("{s:?}"),
+        }
+    }
+
+    /// `RUSTIC_REPOSITORY`'s value.  A directory goes as `local:PATH`:
+    /// rustic takes what comes before a location's first ':' as its
+    /// backend, so a path with a ':' in it (a drive label's) would
+    /// otherwise name no backend.
+    fn value(&self) -> String {
+        match self {
+            Repo::Local(p) => format!("local:{}", p.to_string_lossy()),
+            Repo::Rest(u) => u.clone(),
+            Repo::RestLogin(s) => s.0.clone(),
+        }
+    }
+}
+
+/// A call that didn't do its job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failed {
+    /// The command, e.g. `backup`, `cat config`.
+    pub what: String,
+    /// How it ended; None when it wasn't run (its arguments refused, or
+    /// it couldn't be started).
+    pub end: Option<End>,
+    /// What it said about it (its standard error's telling line), or why
+    /// it wasn't run.
+    pub said: String,
+    /// Its standard error's last lines, filtered.
+    pub tail: Vec<String>,
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.end {
+            Some(e) if self.said.is_empty() => write!(f, "rustic-bko {} {e}", self.what),
+            Some(e) => write!(f, "rustic-bko {} {e}: {}", self.what, self.said),
+            None => write!(f, "rustic-bko {}: {}", self.what, self.said),
+        }
+    }
+}
+
+impl Failed {
+    fn refused(what: &str, why: impl Into<String>) -> Self {
+        Failed {
+            what: what.to_string(),
+            end: None,
+            said: why.into(),
+            tail: Vec::new(),
+        }
+    }
+
+    fn of(what: &str, ran: &Ran) -> Self {
+        let n = ran.stderr.len();
+        let mut said = parse::last_word(&ran.stderr);
+        if parse::says_no_room(&ran.stderr) {
+            // (Its message names the file alone, the cause far below it.)
+            said = format!("{NO_ROOM} ({said})");
+        }
+        Failed {
+            what: what.to_string(),
+            end: Some(ran.end),
+            said,
+            tail: ran.stderr[n.saturating_sub(40)..].to_vec(),
+        }
+    }
+
+    /// Whether rustic-bko was interrupted (strict exit's 130, killed by
+    /// SIGINT or SIGTERM, or stopped by the stop flag).
+    pub fn interrupted(&self) -> bool {
+        matches!(
+            self.end,
+            Some(End::Exit(130) | End::Signal(2 | 15) | End::Stopped)
+        )
+    }
+
+    /// Whether the run's watch of its snapshots stopped rustic-bko.
+    pub fn halted(&self) -> bool {
+        self.end == Some(End::Halted)
+    }
+
+    /// Whether there was no room left to write in the repository
+    /// (`parse::says_no_room`).
+    pub fn no_room(&self) -> bool {
+        self.said.starts_with(NO_ROOM)
+    }
+}
+
+/// `Failed::said`'s start when the repository's drive or server is full.
+const NO_ROOM: &str = "no room left on the backup drive or server";
+
+/// A backup that saved its snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Saved {
+    pub snapshot: Snapshot,
+    /// rustic-bko exited 3 for files, directories or metadata it couldn't
+    /// read, left out (Run step 9: listed, the run partial).  Not when
+    /// every warning it gave was about its parent (`parse::is_parent_
+    /// warning`: blobs a damaged pack took out of the index, the file read
+    /// again whole), which rustic-bko 0.12.0+backotter.10 counts as
+    /// incomplete too though nothing is missing.
+    pub partial: bool,
+    /// Its `[WARN]` lines but the parent's: what it couldn't read
+    /// (bko-stick-backup's `unreadable_list` reads these), the first
+    /// `parse::MAX_LISTED`.
+    pub warnings: Vec<String>,
+    /// Such `[WARN]` lines counted but not listed.
+    pub warnings_left_out: usize,
+    /// `[WARN]` lines about the parent (counted, each in the log).
+    pub parent_warnings: usize,
+}
+
+impl Saved {
+    /// How many entries it said it couldn't read (`partial:N`).
+    pub fn unreadable(&self) -> usize {
+        self.warnings.len() + self.warnings_left_out
+    }
+}
+
+/// A check's result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checked {
+    /// rustic-bko found nothing wrong.
+    pub passed: bool,
+    pub findings: Findings,
+}
+
+/// What `dump` gave.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Dumped {
+    Bytes(Vec<u8>),
+    /// The path isn't in the snapshot.
+    NotInTree,
+}
+
+/// What a probe of the repository (`cat config`) found (Targets: "its
+/// errors sorted").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    /// There, and the password opens it.
+    Opens(RepoConfig),
+    /// There, and the password opens none of its keys.
+    WrongPassword,
+    /// No repository config: nothing there; or, on a REST server, any
+    /// answer to `HEAD config` but a success, a refused login (401, 403)
+    /// and a server error (500) included: rustic-bko
+    /// 0.12.0+backotter.8's REST backend can't tell them apart.
+    NoConfig,
+    /// The server couldn't be reached (refused, no route or name, TLS),
+    /// or the probe took over `PROBE_TIMEOUT`.
+    Unreachable(String),
+    /// Anything else.
+    Failed(Failed),
+}
+
+/// The driver: one rustic-bko, one repository, one password.
+pub struct Rustic {
+    exe: PathBuf,
+    globals: argv::Globals,
+    repo: Repo,
+    /// The drive a local repository is on.
+    drive: Option<Box<dyn Drive>>,
+    redactor: Redactor,
+    log: Option<std::fs::File>,
+    stop: Option<&'static AtomicBool>,
+    halt: Option<&'static AtomicBool>,
+    /// When the calls after `after_stop` end.
+    until: Option<Instant>,
+}
+
+impl std::fmt::Debug for Rustic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rustic")
+            .field("exe", &self.exe)
+            .field("globals", &self.globals)
+            .field("repo", &self.repo.shown())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Rustic {
+    /// The driver for EXE (the bundle's rustic-bko), its empty profile
+    /// made in `WORK_DIR` (the run's private directory, made 0700 when it
+    /// isn't there; its parent must be), `PASSWORD_FILE` read by rustic-bko
+    /// (never here), REPO and CACHE.
+    ///
+    /// # Errors
+    ///
+    /// A path that can't be given, or the profile can't be made.
+    pub fn new(
+        exe: impl Into<PathBuf>,
+        work_dir: &Path,
+        password_file: impl Into<PathBuf>,
+        repo: Repo,
+        cache: Cache,
+    ) -> Result<Self, String> {
+        let exe = exe.into();
+        if !exe.is_absolute() {
+            return Err(format!(
+                "rustic-bko {}: not an absolute path",
+                exe.display()
+            ));
+        }
+        crate::state::write_file(work_dir, PROFILE, b"")?;
+        let globals = argv::Globals {
+            profile: work_dir.join(PROFILE),
+            password_file: password_file.into(),
+            cache,
+        };
+        globals.args()?;
+        let drive: Option<Box<dyn Drive>> = match &repo {
+            Repo::Local(p) => Some(Box::new(LocalDrive::new(p.clone()))),
+            Repo::Rest(_) | Repo::RestLogin(_) => None,
+        };
+        let mut red = Redactor::new();
+        if let Repo::RestLogin(s) = &repo {
+            if let Some(pw) = redact::url_password(&s.0) {
+                red.learn_url_password(pw);
+            }
+        }
+        Ok(Rustic {
+            exe,
+            globals,
+            repo,
+            drive,
+            redactor: red,
+            log: None,
+            stop: None,
+            halt: None,
+            until: None,
+        })
+    }
+
+    /// Every call's command line and filtered standard error go to LOG
+    /// from now on.
+    pub fn log_to(&mut self, log: std::fs::File) {
+        self.log = Some(log);
+    }
+
+    /// Every call from now on is stopped (SIGTERM, then SIGKILL after
+    /// `exec::GRACE`), or not started, once FLAG is set: bko-backup's
+    /// SIGTERM, SIGINT and SIGHUP handlers set it (Run step 0), so the
+    /// exit path finds rustic-bko gone before it unmounts the tree.  The
+    /// call then fails `interrupted`.
+    pub fn stop_on(&mut self, flag: &'static AtomicBool) {
+        self.stop = Some(flag);
+    }
+
+    /// The stop flag stops no call from now on; all of them together end
+    /// within `AFTER_STOP`: the tags a stopped run still has to write.
+    pub fn after_stop(&mut self) {
+        self.stop = None;
+        self.until = Some(Instant::now() + AFTER_STOP);
+    }
+
+    /// Every call from now on is stopped as by `stop_on`, or not started,
+    /// once FLAG is set (the run's watch of its LVM snapshots, during the
+    /// backup alone; None: no longer).  The call then fails `halted`.
+    pub fn halt_on(&mut self, flag: Option<&'static AtomicBool>) {
+        self.halt = flag;
+    }
+
+    /// The drive of a local repository is asked through D from now on.
+    pub fn on_drive(&mut self, d: Box<dyn Drive>) {
+        if matches!(self.repo, Repo::Local(_)) {
+            self.drive = Some(d);
+        }
+    }
+
+    /// The cache the calls use from now on (`check` uses none); the one
+    /// they used.
+    pub fn use_cache(&mut self, cache: Cache) -> Cache {
+        std::mem::replace(&mut self.globals.cache, cache)
+    }
+
+    pub fn repo(&self) -> &Repo {
+        &self.repo
+    }
+
+    pub fn exe(&self) -> &Path {
+        &self.exe
+    }
+
+    fn env(&self, with_repo: bool) -> Vec<(String, String)> {
+        let mut env = vec![
+            ("PATH".to_string(), PATH.to_string()),
+            ("LC_ALL".to_string(), "C".to_string()),
+        ];
+        if with_repo {
+            env.push(("RUSTIC_STRICT_EXIT".to_string(), "true".to_string()));
+            env.push(("RUSTIC_REPOSITORY".to_string(), self.repo.value()));
+        }
+        env
+    }
+
+    /// The argv a call runs with: the globals, then ARGS.
+    ///
+    /// # Errors
+    ///
+    /// The globals can't be given, or the whole holds a word of
+    /// `argv::NEVER`.
+    pub fn argv(&self, args: &[String]) -> Result<Vec<String>, String> {
+        let mut a = if args.first().is_some_and(|c| c == "check") {
+            let none = argv::Globals {
+                cache: Cache::None,
+                ..self.globals.clone()
+            };
+            none.args()?
+        } else {
+            self.globals.args()?
+        };
+        a.extend(args.iter().cloned());
+        if let Some(bad) = argv::forbidden(&a) {
+            return Err(format!("{bad:?} never goes on rustic-bko's command line"));
+        }
+        Ok(a)
+    }
+
+    /// Runs ARGS (after the globals, unless BARE: `--help`, `--version`)
+    /// to its end, however it ends.
+    fn run(
+        &self,
+        what: &str,
+        args: Result<Vec<String>, String>,
+        bare: bool,
+        max: u64,
+        timeout: Option<Duration>,
+    ) -> Result<Ran, Failed> {
+        self.run_with(what, args, bare, max, timeout, &mut |_| {})
+    }
+
+    /// `run`, each filtered standard error line also given to EACH.
+    fn run_with(
+        &self,
+        what: &str,
+        args: Result<Vec<String>, String>,
+        bare: bool,
+        max: u64,
+        timeout: Option<Duration>,
+        each: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<Ran, Failed> {
+        self.run_call(what, args, bare, max, timeout, self.stop, each)
+    }
+
+    /// `run_with`, stopped by STOP (None: not by the stop flag).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "run_with's, and the flag that stops it"
+    )]
+    fn run_call(
+        &self,
+        what: &str,
+        args: Result<Vec<String>, String>,
+        bare: bool,
+        max: u64,
+        timeout: Option<Duration>,
+        stop: Option<&'static AtomicBool>,
+        each: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<Ran, Failed> {
+        let args = args.map_err(|e| Failed::refused(what, e))?;
+        let argv = if bare {
+            args
+        } else {
+            self.argv(&args).map_err(|e| Failed::refused(what, e))?
+        };
+        let left = self
+            .until
+            .map(|u| u.saturating_duration_since(Instant::now()));
+        let mut env = self.env(!bare);
+        let ran = exec::run(
+            &Call {
+                exe: &self.exe,
+                argv: &argv,
+                env: &env,
+                stdout_max: max,
+                timeout: timeout.into_iter().chain(left).min(),
+                redactor: &self.redactor,
+                stop,
+                halt: self.halt,
+                log: self.log.as_ref(),
+                kill: true,
+            },
+            each,
+        );
+        for (_, v) in &mut env {
+            bko_holt::recovery::zeroize_string(v);
+        }
+        ran.map_err(|e| Failed::refused(what, e))
+    }
+
+    /// `run`, which must exit 0.
+    fn ok(&self, what: &str, args: Result<Vec<String>, String>, max: u64) -> Result<Ran, Failed> {
+        let ran = self.run(what, args, false, max, None)?;
+        if ran.end == End::Exit(0) {
+            Ok(ran)
+        } else {
+            Err(Failed::of(what, &ran))
+        }
+    }
+
+    /// `rustic-bko --version`'s first line.
+    ///
+    /// # Errors
+    ///
+    /// It didn't run, or said nothing.
+    pub fn version(&self) -> Result<String, Failed> {
+        let ran = self.run(
+            "--version",
+            Ok(vec!["--version".into()]),
+            true,
+            64 * KIB,
+            Some(Duration::from_secs(60)),
+        )?;
+        let out = String::from_utf8_lossy(&ran.stdout);
+        match (ran.end, out.lines().next()) {
+            (End::Exit(0), Some(l)) if !l.trim().is_empty() => Ok(l.trim().to_string()),
+            _ => Err(Failed::of("--version", &ran)),
+        }
+    }
+
+    /// The version gate (decision 3): `backup --help` must offer
+    /// `--add-file`.  Its version line.
+    ///
+    /// # Errors
+    ///
+    /// It doesn't, or doesn't run.
+    pub fn gate(&self) -> Result<String, Failed> {
+        let version = self.version()?;
+        let ran = self.run(
+            "backup --help",
+            Ok(vec!["backup".into(), "--help".into()]),
+            true,
+            4 * MIB,
+            Some(Duration::from_secs(60)),
+        )?;
+        if ran.end != End::Exit(0) {
+            return Err(Failed::of("backup --help", &ran));
+        }
+        if !parse::has_add_file(&String::from_utf8_lossy(&ran.stdout)) {
+            return Err(Failed::refused(
+                "backup --help",
+                format!(
+                    "{version} has no --add-file, which every backup needs to carry its own layout"
+                ),
+            ));
+        }
+        Ok(version)
+    }
+
+    /// `init`: a new repository; its config.
+    ///
+    /// # Errors
+    ///
+    /// rustic-bko's.
+    pub fn init(&self) -> Result<RepoConfig, Failed> {
+        self.ok("init", Ok(vec!["init".into()]), MIB)?;
+        self.cat_config()
+    }
+
+    /// `cat config`.
+    ///
+    /// # Errors
+    ///
+    /// rustic-bko's, or a config it can't be read from.
+    pub fn cat_config(&self) -> Result<RepoConfig, Failed> {
+        let ran = self.ok(
+            "cat config",
+            Ok(vec!["cat".into(), "config".into()]),
+            64 * KIB,
+        )?;
+        parse::repo_config(&String::from_utf8_lossy(&ran.stdout))
+            .map_err(|e| Failed::refused("cat config", e))
+    }
+
+    /// Whether the repository is there and opens (Targets: probed at
+    /// setup and each run).
+    pub fn probe(&self) -> Probe {
+        let ran = match self.run(
+            "cat config",
+            Ok(vec!["cat".into(), "config".into()]),
+            false,
+            64 * KIB,
+            Some(PROBE_TIMEOUT),
+        ) {
+            Ok(r) => r,
+            Err(f) => return Probe::Failed(f),
+        };
+        match ran.end {
+            End::Exit(0) => match parse::repo_config(&String::from_utf8_lossy(&ran.stdout)) {
+                Ok(c) => Probe::Opens(c),
+                Err(e) => Probe::Failed(Failed::refused("cat config", e)),
+            },
+            End::TimedOut => {
+                Probe::Unreachable(format!("no answer in {} s", PROBE_TIMEOUT.as_secs()))
+            }
+            _ if parse::says_no_config(&ran.stderr) => Probe::NoConfig,
+            _ if parse::says_wrong_password(&ran.stderr) => Probe::WrongPassword,
+            _ if parse::says_unreachable(&ran.stderr) => {
+                let why = ran
+                    .stderr
+                    .iter()
+                    .rev()
+                    .find(|l| l.contains("error sending request"))
+                    .map_or_else(|| parse::last_word(&ran.stderr), |l| l.trim().to_string());
+                Probe::Unreachable(why)
+            }
+            _ => Probe::Failed(Failed::of("cat config", &ran)),
+        }
+    }
+
+    /// `snapshots --json`: every snapshot, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// rustic-bko's, or a list it can't be read from.
+    pub fn snapshots(&self) -> Result<Vec<Snapshot>, Failed> {
+        let ran = self.ok(
+            "snapshots",
+            Ok(vec!["snapshots".into(), "--json".into()]),
+            256 * MIB,
+        )?;
+        parse::snapshots(&String::from_utf8_lossy(&ran.stdout))
+            .map_err(|e| Failed::refused("snapshots", e))
+    }
+
+    /// `snapshots`, run even once the stop flag is set, within
+    /// `AFTER_STOP`: a read only, for a stopped run's result to name its
+    /// snapshot by the ID a tag change interrupted mid-way left it with.
+    ///
+    /// # Errors
+    ///
+    /// As `snapshots`, or it took longer.
+    pub fn snapshots_after_stop(&self) -> Result<Vec<Snapshot>, Failed> {
+        let ran = self.run_call(
+            "snapshots",
+            Ok(vec!["snapshots".into(), "--json".into()]),
+            false,
+            256 * MIB,
+            Some(AFTER_STOP),
+            None,
+            &mut |_| {},
+        )?;
+        if ran.end != End::Exit(0) {
+            return Err(Failed::of("snapshots", &ran));
+        }
+        parse::snapshots(&String::from_utf8_lossy(&ran.stdout))
+            .map_err(|e| Failed::refused("snapshots", e))
+    }
+
+    /// Run step 9's backup.  Exit 3 is a snapshot saved less what
+    /// couldn't be read (`partial`).
+    ///
+    /// # Errors
+    ///
+    /// Nothing saved, or no snapshot document to say what was.
+    pub fn backup(&self, b: &Backup) -> Result<Saved, Failed> {
+        let mut warnings = Vec::new();
+        let mut warnings_left_out = 0;
+        let mut parent_warnings = 0;
+        let ran = self.run_with("backup", b.args(), false, 4 * MIB, None, &mut |l| {
+            if let Some(w) = l.strip_prefix("[WARN] ") {
+                if parse::is_parent_warning(w) {
+                    parent_warnings += 1;
+                } else if warnings.len() < parse::MAX_LISTED {
+                    warnings.push(w.to_string());
+                } else {
+                    warnings_left_out += 1;
+                }
+            }
+        })?;
+        let exit3 = match ran.end {
+            End::Exit(0) => false,
+            End::Exit(3) => true,
+            _ => return Err(Failed::of("backup", &ran)),
+        };
+        let out = String::from_utf8_lossy(&ran.stdout);
+        let snapshot = bko_holt::json::parse(out.trim())
+            .map_err(|e| format!("its --json output: {e:?}"))
+            .and_then(|v| parse::snapshot(&v))
+            .map_err(|e| Failed {
+                said: e,
+                ..Failed::of("backup", &ran)
+            })?;
+        let partial = parse::partial(
+            exit3,
+            warnings.len() + warnings_left_out,
+            parent_warnings,
+            snapshot.error_count,
+        );
+        Ok(Saved {
+            snapshot,
+            partial,
+            warnings,
+            warnings_left_out,
+            parent_warnings,
+        })
+    }
+
+    /// What is read next of a local repository comes from its drive, not
+    /// from the memory an earlier step wrote it through (`Drive::fresh`).
+    /// Every check that reads packs starts so.
+    ///
+    /// # Errors
+    ///
+    /// The drive can't be synced: what it was given may not be on it.
+    pub fn fresh(&self) -> Result<(), Failed> {
+        self.drive.as_deref().map_or(Ok(()), |d| {
+            d.fresh().map_err(|e| {
+                Failed::refused("check", format!("the backup drive can't be synced: {e}"))
+            })
+        })
+    }
+
+    /// `check`: IDS (none: every snapshot), reading READ.  A check that
+    /// found something is `passed: false`, not an error.  Its findings
+    /// are read from every line of its standard error, however many.  A
+    /// local repository's packs are then judged (`judged`).
+    ///
+    /// # Errors
+    ///
+    /// It couldn't check (the repository didn't open, the backend failed
+    /// before the check could end, it was stopped): any end but exit 0,
+    /// or exit 1 with rustic's "check found errors!".  A local
+    /// repository's drive that can't be synced, or no longer answers.
+    pub fn check(&self, ids: &[String], read: ReadData) -> Result<Checked, Failed> {
+        let every = match read {
+            // No pack read: none to judge.
+            ReadData::None => return self.check_with(argv::check(ids, read)),
+            ReadData::All => true,
+            ReadData::Subset { .. } | ReadData::New { .. } => false,
+        };
+        self.fresh()?;
+        let c = self.check_with(argv::check(ids, read))?;
+        self.judged(ids, every, c)
+    }
+
+    /// `check --read-data --read-data-packs-from=FILE ID...` (Run step
+    /// 14): the trees of the snapshots IDS (at least one; which packs are
+    /// read doesn't depend on them), and in full exactly the packs FILE
+    /// names (whole IDs, white space between them), no other.  A named
+    /// pack the repository has only in the index is a finding
+    /// (`PackTrouble::Missing`); one the index hasn't is
+    /// `PackTrouble::NotIndexed`, not damage (both by the whole ID).  FILE
+    /// is the caller's own record of the packs (a file in state): it must
+    /// name at least one pack, else rustic-bko refuses (`Failed`).
+    ///
+    /// # Errors
+    ///
+    /// As `check`; no snapshot ID, one that isn't whole, FILE isn't
+    /// absolute, or names no pack or a word that isn't a whole pack ID.
+    pub fn check_packs(&self, ids: &[String], file: &Path) -> Result<Checked, Failed> {
+        self.fresh()?;
+        let c = self.check_with(argv::check_packs(ids, file))?;
+        self.judged(ids, false, c)
+    }
+
+    /// What C, a check of the snapshots IDS on a local repository, says of
+    /// its packs, judged against the drive.  When the trees couldn't be
+    /// walked rustic-bko read no pack and named none: the packs the index
+    /// names are read by name (EVERY one, or the tree packs).  Each pack it
+    /// couldn't read, or didn't find, is then read once more: whole, it is
+    /// no finding; failing again, it is damaged.  Nothing is, unless the
+    /// drive still answers.
+    ///
+    /// # Errors
+    ///
+    /// The drive doesn't answer, or a call failed: nothing is known of the
+    /// packs.
+    fn judged(&self, ids: &[String], every: bool, mut c: Checked) -> Result<Checked, Failed> {
+        let Some(drive) = self.drive.as_deref().filter(|_| !c.passed) else {
+            return Ok(c);
+        };
+        let answers = || {
+            drive.answers().map_err(|e| {
+                Failed::refused(
+                    "check",
+                    format!("the backup drive doesn't answer ({e}), so no pack counts as damaged"),
+                )
+            })
+        };
+        answers()?;
+        // A tree the index lacks stops it too: with no pack damaged,
+        // `check --repair` tags its snapshot and reads again.
+        let gone = every && c.findings.missing_trees > 0 && !c.findings.damaged().is_empty();
+        if c.findings.unread_trees > 0 || gone {
+            c.findings.add_packs(self.read_by_name(ids, every)?);
+        }
+        let doubtful: Vec<String> = c
+            .findings
+            .packs
+            .iter()
+            .filter(|p| matches!(p.kind, PackTrouble::Unreadable | PackTrouble::Missing))
+            .map(|p| p.id.clone())
+            .collect();
+        if !doubtful.is_empty() {
+            let known: BTreeSet<String> = self.list_index_packs()?.into_iter().collect();
+            let mut names = BTreeSet::new();
+            let mut packs = BTreeSet::new();
+            for name in doubtful {
+                let ids: Vec<String> = known
+                    .range(name.clone()..)
+                    .take_while(|id| id.starts_with(&name))
+                    .cloned()
+                    .collect();
+                if !ids.is_empty() {
+                    names.insert(name);
+                    packs.extend(ids);
+                }
+            }
+            let mut now = Vec::new();
+            for id in &packs {
+                if self.stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+                    return Err(Failed {
+                        end: Some(End::Stopped),
+                        ..Failed::refused("check", "")
+                    });
+                }
+                now.extend(self.read_again(drive, id));
+            }
+            c.findings.read_again(&names, now);
+            c.passed = !names.is_empty()
+                && c.findings.left_out == 0
+                && c.findings
+                    .errors
+                    .iter()
+                    .all(|e| e.contains("check found errors"));
+        }
+        if !c.findings.damaged().is_empty() {
+            answers()?;
+        }
+        Ok(c)
+    }
+
+    /// The pack ID read once more from DRIVE, said in the log: what is
+    /// wrong with it, None when nothing is.
+    fn read_again(&self, drive: &dyn Drive, id: &str) -> Option<PackFinding> {
+        let (kind, why) = match drive.read_pack(id) {
+            PackRead::Whole => (None, "whole".to_string()),
+            PackRead::Wrong => (
+                Some(PackTrouble::Corrupt),
+                "its bytes aren't the ones written".to_string(),
+            ),
+            PackRead::Gone => (Some(PackTrouble::Missing), "it isn't there".to_string()),
+            PackRead::Lost(e) => (Some(PackTrouble::Lost), e),
+            PackRead::Unsure(e) => (Some(PackTrouble::Unreadable), e),
+        };
+        let line = format!("pack {id}, read once more: {why}");
+        let mut log = self.log.as_ref().and_then(|f| f.try_clone().ok());
+        exec::log_line(log.as_mut(), &format!("bko-backup: {line}"));
+        kind.map(|kind| PackFinding {
+            id: id.to_string(),
+            kind,
+            line,
+        })
+    }
+
+    /// The packs the index names, EVERY one or its tree packs, read in full
+    /// by name (`check_packs`): what is found of them.  Which snapshot of
+    /// IDS (none: any) it names doesn't matter.
+    fn read_by_name(&self, ids: &[String], every: bool) -> Result<Findings, Failed> {
+        let packs = self.index_packs(every)?;
+        let id = match ids.first() {
+            Some(id) => id.clone(),
+            None => match self.snapshots()?.pop() {
+                Some(s) => s.id,
+                None => return Ok(Findings::default()),
+            },
+        };
+        if packs.is_empty() {
+            return Ok(Findings::default());
+        }
+        let file = self.globals.profile.with_file_name(BY_NAME);
+        let list = format!("{}\n", packs.join("\n"));
+        let dir = file.parent().unwrap_or(&file);
+        crate::state::write_file(dir, BY_NAME, list.as_bytes())
+            .map_err(|e| Failed::refused("check", e))?;
+        self.check_with(argv::check_packs(&[id], &file))
+            .map(|c| c.findings)
+    }
+
+    /// Runs a `check` of ARGS.
+    fn check_with(&self, args: Result<Vec<String>, String>) -> Result<Checked, Failed> {
+        let mut findings = Findings::default();
+        let mut found_errors = false;
+        let ran = self.run_with("check", args, false, 4 * MIB, None, &mut |l| {
+            findings.add(l);
+            found_errors |= l.contains("check found errors!");
+        })?;
+        match ran.end {
+            End::Exit(0) => Ok(Checked {
+                passed: findings.errors.is_empty(),
+                findings,
+            }),
+            End::Exit(1) if found_errors => Ok(Checked {
+                passed: false,
+                findings,
+            }),
+            _ => Err(Failed::of("check", &ran)),
+        }
+    }
+
+    /// `tag` ID (a whole ID): the snapshot as it is after the change,
+    /// under its new ID (a tag change saves it anew; found by the ID it
+    /// was first saved with, `parse::retagged`).  The change made already
+    /// by a call that a signal ended before it said so: as that left it.
+    ///
+    /// # Errors
+    ///
+    /// rustic-bko's, or the snapshot can't be found after, or doesn't
+    /// show the change.
+    pub fn tag(&self, id: &str, change: &TagChange) -> Result<Snapshot, Failed> {
+        let args = argv::tag(id, change);
+        let before = self.snapshots()?;
+        let shows = |s: &Snapshot| match change {
+            TagChange::Add(t) => t.iter().all(|t| s.has_tag(t)),
+            TagChange::Remove(t) => !t.iter().any(|t| s.has_tag(t)),
+        };
+        let Some(was) = before.iter().find(|s| s.id == id) else {
+            return before
+                .iter()
+                .find(|s| s.original.as_deref() == Some(id) && shows(s))
+                .cloned()
+                .ok_or_else(|| Failed::refused("tag", format!("no snapshot {id}")));
+        };
+        let first = was.first_id();
+        self.ok("tag", args, MIB)?;
+        let after = self.snapshots()?;
+        let now = parse::retagged(&before, &after, id).ok_or_else(|| {
+            Failed::refused(
+                "tag",
+                format!(
+                    "snapshot {id} (first saved as {first}) can't be found after its tag change"
+                ),
+            )
+        })?;
+        if !shows(now) {
+            return Err(Failed::refused(
+                "tag",
+                format!("snapshot {} doesn't show the tag change", now.id),
+            ));
+        }
+        Ok(now.clone())
+    }
+
+    /// `forget ID...` (by ID only, never by a policy of rustic-bko's).
+    ///
+    /// # Errors
+    ///
+    /// rustic-bko's; no ID.
+    pub fn forget(&self, ids: &[String]) -> Result<(), Failed> {
+        self.ok("forget", argv::forget(ids), MIB).map(drop)
+    }
+
+    /// `prune`, rustic-bko's defaults.
+    ///
+    /// # Errors
+    ///
+    /// rustic-bko's.
+    pub fn prune(&self) -> Result<(), Failed> {
+        self.ok("prune", Ok(vec!["prune".into()]), MIB).map(drop)
+    }
+
+    /// `bko-backup prune`'s prune (`argv::prune_least`), and what it said
+    /// it frees (DRY: would free).  Stopped or failed at any point, it has
+    /// deleted nothing a snapshot uses, and an index still names it all.
+    ///
+    /// # Errors
+    ///
+    /// rustic-bko's.
+    pub fn prune_least(&self, instant: bool, dry: bool) -> Result<Option<PruneSaid>, Failed> {
+        let ran = self.ok("prune", Ok(argv::prune_least(instant, dry)), MIB)?;
+        Ok(parse::prune_said(&ran.stderr))
+    }
+
+    /// `key add --new-password-file FILE`: a second key (Setup step 8,
+    /// the recovery words' password).
+    ///
+    /// # Errors
+    ///
+    /// rustic-bko's.
+    pub fn key_add(&self, file: &Path) -> Result<(), Failed> {
+        self.ok("key add", argv::key_add(file), MIB).map(drop)
+    }
+
+    /// `dump ID:PATH`, at most MAX bytes.
+    ///
+    /// # Errors
+    ///
+    /// rustic-bko's (more than MAX bytes included), but a path that isn't
+    /// in the snapshot (`NotInTree`).
+    pub fn dump(&self, id: &str, path: &str, max: u64) -> Result<Dumped, Failed> {
+        let ran = self.run("dump", argv::dump(id, path), false, max, None)?;
+        match ran.end {
+            End::Exit(0) => Ok(Dumped::Bytes(ran.stdout)),
+            End::Exit(1) if parse::says_not_in_tree(&ran.stderr) => Ok(Dumped::NotInTree),
+            _ => {
+                let mut out = ran.stdout;
+                out.fill(0);
+                Err(Failed::of("dump", &Ran { stdout: out, ..ran }))
+            }
+        }
+    }
+
+    /// `list packs`: every pack's whole ID (open question 19: a pack a
+    /// check names by its first 8 hex digits, found; Run step 14: the
+    /// packs before and after a prune).
+    ///
+    /// # Errors
+    ///
+    /// rustic-bko's; a line of its output that isn't a pack ID (a changed
+    /// output must fail, never give a shorter list: step 14 would read
+    /// fewer packs).
+    pub fn list_packs(&self) -> Result<Vec<String>, Failed> {
+        let ran = self.ok(
+            "list packs",
+            Ok(vec!["list".into(), "packs".into()]),
+            256 * MIB,
+        )?;
+        parse::pack_ids(&String::from_utf8_lossy(&ran.stdout)).map_err(|why| Failed {
+            said: why,
+            ..Failed::of("list packs", &ran)
+        })
+    }
+
+    /// `list indexpacks`: the whole ID of every pack the index names,
+    /// whether the backend has it or not (`check --repair`: a damaged pack
+    /// that is gone from the backend, or that an interrupted repair
+    /// already moved out, is found here, not in `list_packs`).
+    ///
+    /// # Errors
+    ///
+    /// rustic-bko's; a line of its output of another form.
+    pub fn list_index_packs(&self) -> Result<Vec<String>, Failed> {
+        self.index_packs(true)
+    }
+
+    /// `list_index_packs`, EVERY pack or only the tree packs.
+    fn index_packs(&self, every: bool) -> Result<Vec<String>, Failed> {
+        let ran = self.ok(
+            "list indexpacks",
+            Ok(vec!["list".into(), "indexpacks".into()]),
+            256 * MIB,
+        )?;
+        let out = String::from_utf8_lossy(&ran.stdout);
+        let ids = if every {
+            parse::index_pack_ids(&out)
+        } else {
+            parse::index_tree_pack_ids(&out)
+        };
+        ids.map_err(|why| Failed {
+            said: why,
+            ..Failed::of("list indexpacks", &ran)
+        })
+    }
+
+    /// The whole IDs of every pack the backend or the index has (`list
+    /// packs`, then `list indexpacks`), each once: where a damaged pack a
+    /// check names by its first 8 hex digits is found.
+    ///
+    /// # Errors
+    ///
+    /// Either list's.
+    pub fn known_packs(&self) -> Result<Vec<String>, Failed> {
+        let mut all = self.list_packs()?;
+        let mut seen: std::collections::HashSet<String> = all.iter().cloned().collect();
+        for p in self.list_index_packs()? {
+            if seen.insert(p.clone()) {
+                all.push(p);
+            }
+        }
+        Ok(all)
+    }
+
+    /// `repair index`: the index made to match the packs there (open
+    /// question 19: a pack taken out of a local repository leaves the
+    /// index with it).
+    ///
+    /// # Errors
+    ///
+    /// rustic-bko's.
+    pub fn repair_index(&self) -> Result<(), Failed> {
+        self.ok(
+            "repair index",
+            Ok(vec!["repair".into(), "index".into()]),
+            MIB,
+        )
+        .map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    fn driver(t: &bko_holt::testutil::TempDir, repo: Repo) -> Rustic {
+        let work = t.path().join("run");
+        Rustic::new(
+            "/usr/local/lib/backotter/rustic-bko",
+            &work,
+            "/var/lib/backotter/password",
+            repo,
+            Cache::Dir("/var/cache/backotter/rustic".into()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn profile_made_empty_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = bko_holt::testutil::TempDir::new("bkob-rustic");
+        let r = driver(&t, Repo::local("/mnt/t/repo").unwrap());
+        let p = t.path().join("run").join(PROFILE);
+        let m = std::fs::metadata(&p).unwrap();
+        assert_eq!(m.len(), 0);
+        assert_eq!(m.permissions().mode() & 0o777, 0o600);
+        let argv = r.argv(&["snapshots".into(), "--json".into()]).unwrap();
+        assert_eq!(&argv[..2], ["-P", p.to_str().unwrap()]);
+        assert!(argv.contains(&"--no-progress".to_string()));
+        assert!(!argv.iter().any(|a| a.contains("/mnt/t/repo")));
+        assert!(r.argv(&["-r".into(), "/x".into()]).is_err());
+    }
+
+    /// A check never reads this machine's cache; the other calls do, until
+    /// it is taken away.
+    #[test]
+    fn whose_files_are_read() {
+        let t = bko_holt::testutil::TempDir::new("bkob-rustic");
+        let mut r = driver(&t, Repo::rest("rest:http://nas/r").unwrap());
+        let cached = |r: &Rustic, c: &str| {
+            let argv = r.argv(&[c.into()]).unwrap();
+            let dir = argv.contains(&"--cache-dir".to_string());
+            assert_ne!(dir, argv.contains(&"--no-cache".to_string()));
+            dir
+        };
+        assert!(cached(&r, "backup") && cached(&r, "dump") && !cached(&r, "check"));
+        let was = r.use_cache(Cache::None);
+        assert!(!cached(&r, "backup") && !cached(&r, "dump"));
+        r.use_cache(was);
+        assert!(cached(&r, "backup"));
+    }
+
+    #[test]
+    fn repository_by_environment() {
+        let t = bko_holt::testutil::TempDir::new("bkob-rustic");
+        let r = driver(&t, Repo::local("/mnt/t/repo").unwrap());
+        let env = r.env(true);
+        assert!(env.contains(&("RUSTIC_REPOSITORY".into(), "local:/mnt/t/repo".into())));
+        // A ':' in the path (a drive label's): still the local backend.
+        let colon = Repo::local("/run/media/m/Backup:2/repo").unwrap();
+        assert_eq!(colon.value(), "local:/run/media/m/Backup:2/repo");
+        assert_eq!(colon.shown(), "/run/media/m/Backup:2/repo");
+        assert!(env.contains(&("RUSTIC_STRICT_EXIT".into(), "true".into())));
+        assert!(env.contains(&("LC_ALL".into(), "C".into())));
+        assert!(!r.env(false).iter().any(|(k, _)| k.starts_with("RUSTIC_")));
+        assert!(Repo::local("repo").is_err());
+        assert!(Repo::rest("rest:http://u:pw@nas/r").is_err());
+        assert_eq!(
+            Repo::rest("rest:https://bko@nas:8000/m").unwrap().shown(),
+            "rest:https://bko@nas:8000/m"
+        );
+    }
+
+    #[test]
+    fn rest_login_from_its_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = bko_holt::testutil::TempDir::new("bkob-rustic");
+        let dir = t.path().join("state");
+        crate::state::write_file(&dir, "rest-url", b"rest:https://bko:s%40cret@nas:8000/m\n")
+            .unwrap();
+        let repo = Repo::rest_login(&dir.join("rest-url")).unwrap();
+        assert_eq!(repo.shown(), "rest:https://bko@nas:8000/m");
+        assert!(!format!("{repo:?}").contains("cret"));
+        let r = driver(&t, repo);
+        assert!(!format!("{r:?}").contains("cret"));
+        let env = r.env(true);
+        assert!(env.contains(&(
+            "RUSTIC_REPOSITORY".into(),
+            "rest:https://bko:s%40cret@nas:8000/m".into()
+        )));
+        assert_eq!(r.redactor.line("x s@cret s%40cret"), "x *** ***");
+        // Open to others: refused.
+        std::fs::set_permissions(dir.join("rest-url"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        assert!(
+            Repo::rest_login(&dir.join("rest-url"))
+                .unwrap_err()
+                .contains("open to")
+        );
+        assert!(Repo::rest_login(&dir.join("none")).is_err());
+        crate::state::write_file(&dir, "bad", b"/mnt/repo\n").unwrap();
+        assert!(Repo::rest_login(&dir.join("bad")).is_err());
+        // A raw '/' in the password: refused, never quoted.
+        crate::state::write_file(&dir, "raw", b"rest:http://u:pa/ss@nas/m\n").unwrap();
+        let e = Repo::rest_login(&dir.join("raw")).unwrap_err();
+        assert!(!e.contains("pa/ss"), "{e}");
+    }
+
+    #[test]
+    fn refused_before_running() {
+        let t = bko_holt::testutil::TempDir::new("bkob-rustic");
+        let r = driver(&t, Repo::local("/mnt/t/repo").unwrap());
+        let f = r.forget(&[]).unwrap_err();
+        assert_eq!(f.end, None);
+        assert!(f.to_string().starts_with("rustic-bko forget: "), "{f}");
+        assert!(r.dump("latest", "/x", 10).is_err());
+        let f = r
+            .backup(&Backup {
+                tree: "/t".into(),
+                host: "h".into(),
+                tags: vec!["a,b".into()],
+                globs: vec![],
+                add_files: vec![],
+            })
+            .unwrap_err();
+        assert!(f.said.contains("comma"), "{f}");
+        assert!(
+            Rustic::new(
+                "rustic-bko",
+                &t.path().join("run"),
+                "/pw",
+                Repo::local("/r").unwrap(),
+                Cache::None
+            )
+            .is_err()
+        );
+    }
+
+    const DATA: &str = "ab01234567890abcdef01234567890abcdef01234567890abcdef0123456789a";
+    const TREE: &str = "cd01234567890abcdef01234567890abcdef01234567890abcdef0123456789c";
+    const SNAP: &str = "ef01234567890abcdef01234567890abcdef01234567890abcdef0123456789e";
+    const FOUND: &str = "[ERROR] check found errors!\n";
+
+    /// A program in T that answers as rustic-bko does: `list` with an index
+    /// of DATA and TREE, a check of named packs with BY-NAME, any other
+    /// check with CHECK (standard error; both exit 1).  It notes its calls
+    /// in `calls`, and the packs named in `named`.
+    fn as_rustic(t: &bko_holt::testutil::TempDir, check: &str, by_name: &str) -> Rustic {
+        let d = t.path();
+        let w = |n: &str, s: &str| std::fs::write(d.join(n), s).unwrap();
+        w("check", &format!("{check}{FOUND}"));
+        w("by-name", &format!("{by_name}{FOUND}"));
+        w(
+            "index",
+            &format!("Data PackId({DATA}) 9 x\nTree PackId({TREE}) 9 x\n"),
+        );
+        w(
+            "script",
+            "#!/bin/sh\nd=${0%/*}\nsay=check\nfor a; do\n case $a in\n list) cat \"$d/index\"; exit ;;\n \
+             --read-data-packs-from=*) cat \"${a#*=}\" > \"$d/named\"; say=by-name ;;\n esac\ndone\n\
+             echo \"$*\" >> \"$d/calls\"\ncat \"$d/$say\" >&2\nexit 1\n",
+        );
+        // Copied by another process: one this process wrote may be held
+        // open by another test's fork, and can't be run then (ETXTBSY).
+        let exe = d.join("rustic-bko");
+        let made = std::process::Command::new("/bin/sh")
+            .args(["-c", "cp \"$0\" \"$1\" && chmod 700 \"$1\""])
+            .args([&d.join("script"), &exe])
+            .status()
+            .unwrap();
+        assert!(made.success());
+        Rustic::new(
+            exe,
+            &d.join("run"),
+            d.join("password"),
+            Repo::local(d.join("repo")).unwrap(),
+            Cache::None,
+        )
+        .unwrap()
+    }
+
+    /// A drive that gives PACK for every pack, and answers its first
+    /// ANSWERS questions.
+    struct Fake {
+        pack: PackRead,
+        answers: Cell<usize>,
+        read: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Drive for Fake {
+        fn fresh(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn read_pack(&self, id: &str) -> PackRead {
+            self.read.borrow_mut().push(id.to_string());
+            self.pack.clone()
+        }
+
+        fn answers(&self) -> Result<(), String> {
+            let n = self.answers.get();
+            self.answers.set(n.saturating_sub(1));
+            if n > 0 { Ok(()) } else { Err("gone".into()) }
+        }
+    }
+
+    /// A pack a check couldn't read, or didn't find: read once more, and
+    /// damaged only while the drive answers, before that read and after it.
+    #[test]
+    fn a_doubtful_pack_judged() {
+        let unread = format!("[ERROR] error reading pack {} : the backend\n", &DATA[..8]);
+        let missing = format!(
+            "[ERROR] pack {} mark: no mark is referenced by the index with size 9 but not present!\n",
+            &DATA[..8]
+        );
+        for said in [&unread, &missing, &format!("{unread}{missing}")] {
+            let t = bko_holt::testutil::TempDir::new("bkob-judged");
+            let mut r = as_rustic(&t, said, "");
+            let read: Rc<RefCell<Vec<String>>> = Rc::default();
+            let mut check = |pack: PackRead, answers: usize| {
+                read.borrow_mut().clear();
+                r.on_drive(Box::new(Fake {
+                    pack,
+                    answers: answers.into(),
+                    read: Rc::clone(&read),
+                }));
+                let c = r.check(&[SNAP.into()], ReadData::Subset { n: 1, m: 7 });
+                (c, read.borrow().len())
+            };
+            let (c, reads) = check(PackRead::Whole, 2);
+            assert_eq!((c.unwrap().passed, reads), (true, 1));
+            for (pack, damaged) in [
+                (PackRead::Lost("bad sector".into()), true),
+                (PackRead::Wrong, true),
+                (PackRead::Gone, true),
+                (PackRead::Unsure("no right".into()), false),
+            ] {
+                let (c, reads) = check(pack.clone(), 2);
+                let c = c.unwrap();
+                assert_eq!((c.passed, reads), (false, 1), "{pack:?}");
+                let ids: &[&str] = if damaged { &[DATA] } else { &[] };
+                assert_eq!(c.findings.damaged(), ids, "{pack:?}");
+                assert_eq!(c.findings.packs.len(), 1);
+            }
+            // It no longer answers: before the second read, and after it.
+            for (answers, wanted) in [(0, 0), (1, 1)] {
+                let (c, reads) = check(PackRead::Lost("no device".into()), answers);
+                let said = c.unwrap_err().to_string();
+                assert!(
+                    said.contains("the backup drive doesn't answer (gone)"),
+                    "{said}"
+                );
+                assert_eq!(reads, wanted);
+            }
+        }
+        // Nor does one with wrong bytes count on such a drive.
+        let t = bko_holt::testutil::TempDir::new("bkob-judged");
+        let wrong = format!("[ERROR] error checking pack {} : the hash\n", &DATA[..8]);
+        let mut r = as_rustic(&t, &wrong, "");
+        for answers in [0, 1, 2] {
+            r.on_drive(Box::new(Fake {
+                pack: PackRead::Whole,
+                answers: answers.into(),
+                read: Rc::default(),
+            }));
+            let c = r.check(&[SNAP.into()], ReadData::All);
+            assert_eq!(c.is_ok(), answers == 2);
+            assert!(c.is_err() || !c.unwrap().findings.damaged().is_empty());
+        }
+    }
+
+    /// Trees that can't be walked: rustic-bko names no pack, so the tree
+    /// packs are read by name, or all of them for a whole read.
+    #[test]
+    fn packs_read_by_name_when_the_trees_cannot_be() {
+        let t = bko_holt::testutil::TempDir::new("bkob-byname");
+        let trees = "[ERROR] error checking trees : the backend\nMessage:\nreading failed\n";
+        let unread = format!("[ERROR] error reading pack {} : the backend\n", &TREE[..8]);
+        let mut r = as_rustic(&t, trees, &format!("{trees}{unread}"));
+        let read = Rc::default();
+        r.on_drive(Box::new(Fake {
+            pack: PackRead::Lost("bad sector".into()),
+            answers: 9.into(),
+            read: Rc::clone(&read),
+        }));
+        for (how, named) in [
+            (ReadData::Subset { n: 1, m: 7 }, format!("{TREE}\n")),
+            (ReadData::All, format!("{DATA}\n{TREE}\n")),
+        ] {
+            let c = r.check(&[SNAP.into()], how).unwrap();
+            assert!(!c.passed);
+            assert_eq!(c.findings.damaged(), [TREE]);
+            assert_eq!(
+                std::fs::read_to_string(t.path().join("named")).unwrap(),
+                named
+            );
+        }
+        assert_eq!(*read.borrow(), [TREE, TREE]);
+        // A tree the index lacks stops it as well: with a damaged pack beside
+        // it, a whole read reads all by name (`check --repair` reads once
+        // only then).
+        let gone = "[ERROR] error checking trees : Tree ID `0a5a616e` not found in index\n";
+        let missing = format!(
+            "[ERROR] pack {} mark: no mark is referenced by the index with size 9 but not present!\n",
+            &DATA[..8]
+        );
+        for (said, by_name) in [(format!("{missing}{gone}"), true), (gone.into(), false)] {
+            let t = bko_holt::testutil::TempDir::new("bkob-byname");
+            let mut r = as_rustic(&t, &said, &unread);
+            r.on_drive(Box::new(Fake {
+                pack: PackRead::Lost("bad sector".into()),
+                answers: 9.into(),
+                read: Rc::default(),
+            }));
+            let c = r.check(&[SNAP.into()], ReadData::All).unwrap();
+            assert_eq!(c.findings.missing_trees, 1);
+            assert_eq!(t.path().join("named").exists(), by_name);
+            let ids: &[&str] = if by_name { &[DATA, TREE] } else { &[] };
+            assert_eq!(c.findings.damaged(), ids);
+        }
+        // Without `--read-data` no pack is read.
+        let calls = || std::fs::read_to_string(t.path().join("calls")).unwrap();
+        let before = calls().lines().count();
+        let c = r.check(&[SNAP.into()], ReadData::None).unwrap();
+        assert!(c.findings.packs.is_empty());
+        assert_eq!(calls().lines().count(), before + 1);
+    }
+
+    /// With the stop flag set no call starts; after `after_stop` they
+    /// run, until the time they have together is over.  A tag change made
+    /// already, by a call stopped before it said so, is found.
+    #[test]
+    fn calls_after_a_stop() {
+        static STOP: AtomicBool = AtomicBool::new(true);
+        let (first, now) = ("a".repeat(64), "b".repeat(64));
+        let t = bko_holt::testutil::TempDir::new("bkob-rustic");
+        let exe = t.path().join("rustic-bko");
+        // Lists NOW, first saved as FIRST.  A shell writes it: a file this
+        // process has open for writing can't be run.
+        let script = format!(
+            r#"#!/bin/sh
+[ -e "$0.slow" ] && exec sleep 60
+echo '[{{"time":"2026-12-16T03:01:04Z","tree":"e1","paths":["/"],"hostname":"h","tags":["x"],"original":"{first}","id":"{now}"}}]'
+"#
+        );
+        let made = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"printf %s "$2" > "$1" && chmod 700 "$1""#, "sh"])
+            .arg(&exe)
+            .arg(script)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let repo = Repo::local("/mnt/t/repo").unwrap();
+        let mut r = Rustic::new(&exe, &t.path().join("run"), "/pw", repo, Cache::None).unwrap();
+        r.stop_on(&STOP);
+        let add = TagChange::Add(vec!["x".into()]);
+        let f = r.tag(&first, &add).unwrap_err();
+        assert!(f.interrupted(), "{f}");
+        r.after_stop();
+        assert_eq!(r.tag(&first, &add).unwrap().id, now);
+        let f = r
+            .tag(&first, &TagChange::Remove(vec!["x".into()]))
+            .unwrap_err();
+        assert!(f.said.contains("no snapshot"), "{f}");
+        std::fs::write(t.path().join("rustic-bko.slow"), b"").unwrap();
+        r.until = Some(Instant::now());
+        assert_eq!(r.snapshots().unwrap_err().end, Some(End::TimedOut));
+    }
+
+    #[test]
+    fn failed_said() {
+        let ran = Ran {
+            end: End::Exit(1),
+            stdout: vec![],
+            stderr: vec!["Message:".into(), "Backoff failed".into()],
+            stderr_dropped: 0,
+        };
+        let f = Failed::of("cat config", &ran);
+        assert_eq!(
+            f.to_string(),
+            "rustic-bko cat config exited 1: Backoff failed"
+        );
+        assert!(!f.interrupted());
+        let f = Failed::of(
+            "backup",
+            &Ran {
+                end: End::Exit(130),
+                ..ran
+            },
+        );
+        assert!(f.interrupted());
+    }
+}

@@ -135,6 +135,8 @@ pub fn place(url: &str) -> Option<Place> {
     }
     let hostport = match auth.rsplit_once('@') {
         Some((user, _)) if user.contains(':') => return None,
+        // A rest-server's login: as bko-holt's --repo-file takes it.
+        Some((user, _)) if !sftp && !rest_login_ok(url, user, path) => return None,
         // An sftp login name goes to ssh: a plain one only.
         Some((user, _)) if sftp && !plain_user(user) => return None,
         Some((_, hp)) => hp,
@@ -159,6 +161,23 @@ pub fn place(url: &str) -> Option<Place> {
         return None;
     }
     Some(Place { url: url.to_string(), host: Some(host), port })
+}
+
+/// Whether a rest-server's address URL whose login names USER, before PATH,
+/// is one bko-holt's `--repo-file` takes once the password is in it
+/// (holt/src/repofile.rs, `rest_address`): nothing a URL parser could end
+/// the server's part at, no white space of any kind, and in USER only what
+/// a URL's login may hold as it is (anything else as `%XX`).
+fn rest_login_ok(url: &str, user: &str, path: &str) -> bool {
+    let b = user.as_bytes();
+    let hex = |i: usize| b.get(i).is_some_and(u8::is_ascii_hexdigit);
+    !url.contains(['?', '#', '\\'])
+        && !url.chars().any(char::is_whitespace)
+        && !path.contains('@')
+        && b.iter().enumerate().all(|(i, &c)| match c {
+            b'%' => hex(i + 1) && hex(i + 2),
+            _ => c.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=".contains(&c),
+        })
 }
 
 /// A login name ssh takes as it is: letters, digits, `.`, `_`, `-`, not
@@ -212,16 +231,21 @@ pub fn sftp_env(s: &Sftp, key: Option<&Path>) -> Vec<(String, String)> {
 
 /// rustic-bko's command line for `what` (`cat config`, `snapshots
 /// --json`) on the repository; an sftp one's through opendal, with the
-/// key file the user gave, if any (`sftp_env`).
-pub fn cmd(rustic: &Path, url: &str, password_file: &Path, what: &[&str], max: usize, key: Option<&Path>) -> Cmd {
+/// key file the user gave, if any (`sftp_env`).  With LOGIN, the session's
+/// file with a rest-server's address and its login's password, no address
+/// is in the arguments: rustic-bko reads it from its environment
+/// (`Cmd::repo_file`).
+pub fn cmd(rustic: &Path, url: &str, password_file: &Path, what: &[&str], max: usize, key: Option<&Path>, login: Option<&Path>) -> Cmd {
     let sf = sftp(url);
     let repo = if sf.is_some() { SFTP_REPOSITORY } else { url };
-    let mut a: Vec<OsString> = vec!["--repository".into(), repo.into(), "--password-file".into(), password_file.as_os_str().to_owned(), "--no-progress".into()];
+    let mut a: Vec<OsString> = if login.is_none() { vec!["--repository".into(), repo.into()] } else { Vec::new() };
+    a.extend(["--password-file".into(), password_file.as_os_str().to_owned(), "--no-progress".into()]);
     a.extend(what.iter().map(OsString::from));
     let mut c = Cmd::new(rustic, a);
     if let Some(s) = &sf {
         c.env = sftp_env(s, key);
     }
+    c.repo_file = login.map(Path::to_path_buf);
     c.stdout_max = max;
     c.timeout_ms = RUN_MS;
     c
@@ -507,10 +531,35 @@ mod tests {
             "rest:https://h:0/x",
             "sftp://nas//",
             "sftp://nas///",
+            // A login as bko-holt's --repo-file refuses it.
+            "rest:http://a@b@nas/x",
+            "rest:http://a%4@nas/x",
+            "rest:http://m@nas/x@y",
+            "rest:http://m@nas/x?y",
+            "rest:http://m@nas/x\\y",
+            "rest:http://m@nas/a\u{a0}b",
         ] {
             assert_eq!(place(bad), None, "{bad}");
         }
+        for good in ["rest:http://a%40b!@nas/x", "rest:http://nas/x@y"] {
+            assert!(place(good).is_some(), "{good}");
+        }
         assert_eq!(place("sftp://bko.backup_1@nas/x").unwrap().host.as_deref(), Some("nas"));
+    }
+
+    /// bko-backup's setup takes the rest-server addresses this opens and no
+    /// other (backup/src/config.rs, `rescue_opens`), by the same table.
+    #[test]
+    fn addresses_bko_backup_takes() {
+        let holt = concat!(env!("CARGO_MANIFEST_DIR"), "/../holt/tests/rest-addresses.txt");
+        let table = match std::fs::read_to_string(holt) {
+            Ok(t) => t,
+            Err(e) => return eprintln!("{holt}: {e}: the addresses aren't compared (build from a repo-shaped tree with holt/tests to)"),
+        };
+        for l in table.lines().filter(|l| !l.starts_with('#')) {
+            let (opens, url) = l.split_once(' ').unwrap();
+            assert_eq!(place(url).is_some(), opens == "yes", "{l}");
+        }
     }
 
     #[test]
@@ -521,7 +570,7 @@ mod tests {
         assert_eq!(sftp("rest:http://h/x"), None);
         assert_eq!(sftp("/srv/x"), None);
         let pw = Path::new("/run/bko-rescue/s-1-0/password");
-        let c = cmd(Path::new("/r"), "sftp://nas.local/backotter/lovelace", pw, &["cat", "config"], 10, None);
+        let c = cmd(Path::new("/r"), "sftp://nas.local/backotter/lovelace", pw, &["cat", "config"], 10, None, None);
         assert_eq!(c.line(), "/r --repository opendal:sftp --password-file /run/bko-rescue/s-1-0/password --no-progress cat config");
         assert_eq!(
             c.env,
@@ -529,11 +578,11 @@ mod tests {
         );
         // A bare IPv6 address: opendal's ssh takes the port after the last
         // colon, so the port is always written.
-        let c = cmd(Path::new("/r"), "sftp://bko@[fd00::5]/x", pw, &["snapshots"], 10, Some(Path::new("/run/k/ssh-key")));
+        let c = cmd(Path::new("/r"), "sftp://bko@[fd00::5]/x", pw, &["snapshots"], 10, Some(Path::new("/run/k/ssh-key")), None);
         let env: Vec<String> = c.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
         assert_eq!(env, ["OPENDAL_ENDPOINT=ssh://fd00::5:22", "OPENDAL_ROOT=/x", "OPENDAL_KNOWN_HOSTS_STRATEGY=strict", "OPENDAL_USER=bko", "OPENDAL_KEY=/run/k/ssh-key"]);
         // Anything else as it was, no variables.
-        let c = cmd(Path::new("/r"), "rest:https://b.example/x", pw, &["cat", "config"], 10, Some(Path::new("/k")));
+        let c = cmd(Path::new("/r"), "rest:https://b.example/x", pw, &["cat", "config"], 10, Some(Path::new("/k")), None);
         assert!(c.line().contains("--repository rest:https://b.example/x") && c.env.is_empty());
     }
 

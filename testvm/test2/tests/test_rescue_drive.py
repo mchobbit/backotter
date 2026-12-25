@@ -8,6 +8,7 @@ config-part.py's partition tables (GPT and MBR) and its system.json; img-boot.py
 
 import importlib.util
 import os
+import shutil
 import socket
 import struct
 import sys
@@ -74,8 +75,8 @@ class Flows(unittest.TestCase):
         self.app.BIN = os.path.abspath(self.bin)
         self.app.FAILS.clear()
 
-    def run_flow(self, ui, term, holt="app-rec-restore", **more):
-        r = self.app.Run("rd-%s-%s-%d" % (ui, term, time.monotonic_ns()), holt=holt, fake_mount=True, state=True, term=term)
+    def run_flow(self, ui, term, holt="app-rec-restore", rustic="lovelace", **more):
+        r = self.app.Run("rd-%s-%s-%d" % (ui, term, time.monotonic_ns()), holt=holt, rustic=rustic, fake_mount=True, state=True, term=term)
         a = types.SimpleNamespace(hostname="lovelace", password=self.app.PASSWORD, passphrase="for md1",
                                   map_pairs=[("vda", "vdb"), ("vdb", "vdc")], timeout=60, **more)
         seen = []
@@ -105,6 +106,35 @@ class Flows(unittest.TestCase):
         self.assertTrue(r.d.plain)
         self.assertIn("passphrase", flow.steps)
         self.assertEqual(flow.steps[-1], "end")
+
+    def test_a_rest_servers_login_is_typed_first(self):
+        # --login-file (bko-backup.md, BB12): lovelace's backups on a REST server that wants a
+        # login: the same recorded restore, bko-holt given --repo-file for --repo and
+        # rustic-bko no address, with the login's own screen before the backup password's.
+        tmp = tempfile.mkdtemp(prefix="rd-login-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        holt, rustic = os.path.join(tmp, "holt"), os.path.join(tmp, "rustic")
+        shutil.copytree(os.path.join(RESCUE, "scenarios", "app-rec-restore"), holt)
+        shutil.copytree(os.path.join(RESCUE, "rustic", "lovelace"), rustic)
+
+        def edit(path, old, new):
+            with open(path, encoding="utf-8") as f:
+                t = f.read()
+            if old in t:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(t.replace(old, new))
+        edit(os.path.join(holt, "02-stick", "stdout"), "sftp://nas.local/backotter/lovelace", "rest:http://bko@nas.local:8000/lovelace")
+        for c in os.listdir(holt):
+            if os.path.isfile(os.path.join(holt, c, "argv")):
+                edit(os.path.join(holt, c, "argv"), "--repo\n", "--repo-file\n")
+        for c in os.listdir(rustic):
+            edit(os.path.join(rustic, c, "argv"), "--repository\nopendal:sftp\n", "")
+        for ui in ("full", "plain"):
+            with self.subTest(ui=ui):
+                flow, r = self.run_flow(ui, "vt220", holt=holt, rustic=rustic, login="n/a s@fe")
+                self.assertEqual(flow.steps[:4], ["machine", "login", "password", "snapshot"])
+                self.assertIn("end", flow.steps)
+                self.assertFalse([c for c in r.calls() for x in c.get("argv", []) if "s@fe" in x or "s%40fe" in x])
 
     def test_restart_to_go_on_presses_restart(self):
         # RT14 (Haiku): bko-holt stops after partitioning for a restart (app-rec-restart:

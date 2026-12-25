@@ -20,6 +20,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TESTS = Path(__file__).resolve().parent
 BIN = TESTS.parent.parent.parent / "stick" / "layer" / "usr" / "local" / "bin"
@@ -566,6 +567,17 @@ mkdir -p "$last/backotter/machines/%(u)s/repo" && echo '{"format": "backotter-st
 echo x >"$last/backotter/machines/%(u)s/repo/config"
 """ % {"t": self.t, "u": UUID})
         exe(b / "umount", "#!/bin/sh\necho \"umount $*\" >>%s/calls\n" % self.t)
+        # blkid: a btrfs device's own UUID from t/subs.json, else nothing
+        # (never the host's real blkid on a made-up device).
+        exe(b / "blkid", """#!/usr/bin/env python3
+import json, sys
+try:
+    subs = json.load(open("%s/subs.json"))
+except OSError:
+    sys.exit(2)
+v = subs.get(sys.argv[-1])
+print(v) if v else sys.exit(2)
+""" % self.t)
         return {"PATH": "%s:/usr/bin:/bin" % b, "LC_ALL": "C"}
 
     def test_scan_reads_mounted_filesystems_and_mounts_the_rest_read_only(self):
@@ -708,6 +720,151 @@ echo x >"$last/backotter/machines/%(u)s/repo/config"
         self.assertEqual([(s["device"], s["top"], s["mounted_here"]) for s in out["stores"]],
                          [("/dev/sdc1", str(mnt), False)], "once, at the member's mount; nothing mounted again")
         self.assertFalse((self.t / "calls").exists())
+
+    def test_each_store_names_its_uuid_and_whether_it_is_read_only(self):
+        # bko-rescue finds a machine's backup drive by its filesystem's UUID
+        # (bko-backup.md, "Targets and repository layout"), and says the drive
+        # is read without being changed only when its mount is read-only.
+        mnt = self.t / "already"
+        self.make_store(mnt)
+        env = self.fake_tools(str(mnt))
+        d = json.loads((self.t / "lsblk.json").read_text())
+        parts = d["blockdevices"][0]["children"]
+        parts[0]["uuid"], parts[1]["uuid"] = "1b2c3d4e-0000-4000-8000-000000000001", "5e6f-7a8b"
+        (self.t / "lsblk.json").write_text(json.dumps(d))
+        out = json.loads(self.cli("scan", "--json", "--base", self.t / "base", env=env).stdout)
+        devs = {s["device"]: s for s in out["stores"]}
+        self.assertEqual((devs["/dev/sdb1"]["uuid"], devs["/dev/sdb2"]["uuid"]), ("1b2c3d4e-0000-4000-8000-000000000001", "5e6f-7a8b"))
+        self.assertIs(devs["/dev/sdb2"]["read_only"], True, "the scan's own mount")
+        self.assertIsNone(devs["/dev/sdb1"]["read_only"], "a mount mountinfo doesn't list: can't be told")
+        # A mount failed: skipped, with its UUID.
+        exe(self.t / "bin" / "mount", "#!/bin/sh\necho 'mount: wrong fs type' >&2; exit 32\n")
+        out = json.loads(self.cli("scan", "--json", "--base", self.t / "b2", env=env).stdout)
+        self.assertEqual([(k["device"], k["uuid"]) for k in out["skipped"]], [("/dev/sdb2", "5e6f-7a8b")])
+
+    def test_a_mounts_read_only_from_mountinfo(self):
+        old = store.mountinfo
+        try:
+            store.mountinfo = lambda: [("/media/a", ["rw", "relatime"], ["rw"]), ("/media/b", ["ro"], ["rw"]),
+                                       ("/media/c", ["rw"], ["ro", "norecovery"]), ("/media/a", ["ro"], ["ro"]),
+                                       ("/media/d", ["rw"], ["rw"])]
+            self.assertEqual([store.mount_ro(m) for m in ("/media/a", "/media/b", "/media/c", "/media/d", "/x")],
+                             [True, True, True, False, None], "the last mount there; its own options or its filesystem's")
+        finally:
+            store.mountinfo = old
+        if os.path.exists("/proc/self/mountinfo"):
+            self.assertIn("/", [m[0] for m in store.mountinfo()])
+
+    def test_a_btrfs_copy_is_skipped_as_one_not_taken_for_a_member(self):
+        # A dd clone of a btrfs device has its UUID and its device UUID too;
+        # another member of one filesystem has a device UUID of its own.
+        mnt = self.t / "already"
+        self.make_store(mnt)
+        env = self.fake_tools(None)
+        d = json.loads((self.t / "lsblk.json").read_text())
+        parts = d["blockdevices"][0]["children"]
+        one = {"name": "/dev/sdc1", "kname": "/dev/sdc1", "type": "part", "fstype": "btrfs", "label": "pool",
+               "uuid": "1111-2222", "size": 1, "model": None, "serial": None, "tran": None, "mountpoints": [str(mnt)]}
+        parts[:] = [dict(one), dict(one, name="/dev/sdd1", kname="/dev/sdd1", mountpoints=[None])]
+        (self.t / "lsblk.json").write_text(json.dumps(d))
+        (self.t / "subs.json").write_text(json.dumps({"/dev/sdc1": "aaaa", "/dev/sdd1": "aaaa"}))
+        out = json.loads(self.cli("scan", "--json", "--base", self.t / "base", env=env).stdout)
+        self.assertEqual([(s["device"], s["uuid"]) for s in out["stores"]], [("/dev/sdc1", "1111-2222")])
+        self.assertEqual([(k["device"], k["uuid"], k["copy_of"]) for k in out["skipped"]], [("/dev/sdd1", "1111-2222", "/dev/sdc1")])
+        (self.t / "subs.json").write_text(json.dumps({"/dev/sdc1": "aaaa", "/dev/sdd1": "bbbb"}))
+        out = json.loads(self.cli("scan", "--json", "--base", self.t / "base", env=env).stdout)
+        self.assertEqual(([s["device"] for s in out["stores"]], out["skipped"]), (["/dev/sdc1"], []), "two members: one filesystem")
+        # udev's record says it first.
+        udev = self.t / "udev"
+        udev.mkdir()
+        (udev / "b8:33").write_text("E:ID_FS_UUID_SUB=cccc\nE:ID_FS_TYPE=btrfs\n")
+        old = store.UDEV_DATA
+        try:
+            store.UDEV_DATA = str(udev)
+            self.assertEqual(store.uuid_sub({"name": "/dev/sdc1", "maj:min": "8:33"}), "cccc")
+        finally:
+            store.UDEV_DATA = old
+
+    def test_a_seed_device_is_listed_with_the_btrfs_built_on_it(self):
+        # `btrfstune -S 1 A`, then `btrfs device add B` on its mount, makes a
+        # btrfs with a UUID of its own on both, which has the newer files.
+        # The kernel mounts one of the two at a time, so this mount does too.
+        b = self.t / "bin"
+        self.fake_tools(None)
+        exe(b / "mount", """#!/usr/bin/env python3
+import json, os, sys
+t = "%(t)s"
+dev, mnt = sys.argv[-2:]
+fss = json.load(open(t + "/fss.json"))
+fs = fss[os.path.basename(dev)]
+at = json.load(open(t + "/at.json"))
+used = [u for d in at.values() for u in fss[d]["on"]]
+if set(used) & set(fs["on"]):
+    sys.exit("mount: %%s already mounted or mount point busy." %% dev)
+if fs.get("broken"):
+    sys.exit("mount: wrong fs type, bad option, bad superblock on %%s" %% dev)
+at[mnt] = os.path.basename(dev)
+json.dump(at, open(t + "/at.json", "w"))
+for i, u in enumerate(fs["on"], 1):
+    d = "%%s/sysfs/%%s" %% (t, fs["on"][-1])
+    os.makedirs("%%s/devinfo/%%d" %% (d, i))
+    os.makedirs("%%s/devices/%%s" %% (d, next(n for n, f in fss.items() if f["on"][-1] == u)))
+    if not fs.get("old_kernel"):
+        open("%%s/devinfo/%%d/fsid" %% (d, i), "w").write(u + "\\n")
+if fs["store"]:
+    os.makedirs(mnt + "/backotter/machines/%(u)s/repo")
+    open(mnt + "/backotter/store.json", "w").write('{"format": "backotter-store", "schema": 1}')
+    open(mnt + "/backotter/machines/%(u)s/repo/config", "w").write("x")
+""" % {"t": self.t, "u": UUID})
+        exe(b / "umount", """#!/usr/bin/env python3
+import json, os, shutil, sys
+t = "%s"
+at = json.load(open(t + "/at.json"))
+fs = json.load(open(t + "/fss.json"))[at.pop(sys.argv[-1])]
+json.dump(at, open(t + "/at.json", "w"))
+shutil.rmtree("%%s/sysfs/%%s" %% (t, fs["on"][-1]))
+for f in os.listdir(sys.argv[-1]):
+    shutil.rmtree(os.path.join(sys.argv[-1], f))
+""" % self.t)
+
+        def scan(**fss):
+            nodes = []
+            for n, f in fss.items():
+                sb = bytearray(0x1000)
+                sb[0x40:0x48] = b"_BHRfS_M"
+                sb[0x38:0x40] = (1 | (f["seed"] << 32)).to_bytes(8, "little")
+                (self.t / n).write_bytes(bytes(0x10000) + sb)
+                nodes.append({"name": str(self.t / n), "kname": str(self.t / n), "type": "disk", "fstype": "btrfs",
+                              "uuid": f["on"][-1], "size": 1, "mountpoints": [f.get("at")]})
+            (self.t / "lsblk.json").write_text(json.dumps({"blockdevices": nodes}))
+            (self.t / "fss.json").write_text(json.dumps(fss))
+            (self.t / "at.json").write_text("{}")
+            base = Path(tempfile.mkdtemp(prefix="base", dir=self.t))
+            path = "%s:%s" % (b, os.environ["PATH"])
+            with mock.patch.dict(os.environ, {"PATH": path}), mock.patch.object(store, "SYS_BTRFS", str(self.t / "sysfs")):
+                d = store.scan(str(base))
+            shutil.rmtree(self.t / "sysfs", True)
+            return ([os.path.basename(x["device"]) for x in d["stores"]],
+                    [os.path.basename(x["device"]) for x in d["skipped"]])
+
+        a = {"on": ["aaaa"], "seed": True, "store": True}
+        new = {"on": ["aaaa", "bbbb"], "seed": False, "store": True}
+        for old in (False, True):
+            self.assertEqual(scan(vdc=a, vdd=dict(new, old_kernel=old)), (["vdd"], []), "the newer backups")
+            self.assertEqual(scan(vdd=dict(new, old_kernel=old), vdc=a), (["vdd"], []))
+        top = {"on": ["aaaa", "bbbb", "cccc"], "seed": False, "store": True}
+        self.assertEqual(scan(vdc=a, vdd=dict(new, seed=True), vde=top), (["vde"], []), "a seed on a seed")
+        # What only the seed has is listed still.
+        self.assertEqual(scan(vdc=a, vdd=dict(new, store=False)), (["vdc"], []))
+        self.assertEqual(scan(vdc=a, vdd=dict(new, broken=True)), (["vdc"], ["vdd"]))
+        self.assertEqual(scan(vdc=a), (["vdc"], []), "a seed with nothing built on it")
+        # One that somebody has mounted.
+        mnt = self.t / "already"
+        self.make_store(mnt)
+        for i, u in enumerate(new["on"], 1):
+            (self.t / "sysfs" / "bbbb" / "devinfo" / str(i)).mkdir(parents=True)
+            (self.t / "sysfs" / "bbbb" / "devinfo" / str(i) / "fsid").write_text(u + "\n")
+        self.assertEqual(scan(vdc=a, vdd=dict(new, at=str(mnt))), (["vdd"], []))
 
     def test_the_searchs_mounts_through_a_loop_device_are_let_go_of(self):
         # /dev/loop3 has the UUID that the installed system's fstab names (audit 2026-12-22).

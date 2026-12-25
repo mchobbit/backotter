@@ -353,6 +353,8 @@ exit 1
         pre = (f'TREE="{tree}"\nTREE_BASELINE="{baseline}"\nis_ostree() {{ {layout_system}; }}\n'
                'is_abroot() { return 1; }\nis_steamos() { return 1; }\nis_sysupdate() { return 1; }\nis_puppy() { return 1; }\nis_easyos() { return 1; }\n'
                'internal_mounts() { printf "/\\t/\\text4\\n/boot/efi\\t/boot/efi\\tvfat\\n"; }\n'
+               # openKylin's steps on ostree (bs1-common), not this test's.
+               'kylin_backup_hinted() { :; }\nostree_mount_points() { :; }\n'
                f'mount_unlisted() {{ echo "unlisted $1 $2 [$3]" >>{self.log}; '
                f"UNLISTED=$'/mnt/debian\\t{self.ro}/mnt/debian\\text4\\tunlisted\\n/mnt/gone\\t{self.ro}/mnt/gone\\text4\\tunlisted\\n'; }}")
         r = self.bash(self.lib("make_tree", pre=pre) + "make_tree nvme0n1 layout.json")

@@ -788,8 +788,8 @@ This plan was written on 2026-12-01 from the git log, this spec, the memory note
 
 **Rules for every step:**
 - Each commit goes on main by path, once its tests pass and the user says to commit. Nothing is pushed.
-- Mageia work stays at Medium effort, the user's choice. Every bug found gets its own fixer agent at Medium.
-- Source-code changes go through a subagent: the code-at-High rule, at Medium for Mageia. Each wave-2 agent gets its own set of files, and the orchestrator makes the commits one at a time. Agents never commit.
+- Every bug found gets its own fixer agent. Agents run at High effort (user, 2026-12-24; Mageia's were at Medium before).
+- Source-code changes go through a High-effort subagent. Each wave-2 agent gets its own set of files, and the orchestrator makes the commits one at a time. Agents never commit.
 - Every farm job is placed by `testvm/pick-host`. It runs in `/mnt/bko-ram` under a `cmp-run.sh --reserve D M` reservation.
 - Only Chopin publishes to vm-store.
 - `sync-hosts.sh` runs only from main.

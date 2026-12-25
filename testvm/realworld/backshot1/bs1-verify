@@ -110,6 +110,16 @@
 # say so (an older bko-holt; a flag asking for a check, REQUEST) may have
 # e2fsck's lost+found from that boot.
 #
+# On Nitrux's NX Overlayroot (docs/design/nitrux.md; bs1-common's
+# is_overlayroot) the files' tree is the layout's, the real root (read-only
+# at /media/root-ro) as /, the ESP, /home and /var/lib, never the merged /
+# nor its tmpfs upper, which differs from boot to boot; the root-on-disk
+# check is of /media/root-ro and the restore's log is looked for there.  It
+# fails while NUTS is at work or an update it installed waits for its
+# reboot (nuts_busy), and, where the baseline has overlayroot.txt, unless
+# this boot is NX Overlayroot's again with the same overlayroot= and the
+# real root's filesystem (type and UUID).
+#
 # When the baseline's unlock.txt says drive, each LUKS volume it lists as
 # opened by the backup drive's key must have been opened that way at this
 # boot too, not typed (unlock_mode in bs1-common); each it lists as own by a
@@ -208,7 +218,9 @@ na=0
 # not_applicable WHAT: a check that can say nothing here, told and counted
 # apart: neither passed nor failed.
 not_applicable() { say "  n/a   $1"; na=$((na + 1)); }
-trap drop_tree EXIT
+# drop_tree fails when a mount point the tree made stays (bs1-common): so
+# does the run then.
+trap 'drop_tree || exit 1' EXIT
 
 # The updaters stopped for this boot (SteamOS's also masked, in /run), then:
 # did one run since it started?
@@ -316,6 +328,14 @@ sys.exit(1)
 ' "$1"
 }
 packages_same() { package_list | same_as "$RUN/baseline/packages.txt"; }
+# nitrux_refusal FILE: whether FILE (a baseline's packages.txt) holds Nitrux's
+# dpkg-query refusal, its colours taken out, and not a package list: a
+# backup from before package_list knew Nitrux (bs1-common, nitrux_version)
+# recorded that banner, whose art differs from one run to the next.
+nitrux_refusal() {
+    local esc=$'\033'
+    sed "s/${esc}\[[0-9;?]*[A-Za-z]//g" "$1" 2>/dev/null | grep -q 'is not supported on the host system'
+}
 swap_same() {
     local how=
     grep -qs '^/dev/dm-' "$RUN/baseline/swap-names.txt" && how=raw
@@ -395,15 +415,15 @@ fstype_at() {
 # boot_finished STATE RC: whether system_settled (bs1-common), which said
 # STATE and returned RC, saw the boot finish: systemd running or degraded
 # (degraded's failed units are judged by "no unit fails that didn't before
-# the backup"), FreeBSD's rc, Slackware's rc.M, PCLinuxOS's rc or Puppy's
-# rc.services done, or dinit or 66 with no service changing state.  no-systemd, an
+# the backup"), FreeBSD's rc, Slackware's rc.M, PCLinuxOS's rc, Puppy's
+# rc.services or the rc of MX's sysvinit done, or dinit or 66 with no service changing state.  no-systemd, an
 # init it can't judge, isn't asked: not applicable.  Not a boot still "starting" or "initializing" after its
 # 5 min, nor one in "maintenance", "stopping" or "offline": until 2026-12-01
 # only "unknown" failed, and those passed.
 boot_finished() {
     if [[ $2 -eq 0 ]]; then
         case $1 in
-            running|degraded|rc-finished|rc.M-finished|rc.d-finished|rc.services-finished|dinit-finished|66-finished) return 0 ;;
+            running|degraded|rc-finished|rc.M-finished|rc.d-finished|rc.services-finished|sysv-rc-finished|dinit-finished|66-finished) return 0 ;;
         esac
     fi
     if [[ $2 -ne 0 ]]; then echo "the boot hadn't finished after 5 min: it was still \"$1\""
@@ -559,7 +579,9 @@ if is_ostree; then
     # First, so nothing stages a deployment while the rest is compared.
     hold_updates
     check "no updater ran since this boot" updaters_quiet
-    check "rpm-ostree's deployments are the baseline's: none staged or new" rpm_ostree_same
+    # openKylin has no rpm-ostree: its deployments are compared below
+    # (ostree admin status).
+    if ! is_openkylin; then check "rpm-ostree's deployments are the baseline's: none staged or new" rpm_ostree_same; fi
 elif is_abroot; then
     # First, so no upgrade writes the other root while the rest is compared.
     hold_updates
@@ -586,6 +608,14 @@ elif is_deepin; then
     check "deepin's cleanup job ran in this boot and is done" deepin_settle
     check "no package or deployment job is at work (bs1-deepin busy)" python3 "$DEEPIN_TOOL" busy
     hold_updates
+elif is_overlayroot; then
+    # NUTS has nothing to hold (bs1-common): not at work, nothing waiting.
+    check "NUTS isn't at work, and no update of its waits for a reboot (nuts_busy)" nuts_busy
+fi
+# NX Overlayroot's boot again, over the restored real root.
+overlayroot_same() { is_overlayroot && overlayroot_record | same_as "$RUN/baseline/overlayroot.txt"; }
+if [[ -s $RUN/baseline/overlayroot.txt ]]; then
+    check "/ is NX Overlayroot's overlay again, with the baseline's overlayroot= and real root (overlayroot.txt): $(paste -sd ' ' "$RUN/baseline/overlayroot.txt")" overlayroot_same
 fi
 # The backup's own name, even where the testbed has been renamed since; a run
 # from before phase 1 recorded it: any name the testbed has had.
@@ -605,7 +635,14 @@ failed_units >"$ATTEMPT/failed-units-after.txt"
 new_failed=$(comm -13 "$RUN/baseline/failed-units.txt" "$ATTEMPT/failed-units-after.txt")
 [[ -z $new_failed ]] || say "failed since the backup: $new_failed"
 if ! by=$(failed_units_by); then
-    not_applicable "no unit fails that didn't before the backup: nothing here tells which failed under this init ($(pid1_name))"
+    # A baseline from before is_systemd_booted (bs1-common) may say systemd
+    # for a stand-in systemctl with no systemd (Nitrux's OpenRC): what it
+    # listed isn't failed units, and this boot has nothing to ask either.
+    if [[ $(cat "$RUN/baseline/failed-units-by.txt" 2>/dev/null) == systemd ]]; then
+        not_applicable "no unit fails that didn't before the backup: nothing here tells which failed under this init ($(pid1_name)); the baseline's \"systemd\" was a systemctl with no systemd booted (PID 1 isn't systemd), not a failed-units list"
+    else
+        not_applicable "no unit fails that didn't before the backup: nothing here tells which failed under this init ($(pid1_name))"
+    fi
 elif [[ $by == dinit && $(cat "$RUN/baseline/failed-units-by.txt" 2>/dev/null) != dinit ]]; then
     # bs1-backup asked dinit nothing until 2026-12-13.
     not_applicable "no unit fails that didn't before the backup: that backup didn't ask dinit"
@@ -643,6 +680,8 @@ if is_easyos; then
     fi
 elif is_puppy; then
     check "the restore's log is on the restored frugal install's partition" test -d "$PUPPY_SAVE_AT/bko-holt"
+elif is_overlayroot; then
+    check "the restore's log is on the restored real root (${OVL_RO%/}/var/log/bko-holt)" test -d "${OVL_RO%/}/var/log/bko-holt"
 else
     check "the restore's log is on the restored system" test -d /var/log/bko-holt
 fi
@@ -651,7 +690,11 @@ if efi_booted && [[ -n $FREEBSD ]]; then
 elif efi_booted; then
     check "firmware booted the restored ESP's entry" booted_the_restored_esp
 fi
-check "the package list is unchanged" packages_same
+if nitrux_refusal "$RUN/baseline/packages.txt"; then
+    not_applicable "the package list is unchanged: the baseline holds Nitrux's dpkg-query refusal, not a package list (a backup from before BackShot1 knew Nitrux keeps none; now: $(package_list | paste -sd ';' -))"
+else
+    check "the package list is unchanged" packages_same
+fi
 # bs1-restore --reformat: each filesystem it names is that type now.
 reformatted= layout_args=()
 if [[ -s $ATTEMPT/reformat ]]; then
@@ -852,7 +895,33 @@ step "the restored tree before its first boot, as the restore found it"
 strict_found
 
 step "the layout, as the restored system sees it"
+# A mount point an earlier run's tree made in the physical root and left
+# there (ostree_mount_points: an earlier bs1-verify of this restore), gone
+# before the dump looks.  One recorded that is still there (not empty,
+# mounted on, not the directory made, or no way to tell): the physical
+# root may carry a harness's directory, and the comparisons after would
+# mean nothing.  Not the restore's fault, or not known to be: no RESULT
+# (bs1-list: "restored, not verified"), no verdict; once it's checked and
+# its record line deleted, bs1-verify runs again (a directory the restore
+# left is then the mount points' check's FAIL below).
+if is_ostree && ! tree_made_leftovers; then
+    die "a mount point an earlier run's tree recorded is still in the physical root (said above): this restore isn't checked, no RESULT; run bs1-verify again once it's checked and its record line deleted"
+fi
 check "bko-holt dump works" sh -c "'$BIN/bko-holt' dump --only-disk '$disk' >'$ATTEMPT/after.json'"
+# ostree (openKylin): the restored physical root lacks the mount points the
+# source's did (boot.ostree.mount_points_absent), no more and no fewer: a
+# directory load left in it (/data) would be in no other check, and the
+# tree here is laid out by it.  It stops here if not.
+if is_ostree && python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$ATTEMPT/after.json" 2>/dev/null; then
+    if why=$(ostree_absent_same "$RUN/layout.json" "$ATTEMPT/after.json"); then
+        say "  ok    the restored physical root lacks the mount points the source's did: $why"
+    else
+        say "  FAIL  the restored physical root's mount points aren't the source's: $why"
+        fails=$((fails + 1))
+        echo "FAIL: $fails checks (stopped at the physical root's mount points)" >"$ATTEMPT/RESULT"
+        die "the restored physical root's mount points aren't the source's: $why"
+    fi
+fi
 # FreeBSD: an ESP the backup kept as its image (not mounted, so not in the
 # files: GhostBSD's stock layout) came back byte for byte.
 if [[ -n $FREEBSD ]] && grep -q '"esp_image"' "$RUN/layout.json"; then
@@ -931,8 +1000,21 @@ if is_ostree; then
     }
     no_boot_counter() { ! grep '^grubenv boot_counter=' "$O/deployments.txt"; }
     at_latest() { grep -x 'bootupctl At latest version' "$O/deployments.txt"; }
+    # openKylin (docs/design/openkylin-custom.md, section 8.2): / is the
+    # booted deployment's directory on the physical root, of the baseline's
+    # type (its record's rootfs); no rpm-ostree, composefs or bootupd.
+    okylin_root() {
+        local want
+        want="$(sed -n 's/^rootfs //p' "$B/deployments.txt") /$(sed -n 's/^booted //p' "$O/deployments.txt")"
+        echo "/: $(findmnt -rno FSTYPE,FSROOT /), want $want"
+        [[ $want != " /"* && $want != "- /"* && $(findmnt -rno FSTYPE,FSROOT /) == "$want" ]]
+    }
     check "the booted deployment is the baseline's, checksum and serial: $(sed -n 's/^booted //p' "$O/deployments.txt")" same booted
-    check "/ is a composefs overlay" test "$(findmnt -no FSTYPE,SOURCE /)" == "overlay composefs"
+    if is_openkylin; then
+        check "/ is the booted deployment on the physical root, of the baseline's type" okylin_root
+    else
+        check "/ is a composefs overlay" test "$(findmnt -no FSTYPE,SOURCE /)" == "overlay composefs"
+    fi
     check "SELinux is as before: $(sed -n 's/^selinux //p' "$O/deployments.txt")" same selinux
     check "ostree admin status is the baseline's: deployments, order, pins" same status
     check "the deployments and their hostnames are the baseline's" same deployment
@@ -943,9 +1025,11 @@ if is_ostree; then
     check "the deployment roots' flags (lsattr -d) are the baseline's" same lsattr
     check "each btrfs filesystem uses at most 5% more than before" space_within
     check "ostree fsck passes (every object's checksum)" sh -c "ostree fsck >'$O/fsck.txt' 2>&1"
-    check "rpm-ostree status works" rpm-ostree status
-    check "bootupctl status says At latest version" at_latest
-    check "bootupd-state.json is the baseline's" same bootupd-state
+    if ! is_openkylin; then
+        check "rpm-ostree status works" rpm-ostree status
+        check "bootupctl status says At latest version" at_latest
+        check "bootupd-state.json is the baseline's" same bootupd-state
+    fi
     check "grubenv has no boot_counter" no_boot_counter
 fi
 
@@ -1063,6 +1147,10 @@ if is_deepin; then
     check "this boot is the baseline's default deployment, as bs1-deepin boot-check sees it (deepin/boot-check.txt): its layers, kernel, initrd and command line" \
         test "$rc" = 0 -a "$(head -n 1 "$O/boot-check.txt")" = "booted: the default deployment $(sed -n 's/^booted //p' "$B/deepin.txt" 2>/dev/null)"
 fi
+
+# ostree: the tree's mount points the physical root lacks taken away
+# again (drop_tree; at the exit too, but the result must count it).
+if is_ostree; then check "the tree's mount points are gone from the physical root again" drop_tree; fi
 
 say "$strict_out"
 say "$layout_out"

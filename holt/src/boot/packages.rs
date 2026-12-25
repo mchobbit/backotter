@@ -273,9 +273,220 @@ pub(crate) fn eopkg_packages(sys: &Sys) -> Vec<Package> {
     out
 }
 
-/// Whether this is Gentoo: baselayout's /etc/gentoo-release.
+/// Whether this is Gentoo: baselayout's /etc/gentoo-release, unless
+/// os-release says `MocaccinoOS` (`is_mocaccino`), whose ISO carries that
+/// file too: the os id wins.
 pub(crate) fn is_gentoo(sys: &Sys) -> bool {
-    sys.exists("/etc/gentoo-release")
+    sys.exists("/etc/gentoo-release") && !is_mocaccino(sys)
+}
+
+/// Whether this is `MocaccinoOS` (docs/design/mocaccino.md): os-release's
+/// `ID=mocaccinoos`.  Built from Gentoo's packages (it has
+/// /etc/gentoo-release, no /var/db/pkg), its packages are luet's
+/// (`luet_packages`) and its initramfs mocaccino-dracut's.
+pub(crate) fn is_mocaccino(sys: &Sys) -> bool {
+    crate::osrel::read(sys).is_some_and(|o| o.get("ID") == Some("mocaccinoos"))
+}
+
+/// A luet package's `CATEGORY/NAME-VERSION` (`luet search --installed
+/// --quiet`'s line) split into its bare name, as Portage's are here, and
+/// its version: the version starts after the last dash a digit follows
+/// ("kernel/mocaccino-lts-initramfs-6.12.1" is mocaccino-lts-initramfs
+/// 6.12.1, "layers/system-x-20261201" system-x 20261201).
+pub(crate) fn split_luet(line: &str) -> Option<(&str, &str)> {
+    let (cat, pv) = line.split_once('/')?;
+    let i = pv
+        .char_indices()
+        .filter(|&(i, c)| c == '-' && pv[i + 1..].starts_with(|d: char| d.is_ascii_digit()))
+        .map(|(i, _)| i)
+        .next_back()?;
+    (!cat.is_empty() && i > 0 && !cat.contains(char::is_whitespace) && !pv.contains(char::is_whitespace))
+        .then(|| (&pv[..i], &pv[i + 1..]))
+}
+
+/// Installed packages from luet's system database (`MocaccinoOS`), as luet
+/// itself lists them (`luet search --installed --quiet .`, as bs1-common's
+/// `luet_packages` lists them), but never from the source's own database:
+/// luet opens its bolt file (DB/luet.db, mode 600) read-write, and makes
+/// directories beside it, so it reads a private copy (`luet_db_copy`)
+/// named by `--system-dbpath`, with `--system-target /` so luet's
+/// configuration can't put it elsewhere.  luet's other writes go into
+/// that directory too (`luet_env`): by luet's master, every command ends
+/// by removing its `system.tmpdir_base` (by default `$TMPDIR/tmpluet`,
+/// the source's /tmp/tmpluet), and logs to /var/log/luet.log when
+/// luet.yaml turns its log file on (`--logfile ""` turns it off on the
+/// command line as well, for a luet that doesn't read the environment's;
+/// a luet without that flag fails, and lists nothing).  Names are bare,
+/// without the category; luet has no architecture.  Lines that aren't
+/// `CATEGORY/NAME-VERSION` (luet's messages) are skipped.  Nothing
+/// without root (the database is root's), under --sysroot (no command
+/// runs: nothing is copied into the tree), without luet or its database,
+/// when the copy can't be made, or when luet fails; the directory, with
+/// all luet made in it, goes after (on a panic too), and an earlier
+/// dump's left behind goes first (`luet_stale`).
+pub(crate) fn luet_packages(sys: &Sys) -> Vec<Package> {
+    if !sys.privileged || !sys.runs_commands() || !sys.installed("luet") {
+        return Vec::new();
+    }
+    let Some(db) = luet_db(sys) else {
+        return Vec::new();
+    };
+    luet_stale(sys);
+    let dir = format!("{}/luet-db.{}", crate::sys::RUN_DIR, std::process::id());
+    let _gone = RemovedAfter(sys.p(&dir));
+    let t = if luet_db_copy(sys, &db, &dir) {
+        let at = sys.p(&dir).display().to_string();
+        let env = luet_env(&at);
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        sys.run_env("luet", &luet_args(&at), &env)
+    } else {
+        None
+    };
+    let Some(t) = t else {
+        return Vec::new();
+    };
+    let mut out: Vec<Package> = t
+        .lines()
+        .filter_map(|l| split_luet(l.trim()))
+        .map(|(n, v)| Package::new(n, v, ""))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// luet's arguments in `luet_packages`, AT its private directory (as luet
+/// sees it): the installed list, quiet, its log file off, on the copy.
+pub(crate) fn luet_args(at: &str) -> [&str; 10] {
+    ["search", "--installed", "--quiet", "--logfile", "", "--system-dbpath", at, "--system-target", "/", "."]
+}
+
+/// The private directory of `luet_packages`, removed when it goes out of
+/// scope, a panic's unwinding too.  Only bko-holt's own directory, made
+/// just now (or a leftover of the same name): a link there is removed,
+/// never followed.
+struct RemovedAfter(std::path::PathBuf);
+
+impl Drop for RemovedAfter {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// An earlier dump's luet directories (`RUN_DIR/luet-db.PID`) that it
+/// didn't remove (killed): each that is a directory of ours (our uid, not
+/// a link) whose dump isn't running any more (no /proc/PID) goes; none
+/// without /proc, where that can't be told.
+fn luet_stale(sys: &Sys) {
+    use std::os::unix::fs::MetadataExt;
+    if !std::path::Path::new("/proc/self").exists() {
+        return;
+    }
+    let me = std::process::id().to_string();
+    let uid = crate::sys::euid();
+    for name in sys.list(crate::sys::RUN_DIR) {
+        let Some(pid) = name.strip_prefix("luet-db.") else {
+            continue;
+        };
+        if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) || pid == me {
+            continue;
+        }
+        if std::path::Path::new("/proc").join(pid).exists() {
+            continue;
+        }
+        let p = sys.p(&format!("{}/{name}", crate::sys::RUN_DIR));
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir() && m.uid() == uid) {
+            let _ = std::fs::remove_dir_all(&p);
+        }
+    }
+}
+
+/// luet's environment in `luet_packages`, AT its private directory (as
+/// luet sees it), as bs1-common's `luet_packages` sets it: `TMPDIR` (made
+/// with the copy) and `system.tmpdir_base` under AT/tmp, the package
+/// cache, the log file off and AT/luet.log, and no lock.  The cache path
+/// is AT/cache; luet's master joins even an absolute one to its database
+/// path (its setCachePath tests the empty `cachepath`, not the setting,
+/// for `IsAbs`), so there it is AT/AT/cache (AT/run/bko-holt/luet-db.PID/cache):
+/// in AT either way.
+pub(crate) fn luet_env(at: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("TMPDIR", format!("{at}/tmp")),
+        ("LUET_SYSTEM__TMPDIR_BASE", format!("{at}/tmp/tmpluet")),
+        ("LUET_SYSTEM__PKGS_CACHE_PATH", format!("{at}/cache")),
+        ("LUET_LOGGING__ENABLE_LOGFILE", "false".to_string()),
+        ("LUET_LOGGING__PATH", format!("{at}/luet.log")),
+        ("LUET_NOLOCK", "true".to_string()),
+    ]
+}
+
+/// The largest luet database `luet_packages` copies (`MocaccinoOS`'s is 16
+/// MiB).
+const LUET_DB_MAX: u64 = 1 << 30;
+
+/// luet's system database file: `system.database_path` of
+/// /etc/luet/luet.yaml (`MocaccinoOS`: /var/luet/db), else luet's own
+/// defaults (/var/luet/db, /var/cache/luet), each with its luet.db; the
+/// first that is a file.
+pub(crate) fn luet_db(sys: &Sys) -> Option<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    if let Some(t) = sys.read("/etc/luet/luet.yaml") {
+        let mut in_system = false;
+        for l in t.lines() {
+            let l = l.split(" #").next().unwrap_or("").trim_end();
+            if l.trim().is_empty() || l.trim_start().starts_with('#') {
+                continue;
+            }
+            if !l.starts_with([' ', '\t']) {
+                in_system = l.trim() == "system:";
+                continue;
+            }
+            if let Some(v) = l.trim().strip_prefix("database_path:").filter(|_| in_system) {
+                let v = v.trim().trim_matches(|c| c == '"' || c == '\'');
+                if v.starts_with('/') && !v.split('/').any(|p| p == "..") {
+                    dirs.push(v.trim_end_matches('/').to_string());
+                }
+            }
+        }
+    }
+    dirs.extend(["/var/luet/db".to_string(), "/var/cache/luet".to_string()]);
+    dirs.into_iter().map(|d| format!("{d}/luet.db")).find(|f| sys.is_file(f))
+}
+
+/// DB copied into DIR (a new directory, mode 700, under bko-holt's run
+/// directory) as DIR/luet.db, mode 600, read and never written, with
+/// DIR/tmp (mode 700) for luet's `TMPDIR` (`luet_env`): whether it was.
+fn luet_db_copy(sys: &Sys, db: &str, dir: &str) -> bool {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let run = sys.p(crate::sys::RUN_DIR);
+    if std::fs::symlink_metadata(&run).is_err() {
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&run);
+    }
+    if !std::fs::symlink_metadata(&run).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    let d = sys.p(dir);
+    let _ = std::fs::remove_dir_all(&d);
+    if std::fs::DirBuilder::new().mode(0o700).create(&d).is_err()
+        || std::fs::DirBuilder::new().mode(0o700).create(d.join("tmp")).is_err()
+    {
+        return false;
+    }
+    let Ok(from) = std::fs::File::open(sys.p(db)) else {
+        return false;
+    };
+    if !from.metadata().is_ok_and(|m| m.is_file() && m.len() <= LUET_DB_MAX) {
+        return false;
+    }
+    let Ok(mut to) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(d.join("luet.db"))
+    else {
+        return false;
+    };
+    std::io::copy(&mut std::io::Read::take(from, LUET_DB_MAX), &mut to).is_ok()
 }
 
 /// Whether `v` is a Portage version without its revision: `N(.N)*[a-z]?`
@@ -391,6 +602,8 @@ pub(crate) fn pkgtools_packages(sys: &Sys) -> Vec<Package> {
 /// A package database `package_database` reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PackageDb {
+    /// `MocaccinoOS`'s (`luet_packages`).
+    Luet,
     Portage,
     Pkgtools,
     Dpkg,
@@ -408,6 +621,7 @@ impl PackageDb {
     /// Its name in the dump (`boot.package_db`).
     pub(crate) fn name(self) -> &'static str {
         match self {
+            Self::Luet => "luet",
             Self::Portage => "portage",
             Self::Pkgtools => "pkgtools",
             Self::Dpkg => "dpkg",
@@ -425,6 +639,7 @@ impl PackageDb {
     /// (`rpm_packages`).
     fn read(self, sys: &Sys) -> Option<Result<Vec<Package>, String>> {
         let list = match self {
+            Self::Luet => is_mocaccino(sys).then(|| luet_packages(sys)),
             Self::Portage => is_gentoo(sys).then(|| portage_packages(sys)),
             Self::Pkgtools => is_slackware(sys).then(|| pkgtools_packages(sys)),
             Self::Dpkg => sys
@@ -508,7 +723,8 @@ fn os_release_dbs(sys: &Sys) -> Vec<PackageDb> {
 }
 
 /// The installed packages, and the database they came from (None: the
-/// system has none bko-holt reads).  Portage first: a Gentoo can have dpkg
+/// system has none bko-holt reads).  `MocaccinoOS`'s luet first, though it
+/// has /etc/gentoo-release.  Then Portage: a Gentoo can have dpkg
 /// or rpm emerged as tools.  Slackware next: a full install has rpm (series
 /// ap).  Then the database of the family os-release names (its ID, then
 /// `ID_LIKE`; r2bugreport-4): a Fedora, openSUSE or Arch with dpkg
@@ -544,7 +760,7 @@ pub(crate) fn package_database(sys: &Sys) -> (Option<PackageDb>, Result<Vec<Pack
 /// database is there, gave none.
 fn packages_of(sys: &Sys, rpm: &mut Option<String>) -> (Option<PackageDb>, Vec<Package>) {
     let named = os_release_dbs(sys);
-    let first = [PackageDb::Portage, PackageDb::Pkgtools];
+    let first = [PackageDb::Luet, PackageDb::Portage, PackageDb::Pkgtools];
     for db in first
         .into_iter()
         .chain(named.iter().copied())

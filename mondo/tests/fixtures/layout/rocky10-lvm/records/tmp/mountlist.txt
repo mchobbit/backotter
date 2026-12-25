@@ -1,0 +1,4 @@
+/dev/vda3 lvm lvm 15725568 Opv0gf-8lPn-3dRy-HpWI-y9p3-oQj1-dNIkb9
+/dev/mapper/rl_rocky10--lvm-root / xfs lvm ed2eba30-f65c-4d0c-a038-a32055e08142
+/dev/vda2 /boot xfs 1048576 b9bbcd69-0048-4f7c-88f7-078ffceaf78e
+/dev/mapper/rl_rocky10--lvm-swap swap swap lvm b045d99f-7cde-44c8-a429-cfdb710efa38

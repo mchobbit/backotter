@@ -87,6 +87,7 @@
     "holt/src/json.rs",
     "holt/src/bip39-english.txt",
     "holt/src/stick.rs",
+    "holt/tests/rest-addresses.txt",
     "holt/src/report/zfs.rs",
     "tree:holt/tests/corpus/**/plan.json",
     "tree:holt/tests/fixtures/**/*-json/*.json",
@@ -106,7 +107,7 @@
      "need": true
     }
    ],
-   "notes": "rescue/README.md, COMMIT (git archive writes the commit into it for build-holt.sh), abi/ and .gitignore are read by no step (tests/test_gate_rescue.py checks that every other file of rescue/ is an input). holt/src/json.rs is compiled in (#[path]); bip39-english.txt and stick.rs are compared with bko-rescue's own; report/zfs.rs's limit on a zfs walk with report-bug's; the corpus' plans and the fixtures' *-json documents are what demo-test.py's holt_schema.py reads under holt/tests. Measured on clementi, idle, 2026-12-23: 329 s, its RAM directory 0.23 GiB at its peak; the timeout leaves every terminal test its own 600 s"
+   "notes": "rescue/README.md, COMMIT (git archive writes the commit into it for build-holt.sh), abi/ and .gitignore are read by no step (tests/test_gate_rescue.py checks that every other file of rescue/ is an input). holt/src/json.rs is compiled in (#[path]); bip39-english.txt and stick.rs are compared with bko-rescue's own; report/zfs.rs's limit on a zfs walk with report-bug's; rest-addresses.txt holds the rest-server addresses that it and bko-backup's setup take; the corpus' plans and the fixtures' *-json documents are what demo-test.py's holt_schema.py reads under holt/tests. Measured on clementi, idle, 2026-12-23: 329 s, its RAM directory 0.23 GiB at its peak; the timeout leaves every terminal test its own 600 s"
   },
   "holt-root": {
    "part": "fast",
@@ -702,6 +703,7 @@
     "tree:testvm/test2/tests/fixtures/**",
     "tree:testvm/test2/tests/farm/**",
     "tree:testvm/backshot2/**",
+    "tree:testvm/bko-backup-proof/**",
     "testvm/og2/og2lib/*.py",
     "tree:testvm/og2/*",
     "tree:testvm/og2/fuzz/*",

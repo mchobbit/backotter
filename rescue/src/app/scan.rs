@@ -114,7 +114,30 @@ pub struct Store {
     pub top: String,
     /// Its disk as people tell disks apart: "WD Elements 25A3, 4.00 TB".
     pub disk: String,
+    /// The file system's label and type, and its disk's serial, as lsblk
+    /// gives them: what a machine's drive (drive.rs) is looked for by when
+    /// its UUID can't be.
+    pub label: Option<String>,
+    pub fstype: Option<String>,
+    pub serial: Option<String>,
+    /// The file system's UUID, as lsblk gives it: what a machine's drive
+    /// is found by (drive.rs).  None from a bko-store before 2026-12-22.
+    pub uuid: Option<String>,
+    /// Its mount is read-only: the scan's own (`mounted_here`), or another
+    /// that mountinfo says is.  A mount someone made read-write (from the
+    /// shell) isn't, and the drive's screens don't say it is unchanged.
+    pub read_only: bool,
     pub machines: Vec<Found>,
+}
+
+/// A file system the scan couldn't read read-only (its `skipped`): its
+/// mount failed (a type or option the kernel refuses, an XFS copy whose
+/// UUID is mounted already), or it is a btrfs copy of another device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Skipped {
+    pub device: String,
+    pub uuid: Option<String>,
+    pub why: Option<String>,
 }
 
 impl Store {
@@ -240,17 +263,41 @@ pub fn read(v: &Value) -> Result<Vec<Store>, String> {
             });
         }
         if !machines.is_empty() {
-            out.push(Store { device, top, disk, machines });
+            let hint = |x: Option<&Value>| x.and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
+            let (label, fstype, serial, uuid) = (hint(st.get("label")), hint(st.get("fstype")), hint(st.at(&["disk", "serial"])), uuid_of(st));
+            // An older bko-store says nothing of it: its own mounts were
+            // read-only, another's can't be told.
+            let read_only = match st.get("read_only") {
+                Some(v) => v.as_bool() == Some(true),
+                None => st.get_bool("mounted_here") == Some(true),
+            };
+            out.push(Store { device, top, disk, label, fstype, serial, uuid, read_only, machines });
         }
     }
     Ok(out)
 }
 
-/// The filesystems a `bko-store-scan` document (one `read` takes) says it
-/// couldn't look in (`skipped`: the mount failed, or a folder's read), by
-/// device.
-pub fn skipped(v: &Value) -> Vec<String> {
-    v.arr_at(&["skipped"]).iter().filter_map(|k| k.get_str("device")).filter(|d| path_ok(d)).map(str::to_string).collect()
+/// A store's or skipped file system's `uuid`, when it is one (letters,
+/// digits and `-`, as a drive's: stick.rs's `Drive::read`).
+fn uuid_of(v: &Value) -> Option<String> {
+    let u = v.get_str("uuid")?.trim();
+    (!u.is_empty() && u.len() <= super::stick::DRIVE_UUID_MAX && u.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).then(|| u.to_string())
+}
+
+/// The file systems a `bko-store-scan` document says it skipped, in its
+/// order (each with a device); none when it isn't one.
+pub fn skipped(v: &Value) -> Vec<Skipped> {
+    if v.get_str("format") != Some(FORMAT) || v.get_u64("schema") != Some(SCHEMA) {
+        return Vec::new();
+    }
+    v.arr_at(&["skipped"])
+        .iter()
+        .filter_map(|k| {
+            let device = k.get_str("device").filter(|d| path_ok(d))?.to_string();
+            let why = k.get_str("why").map(str::trim).filter(|w| !w.is_empty()).map(str::to_string);
+            Some(Skipped { device, uuid: uuid_of(k), why })
+        })
+        .collect()
 }
 
 /// An old stick's folder's snapshots (newest first) its README.txt
@@ -328,13 +375,30 @@ mod tests {
     }
 
     #[test]
-    fn a_scan_names_what_it_couldnt_look_in() {
-        let v = crate::json::parse(
-            r#"{"format":"bko-store-scan","schema":1,"stores":[],"skipped":[{"device":"/dev/sdc1","why":"mount failed"},{"device":"/dev/sdd1"},{"why":"x"},{"device":"rel"}]}"#,
-        )
-        .unwrap();
-        assert_eq!(skipped(&v), ["/dev/sdc1", "/dev/sdd1"]);
-        assert!(skipped(&doc(LOVELACE)).is_empty());
+    fn a_stores_uuid_and_whether_its_mount_is_read_only() {
+        let st = read(&doc(LOVELACE)).unwrap();
+        assert_eq!((st[0].uuid.clone(), st[0].read_only), (None, true), "an older scan: its own mount");
+        let with = |extra: &str, skipped: &str| {
+            crate::json::parse(&format!(
+                r#"{{"format":"bko-store-scan","schema":1,"stores":[{{"device":"/dev/sdb4","top":"/media/x","mounted_here":false{extra},
+                "disk":{{"name":"/dev/sdb"}},"machines":[{LOVELACE}]}}],"skipped":[{skipped}]}}"#
+            ))
+            .unwrap()
+        };
+        let st = read(&with(r#","uuid":"1B2C-3D4E","read_only":null"#, "")).unwrap();
+        assert_eq!((st[0].uuid.as_deref(), st[0].read_only), (Some("1B2C-3D4E"), false), "can't be told: not read-only");
+        assert!(read(&with(r#","read_only":true"#, "")).unwrap()[0].read_only);
+        assert!(!read(&with("", "")).unwrap()[0].read_only, "another's mount, an older scan");
+        assert_eq!(read(&with(r#","uuid":"../x""#, "")).unwrap()[0].uuid, None);
+        let k = skipped(&with("", r#"{"device":"/dev/sdc1","uuid":"1B2C-3D4E","why":"a copy"},{"device":"/dev/sdd1","why":" "},{"uuid":"x"},{"device":"rel"}"#));
+        assert_eq!(
+            k,
+            vec![
+                Skipped { device: "/dev/sdc1".into(), uuid: Some("1B2C-3D4E".into()), why: Some("a copy".into()) },
+                Skipped { device: "/dev/sdd1".into(), uuid: None, why: None }
+            ]
+        );
+        assert!(skipped(&crate::json::parse(r#"{"format":"other","skipped":[{"device":"/dev/sdc1"}]}"#).unwrap()).is_empty());
     }
 
     #[test]

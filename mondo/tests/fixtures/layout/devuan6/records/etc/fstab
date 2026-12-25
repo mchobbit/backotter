@@ -1,0 +1,18 @@
+# /etc/fstab: static file system information.
+#
+# Use 'blkid' to print the universally unique identifier for a
+# device; this may be used with UUID= as a more robust way to name devices
+# that works even if disks are added and removed. See fstab(5).
+#
+# systemd generates mount units based on this file, see systemd.mount(5).
+# Please run 'systemctl daemon-reload' after making changes here.
+#
+# <file system> <mount point>   <type>  <options>       <dump>  <pass>
+# / was on /dev/vda3 during installation
+UUID=8ae15de1-02c7-4f77-88db-18efae9bfbd0 /               ext3    errors=remount-ro 0       1
+# /boot was on /dev/vda1 during installation
+UUID=888779b2-1f9f-4b15-b92d-ceac1a2f352e /boot           ext4    defaults        0       2
+# swap was on /dev/vda2 during installation
+UUID=f28fbbc1-012e-49a1-82b5-c258a0f81fd9 none            swap    sw              0       0
+/dev/sr0        /media/cdrom0   udf,iso9660 user,noauto     0       0
+/dev/sr1        /media/cdrom1   udf,iso9660 user,noauto     0       0

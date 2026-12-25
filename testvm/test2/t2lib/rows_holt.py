@@ -70,7 +70,7 @@ ALL_PHASES = ["source", "backup", "rebuild", "verify"]
 # manifest's env lines.)
 DEBUG_ENV = ("HT_QUICK", "HT_THROUGH", "HT_KEEP", "HT_FAIL_AT", "HT_RESCUER", "HT_RESCUER_IMG",
              "HT_RESCUER_UEFI_IMG", "HT_RESUME", "HT_SOURCE_PREP", "HT_POOLS", "HT_GNOMEOS_D_NOSB",
-             "HT_LIMIT_KIB", "HT_FREE_KIB", "HT_NVRAM", "HT_BE_MODE",
+             "HT_LIMIT_KIB", "HT_FREE_KIB", "HT_NVRAM", "HT_BE_MODE", "HT_GUEST_DIR",
              "HT_STALL_MIN", "HT_STALL_SEC", "HT_STALL_TICK", "HT_STALL_CPU")
 # The same for one value only: HT_BOOT_EACH_DISK=0 turns the boot of each disk alone off (=1
 # only adds it, on a source of one ESP: a plain run's checks and more); an empty HT_SOURCE_PREP

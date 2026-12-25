@@ -313,6 +313,7 @@ class TestOlderSlotAllowed(unittest.TestCase):
         script = f"""
             say() {{ echo "$*"; }}
             is_puppy() {{ false; }}; is_easyos() {{ false; }}; is_dinit() {{ false; }}; is_deepin() {{ false; }}
+            is_systemd_booted() {{ true; }}
             is_sysupdate() {{ true; }}
             python3() {{ [[ $1 == t && $2 == older-slot-allowed && $3 == {d}/run/baseline/sysupdate.txt ]] || exit 9; shift 3; echo "$*" >{d}/asked; cat {d}/allowed; }}
             systemctl() {{
@@ -475,7 +476,7 @@ class TestCommon(unittest.TestCase):
         self.assertNotIn("fwupd", m.group(1))
         self.assertRegex(t, r'(?m)^UPDATER_DAEMONS="systemd-sysupdated fwupd"')
         self.assertRegex(t, r'(?m)^SYSUPDATE_MASK="[^"]*fwupd\.service')
-        self.assertIn("if is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy || is_easyos; then", t)
+        self.assertIn("if is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy || is_easyos || is_overlayroot; then", t)
 
     def test_package_list(self):
         su = self.bin / "systemd-sysupdate"
@@ -671,7 +672,7 @@ class TestWiring(unittest.TestCase):
         self.assertLess(t.index('bs1-manifest" "$TREE" "$B/manifest.tsv"'), t.index('rawpart_stage "$RUN/layout.json"'))
         self.assertLess(t.index('rawpart_stage "$RUN/layout.json"'), t.index('backup --set-atime yes'))
         self.assertLess(t.index('backup --set-atime yes'), t.index("    rawpart_unstage\n"))
-        self.assertIn("rawpart_unstage; drop_tree' EXIT", t)
+        self.assertIn("rawpart_unstage; drop_tree || exit 1' EXIT", t)
         # Twice in the room check: staged, then in the repository on the drive (room_need).
         self.assertIn('room=$(room_need "$disk" "$RUN/layout.json")', t)
         self.assertIn("echo \"$((used + 2 * raw + rv)) ", (BS1 / "bs1-common").read_text())

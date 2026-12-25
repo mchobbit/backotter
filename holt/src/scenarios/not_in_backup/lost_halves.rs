@@ -364,7 +364,7 @@ fn a_pool_with_an_imported_ones_name_is_imported_with_the_same_care() {
         mounted(t, "24 22 8:177 / /srv rw - ext4 /dev/sdl1 rw");
     });
     assert!(
-        w.starts_with("ZFS: sdl1 is in use (ext4 mounted at /srv), but still has the labels of an older ZFS pool, tank (GUID 888), that isn't imported: it has the imported tank's name but isn't it (GUID 999), and a restore makes nothing of it; don't import that pool or clear its labels on sdl1 yet, which would destroy what sdl1 holds now: save that first"),
+        w.starts_with("ZFS: sdl1 is in use (ext4 mounted at /srv), but still has the labels of an older ZFS pool, tank (GUID 888), that isn't imported: it has the imported tank's name but isn't it (GUID 999), and bko-holt load refuses this dump as it stands; don't import that pool or clear its labels on sdl1 yet, which would destroy what sdl1 holds now: save that first"),
         "{w}"
     );
 }

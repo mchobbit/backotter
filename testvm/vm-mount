@@ -122,6 +122,14 @@
 # /home and /root are empty directories, and its /etc only has fstab.  They
 # are overlays of layers in both filesystems and binds of /persistent's;
 # vm-chroot puts them together.
+# Nitrux 7 (docs/design/nitrux.md: nitrux7), found by ID=nitrux in the root's
+# os-release: its fstab names /, /home and /var/lib by their LUKS mappings
+# (Calamares' /dev/mapper/luks-UUID), each taken here as the volume --key
+# opened from the crypttab line of that name.  MOUNTPOINT gets the four
+# filesystems bko-holt's dump lists: NX_ROOT at / as it is on disk (the
+# running system's /media/root-ro; overlayroot's / is a tmpfs over it),
+# NX_HOME at /home, NX_VAR_LIB at /var/lib and the ESP at /boot/efi; one
+# missing fails the mount.
 # EasyOS (docs/design/easyos.md: easyos), found by a FAT partition of an MBR
 # disk whose limine.conf names wkg_uuid=UUID, UUID an ext4 partition of the
 # same disk: there is no root filesystem (/ is an overlay the initrd makes of
@@ -493,6 +501,30 @@ open_luks() {
         [[ $(blkid -s TYPE -o value "$p" || true) == crypto_LUKS ]] || continue
         [[ -n $key ]] || { echo "vm-mount: $p is LUKS-encrypted; skipped (no --key)" >&2; continue; }
         name=vm-mount-$$-${p##*/}
+# t2-only: luks-vm
+        # A volume whose cipher this host's kernel lacks (the openkylin
+        # guest's sm4-xts-plain64: the farm's Debian kernels have no SM4) is
+        # opened in a helper VM, when the caller names one (VM_LUKS_VM_IMAGE:
+        # ht1.sh's rescuer), and is the helper's export here, on an nbd device
+        # of its own (vm-luks-vm; docs/design/openkylin.md "HoltTest guest").
+        # Every other volume opens here as ever.  (A t2-only block, which
+        # keys no HoltTest cell: it does nothing where the host has the
+        # cipher.)
+        if [[ -n ${VM_LUKS_VM_IMAGE:-} && -z $snapcore ]]; then
+            luksvm=$(dirname "$(realpath "$0")")/vm-luks-vm
+            if miss=$("$luksvm" needs "$p" 2>/dev/null); then
+                lkdir=${VM_LUKS_VM_DIR:-${TMPDIR:-/var/tmp}/vm-luks-vm}/${p##*/}-$$
+                echo "luksvm $lkdir" >>"$state"
+                echo "vm-mount: $p's cipher ($miss) isn't this host kernel's: opened in a helper VM (vm-luks-vm, $lkdir)" >&2
+                lknbd=$("$luksvm" open "$p" "$key" "$([[ $ro == yes ]] && echo ro || echo rw)" "$lkdir") ||
+                    { undo; die "could not unlock $p with $key in the helper VM"; }
+                echo "nbd $lknbd" >>"$state"
+                udevadm settle || true
+                parts+=("$lknbd")
+                continue
+            fi
+        fi
+# t2-only-end
         if [[ -n $snapcore ]]; then
             snapcore_key | cryptsetup open $([[ $ro == yes ]] && echo --readonly) --key-file - "$p" "$name" ||
                 { undo; die "could not unlock $p with the recovery key in $key"; }
@@ -701,6 +733,8 @@ resolve() {
     local spec=$1 p k
     # A logical volume by one of the guest's own names for it (above).
     [[ -n ${lvdev[$spec]:-} ]] && { echo "${lvdev[$spec]}"; return; }
+    # Nitrux: a LUKS volume by the guest's own mapping name (crypt_mapped).
+    if [[ -n ${nitrux:-} && $spec == /dev/mapper/* ]] && p=$(crypt_mapped "${spec#/dev/mapper/}"); then echo "$p"; return; fi
     # fstab(5)'s octal escapes (a space is \040: debian13-hostile's
     # PARTLABEL=data,\040"x"), and udev's \xNN in a /dev/disk/by-* name.
     if [[ $spec == *\\* ]]; then
@@ -740,6 +774,22 @@ print(re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), s) if s
         esac
     done
     return 1
+}
+# Nitrux (docs/design/nitrux.md, "HoltTest (N4)"; nitrux, set below once /
+# is mounted): its installer's fstab names /, /home and /var/lib by their
+# LUKS mappings, Calamares' /dev/mapper/luks-UUID, which are the guest's
+# names, not this host's (open_luks names them vm-mount-PID-PARTITION).
+# crypt_mapped NAME: the volume open_luks opened for the guest's crypttab
+# line NAME (its source resolved among this image's partitions), on stdout;
+# fails when there is none.
+crypt_mapped() {
+    local tab src p
+    tab=$(guest_file "$mp" /etc/crypttab) || return 1
+    src=$(awk -v n="$1" '!/^[[:space:]]*(#|$)/ && $1 == n { print $2; exit }' "$tab")
+    [[ -n $src && $src != /dev/mapper/* ]] || return 1
+    p=$(resolve "$src") || return 1
+    [[ $(blkid -s TYPE -o value "$p" 2>/dev/null || true) == crypto_LUKS && -b /dev/mapper/vm-mount-$$-${p##*/} ]] || return 1
+    echo "/dev/mapper/vm-mount-$$-${p##*/}"
 }
 
 # mount_fs DEVICE TARGET [OPTIONS]; read-only mounts must not replay a
@@ -854,12 +904,42 @@ fstab_line() { awk -v t="$2" '!/^[[:space:]]*(#|$)/ && $2 == t { print $1, $3, $
 # Called with PARTITION mounted at MP at its top level; on success sets
 # ostree_dep and fstab_file, and leaves the physical root mounted at MP.
 ostree_dep=""
+# t2-only: kylin
+# kylin_etc_file DEPLOY FILE: openKylin's /etc/FILE for the deployment DEPLOY
+# (a path from MP, ostree/deploy/STATEROOT/deploy/CSUM.N), through kylin's
+# overlay dirs ostree/pkgs/ovl-CSUM.N/etc-ovl, topmost first: etc-tmpupper
+# (the running system's upper), etc-upper, etc-lower (the installer's
+# writes: its fstab), then the deployment's own etc.  A whiteout (a
+# character device) on the way hides the rest.  Prints the file's path;
+# exit 1 if there is none.  (That order is docs/design/openkylin.md's
+# assumption, which HoltTest1's backup of the openkylin guest checks.)
+kylin_etc_file() {
+    local o=$mp/ostree/pkgs/ovl-${1##*/}/etc-ovl l
+    for l in "$o/etc-tmpupper" "$o/etc-upper" "$o/etc-lower" "$mp/$1/etc"; do
+        [[ -c $l/$2 ]] && return 1
+        [[ -f $l/$2 ]] && { echo "$l/$2"; return 0; }
+    done
+    return 1
+}
+# t2-only-end
 mount_ostree() {
     local p=$1 type=$2 cands cand phys="" sub sub2 line spec bdev booted=no
     cands=$(compgen -G "$mp/ostree/deploy/*/deploy/*/etc/fstab" || true)
     if [[ -z $cands && $type == btrfs ]]; then
         cands=$(compgen -G "$mp/*/ostree/deploy/*/deploy/*/etc/fstab" || true)
     fi
+# t2-only: kylin
+    # openKylin (docs/design/openkylin.md "HoltTest guest"): kylin's overlays
+    # over each deployment's /etc (ostree/pkgs/ovl-DEPLOY/etc-ovl) hold the
+    # installer's fstab, not the deployment's etc: the fstab files are the
+    # overlays' (kylin_etc_file).  (A t2-only block, which keys no HoltTest
+    # cell: no other system has ostree/pkgs/ovl-*/etc-ovl.)
+    if compgen -G "$mp/ostree/pkgs/ovl-*/etc-ovl" >/dev/null; then
+        cands=$(for d in $(compgen -G "$mp/ostree/deploy/*/deploy/*" || true); do
+                    kylin_etc_file "${d#"$mp"/}" fstab || true
+                done)
+    fi
+# t2-only-end
     [[ -n $cands ]] || return 1
     cand=$(head -n 1 <<<"$cands")
     if [[ $cand != "$mp"/ostree/* ]]; then phys=${cand#"$mp"/}; phys=${phys%%/*}; fi
@@ -882,6 +962,14 @@ mount_ostree() {
     [[ $booted == no ]] || umount "$mp/boot"
     [[ -n $ostree_dep ]] || { undo; die "ostree: no default deployment among the $(wc -l <<<"$cands") on $p"; }
     fstab_file=$mp/$ostree_dep/etc/fstab
+# t2-only: kylin
+    # openKylin: the default deployment's fstab as its overlays show it.
+    if compgen -G "$mp/ostree/pkgs/ovl-*/etc-ovl" >/dev/null; then
+        fstab_file=$(kylin_etc_file "$ostree_dep" fstab) ||
+            { undo; die "ostree: no fstab in kylin's overlays of $ostree_dep, nor in its etc"; }
+        echo "vm-mount: openKylin: the default deployment's fstab is ${fstab_file#"$mp"/}" >&2
+    fi
+# t2-only-end
     [[ -f $fstab_file ]] || { undo; die "ostree: the default deployment $ostree_dep has no etc/fstab"; }
     # The default deployment's / may name another subvolume than the first's.
     sub2=$(fstab_line "$fstab_file" / | awk '{ print $3 }' | subvol_opts)
@@ -1526,6 +1614,22 @@ for p in "${parts[@]}"; do
     [[ $type == btrfs ]] && top=subvolid=5   # the top level, whatever the default
     try_mount "$p" "$mp" "$top" || continue
     fstab=$(guest_file "$mp" /etc/fstab || true)
+# t2-only: kylin
+    # openKylin (docs/design/openkylin.md "HoltTest guest"): its installer's
+    # last steps copy its fstab into the physical root's etc too (/target/etc,
+    # which the running system never reads), so that one was found first and
+    # mount_ostree never ran: no ostree_dep, so none of the openKylin steps
+    # below (/data's mount point, /backup) either (HoltTest1 run oky2: "mount:
+    # .../data: mount point does not exist").  The tree is the default
+    # deployment's, as for any ostree root, its fstab through kylin's
+    # overlays (mount_ostree); the physical root's copy only when no
+    # deployment has one there.  (A t2-only block, which keys no HoltTest
+    # cell: no other system has ostree/pkgs/ovl-*/etc-ovl.)
+    if [[ -n $fstab ]] && compgen -G "$mp/ostree/pkgs/ovl-*/etc-ovl" >/dev/null; then
+        if mount_ostree "$p" "$type"; then root=$p; break; fi
+        echo "vm-mount: openKylin: no deployment's fstab in kylin's overlays nor its etc: the physical root's /etc/fstab" >&2
+    fi
+# t2-only-end
     if [[ -z $fstab ]] && mount_ostree "$p" "$type"; then root=$p; break; fi
     if [[ -z $fstab && $type == btrfs ]]; then
         # One level down: the subvolume's fstab.
@@ -1617,9 +1721,74 @@ fi
 # subvolume of a LUKS volume /dev/mapper/cryptroot, a name from its
 # config.scm that no crypttab records and open_luks doesn't give: guix15-luks).
 root_spec=$(awk '!/^[[:space:]]*(#|$)/ && $2 == "/" { print $1; exit }' "$fstab_file" 2>/dev/null || true)
+# t2-only: mx254luks
+# VM_MOUNT_CRYPTTAB=1 (ht1.sh's mx_env, for HoltTest1's private guest of that
+# name: docs/design/mx.md, "HoltTest"): fstab's /dev/mapper/NAME may be a LUKS
+# volume by the name the guest's crypttab gives it, as MX's /home on a volume of
+# its own: crypttab's second field (UUID=, PARTUUID=, /dev/disk/by-*, /dev/vdXN)
+# names the partition, and open_luks opened it above.  Every mount of fstab's
+# must then be there (below), else vm-mount fails: one left out of both sides of
+# a comparison shows as no difference.  VM_MOUNT_FAT_OPTS: more mount options
+# for fstab's vfat ones (letters, digits and _=,.:- only).  Unset, as in every
+# Test2 cell's run, nothing here is done.
+if [[ ${VM_MOUNT_CRYPTTAB:-} == 1 ]]; then
+    [[ ${VM_MOUNT_FAT_OPTS:-} =~ ^[A-Za-z0-9_=,.:-]*$ ]] || { undo; die "VM_MOUNT_FAT_OPTS: not mount options: $VM_MOUNT_FAT_OPTS"; }
+    crypttab=$(guest_file "$mp" /etc/crypttab) || { undo; die "VM_MOUNT_CRYPTTAB=1: no /etc/crypttab in the guest"; }
+    while read -r name spec _; do
+        p=$(resolve "$spec") || { echo "vm-mount: crypttab's $name: $spec is not on this image" >&2; continue; }
+        p=/dev/mapper/vm-mount-$$-${p##*/}
+        [[ " ${parts[*]} " == *" $p "* ]] || { echo "vm-mount: crypttab's $name: $spec isn't open" >&2; continue; }
+        lvdev[/dev/mapper/$name]=$p
+    done < <(awk '!/^[[:space:]]*(#|$)/ { print $1, $2 }' "$crypttab")
+fi
+# t2-only-end
+# t2-only: kylin
+# openKylin (docs/design/openkylin.md "HoltTest guest"): its fstab mounts
+# /data (and /backup, below) on the running deployment's root, and the tree
+# here is the physical root's (load's and bko-holt dump's).  A mount point
+# the physical root lacks (one level down: /data, /backup) is made here, as
+# load makes it on the target: with --ro in a throwaway snapshot of the
+# root's device (as a Tiny Hat XFS's log replay), the root's own times put
+# back, then the root mounted read-only again.  Either way it says which
+# it lacks, on a line of its own ("vm-mount: openKylin: the physical root
+# lacks: LIST", "-" for none), which ht1.sh's verify holds the restored
+# side's to the source's (kylin_lacks_check): a mount point load left in
+# the restored root would show nowhere else.  (A t2-only block, which keys
+# no HoltTest cell: only an ostree root with kylin's overlay dirs.)
+kylin=""
+if [[ -n $ostree_dep || -d $mp/ostree/deploy ]] && compgen -G "$mp/ostree/pkgs/ovl-*/etc-ovl" >/dev/null; then
+    kylin=yes
+    kmiss=$(awk '!/^[[:space:]]*(#|$)/ && $2 ~ /^\/[^\/]+$/ && $3 != "swap" && ($1 !~ /^\// || $1 ~ /^\/dev\//) &&
+                 (("," $4 ",") !~ /,noauto,/ || $2 == "/backup") { print $2 }' "$fstab_file" |
+            while read -r t; do [[ -d $mp$t ]] || echo "$t"; done | LC_ALL=C sort -u)
+    klist=${kmiss//$'\n'/ }
+    echo "vm-mount: openKylin: the physical root lacks: ${klist:--}" >&2
+    if [[ -n $kmiss ]]; then
+        echo "vm-mount: openKylin: the physical root has no ${kmiss//$'\n'/ }: made here, as load makes them" >&2
+        if [[ $ro == yes ]]; then
+            umount "$mp"
+            kcow=$(xfs_replay_snapshot "$root") || { undo; die "openKylin: no snapshot of $root to make ${kmiss//$'\n'/ } in"; }
+            # The custom layout's XFS physical root (openkylin-custom;
+            # docs/design/openkylin-custom.md): nouuid, as mount_fs gives
+            # every XFS (a restore's or another copy's of the same UUID).
+            kopt=(); [[ $(blkid -s TYPE -o value "$root" || true) != xfs ]] || kopt=(-o nouuid)
+            mount "${kopt[@]}" "$kcow" "$mp" || { undo; die "openKylin: could not mount the snapshot of $root"; }
+        fi
+        read -r ka km < <(stat -c '%X %Y' "$mp")
+        for t in $kmiss; do mkdir -m 755 "$mp$t"; done
+        touch -a -d "@$ka" "$mp"; touch -m -d "@$km" "$mp"
+        [[ $ro == no ]] || mount -o remount,ro "$mp" || { undo; die "openKylin: could not mount the snapshot of $root read-only again"; }
+    fi
+fi
+# t2-only-end
 # deepin (above): its ESP is noauto, and its fstab's binds are not of the tree.
 deepin=""
 if [[ $fstab_file == "$mp/etc/fstab" && -d $mp/ostree/deploy/deepin/deploy ]] && [[ -n $(fstab_line "$fstab_file" /persistent) ]]; then deepin=yes; fi
+# Nitrux (crypt_mapped, above): NX_ROOT is / as it is on disk, the real root
+# (overlayroot's tmpfs upper is a running system's only).
+nitrux=""
+if [[ $fstab_file == "$mp/etc/fstab" ]] && osr=$(guest_file "$mp" /etc/os-release || guest_file "$mp" /usr/lib/os-release) &&
+    grep -qxE 'ID="?nitrux"?' "$osr"; then nitrux=yes; fi
 while read -r spec target type options; do
     if [[ -n $deepin ]]; then
         [[ ,$options, != *,bind,* ]] || continue
@@ -1638,9 +1807,38 @@ while read -r spec target type options; do
     fi
     p=$(resolve "$spec") || { [[ -n $root_spec && $spec == "$root_spec" ]] && p=$root; } ||
         { echo "vm-mount: skipping $target: $spec is not on this image" >&2; continue; }
+# t2-only: mx254luks
+    if [[ ${VM_MOUNT_CRYPTTAB:-} == 1 && -n ${VM_MOUNT_FAT_OPTS:-} && $(blkid -s TYPE -o value "$p" || true) == vfat ]]; then
+        mount_fs "$p" "$mp$target" "$VM_MOUNT_FAT_OPTS"; continue
+    fi
+# t2-only-end
     mount_fs "$p" "$mp$target" "$(subvol_opts <<<"$options")"
 done < <(awk '!/^[[:space:]]*(#|$)/ { print $1, $2, $3, $4 }' "$fstab_file" |
     awk '{ print gsub("/", "/", $2), $0 }' | sort -n | cut -d' ' -f2-)
+# t2-only: mx254luks
+if [[ ${VM_MOUNT_CRYPTTAB:-} == 1 ]]; then
+    while read -r spec target type options; do
+        [[ $target != /* || $type == swap || ,$options, == *,noauto,* ]] && continue
+        mountpoint -q "$mp$target" || { undo; die "VM_MOUNT_CRYPTTAB=1: fstab's $target ($spec) isn't mounted (above)"; }
+    done < <(awk '!/^[[:space:]]*(#|$)/ { print $1, $2, $3, $4 }' "$fstab_file")
+fi
+# t2-only-end
+# t2-only: kylin
+# openKylin's /backup (kylin's backup tool's LV), fstab's noauto: bko-holt
+# dump backs it up at /backup by a mount hint (holt/src/report/sources.rs,
+# kylin_backup; the user's decision, 2026-12-13), and load mounts it for the
+# restore, so it is in the tree here too.
+if [[ -n $kylin ]]; then
+    read -r kspec _ < <(awk '!/^[[:space:]]*(#|$)/ && $2 == "/backup" && ("," $4 ",") ~ /,noauto,/ { print $1, $3; exit }' "$fstab_file") || kspec=""
+    if [[ -n $kspec ]]; then
+        if kdev=$(resolve "$kspec"); then
+            mount_fs "$kdev" "$mp/backup" ""
+        else
+            echo "vm-mount: openKylin: skipping /backup: $kspec is not on this image" >&2
+        fi
+    fi
+fi
+# t2-only-end
 
 if [[ -n $deepin ]]; then
     for t in persistent boot boot/efi; do
@@ -1648,6 +1846,12 @@ if [[ -n $deepin ]]; then
     done
     deepin=$(python3 -I "$(dirname "$(realpath "$0")")/ostree_paths.py" deepin "$mp" | sed -n 's/^deployment //p') && [[ -n $deepin ]] ||
         { undo; die "deepin: its default deployment can't be put together (above)"; }
+fi
+# Nitrux: the four filesystems bko-holt's dump lists, or none.
+if [[ -n $nitrux ]]; then
+    for t in home var/lib boot/efi; do
+        mountpoint -q "$mp/$t" || { undo; die "Nitrux: /$t isn't mounted: its filesystem isn't on this image, or its LUKS volume isn't open (--key)"; }
+    done
 fi
 
 # TrueNAS (docs/design/truenas.md): what its middleware and a backup of the
@@ -1770,6 +1974,7 @@ if [[ -n $gnomeos_root ]]; then
     if [[ -n $gnomeos_usr ]]; then u="/usr of version $gnomeos_usr (dm-verity, read-only)"; else u="no /usr (VM_MOUNT_GNOMEOS_USR=no)"; fi
     echo "GNOME OS: the root's btrfs top level at /, the ESP at /boot, $u; /etc is its overlay's upper alone (vm-chroot puts it together)"
 fi
+[[ -z $nitrux ]] || echo "Nitrux: NX_ROOT at / (the real root: no overlayroot), NX_HOME at /home, NX_VAR_LIB at /var/lib, the ESP at /boot/efi"
 [[ -z $deepin ]] || echo "deepin: Roota at /, _dde_data at /persistent; the default deployment is $deepin; /usr, /opt, /etc, /var, /home and /root are put together at boot (vm-chroot does it)"
 [[ -z $steamos ]] || echo "SteamOS: slot $steamos_self at /, slot $steamos_other at /var/mnt"
 [[ -z $snapcore ]] || echo "Ubuntu Core: no root filesystem; the gadget's four partitions at /run/mnt/{ubuntu-seed,ubuntu-boot,ubuntu-save,data} on a read-only tmpfs"

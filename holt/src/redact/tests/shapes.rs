@@ -351,6 +351,7 @@ fn iscsi_names_and_udisks_folders() {
         ("/media/zelda", vec![]),
         ("/media/zelda/", vec![]),
         ("/media/cdrom0/EFI", vec![]),
+        ("/media/root-ro/mnt", vec![]),
         ("/media/usb1/x", vec![]),
         ("/run/media/mmcblk0p1/steamapps", vec![]),
         ("/run/media/system/Games", vec![]),

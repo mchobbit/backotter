@@ -22,6 +22,16 @@
 # and "etcupdate status" in etcupdate-WHEN.status, so the host's logs show
 # each one.  make delete-old and delete-old-libs run with
 # BATCH_DELETE_OLD_FILES (no questions); check-old*.txt list what they found.
+#
+# sshd: installworld replaces /usr/sbin/sshd (and its helpers, e.g. a newer
+# OpenSSH's sshd-session), and the running listener, the old release's,
+# re-execs that new binary for every connection, which fails ("send_rexec_
+# state: ssh_msg_send failed"): no new login works, so the host couldn't read
+# STEP.rc.  So after installworld (whatever its status) sshd is restarted
+# before the .rc is written; the step runs under daemon(8), not in an ssh
+# session, so that doesn't stop it, and open sessions keep their processes.
+# finish needs none: it runs after the host's reboot, under the new sshd, and
+# delete-old-libs removes only libraries the new world no longer links.
 
 PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
 export PATH
@@ -102,6 +112,11 @@ installworld) installworld ;;
 finish) finish ;;
 esac
 rc=$?
+if [ "$step" = installworld ]; then
+	echo "restarting sshd, so that its listener is the new world's:"
+	/usr/sbin/sshd -t || echo "sshd -t: the new sshd doesn't like sshd_config"
+	service sshd onerestart || echo "sshd restart failed"
+fi
 echo "== $step ends $(date '+%F %T'), exit $rc"
 echo $rc >"$B/$step.rc"
 exit $rc

@@ -140,6 +140,21 @@ fn what_is_on_two_disks_in_no_use() {
     }
 }
 
+/// A pool in no use on a disk over an older table and on one without: load
+/// refuses the dump for the pool with that table too, on the other disk alone
+/// then, and that is no new reason.  The disk comes back with its table.
+#[test]
+fn a_pool_in_no_use_also_on_a_disk_without_a_table() {
+    let pool = vdev(vec![0u8; SIZE]);
+    let t = with_sda("kepttable-pool", "", "", 2 << 20);
+    t.disk("sdb", "8:16", &all_over(&pool, 0), 512)
+        .disk("sdc", "8:32", &pool, 512);
+    roomy(&t, &["sdb", "sdc"]);
+    let v = run(&t, true, FakeRunner::default());
+    let on = |n: &str| disk(&v, n).at(&["content", "type"]).and_then(Value::as_str);
+    assert_eq!((on("sdb"), on("sdc")), (None, Some("zfs_member")));
+}
+
 /// Of two copies of one btrfs, each over what is left of an older GPT, load
 /// makes neither beside the other.  The one in no use comes back with its
 /// table, and so the one that an automount waits for with the btrfs.

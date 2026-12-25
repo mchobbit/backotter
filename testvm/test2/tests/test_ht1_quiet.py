@@ -415,7 +415,7 @@ class Slots(Tmp):
         """NAME's exit status and report, the other slot's boot state being ANSWER."""
         (self.r / "report.txt").write_text("")
         p = subprocess.run([BASH, "-c", f"""set -uo pipefail
-R={self.r} HERE=/h fails=0 hfails=0 HARNESS_WHY= gkey=k ckey= GVARS= GTPM= ZBM_PICK_RE=s GUIX_PICK_RE=s GUIX_PICK_KEYS=s
+G=g R={self.r} HERE=/h fails=0 hfails=0 HARNESS_WHY= gkey=k ckey= GVARS= GTPM= ZBM_PICK_RE=s GUIX_PICK_RE=s GUIX_PICK_KEYS=s
 OSTREE_STATE=STATE OSTREE_OTHER=x OSTREE_UNSET=x GUIX_STATE=STATE GUIX_GENS=GENS ABROOT_STATE=STATE ABROOT_MENU=x
 KDELINUX_STATE=STATE GNOMEOS_STATE=STATE GNOMEOS_SB=x ZBM_STATE=STATE NVBOOT=x VFW=() fw=() svfw=() extra_src=() src=(s.qcow2)
 {SAY}{function(HT1, "bootstate_known")}

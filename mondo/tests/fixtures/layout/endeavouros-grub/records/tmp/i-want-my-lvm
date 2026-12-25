@@ -1,0 +1,22 @@
+/usr/bin/lvmdiskscan
+/usr/bin/lvm
+i=2
+LVM version >= 2.0 found.
+Just before you extrapolate mountlist to include RAID partitions,
+extrapolate it to include the following LVM drives and partitions:-
+>>>>> 
+To get started, type:-
+(insmod dm-mod)
+(insmod dm_mod)
+# lvm vgchange -an
+# lvm vgscan
+
+Create and activate the VG's (volume groups).
+
+Finally, create the LV's (logical volumes).
+
+# lvm vgscan
+Now you may format the LV's:-
+
+Finally, to shut down and delete the volumes, do this:-
+(rmmod dm-mod & rmmod dm_mod & )

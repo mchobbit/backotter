@@ -2876,7 +2876,7 @@ impl<'a> Opener<'a> {
             {
                 continue;
             }
-            let dev = format!("/dev/zvol/{ds}");
+            let dev = crate::load::commands::zvol_link(&ds);
             for _ in 0..30 {
                 if self.h.lexists(&dev) {
                     break;
@@ -2889,14 +2889,16 @@ impl<'a> Opener<'a> {
             }
             self.d5(&dev, "", &dev)?;
             let name = format!("keystore-{pool}");
-            let key = self.luks_open(&dev, &name, &[ds.clone(), name.clone()])?;
+            // As device-mapper names its node: `\x20` for a space.
+            let map = crate::report::udev_encode(&name);
+            let key = self.luks_open(&dev, &map, &[ds.clone(), name])?;
             let dir = format!("/run/keystore/{pool}");
             self.h.mkdir(&dir).map_err(|e| Refusal {
                 code: "mount_failed",
                 text: format!("can't make {e}"),
                 dev: None,
             })?;
-            let mapper = format!("/dev/mapper/{name}");
+            let mapper = format!("/dev/mapper/{map}");
             if let Err(o) = self.act(
                 Step::Mount {
                     target: dir.clone(),
@@ -2913,7 +2915,7 @@ impl<'a> Opener<'a> {
                 Obj::new()
                     .set("kind", "keystore")
                     .set("pool", pool.as_str())
-                    .set("name", name.as_str())
+                    .set("name", map.as_str())
                     .set("mounted", dir.as_str())
                     .set("key", key)
                     .build(),
@@ -3413,7 +3415,7 @@ impl<'a> Opener<'a> {
                 unread.push((p.clone(), o.why()));
                 continue;
             }
-            let b = o.stdout.trim().to_string();
+            let b = o.stdout.trim_end_matches('\n').to_string();
             if !b.is_empty() && b != "-" {
                 c.push(b);
             }

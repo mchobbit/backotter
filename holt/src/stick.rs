@@ -140,6 +140,11 @@ const SMALL_MAX: u64 = 64 << 10;
 /// URL, the hint): one longer makes the machine `unreadable`.
 pub const FIELD_MAX: usize = 4096;
 
+/// The members of system.json's `backup.repository.drive` a row passes on
+/// (bko-backup's local drive: docs/design/bko-backup.md, "Targets and
+/// repository layout"), each a string or null.
+pub const REPO_DRIVE_KEYS: [&str; 6] = ["uuid", "label", "serial", "fstype", "path", "luks_uuid"];
+
 /// The biggest `keyboard` or `time` section passed on, as compact JSON:
 /// a bigger one of system.json's own makes the machine `unreadable`, a
 /// bigger one in its layout is passed as null.
@@ -1852,6 +1857,38 @@ fn judge(
     fields(o, state, why, Some(&v), m)
 }
 
+/// A row's `repository`: system.json's `kind` and `url`, and a local
+/// repository's `drive`, by its file system (bko-backup writes it in place
+/// of a path, which only its own run's mount namespace had), passed on for
+/// bko-rescue to find the drive by, each member a string or null.  READ is
+/// `fields`' reader (a member over `FIELD_MAX` makes the row unreadable).
+fn repository(sys: Option<&Value>, read: &mut dyn FnMut(&str, &[&str]) -> Value) -> Value {
+    let row = Obj::new()
+        .set(
+            "kind",
+            read("repository.kind", &["backup", "repository", "kind"]),
+        )
+        .set(
+            "url",
+            read("repository.url", &["backup", "repository", "url"]),
+        );
+    let drive = sys.and_then(|doc| doc.at(&["backup", "repository", "drive"]));
+    if drive.and_then(Value::as_object).is_none() {
+        return row.build();
+    }
+    let mut members = Obj::new();
+    for key in REPO_DRIVE_KEYS {
+        members = members.set(
+            key,
+            read(
+                &format!("repository.drive.{key}"),
+                &["backup", "repository", "drive", key],
+            ),
+        );
+    }
+    row.set("drive", members).build()
+}
+
 /// The machine's fields after `path`: STATE (made `schema_unknown` for a
 /// schema this stick or bko-holt can't read), and what system.json V says.
 fn fields(o: Obj, state: &str, why: Option<String>, v: Option<&Value>, m: &Marker) -> Value {
@@ -1885,15 +1922,9 @@ fn fields(o: Obj, state: &str, why: Option<String>, v: Option<&Value>, m: &Marke
         .build();
     let written = s("written", &["written"]);
     let dmi = s("dmi_uuid", &["machine", "dmi", "system_uuid"]);
-    let repo = v.and_then(|v| v.at(&["backup", "repository"])).map(|_| {
-        Obj::new()
-            .set(
-                "kind",
-                s("repository.kind", &["backup", "repository", "kind"]),
-            )
-            .set("url", s("repository.url", &["backup", "repository", "url"]))
-            .build()
-    });
+    let repo = v
+        .and_then(|v| v.at(&["backup", "repository"]))
+        .map(|_| repository(v, &mut s));
     let repo_id = s("repository_id", &["backup", "repository_id"]);
     let hint = s(HINT_KEY, &[HINT_KEY]);
     let mut big: Option<&str> = None;
@@ -2021,13 +2052,31 @@ pub const STICK_FEATURE: &str = "snapshot_layout";
 /// it: such a stick is warned too.
 pub const SINCE_FEATURE: &str = "layouts_since";
 
+/// The api feature a stick's bko-holt must have for a repository on a
+/// rest-server that wants a login (bko-backup.md, BB12): `--repo-file`, the
+/// one way the login reaches the archiver.  bko-rescue's "Log in to" came
+/// with it, and stops such a restore at Repository without it
+/// (`holt_no_login`).
+pub const LOGIN_FEATURE: &str = "repo_file";
+
+/// Whether system.json's repository is on a rest-server that wants a login:
+/// its address has a user's name (`rest:https://USER@HOST/PATH`).
+fn wants_login(system: &Value) -> bool {
+    system
+        .str_at(&["backup", "repository", "url"])
+        .filter(|u| u.starts_with("rest:"))
+        .and_then(|u| u.split_once("://"))
+        .and_then(|(_, r)| r.split('/').next())
+        .is_some_and(|server| server.contains('@'))
+}
+
 /// A warning of the write-time check, stick-config.md's "Is this stick good
 /// enough?": the backup tool still writes system.json, and says TEXT.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StickWarning {
     /// `system_schema_unread`, `dump_schema_unread`,
-    /// `snapshot_layout_missing`, `layouts_since_missing` or
-    /// `stick_room_short`.
+    /// `snapshot_layout_missing`, `layouts_since_missing`,
+    /// `rest_login_unsupported` or `stick_room_short`.
     pub code: &'static str,
     pub text: String,
 }
@@ -2043,9 +2092,9 @@ pub struct StickWarning {
 /// every snapshot the backup tool makes holds `/.bko-holt/system.json`, and
 /// an older bko-holt restores it onto the disks.  And `SINCE_FEATURE`
 /// (open question 32): without it, a backup whose read-back failed is
-/// planned from the stick's copy.  Neither warning depends on SYSTEM.  The
-/// backup tool isn't built: this is the check it calls, here where the
-/// marker is read.
+/// planned from the stick's copy.  Neither warning depends on SYSTEM.  And
+/// `LOGIN_FEATURE`, when SYSTEM's repository is on a rest-server that wants
+/// a login: without it the stick can't log in.
 pub fn schema_warnings(m: &Marker, system: &Value) -> Vec<StickWarning> {
     let list = |l: &[u64]| {
         if l.is_empty() {
@@ -2100,6 +2149,18 @@ pub fn schema_warnings(m: &Marker, system: &Value) -> Vec<StickWarning> {
             "this stick's bko-holt doesn't list layouts_since among its features, so it"
         };
         w.push(StickWarning { code: "layouts_since_missing", text: format!("{why} may not tell a backup whose check failed (bko-unchecked, or made since this machine's backups began to hold their own layout) from an older one: if such a backup holds no layout of its own, the stick may restore it from the stick's copy, another backup's layout, and not say so; write a newer image to the stick") });
+    }
+    let login = m
+        .holt_features
+        .as_ref()
+        .map(|f| f.iter().any(|x| x == LOGIN_FEATURE));
+    if login != Some(true) && wants_login(system) {
+        let why = if login.is_none() {
+            "this stick's image is from before images named their bko-holt's features, so it"
+        } else {
+            "this stick's bko-holt doesn't list repo_file among its features, so it"
+        };
+        w.push(StickWarning { code: "rest_login_unsupported", text: format!("{why} can't log in to the server this machine's backups are on, and a restore from the stick stops there; write a newer image to the stick") });
     }
     w
 }
@@ -3307,7 +3368,7 @@ pub mod sample {
     /// 32768 sectors (16 MiB) with serial 3F2A-9C71.
     pub fn marker(n: u32) -> String {
         format!(
-            "{{\n  \"format\": \"backotter-image\",\n  \"schema\": 1,\n  \"image_id\": \"{IMAGE_ID}\",\n  \"built\": \"2026-11-20T10:00:00Z\",\n  \"platform\": \"linux\",\n  \"system_schemas\": [1],\n  \"dump_schemas\": [1],\n  \"holt_features\": [\"no_commit_env\", \"stop\", \"progress\", \"candidates\", \"sizes\", \"stick\", \"recovery_words\", \"stick_copy\", \"luks_headers\", \"snapshot_layout\", \"open_stage\", \"fit_per_disk\", \"fit_fill_lv\", \"layouts_since\", \"stick_boot_default\", \"only_disk\", \"wipe_secret\", \"ssh_key\", \"loop_mounts\"],\n  \"config_partition\": {{\"number\": {n}, \"sectors\": 32768, \"label\": \"BACKOTTER\", \"fat_serial\": \"3F2A-9C71\"}}\n}}\n"
+            "{{\n  \"format\": \"backotter-image\",\n  \"schema\": 1,\n  \"image_id\": \"{IMAGE_ID}\",\n  \"built\": \"2026-11-20T10:00:00Z\",\n  \"platform\": \"linux\",\n  \"system_schemas\": [1],\n  \"dump_schemas\": [1],\n  \"holt_features\": [\"no_commit_env\", \"stop\", \"progress\", \"candidates\", \"sizes\", \"stick\", \"recovery_words\", \"stick_copy\", \"luks_headers\", \"snapshot_layout\", \"open_stage\", \"fit_per_disk\", \"fit_fill_lv\", \"layouts_since\", \"stick_boot_default\", \"only_disk\", \"wipe_secret\", \"ssh_key\", \"repo_file\", \"loop_mounts\"],\n  \"config_partition\": {{\"number\": {n}, \"sectors\": 32768, \"label\": \"BACKOTTER\", \"fat_serial\": \"3F2A-9C71\"}}\n}}\n"
         )
     }
 
@@ -3455,6 +3516,63 @@ mod tests {
             &Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true),
             None,
         )
+    }
+
+    /// A local drive by its file system (bko-backup's `repository.drive`):
+    /// passed on member by member, each a string or null; a row without
+    /// one has none; a member too long makes the row unreadable.
+    #[test]
+    fn a_local_repositorys_drive_is_passed_on() {
+        let one = |repo: &str| {
+            let body = system(LOVELACE, "lovelace", "", "").replace(
+                "{\"kind\": \"sftp\", \"url\": \"sftp://nas.local/backotter/lovelace\"}",
+                repo,
+            );
+            assert!(body.contains(repo), "{body}");
+            let t = linux_tree(
+                &config(vec![machine_dir(LOVELACE, &body, Some(&sum(&body)))]),
+                None,
+            );
+            let (v, code) = doc(&t);
+            assert_eq!(code, 0, "{}", v.pretty());
+            v.arr_at(&["machines"])[0].clone()
+        };
+        let m = one(
+            "{\"kind\": \"local\", \"url\": null, \"drive\": {\"uuid\": \"1b2c3d4e-0000-4000-8000-000000000001\", \"label\": \"BKO\", \"serial\": null, \"fstype\": \"ext4\", \"path\": \"backotter/machines/x/repo\", \"luks_uuid\": \"5a5a5a5a-0000-4000-8000-000000000005\", \"other\": 1}}",
+        );
+        assert_eq!(m.get_str("state"), Some("ok"), "{}", m.compact());
+        assert_eq!(
+            m.get("repository").unwrap().compact(),
+            r#"{"kind":"local","url":null,"drive":{"uuid":"1b2c3d4e-0000-4000-8000-000000000001","label":"BKO","serial":null,"fstype":"ext4","path":"backotter/machines/x/repo","luks_uuid":"5a5a5a5a-0000-4000-8000-000000000005"}}"#
+        );
+        // Not a string, or not there (a drive that isn't encrypted has no
+        // `luks_uuid`): null.  Not an object, or none: no drive.
+        let m = one("{\"kind\": \"local\", \"url\": null, \"drive\": {\"uuid\": 7}}");
+        for key in ["uuid", "luks_uuid"] {
+            assert!(
+                m.at(&["repository", "drive", key])
+                    .is_some_and(Value::is_null),
+                "{key}"
+            );
+        }
+        let m = one("{\"kind\": \"local\", \"url\": \"/r\", \"drive\": \"sdb1\"}");
+        assert_eq!(
+            m.get("repository").unwrap().compact(),
+            r#"{"kind":"local","url":"/r"}"#
+        );
+        let m = one("{\"kind\": \"local\", \"url\": \"/r\"}");
+        assert!(m.at(&["repository", "drive"]).is_none());
+        let long = "x".repeat(FIELD_MAX + 1);
+        let m = one(&format!(
+            "{{\"kind\": \"local\", \"url\": null, \"drive\": {{\"uuid\": \"u\", \"label\": \"{long}\", \"path\": \"p\"}}}}"
+        ));
+        assert_eq!(m.get_str("state"), Some("unreadable"));
+        assert!(
+            m.get_str("why")
+                .is_some_and(|w| w.contains("repository.drive.label")),
+            "{}",
+            m.compact()
+        );
     }
 
     #[test]
@@ -4954,7 +5072,7 @@ mod tests {
         );
         // An image from 134286f up to open question 32 (round-20261206,
         // the mybig512 rescue disk): snapshot_layout, but not layouts_since.
-        let mid = parse_marker(&marker(3).replace(", \"layouts_since\", \"stick_boot_default\", \"only_disk\", \"wipe_secret\", \"ssh_key\", \"loop_mounts\"]", "]")).unwrap();
+        let mid = parse_marker(&marker(3).replace(", \"layouts_since\", \"stick_boot_default\", \"only_disk\", \"wipe_secret\", \"ssh_key\", \"repo_file\", \"loop_mounts\"]", "]")).unwrap();
         assert!(mid.holt_features.as_ref().is_some_and(|f| f.iter().any(|x| x == STICK_FEATURE) && !f.iter().any(|x| x == SINCE_FEATURE)));
         assert_eq!(
             schema_warnings(&mid, &sys).iter().map(|w| w.code).collect::<Vec<_>>(),
@@ -4974,6 +5092,56 @@ mod tests {
         assert_eq!(
             schema_warnings(&empty, &v2).iter().map(|w| w.code).collect::<Vec<_>>(),
             ["system_schema_unread", "snapshot_layout_missing", "layouts_since_missing"]
+        );
+    }
+
+    #[test]
+    fn write_time_login_check() {
+        // BB12: a rest-server that wants a login needs --repo-file.
+        let sys = |url: &str| {
+            Obj::new()
+                .set("schema", 1u64)
+                .set(
+                    "backup",
+                    Obj::new().set(
+                        "repository",
+                        Obj::new().set("kind", "rest").set("url", url),
+                    ),
+                )
+                .build()
+        };
+        let login = sys("rest:https://bko@nas:8000/m");
+        let codes = |m: &Marker, v: &Value| {
+            schema_warnings(m, v).iter().map(|w| w.code).collect::<Vec<_>>()
+        };
+        let new = parse_marker(&marker(3)).unwrap();
+        assert!(crate::load::jsonout::FEATURES.contains(&LOGIN_FEATURE));
+        assert_eq!(codes(&new, &login), Vec::<&str>::new());
+        // An image from before BB12: this alone, and only for a login.
+        let old = parse_marker(&marker(3).replace(", \"repo_file\"", "")).unwrap();
+        assert_eq!(codes(&old, &login), ["rest_login_unsupported"]);
+        assert_eq!(
+            schema_warnings(&old, &login)[0].text,
+            "this stick's bko-holt doesn't list repo_file among its features, so it can't log in to the server this machine's backups are on, and a restore from the stick stops there; write a newer image to the stick"
+        );
+        for none in [
+            "rest:https://nas:8000/m",
+            "rest:https://nas/m@x",
+            "sftp://bko@nas/m",
+            "/srv/bko@nas",
+        ] {
+            assert_eq!(codes(&old, &sys(none)), Vec::<&str>::new(), "{none}");
+        }
+        let line = marker(3)
+            .lines()
+            .find(|l| l.contains("holt_features"))
+            .unwrap()
+            .to_string()
+            + "\n";
+        let none = parse_marker(&marker(3).replace(&line, "")).unwrap();
+        assert_eq!(
+            codes(&none, &login),
+            ["snapshot_layout_missing", "layouts_since_missing", "rest_login_unsupported"]
         );
     }
 

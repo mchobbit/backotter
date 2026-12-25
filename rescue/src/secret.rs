@@ -9,7 +9,9 @@
 //!   copied by accident.  A test checks there is no `Debug`.
 //! - It is written only to a 0600 file made with `O_EXCL`, in a 0700
 //!   directory in RAM, with no trailing newline (`write_file`).  Never to
-//!   argv, the environment or a log.
+//!   argv, the environment or a log.  The one exception is a rest-server's
+//!   login: rustic-bko reads its repository's address, that password in
+//!   it, from its own environment only (app/restlogin.rs).
 
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{self, Write};

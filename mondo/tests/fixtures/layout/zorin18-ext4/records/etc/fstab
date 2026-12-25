@@ -1,0 +1,4 @@
+# Written by BackOtter's make-from-live.sh
+UUID=6a9f646e-cbb7-4d79-aa7d-04ce3d85db9f / ext4 defaults 0 0
+UUID=e640bc3f-7b79-4443-baed-2ba190f1cb40 /boot ext4 defaults 0 2
+UUID=4044fde6-1f01-4ba5-a878-8f4be5d69597 none swap sw 0 0

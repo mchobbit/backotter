@@ -1,0 +1,641 @@
+//! Running rustic-bko as a child (docs/design/bko-backup.md, decision 6):
+//! its environment only what it is given (the caller's `RUSTIC_*`,
+//! `RESTIC_*` and `OPENDAL_*` never reach it), standard input empty (it
+//! never prompts), its standard output read up to a limit, its standard
+//! error read line by line through the `Redactor` into the run's log and
+//! kept (the last `KEEP_LINES` lines), a parent-death signal set (Linux:
+//! SIGTERM, should bko-backup die first), and a timeout when one is given
+//! (SIGTERM, then SIGKILL `GRACE` later).  The same stop when the caller's
+//! stop flag is set (bko-backup's own SIGTERM, SIGINT or SIGHUP: its exit
+//! path waits for the child before it unmounts the tree).  Each standard
+//! error line also goes to the caller's `each`, as it comes, so what must
+//! be read from every line is (the lines kept are only the last).
+//!
+//! Spawn from the thread that waits: the parent-death signal is the
+//! spawning thread's.
+
+use super::redact::Redactor;
+use std::collections::VecDeque;
+use std::io::{BufRead, Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// Standard error lines kept for the caller (every line goes to the log).
+pub const KEEP_LINES: usize = 20_000;
+
+/// Between SIGTERM and SIGKILL when a timeout ends a call.
+pub const GRACE: Duration = Duration::from_secs(10);
+
+/// How a call ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    /// It exited with this status.
+    Exit(i32),
+    /// A signal killed it.
+    Signal(i32),
+    /// The timeout ran out: it was stopped.
+    TimedOut,
+    /// It wrote more than the limit on standard output: it was stopped.
+    TooMuch,
+    /// The caller's stop flag was set: it was stopped, or not started.
+    Stopped,
+    /// The caller's halt flag was set (the run's watch of its snapshots):
+    /// it was stopped, or not started.
+    Halted,
+}
+
+impl std::fmt::Display for End {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            End::Exit(c) => write!(f, "exited {c}"),
+            End::Signal(s) => write!(f, "was killed by signal {s}"),
+            End::TimedOut => write!(f, "took too long and was stopped"),
+            End::TooMuch => write!(f, "wrote more than it may and was stopped"),
+            End::Stopped => write!(f, "was stopped (bko-backup is stopping)"),
+            End::Halted => write!(f, "was stopped by the run's watch of its snapshots"),
+        }
+    }
+}
+
+/// What a call gave.
+#[derive(Debug)]
+pub struct Ran {
+    pub end: End,
+    pub stdout: Vec<u8>,
+    /// Its standard error, filtered, the last `KEEP_LINES` lines.
+    pub stderr: Vec<String>,
+    /// Lines left out of `stderr` for `KEEP_LINES` (all in the log).
+    pub stderr_dropped: usize,
+}
+
+/// One call.
+pub struct Call<'a> {
+    pub exe: &'a Path,
+    pub argv: &'a [String],
+    /// Its whole environment.
+    pub env: &'a [(String, String)],
+    pub stdout_max: u64,
+    pub timeout: Option<Duration>,
+    pub redactor: &'a Redactor,
+    /// Set by the caller to stop the call (as a timeout stops it).
+    pub stop: Option<&'a AtomicBool>,
+    /// The same, set by something else than a signal (`End::Halted`).
+    pub halt: Option<&'a AtomicBool>,
+    /// Where each filtered standard error line goes, with the command
+    /// line and its end.
+    pub log: Option<&'a std::fs::File>,
+    /// Stopped by SIGKILL `GRACE` after its SIGTERM (else by SIGTERM
+    /// alone, then waited for: lvcreate holds its origin suspended, its
+    /// file system frozen, until it ends, and acts on a SIGTERM once it
+    /// may).
+    pub kill: bool,
+}
+
+#[cfg(target_os = "linux")]
+mod sys {
+    use std::ffi::{c_int, c_ulong};
+    pub(super) const SIGTERM: c_int = 15;
+    const PR_SET_PDEATHSIG: c_int = 1;
+    const ESRCH: i32 = 3;
+
+    // SAFETY: getppid(2) and kill(2) take integers and no pointer, so
+    // they are safe to call; prctl(2) is variadic in every Linux libc.
+    unsafe extern "C" {
+        safe fn getppid() -> c_int;
+        pub(super) safe fn kill(pid: c_int, sig: c_int) -> c_int;
+        fn prctl(option: c_int, ...) -> c_int;
+    }
+
+    /// In the child, between fork and exec: SIGTERM when the parent
+    /// (PARENT) dies, and an error should it be gone already.  Only
+    /// async-signal-safe calls, no allocation.
+    pub(super) fn pdeathsig(parent: c_int) -> std::io::Result<()> {
+        // SAFETY: PR_SET_PDEATHSIG takes one unsigned long, the signal;
+        // the call reads no memory of ours.
+        let rc = unsafe { prctl(PR_SET_PDEATHSIG, c_ulong::from(SIGTERM.unsigned_abs())) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if getppid() != parent {
+            return Err(std::io::Error::from_raw_os_error(ESRCH));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod sys {
+    use std::ffi::c_int;
+    pub(super) const SIGTERM: c_int = 15;
+    // SAFETY: kill(2) takes two integers and no pointer.
+    unsafe extern "C" {
+        pub(super) safe fn kill(pid: c_int, sig: c_int) -> c_int;
+    }
+}
+
+pub(super) fn log_line(log: Option<&mut std::fs::File>, line: &str) {
+    if let Some(f) = log {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// Reads standard output up to MAX bytes and one more; sets OVER and
+/// stops reading when there is more (the child then meets a closed pipe).
+fn read_stdout(mut out: impl Read, max: u64, over: &AtomicBool) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = vec![0u8; 65536];
+    loop {
+        match out.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() as u64 > max {
+                    over.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    chunk.fill(0);
+    buf
+}
+
+/// Reads standard error to its end, a line at a time, each through RED
+/// into LOG and kept (the last `KEEP_LINES`); the lines kept and how many
+/// were not.
+fn read_stderr(
+    err: impl Read,
+    red: &Redactor,
+    mut log: Option<std::fs::File>,
+    each: &mut (dyn FnMut(&str) + Send),
+) -> (Vec<String>, usize) {
+    let mut kept = VecDeque::new();
+    let mut dropped = 0usize;
+    let mut reader = std::io::BufReader::new(err);
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        match reader.read_until(b'\n', &mut raw) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let text = String::from_utf8_lossy(&raw);
+        let line = red.line(text.trim_end_matches(['\n', '\r']));
+        log_line(log.as_mut(), &line);
+        each(&line);
+        kept.push_back(line);
+        if kept.len() > KEEP_LINES {
+            kept.pop_front();
+            dropped += 1;
+        }
+    }
+    raw.fill(0);
+    (Vec::from(kept), dropped)
+}
+
+/// Waits for CHILD (PID), stopping it (SIGTERM, then with KILL SIGKILL
+/// after `GRACE`) once OVER, STOP or HALT is set or TIMEOUT has passed:
+/// why it was stopped, if it was, and its status.
+fn wait(
+    child: &mut std::process::Child,
+    pid: i32,
+    over: &AtomicBool,
+    (stop, halt): (Option<&AtomicBool>, Option<&AtomicBool>),
+    (timeout, kill): (Option<Duration>, bool),
+) -> (Option<End>, std::io::Result<std::process::ExitStatus>) {
+    let start = Instant::now();
+    let mut stopped: Option<(End, Instant)> = None;
+    let mut nap = Duration::from_millis(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return (stopped.map(|(why, _)| why), Ok(s)),
+            Ok(None) => {}
+            Err(e) => return (stopped.map(|(why, _)| why), Err(e)),
+        }
+        let now = Instant::now();
+        match stopped {
+            None => {
+                let why = if over.load(Ordering::SeqCst) {
+                    Some(End::TooMuch)
+                } else if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+                    Some(End::Stopped)
+                } else if halt.is_some_and(|s| s.load(Ordering::SeqCst)) {
+                    Some(End::Halted)
+                } else if timeout.is_some_and(|t| now.duration_since(start) >= t) {
+                    Some(End::TimedOut)
+                } else {
+                    None
+                };
+                if let Some(why) = why {
+                    sys::kill(pid, sys::SIGTERM);
+                    stopped = Some((why, now));
+                }
+            }
+            Some((_, at)) if kill && now.duration_since(at) >= GRACE => {
+                let _ = child.kill();
+            }
+            Some(_) => {}
+        }
+        std::thread::sleep(nap);
+        nap = (nap * 2).min(Duration::from_millis(100));
+    }
+}
+
+fn command(call: &Call<'_>) -> std::process::Command {
+    use std::process::{Command, Stdio};
+    let mut c = Command::new(call.exe);
+    c.args(call.argv)
+        .env_clear()
+        .envs(call.env.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        let parent = i32::try_from(std::process::id()).unwrap_or(0);
+        // SAFETY: the closure runs in the child between fork and exec and
+        // makes only async-signal-safe calls (prctl, getppid), allocating
+        // nothing.
+        unsafe {
+            c.pre_exec(move || sys::pdeathsig(parent));
+        }
+    }
+    c
+}
+
+/// Runs CALL to its end, each filtered standard error line also given to
+/// EACH as it comes.  When the stop flag is set already, it isn't started
+/// (`End::Stopped`).
+///
+/// # Errors
+///
+/// It couldn't be started, or waited for (the reason).
+pub fn run(call: &Call<'_>, each: &mut (dyn FnMut(&str) + Send)) -> Result<Ran, String> {
+    let mut log = call.log.and_then(|f| f.try_clone().ok());
+    // The command line holds no secret (the driver's argv never does);
+    // filtered all the same.
+    log_line(
+        log.as_mut(),
+        &call
+            .redactor
+            .line(&format!("$ {} {}", call.exe.display(), call.argv.join(" "))),
+    );
+    let unstarted = if call.stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+        Some(End::Stopped)
+    } else if call.halt.is_some_and(|s| s.load(Ordering::SeqCst)) {
+        Some(End::Halted)
+    } else {
+        None
+    };
+    if let Some(end) = unstarted {
+        log_line(log.as_mut(), &format!("rustic-bko {end}"));
+        return Ok(Ran {
+            end,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            stderr_dropped: 0,
+        });
+    }
+    let mut child = command(call)
+        .spawn()
+        .map_err(|e| format!("{} couldn't be started: {e}", call.exe.display()))?;
+    let pid = i32::try_from(child.id()).unwrap_or(0);
+    let over = AtomicBool::new(false);
+    let out = child.stdout.take();
+    let err = child.stderr.take();
+    let (stopped, status, mut stdout, (stderr, stderr_dropped)) = std::thread::scope(|s| {
+        let out_thread = out.map(|o| {
+            let over = &over;
+            let max = call.stdout_max;
+            s.spawn(move || read_stdout(o, max, over))
+        });
+        let err_thread = err.map(|e| {
+            let red = call.redactor;
+            let log = log.as_ref().and_then(|f| f.try_clone().ok());
+            s.spawn(move || read_stderr(e, red, log, each))
+        });
+        let (stopped, status) = wait(
+            &mut child,
+            pid,
+            &over,
+            (call.stop, call.halt),
+            (call.timeout, call.kill),
+        );
+        let stdout = out_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+        let stderr = err_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+        (stopped, status, stdout, stderr)
+    });
+    // Over the limit is said as that, however it ended (a closed pipe's
+    // SIGPIPE, or the SIGTERM sent here).
+    let end = match (stopped, status) {
+        _ if over.load(Ordering::SeqCst) => End::TooMuch,
+        (Some(why), _) => why,
+        (None, Ok(s)) => {
+            use std::os::unix::process::ExitStatusExt;
+            match (s.code(), s.signal()) {
+                (Some(c), _) => End::Exit(c),
+                (None, Some(sig)) => End::Signal(sig),
+                (None, None) => End::Signal(0),
+            }
+        }
+        (None, Err(e)) => {
+            stdout.fill(0);
+            return Err(format!("{}: {e}", call.exe.display()));
+        }
+    };
+    if end == End::TooMuch {
+        stdout.fill(0);
+        stdout.clear();
+    }
+    log_line(log.as_mut(), &format!("rustic-bko {end}"));
+    Ok(Ran {
+        end,
+        stdout,
+        stderr,
+        stderr_dropped,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sh(script: &str, max: u64, timeout: Option<Duration>, red: &Redactor) -> Ran {
+        sh_stop(script, max, timeout, red, None)
+    }
+
+    fn sh_stop(
+        script: &str,
+        max: u64,
+        timeout: Option<Duration>,
+        red: &Redactor,
+        stop: Option<&AtomicBool>,
+    ) -> Ran {
+        let argv = vec!["-c".to_string(), script.to_string()];
+        let env = vec![("PATH".to_string(), "/usr/bin:/bin".to_string())];
+        run(
+            &Call {
+                exe: Path::new("/bin/sh"),
+                argv: &argv,
+                env: &env,
+                stdout_max: max,
+                timeout,
+                redactor: red,
+                stop,
+                halt: None,
+                log: None,
+                kill: true,
+            },
+            &mut |_| {},
+        )
+        .unwrap()
+    }
+
+    /// Without KILL, a timeout sends only SIGTERM, and the child is waited
+    /// for however long it takes to end (here past `GRACE` would be too
+    /// slow to test: it ignores the SIGTERM and ends by itself).
+    #[test]
+    fn term_only() {
+        let argv = vec![
+            "-c".to_string(),
+            "trap '' TERM; i=0; while [ $i -lt 30 ]; do i=$((i+1)); sleep 0.1; done; echo done"
+                .to_string(),
+        ];
+        let env = vec![("PATH".to_string(), "/usr/bin:/bin".to_string())];
+        let red = Redactor::new();
+        let start = Instant::now();
+        let r = run(
+            &Call {
+                exe: Path::new("/bin/sh"),
+                argv: &argv,
+                env: &env,
+                stdout_max: 100,
+                timeout: Some(Duration::from_millis(200)),
+                redactor: &red,
+                stop: None,
+                halt: None,
+                log: None,
+                kill: false,
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(r.end, End::TimedOut);
+        assert_eq!(String::from_utf8_lossy(&r.stdout), "done\n");
+        assert!(start.elapsed() >= Duration::from_secs(2));
+    }
+
+    #[test]
+    fn output_and_status() {
+        let r = sh(
+            "printf out; echo err1 >&2; echo err2 >&2; exit 3",
+            100,
+            None,
+            &Redactor::new(),
+        );
+        assert_eq!(r.end, End::Exit(3));
+        assert_eq!(r.stdout, b"out");
+        assert_eq!(r.stderr, ["err1", "err2"]);
+        assert_eq!(r.stderr_dropped, 0);
+    }
+
+    #[test]
+    fn environment_is_only_what_is_given() {
+        let r = sh(
+            "echo \"[${RUSTIC_PASSWORD-unset}] [${HOME-unset}] [$PATH]\"",
+            100,
+            None,
+            &Redactor::new(),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&r.stdout),
+            "[unset] [unset] [/usr/bin:/bin]\n"
+        );
+        // Standard input is empty: a prompt reads nothing.
+        let r = sh(
+            "read x; echo \"[${x-none}] $?\"",
+            100,
+            None,
+            &Redactor::new(),
+        );
+        assert_eq!(String::from_utf8_lossy(&r.stdout), "[] 1\n");
+    }
+
+    #[test]
+    fn stderr_filtered_stdout_not() {
+        let mut red = Redactor::new();
+        red.learn_url_password("s%40cret");
+        let r = sh(
+            "echo 'rest:http://u:s%40cret@h/r s@cret' >&2; printf s@cret",
+            100,
+            None,
+            &red,
+        );
+        // Ours makes it `***`; bko-holt's last net then writes a URL's
+        // password as REDACTED.
+        assert_eq!(r.stderr, ["rest:http://u:REDACTED@h/r ***"]);
+        assert_eq!(r.stdout, b"s@cret");
+    }
+
+    #[test]
+    fn too_much_is_stopped() {
+        let r = sh("yes 0123456789", 1000, None, &Redactor::new());
+        assert_eq!(r.end, End::TooMuch);
+        assert_eq!(r.stdout.len(), 0);
+    }
+
+    #[test]
+    fn timeout_stops_it() {
+        let t = Instant::now();
+        let r = sh(
+            "exec sleep 30",
+            10,
+            Some(Duration::from_millis(200)),
+            &Redactor::new(),
+        );
+        assert_eq!(r.end, End::TimedOut);
+        assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn stop_flag_stops_it() {
+        let stop = AtomicBool::new(false);
+        let t = Instant::now();
+        let r = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                stop.store(true, Ordering::SeqCst);
+            });
+            sh_stop("exec sleep 30", 10, None, &Redactor::new(), Some(&stop))
+        });
+        assert_eq!(r.end, End::Stopped);
+        assert!(t.elapsed() < Duration::from_secs(5));
+        // Set already: not started.
+        let r = sh_stop("echo ran >&2", 10, None, &Redactor::new(), Some(&stop));
+        assert_eq!(r.end, End::Stopped);
+        assert_eq!(r.stderr, Vec::<String>::new());
+    }
+
+    #[test]
+    fn halt_flag_stops_it() {
+        let halt = AtomicBool::new(false);
+        let argv = vec!["-c".to_string(), "exec sleep 30".to_string()];
+        let red = Redactor::new();
+        let call = Call {
+            exe: Path::new("/bin/sh"),
+            argv: &argv,
+            env: &[],
+            stdout_max: 10,
+            timeout: None,
+            redactor: &red,
+            stop: None,
+            halt: Some(&halt),
+            log: None,
+            kill: true,
+        };
+        let t = Instant::now();
+        let r = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                halt.store(true, Ordering::SeqCst);
+            });
+            run(&call, &mut |_| {}).unwrap()
+        });
+        assert_eq!(r.end, End::Halted);
+        assert!(t.elapsed() < Duration::from_secs(5));
+        // Set already: not started.
+        assert_eq!(run(&call, &mut |_| {}).unwrap().end, End::Halted);
+    }
+
+    #[test]
+    fn each_line_seen_past_the_tail() {
+        let argv = vec![
+            "-c".to_string(),
+            format!(
+                "echo first >&2; i=0; while [ $i -lt {} ]; do echo x; i=$((i+1)); done >&2",
+                KEEP_LINES + 2
+            ),
+        ];
+        let mut seen = Vec::new();
+        let r = run(
+            &Call {
+                exe: Path::new("/bin/sh"),
+                argv: &argv,
+                env: &[],
+                stdout_max: 10,
+                timeout: None,
+                redactor: &Redactor::new(),
+                stop: None,
+                halt: None,
+                log: None,
+                kill: true,
+            },
+            &mut |l| {
+                if seen.len() < 2 {
+                    seen.push(l.to_string());
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, ["first", "x"]);
+        assert_eq!(r.stderr.len(), KEEP_LINES);
+        assert_eq!(r.stderr_dropped, 3);
+        assert!(!r.stderr.contains(&"first".to_string()));
+    }
+
+    #[test]
+    fn killed_by_signal() {
+        let r = sh("kill -9 $$", 10, None, &Redactor::new());
+        assert_eq!(r.end, End::Signal(9));
+    }
+
+    #[test]
+    fn log_gets_every_line() {
+        let t = bko_holt::testutil::TempDir::new("bkob-exec");
+        let p = t.path().join("log");
+        let f = std::fs::File::create(&p).unwrap();
+        let argv = vec!["-c".to_string(), "echo one >&2; echo two >&2".to_string()];
+        let red = Redactor::new();
+        run(
+            &Call {
+                exe: Path::new("/bin/sh"),
+                argv: &argv,
+                env: &[],
+                stdout_max: 10,
+                timeout: None,
+                redactor: &red,
+                stop: None,
+                halt: None,
+                log: Some(&f),
+                kill: true,
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+        let log = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(
+            log,
+            "$ /bin/sh -c echo one >&2; echo two >&2\none\ntwo\nrustic-bko exited 0\n"
+        );
+        let missing = run(
+            &Call {
+                exe: Path::new("/nonexistent/rustic-bko"),
+                argv: &[],
+                env: &[],
+                stdout_max: 10,
+                timeout: None,
+                redactor: &red,
+                stop: None,
+                halt: None,
+                log: None,
+                kill: true,
+            },
+            &mut |_| {},
+        );
+        assert!(missing.unwrap_err().contains("couldn't be started"));
+    }
+}

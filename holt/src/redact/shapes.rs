@@ -778,6 +778,8 @@ pub(super) fn media_users(s: &str) -> Vec<(&str, bool)> {
         if user_like(u)
             && !drive
             && !generic_login(name)
+            // overlayroot's own (Nitrux's lower and upper).
+            && !["root-ro", "root-rw"].contains(&u)
             && !volume.is_empty()
             && !volume.starts_with(|c: char| c.is_whitespace() || "\"'".contains(c))
         {

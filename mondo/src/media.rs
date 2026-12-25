@@ -1,0 +1,1999 @@
+//! The media: which ones there are, that they belong together, and where on
+//! them each set, list and slice is.  All of it before anything is written.
+
+use crate::codec::{Codec, STREAM_MAX, Tools};
+use crate::entry::{Kind, no_slash, show};
+use crate::gzip::Gunzip;
+use crate::layout::{Names, Small, mountlist};
+use crate::lists::{self, FILELIST_MAX};
+use crate::report::{Code, Item, Refusal};
+use crate::room;
+use crate::set::{self, DataError, DataSink, SetDamage, SetReader, SinkError, Step};
+use crate::slices::{BigFile, Part, is_device, parse_slice0};
+use crate::source::{FileSource, Range, Source, open_regular};
+use crate::star;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// The most `images/all.tar.gz` may unpack to; the real one has 27 MB.
+const RECORDS_MAX: u64 = 4 << 30;
+const CFG_MAX: u64 = 1 << 20;
+/// Room for any of the small files, slice 0 included.
+const SMALL_MAX: u64 = 4096;
+
+/// What `layout` reads of `images/all.tar.gz`, and the most of each.
+pub(crate) const LAYOUT_RECORDS: [&str; 7] = [
+    "tmp/mondorestore.cfg",
+    "tmp/mountlist.txt",
+    "tmp/i-want-my-lvm",
+    "etc/fstab",
+    "etc/mke2fs.conf",
+    "etc/raidtab",
+    "BOOTLOADER.MBR",
+];
+const LAYOUT_RECORD_MAX: u64 = 1 << 20;
+
+/// Why `small_files` gives nothing for a name that is no file.  Whoever asked
+/// for it may have another name to try, or have wanted to know just this.
+pub(crate) const IS_LINK: &str = "it is a symbolic link";
+pub(crate) const IS_DIR: &str = "it is a directory";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Afio,
+    Star,
+}
+
+/// A file on one of the media.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    /// Index into `Media::discs`.
+    pub medium: usize,
+    /// Below that medium's directory, made by us from a number.
+    pub rel: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetFile {
+    pub number: u32,
+    pub format: Format,
+    /// From the name.  For star it says nothing (always bzip2): the first
+    /// bytes decide there.
+    pub codec: Option<Codec>,
+    pub place: Place,
+    pub size: u64,
+    pub filelist: Option<Place>,
+    pub xattrs: Option<Place>,
+    pub acls: Option<Place>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Medium {
+    /// `THIS-CD-NUMBER`, from 1.
+    pub number: u32,
+    pub dir: PathBuf,
+}
+
+/// What `mondorestore.cfg` says that matters here.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Records {
+    pub files: Option<u64>,
+    pub last_set: Option<u32>,
+    pub media_type: Option<String>,
+    /// `acl` and `xattr`: whether the backup was made with `-z`.
+    pub acl: bool,
+    pub xattr: bool,
+    pub made: Option<String>,
+}
+
+/// A backup that passed every check that comes before writing.
+#[derive(Debug)]
+pub struct Media {
+    /// By number, 1 to the last with none missing.
+    pub discs: Vec<Medium>,
+    pub serial: Option<String>,
+    pub records: Records,
+    /// By number, 0 to the last with none missing.
+    pub sets: Vec<SetFile>,
+    /// By number.  Partition images are among them (`Slice0::is_image`).
+    pub bigs: Vec<BigFile>,
+    /// Lines of `biggielist.txt` no slice 0 has the name of.
+    pub missing_bigs: Vec<Vec<u8>>,
+    /// The file lists have fewer names than the records count, or nobody can say.
+    pub short_lists: bool,
+    pub big_xattrs: Option<Place>,
+    pub big_acls: Option<Place>,
+    /// `archives/0.mondoarchive.log` of the last medium that has one: the
+    /// fullest.  For `layout`, as the next.
+    pub log: Option<Place>,
+    /// What `layout` reads of `images/all.tar.gz`, by its name there: all it
+    /// looks for, also what isn't there.
+    pub record_files: BTreeMap<String, Small>,
+    /// Disagreements that do no harm, for the report.
+    pub notes: Vec<Item>,
+}
+
+impl Media {
+    /// The media in DIRS, in any order.
+    ///
+    /// # Errors
+    ///
+    /// Every reason not to start: docs/design/mondo-unpack.md, "Refusals".
+    pub fn open(dirs: &[PathBuf], tools: &Tools) -> Result<Self, Refusal> {
+        let mut m = Self {
+            discs: discs(dirs)?,
+            serial: None,
+            records: Records::default(),
+            sets: Vec::new(),
+            bigs: Vec::new(),
+            missing_bigs: Vec::new(),
+            short_lists: false,
+            big_xattrs: None,
+            big_acls: None,
+            log: None,
+            record_files: BTreeMap::new(),
+            notes: Vec::new(),
+        };
+        m.serial = m.one_serial()?;
+        let big_names = m.read_records()?;
+        let found = m.scan()?;
+        m.take_sets(&found, big_names.as_deref())?;
+        m.take_bigs(&found)?;
+        m.big_xattrs = found.lists.get(&(List::Xattrs, None)).cloned();
+        m.big_acls = found.lists.get(&(List::Acls, None)).cloned();
+        m.compare(big_names.as_deref());
+        m.programs(tools)?;
+        Ok(m)
+    }
+
+    fn note(&mut self, text: impl Into<String>) {
+        self.notes.push(Item::general(Code::Records, text));
+    }
+
+    fn one_serial(&mut self) -> Result<Option<String>, Refusal> {
+        let serials: Vec<_> = self
+            .discs
+            .iter()
+            .map(|d| small_file(&d.dir, "archives/SERIAL-STRING").ok())
+            .map(|s| s.map(|b| b.trim_ascii().to_vec()))
+            .map(|s| s.filter(|b| !b.is_empty()))
+            .collect();
+        if serials.len() == 1 && serials[0].is_none() {
+            self.note("the medium has no serial string, so nothing says which backup it is of");
+        }
+        for (d, s) in self.discs.iter().zip(&serials) {
+            if serials.len() > 1 && (s.is_none() || *s != serials[0]) {
+                let what = if s.is_none() || serials[0].is_none() {
+                    "not every medium has a serial string".into()
+                } else {
+                    format!("medium {} is from another backup than medium 1", d.number)
+                };
+                return Err(Refusal::new("mixed_backups", what));
+            }
+        }
+        Ok(serials.into_iter().next().flatten().map(|s| show(&s)))
+    }
+
+    /// `images/all.tar.gz`: the configuration, checked, and the names of the
+    /// big files.
+    fn read_records(&mut self) -> Result<Option<Vec<Vec<u8>>>, Refusal> {
+        const REL: &str = "images/all.tar.gz";
+        let no = |text: String| Refusal::new("no_records", text);
+        let first = &self.discs[0].dir;
+        let src = open_regular(first, REL)
+            .map_err(|e| no(format!("medium 1 has no {REL} that can be read: {e}")))?;
+        let unpacked = Gunzip::new(Range::whole(Arc::new(src)), RECORDS_MAX);
+        let mut tar = star::Reader::new(star::Input::Packed(Box::new(unpacked)));
+        let (mut cfg, mut bigs) = (None, None);
+        let damage = loop {
+            let e = match tar.step() {
+                Ok(Step::Entry(e)) => e,
+                Ok(Step::End(_)) => break None,
+                Ok(Step::Skipped { .. }) => continue,
+                Err(e) => break Some(e.text),
+            };
+            let name = std::str::from_utf8(e.path.bytes()).unwrap_or_default();
+            let for_layout = LAYOUT_RECORDS.contains(&name);
+            if e.kind != Kind::File {
+                if for_layout {
+                    self.record_files.insert(name.into(), no_file(&e.kind));
+                }
+                continue;
+            }
+            let (to, max) = match e.path.bytes() {
+                b"tmp/mondorestore.cfg" => (&mut cfg, CFG_MAX),
+                b"tmp/biggielist.txt" => (&mut bigs, FILELIST_MAX),
+                _ => {
+                    // `unpack` has no use for it: a bad one is no damage to
+                    // tell of, unless the next step finds it too.
+                    if for_layout {
+                        let mut keep = Keep::new(LAYOUT_RECORD_MAX);
+                        let got = tar.data(&mut keep);
+                        let small = keep.small(got.map(|_| ()));
+                        self.record_files.insert(name.into(), small);
+                    }
+                    continue;
+                }
+            };
+            let mut keep = Keep::new(max);
+            match tar.data(&mut keep) {
+                Ok(_) => *to = Some(keep.bytes),
+                Err(e) => break Some(format!("one of the records: {}", why(e))),
+            }
+        };
+        if let Some(b) = &cfg {
+            let name = LAYOUT_RECORDS[0].to_owned();
+            self.record_files.insert(name, Small::Bytes(b.clone()));
+        }
+        // Past the damage nobody knows what there was.
+        let lost = damage.as_ref().map_or(Small::Absent, |e| {
+            Small::Unreadable(format!("{REL} is damaged before it: {e}"))
+        });
+        for name in LAYOUT_RECORDS {
+            let slot = self.record_files.entry(name.into());
+            slot.or_insert_with(|| lost.clone());
+        }
+        let Some(cfg) = cfg else {
+            let why = damage.map_or_else(String::new, |e| format!(": {e}"));
+            return Err(no(format!("{REL} has no mondorestore.cfg{why}")));
+        };
+        if let Some(e) = damage {
+            self.note(format!("{REL} is damaged after its configuration: {e}"));
+        }
+        self.configure(&cfg)?;
+        let bigs = match bigs {
+            Some(b) => Some(b),
+            // The last medium has it too.
+            None => self.discs.last().and_then(|d| {
+                let src = open_regular(&d.dir, "archives/biggielist.txt").ok()?;
+                let mut b = Vec::new();
+                let max = FILELIST_MAX + 1;
+                Range::new(Arc::new(src), 0, max).read_to_end(&mut b).ok()?;
+                Some(b)
+            }),
+        };
+        match bigs.map(|b| lists::names(&mut b.as_slice())).transpose() {
+            Ok(names) => Ok(names),
+            Err(e) => Err(no(format!("the list of big files can't be used: {e}"))),
+        }
+    }
+
+    /// `mondorestore.cfg`: `key value`, one a line.
+    fn configure(&mut self, cfg: &[u8]) -> Result<(), Refusal> {
+        let text = String::from_utf8_lossy(cfg);
+        let mut differential = None;
+        for line in text.lines() {
+            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+            let value = value.trim();
+            let yes = || matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "1");
+            let r = &mut self.records;
+            match key {
+                "files-in-filelist" => r.files = value.parse().ok(),
+                "last-filelist-number" => r.last_set = value.parse().ok(),
+                "backup-media-type" => r.media_type = Some(value.to_owned()),
+                "acl" => r.acl = yes(),
+                "xattr" => r.xattr = yes(),
+                "datestamp" => r.made = Some(value.to_owned()).filter(|v| !v.is_empty()),
+                "differential" => {
+                    if value != "0" {
+                        return Err(Refusal::new(
+                            "differential",
+                            format!(
+                                "the backup is marked differential (\"{}\"): it only has what \
+                                 changed since a full one.  Mondo also marks one so that was \
+                                 made with -D before there was a full one, though it is full; \
+                                 the media don't tell which it is",
+                                show(value.as_bytes())
+                            ),
+                        ));
+                    }
+                    differential = Some(());
+                }
+                _ => {}
+            }
+        }
+        if differential.is_none() {
+            self.note("the records don't say whether the backup is differential; taken as full");
+        }
+        if let Some(t @ ("tape" | "udev" | "cdstream")) = self.records.media_type.as_deref() {
+            let text = format!("backups of the kind \"{t}\" can't be read");
+            return Err(Refusal::new("media_type", text));
+        }
+        if self.records.last_set.is_none() {
+            let top = small_file(&self.discs[0].dir, "LAST-FILELIST-NUMBER").ok();
+            self.records.last_set = top.and_then(|b| parse(b.trim_ascii()));
+        }
+        Ok(())
+    }
+
+    /// What is in every medium's `archives/`, by name.
+    fn scan(&mut self) -> Result<Found, Refusal> {
+        let mut f = Found::default();
+        let (mut odd, mut odd_shown) = (0u64, Vec::new());
+        for (medium, d) in self.discs.iter().enumerate() {
+            let top = d.dir.join("archives");
+            let gone = |e: io::Error| {
+                let text = format!("{} can't be read: {e}", top.display());
+                Refusal::new("not_a_medium", text)
+            };
+            for e in top.read_dir().map_err(gone)? {
+                let name = e.map_err(gone)?.file_name();
+                let known = name.to_str().map(|n| (n, Name::of(n)));
+                let Some((name, kind)) = known.filter(|(_, k)| *k != Name::Unknown) else {
+                    odd += 1;
+                    if odd_shown.len() < 5 {
+                        odd_shown.push(show(name.as_encoded_bytes()));
+                    }
+                    continue;
+                };
+                let place = Place {
+                    medium,
+                    rel: format!("archives/{name}"),
+                };
+                let suffix = |s: &str| {
+                    Codec::from_suffix(s).ok_or_else(|| {
+                        // The suffix can be anything.
+                        let shown = show(place.rel.as_bytes());
+                        let text = format!("{shown} isn't packed in a way Mondo has");
+                        Refusal::new("unknown_suffix", text)
+                    })
+                };
+                match kind {
+                    Name::Set(n, format, s) => {
+                        let set = (format, suffix(s)?, place.clone());
+                        if let Some(other) = f.sets.insert(n, set) {
+                            return Err(twice(&format!("set {n}"), &other.2, &place, &self.discs));
+                        }
+                    }
+                    Name::OldSet => {
+                        let shown = show(place.rel.as_bytes());
+                        let text = format!("{shown} is of a kind only very old Mondos made");
+                        return Err(Refusal::new("unknown_suffix", text));
+                    }
+                    Name::List(kind, n) => {
+                        // Every later medium has the big files' again.
+                        f.lists.insert((kind, n), place);
+                    }
+                    Name::Slice(n, part, s) => {
+                        let codec = suffix(s)?;
+                        let parts = f.slices.entry(n).or_default();
+                        if let Some(other) = parts.insert(part, (codec, place.clone())) {
+                            let what = format!("slice {part} of big file {n}");
+                            return Err(twice(&what, &other.1, &place, &self.discs));
+                        }
+                    }
+                    Name::Other if name == "0.mondoarchive.log" => self.log = Some(place),
+                    Name::Other | Name::Unknown => {}
+                }
+            }
+        }
+        if odd > 0 {
+            let shown = odd_shown.join(", ");
+            self.note(format!(
+                "{odd} files in archives/ aren't Mondo's and weren't read: {shown}"
+            ));
+        }
+        Ok(f)
+    }
+
+    fn take_sets(&mut self, found: &Found, bigs: Option<&[Vec<u8>]>) -> Result<(), Refusal> {
+        let mut missing = Gaps::default();
+        let mut next = 0u64;
+        // Mondo makes a set's lists only if there is such a set.
+        let lists = found.lists.keys().filter_map(|&(_, n)| n).max();
+        let lists = lists.map_or(0, |n| u64::from(n) + 1);
+        for (&n, (format, codec, place)) in &found.sets {
+            missing.add(next, n.into());
+            next = u64::from(n) + 1;
+            let size = self.size(place, "set_missing")?;
+            let list = |kind| found.lists.get(&(kind, Some(n))).cloned();
+            self.sets.push(SetFile {
+                number: n,
+                format: *format,
+                codec: *codec,
+                place: place.clone(),
+                size,
+                filelist: list(List::Files),
+                xattrs: list(List::Xattrs),
+                acls: list(List::Acls),
+            });
+        }
+        let counted = (self.records.files, self.count_listed(bigs));
+        if let Some(last) = self.records.last_set {
+            let end = u64::from(last) + 1;
+            // Mondo drops an empty last list without lowering the number.
+            // A lost set looks the same, but for the files it takes away.
+            let whole = matches!(counted, (Some(all), Some(listed)) if all <= listed);
+            if next > 0 && next == u64::from(last) && lists <= next && whole {
+                self.note(format!(
+                    "the records count set {last}, which had no files in it and isn't there"
+                ));
+            } else {
+                missing.add(next, end.max(lists));
+            }
+            if next > end {
+                let more = next - end;
+                self.note(format!(
+                    "{more} sets past the last one the records have ({last}); they're restored too"
+                ));
+            }
+        } else {
+            missing.add(next, lists.max(1));
+        }
+        missing.refuse("set_missing", "file sets")?;
+        if self.records.last_set.is_none() {
+            if let (Some(all), Some(listed)) = counted {
+                if all > listed {
+                    let text = format!(
+                        "the records count {all} files, the file lists {listed}, and nothing \
+                         says how many sets there were: some are missing after set {}",
+                        next.saturating_sub(1)
+                    );
+                    return Err(Refusal::new("set_missing", text));
+                }
+            }
+            self.note(
+                "the records don't say how many file sets there are, so one missing at the end \
+                 may go unseen",
+            );
+        }
+        let mut unlisted = Gaps::default();
+        for s in self.sets.iter().filter(|s| s.filelist.is_none()) {
+            unlisted.add(s.number.into(), u64::from(s.number) + 1);
+        }
+        if unlisted.count > 0 {
+            self.note(format!(
+                "no file list for these sets, so nothing says if a file is missing from them: {}",
+                unlisted.show()
+            ));
+        }
+        Ok(())
+    }
+
+    /// The mount points of the file systems that find a file's blocks by a map, as ext2
+    /// does, and those of all others, by Mondo's list.
+    fn mounts(&self) -> Vec<(Vec<u8>, bool)> {
+        let list = self.record_files.get("tmp/mountlist.txt");
+        let rows = match list {
+            Some(Small::Bytes(b)) => mountlist::parse(b).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let rows = rows.into_iter().filter(|r| r.mount.starts_with('/'));
+        let on_map = |f: &str| matches!(f, "ext2" | "ext3");
+        rows.map(|r| (r.mount.as_bytes()[1..].to_vec(), on_map(&r.format)))
+            .collect()
+    }
+
+    fn take_bigs(&mut self, found: &Found) -> Result<(), Refusal> {
+        let mounts = self.mounts();
+        for (&number, slices) in &found.slices {
+            let no = |text: String| {
+                Refusal::new("slice0", format!("slice 0 of big file {number}: {text}"))
+            };
+            let Some((None, first)) = slices.get(&0) else {
+                return Err(no("it's missing, and only it says what the file is".into()));
+            };
+            let read = |r: io::Result<Vec<u8>>| r.map_err(|e| no(format!("can't be read: {e}")));
+            let bytes = read(small_file(&self.discs[first.medium].dir, &first.rel))?;
+            let info = parse_slice0(&bytes).map_err(no)?;
+            let mut parts = Vec::new();
+            let mut cut = None;
+            for n in 1u32.. {
+                let Some((codec, place)) = slices.get(&n) else {
+                    cut = Some(format!("slice {n} is missing"));
+                    break;
+                };
+                let size = self.size(place, "slice0")?;
+                if size == 0 && codec.is_none() {
+                    let after = slices.range(n..).count() - 1;
+                    if after > 0 {
+                        let name = show(&info.name);
+                        self.note(format!("{after} slices after the end of {name}; not read"));
+                    }
+                    break;
+                }
+                parts.push(Part {
+                    medium: place.medium,
+                    rel: place.rel.clone(),
+                    codec: *codec,
+                    size,
+                });
+            }
+            let at = mounts.iter().map(|(at, _)| &at[..]);
+            let on = room::deepest(at, no_slash(&info.name));
+            self.bigs.push(BigFile {
+                had_holes: info.had_holes(on.is_some_and(|i| mounts[i].1)),
+                number,
+                info,
+                parts,
+                cut,
+            });
+        }
+        Ok(())
+    }
+
+    fn size(&self, place: &Place, code: &'static str) -> Result<u64, Refusal> {
+        let r = self.file(place).map(|f| f.size());
+        r.map_err(|e| Refusal::new(code, format!("{} can't be read: {e}", place.rel)))
+    }
+
+    /// The records' counts and names against what is there.
+    fn compare(&mut self, big_names: Option<&[Vec<u8>]>) {
+        let have: HashSet<&[u8]> = self.bigs.iter().map(|b| b.info.name.as_slice()).collect();
+        let listed = big_names.unwrap_or_default();
+        let missing = listed.iter().filter(|n| !have.contains(n.as_slice()));
+        let missing: Vec<_> = missing.cloned().collect();
+        let known: HashSet<&[u8]> = listed.iter().map(Vec::as_slice).collect();
+        let extra = have.iter().filter(|n| !known.contains(*n)).count();
+        self.missing_bigs = missing;
+        if big_names.is_none() {
+            self.note("there is no list of the big files, so nothing says if one is missing");
+        } else if extra > 0 {
+            self.note(format!("{extra} big files aren't in Mondo's list of them"));
+        }
+        let there = self.count_listed(big_names);
+        self.short_lists = there.is_none_or(|n| self.records.files.is_some_and(|all| n < all));
+        if let (Some(files), Some(there)) = (self.records.files, there) {
+            if files != there {
+                self.note(format!(
+                    "the records count {files} files, the file lists {there}"
+                ));
+            }
+        }
+    }
+
+    /// The files in the sets' lists and in BIGS, Mondo's list of the big
+    /// ones: what the records' own count is of.  `None` as `count_names`.
+    fn count_listed(&self, bigs: Option<&[Vec<u8>]>) -> Option<u64> {
+        let bigs = bigs.unwrap_or_default().iter();
+        let regular = bigs.filter(|n| !is_device(n)).count() as u64;
+        Some(self.count_names()?.saturating_add(regular))
+    }
+
+    /// The lines of all the sets' file lists; `None` if one can't be read,
+    /// which the comparison with its set will say.
+    fn count_names(&self) -> Option<u64> {
+        let mut lines = 0;
+        let mut buf = vec![0; 64 << 10];
+        for s in &self.sets {
+            let mut r = Range::whole(Arc::new(self.file(s.filelist.as_ref()?).ok()?));
+            let mut last = b'\n';
+            loop {
+                match r.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        lines += buf[..n].split(|&b| b == b'\n').count() as u64 - 1;
+                        last = buf[n - 1];
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => return None,
+                }
+            }
+            lines += u64::from(last != b'\n');
+        }
+        Some(lines)
+    }
+
+    /// Every program the backup needs is there.
+    fn programs(&self, tools: &Tools) -> Result<(), Refusal> {
+        let mut need = Vec::new();
+        for s in &self.sets {
+            need.extend(match s.format {
+                Format::Afio => s.codec,
+                // Its name says what the user chose, not what star did.
+                Format::Star => {
+                    let mut head = [0; 9];
+                    let src = self.file(&s.place).ok();
+                    let n = src.and_then(|f| Range::whole(Arc::new(f)).peek(0, &mut head).ok());
+                    Codec::from_magic(&head[..n.unwrap_or(0)])
+                }
+            });
+        }
+        let written = self.bigs.iter().filter(|b| !b.info.is_image());
+        need.extend(written.flat_map(|b| &b.parts).filter_map(|p| p.codec));
+        let mut missing: Vec<_> = need.iter().filter_map(|&c| tools.missing(c)).collect();
+        missing.sort_unstable();
+        missing.dedup();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let text = format!(
+            "the backup needs a program that isn't here: {}",
+            missing.join(", ")
+        );
+        Err(Refusal::new("no_program", text))
+    }
+
+    /// The reader for SET, with its file list to look names up in (a star
+    /// set can have cut ones).
+    ///
+    /// # Errors
+    ///
+    /// The set can't be opened.
+    pub fn reader(&self, set: &SetFile, tools: &Tools) -> Result<Box<dyn SetReader>, SetDamage> {
+        let src = self.file(&set.place).map_err(|e| SetDamage {
+            offset: 0,
+            text: format!("can't be opened: {e}"),
+        })?;
+        let src = Arc::new(src);
+        if set.format == Format::Afio {
+            return set::open(src, set, tools);
+        }
+        let list = set.filelist.as_ref().map(|p| self.file(p));
+        let names = move || match list {
+            Some(Ok(f)) => lists::names(&mut BufReader::new(Range::whole(Arc::new(f)))),
+            Some(Err(e)) => Err(e.to_string()),
+            None => Err("the set has no file list".into()),
+        };
+        Ok(Box::new(
+            star::open(src, tools)?.with_names(Box::new(names)),
+        ))
+    }
+
+    /// The names in SET's file list; `None` if it has none.
+    ///
+    /// # Errors
+    ///
+    /// It can't be read, or is too long to be one.
+    pub fn names(&self, set: &SetFile) -> Result<Option<Vec<Vec<u8>>>, String> {
+        let Some(place) = &set.filelist else {
+            return Ok(None);
+        };
+        let f = self.file(place).map_err(|e| e.to_string())?;
+        lists::names(&mut BufReader::new(Range::whole(Arc::new(f)))).map(Some)
+    }
+
+    /// An attribute list, unpacked.
+    ///
+    /// # Errors
+    ///
+    /// It can't be opened.
+    pub fn list(&self, place: &Place) -> io::Result<impl BufRead + use<>> {
+        let f = self.file(place)?;
+        let unpacked = Gunzip::new(Range::whole(Arc::new(f)), STREAM_MAX);
+        Ok(BufReader::with_capacity(64 << 10, unpacked))
+    }
+
+    /// Small files of the system, out of the sets NAMES has them in; WANTED
+    /// has each path and the most bytes it may have, and all of them together
+    /// may have TOTAL.  Every path wanted is in what comes back.  A set is
+    /// walked no further than its last one.
+    pub fn small_files(
+        &self,
+        tools: &Tools,
+        names: &Names,
+        wanted: &[(String, u64)],
+        total: u64,
+    ) -> BTreeMap<String, Small> {
+        let mut out = BTreeMap::new();
+        let mut sets: BTreeMap<u32, BTreeMap<&str, u64>> = BTreeMap::new();
+        for (path, max) in wanted {
+            let small = match names.kept.get(path) {
+                None => Small::Absent,
+                Some(None) => Small::Unreadable("it was backed up as a big file".into()),
+                Some(&Some(n)) => {
+                    sets.entry(n).or_default().insert(path, *max);
+                    continue;
+                }
+            };
+            out.insert(path.clone(), small);
+        }
+        let mut left = total;
+        for (n, want) in sets {
+            let why = match self.sets.iter().find(|s| s.number == n) {
+                Some(set) => self.take_small(set, tools, &want, &mut left, &mut out),
+                None => format!("there is no set {n}"),
+            };
+            for path in want
+                .into_keys()
+                .filter(|p| !out.contains_key(*p))
+                .collect::<Vec<_>>()
+            {
+                out.insert(path.into(), Small::Unreadable(why.clone()));
+            }
+        }
+        out
+    }
+
+    /// Those of WANT that SET has, into OUT; why the others aren't there.
+    fn take_small(
+        &self,
+        set: &SetFile,
+        tools: &Tools,
+        want: &BTreeMap<&str, u64>,
+        left: &mut u64,
+        out: &mut BTreeMap<String, Small>,
+    ) -> String {
+        // Names of files whose data came with another name, before it: the
+        // second time round they are taken from there.
+        let mut links: BTreeMap<u64, Vec<(&str, u64)>> = BTreeMap::new();
+        let mut why = format!(
+            "the file list of set {} has it, the set doesn't",
+            set.number
+        );
+        for again in [false, true] {
+            if again && links.is_empty() {
+                break;
+            }
+            let damaged =
+                |e: SetDamage| format!("set {} is damaged before it: {}", set.number, e.text);
+            let mut r = match self.reader(set, tools) {
+                Ok(r) => r,
+                Err(e) => return damaged(e),
+            };
+            let mut missing = want.len();
+            while if again {
+                !links.is_empty()
+            } else {
+                missing > 0
+            } {
+                let e = match r.step() {
+                    Ok(Step::Entry(e)) => e,
+                    Ok(Step::Skipped { .. }) => continue,
+                    Ok(Step::End(_)) => break,
+                    Err(e) => {
+                        why = damaged(e);
+                        break;
+                    }
+                };
+                let has_data = e.kind == Kind::File || e.has_data;
+                let paths = if again {
+                    let id = e.file.filter(|_| has_data);
+                    id.and_then(|id| links.remove(&id)).unwrap_or_default()
+                } else {
+                    let name = std::str::from_utf8(e.path.bytes()).unwrap_or_default();
+                    let found = want.get_key_value(name);
+                    let new = found.filter(|(p, _)| !out.contains_key(**p));
+                    new.map(|(&p, &max)| (p, max)).into_iter().collect()
+                };
+                let Some(max) = paths.iter().map(|p| p.1).max() else {
+                    continue;
+                };
+                if !again {
+                    missing -= 1;
+                }
+                let small = if has_data {
+                    // The rest of what all may have can be less than its own.
+                    let mut keep = Keep::new(max.min(*left));
+                    let got = r.data(&mut keep).map(|_| ());
+                    *left -= keep.bytes.len() as u64;
+                    keep.small(got)
+                } else if let (Kind::HardLink { .. }, Some(id)) = (&e.kind, e.file) {
+                    links.entry(id).or_default().extend(paths);
+                    continue;
+                } else {
+                    no_file(&e.kind)
+                };
+                out.extend(
+                    paths
+                        .into_iter()
+                        .map(|(p, _)| (p.to_owned(), small.clone())),
+                );
+            }
+        }
+        why
+    }
+
+    /// # Errors
+    ///
+    /// The file is gone, or isn't a regular file.
+    pub fn file(&self, place: &Place) -> io::Result<FileSource> {
+        let disc = self
+            .discs
+            .get(place.medium)
+            .ok_or_else(|| io::Error::other("a medium that isn't there"))?;
+        open_regular(&disc.dir, &place.rel)
+    }
+
+    /// The bytes of the sets and slices, for the progress lines.
+    pub fn total(&self) -> u64 {
+        let sets = self.sets.iter().map(|s| s.size);
+        let parts = self.bigs.iter().flat_map(|b| &b.parts).map(|p| p.size);
+        sets.chain(parts).fold(0, u64::saturating_add)
+    }
+}
+
+/// The media in DIRS by number: 1 to the last, none missing or twice.
+fn discs(dirs: &[PathBuf]) -> Result<Vec<Medium>, Refusal> {
+    let mut discs = Vec::new();
+    for dir in dirs {
+        let no = |why: String| {
+            Refusal::new(
+                "not_a_medium",
+                format!("{} isn't a Mondo medium: {why}", dir.display()),
+            )
+        };
+        let b = small_file(dir, "archives/THIS-CD-NUMBER")
+            .map_err(|e| no(format!("archives/THIS-CD-NUMBER: {e}")))?;
+        let number = parse(b.trim_ascii())
+            .filter(|&n: &u32| n > 0)
+            .ok_or_else(|| no("archives/THIS-CD-NUMBER holds no number".into()))?;
+        discs.push(Medium {
+            number,
+            dir: dir.clone(),
+        });
+    }
+    discs.sort_by_key(|d| d.number);
+    let mut missing = Gaps::default();
+    let mut next = 1;
+    for (i, d) in discs.iter().enumerate() {
+        if i > 0 && discs[i - 1].number == d.number {
+            let (a, b) = (discs[i - 1].dir.display(), d.dir.display());
+            let text = format!("{a} and {b} are both medium {}", d.number);
+            return Err(Refusal::new("medium_twice", text));
+        }
+        missing.add(next, d.number.into());
+        next = u64::from(d.number) + 1;
+    }
+    missing.refuse("medium_missing", "media")?;
+    if discs.is_empty() {
+        return Err(Refusal::new("medium_missing", "no medium was given"));
+    }
+    let last = discs.len();
+    for (d, i) in discs.iter().zip(1..) {
+        // Only that it exists counts, as for Mondo.
+        let more = d
+            .dir
+            .join("archives/NOT-THE-LAST")
+            .symlink_metadata()
+            .is_ok();
+        let n = d.number;
+        let text = match (more, i == last) {
+            (true, true) => format!("medium {n} isn't the last one; the ones after it are missing"),
+            (false, false) => format!("medium {n} says it is the last one, and it isn't"),
+            _ => continue,
+        };
+        return Err(Refusal::new("medium_missing", text));
+    }
+    Ok(discs)
+}
+
+fn small_file(top: &Path, rel: &str) -> io::Result<Vec<u8>> {
+    let src = open_regular(top, rel)?;
+    if src.size() > SMALL_MAX {
+        return Err(io::Error::other("it is too long"));
+    }
+    let mut b = Vec::new();
+    Range::whole(Arc::new(src)).read_to_end(&mut b)?;
+    Ok(b)
+}
+
+fn twice(what: &str, a: &Place, b: &Place, discs: &[Medium]) -> Refusal {
+    let show = |p: &Place| format!("{} on medium {}", p.rel, discs[p.medium].number);
+    let text = format!("{what} is there twice: {} and {}", show(a), show(b));
+    Refusal::new("set_twice", text)
+}
+
+/// A number as Mondo writes it: digits, no more of them than needed.
+fn parse<T: std::str::FromStr>(b: &[u8]) -> Option<T> {
+    if !b.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(b).ok()?.parse().ok()
+}
+
+/// Numbers that aren't there; hostile ones can leave four billion out.
+#[derive(Default)]
+struct Gaps {
+    count: u64,
+    shown: Vec<String>,
+}
+
+impl Gaps {
+    /// FROM up to and without TO; nothing if there's nothing between.
+    fn add(&mut self, from: u64, to: u64) {
+        if from >= to {
+            return;
+        }
+        self.count += to - from;
+        if self.shown.len() < 10 {
+            self.shown.push(match to - from {
+                1 => format!("{from}"),
+                _ => format!("{from} to {}", to - 1),
+            });
+        } else if self.shown.len() == 10 {
+            self.shown.push("and more".into());
+        }
+    }
+
+    fn show(&self) -> String {
+        self.shown.join(", ")
+    }
+
+    fn refuse(&self, code: &'static str, what: &str) -> Result<(), Refusal> {
+        if self.count == 0 {
+            return Ok(());
+        }
+        let text = format!("these {what} are missing: {}", self.show());
+        Err(Refusal::new(code, text))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum List {
+    Files,
+    Xattrs,
+    Acls,
+}
+
+/// What the media hold, by number.
+#[derive(Default)]
+struct Found {
+    sets: BTreeMap<u32, (Format, Option<Codec>, Place)>,
+    slices: BTreeMap<u32, BTreeMap<u32, (Option<Codec>, Place)>>,
+    /// No number: the big files'.
+    lists: HashMap<(List, Option<u32>), Place>,
+}
+
+/// What a file in `archives/` is, by its name.
+#[derive(Debug, PartialEq, Eq)]
+enum Name<'a> {
+    /// Number, format, suffix.
+    Set(u32, Format, &'a str),
+    /// `.tar.bz2`, from before Mondo 1.12.
+    OldSet,
+    List(List, Option<u32>),
+    /// The file's number, the slice's, the suffix.
+    Slice(u32, u32, &'a str),
+    /// Mondo's too, and not needed.
+    Other,
+    Unknown,
+}
+
+impl<'a> Name<'a> {
+    fn of(name: &'a str) -> Self {
+        Self::known(name).unwrap_or(Self::Unknown)
+    }
+
+    fn known(name: &'a str) -> Option<Self> {
+        // No leading zeros, or two names would be one set.
+        let number = |s: &str| {
+            let n: u32 = parse(s.as_bytes())?;
+            (n.to_string() == s).then_some(n)
+        };
+        let padded = |s: &str, width| {
+            let n: u32 = parse(s.as_bytes())?;
+            (format!("{n:0width$}") == s).then_some(n)
+        };
+        if let "THIS-CD-NUMBER" | "SERIAL-STRING" | "NOT-THE-LAST" | "filelist.full.gz"
+        | "filelist.full" | "biggielist.txt" | "mondoarchive.log" = name
+        {
+            return Some(Self::Other);
+        }
+        if let Some(rest) = name.strip_prefix("slice-") {
+            let (file, rest) = rest.split_once('.')?;
+            let (part, rest) = rest.split_once('.')?;
+            let suffix = rest.strip_prefix("dat")?;
+            let suffix = match suffix.strip_prefix('.') {
+                Some(s) => s,
+                None if suffix.is_empty() => "",
+                None => return None,
+            };
+            return Some(Self::Slice(padded(file, 7)?, padded(part, 5)?, suffix));
+        }
+        if let Some(n) = name.strip_prefix("filelist.") {
+            return Some(Self::List(List::Files, Some(number(n)?)));
+        }
+        for (prefix, kind) in [("xattr_list.", List::Xattrs), ("acl_list.", List::Acls)] {
+            if let Some(n) = name.strip_prefix(prefix) {
+                return Some(Self::List(
+                    kind,
+                    match n.strip_suffix(".gz")? {
+                        "big" => None,
+                        n => Some(number(n)?),
+                    },
+                ));
+            }
+        }
+        let (n, rest) = name.split_once('.')?;
+        let n = number(n)?;
+        // Level 0 leaves a dot at the end, which some file systems drop.
+        let (format, suffix) = rest.split_once('.').unwrap_or((rest, ""));
+        match format {
+            "afio" => Some(Self::Set(n, Format::Afio, suffix)),
+            "star" => Some(Self::Set(n, Format::Star, suffix)),
+            "tar" => Some(Self::OldSet),
+            "mondoarchive" => (suffix == "log").then_some(Self::Other),
+            _ => None,
+        }
+    }
+}
+
+/// Holds a small file whole.
+struct Keep {
+    bytes: Vec<u8>,
+    max: u64,
+}
+
+impl Keep {
+    fn new(max: u64) -> Self {
+        let bytes = Vec::new();
+        Self { bytes, max }
+    }
+
+    /// What it holds, once GOT says how the data ended.
+    fn small(self, got: Result<(), DataError>) -> Small {
+        match got {
+            Ok(()) => Small::Bytes(self.bytes),
+            Err(e) => Small::Unreadable(why(e)),
+        }
+    }
+}
+
+impl DataSink for Keep {
+    fn data(&mut self, buf: &[u8]) -> Result<(), SinkError> {
+        if (self.bytes.len() + buf.len()) as u64 > self.max {
+            return Err(SinkError::File("it is too long".into()));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(())
+    }
+    fn hole(&mut self, _len: u64) -> Result<(), SinkError> {
+        Err(SinkError::File("it is a sparse file".into()))
+    }
+}
+
+fn why(e: DataError) -> String {
+    match e {
+        DataError::Bad(e) | DataError::Sink(SinkError::File(e) | SinkError::Stop(e)) => e,
+    }
+}
+
+/// For a name that has no data.
+fn no_file(kind: &Kind) -> Small {
+    let why = match kind {
+        Kind::Symlink { .. } => IS_LINK,
+        Kind::Dir => IS_DIR,
+        _ => "it is no regular file",
+    };
+    Small::Unreadable(why.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::check;
+    use crate::codec::TOOL_DIRS;
+    use crate::gzip::tests::pack;
+    use crate::layout::{Found, gather};
+    use crate::md5::Md5;
+    use crate::progress::Progress;
+    use crate::report::Report;
+    use crate::room::{Room, Volume, at_worst};
+    use crate::slices::tests::REAL;
+    use crate::{afio::tests as afio, star::tests as tar};
+    use std::fs;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// A backup's directories, gone when dropped.
+    struct Backup(PathBuf);
+
+    impl Drop for Backup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const CFG: &str = "media-size 0\nfiles-in-filelist 7\nlast-filelist-number 1\n\
+                       bootloader.ver \nbackup-media-type iso\ndatestamp Tue Dec 22\n\
+                       differential 0\nacl TRUE\nxattr TRUE\n";
+
+    fn records(cfg: &str, bigs: Option<&str>) -> Vec<u8> {
+        let mut t = tar::member(b'5', b"./tmp/", b"");
+        t.extend(tar::member(b'0', b"./tmp/mondorestore.cfg", cfg.as_bytes()));
+        if let Some(b) = bigs {
+            t.extend(tar::member(b'0', b"./tmp/biggielist.txt", b.as_bytes()));
+        }
+        t.extend(tar::end());
+        pack(&t)
+    }
+
+    fn slice0(name: &str, plain: &[u8]) -> Vec<u8> {
+        let mut b = REAL.to_vec();
+        b[..name.len()].copy_from_slice(name.as_bytes());
+        b[name.len()] = 0;
+        let mut m = Md5::new();
+        m.update(plain);
+        let md5 = format!("{:032x}", u128::from_be_bytes(m.finish()));
+        b[512..544].copy_from_slice(md5.as_bytes());
+        b[632..640].copy_from_slice(&(plain.len() as u64).to_le_bytes());
+        b
+    }
+
+    impl Backup {
+        /// Two media: a set on each, and one big file with its three slices
+        /// spread over both.
+        fn new() -> Self {
+            static N: AtomicU32 = AtomicU32::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            let top =
+                std::env::temp_dir().join(format!("bko-mondo-media-{}-{n}", std::process::id()));
+            let b = Self(top);
+            for m in [1, 2] {
+                fs::create_dir_all(b.dir(m).join("archives")).unwrap();
+                fs::create_dir_all(b.dir(m).join("images")).unwrap();
+                b.put(m, "THIS-CD-NUMBER", m.to_string());
+                b.put(m, "SERIAL-STRING", "0a0b...word.\n");
+                b.put(m, "biggielist.txt", "/big\n");
+            }
+            b.put(1, "NOT-THE-LAST", "You're not finished yet!");
+            b.put(1, "../images/all.tar.gz", records(CFG, Some("/big\n")));
+            let set0 = [
+                afio::old([1, 1, 0o040_755, 0, 0, 1, 0, 5], b".", b""),
+                afio::plain(b"a", b"one"),
+                afio::old([1, 2, 0o100_644, 0, 0, 1, 0, 5], b"b.z", &pack(b"two")),
+                afio::trailer(100),
+            ];
+            b.put(1, "0.afio.gz", set0.concat());
+            b.put(1, "filelist.0", "/\n/a\n/b\n");
+            let set1 = [afio::plain(b"c", b""), afio::trailer(0)];
+            b.put(2, "1.afio.gz", set1.concat());
+            b.put(2, "filelist.1", "/c\n/dev/gone\n/dev/gone2\n");
+            for n in ["0", "1", "big"] {
+                let m = if n == "0" { 1 } else { 2 };
+                b.put(m, &format!("xattr_list.{n}.gz"), pack(b""));
+                b.put(
+                    m,
+                    &format!("acl_list.{n}.gz"),
+                    pack(b"# file: a\nuser::rw-\n\n"),
+                );
+            }
+            b.put(1, "slice-0000000.00000.dat", slice0("/big", b"12345678"));
+            b.put(1, "slice-0000000.00001.dat.gz", pack(b"1234"));
+            b.put(2, "slice-0000000.00002.dat", "5678");
+            b.put(2, "slice-0000000.00003.dat", "");
+            b
+        }
+
+        fn dir(&self, medium: u32) -> PathBuf {
+            self.0.join(medium.to_string())
+        }
+
+        fn put(&self, medium: u32, name: &str, data: impl AsRef<[u8]>) {
+            fs::write(self.dir(medium).join("archives").join(name), data).unwrap();
+        }
+
+        fn remove(&self, medium: u32, name: &str) {
+            fs::remove_file(self.dir(medium).join("archives").join(name)).unwrap();
+        }
+
+        /// The media given in the wrong order.
+        fn open(&self) -> Result<Media, Refusal> {
+            Media::open(&[self.dir(2), self.dir(1)], &Tools::default())
+        }
+
+        fn refused(&self) -> &'static str {
+            self.open().unwrap_err().code
+        }
+
+        fn check(&self) -> Report {
+            let tools = Tools::find(&TOOL_DIRS.map(Path::new));
+            check::run(
+                &self.open().unwrap(),
+                &tools,
+                &mut Progress::new("check", 0),
+                None,
+            )
+        }
+    }
+
+    fn codes(r: &Report) -> (Vec<Code>, Vec<Code>) {
+        let of = |l: &[Item]| l.iter().map(|i| i.code).collect();
+        (of(r.incomplete_list().items()), of(r.note_list().items()))
+    }
+
+    #[test]
+    fn a_whole_backup_is_found_and_checks_sound() {
+        let b = Backup::new();
+        let m = b.open().unwrap();
+        assert_eq!(m.discs.iter().map(|d| d.number).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(m.serial.as_deref(), Some("0a0b...word."));
+        assert_eq!((m.records.files, m.records.last_set), (Some(7), Some(1)));
+        assert_eq!(m.records.made.as_deref(), Some("Tue Dec 22"));
+        assert!(m.records.acl && m.records.xattr);
+        assert_eq!(m.sets.len(), 2);
+        assert_eq!(
+            (m.sets[1].place.medium, m.sets[1].codec),
+            (1, Some(Codec::Gzip))
+        );
+        assert!(
+            m.sets
+                .iter()
+                .all(|s| s.xattrs.is_some() && s.acls.is_some())
+        );
+        assert_eq!(m.big_acls.as_ref().unwrap().medium, 1);
+        assert_eq!(m.bigs.len(), 1);
+        assert_eq!((m.bigs[0].parts.len(), &m.bigs[0].cut), (2, &None));
+        assert_eq!(m.bigs[0].parts[1].medium, 1);
+        assert!(m.missing_bigs.is_empty());
+        assert_eq!(m.notes, []);
+
+        let r = b.check();
+        let notes = vec![Code::DeviceGone, Code::DeviceGone, Code::NoChecksum];
+        assert_eq!(codes(&r), (vec![], notes));
+        let c = r.counts;
+        // `a` is stored as it is.
+        assert_eq!((c.unsummed, c.unsummed_bytes), (1, 3));
+        assert_eq!(
+            (c.sets, c.files, c.big_files, c.dirs, c.bytes),
+            (2, 3, 1, 1, 14)
+        );
+    }
+
+    #[test]
+    fn media_that_do_not_belong_together_are_refused() {
+        let b = Backup::new();
+        let tools = Tools::default();
+        let open = |dirs: &[u32]| {
+            let dirs: Vec<_> = dirs.iter().map(|&d| b.dir(d)).collect();
+            Media::open(&dirs, &tools).unwrap_err().code
+        };
+        assert_eq!(open(&[1]), "medium_missing");
+        assert_eq!(open(&[2]), "medium_missing");
+        assert_eq!(open(&[]), "medium_missing");
+        assert_eq!(open(&[1, 2, 1]), "medium_twice");
+        assert_eq!(open(&[1, 2, 3]), "not_a_medium");
+        b.put(2, "SERIAL-STRING", "another");
+        assert_eq!(b.refused(), "mixed_backups");
+        b.remove(2, "SERIAL-STRING");
+        assert_eq!(b.refused(), "mixed_backups");
+        b.remove(1, "SERIAL-STRING");
+        assert_eq!(b.refused(), "mixed_backups");
+        for n in ["0", "x", "", "-1", "+2", "99999999999", "2 2"] {
+            b.put(2, "THIS-CD-NUMBER", n);
+            assert_eq!(b.refused(), "not_a_medium", "{n}");
+        }
+        b.put(2, "THIS-CD-NUMBER", "4294967295");
+        let e = b.open().unwrap_err();
+        assert!(e.text.contains("2 to 4294967294"), "{}", e.text);
+        b.put(2, "THIS-CD-NUMBER", "2");
+        b.put(2, "NOT-THE-LAST", "");
+        assert_eq!(b.refused(), "medium_missing");
+        b.remove(2, "NOT-THE-LAST");
+        b.remove(1, "NOT-THE-LAST");
+        assert_eq!(b.refused(), "medium_missing");
+    }
+
+    #[test]
+    fn records_that_rule_a_restore_out_are_heeded() {
+        let b = Backup::new();
+        let with = |from: &str, to: &str| {
+            let cfg = CFG.replace(from, to);
+            assert_ne!(cfg, CFG);
+            b.put(1, "../images/all.tar.gz", records(&cfg, Some("/big\n")));
+            b.open()
+        };
+        for v in ["1", "yes", ""] {
+            let e = with("differential 0", &format!("differential {v}"));
+            assert_eq!(e.unwrap_err().code, "differential");
+        }
+        assert_eq!(with("differential 0\n", "").unwrap().notes.len(), 1);
+        for v in ["tape", "udev", "cdstream"] {
+            let e = with("type iso", &format!("type {v}"));
+            assert_eq!(e.unwrap_err().code, "media_type");
+        }
+        assert_eq!(
+            with("files-in-filelist 7", "files-in-filelist 9")
+                .unwrap()
+                .notes
+                .len(),
+            1
+        );
+        let all = records(CFG, None);
+        b.put(1, "../images/all.tar.gz", &all);
+        assert!(b.open().unwrap().notes.is_empty());
+        // Damaged after the configuration, then before it.
+        b.put(1, "../images/all.tar.gz", &all[..all.len() - 600]);
+        assert_eq!(b.open().unwrap().notes.len(), 1);
+        b.put(1, "../images/all.tar.gz", &all[..700]);
+        assert_eq!(b.refused(), "no_records");
+        b.put(1, "../images/all.tar.gz", pack(&tar::end()));
+        assert_eq!(b.refused(), "no_records");
+        b.remove(1, "../images/all.tar.gz");
+        assert_eq!(b.refused(), "no_records");
+    }
+
+    /// What `unpack` goes by before it counts has to be more than the files can take.
+    #[test]
+    fn the_quick_count_takes_no_list_for_more_than_it_says() {
+        const MIB: u64 = 1 << 20;
+        let b = Backup::new();
+        let all = [("ext4", ""), ("xfs", "srv")].map(|(kind, at)| Volume {
+            at: vec![at.into()],
+            ..Volume::new(kind, 4096)
+        });
+        let count = || at_worst(&b.open().unwrap(), &all);
+        // In MiB, without the 15 % and what the names take.
+        let mib = |n: u64| (n / 23 * 20 + MIB / 2) / MIB;
+        let all_names = count().unwrap();
+        assert_eq!((mib(all_names[0].0), all_names[0].1), (40, 7));
+        assert_eq!(all_names[1], (0, 0));
+
+        // Fewer names than the records count: the lists say nothing.
+        b.put(2, "filelist.1", "/c\n/dev/gone\n");
+        assert!(b.open().unwrap().short_lists);
+        assert_eq!(count(), None);
+        let any = CFG.replace("files-in-filelist 7\n", "");
+        b.put(1, "../images/all.tar.gz", records(&any, Some("/big\n")));
+        assert_eq!(mib(count().unwrap()[0].0), 40);
+        // An empty one doesn't say where its set belongs.
+        b.put(2, "filelist.1", "");
+        let empty = count().unwrap();
+        assert_eq!([mib(empty[0].0), mib(empty[1].0)], [40, 20]);
+        b.remove(2, "filelist.1");
+        assert_eq!(count(), None);
+
+        // Mondo counts nothing for a file that is in its inode, so a set can have any
+        // number of them.
+        let names: Vec<String> = (0..20_000).map(|n| format!("/srv/{n}\n")).collect();
+        b.put(2, "filelist.1", names.concat());
+        let small = count().unwrap();
+        assert_eq!(small[1].1, 20_000);
+        assert!(small[1].0 > 16 * MIB + 20_000 * (4096 + 512), "{small:?}");
+
+        // A big file by its length: the source can have had it compressed.
+        let mut long = slice0("/big", b"12345678");
+        long[632..640].copy_from_slice(&(1000 * MIB).to_le_bytes());
+        b.put(1, "slice-0000000.00000.dat", long);
+        assert!(count().unwrap()[0].0 > 1000 * MIB);
+    }
+
+    /// The second count goes the way of `check`, and tells the files of each set, and the
+    /// big ones, apart.
+    #[test]
+    fn the_whole_count_is_of_each_set_by_itself() {
+        let b = Backup::new();
+        let count = || {
+            let volumes = [("ext4", ""), ("ext4", "home")].map(|(kind, at)| Volume {
+                at: vec![at.into()],
+                packs: false,
+                ..Volume::new(kind, 4096)
+            });
+            let tools = Tools::find(&TOOL_DIRS.map(Path::new));
+            let mut room = Room::new(volumes.into());
+            let progress = &mut Progress::new("check", 0);
+            check::run(&b.open().unwrap(), &tools, progress, Some(&mut room));
+            let [root, home] = room.needs().collect::<Vec<_>>()[..] else {
+                panic!()
+            };
+            (root, home)
+        };
+        let file = |ino, name: &[u8], data: &[u8]| {
+            afio::old([1, ino, 0o100_644, 0, 0, 2, 0, 5], name, data)
+        };
+        let data = [1; 5000];
+        let end = || afio::trailer(0);
+        b.put(1, "0.afio.gz", [file(7, b"a", &data), end()].concat());
+        b.put(1, "filelist.0", "/a\n");
+        // The first file of this set too, but another one: /b is a copy of it.
+        let set1 = [file(8, b"home/x", &data), file(8, b"b", b""), end()];
+        b.put(2, "1.afio.gz", set1.concat());
+        b.put(2, "filelist.1", "/home/x\n/b\n");
+        // Two names of one big file, which is no file of the last set.
+        let big = |name: &str| {
+            let mut slice = slice0(name, b"12345678");
+            slice[600..608].copy_from_slice(&2_u64.to_le_bytes());
+            slice
+        };
+        b.put(1, "slice-0000000.00000.dat", big("/big"));
+        b.put(2, "slice-0000001.00000.dat", big("/big2"));
+        b.put(2, "slice-0000001.00001.dat", "12345678");
+        b.put(2, "slice-0000001.00002.dat", "");
+        let lists = "/big\n/big2\n";
+        for m in [1, 2] {
+            b.put(m, "biggielist.txt", lists);
+        }
+        b.put(1, "../images/all.tar.gz", records(CFG, Some(lists)));
+        let (root, home) = count();
+        assert_eq!((root.least, home.least), (5 * 4096, 2 * 4096));
+        assert_eq!((root.files, home.files), (3, 1));
+        // With other data than its MD5 says, the second name gets its own.
+        b.put(2, "slice-0000000.00002.dat", "567_");
+        assert_eq!((count().0.least, count().0.files), (6 * 4096, 4));
+
+        // What the lists say that a file has besides.
+        let long = "7".repeat(400);
+        let list = format!("# file: home/x\nuser.x=0x{long}\n\n");
+        b.put(2, "xattr_list.1.gz", pack(list.as_bytes()));
+        let (_, with) = count();
+        assert_eq!((with.likely, with.most), (home.likely, home.most + 4096));
+        // And star's own, which come with it.
+        b.remove(2, "1.afio.gz");
+        b.put(2, "xattr_list.1.gz", pack(b""));
+        for (n, value) in [(0, &[7; 10][..]), (4096, &[7; 200])] {
+            let set = [
+                tar::pax(&[("SCHILY.xattr.user.x", value)]),
+                tar::member(b'0', b"home/x", &data),
+                tar::end(),
+            ];
+            b.put(2, "1.star.gz", set.concat());
+            assert_eq!(count().1.most, home.most + n);
+        }
+    }
+
+    #[test]
+    fn a_set_missing_or_there_twice_is_refused() {
+        let b = Backup::new();
+        b.put(2, "0.star.bz2", "");
+        assert_eq!(b.refused(), "set_twice");
+        b.remove(2, "0.star.bz2");
+        b.put(2, "2.tar.bz2", "");
+        assert_eq!(b.refused(), "unknown_suffix");
+        b.remove(2, "2.tar.bz2");
+        b.put(2, "2.afio.zst", "");
+        assert_eq!(b.refused(), "unknown_suffix");
+        b.remove(2, "2.afio.zst");
+        b.put(2, "3.afio.gz", afio::trailer(0));
+        let e = b.open().unwrap_err();
+        assert_eq!(
+            (e.code, &e.text[..]),
+            ("set_missing", "these file sets are missing: 2")
+        );
+        // One more than the records know.
+        b.put(2, "2.afio.gz", afio::trailer(0));
+        assert_eq!(b.open().unwrap().sets.len(), 4);
+        assert!(b.open().unwrap().notes[0].text.contains("2 sets past"));
+        b.remove(2, "2.afio.gz");
+        b.remove(2, "3.afio.gz");
+        b.remove(2, "1.afio.gz");
+        assert_eq!(b.refused(), "set_missing");
+        // Its list went with it: the other lists still show that it was
+        // there, and so does the count of files.
+        b.remove(2, "filelist.1");
+        assert_eq!(b.refused(), "set_missing");
+        b.remove(2, "xattr_list.1.gz");
+        b.remove(2, "acl_list.1.gz");
+        assert_eq!(b.refused(), "set_missing");
+        // An empty last list, which Mondo drops.
+        let count = |n: u32| {
+            let cfg = CFG.replace("filelist 7", &format!("filelist {n}"));
+            b.put(1, "../images/all.tar.gz", records(&cfg, Some("/big\n")));
+        };
+        count(4);
+        let m = b.open().unwrap();
+        assert_eq!(m.sets.len(), 1);
+        assert!(m.notes[0].text.contains("no files in it"));
+        b.put(2, "acl_list.1.gz", pack(b""));
+        assert_eq!(b.refused(), "set_missing");
+        b.remove(2, "acl_list.1.gz");
+        // What can't be shown isn't taken for true.
+        let list = fs::read(b.dir(1).join("archives/filelist.0")).unwrap();
+        b.remove(1, "filelist.0");
+        assert_eq!(b.refused(), "set_missing");
+        b.put(1, "filelist.0", list);
+        b.remove(1, "0.afio.gz");
+        assert_eq!(b.refused(), "set_missing");
+        std::os::unix::fs::symlink("/dev/zero", b.dir(1).join("archives/0.afio.gz")).unwrap();
+        assert_eq!(b.refused(), "set_missing");
+    }
+
+    #[test]
+    fn without_the_number_of_sets_the_lists_and_the_count_tell() {
+        let b = Backup::new();
+        let cfg = CFG.replace("last-filelist-number 1\n", "");
+        b.put(1, "../images/all.tar.gz", records(&cfg, Some("/big\n")));
+        let m = b.open().unwrap();
+        assert_eq!((m.sets.len(), m.notes.len()), (2, 1));
+        assert!(m.notes[0].text.contains("how many file sets"));
+        b.remove(2, "1.afio.gz");
+        for list in ["filelist.1", "xattr_list.1.gz", "acl_list.1.gz"] {
+            let e = b.open().unwrap_err();
+            assert_eq!(e.text, "these file sets are missing: 1", "{list}");
+            b.remove(2, list);
+        }
+        // Nothing of it is left but the files it had.
+        let e = b.open().unwrap_err();
+        assert_eq!(e.code, "set_missing");
+        assert!(e.text.contains("after set 0"), "{}", e.text);
+    }
+
+    #[test]
+    fn a_suffix_cannot_forge_a_line_of_a_refusal() {
+        let b = Backup::new();
+        for name in ["5.afio.x\nAll is well.\u{1b}[2J", "5.tar.x\n\u{7}"] {
+            b.put(1, name, "");
+            let e = b.open().unwrap_err();
+            assert_eq!(e.code, "unknown_suffix");
+            assert!(!e.text.contains(char::is_control), "{:?}", e.text);
+            assert!(e.text.contains("x\\012"), "{}", e.text);
+            b.remove(1, name);
+        }
+    }
+
+    #[test]
+    fn a_damaged_file_is_told_under_each_of_its_names() {
+        let b = Backup::new();
+        let mut wrong = pack(b"two");
+        let crc = wrong.len() - 8;
+        wrong[crc] ^= 1;
+        let h = [1, 2, 0o100_644, 0, 0, 2, 0, 5];
+        let set = [
+            afio::old(h, b"a.z", &wrong),
+            afio::old(h, b"b", b""),
+            afio::trailer(0),
+        ];
+        b.put(1, "0.afio.gz", set.concat());
+        b.put(1, "filelist.0", "/a\n/b\n");
+        let r = b.check();
+        assert_eq!(codes(&r).0, [Code::DataDamaged; 2]);
+        let items = r.incomplete_list().items();
+        assert_eq!(items[1].path.as_deref(), Some(&b"b"[..]));
+        assert!(items[1].text.contains("same file as /a"));
+    }
+
+    /// The length and the blocks of `mx25`'s `locale-archive`, which had holes on ext2.
+    /// On another file system as many say nothing.
+    #[test]
+    fn the_blocks_of_a_big_file_count_by_its_file_system() {
+        let had_holes = |name: &str, list: Option<&str>| {
+            let b = Backup::new();
+            let mut first = slice0(name, b"");
+            for (at, n) in [(632, 74_216_944u64), (640, 4096), (648, 145_040)] {
+                first[at..at + 8].copy_from_slice(&n.to_le_bytes());
+            }
+            b.put(1, "slice-0000000.00000.dat", first);
+            if let Some(list) = list {
+                let mut t = tar::member(b'0', b"./tmp/mondorestore.cfg", CFG.as_bytes());
+                t.extend(tar::member(b'0', b"./tmp/mountlist.txt", list.as_bytes()));
+                t.extend(tar::end());
+                b.put(1, "../images/all.tar.gz", pack(&t));
+            }
+            b.open().unwrap().bigs[0].had_holes
+        };
+        let list = |root: &str, srv: &str| {
+            format!("/dev/vda1 / {root} 1048576 x\n/dev/vda2 /srv {srv} 1048576 y\n")
+        };
+        for (root, srv, at_root, at_srv) in [
+            ("ext2", "ext4", true, false),
+            ("ext3", "xfs", true, false),
+            ("ext4", "ext2", false, true),
+            ("btrfs", "ext3", false, true),
+        ] {
+            let list = list(root, srv);
+            for (name, want) in [("/usr/x", at_root), ("/srv/x", at_srv), ("/srv2", at_root)] {
+                assert_eq!(had_holes(name, Some(&list)), want, "{name}: {list}");
+            }
+        }
+        // Not known: as few as the length needs would be holes, more aren't.
+        assert!(!had_holes("/usr/x", None));
+        assert!(!had_holes("/usr/x", Some("?")));
+    }
+
+    #[test]
+    fn a_big_file_without_an_md5_is_noted() {
+        let b = Backup::new();
+        let mut first = slice0("/big", b"12345678");
+        first[512..544].fill(b' ');
+        b.put(1, "slice-0000000.00000.dat", first);
+        let notes = b.check();
+        let notes = notes.note_list().items();
+        assert!(notes.iter().any(|i| i.text == check::NO_MD5));
+    }
+
+    #[test]
+    fn a_backup_that_needs_a_missing_program_is_refused() {
+        let b = Backup::new();
+        b.remove(2, "1.afio.gz");
+        b.put(2, "1.star.gz", "BZh9");
+        assert!(b.open().unwrap_err().text.ends_with("bzip2"));
+        b.put(1, "slice-0000000.00001.dat.xz", "");
+        b.remove(1, "slice-0000000.00001.dat.gz");
+        let e = b.open().unwrap_err();
+        assert_eq!(e.code, "no_program");
+        assert!(e.text.ends_with("bzip2, xz"));
+        // An image is never unpacked.
+        b.put(1, "slice-0000000.00000.dat", slice0("/dev/sda1", b""));
+        assert!(b.open().unwrap_err().text.ends_with("bzip2"));
+    }
+
+    #[test]
+    fn a_big_file_with_a_slice_missing_is_cut_there_and_one_without_slice_0_refused() {
+        let b = Backup::new();
+        b.remove(1, "slice-0000000.00001.dat.gz");
+        let cut = b.open().unwrap().bigs.remove(0);
+        assert_eq!(cut.cut.as_deref(), Some("slice 1 is missing"));
+        assert!(cut.parts.is_empty());
+        assert_eq!(codes(&b.check()).0, [Code::DataDamaged]);
+        b.put(1, "slice-0000000.00000.dat", &REAL[1..]);
+        assert_eq!(b.refused(), "slice0");
+        b.remove(1, "slice-0000000.00000.dat");
+        assert_eq!(b.refused(), "slice0");
+        b.remove(2, "slice-0000000.00002.dat");
+        b.remove(2, "slice-0000000.00003.dat");
+        let m = b.open().unwrap();
+        assert_eq!(m.missing_bigs, [b"/big"]);
+        assert_eq!(codes(&b.check()).0, [Code::BigFileMissing]);
+    }
+
+    #[test]
+    fn a_big_file_that_is_not_what_slice_0_says_is_reported() {
+        let b = Backup::new();
+        b.put(2, "slice-0000000.00002.dat", "5679");
+        assert_eq!(codes(&b.check()).0, [Code::Mismatch]);
+        b.put(2, "slice-0000000.00002.dat", "567");
+        assert_eq!(codes(&b.check()).0, [Code::Mismatch]);
+        let mut wrong = pack(b"1234");
+        wrong[16] ^= 1;
+        b.put(1, "slice-0000000.00001.dat.gz", wrong);
+        let r = b.check();
+        assert_eq!(codes(&r).0, [Code::DataDamaged]);
+        assert!(r.incomplete_list().items()[0].text.starts_with("slice 1: "));
+        b.put(1, "slice-0000000.00000.dat", slice0("/dev/sda1", b""));
+        let found = codes(&b.check()).0;
+        assert!(found.contains(&Code::PartitionImage));
+        // A directory over Mondo's limit has a slice 0 and nothing else.
+        let mut dir = slice0("/big", b"");
+        dir[608..612].copy_from_slice(&0o040_755u32.to_le_bytes());
+        b.put(1, "slice-0000000.00000.dat", dir);
+        let r = b.check();
+        assert_eq!(
+            (codes(&r).0, r.counts.dirs, r.counts.big_files),
+            (vec![], 2, 0)
+        );
+    }
+
+    #[test]
+    fn what_a_set_lacks_is_told_by_its_list() {
+        let b = Backup::new();
+        b.put(1, "filelist.0", "/\n/a\n/b\n/gone\n/new\nline\n");
+        let r = b.check();
+        let lost = [Code::NotInSet, Code::NewlineName, Code::NotInSet];
+        assert_eq!(codes(&r).0, lost);
+        assert!(r.incomplete_list().items().iter().all(|i| i.set == Some(0)));
+        // Damaged after `a`: `b` is lost too.
+        let set = [afio::plain(b"a", b"one"), b"garbage".to_vec()].concat();
+        b.put(1, "0.afio.gz", set);
+        b.put(1, "filelist.0", "/a\n/b\n");
+        let r = b.check();
+        assert_eq!(codes(&r).0, [Code::SetDamaged, Code::AfterDamage]);
+        assert!(
+            r.incomplete_list().items()[0]
+                .text
+                .starts_with("at byte 81: ")
+        );
+        b.remove(1, "filelist.0");
+        assert!(b.open().unwrap().notes[0].text.contains("no file list"));
+        assert_eq!(codes(&b.check()).0, [Code::SetDamaged]);
+    }
+
+    #[test]
+    fn attribute_lists_are_checked_and_missed() {
+        let b = Backup::new();
+        let list =
+            pack(b"# file: a\nuser.x=0x00\nsystem.posix_acl_access=0x02\n\n# file: b\nx\n\n");
+        b.put(1, "xattr_list.0.gz", &list);
+        let r = b.check();
+        assert_eq!(codes(&r).0, [Code::ListDamaged]);
+        assert_eq!((r.counts.xattrs, r.counts.acls), (1, 1));
+        assert_eq!(
+            r.incomplete_list().items()[0].path.as_deref(),
+            Some(&b"b"[..])
+        );
+        b.put(1, "xattr_list.0.gz", &list[..40]);
+        assert_eq!(codes(&b.check()).0, [Code::ListDamaged]);
+        b.remove(1, "xattr_list.0.gz");
+        let r = b.check();
+        assert!(
+            r.incomplete_list().items()[0]
+                .text
+                .contains("xattr list is missing")
+        );
+    }
+
+    #[test]
+    fn a_star_set_is_read_with_its_list_and_whatever_its_suffix_says() {
+        let b = Backup::new();
+        b.remove(2, "1.afio.gz");
+        let set = include_bytes!("../tests/fixtures/star/c-locale.star.none");
+        b.put(2, "1.star.gz", set);
+        b.put(
+            2,
+            "filelist.1",
+            include_bytes!("../tests/fixtures/star/c-locale.list"),
+        );
+        assert_eq!(codes(&b.check()).0, []);
+        // Without the list one of its names is lost.
+        b.remove(2, "filelist.1");
+        assert_eq!(codes(&b.check()).0, [Code::BadName]);
+    }
+
+    #[test]
+    fn names_in_archives_are_mondos_or_said_not_to_be() {
+        let set = |n, s| Name::Set(n, Format::Afio, s);
+        assert_eq!(Name::of("0.afio.gz"), set(0, "gz"));
+        assert_eq!(Name::of("12.afio."), set(12, ""));
+        assert_eq!(Name::of("12.afio"), set(12, ""));
+        assert_eq!(Name::of("3.star.bz2"), Name::Set(3, Format::Star, "bz2"));
+        assert_eq!(Name::of("3.tar.bz2"), Name::OldSet);
+        assert_eq!(Name::of("filelist.7"), Name::List(List::Files, Some(7)));
+        assert_eq!(Name::of("filelist.full.gz"), Name::Other);
+        assert_eq!(Name::of("acl_list.big.gz"), Name::List(List::Acls, None));
+        assert_eq!(Name::of("4.mondoarchive.log"), Name::Other);
+        assert_eq!(Name::of("slice-0000001.00002.dat"), Name::Slice(1, 2, ""));
+        assert_eq!(
+            Name::of("slice-12345678.123456.dat.lzo"),
+            Name::Slice(12_345_678, 123_456, "lzo")
+        );
+        for odd in [
+            "",
+            ".",
+            "00.afio.gz",
+            "+1.afio.gz",
+            "4294967296.afio.gz",
+            "x.afio.gz",
+            "1.gz",
+            "slice-1.00002.dat",
+            "slice-0000001.00002.data",
+            "slice-0000001",
+            "xattr_list.1",
+            "xattr_list.x.gz",
+            "filelist.-1",
+        ] {
+            assert_eq!(Name::of(odd), Name::Unknown, "{odd}");
+        }
+        let b = Backup::new();
+        b.put(1, "\u{1b}[2J", "");
+        let notes = b.open().unwrap().notes;
+        assert!(
+            notes[0]
+                .text
+                .ends_with("1 files in archives/ aren't Mondo's and weren't read: \\033[2J")
+        );
+    }
+
+    #[test]
+    fn small_differences_are_noted_and_no_reason_to_refuse() {
+        let b = Backup::new();
+        b.put(2, "slice-0000000.00004.dat", "more");
+        assert!(
+            b.open().unwrap().notes[0]
+                .text
+                .contains("1 slices after the end")
+        );
+        b.put(2, "slice-0000000.00002.dat.gz", "");
+        assert_eq!(b.refused(), "set_twice");
+    }
+
+    /// Names as `gather` keeps them, each with its set.
+    fn names(of: &[(&str, Option<u32>)]) -> Names {
+        let kept = of.iter().map(|&(n, set)| (n.to_owned(), set)).collect();
+        Names {
+            kept,
+            ..Names::default()
+        }
+    }
+
+    fn bytes(b: &[u8]) -> Small {
+        Small::Bytes(b.to_vec())
+    }
+
+    #[test]
+    fn the_records_that_layout_reads_change_nothing_for_unpack() {
+        let b = Backup::new();
+        let with = |members: &[Vec<u8>]| {
+            let cfg = tar::member(b'0', b"./tmp/mondorestore.cfg", CFG.as_bytes());
+            let all = [cfg, members.concat(), tar::end()].concat();
+            b.put(1, "../images/all.tar.gz", pack(&all));
+            b.open().unwrap()
+        };
+        let long = [b'x'].repeat((1 << 20) + 1);
+        let m = with(&[
+            tar::member(b'0', b"./etc/fstab", b"# x\n"),
+            tar::member(b'0', b"./tmp/mountlist.txt", &long),
+            tar::member(b'5', b"./etc/raidtab", b""),
+            tar::member(b'0', b"./BOOTLOADER.MBR", &[0; 446]),
+        ]);
+        // No list of the big files, as before: the last medium's is used.
+        assert_eq!(m.notes, []);
+        let of = |n: &str| &m.record_files[n];
+        assert_eq!(m.record_files.len(), LAYOUT_RECORDS.len());
+        assert_eq!(*of("tmp/mondorestore.cfg"), bytes(CFG.as_bytes()));
+        assert_eq!(*of("etc/fstab"), bytes(b"# x\n"));
+        assert_eq!(*of("BOOTLOADER.MBR"), bytes(&[0; 446]));
+        assert_eq!(
+            *of("tmp/mountlist.txt"),
+            Small::Unreadable("it is too long".into())
+        );
+        assert_eq!(*of("etc/raidtab"), Small::Unreadable(IS_DIR.into()));
+        assert_eq!(*of("tmp/i-want-my-lvm"), Small::Absent);
+
+        // What comes after the damage isn't "not there".
+        let all = [
+            tar::member(b'0', b"./tmp/mondorestore.cfg", CFG.as_bytes()),
+            tar::member(b'0', b"./etc/fstab", b"# x\n"),
+            vec![b'?'; 512],
+        ];
+        b.put(1, "../images/all.tar.gz", pack(&all.concat()));
+        let m = b.open().unwrap();
+        assert_eq!(m.notes.len(), 1);
+        assert_eq!(m.record_files["etc/fstab"], bytes(b"# x\n"));
+        let Small::Unreadable(why) = &m.record_files["tmp/mountlist.txt"] else {
+            panic!("{:?}", m.record_files);
+        };
+        assert!(why.contains("damaged before it"), "{why}");
+    }
+
+    #[test]
+    fn the_log_is_the_last_mediums() {
+        let b = Backup::new();
+        assert_eq!(b.open().unwrap().log, None);
+        b.put(1, "0.mondoarchive.log", "");
+        assert_eq!(b.open().unwrap().log.unwrap().medium, 0);
+        b.put(2, "0.mondoarchive.log", "");
+        b.put(2, "4.mondoarchive.log", "");
+        let log = b.open().unwrap().log.unwrap();
+        assert_eq!(
+            (log.medium, &log.rel[..]),
+            (1, "archives/0.mondoarchive.log")
+        );
+    }
+
+    #[test]
+    fn small_files_come_out_of_their_sets() {
+        let b = Backup::new();
+        let link = |name: &[u8], to: &[u8]| afio::old([1, 7, 0o120_777, 0, 0, 1, 0, 5], name, to);
+        let h = [1, 9, 0o100_644, 0, 0, 2, 0, 5];
+        let set = [
+            afio::plain(b"etc/fstab", b"one"),
+            afio::old(
+                [1, 2, 0o100_644, 0, 0, 1, 0, 5],
+                b"etc/passwd.z",
+                &pack(b"two"),
+            ),
+            link(b"etc/os-release", b"../usr/lib/os-release"),
+            afio::old([1, 3, 0o040_755, 0, 0, 1, 0, 5], b"boot", b""),
+            afio::old(h, b"h1", b"linked"),
+            afio::old(h, b"h2", b""),
+            afio::trailer(0),
+        ];
+        b.put(1, "0.afio.gz", set.concat());
+        let of = names(&[
+            ("etc/fstab", Some(0)),
+            ("etc/passwd", Some(0)),
+            ("etc/os-release", Some(0)),
+            ("boot", Some(0)),
+            ("h1", Some(0)),
+            ("h2", Some(0)),
+            ("c", Some(1)),
+            ("gone", Some(1)),
+            ("no-set", Some(7)),
+            ("big", None),
+        ]);
+        let m = b.open().unwrap();
+        let tools = Tools::find(&TOOL_DIRS.map(Path::new));
+        let get = |wanted: &[(&str, u64)], total| {
+            let wanted: Vec<_> = wanted.iter().map(|&(n, max)| (n.to_owned(), max)).collect();
+            m.small_files(&tools, &of, &wanted, total)
+        };
+        let all: Vec<_> = of
+            .kept
+            .keys()
+            .map(|n| (n.as_str(), 6))
+            .chain([("never", 6)])
+            .collect();
+        let got = get(&all, 100);
+        assert_eq!(got.len(), all.len());
+        assert_eq!(got["etc/fstab"], bytes(b"one"));
+        assert_eq!(got["etc/passwd"], bytes(b"two"));
+        assert_eq!(
+            (&got["h1"], &got["h2"]),
+            (&bytes(b"linked"), &bytes(b"linked"))
+        );
+        assert_eq!(got["c"], bytes(b""));
+        assert_eq!(got["never"], Small::Absent);
+        let unreadable = |s: &Small, part: &str| match s {
+            Small::Unreadable(why) => assert!(why.contains(part), "{why}"),
+            other => panic!("{part}: {other:?}"),
+        };
+        unreadable(&got["etc/os-release"], IS_LINK);
+        unreadable(&got["boot"], IS_DIR);
+        unreadable(&got["gone"], "the set doesn't");
+        unreadable(&got["no-set"], "no set 7");
+        unreadable(&got["big"], "big file");
+
+        assert_eq!(get(&[("h2", 6)], 100)["h2"], bytes(b"linked"));
+        // A limit of its own, and of all together.
+        unreadable(&get(&[("h1", 5)], 100)["h1"], "too long");
+        let two = get(&[("etc/fstab", 6), ("etc/passwd", 6)], 5);
+        assert_eq!(two["etc/fstab"], bytes(b"one"));
+        unreadable(&two["etc/passwd"], "too long");
+
+        // Damaged between the two.
+        let cut = [set[0].clone(), b"garbage".to_vec(), set[1].clone()].concat();
+        b.put(1, "0.afio.gz", cut);
+        let got = get(&[("etc/fstab", 6), ("etc/passwd", 6)], 100);
+        assert_eq!(got["etc/fstab"], bytes(b"one"));
+        unreadable(&got["etc/passwd"], "set 0 is damaged");
+        b.remove(1, "0.afio.gz");
+        unreadable(&get(&[("etc/fstab", 6)], 100)["etc/fstab"], "opened");
+    }
+
+    /// star gives a link no data, so the set is read again for them.
+    #[test]
+    fn a_small_file_that_is_a_link_in_a_star_set() {
+        let b = Backup::new();
+        b.remove(2, "1.afio.gz");
+        let set = include_bytes!("../tests/fixtures/star/tree.star.gz");
+        b.put(2, "1.star.gz", set);
+        b.put(
+            2,
+            "filelist.1",
+            include_bytes!("../tests/fixtures/star/tree.list"),
+        );
+        let tools = Tools::find(&TOOL_DIRS.map(Path::new));
+        let m = Media::open(&[b.dir(1), b.dir(2)], &tools).unwrap();
+        let dir = "mnt/t/s/";
+        let of = |all: &[&str]| {
+            let all: Vec<_> = all.iter().map(|n| (format!("{dir}{n}"), 100)).collect();
+            let kept = all.iter().map(|(n, _)| (n.clone(), Some(1))).collect();
+            let names = Names {
+                kept,
+                ..Names::default()
+            };
+            m.small_files(&tools, &names, &all, 1000)
+        };
+        let got = of(&["h2", "fifo", "dir", "l1", "all-hole", "nowhere"]);
+        let why = |n: &str| match &got[&format!("{dir}{n}")] {
+            Small::Unreadable(why) => why.clone(),
+            other => panic!("{n}: {other:?}"),
+        };
+        let h1 = &of(&["h1"])[&format!("{dir}h1")];
+        assert!(matches!(h1, Small::Bytes(b) if b.len() == 6), "{h1:?}");
+        assert_eq!(got[&format!("{dir}h2")], *h1);
+        assert_eq!((&why("dir")[..], &why("l1")[..]), (IS_DIR, IS_LINK));
+        assert!(why("fifo").contains("regular") && why("nowhere").contains("doesn't"));
+        assert!(why("all-hole").contains("sparse"), "{}", why("all-hole"));
+    }
+
+    #[test]
+    fn what_layout_gathers_from_media() {
+        let b = Backup::new();
+        let tools = Tools::find(&TOOL_DIRS.map(Path::new));
+        let gather = || gather::backup(&b.open().unwrap(), &tools);
+        let list = "/\n/boot\n/boot/vmlinuz\n/etc/fstab\n/etc/gone\n/srv/x\n/srv/lost+found\n";
+        b.put(1, "filelist.0", list);
+        let fstab = afio::plain(b"etc/fstab", b"/dev/sda1 /srv ext4\n");
+        b.put(1, "0.afio.gz", [fstab, afio::trailer(0)].concat());
+        // A later set's name wins, and so does the big files' list.
+        b.put(2, "filelist.1", "/c\n/boot/vmlinuz\n");
+        let g = gather().unwrap();
+        assert_eq!(g.serial.as_deref(), Some("0a0b...word."));
+        assert_eq!(g.made.as_deref(), Some("Tue Dec 22"));
+        assert_eq!(g.notes.len(), 1);
+        assert_eq!((g.notes[0].code, &g.log.df), ("no_log", &Found::Absent));
+        let kept: Vec<_> = g.names.kept.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+        assert_eq!(kept, [("boot/vmlinuz", Some(1)), ("etc/fstab", Some(0))]);
+        // /srv is known from fstab alone.  boot, vmlinuz twice, c and /big.
+        let below = |d: &str| g.names.below[d];
+        assert_eq!((below("srv"), below("etc"), below("")), (1, 2, 5));
+        assert_eq!(g.files["etc/fstab"], bytes(b"/dev/sda1 /srv ext4\n"));
+
+        let log = b"df result:\n----------\nx\n----------\n";
+        for (text, good) in [
+            (log.to_vec(), true),
+            (pack(log), true),
+            (pack(log)[..30].to_vec(), false),
+        ] {
+            b.put(2, "0.mondoarchive.log", text);
+            let g = gather().unwrap();
+            assert_eq!(g.notes.is_empty(), good);
+            assert_eq!(g.log.df.here().is_some(), good);
+        }
+        // Without a list nobody knows what is in the set.
+        b.remove(2, "filelist.1");
+        let e = gather().unwrap_err();
+        assert_eq!(e.code, "unreadable");
+        assert!(e.text.contains("set 1"), "{}", e.text);
+        let many: String = ["/boot/a\n/boot/b\n", "/boot/c\n"].concat();
+        b.put(2, "filelist.1", many);
+        assert_eq!(gather().unwrap().names.kept.len(), 5);
+        let many: Vec<_> = (0..=64 << 10).map(|n| format!("/boot/{n}\n")).collect();
+        b.put(2, "filelist.1", many.concat());
+        assert_eq!(gather().unwrap_err().code, "not_understood");
+        let many: Vec<_> = (0..65).map(|n| format!("/etc/lvm/backup/{n}\n")).collect();
+        b.put(2, "filelist.1", many.concat());
+        assert_eq!(gather().unwrap_err().code, "not_understood");
+    }
+}

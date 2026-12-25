@@ -370,6 +370,14 @@ deepin_hold_rollback() {
 # overlay, and the physical root, fstab's /, is at /sysroot
 # (docs/design/bazzite.md).  deepin isn't one (is_deepin, above).
 is_ostree() { [[ -e /run/ostree-booted ]] && ! is_deepin; }
+# openKylin (docs/design/openkylin-custom.md, section 8.2): ostree without
+# Fedora's rpm-ostree, composefs, SELinux and bootupd; its / is the booted
+# deployment's directory of the physical root.  bs1-ostree's is_openkylin
+# is the same test.
+is_openkylin() {
+    is_ostree || return 1
+    [[ $(. /etc/os-release 2>/dev/null && echo "${ID:-}") == openkylin ]]
+}
 # An ABRoot system (Vanilla OS: docs/design/vanillaos.md), by ABRoot's own
 # marker as bko-holt dump finds it: two roots, / the present one, read-only,
 # with an overlay on /etc whose upper is in /var/lib/abroot/etc/LABEL; the
@@ -648,7 +656,98 @@ easyos_fsck_said() {
     printf 'lost+found %s, block size %s' "$(stat -c '%a %u:%g %s' "$1/lost+found" 2>/dev/null || echo none)" "$(stat -f -c %S "$1" 2>/dev/null || echo ?)"
     [[ -z $dev ]] || printf '; %s' "$(dumpe2fs -h "$dev" 2>/dev/null | sed -n 's/^\(Last checked\|Mount count\): *\(.*\)/\1 \2/p' | paste -sd ';' -)"
 }
-root_mount() { if is_ostree; then echo /sysroot; elif is_easyos; then easyos_wkg_at; elif is_puppy; then echo "$PUPPY_SAVE_AT"; else echo /; fi; }
+# NX Overlayroot (Nitrux: docs/design/nitrux.md): / is an overlay, source
+# "overlayroot", its lower the real root (XFS on LUKS) read-only at OVL_RO,
+# its upper a tmpfs (/media/root-rw), whose changes are gone at the next
+# boot.  So the real root is OVL_RO: the root-on-disk checks ask for it
+# (root_mount), the tree is the layout's (internal_mounts: bko-holt dump
+# records OVL_RO as /), and GRUB reads /boot from it (grub_luks_boot).  The
+# merged / and the upper are never read.  The one test of it, here and in
+# bs1-adopt (whose write-through sets the three first, for the tests too).
+: "${OVL_CMDLINE:=/proc/cmdline}" "${OVL_ROOT:=/}" "${OVL_RO:=/media/root-ro}"
+# is_overlayroot: overlayroot= on the kernel line, and / an overlay whose
+# lowerdir is OVL_RO.  (overlayroot=disabled leaves / a plain XFS: false.)
+# (The defaults again: a test may take this function alone.)
+is_overlayroot() {
+    local root=${OVL_ROOT:-/} ro=${OVL_RO:-/media/root-ro}
+    grep -qE '(^|[[:space:]])overlayroot=' "${OVL_CMDLINE:-/proc/cmdline}" 2>/dev/null || return 1
+    [[ $(findmnt -no FSTYPE "$root" 2>/dev/null) == overlay ]] || return 1
+    findmnt -no OPTIONS "$root" | tr , '\n' | grep -qxE "lowerdir=${ro%/}/?"
+}
+# overlayroot_record: what a boot of the restored system must have again:
+# the kernel line's (last) overlayroot= and the real root's filesystem at
+# OVL_RO, type and UUID.  bs1-backup writes it to baseline/overlayroot.txt,
+# bs1-verify compares.
+overlayroot_record() {
+    echo "overlayroot=$(tr -s '[:space:]' '\n' <"$OVL_CMDLINE" | sed -n 's/^overlayroot=//p' | tail -n 1)"
+    echo "lower ${OVL_RO%/} $(findmnt -nro FSTYPE,UUID -M "$OVL_RO" 2>/dev/null | head -n 1)"
+}
+# Nitrux's updater, NUTS (nuts-cpp a96f222d: docs/design/nitrux.md, "Updates
+# (NUTS)").  No OpenRC service or timer starts it: only a person, through
+# its D-Bus helper (nuts-helper), which xfsdumps the real root into
+# NUTS_XFS, then takes NUTS_LOCK and runs nuts-agent in overlayroot-chroot
+# (the real root rw) to install the update, and leaves NUTS_PENDING for the
+# reboot.  So there is nothing to stop or mask for a boot, as UPDATERS are:
+# bs1-backup and bs1-verify refuse while it is at work (nuts_busy), and
+# phase 1 fails if it ran during the backup (nuts_state before and after).
+# NX_PROC moves for the unit tests.
+NUTS_LOCK=/run/nuts-cpp.lock
+NUTS_PENDING=/run/nuts-cpp-pending-reboot
+NUTS_XFS=/home/.nuts/xfs
+NX_PROC=/proc
+# nuts_procs: which of NUTS's programs run, one a line: by the name of a
+# process's program or, for a script (overlayroot-chroot is sh's), of its
+# first argument.
+nuts_procs() {
+    local f a b n
+    for f in "$NX_PROC"/[0-9]*/cmdline; do
+        a='' b=''
+        # A kernel thread's is empty; a process gone meanwhile has none.
+        { IFS= read -r -d '' a && IFS= read -r -d '' b; } 2>/dev/null <"$f" || true
+        [[ -n $a ]] || continue
+        for n in "${a##*/}" "${b##*/}"; do
+            case $n in nuts-agent|nuts-helper|overlayroot-chroot|xfsdump|xfsrestore) echo "$n"; break ;; esac
+        done
+    done | LC_ALL=C sort -u
+}
+# nuts_busy: why NUTS is at work, or has an update waiting for its reboot,
+# and false; or true, with what's only worth a warning (a stale lock, the
+# real root left read/write), or nothing.
+nuts_busy() {
+    local p why=() warn=()
+    p=" $(nuts_procs | tr '\n' ' ') "
+    [[ $p != *" nuts-agent "* ]] || why+=("NUTS's agent is running: it writes the real root and /var/lib (an update)")
+    [[ $p != *" overlayroot-chroot "* ]] || why+=("an overlayroot-chroot session is open: the real root is writable through it (NUTS's update, or a person's)")
+    [[ $p != *" xfsdump "* && $p != *" xfsrestore "* ]] || why+=("xfsdump or xfsrestore runs: NUTS's backup of the real root into $NUTS_XFS, which is in /home")
+    if [[ -e $NUTS_LOCK ]]; then
+        if [[ $p == *" nuts-helper "* ]]; then why+=("NUTS is updating ($NUTS_LOCK, nuts-helper running)")
+        else warn+=("$NUTS_LOCK is there with no NUTS program running: stale (a helper killed part-way), and NUTS won't update until a reboot")
+        fi
+    fi
+    [[ ! -e $NUTS_PENDING ]] || why+=("NUTS installed an update that waits for its reboot ($NUTS_PENDING): reboot first")
+    if findmnt -nro OPTIONS -M "$OVL_RO" 2>/dev/null | head -n 1 | tr , '\n' | grep -qx rw; then
+        warn+=("the real root $OVL_RO is mounted read/write (bs1-adopt's write-through, or an overlayroot-chroot, couldn't remount it read-only: the next boot does)")
+    fi
+    if [[ ${#why[@]} -gt 0 ]]; then
+        p=$(printf '%s; ' "${why[@]}")
+        echo "Nitrux: ${p%; }"
+        return 1
+    fi
+    [[ ${#warn[@]} -eq 0 ]] || printf 'WARNING: Nitrux: %s\n' "${warn[@]}"
+}
+# nuts_state: what a NUTS run changes, for a before and after: its lock and
+# its reboot mark, the programs that write (nuts-helper alone writes nothing:
+# a check for updates starts it), whether the real root is mounted ro or rw,
+# and NUTS_XFS's files, by size and time.
+nuts_state() {
+    echo "lock $([[ -e $NUTS_LOCK ]] && echo yes || echo no)"
+    echo "pending $([[ -e $NUTS_PENDING ]] && echo yes || echo no)"
+    echo "running $(nuts_procs | grep -vx nuts-helper | paste -sd ' ' -)"
+    echo "lower $(findmnt -nro OPTIONS -M "$OVL_RO" 2>/dev/null | head -n 1 | tr , '\n' | grep -xE 'ro|rw' | head -n 1)"
+    [[ ! -d $NUTS_XFS ]] || find "$NUTS_XFS" -xdev -printf 'xfs %P %s %T@\n' 2>/dev/null | LC_ALL=C sort
+}
+
+root_mount() { if is_ostree; then echo /sysroot; elif is_easyos; then easyos_wkg_at; elif is_puppy; then echo "$PUPPY_SAVE_AT"; elif is_overlayroot; then echo "${OVL_RO%/}"; else echo /; fi; }
 root_source() { findmnt -nro SOURCE "$(root_mount)"; }
 # The updaters an ostree system may have: uupd is Bazzite's (ublue's), the
 # others Fedora's own; and an ABRoot one: Vanilla OS's vanilla-updates (vso
@@ -683,9 +782,21 @@ RO_MOUNTS=/run/bs1-ro
 # 2 h, and their pruning) and 2 min after each boot (docs/design/anduinos.md,
 # A7); its apt hook fires only when dpkg runs, which BackShot1 never does.
 SNAPSHOTTERS="snapper-timeline snapper-cleanup booster-reassert anduinos-btrfs-snapshots-manager-scheduler"
+# is_systemd_booted: systemd is PID 1 here (pid1_name, as bs1-backup's
+# --detach asks it), with its systemctl.  Not a systemctl on the PATH alone:
+# Puppy has bdrv's under busybox init, and Nitrux (OpenRC) a Python stand-in
+# (docker-systemctl-replacement's systemctl.py), whose is-system-running says
+# "offline" and whose --failed prints ERROR lines.  Nor sd_booted(3)'s
+# /run/systemd/system: KaOS's dinit makes that directory (its rcboot.sh).
+# Every "is this systemd?" of BackShot1's running-system steps asks this.
+is_systemd_booted() {
+    [[ $(pid1_name) == systemd ]] && command -v systemctl >/dev/null
+}
 hold_snapshotters() {
     local u
-    command -v systemctl >/dev/null && ! is_puppy || return 0
+    is_systemd_booted && ! is_puppy || return 0
+    # (Under MX's sysvinit systemctl has nothing to ask, and says so each time.)
+    [[ -z ${INITD_RC:-} ]] || ! is_sysv_rc || return 0
     for u in $SNAPSHOTTERS; do
         if systemctl is-active -q "$u.timer"; then systemctl stop "$u.timer"; say "stopped $u.timer for this boot"; fi
         # A run already under way finishes first.
@@ -815,13 +926,16 @@ btrfs_subvols() {
 # ext4 at /initrd/mnt/dev_save as mounted, and the ESP at /run/puppy/esp
 # from RO_MOUNTS; no /.  EasyOS's too (is_easyos): the working partition
 # at /mnt/NAME as mounted, the FAT at /run/easyos/esp from RO_MOUNTS; no /.
+# NX Overlayroot's too (is_overlayroot, Nitrux): the real root at / from
+# OVL_RO, the ESP, /home and /var/lib as mounted; never the merged / nor its
+# tmpfs upper.
 # A raw partition's source
 # (fstype raw: GNOME OS's /usr slots, an image at /.bko-holt/rawpart/) is no
 # mount: rawpart_stage stages it, and the tree binds the stage there.
 internal_mounts() {
     local disk=$1 layout=${2:-} target src fs root
-    if is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy || is_easyos; then
-        [[ -s $layout ]] || { echo "internal_mounts: on ostree, ABRoot and SteamOS the tree is read from a layout (on a sysupdate system and Puppy too), and there is none" >&2; return 1; }
+    if is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy || is_easyos || is_overlayroot; then
+        [[ -s $layout ]] || { echo "internal_mounts: on ostree, ABRoot and SteamOS the tree is read from a layout (on a sysupdate system, Puppy, EasyOS and overlayroot too), and there is none" >&2; return 1; }
         python3 - "$layout" "$RO_MOUNTS" <<'PY' | while IFS=$'\t' read -r target root fs src; do
 import json, sys
 for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []:
@@ -951,7 +1065,7 @@ truenas_esps() {
 # whose log needed a replay is of a throwaway snapshot (bko-holt ro-mount),
 # not of its device: that snapshot's origin counts, by its number.
 check_coverage() {
-    local mounted devnos name kname devno fs uuid target src
+    local mounted devnos name kname devno fs uuid target src kb
     mounted=$(findmnt -rno SOURCE | sed 's/\[.*//')
     devnos=$(findmnt -rno MAJ:MIN)
     while read -r target src; do
@@ -986,8 +1100,43 @@ for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []:
             say "$name (vfat ${uuid:-with no volume ID}) isn't mounted: it is TrueNAS's ESP, which only its grub-install mounts; not backed up, so bko-holt dump must list it in boot.truenas (checked with the dump): the restore formats it with that volume ID and its grub-install makes it again"
             continue
         fi
+        if [[ -z ${2:-} ]] && kb=$(kylin_backup_dev) && [[ $(realpath -e "$name" 2>/dev/null) == "$kb" ]]; then
+            say "$name ($fs) isn't mounted: it is openKylin's noauto /backup, which bko-holt dump lists with a read-only mount hint; the tree mounts it so (kylin_backup_hinted)"
+            continue
+        fi
         die "$name ($fs) isn't mounted, so it wouldn't be backed up"
     done < <(lsblk -lnpo NAME,KNAME,MAJ:MIN,FSTYPE "/dev/$1")
+}
+
+# openKylin's /backup (docs/design/openkylin.md, "bko-holt support"; the
+# user's decision, 2026-12-13): the backup LV (ext4 KYLIN-BACKUP) fstab
+# mounts noauto, so nothing has it mounted.  bko-holt dump lists it in
+# backup_sources with a read-only mount hint, as ABRoot's init LV.
+# kylin_backup_dev: on openKylin, the device fstab mounts noauto at /backup
+# (its /dev/dm-N), else nothing and false.
+kylin_backup_dev() {
+    local id dev
+    id=$(. /etc/os-release 2>/dev/null && echo "${ID:-}") || return 1
+    [[ $id == openkylin ]] || return 1
+    findmnt -s -rno OPTIONS /backup 2>/dev/null | tr ',' '\n' | grep -qx noauto || return 1
+    dev=$(findmnt -s -e -rno SOURCE /backup 2>/dev/null) && [[ -n $dev ]] || return 1
+    realpath -e "$dev" 2>/dev/null
+}
+# kylin_backup_hinted DISK LAYOUT: that /backup, when nothing mounts it,
+# mounted read-only under RO_MOUNTS as LAYOUT's mount hint says
+# (mount_hints), for the room count and the tree; a layout without the hint
+# (a bko-holt from before it) stops the run.  Nothing elsewhere, nor when
+# /backup is mounted (it is backed up as it is then).  Called on ostree
+# only (openKylin's is), at the top level: bs1-backup's openKylin step,
+# before space_in_use, and make_tree (mount_hints and must print, and a die
+# in a $(...) would end only the substitution).
+kylin_backup_hinted() {
+    local kb
+    kb=$(kylin_backup_dev) || return 0
+    findmnt -rn /backup >/dev/null && return 0
+    mount_hints "$@"
+    findmnt -rn "$RO_MOUNTS/backup" >/dev/null ||
+        die "openKylin's /backup ($kb) isn't mounted, and $2 has no mount hint for it (a bko-holt dump from before 2026-12-13?), so it wouldn't be backed up"
 }
 
 # mount_hints DISK LAYOUT: each filesystem on DISK that LAYOUT's
@@ -1025,6 +1174,178 @@ for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []:
             must "$BIN/bko-holt" "${mid[@]}" "$RO_MOUNTS$path"
         fi
     done <<<"$list"
+}
+
+# openKylin's physical root (docs/design/openkylin.md, "bko-holt support",
+# "Mount points the physical root lacks"): fstab mounts /data on the
+# deployment's root, and the physical root (the root LV, the tree's /) has
+# no data directory (kylin-os-installer makes it in the deployment only;
+# /backup's it makes in both).  bko-holt dump lists such paths in
+# boot.ostree.mount_points_absent; load mounts there for the restore and
+# removes the directory after, so the restored root is the source's.
+# ostree_mount_points LAYOUT: each one made in the running physical root
+# (storage.physical_root, /sysroot), its parent's times put back, for the
+# tree's bind to land on; TREE_MADE names them, and drop_tree takes them
+# away again (times kept), as rawpart_stage's.  Nothing for a layout that
+# lists none, nor where the directory is there already.  Each one made is
+# recorded in $RUN/TREE_MADE_FILE (its path and tree_made_id), before
+# anything is bound on it, so that one a run couldn't take away (a die
+# between, a bind left on it) is the next run's to remove, or to stop on
+# (tree_made_leftovers); drop_tree takes its line out when it's gone.
+TREE_MADE=''
+TREE_MADE_FILE=tree-made.tsv
+# tree_made_id DIR: what tells the directory ostree_mount_points made from
+# another at its path: its inode and birth time to the nanosecond (stat's
+# %i:%.9W), so an inode used again within the second still tells.  Both
+# stay across a reboot and a write into it; its device number (a dm minor)
+# and ctime don't.  Where the file system keeps no birth time (ext4 with
+# 128-byte inodes, no statx) it is ino:0.000000000, and an rmdir and a
+# mkdir there may get the same inode back: a stranger at the path would
+# match.  tree_made_leftovers never removes on such an id (TREE_MADE_ID_RE
+# is the form; 10d2176c's records were %d:%i:%Z, which it can't read).
+tree_made_id() { stat -c '%i:%.9W' "$1"; }
+TREE_MADE_ID_RE='^[0-9]+:[0-9]+\.[0-9]{9}$'
+ostree_mount_points() {
+    local phys list p d up ref id
+    list=$(python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+o = (d.get("boot") or {}).get("ostree") or {}
+ps = [p for p in o.get("mount_points_absent") or [] if isinstance(p, str)]
+if ps:
+    phys = (d.get("storage") or {}).get("physical_root")
+    if not isinstance(phys, str) or not phys.startswith("/"):
+        sys.exit("boot.ostree.mount_points_absent, and no storage.physical_root")
+    for p in ps:
+        if not p.startswith("/") or p == "/" or any(c.isspace() for c in p + phys) or ".." in p.split("/"):
+            sys.exit("boot.ostree.mount_points_absent: %r" % p)
+        print(phys.rstrip("/") + "\t" + p)' "$1") || die "can't read boot.ostree.mount_points_absent in $1"
+    while IFS=$'\t' read -r phys p; do
+        [[ -n $p ]] || continue
+        d=$phys$p
+        [[ -d $d ]] && continue
+        [[ ! -e $d && ! -L $d ]] || die "$d is there and isn't a directory"
+        [[ -n ${RUN:-} && -d ${RUN:-} ]] || die "no run directory to record $d in"
+        up=${d%/*}
+        [[ -d $up ]] || die "$up isn't there to make $d in"
+        ref=$(mktemp) || die "no temporary file"
+        touch -r "$up" "$ref" || { rm -f "$ref"; die "can't read $up's times"; }
+        if ! mkdir -m 755 "$d"; then rm -f "$ref"; die "can't make $d, the mount point $p the physical root lacks"; fi
+        TREE_MADE="$d${TREE_MADE:+ $TREE_MADE}"
+        if ! id=$(tree_made_id "$d") || ! printf '%s\t%s\n' "$d" "$id" >>"$RUN/$TREE_MADE_FILE"; then
+            rm -f "$ref"; die "can't record $d in $RUN/$TREE_MADE_FILE"
+        fi
+        if ! touch -c -r "$ref" "$up"; then rm -f "$ref"; die "can't put $up's times back after making $d"; fi
+        rm -f "$ref"
+        say "made $d for the tree: the physical root has no $p (boot.ostree.mount_points_absent); taken away again after"
+    done <<<"$list"
+}
+
+# ostree_absent_same BEFORE AFTER: whether two layouts' physical roots lack
+# the same mount points (boot.ostree.mount_points_absent, none when it
+# isn't there): the backup's and the restored system's own (bs1-verify).
+# Prints them (both, when they differ); status 1 when they differ or one
+# can't be read.
+ostree_absent_same() {
+    python3 -c '
+import json, sys
+def absent(f):
+    o = (json.load(open(f)).get("boot") or {}).get("ostree") or {}
+    v = o.get("mount_points_absent") or []
+    if not isinstance(v, list) or not all(isinstance(p, str) for p in v):
+        sys.exit("%s: boot.ostree.mount_points_absent isn'"'"'t a list of paths" % f)
+    return sorted(set(v))
+b, a = absent(sys.argv[1]), absent(sys.argv[2])
+say = lambda v: ", ".join(v) or "none"
+if a == b:
+    print(say(a))
+else:
+    print("the source'"'"'s lacks %s, the restored one %s" % (say(b), say(a)))
+    sys.exit(1)' "$1" "$2" 2>&1
+}
+
+# rmdir_times_kept DIR: DIR removed (rmdir: only an empty directory), its
+# parent's atime and mtime put back.  Status 1 if it stays, 2 if it went but
+# the parent's times couldn't be put back.
+rmdir_times_kept() {
+    local up=${1%/*} ref rc=0
+    ref=$(mktemp) || return 1
+    if ! touch -r "$up" "$ref"; then rm -f "$ref"; return 1; fi
+    if ! rmdir "$1"; then rm -f "$ref"; return 1; fi
+    touch -c -r "$ref" "$up" || rc=2
+    rm -f "$ref"
+    return "$rc"
+}
+
+# tree_made_forget DIR: DIR's line out of $RUN/TREE_MADE_FILE (the file
+# gone with its last line).
+tree_made_forget() {
+    local f=${RUN:-}/$TREE_MADE_FILE rest
+    [[ -n ${RUN:-} && -f $f ]] || return 0
+    rest=$(awk -F'\t' -v d="$1" '$1 != d' "$f") || return 1
+    if [[ -n $rest ]]; then printf '%s\n' "$rest" >"$f"; else rm -f "$f"; fi
+}
+
+# tree_made_leftovers: what an earlier run of this distro's
+# ostree_mount_points made and its drop_tree couldn't take away
+# ($RUNS/DISTRO-STAMP/TREE_MADE_FILE, DISTRO this system's distro_name, as
+# bs1-backup names its runs: another OS's record is never this disk's).
+# Each that is still the directory made (tree_made_id as recorded, a birth
+# time known), empty and not a mount point is removed, its parent's times
+# put back, and said; one gone is only taken off the record (said if its
+# record is in an old form).  Any other that is still there stays, stays
+# recorded and is said, FAILED, naming the record file and the line to
+# delete by hand once the directory is checked (and removed): one not
+# empty or mounted on, one that isn't the directory made (another inode or
+# birth time, or not a directory), one whose record has no birth time
+# (ino:0, tree_made_id) or is in an old form (10d2176c's %d:%i:%Z).
+# Status 1 then: the physical root still carries a directory a harness
+# made, or one that may be, so the dump would list its path as there
+# (boot.ostree.mount_points_absent) and neither a backup nor a verify of
+# it means anything.
+tree_made_leftovers() {
+    local f d id now keep rc by bad=0 name why
+    name=$(distro_name)
+    for f in "$RUNS"/*/"$TREE_MADE_FILE"; do
+        [[ -f $f ]] || continue
+        by=${f%/*}; by=${by##*/}
+        [[ $by =~ ^(.+)-[0-9]{8}-[0-9]{6}$ && ${BASH_REMATCH[1]} == "$name" ]] || continue
+        keep=''
+        while IFS=$'\t' read -r d id; do
+            [[ -n $d ]] || continue
+            if [[ ! -e $d && ! -L $d ]]; then
+                [[ $id =~ $TREE_MADE_ID_RE ]] ||
+                    say "$d, recorded by $by's tree in an old form ($id, not inode:birth), is gone: its line dropped from $f"
+                continue
+            fi
+            why=''
+            if [[ ! $id =~ $TREE_MADE_ID_RE ]]; then
+                why="recorded by $by's tree in an old form ($id, not inode:birth), is there: nothing tells it's the directory made"
+            elif [[ ! -d $d || -L $d ]]; then
+                why="which $by's tree made, is there but isn't a directory"
+            elif mountpoint -q "$d"; then
+                why="which $by's tree made, is mounted on"
+            else
+                now=$(tree_made_id "$d" 2>/dev/null) || now=unknown
+                if [[ $now != "$id" ]]; then
+                    why="which $by's tree made (inode:birth $id), is another directory now ($now)"
+                elif [[ ${id#*:} =~ ^0\.0+$ ]]; then
+                    why="which $by's tree made, has no birth time on record ($id): a directory made again there may have its inode, so it isn't removed"
+                else
+                    rc=0; rmdir_times_kept "$d" || rc=$?
+                    case $rc in
+                        0) say "removed $d, left by $by's tree (boot.ostree.mount_points_absent), its parent's times kept"; continue ;;
+                        2) say "removed $d, left by $by's tree, but its parent's times couldn't be put back"; continue ;;
+                        *) why="which $by's tree made, isn't empty" ;;
+                    esac
+                fi
+            fi
+            say "FAILED: $d, $why; left as it is, still recorded: check $d (and remove it if a run made it), then delete its line from $f by hand"
+            keep+="$d"$'\t'"$id"$'\n'; bad=1
+        done <"$f"
+        if [[ -n $keep ]]; then printf '%s' "$keep" >"$f"; else rm -f "$f"; fi
+    done
+    [[ $bad -eq 0 ]]
 }
 
 # Filesystems the backup's tree had that the restored system doesn't mount
@@ -1218,7 +1539,9 @@ make_tree() {
     findmnt -rn "$TREE" >/dev/null && die "$TREE is already mounted"
     if is_puppy || is_easyos; then puppy_scratch "$RO_MOUNTS"; fi
     if is_abroot || is_steamos || is_puppy || is_easyos; then mount_hints "$@"; fi
+    if is_ostree; then kylin_backup_hinted "$@"; fi
     list=$(internal_mounts "$@") || die "can't tell which filesystems to back up"
+    if is_ostree; then ostree_mount_points "$2"; fi
     if [[ -n ${TREE_BASELINE:-} ]] && ! { is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy || is_easyos; }; then
         mount_unlisted "$1" "$TREE_BASELINE" "$list"
         [[ -z $UNLISTED ]] || list=$(printf '%s\n%s' "$list" "$UNLISTED" | LC_ALL=C sort)
@@ -1250,10 +1573,22 @@ make_tree() {
 }
 
 drop_tree() {
-    local m
+    local m left bad rc
     if findmnt -rn "$TREE" >/dev/null; then umount --recursive "$TREE"; fi
     # mount_hints' read-only mounts, deepest first.
     findmnt -rno TARGET | awk -v r="$RO_MOUNTS/" 'index($0, r) == 1' | LC_ALL=C sort -r | while read -r m; do umount "$m"; done
+    # ostree_mount_points' directories, once nothing is bound on them,
+    # deepest (last made) first, each parent's times put back; one that
+    # won't go (a bind left on it) stays named for the next call, and
+    # recorded for the next run (tree_made_leftovers).
+    left='' bad=''
+    for m in ${TREE_MADE:-}; do
+        rc=0; rmdir_times_kept "$m" || rc=$?
+        if [[ $rc -eq 1 ]]; then left="${left:+$left }$m"; continue; fi
+        [[ $rc -eq 0 ]] || bad="${bad:+$bad, }${m%/*} (after removing $m)"
+        tree_made_forget "$m" || bad="${bad:+$bad, }$m's record line"
+    done
+    TREE_MADE=$left
     # Puppy: puppy_scratch's tmpfs at RO_MOUNTS, emptied above, and the two
     # mount points, out of the save layer's /run again (EasyOS: its
     # session's /run).
@@ -1264,6 +1599,13 @@ drop_tree() {
         done
     fi
     sync
+    # Status 1, said, if one of ostree_mount_points' is left (the next run
+    # removes it if empty and as made, and stops otherwise:
+    # tree_made_leftovers) or its parent's times
+    # weren't put back.
+    [[ -z $TREE_MADE ]] || say "FAILED: the tree's mount points $TREE_MADE are left in the physical root (recorded in ${RUN:-?}/$TREE_MADE_FILE: the next run removes them if empty and as made, and stops otherwise)"
+    [[ -z $bad ]] || say "FAILED: times not put back or not recorded: $bad"
+    [[ -z $TREE_MADE && -z $bad ]]
 }
 
 # Raw partitions (docs/design/gnome-os.md, "Raw GPT partitions in load": a
@@ -1800,15 +2142,87 @@ is_mocaccino() {
     [[ $id == mocaccinoos ]] && return 0
     [[ -e /etc/gentoo-release && ! -d /var/db/pkg ]] && command -v luet >/dev/null
 }
+# luet_db: luet's system database file, found as bko-holt's luet_db finds it
+# (holt/src/boot/packages.rs): system.database_path of /etc/luet/luet.yaml
+# (MocaccinoOS: /var/luet/db; absolute, no ".."), else luet's own defaults
+# /var/luet/db and /var/cache/luet, each with its luet.db; the first that is
+# a file.
+luet_db() {
+    local d
+    while IFS= read -r d; do
+        [[ -f $d/luet.db ]] && { printf '%s\n' "$d/luet.db"; return 0; }
+    done < <(awk '
+        { sub(/ #.*/, ""); sub(/[ \t\r]+$/, "") }
+        /^[ \t]*$/ || /^[ \t]*#/ { next }
+        !/^[ \t]/ { sys = ($0 == "system:"); next }
+        { s = $0; sub(/^[ \t]+/, "", s) }
+        sys && index(s, "database_path:") == 1 {
+            v = substr(s, 15); gsub(/^[ \t]+|[ \t]+$/, "", v); gsub(/^["\047]+|["\047]+$/, "", v)
+            if (v !~ /^\// || v ~ /(^|\/)\.\.(\/|$)/) next
+            sub(/\/+$/, "", v); print v
+        }' /etc/luet/luet.yaml 2>/dev/null || :; printf '%s\n' /var/luet/db /var/cache/luet)
+    return 1
+}
 # luet_packages: what luet has installed, by its own database, offline:
 # `search --installed` reads only the system database, never a repository.
 # --quiet prints CATEGORY/NAME-VERSION, one a line; any other line luet
-# prints (a log line) is dropped.
+# prints (a log line) is dropped.  Never on the system's own database: luet
+# opens its bolt file read-write and makes directories beside it, which
+# changed luet.db's sha256 and mtime during bs1-backup (and would on the
+# restored system before bs1-verify's manifest; docs/design/mocaccino.md,
+# rehearsal run 5).  So, as bko-holt does, luet reads a copy of luet.db in a
+# new mode-700 directory /run/bs1-luet.XXXXXX (--system-dbpath, with
+# --system-target / so luet.yaml's rootfs can't move it), and everything
+# else luet could write goes there too: its temporary directories
+# (system.tmpdir_base, which luet removes at its end, and TMPDIR), its
+# package cache directory (luet's master joins even an absolute
+# pkgs_cache_path to the database path: $t/db/$t/cache, in $t all the same),
+# its log file (off, by the environment and by `--logfile ""`, for a luet
+# that ignores the environment's; one without that flag fails, listing
+# nothing; its path there too) and no lock.  The directory goes on every
+# exit.  Fails, listing nothing, without
+# the database, when the copy can't be made, or when luet fails
+# (package_list then says so).
 luet_packages() {
-    luet search --installed --quiet . | grep -E '^[^[:space:]/]+/[^[:space:]]+$'
+    (
+        db=$(luet_db) || exit 1
+        size=$(wc -c <"$db") && (( size <= 1073741824 )) || exit 1
+        umask 077
+        t=$(mktemp -d /run/bs1-luet.XXXXXX) || exit 1
+        trap 'rm -rf -- "$t"' EXIT
+        trap 'exit 1' HUP INT TERM
+        mkdir "$t/db" "$t/tmp" && cp -- "$db" "$t/db/luet.db" || exit 1
+        out=$(TMPDIR="$t/tmp" LUET_SYSTEM__TMPDIR_BASE="$t/tmp/tmpluet" LUET_SYSTEM__PKGS_CACHE_PATH="$t/cache" \
+            LUET_LOGGING__ENABLE_LOGFILE=false LUET_LOGGING__PATH="$t/luet.log" LUET_NOLOCK=true \
+            luet search --installed --quiet --logfile "" --system-dbpath "$t/db" --system-target / . </dev/null) || exit 1
+        grep -E '^[^[:space:]/]+/[^[:space:]]+$' <<<"$out"
+    )
+}
+
+# Nitrux (docs/design/nitrux.md): its installer's undebianize removed dpkg's
+# database (/var/lib/dpkg) and apt's, and put a script of Nitrux's at every
+# dpkg* and apt* name (nx-pkgmgr-policy), which prints a coloured banner,
+# "Usage of dpkg-query is not supported on the host system", with ASCII art
+# that changes from one run to the next.  So no package list: a line that
+# says so, and the release, which a NUTS update changes.  By os-release's
+# ID=nitrux, the running one's or the real root's (OVL_RO, under NX
+# Overlayroot).  NX_OS_RELEASE moves for the unit tests.
+NX_OS_RELEASE=/etc/os-release
+# nitrux_version: os-release's VERSION_ID on Nitrux ("unknown" without one),
+# or false on any other system.
+nitrux_version() {
+    local f id ver
+    for f in "${NX_OS_RELEASE:-/etc/os-release}" "${OVL_RO:-/media/root-ro}/etc/os-release"; do
+        [[ -r $f ]] || continue
+        # shellcheck disable=SC1090,SC2031
+        IFS=$'\t' read -r id ver < <(. "$f" 2>/dev/null && printf '%s\t%s\n' "${ID:-}" "${VERSION_ID:-}") || continue
+        if [[ $id == nitrux ]]; then echo "${ver:-unknown}"; return 0; fi
+    done
+    return 1
 }
 
 package_list() {
+    local nx
     # A sysupdate system first, by its own marks (GNOME OS 51 has none of the
     # package managers below; an image could carry one as a tool).
     if is_sysupdate; then sysupdate_packages
@@ -1816,7 +2230,8 @@ package_list() {
     elif is_easyos; then easyos_packages
     elif is_puppy; then puppy_packages
     # MocaccinoOS before Gentoo: it has /etc/gentoo-release too.  A line that
-    # says so if luet lists nothing (bs1-backup runs this under set -e).
+    # says so if luet lists nothing or can't (no database, no copy of it, luet
+    # failed): bs1-backup runs this under set -e.
     elif is_mocaccino; then luet_packages || echo "luet listed no installed packages"
     # Gentoo first: Portage keeps no list but its database's directories, and
     # dpkg or rpm may be emerged there as tools.  CATEGORY/PF, one a line.
@@ -1831,6 +2246,8 @@ package_list() {
     # Slackware's pkgtools: one file a package, NAME-VERSION-ARCH-BUILD.  Before
     # rpm, which Slackware ships as a tool, with an empty database.
     elif [[ -d /var/lib/pkgtools/packages ]]; then (cd /var/lib/pkgtools/packages && printf '%s\n' *)
+    # Nitrux before dpkg: its dpkg-query is a refusal (nitrux_version).
+    elif nx=$(nitrux_version); then printf '%s\n' "Nitrux keeps no package database (its installer removed dpkg's)" "nitrux $nx"
     elif command -v dpkg-query >/dev/null; then dpkg-query -W -f '${Package}\t${Version}\n'
     elif command -v rpm >/dev/null; then rpm -qa
     elif command -v pacman >/dev/null; then pacman -Q
@@ -1892,9 +2309,11 @@ swap_names() {
 # it ended: systemd's is-system-running once it's running or degraded (no
 # job left: a unit that times out, such as systemd-networkd-wait-online's
 # 120 s, has failed by then), FreeBSD's /etc/rc, Slackware's rc.M or
-# PCLinuxOS's rc or Puppy's rc.services once it's done, dinit or 66 once no
+# PCLinuxOS's rc or Puppy's rc.services once it's done, Debian's sysvinit once
+# its rc is, where systemctl is there too (MX Linux), dinit or 66 once no
 # service is changing state; no-systemd at once on any other init (OpenRC, runit, s6,
-# Shepherd, the other sysvinits), which nothing here looks at.  "unknown" (or
+# Shepherd, the other sysvinits), which nothing here looks at, whatever systemctl
+# it has (is_systemd_booted: Nitrux's OpenRC has a stand-in).  "unknown" (or
 # the state it was still in) and false if the boot didn't finish by then.  bs1-backup
 # waits for it before its baseline, bs1-verify before its checks, so both
 # boots' failed units and churn are counted at the same point: a baseline
@@ -1919,6 +2338,46 @@ bsd_rc_running() { ps -axww -o args= 2>/dev/null | awk '$1 ~ /(^|\/)sh$/ && $2 =
 rc_d_running() { grep -qszxE -e "${RC_D_RC//./\\.}" /proc/[0-9]*/cmdline; }
 RC_D_RC=/etc/rc.d/rc
 PCLINUXOS_RELEASE=/etc/pclinuxos-release
+# Debian's sysvinit where systemctl is there as well: MX Linux, which boots
+# sysvinit by default and has a GRUB entry for systemd (docs/design/mx.md).
+# systemctl says "offline" there for ever, and names no failed unit
+# (2026-12-24).  is_sysv_rc: systemctl exists, PID 1 is sysvinit's init, and
+# inittab has it run Debian's rc ("l5:5:wait:/etc/init.d/rc 5").  So nothing
+# changes for a sysvinit without systemctl (Devuan's: no-systemd), nor for MX
+# booted by systemd.  (Its callers ask for INITD_RC first, so that a caller's
+# copy of one of them without it, as the tests take them, never reaches it.)
+#
+# init waits for rc, and starts what inittab has for the runlevel after it,
+# the gettys ("1:2345:respawn:/sbin/getty --noclear 38400 tty1"), only when it
+# has ended (inittab(5): wait).  rc starts sshd long before the last of its
+# services.  The boot is finished when no process's argument is rc, matched
+# whole as rc_d_running matches /etc/rc.d/rc, and init has a child with a
+# respawn entry's command line.  Each sign alone could mislead.  rc's name
+# isn't fixed: Debian's /etc/init.d/rc is a link to /lib/init/rc and runs by
+# the name inittab has, but MX's is a wrapper that becomes /usr/lib/init/rc at
+# once.  And the gettys stay while a later change of runlevel runs rc.
+# runlevel(8) is no sign of it: init writes that record before it starts rc.
+INITTAB=/etc/inittab
+INITD_RC="/etc/init.d/rc /lib/init/rc /usr/lib/init/rc"
+is_sysv_rc() {
+    command -v systemctl >/dev/null && [[ $(pid1_name) == init ]] &&
+        grep -qsE '^[^#:]*:[2-5]+:wait:/(etc/init\.d|(usr/)?lib/init)/rc( |$)' "$INITTAB"
+}
+# (The last letter in brackets, so that grep's own argument doesn't match.)
+initd_rc_running() {
+    local r a=()
+    for r in $INITD_RC; do r=${r//./\\.}; a+=(-e "${r%c}[c]"); done
+    grep -qszxE "${a[@]}" /proc/[0-9]*/cmdline
+}
+# initd_respawned: init has started one of inittab's respawn entries; true
+# too where inittab has none, and only the processes can tell.
+initd_respawned() {
+    local want got
+    want=$(awk -F: '!/^[ \t]*#/ && $3 == "respawn" { sub(/^[^:]*:[^:]*:[^:]*:[+@]*/, ""); gsub(/[ \t]+/, " "); sub(/ $/, ""); print }' "$INITTAB" 2>/dev/null) || true
+    [[ -n $want ]] || return 0
+    got=$(ps -ww --ppid 1 -o args= 2>/dev/null) || true
+    grep -qxF -e "$want" <<<"$got"
+}
 # Puppy (is_puppy): busybox init runs rc.sysinit, and rc.services starts
 # every executable /etc/init.d/* one at a time (BackShot1's SSH,
 # rc.firewall-backshot1, among the first), so sshd answers before the rest
@@ -2034,7 +2493,7 @@ system_settled() {
         echo unknown
         return 1
     fi
-    if ! command -v systemctl >/dev/null && [[ -e $RC_M ]]; then
+    if ! is_systemd_booted && [[ -e $RC_M ]]; then
         for _ in $(seq 60); do
             rc_m_running || { echo rc.M-finished; return 0; }
             sleep 5
@@ -2042,7 +2501,7 @@ system_settled() {
         echo unknown
         return 1
     fi
-    if ! command -v systemctl >/dev/null && [[ -e $RC_D_RC && -e $PCLINUXOS_RELEASE ]]; then
+    if ! is_systemd_booted && [[ -e $RC_D_RC && -e $PCLINUXOS_RELEASE ]]; then
         for _ in $(seq 60); do
             rc_d_running || { echo rc.d-finished; return 0; }
             sleep 5
@@ -2050,7 +2509,18 @@ system_settled() {
         echo unknown
         return 1
     fi
-    command -v systemctl >/dev/null || { echo no-systemd; return 0; }
+    if [[ -n ${INITD_RC:-} ]] && is_sysv_rc; then
+        for _ in $(seq 60); do
+            if initd_rc_running; then s="sysvinit: its rc still running"
+            elif ! initd_respawned; then s="sysvinit: none of inittab's respawn entries started, which wait for rc"
+            else echo sysv-rc-finished; return 0
+            fi
+            sleep 5
+        done
+        echo "$s"
+        return 1
+    fi
+    is_systemd_booted || { echo no-systemd; return 0; }
     for _ in $(seq 60); do
         s=$(systemctl is-system-running 2>/dev/null)
         [[ $s == running || $s == degraded ]] && { echo "$s"; return 0; }
@@ -2065,7 +2535,7 @@ failed_units() {
     if is_puppy || is_easyos; then return 0
     elif is_dinit; then dinit_services failed | LC_ALL=C sort
     elif command -v 66 >/dev/null && is_66; then s66_services failed | LC_ALL=C sort
-    elif command -v systemctl >/dev/null; then
+    elif is_systemd_booted; then
         systemctl --failed --no-legend --no-pager --plain 2>/dev/null | awk '{ print $1 }' | LC_ALL=C sort
     elif command -v herd >/dev/null; then
         # Shepherd (Guix System): herd status lists them under Failed:, one
@@ -2074,13 +2544,16 @@ failed_units() {
     fi
 }
 # failed_units_by: what failed_units asks here, or false where it has nothing
-# to ask, and an empty list says nothing.
+# to ask, and an empty list says nothing.  systemd only where it was booted
+# (is_systemd_booted): a baseline before that may say systemd for Nitrux's
+# stand-in systemctl, which bs1-verify takes as nothing asked.
 failed_units_by() {
     if is_puppy || is_easyos; then return 1
     elif [[ $OSTYPE == freebsd* ]]; then echo rc.d
     elif is_dinit; then echo dinit
     elif command -v 66 >/dev/null && is_66; then echo 66
-    elif command -v systemctl >/dev/null; then echo systemd
+    elif [[ -n ${INITD_RC:-} ]] && is_sysv_rc; then return 1
+    elif is_systemd_booted; then echo systemd
     elif command -v herd >/dev/null; then echo shepherd
     else return 1
     fi
@@ -2455,9 +2928,11 @@ GRUB_LOADER_INFO=/sys/firmware/efi/efivars/LoaderInfo-4a67b082-0a4c-41cf-b6c7-44
 # that boots this system opens to read /boot: the file system holding its
 # grub.cfg is on them.  Nothing when this boot's LoaderInfo names another
 # boot loader (a grub.cfg left behind by an install that boots by
-# systemd-boot), or when that file system isn't on a device (ZFS).
+# systemd-boot), or when that file system isn't on a device (ZFS).  On
+# overlayroot (is_overlayroot: Nitrux's / an overlay, source "overlayroot",
+# whose lowerdir is the real root at OVL_RO) GRUB reads the lower's device.
 grub_luks_boot() {
-    local d src info
+    local d src info lower=${OVL_RO:-/media/root-ro}
     [[ $# -gt 0 ]] || return 0
     if [[ -r $GRUB_LOADER_INFO ]]; then
         # 4 bytes of attributes, then UTF-16LE.
@@ -2468,6 +2943,10 @@ grub_luks_boot() {
         [[ -f $d/grub.cfg ]] || continue
         src=$(findmnt -nro SOURCE -T "$d" 2>/dev/null | head -n 1)
         src=${src%%\[*}
+        if [[ $src != /dev/* && -f ${lower%/}$d/grub.cfg ]] && is_overlayroot; then
+            src=$(findmnt -nro SOURCE -T "${lower%/}$d" 2>/dev/null | head -n 1)
+            src=${src%%\[*}
+        fi
         [[ $src == /dev/* ]] || continue
         lsblk -snlo NAME "$src" 2>/dev/null | awk -v names=" $* " 'index(names, " " $1 " ")'
     done | LC_ALL=C sort -u

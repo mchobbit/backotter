@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -219,6 +220,7 @@ class Names(Base):
             self.assertEqual(self.out(f"dir_mode {f}"), "0750\n")
             self.assertEqual(self.out(f"dir_mode {d}/none"), "0700\n")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_renames(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d, "passwd")
@@ -230,6 +232,7 @@ class Names(Base):
             self.assertEqual(p.read_text(), "root:x:0:0:root:/root:/bin/bash\ntester:x:1000:1000::/home/tester:/bin/bash\n")
             self.assertEqual(g.read_text(), "#autologin_enabled true\n#default_user tester\n")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_clock_12h(self):
         with tempfile.TemporaryDirectory() as d:
             for rel, text in ((".icewm/preferences", 'TimeFormat="%H:%M"\n'), (".fluxbox/init", "session.screen0.strftimeFormat: %k:%M\n"),

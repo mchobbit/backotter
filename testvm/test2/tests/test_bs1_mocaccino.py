@@ -92,6 +92,7 @@ exit {rc}
         self.assertEqual(sorted(p.name for p in self.luetdir.iterdir()), ["luet.db"])
         self.assertEqual(list(self.rundir.iterdir()), [])
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_mocaccino_by_os_release(self):
         self.osrel.write_text('NAME="MocaccinoOS"\nID=mocaccinoos\n')
         self.luet()

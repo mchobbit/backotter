@@ -7472,6 +7472,7 @@ class Parrot(unittest.TestCase):
         self.bad(PARROT_LOAD.replace("initramfs-prompts 0", "initramfs-prompts 1"),
                  "the restored's console: GRUB asked 1 times (wanted 1), the initramfs 1 (wanted 0)")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_parrot_boot_lines(self):
         """parrot-boot.sh on stand-ins (findmnt, cryptsetup, lsinitramfs,
         lsattr), /boot, /run and the key file under a temporary root: the

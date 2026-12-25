@@ -51,6 +51,7 @@ class KylinBackup(Base):
                 'die() { echo "DIE: $*" >&2; exit 1; }\nsay() { echo "SAY: $*"; }\n'
                 + "".join(function(COMMON, n, moves.get(n, ())) for n in names))
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_dev_only_on_openkylins_noauto_backup(self):
         dev = self.setup_fakes()
         r = self.bash(self.lib("kylin_backup_dev") + "kylin_backup_dev")
@@ -61,6 +62,7 @@ class KylinBackup(Base):
             r = self.bash(self.lib("kylin_backup_dev") + "kylin_backup_dev && echo yes || echo no")
             self.assertEqual(r.stdout, "no\n", (kw, r.stderr))
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_custom_layouts_partition_by_uuid(self):
         # The custom layout (docs/design/openkylin-custom.md, 8.3): fstab's
         # /backup is UUID=..., a partition; only findmnt -s -e evaluates it
@@ -91,11 +93,13 @@ esac
                                   f'exec "{self.bin}/findmnt-real" "$@"\n')
         return self.bash(script)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_hinted_mounts_by_the_layouts_hint(self):
         r = self.hinted(True)
         self.assertEqual((r.returncode, r.stdout), (0, "done\n"), r.stderr)
         self.assertIn("mount_hints /dev/nvme0n1 layout.json", self.logged())
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_a_layout_without_the_hint_stops(self):
         r = self.hinted(False)
         self.assertNotEqual(r.returncode, 0)
@@ -181,6 +185,7 @@ esac
                + function(COMMON, "check_coverage"))
         return self.bash(lib + "check_coverage " + " ".join(args) + "; echo passed\n")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_no_layout_passes_over_kylins_backup(self):
         kb = self.setup()
         r = self.run_cov("nvme0n1")
@@ -194,6 +199,7 @@ esac
         self.assertNotEqual(r.returncode, 0)
         self.assertIn(f"DIE: {kb} (ext4) isn't mounted, so it wouldn't be backed up", r.stderr)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_elsewhere_or_another_device_it_stops(self):
         kb = self.setup(os_release="ID=debian\n")
         r = self.run_cov("nvme0n1")
@@ -254,6 +260,7 @@ esac
     def real_fs(self):
         return re.search(r"^REAL_FS='([^']*)'$", COMMON.read_text(), re.M).group(1)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_custom_layout_before_the_dump(self):
         dev = self.setup_custom()
         r = self.run_cov("nvme0n1", real_fs=self.real_fs())
@@ -263,6 +270,7 @@ esac
         self.assertIn(f"SAY: {dev['p4']} (ext4) isn't mounted: it is openKylin's noauto /backup", said[0])
         self.assertTrue(r.stdout.endswith("passed\n"), r.stdout)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_srv_unmounted_stops(self):
         # Without the bootstrap's /srv line (the installer's own result,
         # design R2) p6 isn't mounted: the run stops.
@@ -349,6 +357,7 @@ class MountPoints(Base):
         st = os.stat(root)
         return (int(st.st_atime), int(st.st_mtime))
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_made_then_dropped_times_kept(self):
         root = self.t / "sysroot"
         (root / "backup").mkdir(parents=True)
@@ -371,6 +380,7 @@ class MountPoints(Base):
         self.assertNotIn("FAILED", r.stdout)
         self.assertTrue((root / "backup").is_dir())
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_custom_layout_only_data_made(self):
         # The custom layout's physical root (XFS): the installer made srv
         # and backup there, not data.  Only /data is made; the others are
@@ -389,6 +399,7 @@ class MountPoints(Base):
         self.assertEqual(sorted(x.name for x in root.iterdir()), ["backup", "srv"])
         self.assertTrue((root / "srv" / "keep").exists())
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_one_that_wont_go_stays_named_and_recorded(self):
         root = self.t / "sysroot"
         root.mkdir()
@@ -400,6 +411,7 @@ class MountPoints(Base):
                       f"(recorded in {self.t}/runs/{self.THIS}/tree-made.tsv", r.stdout)
         self.assertEqual([x.split("\t")[0] for x in self.record()], [f"{root}/data"])
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_times_not_put_back_fail(self):
         # touch -c -r (putting the parent's times back) failing: making
         # stops (the directory named, so the exit's drop_tree takes it
@@ -453,6 +465,7 @@ class MountPoints(Base):
         return (f"SAY: FAILED: {d}, {why}; left as it is, still recorded: check {d} (and remove it if a run "
                 f"made it), then delete its line from {f} by hand\n")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_the_next_run_removes_a_leftover(self):
         # An earlier run's record (this distro's): its empty leftover
         # removed, the root's times kept; one gone only unrecorded.  Any
@@ -513,6 +526,7 @@ class MountPoints(Base):
         r = self.bash(self.lib() + "tree_made_leftovers\n")
         self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_kept_alone_fails(self):
         # One kept, whatever else: not empty, or mounted on (as made, empty).
         # Each alone is status 1, never a pass that lets the dump list it.
@@ -537,6 +551,7 @@ class MountPoints(Base):
         self.assertTrue((root / "data").is_dir())
         self.assertEqual(f.read_text(), rec)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_old_form_and_no_birth_time(self):
         # 10d2176c's records (%d:%i:%Z) tell nothing: gone, the line is
         # dropped and said; there, it stays and fails.  No birth time

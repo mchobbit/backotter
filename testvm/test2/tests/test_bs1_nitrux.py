@@ -153,6 +153,7 @@ class WriteThrough(Base):
         return self.bash(lib(OVL_ROOT=self.live, OVL_RO=self.ro) + "ovl_whiteout() { [[ -p $1 ]]; }\n" + cp
                          + f"ovl_apply {shlex.quote(str(self.up))} {shlex.quote(str(self.stamp))}\n")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_adopts_writes_reach_the_real_root(self):
         self.adopt_writes()
         r = self.apply()
@@ -175,6 +176,7 @@ class WriteThrough(Base):
         self.assertEqual((ro / "resolv.conf").read_text(), "nameserver 10.0.2.3\n")
         self.assertEqual((ro / "ssh" / "sshd_config.d" / "10-backshot1.conf").read_text(), "PermitRootLogin prohibit-password\n")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_twice_changes_nothing_more(self):
         self.adopt_writes()
         self.assertEqual(self.apply().returncode, 0)
@@ -195,6 +197,7 @@ class WriteThrough(Base):
                   "etc/backshot1/luks-unlock", "etc/hostname", "root/.ssh/authorized_keys"):
             (self.up / f).write_bytes((self.up / f).read_bytes())
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_a_file_that_doesnt_reach_the_lower_fails(self):
         self.adopt_writes()
         # cp skips it (as rehearsal 6's did /etc/hostname) yet exits 0: the
@@ -210,6 +213,7 @@ class WriteThrough(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout, "")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_persist_remounts_around_it(self):
         self.adopt_writes()
         exe(self.bin / "findmnt", f"#!/bin/sh\necho {shlex.quote(NITRUX_OPTS.replace('/media/root-rw/overlay,', str(self.up) + ','))}\n")
@@ -236,6 +240,7 @@ class WriteThrough(Base):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("couldn't remount", r.stderr)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_persist_a_busy_ro_remount_only_warns(self):
         # Rehearsal 6: "mount point is busy".  As overlayroot-chroot: the
         # lower stays rw till the next boot; adopt's status is whether its
@@ -496,6 +501,7 @@ class Nuts(Common):
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_state(self):
         before = self.state()
         self.assertEqual(before, "lock no\npending no\nrunning \nlower ro\n")

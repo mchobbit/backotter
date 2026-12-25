@@ -24,7 +24,11 @@ from pathlib import Path
 
 TESTVM = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(TESTVM / "test2"))
+sys.path.insert(0, str(TESTVM / "test2" / "tests"))
 from t2lib import keys  # noqa: E402
+import shtools  # noqa: E402
+
+shtools.gnu_first("stat", "touch", "chown", "realpath", "readlink", "sort", "cut", "date", "cp", "sed", "find")
 
 LUKSVM = TESTVM / "vm-luks-vm"
 NBD = TESTVM / "vm-luks-nbd.py"
@@ -677,6 +681,7 @@ class KylinGrubOther(unittest.TestCase):
     def custom(self):
         return (self.d / "grub/custom.cfg").read_text()
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_one_boot_of_the_other_deployment_less_its_restore_mode(self):
         rc, out, err = self.run_other(self.cfg(), "0")
         self.assertEqual((rc, out), (0, "bko-ht1-rollback"), err)

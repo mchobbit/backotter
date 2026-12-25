@@ -1322,6 +1322,7 @@ class Guest(Tmp):
     def constants(self):
         return "".join(re.search(rf"^{n}=.*\n", self.make, re.M).group(0) for n in ("USERNAME", "KARGS"))
 
+    @unittest.skipUnless(GNU_SED, "needs GNU sed (-i with no suffix)")
     def test_setup_script(self):
         rc, s, err = bash("set -euo pipefail\n" + self.constants() + function("setup_script", self.make) + "setup_script '$6$salt$h4sh/x.y'")
         self.assertEqual(rc, 0, err)
@@ -1552,6 +1553,7 @@ esac
         return r.returncode, r.stdout + r.stderr, t / "w"
 
     @unittest.skipUnless(shutil.which("timeout"), "no timeout(1) here")
+    @unittest.skipUnless(GNU_SED, "needs GNU sed (-i with no suffix)")
     def test_a_build(self):
         rc, out, w = self.build()
         self.assertEqual(rc, 0, out)
@@ -1579,6 +1581,7 @@ esac
         self.assertEqual({p.name: p.read_bytes() for p in w.iterdir()}, before)
 
     @unittest.skipUnless(shutil.which("timeout"), "no timeout(1) here")
+    @unittest.skipUnless(GNU_SED, "needs GNU sed (-i with no suffix)")
     def test_builds_that_fail(self):
         for mode, why in (("install", "the install failed (exit 1)"), ("check", "the check boot isn't right"),
                           ("words", "the guest never answered on SSH"),

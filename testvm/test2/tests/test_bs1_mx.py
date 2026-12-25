@@ -60,7 +60,7 @@ RUNNING, UNSEEN = "sysvinit: its rc still running", "sysvinit: none of inittab's
 
 @unittest.skipUnless(BASH, "needs bash")
 class Mx(Base):
-    FUNCTIONS = ("pid1_name", "is_sysv_rc", "initd_rc_running", "initd_respawned", "system_settled", "failed_units", "failed_units_by",
+    FUNCTIONS = ("pid1_name", "is_systemd_booted", "is_sysv_rc", "initd_rc_running", "initd_respawned", "system_settled", "failed_units", "failed_units_by",
                  "hold_snapshotters")
 
     def setUp(self):
@@ -162,8 +162,9 @@ class Settled(Mx):
 
 
 class ElsewhereAsBefore(Mx):
-    """What isn't Debian's sysvinit beside systemctl gets what it got: the
-    new functions never look for rc there."""
+    """What isn't Debian's sysvinit beside systemctl: the new functions never
+    look for rc there, and a systemctl counts only where systemd is PID 1
+    (is_systemd_booted)."""
 
     NOT_ASKED = 'initd_rc_running() { echo asked; }\ninitd_respawned() { echo asked; }\n'
 
@@ -198,8 +199,8 @@ class ElsewhereAsBefore(Mx):
                 (self.t / "inittab").unlink(missing_ok=True)
                 if inittab is not None:
                     (self.t / "inittab").write_text(inittab)
-                self.assertEqual(self.settled(self.NOT_ASKED), (1, "offline"))
-                self.assertEqual(self.bash(self.lib() + "failed_units_by").stdout, "systemd\n")
+                self.assertEqual(self.settled(self.NOT_ASKED), (0, "no-systemd"))
+                self.assertEqual(self.bash(self.lib() + "failed_units_by || echo nothing").stdout, "nothing\n")
 
     def test_debians_own_names(self):
         for rc in ("/etc/init.d/rc", "/lib/init/rc", "/usr/lib/init/rc"):
@@ -211,8 +212,8 @@ class ElsewhereAsBefore(Mx):
     def test_a_caller_without_the_new_parts(self):
         # As the other systems' tests take the old functions by themselves.
         r = self.bash(self.lib() + "unset -v INITD_RC\nunset -f is_sysv_rc initd_rc_running initd_respawned\n"
-                      "system_settled || true\nfailed_units_by\nhold_snapshotters\n")
-        self.assertEqual((r.returncode, r.stdout), (0, "offline\nsystemd\n"), r.stderr)
+                      "system_settled || true\nfailed_units_by || true\nhold_snapshotters\n")
+        self.assertEqual((r.returncode, r.stdout), (0, "no-systemd\n"), r.stderr)
         self.assertNotIn("command not found", r.stderr)
 
 

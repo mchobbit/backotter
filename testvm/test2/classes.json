@@ -180,6 +180,7 @@
                         "testvm/make-sparky.sh", "testvm/make-foreign-fallback.sh", "testvm/holttest1d/boot-on-load-nvram.sh",
                         "testvm/make-unlisted-mount.sh", "testvm/holttest1d/check-unlisted-mount.sh",
                         "testvm/make-linuxlite.sh",
+                        "testvm/make-mx.sh", "testvm/make-nitrux.sh", "testvm/make-parrot.sh", "testvm/holttest1d/parrot-boot.sh",
                         "testvm/holttest1d/cmp-*", "testvm/holttest1d/prep/fault-*.sh", "testvm/holttest1d/fault-prep-test.sh",
                         "testvm/holttest1d/prep/zfs-r11-*", "testvm/holttest1d/prep/wd-*.sh", "testvm/holttest1d/probe/*",
                         "testvm/holttest1d/img-boot.d/linux-arm64.json"]

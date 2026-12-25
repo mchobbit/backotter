@@ -25,9 +25,15 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
+
+shtools.gnu_first("stat", "touch", "chown", "realpath", "readlink", "sort", "cut", "date", "cp", "sed", "find")
 
 if os.geteuid() == 0:
     # A run past the root check erases a disk.
@@ -1564,6 +1570,7 @@ class Swaps(Base):
         self.assertIn("couldn't turn the disk's swap /dev/dm-4 off", err)
         self.assertIn("swaps on /dev/nvme0n1 still on: /dev/dm-4", err)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_close_swap_strict(self):
         rc, out, err, log, left = self.stubbed(REH8_SWAPS, "close_swap\n")
         self.assertEqual(rc, 0, err)
@@ -1848,6 +1855,7 @@ class HostSwaps(unittest.TestCase):
                                                 units=["dev-zram0.swap"])
         self.assertEqual((rc, err, state), (0, "", self.AS_BEFORE))
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_zram_off_and_back_as_before(self):
         rc, out, err, cmds, state = self.run_sh(self.ZRAM, (
             'host_swaps_off BEFORE\nprintf "<%s>\\n" "${HOST_SWAPS[@]}"\n'

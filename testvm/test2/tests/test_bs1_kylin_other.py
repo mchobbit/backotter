@@ -187,6 +187,7 @@ class Script(Fixture):
                 (self.d / "ostree-booted").write_text("")
                 S.exe(self.d / "bin/grub-editenv", EDITENV)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_set_then_undo_after_the_rollback_boot(self):
         rc, out, err = self.run_word("set")
         self.assertEqual((rc, out), (0, self.dep0 + "\n"), err)
@@ -319,6 +320,7 @@ class SshCheck(Fixture):
         shutil.rmtree(self.ovl(0) / layer)
         (self.ovl(0) / layer).mkdir()
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_the_a100s_rollback(self):
         """SSH only in the default's tmpupper; the rollback's ovl and etc
         have none of it."""
@@ -329,6 +331,7 @@ class SshCheck(Fixture):
         self.assertNotIn("sbin/sshd", err)
         self.assertNotIn("fstab", err)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_maintain_mode_reads_the_upper_under_the_tmpupper(self):
         self.drop0()
         self.ssh(0, "etc-upper")
@@ -339,6 +342,7 @@ class SshCheck(Fixture):
         self.ssh(0, f"../../../deploy/openkylin/deploy/{C}.0/etc")
         self.assertEqual(self.run_word("set")[0], 0)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_normal_mode(self):
         """User mode: etc-upper is the live upper, the tmpupper only pending
         data."""
@@ -352,6 +356,7 @@ class SshCheck(Fixture):
         self.ssh(0, "etc-upper")
         self.assertEqual(self.run_word("set")[0], 0)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_no_mode_needs_both_views(self):
         self.ovl_mode(None)
         err = self.refused("(normal) the default's own ssh/ssh_host_ed25519_key (as read here: can't compare); "
@@ -365,10 +370,12 @@ class SshCheck(Fixture):
         self.assertEqual(self.run_word("undo")[0], 0)
         self.assertEqual(self.run_word("set")[0], 0)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_another_host_key(self):
         (self.ovl(0) / "etc-tmpupper/ssh/ssh_host_ed25519_key").write_text("ANOTHER\n")
         self.refused("ssh/ssh_host_ed25519_key (not the default's: HostKeyAlias would refuse it)")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_a_drop_in_or_unit_or_config_missing(self):
         cases = {"ssh/sshd_config.d/10-backshot1.conf": "etc-tmpupper/ssh/sshd_config.d/10-backshot1.conf",
                  "multi-user.target.wants/ssh.service (sshd enabled)":
@@ -387,6 +394,7 @@ class SshCheck(Fixture):
         (self.ovl(0) / "etc-tmpupper/ssh/sshd_config.d/20-mine.conf").write_text("X11Forwarding no\n")
         self.assertEqual(self.run_word("set")[0], 0)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_root_bind_and_sshd(self):
         f = self.ovl(0) / "etc-lower/fstab"
         f.write_text(f.read_text().replace("/data/root /root", "/data/r /root"))
@@ -398,6 +406,7 @@ class SshCheck(Fixture):
         (self.d / f"sysroot/ostree/deploy/openkylin/deploy/{C}.0/usr/sbin/sshd").write_text("ELF")
         self.assertEqual(self.run_word("set")[0], 0)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_a_file_hides_a_lower_directory(self):
         """A non-directory at ssh in an upper hides the lower layers' ssh/."""
         self.drop0()

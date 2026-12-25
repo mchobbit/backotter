@@ -3239,6 +3239,7 @@ class AdoptOstreeD(OstreeFakes):
         p = self.t / "remakes"
         return p.read_text().splitlines() if p.exists() else []
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_openkylin_is_family_d(self):
         t = self.t
         out = self.adopt()
@@ -3264,6 +3265,7 @@ class AdoptOstreeD(OstreeFakes):
         self.assertFalse((t / "etc/backshot1").exists())
         self.assertEqual(self.remakes(), ["initramfs-tools", "initramfs-tools"], "--luks-off remakes by update-initramfs too")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_booted_image_not_remade_puts_everything_back(self):
         # An update-initramfs that writes /boot/initrd.img-KVER (no ostree
         # entry loads it), though it looked ostree-aware.
@@ -3276,12 +3278,14 @@ class AdoptOstreeD(OstreeFakes):
         self.assertFalse((t / "usr/local/lib/backshot1/unlock-key").exists())
         self.assertFalse((t / "etc/backshot1").exists())
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_image_without_the_keyscript_puts_everything_back(self):
         exe(self.bin / "lsinitramfs", f"#!/bin/sh\necho usr/lib/modules/{OKY_KV}/kernel/drivers/usb/storage/usb-storage.ko.zst\n")
         out = self.adopt(rc=1)
         self.assertIn(f"{self.image} has no {str(self.t).lstrip('/')}/usr/local/lib/backshot1/unlock-key", out)
         self.assertEqual((self.t / "crypttab").read_text(), self.tab)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_dracut_ostree_stays_family_a(self):
         # Bazzite or a Fedora atomic desktop with LUKS: no update-initramfs,
         # no ostree-release; prebuilt and A, crypttab untouched.
@@ -3296,6 +3300,7 @@ class AdoptOstreeD(OstreeFakes):
         self.assertFalse((self.t / "usr/local/lib/backshot1/unlock-key").exists())
         self.assertEqual(self.remakes(), [])
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_stock_initramfs_tools_on_ostree_stays_family_a(self):
         exe(self.bin / "update-initramfs", DEBIAN_UPDATE_INITRAMFS)
         out = self.adopt()

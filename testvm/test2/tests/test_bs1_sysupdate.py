@@ -313,6 +313,7 @@ class TestOlderSlotAllowed(unittest.TestCase):
         script = f"""
             say() {{ echo "$*"; }}
             is_puppy() {{ false; }}; is_easyos() {{ false; }}; is_dinit() {{ false; }}; is_deepin() {{ false; }}
+            is_systemd_booted() {{ true; }}
             is_sysupdate() {{ true; }}
             python3() {{ [[ $1 == t && $2 == older-slot-allowed && $3 == {d}/run/baseline/sysupdate.txt ]] || exit 9; shift 3; echo "$*" >{d}/asked; cat {d}/allowed; }}
             systemctl() {{

@@ -13961,6 +13961,7 @@ const HAND_QUOTED_SCRIPTS: &[(&str, usize)] = &[
     ("load/keptwipe.rs", 1),
     ("load/kernelfs.rs", 1),
     ("load/mkinitfs.rs", 1),
+    ("load/nitrux.rs", 2),
     ("load/open.rs", 9),
     ("load/ostree.rs", 6),
     ("load/peppermint.rs", 1),

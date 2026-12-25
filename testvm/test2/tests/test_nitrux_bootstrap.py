@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -276,6 +277,7 @@ script:
                          "sed -i '/^\\[terminal\\]/,/^\\[/ s|^\\( *vt *= *\\).*|\\17|' //etc/greetd/config.toml\n"
                          "rm -f //usr/bin/linker\n")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_shellprocess_sed_runs(self):
         f = self.tmpfile(self.SP04)
         cmd = self.out(f"shellprocess_script {f}\n").splitlines()[0].replace("//etc/greetd/config.toml", "$1")
@@ -318,6 +320,7 @@ esac
         os.chmod(Path(d, name), 0o755)
         return d
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_deb_package_version(self):
         # Rehearsal 2 died here: dpkg-deb -f FILE Package Version prints the
         # field names, so "Package: openssh-client Version: ..." never equals

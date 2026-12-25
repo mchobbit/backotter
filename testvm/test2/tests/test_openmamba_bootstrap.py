@@ -32,6 +32,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -1604,6 +1605,7 @@ class GuestOut(unittest.TestCase):
         tail = QTEXT[QTEXT.rindex('if ((${#fails[@]})); then echo "FAILED'):]
         self.assertIn('"$INTERNAL"', tail)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the script's tools are Linux's (GNU sed -i, stat -c, chown --reference)")
     def test_tmp_follows_the_ssd_flag(self):
         sed = re.search(r'^ssd=\$\(sed -n "([^"]*)" "\$W/bootstrap.log" \| tail -n 1\)$', QTEXT, re.M).group(1)
         for tdev, line, want in (("vda", "mount module: btrfs x, @swap y, /boot/efi z; fstab module: vda ssd=no", "no"),

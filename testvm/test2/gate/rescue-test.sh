@@ -53,7 +53,8 @@
 # TMPDIR is in the RAM directory too, by a short second name, /tmp/rXXX (a
 # link, removed at the end): a screen the app's tests check shows a path under
 # it and cuts one that is long.  With a 7-digit PID and 3 digits of its count in
-# that path, TMPDIR may have 10 characters (rescue/src/app/tests.rs, scratch()).
+# that path, TMPDIR may have 18 characters (rescue/src/app/tests.rs, scratch());
+# keep it to 10, for margin.
 #
 # Exit: 0 when every step ran to its end or is a "skip" (steps.tsv says how
 # each went); 2 when it refused (no cargo, a cargo that isn't rustup's proxy, a

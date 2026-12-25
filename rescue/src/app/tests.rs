@@ -878,8 +878,11 @@ fn scratch() -> PathBuf {
     static N: AtomicUsize = AtomicUsize::new(0);
     // /tmp on macOS (development only), as on Linux: its own TMPDIR is
     // some 50 bytes long, and the screens would elide paths Linux's show.
+    // The name is short for the same reason: the Done screen says the log's
+    // path at length only while this directory's has at most 35 characters.
+    // With a 7-digit PID and a 3-digit count, that is a TMPDIR of up to 18.
     let tmp = if cfg!(target_os = "macos") { PathBuf::from("/tmp") } else { std::env::temp_dir() };
-    let d = tmp.join(format!("bko-rescue-app-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let d = tmp.join(format!("bkor-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = fs::remove_dir_all(&d);
     fs::DirBuilder::new().mode(0o700).create(&d).unwrap();
     d

@@ -103,7 +103,15 @@ Commands (each reads and writes only what it names; none writes a disk but
       /run/bko-store, or a console's own folder in it (bko-rescue's
       BKO_STORE_BASE, the Linux console's /run/bko-store/<tty>): another
       scan's mounts under /run/bko-store aren't this one's to read, so a
-      filesystem mounted only there is mounted again under DIR
+      filesystem mounted only there is mounted again under DIR.  Each store
+      names its filesystem's UUID and whether its mount is read-only
+      (`read_only`: true for the scan's own mounts; another mount's as
+      mountinfo says, null when it can't be told); each skipped filesystem
+      its UUID too.  A btrfs copy (another device with the same UUID and
+      device UUID: a dd clone, not another member) is skipped as one, so a
+      reader sees two filesystems with one UUID (bko-rescue's drive.rs).  A
+      btrfs seed device is one of the btrfs built on it, which has the newer
+      files: listed by itself only when that one isn't
   release [--base DIR] [--keep PATH]
       unmount what scan left mounted under DIR (/run/bko-store), but the
       one holding PATH (the repository chosen); one line each, "released",
@@ -988,7 +996,7 @@ KINDS = {"part", "disk", "md", "lvm", "crypt", "raid0", "raid1", "raid4", "raid5
 
 def lsblk():
     p = subprocess.run(["lsblk", "-J", "-b", "-p", "-o",
-                        "NAME,KNAME,TYPE,FSTYPE,LABEL,UUID,SIZE,MODEL,SERIAL,TRAN,MOUNTPOINTS"],
+                        "NAME,KNAME,MAJ:MIN,TYPE,FSTYPE,LABEL,UUID,SIZE,MODEL,SERIAL,TRAN,MOUNTPOINTS"],
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if p.returncode != 0:
         die("lsblk failed: %s" % p.stderr.strip())
@@ -1031,6 +1039,93 @@ def foreign(mnt, base):
     return (mnt == SCAN_ROOT or mnt.startswith(SCAN_ROOT + "/")) and os.path.dirname(mnt) != base
 
 
+UDEV_DATA = "/run/udev/data"
+
+
+def uuid_sub(n):
+    """A btrfs device's own UUID (UUID_SUB: each member of one filesystem
+    has its own; a dd copy has its original's): udev's record, else blkid's
+    probe (read-only).  None when neither tells."""
+    mm = n.get("maj:min") or ""
+    if re.match(r"^\d+:\d+$", mm):
+        t = read_text(os.path.join(UDEV_DATA, "b" + mm), 1 << 16) or ""
+        m = re.search(r"^E:ID_FS_UUID_SUB=(\S+)$", t, re.M)
+        if m:
+            return m.group(1)
+    dev = n.get("name")
+    if not dev:
+        return None
+    try:
+        p = subprocess.run(["blkid", "-p", "-o", "value", "-s", "UUID_SUB", dev],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    v = p.stdout.strip() if p.returncode == 0 else ""
+    return v if v and not any(c.isspace() for c in v) else None
+
+
+def mountinfo():
+    """/proc/self/mountinfo's mounts: (target, the mount's options, its
+    filesystem's options), the target's escapes undone."""
+    out = []
+    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
+        for line in f:
+            w = line.split()
+            if len(w) <= 4:
+                continue
+            target = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), w[4])
+            opts = w[5].split(",") if len(w) > 5 else []
+            sep = w.index("-", 6) if "-" in w[6:] else None
+            sopts = w[sep + 3].split(",") if sep is not None and len(w) > sep + 3 else []
+            out.append((target, opts, sopts))
+    return out
+
+
+def mount_ro(mnt):
+    """Whether the mount at MNT (the last one there) is read-only, by its own
+    options or its filesystem's; None when mountinfo can't tell."""
+    try:
+        at = [m for m in mountinfo() if m[0] == mnt]
+    except OSError:
+        return None
+    if not at:
+        return None
+    _, opts, sopts = at[-1]
+    return "ro" in opts or "ro" in sopts
+
+
+SYS_BTRFS = "/sys/fs/btrfs"
+
+
+def seeding(dev):
+    """Whether DEV's btrfs is a seed (btrfstune -S 1), by its superblock."""
+    try:
+        with open(dev, "rb") as f:
+            f.seek(0x10000)
+            sb = f.read(0x48)
+    except OSError:
+        return False
+    return sb[0x40:0x48] == b"_BHRfS_M" and bool(int.from_bytes(sb[0x38:0x40], "little") >> 32 & 1)
+
+
+def seeds_of(u, nodes):
+    """The UUIDs of the seeds that U, a mounted btrfs, is built on: sysfs has
+    each device's own from Linux 5.17, before that the devices' names (one of
+    NODES, lsblk's)."""
+    d = os.path.join(SYS_BTRFS, u)
+
+    def names(sub):
+        try:
+            return os.listdir(os.path.join(d, sub))
+        except OSError:
+            return []
+    ids = {(read_text(os.path.join(d, "devinfo", n, "fsid"), 64) or "").strip() for n in names("devinfo")} - {""}
+    if not ids:
+        devs = set(names("devices"))
+        ids = {n.get("uuid") for n in nodes if os.path.basename(n.get("kname") or "") in devs}
+    return ids - {u}
+
+
 def scan(base, do_mount=True):
     stores, skipped = [], []
     base = os.path.abspath(base)
@@ -1058,17 +1153,37 @@ def scan(base, do_mount=True):
         mps = mounts(n)
         if n.get("fstype") == "btrfs" and u and mps:
             btrfs_at.setdefault(u, mps[0])
-    seen, seen_fs = set(), set()
+    # The kernel mounts only one of a seed and the btrfs built on it at a
+    # time: that one first, as its files are the newer ones.
+    nodes.sort(key=lambda x: x[0].get("fstype") == "btrfs" and seeding(x[0].get("name") or ""))
+    under = set()
+    seen, seen_fs, subs = set(), {}, {}
+
+    def sub(x):
+        if x.get("name") not in subs:
+            subs[x.get("name")] = uuid_sub(x)
+        return subs[x.get("name")]
     for n, disk in nodes:
         dev, fs = n.get("name"), n.get("fstype")
         if not dev or dev in seen or n.get("type") not in KINDS or fs not in RO_OPTS:
             continue
         seen.add(dev)
-        u = n.get("uuid") if fs == "btrfs" else None
+        fs_uuid = n.get("uuid") or None
+        u = fs_uuid if fs == "btrfs" else None
+        if u in under:
+            continue
         if u:
             if u in seen_fs:
+                # Another member of the one filesystem: listed once.  A
+                # copy of a device already seen (the same device UUID, a
+                # dd clone): skipped as one, never taken for a member.
+                first = seen_fs[u]
+                a, b = sub(first), sub(n)
+                if a and b and a == b:
+                    skipped.append({"device": dev, "uuid": u, "copy_of": first.get("name"),
+                                    "why": "a copy of %s's filesystem (the same UUID and device UUID)" % first.get("name")})
                 continue
-            seen_fs.add(u)
+            seen_fs[u] = n
         mps = mounts(n)
         if not mps and u in btrfs_at:
             mps = [btrfs_at[u]]
@@ -1084,7 +1199,7 @@ def scan(base, do_mount=True):
             # A kernel without the no-replay option refuses it: then the
             # filesystem isn't looked at, rather than mounted with a replay.
             if r.returncode != 0:
-                skipped.append({"device": dev, "why": clean(r.stdout, 200) or "mount failed"})
+                skipped.append({"device": dev, "uuid": fs_uuid, "why": clean(r.stdout, 200) or "mount failed"})
                 try:
                     os.rmdir(mnt)
                 except OSError:
@@ -1097,7 +1212,7 @@ def scan(base, do_mount=True):
         # filesystem either.
         except (OSError, ValueError, RecursionError) as e:
             store, machines = None, []
-            skipped.append({"device": dev, "why": clean(str(e), 200)})
+            skipped.append({"device": dev, "uuid": fs_uuid, "why": clean(str(e), 200)})
         if not machines and store is None:
             if ours:
                 subprocess.run(["umount", mnt], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1106,9 +1221,14 @@ def scan(base, do_mount=True):
                 except OSError:
                     pass
             continue
+        if u:
+            under |= seeds_of(u, [x for x, _ in nodes])
         stores.append({
-            "device": dev, "fstype": fs, "label": clean(n.get("label"), 64), "top": mnt,
+            "device": dev, "fstype": fs, "label": clean(n.get("label"), 64), "uuid": fs_uuid, "top": mnt,
             "mounted_here": ours,
+            # The scan's own mounts are read-only; another's (a person's
+            # mount from the shell) may not be: as mountinfo says.
+            "read_only": True if ours else mount_ro(mnt),
             "disk": {"name": disk.get("name"), "model": clean(disk.get("model"), 48),
                      "serial": clean(disk.get("serial"), 64), "size_bytes": disk.get("size"),
                      "tran": disk.get("tran")},
@@ -1119,13 +1239,7 @@ def scan(base, do_mount=True):
 
 def mountinfo_targets():
     """Every mount point in /proc/self/mountinfo, its escapes undone."""
-    out = []
-    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
-        for line in f:
-            w = line.split()
-            if len(w) > 4:
-                out.append(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), w[4]))
-    return out
+    return [m[0] for m in mountinfo()]
 
 
 def release(base, keep=None):

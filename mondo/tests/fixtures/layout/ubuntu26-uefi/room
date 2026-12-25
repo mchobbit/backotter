@@ -1,0 +1,14 @@
+sets 3 /
+sets 1 /	/boot/efi
+sets 1 /	/etc	/snap/core24/1643
+sets 1 /	/snap/core24/1643	/snap/hwctl/123	/snap/snapd/27710
+sets 1 /	/snap/snapd/27710
+sets 1 /	/usr	/var
+sets 1 /	/var
+sets 12 /snap/core24/1643
+sets 6 /snap/snapd/27710
+sets 215 /usr
+sets 19 /var
+big 2462056448 /
+big 136134656 /usr
+big 146845696 /var

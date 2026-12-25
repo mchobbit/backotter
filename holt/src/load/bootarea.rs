@@ -361,7 +361,7 @@ pub(crate) fn but_unread_code(v: &Value, disks: &[&str]) -> String {
 
 /// `dump`'s warnings for the report V, each with whether load refuses the
 /// layout for it.
-fn dump_warnings(v: &Value) -> Vec<(String, bool)> {
+pub(super) fn dump_warnings(v: &Value) -> Vec<(String, bool)> {
     let fam = Family::of_layout(v);
     unkept(v)
         .iter()

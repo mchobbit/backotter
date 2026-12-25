@@ -1853,14 +1853,14 @@ def fit_feature():
 
 # The api features for the flags bko-rescue passes that an older bko-holt
 # refuses (holt-json.md's open question 50): today's bko-holt lists them.
-FLAG_FEATURES = ("only_disk", "wipe_secret", "ssh_key")
+FLAG_FEATURES = ("only_disk", "wipe_secret", "ssh_key", "repo_file")
 
 
 def flag_features():
     """Every scenario's api document from a bko-holt bko-rescue accepts
-    (its documents name stick_copy) lists only_disk, wipe_secret and
-    ssh_key: the recorded ones are from before open question 50, and today's
-    bko-holt lists them.  The Rust tests and app-test.py take a bko-holt
+    (its documents name stick_copy) lists only_disk, wipe_secret, ssh_key
+    and repo_file (--repo-file, bko-backup.md's BB12): the recorded ones are
+    from before open question 50, and today's bko-holt lists them.  The Rust tests and app-test.py take a bko-holt
     without one from these documents, with the feature taken out."""
     for scen in sorted(os.listdir(SC)):
         p = os.path.join(SC, scen, "01-version", "stdout")

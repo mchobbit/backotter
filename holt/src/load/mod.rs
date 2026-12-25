@@ -43,6 +43,7 @@ pub mod kernelfs;
 pub mod keptwipe;
 pub(crate) mod landing;
 pub mod layout;
+pub(crate) mod left_out;
 pub mod logcopy;
 pub mod luks1digest;
 pub(crate) mod lukskeys;
@@ -247,7 +248,13 @@ pub struct Options {
     pub no_nvram: bool,
     pub removable: bool,
     /// restore: the archiver's repository; without it, restore is by hand.
+    /// With `repo_file`, `repofile::STANDS_FOR`: a repository, its address
+    /// not here.
     pub repo: Option<String>,
+    /// --repo-file FILE: the file that holds a rest-server repository's
+    /// address, its login included (crate::repofile): only the path is
+    /// ever in an argument, a plan or a log.
+    pub repo_file: Option<String>,
     pub password_file: Option<String>,
     /// --ssh-key FILE: the private key that logs in to an sftp repository's
     /// server (crate::sftp): opendal's `OPENDAL_KEY`, the file left where
@@ -279,7 +286,8 @@ pub struct Options {
     /// `only_copy_problems`), or a stale same-named ZFS pool's device a
     /// target holds may be erased (`stale_pool_problems`),
     /// or a boot area the dump holds no copy of may come back without it
-    /// (load/bootarea.rs).
+    /// (load/bootarea.rs), or a target (`/dev/vdb`) though something isn't
+    /// in the backup (load/left_out.rs).
     pub accept_empty: Vec<String>,
     /// --accept-luks-defaults DEV: a LUKS2 container whose header metadata
     /// the dump couldn't read (`json_error`) may be made anew with
@@ -345,6 +353,7 @@ impl Options {
             no_nvram: false,
             removable: false,
             repo: None,
+            repo_file: None,
             password_file: None,
             ssh_key: None,
             snapshot: DEFAULT_SNAPSHOT.to_string(),
@@ -441,8 +450,9 @@ pub const USAGE: &str =
                      [--luks-header-dir DIR] [--new-machine]
                      [--leave-out-disk SRC]... [--no-inactive-bes]
                      [--only-disk DISK]... [--exclude-disk DISK]...
-                     [--repo REPO [--password-file FILE] [--ssh-key FILE]
-                      [--snapshot ID] [--archiver PROGRAM]
+                     [--repo REPO|--repo-file FILE
+                      [--password-file FILE] [--ssh-key FILE] [--snapshot ID]
+                      [--archiver PROGRAM]
                       [--archiver-threads N]]
                      [--btrfs-snapshots shared|copy]
                      [--json [--expect-plan SHA256]]
@@ -527,7 +537,12 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     read or was too big (an unmounted EFI partition, a boot
                     partition; a whole disk for the code in or after its
                     MBR): comes back without it, and plan says what is left
-                    to do
+                    to do.  Or a device of a ZFS pool that wasn't imported
+                    when the dump was made: that pool isn't made again,
+                    rather than being a problem.  Or a target (/dev/vdb)
+                    that isn't blank, where the backup names something that
+                    bko-backup left out of it: erased, rather than being a
+                    problem
   --accept-luks-defaults DEV
                     a LUKS2 container (sda3, or an LV as VG/LV) whose
                     header metadata the dump couldn't read is made with
@@ -619,6 +634,13 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     key logs in.  rustic-bko reads it through opendal
                     (--repository opendal:sftp, the address in OPENDAL_*
                     variables)
+  --repo-file FILE  instead of --repo: the rest-server repository whose
+                    address, login included
+                    (rest:http[s]://USER:PASSWORD@HOST[:PORT]/PATH, the
+                    password percent-encoded), is FILE's one line.  FILE is
+                    a regular file of bko-holt's own user, mode 0600.  The
+                    archiver gets the address in its environment, never on
+                    its command line; plans and logs name FILE only
   --password-file FILE
                     the repository's password; without it rustic-bko asks
   --ssh-key FILE    the private key (no passphrase) that logs in to an sftp
@@ -675,6 +697,7 @@ pub const VALUE_FLAGS: &[&str] = &[
     "--key-file",
     "--wipe-secret",
     "--repo",
+    "--repo-file",
     "--password-file",
     "--ssh-key",
     "--snapshot",
@@ -854,6 +877,13 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             "--no-nvram" => o.no_nvram = true,
             "--removable" => o.removable = true,
             "--repo" => o.repo = Some(value(&mut it, a)?),
+            "--repo-file" => {
+                let f = value(&mut it, a)?;
+                if !f.starts_with('/') {
+                    return Err(format!("--repo-file {f}: not an absolute path"));
+                }
+                o.repo_file = Some(f);
+            }
             "--password-file" => o.password_file = Some(value(&mut it, a)?),
             "--ssh-key" => o.ssh_key = Some(value(&mut it, a)?),
             "--snapshot" => o.snapshot = value(&mut it, a)?,
@@ -882,20 +912,31 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                     }
                 }
             }
-            "--accept-empty" | "--accept-luks-defaults" => {
+            "--accept-empty" => {
+                let v = value(&mut it, a)?;
+                // As layout_name, or a target.
+                let ok = match v.strip_prefix("/dev/") {
+                    Some(t) => layout_name(t) && !t.contains('/'),
+                    None => layout_name(&v),
+                };
+                if !ok {
+                    return Err(format!(
+                        "--accept-empty {v}: give an LV as VG/LV, a device by its name in the layout (sda3) or a target (/dev/vdb), as the plan names it"
+                    ));
+                }
+                if !o.accept_empty.contains(&v) {
+                    o.accept_empty.push(v);
+                }
+            }
+            "--accept-luks-defaults" => {
                 let v = value(&mut it, a)?;
                 if !layout_name(&v) {
                     return Err(format!(
-                        "{a} {v}: give an LV as VG/LV, or a device by its name in the layout (sda3), as the plan names it"
+                        "--accept-luks-defaults {v}: give an LV as VG/LV, or a device by its name in the layout (sda3), as the plan names it"
                     ));
                 }
-                let list = if a == "--accept-empty" {
-                    &mut o.accept_empty
-                } else {
-                    &mut o.accept_luks_defaults
-                };
-                if !list.contains(&v) {
-                    list.push(v);
+                if !o.accept_luks_defaults.contains(&v) {
+                    o.accept_luks_defaults.push(v);
                 }
             }
             "--leave-out-disk" => {
@@ -975,6 +1016,12 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
         );
     }
     o.argv = args.to_vec();
+    if o.repo_file.is_some() {
+        if o.repo.is_some() {
+            return Err("--repo and --repo-file: give one".into());
+        }
+        o.repo = Some(crate::repofile::STANDS_FOR.to_string());
+    }
     if o.repo.is_none()
         && (o.password_file.is_some()
             || o.snapshot != DEFAULT_SNAPSHOT
@@ -1328,6 +1375,16 @@ pub fn disk_pairs(opts: &Options, layout_text: &str, sys: &Sys) -> Vec<(String, 
     target::map(&layout, opts, &system, sys).pairs
 }
 
+/// What `dump` warns of in the report V as load refuses V for it.  A layout
+/// made of V may have the reason for some of it no longer: bko-backup's, which
+/// is without what its setup left out.
+pub fn refusals_warned(v: &crate::json::Value) -> Vec<String> {
+    let all = unrecognised::dump_warnings(v).into_iter().map(|(t, _)| t);
+    let areas = bootarea::dump_warnings(v).into_iter();
+    let areas = areas.filter(|(_, refused)| *refused).map(|(t, _)| t);
+    all.chain(areas).collect()
+}
+
 /// The suffix `report-bug` gives a boot-area or ESP image's key when it
 /// leaves the image out of a report (`KEY_omitted`: its size and CRC-32).
 pub const OMITTED: &str = "_omitted";
@@ -1676,6 +1733,21 @@ mod tests {
         assert!(err(&["a", "--through", "boot"]).contains("restore needs --repo"));
         assert!(err(&["a", "--only", "restore"]).contains("restore needs --repo"));
         assert!(err(&["a", "--snapshot", "x"]).contains("give --repo too"));
+        // --repo-file (crate::repofile): instead of --repo, an absolute path.
+        assert!(err(&["a", "--repo-file", "k"]).contains("absolute"));
+        assert!(err(&["a", "--repo", "/r", "--repo-file", "/k"]).contains("give one"));
+        assert!(err(&["a", "--repo-file", "/k", "--ssh-key", "/s"]).contains("sftp repository"));
+        let o = opts(&[
+            "a",
+            "--through",
+            "boot",
+            "--repo-file",
+            "/k",
+            "--snapshot",
+            "x",
+        ]);
+        assert_eq!(o.repo_file.as_deref(), Some("/k"));
+        assert_eq!(o.repo.as_deref(), Some(crate::repofile::STANDS_FOR));
         // --ssh-key: an absolute path, for rustic-bko's sftp repository
         // only, whose address must be one it can be given (crate::sftp).
         assert!(err(&["a", "--ssh-key", "/k"]).contains("give --repo sftp://"));
@@ -1902,6 +1974,9 @@ mod tests {
             "vtbd0p4.eli",
         ]);
         assert_eq!(o.accept_empty, vec!["sd0d", "vtbd0p4.eli"]);
+        // A target (load/left_out.rs).
+        let o = opts(&["l", "--accept-empty", "/dev/vdb"]);
+        assert_eq!(o.accept_empty, vec!["/dev/vdb"]);
         // Of a disk that dump --disk was given by a link, or an image.
         for name in [
             "disk/by-id/ata-X_1-part1",
@@ -1911,7 +1986,8 @@ mod tests {
             assert_eq!(opts(&["l", "--accept-empty", name]).accept_empty, [name]);
         }
         for bad in [
-            "", "-x", "a b", "/dev/vg/x", "vg/", "/", "vg//b", "vg/../b", "vg/-b", "vg/a b",
+            "", "-x", "a b", "/dev/vg/x", "/dev/", "vg/", "/", "vg//b", "vg/../b", "vg/-b",
+            "vg/a b",
         ] {
             let e = parse_args(&args(&["l", "--accept-empty", bad])).unwrap_err();
             assert!(e.contains("give an LV as VG/LV"), "{bad}: {e}");

@@ -1,0 +1,14 @@
+# file: 
+# owner: root
+# group: root
+user::r-x
+group::r-x
+other::r-x
+
+# file: boot
+# owner: root
+# group: root
+user::r-x
+group::r-x
+other::r-x
+

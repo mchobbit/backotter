@@ -1971,7 +1971,18 @@ build both natively with `build-holt.sh` (`HOLT_CRATE=rescue` for
 bko-rescue) into a directory of the run's own.  In a Test2 run (`T2_CELLS`)
 the two are always given, what the next image will carry unless set:
 rescue-bin's `PLAT/bko-rescue`, refused (exit 2) where the host hasn't it, and
-the run's own bko-holt (`HT_HOLT_BIN`'s).  It needs the pin and the RAM disk, as `+img` does, and mtools
+the run's own bko-holt (`HT_HOLT_BIN`'s).  `HT_RESCUE_REST=1` (ht1.sh only;
+bko-backup.md, BB12) puts the repository behind a rest-server of the run's own
+that wants a login (`restic-rest-server` on the host's loopback, 10.0.2.2 from
+the image; a password made for the run): system.json has the address with the
+user's name only, and the driver types a wrong password at bko-rescue's "Log in to",
+presses Log in again, and types the right one.  At Done the password may be
+nowhere (bko-rescue's session file with it, `repo-url`, is wiped before the
+boot stage's programs run; one left is a FAIL): the image, its config
+partition (raw), its journal, the command lines sampled during the restore
+and the run's logs are searched for it, and the server's log must have the
+refusal and the data read.  It is no cell's run, and writes no Test2 ledger
+row.  The variant needs the pin and the RAM disk, as `+img` does, and mtools
 and qemu-io on the host:
 
     cd ~/backotter-work && WEAR_TAG=ht1:RUN:GUEST HT_PORT=2697 HT_VARIANT=rescue [HT_RESCUE_UI=full] \

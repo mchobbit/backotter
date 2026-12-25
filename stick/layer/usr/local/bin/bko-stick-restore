@@ -67,12 +67,16 @@
 #                         a disk this restore erases, or in a LUKS container
 #                         or md array there (zfs_stale_pool); the first and
 #                         the last also where the disk can't be read, or it
-#                         can't be told whether it is still there.  What the
+#                         can't be told whether it is still there; a ZFS pool
+#                         that wasn't imported (zfs_not_imported).  What the
 #                         backup doesn't have of it is lost.  Or a
 #                         boot area the backup has no copy of
 #                         (boot_area_missing): DEV is a partition, or the
 #                         whole old disk for boot code in none; only its boot
-#                         files or boot code aren't restored.  The
+#                         files or boot code aren't restored.  Or DEV is a
+#                         disk here, /dev/sda, that isn't blank, where
+#                         bko-backup left something out of the backup
+#                         (only_copy too): everything on it is erased.  The
 #                         confirm screen says so in plain words, and how to
 #                         keep it where that depends, and asks y before ERASE
 #                         (Enter: no).
@@ -194,8 +198,13 @@ while [[ $# -gt 0 ]]; do
         --passphrase-file) [[ $# -ge 2 && $2 == /* ]] || usage; PPF+=("$2"); shift 2 ;;
         --accept-empty)
             # As bko-holt load takes it: a layout name (sda3, or
-            # disk/by-id/ata-X1 of a dump --disk), or VG/LV.
-            [[ $# -ge 2 && $2 != /dev/* && $2 =~ $LAYOUT_NAME ]] || usage
+            # disk/by-id/ata-X1 of a dump --disk), VG/LV, or a disk here.
+            [[ $# -ge 2 ]] || usage
+            if [[ $2 == /dev/* ]]; then
+                [[ $2 =~ ^/dev/([a-z]+|nvme[0-9]+n[0-9]+|(mmcblk|pmem|nbd|loop|md)[0-9]+)$ ]] || usage
+            else
+                [[ $2 =~ $LAYOUT_NAME ]] || usage
+            fi
             [[ " ${ACCEPT[*]-} " == *" $2 "* ]] || ACCEPT+=("$2")
             shift 2
             ;;
@@ -719,15 +728,16 @@ for p in json.load(open(sys.argv[1])).get("problems") or []:
 # zfs_stale_pool's dev,
 # target, pool, guid and live_guid, and container and container_at for a pool
 # on LUKS or md; unread and undated of the first and the last, where it isn't
-# known whether what DEV held is still there; boot_area_missing's dev, what,
-# why, boots, loader and again; lv_unread's lv; raw_image_missing's lv and
-# mount), asked
+# known whether what DEV held is still there; zfs_not_imported's dev, pool and
+# guid; boot_area_missing's dev, what, why, boots, loader and again;
+# lv_unread's lv; raw_image_missing's lv and mount; only_copy's left_out, for
+# what bko-backup left out), asked
 # of LOAD as it is, without the flag.  Each line goes into ACC_WORDS, which
 # the confirm screen shows, and LOAD gets --accept-empty DEV.  ACC_HOW has for
 # each EMPTY, or LESS where it may not come back empty: the backup has some of
 # its files, or others for its place; or SEED (SEEDS: several btrfs are built
-# on it), a seed device that comes back empty, but whose files the backup has.
-# A plan that
+# on it), a seed device that comes back empty, but whose files the backup has;
+# or DISK, a disk here (/dev/sda), which is erased.  A plan that
 # can't be read, or no refusal for DEV, gives plainer words.
 accept_empty_words() {
     [[ ${#ACCEPT[@]} -gt 0 ]] || return 0
@@ -768,7 +778,7 @@ problems = [p for p in (d.get("problems") if isinstance(d, dict) else None) or [
 problems = [q for p in problems for q in (p.get("lvs") if isinstance(p.get("lvs"), list) else []) or [p] if isinstance(q, dict)]
 for p in problems:
     code = p.get("code")
-    dev = p.get("lv") if code in ("lv_unread", "raw_image_missing") else p.get("dev") if code in ("only_copy", "fs_unrecognised", "zfs_stale_pool", "boot_area_missing") else None
+    dev = p.get("lv") if code in ("lv_unread", "raw_image_missing") else p.get("dev") if code in ("only_copy", "fs_unrecognised", "zfs_stale_pool", "zfs_not_imported", "boot_area_missing") else None
     if dev not in want or dev in said:
         continue
     ty, mount = c(p.get("type"), 32), c(p.get("mount"))
@@ -800,6 +810,9 @@ for p in problems:
     elif code == "only_copy":
         what = " (%s%s)" % (ty or "a filesystem", ", listed in fstab for " + mount if mount else "") if ty or mount else ""
         on = " on /dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else " on a disk this restore erases"
+        if p.get("left_out"):
+            said[dev] = "%s: everything on it will be erased.  These aren'"'"'t in the backup, as bko-backup left them out: %s." % (dev, c(p["left_out"], 2048))
+            continue
         way = c(p.get("way"), 256)
         keep = "  To keep them, answer no and copy off what it holds, or back it up another way"
         if why == "unmounted":
@@ -831,6 +844,9 @@ for p in problems:
         if box:
             on = " (in %s%s)%s" % (box, " on /dev/" + c(p.get("container_at"), 32) if c(p.get("container_at"), 32) else "", on)
         said[dev] = "%s%s holds an old ZFS pool%s%s.  It is not %s that the backup has%s: it wasn'"'"'t imported when the backup was made, so the backup has none of its data.  The restore erases it: its data is lost." % (dev, on, " named " + pool if pool else "", " (GUID %s)" % guid if guid else "", "the " + pool if pool else "the pool", " (GUID %s)" % live if live else "")
+    elif code == "zfs_not_imported":
+        pool, guid = c(p.get("pool")), c(p.get("guid"), 32)
+        said[dev] = "%s holds a ZFS pool%s%s that wasn'"'"'t imported when the backup was made, so the backup has none of its data.  It isn'"'"'t made again: %s and whatever else it is on come back EMPTY, and what they hold now is erased if their disks are restored here." % (dev, " named " + pool if pool else "", " (GUID %s)" % guid if guid else "", dev)
     elif code == "boot_area_missing":
         # "DEV: its boot ...": accept_empty_confirm tells these by it.
         why = "it was too big to keep" if p.get("why") == "too_big" else "it couldn'"'"'t be read when the backup was made"
@@ -848,7 +864,7 @@ for p in problems:
     else:
         said[dev] = "the LV %s wasn'"'"'t active when the backup'"'"'s layout was made, so its content isn'"'"'t in the backup.  It comes back EMPTY." % dev
 for dev in want:
-    print((seeds[dev] if dev in seeds else "EMPTY " if dev in said and dev not in less else "LESS ") + said.get(dev, "%s comes back without the files the backup doesn'"'"'t have, EMPTY if it has none (the plan below says how)." % dev))' "$doc" "${ACCEPT[@]}" 2>>"$LOG")
+    print(("DISK " if dev.startswith("/dev/") else seeds[dev] if dev in seeds else "EMPTY " if dev in said and dev not in less else "LESS ") + said.get(dev, "%s is erased: what it holds isn'"'"'t in the backup (the plan below says how)." % dev if dev.startswith("/dev/") else "%s comes back without the files the backup doesn'"'"'t have, EMPTY if it has none (the plan below says how)." % dev))' "$doc" "${ACCEPT[@]}" 2>>"$LOG")
     for d in "${ACCEPT[@]}"; do LOAD+=(--accept-empty "$d"); done
     for line in ${ACC_WORDS[@]+"${ACC_WORDS[@]}"}; do say "--accept-empty: $line"; done
 }
@@ -861,6 +877,8 @@ accept_empty_screen() {
         echo
         if [[ $x == "${ACCEPT[i]-}: its boot "* ]]; then
             echo "Not restored (--accept-empty): $x"
+        elif [[ $x == /dev/* ]]; then
+            echo "Erased (--accept-empty): $x"
         elif [[ ${ACC_HOW[i]-LESS} == LESS ]]; then
             echo "Comes back without the files the backup doesn't have (--accept-empty): $x"
         else
@@ -871,16 +889,19 @@ accept_empty_screen() {
 
 # accept_empty_confirm: with --accept-empty, after the confirm screen and
 # before ERASE: y restores with them empty, or without what the backup lacks
-# of them, or a boot area without its boot files or code; anything else (Enter)
-# stops, nothing changed.  The volumes volumes_missing found are a question of
-# their own: a script's y for its --accept-empty isn't one for them.
+# of them, a disk here erased, or a boot area without its boot files or code;
+# anything else (Enter) stops, nothing changed.  The volumes volumes_missing
+# found are a question of their own: a script's y for its --accept-empty isn't
+# one for them.
 accept_empty_confirm() {
-    local a d i what q told empty= less= boot= seed= added='drive that was added'
+    local a d i what q told empty= less= boot= seed= disks= added='drive that was added'
     for i in "${!ACCEPT[@]}"; do
         d=${ACCEPT[i]}
         if [[ " ${MISSING[*]-} " == *" $d "* ]]; then continue; fi
         if [[ ${ACC_WORDS[i]-} == "$d: its boot "* ]]; then
             boot+=" $d"
+        elif [[ $d == /dev/* ]]; then
+            disks+=" $d"
         elif [[ ${ACC_HOW[i]-LESS} == LESS ]]; then
             less+=" $d"
         elif [[ ${ACC_HOW[i]} == SEED* ]]; then
@@ -897,6 +918,7 @@ accept_empty_confirm() {
             [[ -z $less ]] || told+="${told:+, and} without the files the backup doesn't have of$less, those files lost"
             [[ -z $seed ]] || told+="${told:+, and} with the seed device$seed EMPTY, its files on the $added"
             [[ -z $boot ]] || told+="${told:+, and} without the boot files or boot code of$boot"
+            [[ -z $disks ]] || told+="${told:+, and} with everything on$disks erased"
             [[ -z $told ]] || q="Restore$told?" told="restoring$told"
         elif [[ -n ${MISSING[*]-} ]]; then
             q="The backup doesn't have ${MISSING[*]}: restore with that EMPTY, what is on it lost?" told="${MISSING[*]} come back empty"

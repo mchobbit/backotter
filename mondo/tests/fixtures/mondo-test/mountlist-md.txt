@@ -1,0 +1,14 @@
+/dev/md1 lvm lvm 41430016 
+/dev/dm-0 / ext4 1048576 
+/dev/md0 /boot ext4 512000 f887f97c-3cf3-4545-b41b-aa190cbde0cf
+/dev/dm-2 /home ext4 5120000 
+/dev/dm-5 /opt/tivoli ext4 2048000 
+/dev/dm-3 /tmp ext4 2097152 
+/dev/dm-4 /usr ext4 10240000 
+/dev/dm-6 /var ext4 5120000 
+/dev/dm-7 /var/log ext4 10240000 
+/dev/dm-1 swap swap 2097144 
+/dev/sdb1 raid raid 512000  
+/dev/sda1 raid raid 512000  
+/dev/sdb2 raid raid 41430016  
+/dev/sda2 raid raid 41430016

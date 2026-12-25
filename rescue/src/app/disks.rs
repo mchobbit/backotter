@@ -227,6 +227,7 @@ impl App {
             l.repo = self.target().map(|t| t.place.url);
             l.password_file = self.password.clone();
             l.ssh_key = l.repo.as_deref().and_then(|r| self.ssh_key_for(r));
+            l.repo_file = l.repo.as_deref().and_then(|r| self.repo_file_for(r));
             l.snapshot = self.snap_arg();
         }
         // Whatever secret the session holds now (a passphrase typed again
@@ -401,6 +402,8 @@ impl App {
             // Review doesn't offer it again.
             self.reformat.clear();
         }
+        // A yes to erase a target was for the disks chosen then.
+        self.accept_empty.retain(|d| !d.starts_with("/dev/"));
         self.serials.clear();
     }
 

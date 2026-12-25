@@ -1,0 +1,10 @@
+sets 2 /
+sets 1 /	/boot
+sets 2 /	/etc
+sets 1 /	/usr	/var
+sets 1 /	/var
+sets 9 /boot
+sets 76 /usr
+sets 3 /var
+big 104857600 /
+big 298606592 /usr

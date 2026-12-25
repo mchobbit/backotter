@@ -1,0 +1,30 @@
+/usr/sbin/lvmdiskscan
+/usr/sbin/lvm
+i=2
+LVM version >= 2.0 found.
+Just before you extrapolate mountlist to include RAID partitions,
+extrapolate it to include the following LVM drives and partitions:-
+>>>>> /dev/mapper/dm_crypt-0 
+To get started, type:-
+(insmod dm-mod)
+(insmod dm_mod)
+# lvm vgchange -an
+# echo y | lvm pvcreate -ff /dev/mapper/dm_crypt-0
+# lvm vgscan
+
+Create and activate the VG's (volume groups).
+# lvm vgcreate ubuntu-vg -l 0 -p 0 -s 4.00m /dev/mapper/dm_crypt-0 
+# lvm vgchange -a y ubuntu-vg
+
+Finally, create the LV's (logical volumes).
+WARNING - cannot find LV file vg/ubuntu-lv
+
+# lvm vgscan
+Now you may format the LV's:-
+(mkfs -t foo /dev/ubuntu-vg/ubuntu-lv or something like that)
+
+Finally, to shut down and delete the volumes, do this:-
+(lvm lvremove -f /dev/ubuntu-vg/ubuntu-lv)
+(lvm vgchange -a n ubuntu-vg)
+(lvm vgremove ubuntu-vg)
+(rmmod dm-mod & rmmod dm_mod & )

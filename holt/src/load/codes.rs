@@ -117,6 +117,7 @@ codes! {
         BootAreaMissing => "boot_area_missing",
         OnlyCopy => "only_copy",
         ZfsStalePool => "zfs_stale_pool",
+        ZfsNotImported => "zfs_not_imported",
         DiskNotInBackup => "disk_not_in_backup",
         RawImageMissing => "raw_image_missing",
         DumpMisread => "dump_misread",

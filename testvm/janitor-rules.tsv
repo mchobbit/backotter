@@ -26,6 +26,7 @@
 /bkoscratch/compare-disks	infra	-	keep	-
 /bkoscratch/compare-freebsd	infra	-	keep	-
 /bkoscratch/rescue-build	infra	-	keep	-
+/bkoscratch/backup-build	infra	-	keep	-	*	build-holt.sh HOLT_CRATE=backup's bko-backup builds (docs/design/bko-backup.md, BB13)
 /bkoscratch/wear	infra	-	keep	-
 /bkoscratch/tmp	infra	-	keep	-
 /bkoscratch/vms-bko-build	infra	-	keep	-
@@ -50,8 +51,13 @@
 {HOME}/backotter-work/bko-bin	infra	-	keep	-
 {HOME}/backotter-work/holt-bin	infra	-	keep	-
 {HOME}/backotter-work/cmp-bin	infra	-	keep	-
+{HOME}/backotter-work/backup-bin	infra	-	keep	-	*	bko-backup's bundle (stick/img-refresh-backup.sh)
+{HOME}/backotter-work/backup-release	infra	-	keep	-	*	bko-backup's release tarballs (stick/backup-tarball.sh)
 {HOME}/backotter-work/img-media	infra	-	keep	-
 {HOME}/backotter-work/tools	infra	-	keep	-
+{HOME}/backotter-work/mondo-files	infra	-	keep	-	*	the fixed set of files of testvm/mondo/recipe.sh (SUMS) and a static bko-holt: FILES and HOLT of records.sh, FILES of cell.sh
+{HOME}/backotter-work/mondo-s2-wt	infra	-	keep	-	*	the copy that testvm/mondo/cell.sh runs from: testvm/, code/ (mondo/ and holt/ of the commit under test) and bin/; the user removes it after stage 2
+{HOME}/backotter-work/mondo-s3-wt	infra	-	keep	-	*	the copy that testvm/mondo/cell.sh runs from: testvm/, code/ (mondo/ and holt/ of the commit under test) and bin/; the user removes it after stage 3
 {HOME}/backotter-work/t2	infra	-	keep	-
 {HOME}/backotter-work/logs	infra	-	keep	-
 {HOME}/backotter-work/server	infra	-	keep	-
@@ -73,6 +79,7 @@
 {HOME}/backotter-work/og2-local/*	cache	days=2	delete	-	*	OG2_LOCAL: og2's overlaid copies and cargo dirs of by-hand builds
 
 # ---- records: a run's evidence, archived after 7 days (2 for a passed run's), a BackShot2 case kept while it FAILs
+{HOME}/backotter-work/bundle-check/*	record	days=60,newest=6	archive-then-delete	results	*	backup-bundle-check.sh's runs: bko-backup's tarballs proved on a guest
 /bkoscratch/backshot2/*-t[0-9]/*	record	days=2,faildays=7,fails	archive-then-delete	results	*	a case's kept dir (disks, logs); PASS 2 days, FIXED or FAIL 7, a FAIL then on as triage
 /bkoscratch/holttest1d/cmp-r10*	record	days=14	archive-then-delete	results	*	R10's comparison on debian13-hostile-l2 (~/backotter-work/r10-r11-cmp/R10.md, 2026-12-23): BASE and FIX bko-holt in cmp-r10/{base,fix}/linux, the runs cmp-r10-{base,fix} and their logs in cmp-r10-logs; the builds wait for runs that may come days later, and the runs stay until the user has approved the verdicts (above holttest1d/*'s 2 or 7 days)
 /bkoscratch/holttest1d/cmp-r11*	record	days=14	archive-then-delete	results	*	R11's comparison on debian13-zfs (~/backotter-work/r10-r11-cmp/R11.md, 2026-12-23): BASE and FIX bko-holt in cmp-r11/{base,fix}/linux, the runs cmp-r11{a,c,s}-{base,fix} and their logs; BASE's planned failures and FIX's R11-C refusal stay until the user has approved the verdicts (above holttest1d/*'s 2 or 7 days)
@@ -96,6 +103,12 @@
 {HOME}/backotter-work/bs1-d7	infra	-	keep	-	bigfoot	bs1-d7's markers and g3's drive copies (BackShot1's keys among them: never archived); the user removes it after D7
 /mnt/bko-ram/restmem	record	-	report	-	*	restmem.sh's WORK in RAM; listed only: /mnt/bko-ram is protected (`restmem.sh clean WORK` deletes it)
 /bkoscratch/rg-*	record	days=14	archive-then-delete	attic	*	RescueGrind1's isolated t2 host root and failed live state (rescuegrind1.md §10)
+/bkoscratch/mondo-s1/*	record	days=14	archive-then-delete	results	*	one guest's records and small Mondo backup from testvm/mondo/records.sh (its OUT; docs/design/mondo-testing.md, "The backup recipe")
+/mnt/bko-ram/mondo-s1-*	record	-	report	-	*	records.sh's overlays and work disk, one dir a guest; listed only: /mnt/bko-ram is protected (records.sh deletes them itself, after a failure too)
+/bkoscratch/mondo-s2/*	record	days=14	archive-then-delete	results	*	one guest's cell from testvm/mondo/cell.sh (its OUT): records, layout, dumps, fsmeta lists, comparison, result.json; after a failure also state/, its disks and ISO files (up to 25 GB), which want deleting by hand once it is understood
+/mnt/bko-ram/mondo-s2-*	record	-	report	-	*	cell.sh's disks, one dir a guest; listed only: /mnt/bko-ram is protected (cell.sh deletes them after a pass and moves them to /bkoscratch/mondo-s2/GUEST/state after a failure)
+/bkoscratch/mondo-s3/*	record	days=14	archive-then-delete	results	*	one guest's cell from testvm/mondo/cell.sh (its OUT): records, layout, dumps, fsmeta lists, volumes.py's, comparison, result.json; after a failure also state/, its disks and ISO files (up to 25 GB), which want deleting by hand once it is understood
+/mnt/bko-ram/mondo-s3-*	record	-	report	-	*	cell.sh's disks, one dir a guest; listed only: /mnt/bko-ram is protected (cell.sh deletes them after a pass and moves them to /bkoscratch/mondo-s3/GUEST/state after a failure)
 /bkoscratch/deepin-rehearse	record	days=14	archive-then-delete	results	*	deepin-bootstrap-qemu.sh's DISK_DIR (NVMe image) and a failed run's WORK_DIR moved here by hand; a PASS deletes the bulk
 /mnt/bko-ram/deepin-rehearse	record	-	report	-	*	deepin-bootstrap-qemu.sh's WORK_DIR; listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/deepin-rehearse)
 /bkoscratch/debian14-rehearse	record	days=14	archive-then-delete	results	*	debian14-bootstrap-qemu.sh's DISK_DIR (NVMe image) and a failed run's WORK_DIR moved here by hand; a PASS deletes the bulk

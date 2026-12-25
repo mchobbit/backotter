@@ -916,6 +916,220 @@ fn a14_in_place_a_stale_same_named_pool_is_not_erased_unasked() {
     }
 }
 
+/// QA 2: a pool of another name that wasn't imported at the dump (tank,
+/// GUID 900, on vdb1; bko-backup's setup can leave one out) is refused,
+/// naming the way through: `--accept-empty` with its device, after which
+/// nothing is made on it, said, and status doesn't look for its label
+/// there.  A destroyed pool's label is asked about too.
+#[test]
+fn a_pool_not_imported_comes_back_empty_when_told() {
+    use crate::load::codes::ProblemCode;
+    let dump = |state: u64| {
+        let (t, runner) = zfs_root_tree();
+        let label = format!(
+            r#"{{"version": 5000, "name": "tank", "state": {state}, "txg": 9, "pool_guid": 900, "top_guid": 2, "guid": 2,
+            "vdev_children": 1, "vdev_tree": {{"type": "disk", "id": 0, "guid": 2, "path": "/dev/vdb1", "ashift": 9}}}}"#
+        );
+        zfs_more_disk(&t, "vdb", 16, Some(&label));
+        run(&t, true, runner)
+    };
+    let pairs = [("vda", "sdq"), ("vdb", "sdr")];
+    let of = |b: &crate::load::commands::Built| -> Vec<crate::load::codes::Problem> {
+        let p = b.coded_problems().0;
+        p.into_iter().filter(|p| p.text.contains("tank") || p.text.contains("vdb1")).collect()
+    };
+    let b = zfs_plan_onto(dump(1), &pairs, &[]);
+    let p = of(&b);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(p[0].code, ProblemCode::ZfsNotImported);
+    let f = |k: &str| p[0].str_field(k).map(str::to_string);
+    assert_eq!(
+        (f("dev"), f("pool"), f("guid")),
+        (Some("vdb1".into()), Some("tank".into()), Some("900".into()))
+    );
+    assert!(
+        p[0].text.starts_with("ZFS pool tank has labels on disk but wasn't imported when the dump was made, so its properties and datasets weren't recorded")
+            && p[0].text.contains("--accept-empty vdb1"),
+        "{}",
+        p[0].text
+    );
+    for (state, extra, says) in [
+        (1, &["--accept-empty", "vdb1"][..], "--accept-empty: ZFS pool tank (on vdb1) isn't made again"),
+        (2, &["--accept-empty", "vdb1"][..], "--accept-empty: ZFS pool tank (on vdb1) isn't made again"),
+    ] {
+        let b = zfs_plan_onto(dump(state), &pairs, extra);
+        assert!(of(&b).is_empty(), "{:?}", of(&b));
+        assert_eq!(b.zfs_set_aside, ["vdb1"]);
+        assert_eq!(b.notes.iter().filter(|n| n.contains("tank")).count(), 1, "{:?}", b.notes);
+        assert!(b.notes.iter().any(|n| n.starts_with(says)), "{:?}", b.notes);
+        assert!(!all_cmds(&b).contains("tank"));
+    }
+}
+
+/// `dump --only-disk` says once which mounts it leaves out, by their own disk,
+/// through an array or a LUKS container, or in a pool, and nothing else of
+/// them: not that zpool gives no answer about a pool that isn't in the dump,
+/// for which load would refuse it.
+#[test]
+fn only_disk_says_which_mounts_it_leaves_out() {
+    let text = |how: &str, only: &[&str]| {
+        let (t, mut runner) = zfs_root_tree();
+        let label = r#"{"version": 5000, "name": "my tank", "state": 0, "txg": 9, "pool_guid": 900, "top_guid": 2, "guid": 2,
+            "vdev_children": 1, "vdev_tree": {"type": "disk", "id": 0, "guid": 2, "path": "/dev/vdb1", "ashift": 9}}"#;
+        zfs_more_disk(&t, "vdb", 16, (how == "pool").then_some(label));
+        let on = |d: &str| {
+            t.disk(d, "253:0", &[0; 4096], 512)
+                .file(&format!("/sys/block/{d}/slaves/vdb1"), "")
+                .file(&format!("/sys/block/vdb/vdb1/holders/{d}"), "");
+        };
+        let more = match how {
+            "plain" => "90 26 254:17 / /data rw - ext4 /dev/vdb1 rw\n91 26 254:17 /sub /sub rw - ext4 /dev/vdb1 rw\n92 26 254:17 / /my\\040data rw - ext4 /dev/vdb1 rw\n",
+            // (A device number of its own.)
+            "btrfs" => "90 26 0:55 / /data rw - btrfs /dev/vdb1 rw\n",
+            "luks" => {
+                on("dm-0");
+                t.file("/sys/block/dm-0/dm/name", "data\n");
+                "90 26 253:0 / /data rw - ext4 /dev/mapper/data rw\n"
+            }
+            "md" => {
+                on("md0");
+                "90 26 253:0 / /data rw - ext4 /dev/md0 rw\n"
+            }
+            _ => {
+                zfs_answer_more(&mut runner, "zpool list -H -o name", "my tank\n");
+                let none = |p: &str, d: &str| {
+                    format!("  pool: {p}\n state: ONLINE\nconfig:\n\n\tNAME  STATE\n\t{p}  ONLINE\n\t  /dev/{d}  ONLINE\n\n")
+                };
+                runner = runner
+                    .with("zpool list -H -o name,altroot", "rpool\t-\nmy tank\t-\n")
+                    .with("zpool status -P", &(none("rpool", "vda3") + &none("my tank", "vdb1")));
+                "90 26 0:90 / /data rw - zfs my\\040tank rw\n"
+            }
+        };
+        let m = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+        t.file("/proc/self/mountinfo", m + more);
+        let sys = Sys::new(t.root(), Box::new(runner), true);
+        let os = crate::osrel::read(&sys);
+        let only: Vec<String> = only.iter().map(ToString::to_string).collect();
+        let v = crate::report::build_only(&sys, os.as_ref(), "2026-12-25T00:00:00Z", &only);
+        let said = |w: &&String| {
+            // (Nothing is on this vdb1, which is said where it stays.)
+            ["tank", "disks left out"].iter().any(|x| w.contains(x))
+        };
+        super::warning_texts(&v).iter().filter(said).cloned().collect::<Vec<String>>()
+    };
+    let data = "/data is on disks left out: not in the backup";
+    for how in ["btrfs", "luks", "md", "pool"] {
+        assert_eq!(text(how, &["vda"]), [data], "{how}");
+    }
+    assert_eq!(
+        text("plain", &["vda"]),
+        [r#"/data, "/my data" are on disks left out: not in the backup"#]
+    );
+    assert!(crate::report::warns_of_disks_left_out(data));
+    for how in ["plain", "luks", "md"] {
+        assert_eq!(text(how, &["vda", "vdb"]), [""; 0], "{how}");
+        assert_eq!(text(how, &[]), [""; 0], "{how}");
+    }
+    // Of a pool that stays, zpool's silence is said.
+    let w = text("pool", &["vda", "vdb"]);
+    assert!(w.iter().any(|w: &String| w.contains("zpool status my tank failed")), "{w:?}");
+}
+
+/// QA 22: what bko-backup left out is asked about with `--pools` too, which
+/// takes the disk of another pool out of the layout, and the answer is taken.
+#[test]
+fn what_was_left_out_is_asked_about_with_pools_too() {
+    let (src, runner) = zfs_root_tree();
+    let label = r#"{"version": 5000, "name": "tank", "state": 1, "txg": 9, "pool_guid": 900, "top_guid": 2, "guid": 2,
+        "vdev_children": 1, "vdev_tree": {"type": "disk", "id": 0, "guid": 2, "path": "/dev/vdb1", "ashift": 9}}"#;
+    zfs_more_disk(&src, "vdb", 16, Some(label));
+    let mut v = run(&src, true, runner);
+    v.at_mut(&["storage"]).unwrap().put("left_out", vec!["ZFS pool tank"]);
+    let vdb = std::fs::read(src.p("/dev/vdb")).unwrap();
+    let t = zfs_stale_rescue(&src, "rescue-left-out-pools", &vdb);
+    let about_vdc = |answer: &[&str]| -> Vec<String> {
+        let (p, _) = zfs_stale_plan(&v, &t, &[&["--pools", "rpool"], answer].concat());
+        p.into_iter().map(|p| p.text).filter(|t| t.contains("/dev/vdc")).collect()
+    };
+    let asked = about_vdc(&[]);
+    assert!(asked.len() == 1 && asked[0].contains("left it out: ZFS pool tank; "), "{asked:?}");
+    assert_eq!(about_vdc(&["--accept-empty", "/dev/vdc"]), [""; 0]);
+}
+
+/// An exported pool with the imported one's name isn't in bko-backup's list
+/// (its setup passes it over), so the question about the whole disk doesn't
+/// name it: it keeps its own, whatever is said to the other.
+#[test]
+fn an_old_pool_is_asked_about_beside_what_was_left_out() {
+    use crate::load::codes::ProblemCode::{OnlyCopy, ZfsStalePool};
+    let (src, mut v) = zfs_stale_dump(true);
+    v.at_mut(&["storage"]).unwrap().put("left_out", vec!["/data"]);
+    let vdb = std::fs::read(src.p("/dev/vdb")).unwrap();
+    let t = zfs_stale_rescue(&src, "rescue-left-out-old-pool", &vdb);
+    let (disk, pool) = (["--accept-empty", "/dev/vdd"], ["--accept-empty", "vdb1"]);
+    for (answers, asked) in [
+        (vec![], vec![ZfsStalePool, OnlyCopy]),
+        (disk.to_vec(), vec![ZfsStalePool]),
+        (pool.to_vec(), vec![OnlyCopy]),
+        ([disk, pool].concat(), vec![]),
+    ] {
+        let (p, _) = zfs_stale_plan(&v, &t, &answers);
+        let on_it = p.iter().filter(|p| p.str_field("target") == Some("vdd"));
+        assert_eq!(on_it.map(|p| p.code).collect::<Vec<_>>(), asked, "{answers:?}");
+    }
+}
+
+/// QA 22: a pool `tank` exported (GUID 900) on vdb, which --only-disk
+/// keeps, and another `tank` imported (GUID 555) on vdc, which it leaves
+/// out: the other goes with its disk, volume and mount, the exported one
+/// stays in the dump, and load doesn't make vdb anew unasked.
+#[test]
+fn a_same_named_pool_on_a_left_out_disk_is_another() {
+    use crate::load::codes::ProblemCode;
+    let label = |guid: u64, dev: &str, state: u32| {
+        format!(
+            r#"{{"version": 5000, "name": "tank", "state": {state}, "txg": 9, "pool_guid": {guid}, "top_guid": 2, "guid": 2,
+            "vdev_children": 1, "vdev_tree": {{"type": "disk", "id": 0, "guid": 2, "path": "/dev/{dev}", "ashift": 9}}}}"#
+        )
+    };
+    let (t, mut runner) = zfs_root_tree();
+    zfs_more_disk(&t, "vdb", 16, Some(&label(900, "vdb1", 1)));
+    zfs_more_disk(&t, "vdc", 32, Some(&label(555, "vdc1", 0)));
+    t.disk("zd0", "230:0", &[0u8; 8192], 512)
+        .file("/run/udev/data/b230:0", "S:zvol/tank/vm\n");
+    let mounts = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+    t.file("/proc/self/mountinfo", mounts + "90 1 0:90 / /tank rw - zfs tank rw\n");
+    zfs_answer_more(&mut runner, "zpool list -H -o name", "tank\n");
+    zfs_answer_more(&mut runner, "zpool get ", "\nguid\t777\t-\n");
+    let runner = runner
+        .with("zpool list -H -o name,altroot", "rpool\t-\ntank\t-\n")
+        .with(
+            "zpool status -P",
+            "  pool: rpool\n state: ONLINE\nconfig:\n\n\tNAME  STATE\n\trpool  ONLINE\n\t  /dev/vda3  ONLINE\n\n  \
+             pool: tank\n state: ONLINE\nconfig:\n\n\tNAME  STATE\n\ttank  ONLINE\n\t  /dev/vdc1  ONLINE\n",
+        )
+        .with("zpool get -H -p -o property,value,source all tank", "guid\t555\t-\n");
+    let sys = Sys::new(t.root(), Box::new(runner), true);
+    let os = crate::osrel::read(&sys);
+    let only = ["vda", "vdb"].map(String::from);
+    let v = crate::report::build_only(&sys, os.as_ref(), "2026-12-23T00:00:00Z", &only);
+    let all = |at: &[&str], key: &str| -> Vec<String> {
+        arr(&v, at).iter().map(|x| s(x, &[key]).to_string()).collect()
+    };
+    let zfs = |k: &'static str| ["storage", "zfs", k];
+    assert_eq!(all(&["storage", "zfs", "tools", "imported_pools"], "name"), ["rpool"]);
+    assert_eq!(all(&zfs("pools_from_labels"), "pool_guid"), ["777", "900"]);
+    assert_eq!(all(&["storage", "disks"], "name"), ["vda", "vdb"]);
+    assert!(!all(&["storage", "backup_sources"], "path").contains(&"/tank".to_string()));
+    let b = zfs_plan_onto(v, &[("vda", "sdq"), ("vdb", "sdr")], &[]);
+    let p = b.coded_problems().0;
+    let tank: Vec<_> = p.iter().filter(|p| p.text.contains("tank")).collect();
+    assert_eq!(tank.len(), 1, "{p:?}");
+    assert_eq!(tank[0].code, ProblemCode::ZfsNotImported);
+    assert_eq!(tank[0].str_field("guid"), Some("900"));
+}
+
 /// The place of the stale pool can't be read: not known isn't "not there",
 /// so it is asked about too (`zfs_stale_pool` with `unread`).
 #[test]
@@ -1376,6 +1590,61 @@ fn p5_in_place_a_stale_pool_on_luks_or_md_is_not_erased_unasked() {
     assert!(stale(&p).is_empty(), "{p:?}");
     // Its data 5 MiB in: the array's table stays, and the partition.
     assert!(stale(&zfs_stale_plan(&on_part(&vm5), &tm, &[]).0).is_empty());
+}
+
+/// Labels of another pool of the imported rpool's name, or rpool's own on a
+/// device that it no longer has, under an xfs that is there now: load's
+/// question about the pool alone (`--accept-empty`) would give the xfs up, and
+/// on another disk it wasn't made at all.  Refused, whatever is accepted.
+#[test]
+fn an_xfs_over_labels_of_rpool_is_refused() {
+    use crate::load::codes::ProblemCode;
+    use crate::probe::xfs;
+    for (guid, which) in [
+        (900, "a ZFS pool rpool that wasn't imported when the dump was made (the imported rpool is another)"),
+        (777, "ZFS pool rpool, which was imported without it when the dump was made"),
+    ] {
+        for (mounted, holds) in [(true, "is in use (xfs mounted at /srv)"), (false, "has the signature of xfs too")] {
+            let (t, mut runner) = zfs_root_tree();
+            zfs_answer_more(&mut runner, "zpool get ", "\nguid\t777\t-\n");
+            let label = format!(
+                r#"{{"version": 5000, "name": "rpool", "state": 0, "txg": 9, "pool_guid": {guid}, "top_guid": 2, "guid": 2,
+                "vdev_children": 1, "vdev_tree": {{"type": "disk", "id": 0, "guid": 2, "path": "/dev/vdb1", "ashift": 9}}}}"#
+            );
+            zfs_more_disk(&t, "vdb", 16, Some(&label));
+            let mut img = std::fs::read(t.p("/dev/vdb")).unwrap();
+            img[2048 * 512..2048 * 512 + 4096].copy_from_slice(&xfs::sample::image("srv")[..4096]);
+            t.disk("vdb", "254:16", &img, 512)
+                .partition("vdb", "vdb1", "254:17", 1, 2048, 16384, &img);
+            if mounted {
+                let m = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+                t.file("/proc/self/mountinfo", m + "90 26 254:17 / /srv rw - xfs /dev/vdb1 rw\n");
+            }
+            let v = run(&t, true, runner);
+            let why = format!("vdb1 has the labels of {which}, and {holds}");
+            // The dump says once that load refuses it, and marks it so.
+            let refuses = |w: &&str| {
+                w.starts_with("ZFS: ") && w.contains("vdb1") && w.contains("bko-holt load refuses this dump as it stands")
+            };
+            let warned = super::warning_texts(&v);
+            let warned = warned.iter().map(|w| &**w).filter(refuses).count();
+            let marked = v.arr_at(&["restore_refused"]).iter();
+            let marked = marked.filter_map(|r| r.get_str("text")).filter(refuses).count();
+            assert_eq!((warned, marked), (1, 1), "{why}");
+            let r = zfs_stale_rescue(&t, "rescue-under-xfs", &img);
+            for extra in [&[][..], &["--accept-empty", "vdb1"]] {
+                let in_place = zfs_stale_plan(&v, &r, extra).0;
+                let onto = zfs_plan_onto(v.clone(), &[("vda", "sdq"), ("vdb", "sdr")], extra);
+                assert!(onto.zfs_set_aside.is_empty(), "{why}");
+                for p in [in_place, onto.coded_problems().0] {
+                    let of_it = |p: &&crate::load::codes::Problem| p.text.starts_with(&why);
+                    let of_it: Vec<_> = p.iter().filter(of_it).map(|p| p.code).collect();
+                    assert_eq!(of_it, [ProblemCode::Other], "{p:?}");
+                    assert!(!p.iter().any(|p| p.code == ProblemCode::ZfsStalePool), "{p:?}");
+                }
+            }
+        }
+    }
 }
 
 /// zfs-6's other half: a hot spare's label on a device no imported pool

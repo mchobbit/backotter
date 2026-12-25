@@ -1,0 +1,2 @@
+/dev/vda2 / ext4 24856576 01bcf066-59b4-4bf3-a6cb-2fc06836a0fe
+/dev/vda1 /boot/efi vfat 307200 03F9-CE1D

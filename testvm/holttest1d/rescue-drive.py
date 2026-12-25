@@ -7,7 +7,7 @@ Usage: rescue-drive.py --socket PATH --ui plain|full --hostname NAME
                        --map SRC=TGT[,SRC=TGT...] --out DIR
                        [--restart COMMAND] [--rescue-bin PATH] [--timeout SECS]
                        [--target-size TGT=BYTES[,...]] [--backup-disk NAME]
-                       [--resume]
+                       [--resume] [--login-file FILE [--login-wrong]]
 
 PATH is img-boot.py's IMG_BOOT_RELAY socket: the console, which img-boot.py
 left at the root shell it started sshd from.  From that shell, with
@@ -33,7 +33,7 @@ as its row asks, Restore); --ui plain presses P on the first screen and
 answers plain mode's numbered questions.  It waits for "NAME is restored",
 or stops at a failure screen, a fault of the interpreter, or the timeout
 (--timeout, 3600 s for the restore).  Nothing it types is a secret on the
-screen: the password and the passphrase are checked never to be sent back.
+screen: the password, the passphrase and the login's are checked never to be sent back.
 
 --backup-disk NAME: the disk holding the backup (the repository's mount), which
 bko-rescue must say is not offered ("holds the backup being restored") and
@@ -42,6 +42,11 @@ restart (Restart to go on: Haiku, which sees new partitions only at boot) is
 answered as a person would, Restart pressed, and the exit is 3; then, after
 the restart, --resume drives the same flow to Resume's Go on (the Resume
 offer is required then, a second restart a failure) and on to Done.
+
+--login-file FILE: the repository is on a REST server that wants a login, whose
+password FILE holds: the "Log in to HOST" screen is required, before the
+backup password's.  With --login-wrong a wrong one is typed first, and the
+problem it ends in must offer Log in again, which is pressed.
 
 DIR gets transcript.txt (the plain text, or the screens it passed through,
 one after each step), profile.txt, version.txt and result.json ({ok, why,
@@ -370,6 +375,8 @@ class Flow:
         self.host = a.hostname
         self.password = a.password
         self.passphrase = a.passphrase
+        self.login = getattr(a, "login", "")
+        self.login_wrong = getattr(a, "login_wrong", False)
         self.map = a.map_pairs
         self.steps = []
         # --backup-disk: whether a Not offered line said it holds the backup.
@@ -402,7 +409,7 @@ class Flow:
                        % (self.a.backup_disk, not_offered(self.d.dump() if self.d.plain else self.d.screen.text())))
 
     def secrets_kept(self):
-        for s in (self.password, self.passphrase):
+        for s in (self.password, self.passphrase, self.login):
             if s and s.encode() in self.d.out:
                 raise Stop("a secret came back on the console")
 
@@ -416,6 +423,21 @@ class Flow:
             self.d.keys(*keys)
         raise Stop("no focus on %s after %d presses (focus: %s)" % (what, most, self.d.screen.focused()))
 
+    def password_full(self, login, what, backup=True):
+        """The server's password (LOGIN, when there is one), then the backup's (BACKUP)."""
+        d = self.d
+        if login:
+            d.wait("Type the server's password:", secs=120)
+            self.step(what)
+            d.type(login)
+            d.keys("Enter")
+        if not backup:
+            return
+        d.wait("The backup password", secs=120)
+        self.step("password")
+        d.type(self.password)
+        d.keys("Enter")
+
     def full(self):
         d = self.d
         d.wait("Which machine is this?", secs=120)
@@ -423,10 +445,19 @@ class Flow:
         host = re.compile(r"\(.\) %s\b" % re.escape(self.host))
         self.focus_to(lambda f: bool(host.match(f[0])), what="the machine %s" % self.host)
         d.keys("Enter")
-        d.wait("The backup password", secs=120)
-        self.step("password")
-        d.type(self.password)
-        d.keys("Enter")
+        if self.login and self.login_wrong:
+            self.password_full("not " + self.login, "login, a wrong one")
+            i = wait_any(d, ["Problem: no backups at that address", "Which backup?", "Tries so far"], 600)
+            if i != 0:
+                raise Stop("a wrong login didn't end in its problem: %s" % d.screen.text())
+            self.focus_to(lambda f: "Log in again" in f[0], keys=("Tab",), what="< Log in again >")
+            self.step("log in again")
+            d.keys("Enter")
+            d.gone("Problem:", secs=60)
+            # (The backup password typed before is kept: only the server's is asked again.)
+            self.password_full(self.login, "login", backup=False)
+        else:
+            self.password_full(self.login, "login")
         i = wait_any(d, ["Which backup?", "Tries so far", "Problem:"], 600)
         if i != 0:
             raise Stop("the password wasn't taken: %s" % d.screen.text())
@@ -612,6 +643,23 @@ class Flow:
             raise Stop("plain: no row for %s in %r" % (what, text[-800:]))
         return m[-1]
 
+    def password_plain(self, login, what, m, backup=True):
+        """The server's password (LOGIN, when there is one), then the backup's (BACKUP): the
+        mark before the last was typed."""
+        d = self.d
+        if login:
+            d.wait("Type the server's password, or press Enter alone for other choices:", secs=120, since=m)
+            self.step(what)
+            m = d.mark()
+            d.type(login, line=True)
+        if not backup:
+            return m
+        d.wait("Type the backup password, or press Enter alone for other choices:", secs=120, since=m)
+        self.step("password")
+        m = d.mark()
+        d.type(self.password, line=True)
+        return m
+
     def plain(self):
         d = self.d
         m = d.mark()
@@ -622,10 +670,19 @@ class Flow:
         n = self.plain_choose(r"(\d+)\) %s\b" % re.escape(self.host), m, "the machine %s" % self.host)
         m = d.mark()
         d.type(n, line=True)
-        d.wait("Type the backup password, or press Enter alone for other choices:", secs=120, since=m)
-        self.step("password")
-        m = d.mark()
-        d.type(self.password, line=True)
+        if self.login and self.login_wrong:
+            m = self.password_plain("not " + self.login, "login, a wrong one", m)
+            i = wait_any(d, ["Problem: no backups at that address", re.compile(r"Choose \[1(?:-\d+)?, b\]: "), "Tries so far"], 600, since=m)
+            if i != 0:
+                raise Stop("a wrong login didn't end in its problem: %s" % d.text[m:].decode(errors="replace")[-800:])
+            wait_any(d, [re.compile(r"Choose \[[^\]\n]*\]: ")], 60, since=m)
+            n = self.plain_choose(r"(?i)(\w+)\) log in again\b", m, "Log in again")
+            self.step("log in again")
+            m = d.mark()
+            d.type(n, line=True)
+            m = self.password_plain(self.login, "login", m, backup=False)
+        else:
+            m = self.password_plain(self.login, "login", m)
         i = wait_any(d, [re.compile(r"Choose \[1(?:-\d+)?, b\]: "), "Tries so far", "Problem:"], 600, since=m)
         if i != 0:
             raise Stop("the password wasn't taken: %s" % d.text[m:].decode(errors="replace")[-800:])
@@ -779,6 +836,8 @@ def main():
     ap.add_argument("--hostname", required=True)
     ap.add_argument("--password-file", required=True)
     ap.add_argument("--passphrase-file")
+    ap.add_argument("--login-file", help="the REST server's password: its login is asked for before the backup password")
+    ap.add_argument("--login-wrong", action="store_true", help="with --login-file: a wrong one first, then Log in again")
     ap.add_argument("--map", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--restart")
@@ -795,6 +854,7 @@ def main():
     a = ap.parse_args()
     a.password = open(a.password_file).read().strip("\n")
     a.passphrase = open(a.passphrase_file).read().strip("\n") if a.passphrase_file else ""
+    a.login = open(a.login_file).read().strip("\n") if a.login_file else ""
     a.map_pairs = [tuple(x.split("=", 1)) for x in a.map.split(",") if x]
     a.target_sizes = {k: int(v) for k, v in (x.split("=", 1) for x in a.target_size.split(",") if x)}
     os.makedirs(a.out, exist_ok=True)

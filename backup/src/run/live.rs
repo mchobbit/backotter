@@ -1,0 +1,884 @@
+//! The running machine as the run sequence's `Host` (Linux, as root): the
+//! lock, the namespace and the signals (Run step 0), automounts, the sweep
+//! and Solus's ESP (step 1), the target drive found by its file system's
+//! UUID and mounted in the namespace when the system hasn't, the busy
+//! checks, logind's inhibitor (step 2), the dump in-process (step 3), the
+//! other disks (step 4), the snapshots' facts, the btrfs snapshots, the
+//! listings and package marks (steps 6, 10: snap/) and the live tree
+//! (steps 8, 10).
+
+use super::{Host, Paths, Start, TargetRoom, busy};
+use crate::exit::{Exit, Stop};
+use crate::store::Machine;
+use crate::tree::{Plan, Setup, build, coverage, facts, others, prepare};
+use crate::{lock, ns, rootmeta, snap, special, sweep, tool};
+use bko_holt::json::{Obj, Value};
+use bko_holt::sys::Sys;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// Set by SIGTERM, SIGINT and SIGHUP (Run step 0).
+static STOP: AtomicBool = AtomicBool::new(false);
+
+const SIGHUP: i32 = 1;
+const SIGINT: i32 = 2;
+const SIGTERM: i32 = 15;
+
+const SIGKILL: i32 = 9;
+
+// SAFETY: signal(2) has this signature on Linux: a handler is
+// pointer-sized (SIG_DFL 0, SIG_ERR all ones).  kill(2), syncfs(2) and
+// getpid(2) take integers and no pointer; write(2) a buffer and its length.
+unsafe extern "C" {
+    fn signal(sig: std::os::raw::c_int, handler: usize) -> usize;
+    safe fn kill(pid: std::os::raw::c_int, sig: std::os::raw::c_int) -> std::os::raw::c_int;
+    safe fn syncfs(fd: std::os::raw::c_int) -> std::os::raw::c_int;
+    safe fn getpid() -> std::os::raw::c_int;
+    fn write(fd: std::os::raw::c_int, buf: *const u8, n: usize) -> isize;
+}
+
+extern "C" fn on_stop(sig: std::os::raw::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+    // A person waiting at a prompt, setup's or `stick repair`'s (a read of
+    // the terminal, which SA_RESTART would only start again): ended now, as the signal's default ends a
+    // program, the terminal's echo put back first.  Nothing is written
+    // while a prompt waits.
+    if crate::setup::ask::interrupted_at_prompt() {
+        const MSG: &[u8] = b"\nbko-backup: stopped at the prompt\n";
+        // SAFETY: write(2), signal(2), getpid(2) and kill(2) are
+        // async-signal-safe; MSG is a static buffer.  SIG is blocked while
+        // this handler runs, so it is delivered, with its default action,
+        // once the handler returns.
+        let _ = unsafe { write(2, MSG.as_ptr(), MSG.len()) };
+        // SAFETY: as above.
+        unsafe {
+            signal(sig, 0);
+        }
+        kill(getpid(), sig);
+        return;
+    }
+    // SAFETY: signal(2) is async-signal-safe; on_stop lives as long as the
+    // program.
+    unsafe {
+        signal(sig, on_stop as extern "C" fn(std::os::raw::c_int) as usize);
+    }
+}
+
+fn catch_signals() {
+    for sig in [SIGTERM, SIGINT, SIGHUP] {
+        // SAFETY: on_stop only stores to an atomic and calls signal(2).
+        unsafe {
+            signal(sig, on_stop as extern "C" fn(std::os::raw::c_int) as usize);
+        }
+    }
+}
+
+/// Where the run mounts the target drive when the system hasn't.
+pub const TARGET_DIR: &str = "/run/bko-backup/target";
+
+/// The machine.
+pub struct System {
+    paths: Paths,
+    /// The rescue sticks' machinery, made at its first use (after `start`:
+    /// in the namespace).  Before the lock and the namespace, so that its
+    /// mount goes first.
+    stick: Option<crate::stick::live::Live>,
+    lock: Option<lock::Lock>,
+    namespace: Option<ns::Namespace>,
+    tree: Option<build::Tree>,
+    /// The snapshots made (step 6), until step 10 takes them away.
+    snaps: snap::btrfs_live::Made,
+    zfs_snaps: snap::zfs_live::Made,
+    lvm_snaps: snap::lvm_live::Made,
+    /// The inhibitor (step 2), in a process group of its own, and the
+    /// write end of its standard input: it ends at EOF, however this
+    /// process ends (the end is close-on-exec, so no other child holds it).
+    awake: Option<(std::process::Child, std::process::ChildStdin)>,
+    /// Where the local target's file system is mounted (synced at the end).
+    target: Option<PathBuf>,
+    /// What the sweep left that the run reads live (`snap_facts`).
+    swept: sweep::Swept,
+}
+
+impl Default for System {
+    fn default() -> Self {
+        System {
+            paths: Paths::system(),
+            stick: None,
+            lock: None,
+            namespace: None,
+            tree: None,
+            snaps: snap::btrfs_live::Made::default(),
+            zfs_snaps: snap::zfs_live::Made::default(),
+            lvm_snaps: snap::lvm_live::Made::default(),
+            awake: None,
+            target: None,
+            swept: sweep::Swept::default(),
+        }
+    }
+}
+
+impl Drop for System {
+    fn drop(&mut self) {
+        if let Some(t) = &mut self.tree {
+            t.release();
+        }
+        let _ = self.snaps.release();
+        let _ = self.zfs_snaps.release();
+        if let Some((mut c, stdin)) = self.awake.take() {
+            drop(stdin);
+            // The whole group: systemd-inhibit and the shell it runs.
+            if let Ok(pid) = i32::try_from(c.id()) {
+                kill(-pid, SIGKILL);
+            }
+            let _ = c.wait();
+        }
+    }
+}
+
+/// The mount of the file system on device DEV (its node's `rdev`, and
+/// path) at its root, among TABLE: where it is and whether it is
+/// read-write.
+///
+/// The device number is the kernel's own; the source is only what the
+/// mount was given (a FUSE mount's is whatever its user chose, `-o
+/// fsname=/dev/sdb1`), so a match by the source alone is taken only for
+/// btrfs, which needs it (its device number is an anonymous `0:N`).  A
+/// mount that another covers is passed over: its path is the file system
+/// on top.  USABLE says whether the run can use a mount: its folders above
+/// closed to other users (`closed_above`; one that isn't could be moved
+/// while the run uses it) and the folder there on the drive (`on_drive`).
+/// None: the run mounts the drive itself instead.
+pub fn mounted_at(
+    table: &[bko_holt::mounts::Mount],
+    dev: &str,
+    rdev: (u32, u32),
+    usable: &dyn Fn(&bko_holt::mounts::Mount) -> bool,
+) -> Option<(String, bool)> {
+    let devno = format!("{}:{}", rdev.0, rdev.1);
+    table
+        .iter()
+        .filter(|m| m.root == "/" && (m.devno == devno || (m.source == dev && m.fstype == "btrfs")))
+        .filter(|m| !m.target.starts_with(ns::RUN_DIR) || m.target == TARGET_DIR)
+        .filter(|m| !bko_holt::mounts::hidden(table, m))
+        .find(|m| m.target == TARGET_DIR || usable(m))
+        .map(|m| (m.target.clone(), m.options.split(',').any(|o| o == "rw")))
+}
+
+/// Whether the folder at M's mount point, opened now, is on the device
+/// whose node's number is RDEV (the backup drive's), so that nothing is
+/// written to another file system.  A btrfs's folders have anonymous
+/// numbers of their own, a bcachefs's that of any of its disks: for these
+/// the mount table alone tells.
+fn on_drive(m: &bko_holt::mounts::Mount, rdev: u64) -> bool {
+    matches!(m.fstype.as_str(), "btrfs" | "bcachefs")
+        || std::fs::metadata(&m.target).is_ok_and(|f| f.dev() == rdev)
+}
+
+/// Whether every folder above the mount point AT (not AT itself, which the
+/// mount covers) is root's and no other user can write it: no one else can
+/// move AT.  (A drive mounted below /tmp or a user's folder is mounted
+/// again by the run, in its namespace.)  False too for a mount point that
+/// isn't UTF-8: AT, from the mount table, is another path (`exact`).
+pub fn closed_above(at: &Path) -> bool {
+    if !crate::tree::exact(&at.to_string_lossy()) {
+        return false;
+    }
+    let mut p = at.parent();
+    while let Some(d) = p {
+        let Ok(m) = std::fs::symlink_metadata(d) else {
+            return false;
+        };
+        if !m.is_dir() || m.uid() != 0 || m.mode() & 0o022 != 0 {
+            return false;
+        }
+        p = d.parent();
+    }
+    true
+}
+
+fn major(dev: u64) -> u32 {
+    u32::try_from(((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0xfff)).unwrap_or(u32::MAX)
+}
+
+fn minor(dev: u64) -> u32 {
+    u32::try_from(((dev >> 12) & 0xffff_ff00) | (dev & 0xff)).unwrap_or(u32::MAX)
+}
+
+impl Host for System {
+    fn paths(&self) -> &Paths {
+        &self.paths
+    }
+
+    fn start(&mut self, how: Start, say: &mut dyn FnMut(&str)) -> Result<(), Stop> {
+        if bko_holt::sys::euid() != 0 {
+            return Err(Stop::new(Exit::Refused, "not_root", "run it as root"));
+        }
+        if how == Start::Status {
+            let n = ns::enter().map_err(|e| Stop::new(Exit::Failed, "namespace_failed", e))?;
+            self.namespace = Some(n);
+            return Ok(());
+        }
+        let l = match lock::take(Path::new(lock::LOCK_DIR), lock::LOCK_FILE) {
+            Ok(Some(l)) => l,
+            Ok(None) => {
+                return Err(Stop::new(
+                    Exit::Deferred,
+                    "busy",
+                    format!(
+                        "another bko-backup run holds {}/{}",
+                        lock::LOCK_DIR,
+                        lock::LOCK_FILE
+                    ),
+                ));
+            }
+            Err(e) => return Err(Stop::new(Exit::Failed, "lock_failed", e)),
+        };
+        self.lock = Some(l);
+        let run = matches!(how, Start::Run { .. });
+        if run {
+            prepare::walk_automounts(say);
+        }
+        let n = ns::enter().map_err(|e| Stop::new(Exit::Failed, "namespace_failed", e))?;
+        say(&format!(
+            "in a private mount namespace ({}; init's {}), {} a tmpfs of its own",
+            n.id,
+            n.init,
+            n.run_dir.display()
+        ));
+        self.namespace = Some(n);
+        catch_signals();
+        Ok(())
+    }
+
+    fn sweep(&mut self, dry: bool, say: &mut dyn FnMut(&str)) -> Result<(), Stop> {
+        if dry {
+            say("dry run: a killed run's snapshots aren't swept");
+        } else {
+            let swept = sweep::sweep();
+            for s in &swept.removed {
+                say(&format!("swept a killed run's leftover: {s}"));
+            }
+            for s in &swept.left {
+                say(&format!("sweep: {s}"));
+            }
+            if !swept.failed.is_empty() {
+                return Err(Stop::new(
+                    Exit::Failed,
+                    "sweep_failed",
+                    format!(
+                        "a killed run's leftovers couldn't be removed: {}",
+                        swept.failed.join("; ")
+                    ),
+                ));
+            }
+            self.swept = swept;
+        }
+        prepare::solus_esp(say).map(|_| ())
+    }
+
+    fn databases(&mut self) -> Vec<crate::hook::db::Db> {
+        crate::hook::db::scan()
+    }
+
+    fn stop_flag(&self) -> Option<&'static AtomicBool> {
+        Some(&STOP)
+    }
+
+    fn now(&self) -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+    }
+
+    fn mount_target(
+        &mut self,
+        uuid: &str,
+        dry: bool,
+        say: &mut dyn FnMut(&str),
+    ) -> Result<Option<PathBuf>, Stop> {
+        if uuid.is_empty() || uuid.contains('/') || uuid.starts_with('.') {
+            return Err(Stop::new(
+                Exit::Usage,
+                "bad_config",
+                format!("config.json's target UUID {uuid:?}"),
+            ));
+        }
+        let link = Path::new("/dev/disk/by-uuid").join(uuid);
+        let Ok(dev) = std::fs::canonicalize(&link) else {
+            return Ok(None);
+        };
+        let Ok(m) = std::fs::metadata(&dev) else {
+            return Ok(None);
+        };
+        let dev_s = dev.display().to_string();
+        let mounts = || {
+            ns::read_lossy("/proc/thread-self/mountinfo")
+                .map(|t| bko_holt::mounts::parse_mountinfo(&t))
+                .map_err(|e| Stop::new(Exit::Failed, "target", format!("mountinfo: {e}")))
+        };
+        let table = mounts()?;
+        let usable = |t: &bko_holt::mounts::Mount| {
+            closed_above(Path::new(&t.target)) && on_drive(t, m.rdev())
+        };
+        if let Some((at, rw)) =
+            mounted_at(&table, &dev_s, (major(m.rdev()), minor(m.rdev())), &usable)
+        {
+            if !rw && !dry {
+                return Err(Stop::new(
+                    Exit::Failed,
+                    "target_read_only",
+                    format!("the backup drive ({dev_s}) is mounted read-only at {at}"),
+                ));
+            }
+            say(&format!("the backup drive {dev_s} is mounted at {at}"));
+            self.target = Some(PathBuf::from(&at));
+            return Ok(Some(PathBuf::from(at)));
+        }
+        crate::state::ensure_dir(Path::new(TARGET_DIR))
+            .map_err(|e| Stop::new(Exit::Failed, "target", e))?;
+        let opts = if dry {
+            "ro,nosuid,nodev,noexec"
+        } else {
+            "nosuid,nodev,noexec"
+        };
+        let o = tool::system(
+            "mount",
+            &["-o", opts, "--", &dev_s, TARGET_DIR],
+            Duration::from_secs(300),
+        )
+        .map_err(|e| Stop::new(Exit::Failed, "target", e))?;
+        if !o.ok() {
+            return Err(Stop::new(
+                Exit::Failed,
+                "target_mount_failed",
+                o.why(&tool::shown("mount", &["-o", opts, &dev_s, TARGET_DIR])),
+            ));
+        }
+        let own = mounts()?.into_iter().rev().find(|t| t.target == TARGET_DIR);
+        if own.is_none_or(|t| !on_drive(&t, m.rdev())) {
+            return Err(Stop::new(
+                Exit::Failed,
+                "target_mount_failed",
+                format!("{dev_s} was mounted at {TARGET_DIR}, but the folder there isn't on it"),
+            ));
+        }
+        say(&format!(
+            "the backup drive {dev_s} mounted at {TARGET_DIR} (in this run's namespace only)"
+        ));
+        self.target = Some(PathBuf::from(TARGET_DIR));
+        Ok(Some(PathBuf::from(TARGET_DIR)))
+    }
+
+    fn drive_facts(&mut self, uuid: &str) -> crate::system::DriveFacts {
+        let mut f = crate::drive::facts(Path::new("/"), uuid);
+        // No udev record of its type: the mount's own.
+        if f.fstype.is_none() {
+            if let (Some(at), Ok(info)) = (
+                self.target.as_ref().and_then(|p| p.to_str()),
+                ns::read_lossy("/proc/thread-self/mountinfo"),
+            ) {
+                f.fstype = bko_holt::mounts::parse_mountinfo(&info)
+                    .into_iter()
+                    .rev()
+                    .find(|m| m.target == at && m.root == "/")
+                    .map(|m| crate::drive::lsblk_type(&m.fstype))
+                    .filter(|t| !t.is_empty());
+            }
+        }
+        f
+    }
+
+    fn pin(&mut self, m: &Machine) -> Result<PathBuf, String> {
+        let at = self.paths.pin.clone();
+        m.pin(&at)
+    }
+
+    fn busy(&mut self) -> Vec<String> {
+        busy::busy()
+    }
+
+    fn hold_awake(&mut self, say: &mut dyn FnMut(&str)) {
+        let Some(inh) = tool::which("systemd-inhibit").or_else(|| tool::which("elogind-inhibit"))
+        else {
+            say(
+                "no systemd-inhibit or elogind-inhibit: nothing holds sleep off (an idle desktop's power manager could suspend the machine)",
+            );
+            return;
+        };
+        match tool::run(&inh, &["--list".into()], Duration::from_secs(30)) {
+            Ok(o) if o.ok() => {}
+            _ => {
+                say(&format!(
+                    "{} can't reach logind: nothing holds sleep off",
+                    inh.display()
+                ));
+                return;
+            }
+        }
+        // The shell reads its standard input, a pipe whose write end only
+        // this process holds: EOF ends it (and the inhibitor) however this
+        // process ends, a kill -9 included, with no PID to outlive.
+        let child = std::process::Command::new(&inh)
+            .args([
+                "--what=sleep:idle:handle-lid-switch",
+                "--mode=block",
+                "--who=bko-backup",
+                "--why=a backup is running",
+                "sh",
+                "-c",
+                "while read -r _; do :; done",
+                "bko-backup-awake",
+            ])
+            .env_clear()
+            .env("PATH", tool::PATH)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn();
+        match child {
+            Ok(mut c) => {
+                say(&format!(
+                    "holding sleep, idle and the lid switch off while this runs ({}, pid {})",
+                    inh.display(),
+                    c.id()
+                ));
+                if let Some(stdin) = c.stdin.take() {
+                    self.awake = Some((c, stdin));
+                } else {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+            Err(e) => say(&format!(
+                "{} didn't start ({e}): nothing holds sleep off",
+                inh.display()
+            )),
+        }
+    }
+
+    fn dump(&mut self, req: &bko_holt::DumpRequest) -> Result<String, bko_holt::DumpError> {
+        let text = bko_holt::dump_layout(req);
+        // One held back while LVs were active, which ended the dump.
+        if bko_holt::sys::stop_signal().is_some() {
+            STOP.store(true, Ordering::SeqCst);
+        }
+        text
+    }
+
+    fn special(&self) -> special::Live {
+        special::live()
+    }
+
+    fn blank(&mut self, dev: &str) -> bool {
+        crate::tree::blank::zeros(Path::new(dev))
+    }
+
+    fn others(&mut self, layout: &Value, setup: &Setup<'_>) -> Result<Vec<String>, Stop> {
+        let f = facts::gather().map_err(|e| Stop::new(Exit::Failed, "facts", e))?;
+        let (said, refused) = others::check(&coverage::recorded_disks(layout), setup, &f);
+        other_disk(&refused)?;
+        Ok(said)
+    }
+
+    fn root_meta(&self) -> Result<Value, String> {
+        rootmeta::root_meta(Path::new("/"))
+    }
+
+    fn build_tree(&mut self, plan: &Plan, say: &mut dyn FnMut(&str)) -> Result<PathBuf, Stop> {
+        let o = build::Options {
+            holt: self.paths.holt(),
+            ..build::Options::default()
+        };
+        let t = build::Tree::build(plan, &o, say)?;
+        let dir = t.dir.clone();
+        self.tree = Some(t);
+        Ok(dir)
+    }
+
+    fn release_tree(&mut self) -> Vec<String> {
+        self.tree
+            .take()
+            .map(|mut t| t.release())
+            .unwrap_or_default()
+    }
+
+    fn snap_facts(&mut self, layout: &Value, tree: &Plan) -> snap::Facts {
+        let mut zfs = snap::zfs_live::facts(&snap::zfs::wanted(&tree.entries));
+        zfs.held.clone_from(&self.swept.zfs_live);
+        snap::Facts {
+            btrfs: snap::btrfs::filesystems(layout)
+                .into_iter()
+                .map(|f| {
+                    let facts = snap::btrfs::Facts {
+                        usage: btrfs_usage(&f.uuid),
+                        carriers: carriers(&f.uuid),
+                        held: self.swept.btrfs_live.get(&f.uuid).cloned(),
+                    };
+                    (f.uuid, facts)
+                })
+                .collect(),
+            swap_files: swap_files(),
+            zfs,
+            lvm: snap::lvm_live::facts(&snap::lvm_vgs(layout, &tree.entries)),
+        }
+    }
+
+    fn take_snapshots(
+        &mut self,
+        sp: &snap::SnapPlan,
+        stamp: &str,
+        say: &mut dyn FnMut(&str),
+    ) -> Result<snap::Taken, Stop> {
+        // The watch from the first LVM snapshot made on.
+        self.lvm_snaps
+            .watch(sp.thin_stop_pct, snap::lvm_live::WATCH_EVERY);
+        // Every snapshot first (the views after the busy check: Run step
+        // 6), so the root's snapshot and that check are close together.
+        for (k, g) in sp.groups.iter().enumerate() {
+            match g {
+                snap::Group::Btrfs(p) => self.snaps.snap(k, p, stamp, say),
+                snap::Group::Zfs(p) => self.zfs_snaps.snap(p, stamp, say),
+                snap::Group::Lvm(p) => self.lvm_snaps.snap(p, stamp, say),
+            }
+            .map_err(|e| snapshot_failed(&e))?;
+        }
+        Ok(snap::Taken::default())
+    }
+
+    fn take_views(
+        &mut self,
+        sp: &snap::SnapPlan,
+        say: &mut dyn FnMut(&str),
+    ) -> Result<snap::Taken, Stop> {
+        let mut taken = snap::Taken::default();
+        let holt = self.paths.holt();
+        for g in &sp.groups {
+            match g {
+                snap::Group::Btrfs(p) => self.snaps.views(p, &mut taken),
+                snap::Group::Zfs(p) => self.zfs_snaps.views(p, &mut taken),
+                snap::Group::Lvm(p) => self.lvm_snaps.views(p, &holt, &mut taken),
+            }
+            .map_err(|e| snapshot_failed(&e))?;
+        }
+        let _ = say;
+        Ok(taken)
+    }
+
+    fn snapshots_left(&self) -> Vec<String> {
+        self.lvm_snaps.left()
+    }
+
+    fn still_ro(&mut self, from: &str) -> bool {
+        ns::read_lossy("/proc/thread-self/mountinfo").is_ok_and(|t| {
+            bko_holt::mounts::parse_mountinfo(&t)
+                .iter()
+                .rev()
+                .find(|m| m.target == from)
+                .is_some_and(|m| m.super_options.split(',').next() == Some("ro"))
+        })
+    }
+
+    fn release_snapshots(&mut self) -> Vec<String> {
+        let mut out = self.lvm_snaps.release();
+        out.extend(self.zfs_snaps.release());
+        out.extend(self.snaps.release());
+        out
+    }
+
+    fn watch_flag(&self) -> Option<&'static AtomicBool> {
+        Some(&snap::lvm_live::HALT)
+    }
+
+    fn snapshot_faults(&mut self) -> snap::lvm::Faults {
+        self.lvm_snaps.faults()
+    }
+
+    fn listing(&mut self, from: &str) -> Result<snap::listing::Listing, String> {
+        snap::listing::list(Path::new(from), snap::listing::LISTING_MAX)
+    }
+
+    fn package_marks(&mut self, paths: &[String]) -> std::collections::BTreeMap<String, String> {
+        snap::listing::package_marks(Path::new("/"), paths)
+    }
+
+    fn stick_media(&mut self) -> Option<&mut dyn crate::stick::Media> {
+        Some(
+            self.stick
+                .get_or_insert_with(crate::stick::live::Live::default),
+        )
+    }
+
+    fn target_room(&self) -> Option<TargetRoom> {
+        let at = self.target.as_ref()?.to_string_lossy();
+        let (size, free, _) = Sys::host().statvfs(&at)?;
+        Some(TargetRoom { size, free })
+    }
+
+    /// As bko-holt's dump reads them.
+    fn host_facts(&self) -> Value {
+        let sys = Sys::host();
+        let dmi = Obj::new().set(
+            "product_uuid",
+            sys.read_trim("/sys/class/dmi/id/product_uuid"),
+        );
+        let host = Obj::new()
+            .set("hostname", sys.read_trim("/proc/sys/kernel/hostname"))
+            .set("dmi", dmi);
+        Obj::new().set("host", host).build()
+    }
+
+    fn sync_target(&self) -> Option<String> {
+        use std::os::fd::AsRawFd;
+        let at = self.target.as_ref()?;
+        let synced = std::fs::File::open(at).and_then(|f| {
+            if syncfs(f.as_raw_fd()) == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+        synced.err().map(|e| {
+            format!(
+                "the backup drive at {} couldn't be synced: {e}",
+                at.display()
+            )
+        })
+    }
+}
+
+/// Ok when step 4's check of the other disks REFUSED nothing.
+fn other_disk(refused: &[String]) -> Result<(), Stop> {
+    if refused.is_empty() {
+        Ok(())
+    } else {
+        Err(Stop::new(Exit::Refused, "other_disk", refused.join("\n")))
+    }
+}
+
+/// A snapshot or a view that couldn't be made: exit 1, nothing saved.
+fn snapshot_failed(e: &str) -> Stop {
+    Stop::new(
+        Exit::Failed,
+        "snapshot_failed",
+        format!("{e}: nothing saved"),
+    )
+}
+
+/// A sysfs number.
+fn sys_u64(p: &Path) -> Option<u64> {
+    std::fs::read_to_string(p).ok()?.trim().parse().ok()
+}
+
+/// A mounted btrfs's room from `/sys/fs/btrfs/UUID` (raw bytes): its
+/// devices' sizes, less what its chunks hold, and its data chunks' free
+/// space.  None: something couldn't be read.
+fn btrfs_usage(uuid: &str) -> Option<snap::btrfs::Usage> {
+    let base = Path::new("/sys/fs/btrfs").join(uuid);
+    let mut size = 0u64;
+    for d in std::fs::read_dir(base.join("devices")).ok()? {
+        let d = d.ok()?;
+        size = size.checked_add(sys_u64(&d.path().join("size"))?.checked_mul(512)?)?;
+    }
+    let mut allocated = 0u64;
+    for k in ["data", "metadata", "system"] {
+        allocated = allocated.checked_add(sys_u64(
+            &base.join("allocation").join(k).join("disk_total"),
+        )?)?;
+    }
+    let data = base.join("allocation/data");
+    let data_free =
+        sys_u64(&data.join("disk_total"))?.saturating_sub(sys_u64(&data.join("disk_used"))?);
+    (size > 0).then_some(snap::btrfs::Usage {
+        size,
+        unallocated: size.saturating_sub(allocated),
+        data_free,
+    })
+}
+
+/// The block devices (kernel names) that carry UUID, probed (`blkid -c
+/// /dev/null`: the devices themselves, not a cache).  None: blkid
+/// couldn't tell.
+fn carriers(uuid: &str) -> Option<Vec<String>> {
+    let blkid = tool::which("blkid")?;
+    let o = tool::run(
+        &blkid,
+        &[
+            "-c".into(),
+            "/dev/null".into(),
+            "-o".into(),
+            "device".into(),
+            "-t".into(),
+            format!("UUID={uuid}"),
+        ],
+        Duration::from_secs(60),
+    )
+    .ok()?;
+    match o.end {
+        // 2: none found.
+        crate::rustic::exec::End::Exit(0 | 2) => {}
+        _ => return None,
+    }
+    o.stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let p = std::fs::canonicalize(l).ok()?;
+            p.file_name().map(|n| n.to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
+/// The active swap files (`/proc/swaps`'s `file` lines).
+fn swap_files() -> Vec<String> {
+    ns::read_lossy("/proc/swaps")
+        .unwrap_or_default()
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let name = w.next()?;
+            (w.next() == Some("file")).then(|| name.replace("\\040", " "))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_target_s_mount() {
+        let info = "\
+22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw
+40 22 8:17 /sub /mnt/sub rw shared:2 - ext4 /dev/sdb1 rw
+41 22 8:17 / /media/usb ro,relatime shared:3 - ext4 /dev/sdb1 ro
+42 22 0:45 / /media/b rw shared:4 - btrfs /dev/sdc1 rw
+";
+        let t = bko_holt::mounts::parse_mountinfo(info);
+        let yes = |_: &bko_holt::mounts::Mount| true;
+        assert_eq!(
+            mounted_at(&t, "/dev/sdb1", (8, 17), &yes),
+            Some(("/media/usb".into(), false))
+        );
+        assert_eq!(
+            mounted_at(&t, "/dev/sdc1", (8, 33), &yes),
+            Some(("/media/b".into(), true))
+        );
+        assert_eq!(mounted_at(&t, "/dev/sdd1", (8, 49), &yes), None);
+        // A mount point under a folder others can write: not taken.
+        assert_eq!(mounted_at(&t, "/dev/sdb1", (8, 17), &|_| false), None);
+    }
+
+    /// Where another mount covers the drive's, its path is the file system
+    /// on top: that mount is passed over, for one nothing covers or for
+    /// the run's own.
+    #[test]
+    fn a_covered_mount_is_passed_over() {
+        let at = |lines: &[&str]| {
+            let root = "22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw";
+            let info = [&[root], lines].concat().join("\n");
+            let t = bko_holt::mounts::parse_mountinfo(&info);
+            mounted_at(&t, "/dev/sdb1", (8, 17), &|_| true)
+        };
+        let found = |at: &str, rw: bool| Some((at.to_string(), rw));
+        let usb = "40 22 8:17 / /mnt/usb rw shared:2 - ext4 /dev/sdb1 rw";
+        assert_eq!(at(&[usb]), found("/mnt/usb", true));
+        // Another file system at the same place, or on a folder above it.
+        let over = "41 40 8:5 / /mnt/usb rw shared:3 - ext4 /dev/sda5 rw";
+        assert_eq!(at(&[usb, over]), None);
+        let above = "42 22 8:5 / /mnt rw shared:3 - ext4 /dev/sda5 rw";
+        assert_eq!(at(&[usb, above]), None);
+        // Beside it or below it: nothing covered.
+        let beside = "43 22 8:5 / /mnt/usb2 rw shared:3 - ext4 /dev/sda5 rw";
+        let below = "44 40 8:5 / /mnt/usb/x rw shared:3 - ext4 /dev/sda5 rw";
+        assert_eq!(at(&[usb, beside, below]), found("/mnt/usb", true));
+        // Mounted twice, one of them free: on top again, or elsewhere, read
+        // only there as it is.
+        let again = "45 42 8:17 / /mnt/usb rw shared:2 - ext4 /dev/sdb1 rw";
+        assert_eq!(at(&[usb, above, again]), found("/mnt/usb", true));
+        let free = "46 22 8:17 / /media/usb rw shared:2 - ext4 /dev/sdb1 rw";
+        assert_eq!(at(&[usb, over, free]), found("/media/usb", true));
+        let ro = "47 22 8:17 / /media/ro ro shared:2 - ext4 /dev/sdb1 rw";
+        assert_eq!(at(&[usb, over, ro]), found("/media/ro", false));
+        // A read-only mount that is covered stops nothing.
+        let ro_over = "48 47 8:5 / /media/ro rw shared:3 - ext4 /dev/sda5 rw";
+        assert_eq!(at(&[ro, ro_over]), None);
+        assert_eq!(at(&[ro, ro_over, free]), found("/media/usb", true));
+        // A folder of the drive's bound over it (the same device), or alone.
+        let bound = "49 40 8:17 /old /mnt/usb rw shared:2 - ext4 /dev/sdb1 rw";
+        assert_eq!(at(&[usb, bound]), None);
+        let folder = "50 22 8:17 /old /srv rw shared:2 - ext4 /dev/sdb1 rw";
+        assert_eq!(at(&[folder]), None);
+        assert_eq!(at(&[folder, usb]), found("/mnt/usb", true));
+        // btrfs, known by its source.
+        let btrfs = "51 22 0:45 / /mnt/usb rw shared:4 - btrfs /dev/sdb1 rw";
+        assert_eq!(at(&[btrfs]), found("/mnt/usb", true));
+        assert_eq!(at(&[btrfs, above]), None);
+    }
+
+    /// A FUSE mount that names the drive as its source isn't the drive
+    /// (nor is a tmpfs); fuseblk (ntfs-3g) is, by its device number.
+    #[test]
+    fn a_fuse_mount_named_for_the_drive() {
+        let info = "\
+22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw
+50 22 0:61 / /home/u/fake rw,nosuid,nodev shared:5 - fuse.sshfs /dev/sdb1 rw,user_id=1000
+51 22 0:62 / /home/u/fake2 rw,nosuid,nodev shared:6 - fuse /dev/sdb1 rw,user_id=1000
+53 22 0:63 / /srv/fake3 rw shared:8 - tmpfs /dev/sdb1 rw
+";
+        let t = bko_holt::mounts::parse_mountinfo(info);
+        let yes = |_: &bko_holt::mounts::Mount| true;
+        assert_eq!(mounted_at(&t, "/dev/sdb1", (8, 17), &yes), None);
+        let info = "\
+22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw
+52 22 8:17 / /media/ntfs rw shared:7 - fuseblk /dev/sdb1 rw,user_id=0
+";
+        let t = bko_holt::mounts::parse_mountinfo(info);
+        assert_eq!(
+            mounted_at(&t, "/dev/sdb1", (8, 17), &yes),
+            Some(("/media/ntfs".into(), true))
+        );
+    }
+
+    /// The folder opened has the drive's device number, but on a file
+    /// system with numbers of its own.
+    #[test]
+    fn the_folder_is_on_the_drive() {
+        let t = bko_holt::testutil::TempDir::new("bkob-on-drive");
+        let dev = std::fs::metadata(t.path()).unwrap().dev();
+        let mount = |fstype: &str, target: &Path| bko_holt::mounts::Mount {
+            target: target.display().to_string(),
+            fstype: fstype.into(),
+            ..Default::default()
+        };
+        assert!(on_drive(&mount("ext4", t.path()), dev));
+        assert!(!on_drive(&mount("ext4", t.path()), dev + 1));
+        assert!(!on_drive(&mount("ext4", &t.path().join("gone")), dev));
+        for own in ["btrfs", "bcachefs"] {
+            assert!(on_drive(&mount(own, t.path()), dev + 1), "{own}");
+        }
+    }
+
+    #[test]
+    fn folders_above_a_mount_point() {
+        // / and /proc are root's, closed to others.
+        assert!(closed_above(Path::new("/proc/self")));
+        // A mount point that isn't UTF-8: where it is isn't known.
+        assert!(!closed_above(Path::new("/proc/caf\u{fffd}")));
+        let t = bko_holt::testutil::TempDir::new("bkob-closed");
+        let d = t.path().join("open");
+        std::fs::create_dir(&d).unwrap();
+        std::fs::set_permissions(
+            &d,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o777),
+        )
+        .unwrap();
+        assert!(!closed_above(&d.join("mnt")));
+    }
+}

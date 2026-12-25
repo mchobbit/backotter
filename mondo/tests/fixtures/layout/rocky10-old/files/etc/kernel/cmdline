@@ -1,0 +1,1 @@
+root=UUID=645f7740-c2be-4858-b9a3-e994d4abc80a ro console=tty0 crashkernel=2G-64G:256M,64G-:512M resume=UUID=c8b07317-0f43-4b01-a9b5-6029e01b735f console=ttyS0,115200n8 

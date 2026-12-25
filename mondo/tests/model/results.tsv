@@ -1,0 +1,118 @@
+# What `layout` makes of the modelled records of each guest that has a dump (tier 1),
+# and of the real backups that came with one (tier 2).  Written by
+# `BKO_MONDO_WRITE=1 cargo test --lib layout::model`, which fails without that if it
+# isn't so any more.  right, wrong: guesses; gaps: other differences, each with a
+# reason in src/layout/judge.rs; those in brackets are without Mondo's log.
+# uncalibrated: the kinds of disks for which no real backup's records were held
+# against the model's yet, so that both could share a misreading of Mondo's source
+tier	guest	expect	result	right	wrong	gaps	uncalibrated
+1	debian12	made	made	6 (21)	0 (1)	176 (168)	-
+1	truenas25	os_unsupported	os_unsupported	-	-	-	zfs
+1	mx25	made	made	5 (21)	1 (1)	174 (166)	-
+1	debian13-4kn	made	made	3 (14)	1 (4)	203 (192)	-
+1	debian13	made	made	9 (24)	1 (2)	169 (160)	-
+1	debian13-stack	luks	luks	-	-	-	-
+1	debian13-hostile	luks	luks	-	-	-	-
+1	debian13-zfs	zfs	zfs	-	-	-	zfs
+1	proxmox9	os_unsupported	os_unsupported	-	-	-	zfs
+1	proxmox9-mirror	os_unsupported	os_unsupported	-	-	-	zfs
+1	ubuntu24-uefi	made	made	4 (15)	0 (2)	183 (174)	-
+1	ubuntu24-luks	luks	luks	-	-	-	-
+1	ubuntu24	zfs	zfs	-	-	-	zfs
+1	ubuntu26-uefi	made	made	3 (14)	1 (3)	183 (174)	-
+1	ubuntu26-luks	luks	luks	-	-	-	-
+1	ubuntu26-raid	md	md	-	-	-	-
+1	ubuntu26-zfs	zfs	zfs	-	-	-	zfs
+1	ubuntu26-zfsmirror	zfs	zfs	-	-	-	zfs
+1	mint22-ext4	made	made	4 (20)	2 (2)	176 (169)	-
+1	mint22	made	made	4 (19)	1 (1)	162 (152)	-
+1	zorin18-ext4	made	made	4 (20)	2 (2)	176 (169)	-
+1	zorin18	made	made	6 (21)	1 (1)	158 (148)	-
+1	neon24	made	made	3 (14)	1 (3)	188 (179)	-
+1	elementary8	made	made	3 (14)	1 (3)	554 (544)	-
+1	elementary8-luks	luks	luks	-	-	-	-
+1	devuan6	made	made	5 (20)	1 (2)	170 (162)	-
+1	kali	made	made	2 (16)	1 (3)	190 (180)	-
+1	rocky10-lvm	made	made	4 (16)	0 (3)	233 (220)	-
+1	rocky10	made	made	4 (19)	0 (0)	180 (167)	-
+1	rocky10-raid5	md	md	-	-	-	-
+1	fedora44	made	made	9 (26)	1 (1)	191 (175)	-
+1	fedora44-uefi	made	made	9 (23)	1 (3)	222 (206)	-
+1	fedora44-raid	md	md	-	-	-	-
+1	kinoite44	os_unsupported	os_unsupported	-	-	-	-
+1	arch	os_unsupported	os_unsupported	-	-	-	-
+1	pearos2611	os_unsupported	os_unsupported	-	-	-	-
+1	artix-s6	os_unsupported	os_unsupported	-	-	-	-
+1	artix-dinit	os_unsupported	os_unsupported	-	-	-	jfs
+1	alpine325	os_unsupported	os_unsupported	-	-	-	-
+1	cachyos	os_unsupported	os_unsupported	-	-	-	jfs
+1	cachyos-zfs	os_unsupported	os_unsupported	-	-	-	zfs
+1	void-musl	os_unsupported	os_unsupported	-	-	-	-
+1	void-zbm	os_unsupported	os_unsupported	-	-	-	zfs
+1	void-zbm-enc	os_unsupported	os_unsupported	-	-	-	zfs
+1	tumbleweed	os_unsupported	os_unsupported	-	-	-	-
+1	leap16	os_unsupported	os_unsupported	-	-	-	-
+1	mageia10	os_unsupported	os_unsupported	-	-	-	-
+1	pclinuxos	os_unsupported	os_unsupported	-	-	-	-
+1	pclinuxos-bios	os_unsupported	os_unsupported	-	-	-	-
+1	endeavouros-grub	os_unsupported	os_unsupported	-	-	-	-
+1	endeavouros	os_unsupported	os_unsupported	-	-	-	-
+1	manjaro	os_unsupported	os_unsupported	-	-	-	-
+1	biglinux	os_unsupported	os_unsupported	-	-	-	-
+1	garuda	os_unsupported	os_unsupported	-	-	-	-
+1	gentoo	os_unsupported	os_unsupported	-	-	-	-
+1	gentoo-systemd	os_unsupported	os_unsupported	-	-	-	-
+1	chimera	os_unsupported	os_unsupported	-	-	-	-
+1	chimera-zfs	os_unsupported	os_unsupported	-	-	-	zfs
+1	chimera-uefi	os_unsupported	os_unsupported	-	-	-	-
+1	anduinos2	os_unsupported	os_unsupported	-	-	-	-
+1	pop24	os_unsupported	os_unsupported	-	-	-	-
+1	solus49	os_unsupported	os_unsupported	-	-	-	-
+1	aerynos	os_unsupported	os_unsupported	-	-	-	-
+1	omarchy	os_unsupported	os_unsupported	-	-	-	-
+1	pikaos4	os_unsupported	os_unsupported	-	-	-	-
+1	pikaos4-luks	os_unsupported	os_unsupported	-	-	-	-
+1	slackware15	os_unsupported	os_unsupported	-	-	-	-
+1	slackware15-uefi	os_unsupported	os_unsupported	-	-	-	-
+1	vanilla3	os_unsupported	os_unsupported	-	-	-	-
+1	steamos3	os_unsupported	os_unsupported	-	-	-	-
+1	kdelinux	os_unsupported	os_unsupported	-	-	-	-
+1	gnomeos51	os_unsupported	os_unsupported	-	-	-	-
+1	gnomeos51-tpm	os_unsupported	os_unsupported	-	-	-	-
+1	uc24	os_unsupported	os_unsupported	-	-	-	-
+1	uc24-fde	os_unsupported	os_unsupported	-	-	-	-
+1	microos	os_unsupported	os_unsupported	-	-	-	-
+1	tinyhat64	os_unsupported	os_unsupported	-	-	-	-
+1	deepin25	os_unsupported	os_unsupported	-	-	-	-
+1	nixos2605	os_unsupported	os_unsupported	-	-	-	-
+1	guix15	os_unsupported	os_unsupported	-	-	-	-
+1	guix15-bios	os_unsupported	os_unsupported	-	-	-	-
+1	guix15-luks	os_unsupported	os_unsupported	-	-	-	-
+1	guix15-lvm	os_unsupported	os_unsupported	-	-	-	-
+1	guix15-zfs	os_unsupported	os_unsupported	-	-	-	-
+2	debian12	made	made	6 (21)	0 (1)	183 (175)	-
+2	debian13	made	made	9 (24)	1 (2)	176 (167)	-
+2	debian13-4kn	made	made	3 (14)	1 (4)	209 (198)	-
+2	debian13-hostile	luks	luks	-	-	-	-
+2	debian13-old	made	made	5 (0)	3 (0)	234 (0)	-
+2	debian13-sv	made	made	8 (23)	2 (3)	204 (184)	-
+2	devuan6	made	made	5 (20)	1 (2)	177 (169)	-
+2	elementary8	made	made	3 (15)	1 (3)	576 (566)	-
+2	endeavouros-grub	os_unsupported	os_unsupported	-	-	-	-
+2	fedora44	made	made	10 (27)	0 (0)	198 (182)	-
+2	fedora44-uefi	made	made	9 (23)	1 (3)	234 (218)	-
+2	kali	made	made	2 (17)	1 (3)	202 (192)	-
+2	kali-old-kernel	-	made	2 (14)	1 (6)	202 (192)	-
+2	mint22	made	made	4 (20)	1 (1)	173 (163)	-
+2	mint22-ext4	made	made	6 (23)	0 (0)	188 (180)	-
+2	mx25	made	made	5 (22)	1 (1)	185 (177)	-
+2	neon24	made	made	3 (14)	1 (3)	196 (187)	-
+2	rocky10-lvm	made	made	4 (16)	0 (4)	246 (232)	-
+2	rocky10-old	made	made	2 (17)	2 (2)	187 (174)	-
+2	rocky10-thinlvm	lvm_segment	lvm_segment	-	-	-	-
+2	ubuntu24-luks	luks	luks	-	-	-	-
+2	ubuntu24-uefi	made	made	4 (15)	0 (2)	194 (185)	-
+2	ubuntu26-raid	md	md	-	-	-	-
+2	ubuntu26-uefi	made	made	3 (14)	1 (3)	194 (185)	-
+2	zorin18	made	made	6 (21)	1 (1)	165 (155)	-
+2	zorin18-ext4	made	made	6 (22)	0 (0)	184 (176)	-

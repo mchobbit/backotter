@@ -1,0 +1,6 @@
+# LVM uses devices listed in this file.
+# Created by LVM command lvs pid 30469 at Thu Nov  5 14:19:16 2026
+# HASH=1755652737
+HOSTNAME=rocky10-lvm
+VERSION=1.1.5
+IDTYPE=devname IDNAME=/dev/vda3 DEVNAME=/dev/vda3 PVID=Opv0gf8lPn3dRyHpWIy9p3oQj1dNIkb9 PART=3

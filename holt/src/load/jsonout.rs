@@ -45,9 +45,10 @@ pub const NO_COMMIT_VAR: &str = "BKO_HOLT_NO_COMMIT";
 /// `open_stage` or `fit_per_disk` has it too); `wipe_secret`: load's
 /// `--wipe-secret` (e6ad44ee; any listing `stick_boot_default` has it);
 /// `ssh_key`: `--ssh-key` on load, luks-headers and snapshot-layout, and an
-/// sftp repository through rustic-bko's opendal:sftp (open question 49).
-/// And `loop_mounts`, which the image build asks for: a disk whose file
-/// system bko-store mounted through a loop device counts as mounted.
+/// sftp repository through rustic-bko's opendal:sftp (open question 49);
+/// `repo_file`: `--repo-file` on the same three (docs/design/bko-backup.md,
+/// BB12).  And `loop_mounts`, which the image build asks for: a disk whose
+/// file system bko-store mounted through a loop device counts as mounted.
 pub const FEATURES: &[&str] = &[
     "no_commit_env",
     "stop",
@@ -67,6 +68,7 @@ pub const FEATURES: &[&str] = &[
     "only_disk",
     "wipe_secret",
     "ssh_key",
+    "repo_file",
     "loop_mounts",
 ];
 
@@ -2580,6 +2582,7 @@ mod tests {
             ("only_disk", "--only-disk"),
             ("wipe_secret", "--wipe-secret"),
             ("ssh_key", "--ssh-key"),
+            ("repo_file", "--repo-file"),
         ] {
             assert!(FEATURES.contains(&feature), "{feature}");
             assert!(crate::load::VALUE_FLAGS.contains(&flag), "{flag}");
@@ -3096,6 +3099,43 @@ mod tests {
                 .any(|p| p.get_str("text").is_some_and(|t| t.starts_with("--ssh-key /k/ssh: "))),
             "{v:?}"
         );
+        // --repo-file: the file checked as a key file, then that it holds a
+        // rest-server's address; the plan names the file, never the address
+        // nor its login (crate::repofile).
+        let address = crate::repofile::tests::ADDRESS;
+        t.file("/k/url", format!("{address}\n"));
+        let mut a = base.to_vec();
+        a.extend(["--repo-file", "/k/url", "--password-file", "/k/0"]);
+        mode("/k/url", 0o644);
+        let v = plan(&l, &a, &s).1;
+        assert_eq!(unsafe_check(&v), ["mode"]);
+        mode("/k/url", 0o600);
+        let (_, v, err) = plan(&l, &a, &s);
+        assert_eq!(unsafe_check(&v), Vec::<String>::new());
+        assert!(!codes(&v).contains(&"repo_has_password".to_string()));
+        let all = format!("{}{err}", v.compact());
+        assert!(!all.contains("nas.local") && !all.contains("s3"), "{all}");
+        assert!(all.contains(r#"["BKO_REPO_FILE","/k/url"]"#), "{all}");
+        assert!(
+            v.get_str("text")
+                .unwrap()
+                .contains("export RUSTIC_REPOSITORY=\"$(cat /k/url)\""),
+            "{all}"
+        );
+        // By hand, restic reads its own variable.
+        let mut r = a.clone();
+        r.extend(["--archiver", "/opt/restic-bko"]);
+        let v = plan(&l, &r, &s).1;
+        let text = v.get_str("text").unwrap();
+        assert!(
+            text.contains("export RESTIC_REPOSITORY=\"$(cat /k/url)\"")
+                && !text.contains("RUSTIC_REPOSITORY"),
+            "{text}"
+        );
+        t.file("/k/url", "sftp://nas/bko\n");
+        mode("/k/url", 0o600);
+        let v = plan(&l, &a, &s).1;
+        assert_eq!(unsafe_check(&v), ["address"]);
         // A password in the repository's URL: refused, and nowhere in the
         // document (args, the commands, their reasons, text), nor on
         // standard error.

@@ -1,0 +1,78 @@
+ BackOtter rescue                                                     Repository
+                                                                                
+                                                                                
+  ┌────────────────────────── Log in to nas.local ───────────────────────────┐  
+  │                                                                          │  
+  │ lovelace's backups are on nas.local, which wants a login: the password   │  
+  │ of its user m.                                                           │  
+  │                                                                          │  
+  │ Type the server's password:                                              │  
+  │                                                                          │  
+  │ [                                                                  ]     │  
+  │                                                                          │  
+  │ This is the server's password, not the backup's: that one is asked for   │  
+  │ next.  It is kept in this session's memory only, and wiped when          │  
+  │ bko-rescue ends.                                                         │  
+  │                                                                          │  
+  │ Keyboard: English (US).  lovelace's backup doesn't say which layout it   │  
+  │ used.                                                                    │  
+  │                                                                          │  
+  │                   <  OK  >    < Keyboard >    < Back >                   │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+                                                                                
+                                                                                
+ Tab: next | Enter: OK | Esc: back                                              
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDdddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+D 0;1;7;30;47
+b 0;37;44
+d 0;30;47
+s 0;40
+ BackOtter rescue                                                     Repository
+                                                                                
+                                                                                
+  +-------------------------- Log in to nas.local ---------------------------+  
+  |                                                                          |  
+  | lovelace's backups are on nas.local, which wants a login: the password   |  
+  | of its user m.                                                           |  
+  |                                                                          |  
+  | Type the server's password:                                              |  
+  |                                                                          |  
+  | [                                                                  ]     |  
+  |                                                                          |  
+  | This is the server's password, not the backup's: that one is asked for   |  
+  | next.  It is kept in this session's memory only, and wiped when          |  
+  | bko-rescue ends.                                                         |  
+  |                                                                          |  
+  | Keyboard: English (US).  lovelace's backup doesn't say which layout it   |  
+  | used.                                                                    |  
+  |                                                                          |  
+  |                   <  OK  >    < Keyboard >    < Back >                   |  
+  +--------------------------------------------------------------------------+  
+                                                                                
+                                                                                
+ Tab: next | Enter: OK | Esc: back                                              

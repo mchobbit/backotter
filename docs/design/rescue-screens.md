@@ -376,6 +376,58 @@ rustic-bko repository), so typing is the fallback.
   old stick's folder is read read-only (backup-store.md's open question
   2; built 2026-12-10).
 
+### The backup drive
+
+A machine whose backups bko-backup keeps on a local drive is named by
+that drive's file system, not a path (bko-backup.md, "Targets and
+repository layout", 2026-12-22): its row's `repository.drive`.  Chosen on
+Machine, it goes to this step before the password.  The disks are
+scanned as for Type a location (read-only, nothing replayed) and the
+drive is looked for by its file system's UUID, else by its label and
+serial.  Found: no screen of its own, straight to the password, which
+names the disk:
+
+    lovelace's backups are on WD Elements 25A3, 4.00 TB, read without
+    being changed, in this folder:
+      /run/bko-store/tty1/sdb4/backotter/machines/0b7e3c52-.../repo
+
+"read without being changed" only when its mount is read-only; a drive
+mounted read-write before (from the shell) is said to be.  A drive found
+by its label and serial, its UUID not the one the stick names, says it
+may be a copy or a drive formatted since.  Back from the password is
+Machine.
+
+Not found, "The backup drive" says why, with < Look again > (the scan's
+mounts released and the disks looked at anew), < Type a location >,
+< Shell > and < Back > (Machine):
+
+- it isn't plugged in, or this computer can't read it (one its settings
+  give no disk's serial may be in a LUKS container they don't name, being
+  from before 2026-12-23: how to unlock one is added);
+- it is plugged in, but locked: the LUKS container its settings name is
+  here, its file system isn't.  How to unlock it, read-only, from the
+  shell, which comes back to a fresh look at the disks (the keyboard
+  offer first, as its passphrase is typed there):
+
+      lovelace's backups are on the drive labelled BKO (encrypted, ext4).
+      It is plugged in (/dev/sdb1), but locked.
+
+      To unlock it, choose Shell and type these, then its passphrase or
+      recovery key:
+        blockdev --setro /dev/sdb1
+        cryptsetup open --readonly /dev/sdb1 bko-sdb1
+
+  Unlocked so, its file system still not here (it is on an LVM volume,
+  which nothing on the stick starts by itself): how to start the group;
+- it is plugged in, but the machine's backups aren't on it where the
+  stick's settings say;
+- it is plugged in, but can't be mounted read-only (bko-store's reason);
+- it and copies of it (the same file system UUID) are plugged in, listed:
+  unplug all but the one to restore from (bko-rescue never guesses which
+  holds the newest backups);
+- several drives fit its label and serial;
+- this stick has no bko-store (no Look again).
+
 ## 2. Network
 
 Only when the repository isn't local and wired DHCP, tried before any
@@ -475,6 +527,28 @@ The screens say "your backups" and name the place.
   password kept again at once.  An empty field drops it: root's own keys
   only.  The path typed goes in the bug report's strip file; the key's
   bytes go nowhere else.  The keyboard offer comes before the password.
+
+### A server that wants a login
+
+Built 2026-12-22 (bko-backup.md, BB12).  A REST address with a user's name
+in it (`rest:https://NAME@nas.local/lovelace`: system.json's, or typed)
+gets a screen of its own before the backup password's: "Log in to
+nas.local", one unseen field, "Type the server's password:" (golden
+`app-rest-login`).
+
+- The address with the password in it (percent-encoded) is `repo-url` in
+  the session's directory (0600), one of the secret files: wiped at
+  bko-holt's `--wipe-secret` and when the session ends.  bko-holt gets its
+  path (`--repo-file`), rustic-bko its text in `RUSTIC_REPOSITORY`.  It is
+  never in an argument, a log, the bug report or on the stick, which keep
+  the address with the user's name only.
+- rustic-bko says no more of a refused login (401) than that nothing is
+  there, so it is `repo_not_found` ("no backups at that address"), whose
+  words name both, with < Log in again > (golden `app-problem-rest-login`).
+- An address without a user's name on a server that wants one ends in the
+  same problem, which says to type `NAME@` in it.  A typed address with a
+  password in it is still refused.
+- Another address drops the login.
 
 ### The keyboard offer
 
@@ -2353,6 +2427,16 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   `unread` (2026-12-22): "Erase what can't be read?", as `only_copy`'s.  A yes
   passes `--accept-empty DEV` from then on; Review plans again and lists
   it under Changes.  Not for a `dev` already accepted.
+- `only_copy` with `left_out` (QA 22): the backup says that bko-backup left
+  something out, and a disk this restore erases isn't blank.  One question
+  for each such disk ("Erase this disk?", the focus on No, Esc no): what
+  isn't in the backup, and that everything on the disk is erased.  A yes as
+  for the others, but asked again once another disk is chosen or one is left
+  out.
+- `zfs_not_imported` (QA 2): a plan problem, a ZFS pool that wasn't
+  imported when the backup was made.  Fix: < It may come back empty >,
+  which asks about that pool alone ("Restore without a pool?", the focus on
+  No, Esc no), naming it, its GUID and the device.  A yes as for the others.
 - `boot_area_missing` (2026-12-22): a plan problem, a boot area the backup
   has no copy of, as it couldn't be read or was too big to keep: an EFI
   system partition nothing mounted, a boot partition, or the boot code at a
@@ -2442,6 +2526,8 @@ bko-rescue's own, from its `rustic-bko snapshots` and sftp runs:
   its first plan).  Shown on Repository before the host key or a
   password.  Fix: Type a location (a copy on a disk or a REST server),
   Another machine; Shell, Report, Back.  No Try again.
+- `holt_no_login` (bko-backup.md, BB12): the same for a REST address with a
+  login and a bko-holt without `repo_file` in its api.
 
 ### With a fix: the disk is a little smaller
 

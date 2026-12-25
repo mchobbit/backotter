@@ -1,0 +1,689 @@
+//! Leftovers of a killed run (docs/design/bko-backup.md, Run step 1):
+//! snapshots a run made and didn't remove (SIGKILL, a power cut), found by
+//! their names and removed before anything else is made, each said and
+//! logged.  The names are this module's (BB8 makes them with `snap_name`):
+//!
+//! - ZFS: `DS@bko-backup-<stamp>` (`zfs destroy`, never `-r`);
+//! - LVM: an LV named `bko-backup-<stamp>.<n>` (`lv_name`; or
+//!   `bko-backup-<stamp>`), tagged `bko-backup`, a snapshot (it has an
+//!   origin) (`lvremove -y`);
+//! - btrfs: `/.bko-backup-snap/<stamp>/<subvolid>` at a file system's top
+//!   level (subvolid 5, mounted read-only in the namespace for the sweep,
+//!   writable only where there is something to sweep), each a
+//!   subvolume, then the empty folders.  `/.bko-backup-snap` and each
+//!   `<stamp>` must be root's, not writable by group or others (BB8 makes
+//!   them so), and no link: nobody else can change them while they are
+//!   walked.  They are walked by held descriptors, and each subvolume is
+//!   deleted by its name in its held folder (`BTRFS_IOC_SNAP_DESTROY`),
+//!   never by a path a link could lead elsewhere.
+//! - A hint's throwaway snapshot: `bko-holt ro-mount` makes a
+//!   device-mapper snapshot `bko-holt-<pid>-<tag>` over a loop device on
+//!   `/run/bko-holt/bko-holt-<pid>-<tag>.cow`, and lets the kernel remove
+//!   it (deferred remove) once its mount is made; a bko-holt killed in
+//!   between (the hint's timeout, the run killed) leaves it on the system,
+//!   holding its origin open.  One whose bko-holt is gone, that nothing
+//!   has open and whose table is a snapshot's is removed (`dmsetup
+//!   remove`), then a loop device on such a file, then the file.
+//!
+//! `<stamp>` is a run's (`store::log_stamp`, `YYYYMMDD-HHMMSS`, maybe
+//! `-N`); a name that isn't exactly so is never touched, so nothing the
+//! user made is.
+//!
+//! What another user can cause doesn't fail the run (it would turn the
+//! machine's backups off): a busy ZFS leftover (a process in its
+//! `.zfs/snapshot` automount) is left and its pool read live; a btrfs
+//! whose top level's root is open to other users, or whose
+//! `.bko-backup-snap` isn't a run's, is read live (`Swept::left`,
+//! `btrfs_live`, `zfs_live`).  The throwaways go before the LVs they may
+//! hold open.
+
+use crate::store::is_log_name;
+
+/// The prefix of every snapshot a run makes.
+pub const PREFIX: &str = "bko-backup-";
+/// The LVM tag on every LV a run makes.
+pub const LV_TAG: &str = "bko-backup";
+/// The folder at a btrfs file system's top level that holds a run's
+/// snapshots.
+pub const BTRFS_DIR: &str = ".bko-backup-snap";
+
+/// A run's snapshot name for STAMP.
+pub fn snap_name(stamp: &str) -> String {
+    format!("{PREFIX}{stamp}")
+}
+
+/// Whether NAME is a run's snapshot name.
+pub fn is_ours(name: &str) -> bool {
+    name.strip_prefix(PREFIX).is_some_and(is_log_name)
+}
+
+/// The name of a run's Nth LVM snapshot (LV names are per volume group,
+/// and one VG may hold several of the run's snapshots).
+pub fn lv_name(stamp: &str, n: usize) -> String {
+    format!("{PREFIX}{stamp}.{n}")
+}
+
+/// Whether NAME is a run's LVM snapshot name: `lv_name`'s, or a plain
+/// `snap_name`.
+pub fn is_our_lv(name: &str) -> bool {
+    match name.rsplit_once('.') {
+        Some((stem, n)) => {
+            is_ours(stem)
+                && !n.is_empty()
+                && n.len() <= 4
+                && n.bytes().all(|b| b.is_ascii_digit())
+                && (n == "0" || !n.starts_with('0'))
+        }
+        None => is_ours(name),
+    }
+}
+
+/// The run's ZFS snapshots in `zfs list -H -t snapshot -o name`'s OUT (each
+/// line a name as it is: ZFS allows spaces in one, at its end too).
+pub fn zfs_leftovers(out: &str) -> Vec<String> {
+    out.lines()
+        .filter(|l| {
+            l.split_once('@')
+                .is_some_and(|(ds, snap)| !ds.is_empty() && !ds.contains('@') && is_ours(snap))
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// `lvs`'s arguments for `lv_leftovers`.
+pub const LVS_ARGS: &[&str] = &[
+    "--noheadings",
+    "--separator",
+    "|",
+    "-o",
+    "vg_name,lv_name,lv_tags,origin",
+];
+
+/// The run's LVs (`VG/LV`) in OUT, `lvs LVS_ARGS`'s.
+pub fn lv_leftovers(out: &str) -> Vec<String> {
+    out.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.trim().split('|').map(str::trim).collect();
+            let [vg, lv, tags, origin] = f.as_slice() else {
+                return None;
+            };
+            (!vg.is_empty()
+                && is_our_lv(lv)
+                && tags.split(',').any(|t| t == LV_TAG)
+                && !origin.is_empty())
+            .then(|| format!("{vg}/{lv}"))
+        })
+        .collect()
+}
+
+/// The pid in a name `bko-holt-<pid>-<tag>` (a device-mapper device's,
+/// or with `.cow`, a file's), when it is one.
+pub fn holt_pid(name: &str) -> Option<u32> {
+    let (pid, tag) = name.strip_prefix("bko-holt-")?.split_once('-')?;
+    (!pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && !tag.is_empty())
+        .then(|| pid.parse().ok())
+        .flatten()
+}
+
+/// `dmsetup info`'s arguments for `stale_dm`.
+pub const DM_INFO_ARGS: &[&str] = &[
+    "info",
+    "-c",
+    "--noheadings",
+    "--separator",
+    "|",
+    "-o",
+    "name,open",
+];
+
+/// The devices in `dmsetup info DM_INFO_ARGS`'s OUT that a killed
+/// `bko-holt ro-mount` left: named `bko-holt-<pid>-<tag>`, open nowhere,
+/// their pid not ALIVE.
+pub fn stale_dm(out: &str, alive: &dyn Fn(u32) -> bool) -> Vec<String> {
+    out.lines()
+        .filter_map(|l| {
+            let (name, open) = l.trim().split_once('|')?;
+            let pid = holt_pid(name)?;
+            (open.trim() == "0" && !alive(pid)).then(|| name.to_string())
+        })
+        .collect()
+}
+
+/// Whether `dmsetup table`'s OUT is one snapshot target's.
+pub fn is_snapshot_table(out: &str) -> bool {
+    let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
+    matches!(lines.as_slice(), [l] if l.split_whitespace().nth(2) == Some("snapshot"))
+}
+
+/// Where bko-holt keeps a throwaway snapshot's file (holt's `RUN_DIR`).
+pub const HOLT_RUN_DIR: &str = "/run/bko-holt";
+
+/// `losetup`'s arguments for `stale_loops`.
+pub const LOSETUP_ARGS: &[&str] = &["-n", "-l", "--raw", "-O", "NAME,BACK-FILE"];
+
+/// The loop devices in `losetup LOSETUP_ARGS`'s OUT on a file
+/// `HOLT_RUN_DIR/bko-holt-<pid>-<tag>.cow` (maybe deleted) whose pid isn't
+/// ALIVE.
+pub fn stale_loops(out: &str, alive: &dyn Fn(u32) -> bool) -> Vec<String> {
+    out.lines()
+        .filter_map(|l| {
+            let (dev, file) = l.trim().split_once(' ')?;
+            let file = file.trim().trim_end_matches(" (deleted)");
+            let name = file
+                .strip_prefix(HOLT_RUN_DIR)?
+                .strip_prefix('/')?
+                .strip_suffix(".cow")?;
+            let pid = holt_pid(name).filter(|_| !name.contains('/'))?;
+            (dev.starts_with("/dev/loop") && !alive(pid)).then(|| dev.to_string())
+        })
+        .collect()
+}
+
+/// What a sweep did, each line said and logged; and what it couldn't.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Swept {
+    pub removed: Vec<String>,
+    /// What couldn't be removed and fails the run.
+    pub failed: Vec<String>,
+    /// What is left, said, that doesn't fail the run: the file system or
+    /// pool it is on is read live instead (`btrfs_live`, `zfs_live`).
+    pub left: Vec<String>,
+    /// btrfs file systems (UUID, lower case) the run reads live, why: the
+    /// top level open to other users, or a `.bko-backup-snap` there that
+    /// isn't a run's (an ordinary user can't turn the backups off).
+    pub btrfs_live: std::collections::BTreeMap<String, String>,
+    /// ZFS pools the run reads live, why: a leftover snapshot that is busy
+    /// (a user's process in its `.zfs/snapshot` automount).
+    pub zfs_live: std::collections::BTreeMap<String, String>,
+}
+
+#[cfg(target_os = "linux")]
+pub use linux::{holt_snapshots, sweep};
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::{
+        BTRFS_DIR, DM_INFO_ARGS, HOLT_RUN_DIR, LOSETUP_ARGS, LVS_ARGS, Swept, holt_pid,
+        is_snapshot_table, lv_leftovers, stale_dm, stale_loops, zfs_leftovers,
+    };
+    use crate::ns::sys;
+    use crate::store::is_log_name;
+    use crate::tool;
+    use std::collections::BTreeSet;
+    use std::fs::File;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::Path;
+    use std::time::Duration;
+
+    const T: Duration = Duration::from_secs(300);
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    const O_NOFOLLOW: i32 = 0o100_000;
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+    const O_NOFOLLOW: i32 = 0o400_000;
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    const O_DIRECTORY: i32 = 0o40_000;
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+    const O_DIRECTORY: i32 = 0o200_000;
+
+    /// Removes every leftover, in this process's namespace (call
+    /// `ns::enter` first: the btrfs top levels are mounted there, under
+    /// `/run/bko-backup/sweep`).
+    pub fn sweep() -> Swept {
+        let mut s = Swept::default();
+        zfs(&mut s);
+        // A killed bko-holt's throwaway holds the LV snapshot it replayed
+        // open: removed before the LVs.
+        holt_snapshots(&mut s);
+        lvm(&mut s);
+        btrfs(&mut s);
+        s
+    }
+
+    fn zfs(s: &mut Swept) {
+        if tool::which("zfs").is_none() {
+            return;
+        }
+        let out = match tool::system("zfs", &["list", "-H", "-t", "snapshot", "-o", "name"], T) {
+            Ok(o) if o.ok() => o,
+            Ok(o) => {
+                // No pool imported: nothing to sweep.
+                if !o.stderr.contains("no datasets available") && !o.stdout.trim().is_empty() {
+                    s.failed.push(o.why("zfs list -t snapshot"));
+                }
+                return;
+            }
+            Err(e) => return s.failed.push(e),
+        };
+        for snap in zfs_leftovers(&out.stdout) {
+            match tool::system("zfs", &["destroy", &snap], T) {
+                Ok(o) if o.ok() => s.removed.push(format!("ZFS snapshot {snap}")),
+                // Busy: something holds it (a user's process in its
+                // `.zfs/snapshot` automount, which the run can't unmount):
+                // its pool is read live until it is gone.
+                Ok(o) if o.stderr.contains("busy") => {
+                    let pool = crate::tree::sources::pool_of(&snap).to_string();
+                    s.left.push(format!(
+                        "ZFS snapshot {snap} is busy (something holds it, as a process in its .zfs/snapshot folder does): left; the pool {pool} is read live until it is gone"
+                    ));
+                    s.zfs_live.entry(pool).or_insert_with(|| {
+                        format!(
+                            "a run's leftover snapshot {snap} is busy and couldn't be destroyed"
+                        )
+                    });
+                }
+                Ok(o) => s.failed.push(o.why(&format!("zfs destroy {snap}"))),
+                Err(e) => s.failed.push(e),
+            }
+        }
+    }
+
+    fn lvm(s: &mut Swept) {
+        if tool::which("lvs").is_none() {
+            return;
+        }
+        let out = match tool::system("lvs", LVS_ARGS, T) {
+            Ok(o) if o.ok() => o,
+            Ok(o) => return s.failed.push(o.why("lvs")),
+            Err(e) => return s.failed.push(e),
+        };
+        for lv in lv_leftovers(&out.stdout) {
+            // Never SIGKILLed (lvremove may hold a device suspended).
+            match tool::system_term_only("lvremove", &["-y", &lv], T) {
+                Ok(o) if o.ok() => s.removed.push(format!("LVM snapshot {lv}")),
+                Ok(o) => s.failed.push(o.why(&format!("lvremove -y {lv}"))),
+                Err(e) => s.failed.push(e),
+            }
+        }
+    }
+
+    /// Each btrfs file system the namespace has mounted, once: its
+    /// top level mounted, its leftovers deleted, unmounted.
+    fn btrfs(s: &mut Swept) {
+        let Ok(info) = crate::ns::read_lossy("/proc/thread-self/mountinfo") else {
+            return;
+        };
+        let mut seen = BTreeSet::new();
+        let mounts: Vec<_> = bko_holt::mounts::parse_mountinfo(&info)
+            .into_iter()
+            .filter(|m| {
+                m.fstype == "btrfs"
+                    && m.source.starts_with("/dev/")
+                    && !m.target.starts_with("/run/bko-backup/")
+                    && seen.insert(m.devno.clone())
+            })
+            .collect();
+        if mounts.is_empty() {
+            return;
+        }
+        let base = Path::new("/run/bko-backup/sweep");
+        for (n, m) in mounts.iter().enumerate() {
+            let dir = base.join(n.to_string());
+            if let Err(e) = private_dirs(&dir) {
+                s.failed.push(format!("{}: {e}", dir.display()));
+                continue;
+            }
+            let d = dir.to_string_lossy().into_owned();
+            let args = [
+                "-t",
+                "btrfs",
+                "-o",
+                "ro,subvolid=5,nodev,nosuid,noexec,noatime",
+                "--",
+                m.source.as_str(),
+                d.as_str(),
+            ];
+            match tool::system("mount", &args, T) {
+                Ok(o) if o.ok() => {
+                    top_level(&d, &m.source, s);
+                    if let Err(e) = sys::umount2(&d, sys::MNT_DETACH) {
+                        s.failed.push(format!("{d}: {e}"));
+                    }
+                }
+                Ok(o) => s.failed.push(o.why(&tool::shown("mount", &args))),
+                Err(e) => s.failed.push(e),
+            }
+            let _ = std::fs::remove_dir(&dir);
+        }
+        let _ = std::fs::remove_dir(base);
+    }
+
+    fn fd_path(f: &File) -> String {
+        format!("/proc/self/fd/{}", f.as_raw_fd())
+    }
+
+    /// DIR and the folders above it up to `/run/bko-backup` made 0700
+    /// (the BB5 review: where the sweep mounts a top level is root's and
+    /// closed to every other user), each checked so, never through a link.
+    fn private_dirs(dir: &Path) -> Result<(), String> {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| e.to_string())?;
+        let mut at = Some(dir);
+        while let Some(d) = at.filter(|d| d.starts_with("/run/bko-backup/sweep")) {
+            let m = std::fs::symlink_metadata(d).map_err(|e| e.to_string())?;
+            if !m.is_dir() || m.uid() != 0 || m.mode() & 0o077 != 0 {
+                return Err(format!(
+                    "{} isn't a folder of root's closed to others (owner {}, mode {:o})",
+                    d.display(),
+                    m.uid(),
+                    m.mode() & 0o7777
+                ));
+            }
+            at = d.parent();
+        }
+        Ok(())
+    }
+
+    /// NAME in the folder DIR holds, opened as a directory, never through a
+    /// link; None when it isn't there.
+    fn open_in(dir: &File, name: &str) -> std::io::Result<Option<File>> {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_DIRECTORY | O_NOFOLLOW)
+            .open(format!("{}/{name}", fd_path(dir)))
+        {
+            Ok(f) => Ok(Some(f)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether F is a directory of root's that only root can change.
+    fn roots_alone(f: &File) -> bool {
+        f.metadata()
+            .is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)
+    }
+
+    /// The names in the folder F holds.
+    fn names(f: &File) -> Vec<String> {
+        std::fs::read_dir(fd_path(f))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// TOP's `.bko-backup-snap/<stamp>/<subvolid>` subvolumes deleted
+    /// (TOP mounted read-only, made writable only when there is one, and
+    /// the folders are root's alone), then the folders, when nothing else
+    /// is in them.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the top level, its folder, each run's, each snapshot"
+    )]
+    fn top_level(top: &str, source: &str, s: &mut Swept) {
+        let top_dir = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_DIRECTORY | O_NOFOLLOW)
+            .open(top)
+        {
+            Ok(f) => f,
+            Err(e) => return s.failed.push(format!("{source}: its top level: {e}")),
+        };
+        // What another user can do there turns that file system's
+        // snapshots off (read live, said), never the run.
+        let uuid = sys::fs_uuid(top_dir.as_raw_fd())
+            .ok()
+            .map(|u| u.to_ascii_lowercase());
+        let hold = |s: &mut Swept, why: String| {
+            s.left
+                .push(format!("{source}: {why}: left alone; read live"));
+            match &uuid {
+                Some(u) => {
+                    s.btrfs_live.entry(u.clone()).or_insert(why);
+                }
+                None => s
+                    .failed
+                    .push(format!("{source}: its UUID couldn't be read")),
+            }
+        };
+        if !roots_alone(&top_dir) {
+            let why = top_dir.metadata().map_or_else(
+                |e| format!("its top level can't be read ({e})"),
+                |m| {
+                    format!(
+                        "its top level's root directory is open to other users (owner {}, mode {:o}): the run's /{BTRFS_DIR} there could be changed by them",
+                        m.uid(),
+                        m.mode() & 0o7777
+                    )
+                },
+            );
+            hold(s, why);
+        }
+        let snaps = match open_in(&top_dir, BTRFS_DIR) {
+            Ok(Some(f)) => f,
+            Ok(None) => return,
+            Err(e) => {
+                return hold(
+                    s,
+                    format!("its /{BTRFS_DIR} isn't a directory ({e}), so not a run's"),
+                );
+            }
+        };
+        if !roots_alone(&snaps) {
+            return hold(
+                s,
+                format!(
+                    "its /{BTRFS_DIR} isn't root's alone (owned by root, not writable by group or others), so not a run's"
+                ),
+            );
+        }
+        if let Err(e) = sys::mount(
+            None,
+            top,
+            None,
+            sys::MS_REMOUNT | sys::MS_BIND | sys::MS_NOSUID | sys::MS_NODEV | sys::MS_NOEXEC,
+            None,
+        ) {
+            s.failed.push(format!(
+                "{source}: its top level can't be made writable to sweep it: {e}"
+            ));
+            return;
+        }
+        for name in names(&snaps) {
+            let run = match open_in(&snaps, &name) {
+                Ok(Some(f)) if is_log_name(&name) && roots_alone(&f) => f,
+                _ => {
+                    s.left.push(format!(
+                        "{source}: /{BTRFS_DIR}/{name} isn't a run's (a folder of root's alone): left alone"
+                    ));
+                    continue;
+                }
+            };
+            for id in names(&run) {
+                let subvol = !id.is_empty()
+                    && id.bytes().all(|b| b.is_ascii_digit())
+                    && matches!(open_in(&run, &id), Ok(Some(f)) if f.metadata().is_ok_and(|m| m.ino() == 256));
+                if !subvol {
+                    s.failed.push(format!(
+                        "{source}: /{BTRFS_DIR}/{name}/{id} isn't a run's snapshot: left alone"
+                    ));
+                    continue;
+                }
+                match sys::snap_destroy(run.as_raw_fd(), &id) {
+                    Ok(()) => s.removed.push(format!(
+                        "btrfs snapshot /{BTRFS_DIR}/{name}/{id} on {source}"
+                    )),
+                    Err(e) => s.failed.push(format!(
+                        "{source}: /{BTRFS_DIR}/{name}/{id} can't be deleted: {e}"
+                    )),
+                }
+            }
+            drop(run);
+            let _ = std::fs::remove_dir(format!("{}/{name}", fd_path(&snaps)));
+        }
+        drop(snaps);
+        if std::fs::remove_dir(format!("{}/{BTRFS_DIR}", fd_path(&top_dir))).is_ok() {
+            s.removed.push(format!("/{BTRFS_DIR} on {source}"));
+        }
+    }
+
+    /// Whether process PID is there.
+    fn alive(pid: u32) -> bool {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    /// A killed `bko-holt ro-mount`'s device-mapper snapshots, loop devices
+    /// and files (the sweep's, and a run's release before it removes its
+    /// LVs: such a throwaway holds the LV snapshot it replayed open).
+    pub fn holt_snapshots(s: &mut Swept) {
+        if tool::which("dmsetup").is_some() {
+            match tool::system("dmsetup", DM_INFO_ARGS, T) {
+                Ok(o) if o.ok() => {
+                    for name in stale_dm(&o.stdout, &alive) {
+                        let snapshot = tool::system("dmsetup", &["table", &name], T)
+                            .is_ok_and(|t| t.ok() && is_snapshot_table(&t.stdout));
+                        if !snapshot {
+                            continue;
+                        }
+                        match tool::system("dmsetup", &["remove", &name], T) {
+                            Ok(o) if o.ok() => s.removed.push(format!(
+                                "device-mapper snapshot {name} (a killed bko-holt ro-mount's)"
+                            )),
+                            Ok(o) => s.failed.push(o.why(&format!("dmsetup remove {name}"))),
+                            Err(e) => s.failed.push(e),
+                        }
+                    }
+                }
+                // No device-mapper (no dm module loaded): nothing to sweep.
+                Ok(_) | Err(_) => {}
+            }
+        }
+        if tool::which("losetup").is_some() {
+            if let Ok(o) = tool::system("losetup", LOSETUP_ARGS, T) {
+                for dev in stale_loops(&o.stdout, &alive) {
+                    match tool::system("losetup", &["-d", &dev], T) {
+                        Ok(o) if o.ok() => s
+                            .removed
+                            .push(format!("loop device {dev} (a killed bko-holt ro-mount's)")),
+                        Ok(o) => s.failed.push(o.why(&format!("losetup -d {dev}"))),
+                        Err(e) => s.failed.push(e),
+                    }
+                }
+            }
+        }
+        let Ok(dir) = std::fs::read_dir(HOLT_RUN_DIR) else {
+            return;
+        };
+        for e in dir.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let stale = name
+                .strip_suffix(".cow")
+                .and_then(holt_pid)
+                .is_some_and(|p| !alive(p));
+            if stale && e.file_type().is_ok_and(|t| t.is_file()) {
+                match std::fs::remove_file(e.path()) {
+                    Ok(()) => s.removed.push(format!(
+                        "{HOLT_RUN_DIR}/{name} (a killed bko-holt ro-mount's)"
+                    )),
+                    Err(x) => s.failed.push(format!("{HOLT_RUN_DIR}/{name}: {x}")),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names() {
+        assert_eq!(snap_name("20261216-101500"), "bko-backup-20261216-101500");
+        assert!(is_ours("bko-backup-20261216-101500"));
+        assert!(is_ours("bko-backup-20261216-101500-2"));
+        for n in [
+            "bko-backup-",
+            "bko-backup-x",
+            "bko-backup-20261216",
+            "my-bko-backup-20261216-101500",
+            "bko-backup-20261216-101500-x",
+        ] {
+            assert!(!is_ours(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn zfs_list() {
+        let out = "rpool/ROOT/void@bko-backup-20261216-101500\n\
+                   rpool/home@bko-backup-20261216-101500\n\
+                   rpool/home@autosnap_2026-12-16\n\
+                   rpool/home@bko-backup-latest\n\
+                   rpool/home@bko-backup-20261216-101500@x\n\
+                   rpool/My Data@bko-backup-20261216-101500\n\
+                   rpool/ odd @bko-backup-20261216-101500\n\
+                   rpool/home@bko-backup-20261216-101500 \n";
+        assert_eq!(
+            zfs_leftovers(out),
+            [
+                "rpool/ROOT/void@bko-backup-20261216-101500",
+                "rpool/home@bko-backup-20261216-101500",
+                "rpool/My Data@bko-backup-20261216-101500",
+                "rpool/ odd @bko-backup-20261216-101500"
+            ]
+        );
+    }
+
+    #[test]
+    fn holt_leftovers() {
+        assert_eq!(holt_pid("bko-holt-1234-xfs-home"), Some(1234));
+        for n in [
+            "bko-holt-",
+            "bko-holt-12",
+            "bko-holt-x-y",
+            "bko-holt-12-",
+            "luks-x",
+        ] {
+            assert_eq!(holt_pid(n), None, "{n}");
+        }
+        let alive = |p: u32| p == 7;
+        let info =
+            "bko-holt-5-xfs|0\nbko-holt-6-ext4|1\nbko-holt-7-xfs|0\nluks-abc|0\nbko-holt-x-y|0\n";
+        assert_eq!(stale_dm(info, &alive), ["bko-holt-5-xfs"]);
+        assert!(is_snapshot_table("0 16384 snapshot 253:0 7:7 N 8\n"));
+        assert!(!is_snapshot_table("0 16384 linear 8:1 0\n"));
+        assert!(!is_snapshot_table(""));
+        let lo = "/dev/loop7 /run/bko-holt/bko-holt-5-xfs.cow (deleted)\n\
+                  /dev/loop8 /run/bko-holt/bko-holt-7-xfs.cow\n\
+                  /dev/loop9 /var/lib/x.img\n\
+                  /dev/loop10 /run/bko-holt/sub/bko-holt-5-x.cow\n";
+        assert_eq!(stale_loops(lo, &alive), ["/dev/loop7"]);
+    }
+
+    #[test]
+    fn lvs() {
+        let out = "  vg|root||\n\
+                   \x20 vg|bko-backup-20261216-101500|bko-backup|root\n\
+                   \x20 vg|bko-backup-20261216-101501|other|root\n\
+                   \x20 vg|bko-backup-20261216-101502|bko-backup,x|\n\
+                   \x20 vg|snap1|bko-backup|root\n\
+                   \x20 vg|bko-backup-20261216-101500.3|bko-backup|home\n\
+                   \x20 vg|bko-backup-20261216-101500.03|bko-backup|home\n";
+        assert_eq!(
+            lv_leftovers(out),
+            [
+                "vg/bko-backup-20261216-101500",
+                "vg/bko-backup-20261216-101500.3"
+            ]
+        );
+        assert_eq!(
+            lv_name("20261216-101500", 2),
+            "bko-backup-20261216-101500.2"
+        );
+        assert!(is_our_lv("bko-backup-20261216-101500-2.0"));
+        for n in [
+            "bko-backup-20261216-101500.",
+            "bko-backup-20261216-101500.x",
+            "bko-backup-20261216-101500.12345",
+            "bko-backup-x.1",
+            "home.1",
+        ] {
+            assert!(!is_our_lv(n), "{n}");
+        }
+    }
+}

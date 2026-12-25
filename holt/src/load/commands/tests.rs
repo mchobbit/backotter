@@ -7647,6 +7647,30 @@ fn mount_restore_boot_close() {
     let sb = built(&["--repo", "sftp://bko@nas.local:2222/srv/bko/l", "--password-file", "/run/pw", "--ssh-key", "/run/k"]);
     let sr = text(sb.stage(Stage::Restore));
     assert!(sr.contains(&format!("RUSTIC_STRICT_EXIT=true OPENDAL_ENDPOINT=ssh://nas.local:2222 OPENDAL_ROOT=/srv/bko/l OPENDAL_KNOWN_HOSTS_STRATEGY=strict OPENDAL_USER=bko OPENDAL_KEY=/run/k rustic-bko -P {} --repository opendal:sftp --password-file /run/pw --no-progress restore ", crate::load::archprofile::path())), "{sr}");
+    // --repo-file (crate::repofile): no repository in any argument or
+    // script, the file's path in the variables of every archiver step and
+    // of no other; else the restore is --repo's.
+    let fb = built(&["--repo-file", "/run/url", "--password-file", "/run/pw"]);
+    let fc = fb.stage(Stage::Restore);
+    let fr = text(fc);
+    assert!(
+        !fr.contains("--repository") && !fr.contains("rest:"),
+        "{fr}"
+    );
+    assert_eq!(
+        fr.replace("BKO_REPO_FILE=/run/url ", ""),
+        r.replace("--repository /srv/repo ", "").replace(
+            "of /srv/repo,",
+            &format!("of {},", crate::repofile::STANDS_FOR)
+        )
+    );
+    assert!(fr.contains(&format!("RUSTIC_STRICT_EXIT=true BKO_REPO_FILE=/run/url rustic-bko -P {} --password-file /run/pw --no-progress restore ", crate::load::archprofile::path())), "{fr}");
+    for c in fc {
+        let named = c
+            .env
+            .contains(&("BKO_REPO_FILE".to_string(), "/run/url".to_string()));
+        assert_eq!(named, c.archiver, "{}", c.shell());
+    }
     // The archiver's thread cap (archcap.rs): its variables in every
     // archiver step's, after the sftp ones; none without it, nor with 0.
     assert!(!r.contains("BKO_ARCHIVER_THREADS") && !r.contains("GOMAXPROCS"), "{r}");
@@ -11532,6 +11556,28 @@ fn keystore_only_where_the_backup_leaves_it_out() {
     let k = plan(&keys, &["--key-file", "rpool=/root/rpool.key"]);
     assert!(!text(k.stage(Stage::Format)).contains("/run/bko-holt/keystore"));
     assert_eq!(k.problems, b.problems);
+}
+
+/// ZFS allows spaces in a volume's name; udev's link to it has `+` for
+/// each.  The volume is made in assemble, before the LUKS on it, and both
+/// that and the open stage wait for that link.
+#[test]
+fn a_zvol_with_a_space_in_its_name_is_found_by_its_link() {
+    let j = zfsmirror_json()
+        .replace("/dev/zvol/rpool/keystore", "/dev/zvol/rpool/my+keys")
+        .replace("rpool/keystore", "rpool/my keys");
+    let b = zfsmirror_built(&j, &[("vda", "sdq"), ("vdb", "sdr")]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let node = "/dev/zvol/rpool/my+keys".to_string();
+    assert!(b.made.contains(&("zd0".to_string(), node)), "{:?}", b.made);
+    let a = text(b.stage(Stage::Assemble));
+    let at = |s: &str| a.find(s).unwrap_or_else(|| panic!("no {s} in {a}"));
+    let made = at("-o encryption=off 'rpool/my keys'\n");
+    let wait = at("[ -b /dev/zvol/rpool/my+keys ]");
+    let luks = at("cryptsetup open /dev/zvol/rpool/my+keys ");
+    assert!(made < wait && wait < luks, "{a}");
+    let o = text(b.stage(Stage::Open));
+    assert!(o.contains("[ -b /dev/zvol/rpool/my+keys ]"), "{o}");
 }
 
 #[test]

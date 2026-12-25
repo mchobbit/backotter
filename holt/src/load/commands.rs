@@ -11482,7 +11482,7 @@ impl Builder<'_> {
         let opts = crate::mounts::unescape(&s(e, "options").unwrap_or_default());
         let root = match last_value(&opts, "subvol=") {
             Some(v) => format!("/{}", v.trim_start_matches('/')),
-            None if opts.split(',').any(|o| o.starts_with("subvolid=")) => return None,
+            None if last_value(&opts, "subvolid=").is_some() => return None,
             None => "/".to_string(),
         };
         layout

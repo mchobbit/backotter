@@ -54,7 +54,8 @@ docs/os-branches.md first, and follow them.
 - Branch: os/<name>, cut from <BASE: origin/main, or a named branch/commit>,
   in its own worktree ~/git/backotter-os-<name>. Work only there. Never
   commit to main, og1/* or og2/*, never run sync-hosts.sh, never take the
-  farm claim. Commit under the lock CLAUDE.md gives; don't push unless I ask.
+  farm claim. Commit under the lock CLAUDE.md gives; push
+  os/<name> by its push rule.
 - Where it stands: <WHAT EXISTS: design doc, bootstrap scripts, rehearsal
   result, known gaps — or "nothing yet">.
 - Install target: <the ISO and its sha256, the layout (ESP, LUKS or not,

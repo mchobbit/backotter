@@ -11,9 +11,26 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   never commits to `main` (see "Two controllers"); if you cannot tell which
   machine you are on, ask. The forks (restic, rustic, rustic_core) commit on
   their branch `backotter` (main machine only).
-- Never push unless the user asks. Exception, once the user has agreed to the
-  branch flow: a second controller pushes its own `og1/<YYYYMMDD>`,
-  `og2/<YYYYMMDD>` or `rg1/<YYYYMMDD>` branch (never `main`, never `--force`).
+- Push when you think it's appropriate, without asking (user, 2026-12-25), in
+  accordance with the best practices at
+  https://gitmore.io/resources/checklists/git-workflow-standards-checklist
+  Here that means:
+  - Push finished commits soon, and any branch with new commits at least daily.
+    A commit of unfinished work says WIP.
+  - Before pushing `main` or a fork's `backotter`: fetch, merge what is new, and
+    have the tests of what changed pass. A push takes every commit on the
+    branch, other sessions' too: look at `git log origin/main..main` first.
+  - Never push secrets (the forks are public). Read the staged diff before
+    committing; if a secret gets out, tell the user at once so it's revoked.
+  - Never force-push `main` or a branch that others use, and never rewrite pushed
+    commits. A fork's `backotter`, rebased onto a release, is force-pushed only
+    when the user asks. On a branch of your own: `--force-with-lease`.
+  - Where the checklist and this file differ, this file stands: commits go
+    straight on `main` on the main machine, with no pull requests, and merges
+    are `--no-ff`. A named procedure's own limits on pushing stand too.
+  - A second controller pushes only its own `og1/<YYYYMMDD>`, `og2/<YYYYMMDD>`
+    or `rg1/<YYYYMMDD>` branch and the branches its sessions made (`fix/...`,
+    `feat/...`, `os/...`), never `main`, never with `--force`.
 - The checkout is shared with other sessions. Run `git status` first, stage only
   your own hunks (explicit pathspecs, `git add -p`, or `git apply --cached`),
   and never revert, stash, reset or commit another session's uncommitted work.
@@ -185,7 +202,7 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   docs/os-branches.md (user, 2026-12-12).
 - An OS branch commits only to itself (never `main`, `og1/*`, `og2/*`, `rg1/*`, never
   the forks), merges `origin/main` in at each day's start (clean merges
-  only), and is pushed only when the user asks. It never runs
+  only), and is pushed by the push rule in "Repo and git". It never runs
   `testvm/sync-hosts.sh`, takes the farm claim, publishes images or adds
   guests; it tests from a `~/backotter-work/<name>-wt` copy.
 - It merges when the OS passes the gate in docs/os-branches.md; the main

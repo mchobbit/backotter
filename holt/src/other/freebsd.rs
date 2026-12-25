@@ -786,6 +786,7 @@ pub fn report_only(
         .map(|m| m.file.clone())
         .filter(|f| f != "/")
         .collect();
+    crate::report::warn_left_out(sys, &gone);
     // (nullfs from below a mount left out, and mounts below those, until
     // there are no more.)
     loop {

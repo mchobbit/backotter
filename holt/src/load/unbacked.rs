@@ -40,7 +40,8 @@
 //!     (`stale_pool_problems`, audit list A entry 6; review-today P-5);
 //!   - a ZFS pool that wasn't imported when the dump was made, nor another
 //!     of its name: a plan problem, `zfs_not_imported`, unless
-//!     `--accept-empty` names one of its devices (`pool_not_imported`);
+//!     `--accept-empty` names one of its devices (`pool_not_imported`); with
+//!     something else on one of them, no answer takes it;
 //!   - on an own-tree system, a whole other disk none of the tree is on: a
 //!     plan problem, as `SteamOS`'s (the user's call of 2026-12-03,
 //!     docs/design/steamos.md), with `--leave-out-disk` to leave it
@@ -2067,8 +2068,11 @@ impl Builder<'_> {
     /// Pool NAME of label record P, which wasn't imported when the dump was
     /// made (WHY), nor was another of its name: a plan problem unless
     /// --accept-empty names one of its devices, then a note; a destroyed one
-    /// too.  Nothing is made on its devices, so status's close check doesn't
-    /// look for its label there (`Built::zfs_set_aside`).
+    /// too.  With no way through where a device of it has something else on it
+    /// (`report::pool_device_taken`): the answer would give that up too, and
+    /// what to do about it the dump says.  Nothing is made on its devices, so
+    /// status's close check doesn't look for its label there
+    /// (`Built::zfs_set_aside`).
     pub(crate) fn pool_not_imported(&mut self, p: &Value, name: &str, why: &str) {
         let on: Vec<String> = p
             .get("member_devices")
@@ -2078,6 +2082,10 @@ impl Builder<'_> {
             .filter_map(Value::as_str)
             .map(str::to_string)
             .collect();
+        if crate::report::pool_device_taken(&self.layout.v, &on).is_some() {
+            self.problems.push(why.to_string());
+            return;
+        }
         let devs = on.join(", ");
         let asked: Vec<String> = on
             .iter()

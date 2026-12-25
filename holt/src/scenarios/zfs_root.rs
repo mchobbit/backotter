@@ -966,6 +966,76 @@ fn a_pool_not_imported_comes_back_empty_when_told() {
     }
 }
 
+/// `dump --only-disk` says once which mounts it leaves out, by their own disk,
+/// through an array or a LUKS container, or in a pool, and nothing else of
+/// them: not that zpool gives no answer about a pool that isn't in the dump,
+/// for which load would refuse it.
+#[test]
+fn only_disk_says_which_mounts_it_leaves_out() {
+    let text = |how: &str, only: &[&str]| {
+        let (t, mut runner) = zfs_root_tree();
+        let label = r#"{"version": 5000, "name": "my tank", "state": 0, "txg": 9, "pool_guid": 900, "top_guid": 2, "guid": 2,
+            "vdev_children": 1, "vdev_tree": {"type": "disk", "id": 0, "guid": 2, "path": "/dev/vdb1", "ashift": 9}}"#;
+        zfs_more_disk(&t, "vdb", 16, (how == "pool").then_some(label));
+        let on = |d: &str| {
+            t.disk(d, "253:0", &[0; 4096], 512)
+                .file(&format!("/sys/block/{d}/slaves/vdb1"), "")
+                .file(&format!("/sys/block/vdb/vdb1/holders/{d}"), "");
+        };
+        let more = match how {
+            "plain" => "90 26 254:17 / /data rw - ext4 /dev/vdb1 rw\n91 26 254:17 /sub /sub rw - ext4 /dev/vdb1 rw\n92 26 254:17 / /my\\040data rw - ext4 /dev/vdb1 rw\n",
+            // (A device number of its own.)
+            "btrfs" => "90 26 0:55 / /data rw - btrfs /dev/vdb1 rw\n",
+            "luks" => {
+                on("dm-0");
+                t.file("/sys/block/dm-0/dm/name", "data\n");
+                "90 26 253:0 / /data rw - ext4 /dev/mapper/data rw\n"
+            }
+            "md" => {
+                on("md0");
+                "90 26 253:0 / /data rw - ext4 /dev/md0 rw\n"
+            }
+            _ => {
+                zfs_answer_more(&mut runner, "zpool list -H -o name", "my tank\n");
+                let none = |p: &str, d: &str| {
+                    format!("  pool: {p}\n state: ONLINE\nconfig:\n\n\tNAME  STATE\n\t{p}  ONLINE\n\t  /dev/{d}  ONLINE\n\n")
+                };
+                runner = runner
+                    .with("zpool list -H -o name,altroot", "rpool\t-\nmy tank\t-\n")
+                    .with("zpool status -P", &(none("rpool", "vda3") + &none("my tank", "vdb1")));
+                "90 26 0:90 / /data rw - zfs my\\040tank rw\n"
+            }
+        };
+        let m = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+        t.file("/proc/self/mountinfo", m + more);
+        let sys = Sys::new(t.root(), Box::new(runner), true);
+        let os = crate::osrel::read(&sys);
+        let only: Vec<String> = only.iter().map(ToString::to_string).collect();
+        let v = crate::report::build_only(&sys, os.as_ref(), "2026-12-25T00:00:00Z", &only);
+        let said = |w: &&String| {
+            // (Nothing is on this vdb1, which is said where it stays.)
+            ["tank", "disks left out"].iter().any(|x| w.contains(x))
+        };
+        super::warning_texts(&v).iter().filter(said).cloned().collect::<Vec<String>>()
+    };
+    let data = "/data is on disks left out: not in the backup";
+    for how in ["btrfs", "luks", "md", "pool"] {
+        assert_eq!(text(how, &["vda"]), [data], "{how}");
+    }
+    assert_eq!(
+        text("plain", &["vda"]),
+        [r#"/data, "/my data" are on disks left out: not in the backup"#]
+    );
+    assert!(crate::report::warns_of_disks_left_out(data));
+    for how in ["plain", "luks", "md"] {
+        assert_eq!(text(how, &["vda", "vdb"]), [""; 0], "{how}");
+        assert_eq!(text(how, &[]), [""; 0], "{how}");
+    }
+    // Of a pool that stays, zpool's silence is said.
+    let w = text("pool", &["vda", "vdb"]);
+    assert!(w.iter().any(|w: &String| w.contains("zpool status my tank failed")), "{w:?}");
+}
+
 /// QA 22: what bko-backup left out is asked about with `--pools` too, which
 /// takes the disk of another pool out of the layout, and the answer is taken.
 #[test]

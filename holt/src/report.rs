@@ -27,7 +27,10 @@ pub use sources::{
 };
 pub(crate) use zfs::idle_pool_warnings;
 use zfs::zfs_json;
-pub use zfs::{parse_zpool_status_text, warns_of_unimported_pool, zfs_section, zfs_tools_json};
+pub use zfs::{
+    Taken, parse_zpool_status_text, pool_device_taken, warns_of_unimported_pool, zfs_section,
+    zfs_tools_json,
+};
 
 pub const FORMAT: &str = "bko-holt";
 /// Earlier dumps, made before bko-laydump became bko-holt dump: the same
@@ -2221,6 +2224,69 @@ fn pools_left_out(sys: &Sys, only: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The end of `warn_left_out`'s warning.
+const ON_LEFT_OUT: &str = " on disks left out: not in the backup";
+
+/// Whether TEXT is the dump's warning of the mounts on disks that
+/// --only-disk or --exclude-disk left out.  bko-backup asks, which says each
+/// of those itself, with its disk.
+pub fn warns_of_disks_left_out(text: &str) -> bool {
+    text.ends_with(ON_LEFT_OUT)
+}
+
+/// Where those of SOURCES are mounted (MOUNTS) that are on whole disks not in
+/// `only` alone, or of the pools OUT_POOLS (`pools_left_out`): the dump says
+/// it, as else nothing would before the restore.
+fn on_left_out(
+    sys: &Sys,
+    only: &[String],
+    out_pools: &[String],
+    sources: &[BackupSource],
+    mounts: &[Mount],
+) -> Vec<String> {
+    if only.is_empty() {
+        return Vec::new();
+    }
+    let all = blockdev::scan(sys);
+    let out = |b: &BlockDev| is_whole_disk(b) && !only.contains(&b.name) && zvol_pool(b).is_none();
+    let on = |s: &BackupSource| {
+        if s.fstype == "zfs" {
+            return crate::other::freebsd::in_pools(&s.source, out_pools);
+        }
+        let m = mounts.iter().rev().find(|m| m.target == s.path);
+        let by_devno = m.and_then(|m| all.iter().find(|b| b.devno == m.devno));
+        // (A btrfs has a device number of its own.)
+        let Some(dev) = by_devno.or_else(|| {
+            let real = std::fs::canonicalize(sys.p(&s.source)).ok();
+            let name = real.as_deref().and_then(|p| p.file_name()?.to_str());
+            let name = name.or_else(|| s.source.strip_prefix("/dev/"))?;
+            let mapper = s.source.strip_prefix("/dev/mapper/");
+            all.iter()
+                .find(|b| b.name == name)
+                .or_else(|| all.iter().find(|b| mapper.is_some() && b.dm_name.as_deref() == mapper))
+        }) else {
+            return false;
+        };
+        // A ZFS volume goes with its pool.
+        let bases = crate::load::release::bases(&all, &dev.name);
+        let mut disks = all.iter().filter(|b| bases.contains(&b.name)).peekable();
+        disks.peek().is_some()
+            && disks.all(|b| out(b) || zvol_pool(b).is_some_and(|p| out_pools.contains(&p)))
+    };
+    let gone = sources.iter().filter(|s| s.device.is_none() && on(s));
+    gone.map(|s| s.path.clone()).collect()
+}
+
+/// Warns of the mounts AT, which are on disks left out (FreeBSD's dump too).
+pub(crate) fn warn_left_out(sys: &Sys, at: &[String]) {
+    if at.is_empty() {
+        return;
+    }
+    let are = if at.len() == 1 { "is" } else { "are" };
+    let at: Vec<String> = at.iter().map(|p| zfs::shown(p)).collect();
+    sys.warn(format!("{} {are}{ON_LEFT_OUT}", at.join(", ")));
+}
+
 /// The report's `storage` of DEVS, as far as it says what load makes of what
 /// they hold, for `wholedisk::settle` to ask load: each disk, volume and volume
 /// group and each XFS's log, the mounts and fstab; and ZFS's section and
@@ -2275,7 +2341,7 @@ pub(crate) fn storage_alone(sys: &Sys, devs: &[Dev], kinds: &[String]) -> Value 
         .set("fstab", fstab.collect::<Vec<_>>());
     let any = |kind: &str| kinds.iter().any(|k| k == kind);
     if any("zfs_member") {
-        o.put("zfs", zfs_json(sys, &ctx));
+        o.put("zfs", zfs_json(sys, &ctx, &[]));
     }
     if any("btrfs") {
         let seeds = built_on_seeds(sys, &ctx);
@@ -3846,7 +3912,7 @@ pub fn build_with(
     // (crate::zfs_be: ZFSBootMenu's, TrueNAS's): each joins backup_sources
     // with the read-only mount a backup makes for it.  On Linux only.
     activated.go_on()?;
-    let zfs = crate::other::freebsd::drop_pools(zfs_json(sys, &ctx), &out_pools);
+    let zfs = crate::other::freebsd::drop_pools(zfs_json(sys, &ctx, &out_pools), &out_pools);
     let zfs_tools = zfs.get("tools").cloned().unwrap_or(Value::Null);
     let (bes, be_sources, be_warnings) =
         crate::zfs_be::dump_sources(crate::other::Family::current(), &zfs_tools);
@@ -3856,6 +3922,10 @@ pub fn build_with(
     for w in be_warnings {
         sys.warn(w);
     }
+    warn_left_out(
+        sys,
+        &on_left_out(sys, only, &out_pools, &sources, &mountinfo),
+    );
     if !out_pools.is_empty() {
         sources.retain(|s| {
             s.fstype != "zfs" || !crate::other::freebsd::in_pools(&s.source, &out_pools)

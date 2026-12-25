@@ -9,6 +9,7 @@
 //! nothing, and reads nothing but the LUKS2 headers the dump kept.
 
 use super::coverage::{self, Dev};
+use super::sources::label_pools;
 use super::stored::stored;
 use super::{Refusals, Setup};
 use crate::config::LeftOut;
@@ -17,6 +18,7 @@ use bko_holt::load::codes::{Problem, ProblemCode};
 use bko_holt::load::layout::Layout;
 use bko_holt::load::target::Mapping;
 use bko_holt::load::{Options, commands, sizes};
+use bko_holt::report::warns_of_disks_left_out;
 use std::collections::BTreeSet;
 
 /// Load's problems that aren't the layout's: the restore asks for a key,
@@ -36,12 +38,14 @@ pub const ASKED: &str = "load_asks";
 
 const MOVE: &str = "move its files to a file system it can make";
 
-/// What the dump warns of.
+/// What the dump warns of, but for the mounts on disks that aren't recorded:
+/// `others::check` says each of those, with its disk.
 pub fn warnings(layout: &Value) -> Vec<String> {
     layout
         .arr_at(&["warnings"])
         .iter()
         .filter_map(Value::as_str)
+        .filter(|w| !warns_of_disks_left_out(w))
         .map(str::to_string)
         .collect()
 }
@@ -67,8 +71,13 @@ pub(super) fn refusals(l: &Value) -> usize {
 pub fn refused(layout: &Value, devs: &[Dev], setup: &Setup<'_>) -> Refusals {
     let mut r = Refusals::default();
     let left_out = coverage::left_out(devs, setup);
+    // (`coverage::pools` refuses a pool that load has no way through for.)
+    let judged: Vec<String> = label_pools(layout)
+        .iter()
+        .map(|p| commands::not_imported(&p.name))
+        .collect();
     for p in problems(&stored(layout, setup)) {
-        if ANSWERED.contains(&p.code) {
+        if ANSWERED.contains(&p.code) || judged.contains(&p.text) {
             continue;
         }
         let dev = p.str_field("dev").unwrap_or_default();

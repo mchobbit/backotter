@@ -696,7 +696,8 @@ pub fn parse_zpool_status_text(text: &str, pool: &str) -> Option<Value> {
     Some(out.build())
 }
 
-pub(super) fn zfs_json(sys: &Sys, ctx: &Ctx<'_>) -> Value {
+/// The section of a dump without the imported pools LEFT_OUT (`zfs_section`).
+pub(super) fn zfs_json(sys: &Sys, ctx: &Ctx<'_>, left_out: &[String]) -> Value {
     let members: Vec<(String, &Content)> = ctx
         .devs
         .iter()
@@ -707,7 +708,7 @@ pub(super) fn zfs_json(sys: &Sys, ctx: &Ctx<'_>) -> Value {
         &members,
         &["/etc/zfs/zpool.cache"],
         ctx.mounts.iter().any(|m| m.fstype == "zfs"),
-        &[],
+        left_out,
     )
 }
 
@@ -779,6 +780,119 @@ pub fn zfs_section(
         .set("zpool_cache", cache)
         .set("tools", tools)
         .build()
+}
+
+/// Dump V's entry of device N (a GELI provider's is its partition's).
+fn entry<'v>(v: &'v Value, n: &str) -> Option<&'v Value> {
+    let n = n.strip_suffix(".eli").unwrap_or(n);
+    [
+        "disks",
+        "softraid_volumes",
+        "md_arrays",
+        "dm_devices",
+        "loop_devices",
+    ]
+    .iter()
+    .flat_map(|k| v.arr_at(&["storage", k]))
+    .flat_map(|d| {
+        std::iter::once(d)
+            .chain(d.arr_at(&["partitions"]))
+            .chain(d.arr_at(&["label_partitions"]))
+    })
+    .find(|d| d.get_str("name") == Some(n))
+}
+
+/// What dump V found on device N.
+fn content<'v>(v: &'v Value, n: &str) -> Option<&'v Value> {
+    let d = entry(v, n)?;
+    if n.strip_suffix(".eli").is_some() {
+        d.at(&["geli", "content"])
+    } else {
+        d.get("content")
+    }
+}
+
+/// The first signature that dump V has of device N other than ZFS's.
+fn other_signature<'v>(v: &'v Value, n: &str) -> Option<&'v str> {
+    let c = content(v, n)?;
+    let others = c.arr_at(&["other_signatures"]).iter();
+    c.get_str("type")
+        .into_iter()
+        .chain(others.filter_map(Value::as_str))
+        .find(|t| *t != "zfs_member")
+}
+
+/// What device N, which has the signature TY other than ZFS's, is in use for,
+/// where dump V shows it.
+fn in_use(v: &Value, n: &str, ty: Option<&str>) -> Option<String> {
+    let d = entry(v, n)?;
+    let list = |k: &str| {
+        let l: Vec<&str> = d.arr_at(&[k]).iter().filter_map(Value::as_str).collect();
+        l.join(", ")
+    };
+    let (at, by) = (list("mounted_at"), list("holders"));
+    if !at.is_empty() {
+        Some(format!("{} mounted at {at}", ty.unwrap_or("a filesystem")))
+    } else if !by.is_empty() {
+        let ty = ty.map_or_else(String::new, |t| format!("{t}, "));
+        Some(format!("{ty}with {by} on it"))
+    } else if !d.arr_at(&["partitions"]).is_empty() {
+        Some("it has partitions".to_string())
+    } else {
+        let n = n.strip_suffix(".eli").unwrap_or(n);
+        let swaps = v.arr_at(&["storage", "swaps"]);
+        let swap = swaps.iter().any(|s| s.get_str("device") == Some(n));
+        swap.then(|| "active swap".to_string())
+    }
+}
+
+/// A device with the labels of a pool that isn't imported, and with something
+/// else on it (`pool_device_taken`).
+pub struct Taken {
+    pub dev: String,
+    /// What the dump shows it in use for; None: it isn't, and has the
+    /// signature `other`.
+    pub used: Option<String>,
+    /// The signature on it other than ZFS's.
+    pub other: Option<String>,
+}
+
+/// The first of a pool's devices ON, a pool that dump V has the labels of and
+/// that wasn't imported, that has something else on it: it is in use, or has
+/// another signature.  mkswap, `mkfs.xfs -K` and `mkfs.ntfs -Q` leave an older
+/// pool's labels, and the dump then takes the device for the pool's.  Load and
+/// bko-backup give such a pool up on nobody's word: what is there now would
+/// go with it.
+pub fn pool_device_taken(v: &Value, on: &[String]) -> Option<Taken> {
+    // (An md member, a multipath disk's path: what is on it is the pool's.)
+    let below = |n: &String| {
+        let (mut at, mut i) = (vec![n.clone()], 0);
+        while i < at.len() {
+            let d = entry(v, &at[i]);
+            // (The partitions of an array are on its members; a disk's own
+            // are no part of a pool on the whole of it.)
+            let parts = d.filter(|_| i > 0).map_or(&[][..], |d| d.arr_at(&["partitions"]));
+            let up = d.map_or(&[][..], |d| d.arr_at(&["holders"])).iter();
+            let up = up.filter_map(Value::as_str);
+            let up: Vec<String> = up
+                .chain(parts.iter().filter_map(|p| p.get_str("name")))
+                .map(str::to_string)
+                .filter(|u| !at.contains(u))
+                .collect();
+            at.extend(up);
+            i += 1;
+        }
+        at[1..].iter().any(|u| on.contains(u))
+    };
+    on.iter().filter(|n| !below(n)).find_map(|n| {
+        let other = other_signature(v, n);
+        let used = in_use(v, n, other);
+        (used.is_some() || other.is_some()).then(|| Taken {
+            dev: n.clone(),
+            used,
+            other: other.map(str::to_string),
+        })
+    })
 }
 
 /// Whether TEXT is `idle_pool_warnings`' of the pool of label record L, which
@@ -915,7 +1029,7 @@ fn members(p: &Value) -> Vec<&str> {
 
 /// A name off a disk as a message has it: as it is where it is a plain word,
 /// else in quotes, with its control characters spelled out.
-fn shown(name: &str) -> String {
+pub(super) fn shown(name: &str) -> String {
     let plain = |c: char| c.is_alphanumeric() || "-_.:/+@".contains(c);
     if !name.is_empty() && name.chars().all(plain) {
         name.to_string()
@@ -1308,7 +1422,7 @@ impl Here<'_> {
                 out.extend(v.get_u64("guid").map(|g| (g, detach)));
             }
         }
-        let of = |n: &&str| self.content(n)?.get_str("vdev_guid")?.parse().ok();
+        let of = |n: &&str| content(self.v, n)?.get_str("vdev_guid")?.parse().ok();
         let here: Option<Vec<u64>> = members(p).iter().map(of).collect();
         let Some(here) = here else {
             return Vec::new();
@@ -2040,24 +2154,9 @@ impl Here<'_> {
         on.iter().filter(|n| !below(n)).copied().collect()
     }
 
-    /// The dump's entry of device N (a GELI provider's is its partition's).
+    /// The dump's entry of device N (`entry`).
     fn dev(&self, n: &str) -> Option<&Value> {
-        let n = n.strip_suffix(".eli").unwrap_or(n);
-        [
-            "disks",
-            "softraid_volumes",
-            "md_arrays",
-            "dm_devices",
-            "loop_devices",
-        ]
-        .iter()
-        .flat_map(|k| self.v.arr_at(&["storage", k]))
-        .flat_map(|d| {
-            std::iter::once(d)
-                .chain(d.arr_at(&["partitions"]))
-                .chain(d.arr_at(&["label_partitions"]))
-        })
-        .find(|d| d.get_str("name") == Some(n))
+        entry(self.v, n)
     }
 
     /// Device N as VG/LV and why it is a raw volume, if it is one.
@@ -2094,7 +2193,7 @@ impl Here<'_> {
     fn zvol(&self, n: &str) -> Option<String> {
         let b = self.all.iter().find(|b| b.name == n)?;
         let mut links = b.udev.links.iter();
-        links.find_map(|l| l.strip_prefix("/dev/zvol/").map(str::to_string))
+        links.find_map(|l| crate::load::commands::zvol_of(l))
     }
 
     /// The file that loop device N is.
@@ -2132,48 +2231,15 @@ impl Here<'_> {
 
     /// What device N is in use for, where the dump shows it.
     fn in_use(&self, n: &str) -> Option<String> {
-        let d = self.dev(n)?;
-        let list = |k: &str| {
-            let l: Vec<&str> = d.arr_at(&[k]).iter().filter_map(Value::as_str).collect();
-            l.join(", ")
-        };
-        let (at, by, ty) = (list("mounted_at"), list("holders"), self.other_signature(n));
-        if !at.is_empty() {
-            Some(format!("{} mounted at {at}", ty.unwrap_or("a filesystem")))
-        } else if !by.is_empty() {
-            let ty = ty.map_or_else(String::new, |t| format!("{t}, "));
-            Some(format!("{ty}with {by} on it"))
-        } else if !d.arr_at(&["partitions"]).is_empty() {
-            Some("it has partitions".to_string())
-        } else {
-            let n = n.strip_suffix(".eli").unwrap_or(n);
-            let swaps = self.v.arr_at(&["storage", "swaps"]);
-            let swap = swaps.iter().any(|s| s.get_str("device") == Some(n));
-            swap.then(|| "active swap".to_string())
-        }
-    }
-
-    /// What the dump found on device N.
-    fn content(&self, n: &str) -> Option<&Value> {
-        let d = self.dev(n)?;
-        if n.strip_suffix(".eli").is_some() {
-            d.at(&["geli", "content"])
-        } else {
-            d.get("content")
-        }
+        in_use(self.v, n, self.other_signature(n))
     }
 
     /// The first signature on device N other than ZFS's: one that a probe here
     /// knows, or udev's name for what none does (`BitLocker`, written over the
     /// first of the labels).
     fn other_signature(&self, n: &str) -> Option<&str> {
-        let c = self.content(n)?;
-        let others = c.arr_at(&["other_signatures"]).iter();
-        c.get_str("type")
-            .into_iter()
-            .chain(others.filter_map(Value::as_str))
-            .find(|t| *t != "zfs_member")
-            .or_else(|| self.by_udev(n))
+        content(self.v, n)?;
+        other_signature(self.v, n).or_else(|| self.by_udev(n))
     }
 
     /// Udev's name for what is on device N, where no probe here knows such a

@@ -839,9 +839,8 @@ mod tests {
     fn a_left_out_pool_is_only_a_mark() {
         let vdev = holds("zfs_member", "filesystem", "77");
         let on = |n| (PARTS, part(n, DATA, &vdev, ""));
-        // One of its devices holds something else since: its files are kept.
         let srv = (PARTS, at(&part(28, DATA, &fs("ext4", "e-1"), ""), "/srv"));
-        let labels = r#"{"name": "tank", "pool_guid": "77", "state": 0, "member_devices": ["vda26", "vda27", "vda28"]}"#;
+        let labels = r#"{"name": "tank", "pool_guid": "77", "state": 0, "member_devices": ["vda26", "vda27"]}"#;
         let mut shut = vec![on(26), on(27), srv, (LABELS, labels.to_string())];
         shut.extend(mounted("vda28", "/dev/vda28", "ext4", "/srv"));
         let mut open = shut.clone();

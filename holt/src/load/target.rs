@@ -1308,10 +1308,8 @@ fn way_past(sys: &Sys, system: &System, node: &str, name: &str) -> String {
             out.push(close);
         }
     }
-    if let Some(pool) = node
-        .strip_prefix("/dev/zvol/")
-        .and_then(|z| z.split('/').next())
-    {
+    let zvol = super::commands::zvol_of(node);
+    if let Some(pool) = zvol.as_deref().and_then(|z| z.split('/').next()) {
         out.push(format!("zpool export {}", quoted(pool)));
     }
     if out.is_empty() {
@@ -4429,6 +4427,17 @@ mod tests {
         ends(
             probs("vdb", vec![]),
             &["it holds the running system's /, so start a rescue system"],
+        );
+        // A ZFS volume goes with its pool, whose name udev's link has with a
+        // `+` for each space.
+        let way = |link: &str| way_past(&s, &scan(&s, &opts(&[]), &[]), link, "zd0");
+        assert_eq!(
+            way("/dev/zvol/my+tank/vm"),
+            "close it (zpool export 'my tank') or disconnect that disk"
+        );
+        assert_eq!(
+            way("/dev/zvol/tank/vm"),
+            "close it (zpool export tank) or disconnect that disk"
         );
     }
 

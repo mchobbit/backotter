@@ -1696,6 +1696,111 @@ fn a_filesystem_over_a_pools_labels_may_be_what_is_wanted() {
     leave_out(&t, FakeRunner::default(), &w);
 }
 
+/// Load's way through for a pool that wasn't imported, `--accept-empty`, is for
+/// one whose devices hold nothing else: what was made over an old pool's labels
+/// would go with it.  An xfs or swap there, in use or not, leaves main's plain
+/// refusal, which no answer takes, also where another disk of the pool is bare.
+#[test]
+fn an_old_pools_labels_under_something_else_are_nobodys_to_give_up() {
+    let plan = |v: &Value, accept: &str| {
+        let mut args = vec!["l.json"];
+        if !accept.is_empty() {
+            args.extend(["--accept-empty", accept]);
+        }
+        let args: Vec<String> = args.into_iter().map(String::from).collect();
+        let Ok(Parsed::Run(o)) = parse_args(&args) else {
+            unreachable!()
+        };
+        let of = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let mapping = Mapping {
+            pairs: vec![of("sda", "vdb"), of("sdk", "vdc"), of("sdl", "vdd")],
+            ..Mapping::default()
+        };
+        let l = Layout::from_json(v.clone()).unwrap();
+        let b = crate::load::commands::build(&l, &o, &mapping);
+        let of_it = |p: &Problem| {
+            p.text.contains("tank") || p.text.contains("--accept-empty sd")
+        };
+        let found: Vec<_> = b.coded_problems().0.into_iter().filter(of_it).collect();
+        (found, b)
+    };
+    let why = "ZFS pool tank has labels on disk but wasn't imported when the dump was made, so its properties and datasets weren't recorded";
+    let cfg = pool("tank", 888, 1, "sdk1");
+
+    // Nothing else is there: the way through, and it is taken.
+    let t = machine("not-in-backup-load-bare", "", "");
+    pool_disk(&t, "sdk", (8, 160), &cfg);
+    let v = run(&t, true, FakeRunner::default());
+    let (found, _) = plan(&v, "");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].code, ProblemCode::ZfsNotImported);
+    assert_eq!(
+        found[0].text,
+        format!(
+            "{why}: no backup has what is in it, and load would make nothing on sdk1; import it, then dump and back up again, or give --accept-empty sdk1 to restore without it, sdk1 left empty"
+        )
+    );
+    let (found, b) = plan(&v, "sdk1");
+    assert!(found.is_empty() && b.zfs_set_aside == ["sdk1"], "{found:?}");
+
+    let refused = |v: &Value, devs: &[&str], what: &str| {
+        for accept in [&[""], devs].concat() {
+            let (found, b) = plan(v, accept);
+            let plain = found.iter().filter(|p| p.text == why);
+            let plain: Vec<_> = plain.map(|p| p.code).collect();
+            assert_eq!(plain, [ProblemCode::Other], "{what} {accept:?}: {found:?}");
+            assert!(b.zfs_set_aside.is_empty(), "{what} {accept:?}");
+            // (An --accept-empty that answers nothing is said.)
+            let no_answer = found.iter().any(|p| p.text.starts_with("--accept-empty "));
+            assert_eq!(no_answer, !accept.is_empty(), "{what} {accept:?}: {found:?}");
+        }
+    };
+    let xfs = xfs::sample::image("srv");
+    let swap = crate::probe::misc::sample::swap(16384, "");
+    let mount = "24 22 8:161 / /srv rw,relatime shared:3 - xfs /dev/sdk1 rw\n";
+    let on = "Filename\tType\tSize\tUsed\tPriority\n/dev/sdk1 partition 65532 0 -2\n";
+    for (what, over, fstab, mount, swaps) in [
+        ("xfs mounted", &xfs, "/dev/sdk1 /srv xfs defaults 0 2\n", mount, ""),
+        ("xfs mounted, no fstab", &xfs, "", mount, ""),
+        ("xfs", &xfs, "", "", ""),
+        ("swap on", &swap, "/dev/sdk1 none swap sw 0 0\n", "", on),
+        ("swap off", &swap, "", "", ""),
+    ] {
+        for mirror in [false, true] {
+            let t = machine("not-in-backup-load-under", fstab, mount);
+            data_disk(&t, "sdk", (8, 160), &mbr_disk(&made_over(&cfg, over)));
+            if mirror {
+                pool_disk(&t, "sdl", (8, 176), &cfg);
+            }
+            if !swaps.is_empty() {
+                t.file("/proc/swaps", swaps);
+            }
+            let v = run(&t, true, FakeRunner::default());
+            // The dump takes the device for the pool's.
+            let c = device_content(&v, "sdk1");
+            assert_eq!(c.get_str("type"), Some("zfs_member"), "{what}");
+            assert!(!c.arr_at(&["other_signatures"]).is_empty(), "{what}");
+            let devs = &["sdk1", "sdl1"][..if mirror { 2 } else { 1 }];
+            refused(&v, devs, what);
+        }
+    }
+
+    // Label 1 of a pool that once had the whole of sda, below partition 1.
+    let t = machine("not-in-backup-load-parts", "", "");
+    let mut img = std::fs::read(t.p("/dev/sda")).unwrap();
+    let old = zfs::pack::packed(&pool("tank", 888, 0, "sda"));
+    put(&mut img, (256 + 16) * 2, &old);
+    data_disk(&t, "sda", (8, 0), &img);
+    let v = run(&t, true, FakeRunner::default());
+    refused(&v, &["sda"], "partitions");
+}
+
+/// What dump V found on device N.
+fn device_content<'v>(v: &'v Value, n: &str) -> &'v Value {
+    let l = crate::load::layout::device_in(v, n).and_then(|d| d.get("content"));
+    l.unwrap_or_else(|| panic!("{n}"))
+}
+
 /// One disk of a mirror was put to another use: the other may still have
 /// the whole pool, and nothing of that is in the backup.  Each device is
 /// named with what became of it.

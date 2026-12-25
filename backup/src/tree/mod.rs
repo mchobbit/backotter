@@ -152,7 +152,9 @@ impl<'a> Setup<'a> {
                 same(d.partuuid.as_ref(), p)
             }
             LeftOutId::Pool { guid, .. } => {
-                d.fstype.as_deref() == Some("zfs_member") && same(d.uuid.as_ref(), guid)
+                d.fstype.as_deref() == Some("zfs_member")
+                    && same(d.uuid.as_ref(), guid)
+                    && !d.old_pool
             }
             LeftOutId::Dataset(_) => false,
         })
@@ -1871,6 +1873,76 @@ pub(crate) mod tests {
             );
             assert_eq!(p.said, Vec::<String>::new());
         }
+    }
+
+    /// mkswap and `mkfs.xfs -K` leave an old pool's labels, and the dump
+    /// takes the device for the pool's: setup offers no leaving that pool
+    /// out, which would give up what is there now, and an answer from before
+    /// takes nothing out of the backup.  Used or not, and a mirror's bare
+    /// other device too.
+    #[test]
+    fn an_old_pool_under_something_else() {
+        let zfs = &["storage", "zfs", "pools_from_labels"];
+        let content = |other: &str| {
+            format!(
+                r#"{{"type": "zfs_member", "usage": "filesystem", "uuid": "77", "other_signatures": [{other}]}}"#
+            )
+        };
+        let swaps = r#"[{"device": "vda21", "type": "partition", "size_bytes": 1048576}]"#;
+        let used = "in use (";
+        for (other, at, holder, swap, now) in [
+            ("xfs", "/srv", "", "", "is in use (xfs mounted at /srv)"),
+            ("xfs", "", "", "", "has the signature of xfs too"),
+            ("swap", "", "", swaps, "is in use (active swap)"),
+            ("swap", "", "", "", "has the signature of swap too"),
+            ("", "", "dm-9", "", "is in use (with dm-9 on it)"),
+        ] {
+            let mut l = corpus("chimera-zfs");
+            let q = |x: &str| if x.is_empty() { String::new() } else { format!("{x:?}") };
+            let one = part(21, DATA, &content(&q(other)), "")
+                .replace(r#""mounted_at": []"#, &format!(r#""mounted_at": [{}]"#, q(at)))
+                .replace(r#""holders": []"#, &format!(r#""holders": [{}]"#, q(holder)));
+            let two = part(22, DATA, &content(""), "");
+            add(&mut l, PARTS, &format!("[{one}, {two}]"));
+            let both = label("tank", "77", 0, "vda21").replace(r#""vda21""#, r#""vda21", "vda22""#);
+            add(&mut l, zfs, &format!("[{both}]"));
+            if !swap.is_empty() {
+                l.at_mut(&["storage"]).unwrap().put("swaps", bko_holt::json::parse(swap).unwrap());
+            }
+            let asks = if now.contains(used) {
+                "don't import the pool"
+            } else {
+                "make sure which of the two vda21 holds, and import the pool if it is that; else don't import the pool"
+            };
+            let says = format!(
+                "ZFS pool tank (on vda21, vda22) isn't imported, but vda21, which still has its labels, {now}: a restore would be refused: {asks}, which would destroy what vda21 holds now: save that, clear the pool's labels (`zpool labelclear -f /dev/vda21`) and make vda21 anew; setup can't leave it out: what vda21 holds now would go with it"
+            );
+            let (name, guid) = ("tank".into(), "77".into());
+            let before = [LeftOutId::Pool { name, guid }, LeftOutId::Dataset("tank".into())];
+            for lo in [vec![], left(before)] {
+                let view = Setup {
+                    left_out: &lo,
+                    target_uuid: None,
+                };
+                assert_eq!(uncovered(&l, &view).unwrap(), [], "{now}");
+                assert_eq!(plan(&l, &view).unwrap_err().text, says);
+                // Said once by setup too, not again in load's words.
+                assert_eq!(plan_restorable(&l, &view).unwrap_err().text, says);
+                let devs = coverage::devices(&l);
+                let out = coverage::Out::of(&l, &devs, &view);
+                assert!(out.devices.is_empty() && out.labels.is_empty(), "{now}");
+            }
+        }
+    }
+
+    /// The dump's own warning of the mounts on disks that aren't recorded
+    /// isn't said: `others::check` says each, with its disk.
+    #[test]
+    fn mounts_on_other_disks_are_said_once() {
+        let mut l = corpus("debian13-4kn");
+        let of = ["/data, /srv are on disks left out: not in the backup", "x"];
+        l.put("warnings", of.map(Value::from).to_vec());
+        assert_eq!(restorable::warnings(&l), ["x"]);
     }
 
     /// An old member of an array that runs without it has the label of the

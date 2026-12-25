@@ -226,6 +226,15 @@ pub(crate) fn zvol_link(ds: &str) -> String {
     format!("/dev/zvol/{}", ds.replace(' ', "+"))
 }
 
+/// Why load refuses a dump with the labels of pool NAME, which wasn't imported
+/// when it was made.  (bko-backup, which refuses that pool itself, knows it by
+/// this.)
+pub fn not_imported(name: &str) -> String {
+    format!(
+        "ZFS pool {name} has labels on disk but wasn't imported when the dump was made, so its properties and datasets weren't recorded"
+    )
+}
+
 /// The zvol a LINK of udev's is to (`zvol_link`); None: it is no zvol's.
 pub(crate) fn zvol_of(link: &str) -> Option<String> {
     Some(link.strip_prefix("/dev/zvol/")?.replace('+', " "))
@@ -4679,7 +4688,7 @@ impl Builder<'_> {
                 continue;
             }
             if !matches!(pool, LabelPool::Imported) {
-                let t = format!("ZFS pool {n} has labels on disk but wasn't imported when the dump was made, so its properties and datasets weren't recorded");
+                let t = not_imported(&n);
                 let LabelPool::Namesake(q) = pool else {
                     self.pool_not_imported(p, &n, &t);
                     continue;

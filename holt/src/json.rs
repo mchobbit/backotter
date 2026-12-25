@@ -246,42 +246,46 @@ impl From<Obj> for Value {
     }
 }
 
-/// Builds a JSON object in order.
+/// Builds a JSON object, its keys in the order they were first set.
+/// `set` and `set_some` chain; `put` and `put_some` change it in place.
 #[derive(Default, Debug, Clone)]
 pub struct Obj(pub Vec<(String, Value)>);
 
 impl Obj {
     pub fn new() -> Self {
-        Self(Vec::new())
+        Self::default()
     }
-    /// Adds `key`, replacing an earlier value of the same key in place.
-    pub fn set(mut self, key: &str, v: impl Into<Value>) -> Self {
-        self.put(key, v);
-        self
-    }
+
+    /// Adds KEY at the end, or replaces its earlier value in place.
     pub fn put(&mut self, key: &str, v: impl Into<Value>) {
         let v = v.into();
-        if let Some(slot) = self.0.iter_mut().find(|(k, _)| k == key) {
-            slot.1 = v;
-        } else {
-            self.0.push((key.to_string(), v));
+        match self.0.iter_mut().find(|(k, _)| k == key) {
+            Some((_, old)) => *old = v,
+            None => self.0.push((key.to_string(), v)),
         }
     }
-    /// Adds `key` only when `v` is `Some`.
-    pub fn set_some<T: Into<Value>>(mut self, key: &str, v: Option<T>) -> Self {
-        if let Some(v) = v {
-            self.put(key, v);
-        }
-        self
-    }
+
+    /// `put`, only when V is `Some`.
     pub fn put_some<T: Into<Value>>(&mut self, key: &str, v: Option<T>) {
         if let Some(v) = v {
             self.put(key, v);
         }
     }
+
+    pub fn set(mut self, key: &str, v: impl Into<Value>) -> Self {
+        self.put(key, v);
+        self
+    }
+
+    pub fn set_some<T: Into<Value>>(mut self, key: &str, v: Option<T>) -> Self {
+        self.put_some(key, v);
+        self
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
     pub fn build(self) -> Value {
         Value::Obj(self.0)
     }

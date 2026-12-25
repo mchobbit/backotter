@@ -1697,16 +1697,6 @@ fn identity_on(fam: Option<crate::other::Family>, sys: &Sys, t: &TargetDisk) -> 
     (attr("serial"), attr("wwid"))
 }
 
-/// How many lines of a record name the layout, its disk, and the target with its
-/// size and identity.
-pub(crate) const RECORD_HEAD: usize = 3;
-
-/// Those lines of RECORD: whatever table it wrote, what a partition stage put
-/// which disk on.
-pub(crate) fn record_head(record: &str) -> String {
-    record.lines().take(RECORD_HEAD).collect::<Vec<_>>().join("\n")
-}
-
 /// The record of D on T, T's size being SIZE (`kernel_size`) and its
 /// kernel identity (SERIAL, WWID).
 fn record_text(
@@ -1796,8 +1786,10 @@ pub fn load_wrote(layout: &Layout, d: &Disk, t: &TargetDisk, sys: &Sys) -> bool 
 /// table it wrote: LAYOUT is the source's here, before a --fit gives its
 /// partitions other sizes, and the record has those.
 fn load_wiped(layout: &Layout, d: &Disk, t: &TargetDisk, sys: &Sys) -> bool {
+    // Its first lines: the layout, the source disk, the target disk.
+    let head = |r: &str| r.lines().take(3).map(str::to_string).collect::<Vec<_>>();
     sys.read(&table_record(&t.b.name))
-        .is_some_and(|r| record_head(&r) == record_head(&table_record_text(layout, d, t, sys)))
+        .is_some_and(|r| head(&r) == head(&table_record_text(layout, d, t, sys)))
 }
 
 /// Whether the partition stage counts as done on T: `partition_done`, and,

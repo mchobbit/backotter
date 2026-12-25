@@ -1912,7 +1912,7 @@ fn link_target(dir: &str, t: &str) -> String {
 }
 
 /// ABS with `.` and `..` taken out lexically (`..` above / stays at /).
-pub(crate) fn lexical_normal(abs: &str) -> String {
+fn lexical_normal(abs: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
     for c in abs.split('/') {
         match c {

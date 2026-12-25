@@ -1301,280 +1301,6 @@ fn directories_alone_under_a_memory_filesystem_are_said_to_be() {
     }
 }
 
-/// A line of fstab names the place where its filesystem was mounted in another way:
-/// no note says that it wasn't mounted, or that fstab has no line for it.  It is
-/// mounted at the place itself for the restore.
-#[test]
-fn another_name_of_a_place_is_no_other_place() {
-    // An older dump has the mount point as the line writes it.
-    let as_written = |mut v: Value, file: &str| {
-        let line = v.at_mut(&["storage", "fstab", "1"]).unwrap();
-        line.put("file", file);
-        v
-    };
-    let t = machine();
-    t.dir("/mnt/data");
-    t.dir("/srv/data");
-    t.symlink("/data", "mnt/data");
-    for (file, place, to) in [
-        ("/srv//data", "/srv/data", None),
-        ("/srv/./data/", "/srv/data", None),
-        ("/data", "/mnt/data", Some("/mnt/data")),
-        ("/data/", "/mnt/data", Some("/mnt/data")),
-    ] {
-        let layout = (fstab_line(0x66, file), &[('k', "/", place)][..]);
-        let v = dump_with(&t, &layout);
-        let line = &v.arr_at(&["storage", "fstab"])[1];
-        assert_eq!(line.get_str("leads_to"), to, "{file}");
-        if to.is_none() {
-            // The dump has the place itself: it is a line like any other.
-            assert_eq!(line.get_str("file"), Some(place), "{file}");
-            let b = plan_of(&t, &layout);
-            assert!(
-                !b.notes.iter().any(|n| n.contains("sdk1")),
-                "{:#?}",
-                b.notes
-            );
-        }
-        let b = planned(&as_written(v, file));
-        assert!(b.problems.is_empty(), "{:?}", b.problems);
-        let its: Vec<&String> = b.notes.iter().filter(|n| n.contains("sdk1")).collect();
-        let name = file.trim_end_matches('/');
-        let texts = [
-            format!(
-                "fstab's {name} (sdk1) is another name of {place}, where it was mounted when the source was dumped"
-            ),
-            format!(
-                "the ext4 on sdk1 was mounted at {place} when backed up, by fstab's line for {name}: mounted there for the restore, so that its files go back on it"
-            ),
-        ];
-        assert_eq!(its, texts.iter().collect::<Vec<_>>(), "{:#?}", b.notes);
-        let made = places(&b);
-        let made: Vec<&String> = made.iter().filter(|p| !p.ends_with(' ')).collect();
-        assert!(
-            made.len() == 1 && made[0].ends_with(&format!(" {place}")),
-            "{made:?}"
-        );
-    }
-    // Another filesystem there isn't its own: nothing of it was mounted.
-    let lines = fstab_line(0x66, "/srv//data");
-    let v = dump_with(&t, &(lines, &[('l', "/", "/srv/data")]));
-    let b = planned(&as_written(v, "/srv//data"));
-    let is_said = |n: &String| n.starts_with("fstab's /srv//data (sdk1) wasn't mounted when ");
-    assert!(b.notes.iter().any(is_said), "{:#?}", b.notes);
-}
-
-/// A filesystem that isn't mounted for the restore, as it wasn't when the source
-/// was dumped, but which the restored system mounts, has the directory for what is
-/// mounted below it: a plain `mount -a` makes none.
-#[test]
-fn an_unmounted_disk_has_the_mount_points_below_it() {
-    let t = machine();
-    let second = || fstab_line(0x77, "/srv/data/a'b");
-    let dirs = |lines: String, mounts: &[(char, &'static str, &'static str)]| {
-        let b = plan_of(&t, &(lines, mounts));
-        let is_it = |c: &&Cmd| c.argv.get(2).is_some_and(|s| s.contains("/bare "));
-        let all = b.stage(Stage::Mount).iter().filter(is_it);
-        let labels = b.stage(Stage::Boot).iter().filter(|c| {
-            c.argv
-                .iter()
-                .any(|a| a.contains(" \"$r\"/srv; then ") && !a.contains("--bind /srv "))
-        });
-        let labels = labels.count();
-        let all: Vec<Vec<String>> = all.map(|c| c.argv.clone()).collect();
-        assert_eq!(labels, all.len(), "{all:?}");
-        all
-    };
-    let l = [('l', "/", "/srv/data/a'b")];
-    let its = dirs(fstab_line(0x66, "/srv") + &second(), &l);
-    assert_eq!(its.len(), 1, "{its:?}");
-    // Its subvolume, of a btrfs.
-    let its = dirs(subvol_line("/@a", "/srv") + &second(), &l);
-    assert!(
-        its.len() == 1 && its[0].contains(&"subvol=/@a".into()),
-        "{its:?}"
-    );
-    // None where nothing mounts it at the boot, where it is mounted for the
-    // restore, or has its files, and its directories, from another place.
-    let noauto = fstab_line(0x66, "/srv").replace("defaults", "noauto");
-    assert!(noauto.contains("noauto"));
-    assert!(dirs(noauto + &second(), &l).is_empty());
-    let both = [('k', "/", "/srv"), l[0]];
-    assert!(dirs(fstab_line(0x66, "/srv") + &second(), &both).is_empty());
-    let there = [('k', "/", "/mnt/y"), l[0]];
-    assert!(dirs(fstab_line(0x66, "/srv") + &second(), &there).is_empty());
-}
-
-/// The dump of T with fstab's /srv, an ext4 or an XFS with an external log, that
-/// wasn't mounted, but a disk below it.
-fn with_a_bare_disk(t: &Tree, is_xfs: bool) -> Value {
-    let lines = fstab_line(0x66, "/srv") + &fstab_line(0x77, "/srv/data/a'b");
-    let mut v = dump_with(t, &(lines, &[('l', "/", "/srv/data/a'b")]));
-    if !is_xfs {
-        return v;
-    }
-    let Some(Value::Arr(disks)) = v.at_mut(&["storage", "disks"]) else {
-        panic!("no disks");
-    };
-    let disk = disks.iter_mut().find(|d| d.get_str("name") == Some("sdk"));
-    let Some(Value::Arr(parts)) = disk.unwrap().at_mut(&["partitions"]) else {
-        panic!("no partitions");
-    };
-    let content = parts[0].get("content").unwrap();
-    let uuid = content.get_str("uuid").unwrap().to_string();
-    let xfs = format!(
-        r#"{{"type": "xfs", "usage": "filesystem", "uuid": "{uuid}", "block_size": 4096, "sector_size": 512}}"#
-    );
-    parts[0].put("content", crate::json::parse(&xfs).unwrap());
-    let log = format!(r#"[{{"filesystem_uuid": "{uuid}", "log_device": "sdm1"}}]"#);
-    let Some(storage) = v.at_mut(&["storage"]) else {
-        panic!("no storage");
-    };
-    storage.put("xfs_external_logs", crate::json::parse(&log).unwrap());
-    v
-}
-
-/// The step that makes the directories on such a disk: only where load made that
-/// anew in this session; with an XFS's log; and what fails is said, no more.
-#[test]
-fn an_unmounted_disk_is_changed_only_if_load_made_it() {
-    let t = machine();
-    for is_xfs in [false, true] {
-        let v = with_a_bare_disk(&t, is_xfs);
-        let b = planned(&v);
-        let is_it = |c: &&Cmd| c.argv.get(2).is_some_and(|s| s.contains("/bare "));
-        let step = b.stage(Stage::Mount).iter().find(is_it).unwrap();
-        assert!(step.warns);
-        let run = t.root().join(format!("run-bare-{is_xfs}"));
-        let ask = |mount: &str, umount: &str| {
-            let tools = [
-                ("mount", format!("echo mount $*\n{mount}")),
-                ("umount", format!("echo umount $*\n{umount}")),
-            ];
-            let bin = crate::load::commands::tests::fakes(t.root(), &tools);
-            let args = step.argv[1..].iter();
-            let args = args.map(|a| a.replace(crate::load::RUN_DIR, run.to_str().unwrap()));
-            let mut sh = std::process::Command::new("sh");
-            let path = format!("{bin}:{}", std::env::var("PATH").unwrap());
-            let out = sh.args(args).env("PATH", path).output().unwrap();
-            assert!(out.status.success(), "{out:?}");
-            let text = |b| String::from_utf8(b).unwrap();
-            (text(out.stdout), text(out.stderr))
-        };
-        let dir = run.join("bare/data/a'b");
-        // The record is of the partition stage's; another backup's isn't its.
-        let its = step.argv.iter().position(|a| a.contains("\nsource sdk\n"));
-        let (target, head) = (&step.argv[its.unwrap() - 1], &step.argv[its.unwrap()]);
-        assert!(head.lines().count() == 3 && head.contains(&format!("\ntarget {target} size=")));
-        let record = run.join("partitioned").join(target);
-        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
-        for text in [
-            None,
-            Some(head.replace("\nsource sdk\n", "\nsource sdl\n")),
-            Some(head.replacen("layout ", "layout x", 1)),
-            // (Another disk has the target's name now.)
-            Some(head.replace(" size=", " size=1")),
-            Some(head.replace(" serial=", " serial=x")),
-            Some(head.clone() + "x"),
-        ] {
-            if let Some(text) = text {
-                std::fs::write(&record, text + "\ntable x\n").unwrap();
-            }
-            let (out, err) = ask("", "");
-            assert!(out.is_empty() && !dir.exists(), "{out}");
-            let says = "bko-holt: warning: fstab's /srv (/dev/";
-            assert!(
-                err.starts_with(says) && err.contains(") is left as it is, "),
-                "{err}"
-            );
-            assert!(
-                err.contains(" the directories for /srv/data/a'b, "),
-                "{err}"
-            );
-        }
-        std::fs::write(&record, head.clone() + "\ntable x\n").unwrap();
-        // What fails is a warning.
-        for (mount, umount) in [("exit 32", ""), ("", "[ $1 = -l ]")] {
-            let (_, err) = ask(mount, umount);
-            let says = "bko-holt: warning: couldn't make the directories for /srv/data/a'b on fstab's /srv (";
-            assert!(err.starts_with(says) && err.lines().count() == 1, "{err}");
-            assert_eq!(dir.exists(), mount.is_empty());
-        }
-        std::fs::remove_dir_all(run.join("bare")).unwrap();
-        let (out, err) = ask("", "");
-        let options = if is_xfs {
-            "logdev=/dev/"
-        } else {
-            "defaults /dev/"
-        };
-        assert!(out.starts_with(&format!("mount -o {options}")), "{out}");
-        assert!(err.is_empty() && dir.is_dir(), "{err}");
-        let labels = b.stage(Stage::Boot).iter().flat_map(|c| &c.argv);
-        let mut labels = labels.filter(|a| a.contains(" \"$r\"/srv; then "));
-        let labels = labels.next().unwrap();
-        assert_eq!(labels.contains(" -o logdev=/dev/"), is_xfs, "{labels}");
-    }
-}
-
-/// The boot stage gives such a disk's directories their labels: not where it has
-/// anything else, or load didn't make it.
-#[test]
-fn only_directories_get_labels() {
-    let t = machine();
-    let b = planned(&with_a_bare_disk(&t, false));
-    let all = b.stage(Stage::Boot).iter().flat_map(|c| &c.argv);
-    let mut all = all.filter(|a| a.contains(" \"$r\"/srv; then "));
-    let script = all.next().unwrap();
-    let from = script.rfind("; if [").unwrap();
-    let script = &script[from + 2..];
-    let run = t.root().join("run-labels");
-    let script = script.replace(crate::load::RUN_DIR, run.to_str().unwrap());
-    let at = run.join("mount-points/srv");
-    std::fs::create_dir_all(at.join("lost+found")).unwrap();
-    std::fs::create_dir_all(at.join("data/a'b")).unwrap();
-    let ask = |mount: &str| {
-        let say = |x: &str| format!("echo {x} $*");
-        let tools = [
-            ("mount", mount.to_string()),
-            ("umount", "exit 0".into()),
-            ("setfiles", say("labels")),
-        ];
-        let bin = crate::load::commands::tests::fakes(t.root(), &tools);
-        let path = format!("{bin}:{}", std::env::var("PATH").unwrap());
-        let script = format!(
-            "f=/contexts r={}\n{script}",
-            run.join("mount-points").display()
-        );
-        let out = std::process::Command::new("sh")
-            .args(["-c", &script])
-            .env("PATH", path)
-            .output();
-        let out = out.unwrap();
-        assert!(out.status.success(), "{out:?}");
-        String::from_utf8(out.stdout).unwrap()
-    };
-    assert_eq!(ask(""), "", "load didn't make it");
-    let i = script.find("/partitioned/").unwrap() + "/partitioned/".len();
-    let target = script[i..].split(')').next().unwrap();
-    let head = script.split_once(" = '").unwrap().1;
-    let head = head.split_once("' ]").unwrap().0;
-    assert_eq!(head.lines().count(), 3, "{head}");
-    std::fs::create_dir_all(run.join("partitioned")).unwrap();
-    std::fs::write(
-        run.join("partitioned").join(target),
-        format!("{head}\ntable x\n"),
-    )
-    .unwrap();
-    let its = format!(
-        "labels -r {0} /contexts {0}/srv\n",
-        run.join("mount-points").display()
-    );
-    assert_eq!(ask(""), its);
-    assert_eq!(ask("exit 32"), "", "it can't be mounted");
-    std::fs::write(at.join("lost+found/#12"), "").unwrap();
-    assert_eq!(ask(""), "", "it has a file");
-}
-
 /// A layout: fstab's lines after the root's, and what was mounted, one after the
 /// other: which directory of which filesystem, and where.
 type Layouts<'a> = (String, &'a [(char, &'a str, &'a str)]);
@@ -1729,7 +1455,7 @@ fn files_at_an_unmounted_fstab_place_go_back() {
     let t = machine();
     let (k, l) = (|at| fstab_line(0x66, at), |at| fstab_line(0x44, at));
     let not_mounted = |line: &str| {
-        format!("fstab's /srv/data ({line}) wasn't mounted when the source was dumped")
+        format!("fstab's /srv/data ({line}) wasn't mounted, as fstab spells it, when the source was dumped")
     };
     let through = |at: &str| {
         format!(", so it isn't mounted for the restore: its files come back through {at}, where ")
@@ -1926,6 +1652,35 @@ fn what_the_boot_needs_is_mounted_though_it_was_not() {
         };
         all.retain(|s| s.get_str("path") != Some("/"));
         assert!(is_at(&planned(&v)), "{fstab}{mounts:?}");
+    }
+}
+
+/// A disk that is made empty and not mounted for the restore has no directory for
+/// what the restored system mounts below it: its note says so.
+#[test]
+fn an_unmounted_disk_lacks_the_mount_points_below_it() {
+    let t = machine();
+    let lines = |options: &str| {
+        fstab_line(0x66, "/srv").replace("defaults", options) + &fstab_line(0x44, "/srv/data/a")
+    };
+    let lacks =
+        " (it has no directory for /srv/data/a: make that on it if `mount` complains); what";
+    let l = ('l', "/", "/srv/data/a");
+    for (lines, mounts, is_said) in [
+        (lines("defaults"), &[l][..], true),
+        (lines("defaults"), &[], true),
+        // Its files, and so its directories, come back; or nothing mounts it.
+        (lines("defaults"), &[('k', "/", "/mnt/y"), l], false),
+        (lines("noauto"), &[l], false),
+        (fstab_line(0x66, "/srv"), &[], false),
+    ] {
+        let b = plan_of(&t, &(lines.clone(), mounts));
+        let its = b
+            .notes
+            .iter()
+            .find(|n| n.starts_with("fstab's /srv (sdk1) "));
+        assert_eq!(its.unwrap().contains(lacks), is_said, "{lines}{its:?}");
+        assert!(is_said || !b.notes.iter().any(|n| n.contains("no directory for")));
     }
 }
 

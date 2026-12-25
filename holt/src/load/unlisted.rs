@@ -84,7 +84,6 @@ use super::commands::{Builder, Cmd, safe_target_subpath};
 use super::elsewhere::skips;
 use super::landing::{Dir, Goes, Landing, There, Told};
 use super::shared::{self, glob_literal, under_dir};
-use super::{RUN_DIR, shell_quote, target};
 use crate::covered::{self, Seen};
 use crate::json::Value;
 use std::collections::BTreeSet;
@@ -292,108 +291,12 @@ enum Left {
 pub(crate) struct UnmountedLine {
     at: String,
     src: String,
-    /// Its device here.
-    dev: Option<String>,
     /// The subvolume, of a btrfs.
     subvol: Option<String>,
     noauto: bool,
     /// Its note as the mount stage first had it.
     note: String,
 }
-
-/// The filesystem of such a line, which the restored system mounts by itself, and
-/// has others mounted below that: the directories for them are to be on it, as a
-/// plain `mount -a` makes none.
-#[derive(Debug)]
-pub(crate) struct BareDisk {
-    pub at: String,
-    /// The device here.
-    dev: String,
-    subvol: Option<String>,
-    /// The external log here, of an XFS.
-    log: Option<String>,
-    /// What the partition stage's record of each of its disks starts with, by
-    /// target (`target::record_head`): another disk that has the target's name now
-    /// isn't load's to change.
-    records: Vec<(String, String)>,
-    /// Those directories, from AT on.
-    dirs: Vec<String>,
-    /// Nothing of it is in the backup.
-    pub is_empty: bool,
-}
-
-impl BareDisk {
-    fn options(&self) -> Option<String> {
-        let subvol = self.subvol.iter().map(|sv| format!("subvol=/{sv}"));
-        let log = self.log.iter().map(|l| format!("logdev={l}"));
-        let all: Vec<String> = subvol.chain(log).collect();
-        (!all.is_empty()).then(|| all.join(","))
-    }
-
-    /// What `mount` gets for it, as a shell has that, before the place.
-    pub(crate) fn source(&self) -> String {
-        let options = self.options();
-        let options = options.map(|o| format!("-o {} ", shell_quote(&o)));
-        format!("{}{}", options.unwrap_or_default(), shell_quote(&self.dev))
-    }
-
-    /// Whether load made it anew in this session, as a shell's condition: only
-    /// then is it load's to change.
-    pub(crate) fn is_made(&self) -> String {
-        let is_its = |(name, head): &(String, String)| {
-            let record = shell_quote(&target::table_record(name));
-            format!(
-                "[ \"$(head -n {} {record})\" = {} ]",
-                target::RECORD_HEAD,
-                shell_quote(head)
-            )
-        };
-        let all: Vec<String> = self.records.iter().map(is_its).collect();
-        match &all[..] {
-            [] => "false".into(),
-            all => all.join(" && "),
-        }
-    }
-
-    /// The step that makes the directories.
-    pub(crate) fn make_dirs(&self) -> Cmd {
-        let options = self.options().unwrap_or_else(|| "defaults".into());
-        let count = self.records.len().to_string();
-        let mut args = vec![RUN_DIR, &self.dev, &options, &self.at, &count];
-        args.extend(self.records.iter().flat_map(|(t, head)| [&t[..], head]));
-        args.extend(self.dirs.iter().map(String::as_str));
-        Cmd::script(MAKE_DIRS, &args)
-            .why(format!(
-                "fstab's {}, which isn't mounted for the restore: the mount points on it, of what the restored system mounts below it",
-                self.at
-            ))
-            .warns()
-    }
-}
-
-/// The script of `BareDisk::make_dirs`: $1 RUN_DIR, $2 the device, $3 its options,
-/// $4 its place, $5 how many disks it is on, and for each the target and what its
-/// record is to start with; then the directories.  Without them the restore goes on:
-/// the restored system lacks what it would mount there, and no more.
-const MAKE_DIRS: &str = r#"run=$1 dev=$2 opts=$3 at=$4 n=$5; shift 5
-m=$run/bare made=$n
-while [ "$n" -gt 0 ]; do
-  [ "$(head -n 3 "$run/partitioned/$1" 2>/dev/null)" = "$2" ] || made=0
-  shift 2; n=$((n - 1))
-done
-all=; for d; do all="$all${all:+, }$at$d"; done
-if [ "$made" = 0 ]; then
-  echo "bko-holt: warning: fstab's $at ($dev) is left as it is, since load didn't make it anew in this session: if it lacks the directories for $all, the restored system can't mount what belongs there" >&2
-  exit 0
-fi
-s=0
-if mkdir -p "$m" && mount -o "$opts" "$dev" "$m"; then
-  for d; do mkdir -p "$m$d" || s=1; done
-  umount "$m" || { s=1; umount -l "$m"; }
-else s=1; fi
-[ "$s" = 0 ] ||
-  echo "bko-holt: warning: couldn't make the directories for $all on fstab's $at ($dev): the restored system can't mount what belongs there until they are made" >&2
-exit 0"#;
 
 /// What its note says of a filesystem that the backup has no files of.
 const NONE: &str =
@@ -404,12 +307,14 @@ impl UnmountedLine {
     /// its place (GOES).
     fn text(&self, files: &str, goes: &str) -> String {
         let Self { at, src, .. } = self;
-        let is = if self.noauto { "is noauto and " } else { "" };
+        let was = if self.noauto {
+            "is noauto and wasn't mounted"
+        } else {
+            "wasn't mounted, as fstab spells it,"
+        };
         let subvol = self.subvol.iter().filter(|sv| !sv.is_empty());
         let subvol: String = subvol.map(|sv| format!(", btrfs subvolume {sv}")).collect();
-        format!(
-            "fstab's {at} ({src}{subvol}) {is}wasn't mounted when the source was dumped{files}; {goes}"
-        )
+        format!("fstab's {at} ({src}{subvol}) {was} when the source was dumped{files}; {goes}")
     }
 
     /// What it says of what the backup has at its place, of what is below that.
@@ -556,31 +461,6 @@ impl Builder<'_> {
         is_btrfs.then(|| covered::subvol_by(&self.layout.v, src, &options))
     }
 
-    /// The place that E, a line of fstab at FILE, names in another way, where the
-    /// source had it mounted: with a slash too many, or by a link (`leads_to`).
-    fn other_name(&self, e: &Value, file: &str) -> Option<String> {
-        let at = match e.get_str("leads_to") {
-            Some(to) => trim(to),
-            None => crate::sys::lexical_normal(file),
-        };
-        let v = &self.layout.v;
-        let mut mounts = v.arr_at(&["storage", "mounts"]).iter();
-        let is_it = |m: &Value| s(m, "target").is_some_and(|t| trim(&t) == at);
-        let is_there = at != trim(file) && mounts.any(|m| is_it(m) && covered::names(v, e, m));
-        is_there.then_some(at)
-    }
-
-    /// The line of fstab that names U's place in another way.
-    fn line_by_other_name(&self, u: &Unlisted) -> Option<String> {
-        let mut lines = self.layout.arr(&["storage", "fstab"]).iter();
-        lines.find_map(|e| {
-            let file = s(e, "file").filter(|f| f.starts_with('/'))?;
-            let is_its = s(e, "resolves_to").as_ref() == Some(&u.device)
-                && self.other_name(e, &file).as_ref() == Some(&u.path);
-            is_its.then(|| trim(&file))
-        })
-    }
-
     /// `unmounted_kind`, said in a note; true when the line isn't mounted for
     /// the restore.
     pub(crate) fn line_unmounted(&mut self, e: &Value, file: &str, src: &str) -> bool {
@@ -588,12 +468,6 @@ impl Builder<'_> {
             return false;
         };
         let at = trim(file);
-        if let Some(place) = self.other_name(e, file) {
-            self.notes.push(format!(
-                "fstab's {at} ({src}) is another name of {place}, where it was mounted when the source was dumped"
-            ));
-            return !anyway;
-        }
         if anyway {
             // Mounted at both (`unlisted_unheld` says so and leaves this
             // line's directory out): not made empty.
@@ -610,7 +484,6 @@ impl Builder<'_> {
         let mut line = UnmountedLine {
             at,
             src: src.to_string(),
-            dev: self.names.dev(src),
             subvol: self.line_subvol(e, src),
             noauto: has_option(e, "noauto"),
             note: String::new(),
@@ -650,64 +523,20 @@ impl Builder<'_> {
         }
         let landing = self.landing(ms, &self.tree_globs(ms));
         for line in &self.unmounted {
-            let now = self.line_note(line, &landing);
+            let now = self.line_note(line, &landing, ms);
             if let Some(n) = self.notes.iter_mut().find(|n| **n == line.note) {
                 *n = now;
             }
         }
     }
 
-    /// `bare_disks`, by MS, the mount stage's mounts.  (One whose files come back
-    /// at another place has its directories by them.)
-    pub(crate) fn disks_with_mount_points(&self, ms: &[(String, Cmd)]) -> Vec<BareDisk> {
-        let lines: Vec<&UnmountedLine> = self.unmounted.iter().filter(|l| !l.noauto).collect();
-        if self.fam.is_some() || lines.is_empty() {
-            return Vec::new();
-        }
-        let landing = self.landing(ms, &self.tree_globs(ms));
-        let places = ms.iter().map(|(p, _)| trim(p));
-        let places: BTreeSet<String> = places.chain(lines.iter().map(|l| l.at.clone())).collect();
-        let is_above = |a: &str, p: &str| a != p && under_dir(p, a);
-        let bare = |line: &&UnmountedLine| {
-            let dir = self.dir_on(&line.src, line.subvol.as_deref());
-            if self.left_empty(&line.src).is_some() || landing.home(&dir).is_some() {
-                return None;
-            }
-            let is_on_it = |p: &&String| {
-                let mut between = places.iter().filter(|q| is_above(&line.at, q));
-                is_above(&line.at, p) && !between.any(|q| is_above(q, p))
-            };
-            let dirs = places.iter().filter(is_on_it);
-            let dirs: Vec<String> = dirs.map(|p| p[line.at.len()..].to_string()).collect();
-            (!dirs.is_empty()).then_some(BareDisk {
-                at: line.at.clone(),
-                dev: line.dev.clone()?,
-                subvol: line.subvol.clone(),
-                log: self.xfs_log(&line.src),
-                records: self.records_of(&line.src),
-                dirs,
-                is_empty: !landing.has_part_of(&dir),
-            })
-        };
-        lines.iter().filter_map(bare).collect()
-    }
-
-    /// `BareDisk::records` of the filesystem on SRC.  None if a disk of it is no
-    /// target.
-    fn records_of(&self, src: &str) -> Vec<(String, String)> {
-        let record = |d: &String| {
-            let target = self.names.mapping.target_of(d)?;
-            let path = target::table_record(target);
-            let mut records = self.names.mapping.records.iter();
-            let (_, its) = records.find(|(p, _)| *p == path)?;
-            Some((target.to_string(), target::record_head(its)))
-        };
-        let all: Option<Vec<_>> = self.disks_under(src).iter().map(record).collect();
-        all.unwrap_or_default()
-    }
-
-    /// The note of LINE, by LANDING.
-    fn line_note(&self, line: &UnmountedLine, landing: &Landing<'_>) -> String {
+    /// The note of LINE, by LANDING and MS, the mount stage's mounts.
+    fn line_note(
+        &self,
+        line: &UnmountedLine,
+        landing: &Landing<'_>,
+        ms: &[(String, Cmd)],
+    ) -> String {
         let UnmountedLine { at, src, .. } = line;
         let dir = self.dir_on(src, line.subvol.as_deref());
         let files = match landing.home(&dir) {
@@ -717,7 +546,20 @@ impl Builder<'_> {
             None if self.left_empty(src).is_some() => {
                 ": the backup has none of its files, and it isn't mounted for the restore, which leaves it as it is".into()
             }
-            None => NONE.into(),
+            None => {
+                let lines = self.unmounted.iter().filter(|l| !l.noauto);
+                let places = ms.iter().map(|(p, _)| p).chain(lines.map(|l| &l.at));
+                let below = places.filter(|p| *p != at && under_dir(p, at));
+                let below: BTreeSet<&str> = below.map(String::as_str).collect();
+                let below = Vec::from_iter(below).join(", ");
+                if line.noauto || below.is_empty() {
+                    NONE.into()
+                } else {
+                    format!(
+                        "{NONE} (it has no directory for {below}: make that on it if `mount` complains)"
+                    )
+                }
+            }
         };
         let on = match landing.goes(at) {
             Goes::On(q, Some(_)) if landing.is_home(at) => q,
@@ -1098,19 +940,11 @@ impl Builder<'_> {
             let why = self
                 .unlisted_hidden(u)
                 .unwrap_or_else(|| "so that its files go back on it".into());
-            let line = self.line_by_other_name(u);
             // (load/elsewhere.rs says it of one with a line for the place where
             // it was hidden.)
             if !self.is_moved(&u.device, u.subvol.as_deref()) {
-                let (by, then) = match &line {
-                    Some(line) => (format!(", by fstab's line for {line}"), ""),
-                    None => (
-                        ", though fstab has no line for it".into(),
-                        "; the restored fstab doesn't list it, as the source's didn't",
-                    ),
-                };
                 self.notes.push(format!(
-                    "{what} was mounted at {} when backed up{by}: mounted there for the restore{ro}, {why}{then}",
+                    "{what} was mounted at {} when backed up, though fstab has no line for it: mounted there for the restore{ro}, {why}; the restored fstab doesn't list it, as the source's didn't",
                     u.path
                 ));
             }
@@ -1119,10 +953,8 @@ impl Builder<'_> {
             ms.push((
                 u.path.clone(),
                 c.why(format!(
-                    "{}: mounted at {} when backed up, by {}",
-                    u.device,
-                    u.from,
-                    line.map_or("no fstab line".into(), |l| format!("fstab's line for {l}"))
+                    "{}: mounted at {} when backed up, by no fstab line",
+                    u.device, u.from
                 )),
             ));
             mounted.push((u.identity(), u.path.clone(), true));
@@ -1535,7 +1367,7 @@ impl Builder<'_> {
             }),
             "xfs" => {
                 keep(&mut o, &|x| x == "nouuid");
-                if let Some(l) = self.xfs_log(&u.device) {
+                if let Some(l) = self.unlisted_xfs_log(u) {
                     o.push(format!("logdev={l}"));
                 }
             }
@@ -1551,12 +1383,12 @@ impl Builder<'_> {
         }
     }
 
-    /// The external log the format stage makes the XFS on DEVICE with, here
+    /// The external log the format stage makes U's XFS with, here
     /// (`storage.xfs_external_logs`, as `mkfs_xfs` is given it).
-    fn xfs_log(&self, device: &str) -> Option<String> {
+    fn unlisted_xfs_log(&self, u: &Unlisted) -> Option<String> {
         let uuid = self
             .layout
-            .device(device)
+            .device(&u.device)
             .and_then(|d| d.get("content"))
             .and_then(|c| s(c, "uuid"))?;
         let ld = self

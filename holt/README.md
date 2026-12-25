@@ -468,8 +468,6 @@ hand, then `--only boot`.
   partitions (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS,
   SteamOS), `dump` refuses (exit 3) when another disk is mounted over one of
   them: the backup would have that disk's files as the system's.  An fstab
-  entry whose mount point is, or is below, a symbolic link that nothing is
-  mounted at itself has `leads_to`, where that leads.  An fstab
   or crypttab tag (`LABEL=`, `PARTLABEL=`, `UUID=`, `PARTUUID=`), or
   udev's /dev/disk/by-label (by-partlabel, by-uuid, by-partuuid) link of
   one, that two or more filesystems or partitions hold names the one the

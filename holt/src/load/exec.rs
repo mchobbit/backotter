@@ -20,6 +20,7 @@
 use super::anew;
 use super::codes::{FailureCode, Problems};
 use super::commands::Cmd;
+use super::grubmeta;
 use super::jsonout::{self, FailFacts};
 use super::keptwipe;
 use super::layout::Layout;
@@ -2641,6 +2642,8 @@ fn run_core(
             forget_copy(sys, &p);
             let _ = std::fs::remove_file(sys.p(&status::boot_marker()));
             let _ = std::fs::remove_file(sys.p(&status::boot_started_marker()));
+            // What a boot stage kept is of files that are gone.
+            let _ = std::fs::remove_file(sys.p(&grubmeta::list_path()));
         }
         // Read the disks back: the stage must show as done.  The restore's
         // by the tree alone: its row needs the mark written next (under
@@ -10611,6 +10614,22 @@ mod tests {
                 assert_eq!(t.p(k).exists(), !gone, "{name}: {k}");
             }
         }
+    }
+
+    /// So does a format stage the list of GRUB's files' metadata: a tree
+    /// copied by hand onto the new file systems has its own.
+    #[test]
+    fn format_forgets_the_list_of_grubs_files() {
+        let (t, s, l) = restored("load-exec-format-grub-meta", "/usr/sbin/rustic-bko");
+        let fine = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Ok(Vec::new());
+        let list = grubmeta::list_path();
+        t.file(&list, "");
+        let a = opts_of(&["--map", "vda=vdb", "--only", "format", "--commit"]);
+        let (code, out, err) = run_with(&layout_of(&l), &a, &s, &[Stage::Format], &fine);
+        // FINE makes no file system: the stage's read-back says so.
+        assert_eq!(code, EXIT_FAILED, "{out}{err}");
+        assert!(err.contains("format ran, but"), "{out}{err}");
+        assert!(!t.p(&list).exists());
     }
 
     /// The partition stage forgets each table's record before it writes, so

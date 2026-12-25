@@ -3,7 +3,8 @@
 **2026-12-25: BackShot1 on the A100 passed: install, backup, one restore
 round and verify, nothing unexpected (see "Real run").** Before it, the QEMU
 rehearsal passed, and HoltTest1 run mxl2 differed in three file modes alone,
-which the user accepted that day (see "Run mxl2"). On `os/mx`:
+which the user accepted that day (see "Run mxl2"); load has since been changed
+to give them back (see "Run mxl1"), which no run on MX has shown yet. On `os/mx`:
 `testvm/realworld/mx-bootstrap.sh`, its rehearsal `mx-bootstrap-qemu.sh`, the
 guest's builder `testvm/make-mx.sh`, their unit tests
 (`testvm/test2/tests/test_mx_bootstrap.py`), BackShot1's two fixes
@@ -585,19 +586,20 @@ reads it as UTC, on both sides. So `EFI/debian` and its `grub.cfg` came out
 vm-mount gets load's option for this guest, from the source's dump, as GNOME
 OS's does. BackShot1 backs up the running system, so its comparison was right.
 
-**Three modes, accepted as they are (3 of the 7).** In `/boot/grub/x86_64-efi`,
+**Three modes, load's own (3 of the 7), accepted for run mxl2.** In
+`/boot/grub/x86_64-efi`,
 `core.efi`, `grub.efi` and `load.cfg` are 0664 on the source and 0644 on the
 restored disk. This is what load really writes: its boot stage runs
 grub-install again, under umask 022, and that makes the three anew. The source
 has 0664 because the bootstrap sets MX's installer's umask, 0002, which is
 probably the live user's (`pam_umask`, `USERGROUPS_ENAB`). 25.3 on the A100,
 installed by that installer, had the same three. `grubenv` is 0664 too, but it
-comes from the backup and keeps its mode. bs1-manifest expects exactly this
-change, on any system (since commit 062dfadbe of 2026-12-23; seen with MX 25.3
-and Zorin 18). ht1.sh's judge.py expects it nowhere. A fix in holt would give
-the three the source's modes after grub-install. It would change what a restore
-writes, so it is the user's decision. **Until then run mxl2 should end with
-`FAIL fsmeta: DIFF mode: 3` and no other FAIL.**
+comes from the backup and keeps its mode. Now load gives the files the
+source's modes back after grub-install (`bko-holt grub-meta`,
+docs/design/layload.md, the boot stage's step 6). bs1-manifest expected the
+change on any system since commit 062dfadbe of 2026-12-23 (seen with MX 25.3
+and Zorin 18), and no longer does; ht1.sh's judge.py never did. **With a
+bko-holt that has this, a run should have no `DIFF mode`.** mxl1's hadn't.
 
 vm-mount's and ht1.sh's lines for this are in blocks marked
 `# t2-only: mx254luks`, switched on by the guest's name, and re-key no

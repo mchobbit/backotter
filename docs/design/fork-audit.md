@@ -130,7 +130,7 @@ Then one new bin round, rel13, carrying all of it.
 - **D2: dynamic tools.** Recommended: all of F2. Miri and the sanitizers need the nightly toolchain, which is only on Chopin. Alternative: F1 only, which finds no undefined behaviour at run time.
 - **D3: the 14 output-changing findings.** Recommended: put them to you one by one once F10 has confirmed them, each with its effect on restic-bko parity. Alternative: decide them as a batch.
 - **D4: dropping obsolete patches.** Recommended: F9 lists the candidates, and dropping one is a separate decision for you, never part of this audit's fixes.
-- **D5: effort.** Decided by the user on 2026-11-22. Everything runs at High, except F10's second reads of findings in F3-F5 (unsafe FFI) and F6 (restore concurrency). Those run at Extreme (`effort: 'max'`), because confirming one means checking each layout against the OS headers, or each thread interleaving. That is about 10-15 agents.
+- **D5: effort.** Everything runs at High (user, 2026-12-24; this drops the 2026-11-22 exception that put some second reads at `max`). F10's second reads of findings in F3-F5 (unsafe FFI) and F6 (restore concurrency) need the most care, because confirming one means checking each layout against the OS headers, or each thread interleaving. That is about 10-15 agents.
 - **D6: the vehicle.** Recommended: one workflow, with F0-F2 on the farm, then F3-F9 in parallel, then F10. F11 runs as one High agent per finding group. F12 is scripted.
 
 ## Risks

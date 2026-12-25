@@ -14,6 +14,7 @@ use super::codes::{Problem, ProblemCode};
 use super::commands::Builder;
 use super::layout::{Layout, MdUse, device_in};
 use crate::json::Value;
+use crate::parttable::NOTHING_TO_BACK_UP;
 
 /// What names a device: the first of these found for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,8 +395,8 @@ pub(crate) fn called(d: &Value, dev: &str) -> String {
     }
 }
 
-/// A data partition, LV or md array with nothing recognised on it that
-/// nothing names at all.
+/// A partition, LV or md array with nothing recognised on it that nothing
+/// names at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Unused {
     pub dev: String,
@@ -448,14 +449,23 @@ pub(crate) fn unused(v: &Value) -> Vec<Unused> {
             }
         }
     };
+    // Beside Linux, one of any other type is another system's (Apple APFS),
+    // which bko-backup leaves out by name.  A BSD's own slice, with nothing
+    // on it, holds its disklabel.
+    let partitions = if crate::other::Family::of_layout(v).is_none() {
+        ("partitions", "type", NOTHING_TO_BACK_UP, false)
+    } else {
+        ("partitions", "type", &DATA_TYPES[..], true)
+    };
     for sect in ["disks", "softraid_volumes"] {
         for d in arr(v, &["storage", sect]) {
-            for (list, key, types) in [
-                ("partitions", "type", &DATA_TYPES[..]),
-                ("label_partitions", "fstype", &DATA_LABEL_TYPES[..]),
+            for (list, key, types, there) in [
+                partitions,
+                ("label_partitions", "fstype", &DATA_LABEL_TYPES[..], true),
             ] {
                 for p in arr(d, &[list]) {
-                    if s(p, key).is_some_and(|t| types.iter().any(|x| x.eq_ignore_ascii_case(t))) {
+                    let one = |t: &str| types.iter().any(|x| x.eq_ignore_ascii_case(t));
+                    if s(p, key).is_some_and(|t| one(t) == there) {
                         add(p, "partition");
                     }
                 }
@@ -840,7 +850,9 @@ impl Builder<'_> {
         }
         self.swap_under_gpt();
         for u in unused(&self.layout.v) {
-            if self.names.dev(&u.dev).is_some() {
+            // (left_out.rs has a note of its own.)
+            let left_out = super::left_out::is(self.layout, &u.dev);
+            if !left_out && self.names.dev(&u.dev).is_some() {
                 self.notes.push(format!(
                     "{}: nothing bko-holt recognises is on it and nothing the dump ties to it mounts it: it comes back as an empty {}",
                     u.name, u.what
@@ -1163,6 +1175,31 @@ mod tests {
             "{:?}",
             b.notes
         );
+    }
+
+    /// QA 10: beside Linux so is one of any type (Apple APFS, another
+    /// system's slice), but those with nothing to back up (Microsoft
+    /// reserved, swap).
+    #[test]
+    fn an_unused_partition_of_any_type_is_a_note() {
+        let of = |ty: &str| {
+            unused(&j(&format!(
+                r#"{{"storage": {{"disks": [{{"name": "sda", "partitions": [{{"name": "sda3", "type": "{ty}", "content": null}}]}}]}}}}"#
+            )))
+            .len()
+        };
+        for ty in [
+            "7c3457ef-0000-11aa-aa11-00306543ecac",
+            "48465300-0000-11AA-AA11-00306543ECAC",
+            crate::parttable::MS_BASIC_DATA,
+            "0xa6",
+            "0x83",
+        ] {
+            assert_eq!(of(ty), 1, "{ty}");
+        }
+        for ty in NOTHING_TO_BACK_UP {
+            assert_eq!(of(ty), 0, "{ty}");
+        }
     }
 
     #[test]

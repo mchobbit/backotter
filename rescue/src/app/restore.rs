@@ -1490,6 +1490,7 @@ impl App {
         self.keys.clear();
         self.password = None;
         self.ssh_key = None;
+        self.rest_login = None;
     }
 
     /// The runs are over: the session's files are its own again, the log
@@ -1940,6 +1941,7 @@ impl App {
         self.keys.clear();
         self.password = None;
         self.ssh_key = None;
+        self.rest_login = None;
     }
 
     /// Restart: the stick still in is said first, with Restart anyway.

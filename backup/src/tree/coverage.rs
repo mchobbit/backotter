@@ -1,0 +1,2080 @@
+//! What the tree must cover (docs/design/bko-backup.md, Run step 4), from
+//! the dump made with one `--only-disk` per recorded disk:
+//!
+//! - every file system on the recorded disks, through any stack of
+//!   partitions, md, LUKS and LVM, is mounted by the system (so in the
+//!   tree, or left out on purpose by the dump: Ubuntu's ZFS keystore) and
+//!   not only under another file system's mount at the same path, is a
+//!   hint's device, is another device of a file system that is (a btrfs
+//!   or bcachefs over several, a btrfs's seed device; a copy with the same
+//!   UUID isn't), or is left out by setup (by UUID, or by its partition's
+//!   PARTUUID);
+//!   bs1-common's `check_coverage`, widened from its list of types to
+//!   every device the dump probed as a file system;
+//! - every LUKS container, md member and LVM physical volume is open (a
+//!   closed one's file systems were never probed), or left out by setup, or
+//!   a physical volume with nothing on it (`empty_pvs`);
+//! - every ZFS pool is imported (one that isn't gives the dump no dataset),
+//!   or left out by setup (`pools`);
+//! - every btrfs subvolume is mounted or under one that is (`subvolumes`);
+//! - every ZFS filesystem dataset of the recorded disks' pools with
+//!   `canmount` not `off` and a mountpoint is a tree source, a hint source,
+//!   left out by setup (it or a parent), or, when nothing mounts it and
+//!   `canmount=on`, read for the run (`Origin::Unmounted`: from its
+//!   snapshot, snap/zfs.rs, else mounted read-only, said there);
+//!   one whose key isn't loaded is refused, and one with `canmount=noauto`
+//!   that nothing mounts too (bko-holt load mounts only the `noauto`
+//!   datasets the dump saw mounted, so its files would come back in its
+//!   parent's); one nothing mounts that has no mount point of its own
+//!   (`mountpoint=legacy`; none, or `canmount=off`, with files in it) is
+//!   said, not in the backup, and so is a volume with no device;
+//! - each is mounted at a path the layout can name (UTF-8);
+//! - the target is on none of the recorded disks.
+//!
+//! A refusal for something setup can leave out has the name a left-out
+//! entry gives it (`way_out`); what the system needs (`needed`) has none.
+
+use super::sources::{LabelPool, label_pools, labels_taken, layout_pools, pool_of};
+use super::{Entry, Hint, Origin, Refusals, Setup, blank, exact, path_ok};
+use crate::config::{LeftOut, LeftOutId};
+use bko_holt::json::Value;
+use bko_holt::load::commands::Taken;
+use bko_holt::parttable;
+use bko_holt::report::{human, system_mount};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Options of the read-only mount of a dataset nothing mounts, as the
+/// dump's hints for an inactive boot environment's (`crate::zfs_be`).
+pub const DATASET_OPTIONS: &str = "ro,zfsutil,nodev,nosuid,noexec";
+
+/// One device of the layout, as coverage needs it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "what the dump says of it, each by itself"
+)]
+pub struct Dev {
+    pub name: String,
+    pub path: Option<String>,
+    pub links: Vec<String>,
+    pub fstype: Option<String>,
+    pub usage: Option<String>,
+    pub uuid: Option<String>,
+    pub label: Option<String>,
+    pub mounted: bool,
+    /// Where the system mounts it (the dump's `mounted_at`).
+    pub mounted_at: Vec<String>,
+    /// Those of them where another mount hid it, one over a directory above
+    /// too, so that files of it are in no backup (the dump's `covered_by`).
+    pub hidden: Vec<String>,
+    /// What is open on it, by kernel name (a LUKS mapping, an md array,
+    /// LVM volumes).
+    pub holders: Vec<String>,
+    /// For a btrfs or bcachefs, this device's own identity in its file
+    /// system (btrfs's device UUID or ID, bcachefs's index), and how many
+    /// devices the file system has.
+    pub member: Option<String>,
+    pub members: Option<u64>,
+    /// The btrfs that are built on it, a seed device, by UUID: it is a device
+    /// of theirs too, with a UUID of its own.
+    pub seed_of: Vec<String>,
+    /// A partition's PARTUUID.
+    pub partuuid: Option<String>,
+    /// Why the system needs it though nothing may have it mounted
+    /// (`needed`): setup doesn't offer to leave it out.
+    pub needed: Option<String>,
+    /// Where fstab has the system mount it by itself (no `noauto`).
+    pub fstab: Option<String>,
+    /// Nothing bko-holt recognises is on it, though something may be
+    /// (`unknown`): what it is said as in place of a type.
+    pub unknown: Option<String>,
+    /// Its start is all zeros (`blank.rs`).
+    pub blank: bool,
+    /// A whole disk, no ZFS volume.
+    pub disk: bool,
+    /// An LVM physical volume with nothing on it to open (`empty_pvs`).
+    pub empty_pv: bool,
+    /// The ZFS volume it is, or is a partition of.
+    pub volume: Option<String>,
+    /// The GUID of that one's pool.
+    pub pool: Option<String>,
+    /// What it is open on, by kernel name, and is gone without: what it is a
+    /// holder of; a partition (`md0p1`), the array or volume it is of; a ZFS
+    /// volume, its pool's devices.  Empty for a disk and its partitions.
+    pub on: Vec<String>,
+    /// The other devices of the imported ZFS pool or the open LVM group it
+    /// is in.
+    pub with: Vec<String>,
+    /// An array of firmware RAID (Intel's, DDF), or their container, which
+    /// load can't make.
+    pub firmware: bool,
+    /// It has the labels of a pool a device of which has something else on it
+    /// now (`LabelPool::taken`): that pool's name is none for it.
+    pub old_pool: bool,
+}
+
+impl Dev {
+    /// What bko-holt recognises on it, by its type and UUID.
+    pub fn holds(&self) -> Option<String> {
+        let ty = self.fstype.as_ref()?;
+        Some(match &self.uuid {
+            Some(u) => format!("{ty} {u}"),
+            None => ty.clone(),
+        })
+    }
+}
+
+/// `Dev::hidden` of the device NAME.
+fn hidden(layout: &Value, name: &str) -> Vec<String> {
+    layout
+        .arr_at(&["storage", "mounts"])
+        .iter()
+        .filter(|m| m.get_str("device") == Some(name))
+        .filter(|m| {
+            m.at(&["covered_by", "target"]).is_some()
+                && m.str_at(&["covered_by", "seen"]) != Some("all")
+        })
+        .filter_map(|m| m.get_str("target").map(str::to_string))
+        .collect()
+}
+
+/// Every device the layout describes: the disks, md arrays and
+/// device-mapper devices, their partitions, loop devices, and the rest.
+pub fn devices(layout: &Value) -> Vec<Dev> {
+    let needed = needed(layout);
+    let empty_pvs = empty_pvs(layout);
+    let blank: Vec<Option<&str>> = layout
+        .arr_at(&["blank"])
+        .iter()
+        .map(Value::as_str)
+        .collect();
+    let pool_parts: Vec<&str> = layout
+        .arr_at(&["storage", "dm_devices"])
+        .iter()
+        .filter(|d| matches!(d.str_at(&["dm", "lv_layer"]), Some("tdata" | "tmeta")))
+        .filter_map(|d| d.get_str("name"))
+        .collect();
+    let pools = label_pools(layout);
+    // (An imported pool's other devices are its own all the same.)
+    let old = pools.iter().filter(|p| p.taken.is_some() && p.imported.is_none());
+    let mut old: BTreeSet<String> = old.flat_map(|p| p.on.iter().cloned()).collect();
+    old.extend(labels_taken(layout).into_iter().flatten().map(|t| t.dev));
+    let units = units(layout, &pools);
+    let all = each(layout);
+    let disks = layout.arr_at(&["storage", "disks"]);
+    let one = |(d, whole): &(&Value, &Value)| -> Option<Dev> {
+        let volume = zfs_volume(whole);
+        let pool = volume.as_deref().map(pool_of);
+        let pool = pool.and_then(|n| pools.iter().find(|p| p.imported.as_deref() == Some(n)));
+        let is = |x: &Value| std::ptr::eq(x, *whole);
+        // (A disk's partitions are there as long as it is.)
+        let of_a_stack = !is(d) && !disks.iter().any(is);
+        let s = |k: &[&str]| d.str_at(k).map(str::to_string);
+        let l = |k: &str| -> Vec<String> {
+            d.arr_at(&[k])
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        };
+        Some(Dev {
+            name: d.get_str("name")?.to_string(),
+            path: s(&["path"]),
+            links: l("links"),
+            fstype: s(&["content", "type"]),
+            usage: s(&["content", "usage"]),
+            uuid: s(&["content", "uuid"]),
+            label: s(&["content", "label"]),
+            mounted: !d.arr_at(&["mounted_at"]).is_empty(),
+            mounted_at: l("mounted_at"),
+            hidden: hidden(layout, d.get_str("name")?),
+            holders: l("holders"),
+            member: d
+                .str_at(&["content", "device", "uuid"])
+                .map(str::to_string)
+                .or_else(|| {
+                    d.at(&["content", "device", "devid"])
+                        .or_else(|| d.at(&["content", "dev_idx"]))
+                        .and_then(Value::as_u64)
+                        .map(|n| n.to_string())
+                }),
+            members: d
+                .at(&["content", "num_devices"])
+                .or_else(|| d.at(&["content", "nr_devices"]))
+                .and_then(Value::as_u64),
+            seed_of: layout
+                .arr_at(&["storage", "btrfs"])
+                .iter()
+                .filter(|f| {
+                    let mut seeds = f.arr_at(&["seeds"]).iter();
+                    seeds.any(|x| x.get_str("device") == d.get_str("name"))
+                })
+                .filter_map(|f| f.get_str("uuid").map(str::to_string))
+                .collect(),
+            partuuid: s(&["uuid"]),
+            needed: needed.get(d.get_str("name")?).cloned(),
+            fstab: fstab_path(layout, d.get_str("name")?),
+            unknown: unknown(d, &pool_parts),
+            blank: blank.contains(&d.get_str("name")),
+            disk: d.get_str("kind") == Some("disk")
+                && !l("links").iter().any(|l| l.starts_with("/dev/zvol/")),
+            empty_pv: empty_pvs.contains(d.get_str("name")?),
+            on: match &volume {
+                Some(_) => pool.map(|p| p.on.clone()).unwrap_or_default(),
+                None if of_a_stack => vec![whole.get_str("name")?.to_string()],
+                None => under(whole.get_str("name")?, &all),
+            },
+            with: units
+                .iter()
+                .filter(|u| u.contains(&d.get_str("name").unwrap_or_default()))
+                .flatten()
+                .filter(|o| Some(**o) != d.get_str("name"))
+                .map(|o| (*o).to_string())
+                .collect(),
+            firmware: d
+                .str_at(&["md", "metadata_version"])
+                .is_some_and(|m| m.starts_with("external:")),
+            pool: pool.map(|p| p.guid.clone()),
+            old_pool: old.contains(d.get_str("name")?),
+            volume,
+        })
+    };
+    all.iter().filter_map(one).collect()
+}
+
+/// Where fstab has the system mount device NAME by itself.
+fn fstab_path(layout: &Value, name: &str) -> Option<String> {
+    let waits = |e: &&Value| {
+        e.get_str("options")
+            .is_some_and(|o| o.split(',').any(|o| o == "noauto"))
+    };
+    layout
+        .arr_at(&["storage", "fstab"])
+        .iter()
+        .filter(|e| e.get_str("resolves_to") == Some(name) && !waits(e))
+        .filter_map(|e| e.get_str("file"))
+        .find(|f| f.starts_with('/'))
+        .map(str::to_string)
+}
+
+/// Every device the layout describes, each with the one it is a partition
+/// of (else itself).
+pub(super) fn each(layout: &Value) -> Vec<(&Value, &Value)> {
+    let list = |k: &str| layout.arr_at(&["storage", k]);
+    let mut out = Vec::new();
+    for d in ["disks", "md_arrays", "dm_devices"]
+        .into_iter()
+        .flat_map(list)
+    {
+        out.push((d, d));
+        out.extend(d.arr_at(&["partitions"]).iter().map(|p| (p, d)));
+    }
+    for d in ["loop_devices", "other_devices"].into_iter().flat_map(list) {
+        out.push((d, d));
+    }
+    out
+}
+
+/// The devices of ALL that NAME is a holder of.
+fn under(name: &str, all: &[(&Value, &Value)]) -> Vec<String> {
+    all.iter()
+        .filter(|(d, _)| {
+            d.arr_at(&["holders"])
+                .iter()
+                .any(|h| h.as_str() == Some(name))
+        })
+        .filter_map(|(d, _)| d.get_str("name").map(str::to_string))
+        .collect()
+}
+
+/// The ZFS volume D is, by its link (`/dev/zvol/POOL/...`, a `+` for a
+/// space).
+fn zfs_volume(d: &Value) -> Option<String> {
+    d.arr_at(&["links"])
+        .iter()
+        .filter_map(Value::as_str)
+        .find_map(|l| l.strip_prefix("/dev/zvol/"))
+        .map(|v| v.replace('+', " "))
+}
+
+/// The devices of each of POOLS that is imported and of each open LVM group.
+fn units<'a>(layout: &'a Value, pools: &'a [LabelPool]) -> Vec<Vec<&'a str>> {
+    let of_pools = pools
+        .iter()
+        .filter(|p| p.imported.is_some())
+        .map(|p| p.on.iter().map(String::as_str).collect());
+    let of_groups = layout
+        .arr_at(&["storage", "lvm", "volume_groups"])
+        .iter()
+        .filter(|vg| open_group(vg))
+        .map(|vg| {
+            vg.arr_at(&["physical_volumes"])
+                .iter()
+                .filter_map(|p| p.get_str("device"))
+                .collect()
+        });
+    of_pools.chain(of_groups).collect()
+}
+
+/// Whether an LV of volume group VG is active.
+fn open_group(vg: &Value) -> bool {
+    vg.arr_at(&["logical_volumes"])
+        .iter()
+        .any(|l| l.get_str("active_device").is_some())
+}
+
+/// The physical volumes, by kernel name, of the open LVM groups that no LV
+/// has a segment on (`vgextend` just added it), or only a thin pool's spare,
+/// which LVM never activates: nothing is in them, and there is nothing to
+/// open.  By the group's metadata, since one with an LV that isn't active has
+/// no holder either.
+fn empty_pvs(layout: &Value) -> BTreeSet<&str> {
+    let mut out = BTreeSet::new();
+    for vg in layout.arr_at(&["storage", "lvm", "volume_groups"]) {
+        let lvs = vg.arr_at(&["logical_volumes"]);
+        if !open_group(vg) {
+            continue;
+        }
+        // A segment names the PVs it is on in a list (`stripes`; a pvmove's
+        // in `mirrors`).
+        let used: BTreeSet<&str> = lvs
+            .iter()
+            .filter(|l| !l.get_str("name").is_some_and(|n| n.ends_with("_pmspare")))
+            .flat_map(|l| l.arr_at(&["segments"]))
+            .filter_map(Value::as_object)
+            .flatten()
+            .filter_map(|(_, v)| v.as_array())
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        out.extend(
+            vg.arr_at(&["physical_volumes"])
+                .iter()
+                .filter(|p| p.get_str("name").is_some_and(|n| !used.contains(n)))
+                .filter_map(|p| p.get_str("device")),
+        );
+    }
+    out
+}
+
+/// What D, on which the dump recognised nothing (its `content` is null), is
+/// said as: a partition's type, and its size.  None when that is as it
+/// should be: a type with nothing to back up, a device of partitions, LVM's
+/// own layers and a thin pool (over one of `pool_parts`), one the backup has
+/// byte for byte, memory and removable media.
+fn unknown(d: &Value, pool_parts: &[&str]) -> Option<String> {
+    let set = |k: &[&str]| d.at(k).is_some_and(|v| !v.is_null());
+    let ty = d.get_str("type");
+    let nothing = d.get("content").is_some_and(Value::is_null)
+        && matches!(d.get_str("kind"), None | Some("disk" | "md" | "dm"));
+    let as_it_should = parted(d)
+        || set(&["dm", "lv_layer"])
+        || set(&["raw_partition"])
+        || set(&["esp_image"])
+        || ty.is_some_and(|t| {
+            parttable::NOTHING_TO_BACK_UP
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(t))
+        })
+        || d.arr_at(&["slaves"])
+            .iter()
+            .any(|s| s.as_str().is_some_and(|s| pool_parts.contains(&s)));
+    if !nothing || as_it_should {
+        return None;
+    }
+    let size = human(d.get_u64("size_bytes").unwrap_or(0));
+    Some(match (d.get_str("type_name"), ty) {
+        (Some(n), _) => format!("{n}, {size}"),
+        (None, Some(t)) => format!("type {t}, {size}"),
+        (None, None) => size,
+    })
+}
+
+/// Whether D is a device of partitions, or a disk whose GPT has none yet.  Not
+/// one with an MBR and no partition: the sector may be anything's that ends as
+/// one does (`BitLocker`'s boot sector), or a damaged one, and load makes
+/// none.  Nor a volume with a table and no partition: the kernel makes none
+/// for what is open in a LUKS container, say, and there may be some.
+fn parted(d: &Value) -> bool {
+    let disk = d.get_str("kind") == Some("disk") && zfs_volume(d).is_none();
+    let table = d.get("partition_table").is_some_and(|t| !t.is_null());
+    !d.arr_at(&["partitions"]).is_empty() || table && disk && mbr(d).is_none()
+}
+
+/// The MBR that D has, by its signature (empty: the dump has none).
+pub(super) fn mbr(d: &Value) -> Option<&str> {
+    let t = d.get("partition_table")?;
+    let is = matches!(t.get_str("type"), Some("dos" | "mbr"));
+    is.then(|| t.get_str("disk_signature").unwrap_or_default())
+}
+
+/// The devices the system needs, by kernel name, each with why, found
+/// without its being mounted: fstab or the mount table has it at one of the
+/// system's own mount points (a `noauto` /boot; a mount another one hides),
+/// the machine started from it, or the backup has no other EFI system
+/// partition, or no /boot and it is the extended boot partition systemd-boot
+/// reads (another system's, beside a GRUB, isn't).
+fn needed(layout: &Value) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (list, dev, at) in [
+        ("fstab", "resolves_to", "file"),
+        ("mounts", "device", "target"),
+    ] {
+        for e in layout.arr_at(&["storage", list]) {
+            if let (Some(d), Some(p)) = (e.get_str(dev), e.get_str(at)) {
+                if system_mount(p) {
+                    out.entry(d.to_string())
+                        .or_insert_with(|| format!("the system has it at {p}"));
+                }
+            }
+        }
+    }
+    let sources = layout.arr_at(&["storage", "backup_sources"]);
+    let in_tree = |p: &Value| {
+        sources
+            .iter()
+            .any(|s| s.get_str("device").is_some() && s.get_str("device") == p.get_str("name"))
+    };
+    let parts: Vec<&Value> = layout
+        .arr_at(&["storage", "disks"])
+        .iter()
+        .flat_map(|d| d.arr_at(&["partitions"]))
+        .collect();
+    let of_type = |p: &Value, types: &[&str]| {
+        p.get_str("type")
+            .is_some_and(|t| types.iter().any(|x| t.eq_ignore_ascii_case(x)))
+    };
+    let esp = |p: &Value| of_type(p, &[parttable::ESP, "0xef"]);
+    let has_esp = layout.str_at(&["firmware", "mode"]) == Some("bios")
+        || parts.iter().any(|p| esp(p) && in_tree(p))
+        || sources.iter().any(|s| {
+            s.get_str("fstype") == Some("vfat") && s.get_str("path").is_some_and(system_mount)
+        });
+    let reads_xbootldr = !sources.iter().any(|s| s.get_str("path") == Some("/boot"))
+        && layout
+            .str_at(&["boot", "efi", "loader_interface", "loader_info"])
+            .is_some_and(|l| l.starts_with("systemd-boot"));
+    for p in parts.into_iter().filter(|p| !in_tree(p)) {
+        let why = if p.get_str("uuid").is_some_and(|u| started_from(layout, u)) {
+            "the machine started from it"
+        } else if esp(p) && !has_esp {
+            "the backup has no other EFI system partition"
+        } else if of_type(p, &[parttable::XBOOTLDR]) && reads_xbootldr {
+            "the backup has no /boot"
+        } else {
+            continue;
+        };
+        if let Some(n) = p.get_str("name") {
+            out.entry(n.to_string()).or_insert_with(|| why.to_string());
+        }
+    }
+    out
+}
+
+/// Whether the machine started from the partition with PARTUUID U: its boot
+/// loader says so (`LoaderDevicePartUUID`), or the firmware's boot entry
+/// it started by names it.
+fn started_from(layout: &Value, u: &str) -> bool {
+    let efi = |k: &[&str]| layout.at(&["boot", "efi"]).and_then(|e| e.at(k));
+    if efi(&["loader_interface", "loader_device_partuuid"])
+        .and_then(Value::as_str)
+        .is_some_and(|x| same_uuid(x, u))
+    {
+        return true;
+    }
+    let Some(now) = efi(&["boot_current"]).and_then(Value::as_str) else {
+        return false;
+    };
+    let named = format!(",{},", u.to_ascii_lowercase());
+    layout
+        .arr_at(&["boot", "efi", "entries"])
+        .iter()
+        .filter(|e| e.get_str("number") == Some(now))
+        .flat_map(|e| e.arr_at(&["device_path"]))
+        .filter_map(Value::as_str)
+        .any(|p| p.to_ascii_lowercase().contains(&named))
+}
+
+/// Why entry L, which names device D, doesn't cover it: its partition holds
+/// something else than setup saw (one that held nothing was formatted; an
+/// MBR's PARTUUIDs are numbers, which move when a partition is deleted), or
+/// the system has come to use it.  None: it is what setup left out.
+pub fn unlike(l: &LeftOut, d: &Dev) -> Option<String> {
+    let of_partition = match &l.id {
+        LeftOutId::Partuuid(p) => Some((p, None)),
+        LeftOutId::Held { partuuid, holds } => Some((partuuid, Some(holds))),
+        LeftOutId::Uuid(_) | LeftOutId::Dataset(_) | LeftOutId::Pool { .. } => None,
+    };
+    if let Some((p, then)) = of_partition.filter(|(_, then)| d.holds().as_ref() != *then) {
+        let then = then.map_or("nothing bko-holt recognises", String::as_str);
+        return Some(format!(
+            "isn't what setup left out as PARTUUID {p}, which held {then}"
+        ));
+    }
+    let seen = l.path.as_deref();
+    let why = match (&d.needed, &d.fstab) {
+        (Some(why), _) if !seen.is_some_and(system_mount) => why.clone(),
+        (None, Some(at)) if of_partition.is_some() && seen != Some(at) => {
+            format!("fstab has it at {at}")
+        }
+        _ => return None,
+    };
+    Some(format!("was left out by setup, but {why} now"))
+}
+
+/// What setup left out is what it saw (`unlike`): else it would be in no
+/// backup with a line at most.  Refusals go to R, but for a device that has
+/// one, which says what to do.
+pub fn changed(devs: &[Dev], setup: &Setup<'_>, r: &mut Refusals) {
+    for d in devs.iter().filter(|d| !setup.left_out_device(d)) {
+        let what = shown(d);
+        let Some(why) = setup.naming(d).find_map(|l| unlike(l, d)) else {
+            continue;
+        };
+        if !r.list.iter().any(|(_, t)| t.contains(&what)) {
+            r.add(
+                "uncovered",
+                format!("{what} {why}: run setup again, to back it up or to leave it out"),
+            );
+        }
+    }
+}
+
+/// What setup left out of DEVS, by kernel name: the devices it named, and
+/// what is open on them (a LUKS container left out closed, opened since);
+/// firmware RAID, which load can't make, once all there is on it is; not one
+/// that something else needs (a container the system's own LVM group has
+/// since been given), which no restore could do without.
+pub fn left_out(devs: &[Dev], setup: &Setup<'_>) -> BTreeSet<String> {
+    let named = devs.iter().filter(|d| setup.left_out_device(d));
+    let mut out = with_open(devs, named.map(|d| d.name.clone()).collect());
+    for raid in devs.iter().filter(|d| d.firmware) {
+        let of_it = with_open(devs, raid.on.iter().cloned().collect());
+        let all = with_open(devs, out.union(&of_it).cloned().collect());
+        // (What is open on it is judged by itself.)
+        let stays = |d: &Dev| {
+            d.mounted
+                || d.needed.is_some()
+                || d.fstype.is_some() && d.holders.is_empty()
+                || d.unknown.is_some() && !d.blank && way_out(d, devs).is_ok()
+        };
+        let more = |d: &&Dev| {
+            all.contains(&d.name) && !out.contains(&d.name) && !raid.on.contains(&d.name)
+        };
+        if out.intersection(&of_it).next().is_some() && !devs.iter().filter(more).any(stays) {
+            out = all;
+        }
+    }
+    loop {
+        let stays = |o: &&Dev| !out.contains(&o.name);
+        let needs = |o: &Dev, d: &Dev| {
+            o.on.contains(&d.name) || o.with.contains(&d.name) || device_of(d, o)
+        };
+        let needed: Vec<String> = devs
+            .iter()
+            .filter(|d| out.contains(&d.name) && devs.iter().filter(stays).any(|o| needs(o, d)))
+            .map(|d| d.name.clone())
+            .collect();
+        if needed.is_empty() {
+            return out;
+        }
+        out.retain(|n| !needed.contains(n));
+    }
+}
+
+/// OUT, and of DEVS what is only there while something of it is open.
+pub(super) fn with_open(devs: &[Dev], mut out: BTreeSet<String>) -> BTreeSet<String> {
+    loop {
+        let more: Vec<String> = devs
+            .iter()
+            .filter(|d| !out.contains(&d.name) && gone_without(d, &out))
+            .map(|d| d.name.clone())
+            .collect();
+        if more.is_empty() {
+            return out;
+        }
+        out.extend(more);
+    }
+}
+
+/// Whether D is only there while something of `LEFT_OUT` is open: all it is
+/// on is of that.
+fn gone_without(d: &Dev, left_out: &BTreeSet<String>) -> bool {
+    !d.on.is_empty() && d.on.iter().all(|o| left_out.contains(o))
+}
+
+/// What setup left out of a layout.
+pub struct Out<'a> {
+    devs: &'a [Dev],
+    setup: &'a Setup<'a>,
+    /// Its devices, by kernel name (`left_out`), its ZFS pools' too.
+    pub devices: BTreeSet<String>,
+    /// The ZFS pools of it: those setup named, and those on nothing but its
+    /// devices (in a LUKS container opened since).
+    pub labels: Vec<LabelPool>,
+    /// Those of them that are imported, by name.
+    pub pools: BTreeSet<String>,
+}
+
+impl<'a> Out<'a> {
+    /// What SETUP left out of LAYOUT, whose devices are DEVS.
+    pub fn of(layout: &Value, devs: &'a [Dev], setup: &'a Setup<'a>) -> Self {
+        let mut devices = left_out(devs, setup);
+        let on_them = |p: &LabelPool| !p.on.is_empty() && p.on.iter().all(|d| devices.contains(d));
+        let mut labels = label_pools(layout);
+        labels.retain(|p| {
+            // (Its device would go with it: `pools` refuses that.)
+            if !on_them(p) && p.taken.is_some() && p.imported.is_none() {
+                return false;
+            }
+            let name = match &p.imported {
+                None if p.namesake => None,
+                n => n.as_ref().or(Some(&p.name)),
+            };
+            on_them(p)
+                || setup.left_out_pool(&p.guid)
+                || name.is_some_and(|n| setup.left_out_dataset(n))
+        });
+        let vdev = |d: &&Dev| {
+            d.fstype.as_deref() == Some("zfs_member")
+                && labels.iter().any(|p| p.on.contains(&d.name))
+        };
+        devices.extend(devs.iter().filter(vdev).map(|d| d.name.clone()));
+        Out {
+            devs,
+            setup,
+            devices,
+            pools: labels.iter().filter_map(|p| p.imported.clone()).collect(),
+            labels,
+        }
+    }
+
+    /// Whether dataset DS is of it.
+    pub fn dataset(&self, ds: &str) -> bool {
+        self.setup.left_out_dataset(ds) || self.pools.contains(pool_of(ds))
+    }
+
+    /// Whether what is mounted from SOURCE is of it: a dataset where FSTYPE
+    /// is zfs, else what DEVICE holds (a kernel name, or a hint's path).
+    pub fn mount(&self, fstype: Option<&str>, source: Option<&str>, device: Option<&str>) -> bool {
+        if fstype == Some("zfs") {
+            return source.is_some_and(|s| self.dataset(s));
+        }
+        device
+            .and_then(|n| self.devs.iter().find(|d| names(d, n)))
+            .is_some_and(|d| self.devices.contains(&d.name))
+    }
+
+    /// Whether the system has come to use what is mounted at PATH, of it: at
+    /// one of its own mount points, where setup saw nothing it left out.
+    pub fn in_use(&self, path: &str) -> bool {
+        let seen = |l: &LeftOut| l.path.as_deref() == Some(path);
+        system_mount(path) && !self.setup.left_out.iter().any(seen)
+    }
+
+    /// Whether D, of it, is only there while something else of it is open or
+    /// imported.
+    pub fn gone(&self, d: &Dev) -> bool {
+        let of_pool = |v: &String| self.pools.contains(pool_of(v));
+        self.devices.contains(&d.name)
+            && (gone_without(d, &self.devices) || d.volume.as_ref().is_some_and(of_pool))
+    }
+}
+
+/// The recorded disks the dump describes, by kernel name.
+pub fn recorded_disks(layout: &Value) -> BTreeSet<String> {
+    layout
+        .arr_at(&["storage", "disks"])
+        .iter()
+        .filter_map(|d| d.get_str("name"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether hint device H (`/dev/X`, a link to it, or a kernel name) is D.
+fn names(d: &Dev, h: &str) -> bool {
+    h == d.name
+        || h.strip_prefix("/dev/") == Some(d.name.as_str())
+        || d.path.as_deref() == Some(h)
+        || d.links.iter().any(|l| l == h)
+}
+
+fn same_uuid(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+/// How a file system is said: `vdb1 (ext4, UUID ..., label "data")`, or
+/// what holds nothing recognised: `vda3 (Microsoft basic data, 300 GiB)`; a
+/// device-mapper device with its `/dev/mapper` name too (`dm-2
+/// (/dev/mapper/vg-data, ext4, ...)`), and a ZFS volume with its own, since
+/// its kernel name says nothing of what it is and changes from boot to boot.
+pub fn shown(d: &Dev) -> String {
+    use std::fmt::Write;
+    let mut s = format!("{} (", d.name);
+    if let Some(m) = d
+        .links
+        .iter()
+        .find(|l| l.starts_with("/dev/mapper/") || l.starts_with("/dev/zvol/"))
+    {
+        let _ = write!(s, "{m}, ");
+    }
+    let what = d.fstype.as_deref().or(d.unknown.as_deref());
+    s.push_str(what.unwrap_or("?"));
+    if let Some(u) = &d.uuid {
+        let _ = write!(s, ", UUID {u}");
+    }
+    if let Some(l) = &d.label {
+        let _ = write!(s, ", label {l:?}");
+    }
+    s + ")"
+}
+
+/// The containers coverage judges when nothing is open on them: what is
+/// in one is in no backup unless it is opened (a LUKS volume, an md
+/// member, an LVM physical volume), and a restore makes it empty.
+const CONTAINERS: &[(&str, &str)] = &[
+    ("crypto_LUKS", "LUKS container"),
+    ("linux_raid_member", "md RAID member"),
+    ("LVM2_member", "LVM physical volume"),
+    ("geli", "GELI container"),
+    ("DM_verity_hash", "dm-verity hash tree"),
+    ("bcache", "bcache device"),
+];
+
+/// Whether A and B are two devices of one btrfs or bcachefs: the same type
+/// and file system UUID, more than one device in it, and each its own
+/// device in it.  A copy of a device (dd, an LVM snapshot, a mirrored ESP)
+/// has the UUID and isn't another device of the file system.
+fn same_fs_other_device(a: &Dev, b: &Dev) -> bool {
+    let multi = matches!(a.fstype.as_deref(), Some("btrfs" | "bcachefs"));
+    multi
+        && a.fstype == b.fstype
+        && a.name != b.name
+        && matches!((&a.uuid, &b.uuid), (Some(x), Some(y)) if same_uuid(x, y))
+        && a.members.is_some_and(|n| n > 1)
+        && matches!((&a.member, &b.member), (Some(x), Some(y)) if x != y)
+}
+
+/// Whether D is another device of the file system on O: `same_fs_other_device`,
+/// or a seed device that O's btrfs is built on.  That one hasn't all its files
+/// without D; D's own, from before, is there without O.
+fn device_of(d: &Dev, o: &Dev) -> bool {
+    let built = |u: &String| d.seed_of.iter().any(|s| same_uuid(s, u));
+    same_fs_other_device(d, o)
+        || o.fstype.as_deref() == Some("btrfs") && o.uuid.as_ref().is_some_and(built)
+}
+
+/// Whether D is a disk of firmware RAID.
+pub(super) fn raid_member(d: &str, devs: &[Dev]) -> bool {
+    devs.iter()
+        .any(|r| r.firmware && r.on.iter().any(|o| o == d))
+}
+
+/// The entry setup leaves out what D holds by: its UUID; its partition's
+/// PARTUUID when it has none, or when a device that wouldn't be left out
+/// with it has the same one (a copy; a member of an array that runs, but
+/// for firmware RAID's: a mirror's hold what is on it).
+///
+/// # Errors
+///
+/// Why setup can't leave it out: the system needs it, or it has no name of
+/// its own that lasts.
+pub(super) fn way_out(d: &Dev, devs: &[Dev]) -> Result<LeftOut, String> {
+    let same = |o: &Dev| o.name == d.name || device_of(d, o);
+    if let Some(why) = devs
+        .iter()
+        .filter(|o| same(o))
+        .find_map(|o| o.needed.as_ref())
+    {
+        return Err(why.clone());
+    }
+    let with = |o: &Dev| {
+        same(o)
+            || (d.fstype.as_deref() == Some("linux_raid_member")
+                && o.fstype == d.fstype
+                && o.holders.is_empty())
+            || devs.iter().filter(|r| r.firmware).any(|r| {
+                let of_it = |x: &Dev| x.name == r.name || r.on.contains(&x.name);
+                of_it(o) && of_it(d)
+            })
+    };
+    let own = |id: fn(&Dev) -> Option<&String>, with: &dyn Fn(&Dev) -> bool| {
+        id(d)
+            .filter(|u| {
+                devs.iter()
+                    .all(|o| with(o) || !id(o).is_some_and(|x| same_uuid(x, u)))
+            })
+            .cloned()
+    };
+    let partition = |partuuid| match d.holds() {
+        Some(holds) => LeftOutId::Held { partuuid, holds },
+        None => LeftOutId::Partuuid(partuuid),
+    };
+    own(|x| x.uuid.as_ref(), &with)
+        .map(LeftOutId::Uuid)
+        .or_else(|| own(|x| x.partuuid.as_ref(), &|o| o.name == d.name).map(partition))
+        .map(|id| LeftOut {
+            id,
+            path: d.fstab.as_ref().or(d.mounted_at.first()).cloned(),
+        })
+        .ok_or_else(|| NO_NAME.to_string())
+}
+
+/// Why setup can't leave out what has no name (`way_out`).
+const NO_NAME: &str = "it has no UUID or PARTUUID of its own";
+
+/// Refuses D, which no backup would have, to R: WHY, and what puts it in one
+/// (TODO).
+fn uncovered(d: &Dev, devs: &[Dev], why: String, todo: &str, r: &mut Refusals) {
+    r.uncovered("uncovered", why, todo, way_out(d, devs));
+}
+
+/// Whether an entry reads D through the dump's hint.
+fn hinted(d: &Dev, entries: &[Entry]) -> bool {
+    entries.iter().any(|e| match &e.origin {
+        Origin::Hint(h) => names(d, &h.device) || e.device.as_deref() == Some(d.name.as_str()),
+        _ => false,
+    })
+}
+
+/// What is said of D, which setup left out.
+fn left_line(d: &Dev, setup: &Setup<'_>) -> String {
+    let by = match (&d.uuid, &d.partuuid) {
+        (Some(u), _) if setup.left_out_uuid(u) => format!("UUID {u}"),
+        (_, Some(p)) if setup.left_out_device(d) => format!("PARTUUID {p}"),
+        _ => "with what it is in".into(),
+    };
+    format!(
+        "{}: left out by setup ({by}): a restore brings it back empty",
+        shown(d)
+    )
+}
+
+/// Every file system on the recorded disks is in the tree (or left out by
+/// setup, said in SAID), and every LUKS container, md member and LVM
+/// physical volume is open or has nothing on it; refusals go to R.
+pub fn filesystems(
+    devs: &[Dev],
+    entries: &[Entry],
+    setup: &Setup<'_>,
+    said: &mut Vec<String>,
+    r: &mut Refusals,
+) {
+    let left_out = left_out(devs, setup);
+    let hinted = |d: &Dev| hinted(d, entries);
+    let fs: Vec<&Dev> = devs
+        .iter()
+        .filter(|d| {
+            d.usage.as_deref() == Some("filesystem") && d.fstype.as_deref() != Some("zfs_member")
+        })
+        .collect();
+    let covered: Vec<&Dev> = fs
+        .iter()
+        .copied()
+        .filter(|d| d.mounted || hinted(d))
+        .collect();
+    let mut done = BTreeSet::new();
+    for d in fs {
+        if !done.insert(d.name.clone()) || hinted(d) {
+            continue;
+        }
+        if d.mounted {
+            // Mounted: in the tree, unless every mount of it is hidden under
+            // another file system's at the same path (the tree, as the
+            // running system, shows only the top one).
+            if let Some(p) = hidden_at(d, devs, entries).filter(|_| !left_out.contains(&d.name)) {
+                uncovered(
+                    d,
+                    devs,
+                    format!(
+                        "{} is mounted at {p}, under another file system mounted there, so its files aren't in the backup and a restore would make it empty",
+                        shown(d)
+                    ),
+                    "unmount the one on top or mount it elsewhere",
+                    r,
+                );
+            }
+            continue;
+        }
+        if covered.iter().any(|c| device_of(d, c)) {
+            continue;
+        }
+        if left_out.contains(&d.name) {
+            said.push(left_line(d, setup));
+            continue;
+        }
+        uncovered(
+            d,
+            devs,
+            format!(
+                "{} is on a recorded disk and nothing mounts it, so it wouldn't be in the backup and a restore would make it empty",
+                shown(d)
+            ),
+            "mount it (in fstab, so the restored system mounts it too)",
+            r,
+        );
+    }
+    for d in devs {
+        let raid = left_out.contains(&d.name) && raid_member(&d.name, devs);
+        if raid && done.insert(d.name.clone()) {
+            said.push(format!(
+                "{}: left out by setup with the firmware RAID it is in, which bko-holt load can't make: a restore brings it back empty",
+                d.name
+            ));
+        }
+    }
+    for d in devs {
+        let Some((_, what)) = CONTAINERS
+            .iter()
+            .find(|(t, _)| d.fstype.as_deref() == Some(*t))
+        else {
+            continue;
+        };
+        if !d.holders.is_empty() || hinted(d) || !done.insert(d.name.clone()) {
+            continue;
+        }
+        if left_out.contains(&d.name) {
+            said.push(left_line(d, setup));
+            continue;
+        }
+        if d.empty_pv {
+            continue;
+        }
+        uncovered(
+            d,
+            devs,
+            format!(
+                "{what} {} isn't open, so nothing in it is in the backup and a restore would make it empty",
+                shown(d)
+            ),
+            "open it (and mount what is in it) before the run",
+            r,
+        );
+    }
+}
+
+/// Every partition on the recorded disks with nothing bko-holt recognises
+/// on it (Windows under `BitLocker`) is left out by setup, said in SAID as
+/// what has no name to be left out by is, and what holds nothing; refusals
+/// go to R.
+pub fn unrecognised(
+    devs: &[Dev],
+    entries: &[Entry],
+    setup: &Setup<'_>,
+    said: &mut Vec<String>,
+    r: &mut Refusals,
+) {
+    let left_out = left_out(devs, setup);
+    for d in devs.iter().filter(|d| d.unknown.is_some()) {
+        if d.mounted || !d.holders.is_empty() || hinted(d, entries) {
+            continue;
+        }
+        if left_out.contains(&d.name) {
+            said.push(left_line(d, setup));
+            continue;
+        }
+        if d.blank {
+            said.push(format!(
+                "{}: its first {} are all zeros, so it holds nothing: not in the backup",
+                shown(d),
+                human(blank::HEAD)
+            ));
+            continue;
+        }
+        if unnamed(d, devs) {
+            // (load leaves a disk with nothing recognised on it alone.)
+            let then = if d.disk {
+                ""
+            } else {
+                ", and a restore makes it empty"
+            };
+            said.push(format!(
+                "{}: nothing bko-holt recognises is on it and nothing mounts it: not in the backup{then}",
+                shown(d)
+            ));
+            continue;
+        }
+        uncovered(
+            d,
+            devs,
+            format!(
+                "{} holds nothing bko-holt recognises and nothing mounts it, so what may be on it wouldn't be in the backup and a restore would make it empty",
+                shown(d)
+            ),
+            "",
+            r,
+        );
+    }
+}
+
+/// Whether D holds something, which bko-holt doesn't recognise and nothing
+/// uses, and has no name to be left out by: a volume, or a copy.  There is no
+/// other way on for the user, so it is only said, and the kept layout marks
+/// it as it does what setup left out (`stored`).
+pub(super) fn unnamed(d: &Dev, devs: &[Dev]) -> bool {
+    let unused = !d.mounted && d.holders.is_empty();
+    d.unknown.is_some() && unused && !d.blank && d.needed.is_none() && way_out(d, devs).is_err()
+}
+
+/// Every ZFS pool on the recorded disks is imported, or left out by setup
+/// (said in SAID), a destroyed one too, as load asks about it.  One with
+/// something else on a device of it now can't be left out: that would go with
+/// it; nor can that device where the labels are a spare's or an imported
+/// pool's.  Not refused otherwise: one that isn't the imported pool of its
+/// name (the dump warns of it).  Refusals go to R.
+pub fn pools(
+    layout: &Value,
+    devs: &[Dev],
+    setup: &Setup<'_>,
+    said: &mut Vec<String>,
+    r: &mut Refusals,
+) {
+    let left_out = left_out(devs, setup);
+    // (`filesystems` refuses an array that doesn't run, with its way out.)
+    let stopped = |d: &Dev| d.fstype.as_deref() == Some("linux_raid_member") && d.holders.is_empty();
+    let refused = |t: &Taken| {
+        !left_out.contains(&t.dev) && !devs.iter().any(|d| d.name == t.dev && stopped(d))
+    };
+    for t in labels_taken(layout).into_iter().flatten() {
+        if refused(&t) {
+            r.uncovered(
+                "uncovered",
+                format!("{}, so a restore would be refused", t.why),
+                &t.todo,
+                Err(format!("what {} holds now would go with it", t.dev)),
+            );
+        }
+    }
+    for p in label_pools(layout) {
+        if p.taken.as_ref().is_some_and(refused) {
+            continue;
+        }
+        let named = setup.left_out_pool(&p.guid);
+        if (p.imported.is_some() || p.namesake) && !named {
+            continue;
+        }
+        let name = &p.name;
+        let what = format!("ZFS pool {name} (on {})", p.on.join(", "));
+        let gone = !p.on.is_empty() && p.on.iter().all(|d| left_out.contains(d));
+        if gone || named || setup.left_out_dataset(name) {
+            said.push(format!(
+                "{what}: left out by setup: a restore doesn't bring it back"
+            ));
+            continue;
+        }
+        let line = layout.arr_at(&["storage", "fstab"]).iter().find_map(|e| {
+            let of = e.get_str("type") == Some("zfs") && pool_of(e.get_str("spec")?) == name;
+            e.get_str("file").filter(|f| of && system_mount(f))
+        });
+        r.uncovered(
+            "uncovered",
+            format!(
+                "{what} isn't imported, so nothing in it is in the backup and a restore wouldn't bring it back"
+            ),
+            "import it (and mount what is in it) before the run",
+            match line {
+                Some(at) => Err(format!("the system has it at {at}")),
+                None => Ok(LeftOut {
+                    id: match p.guid.as_str() {
+                        "" => LeftOutId::Dataset(name.clone()),
+                        g => LeftOutId::Pool {
+                            name: name.clone(),
+                            guid: g.to_string(),
+                        },
+                    },
+                    path: None,
+                }),
+            },
+        );
+    }
+}
+
+/// The path where mounted D is hidden: every mount of it is at a path
+/// where the tree has another file system (the running system's top
+/// mount there), and no tree entry is of D.  None when one is.
+fn hidden_at(d: &Dev, devs: &[Dev], entries: &[Entry]) -> Option<String> {
+    if entries
+        .iter()
+        .any(|e| e.device.as_deref() == Some(d.name.as_str()))
+    {
+        return None;
+    }
+    let other_fs = |e: &Entry| match e.device.as_deref() {
+        None => true,
+        Some(n) => {
+            n != d.name
+                && !devs
+                    .iter()
+                    .find(|x| x.name == n)
+                    .is_some_and(|x| same_fs_other_device(d, x))
+        }
+    };
+    let mut first = None;
+    for p in &d.mounted_at {
+        let top = entries.iter().find(|e| match &e.origin {
+            Origin::Live { from } => from == p,
+            _ => e.path == *p,
+        });
+        match top {
+            Some(e) if other_fs(e) => {
+                first.get_or_insert_with(|| p.clone());
+            }
+            // The dump's sources have one of two mounts whose paths differ
+            // only in bytes that aren't UTF-8.
+            None if !exact(p) => {
+                first.get_or_insert_with(|| p.clone());
+            }
+            // Nor has it one that a mount above its place hides.
+            None if d.hidden.contains(p) => {
+                first.get_or_insert_with(|| p.clone());
+            }
+            // A mount the tree has no entry at (an alias in another
+            // mount, the keystore the dump leaves out) or one of D's own.
+            _ => return None,
+        }
+    }
+    first
+}
+
+/// Every one of ENTRIES is at a path the layout can name: one that isn't
+/// UTF-8 has U+FFFD in the dump (`exact`), another path.  Refusals go to R.
+pub fn named(entries: &[Entry], devs: &[Dev], r: &mut Refusals) {
+    let unnamed = |e: &Entry| -> Option<String> {
+        let from = match &e.origin {
+            Origin::Live { from } => from.as_str(),
+            _ => "",
+        };
+        let p = [e.path.as_str(), from].into_iter().find(|p| !exact(p))?;
+        Some(p.to_string())
+    };
+    let dev = |e: &Entry| devs.iter().find(|d| e.device.as_ref() == Some(&d.name));
+    let rest: Vec<Entry> = entries
+        .iter()
+        .filter(|e| unnamed(e).is_none())
+        .cloned()
+        .collect();
+    for e in entries {
+        let Some(p) = unnamed(e) else {
+            continue;
+        };
+        let by = match dev(e) {
+            _ if e.fstype == "zfs" => dataset_way_out(&e.source, &e.path, &rest),
+            None => Err(NO_NAME.to_string()),
+            // What is mounted of it elsewhere would go with it.
+            Some(d) => rest
+                .iter()
+                .find(|o| dev(o).is_some_and(|x| x.name == d.name || same_fs_other_device(x, d)))
+                .map_or_else(
+                    || way_out(d, devs),
+                    |o| Err(format!("it is in the backup at {} too", o.path)),
+                ),
+        };
+        r.uncovered(
+            "uncovered",
+            format!(
+                "{} ({}): its mount point {p} isn't UTF-8, which the layout can't name, so a restore would put its files elsewhere",
+                e.source, e.fstype
+            ),
+            "mount it at another path",
+            by,
+        );
+    }
+}
+
+/// Every btrfs subvolume on the recorded disks is in the tree: mounted, or
+/// under a subvolume that is (the dump's `properties`, null for one no
+/// mount reaches).  Not judged: one that holds others that are (openSUSE's
+/// `@`, its own files only their mount points), Timeshift's snapshots
+/// (load doesn't make them), the tool's own `/.bko-backup-snap`, and a
+/// btrfs setup left out.  A mounted one whose subvolumes the dump couldn't
+/// list is said in SAID.  Refusals go to R.
+pub fn subvolumes(layout: &Value, setup: &Setup<'_>, said: &mut Vec<String>, r: &mut Refusals) {
+    let left_out = left_out(&devices(layout), setup);
+    for fs in layout.arr_at(&["storage", "btrfs"]) {
+        let uuid = fs.get_str("uuid").unwrap_or("?");
+        let on = fs.arr_at(&["devices"]);
+        let gone = |d: &Value| d.as_str().is_some_and(|d| left_out.contains(d));
+        if setup.left_out_uuid(uuid) || (!on.is_empty() && on.iter().all(gone)) {
+            continue;
+        }
+        let Some(subs) = fs.get("subvolumes").and_then(Value::as_array) else {
+            if fs.get("mounted").and_then(Value::as_bool) == Some(true) {
+                said.push(format!(
+                    "btrfs {uuid}: its subvolumes couldn't be listed, so one that is mounted nowhere is in no backup and can't be named"
+                ));
+            }
+            continue;
+        };
+        let path = |v: &Value| {
+            let p = v.get_str("path").unwrap_or("");
+            p.strip_prefix("<FS_TREE>/")
+                .unwrap_or(p)
+                .trim_matches('/')
+                .to_string()
+        };
+        let reached = |v: &Value| !matches!(v.get("properties"), None | Some(Value::Null));
+        for v in subs.iter().filter(|v| !reached(v)) {
+            let p = path(v);
+            let holds_reached = subs
+                .iter()
+                .any(|w| reached(w) && path(w).starts_with(&format!("{p}/")));
+            if p.is_empty()
+                || holds_reached
+                || timeshift_snapshot(&p)
+                || p == crate::sweep::BTRFS_DIR
+                || p.starts_with(&format!("{}/", crate::sweep::BTRFS_DIR))
+            {
+                continue;
+            }
+            let id = v
+                .get("id")
+                .and_then(Value::as_u64)
+                .map_or_else(String::new, |n| format!(" (ID {n})"));
+            r.add(
+                "uncovered_subvol",
+                format!(
+                    "btrfs {uuid}: subvolume {p}{id} is mounted nowhere and under no subvolume that is, so it wouldn't be in the backup and a restore would make it empty: mount it (in fstab, so the restored system mounts it too), or delete it if it isn't needed"
+                ),
+            );
+        }
+    }
+}
+
+/// Load's rule (load/commands.rs `timeshift_snapshot`): a subvolume
+/// `timeshift-btrfs/snapshots/NAME/@...` at the top level.
+fn timeshift_snapshot(p: &str) -> bool {
+    p.strip_prefix("timeshift-btrfs/snapshots/")
+        .and_then(|r| r.split_once('/'))
+        .is_some_and(|(name, sub)| !name.is_empty() && sub.starts_with('@') && !sub.contains('/'))
+}
+
+/// The target's file system isn't on a recorded disk.
+pub fn target(devs: &[Dev], setup: &Setup<'_>, r: &mut Refusals) {
+    let Some(t) = setup.target_uuid else {
+        return;
+    };
+    if let Some(d) = devs
+        .iter()
+        .find(|d| d.uuid.as_deref().is_some_and(|u| same_uuid(u, t)))
+    {
+        r.add(
+            "target_recorded",
+            format!(
+                "the backup drive's file system (UUID {t}) is {}, on a recorded disk: it would be in its own backup",
+                d.name
+            ),
+        );
+    }
+}
+
+/// One dataset of the layout, as coverage needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dataset {
+    pub name: String,
+    pub mountpoint: String,
+    pub canmount: String,
+    pub mounted: bool,
+    /// Its key isn't loaded (`keystatus` `unavailable`).
+    pub locked: bool,
+    /// It holds more than one with no files does (load's `unmounted_note`).
+    pub files: bool,
+}
+
+impl Dataset {
+    /// Why no run has it, though none is refused for it: nothing mounts it
+    /// and it has no mount point of its own, to read it at or for a restore
+    /// to mount it at.  It is fstab's or a unit's to mount (Docker's zfs
+    /// driver's layers, a `noauto` or `nofail` line), or a backup received
+    /// from elsewhere; without files, as a rule the parent of others.
+    fn unplaced(&self) -> Option<&'static str> {
+        let legacy = self.mountpoint == "legacy" && self.canmount != "off";
+        if self.mounted || !legacy && !self.files || legacy && self.locked {
+            return None;
+        }
+        match self.mountpoint.as_str() {
+            _ if legacy => Some("mountpoint=legacy"),
+            _ if self.canmount == "off" => Some("canmount=off"),
+            m => (!m.starts_with('/')).then_some("mountpoint=none"),
+        }
+    }
+}
+
+/// The filesystem datasets of the recorded disks' pools.
+pub fn datasets(layout: &Value) -> Vec<Dataset> {
+    let pools = layout_pools(layout);
+    layout
+        .arr_at(&["storage", "zfs", "tools", "datasets"])
+        .iter()
+        .filter(|d| d.get_str("type") == Some("filesystem"))
+        .filter_map(|d| {
+            let name = d.get_str("name")?.to_string();
+            if !pools.contains(pool_of(&name)) {
+                return None;
+            }
+            Some(Dataset {
+                mountpoint: d.get_str("mountpoint").unwrap_or("none").to_string(),
+                canmount: d.get_str("canmount").unwrap_or("on").to_string(),
+                mounted: d.get_str("mounted") == Some("yes"),
+                locked: d.get_str("keystatus") == Some("unavailable"),
+                files: d.get("referenced").and_then(Value::as_u64) > Some(1 << 20),
+                name,
+            })
+        })
+        .collect()
+}
+
+/// The volumes of the recorded disks' pools that have no device among DEVS
+/// (`volmode=none`, a key not loaded), so that nothing sees what is on them.
+pub fn shut_volumes(layout: &Value, devs: &[Dev]) -> Vec<String> {
+    let pools = layout_pools(layout);
+    // (Where udev says of no device which volume it is, none is known.)
+    let unknown = |d: &Dev| d.name.starts_with("zd") && d.volume.is_none();
+    let sets: &[Value] = if devs.iter().any(unknown) {
+        &[]
+    } else {
+        layout.arr_at(&["storage", "zfs", "tools", "datasets"])
+    };
+    sets.iter()
+        .filter(|d| d.get_str("type") == Some("volume"))
+        .filter_map(|d| d.get_str("name"))
+        .filter(|v| pools.contains(pool_of(v)))
+        .filter(|v| !devs.iter().any(|d| d.volume.as_deref() == Some(v)))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The datasets of LAYOUT, whose devices are DEVS, that no backup has and
+/// setup doesn't ask about, only said by every run (`zfs`).
+pub(super) fn only_said(layout: &Value, devs: &[Dev]) -> BTreeSet<String> {
+    let sources = layout.arr_at(&["storage", "backup_sources"]);
+    let read = |n: &str| sources.iter().any(|s| s.get_str("source") == Some(n));
+    let sets = datasets(layout).into_iter();
+    sets.filter(|d| d.unplaced().is_some() && !read(&d.name))
+        .map(|d| d.name)
+        .chain(shut_volumes(layout, devs))
+        .collect()
+}
+
+/// How many datasets that are only said are named one by one.
+const SAID_NAMED: usize = 5;
+
+/// NAMES, the first of them, for a sentence.
+fn some(names: &[String]) -> String {
+    let named = names[..names.len().min(SAID_NAMED)].join(", ");
+    match names.len().saturating_sub(SAID_NAMED) {
+        0 => named,
+        n => format!("{named} and {n} more"),
+    }
+}
+
+/// Every dataset that holds files at a mount point is in the tree: as a
+/// source, a hint source, left out by setup (said, unless it is in DROPPED:
+/// a mounted one `plan` took out of the tree, said there), or read
+/// through a read-only mount made for the run (an entry added to ENTRIES);
+/// one nothing mounts and that has no mount point is said, and so are SHUT,
+/// the volumes with no device; refusals go to R, once
+/// ENTRIES has them all (what setup can leave out depends on them).
+#[allow(clippy::too_many_lines)]
+pub fn zfs(
+    sets: &[Dataset],
+    shut: &[String],
+    entries: &mut Vec<Entry>,
+    setup: &Setup<'_>,
+    dropped: &BTreeSet<String>,
+    said: &mut Vec<String>,
+    r: &mut Refusals,
+) {
+    let mut added = Vec::new();
+    let mut unplaced: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    // The datasets refused: code, dataset, why, what to do about it.
+    let mut refused: Vec<(&'static str, &Dataset, String, &str)> = Vec::new();
+    for d in sets {
+        let is_legacy = d.mountpoint == "legacy";
+        let placed = d.canmount != "off" && (d.mountpoint.starts_with('/') || is_legacy);
+        if !placed && d.unplaced().is_none() {
+            continue;
+        }
+        if placed && !is_legacy && !path_ok(&d.mountpoint) {
+            r.add(
+                "tree",
+                format!(
+                    "ZFS dataset {}: mountpoint {:?} isn't a plain absolute path",
+                    d.name, d.mountpoint
+                ),
+            );
+            continue;
+        }
+        let in_tree = entries.iter().any(|e| {
+            e.fstype == "zfs"
+                && (e.source == d.name
+                    || matches!(&e.origin, Origin::Hint(h) if h.device == d.name))
+        });
+        if in_tree {
+            continue;
+        }
+        if setup.left_out_dataset(&d.name) {
+            if !dropped.contains(&d.name) {
+                said.push(format!(
+                    "ZFS dataset {} ({}): left out by setup: a restore makes it empty",
+                    d.name, d.mountpoint
+                ));
+            }
+            continue;
+        }
+        if let Some(why) = d.unplaced() {
+            unplaced.entry(why).or_default().push(d.name.clone());
+            continue;
+        }
+        if d.locked {
+            refused.push((
+                "zfs_key",
+                d,
+                format!(
+                    "ZFS dataset {} ({}) is encrypted and its key isn't loaded, so it can't be read",
+                    d.name, d.mountpoint
+                ),
+                "load its key (zfs load-key) and mount it before the run",
+            ));
+            continue;
+        }
+        if d.mounted {
+            refused.push((
+                "zfs_unplaced",
+                d,
+                format!(
+                    "ZFS dataset {} is mounted, but not where the dump's backup sources have it",
+                    d.name
+                ),
+                "dump again",
+            ));
+            continue;
+        }
+        if d.canmount != "on" {
+            refused.push((
+                "zfs_unmounted",
+                d,
+                format!(
+                    "ZFS dataset {} (canmount={}, mountpoint {}) isn't mounted, and a restore wouldn't mount it to put its files back (bko-holt load mounts the noauto datasets the dump saw mounted, only)",
+                    d.name, d.canmount, d.mountpoint
+                ),
+                "mount it before the run",
+            ));
+            continue;
+        }
+        if let Some(e) = entries
+            .iter()
+            .chain(added.iter())
+            .find(|e: &&Entry| e.path == d.mountpoint)
+        {
+            refused.push((
+                "zfs_unmounted",
+                d,
+                format!(
+                    "ZFS dataset {} isn't mounted, and its mount point {} holds {} ({}) already",
+                    d.name, d.mountpoint, e.source, e.fstype
+                ),
+                "set its mountpoint",
+            ));
+            continue;
+        }
+        said.push(format!(
+            "ZFS dataset {} isn't mounted (canmount=on): backed up at its mount point {}",
+            d.name, d.mountpoint
+        ));
+        added.push(Entry {
+            path: d.mountpoint.clone(),
+            fstype: "zfs".into(),
+            source: d.name.clone(),
+            device: None,
+            subvol: None,
+            origin: Origin::Unmounted(Hint {
+                device: d.name.clone(),
+                fstype: "zfs".into(),
+                options: DATASET_OPTIONS.into(),
+                command: None,
+            }),
+        });
+    }
+    for (why, names) in unplaced {
+        let named = some(&names);
+        said.push(match names.len() {
+            1 => format!(
+                "ZFS dataset {named} ({why}) isn't mounted, so not in the backup: a restore makes it empty"
+            ),
+            _ => format!(
+                "ZFS datasets {named} ({why}) aren't mounted, so not in the backup: a restore makes them empty"
+            ),
+        });
+    }
+    match shut.len() {
+        0 => {}
+        1 => said.push(format!(
+            "ZFS volume {} has no device, so not in the backup: a restore makes it empty",
+            some(shut)
+        )),
+        _ => said.push(format!(
+            "ZFS volumes {} have no device, so not in the backup: a restore makes them empty",
+            some(shut)
+        )),
+    }
+    if !added.is_empty() {
+        entries.extend(added);
+        super::sources::sort_parents_first(entries);
+    }
+    for (code, d, why, todo) in refused {
+        r.uncovered(
+            code,
+            why,
+            todo,
+            dataset_way_out(&d.name, &d.mountpoint, entries),
+        );
+    }
+}
+
+/// What setup leaves the dataset NAME out by: its name, which takes what is
+/// under it too.
+///
+/// # Errors
+///
+/// Why setup can't leave it out: it is the system's (AT, its mount point, is
+/// one of the system's own, where ENTRIES has nothing else), or one under it
+/// is in the tree.
+fn dataset_way_out(name: &str, at: &str, entries: &[Entry]) -> Result<LeftOut, String> {
+    if system_mount(at) && !entries.iter().any(|e| e.path == at) {
+        return Err(format!("the system has it at {at}"));
+    }
+    let under = entries.iter().find(|e| {
+        e.fstype == "zfs"
+            && e.source
+                .strip_prefix(name)
+                .is_some_and(|x| x.starts_with('/'))
+    });
+    match under {
+        Some(e) => Err(format!("{}, under it, is in the backup", e.source)),
+        None => Ok(LeftOut {
+            id: LeftOutId::Dataset(name.to_string()),
+            path: None,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bko_holt::json::parse as json;
+
+    fn dev(name: &str, ty: &str, uuid: &str, mounted: bool) -> Dev {
+        Dev {
+            name: name.into(),
+            path: Some(format!("/dev/{name}")),
+            links: vec![format!("/dev/disk/by-uuid/{uuid}")],
+            fstype: Some(ty.into()),
+            usage: Some(
+                match ty {
+                    "crypto_LUKS" => "crypto",
+                    "linux_raid_member" | "LVM2_member" => "raid",
+                    _ => "filesystem",
+                }
+                .into(),
+            ),
+            uuid: Some(uuid.into()),
+            label: None,
+            mounted,
+            mounted_at: if mounted {
+                vec![format!("/{name}")]
+            } else {
+                Vec::new()
+            },
+            hidden: Vec::new(),
+            holders: vec!["dm-9".into()],
+            member: Some(format!("m-{name}")),
+            members: (ty == "btrfs").then_some(2),
+            partuuid: Some(format!("P-{name}")),
+            needed: None,
+            unknown: None,
+            disk: false,
+            empty_pv: false,
+            ..Dev::default()
+        }
+    }
+
+    /// A device-mapper device is said with its /dev/mapper name (an LV
+    /// nothing mounts was said only as "dm-2" in BB5's QEMU proof, F7).
+    #[test]
+    fn a_dm_device_is_said_with_its_mapper_name() {
+        let mut d = dev("dm-2", "ext4", "U", false);
+        d.links.extend([
+            "/dev/mapper/ubuntu--vg-bb5f7".to_string(),
+            "/dev/ubuntu-vg/bb5f7".to_string(),
+        ]);
+        assert_eq!(
+            shown(&d),
+            "dm-2 (/dev/mapper/ubuntu--vg-bb5f7, ext4, UUID U)"
+        );
+        assert_eq!(
+            shown(&dev("vdb1", "ext4", "U", false)),
+            "vdb1 (ext4, UUID U)"
+        );
+    }
+
+    fn entry(path: &str, origin: Origin, device: Option<&str>) -> Entry {
+        Entry {
+            path: path.into(),
+            fstype: "ext4".into(),
+            source: format!("/dev/{}", device.unwrap_or("x")),
+            device: device.map(str::to_string),
+            subvol: None,
+            origin,
+        }
+    }
+
+    #[test]
+    fn file_systems_covered() {
+        let devs = vec![
+            dev("vda1", "vfat", "AB12-CD34", true),
+            dev("vda2", "crypto_LUKS", "l", false),
+            dev("vda3", "btrfs", "b-1", true),
+            dev("vdb1", "btrfs", "B-1", false),
+            dev("vdb2", "ext4", "e-2", false),
+            dev("vdb3", "ext4", "e-3", false),
+            dev("vdb4", "xfs", "x-4", false),
+            dev("vdb5", "ntfs", "n-5", false),
+        ];
+        let hint = Hint {
+            device: "/dev/disk/by-uuid/e-2".into(),
+            fstype: "ext4".into(),
+            options: "ro".into(),
+            command: None,
+        };
+        let entries = vec![
+            entry("/", Origin::Live { from: "/".into() }, Some("vda3")),
+            entry("/boot/init", Origin::Hint(hint), None),
+        ];
+        let lo = [LeftOut {
+            id: LeftOutId::Uuid("X-4".into()),
+            path: Some("/data".into()),
+        }];
+        let setup = Setup {
+            left_out: &lo,
+            target_uuid: None,
+        };
+        let (mut said, mut r) = (Vec::new(), Refusals::default());
+        filesystems(&devs, &entries, &setup, &mut said, &mut r);
+        // vdb1: another device of the mounted btrfs (UUIDs in any case);
+        // vdb2: the hint's device by a link; vdb4: left out.
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("vdb4 (xfs, UUID x-4)"), "{said:?}");
+        let texts: Vec<&str> = r.list.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(texts[0].starts_with("vdb3 (ext4, UUID e-3) is on a recorded disk"));
+        assert!(texts[1].starts_with("vdb5 (ntfs"));
+        assert!(r.list.iter().all(|(c, _)| *c == "uncovered"));
+    }
+
+    /// A copy with a mounted file system's UUID (a mirrored ESP, a cloned
+    /// ext4, a btrfs device copied whole) isn't covered by it.
+    #[test]
+    fn copies_not_covered() {
+        let mut copy = dev("vdb3", "btrfs", "b-1", false);
+        copy.member = Some("m-vda3".into());
+        let mut single = dev("vdc3", "btrfs", "s-1", false);
+        single.members = Some(1);
+        let devs = vec![
+            dev("vda1", "vfat", "AB12-CD34", true),
+            dev("vdb1", "vfat", "AB12-CD34", false),
+            dev("vda2", "ext4", "e-1", true),
+            dev("vdb2", "ext4", "e-1", false),
+            dev("vda3", "btrfs", "b-1", true),
+            copy,
+            dev("vdc1", "btrfs", "b-1", false),
+            dev("vdc2", "btrfs", "s-1", true),
+            single,
+        ];
+        let (mut said, mut r) = (Vec::new(), Refusals::default());
+        let setup = Setup {
+            left_out: &[],
+            target_uuid: None,
+        };
+        filesystems(&devs, &[], &setup, &mut said, &mut r);
+        let names: Vec<&str> = r
+            .list
+            .iter()
+            .map(|(_, t)| t.split(' ').next().unwrap())
+            .collect();
+        // vdc1: the btrfs's other device.
+        assert_eq!(names, ["vdb1", "vdb2", "vdb3", "vdc3"], "{:?}", r.list);
+    }
+
+    #[test]
+    fn closed_containers() {
+        let mut luks = dev("vda3", "crypto_LUKS", "l-1", false);
+        luks.holders.clear();
+        let mut md = dev("vdb1", "linux_raid_member", "r-1", false);
+        md.holders.clear();
+        let mut pv = dev("vdb2", "LVM2_member", "p-1", false);
+        pv.holders.clear();
+        let devs = vec![dev("vda2", "crypto_LUKS", "l-0", false), luks, md, pv];
+        let lo = [LeftOut {
+            id: LeftOutId::Uuid("P-1".into()),
+            path: None,
+        }];
+        let setup = Setup {
+            left_out: &lo,
+            target_uuid: None,
+        };
+        let (mut said, mut r) = (Vec::new(), Refusals::default());
+        filesystems(&devs, &[], &setup, &mut said, &mut r);
+        let texts: Vec<&str> = r.list.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(texts[0].starts_with("LUKS container vda3 (crypto_LUKS, UUID l-1) isn't open"));
+        assert!(texts[1].starts_with("md RAID member vdb1"));
+        assert!(
+            said.len() == 1 && said[0].starts_with("vdb2 (LVM2_member"),
+            "{said:?}"
+        );
+    }
+
+    /// A file system mounted only under another one's mount at the same
+    /// path isn't in the tree.
+    #[test]
+    fn hidden_mounts() {
+        let mut lower = dev("vdb1", "ext4", "e-1", true);
+        lower.mounted_at = vec!["/data".into()];
+        let mut upper = dev("vdb2", "xfs", "x-2", true);
+        upper.mounted_at = vec!["/data".into()];
+        let mut twice = dev("vdb3", "ext4", "e-3", true);
+        twice.mounted_at = vec!["/data".into(), "/run/keys".into()];
+        let mut other = dev("vdc1", "btrfs", "b-1", true);
+        other.mounted_at = vec!["/pool".into()];
+        let devs = vec![
+            lower,
+            upper,
+            twice,
+            dev("vdc0", "btrfs", "b-1", true),
+            other,
+        ];
+        let entries = vec![
+            entry(
+                "/data",
+                Origin::Live {
+                    from: "/data".into(),
+                },
+                Some("vdb2"),
+            ),
+            entry(
+                "/pool",
+                Origin::Live {
+                    from: "/pool".into(),
+                },
+                Some("vdc0"),
+            ),
+        ];
+        let (mut said, mut r) = (Vec::new(), Refusals::default());
+        let setup = Setup {
+            left_out: &[],
+            target_uuid: None,
+        };
+        filesystems(&devs, &entries, &setup, &mut said, &mut r);
+        // vdb3: its mount at /run/keys has no entry (the keystore's); vdc1:
+        // the other device of /pool's btrfs.
+        let texts: Vec<&str> = r.list.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(texts[0].starts_with("vdb1 (ext4, UUID e-1) is mounted at /data, under another"));
+    }
+
+    #[test]
+    fn btrfs_subvolumes() {
+        let l = json(
+            r#"{"storage": {"btrfs": [
+                {"uuid": "b-1", "subvolumes": [
+                    {"path": "<FS_TREE>/@", "id": 256, "properties": {"ro": "false"}},
+                    {"path": "<FS_TREE>/@data", "id": 257, "properties": null},
+                    {"path": "<FS_TREE>/box", "id": 258, "properties": null},
+                    {"path": "<FS_TREE>/box/home", "id": 259, "properties": {}},
+                    {"path": "<FS_TREE>/timeshift-btrfs/snapshots/2026-12-01_10-00-01/@", "id": 260, "properties": null},
+                    {"path": "<FS_TREE>/.bko-backup-snap/20261216-101500/256", "id": 261, "properties": null},
+                    {"path": "<FS_TREE>/@old/@nested", "id": 262, "properties": null}]},
+                {"uuid": "b-2", "subvolumes": [{"path": "<FS_TREE>/@x", "id": 256, "properties": null}]},
+                {"uuid": "b-3", "mounted": true, "subvolumes": null},
+                {"uuid": "b-4", "mounted": false, "subvolumes": null}]}}"#,
+        )
+        .unwrap();
+        let lo = [LeftOut {
+            id: LeftOutId::Uuid("B-2".into()),
+            path: None,
+        }];
+        let setup = Setup {
+            left_out: &lo,
+            target_uuid: None,
+        };
+        let (mut said, mut r) = (Vec::new(), Refusals::default());
+        subvolumes(&l, &setup, &mut said, &mut r);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("btrfs b-3: its subvolumes couldn't be listed"));
+        let got: Vec<(&str, &str)> = r
+            .list
+            .iter()
+            .map(|(c, t)| (*c, t.split(' ').nth(3).unwrap_or("")))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("uncovered_subvol", "@data"),
+                ("uncovered_subvol", "@old/@nested")
+            ]
+        );
+        assert!(
+            r.list[0]
+                .1
+                .starts_with("btrfs b-1: subvolume @data (ID 257) is mounted nowhere")
+        );
+    }
+
+    #[test]
+    fn target_not_recorded() {
+        let devs = vec![dev("vdb1", "ext4", "aaaa-1", true)];
+        let mut r = Refusals::default();
+        let setup = Setup {
+            left_out: &[],
+            target_uuid: Some("AAAA-1"),
+        };
+        target(&devs, &setup, &mut r);
+        assert_eq!(r.list[0].0, "target_recorded");
+        let mut r = Refusals::default();
+        target(
+            &devs,
+            &Setup {
+                left_out: &[],
+                target_uuid: Some("b"),
+            },
+            &mut r,
+        );
+        assert!(r.list.is_empty());
+    }
+
+    fn ds(name: &str, mp: &str, canmount: &str, mounted: bool, locked: bool) -> Dataset {
+        Dataset {
+            name: name.into(),
+            mountpoint: mp.into(),
+            canmount: canmount.into(),
+            mounted,
+            locked,
+            files: false,
+        }
+    }
+
+    fn files(d: Dataset) -> Dataset {
+        Dataset { files: true, ..d }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn datasets_covered() {
+        let sets = vec![
+            ds("z", "/", "off", false, false),
+            ds("z/ROOT", "none", "on", false, false),
+            ds("z/ROOT/void", "/", "noauto", true, false),
+            ds("z/ROOT/old", "/", "noauto", false, false),
+            ds("z/home", "/home", "on", true, false),
+            ds("z/secret", "/secret", "on", false, true),
+            ds("z/kept/inner", "/kept/inner", "on", false, true),
+            ds("z/data", "/data", "on", false, false),
+            ds("z/data/x", "/data/x", "on", false, false),
+            ds("z/shadow", "/home", "on", false, false),
+            ds("z/elsewhere", "/e", "on", true, false),
+            ds("z/legacy", "legacy", "on", false, false),
+            ds("z/legacy2", "legacy", "on", false, false),
+            ds("z/legacy-off", "legacy", "off", false, false),
+            ds("z/legacy-key", "legacy", "on", false, true),
+            ds("z/be", "/", "noauto", false, false),
+            files(ds("z/received", "none", "on", false, true)),
+            files(ds("z/received/a", "/a", "off", false, false)),
+            files(ds("z/received/b", "/b", "off", true, false)),
+        ];
+        let shut = ["z/vm".to_string()];
+        let zfs_entry = |path: &str, src: &str| Entry {
+            path: path.into(),
+            fstype: "zfs".into(),
+            source: src.into(),
+            device: None,
+            subvol: None,
+            origin: Origin::Live { from: path.into() },
+        };
+        let mut entries = vec![
+            zfs_entry("/", "z/ROOT/void"),
+            zfs_entry("/home", "z/home"),
+            Entry {
+                origin: Origin::Hint(Hint {
+                    device: "z/be".into(),
+                    fstype: "zfs".into(),
+                    options: "ro,zfsutil".into(),
+                    command: None,
+                }),
+                ..zfs_entry("/run/bko-be/be", "z/be")
+            },
+        ];
+        let lo = [LeftOut {
+            id: LeftOutId::Dataset("z/kept".into()),
+            path: None,
+        }];
+        let setup = Setup {
+            left_out: &lo,
+            target_uuid: None,
+        };
+        let (mut said, mut r) = (Vec::new(), Refusals::default());
+        zfs(
+            &sets,
+            &shut,
+            &mut entries,
+            &setup,
+            &BTreeSet::new(),
+            &mut said,
+            &mut r,
+        );
+        let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["/", "/data", "/data/x", "/home", "/run/bko-be/be"]);
+        assert!(
+            matches!(&entries[1].origin, Origin::Unmounted(h) if h.device == "z/data" && h.options == DATASET_OPTIONS)
+        );
+        let got: Vec<(&str, &str)> = r
+            .list
+            .iter()
+            .map(|(c, t)| (*c, t.split(' ').nth(2).unwrap_or("")))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("zfs_unmounted", "z/ROOT/old"),
+                ("zfs_key", "z/secret"),
+                ("zfs_unmounted", "z/shadow"),
+                ("zfs_unplaced", "z/elsewhere"),
+                ("zfs_key", "z/legacy-key"),
+            ]
+        );
+        assert!(
+            said.iter()
+                .any(|s| s.contains("z/kept/inner") && s.contains("left out")),
+            "{said:?}"
+        );
+        assert_eq!(
+            said.iter()
+                .filter(|s| s.contains("isn't mounted (canmount=on): backed up at its mount point"))
+                .count(),
+            2
+        );
+        assert!(
+            said.ends_with(&[
+                "ZFS dataset z/received/a (canmount=off) isn't mounted, so not in the backup: a restore makes it empty".to_string(),
+                "ZFS datasets z/legacy, z/legacy2 (mountpoint=legacy) aren't mounted, so not in the backup: a restore makes them empty".to_string(),
+                "ZFS dataset z/received (mountpoint=none) isn't mounted, so not in the backup: a restore makes it empty".to_string(),
+                "ZFS volume z/vm has no device, so not in the backup: a restore makes it empty".to_string(),
+            ]),
+            "{said:?}"
+        );
+        assert_eq!(
+            some(&vec!["z/a".to_string(); 7]),
+            "z/a, z/a, z/a, z/a, z/a and 2 more"
+        );
+    }
+
+    /// QA 22: a dataset is left out by its name, unless one under it is in
+    /// the tree or it is the system's.
+    #[test]
+    fn datasets_that_can_be_left_out() {
+        let sets = vec![
+            ds("z/ROOT/void", "/", "noauto", true, false),
+            ds("z/home", "/home", "noauto", false, false),
+            ds("z/secret", "/secret", "on", false, true),
+            ds("z/top", "/top", "noauto", false, false),
+            ds("z/top/in", "/in", "on", false, false),
+            ds("z/ROOT/old", "/", "noauto", false, false),
+        ];
+        let mut entries = vec![Entry {
+            fstype: "zfs".into(),
+            source: "z/ROOT/void".into(),
+            ..entry("/", Origin::Live { from: "/".into() }, None)
+        }];
+        let setup = Setup {
+            left_out: &[],
+            target_uuid: None,
+        };
+        let (mut said, mut r) = (Vec::new(), Refusals::default());
+        zfs(
+            &sets,
+            &[],
+            &mut entries,
+            &setup,
+            &BTreeSet::new(),
+            &mut said,
+            &mut r,
+        );
+        let ids: Vec<&LeftOutId> = r.items.iter().map(|i| &i.id).collect();
+        assert_eq!(
+            ids,
+            [
+                &LeftOutId::Dataset("z/secret".into()),
+                &LeftOutId::Dataset("z/ROOT/old".into())
+            ]
+        );
+        let ends: Vec<&str> = r
+            .list
+            .iter()
+            .map(|(_, t)| t.rsplit_once(": ").unwrap().1)
+            .collect();
+        assert_eq!(
+            ends,
+            [
+                "the system has it at /home",
+                "load its key (zfs load-key) and mount it before the run, or leave it out with setup",
+                "z/top/in, under it, is in the backup",
+                "mount it before the run, or leave it out with setup",
+            ]
+        );
+    }
+
+    /// A dataset mounted at a path that isn't UTF-8 goes by its name, with
+    /// what is under it, unless that is in the backup.
+    #[test]
+    fn a_dataset_at_a_path_that_cant_be_named() {
+        let zfs = |ds: &str, path: &str| Entry {
+            fstype: "zfs".into(),
+            source: ds.into(),
+            ..entry(path, Origin::Live { from: path.into() }, None)
+        };
+        let ids = |entries: &[Entry]| {
+            let mut r = Refusals::default();
+            named(entries, &[], &mut r);
+            let ids: Vec<LeftOutId> = r.items.into_iter().map(|i| i.id).collect();
+            (r.list.len(), ids)
+        };
+        let all = [
+            zfs("my tank/a", "/mnt/caf\u{fffd}"),
+            zfs("my tank/a/b", "/mnt/caf\u{fffd}/b"),
+        ];
+        let of = |d: &str| LeftOutId::Dataset(d.into());
+        assert_eq!(ids(&all), (2, vec![of("my tank/a"), of("my tank/a/b")]));
+        let [a, _] = all;
+        assert_eq!(ids(&[a, zfs("my tank/a/b", "/srv")]), (1, vec![]));
+    }
+
+    #[test]
+    fn layout_read() {
+        let l = json(
+            r#"{"storage": {
+                "disks": [{"name": "vda", "path": "/dev/vda", "content": null, "mounted_at": [],
+                           "partitions": [{"name": "vda1", "links": ["/dev/disk/by-uuid/U"], "content": {"type": "ext4", "usage": "filesystem", "uuid": "U", "label": "l"}, "mounted_at": ["/"]}]}],
+                "dm_devices": [{"name": "dm-0", "path": "/dev/dm-0", "content": {"type": "xfs", "usage": "filesystem", "uuid": "V"}, "mounted_at": []}],
+                "zfs": {"pools_from_labels": [{"name": "z"}],
+                        "tools": {"datasets": [{"name": "z/a", "type": "filesystem", "mountpoint": "/a", "canmount": "on", "mounted": "no", "keystatus": "unavailable"},
+                                               {"name": "z/v", "type": "volume"},
+                                               {"name": "other/b", "type": "filesystem", "mountpoint": "/b"}]}}}}"#,
+        )
+        .unwrap();
+        let d = devices(&l);
+        assert_eq!(d.len(), 3);
+        assert_eq!(d[1].label.as_deref(), Some("l"));
+        assert!(d[1].mounted && !d[2].mounted);
+        assert_eq!(recorded_disks(&l).into_iter().collect::<Vec<_>>(), ["vda"]);
+        assert_eq!(datasets(&l), [ds("z/a", "/a", "on", false, true)]);
+    }
+}

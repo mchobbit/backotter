@@ -642,7 +642,8 @@ screen: the type system says so.
   - Wiped sooner, at the restore's `keys_done` (holt-json.md's open
     question 25; approved 2026-12-10 by the user, built 2026-12-10): every
     committing run hands bko-holt the session's `password`,
-    `recovery-password`, `ssh-key` and every `kN` there as `--wipe-secret
+    `recovery-password`, `ssh-key`, `repo-url` (a REST address with its
+    login, BB12) and every `kN` there as `--wipe-secret
     FILE` (`sys::secret_files`), and bko-holt's boot stage wipes them with
     its own keys right after its key steps, so they are gone before
     anything runs from the restored system whatever bko-rescue is doing
@@ -1812,8 +1813,10 @@ holt_schema.py over the scenarios.  No holt change.
   says the backup doesn't say.  The keyboard at start-up reads each
   passphrase's entries in `prompts` (holt-json.md's open question 34),
   else `boot_prompt.xkb`, the prompt's layout in XKB's names, first.
-  `at_setup` isn't read: it is null until the backup tool's set-up hook
-  (rescue-screens.md's open question 12).  Linux
+  The password's offer, its keyboard line and the Keyboard screen's
+  "the machine's own" rows take `keyboard.at_setup` first (the layout
+  `bko-backup setup` recorded the password was typed on, XKB names;
+  bko-backup.md, BB7b), then `canonical`; `"ssh"` or null names none.  Linux
   changes the layout with `ckbcomp | loadkeys` (by a file in the
   session's directory); the other platforms' mapping table is open
   question 11 (`keyboard::NATIVE`, empty), so there, as on Haiku, the
@@ -2893,7 +2896,9 @@ built"):
   bko-holt can't tell from the source's never offers Go on; and when Go
   on opens, Review passes over the plan's `remake_after_restore` too (in
   the same session after close, the plan has assemble run again, which
-  Go on never runs).  Tests: plan.rs `go_on_after_a_reboot_opens` (no
+  Go on never runs), and over `only_copy` where none of its stages is
+  partition, assemble or format.  Tests: plan.rs
+  `go_on_after_a_reboot_opens` (no
   `resumable`, or false: no `earlier`), the app test
   `go_on_after_a_close_opens_first` on the new scenario `app-rec-closed`
   (make-disk-fixtures.py's `closed()`).  Practice mode can't go on after
@@ -3752,6 +3757,19 @@ the run has to carry the NVRAM over or the load has to be told).  The BSD
 and illumos runs' PASS is with this branch's binaries put on the 2026-12-17 images;
 an image round with them is still to come.  UEFI sources and arm64 guests
 are refused by ht1.sh until then.
+
+## What the backup drive by its file system added
+
+2026-12-22 (bko-backup.md, "Targets and repository layout", BB10's proof's
+finding 1 and its review): a machine whose row carries
+`repository.drive` goes to `Step::Drive` (app/drive.rs) before the
+password; rescue-screens.md, "The backup drive", has the screen and the
+password screen's wording.  An encrypted drive that is here but locked is
+found by its LUKS container's UUID (`luks_uuid`, 2026-12-23); bko-rescue
+doesn't unlock it itself.  `bko-store scan` now names each store's file
+system UUID and whether its mount is read-only, and each skipped file
+system's UUID (a btrfs copy is skipped as one).  Restore output:
+unchanged.
 
 ## The +rescue cells
 

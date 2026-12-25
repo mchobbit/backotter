@@ -15,9 +15,9 @@ use crate::json::Value;
 use crate::load::codes::{NoteCode, Problem, ProblemCode};
 use crate::load::commands::{self, Built};
 use crate::load::layout::Layout;
-use crate::load::target::Mapping;
+use crate::load::target::{self, Mapping};
 use crate::load::unbacked::dump_warning;
-use crate::load::{Parsed, parse_args};
+use crate::load::{Options, Parsed, parse_args};
 use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 
@@ -479,6 +479,23 @@ fn rescue_of(src: &Tree, name: &str, data: &[u8]) -> Tree {
 /// The `only_copy` problems of a plan of V on rescue system T, its
 /// targets named with --erase, with EXTRA.
 fn only_copy(v: &Value, t: &Tree, extra: &[&str]) -> Vec<Problem> {
+    let (l, o, sys) = run_on(v, t, extra);
+    let p = crate::load::plan::check(&l, &o, &sys);
+    // --accept-empty sdk1 names something the layout has.
+    assert!(
+        !p.problems.iter().any(|x| x.text.contains("--accept-empty sdk1: not")),
+        "{:?}",
+        p.problems
+    );
+    p.problems
+        .0
+        .into_iter()
+        .filter(|x| x.code == ProblemCode::OnlyCopy)
+        .collect()
+}
+
+/// What load gets for that.
+fn run_on(v: &Value, t: &Tree, extra: &[&str]) -> (Layout, Options, Sys) {
     let l = Layout::from_json(v.clone()).unwrap();
     let mut a: Vec<String> = [
         "/run/x/l.json",
@@ -498,19 +515,7 @@ fn only_copy(v: &Value, t: &Tree, extra: &[&str]) -> Vec<Problem> {
     let Ok(Parsed::Run(o)) = parse_args(&a) else {
         unreachable!()
     };
-    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-    let p = crate::load::plan::check(&l, &o, &sys);
-    // --accept-empty sdk1 names something the layout has.
-    assert!(
-        !p.problems.iter().any(|x| x.text.contains("--accept-empty sdk1: not")),
-        "{:?}",
-        p.problems
-    );
-    p.problems
-        .0
-        .into_iter()
-        .filter(|x| x.code == ProblemCode::OnlyCopy)
-        .collect()
+    (l, o, Sys::new(t.root(), Box::new(FakeRunner::default()), true))
 }
 
 /// An ext4 on sdk1 that nothing had mounted when the dump was made, its
@@ -621,6 +626,107 @@ fn r2stacks_3_the_only_copy_of_an_unmounted_filesystem_is_not_erased() {
     let vm = run(&m, true, FakeRunner::default());
     let t = rescue_of(&m, "rescue-only-copy-mounted", &img);
     assert!(only_copy(&vm, &t, &[]).is_empty());
+}
+
+/// Where bko-backup left something out (Windows on sdk1, and /data on a disk
+/// the layout doesn't have; QA 22), each target that isn't blank is asked
+/// about, whatever is on it and whether that can be read, and `--accept-empty`
+/// with the target answers.  Not a blank one, nor by a run that erases
+/// nothing, nor what this session's load wrote; and nothing is asked without
+/// the list.
+#[test]
+fn a_target_that_isnt_blank_is_asked_about_where_something_was_left_out() {
+    let mut windows = vec![0u8; 65536];
+    windows[3..11].copy_from_slice(b"NTFS    ");
+    windows[11..13].copy_from_slice(&512u16.to_le_bytes());
+    windows[13] = 8;
+    windows[0x28..0x30].copy_from_slice(&(SECTORS - 1).to_le_bytes());
+    windows[0x48..0x50].copy_from_slice(&0x0123_4567_89ab_cdef_u64.to_le_bytes());
+    windows[510..512].copy_from_slice(&[0x55, 0xaa]);
+    let windows = mbr_disk(&windows);
+    let src = machine("left-out", "", "");
+    src.disk("sdk", "8:160", &windows, 512)
+        .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &windows);
+    let plain = run(&src, true, FakeRunner::default());
+    let mut v = plain.clone();
+    let list = vec!["sdk1 (ntfs, UUID 0123456789ABCDEF)", "/data"];
+    v.at_mut(&["storage"]).unwrap().put("left_out", list);
+
+    let on = |v: &Value, t: &Tree, extra: &[&str]| -> Vec<String> {
+        let p = only_copy(v, t, extra);
+        p.iter().filter_map(|p| p.str_field("dev").map(str::to_string)).collect()
+    };
+    let blank = vec![0u8; 72 * MIB];
+    // (Data that nothing recognises, on a disk without a table.)
+    let mut unknown = blank.clone();
+    unknown[MIB..MIB + 512].fill(7);
+    for (name, now, asks) in [
+        ("its", &windows, true),
+        ("another", &mbr_disk(&ext4(0x77, "other")), true),
+        ("unknown", &unknown, true),
+        ("blank", &blank, false),
+    ] {
+        let t = rescue_of(&src, &format!("rescue-left-out-{name}"), &blank);
+        t.disk("vdc", "253:32", now, 512);
+        if now[510..512] == [0x55, 0xaa] {
+            t.partition("vdc", "vdc1", "253:33", 1, START, SECTORS, now);
+        }
+        // (The system's old disk is on vdb.)
+        let all = if asks { vec!["/dev/vdb", "/dev/vdc"] } else { vec!["/dev/vdb"] };
+        assert_eq!(on(&v, &t, &[]), all, "{name}");
+        assert_eq!(on(&plain, &t, &[]), [""; 0], "{name}");
+        assert_eq!(on(&v, &t, &["--accept-empty", "/dev/vdb"]), all[1..], "{name}");
+        let both = ["--accept-empty", "/dev/vdb", "--accept-empty", "/dev/vdc"];
+        assert_eq!(on(&v, &t, &both), [""; 0], "{name}");
+    }
+
+    let t = rescue_of(&src, "rescue-left-out", &windows);
+    let p = only_copy(&v, &t, &["--accept-empty", "/dev/vdb"]);
+    let says = "/dev/vdc: it isn't blank (vdc1: ntfs UUID=0123456789ABCDEF), and the restore would erase everything on it; not in the backup, as bko-backup left it out: sdk1 (ntfs, UUID 0123456789ABCDEF), /data; ";
+    assert!(p.len() == 1 && p[0].text.starts_with(says), "{p:?}");
+    for stage in ["open", "mount", "restore", "boot", "close"] {
+        assert_eq!(on(&v, &t, &["--repo", "/r", "--only", stage]), [""; 0], "{stage}");
+    }
+    // A disk that can't be read may hold anything.
+    let empty = rescue_of(&src, "rescue-left-out-no-root", &blank);
+    let (l, o, _) = run_on(&v, &empty, &[]);
+    let sys = Sys::new(empty.root(), Box::new(FakeRunner::default()), false);
+    let p = crate::load::plan::check(&l, &o, &sys).problems.0;
+    assert_eq!(p.iter().filter(|p| p.code == ProblemCode::OnlyCopy).count(), 2, "{p:?}");
+    // Go on: this session's partition stage wrote both.
+    let (l, o, sys) = run_on(&v, &t, &[]);
+    let system = target::scan(&sys, &o, &[]);
+    for (src, tgt) in [("sda", "vdb"), ("sdk", "vdc")] {
+        let (d, on) = (l.disk(src).unwrap(), system.disk(tgt).unwrap());
+        t.file(&target::table_record(tgt), &target::table_record_text(&l, d, on, &sys));
+    }
+    assert_eq!(on(&v, &t, &[]), [""; 0]);
+}
+
+/// A file system nothing mounted that isn't in that list keeps its own
+/// question, as the disk's doesn't name it; one that is in it is marked, and
+/// has the disk's alone.
+#[test]
+fn what_the_list_has_not_is_asked_about_beside_the_disk() {
+    let img = mbr_disk(&ext4(0x77, "photos"));
+    let src = machine("left-out-beside", "", "");
+    src.disk("sdk", "8:160", &img, 512)
+        .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &img);
+    let mut v = run(&src, true, FakeRunner::default());
+    v.at_mut(&["storage"]).unwrap().put("left_out", vec!["/data"]);
+    let mut listed = v.clone();
+    let sdk = listed.at_mut(&["storage", "disks"]).and_then(Value::as_array_mut).unwrap();
+    let sdk = sdk.iter_mut().find(|d| d.get_str("name") == Some("sdk")).unwrap();
+    sdk.at_mut(&["partitions", "0"]).unwrap().put("left_out", true);
+    let t = rescue_of(&src, "rescue-left-out-beside", &img);
+    let on = |v: &Value, extra: &[&str]| -> Vec<String> {
+        let p = only_copy(v, &t, &[&["--accept-empty", "/dev/vdb"], extra].concat());
+        p.iter().filter_map(|p| p.str_field("dev").map(str::to_string)).collect()
+    };
+    assert_eq!(on(&v, &[]), ["sdk1", "/dev/vdc"]);
+    assert_eq!(on(&v, &["--accept-empty", "/dev/vdc"]), ["sdk1"]);
+    assert_eq!(on(&v, &["--accept-empty", "/dev/vdc", "--accept-empty", "sdk1"]), [""; 0]);
+    assert_eq!(on(&listed, &[]), ["/dev/vdc"]);
 }
 
 // ---- rank 6: only_copy for closed containers and for filesystems on md

@@ -63,7 +63,7 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool, left_out: &[String]) -> Valu
     // pools and datasets again with the defaults, unsaid.
     let mut error: Option<String> = None;
     let mut pools: Vec<Value> = Vec::new();
-    for name in list.lines().map(str::trim).filter(|l| !l.is_empty() && !in_pools(l, left_out)) {
+    for name in list.lines().filter(|l| !l.is_empty() && !in_pools(l, left_out)) {
         let mut props = Obj::new();
         let mut local = Obj::new();
         let mut features = Obj::new();
@@ -622,8 +622,13 @@ pub fn parse_zpool_status_text(text: &str, pool: &str) -> Option<Value> {
         let indent = body.len() - body.trim_start().len();
         match indent {
             0 => {
+                // The pool's own line, by its whole name: ZFS allows
+                // spaces in one, at its end too.
+                let own = body
+                    .strip_prefix(pool)
+                    .is_some_and(|r| r.is_empty() || r.starts_with(char::is_whitespace));
                 let key = match name {
-                    n if n == pool => "vdevs",
+                    _ if own => "vdevs",
                     "logs" => "logs",
                     "cache" => "l2cache",
                     "spares" => "spares",
@@ -691,7 +696,8 @@ pub fn parse_zpool_status_text(text: &str, pool: &str) -> Option<Value> {
     Some(out.build())
 }
 
-pub(super) fn zfs_json(sys: &Sys, ctx: &Ctx<'_>) -> Value {
+/// The section of a dump without the imported pools LEFT_OUT (`zfs_section`).
+pub(super) fn zfs_json(sys: &Sys, ctx: &Ctx<'_>, left_out: &[String]) -> Value {
     let members: Vec<(String, &Content)> = ctx
         .devs
         .iter()
@@ -702,7 +708,7 @@ pub(super) fn zfs_json(sys: &Sys, ctx: &Ctx<'_>) -> Value {
         &members,
         &["/etc/zfs/zpool.cache"],
         ctx.mounts.iter().any(|m| m.fstype == "zfs"),
-        &[],
+        left_out,
     )
 }
 
@@ -776,6 +782,156 @@ pub fn zfs_section(
         .build()
 }
 
+/// Dump V's entry of device N (a GELI provider's is its partition's).
+fn entry<'v>(v: &'v Value, n: &str) -> Option<&'v Value> {
+    let n = n.strip_suffix(".eli").unwrap_or(n);
+    [
+        "disks",
+        "softraid_volumes",
+        "md_arrays",
+        "dm_devices",
+        "loop_devices",
+        "other_devices",
+    ]
+    .iter()
+    .flat_map(|k| v.arr_at(&["storage", k]))
+    .flat_map(|d| {
+        std::iter::once(d)
+            .chain(d.arr_at(&["partitions"]))
+            .chain(d.arr_at(&["label_partitions"]))
+    })
+    .find(|d| d.get_str("name") == Some(n))
+}
+
+/// What dump V found on device N.
+fn content<'v>(v: &'v Value, n: &str) -> Option<&'v Value> {
+    let d = entry(v, n)?;
+    if n.strip_suffix(".eli").is_some() {
+        d.at(&["geli", "content"])
+    } else {
+        d.get("content")
+    }
+}
+
+/// The first signature that dump V has of device N other than ZFS's.
+fn other_signature<'v>(v: &'v Value, n: &str) -> Option<&'v str> {
+    let c = content(v, n)?;
+    let others = c.arr_at(&["other_signatures"]).iter();
+    c.get_str("type")
+        .into_iter()
+        .chain(others.filter_map(Value::as_str))
+        .find(|t| *t != "zfs_member")
+}
+
+/// What device N, which has the signature TY other than ZFS's, is in use for,
+/// where dump V shows it.
+fn in_use(v: &Value, n: &str, ty: Option<&str>) -> Option<String> {
+    let d = entry(v, n)?;
+    let list = |k: &str| {
+        let l: Vec<&str> = d.arr_at(&[k]).iter().filter_map(Value::as_str).collect();
+        l.join(", ")
+    };
+    let (at, by) = (list("mounted_at"), list("holders"));
+    if !at.is_empty() {
+        Some(format!("{} mounted at {at}", ty.unwrap_or("a filesystem")))
+    } else if !by.is_empty() {
+        let ty = ty.map_or_else(String::new, |t| format!("{t}, "));
+        Some(format!("{ty}with {by} on it"))
+    } else if !d.arr_at(&["partitions"]).is_empty() {
+        Some("it has partitions".to_string())
+    } else {
+        let n = n.strip_suffix(".eli").unwrap_or(n);
+        let swaps = v.arr_at(&["storage", "swaps"]);
+        let swap = swaps.iter().any(|s| s.get_str("device") == Some(n));
+        swap.then(|| "active swap".to_string())
+    }
+}
+
+/// What a device with a pool's labels, which has something else on it now, is
+/// said to be (`pool_device_taken`).
+pub(crate) enum Now {
+    /// What the dump shows it in use for.
+    InUse(String),
+    /// It isn't in use, and has this signature too.
+    Has(String),
+    /// The dump has no such device.
+    Gone,
+}
+
+/// The first of ON, the devices that dump V found a pool's labels on, that has
+/// something else on it: it is in use, or has another signature; or that the
+/// dump doesn't describe.  Not one of SKIP.  mkswap, `mkfs.xfs -K` and
+/// `mkfs.ntfs -Q` leave an older pool's labels, and the dump then takes the
+/// device for the pool's (`load::commands::label_taken`).
+pub(crate) fn pool_device_taken(v: &Value, on: &[String], skip: &[String]) -> Option<(String, Now)> {
+    // (An md member, a multipath disk's path: what is on it is the pool's.)
+    let below = |n: &String| {
+        let (mut at, mut i) = (vec![n.clone()], 0);
+        while i < at.len() {
+            let d = entry(v, &at[i]);
+            // (The partitions of an array are on its members; a disk's own
+            // are no part of a pool on the whole of it.)
+            let parts = d.filter(|_| i > 0).map_or(&[][..], |d| d.arr_at(&["partitions"]));
+            let up = d.map_or(&[][..], |d| d.arr_at(&["holders"])).iter();
+            let up = up.filter_map(Value::as_str);
+            let up: Vec<String> = up
+                .chain(parts.iter().filter_map(|p| p.get_str("name")))
+                .map(str::to_string)
+                .filter(|u| !at.contains(u))
+                .collect();
+            at.extend(up);
+            i += 1;
+        }
+        at[1..].iter().any(|u| on.contains(u))
+    };
+    on.iter().filter(|n| !skip.contains(n) && !below(n)).find_map(|n| {
+        let other = other_signature(v, n);
+        let now = match (entry(v, n), in_use(v, n, other)) {
+            (None, _) => Now::Gone,
+            (_, Some(used)) => Now::InUse(used),
+            _ => Now::Has(other?.to_string()),
+        };
+        Some((n.clone(), now))
+    })
+}
+
+/// Whether TEXT is `idle_pool_warnings`' of the pool of label record L, which
+/// isn't imported: by its devices where the dump can't tell that
+/// (`Here::unknown_pool`), else by its name and GUID (`Here::idle_pool`,
+/// `Here::reused`).  bko-backup asks, for a pool its setup left out.
+pub fn warns_of_unimported_pool(text: &str, l: &Value) -> bool {
+    if text.starts_with(&format!("ZFS: {}", labels_on(l))) {
+        return true;
+    }
+    let Some(g) = crate::load::commands::guid_text(l.get("pool_guid")) else {
+        return false;
+    };
+    let name = l.get_str("name").filter(|n| !n.is_empty());
+    let who = name.map_or_else(|| "without a name".to_string(), shown);
+    text.starts_with("ZFS: ")
+        && [
+            format!("ZFS pool {who} (GUID {g}) on "),
+            format!("ZFS pool {who} (GUID {g}), "),
+            format!("ZFS pool, {who} (GUID {g}), "),
+        ]
+        .iter()
+        .any(|w| text.contains(w))
+}
+
+/// The pool of label record L and the devices with its labels, within a
+/// sentence, with a space after it.
+fn labels_on(l: &Value) -> String {
+    let on = members(l);
+    let pool = match l.get_str("name").filter(|n| !n.is_empty()) {
+        Some(n) => format!("the pool {}", shown(n)),
+        None => "a pool of no name".to_string(),
+    };
+    format!(
+        "the labels on {} have {pool} ",
+        if on.is_empty() { "a disk".to_string() } else { on.join(", ") }
+    )
+}
+
 /// A warning for each pool of dump V's labels that isn't imported, for which
 /// load refuses the dump (`commands::unimported_pools`, the test it uses
 /// itself), and the mark for that: no backup has what is in it, and else only
@@ -817,12 +973,23 @@ pub(crate) fn idle_pool_warnings(sys: &Sys, fam: Option<Family>, v: &Value) {
     // alone.
     let idle = crate::load::commands::unimported_pools(zfs, v.arr_at(&["storage", "dm_devices"]));
     let mut here: Option<Here<'_>> = None;
-    for p in zfs.arr_at(&["pools_from_labels"]) {
+    let labels = zfs.arr_at(&["pools_from_labels"]);
+    let layout = (labels.len() > idle.len()).then(|| v.clone());
+    let layout = layout.and_then(|v| crate::load::layout::Layout::from_json(v).ok());
+    for p in labels {
         let stale = match label_pool(p, pools) {
             LabelPool::Namesake(q) => imported_guid(q),
             _ => None,
         };
         let is_idle = idle.iter().any(|q| std::ptr::eq(*q, p));
+        let taken = layout.as_ref().filter(|_| !is_idle);
+        let taken = taken.and_then(|l| crate::load::commands::label_taken(l, p));
+        // (Of another pool than the imported ones, `Here` says more.)
+        if let Some(t) = taken.as_ref().filter(|_| stale.is_none()) {
+            let text = format!("ZFS: {}, and {REFUSES}; {}", t.why, t.todo);
+            sys.warn_refused(text, None);
+            continue;
+        }
         let on = members(p);
         if stale.is_none() && !is_idle {
             continue;
@@ -840,8 +1007,8 @@ pub(crate) fn idle_pool_warnings(sys: &Sys, fam: Option<Family>, v: &Value) {
         let raw = |n: &&str| here.raw(n).is_some();
         match &stale {
             Some(live) if on.is_empty() || !on.iter().all(raw) => {
-                let text = here.stale_pool(p, live);
-                if on.iter().any(raw) {
+                let text = here.stale_pool(p, live, taken.is_some());
+                if taken.is_some() || on.iter().any(raw) {
                     sys.warn_refused(text, None);
                 } else {
                     sys.warn(text);
@@ -873,7 +1040,7 @@ fn members(p: &Value) -> Vec<&str> {
 
 /// A name off a disk as a message has it: as it is where it is a plain word,
 /// else in quotes, with its control characters spelled out.
-fn shown(name: &str) -> String {
+pub(super) fn shown(name: &str) -> String {
     let plain = |c: char| c.is_alphanumeric() || "-_.:/+@".contains(c);
     if !name.is_empty() && name.chars().all(plain) {
         name.to_string()
@@ -908,6 +1075,8 @@ fn import_args(p: &Value, new: Option<&str>) -> String {
 fn it_or_them<T>(list: &[T]) -> &'static str {
     if list.len() == 1 { "it" } else { "them" }
 }
+
+const REFUSES: &str = "bko-holt load refuses this dump as it stands";
 
 /// Two systems that both have a pool imported each write over what the
 /// other wrote.
@@ -958,10 +1127,6 @@ impl Here<'_> {
     /// imported (`unknown`): not what to do with it, as that depends.
     fn unknown_pool(&self, p: &Value) -> String {
         let on = members(p);
-        let pool = match p.get_str("name").filter(|n| !n.is_empty()) {
-            Some(n) => format!("the pool {}", shown(n)),
-            None => "a pool of no name".to_string(),
-        };
         // (POOL_STATE_EXPORTED, POOL_STATE_DESTROYED.)
         let state = match p.get_u64("state") {
             Some(1) => "exported",
@@ -976,8 +1141,8 @@ impl Here<'_> {
         }
         let without = self.without(&disks);
         format!(
-            "ZFS: the labels on {} have {pool} {state}, but {}, so the dump can't tell whether it is imported and records none of its settings or datasets; bko-holt load refuses this dump: make zpool work, then dump again, which says what to do about the pool{}",
-            if on.is_empty() { "a disk".to_string() } else { on.join(", ") },
+            "ZFS: {}{state}, but {}, so the dump can't tell whether it is imported and records none of its settings or datasets; bko-holt load refuses this dump: make zpool work, then dump again, which says what to do about the pool{}",
+            labels_on(p),
             no_answer(self.sys, "zpool", "list"),
             without.map_or_else(|_| String::new(), |how| format!("; or {how}"))
         )
@@ -1044,8 +1209,8 @@ impl Here<'_> {
     /// WARNING note) and refuses to wipe it in place (load/unbacked.rs
     /// `stale_pool_problems`; audit list A entry 6).  Said now, while saving
     /// it is cheapest, and with the care that any pool to be imported takes
-    /// (`idle_pool_warnings`).
-    fn stale_pool(&self, p: &Value, live: &str) -> String {
+    /// (`idle_pool_warnings`).  TAKEN: load refuses it (`label_taken`).
+    fn stale_pool(&self, p: &Value, live: &str, taken: bool) -> String {
         let name = p.get_str("name").unwrap_or_default();
         let guid = crate::load::commands::guid_text(p.get("pool_guid")).unwrap_or_default();
         let (all, on) = (members(p), self.top(&members(p)));
@@ -1060,10 +1225,11 @@ impl Here<'_> {
         let raw: Vec<String> = all.iter().filter_map(|n| Some(self.raw(n)?.0)).collect();
         let refuses = (!raw.is_empty()).then(|| {
             format!(
-                "its labels are on {} too, taken as raw, which load would take for a part of the imported one: bko-holt load refuses this dump as it stands",
+                "its labels are on {} too, taken as raw, which load would take for a part of the imported one: {REFUSES}",
                 raw.join(", ")
             )
         });
+        let refuses = refuses.or_else(|| taken.then(|| REFUSES.to_string()));
         if !used.is_empty() {
             let who = format!("{} (GUID {guid})", shown(name));
             let isnt = format!(
@@ -1270,7 +1436,7 @@ impl Here<'_> {
                 out.extend(v.get_u64("guid").map(|g| (g, detach)));
             }
         }
-        let of = |n: &&str| self.content(n)?.get_str("vdev_guid")?.parse().ok();
+        let of = |n: &&str| content(self.v, n)?.get_str("vdev_guid")?.parse().ok();
         let here: Option<Vec<u64>> = members(p).iter().map(of).collect();
         let Some(here) = here else {
             return Vec::new();
@@ -2002,24 +2168,9 @@ impl Here<'_> {
         on.iter().filter(|n| !below(n)).copied().collect()
     }
 
-    /// The dump's entry of device N (a GELI provider's is its partition's).
+    /// The dump's entry of device N (`entry`).
     fn dev(&self, n: &str) -> Option<&Value> {
-        let n = n.strip_suffix(".eli").unwrap_or(n);
-        [
-            "disks",
-            "softraid_volumes",
-            "md_arrays",
-            "dm_devices",
-            "loop_devices",
-        ]
-        .iter()
-        .flat_map(|k| self.v.arr_at(&["storage", k]))
-        .flat_map(|d| {
-            std::iter::once(d)
-                .chain(d.arr_at(&["partitions"]))
-                .chain(d.arr_at(&["label_partitions"]))
-        })
-        .find(|d| d.get_str("name") == Some(n))
+        entry(self.v, n)
     }
 
     /// Device N as VG/LV and why it is a raw volume, if it is one.
@@ -2056,7 +2207,7 @@ impl Here<'_> {
     fn zvol(&self, n: &str) -> Option<String> {
         let b = self.all.iter().find(|b| b.name == n)?;
         let mut links = b.udev.links.iter();
-        links.find_map(|l| l.strip_prefix("/dev/zvol/").map(str::to_string))
+        links.find_map(|l| crate::load::commands::zvol_of(l))
     }
 
     /// The file that loop device N is.
@@ -2094,48 +2245,15 @@ impl Here<'_> {
 
     /// What device N is in use for, where the dump shows it.
     fn in_use(&self, n: &str) -> Option<String> {
-        let d = self.dev(n)?;
-        let list = |k: &str| {
-            let l: Vec<&str> = d.arr_at(&[k]).iter().filter_map(Value::as_str).collect();
-            l.join(", ")
-        };
-        let (at, by, ty) = (list("mounted_at"), list("holders"), self.other_signature(n));
-        if !at.is_empty() {
-            Some(format!("{} mounted at {at}", ty.unwrap_or("a filesystem")))
-        } else if !by.is_empty() {
-            let ty = ty.map_or_else(String::new, |t| format!("{t}, "));
-            Some(format!("{ty}with {by} on it"))
-        } else if !d.arr_at(&["partitions"]).is_empty() {
-            Some("it has partitions".to_string())
-        } else {
-            let n = n.strip_suffix(".eli").unwrap_or(n);
-            let swaps = self.v.arr_at(&["storage", "swaps"]);
-            let swap = swaps.iter().any(|s| s.get_str("device") == Some(n));
-            swap.then(|| "active swap".to_string())
-        }
-    }
-
-    /// What the dump found on device N.
-    fn content(&self, n: &str) -> Option<&Value> {
-        let d = self.dev(n)?;
-        if n.strip_suffix(".eli").is_some() {
-            d.at(&["geli", "content"])
-        } else {
-            d.get("content")
-        }
+        in_use(self.v, n, self.other_signature(n))
     }
 
     /// The first signature on device N other than ZFS's: one that a probe here
     /// knows, or udev's name for what none does (`BitLocker`, written over the
     /// first of the labels).
     fn other_signature(&self, n: &str) -> Option<&str> {
-        let c = self.content(n)?;
-        let others = c.arr_at(&["other_signatures"]).iter();
-        c.get_str("type")
-            .into_iter()
-            .chain(others.filter_map(Value::as_str))
-            .find(|t| *t != "zfs_member")
-            .or_else(|| self.by_udev(n))
+        content(self.v, n)?;
+        other_signature(self.v, n).or_else(|| self.by_udev(n))
     }
 
     /// Udev's name for what is on device N, where no probe here knows such a
@@ -2303,6 +2421,14 @@ mod tests {
         let tank = |state| [("sdb1", label("tank", 7, state)), ("sdc1", label("tank", 7, state))];
         let fails = FakeRunner::default;
         let none = || fails().with("zpool list -H -o name", "");
+        // Told by its label record (bko-backup), not by another's.
+        let record = |guid: &str, on: &str| {
+            crate::json::parse(&format!(r#"{{"name": "tank", "pool_guid": "{guid}", "member_devices": [{on}]}}"#)).unwrap()
+        };
+        let own = |w: &str| {
+            let is = |guid, on| warns_of_unimported_pool(w, &record(guid, on));
+            is("7", r#""sdb1", "sdc1""#) && !is("8", r#""sdd1""#) && !is("", r#""sdd1""#)
+        };
         let mut wrong = Vec::new();
         for (what, state, is) in [
             ("no answer", Some(0), "in use"),
@@ -2312,7 +2438,7 @@ mod tests {
         ] {
             let (w, plain) = said(fails(), &tank(state), false, &[], None, true);
             let starts = format!("ZFS: the labels on sdb1, sdc1 have the pool tank {is}, but `zpool list` failed, so the dump can't tell whether it is imported and records none of its settings or datasets; bko-holt load refuses this dump: make zpool work, then dump again");
-            if w.len() != 1 || !plain.is_empty() || !w[0].starts_with(&starts) || w[0].contains("labelclear") || w[0].contains("zpool import") {
+            if w.len() != 1 || !plain.is_empty() || !w[0].starts_with(&starts) || !own(&w[0]) || w[0].contains("labelclear") || w[0].contains("zpool import") {
                 wrong.push(format!("{what}: {w:?}, {plain:?}"));
             }
         }
@@ -2325,10 +2451,15 @@ mod tests {
             let (w, plain) = said(r, &tank(state), false, &[], None, false);
             let starts = format!("ZFS: {starts} bko-holt load refuses this dump");
             let says = [fix, "zpool labelclear", "dump and back up again"];
-            if w.len() != 1 || !plain.is_empty() || !w[0].starts_with(&starts) || !says.iter().all(|x| w[0].contains(x)) {
+            if w.len() != 1 || !plain.is_empty() || !w[0].starts_with(&starts) || !own(&w[0]) || !says.iter().all(|x| w[0].contains(x)) {
                 wrong.push(format!("{what}: {w:?}, {plain:?}"));
             }
         }
+        for now in ["an older ZFS pool, tank (GUID 7), that isn't imported: ", "the ZFS pool tank (GUID 7), which isn't imported and "] {
+            assert!(own(&format!("ZFS: sdb1 is in use (mounted at /srv), but still has the labels of {now}")));
+        }
+        // (An imported pool that a namesake's warning names.)
+        assert!(!own("ZFS: an exported ZFS pool tank (GUID 9, on sdd1) has the imported tank's name but isn't it (GUID 7): it"));
         // A dump without --exclude-disk (illumos's, NetBSD's, OpenBSD's).
         let (w, _) = said(none(), &tank(Some(1)), false, &[], Some(Family::Illumos), false);
         if w.len() != 1 || w[0].contains("--exclude-disk") {
@@ -2422,6 +2553,35 @@ mod tests {
         let other = tools(runner(Some("/mnt/x"), true), src());
         assert_eq!(mountpoints(&other)[3].1, "/mnt/x/var");
         assert_eq!(pool(&other, "allocated"), Some(0));
+    }
+
+    /// ZFS allows spaces in a name, at its start and end too: the pool and
+    /// its datasets are recorded as they are named, and the pool's vdevs
+    /// found in `zpool status`'s text (`OpenZFS` before 2.3).
+    #[test]
+    fn names_with_spaces_are_kept() {
+        let names = ["My Pool ", "My Pool /My Data", "My Pool / odd "];
+        let cols = "\tfilesystem\t1\t1000\t96\t/x\ton\tyes\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tnone\toff\tsensitive\ton\ton\t1\n";
+        let list = names.join(cols) + cols;
+        let r = FakeRunner::default()
+            .with("zpool list -H -o name", "My Pool \n")
+            .with("zpool get -H -p -o property,value,source all My Pool ", "size\t1000\t-\n")
+            .with(
+                "zpool status -P My Pool ",
+                "  pool: My Pool \n state: ONLINE\nconfig:\n\n\tNAME         STATE     READ WRITE CKSUM\n\tMy Pool      ONLINE       0     0     0\n\t  /dev/vda3  ONLINE       0     0     0\n\nerrors: No known data errors\n",
+            )
+            .with(COLS, &list)
+            .with_zfs_props("");
+        let v = tools(r, None);
+        let got: Vec<String> = mountpoints(&v).into_iter().map(|(n, _, _)| n).collect();
+        assert_eq!(got, names);
+        let p = v.at(&["imported_pools", "0"]).unwrap();
+        assert_eq!(
+            (p.get_str("name"), p.get_u64("size")),
+            (Some("My Pool "), Some(1000))
+        );
+        let vdev = ["vdevs", "vdevs", "My Pool ", "vdevs", "/dev/vda3", "path"];
+        assert_eq!(p.at(&vdev).and_then(Value::as_str), Some("/dev/vda3"));
     }
 
     /// Settings zpool or zfs doesn't tell are the section's error, which

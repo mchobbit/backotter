@@ -87,6 +87,10 @@ all	stick/*/build-rustic.sh	none	builds rustic-bko, which the bins digest covers
 -	stick/img-xcopy.sh	none	copies a built image to another host
 -	stick/img-refresh-holt.sh	none	installs holt-bin, which the bins digest covers
 -	stick/img-refresh-rescue.sh	none	installs rescue-bin, which the bins digest covers
+-	stick/img-refresh-backup.sh	none	installs backup-bin, bko-backup's bundle, which no image carries
+-	stick/backup-set.sh	none	what a whole backup-bin is, for the scripts that write, promote and pack it
+-	stick/bko-bin-install.sh	none	installs a round's archivers as bko-bin, which the bins digest covers
+-	stick/backup-tarball.sh	none	makes bko-backup's release tarballs from backup-bin
 -	stick/img-round.sh	none	the round's dealer, on the Mac: plans, builds nothing itself
 -	stick/img_round.py	none	the round's planner, on the Mac
 -	stick/img_round_facts.py	none	the planner's facts on a host: reads digests and images, writes nothing

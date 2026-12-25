@@ -288,6 +288,64 @@ fn a_pool_whose_disk_cant_be_left_out_is_refused_until_accepted() {
     }
 }
 
+/// Such a pool and one that wasn't imported, on LVs of one disk: each has its
+/// own refusal, and --accept-empty for one doesn't answer the other's.
+#[test]
+fn a_kept_pool_and_one_not_imported_are_each_accepted_alone() {
+    const ZFS: &str = "6a898cc3-1dd2-11b2-99a6-080020736631";
+    let t = kdelinux::kdelinux_tree(true);
+    let on = |cfg: &Value| zfs::pack::vdev(64 * MIB, cfg);
+    let old = on(&pool("old", 888, 1, "mapper/nas-old"));
+    let share = on(&pool("tank", 777, 0, "mapper/nas-share"));
+    lvm_disk(&t, &[("share", 16, share), ("old", 16, old)]);
+    let aux = crate::json::parse(r#"{"version": 5000, "state": 4, "guid": 5}"#).unwrap();
+    let cache = extra_of(&t, "nvme0n1", None, [ZFS, "zfs"], &on(&aux));
+    let more = format!(
+        r#", "l2cache": {{"/dev/{cache}": {{"name": "/dev/{cache}", "vdev_type": "disk", "path": "/dev/{cache}"}}}}"#
+    );
+    let mut r = kdelinux::kdelinux_runner();
+    let tank = imported_with("tank", 777, "mapper/nas-share", &more);
+    r.answers.extend(tank.answers);
+    let v = run(&t, true, r);
+    // The dump says both; an option answers the first alone there.
+    let said = refusals(&v);
+    let of = |x: &str| {
+        let mut w = said.iter().filter(|(w, _)| w.contains(x));
+        let one = w.next().unwrap_or_else(|| panic!("{x}: {said:?}"));
+        assert!(w.next().is_none(), "{x}: {said:?}");
+        one.1.as_deref()
+    };
+    assert_eq!(of("the ZFS pool tank on "), Some("--accept-empty"));
+    assert_eq!(of("ZFS pool old "), None);
+
+    let (args, rescue) = (in_place(&[SYS, SDK]), itself(&t, &[SYS, SDK]));
+    let left = |accept: &[&str]| {
+        let accept: Vec<&str> = accept.iter().flat_map(|d| ["--accept-empty", d]).collect();
+        problems(&v, &rescue, &args, &accept)
+    };
+    let codes = |p: &[Problem]| p.iter().map(|p| p.code).collect::<Vec<_>>();
+    let (kept, idle) = (ProblemCode::DiskNotInBackup, ProblemCode::ZfsNotImported);
+    let both = left(&[]);
+    let mut found = codes(&both);
+    found.sort_by_key(|c| c.as_str());
+    assert_eq!(found, [kept, idle], "{both:?}");
+    let old = both.iter().find(|p| p.code == idle).unwrap();
+    assert_eq!(old.str_field("pool"), Some("old"));
+    let old = old.str_field("dev").unwrap();
+    for name in ["nas/share", cache.as_str()] {
+        let p = left(&[name]);
+        assert_eq!(codes(&p), [idle], "{name}: {p:?}");
+    }
+    let p = left(&[old]);
+    assert_eq!(codes(&p), [kept], "{old}: {p:?}");
+    let yes = ["--accept-empty", "nas/share", "--accept-empty", old];
+    let (ok, text) = takes(&v, &t, &[SYS, SDK], &yes);
+    let made = text.lines().filter(|l| l.contains("zpool create"));
+    let made: Vec<&str> = made.filter(|l| !l.starts_with('#')).collect();
+    assert!(ok && made.len() == 1, "{text}");
+    assert!(made[0].contains(" tank "), "{made:?}");
+}
+
 /// An exported pool on the system's disk that has the imported one's name isn't
 /// that one: load leaves the other disk out, and does with the exported pool as
 /// it did.
@@ -321,6 +379,30 @@ fn a_namesake_on_the_system_disk_does_not_keep_the_disk_in() {
     let accept = [left[0], left[1], "--accept-empty", "nvme0n1p3"];
     let (ok, text) = takes(&v, &t, &[SYS], &accept);
     assert!(ok, "{text}");
+}
+
+/// With swap made over that exported pool's labels, load refuses it as another
+/// pool than the imported one, and the disk left out changes nothing of that.
+#[test]
+fn a_namesake_under_something_else_is_one_with_the_disk_left_out_too() {
+    let t = kdelinux::kdelinux_tree(true);
+    tank_disk(&t, true);
+    let swap = crate::probe::misc::sample::swap(16384, "");
+    let over = made_over(&pool("tank", 888, 1, "nvme0n1p3"), &swap);
+    extra_of(&t, "nvme0n1", None, [SWAP, "swap"], &over);
+    let r = with_tank(kdelinux::kdelinux_runner(), "mapper/nas-share");
+    let v = run(&t, true, r);
+    let says = "nvme0n1p3 has the labels of a ZFS pool tank that wasn't imported when the dump was made (the imported tank is another), and ";
+    let of_it = |disks: &[(&str, &str)], more: &[&str]| {
+        let mut p = problems(&v, &itself(&t, disks), &in_place(disks), more);
+        p.retain(|p| {
+            p.text.contains("labels of a ZFS pool") || p.code == ProblemCode::ZfsNotImported
+        });
+        p.into_iter().map(|p| p.text).collect::<Vec<_>>()
+    };
+    let with = of_it(&[SYS, SDK], &[]);
+    assert!(with.len() == 1 && with[0].starts_with(says), "{with:?}");
+    assert_eq!(of_it(&[SYS], &["--leave-out-disk", "sdk"]), with);
 }
 
 /// A pool whose devices the dump doesn't know is refused as on any system, the

@@ -82,6 +82,8 @@ struct Seen {
     holt_hidden: usize,
     /// The scenario calls that answered `load`, in order.
     loads: Vec<String>,
+    /// The plans' `problems`, in place of the scenario's, where it has any.
+    problems: Option<&'static str>,
     /// The Restore's loads: (command line, its environment, how), in order.
     started: Vec<Started>,
     /// The pids SIGTERM went to.
@@ -130,10 +132,15 @@ struct Seen {
     /// The server takes only a key: rustic-bko without OPENDAL_KEY is
     /// refused.
     needs_key: bool,
+    /// The rest-server wants a login: rustic-bko finds no repository but
+    /// at this address, from its environment (`Cmd::repo_file`).
+    rest_address: Option<String>,
     /// `ssh-keygen -y` can't read the key without a passphrase.
     key_has_passphrase: bool,
     /// The key files `ssh-keygen -y` was given: path, mode, bytes.
     keys_checked: Vec<(PathBuf, u32, Vec<u8>)>,
+    /// Links `real_path` resolves (udev's `/dev/disk/by-uuid/UUID`).
+    links: Vec<(PathBuf, PathBuf)>,
     /// Review's plans (a load with `--only-disk`) as this makes them of
     /// the scenario's: its argument, how many came before.
     review_plan: Option<fn(usize, String) -> String>,
@@ -373,6 +380,7 @@ impl Fake {
         a.iter().enumerate().find_map(|(i, x)| {
             let ok = match x.as_str() {
                 "--ssh-key" => has(&["ssh_key"]),
+                "--repo-file" => has(&["repo_file"]),
                 "--wipe-secret" => has(&["wipe_secret", "stick_boot_default"]),
                 "--only-disk" => has(&["only_disk", "open_stage", "fit_per_disk"]),
                 "--fit" => has(&["fit_per_disk"]) && (!a.get(i + 1).is_some_and(|v| v.ends_with("=fill-lv")) || has(&["fit_fill_lv"])),
@@ -504,6 +512,14 @@ impl Fake {
                         if let Some(k) = self.keys {
                             stdout = String::from_utf8(stdout).unwrap().replace(LOVELACE_KEYS, k).into_bytes();
                         }
+                        if let Some(p) = self.seen.borrow().problems {
+                            let t = String::from_utf8(stdout).unwrap();
+                            stdout = match (t.split_once("\"problems\": [{"), t.split_once("}], \"notes\"")) {
+                                (Some((a, _)), Some((_, b))) => format!("{a}\"problems\": [{p}], \"notes\"{b}"),
+                                _ => t,
+                            }
+                            .into_bytes();
+                        }
                         let mut seen = self.seen.borrow_mut();
                         if let Some(f) = seen.problem {
                             let mut v = crate::json::parse(&String::from_utf8(stdout).unwrap()).unwrap();
@@ -574,7 +590,18 @@ impl Fake {
                         return Output { code: Some(1), stderr: e.into_bytes(), ..Output::default() };
                     }
                 }
-                let pf = PathBuf::from(&a[3]);
+                if let Some(want) = self.seen.borrow().rest_address.clone() {
+                    let given = c.repo_file.as_ref().map(|f| {
+                        assert_eq!(fs::metadata(f).unwrap().permissions().mode() & 0o777, 0o600);
+                        fs::read_to_string(f).unwrap()
+                    });
+                    assert_eq!(given.is_some(), !a.contains(&"--repository".to_string()), "{a:?}");
+                    if given != Some(want) {
+                        // As rustic-bko says of a 401 (its REST backend).
+                        return Output { code: Some(1), stderr: b"error: No repository config file found for `rest:http://REDACTED`.\n".to_vec(), ..Output::default() };
+                    }
+                }
+                let pf = PathBuf::from(&a[a.iter().position(|x| x == "--password-file").unwrap() + 1]);
                 let mode = fs::metadata(&pf).map(|m| m.permissions().mode() & 0o777).unwrap_or(0);
                 self.seen.borrow_mut().password_files.push((pf.clone(), mode));
                 let pw = fs::read(&pf).unwrap_or_default();
@@ -667,6 +694,16 @@ impl Fake {
             a.drain(i..i + 2);
         }
         self.seen.borrow_mut().wipe_secrets.push(wiped);
+        // The scenarios were recorded with --repo: --repo-file is matched in
+        // its place.
+        for x in a.iter_mut().filter(|x| *x == "--repo-file") {
+            *x = "--repo".into();
+        }
+        // And with sdb2 as what `problems` is about.
+        let about = self.seen.borrow().problems.and_then(|p| crate::json::parse(p).ok()?.get_str("dev").map(str::to_string));
+        for x in a.iter_mut().filter(|x| about.as_deref().is_some_and(|d| x.as_str() == d)) {
+            *x = "sdb2".into();
+        }
         self.call(&a)
     }
 
@@ -830,6 +867,9 @@ impl Sys for Fake {
     }
     fn fat_id(&self, dev: &Path) -> Option<pending::FatId> {
         self.seen.borrow().parts.iter().find(|(p, _)| p == dev).map(|(_, id)| id.clone())
+    }
+    fn real_path(&self, path: &Path) -> Option<PathBuf> {
+        self.seen.borrow().links.iter().find(|(l, _)| l == path).map(|(_, t)| t.clone())
     }
 }
 
@@ -1590,7 +1630,7 @@ fn a_command_line_this_bko_holt_would_refuse_gets_one_problem_screen() {
     // With ssh_key it would run: the guard asks nothing else of this load.
     t.app.holt_ssh_key = true;
     assert_eq!(t.app.holt_lack(&HoltCmd::Load(&l)), None);
-    for f in ["only_disk", "wipe_secret", "ssh_key", "fit_per_disk", "fit_fill_lv"] {
+    for f in ["only_disk", "wipe_secret", "ssh_key", "repo_file", "fit_per_disk", "fit_fill_lv"] {
         assert_ne!(s::lacks_words(f), s::LACKS_OTHER, "{f}");
         assert!(s::lacks_words(f).contains("(--"), "{f}: the flag named");
     }
@@ -1711,6 +1751,102 @@ fn the_keyboard_offer_and_the_keyboard_screen() {
     let mut ui = Shots::new(script(&[&start(), &[Pick(0), Reply::Quit]]));
     t.app.run(&mut ui);
     assert!(ui.flat("The backup password", 0).contains("lovelace's backup names German (de, nodeadkeys): set it by hand"));
+}
+
+/// lovelace's backup with `keyboard` as `json` (BB7b: `at_setup` is the
+/// layout `bko-backup setup` recorded the password was typed on).
+fn keyboard_stick(json: &str) -> String {
+    stick_with(r#""keyboard":null"#, &format!(r#""keyboard":{json}"#))
+}
+
+/// Where `row` starts on the Keyboard screen's text.
+fn row_at(kb: &str, row: &str) -> usize {
+    kb.find(row).unwrap_or_else(|| panic!("no row {row:?}:\n{kb}"))
+}
+
+#[test]
+fn the_offer_takes_setups_keyboard_first_then_the_machines() {
+    // Setup's French first, though the machine's own and its desktop are
+    // German: the password was typed on French.
+    let stick = keyboard_stick(
+        r#"{"at_setup":{"layout":"fr","variant":null},"canonical":{"layout":"de","variant":"nodeadkeys","from":"xkb"},"desktop":[{"source":"kxkbrc","layouts":[{"layout":"de","variant":"nodeadkeys"},{"layout":"us","variant":null}]}]}"#,
+    );
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.stick = Some(stick));
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Reply::Yes, B(B_KEYBOARD), Pick(4), Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let offer = ui.flat("Keyboard for the password", 0);
+    assert!(offer.contains("lovelace used a French (AZERTY) keyboard (fr) when it was backed up.") && offer.contains("< Switch to French (AZERTY) >"), "{offer}");
+    assert!(offer.contains("Its desktop also had German (de, nodeadkeys), English (US)."), "{offer}");
+    let pw = ui.flat("The backup password", 0);
+    assert!(pw.contains("Keyboard: French (AZERTY) (fr), from lovelace's backup."), "{pw}");
+    // The Keyboard screen: set now (setup's), then the machine's own, then
+    // its desktop's, each lovelace's; then the rest.
+    let kb = ui.text("Keyboard layout", 0);
+    let fr = row_at(&kb, "(*) fr ");
+    let de = row_at(&kb, "( ) de nodeadkeys ");
+    let us = row_at(&kb, "( ) us ");
+    let gb = row_at(&kb, "( ) gb ");
+    assert!(fr < de && de < us && us < gb, "{kb}");
+    for row in ["(*) fr ", "( ) de nodeadkeys ", "( ) us "] {
+        assert!(kb[row_at(&kb, row)..].lines().next().unwrap().contains("lovelace's"), "{row}: {kb}");
+    }
+    assert_eq!(t.seen.borrow().layouts, ["-layout fr", "-layout gb"]);
+    ui.golden("Keyboard for the password", 0, "keyboard-offer-at-setup");
+    ui.golden("Keyboard layout", 0, "keyboard-at-setup");
+
+    // The other order: setup's German, the machine's own French.
+    let stick = keyboard_stick(r#"{"at_setup":{"layout":"de","variant":"nodeadkeys"},"canonical":{"layout":"fr","variant":null,"from":"xkb"}}"#);
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.stick = Some(stick));
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Reply::Yes, B(B_KEYBOARD), Pick(4), Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let offer = ui.flat("Keyboard for the password", 0);
+    assert!(offer.contains("lovelace used a German keyboard (de, nodeadkeys) when it was backed up.") && offer.contains("< Switch to German >"), "{offer}");
+    assert!(!offer.contains("Its desktop also had"), "{offer}");
+    assert!(ui.flat("The backup password", 0).contains("Keyboard: German (de, nodeadkeys), from lovelace's backup."));
+    let kb = ui.text("Keyboard layout", 0);
+    let de = row_at(&kb, "(*) de nodeadkeys ");
+    let fr = row_at(&kb, "( ) fr ");
+    let us = row_at(&kb, "( ) us ");
+    assert!(de < fr && fr < us, "{kb}");
+    assert!(kb[fr..].lines().next().unwrap().contains("lovelace's"), "{kb}");
+    assert!(!kb[us..].lines().next().unwrap().contains("lovelace's"), "{kb}");
+    assert_eq!(t.seen.borrow().layouts, ["-layout de -variant nodeadkeys", "-layout gb"]);
+
+    // Where the stick can't change it, the line names setup's layout.
+    let stick = keyboard_stick(r#"{"at_setup":{"layout":"fr","variant":null},"canonical":{"layout":"de","variant":null,"from":"xkb"}}"#);
+    let bsd = Where { os: Os::FreeBsd, ssh: false, serial: false };
+    let mut t = t_with("stick-three", "lovelace", bsd, false, |f| f.stick = Some(stick));
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Reply::Quit]]));
+    t.app.run(&mut ui);
+    assert!(ui.flat("The backup password", 0).contains("lovelace's backup names French (AZERTY) (fr): set it by hand"));
+}
+
+#[test]
+fn no_setup_keyboard_offers_the_machines_own() {
+    // No `at_setup` (a backup bko-store or an older tool wrote), null, or
+    // "ssh" (typed on another computer's keyboard): the machine's German.
+    for at in ["", r#""at_setup":null,"#, r#""at_setup":"ssh","#, r#""at_setup":{"layout":"F R","variant":null},"#] {
+        let stick = keyboard_stick(&format!(r#"{{{at}"canonical":{{"layout":"de","variant":null,"from":"xkb"}},"desktop":[{{"source":"kxkbrc","layouts":[{{"layout":"fr","variant":null}}]}}]}}"#));
+        let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.stick = Some(stick));
+        let mut ui = Shots::new(script(&[&start(), &[Pick(0), Reply::Yes, B(B_KEYBOARD), Pick(4), Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit, "{at}");
+        ui.done();
+        let offer = ui.flat("Keyboard for the password", 0);
+        assert!(offer.contains("lovelace used a German keyboard (de) when it was backed up.") && offer.contains("< Switch to German >"), "{at}: {offer}");
+        assert!(offer.contains("Its desktop also had French (AZERTY) (fr)."), "{at}: {offer}");
+        assert!(ui.flat("The backup password", 0).contains("Keyboard: German (de), from lovelace's backup."), "{at}");
+        let kb = ui.text("Keyboard layout", 0);
+        assert!(row_at(&kb, "(*) de ") < row_at(&kb, "( ) fr "), "{at}: {kb}");
+        assert_eq!(t.seen.borrow().layouts[0], "-layout de", "{at}");
+    }
+    // Neither: no offer, and the line says the backup doesn't say.
+    let stick = keyboard_stick(r#"{"at_setup":"ssh","canonical":null}"#);
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.stick = Some(stick));
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Reply::Quit]]));
+    t.app.run(&mut ui);
+    assert_eq!(ui.titles(), ["Which machine is this?", "The backup password"]);
 }
 
 const L_US: &str = "-layout us";
@@ -3934,6 +4070,74 @@ fn an_old_pool_not_in_the_backup_is_erased_only_on_a_yes() {
     ui.golden("Problem: the plan has a problem", 0, "help-stale-pool");
 }
 
+/// The same for a pool that wasn't imported when the backup was made
+/// (`zfs_not_imported`, QA 2; bko-backup's setup can leave one out), in its
+/// own words.
+#[test]
+fn a_pool_not_in_the_backup_comes_back_empty_on_a_yes() {
+    let mut t = disks_t("app-lovelace-stale-pool", false);
+    t.seen.borrow_mut().problems =
+        Some(r#"{"code": "zfs_not_imported", "text": "ZFS pool tank has labels on disk but wasn't imported when the dump was made", "dev": "sdb2", "pool": "tank", "guid": "900"}"#);
+    let pass = b"two words".to_vec();
+    let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        &[serials(), B(20), Reply::No, P, serials(), B(20), Reply::Yes],
+        &[P, serials(), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("ZFS pool tank has labels on disk") && help.contains("< It may come back empty >"), "{help}");
+    assert!(help.contains("If you can do without that pool"), "{help}");
+    let q = ui.flat("Restore without a pool?", 0);
+    assert!(q.contains("The ZFS pool tank (GUID 900) on sdb2 wasn't imported when the backup was made, so the backup has none of its data."), "{q}");
+    assert!(q.contains("come back EMPTY") && q.contains("Restore without the pool tank?"), "{q}");
+    assert!(q.contains("< Yes, empty >") && q.contains("Enter: No | Esc: no"), "{q}");
+    assert_eq!(t.app.accept_empty, ["sdb2"]);
+    let last = ui.flat("Ready to restore", ui.titles().iter().filter(|x| *x == "Ready to restore").count() - 1);
+    assert!(last.contains("sdb2 comes back empty: its content isn't in the backup.") && !last.contains("Problem:"), "{last}");
+    assert_eq!(only_run(&t).accept_empty, t.app.accept_empty);
+}
+
+/// The same where bko-backup left something out (`only_copy` with
+/// `left_out`): the disk here is erased, whatever is on it.
+#[test]
+fn a_disk_is_erased_only_on_a_yes_where_something_was_left_out() {
+    let mut t = disks_t("app-lovelace-stale-pool", false);
+    t.seen.borrow_mut().problems = Some(
+        r#"{"code": "only_copy", "text": "/dev/sdb: it isn't blank", "dev": "/dev/sdb", "target": "sdb", "type": "", "mount": "", "left_out": "sdb2 (ntfs, 300 GiB), ZFS dataset tank/old"}"#,
+    );
+    let pass = b"two words".to_vec();
+    let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        &[serials(), B(20), Reply::No, P, serials(), B(20), Reply::Yes],
+        &[P, serials(), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("< It may be erased >") && help.contains("Else stop here, and copy off what it holds."), "{help}");
+    let q = ui.flat("Erase this disk?", 0);
+    assert!(q.contains("as bko-backup left them out: sdb2 (ntfs, 300 GiB), ZFS dataset tank/old. Everything on the WDC WD20EFRX-68EUZN0 (sdb) will be erased."), "{q}");
+    assert!(q.contains("< Yes, erase it >") && q.contains("Enter: No | Esc: no") && q.contains("Go on?"), "{q}");
+    assert_eq!(only_run(&t).accept_empty, ["/dev/sdb"]);
+    let last = ui.flat("Ready to restore", ui.titles().iter().filter(|x| *x == "Ready to restore").count() - 1);
+    assert!(last.contains("/dev/sdb is erased: what is on it may be in no backup.") && !last.contains("Problem:"), "{last}");
+    // Asked again once another disk is chosen, or an old one left out:
+    // bko-holt refuses the name of a disk that is no target.
+    let c = t.app.plan.as_ref().unwrap().candidates[0].clone();
+    t.app.map_to("sdb", &c, None);
+    assert_eq!(t.app.accept_empty, [""; 0]);
+    t.app.accept_empty = vec!["/dev/sdb".into(), "sda4".into()];
+    let mut ui = Shots::new(script(&[&[Reply::Yes]]));
+    assert!(matches!(t.app.leave_out_question(&mut ui, s::SCR_REVIEW, None, &["sdb".into()]), Ok(true)));
+    assert_eq!(t.app.accept_empty, [""; 0]);
+}
+
 /// The same for an old pool in a LUKS container on that disk
 /// (`zfs_stale_pool` with `container` and `container_at`, review-today
 /// P-5): the question says what the pool is in and where; a yes passes
@@ -5699,6 +5903,27 @@ fn go_on_after_a_reboot_opens_first() {
     assert!(done.contains("[x] Make it bootable") && done.contains("[x] Finish"), "{done}");
 }
 
+/// Nor does what setup left out, which the disks hold right now: none of
+/// those runs erases it.
+#[test]
+fn go_on_after_a_reboot_leaves_what_no_backup_has() {
+    let mut t = restore_t("app-rec-reboot", false);
+    t.seen.borrow_mut().problems = Some(
+        r#"{"code": "only_copy", "text": "/dev/vdb: it isn't blank", "dev": "/dev/vdb", "target": "vdb", "type": "", "mount": "", "left_out": "sda9 (ext4, 1 GiB)"}"#,
+    );
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[B(B_DONE), P, P, Secrets(vec![b"for md1".to_vec()]), P],
+        &[B(B_GO_ON), P, Serials(vec!["12.9 GB vdb".into(), "12.9 GB vdc".into()]), P, P, P, P, P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let review = ui.flat("Ready to restore", 0);
+    assert!(review.contains("Nothing is erased") && review.contains("No problems found."), "{review}");
+    assert!(ui.titles().iter().all(|x| !x.starts_with("Problem")), "{:?}", ui.titles());
+    assert_eq!(t.seen.borrow().started.len(), 5);
+}
+
 #[test]
 fn go_on_after_a_close_opens_first() {
     // In the same session after close, the copy begun (RT10o's review):
@@ -6791,6 +7016,7 @@ mod found;
 mod haiku;
 
 // An sftp repository: the host-key screen and the key file: tests/sftp.rs.
+mod rest;
 mod sftp;
 
 // The app under --ui=pipe, against the scripted Ui: tests/pipe.rs.

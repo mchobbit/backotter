@@ -1145,7 +1145,7 @@ pub(crate) fn read_as<'a>(
         .run("zfs", &["list", "-H", "-o", "name"])
         .map(|o| {
             o.lines()
-                .map(|l| l.trim().to_string())
+                .map(str::to_string)
                 .filter(|d| {
                     imported
                         .iter()
@@ -2815,6 +2815,47 @@ mod tests {
         assert!(target::vdev_on_targets(&sys_linux, &["sda"], "dm-0"));
         assert!(!target::vdev_on_targets(&sys_linux, &["sda"], "dm-1"));
         assert!(!target::vdev_on_targets(&sys_linux, &["sda"], "sdaa1"));
+    }
+
+    /// ZFS allows a space at a name's end: such a dataset, there, isn't
+    /// one of those format has still to make.
+    #[test]
+    fn a_dataset_whose_name_ends_in_a_space_is_there() {
+        let t = Tree::new("load-status-zfs-space");
+        t.disk("vdb", "253:16", &[], 512)
+            .file("/sys/block/vdb/size", "33554432\n")
+            .partition("vdb", "vdb3", "253:19", 3, 2048, 65536, &[])
+            .file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        let corpus = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/corpus/debian13-zfs/src.json"
+        );
+        let json = std::fs::read_to_string(corpus)
+            .unwrap()
+            .replace("\"rpool/srv\"", "\"rpool/my srv \"");
+        let l = Layout::from_json(crate::json::parse(&json).unwrap()).unwrap();
+        let there: Vec<&str> = l
+            .arr(&["storage", "zfs", "tools", "datasets"])
+            .iter()
+            .filter_map(|d| d.get_str("name"))
+            .collect();
+        assert!(there.contains(&"rpool/my srv "), "{there:?}");
+        let zfs = FakeRunner::default()
+            .with("zpool list -H -o name,altroot", "rpool\t/mnt/bko-target\n")
+            .with(
+                "zpool status -P",
+                "  pool: rpool\nconfig:\n\trpool  ONLINE\n\t  /dev/vdb3  ONLINE\n",
+            )
+            .with("zfs list -H -o name", &(there.join("\n") + "\n"));
+        let s = Sys::new(t.root(), Box::new(zfs), true);
+        let args = ["l.json".into(), "--map".into(), "vda=vdb".into()];
+        let Ok(Parsed::Run(o)) = parse_args(&args) else {
+            unreachable!()
+        };
+        let (rows, _) = rows(&l, &o, &s);
+        let format = rows.iter().find(|r| r.0 == Stage::Format).unwrap();
+        assert_eq!(format.2, "not made yet: /dev/vdb1 (ext4), /dev/vdb2 (swap)");
     }
 
     /// tn6-3: the boot stage unmounts the inactive BEs it restored; after

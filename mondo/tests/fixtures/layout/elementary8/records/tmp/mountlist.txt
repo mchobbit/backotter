@@ -1,0 +1,4 @@
+/dev/vda2 lvm lvm 16490496 cskqsN-27ec-VLRe-3liv-pIYg-zplW-UXzkky
+/dev/data/root / ext4 lvm 2df5d9c1-0fdf-4058-a974-3eb0b3e48e1f
+/dev/vda1 /boot/efi vfat 284672 C82D-DD11
+/dev/data/swap swap swap lvm 5e560e42-23e4-4a9e-aa58-a046f997c8fb

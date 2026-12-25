@@ -857,6 +857,27 @@ pub const BIOS_BOOT: &str = "21686148-6449-6e6f-744e-656564454649";
 pub const XBOOTLDR: &str = "bc13c2ff-59e6-4262-a352-b275fd6f7172";
 pub const MS_BASIC_DATA: &str = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
 
+/// GPT and MBR types of partitions that hold nothing to back up, so nothing
+/// recognised on one is as it should be: BIOS boot and PReP (the boot
+/// loader's, which load installs again), Microsoft reserved, the small one
+/// ZFS puts last on a disk it is given whole, swap, an MBR's extended ones.
+pub const NOTHING_TO_BACK_UP: &[&str] = &[
+    BIOS_BOOT,
+    "9e1a2d38-c612-4316-aa26-8b49521e5a8b",
+    "0x41",
+    "e3c9e316-0b5c-4db8-817d-f92df00215ae",
+    "6a945a3b-1dd2-11b2-99a6-080020736631",
+    // Linux's, FreeBSD's, NetBSD's and Solaris's swap.
+    "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f",
+    "0x82",
+    "516e7cb5-6ecf-11d6-8ff8-00022d09712b",
+    "49f48d32-b10e-11dc-b99b-0019d1879648",
+    "6a87c46f-1dd2-11b2-99a6-080020736631",
+    "0x05",
+    "0x0f",
+    "0x85",
+];
+
 const GPT_TYPES: &[(&str, &str)] = &[
     (ESP, "EFI System"),
     (BIOS_BOOT, "BIOS boot"),

@@ -1,0 +1,36 @@
+/usr/sbin/lvmdiskscan
+/usr/sbin/lvm
+i=2
+LVM version >= 2.0 found.
+Just before you extrapolate mountlist to include RAID partitions,
+extrapolate it to include the following LVM drives and partitions:-
+>>>>> /dev/vda3 
+To get started, type:-
+(insmod dm-mod)
+(insmod dm_mod)
+# lvm vgchange -an
+# echo y | lvm pvcreate -ff /dev/vda3
+# lvm vgscan
+
+Create and activate the VG's (volume groups).
+# lvm vgcreate rl_rocky10-thinlvm -l 0 -p 0 -s 4.00m /dev/vda3 
+# lvm vgchange -a y rl_rocky10-thinlvm
+
+Finally, create the LV's (logical volumes).
+WARNING - cannot find LV file thinlvm/pool00
+WARNING - cannot find LV file thinlvm/root
+WARNING - cannot find LV file thinlvm/swap
+
+# lvm vgscan
+Now you may format the LV's:-
+(mkfs -t foo /dev/rl_rocky10-thinlvm/pool00 or something like that)
+(mkfs -t foo /dev/rl_rocky10-thinlvm/root or something like that)
+(mkfs -t foo /dev/rl_rocky10-thinlvm/swap or something like that)
+
+Finally, to shut down and delete the volumes, do this:-
+(lvm lvremove -f /dev/rl_rocky10-thinlvm/pool00)
+(lvm lvremove -f /dev/rl_rocky10-thinlvm/root)
+(lvm lvremove -f /dev/rl_rocky10-thinlvm/swap)
+(lvm vgchange -a n rl_rocky10-thinlvm)
+(lvm vgremove rl_rocky10-thinlvm)
+(rmmod dm-mod & rmmod dm_mod & )

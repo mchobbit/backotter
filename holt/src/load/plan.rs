@@ -651,6 +651,30 @@ fn archiver_problem(sys: &Sys, opts: &Options) -> Option<Problem> {
     }
 }
 
+/// Why --repo-file's file gives the archiver no address, for a run that
+/// has the archiver read the repository yet (`rawlist::before_restore`:
+/// bko-rescue's is wiped with its keys in the boot stage).  Under --json,
+/// what `json_problems` says of the file itself isn't said again.
+fn repo_file_problem(opts: &Options, sys: &Sys) -> Option<Problem> {
+    let f = opts.repo_file.as_deref()?;
+    if !super::rawlist::before_restore(opts) {
+        return None;
+    }
+    if opts.json && key_file_unsafe(sys, f, false).is_some() {
+        return None;
+    }
+    let why = crate::repofile::unusable(f, &sys.p(f))?;
+    Some(
+        Problem::new(
+            ProblemCode::KeyFileUnsafe,
+            format!("--repo-file {f}: it {why}"),
+        )
+        .with("name", crate::json::Value::Null)
+        .with("path", f)
+        .with("check", "address"),
+    )
+}
+
 /// The archiver EXE must know every option the restore stage gives it
 /// (`Built::restore_options`): an older rustic-bko stops at one it doesn't
 /// know (--target-metadata, since 0.11.4+backotter.10), with the targets
@@ -741,7 +765,7 @@ fn json_problems(layout: &Layout, opts: &Options, sys: &Sys, built: &Built) -> V
     let mut out = Vec::new();
     if let Some(repo) = &opts.repo {
         if repo_has_password(repo) {
-            out.push(Problem::new(ProblemCode::RepoHasPassword, "--repo: the repository's URL holds a password; under --json it goes in --password-file FILE, never on the command line"));
+            out.push(Problem::new(ProblemCode::RepoHasPassword, "--repo: the repository's URL holds a password; under --json a rest-server's login goes in --repo-file FILE, never on the command line"));
         }
         if opts.password_file.is_none() {
             out.push(Problem::new(ProblemCode::PasswordNeeded, "--repo: give the repository's password with --password-file FILE (under --json nothing asks for it)"));
@@ -770,12 +794,14 @@ fn json_problems(layout: &Layout, opts: &Options, sys: &Sys, built: &Built) -> V
         }
     }
     // The key file's NAME, else the flag of a file of the repository's:
-    // its password, its sftp key (crate::sftp).
+    // its password, its address with a login (crate::repofile), its sftp
+    // key (crate::sftp).
     let files = opts
         .key_files
         .iter()
         .map(|(n, f)| (Some(n.as_str()), "--key-file", f.as_str()))
         .chain(opts.password_file.iter().map(|f| (None, "--password-file", f.as_str())))
+        .chain(opts.repo_file.iter().map(|f| (None, "--repo-file", f.as_str())))
         .chain(opts.ssh_key.iter().map(|f| (None, "--ssh-key", f.as_str())));
     for (name, flag, path) in files {
         let typed = name.is_some_and(|n| passphrase.iter().any(|p| p == n));
@@ -1126,6 +1152,7 @@ fn check_listed(
         exe.as_deref()
             .and_then(|exe| archiver_lacks(sys, opts, exe, &built)),
     );
+    problems.extend(repo_file_problem(opts, sys));
     problems.extend(raw_problems);
     // What only a script runs, for a run that wipes the targets, in the
     // stages it runs (a plan: all of them): with the disks erased already, a
@@ -1165,6 +1192,13 @@ fn check_listed(
     if wipes {
         problems.extend(failing_tools(sys, &built));
     }
+    // Where bko-backup left something out, each target that isn't blank and
+    // that this run would erase something on (load/left_out.rs).
+    let writes = || {
+        let rows = || super::status::rows(given, opts, sys).0;
+        would_run(layout, opts, sys, &system, &mapping, &built, rows).writes
+    };
+    problems.extend(super::left_out::problems(layout, opts, sys, &system, &mapping, writes));
     problems.extend(lvm_problem(sys, layout));
     problems.extend(thin_problems(sys, layout));
     // `--only restore` and `--only boot` write into whatever is mounted at
@@ -1194,6 +1228,7 @@ fn check_listed(
     }
     let mut notes = mapping.notes.clone();
     notes.extend(built.coded_notes());
+    notes.extend(super::left_out::note(layout));
     notes.extend(raw_notes.0);
     let restored: Vec<String> = mapping.pairs.iter().map(|(s, _)| s.clone()).collect();
     notes.extend(duplicate_name_notes(
@@ -1590,6 +1625,15 @@ fn render(layout: &Layout, opts: &Options, p: &Planned, elide: bool) -> (u8, Str
         for l in p.fit.report() {
             out += &format!("#   {l}\n");
         }
+    }
+    // How the archiver commands below, which don't say it, are given the
+    // repository (crate::repofile).
+    if let Some(f) = &opts.repo_file {
+        let q = crate::load::shell_quote(f);
+        let var = crate::repofile::given_to(&opts.archiver);
+        out += &format!(
+            "#\n# Repository: the rest-server address in {f}, which bko-holt gives the archiver in\n# its environment.  To run an archiver command below by hand, first:\n#   export {var}=\"$(cat {q})\"\n"
+        );
     }
     if !p.problems.is_empty() {
         out += &format!(

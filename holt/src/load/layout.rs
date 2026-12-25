@@ -1539,10 +1539,11 @@ impl Layout {
                 }
                 let of = label_pool(l, &gone);
                 if there.is_empty() && !matches!(of, LabelPool::Imported) {
-                    // (Another pool that has the name: `Builder::items` takes
-                    // it as beside that one.)
+                    // (Another pool that has the name: `label_pool` takes it
+                    // as beside that one still.)
                     if let LabelPool::Namesake(p) = of {
-                        l.put("left_out_namesake", p.clone());
+                        let p = p.clone();
+                        l.put("left_out_namesake", p);
                     }
                     return true;
                 }

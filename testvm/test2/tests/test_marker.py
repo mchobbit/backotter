@@ -36,7 +36,7 @@ def api(**over):
     """A bko-holt-api document, as `bko-holt --version --json` prints it."""
     doc = {"format": "bko-holt-api", "schema": 1, "version": "0.3.0", "generated": "2026-11-26T10:00:00Z",
            "dry_run": False, "documents": {"plan": [1]}, "dump_schemas": [1],
-           "features": ["stick", "luks_headers", "snapshot_layout", "layouts_since", "ssh_key"]}
+           "features": ["stick", "luks_headers", "snapshot_layout", "layouts_since", "ssh_key", "repo_file"]}
     doc.update(over)
     return json.dumps(doc, separators=(",", ":"))
 
@@ -193,6 +193,22 @@ class Marker(unittest.TestCase):
         self.assertIn("at or after dd49f613", r.stderr)
         self.assertNotIn("layouts_since", r.stderr)
         self.assertEqual(m["holt_features"], doc["features"])
+
+    def test_a_bko_holt_that_names_no_repo_file(self):
+        """features without repo_file (bko-backup.md, BB12): said, not refused."""
+        doc = json.loads(api())
+        doc["features"].remove("repo_file")
+        r, m = self.run_marker(json.dumps(doc))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("marker: warning: bko-holt 0.3.0 lists no repo_file in its features, so its image may not "
+                      "restore from a REST server that wants a login", r.stderr)
+        self.assertIn("at or after ea96aaaa", r.stderr)
+        self.assertNotIn("ssh_key", r.stderr)
+        self.assertEqual(m["holt_features"], doc["features"])
+        # The whole list: nothing said.
+        subprocess.run(["rm", "-rf", os.path.join(self.tmp, "out")])
+        r, m = self.run_marker(api())
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
 
     def test_config_partition_is_256_mib(self):
         # Every image's since open question 13: the marker says so, and

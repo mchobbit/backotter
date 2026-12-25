@@ -38,6 +38,10 @@
 //!     LUKS or md, the container whose wipe erases it, a plan problem,
 //!     `zfs_stale_pool`, unless `--accept-empty` names its device
 //!     (`stale_pool_problems`, audit list A entry 6; review-today P-5);
+//!   - a ZFS pool that wasn't imported when the dump was made, nor another
+//!     of its name: a plan problem, `zfs_not_imported`, unless
+//!     `--accept-empty` names one of its devices (`pool_not_imported`); with
+//!     something else on one of them, no answer takes it;
 //!   - on an own-tree system, a whole other disk none of the tree is on: a
 //!     plan problem, as `SteamOS`'s (the user's call of 2026-12-03,
 //!     docs/design/steamos.md), with `--leave-out-disk` to leave it
@@ -55,7 +59,8 @@
 //! the boot loader back into it (an unmounted one is the rule on Proxmox,
 //! `TrueNAS` and a mirror's other ESPs), but for another system's beside an own
 //! tree (`extra_esp`); an fstab one that wasn't mounted is said by the dump,
-//! and one at /boot, whose kernels nothing puts back, here too.
+//! and one at /boot, whose kernels nothing puts back, here too.  What
+//! bko-backup left out has a question of its own (left_out.rs).
 
 use super::apart::{self, Apart, Holds};
 use super::codes::{Note, NoteCode, Problem, ProblemCode};
@@ -1609,6 +1614,9 @@ pub(crate) fn only_copy_problems(
     let apart = apart::all(layout);
     for x in &built.unbacked {
         let src = &x.dev;
+        if super::left_out::is(layout, src) {
+            continue;
+        }
         let holds = apart.iter().find(|a| a.dev == *src).map(|a| &a.holds);
         let names = names_of(layout, src);
         if names.iter().any(|n| opts.accept_empty.contains(n)) {
@@ -2213,6 +2221,53 @@ impl Builder<'_> {
             "crypto_LUKS" => (leaf || md) && !on("dm_devices", true),
             "linux_raid_member" => leaf && !on("md_arrays", false) && !array_runs(self.layout, src),
             _ => false,
+        }
+    }
+
+    /// Pool NAME of label record P, which wasn't imported when the dump was
+    /// made (WHY), nor was another of its name: a plan problem unless
+    /// --accept-empty names one of its devices, then a note; a destroyed one
+    /// too.  (One with something else on a device has no way through:
+    /// `label_taken`.)  Nothing is made on its devices, so status's close check
+    /// doesn't look for its label there (`Built::zfs_set_aside`).
+    pub(crate) fn pool_not_imported(&mut self, p: &Value, name: &str, why: &str) {
+        let on: Vec<String> = p
+            .get("member_devices")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        let devs = on.join(", ");
+        let asked: Vec<String> = on
+            .iter()
+            .filter(|d| self.opts.accept_empty.contains(d))
+            .cloned()
+            .collect();
+        if asked.is_empty() {
+            let dev = on.first().map_or("", String::as_str);
+            self.coded(
+                Problem::new(
+                    ProblemCode::ZfsNotImported,
+                    format!(
+                        "{why}: no backup has what is in it, and load would make nothing on {devs}; import it, then dump and back up again, or give --accept-empty {dev} to restore without it, {devs} left empty"
+                    ),
+                )
+                .with("dev", dev)
+                .with("pool", name)
+                .with("guid", s(p, "pool_guid").unwrap_or_default()),
+            );
+            return;
+        }
+        self.accepted.extend(asked);
+        self.notes.push(format!(
+            "--accept-empty: ZFS pool {name} (on {devs}) isn't made again: it wasn't imported when the dump was made, so no backup has what was in it, and whatever the target holds there is erased"
+        ));
+        for d in on {
+            if !self.zfs_set_aside.contains(&d) {
+                self.zfs_set_aside.push(d);
+            }
         }
     }
 

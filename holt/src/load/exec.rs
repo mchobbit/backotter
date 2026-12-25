@@ -81,6 +81,10 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
     if let Some(path) = &c.write {
         return write_file(path, c.stdin.as_deref().unwrap_or(""), c.private).map(|()| Vec::new());
     }
+    // --repo-file's address, read now (crate::repofile), for the archiver's
+    // environment alone; its password in none of what it writes, as the log
+    // and a failure quote it.
+    let address = crate::repofile::for_env(&c.env)?;
     let (tx, rx) = std::sync::mpsc::channel::<Piece>();
     let no_thread = |e| no_thread(&c.argv[0], &e);
     let (feeder, out_r, err_r) = (
@@ -103,6 +107,9 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     key_step_env(c, &mut cmd);
+    if let Some(a) = &address {
+        a.set(&mut cmd);
+    }
     // The archiver's thread cap, when the step has one (archcap.rs).
     super::archcap::pin(&mut cmd, &c.env);
     // No stdin given: the terminal's, so cryptsetup can ask for a passphrase.
@@ -159,11 +166,15 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
         }
     }
     let [stdout, stderr] = got;
-    let out = std::process::Output {
+    let mut out = std::process::Output {
         status,
         stdout,
         stderr,
     };
+    if let Some(a) = &address {
+        out.stdout = a.scrub(&out.stdout);
+        out.stderr = a.scrub(&out.stderr);
+    }
     let unfed = fed_error(feeder);
     log_line(log, &String::from_utf8_lossy(&out.stdout));
     log_line(log, &String::from_utf8_lossy(&out.stderr));
@@ -821,6 +832,8 @@ fn run_cmd_json_out(
             .map_err(StepFail::of_text);
     }
     let prog = &c.argv[0];
+    // --repo-file's address, as in `run_cmd`.
+    let address = crate::repofile::for_env(&c.env).map_err(StepFail::of_text)?;
     let no_thread = |e| StepFail::of_text(no_thread(prog, &e));
     let (tx, rx) = std::sync::mpsc::channel::<Piece>();
     let feeder = feed(c).map_err(no_thread)?;
@@ -837,6 +850,9 @@ fn run_cmd_json_out(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     key_step_env(c, &mut cmd);
+    if let Some(a) = &address {
+        a.set(&mut cmd);
+    }
     // The archiver's thread cap, when the step has one (archcap.rs).
     super::archcap::pin(&mut cmd, &c.env);
     // No prompt can be answered: nothing reads a terminal's input.
@@ -912,7 +928,10 @@ fn run_cmd_json_out(
             Ok((is_err, p)) => {
                 silence.broken();
                 open -= usize::from(p.is_none());
-                line_of(&mut rest[usize::from(is_err)], p).map(|l| (is_err, l))
+                line_of(&mut rest[usize::from(is_err)], p).map(|l| match &address {
+                    Some(a) if is_err => (is_err, a.scrub(&l)),
+                    _ => (is_err, l),
+                })
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -998,7 +1017,10 @@ fn run_cmd_json_out(
     }
     let [out_rest, err_rest] = rest;
     stdout.push((out_rest, false));
-    stderr.extend(err_rest);
+    stderr.extend(match &address {
+        Some(a) => a.scrub(&err_rest),
+        None => err_rest,
+    });
     let waited = child.wait();
     hook::note(|h| h.child = None);
     let status = waited.map_err(|e| StepFail::of_text(format!("{prog}: {e}")))?;
@@ -1014,8 +1036,12 @@ fn run_cmd_json_out(
             kept.extend_from_slice(l);
         }
     }
+    // As logged only: the figures are read from it as it came.
+    match &address {
+        Some(a) => log_line(log, &String::from_utf8_lossy(&a.scrub(&kept))),
+        None => log_line(log, &String::from_utf8_lossy(&kept)),
+    }
     let kept = String::from_utf8_lossy(&kept).into_owned();
-    log_line(log, &kept);
     log_line(log, &String::from_utf8_lossy(&stderr));
     let err = err_redacted(&stderr);
     let tail = stderr_tail(&err);
@@ -7716,6 +7742,61 @@ mod tests {
         let ok = format!("printf '%s' '{err}' >&2");
         let w = run_cmd(&Cmd::new(&["sh", "-c", &ok]).warns(), &mut None, &s).unwrap();
         assert_eq!(w, vec!["warning: sftp://u:REDACTED@h/r is slow".to_string()]);
+    }
+
+    /// --repo-file (crate::repofile): the archiver has the address in its
+    /// environment, not in its arguments; the login's password, in any
+    /// form, is in no log, failure, event or warning, in text mode and
+    /// under --json; a file that can't be used stops the step unrun.
+    #[test]
+    fn a_repo_files_address_reaches_the_archiver_alone() {
+        use crate::repofile::tests::{ADDRESS, PASSWORD, file};
+        let d = crate::testutil::TempDir::new("load-exec-repofile");
+        let at = file(&d, "url", &format!("{ADDRESS}\n"), 0o600);
+        let got = d.path().join("got");
+        let script = format!(
+            "printf '%s|%s' \"$RUSTIC_REPOSITORY\" \"$*\" > '{}'\nfor p in {}; do echo \"opened as $p\"; echo \"[WARN] at $p\" >&2; echo \"error: login $p\" >&2; done\nexit 1",
+            got.display(),
+            PASSWORD.join(" "),
+        );
+        let mut c = Cmd::new(&["sh", "-c", script.as_str(), "sh", "restore"]).archiver();
+        c.env = vec![(crate::repofile::ENV.to_string(), at.clone())];
+        let clean = |text: &str| {
+            assert!(!PASSWORD.iter().any(|p| text.contains(p)), "{text}");
+            assert!(text.contains("login REDACTED"), "{text}");
+        };
+        let ran = || {
+            let g = std::fs::read_to_string(&got).unwrap();
+            std::fs::remove_file(&got).unwrap();
+            assert_eq!(g, format!("{ADDRESS}|restore"));
+        };
+        // The script here says the password, and is itself logged: only
+        // what it wrote is looked at.
+        let log_path = d.path().join("text.log");
+        let mut log = Some(std::fs::File::create(&log_path).unwrap());
+        let e = run_cmd(&c, &mut log, &Sys::host()).unwrap_err();
+        ran();
+        clean(&e);
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        let wrote = logged.split_once("exit 1' sh restore\n").expect(&logged).1;
+        clean(wrote);
+        assert!(wrote.contains("opened as REDACTED"), "{wrote}");
+        let t = Tree::new("load-exec-repofile-ev");
+        let (r, evs, log) = stream(&t, &c, &|_| false);
+        ran();
+        clean(&r.unwrap_err().text);
+        let wrote = log.split_once("exit 1' sh restore\n").expect(&log).1;
+        clean(wrote);
+        assert!(wrote.contains("opened as REDACTED"), "{wrote}");
+        let warned = of_kind(&evs, "warning");
+        assert_eq!(warned.len(), 3, "{evs:?}");
+        for w in warned {
+            assert_eq!(w.get_str("text"), Some("at REDACTED"));
+        }
+        std::fs::remove_file(&at).unwrap();
+        let e = run_cmd(&c, &mut None, &Sys::host()).unwrap_err();
+        assert_eq!(e, format!("--repo-file {at}: it isn't there"));
+        assert!(stream(&t, &c, &|_| false).0.is_err() && !got.exists());
     }
 
     /// Under --json the `failed` event's text and tail and a `warning`

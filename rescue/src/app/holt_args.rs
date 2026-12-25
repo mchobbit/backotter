@@ -76,6 +76,9 @@ pub struct Load {
     pub layout: PathBuf,
     pub stage: Stage,
     pub repo: Option<String>,
+    /// `--repo-file FILE`, in `--repo`'s place: the session's file with the
+    /// rest-server's address and its login's password (restlogin.rs).
+    pub repo_file: Option<PathBuf>,
     pub password_file: Option<PathBuf>,
     /// `--ssh-key FILE`: the session's copy of the key that logs in to an
     /// sftp repository's server (`App::ssh_key`).
@@ -124,6 +127,7 @@ impl Load {
             layout: layout.to_path_buf(),
             stage,
             repo: None,
+            repo_file: None,
             password_file: None,
             ssh_key: None,
             key_files: Vec::new(),
@@ -171,6 +175,7 @@ pub enum HoltCmd<'a> {
         layout: &'a Path,
         dir: &'a Path,
         repo: &'a str,
+        repo_file: Option<&'a Path>,
         password_file: &'a Path,
         ssh_key: Option<&'a Path>,
         snapshot: Option<&'a str>,
@@ -180,6 +185,7 @@ pub enum HoltCmd<'a> {
     SnapshotLayout {
         out: &'a Path,
         repo: &'a str,
+        repo_file: Option<&'a Path>,
         password_file: &'a Path,
         ssh_key: Option<&'a Path>,
         snapshot: &'a str,
@@ -202,14 +208,24 @@ fn os(s: &str) -> OsString {
     OsString::from(s)
 }
 
+/// `--repo REPO`, or `--repo-file FILE` when the address holds a login.
+fn repo_args(repo: &str, file: Option<&Path>) -> [OsString; 2] {
+    match file {
+        Some(f) => [os("--repo-file"), f.as_os_str().to_owned()],
+        None => [os("--repo"), os(repo)],
+    }
+}
+
 /// The arguments after bko-holt's path.
 pub fn argv(cmd: &HoltCmd, dry_run: bool) -> Vec<OsString> {
     match cmd {
         HoltCmd::Version => vec![os("--version"), os("--json")],
         HoltCmd::Stick => vec![os("stick"), os("--json")],
         HoltCmd::StickCopy { install_id, out } => vec![os("stick"), os("--copy"), os(install_id), out.as_os_str().to_owned(), os("--json")],
-        HoltCmd::LuksHeaders { layout, dir, repo, password_file, ssh_key, snapshot } => {
-            let mut v = vec![os("luks-headers"), layout.as_os_str().to_owned(), dir.as_os_str().to_owned(), os("--repo"), os(repo), os("--password-file"), password_file.as_os_str().to_owned()];
+        HoltCmd::LuksHeaders { layout, dir, repo, repo_file, password_file, ssh_key, snapshot } => {
+            let mut v = vec![os("luks-headers"), layout.as_os_str().to_owned(), dir.as_os_str().to_owned()];
+            v.extend(repo_args(repo, *repo_file));
+            v.extend([os("--password-file"), password_file.as_os_str().to_owned()]);
             if let Some(k) = ssh_key {
                 v.extend([os("--ssh-key"), k.as_os_str().to_owned()]);
             }
@@ -219,8 +235,10 @@ pub fn argv(cmd: &HoltCmd, dry_run: bool) -> Vec<OsString> {
             v.push(os("--json"));
             v
         }
-        HoltCmd::SnapshotLayout { out, repo, password_file, ssh_key, snapshot, install_id } => {
-            let mut v = vec![os("snapshot-layout"), out.as_os_str().to_owned(), os("--repo"), os(repo), os("--password-file"), password_file.as_os_str().to_owned()];
+        HoltCmd::SnapshotLayout { out, repo, repo_file, password_file, ssh_key, snapshot, install_id } => {
+            let mut v = vec![os("snapshot-layout"), out.as_os_str().to_owned()];
+            v.extend(repo_args(repo, *repo_file));
+            v.extend([os("--password-file"), password_file.as_os_str().to_owned()]);
             if let Some(k) = ssh_key {
                 v.extend([os("--ssh-key"), k.as_os_str().to_owned()]);
             }
@@ -255,7 +273,7 @@ pub fn argv(cmd: &HoltCmd, dry_run: bool) -> Vec<OsString> {
                 Stage::Only(s) => v.extend([os("--only"), os(s)]),
             }
             if let Some(r) = &l.repo {
-                v.extend([os("--repo"), os(r)]);
+                v.extend(repo_args(r, l.repo_file.as_deref()));
             }
             if let Some(p) = &l.password_file {
                 v.extend([os("--password-file"), p.as_os_str().to_owned()]);
@@ -327,10 +345,14 @@ pub fn argv(cmd: &HoltCmd, dry_run: bool) -> Vec<OsString> {
 pub fn needs(cmd: &HoltCmd, dry_run: bool) -> Vec<&'static str> {
     let mut v = Vec::new();
     match cmd {
+        HoltCmd::LuksHeaders { repo_file: Some(_), .. } | HoltCmd::SnapshotLayout { repo_file: Some(_), .. } => v.push("repo_file"),
         HoltCmd::LuksHeaders { ssh_key: Some(_), .. } | HoltCmd::SnapshotLayout { ssh_key: Some(_), .. } => v.push("ssh_key"),
         HoltCmd::Load(l) => {
             if l.ssh_key.is_some() {
                 v.push("ssh_key");
+            }
+            if l.repo.is_some() && l.repo_file.is_some() {
+                v.push("repo_file");
             }
             if !l.only_disk.is_empty() {
                 v.push("only_disk");
@@ -369,8 +391,8 @@ mod tests {
             HoltCmd::Version,
             HoltCmd::Stick,
             HoltCmd::StickCopy { install_id: "0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90", out: p },
-            HoltCmd::LuksHeaders { layout: p, dir: p, repo: "sftp://nas.local/backotter/lovelace", password_file: p, ssh_key: Some(p), snapshot: Some("1a2b3c4d") },
-            HoltCmd::SnapshotLayout { out: p, repo: "sftp://nas.local/backotter/lovelace", password_file: p, ssh_key: Some(p), snapshot: "1a2b3c4d", install_id: Some("0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90") },
+            HoltCmd::LuksHeaders { layout: p, dir: p, repo: "sftp://nas.local/backotter/lovelace", repo_file: None, password_file: p, ssh_key: Some(p), snapshot: Some("1a2b3c4d") },
+            HoltCmd::SnapshotLayout { out: p, repo: "sftp://nas.local/backotter/lovelace", repo_file: None, password_file: p, ssh_key: Some(p), snapshot: "1a2b3c4d", install_id: Some("0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90") },
             HoltCmd::RecoveryWords { out: p },
             HoltCmd::ReportBug { out: p, no_redact: false, strip: Some(p), attach: &[] },
             HoltCmd::ReportBug { out: p, no_redact: true, strip: None, attach: &[] },
@@ -491,8 +513,8 @@ mod tests {
         assert!(needs(&HoltCmd::Load(&d), false).is_empty());
         let p = Path::new("/r/o");
         for (key, want) in [(Some(p), vec!["ssh_key"]), (None, vec![])] {
-            assert_eq!(needs(&HoltCmd::LuksHeaders { layout: p, dir: p, repo: "sftp://nas/bko", password_file: p, ssh_key: key, snapshot: None }, false), want);
-            assert_eq!(needs(&HoltCmd::SnapshotLayout { out: p, repo: "sftp://nas/bko", password_file: p, ssh_key: key, snapshot: "1a2b3c4d", install_id: None }, false), want);
+            assert_eq!(needs(&HoltCmd::LuksHeaders { layout: p, dir: p, repo: "sftp://nas/bko", repo_file: None, password_file: p, ssh_key: key, snapshot: None }, false), want);
+            assert_eq!(needs(&HoltCmd::SnapshotLayout { out: p, repo: "sftp://nas/bko", repo_file: None, password_file: p, ssh_key: key, snapshot: "1a2b3c4d", install_id: None }, false), want);
         }
         assert!(needs(&HoltCmd::Version, false).is_empty() && needs(&HoltCmd::Stick, false).is_empty());
     }
@@ -526,15 +548,29 @@ mod tests {
         assert_eq!(s(HoltCmd::RecoveryWords { out: p }), "recovery-words /r/o --json");
         let (l, h, pw) = (Path::new("/r/layout.json"), Path::new("/r/h"), Path::new("/r/password"));
         assert_eq!(
-            s(HoltCmd::LuksHeaders { layout: l, dir: h, repo: "sftp://nas/bko", password_file: pw, ssh_key: Some(Path::new("/r/ssh-key")), snapshot: Some("1a2b3c4d") }),
+            s(HoltCmd::LuksHeaders { layout: l, dir: h, repo: "sftp://nas/bko", repo_file: None, password_file: pw, ssh_key: Some(Path::new("/r/ssh-key")), snapshot: Some("1a2b3c4d") }),
             "luks-headers /r/layout.json /r/h --repo sftp://nas/bko --password-file /r/password --ssh-key /r/ssh-key --snapshot 1a2b3c4d --json"
         );
-        assert_eq!(s(HoltCmd::LuksHeaders { layout: l, dir: h, repo: "/srv/r", password_file: pw, ssh_key: None, snapshot: None }), "luks-headers /r/layout.json /r/h --repo /srv/r --password-file /r/password --json");
+        // A login's address: its file, in --repo's place.
+        let url = "rest:https://m@nas/bko";
+        let f = Some(Path::new("/r/repo-url"));
+        let lh = || HoltCmd::LuksHeaders { layout: l, dir: h, repo: url, repo_file: f, password_file: pw, ssh_key: None, snapshot: None };
+        let sl = || HoltCmd::SnapshotLayout { out: l, repo: url, repo_file: f, password_file: pw, ssh_key: None, snapshot: "1a2b3c4d", install_id: None };
+        assert_eq!(s(lh()), "luks-headers /r/layout.json /r/h --repo-file /r/repo-url --password-file /r/password --json");
+        assert_eq!(s(sl()), "snapshot-layout /r/layout.json --repo-file /r/repo-url --password-file /r/password --snapshot 1a2b3c4d --json");
+        let mut ld = Load::new(l, Stage::Plan);
+        ld.repo = Some(url.into());
+        ld.repo_file = f.map(Path::to_path_buf);
+        assert_eq!(s(HoltCmd::Load(&ld)), "load /r/layout.json --json --through plan --repo-file /r/repo-url");
+        for c in [lh(), sl(), HoltCmd::Load(&ld)] {
+            assert_eq!(needs(&c, false), ["repo_file"]);
+        }
+        assert_eq!(s(HoltCmd::LuksHeaders { layout: l, dir: h, repo: "/srv/r", repo_file: None, password_file: pw, ssh_key: None, snapshot: None }), "luks-headers /r/layout.json /r/h --repo /srv/r --password-file /r/password --json");
         assert_eq!(
-            s(HoltCmd::SnapshotLayout { out: l, repo: "sftp://nas/bko", password_file: pw, ssh_key: Some(Path::new("/r/ssh-key")), snapshot: "1a2b3c4d", install_id: Some("0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90") }),
+            s(HoltCmd::SnapshotLayout { out: l, repo: "sftp://nas/bko", repo_file: None, password_file: pw, ssh_key: Some(Path::new("/r/ssh-key")), snapshot: "1a2b3c4d", install_id: Some("0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90") }),
             "snapshot-layout /r/layout.json --repo sftp://nas/bko --password-file /r/password --ssh-key /r/ssh-key --snapshot 1a2b3c4d --install-id 0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90 --json"
         );
-        assert_eq!(s(HoltCmd::SnapshotLayout { out: l, repo: "/srv/r", password_file: pw, ssh_key: None, snapshot: "1a2b3c4d", install_id: None }), "snapshot-layout /r/layout.json --repo /srv/r --password-file /r/password --snapshot 1a2b3c4d --json");
+        assert_eq!(s(HoltCmd::SnapshotLayout { out: l, repo: "/srv/r", repo_file: None, password_file: pw, ssh_key: None, snapshot: "1a2b3c4d", install_id: None }), "snapshot-layout /r/layout.json --repo /srv/r --password-file /r/password --snapshot 1a2b3c4d --json");
         assert_eq!(s(HoltCmd::ReportBug { out: p, no_redact: false, strip: Some(Path::new("/r/s")), attach: &[] }), "report-bug --output /r/o --strip-file /r/s");
         assert_eq!(s(HoltCmd::ReportBug { out: p, no_redact: true, strip: Some(Path::new("/r/s")), attach: &[] }), "report-bug --output /r/o --no-redact", "--strip-file means nothing there");
     }

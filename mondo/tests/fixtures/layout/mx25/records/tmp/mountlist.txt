@@ -1,0 +1,3 @@
+/dev/vda3 / ext2 13630464 e5b36fcb-0fba-484a-9210-654d6eaf8b28
+/dev/vda1 /boot ext4 1048576 5c2312a7-382e-4cf2-959d-1a0b523eeee8
+/dev/vda2 swap swap 2097148 1bbdc09b-392c-4493-b59c-7a9159774087

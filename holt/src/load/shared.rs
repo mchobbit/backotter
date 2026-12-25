@@ -349,8 +349,9 @@ pub fn alias_globs(alias: &str, mount_points: &[String]) -> Vec<String> {
 /// Every mount point the backup of the layout V read, as paths of the
 /// restored system: `storage.backup_sources`' paths, or without them (an
 /// older dump's, a layout given by hand) fstab's, but for swap, `noauto`
-/// and bind lines.  The backup holds what was mounted there, so no
-/// subvolume shows again at or below one (`covered`).
+/// and bind lines and those whose subvolume was gone.  The backup holds
+/// what was mounted there, so no subvolume shows again at or below one
+/// (`covered`).
 pub(crate) fn backup_mount_points(v: &crate::json::Value) -> Vec<String> {
     use crate::json::Value;
     let s = |x: &Value, k: &str| x.get(k).and_then(Value::as_str).map(str::to_string);
@@ -365,6 +366,7 @@ pub(crate) fn backup_mount_points(v: &crate::json::Value) -> Vec<String> {
             let o = s(&e, "options").unwrap_or_default();
             if s(&e, "type").as_deref() == Some("swap")
                 || o.split(',').any(|x| matches!(x, "noauto" | "bind" | "rbind"))
+                || super::unlisted::gone_subvolume(v, &e).is_some()
             {
                 continue;
             }

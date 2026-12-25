@@ -2371,7 +2371,9 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   `only_copy` can't say that it is there (2026-12-22), nor does the
   question: with `unread` it is "Erase what can't be read?" and gives the
   reason, with `undated` it says that an earlier restore may have made
-  what is there.  With `seed_of`, a btrfs's seed device, it is "Leave the
+  what is there.  With `lvs` (2026-12-25), several LVs in one problem, the
+  problem's screen lists them all, and its fix asks about each in turn, until a
+  No.  With `seed_of`, a btrfs's seed device, it is "Leave the
   seed device empty?": the files are in the backup, and go to the drive
   that was added; where it names several btrfs, the words are of all of
   them, and with `why` those of one this doesn't know, as it may be of one
@@ -2394,6 +2396,8 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   - `hidden_part`: the backup has only part of its files, as something else
     was mounted over the others; "Erase what the backup lacks?".  To keep
     them: as for `hidden`.
+  - `part`: the backup has only part of its files, as only directories of it
+    were mounted; the rest as for `hidden_part`.
   - `own_tree`: a backup of this system holds the system's own partitions
     only, and it isn't one, though it was mounted; it is made anew, EMPTY.
     To keep them: copy them off, or back them up another way, as a new backup
@@ -2403,10 +2407,10 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
     up another way.
 
   Changes says "sdb2 comes back empty: its content isn't in the backup", or
-  for `hidden`, `hidden_part` and a word it doesn't know "sdb2 comes back
+  for `hidden`, `hidden_part`, `part` and a word it doesn't know "sdb2 comes back
   without the files the backup doesn't have".  bko-stick-restore says the
   same on its confirm screen, for each `--accept-empty DEV`, and heads those
-  three "Comes back without the files the backup doesn't have", not "Comes
+  four "Comes back without the files the backup doesn't have", not "Comes
   back EMPTY".
   No fix for an `fs_unrecognised` whose `mount` is
   `/`, which bko-holt can't leave out, nor for a `dev` already accepted.

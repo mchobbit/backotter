@@ -40,6 +40,7 @@
 use crate::blockdev::{self, BlockDev, Kind};
 use crate::json::{Obj, Value};
 use crate::load::layout::find_device;
+use crate::load::shared::under_dir;
 use crate::mounts::{self, Mount};
 use crate::report::BackupSource;
 use crate::sys::Sys;
@@ -461,7 +462,7 @@ pub(crate) fn subvolumes(v: &Value, devs: &[&str]) -> Vec<String> {
 }
 
 /// Dump V's btrfs on one of DEVS.
-fn btrfs<'a>(v: &'a Value, devs: &[&str]) -> Option<&'a Value> {
+pub(crate) fn btrfs<'a>(v: &'a Value, devs: &[&str]) -> Option<&'a Value> {
     v.arr_at(&["storage", "btrfs"]).iter().find(|f| {
         let on = f.arr_at(&["devices"]).iter().filter_map(Value::as_str);
         on.into_iter().any(|d| devs.contains(&d))
@@ -720,8 +721,11 @@ fn subject(v: &Value, e: &Value) -> String {
         .and_then(|d| d.str_at(&["content", "type"]))
         .or(e.get_str("fstype"))
         .unwrap_or_default();
-    let shown = match d.and_then(|d| d.str_at(&["dm", "dm_name"])) {
-        Some(m) if m != name => format!("{name} ({m})"),
+    let dm = |k: &str| d.and_then(|d| d.str_at(&["dm", k]));
+    let shown = match (dm("vg"), dm("lv"), dm("dm_name")) {
+        // (As --accept-empty takes it.)
+        (Some(vg), Some(lv), _) => format!("{vg}/{lv}"),
+        (_, _, Some(m)) if m != name => format!("{name} ({m})"),
         _ => name.to_string(),
     };
     let label = d.map(label).unwrap_or_default();
@@ -809,6 +813,59 @@ pub(crate) fn directory(e: &Value) -> String {
         Some(p) if p.starts_with("only") => format!(" ({p})"),
         _ => String::new(),
     }
+}
+
+/// The mounts of the filesystem on DEV that show only directories of it (of a
+/// btrfs: of a subvolume), binds, where no mount of dump V shows what those are
+/// in: a backup of files has nothing beside them.  None of one that another
+/// mount hid (HIDDEN), of an ESP, nor beside an own tree.
+pub(crate) fn only_parts<'a>(v: &'a Value, dev: &str, hidden: bool) -> Vec<&'a Value> {
+    let its = v.arr_at(&["storage", "mounts"]).iter();
+    let its = its.filter(|e| devices(v, e).contains(&dev));
+    let (whole, mut parts): (Vec<&Value>, Vec<&Value>) = its.partition(|e| directory(e).is_empty());
+    let root = |e: &'a Value| e.get_str("root").unwrap_or_default();
+    parts.retain(|e| !whole.iter().any(|w| under_dir(root(e), root(w))));
+    let from = v.arr_at(&["storage", "backup_sources"]).iter();
+    let from: Vec<&str> = from.filter_map(|b| b.get_str("device")).collect();
+    let read = |e: &Value| devices(v, e).iter().any(|d| from.contains(d));
+    let first = parts.first().copied();
+    if hidden || tree_of(v).is_some() || first.is_none_or(|e| is_esp(v, e) || !read(e)) {
+        parts.clear();
+    }
+    parts
+}
+
+/// Where PARTS (`only_parts`) were mounted, and what each shows.
+pub(crate) fn parts_at(parts: &[&Value]) -> String {
+    let at = |e: &&Value| Some(format!("at {}{}", e.get_str("target")?, directory(e)));
+    let at: Vec<String> = parts.iter().filter_map(at).collect();
+    at.join(" and ")
+}
+
+/// A warning for each filesystem (of a btrfs, each subvolume) of dump V with
+/// `only_parts` mounted that load refuses to make anew on its own disk
+/// (load/unbacked.rs `partly_mounted`, `refusable`).
+pub(crate) fn part_warnings(v: &Value) -> Vec<String> {
+    let layout = crate::load::layout::Layout::from_json(v.clone());
+    let refused = |dev: &&str| {
+        let can = |l| crate::load::unbacked::refusable(l, dev);
+        layout.as_ref().is_ok_and(can)
+    };
+    let entries = v.arr_at(&["storage", "mounts"]);
+    let found = Hidden::of(v).found;
+    let hidden = groups(entries, &found);
+    let hidden: Vec<&str> = hidden.iter().flat_map(|g| devices(v, g[0].0)).collect();
+    let warning = |e: &Value| {
+        let dev = e.get_str("device").filter(refused)?;
+        let mut parts = only_parts(v, dev, hidden.contains(&dev));
+        parts.retain(|p| identity(p) == identity(e));
+        std::ptr::eq(*parts.first()?, e).then(|| format!(
+            "{} mounted {}, and the files beside that nowhere: no backup of files has those, and a restore won't bring them back; if there are any, mount it whole, then dump and back up again, or back them up another way",
+            subject(v, e),
+            parts_at(&parts)
+        ))
+    };
+    entries.iter().filter_map(warning).collect()
 }
 
 /// Whether E, an entry of `storage.mounts`, shows what was mounted at its place

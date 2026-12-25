@@ -591,10 +591,13 @@ def grub_bootnext(src, dst):
 # An imported pool's size (RT10m, 2026-12-07): a source dumped by an older
 # bko-holt lacks it; properties.size, compared, says the same.  A FAT's
 # boot-sector geometry (the review of F5, 2026-12-16): compared where the
-# source's dump has it.
+# source's dump has it.  Which slot crypttab's key file opens (2026-12-25): a
+# source dumped before then lacks it, or one with too little memory free for
+# the test.  One the restored system lacks is a difference still: its key file
+# may open nothing.
 NEW_FIELDS = [r"^boot\.grub\.dir$", r"^boot\.grub\.grub_cfg\.lang$", r"\.content\.logical_block_size$",
               r"^storage\.zfs\.tools\.imported_pools\.\d+\.size$",
-              r"\.content\.(heads|sectors_per_track)$"]
+              r"\.content\.(heads|sectors_per_track)$", r"\.content\.crypttab_key_file\."]
 
 # Paths (relative to /) load's boot stage writes, and the kinds of difference
 # each may show.  Anything else that differs is the restore's fault.

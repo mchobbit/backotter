@@ -1123,6 +1123,44 @@ that was empty, or left out of the backup, isn't mentioned.
   doesn't list bind mounts: without `mount result:` fstab's lines are taken to
   have been mounted.
 
+**On top of what fstab has** (2026-12-25).  Something else can have been mounted at a
+place where fstab has a file system of its own: another device, a tmpfs, a share, another
+directory by `mount --bind`.  Mondo saw only what was on top, but `load` mounts what fstab
+has.  So the files from there go into that file system, and what was in it itself isn't in the
+backup.  `not_mounted` says both, once for each such place: what was there, by the log, and
+what fstab has.  It is `stop`, as the rest of `not_mounted`: what was on top can have been
+larger than the file system that its files go into.  Of a btrfs `subvolume_differs` says it
+("btrfs").  The same goes for:
+
+- something mounted further up, such as a tmpfs on `/srv` where fstab has `/srv/data`;
+- something that was there instead, with fstab's own not mounted at all, as with `noauto`.
+
+If the one below was to be seen at another place too, the text says that the backup has only
+what was to be seen there.  If the backup has no files from the place, `mount_empty` is there
+already, and its reason names what was on top.
+
+`df` goes first: it has numbers only for what can be seen, and `-` for what is hidden
+(`df -aT`, coreutils 9.7, run).  Where it has no numbers for the place itself, the order in
+`mount result:` decides; and without that list what `df` has further up, if fstab hasn't got
+it there.  Nothing is claimed where that would be wrong or isn't known:
+
+- the same device a second time, or a directory of its own bound over it;
+- what stands for a mount that is made at the first look (`autofs`, systemd's automounts);
+- an overlay, gocryptfs or mergerfs that names the place itself as its source: it shows the
+  files below it;
+- a device under a name that can be any device's (`/dev/disk/by-uuid/...`, `/dev/root`);
+- what is mounted over `/`: programs that run already don't see it, though `mount` and `df`
+  both list it (run, in a user namespace);
+- two records that contradict each other about a device of the layout: that is
+  [`not_known`], as before;
+- a `noauto` line that `load` leaves out, on a machine with a btrfs subvolume that was mounted
+  by hand ("btrfs"): the files go into the file system above.
+
+If fstab's own wasn't mounted and nothing else was either, the files were in the file system
+above, and go into fstab's own too.  Of that only [`not_known`] tells, as a mount whose
+options aren't in the log.  With `noauto` Mindi leaves such a one out of the mountlist, and it
+is [`mount_missing`].
+
 With neither `mount result:` nor `df` nobody can say whether something was
 mounted by hand, and `not_mounted` says that; and without any list of the disks,
 that there may have been more of them.  Not looked at: file systems that
@@ -1273,7 +1311,7 @@ come back.
 | `empty_partition` | a partition on a used disk that isn't in the backup.  It is made, empty.  Not for BIOS boot, PReP and Microsoft reserved, which are made empty by right |
 | `empty_lv` | the same for an LV |
 | `disk_left_out` | a data disk or a volume group that isn't in the backup isn't made: above.  If a line of fstab without `nofail` and `noauto` names it, the system waits for it at boot and may stop there: `start` |
-| `mount_empty` | a file system on a disk of the layout, or a subvolume of a btrfs, with no files in the backup, though fstab mounts it or it was mounted.  The target is erased, and it comes back empty.  The text goes by what the log shows ("Empty file systems"): it may have been empty, or there were files, and whether the user excluded it.  If it was empty for certain there is a note instead, `was_empty` |
+| `mount_empty` | a file system on a disk of the layout, or a subvolume of a btrfs, with no files in the backup, though fstab mounts it or it was mounted.  The target is erased, and it comes back empty.  The text goes by what the log shows ("Empty file systems"): it may have been empty, or there were files, and whether the user excluded it, or what was mounted on top of it.  If it was empty for certain there is a note instead, `was_empty` |
 | `mount_missing` | fstab mounts something that no record has: above.  With `nofail` or `noauto`, and files there: the line stays and does nothing, and the files go into the file system above, `loss`.  Or it mounts a file system that is made empty (`vdb.use=yes`) with its log or its data on another device (`logdev=` and the like): it is made on one, so it doesn't mount until that option is gone from fstab |
 | `btrfs_lost` | of a btrfs all that no record has: which other subvolumes and snapshots there were, quotas and more ("btrfs").  Every btrfs has this point |
 | `subvolume_differs` | some entries of the boot menu have another subvolume for `/`, which will have no files.  Or the files of one go into another ("btrfs").  Or a snapshot at Snapper's place that was mounted by hand comes back in directories |
@@ -1285,7 +1323,7 @@ come back.
 | `efi_shim` | `shimx64.efi` was on the ESP and isn't in the backup: with Secure Boot on, the machine doesn't start |
 | `efi_grub` | `shimx64.efi` is there, but not `grubx64.efi` or `grub.cfg` beside it: shim has nothing to start.  Or KDE neon hasn't got `EFI/ubuntu/grub.cfg`, or another system that is made from Ubuntu (`ID_LIKE` or `UBUNTU_CODENAME` in os-release) and has a directory of its own has `EFI/ubuntu` without it: the GRUB that Ubuntu signs reads that one (knowledge; seen that neon has both).  On Debian's family `load`'s `grub-install` should put them back; on Red Hat's it doesn't run with UEFI |
 | `not_known` | what the machine had and nothing in the backup says, all in one: its name, `GRUB_DISTRIBUTOR`, the language of GRUB's menu, the name of the system's version on Debian's family, `RESUME`, the options of mounts, the swaps in use, how full a file system was and how much of it is kept for root, a FAT's clusters, whose copy a loader is.  Each with the source that would have said it.  `load` has a default for each |
-| `not_mounted` | what was mounted, with files in the backup, and `load` doesn't mount: a device that no line of fstab has, a share, a second place with many or big files ("fstab and mounts").  They go into the file system above it, and if they don't fit there, the restore stops halfway.  Also: that this isn't known |
+| `not_mounted` | what was mounted, with files in the backup, and `load` doesn't mount: a device that no line of fstab has, a share, a second place with many or big files ("fstab and mounts").  They go into the file system above it, and if they don't fit there, the restore stops halfway.  Or something was on top of a file system that fstab has, there or further up: its files go into that one, whose own aren't in the backup.  Also: that this isn't known |
 | `hardware_name`, `device_name` | fstab or `root=` names a disk by its hardware (`by-id`, `by-path`) or by its kernel name.  The new disk may have another name: edit fstab, or the kernel command line, after the restore |
 | `no_labels` | SELinux is enforcing, or `/etc/selinux/config` can't be used, has another word, or isn't there on Red Hat's family, and it may be, and the backup was made without the lists of attributes (`xattr FALSE`): the system doesn't start until it is relabelled.  star keeps the labels in its sets in any case, so of such a backup it is said only of the big files, which Mondo keeps by themselves |
 | `encrypted_home` | a directory that was encrypted for itself (eCryptfs, gocryptfs, EncFS, CryFS) and open during the backup, or a file system with encrypted directories (`.fscrypt` at its top): the files come back readable.  By `mount result:`; without that by fstab, the mountlist and the names in the file lists, and then the text says "may have been" |
@@ -1304,8 +1342,9 @@ doesn't say what it was worked out from.
 
 There is one open point of a name, however many disks it is about, but for
 `overruled`, `mount_missing` (one for each line of fstab), `not_mounted` (one
-for each kind of mount), and `btrfs_default`, `btrfs_names`, `subvolume_differs` and
-`mount_empty` of a btrfs (one for each file system or subvolume).
+for each kind of mount, and one for each place in fstab that had something on top), and
+`btrfs_default`, `btrfs_names`, `subvolume_differs` and `mount_empty` of a btrfs (one for each
+file system or subvolume).
 
 **Empty file systems.**  `df -i` shows how many inodes are in use.  Some are the file
 system's own, so an empty one has a fixed number (run, with mke2fs 1.47.2 and mkfs.xfs):
@@ -2688,11 +2727,6 @@ For the user:
    - an empty block for GRUB is written where `grubenv` asks for one;
    - a swap file on btrfs comes back without `chattr +C`, and can't be used until it is made
      anew.
-
-8. **Something mounted on top of an ext4's or XFS's place in fstab** (2026-12-25, tried on a
-   modelled machine): the backup has the files of what was on top, they go into the file
-   system that fstab has there, and nothing is said of it.  On btrfs it is said.  This is
-   older than stage 3 and isn't mended.
 
 For later: LUKS, md, thin volumes and a btrfs on several devices; a file system on a whole disk;
 systemd-boot; 3.3's log and records, of which there is no backup yet; Mondo's

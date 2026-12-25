@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "updated": "2026-12-23",
+ "updated": "2026-12-25",
  "about": "BackShot1All's queue (docs/design/bs1-all.md, 'rows.json'). Order within a lane is run order. Rows with 'waiting' are skipped.",
  "lanes": {
   "x13": {
@@ -1843,6 +1843,47 @@
    ],
    "est_min": 55,
    "notes": "First run on a100 2026-12-21 (runs ubuntu-26.04-20261221-143613 R and ubuntu-26.04-20261221-144627 B --load-wipes, docs/design/lubuntu.md): install 18 on the stick with the ISO check, R and B rounds 6 each, 0 unexpected. Typed once, at the first boot before adopt. est: install 25 (with the ISO copy), first boot + stage + adopt + restart 8, R 10 (phase1 3, round 6), B 10, waits 2.",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": true
+  },
+  {
+   "id": "bs-mx",
+   "os": "MX Linux 25.4 Xfce",
+   "stack": "minstall replay, slider at 27 %: 256M ESP, 1G ext4 /boot, LUKS2 ext4 / and /home, keyscript, /swap/swap and zram, shim+GRUB; initramfs-tools; sysvinit; family D",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "mx-bootstrap.sh",
+    "args": [
+     "{SERIAL}",
+     "{INPUT:MX-25.4_Xfce_x64.iso}",
+     "{KEYS}",
+     "{HOST}"
+    ],
+    "inputs": [
+     {
+      "name": "MX-25.4_Xfce_x64.iso",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/mx254"
+      ]
+     }
+    ],
+    "ok": "BKO-MX-INSTALL-OK",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "a100",
+   "attended": true,
+   "unlock": "drive",
+   "extra_checks": [
+    "luks-uuid"
+   ],
+   "est_min": 55,
+   "notes": "First run on a100 2026-12-25 (run debian-13-20261225-091458, I and R; B not run yet; docs/design/mx.md \"Real run\"): install about 15 with the ISO copy, phase1 under 3, the R round 8, 0 unexpected. Typed once, at the first boot before adopt. est: install 15, first boot + stage + adopt + restart 8, R 12, B 12, margin 8.",
    "mode": "cycle",
    "halves": [
     "I",

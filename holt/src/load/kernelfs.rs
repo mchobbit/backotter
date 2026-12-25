@@ -470,13 +470,16 @@ fn mounted(sys: &Sys, ty: &str, dirs: &[&str]) -> bool {
         .any(|m| m.fstype == ty && dirs.contains(&m.target.as_str()))
 }
 
+/// /proc/meminfo's MemAvailable, in KiB.
+pub(crate) fn available_kib(sys: &Sys) -> Option<u64> {
+    sys.read("/proc/meminfo")?
+        .lines()
+        .find_map(|l| l.strip_prefix("MemAvailable:"))
+        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+}
+
 fn enough_memory(sys: &Sys) -> bool {
-    sys.read("/proc/meminfo").is_none_or(|t| {
-        t.lines()
-            .find_map(|l| l.strip_prefix("MemAvailable:"))
-            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
-            .is_none_or(|kib| kib >= FREE_MIB * 1024)
-    })
+    available_kib(sys).is_none_or(|kib| kib >= FREE_MIB * 1024)
 }
 
 /// "metadir, parent".

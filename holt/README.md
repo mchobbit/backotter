@@ -173,7 +173,8 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
 `VERSION_ID`, or uname's where there's no os-release) is:
 
 - Linux: Debian 12 and 13 (Proxmox VE 9 on it, ZFS root; TrueNAS CE 25.10 on 12, its boot environments;
-  antiX 26.1 on 13, runit and legacy BIOS, docs/design/antix.md),
+  antiX 26.1 on 13, runit and legacy BIOS, docs/design/antix.md;
+  MX Linux 25.3 and 25.4 on 13, sysvinit, LUKS2 / and /home, docs/design/mx.md),
   Debian 14 (forky; while it is testing, by VERSION_CODENAME=forky with no VERSION_ID, which sid in forky's cycle shares; docs/design/debian14.md), Devuan 6,
   Peppermint OS (Devuan excalibur) (its Devuan edition only, by VERSION_CODENAME;
   `src/load/peppermint.rs`), Ubuntu 24.04 and 26.04, Linux Mint 22,
@@ -462,7 +463,9 @@ hand, then `--only boot`.
   another place, where `load` puts them back).  Where it hasn't all of them
   `dump` warns of it, and `load` says what comes back, and refuses to erase
   the only copy, on the source's own disk, unless `--accept-empty` names it
-  (`src/covered.rs`, `src/load/covered.rs`).  Of two mounts at one place
+  (`src/covered.rs`, `src/load/covered.rs`).  `dump` warns too of a disk of
+  which only a directory was mounted, a bind, where `load` would refuse to erase
+  the files beside that.  Of two mounts at one place
   each has `covered_by`: null for the one that was seen, `seen` `all` for a
   hidden one that loses nothing.  Where no other mount has it, one that was
   seen, and mounted elsewhere too, has null if the order of the mounts makes
@@ -594,7 +597,10 @@ hand, then `--only boot`.
   group, one `/etc/pve/storage.cfg` gives as shared) or that aren't plain
   thin, linear or striped ones stay as they are, with a warning; `load`
   refuses a layout with an LV nothing read unless `--accept-empty VG/LV`
-  lets it come back empty.
+  lets it come back empty.  A filesystem on an LV that was active but mounted
+  nowhere (a running container's), only in part, or hidden, is refused too, on
+  the source's own disk, until `--accept-empty VG/LV` names each; what an
+  earlier restore made there looks the same, so a second one asks again.
   A guest's volume group straight on an active LV, with no LV of its own
   active, makes that LV raw too.  On a system whose backup is its own
   partitions (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core), such an image
@@ -759,9 +765,14 @@ log; f2fs compression); the restored fstab stays the source's, without
 it.  A device load doesn't write (the backup drive, a network or memory
 filesystem) is left as before; one it writes but makes no filesystem on
 (NTFS, exFAT, `--accept-empty`, a raw image), a bind mount of only a
-directory, or a btrfs subvolume the dump doesn't list, gets a note; a
+directory (with the rest mounted nowhere, `load` refuses to erase that rest on
+the source's own disk unless `--accept-empty` names it), or a btrfs
+subvolume the dump doesn't list, gets a note; a
 filesystem mounted whole at two paths is restored at the one that holds
 its files only, the other left out of the restore (`src/load/unlisted.rs`).
+A line of fstab at whose place nothing was mounted at the dump isn't mounted
+for the restore either (but `/`, an ESP and what the boot stage needs): what
+the backup has there goes into the filesystem below, and a note says so.
 
 A filesystem that another mount hid at one place (a second disk mounted
 over /srv, with fstab's line for the first at /srv/data), but that was

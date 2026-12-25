@@ -37,6 +37,9 @@ LIB, INTEGRATION = "src/lib.rs [rustic_core]", "tests/integration.rs [integratio
 VFAT = "backend::osattrs::linux::tests::fat_attrs_on_vfat"
 BCACHEFS = "backend::osattrs::linux::tests::bcachefs_dir_options_inherited"
 COMMIT = "3cece1b2f732aff9cca926012dec9eaf45bb5711"
+# The list's run lines for tests the fork got after COMMIT: the fixtures have no output of them.
+SINCE = ("commands::restore::exact::tests::part_names_a_temporary_file_left",
+         "integration::restore::test_restore_files_with_the_same_inode_number_at_one_place")
 
 _tmp, _saved = None, {}
 
@@ -74,6 +77,11 @@ def core_files(**changed):
 
 def listing():
     return read(GATE, "rustic_core-root-tests.txt")
+
+
+def trial_listing():
+    """The list as the fixtures' run needs it: without SINCE's lines."""
+    return "\n".join(line for line in listing().splitlines() if line.split()[2:3] not in [[t] for t in SINCE])
 
 
 def parse(case, text, steps=""):
@@ -352,8 +360,9 @@ mod tests {
 class RootList(unittest.TestCase):
     def test_every_line_is_reviewed(self):
         runs, outs = tg.gate.parse_root_list(listing())
-        self.assertEqual((len(runs), len(outs), len(set(runs + outs))), (26, 25, 51))
-        self.assertIn("26 tests, 25 left out", listing())
+        self.assertEqual((len(runs), len(outs), len(set(runs + outs))), (28, 25, 53))
+        self.assertIn("28 tests, 25 left out", listing())
+        self.assertLessEqual(set(SINCE), {t for _, t in runs})
         for line in listing().splitlines():
             if line.startswith("run "):
                 words, _, why = line.partition(" # ")
@@ -375,7 +384,7 @@ class RootList(unittest.TestCase):
 
 class Judge(unittest.TestCase):
     def outcome(self, text=None, **changed):
-        return judge.fork_root_core_outcome(text or listing(), core_files(**changed))
+        return judge.fork_root_core_outcome(text or trial_listing(), core_files(**changed))
 
     def log(self, test, lines, b="rustic_core"):
         """run-B.log with TEST's block replaced."""
@@ -424,7 +433,7 @@ class Judge(unittest.TestCase):
         self.assertIn("rustic_core's tests didn't compile (cargo test --no-run exit 101)", o.fails[0])
 
     def test_a_skip_nobody_reviewed(self):
-        text = "\n".join(line for line in listing().splitlines() if VFAT not in line)
+        text = "\n".join(line for line in trial_listing().splitlines() if VFAT not in line)
         o = self.outcome(text)
         self.assertEqual((o.verdict, o.needs["root-list"]), ("FAIL", "FAIL"))
         self.assertEqual(o.fails, ["not reviewed (a run or out line in rustic_core-root-tests.txt): fat_attrs_on_vfat"])
@@ -434,7 +443,7 @@ class Judge(unittest.TestCase):
         """bcachefs_dir_options_inherited is in no skip of the m run: only its source tells."""
         self.assertNotIn(BCACHEFS, core_files()["skips.tsv"])
         for name in (BCACHEFS, "backend::osattrs::sparse::tests::has_holes_finds_holes"):    # a run and an out line
-            text = "\n".join(line for line in listing().splitlines() if name not in line)
+            text = "\n".join(line for line in trial_listing().splitlines() if name not in line)
             o = self.outcome(text)
             self.assertEqual((o.verdict, o.needs["root-list"]), ("FAIL", "FAIL"), name)
             self.assertIn("may return early and say nothing", o.extra["unreviewed"][f"rustic_core {name}"])
@@ -480,7 +489,10 @@ class Run(unittest.TestCase):
         io = IO()
         env, _ = tg.env_with(io, ["gate:fork-root:rustic_core"])
         o = gate.run_fork_script(env, "cinqcent", 1, COMMIT, "fork-root:rustic_core")
-        self.assertEqual((o.verdict, o.fails), ("PASS", []))
+        # It judges by the list as it is: SINCE's tests, which the fixtures' run didn't have, are all that fails.
+        since = [t.rsplit("::", 1)[-1] for t in SINCE]
+        self.assertEqual(o.fails, [f"{t}: fork-root-core.sh ended before it ran" for t in since])
+        self.assertEqual({t for t, st in o.needs.items() if st != "PASS"}, set(since))
         self.assertEqual(o.meta["commits"], {"rustic_core": COMMIT})
         self.assertEqual(o.meta["rustc"], "rustc 1.94.1 (e408947bf 2026-03-25)")
         start = next(c[2] for c in io.calls if c[0] == "start").replace("'\"'\"'", "'")

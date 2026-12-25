@@ -277,7 +277,7 @@ NAME, "serial": SERIAL}}, "rows": [ROW...]}`. A row:
 | `waiting` | string | set aside, and why: the driver skips the row |
 | `notes` | string | |
 
-**Classifying the 42 bootstraps.** A bootstrap row runs when the driver can do
+**Classifying the 43 bootstraps.** A bootstrap row runs when the driver can do
 it end to end from the stick, a person typing a passphrase at a boot being the
 one exception (NEED-PASSPHRASE). Anything else a person must do, an input the
 farm doesn't have, support that isn't on main, or hardware only another
@@ -286,7 +286,7 @@ testbed has sets it aside with `waiting`:
 - 16 are covered by a library row (no reinstall): debian14, deepin, gentoo
   (two runs), guix, kaos, kdelinux, linuxlite, mageia, neon, nitrux, obarun, pika,
   slackware, steamos, tuxedo, void-zbm.
-- 14 are bootstrap rows: alma, anduinos, centos, easyos, kubuntu, lubuntu, mint27, nobara,
+- 15 are bootstrap rows: alma, anduinos, centos, easyos, kubuntu, lubuntu, mint27, mx, nobara,
   pclinuxos, pearos, peppermint, puppy, sparky, ultramarine. Six of them have a passing library
   run (Kubuntu, EasyOS, Puppy, pearOS, AlmaLinux, Peppermint), but on
   mybig512 alone: they are newer than the 2026-12-06 copy. If that later
@@ -300,7 +300,7 @@ testbed has sets it aside with `waiting`:
   (docs/os-branches.md), and no testbed has run them; openkylin's two layouts
   (merged that day too, the gate met with the custom one) ran on the A100 by
   hand and have no estimate; xubuntu has its support on an OS branch not
-  merged into main (MX 25.4, merged early too, has no row yet); zimaos's is merged (2026-12-16), but BackShot1 backs
+  merged into main; zimaos's is merged (2026-12-16), but BackShot1 backs
   ZimaOS up offline only (`cycle-offline`), which bs1-all doesn't drive, and
   its row isn't filled in yet; rhel needs bko-holt support, a rehearsal and
   the user's DVD; FreeBSD (`bs-freebsd`) stays `waiting` in rows.json, as
@@ -357,8 +357,8 @@ many rows of each lane need a person.
 
 - **a100:** Ubuntu 26.10's ZFS keystore (typed once at A; Q8 makes B
   hands-free), Manjaro's GRUB cryptodisk (two prompts at A's and at B's boot),
-  Alpine LUKS (one each), Lubuntu (its install, typed at its first boot
-  only); then Aeon, the canary (the newest L, the first
+  Alpine LUKS (one each), Lubuntu and MX 25.4 (their installs, typed at the
+  first boot only); then Aeon, the canary (the newest L, the first
   `cycle --hold` and the first relabel); Bazzite, Proxmox, Void ZBM, Gentoo
   systemd LUKS, PikaOS LUKS (run pika-4-20261127-070909, the newest whose
   restore passed; 064355 isn't on mybig512); the other LUKS rows (Devuan to

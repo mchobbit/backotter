@@ -3927,11 +3927,8 @@ META_EXPECTED = [
     # (gentoo-2.18-20261201-135939; docs/design/gentoo-finish.md).
     (r"boot/initramfs-[^/]+\.img", "load's dracut made the initramfs again, 0600",
      lambda a, b, moved: written_again(a, b) and became(moved, "0o100644", "0o100600")),
-    # grub-install writes these anew under load's umask, 022; Zorin's and
-    # MX's installers ran it under 002 (zorin-18-20261116-181641,
-    # debian-13-20261121-065025; its modules were 0644 there too).
-    (r"boot/grub/[^/]+/(?:core\.(?:efi|img)|grub\.efi|load\.cfg)", "load's grub-install made its image again, 0644",
-     lambda a, b, moved: written_again(a, b) and became(moved, "0o100664", "0o100644")),
+    # What load's grub-install makes anew has no entry: load gives it back the
+    # source's metadata (bko-holt grub-meta), only its content and times move.
 ]
 
 

@@ -9,6 +9,7 @@
 //! entry is made when the source's NVRAM had none.
 
 use super::commands::{Builder, Cmd, efi_dedupe};
+use super::layout::mounts_btrfs;
 use crate::json::Value;
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -52,9 +53,11 @@ impl Builder<'_> {
         if !self.layout.uefi() {
             self.problems.push("Qubes OS booting by BIOS: bko-holt load restores only a Qubes OS that boots by UEFI (GRUB 2, without shim); nothing here would make this one boot".into());
         }
-        let root_btrfs = self.layout.arr(&["storage", "fstab"]).iter().any(|e| {
-            s(e, "file").as_deref() == Some("/") && s(e, "type").as_deref() == Some("btrfs")
-        });
+        let root_btrfs = self
+            .layout
+            .arr(&["storage", "fstab"])
+            .iter()
+            .any(|e| s(e, "file").as_deref() == Some("/") && mounts_btrfs(&self.layout.v, e));
         let pools = self.layout.arr(&["storage", "qubes", "pools"]).to_vec();
         if root_btrfs
             || pools

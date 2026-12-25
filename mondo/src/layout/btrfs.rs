@@ -2313,7 +2313,7 @@ pub(super) fn section(work: &Work<'_>) -> Vec<Value> {
 
 /// Whether some subvolume is mounted for the restore that fstab doesn't have: only
 /// then the layout says what the backup was made of.
-fn some_by_hand(work: &Work<'_>) -> bool {
+pub(super) fn some_by_hand(work: &Work<'_>) -> bool {
     work.trees.iter().any(|t| !t.by_hand.is_empty())
 }
 

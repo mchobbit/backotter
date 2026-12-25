@@ -249,6 +249,12 @@ A recheck on the same day widened two, and no level changed:
 - `mount_missing` is also about a data disk that is made empty with `--set
   vdb.use=yes`, though fstab mounts it with its log on another device.
 
+Since 2026-12-25 `not_mounted` is also about what was mounted on top of a file system that
+fstab has: its files go into that one, and what was in that itself isn't in the backup.  The
+second is a loss, but the first can stop the restore halfway, as for the others of this code:
+`stop`.  (`subvolume_differs`, the same on a btrfs, is `loss`, and its text has nothing of the
+room.  `may_not_fit` counts these files where they go, for both.)
+
 Stage 2 has three new codes and a second level for `mount_missing` (`loss`).
 `os_answered` (`start`) and that level are in "The two of stage 2" below.
 `lvm_start` (`differs`) is about a volume group that doesn't begin where LVM usually has it
@@ -1030,6 +1036,13 @@ that go into another subvolume, the mixed ones, and those that become plain file
 place is only called so if there is a first; and nothing that a record names is missing in
 silence.  1,500 machines run with each `cargo test`, more with `BKO_MONDO_MACHINES=N`.
 
+As many machines have an ext4, an XFS and a FAT in fstab, three of them one below the other,
+and on top of these, above them or in their stead a tmpfs, a share, another disk, a directory
+of `/` or one another; some are automounts, and some logs have only `mount`'s lines or only
+those of `df`.  Of each place the page must say that something else was there, what it was and
+where the one below was to be seen besides, if and only if the kernel would have shown it so
+(60,000 machines without a fault, 2026-12-25).
+
 That the test knows what `load` mounts is checked with bko-holt itself, by the ignored test
 `load_mounts_the_places_that_the_layout_has`.  Its first run writes the layouts and a list of
 jobs into the directory `BKO_MONDO_PLANS`, bko-holt's `bs2_plan` plans them all
@@ -1464,6 +1477,11 @@ mount: `not_mounted` was there with its place, since such a mount is none of the
 test didn't know that this point tells of it, so what was mended is the test's list, and
 another test flips each bit of that word.  Since then none is silent.
 
+Two machines have something on top of a file system that fstab has, a disk on `/boot` and a
+tmpfs above the ESP (2026-12-25).  That is told of as long as the log has one of the two lists
+that show it, with each bit of its line flipped in the one or the other.  With neither it is
+`not_mounted` too: whether something was mounted isn't known.  The lists below didn't change.
+
 **The lists.**  Both say why, by source and kind of value, and an entry that no
 run of the full test needs is a failure.  A note is enough for one kind: a
 `RESUME=` that names no swap of the layout (`not_found`); at worst the first
@@ -1572,7 +1590,10 @@ test fail.  After the second review 22 more, in the rules that it changed.  Seve
 first.  Three only a random machine beyond the first 1,500 would have shown; two are about a
 second btrfs that the backup has no files from; and nothing tested what is said of a btrfs
 without the log, nor `verify`'s new check.  Each has a test now, and each of the 22 makes at
-least one fail.
+least one fail.  For what was mounted on top of a file system it was 21.  Without the call
+that tells of it 12 tests fail, among them the second and the random machines.  One passed at
+first: that a btrfs is told of twice.  It has a test now, and each of the 21 makes at least one
+fail.
 
 ### Failures
 

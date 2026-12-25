@@ -1014,6 +1014,41 @@ fn each_bit_of_another_devices_line_counts() {
     t.end(name);
 }
 
+/// That something was on top of a place either list shows by itself, and both have to be wrong
+/// before nothing is said of it.
+#[test]
+fn each_bit_of_what_was_on_top_counts() {
+    for [name, guest, at, mount, df] in ON_TOP {
+        let b = on_top(guest, at, mount, df);
+        let good = made_of(&b).unwrap();
+        let told = |v: &Value| {
+            let mut all = v.arr_at(&["mondo", "open"]).iter();
+            let was = format!("{at} was ");
+            all.any(|o| o.get_str("what").is_some_and(|w| w.starts_with(&was)))
+        };
+        assert!(told(&good), "{name}");
+        let mut t = Tally::default();
+        let sections: [(Section, &str); 2] = [(|l| &mut l.mounts, mount), (|l| &mut l.df, df)];
+        for (of, line) in sections {
+            let Found::Here(text) = of(&mut b.clone().log).clone() else {
+                panic!("{name}");
+            };
+            let start = text.len() - line.len();
+            for bit in start * 8..text.len() * 8 {
+                let mut bad = text.clone();
+                bad[bit / 8] ^= 1 << (bit % 8);
+                let how = first_change(&text, &bad);
+                let mut c = b.clone();
+                *of(&mut c.log) = Found::Here(bad);
+                t.run(&c, &good, &["damaged log"], || how.clone());
+                let still = made_of(&c).as_ref().map_or(true, told);
+                assert!(still, "{name}{how}");
+            }
+        }
+        t.end(name);
+    }
+}
+
 /// Adds TEXT to the file or record NAME of each of ALL that has it.
 fn add_to(all: [&mut BTreeMap<String, Small>; 2], name: &str, text: &str) {
     for m in all {
@@ -1079,6 +1114,44 @@ fn also_at(b: &mut Backup, at: &str, listed: &str, shown: &str, files: u64) {
     let row = format!("/dev/vda3 btrfs 13775872 1932948 10814892 16% {at}\n");
     add_lines(&mut b.log.df, &row);
     b.names.below.insert(at[1..].into(), files);
+}
+
+/// What is mounted on top of a place that fstab has: a guest, the place, and the lines that
+/// `mount` and `df` have of it.  On the place itself, and above it.
+const ON_TOP: [[&str; 5]; 2] = [
+    [
+        "a stick on top of /boot",
+        "deb",
+        "/boot",
+        "/dev/vdd1 on /boot type xfs (rw,relatime)\n",
+        "/dev/vdd1 xfs 4046560 1000 4045560 1% /boot\n",
+    ],
+    [
+        "a tmpfs above the ESP",
+        "ubuefi",
+        "/boot/efi",
+        "tmpfs on /boot type tmpfs (rw,relatime)\n",
+        "tmpfs tmpfs 4046560 24 4046536 1% /boot\n",
+    ],
+];
+
+/// The GUEST with the lines MOUNT and DF of what is on top of AT.
+fn on_top(guest: &str, at: &str, mount: &str, df: &str) -> Backup {
+    let mut b = fixture::load(guest);
+    add_lines(&mut b.log.mounts, mount);
+    // `df -a` has what is hidden without numbers, and `df -i` not at all.
+    for section in [&mut b.log.df, &mut b.log.df_inodes] {
+        let Found::Here(text) = section else {
+            panic!("{guest}");
+        };
+        let old = String::from_utf8(text.clone()).unwrap();
+        let lines = old.split_inclusive('\n');
+        let rest = lines
+            .filter(|l| !l.ends_with(&format!("% {at}\n")) && !l.ends_with(&format!("- {at}\n")));
+        *text = rest.collect::<String>().into();
+    }
+    add_lines(&mut b.log.df, &format!("/dev/vda1 - - - - - {at}\n{df}"));
+    b
 }
 
 /// Machines with what the three don't have, and their open points: those
@@ -1186,6 +1259,21 @@ fn others() -> Vec<(&'static str, Backup, &'static [&'static str])> {
     }
     let open = &["ext_features", "not_mounted", "not_mounted"];
     all.push(("a share and a second place", b, open));
+
+    // What is hidden has no numbers in the log.
+    let open: [&[&str]; 2] = [
+        &["ext_features", "ext_inodes", "not_mounted", "not_known"],
+        &[
+            "ext_features",
+            "fat_bits",
+            "not_mounted",
+            "efi_entry",
+            "not_known",
+        ],
+    ];
+    for ([name, guest, at, mount, df], open) in ON_TOP.into_iter().zip(open) {
+        all.push((name, on_top(guest, at, mount, df), open));
+    }
 
     let mut b = fixture::load("rlvm");
     let id = "UUID=ed2eba30-f65c-4d0c-a038-a32055e08142 ";

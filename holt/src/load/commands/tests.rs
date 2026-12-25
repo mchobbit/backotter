@@ -7559,8 +7559,9 @@ fn a_hidden_subvolume_made_empty_says_what_covers_it() {
 }
 
 /// `BigLinux`'s btrfs-fix: on a btrfs /boot, /boot and /usr/share/grub
-/// defragmented uncompressed once grub.cfg is written; not with an
-/// ext4 /boot, nor on another system.
+/// defragmented uncompressed once grub.cfg is written, whatever type fstab
+/// has it by; not with an ext4 /boot, nor on another system.  (A line whose
+/// subvolume was gone makes no /boot a btrfs.)
 #[test]
 fn biglinux_boot_uncompressed() {
     let big = sample::bios_mbr().replace(
@@ -7582,6 +7583,25 @@ fn biglinux_boot_uncompressed() {
     assert!(cfg < boot && boot < grub, "{bt}");
     assert!(b.stage(Stage::Boot).iter().any(|c| c.why.as_deref()
         == Some("/boot uncompressed, as BigLinux's installer leaves it (its btrfs-fix)")));
+    let auto = big.replace(boot_line, "").replace(
+        r#""type": "btrfs", "options""#,
+        r#""type": "auto", "options""#,
+    );
+    assert_eq!(text(built_from(&auto, &[]).stage(Stage::Boot)), bt);
+    // An ext4 /, and a line for a btrfs /boot whose subvolume was gone.
+    let gone = big
+        .replace(r#""file": "/boot""#, r#""file": "/""#)
+        .replace(
+            r#""file": "/", "type": "btrfs", "options": "defaults,subvol=@rootfs""#,
+            r#""file": "/boot", "type": "btrfs", "options": "nofail,subvol=@boot""#,
+        )
+        .replace(
+            r#""mounts": []"#,
+            r#""mounts": [{"target": "/data", "fstype": "btrfs", "device": "vda3", "root": "/@rootfs", "super_options": "rw,subvol=/@rootfs"}]"#,
+        );
+    let b = built_from(&gone, &[]);
+    assert!(b.notes.iter().any(|n| n.contains("didn't have either")));
+    assert!(!text(b.stage(Stage::Boot)).contains("defragment"));
     let deb = sample::bios_mbr().replace(boot_line, "");
     assert!(!text(built_from(&deb, &[]).stage(Stage::Boot)).contains("defragment"));
 }
@@ -19457,6 +19477,100 @@ fn the_restored_key_files_keyslot_costs_what_the_sources_did() {
     );
 }
 
+/// The dump's record of crypttab's key file (`content.crypttab_key_file`):
+/// its keyslot goes back with the source's number and cost, in all three
+/// luksAddKeys, whatever the cheapest keyslot is; luksFormat's key and the
+/// new passphrase keep out of that number, at the cost they had without the
+/// record.  A record that doesn't fit (another file, a slot the header
+/// hasn't or a token holds, not crypttab's key-slot=, no cost) counts as
+/// none: the plan of an older dump.
+#[test]
+fn crypttabs_key_file_gets_its_recorded_slot_back() {
+    const T5: &str = r#"{"id": "1", "type": "luks2", "key_bits": 512, "kdf": "argon2id", "kdf_time": 5, "kdf_memory": 1048576, "kdf_cpus": 4}"#;
+    const T5_COST: &str = "--pbkdf=argon2id --pbkdf-memory=1048576 --pbkdf-parallel=4 --pbkdf-force-iterations=5";
+    const PB_COST: &str = "--pbkdf=pbkdf2 --pbkdf-force-iterations=2000000 --hash=sha256";
+    let key = Some("/etc/keys/data.key");
+    let given = &["--key-file", "data=/root/pass"][..];
+    let rec = |slot: &str| format!(r#", "crypttab_key_file": {{"key_file": "/etc/keys/data.key", "slot": {slot}}}"#);
+    let header = |slots: &str, more: &str| format!(r#", "keyslots": [{slots}], "tokens": []{more}"#);
+    let plan = |h: &str, opts: &[&str], extra: &[&str]| {
+        let b = built_from(&data_luks(h, key, opts), extra);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let adds = boot_key_adds(&b);
+        assert_eq!(adds.len(), 1, "{adds:#?}");
+        let format = every_command(&b).lines().find(|l| l.contains("luksFormat")).unwrap().to_string();
+        (format, adds[0].clone())
+    };
+    // The key file in slot 1 (argon2id time 5, or PBKDF2) beside a
+    // passphrase's slot 0 (time 4): the temporary key in slot 31.
+    for (slot1, cost) in [(T5, T5_COST), (PBKDF2_SLOT1, PB_COST)] {
+        let h = header(&format!("{ARGON2_SLOT0}, {slot1}"), &rec("1"));
+        let (f, add) = plan(&h, &["luks"], &[]);
+        assert!(f.contains(" --pbkdf-force-iterations=4 ") && f.contains(" --key-slot=31 --key-file="), "{f}");
+        assert!(add.contains(&format!("luksAddKey --key-file={RUN_DIR}/keys/data {cost} --key-slot=1 /dev/vdb2 ")), "{add}");
+        let (f, add) = plan(&h, &["luks"], given);
+        assert!(f.contains(" --pbkdf-force-iterations=4 ") && !f.contains("--key-slot"), "{f}");
+        assert!(add.contains(&format!("luksAddKey --key-file=/root/pass {cost} --key-slot=1 /dev/vdb2 ")), "{add}");
+    }
+    // In slot 0: --key-file's key goes in slot 1; the source's only slot:
+    // its key has it, and the key file cryptsetup's choice.
+    let (f, add) = plan(&header(&format!("{ARGON2_SLOT0}, {T5}"), &rec("0")), &["luks"], given);
+    assert!(f.contains(" --key-slot=1 --key-file=/root/pass ") && add.contains("--pbkdf-force-iterations=4 --key-slot=0 "), "{f}{add}");
+    let alone = header(ARGON2_SLOT0, &rec("0"));
+    let (f, add) = plan(&alone, &["luks"], given);
+    assert!(!f.contains("--key-slot") && add.contains("--pbkdf-force-iterations=4 /dev/vdb2 "), "{f}{add}");
+    let (f, add) = plan(&alone, &["luks"], &[]);
+    assert!(f.contains(" --key-slot=31 ") && add.contains("--pbkdf-force-iterations=4 --key-slot=0 "), "{f}{add}");
+    // LUKS1: the recorded iterations.
+    let luks1 = |more: &str| {
+        let h = format!(r#", "keyslots_active": 8, "keyslot_iterations": 1075462{more}"#);
+        let j = data_luks(&h, key, &["luks"]).replace(r#""version": "2""#, r#""version": "1""#);
+        let b = built_from(&j, &[]);
+        (every_command(&b), boot_key_adds(&b)[0].clone())
+    };
+    let (all, add) = luks1(r#", "crypttab_key_file": {"key_file": "/etc/keys/data.key", "slot": 7, "iterations": 2000000}"#);
+    assert!(all.contains(" --key-slot=6 --key-file=") && add.contains(" --pbkdf-force-iterations=2000000 --key-slot=7 /dev/vdb2 "), "{all}");
+    assert_eq!(luks1(&rec("7")), luks1(""), "no iterations: a benchmark, as before");
+    let wild = r#", "crypttab_key_file": {"key_file": "/etc/keys/data.key", "slot": 7, "iterations": 4294967296}"#;
+    assert_eq!(luks1(wild), luks1(""), "more than a LUKS1 header holds");
+    // A fast machine's count, past luks1digest::ITERATIONS_MAX.
+    let (_, add) = luks1(&wild.replace("4294967296", "12000000"));
+    assert!(add.contains(" --pbkdf-force-iterations=12000000 --key-slot=7 "), "{add}");
+    // An argon2 slot: the source's hash too (the digest's), as without a record.
+    let h = header(&format!("{ARGON2_SLOT0}, {T5}"), &format!(r#", "digest_hashes": ["sha512"]{}"#, rec("1")));
+    let (_, add) = plan(&h, &["luks"], given);
+    assert!(add.contains(&format!("{T5_COST} --hash=sha512 --key-slot=1 /dev/vdb2 ")), "{add}");
+    // crypttab's key-slot= names it too: as it says, once.
+    let two = |more: &str| header(&format!("{ARGON2_SLOT0}, {T5}"), more);
+    let (f, add) = plan(&two(&rec("1")), &["luks", "key-slot=1"], &[]);
+    assert!(f.contains(" --key-slot=0 ") && add.contains(&format!("{T5_COST} --key-slot=1 /dev/vdb2 ")), "{f}{add}");
+    // Records that don't fit: the plan of a dump without one.
+    let other = rec("1").replace("data.key", "old.key");
+    for bad in [other.as_str(), &rec("32"), &rec("2"), &rec("null"), &rec("\"1\""), r#", "crypttab_key_file": 5"#] {
+        assert_eq!(plan(&two(bad), &["luks"], &[]), plan(&two(""), &["luks"], &[]), "{bad}");
+    }
+    let opts = &["luks", "key-slot=0"][..];
+    assert_eq!(plan(&two(&rec("1")), opts, &[]), plan(&two(""), opts, &[]));
+    let token = |more: &str| two(more).replace(r#""tokens": []"#, r#""tokens": [{"id": "0", "type": "systemd-recovery", "keyslots": ["1"]}]"#);
+    assert_eq!(plan(&token(&rec("1")), &["luks"], &[]), plan(&token(""), &["luks"], &[]));
+    // GRUB reads /boot through it: the new passphrase in slot 0, the key
+    // file in slot 1, with the temporary key and without.
+    let grub = |more: &str| {
+        let j = grub_luks_layout(&format!("{ARGON2_SLOT0}, {PBKDF2_SLOT1}"), Some("/etc/keys/root.key"), GRUB_212);
+        built_from(&swapped(&j, r#""tokens": []}, "x""#, &format!(r#""tokens": []{more}}}, "x""#)), &[])
+    };
+    let b = grub(&rec("1").replace("data.key", "root.key"));
+    let add = &boot_key_adds(&b)[0];
+    assert!(
+        add.contains(&format!("luksAddKey --key-file={RUN_DIR}/keys/cryptroot {PB_COST} --key-slot=1 /dev/vdb3 "))
+            && add.contains(&format!("else cryptsetup luksAddKey {PB_COST} --key-slot=1 /dev/vdb3 ")),
+        "{add}"
+    );
+    let ask = root_passphrase(&b);
+    assert!(ask.contains(" --key-slot=0 "), "{ask}");
+    assert_eq!(ask.replace(" --key-slot=0", ""), root_passphrase(&grub("")));
+}
+
 /// The boot key step's test of one keyslot (`luks_key_test_slot`), run by
 /// sh with a `cryptsetup` that exits CODE: 0 runs "opens"; 1 (that keyslot
 /// is empty) and 2 (it holds another key) run "not"; anything else fails
@@ -24070,4 +24184,65 @@ fn volume_group_sizes_that_cannot_be_are_refused() {
     assert!(thin_of(&no_start).is_ok());
     let e = vg_metadata(&v(&set("pe_count", &u64::MAX.to_string()))).unwrap_err();
     assert!(e.contains("pe_count of ") && e.contains(" past 2^64 bytes"), "{e}");
+}
+
+/// Where the boot stage runs grub-install or grub-mkconfig, the metadata of
+/// the files in GRUB's directory is kept before anything of it runs in the
+/// chroot, and put back after the last step that writes there (setfiles
+/// too), before the atimes (load/grubmeta.rs); nowhere else.
+#[test]
+fn grubs_files_get_their_metadata_back_after_grub_install() {
+    let corpus = |name: &str| {
+        std::fs::read_to_string(format!(
+            "{}/tests/corpus/{name}/src.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    };
+    for (name, dir) in [
+        ("mx25", "/boot/grub"),
+        ("debian13", "/boot/grub"),
+        ("arch", "/boot/grub"),
+        ("endeavouros-grub", "/boot/grub"),
+        ("nixos2605", "/boot/grub"),
+        ("fedora44", "/boot/grub2"),
+        ("fedora44-uefi", "/boot/grub2"),
+        ("tumbleweed", "/boot/grub2"),
+        ("mageia10", "/boot/grub2"),
+        // Nothing there runs GRUB's programs.
+        ("aerynos", ""),
+        ("omarchy", ""),
+        ("solus49", ""),
+        ("kinoite44", ""),
+        ("microos", ""),
+        ("deepin25", ""),
+        ("guix15", ""),
+        ("freebsd15", ""),
+        ("omnios58", ""),
+    ] {
+        let b = built_from(&corpus(name), &[]);
+        let bt: Vec<String> = b
+            .stage(Stage::Boot)
+            .iter()
+            .filter(|c| !c.is_note())
+            .map(|c| c.argv.join(" "))
+            .collect();
+        let at = |what: &str| -> Vec<usize> {
+            (0..bt.len()).filter(|&i| bt[i].contains(what)).collect()
+        };
+        if dir.is_empty() {
+            assert!(at("grub-meta").is_empty(), "{name}: {bt:#?}");
+            continue;
+        }
+        let (keep, back) = (
+            at(&format!(" grub-meta keep /mnt/bko-target {dir}")),
+            at(&format!(" grub-meta back /mnt/bko-target {dir}")),
+        );
+        assert_eq!((keep.len(), back.len()), (1, 1), "{name}: {bt:#?}");
+        let (keep, back) = (keep[0], back[0]);
+        let in_chroot = at("chroot /mnt/bko-target");
+        assert!(keep < in_chroot[0] && *in_chroot.last().unwrap() < back, "{name}: {bt:#?}");
+        let atimes = at("atimes.before");
+        assert_eq!((atimes[0] + 1, back + 1), (keep, atimes[1]), "{name}: {bt:#?}");
+    }
 }

@@ -1582,6 +1582,7 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
         for why, lacks, of in (
             ("hidden", "When the backup was made, something else was mounted over it and hid it, so the backup has none of its files", "their only copy"),
             ("hidden_part", "When the backup was made, something else was mounted over some of its files and hid them, so the backup has only part of them", "the only copy of those it doesn't have"),
+            ("part", "When the backup was made, only part of it was mounted, so the backup has only part of its files", "the only copy of those it doesn't have"),
             ("own_tree", "A backup of this system holds the system's own partitions only, and vdc isn't one of them, so the backup has none of its files", "their only copy"),
             ("left_out", "The backup has none of its files, or not all of them", "the only copy of those it doesn't have"),
         ):
@@ -1648,6 +1649,23 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
             "sdb3 (vfat) is on /dev/sdb now.  It can't be told whether that is the old one, with its files, or one that an earlier restore made, empty.  It was mounted nowhere when the backup was made, so the backup has none of its files, and this may be their only copy.  The restore erases it and makes it anew, EMPTY: its files are lost.",
             f"It isn't known whether the old ZFS pool rpool of vdc1 is still on /dev/vdd: {why}.  It was not imported when the backup was made, so the backup has nothing of it, and this may be the only copy.  The restore erases that disk: what was on it is lost.",
         ], r.stdout + r.stderr)
+
+    def test_several_lvs_in_one_problem(self):
+        """only_copy of several LVs (2026-12-25): each one's own is in
+        `lvs`, with its words and its place among the empty or the others."""
+        lv = dict(self.ONLY_COPY, mount="", undated=True, why="unmounted", way="mount it")
+        a, b = dict(lv, dev="pve/vm-100-disk-0"), dict(lv, dev="pve/vm-101-disk-0")
+        c = dict(lv, dev="pve/data", type="xfs", why="part", way="mount it whole")
+        self.plan(dict(a, text="3 LVs ...", lvs=[a, b, c]))
+        names = [x["dev"] for x in (a, b, c)]
+        r = self.run_bash(names, "y\n", then="accept_empty_words; accept_empty_confirm")
+        w = self.words(r)
+        for name, words in zip(names, w, strict=True):
+            self.assertTrue(words.startswith(f"{name} ("), words)
+            self.assertIn("It can't be told whether that is the old one, with its files, or one that an earlier restore made", words)
+        self.assertIn("It was mounted nowhere when the backup was made", w[1])
+        self.assertIn("only part of it was mounted", w[2])
+        self.assertIn("--accept-empty: restoring with pve/vm-100-disk-0 pve/vm-101-disk-0 EMPTY, the files on them lost, and without the files the backup doesn't have of pve/data, those files lost\n", (self.t / "work" / "run.log").read_text())
 
     def test_a_boot_area_in_plain_words(self):
         """boot_area_missing (2026-12-22): its dev, what, why, boots,
@@ -1727,6 +1745,9 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
             ("hidden_part", "unmount what hides it",
              "the backup has only part of its files: when it was made, something else was mounted over some of them and hid them.  This is the only copy of the files the backup doesn't have.  ",
              self.LESS, "  To keep them, answer no, unmount what hides it, then back up again, or copy off what it holds."),
+            ("part", "mount it whole",
+             "the backup has only part of its files: when it was made, only part of it was mounted.  This is the only copy of the files the backup doesn't have.  ",
+             self.LESS, "  To keep them, answer no, mount it whole, then back up again, or copy off what it holds."),
             ("own_tree", None,
              "that is its only copy: a backup of this system holds the system's own partitions only, and sdb2 isn't one of them.  So the backup has none of its files, though it was mounted.  ",
              self.EMPTY, self.COPY + ": a new backup of this system wouldn't have them either."),

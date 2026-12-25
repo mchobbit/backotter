@@ -793,7 +793,11 @@ references are to files and functions.
   the thin one empty, the linear or striped one with its signatures, first
   4 MiB and last 1 MiB cleared. A name that isn't such an LV is a problem.
 - **A note** (`unmounted_lv_note`) for an active LV mounted nowhere whose
-  filesystem load makes: it stays empty, as before. Another
+  filesystem load makes: it stays empty, as before. Since 2026-12-25 (the
+  user) `only_copy` refuses it too, until `--accept-empty VG/LV`, where a
+  target holds its physical volume right now, as the source's own disk does
+  (load/unbacked.rs `lost_lv`), and so one mounted only in part or hidden: a
+  yes for each running container on an LV. Not a volatile volume. Another
   (`closed_lv_note`, 2026-12-03) for an active LV holding a closed LUKS
   container, a PV of no volume group in the dump or a member of no md array
   in it: load makes nothing on it. Not for one with the container open, or

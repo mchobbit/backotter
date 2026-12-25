@@ -117,6 +117,8 @@ pub enum Lack {
     Hidden,
     /// The same, but the backup has part of its files.
     HiddenPart,
+    /// Only directories of it were mounted (binds): the backup has those.
+    Part,
     /// It isn't one of the system's own partitions, all that a backup of that
     /// system has.
     OwnTree,
@@ -141,6 +143,7 @@ impl Lack {
             Some("unmounted") => Lack::UnmountedApart,
             Some("hidden") => Lack::Hidden,
             Some("hidden_part") => Lack::HiddenPart,
+            Some("part") => Lack::Part,
             Some("own_tree") => Lack::OwnTree,
             Some(_) => Lack::Unknown,
         }
@@ -436,6 +439,9 @@ pub struct Problem {
     /// `only_copy`'s: it can't be told whether what is there is the one the
     /// dump found or one an earlier restore made.
     pub undated: bool,
+    /// `only_copy`'s, where it is of several LVs: each one's own, the first
+    /// being the one that the other fields are of.
+    pub lvs: Vec<Problem>,
     /// `BOOT_AREA_MISSING`'s: `esp`, `boot_code`, `mbr`, `gap` or
     /// `boot_areas`.
     pub what: Option<String>,
@@ -457,7 +463,7 @@ pub struct Image {
 }
 
 /// A plan problem from bko-holt's JSON (holt-json.md, "Plan problems").
-fn problem(p: &Value) -> Problem {
+pub(crate) fn problem(p: &Value) -> Problem {
     let disks = strs(p, "disks");
     // (One that doesn't say which disk it is on is on any of them.)
     let on = |i: &Value| Some(strs(i, "disks")).filter(|d| !d.is_empty()).unwrap_or_else(|| disks.clone());
@@ -489,6 +495,7 @@ fn problem(p: &Value) -> Problem {
         container_at: st(p, "container_at"),
         unread: st(p, "unread"),
         undated: p.get_bool("undated") == Some(true),
+        lvs: p.arr_at(&["lvs"]).iter().map(problem).collect(),
         what: st(p, "what"),
         boots: st(p, "boots"),
         loader: p.get_bool("loader") == Some(true),

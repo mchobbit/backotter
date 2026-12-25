@@ -3748,6 +3748,13 @@ fn the_question_of_an_only_copy_says_why_the_backup_has_not_its_files() {
             change: comes_without,
             golden: Some("part"),
         },
+        Case {
+            problem: Some(|p| only_copy_as(p, "part", Some("mount it whole"), "it was mounted at /mnt/y (only its directory /sub) when the dump was made, and the files beside that nowhere, so no backup of files has those: this is their only copy")),
+            title: part,
+            says: ["the backup has only part of its files: when it was made, only part of it was mounted.  This is the only copy of the files the backup doesn't have.", "mount it whole, then back up again, or copy off what it holds.", without],
+            change: comes_without,
+            golden: None,
+        },
         // No simple way to have it in the next backup.
         Case {
             problem: Some(|p| only_copy_as(p, "hidden", None, &format!("{HID} no backup of files has what is on it: this is its only copy"))),
@@ -3830,6 +3837,41 @@ fn the_question_of_an_only_copy_says_why_the_backup_has_not_its_files() {
 /// Two spaces after a full stop are one where the line breaks there.
 fn one_spaced(t: &str) -> String {
     t.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Several LVs in one `only_copy` (`lvs`, 2026-12-25): the problem's screen
+/// lists them, and its fix asks about each in turn, until a No.
+#[test]
+fn an_only_copy_of_several_lvs_asks_about_each() {
+    let own = |dev: &str, why: &str| {
+        format!(r#"{{"code": "only_copy", "text": "x", "dev": "{dev}", "target": "sdb", "type": "ext4", "mount": "", "why": "{why}", "way": "mount it whole", "undated": true}}"#)
+    };
+    let all = [own("pve/vm-100-disk-0", "unmounted"), own("pve/vm-101-disk-0", "unmounted"), own("pve/data", "part")];
+    let text = "3 LVs with files that no backup has are on /dev/sdb3 right now: pve/vm-100-disk-0 (ext4), pve/vm-101-disk-0 (ext4), each: it was mounted nowhere; pve/data (ext4): it was mounted in part";
+    let json = all[0].replace(r#""text": "x""#, &format!(r#""text": "{text}", "lvs": [{}]"#, all.join(", ")));
+    let p = plan::problem(&crate::json::parse(&json).unwrap());
+    assert_eq!(p.lvs.len(), 3);
+    let names = ["pve/vm-100-disk-0", "pve/vm-101-disk-0", "pve/data"];
+    for yes in 0..=3 {
+        let mut t = disks_t("app-lovelace", false);
+        let mut replies = vec![B(20)];
+        replies.extend((0..yes).map(|_| Reply::Yes));
+        if yes < 3 {
+            replies.push(Reply::No);
+        }
+        let mut ui = Shots::new(script(&[&replies]));
+        assert!(t.app.review_problem(&mut ui, &p) == Go::Stay, "planned again either way");
+        ui.done();
+        let help = one_spaced(&ui.whole("Problem: the plan has a problem", 0));
+        assert!(names.iter().all(|n| help.contains(n)) && help.contains(&one_spaced(s::ONLY_COPY_LVS_TODO)), "{help}");
+        assert_eq!(t.app.accept_empty, names[..yes]);
+        assert_eq!(t.app.accept_empty_part, names[2..yes.max(2)]);
+        let q = one_spaced(&ui.flat("Erase its only copy?", 0));
+        assert!(q.contains("pve/vm-100-disk-0 (ext4) is on") && q.contains("or one that an earlier restore made, empty.") && q.contains("Enter: No | Esc: no"), "{q}");
+        if yes == 0 {
+            ui.golden("Problem: the plan has a problem", 0, "help-only-copy-lvs");
+        }
+    }
 }
 
 /// A btrfs's seed device (`only_copy` with `seed_of`, QA 66): the backup has

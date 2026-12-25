@@ -8,7 +8,7 @@
 //! the source had them, never left to the defaults of the tools here.
 
 use super::codes::{Note, NoteCode, Notes, Problem, ProblemCode, Problems};
-use super::layout::{Disk, Layout, Part, Table, TableKind};
+use super::layout::{Disk, Layout, Part, Table, TableKind, may_mount_btrfs, mounts_btrfs};
 use super::lukskeys::{Untabbed, UntabbedKey};
 use super::target::Mapping;
 use super::{Options, RUN_DIR, Stage, shell_quote};
@@ -6417,9 +6417,15 @@ impl Builder<'_> {
         // temporary key out of the way still, so the passphrase and the
         // key file take the lowest slots, as they did there.
         let recorded_slot = untabbed.as_ref().filter(|u| u.recorded).and_then(|u| u.slot);
-        let (mut format_slot, mut ask_slot) = match untabbed.as_ref().filter(|u| u.recorded) {
-            Some(u) if key.is_some() => super::lukskeys::slots_around(
-                u.slot,
+        // So too crypttab's key file, where the dump found its slot.
+        let around = match (&untabbed, &tab_key) {
+            (Some(u), _) => u.recorded.then_some(u.slot),
+            (None, Some(k)) if tab_restorable(k) => self.tabbed_key(&name, k, None, given).and_then(|(n, _)| n).map(Some),
+            _ => None,
+        };
+        let (mut format_slot, mut ask_slot) = match around {
+            Some(slot) if key.is_some() => super::lukskeys::slots_around(
+                slot,
                 crate::lukskeys::slots_of(&version),
                 given,
             ),
@@ -10196,9 +10202,7 @@ impl Builder<'_> {
         };
         let mut names: Vec<String> = Vec::new();
         for e in self.layout.arr(&["storage", "fstab"]) {
-            if s(e, "type").as_deref() != Some("btrfs")
-                || !s(e, "resolves_to").is_some_and(|r| devs.contains(&r))
-            {
+            if !may_mount_btrfs(e) || !s(e, "resolves_to").is_some_and(|r| devs.contains(&r)) {
                 continue;
             }
             // fstab's \040 decoded, as libmount does (audit records-2).
@@ -10689,9 +10693,9 @@ impl Builder<'_> {
             // any unmounted subvolume is (audit, btrfs noauto subvolume).
             let mut unmounted = Vec::new();
             for e in self.layout.arr(&["storage", "fstab"]) {
-                if s(e, "type").as_deref() != Some("btrfs")
+                if !may_mount_btrfs(e)
                     || !s(e, "resolves_to").is_some_and(|r| devs.contains(&r))
-                    || super::elsewhere::skips(e)
+                    || self.skips(e)
                 {
                     continue;
                 }
@@ -11887,12 +11891,14 @@ impl Builder<'_> {
                 ));
                 continue;
             }
-            // Nothing was mounted there when the source was dumped: the
-            // backup has the files of what is below (load/unlisted.rs).
-            if self.line_unmounted(e, &file, &src) {
+            // A line whose btrfs subvolume was gone, or at whose place nothing
+            // was mounted when the source was dumped: the backup has the files
+            // of what is below (load/unlisted.rs).
+            if self.gone_line(e, &file, &src) || self.line_unmounted(e, &file, &src) {
                 // (Whether it is mounted or not, a line that the dump misread
                 // is refused.)
-                if !super::unlisted::has_option(e, "noauto") {
+                let has = |o: &str| super::unlisted::has_option(e, o);
+                if !has("noauto") || has("x-systemd.automount") {
                     let options = s(e, "options").unwrap_or_default();
                     self.view_problem(&file, &crate::mounts::unescape(&options));
                     self.fstab_type_problem(&file, &ty, &src);
@@ -11923,7 +11929,7 @@ impl Builder<'_> {
             // A transactional-update root names no subvolume: the default,
             // which during a pending update isn't the slot the backup's /
             // holds (load/transactional.rs).
-            if let Some(b) = (file == "/" && ty == "btrfs")
+            if let Some(b) = (file == "/" && may_mount_btrfs(e))
                 .then(|| super::transactional::booted_root(&self.layout.v))
                 .flatten()
             {
@@ -11969,7 +11975,7 @@ impl Builder<'_> {
             }
             // A btrfs whose compression nothing the restore sees gave
             // (btrfs_forces_zstd): written through compress-force=zstd.
-            let force = ty == "btrfs"
+            let force = may_mount_btrfs(e)
                 && self
                     .btrfs_fs_on(&src)
                     .is_some_and(|fs| self.btrfs_forces_zstd(&fs));
@@ -13609,6 +13615,7 @@ impl Builder<'_> {
         // set it, is kept here and put back at the end.
         out.extend(self.root_atime_remount(&t));
         out.push(self.atimes_cmd(&t, "if-missing"));
+        let kept_at = out.len();
         out.extend(self.rewrite_cmd(false));
         // LVM's devices file (RHEL, Fedora): LVM run in the chroot (by dracut)
         // would record the rescue system's names for the PVs in it; it's
@@ -14357,6 +14364,10 @@ impl Builder<'_> {
             out.push(Cmd::new(&["umount", "--recursive", &format!("{t}/{d}")]));
         }
         out.push(lvm_devices_back);
+        // What grub-install and grub-mkconfig made anew in GRUB's directory
+        // gets back the restored files' metadata (load/grubmeta.rs): after
+        // the SELinux labels above, before the atimes.
+        self.grub_meta_around(&t, kept_at, &mut out);
         out.extend(self.boot_tail(&t));
         out
     }
@@ -14573,10 +14584,14 @@ impl Builder<'_> {
             // The keyslot costs what the source's did (key_file_keyslot_cost),
             // not what cryptsetup benchmarks here.  A key file the dump
             // found in its own keyslot has that keyslot's cost already
-            // (`slot_opts`, load/lukskeys.rs): that one, not a guess.
+            // (`slot_opts`, load/lukskeys.rs): that one, not a guess; so
+            // crypttab's, with its number, where the dump recorded it.
+            let tabbed = if hook { None } else { self.tabbed_key(&name, &k, pin, self.opts.key_file(&open_as).is_some()) };
             let recorded_cost = untabbed.as_ref().is_some_and(|u| !u.cost.is_empty());
             let mut new_slice: String = (if recorded_cost {
                 Vec::new()
+            } else if let Some((_, cost)) = &tabbed {
+                cost.clone()
             } else {
                 key_file_keyslot_cost(&header, &version, pin)
             })
@@ -14588,7 +14603,7 @@ impl Builder<'_> {
                     .iter()
                     .map(|(n, v)| format!(" --new-{n}={}", shell_quote(v))),
             );
-            if let Some(n) = pin {
+            if let Some(n) = pin.or(tabbed.and_then(|(n, _)| n)) {
                 new_slice.push_str(&format!(" --key-slot={n}"));
             }
             let key_test = |key: &str, u: &str, opens: &str, not: &str| match pin {
@@ -14868,7 +14883,7 @@ impl Builder<'_> {
     }
 
     /// Whether some fstab line mounting the btrfs FS gives a `compress`
-    /// option (compress=, compress-force=).
+    /// option (compress=, compress-force=): not one whose subvolume was gone.
     fn btrfs_fstab_compresses(&self, fs: &Value) -> bool {
         let devs: Vec<&str> = fs
             .get("devices")
@@ -14878,7 +14893,8 @@ impl Builder<'_> {
             .filter_map(Value::as_str)
             .collect();
         self.layout.arr(&["storage", "fstab"]).iter().any(|e| {
-            s(e, "type").as_deref() == Some("btrfs")
+            may_mount_btrfs(e)
+                && !self.is_gone(e)
                 && s(e, "resolves_to").is_some_and(|d| devs.contains(&d.as_str()))
                 && s(e, "options").is_some_and(|o| {
                     o.split(',').any(|x| {
@@ -15227,12 +15243,18 @@ impl Builder<'_> {
     }
 
     /// The type of the filesystem fstab mounts `dir` (an absolute path) on:
-    /// its deepest mount at or above it.
+    /// its deepest mount at or above it.  As the line has it (`auto` too), but
+    /// for a btrfs's.
     fn fstab_type_of(&self, dir: &str) -> Option<String> {
         self.layout
             .arr(&["storage", "fstab"])
             .iter()
-            .filter_map(|e| Some((s(e, "file")?, s(e, "type")?)))
+            .filter(|e| !self.is_gone(e))
+            .filter_map(|e| {
+                let is_btrfs = mounts_btrfs(&self.layout.v, e);
+                let ty = is_btrfs.then(|| "btrfs".to_string());
+                Some((s(e, "file")?, ty.or_else(|| s(e, "type"))?))
+            })
             .filter(|(f, ty)| {
                 ty != "swap"
                     && (f == "/"

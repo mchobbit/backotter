@@ -1239,6 +1239,23 @@ class PoolFigures(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("storage.disks.0.partitions.0.content.heads", out)
 
+    def test_the_slot_of_crypttabs_key_file_from_before_its_record(self):
+        # 2026-12-25: a source's dump without the record, nothing to compare;
+        # one the restored system lacks, or has in another slot, counts.
+        def luks(d, *slot):
+            c = {"type": "crypto_LUKS"}
+            for n in slot:
+                c["crypttab_key_file"] = {"key_file": "/k", "slot": n}
+            d["storage"]["disks"] = [{"dev": "vda", "partitions": [{"dev": "vda1", "content": c}]}]
+            return d
+        rc, out = self.judge(luks(self.dump()), luks(self.dump(), 1))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("a field bko-holt began recording after the source's dump was made", out)
+        for dst in (luks(self.dump()), luks(self.dump(), 2)):
+            rc, out = self.judge(luks(self.dump(), 1), dst)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("content.crypttab_key_file.slot", out)
+
     def test_an_esp_images_format_goes_with_its_bytes(self):
         # 2026-12-18: an imaged ESP's esp_image_format (checksum, bytes
         # stored, clusters in use) describes the same bytes as esp_image,

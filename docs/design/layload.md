@@ -642,6 +642,11 @@ cover (audit cmds2-1, cmds2-7; load/unlisted.rs):
   - any line of a dump without backup sources, which can't tell, and one
     without `noauto` where none is of `/`, on ostree, on a system whose
     backup is its own tree, and off Linux.
+- A line that names a btrfs subvolume (`subvol=`, `subvolid=`) that the
+  source didn't have either (a deleted snapshot's, with `nofail`) isn't
+  mounted, with a Note: its mount would fail after the disks were written.
+  Only where the dump lists that btrfs's subvolumes, every one that was
+  mounted among them, and nothing of that btrfs was mounted there; never /.
 
 A btrfs whose superblock has `compress_zstd` while no compression property
 and no fstab `compress` option says so is mounted with
@@ -925,6 +930,20 @@ efivarfs bound in):
      image at `EFI/BOOT/BOOTX64.EFI`, a note says the copy won't boot by
      itself.
 5. UEFI boot entries (see "UEFI boot entries").
+6. Where step 4 ran `grub-install`, `update-grub` or `grub-mkconfig` (or
+   Fedora's `grub2-` ones), the files they made anew get their metadata back
+   (`bko-holt grub-meta`, `load/grubmeta.rs`).  A new file has the mode of
+   load's umask, root's owner and no ACLs or label of its own: MX's 0664
+   core.efi, grub.efi and load.cfg came back 0644.  `grub-meta keep`, before
+   the chroot, lists the mode, owner and extended attributes (SELinux label
+   and ACLs among them) of each regular file in /boot/grub or /boot/grub2 in
+   `RUN_DIR/grub-meta`.  `grub-meta back`, after the SELinux labels and
+   before the atimes are put back, sets what differs.  A stage run again uses
+   the first run's list, and a partition or restore stage removes it.  What
+   can't be put back is a warning.  A file the backup hadn't got keeps what
+   GRUB gave it, and contents and mtimes stay the new ones.  A rescue system
+   started again after a boot stage that stopped halfway has lost the list,
+   as it has the other things kept in `RUN_DIR`.
 
 On ABRoot (Vanilla OS 3, `boot.abroot`: docs/design/vanillaos.md) the
 stage runs none of 1 to 4 and no chroot.  The master grub.cfg on /boot,
@@ -2302,6 +2321,19 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   temporary key or whose passphrase is a key group's: a note each, no
   slot of it added.  A second recorded file on another slot: a note, no
   slot (one key file per container).
+- Where the dump recorded which slot crypttab's key file opens
+  (`content.crypttab_key_file`, holt-json.md; 2026-12-25), that file's
+  keyslot goes back with the source's number and cost: LUKS1 the recorded
+  iterations, LUKS2 that keyslot's KDF, memory, threads and time (or
+  iterations), and its PBKDF2's hash or else the volume key digest's, as
+  without the record.  The other keys keep out of its number as for a
+  recorded `key_files` slot, above: the temporary key takes the highest
+  other slot, the passphrase GRUB asks for (or `--key-file`'s) the lowest;
+  their costs stay as they were.  Where the source had that one slot only
+  and `--key-file` gives a key, that key has slot 0 and the file
+  cryptsetup's choice.  crypttab's `key-slot=` decides the numbers where it
+  is there.  With no record, or one that doesn't fit, all is as in the next
+  items: the cheapest keyslot's cost (LUKS1: a benchmark).
 - Every key file the boot stage gives a keyslot (crypttab's, the encrypt
   hook's, a recorded one) is read as the restored system reads it: each
   symbolic link on its path followed inside the restored tree, as a chroot
@@ -2361,7 +2393,7 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   header or loop file.
 - The restored keyslots of such a container (as on Manjaro's GRUB-read
   path, and the hook's without a recorded slot) aren't the source's slot
-  for slot (a recorded `key_files` slot is, above): without `--key-file`, slot 0 is
+  for slot (a recorded one is, above): without `--key-file`, slot 0 is
   empty once the temporary key is removed, slot 1 is the new passphrase
   (LUKS2: at the cost the rule above gives it on the GRUB-read path, else
   the source's first keyslot's; LUKS1: its PBKDF2

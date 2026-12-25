@@ -12,7 +12,7 @@ use super::make::{MADE_UP, USAGE, Words, Work, fs_uuid, made_guid, made_hex};
 use super::mountlist::MountRow;
 use super::tables::{FstabLine, InodeRow, Mounted};
 use super::{
-    Found, NotUnderstood, OpenKind, Whence, boot, btrfs, left, mkfs, refs, refuse, volumes,
+    Found, NotUnderstood, OpenKind, Whence, boot, btrfs, flow, left, mkfs, refs, refuse, volumes,
 };
 use crate::entry::show;
 use crate::report::Refusal;
@@ -1516,7 +1516,10 @@ fn excluded(facts: &Facts, mount: &str) -> &'static str {
 
 /// The same where no record counts the files that were there, and what to do.
 pub(super) fn why_empty(facts: &Facts, mount: &str) -> (String, &'static str) {
-    let why = excluded(facts, mount);
+    unknown(excluded(facts, mount))
+}
+
+fn unknown(why: &str) -> (String, &'static str) {
     let why = format!("{why}, and nothing shows whether there were any");
     (why, PERHAPS_LOST)
 }
@@ -1529,7 +1532,15 @@ fn without_files(work: &mut Work<'_>, name: &str, mount: &str, kind: &str) {
     let used = df_inodes(work, name).and_then(|r| r.used);
     let on = format!("{} ({})", work.called(name), show(mount.as_bytes()));
     let own = used.zip(inodes_of_none(kind));
-    let excluded = excluded(facts, mount);
+    let top = flow::on_top(work, name, mount);
+    let excluded = match top.filter(|_| !left::is_excluded(facts, mount)) {
+        Some(top) => format!(
+            "during the backup {} was {}, so the backup has no files of it",
+            show(mount.as_bytes()),
+            top.shown(mount)
+        ),
+        None => excluded(facts, mount).into(),
+    };
     let (why, risk) = match own {
         Some((used, (least, _))) if used <= least && left::was_read(facts, mount) => {
             let text = format!(
@@ -1553,7 +1564,7 @@ fn without_files(work: &mut Work<'_>, name: &str, mount: &str, kind: &str) {
             );
             (why, LOST)
         }
-        None => why_empty(facts, mount),
+        None => unknown(&excluded),
     };
     let words = Words {
         what: format!("{on} gets a new, empty file system"),

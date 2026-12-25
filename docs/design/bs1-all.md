@@ -277,7 +277,7 @@ NAME, "serial": SERIAL}}, "rows": [ROW...]}`. A row:
 | `waiting` | string | set aside, and why: the driver skips the row |
 | `notes` | string | |
 
-**Classifying the 36 bootstraps.** A bootstrap row runs when the driver can do
+**Classifying the 37 bootstraps.** A bootstrap row runs when the driver can do
 it end to end from the stick, a person typing a passphrase at a boot being the
 one exception (NEED-PASSPHRASE). Anything else a person must do, an input the
 farm doesn't have, support that isn't on main, or hardware only another

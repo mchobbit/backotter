@@ -208,7 +208,9 @@ na=0
 # not_applicable WHAT: a check that can say nothing here, told and counted
 # apart: neither passed nor failed.
 not_applicable() { say "  n/a   $1"; na=$((na + 1)); }
-trap drop_tree EXIT
+# drop_tree fails when a mount point the tree made stays (bs1-common): so
+# does the run then.
+trap 'drop_tree || exit 1' EXIT
 
 # The updaters stopped for this boot (SteamOS's also masked, in /run), then:
 # did one run since it started?
@@ -559,7 +561,9 @@ if is_ostree; then
     # First, so nothing stages a deployment while the rest is compared.
     hold_updates
     check "no updater ran since this boot" updaters_quiet
-    check "rpm-ostree's deployments are the baseline's: none staged or new" rpm_ostree_same
+    # openKylin has no rpm-ostree: its deployments are compared below
+    # (ostree admin status).
+    if ! is_openkylin; then check "rpm-ostree's deployments are the baseline's: none staged or new" rpm_ostree_same; fi
 elif is_abroot; then
     # First, so no upgrade writes the other root while the rest is compared.
     hold_updates
@@ -852,7 +856,33 @@ step "the restored tree before its first boot, as the restore found it"
 strict_found
 
 step "the layout, as the restored system sees it"
+# A mount point an earlier run's tree made in the physical root and left
+# there (ostree_mount_points: an earlier bs1-verify of this restore), gone
+# before the dump looks.  One recorded that is still there (not empty,
+# mounted on, not the directory made, or no way to tell): the physical
+# root may carry a harness's directory, and the comparisons after would
+# mean nothing.  Not the restore's fault, or not known to be: no RESULT
+# (bs1-list: "restored, not verified"), no verdict; once it's checked and
+# its record line deleted, bs1-verify runs again (a directory the restore
+# left is then the mount points' check's FAIL below).
+if is_ostree && ! tree_made_leftovers; then
+    die "a mount point an earlier run's tree recorded is still in the physical root (said above): this restore isn't checked, no RESULT; run bs1-verify again once it's checked and its record line deleted"
+fi
 check "bko-holt dump works" sh -c "'$BIN/bko-holt' dump --only-disk '$disk' >'$ATTEMPT/after.json'"
+# ostree (openKylin): the restored physical root lacks the mount points the
+# source's did (boot.ostree.mount_points_absent), no more and no fewer: a
+# directory load left in it (/data) would be in no other check, and the
+# tree here is laid out by it.  It stops here if not.
+if is_ostree && python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$ATTEMPT/after.json" 2>/dev/null; then
+    if why=$(ostree_absent_same "$RUN/layout.json" "$ATTEMPT/after.json"); then
+        say "  ok    the restored physical root lacks the mount points the source's did: $why"
+    else
+        say "  FAIL  the restored physical root's mount points aren't the source's: $why"
+        fails=$((fails + 1))
+        echo "FAIL: $fails checks (stopped at the physical root's mount points)" >"$ATTEMPT/RESULT"
+        die "the restored physical root's mount points aren't the source's: $why"
+    fi
+fi
 # FreeBSD: an ESP the backup kept as its image (not mounted, so not in the
 # files: GhostBSD's stock layout) came back byte for byte.
 if [[ -n $FREEBSD ]] && grep -q '"esp_image"' "$RUN/layout.json"; then
@@ -931,8 +961,21 @@ if is_ostree; then
     }
     no_boot_counter() { ! grep '^grubenv boot_counter=' "$O/deployments.txt"; }
     at_latest() { grep -x 'bootupctl At latest version' "$O/deployments.txt"; }
+    # openKylin (docs/design/openkylin-custom.md, section 8.2): / is the
+    # booted deployment's directory on the physical root, of the baseline's
+    # type (its record's rootfs); no rpm-ostree, composefs or bootupd.
+    okylin_root() {
+        local want
+        want="$(sed -n 's/^rootfs //p' "$B/deployments.txt") /$(sed -n 's/^booted //p' "$O/deployments.txt")"
+        echo "/: $(findmnt -rno FSTYPE,FSROOT /), want $want"
+        [[ $want != " /"* && $want != "- /"* && $(findmnt -rno FSTYPE,FSROOT /) == "$want" ]]
+    }
     check "the booted deployment is the baseline's, checksum and serial: $(sed -n 's/^booted //p' "$O/deployments.txt")" same booted
-    check "/ is a composefs overlay" test "$(findmnt -no FSTYPE,SOURCE /)" == "overlay composefs"
+    if is_openkylin; then
+        check "/ is the booted deployment on the physical root, of the baseline's type" okylin_root
+    else
+        check "/ is a composefs overlay" test "$(findmnt -no FSTYPE,SOURCE /)" == "overlay composefs"
+    fi
     check "SELinux is as before: $(sed -n 's/^selinux //p' "$O/deployments.txt")" same selinux
     check "ostree admin status is the baseline's: deployments, order, pins" same status
     check "the deployments and their hostnames are the baseline's" same deployment
@@ -943,9 +986,11 @@ if is_ostree; then
     check "the deployment roots' flags (lsattr -d) are the baseline's" same lsattr
     check "each btrfs filesystem uses at most 5% more than before" space_within
     check "ostree fsck passes (every object's checksum)" sh -c "ostree fsck >'$O/fsck.txt' 2>&1"
-    check "rpm-ostree status works" rpm-ostree status
-    check "bootupctl status says At latest version" at_latest
-    check "bootupd-state.json is the baseline's" same bootupd-state
+    if ! is_openkylin; then
+        check "rpm-ostree status works" rpm-ostree status
+        check "bootupctl status says At latest version" at_latest
+        check "bootupd-state.json is the baseline's" same bootupd-state
+    fi
     check "grubenv has no boot_counter" no_boot_counter
 fi
 
@@ -1066,6 +1111,10 @@ fi
 
 say "$strict_out"
 say "$layout_out"
+# ostree: the tree's mount points the physical root lacks taken away
+# again (drop_tree; at the exit too, but the result must count it).
+if is_ostree; then check "the tree's mount points are gone from the physical root again" drop_tree; fi
+
 if [[ $fails -eq 0 ]]; then r=PASS; else r="FAIL: $fails checks"; fi
 [[ $na -eq 0 ]] || r+=" ($na not applicable, NOT checked: see n/a in verify.log)"
 echo "$r" >"$ATTEMPT/RESULT"

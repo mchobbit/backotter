@@ -370,6 +370,14 @@ deepin_hold_rollback() {
 # overlay, and the physical root, fstab's /, is at /sysroot
 # (docs/design/bazzite.md).  deepin isn't one (is_deepin, above).
 is_ostree() { [[ -e /run/ostree-booted ]] && ! is_deepin; }
+# openKylin (docs/design/openkylin-custom.md, section 8.2): ostree without
+# Fedora's rpm-ostree, composefs, SELinux and bootupd; its / is the booted
+# deployment's directory of the physical root.  bs1-ostree's is_openkylin
+# is the same test.
+is_openkylin() {
+    is_ostree || return 1
+    [[ $(. /etc/os-release 2>/dev/null && echo "${ID:-}") == openkylin ]]
+}
 # An ABRoot system (Vanilla OS: docs/design/vanillaos.md), by ABRoot's own
 # marker as bko-holt dump finds it: two roots, / the present one, read-only,
 # with an overlay on /etc whose upper is in /var/lib/abroot/etc/LABEL; the
@@ -953,7 +961,7 @@ truenas_esps() {
 # whose log needed a replay is of a throwaway snapshot (bko-holt ro-mount),
 # not of its device: that snapshot's origin counts, by its number.
 check_coverage() {
-    local mounted devnos name kname devno fs uuid target src
+    local mounted devnos name kname devno fs uuid target src kb
     mounted=$(findmnt -rno SOURCE | sed 's/\[.*//')
     devnos=$(findmnt -rno MAJ:MIN)
     while read -r target src; do
@@ -988,8 +996,43 @@ for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []:
             say "$name (vfat ${uuid:-with no volume ID}) isn't mounted: it is TrueNAS's ESP, which only its grub-install mounts; not backed up, so bko-holt dump must list it in boot.truenas (checked with the dump): the restore formats it with that volume ID and its grub-install makes it again"
             continue
         fi
+        if [[ -z ${2:-} ]] && kb=$(kylin_backup_dev) && [[ $(realpath -e "$name" 2>/dev/null) == "$kb" ]]; then
+            say "$name ($fs) isn't mounted: it is openKylin's noauto /backup, which bko-holt dump lists with a read-only mount hint; the tree mounts it so (kylin_backup_hinted)"
+            continue
+        fi
         die "$name ($fs) isn't mounted, so it wouldn't be backed up"
     done < <(lsblk -lnpo NAME,KNAME,MAJ:MIN,FSTYPE "/dev/$1")
+}
+
+# openKylin's /backup (docs/design/openkylin.md, "bko-holt support"; the
+# user's decision, 2026-12-13): the backup LV (ext4 KYLIN-BACKUP) fstab
+# mounts noauto, so nothing has it mounted.  bko-holt dump lists it in
+# backup_sources with a read-only mount hint, as ABRoot's init LV.
+# kylin_backup_dev: on openKylin, the device fstab mounts noauto at /backup
+# (its /dev/dm-N), else nothing and false.
+kylin_backup_dev() {
+    local id dev
+    id=$(. /etc/os-release 2>/dev/null && echo "${ID:-}") || return 1
+    [[ $id == openkylin ]] || return 1
+    findmnt -s -rno OPTIONS /backup 2>/dev/null | tr ',' '\n' | grep -qx noauto || return 1
+    dev=$(findmnt -s -e -rno SOURCE /backup 2>/dev/null) && [[ -n $dev ]] || return 1
+    realpath -e "$dev" 2>/dev/null
+}
+# kylin_backup_hinted DISK LAYOUT: that /backup, when nothing mounts it,
+# mounted read-only under RO_MOUNTS as LAYOUT's mount hint says
+# (mount_hints), for the room count and the tree; a layout without the hint
+# (a bko-holt from before it) stops the run.  Nothing elsewhere, nor when
+# /backup is mounted (it is backed up as it is then).  Called on ostree
+# only (openKylin's is), at the top level: bs1-backup's openKylin step,
+# before space_in_use, and make_tree (mount_hints and must print, and a die
+# in a $(...) would end only the substitution).
+kylin_backup_hinted() {
+    local kb
+    kb=$(kylin_backup_dev) || return 0
+    findmnt -rn /backup >/dev/null && return 0
+    mount_hints "$@"
+    findmnt -rn "$RO_MOUNTS/backup" >/dev/null ||
+        die "openKylin's /backup ($kb) isn't mounted, and $2 has no mount hint for it (a bko-holt dump from before 2026-12-13?), so it wouldn't be backed up"
 }
 
 # mount_hints DISK LAYOUT: each filesystem on DISK that LAYOUT's
@@ -1027,6 +1070,178 @@ for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []:
             must "$BIN/bko-holt" "${mid[@]}" "$RO_MOUNTS$path"
         fi
     done <<<"$list"
+}
+
+# openKylin's physical root (docs/design/openkylin.md, "bko-holt support",
+# "Mount points the physical root lacks"): fstab mounts /data on the
+# deployment's root, and the physical root (the root LV, the tree's /) has
+# no data directory (kylin-os-installer makes it in the deployment only;
+# /backup's it makes in both).  bko-holt dump lists such paths in
+# boot.ostree.mount_points_absent; load mounts there for the restore and
+# removes the directory after, so the restored root is the source's.
+# ostree_mount_points LAYOUT: each one made in the running physical root
+# (storage.physical_root, /sysroot), its parent's times put back, for the
+# tree's bind to land on; TREE_MADE names them, and drop_tree takes them
+# away again (times kept), as rawpart_stage's.  Nothing for a layout that
+# lists none, nor where the directory is there already.  Each one made is
+# recorded in $RUN/TREE_MADE_FILE (its path and tree_made_id), before
+# anything is bound on it, so that one a run couldn't take away (a die
+# between, a bind left on it) is the next run's to remove, or to stop on
+# (tree_made_leftovers); drop_tree takes its line out when it's gone.
+TREE_MADE=''
+TREE_MADE_FILE=tree-made.tsv
+# tree_made_id DIR: what tells the directory ostree_mount_points made from
+# another at its path: its inode and birth time to the nanosecond (stat's
+# %i:%.9W), so an inode used again within the second still tells.  Both
+# stay across a reboot and a write into it; its device number (a dm minor)
+# and ctime don't.  Where the file system keeps no birth time (ext4 with
+# 128-byte inodes, no statx) it is ino:0.000000000, and an rmdir and a
+# mkdir there may get the same inode back: a stranger at the path would
+# match.  tree_made_leftovers never removes on such an id (TREE_MADE_ID_RE
+# is the form; 10d2176c's records were %d:%i:%Z, which it can't read).
+tree_made_id() { stat -c '%i:%.9W' "$1"; }
+TREE_MADE_ID_RE='^[0-9]+:[0-9]+\.[0-9]{9}$'
+ostree_mount_points() {
+    local phys list p d up ref id
+    list=$(python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+o = (d.get("boot") or {}).get("ostree") or {}
+ps = [p for p in o.get("mount_points_absent") or [] if isinstance(p, str)]
+if ps:
+    phys = (d.get("storage") or {}).get("physical_root")
+    if not isinstance(phys, str) or not phys.startswith("/"):
+        sys.exit("boot.ostree.mount_points_absent, and no storage.physical_root")
+    for p in ps:
+        if not p.startswith("/") or p == "/" or any(c.isspace() for c in p + phys) or ".." in p.split("/"):
+            sys.exit("boot.ostree.mount_points_absent: %r" % p)
+        print(phys.rstrip("/") + "\t" + p)' "$1") || die "can't read boot.ostree.mount_points_absent in $1"
+    while IFS=$'\t' read -r phys p; do
+        [[ -n $p ]] || continue
+        d=$phys$p
+        [[ -d $d ]] && continue
+        [[ ! -e $d && ! -L $d ]] || die "$d is there and isn't a directory"
+        [[ -n ${RUN:-} && -d ${RUN:-} ]] || die "no run directory to record $d in"
+        up=${d%/*}
+        [[ -d $up ]] || die "$up isn't there to make $d in"
+        ref=$(mktemp) || die "no temporary file"
+        touch -r "$up" "$ref" || { rm -f "$ref"; die "can't read $up's times"; }
+        if ! mkdir -m 755 "$d"; then rm -f "$ref"; die "can't make $d, the mount point $p the physical root lacks"; fi
+        TREE_MADE="$d${TREE_MADE:+ $TREE_MADE}"
+        if ! id=$(tree_made_id "$d") || ! printf '%s\t%s\n' "$d" "$id" >>"$RUN/$TREE_MADE_FILE"; then
+            rm -f "$ref"; die "can't record $d in $RUN/$TREE_MADE_FILE"
+        fi
+        if ! touch -c -r "$ref" "$up"; then rm -f "$ref"; die "can't put $up's times back after making $d"; fi
+        rm -f "$ref"
+        say "made $d for the tree: the physical root has no $p (boot.ostree.mount_points_absent); taken away again after"
+    done <<<"$list"
+}
+
+# ostree_absent_same BEFORE AFTER: whether two layouts' physical roots lack
+# the same mount points (boot.ostree.mount_points_absent, none when it
+# isn't there): the backup's and the restored system's own (bs1-verify).
+# Prints them (both, when they differ); status 1 when they differ or one
+# can't be read.
+ostree_absent_same() {
+    python3 -c '
+import json, sys
+def absent(f):
+    o = (json.load(open(f)).get("boot") or {}).get("ostree") or {}
+    v = o.get("mount_points_absent") or []
+    if not isinstance(v, list) or not all(isinstance(p, str) for p in v):
+        sys.exit("%s: boot.ostree.mount_points_absent isn'"'"'t a list of paths" % f)
+    return sorted(set(v))
+b, a = absent(sys.argv[1]), absent(sys.argv[2])
+say = lambda v: ", ".join(v) or "none"
+if a == b:
+    print(say(a))
+else:
+    print("the source'"'"'s lacks %s, the restored one %s" % (say(b), say(a)))
+    sys.exit(1)' "$1" "$2" 2>&1
+}
+
+# rmdir_times_kept DIR: DIR removed (rmdir: only an empty directory), its
+# parent's atime and mtime put back.  Status 1 if it stays, 2 if it went but
+# the parent's times couldn't be put back.
+rmdir_times_kept() {
+    local up=${1%/*} ref rc=0
+    ref=$(mktemp) || return 1
+    if ! touch -r "$up" "$ref"; then rm -f "$ref"; return 1; fi
+    if ! rmdir "$1"; then rm -f "$ref"; return 1; fi
+    touch -c -r "$ref" "$up" || rc=2
+    rm -f "$ref"
+    return "$rc"
+}
+
+# tree_made_forget DIR: DIR's line out of $RUN/TREE_MADE_FILE (the file
+# gone with its last line).
+tree_made_forget() {
+    local f=${RUN:-}/$TREE_MADE_FILE rest
+    [[ -n ${RUN:-} && -f $f ]] || return 0
+    rest=$(awk -F'\t' -v d="$1" '$1 != d' "$f") || return 1
+    if [[ -n $rest ]]; then printf '%s\n' "$rest" >"$f"; else rm -f "$f"; fi
+}
+
+# tree_made_leftovers: what an earlier run of this distro's
+# ostree_mount_points made and its drop_tree couldn't take away
+# ($RUNS/DISTRO-STAMP/TREE_MADE_FILE, DISTRO this system's distro_name, as
+# bs1-backup names its runs: another OS's record is never this disk's).
+# Each that is still the directory made (tree_made_id as recorded, a birth
+# time known), empty and not a mount point is removed, its parent's times
+# put back, and said; one gone is only taken off the record (said if its
+# record is in an old form).  Any other that is still there stays, stays
+# recorded and is said, FAILED, naming the record file and the line to
+# delete by hand once the directory is checked (and removed): one not
+# empty or mounted on, one that isn't the directory made (another inode or
+# birth time, or not a directory), one whose record has no birth time
+# (ino:0, tree_made_id) or is in an old form (10d2176c's %d:%i:%Z).
+# Status 1 then: the physical root still carries a directory a harness
+# made, or one that may be, so the dump would list its path as there
+# (boot.ostree.mount_points_absent) and neither a backup nor a verify of
+# it means anything.
+tree_made_leftovers() {
+    local f d id now keep rc by bad=0 name why
+    name=$(distro_name)
+    for f in "$RUNS"/*/"$TREE_MADE_FILE"; do
+        [[ -f $f ]] || continue
+        by=${f%/*}; by=${by##*/}
+        [[ $by =~ ^(.+)-[0-9]{8}-[0-9]{6}$ && ${BASH_REMATCH[1]} == "$name" ]] || continue
+        keep=''
+        while IFS=$'\t' read -r d id; do
+            [[ -n $d ]] || continue
+            if [[ ! -e $d && ! -L $d ]]; then
+                [[ $id =~ $TREE_MADE_ID_RE ]] ||
+                    say "$d, recorded by $by's tree in an old form ($id, not inode:birth), is gone: its line dropped from $f"
+                continue
+            fi
+            why=''
+            if [[ ! $id =~ $TREE_MADE_ID_RE ]]; then
+                why="recorded by $by's tree in an old form ($id, not inode:birth), is there: nothing tells it's the directory made"
+            elif [[ ! -d $d || -L $d ]]; then
+                why="which $by's tree made, is there but isn't a directory"
+            elif mountpoint -q "$d"; then
+                why="which $by's tree made, is mounted on"
+            else
+                now=$(tree_made_id "$d" 2>/dev/null) || now=unknown
+                if [[ $now != "$id" ]]; then
+                    why="which $by's tree made (inode:birth $id), is another directory now ($now)"
+                elif [[ ${id#*:} =~ ^0\.0+$ ]]; then
+                    why="which $by's tree made, has no birth time on record ($id): a directory made again there may have its inode, so it isn't removed"
+                else
+                    rc=0; rmdir_times_kept "$d" || rc=$?
+                    case $rc in
+                        0) say "removed $d, left by $by's tree (boot.ostree.mount_points_absent), its parent's times kept"; continue ;;
+                        2) say "removed $d, left by $by's tree, but its parent's times couldn't be put back"; continue ;;
+                        *) why="which $by's tree made, isn't empty" ;;
+                    esac
+                fi
+            fi
+            say "FAILED: $d, $why; left as it is, still recorded: check $d (and remove it if a run made it), then delete its line from $f by hand"
+            keep+="$d"$'\t'"$id"$'\n'; bad=1
+        done <"$f"
+        if [[ -n $keep ]]; then printf '%s' "$keep" >"$f"; else rm -f "$f"; fi
+    done
+    [[ $bad -eq 0 ]]
 }
 
 # Filesystems the backup's tree had that the restored system doesn't mount
@@ -1220,7 +1435,9 @@ make_tree() {
     findmnt -rn "$TREE" >/dev/null && die "$TREE is already mounted"
     if is_puppy || is_easyos; then puppy_scratch "$RO_MOUNTS"; fi
     if is_abroot || is_steamos || is_puppy || is_easyos; then mount_hints "$@"; fi
+    if is_ostree; then kylin_backup_hinted "$@"; fi
     list=$(internal_mounts "$@") || die "can't tell which filesystems to back up"
+    if is_ostree; then ostree_mount_points "$2"; fi
     if [[ -n ${TREE_BASELINE:-} ]] && ! { is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy || is_easyos; }; then
         mount_unlisted "$1" "$TREE_BASELINE" "$list"
         [[ -z $UNLISTED ]] || list=$(printf '%s\n%s' "$list" "$UNLISTED" | LC_ALL=C sort)
@@ -1252,10 +1469,22 @@ make_tree() {
 }
 
 drop_tree() {
-    local m
+    local m left bad rc
     if findmnt -rn "$TREE" >/dev/null; then umount --recursive "$TREE"; fi
     # mount_hints' read-only mounts, deepest first.
     findmnt -rno TARGET | awk -v r="$RO_MOUNTS/" 'index($0, r) == 1' | LC_ALL=C sort -r | while read -r m; do umount "$m"; done
+    # ostree_mount_points' directories, once nothing is bound on them,
+    # deepest (last made) first, each parent's times put back; one that
+    # won't go (a bind left on it) stays named for the next call, and
+    # recorded for the next run (tree_made_leftovers).
+    left='' bad=''
+    for m in ${TREE_MADE:-}; do
+        rc=0; rmdir_times_kept "$m" || rc=$?
+        if [[ $rc -eq 1 ]]; then left="${left:+$left }$m"; continue; fi
+        [[ $rc -eq 0 ]] || bad="${bad:+$bad, }${m%/*} (after removing $m)"
+        tree_made_forget "$m" || bad="${bad:+$bad, }$m's record line"
+    done
+    TREE_MADE=$left
     # Puppy: puppy_scratch's tmpfs at RO_MOUNTS, emptied above, and the two
     # mount points, out of the save layer's /run again (EasyOS: its
     # session's /run).
@@ -1266,6 +1495,13 @@ drop_tree() {
         done
     fi
     sync
+    # Status 1, said, if one of ostree_mount_points' is left (the next run
+    # removes it if empty and as made, and stops otherwise:
+    # tree_made_leftovers) or its parent's times
+    # weren't put back.
+    [[ -z $TREE_MADE ]] || say "FAILED: the tree's mount points $TREE_MADE are left in the physical root (recorded in ${RUN:-?}/$TREE_MADE_FILE: the next run removes them if empty and as made, and stops otherwise)"
+    [[ -z $bad ]] || say "FAILED: times not put back or not recorded: $bad"
+    [[ -z $TREE_MADE && -z $bad ]]
 }
 
 # Raw partitions (docs/design/gnome-os.md, "Raw GPT partitions in load": a

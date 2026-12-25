@@ -949,6 +949,219 @@ class PearosChurn(unittest.TestCase):
         self.assertIn(f"added: {self.LOGS}/2026-12-12T06_10_42_456Z-debug-0.log", out)
 
 
+class OpenkylinChurn(unittest.TestCase):
+    """openKylin 3.0 SP1's restored boot (the A100, BackShot1
+    openkylin-3.0-20261220-183353): the default deployment's /etc and
+    /var/lib overlay uppers matched as etc/ and var/, data/root as root/, the
+    overlays' work/work scratch; ostree-maintain's system-ovl.conf, kaiming's
+    files and a few /etc ones the same bytes again; kare-copy-config.sh's cups
+    links made again with the same target; a few with other bytes, the same
+    mode and owner.  The usr upper, the lower layers and the rollback
+    deployment's overlay directory are held, and nothing of it applies
+    without system-ovl.conf.  The uppers are those of system-ovl.conf's
+    Mode (here maintain, the A100's), recorded in the manifest; the other
+    mode's are held, and with no mode known on both sides none is mapped."""
+
+    C = "ad3fdfa781884d9f210df086aec21e8e16ce20f0b719307d07f2745b536ea85b"
+    DEP = f"ostree/deploy/openkylin/deploy/{C}.1"
+    OVL = f"ostree/pkgs/ovl-{C}.1"
+    ROLLBACK = f"ostree/pkgs/ovl-{C}.0"
+    MODE, OTHER = "maintain", "normal"
+    ETC = f"{OVL}/etc-ovl/etc-tmpupper"
+    VAR = f"{OVL}/var-ovl/var-tmpupper/lib"
+    OTHER_ETC = f"{OVL}/etc-ovl/etc-upper"
+    OTHER_VAR = f"{OVL}/var-ovl/var-upper/lib"
+    CUPS = "var/opt/system/lib/cups/backend/beh"
+    BOOT_ID = "var/opt/kaiming/info/last_deferred_cleanup_boot_id"
+    AUDIO = "data/root/.log/ukui-volume-control/log/2026-12-20_audio-service.log"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, f"{self.DEP}/usr/lib/os-release", "ID=openkylin\n")
+        put(self.root, f"{self.DEP}/invaild path", "test")
+        put(self.root, f"{self.DEP}/.log/ukui-biometric-uniauth.log", "start\n")
+        put(self.root, "ostree/pkgs/system-ovl.conf", f"[Info]\nMode=x\n\n[General]\nMode={self.MODE}\nNextMode={self.MODE}\n")
+        put(self.root, f"{self.ETC}/resolv.dnsmasq.conf", "nameserver 127.0.0.1\n")
+        put(self.root, f"{self.ETC}/kylin-config/user.db", "db1")
+        put(self.root, f"{self.ETC}/passwd", "root:x:0:0::/root:/bin/bash\n")
+        put(self.root, f"{self.OTHER_ETC}/hostname", "a100\n")
+        put(self.root, f"{self.OTHER_ETC}/cups/printers.conf", "p1\n")
+        put(self.root, f"{self.OTHER_VAR}/dpkg/status", "Package: a\n")
+        put(self.root, f"{self.OVL}/etc-ovl/etc-work/work/#d9")
+        put(self.root, f"{self.VAR}/lightdm/.cache/ukui-greeter.conf", "a\n")
+        (self.root / f"{self.OVL}/var-ovl/var-work/lib/work").mkdir(parents=True)
+        put(self.root, f"{self.OVL}/usr-ovl/usr-tmpupper/share/x", "x\n")
+        put(self.root, f"{self.ROLLBACK}/etc-ovl/etc-tmpupper/resolv.dnsmasq.conf", "nameserver 127.0.0.1\n")
+        put(self.root, "var/opt/kaiming/packages", "pkgs\n")
+        put(self.root, self.BOOT_ID, "2c123eab-73f9-42ca-8a7d-c5e358f69e7b")
+        put(self.root, self.AUDIO, "one\n")
+        (self.root / "data/root/.config/pulse").mkdir(parents=True)
+        (self.root / self.CUPS).parent.mkdir(parents=True)
+        os.symlink("/usr/lib/cups/backend/beh", self.root / self.CUPS)
+        os.utime(self.root / self.CUPS, (1, 1), follow_symlinks=False)
+
+    compare = SlackwareChurn.compare
+    touch = SlackwareChurn.touch
+
+    def relink(self, target="/usr/lib/cups/backend/beh"):
+        link = self.root / self.CUPS
+        link.unlink()
+        os.symlink(target, link)
+        t = time.time() + 100
+        os.utime(link, (t, t), follow_symlinks=False)
+
+    def boot(self):
+        if (self.root / "ostree/pkgs/system-ovl.conf").exists():
+            self.touch("ostree/pkgs/system-ovl.conf")
+        self.touch(f"{self.DEP}/invaild path")
+        self.touch(f"{self.DEP}/.log/ukui-biometric-uniauth.log", "start\nstart\n")
+        self.touch(f"{self.ETC}/resolv.dnsmasq.conf")
+        self.touch(f"{self.ETC}/kylin-config/user.db", "db2")
+        (self.root / f"{self.OVL}/etc-ovl/etc-work/work/#d9").unlink()
+        self.touch(f"{self.VAR}/lightdm/.cache/ukui-greeter.conf", "b\n")
+        put(self.root, f"{self.VAR}/smartmontools/state~", "s\n")
+        put(self.root, "data/root/.config/pulse/cookie", "c\n")
+        self.touch("var/opt/kaiming/packages")
+        self.touch(self.BOOT_ID, "13887524-e3e8-4e96-b1bf-195e239c25f7")
+        self.touch(self.AUDIO, "one\ntwo\n")
+        put(self.root, "data/root/.log/ukui-volume-control/log/2026-12-21_audio-service.log", "three\n")
+        self.relink()
+
+    def test_a_boot(self):
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"openKylin: the default deployment's {self.MODE} mode overlay uppers ({self.ETC} {os.path.dirname(self.VAR)}) "
+                      "matched as etc/ and var/", out)
+        for label in ("missing", "added", "changed"):
+            self.assertRegex(out, rf"\n{label}: [1-9][0-9]*, of which unexpected: 0\n")
+
+    def held(self, change, line):
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"\n{line}\n", out)
+        return out
+
+    def test_same_bytes_only(self):
+        self.held(lambda: self.touch(f"{self.ETC}/resolv.dnsmasq.conf", "nameserver 1.1.1.1\n"),
+                  f"changed: {self.ETC}/resolv.dnsmasq.conf")
+        self.held(lambda: self.touch("ostree/pkgs/system-ovl.conf", "[General]\nMode=normal\n"),
+                  "changed: ostree/pkgs/system-ovl.conf")
+        self.held(lambda: self.touch(f"{self.DEP}/invaild path", "other"), f"changed: {self.DEP}/invaild path")
+
+    def test_cups_links_keep_their_target_and_type(self):
+        self.held(lambda: self.relink("/usr/lib/cups/backend/other"), f"changed: {self.CUPS}")
+
+        def as_file():
+            (self.root / self.CUPS).unlink()
+            put(self.root, self.CUPS, "/usr/lib/cups/backend/beh")
+        self.held(as_file, f"changed: {self.CUPS}")
+
+    def test_changed_ones_keep_mode_and_owner(self):
+        self.held(lambda: (self.touch(self.BOOT_ID, "x"), os.chmod(self.root / self.BOOT_ID, 0o600)), f"changed: {self.BOOT_ID} (mode 0o100644 -> 0o100600)")
+        self.held(lambda: os.chmod(self.root / self.ETC / "kylin-config/user.db", 0o600), f"changed: {self.ETC}/kylin-config/user.db (mode 0o100644 -> 0o100600)")
+
+    def test_own_lists_dont_excuse_loss(self):
+        self.held(lambda: (self.root / self.BOOT_ID).unlink(), f"missing: {self.BOOT_ID}")
+        self.held(lambda: (self.root / self.CUPS).unlink(), f"missing: {self.CUPS}")
+
+    def test_etc_upper_takes_the_lists_for_etc_only(self):
+        self.held(lambda: self.touch(f"{self.ETC}/passwd", "root:x:0:0::/root:/bin/sh\n"), f"changed: {self.ETC}/passwd")
+
+    def test_other_layers_are_held(self):
+        self.held(lambda: self.touch(f"{self.OVL}/usr-ovl/usr-tmpupper/share/x", "y\n"), f"changed: {self.OVL}/usr-ovl/usr-tmpupper/share/x")
+        self.held(lambda: self.touch(f"{self.OTHER_ETC}/hostname", "b100\n"), f"changed: {self.OTHER_ETC}/hostname")
+        self.held(lambda: self.touch(f"{self.ROLLBACK}/etc-ovl/etc-tmpupper/resolv.dnsmasq.conf"),
+                  f"changed: {self.ROLLBACK}/etc-ovl/etc-tmpupper/resolv.dnsmasq.conf")
+        self.held(lambda: put(self.root, f"{self.ROLLBACK}/etc-ovl/etc-work/work/#e1"), f"added: {self.ROLLBACK}/etc-ovl/etc-work/work/#e1")
+
+    def test_mode_row(self):
+        a = self.t / "a.tsv"
+        with mock.patch.object(M, "xattrs", lambda p: "-"):
+            M.write(str(self.root), str(a))
+        self.assertEqual(M.read_openkylin_mode(str(a)), self.MODE)
+        rows, _ = M.read(str(a))
+        self.assertNotIn(M.OPENKYLIN_MODE, rows)
+        self.assertIn("ostree/pkgs/system-ovl.conf", rows)
+
+    def test_other_modes_uppers_are_held(self):
+        # The other mode's upper: pending data (a failed switch's tmpupper)
+        # or the user's saved state, never a boot's churn.
+        self.held(lambda: (self.boot(), (self.root / self.OTHER_VAR / "dpkg/status").unlink()),
+                  f"missing: {self.OTHER_VAR}/dpkg/status")
+        self.held(lambda: self.touch(f"{self.OTHER_ETC}/cups/printers.conf", "p2\n"), f"changed: {self.OTHER_ETC}/cups/printers.conf")
+
+    def set_mode(self, mode):
+        self.touch("ostree/pkgs/system-ovl.conf", f"[General]\nMode={mode}\nNextMode={mode}\n")
+
+    def test_a_mode_switch_maps_no_upper(self):
+        out = self.held(lambda: (self.boot(), self.set_mode(self.OTHER)), f"changed: {self.ETC}/kylin-config/user.db")
+        self.assertIn(f"openKylin: the overlays' mode (system-ovl.conf's Mode) {self.MODE} before, {self.OTHER} after, "
+                      "so no upper matched as etc/ or var/", out)
+        self.assertIn(f"\nadded: {self.VAR}/smartmontools/state~\n", out)
+
+    def compare_rows(self, change, old_row=False, new_row=True):
+        """compare, with the baseline's or the restored side's mode row
+        taken out (a manifest written before it)."""
+        a, b = self.t / "a.tsv", self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", lambda p: "-"):
+            M.write(str(self.root), str(a))
+            change()
+            M.write(str(self.root), str(b))
+        for path, keep in ((a, old_row), (b, new_row)):
+            if not keep:
+                lines = path.read_text().splitlines(keepends=True)
+                path.write_text("".join(ln for ln in lines if not ln.startswith(M.OPENKYLIN_MODE + "\t")))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b))
+        return rc, buf.getvalue()
+
+    def test_a_baseline_without_the_row(self):
+        # The restored side's row stands for the baseline's where
+        # system-ovl.conf has the baseline's bytes (the A100's run).
+        rc, out = self.compare_rows(self.boot)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"the default deployment's {self.MODE} mode overlay uppers", out)
+
+    def test_a_baseline_without_the_row_and_other_bytes(self):
+        # No mode is known for the baseline, and no upper is mapped.
+        rc, out = self.compare_rows(lambda: (self.boot(), self.touch("ostree/pkgs/system-ovl.conf",
+                                                                       f"[General]\nMode={self.MODE}\n# other\n")))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"\nchanged: {self.ETC}/kylin-config/user.db\n", out)
+        self.assertIn(f"mode (system-ovl.conf's Mode) unknown before, {self.MODE} after", out)
+
+    def test_no_row_on_either_side(self):
+        rc, out = self.compare_rows(self.boot, new_row=False)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("mode (system-ovl.conf's Mode) unknown before, unknown after", out)
+        self.assertIn(f"\nchanged: {self.ETC}/kylin-config/user.db\n", out)
+
+    def test_not_openkylin(self):
+        (self.root / "ostree/pkgs/system-ovl.conf").unlink()
+        out = self.held(self.boot, f"changed: {self.CUPS}")
+        self.assertNotIn("openKylin", out)
+        self.assertIn(f"\nchanged: {self.ETC}/resolv.dnsmasq.conf\n", out)
+        self.assertIn(f"\nmissing: {self.OVL}/etc-ovl/etc-work/work/#d9\n", out)
+        self.assertIn(f"\nchanged: {self.AUDIO}\n", out)
+
+
+class OpenkylinUserModeChurn(OpenkylinChurn):
+    """OpenkylinChurn on an install past its preinstall stage, booted in
+    user mode (system-ovl.conf Mode=normal: system-layer's [etc-N] and
+    [var.lib-N]): the live uppers are etc-ovl/etc-upper and
+    var-ovl/var-upper/lib; the tmpupper, emptied when maintain mode was
+    left, or holding what a failed switch didn't save, is held."""
+
+    MODE, OTHER = "normal", "maintain"
+    ETC = f"{OpenkylinChurn.OVL}/etc-ovl/etc-upper"
+    VAR = f"{OpenkylinChurn.OVL}/var-ovl/var-upper/lib"
+    OTHER_ETC = f"{OpenkylinChurn.OVL}/etc-ovl/etc-tmpupper"
+    OTHER_VAR = f"{OpenkylinChurn.OVL}/var-ovl/var-tmpupper/lib"
+
+
 class PclinuxosChurn(unittest.TestCase):
     """PCLinuxOS's boot (a plain reboot of the pclinuxos guest in runlevel 5,
     2026-12-03): mandrake_everytime's etc/issue, issue.net and boot/config

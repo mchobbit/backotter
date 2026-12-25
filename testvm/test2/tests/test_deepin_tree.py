@@ -250,7 +250,7 @@ class Wiring(Tree):
 
         def run(root):
             r = subprocess.run(["bash", "-c", f"""set -euo pipefail
-mp={root} root=/dev/r fstab_file={root}/etc/fstab legacy_root=
+mp={root} root=/dev/r fstab_file={root}/etc/fstab legacy_root= ostree_dep=
 {line}
 subvol_opts() {{ cat >/dev/null; }}
 resolve() {{ [[ $1 == UUID=* ]] && echo "/dev/${{1#UUID=}}"; }}

@@ -169,7 +169,12 @@ class Drive(unittest.TestCase):
         self.assertNotIn("umount", arm)
         fn = src[src.index("\nreboot_host() {"):]
         fn = fn[:fn.index("\n}\n")]
-        self.assertLess(fn.index('<"$here/bs1-release" || die'), fn.index('on_host "$1"'))
+        # A drive not let go stops it before the reboot: unrestarted dies
+        # (after kylin_other's UNARM, if any; SteamOS passes none).
+        self.assertLess(fn.index('<"$here/bs1-release" || unrestarted "${2:-}" '), fn.index('on_host "$1"'))
+        un = src[src.index("\nunrestarted() {"):]
+        un = un[:un.index("\n}\n")]
+        self.assertEqual(un.splitlines()[2:], ['    [[ -z $1 ]] || "$1" "$2"', '    die "$2"'])
 
     def test_mount_fails(self):
         for ro, at in (("", "/mnt/bs1-backup"), ("/mnt", "/run/bs1-backup")):

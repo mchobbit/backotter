@@ -13952,7 +13952,7 @@ fn odd_names_are_shown_as_they_are() {
 const HAND_QUOTED_SCRIPTS: &[(&str, usize)] = &[
     ("load/abroot.rs", 1),
     ("load/biosboot.rs", 1),
-    ("load/commands.rs", 52),
+    ("load/commands.rs", 54),
     ("load/deepin.rs", 1),
     ("load/easyos.rs", 5),
     ("load/espdir.rs", 3),
@@ -13962,12 +13962,12 @@ const HAND_QUOTED_SCRIPTS: &[(&str, usize)] = &[
     ("load/kernelfs.rs", 1),
     ("load/mkinitfs.rs", 1),
     ("load/open.rs", 9),
-    ("load/ostree.rs", 1),
+    ("load/ostree.rs", 6),
     ("load/peppermint.rs", 1),
     ("load/puppy.rs", 1),
     ("load/qubes.rs", 3),
     ("load/rawvol.rs", 5),
-    ("load/rewrite.rs", 2),
+    ("load/rewrite.rs", 3),
     ("load/snapcore.rs", 2),
     ("load/steamos.rs", 1),
     ("load/tinyhat.rs", 2),
@@ -22088,7 +22088,7 @@ fn an_opal_crypt_key_past_its_ciphers_is_refused_at_plan_time() {
             assert!(p[0].text.contains(want), "{want}: {}", p[0].text);
         }
         assert!(!p[0].text.contains("--keep-luks-header"), "{}", p[0].text);
-        assert!(!every_command(&b).contains("luksFormat"), "{cipher} {bits}");
+        assert_eq!(luks_formats(&every_command(&b)), 0, "{cipher} {bits}");
     }
 }
 
@@ -22152,7 +22152,7 @@ fn an_inline_integrity_container_luksformat_refuses_is_refused_at_plan_time() {
         for want in ["vda2", why, "after the disk is wiped", "without --integrity"] {
             assert!(p[0].text.contains(want), "{want}: {}", p[0].text);
         }
-        assert!(!every_command(&b).contains("luksFormat"), "{cipher} {bits}");
+        assert_eq!(luks_formats(&every_command(&b)), 0, "{cipher} {bits}");
         let b = build(&layout(cipher, bits, ""));
         assert!(b.problems.is_empty(), "{cipher} {bits}: {:?}", b.problems);
         assert_eq!(luks_formats(&every_command(&b)), 1);
@@ -22196,8 +22196,9 @@ fn a_dm_integrity_container_is_refused() {
     }
 }
 
+/// (The cipher probe's isn't of a disk: `cipher_probes`.)
 fn luks_formats(commands: &str) -> usize {
-    commands.matches("cryptsetup luksFormat").count()
+    commands.matches("cryptsetup luksFormat").count() - commands.matches("bko-holt-probe | cryptsetup luksFormat").count()
 }
 
 /// A kept header with a requirement: one no cryptsetup restores is refused

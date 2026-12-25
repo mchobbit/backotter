@@ -84,6 +84,7 @@ pub(crate) const TOOLS: &[&str] = &[
     "tail",
     "touch",
     "tr",
+    "truncate",
     "udevadm",
     "umount",
     "vgchange",

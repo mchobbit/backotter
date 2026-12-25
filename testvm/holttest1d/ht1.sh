@@ -958,6 +958,23 @@ HT_BULK+=(rawpart-stage restored-same.tpm restored-same-vars.fd restored-setup-v
 HT_BULK+=('source-zbm-*-vars.fd' 'restored-zbm-*-vars.fd')   # (ZFSBootMenu's menu boots: zbm_menu_boot)
 HT_BULK+=(dst-booted.qcow2)   # (Tiny Hat's restored boots kept on an overlay: tinyhat_verify)
 [[ $VARIANT != bs2 ]] || HT_BULK+=(rescuer-vars.fd)   # (a resumed UEFI rescuer's NVRAM)
+# t2-only: luks-vm
+# A LUKS volume whose cipher this host's kernel lacks (the openkylin guest's
+# sm4-xts-plain64: the farm's Debian kernels have no SM4) is opened by
+# vm-mount in a helper VM, this run's rescuer image booted on an overlay of
+# its own (vm-luks-vm, in R/luks-vm), whose kernel has it, and the opened
+# volume comes back here as an nbd device: the backup's, verify's and the
+# restored journal's mounts then go on here as for any guest
+# (docs/design/openkylin.md "HoltTest guest").  The helper is up only while
+# such a mount is, never with another VM of the run's, so it takes the run's
+# SSH port.  vm-mount asks for it only where a volume's cipher is missing
+# here: every other guest's volumes open on this host as ever.  (A t2-only
+# block, which keys no HoltTest cell.)
+if [[ -n $gpass && $VARIANT != img && $VARIANT != bs2 && $RKERN == 0 ]]; then
+    export VM_LUKS_VM_IMAGE=$RESCUER_IMG VM_LUKS_VM_KEY=$rkey VM_LUKS_VM_PORT=$PORT VM_LUKS_VM_DIR=$R/luks-vm VM_LUKS_VM_OPTS="${rfw[*]}"
+    HT_BULK+=(luks-vm)
+fi
+# t2-only-end
 HT_ZIP=(src-meta.json dst-meta.json)
 # t2-only: json
 [[ -z $JSON_RUN ]] || HT_ZIP+=(dst-meta-json.json)
@@ -2740,6 +2757,109 @@ done
 [ "$n" = 1 ] || { echo "$n BLS entries lead to a deployment other than the booted $b" >&2; exit 1; }
 grub2-editenv /boot/grub2/grubenv set default="$id" && echo "$id"'
 OSTREE_UNSET='grub2-editenv /boot/grub2/grubenv unset default'
+# t2-only: kylin
+# openKylin (docs/design/openkylin.md "HoltTest guest": both guests,
+# openkylin and openkylin-custom, whose /boot is the second partition too,
+# the openkylin* glob below) boots Debian's GRUB
+# from (,gpt2)/grub: grub-editenv, /boot/grub/grubenv (there, empty, from
+# the install), and a grub.cfg (ostree's, in /boot/loader, linked from
+# /boot/grub) made by grub-mkconfig, whose header boots next_entry once and
+# empties it, and whose 41_custom sources /boot/grub/custom.cfg last.  Its
+# 15_ostree (kylin's grub2-generate) writes one plain entry, the default
+# deployment's; the other deployment has only "Factory Restore", in the
+# submenu "System Restore Mode", whose factory-restore argument has kylin's
+# initramfs (systemkybackup) ask y/n on Plymouth and then wipe the system
+# back to the factory deployment.  So no grub.cfg entry boots it plainly
+# (oky1: next_entry 3, the Factory Restore entry counted as top-level, was
+# no top-level entry, and GRUB booted the default).  OSTREE_OTHER there
+# writes custom.cfg with one entry, --id bko-ht1-rollback: the body of the
+# grub.cfg entry whose ostree= leads to the deployment other than the
+# booted one (a plain one if there is, else the restore one), less
+# kybackup's mode arguments (backup, restore, restore-retain-userdata,
+# rollback-backup, factory-restore, ostree-factory-restore), refused if its
+# linux line still has "backup" or "restore" in it (system-layer's test);
+# then sets next_entry to that ID.  It refuses an existing custom.cfg, no
+# grubenv, or one with a next_entry.  OSTREE_UNSET deletes custom.cfg (only
+# ht1.sh's) and takes the emptied next_entry out again, which leaves
+# grubenv byte for byte as it was; KYLIN_GRUBENV (grubenv's sha256 and
+# custom.cfg's absence) is ostree_source's proof.  (A t2-only block, which
+# keys no HoltTest cell.)
+case $G in
+openkylin*)
+OSTREE_OTHER='g=/boot/grub; u=$g/custom.cfg; id=bko-ht1-rollback; set -f
+b=$(readlink -f "$(tr " " "\n" </proc/cmdline | sed -n "s/^ostree=//p")")
+[ -f "$g/grub.cfg" ] || { echo "no $g/grub.cfg" >&2; exit 1; }
+[ -s "$g/grubenv" ] || { echo "no $g/grubenv: GRUB would load none" >&2; exit 1; }
+[ ! -e "$u" ] || { echo "$u is there already" >&2; exit 1; }
+! grub-editenv "$g/grubenv" list | grep -q "^next_entry=" || { echo "$g/grubenv has a next_entry already" >&2; exit 1; }
+in=0; d=""; plain=""; kept=""
+while IFS= read -r l; do
+    t=${l#"${l%%[![:space:]]*}"}
+    case $t in
+    "menuentry "*) in=1; body=""; o=""; mode=""; continue ;;
+    "}"*) [ "$in" = 1 ] || continue; in=0 ;;
+    *)  [ "$in" = 1 ] || continue
+        case $t in
+        linux[[:space:]]*)
+            s=""
+            for w in $t; do
+                case $w in
+                ostree=*) o=${w#ostree=} ;;
+                backup|restore|restore-retain-userdata|rollback-backup|factory-restore|ostree-factory-restore) mode="$mode $w"; continue ;;
+                esac
+                s="${s:+$s }$w"
+            done
+            t=$s ;;
+        esac
+        body="$body$t
+"
+        continue ;;
+    esac
+    [ -n "$o" ] || continue
+    r=$(readlink -f "$o"); [ "$r" != "$b" ] || continue
+    [ -z "$d" ] || [ "$d" = "$r" ] || { echo "GRUB entries of $g/grub.cfg lead to $d and $r, besides the booted $b" >&2; exit 1; }
+    d=$r
+    if [ -z "$mode" ]; then [ -n "$plain" ] || plain=$body; else [ -n "$kept" ] || kept=$body; fi
+done < "$g/grub.cfg"
+[ -n "$d" ] || { echo "0 GRUB entries of $g/grub.cfg lead to a deployment other than the booted $b" >&2; exit 1; }
+body=${plain:-$kept}
+! printf "%s" "$body" | grep -E "^linux[[:space:]]" | grep -qE "backup|restore" || { echo "the entry for $d keeps a restore-mode argument" >&2; exit 1; }
+if ! { echo "# bko-ht1: one boot of $d (ht1.sh OSTREE_OTHER); OSTREE_UNSET deletes this file"
+        echo "menuentry \"bko-ht1: $(basename "$d")\" --id $id {"
+        printf "%s" "$body"
+        echo "}"; } > "$u" || ! sync || ! grub-editenv "$g/grubenv" set next_entry=$id; then
+    rm -f "$u"; exit 1
+fi
+echo "$id"'
+OSTREE_UNSET='g=/boot/grub; u=$g/custom.cfg
+if [ -e "$u" ]; then head -n 1 "$u" | grep -q "^# bko-ht1: " || { echo "$u is not made by ht1.sh" >&2; exit 1; }; rm -f "$u"; fi
+grub-editenv "$g/grubenv" unset next_entry && sync'
+KYLIN_GRUBENV='sha256sum </boot/grub/grubenv; if [ -e /boot/grub/custom.cfg ]; then echo "custom.cfg $(sha256sum </boot/grub/custom.cfg)"; else echo "no custom.cfg"; fi'
+;;
+esac
+# kylin_lacks_check: the restored physical root lacks the mount points the
+# source's did, no more and no fewer, as vm-mount says of each ("vm-mount:
+# openKylin: the physical root lacks: LIST", in the backup's and verify's
+# mount logs): a directory load left in it (/data) shows nowhere else, as
+# vm-mount's tree has the mount on it.  An openkylin guest whose backup
+# log has no such line fails; any other guest has none.
+KYLIN_LACKS='vm-mount: openKylin: the physical root lacks: '
+kylin_lacks_check() {
+    local src dst
+    src=$(grep -h "^$KYLIN_LACKS" "$R/logs/backup-mount.log" 2>/dev/null | tail -n 1)
+    dst=$(grep -h "^$KYLIN_LACKS" "$R/logs/verify-mount.log" 2>/dev/null | tail -n 1)
+    if [[ -z $src ]]; then
+        [[ $G != openkylin* ]] || bad "openKylin: the source's mount said nothing of the mount points its physical root lacks (logs/backup-mount.log)"
+        return 0
+    fi
+    src=${src#"$KYLIN_LACKS"} dst=${dst#"$KYLIN_LACKS"}
+    if [[ $dst == "$src" ]]; then
+        ok "openKylin: the restored physical root lacks the source's mount points, no more and no fewer: $src"
+    else
+        bad "openKylin: the restored physical root lacks ${dst:-(vm-mount said nothing of it)}, the source's $src (logs/backup-mount.log, logs/verify-mount.log)"
+    fi
+}
+# t2-only-end
 # The source's baseline: its two BLS entries (B5 and B6 need the two
 # deployments B1 built), each deployment booted, and the default again for
 # the dump, with grubenv as it was.  The rollback reboots in the same QEMU,
@@ -2758,6 +2878,9 @@ ostree_source() {
     [[ $ne == 2 ]] || { bad "ostree: the source has ${ne:-no} BLS entries, not the default's and the rollback's"; return 1; }
     sshk "$gkey" "$OSTREE_STATE" > "$L/source-ostree-first.txt" 2>&1
     sshk "$gkey" 'sha256sum </boot/grub2/grubenv' > "$L/source-grubenv-before.txt" 2>&1
+# t2-only: kylin
+    [[ $G != openkylin* ]] || sshk "$gkey" "$KYLIN_GRUBENV" > "$L/source-grubenv-before.txt" 2>&1
+# t2-only-end
     id=$(sshk "$gkey" "$OSTREE_OTHER" 2>"$L/source-ostree-other.err") ||
         { bad "ostree: no rollback entry on the source: $(tail -1 "$L/source-ostree-other.err")"; return 1; }
     vm_reboot "$gkey" || { bad "ostree: the source's rollback entry $id boots (no SSH; logs/source-serial.log)"; return 1; }
@@ -2771,6 +2894,9 @@ ostree_source() {
     vm_wait "$gkey" || { bad "ostree: the source boots its default entry again (no SSH; logs/source-serial-3.log)"; return 1; }
     sshk "$gkey" "$OSTREE_STATE" > "$L/source-ostree.txt" 2>&1
     sshk "$gkey" 'sha256sum </boot/grub2/grubenv' > "$L/source-grubenv-after.txt" 2>&1
+# t2-only: kylin
+    [[ $G != openkylin* ]] || sshk "$gkey" "$KYLIN_GRUBENV" > "$L/source-grubenv-after.txt" 2>&1
+# t2-only-end
     a=$(sed -n 's/^deployment //p' "$L/source-ostree.txt") r=$(sed -n 's/^deployment //p' "$L/source-ostree-rollback.txt")
     if [[ -z $a || -z $r || $a == "$r" ]]; then
         bad "ostree: the source's rollback boot ($id) booted ${r:-nothing}, its default ${a:-nothing}"; return 1
@@ -5319,6 +5445,9 @@ verify_tree() {
         esp_record "$DST_MP" dst >> "$R/logs/esp-record.log" 2>&1 || bad "record the restored ESPs that nothing mounts (logs/esp-record.log)"
         truenas_record "$DST_MP" dst
         mok_check "$DST_MP"
+# t2-only: kylin
+        kylin_lacks_check
+# t2-only-end
 # t2-only: rolog
         [[ -z $ROLOG ]] || rolog_restored_tree
 # t2-only-end

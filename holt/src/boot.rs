@@ -72,6 +72,83 @@ pub(crate) fn shell_words(line: &str) -> Vec<String> {
     words
 }
 
+/// Whether mkinitramfs's `maybe_add_conf` takes a conf.d file of NAME:
+/// `basename "$1" | grep '^[[:alnum:]][[:alnum:]\._-]*$' | grep -qv
+/// '\.dpkg-.*$'`, line by line as grep reads it (a name with a newline is
+/// two lines): some line of letters, digits, `\` (a bracket expression's
+/// backslash is itself), `.`, `_` and `-`, a letter or digit first, that
+/// has no `.dpkg-`.  `[[:alnum:]]` as the C locale has it (ASCII).  That's
+/// an approximation: mkinitramfs's greps run in the system's locale
+/// (zh_CN.UTF-8 on openKylin), where `[[:alnum:]]` also matches non-ASCII
+/// letters, so a conf.d file whose name has them is taken there and not
+/// here.  Irrelevant in practice: no package or admin names one so.
+fn initramfs_conf_name_taken(name: &str) -> bool {
+    name.split('\n')
+        .filter(|l| {
+            l.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+                && l.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '\\' | '.' | '_' | '-'))
+        })
+        .any(|l| !l.contains(".dpkg-"))
+}
+
+/// initramfs-tools' settings as mkinitramfs sources them (openKylin 3.0
+/// SP1's /usr/sbin/mkinitramfs, as Debian's): initramfs.conf; then each
+/// conf.d file in /usr/share/initramfs-tools/conf.d whose name
+/// /etc/initramfs-tools/conf.d has nothing at (`[ -e ]`: a dangling link
+/// masks nothing), then each of /etc's, of both only those
+/// `maybe_add_conf` takes (a name `initramfs_conf_name_taken` takes, there
+/// by `[ -e ]`, not a directory); then each file of
+/// /usr/share/initramfs-tools/conf-hooks.d (any name, there by `[ -e ]`,
+/// not a directory).  Each directory in
+/// name order (bytes: the C locale's glob; `*` leaves out dot names).
+/// Every assignment in that order: the last of a name is the one that
+/// counts.  Values as `parse_shell_assignments` has them: an expansion or
+/// a command substitution is kept as written, not run.  Existence follows
+/// links, as `[ -e ]` does (through the running /etc: on ostree, the
+/// booted deployment's, kylin's overlay included).
+pub(crate) fn initramfs_tools_conf(sys: &Sys) -> Vec<(String, String)> {
+    const ETC: &str = "/etc/initramfs-tools/conf.d";
+    const SHARE: &str = "/usr/share/initramfs-tools/conf.d";
+    const HOOKS: &str = "/usr/share/initramfs-tools/conf-hooks.d";
+    let there = |f: &str| std::fs::metadata(sys.p(f)).is_ok();
+    let mut out = sys
+        .read("/etc/initramfs-tools/initramfs.conf")
+        .map(|t| parse_shell_assignments(&t))
+        .unwrap_or_default();
+    let names = |d: &str| {
+        let mut v: Vec<String> = sys
+            .list(d)
+            .into_iter()
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        v.sort();
+        v
+    };
+    let share: Vec<String> = names(SHARE)
+        .into_iter()
+        .filter(|n| !there(&format!("{ETC}/{n}")))
+        .filter(|n| initramfs_conf_name_taken(n))
+        .collect();
+    let etc: Vec<String> = names(ETC)
+        .into_iter()
+        .filter(|n| initramfs_conf_name_taken(n))
+        .collect();
+    let hooks = names(HOOKS);
+    for (dir, list) in [(SHARE, share), (ETC, etc), (HOOKS, hooks)] {
+        for n in list {
+            let f = format!("{dir}/{n}");
+            if !there(&f) || sys.is_dir(&f) {
+                continue;
+            }
+            if let Some(t) = sys.read(&f) {
+                out.extend(parse_shell_assignments(&t));
+            }
+        }
+    }
+    out
+}
+
 /// KEY=value assignments from a shell file like /etc/default/grub, values
 /// unquoted; later assignments win.  Command substitutions are kept as
 /// written.
@@ -1293,10 +1370,7 @@ fn initramfs_json_esps(
     } else {
         None
     };
-    let conf = sys
-        .read("/etc/initramfs-tools/initramfs.conf")
-        .map(|t| parse_shell_assignments(&t))
-        .unwrap_or_default();
+    let conf = initramfs_tools_conf(sys);
     let resume = sys
         .read("/etc/initramfs-tools/conf.d/resume")
         .and_then(|t| {
@@ -1305,9 +1379,10 @@ fn initramfs_json_esps(
                 .find(|(k, _)| k == "RESUME")
                 .map(|(_, v)| v)
         });
+    // The last assignment wins, as mkinitramfs sources them.
     let pick = |k: &str| {
         conf.iter()
-            .find(|(key, _)| key == k)
+            .rfind(|(key, _)| key == k)
             .map(|(_, v)| v.clone())
     };
     let mut o = Obj::new()
@@ -3348,6 +3423,140 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
         let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
         let inv = esp_inventory(&s, "/esp");
         assert!(inv.get("truncated").is_none());
+    }
+
+    /// MODULES (and COMPRESS) as mkinitramfs has them: initramfs.conf,
+    /// then /usr/share's conf.d (one /etc's names masks it, by `[ -e ]`:
+    /// not a dangling link), then /etc's, then conf-hooks.d, in name
+    /// order, the last assignment winning; a conf.d file overrides
+    /// initramfs.conf both ways (dep to most, most to dep), a name
+    /// mkinitramfs skips (`.dpkg-old`, a leading dot or `~`) or a
+    /// directory doesn't.  The same through ostree's running /etc.
+    #[test]
+    fn initramfs_tools_conf_d_overrides() {
+        let modules = |files: &[(&str, &str)]| {
+            let t = Tree::new("itconf");
+            t.file(
+                "/etc/initramfs-tools/initramfs.conf",
+                "MODULES=dep\nCOMPRESS=zstd\n",
+            );
+            for (f, c) in files {
+                t.file(f, c);
+            }
+            let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+            let i = initramfs_json(&s, &pk(&["initramfs-tools"]), false);
+            (
+                i.get("modules").and_then(Value::as_str).map(str::to_string),
+                i.get("compress").and_then(Value::as_str).map(str::to_string),
+            )
+        };
+        let m = |x: &str, c: &str| (Some(x.to_string()), Some(c.to_string()));
+        assert_eq!(modules(&[]), m("dep", "zstd"));
+        let most = "/etc/initramfs-tools/conf.d/modules";
+        assert_eq!(modules(&[(most, "MODULES=most\n")]), m("most", "zstd"));
+        // Later in name order wins; a file's own last assignment too.
+        assert_eq!(
+            modules(&[
+                ("/etc/initramfs-tools/conf.d/10a", "MODULES=most\n"),
+                ("/etc/initramfs-tools/conf.d/20b", "MODULES=list\nMODULES=dep\nCOMPRESS=gzip\n"),
+            ]),
+            m("dep", "gzip")
+        );
+        assert_eq!(
+            modules(&[
+                ("/etc/initramfs-tools/conf.d/20b", "MODULES=dep\n"),
+                ("/etc/initramfs-tools/conf.d/10a", "MODULES=most\n"),
+            ]),
+            m("dep", "zstd")
+        );
+        // Skipped as mkinitramfs skips them.
+        for f in [
+            "/etc/initramfs-tools/conf.d/x.dpkg-old",
+            "/etc/initramfs-tools/conf.d/.hidden",
+            "/etc/initramfs-tools/conf.d/x~",
+            "/etc/initramfs-tools/conf.d/dir/f",
+        ] {
+            assert_eq!(modules(&[(f, "MODULES=most\n")]), m("dep", "zstd"), "{f}");
+        }
+        // /usr/share's, before /etc's, and masked by an /etc file of its name.
+        let share = "/usr/share/initramfs-tools/conf.d/";
+        assert_eq!(
+            modules(&[(&format!("{share}zz"), "MODULES=most\n")]),
+            m("most", "zstd")
+        );
+        assert_eq!(
+            modules(&[
+                (&format!("{share}zz"), "MODULES=most\n"),
+                ("/etc/initramfs-tools/conf.d/aa", "MODULES=dep\n"),
+            ]),
+            m("dep", "zstd")
+        );
+        assert_eq!(
+            modules(&[
+                (&format!("{share}zz"), "MODULES=most\n"),
+                ("/etc/initramfs-tools/conf.d/zz", "COMPRESS=lz4\n"),
+            ]),
+            m("dep", "lz4")
+        );
+        // conf-hooks.d (any name but a dot's, not a directory), after
+        // /etc's conf.d, in name order.
+        let hooks = "/usr/share/initramfs-tools/conf-hooks.d/";
+        assert_eq!(
+            modules(&[
+                ("/etc/initramfs-tools/conf.d/zz", "MODULES=most\nCOMPRESS=lz4\n"),
+                (&format!("{hooks}a~"), "MODULES=list\n"),
+                (&format!("{hooks}b.dpkg-old"), "COMPRESS=xz\n"),
+            ]),
+            m("list", "xz")
+        );
+        for f in [format!("{hooks}.hidden"), format!("{hooks}dir/f")] {
+            assert_eq!(modules(&[(&f, "MODULES=most\n")]), m("dep", "zstd"), "{f}");
+        }
+        // The name filter, as `maybe_add_conf`'s two greps have it.
+        for (n, want) in [
+            ("modules", true),
+            ("10-a_b.c", true),
+            ("a\\b", true),
+            ("x.dpkg-old", false),
+            ("x~", false),
+            ("_x", false),
+            (".x", false),
+            ("a b", false),
+            ("", false),
+            ("é", false),
+            ("bad~\ngood", true),
+            ("a.dpkg-x\nb.dpkg-y", false),
+        ] {
+            assert_eq!(initramfs_conf_name_taken(n), want, "{n:?}");
+        }
+        // Existence follows links, as `[ -e ]`: a dangling link in /etc
+        // masks nothing and is sourced as nothing; a link to a file is read.
+        let t = Tree::new("itconf-links");
+        t.file("/etc/initramfs-tools/initramfs.conf", "MODULES=dep\n")
+            .file("/usr/share/initramfs-tools/conf.d/m", "MODULES=most\n")
+            .file("/usr/share/initramfs-tools/conf.d/l", "COMPRESS=lz4\n")
+            .file("/x/c", "COMPRESS=gzip\n");
+        t.symlink("/etc/initramfs-tools/conf.d/m", "nowhere");
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+        let i = initramfs_json(&s, &pk(&["initramfs-tools"]), false);
+        assert_eq!(
+            (i.get("modules").and_then(Value::as_str), i.get("compress").and_then(Value::as_str)),
+            (Some("most"), Some("lz4"))
+        );
+        t.symlink("/etc/initramfs-tools/conf.d/z", &t.p("/x/c").to_string_lossy());
+        let i = initramfs_json(&s, &pk(&["initramfs-tools"]), false);
+        assert_eq!(i.get("compress").and_then(Value::as_str), Some("gzip"));
+        // And most to dep.
+        let t = Tree::new("itconf-most");
+        t.file("/etc/initramfs-tools/initramfs.conf", "MODULES=most\n")
+            .file("/etc/initramfs-tools/conf.d/dep", "MODULES=dep\n");
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+        assert_eq!(
+            initramfs_json(&s, &pk(&["initramfs-tools"]), true)
+                .get("modules")
+                .and_then(Value::as_str),
+            Some("dep")
+        );
     }
 
     #[test]

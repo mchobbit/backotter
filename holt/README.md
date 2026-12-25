@@ -145,7 +145,7 @@ Haiku; Redox and Sculpt OS from Linux):
   device isn't known: no dumpe2fs answer) it refuses (exit 1).
   A dump's `backup_sources` hint names it for every such filesystem a
   backup mounts itself (`ABRoot`'s init LV and other root, SteamOS's other
-  slot, Ubuntu Core's partitions), beside the clean-log `options`, as the
+  slot, Ubuntu Core's partitions, openKylin's noauto /backup), beside the clean-log `options`, as the
   state may change between dump and backup; its last word is the mount
   point, which a backup mounting elsewhere replaces with its own.  dump's
   own mounts of those filesystems go the same way, and leave one unread
@@ -210,8 +210,8 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   EasyOS 7.5 (7.5.3 checked, the amd64 drive image as installed, the
   session on the drive, not in zram: its backup is the image's FAT and the
   ext4 holding the working directory, `src/easyos.rs`; live, or offline by
-  `dump --disk`, docs/design/easyos.md)
-  and deepin 25 (its immutable system as the installer makes it, with UEFI
+  `dump --disk`, docs/design/easyos.md),
+  deepin 25 (its immutable system as the installer makes it, with UEFI
   boot, encrypted or not: ostree checkouts and layers on `/` and
   `/persistent`, taken as they are on disk and restored verbatim, nothing
   regenerated; refused while it is writable, or a deploy, a merge or a
@@ -220,12 +220,19 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   keeps an encrypted one's LUKS2 header); a LUKS volume that crypttab opens with a
   key file needs its header kept or `--key-file`, as `load` makes no keyslot
   of a file in deepin's layers; `src/deepin.rs`, `src/load/deepin.rs`,
-  docs/design/deepin.md);
-- ostree (image-mode) systems among them: Bazzite 44, and Fedora's atomic
-  desktops (Silverblue and Kinoite 44, which say `fedora 44`; not 45), told apart
+  docs/design/deepin.md), and openKylin 3.0 (3.0 SP1 checked:
+  kylin's ostree with its own overlays, on LVM inside an SM4 LUKS2
+  container, or on plain GPT partitions from its installer's custom
+  mode: XFS physical root, btrfs /data, ext4 /srv and noauto /backup;
+  docs/design/openkylin.md, openkylin-custom.md);
+- ostree (image-mode) systems among them: Bazzite 44, Fedora's atomic
+  desktops (Silverblue and Kinoite 44, which say `fedora 44`; not 45), and
+  openKylin 3.0, told apart
   by ostree's own markers (`src/ostree.rs`).  `load` version 1 refuses
-  some of their layouts: BIOS boot, LUKS, LVM, no separate /boot, composefs
-  `verity` or `signed` ("What load does" below);
+  some of their layouts: BIOS boot, LUKS and LVM unless the system is
+  openKylin (whose update-initramfs makes its own initramfs under
+  /boot/ostree), no
+  separate /boot, composefs `verity` or `signed` ("What load does" below);
 - ABRoot v2 (Vanilla OS 3, `src/abroot.rs`): two read-only roots on LVM
   thin LVs, the init LV with both roots' kernels, /var and /etc's overlay.
   `dump` reads the root that isn't running and the init LV through its own
@@ -529,7 +536,9 @@ hand, then `--only boot`.
 - `storage.backup_sources`: the filesystems a whole-system backup reads,
   each at the path fstab mounts it (`path`) and where the running system
   has it (`from`), aliases left out; `storage.physical_root` is the one at
-  `/`.  On ostree `/` is read from /sysroot and `/home` from /var/home.
+  `/`.  On ostree `/` is read from /sysroot and `/home` from /var/home
+  (openKylin's custom-mode `/srv` from /var/srv, where systemd mounts it
+  through the deployment's `srv -> var/srv` link).
   A mount that another one hides isn't one: its files can't be read there
   (older dumps than 2026-12-24 have it all the same).
   A raw volume or partition is one of them too (`fstype` `raw`, no `from`):
@@ -542,7 +551,8 @@ hand, then `--only boot`.
   too), which must be dumped and backed up again.  The rescue stick's backup makes
   these images itself.
   Any other without a `from` (ABRoot's other root, the datasets of a ZFS
-  boot environment that isn't booted) is mounted at `path` for the backup as
+  boot environment that isn't booted, openKylin's backup LV at fstab's
+  `noauto` /backup) is mounted at `path` for the backup as
   its `mount` says, read-only: by its `command` where it has one.
 - On illumos `storage.backup_sources` are the mounted ZFS datasets, and those
   of each boot environment that isn't booted, at `/var/run/bko-be/NAME`.  Run
@@ -663,10 +673,14 @@ hand, then `--only boot`.
   so load re-keys them as crypttab's; `key_type` is the container's own
   or the top-level `cryptsetup_key_type`, and a container with one
   (gpg's) needs --key-file.
-- `boot.ostree`, on an ostree system (Fedora's atomic desktops, Bazzite):
-  the booted deployment, every deployment, the loader entries and the
-  deployment each leads to, composefs's and the repository's settings,
-  bootupd's state file, grubenv's boot counting keys, and bootc's image.
+- `boot.ostree`, on an ostree system (Fedora's atomic desktops, Bazzite,
+  openKylin): the booted deployment, every deployment, the loader entries
+  and the deployment each leads to, composefs's and the repository's
+  settings, bootupd's state file, whether `update-initramfs` writes under
+  /boot/ostree (`update_initramfs_ostree`), grubenv's boot counting keys,
+  and bootc's image; on openKylin, the backup sources' mount points the
+  physical root lacks (`mount_points_absent`: /data, which the installer
+  makes in the deployment only).
 
 ## What load does
 
@@ -759,8 +773,29 @@ Its boot stage regenerates nothing and runs no chroot: /boot, the ESP and
 initramfs and deployment are in the restored tree, makes the UEFI entries,
 writes its log with /var/log's SELinux label, and puts the atimes back
 (`src/load/ostree.rs`).  Version 1 refuses composefs `verity` or `signed`,
-required fs-verity, BIOS boot, LUKS, LVM, and an fstab without `/` or
-without a separate /boot.
+required fs-verity, BIOS boot, and an fstab without `/` or without a
+separate /boot; and LUKS and LVM, except on openKylin, which makes its own
+initramfs under /boot/ostree: there the container and the volume groups
+are made again with the source's UUIDs, cipher (SM4 too) and key size, and
+the initramfs restored as it was opens them by a passphrase, its crypttab
+and keyscript inside it.  A crypttab key file, a TPM2, FIDO2 or PKCS#11
+token, mkinitcpio's encrypt-hook key file, a crypttab device not named by
+`UUID=`, `PARTUUID=`, `PARTLABEL=`, `LABEL=` or a logical volume's path,
+or no cryptsetup-initramfs is still refused there.  A mount point the
+source's physical root lacked (`mount_points_absent`) is made for the
+restore and removed again by the boot stage.  With `MODULES=dep`
+(openKylin's initramfs.conf; conf.d's files count as mkinitramfs reads
+them), that
+initramfs has the drivers of the source's disk only, so a target on
+another transport (NVMe to virtio-blk, say), or one whose transport can't
+be told, is refused (docs/design/openkylin.md, "bko-holt support").
+
+On any system, a LUKS cipher that isn't AES (SM4, serpent, twofish,
+adiantum) on a disk being restored is tried on the rescue first: the
+partition stage makes, opens and closes a throwaway container of that
+cipher, key and sector size in /run/bko-holt before it writes a disk, and
+stops there if the rescue's kernel or cryptsetup can't use it (LUKS2 with
+integrity: a note, no probe).
 
 On illumos, the boot environments that aren't booted come back from their
 backup sources: each mounted at `/var/run/bko-be/NAME` under the target for

@@ -55,6 +55,8 @@ mod nobara;
 mod not_in_backup;
 mod obarun;
 mod openindiana;
+mod openkylin;
+mod openkylin_custom;
 mod openmamba;
 mod openmandriva;
 mod ostree;

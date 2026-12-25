@@ -460,6 +460,13 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // compatibility isn't promised; the nightly (VERSION_ID master) isn't
     // claimed (docs/design/gnome-os.md, R1).
     ("org.gnome.os", "51", "GNOME OS 51"),
+    // openKylin 3.0 (SP1 says VERSION_ID="3.0" too; no ID_LIKE): kylin's
+    // ostree (deployments under /ostree/deploy/openkylin, its own overlays
+    // on /etc, /usr and /var/lib) with an ostree-aware initramfs-tools, on
+    // LVM inside an SM4 LUKS2 container (crate::ostree, load/ostree.rs;
+    // docs/design/openkylin.md, "bko-holt support").  By the major: a 3.1
+    // is checked before it's claimed.
+    ("openkylin", "3", "openKylin 3.0"),
     // Not Linux (other/): os-release, or uname for those without one.
     ("freebsd", "14", "FreeBSD 14"),
     ("freebsd", "15", "FreeBSD 15"),
@@ -864,6 +871,7 @@ pub(crate) mod tests {
         assert!(supported("kde-linux", "202611"));
         assert!(supported("steamos", "3.7"));
         assert!(supported("org.gnome.os", "51"));
+        assert!(supported("openkylin", "3.0"));
         assert!(supported("freebsd", "14.3"));
         assert!(supported("freebsd", "15.0"));
         assert!(supported("hardenedbsd", "15.0"));
@@ -1784,7 +1792,10 @@ pub(crate) mod tests {
         // 3.8 (the install images) and 3.10 (preview) by the major.
         assert!(supported("steamos", "3.8.14"));
         assert!(supported("steamos", "3.10.1"));
-        assert!(supported_names().contains("KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14"));
+        assert!(
+            supported_names()
+                .contains("KDE Linux, SteamOS 3, GNOME OS 51, openKylin 3.0, FreeBSD 14")
+        );
         // Not SteamOS 2 (Debian) or a 4 until a guest shows it.
         for v in ["2.195", "4.0"] {
             let e = check_supported(Some(&parse(&STEAMOS.replace("3.9.5", v)))).unwrap_err();
@@ -2020,6 +2031,34 @@ pub(crate) mod tests {
             .replace("NAME=\"Solus\"", "NAME=\"Remix\"");
         assert!(check_supported(Some(&parse(&remix))).is_err());
         assert!(check_supported(Some(&parse("ID=solusos\nVERSION_ID=\"4.9\"\n"))).is_err());
+    }
+
+    /// openKylin 3.0 SP1's /etc/os-release (the ISO's, and the rehearsal's
+    /// installed system, docs/design/openkylin.md).
+    pub(crate) const OPENKYLIN3: &str = "NAME=\"openKylin\"\nFULL_NAME=\"openKylin\"\nVERSION=\"3.0 (huanghe)\"\nVERSION_US=\"3.0 (huanghe)\"\nID=openkylin\nPRETTY_NAME=\"openKylin 3.0\"\nVERSION_ID=\"3.0\"\nHOME_URL=\"https://www.openkylin.top/\"\nVERSION_CODENAME=huanghe\n";
+
+    #[test]
+    fn openkylin3() {
+        let o = parse(OPENKYLIN3);
+        assert_eq!(
+            (o.get("ID"), o.get("VERSION_ID"), o.get("ID_LIKE")),
+            (Some("openkylin"), Some("3.0"), None)
+        );
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(supported_names().contains("openKylin 3.0"));
+        // Not 2.x (never checked) nor a 4 until a system shows it.
+        for v in ["2.0", "4.0"] {
+            let e = check_supported(Some(&parse(
+                &OPENKYLIN3.replace("\"3.0\"", &format!("\"{v}\"")),
+            )))
+            .unwrap_err();
+            assert!(
+                e.contains(&format!("(ID=openkylin, VERSION_ID={v})")),
+                "{e}"
+            );
+        }
+        // Not Kylin's other systems by a likeness of name.
+        assert!(check_supported(Some(&parse("ID=kylin\nVERSION_ID=\"3.0\"\n"))).is_err());
     }
 
     /// AlmaLinux 10.3's /etc/os-release (BackShot1's QEMU rehearsal's

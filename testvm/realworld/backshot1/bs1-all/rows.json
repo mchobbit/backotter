@@ -1885,6 +1885,93 @@
    "waiting": "os/antix is merged early (2026-12-25), before its gate (docs/os-branches.md): the A100 run waits for the user's go, and its legacy-BIOS boot is one that bs1-all doesn't drive (BootNext); the row isn't filled in yet (script args, inputs, ok marker, est.)"
   },
   {
+   "id": "bs-openkylin",
+   "os": "openKylin 3.0 SP1",
+   "stack": "kylin-os-installer 0.2.2 replay (its own z.sh): 512M ESP, 2G ext4 /boot, LUKS2 sm4-xts-plain64 -> LVM kylin-vg (ext4 root with the ostree sysroot, data, backup, swap), GRUB, ostree with kylin's ostree-aware update-initramfs; family D",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "openkylin-bootstrap.sh",
+    "args": [
+     "{SERIAL}",
+     "{INPUT:openKylin-Desktop-V3.0-SP1-20261110-x86_64.iso}",
+     "{KEYS}",
+     "{HOST}"
+    ],
+    "inputs": [
+     {
+      "name": "openKylin-Desktop-V3.0-SP1-20261110-x86_64.iso",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/openkylin3sp1"
+      ]
+     }
+    ],
+    "ok": "BKO-OPENKYLIN-INSTALL-OK",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "a100",
+   "attended": true,
+   "unlock": "drive",
+   "extra_checks": [
+    "luks-uuid",
+    "check-boot"
+   ],
+   "est_min": 0,
+   "notes": "Row 52 of the old table on os/openkylin (main's row 52 is Peppermint; 54 would be the next free number, but rows.json's bootstrap rows carry no table_row). QEMU rehearsal PASS 2026-12-13 (UNLOCK=drive; docs/design/openkylin.md). Typed once, at the first boot before adopt. ostree: steps mode (cycle refuses ostree). A100 run PASS 2026-12-21 (RUN openkylin-3.0-20261221-073253, by hand in steps mode; UNLOCK=drive; xcheck luks-uuid PASS); not estimated.",
+   "mode": "steps",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": true,
+   "waiting": "its OS branch os/openkylin isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
+  },
+  {
+   "id": "bs-openkylin-custom",
+   "os": "openKylin 3.0 SP1",
+   "stack": "kylin-os-installer 0.2.2 replay, custom mode (disk-custom): GPT, 513M ESP, 2G ext4 /boot, XFS root with the ostree sysroot, ext4 noauto /backup, btrfs /data, ext4 /srv, swap partition; GRUB; no encryption",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "openkylin-bootstrap.sh",
+    "args": [
+     "--layout",
+     "custom",
+     "{SERIAL}",
+     "{INPUT:openKylin-Desktop-V3.0-SP1-20261110-x86_64.iso}",
+     "{KEYS}",
+     "{HOST}"
+    ],
+    "inputs": [
+     {
+      "name": "openKylin-Desktop-V3.0-SP1-20261110-x86_64.iso",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/openkylin3sp1"
+      ]
+     }
+    ],
+    "ok": "BKO-OPENKYLIN-INSTALL-OK",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "a100",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [
+    "check-boot"
+   ],
+   "est_min": 0,
+   "notes": "The installer's custom partition mode, unencrypted (the user's layout, 2026-12-20): docs/design/openkylin-custom.md. bs1-ostree's openKylin arm (ostree admin status, Debian's grubenv, / the deployment on the XFS root) is section 8.2. No typed passphrase. ostree: steps mode (cycle refuses ostree). A100 run PASS 2026-12-20 (RUN openkylin-3.0-20261220-183353, by hand in steps mode, after bs1-manifest's openKylin per-boot churn rules); not estimated.",
+   "mode": "steps",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": false,
+   "waiting": "its OS branch os/openkylin isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
+  },
+  {
    "id": "bs-openmandriva",
    "os": "OpenMandriva ROME 26.09",
    "stack": "Calamares replay, LUKS1 ext4 with /boot inside, GRUB cryptodisk; family A",

@@ -1050,8 +1050,8 @@ fn luks1_mkinitcpio_files_key_file_pearos() {
         .unwrap()
         .put("key_files", crate::json::parse(r#"[{"key_file":"/boot/k.bin","slot":2},{"key_file":"/crypto_keyfile.bin","slot":1}]"#).unwrap());
     let (_, _, _, bt, notes) = plan(&first, &[]);
-    assert!(bt.contains(&format!("--key-file={tmp} --key-slot=2 /dev/vdb3 /mnt/bko-target/boot/k.bin;")), "{bt}");
-    assert!(!bt.contains("/mnt/bko-target/crypto_keyfile.bin;"), "{bt}");
+    assert!(bt.contains("key-path /mnt/bko-target /boot/k.bin ") && bt.contains(&format!("--key-file={tmp} --key-slot=2 /dev/vdb3 \"$k\";")), "{bt}");
+    assert!(!bt.contains("key-path /mnt/bko-target /crypto_keyfile.bin "), "{bt}");
     assert!(notes.iter().any(|n| n.starts_with("cryptdata: the dump found /crypto_keyfile.bin opening it too")), "{notes:?}");
     // LUKS2 (pearOS makes LUKS1; a LUKS2 container the hook opens is the
     // same): the sample header's one keyslot is systemd-tpm2's token's, so

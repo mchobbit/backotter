@@ -1181,7 +1181,7 @@ fn auto_line_of_a_default_that_wasnt_read() {
     ] {
         let what = format!("{ty} {opts} {was_there}");
         let at = [("/data", "@data"), ("/mnt/top", "@data")];
-        let mut v = luks_btrfs(&["@data"], &at[..1 + usize::from(was_there)]);
+        let mut v = luks_btrfs(&["@data"], &at[..=usize::from(was_there)]);
         let fs = v.at_mut(&["storage", "btrfs", "0"]).unwrap();
         fs.put("mounted", true);
         fs.put("default_subvolume", Value::Null);
@@ -1406,7 +1406,9 @@ fn compress_on_a_line_whose_subvolume_was_gone() {
     assert!(!forced(&v));
 }
 
-/// A line that names the second device of a btrfs, whose mounts name the first.
+/// A line that names the second device of a btrfs, whose mounts name the first:
+/// only one whose subvolume isn't listed is taken for gone.  (Mounted at the
+/// first access, so that `line_unmounted` leaves both alone.)
 #[test]
 fn a_line_of_a_second_device_whose_subvolume_was_gone() {
     let mut v = luks_btrfs(&["@data"], &[("/data", "@data")]);
@@ -1415,7 +1417,8 @@ fn a_line_of_a_second_device_whose_subvolume_was_gone() {
     arr(&mut v, &["storage", "disks", "0", "partitions"])[1].put("content", c);
     arr(&mut v, &["storage", "fstab"]).retain(|l| l.get_str("type") != Some("swap"));
     arr(&mut v, &["storage", "btrfs", "0", "devices"]).push("vda2".into());
-    for (opts, gone) in [("nofail,subvol=@old", true), ("nofail,subvol=@data", false)] {
+    for (subvol, gone) in [("@old", true), ("@data", false)] {
+        let opts = &format!("nofail,x-systemd.automount,subvol={subvol}");
         let mut v = v.clone();
         dm1_line(&mut v, "/mnt/old", "btrfs", opts);
         let l = arr(&mut v, &["storage", "fstab"]).last_mut().unwrap();
@@ -1506,8 +1509,9 @@ fn a_line_whose_subvolume_may_be_there_isnt_taken_for_gone() {
     let mut sources = arr(&mut by_source, &["storage", "backup_sources"]).iter_mut();
     let b = sources.find(|b| is_old(b, "path")).unwrap();
     b.put("from", "/var/mnt/old");
-    // It was mounted there, but hidden, and is restored where it was read
-    // (load/elsewhere.rs).
+    // It was mounted there, but hidden by the top level at /mnt, and is restored
+    // where it was read (load/elsewhere.rs): what the backup has at /mnt/old is
+    // the top level's, so the line isn't mounted over that.
     let at = [old[0], ("/mnt", ""), ("/srv/new", "@new")];
     let hidden = luks_btrfs(&["@new"], &at);
     let ts = format!("nofail,subvol={TIMESHIFT}");
@@ -1537,8 +1541,8 @@ fn a_line_whose_subvolume_may_be_there_isnt_taken_for_gone() {
         ("renamed, hidden", &hidden, "nofail,subvol=@old"),
     ] {
         let auto = format!("x-systemd.automount,{opts}");
-        let is_renamed = what == "renamed";
-        for (opts, is_mounted) in [(&auto[..], true), (opts, is_renamed)] {
+        let was_seen = matches!(what, "renamed" | "renamed, a mount" | "renamed, a source");
+        for (opts, is_mounted) in [(&auto[..], true), (opts, was_seen)] {
             for ty in ["btrfs", "auto"] {
                 let mut v = v.clone();
                 dm1_line(&mut v, "/mnt/old", ty, opts);

@@ -1981,6 +1981,47 @@
    "waiting": "its OS branch os/xubuntu isn't merged into main: bko-holt (and BackShot1) support for it lives there; the row runs once it is, after its gate"
   },
   {
+   "id": "bs-mint27",
+   "os": "Linux Mint 27 Xfce",
+   "stack": "live-installer replay: 513M ESP, 2G ext4 /boot, LUKS2 cryptroot ext4 / (no LVM), /swapfile smaller than RAM, shim+GRUB; family D",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "mint27-bootstrap.sh",
+    "args": [
+     "{SERIAL}",
+     "{INPUT:linuxmint-27-xfce-64bit.iso}",
+     "{KEYS}",
+     "{HOST}"
+    ],
+    "inputs": [
+     {
+      "name": "linuxmint-27-xfce-64bit.iso",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/mint27"
+      ]
+     }
+    ],
+    "ok": "BKO-MINT27-INSTALL-OK",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "x13",
+   "attended": true,
+   "unlock": "drive",
+   "extra_checks": [
+    "luks-uuid"
+   ],
+   "est_min": 75,
+   "notes": "Rehearsed in QEMU 2026-12-20 (clementi, run 2 PASS); BackShot1 PASS on x13 2026-12-20 (run 20261220-150227: I, R plain, B --load-wipes; B finished by hand after x13's USB Ethernet stalled; R3 --reformat /=btrfs also PASS on x13 2026-12-20, 11/11, judge 0 differences; docs/design/mint27.md). The ISO (sha256 fe25a1fd...) must be in /bkoscratch/rebuild-inputs/mint27 first. The image has no openssh-server: the bootstrap downloads its debs over the stick's wired network before it erases, unless the drive already has them beside the ISO (the driver stages no linuxmint-27-xfce-64bit.debs). The swapfile is kept smaller than the RAM (the installer's hint where it would recommend more; x13: 2662 MB for RAM 7597 MB), so no resume_offset is written and --reformat /=btrfs isn't refused. NVRAM label on x13: Ubuntu (an existing entry reused). Typed once, at the first boot before adopt. est: install 20, first boot + stage + adopt 10, R 15+15, B 15; seen on x13: install 5, first boot to adopt 12, R 10, B 10.",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": true
+  },
+  {
    "id": "bs-zimaos",
    "os": "ZimaOS 1.8.1",
    "stack": "vendor installer replay: 8 partitions, squashfs A/B, RAUC; no LUKS",

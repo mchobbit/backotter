@@ -172,6 +172,8 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   Debian 14 (forky; while it is testing, by VERSION_CODENAME=forky with no VERSION_ID, which sid in forky's cycle shares; docs/design/debian14.md), Devuan 6,
   Peppermint OS (Devuan excalibur) (its Devuan edition only, by VERSION_CODENAME;
   `src/load/peppermint.rs`), Ubuntu 24.04 and 26.04, Linux Mint 22,
+  Linux Mint 27 (Ubuntu 26.04 underneath with initramfs-tools; live-installer's
+  encrypted install: LUKS2 ext4 / without LVM, ext4 /boot, a swapfile; docs/design/mint27.md),
   SparkyLinux 8 (Debian 13 underneath, its Calamares encrypted install: /boot inside LUKS1; docs/design/sparky.md),
   Pop!_OS 24.04, Vanilla OS 3, Zorin OS 18, KDE neon 24.04, AnduinOS 2, elementary OS 8, TUXEDO OS 24.04, Arch Linux, CachyOS, Artix Linux, Omarchy,
   EndeavourOS, Manjaro, Garuda Linux, BigLinux, Alpine Linux 3, AerynOS, Solus 4, Void Linux (also on a ZFS root with ZFSBootMenu, its boot environments), Chimera Linux,

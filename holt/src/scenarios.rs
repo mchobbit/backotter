@@ -46,6 +46,7 @@ mod linuxlite;
 mod luks_keys;
 mod mageia;
 mod mdwhole;
+mod mint27;
 mod mountviews;
 mod neon;
 mod nobara;
@@ -1128,6 +1129,7 @@ const DUMPS: &[Dump] = &[
         run(&elementary(true), true, FakeRunner::default())
     }),
     ("tuxedo", tuxedo::tuxedo_dump),
+    ("mint27", mint27::mint27_dump),
     ("deepin", deepin::deepin_dump),
     ("deepin_plain", deepin::deepin_plain_dump),
     ("slackware15", || {

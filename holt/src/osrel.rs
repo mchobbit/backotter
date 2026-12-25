@@ -206,6 +206,13 @@ pub fn openindiana_release(text: &str) -> Option<OsRelease> {
 pub const SUPPORTED: &[(&str, &str, &str)] = &[
     ("debian", "13", "Debian 13"),
     ("linuxmint", "22", "Linux Mint 22"),
+    // Linux Mint 27 "Adrien" (Ubuntu 26.04 resolute underneath,
+    // ID_LIKE="ubuntu debian", VERSION_ID="27"): initramfs-tools, not
+    // Ubuntu 26.04's dracut; Ubuntu's GRUB 2.14 through shim, installed by
+    // Mint's live-installer (docs/design/mint27.md).  By the major; not
+    // LMDE (ID=linuxmint too, a Debian base) unless its VERSION_ID is 22 or
+    // 27, which LMDE's numbering (6, 7) doesn't reach.
+    ("linuxmint", "27", "Linux Mint 27"),
     ("ubuntu", "24", "Ubuntu 24.04"),
     ("ubuntu", "26", "Ubuntu 26.04"),
     ("zorin", "18", "Zorin OS 18"),
@@ -754,6 +761,7 @@ pub(crate) mod tests {
         // Each OS branch adds its own row's line.
         assert!(supported("debian", "13"));
         assert!(supported("linuxmint", "22.2"));
+        assert!(supported("linuxmint", "27"));
         assert!(supported("ubuntu", "24.04"));
         assert!(supported("ubuntu", "26.04"));
         assert!(supported("zorin", "18"));
@@ -1352,6 +1360,41 @@ pub(crate) mod tests {
         // Not by its likeness: Ubuntu 24.04 is supported as ubuntu, but
         // another ID_LIKE="ubuntu debian" system claiming VERSION_ID 8 isn't.
         assert!(check_supported(Some(&parse("ID=elementary-remix\nID_LIKE=\"elementary ubuntu debian\"\nVERSION_ID=\"8\"\nUBUNTU_CODENAME=noble\n"))).is_err());
+    }
+
+    /// Linux Mint 27's /usr/lib/os-release, base-files 14ubuntu6mint27.0.2
+    /// as linuxmint-27-xfce-64bit.iso's pool and squashfs have it
+    /// (docs/design/mint27.md).
+    pub(crate) const MINT27: &str = "NAME=\"Linux Mint\"\nVERSION=\"27 (Adrien)\"\nID=linuxmint\nID_LIKE=\"ubuntu debian\"\nPRETTY_NAME=\"Linux Mint 27\"\nVERSION_ID=\"27\"\nHOME_URL=\"https://www.linuxmint.com/\"\nSUPPORT_URL=\"https://forums.linuxmint.com/\"\nBUG_REPORT_URL=\"http://linuxmint-troubleshooting-guide.readthedocs.io/en/latest/\"\nPRIVACY_POLICY_URL=\"https://www.linuxmint.com/\"\nVERSION_CODENAME=adrien\nUBUNTU_CODENAME=resolute\nLOGO=ubuntu-logo\n";
+
+    /// Linux Mint 27 by its own row, and its point releases by the major;
+    /// not the Mint releases between 22 and 27 nor after it, not LMDE
+    /// (ID=linuxmint too, `VERSION_ID` its own 6 or 7), and not another
+    /// system by its `ID_LIKE`.
+    #[test]
+    fn mint27() {
+        let o = parse(MINT27);
+        assert_eq!(o.get("ID"), Some("linuxmint"));
+        assert_eq!(o.get("ID_LIKE"), Some("ubuntu debian"));
+        assert_eq!(o.get("VERSION_ID"), Some("27"));
+        assert_eq!(o.get("VERSION_CODENAME"), Some("adrien"));
+        assert_eq!(o.get("UBUNTU_CODENAME"), Some("resolute"));
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(supported("linuxmint", "27.1"));
+        assert!(supported_names().contains("Debian 13, Linux Mint 22, Linux Mint 27, Ubuntu 24.04"));
+        for v in ["23", "26", "28", "7", "6"] {
+            let e = check_supported(Some(&parse(
+                &MINT27.replace("VERSION_ID=\"27\"", &format!("VERSION_ID=\"{v}\"")),
+            )))
+            .unwrap_err();
+            assert!(
+                e.contains(&format!("this is Linux Mint 27 (ID=linuxmint, VERSION_ID={v})")),
+                "{e}"
+            );
+        }
+        // LMDE 7's own os-release shape: refused by its VERSION_ID.
+        assert!(check_supported(Some(&parse("PRETTY_NAME=\"LMDE 7 (gigi)\"\nNAME=\"LMDE\"\nVERSION_ID=\"7\"\nVERSION=\"7 (gigi)\"\nVERSION_CODENAME=gigi\nID=linuxmint\nID_LIKE=debian\n"))).is_err());
+        assert!(check_supported(Some(&parse("ID=mint-remix\nID_LIKE=\"linuxmint ubuntu debian\"\nVERSION_ID=\"27\"\nUBUNTU_CODENAME=resolute\n"))).is_err());
     }
 
     /// TUXEDO OS's /usr/lib/os-release (TUXEDO-OS-202610191505.iso's

@@ -220,6 +220,18 @@ if [ "$(uname)" = Linux ] && [ -e /etc/gentoo-release ] && has emerge; then
     # binhost's builds of it for systemd are all USE=X.  OpenRC's has a
     # matching build, so there a new version waits for it (held back, below).
     if [ -d /run/systemd/system ]; then SOURCE_OK="$SOURCE_OK sys-apps/dbus"; fi
+    # And, as bootstrap/gentoo.sh adds them by the guest's boot setup: the
+    # microcode and the tool that makes its image, only where it is
+    # installed (gentoo-btrfs); pyelftools, only where systemd has USE=boot,
+    # whose build needs it (gentoo-sdboot, gentoo-uki); ugrd, only where it is
+    # installed (gentoo-ugrd).
+    if ls -d /var/db/pkg/sys-firmware/intel-microcode-[0-9]* >/dev/null 2>&1; then
+        SOURCE_OK="$SOURCE_OK sys-firmware/intel-microcode sys-apps/iucode_tool"
+    fi
+    if cat /var/db/pkg/sys-apps/systemd-[0-9]*/USE 2>/dev/null | tr ' ' '\n' | grep -qx boot; then
+        SOURCE_OK="$SOURCE_OK dev-python/pyelftools"
+    fi
+    if ls -d /var/db/pkg/sys-kernel/ugrd-[0-9]* >/dev/null 2>&1; then SOURCE_OK="$SOURCE_OK sys-kernel/ugrd"; fi
     o="--color=n --nospinner"
     # Again, up to 5 times a minute apart, when the sync fails: an rsync
     # mirror caught mid-update fails the tree's Manifest check

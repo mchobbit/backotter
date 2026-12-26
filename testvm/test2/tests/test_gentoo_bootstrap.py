@@ -518,6 +518,38 @@ grub_mkconfig() {
         grub_line "$prefix" vmlinuz "$k" "$cmd" "$(printf '\tinitrd\t%s%s/initramfs-%s.img\n' "$uc" "$prefix" "$k")" >>"$r/boot/grub/grub.cfg"
     done
 }
+# emerge_plan ARGS...: emerge -p's plan, the packages the binhost has as
+# binaries and the first builds' source builds (2026-12-26).  The binhost's
+# index is kept as Portage keeps it.  From plan STUB_NO_BINHOST on, the
+# binhost can't be reached: no index is fetched (one already there stays, but
+# isn't used), and everything is built from source.  STUB_PLAN: more lines.
+emerge_plan() {
+    local r=$ROOT_MNT a b=binary use idx=$ROOT_MNT/var/cache/edb/binhost/distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64
+    use=$(sed -n 's/^sys-apps\/systemd //p' "$r/etc/portage/package.use/gentoo-guest")
+    if [[ -n ${STUB_NO_BINHOST:-} && $(grep -c '^in_gentoo emerge -p ' "$LOG") -ge ${STUB_NO_BINHOST:-0} ]]; then
+        b=ebuild
+        echo "!!! [gentoobinhost] Error fetching binhost package info" >&2
+    else
+        mkdir -p "$idx"; printf 'ARCH: amd64\nPACKAGES: 1\n\nCPV: sys-fs/dosfstools-4.2\n' >"$idx/Packages"
+    fi
+    for a in "$@"; do
+        case $a in
+        -*) ;;
+        sys-apps/systemd)
+            case $use in
+            boot) echo "[ebuild  N     ] dev-python/pyelftools-0.33 " ;;
+            *) echo "[$b   N    ] sys-fs/cryptsetup-2.8.8 " ;;
+            esac
+            echo "[ebuild   R    ] sys-apps/systemd-261.2  USE=\"$use*\"" ;;
+        sys-firmware/intel-microcode)
+            echo "[ebuild  N     ] sys-apps/iucode_tool-2.3.1-r1 "
+            echo "[ebuild  N     ] sys-firmware/intel-microcode-20261110_p20261111  USE=\"initramfs\"" ;;
+        sys-kernel/ugrd) echo "[ebuild  N     ] sys-kernel/ugrd-2.2.0  USE=\"-test\"" ;;
+        *) echo "[$b   N    ] $a-1.0::gentoo" ;;
+        esac
+    done
+    [[ -z ${STUB_PLAN:-} ]] || printf '%s\n' "$STUB_PLAN"
+}
 chroot() {
     local r=$1 a
     shift 3          # ROOT /usr/bin/env -i
@@ -529,7 +561,7 @@ chroot() {
     emerge)
         shift
         if [[ $1 == -p ]]; then
-            for a in "$@"; do [[ $a == -* ]] || echo "[binary   N    ] $a-1.0::gentoo"; done
+            emerge_plan "$@"
         else
             if [[ $1 == --config ]]; then
                 # installkernel again: the newest's files kept as .old.
@@ -653,10 +685,51 @@ class GentooShRun(unittest.TestCase):
         return log, files, out
 
     def test_every_mode_reaches_finish(self):
-        for mode in ("guest-openrc", "guest-systemd", "metal-systemd", "metal-openrc", "guest-btrfs", "guest-sdboot", "guest-uki",
-                     "guest-luks", "guest-ugrd"):
+        for mode in self.MODES:
             with self.subTest(mode=mode):
                 self.ok(mode)
+
+    MODES = ("guest-openrc", "guest-systemd", "metal-systemd", "metal-openrc", "guest-btrfs", "guest-sdboot", "guest-uki",
+             "guest-luks", "guest-ugrd")
+
+    def test_plan_of_allowed_source_builds_alone(self):
+        """systemd[boot]'s plan is pyelftools and systemd, both from source: no "[binary" line, and
+        no stop (gentoo-sdboot and gentoo-uki, 2026-12-26), as the binhost's index was fetched."""
+        for mode in ("guest-sdboot", "guest-uki"):
+            with self.subTest(mode=mode):
+                log, _, out = self.ok(mode)
+                self.assertIn('[ebuild  N     ] dev-python/pyelftools-0.33 \n[ebuild   R    ] sys-apps/systemd-261.2  USE="boot*"\n', out)
+                self.assertIn("in_gentoo emerge -p --oneshot --newuse sys-apps/systemd\n"
+                              "in_gentoo emerge --oneshot --newuse sys-apps/systemd\n", log)
+
+    def test_no_binhost_stops_every_build(self):
+        """A plan made without the binhost's index stops the build before anything is merged; one
+        that is lost after the first plan stops it at the second, whose index is not the first's."""
+        for mode in self.MODES:
+            for first in (1, 2) if "systemd" in mode or mode in ("guest-sdboot", "guest-uki") else (1,):
+                with self.subTest(mode=mode, first=first):
+                    rc, log, _, out = self.run_mode(mode, STUB_NO_BINHOST=first)
+                    self.assertNotEqual(rc, 0)
+                    self.assertRegex(out, r"(?m)^emerge -p --\S+ .* fetched no index of binary packages: no binhost\?$")
+                    self.assertEqual(log.count("in_gentoo emerge -p "), first)
+                    self.assertNotIn("in_gentoo emerge --noreplace", log)
+                    self.assertEqual("in_gentoo emerge --oneshot" in log, first == 2)
+
+    def test_source_builds_only_where_meant(self):
+        """The microcode and its tool are allowed on gentoo-btrfs alone, pyelftools on gentoo-sdboot
+        and gentoo-uki alone, ugrd on gentoo-ugrd alone; anything else stops every build, by name."""
+        where = {"sys-firmware/intel-microcode": ("guest-btrfs",), "sys-apps/iucode_tool": ("guest-btrfs",),
+                 "dev-python/pyelftools": ("guest-sdboot", "guest-uki"), "sys-kernel/ugrd": ("guest-ugrd",), "dev-lang/rust": ()}
+        for mode in self.MODES:
+            for pkg, modes in where.items():
+                with self.subTest(mode=mode, pkg=pkg):
+                    rc, log, _, out = self.run_mode(mode, STUB_PLAN=f"'[ebuild  N     ] {pkg}-1.2 '")
+                    if mode in modes:
+                        self.assertEqual(rc, 0, out[-3000:])
+                    else:
+                        self.assertNotEqual(rc, 0)
+                        self.assertTrue(out.endswith(f"source builds outside SOURCE_OK: {pkg}\n"), out[-3000:])
+                        self.assertNotIn("in_gentoo emerge --noreplace", log)
 
     def test_btrfs_subvolumes_mounted_before_the_stage3(self):
         log, _, _ = self.ok("metal-openrc")

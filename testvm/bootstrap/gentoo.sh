@@ -181,6 +181,17 @@ if [[ $GENTOO_METAL == yes ]]; then
     PACKAGES="$PACKAGES sys-kernel/linux-firmware sys-apps/dbus net-dns/avahi"
     allowed="$allowed $METAL_SOURCE_OK"
 fi
+# What one boot setup alone needs from source (the first builds of these
+# guests stopped on them, 2026-12-26), as in-guest.sh allows them by what is
+# installed.  gentoo-btrfs: the microcode image, of which the binhost has no
+# build, nor of the tool that makes it.  gentoo-sdboot and gentoo-uki:
+# systemd[boot]'s build needs pyelftools, no binary of which was offered.
+# gentoo-ugrd: ugrd itself.
+case $BOOT in
+compat) allowed="$allowed sys-firmware/intel-microcode sys-apps/iucode_tool" ;;
+bls|uki) allowed="$allowed dev-python/pyelftools" ;;
+esac
+[[ $INITRD != ugrd ]] || allowed="$allowed sys-kernel/ugrd"
 
 mkfs_root "$ROOT_PART"
 if [[ $LAYOUT == efi-btrfs || $LAYOUT == efi-luks-btrfs ]]; then
@@ -291,12 +302,17 @@ in_gentoo getuto
 source_builds() {
     sed -n 's/^\[ebuild[^]]*\] *\([^ ]*\).*/\1/p' | sed -E 's/:.*//; s/-[0-9]+(\.[0-9]+)*[a-z]?(_(alpha|beta|pre|rc|p)[0-9]*)*(-r[0-9]+)?$//'
 }
-# plan_ok EMERGE-ARGS...: emerge -p's plan of them has binary packages and
-# no source build outside SOURCE_OK.
+# plan_ok EMERGE-ARGS...: emerge -p made its plan of them with the binhost's
+# index, and has no source build outside SOURCE_OK.  The index, not a
+# "[binary" line: systemd[boot]'s plan is two allowed source builds and no
+# more.  Portage keeps the index it fetched in /var/cache/edb/binhost, and
+# leaves an older copy there when a fetch fails: so that goes first.
 plan_ok() {
+    rm -rf "$ROOT_MNT/var/cache/edb/binhost"
     in_gentoo emerge -p "$@" >"$GENTOO_TMP/plan"
     cat "$GENTOO_TMP/plan"
-    grep -q '^\[binary' "$GENTOO_TMP/plan" || { echo "emerge -p $* plans no binary package: no binhost?"; false; }
+    grep -Eq '^\[(binary|ebuild)' "$GENTOO_TMP/plan" || { echo "emerge -p $* plans no package"; false; }
+    grep -rqs '^CPV: ' "$ROOT_MNT/var/cache/edb/binhost" || { echo "emerge -p $* fetched no index of binary packages: no binhost?"; false; }
     bad=$(source_builds <"$GENTOO_TMP/plan" | grep -vxF -f <(printf '%s\n' $allowed) || true)
     [[ -z $bad ]] || { echo "source builds outside SOURCE_OK:" $bad; false; }
 }

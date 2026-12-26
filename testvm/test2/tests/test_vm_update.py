@@ -232,38 +232,62 @@ class TestInGuest(unittest.TestCase):
         t = self.TEXT
         self.assertLess(t.index("# t2-section: Linux.portage"), t.index("# t2-section: Linux.common"))
         want = re.findall(r'^SOURCE_OK="([^"]*)"$', (TESTVM / "bootstrap" / "gentoo.sh").read_text(), re.M)
-        got = re.findall(r'^\s*SOURCE_OK="([^"]*)"$', self.sections()["Linux.portage"], re.M)
+        got = re.findall(r'^\s*SOURCE_OK="([^"$]*)"$', self.sections()["Linux.portage"], re.M)
         self.assertEqual(len(want), 1)
         self.assertEqual(got, want)
-        # what each ends up with, by init: dbus is systemd's only
-        for systemd in (False, True):
-            ok = self.source_ok(systemd)
-            self.assertEqual(ok, self.bootstrap_source_ok(systemd))
-            self.assertEqual(ok, want[0].split() + (["sys-apps/dbus"] if systemd else []))
+        # what each guest ends up with: dbus is systemd's only, the microcode gentoo-btrfs's,
+        # pyelftools systemd[boot]'s, and ugrd gentoo-ugrd's
+        dbus, elf = ["sys-apps/dbus"], ["dev-python/pyelftools"]
+        ucode = ["sys-firmware/intel-microcode", "sys-apps/iucode_tool"]
+        for init, layout, vdb, more in (
+                ("openrc", "efi-lvm", {}, []), ("openrc", "efi-luks-lvm", {}, []),
+                ("openrc", "efi-luks-btrfs", self.UGRD, ["sys-kernel/ugrd"]),
+                ("openrc", "efi-btrfs", self.UCODE, ucode), ("systemd", "luks-esp", self.systemd_use("cryptsetup"), dbus),
+                ("systemd", "efi-root", self.systemd_use("boot"), dbus + elf), ("systemd", "efi-uki", self.systemd_use("boot"), dbus + elf)):
+            with self.subTest(init=init, layout=layout):
+                ok = self.source_ok(init == "systemd", vdb)
+                self.assertEqual(ok, self.bootstrap_source_ok(init, layout))
+                self.assertEqual(ok, want[0].split() + more)
+        # other packages' names and USE flags that only look alike
+        for vdb in ({"sys-firmware/intel-microcode-tools-1": "initramfs"}, {"sys-kernel/ugrd-extras-1": ""}, {"sys-apps/systemd-utils-261.2": "boot udev"},
+                    self.systemd_use("kernel-install boot-test")):
+            self.assertEqual(self.source_ok(False, vdb), want[0].split(), vdb)
         sed = r"sed -E '([^']*)'"
         self.assertEqual(re.findall(sed, self.sections()["Linux.portage"]),
                          re.findall(sed, (TESTVM / "bootstrap" / "gentoo.sh").read_text()))
 
-    def source_ok(self, systemd):
+    UCODE = {"sys-firmware/intel-microcode-20261110_p20261111": "abi_x86_64 amd64 initramfs"}
+    UGRD = {"sys-kernel/ugrd-2.2.0": "abi_x86_64 amd64"}
+
+    @staticmethod
+    def systemd_use(use):
+        return {"sys-apps/systemd-261.2": f"abi_x86_64 amd64 {use} kmod pam"}
+
+    def source_ok(self, systemd, vdb={}):
         """The Portage section's SOURCE_OK, its own lines run as on a guest booted with SYSTEMD or
-        with OpenRC, whatever this machine has at /run/systemd/system."""
+        with OpenRC, whatever this machine has at /run/systemd/system.  VDB: the guest's
+        /var/db/pkg, {CATEGORY/PF: its USE}."""
         m = re.search(r'^    SOURCE_OK=".*?(?=^    o=")', self.sections()["Linux.portage"], re.M | re.S)
         self.assertIsNotNone(m)
         self.assertEqual(m[0].count("/run/systemd/system"), 1)
         with tempfile.TemporaryDirectory() as d:
             if systemd:
                 os.makedirs(f"{d}/run/systemd/system")
-            script = "set -eu\n" + m[0].replace("/run/systemd/", f"{d}/run/systemd/") + 'echo "$SOURCE_OK"\n'
+            for pf, use in vdb.items():
+                os.makedirs(f"{d}/pkg/{pf}")
+                Path(d, "pkg", pf, "USE").write_text(use + "\n")
+            script = ("set -eu\n" + m[0].replace("/run/systemd/", f"{d}/run/systemd/").replace("/var/db/pkg/", f"{d}/pkg/")
+                      + 'echo "$SOURCE_OK"\n')
             r = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         return r.stdout.split()
 
-    def bootstrap_source_ok(self, systemd):
-        """bootstrap/gentoo.sh's $allowed for a guest, its own lines from SOURCE_OK to there run
-        under common.sh's set -eEuo pipefail."""
-        m = re.search(r'^SOURCE_OK=".*?^allowed=\$SOURCE_OK\n', (TESTVM / "bootstrap" / "gentoo.sh").read_text(), re.M | re.S)
+    def bootstrap_source_ok(self, init, layout):
+        """bootstrap/gentoo.sh's $allowed for a guest, its own lines from SOURCE_OK to where the
+        disk is made run under common.sh's set -eEuo pipefail."""
+        m = re.search(r'^SOURCE_OK=".*?(?=^mkfs_root )', (TESTVM / "bootstrap" / "gentoo.sh").read_text(), re.M | re.S)
         self.assertIsNotNone(m)
-        script = "set -eEuo pipefail\n" + m[0].replace("@GENTOO_INIT@", "systemd" if systemd else "openrc") + 'echo "$allowed"\n'
+        script = f"set -eEuo pipefail\nLAYOUT={layout}\n" + m[0].replace("@GENTOO_INIT@", init) + 'echo "$allowed"\n'
         r = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         return r.stdout.split()
@@ -292,16 +316,16 @@ class TestInGuest(unittest.TestCase):
 
     NOW = 1795412065       # 2026-11-23 05:34 UTC, the stand-in date's
 
-    def run_portage_plan(self, first, err, second="", index=None, systemd=False):
+    def run_portage_plan(self, first, err, second="", index=None, systemd=False, vdb={}):
         """The Portage section's plan loop over a stand-in emerge, whose plan is FIRST with ERR on
         stderr, and SECOND once it is given an --exclude: (exit status, its output, each emerge's
         arguments, $hold).  INDEX is Portage's copy of the binhost's index (None: no such file).
-        SYSTEMD: the guest runs it (gentoo-systemd), else OpenRC (gentoo).  /run is a scratch
-        folder, which the loop must leave empty."""
+        SYSTEMD: the guest runs it (gentoo-systemd), else OpenRC (gentoo); VDB: source_ok's.  /run
+        is a scratch folder, which the loop must leave empty."""
         sec = self.sections()["Linux.portage"]
         m = re.search(r'^    HOLD_DAYS=\d+\n    hold=""\n.*?^    done\n    rm -f /run/bko-plan\.err\n', sec, re.M | re.S)
         self.assertIsNotNone(m)
-        ok = " ".join(self.source_ok(systemd))
+        ok = " ".join(self.source_ok(systemd, vdb))
         with tempfile.TemporaryDirectory() as d:
             Path(d, "first").write_text(textwrap.dedent(first))
             Path(d, "second").write_text(textwrap.dedent(second))
@@ -423,6 +447,18 @@ class TestInGuest(unittest.TestCase):
         rc, out, calls, hold = self.run_portage_plan(self.DBUS, ignored, second, self.dbus_built(17 * 86400))
         self.assertEqual((rc, len(calls)), (1, 1), out)
         self.assertIn("in-guest: source builds outside the allowlist: sys-apps/dbus\n", out)
+
+    def test_portage_holds_back_what_only_another_guest_builds(self):
+        """The microcode, its tool, pyelftools and ugrd: built from source on the guests that need them so,
+        held back on the others until the binhost has them."""
+        for pkg, systemd, vdb in (("sys-apps/iucode_tool", False, self.UCODE), ("sys-firmware/intel-microcode", False, self.UCODE),
+                                  ("dev-python/pyelftools", True, self.systemd_use("boot")), ("sys-kernel/ugrd", False, self.UGRD)):
+            first = f"[ebuild     U  ] {pkg}-2 [1]\n"
+            rc, out, calls, hold = self.run_portage_plan(first, "", systemd=systemd, vdb=vdb)
+            self.assertEqual((rc, hold, len(calls)), (0, [], 1), out)
+            for other in ({}, self.systemd_use("cryptsetup")):
+                rc, out, calls, hold = self.run_portage_plan(first, "", systemd=systemd, vdb=other)
+                self.assertEqual((rc, hold, len(calls)), (0, [f"--exclude={pkg}"], 2), out)
 
     def test_portage_holds_back_while_the_binhost_builds_the_other_use_flags(self):
         """Builds of the version, none with this guest's USE flags: held back while the newest is

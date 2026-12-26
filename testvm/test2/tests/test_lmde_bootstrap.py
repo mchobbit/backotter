@@ -297,7 +297,11 @@ class Order(unittest.TestCase):
 
     def test_way_down(self):
         end = TEXT[TEXT.index('step "unmounting"'):]
-        idx = [end.index(m) for m in ("\nteardown\n", "\nswap_off\n", "\nvg_down ", '\ncryptsetup close "$LUKS_NAME"\n', "\nhost_swaps_back\n")]
+        idx = [end.index(m) for m in ("\nswap_off || die ", "\nteardown\n", "\nvg_down ", '\ncryptsetup close "$LUKS_NAME"\n', "\nhost_swaps_back\n")]
+        self.assertEqual(idx, sorted(idx))
+        # The same on a failure: the swap off while the chroot's /dev is there.
+        down = function("cleanup")
+        idx = [down.index(m) for m in ("swap_off;", "    teardown\n", "vg_down;", 'cryptsetup close "$LUKS_NAME"', "    host_swaps_back\n")]
         self.assertEqual(idx, sorted(idx))
         self.assertLess(TEXT.index('\nhost_swaps_off "$PROC_SWAPS"'), TEXT.index('lsh "swapon $LVSWAP"'))
 
@@ -305,26 +309,48 @@ class Order(unittest.TestCase):
 class WayDown(unittest.TestCase):
     """swap_off and vg_down with fake tools; the volumes are files."""
 
-    def run_down(self, body, lvm_works=True, swap_on=True):
+    # Never the volume's: another dm swap, names that only look like dm-2's,
+    # and a swap file of that name.
+    OTHERS = ("/dev/zram0 partition 1 0 100\n/dev/dm-5 partition 1 0 -3\n/dm-21 partition 1 0 -4\n"
+              "/dev/xdm-2 partition 1 0 -5\n/srv/dm-2 file 1 0 -6\n")
+
+    def run_down(self, body, lvm_works=True, shown="/dm-2", swapoff="works", others=OTHERS):
+        """shown: the volume's (dm-2's) path in /proc/swaps, None if it's off;
+        swapoff: works, fails, or lies (exits 0 and leaves it on)."""
         with tempfile.TemporaryDirectory() as d:
-            for n in ("root", "swap"):
-                Path(d, f"lvmlmde-{n}").write_text("")
-            Path(d, "swaps").write_text("Filename Type Size Used Priority\n/dev/zram0 partition 1 0 100\n"
-                                        + (f"{os.path.realpath(d)}/lvmlmde-swap partition 1 0 -2\n" if swap_on else ""))
+            for n, k in (("root", "dm-1"), ("swap", "dm-2")):
+                Path(d, k).write_text("")
+                Path(d, f"lvmlmde-{n}").symlink_to(k)
+            on = f"{shown} partition 1 0 -2\n" if shown else ""
+            Path(d, "swaps").write_text("Filename Type Size Used Priority\n" + others + on)
+            Path(d, "swaps-after").write_text("Filename Type Size Used Priority\n" + others)
+            act = {"works": f"cp {d}/swaps-after {d}/swaps", "fails": "return 255", "lies": ":"}[swapoff]
             stubs = f"""
 VG=lvmlmde LVROOT={d}/lvmlmde-root LVSWAP={d}/lvmlmde-swap PROC_SWAPS={d}/swaps
 udevadm() {{ :; }}
-swapoff() {{ echo "swapoff ${{1##*/}}"; }}
+swapoff() {{ echo "swapoff ${{1##*/}}"; {act}; }}
 vgchange() {{ echo "vgchange $*" >&2; {'rm -f "$LVROOT" "$LVSWAP"' if lvm_works else 'return 5'}; }}
 dmsetup() {{ echo "dmsetup $*"; rm -f "{d}/$2"; }}
 """
-            r = subprocess.run([BASH, "-c", "set -euo pipefail\n" + stubs + function("swap_off") + function("vg_down") + body],
+            r = subprocess.run([BASH, "-c", "set -euo pipefail\n" + stubs + function("swap_shown") + function("swap_off") + function("vg_down") + body],
                                capture_output=True, text=True, timeout=30)
             return r.returncode, r.stdout, sorted(p.name for p in Path(d).glob("lvmlmde-*"))
 
     def test_swap_off_only_if_on(self):
         self.assertEqual(self.run_down("swap_off")[:2], (0, "swapoff lvmlmde-swap\n"))
-        self.assertEqual(self.run_down("swap_off", swap_on=False)[:2], (0, ""))
+        self.assertEqual(self.run_down("swap_off", shown=None)[:2], (0, ""), "others' swaps are left alone")
+
+    def test_swap_known_by_any_path(self):
+        # /dm-2 is rehearsal run 1's: the live root's /dev mount was gone.
+        for shown in ("/dm-2", "/dev/dm-2", "/run/bko-lmde/live/dev/dm-2", "/dev/mapper/lvmlmde-swap"):
+            with self.subTest(shown=shown):
+                self.assertEqual(self.run_down("swap_shown; swap_off; ! swap_shown", shown=shown)[:2],
+                                 (0, f"{shown}\nswapoff lvmlmde-swap\n"))
+
+    def test_swap_still_on_is_a_failure(self):
+        for swapoff in ("fails", "lies"):
+            with self.subTest(swapoff=swapoff):
+                self.assertEqual(self.run_down("swap_off || exit 7", swapoff=swapoff)[0], 7)
 
     def test_vg_down(self):
         self.assertEqual(self.run_down("vg_down"), (0, "", []))
@@ -392,6 +418,19 @@ class Rehearsal(unittest.TestCase):
     def test_stages_what_backshot1_stage_does(self):
         want = re.search(r'^BS1_SCRIPTS="([^"]+)"$', LINUXLITE_QEMU.read_text(), re.M).group(1)
         self.assertIn(f'BS1_SCRIPTS="{want}"\n', QTEXT)
+
+    def test_any_swap_but_the_stick_s_zram_is_seen(self):
+        head = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
+        zram = "/dev/zram0                              partition\t4014076\t\t0\t\t100\n"
+        body = function("foreign_swaps", QTEXT) + function("no_foreign_swap", QTEXT)
+        for want, text in ((0, head + zram), (0, head), (1, ""), (1, head + zram + "/dm-2 partition 1 0 -2\n"),
+                           (1, head + "/dev/dm-2 partition 1 0 -2\n"), (1, head + zram + "/run/bko-lmde/live/dev/dm-2 partition 1 0 -2\n"),
+                           (1, head + "/target/zram0 file 1 0 -2\n")):
+            with self.subTest(text=text):
+                r = subprocess.run([BASH, "-c", 'on() { printf "%s" "$TEXT"; }\n' + body + "no_foreign_swap"],
+                                   env={**os.environ, "TEXT": text}, capture_output=True, text=True)
+                self.assertEqual(r.returncode, want, r.stdout + r.stderr)
+        self.assertRegex(QTEXT, r'(?m)^check "the installed system\'s swap is off[^"]*" no_foreign_swap$')
 
     def test_family_d_record_and_crypttab(self):
         r = subprocess.run([BASH, "-c", "MAP=lvmlmde BIG=mybig512\n" + function("want_record", QTEXT) + function("want_crypttab", QTEXT)

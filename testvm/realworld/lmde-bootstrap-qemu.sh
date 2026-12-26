@@ -283,6 +283,16 @@ on backotter 'test -f /cdrom/.disk/backotter.json' || die "that isn't the rescue
 swaps() { on backotter 'tail -n +2 /proc/swaps | awk "{ print \$1, (\$5 < 0 ? \"auto\" : \$5) }"'; }
 swaps_back() { test "$(swaps 2>&1)" = "$(cat "$W/swaps-before.txt")"; }
 swaps >"$W/swaps-before.txt" 2>&1 || true
+# foreign_swaps: of a /proc/swaps on stdin, every swap but a zram, whatever
+# its path (run 1's was /dm-2, not /dev/dm-2); no_foreign_swap: the stick has
+# none, and /proc/swaps was read.
+foreign_swaps() { awk 'NR > 1 && $1 !~ /^\/dev\/zram[0-9]+$/ { print $1 }'; }
+no_foreign_swap() {
+    local s f
+    s=$(on backotter 'cat /proc/swaps') && [[ $s == Filename* ]] || return 1
+    f=$(foreign_swaps <<<"$s")
+    [[ -z $f ]] || { echo "  still on: $f"; return 1; }
+}
 # The drive staged as mybig512 is (backshot1/README.md): the script and the
 # ISO (and its .debs, if they are beside it here) in backshot1/lmde/, the
 # keys in backshot1/keys/.
@@ -313,7 +323,7 @@ check "live-tools' update-initramfs was gone after the purge, and the initrd mad
     sh -c "grep -q 'is initramfs-tools. own again' '$W/bootstrap.log' && grep -qE '^    initramfs: ${MAP}[[:space:]]' '$W/bootstrap.log'"
 check "the passphrase is in neither log" sh -c "! grep -qaF -f '$PASS' '$W/bootstrap.log' '$W/console-rescue.log'"
 check "nothing of the target is still mounted" on backotter "! findmnt -rn -o SOURCE | grep -qE '$TDEV|/dev/mapper/$MAP'"
-check "the installed system's swap is off" on backotter "! tail -n +2 /proc/swaps | grep -v zram | grep -q '^/dev/dm-'"
+check "the installed system's swap is off: no swap on the stick but its own zram" no_foreign_swap
 check "no LUKS mapping and no logical volume is left" on backotter "! ls /dev/mapper | grep -q '^$MAP'"
 check "the stick's own swap is back as it was: $(tr '\n' ' ' <"$W/swaps-before.txt")" swaps_back
 check "nothing of the bootstrap's /run/bko-lmde is left" on backotter "! findmnt -rn -o TARGET | grep -q '^/run/bko-lmde' && ! test -e /run/bko-lmde"

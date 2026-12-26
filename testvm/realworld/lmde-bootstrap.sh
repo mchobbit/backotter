@@ -462,11 +462,26 @@ host_swaps_back() {
     done
     HOST_SWAPS=()
 }
-# swap_off: the installed system's swap volume off, if it is on.
-swap_off() {
+# swap_shown: the installed system's swap volume as /proc/swaps shows it;
+# fails if it isn't on.  The swapon ran chrooted into the live root, so the
+# path is that of the live root's own /dev mount: $W/live/dev/dm-N from here,
+# and /dm-N once that mount is gone (rehearsal run 1).  So only the last
+# component counts: the volume's kernel name, or its mapper name.
+swap_shown() {
     local d
-    d=$(readlink -f "$LVSWAP" 2>/dev/null) || return 0
-    if awk -v d="$d" -v n="$LVSWAP" '$1 == d || $1 == n { f = 1 } END { exit !f }' "$PROC_SWAPS"; then swapoff "$LVSWAP"; fi
+    d=$(readlink -f "$LVSWAP" 2>/dev/null) || d=$LVSWAP
+    awk -v d="${d##*/}" -v n="${LVSWAP##*/}" '
+        NR > 1 && $2 == "partition" { b = $1; sub(/.*\//, "", b); if (b == d || b == n) { print $1; f = 1 } }
+        END { exit !f }' "$PROC_SWAPS"
+}
+# swap_off: the installed system's swap volume off, if it is on; fails if it
+# is still on after.  Before teardown: a swap in use holds the live root's
+# /dev mount, and the volume itself.
+swap_off() {
+    local s
+    s=$(swap_shown) || return 0
+    swapoff "$LVSWAP" || { echo "lmde-bootstrap: swapoff $LVSWAP ($s) failed" >&2; return 1; }
+    ! s=$(swap_shown) || { echo "lmde-bootstrap: $LVSWAP is still on after swapoff ($s)" >&2; return 1; }
 }
 # vg_down: the VG's volumes gone, so the LUKS mapping can close: with the
 # rescue's lvm, or by their mappings (its lvm may keep a devices file that
@@ -482,8 +497,9 @@ vg_down() {
 }
 cleanup() {
     set +e
+    if [[ $VG_UP == yes ]]; then swap_off; fi
     teardown
-    if [[ $VG_UP == yes ]]; then swap_off; vg_down; fi
+    if [[ $VG_UP == yes ]]; then vg_down; fi
     if [[ $OPENED == yes && -e /dev/mapper/$LUKS_NAME ]]; then cryptsetup close "$LUKS_NAME"; fi
     host_swaps_back
     if findmnt -rno TARGET | grep -q "^$W"; then
@@ -902,8 +918,8 @@ step "unmounting"
 sync
 # The EXIT trap stays until the end: if a step fails, cleanup() still turns
 # the rescue's own swap on again and retries it.
+swap_off || die "couldn't turn the installed system's swap $LVSWAP off"
 teardown
-swap_off
 vg_down || die "couldn't deactivate the VG $VG"
 VG_UP=no
 cryptsetup close "$LUKS_NAME"

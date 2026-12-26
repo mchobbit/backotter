@@ -304,10 +304,9 @@ removed while this run has it (after a reboot ...)", its script
 the link warning path and in a recorded key file's warning path). No corpus golden plan has a `--key-file` key step, so none
 changed. Scenarios updated: luks_keys, linuxlite, sparky (their `--key-file`
 plans' expected step text, and "no luksRemoveKey" became "only a
-temporary key's", `removes_only_temp`). Owed: an fsmeta/judge comparison
-for the mixed case (a HoltTest1-style run with no `--key-file` at the
-format stage and one at the boot stage: the restored container's
-keyslots against the source's), and the user's approval of it.
+temporary key's", `removes_only_temp`). The mixed case's
+fsmeta/judge comparison is under "The mixed case on the farm
+(2026-12-26)", below; the user's approval of it is still owed.
 
 ## Comparison and rehearsal (2026-12-21)
 
@@ -370,6 +369,46 @@ rehearsal variant a PASS. Against ckl1-new: the same judge differences
 and the same restored key files on every guest, and no `luksRemoveKey`
 ran (HoltTest1 gives `--key-file` at every stage, so there is no
 temporary key to remove).
+
+## The mixed case on the farm (2026-12-26)
+
+HoltTest1 on chopin, run ckmix1, bko-holt 73503982 (holt-bin's, main
+0ebb18c9), the driver from be2ca260 (fix/ht1-mixed-case), records in
+/bkoscratch/holttest1d/ckmix1. No `--key-file` at partition, assemble,
+format, mount or restore, one at boot (`HT_KEY_FILE_FROM=boot`). Both
+guests' /boot is read by GRUB through the container, so assemble asks for
+a new passphrase beside its temporary key: the driver answers that prompt
+(`HT_ANSWER_PROMPT=1`). `probe/luks-keyslots.sh` tried each key on each
+active keyslot, in the source and in the restored system after it booted.
+
+| Guest | RESULT | judge | fsmeta |
+|---|---|---|---|
+| debian13-hostile | PASS | 0 differences, of 916 fields | 0 differences |
+| linuxlite82 | PASS | 0 differences, of 704 fields | 0 differences |
+
+(fsmeta sets apart the boot stage's own changes, 342 and 375; judge
+ignored 14 and 10 fields by its usual rules.)
+
+| Container (LUKS1) | source | after assemble | restored |
+|---|---|---|---|
+| debian13-hostile vda2 | 0, 1 | 0, 7 | 0, 1 |
+| linuxlite82 nvme0n1p2 | 0, 1 | 0, 7 | 0, 1 |
+| linuxlite82 nvme0n1p3 | 0, 1 | 0, 7 | 0, 1 |
+
+On both sides keyslot 0 is the passphrase's and keyslot 1
+/crypto_keyfile.bin's, each at the source's iterations. Keyslot 7 was the
+temporary key's: the boot stage removed it and no other, and no keyslot a
+user's key opens is missing (`cmp-keyslots.py`: "the same keyslots, costs
+and keys" for both guests).
+
+Not covered: LUKS2 (both guests are LUKS1), and a container for which
+assemble has no prompt. There the temporary key is the only one, so a
+boot stage's `--key-file` whose key isn't in the container stops with an
+error (cmpt20-kl-base, chimera-uefi, 2026-12-23). With a passphrase added
+as a stand-in for the prompt, chimera-uefi (LUKS2, cmpt20-klr-fix) kept
+one keyslot, as the source, but numbered 1 where the source has 0.
+
+**Not yet approved by the user.**
 
 ## Follow-ups (not fixed here)
 

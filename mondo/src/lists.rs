@@ -4,7 +4,7 @@
 
 use crate::entry::{AclEntry, AclTag, Xattr, no_slash, show};
 use crate::report::{Code, Item};
-use std::io::{self, BufRead, ErrorKind};
+use std::io::{self, BufRead, Read};
 
 /// The longest line: a 64 KiB value in hex, its name, and room.
 pub const LINE_MAX: usize = 1 << 20;
@@ -376,6 +376,7 @@ fn undo_escapes(mut text: &[u8], literal: &[u8]) -> Vec<u8> {
 }
 
 enum Line {
+    /// Without its newline.
     Is(Vec<u8>),
     /// It has been passed over.
     TooLong,
@@ -393,31 +394,25 @@ impl<R: BufRead> Lines<R> {
     }
 
     fn next(&mut self, max: usize) -> Result<Line, String> {
+        // autorewritten
         let mut line = Vec::new();
-        let (mut any, mut fits) = (false, true);
-        loop {
-            let buf = match self.r.fill_buf() {
-                Ok(b) => b,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e.to_string()),
-            };
-            if buf.is_empty() && !any {
-                return Ok(Line::End);
-            }
-            any = true;
-            let end = buf.iter().position(|&b| b == b'\n');
-            let part = &buf[..end.unwrap_or(buf.len())];
-            fits &= line.len() + part.len() <= max;
-            if fits {
-                line.extend_from_slice(part);
-            }
-            let done = end.is_some() || buf.is_empty();
-            let used = part.len() + usize::from(end.is_some());
-            self.r.consume(used);
-            if done {
-                return Ok(if fits { Line::Is(line) } else { Line::TooLong });
-            }
+        // Room for the longest line and its newline.
+        let room = (max as u64).saturating_add(1);
+        self.r
+            .by_ref()
+            .take(room)
+            .read_until(b'\n', &mut line)
+            .map_err(|e| e.to_string())?;
+        if line.is_empty() {
+            return Ok(Line::End);
         }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        } else if line.len() > max {
+            self.r.skip_until(b'\n').map_err(|e| e.to_string())?;
+            return Ok(Line::TooLong);
+        }
+        Ok(Line::Is(line))
     }
 }
 
@@ -425,7 +420,8 @@ impl<R: BufRead> Lines<R> {
 struct Blocks<R: BufRead> {
     lines: Lines<R>,
     /// The next block's first line, met where this one's end was missing.
-    next: Option<Vec<u8>>,
+    early: Option<Vec<u8>>,
+    /// The read error that ended the list for good.
     ended: Option<String>,
 }
 
@@ -438,88 +434,101 @@ impl<R: BufRead> Blocks<R> {
     fn new(r: R) -> Self {
         Self {
             lines: Lines::new(r),
-            next: None,
+            early: None,
             ended: None,
         }
     }
 
-    /// A read error ends the list for good.
-    fn line(&mut self, about: Option<&[u8]>) -> Result<Line, ListError> {
-        if let Some(l) = self.next.take() {
-            return Ok(Line::Is(l));
-        }
+    /// The next block, `None` at the end of the list.
+    fn next(&mut self) -> Result<Option<Block>, ListError> {
+        // autorewritten
         if let Some(e) = &self.ended {
             return Err(ListError::End(e.clone()));
         }
-        self.lines.next(LINE_MAX).map_err(|mut e| {
-            if let Some(path) = about {
-                e = format!("{e}, within what it says of {}", show(path));
+        let Some(path) = self.path()? else {
+            return Ok(None);
+        };
+        let mut lines = Vec::new();
+        // What the block takes in memory: each line has its `Vec` too.
+        let mut cost = path.len();
+        loop {
+            match self.line_of_block(Some(&path))? {
+                Line::Is(line) => {
+                    cost += line.len() + size_of::<Vec<u8>>();
+                    if cost > BLOCK_MAX {
+                        return Err(self.give_up(Some(path), "more than a file can have".into()));
+                    }
+                    lines.push(line);
+                }
+                Line::TooLong => {
+                    return Err(self.give_up(Some(path), "a line that is too long".into()));
+                }
+                Line::End => return Ok(Some((path, lines))),
             }
+        }
+    }
+
+    /// The path a block starts with, `None` at the end of the list.
+    fn path(&mut self) -> Result<Option<Vec<u8>>, ListError> {
+        // autorewritten
+        let line = loop {
+            match self.line(None)? {
+                Line::Is(line) if line.is_empty() => {}
+                Line::Is(line) => break line,
+                Line::TooLong => {
+                    return Err(self.give_up(None, "a line that is too long".into()));
+                }
+                Line::End => return Ok(None),
+            }
+        };
+        match line.strip_prefix(FILE) {
+            // The leading slash is taken off, and some versions then leave
+            // nothing of `/` (Rocky Linux 10's), others a dot.
+            Some(b"") => Ok(Some(b"/".to_vec())),
+            Some(path) => Ok(Some(unescape(path))),
+            None => {
+                let start = show_start(&line);
+                let text = format!("\"{start}\" where a file's name should be");
+                Err(self.give_up(None, text))
+            }
+        }
+    }
+
+    /// A block's next line.  `End` is an empty line, the next block's first
+    /// line (kept for it), or the list's end.
+    fn line_of_block(&mut self, path: Option<&[u8]>) -> Result<Line, ListError> {
+        Ok(match self.line(path)? {
+            Line::Is(line) if line.is_empty() => Line::End,
+            Line::Is(line) if line.starts_with(FILE) => {
+                self.early = Some(line);
+                Line::End
+            }
+            line => line,
+        })
+    }
+
+    /// The list's next line.  A read error names PATH, the file whose block
+    /// it cuts.
+    fn line(&mut self, path: Option<&[u8]>) -> Result<Line, ListError> {
+        // autorewritten
+        if let Some(line) = self.early.take() {
+            return Ok(Line::Is(line));
+        }
+        self.lines.next(LINE_MAX).map_err(|e| {
+            let e = match path {
+                Some(path) => format!("{e}, within what it says of {}", show(path)),
+                None => e,
+            };
             self.ended = Some(e.clone());
             ListError::End(e)
         })
     }
 
-    fn next(&mut self) -> Result<Option<Block>, ListError> {
-        let path = loop {
-            match self.line(None)? {
-                Line::End => return Ok(None),
-                Line::Is(l) if l.is_empty() => {}
-                // The leading slash is taken off, and some versions then leave
-                // nothing of `/` (Rocky Linux 10's), others a dot.
-                Line::Is(l) if l == FILE => break b"/".to_vec(),
-                Line::Is(l) if l.starts_with(FILE) => break unescape(&l[FILE.len()..]),
-                Line::Is(l) => {
-                    let start = show(&l[..l.len().min(100)]);
-                    return Err(
-                        self.pass(None, format!("\"{start}\" where a file's name should be"))
-                    );
-                }
-                Line::TooLong => {
-                    return Err(self.pass(None, "a line that is too long".into()));
-                }
-            }
-        };
-        let mut lines = Vec::new();
-        let mut cost = path.len();
-        loop {
-            match self.line(Some(&path))? {
-                Line::End => break,
-                Line::Is(l) if l.is_empty() => break,
-                Line::Is(l) if l.starts_with(FILE) => {
-                    self.next = Some(l);
-                    break;
-                }
-                Line::Is(l) => {
-                    cost = cost.saturating_add(l.len() + size_of::<Vec<u8>>());
-                    if cost > BLOCK_MAX {
-                        return Err(self.pass(Some(path), "more than a file can have".into()));
-                    }
-                    lines.push(l);
-                }
-                Line::TooLong => {
-                    return Err(self.pass(Some(path), "a line that is too long".into()));
-                }
-            }
-        }
-        Ok(Some((path, lines)))
-    }
-
-    /// Passes over the rest of a block.
-    fn pass(&mut self, path: Option<Vec<u8>>, text: String) -> ListError {
-        loop {
-            match self.line(None) {
-                Ok(Line::Is(l)) if l.starts_with(FILE) => {
-                    self.next = Some(l);
-                    break;
-                }
-                // An error here is there again for the next block.
-                Ok(Line::End) | Err(_) => break,
-                Ok(Line::Is(l)) if l.is_empty() => break,
-                Ok(_) => {}
-            }
-        }
-        ListError::Block { path, text }
+    /// Passes over the rest of a block that can't be used, and says why.
+    fn give_up(&mut self, path: Option<Vec<u8>>, why: String) -> ListError {
+        // A read error here is what the next block gets.
+        while let Ok(Line::Is(_) | Line::TooLong) = self.line_of_block(None) {}
+        ListError::Block { path, text: why }
     }
 }
 

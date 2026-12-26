@@ -845,6 +845,8 @@ pub struct Sys {
     /// The places, and what lies below them, where `look_within` gets no
     /// answer, for a test: a dead NFS server's mount (`with_hung`).
     hung: Vec<String>,
+    /// Where `look_beneath` looks, for a test (`with_beneath`).
+    beneath: HashMap<String, String>,
     /// False for dump's --sysroot (`Sys::sysroot`), which runs no command:
     /// what only a command could list (luet's packages) or do (a mount, a
     /// LUKS header's backup) is left out, and nothing is made in the tree
@@ -873,6 +875,7 @@ impl Sys {
             handles: HashMap::new(),
             xattrs: HashMap::new(),
             hung: Vec::new(),
+            beneath: HashMap::new(),
             runs_commands: true,
             key_tests: RefCell::new(HashMap::new()),
         }
@@ -921,6 +924,13 @@ impl Sys {
     #[cfg(test)]
     pub(crate) fn with_hung(mut self, abs: &str) -> Self {
         self.hung.push(abs.to_string());
+        self
+    }
+
+    /// As though DIR were the directory under what is mounted at ABS (tests).
+    #[cfg(test)]
+    pub(crate) fn with_beneath(mut self, abs: &str, dir: &str) -> Self {
+        self.beneath.insert(abs.to_string(), dir.to_string());
         self
     }
 
@@ -1793,7 +1803,7 @@ impl Sys {
         &self,
         abs: &str,
         limit: Option<Duration>,
-        probe: fn(&Path) -> T,
+        probe: impl Fn(&Path) -> T + Copy + Send + 'static,
     ) -> Option<T> {
         // (A test's hung place: no answer, without the wait.)
         let below = |h: &String| {
@@ -1818,6 +1828,30 @@ impl Sys {
             // No thread to be had: asked here, as `usage_within` does.
             Err(_) => Some(probe(&path)),
         }
+    }
+
+    /// `probe`'s answer for the directory under what is mounted at `abs`, by
+    /// `ovlorigin::view_beneath`, whose view goes when bko-holt does, if not before.
+    /// None, without a word, where it can't be had: under a --sysroot, unprivileged, on
+    /// an older kernel; or not within `limit`.
+    pub(crate) fn look_beneath<T: Send + 'static>(
+        &self,
+        abs: &str,
+        limit: Duration,
+        probe: impl Fn(&Path) -> T + Copy + Send + 'static,
+    ) -> Option<T> {
+        if self.root != Path::new("/") {
+            return self.look_within(self.beneath.get(abs)?, Some(limit), probe);
+        }
+        #[cfg(target_os = "linux")]
+        if self.privileged {
+            let look = move |dir: &Path| {
+                let (_view, at) = crate::ovlorigin::view_beneath(dir).ok()?;
+                Some(probe(&at))
+            };
+            return self.look_within(abs, Some(limit), look).flatten();
+        }
+        None
     }
 
     /// Size, free and available bytes of the filesystem mounted at `abs`:

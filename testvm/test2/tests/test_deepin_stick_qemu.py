@@ -363,6 +363,8 @@ class OnTheStick(unittest.TestCase):
         self.assertNotIn("--luks-header-dir", s)
         # The whole restore first; the close and boot stages only after it.
         self.assertLess(s.index("--through restore --commit"), s.index("--through close --commit"))
+        # 7: some btrfs snapshots are missing, and the system still has to start.
+        self.assertIn("if [ $rc -eq 0 ] || [ $rc -eq 7 ]; then", s)
 
     def test_crypt_name(self):
         self.assertEqual(dsq.crypt_name(dump(), UUID), "luks_crypt0")

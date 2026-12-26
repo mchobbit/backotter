@@ -1604,6 +1604,8 @@ mod linux {
     } else {
         None
     };
+    /// `mount_setattr(2)` (5.12), where `OPEN_TREE` is known: of the same table.
+    pub(super) const MOUNT_SETATTR: c_long = 442;
     pub(super) const AT_FDCWD: c_int = -100;
     pub(super) const AT_EMPTY_PATH: c_int = 0x1000;
     pub(super) const OPEN_TREE_CLONE: c_int = 1;
@@ -1850,6 +1852,41 @@ fn open_tree_clone(base: &Path) -> io::Result<std::os::fd::OwnedFd> {
     // SAFETY: FD is the descriptor open_tree just returned, owned by
     // nothing else.
     Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+/// A path to the directory DIR beneath anything mounted over it, good while the
+/// descriptor is open: in a private clone of the mount its parent is in
+/// (`open_tree_clone`), read-only, so that reading it changes no access time.
+///
+/// # Errors
+/// The kernel's (before 5.12 it can't), or that holt doesn't know the calls here.
+#[cfg(target_os = "linux")]
+pub(crate) fn view_beneath(dir: &Path) -> io::Result<(std::os::fd::OwnedFd, PathBuf)> {
+    use std::os::fd::AsRawFd;
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Err(io::Error::other("not a directory below another"));
+    };
+    let t = open_tree_clone(parent)?;
+    // struct mount_attr: attr_set (MOUNT_ATTR_RDONLY), attr_clr, propagation
+    // (MS_PRIVATE), userns_fd.
+    let attr = [1_u64, 0, 1 << 18, 0];
+    // SAFETY: mount_setattr(dfd, path, flags, attr, size): the path is an empty C
+    // string, and ATTR the size given; both live for the call, which only reads them.
+    let rc = unsafe {
+        linux::syscall(
+            linux::MOUNT_SETATTR,
+            std::os::raw::c_long::from(t.as_raw_fd()),
+            c"".as_ptr(),
+            std::os::raw::c_long::from(linux::AT_EMPTY_PATH),
+            attr.as_ptr(),
+            size_of_val(&attr),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let at = Path::new("/proc/self/fd").join(t.as_raw_fd().to_string());
+    Ok((t, at.join(name)))
 }
 
 /// The handle of REL (relative) in the filesystem mounted at BASE, as that
@@ -2176,6 +2213,38 @@ fn fs_uuid_fd(f: &std::os::fd::OwnedFd) -> io::Result<[u8; 16]> {
 /// The open's, or `fs_uuid_fd`'s.
 pub fn fs_uuid(p: &Path) -> io::Result<[u8; 16]> {
     fs_uuid_fd(&std::fs::File::open(p)?.into())
+}
+
+/// The fsid of the btrfs that P is on, and its `metadata_uuid`
+/// (`BTRFS_IOC_FS_INFO`).  They are the same, but where another btrfs with the same
+/// fsid was mounted before it (a disk and its copy, Linux 6.7 on): the kernel then
+/// gives this one an fsid for the moment (`temp_fsid`), and the second is what its
+/// disks have.
+///
+/// # Errors
+/// The open's, or the ioctl's: P isn't on a btrfs.
+#[cfg(target_os = "linux")]
+pub fn btrfs_uuids(p: &Path) -> io::Result<[[u8; 16]; 2]> {
+    use std::os::fd::AsRawFd;
+    let f = std::fs::File::open(p)?;
+    let mut b = vec![0u8; 1024];
+    // (`BTRFS_FS_INFO_FLAG_METADATA_UUID` in `flags`, at 48.)
+    b[48..56].copy_from_slice(&(1u64 << 2).to_ne_bytes());
+    // SAFETY: as in `fs_uuid_fd`.
+    let rc = unsafe { linux::ioctl(f.as_raw_fd(), linux::BTRFS_FS_INFO, b.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let at = |n: usize| {
+        let mut u = [0u8; 16];
+        u.copy_from_slice(&b[n..n + 16]);
+        u
+    };
+    Ok([at(16), at(64)])
+}
+#[cfg(not(target_os = "linux"))]
+pub fn btrfs_uuids(_p: &Path) -> io::Result<[[u8; 16]; 2]> {
+    Err(io::Error::other("btrfs is Linux's"))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -3439,6 +3508,51 @@ mod tests {
             before.text(),
             fs_uuid(&root).map(|u| crate::bytes::uuid(&u))
         );
+    }
+
+    /// `view_beneath` shows what is under a mount, and lets nothing be written: no
+    /// mount of the system's comes or goes by it.  As root of a user namespace.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_view_beneath_a_mount() {
+        const INSIDE: &str = "BKO_VIEW_BENEATH";
+        let d = crate::testutil::TempDir::new("ovlorigin-view");
+        if std::env::var_os(INSIDE).is_none() {
+            let unshare = || std::process::Command::new("unshare");
+            if !unshare()
+                .args(["-rm", "true"])
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                crate::skip::skip("no user namespace (unshare -rm)");
+                return;
+            }
+            let test = "ovlorigin::tests::a_view_beneath_a_mount";
+            let mut c = unshare();
+            c.arg("-rm").arg(std::env::current_exe().unwrap());
+            c.args(["--exact", test]).env(INSIDE, "1");
+            let o = c.output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+            return;
+        }
+        let at = std::fs::canonicalize(d.path()).unwrap().join("photos");
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join("own"), "").unwrap();
+        let mut mounts = Mounts(Vec::new());
+        mounts.mount(&["-t", "tmpfs", "bko-test"], &at);
+        std::fs::write(at.join("over"), "").unwrap();
+        let table = || std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let before = table();
+        let (view, seen) = view_beneath(&at).unwrap();
+        assert!(seen.join("own").exists() && !seen.join("over").exists());
+        // (ENOSYS and EPERM would be no proof that it is read-only.)
+        let e = std::fs::write(seen.join("new"), "").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ReadOnlyFilesystem);
+        assert_eq!(table(), before);
+        drop(view);
+        assert!(!seen.exists() && at.join("over").exists());
+        assert_eq!(table(), before);
+        assert!(view_beneath(Path::new("/")).is_err());
     }
 
     /// Mounts made by `restored_btrfs_end_to_end`, unmounted when dropped

@@ -2530,6 +2530,37 @@ SunOS)
         say "removing the old boot environment $be"
         beadm destroy -Ffs "$be" || exit 1
     done || exit 1
+    # The boot environments' snapshots: an update leaves two (pkg's own and
+    # the new environment's origin), and beadm destroy takes only the origin
+    # of the one it destroys.  The rest, the installer's too, stay on the
+    # running one and keep all it ever replaced (oi2610, GuestTest2
+    # t2v-20261225T0654-dcbb: ~6.9 GB of a 16 GiB pool, no room left for pkg
+    # refresh).  So each that no dataset in the pool is a clone of, and that
+    # nobody holds (userrefs 0), goes.  An origin has one field, a snapshot
+    # two, tab-separated; with no snapshots, zfs says so on stderr.  Without
+    # the whole list of origins nothing is destroyed.  Snapshots only: a name
+    # with no @ stops the update, and zfs destroy gets no -r, -R or -f.
+    root=$(zfs list -H -o name /) || { say "can't tell which dataset / is"; exit 1; }
+    case $root in
+    */*/*) ;;
+    *) say "/ is no boot environment's dataset: $root"; exit 1 ;;
+    esac
+    origins=$(zfs list -H -o origin -t filesystem,volume -r "${root%%/*}") && [ -n "$origins" ] ||
+        { say "can't list the origins in the pool ${root%%/*}"; exit 1; }
+    snaps=$(zfs list -H -o name,userrefs -t snapshot -r "${root%/*}" 2>&1) ||
+        { say "can't list the snapshots in ${root%/*}: $snaps"; exit 1; }
+    old=$(printf '%s\n' "$origins" "$snaps" | awk -F'\t' '
+        NF < 2 { origin[$1] = 1; next }
+        $2 == "0" && !($1 in origin) { print $1 }') || exit 1
+    if [ -n "$old" ]; then
+        say "removing the boot environments' old snapshots: $(printf '%s\n' "$old" | awk 'END { print NR }')"
+        printf '%s\n' "$old" | while IFS= read -r snap; do
+            case $snap in
+            ?*@?*) zfs destroy "$snap" || { say "can't destroy the snapshot $snap"; exit 1; } ;;
+            *) say "not a snapshot: $snap"; exit 1 ;;
+            esac
+        done || exit 1
+    fi
     # Downloads not kept once installed: OpenIndiana's image doesn't flush
     # them (a first update there is ~5 GiB of cache in the overlay).
     pkg set-property flush-content-cache-on-success True || exit 1
@@ -2548,14 +2579,24 @@ SunOS)
     unreached() {
         grep -Eq 'Unable to contact|Errors were encountered when attempting|Framework (stall|error)' /tmp/bko-pkg.log
     }
+    # A full disk is no network problem and no later try mends it: at once
+    # (oi2610, t2v-20261225T0654-dcbb: pkg refresh's OSError, 10 tries, then
+    # "a publisher's repository can't be reached").
+    full() {
+        grep -q 'No space left on device' /tmp/bko-pkg.log || return 0
+        cat /tmp/bko-pkg.log; say "$1 failed: the guest's disk is full"; exit 1
+    }
     tries=0
     while :; do
-        if ! pkg refresh --full >/tmp/bko-pkg.log 2>&1; then
+        pkg refresh --full >/tmp/bko-pkg.log 2>&1; rc=$?
+        full "pkg refresh --full"
+        if [ "$rc" -ne 0 ]; then
             what="pkg refresh --full failed"
         elif unreached; then
             what="pkg refresh --full couldn't reach a publisher's repository"
         else
             pkg update -v >/tmp/bko-pkg.log 2>&1; rc=$?
+            full "pkg update"
             [ "$rc" -eq 0 ] || [ "$rc" -eq 4 ] || { cat /tmp/bko-pkg.log; say "pkg update failed ($rc)"; exit 1; }
             unreached || break
             [ "$rc" -eq 4 ] || { cat /tmp/bko-pkg.log; say "pkg update couldn't reach a publisher's repository"; exit 1; }

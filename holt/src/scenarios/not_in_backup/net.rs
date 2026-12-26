@@ -5,6 +5,7 @@
 //! say so, and what the notes say is to be so.
 
 use super::*;
+use crate::scenarios::btrfs_two_mounts::{lost_under, may_be_lost_under};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The files in a directory of a filesystem: of the root (`r`), of the disk sdk1
@@ -1023,12 +1024,6 @@ fn files_that_dont_come_back_are_said() {
             FIRST,
             "under /srv goes into another directory of it".to_string(),
         ),
-        // It was mounted over a directory of its own.
-        (
-            (String::new(), &[('l', "/", "/srv/data"), ('l', "/", "/srv/data/deep")]),
-            SECOND,
-            "under /srv/data/deep/deep (if anything) is left out of the restore".to_string(),
-        ),
         // (Of its files at /boot/data another note says where they go.)
         (
             (
@@ -1038,13 +1033,8 @@ fn files_that_dont_come_back_are_said() {
             FIRST,
             "under /srv/data goes into the directory there".to_string(),
         ),
-        // Where it comes back, something was mounted over that directory: one of
-        // the root's, or a memory filesystem that the dump has as it hid another.
-        (
-            (String::new(), &[('l', "/", "/mnt/x"), ('l', "/", "/srv"), ('r', "/opt", "/mnt/x/data")]),
-            SECOND,
-            "under /srv/data (if anything) is left out of the restore".to_string(),
-        ),
+        // Where it comes back, a disk that the restore mounts there, and that a memory
+        // filesystem hid, was mounted over that directory.
         (
             (
                 String::new(),
@@ -1090,6 +1080,19 @@ fn files_that_dont_come_back_are_said() {
             "{subject} is made anew, but what the backup has of it {places}; to have that on it again, restore it there by hand afterwards"
         );
         assert_eq!(last_notes(&b), [text], "{layout:?}{:#?}", b.notes);
+    }
+    // It was mounted over a directory of its own; or, where it comes back, one of the
+    // root's directories was mounted over that.
+    let of_root = [('l', "/", "/mnt/x"), ('l', "/", "/srv"), ('r', "/opt", "/mnt/x/data")];
+    for (mounts, text) in [
+        (
+            &[('l', "/", "/srv/data"), ('l', "/", "/srv/data/deep")][..],
+            lost_under("sdl1", "/srv/data/deep", "/srv/data/deep/deep"),
+        ),
+        (&of_root, may_be_lost_under("sdl1", "/mnt/x/data", "/srv/data")),
+    ] {
+        let b = plan_of(&t, &(String::new(), mounts));
+        assert_eq!(last_notes(&b), [text], "{mounts:?}{:#?}", b.notes);
     }
 }
 
@@ -1746,11 +1749,9 @@ fn a_plan_without_a_fault_says_nothing_of_files() {
 fn what_an_older_dump_leaves_open_isnt_said() {
     let t = machine();
     let l = |at| fstab_line(0x44, at);
-    let astray = |of: &str| {
-        format!(
-            "{SECOND} is made anew, but what the backup has of it {of}; to have that on it again, restore it there by hand afterwards"
-        )
-    };
+    let into = format!(
+        "{SECOND} is made anew, but what the backup has of it under /boot/data (if anything) goes into another directory of it; to have that on it again, restore it there by hand afterwards"
+    );
     let below = [
         ('r', "/opt", "/srv/data"),
         ('l', "/", "/srv"),
@@ -1764,14 +1765,13 @@ fn what_an_older_dump_leaves_open_isnt_said() {
         ('k', "/", "/mnt/x"),
         ('l', "/", "/home"),
     ];
-    let into = "under /boot/data (if anything) goes into another directory of it";
-    let out = "under /home/data (if anything) is left out of the restore";
+    let out = may_be_lost_under("sdl1", "/srv/data", "/home/data");
     // (The sizes in MiB, the root's first.)
     let sizes = [40_u64, 60, 1024, 60, 60];
     for (fstab, mounts, says, sizes) in [
         (l("/srv"), &below[..], vec![], &sizes[..0]),
-        (l("/boot/data"), &boot, vec![astray(into)], &sizes[..0]),
-        (l("/srv"), &twice, vec![astray(out)], &sizes),
+        (l("/boot/data"), &boot, vec![into], &sizes[..0]),
+        (l("/srv"), &twice, vec![out], &sizes),
     ] {
         let v = dump_with(&t, &(fstab, mounts));
         assert_eq!(last_notes(&planned(&v)), says);

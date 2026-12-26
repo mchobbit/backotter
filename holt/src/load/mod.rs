@@ -44,6 +44,7 @@ pub mod kernelfs;
 pub(crate) mod kept;
 pub mod keptwipe;
 pub(crate) mod landing;
+pub mod late;
 pub mod layout;
 pub(crate) mod left_out;
 pub mod logcopy;
@@ -75,6 +76,7 @@ pub(crate) mod shtools;
 pub mod sizes;
 pub mod snapcore;
 pub(crate) mod snapid;
+pub mod snapshots;
 pub mod status;
 pub mod steamos;
 pub mod target;
@@ -134,6 +136,10 @@ pub const EXIT_STOPPED: u8 = 5;
 /// `restart_needed` event says so; after the restart the same run goes on
 /// from its next stage (RT14).
 pub const EXIT_RESTART: u8 = 6;
+/// The live system is restored, but not all of its btrfs snapshots
+/// (load/late.rs): every stage of the run has ended, and nothing is wrong with
+/// what the system needs.
+pub const EXIT_SNAPSHOTS: u8 = 7;
 /// bko-holt panicked: Rust's own status for it.
 pub const EXIT_PANIC: u8 = 101;
 
@@ -662,9 +668,12 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     It changes how fast the restore goes, not what it writes
   --btrfs-snapshots shared|copy
                     shared (the default): btrfs snapshots in the backup
-                    (snapper's) are made as snapshots of the one before
-                    them, then only their changes restored, so they share
-                    their extents; needs rustic-bko's restore --exact.
+                    (snapper's, or a mounted one of Timeshift's) are made
+                    as snapshots of the one before them or of the live
+                    subvolume, then only their changes restored, so they
+                    share their extents; needs rustic-bko's restore --exact.
+                    One that fails is left out and named, and load ends
+                    with 7; the live system is restored all the same.
                     copy: each is restored in full.  Give every stage
                     the same (format and restore must agree); to restore
                     by hand, give copy
@@ -678,7 +687,8 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
 
 Exit status: 0 done, 1 a stage failed (or the text of a plan, a status or a
 run without --commit was cut short), 2 bad arguments, 3 the layout isn't one
-bko-holt can load, 4 plan found problems.
+bko-holt can load, 4 plan found problems, 7 the system is restored but not all
+of its btrfs snapshots are.
 ";
 
 /// The flags `parse_args` takes a value after: the table `--json`'s first pass

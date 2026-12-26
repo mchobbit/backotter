@@ -112,7 +112,7 @@ fresh: 88 of 88 checks have no PASS by a run of their own in 14 days (88 never h
 sweep: SweepTest2 never ran, due now
 plan only: nothing started, nothing written
 HoltTest2 plan: bko-holt code d79d7c1 (not built), rustic-bko bko-bin, base BASE, ledger 0 rows (not pulled), facts chopin 05:00Z cinqcent 05:00Z
-due: 143 of 143 cells, est. 1163.8 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
+due: 144 of 144 cells, est. 1175.9 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
   holt:aerynos                       any      holt:new  no PASS yet  13.9 gm  tsv
   holt:alpine324                     any      holt:new  no PASS yet  1.4 gm  tsv
   holt:alpine325                     any      holt:new  no PASS yet  1.6 gm  tsv
@@ -190,6 +190,7 @@ due: 143 of 143 cells, est. 1163.8 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0
   holt:omnios60                      any      holt:new  no PASS yet  4.8 gm  tsv
   holt:omnios60-mirror               any      holt:new  no PASS yet  4.3 gm  tsv
   holt:openbsd8                      any      holt:new  no PASS yet  14.6 gm  tsv
+  holt:openkylin                     any      holt:new  no PASS yet  12.1 gm  tsv
   holt:pclinuxos                     any      holt:new  no PASS yet  8.2 gm  tsv
   holt:pclinuxos-bios                any      holt:new  no PASS yet  12.3 gm  tsv
   holt:pearos2611                    any      holt:new  no PASS yet  10.3 gm  tsv
@@ -257,7 +258,7 @@ due: 143 of 143 cells, est. 1163.8 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0
   holt:debian13-stack+json           any      holt:new  no PASS yet  5.0 gm  default
   holt:freebsd15-geli+json           any      holt:new  no PASS yet  5.0 gm  default
 current: 0
-fresh: 143 of 143 cells have no PASS by a run of their own in 14 days (143 never had one)
+fresh: 144 of 144 cells have no PASS by a run of their own in 14 days (144 never had one)
 sweep: SweepTest2 never ran, due now
 plan only: nothing started, nothing written
 GuestTest2 plan: base BASE, ledger 0 rows (not pulled), facts chopin 05:00Z cinqcent 05:00Z
@@ -396,4 +397,4 @@ not runnable: img:illumos (illumos/bko-holt 9f334a07f8e8: no PASS at its digest;
 not runnable: img:haiku (haiku/bko-holt bb9e1e37dcbe: no PASS at its digest; run t2 HoltTest2 haiku6; haiku/bko-rescue 4d0fbd6ccdac: no PASS at its digest (no holt:haiku6+rescue PASS at it); run t2 HoltTest2 haiku6+rescue; haiku/rustic-bko f0ca9138481d: no PASS at its digest; run t2 SticTest2 ROUND haiku6)
 fresh: 7 of 7 images have no PASS by a run of their own in 14 days (7 never had one)
 sweep: SweepTest2 never ran, due now
-combined: 363 due, 2863.8 gm, 29735 s wall, 66.0 GB, ['gate:selftest'] left over
+combined: 364 due, 2875.8 gm, 29850 s wall, 66.0 GB, ['gate:selftest'] left over

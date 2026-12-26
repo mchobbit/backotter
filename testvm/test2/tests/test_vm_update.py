@@ -1695,6 +1695,7 @@ class TestInGuest(unittest.TestCase):
                 say() {{ echo "in-guest: $*"; }}
                 sleep() {{ :; }}
                 beadm() {{ :; }}
+                zfs() {{ case "$*" in *" name /") echo rpool/ROOT/oi ;; *" origin "*) echo - ;; *" snapshot "*) ;; *) return 2 ;; esac; }}
                 pkg() {{
                     case $1 in set-property) return 0 ;; refresh) [ "$2" = --full ] || return 2 ;; update) ;; *) return 2 ;; esac
                     n=$(cat {d}/$1.count 2>/dev/null || echo 0); echo $((n + 1)) >{d}/$1.count
@@ -1776,6 +1777,33 @@ class TestInGuest(unittest.TestCase):
         self.assertEqual((rc, nr, nu), (1, 10, 10), out)
         self.assertEqual(sum(x.startswith("in-guest: pkg update couldn't reach") for x in out.splitlines()), 9, out)
         self.assertTrue(out.endswith(self.IPS_STALL + "in-guest: a publisher's repository can't be reached\n"), out)
+
+    def test_sunos_full_disk_fails_at_once(self):
+        """A full disk is no network problem (oi2610, t2v-20261225T0654-dcbb: 10 tries of pkg
+        refresh, then "a publisher's repository can't be reached"): the output whole, then what is
+        wrong, with no other try, and no known flake that would run the update again."""
+        enospc = ('Traceback (most recent call last):\n  File "/usr/bin/pkg", line 5794, in handle_errors\n'
+                  "OSError: [Errno 28] No space left on device\n")
+        flakes = json.loads((T2 / "guest" / "flakes.json").read_text())
+        sys.path.insert(0, str(T2))
+        self.addCleanup(sys.path.remove, str(T2))
+        from t2lib import guest_judge as J
+        ok = (0, "")
+        for what, refresh, update, want in (
+                ("pkg refresh --full", [(1, enospc)], [ok], (1, 1, 0)),
+                ("pkg refresh --full", [(0, enospc)], [ok], (1, 1, 0)),
+                # with a stall in the same output too: still the disk
+                ("pkg refresh --full", [(1, self.IPS_REFRESH_STALL + enospc)], [ok], (1, 1, 0)),
+                ("pkg refresh --full", [(1, self.IPS_REFRESH_STALL), (1, enospc)], [ok], (1, 2, 0)),
+                ("pkg update", [ok], [(1, enospc)], (1, 1, 1)),
+                ("pkg update", [ok], [(4, self.IPS_STALL + enospc)], (1, 1, 1)),
+                ("pkg update", [ok], [(0, enospc)], (1, 1, 1))):
+            with self.subTest(what=what, refresh=refresh, update=update):
+                rc, nr, nu, out = self.run_sunos(refresh, update)
+                self.assertEqual((rc, nr, nu), want, out)
+                self.assertTrue(out.endswith(enospc + f"in-guest: {what} failed: the guest's disk is full\n"), out)
+                self.assertNotIn("can't be reached", out)
+                self.assertIsNone(J.match_flake("oi2610", out.rstrip().splitlines()[-3:], flakes), out)
 
     def run_redox(self, fails):
         """The Redox section under a stub pkg whose update times out FAILS times: (exit status,
@@ -3031,6 +3059,122 @@ esac""",
     def test_sunos_be_prune_never_destroys_an_empty_name(self):
         rc, out, calls = self.run_be_prune("\n\n\nb;u3;;;1;static;200\nc;u4;NR;/;1;static;300\n")
         self.assertEqual((rc, calls), (0, ["list -H"]), out)
+
+    # oi2610 after its update of 2026-12-14, the oldest boot environment pruned: the one before is a
+    # clone of the running one's snapshots, /var's too.
+    BE = "rpool/ROOT/openindiana-2026:12:14"
+    KEPT = "rpool/ROOT/openindiana-2026:12:02"
+    BE_ORIGINS = ["-", "-", "-", "-", f"{BE}@2026-12-14-09:47:21", f"{BE}/var@2026-12-14-09:47:21", "-"]
+    BE_SNAPS = [(f"{ds}@{snap}", "0") for ds in (BE, BE + "/var")
+                for snap in ("install", "2026-12-14-09:44:47", "2026-12-14-09:47:21")]
+
+    def run_snap_prune(self, origins, snaps, root=BE, fails=()):
+        """The SunOS section's snapshot removal (from the line that asks which dataset / is up to
+        pkg's first command) over a stand-in zfs: ORIGINS, one per file system or volume of the
+        pool, SNAPS [(name, userrefs)] under the boot environments' parent.  FAILS: "root",
+        "origins", "snaps" (each fails after its output) or a snapshot's name.  Returns (exit
+        status, output, zfs's destroy calls, each its arguments)."""
+        lines = self.sections()["SunOS"].splitlines()
+        start = next(i for i, x in enumerate(lines) if "zfs list -H -o name /" in x)
+        end = next(i for i in range(start, len(lines)) if lines[i].strip().startswith("pkg "))
+        pool, parent = root.split("/")[0], root.rpartition("/")[0]
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "origins").write_text("".join(x + "\n" for x in origins))
+            (d / "snaps").write_text("".join(f"{n}\t{u}\n" for n, u in snaps))
+            (d / "fails").write_text("".join(x + "\n" for x in fails))
+            (d / "zfs").write_text(textwrap.dedent(f"""\
+                #!/bin/sh
+                rc() {{ ! grep -Fqx -- "$1" {d}/fails; }}
+                case "$*" in
+                "list -H -o name /") echo '{root}'; rc root ;;
+                "list -H -o origin -t filesystem,volume -r {pool}") cat {d}/origins; rc origins ;;
+                "list -H -o name,userrefs -t snapshot -r {parent}")
+                    cat {d}/snaps; [ -s {d}/snaps ] || echo "no datasets available" >&2; rc snaps ;;
+                destroy*) printf '%s|' "$@" >>{d}/calls; echo >>{d}/calls
+                    rc "$2" || {{ echo "cannot destroy '$2': dataset is busy" >&2; exit 1; }} ;;
+                *) echo "zfs stand-in: $*" >&2; exit 2 ;;
+                esac
+                """))
+            (d / "zfs").chmod(0o755)
+            script = ('say() { echo "in-guest: $*"; }\nstep() { echo "in-guest: step: $*"; }\n'
+                      + "\n".join(lines[start:end]) + "\necho fell-through\n")
+            p = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True,
+                               env={**os.environ, "PATH": f"{d}:{os.environ['PATH']}"})
+            calls = (d / "calls").read_text().splitlines() if (d / "calls").exists() else []
+        out = p.stdout + p.stderr
+        self.assertEqual(p.returncode == 0, "fell-through" in out, out)
+        return p.returncode, out, calls
+
+    def test_sunos_snapshots_no_origin_go(self):
+        """Every snapshot of the boot environments that nothing is a clone of goes, the installer's
+        too; the origins of the one kept stay.  One line says how many, known for the ips guests,
+        and no step: it alone doesn't make an update worth merging."""
+        rc, out, calls = self.run_snap_prune(self.BE_ORIGINS, self.BE_SNAPS)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(calls, [f"destroy|{ds}@{snap}|" for ds in (self.BE, self.BE + "/var")
+                                 for snap in ("install", "2026-12-14-09:44:47")], out)
+        self.assertEqual(out.splitlines(), ["in-guest: removing the boot environments' old snapshots: 4", "fell-through"])
+        self.assertEqual(self.unknown_lines("ips", out.splitlines()[:1]), [])
+        self.assertEqual(len(self.unknown_lines("apt", out.splitlines()[:1])), 1)
+
+    def test_sunos_snapshots_another_pool_and_origins_outside(self):
+        """The pool's name is read, not assumed, no /var needed; a clone anywhere in the pool counts,
+        and names compare whole: @a isn't kept for @ab's sake."""
+        root = "tank/BE/omnios-r151060"
+        rc, out, calls = self.run_snap_prune(["-", f"{root}@ab", "-"], [(f"{root}@a", "0"), (f"{root}@ab", "0"), (f"{root}@b c", "0")], root)
+        self.assertEqual((rc, calls), (0, [f"destroy|{root}@a|", f"destroy|{root}@b c|"]), out)
+
+    def test_sunos_snapshots_held_stay(self):
+        """A held one stays; so does one whose holds zfs doesn't tell (-)."""
+        snaps = [(f"{self.BE}@a", "1"), (f"{self.BE}@b", "0"), (f"{self.BE}@c", "-"), (f"{self.BE}@d", "10")]
+        rc, out, calls = self.run_snap_prune(["-"], snaps)
+        self.assertEqual((rc, calls), (0, [f"destroy|{self.BE}@b|"]), out)
+
+    def test_sunos_snapshots_nothing_to_remove_says_nothing(self):
+        for snaps in ([], self.BE_SNAPS[2::3], [(f"{self.BE}@a", "2")]):
+            with self.subTest(snaps=snaps):
+                rc, out, calls = self.run_snap_prune(self.BE_ORIGINS, snaps)
+                self.assertEqual((rc, out, calls), (0, "fell-through\n", []))
+
+    def test_sunos_snapshots_a_failed_list_destroys_nothing(self):
+        """No whole answer about /, the origins (some of them, or none at all with exit 0) or the
+        snapshots: the update fails, nothing is destroyed."""
+        for origins, fails, said in ((self.BE_ORIGINS, ["origins"], "can't list the origins in the pool rpool"),
+                                     (self.BE_ORIGINS[:5], ["origins"], "can't list the origins in the pool rpool"),
+                                     ([], ["origins"], "can't list the origins in the pool rpool"),
+                                     ([], [], "can't list the origins in the pool rpool"),
+                                     (self.BE_ORIGINS, ["snaps"], "can't list the snapshots in rpool/ROOT: "),
+                                     (self.BE_ORIGINS, ["root"], "can't tell which dataset / is")):
+            with self.subTest(origins=origins, fails=fails):
+                rc, out, calls = self.run_snap_prune(origins, self.BE_SNAPS, fails=fails)
+                self.assertEqual((rc, calls), (1, []), out)
+                self.assertIn(f"in-guest: {said}", out)
+
+    def test_sunos_snapshots_root_not_a_boot_environment(self):
+        """A root right under the pool, or the pool's own: its parent would be the whole pool."""
+        for root in ("rpool", "rpool/root"):
+            with self.subTest(root=root):
+                rc, out, calls = self.run_snap_prune(["-"], [(f"{root}@a", "0")], root)
+                self.assertEqual((rc, calls), (1, []), out)
+                self.assertIn(f"in-guest: / is no boot environment's dataset: {root}\n", out)
+
+    def test_sunos_snapshots_destroy_failure_stops(self):
+        bad = f"{self.BE}@2026-12-14-09:44:47"
+        rc, out, calls = self.run_snap_prune(self.BE_ORIGINS, self.BE_SNAPS, fails=[bad])
+        self.assertEqual((rc, calls), (1, [f"destroy|{self.BE}@install|", f"destroy|{bad}|"]), out)
+        self.assertIn(f"in-guest: can't destroy the snapshot {bad}\n", out)
+
+    def test_sunos_snapshots_never_a_file_system(self):
+        """A name with no @, or with nothing before or after it, never reaches zfs destroy, whatever
+        zfs listed; and no zfs destroy in the section has an option."""
+        for name in (self.KEPT, "rpool", "@a", f"{self.BE}@"):
+            with self.subTest(name=name):
+                rc, out, calls = self.run_snap_prune(["-"], [(name, "0")])
+                self.assertEqual((rc, calls), (1, []), out)
+                self.assertIn(f"in-guest: not a snapshot: {name}\n", out)
+        code = [x for x in self.sections()["SunOS"].splitlines() if not x.lstrip().startswith("#")]
+        self.assertEqual(re.findall(r"zfs destroy (\S+)", "\n".join(code)), ['"$snap"'])
 
 
 # --- pkgset.sh under stub commands --------------------------------------------------------------

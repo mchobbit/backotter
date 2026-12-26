@@ -4,7 +4,9 @@
 //! replays it (its QEMU rehearsal 4 checked the installed system), in small:
 //! the ESP is 300 MiB there.
 
-use super::{LINUX, arr, efi_load_option, luks1_header, plan_text_of, put, run, s, u};
+use super::{
+    LINUX, arr, assert_shares, efi_load_option, luks1_header, plan_text_of, put, run, s, u,
+};
 use crate::efi::GLOBAL;
 use crate::json::Value;
 use crate::load::commands::{
@@ -406,9 +408,13 @@ fn openmamba_restore() {
     let r = plan_text_of(b.stage(Stage::Restore));
     let (snap, sid) = SNAPSHOT;
     assert!(r.contains("!/.snapshots/1/snapshot/**\n"), "{r}");
-    assert!(r.contains(&format!("# {snap}: a snapshot of @, then made exact from the backup's /.snapshots/1/snapshot (ID {sid}, as on the source)\n")), "{r}");
-    assert!(r.contains(&format!("--exact --clone-from /={top}/@ latest:/.snapshots/1/snapshot {top}/{snap}")), "{r}");
-    assert!(r.contains(&format!("btrfs property set -ts {top}/{snap} ro true\n")), "{r}");
+    assert_shares(
+        &r,
+        &top,
+        [snap, "@", "/.snapshots/1/snapshot"],
+        sid.into(),
+        ["/", "@"],
+    );
     let bt = plan_text_of(b.stage(Stage::Boot));
     // The boot stage: openmamba's host-only dracut once, then GRUB.
     let remake = format!("chroot /mnt/bko-target sh -c {}\n", shell_quote(OPENMAMBA_DRACUT_EACH_KERNEL_TAB));

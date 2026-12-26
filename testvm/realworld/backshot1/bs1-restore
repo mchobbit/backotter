@@ -684,7 +684,7 @@ fi
 step "repartitioning, reformatting and restoring"
 if [[ $REDO == yes ]]; then must "${LOAD[@]}" --only partition --commit; fi
 log_at=$(wc -l <"$LOG")
-must "${LOAD[@]}" --through restore --commit
+load_through restore "$ATTEMPT" || die "this failed: bko-holt load --through restore (exit $?)"
 if [[ $LOAD_WIPES == yes ]]; then
     WIPED=$(load_wiped)
     # With nothing wiped before it, a stage load skips as done would leave
@@ -912,6 +912,16 @@ if [[ -d $bedir && ! -L $bedir ]] &&
         strict_left+=(--without run/bko-be "load's mount points for a second boot environment, and what is mounted there")
     fi
 fi
+# What the tree lacks for a btrfs snapshot that load couldn't restore: the run
+# fails for it, but only at its end, once the system can start.
+if [[ ${#LACKING[@]} -gt 0 ]]; then
+    left=$(lacking_removed "$ATTEMPT/lacking.json" "$ATTEMPT/diff.txt")
+    changes=$((changes > left ? changes - left : 0))
+    say "$left of the diff's removals are the btrfs snapshots that load couldn't restore"
+    while IFS= read -r -d '' x; do
+        strict_left+=(--without "${x#/}" "a btrfs snapshot that load couldn't restore, or a file beside it")
+    done < <(lacking "$ATTEMPT/lacking.json" places)
+fi
 say "differences: $changes (the list is in diff.txt)"
 [[ $changes -eq 0 ]] || die "$changes files differ from the backup after the restore"
 
@@ -951,7 +961,7 @@ say "$strict_out"
 echo "$strict_out" >>"$ATTEMPT/strict.txt"      # bs1-verify's to read
 
 step "redoing the boot loader"
-must "${LOAD[@]}" --through close --commit
+load_through close "$ATTEMPT" || die "this failed: bko-holt load --through close (exit $?)"
 # A restored system still boots here if the stage is skipped, from the boot files
 # in its backup and the firmware's old entry.  It wouldn't on another disk.
 ! grep -q '^# ---- boot: done already' "$LOG" || die "bko-holt skipped the boot stage"
@@ -960,8 +970,10 @@ step "checking the rebuilt disk against the layout"
 "${LOAD[@]}" --only status >"$ATTEMPT/status.txt" 2>&1
 rc=$?
 tee -a "$LOG" <"$ATTEMPT/status.txt"
-[[ $rc -eq 0 ]] && grep -q '^next: nothing; every stage is done' "$ATTEMPT/status.txt" ||
+[[ $rc -eq 0 ]] && load_ended "$ATTEMPT/status.txt" ||
     die "the disk doesn't match the layout (status.txt)"
+[[ ${#LACKING[@]} -eq 0 ]] ||
+    die "the system is restored, but not all its btrfs snapshots are: $(printf '%s; ' "${LACKING[@]}")"
 
 # FreeBSD: base's efibootmgr in place of bs1-efi (bsd_entries_named:
 # bs1-common-freebsd).

@@ -1956,7 +1956,8 @@ reverse-video space: the bar is reverse-video spaces in every profile
 - Without `progress` events the bar is a timer only ("running for 21
   min").  A skipped stage shows `[-]` and "nothing to do".
 - `l` shows the log's last 200 lines in a text view; Esc there comes back.
-- `end` with exit 0 goes to Done, once no run is left to start;
+- `end` with exit 0, or with 7 (snapshots missing), goes to Done, once no run
+  is left to start;
   `failed`, or `end` with any other exit, goes to Failure.  If bko-rescue
   restarts, it finds load still running and carries on here; a run it
   only followed goes to Done when it was the restore's last ("10d. A
@@ -2093,6 +2094,12 @@ reverse-video space: the bar is reverse-video spaces in every profile
   "Remove the stick first, or the computer may start from it again", with
   < Restart anyway >.
 - No Back: nothing is left to go back to.
+- `end` with exit 7, or its `snapshots_missing` (btrfs-snapshots.md, "When a
+  snapshot fails"): the title says "lovelace is restored, but not all its
+  snapshots", the warnings name them, and the text says that the system itself
+  is complete and that the backup still has them.  < Try again > runs the
+  stages that `status` gives; it asks for the backup's password again, as the
+  secrets are gone by then.
 - A dry run's Done ("The dry run of lovelace is done") says "Nothing was
   written: 92 commands would have run, and none did.  Your disks are as
   they were.", then, where the archiver ran read-only (open question 5),

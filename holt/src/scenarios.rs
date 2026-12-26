@@ -161,6 +161,35 @@ fn unflag_exe() -> String {
     )
 }
 
+/// R, a plan's restore stage as text, makes the read-only snapshot PATH in the
+/// btrfs mounted at TOP: under a temporary name and with its ID, from BASE, whose
+/// immutable and append-only entries lose those flags in it (load/unflag.rs); then
+/// exact from the backup's AT, cloning the files that LIVE (FROM in the backup)
+/// has; then in its place, and read-only.
+fn assert_shares(
+    r: &str,
+    top: &str,
+    [path, base, at]: [&str; 3],
+    id: u64,
+    [from, live]: [&str; 2],
+) {
+    let new = format!("{top}/.bko-holt-unfinished-{id}");
+    let exe = unflag_exe();
+    let mut rest = r;
+    for step in [
+        format!("# {path}: a snapshot of {base} (ID {id}, as on the source), under a temporary name until it is made exact\n"),
+        "\"$holt\" clear-restricting-flags \"$new\"\n".to_string(),
+        format!(" sh {path} {new} {top}/{path} {id} {exe} {top}/{base}"),
+        "clone() { \"$@\" restore --numeric-id --exact --clone-from \"$from=$live\" \"$src\" \"$d\"; }\n".to_string(),
+        format!(" sh {path} {new} latest:{at} {from} {top}/{live} "),
+        format!(" sh {new} {top}/{path}\n"),
+        format!("btrfs property set -ts {top}/{path} ro true\n"),
+    ] {
+        let i = rest.find(&step).unwrap_or_else(|| panic!("no {step}after the steps before it: {r}"));
+        rest = &rest[i + step.len()..];
+    }
+}
+
 fn s<'a>(v: &'a Value, path: &[&str]) -> &'a str {
     v.at(path)
         .and_then(Value::as_str)

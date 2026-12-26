@@ -794,7 +794,7 @@ fn a_snapshot_by_hand_stays_a_shared_snapshot() {
     assert_eq!(mounts(&b), mounts(&old));
     let r = text(b.stage(Stage::Restore));
     assert!(r.contains("!/mnt/snap/**\n"), "{r}");
-    let snapshot = "btrfs subvolume snapshot /run/bko-holt/btrfs/b7b7b7b7-0000-4000-8000-000000000003/@rootfs \"$d\"";
+    let snapshot = "# @rootfs/.snapshots/1/snapshot: a snapshot of @rootfs (ID ";
     assert!(
         text(old.stage(Stage::Restore)).contains(snapshot),
         "{}",

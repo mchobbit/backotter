@@ -215,6 +215,7 @@ others:
 | `STAGE.unfinished` (`partition`, `assemble`, `format`) | as STAGE begins; `assemble`'s says too what of what it makes was open then, and the members of the arrays that hold what they held (below) | as it ends, or its first command failed and changed nothing; `assemble`'s and `format`'s also as `partition` begins, and where `left` goes | STAGE's row is "partly", and `--through` runs it again; `mount` is refused (not for `partition`'s) |
 | `emptied` | as `partition` ends, where a kept LUKS2 header is to go back | as `mount`, `restore`, `boot` or (with the tree mounted) `close` is reached, and as `partition` begins | `assemble` may clear that container |
 | `restore.started`, `restore.done` | as `restore` begins, and ends: the snapshot | as `partition` begins; the first also as `format` ends, the second as `assemble`, `format` or `restore` begins | whether the session's last copy is whole; `next` |
+| `snapshots.failed` | as `restore` ends, where btrfs snapshots are missing: the layout and the targets, and a line of JSON with the names; again as `close` ends after `boot`: they are due now | as `partition` or `restore` begins, and as `format` ends | the rows, `next` and the exit status (btrfs-snapshots.md, "When a snapshot fails") |
 | `boot.started`, `boot.done` | as `boot` begins, and ends: the session's last one, whose the first says | as `restore` begins (under `--json`, `partition` too) or `format` ends; the second also as `boot` begins | `boot`'s row; `next` |
 | `keys.done` | once `boot`'s key steps have run | as `partition`, `assemble` or `restore` begins | they aren't run again |
 | `opened` | as `open` ends | as `partition` begins | `next` |
@@ -1354,7 +1355,9 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
 Exit status: 0 done, 1 a stage failed, 2 bad arguments, 3 the layout isn't
 one load supports, 4 `plan` found problems (nothing written), or in text
 mode `format` or `restore` was refused as its turn came, after the stages
-before it had run (holt-json.md, "Exit statuses").
+before it had run, 7 the live system is restored, but some of its btrfs
+snapshots aren't (holt-json.md, "Exit statuses"; a script goes on to `--through
+close` after it).
 
 ## Safety
 

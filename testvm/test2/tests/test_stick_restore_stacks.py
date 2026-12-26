@@ -2413,7 +2413,7 @@ esac
     def test_boot_entry_after_the_boot_stage(self):
         t = self.t
         made = t.index("[[ ${#ESPENTRY[@]} -eq 0 ]] || espentry_make")
-        self.assertLess(t.index('run "${LOAD[@]}" --through close --commit'), made)
+        self.assertLess(t.index('load_through close "$WORK"'), made)
         self.assertLess(made, t.index('"${LOAD[@]}" --only status'))
         self.assertLess(t.index("        espentry_plan\n"), t.index("THESE DISKS WILL BE ERASED"))
 
@@ -2433,7 +2433,7 @@ esac
             f"  bko-holt: warning: {added}\nbko-holt: warning: {cant}\nbko-holt: warning: {added}\n"
             "bko-holt: warning: /x: something else\n")
         self.assertEqual(run().stdout, f"{added}\n{cant}\n")
-        a = self.t.index("        PASS)\n            say \"RESULT: PASS\"")
+        a = self.t.index("        PASS | PARTIAL)\n            say \"RESULT: $RESULT")
         self.assertIn("< <(mkinitfs_words)", self.t[a:self.t.index(";;", a)])
 
     def test_keys_in_ram(self):
@@ -2502,7 +2502,7 @@ class MetaCompare(unittest.TestCase):
         exe(t / "bin" / "rustic-bko", FAKE_RUSTIC)
         exe(t / "bin" / "zfs", FAKE_ZFS)
         os.environ["FAKE_T"] = str(t)
-        self.func = function(LIB.read_text(), "meta_compare")
+        self.func = function(LIB.read_text(), "meta_compare") + function(LIB.read_text(), "lacking")
         self.canmount = {"rpool/ROOT/ubuntu_new": "noauto", "rpool/USERDATA/home": "on",
                          "rpool/ROOT/ubuntu_old": "noauto", "rpool/srv": "noauto"}
 
@@ -2513,7 +2513,7 @@ class MetaCompare(unittest.TestCase):
             d["size"] = size
         return d
 
-    def go(self, mounts, snap, tree):
+    def go(self, mounts, snap, tree, status=""):
         T = self.TREE
         (self.t / "mounts").write_text("".join(" ".join(m) + "\n" for m in mounts))
         (self.t / "snap.json").write_text(json.dumps([self.e(*x) for x in snap]))
@@ -2523,7 +2523,7 @@ class MetaCompare(unittest.TestCase):
         script = f"""set -uo pipefail
 export PATH={self.t}/bin:$PATH LOG={self.t}/log BIN={self.t}/bin
 {self.func}
-meta_compare repo pw snap:/ {T} {self.t}/out
+meta_compare repo pw snap:/ {T} {self.t}/out "" "{status}"
 echo "RC=$?"
 """
         exe(self.t / "s.sh", script)
@@ -2555,6 +2555,25 @@ echo "RC=$?"
         self.assertNotIn("run/bko-be", unexpected)
         self.assertNotIn("dev/null", unexpected + expected)
         self.assertEqual(unexpected.splitlines(), ["home/u/notes: size 5, restored 6; mode 644, restored 600"])
+
+    def test_missing_snapshots_are_no_difference(self):
+        """A btrfs snapshot that load couldn't restore, and the file it took
+        away beside it: load names them, and the comparison is about the rest."""
+        mounts = [(self.TREE, "btrfs", "/dev/vda2[/@]")]
+        snap = [("etc",), (".snapshots",), (".snapshots/7",), (".snapshots/7/info.xml", "file", 5, 0o100600),
+                (".snapshots/7/snapshot",), (".snapshots/7/snapshot/etc",), (".snapshots/70",), ("srv",), ("srv/www", "dir", 0, 0o40700), ("srv/www/a",)]
+        tree = [("etc",), (".snapshots",), (".snapshots/7",), ("srv",), ("srv/www",)]
+        doc = self.t / "lacking.json"
+        doc.write_text(json.dumps({"snapshots_missing": [
+            {"path": "/x", "at": "/.snapshots/7/snapshot", "gone": ["/.snapshots/7/info.xml"], "text": "one"},
+            {"path": "/y", "at": "/srv/www", "gone": [], "text": "two"}, {"path": "/z", "at": None, "gone": [], "text": "three"}]}))
+        r, unexpected, _ = self.go(mounts, snap, tree, doc)
+        self.assertEqual(unexpected.splitlines(), [".snapshots/70: in the backup, not restored (dir)"], r.stdout)
+        self.assertIn("RC=1", r.stdout)
+        # No status, or one without them (no file): all of it counts.
+        for status in ("", self.t / "none.json"):
+            _, unexpected, _ = self.go(mounts, snap, tree, status)
+            self.assertEqual(len(unexpected.splitlines()), 6, unexpected)
 
     def test_a_whole_restore_passes(self):
         mounts, snap, tree = self.ubuntu()

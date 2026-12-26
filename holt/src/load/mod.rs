@@ -134,6 +134,10 @@ pub const EXIT_STOPPED: u8 = 5;
 /// `restart_needed` event says so; after the restart the same run goes on
 /// from its next stage (RT14).
 pub const EXIT_RESTART: u8 = 6;
+/// The live system is restored, but not all of its btrfs snapshots
+/// (load/late.rs): every stage of the run has ended, and nothing is wrong with
+/// what the system needs.
+pub const EXIT_SNAPSHOTS: u8 = 7;
 /// bko-holt panicked: Rust's own status for it.
 pub const EXIT_PANIC: u8 = 101;
 
@@ -667,7 +671,7 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     subvolume, then only their changes restored, so they
                     share their extents; needs rustic-bko's restore --exact.
                     One that fails is left out and named, and load ends
-                    with 1; the live system is restored all the same.
+                    with 7; the live system is restored all the same.
                     copy: each is restored in full.  Give every stage
                     the same (format and restore must agree); to restore
                     by hand, give copy
@@ -679,9 +683,10 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     must have, else it is a plan problem
   -h, --help        show this help
 
-Exit status: 0 done, 1 a stage or a btrfs snapshot failed (or the text of a
-plan, a status or a run without --commit was cut short), 2 bad arguments, 3 the layout isn't one
-bko-holt can load, 4 plan found problems.
+Exit status: 0 done, 1 a stage failed (or the text of a plan, a status or a
+run without --commit was cut short), 2 bad arguments, 3 the layout isn't one
+bko-holt can load, 4 plan found problems, 7 the system is restored but not all
+of its btrfs snapshots are.
 ";
 
 /// The flags `parse_args` takes a value after: the table `--json`'s first pass

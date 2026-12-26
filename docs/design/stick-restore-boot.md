@@ -129,7 +129,9 @@ already do.
 11. **Exit status** for the console: 0 PASS; 1 refused before any write;
     2 failed after erasing started (the disks may have been erased); 3
     restored and the boot loader set up, but a check after (D8's compare,
-    or load's status) failed.
+    or load's status) failed; 5 restored and checked, but not all the btrfs
+    snapshots are there (`RESULT: PARTIAL`, with their names:
+    btrfs-snapshots.md, "When a snapshot fails").
 
 ### The console (`console`)
 

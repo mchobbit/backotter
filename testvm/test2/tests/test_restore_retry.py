@@ -81,7 +81,7 @@ if d["kept"] and remakes and not blank and not partition and not d["emptied"]:
 another = open(T + "/another").read() if d["another"] and d["holds"] and "restore" in todo and not partition else ""
 if another and (d["open"] or not d["array"]):
     problems.append((code["OtherSnapshot"], another))
-if "--json" in a:
+if "--json" in a and only != "status":
     assert not only and not through, a
     # bs1-restore's: its key files are private copies (key_file_unsafe otherwise).
     if "--archiver" in a:
@@ -110,8 +110,13 @@ elif problems:
         print("bko-holt load: " + x, file=sys.stderr)
 if problems:
     sys.exit(4)
-if only == "status":
-    print("next: nothing; every stage is done")
+# Snapshots the restore stage couldn't make (exit 7), as load has them.
+lacks = json.load(open(T + "/lacks")) if os.path.exists(T + "/lacks") else []
+if only == "status" and "--json" in a:
+    print(json.dumps({"format": "bko-holt-status", "snapshots_missing": lacks}))
+elif only == "status":
+    print("close      done" if lacks and not d["mounted"] else "close      to do")
+    print("next: mount" if lacks else "next: nothing; every stage is done")
 if not commit or only == "status":
     if only == "partition":
         print("# ---- partition ----\n" + d["partition_plan"])
@@ -149,8 +154,10 @@ for s in todo:
             rc = 1
             break
         d["holds"] = "a whole restore"
+        rc = 7 if lacks else 0
     elif s == "close":
         d.update(open=False, mounted=False)
+        rc = 7 if through and lacks and not os.path.exists(T + "/close-fails") else 1 if os.path.exists(T + "/close-fails") else 0
 json.dump(d, open(P, "w"))
 sys.exit(rc)
 '''
@@ -294,20 +301,20 @@ class Stick(Base):
         (t / "work").mkdir()
         own = "".join(function(STICK, n) for n in ("say", "run", "targets_text", "kept_refusal", "another_refusal", "finish", "src_words", "printable",
                                                      "esp_gone", "esp_words", "espcopy_words", "mkinitfs_words", "left_out_words",
-                                                     "accept_empty_screen", "accept_empty_confirm", "luks_defaults_confirm"))
+                                                     "accept_empty_screen", "accept_empty_confirm", "luks_defaults_confirm", "lacking_words"))
         own += re.search(r"^ESPCOPY=.*\n", STICK.read_text(), re.M).group(0)       # as the script starts them
-        own += "".join(function(LIB, n) for n in ("step", "die", "confirm_word"))
+        own += "".join(function(LIB, n) for n in ("step", "die", "confirm_word", "load_through", "lacking", "load_ended"))
         return self.bash(f"""set -uo pipefail
 WORK={t}/work LOG={t}/work/run.log BIN={t}/holt STACKSPY={BIN}/bko-stick-stacks TGT=/mnt/bko-target CFG={t}/cfg BK={t}/bk PROBE={t}/probe PWF={t}/pw
 STEP=starting RESULT=FAIL REASON= DRY={'yes' if dry else 'no'} ERASING=no LOADED=no REDO=no TO_MENU=no BK_MNT=no OWN_MNT=no PW_OURS=no
 ANY=no BKPART=p4 BKDISK= STICK=sdz MID=m MREL=m HOST=h OS=Deepin SNAP_ID=1 SNAP_WHEN=now SNAP_BYTES=1 SNAPARG=1:/
 PARTIAL_N= HEALED=no BUILT_DEGRADED=no ROOTMETA=no ONLY_DISK=yes REPO=/r PW=/p LAYOUT={t}/run/layout.json
-DEG_LINES=() TOKENS=() KEYSAID=() OTHER=() EXCLUDED=() DISKS=() SRCS=(vda) TARGETS=(vdb) LEAVE_OUT=() LEFT_IMGS=() ACCEPT=() ACC_WORDS=() ACC_HOW=() LUKSDEF=() nh={2 if kept else 0}
+DEG_LINES=() TOKENS=() KEYSAID=() OTHER=() EXCLUDED=() DISKS=() SRCS=(vda) TARGETS=(vdb) LEAVE_OUT=() LEFT_IMGS=() ACCEPT=() ACC_WORDS=() ACC_HOW=() LUKSDEF=() LACKING=() nh={2 if kept else 0}
 LOAD=("$BIN/bko-holt" load "$LAYOUT" --map vda=/dev/vdb --erase /dev/vdb --only-disk vdb)
 {own}
 snap_text() {{ :; }}
 os_of() {{ return 1; }}
-meta_compare() {{ :; }}
+meta_compare() {{ cp "$7" {t}/compared-without 2>/dev/null; [[ ! -e {t}/differs ]]; }}
 trap finish EXIT
 {lines(STICK, 'step "planning the restore"')}""", answer + "\n" if answer else "")
 
@@ -345,6 +352,49 @@ trap finish EXIT
             self.assertEqual(self.disk()["holds"], "a whole restore")
         r, load = self.go()
         self.assertEqual((r.returncode, load), (0, self.AGAIN), r.stdout + r.stderr)
+
+    # What load's status says of two snapshots it couldn't restore.
+    LACKS = [{"path": "/.bko-holt/btrfs/U/.snapshots/7/snapshot", "at": "/.snapshots/7/snapshot", "gone": ["/.snapshots/7/info.xml"],
+              "text": "the btrfs snapshot @/.snapshots/7/snapshot"},
+             {"path": "/.bko-holt/btrfs/U/@old", "at": None, "gone": [], "text": "the btrfs snapshot @old\nin two lines"}]
+
+    def lacks(self):
+        (self.t / "lacks").write_text(json.dumps(self.LACKS))
+
+    def test_missing_snapshots_dont_stop_boot(self):
+        """Load's exit 7 (docs/design/btrfs-snapshots.md): the live system is
+        restored, so its boot loader is set up and it is checked, and the run
+        ends non-zero with the names."""
+        self.lacks()
+        r, load = self.go()
+        status = STATUS + " --json"
+        self.assertEqual((r.returncode, load), (5, [PLAN, RESTORE_W, status, CLOSE_W, status, STATUS]), r.stdout + r.stderr)
+        self.assertIn("RESULT: PARTIAL: the system is restored and starts, but not all its btrfs snapshots are", r.stdout)
+        self.assertNotIn("won't start as they are", r.stdout)
+        result = (self.t / "work" / "RESULT").read_text()
+        self.assertTrue(result.startswith("PARTIAL\n"), result)
+        self.assertIn("\nmissing snapshot: the btrfs snapshot @old in two lines\n", result)
+        for x in self.LACKS:
+            self.assertIn("  " + x["text"], r.stdout)
+        # The comparison is told what the tree lacks for them.
+        self.assertEqual(json.loads((self.t / "compared-without").read_text())["snapshots_missing"], self.LACKS)
+
+    def test_missing_snapshots_and_a_difference(self):
+        """What the comparison found is still a failed check, with the names."""
+        self.lacks()
+        (self.t / "differs").write_text("")
+        r, _ = self.go()
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("RESULT: FAIL: the restored files differ", r.stdout)
+        self.assertIn("  " + self.LACKS[0]["text"], r.stdout)
+
+    def test_missing_snapshots_and_no_boot_loader(self):
+        """Any other failure stays one: after 7 at the restore stage too."""
+        self.lacks()
+        (self.t / "close-fails").write_text("")
+        r, _ = self.go()
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("RESULT: FAIL: bko-holt load --through close failed (exit 1)", r.stdout)
 
     def test_dry_run_writes_nothing(self):
         self.go()
@@ -422,11 +472,11 @@ class Bs1(Base):
         t = self.t
         shutil.rmtree(t / "work")
         (t / "work").mkdir()
-        own = "".join(function(BS1_COMMON, n) for n in ("say", "step", "die", "run", "must"))
+        own = "".join(function(BS1_COMMON, n) for n in ("say", "step", "die", "run", "must", "load_through", "lacking"))
         return self.bash(f"""set -uo pipefail
 ATTEMPT={t}/work LOG={t}/work/restore.log RUN={t}/run BIN={t}/holt HERE={t} STEP=starting
 FREEBSD= FIT= REFORMAT=() ONLY_DISK=yes PLAN_ONLY={'yes' if plan_only else 'no'} WIPED=no ERASE=SER1
-LOAD_WIPES={'yes' if load_wipes else 'no'} RUNDIR={t}/rundir HOLT_RUN={t}/holt-run
+LACKING=() LOAD_WIPES={'yes' if load_wipes else 'no'} RUNDIR={t}/rundir HOLT_RUN={t}/holt-run
 REPO=/r SNAP=/ disk=vdb drive=sdz stick=sdz bystanders=
 layout_is_uefi() {{ return 1; }}
 layout_keys() {{ :; }}
@@ -691,6 +741,22 @@ class Words(Base):
 
     def test_one_function(self):
         self.assertEqual(function(STICK, "kept_refusal"), function(BS1_RESTORE, "kept_refusal"))
+        for n in ("load_through", "lacking", "load_ended", "lacking_removed"):
+            self.assertEqual(function(LIB, n), function(BS1_COMMON, n))
+
+    def test_no_script_stops_at_missing_snapshots(self):
+        """Load's exit 7 isn't a failure to stop at, after either stage: each
+        script goes by load_through, and judges the end by load_ended."""
+        holt = re.search(r"^pub const EXIT_SNAPSHOTS: u8 = (\d+);", (LOAD_SRC / "mod.rs").read_text(), re.M).group(1)
+        self.assertIn(f"[[ $rc -eq {holt} ]] || return", function(LIB, "load_through"))
+        for path in (STICK, BS1_RESTORE, BIN / "bko-realworld-1a"):
+            text = path.read_text()
+            self.assertNotIn("--through restore --commit", text, path)
+            self.assertNotIn("--through close --commit", text, path)
+            self.assertRegex(text, r'load_through restore "\$\w+"')
+            self.assertRegex(text, r'load_through close "\$\w+" \|\| die ')
+            self.assertRegex(text, r'&& load_ended "\$\w+/status.txt" \|\|\n    die ')
+            self.assertRegex(text, r"\[\[ \$\{#LACKING\[@\]\} -eq 0 \]\] \|\| *\n? *(die |\{ RESULT=PARTIAL .*exit 5; \})")
 
     def test_kept_refusal(self):
         kept, left_open = refusals()

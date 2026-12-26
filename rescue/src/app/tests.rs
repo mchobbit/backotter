@@ -7051,6 +7051,9 @@ mod follow;
 // A restore's warnings, on its last screen: tests/warnings.rs.
 mod warnings;
 
+// A restore that lacks btrfs snapshots: tests/snapshots.rs.
+mod snapshots;
+
 // Backups found on this computer's disks: tests/found.rs.
 mod found;
 

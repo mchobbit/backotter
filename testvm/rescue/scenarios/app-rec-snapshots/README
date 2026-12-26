@@ -1,0 +1,4 @@
+Built by ../../make-disk-fixtures.py from rec-debian13-stack's recorded documents: a restore
+that lacks two btrfs snapshots (snapshots_failed, exit 7), the secrets wiped in boot; status
+then, and Go on's runs from the password on, which restore them (btrfs-snapshots.md, "When a
+snapshot fails").  That machine has no btrfs: only the events and the status name one.

@@ -113,12 +113,170 @@ RUSTIC_STRICT_EXIT=true rustic-bko -P /run/bko-holt/archiver-profile.toml --repo
 mkdir -p /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007
 # btrfs bc000000-0000-4000-8000-000000000007: its shared snapshots (noatime: reading them changes nothing)
 mount -t btrfs -o subvolid=5,noatime /dev/sdq4 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007
-# @snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root: a snapshot of @root, then made exact from the backup's /.snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root (ID 262, as on the source)
-sh -c 'd=/run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root; p=/run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011; mkdir -p "$p" && touch -r "$p" /run/bko-holt/times.ref || exit; if [ -d "$d" ] && [ "$(stat -c %i "$d")" != 256 ] && [ -z "$(ls -A "$d")" ]; then rmdir "$d" && btrfs subvolume snapshot /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@root "$d" && bko-holt clear-restricting-flags "$d" && RUSTIC_STRICT_EXIT=true rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress restore --numeric-id --exact --clone-from /=/run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@root latest:/.snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root; elif [ -d "$d" ] && [ "$(stat -c %i "$d")" = 256 ] && btrfs subvolume show "$d" | grep -q '\''Parent UUID:[[:space:]]*[0-9a-fA-F]'\''; then echo "@snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root: an earlier attempt'\''s snapshot, made exact again" && bko-holt clear-restricting-flags "$d" && RUSTIC_STRICT_EXIT=true rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress restore --numeric-id --exact --clone-from /=/run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@root latest:/.snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root; elif [ -d "$d" ] && [ "$(stat -c %i "$d")" = 256 ]; then echo "@snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root: not in the backup; made empty (an earlier attempt'\''s, kept)"; else btrfs subvolume create "$d" && echo "@snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root: not in the backup; made empty"; fi || exit; touch -r /run/bko-holt/times.ref "$p" || exit; id=$(btrfs inspect-internal rootid "$d") && [ "$id" = 262 ] || echo "@snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root: ID $id here, 262 in the plan"'
-# @snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home: a snapshot of @home, then made exact from the backup's /.snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home (ID 263, as on the source)
-sh -c 'd=/run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home; p=/run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013; mkdir -p "$p" && touch -r "$p" /run/bko-holt/times.ref || exit; if [ -d "$d" ] && [ "$(stat -c %i "$d")" != 256 ] && [ -z "$(ls -A "$d")" ]; then rmdir "$d" && btrfs subvolume snapshot /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@home "$d" && bko-holt clear-restricting-flags "$d" && RUSTIC_STRICT_EXIT=true rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress restore --numeric-id --exact --clone-from /home=/run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@home latest:/.snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home; elif [ -d "$d" ] && [ "$(stat -c %i "$d")" = 256 ] && btrfs subvolume show "$d" | grep -q '\''Parent UUID:[[:space:]]*[0-9a-fA-F]'\''; then echo "@snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home: an earlier attempt'\''s snapshot, made exact again" && bko-holt clear-restricting-flags "$d" && RUSTIC_STRICT_EXIT=true rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress restore --numeric-id --exact --clone-from /home=/run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@home latest:/.snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home; elif [ -d "$d" ] && [ "$(stat -c %i "$d")" = 256 ]; then echo "@snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home: not in the backup; made empty (an earlier attempt'\''s, kept)"; else btrfs subvolume create "$d" && echo "@snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home: not in the backup; made empty"; fi || exit; touch -r /run/bko-holt/times.ref "$p" || exit; id=$(btrfs inspect-internal rootid "$d") && [ "$id" = 263 ] || echo "@snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home: ID $id here, 263 in the plan"'
+touch -r /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007 /run/bko-holt/times.top
+# @snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root: a snapshot of @root (ID 262, as on the source), under a temporary name until it is made exact
+sh -c 'list=/run/bko-holt/btrfs.whole; times=/run/bko-holt/times.ref
+is_sub() { [ -d "$1" ] && [ "$(stat -c %i "$1")" = 256 ]; }
+uuid() { btrfs subvolume show "$1" | sed -n '\''s/^[[:space:]]*UUID:[[:space:]]*//p'\''; }
+is_whole() { u=$(uuid "$1") && [ -n "$u" ] && grep -qsxF -e "$u" "$list"; }
+make() {
+  name=$1; new=$2; id=$3; holt=$4; shift 4
+  if is_sub "$new"; then
+    btrfs property set -ts "$new" ro false || return
+  else
+    first=$1; base=
+    while [ $# -gt 0 ] && [ -z "$base" ]; do
+      if is_sub "$1" && { [ $# = 1 ] || [ -n "$(ls -A "$1")" ]; }; then base=$1; fi
+      shift
+    done
+    [ "$base" = "$first" ] || echo "$name: made from ${base:-nothing}, as $first isn'\''t there"
+    got=0
+    while [ "$got" -lt "$id" ]; do
+      [ "$got" = 0 ] || btrfs subvolume delete "$new" || return
+      if [ -n "$base" ]; then btrfs subvolume snapshot "$base" "$new"; else btrfs subvolume create "$new"; fi || return
+      got=$(btrfs inspect-internal rootid "$new") || return
+    done
+  fi
+  got=$(btrfs inspect-internal rootid "$new") && [ "$got" = "$id" ] || echo "$name: ID $got here, $id in the plan"
+  "$holt" clear-restricting-flags "$new"
+}
+name=$1; new=$2; at=$3; id=$4; holt=$5; shift 5
+if is_sub "$at" && is_whole "$at"; then echo "$name: whole already"; exit; fi
+if [ "$BKO_HOLT_SNAPSHOT" = no-room ]; then echo "$name: no room is left for it" >&2; exit 28; fi
+if is_sub "$at"; then
+  echo "$name: an earlier attempt'\''s, made exact again"
+  ! is_sub "$new" || btrfs subvolume delete "$new" || exit
+  in=${at%/*}
+  btrfs property set -ts "$at" ro false && touch -r "$in" "$times" && mv -T "$at" "$new" && touch -r "$times" "$in" || exit
+fi
+make "$name" "$new" "$id" "$holt" "$@"' sh @snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/.bko-holt-unfinished-262 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root 262 bko-holt /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@root
+# @snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root: made exact from the backup's /.snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root, cloning the files that @root has
+RUSTIC_STRICT_EXIT=true sh -c 'list=/run/bko-holt/btrfs.whole; times=/run/bko-holt/times.ref
+is_sub() { [ -d "$1" ] && [ "$(stat -c %i "$1")" = 256 ]; }
+uuid() { btrfs subvolume show "$1" | sed -n '\''s/^[[:space:]]*UUID:[[:space:]]*//p'\''; }
+is_whole() { u=$(uuid "$1") && [ -n "$u" ] && grep -qsxF -e "$u" "$list"; }
+name=$1; d=$2; src=$3; from=$4; live=$5; is_live=$6; reads=$7; help=$8; compares=$9; shift 9
+holt=$1; shift 2
+[ -d "$d" ] || exit 0
+if is_whole "$d"; then echo "$name: whole already"; exit; fi
+if [ "$BKO_HOLT_SNAPSHOT" = no-room ]; then echo "$name: no room is left for it" >&2; exit 28; fi
+fill() { "$@" restore --numeric-id --exact "$src" "$d"; }
+clone() { "$@" restore --numeric-id --exact --clone-from "$from=$live" "$src" "$d"; }
+# In doubt the backup has it.
+has() {
+  at=$1; shift
+  said=$("$@" ls "$at" 2>&1) && return
+  case $said in *"not found in tree"*|*"path "*": not found"*) return 1 ;; esac
+}
+if [ -z "$from" ]; then
+  fill "$@"; rc=$?
+else
+  clone "$@"; rc=$?
+  if [ "$rc" = 0 ] && [ -n "$reads" ] && ! grep -qsw -e "$compares" "$help"; then
+    "$holt" clear-restricting-flags "$d" >/dev/null && fill "$@"; rc=$?
+  elif [ "$rc" != 0 ] && has "$src" "$@" && ! has "${src%%:*}:$from" "$@"; then
+    echo "$name: restored without cloning: the backup hasn'\''t got $from"
+    fill "$@"; rc=$?
+  fi
+fi
+if [ "$rc" = 0 ]; then uuid "$d" >>"$list"; exit; fi
+! has "$src" "$@" || exit "$rc"
+[ -n "$is_live" ] || exit 44
+echo "warning: $name is left empty: the backup hasn'\''t got it" >&2
+"$holt" clear-restricting-flags "$d" && find "$d" -xdev -mindepth 1 -delete' sh @snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/.bko-holt-unfinished-262 latest:/.snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root / /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@root '' '' /run/bko-holt/restore.help compared bko-holt --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
+# @snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root: whole, so in its place
+sh -c 'list=/run/bko-holt/btrfs.whole; times=/run/bko-holt/times.ref
+is_sub() { [ -d "$1" ] && [ "$(stat -c %i "$1")" = 256 ]; }
+uuid() { btrfs subvolume show "$1" | sed -n '\''s/^[[:space:]]*UUID:[[:space:]]*//p'\''; }
+is_whole() { u=$(uuid "$1") && [ -n "$u" ] && grep -qsxF -e "$u" "$list"; }
+new=$1; at=$2; in=${at%/*}
+[ -d "$new" ] || exit 0
+mkdir -p "$in" && touch -r "$in" "$times" || exit
+[ ! -d "$at" ] || rmdir "$at" || exit
+mv -T "$new" "$at" && touch -r "$times" "$in"' sh /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/.bko-holt-unfinished-262 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root
+# @snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home: a snapshot of @home (ID 263, as on the source), under a temporary name until it is made exact
+sh -c 'list=/run/bko-holt/btrfs.whole; times=/run/bko-holt/times.ref
+is_sub() { [ -d "$1" ] && [ "$(stat -c %i "$1")" = 256 ]; }
+uuid() { btrfs subvolume show "$1" | sed -n '\''s/^[[:space:]]*UUID:[[:space:]]*//p'\''; }
+is_whole() { u=$(uuid "$1") && [ -n "$u" ] && grep -qsxF -e "$u" "$list"; }
+make() {
+  name=$1; new=$2; id=$3; holt=$4; shift 4
+  if is_sub "$new"; then
+    btrfs property set -ts "$new" ro false || return
+  else
+    first=$1; base=
+    while [ $# -gt 0 ] && [ -z "$base" ]; do
+      if is_sub "$1" && { [ $# = 1 ] || [ -n "$(ls -A "$1")" ]; }; then base=$1; fi
+      shift
+    done
+    [ "$base" = "$first" ] || echo "$name: made from ${base:-nothing}, as $first isn'\''t there"
+    got=0
+    while [ "$got" -lt "$id" ]; do
+      [ "$got" = 0 ] || btrfs subvolume delete "$new" || return
+      if [ -n "$base" ]; then btrfs subvolume snapshot "$base" "$new"; else btrfs subvolume create "$new"; fi || return
+      got=$(btrfs inspect-internal rootid "$new") || return
+    done
+  fi
+  got=$(btrfs inspect-internal rootid "$new") && [ "$got" = "$id" ] || echo "$name: ID $got here, $id in the plan"
+  "$holt" clear-restricting-flags "$new"
+}
+name=$1; new=$2; at=$3; id=$4; holt=$5; shift 5
+if is_sub "$at" && is_whole "$at"; then echo "$name: whole already"; exit; fi
+if [ "$BKO_HOLT_SNAPSHOT" = no-room ]; then echo "$name: no room is left for it" >&2; exit 28; fi
+if is_sub "$at"; then
+  echo "$name: an earlier attempt'\''s, made exact again"
+  ! is_sub "$new" || btrfs subvolume delete "$new" || exit
+  in=${at%/*}
+  btrfs property set -ts "$at" ro false && touch -r "$in" "$times" && mv -T "$at" "$new" && touch -r "$times" "$in" || exit
+fi
+make "$name" "$new" "$id" "$holt" "$@"' sh @snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/.bko-holt-unfinished-263 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home 263 bko-holt /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@home
+# @snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home: made exact from the backup's /.snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home, cloning the files that @home has
+RUSTIC_STRICT_EXIT=true sh -c 'list=/run/bko-holt/btrfs.whole; times=/run/bko-holt/times.ref
+is_sub() { [ -d "$1" ] && [ "$(stat -c %i "$1")" = 256 ]; }
+uuid() { btrfs subvolume show "$1" | sed -n '\''s/^[[:space:]]*UUID:[[:space:]]*//p'\''; }
+is_whole() { u=$(uuid "$1") && [ -n "$u" ] && grep -qsxF -e "$u" "$list"; }
+name=$1; d=$2; src=$3; from=$4; live=$5; is_live=$6; reads=$7; help=$8; compares=$9; shift 9
+holt=$1; shift 2
+[ -d "$d" ] || exit 0
+if is_whole "$d"; then echo "$name: whole already"; exit; fi
+if [ "$BKO_HOLT_SNAPSHOT" = no-room ]; then echo "$name: no room is left for it" >&2; exit 28; fi
+fill() { "$@" restore --numeric-id --exact "$src" "$d"; }
+clone() { "$@" restore --numeric-id --exact --clone-from "$from=$live" "$src" "$d"; }
+# In doubt the backup has it.
+has() {
+  at=$1; shift
+  said=$("$@" ls "$at" 2>&1) && return
+  case $said in *"not found in tree"*|*"path "*": not found"*) return 1 ;; esac
+}
+if [ -z "$from" ]; then
+  fill "$@"; rc=$?
+else
+  clone "$@"; rc=$?
+  if [ "$rc" = 0 ] && [ -n "$reads" ] && ! grep -qsw -e "$compares" "$help"; then
+    "$holt" clear-restricting-flags "$d" >/dev/null && fill "$@"; rc=$?
+  elif [ "$rc" != 0 ] && has "$src" "$@" && ! has "${src%%:*}:$from" "$@"; then
+    echo "$name: restored without cloning: the backup hasn'\''t got $from"
+    fill "$@"; rc=$?
+  fi
+fi
+if [ "$rc" = 0 ]; then uuid "$d" >>"$list"; exit; fi
+! has "$src" "$@" || exit "$rc"
+[ -n "$is_live" ] || exit 44
+echo "warning: $name is left empty: the backup hasn'\''t got it" >&2
+"$holt" clear-restricting-flags "$d" && find "$d" -xdev -mindepth 1 -delete' sh @snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/.bko-holt-unfinished-263 latest:/.snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home /home /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@home '' '' /run/bko-holt/restore.help compared bko-holt --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
+# @snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home: whole, so in its place
+sh -c 'list=/run/bko-holt/btrfs.whole; times=/run/bko-holt/times.ref
+is_sub() { [ -d "$1" ] && [ "$(stat -c %i "$1")" = 256 ]; }
+uuid() { btrfs subvolume show "$1" | sed -n '\''s/^[[:space:]]*UUID:[[:space:]]*//p'\''; }
+is_whole() { u=$(uuid "$1") && [ -n "$u" ] && grep -qsxF -e "$u" "$list"; }
+new=$1; at=$2; in=${at%/*}
+[ -d "$new" ] || exit 0
+mkdir -p "$in" && touch -r "$in" "$times" || exit
+[ ! -d "$at" ] || rmdir "$at" || exit
+mv -T "$new" "$at" && touch -r "$times" "$in"' sh /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/.bko-holt-unfinished-263 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home
 btrfs property set -ts /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root ro true
 btrfs property set -ts /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home ro true
+touch -r /run/bko-holt/times.top /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007
 umount /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007
 # the atimes the restore set, for boot to put back after its reads
 bash -c 'set -o pipefail; tdev=$(find /mnt/bko-target -maxdepth 0 -printf %D 2>/dev/null); mkdir -p -m 700 /run/bko-holt && rm -f /run/bko-holt/atimes.before /run/bko-holt/atimes.after /run/bko-holt/atimes.before.gz /run/bko-holt/atimes.before.gz.part /run/bko-holt/atimes.before.dev.gz /run/bko-holt/atimes.before.dev.gz.part /run/bko-holt/atimes.before.run.gz /run/bko-holt/atimes.before.run.gz.part && { { find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run -o -path /mnt/bko-target/.snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root -o -path /mnt/bko-target/.snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home \) -prune -o -printf '\''%A@\t%p\0'\''; true; } | LC_ALL=C sort -z | gzip -1 > /run/bko-holt/atimes.before.gz.part && { ! { [ -n "$tdev" ] && [ "$(find /mnt/bko-target/dev -maxdepth 0 -printf %D 2>/dev/null)" = "$tdev" ]; } || { { find /mnt/bko-target/dev -xdev -printf '\''%D\t%A@\t%p\0'\''; true; } | ( LC_ALL=C; while IFS= read -r -d '\'''\'' r; do if [ "${r%%$'\''\t'\''*}" = "$tdev" ]; then printf '\''%s\0'\'' "${r#*$'\''\t'\''}"; fi; done ) | LC_ALL=C sort -z | gzip -1 > /run/bko-holt/atimes.before.dev.gz.part && mv -f /run/bko-holt/atimes.before.dev.gz.part /run/bko-holt/atimes.before.dev.gz || { rm -f /run/bko-holt/atimes.before.dev.gz.part; false; }; }; } && { ! { [ -n "$tdev" ] && [ "$(find /mnt/bko-target/run -maxdepth 0 -printf %D 2>/dev/null)" = "$tdev" ]; } || { { find /mnt/bko-target/run -xdev -printf '\''%D\t%A@\t%p\0'\''; true; } | ( LC_ALL=C; while IFS= read -r -d '\'''\'' r; do if [ "${r%%$'\''\t'\''*}" = "$tdev" ]; then printf '\''%s\0'\'' "${r#*$'\''\t'\''}"; fi; done ) | LC_ALL=C sort -z | gzip -1 > /run/bko-holt/atimes.before.run.gz.part && mv -f /run/bko-holt/atimes.before.run.gz.part /run/bko-holt/atimes.before.run.gz || { rm -f /run/bko-holt/atimes.before.run.gz.part; false; }; }; } && mv -f /run/bko-holt/atimes.before.gz.part /run/bko-holt/atimes.before.gz || { rm -f /run/bko-holt/atimes.before.gz.part; false; }; }'

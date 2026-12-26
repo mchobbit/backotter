@@ -236,6 +236,7 @@ fn command(args: &[String]) -> ExitCode {
             if matches!(
                 code,
                 bko_holt::load::EXIT_FAILED
+                    | bko_holt::load::EXIT_SNAPSHOTS
                     | bko_holt::load::EXIT_UNSUPPORTED
                     | bko_holt::load::EXIT_PANIC
             ) {

@@ -54,7 +54,8 @@ ERROR_CODES = ("bad_args", "no_commit", "layout_unreadable", "layout_not_json", 
                # snapshot-layout's (exit 1; open question 15)
                "no_system_json", "system_fetch_failed", "system_refused")
 FAILURE_CODES = ("cmd_failed", "wrong_passphrase", "archiver_failed", "efi_vars", "readback_failed",
-                 "not_done_after", "no_restored_tree", "commit_refused", "write_failed", "lock_held", "internal")
+                 "not_done_after", "no_restored_tree", "commit_refused", "write_failed", "snapshots_failed", "lock_held",
+                 "internal")
 STATES = ("done", "partly", "not_done", "nothing", "unknown")
 KINDS = ("run", "write", "check", "note")
 # A golden's stand-ins (holt/tests/plan_json.rs replaces these).
@@ -286,6 +287,10 @@ PLAN = header(
     open=Opt(List(PLAN_CMD)),
     text=STR)
 
+# btrfs snapshots that aren't restored: the path in the btrfs (null: something
+# of all of them), its place in the restored tree if its files aren't there, the
+# files beside it that went with it, and why.
+MISSING = List(Obj({"path": S_, "at": S_, "gone": List(STR), "text": STR}))
 STATUS = header(
     "bko-holt-status",
     exit=INT, target=STR,
@@ -301,6 +306,9 @@ STATUS = header(
     # stages: what Go on runs, each --only STAGE --commit (RT10o; a
     # bko-holt before it leaves it out).
     resume=Obj({"go_on": BOOL, "why": List(STR), "stages": Opt(List(Enum(*STAGES)))}),
+    # The btrfs snapshots this session's restore couldn't make; left out when
+    # there are none.
+    snapshots_missing=Opt(MISSING),
     open=Obj({"containers": List(Obj({"source": STR, "node": STR})), "pools": List(STR), "mounted": List(STR)}),
     problems=List(CODED),
     bystanders=Opt(List(Obj({"disk": STR, "flag": Enum("--only-disk", "--exclude-disk"), "about": STR}))))
@@ -452,6 +460,9 @@ EVENTS = {
     "progress": Obj({"stage": STR, "n": INT, "part": INT, "parts": INT, "bytes": I_, "total_bytes": I_, "secs": NUM,
                      "errors": INT}),
     "warning": Obj({"stage": STR, "n": INT, "source": Enum("archiver", "cmd"), "text": STR, "item": S_}),
+    # A btrfs snapshot that isn't live: the restore stage goes on without it.
+    "snapshot_failed": Obj({"stage": Const("restore"), "n": INT, "path": S_, "at": S_, "cause": STR, "kept_as": S_, "text": STR}),
+    "snapshot_skipped": Obj({"stage": Const("restore"), "n": INT, "path": S_, "at": S_, "cause": STR, "kept_as": S_, "text": STR}),
     "silent": Obj({"stage": STR, "n": INT, "secs": INT}),
     "cmd_done": Obj({"stage": STR, "n": INT, "status": I_, "signal": I_, "secs": NUM}),
     "stage_done": Obj({"stage": STR, "secs": NUM, "checked": BOOL,
@@ -462,12 +473,14 @@ EVENTS = {
     # keys wiped; right after that wipe's cmd_done, its n.
     "keys_done": Obj({"stage": Const("boot"), "n": INT}),
     "failed": Obj({"stage": S_, "n": I_, "code": Enum(*FAILURE_CODES), "program": S_, "argv": Or(NULL, List(STR)),
-                   "status": I_, "signal": I_, "text": STR, "tail": List(STR), "log": S_}),
+                   "status": I_, "signal": I_, "text": STR, "tail": List(STR), "log": S_,
+                   # with snapshots_failed, and only then.
+                   "missing": Opt(MISSING)}),
     # RT14 (Haiku only): a committed run came to a stage after partition in
     # the boot partition ran in; NEXT is the stage it would have run.  Never
     # inside a stage, and the run ends right after it, exit 6.
     "restart_needed": Obj({"stage": Const("partition"), "next": Enum(*STAGES), "why": STR}),
-    "end": Obj({"exit": INT, "stopped": BOOL, "secs": NUM}),
+    "end": Obj({"exit": INT, "stopped": BOOL, "secs": NUM, "snapshots_missing": Opt(INT)}),
 }
 
 
@@ -608,6 +621,7 @@ def check_stream(lines, where):
     commit = None       # start's
     done_n = None       # the n of the last cmd_done, while nothing came after it
     keys_done = False
+    last_code = None    # the last failed's
     restart = False     # a restart_needed came: only end, exit 6, may follow it
     for i, (n, e) in enumerate(evs):
         at = "%s:%d" % (where, n)
@@ -709,12 +723,19 @@ def check_stream(lines, where):
                 errs.append("%s: stopped, but exit %d, not 5" % (at, e["exit"]))
             if e["exit"] == 5 and not e["stopped"]:
                 errs.append("%s: exit 5, but not stopped" % at)
+            if (e["exit"] == 7) != (last_code == "snapshots_failed"):
+                errs.append("%s: end %d after failed %s (7 goes with snapshots_failed)" % (at, e["exit"], json.dumps(last_code)))
             if e["exit"] == 0 and open_stage is not None:
                 errs.append("%s: end 0 while %s is still going" % (at, open_stage))
             continue
         if name == "failed":
             if st is not None and open_stage is not None and st != open_stage:
                 errs.append("%s: failed in %s while %s is going" % (at, st, open_stage))
+            last_code = e["code"]
+            if bool(e.get("missing")) != (last_code == "snapshots_failed"):
+                errs.append("%s: failed %s with %d missing (they go with snapshots_failed)" % (at, last_code, len(e.get("missing") or [])))
+            if last_code == "snapshots_failed" and open_stage is not None:
+                errs.append("%s: snapshots_failed while %s is still going" % (at, open_stage))
             open_stage, pending = None, None
             continue
         # cmd, progress, warning, silent, cmd_done, stage_done: inside their stage.
@@ -733,6 +754,8 @@ def check_stream(lines, where):
         elif name in ("progress", "warning", "silent"):
             if e["n"] != last_n:
                 errs.append("%s: %s for command %d, the last was %d" % (at, name, e["n"], last_n))
+        elif name == "snapshot_failed" and e["n"] != last_n or name == "snapshot_skipped" and e["n"] < last_n:
+            errs.append("%s: %s for command %d, the last was %d" % (at, name, e["n"], last_n))
         elif name == "cmd_done":
             if pending != e["n"]:
                 errs.append("%s: cmd_done %d, but no command %d is running (one that would run has no cmd_done)" % (at, e["n"], e["n"]))

@@ -294,6 +294,8 @@ impl Run {
 pub(crate) struct Warned {
     n: usize,
     kept: Vec<Warning>,
+    /// The snapshots the last run that restores left out.
+    missing: Vec<Warning>,
 }
 
 impl Warned {
@@ -308,13 +310,25 @@ impl Warned {
             }
         }
         self.n += f.warnings.saturating_sub(f.warned.len());
+        let restores = f.stages.iter().any(|x| x.name.as_str() == "restore" && x.state == State::Done);
+        if restores || f.missing.is_some() {
+            self.missing = f.missing.clone().unwrap_or_default();
+        }
+    }
+
+    fn n(&self) -> usize {
+        self.n + self.missing.len()
+    }
+
+    fn all(&self) -> impl Iterator<Item = &Warning> {
+        self.missing.iter().chain(&self.kept)
     }
 
     /// Each kept one's lines in a list, the commands' first: the archiver's
     /// are of a file, a command's may be of the next start.
     fn items(&self) -> impl Iterator<Item = String> + '_ {
         let inner = usize::from(crate::widgets::TEXT_W).saturating_sub(4);
-        let of = |cmd: bool| self.kept.iter().filter(move |w| w.cmd == cmd);
+        let of = |cmd: bool| self.all().filter(move |w| w.cmd == cmd);
         of(true).chain(of(false)).map(move |w| {
             let lines: Vec<String> = crate::text::wrap(&w.text, inner).iter().map(|l| l.as_str().to_string()).collect();
             format!("  - {}", lines.join("\n    "))
@@ -326,29 +340,30 @@ impl Warned {
     /// The last two only count them, the very last in the blank line's
     /// place, so that a screen already full stays as it is.
     fn ways(&self, full: bool) -> Vec<Way> {
-        if self.n == 0 {
+        let n = self.n();
+        if n == 0 {
             return vec![Way { text: "\n".to_string(), more: false, cmds: true }];
         }
-        let cmds = self.kept.iter().filter(|w| w.cmd).count();
+        let cmds = self.all().filter(|w| w.cmd).count();
         let most = if full { usize::from(crate::widgets::MAX_BODY) } else { WARNED_PLAIN };
         let items: Vec<String> = self.items().take(most).collect();
         let mut v: Vec<Way> = (1..=items.len())
             .rev()
-            .map(|k| Way { text: format!("\n{}\n{}\n\n", s::warned(self.n, k < self.n), items[..k].join("\n")), more: k < self.n, cmds: k >= cmds })
+            .map(|k| Way { text: format!("\n{}\n{}\n\n", s::warned(n, k < n), items[..k].join("\n")), more: k < n, cmds: k >= cmds })
             .collect();
-        let see = s::warned_see(self.n);
+        let see = s::warned_see(n);
         v.extend([format!("\n{see}\n\n"), format!("{see}\n")].map(|text| Way { text, more: true, cmds: cmds == 0 }));
         v
     }
 
     /// All that are kept, for a text view.
     fn lines(&self) -> Vec<Clean> {
-        let mut t = s::warned(self.n, false);
+        let mut t = s::warned(self.n(), false);
         for i in self.items() {
             t.push('\n');
             t.push_str(&i);
         }
-        let more = self.n.saturating_sub(self.kept.len());
+        let more = self.n().saturating_sub(self.all().count());
         if more > 0 {
             t.push('\n');
             t.push_str(&s::warned_more(more));
@@ -1647,6 +1662,11 @@ impl App {
         let took = r.took_ms.map(dur);
         let rows = if full { rows_two(&r.rows, &assemble, took.as_deref()) } else { rows_plain(&r.rows, &assemble) };
         let mut head = String::new();
+        let missing = self.warned.missing.len();
+        if missing > 0 {
+            head.push_str(&s::snapshots_missing(missing, self.secrets_wiped));
+            head.push_str("\n\n");
+        }
         if !self.keys.is_empty() {
             head.push_str(s::DONE_PASSPHRASE);
             head.push_str("\n\n");
@@ -1682,8 +1702,12 @@ impl App {
             let first = self.accept_empty_boot.iter().find(|b| b.1.is_some()).map(|b| Clean::line(&b.0, cap::LINE));
             (text, way) = build(&format!("{}\n\n", s::boot_areas_short(first.as_ref().map_or("", Clean::as_str), boot.len() - 1)));
         }
-        let mut m = Message::new(Chrome::new(o(s::SCR_DONE), Clean::line(&s::done_title(&host), cap::LINE)), text);
+        let title = if missing > 0 { s::done_title_missing(&host) } else { s::done_title(&host) };
+        let mut m = Message::new(Chrome::new(o(s::SCR_DONE), Clean::line(&title, cap::LINE)), text);
         m.buttons = vec![Button::other(s::BTN_RESTART, None, B_RESTART), Button::shell(), Button::other(s::BTN_POWER_OFF, None, B_POWER)];
+        if missing > 0 {
+            m.buttons.insert(1, Button::other(s::BTN_TRY_AGAIN, None, B_TRY));
+        }
         if short {
             m.buttons.insert(1, Button::other(s::BTN_TO_DO, None, B_TO_DO));
         }
@@ -1699,6 +1723,9 @@ impl App {
                         a => return Go::of(a),
                     }
                 }
+                // (Followed here: Go on is offered from the first screen.)
+                Answer::Button(B_TRY) if self.reviewed.is_empty() => return self.first_screen(),
+                Answer::Button(B_TRY) => return self.try_again(ui),
                 Answer::Button(B_RESTART) => {
                     if let Some(g) = self.restart(ui) {
                         return g;
@@ -1909,6 +1936,7 @@ impl App {
         let assemble = self.assemble();
         let (screen, title, words) = match end {
             End::Step { known } => (s::SCR_RESTORE, s::step_title(&host, *known), format!("{}\n\n{}", s::step_elsewhere(*known), s::go_on_there(pid))),
+            _ if !self.warned.missing.is_empty() => (s::SCR_DONE, s::done_title_missing(&host), s::restart_there(pid)),
             _ => (s::SCR_DONE, s::done_title(&host), s::restart_there(pid)),
         };
         let took = r.took_ms.map(dur).filter(|_| matches!(end, End::Done));
@@ -2159,7 +2187,15 @@ impl App {
         // none (bko-holt asks for no key once the copy is complete and the
         // key steps ran: audit review P-1).
         if self.secrets_wiped && stages.iter().any(|x| !matches!(x.as_str(), "mount" | "boot" | "close")) {
-            let m = Message::new(Chrome::ours(s::SCR_FAILURE, s::NO_NEXT_TITLE), Clean::text(&s::wiped_no_next(&stages.join(", ")), cap::PROBLEM));
+            // The snapshots a restore left out: Go on from the password again.
+            let missing = !self.warned.missing.is_empty();
+            if missing && st.go_on {
+                self.forget_review();
+                self.resume = None;
+                return Go::BackTo(Step::Repository);
+            }
+            let text = if missing { s::snapshots_no_go(&st.why_not.join("; ")) } else { s::wiped_no_next(&stages.join(", ")) };
+            let m = Message::new(Chrome::ours(s::SCR_FAILURE, s::NO_NEXT_TITLE), Clean::text(&text, cap::PROBLEM));
             return match ui.message(&m) {
                 Answer::Ok(()) | Answer::Back | Answer::Button(_) => Go::Stay,
                 a => Go::of(a),
@@ -2716,10 +2752,13 @@ fn judge(run: &Run, version: Option<&str>) -> Option<End> {
         let code = x.code.as_str().to_string();
         return Some(End::Failed { stage: Some(x.stage.as_str().to_string()), code, what: String::new(), failure: Some(Box::new(x.clone())) });
     }
-    let exit_ok = run.exit.flatten().is_none_or(|c| c == 0) && run.exit.is_some();
+    // The system is restored, but not all its btrfs snapshots are: through too,
+    // and the end screen says so (`Warned`).
+    let through = if f.missing.is_some() { 7 } else { 0 };
+    let exit_ok = run.exit.flatten().is_none_or(|c| i64::from(c) == through) && run.exit.is_some();
     match f.ended {
-        Some(0) if exit_ok && !f.odd_skip && f.unfinished().is_none() => None,
-        Some(0) if exit_ok => failed("unclear", format!("{}.", s::UNCLEAR), None),
+        Some(e) if e == through && exit_ok && !f.odd_skip && f.unfinished().is_none() => None,
+        Some(e) if e == through && exit_ok => failed("unclear", format!("{}.", s::UNCLEAR), None),
         // A stop that came too late is the first arm's (end 0, exit 0, all
         // through); end 0 with another exit says two things: not Done.
         Some(e) => failed("exit", s::ended_with(&format!("bko-holt's end event says exit {e}"), &status), None),
@@ -2866,6 +2905,16 @@ mod tests {
         match judge(&run_of(&l, Some(1), 0), None) {
             Some(End::Failed { code, .. }) => assert_eq!(code, "exit"),
             e => panic!("{e:?}"),
+        }
+        // End 7 is Done's too (`Warned` has the snapshots), but only with their
+        // names and exit 7.
+        let mut l7 = l.clone();
+        l7.pop();
+        let missing = r#"{"event":"failed","stage":"restore","n":null,"code":"snapshots_failed","text":"x","tail":[],"missing":[{"path":"@s/1","text":"@s/1: failed"}]}"#;
+        let end7 = (r#"{"event":"end","exit":7,"stopped":false,"secs":7.0,"snapshots_missing":1}"#, 9000);
+        for (named, exit, done) in [(true, 7, true), (true, 1, false), (true, 0, false), (false, 7, false)] {
+            let v: Vec<(&str, u64)> = l7.iter().copied().chain(named.then_some((missing, 8999))).chain([end7]).collect();
+            assert_eq!(judge(&run_of(&v, Some(exit), 0), None).is_none(), done, "{named} {exit}");
         }
         // A stage start named that never came: not Done, end 0 or not.
         let short: Vec<(&str, u64)> = l.iter().filter(|(x, _)| !x.contains("\"close\"")).copied().collect();

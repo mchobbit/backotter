@@ -126,6 +126,10 @@ Review screens (rescue-tui.md, RT12), written into scenarios/:
                      serial): next null and all_done true beside Go on's
                      refusal (audit list A, entry 1): the refusal shown, not
                      Done, nothing run
+  app-rec-snapshots  app-rec-restore, two btrfs snapshots of it missing
+                     (snapshots_failed, end 7, exit 7), the secrets wiped in
+                     boot; Try again's status, and after the password Go on's
+                     runs, open (built) to close, which restore them
   app-rec-goon       app-rec-debian13 gone on with: each stage from status's
                      next (assemble) to close alone, to Done
   app-rec-goon-restart app-rec-goon in Haiku's boot that partitioned (RT14):
@@ -806,6 +810,81 @@ def unmounted():
     open(os.path.join(SC, scen, "README"), "w").write(
         base + "closed (`--only close` from the shell).  Go on opens first, which needs md1_crypt's\n"
         "passphrase, wiped: Try again runs nothing (audit review P-1's neighbour).\n")
+
+
+# What bko-holt says of two btrfs snapshots it couldn't restore.
+MISSING = [
+    ("@snapshots/7/snapshot", "rustic-bko failed (exit status: 1): the pack 3f0a is damaged", ".bko-holt-unfinished-271",
+     "@snapshots/7/snapshot: failed: rustic-bko failed (exit status: 1): the pack 3f0a is damaged; what there is of it is .bko-holt-unfinished-271, at the top level"),
+    ("@snapshots/9/snapshot", "no room", None, "@snapshots/9/snapshot: skipped, no room"),
+]
+
+
+def missing_list():
+    """MISSING as `failed.missing` and status have it."""
+    out = []
+    for path, _, _, text in MISSING:
+        at = "/." + path[1:]
+        out.append({"path": path, "at": at, "gone": [os.path.dirname(at) + "/" + f for f in ("info.xml", "grub-snapshot.cfg")], "text": text})
+    return out
+
+
+def lacks_snapshots(events):
+    """EVENTS, a run whose stages have the restore, with MISSING's snapshots
+    left out (btrfs-snapshots.md, "When a snapshot fails"): one fails in the
+    restore stage's last command, the other is skipped after it; every
+    stage goes on, then `failed` with their names and `end` 7."""
+    out = []
+    last = max(e["n"] for e in events if isinstance(e, dict) and e.get("event") == "cmd" and e.get("stage") == "restore")
+    lost = lambda name, i: {"event": name, "stage": "restore", "n": last, "path": MISSING[i][0], "at": "/." + MISSING[i][0][1:], "cause": MISSING[i][1],
+                            "kept_as": MISSING[i][2], "text": MISSING[i][3]}
+    for e in events[:-1]:
+        if isinstance(e, dict) and e["event"] == "cmd_done" and e["stage"] == "restore" and e["n"] == last:
+            out += [lost("snapshot_failed", 0), dict(e, status=1), lost("snapshot_skipped", 1)]
+        else:
+            out.append(e)
+    missing = missing_list()
+    text = "the system is restored and complete, but 2 of its 9 btrfs snapshots aren't, or not wholly:\n" + "".join("  %s\n" % m[3] for m in MISSING)
+    out.append({"event": "failed", "stage": "restore", "n": None, "code": "snapshots_failed", "program": None, "argv": None, "status": None,
+                "signal": None, "text": text + "They are still in the backup.", "tail": [], "log": "/run/bko-holt/log/load.log", "missing": missing})
+    return out + [dict(events[-1], exit=7, snapshots_missing=len(missing))]
+
+
+def snapshots():
+    """A restore that lacks two btrfs snapshots: Done names them, and Try
+    again, with the secrets wiped, begins at the password; Go on's runs
+    restore them.  (debian13-stack has no btrfs: its recorded documents
+    stand in.)"""
+    scen = "app-rec-snapshots"
+    restore_base(scen)
+    write(scen, "20-restore", load("close", KEY, MAPS, 2, commit=True), exit=7,
+          events=stream(lacks_snapshots(with_wipe(whole_run())), "Built: the whole run, two btrfs snapshots of it missing (end 7)."),
+          stderr="bko-holt load: WARNING: the system is restored and complete, but 2 of its 9 btrfs snapshots aren't, or not wholly:\n")
+    st = reboot_status()
+    for r in st["stages"]:
+        if r["name"] == "restore":
+            r.update(state="partly", why="2 of 9 btrfs snapshots are missing: " + ", ".join(m[0] for m in MISSING))
+    st.update(next="mount", all_done=False, snapshots_missing=missing_list())
+    st["marks"] = {"partitioned": ["vdb", "vdc"], "restore_started": True, "restore_complete": True, "boot": True}
+    for t in st["targets"]:
+        t["recorded"] = True
+    write(scen, "30-status", load("status", (), MAPS, 0, only=True, wiped=True), st)
+    # From the password on again: status as it is now, and Go on's runs.
+    write(scen, "44-status", load("status", (), MAPS, 0), st)
+    write(scen, "45-status", load("status", KEY, MAPS, 0), st)
+    write(scen, "51-open", load("only-open", KEY, MAPS, 0, commit=True), events=stream(open_events(), "Built: the open stage (RT10o)."))
+    for n, x in enumerate(STAGES[3:6], 52):
+        ev = one_stage(x)
+        write(scen, "%02d-%s" % (n, x), load("only-" + x, KEY, MAPS, 0, commit=True),
+              events=stream(with_wipe(ev) if x == "boot" else ev, "Built: the recorded %s stage alone." % x))
+    # Boot's keys_done wiped them again: close's run is from a new plan.
+    write(scen, "55-plan", load("plan", (), MAPS, 0, only=True, wiped=True), raw=open(os.path.join(REC, "04-plan", "stdout")).read())
+    write(scen, "56-close", load("only-close", (), MAPS, 0, commit=True, wiped=True), events=stream(one_stage("close"), "Built: the recorded close stage alone."))
+    open(os.path.join(SC, scen, "README"), "w").write(
+        "Built by ../../make-disk-fixtures.py from rec-debian13-stack's recorded documents: a restore\n"
+        "that lacks two btrfs snapshots (snapshots_failed, exit 7), the secrets wiped in boot; status\n"
+        "then, and Go on's runs from the password on, which restore them (btrfs-snapshots.md, \"When a\n"
+        "snapshot fails\").  That machine has no btrfs: only the events and the status name one.\n")
 
 
 def goon():
@@ -1909,6 +1988,7 @@ if __name__ == "__main__":
     nonext()
     nonext_done()
     unmounted()
+    snapshots()
     goon()
     goon_restart()
     reboot()

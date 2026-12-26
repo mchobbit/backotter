@@ -932,8 +932,8 @@ class Scripts(unittest.TestCase):
         self.assertLess(t.index('--root "$SRC"'), t.index('step "backing up"'))
         r = RESTORE.read_text()
         self.assertIn('"$STOREPY" root-compare "$LAYOUT" "$TGT"', r)
-        self.assertLess(r.index('run "${LOAD[@]}" --through restore --commit'), r.index('root-compare "$LAYOUT" "$TGT"'))
-        self.assertLess(r.index('root-compare "$LAYOUT" "$TGT"'), r.index('run "${LOAD[@]}" --through close --commit'))
+        self.assertLess(r.index('load_through restore "$WORK"'), r.index('root-compare "$LAYOUT" "$TGT"'))
+        self.assertLess(r.index('root-compare "$LAYOUT" "$TGT"'), r.index('load_through close "$WORK"'))
         self.assertIn("the restored root directory's own metadata differs from the backup's", r)
         self.assertIn('[[ $SNAP_PATH == / ]] && python3 -c', r, "only a snapshot of / (the old layout's has its root's node)")
 

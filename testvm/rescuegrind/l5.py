@@ -91,7 +91,7 @@ VERDICTS = ("PASS", "UNFIRED", "SKIP", "FAIL", "SILENT-WRONG", "HARNESS")
 GOOD = ("PASS", "UNFIRED", "SKIP")
 # holt-json.md's failure codes (holt/src/load/codes.rs FailureCode); `internal` is a panic.
 FAILURE_CODES = ("cmd_failed", "wrong_passphrase", "archiver_failed", "efi_vars", "readback_failed",
-                 "not_done_after", "no_restored_tree", "commit_refused", "write_failed", "lock_held")
+                 "not_done_after", "no_restored_tree", "commit_refused", "write_failed", "snapshots_failed", "lock_held")
 EXIT_PLAN_PROBLEMS = 4
 EXIT_PANIC = 101
 FIXTURE_FILES = ("dumps/src.json", "backup/repo/config", "backup/repo-password", "prep.json")

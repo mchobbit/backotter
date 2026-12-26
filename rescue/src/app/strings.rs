@@ -1963,6 +1963,20 @@ pub const LOG_NONE: &str = "bko-holt hasn't written a log yet.";
 pub fn done_title(name: &str) -> String {
     format!("{name} is restored")
 }
+pub fn done_title_missing(name: &str) -> String {
+    format!("{name} is restored, but not all its snapshots")
+}
+/// Done where N btrfs snapshots aren't there, or not wholly; their names are
+/// among the warnings.  WIPED: the passwords are.
+pub fn snapshots_missing(n: usize, wiped: bool) -> String {
+    let (are, them) = if n == 1 { ("A btrfs snapshot is", "it") } else { ("Some btrfs snapshots are", "them") };
+    let ask = if wiped { ", and asks for the backup's password again" } else { "" };
+    format!("The system itself is complete.  {are} missing (see the warnings), but the backup still has {them}: Try again, before a restart, restores {them}{ask}.")
+}
+/// Try again for those, which bko-holt's status can't go on to: WHY.
+pub fn snapshots_no_go(why: &str) -> String {
+    format!("The snapshots that are missing can't be restored in this session: {why}.  The system itself is complete, and the backup still has them.")
+}
 pub fn dry_done_title(name: &str) -> String {
     format!("The dry run of {name} is done")
 }
@@ -2579,6 +2593,10 @@ mod tests {
             holt_lacks_what(LACKS_SSH_KEY),
             holt_no_sftp_what("lovelace", "sftp://nas.local/backotter/lovelace"),
             found_of(&["lovelace".to_string(), "babbage".to_string()]),
+            done_title_missing("lovelace"),
+            snapshots_missing(1, false),
+            snapshots_missing(2, true),
+            snapshots_no_go("x"),
             store_kept("WD Elements 25A3, 4.00 TB", "/run/bko-store/sdb4"),
             drive_labelled("BKO BACKUP"),
             drive_by_uuid("ABCD-1234"),

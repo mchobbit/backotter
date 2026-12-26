@@ -308,7 +308,7 @@ must udevadm settle
 run lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINT
 
 step "repartitioning, reformatting and restoring"
-must "${LOAD[@]}" --through restore --commit
+load_through restore "$LOGDIR" || die "bko-holt load --through restore failed (exit $?)"
 
 step "comparing the restored files with the backup"
 DIFF=$LOGDIR/diff.txt
@@ -328,17 +328,24 @@ changes=$(awk '
     }
     /^T[[:space:]]/ { n++ }
     END { print n + 0 }' "$DIFF")
+# What the tree lacks for a btrfs snapshot that load couldn't restore: named at
+# the end, no difference of the live system's.
+if [[ ${#LACKING[@]} -gt 0 ]]; then
+    left=$(lacking_removed "$LOGDIR/lacking.json" "$DIFF")
+    changes=$((changes > left ? changes - left : 0))
+    say "$left of the diff's removals are the btrfs snapshots that load couldn't restore"
+fi
 say "differences: $changes (the list is in diff.txt)"
 [[ $changes -eq 0 ]] || die "$changes files differ from the backup after the restore"
 
 step "redoing the boot loader"
-must "${LOAD[@]}" --through close --commit
+load_through close "$LOGDIR" || die "bko-holt load --through close failed (exit $?)"
 
 step "checking the rebuilt disks against the layout"
 "${LOAD[@]}" --only status >"$LOGDIR/status.txt" 2>&1
 rc=$?
 tee -a "$LOG" <"$LOGDIR/status.txt"
-[[ $rc -eq 0 ]] && grep -q '^next: nothing; every stage is done' "$LOGDIR/status.txt" ||
+[[ $rc -eq 0 ]] && load_ended "$LOGDIR/status.txt" ||
     die "the disks don't match the layout (status.txt)"
 
 step "reading the restored system's layout"
@@ -350,5 +357,6 @@ must umount --recursive "$SRC"
 release_src
 run efibootmgr -v
 
+[[ ${#LACKING[@]} -eq 0 ]] || die "not all btrfs snapshots are restored: $(printf '%s; ' "${LACKING[@]}")"
 STEP=done RESULT=PASS REASON=
 exit 0

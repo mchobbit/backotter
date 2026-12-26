@@ -23,6 +23,7 @@ use super::commands::{Builder, Cmd, btrfs_top, log_copy};
 use super::layout::all_devices;
 use super::{RUN_DIR, shell_quote};
 use crate::json::Value;
+use std::collections::BTreeSet;
 
 /// The layout's boot.transactional, when the source is a transactional-update
 /// system (`crate::transactional`).
@@ -39,6 +40,35 @@ pub fn booted_root(layout: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .map(|p| p.trim_matches('/').to_string())
         .filter(|p| !p.is_empty())
+}
+
+/// The subvolumes, from the top level, that the layout V's system may start next
+/// or go back to: a transactional system's booted slot, its default and the last
+/// one that health-checker found working, and what systemd-boot's default entry
+/// starts.
+pub fn started_slots(v: &Value) -> BTreeSet<String> {
+    let of = |path: &[&str]| v.at(path).and_then(Value::as_str);
+    let its = |k: [&str; 2]| of(&[&["boot", "transactional"][..], &k].concat());
+    let slots = [
+        its(["booted", "path"]),
+        its(["default", "path"]),
+        its(["health_check_state", "last_working_snapshot"]),
+    ];
+    let entries = v.arr_at(&["boot", "systemd_boot", "entries"]);
+    let id = |e: &Value| bls_counter(&s(e, "file").unwrap_or_default()).0;
+    let named = of(&["boot", "efi", "loader_interface", "loader_entry_default"])
+        .or_else(|| of(&["boot", "systemd_boot", "loader_conf", "default"]))
+        .map(|n| bls_counter(n).0);
+    let entry = entries
+        .iter()
+        .find(|e| Some(id(e)) == named)
+        .or_else(|| bls_sorted(entries).first().copied());
+    let entry = entry.and_then(|e| entry_slot(&s(e, "options").unwrap_or_default()));
+    let slots = slots.into_iter().flatten().map(str::to_string).chain(entry);
+    slots
+        .map(|p| p.trim_matches('/').to_string())
+        .filter(|p| !p.is_empty())
+        .collect()
 }
 
 /// The shell function both scripts use: whether a path is a btrfs
@@ -60,17 +90,22 @@ issub() { [ -n "$(subid "$1")" ]; }
 /// has boot/grub2/grub.cfg (checked the same way) and its subvolume path
 /// (`/@/.snapshots/N/snapshot`) is a subvolume.  BLS: each
 /// loader/entries/*.conf on the ESP has a linux line, its linux and initrd
-/// files are on the ESP, and its rootflags=subvol= is a subvolume.  Every
+/// files are on the ESP, and its rootflags=subvol= is a subvolume.  One of OLD
+/// (`Builder::old_slots`) that isn't there, or is empty, is only a warning.  Every other
 /// mismatch is said and fails the stage (the errors last, with a count, so
 /// the last lines of a failure name what failed): nothing is regenerated
 /// to cover it.
-pub fn check_script(t: &str, top: &str, mode: &str, kept: &[String]) -> String {
+pub fn check_script(t: &str, top: &str, mode: &str, kept: &[String], old: &[String]) -> String {
     let kept: Vec<String> = kept.iter().map(|u| u.to_ascii_lowercase()).collect();
     format!(
-        r#"t=$(readlink -f {t}) || exit 1; top={top}; kept={kept}; errs=; nbad=0; n=0
+        r#"t=$(readlink -f {t}) || exit 1; top={top}; kept={kept}; old={old}; errs=; nbad=0; n=0
 err() {{ errs="${{errs}}transactional: $*
 "; nbad=$((nbad + 1)); }}
-{SUBVOL_FNS}uuids() {{ awk '
+{SUBVOL_FNS}lacks() {{
+  issub "$top/$1" && [ -n "$(ls -A "$top/$1")" ] && return 1
+  case $old in *" $1 "*) echo "warning: transactional: $2 boots $1, a snapshot that isn't restored" >&2 ;; *) return 1 ;; esac
+}}
+uuids() {{ awk '
   $1 == "search" {{ for (i = 2; i < NF; i++) if ($i == "--fs-uuid" || $i == "-u") {{ print $NF; break }} }}
   {{ for (i = 1; i <= NF; i++) {{ w = $i; if (w ~ /^root=UUID=/) {{ sub(/^root=UUID=/, "", w); print w }} else if (w ~ /^rd\.luks\.uuid=/) {{ sub(/^rd\.luks\.uuid=/, "", w); sub(/^luks-/, "", w); print w }} }} }}' "$1" | sort -u; }}
 chk_uuids() {{
@@ -90,7 +125,7 @@ if [ {mode} = bls ]; then
       [ -f "$t/boot/efi$p" ] || err "$b: $p isn't on the restored ESP"
     done
     for s in $(awk '$1 == "options" {{ for (i = 2; i <= NF; i++) if ($i ~ /^rootflags=/) {{ r = $i; sub(/^rootflags=/, "", r); m = split(r, o, ","); for (j = 1; j <= m; j++) if (o[j] ~ /^subvol=/) {{ v = o[j]; sub(/^subvol=/, "", v); print v }} }} }}' "$f"); do
-      issub "$top/${{s#/}}" || err "$b: rootflags=subvol=$s isn't a subvolume of the restored filesystem"
+      lacks "${{s#/}}" "$b" || issub "$top/${{s#/}}" || err "$b: rootflags=subvol=$s isn't a subvolume of the restored filesystem"
     done
     chk_uuids "$f"
   done
@@ -104,6 +139,7 @@ else
     awk -F'"' '$1 ~ /^[[:space:]]*menuentry[[:space:]]/ && NF >= 7 {{ print $4; print $6 }}' "$c" > {RUN_DIR}/grub-snapshot.list || exit 1
     while read -r dir && read -r sub; do
       n=$((n + 1))
+      ! lacks "${{sub#/}}" "${{c#$t/}}" || continue
       if [ -f "$t$dir/boot/grub2/grub.cfg" ]; then chk_uuids "$t$dir/boot/grub2/grub.cfg"; else err "${{c#$t/}}: $dir/boot/grub2/grub.cfg isn't in the restored tree"; fi
       issub "$top$sub" || err "${{c#$t/}}: $sub isn't a subvolume of the restored filesystem"
     done < {RUN_DIR}/grub-snapshot.list
@@ -116,6 +152,7 @@ echo "transactional: {mode}: $n snapshot entries lead to restored kernels and su
         top = shell_quote(top),
         // The dump's, so quoted whole: a LUKS header's UUID is any text.
         kept = shell_quote(&format!(" {} ", kept.join(" "))),
+        old = shell_quote(&format!(" {} ", old.join(" "))),
         mode = shell_quote(mode),
     )
 }
@@ -129,11 +166,12 @@ echo "transactional: {mode}: $n snapshot entries lead to restored kernels and su
 /// (usr/lib/modules/KVER), so the ESP's kernel is that slot's.  No entry
 /// for BOOTED (when it isn't DEFAULT) is said, not a mismatch: the restored
 /// machine boots DEFAULT.  `root=/dev/mapper/NAME` beside `root=UUID=` (as
-/// sdbootutil writes on Aeon) is fine.  Mismatches fail the stage, the
+/// sdbootutil writes on Aeon) is fine.  An entry for one of OLD that isn't
+/// there is `check_script`'s warning, no more.  Mismatches fail the stage, the
 /// errors last with a count, as `check_script`'s.
-pub fn bls_slots_script(t: &str, top: &str, default: &str, booted: &str) -> String {
+pub fn bls_slots_script(t: &str, top: &str, default: &str, booted: &str, old: &[String]) -> String {
     format!(
-        r#"t=$(readlink -f {t}) || exit 1; top={top}; def={default}; boot={booted}; errs=; nbad=0; has_def=; has_boot=
+        r#"t=$(readlink -f {t}) || exit 1; top={top}; def={default}; boot={booted}; old={old}; errs=; nbad=0; has_def=; has_boot=
 err() {{ errs="${{errs}}transactional: $*
 "; nbad=$((nbad + 1)); }}
 for f in "$t"/boot/efi/loader/entries/*.conf; do
@@ -145,6 +183,7 @@ for f in "$t"/boot/efi/loader/entries/*.conf; do
     s=${{s#/}}; s=${{s%/}}
     [ "$s" != "$def" ] || has_def="$has_def $id"
     [ "$s" != "$boot" ] || has_boot="$has_boot $id"
+    case $old in *" $s "*) [ -n "$(ls -A "$top/$s" 2>/dev/null)" ] || continue ;; esac
     for kv in $kvs; do
       [ -d "$top/$s/usr/lib/modules/$kv" ] || err "$b: its kernel is $kv (linux /.../$kv/linux-*), and $s has no usr/lib/modules/$kv: the ESP's kernel isn't that slot's"
     done
@@ -161,6 +200,7 @@ echo "transactional: bls: each entry's kernel has its modules in the slot it boo
         top = shell_quote(top),
         default = shell_quote(default.trim_matches('/')),
         booted = shell_quote(booted.trim_matches('/')),
+        old = shell_quote(&format!(" {} ", old.join(" "))),
     )
 }
 
@@ -404,6 +444,23 @@ impl Builder<'_> {
                     .is_some_and(|p| p.trim_start_matches("<FS_TREE>/").trim_matches('/') == path)
             })
             .and_then(|v| v.get("id").and_then(Value::as_u64))
+    }
+
+    /// The snapshots of the btrfs UUID that the restore stage may go on without:
+    /// a boot entry for one that isn't there starts nothing, and that is all.
+    fn old_slots(&self, uuid: &str) -> Vec<String> {
+        let plan = self
+            .btrfs
+            .iter()
+            .find(|(u, _)| u.eq_ignore_ascii_case(uuid));
+        let fs = self.layout.arr(&["storage", "btrfs"]).iter();
+        let fs = { fs }.find(|f| s(f, "uuid").is_some_and(|u| u.eq_ignore_ascii_case(uuid)));
+        let (Some((_, plan)), Some(fs)) = (plan, fs) else {
+            return Vec::new();
+        };
+        let live = self.live_shared(fs, plan);
+        let all = plan.shared.iter().map(|x| x.path.clone());
+        all.filter(|p| !live.contains(p)).collect()
     }
 
     /// What load doesn't restore on a transactional system (problems), and
@@ -798,14 +855,14 @@ impl Builder<'_> {
                 "btrfs {uuid}: its subvolumes, by path, for the checks and health-checker's ID"
             )),
         );
-        let kept = self.kept_uuids();
+        let (kept, old) = (self.kept_uuids(), self.old_slots(&uuid));
         let why = if mode == "bls" {
             "each BLS entry's kernel, initrd and rootflags=subvol= are in the restored tree, and every filesystem UUID it names is one load made"
         } else {
             "the ESP's stub, the booted slot's grub.cfg and each grub-snapshot.cfg lead to restored kernels and subvolumes, and every filesystem UUID they name is one load made"
         };
         out.push(
-            Cmd::new(&["sh", "-c", &check_script(&t, &top, &mode, &kept)])
+            Cmd::new(&["sh", "-c", &check_script(&t, &top, &mode, &kept, &old)])
                 .why(why)
                 .warns(),
         );
@@ -818,7 +875,7 @@ impl Builder<'_> {
                     .and_then(Value::as_str)
                     .unwrap_or(""),
             );
-            out.push(Cmd::new(&["sh", "-c", &bls_slots_script(&t, &top, def, booted)]).why("an entry boots the default slot (whatever its boot counter), and each entry's kernel has its modules in the slot it boots").warns());
+            out.push(Cmd::new(&["sh", "-c", &bls_slots_script(&t, &top, def, booted, &old)]).why("an entry boots the default slot (whatever its boot counter), and each entry's kernel has its modules in the slot it boots").warns());
         }
         if x.get("health_check_state").is_some_and(|v| !v.is_null()) {
             out.push(Cmd::new(&["sh", "-c", &hc_script(&t, &top)]).why("health-checker's LAST_WORKING_BTRFS_ID, from LAST_WORKING_SNAPSHOT's path: the ID its rollback sets as the default"));
@@ -912,6 +969,37 @@ mod tests {
     /// grub2-snapper-plugin's menu, health-checker's state naming 2.
     pub(crate) fn microos() -> Value {
         crate::json::parse(include_str!("../../tests/fixtures/microos-fresh.json")).unwrap()
+    }
+
+    /// What systemd-boot starts: the entry that the firmware's variable names,
+    /// whatever its boot counter, or loader.conf, or else the first in its order.
+    #[test]
+    fn the_slot_that_systemd_boot_starts() {
+        let v = |efi: &str, conf: &str| {
+            let entry = |n: u32, file: &str| {
+                format!(
+                    r#"{{"file": "{file}", "version": "{n}", "options": "root=UUID=x rootflags=subvol=@/.snapshots/{n}/snapshot"}}"#
+                )
+            };
+            let entries = [
+                entry(1, "a-1.conf"),
+                entry(2, "a-2+3.conf"),
+                entry(3, "a-3.conf"),
+            ];
+            crate::json::parse(&format!(
+                r#"{{"boot": {{"efi": {{"loader_interface": {{"loader_entry_default": {efi}}}}}, "systemd_boot": {{"loader_conf": {{"default": {conf}}}, "entries": [{}]}}}}}}"#,
+                entries.join(", ")
+            ))
+            .unwrap()
+        };
+        let slot = |n: u32| BTreeSet::from([format!("@/.snapshots/{n}/snapshot")]);
+        let (one, two) = (r#""a-1.conf""#, r#""a-2.conf""#);
+        assert_eq!(started_slots(&v(two, one)), slot(2));
+        assert_eq!(started_slots(&v("null", one)), slot(1));
+        let entries = v("null", "null");
+        let first = bls_sorted(entries.arr_at(&["boot", "systemd_boot", "entries"]))[0];
+        assert_eq!(first.get_str("version"), Some("3"));
+        assert_eq!(started_slots(&entries), slot(3));
     }
 
     const UUID: &str = "bc000000-0000-4000-8000-000000000005";
@@ -1290,53 +1378,45 @@ mod tests {
             &r,
             &format!("--glob-file {RUN_DIR}/restore.globs latest /mnt/bko-target\n"),
         );
+        // Both under the temporary name, then exact, then in their place; then
+        // read-only.
+        let made = "# @/.snapshots/1/snapshot";
         let slot = pos(
             &r,
-            &format!("btrfs subvolume snapshot {t}/@/.snapshots/2/snapshot \"$d\" && "),
-        );
-        // The slot's immutable and append-only entries lose those flags
-        // before rm -rf and the restore, the child's once it's made
-        // (load/unflag.rs); the restore gives back the backup's.
-        let exe = shell_quote(&std::env::current_exe().unwrap().to_string_lossy());
-        assert!(r.contains(&format!("btrfs subvolume snapshot {t}/@/.snapshots/2/snapshot \"$d\" && {exe} clear-restricting-flags \"$d\" && rm -rf")), "{r}");
-        let unflag = pos(
-            &r,
-            &format!("{exe} clear-restricting-flags \"$d\" && rm -rf"),
-        );
-        let gone = pos(
-            &r,
-            "rm -rf -- \"$d\"/etc && mkdir -p \"$(dirname \"$d\"/etc)\" && ",
+            &format!("{made}: a snapshot of @/.snapshots/2/snapshot (ID 273; 258 on the source)"),
         );
         let child = pos(
             &r,
             &format!(
-                "btrfs subvolume snapshot {t}/@/.snapshots/2/snapshot/etc \"$d\"/etc && {exe} clear-restricting-flags \"$d\"/etc && RUSTIC_STRICT_EXIT=true "
+                "{made}/etc: nested in it before the restore (a snapshot of @/.snapshots/2/snapshot/etc, ID 274; 268 on the source)"
             ),
-        );
-        assert!(slot < unflag && unflag < gone, "{r}");
-        // Made empty, nothing to clear.
-        assert!(
-            r.contains("else btrfs subvolume create \"$d\" && mkdir -p"),
-            "{r}"
         );
         let exact = pos(
             &r,
-            &format!(
-                "restore --numeric-id --exact --clone-from /={t}/@/.snapshots/2/snapshot latest:/.snapshots/1/snapshot {t}/@/.snapshots/1/snapshot"
-            ),
+            &format!("{made}: made exact from the backup's /.snapshots/1/snapshot, cloning"),
         );
+        let its = |from: usize, end: &str| r[from..].lines().any(|l| l.ends_with(end));
+        let temp = format!("{t}/.bko-holt-unfinished-258");
+        assert!(its(slot, &format!(" {t}/@/.snapshots/2/snapshot")), "{r}");
+        assert!(
+            its(child, &format!(" {t}/@/.snapshots/2/snapshot/etc")),
+            "{r}"
+        );
+        assert!(
+            r[exact..].contains(&format!(
+                " {temp} latest:/.snapshots/1/snapshot / {t}/@/.snapshots/2/snapshot "
+            )),
+            "{r}"
+        );
+        let place = pos(&r, &format!(" sh {temp} {t}/@/.snapshots/1/snapshot\n"));
         let ro = pos(
             &r,
             &format!("btrfs property set -ts {t}/@/.snapshots/1/snapshot ro true\n"),
         );
         assert!(
-            main < slot && slot < gone && gone < child && child < exact && exact < ro,
+            main < slot && slot < child && child < exact && exact < place && place < ro,
             "{r}"
         );
-        // Not in the backup: both made empty, the child in its slot.
-        assert!(r.contains("else btrfs subvolume create \"$d\" && mkdir -p \"$(dirname \"$d\"/etc)\" && btrfs subvolume create \"$d\"/etc && echo"), "{r}");
-        assert!(r.contains("cid=$(btrfs inspect-internal rootid \"$d\"/etc) && [ \"$cid\" = 274 ] || echo \"@/.snapshots/1/snapshot/etc: ID $cid here, 274 in the plan\""), "{r}");
-        assert!(r.contains("; etc nested in it before the restore (a snapshot of @/.snapshots/2/snapshot/etc, ID 274; 268 on the source)"), "{r}");
         // /etc stays writable: no ro for either /etc.
         assert!(
             !r.contains("/etc ro true") && !text(b.stage(Stage::Boot)).contains("/etc ro true")
@@ -1442,13 +1522,12 @@ mod tests {
         );
         let r = text(b.stage(Stage::Restore));
         assert!(r.contains("!/.snapshots/2/snapshot/**\n!/.snapshots/1/snapshot/**\n!/.snapshots/3/snapshot/**\n"), "{r}");
-        let exe = shell_quote(&std::env::current_exe().unwrap().to_string_lossy());
         let three = pos(
             &r,
-            &format!(
-                "btrfs subvolume snapshot {t}/@/.snapshots/1/snapshot \"$d\" && {exe} clear-restricting-flags \"$d\" && rm -rf -- \"$d\"/etc && mkdir -p \"$(dirname \"$d\"/etc)\" && btrfs subvolume snapshot {t}/@/.snapshots/1/snapshot/etc \"$d\"/etc && {exe} clear-restricting-flags \"$d\"/etc"
-            ),
+            "# @/.snapshots/3/snapshot: a snapshot of @/.snapshots/1/snapshot (ID ",
         );
+        let of_one = format!(" {t}/@/.snapshots/1/snapshot {t}/@/.snapshots/2/snapshot\n");
+        assert!(r[three..].contains(&of_one), "{r}");
         let ro3 = pos(
             &r,
             &format!("btrfs property set -ts {t}/@/.snapshots/3/snapshot ro true\n"),
@@ -1700,7 +1779,7 @@ mod tests {
         let path = fake_btrfs(&t);
         // (A UUID with a quote in it is a word of the list like any other.)
         let kept = ["BC00-0001", "o'dd", &RU.to_uppercase()].map(str::to_string);
-        let script = check_script(&tt, &top, "grub", &kept)
+        let script = check_script(&tt, &top, "grub", &kept, &[])
             .replace(&format!("{RUN_DIR}/"), &format!("{}/", t.p("/").display()));
         let (ok, out, err) = sh(&script, &path);
         assert!(ok, "{out}{err}");
@@ -1713,7 +1792,7 @@ mod tests {
         // Another UUID (once per file), a slot's grub.cfg gone, a slot not
         // a subvolume, no grub.cfg at all.
         let (ok, _, err) = sh(
-            &check_script(&tt, &top, "grub", &["bc00-0001".to_string()])
+            &check_script(&tt, &top, "grub", &["bc00-0001".to_string()], &[])
                 .replace(&format!("{RUN_DIR}/"), &format!("{}/", t.p("/").display())),
             &path,
         );
@@ -1780,14 +1859,14 @@ mod tests {
         );
         let (s1, s2) = ("@/.snapshots/1/snapshot", "@/.snapshots/2/snapshot");
         let (ok, out, err) = sh(
-            &check_script(&tt, &top, "bls", &[RU.into(), lu.into()]),
+            &check_script(&tt, &top, "bls", &[RU.into(), lu.into()], &[]),
             &path,
         );
         assert!(
             ok && out.contains("transactional: bls: 2 snapshot entries") && err.is_empty(),
             "{out}{err}"
         );
-        let slots = |d: &str, b: &str| sh(&bls_slots_script(&tt, &top, d, b), &path);
+        let slots = |d: &str, b: &str| sh(&bls_slots_script(&tt, &top, d, b, &[]), &path);
         let (ok, out, err) = slots(s1, s1);
         assert!(
             ok && out.contains(
@@ -1840,7 +1919,7 @@ mod tests {
         // An initrd gone, a slot gone, the LUKS UUID not kept.
         std::fs::remove_file(t.p("/t/boot/efi/aeon/7.3.3-1-default/initrd-2")).unwrap();
         std::fs::remove_file(t.p("/top/@/.snapshots/1/snapshot/.subvol")).unwrap();
-        let (ok, _, err) = sh(&check_script(&tt, &top, "bls", &[RU.into()]), &path);
+        let (ok, _, err) = sh(&check_script(&tt, &top, "bls", &[RU.into()], &[]), &path);
         assert!(!ok, "{err}");
         for want in [
             "aeon-7.3.3-1-default-2+3.conf: /aeon/7.3.3-1-default/initrd-2 isn't on the restored ESP",
@@ -1855,7 +1934,7 @@ mod tests {
         // No entries at all.
         let empty = crate::testutil::Tree::new("tu-bls-none");
         let (ok, _, err) = sh(
-            &check_script(&empty.p("/").display().to_string(), &top, "bls", &[]),
+            &check_script(&empty.p("/").display().to_string(), &top, "bls", &[], &[]),
             &path,
         );
         assert!(
@@ -1864,13 +1943,84 @@ mod tests {
             "{err}"
         );
         let (ok, _, err) = sh(
-            &bls_slots_script(&empty.p("/").display().to_string(), &top, s1, s1),
+            &bls_slots_script(&empty.p("/").display().to_string(), &top, s1, s1, &[]),
             &path,
         );
         assert!(
             !ok && err.contains("boots the default slot @/.snapshots/1/snapshot"),
             "{err}"
         );
+    }
+
+    /// A slot that the restore went on without: its boot entry is a warning, also
+    /// where a mount left an empty subvolume in its place.  A live one's still
+    /// fails, and so does an old one's that is there without its files.
+    #[test]
+    fn an_old_slot_that_isnt_there_is_a_warning() {
+        let (t, tt, top) = grub_tree();
+        let path = fake_btrfs(&t);
+        let (s1, s2) = ("@/.snapshots/1/snapshot", "@/.snapshots/2/snapshot");
+        let run = format!("{}/", t.p("/").display());
+        let check = |mode: &str, old: &[&str]| {
+            let old: Vec<String> = old.iter().map(ToString::to_string).collect();
+            let c = check_script(&tt, &top, mode, &[RU.into()], &old);
+            let slots = bls_slots_script(&tt, &top, s2, s2, &old);
+            let c = if mode == "slots" { slots } else { c };
+            sh(&c.replace(&format!("{RUN_DIR}/"), &run), &path)
+        };
+        for n in [1, 2] {
+            let e = format!(
+                "options root=UUID={RU} rootflags=subvol=@/.snapshots/{n}/snapshot\nlinux /aeon/7.3.3-1-default/linux-abc\ninitrd /aeon/7.3.3-1-default/initrd\n"
+            );
+            t.file(&format!("/t/boot/efi/loader/entries/a-{n}.conf"), e);
+        }
+        t.file("/t/boot/efi/aeon/7.3.3-1-default/linux-abc", "k")
+            .file("/t/boot/efi/aeon/7.3.3-1-default/initrd", "i");
+        let kv = "usr/lib/modules/7.3.3-1-default";
+        std::fs::create_dir_all(t.p(&format!("/top/{s2}/{kv}"))).unwrap();
+        // Slot 1 is there, but not all of it: a mismatch, old or not.
+        let cfg = t.p("/t/.snapshots/1/snapshot/boot/grub2/grub.cfg");
+        std::fs::remove_file(&cfg).unwrap();
+        for (mode, want) in [
+            (
+                "grub",
+                "/.snapshots/1/snapshot/boot/grub2/grub.cfg isn't in",
+            ),
+            ("slots", "@/.snapshots/1/snapshot has no usr/lib/modules/"),
+        ] {
+            let (ok, _, err) = check(mode, &[s1]);
+            assert!(!ok && err.contains(want), "{mode}: {err}");
+        }
+        std::fs::remove_dir_all(t.p(&format!("/top/{s1}"))).unwrap();
+        for empty in [false, true] {
+            if empty {
+                // A subvolume by its name: no `.subvol` in it.
+                std::fs::create_dir_all(t.p(&format!("/top/{s1}"))).unwrap();
+                let fake = std::fs::read_to_string(t.p("/fakebin/btrfs")).unwrap();
+                let named =
+                    "#!/bin/sh\ncase $3 in */1/snapshot) echo 'Subvolume ID: 9'; exit ;; esac\n";
+                t.file("/fakebin/btrfs", fake.replacen("#!/bin/sh\n", named, 1));
+            }
+            for (mode, by) in [
+                ("grub", ".snapshots/1/grub-snapshot.cfg"),
+                ("bls", "a-1.conf"),
+                ("slots", ""),
+            ] {
+                let (ok, out, err) = check(mode, &[s1]);
+                let warned = format!(
+                    "warning: transactional: {by} boots {s1}, a snapshot that isn't restored\n"
+                );
+                let want = if by.is_empty() { "" } else { &warned };
+                assert_eq!((ok, err.as_str()), (true, want), "{mode} {empty}: {out}");
+                // It is live, or it is another that is old.  (bls only asks for a
+                // subvolume, slots for what is in it.)
+                for old in [&[][..], &[s2]] {
+                    let (ok, _, err) = check(mode, old);
+                    assert_eq!(ok, empty && mode == "bls", "{mode} {old:?}: {err}");
+                    assert!(!err.contains("warning"), "{mode} {old:?}: {err}");
+                }
+            }
+        }
     }
 
     /// The ID rewritten from the path, the rest of the file byte for byte

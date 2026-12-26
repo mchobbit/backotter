@@ -1,6 +1,6 @@
 //! Garuda Linux (docs/design/garuda.md): btrfs subvolumes and snapper snapshots.
 
-use super::{LINUX, MIB, arr, put, run, s, unflag_exe};
+use super::{LINUX, MIB, arr, assert_shares, put, run, s};
 use crate::json::Value;
 use crate::load::RUN_DIR;
 use crate::parttable::ESP;
@@ -433,21 +433,8 @@ fn garuda_guest() {
             r.contains(&format!("!/.snapshots/{n}/snapshot/**\n")),
             "{n}: {r}"
         );
-        assert!(r.contains(&format!("# {path}: a snapshot of {from}, then made exact from the backup's /.snapshots/{n}/snapshot (ID {id}, as on the source)\n")), "{n}: {r}");
-        // Its immutable and append-only entries (of @'s, the one before's)
-        // lose those flags first: what the snapshot hasn't got goes in the
-        // restore, which gives the rest back theirs (load/unflag.rs).
-        assert!(r.contains(&format!("btrfs subvolume snapshot {top}/{from} \"$d\" && {} clear-restricting-flags \"$d\" && RUSTIC_STRICT_EXIT=true ", unflag_exe())), "{n}: {r}");
-        assert!(
-            r.contains(&format!(
-                "--exact --clone-from /={top}/@ latest:/.snapshots/{n}/snapshot {top}/{path}"
-            )),
-            "{n}: {r}"
-        );
-        assert!(
-            r.contains(&format!("btrfs property set -ts {top}/{path} ro true\n")),
-            "{n}: {r}"
-        );
+        let at = format!("/.snapshots/{n}/snapshot");
+        assert_shares(&r, &top, [&path, &from, &at], id.into(), ["/", "@"]);
     }
     let bt: String = b
         .stage(Stage::Boot)

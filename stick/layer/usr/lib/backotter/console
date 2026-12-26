@@ -246,7 +246,7 @@ hard_poweroff() {
 # exit status (stick-restore-boot.md): 0 PASS, 1 refused before writing
 # anything, 2 failed after erasing began, 3 restored but a check after
 # failed; 4 (--any-disk) no backup found and the menu asked for: straight
-# back to it.  Its last lines, the reason, stay on screen.
+# back to it; 5 restored, but for some btrfs snapshots.  Its last lines, the reason, stay on screen.
 restore_result_screen() {
     local k where="on partition 4"
     [[ ${2:-} != any ]] || where="beside the backup (named above)"
@@ -259,6 +259,11 @@ restore_result_screen() {
     elif [[ $1 -eq 3 ]]; then
         echo "The disk was restored and its boot loader set up, but the check after failed."
         echo "Read compare-unexpected.txt or the log (named above) before trusting it."
+        echo
+    elif [[ $1 -eq 5 ]]; then
+        echo "The system is restored and checked, but for the btrfs snapshots named above.  To"
+        echo "start it, take the stick out and reboot; to try them once more, run the restore"
+        echo "again (menu item 6)."
         echo
     elif [[ $1 -ne 0 && $1 -ne 1 ]]; then
         # Not a status it gives (killed, or not there): it may have got as

@@ -1,0 +1,78 @@
+ BackOtter rescue                                                           Done
+  ┌──────────── lovelace is restored, but not all its snapshots ─────────────┐  
+  │                                                                          │  
+  │   [x] Make partitions           [x] Set up RAID and encryption           │  
+  │   [x] Make filesystems          [x] Ready the filesystems                │  
+  │   [x] Copy your files back      [x] Make it bootable                     │  
+  │   [x] Finish                                       in 0 s                │  
+  │                                                                          │  
+  │ There were 4 warnings (Warnings shows more):                             │  
+  │   - @snapshots/7/snapshot: failed: rustic-bko failed (exit status: 1):   │  
+  │     the pack 3f0a is damaged; what there is of it is                     │  
+  │     .bko-holt-unfinished-271, at the top level                           │  
+  │                                                                          │  
+  │ The system itself is complete.  Some btrfs snapshots are missing (see    │  
+  │ the warnings), but the backup still has them: Try again, before a        │  
+  │ restart, restores them, and asks for the backup's password again.        │  
+  │                                                                          │  
+  │ The log is on the stick, in lovelace's folder.                           │  
+  │                                                                          │  
+  │ Remove the stick, then press Enter to restart into lovelace.             │  
+  │                                                                          │  
+  │  < Restart >   < Warnings >   < Try again >   < Shell >   < Power off >  │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+ Tab: buttons | Enter: press | s: shell | w: warnings                           
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddddddddddddddddDDDDDDDDDDDDdddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbssssssssssssssssssssssssssb
+
+D 0;1;7;30;47
+b 0;37;44
+d 0;30;47
+s 0;40
+ BackOtter rescue                                                           Done
+  +------------ lovelace is restored, but not all its snapshots -------------+  
+  |                                                                          |  
+  |   [x] Make partitions           [x] Set up RAID and encryption           |  
+  |   [x] Make filesystems          [x] Ready the filesystems                |  
+  |   [x] Copy your files back      [x] Make it bootable                     |  
+  |   [x] Finish                                       in 0 s                |  
+  |                                                                          |  
+  | There were 4 warnings (Warnings shows more):                             |  
+  |   - @snapshots/7/snapshot: failed: rustic-bko failed (exit status: 1):   |  
+  |     the pack 3f0a is damaged; what there is of it is                     |  
+  |     .bko-holt-unfinished-271, at the top level                           |  
+  |                                                                          |  
+  | The system itself is complete.  Some btrfs snapshots are missing (see    |  
+  | the warnings), but the backup still has them: Try again, before a        |  
+  | restart, restores them, and asks for the backup's password again.        |  
+  |                                                                          |  
+  | The log is on the stick, in lovelace's folder.                           |  
+  |                                                                          |  
+  | Remove the stick, then press Enter to restart into lovelace.             |  
+  |                                                                          |  
+  |  < Restart >   < Warnings >   < Try again >   < Shell >   < Power off >  |  
+  +--------------------------------------------------------------------------+  
+ Tab: buttons | Enter: press | s: shell | w: warnings                           

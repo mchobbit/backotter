@@ -70,6 +70,63 @@ run() {
 die() { REASON=$*; say "STOPPED: $REASON"; exit 1; }
 must() { run "$@" || die "$STEP: this failed: $*"; }
 
+# ---- btrfs snapshots that load couldn't restore ------------------------------
+# Load's exit status 7: the system is restored, but not all its btrfs snapshots
+# are (docs/design/btrfs-snapshots.md, "When a snapshot fails").  It has to start
+# first, so the caller goes on to load's boot and close stages, and ends
+# non-zero with the names.
+# (bs1-common has the same.)
+LACKING=()      # what load says of each, once load_through saw exit status 7
+
+# load_through STAGE DIR: load through STAGE, --commit; its exit status, but 0
+# where only snapshots are missing: LACKING, and load's status in
+# DIR/lacking.json.
+load_through() {
+    local rc x
+    run "${LOAD[@]}" --through "$1" --commit
+    rc=$?
+    [[ $rc -eq 7 ]] || return "$rc"
+    "${LOAD[@]}" --only status --json >"$2/lacking.json" 2>>"$LOG"
+    LACKING=()
+    while IFS= read -r -d '' x; do LACKING+=("$x"); done < <(lacking "$2/lacking.json" text)
+    [[ ${#LACKING[@]} -gt 0 ]] || LACKING=("some of them: bko-holt load's log has the names")
+    say "WARNING: the system is restored, but not all its btrfs snapshots are; it is made to start all the same"
+}
+
+# lacking FILE text|places: of the snapshots missing by load's status in FILE,
+# what load says of each, or what the restored tree lacks for them (a path, all
+# below it too), each with a NUL after it.
+lacking() {
+    [[ -s $1 ]] || return 0
+    python3 -c 'import json, os, sys
+for x in json.load(open(sys.argv[1])).get("snapshots_missing") or []:
+    for s in [x["text"]] if sys.argv[2] == "text" else [x.get("at") or ""] + (x.get("gone") or []):
+        if s:
+            sys.stdout.buffer.write(os.fsencode(s) + b"\0")' "$1" "$2"
+}
+
+# load_ended STATUS: load's status, in the file STATUS, says that every stage is
+# done; where snapshots are missing, which load would restore next, that close
+# is (load_through saw it end after boot).
+load_ended() {
+    grep -q '^next: nothing; every stage is done' "$1" ||
+        { [[ ${#LACKING[@]} -gt 0 ]] && grep -qE '^close +(done|nothing to do)' "$1"; }
+}
+
+# lacking_removed FILE DIFF: how many of the removals in DIFF, rustic-bko diff's
+# output, are those (at least: a device or a socket is one of its lines, and in
+# none of the totals counted here).
+lacking_removed() {
+    lacking "$1" places | python3 -c 'import os, sys
+at = [os.fsdecode(x).strip("/") for x in sys.stdin.buffer.read().split(b"\0") if x]
+n = 0
+for l in open(sys.argv[1], encoding="utf-8", errors="surrogateescape"):
+    if l.startswith("-    \""):
+        p = l.rstrip("\n")[6:-1].rstrip("/")
+        n += any(p == a or p.startswith(a + "/") for a in at)
+print(n)' "$2"
+}
+
 save_rustic_log() {     # save_rustic_log NAME
     [[ -s $RUN/log/$1.log ]] && gzip -c "$RUN/log/$1.log" >"$LOGDIR/rustic-$1.log.gz"
     sync
@@ -1604,7 +1661,7 @@ def walk(v):
 walk(json.load(open(sys.argv[1])))' "$1"
 }
 
-# meta_compare REPO PASSWORD_FILE SNAPSHOT:PATH TREE OUTDIR [RAW]: the restored
+# meta_compare REPO PASSWORD_FILE SNAPSHOT:PATH TREE OUTDIR [RAW [STATUS]]: the restored
 # TREE against the snapshot, by metadata only (stick-restore-boot.md, D8):
 # each entry's name, type (a link's target, a device's number), a file's
 # size, mode, owner and group (as numbers) and mtime.  Not the content:
@@ -1633,7 +1690,9 @@ walk(json.load(open(sys.argv[1])))' "$1"
 # (/var/log/bko-holt) too: the compare runs before load's boot stage, which
 # is where load writes it.  Every other ZFS dataset mounted over TREE (load's
 # zfs mount of /home, /var/lib, /var/log on Ubuntu, Proxmox, TrueNAS) is the
-# restored system and is compared, as a block device's filesystem is.
+# restored system and is compared, as a block device's filesystem is.  What
+# the tree lacks for a btrfs snapshot that load couldn't restore (load's status,
+# the JSON file STATUS: lacking) is left out too.
 # Writes OUTDIR/compare-unexpected.txt and
 # compare-expected.txt, a line each, and prints the totals.  Returns 0 when
 # nothing is unexpected, 1 when something is, 2 when it couldn't compare.
@@ -1642,10 +1701,11 @@ meta_compare() {
     # None when TREE isn't a mount point; then nothing is mounted over it.
     findmnt -R -nro TARGET,FSTYPE,SOURCE "$tree" >"$out/compare-mounts.txt" 2>>"$LOG" || : >"$out/compare-mounts.txt"
     python3 -c '
-import calendar, io, json, re, subprocess, sys
+import calendar, io, json, os, re, subprocess, sys
 
 rustic, repo, pw, snap, tree, out = sys.argv[1:7]
 raw = sys.argv[7].split()
+LACKING = [os.fsdecode(x).strip("/") for x in sys.stdin.buffer.read().split(b"\0") if x]
 FAT = {"vfat", "msdos", "exfat", "ntfs", "ntfs3", "fuseblk"}
 CAP = 20000
 # The directory bko-holt load mounts the inactive ZFS boot environments in for
@@ -1800,6 +1860,10 @@ def compare(r, s, l):
     n += 1
     if below(r, virtual):
         return
+    if under(r, LACKING):
+        what = "a btrfs snapshot that load could not restore, or a file beside it"
+        reasons[what] = reasons.get(what, 0) + 1
+        return
     if r in virtual:
         note(expected, r, "mounted over (%s), not the restored system" % virtual[r])
         return
@@ -1885,5 +1949,5 @@ for line in unexpected[:20]:
 if len(unexpected) > 20:
     print("  ... and %d more (compare-unexpected.txt)" % (len(unexpected) - 20))
 sys.exit(1 if unexpected else 0)
-' "$BIN/rustic-bko" "$repo" "$pw" "$snap" "$tree" "$out" "$raw"
+' "$BIN/rustic-bko" "$repo" "$pw" "$snap" "$tree" "$out" "$raw" < <([[ -z ${7:-} ]] || lacking "$7" places)
 }

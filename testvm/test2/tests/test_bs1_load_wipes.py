@@ -90,6 +90,7 @@ case " $* " in
   *" --version "*) echo "bko-holt 0.3.0-test"; exit 0 ;;
   " report-bug "*) exit 0 ;;
   *" --help "*) printf 'Usage: bko-holt load LAYOUT.json\n  --only-disk DISK   the one disk load may use\n'; exit 0 ;;
+  *" --only status --json "*) cat "$T/lacks"; exit 0 ;;
   *" --json "*)
     # load --json takes a key file only as a private file in a private
     # directory (key_file_unsafe, dir_mode): record what it was given.
@@ -107,8 +108,10 @@ case " $* " in
   *" --through restore --commit "*)
     mkdir -p "$T/holt-run/log"; cat "$T/load.log.add" >>"$T/holt-run/log/load.log"
     cat "$T/commit.out"; exit "$(cat "$T/commit.rc")" ;;
-  *" --through close --commit "*) printf '# ---- boot ----\n# ---- close ----\n'; exit 0 ;;
-  *" --only status "*) echo "next: nothing; every stage is done"; exit 0 ;;
+  *" --through close --commit "*) printf '# ---- boot ----\n# ---- close ----\n'; [ ! -f "$T/lacks" ] || exit 7; exit 0 ;;
+  *" --only status "*)
+    [ ! -f "$T/lacks" ] || { echo "close      done"; echo "next: mount"; exit 0; }
+    echo "next: nothing; every stage is done"; exit 0 ;;
   *) cat "$T/plan.txt"; exit 0 ;;
 esac
 '''
@@ -117,7 +120,7 @@ FAKE_RUSTIC = r'''#!/bin/sh
 echo "rustic-bko $*" >>"$T/calls"
 case " $* " in
   *" --version "*) echo "rustic-bko 0.11.4+backotter.5" ;;
-  *" diff "*) printf 'Files: 0 new, 0 removed, 0 changed\nDirs: 0 new, 0 removed, 0 changed\n' ;;
+  *" diff "*) if [ -f "$T/diff" ]; then cat "$T/diff"; else printf 'Files: 0 new, 0 removed, 0 changed\nDirs: 0 new, 0 removed, 0 changed\n'; fi ;;
 esac
 exit 0
 '''
@@ -299,6 +302,32 @@ layout_keys() { [ ! -f "$T/layout-keys" ] || cat "$T/layout-keys"; }
         serial_at = max(i for i, c in enumerate(self.calls) if c == "lsblk -dno SERIAL /dev/nvme0n1")
         commit_at = min(i for i, c in enumerate(self.calls) if "--through restore --commit" in c)
         self.assertLess(serial_at, commit_at)
+
+    def test_missing_snapshots_fail_the_run_once_it_can_boot(self):
+        """Load's exit 7: a btrfs snapshot is missing, the live system is
+        there.  The boot loader is set up, what the snapshot leaves out isn't
+        a difference of the live system, and the run fails with the name."""
+        (self.t / "lacks").write_text(json.dumps({"snapshots_missing": [
+            {"path": "/x", "at": "/.snapshots/7/snapshot", "gone": ["/.snapshots/7/info.xml"], "text": "the btrfs snapshot @/.snapshots/7/snapshot"}]}))
+        (self.t / "commit.rc").write_text("7\n")
+        gone = ('-    ".snapshots/7/snapshot"\n-    ".snapshots/7/snapshot/etc"\n-    ".snapshots/7/snapshot/etc/a"\n'
+                '-    ".snapshots/7/info.xml"\n')
+        (self.t / "diff").write_text(gone + "Files   : 9 =, 0 +, 2 -, 0 M, 0 U\nDirs    : 9 =, 0 +, 2 -, 0 M, 0 U\n")
+        r = self.restore("--load-wipes")
+        self.assertEqual(r.returncode, 1, self.log[-3000:])
+        self.assertIn("the system is restored, but not all its btrfs snapshots are: "
+                      "the btrfs snapshot @/.snapshots/7/snapshot", self.log)
+        self.assertIn("differences: 0 ", self.log)
+        self.assertTrue(any("--through close --commit" in c for c in self.committed()), self.committed())
+
+    def test_missing_snapshots_and_a_difference_of_the_live_system(self):
+        (self.t / "lacks").write_text(json.dumps({"snapshots_missing": [{"path": "/x", "at": "/old", "gone": [], "text": "old"}]}))
+        (self.t / "commit.rc").write_text("7\n")
+        (self.t / "diff").write_text('-    "old/a"\n-    "older"\nFiles   : 9 =, 0 +, 2 -, 0 M, 0 U\nDirs    : 9 =, 0 +, 0 -, 0 M, 0 U\n')
+        r = self.restore("--load-wipes")
+        self.assertEqual(r.returncode, 1, self.log[-3000:])
+        self.assertIn("differences: 1 ", self.log)
+        self.assertFalse(any("--through close --commit" in c for c in self.committed()))
 
     def test_json_plan_reads_private_copies_of_the_key_files(self):
         """Rehearsal 2026-12-14 (alpine324-uefi): load --json refused the

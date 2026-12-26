@@ -146,7 +146,9 @@
 # anything was written; 2 failed after erasing began: the disks may have been
 # erased and won't start as they are; 3 restored, boot loader set up, but a
 # check after (the compare with the backup, or load's status) failed; 4
-# (--any-disk) no backup found, and m asked for the menu: nothing was written.
+# (--any-disk) no backup found, and m asked for the menu: nothing was written;
+# 5 restored and checked, but not all the system's btrfs snapshots are there
+# (RESULT: PARTIAL, with their names).
 
 set -uo pipefail
 export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -1664,11 +1666,18 @@ codes = {p.get("code") for p in json.load(open(sys.argv[1])).get("problems") or 
 sys.exit("other_snapshot" not in codes or not codes <= {"other_snapshot", "remake_after_restore"})' "$doc" 2>>"$LOG"
 }
 
+# What load says of each btrfs snapshot it couldn't restore.
+lacking_words() {
+    local x
+    for x in "${LACKING[@]}"; do say "  $x"; done
+    say "They are still in the backup.  To try once more, run the restore again."
+}
+
 finish() {
     local rc=$?
     trap - EXIT
     trap '' INT HUP PIPE TERM
-    [[ $rc -eq 0 ]] || RESULT=FAIL
+    [[ $rc -eq 0 || $RESULT == PARTIAL ]] || RESULT=FAIL
     [[ -n $REASON || $RESULT != FAIL ]] || REASON="stopped during: $STEP (exit $rc)"
     # A failed restore's tree is let go, so that the restore can run again
     # in this boot.  Where the backup kept LUKS2 headers, and for another
@@ -1696,6 +1705,7 @@ finish() {
             echo "targets: ${TARGETS[*]:-none}"
             echo "loaded: $LOADED"
             [[ -z $PARTIAL_N ]] || echo "partial: $PARTIAL_N"
+            for x in ${LACKING[@]+"${LACKING[@]}"}; do echo "missing snapshot: ${x//$'\n'/ }"; done
             for x in ${DEG_LINES[@]+"${DEG_LINES[@]}"}; do echo "degraded: $x"; done
             [[ $HEALED == no ]] || echo "degraded: restored whole"
             [[ $BUILT_DEGRADED == no ]] || echo "degraded: built degraded"
@@ -1706,8 +1716,9 @@ finish() {
     rm -rf "$WORK/keys" "$WORK/luks-headers"
     printf '\n' | tee -p -a "$LOG"
     case $RESULT in
-        PASS)
-            say "RESULT: PASS"
+        PASS | PARTIAL)
+            say "RESULT: $RESULT${REASON:+: $REASON}"
+            [[ $RESULT == PASS ]] || lacking_words
             say "Restored ${HOST:-the machine} ($OS), the backup of $SNAP_WHEN, onto $(targets_text)."
             [[ -z $PARTIAL_N ]] || say "This backup was PARTIAL: $PARTIAL_N path(s) couldn't be read whole when it was made: left out, or back without some of their metadata (its unreadable.txt lists them)."
             [[ $HEALED == no ]] || say "The array(s) or pool(s) degraded when the backup was made came back whole: each missing member has a disk of its own again."
@@ -1723,6 +1734,7 @@ finish() {
         DRY) say "Dry run: nothing was written." ;;
         *)
             say "RESULT: FAIL: $REASON"
+            [[ ${#LACKING[@]} -eq 0 ]] || { say "And not all its btrfs snapshots could be restored:"; lacking_words; }
             if [[ $ERASING == no ]]; then
                 say "Nothing was changed: the disks are as they were."
             elif [[ $LOADED == yes ]]; then
@@ -1743,7 +1755,7 @@ finish() {
     fi
     [[ $PW_OURS == yes ]] && rm -f "$PWF"
     sync
-    case $RESULT in PASS | DRY) exit 0 ;; esac
+    case $RESULT in PASS | DRY) exit 0 ;; PARTIAL) exit 5 ;; esac
     [[ $LOADED == yes ]] && exit 3
     [[ $ERASING == yes ]] && exit 2
     [[ $TO_MENU == no ]] || exit 4
@@ -2516,7 +2528,7 @@ step "erasing the disks and restoring the backup"
 if [[ $REDO == yes ]]; then
     run "${LOAD[@]}" --only partition --commit || die "bko-holt load --only partition failed (exit $?)"
 fi
-run "${LOAD[@]}" --through restore --commit
+load_through restore "$WORK"
 rc=$?
 # A restore of another backup, or one copied by hand, that the plan couldn't
 # see, as its file systems are on an md array: load made the array again, and
@@ -2525,7 +2537,7 @@ if [[ $rc -eq 4 && $REDO == no ]] && another_refusal; then
     say "a restore from earlier in this boot, of another backup or made by hand, is on $(targets_text): erasing it first"
     run "${LOAD[@]}" --only close --commit || die "bko-holt load --only close failed (exit $?)"
     run "${LOAD[@]}" --only partition --commit || die "bko-holt load --only partition failed (exit $?)"
-    run "${LOAD[@]}" --through restore --commit
+    load_through restore "$WORK"
     rc=$?
 fi
 [[ $rc -eq 0 ]] || die "bko-holt load --through restore failed (exit $rc)"
@@ -2533,7 +2545,7 @@ fi
 # D8: with the restored tree still mounted, before the boot stage rewrites
 # the boot loader's files.
 step "checking the restored files against the backup (their metadata)"
-meta_compare "$REPO" "$PW" "$SNAPARG" "$TGT" "$WORK" "$("$STOREPY" raw-of "$LAYOUT" 2>>"$LOG")" 2>&1 | tee -p -a "$LOG" "$WORK/compare.txt"
+meta_compare "$REPO" "$PW" "$SNAPARG" "$TGT" "$WORK" "$("$STOREPY" raw-of "$LAYOUT" 2>>"$LOG")" "$WORK/lacking.json" 2>&1 | tee -p -a "$LOG" "$WORK/compare.txt"
 crc=${PIPESTATUS[0]}
 # And the root directory's own, which a snapshot of / has no node for: the
 # restored root against the layout's snapshot_root (not its atime, which
@@ -2545,7 +2557,7 @@ if [[ $ROOTMETA == yes ]]; then
 fi
 
 step "setting up the boot loader"
-run "${LOAD[@]}" --through close --commit || die "bko-holt load --through close failed (exit $?)"
+load_through close "$WORK" || die "bko-holt load --through close failed (exit $?)"
 # Restored, boot loader and all: a failure from here on is a check's (exit 3).
 LOADED=yes
 # A degraded build's ESP copy: the boot entry load's boot stage didn't make.
@@ -2555,7 +2567,7 @@ step "checking the disks against the layout"
 "${LOAD[@]}" --only status >"$WORK/status.txt" 2>&1
 rc=$?
 tee -p -a "$LOG" <"$WORK/status.txt"
-[[ $rc -eq 0 ]] && grep -q '^next: nothing; every stage is done' "$WORK/status.txt" ||
+[[ $rc -eq 0 ]] && load_ended "$WORK/status.txt" ||
     die "the disks don't match the layout (bko-holt load --only status, exit $rc: status.txt)"
 
 # D8's verdict, now that the boot loader is set up as well.
@@ -2571,4 +2583,5 @@ case $rrc in
 esac
 
 STEP=done RESULT=PASS REASON=
+[[ ${#LACKING[@]} -eq 0 ]] || { RESULT=PARTIAL REASON="the system is restored and starts, but not all its btrfs snapshots are"; exit 5; }
 exit 0

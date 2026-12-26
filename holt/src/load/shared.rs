@@ -38,8 +38,6 @@ pub struct Shared {
     pub id: Option<u64>,
     /// The ID it gets here.
     pub new_id: u64,
-    /// Placeholders made just before it, so that it gets the source's ID.
-    pub placeholders: Vec<u64>,
     /// Where the backup holds its contents.
     pub backup: String,
     /// The subvolume it is snapshotted from, restored before it.
@@ -107,8 +105,6 @@ pub struct Child {
     pub id: Option<u64>,
     /// The ID it gets here.
     pub new_id: u64,
-    /// Placeholders made just before it, so that it gets the source's ID.
-    pub placeholders: Vec<u64>,
     /// The base's own subvolume at `rest`, restored before it: it is made
     /// as a snapshot of that, sharing its extents, or else made empty.
     pub base: Option<String>,
@@ -136,6 +132,9 @@ pub struct Plan {
     /// any subvolume, and filled by the restore stage before `shared`,
     /// cloning what the live subvolume has.
     pub filled: Vec<Own>,
+    /// Where the backup has the files beside a snapshot (by its path) that go
+    /// with it when it fails (`commands::beside`): not beside its mount point.
+    pub beside: std::collections::BTreeMap<String, Vec<String>>,
     pub notes: Vec<String>,
 }
 
@@ -569,6 +568,16 @@ pub(crate) fn snapper_slot(path: &str) -> Option<(&str, u64)> {
     (dir == ".snapshots" || dir.ends_with("/.snapshots")).then_some((dir, n))
 }
 
+/// Whether PATH is one of snapper's snapshots, wherever their subvolume is
+/// (`@snapshots`, mounted at `/.snapshots`): `X/N/snapshot`, with its record in
+/// `X/N`.
+pub(crate) fn is_snappers(path: &str) -> bool {
+    let at = path
+        .strip_suffix("/snapshot")
+        .and_then(|r| r.rsplit_once('/'));
+    at.is_some_and(|(_, n)| n.parse::<u64>().is_ok())
+}
+
 /// A subvolume nested in a snapper slot: `(X/.snapshots/N/snapshot, REST)`
 /// for `X/.snapshots/N/snapshot/REST` (transactional-update's `/etc`).
 pub(crate) fn slot_child(path: &str) -> Option<(&str, &str)> {
@@ -750,7 +759,6 @@ fn plan_making(subs: &[Sub], mounts: &[Mount], others: &[String], own: &[Own]) -
                     rest,
                     id: k.id,
                     new_id: 0,
-                    placeholders: vec![],
                     base: made.then_some(cand),
                     readonly: k.readonly,
                 }
@@ -762,7 +770,6 @@ fn plan_making(subs: &[Sub], mounts: &[Mount], others: &[String], own: &[Own]) -
                 path: s.path.clone(),
                 id: s.id,
                 new_id: 0,
-                placeholders: vec![],
                 backup,
                 base,
                 readonly: s.readonly,
@@ -788,28 +795,22 @@ fn plan_making(subs: &[Sub], mounts: &[Mount], others: &[String], own: &[Own]) -
         .map_or(256, |m| m.saturating_add(1))
         .max(256);
     let accepted = interleave(accepted, next);
-    let mut assign = |path: &str, id: Option<u64>, notes: &mut Vec<String>| -> (u64, Vec<u64>) {
-        match id {
-            Some(id) if keeps(id, next) => {
-                let ph = (next..id).collect();
-                next = id + 1;
-                (id, ph)
-            }
+    let mut assign = |path: &str, id: Option<u64>, notes: &mut Vec<String>| -> u64 {
+        let new = match id {
+            Some(id) if keeps(id, next) => id,
             Some(id) => {
                 notes.push(format!("{path}: ID {id} on the source, {next} here (a subvolume made after it on the source is made first here)"));
-                next += 1;
-                (next - 1, vec![])
+                next
             }
-            None => {
-                next += 1;
-                (next - 1, vec![])
-            }
-        }
+            None => next,
+        };
+        next = new + 1;
+        new
     };
     for (_, mut a) in accepted {
-        (a.new_id, a.placeholders) = assign(&a.path, a.id, &mut plan.notes);
+        a.new_id = assign(&a.path, a.id, &mut plan.notes);
         for c in &mut a.children {
-            (c.new_id, c.placeholders) = assign(&c.path, c.id, &mut plan.notes);
+            c.new_id = assign(&c.path, c.id, &mut plan.notes);
         }
         plan.shared.push(a);
     }
@@ -823,7 +824,6 @@ fn of_own(o: &Own) -> Shared {
         path: o.path.clone(),
         id: o.id,
         new_id: 0,
-        placeholders: vec![],
         backup: o.at.clone(),
         base: o.live.1.clone(),
         readonly: o.readonly,
@@ -1014,7 +1014,7 @@ fn live_of(
 }
 
 /// A subvolume with the source's ID ID gets it here when NEXT is the next
-/// free ID: placeholders burn the gap, up to 4096 of them.
+/// free ID: the restore stage burns the gap, up to 4096 of them.
 fn keeps(id: u64, next: u64) -> bool {
     id >= next && id - next <= 4096
 }
@@ -1197,7 +1197,6 @@ mod tests {
                 true
             )
         );
-        assert!(s.placeholders.is_empty());
         assert_eq!(
             s.clone_from,
             Some(("/".into(), "@/.snapshots/1/snapshot".into()))
@@ -1235,7 +1234,6 @@ mod tests {
                 ("@/.snapshots/5/snapshot", "@/.snapshots/3/snapshot", 270),
             ]
         );
-        assert_eq!(p.shared[2].placeholders, vec![267, 268, 269]);
     }
 
     #[test]
@@ -1303,23 +1301,16 @@ mod tests {
                 m("/snapshots", "@snapshots"),
             ],
         );
-        let got: Vec<(&str, &str, u64, Vec<u64>)> = p
+        let got: Vec<(&str, &str, u64)> = p
             .shared
             .iter()
-            .map(|s| {
-                (
-                    s.path.as_str(),
-                    s.base.as_str(),
-                    s.new_id,
-                    s.placeholders.clone(),
-                )
-            })
+            .map(|s| (s.path.as_str(), s.base.as_str(), s.new_id))
             .collect();
         assert_eq!(
             got,
             vec![
-                (root, "@root", 262, vec![259, 260, 261]),
-                (home, "@home", 263, vec![])
+                (root, "@root", 262),
+                (home, "@home", 263)
             ]
         );
         assert!(p.notes.is_empty(), "{:?}", p.notes);
@@ -1892,7 +1883,6 @@ mod tests {
                 rest: "etc".into(),
                 id: Some(268),
                 new_id: 274,
-                placeholders: vec![],
                 base: Some("@/.snapshots/2/snapshot/etc".into()),
                 readonly: false
             }]
@@ -1986,9 +1976,6 @@ mod tests {
                 ),
             ]
         );
-        assert!(
-            p.shared[1].placeholders.is_empty() && p.shared[1].children[0].placeholders.is_empty()
-        );
         // 3's /etc mounted somewhere: 3 is restored in full.
         let mut ms = microos_mounts("@/.snapshots/2/snapshot");
         ms.push(m("/mnt/etc3", "@/.snapshots/3/snapshot/etc"));
@@ -2000,8 +1987,7 @@ mod tests {
         assert!(p.notes.iter().any(|n| n == "@/.snapshots/3/snapshot: @/.snapshots/3/snapshot/etc is nested in it, so it is restored as a full copy, not as a snapshot sharing its extents"), "{:?}", p.notes);
     }
 
-    /// A child keeps the source's ID where the IDs below it are free: its
-    /// placeholders burn the gap between it and its slot.
+    /// A child keeps the source's ID where the IDs below it are free.
     #[test]
     fn a_child_keeps_its_id() {
         let subs = vec![
@@ -2019,15 +2005,8 @@ mod tests {
             ],
         );
         let s = p.get("@/.snapshots/2/snapshot").unwrap();
-        assert_eq!((s.new_id, s.placeholders.clone()), (260, vec![259]));
-        assert_eq!(
-            (
-                s.children[0].new_id,
-                s.children[0].placeholders.clone(),
-                s.children[0].base.clone()
-            ),
-            (263, vec![261, 262], None)
-        );
+        assert_eq!(s.new_id, 260);
+        assert_eq!((s.children[0].new_id, &s.children[0].base), (263, &None));
         assert!(p.notes.is_empty(), "{:?}", p.notes);
     }
 
@@ -2043,6 +2022,8 @@ mod tests {
         );
         assert_eq!(snapper_slot("@/.snapshots/x/snapshot"), None);
         assert_eq!(snapper_slot("@/snaps/1/snapshot"), None);
+        assert!(is_snappers("@snapshots/1/snapshot"));
+        assert!(!is_snappers("@/x/snapshot") && !is_snappers("@/1/snapshots"));
     }
 
     /// A nested subvolume that another subvolume is mounted over (or

@@ -525,6 +525,31 @@ def test_schema_checker():
         "a restart_needed past a stage that neither ran nor was skipped": [start.replace('"stages":["assemble"]', '"stages":["assemble","format"]'), restart.replace('"next":"assemble"', '"next":"format"'), end],
         "a restart_needed before partition": [start, restart.replace('"next":"assemble"', '"next":"partition"'), end],
     })
+    # A btrfs snapshot that failed (btrfs-snapshots.md, "When a snapshot
+    # fails"): the stage goes on, then failed with the names, and end 7.
+    cmd = '{"event":"cmd","stage":"restore","n":%d,"of":3,"kind":"run","argv":["sh"],"env":[],"why":null,"path":null,"dev":null,"stdin_bytes":null,"private":false,"archiver":null,"would":false}'
+    done = '{"event":"cmd_done","stage":"restore","n":%d,"status":%d,"signal":null,"secs":0.1}'
+    names = '"path":"@s/%d","at":"/s/%d","gone":[],"text":"@s/%d: failed"'
+    lost = '{"event":"snapshot_%s","stage":"restore","n":%d,"cause":"no room","kept_as":null,' + names.replace('"gone":[],', "") + '}'
+    sn = [start.replace('"stages":["assemble"]', '"stages":["restore"]'), '{"event":"stage","stage":"restore","commands":3}',
+          cmd % 1, done % (1, 0), cmd % 2, lost % ("failed", 2, 2, 2, 2), done % (2, 1), lost % ("skipped", 3, 3, 3, 3),
+          '{"event":"stage_done","stage":"restore","secs":1.0,"checked":true}',
+          '{"event":"failed","stage":"restore","n":null,"code":"snapshots_failed","program":null,"argv":null,"status":null,"signal":null,"text":"x","tail":[],"log":null,"missing":[{%s},{%s}]}' % (names % (2, 2, 2), names % (3, 3, 3)),
+          '{"event":"end","exit":7,"stopped":false,"secs":1.1,"snapshots_missing":2}']
+    path = os.path.join(TMP, "snapshots.events")
+    with open(path, "w") as f:
+        f.write("\n".join(sn) + "\n")
+    p = run(path)
+    check(p.returncode == 0, "holt_schema: a run that lacks two btrfs snapshots passes (%s)" % p.stdout.strip()[-800:])
+    bad_cases.update({
+        "snapshots_failed with end 1": sn[:-1] + [sn[-1].replace('"exit":7', '"exit":1')],
+        "exit 7 without snapshots_failed": sn[:-2] + [sn[-1]],
+        "snapshots_failed without the names": sn[:-2] + [re.sub(r',"missing":.*\]', "", sn[-2]), sn[-1]],
+        "another failure with names": sn[:-2] + [sn[-2].replace("snapshots_failed", "cmd_failed"), sn[-1].replace('"exit":7', '"exit":1')],
+        "snapshots_failed while the stage is going": sn[:-3] + sn[-2:],
+        "a snapshot_failed of another command": sn[:5] + [sn[5].replace('"n":2', '"n":1')] + sn[6:],
+        "a snapshot_failed outside the restore stage": sn[:5] + [sn[5].replace('"stage":"restore"', '"stage":"boot"')] + sn[6:],
+    })
     for what, lines in bad_cases.items():
         path = os.path.join(TMP, "bad.events")
         with open(path, "w") as f:

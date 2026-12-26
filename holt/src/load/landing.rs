@@ -34,9 +34,10 @@ use super::commands::{Builder, Cmd};
 use super::covered::{as_shown, mounted};
 use super::elsewhere::{in_doubt, over};
 use super::layout::all_devices;
-use super::rawvol::snapshot_path;
+use super::rawvol::{is_restic, snapshot_path};
 use super::shared::{Plan, let_through_in_order, under_dir};
 use super::shell_quote;
+use super::snapid::is_id;
 use super::unlisted::{Twice, follows_mounts};
 use crate::covered::{self, Hidden, trim};
 use crate::json::{Obj, Value};
@@ -1105,6 +1106,21 @@ impl<'a> Builder<'a> {
         astray: &mut BTreeSet<Dir>,
     ) -> Vec<Note> {
         let mut notes = Vec::new();
+        let archiver = &self.opts.archiver;
+        let (flags, to) = match is_restic(archiver) {
+            true => ("", " --target"),
+            false => (" --numeric-id", ""),
+        };
+        // (`latest` may be another backup by then.)
+        let snapshot = &self.opts.snapshot;
+        let word = snapshot.split(':').next().unwrap_or_default();
+        let (snapshot, which) = match is_id(word) {
+            true => (snapshot.clone(), ""),
+            false => (
+                snapshot.replacen(word, "SNAPSHOT", 1),
+                ", SNAPSHOT the ID of the backup you restored",
+            ),
+        };
         let its = |p: &&String| !landing.mounts.contains_key(*p);
         for p in landing.places.keys().filter(its) {
             let on = upwards(p).nth(1).and_then(|d| nearest(&landing.places, d));
@@ -1127,10 +1143,10 @@ impl<'a> Builder<'a> {
             };
             let e = landing.mount_at(x.place);
             let text = format!(
-                "{}: WARNING: the files, if any, that the directory {p} has under what was mounted there {lost}, run this on the restored system, with nothing mounted at {p} or below it (REPOSITORY is the backup's): `{} -r REPOSITORY restore --numeric-id --target-metadata {} {}`",
+                "{}: WARNING: the files, if any, that the directory {p} has under what was mounted there {lost}, run this on the restored system, with nothing mounted at {p} or below it (REPOSITORY is the backup's{which}): `{} -r REPOSITORY restore{flags} --target-metadata {}{to} {}`",
                 self.subject(e).0,
-                shell_quote(&self.opts.archiver),
-                shell_quote(&snapshot_path(&self.opts.snapshot, &x.at)),
+                shell_quote(archiver),
+                shell_quote(&snapshot_path(&snapshot, &x.at)),
                 shell_quote(p)
             );
             notes.push(self.covered_coded(e, "astray", text));

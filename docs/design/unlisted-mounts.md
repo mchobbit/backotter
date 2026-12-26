@@ -65,7 +65,10 @@ GRUB work.
   a memory filesystem there, which no dump lists. The dump warns itself of files under
   a second mount of a btrfs subvolume, with how many there are: it looks under the
   mount in a private, read-only clone of the one below (`ovlorigin::view_beneath`,
-  Linux 5.12).
+  Linux 5.12), for 5 seconds in all. It is silent where fstab has both that mount and
+  another that shows the files, as the top level does: load mounts both, and the files
+  come back by themselves. It warns where one of the two was mounted by hand, though
+  load may put them back all the same if that is the one that shows them.
 - **A btrfs subvolume's name** may have a space, a tab or a backslash, which the
   kernel writes as `\040`, `\011` and `\134`, or a comma (`\054` on newer kernels).
   The dump keeps the kernel's spelling in `subvol` and `super_options`, and

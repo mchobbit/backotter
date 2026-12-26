@@ -488,7 +488,8 @@ hand, then `--only boot`.
   (since 2026-12-26; docs/design/holt-json.md).  Files under a second mount of a
   btrfs subvolume no restore puts back: `dump` warns of them ("/mnt/photos has 3
   files hidden under a mount. Unmount it and back up again."), as root on Linux
-  5.12 or newer (x86_64, aarch64, riscv64, loongarch64).
+  5.12 or newer (x86_64, aarch64, riscv64, loongarch64), unless fstab has both that
+  mount and another that shows the files.
   Where the backup is the system's own
   partitions (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS,
   SteamOS), `dump` refuses (exit 3) when another disk is mounted over one of

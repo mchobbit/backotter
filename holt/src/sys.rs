@@ -1833,14 +1833,15 @@ impl Sys {
     /// `probe`'s answer for the directory under what is mounted at `abs`, by
     /// `ovlorigin::view_beneath`, whose view goes when bko-holt does, if not before.
     /// None, without a word, where it can't be had: under a --sysroot, unprivileged, on
-    /// an older kernel; or not within `look_within`'s time.
+    /// an older kernel; or not within `limit`.
     pub(crate) fn look_beneath<T: Send + 'static>(
         &self,
         abs: &str,
-        probe: fn(&Path) -> T,
+        limit: Duration,
+        probe: impl Fn(&Path) -> T + Copy + Send + 'static,
     ) -> Option<T> {
         if self.root != Path::new("/") {
-            return self.look_within(self.beneath.get(abs)?, None, probe);
+            return self.look_within(self.beneath.get(abs)?, Some(limit), probe);
         }
         #[cfg(target_os = "linux")]
         if self.privileged {
@@ -1848,7 +1849,7 @@ impl Sys {
                 let (_view, at) = crate::ovlorigin::view_beneath(dir).ok()?;
                 Some(probe(&at))
             };
-            return self.look_within(abs, None, look).flatten();
+            return self.look_within(abs, Some(limit), look).flatten();
         }
         None
     }

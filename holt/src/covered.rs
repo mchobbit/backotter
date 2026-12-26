@@ -16,7 +16,8 @@
 //! filesystem, an overlay), may be over a directory of one.  Where another mount
 //! shows that directory's files (a btrfs's top level), `dump` and `load` warn that
 //! they are to be restored from there by hand (`mounted_over`).  `dump` warns too of
-//! the files under a second mount of a btrfs's subvolume, which no restore puts back.
+//! the files under a second mount of a btrfs's subvolume, which no restore puts back,
+//! unless fstab has both that mount and another that shows them.
 //!
 //! Nothing is said, as nothing is lost, of
 //!   - one that is seen all the same, at another place or in what covers it:
@@ -1184,7 +1185,8 @@ fn mounted_over(sys: &Sys, all: &[Mount], v: &Value, is_twice: bool) -> (Vec<Val
     let lines: Vec<&str> = lines.filter_map(|l| l.get_str("file")).map(trim).collect();
     // Whether what M mounts is a btrfs's subvolume that another place has as well:
     // fstab's, or else the first by path.
-    let rank = |m: &Mount| (!lines.contains(&&m.target[..]), m.target.clone());
+    let is_line = |m: &Mount| lines.contains(&&m.target[..]);
+    let rank = |m: &Mount| (!is_line(m), m.target.clone());
     let is_second = |m: &Mount| {
         let is_it = |x: &Mount| x.devno == m.devno && x.root == m.root && is_read(x);
         m.fstype == "btrfs" && is_read(m) && all.iter().any(|x| is_it(x) && rank(x) < rank(m))
@@ -1200,6 +1202,8 @@ fn mounted_over(sys: &Sys, all: &[Mount], v: &Value, is_twice: bool) -> (Vec<Val
         found(at) != Some(Holds::Nothing) && sys.look_within(at, None, Path::is_file) != Some(true)
     };
     let (mut out, mut only) = (Vec::new(), Vec::new());
+    // For the looks under all second places together.
+    let mut left = Duration::from_secs(5);
     for m in all {
         let is_listed = mounts::is_layout_mount(m);
         if is_listed && !is_twice || mounts::hidden(all, m) {
@@ -1219,19 +1223,9 @@ fn mounted_over(sys: &Sys, all: &[Mount], v: &Value, is_twice: bool) -> (Vec<Val
         let is_unsure = is_stale || m.fstype == "autofs" || m.views_in(&m.target);
         let rest = from(&m.target, &below.target).unwrap_or(&m.target);
         let dir = below.root.trim_end_matches('/').to_string() + rest;
-        // (What lies on a second place itself, as in a chroot, hides what the first does.)
-        let is_itself = below.devno == m.devno && dir == m.root;
-        if is_second(m) && !is_second(below) && is_read(below) && !is_stale && !is_itself {
-            if let Some(files) = sys.look_beneath(&m.target, files).flatten() {
-                sys.warn(format!(
-                    "{} has {files} hidden under a mount. Unmount it and back up again.",
-                    m.target
-                ));
-            }
-        }
         let may_have_own = WITH_FILES.contains(&&m.fstype[..]) && !is_stale && below.target != "/";
         let (mut views, mut unsure) = (Vec::new(), Vec::new());
-        let (mut is_empty, mut has_any) = (false, false);
+        let (mut is_empty, mut has_any, mut is_back) = (false, false, false);
         for x in all.iter().filter(|x| x.id != below.id && is_part(x)) {
             if x.devno != below.devno || x.fstype != below.fstype {
                 continue;
@@ -1263,9 +1257,29 @@ fn mounted_over(sys: &Sys, all: &[Mount], v: &Value, is_twice: bool) -> (Vec<Val
                 Some(Holds::Nothing) => {
                     is_empty |= sys.look_within(&at, None, Path::is_dir) == Some(true);
                 }
-                _ if !is_a_disks => has_any = true,
+                _ if !is_a_disks => {
+                    has_any = true;
+                    // (Load mounts both, and what X shows of it goes back there.)
+                    is_back |= is_line(m) && is_line(x) && is_read(x);
+                }
                 Some(Holds::Files) if is_sure => views.push(at),
                 _ => unsure.push(at),
+            }
+        }
+        // (What lies on a second place itself, as in a chroot, hides what the first does.)
+        let is_itself = below.devno == m.devno && dir == m.root;
+        let is_second = is_second(m) && !is_second(below) && !is_itself;
+        if is_second && is_read(below) && !is_stale && !is_back {
+            // (The count stops in time for its answer.)
+            let count = |left: Duration| {
+                let end = Instant::now() + left * 9 / 10;
+                sys.look_beneath(&m.target, left, move |dir| files(dir, end))
+            };
+            if let Some(files) = in_time(&mut left, count).flatten() {
+                sys.warn(format!(
+                    "{} has {files} hidden under a mount. Unmount it and back up again.",
+                    m.target
+                ));
             }
         }
         // (Another may have got files since that look.)
@@ -1280,10 +1294,17 @@ fn mounted_over(sys: &Sys, all: &[Mount], v: &Value, is_twice: bool) -> (Vec<Val
     (out, only)
 }
 
+/// LOOK's answer, given the time LEFT, less then by what it took; None once it is up.
+fn in_time<T>(left: &mut Duration, look: impl FnOnce(Duration) -> Option<T>) -> Option<T> {
+    let start = Instant::now();
+    let found = (!left.is_zero()).then(|| look(*left)).flatten();
+    *left = left.saturating_sub(start.elapsed());
+    found
+}
+
 /// How many files DIR has, at any depth, if any (a directory is none): it stops at 1000,
-/// or after 5 seconds.
-fn files(dir: &Path) -> Option<String> {
-    let end = Instant::now() + Duration::from_secs(5);
+/// or at END.
+fn files(dir: &Path, end: Instant) -> Option<String> {
     let (mut n, mut dirs) = (0, vec![dir.to_path_buf()]);
     while let Some(d) = dirs.pop() {
         for e in d.read_dir().into_iter().flatten().flatten() {
@@ -1596,4 +1617,39 @@ fn by_order(entries: &[Value]) -> Vec<Mount> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{files, in_time};
+    use std::time::{Duration, Instant};
+
+    /// The looks under all mounts have one time together, and a count ends with it.
+    #[test]
+    fn all_looks_have_one_time() {
+        let (whole, nap) = (Duration::from_secs(60), Duration::from_millis(20));
+        let mut given = Vec::new();
+        let mut look = |left: &mut Duration| {
+            in_time(left, |left| {
+                given.push(left);
+                std::thread::sleep(nap);
+                Some(())
+            })
+        };
+        let mut left = whole;
+        assert!(look(&mut left).is_some() && left <= whole - nap);
+        let second = left;
+        assert!(look(&mut left).is_some() && left <= second - nap);
+        left = nap / 2;
+        assert!(look(&mut left).is_some() && left.is_zero());
+        assert!(look(&mut left).is_none());
+        assert_eq!(given, [whole, second, nap / 2]);
+
+        let t = crate::testutil::Tree::new("covered-files");
+        t.file("/d/a/f", "");
+        let now = Instant::now();
+        assert_eq!(files(&t.p("/d"), now), None);
+        let later = now + Duration::from_secs(600);
+        assert_eq!(files(&t.p("/d"), later), Some("1 file".into()));
+    }
 }

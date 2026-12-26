@@ -975,7 +975,7 @@ fn warnings(b: &Built) -> Vec<&str> {
 /// a warning: from OWN in the backup.
 fn by_hand_from(own: &str, at: &str) -> String {
     format!(
-        "run this on the restored system, with nothing mounted at {at} or below it (REPOSITORY is the backup's): `rustic-bko -r REPOSITORY restore --numeric-id --target-metadata latest:{own} {at}`"
+        "run this on the restored system, with nothing mounted at {at} or below it (REPOSITORY is the backup's, SNAPSHOT the ID of the backup you restored): `rustic-bko -r REPOSITORY restore --numeric-id --target-metadata SNAPSHOT:{own} {at}`"
     )
 }
 
@@ -1240,6 +1240,84 @@ fn a_dump_is_quiet_of_everyday_mounts() {
         let under: Vec<&str> = all.filter(|at| *at != "/mnt/r").collect();
         let its = hidden(&["f".to_string()], &fstab, by_hand, &under).1;
         assert_eq!(its, [""; 0], "{by_hand:?}");
+    }
+}
+
+/// The command names the snapshot that is restored, by its ID or not at all, and is
+/// the archiver's own.
+#[test]
+fn the_command_for_files_under_a_mount() {
+    let t = bios_btrfs();
+    let v = dumped_only(&t, &["vda"], true, &[], &[("/mnt/usb", DISK)]);
+    let own = "/mnt/top/@rootfs/mnt/usb";
+    let ask = ", SNAPSHOT the ID of the backup you restored";
+    let rustic = |of: &str| {
+        format!(
+            "rustic-bko -r REPOSITORY restore --numeric-id --target-metadata {of}{own} /mnt/usb"
+        )
+    };
+    for (args, which, command) in [
+        (&[][..], ask, rustic("SNAPSHOT:")),
+        (
+            &["--snapshot", "latest:/tree"],
+            ask,
+            rustic("SNAPSHOT:/tree"),
+        ),
+        (&["--snapshot", "0a1b2c3d"], "", rustic("0a1b2c3d:")),
+        (
+            &["--snapshot", "0a1b2c3d:/tree/"],
+            "",
+            rustic("0a1b2c3d:/tree"),
+        ),
+        (
+            &["--snapshot", "0a1b2c3d", "--archiver", "/opt/restic-bko"],
+            "",
+            format!(
+                "/opt/restic-bko -r REPOSITORY restore --target-metadata 0a1b2c3d:{own} --target /mnt/usb"
+            ),
+        ),
+    ] {
+        let b = planned_with(&v, &[&["--repo", "/r"], args].concat());
+        let end = format!("(REPOSITORY is the backup's{which}): `{command}`");
+        let [w] = warnings(&b)[..] else {
+            panic!("{:?}", b.notes)
+        };
+        assert!(w.ends_with(&end), "{w}");
+    }
+}
+
+/// The dump is silent where the restore puts the files back by itself: fstab has the
+/// second place, and one that shows them too.  Not where one of the two is mounted by
+/// hand, or where nothing shows them.
+#[test]
+fn a_dump_is_silent_of_files_that_come_back() {
+    let (data, second, top) = (("/data", "@data"), ("/srv/d", "@data"), ("/mnt/top", ""));
+    let own = "/mnt/top/@rootfs/srv/d/f";
+    for (fstab, by_hand, is_said) in [
+        (vec![data, second, top], vec![], false),
+        (vec![data, second], vec![top], true),
+        (vec![data, top], vec![second], true),
+        (vec![data, second], vec![], true),
+    ] {
+        let t = bios_btrfs();
+        t.file(own, "").file("/under/f", "");
+        let sys = Sys::new(
+            t.root(),
+            Box::new(mounted(&t, ",", &["@data"], &fstab, &by_hand)),
+            true,
+        );
+        let sys = sys.with_beneath("/srv/d", "/under");
+        let os = crate::osrel::read(&sys);
+        let v = crate::report::build(&sys, os.as_ref(), "2026-11-04T00:00:00Z");
+        let said = v.arr_at(&["warnings"]).iter().filter_map(Value::as_str);
+        let said = said
+            .filter(|w| w.starts_with("/srv/d has 1 file hidden"))
+            .count();
+        assert_eq!(said == 1, is_said, "{by_hand:?}");
+        let b = planned(&v);
+        if !is_said {
+            assert_eq!(goes(&b, own), Some("/@rootfs/srv/d/f".into()));
+        }
     }
 }
 

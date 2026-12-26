@@ -15,14 +15,16 @@ use crate::json::{Obj, Value};
 
 // --- MBR ---------------------------------------------------------------------
 
+/// A partition of an MBR, primary or logical.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MbrPart {
     /// 1-4 primary, 5.. logical, numbered the way Linux does.
     pub number: u32,
     pub boot_flag: u8,
     pub ptype: u8,
-    /// In logical sectors.
+    /// In logical sectors, from the start of the disk.
     pub start: u64,
+    /// In logical sectors.
     pub sectors: u64,
     pub logical: bool,
     /// The entry's CHS bytes as on disk: its first sector's (bytes 1-3)
@@ -37,6 +39,7 @@ impl MbrPart {
     }
 }
 
+/// An MBR, and what is wrong with it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Mbr {
     pub disk_signature: u32,
@@ -46,10 +49,14 @@ pub struct Mbr {
     pub problems: Vec<String>,
 }
 
+/// Whether MBR type T is an extended partition's, which holds logical ones.
 pub fn is_extended(t: u8) -> bool {
     matches!(t, 0x05 | 0x0f | 0x85)
 }
 
+const FIRST_LOGICAL: u32 = 5;
+
+/// One of the four entries of an MBR or EBR, as on disk.
 struct RawEntry {
     boot_flag: u8,
     ptype: u8,
@@ -58,124 +65,142 @@ struct RawEntry {
     chs: [u8; 6],
 }
 
+impl RawEntry {
+    /// An entry with no type or no length is an empty one.
+    fn is_used(&self) -> bool {
+        self.ptype != 0 && self.sectors != 0
+    }
+
+    /// The partition this entry describes, its start counted from sector BASE.
+    fn to_part(&self, number: u32, base: u64) -> MbrPart {
+        // autorewritten
+        MbrPart {
+            number,
+            boot_flag: self.boot_flag,
+            ptype: self.ptype,
+            start: base + u64::from(self.start),
+            sectors: u64::from(self.sectors),
+            logical: number >= FIRST_LOGICAL,
+            chs: self.chs,
+        }
+    }
+}
+
 fn raw_entries(sector: &[u8]) -> [RawEntry; 4] {
-    std::array::from_fn(|i| {
-        let e = sub(sector, 446 + 16 * i, 16);
+    // autorewritten
+    std::array::from_fn(|slot| {
+        let entry = sub(sector, 446 + 16 * slot, 16);
+        let byte = |at| crate::bytes::u8_at(entry, at);
         RawEntry {
-            boot_flag: crate::bytes::u8_at(e, 0),
-            ptype: crate::bytes::u8_at(e, 4),
-            start: le32(e, 8),
-            sectors: le32(e, 12),
-            chs: [1, 2, 3, 5, 6, 7].map(|i| crate::bytes::u8_at(e, i)),
+            boot_flag: byte(0),
+            ptype: byte(4),
+            start: le32(entry, 8),
+            sectors: le32(entry, 12),
+            chs: [1, 2, 3, 5, 6, 7].map(byte),
         }
     })
 }
 
+/// Whether SECTOR, an MBR or EBR, has the signature that both end in.
 fn has_boot_signature(sector: &[u8]) -> bool {
-    sector.len() >= 512 && sector[510] == 0x55 && sector[511] == 0xaa
+    sub(sector, 510, 2) == [0x55, 0xaa]
 }
 
-/// The MBR in `sector0`, without following extended partitions.
+/// The MBR in SECTOR0, without following extended partitions.
 pub fn parse_mbr(sector0: &[u8]) -> Option<Mbr> {
+    // autorewritten
     if !has_boot_signature(sector0) {
         return None;
     }
-    let mut problems = Vec::new();
     let mut parts = Vec::new();
-    for (i, e) in raw_entries(sector0).iter().enumerate() {
-        if e.ptype == 0 || e.sectors == 0 {
+    let mut problems = Vec::new();
+    for (number, entry) in (1..).zip(raw_entries(sector0)) {
+        if !entry.is_used() {
             continue;
         }
-        if e.boot_flag != 0 && e.boot_flag != 0x80 {
-            problems.push(format!(
-                "entry {} has boot flag 0x{:02x}",
-                i + 1,
-                e.boot_flag
-            ));
+        if !matches!(entry.boot_flag, 0 | 0x80) {
+            let flag = entry.boot_flag;
+            problems.push(format!("entry {number} has boot flag 0x{flag:02x}"));
         }
-        parts.push(MbrPart {
-            number: i as u32 + 1,
-            boot_flag: e.boot_flag,
-            ptype: e.ptype,
-            start: u64::from(e.start),
-            sectors: u64::from(e.sectors),
-            logical: false,
-            chs: e.chs,
-        });
+        parts.push(entry.to_part(number, 0));
     }
     Some(Mbr {
         disk_signature: le32(sector0, 440),
-        boot_code: sector0[..440].to_vec(),
+        boot_code: sub(sector0, 0, 440).to_vec(),
         parts,
         problems,
     })
 }
 
+/// The most EBRs followed in one extended partition.  A longer chain is cut off
+/// there, with no problem reported.
 const MAX_LOGICAL: usize = 256;
 
 /// The MBR with its logical partitions, followed through each extended
 /// partition's chain of EBRs.  None for a sector size under 512 (the local
 /// OS's tool said 0, say: ext-audit 013), as `read_gpt`.
 pub fn read_mbr(src: &dyn ByteSource, ss: u64) -> Option<Mbr> {
+    // autorewritten
     if ss < 512 {
         return None;
     }
     let mut mbr = parse_mbr(&src.read_at(0, 512))?;
-    let extended: Vec<MbrPart> = mbr
-        .parts
-        .iter()
-        .filter(|p| p.is_extended())
-        .cloned()
-        .collect();
-    let mut next_number = 5;
-    for ext in extended {
-        let mut cur = ext.start;
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..MAX_LOGICAL {
-            if !seen.insert(cur) {
-                mbr.problems
-                    .push(format!("EBR chain loops back to sector {cur}"));
-                break;
-            }
-            let ebr = src.read_at(cur * ss, 512);
-            if !has_boot_signature(&ebr) {
-                mbr.problems
-                    .push(format!("no EBR signature at sector {cur}"));
-                break;
-            }
-            let e = raw_entries(&ebr);
-            if e[0].ptype != 0 && e[0].sectors != 0 {
-                let start = cur + u64::from(e[0].start);
-                if start + u64::from(e[0].sectors) > ext.start + ext.sectors {
-                    mbr.problems.push(format!(
-                        "logical partition {next_number} ends past its extended partition"
-                    ));
-                }
-                mbr.parts.push(MbrPart {
-                    number: next_number,
-                    boot_flag: e[0].boot_flag,
-                    ptype: e[0].ptype,
-                    start,
-                    sectors: u64::from(e[0].sectors),
-                    logical: true,
-                    chs: e[0].chs,
-                });
-                next_number += 1;
-            }
-            if !is_extended(e[1].ptype) || e[1].start == 0 {
-                break;
-            }
-            let next = ext.start + u64::from(e[1].start);
-            if next >= ext.start + ext.sectors {
-                mbr.problems.push(format!(
-                    "EBR link at sector {cur} points outside its extended partition"
-                ));
-                break;
-            }
-            cur = next;
+    let primaries = mbr.parts.clone();
+    let mut next_number = FIRST_LOGICAL;
+    for extended in primaries.iter().filter(|p| p.is_extended()) {
+        if let Err(fault) = add_logicals(src, ss, extended, &mut next_number, &mut mbr) {
+            mbr.problems.push(fault);
         }
     }
     Some(mbr)
+}
+
+/// Adds the logical partitions in EXTENDED to MBR.  Each has an EBR, whose
+/// first entry is the partition, counted from that EBR, and whose second
+/// links to the next EBR, counted from the start of EXTENDED.  The error is a
+/// fault in this chain, which ends it; the partitions found so far stay.
+fn add_logicals(
+    src: &dyn ByteSource,
+    ss: u64,
+    extended: &MbrPart,
+    next_number: &mut u32,
+    mbr: &mut Mbr,
+) -> Result<(), String> {
+    // autorewritten
+    let end = extended.start + extended.sectors;
+    let mut seen = std::collections::HashSet::new();
+    let mut at = extended.start;
+    for _ in 0..MAX_LOGICAL {
+        if !seen.insert(at) {
+            return Err(format!("EBR chain loops back to sector {at}"));
+        }
+        let ebr = src.read_at(at * ss, 512);
+        if !has_boot_signature(&ebr) {
+            return Err(format!("no EBR signature at sector {at}"));
+        }
+        let [entry, link, ..] = raw_entries(&ebr);
+        if entry.is_used() {
+            let part = entry.to_part(*next_number, at);
+            if part.start + part.sectors > end {
+                mbr.problems.push(format!(
+                    "logical partition {next_number} ends past its extended partition"
+                ));
+            }
+            mbr.parts.push(part);
+            *next_number += 1;
+        }
+        if !is_extended(link.ptype) || link.start == 0 {
+            break;
+        }
+        let next = extended.start + u64::from(link.start);
+        if next >= end {
+            return Err(format!(
+                "EBR link at sector {at} points outside its extended partition"
+            ));
+        }
+        at = next;
+    }
+    Ok(())
 }
 
 // --- GPT ---------------------------------------------------------------------

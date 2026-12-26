@@ -1,0 +1,937 @@
+//! `bko-holt btrfs-snapshot VERB TOP PATH ID [OPTION]...` (not in the usage: run
+//! by load's restore stage for each btrfs snapshot it makes, once the live system
+//! is restored: commands.rs `shared_snapshots`, docs/design/btrfs-snapshots.md).
+//! TOP is where the btrfs's top level is mounted, PATH the snapshot's path from
+//! there, ID its ID on the source.
+//!
+//!   - `make`: a snapshot of what it was taken of (`--base`, the first that is
+//!     there), under a temporary name, `unfinished`;
+//!   - `nest REST`: the subvolume nested in it at REST;
+//!   - `fill ... --run ARCHIVER...`: its contents exact, from the backup;
+//!   - `place`: whole now, so in its place;
+//!   - `aside`: it failed, or the backup hasn't got it.  What is left of it goes,
+//!     or can't be taken for the snapshot, and `Left` says what is there now;
+//!   - `ensure TOP PATH ID WHERE...`: what fstab mounts at WHERE, without `nofail`
+//!     or `noauto`: a subvolume is there, an empty one if need be, or else the
+//!     system would stop as it starts.
+//!
+//! Only what these made, and didn't finish, is ever deleted or emptied: what has
+//! the temporary name and isn't known to be whole (`WHOLE`); and in its own place
+//! what a `fill` began when it was empty (`BEGUN`).  Any other subvolume that has
+//! files stays, whatever fails: it may be whole, made before a restart that lost
+//! the lists.  One without files in the snapshot's place is what `aside` left
+//! there for fstab's line, and gives way to the snapshot.
+
+use super::RUN_DIR;
+use super::late::{EXIT_NO_ROOM, EXIT_NOT_THERE, NO_ROOM, STATE, no_space};
+use super::unflag::{Kernel, Walked, clear_tree};
+use crate::json::{Obj, Value};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// The word after bko-holt.
+pub const VERB: &str = "btrfs-snapshot";
+
+/// In `RUN_DIR`, a line for each: the UUIDs of the snapshots that a restore onto
+/// these targets made exact, and of those it began in their places.
+pub const WHOLE: &str = "btrfs.whole";
+const BEGUN: &str = "btrfs.begun";
+/// What the last `aside` left (`Left`).
+pub const LEFT: &str = "btrfs.left";
+
+/// The name in the btrfs's top level of a snapshot that isn't whole, by its ID on
+/// the source.
+pub fn unfinished(id: u64) -> String {
+    format!(".bko-holt-unfinished-{id}")
+}
+
+/// What is there of a snapshot that wasn't made, or not finished.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Left {
+    /// The name, in the top level, of what could be restored of it.
+    pub kept: Option<String>,
+    /// It has all its files, under that name.
+    pub is_whole: bool,
+    /// In its place: an empty subvolume, or what was there before.
+    pub is_empty: bool,
+    pub is_old: bool,
+    /// The files beside it that were deleted, by their names.
+    pub gone: Vec<String>,
+    /// They stayed, as they tell of another one too.
+    pub is_listed: bool,
+    /// What couldn't be done.
+    pub wrong: Vec<String>,
+}
+
+impl Left {
+    fn json(&self) -> Value {
+        Obj::new()
+            .set("kept", self.kept.clone())
+            .set("is_whole", self.is_whole)
+            .set("is_empty", self.is_empty)
+            .set("is_old", self.is_old)
+            .set("gone", self.gone.clone())
+            .set("is_listed", self.is_listed)
+            .set("wrong", self.wrong.clone())
+            .build()
+    }
+
+    /// What `aside` wrote; None: it didn't get that far.
+    pub fn read(text: &str) -> Option<Self> {
+        let v = crate::json::parse(text).ok()?;
+        let is = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
+        let list = |k: &str| {
+            let l = v.get(k).and_then(Value::as_array).into_iter().flatten();
+            l.filter_map(Value::as_str).map(str::to_string).collect()
+        };
+        Some(Self {
+            kept: v.get_str("kept").map(str::to_string),
+            is_whole: is("is_whole"),
+            is_empty: is("is_empty"),
+            is_old: is("is_old"),
+            gone: list("gone"),
+            is_listed: is("is_listed"),
+            wrong: list("wrong"),
+        })
+    }
+}
+
+/// The system below, or a test's (`mounted_tests::Bench`).
+pub(crate) trait Host {
+    /// Runs ARGV, with this process's output: its exit status, as a shell has it.
+    fn run(&self, argv: &[&str]) -> Result<u8, String>;
+    /// Runs ARGV: whether it ended well, and what it printed.
+    fn ask(&self, argv: &[&str]) -> Result<(bool, String), String>;
+    /// Whether P is a subvolume's root.
+    fn is_sub(&self, p: &Path) -> bool;
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    /// What would refuse the exact restore of P goes (load/unflag.rs).
+    fn clear(&self, p: &Path) -> Result<Walked, String> {
+        clear_tree(p, &mut Kernel)
+    }
+    fn run_dir(&self) -> PathBuf;
+    /// `late::STATE`.
+    fn state(&self) -> Option<String>;
+    fn say(&self, text: &str);
+    fn warn(&self, text: &str);
+}
+
+struct Real;
+
+impl Host for Real {
+    fn run(&self, argv: &[&str]) -> Result<u8, String> {
+        use std::os::unix::process::ExitStatusExt;
+        let mut c = Command::new(argv[0]);
+        let s = c.args(&argv[1..]).status();
+        let s = s.map_err(|e| format!("{}: {e}", argv[0]))?;
+        let code = s.code().or_else(|| s.signal().map(|n| 128 + n));
+        Ok(code.and_then(|c| u8::try_from(c).ok()).unwrap_or(1))
+    }
+
+    fn ask(&self, argv: &[&str]) -> Result<(bool, String), String> {
+        let mut c = Command::new(argv[0]);
+        let o = c.args(&argv[1..]).stdin(Stdio::null()).output();
+        let o = o.map_err(|e| format!("{}: {e}", argv[0]))?;
+        let text = [o.stdout, o.stderr].concat();
+        Ok((o.status.success(), String::from_utf8_lossy(&text).into()))
+    }
+
+    /// (`BTRFS_FIRST_FREE_OBJECTID`, which no other directory has.)
+    fn is_sub(&self, p: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && m.ino() == 256)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::rename(from, to)
+    }
+
+    fn run_dir(&self) -> PathBuf {
+        RUN_DIR.into()
+    }
+
+    fn state(&self) -> Option<String> {
+        std::env::var(STATE).ok()
+    }
+
+    fn say(&self, text: &str) {
+        println!("{text}");
+    }
+
+    fn warn(&self, text: &str) {
+        eprintln!("{text}");
+    }
+}
+
+type Done<T = ()> = Result<T, String>;
+
+/// Whether DIR has nothing in it.  One that can't be read isn't taken for empty.
+fn is_empty(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none())
+}
+
+fn text_of(p: &Path) -> &str {
+    p.to_str().unwrap_or_default()
+}
+
+/// E, of what was tried with P.
+fn of(p: &Path) -> impl Fn(io::Error) -> String + '_ {
+    move |e| format!("{}: {e}", p.display())
+}
+
+/// A directory's times, put back once what is in it has changed.
+struct Times<'a>(&'a Path, Option<fs::FileTimes>);
+
+impl<'a> Times<'a> {
+    fn of(dir: &'a Path) -> Self {
+        let m = fs::metadata(dir).ok();
+        let t = m.and_then(|m| {
+            let t = fs::FileTimes::new();
+            Some(
+                t.set_accessed(m.accessed().ok()?)
+                    .set_modified(m.modified().ok()?),
+            )
+        });
+        Self(dir, t)
+    }
+
+    fn put_back(self) -> Done {
+        let Some(t) = self.1 else { return Ok(()) };
+        let set = fs::File::open(self.0).and_then(|f| f.set_times(t));
+        set.map_err(of(self.0))
+    }
+}
+
+/// A snapshot, and where it is.
+struct Snap<'a> {
+    host: &'a dyn Host,
+    top: PathBuf,
+    path: &'a str,
+    id: u64,
+}
+
+impl Snap<'_> {
+    fn place(&self) -> PathBuf {
+        self.top.join(self.path)
+    }
+
+    fn temp(&self) -> PathBuf {
+        self.top.join(unfinished(self.id))
+    }
+
+    /// Where `aside` has what could be restored of it, for a moment.
+    fn copy(&self) -> PathBuf {
+        self.top.join(format!("{}-copy", unfinished(self.id)))
+    }
+
+    /// btrfs ARGV; what it prints only if it fails.
+    fn btrfs(&self, argv: &[&str]) -> Done<String> {
+        let argv = [&["btrfs"], argv].concat();
+        match self.host.ask(&argv)? {
+            (true, said) => Ok(said),
+            (false, said) => {
+                let last = said.lines().rfind(|l| !l.trim().is_empty());
+                Err(last
+                    .unwrap_or("btrfs failed, and doesn't say why")
+                    .trim()
+                    .into())
+            }
+        }
+    }
+
+    fn read_only(&self, p: &Path, is: bool) -> Done {
+        let is = if is { "true" } else { "false" };
+        self.btrfs(&["property", "set", "-ts", text_of(p), "ro", is])
+            .map(drop)
+    }
+
+    fn id_of(&self, p: &Path) -> Done<u64> {
+        let said = self.btrfs(&["inspect-internal", "rootid", text_of(p)])?;
+        let id = said.trim().parse();
+        id.map_err(|_| format!("{}: its ID can't be read: {said}", p.display()))
+    }
+
+    fn uuid(&self, p: &Path) -> Done<String> {
+        let said = self.btrfs(&["subvolume", "show", text_of(p)])?;
+        let mut its = said.lines().filter_map(|l| l.trim().strip_prefix("UUID:"));
+        let its = its.next().map(|u| u.trim().to_string());
+        its.filter(|u| !u.is_empty())
+            .ok_or_else(|| format!("{}: its UUID can't be read", p.display()))
+    }
+
+    fn is_listed(&self, p: &Path, list: &str) -> Done<bool> {
+        let all = fs::read_to_string(self.host.run_dir().join(list)).unwrap_or_default();
+        if all.is_empty() {
+            return Ok(false);
+        }
+        let its = self.uuid(p)?;
+        Ok(all.lines().any(|u| u == its))
+    }
+
+    fn list(&self, p: &Path, list: &str) -> Done {
+        use io::Write;
+        let its = self.uuid(p)?;
+        let file = self.host.run_dir().join(list);
+        let mut o = fs::OpenOptions::new();
+        let add = o.create(true).append(true).open(&file);
+        add.and_then(|mut f| writeln!(f, "{its}"))
+            .map_err(of(&file))
+    }
+
+    fn is_whole(&self, p: &Path) -> Done<bool> {
+        Ok(self.host.is_sub(p) && self.is_listed(p, WHOLE)?)
+    }
+
+    /// Whether a subvolume with files is at P.
+    fn has_files(&self, p: &Path) -> bool {
+        self.host.is_sub(p) && !is_empty(p)
+    }
+
+    /// Where its steps work: where it is whole; or in its place, if it was found
+    /// there with files; or else under its temporary name.
+    fn now(&self) -> Done<Option<PathBuf>> {
+        let (temp, place) = (self.temp(), self.place());
+        Ok(if self.is_whole(&place)? {
+            Some(place)
+        } else if self.is_whole(&temp)? || !self.has_files(&place) {
+            Some(temp).filter(|t| self.host.is_sub(t))
+        } else {
+            Some(place)
+        })
+    }
+
+    fn delete(&self, p: &Path) -> Done {
+        if p.to_str().is_none() {
+            return Err(format!(
+                "{}: a subvolume whose name isn't UTF-8",
+                p.display()
+            ));
+        }
+        self.btrfs(&["subvolume", "delete", "--commit-after", text_of(p)])
+            .map(drop)
+    }
+
+    /// The subvolumes nested in P, at any depth, parents first.
+    fn nested(&self, p: &Path) -> Done<Vec<PathBuf>> {
+        let (mut out, mut todo) = (Vec::new(), vec![p.to_path_buf()]);
+        while let Some(dir) = todo.pop() {
+            for e in fs::read_dir(&dir).map_err(of(&dir))? {
+                let e = e.map_err(of(&dir))?;
+                if e.file_type().map_err(of(&e.path()))?.is_dir() {
+                    out.extend(Some(e.path()).filter(|d| self.host.is_sub(d)));
+                    todo.push(e.path());
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// Deletes what is nested in P, one of this snapshot's that isn't whole: load
+    /// made that too.  But nothing if one of them is a snapshot of its own, and
+    /// whole.
+    fn delete_nested(&self, p: &Path) -> Done {
+        let inner = self.nested(p)?;
+        for d in &inner {
+            if self.is_listed(d, WHOLE)? {
+                let its = d.strip_prefix(&self.top).unwrap_or(d);
+                return Err(format!("keep {}, in it: that is whole", its.display()));
+            }
+        }
+        if !inner.is_empty() {
+            let mut all = [p].into_iter().chain(inner.iter().map(PathBuf::as_path));
+            all.try_for_each(|d| self.read_only(d, false))?;
+        }
+        inner.iter().rev().try_for_each(|d| self.delete(d))
+    }
+
+    fn delete_all(&self, p: &Path) -> Done {
+        self.delete_nested(p)?;
+        self.delete(p)
+    }
+
+    /// `Host::clear`, and what that did is said.
+    fn clear(&self, p: &Path) -> Done {
+        let w = self.host.clear(p)?;
+        let done = w.report();
+        done.iter()
+            .for_each(|l| self.host.say(&format!("{}: {l}", self.path)));
+        if w.errors.is_empty() {
+            Ok(())
+        } else {
+            Err(w.errors.join("\n"))
+        }
+    }
+
+    fn empty(&self, p: &Path) -> Done {
+        self.delete_nested(p)?;
+        self.clear(p)?;
+        let find = ["find", text_of(p), "-xdev", "-mindepth", "1", "-delete"];
+        match self.host.ask(&find)? {
+            (true, _) => Ok(()),
+            (false, said) => Err(said.trim().to_string()),
+        }
+    }
+
+    /// NEW, with the ID ID or a later one: a snapshot of the first of BASES that is
+    /// there and has files (the last may have none), or else empty.  Where one
+    /// before it took no ID, or the source's IDs have a gap, it takes them up to
+    /// its own.
+    fn create(&self, name: &str, new: &Path, id: u64, bases: &[&str]) -> Done {
+        let mut its = bases.iter().map(|b| self.top.join(b)).enumerate();
+        let is_last = |i: usize| i + 1 == bases.len();
+        let base = its.find(|(i, b)| self.host.is_sub(b) && (is_last(*i) || !is_empty(b)));
+        if let (Some(first), true) = (bases.first(), base.as_ref().is_none_or(|(i, _)| *i > 0)) {
+            let from = base.as_ref().map_or("nothing", |(i, _)| bases[*i]);
+            self.host
+                .say(&format!("{name}: made from {from}, as {first} isn't there"));
+        }
+        let (t0, mut taken) = (Instant::now(), 0);
+        let got = loop {
+            match &base {
+                Some((_, b)) => self.btrfs(&["subvolume", "snapshot", text_of(b), text_of(new)]),
+                None => self.btrfs(&["subvolume", "create", text_of(new)]),
+            }?;
+            let got = self.id_of(new)?;
+            if got >= id {
+                break got;
+            }
+            self.btrfs(&["subvolume", "delete", text_of(new)])?;
+            taken += 1;
+        };
+        if t0.elapsed() > Duration::from_secs(3) {
+            let secs = t0.elapsed().as_secs();
+            self.host.say(&format!(
+                "{name}: {secs} s to take up the {taken} IDs before its own, {id}"
+            ));
+        }
+        self.told_id(name, got, id);
+        Ok(())
+    }
+
+    fn told_id(&self, name: &str, got: u64, id: u64) {
+        if got != id {
+            self.host
+                .say(&format!("{name}: ID {got} here, {id} in the plan"));
+        }
+    }
+
+    fn no_room(&self) -> u8 {
+        self.host
+            .warn(&format!("{}: no room is left for it", self.path));
+        u8::try_from(EXIT_NO_ROOM).unwrap_or(1)
+    }
+
+    fn is_full(&self) -> bool {
+        self.host.state().as_deref() == Some(NO_ROOM)
+    }
+
+    /// The first step: NEW_ID is its ID in the plan; something goes `BY_ID`.
+    fn make(&self, new_id: u64, by_id: bool, bases: &[&str]) -> Done<u8> {
+        let (temp, place, copy) = (self.temp(), self.place(), self.copy());
+        if self.is_whole(&place)? || self.is_whole(&temp)? {
+            self.host.say(&format!("{}: whole already", self.path));
+            return Ok(0);
+        }
+        if self.is_full() {
+            return Ok(self.no_room());
+        }
+        if self.host.is_sub(&copy) {
+            self.delete(&copy)?;
+        }
+        let there = self.host.is_sub(&place);
+        if self.has_files(&place) {
+            self.host.say(&format!(
+                "{}: there from an earlier restore, so made exact in its place",
+                self.path
+            ));
+            self.read_only(&place, false)?;
+            self.clear(&place)?;
+            return Ok(0);
+        }
+        // The empty one that `aside` left has the ID.
+        if there && by_id && self.id_of(&place)? == new_id {
+            self.host.say(&format!(
+                "{}: its ID {new_id} is needed, so its files are restored into the empty subvolume that has it",
+                self.path
+            ));
+            if self.host.is_sub(&temp) {
+                self.delete_all(&temp)?;
+            }
+            self.read_only(&place, false)?;
+            self.rename(&place, &temp)?;
+        }
+        if self.host.is_sub(&temp) {
+            self.read_only(&temp, false)?;
+            self.told_id(self.path, self.id_of(&temp)?, new_id);
+        } else {
+            self.create(self.path, &temp, new_id, bases)?;
+        }
+        self.clear(&temp)?;
+        Ok(0)
+    }
+
+    /// The subvolume at REST in it, with the ID ID, from what BASES have there.
+    fn nest(&self, rest: &str, id: u64, bases: &[&str]) -> Done<u8> {
+        let holder = match self.now()? {
+            Some(h) if !self.is_whole(&h)? => h,
+            _ => return Ok(0),
+        };
+        let new = holder.join(rest);
+        if self.host.is_sub(&new) {
+            self.read_only(&new, false)?;
+        } else {
+            // (The empty directory btrfs has there, or what the base had.)
+            if fs::symlink_metadata(&new).is_ok_and(|m| m.is_dir()) {
+                if holder == self.temp() {
+                    fs::remove_dir_all(&new)
+                } else {
+                    fs::remove_dir(&new)
+                }
+                .map_err(of(&new))?;
+            }
+            let above = new.parent().unwrap_or(&holder);
+            fs::create_dir_all(above).map_err(of(above))?;
+            self.create(&format!("{}/{rest}", self.path), &new, id, bases)?;
+        }
+        self.clear(&new)?;
+        Ok(0)
+    }
+
+    /// The step that runs the archiver.  The first restore clones what the live
+    /// subvolume has; with `reads_back` a second, cloning nothing, writes what isn't
+    /// the backup's: a wrong file may have been cloned, unless the archiver
+    /// compares them itself.  Where the backup hasn't got a path (it was left out of
+    /// it), the archiver only says so and fails.
+    fn fill(&self, f: &Fill<'_>) -> Done<u8> {
+        let place = self.place();
+        let d = if f.in_place {
+            Some(place.clone())
+        } else {
+            self.now()?
+        };
+        let Some(d) = d.filter(|d| self.host.is_sub(d)) else {
+            return Ok(0);
+        };
+        if self.is_whole(&d)? {
+            self.host.say(&format!("{}: whole already", self.path));
+            return Ok(0);
+        }
+        if self.is_full() {
+            return Ok(self.no_room());
+        }
+        if d == place {
+            if is_empty(&d) {
+                self.list(&d, BEGUN)?;
+            }
+            // (`make` did so for the others.)
+            self.clear(&d)?;
+        }
+        let restore = |from: Option<&str>| {
+            let mut a = f.archiver.clone();
+            a.extend(["restore", "--numeric-id", "--exact"]);
+            a.extend(from.map(|x| ["--clone-from", x]).into_iter().flatten());
+            a.extend([f.from, text_of(&d)]);
+            self.host.run(&a)
+        };
+        let mut code = match &f.live {
+            None => restore(None)?,
+            Some((at, sub)) => {
+                let live = self.top.join(sub);
+                let code = restore(Some(&format!("{at}={}", text_of(&live))))?;
+                let id = f.from.split_once(':').map_or(f.from, |(id, _)| id);
+                if code == 0 && f.reads_back && !self.compares() {
+                    // (The first gave the directories their sticky bits.)
+                    self.clear(&d)?;
+                    restore(None)?
+                } else if code != 0 && self.has(f, f.from) && !self.has(f, &format!("{id}:{at}")) {
+                    self.host.say(&format!(
+                        "{}: restored without cloning: the backup hasn't got {at}",
+                        self.path
+                    ));
+                    restore(None)?
+                } else {
+                    code
+                }
+            }
+        };
+        if code == 0 {
+            self.list(&d, WHOLE)?;
+            // What an earlier try kept of it.
+            let old = Some(self.temp()).filter(|t| d == place && self.host.is_sub(t));
+            if let Some(Err(e)) = old.map(|t| self.delete_all(&t)) {
+                self.host.warn(&format!(
+                    "warning: {}: complete, but {}, in the top level of the btrfs, is left of an earlier try and couldn't be deleted ({e})",
+                    self.path,
+                    unfinished(self.id)
+                ));
+            }
+        } else if !self.has(f, f.from) {
+            if !f.is_live {
+                return Ok(u8::try_from(EXIT_NOT_THERE).unwrap_or(1));
+            }
+            let has_files = if d == self.temp() || self.is_listed(&d, BEGUN)? {
+                self.empty(&d)?;
+                "is left empty"
+            } else {
+                "keeps what it has"
+            };
+            self.host.warn(&format!(
+                "warning: {} {has_files}: the backup hasn't got it",
+                self.path
+            ));
+            code = 0;
+        }
+        Ok(code)
+    }
+
+    /// Whether the archiver compares what a source file holds with the backup's
+    /// blobs before it clones it, by a word of its `restore --help`, which the
+    /// restore stage has just written.  Up to rustic-bko 0.12.0+backotter.11 it
+    /// goes by the path and the size, so that a file of another version gave the
+    /// restored one its contents, with exit status 0 (docs/design/btrfs-snapshots.md,
+    /// "The wrong clone source").
+    fn compares(&self) -> bool {
+        let help = fs::read_to_string(self.host.run_dir().join("restore.help"));
+        let is_it = |w: &str| w == "compared";
+        help.is_ok_and(|h| h.split(|c: char| !c.is_alphanumeric()).any(is_it))
+    }
+
+    /// Whether the backup has AT; in doubt it has.
+    fn has(&self, f: &Fill<'_>, at: &str) -> bool {
+        let argv = [&f.archiver[..], &["ls", at]].concat();
+        let Ok((false, said)) = self.host.ask(&argv) else {
+            return true;
+        };
+        let named = said.split_once("path ");
+        !(said.contains("not found in tree")
+            || named.is_some_and(|(_, x)| x.contains(": not found")))
+    }
+
+    /// FROM as TO, in place of an empty subvolume or directory.  What holds them
+    /// keeps its times.
+    fn rename(&self, from: &Path, to: &Path) -> Done {
+        if self.has_files(to) {
+            return Err(format!("{} has files", to.display()));
+        }
+        let above = to.parent().unwrap_or(&self.top);
+        fs::create_dir_all(above).map_err(of(above))?;
+        let its_old = from.parent().unwrap_or(&self.top);
+        let times = [Times::of(above), Times::of(its_old)];
+        if self.host.is_sub(to) {
+            self.delete(to)?;
+        }
+        let mut done = self.host.rename(from, to);
+        if done
+            .as_ref()
+            .is_err_and(|e| no_space(&e.to_string()).is_some())
+        {
+            // What was deleted gives its room back.
+            let _ = self.btrfs(&["filesystem", "sync", text_of(&self.top)]);
+            done = self.host.rename(from, to);
+        }
+        done.map_err(of(from))?;
+        times.into_iter().try_for_each(Times::put_back)
+    }
+
+    fn put_in_place(&self) -> Done<u8> {
+        let (temp, place) = (self.temp(), self.place());
+        if self.host.is_sub(&temp) && !self.is_whole(&place)? {
+            // (Empty: a live one that the backup hasn't got.)
+            if !self.is_whole(&temp)? && !is_empty(&temp) {
+                return Err(format!("{} isn't whole", self.path));
+            }
+            self.rename(&temp, &place)?;
+        }
+        Ok(0)
+    }
+
+    /// An empty subvolume in its place.
+    fn leave_empty(&self, id: u64) -> Done {
+        let place = self.place();
+        let above = place.parent().unwrap_or(&self.top);
+        fs::create_dir_all(above).map_err(of(above))?;
+        let times = Times::of(above);
+        if fs::symlink_metadata(&place).is_ok() {
+            fs::remove_dir(&place).map_err(of(&place))?;
+        }
+        self.create(self.path, &place, id, &[])?;
+        times.put_back()
+    }
+
+    /// Empties D, which isn't whole: its contents are read-only under the temporary
+    /// name then, but where there is no room, or the backup hasn't got it.
+    fn empty_out(&self, d: &Path, left: &mut Left) {
+        let (copy, temp, place) = (self.copy(), self.temp(), self.place());
+        if self.host.state().is_none() {
+            let new = ["subvolume", "snapshot", "-r", text_of(d), text_of(&copy)];
+            if let Err(e) = self.btrfs(&new) {
+                left.wrong.push(format!(
+                    "what could be restored of it couldn't be kept ({e})"
+                ));
+            }
+        }
+        let emptied = self.empty(d).and_then(|()| {
+            if d == place {
+                Ok(())
+            } else {
+                self.rename(d, &place)
+            }
+        });
+        if let Err(e) = emptied {
+            left.wrong.push(format!(
+                "what is in {} is NOT complete and must be deleted ({e})",
+                d.strip_prefix(&self.top).unwrap_or(d).display()
+            ));
+        }
+        if self.host.is_sub(&copy) && !(self.host.is_sub(&temp) && self.delete_all(&temp).is_err())
+        {
+            let _ = self.host.rename(&copy, &temp);
+        }
+        left.kept = self.host.is_sub(&temp).then(|| unfinished(self.id));
+    }
+
+    fn aside(&self, a: &Aside<'_>) -> Done<Left> {
+        let (temp, place, copy) = (self.temp(), self.place(), self.copy());
+        let (is_sub, drops) = (|p: &Path| self.host.is_sub(p), self.host.state().is_some());
+        let mut left = Left::default();
+        if is_sub(&copy) {
+            self.delete(&copy)?;
+        }
+        let above = place.parent().unwrap_or(&self.top).to_path_buf();
+        let times = Times::of(&above);
+        if self.is_whole(&temp)? {
+            left.kept = Some(unfinished(self.id));
+            left.is_whole = true;
+        } else if is_sub(&temp) && a.stays && !is_sub(&place) {
+            self.empty_out(&temp, &mut left);
+        } else if is_sub(&temp) && drops {
+            if let Err(e) = self.delete_all(&temp) {
+                left.wrong.push(format!(
+                    "{}, in the top level of the btrfs, is NOT complete and must be deleted ({e})",
+                    unfinished(self.id)
+                ));
+            }
+        } else if is_sub(&temp) {
+            self.read_only(&temp, true)?;
+            left.kept = Some(unfinished(self.id));
+        }
+        if self.has_files(&place) {
+            if self.is_listed(&place, BEGUN)? && !self.is_whole(&place)? {
+                self.empty_out(&place, &mut left);
+            } else if a.is_ro {
+                self.read_only(&place, true)?;
+            }
+        }
+        if a.stays && !is_sub(&place) {
+            if let Err(e) = self.leave_empty(a.new_id) {
+                left.wrong.push(format!(
+                    "not even an empty subvolume could be made in its place ({e})"
+                ));
+            }
+        } else if !is_sub(&place) && place.is_dir() {
+            // (The main restore's directory.)
+            if let Err(e) = fs::remove_dir(&place) {
+                left.wrong.push(format!("its place isn't empty ({e})"));
+            }
+        }
+        left.is_empty = is_sub(&place) && is_empty(&place);
+        left.is_old = is_sub(&place) && !left.is_empty;
+        self.tidy(a, &above, &mut left);
+        times.put_back()?;
+        let _ = self.btrfs(&["filesystem", "sync", text_of(&self.top)]);
+        if drops {
+            // (The room is there only once the kernel has cleaned up.)
+            let _ = self.btrfs(&["subvolume", "sync", text_of(&self.top)]);
+        }
+        Ok(left)
+    }
+
+    /// The files beside it, in ABOVE, by which snapper or Timeshift lists it, go;
+    /// but not while they tell of another that is there or to come.  (Timeshift
+    /// has one for the @ and the @home of a snapshot, restores those of the two
+    /// that it finds, and deletes all there is of a snapshot without that file
+    /// when it next makes one: `SnapshotRepo.remove_invalid`.)
+    fn tidy(&self, a: &Aside<'_>, above: &Path, left: &mut Left) {
+        if left.is_old || left.is_whole {
+            return;
+        }
+        let is_there = |s: &&str| self.has_files(&self.top.join(s));
+        if !a.later.is_empty() || a.siblings.iter().any(is_there) {
+            left.is_listed = !a.beside.is_empty();
+            return;
+        }
+        for name in &a.beside {
+            match fs::remove_file(above.join(name)) {
+                Ok(()) => left.gone.push((*name).to_string()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => left
+                    .wrong
+                    .push(format!("{name} beside it couldn't be deleted ({e})")),
+            }
+        }
+    }
+
+    /// Whether what fstab mounts at LINE is there.
+    fn ensure(&self, line: &str) -> Done {
+        if self.host.is_sub(&self.place()) {
+            return Ok(());
+        }
+        self.host
+            .say(&format!("{}: made empty, for fstab's line", self.path));
+        self.leave_empty(self.id).map_err(|e| {
+            format!(
+                "fstab mounts the btrfs subvolume {} at {line}, without nofail, and not even an empty one could be made: the system would stop as it starts: {e}",
+                self.path
+            )
+        })
+    }
+}
+
+/// What `fill` fills it from.
+struct Fill<'a> {
+    /// The snapshot is one that keeps its place (`shared::Plan::filled`).
+    in_place: bool,
+    /// Where the backup has its files, `SNAPSHOT:PATH`.
+    from: &'a str,
+    /// What it may clone from: where the backup has the live subvolume, and that
+    /// one's path.
+    live: Option<(&'a str, &'a str)>,
+    /// It is the live system's: left empty where the backup hasn't got it.
+    is_live: bool,
+    reads_back: bool,
+    archiver: Vec<&'a str>,
+}
+
+/// What `aside` has to know of it.
+struct Aside<'a> {
+    new_id: u64,
+    /// A subvolume stays in its place, empty: something mounts it.
+    stays: bool,
+    is_ro: bool,
+    /// The files beside it that tell a tool that it is there; the others they tell
+    /// of; and those of them that are made after it.
+    beside: Vec<&'a str>,
+    siblings: Vec<&'a str>,
+    later: Vec<&'a str>,
+}
+
+/// ARGS' flags, those that take a value with it, as they come.
+fn flags<'a>(args: &'a [String]) -> Done<Vec<(&'a str, &'a str)>> {
+    let mut out = Vec::new();
+    let mut rest = args.iter().map(String::as_str);
+    while let Some(f) = rest.next() {
+        let value = match f {
+            "--in-place" | "--live" | "--read-back" | "--by-id" | "--stays" | "--ro" => "",
+            "--new-id" | "--base" | "--from" | "--clone-at" | "--clone-from" | "--beside"
+            | "--sibling" | "--later" => rest.next().ok_or_else(|| format!("{f} needs a value"))?,
+            _ => return Err(format!("unknown option {f}")),
+        };
+        out.push((f, value));
+    }
+    Ok(out)
+}
+
+/// ARGS, after the verb's word, done on HOST: the exit status.
+pub(crate) fn run(args: &[String], host: &dyn Host) -> u8 {
+    match steps(args, host) {
+        Ok(code) => code,
+        Err(e) => {
+            host.warn(&e);
+            1
+        }
+    }
+}
+
+fn steps(args: &[String], host: &dyn Host) -> Done<u8> {
+    let [verb, top, rest @ ..] = args else {
+        return Err(format!("bko-holt {VERB}: no VERB and TOP"));
+    };
+    let snap = |path, id: &str| {
+        let id = id
+            .parse()
+            .map_err(|_| format!("bko-holt {VERB}: {id}: no ID"));
+        let top = top.into();
+        id.map(|id| Snap {
+            host,
+            top,
+            path,
+            id,
+        })
+    };
+    if verb == "ensure" {
+        // Each of them, whatever becomes of the others.
+        let wrong = rest.chunks(3).map(|x| match x {
+            [path, id, line] => snap(path, id)?.ensure(line),
+            _ => Err(format!("bko-holt {VERB} ensure: PATH ID WHERE for each")),
+        });
+        let wrong: Vec<String> = wrong.filter_map(Result::err).collect();
+        return if wrong.is_empty() {
+            Ok(0)
+        } else {
+            Err(wrong.join("\n"))
+        };
+    }
+    let [path, id, rest @ ..] = rest else {
+        return Err(format!("bko-holt {VERB} {verb}: no PATH and ID"));
+    };
+    let (rest, archiver) = match rest.iter().position(|a| a == super::shtools::RUN) {
+        Some(i) => (&rest[..i], &rest[i + 1..]),
+        None => (rest, &rest[..0]),
+    };
+    let (inner, rest) = match rest {
+        [inner, rest @ ..] if verb == "nest" => (inner.as_str(), rest),
+        _ => ("", rest),
+    };
+    let flags = flags(rest)?;
+    let all = |f: &str| -> Vec<&str> {
+        flags
+            .iter()
+            .filter(|(k, _)| *k == f)
+            .map(|(_, v)| *v)
+            .collect()
+    };
+    let one = |f: &str| all(f).first().copied();
+    let is = |f: &str| one(f).is_some();
+    let new_id = one("--new-id").unwrap_or(id).parse();
+    let new_id: u64 = new_id.map_err(|_| format!("bko-holt {VERB}: --new-id: no ID"))?;
+    let s = snap(path, id)?;
+    match verb.as_str() {
+        "make" => s.make(new_id, is("--by-id"), &all("--base")),
+        "nest" => s.nest(inner, new_id, &all("--base")),
+        "fill" => s.fill(&Fill {
+            in_place: is("--in-place"),
+            from: one("--from").ok_or("fill: no --from")?,
+            live: one("--clone-at").zip(one("--clone-from")),
+            is_live: is("--live"),
+            reads_back: is("--read-back"),
+            archiver: archiver.iter().map(String::as_str).collect(),
+        }),
+        "place" => s.put_in_place(),
+        "aside" => {
+            let left = s.aside(&Aside {
+                new_id,
+                stays: is("--stays"),
+                is_ro: is("--ro"),
+                beside: all("--beside"),
+                siblings: all("--sibling"),
+                later: all("--later"),
+            })?;
+            left.wrong
+                .iter()
+                .for_each(|w| host.warn(&format!("{path}: {w}")));
+            let file = host.run_dir().join(LEFT);
+            fs::write(&file, left.json().compact()).map_err(of(&file))?;
+            Ok(0)
+        }
+        _ => Err(format!("bko-holt {VERB}: unknown verb {verb}")),
+    }
+}
+
+/// `bko-holt btrfs-snapshot ARGS`.
+pub fn main(args: &[String]) -> u8 {
+    run(args, &Real)
+}

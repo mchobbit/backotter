@@ -108,9 +108,9 @@ case " $* " in
   *" --through restore --commit "*)
     mkdir -p "$T/holt-run/log"; cat "$T/load.log.add" >>"$T/holt-run/log/load.log"
     cat "$T/commit.out"; exit "$(cat "$T/commit.rc")" ;;
-  *" --through close --commit "*) printf '# ---- boot ----\n# ---- close ----\n'; [ ! -f "$T/lacks" ] || exit 7; exit 0 ;;
+  *" --through close --commit "*) printf '# ---- boot ----\n# ---- close ----\n'; exit "$(cat "$T/commit.rc")" ;;
   *" --only status "*)
-    [ ! -f "$T/lacks" ] || { echo "close      done"; echo "next: mount"; exit 0; }
+    [ "$(cat "$T/commit.rc")" != 7 ] || { echo "close      done"; echo "next: mount"; exit 0; }
     echo "next: nothing; every stage is done"; exit 0 ;;
   *) cat "$T/plan.txt"; exit 0 ;;
 esac
@@ -320,6 +320,23 @@ layout_keys() { [ ! -f "$T/layout-keys" ] || cat "$T/layout-keys"; }
         self.assertIn("differences: 0 ", self.log)
         self.assertTrue(any("--through close --commit" in c for c in self.committed()), self.committed())
 
+    def test_a_snapshot_that_the_backup_hasnt_got_fails_nothing(self):
+        (self.t / "lacks").write_text(json.dumps({"snapshots_missing": [
+            {"path": "@old", "state": "not-in-backup", "at": "/old", "gone": ["/info.xml"], "text": "@old: the backup hasn't got it"}]}))
+        (self.t / "diff").write_text('-    "info.xml"\nFiles   : 9 =, 0 +, 1 -, 0 M, 0 U\nDirs    : 9 =, 0 +, 0 -, 0 M, 0 U\n')
+        r = self.restore("--load-wipes")
+        self.assertEqual(r.returncode, 0, self.log[-3000:])
+        self.assertIn("differences: 0 ", self.log)
+
+    def test_missing_snapshots_that_status_cant_name(self):
+        """The boot loader is set up all the same: what the diff has may be theirs."""
+        (self.t / "commit.rc").write_text("7\n")
+        (self.t / "diff").write_text('-    "old/a"\nFiles   : 9 =, 0 +, 1 -, 0 M, 0 U\nDirs    : 9 =, 0 +, 0 -, 0 M, 0 U\n')
+        r = self.restore("--load-wipes")
+        self.assertEqual(r.returncode, 1, self.log[-3000:])
+        self.assertTrue(any("--through close --commit" in c for c in self.committed()), self.committed())
+        self.assertIn("the system is restored, but not all its btrfs snapshots are", self.log)
+
     def test_missing_snapshots_and_a_difference_of_the_live_system(self):
         (self.t / "lacks").write_text(json.dumps({"snapshots_missing": [{"path": "/x", "at": "/old", "gone": [], "text": "old"}]}))
         (self.t / "commit.rc").write_text("7\n")
@@ -389,7 +406,7 @@ layout_keys() { [ ! -f "$T/layout-keys" ] || cat "$T/layout-keys"; }
         self.assertIn("blockdev --rereadpt /dev/nvme0n1", self.called("blockdev"))
         self.assertFalse((self.attempt / "load-wipes").exists())
         self.assertFalse((self.attempt / "plan.json").exists())
-        self.assertFalse(any(c.endswith(" --json") for c in self.called("bko-holt")))
+        self.assertFalse(any(c.endswith(" --json") for c in self.called("bko-holt") if "--only status" not in c))
 
     # --- refusals before anything is erased ---
 

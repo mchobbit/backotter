@@ -7,7 +7,7 @@ use super::*;
 
 const TITLE: &str = "lovelace is restored, but not all its snapshots";
 const WHOLE: &str = "lovelace is restored";
-const FAILED: &str = "@snapshots/7/snapshot: failed: rustic-bko failed";
+const FAILED: &str = "@snapshots/7/snapshot: failed: the pack 3f0a is damaged";
 const SKIPPED: &str = "@snapshots/9/snapshot: skipped, no room";
 const STATUS: &str = "Nothing to try again";
 
@@ -25,10 +25,12 @@ fn done_names_the_missing_snapshots() {
     assert_eq!(t.app.run(&mut ui), Exit::Done(0));
     ui.done();
     let flat = ui.flat(TITLE, 0);
-    assert!(flat.contains("The system itself is complete.  Some btrfs snapshots are missing"), "{flat}");
+    assert!(flat.contains("The system itself is complete.  2 btrfs snapshots weren't restored completely"), "{flat}");
     assert!(flat.contains("< Try again >") && flat.contains("asks for the backup's password again"), "{flat}");
     let list = ui.flat("What bko-holt warned of", 0);
     assert!(list.contains(FAILED) && list.contains(SKIPPED) && list.contains("There were 4 warnings:"), "{list}");
+    // What was left of one, and how to get there.
+    assert!(list.contains("could be restored is in .bko-holt-unfinished-271") && list.contains("A name that starts with .bko-holt-unfinished is in the top level"), "{list}");
     assert!(!ui.titles().iter().any(|x| x == WHOLE || x.contains("failed")), "{:?}", ui.titles());
     ui.golden(TITLE, 0, "done-snapshots");
 }
@@ -72,7 +74,7 @@ fn try_again_says_why_it_cant() {
 
 /// The two last events of a run that lacks a snapshot.
 fn lacking() -> [String; 2] {
-    let failed = r#"{"event":"failed","stage":"restore","n":null,"code":"snapshots_failed","program":null,"argv":null,"status":null,"signal":null,"text":"x","tail":[],"log":null,"missing":[{"path":"@snapshots/9/snapshot","text":"@snapshots/9/snapshot: skipped, no room"}]}"#;
+    let failed = r#"{"event":"failed","stage":"restore","n":null,"code":"snapshots_failed","program":null,"argv":null,"status":null,"signal":null,"text":"x","tail":[],"log":null,"missing":[{"path":"@old","state":"not-in-backup","text":"@old: the backup hasn't got it"},{"path":"@snapshots/9/snapshot","state":"incomplete","kept_as":null,"text":"@snapshots/9/snapshot: skipped, no room"}]}"#;
     [failed.to_string(), r#"{"event":"end","exit":7,"stopped":false,"secs":2.0,"snapshots_missing":1}"#.to_string()]
 }
 
@@ -92,5 +94,6 @@ fn a_followed_restores_missing_snapshots_are_named() {
     let end = t.app.run(&mut ui);
     assert_eq!(end, Exit::Quit, "{:#?}", ui.titles());
     let flat = ui.flat(title, 0);
-    assert!(flat.contains(SKIPPED) && flat.contains("A btrfs snapshot is missing"), "{flat}");
+    assert!(flat.contains(SKIPPED) && flat.contains("A btrfs snapshot wasn't restored completely"), "{flat}");
+    assert!(!flat.contains("@old") && !flat.contains("subvolid"), "{flat}");
 }

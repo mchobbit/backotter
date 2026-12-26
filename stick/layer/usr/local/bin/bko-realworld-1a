@@ -328,15 +328,16 @@ changes=$(awk '
     }
     /^T[[:space:]]/ { n++ }
     END { print n + 0 }' "$DIFF")
-# What the tree lacks for a btrfs snapshot that load couldn't restore: named at
-# the end, no difference of the live system's.
-if [[ ${#LACKING[@]} -gt 0 ]]; then
-    left=$(lacking_removed "$LOGDIR/lacking.json" "$DIFF")
+# What the tree lacks for a btrfs snapshot that load couldn't restore, named at
+# the end, or that the backup hasn't got: no difference of the live system's.
+left=$(lacking_removed "$LOGDIR/lacking.json" "$DIFF")
+if [[ ${#LACKING[@]} -gt 0 || $left -gt 0 ]]; then
     changes=$((changes > left ? changes - left : 0))
-    say "$left of the diff's removals are the btrfs snapshots that load couldn't restore"
+    say "$left of the differences are the btrfs snapshots that load couldn't restore, or that the backup hasn't got"
 fi
 say "differences: $changes (the list is in diff.txt)"
-[[ $changes -eq 0 ]] || die "$changes files differ from the backup after the restore"
+# (Unnamed, theirs can't be told from others: the run fails for them at its end.)
+[[ $changes -eq 0 || $UNNAMED == yes ]] || die "$changes files differ from the backup after the restore"
 
 step "redoing the boot loader"
 load_through close "$LOGDIR" || die "bko-holt load --through close failed (exit $?)"

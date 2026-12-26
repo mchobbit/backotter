@@ -359,6 +359,16 @@ class LinuxLoop(LoopCases, unittest.TestCase):
         show = src[src.index("\nshow_status() {"):]
         self.assertIn("failed=$(failed_line)", show[:show.index("\n}\n")])
 
+    def test_after_a_restore_without_all_its_snapshots(self):
+        """As after a whole one: the stick is taken out first, so the kernel's own reboot and
+        power off, which read nothing from it.  (Never this machine's.)"""
+        stubs = "".join('%s() { echo "%s $*" >>"$LOG"; }\n' % (f, f) for f in ("systemctl", "hard_reboot", "hard_poweroff"))
+        for key, want in (("r", "hard_reboot "), ("p", "hard_poweroff ")):
+            r, log = self.lib().run(stubs + "restore_result_screen 5 any", stdin=key + "\n")
+            self.assertEqual(log, [want], r.stderr)
+            self.assertIn("take the stick out", " ".join(r.stdout.split()))
+            self.assertTrue(all(len(x) < 80 for x in r.stdout.splitlines()), r.stdout)
+
     def test_the_linux_menu_keeps_its_items_and_prompt(self):
         with open(LINUX) as f:
             src = f.read()

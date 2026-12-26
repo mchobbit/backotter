@@ -77,30 +77,34 @@ must() { run "$@" || die "$STEP: this failed: $*"; }
 # non-zero with the names.
 # (bs1-common has the same.)
 LACKING=()      # what load says of each, once load_through saw exit status 7
+UNNAMED=no      # yes: load's status can't name them, so nor what the tree lacks
 
 # load_through STAGE DIR: load through STAGE, --commit; its exit status, but 0
-# where only snapshots are missing: LACKING, and load's status in
-# DIR/lacking.json.
+# where only snapshots are missing: LACKING.  Load's status is in
+# DIR/lacking.json: it names those that the backup hasn't got too, which are no
+# failure (exit status 0), but for which load may have left out files.
 load_through() {
     local rc x
     run "${LOAD[@]}" --through "$1" --commit
     rc=$?
-    [[ $rc -eq 7 ]] || return "$rc"
+    [[ $rc -eq 7 || $rc -eq 0 && $1 == restore ]] || return "$rc"
     "${LOAD[@]}" --only status --json >"$2/lacking.json" 2>>"$LOG"
+    [[ $rc -eq 7 ]] || return 0
     LACKING=()
     while IFS= read -r -d '' x; do LACKING+=("$x"); done < <(lacking "$2/lacking.json" text)
-    [[ ${#LACKING[@]} -gt 0 ]] || LACKING=("some of them: bko-holt load's log has the names")
+    [[ ${#LACKING[@]} -gt 0 ]] || { UNNAMED=yes LACKING=("some of them: bko-holt load's log has the names"); }
     say "WARNING: the system is restored, but not all its btrfs snapshots are; it is made to start all the same"
 }
 
 # lacking FILE text|places: of the snapshots missing by load's status in FILE,
-# what load says of each, or what the restored tree lacks for them (a path, all
-# below it too), each with a NUL after it.
+# what load says of each that failed, or where the restored tree differs for
+# them (a path, all below it too), each with a NUL after it.
 lacking() {
     [[ -s $1 ]] || return 0
     python3 -c 'import json, os, sys
 for x in json.load(open(sys.argv[1])).get("snapshots_missing") or []:
-    for s in [x["text"]] if sys.argv[2] == "text" else [x.get("at") or ""] + (x.get("gone") or []):
+    text = [x["text"]] if x.get("state") != "not-in-backup" else []
+    for s in text if sys.argv[2] == "text" else [x.get("at"), x.get("kept_at")] + (x.get("gone") or []):
         if s:
             sys.stdout.buffer.write(os.fsencode(s) + b"\0")' "$1" "$2"
 }
@@ -113,15 +117,15 @@ load_ended() {
         { [[ ${#LACKING[@]} -gt 0 ]] && grep -qE '^close +(done|nothing to do)' "$1"; }
 }
 
-# lacking_removed FILE DIFF: how many of the removals in DIFF, rustic-bko diff's
-# output, are those (at least: a device or a socket is one of its lines, and in
-# none of the totals counted here).
+# lacking_removed FILE DIFF: how many of the differences in DIFF, rustic-bko
+# diff's output, are at those places (at least: a device or a socket is one of
+# its lines, and in none of the totals counted here).
 lacking_removed() {
     lacking "$1" places | python3 -c 'import os, sys
 at = [os.fsdecode(x).strip("/") for x in sys.stdin.buffer.read().split(b"\0") if x]
 n = 0
 for l in open(sys.argv[1], encoding="utf-8", errors="surrogateescape"):
-    if l.startswith("-    \""):
+    if l.startswith(("-    \"", "+    \"")):
         p = l.rstrip("\n")[6:-1].rstrip("/")
         n += any(p == a or p.startswith(a + "/") for a in at)
 print(n)' "$2"

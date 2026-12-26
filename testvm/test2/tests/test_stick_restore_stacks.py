@@ -2562,10 +2562,10 @@ echo "RC=$?"
         mounts = [(self.TREE, "btrfs", "/dev/vda2[/@]")]
         snap = [("etc",), (".snapshots",), (".snapshots/7",), (".snapshots/7/info.xml", "file", 5, 0o100600),
                 (".snapshots/7/snapshot",), (".snapshots/7/snapshot/etc",), (".snapshots/70",), ("srv",), ("srv/www", "dir", 0, 0o40700), ("srv/www/a",)]
-        tree = [("etc",), (".snapshots",), (".snapshots/7",), ("srv",), ("srv/www",)]
+        tree = [("etc",), (".snapshots",), (".snapshots/7",), ("srv",), ("srv/www",), ("top/.bko-holt-unfinished-7",)]
         doc = self.t / "lacking.json"
         doc.write_text(json.dumps({"snapshots_missing": [
-            {"path": "/x", "at": "/.snapshots/7/snapshot", "gone": ["/.snapshots/7/info.xml"], "text": "one"},
+            {"path": "/x", "at": "/.snapshots/7/snapshot", "gone": ["/.snapshots/7/info.xml"], "kept_at": "/top/.bko-holt-unfinished-7", "text": "one"},
             {"path": "/y", "at": "/srv/www", "gone": [], "text": "two"}, {"path": "/z", "at": None, "gone": [], "text": "three"}]}))
         r, unexpected, _ = self.go(mounts, snap, tree, doc)
         self.assertEqual(unexpected.splitlines(), [".snapshots/70: in the backup, not restored (dir)"], r.stdout)
@@ -2573,7 +2573,7 @@ echo "RC=$?"
         # No status, or one without them (no file): all of it counts.
         for status in ("", self.t / "none.json"):
             _, unexpected, _ = self.go(mounts, snap, tree, status)
-            self.assertEqual(len(unexpected.splitlines()), 6, unexpected)
+            self.assertEqual(len(unexpected.splitlines()), 7, unexpected)
 
     def test_a_whole_restore_passes(self):
         mounts, snap, tree = self.ubuntu()

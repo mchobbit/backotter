@@ -99,7 +99,7 @@ Read from the code, so the protocol is built on what's there.
 - `main.rs`: `dump`, `load`, `report-bug`, `recovery-key-file`, `-V`,
   `--license`, and hidden helpers the stages run (`snapcore-boot-areas`
   and its alias `boot-areas`, which Tiny Hat's boot stage runs, `md-lbs`, `umount-tree`, `efi-dedupe`, `grub-prefix`, `grub-meta`, `luks1-digest`,
-  `raw-write`, `write-table`, `rewrite`, `fat-set`, `clear-restricting-flags`,
+  `raw-write`, `write-table`, `rewrite`, `fat-set`, `btrfs-snapshot`,
   `log-copy`, `atimes-back`, `root-meta`, and `key-path`, which reads only:
   the boot stage's key steps, docs/design/crypttab-key-link.md).  It dispatches on the first argument alone
   (`-V|--version` included).  `dump` already writes JSON (`format`
@@ -1091,11 +1091,17 @@ names resolve): `status::rows`, structured.
   bko-holt's, or a copy that wrote nothing).  With another `--snapshot`,
   `restore_complete` is false.
 - `snapshots_missing`: the btrfs snapshots that this session's restore couldn't
-  make, each with `path`, `at` and `text` as in the `snapshot_failed` event, and
-  `gone`, the files beside it that went with it (snapper's `info.xml`, say), by
-  their places in the restored tree (none if no mount shows them there); left
-  out when no snapshot is missing.  A caller that compares the restored tree
-  with the backup leaves out each `at`, all below it, and each of `gone`.  Until
+  make, or not completely, each with `path`, `at`, `kept_as` and `text` as in the
+  `snapshot_failed` event, and:
+  - `state`: `incomplete` (files are missing, or all of it), `inexact` (only its
+    read-only flag, its quota or its mount), or `not-in-backup` (no failure);
+  - `gone`: the files beside it that went with it (snapper's `info.xml`, say), by
+    their places in the restored tree (by their names if no mount shows them);
+  - `kept_at`: where the restored tree shows `kept_as` (null: nowhere).
+
+  Left out when there is none.  A caller that compares the restored tree with the
+  backup leaves out each `at`, all below it, each of `gone`, and `kept_at`.  If
+  all are `not-in-backup`, nothing below applies: restore is `done`.  Until
   `close` has run after `boot`, restore's row is `done`, and its `why` names
   them: the system must start first.  From then on the row is `partly`,
   `all_done` is false, `next` is mount, and `resume.stages` is mount, restore,
@@ -1214,8 +1220,8 @@ Every event has `event`.  The rest:
 | `restart_needed` | `stage` (`partition`), `next` (the stage the run would have run: the first after partition it doesn't skip), `why` (as text mode's stderr line) | On Haiku only (RT14): it publishes a new table's partitions at boot, so the format stage would find no device for them.  Before any stage after partition of a committed run while the restart mark names this boot (after partition's `stage_done` in a `--through`, or first in an `--only` run); the run ends there, exit 6.  `--only partition` and a dry run don't stop. |
 | `stopping` | `signal` | SIGTERM, SIGHUP or SIGINT was taken (open question 6; the first one's name); the run ends after the command now running (J7). |
 | `keys_done` | `stage` (`boot`), `n` | Open question 25: the boot stage's key steps ran and its wipe of `RUN_DIR/keys` and of every `--wipe-secret` file (command `n`) did; right after that command's `cmd_done` (before keys.done is written, so a failure to write it comes as a `failed` after it), once a run, never in a dry run.  The front end wipes any key and password file of its own it didn't pass as `--wipe-secret`; nothing waits for it.  An older bko-holt writes none. |
-| `failed` | `stage`, `n` (or null), `code`, `program`, `argv` (both null when no step failed: the lock, a mark), `status`, `signal`, `text` (as text mode's stderr line), `tail` (the last 5 lines of the command's stderr, as now; every repository URL's password in them `REDACTED`, "Secrets" 9), `log`, `missing` (with `snapshots_failed` only: a list of `path`, `at` and `text`, as in `snapshot_failed`, and `gone`, below) | Then `end`.  Codes below. |
-| `end` | `exit`, `stopped`, `secs`, `snapshots_missing` (a count; left out when it is 0) | Always last, also after a failure, a stop, problems or a panic (a panic hook writes `failed` with `internal`, then `end` with 101). |
+| `failed` | `stage`, `n` (or null), `code`, `program`, `argv` (both null when no step failed: the lock, a mark), `status`, `signal`, `text` (as text mode's stderr line), `tail` (the last 5 lines of the command's stderr, as now; every repository URL's password in them `REDACTED`, "Secrets" 9), `log`, `missing` (with `snapshots_failed` only: a list as status's `snapshots_missing`, those that the backup hasn't got too) | Then `end`.  Codes below. |
+| `end` | `exit`, `stopped`, `secs`, `snapshots_missing` (how many failed; left out when it is 0) | Always last, also after a failure, a stop, problems or a panic (a panic hook writes `failed` with `internal`, then `end` with 101). |
 
 - Only SIGKILL, power loss or a write error on stdout can leave a stream
   without `end`; bko-rescue then reads the exit status (Linux:
@@ -3370,7 +3376,7 @@ as a source dumped by an older bko-holt has none.)
   `RUN_DIR/last-load.json`, in RAM, hence "to any disk").  The hidden
   helpers that write (`raw-write`, `write-table`, `rewrite`, `md-lbs`,
   `snapcore-boot-areas`, `boot-areas`, `umount-tree`, `efi-dedupe`,
-  `grub-prefix`, `grub-meta`, `luks1-digest`, `fat-set`, `clear-restricting-flags`, `log-copy`,
+  `grub-prefix`, `grub-meta`, `luks1-digest`, `fat-set`, `btrfs-snapshot`, `log-copy`,
   `atimes-back`, `root-meta`) refuse to run at all under it, exit 2, `bko-holt HELPER:
   BKO_HOLT_NO_COMMIT is set (a dry run), so nothing is written`: load
   never runs them without `--commit`, so only a bug or a hand would.

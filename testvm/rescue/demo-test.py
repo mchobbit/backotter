@@ -529,8 +529,8 @@ def test_schema_checker():
     # fails"): the stage goes on, then failed with the names, and end 7.
     cmd = '{"event":"cmd","stage":"restore","n":%d,"of":3,"kind":"run","argv":["sh"],"env":[],"why":null,"path":null,"dev":null,"stdin_bytes":null,"private":false,"archiver":null,"would":false}'
     done = '{"event":"cmd_done","stage":"restore","n":%d,"status":%d,"signal":null,"secs":0.1}'
-    names = '"path":"@s/%d","at":"/s/%d","gone":[],"text":"@s/%d: failed"'
-    lost = '{"event":"snapshot_%s","stage":"restore","n":%d,"cause":"no room","kept_as":null,' + names.replace('"gone":[],', "") + '}'
+    names = '"path":"@s/%d","state":"incomplete","at":"/s/%d","gone":[],"kept_as":null,"kept_at":null,"text":"@s/%d: failed"'
+    lost = '{"event":"snapshot_%s","stage":"restore","n":%d,"cause":"no room",' + names.replace('"state":"incomplete",', "").replace('"gone":[],', "").replace('"kept_at":null,', "") + '}'
     sn = [start.replace('"stages":["assemble"]', '"stages":["restore"]'), '{"event":"stage","stage":"restore","commands":3}',
           cmd % 1, done % (1, 0), cmd % 2, lost % ("failed", 2, 2, 2, 2), done % (2, 1), lost % ("skipped", 3, 3, 3, 3),
           '{"event":"stage_done","stage":"restore","secs":1.0,"checked":true}',
@@ -541,6 +541,16 @@ def test_schema_checker():
         f.write("\n".join(sn) + "\n")
     p = run(path)
     check(p.returncode == 0, "holt_schema: a run that lacks two btrfs snapshots passes (%s)" % p.stdout.strip()[-800:])
+    # app-rec-snapshots is built: its words are load's, and bko-rescue's its.
+    repo = os.path.join(HERE, "..", "..")
+    late, exec_, strings = (open(os.path.join(repo, p)).read() for p in ("holt/src/load/late.rs", "holt/src/load/exec.rs", "rescue/src/app/strings.rs"))
+    with open(os.path.join(HERE, "scenarios", "app-rec-snapshots", "20-restore", "events")) as f:
+        failed = next(json.loads(l) for l in f if l.startswith('{"event":"failed"'))
+    kept = re.search(r'HOW_KEPT: &str = "(.*)";', late).group(1)
+    check(kept in failed["text"] and 'SNAPSHOT_KEPT: &str = "%s";' % kept in strings, "how to get to what is left of a snapshot: the fixture, bko-rescue and load say the same")
+    for text, src in (("what could be restored is in ", late), ("deleted beside it, so that snapper doesn't list it: ", late), (": failed: ", late), (": skipped, ", late),
+                      (" btrfs snapshots weren't restored completely", late), ("the system is restored and complete", exec_), (failed["text"].splitlines()[-1], exec_)):
+        check(text in failed["text"] and text.lstrip(": ") in src, "app-rec-snapshots: load says %r" % text)
     bad_cases.update({
         "snapshots_failed with end 1": sn[:-1] + [sn[-1].replace('"exit":7', '"exit":1')],
         "exit 7 without snapshots_failed": sn[:-2] + [sn[-1]],

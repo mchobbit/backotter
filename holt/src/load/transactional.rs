@@ -1396,19 +1396,22 @@ mod tests {
             &format!("{made}: made exact from the backup's /.snapshots/1/snapshot, cloning"),
         );
         let its = |from: usize, end: &str| r[from..].lines().any(|l| l.ends_with(end));
-        let temp = format!("{t}/.bko-holt-unfinished-258");
-        assert!(its(slot, &format!(" {t}/@/.snapshots/2/snapshot")), "{r}");
+        let of = "@/.snapshots/2/snapshot";
+        assert!(its(slot, &format!(" 258 --new-id 273 --base {of}")), "{r}");
         assert!(
-            its(child, &format!(" {t}/@/.snapshots/2/snapshot/etc")),
+            its(child, &format!(" 258 etc --new-id 274 --base {of}/etc")),
             "{r}"
         );
         assert!(
             r[exact..].contains(&format!(
-                " {temp} latest:/.snapshots/1/snapshot / {t}/@/.snapshots/2/snapshot "
+                " --from latest:/.snapshots/1/snapshot --clone-at / --clone-from {of} "
             )),
             "{r}"
         );
-        let place = pos(&r, &format!(" sh {temp} {t}/@/.snapshots/1/snapshot\n"));
+        let place = pos(
+            &r,
+            &format!(" btrfs-snapshot place {t} @/.snapshots/1/snapshot 258\n"),
+        );
         let ro = pos(
             &r,
             &format!("btrfs property set -ts {t}/@/.snapshots/1/snapshot ro true\n"),
@@ -1468,8 +1471,8 @@ mod tests {
     }
 
     /// A pending update: slot 3 the default, 2 booted.  / is still 2 (what
-    /// the backup's / holds); 3 is made after the restore, from 1 (its
-    /// family's earlier member), and made the default then; the plan says
+    /// the backup's / holds); 3 is made after the restore, from 2, before the
+    /// old 1, and made the default then; the plan says
     /// the restored machine boots 3.
     #[test]
     fn microos_pending_update() {
@@ -1521,13 +1524,14 @@ mod tests {
             "{f}"
         );
         let r = text(b.stage(Stage::Restore));
-        assert!(r.contains("!/.snapshots/2/snapshot/**\n!/.snapshots/1/snapshot/**\n!/.snapshots/3/snapshot/**\n"), "{r}");
+        assert!(r.contains("!/.snapshots/2/snapshot/**\n!/.snapshots/3/snapshot/**\n!/.snapshots/1/snapshot/**\n"), "{r}");
+        // (It is what starts next, so before the old one.)
         let three = pos(
             &r,
-            "# @/.snapshots/3/snapshot: a snapshot of @/.snapshots/1/snapshot (ID ",
+            "# @/.snapshots/3/snapshot: a snapshot of @/.snapshots/2/snapshot (ID ",
         );
-        let of_one = format!(" {t}/@/.snapshots/1/snapshot {t}/@/.snapshots/2/snapshot\n");
-        assert!(r[three..].contains(&of_one), "{r}");
+        let one = pos(&r, "# @/.snapshots/1/snapshot: a snapshot of ");
+        assert!(three < one, "{r}");
         let ro3 = pos(
             &r,
             &format!("btrfs property set -ts {t}/@/.snapshots/3/snapshot ro true\n"),

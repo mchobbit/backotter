@@ -287,10 +287,12 @@ PLAN = header(
     open=Opt(List(PLAN_CMD)),
     text=STR)
 
-# btrfs snapshots that aren't restored: the path in the btrfs (null: something
-# of all of them), its place in the restored tree if its files aren't there, the
-# files beside it that went with it, and why.
-MISSING = List(Obj({"path": S_, "at": S_, "gone": List(STR), "text": STR}))
+# btrfs snapshots that aren't restored, or not completely: the path in the btrfs
+# (null: something of all of them), what kind of lack it is, its place in the
+# restored tree if its files aren't there, the files beside it that went with it,
+# the name of what could be restored of it, where that tree shows that, and why.
+MISSING = List(Obj({"path": S_, "state": Enum("incomplete", "inexact", "not-in-backup"), "at": S_, "gone": List(STR),
+                    "kept_as": S_, "kept_at": S_, "text": STR}))
 STATUS = header(
     "bko-holt-status",
     exit=INT, target=STR,

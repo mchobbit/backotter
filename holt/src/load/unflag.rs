@@ -1,6 +1,5 @@
-//! `bko-holt clear-restricting-flags DIR` (not in the usage: run by load's
-//! restore stage in each btrfs snapshot it makes of a base, before the
-//! archiver's exact restore fills it: commands.rs `shared_snapshots`).
+//! What load's restore stage clears away in each btrfs snapshot it makes of a
+//! base, before the archiver's exact restore fills it (load/snapshots.rs).
 //!
 //! A shared snapshot comes back as a writable snapshot of its base (the
 //! subvolume it was a snapshot of on the source, restored by then), made
@@ -44,13 +43,11 @@
 //!
 //! Each entry is opened by its name in its directory's descriptor, through
 //! /proc/self/fd, so a tree deeper than `PATH_MAX` is walked whole; symlinks
-//! aren't followed and special files aren't opened.  Each entry cleared is
-//! printed, `clear-restricting-flags: PATH: i a` (what it had, `t` the sticky
-//! bit; PATH from DIR, bytes outside printable ASCII as \xNN), then the count.  A file
+//! aren't followed and special files aren't opened.  Each entry changed is
+//! named (`Walked::report`; bytes outside printable ASCII as \xNN).  A file
 //! system that keeps no inode flags (the ioctl's ENOTTY, EOPNOTSUPP,
-//! EINVAL) has none to clear.  Anything else that fails is an error,
-//! `bko-holt clear-restricting-flags: ...`, exit status 1, once the rest
-//! is done.  Linux only (btrfs).
+//! EINVAL) has none to clear.  Anything else that fails is an error, once the
+//! rest is done.  Linux only (btrfs).
 
 use std::fs::{File, FileType, Metadata};
 use std::io;
@@ -375,40 +372,19 @@ impl Flags for Kernel {
     }
 }
 
-/// `bko-holt clear-restricting-flags DIR`.
-pub fn main(args: &[String]) -> u8 {
-    let [dir] = args else {
-        eprintln!("usage: bko-holt clear-restricting-flags DIR");
-        return 2;
-    };
-    let w = match clear_tree(Path::new(dir), &mut Kernel) {
-        Ok(w) => w,
-        Err(e) => {
-            eprintln!("bko-holt clear-restricting-flags: {e}");
-            return 1;
-        }
-    };
-    for (rel, fl) in &w.cleared {
-        println!("clear-restricting-flags: {}: {}", show(rel), letters(*fl));
+impl Walked {
+    /// What it changed, a line for each entry, for the log.
+    pub fn report(&self) -> Vec<String> {
+        let cleared = self.cleared.iter();
+        let cleared =
+            cleared.map(|(p, f)| format!("{}: its flags taken off: {}", show(p), letters(*f)));
+        let unstuck = self.unstuck.iter();
+        let unstuck = unstuck.map(|p| format!("{}: its sticky bit taken off", show(p)));
+        let removed = self.removed.iter().map(|p| {
+            format!("{}: removed, the empty directory btrfs has in a snapshot where a subvolume is nested", show(p))
+        });
+        cleared.chain(unstuck).chain(removed).collect()
     }
-    for rel in &w.unstuck {
-        println!("clear-restricting-flags: {}: t", show(rel));
-    }
-    for rel in &w.removed {
-        println!(
-            "clear-restricting-flags: {}: removed, the empty directory btrfs has in a snapshot where a subvolume is nested",
-            show(rel)
-        );
-    }
-    println!(
-        "clear-restricting-flags: {dir}: {} of {} entries were immutable or append-only, now neither, for the exact restore to give back as its snapshot has them",
-        w.cleared.len(),
-        w.seen
-    );
-    for e in &w.errors {
-        eprintln!("bko-holt clear-restricting-flags: {e}");
-    }
-    u8::from(!w.errors.is_empty())
 }
 
 #[cfg(test)]
@@ -733,10 +709,9 @@ mod tests {
             Err(e) => panic!("{e}"),
         }
         let before = std::fs::metadata(d.join("sub/f")).unwrap().ctime_nsec();
-        assert_eq!(main(&[]), 2);
-        assert_eq!(main(&["a".into(), "b".into()]), 2);
-        assert_eq!(main(&[d.join("gone").to_string_lossy().into_owned()]), 1);
-        assert_eq!(main(&[d.to_string_lossy().into_owned()]), 0);
+        assert!(clear_tree(&d.join("gone"), &mut Kernel).is_err());
+        let w = clear_tree(&d, &mut Kernel).unwrap();
+        assert_eq!((w.report(), w.errors), (vec![], vec![]));
         assert_eq!(
             std::fs::metadata(d.join("sub/f")).unwrap().ctime_nsec(),
             before

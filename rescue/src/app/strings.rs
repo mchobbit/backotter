@@ -1966,16 +1966,19 @@ pub fn done_title(name: &str) -> String {
 pub fn done_title_missing(name: &str) -> String {
     format!("{name} is restored, but not all its snapshots")
 }
-/// Done where N btrfs snapshots aren't there, or not wholly; their names are
-/// among the warnings.  WIPED: the passwords are.
+/// Done where N btrfs snapshots aren't there, or aren't all they were; what each
+/// lacks is among the warnings.  WIPED: the passwords are.
 pub fn snapshots_missing(n: usize, wiped: bool) -> String {
-    let (are, them) = if n == 1 { ("A btrfs snapshot is", "it") } else { ("Some btrfs snapshots are", "them") };
+    let (were, them) = if n == 1 { ("A btrfs snapshot wasn't".to_string(), "it") } else { (format!("{n} btrfs snapshots weren't"), "them") };
     let ask = if wiped { ", and asks for the backup's password again" } else { "" };
-    format!("The system itself is complete.  {are} missing (see the warnings), but the backup still has {them}: Try again, before a restart, restores {them}{ask}.")
+    format!("The system itself is complete.  {were} restored completely, but the backup still has {them}: Try again, before a restart, restores {them}{ask}.")
 }
+/// After the warnings, where one of them names what is left of a snapshot
+/// (bko-holt's own words, load/late.rs).
+pub const SNAPSHOT_KEPT: &str = "A name that starts with .bko-holt-unfinished is in the top level of the btrfs: if the system doesn't show that, mount the btrfs with -o subvolid=5.  It takes up space.  You may delete it, with btrfs subvolume delete.";
 /// Try again for those, which bko-holt's status can't go on to: WHY.
 pub fn snapshots_no_go(why: &str) -> String {
-    format!("The snapshots that are missing can't be restored in this session: {why}.  The system itself is complete, and the backup still has them.")
+    format!("Those snapshots can't be restored in this session: {why}.  The system itself is complete, and the backup still has them.")
 }
 pub fn dry_done_title(name: &str) -> String {
     format!("The dry run of {name} is done")

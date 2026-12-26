@@ -2176,11 +2176,11 @@ fn shared_snapshots_whatever_the_stage() {
     let r = text(
         built_from(&j, &["--repo", "/r", "--snapshot", "latest:/mnt/src"]).stage(Stage::Restore),
     );
-    assert!(r.contains("latest:/mnt/src/.snapshots/2/snapshot "), "{r}");
     assert!(
-        r.contains(&format!(" /mnt/src {RUN_DIR}/btrfs/")),
+        r.contains(" --from latest:/mnt/src/.snapshots/2/snapshot "),
         "{r}"
     );
+    assert!(r.contains(" --clone-at /mnt/src --clone-from @/"), "{r}");
 }
 
 /// A layout's btrfs UUID is one word under `RUN_DIR/btrfs` in every
@@ -2239,7 +2239,7 @@ fn btrfs_top_stays_under_run_dir() {
         built_from(&j, &["--repo", "/r", "--snapshot", "latest:/mnt/src"]).stage(Stage::Restore),
     );
     assert!(
-        r.contains(&format!(" /mnt/src {safe}/")) && !outside(&r),
+        r.contains(&format!(" make {safe} @/.snapshots/2/snapshot ")) && !outside(&r),
         "{r}"
     );
 }
@@ -6849,22 +6849,98 @@ esac"#
     );
     let stat = r#"[ "$1 $2" = "-c %i" ] || exec /usr/bin/stat "$@"
 case $(/usr/bin/stat -c %a "$3") in 1755) echo 256 ;; 555) echo 2 ;; ?*) echo 999 ;; esac"#;
-    let unflag = format!("{step}\nfind \"$2\" -type d -perm 555 -exec rm -rf {{}} +");
     // The backup has every directory but "gone".
     let archiver = format!("{step}\nfor to; do :; done\nrmdir \"$to/gone\" 2>/dev/null || :");
     let programs = [
         ("btrfs", btrfs),
         ("stat", stat.into()),
         ("rustic-bko", archiver),
-        ("bko-holt-fake", unflag),
     ];
     fakes(t, &programs)
+}
+
+/// The same for load/snapshots.rs.
+struct ShBtrfs<'a> {
+    /// With `left`, `run` and `tmp` in it.
+    dir: &'a std::path::Path,
+    bin: &'a str,
+    said: std::cell::RefCell<String>,
+}
+
+impl ShBtrfs<'_> {
+    fn step(&self, what: &str) -> std::io::Result<()> {
+        let left = self.dir.join("left");
+        let n: usize = std::fs::read_to_string(&left)?.trim().parse().unwrap();
+        std::fs::write(&left, n.saturating_sub(1).to_string())?;
+        if n == 1 {
+            return Err(std::io::Error::other(format!("cut off: {what}")));
+        }
+        Ok(())
+    }
+
+    fn output(&self, argv: &[&str]) -> (bool, String) {
+        let script: Vec<String> = argv.iter().map(|a| shell_quote(a)).collect();
+        let o = run_script(
+            &script.join(" "),
+            self.bin,
+            self.dir,
+            &self.dir.join("tmp"),
+            None,
+        );
+        let all = [o.stdout, o.stderr].concat();
+        (o.status.success(), String::from_utf8_lossy(&all).into())
+    }
+}
+
+impl snapshots::Host for ShBtrfs<'_> {
+    fn run(&self, argv: &[&str]) -> Result<u8, String> {
+        let (ok, said) = self.output(argv);
+        self.warn(&said);
+        Ok(u8::from(!ok))
+    }
+
+    fn ask(&self, argv: &[&str]) -> Result<(bool, String), String> {
+        Ok(self.output(argv))
+    }
+
+    fn is_sub(&self, p: &std::path::Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(p).is_ok_and(|m| m.mode() & 0o7777 == 0o1755)
+    }
+
+    fn rename(&self, from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+        self.step("rename")?;
+        std::fs::rename(from, to)
+    }
+
+    fn clear(&self, p: &std::path::Path) -> Result<crate::load::unflag::Walked, String> {
+        self.step("clear").map_err(|e| e.to_string())?;
+        let stubs = [
+            "-type", "d", "-perm", "555", "-exec", "rm", "-rf", "{}", "+",
+        ];
+        self.output(&[&["find", &p.to_string_lossy()], &stubs[..]].concat());
+        Ok(crate::load::unflag::Walked::default())
+    }
+
+    fn run_dir(&self) -> std::path::PathBuf {
+        self.dir.join("run")
+    }
+
+    fn state(&self) -> Option<String> {
+        None
+    }
+
+    fn say(&self, _: &str) {}
+
+    fn warn(&self, text: &str) {
+        *self.said.borrow_mut() += &format!("{text}\n");
+    }
 }
 
 /// QA 23: a subvolume nested in a shared snapshot, below where what that is
 /// a snapshot of has one nested, and a shared snapshot that goes there
 /// itself: the empty directory btrfs leaves is in nobody's way.  The commands
-/// are run by sh, and run again after each of the restore's failed once.
+/// are run, and run again after each of the restore's failed once.
 #[test]
 fn a_subvolume_nested_in_a_shared_snapshot_finds_its_place() {
     // As Docker's btrfs driver names its own.
@@ -6919,7 +6995,6 @@ fn a_subvolume_nested_in_a_shared_snapshot_finds_its_place() {
         Some(rest) => format!("@/.snapshots/{}/snapshot{rest}", &p[..1]),
         None => p.to_string(),
     };
-    let exe = std::env::current_exe().unwrap().display().to_string();
     for (what, made) in cases {
         let root = slot(if made.contains('9') { "9" } else { "@" });
         let made = made.split(' ').map(|s| {
@@ -6939,10 +7014,7 @@ fn a_subvolume_nested_in_a_shared_snapshot_finds_its_place() {
 
         let t = crate::testutil::TempDir::new("shared-nested");
         let d = t.path().display().to_string();
-        let here = |s: &str| {
-            let s = s.replace(&exe, "bko-holt-fake");
-            s.replace(RUN_DIR, &format!("{d}/run"))
-        };
+        let here = |s: &str| s.replace(RUN_DIR, &format!("{d}/run"));
         for a in b
             .stages
             .iter()
@@ -6952,15 +7024,13 @@ fn a_subvolume_nested_in_a_shared_snapshot_finds_its_place() {
             assert!(a.len() < 128 << 10, "{what}: {} bytes: {a:.80}", a.len());
         }
         // Where the shared snapshots go.
-        let is_made = |c: &&Cmd| {
-            c.why
-                .as_ref()
-                .is_some_and(|w| w.contains(": a snapshot of "))
-        };
-        let places = restore.iter().filter(is_made).map(|c| here(&c.argv[6]));
-        let places: Vec<String> = places.collect();
+        let is_made = |c: &&Cmd| c.argv.get(2).is_some_and(|v| v == "make");
+        let places = restore.iter().filter(is_made);
+        let places: Vec<String> = places
+            .map(|c| here(&format!("{top}/{}", c.argv[4])))
+            .collect();
         let script = |cmds: &[Cmd]| format!("set -e\n{}", here(&text(cmds)));
-        let (format, restore, top) = (script(&format), script(restore), here(&top));
+        let (format, top) = (script(&format), here(&top));
         let bin = sh_btrfs(t.path());
         let (tmp, left) = (t.path().join("tmp"), t.path().join("left"));
         let file = t.path().join("script");
@@ -6971,14 +7041,36 @@ fn a_subvolume_nested_in_a_shared_snapshot_finds_its_place() {
             let said = String::from_utf8_lossy(&out.stderr).into_owned();
             (out.status.success(), said)
         };
-        let restored = |cut| {
+        let restored = |cut: usize| {
             // The main restore makes a directory in each's place.
             for p in &places {
                 if let Err(e) = std::fs::create_dir_all(p) {
                     return (false, format!("{p}: {e}"));
                 }
             }
-            run(&restore, cut)
+            std::fs::write(&left, cut.to_string()).unwrap();
+            for c in restore {
+                let (ok, said) = if c.argv[1] == snapshots::VERB {
+                    let args: Vec<String> = c.argv[2..].iter().map(|a| here(a)).collect();
+                    let on = ShBtrfs {
+                        dir: t.path(),
+                        bin: &bin,
+                        said: std::cell::RefCell::default(),
+                    };
+                    let ok = snapshots::run(&args, &on) == 0;
+                    (ok, on.said.into_inner())
+                } else {
+                    let cut = std::fs::read_to_string(&left).unwrap();
+                    run(
+                        &script(std::slice::from_ref(c)),
+                        cut.trim().parse().unwrap(),
+                    )
+                };
+                if !ok {
+                    return (false, format!("{}: {said}", c.shell()));
+                }
+            }
+            (true, String::new())
         };
         let mut want: Vec<&str> = subs.iter().map(|s| s.1.as_str()).collect();
         want.sort_unstable();
@@ -6999,7 +7091,7 @@ fn a_subvolume_nested_in_a_shared_snapshot_finds_its_place() {
                 }
                 (ok, e) = restored(0);
             }
-            assert!(ok, "{what}, cut {cut}: {e}\n{restore}");
+            assert!(ok, "{what}, cut {cut}: {e}\n{}", text(restore));
             let there = run_script(&find, "", t.path(), &tmp, None).stdout;
             let there = String::from_utf8(there).unwrap();
             assert_eq!(there.lines().collect::<Vec<_>>(), want, "{what}, cut {cut}");

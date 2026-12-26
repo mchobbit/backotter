@@ -2097,7 +2097,9 @@ reverse-video space: the bar is reverse-video spaces in every profile
 - `end` with exit 7, or its `snapshots_missing` (btrfs-snapshots.md, "When a
   snapshot fails"): the title says "lovelace is restored, but not all its
   snapshots", the warnings name them, and the text says that the system itself
-  is complete and that the backup still has them.  < Try again > runs the
+  is complete, how many weren't restored completely, and that the backup still
+  has them.  One that the backup hasn't got is only a warning.  If something was
+  left of one, < Warnings > says how to get to it.  < Try again > runs the
   stages that `status` gives; it asks for the backup's password again, as the
   secrets are gone by then.
 - A dry run's Done ("The dry run of lovelace is done") says "Nothing was

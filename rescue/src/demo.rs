@@ -1072,8 +1072,10 @@ pub struct Follow {
     pub restart_next: Option<Clean>,
     pub failed: Option<Failure>,
     /// A `failed` event with the code `snapshots_failed`: the system is
-    /// restored, but these btrfs snapshots of it aren't.
+    /// restored, but these btrfs snapshots of it aren't, or not completely.
     pub missing: Option<Vec<Warning>>,
+    /// Of one of them something was left under another name (`kept_as`).
+    pub kept: bool,
     /// A `problems` event's codes and texts: nothing ran.
     pub problems: Option<Vec<(Clean, Clean)>>,
     pub refusal: Option<Refusal>,
@@ -1465,7 +1467,11 @@ impl Follow {
             // Every stage is through all the same.
             "failed" if v.get_str("code") == Some("snapshots_failed") => {
                 let of = |x: &Value| Warning { cmd: true, text: Clean::line(x.get_str("text").unwrap_or("?"), cap::PROBLEM) };
-                self.missing = Some(v.arr_at(&["missing"]).iter().take(MISSING_MAX).map(of).collect());
+                // (The backup hasn't got the others: a warning said so.)
+                let is_one = |x: &&Value| x.get_str("state") != Some("not-in-backup");
+                let all = v.arr_at(&["missing"]).iter().filter(is_one).take(MISSING_MAX);
+                self.kept = all.clone().any(|x| x.get_str("kept_as").is_some());
+                self.missing = Some(all.map(of).collect());
             }
             "failed" => {
                 let text = Clean::text(v.get_str("text").unwrap_or("(no text)"), cap::PROBLEM);

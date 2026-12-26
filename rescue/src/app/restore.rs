@@ -294,8 +294,10 @@ impl Run {
 pub(crate) struct Warned {
     n: usize,
     kept: Vec<Warning>,
-    /// The snapshots the last run that restores left out.
+    /// The snapshots the last run that restores left out, and whether it left
+    /// something of one.
     missing: Vec<Warning>,
+    has_kept: bool,
 }
 
 impl Warned {
@@ -313,6 +315,7 @@ impl Warned {
         let restores = f.stages.iter().any(|x| x.name.as_str() == "restore" && x.state == State::Done);
         if restores || f.missing.is_some() {
             self.missing = f.missing.clone().unwrap_or_default();
+            self.has_kept = f.kept;
         }
     }
 
@@ -367,6 +370,10 @@ impl Warned {
         if more > 0 {
             t.push('\n');
             t.push_str(&s::warned_more(more));
+        }
+        if self.has_kept {
+            t.push_str("\n\n");
+            t.push_str(s::SNAPSHOT_KEPT);
         }
         Clean::text(&t, usize::MAX).lines()
     }

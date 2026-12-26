@@ -574,7 +574,7 @@ live on.
   share their extents; quotas go on after them
   (docs/design/btrfs-snapshots.md; `--btrfs-snapshots copy` restores each in
   full instead).  So does a snapshot with a mount of its own, which `restore`
-  then mounts.  One that fails is left out and named, and the run ends with 1,
+  then mounts.  One that fails is left out and named, and the run ends with 7,
   but the live system is restored.  Timeshift's snapshots (`timeshift-btrfs/snapshots/NAME/@*`
   at the top level, where no mount reaches them: BigLinux,
   docs/design/biglinux.md) are outside the backup, so they are not made

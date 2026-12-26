@@ -812,20 +812,27 @@ def unmounted():
         "passphrase, wiped: Try again runs nothing (audit review P-1's neighbour).\n")
 
 
-# What bko-holt says of two btrfs snapshots it couldn't restore.
+# What bko-holt says of two btrfs snapshots it couldn't restore: its own words
+# (holt/src/load/late.rs, and exec.rs's missing_text), which demo-test.py checks.
+GONE = "deleted beside it, so that snapper doesn't list it: "
 MISSING = [
-    ("@snapshots/7/snapshot", "rustic-bko failed (exit status: 1): the pack 3f0a is damaged", ".bko-holt-unfinished-271",
-     "@snapshots/7/snapshot: failed: rustic-bko failed (exit status: 1): the pack 3f0a is damaged; what there is of it is .bko-holt-unfinished-271, at the top level"),
-    ("@snapshots/9/snapshot", "no room", None, "@snapshots/9/snapshot: skipped, no room"),
+    ("@snapshots/7/snapshot", "the pack 3f0a is damaged", ".bko-holt-unfinished-271",
+     "@snapshots/7/snapshot: failed: the pack 3f0a is damaged; what could be restored is in .bko-holt-unfinished-271; " + GONE + "/.snapshots/7/info.xml"),
+    ("@snapshots/9/snapshot", "no room", None, "@snapshots/9/snapshot: skipped, no room; " + GONE + "/.snapshots/9/info.xml"),
 ]
+MISSING_COUNT = "2 of 9 btrfs snapshots weren't restored completely"
+HOW_KEPT = ("A name that starts with .bko-holt-unfinished is in the top level of the btrfs: if the system doesn't show that, mount the btrfs with -o subvolid=5.  It takes up space.  You may delete it, with btrfs subvolume delete.")
+AGAIN = ("They are still in the backup.  To try them again, while this system stays on: --only open (where the disks are encrypted, "
+         "or hold LVM, RAID or a pool), then this load again with --through close.  It keeps the snapshots that are whole.")
 
 
 def missing_list():
     """MISSING as `failed.missing` and status have it."""
     out = []
-    for path, _, _, text in MISSING:
+    for path, _, kept, text in MISSING:
         at = "/." + path[1:]
-        out.append({"path": path, "at": at, "gone": [os.path.dirname(at) + "/" + f for f in ("info.xml", "grub-snapshot.cfg")], "text": text})
+        out.append({"path": path, "state": "incomplete", "at": at, "gone": [os.path.dirname(at) + "/info.xml"], "kept_as": kept,
+                    "kept_at": None, "text": text})
     return out
 
 
@@ -844,9 +851,9 @@ def lacks_snapshots(events):
         else:
             out.append(e)
     missing = missing_list()
-    text = "the system is restored and complete, but 2 of its 9 btrfs snapshots aren't, or not wholly:\n" + "".join("  %s\n" % m[3] for m in MISSING)
+    text = "the system is restored and complete, but %s:\n%s%s\n%s" % (MISSING_COUNT, "".join("  %s\n" % m[3] for m in MISSING), HOW_KEPT, AGAIN)
     out.append({"event": "failed", "stage": "restore", "n": None, "code": "snapshots_failed", "program": None, "argv": None, "status": None,
-                "signal": None, "text": text + "They are still in the backup.", "tail": [], "log": "/run/bko-holt/log/load.log", "missing": missing})
+                "signal": None, "text": text, "tail": [], "log": "/run/bko-holt/log/load.log", "missing": missing})
     return out + [dict(events[-1], exit=7, snapshots_missing=len(missing))]
 
 
@@ -859,11 +866,11 @@ def snapshots():
     restore_base(scen)
     write(scen, "20-restore", load("close", KEY, MAPS, 2, commit=True), exit=7,
           events=stream(lacks_snapshots(with_wipe(whole_run())), "Built: the whole run, two btrfs snapshots of it missing (end 7)."),
-          stderr="bko-holt load: WARNING: the system is restored and complete, but 2 of its 9 btrfs snapshots aren't, or not wholly:\n")
+          stderr="bko-holt load: WARNING: the system is restored and complete, but %s:\n" % MISSING_COUNT)
     st = reboot_status()
     for r in st["stages"]:
         if r["name"] == "restore":
-            r.update(state="partly", why="2 of 9 btrfs snapshots are missing: " + ", ".join(m[0] for m in MISSING))
+            r.update(state="partly", why=MISSING_COUNT + ": " + ", ".join(m[0] for m in MISSING))
     st.update(next="mount", all_done=False, snapshots_missing=missing_list())
     st["marks"] = {"partitioned": ["vdb", "vdc"], "restore_started": True, "restore_complete": True, "boot": True}
     for t in st["targets"]:

@@ -7,13 +7,13 @@
   │   [x] Finish                                       in 0 s                │  
   │                                                                          │  
   │ There were 4 warnings (Warnings shows more):                             │  
-  │   - @snapshots/7/snapshot: failed: rustic-bko failed (exit status: 1):   │  
-  │     the pack 3f0a is damaged; what there is of it is                     │  
-  │     .bko-holt-unfinished-271, at the top level                           │  
+  │   - @snapshots/7/snapshot: failed: the pack 3f0a is damaged; what could  │  
+  │     be restored is in .bko-holt-unfinished-271; deleted beside it, so    │  
+  │     that snapper doesn't list it: /.snapshots/7/info.xml                 │  
   │                                                                          │  
-  │ The system itself is complete.  Some btrfs snapshots are missing (see    │  
-  │ the warnings), but the backup still has them: Try again, before a        │  
-  │ restart, restores them, and asks for the backup's password again.        │  
+  │ The system itself is complete.  2 btrfs snapshots weren't restored       │  
+  │ completely, but the backup still has them: Try again, before a restart,  │  
+  │ restores them, and asks for the backup's password again.                 │  
   │                                                                          │  
   │ The log is on the stick, in lovelace's folder.                           │  
   │                                                                          │  
@@ -61,13 +61,13 @@ s 0;40
   |   [x] Finish                                       in 0 s                |  
   |                                                                          |  
   | There were 4 warnings (Warnings shows more):                             |  
-  |   - @snapshots/7/snapshot: failed: rustic-bko failed (exit status: 1):   |  
-  |     the pack 3f0a is damaged; what there is of it is                     |  
-  |     .bko-holt-unfinished-271, at the top level                           |  
+  |   - @snapshots/7/snapshot: failed: the pack 3f0a is damaged; what could  |  
+  |     be restored is in .bko-holt-unfinished-271; deleted beside it, so    |  
+  |     that snapper doesn't list it: /.snapshots/7/info.xml                 |  
   |                                                                          |  
-  | The system itself is complete.  Some btrfs snapshots are missing (see    |  
-  | the warnings), but the backup still has them: Try again, before a        |  
-  | restart, restores them, and asks for the backup's password again.        |  
+  | The system itself is complete.  2 btrfs snapshots weren't restored       |  
+  | completely, but the backup still has them: Try again, before a restart,  |  
+  | restores them, and asks for the backup's password again.                 |  
   |                                                                          |  
   | The log is on the stick, in lovelace's folder.                           |  
   |                                                                          |  

@@ -112,11 +112,12 @@ if problems:
     sys.exit(4)
 # Snapshots the restore stage couldn't make (exit 7), as load has them.
 lacks = json.load(open(T + "/lacks")) if os.path.exists(T + "/lacks") else []
+failed = [x for x in lacks if x.get("state") != "not-in-backup"]
 if only == "status" and "--json" in a:
-    print(json.dumps({"format": "bko-holt-status", "snapshots_missing": lacks}))
+    print(json.dumps({"format": "bko-holt-status", "snapshots_missing": [] if os.path.exists(T + "/unnamed") else lacks}))
 elif only == "status":
-    print("close      done" if lacks and not d["mounted"] else "close      to do")
-    print("next: mount" if lacks else "next: nothing; every stage is done")
+    print("close      done" if failed and not d["mounted"] else "close      to do")
+    print("next: mount" if failed else "next: nothing; every stage is done")
 if not commit or only == "status":
     if only == "partition":
         print("# ---- partition ----\n" + d["partition_plan"])
@@ -154,10 +155,10 @@ for s in todo:
             rc = 1
             break
         d["holds"] = "a whole restore"
-        rc = 7 if lacks else 0
+        rc = 7 if failed else 0
     elif s == "close":
         d.update(open=False, mounted=False)
-        rc = 7 if through and lacks and not os.path.exists(T + "/close-fails") else 1 if os.path.exists(T + "/close-fails") else 0
+        rc = 7 if through and failed and not os.path.exists(T + "/close-fails") else 1 if os.path.exists(T + "/close-fails") else 0
 json.dump(d, open(P, "w"))
 sys.exit(rc)
 '''
@@ -309,7 +310,7 @@ WORK={t}/work LOG={t}/work/run.log BIN={t}/holt STACKSPY={BIN}/bko-stick-stacks 
 STEP=starting RESULT=FAIL REASON= DRY={'yes' if dry else 'no'} ERASING=no LOADED=no REDO=no TO_MENU=no BK_MNT=no OWN_MNT=no PW_OURS=no
 ANY=no BKPART=p4 BKDISK= STICK=sdz MID=m MREL=m HOST=h OS=Deepin SNAP_ID=1 SNAP_WHEN=now SNAP_BYTES=1 SNAPARG=1:/
 PARTIAL_N= HEALED=no BUILT_DEGRADED=no ROOTMETA=no ONLY_DISK=yes REPO=/r PW=/p LAYOUT={t}/run/layout.json
-DEG_LINES=() TOKENS=() KEYSAID=() OTHER=() EXCLUDED=() DISKS=() SRCS=(vda) TARGETS=(vdb) LEAVE_OUT=() LEFT_IMGS=() ACCEPT=() ACC_WORDS=() ACC_HOW=() LUKSDEF=() LACKING=() nh={2 if kept else 0}
+DEG_LINES=() TOKENS=() KEYSAID=() OTHER=() EXCLUDED=() DISKS=() SRCS=(vda) TARGETS=(vdb) LEAVE_OUT=() LEFT_IMGS=() ACCEPT=() ACC_WORDS=() ACC_HOW=() LUKSDEF=() LACKING=() UNNAMED=no nh={2 if kept else 0}
 LOAD=("$BIN/bko-holt" load "$LAYOUT" --map vda=/dev/vdb --erase /dev/vdb --only-disk vdb)
 {own}
 snap_text() {{ :; }}
@@ -318,8 +319,9 @@ meta_compare() {{ cp "$7" {t}/compared-without 2>/dev/null; [[ ! -e {t}/differs 
 trap finish EXIT
 {lines(STICK, 'step "planning the restore"')}""", answer + "\n" if answer else "")
 
-    FIRST = [PLAN, RESTORE_W, CLOSE_W, STATUS]
-    AGAIN = [PLAN, PART, PART_W, RESTORE_W, CLOSE_W, STATUS]
+    ASKS = STATUS + " --json"       # whether snapshots are missing
+    FIRST = [PLAN, RESTORE_W, ASKS, CLOSE_W, STATUS]
+    AGAIN = [PLAN, PART, PART_W, RESTORE_W, ASKS, CLOSE_W, STATUS]
     EARLIER = "A restore from earlier in this boot, finished or not, is on them."
 
     def test_first_run_as_before(self):
@@ -357,9 +359,46 @@ trap finish EXIT
     LACKS = [{"path": "/.bko-holt/btrfs/U/.snapshots/7/snapshot", "at": "/.snapshots/7/snapshot", "gone": ["/.snapshots/7/info.xml"],
               "text": "the btrfs snapshot @/.snapshots/7/snapshot"},
              {"path": "/.bko-holt/btrfs/U/@old", "at": None, "gone": [], "text": "the btrfs snapshot @old\nin two lines"}]
+    # One that the backup hasn't got.
+    ABSENT = {"path": "@old", "state": "not-in-backup", "at": "/old", "gone": ["/info.xml"], "text": "@old: the backup hasn't got it"}
 
-    def lacks(self):
-        (self.t / "lacks").write_text(json.dumps(self.LACKS))
+    def lacks(self, lacks=None):
+        (self.t / "lacks").write_text(json.dumps(lacks or self.LACKS))
+
+    def test_a_snapshot_that_the_backup_hasnt_got(self):
+        """No failure of load's (exit 0), but the tree lacks the file beside it that was
+        in the backup: the comparison is told."""
+        self.lacks([self.ABSENT])
+        r, load = self.go()
+        self.assertEqual((r.returncode, load), (0, self.FIRST), r.stdout + r.stderr)
+        self.assertIn("RESULT: PASS", r.stdout)
+        self.assertEqual(json.loads((self.t / "compared-without").read_text())["snapshots_missing"], [self.ABSENT])
+        # Beside one that failed: only that one is named as such.
+        self.lacks([self.ABSENT, self.LACKS[0]])
+        r, _ = self.go()
+        self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+        self.assertNotIn(self.ABSENT["text"], (self.t / "work" / "RESULT").read_text())
+
+    def test_missing_snapshots_that_status_cant_name(self):
+        """What the comparison finds then may be theirs: no failed check, but said."""
+        self.lacks()
+        for f in ("unnamed", "differs"):
+            (self.t / f).write_text("")
+        r, load = self.go()
+        self.assertEqual((r.returncode, load[-1]), (5, STATUS), r.stdout + r.stderr)
+        self.assertIn("compare-unexpected.txt", r.stdout)
+        self.assertIn("can't tell", r.stdout)
+
+    def test_when_another_try_erases_the_finished_system(self):
+        """The same boot, and nothing that load has to make again: it goes on.  Else the
+        restore starts over, and that is said."""
+        self.lacks()
+        for kept in (False, True):
+            self.disk(kept=kept, table=True, recorded=False, holds="the old system")
+            r, _ = self.go()
+            self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+            self.assertIn("erases the finished system too, and starts over", r.stdout)
+            self.assertEqual("before this PC restarts" in r.stdout, not kept, r.stdout)
 
     def test_missing_snapshots_dont_stop_boot(self):
         """Load's exit 7 (docs/design/btrfs-snapshots.md): the live system is
@@ -441,7 +480,7 @@ trap finish EXIT
             self.disk(another=True)
             r, load = self.go()
             self.assertEqual((r.returncode, load),
-                             (0, [PLAN, RESTORE_W, JSON, LET_GO, PART_W, RESTORE_W, CLOSE_W, STATUS]),
+                             (0, [PLAN, RESTORE_W, JSON, LET_GO, PART_W, RESTORE_W, self.ASKS, CLOSE_W, STATUS]),
                              r.stdout + r.stderr)
             self.assertEqual((self.disk()["holds"], self.disk()["another"]), ("a whole restore", False))
 
@@ -476,7 +515,7 @@ class Bs1(Base):
         return self.bash(f"""set -uo pipefail
 ATTEMPT={t}/work LOG={t}/work/restore.log RUN={t}/run BIN={t}/holt HERE={t} STEP=starting
 FREEBSD= FIT= REFORMAT=() ONLY_DISK=yes PLAN_ONLY={'yes' if plan_only else 'no'} WIPED=no ERASE=SER1
-LACKING=() LOAD_WIPES={'yes' if load_wipes else 'no'} RUNDIR={t}/rundir HOLT_RUN={t}/holt-run
+LACKING=() UNNAMED=no LOAD_WIPES={'yes' if load_wipes else 'no'} RUNDIR={t}/rundir HOLT_RUN={t}/holt-run
 REPO=/r SNAP=/ disk=vdb drive=sdz stick=sdz bystanders=
 layout_is_uefi() {{ return 1; }}
 layout_keys() {{ :; }}
@@ -493,8 +532,9 @@ echo "WIPED=$WIPED"
         """What load's close leaves: nothing open (its boot stage aside)."""
         self.disk(open=False, mounted=False)
 
-    FIRST = [PLAN, RESTORE_W]
-    AGAIN = [PLAN, PART, PART_W, RESTORE_W]
+    ASKS = STATUS + " --json"
+    FIRST = [PLAN, RESTORE_W, ASKS]
+    AGAIN = [PLAN, PART, PART_W, RESTORE_W, ASKS]
     WIPES = ["wipefs --all /dev/vdb1", "wipefs --all /dev/vdb"]
 
     def wipes(self):
@@ -510,7 +550,7 @@ echo "WIPED=$WIPED"
     def test_copy_fails_then_again(self):
         self.fail_copy()
         r, load = self.go()
-        self.assertEqual((r.returncode, load), (1, self.FIRST), r.stdout + r.stderr)
+        self.assertEqual((r.returncode, load), (1, [PLAN, RESTORE_W]), r.stdout + r.stderr)
         self.let_go()
         r, load = self.go()
         self.assertEqual((r.returncode, load, self.wipes()), (0, self.AGAIN, self.WIPES), r.stdout + r.stderr)
@@ -555,7 +595,7 @@ echo "WIPED=$WIPED"
             self.disk(kept=kept, table=True, recorded=False, holds="the old system")
             r, load = self.go(load_wipes=True)
             # (The disk holds a system and load has no record of it: --erase wipes it.)
-            self.assertEqual((r.returncode, load, self.wipes()), (0, [PLAN, "--json", RESTORE_W], []), r.stdout + r.stderr)
+            self.assertEqual((r.returncode, load, self.wipes()), (0, [PLAN, "--json", RESTORE_W, self.ASKS], []), r.stdout + r.stderr)
             self.assertIn("WIPED=yes", r.stdout)
             self.let_go()
 
@@ -601,7 +641,7 @@ echo "WIPED=$WIPED"
         self.assertEqual((r.returncode, load), (1, self.AGAIN), r.stdout + r.stderr)
         self.assertIn("its log doesn't show /dev/vdb zeroed", r.stdout)
 
-    REMADE = [PLAN, "--json", PART, PART_W, RESTORE_W]
+    REMADE = [PLAN, "--json", PART, PART_W, RESTORE_W, ASKS]
 
     def keys_left(self):
         """The --json plan's private key copies left in RUNDIR."""
@@ -743,6 +783,22 @@ class Words(Base):
         self.assertEqual(function(STICK, "kept_refusal"), function(BS1_RESTORE, "kept_refusal"))
         for n in ("load_through", "lacking", "load_ended", "lacking_removed"):
             self.assertEqual(function(LIB, n), function(BS1_COMMON, n))
+
+    def test_lacking_removed(self):
+        """Of rustic-bko diff's lines, those of a snapshot that failed: what the
+        restored tree lacks, and what is kept of it; no other path."""
+        doc, diff = self.t / "lacking.json", self.t / "diff.txt"
+        doc.write_text(json.dumps({"snapshots_missing": [
+            {"path": "@s/7", "state": "incomplete", "at": "/s/7", "gone": ["/i/7.xml"], "kept_at": "/top/.bko-holt-unfinished-7", "text": "t"},
+            {"path": "@s/8", "state": "not-in-backup", "at": "/s/8", "gone": ["/i/8.xml"], "kept_at": None, "text": "t"}]}))
+        ours = ['-    "s/7"', '-    "s/7/etc/a b"', '-    "i/7.xml"', '-    "i/8.xml"',
+                '+    "top/.bko-holt-unfinished-7"', '+    "top/.bko-holt-unfinished-7/etc"']
+        others = ['-    "s/70"', '+    "top/x"', 'M    "s/7/etc"', '-    "etc/s/7"', "Others: 1 new, 2 removed"]
+        diff.write_text("\n".join(ours + others) + "\n")
+        text = function(LIB, "lacking") + function(LIB, "lacking_removed")
+        for f, want in ((doc, len(ours)), (self.t / "none.json", 0)):
+            r, _ = self.bash(text + f'lacking_removed "{f}" "{diff}"\n')
+            self.assertEqual((r.returncode, r.stdout), (0, f"{want}\n"), r.stderr)
 
     def test_no_script_stops_at_missing_snapshots(self):
         """Load's exit 7 isn't a failure to stop at, after either stage: each

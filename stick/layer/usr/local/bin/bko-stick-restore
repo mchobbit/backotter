@@ -1670,7 +1670,15 @@ sys.exit("other_snapshot" not in codes or not codes <= {"other_snapshot", "remak
 lacking_words() {
     local x
     for x in "${LACKING[@]}"; do say "  $x"; done
-    say "They are still in the backup.  To try once more, run the restore again."
+    say "They are still in the backup."
+    [[ $RESULT == PARTIAL ]] || return 0
+    # Load goes on only where it finds all as it left it: in this boot, with
+    # nothing that it would have to make again (a closed container).
+    if [[ $nh -eq 0 ]] && grep -q '^next: mount' "$WORK/status.txt"; then
+        say "To try them once more, run the restore again before this PC restarts: it asks before it erases, as before, but keeps the finished system and restores only them.  After a restart it erases the finished system too, and starts over."
+    else
+        say "To try them once more, run the restore again: it erases the finished system too, and starts over."
+    fi
 }
 
 finish() {
@@ -2571,9 +2579,11 @@ tee -p -a "$LOG" <"$WORK/status.txt"
     die "the disks don't match the layout (bko-holt load --only status, exit $rc: status.txt)"
 
 # D8's verdict, now that the boot loader is set up as well.
+UNSURE=
 case $crc in
     0) ;;
-    1) die "the restored files differ from the backup: $(sed -n 's/^compared [0-9]* entries: \([0-9]*\) unexpected.*/\1/p' "$WORK/compare.txt") unexpected differences (compare-unexpected.txt)" ;;
+    1) [[ $UNNAMED == yes ]] && UNSURE="; which files those had, load's status doesn't say, so the comparison with the backup can't tell what else is missing: read compare-unexpected.txt" ;;&
+    1) [[ -n $UNSURE ]] || die "the restored files differ from the backup: $(sed -n 's/^compared [0-9]* entries: \([0-9]*\) unexpected.*/\1/p' "$WORK/compare.txt") unexpected differences (compare-unexpected.txt)" ;;
     *) die "the restored files couldn't be compared with the backup: $(grep -m 1 'could not run' "$WORK/compare.txt")" ;;
 esac
 case $rrc in
@@ -2583,5 +2593,5 @@ case $rrc in
 esac
 
 STEP=done RESULT=PASS REASON=
-[[ ${#LACKING[@]} -eq 0 ]] || { RESULT=PARTIAL REASON="the system is restored and starts, but not all its btrfs snapshots are"; exit 5; }
+[[ ${#LACKING[@]} -eq 0 ]] || { RESULT=PARTIAL REASON="the system is restored and starts, but not all its btrfs snapshots are$UNSURE"; exit 5; }
 exit 0

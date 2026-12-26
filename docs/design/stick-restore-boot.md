@@ -130,8 +130,9 @@ already do.
     2 failed after erasing started (the disks may have been erased); 3
     restored and the boot loader set up, but a check after (D8's compare,
     or load's status) failed; 5 restored and checked, but not all the btrfs
-    snapshots are there (`RESULT: PARTIAL`, with their names:
-    btrfs-snapshots.md, "When a snapshot fails").
+    snapshots are there (`RESULT: PARTIAL`, with their names, and whether
+    running it again erases the finished system: btrfs-snapshots.md, "When a
+    snapshot fails").
 
 ### The console (`console`)
 
@@ -158,6 +159,9 @@ general:
     its boot loader set up, but the check after failed.  Read
     compare-unexpected.txt or the log (named above) before trusting it",
     then the same keys.
+  - Restored, but not all its btrfs snapshots (5): "To start it, take the
+    stick out, then press r", then the same keys; `r` and `p` go through
+    `/proc/sysrq-trigger`, as after a PASS.
 - **The other console** says "A backup or restore is running on another
   console" while a run started from a menu holds the stick lock.
 

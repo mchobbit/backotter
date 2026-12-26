@@ -1377,7 +1377,7 @@ pub(crate) fn read_as<'a>(
     // the same: boot comes before another try at them.
     let mut missing = missing_snapshots(layout, &mapping, sys);
     if let Some(m) = &mut missing {
-        m.due |= !tree_up && sys.exists(&boot_marker());
+        m.due = m.is_failure() && (m.due || !tree_up && sys.exists(&boot_marker()));
     }
     let other = marked.then(|| other_snapshot(&mapping, &system, opts, sys));
     if let Some((snap, sure)) = other.flatten() {

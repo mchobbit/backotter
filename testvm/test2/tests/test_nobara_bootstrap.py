@@ -1638,59 +1638,53 @@ class GuestLayout(unittest.TestCase):
             self.assertTrue(s.endswith("\n    exit $fail"))
 
     def fake_guest(self, swap, name, subvols=None, lvm=False, vda4=None, crypttab=None, cmdline=None):
+        # autorewritten
         """The btrfs check run against a faked guest (its commands faked,
         its files under self.t/r); returns (exit, output)."""
         root = self.t / "r"
-        if root.exists():
-            shutil.rmtree(root)
+        shutil.rmtree(root, ignore_errors=True)
         for d in ("proc", "etc/dracut.conf.d", "swap", "dev", "root"):
             (root / d).mkdir(parents=True)
-        vda4 = swap == "suspend" if vda4 is None else vda4
+        suspend = swap == "suspend"
+        subvols = subvols or ["@", "@home"] + ([] if suspend else ["@swap"])
+        swapdev = root / ("dev/vda4" if suspend else "swap/swapfile")
+        resume = f" resume=UUID={SWAP_UUID}" if suspend else ""
         params = bootstrap_out(f"btrfs_kernel_params {UUID}").strip()
-        resume = f" resume=UUID={SWAP_UUID}" if swap == "suspend" else ""
         (root / "proc/cmdline").write_text(
             cmdline or f"BOOT_IMAGE=(hd0,gpt2)/vmlinuz-7.3.7-201.nobara.fc44.x86_64 root=UUID={BTRFS} ro "
                        f"rootflags=subvol=@ quiet rhgb {params} splash{resume} {self.KARGS}\n")
         (root / "etc/os-release").write_text('NAME="Nobara Linux"\nID=nobara\nVERSION_ID=44\n')
         (root / "etc/crypttab").write_text(crypttab or bootstrap_out(f"crypttab_text {MAP} {UUID}"))
         (root / "etc/fstab").write_text("# fstab\n")
-        sw = root / "swap/swapfile"
-        sw.write_text("")
-        os.chmod(sw, 0o600)
-        if vda4:
-            (root / "dev/vda4").write_text("")
-        subvols = subvols or {"suspend": ["@", "@home"], "file": ["@", "@home", "@swap"]}[swap]
-        swapdev = str(root / "dev/vda4") if swap == "suspend" else str(sw)
+        (root / "swap/swapfile").touch(0o600)
+        if suspend if vda4 is None else vda4:
+            (root / "dev/vda4").touch()
         fakes = {
             "systemctl": 'case "$1" in is-system-running) echo running ;; get-default) echo multi-user.target ;; esac',
             "hostname": f"echo {name}",
-            "efibootmgr": "printf 'BootCurrent: 0003\\nBootOrder: 0003,0001\\n"
-                          "Boot0003* Fedora\\tHD(1,GPT,x)/\\\\EFI\\\\fedora\\\\shimx64.efi\\n'",
-            "findmnt": (
-                'case "$*" in\n'
-                f'    "-nvo SOURCE /"|"-nvo SOURCE /home"|"-nvo SOURCE /swap") echo /dev/mapper/{MAP} ;;\n'
-                '    "-no FSTYPE /") echo btrfs ;;\n'
-                '    "-no FSROOT /") echo /@ ;;\n'
-                '    "-no FSROOT /home") echo /@home ;;\n'
-                '    "-no FSROOT /swap") echo /@swap ;;\n'
-                '    "-no OPTIONS /") echo rw,relatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=256,subvol=/@ ;;\n'
-                f'    "-no UUID /") echo {BTRFS} ;;\n'
-                f'    "-R /"|"-no TARGET,SOURCE,FSROOT,OPTIONS -t btrfs") echo "/ /dev/mapper/{MAP}[/@] btrfs" ;;\n'
-                '    *) echo "findmnt: $*?" >&2; exit 1 ;;\n'
-                'esac'),
-            "swapon": f'case "$*" in "--show=NAME --noheadings --raw") echo {swapdev} ;; *) echo "NAME TYPE"; echo {swapdev} ;; esac',
+            "efibootmgr": r"printf 'BootCurrent: 0003\nBootOrder: 0003,0001\n"
+                          r"Boot0003* Fedora\tHD(1,GPT,x)/\\EFI\\fedora\\shimx64.efi\n'",
+            "findmnt": f"""case "$*" in
+                "-nvo SOURCE /"|"-nvo SOURCE /home"|"-nvo SOURCE /swap") echo /dev/mapper/{MAP} ;;
+                "-no FSTYPE /") echo btrfs ;;
+                "-no FSROOT /"|"-no FSROOT /home"|"-no FSROOT /swap") echo "/@${{3#/}}" ;;
+                "-no OPTIONS /") echo rw,relatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=256,subvol=/@ ;;
+                "-no UUID /") echo {BTRFS} ;;
+                "-R /"|"-no TARGET,SOURCE,FSROOT,OPTIONS -t btrfs") echo "/ /dev/mapper/{MAP}[/@] btrfs" ;;
+                *) echo "findmnt: $*?" >&2; exit 1 ;;
+                esac""",
+            "swapon": f'[ "$*" = "--show=NAME --noheadings --raw" ] || echo "NAME TYPE"; echo {swapdev}',
             "lsblk": f'case "$*" in "-dnro TYPE /dev/mapper/{MAP}") echo crypt ;; *) echo "vda 128G" ;; esac',
             "pvs": f"echo /dev/mapper/{MAP}" if lvm else "true",
             "lvs": "echo root" if lvm else "true",
-            "btrfs": "".join(f"echo 'ID {256 + i} gen 9 top level 5 path {v}'\n" for i, v in enumerate(subvols)),
+            "btrfs": "".join(f"echo 'ID {i} gen 9 top level 5 path {v}'\n" for i, v in enumerate(subvols, 256)),
             "blkid": (f'case "$*" in "-s LABEL -o value {root}/dev/vda4") echo swap ;; '
                       f'"-s UUID -o value {root}/dev/vda4") echo {SWAP_UUID} ;; esac'),
             "lsattr": 'echo "---------------C------ $1"',
-            "getent": 'echo "$2:\\$6\\$salt\\$h4sh:20000:0:99999:7:::"',
+            "getent": r'echo "$2:\$6\$salt\$h4sh:20000:0:99999:7:::"',
             # GNU stat's -c %a on any host (the Mac's BSD stat has no -c).
-            "stat": ('if [ "$1" = -c ] && [ "$2" = %a ]; then '
-                     'python3 -c "import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])" "$3"; '
-                     'else exec /usr/bin/stat "$@"; fi'),
+            "stat": ('[ "$1 $2" = "-c %a" ] || exec /usr/bin/stat "$@"\n'
+                     'python3 -c "import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])" "$3"'),
         }
         for f, body in fakes.items():
             exe(self.bin / f, f"#!/bin/sh\n{body}\n")

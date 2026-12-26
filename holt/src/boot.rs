@@ -2544,66 +2544,59 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
 
     #[test]
     fn offline_loader_past_a_shared_esps_other_entries() {
+        // autorewritten
         // NVRAM's first entry for the system's ESP is Windows Boot
         // Manager's: passed over for the system's own.
-        let entry = |n: u64, dev: &str, file: &str| {
-            Obj::new()
-                .set("in_boot_order", n)
-                .set("file", file)
-                .set("partition", Obj::new().set("device", dev).build())
-                .build()
-        };
-        let nv = Obj::new()
-            .set(
-                "entries",
-                vec![
-                    entry(0, "nvme0n1p1", "\\EFI\\Microsoft\\Boot\\bootmgfw.efi"),
-                    entry(1, "sdz1", "\\EFI\\stick\\BOOTX64.EFI"),
-                    entry(2, "nvme0n1p1", "\\EFI\\ubuntu\\shimx64.efi"),
-                ],
-            )
-            .build();
+        let nv = crate::json::parse(
+            r#"{"entries": [
+                {"in_boot_order": 0, "partition": {"device": "nvme0n1p1"},
+                 "file": "\\EFI\\Microsoft\\Boot\\bootmgfw.efi"},
+                {"in_boot_order": 1, "partition": {"device": "sdz1"},
+                 "file": "\\EFI\\stick\\BOOTX64.EFI"},
+                {"in_boot_order": 2, "partition": {"device": "nvme0n1p1"},
+                 "file": "\\EFI\\ubuntu\\shimx64.efi"}]}"#,
+        )
+        .unwrap();
         assert_eq!(
             offline_boot_file(&nv, &["nvme0n1p1".into()]).as_deref(),
             Some("\\EFI\\ubuntu\\shimx64.efi")
         );
+        let packages = pk(&["grub-efi-amd64-signed", "shim-signed"]);
+        let grub_via_shim = |offline: bool, current_file: Option<&str>, esp_files: &[&str]| {
+            let v = detect_loader(&Evidence {
+                uefi: true,
+                current_file: current_file.map(str::to_string),
+                loader_info: None,
+                shim_variables: false,
+                mbr_codes: vec![],
+                packages: &packages,
+                esp_files: esp_files.iter().map(ToString::to_string).collect(),
+                fallback_copy_of: None,
+                zbm_images: vec![],
+                offline,
+            });
+            assert_eq!(v.get_str("name"), Some("grub"), "{esp_files:?}");
+            v.get_bool("via_shim")
+        };
         // An entry that names nothing known (the fallback path, not a copy
         // of shim): shim beside grubx64.efi on the ESP still tells.
-        let p = pk(&["grub-efi-amd64-signed", "shim-signed"]);
-        let ev = |offline: bool| Evidence {
-            uefi: true,
-            current_file: Some("\\EFI\\BOOT\\BOOTX64.EFI".into()),
-            loader_info: None,
-            shim_variables: false,
-            mbr_codes: vec![],
-            packages: &p,
-            esp_files: vec![
-                "EFI/BOOT/BOOTX64.EFI".into(),
-                "EFI/ubuntu/grubx64.efi".into(),
-                "EFI/ubuntu/shimx64.efi".into(),
-            ],
-            fallback_copy_of: None,
-            zbm_images: vec![],
-            offline,
-        };
-        let v = detect_loader(&ev(true));
-        assert_eq!(v.get("name").and_then(Value::as_str), Some("grub"));
-        assert_eq!(v.get("via_shim"), Some(&Value::Bool(true)));
-        // SUSE's shim.efi beside grubx64.efi (leap16), with no entry.
-        let mut e = ev(true);
-        e.current_file = None;
-        e.esp_files = vec![
-            "EFI/opensuse/grub.efi".into(),
-            "EFI/opensuse/grubx64.efi".into(),
-            "EFI/opensuse/shim.efi".into(),
+        let fallback = Some("\\EFI\\BOOT\\BOOTX64.EFI");
+        let ubuntu = [
+            "EFI/BOOT/BOOTX64.EFI",
+            "EFI/ubuntu/grubx64.efi",
+            "EFI/ubuntu/shimx64.efi",
         ];
-        let v = detect_loader(&e);
-        assert_eq!(v.get("via_shim"), Some(&Value::Bool(true)));
-        e.esp_files.pop();
-        assert_eq!(detect_loader(&e).get("via_shim"), Some(&Value::Bool(false)));
+        assert_eq!(grub_via_shim(true, fallback, &ubuntu), Some(true));
         // The running system: as before (its MOK variables tell).
-        let v = detect_loader(&ev(false));
-        assert_eq!(v.get("via_shim"), Some(&Value::Bool(false)));
+        assert_eq!(grub_via_shim(false, fallback, &ubuntu), Some(false));
+        // SUSE's shim.efi beside grubx64.efi (leap16), with no entry.
+        let suse = [
+            "EFI/opensuse/grub.efi",
+            "EFI/opensuse/grubx64.efi",
+            "EFI/opensuse/shim.efi",
+        ];
+        assert_eq!(grub_via_shim(true, None, &suse), Some(true));
+        assert_eq!(grub_via_shim(true, None, &suse[..2]), Some(false));
     }
 
     #[test]

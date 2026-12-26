@@ -926,6 +926,7 @@ mod tests {
 
     #[test]
     fn a_chain_with_gaps_keeps_ids() {
+        // autoreviewed: original kept
         let p = plan(
             &suse(&[
                 sub("@/.snapshots/2/snapshot", 265, "u265", Some("u264"), true),

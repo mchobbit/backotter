@@ -1828,6 +1828,7 @@ fn the_offer_takes_setups_keyboard_first_then_the_machines() {
 
 #[test]
 fn no_setup_keyboard_offers_the_machines_own() {
+    // autoreviewed: original kept
     // No `at_setup` (a backup bko-store or an older tool wrote), null, or
     // "ssh" (typed on another computer's keyboard): the machine's German.
     for at in ["", r#""at_setup":null,"#, r#""at_setup":"ssh","#, r#""at_setup":{"layout":"F R","variant":null},"#] {

@@ -4177,6 +4177,7 @@ impl<'a> Opener<'a> {
     /// that is there and can't be is refused, a note with --allow-uncovered.
     /// To be asked when /etc's layers and /var (`ABRoot`'s fstab) are there.
     fn check_configs(&mut self, root: &Root) -> R<()> {
+        // autoreviewed: original kept
         let arrays = "the names of its RAID arrays";
         let own = self.fstab_path(root);
         let debian = "etc/mdadm/mdadm.conf";

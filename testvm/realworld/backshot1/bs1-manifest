@@ -3033,19 +3033,22 @@ def bsd_libc():
 
 
 def bsd_read(call):
+    # autorewritten
     """CALL(buffer, size) -> ssize_t, the extattr(2) way: asked for the size
     first, then read, again while what it holds changed size."""
     ctypes, _ = bsd_libc()
+
+    def checked(buf, size):
+        if (n := call(buf, size)) < 0:
+            raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+        return n
+
     for _ in range(5):
-        n = call(None, 0)
-        if n < 0:
-            raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
-        buf = ctypes.create_string_buffer(n + 1)
-        m = call(buf, n + 1)
-        if m < 0:
-            raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
-        if m <= n:
-            return buf.raw[:m]
+        size = checked(None, 0)
+        buf = ctypes.create_string_buffer(size + 1)
+        got = checked(buf, size + 1)
+        if got <= size:
+            return buf.raw[:got]
     raise OSError(11, "it kept changing size")
 
 

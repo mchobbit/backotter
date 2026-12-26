@@ -1091,33 +1091,33 @@ mod tests {
     /// everything read before it, or past it, is zeros.
     #[test]
     fn a_boot_area_read_short_is_no_image() {
+        // autorewritten
         let mut code = vec![0u8; 64 * 512];
         code[..512].fill(0xa5);
         code[9 * 512] = 1;
         let image = |b: &[u8], bad: u64| image_b64(&Bad(crate::bytes::MemSource(b.to_vec()), bad));
-        assert_eq!(
-            image(&code, NONE_BAD),
-            Ok(crate::bytes::base64(&code[..10 * 512]))
-        );
+        let kept = crate::bytes::base64(&code[..10 * 512]);
+        assert_eq!(image(&code, NONE_BAD).as_ref(), Ok(&kept));
         assert_eq!(image(&[0u8; 4096], NONE_BAD), Ok(String::new()));
         assert_eq!(image(&[], NONE_BAD), Ok(String::new()));
         for bad in [0, 5, 40] {
-            assert_eq!(
-                image(&code, bad),
-                Err(format!("reading stopped at byte {} of 32768", bad * 512))
-            );
+            let why = format!("reading stopped at byte {} of 32768", bad * 512);
+            assert_eq!(image(&code, bad), Err(why));
         }
         assert!(image(&[0u8; 4096], 3).is_err());
 
-        let o = boot_partition_obj("gptboot", image(&code, NONE_BAD)).build();
-        assert_eq!(o.str_at(&["kind"]), Some("gptboot"));
-        assert!(o.str_at(&["image_b64"]).is_some() && o.get("error").is_none());
-        let o = boot_partition_obj("empty", image(&code, 0)).build();
-        assert_eq!(o.str_at(&["kind"]), Some("unread"));
-        assert_eq!(o.get("image_b64"), Some(&Value::Null));
+        let boot_code = |kind, bad| {
+            boot_partition_obj(kind, image(&code, bad))
+                .build()
+                .compact()
+        };
         assert_eq!(
-            o.str_at(&["error"]),
-            Some("reading stopped at byte 0 of 32768")
+            boot_code("gptboot", NONE_BAD),
+            format!(r#"{{"kind":"gptboot","image_b64":"{kept}"}}"#)
+        );
+        assert_eq!(
+            boot_code("empty", 0),
+            r#"{"kind":"unread","image_b64":null,"error":"reading stopped at byte 0 of 32768"}"#
         );
     }
 

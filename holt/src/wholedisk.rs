@@ -637,6 +637,7 @@ fn part_of(c: &Content) -> Option<(&str, String)> {
 /// The places in DEVS of TOOK: each alone, and then all that are parts of one
 /// thing (`part_of`), one of which without the others load refuses either way.
 fn sets(devs: &[Dev], took: &[Took]) -> Vec<Vec<usize>> {
+    // autoreviewed: original kept
     let mut sets: Vec<Vec<usize>> = took.iter().map(|t| vec![t.at]).collect();
     let mut wholes: Vec<((&str, String), Vec<usize>)> = Vec::new();
     for t in took {

@@ -1679,25 +1679,20 @@ fn the_roots_line_is_never_skipped() {
 /// dump misread refuses this one too, as it does any that isn't mounted.
 #[test]
 fn a_misread_line_whose_subvolume_was_gone_is_refused() {
-    let v = luks_btrfs(&["@data"], &[("/data", "@data")]);
-    for (opts, refused) in [
-        ("nofail,X-mount.subdir=x,subvol=@old", true),
-        (
-            "noauto,x-systemd.automount,X-mount.subdir=x,subvol=@old",
-            true,
-        ),
-        ("noauto,X-mount.subdir=x,subvol=@old", false),
+    // autorewritten
+    for (when, refused) in [
+        ("nofail", true),
+        ("noauto,x-systemd.automount", true),
+        ("noauto", false),
     ] {
-        let mut v = v.clone();
-        dm1_line(&mut v, "/mnt/old", "btrfs", opts);
+        let opts = format!("{when},X-mount.subdir=x,subvol=@old");
+        let mut v = luks_btrfs(&["@data"], &[("/data", "@data")]);
+        dm1_line(&mut v, "/mnt/old", "btrfs", &opts);
         let b = vda_plan(&v);
-        assert!(
-            b.notes.contains(&gone_note("@old")),
-            "{opts}: {:?}",
-            b.notes
-        );
-        let is = |p: &str| p.contains("fstab's /mnt/old mounts with X-mount.subdir");
-        let is = b.problems.iter().any(|p| is(p));
-        assert_eq!(is, refused, "{opts}: {:?}", b.problems);
+        let (notes, problems) = (&b.notes, &b.problems);
+        assert!(notes.contains(&gone_note("@old")), "{opts}: {notes:?}");
+        let refusal = "fstab's /mnt/old mounts with X-mount.subdir";
+        let is_refused = problems.iter().any(|p| p.contains(refusal));
+        assert_eq!(is_refused, refused, "{opts}: {problems:?}");
     }
 }

@@ -449,31 +449,35 @@ impl SetReader for Reader {
     }
 }
 
-/// The program (or reader) for a compressed member or slice: its first bytes
-/// decide, and for .lzma, which has no magic number, its name.
+/// FROM unpacked into OUT: a compressed member, or a slice of a big file.
+/// Its first bytes say what it is compressed with.  Only .lzma has no magic
+/// number, so there `by_name` counts: what the name says.
 pub(crate) fn unpack(
     from: Range,
     by_name: Codec,
     tools: &Tools,
     out: &mut dyn DataSink,
 ) -> Result<DataEnd, DataError> {
+    // autorewritten
     let bad = |e: io::Error| DataError::Bad(e.to_string());
+    // As long as the longest magic number, lzop's.
     let mut head = [0; 9];
     let n = from.peek(0, &mut head).map_err(bad)?;
-    let codec = match (Codec::from_magic(&head[..n]), by_name) {
-        (Some(c), _) => c,
-        (None, Codec::Lzma) => Codec::Lzma,
-        (None, _) => {
+    let codec = match Codec::from_magic(&head[..n]) {
+        Some(codec) => codec,
+        None if by_name == Codec::Lzma => Codec::Lzma,
+        None => {
             let text = "it should be compressed, and doesn't start like that";
             return Err(DataError::Bad(text.into()));
         }
     };
-    let mut r = codec::open(codec, from, tools, STREAM_MAX).map_err(bad)?;
-    let bytes = push(&mut r, out)?;
-    let tail = r.finish().map_err(DataError::Bad)?;
+    let mut stream = codec::open(codec, from, tools, STREAM_MAX).map_err(bad)?;
+    let bytes = push(&mut stream, out)?;
+    let tail = stream.finish().map_err(DataError::Bad)?;
     Ok(DataEnd {
         bytes,
         zero_tail: tail.zeros > 0,
+        // .lzma has no checksum either.
         unsummed: codec == Codec::Lzma,
     })
 }

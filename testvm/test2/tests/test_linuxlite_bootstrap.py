@@ -1418,7 +1418,9 @@ class RealRunDoc(unittest.TestCase):
         self.assertEqual(g3["BACKUP_FSTYPE"], "ext4")
         self.assertIn(f"mount -t {g3['BACKUP_FSTYPE']} LABEL={g3['BACKUP_LABEL']}", doc)
         self.assertEqual(g3["STICK_SWITCH"], "yes")
-        self.assertIn(g3["STICK_SERIAL"], doc)
+        # The doc is the record of a run with g3's stick of that time, not
+        # g3.conf's STICK_SERIAL of today (another stick since 2026-12-26).
+        self.assertIn("FC012A3B5455B", doc)
         self.assertNotIn("## Real run (the A100)", doc)
 
 

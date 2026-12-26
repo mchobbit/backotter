@@ -208,6 +208,8 @@ IGNORED = [
     (r"(^|\.)(used_bytes|available_bytes|free_blocks|free_inodes|bytes_used)$", "usage changes as the machine runs"),
     (r"(^|\.)(mkfs_time|creation_time|update_time|generation|events)$", "when a filesystem or array was made or last written"),
     (r"^storage\.btrfs\.\d+\.(subvolumes\.\d+|default_subvolume)\.gen$", "a btrfs subvolume's last-written generation"),
+    (r"^storage\.btrfs\.\d+\.(subvolumes\.\d+\.)?space($|\.)", "how much the subvolumes hold: usage changes as the machine runs, and a restored file shares less"),
+    (r"^storage\.zfs\.tools\.(datasets\.\d+\.space|space_why)($|\.)", "how much the datasets hold: usage changes as the machine runs"),
     (r"^storage\.btrfs\.\d+\.qgroups\.\d+\.(referenced|exclusive)$", "usage changes as the machine runs (and a restored snapshot shares nothing with its origin)"),
     (r"^storage\.disks\.\d+\.boot_code\.post_mbr_gap\.nonzero_sectors_in_first_mib$", "core.img's size: the modules grub-install embeds depend on the GRUB build and the devices it finds"),
     (r"^storage\.btrfs\.\d+\.subvolumes\.\d+\.uuid$", "btrfs subvolume UUIDs can't be set: `btrfs subvolume create` makes new ones"),

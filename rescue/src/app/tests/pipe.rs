@@ -227,6 +227,45 @@ fn sent_of(mut t: T, replies: Vec<Reply>, kind: &str) -> Value {
     pipe.wire.messages().into_iter().rev().find(|m| m.get_str("type") == Some(kind)).expect(kind)
 }
 
+/// Review on the full screen, of R, what the GUI is sent of it.
+fn as_drawn(r: &Value) -> Review {
+    let row = |x: &Value| crate::ui::SerialRow {
+        text: Clean::text(x.get_str("text").unwrap(), cap::LINE),
+        expect: x.get_str("expect").unwrap().to_string(),
+        width: 6,
+        ask: Clean::default(),
+        wrong: Clean::default(),
+        confirmed: Clean::default(),
+    };
+    Review {
+        chrome: Chrome::ours(s::SCR_REVIEW, s::REVIEW_TITLE),
+        text: Clean::text(r.get_str("text").unwrap(), cap::PROBLEM),
+        rows: r.get_arr("rows").unwrap().iter().map(row).collect(),
+        after: Clean::text(r.get_str("after").unwrap(), usize::MAX),
+        blocked: None,
+        notice: None,
+        plain: Clean::default(),
+        buttons: vec![Button::new(s::BTN_RESTORE, None, crate::ui::Act::Ok), Button::back()],
+    }
+}
+
+/// `review_shows_the_notes_of_too_little_room` in every front end.
+pub(super) fn room_notes_are_whole(make: &dyn Fn() -> T) {
+    let r = sent_of(make(), to_review_and_quit(), "review");
+    let after = r.get_str("after").unwrap();
+    let l: Vec<&str> = after.lines().collect();
+    assert!(l[0].contains("own /srv disk") && l[1].contains("the live system may not fit") && l[2].contains("not all 20 snapshots may fit"), "{after}");
+    assert!(l[2].contains("2026-11-20_10-00-01") && l[2].ends_with("to have them all"), "{after}");
+    assert!(!after.contains("Review doesn't show") && after.ends_with(s::NOTHING_CHANGED), "{after}");
+    let mut plain = Plain::new(FakeLine::typed("1\ncorrect horse\n1\n1\n1\n\no\ntwo words\ntwo words\n"), Lines::Utf8);
+    assert_eq!(make().app.run(&mut plain), Exit::Quit);
+    let out = flat(&plain.into_line().out);
+    for l in &l {
+        assert!(out.contains(&flat(l)), "not in plain mode: {l}\n{out}");
+    }
+    assert_eq!(read_to_the_end(&mut Dialog::review(&as_drawn(&r), &[]), 2), flat(after));
+}
+
 /// However many of the disks are the machine's own, Review names each with
 /// what it held, and what comes after them is there too: all of it over
 /// the pipe, in plain mode, and on the full screen, by scrolling.
@@ -270,24 +309,7 @@ fn review_loses_nothing_with_many_own_disks_in_any_front_end() {
             assert!(flat(&out).contains(&flat(l)), "{n} more own disks, not in plain mode: {l}\n{out}");
         }
 
-        let row = |x: &Value| crate::ui::SerialRow {
-            text: Clean::text(x.get_str("text").unwrap(), cap::LINE),
-            expect: x.get_str("expect").unwrap().to_string(),
-            width: 6,
-            ask: Clean::default(),
-            wrong: Clean::default(),
-            confirmed: Clean::default(),
-        };
-        let d = Review {
-            chrome: Chrome::ours(s::SCR_REVIEW, s::REVIEW_TITLE),
-            text: Clean::text(r.get_str("text").unwrap(), cap::PROBLEM),
-            rows: r.get_arr("rows").unwrap().iter().map(row).collect(),
-            after: Clean::text(after, usize::MAX),
-            blocked: None,
-            notice: None,
-            plain: Clean::default(),
-            buttons: vec![Button::new(s::BTN_RESTORE, None, crate::ui::Act::Ok), Button::back()],
-        };
+        let d = as_drawn(&r);
         assert_eq!(d.rows.len(), n + 2);
         assert_eq!(read_to_the_end(&mut Dialog::review(&d, &[]), n + 2), flat(after), "{n} more own disks on the full screen");
     }

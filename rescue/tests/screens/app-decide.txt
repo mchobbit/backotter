@@ -7,7 +7,8 @@
   │ To fit, the system partition (/) would shrink by 38.7 %:                 │  
   │   Old size:    465 GB                                                    │  
   │   New size:    285 GB                                                    │  
-  │   Space used:  41.7 GB at the backup, so it fits with room to spare      │  
+  │   Space used:  41.7 GB at the backup, so it fits with room to spare, not │  
+  │ counting any snapshots                                                   │  
   │ The other partitions stay as they were.                                  │  
   │                                                                          │  
   │ This stick offers a shrink of up to 10 % with a button.  This is more,   │  
@@ -20,7 +21,6 @@
   │                                                                          │  
   │                  <  OK  >    < Raw output >    < Back >                  │  
   └──────────────────────────────────────────────────────────────────────────┘  
-                                                                                
  Arrows: choose | Tab: buttons | Enter: OK | o: raw output | Esc: back          
 
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
@@ -45,8 +45,8 @@ bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
-bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbsssssssssb
 
 b 0;37;44
 d 0;30;47
@@ -60,7 +60,8 @@ s 0;40
   | To fit, the system partition (/) would shrink by 38.7 %:                 |  
   |   Old size:    465 GB                                                    |  
   |   New size:    285 GB                                                    |  
-  |   Space used:  41.7 GB at the backup, so it fits with room to spare      |  
+  |   Space used:  41.7 GB at the backup, so it fits with room to spare, not |  
+  | counting any snapshots                                                   |  
   | The other partitions stay as they were.                                  |  
   |                                                                          |  
   | This stick offers a shrink of up to 10 % with a button.  This is more,   |  
@@ -73,5 +74,4 @@ s 0;40
   |                                                                          |  
   |                  <  OK  >    < Raw output >    < Back >                  |  
   +--------------------------------------------------------------------------+  
-                                                                                
  Arrows: choose | Tab: buttons | Enter: OK | o: raw output | Esc: back          

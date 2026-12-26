@@ -227,6 +227,74 @@ impl DistanceDecoder {
     }
 }
 
+// --- Literals ----------------------------------------------------------------
+
+/// The probabilities of a literal's bits, as trees (see `RangeDecoder::tree`).
+#[derive(Clone)]
+struct LiteralProbs {
+    plain: [Prob; 256],
+    /// For a bit that is 0 in the match byte, and for one that is 1.
+    matched: [[Prob; 256]; 2],
+}
+
+/// Reads single bytes.  Their probabilities depend on the position's low LP
+/// bits and the high LC bits of the byte before; LC is at most 8.
+struct LiteralDecoder {
+    lc: u32,
+    lp: u32,
+    probs: Vec<LiteralProbs>,
+}
+
+impl LiteralDecoder {
+    // autorewritten
+    fn new(lc: u32, lp: u32) -> Self {
+        let even = LiteralProbs {
+            plain: [EVEN; 256],
+            matched: [[EVEN; 256]; 2],
+        };
+        Self {
+            lc,
+            lp,
+            probs: vec![even; 1 << (lc + lp)],
+        }
+    }
+
+    /// The byte that follows OUT.  Right after a copy, `MATCH_BYTE` is the byte
+    /// that would have made the copy one longer.  The literal usually differs
+    /// from it, but often only in its low bits, so it helps to predict the bits
+    /// up to the first that differs.
+    // autorewritten
+    fn decode(
+        &mut self,
+        rc: &mut RangeDecoder<'_>,
+        out: &[u8],
+        match_byte: Option<u8>,
+    ) -> Result<u8, String> {
+        let previous = usize::from(out.last().copied().unwrap_or(0));
+        let position = out.len() & ((1 << self.lp) - 1);
+        let context = (position << self.lc) | (previous >> (8 - self.lc));
+        let probs = &mut self.probs[context];
+
+        // A 1 and then the bits so far: the place in the tree.
+        let mut node = 1;
+        if let Some(match_byte) = match_byte {
+            for place in (0..8).rev() {
+                let expected = usize::from((match_byte >> place) & 1);
+                let bit = rc.bit(&mut probs.matched[expected][node])?;
+                node = (node << 1) | bit;
+                if bit != expected {
+                    break;
+                }
+            }
+        }
+        while node < 256 {
+            node = (node << 1) | rc.bit(&mut probs.plain[node])?;
+        }
+        // Now all 8 bits are there: the lowest byte of NODE, below the 1.
+        Ok(node.to_le_bytes()[0])
+    }
+}
+
 // --- The decoder -------------------------------------------------------------
 
 const NUM_STATES: usize = 12;
@@ -251,7 +319,7 @@ pub fn decode(b: &[u8], lc: u32, lp: u32, pb: u32, size: usize) -> Result<Vec<u8
     }
     let mut rc = RangeDecoder::new(b)?;
     let mut out: Vec<u8> = Vec::with_capacity(size);
-    let mut lit = vec![EVEN; 0x300usize << (lc + lp)];
+    let mut literals = LiteralDecoder::new(lc, lp);
     let mut is_match = vec![EVEN; NUM_STATES * POS_STATES];
     let mut is_rep = [EVEN; NUM_STATES];
     let mut is_rep_g0 = [EVEN; NUM_STATES];
@@ -262,33 +330,16 @@ pub fn decode(b: &[u8], lc: u32, lp: u32, pb: u32, size: usize) -> Result<Vec<u8
     let mut distance_dec = DistanceDecoder::new();
     let (mut rep0, mut rep1, mut rep2, mut rep3) = (0usize, 0usize, 0usize, 0usize);
     let mut state = 0usize;
-    let (pb_mask, lp_mask) = ((1usize << pb) - 1, (1usize << lp) - 1);
+    let pb_mask = (1usize << pb) - 1;
     while out.len() < size {
         let pos_state = out.len() & pb_mask;
         if rc.bit(&mut is_match[state * POS_STATES + pos_state])? == 0 {
-            let prev = out.last().copied().unwrap_or(0) as usize;
-            let ls = ((out.len() & lp_mask) << lc) + (prev >> (8 - lc));
-            let probs = &mut lit[0x300 * ls..0x300 * (ls + 1)];
-            let mut sym = 1usize;
-            if state >= 7 {
-                let mut mb = *out
-                    .get(out.len().wrapping_sub(rep0 + 1))
-                    .ok_or("a corrupt LZMA stream (a literal's match byte before the start)")?
-                    as usize;
-                while sym < 0x100 {
-                    let m = (mb >> 7) & 1;
-                    mb <<= 1;
-                    let bit = rc.bit(&mut probs[((1 + m) << 8) + sym])?;
-                    sym = (sym << 1) | bit;
-                    if m != bit {
-                        break;
-                    }
-                }
-            }
-            while sym < 0x100 {
-                sym = (sym << 1) | rc.bit(&mut probs[sym])?;
-            }
-            out.push((sym - 0x100) as u8);
+            let match_byte = if state >= 7 {
+                Some(out[out.len() - (rep0 + 1)])
+            } else {
+                None
+            };
+            out.push(literals.decode(&mut rc, &out, match_byte)?);
             state = if state < 4 {
                 0
             } else if state < 10 {

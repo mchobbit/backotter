@@ -8,18 +8,12 @@
 //! rep coders, and the 12-state machine.  A stream that is corrupt, or
 //! ends before SIZE bytes (without an end marker), is an Err.
 
+// --- The range coder ---------------------------------------------------------
+
 const PROB_INIT: u16 = 1024;
 const NUM_BIT_MODEL_TOTAL_BITS: u32 = 11;
 const NUM_MOVE_BITS: u32 = 5;
 const TOP: u32 = 1 << 24;
-const NUM_STATES: usize = 12;
-const POS_BITS_MAX: usize = 4;
-const NUM_LEN_TO_POS_STATES: usize = 4;
-const NUM_ALIGN_BITS: usize = 4;
-const START_POS_MODEL_INDEX: u32 = 4;
-const END_POS_MODEL_INDEX: u32 = 14;
-const NUM_FULL_DISTANCES: usize = 1 << (END_POS_MODEL_INDEX >> 1);
-const MATCH_MIN_LEN: usize = 2;
 
 struct Range<'a> {
     b: &'a [u8],
@@ -115,6 +109,16 @@ impl<'a> Range<'a> {
     }
 }
 
+// --- Lengths and distances ---------------------------------------------------
+
+const POS_BITS_MAX: usize = 4;
+const NUM_LEN_TO_POS_STATES: usize = 4;
+const NUM_ALIGN_BITS: usize = 4;
+const START_POS_MODEL_INDEX: u32 = 4;
+const END_POS_MODEL_INDEX: u32 = 14;
+const NUM_FULL_DISTANCES: usize = 1 << (END_POS_MODEL_INDEX >> 1);
+const MATCH_MIN_LEN: usize = 2;
+
 struct Len {
     choice: u16,
     choice2: u16,
@@ -144,6 +148,10 @@ impl Len {
         Ok(16 + rc.tree(&mut self.high, 8)? as usize)
     }
 }
+
+// --- The decoder -------------------------------------------------------------
+
+const NUM_STATES: usize = 12;
 
 /// SIZE bytes decoded from the raw LZMA stream B with properties LC, LP and
 /// PB (GRUB's i386-pc core: 3, 0, 2).  An end marker before SIZE bytes, or
@@ -295,6 +303,8 @@ pub fn decode(b: &[u8], lc: u32, lp: u32, pb: u32, size: usize) -> Result<Vec<u8
     }
     Ok(out)
 }
+
+// --- Tests -------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

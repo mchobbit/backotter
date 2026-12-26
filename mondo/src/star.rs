@@ -2,9 +2,9 @@
 //! sparse map, xattr and ACL records, the whole archive through bzip2 or
 //! not compressed.  docs/design/mondo-unpack.md, "star sets".  The records
 //! archive on the first medium (`images/all.tar.gz`, GNU tar's) is read by
-//! the same header code.
+//! the same code.
 
-use crate::codec::{self, Codec, STREAM_MAX, Tools, Unpack};
+use crate::codec::{self, Codec, STREAM_MAX, Tail, Tools, Unpack};
 use crate::entry::{AclEntry, Entry, Kind, PATH_MAX, RelPath, Time, Xattr, show};
 use crate::gzip::Gunzip;
 use crate::lists::acl_entry;
@@ -35,11 +35,10 @@ pub enum Input {
     Packed(Box<dyn Unpack>),
 }
 
-/// The names of a set as its file list has them.
-type Names = dyn FnOnce() -> Result<Vec<Vec<u8>>, String>;
-
 pub struct Reader {
     input: Input,
+    /// Why the input gave no more; it's never asked again.
+    broken: Option<String>,
     /// The compressed file, for a look at what follows the archive in it.
     packed: Option<Range>,
     /// In the tar itself, not in a compressed file that holds it.
@@ -48,20 +47,16 @@ pub struct Reader {
     read: Option<Arc<AtomicU64>>,
     /// Of the last member, still ahead in the input.
     left: u64,
+    /// The data of the entry `step` gave last, until they're asked for.
     data: Option<Body>,
     /// Records before the next member's own header.
     pax: Pax,
-    /// Why the input gave no more; it's never asked again.
-    broken: Option<String>,
-    /// What to say before the entry it is about.
+    /// What `step` has to say before it reads on.
     ready: VecDeque<Step>,
-    names: Option<Box<Names>>,
-    /// `names`' answer, sorted.
-    listed: Option<Vec<Vec<u8>>>,
-    locale: Locale,
+    names: Names,
+    /// The files so far, for the hard links to them.
     files: NamesByPath,
-    /// Symlinks whose target may have been cut, were the locale such.
-    doubtful: Vec<String>,
+    /// Keywords of records that nothing here knows.
     unknown: BTreeSet<String>,
 }
 
@@ -73,30 +68,31 @@ pub struct Reader {
 ///
 /// It can't be read, or the program for it can't be started.
 pub fn open(src: Arc<dyn Source>, tools: &Tools) -> Result<Reader, SetDamage> {
+    // autorewritten
     let damage = |e: io::Error| SetDamage {
         offset: 0,
         text: e.to_string(),
     };
     let read = Arc::new(AtomicU64::new(0));
-    let src: Arc<dyn Source> = Arc::new(Counted {
+    let range = Range::whole(Arc::new(Counted {
         src,
         read: read.clone(),
-    });
-    let range = Range::whole(src);
+    }));
+    // As long as the longest magic number, lzop's.
     let mut head = [0; 9];
     let n = range.peek(0, &mut head).map_err(damage)?;
-    let mut packed = None;
-    let input = match Codec::from_magic(&head[..n]) {
-        Some(c) => {
-            packed = Some(range.clone());
-            Input::Packed(codec::open_set(c, range, tools).map_err(damage)?)
-        }
-        None => Input::Plain(Box::new(BufReader::with_capacity(64 << 10, range))),
+    let (input, packed) = if let Some(codec) = Codec::from_magic(&head[..n]) {
+        let unpacked = codec::open_set(codec, range.clone(), tools).map_err(damage)?;
+        (Input::Packed(unpacked), Some(range))
+    } else {
+        let plain = BufReader::with_capacity(64 << 10, range);
+        (Input::Plain(Box::new(plain)), None)
     };
-    let mut r = Reader::new(input);
-    r.packed = packed;
-    r.read = Some(read);
-    Ok(r)
+    Ok(Reader {
+        packed,
+        read: Some(read),
+        ..Reader::new(input)
+    })
 }
 
 /// Remembers how far it has been read, whoever reads it.
@@ -119,40 +115,21 @@ impl Source for Counted {
     }
 }
 
-enum Body {
-    Plain(u64),
-    /// Offset and length of each region with data, and the whole length.
-    Sparse(Vec<(u64, u64)>, u64),
-}
-
-/// How star turned names into UTF-8 for its pax records, as far as the
-/// members so far have shown it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Locale {
-    Unknown,
-    /// Unchanged.
-    Utf8,
-    /// The C locale's: cut at the first byte that isn't ASCII.
-    Cuts,
-}
-
 impl Reader {
     pub fn new(input: Input) -> Self {
+        // autorewritten
         Self {
             input,
+            broken: None,
             packed: None,
             pos: 0,
             read: None,
             left: 0,
             data: None,
             pax: Pax::default(),
-            broken: None,
             ready: VecDeque::new(),
-            names: None,
-            listed: None,
-            locale: Locale::Unknown,
+            names: Names::default(),
             files: NamesByPath::default(),
-            doubtful: Vec::new(),
             unknown: BTreeSet::new(),
         }
     }
@@ -160,22 +137,81 @@ impl Reader {
     /// Where to look up a name the archive doesn't have whole.  NAMES is
     /// called once, and only if there is such a name.
     #[must_use]
-    pub fn with_names(mut self, names: Box<Names>) -> Self {
-        self.names = Some(names);
+    pub fn with_names(mut self, names: Box<FileList>) -> Self {
+        self.names.ask = Some(names);
         self
     }
+}
 
-    fn damage(&self, text: impl Into<String>) -> SetDamage {
-        SetDamage {
-            offset: self.pos,
-            text: text.into(),
+impl SetReader for Reader {
+    fn step(&mut self) -> Result<Step, SetDamage> {
+        // autorewritten
+        loop {
+            if let Some(step) = self.ready.pop_front() {
+                return Ok(step);
+            }
+            self.skip()?;
+            let offset = self.pos;
+            let Some(block) = self.block()? else {
+                return Err(self.too_soon("the archive ends without its end block"));
+            };
+            if block.iter().all(|&b| b == 0) {
+                return self.end();
+            }
+            let damage = |text| SetDamage { offset, text };
+            let h = header(&block).map_err(|e| damage(e.into()))?;
+            match h.kind {
+                // Pax records: a member's (`X` is Solaris's letter), or everyone's.
+                b'x' | b'X' | b'g' => {
+                    let records = self.records(h.size)?;
+                    self.pax.bytes += h.size;
+                    if self.pax.bytes > PAX_MAX {
+                        return Err(self.damage("too many records for one file"));
+                    }
+                    self.pax_records(&records, h.kind == b'g').map_err(damage)?;
+                }
+                // GNU tar's long names.
+                b'L' => self.pax.long_name = Some(until_nul(&self.records(h.size)?).to_vec()),
+                b'K' => self.pax.long_link = Some(until_nul(&self.records(h.size)?).to_vec()),
+                // The archive's own label.
+                b'V' => self.left = self.room(h.size)?,
+                _ => self.member(&h)?,
+            }
         }
     }
 
+    fn data(&mut self, out: &mut dyn DataSink) -> Result<DataEnd, DataError> {
+        // autorewritten
+        let Some(body) = self.data.take() else {
+            return Err(DataError::Bad("no data left to read".into()));
+        };
+        match &body {
+            Body::Plain(size) => self.copy(*size, out)?,
+            Body::Sparse(map, size) => self.copy_sparse(map, *size, out)?,
+        }
+        Ok(DataEnd {
+            bytes: body.size(),
+            zero_tail: false,
+            // tar sums its headers only; bzip2 sums all of it.
+            unsummed: matches!(self.input, Input::Plain(_)),
+        })
+    }
+
+    fn offset(&self) -> u64 {
+        match &self.read {
+            Some(n) => n.load(Ordering::Relaxed),
+            None => self.pos,
+        }
+    }
+}
+
+/// Reading the input, and what to say where it ends or fails.
+impl Reader {
     /// Fills BUF, as far as there is input.
     fn get(&mut self, buf: &mut [u8]) -> Result<usize, String> {
-        if let Some(e) = &self.broken {
-            return Err(e.clone());
+        // autorewritten
+        if let Some(why) = &self.broken {
+            return Err(why.clone());
         }
         let from: &mut dyn Read = match &mut self.input {
             Input::Plain(r) => r,
@@ -201,73 +237,620 @@ impl Reader {
 
     /// A whole block; `None` at the input's end.
     fn block(&mut self) -> Result<Option<[u8; BLOCK]>, SetDamage> {
-        let mut b = [0; BLOCK];
-        let at = self.pos;
-        let text = match self.get(&mut b) {
+        // autorewritten
+        let mut block = [0; BLOCK];
+        let offset = self.pos;
+        let text = match self.get(&mut block) {
             Ok(0) => return Ok(None),
-            Ok(BLOCK) => return Ok(Some(b)),
+            Ok(BLOCK) => return Ok(Some(block)),
             Ok(_) => self.why("the archive ends within a header"),
             Err(e) => e,
         };
-        Err(SetDamage { offset: at, text })
+        Err(SetDamage { offset, text })
     }
 
-    /// The input ended too soon: a decompressor may know why.
-    fn why(&mut self, text: &str) -> String {
-        let nothing = Input::Plain(Box::new(io::empty()));
-        let why = match std::mem::replace(&mut self.input, nothing) {
-            Input::Packed(r) => match r.finish() {
-                Ok(tail) if tail.other => Some(format!("{text}, and {FOLLOW}")),
-                Ok(_) => None,
-                Err(e) => Some(e),
-            },
-            Input::Plain(_) => None,
-        };
-        let why = why.unwrap_or_else(|| text.into());
-        self.broken = Some(why.clone());
-        why
-    }
-
-    /// LEN bytes of a member's records.
-    fn records(&mut self, len: u64) -> Result<Vec<u8>, SetDamage> {
-        if len > PAX_MAX {
-            return Err(self.damage(format!("{len} bytes of records for one file")));
+    /// Reads on in the last member: as much as BUF holds, or all that is left
+    /// of it.  TEXT is what to say if the input ends before that.
+    fn read_on(&mut self, buf: &mut [u8], text: &str) -> Result<usize, SetDamage> {
+        let n = at_most(self.left, buf.len());
+        let got = self.get(&mut buf[..n]).map_err(|e| self.damage(e))?;
+        if got < n {
+            return Err(self.too_soon(text));
         }
-        let mut all = Vec::new();
-        let mut buf = [0; 4096];
-        while self.left > 0 {
-            let n = usize::try_from(self.left).map_or(buf.len(), |l| l.min(buf.len()));
-            match self.get(&mut buf[..n]) {
-                Ok(k) if k == n => all.extend_from_slice(&buf[..n]),
-                Ok(_) => {
-                    let text = self.why("the archive ends within a file's records");
-                    return Err(self.damage(text));
-                }
-                Err(e) => return Err(self.damage(e)),
-            }
-            self.left -= n as u64;
-        }
-        all.truncate(usize::try_from(len).unwrap_or(0));
-        Ok(all)
+        self.left -= n as u64;
+        Ok(n)
     }
 
     /// Passes over what is left of the last member.
     fn skip(&mut self) -> Result<(), SetDamage> {
-        let mut buf = vec![0; if self.left > 0 { 64 << 10 } else { 0 }];
+        if self.left == 0 {
+            return Ok(());
+        }
+        let mut buf = vec![0; 64 << 10];
         while self.left > 0 {
-            let n = usize::try_from(self.left).map_or(buf.len(), |l| l.min(buf.len()));
-            match self.get(&mut buf[..n]) {
-                Ok(k) if k == n => self.left -= n as u64,
-                Ok(_) => {
-                    let text = self.why("the archive ends within a file's data");
-                    return Err(self.damage(text));
-                }
-                Err(e) => return Err(self.damage(e)),
+            self.read_on(&mut buf, "the archive ends within a file's data")?;
+        }
+        Ok(())
+    }
+
+    /// The SIZE bytes behind a header that hold records, not a file's data.
+    fn records(&mut self, size: u64) -> Result<Vec<u8>, SetDamage> {
+        // autorewritten
+        self.left = self.room(size)?;
+        if size > PAX_MAX {
+            return Err(self.damage(format!("{size} bytes of records for one file")));
+        }
+        // It grows with what is really there, whatever the header says.
+        let mut all = Vec::new();
+        let mut buf = [0; 4096];
+        while self.left > 0 {
+            let n = self.read_on(&mut buf, "the archive ends within a file's records")?;
+            all.extend_from_slice(&buf[..n]);
+        }
+        all.truncate(at_most(size, all.len()));
+        Ok(all)
+    }
+
+    /// What a member of SIZE bytes takes up in the archive.
+    fn room(&self, size: u64) -> Result<u64, SetDamage> {
+        padded(size).ok_or_else(|| self.damage("a header with an impossible size"))
+    }
+
+    /// LEN bytes of the member's data into OUT.
+    fn copy(&mut self, mut len: u64, out: &mut dyn DataSink) -> Result<(), DataError> {
+        // autorewritten
+        if len == 0 {
+            return Ok(());
+        }
+        let mut buf = vec![0; 64 << 10];
+        while len > 0 {
+            let n = at_most(len, buf.len());
+            let got = self.get(&mut buf[..n]).map_err(DataError::Bad)?;
+            len -= got as u64;
+            self.left -= got as u64;
+            // What came before the input's end still counts.
+            out.data(&buf[..got])?;
+            if got < n {
+                let text = self.why("the archive ends within the file's data");
+                return Err(DataError::Bad(text));
             }
         }
         Ok(())
     }
 
+    /// A file of SIZE bytes that has data only where MAP says.
+    fn copy_sparse(
+        &mut self,
+        map: &[(u64, u64)],
+        size: u64,
+        out: &mut dyn DataSink,
+    ) -> Result<(), DataError> {
+        // autorewritten
+        let mut at = 0;
+        for &(offset, len) in map {
+            if offset > at {
+                out.hole(offset - at)?;
+            }
+            self.copy(len, out)?;
+            at = offset + len;
+        }
+        if size > at {
+            out.hole(size - at)?;
+        }
+        Ok(())
+    }
+
+    /// Lets go of the input, for good.  A decompressor says now whether all it
+    /// gave was sound, and what came after it.
+    fn finish(&mut self) -> Result<Tail, String> {
+        let nothing = Input::Plain(Box::new(io::empty()));
+        match std::mem::replace(&mut self.input, nothing) {
+            Input::Packed(r) => r.finish(),
+            Input::Plain(_) => Ok(Tail::default()),
+        }
+    }
+
+    /// Why the input ended too soon: TEXT, unless a decompressor knows better.
+    /// Nothing more is read after this.
+    fn why(&mut self, text: &str) -> String {
+        let why = match self.finish() {
+            Ok(tail) if tail.other => format!("{text}, and {FOLLOW}"),
+            Ok(_) => text.into(),
+            Err(e) => e,
+        };
+        self.broken = Some(why.clone());
+        why
+    }
+
+    /// As `why`, for damage to the archive right here.
+    fn too_soon(&mut self, text: &str) -> SetDamage {
+        let why = self.why(text);
+        self.damage(why)
+    }
+
+    /// The archive can't be followed past `pos`.
+    fn damage(&self, text: impl Into<String>) -> SetDamage {
+        SetDamage {
+            offset: self.pos,
+            text: text.into(),
+        }
+    }
+}
+
+/// LEN, or MAX if that is less.
+fn at_most(len: u64, max: usize) -> usize {
+    usize::try_from(len).map_or(max, |len| len.min(max))
+}
+
+/// Where a file's data are, in what is left of its member.
+enum Body {
+    Plain(u64),
+    /// Offset and length of each region with data, and the whole length.
+    Sparse(Vec<(u64, u64)>, u64),
+}
+
+impl Body {
+    /// The file's own length.
+    fn size(&self) -> u64 {
+        match self {
+            Self::Plain(size) | Self::Sparse(_, size) => *size,
+        }
+    }
+}
+
+/// What a member is, besides its name and its marks.
+struct Content {
+    kind: Kind,
+    /// The number of the file it is a name of.
+    file: u64,
+    /// A regular file's.
+    body: Option<Body>,
+}
+
+/// Why a member gives no entry.
+enum Refusal {
+    /// It is only this one.
+    Member(Code, String),
+    /// Nothing after it can be found either.
+    Archive(SetDamage),
+}
+
+impl From<SetDamage> for Refusal {
+    fn from(damage: SetDamage) -> Self {
+        Self::Archive(damage)
+    }
+}
+
+impl Reader {
+    /// The member with header H: what to say of it, in order, in `ready`.
+    fn member(&mut self, h: &Header) -> Result<(), SetDamage> {
+        // autorewritten
+        let mut pax = std::mem::take(&mut self.pax);
+        let size = match h.kind {
+            // star ignores their size field.
+            b'2'..=b'6' => 0,
+            _ => pax.size.unwrap_or(h.size),
+        };
+        self.left = self.room(size)?;
+        self.data = None;
+
+        let (name, path) = self.path(h, &mut pax);
+        let path = match path {
+            Ok(path) => path,
+            Err(text) => {
+                self.refuse(&name, Code::BadName, text);
+                return Ok(());
+            }
+        };
+        let marks = Marks {
+            mode: h.mode,
+            uid: pax.uid.unwrap_or(h.uid),
+            gid: pax.gid.unwrap_or(h.gid),
+            mtime: pax.mtime.unwrap_or(Time {
+                sec: h.mtime,
+                nsec: 0,
+            }),
+        };
+        match self.content(h, &mut pax, size, &path, marks) {
+            Ok(content) => self.entry(&name, path, marks, content, pax),
+            Err(Refusal::Member(code, text)) => {
+                // The links that follow may mean this one, not an earlier file.
+                self.files.skipped(path, marks);
+                self.refuse(&name, code, text);
+            }
+            Err(Refusal::Archive(damage)) => return Err(damage),
+        }
+        Ok(())
+    }
+
+    /// The member's name for the report, and its path, or what is wrong with
+    /// the name.
+    fn path(&mut self, h: &Header, pax: &mut Pax) -> (Vec<u8>, Result<RelPath, String>) {
+        // autorewritten
+        let name = match pax.long_name.take() {
+            Some(name) => Ok(name),
+            None => self.names.real(&h.name, h.whole, pax.path.take(), true),
+        };
+        match name {
+            Ok(name) => {
+                let path = RelPath::clean(&name);
+                (name, path)
+            }
+            Err(e) => (h.name.clone(), Err(e)),
+        }
+    }
+
+    /// The member NAME, or something of it, can't be restored.
+    fn refuse(&mut self, name: &[u8], code: Code, text: impl Into<String>) {
+        self.ready.push_back(Step::Skipped {
+            name: name.to_vec(),
+            code,
+            text: text.into(),
+        });
+    }
+
+    /// The member's entry, after what can't be restored of it.
+    fn entry(&mut self, name: &[u8], path: RelPath, marks: Marks, content: Content, pax: Pax) {
+        // autorewritten
+        let acl_access = self.acl(name, pax.access.as_deref(), "ACL");
+        let acl_default = self.acl(name, pax.default.as_deref(), "default ACL");
+        if pax.nfs4 {
+            self.refuse(name, Code::Acl, "an NFSv4 ACL, which Linux can't set");
+        }
+        self.ready.push_back(Step::Entry(Box::new(Entry {
+            path,
+            kind: content.kind,
+            file: Some(content.file),
+            has_data: false,
+            uid: marks.uid,
+            gid: marks.gid,
+            mode: marks.mode,
+            mtime: marks.mtime,
+            atime: pax.atime,
+            xattrs: pax.xattrs,
+            acl_access,
+            acl_default,
+            size: content.body.as_ref().map(Body::size),
+        })));
+        self.data = content.body;
+    }
+
+    /// The entries of an ACL; none if one of them can't be read.
+    fn acl(&mut self, name: &[u8], text: Option<&[u8]>, what: &str) -> Vec<AclEntry> {
+        // autorewritten
+        let entries: Result<_, _> = text
+            .unwrap_or_default()
+            .split(|&b| b == b',')
+            .filter(|e| !e.is_empty())
+            .map(acl_entry)
+            .collect();
+        entries.unwrap_or_else(|e| {
+            let text = format!("its {what} in the archive makes no sense: {e}");
+            self.refuse(name, Code::Acl, text);
+            Vec::new()
+        })
+    }
+
+    /// All that the member is.  A hard link has the file number of an earlier
+    /// member.
+    fn content(
+        &mut self,
+        h: &Header,
+        pax: &mut Pax,
+        size: u64,
+        path: &RelPath,
+        marks: Marks,
+    ) -> Result<Content, Refusal> {
+        // autorewritten
+        let (kind, body) = self.kind(h, pax, size, path)?;
+        let file = match &kind {
+            Kind::HardLink { to } => {
+                let file = self.files.link(path.clone(), to, marks);
+                file.map_err(|e| Refusal::Member(Code::LinkTarget, e))?
+            }
+            _ => self.files.member(path.clone(), marks),
+        };
+        Ok(Content { kind, file, body })
+    }
+
+    /// The member's kind, and where a regular file's data are.
+    fn kind(
+        &mut self,
+        h: &Header,
+        pax: &mut Pax,
+        size: u64,
+        path: &RelPath,
+    ) -> Result<(Kind, Option<Body>), Refusal> {
+        // autorewritten
+        if pax.gnu_sparse {
+            let text = "a sparse file of GNU tar's kind, which star doesn't make";
+            return Err(Refusal::Member(Code::Unsupported, text.into()));
+        }
+        let major = pax.major.unwrap_or(h.major);
+        let minor = pax.minor.unwrap_or(h.minor);
+        let kind = match h.kind {
+            // Before POSIX a directory was a file with a slash.
+            0 if h.name.ends_with(b"/") => Kind::Dir,
+            0 | b'0' | b'7' => return Ok((Kind::File, Some(Body::Plain(size)))),
+            b'S' => return Ok((Kind::File, Some(self.sparse(h, pax)?))),
+            b'1' => self.hard_link(h, pax)?,
+            b'2' => self.symlink(h, pax, path)?,
+            b'3' => Kind::Char { major, minor },
+            b'4' => Kind::Block { major, minor },
+            b'5' => Kind::Dir,
+            b'6' => Kind::Fifo,
+            t => {
+                let text = format!("a member of an unknown type (\"{}\")", show(&[t]));
+                return Err(Refusal::Member(Code::Unsupported, text));
+            }
+        };
+        Ok((kind, None))
+    }
+
+    fn hard_link(&mut self, h: &Header, pax: &mut Pax) -> Result<Kind, Refusal> {
+        let target = self.target(h, pax, true)?;
+        let to = RelPath::clean(&target)
+            .map_err(|e| Refusal::Member(Code::BadName, format!("a hard link to {e}")))?;
+        Ok(Kind::HardLink { to })
+    }
+
+    fn symlink(&mut self, h: &Header, pax: &mut Pax, path: &RelPath) -> Result<Kind, Refusal> {
+        // autorewritten
+        let target = self.target(h, pax, false)?;
+        if target.is_empty() || target.contains(&0) || target.len() >= PATH_MAX {
+            let text = "a symbolic link with an impossible target";
+            return Err(Refusal::Member(Code::BadName, text.into()));
+        }
+        if !h.link_whole && target.is_ascii() {
+            self.names.doubt(path);
+        }
+        Ok(Kind::Symlink { target })
+    }
+
+    /// Where a link leads.  Only a HARD one's target is a name of the set's.
+    fn target(&mut self, h: &Header, pax: &mut Pax, hard: bool) -> Result<Vec<u8>, Refusal> {
+        if let Some(target) = pax.long_link.take() {
+            return Ok(target);
+        }
+        self.names
+            .real(&h.link, h.link_whole, pax.linkpath.take(), hard)
+            .map_err(|e| Refusal::Member(Code::BadName, format!("a link: {e} (of its target)")))
+    }
+
+    /// A sparse file: first the map of its regions, in blocks of its own, then
+    /// their data without the holes; the member's size counts both.
+    fn sparse(&mut self, h: &Header, pax: &Pax) -> Result<Body, Refusal> {
+        // autorewritten
+        // The header itself has room for some of the map, but star leaves
+        // that empty for `exustar`, and says there that nothing follows.
+        if h.gnu || h.odd_map {
+            // Where its data end can't be told for certain either.
+            let text = "a sparse file of a kind Mondo's star doesn't make";
+            return Err(self.damage(text).into());
+        }
+        let real = pax.realsize.unwrap_or(h.realsize);
+        let map = self.map(real)?;
+        // The regions don't overlap, so this can't be more than REAL.
+        let data = map.iter().map(|&(_, len)| len).sum();
+        if padded(data) != Some(self.left) {
+            return Err(bad_map("doesn't fit its data"));
+        }
+        Ok(Body::Sparse(map, real))
+    }
+
+    /// The map of a sparse file of REAL bytes: its regions rise, don't overlap
+    /// and are within the file.
+    fn map(&mut self, real: u64) -> Result<Vec<(u64, u64)>, Refusal> {
+        // autorewritten
+        let mut map = Vec::new();
+        let mut at = 0;
+        let (mut more, mut open) = (true, true);
+        while more {
+            let b = self.map_block()?;
+            more = b[504] == b'1';
+            for e in b[..504].chunks_exact(24) {
+                let (Some(off), Some(len)) = (unsigned(&e[..12]), unsigned(&e[12..])) else {
+                    return Err(bad_map("has something else in a number's place"));
+                };
+                // An entry of zeros ends the map, even if more blocks follow.
+                open &= (off, len) != (0, 0);
+                if !open {
+                    break;
+                }
+                let end = off.checked_add(len);
+                let Some(end) = end.filter(|&end| off >= at && end <= real) else {
+                    return Err(bad_map("makes no sense"));
+                };
+                if map.len() == MAP_MAX {
+                    let text = format!("a sparse file in more than {MAP_MAX} pieces");
+                    return Err(Refusal::Member(Code::Unsupported, text));
+                }
+                map.push((off, len));
+                at = end;
+            }
+        }
+        Ok(map)
+    }
+
+    fn map_block(&mut self) -> Result<[u8; BLOCK], Refusal> {
+        // autorewritten
+        if self.left < BLOCK as u64 {
+            return Err(bad_map("is longer than its data"));
+        }
+        let Some(b) = self.block()? else {
+            let text = "the archive ends within a sparse file's map";
+            return Err(self.too_soon(text).into());
+        };
+        self.left -= BLOCK as u64;
+        Ok(b)
+    }
+}
+
+fn bad_map(why: &str) -> Refusal {
+    Refusal::Member(Code::DataDamaged, format!("a sparse file whose map {why}"))
+}
+
+/// Gives the names of a set as its file list has them.
+type FileList = dyn FnOnce() -> Result<Vec<Vec<u8>>, String>;
+
+/// Tells the real names where star didn't store them well.
+///
+/// star writes a name's raw bytes in the header, cut to the field there, and
+/// turns them into UTF-8 for the pax record, which goes wrong in any locale
+/// that isn't UTF-8.
+#[derive(Default)]
+struct Names {
+    /// Until it has been asked.
+    ask: Option<Box<FileList>>,
+    /// Its answer, sorted.
+    list: Option<Vec<Vec<u8>>>,
+    locale: Locale,
+    /// Symlinks whose target may have been cut, were the locale such.
+    doubtful: Vec<String>,
+}
+
+/// How star turned names into UTF-8 for its pax records, as far as the
+/// members so far have shown it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Locale {
+    #[default]
+    Unknown,
+    /// Unchanged.
+    Utf8,
+    /// The C locale's: cut at the first byte that isn't ASCII.
+    Cuts,
+}
+
+impl Names {
+    /// The name (or link target) that a header has as FIELD, WHOLE or cut,
+    /// and the pax records as RECORD.  LISTED: it is one the file list has.
+    fn real(
+        &mut self,
+        field: &[u8],
+        whole: bool,
+        record: Option<Vec<u8>>,
+        listed: bool,
+    ) -> Result<Vec<u8>, String> {
+        // autorewritten
+        let Some(record) = record else {
+            return Ok(field.to_vec());
+        };
+        // Only such a name shows what the locale does, or suffers from it.
+        let odd = !field.is_ascii();
+        if odd {
+            self.learn_locale(field, &record);
+        }
+        if whole {
+            return Ok(if odd { field.to_vec() } else { record });
+        }
+        if listed {
+            if let Some(name) = self.look_up(field, &record)? {
+                return Ok(name);
+            }
+        }
+        if odd && !record.starts_with(field) {
+            return Err("star didn't store its name whole, and the file list doesn't tell".into());
+        }
+        Ok(record)
+    }
+
+    /// Compares the header's own bytes with what star made of them.
+    fn learn_locale(&mut self, field: &[u8], record: &[u8]) {
+        if record.starts_with(field) {
+            self.locale = Locale::Utf8;
+        } else if field.starts_with(record) {
+            self.locale = Locale::Cuts;
+        }
+    }
+
+    /// The one name of the file list that star would have stored as FIELD,
+    /// cut, and RECORD.  `None` if there is none (or no list).
+    fn look_up(&mut self, field: &[u8], record: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        // autorewritten
+        let locale = self.locale;
+        let list = self.list();
+        let has = |name: &[u8]| list.binary_search_by(|l| l.as_slice().cmp(name)).is_ok();
+        let (field, name) = (without_slash(field), without_slash(record));
+        let mut fit = Vec::new();
+
+        // The record is right.
+        if name.starts_with(field) && has(name) {
+            if locale == Locale::Utf8 {
+                return Ok(Some(name.to_vec()));
+            }
+            fit.push(name.to_vec());
+        }
+
+        // The record is cut.  The header shows more of the name, or else what
+        // follows the record in the real name isn't ASCII.
+        let (start, first) = if record.len() < field.len() && field.starts_with(record) {
+            (field, field.to_vec())
+        } else {
+            (record, [record, &[0x80]].concat())
+        };
+        let from = list.partition_point(|l| *l < first);
+        let cut = list[from..].iter().take_while(|l| l.starts_with(start));
+        // Two are as bad as more.
+        fit.extend(cut.take(2).cloned());
+
+        // The record is Latin-1 turned into UTF-8.
+        if let Some(raw) = latin1(name).filter(|raw| raw != name && has(raw)) {
+            fit.push(raw);
+        }
+
+        // None is here twice: a cut name is longer than the record, and one in
+        // Latin-1 is shorter.
+        match fit.len() {
+            0 | 1 => Ok(fit.pop()),
+            _ => Err("star may have cut its name, and several in the file list fit".into()),
+        }
+    }
+
+    /// The names of the file list, sorted; none if there is no list.
+    fn list(&mut self) -> &[Vec<u8>] {
+        self.list.get_or_insert_with(|| {
+            let answer = self.ask.take().and_then(|ask| ask().ok());
+            let mut list = answer.unwrap_or_default();
+            list.sort_unstable();
+            list.dedup();
+            list
+        })
+    }
+
+    /// The symlink at PATH has a long target that shows no byte star could
+    /// have cut it at; the file list has no targets to compare it with.
+    fn doubt(&mut self, path: &RelPath) {
+        if self.doubtful.len() < NOTED_MAX {
+            self.doubtful.push(path.show());
+        }
+    }
+
+    /// The links in doubt, now that all names have shown what they can.
+    fn doubts(&self) -> &[String] {
+        match self.locale {
+            Locale::Cuts => &self.doubtful,
+            Locale::Unknown | Locale::Utf8 => &[],
+        }
+    }
+}
+
+/// A directory has a slash in the archive, and none in the file list.
+fn without_slash(name: &[u8]) -> &[u8] {
+    name.strip_suffix(b"/").unwrap_or(name)
+}
+
+/// The bytes a name had, if it was Latin-1 before it was made UTF-8.
+fn latin1(name: &[u8]) -> Option<Vec<u8>> {
+    let s = std::str::from_utf8(name).ok()?;
+    s.chars().map(|c| u8::try_from(u32::from(c)).ok()).collect()
+}
+
+/// What follows can't be told from a part of the backup.
+const FOLLOW: &str = "other data follow what bzip2 unpacked";
+/// The most places in one tail where gzip data are tried out.
+const TRIED_MAX: u32 = 10_000;
+
+impl Reader {
     /// The first zero block has been read.
     fn end(&mut self) -> Result<Step, SetDamage> {
         let mut notes = Vec::new();
@@ -304,13 +887,11 @@ impl Reader {
                 "the archive has \"{k}\" records, which bko-mondo doesn't use"
             ));
         }
-        if self.locale == Locale::Cuts {
-            for name in &self.doubtful {
-                notes.push(format!(
-                    "{name}: star cut other names in this set at a letter that isn't ASCII, and \
-                     may have cut this link's target too"
-                ));
-            }
+        for name in self.names.doubts() {
+            notes.push(format!(
+                "{name}: star cut other names in this set at a letter that isn't ASCII, and \
+                 may have cut this link's target too"
+            ));
         }
         Ok(Step::End(SetEnd {
             split_links: Vec::new(),
@@ -334,7 +915,7 @@ impl Reader {
         if !matches!(has_archive(&rest), Ok(false)) {
             return Err(FOLLOW.into());
         }
-        if self.listed().is_empty() {
+        if self.names.list().is_empty() {
             return Err(format!(
                 "{FOLLOW}, and there is no file list to show whether a file is missing"
             ));
@@ -345,434 +926,7 @@ impl Reader {
             rest.left()
         ))
     }
-
-    /// The names of the file list, sorted; none if there is no list.
-    fn listed(&mut self) -> &[Vec<u8>] {
-        let names = &mut self.names;
-        self.listed.get_or_insert_with(|| {
-            let mut n = names.take().and_then(|f| f().ok()).unwrap_or_default();
-            n.sort_unstable();
-            n.dedup();
-            n
-        })
-    }
-
-    /// The name (or link target) a header has as FIELD, WHOLE or cut to its
-    /// field, and as PAX in its records.  LIST: the set's file list has it.
-    ///
-    /// star writes the raw bytes in the header, and turns them into UTF-8 for
-    /// the record, which goes wrong in any other locale.  So a whole header
-    /// wins where it has a byte that isn't ASCII.
-    fn name(
-        &mut self,
-        field: Vec<u8>,
-        whole: bool,
-        pax: Option<Vec<u8>>,
-        list: bool,
-    ) -> Result<Vec<u8>, String> {
-        let Some(pax) = pax else { return Ok(field) };
-        let odd = !field.is_ascii();
-        // The record against the header's own bytes, where they tell.
-        if odd {
-            if pax.starts_with(&field) {
-                self.locale = Locale::Utf8;
-            } else if field.starts_with(&pax) {
-                self.locale = Locale::Cuts;
-            }
-        }
-        if whole {
-            return Ok(if odd { field } else { pax });
-        }
-        if list {
-            if let Some(name) = self.look_up(&field, &pax)? {
-                return Ok(name);
-            }
-        }
-        if odd && !pax.starts_with(&field) {
-            return Err("star didn't store its name whole, and the file list doesn't tell".into());
-        }
-        Ok(pax)
-    }
-
-    /// The one name of the file list that star would have stored as FIELD
-    /// and PAX.  `None` if there is none (or no list).
-    fn look_up(&mut self, field: &[u8], pax: &[u8]) -> Result<Option<Vec<u8>>, String> {
-        let locale = self.locale;
-        let listed = self.listed();
-        // A directory has a slash in the archive, and none in the list.
-        let bare = |n: &[u8]| n.strip_suffix(b"/").unwrap_or(n).to_vec();
-        let (field, whole) = (bare(field), bare(pax));
-        let has = |n: &[u8]| listed.binary_search_by(|l| l.as_slice().cmp(n)).is_ok();
-        let mut found: Vec<Vec<u8>> = Vec::new();
-        if has(&whole) && whole.starts_with(&field) {
-            if locale == Locale::Utf8 {
-                return Ok(Some(whole));
-            }
-            found.push(whole.clone());
-        }
-        // Cut: the header has more than PAX, or what follows PAX in the real
-        // name isn't ASCII.
-        let (first, same) = if pax.len() < field.len() && field.starts_with(pax) {
-            (field.clone(), field.len())
-        } else {
-            ([pax, &[0x80]].concat(), pax.len())
-        };
-        let from = listed.partition_point(|l| *l < first);
-        let cut = listed[from..]
-            .iter()
-            .take_while(|l| l.starts_with(&first[..same]));
-        found.extend(cut.take(2).cloned());
-        // Latin-1 turned into UTF-8.
-        if let Some(raw) = latin1(&whole).filter(|r| *r != whole && has(r)) {
-            found.push(raw);
-        }
-        found.dedup();
-        match found.len() {
-            0 => Ok(None),
-            1 => Ok(found.pop()),
-            _ => Err("star may have cut its name, and several in the file list fit".into()),
-        }
-    }
-
-    /// The member whose header is B: what to say of it, in order, in
-    /// `ready`.
-    fn member(&mut self, h: &Header) -> Result<(), SetDamage> {
-        let mut pax = std::mem::take(&mut self.pax);
-        let size = match h.kind {
-            // star ignores their size field.
-            b'2'..=b'6' => 0,
-            _ => pax.size.unwrap_or(h.size),
-        };
-        self.left = padded(size).ok_or_else(|| self.damage("a header with an impossible size"))?;
-        self.data = None;
-
-        let named = match pax.long_name.take() {
-            Some(n) => Ok(n),
-            None => self.name(h.name.clone(), h.whole, pax.path.take(), true),
-        };
-        let name = match &named {
-            Ok(n) => n.clone(),
-            Err(_) => h.name.clone(),
-        };
-        let skipped = |code, text: String| Step::Skipped {
-            name: name.clone(),
-            code,
-            text,
-        };
-        let path = match named.and_then(|n| RelPath::clean(&n)) {
-            Ok(p) => p,
-            Err(e) => {
-                self.ready.push_back(skipped(Code::BadName, e));
-                return Ok(());
-            }
-        };
-        let marks = Marks {
-            mode: h.mode,
-            uid: pax.uid.unwrap_or(h.uid),
-            gid: pax.gid.unwrap_or(h.gid),
-            mtime: pax.mtime.unwrap_or(Time {
-                sec: h.mtime,
-                nsec: 0,
-            }),
-        };
-        let kind = self.kind(h, &mut pax, size, &path)?;
-        let kind = kind.and_then(|(kind, length)| {
-            let file = match &kind {
-                Kind::HardLink { to } => {
-                    let file = self.files.link(path.clone(), to, marks);
-                    file.map_err(|e| (Code::LinkTarget, e))?
-                }
-                _ => self.files.member(path.clone(), marks),
-            };
-            Ok((kind, length, file))
-        });
-        let (kind, length, file) = match kind {
-            Ok(k) => k,
-            Err((code, text)) => {
-                // The links that follow may mean this one, not an earlier file.
-                self.files.skipped(path, marks);
-                self.ready.push_back(skipped(code, text));
-                return Ok(());
-            }
-        };
-        let mut acl = |text: Option<Vec<u8>>, what: &str| {
-            let text = text.unwrap_or_default();
-            let entries: Result<Vec<_>, _> = text
-                .split(|&b| b == b',')
-                .filter(|e| !e.is_empty())
-                .map(acl_entry)
-                .collect();
-            entries.unwrap_or_else(|e| {
-                let text = format!("its {what} in the archive makes no sense: {e}");
-                self.ready.push_back(skipped(Code::Acl, text));
-                Vec::<AclEntry>::new()
-            })
-        };
-        let acl_access = acl(pax.access, "ACL");
-        let acl_default = acl(pax.default, "default ACL");
-        if pax.nfs4 {
-            let text = "an NFSv4 ACL, which Linux can't set";
-            self.ready.push_back(skipped(Code::Acl, text.into()));
-        }
-        self.ready.push_back(Step::Entry(Box::new(Entry {
-            path,
-            kind,
-            file: Some(file),
-            has_data: false,
-            uid: marks.uid,
-            gid: marks.gid,
-            mode: marks.mode,
-            mtime: marks.mtime,
-            atime: pax.atime,
-            xattrs: pax.xattrs,
-            acl_access,
-            acl_default,
-            size: length,
-        })));
-        Ok(())
-    }
-
-    /// The member's kind and a file's length, or why it gives no file.
-    /// The outer error is damage to the archive.
-    #[allow(clippy::type_complexity)]
-    fn kind(
-        &mut self,
-        h: &Header,
-        pax: &mut Pax,
-        size: u64,
-        path: &RelPath,
-    ) -> Result<Result<(Kind, Option<u64>), (Code, String)>, SetDamage> {
-        if pax.gnu_sparse {
-            let text = "a sparse file of GNU tar's kind, which star doesn't make";
-            return Ok(Err((Code::Unsupported, text.into())));
-        }
-        let major = pax.major.unwrap_or(h.major);
-        let minor = pax.minor.unwrap_or(h.minor);
-        Ok(Ok(match h.kind {
-            // Before POSIX a directory was a file with a slash.
-            0 if h.name.ends_with(b"/") => (Kind::Dir, None),
-            0 | b'0' | b'7' => {
-                self.data = Some(Body::Plain(size));
-                (Kind::File, Some(size))
-            }
-            b'S' => {
-                let real = pax.realsize.unwrap_or(h.realsize);
-                match self.map(h, size, real)? {
-                    Ok(map) => {
-                        self.data = Some(Body::Sparse(map, real));
-                        (Kind::File, Some(real))
-                    }
-                    Err(e) => return Ok(Err(e)),
-                }
-            }
-            b'1' | b'2' => {
-                let hard = h.kind == b'1';
-                let got = match pax.long_link.take() {
-                    Some(l) => Ok(l),
-                    None => self.name(h.link.clone(), h.link_whole, pax.linkpath.take(), hard),
-                };
-                let to = match got {
-                    Ok(t) if hard => match RelPath::clean(&t) {
-                        Ok(to) => return Ok(Ok((Kind::HardLink { to }, None))),
-                        Err(e) => Err(format!("a hard link to {e}")),
-                    },
-                    Ok(t) if t.is_empty() || t.contains(&0) || t.len() >= PATH_MAX => {
-                        Err("a symbolic link with an impossible target".into())
-                    }
-                    Ok(t) => Ok(t),
-                    Err(e) => Err(format!("a link: {e} (of its target)")),
-                };
-                let target = match to {
-                    Ok(t) => t,
-                    Err(e) => return Ok(Err((Code::BadName, e))),
-                };
-                if !h.link_whole && target.is_ascii() && self.doubtful.len() < NOTED_MAX {
-                    self.doubtful.push(path.show());
-                }
-                (Kind::Symlink { target }, None)
-            }
-            b'3' => (Kind::Char { major, minor }, None),
-            b'4' => (Kind::Block { major, minor }, None),
-            b'5' => (Kind::Dir, None),
-            b'6' => (Kind::Fifo, None),
-            t => {
-                let text = format!("a member of an unknown type (\"{}\")", show(&[t]));
-                return Ok(Err((Code::Unsupported, text)));
-            }
-        }))
-    }
-
-    /// A sparse file's map: the blocks after its header, counted in SIZE.
-    /// The header itself has room for some of it, but star leaves that
-    /// empty for `exustar`, and says there that nothing follows.
-    #[allow(clippy::type_complexity)]
-    fn map(
-        &mut self,
-        h: &Header,
-        size: u64,
-        real: u64,
-    ) -> Result<Result<Vec<(u64, u64)>, (Code, String)>, SetDamage> {
-        let bad = |t: &str| {
-            Ok(Err((
-                Code::DataDamaged,
-                format!("a sparse file whose map {t}"),
-            )))
-        };
-        if h.gnu || h.odd_map {
-            // Where its data end can't be told for certain either.
-            return Err(self.damage("a sparse file of a kind Mondo's star doesn't make"));
-        }
-        let mut map: Vec<(u64, u64)> = Vec::new();
-        let (mut at, mut sum) = (0u64, 0u64);
-        let (mut more, mut open) = (true, true);
-        while more {
-            if self.left < BLOCK as u64 {
-                return bad("is longer than its data");
-            }
-            let Some(b) = self.block()? else {
-                let text = self.why("the archive ends within a sparse file's map");
-                return Err(self.damage(text));
-            };
-            self.left -= BLOCK as u64;
-            more = b[504] == b'1';
-            for e in b[..504].chunks_exact(24) {
-                let (Some(off), Some(len)) = (unsigned(&e[..12]), unsigned(&e[12..])) else {
-                    return bad("has something else in a number's place");
-                };
-                if (off, len) == (0, 0) {
-                    open = false;
-                }
-                if !open {
-                    break;
-                }
-                if off < at || off.checked_add(len).is_none_or(|end| end > real) {
-                    return bad("makes no sense");
-                }
-                at = off + len;
-                sum += len;
-                if map.len() == MAP_MAX {
-                    let text = format!("a sparse file in more than {MAP_MAX} pieces");
-                    return Ok(Err((Code::Unsupported, text)));
-                }
-                map.push((off, len));
-            }
-        }
-        // SIZE has the map's blocks in it; what is left is padded.
-        if padded(sum) != Some(self.left) || sum > size {
-            return bad("doesn't fit its data");
-        }
-        Ok(Ok(map))
-    }
-
-    /// LEN bytes of the member's data into OUT.
-    fn push(&mut self, mut len: u64, out: &mut dyn DataSink) -> Result<(), DataError> {
-        let mut buf = vec![0; if len > 0 { 64 << 10 } else { 0 }];
-        while len > 0 {
-            let n = usize::try_from(len).map_or(buf.len(), |l| l.min(buf.len()));
-            let got = self.get(&mut buf[..n]).map_err(DataError::Bad)?;
-            self.left -= got as u64;
-            len -= got as u64;
-            out.data(&buf[..got])?;
-            if got < n {
-                let text = self.why("the archive ends within the file's data");
-                return Err(DataError::Bad(text));
-            }
-        }
-        Ok(())
-    }
 }
-
-impl SetReader for Reader {
-    fn step(&mut self) -> Result<Step, SetDamage> {
-        loop {
-            if let Some(s) = self.ready.pop_front() {
-                return Ok(s);
-            }
-            self.skip()?;
-            let at = self.pos;
-            let Some(b) = self.block()? else {
-                let text = self.why("the archive ends without its end block");
-                return Err(self.damage(text));
-            };
-            if b.iter().all(|&b| b == 0) {
-                return self.end();
-            }
-            let h = header(&b).map_err(|text| SetDamage {
-                offset: at,
-                text: text.into(),
-            })?;
-            match h.kind {
-                b'x' | b'X' | b'g' | b'L' | b'K' | b'V' => {
-                    self.left = padded(h.size)
-                        .ok_or_else(|| self.damage("a header with an impossible size"))?;
-                }
-                _ => {
-                    self.member(&h)?;
-                    continue;
-                }
-            }
-            if h.kind == b'V' {
-                continue;
-            }
-            let records = self.records(h.size)?;
-            match h.kind {
-                b'L' => self.pax.long_name = Some(until_nul(&records).to_vec()),
-                b'K' => self.pax.long_link = Some(until_nul(&records).to_vec()),
-                kind => {
-                    self.pax.bytes += h.size;
-                    if self.pax.bytes > PAX_MAX {
-                        return Err(self.damage("too many records for one file"));
-                    }
-                    self.pax_records(&records, kind == b'g')
-                        .map_err(|text| SetDamage { offset: at, text })?;
-                }
-            }
-        }
-    }
-
-    fn data(&mut self, out: &mut dyn DataSink) -> Result<DataEnd, DataError> {
-        let bytes = match self.data.take() {
-            None => return Err(DataError::Bad("no data left to read".into())),
-            Some(Body::Plain(size)) => {
-                self.push(size, out)?;
-                size
-            }
-            Some(Body::Sparse(map, real)) => {
-                let mut at = 0;
-                for (off, len) in map {
-                    if off > at {
-                        out.hole(off - at)?;
-                    }
-                    self.push(len, out)?;
-                    at = off + len;
-                }
-                if real > at {
-                    out.hole(real - at)?;
-                }
-                real
-            }
-        };
-        Ok(DataEnd {
-            bytes,
-            zero_tail: false,
-            // tar sums its headers only; bzip2 sums all of it.
-            unsummed: matches!(self.input, Input::Plain(_)),
-        })
-    }
-
-    fn offset(&self) -> u64 {
-        match &self.read {
-            Some(n) => n.load(Ordering::Relaxed),
-            None => self.pos,
-        }
-    }
-}
-
-/// What follows can't be told from a part of the backup.
-const FOLLOW: &str = "other data follow what bzip2 unpacked";
-
-/// The most places in one tail where gzip data are tried out.
-const TRIED_MAX: u32 = 10_000;
 
 /// Whether an archive, packed or not, begins right at B's start.  One of the
 /// bytes it is told by may be damaged; a tail is too short for so many of
@@ -797,6 +951,7 @@ fn is_archive(b: &[u8]) -> bool {
 
 /// How a .bz2 stream goes on after `BZh` and its level.
 const BZIP2_BLOCK: [&[u8; 6]; 2] = [b"1AY&SY", b"\x17\x72\x45\x38\x50\x90"];
+
 const CPIO: [&[u8; 6]; 5] = [b"070701", b"070702", b"070707", b"070717", b"070727"];
 
 /// Whether an archive, packed or not, begins anywhere in REST.  Packed data
@@ -982,12 +1137,6 @@ fn padded(size: u64) -> Option<u64> {
 
 fn until_nul(b: &[u8]) -> &[u8] {
     b.split(|&b| b == 0).next().unwrap_or_default()
-}
-
-/// The bytes a name had, if it was Latin-1 before it was made UTF-8.
-fn latin1(name: &[u8]) -> Option<Vec<u8>> {
-    let s = std::str::from_utf8(name).ok()?;
-    s.chars().map(|c| u8::try_from(u32::from(c)).ok()).collect()
 }
 
 /// What the records before a member say of it.

@@ -293,77 +293,86 @@ fn show_start(text: &[u8]) -> String {
     show(&text[..text.len().min(100)])
 }
 
-fn unhex(b: &[u8]) -> Option<Vec<u8>> {
-    let digit = |b: u8| {
-        char::from(b)
-            .to_digit(16)
-            .and_then(|d| u8::try_from(d).ok())
+fn unhex(text: &[u8]) -> Option<Vec<u8>> {
+    // autorewritten
+    let digit = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     };
-    let mut pairs = b.chunks_exact(2);
-    let out: Option<Vec<u8>> = pairs
-        .by_ref()
-        .map(|p| Some(digit(p[0])? << 4 | digit(p[1])?))
-        .collect();
-    out.filter(|_| pairs.remainder().is_empty())
+    if text.len() % 2 == 1 {
+        return None;
+    }
+    text.chunks_exact(2)
+        .map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?))
+        .collect()
 }
 
-fn unbase64(b: &[u8]) -> Option<Vec<u8>> {
-    let b = b.strip_suffix(b"==").or(b.strip_suffix(b"=")).unwrap_or(b);
-    if b.len() % 4 == 1 {
+/// The `=` at the end may be missing.
+fn unbase64(text: &[u8]) -> Option<Vec<u8>> {
+    // autorewritten
+    let digit = |b: u8| match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    let text = text
+        .strip_suffix(b"==")
+        .or(text.strip_suffix(b"="))
+        .unwrap_or(text);
+    // The six bits of a digit on its own don't make a byte.
+    if text.len() % 4 == 1 {
         return None;
     }
     let mut out = Vec::new();
-    for four in b.chunks(4) {
-        let mut v = 0u32;
-        for i in 0..4 {
-            let d = match four.get(i) {
-                Some(c @ b'A'..=b'Z') => c - b'A',
-                Some(c @ b'a'..=b'z') => c - b'a' + 26,
-                Some(c @ b'0'..=b'9') => c - b'0' + 52,
-                Some(b'+') => 62,
-                Some(b'/') => 63,
-                Some(_) => return None,
-                None => 0,
-            };
-            v = v << 6 | u32::from(d);
+    for digits in text.chunks(4) {
+        let mut bits = 0;
+        for &b in digits {
+            bits = bits << 6 | u32::from(digit(b)?);
         }
-        out.extend_from_slice(&v.to_be_bytes()[1..four.len()]);
+        bits <<= 6 * (4 - digits.len());
+        // Three bytes, below an empty one; N digits fill N - 1 of them.
+        out.extend_from_slice(&bits.to_be_bytes()[1..digits.len()]);
     }
     Some(out)
 }
 
 /// The text between a value's quotes: `\"` too, and what `unescape` takes.
-fn unquote(b: &[u8]) -> Vec<u8> {
-    escaped(b, b"\\\"")
+fn unquote(text: &[u8]) -> Vec<u8> {
+    undo_escapes(text, b"\\\"")
 }
 
 /// A name with its escapes undone: `getfattr` writes `\ooo` for a
 /// backslash, `getfacl` `\\`.  Any other backslash stays.
-fn unescape(b: &[u8]) -> Vec<u8> {
-    escaped(b, b"\\")
+fn unescape(text: &[u8]) -> Vec<u8> {
+    undo_escapes(text, b"\\")
 }
 
-fn escaped(mut b: &[u8], single: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(b.len());
-    while let Some((&c, rest)) = b.split_first() {
-        b = rest;
-        if c != b'\\' {
-            out.push(c);
-            continue;
-        }
-        match rest {
-            [x @ b'0'..=b'3', y @ b'0'..=b'7', z @ b'0'..=b'7', more @ ..] => {
-                out.push((x - b'0') << 6 | (y - b'0') << 3 | (z - b'0'));
-                b = more;
-            }
-            [x, more @ ..] if single.contains(x) => {
-                out.push(*x);
-                b = more;
-            }
-            _ => out.push(c),
-        }
+/// Undoes `\ooo`, and a backslash before any byte of LITERAL.  Any other
+/// backslash stays.
+fn undo_escapes(mut text: &[u8], literal: &[u8]) -> Vec<u8> {
+    // autorewritten
+    let mut out = Vec::with_capacity(text.len());
+    loop {
+        let (byte, rest) = match text {
+            [] => return out,
+            [
+                b'\\',
+                a @ b'0'..=b'3',
+                b @ b'0'..=b'7',
+                c @ b'0'..=b'7',
+                rest @ ..,
+            ] => ((a - b'0') << 6 | (b - b'0') << 3 | (c - b'0'), rest),
+            [b'\\', c, rest @ ..] if literal.contains(c) => (*c, rest),
+            [c, rest @ ..] => (*c, rest),
+        };
+        out.push(byte);
+        text = rest;
     }
-    out
 }
 
 enum Line {

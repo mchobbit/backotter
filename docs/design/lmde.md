@@ -9,14 +9,17 @@ branch `os/lmde` (docs/os-branches.md).
 - Written: the bootstrap `testvm/realworld/lmde-bootstrap.sh`, its QEMU
   rehearsal `testvm/realworld/lmde-bootstrap-qemu.sh`, and their unit tests
   `testvm/test2/tests/test_lmde_bootstrap.py`.
-- **Not run: the bootstrap itself.** No LMDE 7 has been installed or booted
-  for this work. The rehearsal, BackShot1 and the restore comparison are all
-  still to do.
+- **Rehearsal run 1 (2026-12-26): FAIL, at the teardown only.** Every step of
+  the install finished; the script then couldn't close the disk. The cause is
+  fixed; no run has shown the fix yet. See "The rehearsal", below.
+- **No installed LMDE 7 has booted yet.** That boot, BackShot1 and the
+  restore comparison are still to do.
 
 **Read or seen running.** Everything below comes from *reading* the ISO's
 files and the installer's code, without root and without running any of it,
-unless the text says "tried" and how. "Unverified assumptions" lists what
-only a run can show.
+unless the text says "tried" and how, or "run 1". Run 1 is the rehearsal's
+first run. "Assumptions" lists what each run has shown and what is still
+open.
 
 ## The ISO
 
@@ -94,7 +97,8 @@ out. In order, on a UEFI machine:
    **p3 is not aligned.** Tried with parted 3.6 on sparse 40 GB and 238 GB
    files: parted warns "not properly aligned for best performance: 2593750s %
    2048s != 0s" and goes on. The start isn't even a multiple of 4 KiB. A
-   restore has to reproduce it.
+   restore has to reproduce it. Run 1 gave the same three starts and the same
+   warning on a 40 GiB virtual NVMe disk.
 2. **LUKS on p3** (`create_partitions`): `echo -n PASS | cryptsetup luksFormat
    -c aes-xts-plain64 -h sha256 -s 512`, then `luksOpen` as `lvmlmde`.
    cryptsetup 2.7's defaults make that LUKS2 with argon2id.
@@ -103,8 +107,8 @@ out. In order, on a UEFI machine:
    `mkfs.ext4 -FF`, `mkswap`, `swapon`.
    - The swap is `round(MemTotal in KiB / 1024)` MB: always the whole RAM.
    - `100%FREE` has no `+`. lvextend(8) reads that as the new size, not as an
-     addition, so root becomes as big as what was free and about 1 GiB of the
-     volume group stays unused (assumption 3).
+     addition, so root becomes as big as what was free and 1 GiB of the volume
+     group stays unused. Run 1: volume group 39676 MiB, 1024 MiB free.
 4. **Copy:** rsync of the squashfs (`--archive --no-D --acls --hard-links
    --xattrs`, less `home/* dev/* proc/* sys/* tmp/* run/* mnt/* media/*`),
    the bind mounts, then `live/vmlinuz` and `live/initrd.lz` into `/boot`.
@@ -198,7 +202,7 @@ If live-tools' wrapper were still in place then, it would do nothing, `/boot`
 would keep the live system's initrd, and the installed system could not
 unlock its root.
 
-**What the code says** (read, not run):
+**What the code says** (read; run 1 agrees, below):
 
 - The wrapper exits 0 without doing anything when `/proc/cmdline` has
   `boot=live` and it finds no writable live medium. That is the state inside
@@ -228,6 +232,15 @@ naming a finding, if:
 It repairs none of these. The rehearsal checks the diversion and the initrd
 again on the booted system.
 
+**Run 1:** the purge worked, and the worry didn't come true.
+
+- During the purge the wrapper ran once and did nothing ("update-initramfs is
+  disabled (live system is running without media mounted …)"). So the bound
+  command line had its effect.
+- After the purge, `/usr/sbin/update-initramfs` was initramfs-tools' own.
+- The last `update-initramfs` made a new initrd, whose `cryptroot/crypttab`
+  has `lvmlmde UUID=<LUKS UUID> none luks,discard,tries=3`.
+
 ## Hibernation, BackShot1 and R3
 
 The installer always sets hibernation up: a swap volume as big as the RAM and
@@ -242,7 +255,7 @@ The installer always sets hibernation up: a swap volume as big as the RAM and
   being reformatted, because `resume_offset=` would no longer match. Here the
   swap is a volume with no offset, so there should be nothing to refuse, and
   no need for the smaller swap Mint 27's bootstrap uses. btrfs-progs is in
-  the image. Not tried (assumption 7).
+  the image. Not tried (assumption 8).
 
 ## The bootstrap
 
@@ -275,8 +288,8 @@ commands and texts word for word.
   `dpkg -i` of the boot loader, live packages left, a failed grub-install, a
   missing NVRAM or GRUB entry, or an initramfs that couldn't unlock the root.
   It also refuses a Broadcom card that needs broadcom-sta-dkms.
-- **It closes what it opened:** swap off, volume group deactivated, LUKS
-  mapping closed.
+- **It closes what it opened:** swap off, chroots unmounted, volume group
+  deactivated, LUKS mapping closed, in that order.
 - **For BackShot1 only, after the installer's steps:** openssh-server, root
   by key, the fixed host key, avahi. The debs are kept beside the ISO in
   `lmde-7-cinnamon-64bit.debs/`. If they are missing, the live root's apt
@@ -285,7 +298,7 @@ commands and texts word for word.
 The user is `tester`, the language en_US, the time zone Europe/Paris, the
 keyboard us.
 
-### The rehearsal (not run yet)
+### The rehearsal
 
 `testvm/realworld/lmde-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]`: port
 3059, NVMe serial BKOLMDETEST (40 GiB), host lmdetest, 8 GiB of RAM, OVMF's
@@ -308,35 +321,74 @@ Give TEST_IMG and ISO as absolute paths. Four boots:
 3. **lmde-drive:** nothing typed; the backup drive unlocks it.
 4. **lmde-nodrive:** the disk alone; the passphrase typed again.
 
+**Run 1 (2026-12-26, Chopin): FAIL.** The first boot only; the other three
+were not reached. Records: `/mnt/bko-ram/lmde-rehearse` and
+`/bkoscratch/lmde-wt` on Chopin.
+
+- **What worked:** every step up to "unmounting", in 491 s, 337 s of it the
+  copy (7.1 GB). openssh-server's debs were downloaded.
+- **What failed:** `dmsetup remove lvmlmde-swap` said "Device or resource
+  busy", so the volume group and the LUKS mapping stayed open.
+- **Cause: the installed system's swap was still on.** The script turns it on
+  chrooted into the live root, as the installer does. `/proc/swaps` shows the
+  device by its path on the `/dev` mount that swapon used. Once the script
+  had unmounted the chroot, that path was `/dm-2`, not `/dev/dm-2`. The
+  script looked only for `/dev/dm-2` and `/dev/mapper/lvmlmde-swap`, so it
+  took the swap to be off.
+- **A check that was wrong too:** "the installed system's swap is off" looked
+  only for `/dev/dm-…`, so it said ok.
+- **Not a third fault:** "the stick's own swap is back as it was" failed only
+  because the check compares the whole list of swaps, and the extra `/dm-2`
+  was in it. `host_swaps_back` looks only at the swaps it turned off, it
+  logged no problem, and the stick's shutdown log shows its zram swap on.
+- **Fixes:** the swap goes off before the chroot is unmounted, at the normal
+  end and after a failure. It is known by the last part of its path, whatever
+  comes before. The script stops if the swap is still on after that. The
+  rehearsal now fails on any swap but the stick's own zram.
+- **A small difference that stays:** inside the target's chroot, the swap's
+  path reads `/run/bko-lmde/live/dev/dm-N` here and should read `/dev/dm-N`
+  in the real installer. By reading, only two initramfs hooks look at it.
+  `resume` skips that part in a chroot. `cryptroot` would look for the LUKS
+  volume under the swap, which is `lvmlmde`, already there for the root. So
+  the initramfs should come out the same.
+
 ## bko-holt
 
-## Unverified assumptions
+## Assumptions
 
-1. **The code read is what runs.** The layout and the texts are read from the
-   installer, not from a system it installed.
-2. **The purge succeeds, and gives `update-initramfs` back** ("live-tools and
-   the initramfs", above).
-3. **About 1 GiB of the volume group stays free.** Read from lvextend(8). The
-   rehearsal prints the size and doesn't fail on it.
-4. **p3 starts at sector 2593750 on a real disk too.** Tried only on files. A
-   disk that reports another optimal I/O size could change it.
-5. **LUKS's sector size.** On a disk with 4096-byte physical sectors,
-   cryptsetup may choose 4096-byte encryption sectors, or 512 because of p3's
-   start. The bootstrap prints which.
-6. **The NVRAM entry is `debian`,** for `\EFI\debian\shimx64.efi`. On a
-   testbed that already has an entry for that path, grub-install may reuse it.
-7. **R3 isn't refused** ("Hibernation, BackShot1 and R3", above).
-8. **bs1-luks's keyscript works on this crypttab line** with LVM inside, as
+**Shown by run 1** (the install, in QEMU):
+
+1. **The purge succeeds and gives `update-initramfs` back,** and the last
+   initrd names `lvmlmde` ("live-tools and the initramfs", above).
+2. **1 GiB of the volume group stays free:** 1024 MiB of 39676.
+3. **p3 starts at sector 2593750** on a virtual NVMe disk. p1 starts at 4096
+   and has 0x8f000 (585728) sectors; p2 starts at 591872. A real disk that
+   reports another optimal I/O size could still change p3's start.
+4. **The NVRAM entry is `debian`,** for `\EFI\debian\shimx64.efi`, on an empty
+   store. On a testbed that already has an entry for that path, grub-install
+   may reuse it.
+5. **openssh-server's debs install cleanly:** 1:10.0p1-7+deb13u4, with a newer
+   openssh-client, openssh-sftp-server and libwtmpdb0. `dpkg --audit` was
+   clean.
+
+**Not shown yet:**
+
+6. **The installed system boots** and unlocks with the typed passphrase.
+   Nothing has booted from the disk so far, so the NVRAM entry, the initrd
+   and the command line have been looked at but not used.
+7. **LUKS's sector size on a real disk.** It was 512 bytes on the virtual
+   disk. On a disk with 4096-byte physical sectors, cryptsetup may choose
+   4096, or 512 because of p3's start. The bootstrap prints which.
+8. **R3 isn't refused** ("Hibernation, BackShot1 and R3", above).
+9. **bs1-luks's keyscript works on this crypttab line** with LVM inside, as
    for other family D systems.
-9. **The `resume=` volume doesn't slow or stop the boot.** After bs1-adopt
-   remakes the initramfs on the running system, its resume hook may also
-   write the volume's name into it.
-10. **openssh-server's debs install cleanly** on the image's openssh-client
-    1:10.0p1-7; apt may bring a newer client along.
+10. **The `resume=` volume doesn't slow or stop the boot.** After bs1-adopt
+    remakes the initramfs on the running system, its resume hook may also
+    write the volume's name into it.
 11. **`cryptdevice=` and the second `root=` are harmless,** as seen on Mint
     27: initramfs-tools reads only the last `root=`.
 
 ## Open points
 
-- Run the rehearsal, then BackShot1. Neither has a date.
+- Rehearsal run 2, then BackShot1. Neither has a date.
 - `testvm/realworld/backshot1/bs1-all/rows.json` has no LMDE row yet.

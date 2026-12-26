@@ -207,15 +207,19 @@ fn add_logicals(
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GptPart {
+    /// The entry's place in the table, from 1; empty entries count too.
     pub number: u32,
     pub type_guid: String,
     pub uuid: String,
     pub first_lba: u64,
+    /// The last sector that belongs to the partition, not the one after it.
     pub last_lba: u64,
     pub attributes: u64,
     pub name: String,
 }
 
+/// A GPT: the fields of the header that was used (the primary, or the backup
+/// where `primary_ok` is false), and its partitions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Gpt {
     pub revision: u32,
@@ -228,8 +232,11 @@ pub struct Gpt {
     pub entries_lba: u64,
     pub entry_count: u32,
     pub entry_size: u32,
+    /// Whether the primary is valid: its header and entries pass their CRCs,
+    /// and the entries' number and size are sane.
     pub primary_ok: bool,
     pub backup: GptBackup,
+    /// Where the backup header was looked for.
     pub backup_lba: u64,
     pub parts: Vec<GptPart>,
     pub problems: Vec<String>,
@@ -238,9 +245,10 @@ pub struct Gpt {
 /// The backup GPT header's state, as the report's `backup_header` names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GptBackup {
-    /// There and valid, and it agrees with a valid primary.
+    /// There and valid, and it agrees with the primary, if that is valid.
     Ok,
-    /// A header is there, but it or its entries fail their CRC.
+    /// A header is there, but it or its entries fail their CRC, or the entries
+    /// can't be read or haven't a sane number and size.
     BadCrc,
     /// No GPT header where the backup should be.
     Absent,
@@ -265,9 +273,11 @@ impl GptBackup {
 
 const GPT_SIG: &[u8] = b"EFI PART";
 
+/// A GPT header as on disk, right or not.
 struct Header {
     revision: u32,
     header_size: u32,
+    /// Whether the header itself (not its entries) passes its CRC.
     crc_ok: bool,
     my_lba: u64,
     alternate_lba: u64,
@@ -280,22 +290,16 @@ struct Header {
     entries_crc: u32,
 }
 
+/// The GPT header in sector B, of SS bytes; None where there's no signature.
 fn parse_header(b: &[u8], ss: usize) -> Option<Header> {
+    // autorewritten
     if sub(b, 0, 8) != GPT_SIG {
         return None;
     }
-    let header_size = le32(b, 12);
-    let crc_ok = if (92..=ss as u32).contains(&header_size) && b.len() >= header_size as usize {
-        let mut h = b[..header_size as usize].to_vec();
-        h[16..20].fill(0);
-        crc32(&h) == le32(b, 16)
-    } else {
-        false
-    };
     Some(Header {
         revision: le32(b, 8),
-        header_size,
-        crc_ok,
+        header_size: le32(b, 12),
+        crc_ok: header_crc_ok(b, ss),
         my_lba: le64(b, 24),
         alternate_lba: le64(b, 32),
         first_usable: le64(b, 40),
@@ -308,34 +312,120 @@ fn parse_header(b: &[u8], ss: usize) -> Option<Header> {
     })
 }
 
+/// The CRC covers as many bytes as the header says it has, with the CRC's own
+/// field taken as zeros.
+fn header_crc_ok(sector: &[u8], ss: usize) -> bool {
+    // autorewritten
+    let size = le32(sector, 12);
+    if !(92..=ss as u32).contains(&size) {
+        return false;
+    }
+    let Some(header) = sector.get(..size as usize) else {
+        return false;
+    };
+    let mut header = header.to_vec();
+    header[16..20].fill(0);
+    crc32(&header) == le32(sector, 16)
+}
+
+/// The most entries believed of a header.
 const MAX_ENTRIES: u32 = 4096;
 
-fn read_entries(src: &dyn ByteSource, ss: u64, h: &Header) -> Option<Vec<u8>> {
-    if h.entry_count == 0
-        || h.entry_count > MAX_ENTRIES
-        || h.entry_size < 128
-        || h.entry_size > 4096
-        || h.entry_size % 8 != 0
-    {
+/// One of the disk's two copies of the GPT.
+struct GptCopy {
+    header: Header,
+    /// The raw partition entries; None unless header and entries are both valid.
+    entries: Option<Vec<u8>>,
+}
+
+impl GptCopy {
+    /// The copy whose header is at LBA, a sector of the disk; None where there is none.
+    fn read(src: &dyn ByteSource, ss: u64, lba: u64) -> Option<Self> {
+        let header = parse_header(&src.read_at(lba * ss, ss as usize), ss as usize)?;
+        let entries = read_valid_entries(src, ss, &header);
+        Some(Self { header, entries })
+    }
+
+    fn into_valid(self) -> Option<(Header, Vec<u8>)> {
+        Some((self.header, self.entries?))
+    }
+}
+
+/// The raw entries H points to, if H passes its CRC and gives them a sane number
+/// and size, and they pass theirs.
+fn read_valid_entries(src: &dyn ByteSource, ss: u64, h: &Header) -> Option<Vec<u8>> {
+    // autorewritten
+    let sane = (1..=MAX_ENTRIES).contains(&h.entry_count)
+        && (128..=4096).contains(&h.entry_size)
+        && h.entry_size % 8 == 0;
+    if !h.crc_ok || !sane {
         return None;
     }
     let len = h.entry_count as usize * h.entry_size as usize;
-    src.read_exact_at(h.entries_lba.checked_mul(ss)?, len)
+    let entries = src.read_exact_at(h.entries_lba.checked_mul(ss)?, len)?;
+    (crc32(&entries) == h.entries_crc).then_some(entries)
 }
 
-fn header_valid(src: &dyn ByteSource, ss: u64, h: &Header) -> Option<Vec<u8>> {
-    if !h.crc_ok {
+/// The state of BACKUP, as read from a place that is on the disk.
+fn backup_state(primary: Option<&GptCopy>, backup: Option<&GptCopy>) -> GptBackup {
+    // autorewritten
+    let Some(backup) = backup else {
+        return GptBackup::Absent;
+    };
+    if backup.entries.is_none() {
+        return GptBackup::BadCrc;
+    }
+    // Only a valid primary has a say in whether the backup is right.
+    let Some(primary) = primary.filter(|p| p.entries.is_some()) else {
+        return GptBackup::Ok;
+    };
+    let (p, b) = (&primary.header, &backup.header);
+    if p.disk_guid == b.disk_guid && p.entries_crc == b.entries_crc {
+        GptBackup::Ok
+    } else {
+        GptBackup::Mismatch
+    }
+}
+
+/// The partition in a raw entry of 128 bytes or more; None for an empty one.
+fn parse_gpt_entry(number: u32, entry: &[u8]) -> Option<GptPart> {
+    // autorewritten
+    let type_guid = sub(entry, 0, 16);
+    if is_zero(type_guid) {
         return None;
     }
-    let e = read_entries(src, ss, h)?;
-    (crc32(&e) == h.entries_crc).then_some(e)
+    Some(GptPart {
+        number,
+        type_guid: guid(type_guid),
+        uuid: guid(sub(entry, 16, 16)),
+        first_lba: le64(entry, 32),
+        last_lba: le64(entry, 40),
+        attributes: le64(entry, 48),
+        name: utf16le(sub(entry, 56, 72)),
+    })
+}
+
+/// What is wrong with where P lies, if anything.
+fn placement_problem(p: &GptPart, h: &Header) -> Option<String> {
+    // autorewritten
+    if p.last_lba < p.first_lba {
+        Some(format!("partition {} ends before it starts", p.number))
+    } else if p.first_lba < h.first_usable || p.last_lba > h.last_usable {
+        Some(format!(
+            "partition {} lies outside the usable area",
+            p.number
+        ))
+    } else {
+        None
+    }
 }
 
 /// The GPT, from the primary header, or the backup when the primary is bad.
-/// None when neither header is there, or for a sector size under 512: a
-/// 0 from the local OS's tool (`RawDisk.sector`) must not divide (ext-audit
-/// 013).
+/// None when neither is valid, on a disk of under three sectors, or for a
+/// sector size under 512: a 0 from the local OS's tool (`RawDisk.sector`)
+/// must not divide (ext-audit 013).
 pub fn read_gpt(src: &dyn ByteSource, ss: u64) -> Option<Gpt> {
+    // autorewritten
     if ss < 512 {
         return None;
     }
@@ -343,70 +433,37 @@ pub fn read_gpt(src: &dyn ByteSource, ss: u64) -> Option<Gpt> {
     if total < 3 {
         return None;
     }
-    let primary = parse_header(&src.read_at(ss, ss as usize), ss as usize);
-    let primary_entries = primary.as_ref().and_then(|h| header_valid(src, ss, h));
+
+    let primary = GptCopy::read(src, ss, 1);
+    // The backup is where an undamaged primary header says, or else at the
+    // disk's end.  LBA 0 and 1 are no place for it: the MBR and the primary
+    // header are there.
     let backup_lba = match &primary {
-        Some(h) if h.crc_ok && h.alternate_lba > 1 => h.alternate_lba,
+        Some(GptCopy { header: h, .. }) if h.crc_ok && h.alternate_lba > 1 => h.alternate_lba,
         _ => total - 1,
     };
-    let backup = if backup_lba < total {
-        parse_header(&src.read_at(backup_lba * ss, ss as usize), ss as usize)
+    let (backup, backup_status) = if backup_lba < total {
+        let backup = GptCopy::read(src, ss, backup_lba);
+        let status = backup_state(primary.as_ref(), backup.as_ref());
+        (backup, status)
     } else {
-        None
+        (None, GptBackup::Unreadable)
     };
-    let backup_entries = backup.as_ref().and_then(|h| header_valid(src, ss, h));
-    let backup_status = if backup_lba >= total {
-        GptBackup::Unreadable
-    } else {
-        match (&backup, &backup_entries) {
-            (None, _) => GptBackup::Absent,
-            (Some(_), None) => GptBackup::BadCrc,
-            (Some(b), Some(_)) => match (&primary, &primary_entries) {
-                (Some(p), Some(_))
-                    if p.disk_guid != b.disk_guid || p.entries_crc != b.entries_crc =>
-                {
-                    GptBackup::Mismatch
-                }
-                _ => GptBackup::Ok,
-            },
-        }
-    };
-    let (h, entries, primary_ok) = match (primary, primary_entries) {
-        (Some(h), Some(e)) => (h, e, true),
-        _ => match (backup, backup_entries) {
-            (Some(h), Some(e)) => (h, e, false),
-            _ => return None,
-        },
-    };
+
     let mut problems = Vec::new();
+    let valid_primary = primary.and_then(GptCopy::into_valid);
+    let primary_ok = valid_primary.is_some();
     if !primary_ok {
-        problems
-            .push("primary GPT header or its entries are damaged; using the backup".to_string());
+        problems.push("primary GPT header or its entries are damaged; using the backup".into());
     }
-    let mut parts = Vec::new();
-    for (i, e) in entries.chunks_exact(h.entry_size as usize).enumerate() {
-        if is_zero(&e[0..16]) {
-            continue;
-        }
-        let p = GptPart {
-            number: i as u32 + 1,
-            type_guid: guid(&e[0..16]),
-            uuid: guid(&e[16..32]),
-            first_lba: le64(e, 32),
-            last_lba: le64(e, 40),
-            attributes: le64(e, 48),
-            name: utf16le(&e[56..128]),
-        };
-        if p.last_lba < p.first_lba {
-            problems.push(format!("partition {} ends before it starts", p.number));
-        } else if p.first_lba < h.first_usable || p.last_lba > h.last_usable {
-            problems.push(format!(
-                "partition {} lies outside the usable area",
-                p.number
-            ));
-        }
-        parts.push(p);
-    }
+    let (h, entries) = valid_primary.or_else(|| backup?.into_valid())?;
+
+    let parts: Vec<GptPart> = (1..)
+        .zip(entries.chunks_exact(h.entry_size as usize))
+        .filter_map(|(number, entry)| parse_gpt_entry(number, entry))
+        .collect();
+    problems.extend(parts.iter().filter_map(|p| placement_problem(p, &h)));
+
     Some(Gpt {
         revision: h.revision,
         header_size: h.header_size,

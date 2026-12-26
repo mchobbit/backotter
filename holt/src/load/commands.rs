@@ -14,7 +14,7 @@ use super::target::Mapping;
 use super::{Options, RUN_DIR, Stage, shell_quote};
 use crate::json::Value;
 use crate::keylink;
-use crate::mounts::last_value;
+use crate::mounts::{last_value, split_options};
 use crate::redact::address;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -10215,8 +10215,10 @@ impl Builder<'_> {
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter_map(|m| s(m, "subvol"))
-                .map(|p| strip(&p)),
+                .filter_map(|m| {
+                    let (at, sv) = (s(m, "target").unwrap_or_default(), s(m, "subvol")?);
+                    Some(crate::covered::subvol_at(&self.layout.v, &at, &sv))
+                }),
         );
         names.retain(|p| {
             !p.is_empty() && !p.split('/').any(|c| c.is_empty() || c == "." || c == "..")
@@ -10747,6 +10749,7 @@ impl Builder<'_> {
             if !gn.is_empty() {
                 mounts = gn;
             }
+            let mounts = self.mounts_as_read(&uuid, &devs, &mounts, &others);
             // Timeshift's and nobara-updater's snapshots: not in the
             // backup, so neither made by format nor planned as shared
             // snapshots.  Their IDs are burnt by format's placeholders when
@@ -10841,8 +10844,7 @@ impl Builder<'_> {
                 .arr(&["storage", "backup_sources"])
                 .iter()
                 .filter(|e| s(e, "device").is_some_and(|d| devs.contains(&d)))
-                .filter_map(|e| s(e, "subvol"))
-                .map(|p| strip(&p))
+                .filter_map(|e| crate::covered::source_subvol(&self.layout.v, e))
                 .collect();
             let backed = |p: &str| !unbacked(p, &mounts, &others) || read.contains(p);
             let empty: Vec<String> = subs
@@ -11227,8 +11229,9 @@ const SELINUX_SETFILES_GATE: &str = "[ -f /etc/selinux/config ] || exit 0; . /et
 /// only matter at the restored system's own boot, and without `ro`, since
 /// the restore writes into every mount (ostree's fstab mounts / ro).
 pub(crate) fn mount_options(o: &str) -> String {
-    let keep: Vec<&str> = o
-        .split(',')
+    let (all, _) = split_options(o);
+    let keep: Vec<&str> = all
+        .into_iter()
         .filter(|x| !x.is_empty())
         .filter(|x| {
             !matches!(
@@ -11265,7 +11268,8 @@ pub(crate) fn mount_options(o: &str) -> String {
 /// without them, the restore would put the files at the filesystem's
 /// root, or with the unmapped owners: a problem (`Builder::mount`).
 pub(crate) fn view_options(o: &str) -> Vec<&str> {
-    o.split(',')
+    let (all, _) = split_options(o);
+    all.into_iter()
         .filter(|x| {
             let k = x.split_once('=').map_or(*x, |(k, _)| k);
             matches!(
@@ -12258,6 +12262,7 @@ impl Builder<'_> {
                 self.left_empty_paths.push(file.clone());
             }
         }
+        self.leave_seconds_out(&ms);
         self.moved_notes(&ms);
         self.line_notes(&ms);
         self.over_notes(&ms);
@@ -12349,11 +12354,13 @@ impl Builder<'_> {
             );
             // A filesystem mounted at two paths (load/unlisted.rs): its
             // files restored at the one that holds them.
-            v.extend(
-                self.unlisted_globs
-                    .iter()
-                    .map(|g| Cmd::note(format!("leave out {} too (a filesystem mounted at two paths, its files restored at the other: the plan's notes say which)", g.trim_start_matches('!')))),
-            );
+            let twice = self.unlisted_globs.iter();
+            v.extend(twice.filter(|g| g.starts_with('!') || g.ends_with("/**")).map(|g| {
+                Cmd::note(match g.strip_prefix('!') {
+                    Some(g) => format!("leave out {g} too (a filesystem mounted at two paths, its files restored at the other: the plan's notes say which)"),
+                    None => format!("but restore {g} (it isn't what that filesystem has at the other)"),
+                })
+            }));
             // What the backup has where one was hidden (load/elsewhere.rs).
             let moved = self.moved_globs.iter().filter(|g| g.ends_with("/**"));
             v.extend(moved.map(|g| {
@@ -12540,7 +12547,8 @@ impl Builder<'_> {
         // A glob without `!` lets only what some glob lets through: `**`
         // first, once (illumos' BE globs may have it already).
         let below_moved = self.moved_globs.iter().any(|g| !g.starts_with('!'));
-        if (alias_mps_any || mounts_let_through || below_moved)
+        let below_twice = self.unlisted_globs.iter().any(|g| !g.starts_with('!'));
+        if (alias_mps_any || mounts_let_through || below_moved || below_twice)
             && globs.first().is_none_or(|g| g != "**")
         {
             globs.insert(0, "**".into());
@@ -12624,7 +12632,11 @@ impl Builder<'_> {
             let why = if only_bko {
                 format!("left out of the restore: {bko_why}")
             } else {
-                let twice_why = "what a filesystem mounted at two paths has at the one that doesn't hold its files (restored at the other)";
+                let twice_why = if below_twice {
+                    "what a filesystem mounted at two paths has at the one that doesn't hold its files (restored at the other), but not what is mounted below that, nor what the directory under it has"
+                } else {
+                    "what a filesystem mounted at two paths has at the one that doesn't hold its files (restored at the other)"
+                };
                 let moved_why = if below_moved {
                     "what the backup has where another mount hid a filesystem, whose files are restored at its other place, but not what is mounted below that again"
                 } else {
@@ -12637,7 +12649,7 @@ impl Builder<'_> {
                     (false, false) => format!("{twice_why}; and {moved_why}"),
                 };
                 let only_these = format!("left out of the restore: {twice_why}");
-                let base = if only_twice && self.moved_globs.is_empty() {
+                let base = if only_twice && self.moved_globs.is_empty() && !below_twice {
                     "left out of the restore: what a filesystem mounted at two paths has at the one that doesn't hold its files (restored at the other; this one stays an empty directory)"
                 } else if only_twice {
                     &only_these
@@ -13279,7 +13291,7 @@ fn snapshot_path(snapshot: &str, path: &str) -> (String, String) {
 /// it).  The apart lists are written before the main list is renamed, each
 /// the same way, so the main list's being there says they are done too.
 /// "if-missing" finds only a list of its own restore's: any other is gone
-/// before the boot stage's first step (status.rs, `boot_kept`).  Its own
+/// before the boot stage's first step (load/kept.rs).  Its own
 /// stays after a boot stage that ended, for one run again: what read the
 /// tree since (load's own look at it as the stage ended, for one) changed
 /// atimes that a new list would take for the source's.
@@ -13625,7 +13637,7 @@ impl Builder<'_> {
         // that first: a run again after a stop in between takes the file
         // from the tree, where it's back by then, never a copy half gone.
         // Another restore's copy is gone before this stage's first step
-        // (status.rs, `boot_kept`).
+        // (load/kept.rs).
         let devdir = format!("{t}/etc/lvm/devices");
         let (qdevdir, qlvm) = (shell_quote(&devdir), shell_quote(&format!("{t}/etc/lvm")));
         let kept = format!("{RUN_DIR}/lvm-devices");
@@ -14997,10 +15009,14 @@ impl Builder<'_> {
     /// What the dump couldn't read of each btrfs, for a tool that failed:
     /// a note for what the restore goes on without (the user, 2026-12-22),
     /// and for a default subvolume taken from the source's mounts; a problem
-    /// for one that isn't known where fstab mounts it.
+    /// for one that isn't known where fstab mounts it, and for a name that load
+    /// can't make a subvolume by.
     fn btrfs_unread(&mut self) {
-        use super::layout::{ASSUMED, default_unread, mounts_of_the_default};
+        use super::layout::{ASSUMED, default_unread, mounts_of_the_default, name_problems};
         use crate::report::{COMPRESSION_UNREAD, some_of};
+        for p in name_problems(&self.layout.v) {
+            self.problem_once(p);
+        }
         for fs in self.layout.arr(&["storage", "btrfs"]).to_vec() {
             let uuid = s(&fs, "uuid").unwrap_or_default();
             let top = fs.get("top_level");

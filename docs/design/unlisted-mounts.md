@@ -41,7 +41,29 @@ GRUB work.
   but makes no filesystem on (NTFS, exFAT).
 - **A filesystem mounted at two paths** is restored at the first (fstab's,
   else the first by path). The second path is left out with a `!PATH/**`
-  glob, and a note says so.
+  glob, and a note says so. (Since 2026-12-25 also where something was mounted
+  below the second, as with `mount --rbind / /mnt/r`: that is let through again.
+  That is asked of every directory that a mount is on, at any place: whether the
+  backup has it, as the second shows it, somewhere that the restore reads
+  (`Landing::only_at`).  A directory that the dump saw to be empty needs none
+  (`storage.only_seen_at`, holt-json.md).  Where that isn't sure, or an older dump
+  can't tell, both go back, the second's into the filesystem below, and the note names
+  the places in doubt.  What was in /tmp, /var/tmp, /run
+  and the like under a tmpfs stays out all the same, and so does whatever only the
+  second shows where nothing was mounted below that, as before: the note names those
+  places.)
+- **A btrfs subvolume's name** may have a space, a tab or a backslash, which the
+  kernel writes as `\040`, `\011` and `\134`, or a comma (`\054` on newer kernels).
+  The dump keeps the kernel's spelling in `subvol` and `super_options`, and
+  `covered::bare` decodes it. Dumps from before 2026-12-25 took such a subvolume for
+  a directory of another mount that shows it: `unlisted::as_read` finds where their
+  backups have its files.  Their list of the subvolumes has any white space in a name
+  as one space: `layout::names_of_the_mounts` takes the name from the mounts, by the
+  subvolume's ID, or where only one can be meant; else load refuses the layout.  It
+  refuses one with a newline in its name too (`dump` warns of it): a list of
+  files to restore has one on each line, and `btrfs subvolume list` doesn't tell where
+  such a name ends.  Both only for a subvolume at / or that a line of fstab mounts: one
+  mounted by hand alone isn't mounted for the restore, and a note says where its files go.
 - **btrfs subvolumes** mounted by hand join the shared-snapshot plan.
 - **An unmounted fstab line of the same filesystem** is handled: the files are
   restored where the backup has them, and the filesystem isn't mounted at the

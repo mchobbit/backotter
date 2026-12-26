@@ -76,7 +76,8 @@ by name, rather than make a backup that would restore wrong.
   is not "needed".
 - `storage.backup_sources` (report/sources.rs): per file system its `path`
   in the tree, `from` (where the running system has it, null when it
-  doesn't), `device`, `fstype`, `subvol`, and a `mount` hint for one the
+  doesn't), `device`, `fstype`, `subvol` (as the kernel writes it, with `\040`
+  for a space), and a `mount` hint for one the
   system doesn't mount; the hint's `command` may be `bko-holt ro-mount`,
   `zfs-mount` or `xfs-mount`.  A btrfs mounted without `subvol=` or
   `subvolid=` is its default subvolume, "the top level unless set".

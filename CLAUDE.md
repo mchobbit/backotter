@@ -11,7 +11,8 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   never commits to `main` (see "Two controllers"); Bigfoot may also merge
   branches into `main` (see "Merging on Bigfoot" below). If you cannot tell which
   machine you are on, ask. The forks (restic, rustic, rustic_core) commit on
-  their branch `backotter` (main machine only).
+  their branch `backotter` (main machine, and Bigfoot: see "Fork commits on
+  Bigfoot" below).
 - Push when you think it's appropriate, without asking (user, 2026-12-25), in
   accordance with the best practices at
   https://gitmore.io/resources/checklists/git-workflow-standards-checklist
@@ -44,6 +45,19 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   - A conflict: resolve it only with the user, or `git merge --abort`.
   - What a branch needs before it merges (the OS gate, the user's approval of
     restore output, a named procedure's own OK) is unchanged.
+- Fork commits on Bigfoot (user, 2026-12-26): Claude on Bigfoot may commit to the
+  forks (`~/git/rustic_core`, `~/git/rustic`, `~/git/restic`) on their branch
+  `backotter`, and push it. The rules for the forks and for pushing hold as on
+  the main machine, and:
+  - Fetch first, and start only from a clean fork that is level with
+    `origin/backotter`. If the push is refused because it moved, fetch and
+    rebase your own unpushed commits; never force it.
+  - Before the push: a separate review, the fork's tests of what changed, and,
+    for restore output, the user's approval.
+  - Order: rustic_core, then rustic (`cargo update -p rustic_core`), then restic.
+  - Rebasing `backotter` onto an upstream release stays on the main machine.
+  - Named procedures (OtterGrind1, OtterGrind2, RescueGrind1) and OS branches
+    still make no fork commits from Bigfoot.
 - The checkout is shared with other sessions. Run `git status` first, stage only
   your own hunks (explicit pathspecs, `git add -p`, or `git apply --cached`),
   and never revert, stash, reset or commit another session's uncommitted work.
@@ -179,7 +193,7 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   `origin/main` into it at each cycle start (clean merges only), pushes that
   branch to origin after each commit, and the main machine or Bigfoot merges
   it back (docs/ottergrind1.md "Two controllers"). The second machine makes no fork
-  commits, no `vm-store publish` and adds no guests; those go to the report.
+  commits in these runs, no `vm-store publish` and adds no guests; those go to the report.
 - holt-warm tags start with the claim label (warm dirs live on the hosts).
 - Accepted guest lines and controller ledger rows move between controllers
   only with `testvm/ottergrind/merge-controller-state` (a union, never a copy

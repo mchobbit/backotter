@@ -284,7 +284,7 @@ Plain, short sentences:
 - items needing the user;
 - what is unpushed (`git log origin/main..BRANCH`, each fork's
   `origin/backotter..backotter`), and on the second machine that the branch
-  waits for the main machine to merge, what main has that it lacks, and any
+  waits to be merged into main, what main has that it lacks, and any
   merge of main that conflicted;
 - a clear verdict: is the frozen head fit to promote into holt-bin and to
   rebuild the rescue images from, and what must be fixed first if not. On

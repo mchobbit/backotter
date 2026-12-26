@@ -20,8 +20,8 @@
 //! all of it back.  So one that is there is of a run of this boot stage that
 //! stopped between the two, or whose `back` couldn't do it all, and the tree
 //! may have grub-install's files.  It is this restore's: load removes any
-//! other's before the stage's first step (status.rs, `boot_kept`), and a
-//! partition, format or restore stage every one.
+//! other's before the stage's first step (load/kept.rs), and each one once
+//! its tree has gone.
 //!
 //! The same layout's tree may also have been restored anew by hand, which no
 //! mark tells.  So `keep` takes from the old list only what GRUB's programs
@@ -384,9 +384,12 @@ fn merged(old: Vec<Kept>, found: Vec<Kept>) -> Vec<Kept> {
     files
 }
 
-/// `keep`: what it did, and its warnings.
+/// `keep`: what it did, and its warnings.  With no OWNER (`kept.for`) the
+/// stage's commands are run by hand, and nothing says whose an old list is:
+/// it counts where the files themselves tell, all with a birth time.
 fn keep(
     list: &Path,
+    owner: &Path,
     target: &str,
     dir: &str,
     sys: &mut impl Sys,
@@ -394,8 +397,15 @@ fn keep(
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let (mut found, mut warned) = (Vec::new(), Vec::new());
+    let told = |l: &Vec<Kept>| owner.exists() || l.iter().all(|k| k.file.born.is_some());
     let old = match std::fs::read(list) {
-        Ok(b) => parse_list(&b).ok_or_else(|| "not a whole list of this bko-holt's".to_string()),
+        Ok(b) => match parse_list(&b) {
+            None => Err("not a whole list of this bko-holt's".to_string()),
+            Some(l) if !told(&l) => {
+                Err("whose it is can't be told, on a file system without birth times".into())
+            }
+            Some(l) => Ok(l),
+        },
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e.to_string()),
     };
@@ -573,13 +583,15 @@ fn back(list: &Path, target: &str, dir: &str, sys: &mut impl Sys) -> Report {
 pub fn main(args: &[String]) -> u8 {
     let list = list_path();
     let list = Path::new(&list);
+    let owner = super::kept::marker();
+    let owner = Path::new(&owner);
     let warn = |w: &[String]| {
         for w in w {
             eprintln!("warning: bko-holt grub-meta: {w}");
         }
     };
     match args {
-        [what, target, dir] if what == "keep" => match keep(list, target, dir, &mut Real) {
+        [what, target, dir] if what == "keep" => match keep(list, owner, target, dir, &mut Real) {
             Ok((said, warned)) => {
                 println!("grub-meta: {said}");
                 warn(&warned);
@@ -699,7 +711,7 @@ mod tests {
     fn grub_installs_new_files_get_the_restored_modes() {
         let tmp = TempDir::new("grub-meta-mx");
         let (t, g, list) = mx(&tmp);
-        let (said, warned) = keep(&list, &t, "/boot/grub", &mut Real).unwrap();
+        let (said, warned) = keep(&list, &list, &t, "/boot/grub", &mut Real).unwrap();
         assert_eq!(said, "the metadata of 6 files in /boot/grub kept");
         assert!(warned.is_empty(), "{warned:?}");
         assert_eq!(mode(&list), 0o600);
@@ -758,7 +770,7 @@ mod tests {
         ] {
             let (t, g, list) = mx(&tmp);
             let efi = g.join("x86_64-efi");
-            keep(&list, &t, "/boot/grub", &mut Real).unwrap();
+            keep(&list, &list, &t, "/boot/grub", &mut Real).unwrap();
             if stopped != "before grub-install" {
                 grub_install(&g);
             }
@@ -775,7 +787,7 @@ mod tests {
             assert_eq!(list.exists(), stopped != "after back", "{stopped}");
             // Run again, and stopped again after grub-install; then to its end.
             for _ in 0..2 {
-                let (_, warned) = keep(&list, &t, "/boot/grub", &mut Real).unwrap();
+                let (_, warned) = keep(&list, &list, &t, "/boot/grub", &mut Real).unwrap();
                 assert!(warned.is_empty(), "{stopped}: {warned:?}");
                 grub_install(&g);
             }
@@ -796,14 +808,14 @@ mod tests {
     fn a_tree_restored_anew_by_hand_has_its_own_modes() {
         let tmp = TempDir::new("grub-meta-anew");
         let (t, g, list) = mx(&tmp);
-        keep(&list, &t, "/boot/grub", &mut Real).unwrap();
+        keep(&list, &list, &t, "/boot/grub", &mut Real).unwrap();
         grub_install(&g);
         put(&g.join("grub.cfg"), "load", 0o444);
         let core = g.join("x86_64-efi/core.efi");
         restore(&g.join("grub.cfg"), 0o644);
         restore(&core, 0o640);
         restore(&g.join("added.cfg"), 0o604);
-        keep(&list, &t, "/boot/grub", &mut Real).unwrap();
+        keep(&list, &list, &t, "/boot/grub", &mut Real).unwrap();
         grub_install(&g);
         put(&g.join("added.cfg"), "load", 0o644);
         let r = back(&list, &t, "/boot/grub", &mut Real);
@@ -813,6 +825,30 @@ mod tests {
         assert_eq!(mode(&g.join("added.cfg")), 0o604);
         // Not restored again: the first restore's.
         assert_eq!(mode(&g.join("x86_64-efi/load.cfg")), 0o664);
+    }
+
+    /// The stage's commands run by hand, with no `kept.for`: an old list
+    /// counts only where each file's birth time tells whose it is.
+    #[test]
+    fn by_hand_a_list_without_birth_times_doesnt_count() {
+        let tmp = TempDir::new("grub-meta-by-hand");
+        let (t, g, list) = mx(&tmp);
+        let none = tmp.path().join("no-kept.for");
+        keep(&list, &none, &t, "/boot/grub", &mut Real).unwrap();
+        let mut l = parse_list(&std::fs::read(&list).unwrap()).unwrap();
+        for k in &mut l {
+            k.file.born = None;
+        }
+        std::fs::write(&list, list_bytes(&l)).unwrap();
+        grub_install(&g);
+        let (_, warned) = keep(&list, &none, &t, "/boot/grub", &mut Real).unwrap();
+        assert!(
+            warned.len() == 1 && warned[0].contains("can't be told"),
+            "{warned:?}"
+        );
+        std::fs::write(&list, list_bytes(&l)).unwrap();
+        let (_, warned) = keep(&list, tmp.path(), &t, "/boot/grub", &mut Real).unwrap();
+        assert!(warned.is_empty(), "{warned:?}");
     }
 
     /// Which files of a run again GRUB's programs may have made: told from the
@@ -914,9 +950,9 @@ mod tests {
         let t = tmp.path().join("t");
         std::fs::create_dir_all(t.join("boot")).unwrap();
         let (ts, list) = (t.to_string_lossy().into_owned(), tmp.path().join("l"));
-        keep(&list, &ts, "/boot/grub", &mut Real).unwrap();
+        keep(&list, &list, &ts, "/boot/grub", &mut Real).unwrap();
         grub_install(&t.join("boot/grub"));
-        keep(&list, &ts, "/boot/grub", &mut Real).unwrap();
+        keep(&list, &list, &ts, "/boot/grub", &mut Real).unwrap();
         let l = parse_list(&std::fs::read(&list).unwrap()).unwrap();
         assert_eq!(l, Vec::new());
         let r = back(&list, &ts, "/boot/grub", &mut Real);
@@ -939,7 +975,7 @@ mod tests {
         let g = Path::new(&t).join("real-grub");
         symlink(out.join("f"), g.join("env")).unwrap();
         symlink(&out, g.join("dir")).unwrap();
-        let (said, _) = keep(&list, &t, "/boot/grub", &mut Real).unwrap();
+        let (said, _) = keep(&list, &list, &t, "/boot/grub", &mut Real).unwrap();
         assert_eq!(said, "the metadata of 6 files in /boot/grub kept");
         // A file, then a directory, that became a link since.
         std::fs::remove_file(g.join("grubenv")).unwrap();
@@ -1035,7 +1071,7 @@ mod tests {
             assert_eq!(mode(&g.join("x86_64-efi/core.efi")), 0o644);
         }
         // `keep` says so too, and makes a new one.
-        let (_, warned) = keep(&list, &t, "/boot/grub", &mut Real).unwrap();
+        let (_, warned) = keep(&list, &list, &t, "/boot/grub", &mut Real).unwrap();
         assert!(
             warned.len() == 1 && warned[0].contains("discarded"),
             "{warned:?}"
@@ -1074,7 +1110,7 @@ mod tests {
             }
         }
         assert_eq!(mode(&core), 0o664);
-        keep(&list, &t, "/boot/grub", &mut Real).unwrap();
+        keep(&list, &list, &t, "/boot/grub", &mut Real).unwrap();
         grub_install(&g);
         Real.set_xattr(&core, "user.new", b"n").unwrap();
         let r = back(&list, &t, "/boot/grub", &mut Real);
@@ -1342,7 +1378,7 @@ mod tests {
             let (t, g, kept) = mx(&tmp);
             let core = g.join("x86_64-efi/core.efi");
             let mut sys = Unreadable { list };
-            let (said, warned) = keep(&kept, &t, "/boot/grub", &mut sys).unwrap();
+            let (said, warned) = keep(&kept, &kept, &t, "/boot/grub", &mut sys).unwrap();
             assert_eq!(said, "the metadata of 6 files in /boot/grub kept");
             assert!(
                 warned.len() == 1

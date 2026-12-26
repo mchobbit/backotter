@@ -104,7 +104,7 @@ pub(crate) fn read(sys: &Sys, fstab: &Value, btrfs: &Value) -> Option<Value> {
             .as_array()?
             .iter()
             .find(|m| m.get("target").and_then(Value::as_str) == Some("/"))?;
-        Some((fs, norm(m.get("subvol").and_then(Value::as_str)?)))
+        Some((fs, crate::covered::bare(m.get_str("subvol")?)))
     })?;
     crate::load::shared::snapper_slot(&booted)?;
     let subs: Vec<&Value> = fs
@@ -297,6 +297,20 @@ pub(crate) mod tests {
         assert!(with("true").is_some());
         assert_eq!(with("null"), with("true"));
         assert!(with("false").is_none());
+    }
+
+    /// The kernel escapes the space in the booted slot's path; `btrfs subvolume
+    /// list` doesn't.
+    #[test]
+    fn a_slot_below_a_name_with_a_space() {
+        let t = guest();
+        let b = btrfs((269, "@/.snapshots/2/snapshot"));
+        let b = b.replace(r#""/@/"#, r#""/a\\040b/"#).replace("@/", "a b/");
+        let v = read(&sys(&t), &j(FSTAB), &j(&b)).unwrap();
+        assert_eq!(
+            v.at(&["booted", "path"]).and_then(Value::as_str),
+            Some("a b/.snapshots/2/snapshot")
+        );
     }
 
     #[test]

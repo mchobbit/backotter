@@ -41,6 +41,7 @@ pub mod grubprefix;
 pub mod jsonout;
 pub mod kdelinux;
 pub mod kernelfs;
+pub(crate) mod kept;
 pub mod keptwipe;
 pub(crate) mod landing;
 pub mod layout;

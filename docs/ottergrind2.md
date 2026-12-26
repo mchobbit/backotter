@@ -468,7 +468,7 @@ As OtterGrind1 (CLAUDE.md "Two controllers"): one farm-wide run at a time,
 enforced by the farm claim. Neither controller makes a fork commit, so both
 run the same loop. Bigfoot works on `og2/<YYYYMMDD>`: it merges `origin/main`
 at each cycle start and before the freeze (clean merges only), pushes the
-branch after each commit, and the Mac merges it back (`git merge --no-ff
+branch after each commit, and the Mac or Bigfoot merges it back (`git merge --no-ff
 origin/og2/DATE` under the commit lock, then reruns what the merge made due;
 [ottergrind1.md](ottergrind1.md) "Merging the branch back"). Bigfoot's
 findings store is merged into the Mac's with `og2 merge-findings DIR`, and
@@ -558,7 +558,7 @@ grind host; `cargo +nightly-2026-10-31 fuzz --version` works; `cargo miri
 
 The edits in `testvm/og2/phase2/` (its README.md): FAMILIES with
 gate:selftest's og2 lines, the preflight `--og2` diff, the janitor rows and
-the `fails` diff. They go on main (the Mac merges them) before any sync
+the `fails` diff. They go on main (the Mac or Bigfoot merges them) before any sync
 reaches hosts with og2 dirs. Then `og2 ledger-flush RUN` for each run's held
 rows.
 

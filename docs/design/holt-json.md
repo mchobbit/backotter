@@ -266,7 +266,22 @@ Read from the code, so the protocol is built on what's there.
   mounts that are no disk's (a tmpfs, an overlay) over a directory of a disk with
   files in it, which another mount shows: `target`, `fstype`, and `seen_at`, the
   places where they are seen (holt/README.md).  `load` has a WARNING note for each
-  whose files don't come back, and does nothing else by it.
+  whose files don't come back.
+- `storage.only_seen_at` (2026-12-26, Linux only): in every dump with a filesystem,
+  or a directory of one, mounted at two places, empty or not: the same three keys.
+  Of two mounts of one directory one had such a mount on it: what is seen at
+  `seen_at` isn't seen at `target`, and `mounted_over` doesn't have it.  That is
+  where a mount hides directories alone, or what the dump got no answer for; where
+  what hides it is an autofs, an overlay with a layer in that directory, or at /tmp,
+  /var/tmp, /run, /dev, /proc or /sys; where only a bind of the directory shows it;
+  and a tmpfs, ramfs, overlay or squashfs with anything in it at one of the two
+  alone (not a single file that was bound there).  With an empty `seen_at`: the dump
+  saw, through another mount, that the directory under the mount at `target` has
+  nothing in it; that also for the mounts that `mounts` has.  `load` leaves out the
+  second mount of a filesystem with something mounted below it only by this list: a
+  dump without it can't tell, and what a mount hides counts as seen where the list
+  doesn't say that it is empty (as in the dumps of its first day, which looked under
+  no disk's mount).
 - No keyboard: nothing in `holt/src` reads `vconsole.conf`,
   `/etc/default/keyboard` or any keymap file.  (Since RT10l the dump's
   `keyboard` section: `src/keyboard.rs`.)
@@ -1195,7 +1210,7 @@ Every event has `event`.  The rest:
 | `skip` | `stage`, `state` (`done`, `nothing`), `why` | `--through` skipped it as text mode does ("done already"), by status's rows as `--json` reads them (restore needs its mark, J10). |
 | `cmd` | `stage`, `n`, `of` (within the stage), `kind`, `argv`, `env` (pairs, `LC_ALL=C` first), `why`, `path` (write), `dev` (check), `stdin_bytes`, `private`, `archiver` (`part`, `parts`, on a command tagged as running the archiver), `runs_dry` (the dry run's archiver only) | Without `--commit`, the same with `would: true` (false with it), and no `cmd_done`.  In a dry run under `BKO_HOLT_NO_COMMIT`, the restore's archiver command also has `runs_dry: true`: it runs read-only as `restore --dry-run` ("The dry run, end to end", step 6), its `progress` and `warning` events follow it, and it still has no `cmd_done`; `argv` is the plan's, without what load adds to run it dry.  Long argv elements as in "Common rules". |
 | `progress` | `stage`, `n`, `part`, `parts`, `bytes`, `total_bytes` (null until known), `secs`, `errors` | From the archiver's `status` lines on its stdout (through an `sh -c` too), at most once a second for the first hour of the command, counted from the command's own start, then at most once every 5 s (open question 7); the last one always.  `errors` counts the `warning` events of this command so far (rustic's own `error_count` is 0 in a restore). |
-| `warning` | `stage`, `n`, `source` (`archiver`, `cmd`), `text`, `item` (archiver only) | The archiver's `[WARN] restore PATH: ...` lines on its stderr (colour codes stripped, `item` the PATH); a `warns` command's `warning:` lines, which text mode prints on stderr.  With the boot stage's first command (`cmd` too): files that another restore's boot stage had kept are discarded (layload.md, "The marks"). |
+| `warning` | `stage`, `n`, `source` (`archiver`, `cmd`), `text`, `item` (archiver only) | The archiver's `[WARN] restore PATH: ...` lines on its stderr (colour codes stripped, `item` the PATH); a `warns` command's `warning:` lines, which text mode prints on stderr.  With the boot stage's first command, or the restore stage's next one after its copy (`cmd` too): what an earlier boot stage had kept is discarded, was discarded, or may be of an earlier tree (layload.md, "The marks"). |
 | `silent` | `stage`, `n`, `secs` | The command now running has written nothing for `secs` seconds: at 5 minutes, then each time as long again (10, 20, 40...).  No sign that it failed: a copy, a mkfs or a dd can be silent for hours, and load leaves it running.  Text mode says it on stderr and in the log. |
 | `cmd_done` | `stage`, `n`, `status` (exit code, or null), `signal` (or null), `secs` | |
 | `stage_done` | `stage`, `secs`, `checked`, `would_restore` (the dry run's `restore` only) | `checked`: after the read-back showed it done; false in a dry run, which reads nothing back.  `would_restore`, when the dry run's archiver ran (open question 5): `files` and `dirs` (to restore, from its `Files:`/`Dirs:` lines; null if it printed none), `bytes` (its `total restore size`, which rustic-bko prints rounded to a tenth of its unit, e.g. `293.0 KiB`, in bytes; null if none), `size` (that text, several joined by ` + `), `ran` (archiver commands run dry), `not_run` (the stage's other archiver commands, a shared btrfs snapshot's script, left as `would`; their content isn't in the figures).  Absent otherwise. |

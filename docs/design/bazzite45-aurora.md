@@ -1,0 +1,363 @@
+# Bazzite 45 and Aurora 45 (approved)
+
+2026-12-26. Asked for by the user after a comparison with DistroWatch's top
+100. **Approved by the user 2026-12-26, with every recommended choice.** P1 is
+done ("What P1 found", at the end); P2 is next. It extends docs/design/bazzite.md, which holds
+the design; only the differences are here. *Check* marks what no one has
+seen on a running 45 system yet.
+
+## Why
+
+- `SUPPORTED` has `bazzite 44` only, so `bko-holt dump` refuses Bazzite 45.
+  Bazzite's stable stream moved to 45 on 2026-11-04, so an updated Bazzite
+  is one we refuse.
+- `check_supported` also refuses Fedora's own atomic desktops (Kinoite,
+  Silverblue) at 45.
+- Aurora is built from the same kind of image by the same project
+  (Universal Blue), but says `ID=aurora`, so no row takes it.
+
+## What is known (read 2026-12-26)
+
+| | Bazzite 45 | Aurora 45 |
+|---|---|---|
+| os-release | `ID=bazzite`, `VERSION_ID` from the Fedora base (`build_files/image-info.sh`) | `ID=aurora`, `ID_LIKE="fedora"`, `VERSION_ID=45`; keeps `OSTREE_VERSION` (`build_scripts/base/18-image-info.sh`) |
+| Image | `ghcr.io/ublue-os/bazzite:stable`, 45.20261221, 4.4 GB compressed | `ghcr.io/ublue-os/aurora:stable`, 45.20261222.1, 3.9 GB compressed |
+| Kernel | 7.3.9-ogc1.1.fc45 | 7.3.9-300.fc45 |
+| Base | Kinoite or Silverblue 45 | `quay.io/fedora-remix-atomic-desktops-preview/kde:45` |
+| Installer | Anaconda, `bootc` kickstart command, `rootflags=compress=zstd:1`; /boot labelled `bazzite_xboot` | Anaconda, the same command and flags; btrfs with `/`, `/home` and `/var`; `efi_dir = fedora`. *Check:* a separate /boot, and its label |
+
+Fedora's configuration for its atomic desktops, branch `f45`, still has:
+
+- composefs `enabled = yes`, not `verity` or `signed`, which load refuses;
+- bootupd with a static GRUB config, as on 44.
+
+So the design should hold with no change to dump or load beyond the rows.
+That is a forecast from sources, not a result: P1 tests it.
+
+**One difference to look at.** Neither Universal Blue image has an
+`ostree.commit` label; Fedora's do. They are repacked by another tool
+(Aurora's Justfile names chunkah). *Check* that the installed repository
+still has the shape dump expects: `mode=bare`, `.ostree.cfs` in each
+deployment, no `[ex-fsverity]`.
+
+## What stays refused
+
+As for Bazzite 44: LUKS, LVM, BIOS boot, no separate /boot, composefs
+`verity` or `signed`, and bootc's own composefs backend. Aurora's Justfile
+can already build disks with that last one, so P1 also checks that dump
+or load refuses such a disk with a clear reason.
+
+**LUKS is the gap users will meet:** both installers are Anaconda, which
+offers encryption. See decision 3.
+
+## Pieces
+
+| # | Piece | Done when |
+|---|---|---|
+| P1 | Look before changing code. Build `kinoite45` with `make-fedora.sh --ostree quay.io/fedora/fedora-kinoite:45 --name kinoite45 45-1.4`. It needs Fedora 45's key in `RELEASE_KEYS`, checked against Fedora's security page. In throwaway overlays, `bootc switch` it to `bazzite:stable` and to `aurora:stable`. Record os-release, `prepare-root.conf`, the repository's config, mounts and boot entries. | Every *check* above is answered in this file |
+| P2 | `holt/src/osrel.rs`: rows `("bazzite", "45")` and `("aurora", "45")`; Fedora's atomic desktops at 44 and 45. Tests use the real os-release files from P1 and still refuse 46, Bluefin, and Aurora 44. A scenario for each. Update holt's README. | Unit tests pass; reviewed |
+| P3 | Restore tests in QEMU: HoltTest1 on `kinoite45`, then on the two switched overlays, booting both deployments each time. The overlays are too big for the usual RAM disk size, so size them first with `ram-size.sh`. | PASS, and the user approves the restore comparison |
+| P4 | Register `kinoite45` as a farm guest (corpus, golden plan, Test2 and SticTest entries), as bazzite.md's B5 to B7 did for `kinoite44`. | `t2 self-test` is green; the guest is published |
+| P5 | BackShot1, Bazzite 45: restore the library's Bazzite 44 backup (`lib-bazzite`, a100), upgrade it to 45, then back up, wipe, restore and verify. This is the path existing users took, and leaves a 45 default with a 44 rollback. | PASS, both deployments boot |
+| P6 | BackShot1, Aurora 45: install from the official ISO, unencrypted, then the same round. | PASS |
+| P7 | Rows in bs1-all.md and `rows.json`; bazzite.md's "Out of scope" corrected. | Committed |
+
+Order: P1, P2, P3, then P4 and P5 side by side, then P6 and P7. A
+surprise in P1 or P3 that needs a change to restore output stops the work
+until the user has seen it.
+
+Known run times: HoltTest1 on `kinoite44` took 11 minutes; its BackShot1 row
+is estimated at 50 minutes. The new images are larger, so expect more.
+
+## Risks
+
+- **The images move.** `:stable` changes several times a month. P1 records
+  each digest, and P3 uses the same ones.
+- **A switched Kinoite isn't an installed Bazzite or Aurora.** It has their
+  files on Kinoite's layout. Only P5 and P6 test their installers' layouts.
+- **The upgrade in P5 may refuse** (signature policy, or too old a starting
+  image). Then install Bazzite 45 from its ISO instead.
+- **Newer btrfs features.** The rescue image must mount and make what
+  kernel 7.3 uses. P3 shows this.
+- **Fedora 46** will bring the same refusal again, around spring 2027. A
+  row per release stays the rule, so 46 needs `kinoite46` when its beta is
+  out, not after Bazzite moves.
+
+## Decisions for the user
+
+Decided 2026-12-26: the recommended choice for 1, 2 and 3. Decision 4 stays
+open: each laptop run is asked for at the time.
+
+1. **Where the work happens.** On `main`, in small commits (recommended:
+   this is mostly a new release of a supported system), or on a branch
+   `os/aurora` for Aurora's part.
+2. **`kinoite44` after this.** Keep it beside `kinoite45` until Fedora 44's
+   support ends (recommended: some users will still be on 44), or replace it
+   now and save its farm time.
+3. **Encrypted installs.** Do them next, as a separate piece for Bazzite,
+   Aurora and Kinoite together (recommended), include them here, or leave
+   them refused. Load already restores LUKS on openKylin's ostree. Here the
+   prebuilt initramfs must find the container by `rd.luks.uuid=`; load keeps
+   that UUID, so passphrase unlocking may need little. TPM2 unlocking
+   would be a further step.
+4. **The real-laptop runs.** P5 erases a100's internal disk. P6 erases the
+   testbed the user names (x13, a100 or g3), and needs the user at the
+   machine for the install. Each needs the user's word at the time.
+
+## What P1 found
+
+2026-12-26, on Chopin, with bko-holt 0.2.6 from `holt-bin` (0ebb18c9; its
+`osrel.rs`, `ostree.rs` and `load/ostree.rs` are the same as on `main` that
+day). holt was not changed.
+
+**In short.** Kinoite, Bazzite and Aurora 45 have the shape dump and load
+expect. Past the version check, dump reads all three without a warning, and
+load plans all three without a problem. No restore was run: that is P3. One
+thing needs more than the new rows: **dump accepts a system made with bootc's
+own composefs backend, and says nothing.**
+
+### The checks
+
+| Check | Answer |
+|---|---|
+| The repository's shape: `mode=bare`, `.ostree.cfs` in each deployment, no `[ex-fsverity]` | **Yes, on all three.** No object has fs-verity (134,101, 237,527 and 208,550 files looked at). The missing `ostree.commit` label makes no difference on disk |
+| Aurora: a separate /boot, and its label | **Yes, 2 GiB of ext4, with no label. From sources only**; P6 will show it. See "Aurora's installer" |
+| A disk made with bootc's composefs backend is refused with a clear reason | **No.** See "bootc's composefs backend" |
+
+### What was run
+
+| | Kinoite 45 | Bazzite 45 | Aurora 45 |
+|---|---|---|---|
+| Version | 45.20261226.0 | 45.20261221 | 45.20261222.1 |
+| Digest | `sha256:4ff625416bb9e5d4322f0c81c50cbae1cccd4abb9e6e3e8153c042773164f22a` (amd64), from the list `sha256:a1727ecac6a0a4aa857d1e349b1e85c00127b5550cf8d0934ed576eb8cc230a0` | `sha256:f4657136464032661431b24559223ad54e7a1f5181ab5c8718eae0a55259f94c` | `sha256:2efe6af6acf1821d2f7d77f5e369c34f31754bf9213aa6e7300e4807caa063a4` |
+| Kernel | 7.3.11-300.fc45 | 7.3.9-ogc1.1.fc45 | 7.3.9-300.fc45 |
+| ostree, bootupd | 2026.8, 0.4.1 | 2026.4, 0.3.2 | 2026.4, 0.3.2 |
+| Used on btrfs | 4.9 GiB | 11 GiB | 11 GiB |
+| Failed units | `systemd-remount-fs` | `bootloader-update` | both |
+
+The same on all three: bootc 1.17.1, rpm-ostree 2026.3, composefs 1.0.8,
+btrfs-progs 7.1, SELinux enforcing.
+
+- `kinoite45` was built with the command in P1. The ISO's key matches both
+  https://fedoraproject.org/security/ and Fedora's `fedora.gpg`.
+- Bazzite and Aurora came from a plain `bootc switch` in overlays of it. No
+  signature policy stopped them, and none was weakened: Kinoite's own policy
+  accepts any image from ghcr.io, so **their signatures were not checked**.
+  Their digests match what the registry gave separately.
+- **Kept:** `~/backotter-work/kinoite45-wt/` on Chopin has the guest and its
+  keys (`kinoite45/`), the ISO (`iso/`), every fact here (`facts/`) and dump's
+  JSON for each system (`dumps/`). A `.janitor-hold` file protects it.
+  The dumps were made past the version check, with a false os-release: look at
+  them, but don't use them as test data as they are.
+- **Deleted:** the overlays and the composefs disk. P3 makes them again by
+  digest. The downloads took 28 and 22 minutes.
+- The build and part of the Bazzite work ran in the RAM disk. The rest ran on
+  `/bkoscratch`, because other sessions needed the RAM disk.
+
+### The same as on 44
+
+- `prepare-root.conf` says `enabled = yes` and `readonly = true`. There is none
+  in `/etc/ostree`. The journal says "mounted successfully (verity=false)".
+- Mounts, subvolumes and the order of `/etc` before `/sysroot`; both deployment
+  roots have `+i`; two boot entries; `bootupd-state.json`;
+  `bootloader=none`.
+- btrfs features: `extref`, `skinny-metadata`, `no-holes`, `free-space-tree`,
+  `block-group-tree`, zstd. Nothing newer. load's `mkfs.btrfs` line names them all.
+
+### New on 45
+
+Compared with `kinoite44` as built on 2026-11-11:
+
+- **Boot entries start with `/boot`:** `linux /boot/ostree/default-...`, where 44
+  has `/ostree/default-...`. The repository's config has `bootprefix=true`. The
+  link `boot -> .` in /boot, which ostree always makes, lets the path work.
+  Anaconda 45 and `bootc install` both set this at install time (from their
+  sources). A Bazzite upgraded from 44 should therefore keep the old form, so
+  **both forms must work.** load's check of the entries should pass with the new form, because it
+  follows the link; no restore has shown it yet.
+- **fstab mounts /boot with `ro`** (44: `defaults`). Anaconda 45 writes this for
+  every ostree or bootc install (from its source). load's plan leaves the `ro`
+  out while it restores, as it must.
+
+### What dump says today
+
+- Kinoite: "this is a Fedora 45 atomic desktop (ID=fedora, VERSION_ID=45,
+  OSTREE_VERSION=45.20261226.0), and bko-holt dump supports Fedora's atomic
+  desktops (Silverblue, Kinoite) at 44 only"
+- Bazzite: "this is Bazzite (ID=bazzite, VERSION_ID=45), and bko-holt dump
+  supports only Debian 13, ..." (then the whole list)
+- Aurora: "this is Aurora (Version: 45.20261222.1) (ID=aurora, VERSION_ID=45),
+  and bko-holt dump supports only ..." (the same list)
+
+All three exit with 3. To see past that, dump ran in a mount namespace of its
+own where os-release said 44 (and, for Aurora, `ID=bazzite`). So **dump
+has not yet run on a system it knows as `aurora`.** Load planned a restore to a
+blank disk: no problems, and the same format, mount and `efibootmgr` commands
+for all three.
+
+### bootc's composefs backend
+
+Aurora's image, installed as its Justfile does it (`bootc install to-disk
+--bootloader grub --composefs-backend`, from its container), boots. It has
+none of the three signs `ostree::detect` looks for:
+
+| Sign | ostree | composefs backend |
+|---|---|---|
+| `/run/ostree-booted` | there | absent |
+| Source of `/` | `composefs` | `composefs:eb3dbd8f...` |
+| Kernel command line | `ostree=` | `composefs.digest=v1-sha512-12:eb3dbd8f...` |
+
+The image and os-release are the same as on ostree. So with the version check
+passed, **dump exits with 0, no warnings and `boot.ostree` null.** Its
+`backup_sources` are `/boot` and `/sysroot`, with no `/`. load does refuse, but
+only when the user restores, and only because "nothing in fstab or the ZFS
+datasets mounts /": this fstab is empty. An installer that writes `/` to fstab
+would remove even that.
+
+A restore of such a backup should not boot (reasoned, not tried): `/` is mounted
+with `verity=require`, and the archiver doesn't keep fs-verity.
+
+This gap is there today for any such system that says `bazzite 44`. It was
+not tried with other IDs, but nothing in the test above depends on the ID.
+The new rows would open it to Bazzite 45 and Aurora 45.
+
+### Aurora's installer
+
+From sources: get-aurora-dev/iso at 283723f, Anaconda's branch `fedora-45` at
+9be834b. Nothing was downloaded or run.
+
+- Aurora's profile lists `/`, `/home` and `/var` only, but Anaconda always adds
+  the platform's own partitions: `/boot/efi` (500 to 600 MiB) and `/boot`
+  (2 GiB). On x86 with GRUB, /boot is ext4 by default.
+- Nothing sets a label on /boot. Bazzite's `bazzite_xboot` comes from a script
+  of its own (`e2label`), which Aurora doesn't have.
+- Anaconda writes the whole fstab after bootc has finished, so `/` and `/boot`
+  should be in it, as load needs.
+- Anaconda 45 allows /boot on btrfs, so a user who partitions by hand can
+  leave out a separate /boot. That stays refused.
+
+### Where the plan was wrong
+
+- "The design should hold with no change to dump or load beyond the rows": true
+  for ostree, not for the composefs backend.
+- Aurora's published os-release has no `VARIANT` or `VARIANT_ID`, though
+  its current source writes both. Don't rely on them.
+
+### What P2 needs
+
+1. The rows, and Fedora's atomic desktops at 44 and 45. The test
+   `bazzite_and_kinoite` in `osrel.rs` expects a refusal of Bazzite 45 and of
+   Kinoite 45 ("at 44 only"), and must change.
+2. **New: dump refuses bootc's composefs backend, whatever the ID.** Signs: the
+   source of `/` starts with `composefs:` (or `transient:composefs=`, from
+   bootc's source, not seen), or the command line has `composefs.digest=` or
+   `composefs=` and no `ostree=`. The message should name the
+   backend and say that fs-verity isn't kept. This changes no restore output.
+   Do it before the rows, or in the same commit.
+3. A scenario for each system, with `/boot/ostree/...` in the boot entries and
+   `ro` on /boot in fstab; and one for the composefs backend.
+4. A test of load's `check_script` with the `/boot` form and the link
+   `boot -> .`, beside the old form.
+
+### What later pieces should know
+
+- **Bazzite restarts itself on its first boot.** `bazzite-hardware-setup` adds a
+  kernel argument (`bluetooth.disable_ertm=1` here), which makes a second
+  deployment and drops Kinoite's. Wait for that restart before taking a
+  baseline (P3, P5). Aurora doesn't do this: it keeps Kinoite as its rollback,
+  so P3 tests two different systems on one disk.
+- **`uupd.timer` is enabled on both** (04:00, and at the next boot if missed). It
+  would pull a newer image. Turn it off in the overlays.
+- `bootloader-update.service` fails on both switched systems: their bootupd
+  0.3.2 can't read the state that Kinoite's 0.4.1 wrote ("missing field
+  `rpm_evr`"). An install from their own ISO should not have this. Compare
+  failed units before and after the restore, as HoltTest1 does.
+- Bazzite has greenboot, which can boot the rollback after three failed boots.
+  Aurora doesn't.
+- An overlay took 7.2 GiB (Bazzite) and 7.7 GiB (Aurora), on a base of 5.6 GiB.
+
+### The os-release files
+
+Test data for P2, as read from `/usr/lib/os-release`.
+
+Kinoite 45:
+
+```
+NAME="Fedora Linux"
+VERSION="45.20261226.0 (Kinoite)"
+RELEASE_TYPE=stable
+ID=fedora
+VERSION_ID=45
+VERSION_CODENAME=""
+PRETTY_NAME="Fedora Linux 45.20261226.0 (Kinoite)"
+ANSI_COLOR="0;38;2;60;110;180"
+LOGO=fedora-logo-icon
+CPE_NAME="cpe:/o:fedoraproject:fedora:45"
+DEFAULT_HOSTNAME="fedora"
+HOME_URL="https://kinoite.fedoraproject.org"
+DOCUMENTATION_URL="https://docs.fedoraproject.org/en-US/fedora-kinoite/"
+SUPPORT_URL="https://ask.fedoraproject.org/"
+BUG_REPORT_URL="https://pagure.io/fedora-kde/SIG/issues"
+REDHAT_BUGZILLA_PRODUCT="Fedora"
+REDHAT_BUGZILLA_PRODUCT_VERSION=45
+REDHAT_SUPPORT_PRODUCT="Fedora"
+REDHAT_SUPPORT_PRODUCT_VERSION=45
+SUPPORT_END=2027-12-08
+VARIANT="Kinoite"
+VARIANT_ID=kinoite
+OSTREE_VERSION='45.20261226.0'
+```
+
+Bazzite 45:
+
+```
+NAME="Bazzite"
+VERSION="45.20261221 (Kinoite)"
+RELEASE_TYPE=stable
+ID=bazzite
+ID_LIKE="fedora"
+VERSION_ID=45
+VERSION_CODENAME="Kinoite"
+PRETTY_NAME="Bazzite"
+ANSI_COLOR="0;38;2;138;43;226"
+LOGO=bazzite-logo
+CPE_NAME="cpe:/o:universal-blue:bazzite:45"
+DEFAULT_HOSTNAME="bazzite"
+HOME_URL="https://bazzite.gg"
+DOCUMENTATION_URL="https://docs.bazzite.gg"
+SUPPORT_URL="https://discord.bazzite.gg"
+BUG_REPORT_URL="https://github.com/ublue-os/bazzite/issues/"
+SUPPORT_END=2027-12-08
+VARIANT="KDE"
+VARIANT_ID=bazzite
+OSTREE_VERSION='45.20261221'
+BUILD_ID="Stable (F45.20261221)"
+BOOTLOADER_NAME="Bazzite Stable (F45.20261221)"
+IMAGE_ID="bazzite-45.20261221"
+```
+
+Aurora 45 (the same on ostree and on the composefs backend):
+
+```
+NAME="Aurora"
+VERSION="45.20261222.1"
+RELEASE_TYPE=stable
+ID=aurora
+ID_LIKE="fedora"
+VERSION_ID=45
+VERSION_CODENAME="Stargazer"
+PRETTY_NAME="Aurora (Version: 45.20261222.1)"
+ANSI_COLOR="0;38;2;60;110;180"
+LOGO=fedora-logo-icon
+CPE_NAME="cpe:/o:universal-blue:aurora:45"
+DEFAULT_HOSTNAME="aurora"
+HOME_URL="https://getaurora.dev/"
+DOCUMENTATION_URL="https://docs.getaurora.dev"
+SUPPORT_URL="https://github.com/ublue-os/aurora/issues/"
+BUG_REPORT_URL="https://github.com/ublue-os/aurora/issues/"
+SUPPORT_END=2027-12-08
+OSTREE_VERSION='45.20261222.1'
+BUILD_ID="34ca6d5"
+IMAGE_ID="aurora"
+IMAGE_VERSION="45.20261222.1"
+```

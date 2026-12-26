@@ -880,6 +880,18 @@ back with `luksHeaderRestore` (no luksFormat), restores the VG with
 `vgcfgrestore`, restores /boot, the ESP, the deployments and their layers
 verbatim, and makes the `deepin` NVRAM entry for `\EFI\deepin\shimx64.efi`:
 no chroot, no update-initramfs, no update-grub, no grub-install.
+mageia10-luks (`make-mageia-luks.sh`: Mageia 10 as BackShot1's
+`mageia-bootstrap.sh --luks` installs it; UEFI without Secure Boot, GPT with
+a 300 MiB ESP at /boot/EFI, a 1 GiB ext4 /boot of its own, ext4 / in LUKS2
+(`crypt_root`) and swap; GRUB 2 without shim in EFI/mageia, one kernel,
+6.18.60; docs/design/mageia.md) was added on 2026-12-26 from its first
+HoltTest2 PASS, `t2h-20261226T1836-23a7` on chopin, dumped by bko-holt 0.2.6,
+the image the same as the run recorded (generation `-`).  Its golden plan
+makes the LUKS2 volume again with `cryptsetup luksFormat --type=luks2` and
+the source's parameters and UUID, runs dracut for each kernel,
+`grub2-install --target=x86_64-efi --efi-directory=/boot/EFI
+--bootloader-id=mageia --no-nvram` and `grub2-mkconfig`, makes the `mageia`
+NVRAM entry with efibootmgr, and closes `crypt_root`.
 The others weren't collected again ("Adding a source", below).  index.tsv's `host`, `run`, `result`,
 `report_time` (report.txt's mtime), `generated` (the dump's own time),
 `tool_version` and `generation` (the guest's image-state generation at
@@ -1276,6 +1288,19 @@ lines, check_plan ok, nothing scrubbed or filled.  Its first collection, on
 in `load_option_hex` (above).  `golden_plans` report: only deepin25
 differs (new), no invariant broken; plan.txt and plan.json blessed on
 cinqcent, no other guest's files changed.
+
+So did mageia10-luks (2026-12-26), collected and built twice from a private
+directory on chopin (/bkoscratch/linux-og-mga-corpus, mode 0700, deleted
+after the build; the warm holt build at /bkoscratch/holt-warm/linux-og-mga):
+chopin with 157 of its 162 strings and the raw dump's identifiers, cinqcent
+with 151 of its 156, copland with 131 of its 136, cage with 127 of its 132,
+czerny with 129 of its 134, clementi with 133 of its 138, Bigfoot (the
+controller) with the git e-mail, 0 findings (its plans scanned too); the same
+sha256 from both builds (src.json `6c2fbc6b...`, index.tsv `4642b6d3...`),
+19 identifiers, a plan of 157 lines, check_plan ok, nothing scrubbed or
+filled.  `golden_plans` report: only mageia10-luks differs (new), no
+invariant broken; plan.txt and plan.json blessed on chopin, no other guest's
+files changed.
 
 ## The golden plans
 

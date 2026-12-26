@@ -21,19 +21,19 @@ silently. GF1-GF11 are the milestones and D1-D12 the decisions. The
 estimates use gentoo.md's scale: its 4.75 d (est.) of G1-G7 were all done
 on 2026-11-12, so a day here is a unit of work, not a calendar day.
 
-## Status 2026-12-13
+## Status 2026-12-26
 
-GF1-GF8 are code on the branch `og1/20261211` (the second controller,
-Bigfoot), not yet merged into `main`, so not on main as "Order" below
-says. Nothing written since GF1 has run on the farm: what checks it is
-unit tests, holt scenarios, and gentoo.sh run whole under stand-ins
-(`test_gentoo_bootstrap.py`). The five new guests are registered in Test2
-and held in `testvm/test2/holds.json`: none is built, published or
-farm-tested. Their builds, SticTest1, HoltTest1 and bs1-qemu runs wait
-for the farm claim, and their `vm-store publish` is the main machine's (a
-second controller publishes nothing and adds no guests).
+GF1-GF8 are code on `main`, merged from `og1/20261211`. The five new guests
+are built, each on two hosts, and tested by hand from the second controller
+(Bigfoot, `linux-og`). They are not published, have no corpus dump and stay
+held in `testvm/test2/holds.json`. The user has four things to decide
+("Open" below). "Where it stands" and "What's left" further down describe
+2026-12-01, before the code.
 
-| # | Done as code | Still needs on the farm |
+The first table is the one of 2026-12-13: the code, and what each piece
+still needed then. The second says what the farm runs of 2026-12-26 gave.
+
+| # | Done as code | What it still needed on the farm (2026-12-13) |
 |---|---|---|
 | GF1 | (a)-(g) and the review: cee883b5, 3260189c, beba7297, 9e621458, 21da1f35, 5a961bea, fb1e5d0e, 37d61d47. judge.py's Gentoo mode excuse is gone; `gentoo` and `gentoo-systemd`'s golden plans re-blessed | HoltTest1 1G on `gentoo` and `gentoo-systemd` on two hosts, with the excuse gone: not run since. The Secure Boot refusal stays scenario-only (Risks) |
 | GF2 | the scenario `gentoo_btrfs_subvolumes`, after run `gentoo-2.18-20261201-140722` (06840e34) | the corpus rows and re-dumps: open (below) |
@@ -45,27 +45,88 @@ second controller publishes nothing and adds no guests).
 | GF7 | dump's `boot.initramfs.ugrd`, load's `UGRD_ONE_IMAGE` (3032d8c9); `gentoo-ugrd`'s build (1b4a0f2d); registered (7d9d86ae). The *check* was settled from ugrd's docs and source only | as GF5; whether ugrd's validation passes in the rescue chroot is for HoltTest1 to show (the plan notes it as untested) |
 | GF8 | the prebuilt `generic-uki` kept, `gentoo-uki` registered (ffd8b832); its build (5fa9330a) | as GF5; GuestTest2's K-gentoo must read the ESP's `EFI/Linux` UKIs first (holds.json) |
 
+All builds of 2026-12-26 use the stage3 `20261108T170107Z` and the Portage
+tree of 2026-12-26 00:45 UTC. Two builds of a guest never have the same
+SHA-256, because each has its own disk IDs, keys and LUKS salts. So "the same
+on both hosts" means the same stage3, tree and package plan, and it holds for
+all five. Peaks are HoltTest1's RAM-disk peaks.
+
+| # | Run on 2026-12-26 | Left |
+|---|---|---|
+| GF1 | HoltTest1 1G with the excuse gone: `gentoo` PASS on cage and czerny (4.3 GiB), `gentoo-systemd` PASS on cage and clementi (4.5 GiB) | nothing; the Secure Boot refusal stays scenario-only (Risks) |
+| GF2 | nothing | the corpus rows and the re-dumps (below) |
+| GF3 | bs1-qemu rehearsals PASS: `gentoo` and `ubuntu26-uefi` with `--detach --ssh-drop`, `fedora44-uefi` with `--detach` and the subvolume check | nothing; that a missing subvolume fails verify is covered by a unit test only |
+| GF4 | `gentoo-btrfs` on cage and copland: HoltTest1 PASS on both (6.1 GiB); `vm-update --try` ok on copland; bs1-qemu `--detach` with the subvolume check PASS on cage (3 subvolumes, the same); SticTest1 on both: 33 PASS, 4 LIMIT, 1 FAIL | the user's decision on the FAIL; publish, corpus dump, GuestTest2 |
+| GF5 | `gentoo-sdboot` on czerny and clementi, rebuilt with `DNSSEC=no` (9426633cc): `--try` ok on both; HoltTest1 FAIL on both, on one field only (4.7 GiB) | the user's decision on that field; K-gentoo; publish, corpus dump, GuestTest2 |
+| GF6a | `gentoo-luks` on cage and copland, with 4 GiB of memory (71cea7195): `--try` ok on both. HoltTest1 with main's bko-holt: PASS on cage, FAIL on copland; with the branch `fix/dmcrypt-key-slot`: PASS on both (5.0 GiB) | the user's approval of that branch, and its merge; publish, corpus dump, GuestTest2 |
+| GF6b | `bs1-qemu.py --luks-typed --strip-embedded-key` on `gentoo-luks` PASS | nothing |
+| GF7 | `gentoo-ugrd` on cage and copland: HoltTest1 PASS (4.9 GiB) and `--try` ok on both. ugrd's own validation passes in the rescue chroot, which answers GF7's *check* | publish, corpus dump, GuestTest2 |
+| GF8 | `gentoo-uki` on czerny and clementi, rebuilt as `gentoo-sdboot` was: `--try` ok on both. HoltTest1 with main's bko-holt: load refuses it (`/lib/modules/K/initrd`); with the branch `fix/gentoo-uki-initrd`: PASS on both (5.0 GiB), the UKI's SHA-256 unchanged | the user's approval of that branch, and its merge; K-gentoo; publish, corpus dump, GuestTest2 |
+
 Open, and why:
 
+- **Four decisions for the user.**
+  - `gentoo-btrfs`, SticTest1's FAIL. Files compressed one by one
+    (`chattr +c` or `btrfs.compression`), on a file system mounted without
+    `compress=`, come back uncompressed on disk. Their contents, flags and
+    property are right. Both tools write the data first and set the flags
+    last. Accept it as a known limit, or change the tools.
+  - `gentoo-sdboot`, HoltTest1's FAIL. The one field is
+    `boot.gentoo.bls.kernels.0.initrd_bytes`: the remade initrd is about
+    65 KB larger, mostly `dm-multipath.ko` and `binfmt_misc.ko`, which the
+    rescue machine had loaded. The restored system boots to "running" with 0
+    file differences. Accept it with a narrow judge rule, or fix the restore.
+  - `gentoo-luks`: approve `fix/dmcrypt-key-slot`. On copland the two key
+    slots' costs, 10 and 9, came back as 9 and 10. On cage both cost 9, which
+    hides the fault.
+  - `gentoo-uki`: approve `fix/gentoo-uki-initrd`.
+- **Publishing the five guests.** The main machine's: a second controller
+  publishes nothing. The builds are in
+  `/bkoscratch/gentoofin-wt/GUEST/vms/GUEST` on the hosts named above.
+  `janitor-rules.tsv` archives and then deletes `/bkoscratch/*-wt` 21 days
+  after their last change, so publish before mid-January 2027, or build
+  again.
+- **The five corpus dumps**, after the publish. Until then golden_plans.rs
+  would fail without the holds.
+- **GuestTest2.** The five guests have run only `vm-update --try` by hand.
+  For `gentoo-sdboot` and `gentoo-uki`, K-gentoo must first read the ESP:
+  `testvm/test2/guest/check-image.sh` lists only `/boot/vmlinuz-*` and
+  `/boot/kernel-*`, and their kernels are `ESP/MACHINE-ID/KV/linux` and
+  `ESP/EFI/Linux/MACHINE-ID-KV.efi`. That edit needs the user's OK, because
+  it re-keys every GuestTest2 cell.
 - **GF2's corpus rows.** `bs1-gentoo-btrfs` and `bs1-gentoo-luks` need the
-  two A100 runs' bs1-backup dumps. They aren't on Bigfoot (no run
-  directory under ~/backotter-work), so they come from the Mac's run
-  directories or mybig512 (GF2's *check*). Re-dumping `gentoo` and
-  `gentoo-systemd` at the current bko-holt (index.tsv still has their
-  holt-0.2.4 dumps) needs the guests booted on the farm.
-- **GF9.** Its rows run in a BackShot1All on the A100, with the user's
-  hands (the stick, the Done clicks), and lean on GF3's `--detach`, which
-  is not rehearsed yet. bs1-all.md still lists Gentoo among the rows with
-  no backup on the drive.
-- **GF10.** Everything in it is measured or read from runs that haven't
-  happened: the new guests' `estimates.tsv` and `ram-sizes.tsv` rows are
-  estimates, GuestTest2's image-states need built guests, the BackShot2
-  results of `bs2all-20261128-101037` aren't on Bigfoot either, and D12's
-  monthly rehearsals aren't set up in CarpetBeater.
+  two A100 runs' dumps. Both runs are on Bigfoot, in its copy of mybig512
+  (`mybig512-20261213/tree/backshot1/runs`). The dump isn't beside the
+  repository there, so look for it inside the backup (GF2's *check*).
+  `gentoo` and `gentoo-systemd` still have their holt-0.2.4 dumps in
+  index.tsv; re-dumping them needs the guests booted on the farm.
+- **GF9.** Both rows are in BackShot1All's `rows.json`
+  (`lib-gentoo-systemd-luks`, `lib-gentoo-openrc-btrfs`), 30 min each (est.),
+  and both backups are imported on Bigfoot. `--detach` is rehearsed (GF3).
+  Neither row has run: that takes a BackShot1All on the A100, with the user.
+- **GF10.**
+  - Done: the five guests' rows in `ram-sizes.tsv` and `estimates.tsv` are
+    measured (2026-12-26), and `holttest1all.batch` has all seven guests.
+  - BackShot2's results are in Bigfoot's copy of the ledger, but not yet in
+    bs2-all.md. `gentoo` and `gentoo-systemd` have only PASS rows, in
+    `bs2all-20261128-101037` and in `bs2all-20261201-141303`. The later run
+    has 14 tier 1 and 4 tier 2 rows for each, and 1032 and 1036 at tier 0.
+  - GuestTest2 isn't solid for the two older guests. Their last runs, on
+    2026-12-25, were a FAIL on log lines not yet accepted (`gentoo`), and a
+    failed update and then a HARNESS stop because `emerge --sync` couldn't
+    refresh its keys (`gentoo-systemd`). `DNSSEC=no` cured the same stop on
+    `gentoo-sdboot`, but `gentoo-systemd` gets it only when rebuilt.
+  - Image-state: only Chopin's `gentoo-systemd` has had a real update (one,
+    not on the other hosts). `gentoo` has had none. No record says what
+    `ping`'s file capability is after a real update.
+  - The new guests join BackShot2 once they have corpus rows.
+  - HoltTest1's README still says that 1G hasn't run since GF1 and that the
+    five aren't built; backshot1/README.md still says that GF3's rehearsals
+    haven't run.
+  - D12's monthly rehearsals aren't in `carpetbeater.batch`.
 
-GF11 (this section, gentoo.md's status table, backshot1/README.md,
-holt/README.md, layload.md and HoltTest1's 1G row) is done in the repo;
-memory `gentoo-support.md` is on the Mac and not updated from here.
+GF11 is done in the repo, apart from the README lines just named. Memory
+`gentoo-support.md` is on the Mac and not updated from here.
 
 ## Summary
 
@@ -297,7 +358,7 @@ Changes to bko-holt source go through High subagents, one per milestone
 | GF1 | **bko-holt fidelity fixes.** (a) `DRACUT_ONE_IMAGE` reads the image's mode and owner (`stat -c '%a %u:%g'`) before dracut and puts them back after, then the judge.py:283-285 rule and its judge-test.py:1427-1440 cases go (D2). (b) The fallback says `dracut` only if dracut is installed (`has("dracut")`), else `unknown` and a refusal naming it. (c) A Gentoo dump with `firmware.secure_boot` true and not `via_shim` is refused (D3). (d) On Gentoo, a missing ESP whose fstab names one is a problem, not a fallback to /boot/efi; the dump warning also covers an unmounted vfat `/boot`. (e) The `none` note says what it saw when /boot still has images. (f) Plan-time refusals on Gentoo for a ZFS root and for split-usr (`/bin` not a link into /usr); a musl CHOST gets a note "untested" (D4). Scenario tests for each; re-bless `gentoo` and `gentoo-systemd`'s golden plans | `cargo test` passes; the scenario's plan chmods back to the source's mode; HoltTest1 1G (`gentoo`, `gentoo-systemd`) PASSes on two hosts with the judge rule gone and 0 fsmeta differences; no other system's golden plan changes | 0.75 d |
 | GF2 | **Corpus and scenarios from the A100 runs.** `bs1-gentoo-btrfs` and `bs1-gentoo-luks` corpus rows from the two runs' bs1-backup dumps, as `bs1-slackware-current` was (corpus README:590-611). A btrfs-subvolume Gentoo scenario in scenarios.rs (`kernel-KV` already has one, scenarios.rs:4010-4033). Re-dump `gentoo` and `gentoo-systemd` at the current holt. *Check* whether the run directories on the Mac hold the dumps, or whether mybig512 must be read | two corpus builds give the same sha256; leak scans are 0 on both hosts and the Mac; the btrfs plan has `/@/boot` and `rootflags=subvol=@` through grub-mkconfig, dracut's `btrfs` module and the `/efi` grub-install | 0.3 d |
 | GF3 | **BackShot1 tooling.** `phase1 --detach` in `backshot1` and `bs1-backup`, on bs1-restore's pattern (:60-76: `setsid -f`, or `daemon` on FreeBSD; output and exit file in `/run/backotter/`), polled by the controller, which prints `RUN=`; then `cycle` uses it. bs1-backup records `btrfs subvolume list -a /` (nested ones too) and bs1-verify compares the set (paths and read-only flags, not IDs) outside the ostree branch, and skips it when the baseline has no record (every backup on mybig512 predates it). This changes verify for every btrfs BackShot1, not only Gentoo's. README notes beside phase 2's. *Check* whether `bs1-qemu.py` drives phase 1 through `backshot1` or calls bs1-backup itself | `test_bs1_*.py` pass, with a case for a baseline without the record; `bs1-qemu.py` on `gentoo` (OpenRC) and `ubuntu26-uefi` (systemd) PASS with `--detach` and an SSH drop forced mid-phase 1; one on a btrfs guest (`fedora44-uefi`; *check* its layout) PASSes with the subvolume check, and a deliberately missing subvolume fails verify | 0.6 d |
-| GF4 | **`gentoo-btrfs` guest** (D5). OpenRC, `efi-btrfs` (open gentoo.sh:100-114's gate to `GENTOO_METAL=no`, plus the layout in `bootstrap/common.sh`), installkernel with `dracut` only, so `layout=compat` with grub-mkconfig run by the build; two `gentoo-kernel-bin` slots (*check* that the pinned tree has two versions with binary packages); `emerge --config` for `.old` copies; `sys-firmware/intel-microcode[initramfs]`. `make-bootstrap.sh` case, `rebuild-one.sh`, rebuild-inputs, `classes.json` (G, uefi), `holt/spec.json`, `guest/spec.json`, `ram-sizes.tsv`, `estimates.tsv`, golden corpus, `stictest1/gentoo-btrfs` with a btrfs fixture (`stic/manifests.json`, `limits.json`, check-manifests' count), the vm-store, a GuestTest1 grade | built on one host and matching on a second by SHA-256; boots alone; `vm-update --try` ok; SticTest1 0 FAIL on two hosts for both archivers; HoltTest1 1G PASS on two hosts, with both kernels' images remade, the `.old` note, `intel-uc.img` unchanged and listed by the restored grub.cfg; `bs1-qemu.py` PASS with GF3's subvolume check | 1.25 d |
+| GF4 | **`gentoo-btrfs` guest** (D5). OpenRC, `efi-btrfs` (open gentoo.sh:100-114's gate to `GENTOO_METAL=no`, plus the layout in `bootstrap/common.sh`), installkernel with `dracut` only, so `layout=compat` with grub-mkconfig run by the build; two `gentoo-kernel-bin` slots (*check* that the pinned tree has two versions with binary packages); `emerge --config` for `.old` copies; `sys-firmware/intel-microcode[initramfs]`. `make-bootstrap.sh` case, `rebuild-one.sh`, rebuild-inputs, `classes.json` (G, uefi), `holt/spec.json`, `guest/spec.json`, `ram-sizes.tsv`, `estimates.tsv`, golden corpus, `stictest1/gentoo-btrfs` with a btrfs fixture (`stic/manifests.json`, `limits.json`, check-manifests' count), the vm-store, a GuestTest1 grade | built on two hosts from the same stage3, tree and package plan (not the same SHA-256: "Status 2026-12-26"); boots alone; `vm-update --try` ok; SticTest1 0 FAIL on two hosts for both archivers; HoltTest1 1G PASS on two hosts, with both kernels' images remade, the `.old` note, `intel-uc.img` unchanged and listed by the restored grub.cfg; `bs1-qemu.py` PASS with GF3's subvolume check | 1.25 d |
 | GF5 | **systemd-boot (`layout=bls`).** dump: the entries and the `/MACHINE-ID/KVER/` files they name are read already (boot.rs:308-350, 458-470); what is new is Gentoo's kernel list from them (version, `modules_installed`, the initrd's path), so `gentoo_initramfs` can walk it. load: a `bls` arm in `gentoo_initramfs` that runs `DRACUT_ONE_IMAGE` onto `ESP/MACHINE-ID/K/initrd`, then the generic `bootctl install --no-variables` (commands.rs:6826-6836) and the NVRAM entry; a source whose `/etc/machine-id` isn't the ESP directory's name is refused; `grub` stays as now. Guest **`gentoo-sdboot`**: systemd, `installkernel[dracut,systemd,systemd-boot]`, ESP at /efi, ext4 root, no LVM. The same registrations as GF4 | as GF4 (no bs1-qemu); the restored ESP's entries and images have the source's names; firmware boots `systemd-bootx64.efi`; the machine-id refusal has a scenario | 1.25 d |
 | GF6a | **OpenRC with LUKS, by dracut: holt and the guest.** Guest **`gentoo-luks`**: OpenRC, LUKS2 holding vg0 (ext4 /, XFS /home), ESP /efi, dracut's `crypt` without systemd, `rd.luks.uuid` in /etc/default/grub, key file in the initramfs, plus a second LUKS volume opened by OpenRC's `dmcrypt` from `/etc/conf.d/dmcrypt` (its key file on /). holt: a dump reader for `/etc/conf.d/dmcrypt`, so load checks that every device and key file it names is in the restored layout and backup | as GF4; after HoltTest1's restore the remade image has dracut's `crypt` module and no `systemd`, unlocks / by its key file, and OpenRC's `dmcrypt` opens the second volume; a scenario refuses a dmcrypt line naming a device the layout lacks | 1 d |
 | GF6b | **OpenRC with LUKS: BackShot1.** A non-systemd dracut drive-unlock family in `bs1-luks` (`rd.luks.key=PATH:LABEL=mybig512` through /etc/default/grub and grub-mkconfig, for Void too; bs1-luks-unattended.md's contingency). *Check* first how verify can tell the drive's key opened it: OpenRC has no journal, so likely a dracut hook writing `/run/backshot1-unlock`, as families D and E do. `gentoo-bootstrap.sh --layout luks-efi` and its rehearsal only with D8's second option (+0.25 d) | `test_bs1_luks.py` cases for the family; `bs1-qemu.py --luks-typed --strip-embedded-key` on `gentoo-luks` PASS, the restored system opened by the drive and asking without it; bs1-adopt run twice changes nothing | 0.75 d |
@@ -312,8 +373,10 @@ Order: GF1 and GF3 in parallel, then GF2. GF4 needs GF1, and needs GF3 for
 its rehearsal. GF5 comes next, and GF8 needs GF5's kernel list and guest
 build. GF6a and GF7 are independent of GF5; GF6b needs GF6a's guest and
 GF3. GF9 needs GF3, GF10 comes after the guests, and GF11
-comes last. Each piece is committed on main when its tests pass, and
-nothing is pushed until the user says so.
+comes last. GF1-GF8's code is on `main` and pushed (2026-12-26). What is
+left goes in this order: the user's four decisions, the two fix branches'
+merges, the publish, the corpus dumps, then GuestTest2 ("Status
+2026-12-26").
 
 ## Costs (est.)
 

@@ -39,25 +39,25 @@ claude/backshot2-alpine-fc847f, which merges main, after it took in 8f3398a.
 
 ## Status
 
-2026-12-13. The Thinkpad this spec was written for is gone; the A100 took
+2026-12-26. The Thinkpad this spec was written for is gone; the A100 took
 its place for BackShot1. docs/design/gentoo-finish.md (GF1-GF11) is the
-plan that finishes Gentoo support, and its "Status 2026-12-13" says what
-of it is done. Its GF1-GF8 are code on `og1/20261211`, not yet on `main`.
+plan that finishes Gentoo support, and its "Status 2026-12-26" says what
+of it is done and what is open. Its GF1-GF8 are code on `main`.
 
 | Variant | Guest | Code | Built | Tested |
 |---|---|---|---|---|
-| OpenRC, LVM (ext4 /, XFS /home), ESP /efi, `installkernel[dracut,grub]` | `gentoo` | G2 (2026-11-12); GF1's fixes since | yes (G1) | SticTest1 `g4f`, HoltTest1 1G `g5-3` and `g5-4`, bs1-qemu `g6-3` and `g6-4`, all 2026-11-12, before GF1; BackShot1 on the first Thinkpad, `gentoo-2.18-20261112-185749` PASS. HoltTest1 1G not rerun since GF1 |
-| systemd, LVM on LUKS2, ESP as /boot | `gentoo-systemd` | G2, G3; GF1's fixes since | yes (G3) | SticTest1 `g4f`, HoltTest1 1G `g5-2` and `g5-5`, bs1-qemu `g6-5` and `g6-6` and family S (2026-11-13), before GF1; on the A100, `gentoo-2.18-20261127-203852` PASS (family S; "Gentoo on the A100"). HoltTest1 1G not rerun since GF1 |
-| OpenRC, btrfs `@`/`@home`, ESP /efi; the guest adds the compat layout, two kernels, `.old` copies, `intel-uc.img` | `gentoo-btrfs` | GF4's build; bko-holt's btrfs path unchanged, with GF2's scenario | **no**: held | the guest: nothing (its SticTest1 entry is written, never run). The A100's OpenRC install on btrfs (one kernel, the `grub` layout): `gentoo-2.18-20261201-140722` PASS ("OpenRC on btrfs on the A100") |
-| systemd-boot, installkernel's `bls` layout, ESP /efi, ext4 / | `gentoo-sdboot` | GF5 | **no**: held | scenarios only |
-| OpenRC, LVM on LUKS2 opened by dracut without systemd, a second volume by `/etc/conf.d/dmcrypt` | `gentoo-luks` | GF6a; BackShot1's family R (GF6b) | **no**: held | scenarios and test_bs1_luks.py only |
-| OpenRC, LUKS2 holding btrfs `@`/`@home`, ugrd | `gentoo-ugrd` | GF7 | **no**: held | scenarios only; ugrd in a rescue chroot is untried |
-| systemd-boot, `gentoo-kernel-bin[generic-uki]`, installkernel's `uki` layout | `gentoo-uki` | GF8 | **no**: held | scenarios only |
+| OpenRC, LVM (ext4 /, XFS /home), ESP /efi, `installkernel[dracut,grub]` | `gentoo` | G2 (2026-11-12); GF1's fixes since | yes (G1) | SticTest1 `g4f`, HoltTest1 1G `g5-3` and `g5-4`, bs1-qemu `g6-3` and `g6-4`, all 2026-11-12, before GF1; BackShot1 on the first Thinkpad, `gentoo-2.18-20261112-185749` PASS. Since GF1: HoltTest1 1G PASS on cage and czerny, bs1-qemu with `--detach --ssh-drop` PASS (2026-12-26) |
+| systemd, LVM on LUKS2, ESP as /boot | `gentoo-systemd` | G2, G3; GF1's fixes since | yes (G3) | SticTest1 `g4f`, HoltTest1 1G `g5-2` and `g5-5`, bs1-qemu `g6-5` and `g6-6` and family S (2026-11-13), before GF1; on the A100, `gentoo-2.18-20261127-203852` PASS (family S; "Gentoo on the A100"). Since GF1: HoltTest1 1G PASS on cage and clementi (2026-12-26) |
+| OpenRC, btrfs `@`/`@home`, ESP /efi; the guest adds the compat layout, two kernels, `.old` copies, `intel-uc.img` | `gentoo-btrfs` | GF4's build; bko-holt's btrfs path unchanged, with GF2's scenario | yes, 2026-12-26 (cage, copland): held | the guest: HoltTest1 PASS on both, bs1-qemu PASS, SticTest1 33 PASS, 4 LIMIT, 1 FAIL on both (files compressed one by one: the user decides). The A100's OpenRC install on btrfs (one kernel, the `grub` layout): `gentoo-2.18-20261201-140722` PASS ("OpenRC on btrfs on the A100") |
+| systemd-boot, installkernel's `bls` layout, ESP /efi, ext4 / | `gentoo-sdboot` | GF5 | yes, 2026-12-26 (czerny, clementi): held | HoltTest1 FAIL on both, on the remade initrd's size only (the user decides) |
+| OpenRC, LVM on LUKS2 opened by dracut without systemd, a second volume by `/etc/conf.d/dmcrypt` | `gentoo-luks` | GF6a; BackShot1's family R (GF6b) | yes, 2026-12-26 (cage, copland): held | bs1-qemu PASS (family R); HoltTest1 PASS on both only with `fix/dmcrypt-key-slot`, which waits for the user |
+| OpenRC, LUKS2 holding btrfs `@`/`@home`, ugrd | `gentoo-ugrd` | GF7 | yes, 2026-12-26 (cage, copland): held | HoltTest1 PASS on both; ugrd works in the rescue chroot |
+| systemd-boot, `gentoo-kernel-bin[generic-uki]`, installkernel's `uki` layout | `gentoo-uki` | GF8 | yes, 2026-12-26 (czerny, clementi): held | HoltTest1 PASS on both only with `fix/gentoo-uki-initrd`, which waits for the user |
 
-The last five are registered in Test2 (HoltTest1 1G, GuestTest2) and held
-in `testvm/test2/holds.json` until built: not built, not published to the
-vm-store and not farm-tested. Their builds and runs wait for the farm
-claim, and the publish is the main machine's.
+The last five are registered in Test2 (HoltTest1 1G, GuestTest2) and still
+held in `testvm/test2/holds.json`: built and tested by hand, but not
+published to the vm-store, with no corpus dump and no GuestTest2 run. The
+publish is the main machine's.
 
 ## Why
 
@@ -252,7 +252,7 @@ services. Every input is checked:
 | `gentoo-systemd` | UEFI, GRUB x86_64-efi | `luks-esp`: ESP as /boot, / ext4 on LVM on LUKS2, keyfile in the initramfs as on `chimera-uefi` | systemd's dracut with its crypt module, `rd.luks` on the command line, a host-only image rebuilt in a chroot over LUKS; HoltTest1's oneshot candidate |
 
 gentoo-finish.md adds five more (`gentoo-btrfs`, `gentoo-sdboot`,
-`gentoo-luks`, `gentoo-ugrd`, `gentoo-uki`), registered but not built yet:
+`gentoo-luks`, `gentoo-ugrd`, `gentoo-uki`), built on 2026-12-26 but not published:
 "Status" above.
 
 Each one gets: `rebuild-one.sh` lines, the SticTest1 entry,
@@ -417,7 +417,7 @@ and bko-holt 7760c9e7c497 (395e643's holt/, built on Chopin):
   Since gentoo-finish.md's GF1(a) (cee883b5), load's Gentoo dracut
   (`DRACUT_ONE_IMAGE_KEEP_MODE`) puts the image's mode and owner back, and
   judge.py's excuse and its judge-test case are gone: a 0600 image is a
-  mode difference again. 1G hasn't been rerun since.
+  mode difference again. 1G passed that way on 2026-12-26.
 - **GuestTest1:** both guests are now covered by SticTest1 (0 FAIL on both
   hosts); the open item is G1's (no image-state yet; ping's privilege
   was ruled 2026-11-12 by the user: cap_net_raw or setuid root).
@@ -640,7 +640,7 @@ after `gentoo-2.18-20261201-135939` failed only on a log the controller's
 hand-started phase 1 wrote into `/` (backshot1/README.md, "OpenRC on
 btrfs"; GF3's `phase1 --detach` replaces that). Its backup is on
 mybig512 for gentoo-finish.md's GF9 row. The `gentoo-btrfs` guest (GF4)
-is this install with what a long-lived Gentoo adds; it isn't built yet.
+is this install with what a long-lived Gentoo adds.
 
 ## Pieces to build (ordered, est.)
 

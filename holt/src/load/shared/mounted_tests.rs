@@ -858,15 +858,28 @@ fn an_id_that_cant_be_given_is_said() {
         v.at_mut(&["boot"]).unwrap().put("extra", entry);
         repo_plan(&v)
     };
+    let is_asked = |b: &Built| text(b.stage(Stage::Restore)).contains(" btrfs-snapshot id ");
     let said = |b: &Built, what: &str| {
         let text = format!("{what} goes by the ID 258 of @s/b, which that can't have here");
         b.notes
             .iter()
-            .any(|n| n.contains(&text) && n.contains("put subvol=@s/b there"))
+            .any(|n| n.contains(&text) && n.contains("put subvol=@s/b "))
+            && is_asked(b)
     };
     let entry = "root=UUID=x rootflags=subvolid=258 ro";
     let b = plan_with(&[("/mnt/b", "nofail,subvolid=258")], "");
     assert!(said(&b, "fstab's line for /mnt/b"), "{:?}", b.notes);
+    // (Of two lines, the one that stops the start.)
+    let two = [
+        ("/mnt/b", "nofail,subvolid=258"),
+        ("/mnt/c", "subvolid=258"),
+    ];
+    let b = plan_with(&two, "");
+    assert!(said(&b, "fstab's line for /mnt/c"), "{:?}", b.notes);
+    note(
+        &b,
+        "BEFORE you restart, put subvol=@s/b in place of subvolid=258 in /mnt/bko-target/etc/fstab",
+    );
     let b = plan_with(&[], entry);
     assert!(said(&b, "a boot entry"), "{:?}", b.notes);
     for other in ["", "rootflags=subvolid=2580", "rootflags=subvolid=25"] {

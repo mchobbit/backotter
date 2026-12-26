@@ -452,15 +452,15 @@ impl Run {
         };
         let stayed = self.stayed.iter().filter(|s| s.fs == l.fs);
         let stayed: Vec<&str> = stayed.filter_map(|s| s.name.as_deref()).collect();
-        let by_hand = if stayed.is_empty() {
-            String::new()
+        let what = if stayed.is_empty() {
+            "use a bigger disk".to_string()
         } else {
             let all = stayed.join(", ");
             format!(
-                ".  Or delete some of the snapshots that this run didn't make, by hand ({all}), and run the restore stage again"
+                "delete some of the old snapshots that this run didn't make, by hand ({all}), and run the restore stage again, or use a bigger disk"
             )
         };
-        format!("it doesn't fit{without}: a bigger disk is needed{by_hand}")
+        format!("it doesn't fit{without}: {what}")
     }
 }
 

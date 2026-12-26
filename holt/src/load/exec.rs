@@ -3886,7 +3886,15 @@ fn missing_text(m: &Missing, is_booted: bool) -> String {
     if m.failed().any(|x| x.kept.is_some()) {
         text += &format!("\n{}", late::HOW_KEPT);
     }
-    text += if is_booted {
+    let by_hand = |x: &Lacks| x.text.contains(snapshots::BEFORE_RESTART);
+    text += if m.failed().all(by_hand) {
+        // (To restore them again wouldn't help.)
+        if is_booted {
+            ""
+        } else {
+            "\nThe boot and close stages are still to come."
+        }
+    } else if is_booted {
         "\nThey are still in the backup.  To try them again, while this system stays on: --only open (where the disks are encrypted, or hold LVM, RAID or a pool), then this load again with --through close.  It keeps the snapshots that are whole."
     } else {
         "\nThey are still in the backup.  The boot and close stages make the system start without them; run those first."

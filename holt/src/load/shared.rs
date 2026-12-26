@@ -144,8 +144,9 @@ pub struct Plan {
     /// mounted or not, with that line's place: without a subvolume there the
     /// system stops as it starts.
     pub needed: BTreeMap<String, String>,
-    /// The subvolumes whose ID a line of fstab goes by, with that line's place.
-    pub by_id: BTreeMap<String, String>,
+    /// The subvolumes whose ID a line of fstab or a boot entry goes by, with what that
+    /// is, and whether it is a line without `nofail` or `noauto`.
+    pub by_id: BTreeMap<String, (String, bool)>,
     /// What the temporary names of those not whole yet start with, if this has any
     /// (`snapshots::free_prefix`).
     pub unfinished: String,

@@ -18,7 +18,8 @@
 //!     or `noauto`: a subvolume is there, an empty one if need be, or else the
 //!     system would stop as it starts.  ID is the one in the plan here;
 //!   - `id TOP PATH ID WHAT`: it has the ID that WHAT, a line of fstab or a boot entry,
-//!     goes by.
+//!     goes by.  With `--fstab FILE` the system can't start without what that line
+//!     mounts, and FILE has it.
 //!
 //! Only what these made, and didn't finish, is ever deleted or emptied: what has
 //! the temporary name and isn't known to be whole (`WHOLE`); and in its own place
@@ -48,6 +49,9 @@ const BEGUN: &str = "btrfs.begun";
 /// Of the whole ones, those that this run of the restore stage made: the stage starts
 /// without this list.
 pub const MADE: &str = "btrfs.made";
+/// In the text of what only the user can put right: to make the snapshot again doesn't
+/// help.
+pub const BEFORE_RESTART: &str = "BEFORE you restart";
 /// What the last `aside` left (`Left`).
 pub const LEFT: &str = "btrfs.left";
 
@@ -862,8 +866,8 @@ impl Snap<'_> {
         }
     }
 
-    /// Whether it has ID, by which WHAT goes.
-    fn has_id(&self, id: u64, what: &str) -> Done {
+    /// Whether it has ID, by which WHAT goes; FSTAB: `by_name`'s.
+    fn has_id(&self, id: u64, what: &str, fstab: Option<&str>) -> Done {
         let place = self.place();
         let its = match self.host.is_sub(&place) {
             true => Some(self.id_of(&place)?),
@@ -887,8 +891,8 @@ impl Snap<'_> {
             Err(_) => "finds nothing to mount".into(),
         };
         Err(format!(
-            "{its}, and {what} goes by the ID {id}: that {now}; in the restored system, put subvol={} there, in place of subvolid={id}",
-            self.path
+            "{its}, and {what} goes by the ID {id}: that {now}; {}",
+            by_name(self.path, id, fstab)
         ))
     }
 
@@ -937,6 +941,18 @@ struct Aside<'a> {
     later: Vec<&'a str>,
 }
 
+/// What to do where something can't go by the ID ID of the subvolume PATH: at once, if
+/// it is a line of FSTAB that stops the start.
+pub fn by_name(path: &str, id: u64, fstab: Option<&str>) -> String {
+    let put = format!("put subvol={path}");
+    let Some(file) = fstab else {
+        return format!("in the restored system, {put} there, in place of subvolid={id}");
+    };
+    format!(
+        "{BEFORE_RESTART}, {put} in place of subvolid={id} in {file}, or the system stops as it starts; if that file isn't there any more, run load again with --only open (where the disks are encrypted, or hold LVM, RAID or a pool) and --only mount, change it, and run --only close"
+    )
+}
+
 /// ARGS' flags, those that take a value with it, as they come.
 fn flags<'a>(args: &'a [String]) -> Done<Vec<(&'a str, &'a str)>> {
     let mut out = Vec::new();
@@ -945,7 +961,7 @@ fn flags<'a>(args: &'a [String]) -> Done<Vec<(&'a str, &'a str)>> {
         let value = match f {
             "--in-place" | "--read-back" | "--by-id" | "--stays" | "--ro" => "",
             "--new-id" | "--unfinished" | "--base" | "--from" | "--clone-at" | "--clone-from"
-            | "--beside" | "--sibling" | "--later" => {
+            | "--beside" | "--sibling" | "--later" | "--fstab" => {
                 rest.next().ok_or_else(|| format!("{f} needs a value"))?
             }
             _ => return Err(format!("unknown option {f}")),
@@ -1054,7 +1070,7 @@ fn steps(args: &[String], host: &dyn Host) -> Done<u8> {
             archiver: archiver.iter().map(String::as_str).collect(),
         }),
         "place" => s.put_in_place(),
-        "id" => s.has_id(new_id, inner).map(|()| 0),
+        "id" => s.has_id(new_id, inner, one("--fstab")).map(|()| 0),
         "aside" if [DROP, FREE].map(Some).contains(&host.state().as_deref()) => {
             s.free(is("--by-id"), host.state().as_deref() == Some(FREE))
         }

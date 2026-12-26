@@ -1078,6 +1078,46 @@ fn an_id_that_is_lost_is_said() {
     assert_eq!(r.b.from("@b"), "1a2b3c4d:/mnt/top/@b");
 }
 
+/// The same where the plan knows it already (@s/a, with the higher ID, was written
+/// first): a line without `nofail` would stop the start, so the run ends with 7 and
+/// says what to change before that, and where.  To try again wouldn't help.
+#[test]
+fn an_id_that_was_never_to_be_had_is_said() {
+    let subs = [(258, "@s/b", 257, true), (260, "@s/a", 257, true)];
+    for (opts, how) in [
+        (
+            "subvolid=258",
+            "BEFORE you restart, put subvol=@s/b in place of subvolid=258 in /mnt/bko-target/etc/fstab, or the system stops as it starts; if that file isn't there any more, run load again with --only open (",
+        ),
+        (
+            "nofail,subvolid=258",
+            "in the restored system, put subvol=@s/b there, in place of subvolid=258",
+        ),
+    ] {
+        let mut v = with_lines(&subs, &[("/mnt/b", opts)]);
+        let all = v.at_mut(&["storage", "btrfs", "0", "subvolumes"]).unwrap();
+        for x in all.as_array_mut().unwrap() {
+            if x.get("id").and_then(Value::as_u64) == Some(258) {
+                x.put("gen", 700u64);
+            }
+        }
+        let r = Restore::new("never-had", v);
+        for until in ["restore", "close"] {
+            let (code, _, err) = r.load(&["--through", until]);
+            assert_eq!(code, EXIT_SNAPSHOTS, "{err}");
+            let err = err.replace(&*r.t.p("/").to_string_lossy(), "");
+            let said = format!(
+                "@s/b: it has the ID 261 here, and fstab's line for /mnt/b goes by the ID 258: that finds nothing to mount; {how}"
+            );
+            assert!(err.contains(&said), "{err}");
+            for no in ["To try them again", "start without them"] {
+                assert!(opts.contains("nofail") || !err.contains(no), "{err}");
+            }
+        }
+        assert!(r.t.p(&status::boot_marker()).exists());
+    }
+}
+
 /// Three old snapshots of @home and then @work, a writable copy: the live system's.
 fn old_and_live(work_of: u64) -> Value {
     let subs = [
@@ -1161,8 +1201,7 @@ fn what_stays_though_a_live_one_has_no_room() {
     let (code, _, err) = r.load(&["--through", "restore"]);
     assert_eq!((code, r.b.id("@s/1")), (EXIT_FAILED, Some(258)), "{err}");
     let said = "the btrfs snapshot @work couldn't be restored, and is a part of the live system: ";
-    let advice =
-        "it doesn't fit, not even without the snapshots @s/2, @s/3: a bigger disk is needed";
+    let advice = "it doesn't fit, not even without the snapshots @s/2, @s/3: use a bigger disk";
     assert!(err.contains(said) && err.contains(advice), "{err}");
     assert!(!r.t.p(&status::restore_done_marker()).exists());
     // One that can't be deleted isn't said to be gone.
@@ -1191,7 +1230,7 @@ fn what_stays_though_a_live_one_has_no_room() {
         }
         let (code, _, err) = r.load(&["--only", "restore"]);
         assert_eq!(code, EXIT_FAILED, "{err}");
-        let advice = "it doesn't fit: a bigger disk is needed.  Or delete some of the snapshots that this run didn't make, by hand (@s/1, @s/2), and run";
+        let advice = "it doesn't fit: delete some of the old snapshots that this run didn't make, by hand (@s/1, @s/2), and run the restore stage again, or use a bigger disk";
         assert!(err.contains(advice), "{err}");
         assert_eq!(all.map(|p| r.b.id(p)), ids, "{err}");
         assert!(all.iter().all(|p| !r.b.from(p).is_empty()));

@@ -505,7 +505,7 @@ live one again after each:
   is made from.  If one of these finds no room, others go for it in the same way: a
   live copy would need that room itself.
 - If nothing is left to delete, the stage fails.  It names what it deleted, and says
-  that a bigger disk is needed.
+  to use a bigger disk, or, where an earlier run made some, to delete those by hand.
 
 *What counts as made by this run.*  Each snapshot that this run of the `restore`
 stage made whole is in `RUN_DIR/btrfs.made`.  The stage starts without that file.  A
@@ -660,6 +660,12 @@ Limits:
   switching quotas on.
 - An empty subvolume takes up the IDs before its own only if a line of fstab goes by
   it.
+- Each deletion for a live one starts its restore again.  With many small snapshots
+  that can take hours.
+- Old snapshots may leave the boot stage too little room: there is no reserve yet.
+- What a live one is made from is never deleted for it, though that could be once the
+  live one is begun.
+- By hand, `aside` with `BKO_HOLT_SNAPSHOT=free` may fail on a read-only snapshot.
 
 **If the snapshots move to a stage after `boot`** (stage 1b), the steps can move
 as they are, but the live tree has changed by then: `boot` writes fstab,
@@ -679,10 +685,13 @@ rewrite that.  So, for both ("line" below):
 - If the disk is full before its turn, an empty subvolume takes the ID in its turn.
 - The plan gives such an ID to no other subvolume.  If a snapshot can't have its own
   (one with a higher ID was made before it), a note says so and what to write there:
-  the line finds nothing to mount.  A mounted snapshot is filled in place then, and keeps the ID.
+  the line finds nothing to mount.  A mounted snapshot is filled in place then, and
+  keeps the ID.
 - Once all are made, a step looks whether each has the ID that its line goes by
-  (`btrfs-snapshot id`).  If not, the run ends with 7, and says which subvolume that
-  line would mount, and what to write there: `subvol=PATH`.
+  (`btrfs-snapshot id`), also where the plan knew that it can't.  If not, the run ends
+  with 7, and says which subvolume that line would mount, and what to write there:
+  `subvol=PATH`.  A line without `nofail` or `noauto` stops the start: there it says to
+  change that before the restart, in which file, and how to mount that again.
 
 Of the boot entries load knows only what the dump has under `boot`: not each entry of
 a `grub.cfg`.  The subvolume at `/` keeps its ID, as `format` makes it.

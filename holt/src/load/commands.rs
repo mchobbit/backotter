@@ -10943,7 +10943,7 @@ impl Builder<'_> {
             let line = |x: &Sub| Some((x.id?, self.line_by_id(&devs, x.id?)?));
             let line_ids: BTreeSet<u64> = all.iter().filter_map(line).map(|(id, _)| id).collect();
             let by_id = all.iter().filter_map(|x| Some((x.path.clone(), line(x)?.1)));
-            let by_id: BTreeMap<String, String> = by_id.collect();
+            let by_id: BTreeMap<String, (String, bool)> = by_id.collect();
             // Where the tree isn't fstab's, the mounts here aren't the system's.
             let mut plan = if self.fstab_tree() {
                 let facts = crate::load::shared::Facts {
@@ -10960,8 +10960,9 @@ impl Builder<'_> {
             };
             let moved = plan.shared.iter().filter(|x| x.id != Some(x.new_id));
             let moved = moved.filter_map(|x| Some((x.id?, &x.path, by_id.get(&x.path)?)));
-            let moved = moved.map(|(id, path, what)| {
-                format!("{what} goes by the ID {id} of {path}, which that can't have here, and so finds nothing to mount; in the restored system, put subvol={path} there, in place of subvolid={id}")
+            let moved = moved.map(|(id, path, (what, stops))| {
+                let how = snapshots::by_name(path, id, stops.then(|| self.fstab()).as_deref());
+                format!("{what} goes by the ID {id} of {path}, which that can't have here, and so finds nothing to mount; {how}")
             });
             let moved: Vec<String> = moved.collect();
             plan.notes.extend(moved);
@@ -11035,27 +11036,35 @@ impl Builder<'_> {
         !is_aside && (its.peek().is_none() || its.any(may_stop_the_start))
     }
 
+    /// The restored system's fstab, from here.
+    fn fstab(&self) -> String {
+        format!("{}/etc/fstab", self.opts.target)
+    }
+
     /// What mounts a subvolume of the btrfs on DEVS by its ID ID: a line of fstab, or a
-    /// boot entry that the dump has.
-    fn line_by_id(&self, devs: &[String], id: u64) -> Option<String> {
+    /// boot entry that the dump has; and whether it is a line without `nofail` or
+    /// `noauto`, which stops the start.
+    fn line_by_id(&self, devs: &[String], id: u64) -> Option<(String, bool)> {
         let is_its = |l: &&Value| {
             let o = crate::mounts::unescape(&s(l, "options").unwrap_or_default());
             last_value(&o, "subvolid=").and_then(|i| i.parse().ok()) == Some(id)
         };
-        let line = self.btrfs_lines(devs).find(is_its);
-        if let Some(file) = line.and_then(|l| s(l, "file")) {
-            return Some(format!("fstab's line for {file}"));
+        let stops = |l: &&Value| may_stop_the_start(l) && !self.skips(l);
+        let mut plain = self.btrfs_lines(devs).filter(is_its).filter(stops);
+        let line = plain.next().or_else(|| self.btrfs_lines(devs).find(is_its));
+        if let Some((l, file)) = line.and_then(|l| Some((l, s(l, "file")?))) {
+            return Some((format!("fstab's line for {file}"), stops(&l)));
         }
         let boot = self.layout.v.get("boot").map(Value::compact);
         let mut after = boot.iter().flat_map(|b| b.split("subvolid=").skip(1));
         let has_id = |t: &str| t.split(|c: char| !c.is_ascii_digit()).next() == Some(&id.to_string());
-        after.any(has_id).then(|| "a boot entry".into())
+        after.any(has_id).then(|| ("a boot entry".into(), false))
     }
 
     /// What goes by the ID ID of a subvolume of the btrfs FS on DEVS: a line of
     /// fstab, the default subvolume, a qgroup's limit or place in another.
     fn goes_by_id(&self, fs: &Value, devs: &[String], id: u64) -> Option<String> {
-        if let Some(what) = self.line_by_id(devs, id) {
+        if let Some((what, _)) = self.line_by_id(devs, id) {
             return Some(format!("{what} goes by that"));
         }
         if default_subvolume(fs) == id {
@@ -13300,15 +13309,16 @@ impl Builder<'_> {
             if quota && !plan.shared.is_empty() {
                 self.btrfs_quota(&fs, &top, &plan, Some(&mark), out);
             }
-            for x in all.iter().filter(|x| !x.in_place && x.id == x.new_id) {
-                let Some(line) = plan.by_id.get(x.path) else {
+            for x in all.iter().filter(|x| !x.in_place) {
+                let Some((line, stops)) = plan.by_id.get(x.path) else {
                     continue;
                 };
                 let from = out.len();
                 let mut args = Making::helper("id", &top);
                 args.extend([x.path.to_string(), x.id.to_string(), line.clone()]);
+                args.extend(stops.then(|| ["--fstab".to_string(), self.fstab()]).into_iter().flatten());
                 out.push(Cmd::new(&args).why(format!(
-                    "{}: it has the ID that {line} goes by",
+                    "{}: whether it has the ID that {line} goes by",
                     x.path
                 )));
                 mark.set(&mut out[from..], Some((x.path, None)), Kind::Id);

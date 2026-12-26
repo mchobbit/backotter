@@ -203,7 +203,8 @@ class Offline(unittest.TestCase):
     settings) refuses the comparison settings it doesn't do, before anything is made."""
 
     SETTINGS = (("redump", "HT_SOURCE_REDUMP", "base=/x/bko-holt"), ("key-file-from", "HT_KEY_FILE_FROM", "boot"),
-                ("new-passphrase", "HT_NEW_PASSPHRASE", "1"), ("guest-key", "HT_GUEST_KEY", "/x/key"),
+                ("new-passphrase", "HT_NEW_PASSPHRASE", "1"), ("answer-prompt", "HT_ANSWER_PROMPT", "1"),
+                ("guest-key", "HT_GUEST_KEY", "/x/key"),
                 ("probe", "HT_PROBE", "/x/probe.sh"))
 
     def test_refused(self):
@@ -478,6 +479,166 @@ class NewPassphrase(unittest.TestCase):
         self.assertLess(body.index('kff_split "${flags[@]}"'), call, "after KFF_KEYS are split off")
         self.assertLess(body.index("for ((k = 0; k < ${#stages[@]}; k++)); do"), call)
         self.assertLess(call, body.index('TMO=3600 load_step 0 "$tag" "${map[@]}"'))
+
+
+# A bko-holt whose `load ... --only assemble` runs what holt/src/load/commands.rs's `ask` makes:
+# per container of ASKS ("NAME:DEV:SLOT", SLOT - for none named) a luksAddKey with the temporary
+# key, which reads a line of load's own stdin and stores it in T/keys/DEV; PLAIN names one made
+# with the temporary key alone.  EATER: a step before them that takes a line of its own.
+FAKE_LOAD = r"""#!/bin/bash
+T=%(t)s
+log() { printf '%%s\n' "$*" >> "$T/load.log"; }
+printf '%%s\n' "$*" >> "$T/argv"
+log '==== bko-holt load 0.2.6 ["load"]'; log "==== stage assemble"
+[ -z "${EATER:-}" ] || read -r _
+for c in ${PLAIN:-}; do log "cryptsetup luksFormat --batch-mode --type=luks1 --key-file=/run/bko-holt/keys/$c /dev/vdz"; done
+for c in ${ASKS:-}; do
+    IFS=: read -r name dev slot <<<"$c"
+    log "# $name: GRUB reads /boot from it: asks for the new passphrase"
+    log "cryptsetup luksFormat --batch-mode --type=luks1 --key-slot=7 --key-file=/run/bko-holt/keys/$name $dev"
+    opt=; [ "$slot" = - ] || opt="--key-slot=$slot "
+    log "cryptsetup luksAddKey --key-file=/run/bko-holt/keys/$name $opt--pbkdf-force-iterations=2000 $dev"
+    if ! IFS= read -r line; then
+        log "Nothing to read on input."
+        echo "bko-holt load: assemble: cryptsetup exit 1: Nothing to read on input." >&2; exit 5
+    fi
+    printf %%s "$line" > "$T/keys/${dev##*/}"
+done
+[ "${LOAD_RC:-0}" = 0 ] || echo "bko-holt load: assemble: mdadm said no" >&2
+exit "${LOAD_RC:-0}"
+"""
+
+
+class AnswerPrompt(unittest.TestCase):
+    """HT_ANSWER_PROMPT: load's own prompts in assemble, answered on its stdin."""
+
+    PASS = "made up words"
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory(prefix="ht1-cmp-")
+        self.addCleanup(t.cleanup)
+        self.t = Path(t.name)
+        self.r = self.t / "r"
+        for d in (self.r / "logs", self.t / "keys"):
+            d.mkdir(parents=True)
+        (self.t / "passphrase").write_text(self.PASS)
+        (self.t / "load").write_text(FAKE_LOAD % {"t": self.t})
+        (self.t / "load").chmod(0o755)
+
+    def settings(self, **env):
+        script = "set -uo pipefail; KFF=${K:-} NEWPASS=${NP:-}\n" + blocks(HT1, "answer-prompt")[0] + 'echo "[$ANSWER]"\n'
+        return bash(script, env)
+
+    def test_settings(self):
+        self.assertEqual(self.settings().stdout, "[]\n")
+        good = {"HT_ANSWER_PROMPT": "1", "K": "boot", "HT_NO_T2_ROW": "1"}
+        for change in ({}, {"K": "format"}, {"K": "mount"}, {"K": "restore"}, {"HT_THROUGH": "boot"}, {"HT_THROUGH": "close"}):
+            r = self.settings(**dict(good, **change))
+            self.assertEqual((r.stdout, r.returncode), ("[1]\n", 0), (change, r))
+        for change, said in (({"HT_ANSWER_PROMPT": "yes"}, "1 or unset"), ({"K": ""}, "not none"), ({"K": "partition"}, "not partition"),
+                             ({"K": "assemble"}, "not assemble"), ({"K": "close"}, "not close"), ({"NP": "1"}, "HT_NEW_PASSPHRASE"),
+                             ({"HT_NO_T2_ROW": ""}, "HT_NO_T2_ROW=1"), ({"HT_THROUGH": "restore"}, "HT_THROUGH=restore")):
+            r = self.settings(**dict(good, **change))
+            self.assertEqual((r.returncode, r.stdout), (2, ""), (change, r))
+            self.assertIn("HT_ANSWER_PROMPT", r.stderr, change)
+            self.assertIn(said, r.stderr, change)
+        r = bash("set -uo pipefail\n" + blocks(BSD, "answer-prompt")[0], {"HT_ANSWER_PROMPT": "1"})
+        self.assertEqual(r.returncode, 2, "ht1-bsd.sh refuses it")
+        self.assertEqual(bash("set -uo pipefail\n" + blocks(BSD, "answer-prompt")[0]).returncode, 0)
+
+    TWO = "root:/dev/vdb2:0 swap:/dev/vdb3:0"
+
+    def load(self, keys="--key-file root=/mnt/share/passphrase --key-file swap=/mnt/share/passphrase", name="assemble", **env):
+        """ht1.sh's own load_step over a fake ssh that runs the rescuer's command here, by sh."""
+        for f in ("load.log", "ssh", "argv"):
+            (self.t / f).unlink(missing_ok=True)
+        script = (STUBS + f"R={self.r} rkey=rk JPASS= HT_STARTED=ht1-started HT_PHASE=rebuild RHOLT={self.t}/load KFF_KEYS=({keys})\n"
+                  + "ht_stage() { :; }\nsleep() { :; }\n" + function(LIB, "ht_load_try") + blocks(HT1, "answer-prompt")[0]
+                  + "ANSWER=${ANS-1}\n" + function(HT1, "load_step")
+                  + 'json_is_stage() { return 1; }\n'
+                  + 'sshk() { shift; printf "%s\\n" "$1" >> ' + f"{self.t}/ssh\n"
+                  + '  case $1 in\n'
+                  + '    "cat /run/bko-holt/log/load.log") [ "${CAT_RC:-0}" = 0 ] || return "$CAT_RC"; cat ' + f"{self.t}/load.log ;;\n"
+                  + '    "cryptsetup open "*) local c=${1%%;*}; echo "LUKS header information"; '
+                  + f'cmp -s "{self.t}/keys/${{c##*/}}" {self.t}/passphrase || return 2 ;;\n'
+                  + f'    *) timeout 20 sh -c "${{1//\\/mnt\\/share\\/passphrase/{self.t}/passphrase}}" < /dev/null ;;\n  esac\n}}\n'
+                  + f'load_step 0 {name} --map vda=vdb --only {name} --commit; echo "rc=$?"\n')
+        r = bash(script, {k: str(v) for k, v in env.items()})
+        self.no_secret(r)
+        return r
+
+    def no_secret(self, r):
+        """The passphrase is in no log, output, argument or command."""
+        for f in [*(self.r / "logs").iterdir(), self.t / "load.log", self.t / "ssh", self.t / "argv"]:
+            if f.exists():
+                self.assertNotIn(self.PASS, f.read_text(), f.name)
+        self.assertNotIn(self.PASS, r.stdout + r.stderr)
+
+    def test_two_containers(self):
+        r = self.load(ASKS=self.TWO)
+        self.assertEqual(r.stderr, "")
+        self.assertEqual(r.stdout.splitlines(), [
+            "PASS load assemble (exit 0)",
+            "note: HT_ANSWER_PROMPT: assemble asked for /dev/vdb2's new passphrase beside its temporary key, and has the share's in keyslot 0",
+            "note: HT_ANSWER_PROMPT: assemble asked for /dev/vdb3's new passphrase beside its temporary key, and has the share's in keyslot 0",
+            "rc=0"])
+        for dev in ("vdb2", "vdb3"):
+            self.assertEqual((self.t / "keys" / dev).read_text(), self.PASS)
+            self.assertIn(f"+ cryptsetup open --test-passphrase --key-slot=0 --key-file=/mnt/share/passphrase /dev/{dev}\nLUKS header",
+                          (self.r / "logs/rebuild-answer.txt").read_text())
+        self.assertEqual((self.t / "argv").read_text(), "load /mnt/share/layout.json --map vda=vdb --only assemble --commit\n")
+
+    def test_no_slot_named(self):
+        r = self.load(ASKS="root:/dev/vdb2:-", PLAIN="swap")
+        self.assertIn("beside its temporary key, and has the share's\n", r.stdout)
+        self.assertIn("note: HT_ANSWER_PROMPT: swap: assemble asked for no passphrase beside a temporary key\nrc=0\n", r.stdout)
+        self.assertIn("cryptsetup open --test-passphrase --key-file=/mnt/share/passphrase /dev/vdb2;", (self.t / "ssh").read_text())
+
+    def test_no_prompt(self):
+        r = self.load(PLAIN="root swap")
+        self.assertIn("HARNESS HT_ANSWER_PROMPT: assemble asked for no passphrase beside a temporary key, so the run tests nothing", r.stdout)
+        self.assertIn("rc=1\n", r.stdout)
+
+    def test_an_earlier_calls_prompt_does_not_count(self):
+        # (load.log goes on over load's calls: only the last one's prompts are assemble's.)
+        script = (self.t / "load").read_text().replace("log '==== bko-holt", "log 'cryptsetup luksAddKey --key-file=/run/bko-holt/keys/root /dev/vdb2'\nlog '==== bko-holt")
+        (self.t / "load").write_text(script)
+        self.assertIn("HARNESS HT_ANSWER_PROMPT: assemble asked for no passphrase", self.load(PLAIN="root").stdout)
+
+    def test_unanswered(self):
+        # Five prompts, four lines: the fifth finds the end of its input, and nothing waits.
+        r = self.load(ASKS=" ".join(f"c{i}:/dev/vdb{i}:0" for i in range(2, 7)))
+        self.assertIn("HARNESS HT_ANSWER_PROMPT: load assemble: exit 5, a prompt left unanswered (logs/rebuild-assemble.err)", r.stdout)
+        self.assertIn("rc=1\n", r.stdout)
+        self.assertNotIn("PASS", r.stdout)
+
+    def test_answered_with_something_else(self):
+        (self.t / "load").write_text((self.t / "load").read_text().replace('printf %s "$line"', "printf %s other"))
+        r = self.load(ASKS=self.TWO)
+        self.assertIn("HARNESS HT_ANSWER_PROMPT: assemble asked for /dev/vdb2's new passphrase, and the share's doesn't open it by keyslot 0", r.stdout)
+        self.assertIn("rc=1\n", r.stdout)
+
+    def test_a_step_that_reads_a_line(self):
+        # (Every line is the passphrase, two a container: a step that took one leaves enough.)
+        self.assertIn("rc=0\n", self.load(ASKS=self.TWO, EATER="1").stdout)
+
+    def test_other_failures(self):
+        r = self.load(ASKS=self.TWO, LOAD_RC="6")
+        self.assertIn("FAIL load assemble: exit 6, want 0: bko-holt load: assemble: mdadm said no", r.stdout)
+        self.assertNotIn("HARNESS", r.stdout)
+        r = self.load(ASKS=self.TWO, CAT_RC="255")
+        self.assertIn("HARNESS HT_ANSWER_PROMPT: the rescuer's load.log couldn't be read after assemble", r.stdout)
+
+    def test_only_assemble_and_only_when_set(self):
+        for kw in ({"name": "format"}, {"ANS": ""}):
+            r = self.load(ASKS=self.TWO, **kw)
+            self.assertNotIn("HT_ANSWER_PROMPT", r.stdout, kw)
+            self.assertNotIn("passphrase", (self.t / "ssh").read_text(), kw)
+
+    def test_where_it_is(self):
+        text = HT1.read_text()
+        self.assertEqual(len(blocks(HT1, "answer-prompt")), 3)
+        self.assertLess(text.index("    NEWPASS=1\n"), text.index("# HT_ANSWER_PROMPT=1 (README"), "it reads KFF and NEWPASS")
 
 
 def bsd_dump(boot_code, name="vtbd0p1", disk="vtbd0", more=()):

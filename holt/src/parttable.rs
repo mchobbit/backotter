@@ -13,6 +13,8 @@
 use crate::bytes::{ByteSource, crc32, guid, is_zero, le32, le64, sub, utf16le};
 use crate::json::{Obj, Value};
 
+// --- MBR ---------------------------------------------------------------------
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct MbrPart {
     /// 1-4 primary, 5.. logical, numbered the way Linux does.
@@ -42,70 +44,6 @@ pub struct Mbr {
     pub boot_code: Vec<u8>,
     pub parts: Vec<MbrPart>,
     pub problems: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct GptPart {
-    pub number: u32,
-    pub type_guid: String,
-    pub uuid: String,
-    pub first_lba: u64,
-    pub last_lba: u64,
-    pub attributes: u64,
-    pub name: String,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Gpt {
-    pub revision: u32,
-    pub header_size: u32,
-    pub my_lba: u64,
-    pub alternate_lba: u64,
-    pub first_usable_lba: u64,
-    pub last_usable_lba: u64,
-    pub disk_guid: String,
-    pub entries_lba: u64,
-    pub entry_count: u32,
-    pub entry_size: u32,
-    pub primary_ok: bool,
-    pub backup: GptBackup,
-    pub backup_lba: u64,
-    pub parts: Vec<GptPart>,
-    pub problems: Vec<String>,
-}
-
-/// The backup GPT header's state, as the report's `backup_header` names it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GptBackup {
-    /// There and valid, and it agrees with a valid primary.
-    Ok,
-    /// A header is there, but it or its entries fail their CRC.
-    BadCrc,
-    /// No GPT header where the backup should be.
-    Absent,
-    /// Where the backup should be lies past the end of the disk.
-    Unreadable,
-    /// Valid, but its disk GUID or entries differ from the valid primary's.
-    Mismatch,
-}
-
-impl GptBackup {
-    /// The name the report writes.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Ok => "ok",
-            Self::BadCrc => "bad-crc",
-            Self::Absent => "absent",
-            Self::Unreadable => "unreadable",
-            Self::Mismatch => "mismatch",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Table {
-    Gpt { pmbr: Mbr, gpt: Gpt },
-    Mbr(Mbr),
 }
 
 pub fn is_extended(t: u8) -> bool {
@@ -238,6 +176,66 @@ pub fn read_mbr(src: &dyn ByteSource, ss: u64) -> Option<Mbr> {
         }
     }
     Some(mbr)
+}
+
+// --- GPT ---------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GptPart {
+    pub number: u32,
+    pub type_guid: String,
+    pub uuid: String,
+    pub first_lba: u64,
+    pub last_lba: u64,
+    pub attributes: u64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gpt {
+    pub revision: u32,
+    pub header_size: u32,
+    pub my_lba: u64,
+    pub alternate_lba: u64,
+    pub first_usable_lba: u64,
+    pub last_usable_lba: u64,
+    pub disk_guid: String,
+    pub entries_lba: u64,
+    pub entry_count: u32,
+    pub entry_size: u32,
+    pub primary_ok: bool,
+    pub backup: GptBackup,
+    pub backup_lba: u64,
+    pub parts: Vec<GptPart>,
+    pub problems: Vec<String>,
+}
+
+/// The backup GPT header's state, as the report's `backup_header` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GptBackup {
+    /// There and valid, and it agrees with a valid primary.
+    Ok,
+    /// A header is there, but it or its entries fail their CRC.
+    BadCrc,
+    /// No GPT header where the backup should be.
+    Absent,
+    /// Where the backup should be lies past the end of the disk.
+    Unreadable,
+    /// Valid, but its disk GUID or entries differ from the valid primary's.
+    Mismatch,
+}
+
+impl GptBackup {
+    /// The name the report writes.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::BadCrc => "bad-crc",
+            Self::Absent => "absent",
+            Self::Unreadable => "unreadable",
+            Self::Mismatch => "mismatch",
+        }
+    }
 }
 
 const GPT_SIG: &[u8] = b"EFI PART";
@@ -401,6 +399,14 @@ pub fn read_gpt(src: &dyn ByteSource, ss: u64) -> Option<Gpt> {
         parts,
         problems,
     })
+}
+
+// --- The table, and why the kernel shows none of it --------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Table {
+    Gpt { pmbr: Mbr, gpt: Gpt },
+    Mbr(Mbr),
 }
 
 /// The disk's partition table, if it has one.
@@ -639,6 +645,8 @@ impl Unshown {
     }
 }
 
+// --- JSON --------------------------------------------------------------------
+
 impl Table {
     pub fn boot_code(&self) -> &[u8] {
         match self {
@@ -852,6 +860,8 @@ pub fn gpt_attribute_flags(a: u64, type_guid: &str) -> Vec<String> {
     v
 }
 
+// --- Partition types ---------------------------------------------------------
+
 pub const ESP: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
 pub const BIOS_BOOT: &str = "21686148-6449-6e6f-744e-656564454649";
 pub const XBOOTLDR: &str = "bc13c2ff-59e6-4262-a352-b275fd6f7172";
@@ -1021,6 +1031,8 @@ pub fn mbr_type_name(t: u8) -> Option<&'static str> {
         _ => return None,
     })
 }
+
+// --- Tests -------------------------------------------------------------------
 
 /// Test helpers that build tables byte by byte, shared with other modules'
 /// tests.

@@ -105,24 +105,28 @@ mkdir -p /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
 mount -t btrfs -o subvolid=5,noatime /dev/sdq2 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
 touch -r /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 /run/bko-holt/times.top
 # @/.snapshots/1/snapshot: a snapshot of @ (ID 264, as on the source), under a temporary name until it is made exact
+# if one of its steps fails, go on with the next one after: bko-holt btrfs-snapshot aside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @/.snapshots/1/snapshot 264 --new-id 264 --ro --beside info.xml --beside grub-snapshot.cfg
 bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @/.snapshots/1/snapshot 264 --new-id 264 --base @
 # @/.snapshots/1/snapshot: made exact from the backup's /.snapshots/1/snapshot, cloning the files that @ has
 RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @/.snapshots/1/snapshot 264 --from latest:/.snapshots/1/snapshot --clone-at / --clone-from @ --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
 # @/.snapshots/1/snapshot: whole, so in its place
 bko-holt btrfs-snapshot place /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @/.snapshots/1/snapshot 264
 # @/.snapshots/2/snapshot: a snapshot of @/.snapshots/1/snapshot (ID 265, as on the source), under a temporary name until it is made exact
+# if one of its steps fails, go on with the next one after: bko-holt btrfs-snapshot aside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @/.snapshots/2/snapshot 265 --new-id 265 --ro --beside info.xml --beside grub-snapshot.cfg
 bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @/.snapshots/2/snapshot 265 --new-id 265 --base @/.snapshots/1/snapshot --base @
 # @/.snapshots/2/snapshot: made exact from the backup's /.snapshots/2/snapshot, cloning the files that @ has
 RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @/.snapshots/2/snapshot 265 --from latest:/.snapshots/2/snapshot --clone-at / --clone-from @ --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
 # @/.snapshots/2/snapshot: whole, so in its place
 bko-holt btrfs-snapshot place /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @/.snapshots/2/snapshot 265
 # @/.snapshots/3/snapshot: a snapshot of @/.snapshots/2/snapshot (ID 266, as on the source), under a temporary name until it is made exact
+# if one of its steps fails, go on with the next one after: bko-holt btrfs-snapshot aside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @/.snapshots/3/snapshot 266 --new-id 266 --ro --beside info.xml --beside grub-snapshot.cfg
 bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @/.snapshots/3/snapshot 266 --new-id 266 --base @/.snapshots/2/snapshot --base @/.snapshots/1/snapshot --base @
 # @/.snapshots/3/snapshot: made exact from the backup's /.snapshots/3/snapshot, cloning the files that @ has
 RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @/.snapshots/3/snapshot 266 --from latest:/.snapshots/3/snapshot --clone-at / --clone-from @ --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
 # @/.snapshots/3/snapshot: whole, so in its place
 bko-holt btrfs-snapshot place /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @/.snapshots/3/snapshot 266
 # @/.snapshots/4/snapshot: a snapshot of @/.snapshots/3/snapshot (ID 267, as on the source), under a temporary name until it is made exact
+# if one of its steps fails, go on with the next one after: bko-holt btrfs-snapshot aside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @/.snapshots/4/snapshot 267 --new-id 267 --ro --beside info.xml --beside grub-snapshot.cfg
 bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @/.snapshots/4/snapshot 267 --new-id 267 --base @/.snapshots/3/snapshot --base @/.snapshots/2/snapshot --base @/.snapshots/1/snapshot --base @
 # @/.snapshots/4/snapshot: made exact from the backup's /.snapshots/4/snapshot, cloning the files that @ has
 RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @/.snapshots/4/snapshot 267 --from latest:/.snapshots/4/snapshot --clone-at / --clone-from @ --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress

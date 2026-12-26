@@ -3,9 +3,11 @@
 //! fails").  One that fails doesn't end the stage: its snapshot is put aside
 //! or deleted, the others are made, and the boot stage still makes the live
 //! system start.  The run names each such snapshot as it fails and again at its
-//! end, and ends with exit status 7 (`EXIT_SNAPSHOTS`).  A step without this
-//! mark (`Cmd::late`) is the live system's: its failure ends the stage, as any
-//! other's.
+//! end, and ends with exit status 7 (`EXIT_SNAPSHOTS`).  Where the snapshot is a
+//! part of the live system (`Late::is_live`), or the step has no such mark
+//! (`Cmd::late`), its failure ends the stage, as any other's.  Only that the
+//! backup hasn't got the snapshot never does: that is said, and a live one is left
+//! empty.
 //!
 //! Without room for one, no other is made on that btrfs: the boot stage needs
 //! some, and what is there of a snapshot that lacks files is of no use.
@@ -46,10 +48,41 @@ pub struct Late {
     pub kept_at: Option<String>,
     /// The restored system mounts it there.
     pub mounted: bool,
+    /// It is a part of the live system.
+    pub is_live: bool,
+    /// The subvolume, this one or one nested in it, that a line of fstab without
+    /// `nofail` or `noauto` mounts, and that line's place.
+    pub line: Option<(String, String)>,
     pub kind: Kind,
     /// Run when it fails (`Kind::Makes`): puts what was made of the snapshot
     /// aside, or deletes it where `STATE` is set (load/snapshots.rs).
     pub undo: Option<Box<Cmd>>,
+}
+
+impl Late {
+    /// Whether the stage goes on where the step ends with the exit status STATUS.
+    pub fn may_fail(&self, status: Option<i32>) -> bool {
+        !self.is_live || self.kind == Kind::Makes && status == Some(EXIT_NOT_THERE)
+    }
+
+    /// What failed with the step, where that ends the stage: what the live system
+    /// lacks then.
+    pub fn lacks(&self) -> Option<String> {
+        let name = self.name.as_ref().filter(|_| self.is_live)?;
+        let line = self.line.as_ref().map(|(sub, at)| {
+            let what = if sub == name { "it" } else { sub };
+            format!(", as fstab mounts {what} at {at} without nofail or noauto")
+        });
+        let how = if self.kind == Kind::Makes {
+            "couldn't be restored"
+        } else {
+            "isn't as it was"
+        };
+        Some(format!(
+            "the btrfs snapshot {name} {how}, and is a part of the live system{}",
+            line.unwrap_or_default()
+        ))
+    }
 }
 
 /// The variable that tells a snapshot's steps, and the undoing, that there is no
@@ -214,7 +247,8 @@ impl Run {
     /// docs/design/backup-all-snapshots.md, "The reserve": a btrfs below it is
     /// full before an archiver says so.)
     pub fn state(&self, l: &Late) -> Option<&'static str> {
-        (l.kind == Kind::Makes && self.full.contains(&l.fs)).then_some(NO_ROOM)
+        let is_late = l.kind == Kind::Makes && !l.is_live;
+        (is_late && self.full.contains(&l.fs)).then_some(NO_ROOM)
     }
 
     /// The step L failed with the text WHY and the exit status STATUS: the
@@ -259,10 +293,11 @@ impl Run {
     }
 
     /// The undoing for the last that failed: what it LEFT, and why it failed
-    /// itself.  What the backup hasn't got is a failure, if that is.
-    pub fn undone(&mut self, left: Option<Left>, why: Option<&str>) {
+    /// itself.  What the backup hasn't got is a failure, if that is.  Whether the
+    /// step it was for is none.
+    pub fn undone(&mut self, left: Option<Left>, why: Option<&str>) -> bool {
         let Some(f) = self.failed.last_mut() else {
-            return;
+            return false;
         };
         f.stays = why.map(cause);
         f.left = left;
@@ -271,6 +306,7 @@ impl Run {
             f.is_absent = false;
             f.cause = "the backup hasn't got it".into();
         }
+        f.is_absent
     }
 }
 

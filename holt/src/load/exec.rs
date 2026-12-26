@@ -19,7 +19,7 @@
 
 use super::anew;
 use super::codes::{FailureCode, Problems};
-use super::commands::{Cmd, btrfs_top};
+use super::commands::Cmd;
 use super::grubmeta;
 use super::jsonout::{self, FailFacts};
 use super::keptwipe;
@@ -2453,6 +2453,38 @@ fn run_core(
                     .set("secs", jsonout::secs(cmd_t0.elapsed()))
                     .build()
             };
+            // A snapshot's, with the live system there: the rest goes on.
+            let mut goes_on = false;
+            let mut undoing = String::new();
+            if let (Err(f), Some(l)) = (&ran, &c.late) {
+                let status = f.exit();
+                if l.may_fail(status)
+                    && !f.stopped
+                    && !ev.stop_asked()
+                    && crate::sys::term_taken().is_none()
+                {
+                    log_line(&mut log, &format!("FAILED: {}", f.text));
+                    let state = late.fail(l, &f.text, status);
+                    let mut is_absent = false;
+                    if let Some(u) = l.undo.as_deref().filter(|_| late.can_undo(l)) {
+                        let left = sys.p(&format!("{RUN_DIR}/{}", snapshots::LEFT));
+                        let _ = std::fs::remove_file(&left);
+                        let undone = step(&in_state(u, state), &mut log, sys, ev, &at);
+                        let left = std::fs::read_to_string(&left).ok();
+                        is_absent = late.undone(
+                            left.and_then(|t| Left::read(&t)),
+                            undone.err().map(|e| e.text).as_deref(),
+                        );
+                    }
+                    // (A live one is left empty, or the stage ends.)
+                    goes_on = is_absent || !l.is_live;
+                    if goes_on {
+                        err += &snapshot_failed(&late, &mut log, ev, &at);
+                    } else if let Some(f) = late.failed.last() {
+                        undoing = format!("\n    {}", f.text());
+                    }
+                }
+            }
             match ran {
                 Ok(warnings) => {
                     // A `warns` command's warnings come with its end, but
@@ -2500,32 +2532,12 @@ fn run_core(
                         }
                     }
                 }
-                // A snapshot's, with the live system there: the rest goes on.
-                Err(f)
-                    if c.late.is_some()
-                        && !f.stopped
-                        && !ev.stop_asked()
-                        && crate::sys::term_taken().is_none() =>
-                {
-                    log_line(&mut log, &format!("FAILED: {}", f.text));
-                    if let Some(l) = &c.late {
-                        let state = late.fail(l, &f.text, f.exit());
-                        if let Some(u) = l.undo.as_deref().filter(|_| late.can_undo(l)) {
-                            let left = sys.p(&format!("{RUN_DIR}/{}", snapshots::LEFT));
-                            let _ = std::fs::remove_file(&left);
-                            let undone = step(&in_state(u, state), &mut log, sys, ev, &at);
-                            let left = std::fs::read_to_string(&left).ok();
-                            late.undone(
-                                left.and_then(|t| Left::read(&t)),
-                                undone.err().map(|e| e.text).as_deref(),
-                            );
-                        }
-                        err += &snapshot_failed(&late, &mut log, ev, &at);
+                Err(f) if goes_on => ev.emit(done(f.facts.status, f.facts.signal)),
+                Err(mut f) => {
+                    ev.emit(done(f.facts.status, f.facts.signal));
+                    if let Some(lacks) = c.late.as_ref().and_then(late::Late::lacks) {
+                        f.text = format!("{lacks}: {}{undoing}", f.text);
                     }
-                    ev.emit(done(f.facts.status, f.facts.signal));
-                }
-                Err(f) => {
-                    ev.emit(done(f.facts.status, f.facts.signal));
                     log_line(&mut log, &format!("FAILED: {}", f.text));
                     if !copied {
                         nothing_copied(sys, &copy_marks(false, there.as_deref()), &mut log);
@@ -2624,7 +2636,7 @@ fn run_core(
             let all: BTreeSet<_> = cmds
                 .iter()
                 .filter_map(|c| c.late.as_ref())
-                .filter(|l| l.kind == Kind::Makes)
+                .filter(|l| l.kind == Kind::Makes && !l.is_live)
                 .map(|l| (&l.fs, &l.name))
                 .collect();
             let failed = Some(&late.failed).filter(|f| !f.is_empty());

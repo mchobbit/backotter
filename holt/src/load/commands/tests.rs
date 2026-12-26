@@ -6922,6 +6922,10 @@ impl snapshots::Host for ShBtrfs<'_> {
         Ok(crate::load::unflag::Walked::default())
     }
 
+    fn fs_uuid(&self, top: &std::path::Path) -> std::io::Result<String> {
+        Ok(top.file_name().unwrap_or_default().to_string_lossy().into())
+    }
+
     fn run_dir(&self) -> std::path::PathBuf {
         self.dir.join("run")
     }

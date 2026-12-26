@@ -9,7 +9,7 @@ use crate::load::shared::mounted_tests::{Bench, TOP, TS, chain, layout, two_snap
 use crate::testutil::Tree;
 use std::cell::RefCell;
 
-const MOUNTS: &str = "36 35 253:19 / /mnt/bko-target rw,relatime - btrfs /dev/vdb3 rw\n37 36 253:17 / /mnt/bko-target/boot rw,relatime - ext4 /dev/vdb1 rw\n38 36 253:19 / /mnt/bko-target/home rw,relatime - btrfs /dev/vdb3 rw\n39 36 253:19 / /mnt/bko-target/mnt/top rw,relatime - btrfs /dev/vdb3 rw\n";
+const MOUNTS: &str = "36 35 253:19 / /mnt/bko-target rw,relatime - btrfs /dev/vdb3 rw\n37 36 253:17 / /mnt/bko-target/boot rw,relatime - ext4 /dev/vdb1 rw\n38 36 253:19 / /mnt/bko-target/home rw,relatime - btrfs /dev/vdb3 rw\n39 36 253:19 / /mnt/bko-target/mnt/top rw,relatime - btrfs /dev/vdb3 rw\n40 36 253:19 / /mnt/bko-target/srv/www rw,relatime - btrfs /dev/vdb3 rw\n";
 const MOUNTINFO: &str = "/proc/self/mountinfo";
 const WHOLE: &str = "/run/bko-holt/btrfs.whole";
 
@@ -72,7 +72,12 @@ impl Restore {
                     _: &At|
          -> Result<Vec<String>, StepFail> {
             self.ran.borrow_mut().push(c.clone());
-            let text = c.shell();
+            // (Without its note, which names other steps.)
+            let bare = Cmd {
+                why: None,
+                ..c.clone()
+            };
+            let text = format!("\n{}", bare.shell());
             // As the kernel shows it then.
             if text.contains("umount --recursive /mnt/bko-target;") {
                 self.t.file(MOUNTINFO, "");
@@ -104,7 +109,12 @@ impl Restore {
 
     /// Whether a step of the last run has WHAT.
     fn ran(&self, what: &str) -> bool {
-        self.ran.borrow().iter().any(|c| c.shell().contains(what))
+        let ran = self.ran.borrow();
+        let mut bare = ran.iter().map(|c| Cmd {
+            why: None,
+            ..c.clone()
+        });
+        bare.any(|c| c.shell().contains(what))
     }
 
     /// What the archiver restored on the bench, by where the backup has it.
@@ -381,20 +391,11 @@ fn a_mounted_one_that_fails() {
     assert!(err.contains("@a: restored, but it isn't mounted at /mnt/a: ") && !err.contains("is empty"), "{err}");
     assert_eq!(states(&r), ["inexact", "inexact"]);
     // The top level can't be mounted: none of them, and the stage goes on; but not
-    // where fstab wants a subvolume there.
+    // where the system starts from one.
+    let mut r = Restore::new("late-shut-live", chain_on_a_line(""));
     r.fails = &["\nmount -t btrfs -o subvolid=5,"];
-    r.b.write(WHOLE, "");
     assert_eq!(r.load(&["--only", "restore"]).0, EXIT_FAILED);
-    let mut v = two_snapshots();
-    for l in v
-        .at_mut(&["storage", "fstab"])
-        .and_then(Value::as_array_mut)
-        .unwrap()
-    {
-        let o = l.get_str("options").unwrap().to_string();
-        l.put("options", format!("nofail,{o}"));
-    }
-    let mut r = Restore::new("late-shut", v);
+    let mut r = Restore::new("late-shut", two_snapshots());
     r.fails = &["\nmount -t btrfs -o subvolid=5,"];
     let (code, _, err) = r.load(&["--only", "restore"]);
     assert_eq!(code, EXIT_SNAPSHOTS, "{err}");
@@ -563,25 +564,200 @@ fn chain_on_a_line(opts: &str) -> Value {
     )
 }
 
-/// The start: a line of fstab without `nofail` or `noauto` names a snapshot that
-/// wasn't mounted.  Whatever becomes of it, a subvolume is at its path, with its
-/// ID; or the stage fails and says why.
+/// A snapshot that a line of fstab without `nofail` or `noauto` names, or one that is
+/// nested in it, is a part of the live system, wherever that mounts it: its failure
+/// ends the stage, with its name and that line's (the user, 2026-12-26).
 #[test]
-fn a_line_of_fstab_finds_a_subvolume() {
-    for (name, why) in [
-        ("start-failed", "error: connection lost"),
-        ("start-full", "error: No space left on device"),
+fn one_that_fstab_needs_is_live() {
+    let snapper = "@s/.snapshots/7/snapshot";
+    let etc = format!("{snapper}/etc");
+    let on_lines = |opts: &str| {
+        let v = layout(
+            &[(257, "@home", 0, false), (258, "@old", 257, true)],
+            &[("/home", "@home"), ("/mnt/old", "@old")],
+            &[
+                ("/home", "subvol=@home"),
+                ("/mnt/old", &format!("{opts}subvol=@old")),
+            ],
+        );
+        let nested = layout(
+            &[
+                (257, "@home", 0, false),
+                (258, snapper, 257, true),
+                (259, &etc, 0, false),
+            ],
+            &[("/home", "@home"), ("/mnt/top", "")],
+            &[
+                ("/home", "subvol=@home"),
+                ("/media/etc", &format!("{opts}subvol={etc}")),
+            ],
+        );
+        [
+            (v, "@old", "it", "/mnt/old", "/mnt/old"),
+            (
+                chain_on_a_line(opts),
+                "@s/2",
+                "it",
+                "/srv/old",
+                "/mnt/top/@s/2",
+            ),
+            (
+                nested,
+                snapper,
+                &*etc,
+                "/media/etc",
+                "/mnt/top/@s/.snapshots/7/snapshot",
+            ),
+        ]
+    };
+    for why in ["error: connection lost", "error: No space left on device"] {
+        for (v, name, what, at, from) in on_lines("") {
+            let r = Restore::new("needed", v);
+            r.b.write("bad", &format!("1a2b3c4d:{from}\n"));
+            r.b.write("why", why);
+            let (code, _, err) = r.load(&["--through", "restore"]);
+            assert_eq!(code, EXIT_FAILED, "{name}: {err}");
+            let said = format!(
+                "the btrfs snapshot {name} couldn't be restored, and is a part of the live system, as fstab mounts {what} at {at} without nofail or noauto: "
+            );
+            assert!(err.contains(&said) && err.contains(why), "{err}");
+            assert!(!r.t.p(&status::restore_done_marker()).exists());
+            // It goes on from there.
+            r.b.write("bad", "");
+            let (code, _, err) = r.load(&["--through", "restore"]);
+            assert_eq!(code, EXIT_OK, "{err}");
+            assert_eq!(r.b.from(name), format!("1a2b3c4d:{from}"));
+        }
+    }
+    for opts in ["nofail,", "noauto,"] {
+        for (v, name, _, _, from) in on_lines(opts) {
+            let r = Restore::new("not-needed", v);
+            r.b.write("bad", &format!("1a2b3c4d:{from}\n"));
+            let (code, _, err) = r.load(&["--through", "restore"]);
+            assert_eq!(code, EXIT_SNAPSHOTS, "{err}");
+            assert!(
+                err.contains(&format!("  {name}: failed: error: connection lost")),
+                "{err}"
+            );
+            assert!(r.t.p(&status::restore_done_marker()).exists());
+        }
+    }
+    // The backup hasn't got the one that it is nested in: both are there, empty.
+    let [_, _, (v, name, _, _, from)] = on_lines("");
+    let r = Restore::new("needed-gone", v);
+    r.b.write("gone", &format!("1a2b3c4d:{from}\n"));
+    let (code, _, err) = r.load(&["--through", "restore"]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert!(r.b.id(name).is_some() && r.b.id(&etc).is_some(), "{err}");
+}
+
+/// One of the live system's that the backup hasn't got: an empty subvolume with its
+/// ID, no failure, and status has it, so that nobody misses its files.
+#[test]
+fn a_live_one_that_the_backup_hasnt_got() {
+    let work = layout(
+        &[(257, "@home", 0, false), (258, "@work", 257, false)],
+        &[("/home", "@home"), ("/mnt/top", "")],
+        &[("/home", "subvol=@home")],
+    );
+    let www = layout(
+        &[(257, "@home", 0, false), (258, "@www", 257, true)],
+        &[("/home", "@home"), ("/srv/www", "@www")],
+        &[("/home", "subvol=@home"), ("/srv/www", "subvol=@www")],
+    );
+    for (v, name, at) in [
+        (work, "@work", "/mnt/top/@work"),
+        (www, "@www", "/srv/www"),
+        (chain_on_a_line(""), "@s/2", "/mnt/top/@s/2"),
     ] {
-        let r = Restore::new(name, chain_on_a_line(""));
-        r.b.write("bad", "1a2b3c4d:/mnt/top/@s/2\n");
-        r.b.write("why", why);
+        let mut r = Restore::new("live-gone", v);
+        if name == "@www" {
+            r.b.write("next", "258");
+            r.b.subvolume(name);
+        }
+        let id = r.b.id(name);
+        r.b.write("gone", &format!("1a2b3c4d:{at}\n"));
         let (code, _, err) = r.load(&["--through", "restore"]);
-        assert_eq!((code, r.b.id("@s/2")), (EXIT_SNAPSHOTS, Some(259)), "{err}");
+        assert_eq!(code, EXIT_OK, "{err}");
         assert!(
-            r.b.from("@s/2").is_empty() && err.contains("; an empty subvolume is in its place"),
+            err.contains(&format!("{name}: the backup hasn't got it")),
             "{err}"
         );
+        assert!(
+            r.b.id(name).is_some() && (id.is_none() || r.b.id(name) == id),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read_dir(r.b.top(name)).unwrap().count(),
+            0,
+            "{err}"
+        );
+        let st = r.status();
+        let missing = st
+            .get("snapshots_missing")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert_eq!(missing.len(), 1, "{}", st.compact());
+        let has = ["path", "state", "at"].map(|k| missing[0].get_str(k).unwrap());
+        assert_eq!(has, [name, "not-in-backup", at]);
+        assert_eq!(row(&st, "restore").0, "done");
+        // It can't be left empty either.
+        r.fails = &[" btrfs-snapshot aside "];
+        r.b.write(WHOLE, "");
+        let (code, _, err) = r.load(&["--only", "restore"]);
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        assert!(
+            err.contains(&format!("the btrfs snapshot {name} couldn't be restored")),
+            "{err}"
+        );
+        assert!(err.contains("the backup hasn't got it"), "{err}");
     }
+}
+
+/// The source has a subvolume by a name that load gives what isn't whole yet, left
+/// by an earlier restore that failed: load takes other names, and both come back.
+#[test]
+fn the_source_has_such_a_name() {
+    let old = ".bko-holt-unfinished-258";
+    let at = |sv: &str| format!("1a2b3c4d:/mnt/top/{sv}");
+    // (Of another snapshot, and with its own ID.)
+    for subs in [
+        &[(258, "@s/9", 257, true), (259, old, 257, true)][..],
+        &[(258, old, 257, true), (259, "@s/9", 258, true)],
+    ] {
+        let subs = [&[(257, "@home", 0, false)], subs].concat();
+        let v = layout(
+            &subs,
+            &[("/home", "@home"), ("/mnt/top", "")],
+            &[("/home", "subvol=@home")],
+        );
+        let id = |sv: &str| subs.iter().find(|s| s.1 == sv).map(|s| s.0);
+        let r = Restore::new("such-a-name", v);
+        r.b.write("bad", &format!("{}\n", at("@s/9")));
+        let (code, _, err) = r.load(&["--through", "restore"]);
+        assert_eq!(code, EXIT_SNAPSHOTS, "{err}");
+        assert_eq!((r.b.from(old), r.b.id(old)), (at(old), id(old)), "{err}");
+        let kept = format!(".bko-holt-unfinished-2-{}", id("@s/9").unwrap());
+        assert_eq!(r.b.names(), [&*kept, old, "@home"], "{err}");
+        assert!(
+            err.contains(&format!("what could be restored is in {kept}")),
+            "{err}"
+        );
+        r.b.write("bad", "");
+        let (code, _, err) = r.load(&["--only", "restore"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        for sv in [old, "@s/9"] {
+            assert_eq!((r.b.from(sv), r.b.id(sv)), (at(sv), id(sv)), "{err}");
+        }
+        assert_eq!(r.b.names(), [old, "@home", "@s"]);
+    }
+}
+
+/// The start: a line of fstab without `nofail` or `noauto` names a snapshot that
+/// wasn't mounted.  Where the stage ends well, a subvolume is at its path, with its
+/// ID.
+#[test]
+fn a_line_of_fstab_finds_a_subvolume() {
     for opts in ["nofail,", "noauto,"] {
         let r = Restore::new("start-nofail", chain_on_a_line(opts));
         r.b.write("bad", "1a2b3c4d:/mnt/top/@s/2\n");
@@ -595,14 +771,12 @@ fn a_line_of_fstab_finds_a_subvolume() {
     assert_eq!((code, r.b.id("@s/2")), (EXIT_OK, Some(259)), "{err}");
     // Not even an empty one can be made.
     let mut r = Restore::new("start-none", chain_on_a_line(""));
-    r.b.write("bad", "1a2b3c4d:/mnt/top/@s/2\n");
     r.b.write("no-create", "");
     r.b.write("no-snapshot", "");
     let (code, _, err) = r.load(&["--through", "restore"]);
     assert_eq!((code, r.b.id("@s/2")), (EXIT_FAILED, None), "{err}");
-    let said = "fstab mounts the btrfs subvolume @s/2 at /srv/old, without nofail, and not even an empty one could be made";
     assert!(
-        err.contains(said) && err.contains("would stop as it starts"),
+        err.contains("as fstab mounts it at /srv/old without nofail"),
         "{err}"
     );
     assert!(!r.t.p(&status::restore_done_marker()).exists());
@@ -733,6 +907,16 @@ fn a_leftover_of_another_snapshot() {
     let kept = ".bko-holt-unfinished-258";
     assert!(
         r.b.from(kept).is_empty() && r.b.top(kept).join("a").exists(),
+        "{err}"
+    );
+    // One that goes well leaves no such name either.
+    let r = Restore::new("leftover-ok", two_snapshots());
+    r.b.subvolume(".bko-holt-unfinished-258-copy");
+    r.b.write("next", "258");
+    let (code, _, err) = r.load(&["--through", "restore"]);
+    assert_eq!(
+        (code, r.b.names()),
+        (EXIT_OK, ["@a", "@b", "@home"].map(String::from).to_vec()),
         "{err}"
     );
 }

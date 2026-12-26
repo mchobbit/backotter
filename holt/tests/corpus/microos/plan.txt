@@ -193,16 +193,18 @@ mkdir -p /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005
 mount -t btrfs -o subvolid=5,noatime /dev/sdq3 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005
 touch -r /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 /run/bko-holt/times.top
 # @/.snapshots/7/snapshot: a snapshot of @/.snapshots/3/snapshot (ID 284, as on the source), under a temporary name until it is made exact
+# if the backup hasn't got it (exit status 44), go on after: BKO_HOLT_SNAPSHOT=not-there bko-holt btrfs-snapshot aside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/7/snapshot 284 --new-id 284 --by-id --stays --ro --beside info.xml --beside grub-snapshot.cfg
 bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/7/snapshot 284 --new-id 284 --by-id --base @/.snapshots/3/snapshot
 # @/.snapshots/7/snapshot/etc: nested in it before the restore (a snapshot of @/.snapshots/3/snapshot/etc, ID 285, as on the source)
 bko-holt btrfs-snapshot nest /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/7/snapshot 284 etc --new-id 285 --base @/.snapshots/3/snapshot/etc
 # @/.snapshots/7/snapshot/etc/etc.syncpoint: nested in it before the restore (made empty, ID 286, as on the source)
 bko-holt btrfs-snapshot nest /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/7/snapshot 284 etc/etc.syncpoint --new-id 286
-# @/.snapshots/7/snapshot: made exact from the backup's /.snapshots/7/snapshot, cloning the files that @/.snapshots/3/snapshot has
-RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/7/snapshot 284 --from latest:/.snapshots/7/snapshot --clone-at / --clone-from @/.snapshots/3/snapshot --live --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
+# @/.snapshots/7/snapshot: made exact from the backup's /.snapshots/7/snapshot, cloning the files that @/.snapshots/3/snapshot has, then read back, unless the archiver compares them itself
+RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/7/snapshot 284 --from latest:/.snapshots/7/snapshot --clone-at / --clone-from @/.snapshots/3/snapshot --read-back --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
 # @/.snapshots/7/snapshot: whole, so in its place
 bko-holt btrfs-snapshot place /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/7/snapshot 284
 # @/.snapshots/1/snapshot: a snapshot of @/.snapshots/3/snapshot (ID 287; 258 on the source), under a temporary name until it is made exact
+# if one of its steps fails, go on with the next one after: bko-holt btrfs-snapshot aside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/1/snapshot 258 --new-id 287 --ro --beside info.xml --beside grub-snapshot.cfg
 bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/1/snapshot 258 --new-id 287 --base @/.snapshots/3/snapshot
 # @/.snapshots/1/snapshot/etc: nested in it before the restore (a snapshot of @/.snapshots/3/snapshot/etc, ID 288; 268 on the source)
 bko-holt btrfs-snapshot nest /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/1/snapshot 258 etc --new-id 288 --base @/.snapshots/3/snapshot/etc
@@ -211,6 +213,7 @@ RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc00000
 # @/.snapshots/1/snapshot: whole, so in its place
 bko-holt btrfs-snapshot place /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/1/snapshot 258
 # @/.snapshots/2/snapshot: a snapshot of @/.snapshots/1/snapshot (ID 289; 269 on the source), under a temporary name until it is made exact
+# if one of its steps fails, go on with the next one after: bko-holt btrfs-snapshot aside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/2/snapshot 269 --new-id 289 --by-id --ro --beside info.xml --beside grub-snapshot.cfg
 bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/2/snapshot 269 --new-id 289 --by-id --base @/.snapshots/1/snapshot --base @/.snapshots/3/snapshot
 # @/.snapshots/2/snapshot/etc: nested in it before the restore (a snapshot of @/.snapshots/1/snapshot/etc, ID 290; 270 on the source)
 bko-holt btrfs-snapshot nest /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/2/snapshot 269 etc --new-id 290 --base @/.snapshots/1/snapshot/etc --base @/.snapshots/3/snapshot/etc
@@ -219,6 +222,7 @@ RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc00000
 # @/.snapshots/2/snapshot: whole, so in its place
 bko-holt btrfs-snapshot place /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/2/snapshot 269
 # @/.snapshots/4/snapshot: a snapshot of @/.snapshots/2/snapshot (ID 291; 276 on the source), under a temporary name until it is made exact
+# if one of its steps fails, go on with the next one after: bko-holt btrfs-snapshot aside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/4/snapshot 276 --new-id 291 --by-id --ro --beside info.xml --beside grub-snapshot.cfg
 bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/4/snapshot 276 --new-id 291 --by-id --base @/.snapshots/2/snapshot --base @/.snapshots/1/snapshot --base @/.snapshots/3/snapshot
 # @/.snapshots/4/snapshot/etc: nested in it before the restore (a snapshot of @/.snapshots/2/snapshot/etc, ID 292; 277 on the source)
 bko-holt btrfs-snapshot nest /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/4/snapshot 276 etc --new-id 292 --base @/.snapshots/2/snapshot/etc --base @/.snapshots/1/snapshot/etc --base @/.snapshots/3/snapshot/etc
@@ -229,6 +233,7 @@ RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc00000
 # @/.snapshots/4/snapshot: whole, so in its place
 bko-holt btrfs-snapshot place /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/4/snapshot 276
 # @/.snapshots/5/snapshot: a snapshot of @/.snapshots/4/snapshot (ID 294; 279 on the source), under a temporary name until it is made exact
+# if one of its steps fails, go on with the next one after: bko-holt btrfs-snapshot aside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/5/snapshot 279 --new-id 294 --by-id --ro --beside info.xml --beside grub-snapshot.cfg
 bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/5/snapshot 279 --new-id 294 --by-id --base @/.snapshots/4/snapshot --base @/.snapshots/2/snapshot --base @/.snapshots/1/snapshot --base @/.snapshots/3/snapshot
 # @/.snapshots/5/snapshot/etc: nested in it before the restore (a snapshot of @/.snapshots/4/snapshot/etc, ID 295; 280 on the source)
 bko-holt btrfs-snapshot nest /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/5/snapshot 279 etc --new-id 295 --base @/.snapshots/4/snapshot/etc --base @/.snapshots/2/snapshot/etc --base @/.snapshots/1/snapshot/etc --base @/.snapshots/3/snapshot/etc
@@ -237,6 +242,7 @@ RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc00000
 # @/.snapshots/5/snapshot: whole, so in its place
 bko-holt btrfs-snapshot place /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/5/snapshot 279
 # @/.snapshots/6/snapshot: a snapshot of @/.snapshots/5/snapshot (ID 296; 282 on the source), under a temporary name until it is made exact
+# if one of its steps fails, go on with the next one after: bko-holt btrfs-snapshot aside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/6/snapshot 282 --new-id 296 --by-id --ro --beside info.xml --beside grub-snapshot.cfg
 bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/6/snapshot 282 --new-id 296 --by-id --base @/.snapshots/5/snapshot --base @/.snapshots/4/snapshot --base @/.snapshots/2/snapshot --base @/.snapshots/1/snapshot --base @/.snapshots/3/snapshot
 # @/.snapshots/6/snapshot/etc: nested in it before the restore (a snapshot of @/.snapshots/5/snapshot/etc, ID 297; 283 on the source)
 bko-holt btrfs-snapshot nest /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/6/snapshot 282 etc --new-id 297 --base @/.snapshots/5/snapshot/etc --base @/.snapshots/4/snapshot/etc --base @/.snapshots/2/snapshot/etc --base @/.snapshots/1/snapshot/etc --base @/.snapshots/3/snapshot/etc

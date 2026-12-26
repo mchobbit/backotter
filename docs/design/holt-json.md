@@ -1109,7 +1109,8 @@ names resolve): `status::rows`, structured.
   make, or not completely, each with `path`, `at`, `kept_as` and `text` as in the
   `snapshot_failed` event, and:
   - `state`: `incomplete` (files are missing, or all of it), `inexact` (only its
-    read-only flag, its quota or its mount), or `not-in-backup` (no failure);
+    read-only flag, its quota or its mount), or `not-in-backup` (no failure;
+    one of the live system's may be among these);
   - `gone`: the files beside it that went with it (snapper's `info.xml`, say), by
     their places in the restored tree (by their names if no mount shows them);
   - `kept_at`: where the restored tree shows `kept_as` (null: nowhere).

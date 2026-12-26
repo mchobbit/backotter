@@ -8,7 +8,7 @@
 //! the source had them, never left to the defaults of the tools here.
 
 use super::codes::{Note, NoteCode, Notes, Problem, ProblemCode, Problems};
-use super::late::{Kind, Late};
+use super::late::{EXIT_NOT_THERE, Kind, Late, NOT_THERE, STATE};
 use super::layout::{Disk, Layout, Part, Table, TableKind, may_mount_btrfs, mounts_btrfs};
 use super::lukskeys::{Untabbed, UntabbedKey};
 use super::shtools::RUN;
@@ -307,7 +307,7 @@ pub struct Cmd {
     pub wipes_keys: bool,
     /// For a step of the restore stage that makes a snapshot, once the live
     /// system is restored: its failure doesn't end the stage (load/late.rs).
-    pub late: Option<super::late::Late>,
+    pub late: Option<Late>,
     /// The tools (load/shtools.rs `TOOLS`) its script does without where
     /// they aren't installed: no problem of the plan's.
     pub may_lack: &'static [&'static str],
@@ -319,6 +319,12 @@ impl Cmd {
             argv: argv.iter().map(|s| s.as_ref().to_string()).collect(),
             ..Self::default()
         }
+    }
+
+    /// Whether the restore stage goes on without what it does: a step for a snapshot
+    /// that is no part of the live system.
+    pub(crate) fn is_late(&self) -> bool {
+        self.late.as_ref().is_some_and(|l| !l.is_live)
     }
 
     /// `sh -c SCRIPT`; or, for one longer than an argument may be (Linux takes
@@ -10920,7 +10926,9 @@ impl Builder<'_> {
                     "btrfs {uuid}: the source ran from nobara-updater's recovery root .nobara-updater/{job}/root (at /), restored there: its entry nobara-recovery-{job} boots it{others_empty}"
                 ));
             }
-            let started = self.started(&fs);
+            // (What fstab mounts without nofail or noauto too: the user, 2026-12-26.)
+            let mut started = self.started(&fs);
+            started.extend(needed.keys().cloned());
             let is_live = |x: &Sub| is_live(&started, &x.path, x.readonly);
             let goes_by_id = |x: &&Sub| {
                 let its = x.id.and_then(|id| self.goes_by_id(&fs, &devs, id));
@@ -10946,17 +10954,15 @@ impl Builder<'_> {
                 crate::load::shared::plan_mounted(&subs, &mounts, &others, &facts)
             };
             // The live system's first; but not where that costs another an ID that
-            // something goes by.
+            // something goes by, or one of them what it shares, and so room.
             let lost = |p: &super::shared::Plan| {
                 let its = p.shared.iter().filter(|x| by_id.contains(&x.path));
                 its.filter(|x| x.id != Some(x.new_id)).count()
             };
             let (first, in_order) = (plan(&is_live), plan(&|_| false));
-            let mut plan = if lost(&first) > lost(&in_order) {
-                in_order
-            } else {
-                first
-            };
+            let is_as_good =
+                lost(&first) <= lost(&in_order) && first.shares_as_much_as(&in_order);
+            let mut plan = if is_as_good { first } else { in_order };
             // (Not where the backup has other files at its own mount:
             // load/elsewhere.rs.)
             plan.aliases.retain(|a| !self.has_its_own(a));
@@ -10996,6 +11002,7 @@ impl Builder<'_> {
             plan.top_at = a_name.map(|p| p[..p.len() - 1].to_string());
             plan.by_id = by_id;
             plan.needed = needed;
+            plan.unfinished = snapshots::free_prefix(all.iter().map(|x| x.path.as_str()));
             self.btrfs.insert(uuid, plan);
         }
     }
@@ -11011,19 +11018,19 @@ impl Builder<'_> {
     }
 
     /// Whether X, a mounted snapshot of the btrfs on DEVS, may be mounted as a
-    /// working part of the system.  Not if it is read-only, or one of
-    /// Timeshift's, and its line in fstab has `nofail` or `noauto` (the user,
-    /// 2026-12-25).  Nor where people look at an old state, below /mnt, /media,
-    /// /run or /tmp: a guess, not a decision of the user's.  Without a line it may
-    /// be: the dump doesn't say whether a unit mounted it or somebody by hand.
+    /// working part of the system.  Not if its line in fstab has `nofail` or
+    /// `noauto` (the user, 2026-12-25; X is read-only, or one of Timeshift's).  Nor
+    /// where people look at an old state, below /mnt, /media, /run or /tmp: with a
+    /// line that needs it, it is live there too (`Plan::needed`), but made again as
+    /// a snapshot, which shares more.  Without a line it may be: the dump doesn't
+    /// say whether a unit mounted it or somebody by hand.
     fn may_be_part(&self, devs: &[String], x: &crate::load::shared::Own) -> bool {
         let is_aside = ["/mnt", "/media", "/run", "/tmp"]
             .iter()
             .any(|d| crate::load::shared::under_dir(&x.at, d));
         let is_its = |l: &&Value| s(l, "file").is_some_and(|f| crate::covered::trim(&f) == x.at);
-        let is_old = x.readonly || crate::load::shared::timeshift_name(&x.path).is_some();
         let mut its = self.btrfs_lines(devs).filter(is_its).peekable();
-        !is_aside && (its.peek().is_none() || its.any(|l| !is_old || may_stop_the_start(l)))
+        !is_aside && (its.peek().is_none() || its.any(may_stop_the_start))
     }
 
     /// What goes by the ID ID of a subvolume of the btrfs FS on DEVS: a line of
@@ -13127,14 +13134,12 @@ impl Builder<'_> {
             args.extend(["--clone-at".into(), at, "--clone-from".into(), sub.clone()]);
             from = format!(", cloning the files that {sub} has");
             // (A wrong source could be cloned: load/snapshots.rs `compares`.)
-            if x.is_mounted {
+            if x.is_mounted || x.is_live {
                 args.push("--read-back".into());
                 from += ", then read back, unless the archiver compares them itself";
             }
         }
-        for (is, flag) in [(x.in_place, "--in-place"), (x.is_live, "--live")] {
-            args.extend(is.then(|| flag.to_string()));
-        }
+        args.extend(x.in_place.then(|| "--in-place".to_string()));
         args.push(RUN.to_string());
         args.extend(prefix.iter().cloned());
         let mut c = Cmd::new(&args)
@@ -13175,8 +13180,7 @@ impl Builder<'_> {
             let mark = LateMarks {
                 fs: &uuid,
                 live: self.live_shared(&fs, &plan),
-                beside: &plan.beside,
-                top_at: plan.top_at.as_deref(),
+                plan: &plan,
             };
             let first = out.len();
             out.push(Cmd::new(&["mkdir", "-p", &top]));
@@ -13211,6 +13215,8 @@ impl Builder<'_> {
             let all: Vec<Making<'_>> = all
                 .map(|x| Making {
                     is_live: mark.live.contains(x.path),
+                    needs_id: plan.by_id.contains(x.path),
+                    prefix: &plan.unfinished,
                     ..x
                 })
                 .collect();
@@ -13226,8 +13232,26 @@ impl Builder<'_> {
                             .why(format!("{}: whole, so in its place", x.path)),
                     );
                 }
-                let undo = x.aside(&top, &all, i, plan.needed.contains_key(x.path));
+                let undo = x.aside(&top, &all, i);
                 mark.makes(&mut out[from..], x, undo);
+            }
+            // Whatever the backup had of them, the system starts.  (A subvolume in one
+            // of them can be made only while that isn't read-only.)
+            let kids = plan.shared.iter().flat_map(|x| &x.children);
+            let its = all.iter().map(|x| (x.path, x.new_id));
+            let its = its.chain(kids.map(|c| (c.path.as_str(), c.new_id)));
+            let its = its.filter_map(|(p, id)| {
+                let line = plan.needed.get(p)?;
+                Some([p.to_string(), id.to_string(), line.clone()])
+            });
+            let its: Vec<String> = its.flatten().collect();
+            if !its.is_empty() {
+                let mut args = Making::helper("ensure", &top);
+                args.extend(its);
+                out.push(
+                    Cmd::new(&args)
+                        .why("fstab mounts these without nofail or noauto: a subvolume is there, an empty one if the backup hasn't got it, or the system wouldn't start"),
+                );
             }
             let quota = fs.get("quota_enabled").and_then(Value::as_bool) == Some(true);
             if quota && !plan.shared.is_empty() {
@@ -13269,26 +13293,13 @@ impl Builder<'_> {
             if quota && !plan.shared.is_empty() {
                 self.btrfs_quota(&fs, &top, &plan, Some(&mark), out);
             }
-            // Whatever became of them, the system starts.
-            let mut needed = Making::helper("ensure", &top);
-            for x in &all {
-                if let Some(line) = plan.needed.get(x.path) {
-                    needed.extend([x.path.to_string(), x.new_id.to_string(), line.clone()]);
-                }
-            }
-            if all.iter().any(|x| plan.needed.contains_key(x.path)) {
-                out.push(
-                    Cmd::new(&needed)
-                        .why("fstab mounts these without nofail: a subvolume is there, an empty one if need be, or the system wouldn't start"),
-                );
-            }
             let from = out.len();
             out.push(Cmd::new(&["touch", "-r", &times, &top]));
             out.push(Cmd::new(&["umount", &top]));
             mark.set(&mut out[from..], None, Kind::Other);
             // Only where nothing the system needs waits for it does the stage
             // go on without the top level.
-            if out[opening.end..].iter().all(|c| c.late.is_some()) {
+            if out[opening.end..].iter().all(Cmd::is_late) {
                 mark.set(&mut out[opening], None, Kind::Opens);
             }
             for x in plan.shared.iter().filter(|x| x.mounted) {
@@ -13343,9 +13354,7 @@ impl Builder<'_> {
         let new_id = |id: u64| ["--new-id".to_string(), id.to_string()];
         let mut args = x.step("make", top);
         args.extend(new_id(x.new_id));
-        if plan.by_id.contains(x.path) {
-            args.push("--by-id".into());
-        }
+        args.extend(x.needs_id.then(|| "--by-id".to_string()));
         from(&mut args, &mut bases.iter().cloned());
         out.push(Cmd::new(&args).why(format!(
             "{}: a snapshot of {} ({}), under a temporary name until it is made exact",
@@ -13358,6 +13367,7 @@ impl Builder<'_> {
         for c in &shared.children {
             let mut args = Making::helper("nest", top);
             args.extend([x.path.to_string(), x.id.to_string(), c.rest.clone()]);
+            args.extend(x.temporary());
             args.extend(new_id(c.new_id));
             let of = bases.iter().filter(|_| c.base.is_some());
             from(&mut args, &mut of.map(|b| format!("{b}/{}", c.rest)));
@@ -13390,11 +13400,13 @@ impl Builder<'_> {
     /// Of PLAN's snapshots, of the btrfs FS, those that are the live system's
     /// (docs/design/btrfs-snapshots.md, "What is live, and what may fail"): the
     /// default subvolume and what the boot loader's default entry starts; a
-    /// transactional system's slots, but for old ones; one that fstab mounts as
-    /// a part of the system; and a writable copy that no tool for snapshots
-    /// made.
+    /// transactional system's slots, but for old ones; one that fstab mounts without
+    /// `nofail` or `noauto`, or that has such a one nested in it; one that may be
+    /// mounted as a part of the system; and a writable copy that no tool for
+    /// snapshots made.
     pub(crate) fn live_shared(&self, fs: &Value, plan: &super::shared::Plan) -> BTreeSet<String> {
-        let started = self.started(fs);
+        let mut started = self.started(fs);
+        started.extend(plan.needed.keys().cloned());
         let shared = plan.shared.iter();
         let shared = shared.filter(|x| is_live(&started, &x.path, x.readonly));
         let filled = plan.filled.iter();
@@ -13412,15 +13424,21 @@ impl Builder<'_> {
 fn is_live(started: &BTreeSet<String>, path: &str, readonly: bool) -> bool {
     use super::shared::{is_snappers, timeshift_name};
     let is_old = readonly || is_snappers(path) || timeshift_name(path).is_some();
-    let is_its = |s: &String| s == path || s.strip_prefix(path).is_some_and(|r| r.starts_with('/'));
-    !is_old || started.iter().any(is_its)
+    !is_old || started.iter().any(|s| is_in(s, path))
+}
+
+/// Whether the subvolume P is the subvolume PATH, or below it.
+fn is_in(p: &str, path: &str) -> bool {
+    let rest = p.strip_prefix(path);
+    rest.is_some_and(|r| r.is_empty() || r.starts_with('/'))
 }
 
 /// Whether the system stops as it starts where it can't mount what the line L of
 /// fstab names.
 fn may_stop_the_start(l: &Value) -> bool {
-    let o = s(l, "options").unwrap_or_default();
-    !o.split(',').any(|o| ["nofail", "noauto"].contains(&o))
+    let o = crate::mounts::unescape(&s(l, "options").unwrap_or_default());
+    let (all, _) = split_options(&o);
+    !all.iter().any(|o| ["nofail", "noauto"].contains(o))
 }
 
 // ---- boot, close --------------------------------------------------------
@@ -13436,6 +13454,10 @@ struct Making<'a> {
     /// What it may clone from: where the backup has that, and its path.
     live: Option<&'a (String, String)>,
     is_live: bool,
+    /// Something goes by its ID.
+    needs_id: bool,
+    /// What the temporary names start with.
+    prefix: &'a str,
     is_mounted: bool,
     in_place: bool,
     readonly: bool,
@@ -13451,6 +13473,8 @@ impl<'a> Making<'a> {
             at: &f.at,
             live: Some(&f.live),
             is_live: false,
+            needs_id: false,
+            prefix: snapshots::UNFINISHED,
             is_mounted: true,
             in_place: true,
             readonly: false, // (The boot stage's.)
@@ -13465,6 +13489,8 @@ impl<'a> Making<'a> {
             at: &x.backup,
             live: x.clone_from.as_ref(),
             is_live: false,
+            needs_id: false,
+            prefix: snapshots::UNFINISHED,
             is_mounted: x.mounted,
             in_place: false,
             readonly: x.readonly,
@@ -13483,17 +13509,27 @@ impl<'a> Making<'a> {
     fn step(&self, verb: &str, top: &str) -> Vec<String> {
         let mut args = Self::helper(verb, top);
         args.extend([self.path.to_string(), self.id.to_string()]);
+        args.extend(self.temporary());
         args
     }
 
+    /// What the step has to know of the temporary name.
+    fn temporary(&self) -> Vec<String> {
+        if self.prefix == snapshots::UNFINISHED {
+            return Vec::new();
+        }
+        ["--unfinished", self.prefix].map(String::from).to_vec()
+    }
+
     /// What puts it aside when it fails, the Ith of ALL, which are made in that
-    /// order.  Something mounts it: an empty subvolume stays in its place, for
-    /// fstab's line.  The files `beside` it go too, but not while they tell of
-    /// another.
-    fn aside(&self, top: &str, all: &[Self], i: usize, is_needed: bool) -> Cmd {
+    /// order.  Where something mounts it, or it is the live system's, an empty
+    /// subvolume stays in its place.  The files `beside` it go too, but not while
+    /// they tell of another.
+    fn aside(&self, top: &str, all: &[Self], i: usize) -> Cmd {
         let mut args = self.step("aside", top);
         args.extend(["--new-id".to_string(), self.new_id.to_string()]);
-        let stays = self.is_mounted || is_needed;
+        args.extend(self.needs_id.then(|| "--by-id".to_string()));
+        let stays = self.is_mounted || self.is_live;
         args.extend(stays.then(|| "--stays".to_string()));
         args.extend(self.readonly.then(|| "--ro".to_string()));
         for f in beside(self.path).split_whitespace() {
@@ -13530,27 +13566,30 @@ fn default_subvolume(fs: &Value) -> u64 {
         .unwrap_or(5)
 }
 
-/// Marks the steps of a btrfs's snapshots (`Cmd::late`), but those of LIVE
-/// (`Builder::live_shared`), the live system's.
+/// Marks the steps of a btrfs's snapshots (`Cmd::late`), those of PLAN; LIVE
+/// (`Builder::live_shared`) are the live system's.
 struct LateMarks<'a> {
     fs: &'a str,
     live: BTreeSet<String>,
-    beside: &'a BTreeMap<String, Vec<String>>,
-    top_at: Option<&'a str>,
+    plan: &'a super::shared::Plan,
 }
 
 impl LateMarks<'_> {
     /// CMDS, which do KIND, are OF's: a snapshot's path and its place in the
     /// restored tree, or all the snapshots'.
     fn set(&self, cmds: &mut [Cmd], of: Option<(&str, Option<&str>)>, kind: Kind) {
-        if of.is_some_and(|(path, _)| self.live.contains(path)) {
-            return;
-        }
+        let path = of.map(|(path, _)| path);
+        let is_its = |p: &str| path.is_some_and(|x| is_in(p, x));
+        let mut lines = self.plan.needed.iter();
+        let line = lines.find(|(p, _)| is_its(p));
+        let line = line.map(|(p, at)| (p.clone(), at.clone()));
         for c in cmds {
             c.late = Some(Late {
                 fs: self.fs.to_string(),
-                name: of.map(|(path, _)| path.to_string()),
+                name: path.map(str::to_string),
                 at: of.and_then(|(_, at)| at).map(str::to_string),
+                is_live: path.is_some_and(|p| self.live.contains(p)),
+                line: line.clone(),
                 kind,
                 ..Late::default()
             });
@@ -13559,14 +13598,24 @@ impl LateMarks<'_> {
 
     /// CMDS make the snapshot X; UNDO puts it aside.
     fn makes(&self, cmds: &mut [Cmd], x: &Making<'_>, undo: Cmd) {
+        // (For who runs the steps by hand.)
+        if let Some(c) = cmds.first_mut() {
+            let how = if x.is_live {
+                format!("if the backup hasn't got it (exit status {EXIT_NOT_THERE}), go on after: {STATE}={NOT_THERE}")
+            } else {
+                "if one of its steps fails, go on with the next one after:".to_string()
+            };
+            let why = c.why.take().unwrap_or_default();
+            c.why = Some(format!("{why}\n{how} {}", undo.shell().trim_end()));
+        }
         self.set(cmds, Some((x.path, Some(x.at))), Kind::Makes);
         let undo = Some(Box::new(undo));
         for l in cmds.iter_mut().filter_map(|c| c.late.as_mut()) {
             l.mounted = x.is_mounted;
-            l.beside = self.beside.get(x.path).cloned().unwrap_or_default();
-            l.kept_at = self
-                .top_at
-                .map(|t| format!("{t}{}", snapshots::unfinished(x.id)));
+            l.beside = self.plan.beside.get(x.path).cloned().unwrap_or_default();
+            let top_at = self.plan.top_at.iter();
+            let its = top_at.map(|t| format!("{t}{}", snapshots::unfinished(x.prefix, x.id)));
+            l.kept_at = { its }.next();
             l.undo.clone_from(&undo);
         }
     }

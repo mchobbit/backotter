@@ -84,7 +84,7 @@ pub struct Facts<'a> {
     /// Why the backup may not hold a mounted subvolume's own files, all of
     /// them, at its mount point; None: it does.
     pub not_held: &'a dyn Fn(&Mount) -> Option<String>,
-    /// Whether fstab mounts it as what may be a working part of the system, a
+    /// Whether it is mounted as what may be a working part of the system, a
     /// read-only /srv/www: restored with the live subvolumes then, before
     /// any snapshot, so filled in place.
     pub is_part: &'a dyn Fn(&Own) -> bool,
@@ -93,8 +93,8 @@ pub struct Facts<'a> {
     pub is_live: IsLive<'a>,
 }
 
-/// Whether a subvolume that isn't mounted is the live system's all the same: made
-/// before any snapshot then, whatever its ID, as those may fill the disk.
+/// Whether a subvolume that the restore stage makes is the live system's all the
+/// same: made before any other then, whatever its ID, as those may fill the disk.
 pub type IsLive<'a> = &'a dyn Fn(&Sub) -> bool;
 
 /// A subvolume nested in a shared snapshot that is a snapper slot.  Its
@@ -150,6 +150,9 @@ pub struct Plan {
     pub needed: BTreeMap<String, String>,
     /// The subvolumes that something goes by the ID of.
     pub by_id: BTreeSet<String>,
+    /// What the temporary names of those not whole yet start with, if this has any
+    /// (`snapshots::free_prefix`).
+    pub unfinished: String,
     pub notes: Vec<String>,
 }
 
@@ -190,6 +193,18 @@ impl Plan {
 
     pub fn get(&self, path: &str) -> Option<&Shared> {
         self.shared.iter().find(|s| s.path == path)
+    }
+
+    /// Whether this order of the snapshots shares all that OTHER, another one of the
+    /// same, does: none is a full copy, or is without what it may clone from, or has
+    /// something nested in it made empty, that isn't so there.
+    pub fn shares_as_much_as(&self, other: &Self) -> bool {
+        let kids = |s: &Shared| s.children.iter().filter(|c| c.base.is_some()).count();
+        other.shared.iter().all(|o| {
+            self.get(&o.path).is_some_and(|s| {
+                (s.clone_from.is_some() || o.clone_from.is_none()) && kids(s) >= kids(o)
+            })
+        })
     }
 
     /// The main restore's exclusions, as `--glob-file` lines: everything
@@ -678,16 +693,18 @@ fn plan_making(
         )
     });
     let cand_paths: BTreeSet<String> = cands.iter().map(|s| s.path.clone()).collect();
-    // (family, shared).  First the live system's, then OWN, each a family of its
-    // own: what they are made from is mounted, and others may be made from them.
+    // (family, shared).  First the live system's, then the others; of each, first
+    // those of OWN, each a family of its own: what they are made from is mounted,
+    // and others may be made from them.
+    let is_its = |o: &&Own| subs.iter().any(|s| s.path == o.path && is_live(s));
+    let (own_live, own_old): (Vec<&Own>, Vec<&Own>) = own.iter().partition(is_its);
+    let with_family = |o: &Own| (format!("mounted:{}", o.path), of_own(o));
     let mut accepted: Vec<(String, Shared)> = Vec::new();
+    accepted.extend(own_live.into_iter().map(with_family));
     let mut n_live = None;
     let add_own = |acc: &mut Vec<(String, Shared)>| {
         let n = acc.len();
-        acc.extend(
-            own.iter()
-                .map(|o| (format!("mounted:{}", o.path), of_own(o))),
-        );
+        acc.extend(own_old.iter().map(|o| with_family(o)));
         n
     };
     let (live, old): (Vec<&Sub>, Vec<&Sub>) = cands.into_iter().partition(|s| is_live(s));

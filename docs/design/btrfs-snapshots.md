@@ -482,7 +482,15 @@ must not cost it.  So the live ones are made before any other: an old one may
 fill the disk.  Each group is in the source's ID order, so where a live one has
 a higher ID than an old one (transactional-update's current slot, KDE Linux's
 `/etc`), the live one keeps its ID and the old one gets a new one, unless
-something goes by that.  Live is:
+something goes by that.
+
+All of them are made in the ID order instead if "live first" would cost another
+snapshot an ID that something goes by, or any of them its sharing
+(`Plan::shares_as_much_as`): a live copy of an old slot, for example, whose own
+origin is gone, can share only with that slot.  An old snapshot is then made before
+a live one there, and may take the room that this needs.
+
+Live is:
 - what is mounted where the system needs it to start, whatever its record says;
 - the default subvolume, also where it is filled in place;
 - a transactional system's slots that it needs: the one that ran, the next one,
@@ -494,28 +502,35 @@ something goes by that.  Live is:
   mounted or not: a container's or a virtual machine's, for example;
 - a mounted snapshot that may be a part of the system (a read-only `/srv/www`).
   It is filled in place before any other snapshot.  That is so without a line in
-  fstab too, as a systemd unit may mount it: the dump doesn't record the units.
+  fstab too, as a systemd unit may mount it: the dump doesn't record the units;
+- a snapshot that a line of fstab without `nofail` and `noauto` mounts, wherever
+  that is, also below `/mnt` or `/media` (the user, 2026-12-26), and whether or not
+  it was mounted at the dump (`Plan::needed`).  Such a line stops the start if its
+  subvolume isn't there.  The same goes for a snapshot in which such a one is
+  nested.  Below `/mnt`, `/media`, `/run` and `/tmp` it is still made as a
+  snapshot, before all that aren't live; elsewhere it is filled in place.
 
-Not live is a read-only snapshot that nothing mounts, and one that snapper made.
+Not live is any other read-only snapshot that nothing mounts, or that snapper made.
 Nor is a mounted one if it is read-only, or Timeshift's, and its line has
-`nofail` or `noauto` (the user, 2026-12-25); or if it is below `/mnt`, `/media`,
-`/run` or `/tmp` (not the user's decision yet).  So Timeshift's at `/mnt/old`
-isn't live.
+`nofail` or `noauto` (the user, 2026-12-25); or if it has no line and is below
+`/mnt`, `/media`, `/run` or `/tmp`.
 
-**The system must start.**  A line of fstab without `nofail` and `noauto` stops
-the start if its subvolume isn't there.  So for each snapshot that such a line
-names, mounted at the dump or not, live or not, a subvolume is at its path at
-the end of the stage, an empty one if need be (the last step, `btrfs-snapshot
-ensure`; `Plan::needed`).  If none can be made, the stage fails, and the text
-names the line and says that the system would stop as it starts.  The same if
-the top level of the btrfs can't be mounted.
+If a live one fails, the stage fails, as for any live subvolume.  The text and the
+`failed` event name the snapshot, and the line of fstab that needs it, by its place.
+Running the stage again goes on from there.
+
+**The system must start.**  At the end of the stage a subvolume is there for each
+line without `nofail` and `noauto`, also where it, or the snapshot that it is nested
+in, isn't in the backup: an empty one then (`btrfs-snapshot ensure`, before the
+read-only flags are set).  If none can be made, the stage fails.
 
 What a live one is made from isn't live for that alone: if the base failed, the
 live subvolume takes its place.
 
 ### When a snapshot fails
 
-`Cmd::late` marks the steps of what isn't live (`load/late.rs`).  This is stage
+`Cmd::late` marks the steps of each snapshot, and `Late::is_live` the live ones
+(`load/late.rs`).  What follows is of those that aren't live.  This is stage
 1a of docs/design/backup-all-snapshots.md, without the reserve and the watch
 over the free space: the user hasn't settled their values yet.  Their place is
 `late::Run::state`.
@@ -523,7 +538,9 @@ over the free space: the user hasn't settled their values yet.  Their place is
 - The stage goes on with the next snapshot, and `boot` still runs.
 - *What is left of it* (`btrfs-snapshot aside`).  If the disk is full, the failed
   one is deleted.  If it failed for another reason, what could be restored stays
-  under the temporary name, read-only.  The run says how to get there (mount the
+  under the temporary name, read-only.  That is `.bko-holt-unfinished-ID`; or, where the
+  source has a subvolume whose name starts so, left by an earlier restore,
+  `.bko-holt-unfinished-2-ID`, `-3-ID` and so on (`free_prefix`).  The run says how to get there (mount the
   btrfs with `-o subvolid=5`), that it takes up space, and that it may be
   deleted.
 - *Only what load made and didn't finish is deleted or emptied*: what has the
@@ -556,7 +573,12 @@ over the free space: the user hasn't settled their values yet.  Their place is
 - *A second try* goes on with what is under the temporary name, or starts from
   the base again, so the snapshot shares as much as at the first try.  One that
   is filled in place deletes what an earlier try had kept of it; if it can't, a
-  warning says so, and the snapshot is complete all the same.
+  warning says so, and the snapshot is complete all the same.  The same for the
+  copy (`...-copy`) that a stopped `aside` left.
+- *By hand*, from the plan's text: the note of a snapshot's first step has the
+  `aside` command to run if one of its steps fails.
+- *Each step makes sure* that the btrfs with the right UUID is mounted where it
+  works.
 - *Exit status 7* (`EXIT_SNAPSHOTS`), if the run's stages include `restore`,
   also when an earlier run did the restore: the live system is restored, not all
   snapshots are.  A run without it, `--only close` for example, names them and
@@ -587,15 +609,14 @@ over the free space: the user hasn't settled their values yet.  Their place is
   got").
 
 Limits:
-- If a full disk leaves no room even for an empty subvolume that a plain line of
-  fstab needs, the stage fails, though the live system's files are all there.
-  The reserve is to prevent that.
 - After a restart the lists of whole and begun ones are gone.  A mounted snapshot
   that an earlier run left half made in its place is then taken for one that may
   be whole: it is made exact again, but if that fails it stays, and the run says
   that it may not be complete.
 - What isn't marked still ends the stage: the live system's own steps, and
   switching quotas on.
+- Without room, an empty subvolume that something goes by the ID of still takes up
+  the IDs before its own; others don't.
 
 **If the snapshots move to a stage after `boot`** (stage 1b), the steps can move
 as they are, but the live tree has changed by then: `boot` writes fstab,
@@ -615,7 +636,7 @@ The proper fix is in the archivers: compare a source's contents with the
 backup's before cloning.  A fixed one has the word `compared` in its `restore
 --help`.  `Snap::compares` (`load/snapshots.rs`) is the one place that says so.
 
-With any other archiver, load guards mounted snapshots itself: a second
+With any other archiver, load guards mounted snapshots and live ones itself: a second
 `restore --exact` without `--clone-from` reads every file and rewrites a wrong
 one, and keeps the sharing of all others.  The cost is one more read of the
 snapshot from the target disk, until the fixed archiver is on the sticks: both
@@ -629,7 +650,7 @@ line for the step says "then read back, unless the archiver compares them
 itself".  The step decides as it runs, by the help that the `restore` stage has
 just saved (`RUN_DIR/restore.help`).
 
-*What it doesn't cover*: unmounted snapshots, which used `--clone-from` before
+*What it doesn't cover*: unmounted snapshots that aren't live, which used `--clone-from` before
 this.  Reading each of those back too could take hours on a machine with many.
 They wait for the fix in the archivers.
 
@@ -641,11 +662,13 @@ of the archiver looks the same to load, so the step asks once more, with `ls
 SNAP:PATH`, and goes on only if that names the path as missing:
 
 - The snapshot's own path is missing: it isn't made, and a warning says so.  One
-  that is live, or has a mount, stays as an empty subvolume.  The files beside it
+  that is live, or has a mount, stays as an empty subvolume; what was found in its
+  place with files stays as it is.  The files beside it
   go (snapper's `info.xml`), also if the backup has those, and the warning names
   them.  Exit status 0, as the backup's maker left it out.  Status lists it with
   the `state` `not-in-backup`, so that a comparison can leave those files out.
-  If what was begun of it can't be removed, that is a failure (7).
+  If what was begun of it can't be removed, that is a failure (7; of a live one,
+  the stage's).
 - Only the live subvolume's path (`--clone-from`) is missing: the snapshot is
   restored without cloning, so in full.
 

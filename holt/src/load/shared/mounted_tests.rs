@@ -98,14 +98,147 @@ fn text(cmds: &[Cmd]) -> String {
     cmds.iter().map(Cmd::shell).collect()
 }
 
+/// A live one goes before the others only where that costs no sharing: @work is a copy
+/// of an old slot, whose own origin is gone, so that it can be made of that alone.
+#[test]
+fn live_first_costs_no_sharing() {
+    let slots = [3, 4].map(|n| format!("@rootfs/.snapshots/{n}/snapshot"));
+    let v = layout(
+        &[
+            (257, "@home", 0, false),
+            (258, &slots[0], 100, true),
+            (259, &slots[1], 100, true),
+            (260, "@work", 258, false),
+        ],
+        &[("/home", "@home"), ("/mnt/top", "")],
+        &[("/home", "subvol=@home")],
+    );
+    let b = repo_plan(&v);
+    assert!(at(&b, &made("@work", &slots[0])) > filled_at(&b, &slots[0]));
+}
+
+/// A live one that may have got a wrong file from what it clones is read back, as a
+/// mounted one: nothing but the restore looks at it before the system starts.
+#[test]
+fn a_live_one_is_read_back() {
+    let v = layout(
+        &[
+            (257, "@home", 0, false),
+            (258, "@work", 257, false),
+            (259, "@s/1", 257, true),
+        ],
+        &[("/home", "@home"), ("/mnt/top", "")],
+        &[("/home", "subvol=@home")],
+    );
+    let b = repo_plan(&v);
+    let is_read_back = |sv: &str| {
+        let c = &b.stage(Stage::Restore)[filled_at(&b, sv)];
+        assert!(c.argv.iter().any(|a| a == "--clone-from"));
+        c.argv.iter().any(|a| a == "--read-back")
+    };
+    assert!(is_read_back("@work") && !is_read_back("@s/1"));
+}
+
+/// For who runs the steps by hand from the plan's text: what to do where one fails.
+#[test]
+fn the_text_says_how_to_go_on() {
+    let b = repo_plan(&timeshift_on("nofail,"));
+    let c = step(&b, &made(TS, "@rootfs"));
+    let aside = undo(c).shell();
+    let said = format!(
+        "# if one of its steps fails, go on with the next one after: {}",
+        aside.trim_end()
+    );
+    assert!(c.shell().contains(&said), "{}", c.shell());
+    assert_eq!(
+        text(b.stage(Stage::Restore))
+            .matches(" btrfs-snapshot aside ")
+            .count(),
+        1
+    );
+}
+
+/// No step works on what isn't the snapshot's btrfs, nor on a snapshot that has the
+/// name that is its own while it isn't whole.
+#[test]
+fn a_step_is_sure_of_its_place() {
+    let (plan, b) = (repo_plan(&by_hand()), Bench::new("sure"));
+    b.write("next", "257");
+    b.subvolume("@home");
+    let steps: Vec<&Cmd> = { plan.stage(Stage::Restore).iter() }
+        .filter(|c| c.argv.get(1).is_some_and(|a| a == snapshots::VERB))
+        .collect();
+    assert_eq!(steps.len(), 3);
+    b.write("other-fs", "");
+    for c in steps.iter().chain([&undo(steps[0])]) {
+        let (code, out) = b.run(c);
+        assert!(
+            code == Some(1) && out.contains("isn't mounted there"),
+            "{out}"
+        );
+    }
+    std::fs::remove_file(b.path("other-fs")).unwrap();
+    assert_eq!(b.names(), ["@home"]);
+    b.subvolume(PART);
+    for verb in ["make", "fill", "place", "aside"] {
+        for path in [
+            PART.to_string(),
+            format!("{PART}/x"),
+            format!("{PART}-copy"),
+        ] {
+            let (code, out) = b.run(&Cmd::new(&[
+                "bko-holt",
+                snapshots::VERB,
+                verb,
+                TOP,
+                &path,
+                "258",
+            ]));
+            assert!(
+                code == Some(1) && out.contains("a name that load gives"),
+                "{out}"
+            );
+        }
+    }
+    assert!(b.id(PART).is_some());
+}
+
+/// Without room no IDs are taken up for an empty subvolume, unless something goes by
+/// its own.
+#[test]
+fn without_room_no_ids_are_taken_up() {
+    let b = Bench::new("no-ids");
+    for (by_id, id) in [(false, 10), (true, 258)] {
+        b.write("next", "10");
+        let mut a = vec![
+            "bko-holt",
+            snapshots::VERB,
+            "aside",
+            TOP,
+            "@a",
+            "258",
+            "--stays",
+        ];
+        a.extend(Some("--by-id").filter(|_| by_id));
+        let (code, out) = b.run(&with(&Cmd::new(&a), late::NO_ROOM));
+        assert_eq!((code, b.id("@a")), (Some(0), Some(id)), "{out}");
+        let gone = ["btrfs", "subvolume", "delete", &format!("{TOP}/@a")];
+        assert_eq!(b.run(&Cmd::new(&gone)).0, Some(0));
+    }
+}
+
 /// (a): Timeshift's snapshot of @rootfs on a line of fstab.
 fn timeshift() -> Value {
+    timeshift_on("")
+}
+
+fn timeshift_on(opts: &str) -> Value {
     layout(
         &[(257, "@home", 0, false), (258, TS, 256, false)],
         &[("/home", "@home"), ("/mnt/old", TS)],
         &[
             ("/home", "subvol=@home"),
-            ("/mnt/old", &format!("subvol={TS}")),
+            ("/mnt/old", &format!("{opts}subvol={TS}")),
         ],
     )
 }
@@ -126,7 +259,7 @@ fn same_plan(a: &Built, b: &Built) {
     }
 }
 
-/// Two read-only snapshots of @home, below /mnt.
+/// Two read-only snapshots of @home, below /mnt, which the system starts without.
 pub(crate) fn two_snapshots() -> Value {
     layout(
         &[
@@ -137,8 +270,8 @@ pub(crate) fn two_snapshots() -> Value {
         &[("/home", "@home"), ("/mnt/a", "@a"), ("/mnt/b", "@b")],
         &[
             ("/home", "subvol=@home"),
-            ("/mnt/a", "subvol=@a"),
-            ("/mnt/b", "subvol=@b"),
+            ("/mnt/a", "nofail,subvol=@a"),
+            ("/mnt/b", "nofail,subvol=@b"),
         ],
     )
 }
@@ -658,7 +791,7 @@ fn a_path_in_the_backup_and_a_pattern_in_a_name() {
 fn what_is_mounted_as_a_part_is_live() {
     let by = |place: &str, opts: Option<&str>, ro: bool| {
         let opts = opts.map(|o| format!("subvol=@b{o}"));
-        let mut lines = vec![("/home", "subvol=@home"), ("/mnt/a", "subvol=@a")];
+        let mut lines = vec![("/home", "subvol=@home"), ("/mnt/a", "nofail,subvol=@a")];
         lines.extend(opts.as_deref().map(|o| (place, o)));
         layout(
             &[
@@ -674,22 +807,32 @@ fn what_is_mounted_as_a_part_is_live() {
     assert!(note(&b, "@b (at /srv/www)").contains("maybe as a working part"));
     let r = b.stage(Stage::Restore);
     let (www, a) = (filled_at(&b, "@b"), filled_at(&b, "@a"));
-    assert!(www < a && r[www].late.is_none() && r[a].late.is_some());
+    assert!(www < a && !r[www].is_late() && r[a].is_late());
     // By a unit, which the dump doesn't show.
     let b = repo_plan(&by("/srv/www", None, true));
-    assert!(b.stage(Stage::Restore)[filled_at(&b, "@b")].late.is_none());
+    assert!(!b.stage(Stage::Restore)[filled_at(&b, "@b")].is_late());
     for (place, opts) in [
-        ("/media/b", Some("")),
+        ("/media/b", Some(",nofail")),
         ("/mnt/b", None),
         ("/srv/www", Some(",nofail")),
         ("/srv/www", Some(",noauto")),
     ] {
         let b = repo_plan(&by(place, opts, true));
         assert!(
-            b.stage(Stage::Restore)[filled_at(&b, "@b")].late.is_some(),
+            b.stage(Stage::Restore)[filled_at(&b, "@b")].is_late(),
             "{place}{opts:?}"
         );
         assert_eq!(b.mounted_later.len(), 2, "{place}{opts:?}");
+    }
+    // Where people look at an old state it is live too, if fstab needs it (the user,
+    // 2026-12-26); but still a snapshot, and before the others.
+    for place in ["/media/b", "/mnt/b", "/run/b"] {
+        let b = repo_plan(&by(place, Some(""), true));
+        let r = b.stage(Stage::Restore);
+        let (its, a) = (filled_at(&b, "@b"), filled_at(&b, "@a"));
+        assert!(its < a && !r[its].is_late() && r[a].is_late(), "{place}");
+        assert_eq!(b.mounted_later.len(), 2, "{place}");
+        at(&b, &made("@b", "@home"));
     }
     // One of Timeshift's, writable, is as a read-only one.
     for (opts, is_live) in [(",nofail", false), ("", true)] {
@@ -699,7 +842,7 @@ fn what_is_mounted_as_a_part_is_live() {
             &[("/srv/old", &format!("subvol={TS}{opts}"))],
         );
         let b = repo_plan(&v);
-        let late = b.stage(Stage::Restore)[filled_at(&b, TS)].late.is_none();
+        let late = !b.stage(Stage::Restore)[filled_at(&b, TS)].is_late();
         assert_eq!((late, b.mounted_later.is_empty()), (is_live, is_live));
     }
 }
@@ -781,7 +924,7 @@ fn the_default_subvolume_is_live() {
         v
     };
     let marked = |b: &Built| -> Vec<bool> {
-        let late = |n: &str| b.stage(Stage::Restore)[filled_at(b, n)].late.is_some();
+        let late = |n: &str| b.stage(Stage::Restore)[filled_at(b, n)].is_late();
         ["@s/1", "@s/2", "@s/3"].map(late).to_vec()
     };
     assert_eq!(marked(&repo_plan(&v(5, true))), [true, true, true]);
@@ -806,9 +949,7 @@ fn the_default_subvolume_is_live() {
     let late = |v: &Value| {
         let b = repo_plan(v);
         assert!(b.mounted_later.is_empty());
-        b.stage(Stage::Restore)[filled_at(&b, "@old")]
-            .late
-            .is_some()
+        b.stage(Stage::Restore)[filled_at(&b, "@old")].is_late()
     };
     assert!(late(&v));
     let fs = v.at_mut(&["storage", "btrfs", "0"]).unwrap();
@@ -884,7 +1025,7 @@ fn which_slots_are_live() {
         let its = |is_late: bool| -> Vec<String> {
             let r = b.stage(Stage::Restore).iter();
             let r = r.filter(|c| c.argv.get(2).is_some_and(|v| v == "fill"));
-            r.filter(|c| c.late.is_some() == is_late)
+            r.filter(|c| c.is_late() == is_late)
                 .map(|c| c.argv[4].clone())
                 .collect()
         };
@@ -900,7 +1041,7 @@ fn which_slots_are_live() {
     let b = repo_plan(&v);
     let late = [4, 5].map(|n| {
         let name = format!("@/.snapshots/{n}/snapshot");
-        b.stage(Stage::Restore)[filled_at(&b, &name)].late.is_some()
+        b.stage(Stage::Restore)[filled_at(&b, &name)].is_late()
     });
     assert_eq!(late, [true, false]);
 }
@@ -922,7 +1063,7 @@ fn a_tools_writable_snapshot_isnt_live() {
         &[("/", "subvol=@rootfs")],
     );
     let b = repo_plan(&v);
-    let late = names.map(|n| b.stage(Stage::Restore)[filled_at(&b, n)].late.is_some());
+    let late = names.map(|n| b.stage(Stage::Restore)[filled_at(&b, n)].is_late());
     assert_eq!(
         late,
         [true, true, false],
@@ -1200,6 +1341,17 @@ impl snapshots::Host for On<'_> {
         std::fs::rename(from, to)
     }
 
+    /// The btrfs that TOP is named after; or another, with `other-fs`.
+    fn fs_uuid(&self, p: &std::path::Path) -> std::io::Result<String> {
+        let its = if self.b.path("other-fs").exists() {
+            "00000000-0000-4000-8000-000000000001"
+        } else {
+            TOP.rsplit('/').next().unwrap()
+        };
+        assert!(p.starts_with(self.b.path(TOP)));
+        Ok(its.to_string())
+    }
+
     fn run_dir(&self) -> std::path::PathBuf {
         self.b.path("run/bko-holt")
     }
@@ -1317,16 +1469,19 @@ fn what_the_backup_hasnt_got() {
     b.subvolume("@www");
     b.write(&format!("{TOP}/@www/a"), "cloned");
     // (Found there with files: they stay.)
-    let (code, out) = b.run(c);
-    let said = "warning: @www keeps what it has: the backup hasn't got it";
-    assert!(code == Some(0) && out.contains(said) && c.warns, "{out}");
+    let left_empty = || {
+        assert_eq!(b.run(c).0, Some(late::EXIT_NOT_THERE));
+        assert_eq!(b.run(&with(undo(c), late::NOT_THERE)).0, Some(0));
+        let left = snapshots::Left::read(&b.read("run/bko-holt/btrfs.left")).unwrap();
+        assert!(left.is_empty != left.is_old && left.wrong.is_empty());
+        left.is_empty
+    };
+    assert!(!left_empty() && b.top("@www/a").exists());
     std::fs::remove_file(b.top("@www/a")).unwrap();
-    let (code, out) = b.run(c);
-    let said = "warning: @www is left empty: the backup hasn't got it";
-    assert!(code == Some(0) && out.contains(said), "{out}");
+    assert!(left_empty());
     // Begun when it was empty, and stopped: so load's.
     b.write(&format!("{TOP}/@www/a"), "cloned");
-    assert!(b.run(c).1.contains(said) && !b.top("@www/a").exists());
+    assert!(left_empty() && !b.top("@www/a").exists());
 }
 
 /// The mount stage mounts it only where an earlier restore stage made it, and
@@ -1427,8 +1582,9 @@ fn it_is_made_and_put_in_its_place() {
     }
     assert!(b.from(TS) == "latest:/mnt/old" && !b.top(PART).exists() && kept());
     // One with files doesn't give way.
-    b.write("run/bko-holt/btrfs.whole", "");
     b.subvolume(PART);
+    let whole = format!("u{}\n", b.id(PART).unwrap());
+    b.write("run/bko-holt/btrfs.whole", &whole);
     let (code, out) = b.run(place);
     assert!(code == Some(1) && out.contains("has files"), "{out}");
     assert_eq!(b.from(TS), "latest:/mnt/old");
@@ -1495,7 +1651,7 @@ fn what_an_earlier_try_kept_goes() {
     b.write("run/bko-holt/btrfs.whole", &whole);
     let (code, out) = b.run(c);
     assert!(
-        code == Some(0) && out.contains("warning: @www: complete, but"),
+        code == Some(0) && out.contains("is left of an earlier try and couldn't be deleted"),
         "{out}"
     );
     assert_eq!(b.run(undo(c)).0, Some(0));

@@ -54,6 +54,7 @@ pub const DISK_CODES: &[&str] = &[
     "fit_over_pct",
     "data_wont_fit",
     "data_unknown",
+    "live_wont_fit",
 ];
 
 /// Problems the typed serials answer: the Review's `--erase` (holt-json.md,
@@ -247,6 +248,14 @@ pub struct Size {
     /// `fill`: a shrink past 99 % that only `--fit SRC=fill` takes, the
     /// data fitting (`fit_pct` null).
     pub fill: bool,
+}
+
+impl Size {
+    /// Whether the data has the room to spare that bko-holt wants.  A btrfs that
+    /// its dump measured may shrink without.
+    pub fn is_roomy(&self) -> bool {
+        self.needed_bytes.zip(self.most_bytes).is_none_or(|(need, most)| need <= most)
+    }
 }
 
 /// A whole disk of this computer.
@@ -551,6 +560,12 @@ impl Plan {
     /// `NOT_IN_BACKUP`'s problem, when it names a disk.
     pub fn not_in_backup(&self) -> Option<&Problem> {
         self.problems.iter().find(|p| p.code == NOT_IN_BACKUP && !p.disks.is_empty())
+    }
+
+    /// What the plan says of a restore that may run out of room: first of the live
+    /// system, then of its snapshots.
+    pub fn room_notes(&self) -> impl Iterator<Item = &Problem> {
+        ["live_may_not_fit", "snapshots_may_not_fit"].into_iter().flat_map(|c| self.notes.iter().filter(move |n| n.code == c))
     }
 
     /// The problems of these codes.
@@ -942,6 +957,21 @@ mod tests {
 
     fn size(verdict: &str, fit: Option<u64>, change: Option<f64>, data: Option<bool>) -> Size {
         Size { verdict: verdict.into(), fit_pct: fit, change_pct: change, data_fits: data, ..Size::default() }
+    }
+
+    /// A btrfs that may shrink though it may not fit: no word of room to spare.
+    #[test]
+    fn a_shrink_without_room_to_spare_isnt_called_roomy() {
+        use crate::app::strings::{decide_sizes, shrink_text};
+        let of = |need, most| Size { needed_bytes: need, most_bytes: most, ..size("smaller", Some(9), None, Some(true)) }.is_roomy();
+        assert!(of(Some(7), Some(7)) && of(None, Some(7)) && !of(Some(8), Some(7)));
+        for roomy in [true, false] {
+            let a = shrink_text(true, "/", "9 GB", "8 GB", "9", Some("7 GB"), roomy);
+            let b = decide_sizes("/", "9", "9 GB", "8 GB", "7 GB", true, roomy);
+            for t in [a, b] {
+                assert_eq!((t.contains("fits with room to spare, not counting any snapshots"), t.contains("may not fit.  The Review screen will tell")), (roomy, !roomy), "{t}");
+            }
+        }
     }
 
     #[test]

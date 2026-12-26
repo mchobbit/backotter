@@ -530,6 +530,9 @@ keeps today's behaviour.
   problem's text says to run load by hand.
 - `--no-inactive-bes` (2026-12-03, illumos) is another, in `args` when given;
   its notes and problems are coded `other`, and bko-rescue doesn't pass it yet.
+- `--no-space-check` (2026-12-26): `live_wont_fit` is a note
+  (`live_may_not_fit`), and the backup isn't asked how much it holds; in
+  `args` when given.  bko-rescue doesn't pass it.
 - `--only-disk DISK` and `--exclude-disk DISK` (2026-12-05; dump has both
   too) name disks attached here, not the layout's (that is
   `--leave-out-disk`): a kernel name, a /dev path, a /dev/disk/by-* link or
@@ -2237,7 +2240,7 @@ lists every one.
 | `layout_inconsistent` | sizes.rs: sizes in the dump that can't be made here, a damaged dump's most often.  `problems`: a filesystem, swap, LUKS container or md member bigger than its device, or an XFS whose geometry or internal log mkfs.xfs won't make.  What load makes nothing of (`unmade`: a raw volume's or raw partition's content, a ZFS volume's, NTFS and so on) is held to its device's size too, but not to what mkfs.xfs makes; what a thin pool's own devices show, a thin LV's superblock that may be bigger than the pool, is held to neither.  The dump marks each of these in `restore_refused`, by the same check (`warn`).  `past_target`, only where this run writes the table: what sfdisk would refuse after the wipe, a partition that ends past what its table on the target can hold (an MBR's: the disk's end; a GPT's: the last usable LBA it gets there), or a GPT whose last usable LBA is past the last one sfdisk gives it there.  commands.rs `luks`: a LUKS container assemble would make anew whose recorded UUID isn't one, so luksFormat would refuse it after the wipe.  other/haiku.rs `layout_problems` (2026-12-23): a Haiku dump by an older bko-holt, which misnumbered the partitions of a disk with an empty entry before a used one in its table, or with logical ones (one of a disk where the numbers are the same loads) | `dev` (the device or the partition); from `past_target` `disk` with it, or `disk` with `number` (a partition with no name) or with `last_usable_lba` (the GPT's own) | report |
 | `fit_refused` | fit.rs `one` (about 50 refusal sites) | `disk`, `target`, `reason` (`other_family`, `no_table`, `no_partition`, `tied`, `logical`, `moves_bytes`, `fat_start`, `mbr_reach`, `table_too_small`, `inodes`, `xfs_ag`, `kept_luks_header`, `swap`, `member` (an md or ZFS member), `multi_device` (btrfs), `fs_unsupported`, `raw_partition` (a raw GPT partition, crate::rawpart: its size is exact), `no_usage`, `other`); an unknown or `other` reason shows the text | another disk |
 | `fit_over_pct` | fit.rs `one` | `disk`, `target`, `needed_pct`, `given_pct` | a second plan with the needed percentage |
-| `data_wont_fit` | fit.rs `data_fits` (new figures) | `disk`, `target`, `dev`, `mount`, `used_bytes`, `margin_bytes`, `needed_bytes`, `most_bytes` | another disk |
+| `data_wont_fit` | fit.rs `data_fits` (new figures) | `disk`, `target`, `dev`, `mount`, `used_bytes`, `margin_bytes`, `needed_bytes`, `most_bytes`; a btrfs with `live_bytes` in its `space` (2026-12-26) is refused only under the 109 MiB that mkfs.btrfs takes, with `fstype` and `id` too: else `live_wont_fit` and the notes `live_may_not_fit` and `snapshots_may_not_fit` say whether it fits | another disk |
 | `data_unknown` | fit.rs `data_fits` | `disk`, `dev` | another disk (where the space used comes from) |
 | `key_needed` | new, `--json` only (cryptsetup, GELI, bioctl with no key); ZFS's existing one | `name`, `group`, `kind` | Passphrases |
 | `kept_header_key_needed` | commands.rs `luks_keep_header` | `name` | Passphrases, "the passphrase this disk had" |
@@ -2275,6 +2278,7 @@ lists every one.
 | `zfs_not_imported` | unbacked.rs `pool_not_imported` (QA 2): a ZFS pool the dump found by its labels that wasn't imported when it was made, nor another of its name (that one: `zfs_stale_pool`): no backup has it, and the dump doesn't say what it was made of. On any target. A destroyed pool (state 2) too. Not where a device of it has something else on it (mounted, with holders or partitions, active swap, or another signature: mkswap and `mkfs.xfs -K` leave an old pool's labels, and the dump then takes the device for the pool's; what only udev recognises, BitLocker say, is among `other_signatures` for it), nor one on a device that the dump doesn't describe (`commands::label_taken`, `report::pool_device_taken`): that is a plain refusal (`other`), which says what is there and what to do, and `--accept-empty` with such a device answers nothing, as a yes would give up what is there now too. The same refusal goes for the other old labels with something else on their device: of another pool of an imported one's name (else `zfs_stale_pool`), of an imported pool on a device it no longer has, and of a spare or cache device of no imported pool (else a note) | `dev` (a device of the pool, as `--accept-empty` takes it; any of its devices is taken), `pool` (its name), `guid` | import it and dump and back up again, or `--accept-empty` with `dev` on an explicit yes, after which nothing is made on its devices: bko-rescue's < It may come back empty > asks about that pool alone ("Restore without a pool?", the focus on No); bko-stick-restore `--accept-empty DEV` |
 | `disk_not_in_backup` | unbacked.rs `other_disk_problems` (audit 2026-12-14 A6: KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core; ZimaOS since 2026-12-23) and load/steamos.rs `steamos_layout_problems`: a system whose backup is its own tree only, and a used disk of the layout that holds none of that tree, so a restore would erase its target and leave it empty; since 2026-12-24 (the user) also a disk that the backup has only raw volumes' images of (a virtual machine's disk on LVM), where a filesystem beside them, not one inside such an image, was mounted and would come back empty, and since 2026-12-25 (the user) where a ZFS pool beside them was imported, with a dataset mounted or not (SteamOS and ZimaOS refuse any other disk); one problem for all such disks, with those that can only be left out together with one, as a volume group is on both (coded 2026-12-18; `other` before).  Not where that group is on the system's own disk too, so that nothing can be left out: the `not_restored` note alone says it.  But an imported ZFS pool whose disk can't be left out (on the system's own disk, wholly or with a device alone, if only a cache; or on one with a raw partition whose image the backup has) is a problem of its own (2026-12-25, the user), one a pool, on any target, new disks too, which `--accept-empty` with the name of one of its devices, or of what that is on, answers: the pool is made again, empty (not on SteamOS, which only warns of a partition on its own disk); not for a pool that load can't make whatever it is told (a device the dump lacks, plain dm-crypt, a partition of an md array, a special vdev), which has that refusal alone, and in the dump no option | `disks` (the layout's disks, as `--leave-out-disk` takes them; empty where load can't leave them out, as a ZFS pool's label is on one that the backup has no image of, and for such a pool: the text says what to do, and nothing is to be offered), `system` (the disks that stay, as `dump --only-disk` takes them; empty for such a pool), `os` (`KDE Linux`, `Tiny Hat`, `Puppy`, `EasyOS`, `Ubuntu Core`, `ZimaOS`, `SteamOS`), since 2026-12-24 `images` (what the backup has an image of on them, and nothing else: for each its `name`, `VG/LV` or a raw partition's device, and the `disks` of these that it is on; left out, it isn't written either, and stays in the backup; empty: the backup has nothing of these disks) | Disks (asked once, before a target is chosen) or Review: `--leave-out-disk` with each of `disks`, on an explicit yes (No is the default); else dump again with `--only-disk` |
 | `raw_image_missing` | rawlist.rs `check`, and rawvol.rs `raw_stack_problems` for a raw volume that load makes something on: `--repo`'s snapshot, listed before anything is written, doesn't hold a raw volume's or raw partition's image as the plan needs it | `path` (the image; null: all of them), `why` (`missing`, also where the snapshot has no `/.bko-holt`; `size`; `unlisted`: the listing failed); with `size`, `have_bytes` and `need_bytes`; with a raw volume's `missing`, `lv` (one problem a volume) and `mount` (where fstab mounts it, which an empty one leaves to be made; null: nowhere); neither of these for a volume that load makes something on (a LUKS container, an md array, a volume group, a ZFS pool, a btrfs over other devices too; one problem for each thing made): `--accept-empty` is no answer there, and naming it changes nothing (2026-12-24) | another snapshot, or `--accept-empty` its `lv`, or report; without an `lv`, the text says what to do (dump and back up again) |
+| `live_wont_fit` | load/space.rs `confirm` (2026-12-26): the live system's files take more than a btrfs or a ZFS pool made here can hold.  Refused only where the dump's figures (`storage.btrfs[].space`, a dataset's `space`) and the sizes in the backup's own listing (`ls`, asked for only then, once, for 2 minutes at most, with a line on stderr) both say so, each the least that a restore takes, and nothing there compresses them; so never of a dump without figures, nor where the backup can't be asked (`live_may_not_fit` then).  `--no-space-check` makes it that note too | `fstype` (`btrfs` or `zfs`), `id` (the btrfs's UUID, the pool's name), `mounts`, `needed_bytes` (the lower of the two), `most_bytes` | a bigger disk; where the disk is bigger already and only the partition too small, the text names `--fit-largest PCT` or `--fit`; `--no-space-check` by hand |
 | `dump_misread` | misread.rs (audit 2026-12-14 list A item 14, records-1, records-7, open-5): what the dump read wrongly, which would fail after the wipe or come back as other bytes that the restored system names. `what`: `fs_type` (an fstab line the mount stage mounts whose type is no filesystem type: a dump before 7abd0f48 split it at a no-break or ideographic space; Linux only), `fat_label` (a FAT label that isn't ASCII, which mkfs.fat refuses under LC_ALL=C), `label` (a label read with U+FFFD that fstab, crypttab or a boot entry names by `LABEL=` or by-label; one nothing names is a plan note instead), `mount_point` (an fstab mount point read with U+FFFD; one only the mounts had is a note), `root_line` (fstab's `/` by a kernel name that the dump resolved to another filesystem than / was mounted from: a stick backup's numbering; one it resolved to nothing is mounted from the mounts' device, as before) | `what`, `dev`, and as they apply `mount`, `type`, `label`, `named_by` (`fstab`, `crypttab`, `the boot entries`), `spec`, `resolves_to` | none in place: fix the source (an ASCII or UTF-8 label, fstab by UUID=) and back up again, or dump again with this bko-holt (`fs_type`) |
 | `from_bug_report` | plan.rs | | restore from the dump itself |
 | `not_root` | plan.rs | | internal |
@@ -2358,7 +2362,14 @@ tell whether there are any; and `mixed`, one that gets files of another, or of
 a share; or, since 2026-12-24, `btrfs_seed`, a btrfs's
 seed device that `--accept-empty` leaves empty, or a seed that nothing is
 built on, made an ordinary btrfs, all its files restored:
-load/seeds.rs), and `other` (among them, audit B5's
+load/seeds.rs), `live_may_not_fit` (`fstype`, `id`, `needed_bytes`,
+`most_bytes`: the live system may not fit the btrfs or ZFS pool made here, by
+the dump's figures, and the restore goes on; load/space.rs, 2026-12-26),
+`snapshots_may_not_fit` (`fstype`, `id`, `snapshots`: the paths of the btrfs
+snapshots that by those figures will or may be missing at the end;
+`needed_bytes` with all of them, `most_bytes`: the restore goes on, makes them
+in the source's order till the disk is full, and deletes the oldest again for one
+that the live system needs; docs/design/btrfs-snapshots.md), and `other` (among them, audit B5's
 WARNING notes on BIOS boot code a restore doesn't write back: a disk that
 boots by BIOS too, GRUB in a partition behind another MBR's code, a hybrid
 MBR, a Puppy booted by BIOS; layload.md, "BIOS boot code that isn't
@@ -2411,7 +2422,7 @@ fit's own (one rule, fit's, so the stick never does its own sums):
 | `margin_bytes` | the room fit wants beside the data (today max(1 GiB, 5 % of the space used): `SPARE_BYTES`, `SPARE_PCT`) |
 | `needed_bytes` | the least size fit lets the file system shrink to, in fit's own terms: fit passes a shrink when its `free` (the statvfs size of a mount that none hid less used, else the superblock's free blocks) is at least the shrink plus the margin, and the shrink is taken from the file system's own size, so this is that size less `free`, plus `margin_bytes`.  statvfs's size leaves out the file system's metadata, so it comes out a little above `used_bytes` + `margin_bytes`; it is the figure that decides |
 | `most_bytes` | the most the file system could get on this disk: the disk less the other partitions as they are, rounded down to fit's MiB, less what its container takes (LUKS header, LVM metadata) |
-| `data_fits` | fit's own data test (the `data_fits` fit::one calls) on the shrink this disk needs, whatever the percentage: so `smaller` with `fill` has it true and `data_wont_fit` false.  Null when fit has no usage (`reason` `no_usage`).  A unit test holds it equal to `needed_bytes <= most_bytes` over the corpus |
+| `data_fits` | fit's own data test (the `data_fits` fit::one calls) on the shrink this disk needs, whatever the percentage: so `smaller` with `fill` has it true and `data_wont_fit` false.  A btrfs with `live_bytes` in its `space` (2026-12-26) has it false only where `live_sure_bytes`, with nothing compressing, is over `most_bytes`; its snapshots are not in `used_bytes`, and with `needed_bytes` over `most_bytes` it may not fit: the plan says (bko-rescue's screen says that it may not).  Null when fit has no usage (`reason` `no_usage`).  A unit test holds it equal to `needed_bytes <= most_bytes` over the corpus, whose dumps have no such figures |
 | `reason` | for `cant_resize` and `data_wont_fit`, `fit_refused`'s reason code (or `data`), else null |
 | `grow` | for a bigger disk, `{"possible", "to_bytes", "why", "mount_stays", "unused_bytes"}`: `possible` true and `to_bytes` the largest partition's size with `--fit SRC=fill` (J16), or `possible` false and `why`, fit's sentence (ZFS, another family, a partition at an MBR entry's limit, no room past a whole MiB).  Null for any other disk (built RT10n).  `mount_stays` (since its review fixes): fit's sentence where what is mounted on the largest keeps its size and only the partition grows (an LVM physical volume: the new extents stay free in the volume group; a thin pool, which takes them; a filesystem that didn't fill its partition, or already is the most its mkfs makes), else null; so a screen names the partition, not `mount`, as what grows.  `unused_bytes`: what fill still leaves unused past the last partition (an MBR entry's reach), 0 where the largest takes the whole disk |
 | `why` | a sentence, bko-holt's, for `cant_resize`, `data_wont_fit` (and an older bko-holt's `beyond_limit`) |
@@ -3358,6 +3369,45 @@ not the content.  Now:
   that feature (the user's decision, 2026-12-23).  Neither the dump of
   another system (the BSDs', illumos's, Haiku's) nor that of a disk read from
   outside its own (`os.read_offline`) has the list, or gets those words.
+
+### What the file systems hold (2026-12-26)
+
+For load's space check (backup-all-snapshots.md, "The space check").  The dump
+reads a btrfs's own trees (`BTRFS_IOC_TREE_SEARCH_V2`: metadata only, no file
+opened, nothing written) and asks ZFS for its properties, for 60 seconds at
+most, all file systems together.  Not run: for a `--sysroot`, `--disk` or a bug
+report, or by bko-backup's later dumps, which are only compared.  All of it is
+absent in an older dump, and where a system can't measure; a figure that
+wasn't reached is null or absent, with `why`, and a warning.
+
+A figure counts regular files' data up to their sizes, in blocks of 4 KiB, once
+per inode, and space reserved and never written, which a restore writes as
+zeros; not holes, files that a mount hides or that have no name, or inline
+files (those are metadata).
+`..._disk_bytes` is the same as it is on the source's disk, compressed.
+
+`storage.btrfs[].space`:
+
+| Field | |
+|---|---|
+| `live_bytes`, `live_disk_bytes` | the live system: every subvolume whose files the restore puts back first (all that a mount shows, but for the snapshots made after it, or mounted where the system starts without them).  Files that share extents count in full, as the restore writes them so; null if not all of it was measured |
+| `live_sure_bytes` | the least of that wherever nothing compresses: only files over 64 KiB without holes or reserved space, each in full.  With `why` set, as far as the walk came |
+| `live_compressed` | whether a file or directory of it is marked for compression; null if not known |
+| `metadata_bytes` | the metadata in use, one copy of it |
+| `secs`, `why` | how long it took; why not all of it is there, or null |
+
+`storage.btrfs[].subvolumes[].space`:
+
+| Field | |
+|---|---|
+| `live`, `seen` | whether it is part of the live system; whether a mount shows it, so that a backup has it |
+| `full_bytes`, `full_disk_bytes` | all it holds, each file by itself: reflinked and deduplicated files take their full size in a restore |
+| `adds_bytes`, `adds_disk_bytes` | not of a live one: of each file the blocks that neither the live system nor a subvolume measured before it has.  Files of one subvolume that share blocks count each, as load doesn't keep that.  They are measured in the order in which load makes them, then the rest |
+| `adds_most_bytes`, `adds_most_disk_bytes` | the same, of whole files: each but those that load doesn't write, which have the inode and the extents of one in the subvolume that it makes this from, or the extents of any in the live one that it clones from |
+
+`storage.zfs.tools.datasets[].space` (every platform): `logical_referenced_bytes`
+(ZFS's `logicalreferenced`).  `storage.zfs.tools.space_why` says why one is
+missing.  Where a btrfs is mounted too, ZFS gets half of the 60 seconds.
 
 ### Schema
 

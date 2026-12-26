@@ -1357,8 +1357,8 @@ system was mounted.  A lost subvolume is excused by `btrfs_lost` alone, and neve
 record of Mondo's names; a lost default one by `btrfs_default` alone.  What it excuses with a
 reason of ours is by two sections: mondo-layout.md, "btrfs" (the top directory's time), and
 mondo-unpack.md, "Two more systems" (the time of a place where something was mounted by
-hand).  `judge-test.py` has 306 tests on the cells of stage 2 with that, and 47 on those of
-stage 3, none wrong (2026-12-26): records of stage 2 that are made into a btrfs, on both
+hand).  `judge-test.py` has 340 tests on the cells of stage 2 with that, and 51 on those of
+stage 3, none wrong (2026-12-27): records of stage 2 that are made into a btrfs, on both
 sides, since no kept cell of that stage has one.
 
 **A class for what the source changed meanwhile: "as Mondo read it".**  The source runs
@@ -1995,6 +1995,8 @@ page):
 
 - **Code**: systemd-boot first (three systems and two later guests), then
   Limine, LILO, rEFInd, ELILO; an ESP that isn't in fstab.
+- **The judge of a cell** counts `loader/random-seed` on the ESP as a fault, though `bootctl
+  install` writes a new one: `loader` in `judge.py` has to name it first.
 - **Done when** as in stage 6.
 - With systemd-boot alone, as recommended: Pop!_OS, Solus and AerynOS, 3 cells,
   2 h, and 41 systems taken in all.

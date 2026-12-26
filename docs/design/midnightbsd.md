@@ -10,7 +10,9 @@ Status 2026-12-26 (os/midnightbsd): unattended ufs and zfs guests exist for
 mirror's 4.1.0 folder", below), so the 4.1 guests are 4.0.5 guests upgraded
 from source ("4.1 guests by source upgrade", below). M1 PASSes on all four:
 bko-holt, rustic-bko and restic-bko run. In 4.1, prowld(8) is installed but
-off, and process 1 is still `init`. Next is G4, the `SUPPORTED` row.
+off, and process 1 is still `init`. G4 is done: bko-holt accepts MidnightBSD 4
+("bko-holt support", below). No bko-holt dump or restore has run on a guest
+yet; that is G6.
 
 MidnightBSD is a desktop-oriented FreeBSD derivative. 4.0 was released on
 2025-12-15 for amd64 and i386, built on FreeBSD 13-STABLE, with OpenZFS in
@@ -148,8 +150,8 @@ What they show (4.0.5):
 - **M1 at run time: PASS** on both guests. The FreeBSD 14.5-built bko-holt
   0.2.6, rustic-bko 0.12.0+backotter.8 and restic-bko 0.20.0+backotter.4
   all start. A restic and a rustic backup of `/etc` work, and rustic reads
-  restic's repository. `bko-holt dump` exits 3 ("supports only …") until
-  the `SUPPORTED` row exists.
+  restic's repository. `bko-holt dump` exits 3 ("supports only …"): that
+  build is older than the `SUPPORTED` row (G4).
 
 ## 4.1 guests by source upgrade (2026-12-13, probed 2026-12-13 and 2026-12-26, chopin)
 
@@ -236,7 +238,7 @@ The same on both:
   upgraded system. No fresh 4.1 install exists to compare with.
 - **M1: PASS**, with the same binaries as on 4.0.5. All three start; restic and
   rustic back up `/etc`; rustic reads restic's repository. `bko-holt dump` exits
-  3, as expected until the `SUPPORTED` row exists.
+  3, as expected of a build older than the `SUPPORTED` row (G4).
 - **etcupdate** had one conflict, `/etc/ssh/sshd_config`; the script answers
   such conflicts by keeping the guest's file. `delete-old-libs` had OpenSSL
   1.1.1's `libcrypto.so.111` and `libssl.so.111` to remove.
@@ -260,6 +262,34 @@ zfs:
   `spacemap_histogram`, `enabled_txg`, `hole_birth`, `extensible_dataset`,
   `embedded_data`, `userobj_accounting`, `project_quota`, `spacemap_v2` and
   `log_spacemap`. A restored pool must have no feature outside these 33.
+
+## bko-holt support (G4, 2026-12-26)
+
+- **The row.** `("midnightbsd", "4", "MidnightBSD 4")` in osrel.rs. 4.0.5 and
+  4.1.0 are accepted, 3.x and 5.0 refused. Without os-release, uname gives the
+  same answer.
+- **Partition types.** The dump images an `mnbsd-boot` partition as it does a
+  `freebsd-boot` one, `mnbsd-swap` counts as swap, and an `mnbsd-ufs` partition
+  with nothing recognised on it is reported. load writes the raw type GUIDs
+  itself and never passes a type name to gpart, so the rescue image doesn't have
+  to know the names.
+- **Boot-repair advice.** When a dump couldn't read the boot code, load says how
+  to put it back. FreeBSD's advice uses the rescue system's boot files.
+  MidnightBSD's boot files look for its own partition types, so its advice mounts
+  the restored root read-only on `/tmp/root` and uses the files there. The
+  commands are tested as text only [*check* in G6].
+- **Tests.** `scenarios/midnightbsd.rs` runs the ufs and zfs layouts (BIOS) from
+  output recorded on the 4.1 guests; its header lists the stand-ins. UEFI, GELI
+  and mirrors have no recorded MidnightBSD layout yet.
+- **A shared disk.** A FreeBSD dump of a disk that also has MidnightBSD on it now
+  images the `mnbsd-boot` partition too. That is the only change for the other
+  FreeBSD-family systems.
+- **Seen, not changed.** For a plain GPT disk, load writes the protective MBR's
+  last CHS bytes as `fe ff ff` where gpart wrote `ff ff ff`. From the code this
+  holds for every plain GPT disk that `write-table` writes. A fix changes restore
+  output, so it needs the user's approval.
+- **For G6.** `testvm/compare/freebsd/rescue.sh` looks for the `freebsd-*` type
+  names and must learn the `mnbsd-*` ones first.
 
 ## Sources (read through the GitHub API, plus the ISO above)
 
@@ -371,8 +401,8 @@ applies as is:
 | G1 | M1 on paper: `objdump -T` of the FreeBSD bko-holt, restic-bko and rustic-bko against the release's libraries | every needed symbol defined, or D1 chosen. PASS 2026-12-13 against 4.0.5's libraries |
 | G2 | A `midnightbsd4` guest (UFS, plus ZFS if the installer offers it), built by an unattended script (M5) | boots, `ssh` in, os-release read. PASS for 4.0.5 and 4.1.0, ufs and zfs |
 | G3 | The FreeBSD binaries run on the guest: `bko-holt --version`, a dump, a rustic and a restic backup | all exit 0, `kernel_name` = MidnightBSD. Versions and backups PASS on 4.0.5 and 4.1.0; the dump waits for G4's row |
-| G4 | `SUPPORTED` row, unit tests (os-release as written by rc.d, and the uname fallback), a `midnightbsd` scenario | `holt-warm test` green |
-| G5 | Adversarial review (High) of every `holt/src` change | no open finding |
+| G4 | `SUPPORTED` row, unit tests (os-release as written by rc.d, and the uname fallback), a `midnightbsd` scenario | `holt-warm test` green. PASS 2026-12-26 |
+| G5 | Adversarial review (High) of every `holt/src` change | no open finding. G4's change reviewed 2026-12-26, its findings fixed |
 | G6 | HoltTest of a restore from the FreeBSD rescue image, with an fsmeta/judge comparison | the user approves the result (M2-M4) |
 | G7 | BackShot1 on the A100, only on the user's say-so and on the disk serial the user confirms; bs1-adopt's `mport` branch (M7) | a full cycle PASS |
 | G8 | The row in `bs1-all.md`, and a memory note | — |

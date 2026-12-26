@@ -1720,7 +1720,7 @@ that comes first.  With an answer of the user's a fault is `usage`.
 
 | Rows | Reason |
 |---|---|
-| Mondo can't make a backup on any of its guests (16 systems: image-based ones, NixOS, Guix and the like), and Fedora 44 with `/ostree` | bko-holt can restore it from a BackOtter backup, but Mondo Rescue can't back up systems of this kind, so this backup can't be complete |
+| Mondo can't make a backup on any of its guests (18 systems: image-based ones, NixOS, Guix and the like), and Fedora 44 with `/ostree` | bko-holt can restore it from a BackOtter backup, but Mondo Rescue can't back up systems of this kind, so this backup can't be complete |
 | no Linux: FreeBSD, OmniOS, Haiku and nine more (`OTHERS`, not in the matrix) | bko-holt can restore it from a BackOtter backup, but Mondo Rescue is for Linux alone, so this backup can't be complete |
 | others | bko-holt can restore it, but not from a Mondo backup yet |
 | none for this release, but for another | bko-holt can't restore this release of it |
@@ -2029,8 +2029,8 @@ only since `/srv/byhand` was mounted by hand, `backup_sources` and `root` in `mo
    What differs is an edit, shown as path, made and in the file.  So neither
    the file's own list of open points nor its values are trusted.
    A key that is there twice is `layout_bad`: `load` takes the first, another
-   reader perhaps the second.  So is a number that is too big for any reader
-   (`1e999`), which is written as `null` and so couldn't be shown as an edit.
+   reader perhaps the second.  A number that is too big for any reader (`1e999`)
+   is refused in step 1 already: `not_a_layout`.
    So are answers in the file that can't be.
 5. If the format is `bko-holt` and `accepted.sha256` is the token: exit 0.
    Else, with open points, answers or edits, or if the file is a draft: exit 4.

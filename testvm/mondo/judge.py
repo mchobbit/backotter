@@ -207,6 +207,15 @@ class Files:
         text = f"search.fs_uuid {uuid} root {hint}\nset prefix=($root)'{(m.get('root') or '').rstrip('/')}{below}'\nconfigfile $prefix/grub.cfg\n"
         return hashlib.sha256(text.encode()).hexdigest() if uuid else None
 
+    def fallback(self, up):
+        """Whether UP, EFI/BOOT on the ESP, is this system's: there are loaders in it, and each has
+        the bytes of its packages, by loader_holds; on the source too, or the boot stage has
+        taken it from another system.  (So a loader there that is older than its package counts
+        as another's: then only the old grub.cfg is right.)"""
+        sides = (self.a, self.holt.boot_copies(self.a)[1]), (self.b, self.copies[1])
+        found = {p for side, _ in sides for p in side if os.path.dirname(p) == up and p.lower().endswith(".efi")}
+        return bool(found) and all(self.holt.loader_holds(p, self.a, side, efi) for p in found for side, efi in sides)
+
     def loader(self, kind, p):
         """Whether the boot stage writes the file P on the ESP, and P, there on both sides, has
         its old bytes or those that it can get: a loader by holttest1d/judge.py, grub.cfg by
@@ -218,7 +227,7 @@ class Files:
         if same or not b.get("sha256"):
             return bool(same)
         if p.endswith("/grub.cfg"):
-            return b["sha256"] == self.stub
+            return b["sha256"] == self.stub and (not p.lower().endswith("/efi/boot/grub.cfg") or self.fallback(os.path.dirname(p)))
         # (Not boot_stage_holds: it lets any bytes pass of what is neither .efi nor .csv.)
         return bool(re.search(r"(?i)\.(efi|csv)$", p) and self.whole(p) and self.holt.loader_holds(p, self.a, self.b, self.copies[1]))
 

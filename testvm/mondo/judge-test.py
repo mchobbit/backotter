@@ -502,6 +502,23 @@ def on_both(p, like):
     return plant
 
 
+def stub(c):
+    """What grub-install writes in this cell, worked out before anything is planted."""
+    return copy.copy(c.files).stub
+
+
+def fallback(src, *names):
+    """EFI/BOOT's grub.cfg is what grub-install writes and was another on the source, and the
+    loaders NAMES there aren't of this system's packages: on the source, or on both sides."""
+    def plant(c):
+        c.path(f"{ESP}/BOOT/grub.cfg", sha256=stub(c))
+        c.path(f"{ESP}/BOOT/grub.cfg", "a", sha256="other")
+        for n in names:
+            for side in ("a",) if src else ("a", "b"):
+                c.path(f"{ESP}/BOOT/{n}", side, sha256=f"other {n}")
+    return plant
+
+
 def large(size):
     """One more file of SIZE bytes, which came from a set and is packed on both sides."""
     def plant(c):
@@ -731,6 +748,12 @@ PLANTS = [
     ("ESP: a loader that the source hadn't", KN, lambda c: c.files.a.pop(f"{ESP}/debian/fbx64.efi"), "COMPARE", "files: extra 1 .*EFI/debian/fbx64.efi"),
     ("ESP: a loader's mode", KN, on_esp("shimx64.efi", dst={"mode": 0o777}), "COMPARE", "files: mode 1 no document names it.*EFI/debian/shimx64.efi"),
     ("ESP: another system's loader has another date", KN, beside_it, "COMPARE", "files: mtime 1 no document names it.*EFI/other/shimx64.efi"),
+    ("ESP: this system's fallback has another grub.cfg now", KN, fallback(True), None, ""),
+    ("ESP: another system's fallback has this one's grub.cfg", KN, fallback(False, "BOOTX64.EFI", "grubx64.efi", "mmx64.efi"), "COMPARE", "files: content 1 no document names it.*EFI/BOOT/grub.cfg"),
+    ("ESP: another system's fallback has this one's grub.cfg, and only its GRUB says so", KN, fallback(False, "grubx64.efi"), "COMPARE", "files: content 1 no document names it.*EFI/BOOT/grub.cfg"),
+    ("ESP: another system's fallback is this one's now, with the grub.cfg", KN, fallback(True, "BOOTX64.EFI", "grubx64.efi", "mmx64.efi"), "COMPARE", "files: content 1 no document names it.*EFI/BOOT/grub.cfg"),
+    ("ESP: a grub.cfg in EFI/BOOT with this one's, and no loader is there", KN, several(fallback(True), *(on_both(f"{ESP}/BOOT/{n}", None) for n in ("BOOTX64.EFI", "grubx64.efi", "mmx64.efi"))),
+     "COMPARE", "files: content 1 no document names it.*EFI/BOOT/grub.cfg"),
     # Whose list of packages it is, which older dumps don't say.
     ("package_db: as the layout says", KN, package_db(layout="dpkg", src="dpkg", dst="dpkg"), None, ""),
     ("package_db: the dumps are older", KN, package_db(layout="dpkg"), None, ""),

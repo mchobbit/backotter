@@ -1084,6 +1084,20 @@ def entries(layout, dst):
     return bad
 
 
+# The systems that bko-mondo takes, and their families: refuse.rs, SYSTEMS.
+FAMILY = {**dict.fromkeys(("debian", "ubuntu", "linuxmint", "zorin", "neon", "elementary", "tuxedo", "devuan", "kali"), "Debian"),
+          **dict.fromkeys(("rocky", "almalinux", "centos", "fedora", "nobara", "ultramarine"), "RedHat")}
+
+
+def package_db(f, src):
+    """The boot.package_db that a layout must have by the source's own files, or None: as boot.rs
+    works it out from the names in the backup.  The system's family says whose it is.  Another
+    one's that is there too is a tool's: MX Linux has rpm's."""
+    name, places = {"Debian": ("dpkg", ("var/lib/dpkg/status",)), "RedHat": ("rpm", ("var/lib/rpm", "usr/lib/sysimage/rpm"))}.get(
+        FAMILY.get((src.get("os") or {}).get("id")), (None, ()))
+    return name if any(p in f.a for p in places) else None
+
+
 def dumps(d, testvm, f, out):
     layout = json.load(open(f"{d}/layout.json"))
     if layout["storage"].get("swaps"):
@@ -1096,10 +1110,14 @@ def dumps(d, testvm, f, out):
         if theirs:
             out.append((SETUP, "machine", len(theirs), f"entries of the virtual firmware's own, or of a disk that isn't there, on {whose}", "; ".join(theirs)))
     src, dst = both
-    if layout["boot"].get("package_db") and not any("package_db" in v["boot"] for v in both):
-        # Null, another one, or one that only the restored system's dump lacks: `held`.
-        out.append(("known gap", "machine", 1, "whose list of packages it has a dump says only since 2026-12-19 [mondo/src/layout/judge.rs, GAPS]",
-                    f"boot.package_db: {layout['boot'].pop('package_db')}"))
+    if "package_db" in layout["boot"] and not any("package_db" in v["boot"] for v in both):
+        # (With a dump that has it, `held` finds another one, or one that is lost.)
+        has, want = layout["boot"].pop("package_db"), package_db(f, src)
+        if has == want is not None and "packages" not in layout["boot"]:
+            out.append(("known gap", "machine", 1, "whose list of packages it has a dump says only since 2026-12-19 [mondo/src/layout/judge.rs, GAPS]", f"boot.package_db: {has}"))
+        else:
+            out.append(("SILENT", "machine", 1, "whose list of packages it has isn't what the source's own files say, or there is a list, and the dumps don't say whose",
+                        f"boot.package_db: {json.dumps(has)} and not {json.dumps(want) if want else 'there'}" + (", beside a list of packages" if "packages" in layout["boot"] else "")))
     points, wrong, unjudged = layout["mondo"]["open"], set(), set()
     answered = {i for i, o in enumerate(points) if o["code"] == "not_mounted" and f.by_hand and all(named(x, o["what"]) for x in f.by_hand)}
     subs_off, differ, odd, alike = volumes(layout, both, f)

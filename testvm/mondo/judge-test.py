@@ -487,6 +487,21 @@ def package_db(**has):
     return several(*(lambda c, n=n, f=f: c.json(f, lambda v: change(v, n)) for n, f in (("layout", "layout.json"), ("src", "src-dump.json"), ("dst", "dst-dump.json"))))
 
 
+def packages(c):
+    """The same list of packages in the layout and in both dumps."""
+    for f in "layout.json", "src-dump.json", "dst-dump.json":
+        c.json(f, lambda v: v["boot"].update(packages={"dracut": "1"}))
+
+
+def on_both(p, like):
+    """P on both sides, as LIKE is on the source; without LIKE on neither."""
+    def plant(c):
+        for side in c.files.a, c.files.b:
+            side.pop(p, None)
+            side.update({p: dict(c.files.a[like])} if like else {})
+    return plant
+
+
 def large(size):
     """One more file of SIZE bytes, which came from a set and is packed on both sides."""
     def plant(c):
@@ -513,6 +528,7 @@ ENV, ESP = "boot/grub/grubenv", "boot/efi/EFI"
 ACL, AN_ACL = "system.posix_acl_access", "0200000001000600ffffffff020006000100000004000400ffffffff10000600ffffffff20000400ffffffff"
 ISNT, NOTHING, ENTRIES = "isn't what the layout says", "neither an open point nor a note", "firmware's entries"
 CUT = "no whole record of its state"
+PACKAGE_DB = "isn't what the source's own files say.*boot.package_db: "
 
 # The name, the cell, what is planted, the class it must get, and what its row must say.
 # The class None is for what must pass as the kept cell does, and "as Mondo read it" for
@@ -723,6 +739,16 @@ PLANTS = [
     ("package_db: another one on the restored system", KN, package_db(layout="dpkg", src="dpkg", dst="rpm"), "SILENT", ISNT + ".*boot.package_db: .rpm. and not .dpkg"),
     ("package_db: another one on both", KN, package_db(layout="dpkg", src="rpm", dst="rpm"), "SILENT", ISNT + ".*boot.package_db: .rpm. and not .dpkg"),
     ("package_db: only the restored system's dump lacks it", KN, package_db(layout="dpkg", src="dpkg"), "SILENT", ISNT + ".*boot.package_db: null and not .dpkg"),
+    *((f"package_db: the dumps are older, and the layout has {what}", KN, package_db(layout=value), "SILENT", PACKAGE_DB + f"{re.escape(json.dumps(value))} and not .dpkg")
+      for what, value in (("rpm on Debian", "rpm"), ("nonsense", "nonsense"), ("null", None), ("an empty one", ""), ("a list", ["dpkg"]))),
+    ("package_db: the dumps are older, and there is a list of packages", KN, several(package_db(layout="dpkg"), packages), "SILENT", PACKAGE_DB + ".*list of packages"),
+    ("package_db: the dumps are older, and rpm's database is there too", KN, several(package_db(layout="dpkg"), on_both("var/lib/rpm", "etc")), None, ""),
+    ("package_db: the dumps are older, and it is the other database that is there too", KN, several(package_db(layout="rpm"), on_both("var/lib/rpm", "etc")), "SILENT", PACKAGE_DB + ".rpm. and not .dpkg"),
+    ("package_db: the dumps are older, and dpkg's database isn't there", KN, several(package_db(layout="dpkg"), on_both("var/lib/dpkg/status", None)), "SILENT", PACKAGE_DB + ".dpkg. and not there"),
+    ("package_db: the dumps are older, and the system isn't one that is known", KN, several(package_db(layout="dpkg"), *(lambda c, f=f: c.json(f, lambda v: v["os"].update(id="planted"))
+        for f in ("layout.json", "src-dump.json", "dst-dump.json"))), "SILENT", PACKAGE_DB + ".dpkg. and not there"),
+    ("package_db: the dumps are older, on Fedora", FE, package_db(layout="rpm"), None, ""),
+    ("package_db: the dumps are older, and the layout has dpkg on Fedora", FE, package_db(layout="dpkg"), "SILENT", PACKAGE_DB + ".dpkg. and not .rpm"),
     # What GRUB notes for itself: in grubenv, and from 2.14 on in a btrfs.
     ("grubenv: another content", KN, path(ENV, sha256="planted"), "COMPARE", "files: content.*no document names it.*boot/grub/grubenv"),
     ("grubenv: another entry, on btrfs", KN, btrfs(grubenv(ENV, env("saved_entry=1", "x=y"))), "COMPARE", "files: content.*boot/grub/grubenv .saved_entry: 0 -> 1, x: None -> y"),
@@ -945,6 +971,8 @@ def tests(job):
         want = AS_READ.get(guest, [])
         told(len(read) == len(want) and all(any(re.search(s, r) for r in read) for s in want), f"the kept cell: {len(want)} as Mondo read it", [read])
     if first and guest == KN:
+        known = re.findall(r'^    \("([^"]+)", "[^"]+", Family::(\w+), "', open(f"{TESTVM}/../mondo/src/layout/refuse.rs").read(), re.M)
+        told(known and dict(known) == judge.FAMILY, "the families of the systems are those of refuse.rs", [known])
         for each in layouts(kept.kept):
             told(*each)
     for name, _, plant, word, says in (PLANTS[i] for i in plants):

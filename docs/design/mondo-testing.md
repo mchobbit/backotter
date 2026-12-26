@@ -1305,11 +1305,14 @@ that another mount hid.  Mondo's records can't tell that, so no layout may have 
 in `NEVER`, and `load` goes by the order of the mounts, as with an older dump.  A `covered_by`
 that a dump has at a mount still counts as a difference without a word.
 
-The judge of a cell goes by the same: if neither dump has `package_db`, that is a known gap,
-and null, another value, or a key that only the restored system's dump lacks is SILENT.
+The judge of a cell goes by the same.  If neither dump has `package_db`, that is a known gap,
+but only for the value that the source's own files and its family give, as `boot.rs` works it
+out: `dpkg` on MX Linux, though rpm's database is there too.  Null, another value, a list of
+packages beside it, or a key that only the restored system's dump lacks is SILENT.
 `rejudge.sh` judges a kept cell by the layout that is made today, and takes one as the same if
-only `package_db` is new in it.  `load` reads that only with a list of packages, which no
-layout has.
+only `package_db`, `dpkg` or `rpm`, is new in it.  `load` reads that only with a list of
+packages, which no layout has.  Any other difference makes it another layout: also null where a
+key was missing, which `load` doesn't take for the same, one more null in a list, or 1 for true.
 
 ### The judge of a cell
 

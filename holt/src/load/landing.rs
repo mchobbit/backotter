@@ -23,6 +23,7 @@
 //!   - of files in a directory that the system itself mounts something on, by
 //!     fstab: such a mount point is empty as a rule (`bare`).  But what was
 //!     mounted by hand over a directory above may have had files at its place.
+//!     Nor of files where the dump saw none (`empty`).
 //!
 //! Nor does it look at what the restore leaves out on purpose, whatever is
 //! mounted: scratch directories and the backup tool's own files.
@@ -51,6 +52,20 @@ pub(crate) struct Dir {
 impl Dir {
     pub(super) fn fs(&self) -> &str {
         &self.fs
+    }
+
+    /// Whether it is DIR, or below it.
+    fn is_below(&self, dir: &Self) -> bool {
+        self.fs == dir.fs && under_dir(&self.path, &dir.path)
+    }
+
+    /// Whether it is one of ALL, or below one.
+    fn is_in(&self, all: &HashSet<Self>) -> bool {
+        let is_one = |path: &str| {
+            let (fs, path) = (self.fs.clone(), path.to_string());
+            all.contains(&Self { fs, path })
+        };
+        upwards(&self.path).any(is_one)
     }
 
     /// The directory REST below it.
@@ -180,8 +195,9 @@ pub(super) struct Landing<'v> {
     /// the dump doesn't tell whose files are there.
     places: BTreeMap<String, Option<Place<'v>>>,
     /// Those of them that it wasn't read from: a mount was there that is no source
-    /// of it.  Whatever that was mounted on, the backup doesn't have there.
-    unread: HashSet<String>,
+    /// of it.  Whatever that was mounted on, the backup doesn't have there.  Each
+    /// with what it shows, where the dump tells.
+    unread: Shown,
     /// Those of each filesystem.
     of: HashMap<String, Vec<String>>,
     /// The places of the restore.  None: the plan doesn't tell.
@@ -194,9 +210,42 @@ pub(super) struct Landing<'v> {
     globs: HashMap<String, (usize, bool)>,
     /// The mount points of the system's own.
     bare: HashSet<Dir>,
+    /// The directories under a mount where the dump saw nothing.
+    empty: HashSet<Dir>,
+    /// The places that a mount hides where another shows more.
+    over: Vec<Over>,
     /// The filesystems that --reformat makes another type of, where the
     /// source's subvolumes are directories: any of theirs is right for a file.
     remade: BTreeSet<String>,
+}
+
+/// Places, and what each shows.  None: the dump doesn't tell.
+type Shown = BTreeMap<String, Option<Dir>>;
+
+/// Where the files that are seen at some places aren't seen, or may not be
+/// (`covered::mounted_over`).
+struct Over {
+    at: String,
+    seen_at: Vec<String>,
+    /// `over_notes` says so.
+    is_said: bool,
+}
+
+impl Over {
+    /// Whether P is one of the places where they are, or below one.
+    fn is_seen_at(&self, p: &str) -> bool {
+        self.seen_at.iter().any(|at| under_dir(p, at))
+    }
+}
+
+/// A place below a second mount that may have files which the restore takes from
+/// nowhere else.
+pub(super) struct Only {
+    pub at: String,
+    /// They are stale by nature (`covered::is_stale`).
+    pub is_stale: bool,
+    /// `over_notes` tells of them.
+    pub is_said: bool,
 }
 
 /// Where a directory that something was mounted on by hand is there for that.
@@ -225,6 +274,17 @@ fn upwards(p: &str) -> impl Iterator<Item = &str> {
 fn nearest<'m, T>(map: &'m BTreeMap<String, T>, p: &str) -> Option<(&'m str, &'m T)> {
     let (at, found) = upwards(p).find_map(|d| map.get_key_value(d))?;
     Some((at, found))
+}
+
+/// The paths where SHOWN has the directory DIR.
+fn views_in(shown: &Shown, dir: &Dir) -> Vec<String> {
+    let view = |(p, x): (&String, &Option<Dir>)| {
+        let x = x.as_ref().filter(|x| dir.is_below(x))?;
+        let at = join(p, from(&dir.path, &x.path));
+        let is_there = nearest(shown, &at).is_some_and(|(place, _)| place == p);
+        is_there.then_some(at)
+    };
+    shown.iter().filter_map(view).collect()
 }
 
 /// The path that a glob of `glob_literal`'s is of.
@@ -381,7 +441,7 @@ impl<'v> Landing<'v> {
     fn is_unsure(&self, dir: &Dir) -> bool {
         let is_unread = |p: &str| {
             let place = nearest(&self.places, p);
-            place.is_some_and(|(at, _)| self.unread.contains(at))
+            place.is_some_and(|(at, _)| self.unread.contains_key(at))
         };
         let mut all = self.paths_of(dir);
         all.any(|(_, at)| self.place(&at).is_none() && !is_unread(&at))
@@ -408,13 +468,75 @@ impl<'v> Landing<'v> {
         shown.any(|place| place.dir == x.dir)
     }
 
-    /// Whether DIR is one of `bare`, or below one.
+    /// Whether DIR is one of `bare` or `empty`, or below one.
     fn is_bare(&self, dir: &Dir) -> bool {
-        let is_point = |path: &str| {
-            let (fs, path) = (dir.fs.clone(), path.to_string());
-            self.bare.contains(&Dir { fs, path })
+        dir.is_in(&self.bare) || dir.is_in(&self.empty)
+    }
+
+    /// What the backup has at AT, one of SECONDS, and may have at none of its other
+    /// places that the restore reads.  All of SECONDS may be left out, each but for
+    /// what was mounted below it.
+    ///
+    /// Where a mount is no source, a backup has the directory that it is on, or what
+    /// it shows: this holds of both.
+    pub(super) fn only_at(&self, at: &str, seconds: &BTreeSet<String>) -> Vec<Only> {
+        let dir = |x: &Option<Place<'_>>| x.as_ref().map(|x| x.dir.clone());
+        let mut read: Shown = self
+            .places
+            .iter()
+            .map(|(p, x)| (p.clone(), dir(x)))
+            .collect();
+        read.retain(|p, _| !self.unread.contains_key(p));
+        let mut all = read.clone();
+        all.extend(self.unread.clone());
+        let source = |p: &str| nearest(&read, p).map(|(at, _)| at);
+        let is_read = |p: &&String| {
+            let is_left = source(p).is_some_and(|s| seconds.contains(s));
+            !is_left && self.goes(p) != Goes::Out
         };
-        upwards(&dir.path).any(is_point)
+        let mut out: BTreeMap<String, Only> = BTreeMap::new();
+        for shown in [&read, &all] {
+            for d in self.dirs_in(shown) {
+                let views = views_in(shown, &d);
+                let others: Vec<&String> = views.iter().filter(is_read).collect();
+                for x in views.iter().filter(|p| source(p) == Some(at)) {
+                    // Whether nothing is missed, by those of `over` that COUNT.
+                    let is_known = |count: fn(&Over) -> bool| {
+                        let its = self.over.iter().filter(|o| count(o) && o.is_seen_at(x));
+                        let its: Vec<&Over> = its.collect();
+                        let is_hidden = |p: &str| its.iter().any(|o| under_dir(p, &o.at));
+                        its.is_empty() && d.is_in(&self.empty)
+                            || others.iter().any(|p| !is_hidden(p))
+                    };
+                    if is_known(|_| true) {
+                        continue;
+                    }
+                    let only = out.entry(x.clone()).or_insert_with(|| Only {
+                        at: x.clone(),
+                        is_stale: true,
+                        is_said: true,
+                    });
+                    only.is_stale &= is_known(|o| !covered::is_stale(&o.at));
+                    only.is_said &= is_known(|o| !o.is_said);
+                }
+            }
+        }
+        out.into_values().collect()
+    }
+
+    /// The directories that SHOWN has at a path where something is mounted, or
+    /// anything else is: as the places at and above it show them, hidden or not.
+    fn dirs_in(&self, shown: &Shown) -> BTreeSet<Dir> {
+        let over = self
+            .over
+            .iter()
+            .flat_map(|o| o.seen_at.iter().chain([&o.at]));
+        let points: BTreeSet<&String> = self.paths().into_iter().chain(over).collect();
+        let dirs = points.into_iter().flat_map(|p| {
+            let place = move |d| Some(shown.get(d)?.as_ref()?.at(from(p, d)));
+            upwards(p).filter_map(place)
+        });
+        dirs.collect()
     }
 
     /// All the paths where the dump or the plan has something else than above it.
@@ -488,6 +610,22 @@ fn is_astray(landing: &Landing<'_>, views: &[View<'_>]) -> bool {
         matches!(x.goes, Goes::Out | Goes::On(_, Some(_))) && !landing.is_back(&x.dir, &x.goes)
     };
     !views.is_empty() && views.iter().all(is_lost)
+}
+
+/// `Landing::empty`, by OVER, PLACES and UNREAD.
+fn empty(
+    over: &[Over],
+    places: &BTreeMap<String, Option<Place<'_>>>,
+    unread: &Shown,
+) -> HashSet<Dir> {
+    let under = |o: &Over| {
+        let (at, place) = nearest(places, upwards(&o.at).nth(1)?)?;
+        let own = place.as_ref().map(|x| &x.dir);
+        let dir = own.or_else(|| unread.get(at)?.as_ref())?;
+        Some(dir.at(from(&o.at, at)))
+    };
+    let of_empty = over.iter().filter(|o| o.seen_at.is_empty());
+    of_empty.filter_map(under).collect()
 }
 
 impl<'a> Builder<'a> {
@@ -591,8 +729,11 @@ impl<'a> Builder<'a> {
         }
         let remade = all_devices(v).filter(|d| d.at(&["content", "reformatted_from"]).is_some());
         let remade = remade.filter_map(|d| Some(self.fs_on(d.get_str("name")?)));
+        let over = self.over();
         Landing {
             bare: self.bare(&places),
+            empty: empty(&over, &places, &unread),
+            over,
             places,
             unread,
             of,
@@ -603,9 +744,26 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// `Landing::over`, with those that have none in `seen_at`.
+    fn over(&self) -> Vec<Over> {
+        let of = |(k, is_said)| {
+            let all = self.dumped.arr(&["storage", k]).iter().map(covered::over);
+            all.map(move |(at, _, views)| Over {
+                at: trim(at).to_string(),
+                seen_at: views.into_iter().map(str::to_string).collect(),
+                is_said,
+            })
+        };
+        let lists = [
+            (covered::MOUNTED_OVER, true),
+            (covered::ONLY_SEEN_AT, false),
+        ];
+        lists.into_iter().flat_map(of).collect()
+    }
+
     /// `Landing::places` and `unread`, by the dump as it is, and not by load's
     /// copy.
-    fn places(&self) -> (BTreeMap<String, Option<Place<'a>>>, HashSet<String>) {
+    fn places(&self) -> (BTreeMap<String, Option<Place<'a>>>, Shown) {
         let layout = self.dumped;
         let entries = layout.arr(&["storage", "mounts"]);
         let at = |e: &'a Value| e.get_str("target").unwrap_or_default();
@@ -666,7 +824,7 @@ impl<'a> Builder<'a> {
         let covers = known.found.iter().map(|(_, c)| c);
         let covers = covers.chain(self.moved.iter().filter_map(|m| m.by.as_ref()));
         let covers = covers.filter(|c| !listed.contains(&(&c.target, &c.source)));
-        let covers = covers.map(|c| (&c.target[..], true));
+        let covers = covers.map(|c| (&c.target[..], true, None));
         // (Of what is on none of its disks, a share's directory say, no dump
         // records what hid it.  The order tells that.)
         let is_under = |e: &Value| {
@@ -675,19 +833,19 @@ impl<'a> Builder<'a> {
             i.is_some_and(|i| over(entries, i).is_some())
         };
         let others = entries.iter().filter(|e| !is_share(e) && !is_under(e));
+        let others = others.filter(|e| !paths.contains_key(trim(at(e))));
         let others =
-            others.filter(|e| !paths.contains_key(trim(at(e))) && seen_at(at(e)).is_some());
-        let others = others.map(|e| (at(e), !is_unsure(e)));
+            others.filter_map(|e| Some((at(e), !is_unsure(e), Some(self.dir_of(seen_at(at(e))?)))));
         // (Nor does an older dump tell what hid each.)
         let by_none = self.moved.iter().filter(|m| m.by.is_none());
-        let by_none = by_none.map(|m| (at(&entries[m.mount]), false));
-        let mut unread = HashSet::new();
-        for (p, is_sure) in covers.chain(others).chain(by_none) {
+        let by_none = by_none.map(|m| (at(&entries[m.mount]), false, None));
+        let mut unread = Shown::new();
+        for (p, is_sure, dir) in covers.chain(others).chain(by_none) {
             if let Some((at, path)) = nearest(&paths, trim(p)) {
                 let p = join(path, from(trim(p), at));
                 if !out.contains_key(&p) {
                     out.insert(p.clone(), None);
-                    unread.extend(is_sure.then_some(p));
+                    unread.extend(is_sure.then_some((p, dir)));
                 }
             }
         }

@@ -275,8 +275,13 @@ Read from the code, so the protocol is built on what's there.
   what hides it is an autofs, an overlay with a layer in that directory, or at /tmp,
   /var/tmp, /run, /dev, /proc or /sys; where only a bind of the directory shows it;
   and a tmpfs, ramfs, overlay or squashfs with anything in it at one of the two
-  alone.  `load` leaves out the second mount of a filesystem
-  with something mounted below it only by this list: a dump without it can't tell.
+  alone (not a single file that was bound there).  With an empty `seen_at`: the dump
+  saw, through another mount, that the directory under the mount at `target` has
+  nothing in it; that also for the mounts that `mounts` has.  `load` leaves out the
+  second mount of a filesystem with something mounted below it only by this list: a
+  dump without it can't tell, and what a mount hides counts as seen where the list
+  doesn't say that it is empty (as in the dumps of its first day, which looked under
+  no disk's mount).
 - No keyboard: nothing in `holt/src` reads `vconsole.conf`,
   `/etc/default/keyboard` or any keymap file.  (Since RT10l the dump's
   `keyboard` section: `src/keyboard.rs`.)

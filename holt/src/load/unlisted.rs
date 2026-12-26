@@ -30,9 +30,10 @@
 //! (an fstab one before any other, else the first by path): the second's
 //! contents are left out of the restore, as the btrfs aliases' are, and
 //! the restored system mounts it again where it wants it.  What was mounted
-//! below the second is let through again; but where the first may lack files
-//! that the second shows, neither is left out (`leave_seconds_out`); and where the
-//! second is, the note names what only that showed (`Twice::only`).  (Of one
+//! below the second is let through again; but where the second may have files that
+//! the restore takes from nowhere else (`Landing::only_at`), neither is left out
+//! (`leave_seconds_out`); and where the second is, the note names what only that
+//! showed (`Twice::only`).  (Of one
 //! that another mount hid at one of the two see load/elsewhere.rs.)  An fstab line
 //! that mounts it elsewhere but wasn't mounted when backed up
 //! holds none of its files: it isn't mounted for the restore (below,
@@ -90,14 +91,14 @@
 
 use super::commands::{Builder, Cmd, safe_target_subpath};
 use super::elsewhere;
-use super::landing::{Dir, Goes, Landing, There, Told};
+use super::landing::{Dir, Goes, Landing, Only, There, Told};
 use super::layout::{may_mount_btrfs, mounts_btrfs};
 use super::plan::and_list;
 use super::shared::{self, glob_literal, glob_path, under_dir};
 use crate::covered::{self, Seen};
 use crate::json::Value;
 use crate::mounts::{last_value, split_options};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 fn s(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_string)
@@ -408,9 +409,8 @@ pub(crate) struct Twice {
     pub at: String,
     pub first: String,
     pub why: Second,
-    /// What is left out with it though the first doesn't show it: the places
-    /// there, each with where it is seen.
-    pub only: Vec<(String, String)>,
+    /// The places where it shows what may be nowhere else, and is left out with it.
+    pub only: Vec<String>,
 }
 
 /// What becomes of what the backup has at a second mount.
@@ -422,33 +422,32 @@ pub(crate) enum Second {
     But(Vec<String>),
     /// The same, and it isn't that filesystem's: with this mounted over it.
     Hidden(String),
-    /// Something is mounted below, at this place, and there may be files that
-    /// the backup has nowhere else: none is left out.
+    /// Something is mounted below, at this place: none is left out, unless the first
+    /// has them all (`leave_seconds_out`).
     Below(String),
+    /// None is left out, as what was seen at these places may be nowhere else.
+    /// With no place: an older dump doesn't tell.
+    Kept(Vec<String>),
+}
+
+/// The path P, which is at the directory FROM or below it, from the directory TO on.
+fn moved(p: &str, from: &str, to: &str) -> String {
+    let rest = p.strip_prefix(from.trim_end_matches('/')).unwrap_or(p);
+    let p = to.trim_end_matches('/').to_string() + rest;
+    trim(&format!("/{}", p.trim_start_matches('/')))
 }
 
 impl Twice {
-    /// Where the second place shows what the first one has at P.
-    fn at_second(&self, p: &str) -> String {
-        let rest = p.strip_prefix(self.first.trim_end_matches('/'));
-        format!("{}{}", self.at, rest.unwrap_or(p))
-            .trim_end_matches('/')
-            .to_string()
-    }
-
     /// What its note says of `only`.
     fn left_with_it(&self) -> String {
-        let all: BTreeMap<&String, &String> = self.only.iter().map(|(p, at)| (at, p)).collect();
-        let is_in_another = |at: &str| all.keys().any(|x| *x != at && under_dir(at, x));
-        let its = all.iter().filter(|(at, _)| !is_in_another(at));
-        let (seen, first): (Vec<_>, Vec<_>) =
-            its.map(|(at, p)| ((*at).clone(), (*p).clone())).unzip();
-        if seen.is_empty() {
+        if self.only.is_empty() {
             return String::new();
         }
+        let first = self.only.iter().map(|p| moved(p, &self.at, &self.first));
+        let first: Vec<String> = first.collect();
         format!(
             ". What was seen at {}, but not at {} (if anything), is left out as well; to have that, restore it by hand afterwards",
-            and_list(&seen),
+            and_list(&self.only),
             and_list(&first)
         )
     }
@@ -476,6 +475,19 @@ impl Twice {
             ),
             (Second::Below(below), false) => format!(
                 "{what} was mounted at {at} when backed up: its files there go into the filesystem below it, since {below} is mounted below it"
+            ),
+            (Second::Kept(places), true) => {
+                let doubt = if places.is_empty() {
+                    "the dump, one of an older bko-holt, doesn't tell".to_string()
+                } else {
+                    format!("what was seen at {} may not be there", and_list(places))
+                };
+                format!(
+                    "{what} was mounted at {first} and at {at} when backed up: restored at {first}, and its files at {at} go into the filesystem below it as well, since {first} may not have all of them: {doubt}. That copy takes space on the target, but it may have files that are nowhere else"
+                )
+            }
+            (Second::Kept(_), false) => format!(
+                "{what} was mounted at {at} when backed up: its files there go into the filesystem below it"
             ),
             (Second::Hidden(over), _) => {
                 let then = if is_back {
@@ -1195,7 +1207,12 @@ impl Builder<'_> {
                     (None, Some(sv)) => {
                         let why = format!(
                             "its subvolume {} isn't one the dump lists for the filesystem",
-                            if sv.is_empty() { "(the top level)" } else { sv }
+                            if sv.is_empty() {
+                                "(the top level)".to_string()
+                            } else {
+                                // (A note is one line.)
+                                sv.replace('\n', "\\n")
+                            }
                         );
                         self.unlisted_empty(u, &what, &why);
                         continue;
@@ -1539,7 +1556,7 @@ impl Builder<'_> {
             .is_none()
             .then(|| format!("!{}/**", glob_literal(&u.path)));
         if let Some(why) = why {
-            let mut twice = Twice {
+            let twice = Twice {
                 what: what.to_string(),
                 dir: self.dir_on(&u.device, u.subvol.as_deref()),
                 at: u.path.clone(),
@@ -1547,11 +1564,6 @@ impl Builder<'_> {
                 why,
                 only: Vec::new(),
             };
-            if matches!(twice.why, Second::Out) {
-                twice.only = self.only_at_second(&twice);
-                let own = self.under_itself(&twice);
-                twice.only.extend(own.map(|own| (u.path.clone(), own)));
-            }
             self.last.told.push(told);
             self.notes.push(twice.text(true));
             self.last.twice.push(twice);
@@ -1561,37 +1573,70 @@ impl Builder<'_> {
 
     /// Leaves out of the restore what the backup has of a filesystem at a second
     /// mount with something mounted below it (`Second::Below`) as well, but not
-    /// what was mounted there: if it has all of that at the first place too
-    /// (`is_all_at_first`), and MS, the mount stage's mounts, have the filesystem
-    /// there.
+    /// what was mounted there: if it has all of that elsewhere too, and MS, the mount
+    /// stage's mounts, have the filesystem at the first place.  Else the note says
+    /// what may be nowhere else, as does one of what is left out in any case.
     pub(crate) fn leave_seconds_out(&mut self, ms: &[(String, Cmd)]) {
-        let is_below = |t: &Twice| matches!(t.why, Second::Below(_));
-        if !self.last.twice.iter().any(is_below) {
+        if self.last.twice.is_empty() {
             return;
         }
         let globs = self.tree_globs(ms);
         let landing = self.landing(ms, &globs);
-        let is_out =
-            |t: &Twice| is_below(t) && landing.shows(&t.first, &t.dir) && self.is_all_at_first(t);
-        let is_out: Vec<bool> = self.last.twice.iter().map(is_out).collect();
+        let is_older = self
+            .dumped
+            .v
+            .at(&["storage", covered::ONLY_SEEN_AT])
+            .is_none();
         let mut points: BTreeSet<String> = shared::backup_mount_points(&self.layout.v)
             .iter()
             .map(|p| trim(p))
             .collect();
         points.extend(ms.iter().map(|(p, _)| trim(p)));
-        for (t, is_out) in self.last.twice.iter().zip(&is_out) {
-            if *is_out || matches!(t.why, Second::Out) {
-                points.remove(&t.at);
+        let mut twice = std::mem::take(&mut self.last.twice);
+        let is_left = |t: &&Twice| matches!(t.why, Second::Below(_) | Second::Out);
+        let seconds: BTreeSet<String> =
+            twice.iter().filter(is_left).map(|t| t.at.clone()).collect();
+        let was: Vec<String> = twice.iter().map(|t| t.text(true)).collect();
+        // Those with the place, if any, of what they are mounted over, where that is a
+        // directory of the same filesystem (`mount --rbind / /mnt/r`: /mnt/r/mnt/r).
+        let mut out: Vec<(usize, Option<String>)> = Vec::new();
+        for (i, t) in twice.iter_mut().enumerate() {
+            let is_below = matches!(t.why, Second::Below(_)) && landing.shows(&t.first, &t.dir);
+            if !is_below && !matches!(t.why, Second::Out) {
+                continue;
+            }
+            let mut only = landing.only_at(&t.at, &seconds);
+            let own = under_dir(&t.at, &t.first).then(|| moved(&t.at, &t.first, &t.at));
+            let own = own.filter(|own| is_below && only.iter().any(|x| x.at == *own));
+            only.retain(|x| own.as_ref().is_none_or(|own| !under_dir(&x.at, own)));
+            let places = |all: Vec<Only>| -> Vec<String> {
+                // (Without what is in another of them.)
+                let mut out: Vec<String> = Vec::new();
+                for x in all {
+                    if !out.iter().any(|p| under_dir(&x.at, p)) {
+                        out.push(x.at);
+                    }
+                }
+                out
+            };
+            if is_below && (is_older || only.iter().any(|x| !x.is_stale)) {
+                only.retain(|x| !is_older && !x.is_stale);
+                t.why = Second::Kept(places(only));
+                continue;
+            }
+            only.retain(|x| !x.is_said);
+            t.only = places(only);
+            points.remove(&t.at);
+            if is_below {
+                out.push((i, own));
             }
         }
-        let mut twice = std::mem::take(&mut self.last.twice);
-        for (t, _) in twice.iter_mut().zip(is_out).filter(|(_, out)| *out) {
-            let was = t.text(true);
+        for (i, own) in out {
+            let t = &mut twice[i];
             let below = points.iter().filter(|p| **p != t.at && under_dir(p, &t.at));
             let below: Vec<&str> = below.map(String::as_str).collect();
             self.unlisted_globs
                 .push(format!("!{}/**", glob_literal(&t.at)));
-            let own = self.under_itself(t);
             let mut back: Vec<(&str, bool)> = below.iter().map(|p| (*p, true)).collect();
             back.extend(own.as_deref().map(|p| (p, false)));
             back.sort_unstable();
@@ -1621,154 +1666,17 @@ impl Builder<'_> {
             } else {
                 Second::But(kept)
             };
-            t.only = self.only_at_second(t);
-            for n in self.notes.iter_mut().filter(|n| **n == was) {
-                *n = t.text(true);
-            }
             let mut told = self.last.told.iter_mut();
             if let Some(x) = told.find(|x| x.at == t.at && x.there == There::Below) {
                 x.there = There::Out;
             }
         }
+        for (t, was) in twice.iter().zip(was) {
+            for n in self.notes.iter_mut().filter(|n| **n == was) {
+                *n = t.text(true);
+            }
+        }
         self.last.twice = twice;
-    }
-
-    /// The dump's backup sources, without the claims of the hidden mounts, which are
-    /// none of its own (`covered::put_back`).
-    fn sources_read(&self) -> impl Iterator<Item = &Value> {
-        let all = self.dumped.arr(&["storage", "backup_sources"]).iter();
-        all.filter(|b| b.get(covered::INSTEAD) != Some(&Value::Null))
-    }
-
-    /// Whether one of those is what was mounted at P.
-    fn is_read_at(&self, p: &str) -> bool {
-        let mut all = self.sources_read().filter_map(|b| b.get_str("from"));
-        all.any(|from| covered::trim(from) == p)
-    }
-
-    /// Whether the backup has at P, below the mount point AT, what that mount showed:
-    /// it reads none that was mounted at P or between.  (Another entry of the
-    /// dump's mounts may have been hidden there itself.)
-    fn is_seen_by(&self, at: &str, p: &str) -> bool {
-        let mut all = self
-            .sources_read()
-            .filter_map(|b| b.get_str("from").map(covered::trim));
-        under_dir(p, at) && !all.any(|n| n != at && under_dir(n, at) && under_dir(p, n))
-    }
-
-    /// The places of T's filesystem at its first mount where the dump's `mounts`
-    /// have another, each with where the second shows it, if it does.
-    fn hidden_at_first(&self, t: &Twice) -> Vec<(String, String)> {
-        let entries = self.dumped.arr(&["storage", "mounts"]).iter();
-        let targets = entries.filter_map(|e| e.get_str("target").map(covered::trim));
-        // (What is on the second one, where that is on the first: `under_itself`.)
-        let is_on_second = |p: &str| under_dir(p, &t.at) && under_dir(&t.at, &t.first);
-        let its = targets
-            .filter(|p| *p != t.first && under_dir(p, &t.first) && !is_on_second(p))
-            .map(|p| (p.to_string(), t.at_second(p)));
-        its.filter(|(_, at)| self.is_seen_by(&t.at, at)).collect()
-    }
-
-    /// Those that the dump has in its list KEY, `covered::mounted_over`'s, for what
-    /// `mounts` doesn't have.
-    fn listed_at_second(&self, t: &Twice, key: &str) -> Vec<(String, String)> {
-        let of = |m| {
-            let (p, _, views) = covered::over(m);
-            let at = t.at_second(p);
-            let is_its = under_dir(p, &t.first) && views.contains(&&at[..]);
-            (is_its && self.is_seen_by(&t.at, &at)).then(|| (p.to_string(), at))
-        };
-        self.dumped
-            .arr(&["storage", key])
-            .iter()
-            .filter_map(of)
-            .collect()
-    }
-
-    /// All that is seen at T's second place and not at its first, or may be, but
-    /// for what `under_itself` has, and what `over_notes` says.
-    fn only_at_second(&self, t: &Twice) -> Vec<(String, String)> {
-        let mut all = self.hidden_at_first(t);
-        all.extend(self.listed_at_second(t, covered::ONLY_SEEN_AT));
-        all
-    }
-
-    /// Whether the dump is sure that the backup has at T's first place all that it
-    /// has at the second, but for what `under_itself` has, and what is stale (an
-    /// older one isn't); and whether the restore takes it from there.
-    fn is_all_at_first(&self, t: &Twice) -> bool {
-        let arr = |k| self.dumped.arr(&["storage", k]);
-        let its = |k| self.listed_at_second(t, k).into_iter();
-        let mut listed = its(covered::ONLY_SEEN_AT).chain(its(covered::MOUNTED_OVER));
-        // (Each has its place in the backup where it was mounted.)
-        let is_in_place = |b: &Value| match b.get_str("from") {
-            Some(from) => b.get_str("path").map(covered::trim) == Some(covered::trim(from)),
-            None => true,
-        };
-        // Of those below that the backup doesn't read, any but the hidden ones.
-        let mut parts = arr("mounts").iter().filter(|e| {
-            let at = e.get_str("target").map(covered::trim).unwrap_or_default();
-            let is_whole = e.get_str("alias_of").is_none() && e.get_str("fstype") != Some("zfs");
-            under_dir(at, &t.at)
-                && !self.is_read_at(at)
-                && !(is_whole && e.get_str("device").is_some())
-        });
-        let has = |k| self.dumped.v.at(&["storage", k]).is_some();
-        has(covered::ONLY_SEEN_AT)
-            && self.sources_read().all(is_in_place)
-            && self.hidden_at_first(t).is_empty()
-            && listed.all(|(p, _)| covered::is_stale(&p))
-            && parts.all(|e| self.is_part_elsewhere(e, &t.at))
-            && !self.is_left_out_of_first(t)
-    }
-
-    /// Whether the restore leaves something out of T's first place that the backup may
-    /// have nowhere else: another subvolume there that has its own place too (an
-    /// alias, shared.rs), where something may hide a part of it.
-    fn is_left_out_of_first(&self, t: &Twice) -> bool {
-        let mut aliases = self.btrfs.values().flat_map(|p| &p.aliases);
-        aliases.any(|p| self.is_seen_by(&t.first, p))
-    }
-
-    /// Whether E, an entry of the dump's mounts of a directory, is of one that the
-    /// backup has at its own place too, and not below AT.
-    fn is_part_elsewhere(&self, e: &Value, at: &str) -> bool {
-        let entries = self.dumped.arr(&["storage", "mounts"]);
-        let of = |e: &'_ Value, k: &str| -> String {
-            let p = e.get_str(k).unwrap_or_default();
-            covered::trim(p).to_string()
-        };
-        let on = of(e, "alias_of");
-        let whole = entries.iter().find(|x| of(x, "target") == on);
-        let root = whole.map(|x| of(x, "root")).unwrap_or_default();
-        let dir = of(e, "root");
-        let Some(rest) = dir.strip_prefix(root.trim_end_matches('/')) else {
-            return false;
-        };
-        let its = format!("{}{rest}", on.trim_end_matches('/'));
-        let is_over = |x: &Value| {
-            let n = of(x, "target");
-            n != on && under_dir(&n, &on) && under_dir(&its, &n)
-        };
-        let lists = [covered::ONLY_SEEN_AT, covered::MOUNTED_OVER].iter();
-        let mut listed = lists.flat_map(|k| self.dumped.arr(&["storage", k]));
-        let target = of(e, "target");
-        self.is_read_at(&on)
-            && !under_dir(&on, at)
-            && !entries.iter().any(is_over)
-            && !listed.any(|m| covered::over(m).2.iter().any(|p| under_dir(p, &target)))
-    }
-
-    /// Where T's second place shows what that is mounted over, if that is a
-    /// directory of the same filesystem (`mount --rbind / /mnt/r`: /mnt/r/mnt/r).
-    fn under_itself(&self, t: &Twice) -> Option<String> {
-        let entries = self.dumped.arr(&["storage", "mounts"]).iter();
-        let targets = entries.filter_map(|e| e.get_str("target").map(covered::trim));
-        let own = t.at_second(&t.at);
-        let mut above = targets.filter(|n| *n != t.first && *n != t.at && under_dir(n, &t.first));
-        let is_on_it = t.at != t.first && under_dir(&t.at, &t.first);
-        let is_shown = is_on_it && !above.any(|n| under_dir(&t.at, n));
-        (is_shown && self.is_seen_by(&t.at, &own)).then_some(own)
     }
 
     /// Corrects `unlisted_twice`'s notes of the filesystems whose files don't

@@ -774,7 +774,8 @@ subvolume the dump doesn't list, gets a note; a
 filesystem mounted whole at two paths is restored at the one that holds
 its files only, the other left out of the restore, but for what was mounted
 below it (`src/load/unlisted.rs`).  It isn't left out where something is
-mounted below it and it may show anything that the first doesn't.  Where it is
+mounted below it and it may have files that the backup has nowhere else: the
+note names the places in doubt, and the copy takes space on the target.  Where it is
 left out, the note names the places that only it showed, if any.
 A line of fstab at whose place nothing was mounted at the dump isn't mounted
 for the restore either (but `/`, an ESP and what the boot stage needs): what

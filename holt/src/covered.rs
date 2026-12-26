@@ -1106,12 +1106,12 @@ pub(crate) fn warn(
             entries[i].put("covered_by", by);
         }
     }
-    let (under, only) = mounted_over(sys, all, v);
     let is_twice = |m: &Mount| {
         let is_it = |x: &&Mount| x.devno == m.devno && x.root == m.root && x.fstype == m.fstype;
         mounts::is_layout_mount(m) && all.iter().filter(is_it).count() > 1
     };
     let is_any_twice = all.iter().any(is_twice);
+    let (under, only) = mounted_over(sys, all, v, is_any_twice);
     for (at, ty, views) in under.iter().map(over) {
         sys.warn(format!(
             "{at}: {ty} is mounted over the disk's own files there: a backup of what is seen at {at} doesn't have them; if it has {}, they are in that, and `bko-holt load` may leave it to you to restore them from there by hand",
@@ -1135,7 +1135,8 @@ pub(crate) const MOUNTED_OVER: &str = "mounted_over";
 /// In `storage`: where two mounts show the same directory, but one of them had
 /// another there that `mounts` doesn't have, so that what is seen at `seen_at`
 /// isn't seen at `target`, or may not be, and `MOUNTED_OVER` doesn't have it
-/// (docs/design/holt-json.md says when).  In every dump that has looked and has
+/// (docs/design/holt-json.md says when).  With none in `seen_at`: the directory
+/// under the mount at `target` is empty.  In every dump that has looked and has
 /// one directory mounted at two places.
 pub(crate) const ONLY_SEEN_AT: &str = "only_seen_at";
 
@@ -1166,8 +1167,8 @@ const WITH_FILES: [&str; 4] = ["tmpfs", "ramfs", "overlay", "squashfs"];
 /// with the places where other mounts show that directory, as the top level of a
 /// btrfs does.  Without any the dump can't see it, and nothing is said.  Not an
 /// overlay with layers in the directory: what is seen there may be its files.
-/// And `ONLY_SEEN_AT`.
-fn mounted_over(sys: &Sys, all: &[Mount], v: &Value) -> (Vec<Value>, Vec<Value>) {
+/// And `ONLY_SEEN_AT`, for which it looks under the disks' mounts too if `is_twice`.
+fn mounted_over(sys: &Sys, all: &[Mount], v: &Value, is_twice: bool) -> (Vec<Value>, Vec<Value>) {
     let sources = v.arr_at(&["storage", "backup_sources"]).iter();
     let sources = sources.filter(|s| s.get_str("from") == s.get_str("path"));
     let sources: Vec<&str> = sources.filter_map(|s| s.get_str("from")).collect();
@@ -1182,9 +1183,13 @@ fn mounted_over(sys: &Sys, all: &[Mount], v: &Value) -> (Vec<Value>, Vec<Value>)
         let one = Obj::new().set("target", at).set("fstype", ty);
         one.set("seen_at", views).build()
     };
+    let may_have_files = |at: &str| {
+        found(at) != Some(Holds::Nothing) && sys.look_within(at, None, Path::is_file) != Some(true)
+    };
     let (mut out, mut only) = (Vec::new(), Vec::new());
     for m in all {
-        if mounts::is_layout_mount(m) || mounts::hidden(all, m) {
+        let is_listed = mounts::is_layout_mount(m);
+        if is_listed && !is_twice || mounts::hidden(all, m) {
             continue;
         }
         // (Two may be stacked there.)
@@ -1193,15 +1198,17 @@ fn mounted_over(sys: &Sys, all: &[Mount], v: &Value) -> (Vec<Value>, Vec<Value>)
             continue;
         };
         let below = under[i];
-        if !is_read(below) {
+        if !(is_read(below) || is_twice && is_part(below)) {
             continue;
         }
-        let is_a_disks = !under[..i].iter().any(|b| mounts::is_layout_mount(b));
+        let is_a_disks = !is_listed && !under[..i].iter().any(|b| mounts::is_layout_mount(b));
         let is_stale = is_stale(&m.target);
         let is_unsure = is_stale || m.fstype == "autofs" || m.views_in(&m.target);
         let rest = from(&m.target, &below.target).unwrap_or(&m.target);
         let dir = below.root.trim_end_matches('/').to_string() + rest;
+        let may_have_own = WITH_FILES.contains(&&m.fstype[..]) && !is_stale && below.target != "/";
         let (mut views, mut unsure) = (Vec::new(), Vec::new());
+        let (mut is_empty, mut has_any) = (false, false);
         for x in all.iter().filter(|x| x.id != below.id && is_part(x)) {
             if x.devno != below.devno || x.fstype != below.fstype {
                 continue;
@@ -1217,27 +1224,33 @@ fn mounted_over(sys: &Sys, all: &[Mount], v: &Value) -> (Vec<Value>, Vec<Value>)
             };
             let at = format!("{}{rest}", x.target.trim_end_matches('/'));
             let mut on_it = all.iter().filter(|n| n.parent == x.id);
-            let is_same = |n: &Mount| n.target == at && n.devno == m.devno && n.root == m.root;
-            let has_own = WITH_FILES.contains(&&m.fstype[..])
-                && !is_stale
-                && below.target != "/"
-                && is_read(x);
-            if has_own && !on_it.clone().any(is_same) && found(&m.target) != Some(Holds::Nothing) {
+            let is_same = |n: &Mount| n.devno == m.devno && n.root == m.root;
+            let is_there_too = mounts::seen_at(all, &at).is_some_and(is_same);
+            if may_have_own && !is_there_too && may_have_files(&m.target) {
                 only.push(record(&at, &m.fstype, vec![m.target.clone()]));
             }
-            if !is_a_disks || on_it.any(|n| n.target == at || mounts::below(&n.target, &at)) {
+            if !(is_a_disks || is_twice)
+                || on_it.any(|n| n.target == at || mounts::below(&n.target, &at))
+            {
                 continue;
             }
+            let is_sure = !is_unsure && is_read(below) && is_read(x);
             match found(&at) {
-                Some(Holds::Nothing) => {}
-                Some(Holds::Files) if !is_unsure && is_read(x) => views.push(at),
+                // (One that isn't there tells nothing.)
+                Some(Holds::Nothing) => {
+                    is_empty |= sys.look_within(&at, None, Path::is_dir) == Some(true);
+                }
+                _ if !is_a_disks => has_any = true,
+                Some(Holds::Files) if is_sure => views.push(at),
                 _ => unsure.push(at),
             }
         }
+        // (Another may have got files since that look.)
+        is_empty &= !has_any && views.is_empty();
         if !views.is_empty() {
             out.push(record(&m.target, &m.fstype, views));
         }
-        if !unsure.is_empty() {
+        if !unsure.is_empty() || is_empty {
             only.push(record(&m.target, &m.fstype, unsure));
         }
     }

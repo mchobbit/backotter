@@ -374,13 +374,8 @@ fn mounted_twice_is_restored_once() {
         "{:?}",
         mounts(&b)
     );
-    assert!(
-        b.notes
-            .iter()
-            .any(|n| n.ends_with("since /srv/debian/data is mounted below it")),
-        "{:?}",
-        b.notes
-    );
+    let why = "since /mnt/debian may not have all of them: the dump, one of an older bko-holt, doesn't tell. That copy takes space on the target, but it may have files that are nowhere else";
+    assert!(b.notes.iter().any(|n| n.ends_with(why)), "{:?}", b.notes);
     // A dump that does: only what is mounted below goes there.
     with_p4(&mut on_efi);
     mounted(&mut on_efi, "/efi/data", "nvme0n1p4", "ext4", "/", "rw");

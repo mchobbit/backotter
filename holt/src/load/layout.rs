@@ -887,16 +887,39 @@ fn names_of_the_mounts(v: &mut Value) {
     }
 }
 
-/// Why load can't make a subvolume of dump V that was mounted by its name.
+/// The subvolumes of the btrfs FS that were mounted and that load mounts by their
+/// names: the root's, and those of a line of dump V's fstab.
+fn names_to_mount(v: &Value, fs: &Value) -> BTreeSet<String> {
+    let devs = fs.arr_at(&["devices"]);
+    let at =
+        |x: &Value, k: &str| crate::covered::trim(x.get_str(k).unwrap_or_default()).to_string();
+    let is_mounted = |e: &&Value| {
+        let target = at(e, "target");
+        let is_its = |l: &Value| {
+            let is_there = l.get("resolves_to").is_some_and(|d| devs.contains(d));
+            crate::covered::names(v, l, e) || is_there && at(l, "file") == target
+        };
+        e.get("device").is_some_and(|d| devs.contains(d))
+            && (target == "/" || v.arr_at(&["storage", "fstab"]).iter().any(is_its))
+    };
+    let all = v.arr_at(&["storage", "mounts"]).iter();
+    all.filter(is_mounted)
+        .filter_map(crate::covered::subvol)
+        .collect()
+}
+
+/// Why load can't make a subvolume of dump V that it is to mount by its name.  (One
+/// that was mounted by hand alone isn't mounted for the restore, which says so.)
 pub(crate) fn name_problems(v: &Value) -> Vec<String> {
     let mut out = Vec::new();
     for fs in v.arr_at(&["storage", "btrfs"]) {
         let uuid = fs.get_str("uuid").unwrap_or_default();
-        let odd: BTreeSet<String> = mounted_names(v, fs).into_iter().map(|(sv, _)| sv).collect();
+        let odd = names_to_mount(v, fs);
         out.extend(odd.iter().filter(|sv| sv.contains('\n')).map(|sv| format!(
             "btrfs {uuid}: its subvolume {sv:?} has a newline in its name: load can't restore it; rename it on the source, then dump and back up again"
         )));
-        out.extend(names_shortened(v, fs).1.iter().map(|sv| format!(
+        let unclear = names_shortened(v, fs).1;
+        out.extend(unclear.iter().filter(|sv| odd.contains(*sv)).map(|sv| format!(
             "btrfs {uuid}: the dump, one of an older bko-holt, has the white space in the names of its subvolumes shortened, and doesn't tell which of them is {sv:?}, which was mounted: load can't make it by its name; dump and back up again"
         )));
     }

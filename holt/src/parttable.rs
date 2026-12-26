@@ -485,6 +485,9 @@ pub fn read_gpt(src: &dyn ByteSource, ss: u64) -> Option<Gpt> {
 
 // --- The table, and why the kernel shows none of it --------------------------
 
+/// A disk's partition table.  PMBR is the protective (or hybrid) MBR in front
+/// of the GPT; where there is none, one with no partitions and a problem that
+/// says why.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Table {
     Gpt { pmbr: Mbr, gpt: Gpt },
@@ -493,34 +496,43 @@ pub enum Table {
 
 /// The disk's partition table, if it has one.
 pub fn read_table(src: &dyn ByteSource, ss: u64) -> Option<Table> {
+    // autorewritten
     let mbr = read_mbr(src, ss);
-    let protective = mbr
-        .as_ref()
-        .is_some_and(|m| m.parts.iter().any(|p| p.ptype == 0xee));
     // A GPT whose protective MBR was overwritten is still a GPT to the kernel
     // only with gpt=1 on the command line; read it anyway when there's no
     // MBR at all, as blkid does not, so the report shows it.
-    if protective || mbr.is_none() {
+    if mbr.as_ref().is_none_or(guards_a_gpt) {
         if let Some(gpt) = read_gpt(src, ss) {
-            let pmbr = mbr.unwrap_or_else(|| {
-                let unread = src.read_at(0, 512).len() < 512;
-                let (boot_code, why) = if unread {
-                    (vec![], "LBA 0 can't be read")
-                } else {
-                    (vec![0; 440], "no protective MBR")
-                };
-                Mbr {
-                    disk_signature: 0,
-                    boot_code,
-                    parts: vec![],
-                    problems: vec![why.into()],
-                }
-            });
+            let pmbr = mbr.unwrap_or_else(|| missing_pmbr(src));
             return Some(Table::Gpt { pmbr, gpt });
         }
     }
+    // Boot code alone is worth reporting; a bare signature isn't.
     mbr.filter(|m| !m.parts.is_empty() || !is_zero(&m.boot_code))
         .map(Table::Mbr)
+}
+
+/// Whether MBR is a protective or hybrid one, whose 0xEE entry says that the
+/// disk has a GPT.
+fn guards_a_gpt(mbr: &Mbr) -> bool {
+    mbr.parts.iter().any(|p| p.ptype == 0xee)
+}
+
+/// What a GPT disk without a protective MBR has in its place.
+fn missing_pmbr(src: &dyn ByteSource) -> Mbr {
+    // autorewritten
+    let readable = src.read_at(0, 512).len() >= 512;
+    let (boot_code, problem) = if readable {
+        (vec![0; 440], "no protective MBR")
+    } else {
+        (vec![], "LBA 0 can't be read")
+    };
+    Mbr {
+        disk_signature: 0,
+        boot_code,
+        parts: vec![],
+        problems: vec![problem.into()],
+    }
 }
 
 /// Why the kernel shows no partition of a disk that has a table.
@@ -539,7 +551,8 @@ pub enum Unshown {
     /// A Windows dynamic disk (MBR type 0x42) with no volume.
     Dynamic,
     /// Nothing the table shows: it wasn't read again since it was written,
-    /// or since the disk was a multipath path.
+    /// or since the disk was a multipath path.  Holds what kind of table it
+    /// is, with its article ("a GPT").
     Unread(&'static str),
     /// A protective MBR, and neither copy of a GPT: both are damaged, or
     /// the primary is and the disk has grown since (the backup isn't at its
@@ -554,115 +567,142 @@ pub enum Unshown {
 /// entries would be in can't be read.  (For sectors of another size too, as
 /// `unshown` looks for those.)
 pub(crate) fn gpt_unread(src: &dyn ByteSource, ss: u64) -> bool {
-    // Past the disk's end is nothing to read.
-    let unread = |at: Option<u64>, len: u64| {
-        at.is_some_and(|at| {
-            at.checked_add(len).is_some_and(|end| end <= src.size())
-                && src.read_exact_at(at, len as usize).is_none()
-        })
+    [ss, 512, 4096]
+        .into_iter()
+        .any(|ss| probe_gpt(src, ss).is_err())
+}
+
+/// A part of the disk, not past its end, can't be read.
+struct ReadFailed;
+
+/// Reads both copies of a GPT where `read_gpt` looks for them.
+fn probe_gpt(src: &dyn ByteSource, ss: u64) -> Result<(), ReadFailed> {
+    // autorewritten
+    let Some(last) = src.size().checked_div(ss).and_then(|n| n.checked_sub(1)) else {
+        return Ok(()); // not one sector, or sectors of 0 bytes
     };
-    let copy = |ss: u64, lba: u64| {
-        let at = lba.checked_mul(ss);
-        if unread(at, ss) {
-            return (true, None);
+    let backup_lba = probe_copy(src, ss, 1)?
+        .map(|primary| primary.alternate_lba)
+        .filter(|lba| *lba > 1)
+        .unwrap_or(last);
+    probe_copy(src, ss, backup_lba)?;
+    Ok(())
+}
+
+/// Reads the header in sector LBA and, if it passes its CRC, the entries it
+/// points to.  Gives such a header; None for any other.
+fn probe_copy(src: &dyn ByteSource, ss: u64, lba: u64) -> Result<Option<Header>, ReadFailed> {
+    // autorewritten
+    probe_range(src, ss, lba, ss)?;
+    let header = lba
+        .checked_mul(ss)
+        .and_then(|at| parse_header(&src.read_at(at, ss as usize), ss as usize))
+        .filter(|h| h.crc_ok);
+    if let Some(h) = &header {
+        // More entries, or bigger ones, are no GPT to `read_gpt` either.
+        if h.entry_count <= MAX_ENTRIES && h.entry_size <= 4096 {
+            let len = u64::from(h.entry_count) * u64::from(h.entry_size);
+            probe_range(src, ss, h.entries_lba, len)?;
         }
-        let header = at.and_then(|at| parse_header(&src.read_at(at, ss as usize), ss as usize));
-        // A header that is right, whose entries can't be read.
-        let header = header.filter(|h| h.crc_ok);
-        let entries = header.as_ref().is_some_and(|h| {
-            h.entry_count <= MAX_ENTRIES
-                && h.entry_size <= 4096
-                && unread(
-                    h.entries_lba.checked_mul(ss),
-                    u64::from(h.entry_count) * u64::from(h.entry_size),
-                )
-        });
-        (entries, header.map(|h| h.alternate_lba))
+    }
+    Ok(header)
+}
+
+/// Fails if the LEN bytes from sector LBA are all on the disk but can't be
+/// read.  Past the disk's end is nothing to read.
+fn probe_range(src: &dyn ByteSource, ss: u64, lba: u64, len: u64) -> Result<(), ReadFailed> {
+    let Some(at) = lba.checked_mul(ss) else {
+        return Ok(());
     };
-    [ss, 512, 4096].into_iter().any(|ss| {
-        let Some(last) = src.size().checked_div(ss).and_then(|n| n.checked_sub(1)) else {
-            return false;
-        };
-        // Where `read_gpt` looks for the backup.
-        let (primary, alternate) = copy(ss, 1);
-        primary || copy(ss, alternate.filter(|a| *a > 1).unwrap_or(last)).0
-    })
+    let on_disk = at.checked_add(len).is_some_and(|end| end <= src.size());
+    if on_disk && src.read_exact_at(at, len as usize).is_none() {
+        return Err(ReadFailed);
+    }
+    Ok(())
 }
 
 /// Why the kernel shows no partition of the disk SRC (SIZE bytes, sectors
-/// of SS), which is asked only where it shows none, and how many the table
-/// has (0 where that can't be read).  None for no table, one with nothing in
-/// it, and an MBR the kernel wouldn't follow (a filesystem's first sector).
+/// of SS), which is asked only where it shows none, and how many of the table's
+/// partitions start on the disk (0 where the table can't be read).  None for no
+/// table, one with no partition there, and an MBR the kernel wouldn't follow (a
+/// filesystem's first sector).
 pub fn unshown(src: &dyn ByteSource, ss: u64, size: u64) -> Option<(Unshown, usize)> {
+    // autorewritten
     if size >= 512 && src.read_exact_at(0, 512).is_none() {
         return Some((Unshown::Unreadable, 0));
     }
     let table = read_table(src, ss)?;
-    let count = |t: &Table, ss: u64| {
-        t.extents()
-            .iter()
-            .filter(|e| e.1.checked_mul(ss).is_some_and(|at| at < size))
-            .count()
-    };
-    let n = count(&table, ss);
-    let (why, n) = match &table {
+    let count = count_on_disk(&table, ss, size);
+    let (why, count) = match table {
         Table::Gpt { pmbr, gpt } => {
-            let pmbr = !pmbr.parts.is_empty();
-            // The kernel's own test (block/partitions/efi.c, is_gpt_valid).
             let sectors = size.checked_div(ss)?;
-            let why = if !gpt.primary_ok {
-                Unshown::Damaged { pmbr }
-            } else if !pmbr {
-                Unshown::NoPmbr
-            } else if gpt.last_usable_lba >= sectors {
-                Unshown::Larger {
-                    last: gpt.last_usable_lba,
-                    sectors,
-                }
-            } else {
-                Unshown::Unread("a GPT")
-            };
-            (why, n)
+            (why_gpt_unshown(&pmbr, &gpt, sectors), count)
         }
-        Table::Mbr(m) if m.parts.iter().any(|p| p.ptype == 0xee) => {
-            let Some((gpt, other)) = [512, 4096]
+        Table::Mbr(mbr) if guards_a_gpt(&mbr) => {
+            let other_size = [512, 4096]
                 .into_iter()
-                .filter(|o| *o != ss)
-                .find_map(|o| Some((read_gpt(src, o)?, o)))
-            else {
+                .filter(|other| *other != ss)
+                .find_map(|other| Some((other, read_gpt(src, other)?)));
+            let Some((made, gpt)) = other_size else {
                 return Some((Unshown::Lost, 0));
             };
-            let t = Table::Gpt {
-                pmbr: m.clone(),
-                gpt,
-            };
-            (
-                Unshown::Sector {
-                    made: other,
-                    here: ss,
-                },
-                count(&t, other),
-            )
+            let count = count_on_disk(&Table::Gpt { pmbr: mbr, gpt }, made, size);
+            (Unshown::Sector { made, here: ss }, count)
         }
-        Table::Mbr(_)
-            if raw_entries(&src.read_exact_at(0, 512)?)
-                .iter()
-                .any(|e| e.boot_flag & 0x7f != 0) =>
-        {
-            return None;
-        }
-        Table::Mbr(m) if m.parts.iter().any(|p| p.ptype == 0x42) => (Unshown::Dynamic, n),
-        Table::Mbr(_) => (Unshown::Unread("an MBR"), n),
+        Table::Mbr(mbr) => (why_mbr_unshown(src, &mbr)?, count),
     };
-    (n > 0).then_some((why, n))
+    (count > 0).then_some((why, count))
+}
+
+/// How many of the table's partitions start within the disk's SIZE bytes.
+fn count_on_disk(table: &Table, ss: u64, size: u64) -> usize {
+    table
+        .extents()
+        .iter()
+        .filter(|(_, start, _)| start.checked_mul(ss).is_some_and(|at| at < size))
+        .count()
+}
+
+/// Why the kernel shows none of GPT, on a disk of SECTORS sectors.
+fn why_gpt_unshown(pmbr: &Mbr, gpt: &Gpt, sectors: u64) -> Unshown {
+    // autorewritten
+    let pmbr = !pmbr.parts.is_empty();
+    let last = gpt.last_usable_lba;
+    if !gpt.primary_ok {
+        Unshown::Damaged { pmbr }
+    } else if !pmbr {
+        Unshown::NoPmbr
+    } else if last >= sectors {
+        // The kernel's own test (block/partitions/efi.c, is_gpt_valid).
+        Unshown::Larger { last, sectors }
+    } else {
+        Unshown::Unread("a GPT")
+    }
+}
+
+/// Why the kernel shows none of an MBR that isn't a GPT's.  None if any of
+/// its entries, the empty ones too, has a boot flag no MBR has: the kernel
+/// takes that for a filesystem's first sector.
+fn why_mbr_unshown(src: &dyn ByteSource, mbr: &Mbr) -> Option<Unshown> {
+    // autorewritten
+    let entries = raw_entries(&src.read_exact_at(0, 512)?);
+    if entries.iter().any(|e| !matches!(e.boot_flag, 0 | 0x80)) {
+        return None;
+    }
+    let dynamic = mbr.parts.iter().any(|p| p.ptype == 0x42);
+    Some(if dynamic {
+        Unshown::Dynamic
+    } else {
+        Unshown::Unread("an MBR")
+    })
 }
 
 /// Whether FSTYPE, a whole disk's to udev, is only what a GPT left of an
-/// older filesystem in the disk's first sector, SRC: its protective MBR is
+/// older filesystem in the first sector of the disk SRC: its protective MBR is
 /// in there.  These write that sector whole, so one made since hasn't it.
 pub fn under_gpt(src: &dyn ByteSource, fstype: &str) -> bool {
     matches!(fstype, "vfat" | "exfat" | "ntfs")
-        && read_mbr(src, 512).is_some_and(|m| m.parts.iter().any(|p| p.ptype == 0xee))
+        && read_mbr(src, 512).is_some_and(|mbr| guards_a_gpt(&mbr))
 }
 
 /// Has udev look at every disk again: a multipath path's rules hid it.
@@ -673,51 +713,42 @@ impl Unshown {
     /// be done.  PATHS: the disk's /dev path, and its other ones, whose
     /// tables weren't read either.
     pub fn says(&self, n: usize, paths: &[&str]) -> (String, String) {
-        let dev = paths.first().copied().unwrap_or_default();
+        // autorewritten
         let (s, them) = if n == 1 { ("", "it") } else { ("s", "them") };
-        let none = format!("so the kernel shows none of its {n} partition{s}");
-        let again = || {
-            let each: Vec<String> = paths
-                .iter()
-                .map(|p| format!("blockdev --rereadpt {p}"))
-                .collect();
-            format!(
-                "have the table read again ({}; then {TRIGGER})",
-                each.join("; ")
-            )
-        };
+        let so_none = format!("so the kernel shows none of its {n} partition{s}");
+        let repair = "if anything on it is still wanted, repair the table".to_string();
         match self {
             Self::Damaged { pmbr: true } => (
-                format!("the primary copy of its GPT is damaged and the backup copy is good, {none}"),
-                format!("`partx -u {dev}` shows {them} with nothing written to the disk; or repair the table"),
+                format!("the primary copy of its GPT is damaged and the backup copy is good, {so_none}"),
+                format!(
+                    "`partx -u {}` shows {them} with nothing written to the disk; or repair the table",
+                    paths.first().unwrap_or(&"")
+                ),
             ),
             Self::Damaged { pmbr: false } => (
-                format!("of its GPT only the backup copy at its end is left (its start was wiped or written over), {none}"),
-                "if anything on it is still wanted, repair the table".into(),
+                format!("of its GPT only the backup copy at its end is left (its start was wiped or written over), {so_none}"),
+                repair,
             ),
-            Self::NoPmbr => (
-                format!("its GPT has no protective MBR, {none}"),
-                "if anything on it is still wanted, repair the table".into(),
-            ),
+            Self::NoPmbr => (format!("its GPT has no protective MBR, {so_none}"), repair),
             Self::Sector { made, here } => (
-                format!("its GPT was made for sectors of {made} bytes and here it has sectors of {here}, {none}"),
+                format!("its GPT was made for sectors of {made} bytes and here it has sectors of {here}, {so_none}"),
                 "attach the disk without the dock or enclosure it is in, which changes its sector size".into(),
             ),
             Self::Larger { last, sectors } => (
-                format!("its GPT was made for a larger disk (it goes to sector {last}, and the disk has {sectors}), {none}"),
+                format!("its GPT was made for a larger disk (it goes to sector {last}, and the disk has {sectors}), {so_none}"),
                 "reading the table again doesn't help; connect the disk so that it has its full size".into(),
             ),
             Self::Dynamic => (
                 "it is a Windows dynamic disk (MBR type 42) and the kernel shows no volume on it".into(),
-                format!("if it has any, {}", again()),
+                format!("if it has any, {}", read_again(paths)),
             ),
             Self::Unread(kind) => (
                 format!("it has {kind} partition table with {n} partition{s} the kernel doesn't show"),
-                again(),
+                read_again(paths),
             ),
             Self::Lost => (
                 "it has a protective MBR, but no copy of its GPT can be read, so the kernel shows no partition of it".into(),
-                "if anything on it is still wanted, repair the table".into(),
+                repair,
             ),
             Self::Unreadable => (
                 "it can't be read, so whether it has partitions the kernel doesn't show isn't known".into(),
@@ -725,6 +756,19 @@ impl Unshown {
             ),
         }
     }
+}
+
+/// The advice to have the kernel, then udev, read the disk's table again, by
+/// each of its PATHS.
+fn read_again(paths: &[&str]) -> String {
+    let rereads: Vec<String> = paths
+        .iter()
+        .map(|path| format!("blockdev --rereadpt {path}"))
+        .collect();
+    format!(
+        "have the table read again ({}; then {TRIGGER})",
+        rereads.join("; ")
+    )
 }
 
 // --- JSON --------------------------------------------------------------------

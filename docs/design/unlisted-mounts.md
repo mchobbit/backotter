@@ -52,15 +52,20 @@ GRUB work.
   and the like under a tmpfs stays out all the same, and so does whatever only the
   second shows where nothing was mounted below that, as before: the note names those
   places.)
-- **Files under a mount that the restore doesn't make** (a drive that the dump leaves
-  out, a second place, a bind) come back into the mount point where the backup has
-  them from another view of the btrfs, as a mounted top level is, with the
-  directory's own mode, owner, label and times (`Landing::under`, since 2026-12-26).
-  What the backup may have there of the drive itself is left out, as two files of
-  one name would be written into each other, and a note says so. Where they can't
-  come back (a share's files go there, or something below does), a WARNING says
-  where the backup has them. Nothing is said of a disk's own /run: every system has a
-  memory filesystem there, which no dump lists.
+- **Files under a mount that the restore doesn't make** are not taken from where
+  another view of the btrfs, as a mounted top level is, has them: a hard link from
+  there to a file elsewhere would end the restore. Under a drive that the dump leaves
+  out, a bind or a share, a backup made by bko-backup has them in their own place, and
+  they come back from there; one made by hand may have what was mounted there instead.
+  Under a second mount of a subvolume they don't come back. A WARNING says where the
+  backup has them, and the command that puts them back after the restore
+  (`under_notes`, since 2026-12-26). It comes only if another view shows the directory,
+  and not if the dump saw it empty (`storage.only_seen_at`, which has that only if
+  something was mounted twice). Nothing is said of a disk's own /run: every system has
+  a memory filesystem there, which no dump lists. The dump warns itself of files under
+  a second mount of a btrfs subvolume, with how many there are: it looks under the
+  mount in a private, read-only clone of the one below (`ovlorigin::view_beneath`,
+  Linux 5.12).
 - **A btrfs subvolume's name** may have a space, a tab or a backslash, which the
   kernel writes as `\040`, `\011` and `\134`, or a comma (`\054` on newer kernels).
   The dump keeps the kernel's spelling in `subvol` and `super_options`, and

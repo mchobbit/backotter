@@ -369,8 +369,8 @@ fn fstabs_place_is_the_one_that_gets_the_files() {
 /// or where the top level shows it again (which is left out, but for what was
 /// mounted in there); the subvolume that the first is nested in, too.  Where the
 /// top level shows @home again, what lies in @home's own directory, under the
-/// second mount, is in the backup there alone: it comes back into that directory,
-/// if the dump saw anything there.
+/// second mount, is in the backup there alone: a warning says that this is left
+/// out with the rest, if the dump saw anything there.
 #[test]
 fn a_second_place_inside_another_subvolume() {
     let (home, top) = (("/home", "@home"), ("/mnt/top", ""));
@@ -392,7 +392,8 @@ fn a_second_place_inside_another_subvolume() {
     t.file("/mnt/top/@home/m/b/f", "");
     let fstab = [("/data", "@data"), home, top];
     let b = planned(&dumped_of(&t, ",", &two, &fstab, &[("/home/m/b", "@data")]));
-    under_comes_back(&b, "/home/m/b", "/mnt/top/@home/m/b", "/@home/m/b");
+    let lost = lost_under("vda6", "/home/m/b", "/mnt/top/@home/m/b");
+    assert_eq!(warnings(&b), [lost]);
     let vm = "@home/m/vm";
     let fstab = [home, ("/vm", vm)];
     let by_hand = [("/home/m/b", vm)];
@@ -462,16 +463,15 @@ fn a_bind_of_a_directory_is_no_second_source() {
         assert_eq!(bind.get_str("alias_of"), Some(of), "{at} {what}");
         assert!(!sources(&v).contains(&at), "{:?}", sources(&v));
         let (b, was) = (planned(&v), planned(&dumped(&two, &fstab, &[])));
-        // (The top level shows the directory that it is on, which may have files.)
-        let has_top = of == "/mnt/top";
-        if has_top {
-            under_comes_back(&b, at, "/mnt/top/@rootfs/mnt/b", "/@rootfs/mnt/b");
-        }
-        let same = |x: &Stage| !has_top || *x != Stage::Restore;
-        for stage in Stage::ALL.into_iter().filter(same) {
+        for stage in Stage::ALL {
             assert_eq!(text(&b, stage), text(&was, stage), "{at} {what}: {stage:?}");
         }
-        assert_eq!(b.notes, was.notes, "{at} {what}");
+        // (The top level shows the directory that it is on, which may have files.)
+        let own = "/mnt/top/@rootfs/mnt/b";
+        let may_miss = (of == "/mnt/top").then(|| may_be_lost_under("vda6", at, own));
+        assert_eq!(warnings(&b), may_miss.as_slice());
+        let others: Vec<&String> = b.notes.iter().filter(|n| !n.contains("WARNING")).collect();
+        assert_eq!(others, was.notes.iter().collect::<Vec<_>>(), "{at} {what}");
         assert_eq!(times_made(&b, "@data"), 1, "{at} {what}");
     }
     let sub = "@data/films";
@@ -921,9 +921,8 @@ fn an_older_dump_with_such_a_name_reformatted() {
 }
 
 /// The directory of such a one that a mount below it covered, as the top level
-/// shows it, with a file in it, that can't come back: one that a line of fstab has
-/// for a mount point, though that wasn't mounted, is empty as a rule, so nothing is
-/// said to be missed.
+/// shows it, with a file in it: one that a line of fstab has for a mount point,
+/// though that wasn't mounted, is empty as a rule, so nothing is said to be missed.
 #[test]
 fn a_mount_point_in_such_a_name() {
     for sv in ["plain", "my home"] {
@@ -933,11 +932,11 @@ fn a_mount_point_in_such_a_name() {
             t.file("/etc/fstab", fstab);
             t.file(&format!("/mnt/top/{sv}/var/lib/f"), "");
             let fstab = [("/data", "@data"), ("/srv/h", sv), ("/mnt/top", "")];
-            let by_hand = [("/srv/h/var/lib", SHARE)];
+            let by_hand = [("/srv/h/var/lib", "@data")];
             planned(&dumped_of(&t, ",", &[sv, "@data"], &fstab, &by_hand))
         };
         let missed = |b: &Built| {
-            let of = format!("under /mnt/top/{sv}/var/lib (if anything) is left out");
+            let of = format!("The backup has them in /mnt/top/{sv}/var/lib. ");
             b.notes.iter().any(|n| n.contains(&of))
         };
         assert!(missed(&plan("")), "{sv} {:?}", plan("").notes);
@@ -966,125 +965,282 @@ fn an_option_in_quotes_before_subvol() {
     assert_eq!(goes(&b, "/srv/d/f"), Some("/@old/f".into()));
 }
 
-/// The directory at AT, on which the restore mounts nothing, comes back from OWN,
-/// where the backup has what is under the mount, into IN: as it is there, and with
-/// nothing of what was mounted on it.  Nothing is said to be missed.
-fn under_comes_back(b: &Built, at: &str, own: &str, dir: &str) {
-    for (from, to) in [("", ""), ("/f", "/f"), ("/d/f", "/d/f")] {
-        let to = Some(format!("{dir}{to}"));
-        assert_eq!(goes(b, &format!("{own}{from}")), to, "{at}");
-        assert_eq!(goes(b, &format!("{at}{from}")), None, "{at}");
-    }
-    let warns = |n: &&String| n.contains("WARNING") && n.contains(at);
-    assert_eq!(b.notes.iter().find(warns), None, "{at}");
+/// The warnings of plan B.
+fn warnings(b: &Built) -> Vec<&str> {
+    let all = b.notes.iter().map(String::as_str);
+    all.filter(|n| n.contains("WARNING")).collect()
 }
 
-/// The dump of T with a mount WHAT at AT, by fstab or by hand, on a directory that
-/// only the top level shows, at /mnt/top.  Of a dump of `ONLY` these disks, if any.
-fn with_top_and(t: &Tree, only: &[&str], at: &str, what: &str, is_by_hand: bool) -> Value {
-    let mut fstab = vec![("/mnt/top", ""), ("/data", "@data")];
-    let its = [(at, what)];
-    let by_hand = &its[..usize::from(is_by_hand)];
-    fstab.extend(&its[by_hand.len()..]);
-    let sys = Sys::new(
-        t.root(),
-        Box::new(mounted(t, ",", &["@data"], &fstab, by_hand)),
-        true,
-    );
+/// What puts the files back that the directory AT has under a mount, by the end of
+/// a warning: from OWN in the backup.
+fn by_hand_from(own: &str, at: &str) -> String {
+    format!(
+        "run this on the restored system, with nothing mounted at {at} or below it (REPOSITORY is the backup's): `rustic-bko -r REPOSITORY restore --numeric-id --target-metadata latest:{own} {at}`"
+    )
+}
+
+/// The warning that the files of the directory AT aren't restored, which the backup
+/// has in OWN, where it shows the filesystem on DEVICE again.
+pub(super) fn lost_under(device: &str, at: &str, own: &str) -> String {
+    format!(
+        "{device}: WARNING: the files, if any, that the directory {at} has under what was mounted there aren't restored there. The backup has them in {own}. To put them back, {}",
+        by_hand_from(own, at)
+    )
+}
+
+/// The same where they go to OWN.
+fn misplaced(at: &str, own: &str) -> String {
+    let there = format!("{own}, where the restore puts them. To");
+    lost_under("vda6", at, own).replace(&format!("{own}. To"), &there)
+}
+
+/// The same where they are only if the backup has them at AT too.
+pub(super) fn may_be_lost_under(device: &str, at: &str, own: &str) -> String {
+    format!(
+        "{device}: WARNING: the files, if any, that the directory {at} has under what was mounted there come back only if the backup has them in {at} too, as one that bko-backup made has. It has them in {own}. If they are missing after the restore, {}",
+        by_hand_from(own, at)
+    )
+}
+
+/// The dump of T with what FSTAB and `BY_HAND` mount, and the top level at /mnt/top if
+/// `HAS_TOP`.  Of ONLY these disks, if any.
+fn dumped_only(
+    t: &Tree,
+    only: &[&str],
+    has_top: bool,
+    fstab: &[Mounted<'_>],
+    by_hand: &[Mounted<'_>],
+) -> Value {
+    let top = [("/data", "@data"), ("/mnt/top", "")];
+    let fstab = [&top[..=usize::from(has_top)], fstab].concat();
+    let runner = mounted(t, ",", &["@data"], &fstab, by_hand);
+    let sys = Sys::new(t.root(), Box::new(runner), true);
     let os = crate::osrel::read(&sys);
     let only: Vec<String> = only.iter().map(|d| (*d).to_string()).collect();
     crate::report::build_only(&sys, os.as_ref(), "2026-11-04T00:00:00Z", &only)
 }
 
-/// Files that a directory has under a mount which the restore doesn't make come
-/// back into it, as they are on the source: under a drive that the dump leaves out,
-/// a second place, or a bind.  Load doesn't guess whether the backup has the drive's
-/// files, and says that those are left out.
+/// Files that a directory has under a drive that the dump leaves out, or under a
+/// bind: the plan is as without that, so they come back from their own place in a
+/// backup that has them there, all through one mount, a hard link's names too.  One
+/// made by hand may have the drive's there: a warning says how to get them, if
+/// another mount shows them.
 #[test]
-fn files_under_a_mount_that_isnt_made_come_back() {
+fn files_under_a_mount_that_is_no_source() {
+    let vda = ["vda"];
     for at in ["/mnt/usb", "/media/m/USB", "/srv/usb", "/tmp/usb"] {
         let own = format!("/mnt/top/@rootfs{at}");
-        for (what, is_by_hand) in [
-            (DISK, true),
-            (DISK, false),
-            ("@data", true),
-            ("@data//films", true),
-        ] {
-            for has_files in [true, false] {
+        for (what, is_line) in [(DISK, false), (DISK, true), ("@data//films", false)] {
+            for has_top in [true, false] {
                 let t = bios_btrfs();
-                if has_files {
-                    t.file(&format!("{own}/f"), "");
+                t.file(&format!("{own}/f"), "");
+                let its = [(at, what)];
+                let (fstab, by_hand) = its.split_at(usize::from(is_line));
+                let b = planned(&dumped_only(&t, &vda, has_top, fstab, by_hand));
+                let was = planned(&dumped_only(&bios_btrfs(), &vda, has_top, &[], &[]));
+                let case = format!("{at} {what} {is_line} {has_top}");
+                for stage in Stage::ALL {
+                    // (But for the line's nofail.)
+                    let is_boot = is_line && stage == Stage::Boot;
+                    assert!(
+                        is_boot || text(&b, stage) == text(&was, stage),
+                        "{case}: {stage:?}"
+                    );
                 }
-                let b = planned(&with_top_and(&t, &["vda"], at, what, is_by_hand));
-                let is_said = |s: &str| b.notes.iter().any(|n| n.contains(s));
-                let case = format!("{at} {what} {is_by_hand} {has_files} {:?}", b.notes);
-                assert!(!is_said("WARNING"), "{case}");
-                let of_drive = format!(
-                    "what was mounted at {at} when backed up isn't restored: that directory gets back the files, if any, that it has under the mount, from {own} in the backup. If the backup has files of what was mounted there, in {at}, they are left out; to have them, restore them by hand afterwards"
+                assert_eq!(
+                    goes(&b, &format!("{at}/f")),
+                    Some(format!("/@rootfs{at}/f"))
                 );
-                assert_eq!(is_said(&of_drive), what == DISK, "{case}");
-                // (Where the dump looked, and saw nothing there, it stays as it was.)
-                let is_second = what == "@data";
-                let of_second = format!(
-                    "but for the files, if any, that the directory {at} has under that mount, which are in {own} ("
-                );
-                assert_eq!(is_said(&of_second), is_second && has_files, "{case}");
-                if is_second && !has_files {
-                    assert_eq!(goes(&b, &own), None, "{case}");
-                    assert!(is_said(&format!("{at} left an empty directory")), "{case}");
-                } else {
-                    under_comes_back(&b, at, &own, &format!("/@rootfs{at}"));
-                }
+                let lost = has_top.then(|| may_be_lost_under("vda6", at, &own));
+                let is_out = goes(&b, &format!("{own}/f")).is_none();
+                assert_eq!(is_out, has_top, "{case}");
+                assert_eq!(warnings(&b), lost.as_slice(), "{case}");
             }
         }
-        // A drive that the restore mounts there again.
-        for is_by_hand in [true, false] {
-            let b = planned(&with_top_and(&bios_btrfs(), &[], at, DISK, is_by_hand));
-            assert_eq!(
-                goes(&b, &format!("{own}/f")),
-                Some(format!("/@rootfs{at}/f"))
-            );
-            assert!(goes(&b, &format!("{at}/f")).unwrap().ends_with("/f"));
-            let is_its = |n: &&String| n.contains("isn't restored") || n.contains("WARNING");
-            assert_eq!(b.notes.iter().find(is_its), None, "{at}");
-        }
+        // A drive that the restore mounts there again: they come back from there.
+        let b = planned(&dumped_only(&bios_btrfs(), &[], true, &[], &[(at, DISK)]));
+        let its = goes(&b, &format!("{own}/f"));
+        assert_eq!(its, Some(format!("/@rootfs{at}/f")));
+        assert_eq!(warnings(&b), [""; 0], "{at}");
     }
 }
 
-/// Where they can't, a note says so: a share's files go into that directory,
-/// something below comes back, or --reformat leaves no top level.  But not of a
-/// drive in /run, where nothing of the disk's own is of use.
+/// Files under a second mount aren't restored: a warning says so, unless the dump saw
+/// none.  One says it too of those under a share, or under a drive with a filesystem
+/// below it, or with --reformat, that they may not be.  But none of a drive in /run.
 #[test]
-fn files_under_a_mount_that_cant_come_back() {
-    let lost = |own: &str, but: &str| {
-        format!(
-            "vda6: WARNING: its btrfs is made anew, but what the backup has of it under {own} (if anything{but}) is left out of the restore; to have that on it again, restore it there by hand afterwards"
-        )
-    };
-    let own = "/mnt/top/@rootfs/mnt/nas";
-    let b = planned(&with_top_and(&bios_btrfs(), &[], "/mnt/nas", SHARE, true));
-    assert_eq!(goes(&b, "/mnt/nas/f"), Some("/@rootfs/mnt/nas/f".into()));
-    assert_eq!(goes(&b, &format!("{own}/f")), None);
-    assert_eq!(warnings(&b), [lost(own, "")]);
+fn files_under_a_mount_that_arent_restored() {
+    let own = |at: &str| format!("/mnt/top/@rootfs{at}");
+    for at in ["/mnt/b", "/media/b", "/srv/b"] {
+        for has_files in [true, false] {
+            let t = bios_btrfs();
+            if has_files {
+                t.file(&format!("{}/f", own(at)), "");
+            }
+            let b = planned(&dumped_only(&t, &[], true, &[], &[(at, "@data")]));
+            assert_eq!(goes(&b, &format!("{}/f", own(at))), None);
+            assert_eq!(goes(&b, &format!("{at}/f")), None);
+            let lost = has_files.then(|| lost_under("vda6", at, &own(at)));
+            assert_eq!(warnings(&b), lost.as_slice(), "{at}");
+        }
+    }
+    let nas = [("/mnt/nas", SHARE)];
+    for (fstab, by_hand) in [(&nas[..], &[][..]), (&[], &nas)] {
+        let b = planned(&dumped_only(&bios_btrfs(), &[], true, fstab, by_hand));
+        assert_eq!(goes(&b, "/mnt/nas/f"), Some("/@rootfs/mnt/nas/f".into()));
+        let lost = may_be_lost_under("vda6", "/mnt/nas", &own("/mnt/nas"));
+        assert_eq!(warnings(&b), [lost]);
+    }
 
-    let by_hand = [("/mnt/b", "@data//films"), ("/mnt/b/in", DISK)];
-    let fstab = [("/data", "@data"), ("/mnt/top", "")];
-    let b = planned(&dumped(&["@data"], &fstab, &by_hand));
-    assert!(goes(&b, "/mnt/b/in/f").is_some());
-    let but = "; except /mnt/top/@rootfs/mnt/b/in, which is back";
-    assert_eq!(warnings(&b), [lost("/mnt/top/@rootfs/mnt/b", but)]);
+    let usb = [("/mnt/usb", DISK), ("/mnt/usb/in", BOOT)];
+    let may_miss = may_be_lost_under("vda6", "/mnt/usb", &own("/mnt/usb"));
+    for i in [0, 1] {
+        for has_files in [true, false] {
+            let t = bios_btrfs();
+            if has_files {
+                t.file(&format!("{}/f", own("/mnt/usb")), "");
+            }
+            let v = dumped_only(&t, &["vda"], true, &usb[..i], &usb[i..]);
+            let lost = has_files.then_some(&may_miss[..]);
+            assert_eq!(warnings(&planned(&v)), lost.as_slice(), "{i}");
+        }
+    }
 
     let t = bios_btrfs();
     reformat_tools(&t);
-    let v = with_top_and(&t, &["vda"], "/mnt/usb", DISK, true);
+    let v = dumped_only(&t, &["vda"], true, &[], &usb[..1]);
     let b = planned(&reformatted(v, "/", "ext4"));
-    let own = "under /mnt/top/@rootfs/mnt/usb (if anything) is left out of the restore";
-    assert!(warnings(&b)[0].contains(own), "{:?}", b.notes);
+    assert!(warnings(&b).contains(&&may_miss[..]), "{:?}", b.notes);
 
     let at = "/run/media/m/USB";
-    let b = planned(&with_top_and(&bios_btrfs(), &["vda"], at, DISK, true));
-    assert_eq!(goes(&b, &format!("/mnt/top/@rootfs{at}/f")), None);
+    let b = planned(&dumped_only(
+        &bios_btrfs(),
+        &["vda"],
+        true,
+        &[],
+        &[(at, DISK)],
+    ));
     assert!(!b.notes.iter().any(|n| n.contains(at)), "{:?}", b.notes);
+}
+
+/// The dump of a system with what FSTAB and `BY_HAND` mount, where a look under each of
+/// UNDER sees the directory /under with these FILES, and no other look sees any; and
+/// what it warns of files hidden under a mount, and of others.
+fn hidden(
+    files: &[String],
+    fstab: &[Mounted<'_>],
+    by_hand: &[Mounted<'_>],
+    under: &[&str],
+) -> (Value, Vec<String>, Vec<String>) {
+    let t = bios_btrfs();
+    t.dir("/under/c/d");
+    for f in files {
+        t.file(&format!("/under/{f}"), "");
+    }
+    let runner = mounted(
+        &t,
+        ",",
+        &["@data", "@home", "@/.snapshots", "@rootfs/srv/x"],
+        fstab,
+        by_hand,
+    );
+    let sys = Sys::new(t.root(), Box::new(runner), true);
+    let sys = under.iter().fold(sys, |s, at| s.with_beneath(at, "/under"));
+    let os = crate::osrel::read(&sys);
+    let v = crate::report::build(&sys, os.as_ref(), "2026-11-04T00:00:00Z");
+    let said = v.arr_at(&["warnings"]).iter().filter_map(Value::as_str);
+    let said = said.map(String::from);
+    let (its, others) = said.partition(|w| w.contains(" hidden under a mount"));
+    (v, its, others)
+}
+
+/// The dump warns of the files under a second place of a subvolume: that is not
+/// fstab's, or else the first by path.  A report has nothing of the files.
+#[test]
+fn a_dump_warns_of_files_under_a_second_mount() {
+    let said = |at: &str, files: &str| {
+        format!("{at} has {files} hidden under a mount. Unmount it and back up again.")
+    };
+    let files = ["secret.jpg", "a/secret.png", "a/b/secret.raw"].map(String::from);
+    let at = "/home/quentin/photos";
+    for (fstab, by_hand, second) in [
+        (&["/data"][..], &["/mnt/photos"][..], "/mnt/photos"),
+        (&["/srv/data"], &["/mnt/a"], "/mnt/a"),
+        (&[], &["/mnt/a", "/mnt/b"], "/mnt/b"),
+        (&[], &["/srv", "/srv/in/b"], "/srv/in/b"),
+        (&["/data"], &[at], at),
+    ] {
+        let of = |all: &[&'static str]| all.iter().map(|at| (*at, "@data")).collect::<Vec<_>>();
+        let (fstab, by_hand) = (of(fstab), of(by_hand));
+        let all: Vec<&str> = fstab.iter().chain(&by_hand).map(|(at, _)| *at).collect();
+        let (v, its, others) = hidden(&files, &fstab, &by_hand, &all);
+        assert_eq!(its, [said(second, "3 files")]);
+        let report = crate::redact::redact(&v).0.compact();
+        assert!(report.contains("has 3 files hidden under a mount"));
+        assert!(!report.contains("secret") && !report.contains("quentin"));
+        // No view of it: nothing is said of that.
+        let without = hidden(&files, &fstab, &by_hand, &[]);
+        assert_eq!((without.1, without.2), (vec![], others));
+    }
+
+    let (fstab, by_hand) = ([("/data", "@data")], [("/mnt/b", "@data")]);
+    for (n, how_many) in [
+        (0, None),
+        (1, Some("1 file")),
+        (1000, Some("1000 files")),
+        (1001, Some("1000 or more files")),
+    ] {
+        let files: Vec<String> = (0..n).map(|i| format!("a/{i}")).collect();
+        let its = hidden(&files, &fstab, &by_hand, &["/mnt/b"]).1;
+        assert_eq!(its, how_many.map(|f| said("/mnt/b", f)).as_slice());
+    }
+}
+
+/// It says nothing in everyday cases, whatever is under the mounts: snapper's, and
+/// Timeshift's (twice, as after a crash), a chroot's, a container's, a bind's, a USB
+/// drive's, a memory filesystem's, or that of a subvolume which is there without it too.
+/// Under what a chroot is on there is nothing.
+#[test]
+fn a_dump_is_quiet_of_everyday_mounts() {
+    let home = ("/home", "@home");
+    let data = ("/data", "@data");
+    let docker = "/var/lib/docker/btrfs";
+    let of_docker = format!("@rootfs/{docker}");
+    let chroot = [
+        ("/mnt/r", "@rootfs"),
+        ("/mnt/r/boot", BOOT),
+        ("/mnt/r/home", "@home"),
+    ];
+    for (fstab, by_hand) in [
+        (vec![home, ("/.snapshots", "@/.snapshots")], &[][..]),
+        (
+            vec![home],
+            &[(TIMESHIFT, ""), ("/run/timeshift/9/backup", "")],
+        ),
+        (vec![home], &chroot),
+        (
+            vec![("/data", "@rootfs/srv/x")],
+            &[("/srv/x", "@rootfs/srv/x")],
+        ),
+        (
+            vec![home],
+            &[("/srv/x/merged", MERGED), (docker, &of_docker)],
+        ),
+        (
+            vec![home, data],
+            &[("/srv/a", "@data//films"), ("/srv/b", "@data//films")],
+        ),
+        (vec![home], &[("/media/m/USB", DISK), ("/mnt/usb", DISK)]),
+        (
+            vec![home],
+            &[("/run", MEMORY), ("/tmp", MEMORY), ("/tmp/b", "@home")],
+        ),
+    ] {
+        let all = fstab.iter().chain(by_hand).map(|(at, _)| *at);
+        let under: Vec<&str> = all.filter(|at| *at != "/mnt/r").collect();
+        let its = hidden(&["f".to_string()], &fstab, by_hand, &under).1;
+        assert_eq!(its, [""; 0], "{by_hand:?}");
+    }
 }
 
 /// Of the filesystem that is mounted by hand at SECOND, the first of `BY_HAND`, too,
@@ -1112,19 +1268,6 @@ fn left_out_around(
     b
 }
 
-/// The warnings of plan B.
-fn warnings(b: &Built) -> Vec<&str> {
-    let all = b.notes.iter().map(String::as_str);
-    all.filter(|n| n.contains("WARNING")).collect()
-}
-
-/// That of what lies in the directory that / was mounted on again, seen at PLACE.
-fn in_another_directory(place: &str) -> String {
-    format!(
-        "vda6: WARNING: subvolume @rootfs of its btrfs is made anew, but what the backup has of it under {place} (if anything) goes into another directory of it; to have that on it again, restore it there by hand afterwards"
-    )
-}
-
 /// `mount --rbind / /mnt/r`: all of it is in the backup at its own places, but
 /// what that is mounted over.
 #[test]
@@ -1142,7 +1285,7 @@ fn the_whole_system_mounted_again() {
             its,
             "and what the backup has under /mnt/r is left out, but for the files, if any, that the directory /mnt/r has under that mount, which are in /mnt/r/mnt/r",
             Some(format!("/@rootfs{its}")),
-            Some(in_another_directory("/mnt/r/mnt/r")),
+            Some(misplaced("/mnt/r", "/mnt/r/mnt/r")),
         ),
         ("/f", "/mnt/r left an empty directory", None, None),
     ] {
@@ -1867,7 +2010,8 @@ fn the_whole_system_mounted_again_in_itself() {
     assert_eq!(goes(&b, its), Some(format!("/@rootfs{its}")));
     let own = |n: &&String| n.contains("which are in /mnt/r/mnt/r ");
     assert_eq!(b.notes.iter().find(own), None);
-    assert_eq!(warnings(&b), [in_another_directory("/mnt/r/mnt/r/mnt/r")]);
+    let lost = misplaced("/mnt/r", "/mnt/r/mnt/r/mnt/r");
+    assert_eq!(warnings(&b), [lost]);
     let said = "the btrfs on vda6 was mounted at / and at /mnt/r when backed up: its files are restored at / only, and what the backup has under /mnt/r is left out, but for what was mounted below it, at /mnt/r/mnt/r (the restored system mounts it again where it wants it)";
     assert!(b.notes.iter().any(|n| n == said), "{:?}", b.notes);
 

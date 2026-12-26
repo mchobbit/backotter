@@ -21,8 +21,9 @@
 //!     where the dump is an older one, which doesn't record what hid any
 //!     (`covered::is_older`);
 //!   - of files in a directory that the system itself mounts something on, by
-//!     fstab: such a mount point is empty as a rule (`bare`).  But what was
-//!     mounted by hand over a directory above may have had files at its place.
+//!     fstab: such a mount point is empty as a rule (`bare`).  But not where the
+//!     restore doesn't mount that again (`under_notes`); and what was mounted by
+//!     hand over a directory above may have had files at its place.
 //!     Nor of files where the dump saw none (`empty`), nor of a disk's own /run.
 //!
 //! Nor does it look at what the restore leaves out on purpose, whatever is
@@ -33,7 +34,9 @@ use super::commands::{Builder, Cmd};
 use super::covered::{as_shown, mounted};
 use super::elsewhere::{in_doubt, over};
 use super::layout::all_devices;
+use super::rawvol::snapshot_path;
 use super::shared::{Plan, let_through_in_order, under_dir};
+use super::shell_quote;
 use super::unlisted::{Twice, follows_mounts};
 use crate::covered::{self, Hidden, trim};
 use crate::json::{Obj, Value};
@@ -129,8 +132,6 @@ pub(crate) struct Last {
     pub told: Vec<Told>,
     /// `unlisted_twice`'s notes.
     pub twice: Vec<Twice>,
-    /// `Builder::restore_under_mounts`' globs.
-    pub under: Vec<String>,
 }
 
 /// How a note says that a filesystem gets nothing back, and that it gets others'
@@ -256,20 +257,6 @@ pub(super) struct Only {
 /// there is stale, and nothing is said of it.
 const RUN: &str = "/run";
 
-/// A directory with a mount on it in the source, but none in the restore, whose own
-/// files the backup has only where it shows the directory again.
-pub(super) struct Under {
-    /// Where that was mounted.
-    pub at: String,
-    /// Where the backup has the files.
-    pub seen_at: String,
-    /// What was mounted there is no source of the backup, which may have its files
-    /// at AT all the same.
-    pub is_unread: bool,
-    /// The backup has nothing of that elsewhere.
-    pub is_only: bool,
-}
-
 /// The path REST below DIR.
 fn join(dir: &str, rest: &str) -> String {
     match (dir.trim_end_matches('/'), rest.trim_matches('/')) {
@@ -365,6 +352,11 @@ impl<'v> Landing<'v> {
         if last.is_some_and(|(_, is_out)| *is_out) {
             return Goes::Out;
         }
+        self.onto(p)
+    }
+
+    /// Where what it restores to P goes.
+    fn onto(&self, p: &str) -> Goes<'_> {
         match nearest(&self.mounts, p) {
             Some((at, on)) => Goes::On(at, on.as_ref().map(|on| on.dir.at(from(p, at)))),
             None => Goes::Nowhere,
@@ -550,45 +542,6 @@ impl<'v> Landing<'v> {
         out.into_values().collect()
     }
 
-    /// The directories whose own files the restore leaves out, and could put back
-    /// into them.  (Not where it puts another's: a share's files.)
-    pub(super) fn under(&self) -> Vec<Under> {
-        let made = |p: &str| {
-            let (at, on) = nearest(&self.mounts, p)?;
-            Some(on.as_ref()?.dir.at(from(p, at)))
-        };
-        let own = |(p, place): (&String, &Option<Place<'_>>)| {
-            let unread = self.unread.get(p);
-            // (With nothing below it that comes back: no glob is to leave that out.)
-            let is_read = |q: &String| q != p && under_dir(q, p) && !self.unread.contains_key(q);
-            let is_free = match unread {
-                Some(shown) => shown.is_some() && !self.places.keys().any(is_read),
-                None => place.is_some() && self.goes(p) == Goes::Out,
-            };
-            if !is_free || under_dir(p, RUN) {
-                return None;
-            }
-            let (at, on) = nearest(&self.places, upwards(p).nth(1)?)?;
-            let dir = on.as_ref().filter(|on| !on.in_doubt)?.dir.at(from(p, at));
-            let views = self.views(&dir);
-            let is_back = views.iter().any(|x| self.is_back(&dir, &x.goes));
-            if is_back || made(p)? != dir || dir.is_in(&self.empty) {
-                return None;
-            }
-            let mut views = views.into_iter();
-            let x = views.find(|x| x.goes == Goes::Out && made(&x.at).as_ref() == Some(&dir))?;
-            Some(Under {
-                at: p.clone(),
-                seen_at: x.at,
-                is_unread: unread.is_some(),
-                is_only: unread.is_some_and(|x| x.iter().all(|d| self.views(d).is_empty())),
-            })
-        };
-        let places = self.places.iter();
-        let places = places.filter(|(p, _)| !self.mounts.contains_key(*p));
-        places.filter_map(own).collect()
-    }
-
     /// The directories that SHOWN has at a path where something is mounted, or
     /// anything else is: as the places at and above it show them, hidden or not.
     fn dirs_in(&self, shown: &Shown) -> BTreeSet<Dir> {
@@ -751,14 +704,7 @@ impl<'a> Builder<'a> {
         globs.extend(self.left_empty_globs());
         let reformat = self.layout.arr(&["load_reformat", "restore_globs"]).iter();
         globs.extend(reformat.filter_map(Value::as_str).map(str::to_string));
-        globs.extend(
-            [
-                &self.unlisted_globs[..],
-                &self.moved_globs,
-                &self.last.under,
-            ]
-            .concat(),
-        );
+        globs.extend([&self.unlisted_globs[..], &self.moved_globs].concat());
         globs
     }
 
@@ -802,14 +748,15 @@ impl<'a> Builder<'a> {
         let remade = all_devices(v).filter(|d| d.at(&["content", "reformatted_from"]).is_some());
         let remade = remade.filter_map(|d| Some(self.fs_on(d.get_str("name")?)));
         let over = self.over(&places);
+        let mounts = self.made_places(ms);
         Landing {
-            bare: self.bare(&places),
+            bare: self.bare(&places, &mounts),
             empty: empty(&over, &places, &unread),
             over,
             places,
             unread,
             of,
-            mounts: self.made_places(ms),
+            mounts,
             apart,
             globs: by_directory(globs),
             remade: remade.collect(),
@@ -949,8 +896,12 @@ impl<'a> Builder<'a> {
             && covered::by_hand(v, of("fstype"), of("source"))
     }
 
-    /// `Landing::bare`, by PLACES and by what fstab has there.
-    fn bare(&self, places: &BTreeMap<String, Option<Place<'_>>>) -> HashSet<Dir> {
+    /// `Landing::bare`, by PLACES, by the restore's MOUNTS and by what fstab has there.
+    fn bare(
+        &self,
+        places: &BTreeMap<String, Option<Place<'_>>>,
+        mounts: &BTreeMap<String, Option<Place<'_>>>,
+    ) -> HashSet<Dir> {
         let v = &self.dumped.v;
         let mut lines = BTreeMap::new();
         for l in v.arr_at(&["storage", "fstab"]) {
@@ -965,6 +916,8 @@ impl<'a> Builder<'a> {
         };
         let mut points: BTreeSet<&str> = lines.keys().copied().collect();
         points.extend(places.iter().filter(is_point).map(|(at, _)| &at[..]));
+        let is_left = |p: &str| places.contains_key(p) && !mounts.contains_key(p);
+        points.retain(|p| under_dir(p, RUN) || !is_left(p));
         let sets = v.arr_at(&["storage", "zfs", "tools", "datasets"]).iter();
         let sets = sets.filter(|d| d.get_str("canmount") != Some("off"));
         let sets = sets.filter_map(|d| d.get_str("mountpoint"));
@@ -1055,10 +1008,12 @@ impl<'a> Builder<'a> {
         }
         let landing = self.landing(&self.last.mounts, &self.last.globs);
         let dirs = landing.dirs();
-        let astray = self.astray(&landing, &dirs);
+        let mut astray = self.astray(&landing, &dirs);
         self.twice_notes(&landing, &astray);
-        let mut notes = self.astray_notes(&landing, &dirs, &astray);
-        notes.extend(self.mixed_notes(&landing, &dirs, &astray));
+        let mixed = self.mixed_notes(&landing, &dirs, &astray);
+        let mut notes = self.under_notes(&landing, &dirs, &mut astray);
+        notes.extend(self.astray_notes(&landing, &dirs, &astray));
+        notes.extend(mixed);
         // (What `unbacked_note` says was said before the mount stage was known.)
         self.are_not_empty(&landing.filled());
         for n in notes {
@@ -1138,6 +1093,50 @@ impl<'a> Builder<'a> {
         };
         let its = dirs.iter().filter(is_unsaid);
         its.map(|(dir, _)| dir.clone()).collect()
+    }
+
+    /// The notes of the files that a directory has under a mount which the restore
+    /// doesn't make, and that don't come back there: with the command for that.
+    /// The directories of DIRS, LANDING's, that this restores are out of ASTRAY then.
+    fn under_notes(
+        &self,
+        landing: &Landing<'_>,
+        dirs: &Dirs<'_>,
+        astray: &mut BTreeSet<Dir>,
+    ) -> Vec<Note> {
+        let mut notes = Vec::new();
+        let its = |p: &&String| !landing.mounts.contains_key(*p);
+        for p in landing.places.keys().filter(its) {
+            let on = upwards(p).nth(1).and_then(|d| nearest(&landing.places, d));
+            let Some((at, Some(on))) = on else { continue };
+            let own = on.dir.at(from(p, at));
+            if !astray.contains(&own) || !landing.is_back(&own, &landing.onto(p)) {
+                continue;
+            }
+            let views = &dirs[&own];
+            let x = views.iter().find(|x| x.goes == Goes::Out);
+            let (x, put) = x.map_or((&views[0], ", where the restore puts them"), |x| (x, ""));
+            let seen = format!("in {}{put}{}", x.at, self.by_order());
+            let lost = if landing.goes(p) == Goes::Out {
+                format!("aren't restored there. The backup has them {seen}. To put them back")
+            } else {
+                // (A backup may have what was seen there, or what the directory has.)
+                format!(
+                    "come back only if the backup has them in {p} too, as one that bko-backup made has. It has them {seen}. If they are missing after the restore"
+                )
+            };
+            let e = landing.mount_at(x.place);
+            let text = format!(
+                "{}: WARNING: the files, if any, that the directory {p} has under what was mounted there {lost}, run this on the restored system, with nothing mounted at {p} or below it (REPOSITORY is the backup's): `{} -r REPOSITORY restore --numeric-id --target-metadata {} {}`",
+                self.subject(e).0,
+                shell_quote(&self.opts.archiver),
+                shell_quote(&snapshot_path(&self.opts.snapshot, &x.at)),
+                shell_quote(p)
+            );
+            notes.push(self.covered_coded(e, "astray", text));
+            astray.retain(|d| !d.is_below(&own) || dirs[d].iter().all(|y| y.place != x.place));
+        }
+        notes
     }
 
     /// The notes of the filesystems that don't get all of their files back:

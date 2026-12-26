@@ -15,7 +15,8 @@
 //! What isn't in the mount table of the dump, as it is no disk's (a memory
 //! filesystem, an overlay), may be over a directory of one.  Where another mount
 //! shows that directory's files (a btrfs's top level), `dump` and `load` warn that
-//! they are to be restored from there by hand (`mounted_over`).
+//! they are to be restored from there by hand (`mounted_over`).  `dump` warns too of
+//! the files under a second mount of a btrfs's subvolume, which no restore puts back.
 //!
 //! Nothing is said, as nothing is lost, of
 //!   - one that is seen all the same, at another place or in what covers it:
@@ -47,6 +48,7 @@ use crate::sys::Sys;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// What of a hidden mount's files a backup has all the same.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1168,7 +1170,8 @@ const WITH_FILES: [&str; 4] = ["tmpfs", "ramfs", "overlay", "squashfs"];
 /// with the places where other mounts show that directory, as the top level of a
 /// btrfs does.  Without any the dump can't see it, and nothing is said.  Not an
 /// overlay with layers in the directory: what is seen there may be its files.
-/// And `ONLY_SEEN_AT`, for which it looks under the disks' mounts too if `is_twice`.
+/// And `ONLY_SEEN_AT`, for which it looks under the disks' mounts too if `is_twice`:
+/// then it warns of files under a second place, as well.
 fn mounted_over(sys: &Sys, all: &[Mount], v: &Value, is_twice: bool) -> (Vec<Value>, Vec<Value>) {
     let sources = v.arr_at(&["storage", "backup_sources"]).iter();
     let sources = sources.filter(|s| s.get_str("from") == s.get_str("path"));
@@ -1177,6 +1180,15 @@ fn mounted_over(sys: &Sys, all: &[Mount], v: &Value, is_twice: bool) -> (Vec<Val
         mounts::is_layout_mount(m) && sources.contains(&&m.target[..]) && !mounts::hidden(all, m)
     };
     let on = |m: &Mount| all.iter().find(|p| p.id == m.parent && p.id != m.id);
+    let lines = v.arr_at(&["storage", "fstab"]).iter();
+    let lines: Vec<&str> = lines.filter_map(|l| l.get_str("file")).map(trim).collect();
+    // Whether what M mounts is a btrfs's subvolume that another place has as well:
+    // fstab's, or else the first by path.
+    let rank = |m: &Mount| (!lines.contains(&&m.target[..]), m.target.clone());
+    let is_second = |m: &Mount| {
+        let is_it = |x: &Mount| x.devno == m.devno && x.root == m.root && is_read(x);
+        m.fstype == "btrfs" && is_read(m) && all.iter().any(|x| is_it(x) && rank(x) < rank(m))
+    };
     // (A directory that was mounted by itself is no source.)
     let is_part = |m: &Mount| mounts::is_layout_mount(m) && !mounts::hidden(all, m);
     let found = |at: &str| sys.look_within(at, None, holds);
@@ -1207,6 +1219,16 @@ fn mounted_over(sys: &Sys, all: &[Mount], v: &Value, is_twice: bool) -> (Vec<Val
         let is_unsure = is_stale || m.fstype == "autofs" || m.views_in(&m.target);
         let rest = from(&m.target, &below.target).unwrap_or(&m.target);
         let dir = below.root.trim_end_matches('/').to_string() + rest;
+        // (What lies on a second place itself, as in a chroot, hides what the first does.)
+        let is_itself = below.devno == m.devno && dir == m.root;
+        if is_second(m) && !is_second(below) && is_read(below) && !is_stale && !is_itself {
+            if let Some(files) = sys.look_beneath(&m.target, files).flatten() {
+                sys.warn(format!(
+                    "{} has {files} hidden under a mount. Unmount it and back up again.",
+                    m.target
+                ));
+            }
+        }
         let may_have_own = WITH_FILES.contains(&&m.fstype[..]) && !is_stale && below.target != "/";
         let (mut views, mut unsure) = (Vec::new(), Vec::new());
         let (mut is_empty, mut has_any) = (false, false);
@@ -1256,6 +1278,26 @@ fn mounted_over(sys: &Sys, all: &[Mount], v: &Value, is_twice: bool) -> (Vec<Val
         }
     }
     (out, only)
+}
+
+/// How many files DIR has, at any depth, if any (a directory is none): it stops at 1000,
+/// or after 5 seconds.
+fn files(dir: &Path) -> Option<String> {
+    let end = Instant::now() + Duration::from_secs(5);
+    let (mut n, mut dirs) = (0, vec![dir.to_path_buf()]);
+    while let Some(d) = dirs.pop() {
+        for e in d.read_dir().into_iter().flatten().flatten() {
+            if n == 1000 || Instant::now() > end {
+                return (n > 0).then(|| format!("{n} or more files"));
+            }
+            match e.file_type() {
+                Ok(t) if t.is_dir() => dirs.push(e.path()),
+                Ok(_) => n += 1,
+                Err(_) => {}
+            }
+        }
+    }
+    (n > 0).then(|| format!("{n} file{}", if n == 1 { "" } else { "s" }))
 }
 
 /// The path P from the directory DIR on, if it is there or below.

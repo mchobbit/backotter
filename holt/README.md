@@ -485,7 +485,10 @@ hand, then `--only boot`.
   /sys, nor where only directories are below, nor for an overlay with layers in
   that directory: those, and what else two mounts of one directory may show
   differently for a mount that `mounts` doesn't list, are in `only_seen_at`
-  (since 2026-12-26; docs/design/holt-json.md).
+  (since 2026-12-26; docs/design/holt-json.md).  Files under a second mount of a
+  btrfs subvolume no restore puts back: `dump` warns of them ("/mnt/photos has 3
+  files hidden under a mount. Unmount it and back up again."), as root on Linux
+  5.12 or newer (x86_64, aarch64, riscv64, loongarch64).
   Where the backup is the system's own
   partitions (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS,
   SteamOS), `dump` refuses (exit 3) when another disk is mounted over one of

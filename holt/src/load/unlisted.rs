@@ -437,11 +437,6 @@ fn moved(p: &str, from: &str, to: &str) -> String {
     trim(&format!("/{}", p.trim_start_matches('/')))
 }
 
-/// What a note calls the files under the mount at AT, which the backup has in OWN.
-fn own_files(at: &str, own: &str) -> String {
-    format!("the files, if any, that the directory {at} has under that mount, which are in {own}")
-}
-
 impl Twice {
     /// What its note says of `only`.
     fn left_with_it(&self) -> String {
@@ -1661,7 +1656,10 @@ impl Builder<'_> {
                 ));
             }
             if let Some(own) = &own {
-                kept.push(own_files(&t.at, own));
+                kept.push(format!(
+                    "the files, if any, that the directory {} has under that mount, which are in {own}",
+                    t.at
+                ));
             }
             t.why = if kept.is_empty() {
                 Second::Out
@@ -1679,49 +1677,6 @@ impl Builder<'_> {
             }
         }
         self.last.twice = twice;
-    }
-
-    /// Lets the restore put back what the source's directories had under the mounts
-    /// that it doesn't make (`Landing::under`), from where the backup shows a btrfs
-    /// again: with their own mode, owner, times and label, not those of what was
-    /// mounted there.  MS: the mount stage's mounts.
-    pub(crate) fn restore_under_mounts(&mut self, ms: &[(String, Cmd)]) {
-        if self.btrfs.values().all(|p| p.aliases.is_empty()) {
-            return;
-        }
-        let globs = self.tree_globs(ms);
-        for u in self.landing(ms, &globs).under() {
-            let (at, dir) = (glob_literal(&u.at), glob_literal(&u.seen_at));
-            // (What is left out below that stays out.)
-            let its = globs.iter().filter(|g| under_dir(glob_path(g), &dir));
-            let its = its.cloned();
-            let out = &mut self.last.under;
-            out.extend([format!("{dir}/**"), dir.clone()]);
-            out.extend(its);
-            // (Two files of one name there would be written into each other.)
-            out.extend(u.is_unread.then(|| format!("!{at}/**")));
-            out.push(format!("!{at}"));
-            if u.is_only {
-                self.notes.push(format!(
-                    "what was mounted at {} when backed up isn't restored: that directory gets back the files, if any, that it has under the mount, from {} in the backup. If the backup has files of what was mounted there, in {0}, they are left out; to have them, restore them by hand afterwards",
-                    u.at, u.seen_at
-                ));
-            }
-            let mut twice = self.last.twice.iter_mut();
-            let Some(t) = twice.find(|t| t.at == u.at) else {
-                continue;
-            };
-            let was = t.text(true);
-            let own = own_files(&u.at, &u.seen_at);
-            match &mut t.why {
-                Second::But(kept) => kept.push(own),
-                why @ Second::Out => *why = Second::But(vec![own]),
-                _ => {}
-            }
-            for n in self.notes.iter_mut().filter(|n| **n == was) {
-                *n = t.text(true);
-            }
-        }
     }
 
     /// Corrects `unlisted_twice`'s notes of the filesystems whose files don't

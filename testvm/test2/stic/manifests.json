@@ -1022,6 +1022,27 @@
    ],
    "notes": "solus49's check with the ESP at /boot/EFI (a FAT made in the guest with its ESP's geometry), booted as void-zbm's: vm-run-options' --guest-vars, no Secure Boot; msec, cron and the timers stopped"
   },
+  "mageia10-luks": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/mageia10-luks/**",
+    "testvm/stictest1/mageia10/fatattr.py",
+    "testvm/stictest1/mageia10/nracl.py",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/mageia10-luks/judge.py",
+    "testvm/stictest1/mageia10/judge.py",
+    "entry:testvm/test2/stic/limits.json#mageia10-luks"
+   ],
+   "notes": "mageia10's check with the ext4 like / in LUKS2 and an ext4 like /boot of its own, inside the backed-up path, holding the ESP; inner.sh is a changed copy of mageia10's, judge.py runs mageia10's and adds LUKS2, /boot and crypttab; vm_boot types the guest's console-passphrase"
+  },
   "mint22": {
    "os": "linux",
    "bins": [

@@ -27,7 +27,9 @@ const ROOT_UUID: &str = "1a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d";
 /// kernels as kernel-install's bls layout puts them (ESP/MID/K/linux and
 /// initrd, entries MID-K.conf) and install.conf's layout=bls with dracut;
 /// with `uki`, one prebuilt UKI at EFI/Linux/MID-K.efi, layout=uki and no
-/// initrd generator, gentoo-kernel-bin built with USE=generic-uki.
+/// initrd generator, gentoo-kernel-bin built with USE=generic-uki, whose
+/// install left the UKI and the initramfs taken out of it in
+/// /usr/src/linux-K, linked from /lib/modules/K (kernel-install.eclass).
 fn gentoo_sdboot(uki: bool) -> Tree {
     use crate::efi::{GLOBAL, LOADER};
     const SWAP: &str = "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f";
@@ -102,6 +104,10 @@ fn gentoo_sdboot(uki: bool) -> Tree {
         )
         .file(&format!("/efi/EFI/Linux/{MID}-{KV}.efi"), vec![9u8; 4096])
         .dir(&format!("/usr/lib/modules/{KV}/kernel"))
+        .file(&format!("/usr/src/linux-{KV}/arch/x86/boot/uki.efi"), vec![9u8; 4096])
+        .file(&format!("/usr/src/linux-{KV}/arch/x86/boot/initrd"), vec![5u8; 2048])
+        .symlink(&format!("/usr/lib/modules/{KV}/uki.efi"), &format!("../../../src/linux-{KV}/arch/x86/boot/uki.efi"))
+        .symlink(&format!("/usr/lib/modules/{KV}/initrd"), &format!("../../../src/linux-{KV}/arch/x86/boot/initrd"))
         .file("/proc/cmdline", format!("initrd=\\EFI\\Linux\\{MID}-{KV}.efi\n"));
         pkgs.push(("sys-kernel", "gentoo-kernel-bin-6.18.65", "abi_x86_64 amd64 generic-uki kernel_linux"));
         pkgs.push(("sys-kernel", "installkernel-70-r1", "systemd systemd-boot uki"));
@@ -568,7 +574,13 @@ fn gentoo_uki_kept() {
     assert_eq!(s(&v, &["boot", "initramfs", "generator"]), "none");
     assert_eq!(v.at(&["boot", "gentoo", "generic_uki"]), Some(&Value::Bool(true)));
     assert!(v.at(&["boot", "gentoo", "bls"]).is_none());
+    assert_eq!(lib_modules_initrd(&v), [KV]);
     assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(
+        b.notes.iter().any(|n| n.starts_with(&format!("Gentoo: kernel {KV}'s initramfs at /lib/modules/{KV}/initrd is the generic one"))),
+        "{:?}",
+        b.notes
+    );
     let cmds = b.stage(Stage::Boot);
     let check = cmds
         .iter()
@@ -591,6 +603,115 @@ fn gentoo_uki_kept() {
         "{:?}",
         b.notes
     );
+}
+
+fn lib_modules_initrd(v: &Value) -> Vec<&str> {
+    arr(v, &["boot", "initramfs", "lib_modules_initrd"]).iter().filter_map(Value::as_str).collect()
+}
+
+/// The refusal of an initramfs at /lib/modules/K/initrd.
+fn initrd_refusal(k: &str) -> String {
+    format!("Gentoo: kernel {k} has its initramfs at /lib/modules/{k}/initrd, where bko-holt load doesn't make one")
+}
+
+/// The generic UKI's initramfs at /lib/modules/K/initrd is let through
+/// under the names kernel-install gives K's UKI and the versions the
+/// package's revision and patch level give K.
+#[test]
+fn gentoo_uki_initrd_kept_names() {
+    let problems = |uki: &str, pf: &str, k: &str| {
+        let t = gentoo_sdboot(true);
+        let mv = |from: &str, to: &str| {
+            if from != to {
+                std::fs::rename(t.p(from), t.p(to)).unwrap();
+            }
+        };
+        mv(&format!("/efi/EFI/Linux/{MID}-{KV}.efi"), &format!("/efi/EFI/Linux/{uki}"));
+        mv("/var/db/pkg/sys-kernel/gentoo-kernel-bin-6.18.65", &format!("/var/db/pkg/sys-kernel/{pf}"));
+        // The links still lead to /usr/src/linux-KV: the dump follows them.
+        mv(&format!("/usr/lib/modules/{KV}"), &format!("/usr/lib/modules/{k}"));
+        let (v, b) = plan(&t, |_| {});
+        assert_eq!(lib_modules_initrd(&v), [k]);
+        b.problems
+    };
+    let pf = "gentoo-kernel-bin-6.18.65";
+    let bin = "6.18.65-gentoo-dist-bin";
+    let patched = "6.18.65-p1-gentoo-dist-bin";
+    for (uki, pf, k) in [
+        (format!("{MID}-{bin}.efi"), pf, bin),
+        (format!("{MID}-{KV}+3.efi"), pf, KV),
+        (format!("{MID}-{KV}+2-1.efi"), pf, KV),
+        (format!("gentoo-{KV}.EFI"), pf, KV),
+        (format!("{MID}-{KV}.efi"), "gentoo-kernel-6.18.65-r2", KV),
+        (format!("{MID}-{patched}.efi"), "gentoo-kernel-bin-6.18.65_p1", patched),
+    ] {
+        assert_eq!(problems(&uki, pf, k), Vec::<String>::new(), "{uki} {pf} {k}");
+    }
+    for (uki, pf, k) in [
+        // Another kernel's UKI, or one whose name only looks like K's.
+        (format!("{MID}-{KV_OLD}.efi"), pf, KV),
+        (format!("{MID}-{KV}-bin.efi"), pf, KV),
+        (format!("{MID}-{KV}+old.efi"), pf, KV),
+        (format!("{MID}-{KV}+3-.efi"), pf, KV),
+        // K isn't the installed package's kernel.
+        (format!("{MID}-{KV}.efi"), "gentoo-kernel-bin-6.18.6", KV),
+        (format!("{MID}-{KV}.efi"), "gentoo-kernel-bin-6.18.65_p1", KV),
+        (format!("{MID}-6.18.65-gentoo.efi"), pf, "6.18.65-gentoo"),
+    ] {
+        assert_eq!(problems(&uki, pf, k), [initrd_refusal(k)], "{uki} {pf} {k}");
+    }
+}
+
+/// An initramfs at /lib/modules/K/initrd stays refused wherever the kept
+/// generic UKI doesn't account for it: another layout, loader or generator,
+/// no generic-uki, a second kernel the dump can't tie to its own generic UKI.
+#[test]
+fn gentoo_uki_initrd_refusals() {
+    let refused = |change: &dyn Fn(&mut Value)| {
+        let p = plan(&gentoo_sdboot(true), change).1.problems;
+        assert!(p.contains(&initrd_refusal(KV)), "{p:?}");
+        p
+    };
+    let ik = |key: &'static str, to: &'static str| {
+        move |v: &mut Value| v.at_mut(&["boot", "initramfs", "installkernel"]).unwrap().put(key, to)
+    };
+    for layout in ["bls", "grub", "compat", "efistub"] {
+        refused(&ik("layout", layout));
+    }
+    refused(&ik("uki_generator", "ukify"));
+    refused(&|v| v.at_mut(&["boot", "initramfs"]).unwrap().put("generator", "dracut"));
+    refused(&|v| v.at_mut(&["boot", "loader"]).unwrap().put("name", "grub"));
+    refused(&|v| v.at_mut(&["boot", "gentoo"]).unwrap().put("generic_uki", false));
+    // A dump that doesn't say which distribution kernels are installed.
+    assert_eq!(refused(&|v| v.at_mut(&["boot", "initramfs"]).unwrap().put("evidence", Value::Null)), [initrd_refusal(KV)]);
+    // No UKI on the ESP.
+    let t = gentoo_sdboot(true);
+    std::fs::remove_file(t.p(&format!("/efi/EFI/Linux/{MID}-{KV}.efi"))).unwrap();
+    assert!(plan(&t, |_| {}).1.problems.contains(&initrd_refusal(KV)));
+    // The bls layout's own tree, dracut's images on the ESP.
+    let t = gentoo_sdboot(false);
+    t.file(&format!("/usr/lib/modules/{KV}/initrd"), "i");
+    assert_eq!(plan(&t, |_| {}).1.problems, [initrd_refusal(KV)]);
+
+    // A second kernel with an initramfs there, made on the machine, with
+    // or without a UKI of its own: only the generic UKI's is let through.
+    for uki in [false, true] {
+        let t = gentoo_sdboot(true);
+        t.file(&format!("/usr/lib/modules/{KV_OLD}/initrd"), "i");
+        if uki {
+            t.file(&format!("/efi/EFI/Linux/{MID}-{KV_OLD}.efi"), vec![8u8; 512]);
+        }
+        assert_eq!(plan(&t, |_| {}).1.problems, [initrd_refusal(KV_OLD)], "{uki}");
+    }
+    // Two distribution kernels: generic_uki doesn't say whose it is, so
+    // neither is let through.
+    let t = gentoo_sdboot(true);
+    gentoo_packages(&t, &[("sys-kernel", "gentoo-kernel-bin-6.12.60", "abi_x86_64 amd64 kernel_linux")]);
+    t.file(&format!("/usr/lib/modules/{KV_OLD}/initrd"), "i")
+        .file(&format!("/efi/EFI/Linux/{MID}-{KV_OLD}.efi"), vec![8u8; 512]);
+    let mut p = plan(&t, |_| {}).1.problems;
+    p.sort();
+    assert_eq!(p, [initrd_refusal(KV_OLD), initrd_refusal(KV)]);
 }
 
 /// GF8's refusals: dracut's and ukify's UKIs (host-only), a kernel not

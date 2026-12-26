@@ -17,7 +17,11 @@
 //! `generic-uki` and nothing made on the machine (D7): the restored
 //! ESP/EFI/Linux/*.efi are kept as they were, checked for their sizes (a
 //! missing or short one fails the step: it is what boots), and systemd-boot
-//! finds them there.  UKIs dracut or ukify make stay refused.
+//! finds them there.  UKIs dracut or ukify make stay refused.  The
+//! package's install also leaves the UKI's initramfs at
+//! /lib/modules/KVER/initrd: it comes back from the backup, and only an
+//! image there that the dump can't tie to a kept generic UKI is refused
+//! (`gentoo_uki_initrd_kept`).
 //!
 //! The boot stage's systemd-boot arm and the NVRAM entry follow, as for any
 //! systemd-boot, except that for these two layouts bootctl install runs in
@@ -25,6 +29,7 @@
 //! had it.
 
 use super::commands::{Builder, Cmd, DRACUT_ONE_IMAGE, DRACUT_ONE_IMAGE_TAB};
+use crate::boot::split_pf;
 use crate::json::Value;
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -36,6 +41,35 @@ fn s(v: &Value, k: &str) -> Option<String> {
 fn plain(p: &str) -> bool {
     p.strip_prefix('/')
         .is_some_and(|r| r.split('/').all(|c| !c.is_empty() && c != "." && c != ".."))
+}
+
+/// Whether the distribution kernel package `pf` (gentoo-kernel-bin-6.18.70_p1-r1)
+/// is kernel `k`'s: the ebuilds' KV_FULL is the version without its
+/// revision, `_p` as `-p`, then -gentoo-dist (and -bin, or what the owner's
+/// configuration adds).
+fn dist_kernel_is(pf: &str, k: &str) -> bool {
+    split_pf(pf).is_some_and(|(_, v)| {
+        let pv = match v.rsplit_once("-r") {
+            Some((pv, r)) if !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()) => pv,
+            _ => v,
+        };
+        k.strip_prefix(&pv.replacen("_p", "-p", 1))
+            .and_then(|r| r.strip_prefix("-gentoo-dist"))
+            .is_some_and(|r| r.is_empty() || r.starts_with(['-', '+']))
+    })
+}
+
+/// Whether the UKI at `path` is kernel `k`'s by its name, as kernel-install
+/// gives it: TOKEN-K.efi, or TOKEN-K+LEFT[-DONE].efi with boot counting
+/// (90-uki-copy.install, systemd-boot).  vfat keeps no case.
+fn uki_is_for(path: &str, k: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
+    let k = format!("-{}", k.to_ascii_lowercase());
+    let Some(stem) = name.strip_suffix(".efi") else { return false };
+    let uncounted = stem.rsplit_once('+').filter(|(_, c)| {
+        c.splitn(2, '-').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    });
+    stem.ends_with(&k) || uncounted.is_some_and(|(s, _)| s.ends_with(&k))
 }
 
 /// The restored UKIs' check: each `PATH SIZE` pair's file there with that
@@ -216,6 +250,67 @@ impl Builder<'_> {
         out
     }
 
+    /// The UKIs in the mounted ESPs' EFI/Linux, as the dump lists them:
+    /// each path in the restored system and size.  Err is the refusal of an
+    /// ESP whose mount point isn't a plain path.
+    fn esp_ukis(&self) -> Result<Vec<(String, u64)>, String> {
+        let mut out = Vec::new();
+        for e in self.layout.arr(&["boot", "esps"]) {
+            let Some(m) = s(e, "mounted_at") else { continue };
+            let m = m.trim_end_matches('/');
+            if !m.is_empty() && !plain(m) {
+                return Err(format!("Gentoo: the dump's ESP mount point {m:?} isn't a plain path"));
+            }
+            for f in e.at(&["contents", "files"]).and_then(Value::as_array).into_iter().flatten() {
+                let Some(p) = s(f, "path") else { continue };
+                let l = p.to_ascii_lowercase();
+                let Some(name) = l.strip_prefix("efi/linux/") else { continue };
+                if name.contains('/') || !name.ends_with(".efi") || !plain(&format!("/{p}")) {
+                    continue;
+                }
+                let Some(size) = f.get("size").and_then(Value::as_u64) else { continue };
+                out.push((format!("{m}/{p}"), size));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether /lib/modules/`k`/initrd is the initramfs of `k`'s prebuilt
+    /// generic UKI, and that UKI is one `gentoo_generic_uki` keeps.
+    /// Portage's kernel-install.eclass (kernel-install_install_all, on
+    /// every install and `emerge --config`) takes the UKI's .initrd section
+    /// out into /usr/src/linux-K and links /lib/modules/K/initrd to it, so
+    /// the file in the backup is right as it is and nothing makes it.
+    ///
+    /// `boot.gentoo.generic_uki` says only that some distribution kernel
+    /// is built so.  It is `k`'s when just one is installed (each has its
+    /// USE=initramfs line in `boot.initramfs.evidence`) and `k` is its
+    /// version.  With several, the dump can't tell whose it is: false.
+    pub(super) fn gentoo_uki_initrd_kept(&self, k: &str) -> bool {
+        let at = |p: &[&str]| self.layout.str_at(p);
+        if at(&["boot", "initramfs", "installkernel", "layout"]) != Some("uki")
+            || !matches!(at(&["boot", "initramfs", "installkernel", "uki_generator"]), None | Some("" | "none"))
+            || at(&["boot", "initramfs", "generator"]) != Some("none")
+            || self.layout.v.at(&["boot", "gentoo", "generic_uki"]).and_then(Value::as_bool) != Some(true)
+            || at(&["boot", "loader", "name"]) != Some("systemd-boot")
+            || !self.layout.uefi()
+        {
+            return false;
+        }
+        let dist: Vec<&str> = self
+            .layout
+            .arr(&["boot", "initramfs", "evidence"])
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|e| {
+                e.strip_suffix(" is built with USE=initramfs")
+                    .or_else(|| e.strip_suffix(" is built without USE=initramfs"))
+            })
+            .collect();
+        let [pf] = dist[..] else { return false };
+        dist_kernel_is(pf, k) && self.esp_ukis().is_ok_and(|u| u.iter().any(|(p, _)| uki_is_for(p, k)))
+    }
+
     /// `layout=uki` with the prebuilt `generic-uki` (D7).
     fn gentoo_generic_uki(&mut self, t: &str) -> Vec<Cmd> {
         let generator = self.layout.str_at(&["boot", "initramfs", "generator"]).unwrap_or("");
@@ -227,28 +322,15 @@ impl Builder<'_> {
             self.problems.push("Gentoo: installkernel's uki layout, but no distribution kernel is built with USE=generic-uki: bko-holt load keeps only the prebuilt generic UKI".into());
             return Vec::new();
         }
-        let mut args: Vec<String> = Vec::new();
-        let mut names = Vec::new();
-        for e in self.layout.arr(&["boot", "esps"]).to_vec() {
-            let Some(m) = s(&e, "mounted_at") else { continue };
-            let m = m.trim_end_matches('/').to_string();
-            if !m.is_empty() && !plain(&m) {
-                self.problems.push(format!("Gentoo: the dump's ESP mount point {m:?} isn't a plain path"));
+        let ukis = match self.esp_ukis() {
+            Ok(u) => u,
+            Err(p) => {
+                self.problems.push(p);
                 return Vec::new();
             }
-            for f in e.at(&["contents", "files"]).and_then(Value::as_array).cloned().unwrap_or_default() {
-                let Some(p) = s(&f, "path") else { continue };
-                let l = p.to_ascii_lowercase();
-                let Some(name) = l.strip_prefix("efi/linux/") else { continue };
-                if name.contains('/') || !name.ends_with(".efi") || !plain(&format!("/{p}")) {
-                    continue;
-                }
-                let Some(size) = f.get("size").and_then(Value::as_u64) else { continue };
-                names.push(format!("{m}/{p}"));
-                args.push(format!("{t}{m}/{p}"));
-                args.push(size.to_string());
-            }
-        }
+        };
+        let names: Vec<&str> = ukis.iter().map(|(p, _)| p.as_str()).collect();
+        let args: Vec<String> = ukis.iter().flat_map(|(p, size)| [format!("{t}{p}"), size.to_string()]).collect();
         if names.is_empty() {
             self.problems.push("Gentoo: installkernel's uki layout, but the dump found no UKI in an ESP's EFI/Linux".into());
             return Vec::new();

@@ -165,7 +165,10 @@ or its partitions, and zeros where the stage zeroes each partition
 before its sfdisk: the first 4 MiB and the last 1 MiB), so another used
 disk that came up under the kernel name is still refused, a copy of the
 table over data no probe names too.  `format` first unmounts the btrfs top levels and
-keystore that attempt left mounted.
+keystore that attempt left mounted.  `restore` and `boot` do the same with
+the top levels (`RUN_DIR/btrfs/UUID`, this layout's alone) before they change
+anything, for a run killed in them; one that is in use stays, and the stage
+fails and says so.
 Nor do the file systems on the disks say that `format` ran: `partition`
 zeroes each partition's first 4 MiB (none on the BSDs, illumos and Haiku),
 and an md array whose data starts past that gives an earlier restore's back,

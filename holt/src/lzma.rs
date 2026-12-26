@@ -129,41 +129,101 @@ impl<'a> RangeDecoder<'a> {
 
 // --- Lengths and distances ---------------------------------------------------
 
-const POS_BITS_MAX: usize = 4;
-const NUM_LEN_TO_POS_STATES: usize = 4;
-const NUM_ALIGN_BITS: usize = 4;
-const START_POS_MODEL_INDEX: usize = 4;
-const END_POS_MODEL_INDEX: usize = 14;
-const NUM_FULL_DISTANCES: usize = 1 << (END_POS_MODEL_INDEX >> 1);
-const MATCH_MIN_LEN: usize = 2;
+/// The most position states there are (pb is at most 4): the output's length
+/// modulo 2^pb, for data whose bytes depend on their alignment.
+const POS_STATES: usize = 1 << 4;
 
-struct Len {
-    choice: u16,
-    choice2: u16,
-    low: Vec<[u16; 1 << 3]>,
-    mid: Vec<[u16; 1 << 3]>,
-    high: [u16; 1 << 8],
+const MIN_LENGTH: usize = 2;
+
+/// Reads how many bytes a match or a rep copies: 2 to 9, 10 to 17 or 18 to
+/// 273.
+struct LengthDecoder {
+    above_low: Prob,
+    above_mid: Prob,
+    low: [[Prob; 8]; POS_STATES],
+    mid: [[Prob; 8]; POS_STATES],
+    high: [Prob; 256],
 }
 
-impl Len {
+impl LengthDecoder {
     fn new() -> Self {
         Self {
-            choice: EVEN,
-            choice2: EVEN,
-            low: vec![[EVEN; 8]; 1 << POS_BITS_MAX],
-            mid: vec![[EVEN; 8]; 1 << POS_BITS_MAX],
+            above_low: EVEN,
+            above_mid: EVEN,
+            low: [[EVEN; 8]; POS_STATES],
+            mid: [[EVEN; 8]; POS_STATES],
             high: [EVEN; 256],
         }
     }
 
     fn decode(&mut self, rc: &mut RangeDecoder<'_>, pos_state: usize) -> Result<usize, String> {
-        if rc.bit(&mut self.choice)? == 0 {
-            return Ok(rc.tree(&mut self.low[pos_state])?);
+        let above_min = if rc.bit(&mut self.above_low)? == 0 {
+            rc.tree(&mut self.low[pos_state])?
+        } else if rc.bit(&mut self.above_mid)? == 0 {
+            8 + rc.tree(&mut self.mid[pos_state])?
+        } else {
+            16 + rc.tree(&mut self.high)?
+        };
+        Ok(MIN_LENGTH + above_min)
+    }
+}
+
+/// Matches of 2, 3, 4 and "5 or more" bytes each have their own slot tree.
+const LENGTH_CLASSES: usize = 4;
+
+/// The slots below this one are distances themselves; from it on, a slot
+/// gives a distance's two highest bits and how many more follow.
+const FIRST_SLOT_WITH_MORE_BITS: usize = 4;
+/// From this slot on, only the lowest `ALIGN_BITS` bits have probabilities.
+const FIRST_SLOT_WITH_DIRECT_BITS: usize = 14;
+const ALIGN_BITS: usize = 4;
+
+/// The end marker is written as the longest distance.
+const END_MARKER: usize = u32::MAX as usize;
+
+/// Reads how far back a match copies from.
+struct DistanceDecoder {
+    slot: [[Prob; 64]; LENGTH_CLASSES],
+    /// The bits after the slot, at most 5: a tree for each slot that has them
+    /// all here.
+    low_bits: [[Prob; 1 << 5]; FIRST_SLOT_WITH_DIRECT_BITS - FIRST_SLOT_WITH_MORE_BITS],
+    align: [Prob; 1 << ALIGN_BITS],
+}
+
+impl DistanceDecoder {
+    fn new() -> Self {
+        Self {
+            slot: [[EVEN; 64]; LENGTH_CLASSES],
+            low_bits: [[EVEN; 1 << 5]; FIRST_SLOT_WITH_DIRECT_BITS - FIRST_SLOT_WITH_MORE_BITS],
+            align: [EVEN; 1 << ALIGN_BITS],
         }
-        if rc.bit(&mut self.choice2)? == 0 {
-            return Ok(8 + rc.tree(&mut self.mid[pos_state])?);
-        }
-        Ok(16 + rc.tree(&mut self.high)?)
+    }
+
+    /// The distance of a match of LENGTH bytes (1 is the last byte), or None
+    /// for the end marker.
+    // autorewritten
+    fn decode(
+        &mut self,
+        rc: &mut RangeDecoder<'_>,
+        length: usize,
+    ) -> Result<Option<usize>, String> {
+        let length_class = (length - MIN_LENGTH).min(LENGTH_CLASSES - 1);
+        let slot = rc.tree(&mut self.slot[length_class])?;
+        // The stream counts distances from 0.
+        let stored = if slot < FIRST_SLOT_WITH_MORE_BITS {
+            slot
+        } else {
+            let more_count = (slot >> 1) - 1;
+            let top = (2 | (slot & 1)) << more_count;
+            if slot < FIRST_SLOT_WITH_DIRECT_BITS {
+                let tree = &mut self.low_bits[slot - FIRST_SLOT_WITH_MORE_BITS];
+                top + rc.reverse_tree(&mut tree[..1 << more_count])?
+            } else {
+                let middle = rc.direct_bits(more_count - ALIGN_BITS)? << ALIGN_BITS;
+                top + middle + rc.reverse_tree(&mut self.align)?
+            }
+        };
+        Ok((stored != END_MARKER).then(|| stored + 1))
     }
 }
 
@@ -192,22 +252,20 @@ pub fn decode(b: &[u8], lc: u32, lp: u32, pb: u32, size: usize) -> Result<Vec<u8
     let mut rc = RangeDecoder::new(b)?;
     let mut out: Vec<u8> = Vec::with_capacity(size);
     let mut lit = vec![EVEN; 0x300usize << (lc + lp)];
-    let mut pos_slot = vec![[EVEN; 1 << 6]; NUM_LEN_TO_POS_STATES];
-    let mut pos_dec = vec![EVEN; 1 + NUM_FULL_DISTANCES - END_POS_MODEL_INDEX];
-    let mut align = [EVEN; 1 << NUM_ALIGN_BITS];
-    let mut is_match = vec![EVEN; NUM_STATES << POS_BITS_MAX];
+    let mut is_match = vec![EVEN; NUM_STATES * POS_STATES];
     let mut is_rep = [EVEN; NUM_STATES];
     let mut is_rep_g0 = [EVEN; NUM_STATES];
     let mut is_rep_g1 = [EVEN; NUM_STATES];
     let mut is_rep_g2 = [EVEN; NUM_STATES];
-    let mut is_rep0_long = vec![EVEN; NUM_STATES << POS_BITS_MAX];
-    let (mut len_dec, mut rep_len_dec) = (Len::new(), Len::new());
+    let mut is_rep0_long = vec![EVEN; NUM_STATES * POS_STATES];
+    let (mut len_dec, mut rep_len_dec) = (LengthDecoder::new(), LengthDecoder::new());
+    let mut distance_dec = DistanceDecoder::new();
     let (mut rep0, mut rep1, mut rep2, mut rep3) = (0usize, 0usize, 0usize, 0usize);
     let mut state = 0usize;
     let (pb_mask, lp_mask) = ((1usize << pb) - 1, (1usize << lp) - 1);
     while out.len() < size {
         let pos_state = out.len() & pb_mask;
-        if rc.bit(&mut is_match[(state << POS_BITS_MAX) + pos_state])? == 0 {
+        if rc.bit(&mut is_match[state * POS_STATES + pos_state])? == 0 {
             let prev = out.last().copied().unwrap_or(0) as usize;
             let ls = ((out.len() & lp_mask) << lc) + (prev >> (8 - lc));
             let probs = &mut lit[0x300 * ls..0x300 * (ls + 1)];
@@ -246,7 +304,7 @@ pub fn decode(b: &[u8], lc: u32, lp: u32, pb: u32, size: usize) -> Result<Vec<u8
                 return Err("a corrupt LZMA stream (a rep match at the start)".into());
             }
             if rc.bit(&mut is_rep_g0[state])? == 0 {
-                if rc.bit(&mut is_rep0_long[(state << POS_BITS_MAX) + pos_state])? == 0 {
+                if rc.bit(&mut is_rep0_long[state * POS_STATES + pos_state])? == 0 {
                     state = if state < 7 { 9 } else { 11 };
                     let c = *out
                         .get(out.len().wrapping_sub(rep0 + 1))
@@ -278,26 +336,10 @@ pub fn decode(b: &[u8], lc: u32, lp: u32, pb: u32, size: usize) -> Result<Vec<u8
             rep1 = rep0;
             len = len_dec.decode(&mut rc, pos_state)?;
             state = if state < 7 { 7 } else { 10 };
-            // The distance.
-            let ls = len.min(NUM_LEN_TO_POS_STATES - 1);
-            let slot = rc.tree(&mut pos_slot[ls])?;
-            let dist = if slot < START_POS_MODEL_INDEX {
-                slot
-            } else {
-                let nd = (slot >> 1) - 1;
-                let base = (2 | (slot & 1)) << nd;
-                if slot < END_POS_MODEL_INDEX {
-                    let off = base - slot;
-                    base + rc.reverse_tree(&mut pos_dec[off..off + (1 << nd)])?
-                } else {
-                    base + (rc.direct_bits(nd - NUM_ALIGN_BITS)? << NUM_ALIGN_BITS)
-                        + rc.reverse_tree(&mut align)?
-                }
-            };
-            if dist == u32::MAX as usize {
+            let Some(distance) = distance_dec.decode(&mut rc, len)? else {
                 break; // the end marker
-            }
-            rep0 = dist;
+            };
+            rep0 = distance - 1;
             if rep0 >= out.len() {
                 return Err(format!(
                     "a corrupt LZMA stream (a match {} back at byte {})",
@@ -306,7 +348,7 @@ pub fn decode(b: &[u8], lc: u32, lp: u32, pb: u32, size: usize) -> Result<Vec<u8
                 ));
             }
         }
-        let n = (len + MATCH_MIN_LEN).min(size - out.len());
+        let n = len.min(size - out.len());
         let from = out.len() - rep0 - 1;
         for i in 0..n {
             let c = out[from + i];

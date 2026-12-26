@@ -1465,21 +1465,29 @@ def layouts(old, new):
     """Whether what was restored by the layout OLD is what NEW would restore.  bko-holt doesn't
     read the `mondo` block.  And boot.package_db, which layouts have only since 2026-12-26, it
     reads only to judge a list of packages (load's foreign_package_list): without boot.packages
-    it is the same whether it is there, but not which one, or null."""
+    it is the same whether one of the two that there are is there.  Null isn't: load doesn't take
+    it for a key that is missing, there or elsewhere (without `content` it skips the mkfs)."""
     a, b = (json.load(open(f)) for f in (old, new))
+    missing = object()
+    show = lambda v: "not there" if v is missing else json.dumps(v)[:200]
 
     def differ(a, b, at=""):
-        if type(a) is type(b) and isinstance(a, (dict, list)):
-            keys = sorted(a.keys() | b.keys()) if isinstance(a, dict) else range(max(len(a), len(b)))
-            for k in keys:
-                x, y = ((v.get(k) if isinstance(v, dict) else v[k] if k < len(v) else None) for v in (a, b))
-                yield from differ(x, y, f"{at}.{k}")
+        if type(a) is not type(b):      # nor is 1 true, or 1.0
+            yield f"{at[1:]}: {show(a)} -> {show(b)}"
+        elif isinstance(a, dict):
+            for k in sorted(a.keys() | b.keys()):
+                yield from differ(a.get(k, missing), b.get(k, missing), f"{at}.{k}")
+        elif isinstance(a, list):
+            if len(a) != len(b):
+                yield f"{at[1:]}: {len(a)} of them -> {len(b)} of them"
+            for i, (x, y) in enumerate(zip(a, b)):
+                yield from differ(x, y, f"{at}.{i}")
         elif a != b:
-            yield f"{at[1:]}: {json.dumps(a)[:200]} -> {json.dumps(b)[:200]}"
+            yield f"{at[1:]}: {show(a)} -> {show(b)}"
 
     but = "the mondo block"
     a.pop("mondo"), b.pop("mondo")
-    if "package_db" not in a["boot"] and b["boot"].get("package_db") and "packages" not in b["boot"]:
+    if "package_db" not in a["boot"] and b["boot"].get("package_db") in ("dpkg", "rpm") and "packages" not in b["boot"]:
         but += f", and boot.package_db, which the older one doesn't have: {b['boot'].pop('package_db')}"
     some = list(differ(a, b))
     print("\n".join(some) or f"the same, but for {but}")

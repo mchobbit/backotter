@@ -876,7 +876,8 @@ fit only chooses other numbers, once, before anything is erased, and `plan`
 prints what it changed.  It's for Linux layouts, one filesystem, LUKS or LVM
 on the partition, and it refuses the shrink unless the dump's own figures
 show the data still fits with room to spare (`src/load/fit.rs`,
-`docs/design/layload.md`).  `--fit SRC=PCT` does the same for one source
+`docs/design/layload.md`); a btrfs whose live system the dump measured is held
+to the check below instead.  `--fit SRC=PCT` does the same for one source
 disk, by at most PCT percent (1 to 99), and `--fit SRC=fill` without a cap:
 the largest partition fills a bigger disk, or shrinks as far as the data
 lets it on a smaller one.  A disk's own `--fit` wins over `--fit-largest`.
@@ -893,7 +894,7 @@ anything; but only if the backup's own list of files says so too, and never
 for a dump without the figures.  Reading that list takes 2 minutes at most; if
 it isn't done then, `load` warns and goes on.  `--no-space-check` makes the
 refusal a warning.  It warns too when the live system may not fit, and names the
-btrfs snapshots that may not.
+btrfs snapshots that may be missing at the end: they alone never stop a restore.
 
 ## Reporting a bug
 

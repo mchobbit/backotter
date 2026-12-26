@@ -163,6 +163,32 @@ fn unflag_exe() -> String {
     )
 }
 
+/// R, a plan's restore stage as text, makes the read-only snapshot PATH in the
+/// btrfs mounted at TOP: under a temporary name and with its ID, from BASE; then
+/// exact from the backup's AT, cloning the files that LIVE (FROM in the backup)
+/// has; then in its place, and read-only.  (The steps: load/snapshots.rs.)
+fn assert_shares(
+    r: &str,
+    top: &str,
+    [path, base, at]: [&str; 3],
+    id: u64,
+    [from, live]: [&str; 2],
+) {
+    let mut rest = r;
+    for step in [
+        format!("# {path}: a snapshot of {base} (ID {id}, as on the source), under a temporary name until it is made exact\n"),
+        format!(" btrfs-snapshot make {top} {path} {id} --new-id {id} --base {base}"),
+        format!(
+            " btrfs-snapshot fill {top} {path} {id} --from latest:{at} --clone-at {from} --clone-from {live} "
+        ),
+        format!(" btrfs-snapshot place {top} {path} {id}\n"),
+        format!("btrfs property set -ts {top}/{path} ro true\n"),
+    ] {
+        let i = rest.find(&step).unwrap_or_else(|| panic!("no {step}after the steps before it: {r}"));
+        rest = &rest[i + step.len()..];
+    }
+}
+
 fn s<'a>(v: &'a Value, path: &[&str]) -> &'a str {
     v.at(path)
         .and_then(Value::as_str)

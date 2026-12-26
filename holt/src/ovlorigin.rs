@@ -2178,6 +2178,38 @@ pub fn fs_uuid(p: &Path) -> io::Result<[u8; 16]> {
     fs_uuid_fd(&std::fs::File::open(p)?.into())
 }
 
+/// The fsid of the btrfs that P is on, and its `metadata_uuid`
+/// (`BTRFS_IOC_FS_INFO`).  They are the same, but where another btrfs with the same
+/// fsid was mounted before it (a disk and its copy, Linux 6.7 on): the kernel then
+/// gives this one an fsid for the moment (`temp_fsid`), and the second is what its
+/// disks have.
+///
+/// # Errors
+/// The open's, or the ioctl's: P isn't on a btrfs.
+#[cfg(target_os = "linux")]
+pub fn btrfs_uuids(p: &Path) -> io::Result<[[u8; 16]; 2]> {
+    use std::os::fd::AsRawFd;
+    let f = std::fs::File::open(p)?;
+    let mut b = vec![0u8; 1024];
+    // (`BTRFS_FS_INFO_FLAG_METADATA_UUID` in `flags`, at 48.)
+    b[48..56].copy_from_slice(&(1u64 << 2).to_ne_bytes());
+    // SAFETY: as in `fs_uuid_fd`.
+    let rc = unsafe { linux::ioctl(f.as_raw_fd(), linux::BTRFS_FS_INFO, b.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let at = |n: usize| {
+        let mut u = [0u8; 16];
+        u.copy_from_slice(&b[n..n + 16]);
+        u
+    };
+    Ok([at(16), at(64)])
+}
+#[cfg(not(target_os = "linux"))]
+pub fn btrfs_uuids(_p: &Path) -> io::Result<[[u8; 16]; 2]> {
+    Err(io::Error::other("btrfs is Linux's"))
+}
+
 #[cfg(not(target_os = "linux"))]
 fn get_xattr_named(_p: &Path, _name: &CStr) -> io::Result<Option<Vec<u8>>> {
     Err(io::Error::other("overlayfs is Linux's"))

@@ -217,12 +217,14 @@ pub enum FailureCode {
     NoRestoredTree,
     CommitRefused,
     WriteFailed,
+    /// The live system is restored, and not all of its btrfs snapshots.
+    SnapshotsFailed,
     LockHeld,
     Internal,
 }
 
 impl FailureCode {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::CmdFailed,
         Self::WrongPassphrase,
         Self::ArchiverFailed,
@@ -232,6 +234,7 @@ impl FailureCode {
         Self::NoRestoredTree,
         Self::CommitRefused,
         Self::WriteFailed,
+        Self::SnapshotsFailed,
         Self::LockHeld,
         Self::Internal,
     ];
@@ -247,6 +250,7 @@ impl FailureCode {
             Self::NoRestoredTree => "no_restored_tree",
             Self::CommitRefused => "commit_refused",
             Self::WriteFailed => "write_failed",
+            Self::SnapshotsFailed => "snapshots_failed",
             Self::LockHeld => "lock_held",
             Self::Internal => "internal",
         }

@@ -740,20 +740,10 @@ impl Fit {
 /// The dump rewritten for TARGETS, each disk's largest partition fitted as
 /// its own flag asks.
 pub fn fit_each(v: &Value, targets: &[(Target, By)]) -> Fit {
-    fit_by_opts(v, targets, false)
-}
-
-/// `fit_each`, with --no-space-check or not: `Strict::Unmeasured`.
-pub fn fit_by_opts(v: &Value, targets: &[(Target, By)], no_space_check: bool) -> Fit {
-    let strict = if no_space_check {
-        Strict::Unmeasured
-    } else {
-        Strict::Yes
-    };
     let mut f = Fit::default();
     let mut out = v.clone();
     for (t, by) in targets {
-        match one_with(v, t, *by, strict) {
+        match one_with(v, t, *by, Strict::Unmeasured) {
             Err(problems) => {
                 f.problems.extend(problems);
                 if t.size_bytes > source_size(v, &t.disk) {
@@ -837,7 +827,7 @@ pub fn wrote(v: &Value, t: &Target, have: &[(u32, u64, u64)]) -> Option<(u32, i6
             continue;
         }
         seen.push(p.new_sectors);
-        let f = fit_by_opts(v, &[(t.clone(), by)], true);
+        let f = fit_each(v, &[(t.clone(), by)]);
         let Some(g) = f.v.as_ref().and_then(|out| geometry(out, &t.disk)) else {
             continue;
         };
@@ -1562,10 +1552,10 @@ impl P {
 /// Whether a filesystem whose data wouldn't fit refuses the fit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Strict {
-    /// It does.
+    /// It does (the size verdicts).
     Yes,
-    /// But for a btrfs that the dump measured and mkfs.btrfs can make so
-    /// small (--no-space-check): load/space.rs warns.
+    /// But for a btrfs that the dump measured and mkfs.btrfs can make so small:
+    /// load/space.rs has the last word (a plan).
     Unmeasured,
     /// Its figures are only recorded (`one_lax`: the size verdicts' figures
     /// for a disk the data doesn't fit).
@@ -2806,88 +2796,80 @@ impl<'a> One<'a> {
             need,
         });
         if free < need && self.strict != Strict::No {
-            if let Some(fs) = self.btrfs_measured(c) {
-                let (need, most) = (size.saturating_sub(free) + (need - shrink), size - shrink);
-                return self.btrfs_wont_fit(dev, c, fs, [need, used, most, shrink]);
-            }
-            let text = format!(
-                "--fit-largest: {dev} ({kind}) holds {} of {} and would shrink by {}; that leaves less than the {} free it needs (the shrink and {} to spare)",
-                human(used),
-                human(size),
-                human(shrink),
-                human(need),
-                human(need - shrink)
-            );
+            let fs = self.btrfs_measured(c);
+            let text = if let Some(fs) = fs {
+                match self.btrfs_wont_fit(dev, c, fs, size - shrink, shrink) {
+                    Some(text) => text,
+                    None => return Ok(()),
+                }
+            } else {
+                format!(
+                    "--fit-largest: {dev} ({kind}) holds {} of {} and would shrink by {}; that leaves less than the {} free it needs (the shrink and {} to spare)",
+                    human(used),
+                    human(size),
+                    human(shrink),
+                    human(need),
+                    human(need - shrink)
+                )
+            };
             // needed_bytes: the least the filesystem may shrink to, by
             // this same test (its size less what's free, and the margin);
             // most_bytes: what it would get on this disk, its size less
             // the shrink.  The test is needed_bytes <= most_bytes.
-            return Err(Why::coded(ProblemCode::DataWontFit, text)
+            let w = Why::coded(ProblemCode::DataWontFit, text)
                 .with("dev", dev)
                 .with("mount", mount_of(self.v, dev))
                 .with("used_bytes", used)
                 .with("margin_bytes", need - shrink)
                 .with("needed_bytes", size.saturating_sub(free) + (need - shrink))
-                .with("most_bytes", size - shrink));
+                .with("most_bytes", size - shrink);
+            return Err(match fs {
+                Some(fs) => w.with("fstype", "btrfs").with("id", s(fs, "uuid")),
+                None => w,
+            });
         }
         Ok(())
     }
 
-    /// `data_fits` for the btrfs FS of content C on DEV, which the dump
-    /// measured: it NEEDs, with room to spare, more than the MOST it would
-    /// get, having USED so much, after its SHRINK.  In the space check's words
-    /// (load/space.rs), "at least" only where that is so.
+    /// Why the btrfs FS of content C on DEV, which the dump measured, can't shrink by
+    /// SHRINK to MOST bytes, in the space check's words (load/space.rs).  That check
+    /// asks the backup too, and refuses or warns: refused here is only what
+    /// mkfs.btrfs can't make so small, and, for the size verdicts, for which no
+    /// backup is asked, a live system that can't fit by the dump.
     fn btrfs_wont_fit(
-        &mut self,
+        &self,
         dev: &str,
         c: &Value,
         fs: &Value,
-        [need, used, most, shrink]: [u64; 4],
-    ) -> Result<(), Why> {
+        most: u64,
+        shrink: u64,
+    ) -> Option<String> {
         use super::space;
-        // mkfs.btrfs makes none so small, whatever is in it.
-        let made = most >= super::seeds::LEAST;
-        if made && self.strict == Strict::Unmeasured {
-            self.notes.push(format!("{dev}: WARNING: its btrfs shrinks by {} though what's on it may not fit then, as --no-space-check was given", human(shrink)));
-            return Ok(());
-        }
-        let sure = fs.at(&["space", "live_sure_bytes"]).and_then(Value::as_u64);
-        let sure = sure.filter(|&n| n > most && !space::may_compress(self.v, fs, c));
-        let (needs, holds) = space::figures(sure.unwrap_or(need), most);
-        let what = match sure {
-            Some(_) => format!("The live system needs at least {needs}"),
-            None => format!("The live system and any snapshots need about {needs} with room to spare"),
+        let least = super::seeds::LEAST;
+        let (what, need, how) = if most < least {
+            ("Any btrfs", least, "")
+        } else {
+            let sure = fs.at(&["space", "live_sure_bytes"]).and_then(Value::as_u64)?;
+            if self.strict != Strict::Yes || sure <= most || space::may_compress(self.v, fs, c) {
+                return None;
+            }
+            ("The live system", sure, "; no compression on the new disk")
         };
-        let mounts: Vec<String> = mounts(self.v)
-            .filter(|(m, hidden)| !hidden && s(m, "device").as_deref() == Some(dev))
-            .filter_map(|(m, _)| s(m, "target"))
-            .collect();
-        let uuid = s(fs, "uuid").unwrap_or_default();
-        let text = format!(
-            "{what}, but this disk can hold only {holds}. {}{} Details: btrfs {uuid} ({}); --fit-largest makes {dev} smaller by {}{}.",
+        let (needs, holds) = space::figures(need, most);
+        Some(format!(
+            "{what} needs at least {needs}, but this disk can hold only {holds}. {} Details: btrfs {}; --fit-largest makes {dev} smaller by {}{how}.",
             space::BIGGER_DISK,
-            if made { space::IF_WRONG } else { "" },
-            crate::report::some_of(&mounts),
-            human(shrink),
-            if sure.is_some() { "; no compression on the new disk" } else { "" }
-        );
-        Err(Why::coded(ProblemCode::DataWontFit, text)
-            .with("dev", dev)
-            .with("mount", mount_of(self.v, dev))
-            .with("fstype", "btrfs")
-            .with("id", uuid)
-            .with("used_bytes", used)
-            .with("margin_bytes", SPARE_BYTES.max(used.saturating_mul(SPARE_PCT) / 100))
-            .with("needed_bytes", need)
-            .with("most_bytes", most))
+            s(fs, "uuid").unwrap_or_default(),
+            human(shrink)
+        ))
     }
 
-    /// The btrfs of content C, where the dump has figures of what it holds.
+    /// The btrfs of content C, where the dump measured the live system.
     fn btrfs_measured(&self, c: &Value) -> Option<&'a Value> {
         let uuid = s(c, "uuid").filter(|_| s(c, "type").as_deref() == Some("btrfs"))?;
         let all = self.v.at(&["storage", "btrfs"])?.as_array()?;
         let fs = all.iter().find(|f| s(f, "uuid").as_deref() == Some(&uuid))?;
-        fs.get("space").is_some_and(|x| !x.is_null()).then_some(fs)
+        fs.at(&["space", "live_bytes"])?.as_u64().map(|_| fs)
     }
 
     /// What a filesystem holds and what it has free: a mount the dump
@@ -2906,21 +2888,12 @@ impl<'a> One<'a> {
         Some(((blocks.saturating_sub(free)) * bs, free * bs))
     }
 
-    /// The most that a restore writes onto the btrfs of content C, where the
-    /// dump measured it all: the live system, and what a backup has of the
-    /// others, uncompressed, with both copies of the metadata.  The source had
-    /// more in use where it has snapshots that no mount shows.
+    /// The most that the live system on the btrfs of content C takes, uncompressed,
+    /// with both copies of the metadata, where the dump measured it.  The snapshots
+    /// come after it, and are left out if there is no room.
     fn btrfs_restored(&self, c: &Value) -> Option<u64> {
-        let fs = self.btrfs_measured(c)?;
-        let space = fs.get("space").filter(|x| x.get("why").is_none_or(Value::is_null))?;
-        let mut sum = u(space, "live_bytes")?.checked_add(u(space, "metadata_bytes")?.checked_mul(2)?)?;
-        for v in fs.get("subvolumes")?.as_array()? {
-            let of = |k: &str| v.at(&["space", k]);
-            if of("seen").and_then(Value::as_bool)? && !of("live").and_then(Value::as_bool)? {
-                sum = sum.checked_add(of("adds_most_bytes").and_then(Value::as_u64)?)?;
-            }
-        }
-        Some(sum)
+        let space = self.btrfs_measured(c)?.get("space")?;
+        u(space, "live_bytes")?.checked_add(u(space, "metadata_bytes")?.checked_mul(2)?)
     }
 }
 

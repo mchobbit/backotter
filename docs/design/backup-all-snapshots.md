@@ -400,8 +400,9 @@ today but not used: "exclusive" misses what two snapshots share and the live
 system no longer has.  `used_bytes` (statvfs) counts the whole btrfs, with its
 snapshots.  So the dump measures itself: it walks each subvolume's inode and
 extent items (`BTRFS_IOC_TREE_SEARCH_V2`, metadata only), **the live ones
-first, then the others in the order load chooses them**: those that aren't
-snapshots, then the snapshots, each newest first (the same code decides both).
+first, then the others in the order load makes them** (`shared::plan_among`
+decides both): what the live system may need, then the other snapshots, in the
+source's order.
 It keeps one bit per 4 KiB of extents already seen (32 MiB of memory per TiB
 of data) and a hash of each file's list of extents, with the subvolume it was
 first seen in.  `btrfs filesystem du` can't count in an order.
@@ -425,10 +426,11 @@ last stage fit beside these without changing them.
 wrote 145 MiB together (btrfs-snapshots.md).  The lower figure alone is too
 low; full sizes (7 × 1.1 GiB) are far too high.
 
-**Why newest first.**  Measured in the chain's order, the oldest carries what
-all the others share, so dropping it would change every other figure by an
-unknown amount.  Newest first, each figure already assumes that nothing after
-it is there.  Neither figure depends on which base load takes.
+**Why in the order of making** (2026-12-26; it was newest first).  Load makes
+them in the source's order, so that they get their IDs, and makes no more once
+the disk is full.  So each figure is what is written when its turn comes.  The
+oldest carries what all the others share: if it is deleted again for a live one,
+it frees less than its figure, and more may be missing than the warning names.
 
 The higher one can still be too low: a file that changed and changed back, or
 a directory that was renamed, in snapshots only (the clone source is the live
@@ -507,8 +509,10 @@ all of them fit".
 - **How sure**: compression can go either way, reflinked and deduplicated
   files are written apart, and btrfs sets its own space aside.  That is why
   only the sure figure refuses.
-- fit.rs uses the live figure in place of `used_bytes` where it is recorded,
-  so a shrink is no longer refused for snapshots' sake.
+- Where the live figure is recorded, fit.rs refuses a shrink neither for
+  snapshots' sake nor for room to spare, only below what mkfs.btrfs makes: the
+  check here has the last word, and asks the backup.  A tenth of the file system,
+  1 GiB at least and 50 GiB at most, should stay free; with less it warns.
 
 ### Every new refusal, with its text (for the user to approve)
 
@@ -532,11 +536,11 @@ all of them fit".
    > pool made here holds 238.5 GiB at most.  They can't fit.  Nothing was
    > written.  Restore to a bigger disk.
 
-Today's two stay: fit's `data_wont_fit` (now with the live figure, so rarer,
-and in the refusal's words where the btrfs was measured)
-and the top level's `uncompressed_bytes` problem, for dumps without figures.
+Today's two stay, for dumps without figures: fit's `data_wont_fit` and the top
+level's `uncompressed_bytes` problem.
 
-The snapshots' warning, not a refusal:
+The snapshots' warning, not a refusal (as stage 1's, with the choice above, will
+have it; what is built now is under "By itself"):
 
 > WARNING: btrfs UUID: not all 14 snapshots fit.  The file system made here
 > holds 119.0 GiB; the live system takes 61.2 GiB, and 11.9 GiB are kept free
@@ -550,8 +554,17 @@ The snapshots' warning, not a refusal:
 **By itself**: this stage brings load's `--fs-snapshots none` for the
 snapshots saved today, so that the option exists.  The choice and the reserve
 are stage 1's; alone, stage 1 has no figures and goes by "Without figures".
-Alone, this stage only warns, and says that load would stop before the system
-starts.
+Until then load makes them in the source's order (btrfs-snapshots.md), and the
+warning says so:
+
+> btrfs UUID: WARNING: not all 14 snapshots may fit: the file system made here can
+> hold 119 GiB; the live system takes about 61.2 GiB, and 11.9 GiB should stay
+> free.  That leaves 45.9 GiB, and the snapshots need 81.4 GiB to 96.0 GiB.  Load
+> restores the live system first, then the snapshots in the order in which the
+> source made them, till the disk is full.  By the estimate these will or may be
+> missing: .snapshots/9/snapshot (won't be there: 4 GiB to 5 GiB), ...  The restore
+> goes on without them, names them at its end and ends with exit status 7; they
+> stay in the backup.  Restore to a bigger disk to have them all
 
 ## Leaving snapshots out
 

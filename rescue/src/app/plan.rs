@@ -250,6 +250,14 @@ pub struct Size {
     pub fill: bool,
 }
 
+impl Size {
+    /// Whether the data has the room to spare that bko-holt wants.  A btrfs that
+    /// its dump measured may shrink without.
+    pub fn is_roomy(&self) -> bool {
+        self.needed_bytes.zip(self.most_bytes).is_none_or(|(need, most)| need <= most)
+    }
+}
+
 /// A whole disk of this computer.
 #[derive(Clone, Debug, Default)]
 pub struct Disk {
@@ -943,6 +951,21 @@ mod tests {
 
     fn size(verdict: &str, fit: Option<u64>, change: Option<f64>, data: Option<bool>) -> Size {
         Size { verdict: verdict.into(), fit_pct: fit, change_pct: change, data_fits: data, ..Size::default() }
+    }
+
+    /// A btrfs that may shrink though it may not fit: no word of room to spare.
+    #[test]
+    fn a_shrink_without_room_to_spare_isnt_called_roomy() {
+        use crate::app::strings::{decide_sizes, shrink_text};
+        let of = |need, most| Size { needed_bytes: need, most_bytes: most, ..size("smaller", Some(9), None, Some(true)) }.is_roomy();
+        assert!(of(Some(7), Some(7)) && of(None, Some(7)) && !of(Some(8), Some(7)));
+        for roomy in [true, false] {
+            let a = shrink_text(true, "/", "9 GB", "8 GB", "9", Some("7 GB"), roomy);
+            let b = decide_sizes("/", "9", "9 GB", "8 GB", "7 GB", true, roomy);
+            for t in [a, b] {
+                assert_eq!((t.contains("fits with room to spare"), t.contains("may not fit")), (roomy, !roomy), "{t}");
+            }
+        }
     }
 
     #[test]

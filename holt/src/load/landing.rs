@@ -229,6 +229,8 @@ struct Over {
     seen_at: Vec<String>,
     /// `over_notes` says so.
     is_said: bool,
+    /// What isn't seen is stale by nature (`covered::is_stale`).
+    is_stale: bool,
 }
 
 impl Over {
@@ -499,6 +501,7 @@ impl<'v> Landing<'v> {
             for d in self.dirs_in(shown) {
                 let views = views_in(shown, &d);
                 let others: Vec<&String> = views.iter().filter(is_read).collect();
+                let place = |p: &str| nearest(shown, p).map(|(at, _)| at);
                 for x in views.iter().filter(|p| source(p) == Some(at)) {
                     // Whether nothing is missed, by those of `over` that COUNT.
                     let is_known = |count: fn(&Over) -> bool| {
@@ -516,7 +519,13 @@ impl<'v> Landing<'v> {
                         is_stale: true,
                         is_said: true,
                     });
-                    only.is_stale &= is_known(|o| !covered::is_stale(&o.at));
+                    // (Also where the first has another mount in /run, say, on a
+                    // directory that is no disk's.)
+                    let is_in_stale = |o: &Over| {
+                        let mut seen_at = o.seen_at.iter();
+                        o.is_stale && seen_at.any(|v| under_dir(x, v) && place(x) == place(v))
+                    };
+                    only.is_stale &= self.over.iter().any(is_in_stale) || is_known(|o| !o.is_stale);
                     only.is_said &= is_known(|o| !o.is_said);
                 }
             }
@@ -729,7 +738,7 @@ impl<'a> Builder<'a> {
         }
         let remade = all_devices(v).filter(|d| d.at(&["content", "reformatted_from"]).is_some());
         let remade = remade.filter_map(|d| Some(self.fs_on(d.get_str("name")?)));
-        let over = self.over();
+        let over = self.over(&places);
         Landing {
             bare: self.bare(&places),
             empty: empty(&over, &places, &unread),
@@ -744,14 +753,18 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// `Landing::over`, with those that have none in `seen_at`.
-    fn over(&self) -> Vec<Over> {
+    /// `Landing::over`, by PLACES, with those that have none in `seen_at`.
+    fn over(&self, places: &BTreeMap<String, Option<Place<'_>>>) -> Vec<Over> {
         let of = |(k, is_said)| {
             let all = self.dumped.arr(&["storage", k]).iter().map(covered::over);
-            all.map(move |(at, _, views)| Over {
-                at: trim(at).to_string(),
-                seen_at: views.into_iter().map(str::to_string).collect(),
-                is_said,
+            all.map(move |(at, _, views)| {
+                let on = upwards(at).nth(1).and_then(|p| nearest(places, p));
+                Over {
+                    at: trim(at).to_string(),
+                    seen_at: views.into_iter().map(str::to_string).collect(),
+                    is_said,
+                    is_stale: covered::is_stale(at, on.map_or("/", |(on, _)| on)),
+                }
             })
         };
         let lists = [

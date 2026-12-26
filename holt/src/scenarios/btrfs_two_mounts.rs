@@ -1321,13 +1321,21 @@ fn again_at_mnt_r(root: &'static str, on_root: &[Mounted<'_>]) -> [Vec<(String, 
 
 /// A usual system whose / was mounted again when backed up, as `mount --rbind` does
 /// or for a chroot, has the files of / once in the backup's plan: nothing is in what
-/// is hidden there.  Another disk (the one that has the backup) makes no difference,
-/// whether the dump leaves it out or not.
+/// is hidden there, but for a directory in the disk's own /run.  Another disk (the
+/// one that has the backup) makes no difference, whether the dump leaves it out or
+/// not, nor does it in /run.
 #[test]
 fn a_usual_system_mounted_again_comes_back_once() {
     for (root, subvolumes, fstab) in USUAL {
-        for disk in ["", "in", "out"] {
-            let repo = [("/run", MEMORY), ("/mnt/repo", DISK)];
+        for (disk, at) in [
+            ("", ""),
+            ("in", "/mnt/repo"),
+            ("out", "/mnt/repo"),
+            ("in", "/run/media/m/USB"),
+            ("out", "/run/media/m/USB"),
+            ("in", "/run/timeshift/1/backup"),
+        ] {
+            let repo = [("/run", MEMORY), (at, DISK)];
             let more = if disk.is_empty() {
                 &repo[..1]
             } else {
@@ -1341,6 +1349,7 @@ fn a_usual_system_mounted_again_comes_back_once() {
                     fstab.iter().partition(|(at, _)| *at != TIMESHIFT);
                 let by_hand = [more, &by_tool, &again[..]].concat();
                 let t = rooted_in(root);
+                t.dir("/mnt/r/run/lock");
                 let mut runner = mounted(&t, ",", subvolumes, &own, &by_hand);
                 for (at, _) in fstab {
                     runner = runner
@@ -1369,6 +1378,77 @@ fn a_usual_system_mounted_again_comes_back_once() {
                 assert_eq!(b.notes.iter().find(is_kept), None, "{what}");
             }
         }
+    }
+}
+
+/// What the disk's own /run or /tmp has under a memory filesystem is no reason to
+/// keep a second place, whatever is mounted on that, and whatever a chroot has there.
+/// But other files below /run or /tmp are: what is under a disk alone, or bound
+/// there, or on a filesystem whose first place that is.
+#[test]
+fn only_what_memory_hides_in_run_or_tmp_is_stale() {
+    let run = ("/run", MEMORY);
+    let (usb, in_tmp) = ("/run/media/m/USB", ("/tmp/usb", DISK));
+    let of_root = |more: &[Mounted<'static>]| {
+        let again = [("/mnt/r", "@rootfs"), ("/mnt/r/boot", BOOT), run];
+        [&again[..], more].concat()
+    };
+    let plan = |fstab: &[Mounted<'_>], by_hand: &[Mounted<'_>], file: &str| {
+        let t = bios_btrfs();
+        t.dir("/mnt/r/run/lock").file(file, "");
+        let all = ["@home", "@data", "@tmp"];
+        planned(&dumped_of(&t, ",", &all, fstab, by_hand))
+    };
+    for (by_hand, stale) in [
+        (of_root(&[("/run/d", "@data")]), "/run"),
+        (of_root(&[(usb, DISK), ("/mnt/r/run", MERGED)]), "/run"),
+        (of_root(&[("/tmp", MEMORY), in_tmp]), "/run and /tmp"),
+    ] {
+        let b = plan(&[], &by_hand, "/mnt/r/tmp/a/f");
+        assert_eq!(goes(&b, "/mnt/r/etc/f"), None, "{by_hand:?}");
+        let seen = format!(" {stale}").replace(" /", " /mnt/r/");
+        let more = left_out_with_it(seen.trim_start(), stale);
+        let is_said = b.notes.iter().any(|n| n.ends_with(&more));
+        assert!(is_said, "{by_hand:?} {:?}", b.notes);
+    }
+
+    let (data, bound) = (("/data", "@data"), ("/mnt/r/run/y", "@data//sub"));
+    let at_two = |a: Mounted<'static>, more: &[Mounted<'static>]| {
+        let both = [run, a, ("/srv/b", a.1), ("/srv/b/x", "@home")];
+        [&both[..], more].concat()
+    };
+    let machines: [(&[Mounted<'_>], Vec<Mounted<'_>>, &str, &str); 6] = [
+        (&[], of_root(&[in_tmp]), "/", "/mnt/r/tmp/usb"),
+        (&[], of_root(&[("/tmp", DISK)]), "/", "/mnt/r/tmp"),
+        (&[("/tmp", "@tmp")], of_root(&[in_tmp]), "/", "/mnt/r/tmp"),
+        (
+            &[data],
+            of_root(&[bound, ("/data", DISK)]),
+            "/",
+            "/mnt/r/run/y",
+        ),
+        (
+            &[],
+            at_two((usb, DISK), &[("/run/media/m/USB/sub", MEMORY)]),
+            usb,
+            "/srv/b/sub",
+        ),
+        (
+            &[],
+            at_two(("/run/d", "@data"), &[("/run/d/sub", DISK)]),
+            "/run/d",
+            "/srv/b/sub",
+        ),
+    ];
+    for (fstab, by_hand, first, place) in machines {
+        let own = format!("{place}/f");
+        let b = plan(fstab, &by_hand, &own);
+        let second = if first == "/" { "/mnt/r" } else { "/srv/b" };
+        let kept = kept_for(place, first, second);
+        let is_said = b.notes.iter().any(|n| n.ends_with(&kept));
+        assert!(is_said, "{by_hand:?} {:?}", b.notes);
+        let to = goes(&b, &own);
+        assert_eq!(to, Some(format!("/@rootfs{own}")), "{by_hand:?}");
     }
 }
 

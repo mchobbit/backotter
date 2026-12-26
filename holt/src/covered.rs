@@ -1153,10 +1153,11 @@ const STALE: [&str; 8] = [
     "/sys",
 ];
 
-/// Whether PATH is at or below one of those.
-pub(crate) fn is_stale(path: &str) -> bool {
-    let mut all = STALE.iter();
-    all.any(|d| path == *d || mounts::below(d, path))
+/// Whether PATH is at or below one of those, as a directory of what is mounted at
+/// ON.  (A disk's at /run/media/USB isn't.)
+pub(crate) fn is_stale(path: &str, on: &str) -> bool {
+    let is_in = |path: &str, dir: &str| path == dir || mounts::below(dir, path);
+    STALE.iter().any(|d| is_in(path, d) && is_in(d, on))
 }
 
 /// Those that `storage.mounts` leaves out though they have files of their own.
@@ -1202,7 +1203,7 @@ fn mounted_over(sys: &Sys, all: &[Mount], v: &Value, is_twice: bool) -> (Vec<Val
             continue;
         }
         let is_a_disks = !is_listed && !under[..i].iter().any(|b| mounts::is_layout_mount(b));
-        let is_stale = is_stale(&m.target);
+        let is_stale = is_stale(&m.target, "/");
         let is_unsure = is_stale || m.fstype == "autofs" || m.views_in(&m.target);
         let rest = from(&m.target, &below.target).unwrap_or(&m.target);
         let dir = below.root.trim_end_matches('/').to_string() + rest;

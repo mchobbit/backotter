@@ -287,18 +287,31 @@ impl Builder<'_> {
     /// USE=initramfs line in `boot.initramfs.evidence`) and `k` is its
     /// version.  With several, the dump can't tell whose it is: false.
     pub(super) fn gentoo_uki_initrd_kept(&self, k: &str) -> bool {
-        let at = |p: &[&str]| self.layout.str_at(p);
-        if at(&["boot", "initramfs", "installkernel", "layout"]) != Some("uki")
-            || !matches!(at(&["boot", "initramfs", "installkernel", "uki_generator"]), None | Some("" | "none"))
-            || at(&["boot", "initramfs", "generator"]) != Some("none")
-            || self.layout.v.at(&["boot", "gentoo", "generic_uki"]).and_then(Value::as_bool) != Some(true)
-            || at(&["boot", "loader", "name"]) != Some("systemd-boot")
-            || !self.layout.uefi()
-        {
-            return false;
-        }
-        let dist: Vec<&str> = self
-            .layout
+        let [pf] = self.gentoo_dist_kernels()[..] else { return false };
+        self.gentoo_keeps_ukis() && dist_kernel_is(pf, k) && self.esp_has_uki_for(k)
+    }
+
+    /// The refusal of /lib/modules/`k`/initrd when it stands only because
+    /// several distribution kernels are installed: `k` is one of them, with
+    /// its UKI on the ESP, but the dump doesn't say which has the generic
+    /// UKI.  None: refused for another reason.
+    pub(super) fn gentoo_uki_initrd_unclear(&self, k: &str) -> Option<String> {
+        let dist = self.gentoo_dist_kernels();
+        (dist.len() > 1
+            && self.gentoo_keeps_ukis()
+            && dist.iter().any(|pf| dist_kernel_is(pf, k))
+            && self.esp_has_uki_for(k))
+        .then(|| format!("Gentoo: kernel {k} has its initramfs at /lib/modules/{k}/initrd, and {} distribution kernels are installed ({}): the dump doesn't say which of them has the prebuilt generic UKI, so bko-holt load can't tell whether that initramfs belongs to it; remove the older kernel on the source (emerge --depclean) and dump again, or dump again with a bko-holt whose dump tells them apart (this one's doesn't)", dist.len(), dist.join(", ")))
+    }
+
+    fn esp_has_uki_for(&self, k: &str) -> bool {
+        self.esp_ukis().is_ok_and(|u| u.iter().any(|(p, _)| uki_is_for(p, k)))
+    }
+
+    /// The installed distribution kernels' packages (PF), from their
+    /// USE=initramfs lines in the dump's evidence.
+    fn gentoo_dist_kernels(&self) -> Vec<&str> {
+        self.layout
             .arr(&["boot", "initramfs", "evidence"])
             .iter()
             .filter_map(Value::as_str)
@@ -306,9 +319,66 @@ impl Builder<'_> {
                 e.strip_suffix(" is built with USE=initramfs")
                     .or_else(|| e.strip_suffix(" is built without USE=initramfs"))
             })
+            .collect()
+    }
+
+    /// Whether the source is one whose UKIs `gentoo_generic_uki` keeps.
+    fn gentoo_keeps_ukis(&self) -> bool {
+        let at = |p: &[&str]| self.layout.str_at(p);
+        at(&["boot", "initramfs", "installkernel", "layout"]) == Some("uki")
+            && matches!(at(&["boot", "initramfs", "installkernel", "uki_generator"]), None | Some("" | "none"))
+            && at(&["boot", "initramfs", "generator"]) == Some("none")
+            && self.layout.v.at(&["boot", "gentoo", "generic_uki"]).and_then(Value::as_bool) == Some(true)
+            && at(&["boot", "loader", "name"]) == Some("systemd-boot")
+            && self.layout.uefi()
+    }
+
+    /// Whether the UKI at `path` is the one installed distribution
+    /// kernel's, by a kernel the dump names (with an initramfs in
+    /// /lib/modules, or running).
+    fn is_the_generic_uki(&self, path: &str) -> bool {
+        let [pf] = self.gentoo_dist_kernels()[..] else { return false };
+        self.layout
+            .arr(&["boot", "initramfs", "lib_modules_initrd"])
+            .iter()
+            .filter_map(Value::as_str)
+            .chain(self.layout.str_at(&["os", "kernel_release"]))
+            .any(|k| dist_kernel_is(pf, k) && uki_is_for(path, k))
+    }
+
+    /// The notes on what the uki layout keeps (`ukis`: all of EFI/Linux's):
+    /// the generic UKI, if just one is named for the one installed
+    /// distribution kernel; then every other UKI and the kernels an earlier
+    /// bls layout left on the ESP, whose maker the dump doesn't tell.
+    fn gentoo_kept_notes(&mut self, ukis: &[&str]) {
+        let (mut generic, mut other): (Vec<&str>, Vec<&str>) = ukis.iter().partition(|p| self.is_the_generic_uki(p));
+        if generic.len() > 1 {
+            generic.clear();
+            other = ukis.to_vec();
+        }
+        let bls = self.layout.v.at(&["boot", "gentoo", "bls"]);
+        let esp = bls.and_then(|b| s(b, "esp")).unwrap_or_default();
+        let left: Vec<String> = bls
+            .and_then(|b| b.get("kernels"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|k| s(k, "linux"))
+            .map(|l| format!("{}{l}", esp.trim_end_matches('/')))
             .collect();
-        let [pf] = dist[..] else { return false };
-        dist_kernel_is(pf, k) && self.esp_ukis().is_ok_and(|u| u.iter().any(|(p, _)| uki_is_for(p, k)))
+        let mut notes = Vec::new();
+        if let [p] = generic[..] {
+            notes.push(format!("Gentoo: the prebuilt generic UKI ({p}) came back with the ESP as it was; nothing is remade, and systemd-boot finds it in EFI/Linux"));
+        }
+        let unknown = "came back with the ESP as they were, and nothing is remade; bko-holt can't tell what made them, and one made on the source machine may hold only that machine's drivers, so it may not boot on other hardware";
+        if !other.is_empty() {
+            let the = if generic.is_empty() { "the UKIs" } else { "the other UKIs" };
+            notes.push(format!("Gentoo: {the} in EFI/Linux ({}) {unknown}", other.join(", ")));
+        }
+        if !left.is_empty() {
+            notes.push(format!("Gentoo: the kernels systemd-boot's own entries name ({}), with any initramfs of theirs, {unknown}", left.join(", ")));
+        }
+        self.notes.extend(notes);
     }
 
     /// `layout=uki` with the prebuilt `generic-uki` (D7).
@@ -335,9 +405,9 @@ impl Builder<'_> {
             self.problems.push("Gentoo: installkernel's uki layout, but the dump found no UKI in an ESP's EFI/Linux".into());
             return Vec::new();
         }
-        self.notes.push(format!("Gentoo: the prebuilt generic UKIs ({}) came back with the ESP as they were; nothing is remade, and systemd-boot finds them in EFI/Linux", names.join(", ")));
+        self.gentoo_kept_notes(&names);
         let mut argv: Vec<&str> = vec!["sh", "-c", UKI_SIZES, "sh"];
         argv.extend(args.iter().map(String::as_str));
-        vec![Cmd::new(&argv).why("the restored generic UKIs, each with the dump's size")]
+        vec![Cmd::new(&argv).why("the restored UKIs, each with the dump's size")]
     }
 }

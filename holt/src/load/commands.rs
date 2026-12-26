@@ -16392,10 +16392,10 @@ impl Builder<'_> {
         {
             let k = k.as_str().unwrap_or_default();
             if self.gentoo_uki_initrd_kept(k) {
-                self.notes.push(format!("Gentoo: kernel {k}'s initramfs at /lib/modules/{k}/initrd is the generic one its package's install took out of the prebuilt UKI: it comes back from the backup as it was, and nothing is remade"));
+                self.notes.push(format!("Gentoo: kernel {k}'s initramfs at /lib/modules/{k}/initrd is what Gentoo's kernel install puts there with a prebuilt generic UKI: it came back from the backup as it was, and nothing is remade"));
                 continue;
             }
-            self.problems.push(format!("Gentoo: kernel {k} has its initramfs at /lib/modules/{k}/initrd, where bko-holt load doesn't make one"));
+            self.problems.push(self.gentoo_uki_initrd_unclear(k).unwrap_or_else(|| format!("Gentoo: kernel {k} has its initramfs at /lib/modules/{k}/initrd, where bko-holt load doesn't make one")));
         }
         // systemd-boot's layouts, bls and uki: the kernels on the ESP, not
         // in /boot (load/gentoo_bls.rs; the prebuilt generic-uki is the

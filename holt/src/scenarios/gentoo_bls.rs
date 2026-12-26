@@ -577,7 +577,7 @@ fn gentoo_uki_kept() {
     assert_eq!(lib_modules_initrd(&v), [KV]);
     assert!(b.problems.is_empty(), "{:?}", b.problems);
     assert!(
-        b.notes.iter().any(|n| n.starts_with(&format!("Gentoo: kernel {KV}'s initramfs at /lib/modules/{KV}/initrd is the generic one"))),
+        b.notes.iter().any(|n| n.starts_with(&format!("Gentoo: kernel {KV}'s initramfs at /lib/modules/{KV}/initrd is what Gentoo's kernel install puts there"))),
         "{:?}",
         b.notes
     );
@@ -599,10 +599,11 @@ fn gentoo_uki_kept() {
     assert!(bt.contains(&keep_etc_bootctl()), "{bt}");
     assert!(!bt.contains("dracut -") && !bt.contains("DRACUT") && !bt.contains("ukify") && !bt.contains("grub"), "{bt}");
     assert!(
-        b.notes.iter().any(|n| n.contains(&format!("generic UKIs (/efi/EFI/Linux/{MID}-{KV}.efi) came back with the ESP"))),
+        b.notes.iter().any(|n| n.contains(&format!("prebuilt generic UKI (/efi/EFI/Linux/{MID}-{KV}.efi) came back with the ESP"))),
         "{:?}",
         b.notes
     );
+    assert!(!b.notes.iter().any(|n| n.contains("can't tell what made them")), "{:?}", b.notes);
 }
 
 fn lib_modules_initrd(v: &Value) -> Vec<&str> {
@@ -709,9 +710,79 @@ fn gentoo_uki_initrd_refusals() {
     gentoo_packages(&t, &[("sys-kernel", "gentoo-kernel-bin-6.12.60", "abi_x86_64 amd64 kernel_linux")]);
     t.file(&format!("/usr/lib/modules/{KV_OLD}/initrd"), "i")
         .file(&format!("/efi/EFI/Linux/{MID}-{KV_OLD}.efi"), vec![8u8; 512]);
-    let mut p = plan(&t, |_| {}).1.problems;
+    // Nor a hand-made kernel's, which keeps the plain refusal.
+    t.file("/usr/lib/modules/6.1.9-mine/initrd", "i")
+        .file(&format!("/efi/EFI/Linux/{MID}-6.1.9-mine.efi"), vec![8u8; 512]);
+    let b = plan(&t, |_| {}).1;
+    let mut p = b.problems;
     p.sort();
-    assert_eq!(p, [initrd_refusal(KV_OLD), initrd_refusal(KV)]);
+    let unclear = |k: &str| {
+        format!("Gentoo: kernel {k} has its initramfs at /lib/modules/{k}/initrd, and 2 distribution kernels are installed (gentoo-kernel-bin-6.12.60, gentoo-kernel-bin-6.18.65): the dump doesn't say which of them has the prebuilt generic UKI, so bko-holt load can't tell whether that initramfs belongs to it; remove the older kernel on the source (emerge --depclean) and dump again, or dump again with a bko-holt whose dump tells them apart (this one's doesn't)")
+    };
+    assert_eq!(p, [initrd_refusal("6.1.9-mine"), unclear(KV_OLD), unclear(KV)]);
+    // Nor is any of their UKIs called the generic one.
+    assert!(!b.notes.iter().any(|n| n.contains("the prebuilt generic UKI (")), "{:?}", b.notes);
+    // Another reason to refuse as well: the plain refusal.
+    let p = plan(&t, |v| v.at_mut(&["boot", "loader"]).unwrap().put("name", "grub")).1.problems;
+    assert!(p.contains(&initrd_refusal(KV)) && p.contains(&initrd_refusal(KV_OLD)), "{p:?}");
+}
+
+/// The evidence's other wording: the package built with USE=initramfs too.
+#[test]
+fn gentoo_uki_with_use_initramfs() {
+    let t = gentoo_sdboot(true);
+    gentoo_packages(&t, &[("sys-kernel", "gentoo-kernel-bin-6.18.65", "abi_x86_64 amd64 generic-uki initramfs kernel_linux")]);
+    let (v, b) = plan(&t, |_| {});
+    let line = "gentoo-kernel-bin-6.18.65 is built with USE=initramfs";
+    assert!(arr(&v, &["boot", "initramfs", "evidence"]).iter().any(|e| e.as_str() == Some(line)));
+    assert_eq!(b.problems, Vec::<String>::new());
+    assert!(b.notes.iter().any(|n| n.contains("the prebuilt generic UKI (")), "{:?}", b.notes);
+}
+
+/// What else the ESP holds is kept and size-checked as before, but not
+/// called generic: a second kernel's hand-made UKI (no initramfs of it in
+/// /lib/modules), a second UKI named for the package's kernel, and a kernel
+/// an earlier bls layout left.
+#[test]
+fn gentoo_uki_other_kernels_noted() {
+    let unknown = "came back with the ESP as they were, and nothing is remade; bko-holt can't tell what made them, and one made on the source machine may hold only that machine's drivers, so it may not boot on other hardware";
+    let own = format!("/efi/EFI/Linux/{MID}-{KV}.efi");
+    let generic = format!("Gentoo: the prebuilt generic UKI ({own}) came back with the ESP as it was; nothing is remade, and systemd-boot finds it in EFI/Linux");
+    let hand = "/efi/EFI/Linux/custom-6.1.9-mine.efi";
+    let t = gentoo_sdboot(true);
+    t.file(hand, vec![8u8; 512]);
+    let (v, b) = plan(&t, |_| {});
+    assert_eq!(lib_modules_initrd(&v), [KV]);
+    assert_eq!(b.problems, Vec::<String>::new());
+    assert!(b.notes.contains(&generic), "{:?}", b.notes);
+    assert!(b.notes.contains(&format!("Gentoo: the other UKIs in EFI/Linux ({hand}) {unknown}")), "{:?}", b.notes);
+    let bt = boot_stage(&b);
+    assert!(bt.contains(&format!("/mnt/bko-target{own} 4096")) && bt.contains(&format!("/mnt/bko-target{hand} 512")), "{bt}");
+
+    let t = gentoo_sdboot(true);
+    let second = format!("/efi/EFI/Linux/custom-{KV}.efi");
+    t.file(&second, vec![8u8; 512]);
+    let b = plan(&t, |_| {}).1;
+    assert_eq!(b.problems, Vec::<String>::new());
+    assert!(!b.notes.iter().any(|n| n.contains("the prebuilt generic UKI (")), "{:?}", b.notes);
+    let n = b.notes.iter().find(|n| n.starts_with("Gentoo: the UKIs in EFI/Linux (")).expect("the note");
+    assert!(n.contains(&own) && n.contains(&second) && n.ends_with(unknown), "{n}");
+
+    let t = gentoo_sdboot(true);
+    t.file(&format!("/efi/{MID}/{KV_OLD}/linux"), "k")
+        .file(&format!("/efi/{MID}/{KV_OLD}/initrd"), "i")
+        .file(
+            &format!("/efi/loader/entries/{MID}-{KV_OLD}.conf"),
+            format!("title Gentoo Linux\nversion {KV_OLD}\nlinux /{MID}/{KV_OLD}/linux\ninitrd /{MID}/{KV_OLD}/initrd\n"),
+        );
+    let b = plan(&t, |_| {}).1;
+    assert_eq!(b.problems, Vec::<String>::new());
+    assert!(b.notes.contains(&generic), "{:?}", b.notes);
+    assert!(
+        b.notes.contains(&format!("Gentoo: the kernels systemd-boot's own entries name (/efi/{MID}/{KV_OLD}/linux), with any initramfs of theirs, {unknown}")),
+        "{:?}",
+        b.notes
+    );
 }
 
 /// GF8's refusals: dracut's and ukify's UKIs (host-only), a kernel not

@@ -383,7 +383,11 @@ nothing is pushed until the user says so.
   UKI: the `uki` layout, no generator, systemd-boot, K's UKI in the ESP's
   `EFI/Linux`. `boot.gentoo.generic_uki` doesn't name the kernel, so K must
   be the only installed distribution kernel's version. With two installed,
-  the dump can't tell whose UKI is the generic one, and load still refuses.
+  the dump can't tell whose UKI is the generic one, and load still refuses,
+  naming them and the way out. Only that one kernel's UKI is called generic
+  in the plan's notes; any other in `EFI/Linux`, and kernels an earlier
+  `bls` layout left, are kept with a note that they may not boot on other
+  hardware.
 - **split-usr:** 23.0 profiles are merged-usr. Refused at plan time by GF1.
 - **musl:** the wiki still calls the profiles experimental, and Void and
   Chimera cover musl. A note, no guest.

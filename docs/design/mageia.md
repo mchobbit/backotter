@@ -913,14 +913,12 @@ FAIL, working on the SSD (`HT_RAM=0`).
   D is 6 (the estimate was 8) and M stays 4. It has no RAM-disk run yet.
 - The corpus has its dump and golden plan (`holt/tests/corpus/README.md`), and
   its line in `holds.json` is gone.
-- **Still owed: `ht_always` in `ht1.sh`.** The run printed "the restored disk
-  booted through the source's NVRAM entry", so `mageia10` in that row must
-  become `mageia10(-luks)?`. `ht1.sh` wasn't edited, because that makes every
-  HoltTest cell due. Until it is, `test_ht1_quiet.py`'s
-  `test_each_guest_is_in_the_rows_its_dump_asks_for` fails for this one guest
-  and row: a guest with a dump has no exception there that is true of it.
-  Make the edit with the next change to `ht1.sh` (the user, 2026-12-26); this
-  branch, `feat/mageia10-luks`, stays unmerged until then.
+- **`ht_always` in `ht1.sh`: done 2026-12-26.** The run printed "the restored
+  disk booted through the source's NVRAM entry", so `mageia10` in that row is
+  now `mageia10(-luks)?`, and `test_ht1_quiet.py` passes for this guest from
+  its dump, with no exception. An edit of `ht1.sh` makes every HoltTest cell
+  due; the user agreed to it now, as `ht1.sh` had changed on `main` that day
+  already and 120 of the 144 cells were due there anyway.
 
 ## Left for the Mac (2026-12-26)
 

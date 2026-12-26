@@ -774,6 +774,7 @@ fn read_again(paths: &[&str]) -> String {
 // --- JSON --------------------------------------------------------------------
 
 impl Table {
+    /// The boot code of its MBR, a GPT's protective one included.
     pub fn boot_code(&self) -> &[u8] {
         match self {
             Self::Gpt { pmbr, .. } => &pmbr.boot_code,
@@ -783,6 +784,7 @@ impl Table {
 
     /// (number, start LBA, sectors) of each partition, in order.
     pub fn extents(&self) -> Vec<(u32, u64, u64)> {
+        // autoreviewed: original kept
         match self {
             Self::Gpt { gpt, .. } => gpt
                 .parts
@@ -800,54 +802,9 @@ impl Table {
     /// The JSON of the table itself; its partitions come out separately
     /// through `partition_json`, merged with what the kernel sees.
     pub fn header_json(&self, ss: u64, total_sectors: u64) -> Value {
+        // autorewritten
         match self {
-            Self::Gpt { pmbr, gpt } => {
-                let hybrid: Vec<&MbrPart> = pmbr.parts.iter().filter(|p| p.ptype != 0xee).collect();
-                // One 0xEE entry in slot 1, as sfdisk writes it: load writes
-                // no entry of its own, so no CHS bytes are recorded.
-                let plain =
-                    matches!(pmbr.parts.as_slice(), [p] if p.ptype == 0xee && p.number == 1);
-                let mut problems = pmbr.problems.clone();
-                problems.extend(gpt.problems.iter().cloned());
-                Obj::new()
-                    .set("type", "gpt")
-                    .set("sector_size", ss)
-                    .set("disk_guid", &gpt.disk_guid)
-                    .set(
-                        "revision",
-                        format!("{}.{}", gpt.revision >> 16, gpt.revision & 0xffff),
-                    )
-                    .set("header_size", gpt.header_size)
-                    .set("first_usable_lba", gpt.first_usable_lba)
-                    .set("last_usable_lba", gpt.last_usable_lba)
-                    .set("entries_lba", gpt.entries_lba)
-                    .set("entry_count", gpt.entry_count)
-                    .set("entry_size", gpt.entry_size)
-                    .set("primary_header_ok", gpt.primary_ok)
-                    .set("backup_header", gpt.backup.as_str())
-                    .set("backup_lba", gpt.backup_lba)
-                    // false when the disk is bigger than the table thinks: an
-                    // image written to a bigger disk, or a grown VM disk.
-                    .set(
-                        "backup_at_end",
-                        gpt.backup_lba.checked_add(1) == Some(total_sectors),
-                    )
-                    .set(
-                        "protective_mbr",
-                        Obj::new()
-                            .set("present", pmbr.parts.iter().any(|p| p.ptype == 0xee))
-                            .set("hybrid", !hybrid.is_empty())
-                            .set(
-                                "entries",
-                                pmbr.parts
-                                    .iter()
-                                    .map(|p| pmbr_part_json(p, ss, pmbr.disk_signature, plain))
-                                    .collect::<Vec<_>>(),
-                            ),
-                    )
-                    .set("problems", problems)
-                    .build()
-            }
+            Self::Gpt { pmbr, gpt } => gpt_header_json(pmbr, gpt, ss, total_sectors),
             Self::Mbr(m) => Obj::new()
                 .set("type", "dos")
                 .set("sector_size", ss)
@@ -857,8 +814,9 @@ impl Table {
         }
     }
 
-    /// JSON for partition `number` as the table has it.
+    /// JSON for partition NUMBER as the table has it.
     pub fn partition_json(&self, number: u32, ss: u64) -> Option<Obj> {
+        // autoreviewed: original kept
         match self {
             Self::Gpt { gpt, .. } => gpt
                 .parts
@@ -874,7 +832,58 @@ impl Table {
     }
 }
 
+fn gpt_header_json(pmbr: &Mbr, gpt: &Gpt, ss: u64, total_sectors: u64) -> Value {
+    // autorewritten
+    let (major, minor) = (gpt.revision >> 16, gpt.revision & 0xffff);
+    // false when the disk is bigger than the table thinks: an image written
+    // to a bigger disk, or a grown VM disk.
+    let backup_at_end = gpt.backup_lba.checked_add(1) == Some(total_sectors);
+    Obj::new()
+        .set("type", "gpt")
+        .set("sector_size", ss)
+        .set("disk_guid", &gpt.disk_guid)
+        .set("revision", format!("{major}.{minor}"))
+        .set("header_size", gpt.header_size)
+        .set("first_usable_lba", gpt.first_usable_lba)
+        .set("last_usable_lba", gpt.last_usable_lba)
+        .set("entries_lba", gpt.entries_lba)
+        .set("entry_count", gpt.entry_count)
+        .set("entry_size", gpt.entry_size)
+        .set("primary_header_ok", gpt.primary_ok)
+        .set("backup_header", gpt.backup.as_str())
+        .set("backup_lba", gpt.backup_lba)
+        .set("backup_at_end", backup_at_end)
+        .set("protective_mbr", pmbr_json(pmbr, ss))
+        .set(
+            "problems",
+            [pmbr.problems.as_slice(), &gpt.problems].concat(),
+        )
+        .build()
+}
+
+/// A GPT's protective MBR; a hybrid one also has entries that aren't 0xEE.
+fn pmbr_json(pmbr: &Mbr, ss: u64) -> Obj {
+    // autorewritten
+    // One 0xEE entry, in slot 1, is sfdisk's to write: load writes no entry
+    // of its own then, so the CHS bytes are left out.
+    let plain = matches!(pmbr.parts.as_slice(), [p] if p.ptype == 0xee && p.number == 1);
+    let entry = |p| {
+        if plain {
+            mbr_part_obj(p, ss, pmbr.disk_signature).build()
+        } else {
+            entry_json(p, ss, pmbr.disk_signature)
+        }
+    };
+    let entries: Vec<Value> = pmbr.parts.iter().map(entry).collect();
+    Obj::new()
+        .set("present", pmbr.parts.iter().any(|p| p.ptype == 0xee))
+        .set("hybrid", pmbr.parts.iter().any(|p| p.ptype != 0xee))
+        .set("entries", entries)
+}
+
+/// Partition P of the MBR whose disk signature is SIG.
 fn mbr_part_obj(p: &MbrPart, ss: u64, sig: u32) -> Obj {
+    // autoreviewed: original kept
     Obj::new()
         .set("number", p.number)
         .set("start_lba", p.start)
@@ -890,28 +899,14 @@ fn mbr_part_obj(p: &MbrPart, ss: u64, sig: u32) -> Obj {
         .set("uuid", format!("{sig:08x}-{:02x}", p.number))
 }
 
-/// An entry of a GPT's protective (or hybrid) MBR: as an MBR's, and,
-/// unless the MBR is PLAIN (one 0xEE entry, in slot 1), with its CHS
-/// bytes as on disk (six hex digits each, in the entry's byte order),
-/// which load writes back with the rest of the entry (audit cmds-4, fit-1:
-/// load/biosboot.rs `hybrid_mbr`).  A plain one is sfdisk's to write.
-fn pmbr_part_json(p: &MbrPart, ss: u64, sig: u32, plain: bool) -> Value {
-    let o = mbr_part_obj(p, ss, sig);
-    if plain {
-        return o.build();
-    }
-    with_chs(o, p)
-}
-
-/// The MBR entry P with its CHS bytes, for load to write back as it is.
+/// The MBR entry P with its CHS bytes as on disk (six hex digits each, in
+/// the entry's byte order), for load to write back with the rest of it
+/// (audit cmds-4, fit-1: load/biosboot.rs `hybrid_mbr`).
 pub(crate) fn entry_json(p: &MbrPart, ss: u64, sig: u32) -> Value {
-    with_chs(mbr_part_obj(p, ss, sig), p)
-}
-
-fn with_chs(o: Obj, p: &MbrPart) -> Value {
-    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-    o.set("chs_start", hex(&p.chs[..3]))
-        .set("chs_end", hex(&p.chs[3..]))
+    let (first_sector, last_sector) = p.chs.split_at(3);
+    mbr_part_obj(p, ss, sig)
+        .set("chs_start", crate::bytes::hex(first_sector))
+        .set("chs_end", crate::bytes::hex(last_sector))
         .build()
 }
 
@@ -923,14 +918,15 @@ fn gpt_sectors(p: &GptPart) -> u64 {
 }
 
 fn gpt_part_json(p: &GptPart, ss: u64) -> Obj {
+    // autorewritten
     let sectors = gpt_sectors(p);
-    // Saturating for the same reason: a first_lba past u64::MAX / ss
-    // (RustAudit1 H9-06).
     Obj::new()
         .set("number", p.number)
         .set("start_lba", p.first_lba)
         .set("end_lba", p.last_lba)
         .set("sectors", sectors)
+        // Saturating as in `gpt_sectors`: a first_lba may be past
+        // u64::MAX / ss (RustAudit1 H9-06).
         .set("start_bytes", p.first_lba.saturating_mul(ss))
         .set("size_bytes", sectors.saturating_mul(ss))
         .set("type", &p.type_guid)
@@ -946,44 +942,27 @@ fn gpt_part_json(p: &GptPart, ss: u64) -> Obj {
         )
 }
 
+/// The names of the bits set in the GPT attributes A, lowest first; `bitN`
+/// for those without a name.
 pub fn gpt_attribute_flags(a: u64, type_guid: &str) -> Vec<String> {
-    let mut v = Vec::new();
-    if a & 1 != 0 {
-        v.push("required".to_string());
-    }
-    if a & 2 != 0 {
-        v.push("no_block_io_protocol".to_string());
-    }
-    if a & 4 != 0 {
-        v.push("legacy_bios_bootable".to_string());
-    }
-    for bit in 3..48 {
-        if a & (1 << bit) != 0 {
-            v.push(format!("bit{bit}"));
-        }
-    }
+    // autorewritten
     // Bits 48-63 belong to the partition type.  Microsoft basic data and the
     // Linux types of the Discoverable Partitions Specification share these.
-    let named = type_guid == MS_BASIC_DATA
-        || gpt_type_name(type_guid).is_some_and(|n| n.starts_with("Linux"));
-    for bit in 48..64 {
-        if a & (1 << bit) == 0 {
-            continue;
-        }
-        let name = match bit {
-            59 if named => "grow_file_system",
-            60 if named => "read_only",
-            62 if named => "hidden",
-            63 if named => "no_automount",
-            _ => "",
-        };
-        v.push(if name.is_empty() {
-            format!("bit{bit}")
-        } else {
-            name.to_string()
-        });
-    }
-    v
+    let shares_names = type_guid == MS_BASIC_DATA
+        || gpt_type_name(type_guid).is_some_and(|name| name.starts_with("Linux"));
+    (0..64)
+        .filter(|bit| a & (1 << bit) != 0)
+        .map(|bit| match bit {
+            0 => "required".into(),
+            1 => "no_block_io_protocol".into(),
+            2 => "legacy_bios_bootable".into(),
+            59 if shares_names => "grow_file_system".into(),
+            60 if shares_names => "read_only".into(),
+            62 if shares_names => "hidden".into(),
+            63 if shares_names => "no_automount".into(),
+            _ => format!("bit{bit}"),
+        })
+        .collect()
 }
 
 // --- Partition types ---------------------------------------------------------

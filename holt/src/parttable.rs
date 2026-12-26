@@ -967,71 +967,54 @@ pub fn gpt_attribute_flags(a: u64, type_guid: &str) -> Vec<String> {
 
 // --- Partition types ---------------------------------------------------------
 
+/// EFI system partition.
 pub const ESP: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+/// Where GRUB keeps its core image on a GPT disk that boots by BIOS.
 pub const BIOS_BOOT: &str = "21686148-6449-6e6f-744e-656564454649";
+/// Extended boot loader partition: /boot, next to an ESP.
 pub const XBOOTLDR: &str = "bc13c2ff-59e6-4262-a352-b275fd6f7172";
 pub const MS_BASIC_DATA: &str = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
 
 /// GPT and MBR types of partitions that hold nothing to back up, so nothing
-/// recognised on one is as it should be: BIOS boot and PReP (the boot
-/// loader's, which load installs again), Microsoft reserved, the small one
-/// ZFS puts last on a disk it is given whole, swap, an MBR's extended ones.
+/// recognised on one is as it should be.
 pub const NOTHING_TO_BACK_UP: &[&str] = &[
+    // The boot loader's, which load installs again: BIOS boot, PReP.
     BIOS_BOOT,
     "9e1a2d38-c612-4316-aa26-8b49521e5a8b",
     "0x41",
+    // Microsoft reserved.
     "e3c9e316-0b5c-4db8-817d-f92df00215ae",
+    // The small one ZFS puts last on a disk it is given whole.
     "6a945a3b-1dd2-11b2-99a6-080020736631",
-    // Linux's, FreeBSD's, NetBSD's and Solaris's swap.
+    // Swap: Linux's (GPT, MBR), FreeBSD's, NetBSD's and Solaris's.
     "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f",
     "0x82",
     "516e7cb5-6ecf-11d6-8ff8-00022d09712b",
     "49f48d32-b10e-11dc-b99b-0019d1879648",
     "6a87c46f-1dd2-11b2-99a6-080020736631",
+    // An MBR's extended partitions.
     "0x05",
     "0x0f",
     "0x85",
 ];
 
+/// GPT partition types and their names.
+#[rustfmt::skip] // one type a line
 const GPT_TYPES: &[(&str, &str)] = &[
     (ESP, "EFI System"),
     (BIOS_BOOT, "BIOS boot"),
     ("0fc63daf-8483-4772-8e79-3d69d8477de4", "Linux filesystem"),
-    (
-        "4f68bce3-e8cd-4db1-96e7-fbcaf984b709",
-        "Linux root (x86-64)",
-    ),
+    ("4f68bce3-e8cd-4db1-96e7-fbcaf984b709", "Linux root (x86-64)"),
     ("44479540-f297-41b2-9af7-d131d5f0458a", "Linux root (x86)"),
-    (
-        "b921b045-1df0-41c3-af44-4c6f280d3fae",
-        "Linux root (ARM-64)",
-    ),
-    (
-        "8484680c-9521-48c6-9c11-b0720656f69e",
-        "Linux /usr (x86-64)",
-    ),
-    (
-        "b0e01050-ee5f-4390-949a-9101b17104e9",
-        "Linux /usr (ARM-64)",
-    ),
+    ("b921b045-1df0-41c3-af44-4c6f280d3fae", "Linux root (ARM-64)"),
+    ("8484680c-9521-48c6-9c11-b0720656f69e", "Linux /usr (x86-64)"),
+    ("b0e01050-ee5f-4390-949a-9101b17104e9", "Linux /usr (ARM-64)"),
     // The DPS's /usr verity and signature partitions (GNOME OS's A/B
     // slots: docs/design/gnome-os.md).
-    (
-        "77ff5f63-e7b6-4633-acf4-1565b864c0e6",
-        "Linux /usr verity (x86-64)",
-    ),
-    (
-        "e7bb33fb-06cf-4e81-8273-e543b413e2e2",
-        "Linux /usr verity signature (x86-64)",
-    ),
-    (
-        "6e11a4e7-fbca-4ded-b9e9-e1a512bb664e",
-        "Linux /usr verity (ARM-64)",
-    ),
-    (
-        "c23ce4ff-44bd-4b00-b2d4-b41b3419e02a",
-        "Linux /usr verity signature (ARM-64)",
-    ),
+    ("77ff5f63-e7b6-4633-acf4-1565b864c0e6", "Linux /usr verity (x86-64)"),
+    ("e7bb33fb-06cf-4e81-8273-e543b413e2e2", "Linux /usr verity signature (x86-64)"),
+    ("6e11a4e7-fbca-4ded-b9e9-e1a512bb664e", "Linux /usr verity (ARM-64)"),
+    ("c23ce4ff-44bd-4b00-b2d4-b41b3419e02a", "Linux /usr verity signature (ARM-64)"),
     ("0657fd6d-a4ab-43c4-84e5-0933c84b4f4f", "Linux swap"),
     ("e6d6d379-f507-44c2-a23c-238f2a3df928", "Linux LVM"),
     ("a19d880f-05fc-4d3b-a006-743f0f84911e", "Linux RAID"),
@@ -1044,24 +1027,15 @@ const GPT_TYPES: &[(&str, &str)] = &[
     ("773f91ef-66d4-49b5-bd83-d683bf40ad16", "Linux user's home"),
     (XBOOTLDR, "Linux extended boot"),
     ("8da63339-0007-60c0-c436-083ac8230908", "Linux reserved"),
-    (
-        "6a898cc3-1dd2-11b2-99a6-080020736631",
-        "Solaris /usr & Apple ZFS",
-    ),
+    ("6a898cc3-1dd2-11b2-99a6-080020736631", "Solaris /usr & Apple ZFS"),
     ("6a82cb45-1dd2-11b2-99a6-080020736631", "Solaris boot"),
     ("6a85cf4d-1dd2-11b2-99a6-080020736631", "Solaris root"),
     ("6a87c46f-1dd2-11b2-99a6-080020736631", "Solaris swap"),
     ("6a945a3b-1dd2-11b2-99a6-080020736631", "Solaris reserved 1"),
     ("e3c9e316-0b5c-4db8-817d-f92df00215ae", "Microsoft reserved"),
     (MS_BASIC_DATA, "Microsoft basic data"),
-    (
-        "de94bba4-06d1-4d40-a16a-bfd50179d6ac",
-        "Windows recovery environment",
-    ),
-    (
-        "5808c8aa-7e8f-42e0-85d2-e1e90434cfb3",
-        "Microsoft LDM metadata",
-    ),
+    ("de94bba4-06d1-4d40-a16a-bfd50179d6ac", "Windows recovery environment"),
+    ("5808c8aa-7e8f-42e0-85d2-e1e90434cfb3", "Microsoft LDM metadata"),
     ("af9b60a0-1431-4f62-bc68-3311714a69ad", "Microsoft LDM data"),
     ("48465300-0000-11aa-aa11-00306543ecac", "Apple HFS/HFS+"),
     ("7c3457ef-0000-11aa-aa11-00306543ecac", "Apple APFS"),
@@ -1073,10 +1047,7 @@ const GPT_TYPES: &[(&str, &str)] = &[
     ("516e7cba-6ecf-11d6-8ff8-00022d09712b", "FreeBSD ZFS"),
     ("824cc7a0-36a8-11e3-890a-952519ad3f61", "OpenBSD data"),
     ("49f48d5a-b10e-11dc-b99b-0019d1879648", "NetBSD FFS"),
-    (
-        "2db519c4-b10f-11dc-b99b-0019d1879648",
-        "NetBSD concatenated",
-    ),
+    ("2db519c4-b10f-11dc-b99b-0019d1879648", "NetBSD concatenated"),
     ("cef5a9ad-73bc-4601-89f3-cdeeeee321a1", "QNX6 file system"),
     ("42465331-3ba3-10f1-802a-4861696b7521", "Haiku BFS"),
     ("9d275380-40ad-11db-bf97-000c2911d1b8", "VMware VMFS"),
@@ -1084,11 +1055,17 @@ const GPT_TYPES: &[(&str, &str)] = &[
     ("3cb8e202-3b7e-47dd-8a3c-7ff2a13cfcec", "ChromeOS root fs"),
 ];
 
+/// The name of GPT partition type G, a GUID in lower case.
 pub fn gpt_type_name(g: &str) -> Option<&'static str> {
-    GPT_TYPES.iter().find(|(k, _)| *k == g).map(|(_, v)| *v)
+    GPT_TYPES
+        .iter()
+        .find(|(guid, _)| *guid == g)
+        .map(|(_, name)| *name)
 }
 
+/// The name of MBR partition type T.
 pub fn mbr_type_name(t: u8) -> Option<&'static str> {
+    // autorewritten
     Some(match t {
         0x01 => "FAT12",
         0x04 => "FAT16 <32M",
@@ -1113,8 +1090,7 @@ pub fn mbr_type_name(t: u8) -> Option<&'static str> {
         0x83 => "Linux",
         0x84 => "OS/2 hidden or Intel hibernation",
         0x85 => "Linux extended",
-        0x86 => "NTFS volume set",
-        0x87 => "NTFS volume set",
+        0x86 | 0x87 => "NTFS volume set",
         0x88 => "Linux plaintext",
         0x8e => "Linux LVM",
         0x96 => "ISO9660",

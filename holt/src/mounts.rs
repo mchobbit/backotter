@@ -28,23 +28,37 @@ pub fn unescape(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// The value of the option K (`subvol=`) in OPTS, fstab's options without their
-/// escapes, as mount has it: the last one's, without the quotes that it may be
-/// in, where a comma is part of it.  An option whose quote isn't closed is none,
-/// nor is any after it.
-pub(crate) fn last_value<'a>(opts: &'a str, k: &str) -> Option<&'a str> {
+/// The options in OPTS, fstab's without their escapes, as mount splits them: a
+/// comma in quotes is part of its option.  Apart, one whose quote isn't closed,
+/// with all that is after it: to mount it is none.
+pub(crate) fn split_options(opts: &str) -> (Vec<&str>, Option<&str>) {
     let mut quoted = false;
     let ends = |c: char| {
         quoted ^= c == '"';
         c == ',' && !quoted
     };
     let mut all: Vec<&str> = opts.split(ends).collect();
-    if quoted {
-        all.pop();
-    }
+    let open = if quoted { all.pop() } else { None };
+    (all, open)
+}
+
+/// The value of the option K (`subvol=`) in OPTS, as `split_options` takes them:
+/// the last one's, without the quotes that it may be in.
+pub(crate) fn last_value<'a>(opts: &'a str, k: &str) -> Option<&'a str> {
+    let (all, _) = split_options(opts);
     let last = all.iter().rev().find_map(|o| o.strip_prefix(k))?;
     let bare = last.strip_prefix('"').and_then(|x| x.strip_suffix('"'));
     Some(bare.unwrap_or(last))
+}
+
+/// The subvolume in OPTS, a btrfs mount's options as the kernel has them, with
+/// its escapes: that is the last of them, and older kernels escape no comma in
+/// it.
+pub(crate) fn kernel_subvol(opts: &str) -> Option<&str> {
+    match opts.strip_prefix("subvol=") {
+        None => opts.split_once(",subvol=").map(|(_, sv)| sv),
+        only => only,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -293,19 +307,17 @@ pub fn alias_of<'a>(m: &Mount, mounts: &[&'a Mount]) -> Option<&'a Mount> {
 }
 
 impl Mount {
-    /// The btrfs subvolume (subvol=) of a btrfs mount.
+    /// The btrfs subvolume (subvol=) of a btrfs mount, as the kernel writes it
+    /// (`covered::bare`).
     pub fn btrfs_subvol(&self) -> Option<String> {
-        self.super_options
-            .split(',')
-            .find_map(|o| o.strip_prefix("subvol="))
-            .map(str::to_string)
+        kernel_subvol(&self.super_options).map(str::to_string)
     }
     /// Whether a btrfs mount shows a subvolume's own root (FSROOT is its
     /// subvol=), not a directory inside it.  A mount without subvol= (older
     /// kernels) counts as one.
     pub fn is_subvolume_root(&self) -> bool {
         match self.btrfs_subvol() {
-            Some(sv) => sv.trim_matches('/') == self.root.trim_matches('/'),
+            Some(sv) => crate::covered::bare(&sv) == self.root.trim_matches('/'),
             None => true,
         }
     }
@@ -792,6 +804,19 @@ pub fn parse_mdadm_conf(text: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The end of the kernel's options, whatever is in it.
+    #[test]
+    fn kernel_subvol_is_the_rest() {
+        for (opts, sv) in [
+            ("rw,subvolid=256,subvol=/a,b", Some("/a,b")),
+            ("rw,subvol=/a\\040b,subvol=c", Some("/a\\040b,subvol=c")),
+            ("subvol=/", Some("/")),
+            ("rw,subvolid=5", None),
+        ] {
+            assert_eq!(kernel_subvol(opts), sv, "{opts}");
+        }
+    }
 
     /// As mount 2.41.5 has them.
     #[test]

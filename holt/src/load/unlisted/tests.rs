@@ -358,8 +358,10 @@ fn mounted_twice_is_restored_once() {
         "{:?}",
         b.notes
     );
-    // Something mounted below the second: it can't be left out, so the
-    // filesystem's files go there too, said.
+    // Something mounted below the second, and a dump that doesn't tell whether
+    // it has files that the first hid: none is left out, so the filesystem's
+    // files go there too, said.
+    let mut on_efi = v.clone();
     with_p4(&mut v);
     mounted(&mut v, "/srv/debian/data", "nvme0n1p4", "ext4", "/", "rw");
     let b = neon_plan(&v);
@@ -372,13 +374,35 @@ fn mounted_twice_is_restored_once() {
         "{:?}",
         mounts(&b)
     );
-    assert!(
-        b.notes
-            .iter()
-            .any(|n| n.ends_with("since /srv/debian/data is mounted below it")),
-        "{:?}",
-        b.notes
-    );
+    let why = "since /mnt/debian may not have all of them: the dump, one of an older bko-holt, doesn't tell. That copy takes space on the target, but it may have files that are nowhere else";
+    assert!(b.notes.iter().any(|n| n.ends_with(why)), "{:?}", b.notes);
+    // A dump that does: only what is mounted below goes there.
+    with_p4(&mut on_efi);
+    mounted(&mut on_efi, "/efi/data", "nvme0n1p4", "ext4", "/", "rw");
+    for (mut v, first, second, its) in [
+        (v, "/mnt/debian", "/srv/debian", "ext4 on nvme0n1p3"),
+        (on_efi, "/boot/efi", "/efi", "vfat on nvme0n1p1"),
+    ] {
+        recorded(&mut v);
+        let b = neon_plan(&v);
+        let r = text(b.stage(Stage::Restore));
+        let globs = format!("!{second}/**\n{second}/data/**\n{second}/data\n");
+        assert!(r.contains(&globs) && r.contains("\n**\n"), "{r}");
+        let below = format!(" /dev/nvme0n1p4 /mnt/bko-target{second}/data");
+        let ms = mounts(&b);
+        assert!(ms.iter().any(|m| m.ends_with(&below)), "{ms:?}");
+        let said = format!(
+            "the {its} was mounted at {first} and at {second} when backed up: its files are restored at {first} only, and what the backup has under {second} is left out, but for what was mounted below it, at {second}/data (the restored system mounts it again where it wants it)"
+        );
+        assert!(b.notes.contains(&said), "{:?}", b.notes);
+    }
+}
+
+/// Makes V a dump that says what it had hidden, if anything.
+fn recorded(v: &mut Value) {
+    let storage = v.at_mut(&["storage"]).unwrap();
+    storage.put(covered::RECORDED, true);
+    storage.put(covered::ONLY_SEEN_AT, Vec::<Value>::new());
 }
 
 /// A FAT mounted by hand: the options of its source mount that decide the
@@ -1285,8 +1309,7 @@ fn a_nested_subvolume_that_was_hidden_above_its_own_place() {
     // `mount --move` brought it there since: a newer dump says that of no mount
     // that it was hidden.
     let mut moved = old;
-    let storage = moved.at_mut(&["storage"]).unwrap();
-    storage.put(covered::RECORDED, true);
+    recorded(&mut moved);
     let b = vda_plan(&moved);
     let r = text(b.stage(Stage::Restore));
     assert!(!r.contains("!/var/www"), "{r}");
@@ -1307,6 +1330,15 @@ fn a_subvolume_that_a_mount_below_it_shows() {
     let is_its = |m: &String| m.ends_with(" /mnt/bko-target/srv");
     assert!(!ms.iter().any(is_its), "{ms:?}");
     let said = "at /srv when backed up: restored at /srv/top/@data, and its files at /srv go into";
+    assert!(b.notes.iter().any(|n| n.contains(said)), "{:?}", b.notes);
+    // Where the dump tells that nothing of it was hidden there: only there.
+    recorded(&mut v);
+    let b = vda_plan(&v);
+    assert_eq!(mounts(&b), ms);
+    let r = text(b.stage(Stage::Restore));
+    let globs = "\n!/srv/**\n/srv/top/**\n/srv/top\n!/srv/top/@rootfs/**\n";
+    assert!(r.contains(globs) && r.contains("\n**\n"), "{r}");
+    let said = "its files are restored at /srv/top/@data only, and what the backup has under /srv is left out, but for what was mounted below it, at /srv/top (";
     assert!(b.notes.iter().any(|n| n.contains(said)), "{:?}", b.notes);
 }
 

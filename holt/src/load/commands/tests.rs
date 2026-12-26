@@ -12407,6 +12407,16 @@ fn helpers() {
         "subvol=/@,relatime,compress=zstd:1,discard=async"
     );
     assert_eq!(mount_options("X-mount.mkdir"), "defaults");
+    // A comma in quotes is part of its option; one whose quotes aren't closed is
+    // none, nor is any after it.
+    assert_eq!(
+        mount_options("x-a=\"b, main\",subvol=\"/a,ro\",ro"),
+        "subvol=\"/a,ro\""
+    );
+    assert_eq!(
+        mount_options("noatime,x-a=\"b, main,subvol=@old"),
+        "noatime"
+    );
     // Those that change what the mount shows: dropped too, but told
     // apart (a problem, `fstab_view_options_are_a_problem`).
     assert_eq!(
@@ -12418,6 +12428,10 @@ fn helpers() {
         vec!["X-mount.subdir=data", "x-mount.idmap=b:0:1000:1", "X-mount.idmap=u:0:1:1"]
     );
     assert!(view_options("subvol=/@,X-fstrim.notrim,x-systemd.automount,X-mount.subdirx=1").is_empty());
+    assert_eq!(
+        view_options("x-a=\"b,X-mount.subdir=c\",X-mount.subdir=\"d,e\",x-b=\"f,X-mount.subdir=g"),
+        vec!["X-mount.subdir=\"d,e\""]
+    );
     let c = Cmd::write_file("/run/x", "a\n".into());
     assert_eq!(c.shell(), "cat > /run/x <<'EOF'\na\nEOF\n");
 }

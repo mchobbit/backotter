@@ -350,8 +350,8 @@ surprise:
 
 | Refused | Why | Way round |
 |---|---|---|
-| `backshot1` anything | real hardware, a person at the ThinkPad | `manual` line |
-| `bs2` tier 3 | ThinkPad cases (`docs/design/bs2-all.md`) | `manual` line |
+| `backshot1` anything | real hardware, a person at a BackShot1 testbed (a100, x13 or g3) | `manual` line |
+| `bs2` tier 3 | the cases on a BackShot1 testbed (a100, x13 or g3), `docs/design/bs2-all.md` | `manual` line |
 | `t2 GuestTest2 update` | holds `vm-update`'s fleet lock through a 30 s heartbeat whose holder exits after 120 s of silence (`guest.py:647-654`): a Mac sleep loses the fleet lock mid-update | `--allow-update`, lid open |
 | `t2 guest-lines --accept` | classing log lines is the person's judgement | by hand, after |
 | any entry naming `bigfoot` or a `"enabled": false` row | Bigfoot is the user's machine, only Chopin talks to it, and only 00:30-07:30 | — |

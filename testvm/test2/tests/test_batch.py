@@ -233,6 +233,22 @@ class Refusals(unittest.TestCase):
         self.assertEqual(self.R("t2 GuestTest2 update\n", allow_update=True), [])
         self.assertEqual(self.R("cmd x -- sudo -n true\n"), [])
 
+    def test_testbed_lines_name_the_testbeds(self):
+        """BackShot1 has three testbeds: neither message sends the person to "the ThinkPad"."""
+        phrase = "a BackShot1 testbed (a100, x13 or g3)"
+        cases = {
+            "cmd bs1 -- testvm/realworld/backshot1/run.sh": "BackShot1 is real hardware",
+            "bs2 replay CASE --tier=3": "bs2 tier 3",
+            "bs2 replay CASE tier3": "bs2 tier 3",
+            "bs2 replay CASE --tier 3": "bs2 tier 3",
+        }
+        for text, frag in cases.items():
+            r = self.R(text + "\n")
+            self.assertEqual(len(r), 1, (text, r))
+            for x in (frag, phrase, "a manual line"):
+                self.assertIn(x, r[0], text)
+            self.assertNotIn("thinkpad", r[0].lower(), text)
+
     def test_words_checked_against_names(self):
         known = {"stic": ["alpine324"], "holt": {"sources": ["alpine324"], "variants": {}, "families": {},
                                                  "refused": {}}, "gate": ["holt"], "guest": [], "img": ["linux"]}

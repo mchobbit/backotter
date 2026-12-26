@@ -564,7 +564,8 @@ def refusals(batch, table, known=None, allow_update=False, hosts=None):
         w = f"{e.id} ({e.where()})"
         low = [a.lower() for a in (e.args + (e.cmd or []))]
         if any("backshot1" in a for a in low):
-            out.append(f"{w}: BackShot1 is real hardware, a person at the ThinkPad: a manual line")
+            out.append(f"{w}: BackShot1 is real hardware, a person at "
+                       "a BackShot1 testbed (a100, x13 or g3): a manual line")
         if e.hosts is not None:
             out += [f"{w}: {x}" for x in host_problems(e.hosts, "hosts=")]
             stray = [h for h in e.hosts if h not in bhosts and h in every and h not in FORBIDDEN_HOSTS]
@@ -576,7 +577,8 @@ def refusals(batch, table, known=None, allow_update=False, hosts=None):
         elif e.kind == "bs2":
             for i, a in enumerate(low):
                 if a in ("--tier=3", "tier3") or (a == "--tier" and i + 1 < len(low) and low[i + 1] == "3"):
-                    out.append(f"{w}: bs2 tier 3 is the ThinkPad's cases (docs/design/bs2-all.md): a manual line")
+                    out.append(f"{w}: bs2 tier 3 is the cases on a BackShot1 testbed (a100, x13 or g3), "
+                               "docs/design/bs2-all.md: a manual line")
         elif e.kind == "ht1":
             run = e.args[0]
             if run in ht1_runs:

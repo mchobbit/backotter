@@ -517,86 +517,427 @@ pub fn decode(b: &[u8], lc: u32, lp: u32, pb: u32, size: usize) -> Result<Vec<u8
 mod tests {
     use super::*;
 
-    /// The plain text the fixtures hold compressed: text with repeats near
+    // Where the streams come from.  "By liblzma": Python's
+    // `lzma.compress(..., FORMAT_RAW, filters=[...])` with FILTER_LZMA1, whose
+    // streams end with an end marker.  "By hand": a throwaway range encoder
+    // wrote the packets listed; liblzma decodes the sound streams to the same
+    // bytes (but for those with lc + lp > 4, which it doesn't take).  They are
+    // listed so:
+    //
+    //   'a'      a literal
+    //   M(d, n)  a match: N bytes from distance D
+    //   R0(n)    a rep: N bytes from the latest distance; R1 to R3: older ones
+    //   S        a short rep
+    //   end      the end marker
+
+    /// `decode` with GRUB's properties, which most streams here have.
+    fn unpack(b: &[u8], size: usize) -> Result<Vec<u8>, String> {
+        decode(b, 3, 0, 2, size)
+    }
+
+    /// The error that `unpack` gives.
+    fn error(b: &[u8], size: usize) -> String {
+        unpack(b, size).unwrap_err()
+    }
+
+    /// The plain text that the fixture holds compressed: text with repeats near
     /// and far (literals, matches, reps, long distances), from a fixed LCG.
-    pub(crate) fn plain() -> Vec<u8> {
-        let mut x: u32 = 12345;
-        let mut next = || {
-            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
-            (x >> 16) & 0x7fff
-        };
-        let words = [
-            "grub",
-            "prefix",
-            "(,gpt3)",
-            "/@/boot/grub",
-            "normal.mod",
-            "biosdisk",
-            "part_gpt",
-            "btrfs",
-            "\0\0\0\0",
-            "mimg",
+    // autorewritten
+    fn plain() -> Vec<u8> {
+        const SIZE: usize = 70_000;
+        const WORDS: [&[u8]; 10] = [
+            b"grub",
+            b"prefix",
+            b"(,gpt3)",
+            b"/@/boot/grub",
+            b"normal.mod",
+            b"biosdisk",
+            b"part_gpt",
+            b"btrfs",
+            b"\0\0\0\0",
+            b"mimg",
         ];
+        let mut seed: u32 = 12345;
+        let mut random = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) as usize & 0x7fff
+        };
         let mut out = Vec::new();
-        while out.len() < 70000 {
-            let r = next();
+        while out.len() < SIZE {
+            let r = random();
             match r % 7 {
-                0..=2 => out.extend_from_slice(words[(r as usize / 7) % words.len()].as_bytes()),
-                3 => out.push((r >> 3) as u8),
+                0..=2 => out.extend(WORDS[r / 7 % WORDS.len()]),
+                3 => out.push((r >> 3).to_le_bytes()[0]),
                 4 if out.len() > 5000 => {
-                    let back = 1 + (next() as usize * 3) % (out.len() - 1).min(60000);
-                    let n = 2 + (next() as usize % 300);
-                    let from = out.len() - back;
-                    for i in 0..n {
-                        let c = out[from + i % back];
-                        out.push(c);
+                    let back = 1 + random() * 3 % (out.len() - 1).min(60_000);
+                    let len = 2 + random() % 300;
+                    for _ in 0..len {
+                        out.push(out[out.len() - back]);
                     }
                 }
                 _ => out.push(b' '),
             }
         }
-        out.truncate(70000);
+        out.truncate(SIZE);
         out
     }
 
-    /// `python3 -c 'import lzma; ...'` (tests/fixtures/lzma/README.md): liblzma's raw
-    /// LZMA1, lc=3 lp=0 pb=2, a 64 KiB dictionary (GRUB's mkimage settings),
-    /// with its end marker.
-    const RAW: &[u8] = include_bytes!("../tests/fixtures/lzma/plain.lzma1");
+    /// `plain()` by liblzma (tests/fixtures/lzma/README.md): lc=3 lp=0 pb=2,
+    /// a 64 KiB dictionary (GRUB's mkimage settings).
+    const PLAIN: &[u8] = include_bytes!("../tests/fixtures/lzma/plain.lzma1");
 
     #[test]
     fn decodes_liblzma_raw_lzma1() {
-        let p = plain();
-        assert_eq!(decode(RAW, 3, 0, 2, p.len()).unwrap(), p);
-        // Fewer bytes asked: the first ones.
-        assert_eq!(decode(RAW, 3, 0, 2, 1000).unwrap(), p[..1000]);
-        // More: the end marker ends it, short.
-        assert!(
-            decode(RAW, 3, 0, 2, p.len() + 1)
-                .unwrap_err()
-                .contains("ends after 70000")
+        let plain = plain();
+        assert_eq!(unpack(PLAIN, plain.len()).unwrap(), plain);
+        assert_eq!(unpack(PLAIN, 1000).unwrap(), plain[..1000]);
+        assert_eq!(
+            error(PLAIN, plain.len() + 1),
+            "the LZMA stream ends after 70000 of 70001 bytes"
         );
     }
 
+    const TEXT: &[u8] = b"She sells seashells by the seashore. SHE SELLS 1234, 1235!";
+
+    /// TEXT by liblzma, with GRUB's properties: lc=3 lp=0 pb=2.
+    const TEXT_3_0_2: &[u8] = b"\
+        \x00\x29\x9a\x08\xa2\x03\x35\x98\x3f\x37\x45\xb5\xe1\x34\x24\x6f\x4b\xb7\xa9\x54\x27\
+        \x48\x6e\x6d\x43\xca\xaa\xfb\xf6\x4a\xbf\x81\x90\xd0\x03\xb1\x8b\xff\xa2\xbe\xc5\x1d\
+        \x3e\x3f\x21\xd5\x3e\x62\x08\x5d\xff\xff\xfa\x09\x00\x00";
+
+    /// How much of `TEXT_3_0_2` it takes to decode TEXT; the end marker follows.
+    const TEXT_NEEDS: usize = 51;
+
     #[test]
+    // autorewritten
     fn refuses_what_is_cut_or_corrupt() {
-        let p = plain();
-        assert!(decode(&RAW[..RAW.len() / 2], 3, 0, 2, p.len()).is_err());
-        assert!(
-            decode(&[1, 0, 0, 0, 0, 0], 3, 0, 2, 1)
-                .unwrap_err()
-                .contains("first byte")
-        );
-        assert!(decode(&[0, 0, 0], 3, 0, 2, 1).is_err());
-        assert!(decode(RAW, 9, 0, 2, 1).is_err());
-        // Bytes flipped: an Err or other bytes, never a panic.
-        for at in [7usize, 100, 1000, RAW.len() - 10] {
-            let mut b = RAW.to_vec();
-            b[at] ^= 0x5a;
-            if let Ok(o) = decode(&b, 3, 0, 2, p.len()) {
-                assert_ne!(o, p, "{at}");
+        let size = TEXT.len();
+        assert_eq!(unpack(TEXT_3_0_2, size).unwrap(), TEXT);
+        assert_eq!(unpack(&TEXT_3_0_2[..TEXT_NEEDS], size).unwrap(), TEXT);
+        for cut in 5..TEXT_NEEDS {
+            let cut = &TEXT_3_0_2[..cut];
+            assert_eq!(error(cut, size), "the LZMA stream ends early");
+        }
+        // A damaged byte: an Err or other bytes, never a panic.  (The last
+        // bytes needed only fill up the range decoder's code.)
+        for at in 0..TEXT_NEEDS - 4 {
+            for damage in [0x01, 0x5a, 0x80, 0xff] {
+                let mut damaged = TEXT_3_0_2.to_vec();
+                damaged[at] ^= damage;
+                assert_ne!(unpack(&damaged, size).as_deref(), Ok(TEXT), "{at}");
             }
         }
-        assert_eq!(decode(RAW, 3, 0, 2, 0).unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    // autorewritten
+    fn follows_the_properties() {
+        // TEXT, by liblzma but for the last, which is by hand: at each point the
+        // longest and nearest match if of 3 bytes or more, or else a literal.
+        let streams: [([u32; 3], &[u8]); 4] = [
+            (
+                [4, 0, 0],
+                b"\
+                \x00\x29\x9a\xd9\xd4\x73\x9a\x96\xbf\x56\x58\x09\x20\x46\x54\xae\xd1\x1a\x48\
+                \x6a\x75\x11\x7d\xec\x75\x59\xf1\xe7\xcf\x1b\x20\x1d\xa0\x4e\xf0\xeb\x51\xd3\
+                \x9e\x1d\xa5\x11\xdc\x76\xde\xdd\x2b\x3f\xc0\xcc\x39\xf9\xff\x38\xb1\x80\x00",
+            ),
+            (
+                [0, 4, 4],
+                b"\
+                \x00\x29\x9a\x08\xa2\x03\x99\x94\xd9\x87\x38\x44\x98\x4e\x66\x88\xc6\x5a\xa4\
+                \xb8\x1d\xc8\x03\x65\x65\x73\xfe\x93\x32\x6d\x7c\x3b\x08\xc9\x07\x3c\xb9\x53\
+                \x2d\x9a\xeb\x95\x4f\xc9\x66\x32\xb1\xdc\x04\x59\x1f\xff\xff\xf2\x01\x90\x00",
+            ),
+            (
+                [1, 3, 2],
+                b"\
+                \x00\x29\x9a\x08\xa2\x03\xb6\x6e\x93\x93\x2d\xab\x1f\xae\xf7\x6c\x88\x43\x71\
+                \x2b\x7b\x4e\x90\xb2\x99\x6c\xf8\x20\x62\xb4\xd8\x48\xd7\x47\x4a\xda\x82\xaa\
+                \x72\xe8\xf4\xc9\x2c\xa4\xf6\xd6\xb9\xfe\x36\x9d\x37\xff\xff\xe0\x42\x20\x00",
+            ),
+            (
+                [8, 4, 4],
+                b"\
+                \x00\x29\x9a\x08\xa2\x03\x99\x94\xd8\x6c\x39\xc2\x24\xc2\x73\x34\x46\x99\x35\
+                \x78\xdf\xb1\xfa\xf6\x2b\x81\xc9\x54\xc5\xed\xc4\x91\x72\xa8\x34\x62\xc4\x68\
+                \xc3\xf0\xaa\xed\xc9\xaf\xea\xb2\x01\x6a\x9a\xa9\x59\xd1\x9b\xd2\x00\x00",
+            ),
+        ];
+        for ([lc, lp, pb], stream) in streams {
+            let text = decode(stream, lc, lp, pb, TEXT.len());
+            assert_eq!(text.as_deref(), Ok(TEXT), "lc={lc} lp={lp} pb={pb}");
+        }
+    }
+
+    #[test]
+    fn refuses_properties_out_of_range() {
+        for (lc, lp, pb) in [(9, 0, 2), (3, 5, 2), (3, 0, 5)] {
+            // The properties are looked at first: this stream is bad too.
+            assert_eq!(
+                decode(&[], lc, lp, pb, 1).unwrap_err(),
+                format!("LZMA properties lc={lc} lp={lp} pb={pb} out of range")
+            );
+        }
+    }
+
+    #[test]
+    // autorewritten
+    fn refuses_a_bad_start() {
+        for size in [0, 1, usize::MAX] {
+            for short in [&[][..], &[0; 4], &[1; 4], &[0xff; 4]] {
+                assert_eq!(error(short, size), "an LZMA stream of under 5 bytes");
+            }
+            assert_eq!(
+                error(&[1, 0xff, 0xff, 0xff, 0xff], size),
+                "an LZMA stream whose first byte isn't 0"
+            );
+            assert_eq!(
+                error(&[0, 0xff, 0xff, 0xff, 0xff], size),
+                "a corrupt LZMA stream (its first code is all ones)"
+            );
+        }
+    }
+
+    #[test]
+    fn reads_no_more_than_it_needs() {
+        // The first 5 bytes are always read, and are enough for no output.
+        assert_eq!(unpack(&[0; 5], 0).unwrap(), []);
+        assert_eq!(unpack(&[0, 0xff, 0xff, 0xff, 0xfe], 0).unwrap(), []);
+        // A stream of 0s is one of zero bytes: 9 bits each, ever cheaper.
+        assert_eq!(error(&[0; 5], 1), "the LZMA stream ends early");
+        assert_eq!(unpack(&[0; 6], 1).unwrap(), [0]);
+        assert_eq!(error(&[0; 6], 2), "the LZMA stream ends early");
+        assert_eq!(unpack(&[0; 7], 2).unwrap(), [0; 2]);
+    }
+
+    #[test]
+    #[should_panic(expected = "capacity overflow")]
+    fn reserves_the_size_asked() {
+        let _ = unpack(&[0; 5], usize::MAX);
+    }
+
+    #[test]
+    // autorewritten
+    fn decodes_every_length() {
+        // By hand: 'a' M(1, len) end, and 'a' R0(len) end.  These are the
+        // shortest and the longest of each of the three kinds of length.
+        let streams: [(usize, &[u8], &[u8]); 6] = [
+            (
+                2,
+                b"\x00\x30\xc0\x00\x20\xff\xff\xff\xfe\x00\x80\x00",
+                b"\x00\x30\xe8\x3d\xff\xff\xff\xff\xe0\x00\x00\x00",
+            ),
+            (
+                9,
+                b"\x00\x30\xce\x00\x20\xff\xff\xff\xfd\xf0\x00\x00",
+                b"\x00\x30\xeb\xbd\xff\xff\xff\xff\xe0\x00\x00\x00",
+            ),
+            (
+                10,
+                b"\x00\x30\xcf\xfe\x0f\x7f\xff\xff\xff\x08\x00\x00\x00",
+                b"\x00\x30\xec\x1c\xff\xff\xff\xff\xf0\x00\x00\x00",
+            ),
+            (
+                17,
+                b"\x00\x30\xd6\xfe\x0f\x7f\xff\xff\xff\x08\x00\x00\x00",
+                b"\x00\x30\xed\xdc\xff\xff\xff\xff\xf0\x00\x00\x00",
+            ),
+            (
+                18,
+                b"\x00\x30\xd7\xfc\x10\x7b\xff\xff\xff\xf8\x40\x00\x00",
+                b"\x00\x30\xed\xfd\x07\xff\xff\xff\xff\x80\x00\x00\x00",
+            ),
+            (
+                273,
+                b"\x00\x30\xdf\xf4\x10\x7b\xff\xff\xff\xf8\x40\x00\x00",
+                b"\x00\x30\xef\xfb\x07\xff\xff\xff\xff\x80\x00\x00\x00",
+            ),
+        ];
+        for (len, new_match, rep) in streams {
+            for stream in [new_match, rep] {
+                let size = 1 + len;
+                assert_eq!(unpack(stream, size).unwrap(), vec![b'a'; size]);
+                // One fewer cuts the match short.
+                assert_eq!(unpack(stream, len).unwrap(), vec![b'a'; len]);
+                assert_eq!(
+                    error(stream, 1000),
+                    format!("the LZMA stream ends after {size} of 1000 bytes")
+                );
+            }
+        }
+    }
+
+    #[test]
+    // autorewritten
+    fn refuses_a_match_before_the_start() {
+        // By hand: 'a' 'b' 'c' M(back, 2).  The distances are of every kind: 4
+        // is all in its slot, 5 to 128 have low bits with probabilities, the
+        // others direct bits too, up to the greatest.  At 161's first direct
+        // bit the code is just the half range, the least that is a 1.
+        let streams: [(u32, &[u8]); 8] = [
+            (4, b"\x00\x30\x98\x88\xa3\xb7\xfc\x00\x00"),
+            (5, b"\x00\x30\x98\x88\xa3\xba\x63\x20\x00"),
+            (100, b"\x00\x30\x98\x88\xa3\xd1\xd0\x98\x00\x00"),
+            (128, b"\x00\x30\x98\x88\xa3\xd2\x57\x27\x00\x00"),
+            (129, b"\x00\x30\x98\x88\xa3\xd2\x6a\x60\x00\x00"),
+            (161, b"\x00\x30\x98\x88\xa3\xd3\x9d\xf0\x00\x00"),
+            (
+                1_000_000,
+                b"\x00\x30\x98\x88\xa4\x10\x71\xa3\x68\x38\x00\x00",
+            ),
+            (
+                u32::MAX,
+                b"\x00\x30\x98\x88\xa4\x4a\x8e\x9f\xff\xa9\x7f\x80\x00",
+            ),
+        ];
+        for (back, stream) in streams {
+            assert_eq!(unpack(stream, 3).unwrap(), b"abc");
+            assert_eq!(
+                error(stream, 5),
+                format!("a corrupt LZMA stream (a match {back} back at byte 3)")
+            );
+        }
+        // One less than the least of them is the first byte: M(3, 2).
+        let first_byte = b"\x00\x30\x98\x88\xa3\xb5\x94\xe0\x00";
+        assert_eq!(unpack(first_byte, 5).unwrap(), b"abcab");
+    }
+
+    #[test]
+    // autorewritten
+    fn refuses_a_match_at_the_start() {
+        // By hand: M(1, 2); R0(2); S.
+        assert_eq!(
+            error(b"\x00\x7f\xff\xfc\x00\x00", 2),
+            "a corrupt LZMA stream (a match 1 back at byte 0)"
+        );
+        for rep in [b"\x00\xcf\xff\xfc\x00", b"\x00\xbf\xff\xfc\x00"] {
+            assert_eq!(
+                error(rep, 2),
+                "a corrupt LZMA stream (a rep match at the start)"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_an_end_marker_at_the_start() {
+        // By hand: end.
+        let stream = b"\x00\x83\xff\xfb\xff\xff\xc0\x00\x00\x00";
+        assert_eq!(unpack(stream, 0).unwrap(), []);
+        assert_eq!(error(stream, 1), "the LZMA stream ends after 0 of 1 bytes");
+    }
+
+    #[test]
+    // autorewritten
+    fn refuses_bad_direct_bits() {
+        // By hand: 'a', M(1, 5) three times, and a match up to its distance's
+        // slot, 31.  In the second stream M(1, 5) comes five times, and after
+        // the slot come the first 2 direct bits, both 0.  Each leaves an odd
+        // range, and the code is the last in it: once the range is halved for
+        // the next bit, the code is in neither half.
+        let streams: [&[u8]; 2] = [
+            b"\x00\x30\xc6\x00\x63\x57\x50\xa9\x59\x3a\xbf",
+            b"\x00\x30\xc6\x00\x63\x57\x50\x85\x5c\x49\x0d\xa5\xe9\x14",
+        ];
+        for stream in streams {
+            assert_eq!(error(stream, 1000), "a corrupt LZMA stream (direct bits)");
+        }
+    }
+
+    #[test]
+    // autorewritten
+    fn keeps_the_last_four_distances() {
+        let streams: [(&[u8], &[u8]); 7] = [
+            // By hand: 'a' 'b', then a rep of 2 bytes, of each distance.  All
+            // four are 1 at first.
+            (b"\x00\x30\x98\xb0\x00\x00\x00\x00", b"abbb"),
+            (b"\x00\x30\x98\xb4\x00\x00\x00\x00", b"abbb"),
+            (b"\x00\x30\x98\xb8\x00\x00\x00\x00", b"abbb"),
+            (b"\x00\x30\x98\xba\x00\x00\x00\x00", b"abbb"),
+            // By hand: 'a' to 'h', M(8, 2) M(3, 2) M(7, 2) M(5, 2), then reps
+            // of 2 bytes: R3 four times; R2 R3 R2 R3; R1 R2 R1 R3.
+            (
+                b"\
+                \x00\x30\x98\x88\x98\x3e\xcb\xe2\x6f\x38\x56\x0a\x8a\x71\x92\x4f\x3c\xae\x00\
+                \x57\x47\x2b\x7c\x00",
+                b"abcdefghabhafgbhabhagbbh",
+            ),
+            (
+                b"\
+                \x00\x30\x98\x88\x98\x3e\xcb\xe2\x6f\x38\x56\x0a\x8a\x71\x92\x4f\x1e\xb6\x78\
+                \x18\xf4\x64\xbf\x00",
+                b"abcdefghabhafgbhgbhahghg",
+            ),
+            (
+                b"\
+                \x00\x30\x98\x88\x98\x3e\xcb\xe2\x6f\x38\x56\x0a\x8a\x71\x92\x4e\xe4\x7a\xc4\
+                \xf1\xd5\x36\xe4",
+                b"abcdefghabhafgbhbhhbgbbh",
+            ),
+        ];
+        for (stream, text) in streams {
+            assert_eq!(unpack(stream, text.len()).unwrap(), text);
+        }
+    }
+
+    #[test]
+    // autorewritten
+    fn decodes_a_literal_after_a_match() {
+        // By hand: 0xff, then twice over: S and a literal, nine times.  The
+        // first eight literals differ from their match byte in just bit 7, 6,
+        // ... 0, the ninth in none.
+        let stream = b"\
+            \x00\x7f\xe1\xfb\x07\xf7\xe2\xcb\xd4\xef\xa9\xd2\x07\xd5\x79\x19\x59\xec\x84\xe7\
+            \xff\x1d\x47\x2b\xd7\xa3\x52\xb2\x8e\xbe\x77\xf5";
+        let text = b"\
+            \xff\xff\x7f\x7f\x3f\x3f\x1f\x1f\x0f\x0f\x07\x07\x03\x03\x01\x01\x00\x00\x00\x00\
+            \x80\x80\xc0\xc0\xe0\xe0\xf0\xf0\xf8\xf8\xfc\xfc\xfe\xfe\xff\xff\xff";
+        assert_eq!(unpack(stream, text.len()).unwrap(), text);
+    }
+
+    #[test]
+    fn starts_as_if_after_a_zero_byte() {
+        // By hand: five literals, with lc=8, so that each byte has its own
+        // probabilities for the next: the third and fifth literals share theirs
+        // with the first only if a 0 came before that.
+        let stream = b"\x00\x03\x7f\xfd\x1a\x08\xbb\x47\x28\xc8";
+        let text = [7, 0, 7, 0, 7];
+        assert_eq!(decode(stream, 8, 0, 0, text.len()).unwrap(), text);
+    }
+
+    #[test]
+    // autorewritten
+    fn follows_every_state() {
+        // By hand, with L, M, R and S for a literal, a match, a rep and a short
+        // rep.  These lead to states 0 to 11, whatever the state before:
+        //
+        //   LLL MLL RLL LSLL ML RL LSL LM LR LS MM MR
+        //
+        // The stream has them all four times, with an L after each the first
+        // time, then an M, an R and an S: each kind of packet from each state.
+        // Packet I (from 0) is the letter 'a' + I % 26, M(1 + 7 * I % done, n) or
+        // a rep R0 to R3, by I % 4, of N bytes; N is 2 + I % 3, and DONE is how
+        // many bytes there are before it.
+        let stream = b"\
+            \x00\x30\x98\x88\x98\x46\x7e\x69\xef\xde\xe1\xb6\xd6\xe6\x51\xe9\x02\xf7\xce\xb3\
+            \x40\x7f\xea\x86\xa4\x5b\xd1\x3d\x02\x64\xd8\x7a\x95\x0d\x60\xd1\xa0\xe0\x8a\x68\
+            \x52\xe3\x6a\x53\xef\xb1\x23\xe1\xcf\xa3\x52\x42\xce\x7b\x4a\x84\xd2\xa8\x12\x54\
+            \x3b\xe4\x22\xac\x6c\xa7\x5a\x85\x74\xff\xd7\xb6\xff\x76\x19\x6b\xcd\x7e\xfe\x59\
+            \x90\x25\xa9\x8e\xf4\x5a\xd3\x18\x51\xe0\x57\xc7\x4d\x87\x76\x1e\xc9\xb1\x92\x52\
+            \xf5\x51\xac\xda\x00\xdd\xe2\xe2\x1c\xfe\x9a\x39\x62\xd1\xaa\x7b\x36\x5d\x8f\x8d\
+            \xcc\xa2\x99\x88\x50\xac\x62\xf7\x5d\x28\x25\x5d\xaf\x35\xa4\x07\x5f\x74\x9d\xd8\
+            \x2f\x4a\x48\xac\xe6\x98\x48\x32\x8d\xaa\x0d\xe8\x9c\x52\x28\xa7\xca\xd3\x3a\x55\
+            \x43\x42\xe0\x4f\xc8\x45\x3e\x0c\x4c\xb5\x59\x27\x17\x8a\x7c\x17\x64\xc9\xf4\xd5\
+            \xe6\xef\x31\xec\x5d\x78\xe3\xb8";
+        let text = b"\
+            abcddddfghhhhhjklmmopqhhjkstmopqvwxkzababadeeeeghhjcdddfmhhhjkpq\
+            rsjkmmovwqhhjkstzababaceefeeecdddipqrdfmhlabanapabacrdddfmhlufmh\
+            mhluxmluxmdddfghhhjpqklmstmoghitmtmolmvwxkzabpqhjcdsduvhhhzabayh\
+            hhjkpqbqhhdkffmhhhfmhqrsjkbaceefenedfmhabbacapabpqrdfdfmhwxymdfm\
+            bcadddffglifklmbabaoefmhmrltxvlxqhhjafghhdjpsjjkmmmmqhhj";
+        // It can also be stopped anywhere, in the middle of a copy too.
+        for size in 0..=text.len() {
+            assert_eq!(unpack(stream, size).unwrap(), text[..size]);
+        }
     }
 }

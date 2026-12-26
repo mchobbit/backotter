@@ -15,6 +15,7 @@ use crate::set::{
 use crate::source::{Range, Source};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{self, BufReader, ErrorKind, Read};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -679,29 +680,6 @@ impl Reader {
         }
         Ok(())
     }
-
-    /// The records of one 'x' or 'g' header.
-    fn pax_records(&mut self, mut b: &[u8], global: bool) -> Result<(), String> {
-        while !b.is_empty() {
-            let (key, value, rest) = record(b).ok_or("a file's records make no sense")?;
-            b = rest;
-            if global {
-                // About the archive, but for the ones a member can have.
-                if !KNOWN_GLOBAL.iter().any(|k| key.starts_with(k)) {
-                    self.note_unknown(key);
-                }
-            } else if !self.pax.set(key, value)? {
-                self.note_unknown(key);
-            }
-        }
-        Ok(())
-    }
-
-    fn note_unknown(&mut self, key: &[u8]) {
-        if self.unknown.len() < NOTED_MAX {
-            self.unknown.insert(show(&key[..key.len().min(100)]));
-        }
-    }
 }
 
 impl SetReader for Reader {
@@ -1012,76 +990,6 @@ fn latin1(name: &[u8]) -> Option<Vec<u8>> {
     s.chars().map(|c| u8::try_from(u32::from(c)).ok()).collect()
 }
 
-/// The next pax record, `LEN KEY=VALUE\n`: key, value, what follows.  Only
-/// LEN says where it ends: a value can hold anything.
-fn record(b: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
-    let space = b.iter().take(20).position(|&c| c == b' ')?;
-    let len = usize::try_from(decimal(&b[..space])?).ok()?;
-    let (one, rest) = b.split_at_checked(len)?;
-    let one = one.get(space + 1..)?.strip_suffix(b"\n")?;
-    let eq = one.iter().position(|&c| c == b'=')?;
-    Some((&one[..eq], &one[eq + 1..], rest))
-}
-
-fn decimal(b: &[u8]) -> Option<u64> {
-    if b.is_empty() || !b.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    std::str::from_utf8(b).ok()?.parse().ok()
-}
-
-/// star prints a time's two parts as the kernel has them: `-2.500000000` is
-/// 1.5 s before 1970.
-fn time(b: &[u8]) -> Option<Time> {
-    let mut parts = b.splitn(2, |&c| c == b'.');
-    let whole = parts.next()?;
-    let (digits, negative) = match whole.strip_prefix(b"-") {
-        Some(d) => (d, true),
-        None => (whole, false),
-    };
-    let sec = i64::try_from(decimal(digits)?).ok()?;
-    let mut nsec = 0;
-    if let Some(f) = parts.next() {
-        if !f.iter().all(u8::is_ascii_digit) {
-            return None;
-        }
-        for i in 0..9 {
-            nsec = nsec * 10 + f.get(i).map_or(0, |c| u32::from(c - b'0'));
-        }
-    }
-    Some(Time {
-        sec: if negative { -sec } else { sec },
-        nsec,
-    })
-}
-
-const KNOWN_GLOBAL: [&[u8]; 6] = [
-    b"SCHILY.release",
-    b"SCHILY.archtype",
-    b"SCHILY.volhdr.",
-    b"SCHILY.devminorbits",
-    b"hdrcharset",
-    b"comment",
-];
-
-/// Records that say nothing a restore needs.
-const PASSED_OVER: [&[u8]; 13] = [
-    b"ctime",
-    // The owner is taken by number.
-    b"uname",
-    b"gname",
-    b"comment",
-    b"charset",
-    b"hdrcharset",
-    b"SCHILY.dev",
-    b"SCHILY.ino",
-    b"SCHILY.nlink",
-    b"SCHILY.filetype",
-    b"SCHILY.tarfiletype",
-    b"SCHILY.devminorbits",
-    b"SCHILY.acl.type",
-];
-
 /// What the records before a member say of it.
 #[derive(Default)]
 struct Pax {
@@ -1107,59 +1015,141 @@ struct Pax {
     bytes: u64,
 }
 
+/// Global records that say nothing a restore needs; more may follow each.
+const KNOWN_GLOBAL: [&[u8]; 6] = [
+    b"SCHILY.release",
+    b"SCHILY.archtype",
+    b"SCHILY.volhdr.",
+    b"SCHILY.devminorbits",
+    b"hdrcharset",
+    b"comment",
+];
+
+/// A member's records that say nothing a restore needs.
+const PASSED_OVER: [&[u8]; 13] = [
+    b"ctime",
+    // The owner is taken by number.
+    b"uname",
+    b"gname",
+    b"comment",
+    b"charset",
+    b"hdrcharset",
+    b"SCHILY.dev",
+    b"SCHILY.ino",
+    b"SCHILY.nlink",
+    b"SCHILY.filetype",
+    b"SCHILY.tarfiletype",
+    b"SCHILY.devminorbits",
+    b"SCHILY.acl.type",
+];
+
+impl Reader {
+    /// The records of one header.  GLOBAL ones are about the archive: one that
+    /// only a member can have is as good as unknown there.
+    fn pax_records(&mut self, mut b: &[u8], global: bool) -> Result<(), String> {
+        // autorewritten
+        while !b.is_empty() {
+            let (key, value, rest) = record(b).ok_or("a file's records make no sense")?;
+            let known = if global {
+                KNOWN_GLOBAL.iter().any(|k| key.starts_with(k))
+            } else {
+                self.pax.set(key, value)?
+            };
+            if !known && self.unknown.len() < NOTED_MAX {
+                self.unknown.insert(show(&key[..key.len().min(100)]));
+            }
+            b = rest;
+        }
+        Ok(())
+    }
+}
+
 impl Pax {
     /// False for a keyword nothing here knows.
     fn set(&mut self, key: &[u8], value: &[u8]) -> Result<bool, String> {
-        if let Some(name) = key.strip_prefix(b"SCHILY.xattr.") {
-            // An empty value is an empty attribute: star means it so.
-            self.xattrs.push((name.to_vec(), value.to_vec()));
-            return Ok(true);
-        }
-        if key.starts_with(b"GNU.sparse.") {
-            self.gnu_sparse = true;
-            return Ok(true);
-        }
-        let wrong = || format!("a \"{}\" record that makes no sense", show(key));
-        let set = !value.is_empty();
-        let big = || -> Result<Option<u64>, String> {
-            let v = decimal(value).filter(|&v| i64::try_from(v).is_ok());
-            if set {
-                v.map(Some).ok_or_else(wrong)
-            } else {
-                Ok(None)
-            }
-        };
-        let small = || -> Result<Option<u32>, String> {
-            big()?
-                .map(|v| u32::try_from(v).map_err(|_| wrong()))
-                .transpose()
-        };
-        let when = || -> Result<Option<Time>, String> {
-            if set {
-                time(value).map(Some).ok_or_else(wrong)
-            } else {
-                Ok(None)
-            }
-        };
+        // autorewritten
         match key {
             // An empty one is a name cut at its first byte.
             b"path" => self.path = Some(value.to_vec()),
             b"linkpath" => self.linkpath = Some(value.to_vec()),
-            b"size" => self.size = big()?,
-            b"SCHILY.realsize" => self.realsize = big()?,
-            b"uid" => self.uid = small()?,
-            b"gid" => self.gid = small()?,
-            b"SCHILY.devmajor" => self.major = small()?,
-            b"SCHILY.devminor" => self.minor = small()?,
-            b"mtime" => self.mtime = when()?,
-            b"atime" => self.atime = when()?,
-            b"SCHILY.acl.access" => self.access = set.then(|| value.to_vec()),
-            b"SCHILY.acl.default" => self.default = set.then(|| value.to_vec()),
-            b"SCHILY.acl.ace" => self.nfs4 = set,
-            _ => return Ok(PASSED_OVER.contains(&key)),
+            b"size" => self.size = parse(key, value, length)?,
+            b"SCHILY.realsize" => self.realsize = parse(key, value, length)?,
+            b"uid" => self.uid = parse(key, value, decimal)?,
+            b"gid" => self.gid = parse(key, value, decimal)?,
+            b"SCHILY.devmajor" => self.major = parse(key, value, decimal)?,
+            b"SCHILY.devminor" => self.minor = parse(key, value, decimal)?,
+            b"mtime" => self.mtime = parse(key, value, time)?,
+            b"atime" => self.atime = parse(key, value, time)?,
+            // An empty one has no entries, which is the same as none.
+            b"SCHILY.acl.access" => self.access = Some(value.to_vec()),
+            b"SCHILY.acl.default" => self.default = Some(value.to_vec()),
+            b"SCHILY.acl.ace" => self.nfs4 = !value.is_empty(),
+            _ => {
+                if let Some(name) = key.strip_prefix(b"SCHILY.xattr.") {
+                    // An empty value is an empty attribute: star means it so.
+                    self.xattrs.push((name.to_vec(), value.to_vec()));
+                } else if key.starts_with(b"GNU.sparse.") {
+                    self.gnu_sparse = true;
+                } else {
+                    return Ok(PASSED_OVER.contains(&key));
+                }
+            }
         }
         Ok(true)
     }
+}
+
+/// VALUE as READ takes it.  An empty one takes back what came before: the
+/// header counts again.
+fn parse<T>(key: &[u8], value: &[u8], read: fn(&[u8]) -> Option<T>) -> Result<Option<T>, String> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    match read(value) {
+        Some(value) => Ok(Some(value)),
+        None => Err(format!("a \"{}\" record that makes no sense", show(key))),
+    }
+}
+
+/// The next pax record, `LEN KEY=VALUE\n`: key, value, what follows.  Only
+/// LEN says where it ends: a value can hold anything.
+fn record(b: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let space = b.iter().take(20).position(|&c| c == b' ')?;
+    let (one, rest) = b.split_at_checked(decimal(&b[..space])?)?;
+    let one = one.get(space + 1..)?.strip_suffix(b"\n")?;
+    let equals = one.iter().position(|&c| c == b'=')?;
+    Some((&one[..equals], &one[equals + 1..], rest))
+}
+
+/// Digits only: Rust's own parser would take a sign too.
+fn decimal<T: FromStr>(b: &[u8]) -> Option<T> {
+    if !b.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(b).ok()?.parse().ok()
+}
+
+/// A file's length, which the kernel holds as a signed number.
+fn length(b: &[u8]) -> Option<u64> {
+    decimal::<i64>(b)?.try_into().ok()
+}
+
+/// star prints a time's two parts as the kernel has them: `-2.500000000` is
+/// 1.5 s before 1970.
+fn time(b: &[u8]) -> Option<Time> {
+    // autorewritten
+    let mut parts = b.splitn(2, |&c| c == b'.');
+    let (whole, fraction) = (parts.next()?, parts.next().unwrap_or_default());
+    let sec = match whole.strip_prefix(b"-") {
+        Some(digits) => -decimal::<i64>(digits)?,
+        None => decimal(whole)?,
+    };
+    if !fraction.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let digit = |i| fraction.get(i).map_or(0, |c| u32::from(c - b'0'));
+    let nsec = (0..9).fold(0, |nsec, i| nsec * 10 + digit(i));
+    Some(Time { sec, nsec })
 }
 
 #[cfg(test)]

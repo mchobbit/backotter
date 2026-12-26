@@ -960,7 +960,7 @@ class SpecJson(unittest.TestCase):
 
     def test_entries_and_kinds(self):
         names = self.sf.names()
-        self.assertEqual(len(names), 121)   # 116 (tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, deepin25, ultramarine45, steamos3, debian14, gnomeos51, gnomeos51-tpm, rocky10-thinlvm, lubuntu2604, peppermint, sparky), and A6's five arm64 sources
+        self.assertEqual(len(names), 122)   # 117 (tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, deepin25, ultramarine45, steamos3, debian14, gnomeos51, gnomeos51-tpm, rocky10-thinlvm, lubuntu2604, peppermint, sparky, openkylin), and A6's five arm64 sources
         text = rd(os.path.join(WT, "testvm", "holttest1d", "ht1.sh"))
         m = re.search(r'case \$G in\n(.*?)\nesac', text, re.S)
         bsd = re.search(r"^\s*(\S+)\)\s*\n\s*exec .*ht1-bsd\.sh", m.group(1), re.M).group(1).split("|")
@@ -980,6 +980,11 @@ class SpecJson(unittest.TestCase):
             e = self.sf.entry(n)
             for g in ("harness", "judge"):
                 for p in e.get(g) or []:
+                    if p.startswith("only:"):       # (a file's t2-only blocks: each must be there)
+                        f, blocks = keys.only_item(p)
+                        with open(os.path.join(WT, f), "rb") as fh:
+                            self.assertEqual(keys.only_blocks(fh.read(), blocks)[1], None, f"{n}: {g} {p}")
+                        continue
                     self.assertTrue(os.path.isfile(os.path.join(WT, p)), f"{n}: {g} {p}")
             for p in list(e.get("per_guest") or {}):
                 self.assertTrue(os.path.isfile(os.path.join(WT, p)), p)

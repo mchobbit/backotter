@@ -473,8 +473,6 @@ must not cost it.  Live is:
 - what is mounted where the system needs it to start, whatever its record says;
 - the default subvolume, and what it is made from (a transactional system's
   slots);
-- an unmounted snapshot below whose place something is mounted: the files of
-  what is mounted there come back only with it (the second fault, below);
 - every snapshot of a system whose tree isn't fstab's (KDE Linux, SteamOS,
   ABRoot ...), as any of them may be a slot;
 - a snapshot that fstab mounts as what may be a part of the system (a read-only
@@ -527,53 +525,77 @@ The proper fix is in the archivers: compare a source's contents with the
 backup's before cloning.  A fixed one has the word `compared` in its `restore
 --help`.  `checks_clones` (`load/commands.rs`) is the one place that says so.
 
-With any other archiver, load guards mounted snapshots itself.  A second
+With any other archiver, load guards mounted snapshots itself: a second
 `restore --exact` without `--clone-from` reads every file and rewrites a wrong
-one, and keeps the sharing of all others.  It runs unless a wrong source is
-impossible.
+one, and keeps the sharing of all others.  The cost is one more read of the
+snapshot from the target disk, until the fixed archiver is on the sticks.  (At
+first, load looked for the cases where a wrong source is impossible and saved
+the read there.  That took more code than it was worth.)
 
 The plan is made before the archiver is asked, so it is the same for both.  Its
-line for the step says "read back where one of those might not be the backup's,
-unless the archiver compares them itself".  The step decides as it runs, by the
-help that the `restore` stage has just saved (`RUN_DIR/restore.help`).
-
-*Why that is enough.*  The archiver goes through the backup's own tree of the
-live subvolume L, and for each file there takes the same path in L (not the
-snapshot's paths).  The main restore wrote that file from that very path in this
-run, unless one of these holds.  Each is looked at:
-
-| How another file could be there | What load does |
-|---|---|
-| An earlier attempt or the `boot` stage left it: the main restore keeps a file whose size and time are right | Before the main restore, looks whether L has any file (`LIVE_WAS_EMPTY`); if it has, reads back |
-| Another mount covers that path: the backup's file there is the other filesystem's, and L's own came through an alias or the top level mounted | Looks below every mount point in L (`unsure_places`); if a file is there, reads back |
-| A glob leaves the path out | The same, for every glob |
-| A glob leaves out L itself, or has a pattern | Always reads back |
-| L is written from two places of the backup | Always reads back |
-
-Directories are never cloned, so they don't matter; a symbolic link on the way
-counts as a file.  A place where the same
-subvolume is mounted that lies there is right.  In doubt (a look that fails)
-load reads back.
+line for the step says "then read back, unless the archiver compares them
+itself".  The step decides as it runs, by the help that the `restore` stage has
+just saved (`RUN_DIR/restore.help`).
 
 *What it doesn't cover*: unmounted snapshots, which used `--clone-from` before
-this.  Guarding them would change golden plans.  They wait for the fix in the
-archivers.
+this.  Reading each of those back too could take hours on a machine with many.
+They wait for the fix in the archivers.
 
-### A second fault, found on the way and not fixed
+### What the backup hasn't got
 
-A mount point below an unmounted snapshot's place (`/snaps/1/user`, where
-`@s/1` is a snapshot) makes that snapshot fail.  `mount` makes the directory
-`/snaps/1/user`, so `/snaps/1` isn't empty, and `btrfs subvolume create` then
-says "File exists" (seen on a real btrfs).  The restore stage stops there, after
-the disks were erased, each time.  It must stop, as things are: the main restore
-leaves out `/snaps/1/**`, so what is mounted at `/snaps/1/user` has no files yet.
-The fix would let that place through again and make the snapshot although the
-directory isn't empty.
+A backup may have been made without `/mnt` or `/srv`.  `restore SNAP:/mnt/old`
+then fails, "Node `old` not found in tree", and writes nothing.  Any other fault
+of the archiver looks the same to load, so the step asks once more, with `ls
+SNAP:PATH`, and goes on only if that names the path as missing:
+
+- The snapshot's own path is missing: it stays empty, with a warning.  Exit
+  status 0, as the backup's maker left it out.
+- Only the live subvolume's path (`--clone-from`) is missing: the snapshot is
+  restored without cloning, so in full.
+
+### A subvolume nested in the live one
+
+btrfs takes no nested subvolume along into a snapshot.  It leaves an empty
+directory in its place, with the inode number 2, in which nothing can be made and
+whose mode and times can't be set.  Where the source's snapshot is older than the
+nested subvolume (systemd made `/var/lib/machines` one), it has a real directory
+there.  Before, its files failed with "Permission denied" at every try, and an
+empty one with mode 0700 came back as 0755 with exit status 0.
+
+`bko-holt clear-restricting-flags`, which walks each new snapshot before the
+archiver fills it, now removes those directories (`load/unflag.rs`).  That is so
+for unmounted snapshots too, and changes no plan.
+
+### Another user's changed file in /tmp or /var/tmp
+
+Linux can refuse even root to open another user's file in a sticky directory
+that others may write in, if the open asks to create it (`O_CREAT`;
+`fs.protected_regular`, which systemd sets to 1, Debian and Ubuntu to 2, so the
+rescue images too).  rustic-bko opens a file that way to rewrite it.  A new
+snapshot starts as a copy of the live subvolume, so a user's file in `/var/tmp`
+that had changed since the snapshot failed it at every try, "Permission denied"
+(tried on a real btrfs, 2026-12-25, rustic-bko 0.12.0+backotter.11; restic-bko
+isn't affected).
+
+`bko-holt clear-restricting-flags` now also takes the sticky bit off those
+directories in the copy, before each `restore --exact`, which puts it back with
+the directory's mode.  Nothing else runs there meanwhile.  Load doesn't change
+the sysctl.  The fix at the root is the archiver's: open a file that is there
+without `O_CREAT`.  Only that also helps the main restore when it runs over a
+system that has been in use since.
+
+### A mount below an unmounted snapshot's place
+
+`/snaps/1/user`, where `@s/1` is a snapshot, made that snapshot fail after the
+disks were erased, each time: `mount` makes the directory, so `/snaps/1` isn't
+empty.  Now such a snapshot isn't shared (`plan_making`): `format` makes it, the
+main restore fills it in full, and a note says so.
 
 ### What was run
 
-Unit and plan tests: `load/shared/mounted_tests.rs`, `load/late.rs`, and one
-each in `exec.rs` and `status.rs`.  No golden plan changed.
+Unit and plan tests: `load/shared/mounted_tests.rs`, `load/unflag.rs`,
+`load/late.rs`, and one each in `exec.rs` and `status.rs`.  No golden plan
+changed.
 
 The plans' own steps on a real btrfs (Copland, 2026-12-25, rustic-bko
 0.12.0+backotter.11): `@rootfs` (70 MB) with a Timeshift snapshot on an fstab
@@ -589,7 +611,8 @@ source.
 | `shared`, both mounted ones filled in place | 112 MB (`copy`: 160 MB) | theirs kept; the unmounted one's changed, as noted |
 
 - The only difference from the source, with `copy` too: the main restore
-  doesn't give the no-copy-on-write flag (`chattr +C`) back.
+  doesn't give the no-copy-on-write flag (`chattr +C`) back.  (restic-bko loses
+  that flag where a directory or a symlink stood in the file's place.)
 - Without the second restore, a file that `/home` hides in the root gave the
   snapshot wrong contents.  With it, all were right.
 - Restored a second time over the first: IDs kept and nothing mounted twice.

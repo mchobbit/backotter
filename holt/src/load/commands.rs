@@ -10920,7 +10920,6 @@ impl Builder<'_> {
             };
             // (Not where the backup has other files at its own mount:
             // load/elsewhere.rs.)
-            plan.written_twice = plan.aliases.iter().any(|a| self.has_its_own(a));
             plan.aliases.retain(|a| !self.has_its_own(a));
             plan.alias_mounts.retain(|(a, _)| !self.has_its_own(a));
             if share {
@@ -12847,7 +12846,6 @@ impl Builder<'_> {
         let mut out = self.ostree_absent_guards();
         out.extend(pre);
         out.extend(self.shared_ro_off());
-        out.extend(self.live_was_empty());
         out.push(Cmd {
             argv: a,
             why,
@@ -12855,7 +12853,7 @@ impl Builder<'_> {
             archiver: true,
             ..Cmd::default()
         });
-        self.shared_snapshots(&prefix, &globs, &mut out);
+        self.shared_snapshots(&prefix, &mut out);
         // Thin snapshots and raw volumes (load/rawvol.rs), once their
         // origins' content is restored.
         self.thin_restore(&dump_prefix, &mut out);
@@ -13057,85 +13055,38 @@ impl Builder<'_> {
         )))
     }
 
-    /// Before the main restore, for each btrfs with mounted snapshots: whether
-    /// the live subvolumes that those clone from are as the format stage left
-    /// them, with no file in them.  A file that an earlier attempt or the
-    /// boot stage left there, of the size and time the backup has, the main
-    /// restore takes for the backup's without reading it; so what is cloned
-    /// is read back then (`FILL`).
-    fn live_was_empty(&mut self) -> Vec<Cmd> {
-        let mut out = Vec::new();
-        for (uuid, plan) in self.btrfs.clone() {
-            let made = plan.shared.iter().filter(|x| x.mounted);
-            let made = made.filter_map(|x| x.clone_from.as_ref());
-            let live: BTreeSet<&String> = made
-                .chain(plan.filled.iter().map(|x| &x.live))
-                .map(|(_, sub)| sub)
-                .collect();
-            if live.is_empty() {
-                continue;
-            }
-            let fss = self.layout.arr(&["storage", "btrfs"]).iter();
-            let fs = fss
-                .clone()
-                .find(|f| s(f, "uuid").as_ref() == Some(&uuid))
-                .cloned();
-            let Some(dev) = self.btrfs_dev(&uuid, fs.as_ref()) else {
-                continue;
-            };
-            let mut args = vec![read_back_mark(&uuid), dev, btrfs_top(&uuid)];
-            args.extend(live.into_iter().cloned());
-            out.push(Cmd::script(LIVE_WAS_EMPTY, &args).why(format!(
-                "btrfs {uuid}: whether a file is there already that the main restore could take for the backup's: then what the mounted snapshots clone is read back"
-            )));
-        }
-        out
-    }
-
     /// The contents of the mounted snapshot at PATH, whose files the backup has
     /// at AT and which may clone from the live subvolume LIVE: made exact from
     /// the backup.
     fn fill(
         &mut self,
         prefix: &[String],
-        uuid: &str,
+        top: &str,
         (path, at): (&str, &str),
         live: &(String, String),
-        globs: &[String],
     ) -> Cmd {
-        let top = btrfs_top(uuid);
-        let mount_points = self.tree_mount_points();
-        let plan = self.btrfs.get(uuid).cloned().unwrap_or_default();
-        let unsure = plan.unsure_places(live, path, &mount_points, globs);
-        let mut archiver = prefix.to_vec();
-        archiver.extend(["restore", "--numeric-id", "--exact"].map(str::to_string));
+        let restore = ["restore", "--numeric-id", "--exact", "--clone-from"];
+        self.note_restore_options(&restore.map(str::to_string));
         let (id, from) = snapshot_path(&self.opts.snapshot, at);
-        archiver.extend([format!("{id}:{from}"), format!("{top}/{path}")]);
-        let clone_from = format!(
-            "{}={top}/{}",
-            snapshot_path(&self.opts.snapshot, &live.0).1,
-            live.1
-        );
-        self.note_restore_options(&archiver);
-        self.note_restore_options(&["--clone-from".to_string()]);
-        let strict = ("RUSTIC_STRICT_EXIT".to_string(), "true".to_string());
         let mut args = vec![
-            read_back_mark(uuid),
-            if unsure.is_none() { "always" } else { "" }.to_string(),
-            clone_from,
+            path.to_string(),
+            format!("{top}/{path}"),
+            format!("{id}:{from}"),
+            snapshot_path(&self.opts.snapshot, &live.0).1,
+            format!("{top}/{}", live.1),
         ];
         args.extend(checks_clones());
-        let places = unsure.unwrap_or_default();
-        args.push(places.len().to_string());
-        args.extend(places.iter().map(|p| format!("{top}/{p}")));
+        args.push(super::zfs_be::self_exe());
         args.push(RUN.to_string());
-        args.extend(archiver);
+        args.extend(prefix.iter().cloned());
         let mut c = Cmd::script(FILL, &args)
             .why(format!(
-                "{path}: made exact from the backup's {at}, cloning the files that {} has; read back where one of those might not be the backup's, unless the archiver compares them itself",
+                "{path}: made exact from the backup's {at}, cloning the files that {} has, then read back, unless the archiver compares them itself",
                 live.1
             ))
-            .archiver();
+            .archiver()
+            .warns();
+        let strict = ("RUSTIC_STRICT_EXIT".to_string(), "true".to_string());
         c.env.push(strict);
         c
     }
@@ -13145,8 +13096,8 @@ impl Builder<'_> {
     /// snapshots, in the source's ID order, each a snapshot of its base, then
     /// made exact from the backup (rustic-bko restore --exact); then the
     /// read-only flags, the default subvolume if it's one, and quotas; and the
-    /// mounts of those that have one.  GLOBS: the main restore's.
-    fn shared_snapshots(&mut self, prefix: &[String], globs: &[String], out: &mut Vec<Cmd>) {
+    /// mounts of those that have one.
+    fn shared_snapshots(&mut self, prefix: &[String], out: &mut Vec<Cmd>) {
         for fs in self.layout.arr(&["storage", "btrfs"]).to_vec() {
             let uuid = s(&fs, "uuid").unwrap_or_default();
             let Some(plan) = self
@@ -13197,7 +13148,7 @@ impl Builder<'_> {
                 .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
             for f in &plan.filled {
                 let from = out.len();
-                out.push(self.fill(prefix, &uuid, (&f.path, &f.at), &f.live, globs));
+                out.push(self.fill(prefix, &top, (&f.path, &f.at), &f.live));
                 if !f.is_part {
                     let undo = emptied(&top, &f.path, f.id.unwrap_or_default(), &exe);
                     mark.set(
@@ -13250,7 +13201,7 @@ impl Builder<'_> {
                         "{}: a snapshot of {} ({ids}), mounted at {} once it is made exact; if that fails, it is left empty and the restore goes on",
                         x.path, x.base, x.backup
                     )));
-                    out.push(self.fill(prefix, &uuid, (&x.path, &x.backup), live, globs));
+                    out.push(self.fill(prefix, &top, (&x.path, &x.backup), live));
                     let undo = emptied(&top, &x.path, x.new_id, &exe);
                     mark.set(
                         &mut out[from..],
@@ -13516,36 +13467,20 @@ impl Builder<'_> {
 
     /// Of PLAN's shared snapshots, of the btrfs FS, those that aren't only old
     /// states: the default subvolume, which the restored system may start from
-    /// (a transactional system's next slot); one below whose place something is
-    /// mounted, whose files come back with the snapshot's then
-    /// (load/landing.rs notes that) and are the live system's; and what those
-    /// are made from.  None: any may be one, as the system goes by images or
-    /// slots of its own.
+    /// (a transactional system's next slot), and what that is made from.  None:
+    /// any may be one, as the system goes by images or slots of its own.
     fn live_shared(&self, fs: &Value, plan: &super::shared::Plan) -> Option<BTreeSet<String>> {
         if !self.fstab_tree() {
             return None;
         }
         let mut out = BTreeSet::new();
         let default = Some(default_subvolume(fs));
-        let mount_points = self.tree_mount_points();
-        let has_mount = |x: &super::shared::Shared| {
-            let is_in = |p: &String| *p != x.backup && super::shared::under_dir(p, &x.backup);
-            mount_points.iter().any(is_in)
-        };
-        for x in plan
-            .shared
-            .iter()
-            .filter(|x| x.id == default || has_mount(x))
-        {
-            let mut next = Some(x);
-            while let Some(x) = next {
-                out.insert(x.path.clone());
-                let from = x.children.iter().filter_map(|c| c.base.clone());
-                for c in from.filter(|c| plan.is_shared(c)) {
-                    out.insert(c);
-                }
-                next = plan.get(&x.base).filter(|b| !out.contains(&b.path));
-            }
+        let mut next = plan.shared.iter().find(|x| x.id == default);
+        while let Some(x) = next {
+            out.insert(x.path.clone());
+            let from = x.children.iter().filter_map(|c| c.base.clone());
+            out.extend(from.filter(|c| plan.is_shared(c)));
+            next = plan.get(&x.base).filter(|b| !out.contains(&b.path));
         }
         Some(out)
     }
@@ -13618,12 +13553,6 @@ fn checks_clones() -> [String; 2] {
     [format!("{RUN_DIR}/restore.help"), "compared".into()]
 }
 
-/// Where the restore stage says that what mounted snapshots of the btrfs UUID
-/// clone is to be read back (`Builder::live_was_empty`).
-fn read_back_mark(uuid: &str) -> String {
-    format!("{RUN_DIR}/btrfs-read-back.{uuid}")
-}
-
 /// `Builder::mount_if_made`: the btrfs's device, its top level's place, the
 /// snapshot's path from there, and the command that mounts it.
 const MOUNT_IF_MADE: &str = r#"dev=$1; top=$2; path=$3; shift 4
@@ -13632,16 +13561,6 @@ made=
 [ ! -d "$top/$path" ] || [ "$(stat -c %i "$top/$path")" != 256 ] || made=y
 umount "$top" || exit
 if [ -n "$made" ]; then "$@"; else echo "$path: not made yet: the restore stage makes and mounts it"; fi"#;
-
-/// `Builder::live_was_empty`: the mark, the btrfs's device, its top level's
-/// place, and the live subvolumes' paths from there.  In doubt the mark stays.
-const LIVE_WAS_EMPTY: &str = r#"mark=$1; dev=$2; top=$3; shift 3
-: > "$mark" || exit
-mkdir -p "$top" && mount -t btrfs -o subvolid=5,noatime "$dev" "$top" || exit 0
-empty=y
-for d do found=$(find "$top/$d" ! -type d -print -quit) && [ -z "$found" ] || empty=; done
-umount "$top" || exit
-[ -z "$empty" ] || rm -f "$mark""#;
 
 /// A mounted snapshot's subvolume: its place, what it is a snapshot of, the
 /// directory it is in (which keeps its times), its ID in the plan, its name and
@@ -13661,25 +13580,37 @@ done
 "$@" clear-restricting-flags "$new" && touch -r "$times" "$in" || exit
 got=$(btrfs inspect-internal rootid "$new") && [ "$got" = "$id" ] || echo "$name: ID $got here, $id in the plan""#;
 
-/// `Builder::fill`: the mark (`read_back_mark`), not empty to read back
-/// whatever that says, --clone-from's value, `checks_clones`, how many places
-/// follow that may hold a file the backup has another version of
-/// (`Plan::unsure_places`), those, and the archiver's restore.  Where one of
-/// them holds anything but directories, or the mark is there, a wrong file may
-/// have been cloned: the restore once more, cloning nothing, reads every file
-/// back and writes what isn't the backup's.  Not after an archiver that
-/// compared them.
-const FILL: &str = r#"mark=$1; again=$2; from=$3; help=$4; compares=$5; n=$6; shift 6
-[ ! -e "$mark" ] || again=y
-while [ "$n" -gt 0 ]; do
-  if [ -e "$1" ] || [ -L "$1" ]; then
-    found=$(find "$1" ! -type d -print -quit) && [ -z "$found" ] || again=y
-  fi
-  n=$((n - 1)); shift
-done
-shift
-"$@" --clone-from "$from" || exit
-[ -z "$again" ] || grep -qsw -e "$compares" "$help" || "$@""#;
+/// `Builder::fill`: the snapshot's name and place, where the backup has it, the
+/// live subvolume it may clone from (where the backup has that, and its place),
+/// `checks_clones`, bko-holt, and the archiver.  Unless the archiver compares
+/// what it clones, the restore once more, cloning nothing: that reads every file
+/// back and writes what isn't the backup's (the first gave the directories the
+/// sticky bits that would refuse it: load/unflag.rs).  Where the backup hasn't got a path
+/// (it was left out of it), the archiver only says so and fails: one without the
+/// snapshot leaves it empty, one without the live subvolume clones nothing.
+const FILL: &str = r#"name=$1; d=$2; src=$3; from=$4; live=$5; help=$6; compares=$7; holt=$8; shift 9
+fill() { "$@" restore --numeric-id --exact "$src" "$d"; }
+# In doubt the backup has it.
+has() {
+  at=$1; shift
+  said=$("$@" ls "$at" 2>&1) && return
+  case $said in *"not found in tree"*|*"path "*": not found"*) return 1 ;; esac
+}
+"$@" restore --numeric-id --exact --clone-from "$from=$live" "$src" "$d" && {
+  grep -qsw -e "$compares" "$help" && exit
+  "$holt" clear-restricting-flags "$d" >/dev/null && fill "$@"
+  exit
+}
+rc=$?
+if ! has "$src" "$@"; then
+  echo "warning: $name is left empty: the backup hasn't got it" >&2
+  "$holt" clear-restricting-flags "$d" && find "$d" -xdev -mindepth 1 -delete
+elif ! has "${src%%:*}:$from" "$@"; then
+  echo "$name: restored without cloning: the backup hasn't got $from"
+  fill "$@"
+else
+  exit "$rc"
+fi"#;
 
 /// For a mounted snapshot that failed: its place, the directory it is in, its
 /// ID in the plan, and bko-holt.  An empty subvolume is left there: fstab's line

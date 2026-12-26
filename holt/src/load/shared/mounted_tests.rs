@@ -175,17 +175,13 @@ fn note<'a>(b: &'a Built, what: &str) -> &'a str {
     n.unwrap_or_else(|| panic!("no {what} in {:?}", b.notes))
 }
 
-/// The arguments of the step that fills SUB (`FILL`): whether it always reads
-/// back, --clone-from's value, the places it looks at first, below TOP, and the
-/// archiver's.
-fn fill<'a>(b: &'a Built, sub: &str) -> (&'a str, &'a str, Vec<String>, &'a [String]) {
-    let its = |c: &&Cmd| c.argv.last() == Some(&format!("{TOP}/{sub}")) && c.archiver;
-    let c = b.stage(Stage::Restore).iter().find(its).unwrap();
-    let a = &c.argv[4..];
-    let n: usize = a[5].parse().unwrap();
-    let places = a[6..6 + n].iter().map(|p| p[TOP.len()..].to_string());
-    assert_eq!(a[6 + n], "--run");
-    (&a[1], &a[2], places.collect(), &a[7 + n..])
+/// What the step that fills SUB (`FILL`) restores it from, and what it may
+/// clone from: `PATH=DIR`.
+fn fill<'a>(b: &'a Built, sub: &str) -> (&'a str, String) {
+    let a = &b.stage(Stage::Restore)[filled_at(b, sub)].argv[4..];
+    assert_eq!(a[1], format!("{TOP}/{sub}"));
+    assert_eq!(a[8], "--run");
+    (&a[2], format!("{}={}", a[3], a[4]))
 }
 
 /// (a) `format` and `mount` leave it out, and so does the main restore, its
@@ -205,14 +201,10 @@ fn a_timeshift_snapshot_of_fstabs() {
     let snapshot = format!("sh {TOP}/{TS} {TOP}/@rootfs ");
     let mounted = "sh /mnt/bko-target/mnt/old --run mount -t btrfs -o";
     let order = [
-        at(
-            &b,
-            "btrfs-read-back.b7b7b7b7-0000-4000-8000-000000000003 /dev/vdb3 ",
-        ),
         at(&b, "restore.globs latest /mnt/bko-target"),
         at(&b, "mount -t btrfs -o subvolid=5,noatime /dev/vdb3 "),
         at(&b, &snapshot),
-        at(&b, &format!("latest:/mnt/old {TOP}/{TS}")),
+        filled_at(&b, TS),
         at(&b, mounted),
         at(&b, "atimes.before.gz.part"),
     ];
@@ -223,12 +215,8 @@ fn a_timeshift_snapshot_of_fstabs() {
         "{}",
         c.shell()
     );
-    let (always, clone_from, _, a) = fill(&b, TS);
-    assert_eq!(
-        (always, clone_from),
-        ("", format!("/={TOP}/@rootfs").as_str())
-    );
-    assert!(a.contains(&"--exact".to_string()) && !a.contains(&"--target-metadata".to_string()));
+    let its = ("latest:/mnt/old", format!("/={TOP}/@rootfs"));
+    assert_eq!(fill(&b, TS), its);
     assert!(text(b.stage(Stage::Restore)).contains("no restore --exact"));
     assert!(!b.notes.iter().any(|n| n.contains(TS)), "{:?}", b.notes);
     assert_eq!(b.mounted_later, ["/mnt/bko-target/mnt/old"]);
@@ -246,7 +234,7 @@ fn a_read_only_snapshot_by_hand() {
     let ro = format!("btrfs property set -ts {TOP}/@home_old ro true");
     let order = [
         at(&b, &format!("sh {TOP}/@home_old {TOP}/@home ")),
-        at(&b, &format!("latest:/mnt/old {TOP}/@home_old")),
+        filled_at(&b, "@home_old"),
         at(&b, &ro),
         at(&b, "sh /mnt/bko-target/mnt/old --run mount"),
     ];
@@ -572,9 +560,11 @@ fn a_path_in_the_backup_and_a_pattern_in_a_name() {
     );
     let b = plan(&v, &["--repo", "/r", "--snapshot", "1a2b3c4d:/data"]);
     assert_eq!(globs(&b)[..2], [r"!/mnt/o\[l\]d", r"!/mnt/o\[l\]d/**"]);
-    let (_, clone_from, _, a) = fill(&b, "@old");
-    assert_eq!(clone_from, format!("/data/home={TOP}/@home"));
-    assert!(a.contains(&"1a2b3c4d:/data/mnt/o[l]d".to_string()), "{a:?}");
+    let its = (
+        "1a2b3c4d:/data/mnt/o[l]d",
+        format!("/data/home={TOP}/@home"),
+    );
+    assert_eq!(fill(&b, "@old"), its);
 }
 
 /// A snapshot that fstab mounts as what may be a working part of the system is
@@ -628,7 +618,7 @@ fn what_fstab_mounts_as_a_part_is_live() {
 
 /// Where the step that fills SUB is.
 fn filled_at(b: &Built, sub: &str) -> usize {
-    let its = |c: &Cmd| c.archiver && c.argv.last() == Some(&format!("{TOP}/{sub}"));
+    let its = |c: &Cmd| c.archiver && c.argv.get(4).is_some_and(|name| name == sub);
     b.stage(Stage::Restore).iter().position(its).unwrap()
 }
 
@@ -673,11 +663,11 @@ fn the_default_subvolume_is_live() {
     assert!(opens(&repo_plan(&v(5))) && !opens(&repo_plan(&v(259))));
 }
 
-/// @data is mounted below the place of @s/1, a snapshot that isn't mounted: its
-/// files come back with the snapshot's only.  The live system isn't whole
-/// without them, so a failure of that one ends the stage.
+/// @data is mounted below the place of @s/1, a snapshot that isn't mounted: the
+/// mount stage needs that place, so format makes the snapshot, as a full copy,
+/// and a note says so.  @s/2 is shared, from the live one too.
 #[test]
-fn one_with_a_mount_below_is_live() {
+fn one_with_a_mount_below_is_a_full_copy() {
     let v = layout(
         &[
             (257, "@home", 0, false),
@@ -698,11 +688,17 @@ fn one_with_a_mount_below_is_live() {
         ],
     );
     let b = repo_plan(&v);
-    let is_late = |n: &str| {
-        let its = at(&b, &format!("d={TOP}/@s/{n};"));
-        b.stage(Stage::Restore)[its].late.is_some()
-    };
-    assert!(!is_late("1") && is_late("2"));
+    assert!(note(&b, "@s/1: ").contains("/snaps/1/user is mounted below it"));
+    let f = text(b.stage(Stage::Format));
+    assert!(
+        f.contains(&format!("snapshot {TOP}/@home {TOP}/@s/1\n")) && !f.contains("/@s/2"),
+        "{f}"
+    );
+    let g = globs(&b);
+    assert!(g[0] == "!/snaps/2/**" && !g.contains(&"!/snaps/1/**".into()));
+    let r = text(b.stage(Stage::Restore));
+    assert!(!r.contains(&format!("{TOP}/@s/1")), "{r}");
+    at(&b, &format!("d={TOP}/@s/2;"));
 }
 
 /// Where the system goes by images or slots of its own, no snapshot is known
@@ -715,124 +711,6 @@ fn any_may_be_a_slot() {
         let r = b.stage(Stage::Restore);
         assert!(text(r).contains("--clone-from"), "{os}");
         assert_eq!(r.iter().any(|c| c.late.is_some()), is_late, "{os}");
-    }
-}
-
-/// Where a live subvolume may hold what the backup hasn't at that path: below
-/// other mounts and what the main restore leaves out; not where the very
-/// subvolume that lies there is mounted.  Written from two places: always.
-#[test]
-fn where_a_wrong_file_could_be_cloned() {
-    let b = repo_plan(&timeshift());
-    let r = |p: &str| format!("/@rootfs/{p}");
-    assert_eq!(
-        fill(&b, TS).2,
-        [r(".bko-holt"), r("boot"), r("home"), r("mnt/old")]
-    );
-    // The top level too, where every subvolume shows again: the mount points
-    // below an alias are let through, so what /home hides in the root is
-    // restored there.
-    let mut v = timeshift();
-    mounted(&mut v, "/mnt/top", "");
-    let b = repo_plan(&v);
-    let (always, _, places, _) = fill(&b, TS);
-    assert_eq!(always, "");
-    assert!(
-        places.contains(&r("home")) && places.contains(&r("mnt/top")),
-        "{places:?}"
-    );
-    // @rootfs/srv is mounted at /srv, its own place: the backup has it there.
-    let mut v = layout(
-        &[(257, "@rootfs/srv", 0, false), (258, TS, 256, false)],
-        &[("/srv", "@rootfs/srv"), ("/mnt/old", TS)],
-        &[
-            ("/srv", "subvol=@rootfs/srv"),
-            ("/mnt/old", &format!("subvol={TS}")),
-        ],
-    );
-    let b = repo_plan(&v);
-    let (always, _, places, _) = fill(&b, TS);
-    assert_eq!(
-        (always, places),
-        ("", vec![r(".bko-holt"), r("boot"), r("mnt/old")])
-    );
-    // By two lines of fstab: written from two places.
-    mounted(&mut v, "/mnt/srv", "@rootfs/srv");
-    line(&mut v, "/mnt/srv", "subvol=@rootfs/srv");
-    let b = repo_plan(&v);
-    let (always, _, places, _) = fill(&b, TS);
-    assert_eq!((always, places.len()), ("always", 0));
-}
-
-/// The same, asked directly, for what those layouts don't have.
-#[test]
-fn what_is_sure_to_be_the_backups() {
-    use super::{Mount, Own, Plan, Shared};
-    let live = ("/srv/w".to_string(), "@w".to_string());
-    let own = |readonly| Own {
-        path: "@w/old".into(),
-        id: Some(300),
-        at: "/mnt/old".into(),
-        live: live.clone(),
-        readonly,
-        is_part: false,
-    };
-    let mounts = vec![Mount {
-        target: "/srv/w".into(),
-        subvol: "@w".into(),
-    }];
-    let plan = Plan {
-        mounts,
-        ..Plan::default()
-    };
-    let ask = |p: &Plan, globs: &[&str]| {
-        let globs: Vec<String> = globs.iter().map(ToString::to_string).collect();
-        p.unsure_places(&live, "@old", &["/srv/w/in".to_string()], &globs)
-    };
-    let places = |p: &[&str]| Some(p.iter().map(ToString::to_string).collect::<Vec<_>>());
-    assert_eq!(ask(&plan, &[]), places(&["@w/in"]));
-    assert_eq!(
-        ask(&plan, &["!/srv/w/x/**", "!/home/**", "/srv/w/x/y"]),
-        places(&["@w/in", "@w/x"])
-    );
-    // The live subvolume isn't written from its own place: by an alias that is
-    // let through, or not at all, or that can't be told.
-    assert_eq!(
-        ask(
-            &Plan {
-                written_twice: true,
-                ..plan.clone()
-            },
-            &[]
-        ),
-        None
-    );
-    for g in ["!/srv/w", "!/srv/**", "!/s*"] {
-        assert_eq!(ask(&plan, &[g]), None, "{g}");
-    }
-    // Another mounted snapshot lies in it, and is left out there: what the
-    // backup has of it is from its own mount, a moment later if it is
-    // writable.
-    for readonly in [true, false] {
-        let its = if readonly {
-            places(&["@w/in"])
-        } else {
-            places(&["@w/in", "@w/old"])
-        };
-        let shared = vec![Shared {
-            mounted: true,
-            ..super::of_own(&own(readonly))
-        }];
-        let p = Plan {
-            shared,
-            ..plan.clone()
-        };
-        assert_eq!(ask(&p, &["!/srv/w/old/**"]), its, "{readonly}");
-        let p = Plan {
-            filled: vec![own(readonly)],
-            ..plan.clone()
-        };
-        assert_eq!(ask(&p, &["!/srv/w/old/**"]), its, "{readonly}");
     }
 }
 
@@ -871,7 +749,11 @@ esac"#,
     // The archiver, and bko-holt.
     (
         "rustic-bko",
-        r#"echo "restore $*" >>"$B/log"; [ ! -e "$B/no-restore" ]"#,
+        r#"echo "restore $*" >>"$B/log"
+for a do case " ${a%%=*} latest:${a%%=*} " in *" $(cat "$B/gone" 2>/dev/null || echo -) "*)
+  echo "error: Node \`${a##*/}\` not found in tree" >&2; exit 1 ;;
+esac; done
+[ ! -e "$B/no-restore" ] || { echo "error: connection lost" >&2; exit 1; }"#,
     ),
     ("bko-holt", "exit 0"),
 ];
@@ -936,7 +818,7 @@ impl Bench {
             .unwrap();
         (
             o.status.success(),
-            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned(),
         )
     }
 
@@ -964,89 +846,71 @@ fn step<'a>(b: &'a Built, what: &str) -> &'a Cmd {
     &b.stage(Stage::Restore)[at(b, what)]
 }
 
-/// The archiver runs a second time, cloning nothing, where a wrong file may
-/// have been cloned, and only there; not one that compares what it clones,
-/// which its help says.
+/// The step that fills Timeshift's snapshot, on a bench where it is made
+/// already.
+fn filling(name: &str) -> (Built, Bench) {
+    let b = Bench::new(name);
+    b.write(&Bench::top(&format!("{TS}/a")), "cloned");
+    (repo_plan(&timeshift()), b)
+}
+
+/// The archiver runs a second time, cloning nothing, as a wrong file may have
+/// been cloned: not one that compares what it clones, which its help says, nor
+/// after one that failed.
 #[test]
 fn what_may_be_wrong_is_read_back() {
-    let plan = repo_plan(&timeshift());
-    let c = step(&plan, &format!("latest:/mnt/old {TOP}/{TS}"));
-    let b = Bench::new("fill");
+    let (plan, b) = filling("fill");
+    let c = &plan.stage(Stage::Restore)[filled_at(&plan, TS)];
     let runs = |b: &Bench| {
         assert!(b.run(c).0);
         let log = b.log("restore");
-        let first = log[0].ends_with(&format!(
-            "--clone-from /={}/@rootfs",
-            b.path(&Bench::top(""))
-                .display()
-                .to_string()
-                .trim_end_matches('/')
-        ));
-        assert!(
-            first && log.iter().skip(1).all(|l| !l.contains("--clone-from")),
-            "{log:?}"
-        );
-        log.len()
+        let its = |l: &String| l.contains(" restore --numeric-id --exact ");
+        assert!(log.iter().all(its), "{log:?}");
+        log.iter()
+            .map(|l| l.contains(" --clone-from /="))
+            .collect::<Vec<_>>()
     };
-    // Directories alone hold nothing to clone; nor is a place that isn't one.
-    std::fs::create_dir_all(b.path(&Bench::top("@rootfs/home/me"))).unwrap();
-    b.write(
-        &Bench::top("@rootfs/etc/fstab"),
-        "a file that isn't at risk",
-    );
-    assert_eq!(runs(&b), 1);
-    b.write(&Bench::top("@rootfs/home/me/x"), "hidden by /home");
-    assert_eq!(runs(&b), 2);
-    std::fs::remove_file(b.path(&Bench::top("@rootfs/home/me/x"))).unwrap();
-    std::os::unix::fs::symlink("/", b.path(&Bench::top("@rootfs/home/me/x"))).unwrap();
-    assert_eq!(runs(&b), 2);
-    std::fs::remove_file(b.path(&Bench::top("@rootfs/home/me/x"))).unwrap();
-    // The mark: the live one held files before the main restore.
-    let mark = "run/btrfs-read-back.b7b7b7b7-0000-4000-8000-000000000003";
-    b.write(mark, "");
-    assert_eq!(runs(&b), 2);
+    assert_eq!(runs(&b), [true, false]);
     let help = "run/restore.help";
     b.write(
         help,
         "--clone-from <PATH=DIR>  With --exact: files are cloned from there",
     );
-    assert_eq!(runs(&b), 2);
+    assert_eq!(runs(&b), [true, false]);
     b.write(help, "are cloned from there, their contents compared first");
-    assert_eq!(runs(&b), 1);
+    assert_eq!(runs(&b), [true]);
     std::fs::remove_file(b.path(help)).unwrap();
-    std::fs::remove_file(b.path(mark)).unwrap();
-    assert_eq!(runs(&b), 1);
-    // Nothing more once the archiver failed.
-    b.write(mark, "");
     b.write("no-restore", "");
     assert!(!b.run(c).0);
-    assert_eq!(b.log("restore").len(), 1);
+    assert_eq!(b.log("restore").len(), 3, "the restore, and what it asks");
 }
 
-/// The mark is there unless the live subvolume was seen to hold nothing.
+/// What the backup hasn't got, as it was left out of it: the snapshot stays
+/// empty, and that is said; without the live subvolume nothing is cloned.  Any
+/// other failure is one.
 #[test]
-fn whether_the_live_one_was_empty() {
-    let plan = repo_plan(&timeshift());
-    let c = step(
-        &plan,
-        "btrfs-read-back.b7b7b7b7-0000-4000-8000-000000000003 /dev/vdb3 ",
+fn what_the_backup_hasnt_got() {
+    let (plan, b) = filling("gone");
+    let c = &plan.stage(Stage::Restore)[filled_at(&plan, TS)];
+    let a = b.path(&Bench::top(&format!("{TS}/a")));
+    b.write("gone", "latest:/");
+    let (ok, out) = b.run(c);
+    assert!(
+        ok && a.exists() && out.contains("restored without cloning"),
+        "{out}"
     );
-    let b = Bench::new("empty");
-    let mark = b.path("run/btrfs-read-back.b7b7b7b7-0000-4000-8000-000000000003");
-    let marked = || {
-        assert!(b.run(c).0);
-        mark.exists()
-    };
-    // (The live subvolume isn't there: in doubt.)
-    assert!(marked());
-    std::fs::create_dir_all(b.path(&Bench::top("@rootfs/mnt/old"))).unwrap();
-    assert!(!marked());
-    b.write(&Bench::top("@rootfs/etc/fstab"), "the boot stage's");
-    assert!(marked());
-    std::fs::remove_file(b.path(&Bench::top("@rootfs/etc/fstab"))).unwrap();
-    assert!(!marked());
-    b.write("no-mount", "");
-    assert!(marked());
+    assert!(b.log("restore").last().unwrap().ends_with(TS));
+    b.write("gone", "latest:/mnt/old");
+    let (ok, out) = b.run(c);
+    let said = format!("warning: {TS} is left empty: the backup hasn't got it");
+    assert!(ok && out.contains(&said), "{out}");
+    assert!(!a.exists() && a.parent().unwrap().exists());
+    assert!(c.warns);
+    // (An archiver that can't open the repository says something else.)
+    b.write(&Bench::top(&format!("{TS}/a")), "cloned");
+    b.write("gone", "");
+    b.write("no-restore", "");
+    assert!(!b.run(c).0 && a.exists());
 }
 
 /// The mount stage mounts it only where an earlier restore stage made it, and

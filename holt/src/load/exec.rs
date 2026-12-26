@@ -5878,7 +5878,7 @@ mod tests {
         assert_eq!(code, EXIT_FAILED, "{err}");
         assert!(done.exists() && marked.exists(), "{err}");
         assert!(
-            ran_it("-mindepth 1 -delete") && ran_it("latest:/mnt/b "),
+            ran_it("btrfs filesystem sync") && ran_it("latest:/mnt/b "),
             "{err}"
         );
         assert!(
@@ -5947,7 +5947,7 @@ mod tests {
         assert_eq!(
             ran.borrow()
                 .iter()
-                .filter(|c| c.contains("-mindepth 1 -delete"))
+                .filter(|c| c.contains("btrfs filesystem sync"))
                 .count(),
             2
         );
@@ -5980,7 +5980,7 @@ mod tests {
         );
         // Not taken away: that is said.
         let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
-            let fails = [first, "-mindepth 1 -delete"]
+            let fails = [first, "btrfs filesystem sync"]
                 .iter()
                 .any(|x| c.shell().contains(x));
             if fails {

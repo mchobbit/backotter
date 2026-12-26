@@ -136,11 +136,6 @@ pub struct Plan {
     /// any subvolume, and filled by the restore stage before `shared`,
     /// cloning what the live subvolume has.
     pub filled: Vec<Own>,
-    /// The filesystem's mounts, as `plan_among` was given them.
-    pub mounts: Vec<Mount>,
-    /// The main restore may write a live subvolume's files from two places
-    /// of the backup (an alias that isn't left out).
-    pub written_twice: bool,
     pub notes: Vec<String>,
 }
 
@@ -221,71 +216,6 @@ impl Plan {
         self.shared
             .iter()
             .find(|s| s.mounted && trim(&s.backup) == trim(at))
-    }
-
-    /// The paths from the top level, in the live subvolume LIVE (its mount
-    /// point and path), at and below which it may hold something else than
-    /// the backup has there, so that the archiver could take a wrong file
-    /// for one to clone (`clone_sources` goes by path and size): under
-    /// another mount, and where GLOBS, the main restore's, leave something
-    /// out.  There the main restore writes nothing from the path that the
-    /// archiver goes by, and what is there came another way (an alias's
-    /// mount points, let through).  For the snapshot ME, which the archiver
-    /// itself passes over.  `MOUNT_POINTS`: the mount stage's, as paths of the
-    /// restored system.  None: it can't be told.
-    pub fn unsure_places(
-        &self,
-        live: &(String, String),
-        me: &str,
-        mount_points: &[String],
-        globs: &[String],
-    ) -> Option<Vec<String>> {
-        let (at, sub) = (trim(&live.0), live.1.as_str());
-        let own = |p: &str| {
-            self.shared.iter().any(|s| s.mounted && s.path == p)
-                || self.filled.iter().any(|f| f.path == p)
-        };
-        // Written from two places: a subvolume of the region mounted twice.
-        let twice = self.mounts.iter().any(|m| {
-            let same = self.mounts.iter().filter(|o| o.subvol == m.subvol);
-            under(&m.subvol, sub) && !own(&m.subvol) && same.count() > 1
-        });
-        if twice || self.written_twice {
-            return None;
-        }
-        let points = self.mount_points.iter().chain(mount_points);
-        let mut at_risk: BTreeSet<String> = points.map(|p| trim(p).to_string()).collect();
-        for g in globs.iter().filter_map(|g| g.strip_prefix('!')) {
-            let p = literal(g.strip_suffix("/**").unwrap_or(g))?;
-            // The live subvolume itself left out, or what it lies in.
-            if under_dir(at, trim(&p)) {
-                return None;
-            }
-            at_risk.insert(trim(&p).to_string());
-        }
-        let mut out: BTreeSet<String> = BTreeSet::new();
-        for p in at_risk.iter().filter(|p| *p != at && under_dir(p, at)) {
-            let rest = p[at.trim_end_matches('/').len()..].trim_start_matches('/');
-            let here = join_sub(sub, rest);
-            // What is mounted there is the subvolume that lies there.
-            let its_place = |m: &Mount| trim(&m.target) == p && m.subvol == here;
-            // Another snapshot's place: nothing is there before it is made,
-            // and it is made exact from there after.  A mounted one's files
-            // are read at its mount point: the same if nothing could write
-            // to it.
-            let made = |s: &Shared| under(&here, &s.path) && (!s.mounted || s.readonly);
-            let filled = |f: &Own| under(&here, &f.path) && f.readonly;
-            let is_sure = under(&here, me)
-                || self.mounts.iter().any(its_place)
-                || self.shared.iter().any(made)
-                || self.filled.iter().any(filled);
-            if !is_sure {
-                out.insert(here);
-            }
-        }
-        let all = out.clone();
-        out.retain(|p| !all.iter().any(|o| o != p && under(p, o)));
-        Some(out.into_iter().collect())
     }
 
     /// Whether `globs` lets a path through again (a glob without `!`).
@@ -455,21 +385,6 @@ pub(crate) fn glob_literal(path: &str) -> String {
     out
 }
 
-/// The path that the pattern P alone matches (`glob_literal`'s inverse); None:
-/// it isn't one path's.
-fn literal(p: &str) -> Option<String> {
-    let mut out = String::with_capacity(p.len());
-    let mut cs = p.chars();
-    while let Some(c) = cs.next() {
-        match c {
-            '\\' => out.push(cs.next()?),
-            '*' | '?' | '[' | ']' | '{' | '}' => return None,
-            c => out.push(c),
-        }
-    }
-    out.starts_with('/').then_some(out)
-}
-
 /// The mount points among MOUNT_POINTS strictly below the alias ALIAS:
 /// the backup holds there what was mounted there, another filesystem or
 /// another subvolume, not the aliased subvolume's files (audit meta-1).
@@ -538,15 +453,6 @@ fn join(target: &str, rest: &str) -> String {
         format!("/{rest}")
     } else {
         format!("{target}/{rest}")
-    }
-}
-
-/// REST below the subvolume OUTER, as a path from the top level.
-fn join_sub(outer: &str, rest: &str) -> String {
-    if outer.is_empty() {
-        rest.to_string()
-    } else {
-        format!("{outer}/{rest}")
     }
 }
 
@@ -704,7 +610,6 @@ fn plan_making(subs: &[Sub], mounts: &[Mount], others: &[String], own: &[Own]) -
         aliases: aliases(mounts, others),
         alias_mounts: alias_mounts(mounts, others),
         mount_points: mount_points.into_iter().collect(),
-        mounts: mounts.to_vec(),
         ..Plan::default()
     };
     // Those the main restore fills: the mounted ones but OWN.
@@ -753,6 +658,13 @@ fn plan_making(subs: &[Sub], mounts: &[Mount], others: &[String], own: &[Own]) -
         let Some(backup) = backup_path(mounts, others, &s.path) else {
             continue;
         };
+        // What is mounted below its place is mounted, and restored, before the
+        // snapshots are made.
+        let is_below = |p: &&String| trim(p) != trim(&backup) && under_dir(trim(p), trim(&backup));
+        if let Some(p) = plan.mount_points.iter().find(is_below) {
+            plan.notes.push(format!("{}: {p} is mounted below it, so it is restored as a full copy, not as a snapshot sharing its extents", s.path));
+            continue;
+        }
         // Subvolumes nested in it: a snapper slot's are its children (each
         // slot's /etc, on transactional-update), unless one is mounted;
         // any other snapshot with one is restored in full.

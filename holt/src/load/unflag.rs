@@ -25,20 +25,37 @@
 //! hasn't got is removed.  The snapshot ends with the source's flags,
 //! exactly; the base keeps its own (this changes DIR alone).
 //!
+//! It also removes the empty directories that btrfs leaves in a snapshot
+//! where the base has a subvolume nested (inode 2, `Flags::is_stub`).
+//! Nothing can be made in one, and its mode, owner and times can't be set:
+//! where the backup has a directory with files there, as the source's
+//! snapshot was taken before the subvolume was made (systemd's
+//! /var/lib/machines), the restore fails, "Permission denied", and where it
+//! has an empty one with mode 0700, that comes back 0755.  With the directory
+//! gone, the restore makes a real one.
+//!
+//! And it takes the sticky bit off each directory that others may write in
+//! (/tmp, /var/tmp).  In one, Linux refuses even root an open with `O_CREAT`
+//! of another user's file (`fs.protected_regular`, which systemd sets to 1 and
+//! Debian and Ubuntu to 2), and rustic-bko opens a file so to rewrite it: a
+//! user's file there that has changed since the snapshot failed it at every
+//! try, "Permission denied".  The exact restore puts each directory's mode
+//! back, after its files.
+//!
 //! Each entry is opened by its name in its directory's descriptor, through
 //! /proc/self/fd, so a tree deeper than `PATH_MAX` is walked whole; symlinks
 //! aren't followed and special files aren't opened.  Each entry cleared is
-//! printed, `clear-restricting-flags: PATH: i a` (what it had; PATH from
-//! DIR, bytes outside printable ASCII as \xNN), then the count.  A file
+//! printed, `clear-restricting-flags: PATH: i a` (what it had, `t` the sticky
+//! bit; PATH from DIR, bytes outside printable ASCII as \xNN), then the count.  A file
 //! system that keeps no inode flags (the ioctl's ENOTTY, EOPNOTSUPP,
 //! EINVAL) has none to clear.  Anything else that fails is an error,
 //! `bko-holt clear-restricting-flags: ...`, exit status 1, once the rest
 //! is done.  Linux only (btrfs).
 
-use std::fs::{File, FileType};
+use std::fs::{File, FileType, Metadata};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -56,15 +73,24 @@ pub trait Flags {
     fn get(&mut self, f: &File) -> io::Result<Option<u32>>;
     /// Sets them to FLAGS.
     fn set(&mut self, f: &File, flags: u32) -> io::Result<()>;
+    /// Whether M is what btrfs shows in a snapshot where a subvolume is
+    /// nested in what it was taken of: a directory with the inode number 2
+    /// (`BTRFS_EMPTY_SUBVOL_DIR_OBJECTID`), which no other has there.
+    fn is_stub(&self, m: &Metadata) -> bool {
+        m.is_dir() && m.ino() == 2
+    }
 }
 
 /// What a walk did: the entries it looked at, those it cleared (each's
-/// path from DIR, empty for DIR, and the restricting flags it had), and
-/// what failed.
+/// path from DIR, empty for DIR, and the restricting flags it had), the
+/// directories whose sticky bit it took off, btrfs's empty directories it
+/// removed, and what failed.
 #[derive(Debug, Default)]
 pub struct Walked {
     pub seen: u64,
     pub cleared: Vec<(Vec<u8>, u32)>,
+    pub unstuck: Vec<Vec<u8>>,
+    pub removed: Vec<Vec<u8>>,
     pub errors: Vec<String>,
 }
 
@@ -98,7 +124,9 @@ pub fn letters(flags: u32) -> String {
 }
 
 /// Takes the restricting flags off each regular file and directory in
-/// DIR that has any, DIR included, through OPS.  Err when DIR can't be
+/// DIR that has any, DIR included, through OPS, and the sticky bit off each
+/// directory that others may write in; and removes btrfs's empty directories
+/// below it (`Flags::is_stub`).  Err when DIR can't be
 /// walked at all (it isn't a directory, or can't be opened).
 pub fn clear_tree(dir: &Path, ops: &mut impl Flags) -> Result<Walked, String> {
     let m = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -112,7 +140,8 @@ pub fn clear_tree(dir: &Path, ops: &mut impl Flags) -> Result<Walked, String> {
     Ok(w)
 }
 
-/// The entry F (REL): its restricting flags off, if it has any.
+/// The entry F (REL): its restricting flags off, if it has any, then a shared
+/// directory's sticky bit.
 fn one(f: &File, rel: &[u8], ops: &mut impl Flags, w: &mut Walked) {
     w.seen += 1;
     match ops.get(f) {
@@ -128,6 +157,19 @@ fn one(f: &File, rel: &[u8], ops: &mut impl Flags, w: &mut Walked) {
         Err(e) => w
             .errors
             .push(format!("{}: its flags not read: {e}", show(rel))),
+    }
+    match f.metadata() {
+        Ok(m) if m.is_dir() && m.mode() & 0o1000 != 0 && m.mode() & 0o022 != 0 => {
+            let mode = m.mode() & 0o6777;
+            match f.set_permissions(std::fs::Permissions::from_mode(mode)) {
+                Ok(()) => w.unstuck.push(rel.to_vec()),
+                Err(e) => w
+                    .errors
+                    .push(format!("{}: its sticky bit not taken off: {e}", show(rel))),
+            }
+        }
+        Ok(_) => {}
+        Err(e) => w.errors.push(format!("{}: {e}", show(rel))),
     }
 }
 
@@ -172,6 +214,12 @@ fn walk(dir: &File, rel: &mut Vec<u8>, ops: &mut impl Flags, w: &mut Walked) {
             // What was opened is what the directory listed (not a symlink
             // or a special file put there since).
             Ok(f) => match f.metadata() {
+                Ok(m) if same_kind(m.file_type(), ft) && ops.is_stub(&m) => {
+                    match std::fs::remove_dir(at.join(&name)) {
+                        Ok(()) => w.removed.push(rel.clone()),
+                        Err(e) => w.errors.push(format!("{}: not removed: {e}", show(rel))),
+                    }
+                }
                 Ok(m) if same_kind(m.file_type(), ft) => {
                     one(&f, rel, ops, w);
                     if ft.is_dir() {
@@ -343,6 +391,15 @@ pub fn main(args: &[String]) -> u8 {
     for (rel, fl) in &w.cleared {
         println!("clear-restricting-flags: {}: {}", show(rel), letters(*fl));
     }
+    for rel in &w.unstuck {
+        println!("clear-restricting-flags: {}: t", show(rel));
+    }
+    for rel in &w.removed {
+        println!(
+            "clear-restricting-flags: {}: removed, the empty directory btrfs has in a snapshot where a subvolume is nested",
+            show(rel)
+        );
+    }
     println!(
         "clear-restricting-flags: {dir}: {} of {} entries were immutable or append-only, now neither, for the exact restore to give back as its snapshot has them",
         w.cleared.len(),
@@ -367,6 +424,7 @@ mod tests {
         flags: HashMap<u64, u32>,
         sets: Vec<u64>,
         refuse: Option<u64>,
+        stubs: Vec<u64>,
     }
 
     impl Flags for Fake {
@@ -381,6 +439,9 @@ mod tests {
             self.sets.push(ino);
             self.flags.insert(ino, flags);
             Ok(())
+        }
+        fn is_stub(&self, m: &Metadata) -> bool {
+            Kernel.is_stub(m) || self.stubs.contains(&m.ino())
         }
     }
 
@@ -436,6 +497,75 @@ mod tests {
         );
         // DIR, etc, link, plain, srv, bs2, b, f26, f31: not sym or fifo.
         assert_eq!(w.seen, 9);
+    }
+
+    /// The empty directories btrfs leaves where a subvolume was nested go,
+    /// from an immutable directory too; one that isn't empty is reported.
+    #[test]
+    fn btrfss_empty_directories_go() {
+        let t = crate::testutil::TempDir::new("unflag-stubs");
+        let d = t.path().join("root");
+        for x in ["var/lib/machines", "var/lib/portables", "var/own", "srv/a"] {
+            std::fs::create_dir_all(d.join(x)).unwrap();
+        }
+        let its = |p: &str| ino(&d.join(p));
+        let mut ops = Fake {
+            stubs: vec![
+                its("var/lib/machines"),
+                its("var/lib/portables"),
+                its("srv"),
+            ],
+            ..Fake::default()
+        };
+        ops.flags.insert(its("var/lib"), IMMUTABLE);
+        let w = clear_tree(&d, &mut ops).unwrap();
+        assert_eq!(
+            w.removed,
+            [b"var/lib/machines".to_vec(), b"var/lib/portables".to_vec()]
+        );
+        assert_eq!(w.cleared.len(), 1);
+        assert!(!d.join("var/lib/machines").exists() && !d.join("var/lib/portables").exists());
+        assert!(d.join("var/own").exists() && d.join("srv/a").exists());
+        assert!(
+            w.errors.len() == 1 && w.errors[0].starts_with("srv: not removed: "),
+            "{:?}",
+            w.errors
+        );
+    }
+
+    /// The sticky bit goes off the directories others may write in, DIR
+    /// itself and one in an immutable one included: not off their own, and not
+    /// off a file; the other bits stay.
+    #[test]
+    fn a_shared_directorys_sticky_bit_goes() {
+        let t = crate::testutil::TempDir::new("unflag-sticky");
+        let d = t.path().join("root");
+        std::fs::create_dir_all(d.join("var/tmp/mine")).unwrap();
+        std::fs::create_dir_all(d.join("grp")).unwrap();
+        std::fs::write(d.join("var/tmp/f"), b"").unwrap();
+        let set = |p: &str, m| {
+            std::fs::set_permissions(d.join(p), std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let modes = [
+            ("grp", 0o3770, 0o2770),
+            ("var/tmp/mine", 0o1755, 0o1755),
+            ("var/tmp/f", 0o1666, 0o1666),
+            ("var/tmp", 0o1777, 0o777),
+            ("", 0o1777, 0o777),
+        ];
+        for (p, m, _) in modes {
+            set(p, m);
+        }
+        let mut ops = Fake::default();
+        ops.flags.insert(ino(&d.join("var")), IMMUTABLE);
+        let w = clear_tree(&d, &mut ops).unwrap();
+        assert!(w.errors.is_empty(), "{:?}", w.errors);
+        let got: Vec<String> = w.unstuck.iter().map(|r| show(r)).collect();
+        assert_eq!(got, [".", "grp", "var/tmp"]);
+        for (p, _, m) in modes {
+            let is = std::fs::metadata(d.join(p)).unwrap().mode() & 0o7777;
+            assert_eq!(is, m, "{p}");
+        }
     }
 
     /// A tree deeper than `PATH_MAX` (`BackShot2`'s deep0) is walked whole:

@@ -61,6 +61,13 @@ pub(crate) fn kernel_subvol(opts: &str) -> Option<&str> {
     }
 }
 
+/// A subvolume as the kernel writes it, and with it `storage.mounts`,
+/// `storage.backup_sources` and `storage.btrfs`' `mounted_subvolumes`, without
+/// its slashes and escapes.
+pub(crate) fn bare(subvol: &str) -> String {
+    unescape(subvol).trim_matches('/').to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Mount {
     pub id: u32,
@@ -308,7 +315,7 @@ pub fn alias_of<'a>(m: &Mount, mounts: &[&'a Mount]) -> Option<&'a Mount> {
 
 impl Mount {
     /// The btrfs subvolume (subvol=) of a btrfs mount, as the kernel writes it
-    /// (`covered::bare`).
+    /// (`bare`).
     pub fn btrfs_subvol(&self) -> Option<String> {
         kernel_subvol(&self.super_options).map(str::to_string)
     }
@@ -317,7 +324,7 @@ impl Mount {
     /// kernels) counts as one.
     pub fn is_subvolume_root(&self) -> bool {
         match self.btrfs_subvol() {
-            Some(sv) => crate::covered::bare(&sv) == self.root.trim_matches('/'),
+            Some(sv) => bare(&sv) == self.root.trim_matches('/'),
             None => true,
         }
     }

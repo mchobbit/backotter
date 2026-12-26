@@ -186,11 +186,11 @@ pub fn hc_script(t: &str, top: &str) -> String {
 {SUBVOL_FNS}[ -f "$f" ] || {{ echo "transactional: {hc} isn't in the restored /var" >&2; exit 1; }}
 o=$f; noid() {{ sed 's/^LAST_WORKING_BTRFS_ID=.*/LAST_WORKING_BTRFS_ID=/' "$1"; }}
 if [ -e {k} ] || [ -L {k} ]; then
-  [ -f {k} ] && [ ! -L {k} ] && grep -q '^LAST_WORKING_SNAPSHOT=.' {k} || {{ echo "transactional: {k}, the copy of {hc} that an earlier run kept, isn't whole: nothing is changed. Restore again (--only restore, then --only boot), or, if {hc} in the restored system is right, remove the copy and run this again" >&2; exit 1; }}
+  [ -f {k} ] && [ ! -L {k} ] && grep -q '^LAST_WORKING_SNAPSHOT=.' {k} || {{ echo "transactional: {k}, where an earlier run kept a copy of {hc}, isn't whole or isn't a file: nothing is changed. Restore again (--only restore, then --only boot), or, if {hc} in the restored system is right, run rm -rf {k}, then this again" >&2; exit 1; }}
   a=$(noid {k}) && b=$(noid "$f") || exit 1
   case $a in
   "$b"*) o={k}; echo "transactional: {hc}: an earlier run stopped while it changed it: made again from the copy kept then" ;;
-  *) echo "transactional: {hc} isn't the file that an earlier run was changing when it stopped: another /var is mounted, or the file was changed since. Nothing is changed. Mount the right /var, or, if this file is right, remove {k}, the copy of the other as restored; then run this again" >&2; exit 1 ;;
+  *) echo "transactional: {hc} isn't the file that an earlier run was changing when it stopped: another /var is mounted, or the file was changed since. Nothing is changed. Mount the right /var, or, if this file is right, remove {k}, the copy of the other as restored; then run this again. Or restore again (--only restore, then --only boot)" >&2; exit 1 ;;
   esac
 fi
 p=$(sed -n 's/^LAST_WORKING_SNAPSHOT=//p' "$o" | tail -n 1); p=${{p#\"}}; p=${{p%\"}}; p=${{p#\'}}; p=${{p%\'}}

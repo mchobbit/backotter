@@ -168,7 +168,11 @@ table over data no probe names too.  `format` first unmounts the btrfs top level
 keystore that attempt left mounted.  `restore` and `boot` do the same with
 the top levels (`RUN_DIR/btrfs/UUID`, this layout's alone) before they change
 anything, for a run killed in them; one that is in use stays, and the stage
-fails and says so.
+fails and says so.  It does too, before it unmounts any, while a process other
+than load and what started it names one or a path below it in its arguments: a
+command of the killed run may live on (the archiver, waiting for the network)
+and would then write into `/run`.  A second load run by hand at the same time
+isn't noticed between two of its commands.
 Nor do the file systems on the disks say that `format` ran: `partition`
 zeroes each partition's first 4 MiB (none on the BSDs, illumos and Haiku),
 and an md array whose data starts past that gives an earlier restore's back,
@@ -268,8 +272,12 @@ one's programs wrote.
   Where the file has any other text, another `/var` is mounted, or it was
   changed since.  Nothing tells which, and the copy may be the only good one:
   the stage fails, changes neither, and names the copy, for the user to mount
-  the right `/var` or remove the copy.  One that was only cut short by hand
-  can't be told from a stop's.  Where the file isn't there (`/var` not
+  the right `/var` or remove the copy.  Not noticed, and so made from the copy,
+  which is used up: a file that was only cut short by hand, and another
+  `/var`'s that has the same text but for the ID (from an earlier restore of
+  the same system), is empty, or is a beginning of the copy.  A new restore
+  clears the copy once its last copy command has ended, not as the stage
+  begins.  Where the file isn't there (`/var` not
   mounted), the stage fails too, keeps nothing new and leaves the copy.  A copy
   that isn't a regular file with a `LAST_WORKING_SNAPSHOT` line isn't used: the
   stage fails.

@@ -294,11 +294,11 @@ issub() { [ -n "$(subid "$1")" ]; }
 [ -f "$f" ] || { echo "transactional: /var/lib/misc/health-check.state isn'\''t in the restored /var" >&2; exit 1; }
 o=$f; noid() { sed '\''s/^LAST_WORKING_BTRFS_ID=.*/LAST_WORKING_BTRFS_ID=/'\'' "$1"; }
 if [ -e /run/bko-holt/health-check.state ] || [ -L /run/bko-holt/health-check.state ]; then
-  [ -f /run/bko-holt/health-check.state ] && [ ! -L /run/bko-holt/health-check.state ] && grep -q '\''^LAST_WORKING_SNAPSHOT=.'\'' /run/bko-holt/health-check.state || { echo "transactional: /run/bko-holt/health-check.state, the copy of /var/lib/misc/health-check.state that an earlier run kept, isn'\''t whole: nothing is changed. Restore again (--only restore, then --only boot), or, if /var/lib/misc/health-check.state in the restored system is right, remove the copy and run this again" >&2; exit 1; }
+  [ -f /run/bko-holt/health-check.state ] && [ ! -L /run/bko-holt/health-check.state ] && grep -q '\''^LAST_WORKING_SNAPSHOT=.'\'' /run/bko-holt/health-check.state || { echo "transactional: /run/bko-holt/health-check.state, where an earlier run kept a copy of /var/lib/misc/health-check.state, isn'\''t whole or isn'\''t a file: nothing is changed. Restore again (--only restore, then --only boot), or, if /var/lib/misc/health-check.state in the restored system is right, run rm -rf /run/bko-holt/health-check.state, then this again" >&2; exit 1; }
   a=$(noid /run/bko-holt/health-check.state) && b=$(noid "$f") || exit 1
   case $a in
   "$b"*) o=/run/bko-holt/health-check.state; echo "transactional: /var/lib/misc/health-check.state: an earlier run stopped while it changed it: made again from the copy kept then" ;;
-  *) echo "transactional: /var/lib/misc/health-check.state isn'\''t the file that an earlier run was changing when it stopped: another /var is mounted, or the file was changed since. Nothing is changed. Mount the right /var, or, if this file is right, remove /run/bko-holt/health-check.state, the copy of the other as restored; then run this again" >&2; exit 1 ;;
+  *) echo "transactional: /var/lib/misc/health-check.state isn'\''t the file that an earlier run was changing when it stopped: another /var is mounted, or the file was changed since. Nothing is changed. Mount the right /var, or, if this file is right, remove /run/bko-holt/health-check.state, the copy of the other as restored; then run this again. Or restore again (--only restore, then --only boot)" >&2; exit 1 ;;
   esac
 fi
 p=$(sed -n '\''s/^LAST_WORKING_SNAPSHOT=//p'\'' "$o" | tail -n 1); p=${p#\"}; p=${p%\"}; p=${p#\'\''}; p=${p%\'\''}

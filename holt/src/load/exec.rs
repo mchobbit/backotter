@@ -2118,19 +2118,15 @@ fn run_core(
         // A run killed in one of these left its btrfs top level mounted.
         // Before any mark changes: where it stays, this stage hasn't begun.
         if matches!(s, Stage::Restore | Stage::Boot) {
-            if let Err((e, umount, status)) = unmount_leftovers(s, layout, sys, &mut log) {
+            if let Err(e) = unmount_leftovers(s, layout, sys, &mut log) {
                 log_line(&mut log, &format!("FAILED: {e}"));
-                let facts = FailFacts {
-                    status,
-                    ..FailFacts::default()
-                };
                 ev.fail(
                     jsonout::failed_event(
                         Some(s.name()),
                         None,
                         FailureCode::CmdFailed,
-                        Some(&umount),
-                        &facts,
+                        None,
+                        &FailFacts::default(),
                         &e,
                         log_at,
                     ),
@@ -3769,14 +3765,18 @@ fn undo_assemble(
 /// mount and unmount, and format's keystore.  mkfs refuses a mounted device
 /// (audit exec-1), and the kernel to mount a file system twice at one place.
 /// Only load's own mount points for this layout's filesystems, whatever is
-/// mounted there, and never lazily.  Err: why one won't come off, and the
-/// umount and its status.
+/// mounted there, and never lazily.  Err: why one won't come off.
+///
+/// For restore and boot nothing comes off while a command of a killed run may
+/// still write below it (`names_a_path`): umount itself sees only open files
+/// and working directories.  A second load at the same time, by hand, isn't
+/// noticed between two of its commands: text mode has no lock.
 fn unmount_leftovers(
     s: Stage,
     layout: &Layout,
     sys: &Sys,
     log: &mut Option<std::fs::File>,
-) -> Result<(), (String, Cmd, Option<i32>)> {
+) -> Result<(), String> {
     let mut ours: Vec<String> = layout
         .arr(&["storage", "btrfs"])
         .iter()
@@ -3795,6 +3795,17 @@ fn unmount_leftovers(
         .filter(|t| ours.contains(t))
         .collect();
     at.reverse();
+    if s != Stage::Format {
+        for a in &at {
+            let who = names_a_path(a, sys);
+            if !who.is_empty() {
+                return Err(format!(
+                    "{a}: an earlier run left it mounted, and a process that names it still runs: {}; wait until it has ended, or end it, then run this again",
+                    who.join(", ")
+                ));
+            }
+        }
+    }
     let mut left = Ok(());
     for a in at {
         let status = sys.run_code("umount", &[&a]).map(|(_, status)| status);
@@ -3807,13 +3818,47 @@ fn unmount_leftovers(
             ),
         );
         if !done && left.is_ok() {
-            let text = format!(
-                "{a}: an earlier run left it mounted, and it can't be unmounted: it is in use, by a command of that run that hasn't ended, say, or something is mounted below it; end that, then run this again"
-            );
-            left = Err((text, Cmd::new(&["umount", &a]), status));
+            let why = match status {
+                Some(n) => format!("umount failed (exit status {n}): a program may be using it, or something is mounted below it"),
+                None => "umount isn't there, or didn't end in time".into(),
+            };
+            left = Err(format!(
+                "{a}: an earlier run left it mounted, and it can't be unmounted: {why}; put that right, then run this again"
+            ));
         }
     }
     left
+}
+
+/// The processes with the path AT, or one below it, in their arguments (a
+/// script's text too), but load itself and what started it: `PID (PROGRAM)`.
+/// None where /proc can't be read.
+fn names_a_path(at: &str, sys: &Sys) -> Vec<String> {
+    let mut own = vec![std::process::id()];
+    // (The parent's number is the second field after the name, which is in
+    // parentheses and may have any in it.)
+    let parent = |pid: &u32| {
+        let stat = sys.read(&format!("/proc/{pid}/stat"))?;
+        stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse::<u32>().ok()
+    };
+    while let Some(p) = own.last().and_then(parent).filter(|p| *p != 0 && !own.contains(p)) {
+        own.push(p);
+    }
+    let part = |c: char| c.is_alphanumeric() || "-_.+".contains(c);
+    let named = |args: &str| {
+        args.match_indices(at).any(|(i, _)| {
+            let (before, after) = (args[..i].chars().next_back(), args[i + at.len()..].chars().next());
+            !before.is_some_and(|c| part(c) || c == '/') && !after.is_some_and(part)
+        })
+    };
+    let all = sys.list("/proc").into_iter().filter_map(|p| p.parse::<u32>().ok());
+    all.filter(|p| !own.contains(p))
+        .filter_map(|p| {
+            let args = sys.read(&format!("/proc/{p}/cmdline")).filter(|a| named(a))?;
+            let program = args.split('\0').next().unwrap_or_default();
+            Some(format!("{p} ({})", program.rsplit('/').next().unwrap_or_default()))
+        })
+        .collect()
 }
 
 /// The marks `anew::LEFT` of P's targets are MARKS now, and none stays under
@@ -9617,8 +9662,9 @@ mod tests {
         }
     }
 
-    /// The restore stage has it mounted for the shared snapshots, and takes
-    /// off what a killed one left too.
+    /// The restore stage too takes off a top level that is there as it
+    /// begins.  (This layout has no shared snapshots, for which it mounts one
+    /// itself.)
     #[test]
     fn a_restore_stage_run_again_takes_off_the_top_it_left_mounted() {
         let r = Tops::new("load-exec-restore-top", &[("/dev/vdb3", TOP)], "");
@@ -9626,6 +9672,72 @@ mod tests {
         assert_eq!(code, EXIT_OK, "{out}{err}");
         assert_eq!(r.umounts(), [format!("umount {TOP}")]);
         assert!(r.left().is_empty());
+    }
+
+    /// `umount` sees only open files and working directories: a command of the
+    /// killed run that lives on, and has the top level only in its arguments,
+    /// stops the stage before anything is unmounted, by its name.  Not load
+    /// itself or what started it, nor one that names another path.
+    #[test]
+    fn a_command_of_a_killed_run_that_names_the_top_stops_the_stage() {
+        let me = std::process::id();
+        for (name, args, stops) in [
+            ("sub", format!("/usr/bin/rustic-bko\0restore\0--exact\0ab:/s\0{TOP}/@snap\0"), true),
+            ("top", format!("/usr/bin/rustic-bko\0{TOP}"), true),
+            ("script", format!("sh\0-c\0btrfs property set -ts '{TOP}' ro true\0"), true),
+            ("option", format!("rustic-bko\0--clone-from\0ab:/s={TOP}/@\0"), true),
+            ("longer", format!("rustic-bko\0restore\0{TOP}-2/@snap\0{TOP}0\0"), false),
+            ("elsewhere", format!("rustic-bko\0restore\0/srv{TOP}/@snap\0"), false),
+            ("another", "rustic-bko\0restore\0/mnt/bko-target\0".into(), false),
+            ("ended", String::new(), false),
+        ] {
+            for stage in [Stage::Boot, Stage::Restore] {
+                let r = Tops::new(&format!("load-exec-top-{name}-{}", stage.name()), &[("/dev/vdb3", TOP)], "");
+                // Load, by a shell in a program with odd words in its name.
+                r.t.file(&format!("/proc/{me}/cmdline"), format!("bko-holt\0{TOP}\0"))
+                    .file(&format!("/proc/{me}/stat"), format!("{me} (bko-holt) S 77 1 1"))
+                    .file("/proc/77/cmdline", format!("sh\0-c\0bko-holt load; ls {TOP}\0"))
+                    .file("/proc/77/stat", "77 (a) S 1 (b) S 78 1 1")
+                    .file("/proc/78/cmdline", format!("ssh\0{TOP}\0"))
+                    .file("/proc/4242/cmdline", &args);
+                let (code, _, err) = r.run(stage);
+                if stops {
+                    assert_eq!(code, EXIT_FAILED, "{name}");
+                    let who = format!("4242 ({})", if name == "script" { "sh" } else { "rustic-bko" });
+                    assert!(err.contains(&who) && err.matches('(').count() < 3, "{err}");
+                    assert!(r.umounts().is_empty() && r.ran.borrow().is_empty());
+                    assert_eq!(r.left(), [TOP]);
+                } else {
+                    assert_eq!(code, EXIT_OK, "{name}: {err}");
+                    assert_eq!(r.umounts(), [format!("umount {TOP}")], "{name}");
+                }
+            }
+        }
+    }
+
+    /// Under --json either is a `failed` event of no step (holt-json.md): no
+    /// number, program or arguments, the reason in its text, then `end`.
+    #[test]
+    fn a_top_that_stays_is_a_failed_event_of_no_step() {
+        for (busy, why) in [(TOP, "umount failed (exit status 32)"), ("", "4242 (rustic-bko)")] {
+            let r = Tops::new(&format!("load-exec-top-json-{}", busy.len()), &[("/dev/vdb3", TOP)], busy);
+            if busy.is_empty() {
+                r.t.file("/proc/4242/cmdline", format!("rustic-bko\0{TOP}\0"));
+            }
+            let a = ["--map", "vda=vdb", "--only", "boot", "--commit", "--json"];
+            let none: Step<'_> = &|c, _, _, _, _| panic!("{c:?}");
+            let (code, evs, err) = events_with(&r.lay, &a, &r.s, &[Stage::Boot], none, &|| false);
+            assert_eq!(code, EXIT_FAILED, "{err}");
+            assert_order(&evs);
+            let [f] = &of_kind(&evs, "failed")[..] else {
+                panic!("{evs:?}")
+            };
+            for k in ["n", "program", "argv", "status", "signal"] {
+                assert_eq!(f.get(k), Some(&Value::Null), "{k}: {f:?}");
+            }
+            assert_eq!((f.get_str("stage"), f.get_str("code")), (Some("boot"), Some("cmd_failed")));
+            assert!(f.get_str("text").is_some_and(|t| t.contains(TOP) && t.contains(why)), "{f:?}");
+        }
     }
 
     /// One that is in use stays, never taken off lazily: the stage says so,
@@ -9641,7 +9753,7 @@ mod tests {
             }
             let (code, _, err) = r.run(stage);
             assert_eq!(code, EXIT_FAILED, "{err}");
-            assert!(err.contains(&format!("{}: {TOP}: an earlier run left it mounted", stage.name())) && err.contains("in use"), "{err}");
+            assert!(err.contains(&format!("{}: {TOP}: an earlier run left it mounted", stage.name())) && err.contains("umount failed (exit status 32)"), "{err}");
             assert_eq!(r.umounts(), [format!("umount {TOP}")]);
             assert!(r.ran.borrow().is_empty(), "{:?}", r.ran);
             assert_eq!(r.left(), [TOP]);

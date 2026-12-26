@@ -639,6 +639,7 @@ would have left 162.76 GiB on /bkoscratch/bko-store, under 200 GiB), the
 reflinked copy takes 0.00 GiB new. Version `i26f8171149163b18`, the first.
 Cinqcent's `/bkoscratch/ultramarine-wt`, with its copy of the guest, was
 deleted on 2026-12-26 with the user's OK (its qcow2's sha256 equal to
-Chopin's published copy). Still open: `vm-store link ultramarine45` on
-Cinqcent, which has no copy of the guest until then, and after it `vm-store
-relink-caches ultramarine45`.
+Chopin's published copy). `vm-store link ultramarine45` ran there the same
+day: `vms/ultramarine45` is the published version, the qcow2's sha256 the
+same. Still open: `vm-store relink-caches ultramarine45` on Chopin, for the
+other cache hosts.

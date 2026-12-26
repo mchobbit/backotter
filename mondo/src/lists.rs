@@ -211,65 +211,64 @@ pub fn unread(list: &str, e: &io::Error) -> Item {
 ///
 /// An entry that isn't one.
 pub fn acl_entry(text: &[u8]) -> Result<AclEntry, String> {
-    let odd = || {
-        format!(
-            "\"{}\" isn't an ACL entry",
-            show(&text[..text.len().min(100)])
-        )
-    };
-    let fields: Vec<_> = text.splitn(5, |&b| b == b':').collect();
-    let (tag, who, perm, number) = match fields[..] {
-        [tag, who, perm] => (tag, who, perm, None),
-        [tag, who, perm, number] => (tag, who, perm, Some(number)),
-        _ => return Err(odd()),
-    };
-    let tag = match (tag, who.is_empty()) {
-        (b"user", true) => AclTag::UserObj,
-        (b"user", false) => AclTag::User,
-        (b"group", true) => AclTag::GroupObj,
-        (b"group", false) => AclTag::Group,
-        (b"mask", true) => AclTag::Mask,
-        (b"other", true) => AclTag::Other,
-        _ => return Err(odd()),
-    };
-    if perm.len() != 3 {
-        return Err(odd());
-    }
-    let mut bits = 0;
-    for (&got, (letter, bit)) in perm.iter().zip([(b'r', 4), (b'w', 2), (b'x', 1)]) {
-        if got == letter {
-            bits |= bit;
-        } else if got != b'-' {
-            return Err(odd());
-        }
-    }
-    let hint = match number {
+    parse_acl_entry(text).ok_or_else(|| format!("\"{}\" isn't an ACL entry", show_start(text)))
+}
+
+/// TAG:WHO:PERM or TAG:WHO:PERM:NUMBER, and nothing looser.
+fn parse_acl_entry(text: &[u8]) -> Option<AclEntry> {
+    // autorewritten
+    let mut fields = text.split(|&b| b == b':');
+    let (tag, who, perm) = (fields.next()?, fields.next()?, fields.next()?);
+    let hint = match fields.next() {
+        Some(number) => Some(parse_number(number)?),
         None => None,
-        Some(n) => {
-            let n = std::str::from_utf8(n).ok();
-            let n = n.filter(|n| n.bytes().all(|b| b.is_ascii_digit()));
-            Some(n.and_then(|n| n.parse().ok()).ok_or_else(odd)?)
-        }
     };
-    Ok(AclEntry {
+    if fields.next().is_some() {
+        return None;
+    }
+    let tag = match (tag, who) {
+        (b"user", b"") => AclTag::UserObj,
+        (b"user", _) => AclTag::User,
+        (b"group", b"") => AclTag::GroupObj,
+        (b"group", _) => AclTag::Group,
+        (b"mask", b"") => AclTag::Mask,
+        (b"other", b"") => AclTag::Other,
+        _ => return None,
+    };
+    // `rwx`, with a `-` for each one that is missing.
+    let &[r, w, x] = perm else {
+        return None;
+    };
+    let bit = |got: u8, letter: u8, value: u8| match got {
+        b'-' => Some(0),
+        _ if got == letter => Some(value),
+        _ => None,
+    };
+    Some(AclEntry {
         tag,
         who: (!who.is_empty()).then(|| unescape(who)),
         hint,
-        perm: bits,
+        perm: bit(r, b'r', 4)? | bit(w, b'w', 2)? | bit(x, b'x', 1)?,
     })
 }
 
+/// Digits only: `parse` alone would take a `+` too.
+fn parse_number(text: &[u8]) -> Option<u32> {
+    if !text.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(text).ok()?.parse().ok()
+}
+
 /// A line of `getfattr`'s: NAME=VALUE, an `=` in the name escaped.
-fn xattr(l: &[u8]) -> Result<Xattr, String> {
-    let at = l.iter().position(|&b| b == b'=');
-    let (name, value) = at.map_or((l, &b""[..]), |i| (&l[..i], &l[i + 1..]));
-    let name = unescape(name);
+fn xattr(line: &[u8]) -> Result<Xattr, String> {
+    // autorewritten
+    let mut halves = line.splitn(2, |&b| b == b'=');
+    let name = unescape(halves.next().unwrap_or_default());
+    let value = halves.next().unwrap_or_default();
     // Every name has its class before a dot.
-    if name.iter().position(|&b| b == b'.').is_none_or(|i| i == 0) {
-        return Err(format!(
-            "\"{}\" isn't an attribute",
-            show(&name[..name.len().min(100)])
-        ));
+    if !name.contains(&b'.') || name.starts_with(b".") {
+        return Err(format!("\"{}\" isn't an attribute", show_start(&name)));
     }
     if name.len() > ATTR_NAME_MAX {
         return Err(format!(
@@ -277,16 +276,21 @@ fn xattr(l: &[u8]) -> Result<Xattr, String> {
         ));
     }
     let value = match value {
-        [b'0', b'x' | b'X', hex @ ..] => unhex(hex),
-        [b'0', b's' | b'S', b64 @ ..] => unbase64(b64),
-        [b'"', text @ .., b'"'] => Some(unquote(text)),
         [] => Some(Vec::new()),
+        [b'0', b'x' | b'X', hex @ ..] => unhex(hex),
+        [b'0', b's' | b'S', base64 @ ..] => unbase64(base64),
+        [b'"', text @ .., b'"'] => Some(unquote(text)),
         _ => None,
     };
-    let Some(value) = value else {
-        return Err(format!("the value of {} makes no sense", show(&name)));
-    };
-    Ok((name, value))
+    match value {
+        Some(value) => Ok((name, value)),
+        None => Err(format!("the value of {} makes no sense", show(&name))),
+    }
+}
+
+/// The start of TEXT, as much as a message has room for.
+fn show_start(text: &[u8]) -> String {
+    show(&text[..text.len().min(100)])
 }
 
 fn unhex(b: &[u8]) -> Option<Vec<u8>> {

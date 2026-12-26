@@ -1321,6 +1321,11 @@ its reason.  It ends with 0, with 3 for SILENT, with 4 for COMPARE, or with 5 fo
 - **An open point excuses only a difference between the source and the layout**: a guess
   that was wrong.  It never excuses one between the layout and the restored machine.  There
   `load` didn't make what the page said, and that is SILENT, with an open point or without.
+- **On the ESP the boot stage writes the loaders anew.**  Which files these are goes by what
+  the source had there: `esp_stage` of `holttest1d/judge.py` says it.  Another date of one is
+  named only if its bytes are the old ones, or those that `boot_stage_holds` there expects,
+  such as the shim of the restored system's own package.  Any other bytes count, and so does a
+  loader that is missing, one that the source hadn't, and the date of another system's.
 - **The judge has a test of its own**, `testvm/mondo/judge-test.py`.  It takes the kept
   records of real cells, first judges them as they are, and then plants one fault after the
   other in a copy: another block size, a partition too many, a lost link, half an initrd, a

@@ -29,6 +29,10 @@ btrfs:/@old/file, for the btrfs that is mounted at / and its subvolume @old.  Wh
 below a mount point, in the file system above it, is held against the source too: that is
 where a file goes that was unpacked before its file system was mounted.
 
+On the ESP the boot stage writes the source's own loaders anew, so that they have another
+date.  Which these are, and which other bytes one can get, is holttest1d/judge.py's to say
+(esp_stage, boot_stage_holds); one that is missing, or that the source hadn't, counts.
+
 GRUB's grubenv has to come back byte for byte: bko-holt's boot stage has no reason to
 write it.  The block that GRUB 2.14 keeps in a btrfs beside it, where no file is, is held
 against the layout, and against the source.
@@ -40,6 +44,7 @@ guest prove nothing: HARNESS.  judge-test.py plants each kind of fault.
 """
 import collections
 import datetime
+import functools
 import glob
 import gzip
 import hashlib
@@ -121,7 +126,7 @@ class Files:
 
     def __init__(self, d, testvm):
         self.fsmeta = module(f"{testvm}/compare/fsmeta.py")
-        self.stage = module(f"{testvm}/holttest1d/judge.py").BOOT_STAGE
+        self.holt = module(f"{testvm}/holttest1d/judge.py")
         self.a, self.b = (json.load(gzip.open(f"{d}/{w}-meta.json.gz")) for w in ("src", "dst"))
         self.start = int(open(f"{d}/backup-start").read().split()[0]) * 10**9
         self.sets, self.big = listed(d)
@@ -173,6 +178,26 @@ class Files:
         self.volumes = [json.load(gzip.open(f"{d}/{w}-volumes.json.gz")) if os.path.exists(f"{d}/{w}-volumes.json.gz") else None for w in ("src", "dst")]
         self.by_hand = by_hand(d, dump)
         self.lost = collections.Counter()
+
+    @functools.cached_property
+    def esp(self):
+        """The rules for the ESP: which loaders bko-holt writes there goes by the source's."""
+        return self.holt.esp_stage(self.a)
+
+    @functools.cached_property
+    def copies(self):
+        """What the restored system's packages have for the boot stage to copy."""
+        return self.holt.boot_copies(self.b)
+
+    def loader(self, kind, p):
+        """Whether the boot stage writes the file P on the ESP, and P, there on both sides, has
+        its old bytes or those that holttest1d/judge.py says it can get.  Of KIND, a date or
+        the contents, nothing else is a reason."""
+        a, b = self.a.get(p, {}), self.b.get(p, {})
+        if not a.get("type") == b.get("type") == "file" or not any(kind in kinds and re.search(pattern, p) for pattern, kinds, _ in self.esp):
+            return False
+        same = a.get("sha256") and a["sha256"] == b.get("sha256")
+        return bool(same or self.whole(p) and self.holt.boot_stage_holds("content", p, self.a, self.b, lambda: self.copies))
 
     def read_layout(self):
         layout = json.load(open(f"{self.d}/layout.json"))
@@ -476,11 +501,13 @@ class Files:
 
     def rule(self, kind, p):
         a, b = self.a.get(p, {}), self.b.get(p, {})
-        for pattern, kinds, _ in self.stage:
+        for pattern, kinds, _ in self.holt.BOOT_STAGE:
             # Mondo's backup has every label and all of GRUB's files, so that none may be
             # missing or another after the boot stage.
             if kind in kinds - {"missing", "selinux"} and re.search(pattern, p) and (kind != "content" or self.whole(p) and p not in GRUBENV):
                 return "bko-holt's boot stage", "holttest1d/judge.py, BOOT_STAGE"
+        if kind in ("content", "mtime", "atime") and self.loader(kind, p):
+            return "bko-holt's boot stage, on the ESP", "holttest1d/judge.py, esp_stage"
         listed = p in self.sets or p in self.big
         cache = "usr/lib/rc/cache/"
         if kind in ("mtime", "content") and p.startswith(cache) and self.a.get(cache + "softlevel", {}).get("mtime", 0) >= self.start:

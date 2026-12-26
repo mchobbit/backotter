@@ -452,6 +452,21 @@ def loader(cell):
     return next(p for p in sorted(b) if re.match(r"boot/loader/entries/.*\.conf$", p) and a[p]["sha256"] != b[p]["sha256"])
 
 
+def on_esp(name, src=None, dst=None):
+    """The file NAME in EFI/debian with other contents, there before or after the restore."""
+    p = f"{ESP}/debian/{name}"
+    return several(*(path(p, side, **new) for side, new in (("a", src), ("b", dst)) if new))
+
+
+def beside_it(c):
+    """Another system's loader on the same ESP, which came back with another date."""
+    p = f"{ESP}/other/shimx64.efi"
+    c.path(f"{ESP}/other", "a", **c.files.a[f"{ESP}/debian"])
+    c.path(f"{ESP}/other", **c.files.a[f"{ESP}/debian"])
+    c.path(p, "a", **{**c.files.a[f"{ESP}/debian/shimx64.efi"], "sha256": "other"})
+    c.path(p, **{**c.files.a[p], "mtime": c.files.b[f"{ESP}/debian/shimx64.efi"]["mtime"]})
+
+
 def of_loader(plant):
     return lambda c: plant(loader(c))(c)
 
@@ -464,7 +479,7 @@ SV, FU, ZN, RPC, QUEUE = "debian13-sv", "fedora44-uefi", "zorin18", "var/lib/nfs
 KN, ZO, NE, EL, UB, RO = "debian13-4kn", "zorin18-ext4", "neon24", "elementary8", "ubuntu26-uefi", "rocky10-old"
 FW = "etc/fwupd/fwupd.conf"
 BIG = "srv/awkward/a/big", "srv/awkward/zz/big2"
-ENV = "boot/grub/grubenv"
+ENV, ESP = "boot/grub/grubenv", "boot/efi/EFI"
 ACL, AN_ACL = "system.posix_acl_access", "0200000001000600ffffffff020006000100000004000400ffffffff10000600ffffffff20000400ffffffff"
 ISNT, NOTHING, ENTRIES = "isn't what the layout says", "neither an open point nor a note", "firmware's entries"
 CUT = "no whole record of its state"
@@ -655,6 +670,17 @@ PLANTS = [
      "COMPARE", "its checksum is wrong"),
     ("unpack.out: more than it lists", KN, text("restore/unpack.out", lambda t: t.replace("Notes (11):", "Notes (99):")), "COMPARE", "doesn't list all"),
     ("unpack.out: a point that isn't the layout's", KN, text("restore/unpack.out", lambda t: t.replace("  FAT32 on vda1", "  FAT16 on vda1")), "COMPARE", "no open point"),
+    # What bko-holt's boot stage writes on the ESP.
+    ("ESP: the loaders have another date", KN, several(*(on_esp(n, dst={"mtime": 1798300000 * 10**9}) for n in ("shimx64.efi", "BOOTX64.CSV", "grub.cfg"))), None, ""),
+    ("ESP: the source had an older shim than its package", KN, on_esp("shimx64.efi", {"sha256": "older"}), None, ""),
+    ("ESP: a loader with other bytes", KN, on_esp("shimx64.efi", dst={"sha256": "planted"}), "COMPARE", "files: content 1 no document names it.*EFI/debian/shimx64.efi"),
+    ("ESP: and of the same date", KN, lambda c: on_esp("shimx64.efi", dst={"sha256": "planted", "mtime": c.files.a[f"{ESP}/debian/shimx64.efi"]["mtime"]})(c), "COMPARE", "files: content 1 no document names it.*EFI/debian/shimx64.efi"),
+    ("ESP: GRUB in place of shim", KN, lambda c: on_esp("shimx64.efi", dst={"sha256": c.files.b[f"{ESP}/debian/grubx64.efi"]["sha256"]})(c), "COMPARE", "files: content 1 no document names it.*EFI/debian/shimx64.efi"),
+    ("ESP: an empty grub.cfg", KN, on_esp("grub.cfg", dst={"sha256": "0", "size": 0}), "COMPARE", "files: content 1 no document names it.*EFI/debian/grub.cfg"),
+    ("ESP: a loader is missing", KN, lose(f"{ESP}/debian/mmx64.efi"), "COMPARE", "files: missing 1 no document names it.*EFI/debian/mmx64.efi"),
+    ("ESP: a loader that the source hadn't", KN, lambda c: c.files.a.pop(f"{ESP}/debian/fbx64.efi"), "COMPARE", "files: extra 1 .*EFI/debian/fbx64.efi"),
+    ("ESP: a loader's mode", KN, on_esp("shimx64.efi", dst={"mode": 0o777}), "COMPARE", "files: mode 1 no document names it.*EFI/debian/shimx64.efi"),
+    ("ESP: another system's loader has another date", KN, beside_it, "COMPARE", "files: mtime 1 no document names it.*EFI/other/shimx64.efi"),
     # What GRUB notes for itself: in grubenv, and from 2.14 on in a btrfs.
     ("grubenv: another content", KN, path(ENV, sha256="planted"), "COMPARE", "files: content.*no document names it.*boot/grub/grubenv"),
     ("grubenv: another entry, on btrfs", KN, btrfs(grubenv(ENV, env("saved_entry=1", "x=y"))), "COMPARE", "files: content.*boot/grub/grubenv .saved_entry: 0 -> 1, x: None -> y"),

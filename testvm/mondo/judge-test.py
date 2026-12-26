@@ -17,9 +17,11 @@ The records aren't in the repository.  Those of debian13-4kn, zorin18-ext4, neon
 elementary8, ubuntu26-uefi and rocky10-old are needed, and judged too are the others of
 WANT that are there.  Of stage 3 all of WANT3 are needed; they have a real btrfs or NILFS2.
 """
+import contextlib
 import copy
 import gzip
 import importlib.util
+import io
 import json
 import multiprocessing
 import os
@@ -476,6 +478,15 @@ def beside_it(c):
     c.path(p, **{**c.files.a[p], "mtime": c.files.b[f"{ESP}/debian/shimx64.efi"]["mtime"]})
 
 
+def package_db(**has):
+    """`boot.package_db` in the layout and the dumps, each as HAS says, or without it."""
+    def change(v, name):
+        v["boot"].pop("package_db", None)
+        v["boot"] |= {"package_db": has[name]} if name in has else {}
+        v["planted"] = 1        # (`text` wants a change)
+    return several(*(lambda c, n=n, f=f: c.json(f, lambda v: change(v, n)) for n, f in (("layout", "layout.json"), ("src", "src-dump.json"), ("dst", "dst-dump.json"))))
+
+
 def of_loader(plant):
     return lambda c: plant(loader(c))(c)
 
@@ -695,6 +706,14 @@ PLANTS = [
     ("ESP: a loader that the source hadn't", KN, lambda c: c.files.a.pop(f"{ESP}/debian/fbx64.efi"), "COMPARE", "files: extra 1 .*EFI/debian/fbx64.efi"),
     ("ESP: a loader's mode", KN, on_esp("shimx64.efi", dst={"mode": 0o777}), "COMPARE", "files: mode 1 no document names it.*EFI/debian/shimx64.efi"),
     ("ESP: another system's loader has another date", KN, beside_it, "COMPARE", "files: mtime 1 no document names it.*EFI/other/shimx64.efi"),
+    # Whose list of packages it is, which older dumps don't say.
+    ("package_db: as the layout says", KN, package_db(layout="dpkg", src="dpkg", dst="dpkg"), None, ""),
+    ("package_db: the dumps are older", KN, package_db(layout="dpkg"), None, ""),
+    ("package_db: null on the restored system", KN, package_db(layout="dpkg", src="dpkg", dst=None), "SILENT", ISNT + ".*boot.package_db: null and not .dpkg"),
+    ("package_db: null on both", KN, package_db(layout="dpkg", src=None, dst=None), "SILENT", ISNT + ".*boot.package_db: null and not .dpkg"),
+    ("package_db: another one on the restored system", KN, package_db(layout="dpkg", src="dpkg", dst="rpm"), "SILENT", ISNT + ".*boot.package_db: .rpm. and not .dpkg"),
+    ("package_db: another one on both", KN, package_db(layout="dpkg", src="rpm", dst="rpm"), "SILENT", ISNT + ".*boot.package_db: .rpm. and not .dpkg"),
+    ("package_db: only the restored system's dump lacks it", KN, package_db(layout="dpkg", src="dpkg"), "SILENT", ISNT + ".*boot.package_db: null and not .dpkg"),
     # What GRUB notes for itself: in grubenv, and from 2.14 on in a btrfs.
     ("grubenv: another content", KN, path(ENV, sha256="planted"), "COMPARE", "files: content.*no document names it.*boot/grub/grubenv"),
     ("grubenv: another entry, on btrfs", KN, btrfs(grubenv(ENV, env("saved_entry=1", "x=y"))), "COMPARE", "files: content.*boot/grub/grubenv .saved_entry: 0 -> 1, x: None -> y"),
@@ -845,6 +864,33 @@ PLANTS = [
     ("compression: the 4 largest aren't", SV, unpacked_all(4), "COMPARE", "files: compression lost 4 "),
     ("compression: the only big file of Mondo's that was isn't", FE, unpacked(RPMDB), "COMPARE", "files: compression lost 1 .*rpmdb.sqlite$"),
 ]
+# Of `judge.py layouts`: the name, what `boot` has in the older layout and in the newer one,
+# and the first line that it must say.
+LAYOUTS = [
+    ("the same", {}, {}, "the same, but for the mondo block$"),
+    ("package_db is new", {}, {"package_db": "dpkg"}, "the same, but for .*boot.package_db, which the older one doesn't have: dpkg$"),
+    ("package_db is new, and something else is another", {}, {"package_db": "dpkg", "planted": 1}, "boot.planted: null -> 1$"),
+    ("package_db is new, and there is a list of packages", {"packages": {}}, {"packages": {}, "package_db": "dpkg"}, "boot.package_db: null -> .dpkg.$"),
+    ("package_db was null", {"package_db": None}, {"package_db": "dpkg"}, "boot.package_db: null -> .dpkg.$"),
+    ("package_db is another", {"package_db": "rpm"}, {"package_db": "dpkg"}, "boot.package_db: .rpm. -> .dpkg.$"),
+    ("package_db is gone", {"package_db": "dpkg"}, {}, "boot.package_db: .dpkg. -> null$"),
+]
+
+
+def layouts(kept):
+    """Each of LAYOUTS with the layout of KEPT: whether it is right, its name, what was said."""
+    with tempfile.TemporaryDirectory() as d, open(f"{kept}/layout.json") as f:
+        layout = json.load(f)
+        layout["boot"].pop("package_db", None)
+        for name, old, new, says in LAYOUTS:
+            for n, has in ("old", old), ("new", new):
+                with open(f"{d}/{n}", "w") as f:
+                    json.dump({**layout, "boot": {**layout["boot"], **has}, "mondo": {"of": n}}, f)
+            said = io.StringIO()
+            with contextlib.redirect_stdout(said):
+                other = judge.layouts(f"{d}/old", f"{d}/new")
+            line = said.getvalue().split("\n")[0]
+            yield bool(re.match(says, line)) and other == (not says.startswith("the same")), f"two layouts: {name}", [[line]]
 
 
 def tests(job):
@@ -872,6 +918,9 @@ def tests(job):
              "the kept cell: " + (", ".join(s for _, s in want) if want else "PASS"), bad)
         want = AS_READ.get(guest, [])
         told(len(read) == len(want) and all(any(re.search(s, r) for r in read) for s in want), f"the kept cell: {len(want)} as Mondo read it", [read])
+    if first and guest == KN:
+        for each in layouts(kept.kept):
+            told(*each)
     for name, _, plant, word, says in (PLANTS[i] for i in plants):
         bad = run(plant)
         if word == judge.READ:

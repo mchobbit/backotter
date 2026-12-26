@@ -6,6 +6,8 @@ docs/design/mondo-testing.md ("Judging a guess", "What counts as proven").
                                        its guest.sh had no word for "nothing" yet
   judge.py sets DIR TESTVM             the numbers of the sets that `cell` wants to look
                                        into and that DIR/medium hasn't
+  judge.py layouts OLD NEW             whether two layouts of one backup restore the same:
+                                       the first line begins with "the same", or 1 at the end
   judge.py result DIR GUEST RESULT STAGE ERROR HOST OPTIONS CODE   writes DIR/result.json
 
 It finds no difference itself, but in btrfs's subvolumes (below).  Of the machine they
@@ -1092,6 +1094,10 @@ def dumps(d, testvm, f, out):
         if theirs:
             out.append((SETUP, "machine", len(theirs), f"entries of the virtual firmware's own, or of a disk that isn't there, on {whose}", "; ".join(theirs)))
     src, dst = both
+    if layout["boot"].get("package_db") and not any("package_db" in v["boot"] for v in both):
+        # Null, another one, or one that only the restored system's dump lacks: `held`.
+        out.append(("known gap", "machine", 1, "whose list of packages it has a dump says only since 2026-12-19 [mondo/src/layout/judge.rs, GAPS]",
+                    f"boot.package_db: {layout['boot'].pop('package_db')}"))
     points, wrong, unjudged = layout["mondo"]["open"], set(), set()
     answered = {i for i, o in enumerate(points) if o["code"] == "not_mounted" and f.by_hand and all(named(x, o["what"]) for x in f.by_hand)}
     subs_off, differ, odd, alike = volumes(layout, both, f)
@@ -1455,6 +1461,31 @@ def cell(d, testvm, guest, earlier=""):
     return {HARNESS: 5, "SILENT": 3, "COMPARE": 4}.get(out[0][0], 0)
 
 
+def layouts(old, new):
+    """Whether what was restored by the layout OLD is what NEW would restore.  bko-holt doesn't
+    read the `mondo` block.  And boot.package_db, which layouts have only since 2026-12-26, it
+    reads only to judge a list of packages (load's foreign_package_list): without boot.packages
+    it is the same whether it is there, but not which one, or null."""
+    a, b = (json.load(open(f)) for f in (old, new))
+
+    def differ(a, b, at=""):
+        if type(a) is type(b) and isinstance(a, (dict, list)):
+            keys = sorted(a.keys() | b.keys()) if isinstance(a, dict) else range(max(len(a), len(b)))
+            for k in keys:
+                x, y = ((v.get(k) if isinstance(v, dict) else v[k] if k < len(v) else None) for v in (a, b))
+                yield from differ(x, y, f"{at}.{k}")
+        elif a != b:
+            yield f"{at[1:]}: {json.dumps(a)[:200]} -> {json.dumps(b)[:200]}"
+
+    but = "the mondo block"
+    a.pop("mondo"), b.pop("mondo")
+    if "package_db" not in a["boot"] and b["boot"].get("package_db") and "packages" not in b["boot"]:
+        but += f", and boot.package_db, which the older one doesn't have: {b['boot'].pop('package_db')}"
+    some = list(differ(a, b))
+    print("\n".join(some) or f"the same, but for {but}")
+    return bool(some)
+
+
 def result(d, guest, word, stage, error, host, options, code):
     def table(path, rows):
         try:
@@ -1487,6 +1518,6 @@ def result(d, guest, word, stage, error, host, options, code):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 3 or sys.argv[1] not in ("cell", "sets", "result"):
+    if len(sys.argv) < 3 or sys.argv[1] not in ("cell", "sets", "layouts", "result"):
         sys.exit(__doc__)
     sys.exit(globals()[sys.argv[1]](*sys.argv[2:]))

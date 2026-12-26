@@ -1305,6 +1305,12 @@ that another mount hid.  Mondo's records can't tell that, so no layout may have 
 in `NEVER`, and `load` goes by the order of the mounts, as with an older dump.  A `covered_by`
 that a dump has at a mount still counts as a difference without a word.
 
+The judge of a cell goes by the same: if neither dump has `package_db`, that is a known gap,
+and null, another value, or a key that only the restored system's dump lacks is SILENT.
+`rejudge.sh` judges a kept cell by the layout that is made today, and takes one as the same if
+only `package_db` is new in it.  `load` reads that only with a list of packages, which no
+layout has.
+
 ### The judge of a cell
 
 `testvm/mondo/judge.py cell` reads what a cell left and gives each difference a class and
@@ -1345,7 +1351,7 @@ system was mounted.  A lost subvolume is excused by `btrfs_lost` alone, and neve
 record of Mondo's names; a lost default one by `btrfs_default` alone.  What it excuses with a
 reason of ours is by two sections: mondo-layout.md, "btrfs" (the top directory's time), and
 mondo-unpack.md, "Two more systems" (the time of a place where something was mounted by
-hand).  `judge-test.py` has 288 tests on the cells of stage 2 with that, and 46 on those of
+hand).  `judge-test.py` has 306 tests on the cells of stage 2 with that, and 47 on those of
 stage 3, none wrong (2026-12-26): records of stage 2 that are made into a btrfs, on both
 sides, since no kept cell of that stage has one.
 

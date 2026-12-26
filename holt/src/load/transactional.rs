@@ -1524,14 +1524,14 @@ mod tests {
             "{f}"
         );
         let r = text(b.stage(Stage::Restore));
-        assert!(r.contains("!/.snapshots/2/snapshot/**\n!/.snapshots/3/snapshot/**\n!/.snapshots/1/snapshot/**\n"), "{r}");
-        // (It is what starts next, so before the old one.)
+        assert!(r.contains("!/.snapshots/2/snapshot/**\n!/.snapshots/1/snapshot/**\n!/.snapshots/3/snapshot/**\n"), "{r}");
+        // (What starts next too is made in the source's order.)
         let three = pos(
             &r,
-            "# @/.snapshots/3/snapshot: a snapshot of @/.snapshots/2/snapshot (ID ",
+            "# @/.snapshots/3/snapshot: a snapshot of @/.snapshots/1/snapshot (ID ",
         );
         let one = pos(&r, "# @/.snapshots/1/snapshot: a snapshot of ");
-        assert!(three < one, "{r}");
+        assert!(one < three, "{r}");
         let ro3 = pos(
             &r,
             &format!("btrfs property set -ts {t}/@/.snapshots/3/snapshot ro true\n"),

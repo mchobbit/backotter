@@ -5,8 +5,7 @@
 #   vda (64 GiB) -> /dev/sdq
 #
 # Notes:
-#   - btrfs bc000000-0000-4000-8000-000000000004: @system/.etc.1795820164: ID 262 on the source, 266 here (a subvolume made after it on the source is made first here)
-#   - btrfs bc000000-0000-4000-8000-000000000004: @system/home/tester/.snapshots/1/snapshot: ID 266 on the source, 268 here (a subvolume made after it on the source is made first here)
+#   - btrfs bc000000-0000-4000-8000-000000000004: @system/.etc.1795820164: ID 262 on the source, 268 here (a subvolume made after it on the source is made first here)
 #   - KDE Linux: LoaderSystemToken isn't restored: systemd-boot doesn't credit the restored loader/random-seed until the restored system sets a token of its own (harmless)
 #   - KDE Linux: the ESP, the UKIs, loader.conf, the image files and the /etc layers are restored as they were; no initramfs, no bootctl install, no chroot
 
@@ -98,9 +97,9 @@ EOF
 sh -c 'rustic-bko restore --help > /run/bko-holt/restore.help 2>&1; grep -q -- '\''--exact'\'' /run/bko-holt/restore.help || { echo "rustic-bko has no restore --exact, which this layout'\''s btrfs needs: use rustic-bko 0.11.4+backotter.11 or newer" >&2; exit 1; }'
 # left out of the restore: btrfs subvolumes mounted elsewhere, seen again (aliases), and the contents of the shared snapshots, made after it; and the backup tool's own files: the machine's system.json and the disk opener's document (a stick's backup of stacked disks), records of the backup, not of the system, and any copies of LUKS2 headers a dump kept, which `bko-holt luks-headers` fetches for load to write back: key material, kept out of the tree, their directory with them
 cat > /run/bko-holt/restore.globs <<'EOF'
-!/@system/.etc.1795820164/**
-!/etc.mstack.v/etc_202611270255.mstack/**
 !/@system/home/tester/.snapshots/1/snapshot/**
+!/etc.mstack.v/etc_202611270255.mstack/**
+!/@system/.etc.1795820164/**
 !/.bko-holt/luks-headers/**
 !/.bko-holt/luks-headers
 !/.bko-holt/system.json
@@ -116,27 +115,27 @@ mkdir -p /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
 # btrfs bc000000-0000-4000-8000-000000000004: its shared snapshots (noatime: reading them changes nothing)
 mount -t btrfs -o subvolid=5,noatime /dev/sdq2 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
 touch -r /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 /run/bko-holt/times.top
-# @system/.etc.1795820164: a snapshot of @system/etc (ID 266; 262 on the source), under a temporary name until it is made exact
-# if the backup hasn't got it (exit status 44), go on after: BKO_HOLT_SNAPSHOT=not-there bko-holt btrfs-snapshot aside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @system/.etc.1795820164 262 --new-id 266 --stays
-bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @system/.etc.1795820164 262 --new-id 266 --base @system/etc
-# @system/.etc.1795820164: made exact from the backup's /@system/.etc.1795820164, cloning the files that @system/etc has, then read back, unless the archiver compares them itself
-RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @system/.etc.1795820164 262 --from latest:/@system/.etc.1795820164 --clone-at /@system/etc --clone-from @system/etc --read-back --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
-# @system/.etc.1795820164: whole, so in its place
-bko-holt btrfs-snapshot place /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @system/.etc.1795820164 262
+# @system/home/tester/.snapshots/1/snapshot: a snapshot of @system/home/tester (ID 266, as on the source), under a temporary name until it is made exact
+# if one of its steps fails, go on with the next one, and once all are made: bko-holt btrfs-snapshot aside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @system/home/tester/.snapshots/1/snapshot 266 --new-id 266 --ro --beside info.xml --beside grub-snapshot.cfg
+bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @system/home/tester/.snapshots/1/snapshot 266 --new-id 266 --base @system/home/tester
+# @system/home/tester/.snapshots/1/snapshot: made exact from the backup's /@system/home/tester/.snapshots/1/snapshot, cloning the files that @system/home/tester has
+RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @system/home/tester/.snapshots/1/snapshot 266 --from latest:/@system/home/tester/.snapshots/1/snapshot --clone-at /@system/home/tester --clone-from @system/home/tester --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
+# @system/home/tester/.snapshots/1/snapshot: whole, so in its place
+bko-holt btrfs-snapshot place /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @system/home/tester/.snapshots/1/snapshot 266
 # etc.mstack.v/etc_202611270255.mstack: a snapshot of etc.mstack.v/etc_202611240254.mstack (ID 267, as on the source), under a temporary name until it is made exact
-# if the backup hasn't got it (exit status 44), go on after: BKO_HOLT_SNAPSHOT=not-there bko-holt btrfs-snapshot aside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 etc.mstack.v/etc_202611270255.mstack 267 --new-id 267 --stays
+# if the backup hasn't got it (exit status 44), go on, and once all are made: BKO_HOLT_SNAPSHOT=not-there bko-holt btrfs-snapshot aside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 etc.mstack.v/etc_202611270255.mstack 267 --new-id 267 --stays
 bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 etc.mstack.v/etc_202611270255.mstack 267 --new-id 267 --base etc.mstack.v/etc_202611240254.mstack
 # etc.mstack.v/etc_202611270255.mstack: made exact from the backup's /etc.mstack.v/etc_202611270255.mstack, cloning the files that etc.mstack.v/etc_202611240254.mstack has, then read back, unless the archiver compares them itself
 RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 etc.mstack.v/etc_202611270255.mstack 267 --from latest:/etc.mstack.v/etc_202611270255.mstack --clone-at /etc.mstack.v/etc_202611240254.mstack --clone-from etc.mstack.v/etc_202611240254.mstack --read-back --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
 # etc.mstack.v/etc_202611270255.mstack: whole, so in its place
 bko-holt btrfs-snapshot place /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 etc.mstack.v/etc_202611270255.mstack 267
-# @system/home/tester/.snapshots/1/snapshot: a snapshot of @system/home/tester (ID 268; 266 on the source), under a temporary name until it is made exact
-# if one of its steps fails, go on with the next one after: bko-holt btrfs-snapshot aside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @system/home/tester/.snapshots/1/snapshot 266 --new-id 268 --ro --beside info.xml --beside grub-snapshot.cfg
-bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @system/home/tester/.snapshots/1/snapshot 266 --new-id 268 --base @system/home/tester
-# @system/home/tester/.snapshots/1/snapshot: made exact from the backup's /@system/home/tester/.snapshots/1/snapshot, cloning the files that @system/home/tester has
-RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @system/home/tester/.snapshots/1/snapshot 266 --from latest:/@system/home/tester/.snapshots/1/snapshot --clone-at /@system/home/tester --clone-from @system/home/tester --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
-# @system/home/tester/.snapshots/1/snapshot: whole, so in its place
-bko-holt btrfs-snapshot place /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @system/home/tester/.snapshots/1/snapshot 266
+# @system/.etc.1795820164: a snapshot of @system/etc (ID 268; 262 on the source), under a temporary name until it is made exact
+# if the backup hasn't got it (exit status 44), go on, and once all are made: BKO_HOLT_SNAPSHOT=not-there bko-holt btrfs-snapshot aside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @system/.etc.1795820164 262 --new-id 268 --stays
+bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @system/.etc.1795820164 262 --new-id 268 --base @system/etc
+# @system/.etc.1795820164: made exact from the backup's /@system/.etc.1795820164, cloning the files that @system/etc has, then read back, unless the archiver compares them itself
+RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @system/.etc.1795820164 262 --from latest:/@system/.etc.1795820164 --clone-at /@system/etc --clone-from @system/etc --read-back --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
+# @system/.etc.1795820164: whole, so in its place
+bko-holt btrfs-snapshot place /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @system/.etc.1795820164 262
 # what was deleted is gone before quotas are on (no qgroups for it)
 btrfs subvolume sync /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
 btrfs property set -ts /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004/@system/home/tester/.snapshots/1/snapshot ro true

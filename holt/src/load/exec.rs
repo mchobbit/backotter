@@ -2364,6 +2364,9 @@ fn run_core(
         // own files ready.
         let ready = |c: &Cmd| c.write.is_some() || c.argv.first().is_some_and(|p| p == "mkdir");
         let mut late = Run::default();
+        if s == Stage::Restore {
+            let _ = std::fs::remove_file(sys.p(&format!("{RUN_DIR}/{}", snapshots::MADE)));
+        }
         let any_before = |n: usize| cmds[..n].iter().any(|c| !c.is_note() && !ready(c));
         for (i, c) in cmds.iter().enumerate() {
             // A stop is taken between commands.
@@ -2409,7 +2412,7 @@ fn run_core(
                         continue;
                     }
                 }
-                with_state = in_state(c, late.state(l));
+                with_state = late::in_state(c, late.state(l, &cmds[i..]));
                 &with_state
             } else {
                 c
@@ -2427,9 +2430,27 @@ fn run_core(
             let copy = !copied && c.archiver && !asks_restore_help(c);
             let held = if copy { treestate::of(&tree) } else { None };
             let cmd_t0 = Instant::now();
+            // Once a btrfs's snapshots are made: what those that failed left.
+            let mut unsettled = None;
+            let is_making = c.late.as_ref().is_some_and(|l| l.kind == Kind::Makes);
+            if !is_making {
+                for (n, undo) in late.owed() {
+                    let left = sys.p(&format!("{RUN_DIR}/{}", snapshots::LEFT));
+                    let _ = std::fs::remove_file(&left);
+                    let undone = step(&undo, &mut log, sys, ev, &at);
+                    let left = std::fs::read_to_string(&left).ok();
+                    let left = left.and_then(|t| Left::read(&t));
+                    let lacks = late.undone(n, left, undone.err().map(|e| e.text).as_deref());
+                    log_line(&mut log, &format!("note: {}", late.failed[n].text()));
+                    unsettled = unsettled.or(lacks);
+                }
+            }
+            let is_settled = unsettled.is_none();
             // The wipe after boot's key steps is bko-holt's own (no `rm`
             // to find): each file zeroed, then the directory removed.
-            let ran = if c.wipes_keys {
+            let mut ran = if let Some(text) = unsettled {
+                Err(StepFail::of_text(text))
+            } else if c.wipes_keys {
                 log_line(&mut log, &c.shell().trim_end().replace('\n', " / "));
                 for f in &opts.wipe_secrets {
                     log_line(&mut log, &format!("wipe {f} (--wipe-secret)"));
@@ -2453,37 +2474,50 @@ fn run_core(
                     .set("secs", jsonout::secs(cmd_t0.elapsed()))
                     .build()
             };
+            let is_stopped = |f: &StepFail, ev: &mut Events<'_>| {
+                f.stopped || ev.stop_asked() || crate::sys::term_taken().is_some()
+            };
+            // No room for a snapshot that the live system needs: the oldest of the
+            // others goes, and it is tried again, until none is left that may go.
+            while let (Err(f), Some(l)) = (&ran, &c.late) {
+                if !l.is_full(&f.text, f.exit())
+                    || is_stopped(f, ev)
+                    || !late.is_needed(l, &cmds[i..])
+                {
+                    break;
+                }
+                let Some(old) = late.oldest(&l.fs, &cmds[i..]) else {
+                    break;
+                };
+                log_line(&mut log, &format!("FAILED: {}", f.text));
+                let free = old.undo.as_deref().map(|u| late::in_state(u, Some(late::FREE)));
+                let freed = free.map_or(Ok(Vec::new()), |c| step(&c, &mut log, sys, ev, &at));
+                let status = freed.err().map(|f| f.exit().unwrap_or(1));
+                if late.gone(&old, status, l) {
+                    err += &snapshot_failed(&late, &mut log, ev, &at);
+                    ran = step(c, &mut log, sys, ev, &at);
+                }
+            }
             // A snapshot's, with the live system there: the rest goes on.
             let mut goes_on = false;
-            let mut undoing = String::new();
             if let (Err(f), Some(l)) = (&ran, &c.late) {
                 let status = f.exit();
-                if l.may_fail(status)
-                    && !f.stopped
-                    && !ev.stop_asked()
-                    && crate::sys::term_taken().is_none()
-                {
+                goes_on = is_settled && l.may_fail(status) && !is_stopped(f, ev);
+                if goes_on {
                     log_line(&mut log, &format!("FAILED: {}", f.text));
-                    let state = late.fail(l, &f.text, status);
-                    let mut is_absent = false;
-                    if let Some(u) = l.undo.as_deref().filter(|_| late.can_undo(l)) {
-                        let left = sys.p(&format!("{RUN_DIR}/{}", snapshots::LEFT));
-                        let _ = std::fs::remove_file(&left);
-                        let undone = step(&in_state(u, state), &mut log, sys, ev, &at);
-                        let left = std::fs::read_to_string(&left).ok();
-                        is_absent = late.undone(
-                            left.and_then(|t| Left::read(&t)),
-                            undone.err().map(|e| e.text).as_deref(),
-                        );
-                    }
-                    // (A live one is left empty, or the stage ends.)
-                    goes_on = is_absent || !l.is_live;
-                    if goes_on {
-                        err += &snapshot_failed(&late, &mut log, ev, &at);
-                    } else if let Some(f) = late.failed.last() {
-                        undoing = format!("\n    {}", f.text());
+                    late.fail(l, &f.text, status);
+                    err += &snapshot_failed(&late, &mut log, ev, &at);
+                    // (The next ones need its room.)
+                    if let Some(u) = l.undo.as_deref().filter(|_| l.is_full(&f.text, status)) {
+                        let drop = late::in_state(u, Some(late::DROP));
+                        if step(&drop, &mut log, sys, ev, &at).is_ok() {
+                            late.dropped();
+                        }
                     }
                 }
+            }
+            if let (Ok(_), Some(l)) = (&ran, &c.late) {
+                late.done(l);
             }
             match ran {
                 Ok(warnings) => {
@@ -2535,8 +2569,9 @@ fn run_core(
                 Err(f) if goes_on => ev.emit(done(f.facts.status, f.facts.signal)),
                 Err(mut f) => {
                     ev.emit(done(f.facts.status, f.facts.signal));
-                    if let Some(lacks) = c.late.as_ref().and_then(late::Late::lacks) {
-                        f.text = format!("{lacks}: {}{undoing}", f.text);
+                    if let Some((l, lacks)) = c.late.as_ref().and_then(|l| Some((l, l.lacks()?))) {
+                        let advice = late.advice(l, &f.text, f.exit());
+                        f.text = format!("{lacks}: {}\n    {advice}", f.text);
                     }
                     log_line(&mut log, &format!("FAILED: {}", f.text));
                     if !copied {
@@ -3877,14 +3912,6 @@ fn whole_snapshots() -> String {
     format!("{RUN_DIR}/{}", snapshots::WHOLE)
 }
 
-/// C with `late::STATE` set to STATE, if there is one.
-fn in_state(c: &Cmd, state: Option<&str>) -> Cmd {
-    let mut c = c.clone();
-    let set = state.map(|x| (late::STATE.to_string(), x.to_string()));
-    c.env.extend(set);
-    c
-}
-
 /// Removes the marks of a copy begun on P's targets.
 fn forget_copy(sys: &Sys, p: &plan::Planned) {
     let _ = forget_mark(sys, &status::snapshots_failed_marker());
@@ -3924,10 +3951,10 @@ fn snapshot_failed(
         })
         .set("stage", at.stage.name())
         .set("n", at.n)
-        .set("path", x.name.clone())
-        .set("at", x.at.clone())
+        .set("path", x.late.name.clone())
+        .set("at", x.late.at.clone())
         .set("cause", jsonout::clipped(&x.cause, 4096))
-        .set("kept_as", x.left.as_ref().and_then(|l| l.kept.clone()))
+        .set("kept_as", Value::Null)
         .set("text", jsonout::clipped(&x.text(), 4096))
         .build(),
     );
@@ -12014,7 +12041,7 @@ mod tests {
 }
 
 // A btrfs snapshot that can't be made.  (Not in `tests`: testvm/test2/t2lib/rustcode.py
-// follows no file of a module written out here.)
-#[cfg(test)]
+// follows no file of a module written out here.  Linux alone, as `mounted_tests`.)
+#[cfg(all(test, target_os = "linux"))]
 #[path = "exec/tests/late_tests.rs"]
 mod late_tests;

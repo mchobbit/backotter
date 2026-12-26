@@ -324,7 +324,6 @@ fn the_events_of_a_failed_snapshot() {
     let one = of_kind(&evs, "snapshot_failed");
     assert_eq!(one.len(), 1);
     assert_eq!(one[0].get_str("path"), Some("@s/2"));
-    assert_eq!(one[0].get_str("kept_as"), Some(".bko-holt-unfinished-259"));
     assert!(one[0].get_str("cause").unwrap().contains("connection lost"));
     let n = names(&evs);
     assert_eq!(n[n.len() - 3..], ["stage_done", "failed", "end"]);
@@ -336,7 +335,14 @@ fn the_events_of_a_failed_snapshot() {
     assert_eq!((one[0].get_str("at"), missing[0].get_str("at")), (Some("/mnt/top/@s/2"), Some("/mnt/top/@s/2")));
     let kept = "/mnt/top/.bko-holt-unfinished-259";
     assert_eq!(missing[0].get_str("kept_at"), Some(kept));
-    assert_eq!((end.get_u64("exit"), end.get_u64("snapshots_missing")), (Some(7), Some(1)));
+    assert_eq!(
+        missing[0].get_str("kept_as"),
+        Some(".bko-holt-unfinished-259")
+    );
+    assert_eq!(
+        (end.get_u64("exit"), end.get_u64("snapshots_missing")),
+        (Some(7), Some(1))
+    );
 }
 
 /// Where the mark of what is missing can't be written, the run knows it all the
@@ -480,30 +486,29 @@ fn of(name: &str, kind: Kind) -> Late {
 fn whose_turn_it_is() {
     let mut r = Run::default();
     let (a, b) = (of("a", Kind::Makes), of("b", Kind::Makes));
-    assert_eq!((r.turn(&a), r.state(&a)), (Turn::Run, None));
+    assert_eq!((r.turn(&a), r.state(&a, &[])), (Turn::Run, None));
     // Its flag only: it is there.
-    assert_eq!(r.fail(&of("a", Kind::ReadOnly), "sh failed", Some(1)), None);
+    r.fail(&of("a", Kind::ReadOnly), "sh failed", Some(1));
     assert_eq!(r.turn(&a), Turn::Run);
-    assert_eq!(r.fail(&a, "sh failed (exit status: 1):\n    x\n    last", Some(1)), None);
+    r.fail(&a, "sh failed (exit status: 1):\n    x\n    last", Some(1));
+    assert_eq!(r.state(&b, &[]), None);
     assert_eq!(r.failed[1].cause, "last");
     assert_eq!((r.turn(&a), r.turn(&of("a", Kind::Quota)), r.turn(&b)), (Turn::Skip, Turn::Skip, Turn::Run));
     // A quota that is full is as good as a full disk, but only on that btrfs.
-    assert_eq!(r.fail(&b, "x: Disk quota exceeded", Some(1)), Some(late::NO_ROOM));
-    assert_eq!(r.state(&of("c", Kind::Makes)), Some(late::NO_ROOM));
-    assert_eq!(r.state(&of("c", Kind::Mounts)), None);
+    r.fail(&b, "x: Disk quota exceeded", Some(1));
+    assert_eq!(r.state(&of("c", Kind::Makes), &[]), Some(late::NO_ROOM));
+    assert_eq!(r.state(&of("c", Kind::Mounts), &[]), None);
     let other = Late { fs: "v".into(), ..of("c", Kind::Makes) };
-    assert_eq!(r.state(&other), None);
+    assert_eq!(r.state(&other, &[]), None);
     r.fail(&of("c", Kind::Makes), "no room is left for it", Some(late::EXIT_NO_ROOM));
     assert!(r.failed[3].skipped && !r.failed[2].skipped);
     // What the backup hasn't got is no failure, but where the undoing fails.
-    let gone = r.fail(&other, "ls: not found", Some(late::EXIT_NOT_THERE));
-    assert_eq!(
-        (gone, r.turn(&other), r.failed.len()),
-        (Some(late::NOT_THERE), Turn::Skip, 5)
-    );
-    r.undone(Some(Left::default()), None);
+    r.fail(&other, "ls: not found", Some(late::EXIT_NOT_THERE));
+    assert_eq!((r.turn(&other), r.failed.len()), (Turn::Skip, 5));
+    r.undone(4, Some(Left::default()), None);
     assert!(r.failed[4].is_absent && !Missing::of(&r.failed[4..], 1).is_failure());
     r.undone(
+        4,
         None,
         Some("sh failed (exit status: 1): Read-only file system"),
     );
@@ -519,7 +524,8 @@ fn whose_turn_it_is() {
     assert_eq!(r.turn(&of("d", Kind::Makes)), Turn::Run);
     r.fail(&Late { kind: Kind::Opens, ..all.clone() }, "mount failed", Some(32));
     let d = Late { fs: "v".into(), ..of("d", Kind::Makes) };
-    assert!(matches!(r.turn(&d), Turn::Fail(_)) && r.turn(&all) == Turn::Skip && !r.can_undo(&d));
+    assert!(matches!(r.turn(&d), Turn::Fail(_)) && r.turn(&all) == Turn::Skip);
+    assert!(r.owed().is_empty());
 }
 
 /// The mark read back is what was written; one that can't be read hides
@@ -998,23 +1004,269 @@ fn a_second_try_shares_again() {
     assert_eq!(r.b.names(), ["@a", "@b", "@home"]);
 }
 
-/// The live ones are made before any other, whatever their IDs: the others may
-/// fill the disk.
+/// @home and its snapshots SUBS (`chain`'s form), each seen through the top level's
+/// mount, with the extra LINES of fstab.
+fn with_lines(subs: &[(u64, &str, u64, bool)], lines: &[(&str, &str)]) -> Value {
+    let subs = [&[(257, "@home", 0, false)], subs].concat();
+    let lines = [&[("/home", "subvol=@home")], lines].concat();
+    layout(&subs, &[("/home", "@home"), ("/mnt/top", "")], &lines)
+}
+
+/// What a failed snapshot leaves takes no ID that a later one needs: @a fails, and @b,
+/// which a line of fstab mounts by its ID, has that all the same, at each try.  The
+/// other way round it is @a that is tried again in the subvolume that has its ID.
 #[test]
-fn the_live_ones_come_first() {
-    let mut v = chain();
-    let fs = v.at_mut(&["storage", "btrfs", "0"]).unwrap();
-    fs.put(
-        "default_subvolume",
-        crate::json::parse(r#"{"id": 260}"#).unwrap(),
+fn a_failed_one_takes_no_others_id() {
+    let subs = [(258, "@a", 257, true), (259, "@b", 257, true)];
+    for (a, b) in [
+        ("nofail,subvol=@a", "nofail,subvolid=259"),
+        ("nofail,subvolid=258", "subvolid=259"),
+        ("nofail,subvol=@a", "subvol=@b"),
+    ] {
+        for why in ["error: connection lost", "error: No space left on device"] {
+            let lines = [("/mnt/a", a), ("/mnt/b", b)];
+            for v in [
+                with_lines(&subs, &lines),
+                layout(
+                    &[&[(257, "@home", 0, false)], &subs[..]].concat(),
+                    &[("/home", "@home"), ("/mnt/a", "@a"), ("/mnt/b", "@b")],
+                    &[&[("/home", "subvol=@home")], &lines[..]].concat(),
+                ),
+            ] {
+                let mounted = v.compact().contains(r#""target":"/mnt/a""#);
+                let r = Restore::new("others-id", v);
+                let at = if mounted { "/mnt/a" } else { "/mnt/top/@a" };
+                r.b.write("bad", &format!("1a2b3c4d:{at}\n"));
+                r.b.write("why", why);
+                let (code, _, err) = r.load(&["--through", "restore"]);
+                assert_eq!(code, EXIT_SNAPSHOTS, "{err}");
+                let is_by_id = |line: &str| line.contains("subvolid");
+                assert!(!is_by_id(b) || r.b.id("@b") == Some(259), "{a} {b}: {err}");
+                if is_by_id(a) {
+                    assert_eq!((r.b.id("@a"), &*r.b.from("@a")), (Some(258), ""), "{err}");
+                }
+                r.b.write("bad", "");
+                for _ in 0..2 {
+                    let (code, _, err) = r.load(&["--only", "restore"]);
+                    assert_eq!(code, EXIT_OK, "{err}");
+                    for (sv, id, line) in [("@a", 258, a), ("@b", 259, b)] {
+                        assert!(r.b.from(sv).ends_with(sv.trim_start_matches('@')), "{err}");
+                        assert!(!is_by_id(line) || r.b.id(sv) == Some(id), "{sv}: {err}");
+                    }
+                    assert_eq!(r.b.names(), ["@a", "@b", "@home"]);
+                }
+            }
+        }
+    }
+}
+
+/// Where the ID that a line of fstab goes by can't be given back after all, the run
+/// says which subvolume that line would mount, and what to write there.
+#[test]
+fn an_id_that_is_lost_is_said() {
+    let subs = [(258, "@a", 257, true), (259, "@b", 257, true)];
+    let r = Restore::new(
+        "lost-id",
+        with_lines(&subs, &[("/mnt/b", "nofail,subvolid=259")]),
     );
-    let r = Restore::new("live-first", v);
+    r.b.write("next", "259");
+    r.b.subvolume("@other");
+    let (code, _, err) = r.load(&["--through", "restore"]);
+    assert_eq!(code, EXIT_SNAPSHOTS, "{err}");
+    let said = "@b: it has the ID 261 here, and fstab's line for /mnt/b goes by the ID 259: that would mount @other, the wrong one; in the restored system, put subvol=@b there, in place of subvolid=259";
+    assert!(err.contains(said), "{err}");
+    assert_eq!(r.b.from("@b"), "1a2b3c4d:/mnt/top/@b");
+}
+
+/// Three old snapshots of @home and then @work, a writable copy: the live system's.
+fn old_and_live(work_of: u64) -> Value {
+    let subs = [
+        (258, "@s/1", 257, true),
+        (259, "@s/2", 257, true),
+        (260, "@s/3", 257, true),
+        (261, "@work", work_of, false),
+    ];
+    with_lines(&subs, &[("/mnt/old", "noauto,subvolid=259")])
+}
+
+/// Without room for one of the live system's, the others that this run made go, the
+/// oldest first, one at a time, until it fits; each is named, and they are tried again
+/// at the next run.  What an ID is needed of stays, empty.
+#[test]
+fn a_live_one_without_room() {
+    let r = Restore::new("live-room", old_and_live(257));
+    let work = "1a2b3c4d:/mnt/top/@work";
+    r.b.write("full-with", &format!("{work} @s/1\n{work} @s/2\n"));
+    let (code, _, err) = r.load(&["--through", "restore"]);
+    assert_eq!(code, EXIT_SNAPSHOTS, "{err}");
+    assert_eq!(r.b.from("@work"), work, "{err}");
+    let ids = ["@s/1", "@s/2", "@s/3", "@work"].map(|p| r.b.id(p));
+    assert_eq!(ids, [None, Some(259), Some(260), Some(261)], "{err}");
+    assert_eq!(
+        (&*r.b.from("@s/2"), r.b.from("@s/3").is_empty()),
+        ("", false)
+    );
+    let why = "skipped, no room: deleted again, as @work, which the live system needs, had no room";
+    let end = err.find("2 of 3 btrfs snapshots weren't").unwrap();
+    for (now, n) in [(&err[..end], 1), (&err[end..], 1)] {
+        for sv in ["@s/1", "@s/2"] {
+            assert_eq!(
+                now.matches(&format!("{sv}: {why}")).count(),
+                n,
+                "{sv}: {err}"
+            );
+        }
+        assert!(
+            now.find("@s/1: ") < now.find("@s/2: ") && !now.contains("@s/3"),
+            "{err}"
+        );
+    }
+    // Room again: only those two are made.
+    r.b.write("full-with", "");
+    let (code, _, err) = r.load(&["--only", "restore"]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    let made = ["1a2b3c4d:/mnt/top/@s/1", "1a2b3c4d:/mnt/top/@s/2"];
+    assert_eq!(
+        (r.restored(), r.b.id("@s/2")),
+        (made.map(String::from).to_vec(), Some(259))
+    );
+}
+
+/// What doesn't go for it: what it is a copy of, what an earlier run made, and what is
+/// only maybe that.  Where it still has no room, the stage fails and says so.
+#[test]
+fn what_stays_though_a_live_one_has_no_room() {
+    let work = "1a2b3c4d:/mnt/top/@work";
+    let all = ["@s/1", "@s/2", "@s/3"];
+    let full = |svs: &[&str]| {
+        svs.iter()
+            .map(|sv| format!("{work} {sv}\n"))
+            .collect::<String>()
+    };
+    // Its base.
+    let r = Restore::new("live-base", old_and_live(258));
+    r.b.write("full-with", &full(&["@s/3"]));
+    let (code, _, err) = r.load(&["--through", "restore"]);
+    assert_eq!(
+        (code, r.b.from("@work")),
+        (EXIT_SNAPSHOTS, work.into()),
+        "{err}"
+    );
+    assert!(
+        r.b.id("@s/1") == Some(258) && r.b.id("@s/3").is_none(),
+        "{err}"
+    );
+    let r = Restore::new("live-never", old_and_live(258));
+    r.b.write("full-with", &full(&["@s/1"]));
+    let (code, _, err) = r.load(&["--through", "restore"]);
+    assert_eq!((code, r.b.id("@s/1")), (EXIT_FAILED, Some(258)), "{err}");
+    let said = "the btrfs snapshot @work couldn't be restored, and is a part of the live system: ";
+    let advice =
+        "it doesn't fit, not even without the snapshots @s/2, @s/3: a bigger disk is needed";
+    assert!(err.contains(said) && err.contains(advice), "{err}");
+    assert!(!r.t.p(&status::restore_done_marker()).exists());
+    // One that can't be deleted isn't said to be gone.
+    let r = Restore::new("live-stuck", old_and_live(257));
+    r.b.write("full-with", &full(&["@s/3"]));
+    r.b.write("no-delete", "");
+    let (code, _, err) = r.load(&["--through", "restore"]);
+    assert_eq!((code, r.b.id("@s/1")), (EXIT_FAILED, Some(258)), "{err}");
+    let said = "@s/1: skipped, no room: to be deleted again, as @work, which the live system needs, had no room, but that failed";
+    assert!(err.contains(said) && !err.contains("@s/1: skipped, no room: deleted"), "{err}");
+    // Those of an earlier run: with its list, and without, as after a restart.
+    for list in [true, false] {
+        let r = Restore::new("live-earlier", old_and_live(257));
+        r.b.write("bad", &format!("{work}\n"));
+        let (code, _, err) = r.load(&["--through", "restore"]);
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        assert!(
+            err.contains("run the restore stage again: it goes on from there"),
+            "{err}"
+        );
+        let ids = all.map(|p| r.b.id(p));
+        r.b.write("bad", "");
+        r.b.write("full-with", &full(&all));
+        if !list {
+            r.b.write(WHOLE, "");
+        }
+        let (code, _, err) = r.load(&["--only", "restore"]);
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        let advice = "it doesn't fit: a bigger disk is needed.  Or delete some of the snapshots that this run didn't make, by hand (@s/1, @s/2), and run";
+        assert!(err.contains(advice), "{err}");
+        assert_eq!(all.map(|p| r.b.id(p)), ids, "{err}");
+        assert!(all.iter().all(|p| !r.b.from(p).is_empty()));
+    }
+}
+
+/// What failed for another reason goes too, and one that keeps its place is emptied;
+/// and what a live one is made from is made though the disk was full before.
+#[test]
+fn what_else_makes_room_for_a_live_one() {
+    let work = "1a2b3c4d:/mnt/top/@work";
+    let r = Restore::new("room-of-failed", old_and_live(257));
+    r.b.write("bad", "1a2b3c4d:/mnt/top/@s/1\n");
+    r.b.write("full-with", &format!("{work} .bko-holt-unfinished-258\n"));
+    r.b.write(&format!("{TOP}/@home/a"), "live");
+    let (code, _, err) = r.load(&["--through", "restore"]);
+    assert_eq!(
+        (code, r.b.from("@work")),
+        (EXIT_SNAPSHOTS, work.into()),
+        "{err}"
+    );
+    assert_eq!(r.b.names(), ["@home", "@s", "@work"], "{err}");
+    assert!(
+        err.contains("@s/1: failed: error: connection lost; deleted again"),
+        "{err}"
+    );
+    let v = layout(
+        &[
+            (257, "@home", 0, false),
+            (258, "@old", 257, true),
+            (259, "@work", 257, false),
+            (262, "@var", 0, false),
+        ],
+        &[
+            ("/home", "@home"),
+            ("/mnt/old", "@old"),
+            ("/var", "@var"),
+            ("/mnt/top", ""),
+        ],
+        &[
+            ("/home", "subvol=@home"),
+            ("/mnt/old", "nofail,subvolid=258"),
+            ("/var", "subvol=@var"),
+        ],
+    );
+    let r = Restore::new("room-in-place", v);
+    r.b.subvolume("@old");
+    let at = |n: u32, p: &str| {
+        format!("{n} 36 253:19 / /mnt/bko-target{p} rw,relatime - btrfs /dev/vdb3 rw\n")
+    };
+    r.t.file(
+        MOUNTINFO,
+        &[MOUNTS, &at(41, "/var"), &at(42, "/mnt/old")].concat(),
+    );
+    r.b.write("full-with", &format!("{work} @old\n"));
+    let (code, _, err) = r.load(&["--only", "restore"]);
+    assert_eq!(
+        (code, r.b.from("@work")),
+        (EXIT_SNAPSHOTS, work.into()),
+        "{err}"
+    );
+    assert_eq!(
+        (r.b.id("@old"), &*r.b.from("@old")),
+        (Some(258), ""),
+        "{err}"
+    );
+    assert!(err.contains("/mnt/old is empty"), "{err}");
+    // @s/1 finds no room; @s/2 isn't tried, but @s/3 is, as @work is a copy of it.
+    let r = Restore::new("room-base", old_and_live(260));
     r.b.write("bad", "1a2b3c4d:/mnt/top/@s/1\n");
     r.b.write("why", "error: No space left on device");
     let (code, _, err) = r.load(&["--through", "restore"]);
     assert_eq!(code, EXIT_SNAPSHOTS, "{err}");
-    assert_eq!(r.restored()[0], "1a2b3c4d:/mnt/top/@s/3", "{err}");
-    assert_eq!(r.b.from("@s/3"), "1a2b3c4d:/mnt/top/@s/3");
+    assert!(!r.restored().iter().any(|x| x.ends_with("@s/2")), "{err}");
+    assert_eq!(r.b.from("@s/3"), "1a2b3c4d:/mnt/top/@s/3", "{err}");
 }
 
 /// Timeshift keeps one record for the @ and the @home of a snapshot, and deletes

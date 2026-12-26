@@ -4625,6 +4625,7 @@ mod tests {
     /// The mounted snapshots that the restore stage makes don't keep the mount
     /// stage from being done; the system's own do, and with `--btrfs-snapshots
     /// copy`, where the mount stage mounts them, they do too.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_snapshot_not_made_yet_is_not_missing() {
         let t = rescue_j("status-mounted-later", &source_mbr());

@@ -1106,13 +1106,15 @@ names resolve): `status::rows`, structured.
   bko-holt's, or a copy that wrote nothing).  With another `--snapshot`,
   `restore_complete` is false.
 - `snapshots_missing`: the btrfs snapshots that this session's restore couldn't
-  make, or not completely, each with `path`, `at`, `kept_as` and `text` as in the
+  make, or not completely, each with `path`, `at` and `text` as in the
   `snapshot_failed` event, and:
   - `state`: `incomplete` (files are missing, or all of it), `inexact` (only its
-    read-only flag, its quota or its mount), or `not-in-backup` (no failure;
+    read-only flag, its quota, its mount or the ID that a line of fstab goes by), or `not-in-backup` (no failure;
     one of the live system's may be among these);
   - `gone`: the files beside it that went with it (snapper's `info.xml`, say), by
     their places in the restored tree (by their names if no mount shows them);
+  - `kept_as`: the temporary name that what there is of it has in the btrfs (null:
+    nothing is left of it);
   - `kept_at`: where the restored tree shows `kept_as` (null: nowhere).
 
   Left out when there is none.  A caller that compares the restored tree with the
@@ -1229,7 +1231,7 @@ Every event has `event`.  The rest:
 | `cmd` | `stage`, `n`, `of` (within the stage), `kind`, `argv`, `env` (pairs, `LC_ALL=C` first), `why`, `path` (write), `dev` (check), `stdin_bytes`, `private`, `archiver` (`part`, `parts`, on a command tagged as running the archiver), `runs_dry` (the dry run's archiver only) | Without `--commit`, the same with `would: true` (false with it), and no `cmd_done`.  In a dry run under `BKO_HOLT_NO_COMMIT`, the restore's archiver command also has `runs_dry: true`: it runs read-only as `restore --dry-run` ("The dry run, end to end", step 6), its `progress` and `warning` events follow it, and it still has no `cmd_done`; `argv` is the plan's, without what load adds to run it dry.  Long argv elements as in "Common rules". |
 | `progress` | `stage`, `n`, `part`, `parts`, `bytes`, `total_bytes` (null until known), `secs`, `errors` | From the archiver's `status` lines on its stdout (through an `sh -c` too), at most once a second for the first hour of the command, counted from the command's own start, then at most once every 5 s (open question 7); the last one always.  `errors` counts the `warning` events of this command so far (rustic's own `error_count` is 0 in a restore). |
 | `warning` | `stage`, `n`, `source` (`archiver`, `cmd`), `text`, `item` (archiver only) | The archiver's `[WARN] restore PATH: ...` lines on its stderr (colour codes stripped, `item` the PATH); a `warns` command's `warning:` lines, which text mode prints on stderr. |
-| `snapshot_failed`, `snapshot_skipped` | `stage` (`restore`), `n`, `path`, `at` (or null), `cause`, `kept_as` (or null), `text` | A btrfs snapshot that isn't live failed, or isn't tried as the disk is full.  The stage goes on without it: no `failed`.  `path` is its path in the btrfs (null: a step after all of them failed), `at` its place in the restored tree, as the backup has it (null: its files are there, only its flag or quota isn't), `kept_as` the temporary name that what there is of it has in the btrfs, `text` all of it as a sentence.  The command's `cmd_done` follows, with its status.  Added at schema 1. |
+| `snapshot_failed`, `snapshot_skipped` | `stage` (`restore`), `n`, `path`, `at` (or null), `cause`, `kept_as` (or null), `text` | A btrfs snapshot that isn't live failed, or isn't tried as the disk is full.  The stage goes on without it: no `failed`.  `path` is its path in the btrfs (null: a step after all of them failed), `at` its place in the restored tree, as the backup has it (null: its files are there, only its flag or quota isn't), `kept_as` null: what is left of it is settled once all are made, and `failed`'s `missing` has it, `text` all of it as a sentence.  One that was made and is deleted again, as one of the live system's had no room, is `snapshot_skipped` then, in that one's command.  The command's `cmd_done` follows, with its status.  Added at schema 1. |
 | `silent` | `stage`, `n`, `secs` | The command now running has written nothing for `secs` seconds: at 5 minutes, then each time as long again (10, 20, 40...).  No sign that it failed: a copy, a mkfs or a dd can be silent for hours, and load leaves it running.  Text mode says it on stderr and in the log. |
 | `cmd_done` | `stage`, `n`, `status` (exit code, or null), `signal` (or null), `secs` | |
 | `stage_done` | `stage`, `secs`, `checked`, `would_restore` (the dry run's `restore` only) | `checked`: after the read-back showed it done; false in a dry run, which reads nothing back.  `would_restore`, when the dry run's archiver ran (open question 5): `files` and `dirs` (to restore, from its `Files:`/`Dirs:` lines; null if it printed none), `bytes` (its `total restore size`, which rustic-bko prints rounded to a tenth of its unit, e.g. `293.0 KiB`, in bytes; null if none), `size` (that text, several joined by ` + `), `ran` (archiver commands run dry), `not_run` (the stage's other archiver commands, a shared btrfs snapshot's script, left as `would`; their content isn't in the figures).  Absent otherwise. |

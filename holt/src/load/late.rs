@@ -1,7 +1,7 @@
 //! The steps of the restore stage that make a btrfs's snapshots, once the live
 //! system is restored (docs/design/btrfs-snapshots.md, "When a snapshot
-//! fails").  One that fails doesn't end the stage: its snapshot is put aside
-//! or deleted, the others are made, and the boot stage still makes the live
+//! fails").  One that fails doesn't end the stage: the others are made, then what
+//! is there of it is put aside or deleted, and the boot stage still makes the live
 //! system start.  The run names each such snapshot as it fails and again at its
 //! end, and ends with exit status 7 (`EXIT_SNAPSHOTS`).  Where the snapshot is a
 //! part of the live system (`Late::is_live`), or the step has no such mark
@@ -10,7 +10,13 @@
 //! empty.
 //!
 //! Without room for one, no other is made on that btrfs: the boot stage needs
-//! some, and what is there of a snapshot that lacks files is of no use.
+//! some, and what is there of a snapshot that lacks files is of no use.  Without
+//! room for one of the live system's, the others that this run made go again, the
+//! oldest first, until it fits (`Run::oldest`).
+//!
+//! Until all are made, nothing else that takes an ID is: no copy of what failed,
+//! no empty subvolume in its place (`Run::owed`).  It would take the ID of the next
+//! one, which a line of fstab may go by.
 
 use super::commands::Cmd;
 use super::snapshots::Left;
@@ -27,6 +33,8 @@ pub enum Kind {
     ReadOnly,
     Quota,
     Mounts,
+    /// It looks whether the snapshot has the ID that a line of fstab goes by.
+    Id,
     #[default]
     Other,
 }
@@ -39,6 +47,14 @@ pub struct Late {
     /// The snapshot's path from the top level; None: the step is for all of
     /// them.
     pub name: Option<String>,
+    /// Its ID on the source, and the one it gets here.
+    pub ids: (u64, u64),
+    /// A line of fstab goes by its ID.
+    pub is_by_id: bool,
+    /// What it may be made from: the first of these that is there.
+    pub bases: Vec<String>,
+    /// The subvolume that it may clone from.
+    pub clones: Option<String>,
     /// Its place in the restored tree, as in the backup, for a step that puts
     /// its files there.
     pub at: Option<String>,
@@ -54,15 +70,27 @@ pub struct Late {
     /// `nofail` or `noauto` mounts, and that line's place.
     pub line: Option<(String, String)>,
     pub kind: Kind,
-    /// Run when it fails (`Kind::Makes`): puts what was made of the snapshot
-    /// aside, or deletes it where `STATE` is set (load/snapshots.rs).
+    /// Run when it failed (`Kind::Makes`), once all are made: puts what is there of
+    /// the snapshot aside, or deletes it where `STATE` is set (load/snapshots.rs).
+    /// With `FREE`, run at once: it only gives the room back.
     pub undo: Option<Box<Cmd>>,
 }
 
 impl Late {
     /// Whether the stage goes on where the step ends with the exit status STATUS.
     pub fn may_fail(&self, status: Option<i32>) -> bool {
-        !self.is_live || self.kind == Kind::Makes && status == Some(EXIT_NOT_THERE)
+        let is_absent = self.kind == Kind::Makes && status == Some(EXIT_NOT_THERE);
+        !self.is_live || is_absent || self.kind == Kind::Id
+    }
+
+    fn is_of(&self, fs: &str, name: &str) -> bool {
+        self.kind == Kind::Makes && self.fs == fs && self.name.as_deref() == Some(name)
+    }
+
+    /// Whether the step, which ended with the exit status STATUS and said WHY, found
+    /// no room for its snapshot.
+    pub fn is_full(&self, why: &str, status: Option<i32>) -> bool {
+        self.kind == Kind::Makes && (status == Some(EXIT_NO_ROOM) || no_space(why).is_some())
     }
 
     /// What failed with the step, where that ends the stage: what the live system
@@ -86,29 +114,35 @@ impl Late {
 }
 
 /// The variable that tells a snapshot's steps, and the undoing, that there is no
-/// room (`NO_ROOM`) or that the backup hasn't got the snapshot (`NOT_THERE`).
+/// room (`NO_ROOM`) or that the backup hasn't got the snapshot (`NOT_THERE`); and
+/// the undoing that only its room is wanted now, if it isn't whole (`DROP`) or even
+/// if it is (`FREE`).
 pub const STATE: &str = "BKO_HOLT_SNAPSHOT";
 pub const NO_ROOM: &str = "no-room";
 pub const NOT_THERE: &str = "not-there";
+pub const DROP: &str = "drop";
+pub const FREE: &str = "free";
 
-/// The exit status of a step that `NO_ROOM` kept from making its snapshot, and
-/// of one that found that the backup hasn't got it.
+/// The exit status of a step that `NO_ROOM` kept from making its snapshot, of one
+/// that found that the backup hasn't got it, and of the undoing with `DROP` or `FREE`
+/// where it stays, as it is whole, or as this run didn't make it.
 pub const EXIT_NO_ROOM: i32 = 28;
 pub const EXIT_NOT_THERE: i32 = 44;
+pub const EXIT_STAYS: i32 = 45;
 
-/// A snapshot that a run didn't make, or didn't finish; without a name,
-/// something of all of them.
+/// A snapshot that a run didn't make, or didn't finish, or deleted again; without a
+/// name, something of all of them.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Failed {
-    pub fs: String,
-    pub name: Option<String>,
-    /// As `Late` has them.
-    pub at: Option<String>,
-    pub beside: Vec<String>,
-    pub kept_at: Option<String>,
-    pub mounted: bool,
-    pub kind: Kind,
-    /// Not begun, for want of room or of the btrfs's top level.
+    /// Of the step that failed.
+    pub late: Late,
+    /// The value of `STATE` for the undoing.
+    state: Option<&'static str>,
+    /// That is still to come.
+    is_owed: bool,
+    /// What is there of it may go, for one that the live system needs.
+    may_go: bool,
+    /// Not begun, for want of room or of the btrfs's top level; or deleted again.
     pub skipped: bool,
     /// The backup hasn't got it: no failure, if what was made of it is gone.
     pub is_absent: bool,
@@ -122,12 +156,13 @@ pub struct Failed {
 impl Failed {
     /// On one line, for the end of the run.
     pub fn text(&self) -> String {
-        let Self { cause, .. } = self;
-        let Some(name) = &self.name else {
-            return format!("the btrfs {}, after its snapshots: {cause}", self.fs);
+        let Self { cause, late: l, .. } = self;
+        let Some(name) = &l.name else {
+            return format!("the btrfs {}, after its snapshots: {cause}", l.fs);
         };
-        let place = self.at.as_deref().unwrap_or_default();
-        let lacks = match self.kind {
+        let place = l.at.as_deref().unwrap_or_default();
+        let lacks = match l.kind {
+            Kind::Id => return format!("{name}: {cause}"),
             Kind::ReadOnly => "it isn't read-only".to_string(),
             Kind::Quota => "its quota isn't as it was".into(),
             Kind::Mounts => format!("it isn't mounted at {place}"),
@@ -167,8 +202,8 @@ impl Failed {
             );
         }
         if l.is_empty {
-            out.push(match &self.at {
-                Some(place) if self.mounted => format!("{place} is empty"),
+            out.push(match &self.late.at {
+                Some(place) if self.late.mounted => format!("{place} is empty"),
                 _ => "an empty subvolume is in its place".into(),
             });
         }
@@ -192,7 +227,7 @@ impl Failed {
     fn gone(&self) -> Vec<String> {
         let names = self.left.iter().flat_map(|l| &l.gone);
         let place = |n: &String| {
-            let mut all = self.beside.iter();
+            let mut all = self.late.beside.iter();
             all.find(|b| b.rsplit('/').next() == Some(n))
                 .unwrap_or(n)
                 .clone()
@@ -205,6 +240,10 @@ impl Failed {
 #[derive(Debug, Default)]
 pub struct Run {
     pub failed: Vec<Failed>,
+    /// Those that this run made, but the live system's.
+    made: Vec<Late>,
+    /// Those that were to go, but that this run didn't make.
+    stayed: Vec<Late>,
     /// The btrfs's where one found no room.
     full: BTreeSet<String>,
     /// The btrfs's whose top level isn't mounted.
@@ -222,17 +261,16 @@ pub enum Turn {
 }
 
 impl Run {
-    fn is_missing(&self, l: &Late) -> bool {
-        let mut failed = self.failed.iter();
-        l.name.is_some()
-            && failed.any(|f| f.kind == Kind::Makes && f.fs == l.fs && f.name == l.name)
+    fn is_missing(&self, fs: &str, name: &str) -> bool {
+        self.failed.iter().any(|f| f.late.is_of(fs, name))
     }
 
     pub fn turn(&self, l: &Late) -> Turn {
-        if self.is_missing(l) {
+        let is_missing = |n: &String| l.kind != Kind::Id && self.is_missing(&l.fs, n);
+        if l.name.as_ref().is_some_and(is_missing) {
             Turn::Skip
         } else if self.shut.contains(&l.fs) {
-            match l.name {
+            match l.name.as_ref().filter(|_| l.kind != Kind::Id) {
                 Some(_) => Turn::Fail("its btrfs's top level couldn't be mounted".into()),
                 None => Turn::Skip,
             }
@@ -241,73 +279,200 @@ impl Run {
         }
     }
 
-    /// The value of `STATE` for a step of L that makes its snapshot, where the
-    /// btrfs has no room for another: what is whole already stays, and the rest
-    /// ends with `EXIT_NO_ROOM`.  (The reserve that boot needs goes in here,
-    /// docs/design/backup-all-snapshots.md, "The reserve": a btrfs below it is
-    /// full before an archiver says so.)
-    pub fn state(&self, l: &Late) -> Option<&'static str> {
-        let is_late = l.kind == Kind::Makes && !l.is_live;
-        (is_late && self.full.contains(&l.fs)).then_some(NO_ROOM)
+    /// Of the btrfs FS, what the live system's snapshots that REST makes, the steps from
+    /// the one on whose turn it is, are made from and clone from.  (Load makes no
+    /// snapshot that has another nested in it: shared.rs.)
+    fn needed<'a>(&self, fs: &str, rest: &'a [Cmd]) -> BTreeSet<&'a String> {
+        let live = rest.iter().filter_map(|c| c.late.as_ref());
+        let live = live.filter(|l| l.kind == Kind::Makes && l.fs == fs && l.is_live);
+        let base = |l: &'a Late| l.bases.iter().find(|b| !self.is_missing(fs, b));
+        live.flat_map(|l| base(l).into_iter().chain(&l.clones))
+            .collect()
     }
 
-    /// The step L failed with the text WHY and the exit status STATUS: the
-    /// value of `STATE` for undoing it.
-    pub fn fail(&mut self, l: &Late, why: &str, status: Option<i32>) -> Option<&'static str> {
-        let makes = l.kind == Kind::Makes;
-        let is_absent = makes && status == Some(EXIT_NOT_THERE);
-        let skipped = makes && status == Some(EXIT_NO_ROOM);
-        let is_full = makes && (skipped || no_space(why).is_some());
+    /// Whether the live system needs the snapshot of L, the first step of REST.
+    pub fn is_needed(&self, l: &Late, rest: &[Cmd]) -> bool {
+        let name = l.name.as_ref();
+        l.is_live || name.is_some_and(|n| self.needed(&l.fs, rest).contains(n))
+    }
+
+    /// The value of `STATE` for the step L, the first of REST, that makes its
+    /// snapshot, where the btrfs has no room for another: what is whole already
+    /// stays, and the rest ends with `EXIT_NO_ROOM`.  (The reserve that boot needs
+    /// goes in here, docs/design/backup-all-snapshots.md, "The reserve": a btrfs
+    /// below it is full before an archiver says so.)
+    pub fn state(&self, l: &Late, rest: &[Cmd]) -> Option<&'static str> {
+        let is_full = l.kind == Kind::Makes && self.full.contains(&l.fs);
+        (is_full && !self.is_needed(l, rest)).then_some(NO_ROOM)
+    }
+
+    /// The step L ended well.
+    pub fn done(&mut self, l: &Late) {
+        if l.kind == Kind::Makes && !l.is_live {
+            self.made.retain(|m| m.fs != l.fs || m.name != l.name);
+            self.made.push(l.clone());
+        }
+    }
+
+    /// The oldest on the source of the snapshots that can make room for that of the
+    /// first of REST, on the btrfs FS: one that this run made or tried, not the live
+    /// system's, nor what that needs.
+    pub fn oldest(&self, fs: &str, rest: &[Cmd]) -> Option<Late> {
+        let needed = self.needed(fs, rest);
+        let may_go = |l: &&Late| {
+            let name = l.name.as_ref();
+            l.fs == fs && !l.is_live && name.is_some_and(|n| !needed.contains(n))
+        };
+        let made = self.made.iter();
+        let made = made.filter(|l| l.name.as_ref().is_some_and(|n| !self.is_missing(fs, n)));
+        let tried = self.failed.iter();
+        let tried = tried.filter(|f| f.late.kind == Kind::Makes && f.may_go);
+        let all = made.chain(tried.map(|f| &f.late)).filter(may_go);
+        all.min_by_key(|l| (l.ids.0, &l.name)).cloned()
+    }
+
+    /// OLD (`oldest`) was to go, for NEEDS, and that ended with the exit status STATUS
+    /// (None: well).  Whether anything of it went.
+    pub fn gone(&mut self, old: &Late, status: Option<i32>, needs: &Late) -> bool {
+        self.full.insert(old.fs.clone());
+        self.made.retain(|m| m.fs != old.fs || m.name != old.name);
+        let is_its = |f: &&mut Failed| f.late.fs == old.fs && f.late.name == old.name;
+        let tried = self.failed.iter_mut().find(is_its);
+        if status == Some(EXIT_STAYS) {
+            tried.into_iter().for_each(|f| f.may_go = false);
+            self.stayed.push(old.clone());
+            return false;
+        }
+        let name = needs.name.as_deref().unwrap_or_default();
+        let how = if status.is_none() {
+            "deleted again"
+        } else {
+            "to be deleted again"
+        };
+        let how = format!("{how}, as {name}, which the live system needs, had no room");
+        let why = match status {
+            None => how,
+            Some(_) => format!("{how}, but that failed"),
+        };
+        let mut f = tried.map_or_else(Failed::default, |f| f.clone());
+        f.cause = if f.cause.is_empty() {
+            f.skipped = true;
+            format!("no room: {why}")
+        } else {
+            format!("{}; {why}", f.cause)
+        };
+        (f.late, f.state, f.is_owed, f.may_go) = (old.clone(), Some(NO_ROOM), true, false);
+        self.failed
+            .retain(|f| f.late.fs != old.fs || f.late.name != old.name);
+        self.failed.push(f);
+        true
+    }
+
+    /// What there was of the last that failed is deleted.
+    pub fn dropped(&mut self) {
+        self.failed
+            .iter_mut()
+            .rev()
+            .take(1)
+            .for_each(|f| f.may_go = false);
+    }
+
+    /// The step L failed with the text WHY and the exit status STATUS.
+    pub fn fail(&mut self, l: &Late, why: &str, status: Option<i32>) {
+        if l.kind == Kind::Opens {
+            self.shut.insert(l.fs.clone());
+            return;
+        }
+        let is_absent = l.kind == Kind::Makes && status == Some(EXIT_NOT_THERE);
+        let is_full = l.is_full(why, status);
         if is_full {
             self.full.insert(l.fs.clone());
         }
-        if l.kind == Kind::Opens {
-            self.shut.insert(l.fs.clone());
-        } else {
-            self.failed.push(Failed {
-                fs: l.fs.clone(),
-                name: l.name.clone(),
-                at: l.at.clone(),
-                beside: l.beside.clone(),
-                kept_at: l.kept_at.clone(),
-                mounted: l.mounted,
-                kind: l.kind,
-                is_absent,
-                skipped: skipped || self.shut.contains(&l.fs),
-                cause: if is_full {
-                    "no room".into()
-                } else {
-                    cause(why)
-                },
-                ..Failed::default()
-            });
-        }
-        is_absent
-            .then_some(NOT_THERE)
-            .or(is_full.then_some(NO_ROOM))
+        let is_shut = self.shut.contains(&l.fs);
+        let skipped = is_full && status == Some(EXIT_NO_ROOM) || is_shut;
+        let full = is_full.then_some(NO_ROOM);
+        self.failed.push(Failed {
+            late: l.clone(),
+            state: is_absent.then_some(NOT_THERE).or(full),
+            is_owed: l.undo.is_some() && !is_shut,
+            may_go: !is_absent && !skipped,
+            is_absent,
+            skipped,
+            cause: if is_full {
+                "no room".into()
+            } else {
+                cause(why)
+            },
+            ..Failed::default()
+        });
     }
 
-    /// Whether what a step made can be undone: the top level is mounted.
-    pub fn can_undo(&self, l: &Late) -> bool {
-        !self.shut.contains(&l.fs)
+    /// What is still to undo, now that all are made: which of `failed`, and the step
+    /// with its `STATE`.  First those whose ID a line of fstab goes by, in their
+    /// order: they may take one.
+    pub fn owed(&mut self) -> Vec<(usize, Cmd)> {
+        let all = self.failed.iter().enumerate();
+        let mut owed: Vec<_> = all.filter(|(_, f)| f.is_owed).collect();
+        owed.sort_by_key(|(_, f)| (!f.late.is_by_id, f.late.ids.1));
+        let of = |(n, f): (usize, &Failed)| Some((n, in_state(f.late.undo.as_deref()?, f.state)));
+        let owed = owed.into_iter().filter_map(of).collect();
+        self.failed.iter_mut().for_each(|f| f.is_owed = false);
+        owed
     }
 
-    /// The undoing for the last that failed: what it LEFT, and why it failed
-    /// itself.  What the backup hasn't got is a failure, if that is.  Whether the
-    /// step it was for is none.
-    pub fn undone(&mut self, left: Option<Left>, why: Option<&str>) -> bool {
-        let Some(f) = self.failed.last_mut() else {
-            return false;
-        };
+    /// The undoing for the Nth of `failed`: what it LEFT, and why it failed itself.
+    /// What the backup hasn't got is a failure, if that is; and of the live system's,
+    /// what that lacks then.
+    pub fn undone(&mut self, n: usize, left: Option<Left>, why: Option<&str>) -> Option<String> {
+        let f = self.failed.get_mut(n)?;
         f.stays = why.map(cause);
         f.left = left;
         let is_wrong = f.left.as_ref().is_none_or(|l| !l.wrong.is_empty());
         if f.is_absent && (is_wrong || f.stays.is_some()) {
             f.is_absent = false;
             f.cause = "the backup hasn't got it".into();
+            return Some(format!("{}: {}\n    {AGAIN}", f.late.lacks()?, f.text()));
         }
-        f.is_absent
+        None
     }
+
+    /// What to do where the live system lacks the snapshot of L, whose step ended with
+    /// STATUS and said WHY.
+    pub fn advice(&self, l: &Late, why: &str, status: Option<i32>) -> String {
+        if !l.is_full(why, status) {
+            return AGAIN.into();
+        }
+        let gone = self.failed.iter();
+        let gone = gone.filter(|f| f.late.fs == l.fs && f.state == Some(NO_ROOM));
+        let gone: Vec<&str> = gone.filter_map(|f| f.late.name.as_deref()).collect();
+        let without = if gone.is_empty() {
+            String::new()
+        } else {
+            format!(", not even without the snapshots {}", gone.join(", "))
+        };
+        let stayed = self.stayed.iter().filter(|s| s.fs == l.fs);
+        let stayed: Vec<&str> = stayed.filter_map(|s| s.name.as_deref()).collect();
+        let by_hand = if stayed.is_empty() {
+            String::new()
+        } else {
+            let all = stayed.join(", ");
+            format!(
+                ".  Or delete some of the snapshots that this run didn't make, by hand ({all}), and run the restore stage again"
+            )
+        };
+        format!("it doesn't fit{without}: a bigger disk is needed{by_hand}")
+    }
+}
+
+const AGAIN: &str =
+    "run the restore stage again: it goes on from there, and keeps the snapshots that are whole";
+
+/// C with `STATE` set to STATE, if there is one.
+pub fn in_state(c: &Cmd, state: Option<&str>) -> Cmd {
+    let mut c = c.clone();
+    let set = state.map(|x| (STATE.to_string(), x.to_string()));
+    c.env.extend(set);
+    c
 }
 
 /// Of what `Lacks::kept` names.
@@ -358,7 +523,7 @@ pub enum State {
     /// Files, or all of it.
     #[default]
     Incomplete,
-    /// Only its read-only flag, its quota or its mount.
+    /// Only its read-only flag, its quota, its mount or its ID.
     Inexact,
     /// The backup hasn't got it: nothing to try again.
     NotInBackup,
@@ -389,16 +554,16 @@ impl Missing {
     pub fn of(failed: &[Failed], total: usize) -> Self {
         let kept = |f: &Failed| f.left.as_ref().and_then(|l| l.kept.clone());
         let one = |f: &Failed| Lacks {
-            path: f.name.clone(),
-            state: match f.kind {
+            path: f.late.name.clone(),
+            state: match f.late.kind {
                 _ if f.is_absent => State::NotInBackup,
                 Kind::Opens | Kind::Makes | Kind::Other => State::Incomplete,
-                Kind::ReadOnly | Kind::Quota | Kind::Mounts => State::Inexact,
+                Kind::ReadOnly | Kind::Quota | Kind::Mounts | Kind::Id => State::Inexact,
             },
-            at: f.at.clone(),
+            at: f.late.at.clone(),
             gone: f.gone(),
             kept: kept(f),
-            kept_at: kept(f).and(f.kept_at.clone()),
+            kept_at: kept(f).and(f.late.kept_at.clone()),
             text: f.text(),
         };
         let all = failed.iter().map(one).collect();

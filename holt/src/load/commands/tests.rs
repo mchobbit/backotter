@@ -1,5 +1,6 @@
 use super::*;
 use crate::load::layout::{Layout, sample};
+#[cfg(target_os = "linux")]
 use crate::load::shared::mounted_tests::Bench;
 
 /// Fake programs for the boot stage's scripts run by sh: a directory of
@@ -6922,8 +6923,9 @@ impl snapshots::Host for ShBtrfs<'_> {
         Ok(crate::load::unflag::Walked::default())
     }
 
-    fn fs_uuid(&self, top: &std::path::Path) -> std::io::Result<String> {
-        Ok(top.file_name().unwrap_or_default().to_string_lossy().into())
+    fn fs_uuids(&self, top: &std::path::Path) -> std::io::Result<[String; 2]> {
+        let its: String = top.file_name().unwrap_or_default().to_string_lossy().into();
+        Ok([its.clone(), its])
     }
 
     fn run_dir(&self) -> std::path::PathBuf {
@@ -16345,6 +16347,7 @@ fn another_file_systems_files_on_an_alias_path_are_restored() {
 /// Tumbleweed's restore stage up to the end of its shared snapshots, on a bench
 /// (`mounted_tests::Bench`) with what format makes and the main restore leaves:
 /// /.snapshots/2/snapshot an empty plain directory.  With READS its dump.
+#[cfg(target_os = "linux")]
 fn tumbleweeds_snapshots(name: &str, reads: impl Fn(String) -> String) -> (Bench, Vec<Cmd>) {
     let j = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -16371,6 +16374,7 @@ fn tumbleweeds_snapshots(name: &str, reads: impl Fn(String) -> String) -> (Bench
 /// what a failed attempt left: the shared snapshot, begun, under its temporary
 /// name.  As dumped, and with the snapshot three IDs higher (snapshots deleted
 /// since).
+#[cfg(target_os = "linux")]
 #[test]
 fn a_failed_shared_snapshot_restore_can_be_run_again() {
     let two = "@/.snapshots/2/snapshot";
@@ -16398,6 +16402,7 @@ fn a_failed_shared_snapshot_restore_can_be_run_again() {
 /// restore over a read-only subvolume, moving one, and a qgroup or a membership
 /// made again.  The stage passes, the snapshot stays the one it was (its ID),
 /// and is read-only at the end; only after the reboot is it made exact again.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_shared_snapshot_restore_run_again_keeps_the_snapshot() {
     let two = "@/.snapshots/2/snapshot";

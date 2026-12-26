@@ -10709,7 +10709,7 @@ impl Builder<'_> {
                         .map(by_id),
                 }
             };
-            let needed: BTreeMap<String, String> = self
+            let mut needed: BTreeMap<String, String> = self
                 .btrfs_lines(&devs)
                 .filter(|l| may_stop_the_start(l) && !self.skips(l))
                 .filter_map(|l| Some((line_mounts(l)??, s(l, "file")?)))
@@ -10773,6 +10773,19 @@ impl Builder<'_> {
                 mounts = gn;
             }
             let mounts = self.mounts_as_read(&uuid, &devs, &mounts, &others);
+            // What a bind mount without them shows: its source is in the tree.
+            for l in self.layout.arr(&["storage", "fstab"]) {
+                let o = crate::mounts::unescape(&s(l, "options").unwrap_or_default());
+                let is_bind = split_options(&o).0.iter().any(|x| ["bind", "rbind"].contains(x));
+                let Some((from, file)) = s(l, "spec").zip(s(l, "file")) else {
+                    continue;
+                };
+                if is_bind && from.starts_with('/') && may_stop_the_start(l) && !self.skips(l) {
+                    let from = crate::mounts::unescape(&from);
+                    let its = crate::load::shared::shown_at(&subs, &mounts, &others, &from);
+                    needed.extend(its.filter(|p| !needed.contains_key(p)).map(|p| (p, file)));
+                }
+            }
             // Timeshift's and nobara-updater's snapshots: not in the
             // backup, so neither made by format nor planned as shared
             // snapshots.  Their IDs are burnt by format's placeholders when
@@ -10926,43 +10939,32 @@ impl Builder<'_> {
                     "btrfs {uuid}: the source ran from nobara-updater's recovery root .nobara-updater/{job}/root (at /), restored there: its entry nobara-recovery-{job} boots it{others_empty}"
                 ));
             }
-            // (What fstab mounts without nofail or noauto too: the user, 2026-12-26.)
-            let mut started = self.started(&fs);
-            started.extend(needed.keys().cloned());
-            let is_live = |x: &Sub| is_live(&started, &x.path, x.readonly);
-            let goes_by_id = |x: &&Sub| {
-                let its = x.id.and_then(|id| self.goes_by_id(&fs, &devs, id));
-                its.is_some()
-            };
-            let by_id: BTreeSet<String> = {
-                let its = all.iter().filter(goes_by_id);
-                its.map(|x| x.path.clone()).collect()
-            };
+            // The IDs that a line of fstab or a boot entry goes by.
+            let line = |x: &Sub| Some((x.id?, self.line_by_id(&devs, x.id?)?));
+            let line_ids: BTreeSet<u64> = all.iter().filter_map(line).map(|(id, _)| id).collect();
+            let by_id = all.iter().filter_map(|x| Some((x.path.clone(), line(x)?.1)));
+            let by_id: BTreeMap<String, String> = by_id.collect();
             // Where the tree isn't fstab's, the mounts here aren't the system's.
-            let plan = |is_live: crate::load::shared::IsLive<'_>| {
-                if !self.fstab_tree() {
-                    return crate::load::shared::plan_among(&subs, &mounts, &others, is_live);
-                }
+            let mut plan = if self.fstab_tree() {
                 let facts = crate::load::shared::Facts {
                     all: &all,
                     is_needed: &|at| super::elsewhere::for_the_boot(&self.layout.v, at),
                     not_held: &|m| self.not_held(&devs, m),
                     is_part: &|x| self.may_be_part(&devs, x),
                     needs_id: &|x| self.needs_id(&fs, &devs, x),
-                    is_live,
+                    line_ids: &line_ids,
                 };
                 crate::load::shared::plan_mounted(&subs, &mounts, &others, &facts)
+            } else {
+                crate::load::shared::plan_among(&subs, &mounts, &others, &line_ids)
             };
-            // The live system's first; but not where that costs another an ID that
-            // something goes by, or one of them what it shares, and so room.
-            let lost = |p: &super::shared::Plan| {
-                let its = p.shared.iter().filter(|x| by_id.contains(&x.path));
-                its.filter(|x| x.id != Some(x.new_id)).count()
-            };
-            let (first, in_order) = (plan(&is_live), plan(&|_| false));
-            let is_as_good =
-                lost(&first) <= lost(&in_order) && first.shares_as_much_as(&in_order);
-            let mut plan = if is_as_good { first } else { in_order };
+            let moved = plan.shared.iter().filter(|x| x.id != Some(x.new_id));
+            let moved = moved.filter_map(|x| Some((x.id?, &x.path, by_id.get(&x.path)?)));
+            let moved = moved.map(|(id, path, what)| {
+                format!("{what} goes by the ID {id} of {path}, which that can't have here, and so finds nothing to mount; in the restored system, put subvol={path} there, in place of subvolid={id}")
+            });
+            let moved: Vec<String> = moved.collect();
+            plan.notes.extend(moved);
             // (Not where the backup has other files at its own mount:
             // load/elsewhere.rs.)
             plan.aliases.retain(|a| !self.has_its_own(a));
@@ -11033,15 +11035,28 @@ impl Builder<'_> {
         !is_aside && (its.peek().is_none() || its.any(may_stop_the_start))
     }
 
+    /// What mounts a subvolume of the btrfs on DEVS by its ID ID: a line of fstab, or a
+    /// boot entry that the dump has.
+    fn line_by_id(&self, devs: &[String], id: u64) -> Option<String> {
+        let is_its = |l: &&Value| {
+            let o = crate::mounts::unescape(&s(l, "options").unwrap_or_default());
+            last_value(&o, "subvolid=").and_then(|i| i.parse().ok()) == Some(id)
+        };
+        let line = self.btrfs_lines(devs).find(is_its);
+        if let Some(file) = line.and_then(|l| s(l, "file")) {
+            return Some(format!("fstab's line for {file}"));
+        }
+        let boot = self.layout.v.get("boot").map(Value::compact);
+        let mut after = boot.iter().flat_map(|b| b.split("subvolid=").skip(1));
+        let has_id = |t: &str| t.split(|c: char| !c.is_ascii_digit()).next() == Some(&id.to_string());
+        after.any(has_id).then(|| "a boot entry".into())
+    }
+
     /// What goes by the ID ID of a subvolume of the btrfs FS on DEVS: a line of
     /// fstab, the default subvolume, a qgroup's limit or place in another.
     fn goes_by_id(&self, fs: &Value, devs: &[String], id: u64) -> Option<String> {
-        for l in self.btrfs_lines(devs) {
-            let o = crate::mounts::unescape(&s(l, "options").unwrap_or_default());
-            if last_value(&o, "subvolid=").and_then(|i| i.parse().ok()) == Some(id) {
-                let file = s(l, "file").unwrap_or_default();
-                return Some(format!("fstab's line for {file} goes by that"));
-            }
+        if let Some(what) = self.line_by_id(devs, id) {
+            return Some(format!("{what} goes by that"));
         }
         if default_subvolume(fs) == id {
             return Some("it is the default subvolume".into());
@@ -13154,9 +13169,9 @@ impl Builder<'_> {
         c
     }
 
-    /// Each btrfs's snapshots, once the main restore is done.  First the live
-    /// system's: the mounted ones that keep their place (`Plan::filled`), then the
-    /// shared ones; then the others alike.  A shared one is made as a snapshot of
+    /// Each btrfs's snapshots, once the main restore is done: the mounted ones that
+    /// keep their place (`Plan::filled`), which others may be made from, then the
+    /// shared ones, in the source's order.  A shared one is made as a snapshot of
     /// its base in the top level, under a temporary name, with what is nested in
     /// it, then made exact from the backup (rustic-bko restore --exact), and only
     /// then put in its place, so that nothing takes one that isn't whole for a
@@ -13202,20 +13217,12 @@ impl Builder<'_> {
             let times = format!("{RUN_DIR}/times.top");
             out.push(Cmd::new(&["touch", "-r", &top, &times]));
             let opening = first..out.len();
-            let is_live = |p: &String| mark.live.contains(p);
-            let (parts, filled): (Vec<_>, Vec<_>) =
-                plan.filled.iter().partition(|f| is_live(&f.path));
-            // (What a live one is made from comes before it.)
-            let n = plan.shared.iter().rposition(|x| is_live(&x.path));
-            let (first, rest) = plan.shared.split_at(n.map_or(0, |n| n + 1));
-            let all = parts.into_iter().map(Making::of_filled);
-            let all = all.chain(first.iter().map(Making::of_shared));
-            let all = all.chain(filled.into_iter().map(Making::of_filled));
-            let all = all.chain(rest.iter().map(Making::of_shared));
+            let all = plan.filled.iter().map(Making::of_filled);
+            let all = all.chain(plan.shared.iter().map(Making::of_shared));
             let all: Vec<Making<'_>> = all
                 .map(|x| Making {
                     is_live: mark.live.contains(x.path),
-                    needs_id: plan.by_id.contains(x.path),
+                    is_by_id: plan.by_id.contains_key(x.path),
                     prefix: &plan.unfinished,
                     ..x
                 })
@@ -13293,6 +13300,19 @@ impl Builder<'_> {
             if quota && !plan.shared.is_empty() {
                 self.btrfs_quota(&fs, &top, &plan, Some(&mark), out);
             }
+            for x in all.iter().filter(|x| !x.in_place && x.id == x.new_id) {
+                let Some(line) = plan.by_id.get(x.path) else {
+                    continue;
+                };
+                let from = out.len();
+                let mut args = Making::helper("id", &top);
+                args.extend([x.path.to_string(), x.id.to_string(), line.clone()]);
+                out.push(Cmd::new(&args).why(format!(
+                    "{}: it has the ID that {line} goes by",
+                    x.path
+                )));
+                mark.set(&mut out[from..], Some((x.path, None)), Kind::Id);
+            }
             let from = out.len();
             out.push(Cmd::new(&["touch", "-r", &times, &top]));
             out.push(Cmd::new(&["umount", &top]));
@@ -13336,25 +13356,14 @@ impl Builder<'_> {
             Some(src) => format!("ID {id}; {src} on the source"),
             None => format!("ID {id}"),
         };
-        // What it may be made from: its base, or if that isn't there, what that
-        // was to be made from, and so on down to one that the main restore filled.
-        let mut bases = vec![shared.base.clone()];
-        loop {
-            let last = &bases[bases.len() - 1];
-            let of_filled = || plan.filled.iter().find(|f| f.path == *last);
-            let next = plan.get(last).map(|b| b.base.clone());
-            match next.or_else(|| of_filled().map(|f| f.live.1.clone())) {
-                Some(b) if !bases.contains(&b) => bases.push(b),
-                _ => break,
-            }
-        }
+        let bases = plan.bases(shared);
         let from = |args: &mut Vec<String>, all: &mut dyn Iterator<Item = String>| {
             args.extend(all.flat_map(|b| ["--base".to_string(), b]));
         };
         let new_id = |id: u64| ["--new-id".to_string(), id.to_string()];
         let mut args = x.step("make", top);
         args.extend(new_id(x.new_id));
-        args.extend(x.needs_id.then(|| "--by-id".to_string()));
+        args.extend(x.is_by_id.then(|| "--by-id".to_string()));
         from(&mut args, &mut bases.iter().cloned());
         out.push(Cmd::new(&args).why(format!(
             "{}: a snapshot of {} ({}), under a temporary name until it is made exact",
@@ -13454,8 +13463,8 @@ struct Making<'a> {
     /// What it may clone from: where the backup has that, and its path.
     live: Option<&'a (String, String)>,
     is_live: bool,
-    /// Something goes by its ID.
-    needs_id: bool,
+    /// A line of fstab goes by its ID.
+    is_by_id: bool,
     /// What the temporary names start with.
     prefix: &'a str,
     is_mounted: bool,
@@ -13473,7 +13482,7 @@ impl<'a> Making<'a> {
             at: &f.at,
             live: Some(&f.live),
             is_live: false,
-            needs_id: false,
+            is_by_id: false,
             prefix: snapshots::UNFINISHED,
             is_mounted: true,
             in_place: true,
@@ -13489,7 +13498,7 @@ impl<'a> Making<'a> {
             at: &x.backup,
             live: x.clone_from.as_ref(),
             is_live: false,
-            needs_id: false,
+            is_by_id: false,
             prefix: snapshots::UNFINISHED,
             is_mounted: x.mounted,
             in_place: false,
@@ -13528,8 +13537,8 @@ impl<'a> Making<'a> {
     fn aside(&self, top: &str, all: &[Self], i: usize) -> Cmd {
         let mut args = self.step("aside", top);
         args.extend(["--new-id".to_string(), self.new_id.to_string()]);
-        args.extend(self.needs_id.then(|| "--by-id".to_string()));
-        let stays = self.is_mounted || self.is_live;
+        args.extend(self.is_by_id.then(|| "--by-id".to_string()));
+        let stays = self.is_mounted || self.is_live || self.is_by_id;
         args.extend(stays.then(|| "--stays".to_string()));
         args.extend(self.readonly.then(|| "--ro".to_string()));
         for f in beside(self.path).split_whitespace() {
@@ -13601,9 +13610,9 @@ impl LateMarks<'_> {
         // (For who runs the steps by hand.)
         if let Some(c) = cmds.first_mut() {
             let how = if x.is_live {
-                format!("if the backup hasn't got it (exit status {EXIT_NOT_THERE}), go on after: {STATE}={NOT_THERE}")
+                format!("if the backup hasn't got it (exit status {EXIT_NOT_THERE}), go on, and once all are made: {STATE}={NOT_THERE}")
             } else {
-                "if one of its steps fails, go on with the next one after:".to_string()
+                "if one of its steps fails, go on with the next one, and once all are made:".to_string()
             };
             let why = c.why.take().unwrap_or_default();
             c.why = Some(format!("{why}\n{how} {}", undo.shell().trim_end()));
@@ -13612,6 +13621,10 @@ impl LateMarks<'_> {
         let undo = Some(Box::new(undo));
         for l in cmds.iter_mut().filter_map(|c| c.late.as_mut()) {
             l.mounted = x.is_mounted;
+            l.ids = (x.id, x.new_id);
+            l.is_by_id = x.is_by_id;
+            l.bases = self.plan.get(x.path).map_or(Vec::new(), |s| self.plan.bases(s));
+            l.clones = x.live.map(|(_, sub)| sub.clone());
             l.beside = self.plan.beside.get(x.path).cloned().unwrap_or_default();
             let top_at = self.plan.top_at.iter();
             let its = top_at.map(|t| format!("{t}{}", snapshots::unfinished(x.prefix, x.id)));

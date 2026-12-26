@@ -11,20 +11,25 @@
 //!   - `fill ... --run ARCHIVER...`: its contents exact, from the backup;
 //!   - `place`: whole now, so in its place;
 //!   - `aside`: it failed, or the backup hasn't got it.  What is left of it goes,
-//!     or can't be taken for the snapshot, and `Left` says what is there now;
+//!     or can't be taken for the snapshot, and `Left` says what is there now.  Only
+//!     once all others are made: what it makes takes IDs.  With `DROP` or `FREE` in
+//!     `STATE`, at any time: only its room is wanted, and nothing is made;
 //!   - `ensure TOP PATH ID WHERE...`: what fstab mounts at WHERE, without `nofail`
 //!     or `noauto`: a subvolume is there, an empty one if need be, or else the
-//!     system would stop as it starts.  ID is the one in the plan here.
+//!     system would stop as it starts.  ID is the one in the plan here;
+//!   - `id TOP PATH ID WHAT`: it has the ID that WHAT, a line of fstab or a boot entry,
+//!     goes by.
 //!
 //! Only what these made, and didn't finish, is ever deleted or emptied: what has
 //! the temporary name and isn't known to be whole (`WHOLE`); and in its own place
-//! what a `fill` began when it was empty (`BEGUN`).  Any other subvolume that has
+//! what a `fill` began when it was empty (`BEGUN`); but with `FREE` also what this
+//! run made whole (`MADE`).  Any other subvolume that has
 //! files stays, whatever fails: it may be whole, made before a restart that lost
 //! the lists.  One without files in the snapshot's place is what `aside` left
 //! there for fstab's line, and gives way to the snapshot.
 
 use super::RUN_DIR;
-use super::late::{EXIT_NO_ROOM, EXIT_NOT_THERE, NO_ROOM, STATE, no_space};
+use super::late::{DROP, EXIT_NO_ROOM, EXIT_NOT_THERE, EXIT_STAYS, FREE, NO_ROOM, STATE, no_space};
 use super::unflag::{Kernel, Walked, clear_tree};
 use crate::json::{Obj, Value};
 use std::fs;
@@ -40,6 +45,9 @@ pub const VERB: &str = "btrfs-snapshot";
 /// these targets made exact, and of those it began in their places.
 pub const WHOLE: &str = "btrfs.whole";
 const BEGUN: &str = "btrfs.begun";
+/// Of the whole ones, those that this run of the restore stage made: the stage starts
+/// without this list.
+pub const MADE: &str = "btrfs.made";
 /// What the last `aside` left (`Left`).
 pub const LEFT: &str = "btrfs.left";
 
@@ -123,8 +131,9 @@ pub(crate) trait Host {
     /// Whether P is a subvolume's root.
     fn is_sub(&self, p: &Path) -> bool;
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
-    /// The UUID of the filesystem that P is on.
-    fn fs_uuid(&self, p: &Path) -> io::Result<String>;
+    /// The UUIDs of the btrfs that P is on: that by which the kernel has it, and that
+    /// on its disks, which is another while a second one with the same is mounted.
+    fn fs_uuids(&self, p: &Path) -> io::Result<[String; 2]>;
     /// What would refuse the exact restore of P goes (load/unflag.rs).
     fn clear(&self, p: &Path) -> Result<Walked, String> {
         clear_tree(p, &mut Kernel)
@@ -166,8 +175,8 @@ impl Host for Real {
         fs::rename(from, to)
     }
 
-    fn fs_uuid(&self, p: &Path) -> io::Result<String> {
-        crate::ovlorigin::fs_uuid(p).map(|u| crate::bytes::uuid(&u))
+    fn fs_uuids(&self, p: &Path) -> io::Result<[String; 2]> {
+        crate::ovlorigin::btrfs_uuids(p).map(|all| all.map(|u| crate::bytes::uuid(&u)))
     }
 
     fn run_dir(&self) -> PathBuf {
@@ -316,6 +325,15 @@ impl Snap<'_> {
         let add = o.create(true).append(true).open(&file);
         add.and_then(|mut f| writeln!(f, "{its}"))
             .map_err(of(&file))
+    }
+
+    /// P isn't on LIST any more.
+    fn unlist(&self, p: &Path, list: &str) -> Done {
+        let its = self.uuid(p)?;
+        let file = self.host.run_dir().join(list);
+        let all = fs::read_to_string(&file).map_err(of(&file))?;
+        let rest = all.lines().filter(|u| *u != its);
+        fs::write(&file, rest.map(|u| format!("{u}\n")).collect::<String>()).map_err(of(&file))
     }
 
     fn is_whole(&self, p: &Path) -> Done<bool> {
@@ -473,10 +491,14 @@ impl Snap<'_> {
             self.host.say(&format!("{}: whole already", self.path));
             return Ok(0);
         }
+        let there = self.host.is_sub(&place);
         if self.is_full() {
+            // (Now is when it can have its ID.)
+            if by_id && !there && !self.host.is_sub(&temp) {
+                self.create(self.path, &temp, (new_id, true), &[])?;
+            }
             return Ok(self.no_room());
         }
-        let there = self.host.is_sub(&place);
         if self.has_files(&place) {
             self.host.say(&format!(
                 "{}: there from an earlier restore, so made exact in its place",
@@ -595,6 +617,9 @@ impl Snap<'_> {
         };
         if code == 0 {
             self.list(&d, WHOLE)?;
+            if d != place || self.is_listed(&d, BEGUN)? {
+                self.list(&d, MADE)?;
+            }
             // What an earlier try kept of it.
             if d == place {
                 self.drop_old(&self.temp());
@@ -710,6 +735,57 @@ impl Snap<'_> {
         left.kept = self.host.is_sub(&temp).then(|| self.temp.clone());
     }
 
+    /// Gives back the room of what this run made of it, also if that is whole and IS
+    /// wanted, and makes nothing.  Where something goes `BY_ID`, or `format` made it in
+    /// its place, what has the ID stays, empty.
+    fn free(&self, by_id: bool, is: bool) -> Done<u8> {
+        let (temp, place) = (self.temp(), self.place());
+        let is_there = |p: &Path| self.host.is_sub(p);
+        let is_begun = is_there(&place) && self.is_listed(&place, BEGUN)?;
+        for d in [&temp, &place].into_iter().filter(|d| is_there(d)) {
+            let is_whole = self.is_whole(d)?;
+            if is_whole && !(is && self.is_listed(d, MADE)?)
+                || !is_whole && d == &place && !is_begun
+            {
+                if is_empty(d) {
+                    continue;
+                }
+                self.host.say(&format!(
+                    "{}: it stays, as {}",
+                    self.path,
+                    if is {
+                        "this run didn't make it"
+                    } else {
+                        "it may be whole"
+                    }
+                ));
+                return Ok(u8::try_from(EXIT_STAYS).unwrap_or(1));
+            }
+            // (From here on it isn't whole, whatever stops this.  It isn't moved first:
+            // a full btrfs may refuse that.)
+            if is_whole {
+                self.unlist(d, WHOLE)?;
+            }
+            if !by_id && !(d == &place && is_begun) {
+                self.delete_all(d)?;
+                continue;
+            }
+            if d == &place && !is_begun {
+                self.list(d, BEGUN)?;
+            }
+            self.empty(d)?;
+        }
+        self.cleaned();
+        Ok(0)
+    }
+
+    /// Waits until the room of what was deleted is there.
+    fn cleaned(&self) {
+        for verb in ["filesystem", "subvolume"] {
+            let _ = self.btrfs(&[verb, "sync", text_of(&self.top)]);
+        }
+    }
+
     fn aside(&self, a: &Aside<'_>) -> Done<Left> {
         let (temp, place) = (self.temp(), self.place());
         let (is_sub, drops) = (|p: &Path| self.host.is_sub(p), self.host.state().is_some());
@@ -741,10 +817,8 @@ impl Snap<'_> {
             }
         }
         if a.stays && !is_sub(&place) {
-            // (Without room, no other is made here that needs its ID: no IDs are
-            // taken up for one that nothing goes by.)
-            let id = (a.new_id, a.by_id || !self.is_full());
-            if let Err(e) = self.leave_empty(id) {
+            // (No IDs are taken up for one that nothing goes by.)
+            if let Err(e) = self.leave_empty((a.new_id, a.by_id)) {
                 left.wrong.push(format!(
                     "not even an empty subvolume could be made in its place ({e})"
                 ));
@@ -759,11 +833,7 @@ impl Snap<'_> {
         left.is_old = is_sub(&place) && !left.is_empty;
         self.tidy(a, &above, &mut left);
         times.put_back()?;
-        let _ = self.btrfs(&["filesystem", "sync", text_of(&self.top)]);
-        if drops {
-            // (The room is there only once the kernel has cleaned up.)
-            let _ = self.btrfs(&["subvolume", "sync", text_of(&self.top)]);
-        }
+        self.cleaned();
         Ok(left)
     }
 
@@ -790,6 +860,36 @@ impl Snap<'_> {
                     .push(format!("{name} beside it couldn't be deleted ({e})")),
             }
         }
+    }
+
+    /// Whether it has ID, by which WHAT goes.
+    fn has_id(&self, id: u64, what: &str) -> Done {
+        let place = self.place();
+        let its = match self.host.is_sub(&place) {
+            true => Some(self.id_of(&place)?),
+            false => None,
+        };
+        if its == Some(id) {
+            return Ok(());
+        }
+        let its = its.map_or("it isn't there".into(), |i| {
+            format!("it has the ID {i} here")
+        });
+        let wanted = id.to_string();
+        let resolve = [
+            "inspect-internal",
+            "subvolid-resolve",
+            &wanted,
+            text_of(&self.top),
+        ];
+        let now = match self.btrfs(&resolve) {
+            Ok(other) => format!("would mount {}, the wrong one", other.trim()),
+            Err(_) => "finds nothing to mount".into(),
+        };
+        Err(format!(
+            "{its}, and {what} goes by the ID {id}: that {now}; in the restored system, put subvol={} there, in place of subvolid={id}",
+            self.path
+        ))
     }
 
     /// Whether what fstab mounts at LINE is there; ID is its ID in the plan.
@@ -860,10 +960,8 @@ fn flags<'a>(args: &'a [String]) -> Done<Vec<(&'a str, &'a str)>> {
 fn is_its_btrfs(top: &Path, host: &dyn Host) -> Done {
     let name = top.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let is_uuid = name.len() == 36 && name.split('-').map(str::len).eq([8, 4, 4, 4, 12]);
-    let is_on = || {
-        host.fs_uuid(top)
-            .is_ok_and(|u| u.eq_ignore_ascii_case(name))
-    };
+    let is_it = |u: &String| u.eq_ignore_ascii_case(name);
+    let is_on = || host.fs_uuids(top).is_ok_and(|all| all.iter().any(is_it));
     if is_uuid && !is_on() {
         return Err(format!(
             "{}: the btrfs {name} isn't mounted there",
@@ -920,7 +1018,7 @@ fn steps(args: &[String], host: &dyn Host) -> Done<u8> {
         None => (rest, &rest[..0]),
     };
     let (inner, rest) = match rest {
-        [inner, rest @ ..] if verb == "nest" => (inner.as_str(), rest),
+        [inner, rest @ ..] if verb == "nest" || verb == "id" => (inner.as_str(), rest),
         _ => ("", rest),
     };
     let flags = flags(rest)?;
@@ -956,6 +1054,10 @@ fn steps(args: &[String], host: &dyn Host) -> Done<u8> {
             archiver: archiver.iter().map(String::as_str).collect(),
         }),
         "place" => s.put_in_place(),
+        "id" => s.has_id(new_id, inner).map(|()| 0),
+        "aside" if [DROP, FREE].map(Some).contains(&host.state().as_deref()) => {
+            s.free(is("--by-id"), host.state().as_deref() == Some(FREE))
+        }
         "aside" => {
             let left = s.aside(&Aside {
                 new_id,

@@ -408,14 +408,22 @@ zram_set_up() { [[ -r $SYS_BLOCK/$1/disksize && $(<"$SYS_BLOCK/$1/disksize") != 
 zram_in_use() {
     awk -v d="/dev/$1" '$1 == d { f = 1 } END { exit !f }' "$PROC_SWAPS" || findmnt -rn -S "/dev/$1" >/dev/null
 }
+# zram_reset NAME: zram NAME emptied, by the kernel's own file, as
+# zram-generator does it.  Not zramctl --reset: the stick's (util-linux 2.42)
+# also removes the device, and systemd then waits 90 s for one that doesn't
+# come back (guest build 2).
+zram_reset() { echo 1 >"$SYS_BLOCK/$1/reset"; }
 # zram_unset DEV: DEV, if it is a zram whose swap unit host_swaps_off stopped
 # (in HOST_SWAPS with a unit) and it isn't in use, emptied for its setup
 # service to set up anew.  The service's own ExecStop does that (a write to
 # the zram's reset); the kernel refuses it while anything has the device
-# open, and the service can still be stopping when systemctl stop of the swap
-# unit is back, so it is waited for first.  Says so if the reset was still
-# needed (guest build 1), with what may show why, then tries it itself, 5
-# times (openkylin-bootstrap.sh's way).  Fails if DEV stays set up.
+# open.  udev does, for a moment, just as the swap goes off: swapoff closes
+# the device, and udev reads it again.  (On the stick with busy CPUs 65 of 100
+# such resets failed, a settle before the stop didn't help, and with udev
+# paused none failed.)  The service can still be stopping when systemctl stop
+# of the swap unit is back, so it is waited for first.  Says so if the reset
+# was still needed, with what may show why, then does it itself once udev is
+# done, up to 5 times.  Fails if DEV stays set up, or is gone.
 zram_unset() {
     local z=${1#/dev/} r s u ours=no try err
     [[ $z =~ ^zram[0-9]+$ ]] || return 0
@@ -436,11 +444,12 @@ zram_unset() {
     for try in 1 2 3 4 5; do
         if command -v udevadm >/dev/null; then udevadm settle --timeout=10 || true; fi
         if zram_in_use "$z"; then echo "zram-reset: $1 is in use again: left alone" >&2; return 0; fi
-        err=$(zramctl --reset "$1" 2>&1) || true
+        err=$( { zram_reset "$z"; } 2>&1) || true
+        if [[ ! -e $SYS_BLOCK/$z ]]; then echo "zram-reset: $1 is gone" >&2; return 1; fi
         if ! zram_set_up "$z"; then echo "zram-reset: $1 reset on try $try" >&2; return 0; fi
         sleep 1
     done
-    echo "zram-reset: couldn't reset $1: ${err:-zramctl --reset said nothing, and it is still set up}" >&2
+    echo "zram-reset: couldn't reset $1: ${err:-no error, but it is still set up}" >&2
     return 1
 }
 # host_swaps_off SWAPS: every swap in SWAPS (/proc/swaps) off until the end,
@@ -464,17 +473,31 @@ host_swaps_off() {
         echo "the rescue's swap $s is off until the end (priority $prio$([[ $u == - ]] || echo ", $u"))"
     done < <(tail -n +2 "$1")
 }
-# swap_unit_start UNIT DEV: systemctl start UNIT, whose swap is DEV; before
-# each try, zram_unset DEV.  If that fails (guest build 1, and once in another
-# bootstrap's rehearsal: "A dependency job for dev-zram0.swap failed"), a few lines on
-# why to stderr (systemctl status of UNIT and the services it Requires= or
+# unit_start UNIT: systemctl start UNIT, given up after START_LIMIT s (it takes
+# a tenth of one; systemd itself waits 90 s for a device).  The start is
+# called off then, by a stop, and the exit status is timeout's 124.
+START_LIMIT=15
+unit_start() {
+    local rc=0
+    timeout "$START_LIMIT" systemctl start "$1" || rc=$?
+    if (( rc == 124 )); then
+        echo "$1 didn't start in $START_LIMIT s: called off" >&2
+        timeout "$START_LIMIT" systemctl stop "$1" >/dev/null 2>&1 || true
+    fi
+    return "$rc"
+}
+# swap_unit_start UNIT DEV: UNIT, whose swap is DEV, started (unit_start);
+# before each try, zram_unset DEV.  A zram that is gone isn't waited for.  If
+# that fails ("A dependency job for dev-zram0.swap failed"), a few lines on why
+# to stderr (systemctl status of UNIT and the services it Requires= or
 # BindsTo=, such as systemd-zram-setup@zram0.service, and the journal's last
 # lines on zram or UNIT), then up to 3 more tries, each after udevadm settle
 # and reset-failed of UNIT and those services.
 swap_unit_start() {
     local u=$1 deps try
+    if [[ $2 == /dev/zram* && ! -e $SYS_BLOCK/${2#/dev/} ]]; then echo "$2 is gone: $u can't start" >&2; return 1; fi
     zram_unset "$2" || true
-    systemctl start "$u" && return 0
+    unit_start "$u" && return 0
     deps=$(systemctl show --property=Requires --property=BindsTo --value "$u" 2>/dev/null |
         tr ' ' '\n' | grep -E '^[^[:space:]]+\.service$' | sort -u | tr '\n' ' ') || deps=
     {
@@ -490,7 +513,7 @@ swap_unit_start() {
         systemctl reset-failed "$u" $deps 2>/dev/null || true
         sleep 2
         zram_unset "$2" || true
-        if systemctl start "$u"; then echo "started $u on try $try" >&2; return 0; fi
+        if unit_start "$u"; then echo "started $u on try $try" >&2; return 0; fi
     done
     return 1
 }

@@ -361,7 +361,10 @@ dmsetup() {{ echo "dmsetup $*"; rm -f "{d}/$2"; }}
         self.assertEqual(self.run_down("vg_down", lvm_works=False), (0, "dmsetup remove lvmlmde-swap\ndmsetup remove lvmlmde-root\n", []))
 
 
-ZRAM = "".join(function(f) for f in ("zram_set_up", "zram_in_use", "zram_unset"))
+ZRAM = "".join(function(f) for f in ("zram_set_up", "zram_in_use", "zram_reset", "zram_unset"))
+START = "START_LIMIT=15\n" + "".join(function(f) for f in ("unit_start", "swap_unit_start", "host_swaps_back"))
+# timeout(1) can't run a stand-in that is a shell function (and would run the real systemctl).
+TIMEOUT = 'timeout() { echo "timeout $1" >>"$TLOG"; shift; "$@"; }\n'
 
 
 class ZramReset(unittest.TestCase):
@@ -393,7 +396,7 @@ systemctl() {
     esac
 }
 systemd-escape() { echo dev-zram0.swap; }
-zramctl() { echo "zramctl $*" >>"$D/log"; reset || { echo "zramctl: /dev/zram0: failed to reset: Device or resource busy" >&2; return 1; }; }
+zramctl() { echo "zramctl $*" >>"$D/log"; rm -r "$D/sys/zram0"; }      # the stick's: the device is gone too
 findmnt() { [[ -e $D/mounted ]]; }
 find() { echo "/proc/$$/fd/3"; }
 udevadm() { :; }
@@ -402,6 +405,8 @@ sleep() { :; }
 swapoff() { swaps; }
 swapon() { echo "swapon $*" >>"$D/log"; swaps "${*: -1}"; }
 """
+    # In place of the write to the kernel's file (test_reset_is_the_kernels_file).
+    RESET = 'zram_reset() { echo "reset $1" >>"$D/log"; reset || { echo "write error: Device or resource busy" >&2; return 1; }; }\n'
 
     def go(self, body, busy=0, unit=True, mounted=False):
         """BODY's status, output, the log of calls, and zram0's size and
@@ -415,8 +420,8 @@ swapon() { echo "swapon $*" >>"$D/log"; swaps "${*: -1}"; }
             if mounted:
                 (t / "mounted").touch()
             no_unit = "" if unit else "swap_unit() { return 1; }\n"
-            r = subprocess.run([BASH, "-c", f"set -euo pipefail\nD={d} SYS_BLOCK={d}/sys PROC_SWAPS={d}/swaps HOST_SWAPS=()\n" + self.STUBS + ZRAM
-                                + "".join(function(f) for f in ("die", "swap_unit", "host_swaps_off", "swap_unit_start", "host_swaps_back"))
+            r = subprocess.run([BASH, "-c", f"set -euo pipefail\nD={d} SYS_BLOCK={d}/sys PROC_SWAPS={d}/swaps HOST_SWAPS=() TLOG={d}/timeouts\n" + self.STUBS + TIMEOUT + ZRAM + self.RESET
+                                + "".join(function(f) for f in ("die", "swap_unit", "host_swaps_off")) + START
                                 + no_unit + body], capture_output=True, text=True, timeout=30)
             return (r.returncode, r.stdout + r.stderr, (t / "log").read_text().splitlines(),
                     (t / "sys/zram0/disksize").read_text().strip(), "/dev/zram0 " in (t / "swaps").read_text())
@@ -427,7 +432,7 @@ swapon() { echo "swapon $*" >>"$D/log"; swaps "${*: -1}"; }
         rc, out, log, size, on = self.go(self.OFF)
         self.assertEqual((rc, size, on), (0, "0", False), out)
         self.assertNotIn("zram-reset", out)
-        self.assertNotIn("zramctl", "".join(log))
+        self.assertNotIn("reset zram0", log)
         # The setup service's stop is waited for before the size is read.
         self.assertEqual([x for x in log if x.startswith("systemctl stop")], ["systemctl stop dev-zram0.swap", "systemctl stop systemd-zram-setup@zram0.service"])
         rc, out, log, size, on = self.go(self.OFF + "host_swaps_back\n")
@@ -442,13 +447,13 @@ swapon() { echo "swapon $*" >>"$D/log"; swaps "${*: -1}"; }
         self.assertRegex(out, r"(?m)^  has it open: \d+ bash$")
         self.assertIn("  journal: kernel: zram: Can't change algorithm", out)
         self.assertIn("zram-reset: /dev/zram0 reset on try 2\n", out)
-        self.assertEqual(log.count("zramctl --reset /dev/zram0"), 2)
+        self.assertEqual(log.count("reset zram0"), 2)
 
     def test_needed_as_it_comes_back(self):
         # Busy for all of host_swaps_off's tries (6 refusals): the way back resets it.
         rc, out, log, size, on = self.go(self.OFF + 'echo == back; host_swaps_back\n', busy=6)
         self.assertEqual((rc, size, on), (0, "4096", True), out)
-        self.assertIn("couldn't reset /dev/zram0: zramctl: /dev/zram0: failed to reset: Device or resource busy", out)
+        self.assertIn("couldn't reset /dev/zram0: write error: Device or resource busy", out)
         self.assertIn("zram-reset: /dev/zram0 reset on try 1\n", out)
         self.assertNotIn("isn't on again", out)
         self.assertEqual(log.count("systemctl start dev-zram0.swap"), 1)
@@ -458,6 +463,22 @@ swapon() { echo "swapon $*" >>"$D/log"; swaps "${*: -1}"; }
         self.assertEqual((rc, size, on), (0, "4096", False), out)      # the install stays one
         self.assertEqual(log.count("systemctl start dev-zram0.swap"), 4)
         self.assertIn("the rescue's swap /dev/zram0 isn't on again", out)
+
+    def test_reset_is_the_kernels_file(self):
+        # zramctl --reset removes the device on the stick: guest build 2.
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "zram0").mkdir()
+            subprocess.run([BASH, "-c", f"set -eu\nSYS_BLOCK={d}\n" + function("zram_reset") + "zram_reset zram0"], check=True, timeout=10)
+            self.assertEqual((Path(d) / "zram0/reset").read_text(), "1\n")
+        code = [x for x in SCRIPT.read_text().splitlines() if not x.lstrip().startswith("#")]
+        self.assertNotIn("zramctl", "\n".join(code))
+
+    def test_gone_is_not_waited_for(self):
+        rc, out, log, *_ = self.go(self.OFF + 'zramctl --reset /dev/zram0\nhost_swaps_back\n'
+                                   + 'mkdir "$D/sys/zram0"; echo 0 >"$D/sys/zram0/disksize"\n')
+        self.assertEqual(rc, 0, out)
+        self.assertIn("/dev/zram0 is gone: dev-zram0.swap can't start", out)
+        self.assertNotIn("systemctl start dev-zram0.swap", log)
 
     def test_never_in_use(self):
         # On again meanwhile (something started its unit), or mounted: no reset, no stop.
@@ -471,7 +492,7 @@ swapon() { echo "swapon $*" >>"$D/log"; swaps "${*: -1}"; }
         rc, out, log, size, on = self.go(body)
         self.assertEqual((rc, size, on), (0, "4096", True), out)
         self.assertIn("in use again: left alone", out)
-        self.assertNotIn("zramctl", "".join(log))
+        self.assertNotIn("reset zram0", log)
 
     def test_only_one_we_turned_off(self):
         for swaps, dev in (("", "/dev/zram0"), ("'/dev/zram1 100 dev-zram1.swap'", "/dev/zram0"), ("'/dev/sda2 -2 dev-sda2.swap'", "/dev/sda2")):
@@ -488,12 +509,23 @@ swapon() { echo "swapon $*" >>"$D/log"; swaps "${*: -1}"; }
 class SwapBack(unittest.TestCase):
     """swap_unit_start and host_swaps_back with a fake systemctl."""
 
+    def test_a_start_that_hangs_is_called_off(self):
+        # The real timeout(1), and a systemctl on PATH that hangs in "start".
+        with tempfile.TemporaryDirectory() as d:
+            fake = Path(d) / "systemctl"
+            fake.write_text(f'#!{BASH}\necho "$*" >>{d}/log\n[[ $1 != start ]] || exec sleep 20\n')
+            fake.chmod(0o755)
+            r = subprocess.run([BASH, "-c", f"set -eu\nPATH={d}:$PATH START_LIMIT=1\n" + function("unit_start") + "unit_start x.swap"],
+                               capture_output=True, text=True, timeout=15)
+            self.assertEqual((r.returncode, r.stderr), (124, "x.swap didn't start in 1 s: called off\n"))
+            self.assertEqual((Path(d) / "log").read_text(), "start x.swap\nstop x.swap\n")
+
     def run_back(self, fails):
         with tempfile.TemporaryDirectory() as d:
             swaps = Path(d) / "swaps"
             swaps.write_text("Filename Type Size Used Priority\n/dev/zram0 partition 1 0 100\n")
             stubs = f"""
-LOG={d}/log; N={d}/n; echo 0 >"$N"
+LOG={d}/log; TLOG={d}/timeouts; N={d}/n; echo 0 >"$N"
 systemctl() {{
     echo "systemctl $*" >>"$LOG"
     case $1 in
@@ -509,8 +541,8 @@ journalctl() {{ printf '%s\n' "systemd[1]: zram setup failed" "kernel: unrelated
 sleep() {{ :; }}
 """
             # (zram0 is in PROC_SWAPS all along: zram_unset leaves it alone.)
-            r = subprocess.run([BASH, "-c", "set -euo pipefail\n" + stubs + ZRAM + function("swap_unit_start") + function("host_swaps_back")
-                                + f"PROC_SWAPS={swaps}\nHOST_SWAPS=('/dev/zram0 100 dev-zram0.swap')\nhost_swaps_back\n"
+            r = subprocess.run([BASH, "-c", "set -euo pipefail\n" + stubs + TIMEOUT + ZRAM + START
+                                + f"SYS_BLOCK={d}\nmkdir {d}/zram0\nPROC_SWAPS={swaps}\nHOST_SWAPS=('/dev/zram0 100 dev-zram0.swap')\nhost_swaps_back\n"
                                 + "cat \"$LOG\""], capture_output=True, text=True)
             return r
 

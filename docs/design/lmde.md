@@ -13,9 +13,10 @@ branch `os/lmde` (docs/os-branches.md).
   bs1-adopt included. Run 1, the same day, failed at the teardown only; its
   cause is fixed. See "The rehearsal", below.
 - Written: `testvm/make-lmde.sh`, the private test guest `lmde7`. **Its first
-  build (2026-12-26) failed on one check:** the rescue stick's own swap didn't
-  come back. The install itself was fine. The fix is in the bootstrap and has
-  had no run yet. See "HoltTest".
+  two builds (2026-12-26 and 27) failed on one check:** the rescue stick's own
+  swap didn't come back. The install itself was fine. The cause is now
+  reproduced, and the fix passed 92 of 92 rounds in a VM of the stick alone.
+  A full build with it is still to do. See "Guest build 2".
 - Still to do: that guest, its restore comparison (HoltTest1), and BackShot1
   on a testbed. LMDE 7 has booted in QEMU only.
 
@@ -480,25 +481,76 @@ boot. The install ended with BKO-LMDE-INSTALL-OK.
   change algorithm for initialized device". So zram0 was still set up.
 - All 4 tries failed. Nothing between them reset zram0.
 
-**Not shown, only likely:** why it was still set up. The setup service resets
-zram0 when it stops, and the kernel refuses that while anything has the device
-open. udev's blkid may have opened it just as the swap went off;
-docs/design/openkylin.md ("Rehearsal nine") names the same narrow window. The
-kept log lines don't cover 22:41:40, so nothing shows a refused reset. It
-doesn't happen each time: run 2 was fine with the same code.
+**Why it was still set up** was a guess here at first. Build 2's journal and
+the VM after it confirmed it: the setup service resets zram0 when it stops, and
+the kernel refuses that while anything has the device open. See "Guest build 2".
 
 **The fix** (`zram_unset` in `lmde-bootstrap.sh`), after openkylin's:
 
 - When the swap goes off, and before each start, the script waits for the
   setup service to stop. Then it reads zram0's size.
-- If zram0 is still set up, it runs `zramctl --reset`, up to 5 times.
+- If zram0 is still set up, the script resets it itself, up to 5 times. It used
+  `zramctl --reset` for that, which was a new fault: see "Guest build 2".
 - It never does that to a zram in use as a swap or mounted, nor to one the
   script didn't turn off itself, nor to one that no systemd unit manages.
-- **The next run tells more.** A `zram-reset:` line means the reset was needed.
-  Under it are the processes that have zram0 open and the journal's lines from
-  that moment. No such line: zram0 was reset as it should be.
+- A `zram-reset:` line in the log means the reset was needed. Under it are the
+  processes that have zram0 open and the journal's lines from that moment.
 
 The rehearsal's check is as strict as before.
+
+### Guest build 2 (2026-12-27, Chopin): FAIL
+
+Records: `/bkoscratch/lmde-wt/vms/lmde7` on Chopin. The same check failed, with
+a new cause behind the first. The install itself was fine again.
+
+**Shown by the build's logs:**
+
+- At the stop, zram-generator's own reset got "Device or resource busy".
+  The script's `zramctl --reset` then worked on its first try.
+- At the start, 6 minutes later, systemd waited 91 s for `dev-zram0.device`,
+  then gave up. The same happened on each of the 4 tries.
+
+**Shown in a VM of the same stick image, booted alone on Chopin (2026-12-27):**
+
+- **`zramctl --reset` removes the device.** The stick has util-linux 2.42.2.
+  The kernel says "zram: Removed device: zram0", udev sends "remove",
+  `/dev/zram0` is gone and `dev-zram0.device` is dead. The next start waits for
+  a device that doesn't come back. The stick's udev rules play no part: none
+  sets `SYSTEMD_READY` for zram.
+- zram-generator writes to `/sys/block/zram0/reset`. That keeps the device, and
+  `dev-zram0.device` stays active.
+- **udev is what makes the first reset fail.** swapoff closes the device, which
+  makes udev read it again. With busy CPUs, the service's reset failed in 65 of
+  100 stops with udev running, and in 0 of 100 with udev's queue paused.
+- `udevadm settle` before the stop isn't a cure. It helped in fast rounds on
+  idle CPUs (0 of 200 failed, against 12 of 200 without it), but the 65 of 100
+  above had it too.
+
+**Not shown:** the removal in build 2 itself. Its logs keep no kernel line from
+that moment. The symptom and the command are the same.
+
+**The fix:**
+
+- The script writes to the kernel's `reset` file, as zram-generator does.
+- A start is called off after 15 s, not 91. A good one takes a tenth of a
+  second. If the device is gone, the script says so and doesn't wait.
+- The failed reset at the stop is not prevented, only repaired. Pausing udev
+  would prevent it, but a script killed in that moment would leave the stick's
+  udev paused.
+
+**The final code's rounds in that VM,** each one the script's own
+`host_swaps_off` and `host_swaps_back`. "Back" means priority 100 and
+`dev-zram0.swap` active:
+
+| Rounds | Back | The script's reset was needed |
+|---|---|---|
+| zram0 held open for 1.5 s over the stop | 12 of 12 | 12 |
+| nothing held | 40 of 40 | 1 |
+| nothing held, busy CPUs | 40 of 40 | 26 |
+
+Before that, with the same code but for comments, zram0 was held for 9 s, longer
+than the stop's 5 tries: 3 of 3 came back, reset before the start. The VM had
+4 GiB of RAM, so a zram of 2 GB; build 2's was 4 GB.
 
 ### What to read after the run
 

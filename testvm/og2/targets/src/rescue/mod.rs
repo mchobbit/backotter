@@ -5,7 +5,8 @@
 //!   plan_stick    `app::plan::read_plan`, `read_status`, `app::stick::read`,
 //!                 `app::pending::read_fat_id` (the bytes as a file)
 //!   repo_restore  `app::repo::config_id`, `snapshots`,
-//!                 `app::restore::scan_tail` (private: the overlay), `read_lock`
+//!                 `app::restore::scan_tail` (private: the overlay), `read_lock`,
+//!                 `app::restlogin::Address::read` and `scrub`
 //!   time          `app::time::parse_rfc3339`, `Rule::parse` (and `at`),
 //!                 `tzif_rule`, `Zone::of`
 //!   keys_term     the keyboard JSON (`app::keyboard`), `term::keys::Decoder::feed`,
@@ -48,13 +49,13 @@ pub fn plan_stick(data: &[u8]) -> Verdict {
 }
 
 pub fn repo_restore(data: &[u8]) -> Verdict {
-    use bko_rescue::app::{repo, restore};
-    let (a, rest) = arm(data, 4);
+    use bko_rescue::app::{repo, restlogin::Address, restore};
+    let (a, rest) = arm(data, 5);
     match a {
         0 => d(repo::config_id(rest)),
         1 => d(repo::snapshots(rest)),
         2 => d(restore::read_lock(rest)),
-        _ => {
+        3 => {
             #[cfg(feature = "overlay")]
             {
                 let (whole, b) = match rest.split_first() {
@@ -64,6 +65,17 @@ pub fn repo_restore(data: &[u8]) -> Verdict {
                 d(bko_rescue::fuzz_api::scan_tail(b, whole));
             }
             let _ = rest;
+        }
+        _ => {
+            // A rest-server's address with its login's password, from the
+            // session's file (the first line), and what rustic-bko said.
+            let (url, said) = rest.split_at(rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len()));
+            let f = crate::holt::docs::scratch_dir().join("repo-url");
+            if std::fs::write(&f, url).is_ok() {
+                if let Ok(a) = Address::read(&f) {
+                    black_box(a.scrub(said));
+                }
+            }
         }
     }
     Ok(())

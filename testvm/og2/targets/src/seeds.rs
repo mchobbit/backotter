@@ -314,6 +314,7 @@ fn all_seeds(target: &str, root: &Path) -> Vec<Seed> {
             ("snapshots".into(), prefixed(1, b"[{\"time\":\"2026-11-22T01:00:11.123456789+01:00\",\"tree\":\"ab\",\"paths\":[\"/\"],\"hostname\":\"h\",\"id\":\"0123456789abcdef\",\"short_id\":\"01234567\",\"tags\":[\"bko\"]}]")),
             ("lock".into(), prefixed(2, b"{\"pid\": 4242, \"start\": \"2026-12-08T10:00:00Z\"}\n")),
             ("events".into(), prefixed(3, b"\x00{\"event\":\"start\",\"pid\":77}\n{\"event\":\"stage\"}\n{\"event\":\"end\"}\n")),
+            ("login".into(), prefixed(4, b"rest:https://m:p%40s%2Fs@nas.local:8000/r\nerror at rest:https://m:p%40s%2Fs@nas.local:8000/r: login p@s/s refused\n")),
         ],
         "time" => vec![
             ("rfc3339".into(), prefixed(0, b"2026-11-22T01:00:11.123456789+01:00\n2026-12-08T10:00:00Z\n")),

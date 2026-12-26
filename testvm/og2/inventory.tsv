@@ -31,6 +31,7 @@ holt/src/bytes.rs	read_exact_at	probe	ByteSource's read_exact_at over read_at
 holt/src/bytes.rs	read_some	waiver	one positioned read for FileSource's read_at; no parsing
 holt/src/bytes.rs	read_tail	waiver	a bounded file reader; no parsing
 holt/src/bytes.rs	read_to_string_bounded	waiver	a bounded file reader; no parsing
+holt/src/covered.rs	from_json	layout	Cover::from_json: a mount's covered_by in the dump load reads
 holt/src/easyos.rs	parse_cmdline	text	
 holt/src/easyos.rs	parse_pupstate	text	
 holt/src/easyos.rs	parse_specs	text	
@@ -39,6 +40,7 @@ holt/src/efi.rs	parse_load_option	efi
 holt/src/fatfs.rs	read_chain	fatfs	
 holt/src/fatfs.rs	read_dir	fatfs	
 holt/src/fatfs.rs	read_file	fatfs	
+holt/src/fatfs.rs	read_first_fat	fatfs	
 holt/src/fatfs/used.rs	read_fat	fatfs	under fatfs::used::used
 holt/src/json.rs	parse	json	
 holt/src/keyboard.rs	read_off	text	GVariant offsets of dconf's database (text arm keyboard::dconf+cosmic*, overlay shim)
@@ -48,12 +50,18 @@ holt/src/load/atimesback.rs	parse_time	atimes
 holt/src/load/codes.rs	from_json	jsonin	arm 4: Problem/Note::from_json, round trip
 holt/src/load/codes.rs	parse	jsonin	a code's name, through from_json (arm 4)
 holt/src/load/commands.rs	read_back	layout	builds a stage's expected read-back from the dump while load plans
+holt/src/load/covered.rs	read_as_cover	waiver	a predicate on the layout's mounts and backup sources; reads nothing
+holt/src/load/covered.rs	read_at	waiver	looks up the backup's sources among the mounts of the layout already read; no parsing
 holt/src/load/efidedupe.rs	parse_verbose	text	
 holt/src/load/exec.rs	read_back	waiver	checks a written device against the source's content (readback::check) during a writing run; no parsing
 holt/src/load/fatset.rs	parse	text	
 holt/src/load/fatset.rs	parse_id	text	
 holt/src/load/fatset.rs	parse_oem	text	
 holt/src/load/fit.rs	read_lvs	layout	a VG's LVs from the dump's JSON while load fits
+holt/src/load/grubmeta.rs	parse_list	waiver	bko-holt's own list: `grub-meta keep` writes it (mode 0600, in RUN_DIR, root's alone), `keep` and `back` read it; not outside input; grubmeta's own test the_list_holds_any_name_and_refuses_what_it_isnt covers cut and damaged lists
+holt/src/load/grubmeta.rs	parse_record	waiver	one record of that list, under parse_list; the same test covers bad records
+holt/src/load/kept.rs	parse	waiver	Mark::parse reads bko-holt's own mark (RUN_DIR/kept.for), which kept.rs writes whole; not outside input; its test the_mark_reads_back covers a mark cut anywhere
+holt/src/load/kept.rs	parse_restore	waiver	a restore's lines of that mark, under Mark::parse; the same test
 holt/src/load/layout.rs	from_json	layout	the dump load reads (load::run)
 holt/src/load/layout.rs	read_disks	layout	the dump's disks, for from_json
 holt/src/load/layout.rs	read_only_by_property	layout	an older dump's btrfs subvolumes, for from_json
@@ -114,12 +122,14 @@ holt/src/ovlorigin.rs	parse_args	waiver	a command line's arguments
 holt/src/ovlorigin.rs	parse_text	text	Handle::parse_text (text arm ovlorigin)
 holt/src/ovlorigin.rs	read_pairs	text	the dump's pairs (text arm ovlorigin::read_pairs*, overlay shim)
 holt/src/ovlorigin.rs	read_upper	waiver	walks an upper dir through the file system; each origin xattr's bytes go to parse (text)
+holt/src/parttable.rs	parse_gpt_entry	parttable	
 holt/src/parttable.rs	parse_header	parttable	
 holt/src/parttable.rs	parse_mbr	parttable	
-holt/src/parttable.rs	read_entries	parttable	
+holt/src/parttable.rs	read_again	waiver	words an advice; reads nothing
 holt/src/parttable.rs	read_gpt	parttable	
 holt/src/parttable.rs	read_mbr	parttable	
 holt/src/parttable.rs	read_table	parttable	
+holt/src/parttable.rs	read_valid_entries	parttable	
 holt/src/probe/geli.rs	decode	geli	
 holt/src/probe/geli.rs	from_json	geli	
 holt/src/probe/lvm.rs	read_metadata	probe	an LVM PV's metadata area (probe_all; D9)
@@ -175,6 +185,7 @@ holt/src/store.rs	parse_sexps	text
 holt/src/sys.rs	parse	text	BootId::parse (text arm sys::parse_df_pk*)
 holt/src/sys.rs	parse_df_pk	text	df -Pk output (text arm sys::parse_df_pk*, overlay shim)
 holt/src/sys.rs	read_bytes	waiver	FFI-bound: Sys's file reader (sysroot or the host)
+holt/src/sys.rs	read_or_why	waiver	Sys's bounded file reader; its bytes go to snapcore's parse_grubenv (grubenv), ostree's parse_ini (text) and grubprefix's core_prefix (grubprefix)
 holt/src/sys.rs	read_trim	waiver	FFI-bound: Sys's file reader
 holt/src/sys.rs	read_u64	waiver	FFI-bound: Sys's file reader, one number
 holt/src/sys.rs	read_user_file	waiver	FFI-bound: Sys's bounded reader of a user's file
@@ -205,6 +216,7 @@ rescue/src/app/hostkey.rs	scan_cmd	waiver	builds ssh-keyscan's command; reads no
 rescue/src/app/pending.rs	read_fat_id	plan_stick	a stick's FAT boot sector and root directory, from a file (arm 3)
 rescue/src/app/plan.rs	read_plan	plan_stick	
 rescue/src/app/plan.rs	read_status	plan_stick	
+rescue/src/app/restlogin.rs	decode	repo_restore	a login's password in a rest-server's address, under Address::scrub (arm 4)
 rescue/src/app/restore.rs	read_lock	repo_restore	
 rescue/src/app/restore.rs	scan_tail	repo_restore	
 rescue/src/app/strings.rs	scan_failed	waiver	a screen's text; reads nothing

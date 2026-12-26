@@ -430,6 +430,15 @@ def unpacked_all(n=None, flags=None):
     return plant
 
 
+def unpacked(p):
+    """The file P, which btrfs had compressed, isn't now, and all others are as they were."""
+    def plant(c):
+        src, dst = c.files.volumes
+        assert p in src["packed"]
+        dst["packed"] = sorted(set(src["packed"]) - {p})
+    return plant
+
+
 def lists(p, like):
     """P as restored, and in Mondo's list, as LIKE is."""
     def plant(c):
@@ -476,6 +485,7 @@ SNAP = "@rootfs/.snapshots/1/snapshot"
 GONE, NOPOINT, SUBS_OFF = "is lost", "no open point names what became", "restored subvolumes aren't what the layout says"
 
 SV, FU, ZN, RPC, QUEUE = "debian13-sv", "fedora44-uefi", "zorin18", "var/lib/nfs/rpc_pipefs", "dev/mqueue/nilfs-cleanerq-64771"
+FE, RPMDB = "fedora44", "usr/lib/sysimage/rpm/rpmdb.sqlite"
 KN, ZO, NE, EL, UB, RO = "debian13-4kn", "zorin18-ext4", "neon24", "elementary8", "ubuntu26-uefi", "rocky10-old"
 FW = "etc/fwupd/fwupd.conf"
 BIG = "srv/awkward/a/big", "srv/awkward/zz/big2"
@@ -833,6 +843,7 @@ PLANTS = [
     ("compression: the largest isn't, and has btrfs's mark", SV, unpacked_all(1, 0x400), None, ""),
     ("compression: the 3 largest aren't", SV, unpacked_all(3), None, ""),
     ("compression: the 4 largest aren't", SV, unpacked_all(4), "COMPARE", "files: compression lost 4 "),
+    ("compression: the only big file of Mondo's that was isn't", FE, unpacked(RPMDB), "COMPARE", "files: compression lost 1 .*rpmdb.sqlite$"),
 ]
 
 

@@ -224,7 +224,9 @@ others:
 `kept.for` says which restore the files are of that load keeps in `RUN_DIR`
 for the boot stage to put back (`load/kept.rs`): LVM's devices file
 (`lvm-devices`, its directory's time beside it), the metadata of GRUB's files
-(`grub-meta`), the times of EasyOS's running flags, and every path's atime
+(`grub-meta`), the times of EasyOS's running flags, what Slackware's mkinitrd
+changes beside its image (`slackware-initrd`), that the fallback loader was a
+copy of GRUB (`fallback-is-grub`), and every path's atime
 (`atimes.before.gz`).  A boot stage that stopped leaves them, and one run
 again for the same restore uses them, for the tree has by then what the first
 one's programs wrote.
@@ -234,6 +236,28 @@ one's programs wrote.
   has neither number, or has another's, goes by its name too; under another
   name it can't be told, and counts as another, which the warning says.  Where
   the tree is mounted matters to the atimes alone, which are listed again.
+- `slackware-initrd` holds ld.so.cache, ldconfig's aux-cache, their
+  directories' times and the initrd tree's `/dev`, as restored.  It is made as
+  `slackware-initrd.new` and renamed, and renamed back before it is removed, so
+  under its own name it is always whole, and the stage run again keeps it.
+  Once they are put back it goes, and a later run keeps the tree's anew.
+- What isn't in that copy wasn't in the backup, or `/var` or `/boot` wasn't
+  mounted when it was made.  So it says too which directories `/var/cache` and
+  `/boot` were (inode and birth time; device and inode where there is no birth
+  time).  Where they are others by now, the stage run again adds what is there,
+  before mkinitrd runs, and the put-back removes only what mkinitrd made in the
+  same `/var/cache`.  The cost: on a file system without birth times whose
+  device number changed in between, a `/var/cache/ldconfig` that mkinitrd made
+  and the source hadn't got stays.
+- `fallback-is-grub` (only with `--reformat`, where the dump doesn't say that
+  the fallback loader is a copy of GRUB) is there where a compare before
+  `grub-install` found that it is.  After it the two differ, so the stage run
+  again goes by the file, which goes once the fallback is renewed, or a stage
+  with `--removable` has ended.  That it was no copy isn't kept: a compare
+  after `grub-install` says so too, and the first may have been made with the
+  ESP not mounted.
+- After a reboot of the rescue system these are gone, and the stage run again
+  can't tell: it keeps mkinitrd's files, and leaves the fallback as it is.
 - `partition` and `format` remove the files only once they have ended well, and
   `restore` only once its copy has: one that failed first (a wrong password)
   has cost nothing.  Until `partition` or `format` ends, the mark has a
@@ -253,10 +277,11 @@ one's programs wrote.
 - The atimes' list stays when the boot stage ends, for one run again: a new one
   would have the atimes that load's own look at the tree gave.
 - No mark tells that a tree was restored anew by hand, for the same layout and
-  targets, after a boot stage that stopped: LVM's file and the atimes are the
-  first copy's then.  Nor do the printed commands ask, run by hand: the plan
-  names the files to remove first where they are another restore's, and says
-  where they may be this one's own, which must stay.
+  targets, after a boot stage that stopped: LVM's file, Slackware's, the mark of
+  the fallback and the atimes are the first copy's then.  Nor do the printed
+  commands ask, run by hand: the plan names the files to remove first where
+  they are another restore's, and says where they may be this one's own, which
+  must stay.
 
 `left` goes by contents (`load/anew.rs`).  A UUID or a name doesn't tell who
 made what is there, nor what was put into it since: an earlier restore of

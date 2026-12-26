@@ -15892,6 +15892,329 @@ fn the_lvm_devices_file_survives_a_kill_at_every_step() {
     }
 }
 
+/// STEPS run by bash in order, up to step I killed before its Nth command
+/// (STOP; None: all of them), with `cp` and `rm` half done on the way: a
+/// file made empty first, a directory filled or emptied entry by entry.
+/// Whether it was killed.
+fn run_steps(steps: &[String], bin: &str, stop: Option<(usize, usize)>) -> bool {
+    let mut script = r#"set -T; n=0
+cp() { local r=; [ "$1" != -a ] || { r=-a; shift; }; if [ -d "$1" ]; then mkdir -p "$2"; for i in "$1"/*; do [ ! -e "$i" ] || command cp $r "$i" "$2"; done; touch -r "$1" "$2"; else : > "$2"; command cp $r "$1" "$2"; fi; }
+rm() { shift; for i; do if [ -d "$i" ]; then for j in "$i"/*; do command rm -rf "$j"; done; fi; command rm -rf "$i"; done; }
+"#
+    .to_string();
+    for (i, step) in steps.iter().enumerate() {
+        let trap = match stop {
+            Some((at, _)) if i > at => break,
+            Some((at, n)) if i == at => {
+                format!("trap 'n=$((n+1)); [ $n -le {n} ] || kill -9 $BASHPID' DEBUG\n")
+            }
+            _ => String::new(),
+        };
+        script += &format!("(\n{trap}{step}\n) || exit\n");
+    }
+    let o = std::process::Command::new("bash")
+        .args(["-c", &script])
+        .env("PATH", format!("{bin}:/usr/bin:/bin"))
+        .output()
+        .unwrap();
+    let killed = o.status.code() == Some(128 + 9);
+    assert!(killed || o.status.success(), "{script}: {o:?}");
+    killed
+}
+
+/// STEPS, stopped at every point there is, each time from the tree that
+/// FRESH makes (in the last step also from what a stop before it left), and
+/// run again from the first: what STATE says at the end is what it says
+/// after a run without a stop, and nothing is left in RUN.  Run once more,
+/// after they ended, they change nothing.
+fn stopped_anywhere_and_run_again(
+    name: &str,
+    steps: &[String],
+    bin: &str,
+    run: &std::path::Path,
+    fresh: &dyn Fn(),
+    state: &dyn Fn() -> String,
+) {
+    let anew = || {
+        let _ = std::fs::remove_dir_all(run);
+        std::fs::create_dir_all(run).unwrap();
+        fresh();
+    };
+    let whole = || {
+        assert!(!run_steps(steps, bin, None));
+        state()
+    };
+    anew();
+    let right = whole();
+    assert_eq!(whole(), right, "{name}: run again after its end");
+    let last = steps.len() - 1;
+    for again in [false, true] {
+        for i in if again { last } else { 0 }..=last {
+            for n in 0.. {
+                anew();
+                if again {
+                    assert!(run_steps(steps, bin, Some((last, 0))));
+                }
+                if !run_steps(steps, bin, Some((i, n))) {
+                    assert!(n > 0, "{name}: {}", steps[i]);
+                    break;
+                }
+                assert_eq!(
+                    whole(),
+                    right,
+                    "{name}: step {i} stopped after {n} commands ({again})"
+                );
+            }
+        }
+    }
+    assert_eq!(std::fs::read_dir(run).unwrap().count(), 0, "{name}: left");
+}
+
+/// Slackware's mkinitrd between the step that keeps /etc/ld.so.cache, the
+/// aux-cache, their directories' times and the tree's /dev, and those that
+/// put them back: stopped anywhere and run again, the tree is as after one
+/// run.  With SOURCE_HAS them, or none.  MOUNTED_LATE: from what a run with
+/// neither /var nor /boot mounted left, stopped after mkinitrd.
+fn slackware_stopped_anywhere(name: &str, source_has: bool, mounted_late: bool) {
+    if std::process::Command::new("bash").args(["-c", "true"]).output().is_err() {
+        eprintln!("skipped: no bash");
+        return;
+    }
+    let t = crate::testutil::TempDir::new(&format!("slackware-again-{name}"));
+    let (root, run) = (t.path().join("target"), t.path().join("run"));
+    // Made for a kernel more than is there: mkinitrd makes it again.
+    let j = corpus_json("slackware15-uefi").replace("mkinitrd -c -k 5.15.19 ", "mkinitrd -c -k 5.15.18:5.15.19 ");
+    let b = built_from(&j, &["--target", root.to_str().unwrap()]);
+    // From the step that keeps them to the one that puts them back.
+    let boot = b.stage(Stage::Boot);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let is = |c: &Cmd| c.argv.iter().any(|a| a.contains("/slackware-initrd"));
+    let (first, last) = (
+        boot.iter().position(is).unwrap(),
+        boot.iter().rposition(is).unwrap(),
+    );
+    let steps: Vec<String> = boot[first..=last]
+        .iter()
+        .map(|c| match &c.argv[..] {
+            [sh, _, script] if sh == "sh" => script.clone(),
+            argv => argv.join(" "),
+        })
+        .map(|s| s.replace(RUN_DIR, run.to_str().unwrap()))
+        .collect();
+    assert!(
+        steps.len() == 4 && steps[1].contains(" mkinitrd -c -k "),
+        "{steps:?}"
+    );
+    let r = root.display();
+    // mkinitrd: its tree's /dev from the rescue's disks, then ldconfig,
+    // which makes its own directory in /var/cache, but not that.
+    let chroot = format!(
+        r#"r={r}
+case "$2" in
+mkinitrd) rm -rf $r/boot/initrd-tree/dev; mkdir -p $r/boot/initrd-tree/dev
+  echo rescue > $r/boot/initrd-tree/dev/vdb; echo rescue > $r/boot/initrd.gz
+  [ ! -d $r/var/cache ] || mkdir -p $r/var/cache/ldconfig
+  for f in etc/ld.so.cache var/cache/ldconfig/aux-cache; do
+    [ ! -d $r/${{f%/*}} ] || {{ echo rescue > $r/$f~; mv $r/$f~ $r/$f; }}
+  done ;;
+*) cat $r/boot/initrd-tree/dev/* > $r/boot/initrd.gz ;;
+esac"#
+    );
+    let bin = fakes(t.path(), &[("chroot", chroot)]);
+    const ALL: [&str; 3] = [
+        "etc/ld.so.cache",
+        "var/cache/ldconfig/aux-cache",
+        "boot/initrd-tree/dev/vda",
+    ];
+    let tree = || {
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["etc", "var/cache", "boot/initrd-tree"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for f in ALL.iter().filter(|_| source_has) {
+            let p = root.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, format!("the source's {f}")).unwrap();
+            age(&p);
+        }
+        for d in ["etc", "var/cache/ldconfig"] {
+            if root.join(d).exists() {
+                age(&root.join(d));
+            }
+        }
+    };
+    let mv = |from: &str, to: &str| std::fs::rename(root.join(from), root.join(to)).unwrap();
+    let fresh = || {
+        tree();
+        if mounted_late {
+            for d in ["var", "boot"] {
+                mv(d, &format!("{d}.fs"));
+                std::fs::create_dir(root.join(d)).unwrap();
+            }
+            assert!(run_steps(&steps, &bin, Some((steps.len() - 1, 0))));
+            for d in ["var", "boot"] {
+                mv(d, &format!("{d}.under"));
+                mv(&format!("{d}.fs"), d);
+            }
+        }
+    };
+    let state = || {
+        let mut s = String::new();
+        for f in ALL.iter().chain(&["boot/initrd-tree/dev/vdb", "boot/initrd.gz"]) {
+            s += &format!("{f}: {:?}\n", std::fs::read_to_string(root.join(f)).ok());
+        }
+        for f in ["etc", "var/cache/ldconfig", ALL[0], ALL[1]] {
+            let old = std::fs::metadata(root.join(f)).ok().map(|m| m.modified().unwrap());
+            s += &format!("{f}: {old:?}\n");
+        }
+        s
+    };
+    tree();
+    let was = state();
+    stopped_anywhere_and_run_again(name, &steps, &bin, &run, &fresh, &state);
+    // And that one run is the source's, but for the image.
+    let now = state();
+    let of = |s: &str| {
+        let not = |l: &&str| !l.contains("initrd");
+        s.lines().filter(not).map(str::to_string).collect::<Vec<_>>()
+    };
+    assert_eq!(of(&now), of(&was), "{name}");
+    assert_eq!(
+        now.contains("boot/initrd.gz: Some(\"the source's"),
+        source_has,
+        "{name}: {now}"
+    );
+    // The put-back alone, by hand, removes nothing that was restored.
+    if mounted_late && source_has {
+        std::fs::remove_dir_all(&run).unwrap();
+        std::fs::create_dir_all(&run).unwrap();
+        fresh();
+        assert!(!run_steps(&steps[steps.len() - 1..], &bin, None));
+        assert_eq!(of(&state()), of(&was), "{name}: by hand");
+    }
+}
+
+#[test]
+fn slackwares_library_cache_survives_a_stop_anywhere() {
+    slackware_stopped_anywhere("all", true, false);
+}
+
+#[test]
+fn slackwares_having_no_library_cache_survives_a_stop_anywhere() {
+    slackware_stopped_anywhere("nothing", false, false);
+}
+
+/// The first run had neither /var nor /boot mounted: what is there of the
+/// source's once they are is kept, never removed as what mkinitrd made.
+#[test]
+fn slackwares_library_cache_survives_a_stop_anywhere_with_var_mounted_late() {
+    slackware_stopped_anywhere("late", true, true);
+}
+
+#[test]
+fn slackwares_having_no_library_cache_survives_with_var_mounted_late() {
+    slackware_stopped_anywhere("late-nothing", false, true);
+}
+
+/// `WHICH_DIR` says the same of a directory whatever the time zone, and its
+/// device and inode where `stat` has no birth time for it: 0, - or, busybox's,
+/// a letter.
+#[test]
+fn a_directory_is_told_by_its_inode_and_birth_or_device() {
+    let t = crate::testutil::TempDir::new("which-dir");
+    let dir = t.path().join("a b");
+    std::fs::create_dir(&dir).unwrap();
+    let says = |sh: &[&str], bin: &str, dir: &std::path::Path, tz: &str| {
+        let o = std::process::Command::new(sh[0])
+            .args(&sh[1..])
+            .args(["-c", &format!("{WHICH_DIR}w \"$1\""), "sh"])
+            .arg(dir)
+            .env("PATH", format!("{bin}:/usr/bin:/bin"))
+            .env("TZ", tz)
+            .output()
+            .unwrap();
+        assert!(o.status.success() && o.stderr.is_empty(), "{o:?}");
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let real = fakes(t.path(), &[]);
+    for sh in shells() {
+        let utc = says(&sh, &real, &dir, "UTC0");
+        assert_eq!(utc, says(&sh, &real, &dir, "JST-9"), "{sh:?}");
+        assert_ne!(utc, says(&sh, &real, t.path(), "UTC0"), "{sh:?}");
+        assert_eq!(says(&sh, &real, &t.path().join("none"), "UTC0"), "\n", "{sh:?}");
+        for (birth, want) in [("1766707200", "7 1766707200\n"), ("0", "3 7\n"), ("-", "3 7\n"), ("W", "3 7\n")] {
+            let stat = format!("case $2 in '%d %i') echo 3 7 ;; *) echo '7 {birth}' ;; esac");
+            let bin = fakes(t.path(), &[("stat", stat)]);
+            assert_eq!(says(&sh, &bin, &dir, "UTC0"), want, "{sh:?}: {birth}");
+        }
+    }
+}
+
+/// --reformat's fallback loader: whether it was a copy of GRUB is told
+/// before the first grub-install, so a stage stopped anywhere and run again
+/// renews it as one run does, and never one that was no copy.  Where the ESP
+/// wasn't mounted in the first run, the compare is made in the next.
+#[test]
+fn a_reformats_fallback_is_renewed_after_a_stop_anywhere() {
+    if std::process::Command::new("bash").args(["-c", "true"]).output().is_err() {
+        eprintln!("skipped: no bash");
+        return;
+    }
+    let t = crate::testutil::TempDir::new("fallback-again");
+    let (root, run) = (t.path().join("target"), t.path().join("run"));
+    let b = built_from(
+        &corpus_json("mageia10"),
+        &["--target", root.to_str().unwrap(), "--reformat", "/=xfs"],
+    );
+    let boot = b.stage(Stage::Boot);
+    let is = |c: &Cmd| c.argv.iter().any(|a| a.contains("/fallback-is-grub"));
+    let at: Vec<usize> = (0..boot.len()).filter(|i| is(&boot[*i])).collect();
+    let [keep, renew] = at[..] else {
+        panic!("{at:?}: {}", text(boot))
+    };
+    let steps: Vec<String> = boot[keep..=renew]
+        .iter()
+        .map(|c| match &c.argv[..] {
+            [sh, _, script] if sh == "sh" => script.clone(),
+            argv => argv.join(" "),
+        })
+        .map(|s| s.replace(RUN_DIR, run.to_str().unwrap()))
+        .collect();
+    assert!(
+        steps.len() == 3 && steps[1].contains(" grub2-install "),
+        "{steps:?}"
+    );
+    let efi = root.join("boot/EFI/EFI");
+    let (own, fallback) = (efi.join("mageia/grubx64.efi"), efi.join("BOOT/BOOTX64.EFI"));
+    let install = format!("echo new > {}", own.display());
+    let bin = fakes(t.path(), &[("chroot", install)]);
+    for (name, grub, fb, then) in [
+        ("a copy", Some("old"), Some("old"), Some("new\n")),
+        ("another loader", Some("old"), Some("other"), Some("other")),
+        ("none", Some("old"), None, None),
+        ("no GRUB there", None, Some("other"), Some("other")),
+    ] {
+        let fresh = || {
+            let _ = std::fs::remove_dir_all(&root);
+            for (p, what) in [(&own, grub), (&fallback, fb)] {
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                if let Some(what) = what {
+                    std::fs::write(p, what).unwrap();
+                }
+            }
+        };
+        let state = || format!("{:?}", std::fs::read_to_string(&fallback).ok());
+        stopped_anywhere_and_run_again(name, &steps, &bin, &run, &fresh, &state);
+        let then = format!("{:?}", then.map(str::to_string));
+        assert_eq!(state(), then, "{name}");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(run_steps(&steps, &bin, Some((1, 0))));
+        fresh();
+        assert!(!run_steps(&steps, &bin, None));
+        assert_eq!(state(), then, "{name}: the ESP mounted late");
+    }
+}
+
 /// cmds2-6: debconf names only disk 1, and grub-install was run on disk 2 of
 /// the md RAID1 by hand (ubuntu26-zfsmirror: /boot is md0 over both disks,
 /// GRUB's boot.img and core in both MBRs).  The partition stage blanks disk

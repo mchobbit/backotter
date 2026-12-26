@@ -8,6 +8,7 @@ the script stops at its root check, and its functions run from its own
 text against a fake lsblk and findmnt.  Nothing here needs more than bash
 3.2."""
 
+import json
 import os
 import re
 import shutil
@@ -1020,6 +1021,31 @@ class GentooShRun(unittest.TestCase):
             self.assertIn(f'{g}) cmd=(asm $T/make-bootstrap.sh {g} "$W") ;;', ro)
             r = subprocess.run([BASH, str(TESTVM / "rebuild-one.sh"), "--inputs", g], capture_output=True, text=True)
             self.assertEqual(r.stdout.split("\n")[:2], [f"own {g}", f"own {src}"], r.stdout + r.stderr)
+
+    def test_vm_run_options(self):
+        """vm-run-options as make-bootstrap.sh writes it: 4 GiB for
+        gentoo-luks alone (bko-holt's dump needs twice a key slot's Argon2
+        memory to try the key file), none for a BIOS guest; and GuestTest2
+        reserves for the same."""
+        mb = (TESTVM / "make-bootstrap.sh").read_text()
+        m = re.search(r"^if \[\[ \$firmware != bios \]\]; then\n(?:    .*\n)*?    echo .*>vm-run-options\nfi\n", mb, re.M)
+        self.assertTrue(m, "no vm-run-options in make-bootstrap.sh")
+        self.assertEqual(mb.count(">vm-run-options"), 1)
+        plain = "--uefi --no-secure-boot\n"
+        for name, firmware, want in (("gentoo", "uefi", plain), ("gentoo-systemd", "uefi", plain),
+                                     ("gentoo-btrfs", "uefi", plain), ("gentoo-sdboot", "uefi", plain),
+                                     ("gentoo-uki", "uefi", plain), ("gentoo-ugrd", "uefi", plain),
+                                     ("chimera-uefi", "uefi", plain), ("alpine324", "bios", None),
+                                     ("gentoo-luks", "uefi", "--uefi --no-secure-boot --memory 4096\n")):
+            with self.subTest(name=name), tempfile.TemporaryDirectory(prefix="gentoo-opts-") as d:
+                r = subprocess.run([BASH, "-euo", "pipefail", "-c", f"name={name} firmware={firmware}\n" + m.group(0)],
+                                   cwd=d, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                f = Path(d, "vm-run-options")
+                self.assertEqual(f.read_text() if f.exists() else None, want)
+        spec = json.loads((TESTVM / "test2" / "guest" / "spec.json").read_text())["entries"]
+        self.assertEqual({g: e["memory"] for g, e in spec.items() if g.startswith("gentoo") and "memory" in e},
+                         {"gentoo-luks": 4096})
 
 
 class Lifecycle(unittest.TestCase):

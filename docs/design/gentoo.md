@@ -236,6 +236,10 @@ services. Every input is checked:
   signatures on; resolved then refused `keys.gentoo.org`, and `emerge --sync`
   failed on `gentoo-sdboot`. Portage's own signature checks are unchanged. A
   guest built earlier (`gentoo-systemd`) gets the drop-in only when rebuilt.
+- **Memory:** `gentoo-luks` runs with 4 GiB (`--memory 4096` in its
+  `vm-run-options`, `memory` in `guest/spec.json`), since 2026-12-26.
+  `bko-holt dump` tries a LUKS key file only when twice the largest key
+  slot's Argon2 memory (1 GiB) is available, and vm-run's default is 2 GiB.
 - **A new layout** in `bootstrap/common.sh`: `LAYOUT=efi-lvm`, the
   Thinkpad's in small. GPT, a 1 GiB ESP at **/efi**, 2 GiB swap, and a PV
   with `vg0`: `root` 10G ext4 and `home` 3G XFS, ~4 GiB free. That needs

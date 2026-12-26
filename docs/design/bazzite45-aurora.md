@@ -1,7 +1,8 @@
-# Bazzite 45 and Aurora 45 (plan, not yet approved)
+# Bazzite 45 and Aurora 45 (approved)
 
 2026-12-26. Asked for by the user after a comparison with DistroWatch's top
-100. Nothing here is built. It extends docs/design/bazzite.md, which holds
+100. **Approved by the user 2026-12-26, with every recommended choice.** P1 is
+next; nothing is built yet. It extends docs/design/bazzite.md, which holds
 the design; only the differences are here. *Check* marks what no one has
 seen on a running 45 system yet.
 
@@ -83,6 +84,9 @@ is estimated at 50 minutes. The new images are larger, so expect more.
   out, not after Bazzite moves.
 
 ## Decisions for the user
+
+Decided 2026-12-26: the recommended choice for 1, 2 and 3. Decision 4 stays
+open: each laptop run is asked for at the time.
 
 1. **Where the work happens.** On `main`, in small commits (recommended:
    this is mostly a new release of a supported system), or on a branch

@@ -7,6 +7,8 @@ test_bs1_d7; the claim's own protocol: ottergrind/tests/test_farm_claim.)
 No network, no machine: FARM_CLAIM_HOST=local, and test_bs1_testbeds' fakes."""
 
 import fcntl
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -124,6 +126,113 @@ class Tool(Claims, unittest.TestCase):
             with self.subTest(args=args, env=env):
                 self.ok(self.go("hold", *args, **env))
                 self.assertEqual(self.the_claim()["hours"], hours)
+                self.ok(self.go("release"))
+
+    def test_never_cut_short_and_the_record_agrees(self):
+        """A 22 h claim (a long step's): another session's 12 h ones leave its end where it was, here too."""
+        self.ok(self.go("hold", "--limit", "1200"))
+        end = self.the_claim()["expires_epoch"]
+        for op in ("hold", "refresh"):
+            self.ok(self.go(op))
+            c = self.the_claim()
+            self.assertEqual((c["expires_epoch"], c["hours"]), (end, 22), op)
+            self.assertAlmostEqual(json.loads(self.record().read_text())["until"], end - 60, delta=5)
+        self.cut_off()
+        self.ok(self.go("hold", "--need", "1200"))      # by the record
+
+    def test_cut_off_a_new_step_needs_time(self):
+        """2 h on the record, or the step's own limit; wait-install starts nothing.  Too little is said."""
+        self.ok(self.go("hold"))
+        self.cut_off()
+        for left, step, more, env, rc in (
+                (125, "reboot", (), {}, 0), (115, "reboot", (), {}, 3), (125, "", (), {}, 0), (115, "", (), {}, 3),
+                (305, "phase1", (), {}, 0), (295, "phase1", (), {}, 3), (295, "phase1", (), {"BS1_PHASE1_LIMIT": "240"}, 0),
+                (305, "phase2", (), {}, 0), (295, "phase2", (), {}, 3), (125, "phase2", (), {"BS1_RESTORE_LIMIT": "90"}, 0),
+                (115, "phase2", (), {"BS1_RESTORE_LIMIT": "90"}, 3), (425, "cycle", (), {}, 0), (415, "cycle", (), {}, 3),
+                (245, "phase1-offline", (), {}, 0), (235, "phase1-offline", (), {}, 3),
+                (205, "bootstrap", ("--need", "200"), {}, 0), (195, "bootstrap", ("--need", "200"), {}, 3),
+                (115, "bootstrap", ("--need", "30"), {}, 3), (5, "wait-install", (), {}, 0)):
+            with self.subTest(left=left, step=step, env=env):
+                self.age_record(until=int(time.time()) + left * 60)
+                r = self.go("hold", "--step", step, *more, **env)
+                self.assertEqual(r.returncode, rc, r.stderr)
+                self.assertIn("is good only until" if rc else "going on with the one this controller took", r.stderr)
+        self.age_record(until=int(time.time()) + 600)
+        self.assertEqual(self.go("refresh").returncode, 3)      # what runs isn't stopped: only said
+        self.assertIn("WITHOUT A CLAIM", self.ok(self.go("hold", BS1_IGNORE_CLAIM="1")).stderr)
+
+    def test_a_testbed_that_cant_say(self):
+        """It answers, but not what runs there: no takeover, no release."""
+        self.put(hours=-1)
+        self.job("unlisted")
+        r = self.go("hold")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("the testbed answers and it can't be told", r.stderr)
+        self.assertEqual(self.the_claim()["machine_id"], "mac")
+        self.assertEqual(self.go("release", mid="mac").returncode, 2)
+        self.assertEqual(self.the_claim()["machine_id"], "mac")
+
+    def slow(self, first=""):
+        """A probe that takes 40 s: its pid, which leads a group of its own, and its child's in T/pids."""
+        TB.exe(self.t / "backshot1", f'#!/bin/sh\n{first}\nsleep 40 &\necho "$$ $!" >"$T/pids.new"; mv "$T/pids.new" "$T/pids"\nwait\n')
+
+    def gone(self, pid):
+        for _ in range(100):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            # Ended, but not waited for by a parent that has gone (a container's PID 1).
+            if Path(f"/proc/{pid}/stat").exists() and Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_a_signal_ends_the_probe_too(self):
+        self.slow()
+        other = subprocess.Popen(["sleep", "40"])       # not the probe's: left alone
+        self.addCleanup(lambda: (other.kill(), other.wait()))
+        e = {"PATH": os.environ["PATH"], "HOME": str(self.t), "T": str(self.t), "BS1_LOCK_DIR": str(self.locks), "FARM_CLAIM_HOST": "local",
+             "FARM_CLAIM_ID": "bigfoot", "TESTBED_CLAIM_DIR": str(self.t / "claims")}
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sig=sig):
+                (self.t / "pids").unlink(missing_ok=True)
+                self.put(hours=-1)
+                p = subprocess.Popen([sys.executable, "-B", str(CLAIM), "hold", A100, "--name", "a100", "--purpose", "p", "--backshot1",
+                                      str(self.t / "backshot1"), "--conf", "a100"], env=e, stderr=subprocess.DEVNULL)
+                try:
+                    end = time.time() + 30
+                    while not (self.t / "pids").exists() and time.time() < end:
+                        time.sleep(0.05)
+                    pids = [int(x) for x in (self.t / "pids").read_text().split()]
+                    p.send_signal(sig)
+                    self.assertEqual(p.wait(timeout=20), -sig)
+                finally:
+                    p.kill()
+                    p.wait()
+                self.assertTrue(all([self.gone(x) for x in pids]))
+                self.assertIsNone(other.poll())
+                self.assertEqual(self.the_claim()["machine_id"], "mac")
+
+    def test_the_probe_is_bounded(self):
+        """No answer in PROBE_LIMIT; or, once the testbed answered, no list of what runs there."""
+        loader = importlib.machinery.SourceFileLoader("bs1_claim", str(CLAIM))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("bs1_claim", loader))
+        loader.exec_module(mod)
+        self.assertEqual(mod.PROBE_LIMIT, 300)
+        mod.PROBE_LIMIT = 1
+        os.environ["T"] = str(self.t)
+        self.addCleanup(os.environ.pop, "T")
+        a = type("A", (), {"serial": A100, "name": "a100", "backshot1": str(self.t / "backshot1"), "conf": "a100"})
+        for first, state in (("", "unknown"), ("echo AT=host", "unlisted")):
+            with self.subTest(state=state):
+                self.slow(first)
+                t0 = time.time()
+                got, what = mod.Claim(None, a).job()
+                self.assertLess(time.time() - t0, 20)
+                self.assertEqual(got, state)
+                self.assertIn("in 1 s", what)
+                self.assertTrue(all([self.gone(int(x)) for x in (self.t / "pids").read_text().split()]))
 
     def test_held_by_another(self):
         """Refused whatever the record or the override says; the record goes."""
@@ -205,6 +314,7 @@ class Tool(Claims, unittest.TestCase):
         r = self.go("release")
         self.assertEqual(r.returncode, 2)
         self.assertIn("bs1-restore, pid 7", r.stderr)
+        self.assertEqual(r.stdout, "JOB=running\n")
         self.job("unknown")
         self.assertEqual(self.go("release", "--if-idle").returncode, 2)
         self.assertEqual((self.the_claim()["machine_id"], self.record().exists()), ("bigfoot", True))
@@ -213,7 +323,7 @@ class Tool(Claims, unittest.TestCase):
         self.assertEqual((self.the_claim(), self.record().exists()), (None, False))
         self.job("idle")
         self.ok(self.go("hold"))
-        self.ok(self.go("release", "--if-idle"))
+        self.assertEqual(self.ok(self.go("release", "--if-idle")).stdout, "JOB=idle\n")
         self.assertIsNone(self.the_claim())
         self.put()
         self.assertEqual(self.go("release").returncode, 2)
@@ -269,6 +379,11 @@ case $l in
 esac
 exec "$T/bin/ssh.tb" "$@"
 """
+
+
+# The job list's end: the connection lost (255), or what its shell made of it.
+CUT = SSH_JOB.replace("sh -s; exit; fi", 'sh -s | sed "$(cat "$T/keep")"; exit "$(cat "$T/rc")"; fi')
+assert CUT != SSH_JOB
 
 
 class Driver(Claims, TB.Case):
@@ -425,6 +540,59 @@ class Driver(Claims, TB.Case):
                 self.assertEqual([ln for ln in log if not ln.endswith("check") and "test ! -e" not in ln and not ln.endswith("job")], [])
                 self.assertEqual(self.the_claim()["machine_id"], "mac")
 
+    def cut(self, keep, rc):
+        """What of the list comes (a sed script), and ssh's exit."""
+        TB.exe(self.t / "bin/ssh", CUT)
+        (self.t / "keep").write_text(keep)
+        (self.t / "rc").write_text(str(rc))
+
+    def test_a_job_seen_before_the_connection_ended_runs(self):
+        self.put(hours=-1)
+        self.procs({12: ["sshd"], 345: self.RESTORE})
+        self.cut("/DONE/d", 255)
+        r, log = self.go("phase2", RUN)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("(bs1-restore, pid 345, on the installed system)", r.stderr)
+        self.assertFalse([ln for ln in log if "bs1-restore" in ln or "bs1-to-stick" in ln], log)
+        self.assertEqual(self.the_claim()["machine_id"], "mac")
+        r, _ = self.go("claim", "job")
+        self.assertEqual(r.stdout.splitlines()[:2], ["AT=host", "JOB=running"])
+
+    def test_the_connection_lost_with_nothing_seen(self):
+        self.put(hours=-1)
+        self.cut("d", 255)
+        r, _ = self.go("phase1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("COULDN'T BE CHECKED", r.stderr)
+        self.assertIn("the connection to the installed system ended", r.stderr)
+        self.assertEqual(self.the_claim()["machine_id"], "test")
+
+    def test_a_testbed_that_answers_but_cant_list(self):
+        for keep, rc in (("d", 1), ("d", 0), ("/DONE/d", 127)):
+            with self.subTest(rc=rc):
+                self.put(hours=-1)
+                self.cut(keep, rc)
+                r, log = self.go("phase1")
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn(f"the installed system answers, but its processes can't be listed (exit {rc})", r.stderr)
+                self.assertFalse([ln for ln in log if "bs1-backup" in ln], log)
+                self.assertEqual(self.the_claim()["machine_id"], "mac")
+
+    def test_cut_off_with_little_left(self):
+        """No erase is started that the claim wouldn't outlast; a cycle under way stops before its phase2, not after."""
+        self.for_a_cycle()
+        self.assertEqual(self.go("release-drive")[0].returncode, 0)
+        self.cut_off()
+        self.age_record(until=int(time.time()) + 200 * 60)
+        for args in (["phase2", RUN], ["cycle", RUN, "1", "--erase-serial", A100]):
+            r, log = self.go(*args)
+            self.assertEqual((r.returncode, log), (1, []))
+            self.assertIn("is good only until", r.stderr)
+        r, _ = self.go("release-drive")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r, _ = self.go("cycle", RUN, "1", "--erase-serial", A100, BS1_RESTORE_LIMIT="60")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_taking_over_an_idle_or_silent_testbed(self):
         self.put(hours=-1)
         r, _ = self.go("phase1")
@@ -444,7 +612,7 @@ class Driver(Claims, TB.Case):
         r, _ = self.go("claim", "release")
         self.assertEqual(r.returncode, 2)
         self.assertIn("pid 345", r.stderr)
-        self.procs({})
+        self.procs({12: ["sshd"]})
         r, _ = self.on("mac", "claim", "release")
         self.assertEqual(r.returncode, 2)
         r, _ = self.go("claim", "release")
@@ -469,6 +637,18 @@ class Job(unittest.TestCase):
         self.t = Path(tempfile.mkdtemp(prefix="bs1-job-"))
         self.addCleanup(shutil.rmtree, self.t, True)
 
+    def test_no_list_isnt_an_empty_one(self):
+        """/proc or ps that shows nothing: no DONE."""
+        (self.t / "proc/self").mkdir(parents=True)
+        (self.t / "proc/self/cmdline").write_text("")
+        (self.t / "proc/7").mkdir()
+        TB.exe(self.t / "uname", "#!/bin/sh\necho $OS\n")
+        TB.exe(self.t / "ps", "#!/bin/sh\nexit 0\n")
+        for os_ in ("Linux", "FreeBSD"):
+            r = subprocess.run(["sh", "-s", "--"], input=JOB_SH.replace("/proc/", f"{self.t}/proc/"), capture_output=True, text=True, timeout=60,
+                               env={**os.environ, "OS": os_, "PATH": f"{self.t}:{os.environ['PATH']}"})
+            self.assertEqual((r.returncode, r.stdout), (1, ""), os_)
+
     def run_(self, script=JOB_SH, **env):
         r = subprocess.run(["sh", "-s", "--"], input=script, capture_output=True, text=True, timeout=60, env={**os.environ, **env})
         self.assertEqual((r.returncode, r.stdout.splitlines()[-1]), (0, "DONE"), r.stderr)
@@ -481,7 +661,20 @@ class Job(unittest.TestCase):
                 4: (["bash", f"{d}/bs1-backup", "--preflight"], ""), 5: (["bash", f"{d}/bs1-restore", "--erase-serial", "S", "R"], "bs1-restore"),
                 6: (["sh", "-c", f'exec bash "$d/backshot1/bs1-verify" x'], ""), 7: (["bash", "/run/bs1-bootstrap/bs-k.run"], "bs-k.run"),
                 8: (["bash", "./kubuntu-bootstrap.sh", "S"], "kubuntu-bootstrap.sh"), 9: (["bash", f"{d}/bs1-zimaos", "backup"], "bs1-zimaos"),
-                10: (["bash", "-c", "y", "bs1-d7-bg", "/run/bs1-d7/rlib.sh"], "a bs1-d7 job"), 11: ([], "")}
+                10: (["bash", "-c", "y", "bs1-d7-bg", "/run/bs1-d7/rlib.sh"], "a bs1-d7 job"), 11: ([], ""),
+                # The drive's mount points aren't the script...
+                20: (["ntfs-3g", "/dev/sdb4", "/mnt/bs1-backup"], ""), 21: (["fsck.ext4", "/run/bs1-backup"], ""),
+                22: (["umount", "/var/mnt/bs1-backup"], ""), 23: (["mount.fuse", "/dev/sdb4", "/var/run/bs1-backup"], ""),
+                # ... which runs from wherever the drive is: Aeon's /run, ostree's /var/mnt, a desktop's mount, FreeBSD's bash;
+                30: (["bash", "/run/bs1-backup/backshot1/bs1-backup"], "bs1-backup"),
+                31: (["bash", "/var/mnt/bs1-backup/backshot1/bs1-backup"], "bs1-backup"),
+                32: (["bash", "/run/media/liveuser/bs1-x13/backshot1/bs1-backup"], "bs1-backup"),
+                33: (["/usr/local/bin/bash", "/media/BS1BSD/backshot1/bs1-backup"], "bs1-backup"),
+                # by hand, from its own directory; pushed.
+                34: (["bash", "bs1-backup"], "bs1-backup"), 35: (["bash", "./bs1-backup"], "bs1-backup"),
+                36: (["bash", "bs1-restore", "--erase-serial", "S", "R"], "bs1-restore"),
+                37: (["bash", "/run/bs1-nodrive.Ab12Cd/bs1-zimaos", "live"], "bs1-zimaos"),
+                38: (["bash", "kaos-bootstrap.sh", "S"], "kaos-bootstrap.sh")}
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux's /proc")
     def test_linux(self):

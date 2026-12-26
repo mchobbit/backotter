@@ -15,6 +15,8 @@ No testbed, no network."""
 
 import json
 import hashlib
+import importlib.machinery
+import importlib.util
 import os
 import re
 import shutil
@@ -518,7 +520,7 @@ class TestRun(Base):
                 # (Not claim job, bs1-claim's look at the testbed: it takes no lock.)
                 self.assertEqual(c["fd9"], None if c["step"] == "claim" else [st.st_dev, st.st_ino], c)
                 self.assertEqual(c["state"], str(self.rundir / lane / "bs1-state"))
-                self.assertEqual(c["limit"], None if c["step"] == "claim" else "90")
+                self.assertEqual(c["limit"], "90")     # (claim job too: bs1-claim counts by it)
         info = json.loads((self.rundir / "run.json").read_text())
         self.assertEqual(info["lanes"], ["x13", "a100"])
         self.assertEqual(set(info["tools_sha256"]), {"bko-holt", "rustic-bko"})
@@ -1102,7 +1104,7 @@ class TestClaim(Base):
         self.wait_done()
 
     def test_lost_meanwhile_starts_no_further_step(self):
-        """The user's --force elsewhere: the step under way ends; the next one that changes something waits.
+        """The user's --force elsewhere: the step under way ends; the next one that takes the lock waits.
         The wait isn't one of the row's numbered steps, so a later resume replays them as they were."""
         self.rules([{"step": "cycle", "has": "x-1", "times": 1, "until": "go"}])
         self.start(self.one())
@@ -1110,9 +1112,9 @@ class TestClaim(Base):
         self.theirs()
         (self.fake / "go").touch()
         self.wait_for(self.waits, what="WAIT-USER")
-        self.assertIn("B.phase1", self.journal_text().splitlines()[-1])
+        self.assertIn("B.hold", self.journal_text().splitlines()[-1])
         self.assertIn("mac-main", (self.rundir / "x13/WAIT-USER").read_text())
-        self.assertEqual(self.calls("x13", "phase1", ends=False), [])
+        self.assertEqual(self.calls("x13", "hold", ends=False) + self.calls("x13", "phase1", ends=False), [])
         self.claim_file().unlink()
         self.bs1all("continue", "x13", "go", check=0)
         self.assertIn("passed=1", self.wait_done())
@@ -1132,7 +1134,7 @@ class TestClaim(Base):
     def test_kept_under_an_installer(self):
         """Stopped between bootstrap --kexec and wait-install: the installer runs on, and nothing answers there."""
         rows = self.rows([kboot("bs-c", "g3")], lanes=("g3",))
-        self.rules([{"step": "bootstrap", "until": "stopped"}])
+        self.rules([{"step": "bootstrap", "until": "stopped"}, {"step": "claim", "skip": 1, "out": "JOB=idle\nWHAT=host"}])
         rid = self.start(rows)
         self.wait_for(lambda: self.calls("g3", "bootstrap", ends=False), what="bootstrap to start")
         self.bs1all("stop", check=0)
@@ -1142,6 +1144,196 @@ class TestClaim(Base):
         self.bs1all("resume", rid, check=0)
         self.assertIn("passed=1", self.wait_done())
         self.assertIsNone(self.the_claim(G3))
+
+    def stopped(self):
+        self.bs1all("stop", check=0)
+        self.wait_for(lambda: not (self.rundir / "pid").exists(), what="the driver to stop")
+        for p in self.rundir.glob("*/WAIT-USER"):       # left by a stop: the next one is the resume's
+            p.unlink()
+
+    def cut_off(self, off=True):
+        """Chopin unreachable, or back."""
+        a, b = self.tmp / "claims", self.tmp / "away"
+        if off:
+            a.rename(b)
+            a.write_text("")
+        else:
+            a.unlink()
+            b.rename(a)
+
+    def test_every_step_that_takes_the_lock_asks_for_the_claim(self):
+        """CLAIMED is backshot1's own list, no more and no less."""
+        text = (DRIVER.parent.parent / "backshot1").read_text()
+        m = re.search(r'^case \$\{1:-\} in\n(stage\|adopt\|[^)]*)\)\n.*?take_lock "\$@"', text, re.M | re.S)
+        loader = importlib.machinery.SourceFileLoader("bs1_all_driver", str(DRIVER))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("bs1_all_driver", loader))
+        loader.exec_module(mod)
+        self.assertEqual(mod.CLAIMED, set(m.group(1).replace("\\\n", "").split("|")))
+        self.assertLess(mod.MUTATING, mod.CLAIMED)
+
+    def test_lost_before_a_hold_and_a_verify(self):
+        """Steps a resume may run again, but not on another controller's testbed."""
+        self.rules([{"step": "wait-host", "times": 1, "until": "go"}, {"step": "hold", "times": 1, "until": "go2"}])
+        self.start(self.rows([lib("lib-x", "x13", "x-1", X13, unlock="attended", mode="steps", prompts=1)], lanes=("x13",)))
+        for at, go, held, label in (("wait-host", "go", "hold", "A.hold"), ("hold", "go2", "verify", "A.verify")):
+            self.wait_for(lambda at=at: self.calls("x13", at, ends=False), what=at)
+            self.theirs()
+            (self.fake / go).touch()
+            self.wait_for(self.waits, what="WAIT-USER")
+            self.assertIn(f" {label} WAIT-USER ", self.journal_text().splitlines()[-1])
+            self.assertEqual(self.calls("x13", held, ends=False), [])
+            self.claim_file().unlink()
+            self.bs1all("continue", "x13", "go", check=0)
+        self.assertIn("passed=1", self.wait_done())
+        self.assert_no_driver_errors()
+
+    def test_lost_under_an_installer(self):
+        self.rules([{"step": "bootstrap", "until": "go"}])
+        self.start(self.rows([kboot("bs-c", "g3")], lanes=("g3",)))
+        self.wait_for(lambda: self.calls("g3", "bootstrap", ends=False), what="bootstrap to start")
+        self.theirs(G3)
+        (self.fake / "go").touch()
+        self.wait_for(lambda: (self.rundir / "g3/WAIT-USER").exists(), what="WAIT-USER")
+        self.assertIn(" I.wait-install WAIT-USER ", self.journal_text().splitlines()[-1])
+        self.assertEqual(self.calls("g3", "wait-install", ends=False), [])
+
+    def test_lost_at_the_lanes_end(self):
+        """Under lane.end's drive-label: its hold off isn't started."""
+        self.rules([{"step": "drive-label", "skip": 2, "until": "go"}])     # (lane.start's, the row's)
+        self.start(self.one())
+        self.wait_for(lambda: len(self.calls("x13", "drive-label", ends=False)) == 3, what="lane.end's drive-label")
+        self.assertIn(" lane.end START ", self.journal_text().splitlines()[-1])
+        n = len(self.calls("x13", "hold", ends=False))
+        self.theirs()
+        (self.fake / "go").touch()
+        self.wait_for(self.waits, what="WAIT-USER")
+        self.bs1all("continue", "x13", "park", check=0)
+        self.wait_done()
+        self.assertEqual(len(self.calls("x13", "hold", ends=False)), n)
+        self.assertEqual(self.the_claim()["machine_id"], "mac")
+
+    def test_the_doubt_outlasts_a_stop_and_a_resume(self):
+        """A phase 1 that failed, its row parked: stop, resume and stop again, the testbed silent, and the claim
+        stays; only its own word that nothing runs ends the doubt."""
+        silent = {"step": "where", "out": "WHERE=none"}
+        self.rules([{"step": "phase1", "rc": 1, "times": 1, "out": "no phase1.exit"}, dict(silent, skip=1)])
+        rid = self.start(self.one(lib("lib-y", "x13", "y-1", X13)))
+        self.wait_for(self.waits, what="WAIT-USER")
+        self.stopped()
+        for _ in range(2):
+            self.assertEqual(self.the_claim()["machine_id"], "test")
+            self.assertIn("B.phase1", self.state("x13")["claim_doubt"])
+            self.rules([silent])
+            self.bs1all("resume", rid, check=0)
+            self.wait_for(self.waits, what="WAIT-USER")
+            self.stopped()
+        self.rules([silent, {"step": "claim", "out": "JOB=idle\nWHAT=host"}])
+        self.bs1all("resume", rid, check=0)
+        self.wait_for(self.waits, what="WAIT-USER")
+        self.stopped()
+        self.assertIsNone(self.the_claim())
+        self.assertIsNone(self.state("x13")["claim_doubt"])
+
+    def test_the_doubt_about_a_parked_installer(self):
+        """bootstrap --kexec passed, the wait for its installer didn't, the row is parked: as above."""
+        silent = {"step": "where", "out": "WHERE=none"}
+        self.rules([{"step": "wait-install", "rc": 1, "out": "no answer"}, dict(silent, skip=1)])
+        rid = self.start(self.rows([kboot("bs-c", "g3"), lib("lib-y", "g3", "y-1", G3)], lanes=("g3",)))
+        for _ in range(2):
+            self.wait_for(lambda: (self.rundir / "g3/WAIT-USER").exists(), what="WAIT-USER")
+            self.assertIn("bs-c", self.state("g3")["parked"])
+            self.stopped()
+            self.assertEqual(self.the_claim(G3)["machine_id"], "test")
+            self.assertTrue(self.state("g3")["claim_doubt"])
+            self.rules([silent])
+            self.bs1all("resume", rid, check=0)
+        self.wait_for(lambda: (self.rundir / "g3/WAIT-USER").exists(), what="WAIT-USER")
+
+    def test_a_killed_lanes_doubt(self):
+        """Killed in a cycle, resumed (the row is parked), stopped, twice: the claim stays."""
+        self.rules([{"step": "cycle", "has": "x-1", "times": 1, "until": "never"}])
+        rid = self.start(self.one(lib("lib-y", "x13", "y-1", X13)))
+        self.wait_for(lambda: (self.fake / "at-x13-cycle").exists(), what="the cycle")
+        for p in (self.rundir / "pid", self.rundir / "x13/pid"):
+            os.kill(int(p.read_text()), signal.SIGKILL)
+        (self.fake / "never").touch()
+        time.sleep(0.5)
+        self.rules([{"step": "where", "out": "WHERE=none"}])
+        for _ in range(2):
+            self.bs1all("resume", rid, check=0)
+            self.wait_for(self.waits, what="WAIT-USER")
+            self.stopped()
+            self.assertEqual(self.the_claim()["machine_id"], "test")
+            self.assertIn("interrupted", self.state("x13")["claim_doubt"])
+
+    def test_a_state_file_from_before_the_doubt(self):
+        self.rules([{"step": "where", "out": "WHERE=none"}])
+        rid = self.start(self.one())
+        self.wait_for(self.waits, what="WAIT-USER")
+        self.stopped()
+        p = self.rundir / "x13/state.json"
+        st = json.loads(p.read_text())
+        del st["claim_doubt"]
+        p.write_text(json.dumps(st))
+        self.rules([])
+        self.bs1all("resume", rid, check=0)
+        self.assertIn("passed=1", self.wait_done())
+        self.assertIsNone(self.the_claim())
+        self.assert_no_driver_errors()
+
+    def test_the_refresher_outlives_an_error(self):
+        """claim.log can't be written, then rows.json can't be read, then the journal can't be written either: said
+        where it can be, and once they are back the claim is refreshed on."""
+        self.env["BS1_CLAIM_EVERY"] = "0.3"
+        self.rules([{"step": "where", "times": 1, "out": "WHERE=none"}])
+        self.start(self.one())
+        self.wait_for(self.waits, what="WAIT-USER")
+
+        def refreshed():
+            n = len(self.history())
+            self.wait_for(lambda: len(self.history()) >= n + 2, what="two refreshes")
+
+        def said(words):
+            self.wait_for(lambda: len([l for l in self.jlines() if l[2:4] == ("lane.claim", "FAIL") and words in l[4]]) >= 2,
+                          what=f"{words!r}, twice")
+
+        refreshed()
+        log, rows, j = self.rundir / "x13/claim.log", self.rundir / "rows.json", self.rundir / "journal"
+        log.unlink(missing_ok=True)
+        log.mkdir()
+        self.cut_off()
+        said("wasn't refreshed")
+        self.cut_off(False)
+        log.rmdir()
+        refreshed()
+        rows.rename(self.rundir / "rows.away")
+        said("FileNotFoundError")
+        j.rename(self.rundir / "journal.away")
+        j.mkdir()
+        time.sleep(1)
+        j.rmdir()
+        (self.rundir / "journal.away").rename(j)
+        (self.rundir / "rows.away").rename(rows)
+        refreshed()
+        self.assertNotIn("Exception in thread", self.driver_log())
+        self.bs1all("continue", "x13", "go", check=0)
+        self.assertIn("passed=1", self.wait_done())
+
+    def test_unreachable_with_little_left(self):
+        """Chopin gone, and less of the claim left than the next step needs: WAIT-USER, before the erase."""
+        self.rules([{"step": "drive-info", "times": 1, "until": "go"}])
+        self.start(self.one())
+        self.wait_for(lambda: (self.fake / "at-x13-drive-info").exists(), what="drive-info")
+        self.cut_off()
+        rec = self.locks / f"{X13}.claim"
+        rec.write_text(json.dumps(dict(json.loads(rec.read_text()), until=int(time.time()) + 200 * 60)))
+        (self.fake / "go").touch()
+        self.wait_for(self.waits, what="WAIT-USER")
+        self.assertIn("needs 210 min", (self.rundir / "x13/WAIT-USER").read_text())     # a lane's cycle: 90 + 120
+        self.assertEqual(self.calls("x13", "cycle", ends=False), [])
+        self.cut_off(False)
+        self.bs1all("continue", "x13", "go", check=0)
+        self.assertIn("passed=1", self.wait_done())
 
     def test_not_kept_for_a_testbed_that_is_only_off(self):
         self.start(self.one())      # (the fake answers claim job with neither)

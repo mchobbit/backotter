@@ -69,6 +69,14 @@ know nothing of each other.  What differs:
 - take refuses another machine's EXPIRED claim too, with exit 4, unless
   --takeover says that the testbed was looked at: a detached backup or
   restore of that machine's may still run there.  The claim stays as it was.
+- take and refresh never move this machine's own live claim's end earlier: a
+  step of another session may need it for longer than this one asks.
+- release is `backshot1 claim release`'s, which looks on the testbed for a
+  running backup or restore first; here it is refused (exit 2) but for the
+  user's --force, which removes this machine's own record of the claim too
+  (BS1_LOCK_DIR/SERIAL.claim: with it, a step would go on with the claim while
+  Chopin can't be asked).  Another machine's record it can't remove:
+  backshot1/README.md, "Testbeds", says what to do there first.
 - One call is bounded at 25 s.
 testvm/realworld/backshot1/bs1-claim is what backshot1, bs1-all and bs1-d7
 take it with, and keeps the rules for an unreachable Chopin.
@@ -172,6 +180,8 @@ def claim(keep):
          "expires_epoch": now + int(h * 3600), "expires": iso(now + int(h * 3600))}
     if testbed:
         c["testbed"] = testbed
+        if keep and exp > c["expires_epoch"]:   # our own live claim, never cut short
+            c.update({k: keep[k] for k in ("hours", "expires", "expires_epoch") if k in keep})
     write(c)
     return c
 
@@ -216,6 +226,8 @@ elif op == "release":
         out.update(claim=None, live=False, mine=False, said="released")
     else:
         out.update(rc=2, said="not yours: " + held())
+if testbed and out["live"]:
+    out["left"] = int(out["claim"]["expires_epoch"]) - now      # seconds
 print(json.dumps(out, sort_keys=True))
 '''
 
@@ -320,6 +332,15 @@ def request(op, owner="", purpose="", hours=DEFAULT_HOURS, force=False, testbed=
     return req
 
 
+def forget_record(serial):
+    """This machine's own record of a testbed's claim (backshot1/bs1-claim keeps it)."""
+    d = os.environ.get("BS1_LOCK_DIR") or os.path.join(os.path.expanduser("~"), "backotter-work", "backshot1-locks")
+    try:
+        os.unlink(os.path.join(d, serial + ".claim"))
+    except FileNotFoundError:
+        pass
+
+
 def main(argv=None):
     ap = Parser(prog="farm-claim", description="An advisory claim on the BackOtter test farm (one JSON file on Chopin).")
     ap.add_argument("op", choices=("take", "refresh", "release", "check", "show"))
@@ -347,6 +368,18 @@ def main(argv=None):
     except ValueError as e:
         print("farm-claim: --testbed: %s" % e, file=sys.stderr)
         return 3
+    if a.testbed is not None and a.op == "release":
+        if not a.force:
+            if not a.quiet:
+                print("farm-claim: a testbed's claim is given back by `backshot1 --on TESTBED claim release`, which looks for a "
+                      "backup or restore still running there first: nothing done (--force: the user only)", file=sys.stderr)
+            return 2
+        # First: should the answer get lost, no record must be left of a claim that is gone.
+        try:
+            forget_record(a.testbed)
+        except OSError as e:
+            print("farm-claim: can't remove this machine's own record of the claim (%s): nothing done" % e, file=sys.stderr)
+            return 3
     out, err = call(req) if a.testbed is None else call(req, TESTBED_TIMEOUT)
     if out is None:
         if not a.quiet:

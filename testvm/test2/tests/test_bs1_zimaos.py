@@ -2181,6 +2181,32 @@ class Restarts(Faked):
         self.assertEqual(self.steps(log)[-7:], ["rescue save-run", "rescue entry", "rescue reboot", "sleep 30", *self.GUARD])
         self.assertIn("warning: to-stick's \"BKO rescue\" boot entry may still be in thinkpad's firmware", r.stderr)
 
+    def lose_the_claim(self, at):
+        """The testbed's claim is another controller's from the first ssh command that has AT in it."""
+        (self.t / "theirs").write_text(json.dumps({"owner": "mac-main", "machine": "macbook", "machine_id": "mac", "purpose": "p",
+                                                   "expires": "SOON", "expires_epoch": int(time.time()) + 3600}))
+        M.exe(self.t / "bin/ssh", SSH.replace("\n", f'\ncase "$*" in *{at}*) cp "$T/theirs" "$T/claims/S/claim.json" ;; esac\n', 1))
+
+    def test_phase1_offline_asks_for_the_claim_before_the_backup(self):
+        self.switch("")
+        self.lose_the_claim("bs1-to-stick")
+        r, log = self.run_it("phase1-offline")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("the backup not started", r.stderr)
+        self.assertIn("mac-main", r.stderr)
+        self.assertIn("host to-stick", log)
+        self.assertFalse([x for x in log if x.startswith("rescue backup")], log)
+
+    def test_cycle_offline_asks_for_the_claim_before_each_round(self):
+        """Lost in round 1's last step: round 2's to-stick isn't started."""
+        self.switch("")
+        self.lose_the_claim("boot-check")
+        r, log = self.run_it("cycle-offline", "zimaos-1.8.1", "2", "--erase-serial", "S")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("round 2's to-stick not started", r.stderr)
+        self.assertEqual(log.count("host to-stick"), 1, log)
+        self.assertEqual(log.count("rescue phase2"), 1, log)
+
     def test_cycle_offline_rounds(self):
         for switch in ("", "yes"):
             with self.subTest(STICK_SWITCH=switch):

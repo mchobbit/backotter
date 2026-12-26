@@ -89,8 +89,10 @@
 #                                 controller's lock takes it too, on Chopin, for
 #                                 12 h, so that no other controller drives the
 #                                 testbed meanwhile
-#   backshot1 claim job           JOB=running|idle|unknown, whether a backup or
-#                                 restore runs on the testbed, and WHAT=...
+#   backshot1 claim job           JOB=running|idle|unlisted|unknown, whether a
+#                                 backup or restore runs on the testbed
+#                                 (unlisted: it answers, but can't say;
+#                                 unknown: no answer), and WHAT=...
 #
 #   backshot1 claim release       give the testbed's claim back before it runs
 #                                 out; not while a backup or restore is seen
@@ -561,11 +563,12 @@ bs1_claim() {
     local word=$1; shift
     python3 -B "$here/bs1-claim" "$word" "$INTERNAL_SERIAL" --name "$SOURCE_HOST" "$@" </dev/null 9>&-
 }
-# claim_hold: the claim taken, or this controller's own refreshed; else stop,
-# as bs1-claim said why.
+# claim_hold STEP [WHY]: the claim taken, or this controller's own refreshed,
+# for STEP, one of this script's words, about to start; else stop, as bs1-claim
+# said why.
 claim_hold() {
-    bs1_claim hold --purpose "$CLAIM_FOR" --backshot1 "$here/${0##*/}" --conf "$conf" ${CLAIM_LIMIT[@]+"${CLAIM_LIMIT[@]}"} ||
-        die "no claim on $SOURCE_HOST for this controller (above): ${1:-nothing done}"
+    bs1_claim hold --step "$1" --purpose "$CLAIM_FOR" --backshot1 "$here/${0##*/}" --conf "$conf" ${CLAIM_LIMIT[@]+"${CLAIM_LIMIT[@]}"} ||
+        die "no claim on $SOURCE_HOST for this controller (above): ${2:-nothing done}"
     CLAIM_NEXT=$((SECONDS + CLAIM_EVERY))
 }
 # take_claim WORDS...: after take_lock WORDS.  CLAIM_FOR, what the claim says
@@ -573,6 +576,7 @@ claim_hold() {
 # step's own --limit counts for the claim's length.
 take_claim() {
     [[ -n $LOCK_TAKEN ]] || return 0
+    local step=$1
     CLAIM_FOR="backshot1 $1${2:+ $2}"
     if [[ $1 == bootstrap || $1 == wait-install ]]; then
         while [[ $# -gt 1 && $1 != -- ]]; do
@@ -580,12 +584,12 @@ take_claim() {
             shift
         done
     fi
-    claim_hold
+    claim_hold "$step"
 }
-# claim_still WHAT: before each further step of a word that has several: the
-# claim is still ours, or WHAT isn't started.  Nothing to do in a call that
+# claim_still STEP WHAT: before each further step of a word that has several:
+# the claim is still ours, or WHAT isn't started.  Nothing to do in a call that
 # inherited the lock.
-claim_still() { [[ -z $CLAIM_NEXT ]] || claim_hold "$1 not started"; }
+claim_still() { [[ -z $CLAIM_NEXT ]] || claim_hold "$1" "$2 not started"; }
 # claim_tick: a refresh that is due.  One that fails stops nothing: it is
 # tried again 10 min later.
 claim_tick() {
@@ -1543,13 +1547,21 @@ as_root_sh() {
 }
 # JOB_SH, by sh -s as root, on the installed system or the stick: a line
 # "RUNNING PID WHAT" for each BackShot1 backup, restore, bootstrap or D7 job
-# there, detached or not, then "DONE".  By the processes' arguments: a pid file
-# or a missing exit file outlives a killed one.  A plan or a preflight only
-# reads.  This script comes on stdin, so it never finds itself.
+# there, detached or not, then "DONE", or no DONE where they can't be listed.
+# By the processes' arguments: a pid file or a missing exit file outlives a
+# killed one.  The scripts run from the drive's backshot1/, wherever the drive is
+# mounted (a desktop's /run/media/..., ostree's /var/mnt), a pushed one from
+# /run/bs1-nodrive.*, and by hand from anywhere, so any path that ends in the
+# name counts, or the name alone; but not /mnt/bs1-backup and /run/bs1-backup,
+# the drive's own mount points (DRIVE), which a mount's helper or an fsck names.
+# A plan or a preflight only reads.  This script comes on stdin, so it never
+# finds itself.
 read -r -d '' JOB_SH <<'JOB_SH_EOF' || true
 what() {    # ARG: sets hit
     case $1 in
-    */bs1-backup|*/bs1-restore|*/bs1-zimaos|*/bs1-bootstrap/*.run|*/*-bootstrap.sh) hit=${1##*/} ;;
+    */mnt/bs1-backup|*/run/bs1-backup) ;;
+    bs1-backup|bs1-restore|bs1-zimaos|*/bs1-backup|*/bs1-restore|*/bs1-zimaos) hit=${1##*/} ;;
+    */bs1-bootstrap/*.run|*-bootstrap.sh) hit=${1##*/} ;;
     bs1-d7-bg) hit="a bs1-d7 job" ;;
     esac
 }
@@ -1560,19 +1572,20 @@ if [ "$(uname -s)" = Linux ]; then
         tr '\000' '\n' <"$p/cmdline"
         echo
     done 2>/dev/null | {
-        pid='' hit='' skip=''
+        pid='' hit='' skip='' any=''
         end() { [ -z "$hit" ] || [ -n "$skip" ] || echo "RUNNING $pid $hit"; }
         while IFS= read -r a; do
             case $a in
             "@pid "*) end; pid=${a#@pid } hit='' skip='' ;;
             --plan-only|--preflight) skip=1 ;;
-            *) [ -n "$hit" ] || what "$a" ;;
+            *) [ -z "$a" ] || any=1; [ -n "$hit" ] || what "$a" ;;
             esac
         done
         end
-    }
+        [ -n "$any" ]    # not one process with a name: they weren't read
+    } || exit 1
 else
-    l=$(ps -axww -o pid= -o args=) || exit 1
+    l=$(ps -axww -o pid= -o args=) && [ -n "$l" ] || exit 1
     set -f
     echo "$l" | while read -r pid a; do
         case " $a " in *" --plan-only "*|*" --preflight "*) continue ;; esac
@@ -1585,12 +1598,14 @@ else
 fi
 echo DONE
 JOB_SH_EOF
-# claim_job: `claim job`: JOB= and WHAT=.  Changes nothing; the stick is swept
-# for where this controller doesn't know its address (another one booted it).
-# A stick refuses a controller for up to 20 s (machine_check), so no answer is
-# asked again, twice.
+# claim_job: `claim job`: JOB= and WHAT= (AT= first, once something answers).
+# Changes nothing; the stick is swept for where this controller doesn't know its
+# address (another one booted it).  A stick refuses a controller for up to 20 s
+# (machine_check), so no answer is asked again, twice.  A job that was seen runs,
+# however the listing ended; with none seen, only a whole list says idle, and
+# only a lost connection (255, ssh's own) is no answer.
 claim_job() {
-    local at='' tries=0 out
+    local at='' tries=0 out rc=0 jobs
     while :; do
         if is_this_host "$HOST"; then at=host
         elif [[ -s $STATE/rescue-ip ]] && has_disk rescue 2>/dev/null; then at=rescue
@@ -1603,17 +1618,24 @@ claim_job() {
         echo "WHAT=neither $SOURCE_HOST's installed system nor its stick answers"
         return
     fi
-    if [[ -n $BSD && $at == rescue ]]; then out=$(on_rescue "mdo sh -s --" <<<"$JOB_SH") || out=
-    else out=$(as_root_sh "$at" <<<"$JOB_SH") || out=; fi
-    if [[ $(tail -n 1 <<<"$out") != DONE ]]; then
-        echo "JOB=unknown"
-        echo "WHAT=its processes can't be listed ($at)"
-    elif [[ $out == *RUNNING\ * ]]; then
+    echo "AT=$at"
+    if [[ -n $BSD && $at == rescue ]]; then out=$(on_rescue "mdo sh -s --" <<<"$JOB_SH") || rc=$?
+    else out=$(as_root_sh "$at" <<<"$JOB_SH") || rc=$?; fi
+    [[ $at == host ]] && at="the installed system" || at="the stick"
+    # In the C locale: no byte of a name stops tr or cut.
+    jobs=$(export LC_ALL=C; sed -n 's/^RUNNING \([0-9]*\) \(.*\)$/\2, pid \1/p' <<<"$out" | paste -sd ';' - | tr -cd '[:print:]' | cut -c1-200) || jobs="can't be named"
+    if grep -aq '^RUNNING ' <<<"$out"; then
         echo "JOB=running"
-        echo "WHAT=$(sed -n 's/^RUNNING \([0-9]*\) \(.*\)$/\2, pid \1/p' <<<"$out" | paste -sd ';' - | tr -cd '[:print:]' | cut -c1-200), on $([[ $at == host ]] && echo "the installed system" || echo "the stick")"
-    else
+        echo "WHAT=$jobs, on $at"
+    elif [[ $(tail -n 1 <<<"$out") == DONE ]]; then
         echo "JOB=idle"
         echo "WHAT=$at"
+    elif [[ $rc -eq 255 ]]; then
+        echo "JOB=unknown"
+        echo "WHAT=the connection to $at ended before its processes were listed"
+    else
+        echo "JOB=unlisted"
+        echo "WHAT=$at answers, but its processes can't be listed (exit $rc)"
     fi
 }
 # as_root WHERE CMD: CMD (POSIX sh, no single quote in it) as root there.
@@ -2472,7 +2494,7 @@ EOF
                 *) args=() ;;
             esac
             echo "--- round $i: $step"
-            claim_still "round $i's $step"
+            claim_still "$step" "round $i's $step"
             "$0" "$step" ${args[@]+"${args[@]}"} </dev/null || die "round $i of $count failed at $step"
         done
         echo "=== round $i of $count: PASS in $(( ($(date +%s) - start) / 60 )) min"
@@ -2975,7 +2997,7 @@ phase1-offline)
     machine_check rescue
     zimaos_flush
     echo "--- the backup: bs1-zimaos backup, on the stick"
-    claim_still "the backup"
+    claim_still phase1-offline "the backup"
     rc=0
     ( exec 9>&-; on_stick_drive "$ZIMAOS_BACKUP_TIMEOUT" bs1-zimaos backup ) <"$ZSTATE/live.txt" | tee "$ZSTATE/backup.out" 9>&- || rc=$?
     [[ $rc -eq 0 ]] || die "bs1-zimaos backup stopped (above); the stick is still up"
@@ -3076,7 +3098,7 @@ cycle-offline)
         echo "=== round $i of $count: ${run:-$name}"
         start=$(date +%s)
         echo "--- round $i: to-stick --no-drive"
-        claim_still "round $i's to-stick"
+        claim_still to-stick "round $i's to-stick"
         "$0" to-stick --no-drive </dev/null || die "round $i of $count failed at to-stick"
         if [[ -z $run ]]; then
             # The drive is readable only now, from the stick.
@@ -3100,7 +3122,7 @@ EOF
                 *) args=() ;;
             esac
             echo "--- round $i: $step"
-            claim_still "round $i's $step"
+            claim_still "$step" "round $i's $step"
             "$0" "$step" ${args[@]+"${args[@]}"} </dev/null || die "round $i of $count failed at $step"
         done
         echo "=== round $i of $count: PASS in $(( ($(date +%s) - start) / 60 )) min"

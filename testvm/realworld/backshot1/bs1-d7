@@ -330,7 +330,13 @@ take_lock() {
     [[ $rc -eq 0 ]] || die "can't lock $f (exit $rc)"
     : >"$f"
     echo "pid $$, \"bs1-d7 $WORD\", since $(date '+%Y-%m-%d %H:%M:%S')" >&9
-    claim_hold || refuse "no claim on g3 for this controller (above)"
+    # install: phase2 and what is around it, as a cycle; roundtrip: its backup
+    # first, by the two jobs' limits.
+    case $WORD:${FROM_VERIFY:-no} in
+    install:no) claim_hold --step cycle ;;
+    roundtrip:*) claim_hold --need 300 ;;
+    *) claim_hold ;;
+    esac || refuse "no claim on g3 for this controller (above)"
 }
 CLAIM_EVERY=${BS1_CLAIM_EVERY:-1800} CLAIM_NEXT=''    # seconds
 [[ $CLAIM_EVERY =~ ^[0-9]+$ ]] || usage_err "BS1_CLAIM_EVERY is seconds, not \"$CLAIM_EVERY\""
@@ -339,8 +345,10 @@ bs1_claim() {
     local word=$1; shift
     env -u BS1_HOST -u BS1_STATE python3 -B "$here/bs1-claim" "$word" "$INTERNAL" --name g3 "$@" </dev/null 9>&-
 }
+# claim_hold [--step WORD|--need MIN]: with what is about to start, as bs1-claim
+# asks more of the claim for a long one while Chopin can't be reached.
 claim_hold() {
-    bs1_claim hold --purpose "bs1-d7 $WORD${ROW:+ $ROW}" --backshot1 "$BS1" --conf "$CONF" || return 1
+    bs1_claim hold --purpose "bs1-d7 $WORD${ROW:+ $ROW}" --backshot1 "$BS1" --conf "$CONF" "$@" || return 1
     CLAIM_NEXT=$((SECONDS + CLAIM_EVERY))
 }
 # claim_tick: a refresh that is due; one that fails stops nothing.
@@ -2547,7 +2555,7 @@ install)
     name_the_row
     stage_key
     bs1 plan "$RUNNAME" </dev/null || die "plan failed"
-    claim_hold || die "g3's claim isn't this controller's (above): no phase2, the internal disk isn't wiped"
+    claim_hold --step phase2 || die "g3's claim isn't this controller's (above): no phase2, the internal disk isn't wiped"
     bs1 phase2 "$RUNNAME" </dev/null || die "phase2 failed: the internal disk may be wiped"
     # The drive's own key back before anything else reads the drive.
     unstage_key || die "the drive's own key isn't back after phase2 (above): bs1-d7 install $ROW again puts it back first"
@@ -2697,8 +2705,9 @@ roundtrip)
         for be in $bes; do grep -qF "\"$be\"" "$RUN/system.json" || { say "the backup's layout has no boot environment $be"; exit $EX_CHECK; }; done
         say "the backup has every boot environment: $(tr '\n' ' ' <<<"$bes")"
     fi
-    # C: the wipe, the restore.
-    claim_hold || die "g3's claim isn't this controller's (above): the internal disk isn't wiped"
+    # C: the wipe, the restore.  The claim must do for both: nothing asks for it
+    # again before the restore has ended (its two jobs' limits, 5 h).
+    claim_hold --need 330 || die "g3's claim isn't this controller's (above): the internal disk isn't wiped"
     rxo wipe.txt wipe "$INTERNAL" "$STICK" </dev/null || die "the wipe failed (above)"
     rxo p4w-before.txt p4_written "$STICK" </dev/null || die "partition 4's counters"
     job restore-dry 3600 stick_restore dry "$SNAP" "${KEYNAMES[0]}"

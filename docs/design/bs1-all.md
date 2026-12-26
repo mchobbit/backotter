@@ -765,7 +765,7 @@ found something missing; 2 usage.
 - `LANE/state.json` (temp and rename): `queue` (ids), `current` (`row`,
   `half`, `step`, `since`), `done` (id to halves passed and run names),
   `parked` (id to `step`, `log`, `at`, `reason`), `label_mode`,
-  `entries_baseline`, `where`; `LANE/journal`, the lane's own lines;
+  `entries_baseline`, `where`, `claim_doubt`; `LANE/journal`, the lane's own lines;
   `LANE/bs1-state/` (`BS1_STATE`); `LANE/logs/ROW/NN-STEP.log`, each
   step's whole output; `LANE/WAIT-USER` (the question, while waiting);
   `LANE/continue`; `LANE/pid`.
@@ -791,16 +791,20 @@ refused by the testbed's **claim** on Chopin (`bs1-claim`; README.md,
 - Refused at the start, it asks WAIT-USER, as for the lock (`retry` once it is
   settled, `park` ends the lane).
 - Refreshed every 30 min as long as the lane lives, also while it waits in
-  WAIT-USER for days. A refresh that fails is said (`lane.claim FAIL`) and
-  stops nothing.
-- Asked for again before each step that changes something. Lost (the user
-  forced it elsewhere), or Chopin unreachable for longer than the claim
-  lasts: WAIT-USER before that step, `park` parking the row.
+  WAIT-USER for days. A refresh that fails, whatever the reason, is said
+  (`lane.claim FAIL`), stops nothing and is tried again within 10 min.
+- Asked for again before each step that takes backshot1's own lock: more than
+  the steps a resume parks (`verify`, `hold` and `wait-install` too), and
+  lane.end's. Lost (the user forced it elsewhere), or Chopin unreachable with
+  less left of the claim than the step needs (README.md, "Testbeds"):
+  WAIT-USER before that step, `park` parking the row.
 - Released at the lane's end (done, stopped or ended by the user), unless a
-  backup or restore is seen running on the testbed; after a failed or
-  interrupted `phase1`, `phase2`, `cycle` or `bootstrap`, or with a kexec
-  installer not seen to end, only if the testbed answers that nothing runs.
-  Killed or crashed, the lane leaves it to run out (12 h).
+  backup or restore is seen running on the testbed, or it answers but can't
+  say. After a failed or interrupted `phase1`, `phase2`, `cycle`, `bootstrap`
+  or `wait-install`, or once a kexec installer was started, only if the
+  testbed answers that nothing runs. That doubt is `claim_doubt` in the lane's
+  state.json, so it outlasts stops and resumes; only that answer clears it.
+  Killed or crashed, the lane leaves the claim to run out (12 h).
 - What `bs1-claim` said is in `LANE/claim.log`.
 
 The loop:

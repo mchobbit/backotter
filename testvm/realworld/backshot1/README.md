@@ -249,23 +249,44 @@ at `wait-host`.  **Untested** on the machines.
   - It lasts 12 h from a step's start (longer for a step whose own limit is),
     is refreshed while a step polls and between a cycle's steps, and is
     **left when a driver ends**, since a detached backup or restore may
-    outlive it.  To hand a testbed over sooner: `backshot1 --on x13 claim
-    release` on the controller that has it (refused under another driver
-    there, and while a backup or restore is seen running on the testbed).
+    outlive it.  A refresh never makes it end earlier.  To hand a testbed over
+    sooner: `backshot1 --on x13 claim release` on the controller that has it
+    (refused under another driver there, while a backup or restore is seen
+    running on the testbed, and while the testbed answers but can't list its
+    processes).  `farm-claim release --testbed` refuses, and names that word.
     `backshot1 --on x13 claim show` says who has it.
   - Refused, a step has changed nothing; it names the holder, its machine,
     what for and until when.  The words that take no lock take no claim.
   - Another machine's claim that **ran out** is taken over only after a look
     at the testbed (`claim job`): refused while a BackShot1 backup, restore,
-    bootstrap or D7 job runs there.  A testbed that doesn't answer can't be
-    asked: the step says so, loudly, and goes on.  That is also what a kexec
-    installer at work looks like.
-  - **Chopin unreachable**: a step goes on, with a warning, while this
-    controller's own record (`SERIAL.claim`, beside the lock) says its claim
-    still holds; without one it is refused.  `BS1_IGNORE_CLAIM=1` goes on
-    all the same.  **It is the user's override alone**, as is forcing a live
-    claim (`testvm/ottergrind/farm-claim take|release --testbed SERIAL
-    --force`): a session never does either by itself.
+    bootstrap or D7 job runs there, and while the testbed answers but can't
+    list its processes.  A testbed that doesn't answer can't be asked: the
+    step says so, loudly, and goes on.  That is also what a kexec installer at
+    work looks like.
+  - **Chopin unreachable**: this controller goes by its own record of its
+    claim (`SERIAL.claim`, beside the lock).  A new step starts, with a
+    warning, only while the record is good for 2 h more, or for the step's own
+    limit where that is longer (300 min for `phase1` and `phase2`, 2 h more
+    for a `cycle`, a `bootstrap`'s `--limit`); else it is refused.
+    `wait-install` only waits, so it needs no such time.  A step already under
+    way is never stopped.  `BS1_IGNORE_CLAIM=1` goes on all the same.  **It is
+    the user's override alone**, as is forcing a live claim (next): a session
+    never does either by itself.
+  - **Forcing a live claim** (`testvm/ottergrind/farm-claim take|release
+    --testbed SERIAL --force`; the user alone).  The controller that loses it
+    learns of it only from Chopin: cut off from Chopin, it goes on by its own
+    record.  So **first, on the controller that is to lose it**:
+    1. End its drivers of that testbed: `bs1-all stop`, or Ctrl-C to a
+       `backshot1` or `bs1-d7`; and look that no backup or restore runs on
+       the testbed (`backshot1 --on x13 claim job`).
+    2. `backshot1 --on x13 claim release`.  If that passes, nothing needs
+       forcing.
+    3. If Chopin doesn't answer it there: `rm
+       ~/backotter-work/backshot1-locks/SERIAL.claim`.
+
+    Then force it from the other controller.  If the losing controller can't
+    be reached at all, keep it from being used until the time its claim ended
+    (`claim show` says when, before the force): its record ends with it.
   - What the claim **doesn't stop**: a checkout from before it (an older
     branch's `backshot1` knows only the lock), a bootstrap script or a
     `bko-stick-*` tool started by hand on the machine, and ssh.  Merge

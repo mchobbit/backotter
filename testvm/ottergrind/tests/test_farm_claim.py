@@ -123,10 +123,12 @@ class Testbed(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.farm = os.path.join(self.tmp.name, "farm-claim")
         self.dir = os.path.join(self.tmp.name, "testbed-claim")
+        self.locks = os.path.join(self.tmp.name, "locks")       # never the controller's own: release --force removes a record
+        os.mkdir(self.locks)
 
     def run_(self, *args, machine="m1", testbed=A, label=None, **env):
         e = dict(os.environ, FARM_CLAIM_HOST="local", FARM_CLAIM_DIR=self.farm, TESTBED_CLAIM_DIR=self.dir,
-                 FARM_CLAIM_ID=machine, **env)
+                 FARM_CLAIM_ID=machine, BS1_LOCK_DIR=self.locks, **env)
         e.pop("FARM_CLAIM_OWNER", None)
         if label:
             e["FARM_CLAIM_OWNER"] = label
@@ -147,7 +149,7 @@ class Testbed(unittest.TestCase):
         rc, out = self.run_("take", "--purpose", "phase2 x")
         self.assertEqual((rc, out["claim"]["testbed"], out["claim"]["machine_id"]), (0, self.A, "m1"))
         self.assertTrue(out["claim"]["owner"])          # no label: the host's name
-        for op in ("take", "refresh", "release", "check"):
+        for op in ("take", "refresh", "check"):
             rc, out = self.run_(op, machine="m2")
             self.assertEqual(rc, 2, op)
             self.assertIn("phase2 x", out["said"])
@@ -158,7 +160,7 @@ class Testbed(unittest.TestCase):
         rc, out = self.run_("take", label="two")
         self.assertEqual((rc, out["claim"]["owner"]), (0, "two"))
         self.assertEqual(self.run_("take", label="two", machine="m2")[0], 2)        # the label isn't enough
-        self.assertEqual(self.run_("release")[0], 0)
+        self.assertEqual(self.run_("release", "--force")[0], 0)
         self.assertEqual(self.run_("show")[1]["said"], "free")
 
     def test_expired(self):
@@ -179,13 +181,40 @@ class Testbed(unittest.TestCase):
     def test_force(self):
         self.run_("take")
         self.assertEqual(self.run_("take", "--force", machine="m2")[0], 0)
-        self.assertEqual(self.run_("release")[0], 2)
         self.assertEqual(self.run_("release", "--force")[0], 0)
+
+    def test_release_is_backshot1s(self):
+        """Refused, and pointed there; --force takes this machine's own record away too."""
+        rec, other = (os.path.join(self.locks, s + ".claim") for s in (self.A, self.B))
+        for p in (rec, other):
+            with open(p, "w"):
+                pass
+        self.run_("take")
+        self.assertEqual(self.run_("release"), (2, None))
+        self.assertIn("claim release", self.err)
+        self.assertTrue(self.run_("show")[1]["live"])
+        self.assertTrue(os.path.exists(rec))
+        self.assertEqual(self.run_("release", "--force")[0], 0)
+        self.assertEqual((self.run_("show")[1]["said"], os.path.exists(rec), os.path.exists(other)), ("free", False, True))
+
+    def test_never_cut_short(self):
+        """Ours, live: its end only moves on.  The farm's own claim is as it was."""
+        self.run_("take", "--hours", "20")
+        for args in (("refresh", "--hours", "2"), ("take", "--hours", "2")):
+            c = self.run_(*args)[1]
+            self.assertEqual(c["claim"]["hours"], 20, args)
+            self.assertGreater(c["claim"]["expires_epoch"], time.time() + 19 * 3600, args)
+            self.assertAlmostEqual(c["left"], 20 * 3600, delta=30)
+        self.assertEqual(self.run_("refresh", "--hours", "30")[1]["claim"]["hours"], 30)
+        self.assertEqual(self.run_("take", "--force", "--hours", "2", machine="m2")[1]["claim"]["hours"], 2)     # another's: anew
+        self.run_("take", "--hours", "20", testbed=None, label="a")
+        rc, out = self.run_("refresh", "--hours", "2", testbed=None, label="a")
+        self.assertEqual((out["claim"]["hours"], "left" in out), (2, False))
 
     def test_apart_from_the_farms(self):
         self.assertEqual(self.run_("take", testbed=None, label="a")[0], 0)
         self.assertEqual(self.run_("take", machine="m2")[0], 0)
-        self.assertEqual(self.run_("release", machine="m2")[0], 0)
+        self.assertEqual(self.run_("release", "--force", machine="m2")[0], 0)
         rc, out = self.run_("show", testbed=None)
         self.assertIn("held by a", out["said"])
         self.assertNotIn("testbed", out["claim"])

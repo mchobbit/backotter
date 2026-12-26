@@ -548,6 +548,42 @@ class Sweep_g3_only(Base):
         self.assertEqual(self.log(), [], "nothing ran")
 
 
+class ClaimBeforeTheErase(Base):
+    """The claim is asked for again before phase2 (install) and before the
+    wipe (roundtrip); once lost, neither is started.  Mixed into their own
+    set-ups below."""
+
+    def lose_the_claim(self, bs1_word=None, action=None, cut_off_with=None):
+        """g3's claim is another controller's as backshot1's BS1_WORD or the
+        library's ACTION runs; or Chopin is gone, CUT_OFF_WITH min left on the record."""
+        self.claim = self.t / "claims" / INTERNAL / "claim.json"
+        if cut_off_with is None:
+            (self.t / "theirs").write_text(json.dumps({"owner": "mac-main", "machine": "macbook", "machine_id": "mac", "purpose": "p",
+                                                       "expires": "SOON", "expires_epoch": int(time.time()) + 3600}))
+            do = f'cp "{self.t}/theirs" "{self.claim}"'
+        else:
+            rec = self.t / "locks" / f"{INTERNAL}.claim"
+            exe(self.t / "cut-off", f"""#!{sys.executable}
+import json, os, time
+p = {str(rec)!r}
+d = json.load(open(p))
+d["until"] = int(time.time()) + {cut_off_with} * 60
+json.dump(d, open(p, "w"))
+os.rename({str(self.t / "claims")!r}, {str(self.t / "claims.away")!r})
+open({str(self.t / "claims")!r}, "w").close()
+""")
+            do = f'"{self.t}/cut-off"'
+        if bs1_word:
+            b = self.t / "backshot1"
+            b.write_text(b.read_text().replace("case $1 in\nwhere)", f"case $1 in\n{bs1_word}) {do} ;;\nwhere)"))
+        else:
+            p = self.t / "ssh.py"
+            text = p.read_text()
+            hook = f'if action == {action!r}:\n    os.system({do!r})\n'
+            p.write_text(text.replace("cnt = os.path.join(", hook + "cnt = os.path.join(", 1))
+            self.assertNotEqual(text, p.read_text())
+
+
 class Order(Base):
     """Each step checks the marker of the one before; refusals change nothing."""
 
@@ -620,6 +656,24 @@ class InstallBase(Base):
 
     def install(self):
         return self.d7("install", "lib-debian13", "--erase-serial", INTERNAL)
+
+
+class InstallClaim(InstallBase, ClaimBeforeTheErase):
+    def test_lost_before_phase2(self):
+        self.lose_the_claim(bs1_word="plan")
+        r = self.install()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("no phase2, the internal disk isn't wiped", r.stderr)
+        self.assertIn("mac-main", r.stderr)
+        self.assertIn(f"bs1 plan {DEB_RUN}", self.log())
+        self.assertFalse([l for l in self.log() if l.startswith("bs1 phase2")])
+
+    def test_cut_off_with_less_left_than_phase2_takes(self):
+        self.lose_the_claim(bs1_word="plan", cut_off_with=290)
+        r = self.install()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("needs 300 min", r.stderr)
+        self.assertFalse([l for l in self.log() if l.startswith("bs1 phase2")])
 
 
 class Install(InstallBase):
@@ -2005,7 +2059,7 @@ class RefusalsInstall(InstallBase):
         self.assertEqual(self.key_files_left(), [])
 
 
-class Roundtrip(Base):
+class Roundtrip(ClaimBeforeTheErase):
     """roundtrip with every remote answer faked: the order of the steps, the
     key lent and taken back, BKOBACKUP's proof around the lend."""
 
@@ -2092,6 +2146,39 @@ class Roundtrip(Base):
             self.assertEqual((self.t / "stdin" / f"put_secret.{n}").read_bytes(), DRIVE_KEY)
         self.assertIsNone(self.mark("lent"), "the entry dropped, the marker gone")
         self.assertEqual(self.key_files_left(), [])
+
+    def test_the_claim_lost_before_the_wipe(self):
+        self.lose_the_claim(action="closed")
+        r = self.rt()
+        self.assertEqual(r.returncode, 1, r.stderr[-3000:])
+        self.assertIn("the internal disk isn't wiped", r.stderr)
+        self.assertIn("mac-main", r.stderr)
+        self.assertIn("closed", self.acts())
+        self.assertNotIn("wipe", self.acts())
+
+    def test_cut_off_before_the_wipe(self):
+        """Chopin gone: the wipe and the restore after it are started with time for both, or not at all; and
+        once wiped, nothing asks again."""
+        self.lose_the_claim(action="closed", cut_off_with=320)
+        r = self.rt()
+        self.assertEqual(r.returncode, 1, r.stderr[-3000:])
+        self.assertIn("needs 330 min", r.stderr)
+        self.assertNotIn("wipe", self.acts())
+
+    def test_cut_off_with_time_for_both(self):
+        self.lose_the_claim(action="closed", cut_off_with=340)
+        r = self.rt()
+        self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+        self.assertIn("wipe", self.acts())
+
+    def test_the_claim_is_refreshed_while_a_job_is_waited_for(self):
+        self.env["BS1_CLAIM_EVERY"] = "0"
+        r = self.rt()
+        self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+        hist = [l.split()[1] for l in (self.t / "claims" / INTERNAL / "history.log").read_text().splitlines()]
+        # Its own, one before the wipe, and one or more for each of the five jobs.
+        self.assertEqual(hist[0], "take")
+        self.assertGreaterEqual(hist.count("refresh"), 1 + 5)
 
     def test_key_test_fails(self):
         """The restored disk doesn't open with the drive's key: exit 3, no

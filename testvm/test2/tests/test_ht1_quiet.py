@@ -210,7 +210,7 @@ class Corpus(unittest.TestCase):
     KEY, NVRAM = "crypttab's key files as on the source", "the restored disk booted through the source's NVRAM entry"
     NO_DUMP = {"debian14": (KEY, NVRAM), "sparky": (KEY, NVRAM), "peppermint": (KEY,), "lubuntu2604": (NVRAM,), "tuxedo": (NVRAM,),
                "ultramarine45": (NVRAM,), "kubuntu2604": None, "rocky10-thinlvm": None, "gentoo-btrfs": None, "gentoo-uki": None,
-               "gentoo-luks": None, "gentoo-ugrd": None, "gentoo-sdboot": None}
+               "gentoo-luks": None, "gentoo-ugrd": None, "gentoo-sdboot": None, "mageia10-luks": None}
 
     def test_each_guest_is_in_the_rows_its_dump_asks_for(self):
         spec = json.loads((TESTS.parent / "holt/spec.json").read_text())["entries"]

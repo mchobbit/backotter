@@ -12633,7 +12633,7 @@ impl Builder<'_> {
                 format!("left out of the restore: {bko_why}")
             } else {
                 let twice_why = if below_twice {
-                    "what a filesystem mounted at two paths has at the one that doesn't hold its files (restored at the other), but not what is mounted below that, nor what only that shows"
+                    "what a filesystem mounted at two paths has at the one that doesn't hold its files (restored at the other), but not what is mounted below that, nor what the directory under it has"
                 } else {
                     "what a filesystem mounted at two paths has at the one that doesn't hold its files (restored at the other)"
                 };
@@ -15001,10 +15001,14 @@ impl Builder<'_> {
     /// What the dump couldn't read of each btrfs, for a tool that failed:
     /// a note for what the restore goes on without (the user, 2026-12-22),
     /// and for a default subvolume taken from the source's mounts; a problem
-    /// for one that isn't known where fstab mounts it.
+    /// for one that isn't known where fstab mounts it, and for a name that load
+    /// can't make a subvolume by.
     fn btrfs_unread(&mut self) {
-        use super::layout::{ASSUMED, default_unread, mounts_of_the_default};
+        use super::layout::{ASSUMED, default_unread, mounts_of_the_default, name_problems};
         use crate::report::{COMPRESSION_UNREAD, some_of};
+        for p in name_problems(&self.layout.v) {
+            self.problem_once(p);
+        }
         for fs in self.layout.arr(&["storage", "btrfs"]).to_vec() {
             let uuid = s(&fs, "uuid").unwrap_or_default();
             let top = fs.get("top_level");

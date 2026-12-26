@@ -327,20 +327,21 @@ pub fn grub_path(v: &Value, c: &Change, path: &str, relative: bool) -> Option<St
 }
 
 /// The options of a reformatted filesystem's fstab entry: the generic ones
-/// kept, the rest dropped (and returned).
+/// kept, the rest dropped (and returned).  What follows a quote that isn't closed
+/// mount doesn't read, but others may (systemd): kept as it is, at the end, if all
+/// of it is generic.
 pub fn generic_options(o: &str) -> (String, Vec<String>) {
     let (all, open) = split_options(o);
     let mut keep = Vec::new();
     let mut drop: Vec<String> = Vec::new();
-    for x in all.into_iter().filter(|x| !x.is_empty()) {
-        if GENERIC_OPTIONS.contains(&x) || x.starts_with("x-") || x.starts_with("comment=") {
-            keep.push(x.to_string());
-        } else {
-            drop.push(x.to_string());
-        }
+    let is_generic =
+        |x: &str| GENERIC_OPTIONS.contains(&x) || x.starts_with("x-") || x.starts_with("comment=");
+    let all = all.into_iter().map(|x| (x, is_generic(x)));
+    let open = open.map(|x| (x, x.split(',').all(is_generic)));
+    for (x, is_kept) in all.chain(open).filter(|(x, _)| !x.is_empty()) {
+        let to = if is_kept { &mut keep } else { &mut drop };
+        to.push(x.to_string());
     }
-    // (One whose quote isn't closed would take the options after it with it.)
-    drop.extend(open.map(str::to_string));
     (
         if keep.is_empty() {
             "defaults".to_string()
@@ -2418,15 +2419,21 @@ mod tests {
             )
         );
         assert_eq!(generic_options("subvol=@").0, "defaults");
-        // A comma in quotes; and a quote that isn't closed, which would hide the
-        // options after it.
-        assert_eq!(
-            generic_options("x-a=\"b,c\",subvol=\"/a,ro\",noatime,x-b=\"d,nofail"),
-            (
-                "x-a=\"b,c\",noatime".to_string(),
-                vec!["subvol=\"/a,ro\"".to_string(), "x-b=\"d,nofail".to_string()]
-            )
-        );
+        // A comma in quotes; and a quote that isn't closed, with what is after it.
+        for (open, is_kept) in [
+            ("x-b=\"d,nofail", true),
+            ("x-b=\"d,ro,discard=async", false),
+        ] {
+            let all = format!("x-a=\"b,c\",subvol=\"/a,ro\",noatime,{open}");
+            let mut kept = "x-a=\"b,c\",noatime".to_string();
+            let mut dropped = vec!["subvol=\"/a,ro\"".to_string()];
+            if is_kept {
+                kept = format!("{kept},{open}");
+            } else {
+                dropped.push(open.to_string());
+            }
+            assert_eq!(generic_options(&all), (kept, dropped));
+        }
         assert_eq!(kernel_version("6.18.60-1-lts"), Some((6, 18)));
         assert_eq!(package_version("1:1.47.2-3"), Some((1, 47)));
     }

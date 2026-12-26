@@ -4913,6 +4913,7 @@ pub fn build_with(
     crate::load::sizes::warn(sys, &out);
     for w in crate::load::layout::default_unread_warnings(&out)
         .into_iter()
+        .chain(crate::load::layout::name_problems(&out))
         .chain(crate::load::rawvol::dump_warnings(&out))
     {
         sys.warn_refused(w, None);

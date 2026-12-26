@@ -483,7 +483,10 @@ hand, then `--only boot`.
   the backup has there, and the others are to be restored by hand from one of
   `seen_at`, if the backup has that.  Not at /tmp, /var/tmp, /run, /dev, /proc or
   /sys, nor where only directories are below, nor for an overlay with layers in
-  that directory.  Where the backup is the system's own
+  that directory: those, and what else two mounts of one directory may show
+  differently for a mount that `mounts` doesn't list, are in `only_seen_at`
+  (since 2026-12-26; docs/design/holt-json.md).
+  Where the backup is the system's own
   partitions (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS,
   SteamOS), `dump` refuses (exit 3) when another disk is mounted over one of
   them: the backup would have that disk's files as the system's.  An fstab
@@ -771,7 +774,8 @@ subvolume the dump doesn't list, gets a note; a
 filesystem mounted whole at two paths is restored at the one that holds
 its files only, the other left out of the restore, but for what was mounted
 below it (`src/load/unlisted.rs`).  It isn't left out where something is
-mounted below it and the first may not show all its files.
+mounted below it and it may show anything that the first doesn't.  Where it is
+left out, the note names the places that only it showed, if any.
 A line of fstab at whose place nothing was mounted at the dump isn't mounted
 for the restore either (but `/`, an ESP and what the boot stage needs): what
 the backup has there goes into the filesystem below, and a note says so.

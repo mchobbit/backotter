@@ -3155,7 +3155,7 @@ fn claimed(v: &Value) -> Value {
 fn unrecorded(v: &Value) -> Value {
     let mut v = claimed(v);
     if let Some(Value::Obj(storage)) = v.at_mut(&["storage"]) {
-        storage.retain(|(k, _)| k != crate::covered::RECORDED);
+        storage.retain(|(k, _)| k != crate::covered::RECORDED && k != crate::covered::ONLY_SEEN_AT);
     }
     if let Some(Value::Arr(mounts)) = v.at_mut(&["storage", "mounts"]) {
         for m in mounts {

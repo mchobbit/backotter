@@ -407,6 +407,7 @@ fn mounted_twice_is_restored_once() {
 fn recorded(v: &mut Value) {
     let storage = v.at_mut(&["storage"]).unwrap();
     storage.put(covered::RECORDED, true);
+    storage.put(covered::ONLY_SEEN_AT, Vec::<Value>::new());
 }
 
 /// A FAT mounted by hand: the options of its source mount that decide the

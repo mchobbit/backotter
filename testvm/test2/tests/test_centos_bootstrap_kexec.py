@@ -160,7 +160,9 @@ echo "failed: ${{#fails[@]}}"
         (self.t / "nvram").write_text(NVRAM)
         r = subprocess.run([BASH, "-c", text], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
                            env={**os.environ, "BS1_KEXEC": "1", "BS1_HOST": "g3.local", "BS1_STATE": "/nonexistent", "BS1_CONF": "g3",
-                                "BS1_KEYS": "/nonexistent", "BS1_LOCK_DIR": "/nonexistent", **env})
+                                "BS1_KEYS": "/nonexistent", "BS1_LOCK_DIR": "/nonexistent",
+                                # Were they read, they would say so (the driver's world has its own).
+                                "FARM_CLAIM_HOST": "nowhere.invalid", "TESTBED_CLAIM_DIR": "/nonexistent", **env})
         return r
 
     ALL = ("drv_refusals\n((${#fails[@]})) || drv_install\n((${#fails[@]})) || drv_after\nvm_kill\n"
@@ -222,10 +224,12 @@ echo "failed: ${{#fails[@]}}"
                         'env -i "${DRV_ENV[@]}" ssh -o BatchMode=yes -i /k $x true </dev/null || echo "rc=$?"; done\n'
                         'env -i "${DRV_ENV[@]}" ping -c 1 192.168.68.1 || echo "ping=$?"; env -i "${DRV_ENV[@]}" scp a b:c || echo "scp=$?"')
         self.assertEqual(r.returncode, 0, r.stderr)
-        env = dict(x.split("=", 1) for x in r.stdout.splitlines() if x.startswith(("BS1_", "HOME=", "TMPDIR=")))
+        env = dict(x.split("=", 1) for x in r.stdout.splitlines() if x.startswith(("BS1_", "HOME=", "TMPDIR=", "FARM_CLAIM_", "TESTBED_CLAIM_")))
+        # The testbed's claim is in the run's directory, never on Chopin.
+        self.assertEqual((env.pop("FARM_CLAIM_HOST"), env.pop("FARM_CLAIM_ID")), ("local", "qemu"))
         self.assertEqual((env.pop("BS1_HOST"), env.pop("BS1_PREFIX"), env.pop("BS1_HOSTS_JSON"), env.pop("BS1_RESTORE_LIMIT")),
                          ("127.0.0.1", "127.0.0", "/dev/null", "90"))
-        self.assertEqual(set(env), {"BS1_KEYS", "BS1_STATE", "BS1_LOCK_DIR", "BS1_RUNS_DIR", "HOME", "TMPDIR"})
+        self.assertEqual(set(env), {"BS1_KEYS", "BS1_STATE", "BS1_LOCK_DIR", "BS1_RUNS_DIR", "HOME", "TMPDIR", "TESTBED_CLAIM_DIR"})
         for k, v in env.items():
             self.assertTrue(v.startswith(f"{self.w}/driver/"), (k, v))
         self.assertEqual((r.stdout.count("rc=255"), r.stdout.count("ping=1"), r.stdout.count("scp=255")), (4, 1, 1), r.stdout)

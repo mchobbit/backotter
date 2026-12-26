@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""bs1-claim: a testbed's claim across controllers (README.md, "Testbeds"),
+for backshot1, bs1-all and bs1-d7.
+
+backshot1's lock on a testbed (BS1_LOCK_DIR/SERIAL.lock) is one controller's:
+the Mac and Bigfoot don't see each other's.  The claim is one file per
+testbed on Chopin, kept by testvm/ottergrind/farm-claim --testbed SERIAL (its
+protocol, its history, its environment).  This has the rules around it.
+Whoever takes the local lock takes the claim next, while it has the lock.
+
+    bs1-claim hold    SERIAL --name NAME --purpose TEXT --backshot1 PATH --conf CONF
+                             [--limit MIN]
+                      take the claim, or refresh this controller's own.  Over
+                      another machine's expired one: only once the testbed was
+                      asked for a backup or restore still running there
+    bs1-claim refresh SERIAL --name NAME [--limit MIN]
+                      this controller's own, moved on; never taken from another
+    bs1-claim release SERIAL --name NAME --backshot1 PATH --conf CONF [--if-idle]
+                      not while a backup or restore is seen running there;
+                      --if-idle: nor when the testbed can't be asked
+    bs1-claim show    SERIAL --name NAME
+
+A claim lasts 12 h from its last hold or refresh, or longer where a step's
+own limit is (BS1_PHASE1_LIMIT, BS1_RESTORE_LIMIT, the ZimaOS timeouts,
+--limit; 2 h on top, 72 h at most), and is left to run out when a driver
+ends: a detached backup or restore may outlive it.
+
+BS1_LOCK_DIR/SERIAL.claim is this controller's own record of a claim it
+holds: until when, by its own clock, counted from before Chopin was asked.
+Chopin unreachable, that record is what a step goes on with, warning, until
+then; without it, hold fails.  Chopin's "held by another" always wins.
+BS1_IGNORE_CLAIM=1 is the user's override alone, never a session's own
+choice: go on without a claim when Chopin can't be reached.  It isn't one
+for a claim that is seen: that is farm-claim's --force, the user's too.
+
+It has nothing on stdout but show's lines; hold says nothing when all is well.
+Exit: 0 ours (or going on without Chopin, said why); 2 refused; 3 Chopin
+can't be reached, or bad arguments.  Linux and macOS, Python 3.8+, the
+standard library only.
+"""
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse  # noqa: E402
+import importlib.machinery  # noqa: E402
+import importlib.util  # noqa: E402
+import json  # noqa: E402
+import os  # noqa: E402
+import signal  # noqa: E402
+import subprocess  # noqa: E402
+import time  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+FARM_CLAIM = HERE.parent.parent / "ottergrind" / "farm-claim"
+LEASE_HOURS = 12.0
+LEASE_MAX = 72.0        # farm-claim's own
+MARGIN_MIN = 120        # over a step's own limit
+RECORD_MARGIN = 60      # seconds: the record ends before Chopin's claim does
+PROBE_LIMIT = 300       # seconds
+
+
+def farm_claim():
+    """testvm/ottergrind/farm-claim, as a module (it has no .py)."""
+    loader = importlib.machinery.SourceFileLoader("farm_claim", str(FARM_CLAIM))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("farm_claim", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def say(text):
+    print(f"bs1-claim: {text}", file=sys.stderr, flush=True)
+
+
+def local(t):
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))
+
+
+def lease(limits, env=os.environ):
+    """Hours: LEASE_HOURS, or MARGIN_MIN more than the longest limit a step here may have."""
+    mins = list(limits)
+    for name, per_min in (("BS1_PHASE1_LIMIT", 1), ("BS1_RESTORE_LIMIT", 1),
+                          ("BS1_ZIMAOS_BACKUP_TIMEOUT", 60), ("BS1_ZIMAOS_VERIFY_TIMEOUT", 60)):
+        v = env.get(name, "")
+        if v.isascii() and v.isdigit():     # anything else backshot1 refuses itself
+            mins.append(int(v) / per_min)
+    return min(LEASE_MAX, max([LEASE_HOURS] + [(m + MARGIN_MIN) / 60 for m in mins]))
+
+
+class Claim:
+    def __init__(self, fc, a):
+        self.fc, self.a, self.serial = fc, a, a.serial
+        self.name = f"{a.name} ({a.serial})"
+        d = os.environ.get("BS1_LOCK_DIR")
+        self.dir = Path(d) if d else Path.home() / "backotter-work" / "backshot1-locks"
+        self.record = self.dir / f"{a.serial}.claim"
+
+    # -- this controller's record
+    def note(self, before, hours, out):
+        c = out["claim"]
+        rec = {"machine_id": c.get("machine_id"), "at": int(before),
+               "until": int(before + hours * 3600) - RECORD_MARGIN, "expires": c.get("expires")}
+        tmp = self.dir / f".{self.serial}.claim.{os.getpid()}.tmp"
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(rec, sort_keys=True) + "\n")
+            os.replace(tmp, self.record)
+        except OSError as e:
+            say(f"can't write {self.record} ({e}): should Chopin stop answering, the next step will be refused")
+
+    def forget(self):
+        try:
+            self.record.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            say(f"can't remove {self.record}: {e}")
+
+    def noted(self):
+        """The record's end (this machine's clock) while it holds, else None."""
+        try:
+            rec = json.loads(self.record.read_text())
+            at, until = int(rec["at"]), int(rec["until"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        # A clock set back would make it last too long.
+        if rec.get("machine_id") != self.fc.machine_id() or not at <= time.time() < until:
+            return None
+        return until
+
+    # -- Chopin
+    def ask(self, op, **kw):
+        """(answer, None) or (None, why)."""
+        return self.fc.call(self.fc.request(op, os.environ.get("FARM_CLAIM_OWNER") or "", testbed=self.serial, **kw),
+                            self.fc.TESTBED_TIMEOUT)
+
+    def held(self, out):
+        """Not ours, for certain: the record goes."""
+        self.forget()
+        return out.get("said")
+
+    # -- the testbed
+    def job(self):
+        """("running"|"idle"|"unknown", what): backshot1 claim job, which changes nothing and takes no lock."""
+        cmd = [self.a.backshot1, "--on", self.a.conf, "claim", "job"]
+        try:
+            p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 start_new_session=True)
+        except OSError as e:
+            return "unknown", str(e)
+        try:
+            out, err = p.communicate(timeout=PROBE_LIMIT)
+        except BaseException as e:
+            try:
+                os.killpg(p.pid, signal.SIGTERM)    # its own session: only what it started
+            except OSError:
+                pass
+            if isinstance(e, subprocess.TimeoutExpired):
+                return "unknown", f"no answer in {PROBE_LIMIT} s"
+            raise
+        kv = dict(ln.split("=", 1) for ln in out.decode("utf-8", "replace").splitlines() if "=" in ln)
+        if p.returncode == 0 and kv.get("JOB") in ("running", "idle"):
+            return kv["JOB"], kv.get("WHAT", "?")
+        last = (err.decode("utf-8", "replace").strip().splitlines() or [f"exit {p.returncode}"])[-1]
+        return "unknown", kv.get("WHAT") or last
+
+    # -- the words
+    def hold(self):
+        hours = lease(self.a.limit)
+        purpose = "".join(c if c.isprintable() else " " for c in self.a.purpose)[:200]
+        before = time.time()
+        out, err = self.ask("take", purpose=purpose, hours=hours)
+        if out is not None and out.get("rc") == 4:
+            was = self.held(out)
+            state, what = self.job()
+            if state == "running":
+                say(f"{self.name}: another machine's claim ran out, but its backup or restore still runs on the testbed "
+                    f"({what}): not taken over. The claim: {was}")
+                return 2
+            if state == "unknown":
+                say(f"WARNING: {self.name}: taking over another machine's expired claim, and it COULDN'T BE CHECKED whether a "
+                    f"backup or restore still runs on the testbed, which doesn't answer ({what}). The claim: {was}")
+            else:
+                say(f"{self.name}: taking over another machine's expired claim; nothing runs on the testbed. The claim: {was}")
+            before = time.time()
+            out, err = self.ask("take", purpose=purpose, hours=hours, takeover=True)
+        if out is None:
+            return self.unreachable(err)
+        if out.get("rc") != 0:
+            more = " (BS1_IGNORE_CLAIM is for an unreachable Chopin, not for this)" if ignore() else ""
+            say(f"{self.name} is another controller's: {self.held(out)}{more}. Nothing done; it is free once released there "
+                f"(backshot1 claim release) or expired. Forcing it is the user's alone")
+            return 2
+        self.note(before, hours, out)
+        return 0
+
+    def unreachable(self, err):
+        until = self.noted()
+        if until is not None:
+            say(f"WARNING: Chopin can't be asked for {self.name}'s claim ({err}): going on with the one this controller took, "
+                f"good until {local(until)}")
+            return 0
+        if ignore():
+            for line in ("*" * 72, f"BS1_IGNORE_CLAIM=1, the user's override: going on with {self.name} WITHOUT A CLAIM.",
+                         f"Chopin can't be asked ({err}), so another controller may be using this testbed.", "*" * 72):
+                say(line)
+            return 0
+        say(f"Chopin can't be asked for {self.name}'s claim ({err}), and this controller has no live claim of its own on "
+            f"record: another controller may be using the testbed. Nothing done. (BS1_IGNORE_CLAIM=1 goes on without: "
+            f"the user's decision alone)")
+        return 3
+
+    def refresh(self):
+        hours = lease(self.a.limit)
+        before = time.time()
+        out, err = self.ask("refresh", hours=hours)
+        if out is None:
+            until = self.noted()
+            say(f"WARNING: {self.name}'s claim wasn't refreshed ({err}); " +
+                (f"this controller's is good until {local(until)}" if until else "this controller's HAS RUN OUT, or isn't on record"))
+            return 3
+        if out.get("rc") != 0:
+            say(f"WARNING: {self.name}'s claim ISN'T THIS CONTROLLER'S ANY MORE: {self.held(out)}. What runs now isn't stopped")
+            return 2
+        self.note(before, hours, out)
+        return 0
+
+    def release(self):
+        out, err = self.ask("show")
+        if out is not None and out.get("claim") is None and "broken" not in out.get("said", ""):
+            self.forget()
+            say(f"{self.name}: no claim to release")
+            return 0
+        if out is not None and not out.get("mine"):
+            say(f"{self.name}'s claim isn't this controller's to release: {self.held(out)}")
+            return 2
+        if out is not None:
+            state, what = self.job()
+            if state == "running":
+                say(f"{self.name}: a backup or restore runs on the testbed ({what}): the claim stays "
+                    f"(until {out['claim'].get('expires')}, unless refreshed)")
+                return 2
+            if state == "unknown" and self.a.if_idle:
+                say(f"{self.name}: the testbed can't be asked whether a backup or restore still runs there ({what}): the claim "
+                    f"stays until {out['claim'].get('expires')}")
+                return 2
+            if state == "unknown":
+                say(f"WARNING: {self.name}: the testbed doesn't answer ({what}), so it couldn't be checked whether a backup or "
+                    f"restore still runs there")
+            # Before it is asked: an answer that gets lost must not leave a record of a claim that is gone.
+            self.forget()
+            out, err = self.ask("release")
+        if out is None:
+            say(f"{self.name}'s claim wasn't released: Chopin can't be asked ({err}); it runs out by itself")
+            return 3
+        if out.get("rc") != 0:
+            say(f"{self.name}'s claim wasn't released: {out.get('said')}")
+            return 2
+        say(f"{self.name}'s claim is released")
+        return 0
+
+    def show(self):
+        out, err = self.ask("show")
+        until = self.noted()
+        rec = f"this controller's record: {'its claim, good until ' + local(until) if until else 'no live claim'}"
+        if out is None:
+            say(f"Chopin can't be asked for {self.name}'s claim ({err})")
+            print(rec)
+            return 3
+        whose = "" if not out.get("claim") else " (this controller's)" if out.get("mine") else " (another machine's)"
+        print(f"{self.name}: {out.get('said')}{whose} (now {out.get('now')})")
+        print(rec)
+        return 0
+
+
+def ignore():
+    return os.environ.get("BS1_IGNORE_CLAIM") == "1"
+
+
+def main(argv=None):
+    fc = farm_claim()
+    ap = fc.Parser(prog="bs1-claim", description="A BackShot1 testbed's claim across controllers.")
+    ap.add_argument("op", choices=("hold", "refresh", "release", "show"))
+    ap.add_argument("serial", help="the testbed's internal disk's")
+    ap.add_argument("--name", required=True, help="the testbed's name, for messages")
+    ap.add_argument("--purpose", default="", help="what the claim is for (hold)")
+    ap.add_argument("--limit", type=int, action="append", default=[], metavar="MIN", help="a step's own limit in minutes")
+    ap.add_argument("--backshot1", help="the backshot1 that asks the testbed (hold, release)")
+    ap.add_argument("--conf", help="the testbed's conf, as backshot1 --on takes it (hold, release)")
+    ap.add_argument("--if-idle", action="store_true", help="release only when the testbed says nothing runs")
+    a = ap.parse_args(argv)
+    if a.op in ("hold", "release") and not (a.backshot1 and a.conf):
+        ap.error(f"{a.op} needs --backshot1 and --conf")
+    if not fc.valid_serial(a.serial):
+        say(f"{a.serial!r} isn't a plain serial number: nothing done")
+        return 3
+    return getattr(Claim(fc, a), a.op)()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

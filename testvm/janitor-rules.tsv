@@ -46,6 +46,7 @@
 /bkoscratch/test2/cache	infra	-	keep	-
 /bkoscratch/test2/holt-bin	infra	-	keep	-
 /bkoscratch/test2/farm-claim	infra	-	keep	-	chopin	the farm claim (testvm/ottergrind/farm-claim)
+/bkoscratch/test2/testbed-claim	infra	-	keep	-	chopin	the BackShot1 testbeds' claims, a directory each (farm-claim --testbed)
 {HOME}/backotter-work/bs2all-wt	infra	-	keep	-	*	BS2_WT of BackShot2All
 {HOME}/backotter-work/bs2-wt	infra	-	keep	-
 {HOME}/backotter-work/bko-bin	infra	-	keep	-

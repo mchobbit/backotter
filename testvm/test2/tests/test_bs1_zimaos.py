@@ -1715,6 +1715,8 @@ class Faked(unittest.TestCase):
     def run_it(self, *args, **env):
         r = subprocess.run([BASH, str(DRIVER), *args], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
                            env={"PATH": f"{self.t}/bin:{os.environ['PATH']}", "T": str(self.t), "BS1_CONF": str(self.conf),
+                                # (The testbed's claim: here, never on Chopin.)
+                                "FARM_CLAIM_HOST": "local", "FARM_CLAIM_ID": "test", "TESTBED_CLAIM_DIR": str(self.t / "claims"),
                                 "BS1_KEYS": str(self.t / "keys"), "BS1_STATE": str(self.t / "state"), "HOME": str(self.t),
                                 "TMPDIR": str(self.t), "BS1_PREFIX": "192.0.2",
                                 # Byte order for the driver's globs (zimaos_flush's files): with no

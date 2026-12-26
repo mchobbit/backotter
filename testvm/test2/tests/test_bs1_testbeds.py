@@ -169,6 +169,8 @@ echo "entry $* with $(cd "$d" && echo *) $(grep -c '^INTERNAL_SERIAL=' "$d/bs1.c
     def env(self, conf=None, **env):
         e = {"PATH": f"{self.t}/bin:{os.environ['PATH']}", "T": str(self.t), "HOME": str(self.t), "RUN": RUN,
              "SLEEP": shutil.which("sleep"),
+             # The testbed's claim, here and never on Chopin.
+             "FARM_CLAIM_HOST": "local", "FARM_CLAIM_ID": "test", "TESTBED_CLAIM_DIR": str(self.t / "claims"),
              "BS1_KEYS": str(self.t / "keys"), "TMPDIR": str(self.t / "tmp"), "BS1_PREFIX": "192.0.2", **env}
         if conf is not NONE:
             e["BS1_CONF"] = conf or "a100"

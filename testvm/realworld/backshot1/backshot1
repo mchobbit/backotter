@@ -84,7 +84,17 @@
 #                                 BKO_HOLT_SHA256, RUSTIC_SHA256, STAGED
 #   backshot1 macs                MACS=..., the MACs the sweeps look for (the
 #                                 conf's alone: asks nothing, needs no network)
+#   backshot1 claim show          who has the testbed's claim (README.md,
+#                                 "Testbeds"): every step that takes the
+#                                 controller's lock takes it too, on Chopin, for
+#                                 12 h, so that no other controller drives the
+#                                 testbed meanwhile
+#   backshot1 claim job           JOB=running|idle|unknown, whether a backup or
+#                                 restore runs on the testbed, and WHAT=...
 #
+#   backshot1 claim release       give the testbed's claim back before it runs
+#                                 out; not while a backup or restore is seen
+#                                 running on it, nor under another driver here
 #   backshot1 drive-label mybig512|own|status
 #                                 with the testbed's own conf: relabel its drive
 #                                 mybig512 (and its key mybig512's), or back
@@ -504,7 +514,7 @@ ready_check() {
 }
 
 # take_lock WORDS...: one driver at a time for a testbed on this controller
-# (another controller's is not seen: README.md, "Testbeds").  flock on fd 9,
+# (another controller's is kept off by the claim, below).  flock on fd 9,
 # by Python, as macOS has no flock(1): the kernel lets go when the last process
 # holding fd 9 ends, however it ends, and this script's calls of itself
 # inherit it.  Not under BS1_STATE or TMPDIR, which sessions set apart.
@@ -535,9 +545,56 @@ take_lock() {
     [[ $rc -eq 0 ]] || die "can't lock $f (python3's flock, exit $rc): nothing done"
     : >"$f"
     echo "pid $$, \"backshot1 $*\" with ${conf##*/}, since $(date '+%Y-%m-%d %H:%M:%S'), from $PWD" >&9
+    LOCK_TAKEN=yes
+}
+# The testbed's claim across controllers, on Chopin (bs1-claim; README.md,
+# "Testbeds"): taken once this very process has taken the lock, never by a
+# call that inherited it, whose caller has the claim.  It is refreshed while a
+# step polls (sleep, below) and between the steps of cycle, cycle-offline and
+# phase1-offline (claim_still), and left to run out however this ends: a
+# detached backup or restore may outlive its driver.
+LOCK_TAKEN='' CLAIM_NEXT='' CLAIM_LIMIT=()
+CLAIM_EVERY=${BS1_CLAIM_EVERY:-1800}    # seconds between refreshes
+[[ $CLAIM_EVERY =~ ^[0-9]+$ ]] || die "BS1_CLAIM_EVERY is seconds, not \"$CLAIM_EVERY\""
+# bs1_claim WORD ARGS...: with neither the lock's fd 9 nor this one's stdin.
+bs1_claim() {
+    local word=$1; shift
+    python3 -B "$here/bs1-claim" "$word" "$INTERNAL_SERIAL" --name "$SOURCE_HOST" "$@" </dev/null 9>&-
+}
+# claim_hold: the claim taken, or this controller's own refreshed; else stop,
+# as bs1-claim said why.
+claim_hold() {
+    bs1_claim hold --purpose "$CLAIM_FOR" --backshot1 "$here/${0##*/}" --conf "$conf" ${CLAIM_LIMIT[@]+"${CLAIM_LIMIT[@]}"} ||
+        die "no claim on $SOURCE_HOST for this controller (above): ${1:-nothing done}"
+    CLAIM_NEXT=$((SECONDS + CLAIM_EVERY))
+}
+# take_claim WORDS...: after take_lock WORDS.  CLAIM_FOR, what the claim says
+# it is for: the step and the word after it, as the rest may be long; a
+# step's own --limit counts for the claim's length.
+take_claim() {
+    [[ -n $LOCK_TAKEN ]] || return 0
+    CLAIM_FOR="backshot1 $1${2:+ $2}"
+    if [[ $1 == bootstrap || $1 == wait-install ]]; then
+        while [[ $# -gt 1 && $1 != -- ]]; do
+            [[ $1 != --limit || ! $2 =~ ^[1-9][0-9]{0,5}$ ]] || CLAIM_LIMIT=(--limit "$2")
+            shift
+        done
+    fi
+    claim_hold
+}
+# claim_still WHAT: before each further step of a word that has several: the
+# claim is still ours, or WHAT isn't started.  Nothing to do in a call that
+# inherited the lock.
+claim_still() { [[ -z $CLAIM_NEXT ]] || claim_hold "$1 not started"; }
+# claim_tick: a refresh that is due.  One that fails stops nothing: it is
+# tried again 10 min later.
+claim_tick() {
+    [[ -n $CLAIM_NEXT && $SECONDS -ge $CLAIM_NEXT ]] || return 0
+    CLAIM_NEXT=$((SECONDS + CLAIM_EVERY))
+    bs1_claim refresh ${CLAIM_LIMIT[@]+"${CLAIM_LIMIT[@]}"} || CLAIM_NEXT=$((SECONDS + (CLAIM_EVERY < 600 ? CLAIM_EVERY : 600)))
 }
 # A sleep that outlives a killed driver must not keep the lock.
-sleep() { command sleep "$@" 9>&-; }
+sleep() { claim_tick; command sleep "$@" 9>&-; }
 
 # Sets d to the drive's mount point on the machine, mounting it if nothing
 # has: at /mnt/bs1-backup, or at /run/bs1-backup where that can't be made
@@ -1484,6 +1541,81 @@ as_root_sh() {
     local where=$1; shift
     if [[ $where == host ]]; then on_host "sh -s -- $*"; else on_rescue "sudo -n sh -s -- $*"; fi
 }
+# JOB_SH, by sh -s as root, on the installed system or the stick: a line
+# "RUNNING PID WHAT" for each BackShot1 backup, restore, bootstrap or D7 job
+# there, detached or not, then "DONE".  By the processes' arguments: a pid file
+# or a missing exit file outlives a killed one.  A plan or a preflight only
+# reads.  This script comes on stdin, so it never finds itself.
+read -r -d '' JOB_SH <<'JOB_SH_EOF' || true
+what() {    # ARG: sets hit
+    case $1 in
+    */bs1-backup|*/bs1-restore|*/bs1-zimaos|*/bs1-bootstrap/*.run|*/*-bootstrap.sh) hit=${1##*/} ;;
+    bs1-d7-bg) hit="a bs1-d7 job" ;;
+    esac
+}
+if [ "$(uname -s)" = Linux ]; then
+    [ -r /proc/self/cmdline ] || exit 1
+    for p in /proc/[0-9]*; do
+        echo "@pid ${p##*/}"
+        tr '\000' '\n' <"$p/cmdline"
+        echo
+    done 2>/dev/null | {
+        pid='' hit='' skip=''
+        end() { [ -z "$hit" ] || [ -n "$skip" ] || echo "RUNNING $pid $hit"; }
+        while IFS= read -r a; do
+            case $a in
+            "@pid "*) end; pid=${a#@pid } hit='' skip='' ;;
+            --plan-only|--preflight) skip=1 ;;
+            *) [ -n "$hit" ] || what "$a" ;;
+            esac
+        done
+        end
+    }
+else
+    l=$(ps -axww -o pid= -o args=) || exit 1
+    set -f
+    echo "$l" | while read -r pid a; do
+        case " $a " in *" --plan-only "*|*" --preflight "*) continue ;; esac
+        hit=''
+        for w in $a; do
+            what "$w"
+            [ -z "$hit" ] || { echo "RUNNING $pid $hit"; break; }
+        done
+    done
+fi
+echo DONE
+JOB_SH_EOF
+# claim_job: `claim job`: JOB= and WHAT=.  Changes nothing; the stick is swept
+# for where this controller doesn't know its address (another one booted it).
+# A stick refuses a controller for up to 20 s (machine_check), so no answer is
+# asked again, twice.
+claim_job() {
+    local at='' tries=0 out
+    while :; do
+        if is_this_host "$HOST"; then at=host
+        elif [[ -s $STATE/rescue-ip ]] && has_disk rescue 2>/dev/null; then at=rescue
+        elif rescue_up >/dev/null 2>&1; then at=rescue; fi
+        [[ -z $at ]] && (( ++tries <= 2 )) || break
+        sleep 20
+    done
+    if [[ -z $at ]]; then
+        echo "JOB=unknown"
+        echo "WHAT=neither $SOURCE_HOST's installed system nor its stick answers"
+        return
+    fi
+    if [[ -n $BSD && $at == rescue ]]; then out=$(on_rescue "mdo sh -s --" <<<"$JOB_SH") || out=
+    else out=$(as_root_sh "$at" <<<"$JOB_SH") || out=; fi
+    if [[ $(tail -n 1 <<<"$out") != DONE ]]; then
+        echo "JOB=unknown"
+        echo "WHAT=its processes can't be listed ($at)"
+    elif [[ $out == *RUNNING\ * ]]; then
+        echo "JOB=running"
+        echo "WHAT=$(sed -n 's/^RUNNING \([0-9]*\) \(.*\)$/\2, pid \1/p' <<<"$out" | paste -sd ';' - | tr -cd '[:print:]' | cut -c1-200), on $([[ $at == host ]] && echo "the installed system" || echo "the stick")"
+    else
+        echo "JOB=idle"
+        echo "WHAT=$at"
+    fi
+}
 # as_root WHERE CMD: CMD (POSIX sh, no single quote in it) as root there.
 # Standard input is CMD's.
 as_root() {
@@ -1828,11 +1960,20 @@ drive-guard|phase1-offline|verify-disk|boot-check|cycle-offline)
         ready_check
         echo "backshot1: testbed $SOURCE_HOST, internal disk $INTERNAL_SERIAL (${conf##*/}): $1" >&2
         take_lock "$@"
+        take_claim "$@"
         [[ $1 == reboot || $1 == bootstrap || $1 == wait-install ]] || find_host
     fi ;;
 list|plan|preflight|unlock|entries|drive-info|xcheck|drive-check) ready_check; find_host ;;
 where|find-host) find_host ;;
 find-rescue) [[ -s $STATE/net ]] || NO_SWEEP=1 find_host ;;
+claim)
+    case $#:${2:-} in
+    2:show) ;;
+    2:job) ready_check; find_host ;;
+    # Under the lock, so never the claim of another driver here; no claim is taken.
+    2:release) take_lock "$@" ;;
+    *) usage_err "usage: backshot1 claim show|job|release" ;;
+    esac ;;
 esac
 
 case ${1:-} in
@@ -2331,6 +2472,7 @@ EOF
                 *) args=() ;;
             esac
             echo "--- round $i: $step"
+            claim_still "round $i's $step"
             "$0" "$step" ${args[@]+"${args[@]}"} </dev/null || die "round $i of $count failed at $step"
         done
         echo "=== round $i of $count: PASS in $(( ($(date +%s) - start) / 60 )) min"
@@ -2407,6 +2549,13 @@ xcheck)
     on_host "$DRIVE; $STAGED; [ -e \"\$d/backshot1/bs1-xcheck\" ] || exit 99; exec $PY3 \"\$d/backshot1/bs1-xcheck\" $q" </dev/null || rc=$?
     [[ $rc -ne 99 ]] || die "the drive has no bs1-xcheck: stage first"
     exit "$rc"
+    ;;
+claim)
+    case $2 in
+    show) bs1_claim show ;;
+    job) claim_job ;;
+    release) bs1_claim release --backshot1 "$here/${0##*/}" --conf "$conf" ;;
+    esac
     ;;
 macs)
     [[ $# -eq 1 ]] || usage_err "usage: backshot1 macs"
@@ -2826,6 +2975,7 @@ phase1-offline)
     machine_check rescue
     zimaos_flush
     echo "--- the backup: bs1-zimaos backup, on the stick"
+    claim_still "the backup"
     rc=0
     ( exec 9>&-; on_stick_drive "$ZIMAOS_BACKUP_TIMEOUT" bs1-zimaos backup ) <"$ZSTATE/live.txt" | tee "$ZSTATE/backup.out" 9>&- || rc=$?
     [[ $rc -eq 0 ]] || die "bs1-zimaos backup stopped (above); the stick is still up"
@@ -2926,6 +3076,7 @@ cycle-offline)
         echo "=== round $i of $count: ${run:-$name}"
         start=$(date +%s)
         echo "--- round $i: to-stick --no-drive"
+        claim_still "round $i's to-stick"
         "$0" to-stick --no-drive </dev/null || die "round $i of $count failed at to-stick"
         if [[ -z $run ]]; then
             # The drive is readable only now, from the stick.
@@ -2949,6 +3100,7 @@ EOF
                 *) args=() ;;
             esac
             echo "--- round $i: $step"
+            claim_still "round $i's $step"
             "$0" "$step" ${args[@]+"${args[@]}"} </dev/null || die "round $i of $count failed at $step"
         done
         echo "=== round $i of $count: PASS in $(( ($(date +%s) - start) / 60 )) min"

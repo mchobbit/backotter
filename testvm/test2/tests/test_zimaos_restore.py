@@ -735,7 +735,8 @@ class Bs1(unittest.TestCase):
     def test_driver_env(self):
         d = qfn("drv")
         for want in ('PATH="$BS1/bin:$PATH"', 'BS1_CONF="$BS1/qemu.conf"', 'BS1_KEYS="$BS1/keys"', 'BS1_STATE="$BS1/state"',
-                     "BS1_HOST=127.0.0.1", "BS1_PREFIX=127.0.0", 'BS1_LOCK_DIR="$BS1/lock"', 'BS1_RUNS_DIR="$BS1/saved"', 'TMPDIR="$BS1/tmp"', 'timeout -k 60 "${BS1_STEP_LIMIT:-10800}" "$DRIVER"',
+                     "BS1_HOST=127.0.0.1", "BS1_PREFIX=127.0.0", 'BS1_LOCK_DIR="$BS1/lock"', 'BS1_RUNS_DIR="$BS1/saved"',
+                     "FARM_CLAIM_HOST=local", 'TESTBED_CLAIM_DIR="$BS1/claims"', 'TMPDIR="$BS1/tmp"', 'timeout -k 60 "${BS1_STEP_LIMIT:-10800}" "$DRIVER"',
                      "</dev/null"):
             self.assertIn(want, d)
         # Each knob is the driver's own.

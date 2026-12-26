@@ -13,6 +13,8 @@ controllers").
                                           this machine, any label (sync-hosts.sh)
     farm-claim show                       the claim as it stands
     (every command: [--json] [--quiet])
+    farm-claim take|refresh|release|check|show --testbed SERIAL ...
+                                          one BackShot1 testbed's claim (below)
 
 The claim is one JSON file on Chopin, /bkoscratch/test2/farm-claim/claim.json:
 owner, machine, user, purpose, started, refreshed, expires (UTC, Chopin's
@@ -54,8 +56,26 @@ Where:  FARM_CLAIM_HOST (default chopin: its ssh destination from
 testvm/hosts.json), FARM_CLAIM_SSH (an ssh destination that wins, e.g. an
 alias from ~/.ssh/config), FARM_CLAIM_DIR (default /bkoscratch/test2/farm-claim).
 FARM_CLAIM_HOST=local runs on this machine (tests).
+
+--testbed SERIAL: the claim on one BackShot1 testbed (the machine whose
+internal disk is SERIAL), in place of the farm's: the same protocol, in a
+directory of its own, /bkoscratch/test2/testbed-claim/SERIAL (TESTBED_CLAIM_DIR
+in place of testbed-claim's path; FARM_CLAIM_DIR isn't read).  The two kinds
+know nothing of each other.  What differs:
+- Ours is the machine id ALONE: the sessions of one controller share its
+  testbed claims (backshot1's local lock separates them), whatever their
+  labels.  The label only says who: --owner, else FARM_CLAIM_OWNER, else
+  this machine's short name.
+- take refuses another machine's EXPIRED claim too, with exit 4, unless
+  --takeover says that the testbed was looked at: a detached backup or
+  restore of that machine's may still run there.  The claim stays as it was.
+- One call is bounded at 25 s.
+testvm/realworld/backshot1/bs1-claim is what backshot1, bs1-all and bs1-d7
+take it with, and keeps the rules for an unreachable Chopin.
+
 Exit: 0 done; 2 refused (another owner's claim, not yours, or a broken
-claim.json); 3 error (ssh failed, bad arguments).  Linux and macOS, Python
+claim.json); 3 error (ssh failed, bad arguments); 4 (--testbed) another
+machine's expired claim, see --takeover.  Linux and macOS, Python
 3.8+, stdlib only.
 """
 
@@ -63,6 +83,7 @@ import argparse
 import getpass
 import json
 import os
+import re
 import shlex
 import socket
 import subprocess
@@ -71,6 +92,10 @@ import uuid
 
 DEFAULT_DIR = "/bkoscratch/test2/farm-claim"
 DEFAULT_HOURS = 8.0
+TESTBED_DIR = "/bkoscratch/test2/testbed-claim"
+TESTBED_TIMEOUT = 25    # seconds
+# A testbed's serial names its directory: a plain word, never a path, "." or "..".
+SERIAL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}")
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=15"]
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -111,6 +136,9 @@ mine = same_label and not clash
 # check with no owner: any claim this machine took (its sessions share one checkout)
 this_machine = bool(cur) and not bad and bool(cur.get("machine_id")) and cur.get("machine_id") == req.get("machine_id")
 op, force = req["op"], req.get("force")
+testbed = req.get("testbed")
+if testbed:     # the machine alone, never the label
+    clash, mine = False, this_machine
 out = {"now": iso(now), "claim": cur, "live": live, "mine": mine, "rc": 0, "said": ""}
 
 def hist(what, c):
@@ -142,6 +170,8 @@ def claim(keep):
          "started_epoch": (keep or {}).get("started_epoch") or now,
          "refreshed": iso(now), "hours": h,
          "expires_epoch": now + int(h * 3600), "expires": iso(now + int(h * 3600))}
+    if testbed:
+        c["testbed"] = testbed
     write(c)
     return c
 
@@ -159,13 +189,20 @@ elif op == "check":
 elif op == "take":
     if live and not mine and not force:
         out.update(rc=2, said=held())
+    elif testbed and cur and not mine and not force and not req.get("takeover"):
+        out.update(rc=4, said="expired, was " + held() + " [another machine's: look on the testbed for a detached "
+                                                         "backup or restore first, then --takeover]")
     else:
         c = claim(cur if (live and mine) else None)
-        hist("FORCED take over %s" % (cur or {}).get("owner") if (live and not mine) else ("refresh" if (live and mine) else "take"), c)
+        what = "FORCED take over %s" % (cur or {}).get("owner") if (live and not mine) else ("refresh" if (live and mine) else "take")
+        if testbed and cur and not live and not mine:
+            what = "take over the expired claim of %s@%s" % (cur.get("owner"), cur.get("machine"))
+        hist(what, c)
         out.update(claim=c, live=True, mine=True, said="taken until %s" % c["expires"])
 elif op == "refresh":
     if not mine:
-        out.update(rc=2, said=(held() if (live or clash) else "no claim of %s to refresh" % req["owner"]))
+        out.update(rc=2, said=(held() if (live or clash) else "no claim of %s to refresh" % (
+            "this machine" if testbed else req["owner"])))
     else:
         c = claim(cur if live else None)
         hist("refresh" if live else "retake", c)
@@ -214,7 +251,19 @@ def machine_id():
         tmp = "%s.tmp.%d" % (p, os.getpid())
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(v + "\n")
-        os.replace(tmp, p)
+        try:
+            os.link(tmp, p)     # never over one that another process made meanwhile
+        except FileExistsError:
+            with open(p, encoding="utf-8") as f:
+                other = f.read().strip()
+            if other:
+                os.unlink(tmp)
+                return other
+            os.replace(tmp, p)
+        except OSError:         # no hard links here
+            os.replace(tmp, p)
+        else:
+            os.unlink(tmp)
     except OSError as e:
         print("farm-claim: cannot keep the machine id in %s: %s" % (p, e), file=sys.stderr)
     return v
@@ -250,6 +299,27 @@ def call(req, timeout=60):
         return None, "unreadable answer: %r" % p.stdout[-200:]
 
 
+def short_host():
+    return socket.gethostname().split(".")[0]
+
+
+def valid_serial(s):
+    return isinstance(s, str) and SERIAL_RE.fullmatch(s) is not None
+
+
+def request(op, owner="", purpose="", hours=DEFAULT_HOURS, force=False, testbed=None, takeover=False):
+    """What REMOTE is asked: the farm's claim, or with testbed that serial's."""
+    req = {"op": op, "owner": owner or "", "purpose": purpose, "hours": hours, "force": force,
+           "machine": short_host(), "machine_id": machine_id(), "user": getpass.getuser(),
+           "dir": os.environ.get("FARM_CLAIM_DIR") or DEFAULT_DIR}
+    if testbed is not None:
+        if not valid_serial(testbed):
+            raise ValueError("%r isn't a plain serial number" % (testbed,))
+        req.update(testbed=testbed, takeover=takeover, owner=owner or short_host(),
+                   dir=os.path.join(os.environ.get("TESTBED_CLAIM_DIR") or TESTBED_DIR, testbed))
+    return req
+
+
 def main(argv=None):
     ap = Parser(prog="farm-claim", description="An advisory claim on the BackOtter test farm (one JSON file on Chopin).")
     ap.add_argument("op", choices=("take", "refresh", "release", "check", "show"))
@@ -257,19 +327,27 @@ def main(argv=None):
     ap.add_argument("--purpose", default="", help="what the claim is for (take)")
     ap.add_argument("--hours", type=float, default=DEFAULT_HOURS, help="lifetime from now (take, refresh; default %(default)s)")
     ap.add_argument("--force", action="store_true", help="the user only: over another owner's claim")
+    ap.add_argument("--testbed", metavar="SERIAL", help="the claim on the BackShot1 testbed with this internal disk, not the farm's")
+    ap.add_argument("--takeover", action="store_true",
+                    help="with --testbed, take: over another machine's expired claim, the testbed looked at")
     ap.add_argument("--json", action="store_true", help="print the answer as JSON")
     ap.add_argument("--quiet", action="store_true", help="print nothing; the exit code says it")
     a = ap.parse_args(argv)
-    if a.op not in ("show", "check") and not a.owner:
+    if a.takeover and (a.testbed is None or a.op != "take"):
+        print("farm-claim: --takeover goes with take --testbed", file=sys.stderr)
+        return 3
+    if a.testbed is None and a.op not in ("show", "check") and not a.owner:
         print("farm-claim: --owner (or FARM_CLAIM_OWNER) is needed for %s" % a.op, file=sys.stderr)
         return 3
     if not (0 < a.hours <= 72):
         print("farm-claim: --hours must be over 0 and at most 72", file=sys.stderr)
         return 3
-    req = {"op": a.op, "owner": a.owner or "", "purpose": a.purpose, "hours": a.hours, "force": a.force,
-           "machine": socket.gethostname().split(".")[0], "machine_id": machine_id(), "user": getpass.getuser(),
-           "dir": os.environ.get("FARM_CLAIM_DIR") or DEFAULT_DIR}
-    out, err = call(req)
+    try:
+        req = request(a.op, a.owner, a.purpose, a.hours, a.force, a.testbed, a.takeover)
+    except ValueError as e:
+        print("farm-claim: --testbed: %s" % e, file=sys.stderr)
+        return 3
+    out, err = call(req) if a.testbed is None else call(req, TESTBED_TIMEOUT)
     if out is None:
         if not a.quiet:
             print("farm-claim: %s failed: %s" % (a.op, err), file=sys.stderr)

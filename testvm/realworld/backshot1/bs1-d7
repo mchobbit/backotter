@@ -151,17 +151,18 @@
 # Every step that writes to g3's disks names the serial it erases and checks
 # it on the machine.  Secrets (passphrases, passwords) go over SSH's stdin,
 # never in an argument.  Exit: 0 done; 1 a step failed; 2 usage; 3 refused,
-# nothing changed (a serial, a marker, the lock; no key here is the row's;
-# after a restore: the row's key doesn't open it, so it isn't lent); 4 the
-# lent key couldn't be taken back (bs1-d7 restore-label); 5 the drive holds
+# nothing changed (a serial, a marker, the lock, g3's claim; no key here is
+# the row's; after a restore: the row's key doesn't open it, so it isn't
+# lent); 4 the lent key couldn't be taken back (bs1-d7 restore-label); 5 the drive holds
 # a run not saved here; 6 a D7 check failed (writes, the manifests, the
 # snapshots).
 #
 # Environment (the tests' fakes): BS1_D7_DIR (BASE, ~/backotter-work/bs1-d7),
 # BS1_D7_BACKSHOT1, BS1_D7_SSH, BS1_D7_SLEEP (job polls, and the wait before
 # asking a refusing stick again: "SSH to g3" below), BS1_D7_IMG_SRC, BS1_KEYS,
-# BS1_RUNS_DIR, BS1_LOCK_DIR; on the remote side only (the tests run the
-# library here): BS1_D7_RPATH, BS1_D7_W, BS1_D7_SYS, BS1_D7_TMP, BS1_D7_LIB,
+# BS1_RUNS_DIR, BS1_LOCK_DIR, BS1_CLAIM_EVERY (seconds between the claim's
+# refreshes, 1800) and bs1-claim's own; on the remote side only (the tests
+# run the library here): BS1_D7_RPATH, BS1_D7_W, BS1_D7_SYS, BS1_D7_TMP, BS1_D7_LIB,
 # BS1_D7_CDROM.
 
 set -euo pipefail
@@ -315,6 +316,9 @@ except OSError as e:
     sys.exit(1 if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES) else 3)' "$1"
 }
 # The testbed's lock, backshot1's own file: its calls from here inherit fd 9.
+# Then g3's claim across controllers (bs1-claim; README.md, "Testbeds"), as
+# backshot1 takes it: refreshed while a job is waited for, and before each step
+# that erases the internal disk; left to run out however this ends.
 take_lock() {
     local dir=${BS1_LOCK_DIR:-$HOME/backotter-work/backshot1-locks} f rc=0
     mkdir -p "$dir" || die "can't make $dir"
@@ -326,6 +330,24 @@ take_lock() {
     [[ $rc -eq 0 ]] || die "can't lock $f (exit $rc)"
     : >"$f"
     echo "pid $$, \"bs1-d7 $WORD\", since $(date '+%Y-%m-%d %H:%M:%S')" >&9
+    claim_hold || refuse "no claim on g3 for this controller (above)"
+}
+CLAIM_EVERY=${BS1_CLAIM_EVERY:-1800} CLAIM_NEXT=''    # seconds
+[[ $CLAIM_EVERY =~ ^[0-9]+$ ]] || usage_err "BS1_CLAIM_EVERY is seconds, not \"$CLAIM_EVERY\""
+# bs1-claim WORD ARGS..., with neither the lock's fd 9 nor this one's stdin.
+bs1_claim() {
+    local word=$1; shift
+    env -u BS1_HOST -u BS1_STATE python3 -B "$here/bs1-claim" "$word" "$INTERNAL" --name g3 "$@" </dev/null 9>&-
+}
+claim_hold() {
+    bs1_claim hold --purpose "bs1-d7 $WORD${ROW:+ $ROW}" --backshot1 "$BS1" --conf "$CONF" || return 1
+    CLAIM_NEXT=$((SECONDS + CLAIM_EVERY))
+}
+# claim_tick: a refresh that is due; one that fails stops nothing.
+claim_tick() {
+    [[ -n $CLAIM_NEXT && $SECONDS -ge $CLAIM_NEXT ]] || return 0
+    CLAIM_NEXT=$((SECONDS + CLAIM_EVERY))
+    bs1_claim refresh || CLAIM_NEXT=$((SECONDS + (CLAIM_EVERY < 600 ? CLAIM_EVERY : 600)))
 }
 
 bs1() {
@@ -461,6 +483,7 @@ job() {
     shift 2
     rx bg "$name" "$@" </dev/null || die "can't start $name on g3"
     while :; do
+        claim_tick
         sleep "$SLEEP"
         t=$((t + SLEEP))
         if out=$(rx jobrc "$name" </dev/null 2>/dev/null); then
@@ -2524,6 +2547,7 @@ install)
     name_the_row
     stage_key
     bs1 plan "$RUNNAME" </dev/null || die "plan failed"
+    claim_hold || die "g3's claim isn't this controller's (above): no phase2, the internal disk isn't wiped"
     bs1 phase2 "$RUNNAME" </dev/null || die "phase2 failed: the internal disk may be wiped"
     # The drive's own key back before anything else reads the drive.
     unstage_key || die "the drive's own key isn't back after phase2 (above): bs1-d7 install $ROW again puts it back first"
@@ -2674,6 +2698,7 @@ roundtrip)
         say "the backup has every boot environment: $(tr '\n' ' ' <<<"$bes")"
     fi
     # C: the wipe, the restore.
+    claim_hold || die "g3's claim isn't this controller's (above): the internal disk isn't wiped"
     rxo wipe.txt wipe "$INTERNAL" "$STICK" </dev/null || die "the wipe failed (above)"
     rxo p4w-before.txt p4_written "$STICK" </dev/null || die "partition 4's counters"
     job restore-dry 3600 stick_restore dry "$SNAP" "${KEYNAMES[0]}"

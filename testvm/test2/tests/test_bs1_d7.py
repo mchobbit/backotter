@@ -233,6 +233,8 @@ class Base(unittest.TestCase):
         (rec / "layout.json").write_text('{"host": {"hostname": "thinkpad"}}')
         self.env = dict(os.environ, FAKE_T=str(self.t), BS1_D7_DIR=str(self.base), BS1_RUNS_DIR=str(self.runs),
                         BS1_KEYS=str(self.keys), BS1_LOCK_DIR=str(self.t / "locks"), BS1_D7_SLEEP="0",
+                        FARM_CLAIM_HOST="local", FARM_CLAIM_ID="test",      # never Chopin's
+                        TESTBED_CLAIM_DIR=str(self.t / "claims"),
                         BS1_D7_SSH=str(self.t / "ssh"), BS1_D7_BACKSHOT1=str(self.t / "backshot1"),
                         BS1_D7_IMG_SRC=str(self.t / "img"))
         self.env.pop("BS1_WAIT_HOST", None)
@@ -313,6 +315,50 @@ class Usage(Base):
         self.assertEqual(self.d7("install", "lib-debian13", "--full").returncode, 2)
         self.assertEqual(self.d7("save-drive", "--erase-serial", STICK).returncode, 2)
         self.assertEqual(self.d7("conf", "x").returncode, 2)
+
+
+class Claim(Base):
+    """g3's claim across controllers (bs1-claim), taken with the lock."""
+
+    def setUp(self):
+        super().setUp()
+        self.conf()
+        self.file = self.t / "claims" / INTERNAL / "claim.json"
+
+    def theirs(self, hours=1):
+        self.file.parent.mkdir(parents=True, exist_ok=True)
+        self.file.write_text(json.dumps({"owner": "mac-main", "machine": "macbook", "machine_id": "mac", "purpose": "backshot1 phase2",
+                                         "expires": "SOON", "expires_epoch": int(time.time() + hours * 3600)}))
+
+    def test_taken_and_left(self):
+        self.d7("save-drive")
+        c = json.loads(self.file.read_text())
+        self.assertEqual((c["machine_id"], c["purpose"], c["hours"]), ("test", "bs1-d7 save-drive", 12))
+
+    def test_refused_changes_nothing(self):
+        self.theirs()
+        for args in (("save-drive",), ("restore-label",)):
+            r = self.d7(*args)
+            self.assertEqual((r.returncode, self.log()), (3, []), r.stderr)
+            for w in ("mac-main", "macbook", "backshot1 phase2", "SOON", "nothing done"):
+                self.assertIn(w, r.stderr)
+
+    def test_an_expired_one_under_a_running_restore(self):
+        """Asked of g3 by its own conf's backshot1 (here the fake: JOB= from T/job)."""
+        self.theirs(hours=-1)
+        b = self.t / "backshot1"
+        b.write_text(b.read_text().replace("case $1 in\nwhere)", 'case $1 in\nclaim) cat "$FAKE_T/job" ;;\nwhere)'))
+        (self.t / "job").write_text("JOB=running\nWHAT=bs1-restore, pid 5, on the stick\n")
+        r = self.d7("save-drive")
+        self.assertEqual((r.returncode, self.log()), (3, ["bs1 claim job"]), r.stderr)
+        self.assertIn("bs1-restore, pid 5", r.stderr)
+        (self.t / "job").write_text("JOB=idle\nWHAT=host\n")
+        self.d7("save-drive")
+        self.assertEqual(json.loads(self.file.read_text())["machine_id"], "test")
+
+    def test_looking_takes_none(self):
+        self.d7("status")
+        self.assertFalse(self.file.exists())
 
 
 class Serials(Base):

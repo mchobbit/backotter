@@ -215,9 +215,10 @@ others:
 | `STAGE.unfinished` (`partition`, `assemble`, `format`) | as STAGE begins; `assemble`'s says too what of what it makes was open then, and the members of the arrays that hold what they held (below) | as it ends, or its first command failed and changed nothing; `assemble`'s and `format`'s also as `partition` begins, and where `left` goes | STAGE's row is "partly", and `--through` runs it again; `mount` is refused (not for `partition`'s) |
 | `emptied` | as `partition` ends, where a kept LUKS2 header is to go back | as `mount`, `restore`, `boot` or (with the tree mounted) `close` is reached, and as `partition` begins | `assemble` may clear that container |
 | `restore.started`, `restore.done` | as `restore` begins, and ends: the snapshot | as `partition` begins; the first also as `format` ends, the second as `assemble`, `format` or `restore` begins | whether the session's last copy is whole; `next` |
+| `snapshots.failed` | as `restore` ends, where btrfs snapshots are missing: the layout and the targets, and a line of JSON with the names; again as `close` ends after `boot`: they are due now | as `partition` or `restore` begins, and as `format` ends | the rows, `next` and the exit status (btrfs-snapshots.md, "When a snapshot fails") |
 | `boot.started`, `boot.done` | as `boot` begins, and ends: the session's last one, whose the first says | as `restore` begins (under `--json`, `partition` too) or `format` ends; the second also as `boot` begins | `boot`'s row; `next` |
 | `keys.done` | once `boot`'s key steps have run | as `partition`, `assemble` or `restore` begins | they aren't run again |
-| `kept.for` | as `boot` begins, and once `restore`'s copy has ended; as `partition` or `format` begins on the same disks: that it did | once `partition` or `format` has ended well on the same disks | whose the files are that `boot` puts back (below) |
+| `kept.for` | as `boot` begins, and once `restore`'s copy has ended (before any btrfs snapshot is made); as `partition` or `format` begins on the same disks: that it did | once `partition` or `format` has ended well on the same disks | whose the files are that `boot` puts back (below) |
 | `opened` | as `open` ends | as `partition` begins | `next` |
 | `partitioned.boot`, `format.began` (Haiku) | as `partition`, or `format`, begins and ends | the second as `partition` begins | whether the system restarted since; which disk it is; that what is in the partitions is older |
 
@@ -635,7 +636,9 @@ live on.
   one a snapshot of the one before it and restores only its changes, so they
   share their extents; quotas go on after them
   (docs/design/btrfs-snapshots.md; `--btrfs-snapshots copy` restores each in
-  full instead).  Timeshift's snapshots (`timeshift-btrfs/snapshots/NAME/@*`
+  full instead).  So does a snapshot with a mount of its own, which `restore`
+  then mounts.  One that fails is left out and named, and the run ends with 7,
+  but the live system is restored.  Timeshift's snapshots (`timeshift-btrfs/snapshots/NAME/@*`
   at the top level, where no mount reaches them: BigLinux,
   docs/design/biglinux.md) are outside the backup, so they are not made
   (an empty one would only be deleted by Timeshift as incomplete); the
@@ -1416,7 +1419,9 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
 Exit status: 0 done, 1 a stage failed, 2 bad arguments, 3 the layout isn't
 one load supports, 4 `plan` found problems (nothing written), or in text
 mode `format` or `restore` was refused as its turn came, after the stages
-before it had run (holt-json.md, "Exit statuses").
+before it had run, 7 the live system is restored, but some of its btrfs
+snapshots aren't (holt-json.md, "Exit statuses"; a script goes on to `--through
+close` after it).
 
 ## Safety
 

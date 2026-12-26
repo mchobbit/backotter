@@ -2310,3 +2310,149 @@ fn a_newline_in_the_name_of_a_subvolume() {
         assert!(!text(&b, Stage::Mount).contains("/srv/d"));
     }
 }
+
+/// A snapshot: its path, and what it is one of.
+type Of<'a> = (&'a str, &'a str);
+
+/// `dumped`, where SNAPSHOTS, each of a subvolume before it, are read-only ones.
+fn with_snapshots(
+    live: &[&str],
+    snapshots: &[Of<'_>],
+    fstab: &[Mounted<'_>],
+    by_hand: &[Mounted<'_>],
+) -> Value {
+    let all: Vec<&str> = { live.iter().copied() }
+        .chain(snapshots.iter().map(|x| x.0))
+        .collect();
+    let mut v = dumped(&all, fstab, by_hand);
+    let subs = v.at_mut(&["storage", "btrfs", "0", "subvolumes"]).unwrap();
+    let subs = subs.as_array_mut().unwrap();
+    let is = |s: &Value, path: &str| {
+        let its = s.get_str("path").unwrap();
+        its.strip_prefix("<FS_TREE>/").unwrap_or(its) == path
+    };
+    for (path, of) in snapshots {
+        let of = subs.iter().find(|s| is(s, of)).unwrap();
+        let of = of.get_str("uuid").unwrap().to_string();
+        let s = subs.iter_mut().find(|s| is(s, path)).unwrap();
+        s.put("parent_uuid", of);
+        s.put("readonly", true);
+    }
+    v
+}
+
+/// What B's snapshot steps make: of what, and fill from where in the backup.
+fn snapshots_made(b: &Built) -> Vec<(String, String, String)> {
+    let steps = |verb: &str| {
+        let its = b.stage(Stage::Restore).iter().map(|c| &c.argv);
+        let its = its.filter(|a| a.len() > 5 && a[1] == "btrfs-snapshot" && a[2] == verb);
+        its.cloned().collect::<Vec<_>>()
+    };
+    let of = |a: &[String], flag: &str| {
+        let at = a.iter().position(|x| x == flag);
+        at.map(|i| a[i + 1].clone()).unwrap_or_default()
+    };
+    let bases = steps("make");
+    let fills = steps("fill").into_iter();
+    let one = |a: Vec<String>| {
+        let base = bases.iter().find(|m| m[4] == a[4]);
+        let from = of(&a, "--from").replace("latest:", "");
+        (
+            a[4].clone(),
+            base.map_or(String::new(), |m| of(m, "--base")),
+            from,
+        )
+    };
+    fills.map(one).collect()
+}
+
+fn made(all: &[(&str, &str, &str)]) -> Vec<(String, String, String)> {
+    let own = |x: &(&str, &str, &str)| (x.0.to_string(), x.1.to_string(), x.2.to_string());
+    all.iter().map(own).collect()
+}
+
+/// A snapshot that is made as one, and was mounted at two places: filled once, from
+/// fstab's place, else the first; what the backup has at the other is left out.
+#[test]
+fn a_snapshot_at_two_places_is_made_once() {
+    let snap = ["@old", "@old, of may"];
+    for name in snap {
+        let of = [(name, "@data")];
+        for fstab in [
+            &[("/data", "@data"), ("/mnt/old", name)][..],
+            &[("/data", "@data"), ("/media/x", name)],
+            &[("/data", "@data")],
+        ] {
+            let hand = [("/mnt/a", name), ("/mnt/z", name)];
+            let by_hand = if fstab.len() == 1 {
+                &hand[..]
+            } else {
+                &hand[1..]
+            };
+            let first = fstab.get(1).map_or("/mnt/a", |x| x.0);
+            let b = planned(&with_snapshots(&["@data"], &of, fstab, by_hand));
+            assert_eq!(
+                snapshots_made(&b),
+                made(&[(name, "@data", first)]),
+                "{first}"
+            );
+            for at in [first, "/mnt/z"] {
+                assert_eq!(goes(&b, &format!("{at}/f")), None, "{at}");
+            }
+            assert_eq!(goes(&b, "/data/f"), Some("/@data/f".into()));
+            assert_eq!(times_made(&b, name), 0);
+        }
+    }
+}
+
+/// Each of a chain is made of the one before it, but the one that fstab needs of the
+/// live subvolume, first; and filled from its own place, whatever is in the names.
+#[test]
+fn a_chain_of_names_with_spaces_and_commas() {
+    let (one, two, three) = ("@s/a, b", "@s/a", "@s/a b,ro");
+    let v = with_snapshots(
+        &["@da ta,x", "@s"],
+        &[(one, "@da ta,x"), (two, one), (three, two)],
+        &[("/data", "@da ta,x"), ("/mnt/th ree", three)],
+        &[("/mnt/top", "")],
+    );
+    let b = planned(&v);
+    let its = [
+        (three, "@da ta,x", "/mnt/th ree"),
+        (one, "@da ta,x", "/mnt/top/@s/a, b"),
+        (two, one, "/mnt/top/@s/a"),
+    ];
+    let mut got = snapshots_made(&b);
+    got.sort();
+    let mut its = made(&its);
+    its.sort();
+    assert_eq!(got, its);
+    assert_eq!(goes(&b, "/data/f"), Some("/@da ta,x/f".into()));
+    for at in ["/mnt/th ree/f", "/mnt/top/@s/a/f", "/mnt/top/@da ta,x/f"] {
+        assert_eq!(goes(&b, at), None, "{at}");
+    }
+}
+
+/// A drive that was mounted in a snapshot gets its files.  In the first place the
+/// snapshot is a full copy, as the restore has to have it before the drive; in a
+/// second one that is left out, it is a snapshot all the same.
+#[test]
+fn a_drive_mounted_in_a_snapshot() {
+    let (data, old) = (("/data", "@data"), ("/mnt/old", "@old"));
+    let plan = |by_hand: &[Mounted<'_>]| {
+        planned(&with_snapshots(
+            &["@data"],
+            &[("@old", "@data")],
+            &[data, old],
+            by_hand,
+        ))
+    };
+    let b = plan(&[("/mnt/old/usb", DISK)]);
+    assert_eq!(snapshots_made(&b), []);
+    assert_eq!(goes(&b, "/mnt/old/f"), Some("/@old/f".into()));
+    assert_eq!(goes(&b, "/mnt/old/usb/f"), Some("/dev/sdq1/f".into()));
+    let b = plan(&[("/srv/b", "@old"), ("/srv/b/usb", DISK)]);
+    assert_eq!(snapshots_made(&b), made(&[("@old", "@data", "/mnt/old")]));
+    assert_eq!(goes(&b, "/srv/b/f"), None);
+    assert_eq!(goes(&b, "/srv/b/usb/f"), Some("/dev/sdq1/f".into()));
+}

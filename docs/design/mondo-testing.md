@@ -1291,11 +1291,19 @@ the right block size mke2fs's own number of blocks in a group is ordinary: eight
 byte of a block.
 
 **Known gaps** are in `judge.rs`, each with a reason, and one that no machine needs
-fails the tests: `GAPS` (6 kinds of value that nobody could notice, or that `load`
-works out itself), `NEVER` (what no backup has, so that it is always null) and
+fails the tests: `GAPS` (7 kinds of value that nobody could notice, that `load`
+works out itself, or that older dumps don't have), `NEVER` (what no backup has, so that it is
+always null or not there) and
 `NOTED` (labels, and names of partitions, that only a note tells of).  What an open
 point is about isn't a gap where the layout lacks a whole volume or segment, and a
 loader's size and the disk's boot program are never one.
+
+**What newer dumps say.**  Since 2026-12-19 a dump has `boot.package_db`.  A layout has it too,
+by the names in the backup, and it must be the dump's; only a dump without the key is a gap.
+Since 2026-12-24 a dump says with `storage.covered_by_recorded` that it looked for file systems
+that another mount hid.  Mondo's records can't tell that, so no layout may have the key: it is
+in `NEVER`, and `load` goes by the order of the mounts, as with an older dump.  A `covered_by`
+that a dump has at a mount still counts as a difference without a word.
 
 ### The judge of a cell
 

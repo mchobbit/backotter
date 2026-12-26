@@ -668,7 +668,7 @@ pub(super) fn named(now: &Said, path: &str, v: Option<&Value>, kind: &str) -> bo
 }
 
 /// Where a layout isn't as the machine was, whatever the day.
-pub(super) const GAPS: [Gap; 6] = [
+pub(super) const GAPS: [Gap; 7] = [
     (
         "/boot/kernels/installed/*",
         "0-rescue-",
@@ -690,6 +690,12 @@ pub(super) const GAPS: [Gap; 6] = [
         "",
         "who wrote LVM's file and when, not the group; which only `vgs` shows",
     ),
+    // Not where the dump has another one, or null: `fits`.
+    (
+        PACKAGE_DB,
+        "",
+        "whose list of packages it has a dump says only since 2026-12-19",
+    ),
     // Not of a loader: `fits`.
     (
         ON_ESP,
@@ -707,6 +713,7 @@ const ON_ESP: &str = "/boot/esps/*/contents/files/*/";
 /// LVM's own word for it is "Hint only".
 pub(super) const LVM_HINT: &str = "/storage/lvm/volume_groups/*/physical_volumes/*/device_hint";
 
+pub(super) const PACKAGE_DB: &str = "/boot/package_db";
 const FIRST_USABLE: &str = "/storage/disks/*/partition_table/first_usable_lba";
 
 /// Whether the entry E of a list of gaps is about C.
@@ -720,6 +727,7 @@ fn fits(e: &Gap, c: &Change) -> bool {
     };
     let number = |v: &Option<Value>| v.as_ref().and_then(Value::as_u64);
     let own = match e.0 {
+        PACKAGE_DB => c.old.is_none(),
         ON_ESP => !loader(),
         FIRST_USABLE => {
             // 48: those 6 counted in 512, where the log is gone (`in_sectors_of`).
@@ -818,7 +826,7 @@ fn nearly(c: &Change) -> bool {
 /// The kinds of value that a dump has and a layout never has, and why that is
 /// no difference in what is restored.  A short name for the longer paths:
 /// `short`.
-pub(super) const NEVER: [(&str, &str); 8] = [
+pub(super) const NEVER: [(&str, &str); 9] = [
     (
         "the same in other words, or a sum of what the layout has",
         "device/kind device/path device/size device/partitions device/logical_sector_size \
@@ -849,6 +857,11 @@ pub(super) const NEVER: [(&str, &str); 8] = [
          /boot/cmdline/storage/BOOT_IMAGE /boot/cmdline/storage/ro /boot/cmdline/storage/root \
          /boot/cmdline/storage/resume /boot/cmdline/storage/rd.lvm.lv content/inodes \
          /storage/swaps/*/priority /storage/sys_tz_minuteswest",
+    ),
+    (
+        "that the dump has looked for file systems that another mount hid.  Mondo's records \
+         can't tell whether one was hidden, so a layout must not say that none was",
+        "/storage/covered_by_recorded",
     ),
     (
         "which directories a backup of bko-holt's own would have",

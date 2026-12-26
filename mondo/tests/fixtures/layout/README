@@ -11,7 +11,8 @@ Each was made by
   bsdtar -xf BACKUP.iso -C MEDIUM
   python3 -I cut.py MEDIUM deb
 
-with bsdtar 3.7.4.  Never change what is in them by hand: the tests do that to
+with bsdtar 3.7.4, and on 2026-12-26 once more, for the names of the packages' databases
+and for grubenv.  Never change what is in them by hand: the tests do that to
 a copy in memory.
 
 Eight more are named as the test guests they are of.  They came with a dump of
@@ -40,7 +41,9 @@ which facts.sh doesn't look at.  Each was made by
 And eighteen of the whole system (docs/design/mondo-testing.md, "Stage 2" and "Stage 3").
 `layout` takes them all.  All but kali-old-kernel are the backups that were restored in the
 end, whose output the user approved, on 2026-12-24 that of stage 2 and on 2026-12-25 that of
-stage 3.  Each of these is what a `proven` row of ../../matrix.tsv goes by, as deb, ubuefi
+stage 3.  Only devuan6 is of a later backup of the same guest, of 2026-12-26, which was
+restored and judged since: its dump has `package_db` and `covered_by_recorded`, which those
+don't have.  Each of these is what a `proven` row of ../../matrix.tsv goes by, as deb, ubuefi
 and rlvm are.  Of stage 2:
 
   debian13-4kn      Debian 13, UEFI, a disk with sectors of 4096 bytes
@@ -88,7 +91,8 @@ the filter takes them only since then.  All others have those their system has.
             each, RAM disks and all, and the lines about what the backup was made of and
             what was left out
   names     the names the filter keeps, each after the last set that has it
-            (`-`: a big file)
+            (`-`: a big file).  Where dpkg and rpm have their databases only deb, ubuefi, rlvm
+            and devuan6 say: the filter takes these names since 2026-12-26
   below     how many names are below each directory that something was mounted
             on, and below /usr, /etc and /var
   bigs      the same of the files that are kept as big ones

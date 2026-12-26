@@ -12,7 +12,6 @@ ubuntu24-luks	2026-12-23
 ubuntu24-uefi	2026-12-23
 ubuntu26-raid	2026-12-23
 debian13-old	2026-12-24
-devuan6	2026-12-24
 kali	2026-12-24
 rocky10-old	2026-12-24
 ubuntu26-uefi	2026-12-24
@@ -29,3 +28,4 @@ fedora44	2026-12-25
 fedora44-uefi	2026-12-25
 mint22	2026-12-25
 zorin18	2026-12-25
+devuan6	2026-12-26

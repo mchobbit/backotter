@@ -4,7 +4,8 @@
 
 use super::gather::{Backup, fixture};
 use super::judge::{
-    Blocks, Change, Gap, LVM_HINT, Said, changes, in_sectors_of, judge, mute, named, says, value,
+    Blocks, Change, Gap, LVM_HINT, PACKAGE_DB, Said, changes, in_sectors_of, judge, mute, named,
+    says, value,
 };
 use super::logfile::{self, Log};
 use super::testing::{all_open, at, told};
@@ -79,7 +80,7 @@ const NOT_THERE: &[&str] = &["btrfs_lost", "mount_empty"];
 /// source is the only one that has the value, and what it says after the damage
 /// is as good as what it said before.  `unreadable`: that it can't be read is
 /// told in any case, only not what became of this value.
-const QUIET: [(&str, &str, &str); 42] = [
+const QUIET: [(&str, &str, &str); 44] = [
     (
         "missing file etc/initramfs-tools/conf.d/resume",
         "/boot/initramfs/resume",
@@ -90,6 +91,8 @@ const QUIET: [(&str, &str, &str); 42] = [
         "/boot/grub/default_grub/GRUB_DISTRIBUTOR",
         "a system without the file is no odd one, and the restored one has none either",
     ),
+    ("missing file var/lib/dpkg/status", PACKAGE_DB, NO_LIST),
+    ("missing file usr/lib/sysimage/rpm", PACKAGE_DB, NO_LIST),
     (ESP_EXTRA[0], ESP_FILES, NOT_NEEDED),
     (ESP_EXTRA[1], ESP_FILES, NOT_NEEDED),
     (ESP_EXTRA[2], ESP_FILES, NOT_NEEDED),
@@ -266,6 +269,7 @@ const QUIET: [(&str, &str, &str); 42] = [
     ("missing file etc/lvm/backup/", LVM_HINT, LVM_OLD_NAME),
     ("unreadable file etc/lvm/backup/", LVM_HINT, LVM_OLD_NAME),
 ];
+const NO_LIST: &str = "`load` asks it only of a list of packages, and no layout has one";
 const GRUB_ENV: &str = "/storage/disks/*/partitions/*/content/grub_env_block";
 const SWAPS: &str = "/storage/swaps/*";
 const VOLUME_UUID: &str = "/storage/dm_devices/*/content/uuid";

@@ -339,7 +339,7 @@ pub(crate) fn deb() -> Facts {
         "boot/grub/grub.cfg boot/vmlinuz-6.1.0-57-amd64 boot/vmlinuz-6.1.0-58-amd64 \
          usr/lib/modules/6.1.0-57-amd64 usr/lib/modules/6.1.0-58-amd64 usr/sbin/mkinitramfs \
          usr/share/initramfs-tools/hooks usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 \
-         var/lib/dpkg/info/initramfs-tools.md5sums",
+         var/lib/dpkg/info/initramfs-tools.md5sums var/lib/dpkg/status",
     );
     below(&mut f, "boot", 320);
     f
@@ -454,7 +454,7 @@ pub(crate) fn ubuefi() -> Facts {
         "boot/grub/grub.cfg boot/vmlinuz-6.8.0-139-generic boot/vmlinuz-6.8.0-149-generic \
          usr/lib/modules/6.8.0-139-generic usr/lib/modules/6.8.0-149-generic \
          usr/sbin/mkinitramfs usr/share/initramfs-tools/hooks etc/multipath.conf \
-         var/lib/dpkg/info/initramfs-tools.md5sums \
+         var/lib/dpkg/info/initramfs-tools.md5sums var/lib/dpkg/status \
          usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
     );
     below(&mut f, "boot/efi", 8);
@@ -600,7 +600,8 @@ pub(crate) fn rlvm() -> Facts {
          usr/lib/modules/6.12.0-211.73.1.el10_2.x86_64 \
          usr/lib/modules/6.12.0-264.25.1.el10_3.x86_64 \
          usr/lib/modules/6.12.0-55.12.1.el10_0.x86_64 usr/bin/dracut \
-         usr/lib/dracut/dracut-init.sh usr/lib64/ld-linux-x86-64.so.2",
+         usr/lib/dracut/dracut-init.sh usr/lib64/ld-linux-x86-64.so.2 \
+         usr/lib/sysimage/rpm var/lib/rpm",
     );
     below(&mut f, "boot", 330);
     f

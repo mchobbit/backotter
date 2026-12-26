@@ -335,13 +335,12 @@ only guards; the main machine's own farm-wide work (scheduled tasks
 included) should take the claim too (`farm-claim take --owner mac-main`) and
 release it after.
 
-**Merging the branch back** (on the main machine, or on Bigfoot in a clean
-worktree as CLAUDE.md "Two controllers" says; after the second machine's
-REPORT.md, when the user says so):
+**Merging the branch back** (on the main machine or Bigfoot, after the second
+machine's REPORT.md, when the user says so):
 1. `git fetch origin`; read `git log --oneline main..origin/og1/DATE` and
    the report.
-2. Under the commit lock, from the primary checkout on main (Bigfoot: from
-   its worktree at `origin/main`):
+2. Under the commit lock, from the primary checkout on main (on Bigfoot, from
+   a separate worktree at `origin/main`: CLAUDE.md, "Merging on Bigfoot"):
    `git merge --no-ff origin/og1/DATE` (no rebase: the branch is published).
    A conflict: resolve it only with the user, or `git merge --abort`.
 3. Retest: `t2 plan <Family> ... stale` per family and run what the merge

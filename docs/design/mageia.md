@@ -837,6 +837,38 @@ FAIL, so the 2026-12-09 PASS is not its current state:
   **unverified** until a PASS or an acceptance there.
 - `mageia10-luks`: no grade. No Test2 check has run on it.
 
+## What F18b registered (2026-12-26, M7)
+
+`mageia10-luks` has its test cells and is in Test2, held until its first runs.
+Nothing has booted the guest for this section: the code below ran only in
+local tests.
+
+- **SticTest1** (`testvm/stictest1/mageia10-luks`):
+  - `inner.sh` is a changed copy of mageia10's, so that mageia10's own PASS
+    stays valid. The scratch disk and each target have LUKS2 made with the
+    guest's header parameters, holding the ext4 /, and an ext4 /boot of its
+    own with the ESP inside it.
+  - `judge.py` runs mageia10's, unchanged, then judges LUKS2, /boot, and
+    `/etc/crypttab` with the dracut drop-in.
+  - One LIMIT is new: LUKS2's whole-disk needs, which are HoltTest1's.
+  - The ESP of this install has no `EFI/BOOT` directory, as far as its
+    build's records show. The check makes an empty one in the fixture then,
+    and `env.txt` says so.
+- **HoltTest:** family Obscure, UEFI, `console-boot.py` for the typed
+  passphrase. `ht1.sh` and `judge.py` needed no change: `ht1.sh` matches
+  `mageia*`, and `judge.py` goes by files.
+- **GuestTest2:** mageia10's rules, and D-B's two accepted failed units.
+  `check-manifests.py` made the spec name the BackShot1 scripts that
+  `mageia-bootstrap-qemu.sh` refers to, though a guest build stops before
+  them. So a change to one makes `guest:mageia10-luks` due.
+- **Estimates, not measured:** SticTest 400 s (RAM disk 6 GiB, memory 5),
+  HoltTest 480 s (D 8, M 4), GuestTest 1440 s.
+- **After the first HoltTest PASS:** add the corpus dump, put the measured peak
+  in `ram-sizes.tsv`, widen `ht_always`'s `mageia10` in `ht1.sh` to
+  `mageia10(-luks)?` if the run printed its line, then delete the line in
+  `holds.json`. (`ht1.sh` wasn't edited now: that makes every HoltTest cell
+  due.)
+
 ## Left for the Mac (2026-12-26)
 
 1. **`mageia10`'s guest cell.** Read the last two lines of the table above and
@@ -848,12 +880,18 @@ FAIL, so the 2026-12-09 PASS is not its current state:
      `mdmonitor` failed.
    - `vm-update --try` passed on czerny the same day, by hand
      (`/bkoscratch/mga-try`).
-   - cinqcent's cache links it as `i254d26360c85e319`, which suggests that it
-     was published. Check the store.
-   - Nothing recorded this until now. Still open: M7-6 (`bs1-qemu.py
-     --nic-slot2 --luks-typed --luks-off`; no record was found), F18b
-     (SticTest1, HoltTest1, the golden plan; the ledger has no such rows) and
-     its registration in Test2.
+   - It is published in vm-store as `i254d26360c85e319`, and linked on all six
+     hosts.
+   - Still open: M7-6 (`bs1-qemu.py --nic-slot2 --luks-typed --luks-off`; no
+     record was found), and the first runs of its test cells, which are
+     registered and held ("What F18b registered"). Under the farm claim, from
+     a synced head:
+
+     ```
+     T2_UNHOLD=mageia10-luks testvm/test2/t2 HoltTest2 mageia10-luks
+     T2_UNHOLD=mageia10-luks testvm/test2/t2 SticTest2 mageia10-luks
+     T2_UNHOLD=mageia10-luks testvm/test2/t2 GuestTest2 mageia10-luks
+     ```
 3. **The missing reformat test.** `mageia10` can't have a `--reformat` cell:
    `bko-holt` refuses every type for its /, checked on its corpus dump on
    2026-12-26.
@@ -914,7 +952,7 @@ A commit "by path" would sweep those hunks into a Mageia commit. For each of the
 | M4 | SticTest1 `mageia10` | PASS on cage and cinqcent 2026-12-03 (`t2s-20261203T1006-33d8`, `t2s-20261203T1045-fe65`) ("What M4 found") |
 | M5 | HoltTest1 1Obscure `mageia10` | PASS on two hosts 2026-12-03 (`mga5a`, `mga5b`); no reformat cell ("What M5 found") |
 | M6 | Test2 (golden plan, S-mga/K-mga, registrations) | built 2026-12-03 for `mageia10` (F8, F9, F17, F19: "What F17 found", "What F19 registered"). F20 closed 2026-12-26: `guest:mageia10` PASS 2026-12-09 (`t2v-20261209T2129-b77b`), `holt:mageia10` PASS 2026-12-17 (`t2h-20261217T0526-4dde`). The guest cell has failed since, on new log lines only, last on 2026-12-25 ("What M6 found") |
-| M7 | `mageia10-luks` | open. The image was built on Chopin and passed `vm-update --try` on czerny, both 2026-12-03 (F11, M7-4, M7-5); M7-6, F18b's test cells and the registration are not done ("Left for the Mac") |
+| M7 | `mageia10-luks` | open. The image was built on Chopin and passed `vm-update --try` on czerny, both 2026-12-03 (F11, M7-4, M7-5); published as `i254d26360c85e319`. F18b's test cells are written and registered, held, with no run yet ("What F18b registered"); M7-6 is not done ("Left for the Mac") |
 | M8 | BackShot1 plumbing and QEMU rehearsals | done (df6aedae, 11465052, b70769a8, 684f03e9). The leftover is `bs1-qemu.py --luks-typed --luks-off` on `mageia10-luks` (:1280-1283), which waits on M7 |
 | M9 | BackShot1 on the A100 | owned by the Testing on Thinkpad session (memory `mageia-backshot1.md`). The plain run PASSed: `mageia-10-20261201-102000`, 184,092 files, 0 unexpected, a hand install via draklive-install, ext4, no LUKS, after 0a4c39b4. The `--luks` bootstrap install (log `install-20261201-134313-exit0.log` on mybig512) panicked after systemd's passphrase prompt, and the user chose to skip Mageia. Accepted as M9 (D-A); "What M9 found" records it. The plain reboot and Secure Boot are unconfirmed |
 | M10 | Docs | done, checked 2026-12-26: holt/README.md's list and `osrel.rs`'s comment are in, and Test2's README lists no single guests, so it needs no row. The HoltTest1 1Obscure row, the HoltTest1All list and SticTest1's README came with F19 (`layload.md`, the `bs1-all.md` row, the M9 outcome and the memory note came with F1-F3) |
@@ -1199,7 +1237,7 @@ Steps in the same wave can run at the same time. Waves 1 and 2 are Mac-side code
 - Done when: one corpus commit and one judge-test commit.
 - User: no.
 
-**F18b. `mageia10-luks` test cells (M7-7 to M7-9).** Console runs go first in their batch.
+**F18b. `mageia10-luks` test cells (M7-7 to M7-9).** Written and registered 2026-12-26, no run yet ("What F18b registered"). Console runs go first in their batch.
 - What:
   - (M7-7) SticTest1 `mageia10-luks`: a `check.sh` that reuses F5's `inner.sh` and `judge.py`, with pikaos4-luks's LUKS2 fixture. Counts +1, recomputed at commit time.
   - (M7-8) HoltTest1 with the `console-boot.py` harness on two hosts, at D 16 est.

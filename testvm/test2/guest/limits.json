@@ -39,6 +39,16 @@
    "why": "stock Mageia, as DrakX installs it: lm_sensors finds no sensors in a VM and mdmonitor no MD array, at every boot, before and after an update alike (docs/design/mageia.md, What M2 found and What F17 found; decision D-B)"
   }
  },
+ "mageia10-luks": {
+  "after:boot-state": {
+   "lines": ["state degraded"],
+   "why": "lm_sensors.service and mdmonitor.service fail at every boot of the guest (below), so the system is degraded; accepted rather than masked, so the guest stays stock (docs/design/mageia.md, decision D-B)"
+  },
+  "after:failed-units": {
+   "lines": ["failed lm_sensors.service", "failed mdmonitor.service"],
+   "why": "stock Mageia packages, as mageia-bootstrap.sh installs them: lm_sensors finds no sensors in a VM and mdmonitor no MD array, at every boot, before and after an update alike (docs/design/mageia.md, as mageia10's; its check-boot.txt lists the two; decision D-B)"
+  }
+ },
  "microos": {
   "image:free": {
    "lines": ["/boot/efi has under 200 MiB free"],

@@ -548,7 +548,7 @@ today; bs2-host prepares it from its corpus dump, no boot, generation
 case, and the word lists its tiers 1 and 2 as SKIPPED) or SKIPPED with the
 piece that builds it: A8 (BackShot1's real machines),
 "later" (`EXCLUDE`: guix15-luks, LUKS1; pclinuxos and pclinuxos-bios, nothing
-of BackShot2 written for PCLinuxOS yet; mageia10, nor for Mageia; kdelinux, nor for KDE Linux; steamos3, nor for SteamOS; uc24-fde, not a HoltTest2 source).
+of BackShot2 written for PCLinuxOS yet; mageia10 and mageia10-luks, nor for Mageia; kdelinux, nor for KDE Linux; steamos3, nor for SteamOS; uc24-fde, not a HoltTest2 source).
 `uefi()` comes from the dump (tier 2 for those only, on the cases that
 touch an ESP or the NVRAM, `case.touches_esp`); `secs(source, tier)` is a
 case's seconds: measured for Alpine's four and Guix's two, else 0.7 of

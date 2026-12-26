@@ -2473,7 +2473,8 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   as crypttab's does, above, and the new passphrase never takes its cost:
   LUKS2, the first keyslot's that no token holds and no recorded key file
   opened, or, when `key_files` has all the others, the first of those (such
-  a file holds the passphrase itself: `gentoo-luks`); LUKS1, the record's
+  a file holds the passphrase itself: `gentoo-luks`); LUKS1, the first
+  active slot's, or, where that is the key file's, the record's
   `other_iterations`.  With no record: as in the next item.
 - The restored keyslots of such a container (as on Manjaro's GRUB-read
   path, and the hook's without a recorded slot) aren't the source's slot

@@ -34,8 +34,8 @@
 //! recorded so too, on the same terms and in the same field.  The
 //! candidates below are tried there as well: one of them may be the
 //! passphrase (`gentoo-luks`: the bytes of crypttab's key file for the
-//! root), so the dump knows of both slots.  LUKS1 (the header's record has
-//! the first active slot's cost only, which may be the key file's): its
+//! root), so the dump knows of both slots.  LUKS1's record of the header
+//! has the first active slot's cost only: where that is the key file's,
 //! `other_iterations` is the passphrase's slot's, as far as the tests tell
 //! (`other_iterations`).
 //!
@@ -185,16 +185,23 @@ fn luks1_iterations(sys: &Sys, node: &str, n: u64) -> Option<u64> {
     (be32(&b, at) == 0x00ac_71f3).then(|| u64::from(be32(&b, at + 4)))
 }
 
-/// The PBKDF2 iterations of the LUKS1 key slot on NODE that is the
-/// passphrase's as far as the dump can tell, N being the key file's: of the
-/// other active ones, the first that no key file opened (FOUND, the
-/// `key_files` entries), else the first.  None when N is the only one.
+/// Where the key file's slot N is the first active one of the LUKS1 header
+/// on NODE, whose cost is the content's `keyslot_iterations`: the PBKDF2
+/// iterations of the slot that is the passphrase's as far as the dump can
+/// tell, of the other active ones the first that no key file opened (FOUND,
+/// the `key_files` entries), else the first.  None when N is the only one,
+/// and when another comes before it: `keyslot_iterations` isn't the key
+/// file's then, and stays the passphrase's, as without a key file (a slot
+/// that no key file opened may be anyone's, and cost far less).
 fn other_iterations(sys: &Sys, node: &str, n: u64, found: &[Value]) -> Option<u64> {
     let opened = |i: u64| found.iter().any(|e| e.get("slot").and_then(Value::as_u64) == Some(i));
     let others: Vec<(u64, u64)> = (0..LUKS1_SLOTS)
         .filter(|&i| i != n)
         .filter_map(|i| Some((i, luks1_iterations(sys, node, i)?)))
         .collect();
+    if others.first().is_some_and(|(i, _)| *i < n) {
+        return None;
+    }
     others.iter().find(|(i, _)| !opened(*i)).or_else(|| others.first()).map(|(_, c)| *c)
 }
 
@@ -907,19 +914,22 @@ mod tests {
         let keyed = tab(&[("vda3", Some("/etc/keys/root.key"))]);
         let root0 = r#"{"key_file":"/etc/keys/root.key","slot":0}"#.to_string();
         assert_eq!(one(two, "vda3", &dm, &keyed, (Some(1), Some(0)), TESTS_LIMIT), (root0, String::new(), 0, vec![]));
-        // LUKS1: its iterations, and those of the passphrase's slot: the
-        // first other one no key file opened, else the first other.
+        // LUKS1: its iterations, and, where it is the first active slot,
+        // those of the passphrase's: the first other one no key file
+        // opened, else the first other.
         let mut v1 = luks("vda2", "1", "null");
         v1.get_mut("content").unwrap().put("keyslots_active", crate::json::parse("3").unwrap());
         let dm = openrc("vda2", "/etc/keys/data.key", "");
-        for (data, other_key, n, other) in [(1, Some(3), 1_000_000, 6_000_000), (1, None, 1_000_000, 3_000_000), (3, Some(1), 3_000_000, 6_000_000), (6, Some(3), 6_000_000, 1_000_000)] {
+        for (data, other_key, n, other) in [(1, Some(3), 1_000_000, Some(6_000_000)), (1, None, 1_000_000, Some(3_000_000)), (3, Some(1), 3_000_000, None), (6, Some(3), 6_000_000, None)] {
             let (own, ..) = one(v1.clone(), "vda2", &dm, &root, (Some(data), other_key), TESTS_LIMIT);
-            assert_eq!(own, format!(r#"{{"key_file":"/etc/keys/data.key","slot":{data},"iterations":{n},"other_iterations":{other}}}"#));
+            let other = other.map_or(String::new(), |i| format!(r#","other_iterations":{i}"#));
+            assert_eq!(own, format!(r#"{{"key_file":"/etc/keys/data.key","slot":{data},"iterations":{n}{other}}}"#));
         }
     }
 
     /// LUKS1's other slot when a key file opened every one: the first of
-    /// them (the passphrase is one's); none when there is no other.
+    /// them (the passphrase is one's); none when there is no other, or one
+    /// before the key file's.
     #[test]
     fn other_iterations_of_the_passphrases_slot() {
         let t = Tree::new("lukskeys-other-iterations");
@@ -936,7 +946,7 @@ mod tests {
         let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
         let found = [Obj::new().set("key_file", "/k").set("slot", 1u64).build()];
         assert_eq!(other_iterations(&sys, "/dev/vda2", 0, &found), Some(2000));
-        assert_eq!(other_iterations(&sys, "/dev/vda2", 1, &[]), Some(1000));
+        assert_eq!(other_iterations(&sys, "/dev/vda2", 1, &[]), None);
         assert_eq!(other_iterations(&sys, "/dev/vda3", 1, &[]), None);
     }
 

@@ -6032,7 +6032,7 @@ impl Builder<'_> {
             // (no benchmark), as LUKS2's below: GRUB's cryptomount (Guix,
             // whose installer makes LUKS1) takes as long to open it as it
             // did there.  Where the dump found the first to be dmcrypt's
-            // key file's, or may have, the passphrase's own.
+            // key file's, the passphrase's own, as far as it could tell.
             let own = dmcrypt_key.and_then(|(_, other)| other);
             if let Some(t) = own.or_else(|| num(&c, "keyslot_iterations")).filter(|&t| t > 0) {
                 a.push(format!("--pbkdf-force-iterations={t}"));

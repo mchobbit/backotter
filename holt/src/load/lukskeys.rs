@@ -264,9 +264,10 @@ impl Builder<'_> {
     /// For the LUKS container NAME (opened as `open_as`, its UUID `uuid`)
     /// that OpenRC's dmcrypt opens with a key file (`storage.dmcrypt`; not
     /// crypttab): the source's slot of that file, as the dump found it
-    /// (`tabbed_key`), and LUKS1's iterations of the passphrase's slot
-    /// (`other_iterations`).  None without the record, or with one that
-    /// doesn't fit: the plan of an older dump.
+    /// (`tabbed_key`), and, where it is LUKS1's first active one, the
+    /// iterations of the passphrase's slot (`other_iterations`).  None
+    /// without the record, or with one that doesn't fit: the plan of an older
+    /// dump.
     pub(crate) fn dmcrypt_key(&self, name: &str, open_as: &str, uuid: Option<&str>) -> Option<(u64, Option<u64>)> {
         let k = self.layout.dmcrypt_entry(open_as, uuid)?.get_str("key_file").filter(|k| restorable_key_file(k))?;
         let slot = self.tabbed_key(name, k, None, false)?.0?;

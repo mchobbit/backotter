@@ -3184,10 +3184,10 @@ there: an entry with `header=` or `loop_file=`, a gpg key or one on
 `remdev=`'s device, and one whose `options=` have cryptsetup read a part of
 the file.  Unlike with crypttab's, `key_files` may be there too: another of
 the system's key files (crypttab's for the root) may hold the container's
-passphrase.  LUKS1 then has `other_iterations`: the PBKDF2 count of the
+passphrase.  LUKS1 has `other_iterations` where the file's slot is the first
+active one, whose count `keyslot_iterations` is: the PBKDF2 count of the
 passphrase's slot, taken as the first other active one that no `key_files`
-entry opened, else the first other one (`keyslot_iterations` is the first
-active slot's, which may be the key file's).
+entry opened, else the first other one.
 
 ### A GELI key file behind a link (2026-12-21)
 

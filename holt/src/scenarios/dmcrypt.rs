@@ -131,7 +131,7 @@ fn dmcrypts_key_file_and_the_passphrase_keep_their_keyslots() {
                 let its = if luks1 { format!(r#","iterations":{}"#, cost(i)) } else { String::new() };
                 format!(r#"{{"key_file":"/etc/cryptsetup-keys.d/{k}.key","slot":{i}{its}{more}}}"#)
             };
-            let other = if luks1 { format!(r#","other_iterations":{}"#, cost(1 - n)) } else { String::new() };
+            let other = if luks1 && n == 0 { format!(r#","other_iterations":{}"#, cost(1)) } else { String::new() };
             assert_eq!(c.get("crypttab_key_file").map(Value::compact), Some(own(n, "cryptdata", &other)));
             assert_eq!(c.get("key_files").map(Value::compact), Some(format!("[{}]", own(1 - n, "cryptroot", ""))));
             // --key-file, the passphrase: its keyslot is the other one.
@@ -178,6 +178,45 @@ fn dmcrypts_key_file_and_the_passphrase_keep_their_keyslots() {
             assert_eq!(plan(&bad, given), plan(&old, given));
         }
     }
+}
+
+/// LUKS1 with a third key nobody knows of, in slot 2 at 1000 iterations:
+/// the passphrase (slot 0, whose bytes crypttab's key file for the root has
+/// too) gets slot 0's count back, not that key's.
+#[test]
+fn an_unknown_third_key_lends_the_passphrase_no_cost() {
+    use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
+    use std::io::{Seek, SeekFrom, Write};
+    let on = if cfg!(target_os = "linux") { "/proc/PID/fd/N" } else { "/dev/vda3" };
+    let test = |k: &str| format!("cryptsetup open --test-passphrase --verbose --key-file=/etc/keys/{k}.key {on}");
+    let t = elementary_with(true, true);
+    let mut f = std::fs::OpenOptions::new().write(true).open(t.p("/dev/vda3")).unwrap();
+    f.seek(SeekFrom::Start(208 + 48 * 2)).unwrap();
+    f.write_all(&[0x00ac_71f3_u32.to_be_bytes(), 1000_u32.to_be_bytes()].concat()).unwrap();
+    drop(f);
+    t.file("/etc/crypttab", "cryptroot UUID=0db3efea-1e0c-4083-bc5a-998b55c2d501 /etc/keys/root.key luks\n")
+        .file("/etc/conf.d/dmcrypt", conf(&format!("UUID={UUID}"), "/etc/keys/data.key"))
+        .file("/etc/keys/root.key", "k3y")
+        .file("/etc/keys/data.key", vec![7u8; 64]);
+    let r = FakeRunner::default()
+        .with(&test("data"), "Key slot 1 unlocked.\n")
+        .with(&test("root"), "Key slot 0 unlocked.\n");
+    let v = run(&t, true, r);
+    let c = v.at(&["storage", "disks", "0", "partitions", "2", "content"]).unwrap();
+    assert_eq!(c.get("keyslots_active").and_then(Value::as_u64), Some(3));
+    assert_eq!(c.get("key_files").map(Value::compact).as_deref(), Some(r#"[{"key_file":"/etc/keys/root.key","slot":0,"iterations":7598376}]"#));
+    assert_eq!(c.get("crypttab_key_file").map(Value::compact).as_deref(), Some(r#"{"key_file":"/etc/keys/data.key","slot":1,"iterations":1000000}"#));
+    let l = Layout::from_json(v.clone()).unwrap();
+    let args = ["l.json", "--key-file", "cryptdata=/root/pass"].map(String::from);
+    let Ok(Parsed::Run(o)) = crate::load::parse_args(&args) else {
+        unreachable!()
+    };
+    let b = commands::build(&l, &o, &Mapping { pairs: vec![("vda".into(), "vdb".into())], ..Mapping::default() });
+    let asm = plan_text_of(b.stage(Stage::Assemble));
+    let format = asm.lines().find(|l| l.contains("luksFormat --batch-mode")).unwrap();
+    assert!(format.contains(" --pbkdf-force-iterations=7598376 ") && !format.contains("--key-slot"), "{format}");
+    let boot = plan_text_of(b.stage(Stage::Boot));
+    assert!(boot.contains("cryptsetup luksAddKey --key-file=/root/pass --pbkdf-force-iterations=1000000 --key-slot=1 /dev/vdb3 "), "{boot}");
 }
 
 /// A line naming a device the layout lacks is refused, and so is a key

@@ -4,8 +4,10 @@
 //! squashfs make it, in small: GPT on an NVMe disk with p1 (vfat FAT32, no
 //! label, /boot/efi), p2 (ext4 /boot) and p3 (LUKS2 by `cryptsetup
 //! luksFormat -c aes-xts-plain64 -h sha256 -s 512`, opened as `lvmlmde`),
-//! each named "primary" (parted's `mkpart primary` on GPT); on it the VG
-//! `lvmlmde` with the LVs `root` (ext4 /) and `swap`.  fstab by UUID with
+//! each named "primary" (parted's `mkpart primary` on GPT), p3 starting off
+//! every alignment (sector 2593750, `GEOM`); on it the VG `lvmlmde` with the
+//! LVs `root` (ext4 /) and `swap` (as big as the RAM) and about 1 GiB free
+//! (`lvextend -l 100%FREE` has no `+`).  fstab by UUID with
 //! each line's `# DEVICE` comment, crypttab `lvmlmde   UUID=…   none
 //! luks,discard,tries=3`.
 //!
@@ -55,6 +57,14 @@ const UBUNTUS: &str = "\\EFI\\ubuntu\\shimx64.efi";
 /// The /boot of the real Ubuntu of `beside_ubuntu`, on another disk.
 const GONE: &str = "0b0e7000-0000-4000-8000-00000000dead";
 
+/// The partitions' starts and sizes in sectors as the installer's parted
+/// makes them on a 40 GiB disk (docs/design/lmde.md: tried on a file).  p3's
+/// start isn't a multiple of 4 KiB; the scenario's own small disk has it as
+/// far off a MiB (982 sectors).
+const GEOM: [(u64, u64); 3] = [(4096, 585_728), (591_872, 2_000_896), (2_593_750, 81_292_297)];
+const DISK_SECTORS: u64 = 40 << 21;
+const P3: usize = 69632 + 982;
+
 /// What the scenario's crypttab holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
@@ -69,6 +79,30 @@ fn var(n: &str) -> String {
     format!("/sys/firmware/efi/efivars/{n}-{}", crate::efi::GLOBAL)
 }
 
+/// The VG `lvmlmde` as LVM writes it after the installer's `lvcreate -n root
+/// -L 1GB`, `lvcreate -n swap -L <RAM>MB` (4 GiB here) and `lvextend -l
+/// 100%FREE`: root's second segment after the swap, up to the size of what
+/// was free then, so 256 extents (1 GiB) stay free.
+fn metadata() -> String {
+    let segment = |n: u32, start: u32, count: u32, at: u32| {
+        format!("segment{n} {{\nstart_extent = {start}\nextent_count = {count}\n\ntype = \"striped\"\nstripe_count = 1\n\nstripes = [\n\"pv0\", {at}\n]\n}}\n")
+    };
+    let m = lvm::sample::METADATA
+        .replacen("vg0 {", "lvmlmde {", 1)
+        .replace("/dev/vda5", &format!("/dev/mapper/{CRYPT}"));
+    // The sample's two LVs, each up to its segments.
+    let (head, lvs) = m.split_once("segment_count = 1\n").unwrap();
+    let (_, swap) = lvs.split_once("\nswap_1 {").unwrap();
+    let (swap, rest) = swap.split_once("segment_count = 2\n").unwrap();
+    let (_, tail) = rest.split_once("\n}\n\n}\n# Generated").unwrap();
+    format!(
+        "{head}segment_count = 2\n\n{}{}}}\n\nswap {{{swap}segment_count = 1\n\n{}}}\n}}\n\n}}\n# Generated{tail}",
+        segment(1, 0, 256, 0),
+        segment(2, 256, 2303, 1280),
+        segment(1, 0, 1024, 256),
+    )
+}
+
 /// LMDE 7 as live-installer lays it out on nvme0n1, in small.
 fn lmde7(kind: Kind) -> Tree {
     let t = Tree::new(&format!("scn-lmde7-{kind:?}"));
@@ -81,7 +115,7 @@ fn lmde7(kind: Kind) -> Tree {
             parts: vec![
                 (ESP, ESP_PART, 4096, 36863, 0, "primary"),
                 (LINUX, "1a7de700-0000-4000-8000-000000000002", 36864, 69631, 0, "primary"),
-                (LINUX, "1a7de700-0000-4000-8000-000000000003", 69632, 204_766, 0, "primary"),
+                (LINUX, "1a7de700-0000-4000-8000-000000000003", P3 as u64, 204_766, 0, "primary"),
             ],
         },
     );
@@ -89,17 +123,14 @@ fn lmde7(kind: Kind) -> Tree {
     put(&mut img, 36864, &ext4_with("", BOOT));
     // cryptsetup 2.7.5's luksFormat with no --type: LUKS2, no label, no
     // persistent flags.
-    put(&mut img, 69632, &luks::sample::luks2_plain(LUKS_UUID, ""));
-    let metadata = lvm::sample::METADATA
-        .replacen("vg0 {", "lvmlmde {", 1)
-        .replace("/dev/vda5", &format!("/dev/mapper/{CRYPT}"))
-        .replace("\nswap_1 {", "\nswap {");
+    put(&mut img, P3, &luks::sample::luks2_plain(LUKS_UUID, ""));
+    let metadata = metadata();
     let pv = lvm::sample::pv_with(512, 1 << 20, &metadata);
     let hex = LUKS_UUID.replace('-', "");
     t.disk("nvme0n1", "259:0", &img, 512)
         .partition("nvme0n1", "nvme0n1p1", "259:1", 1, 4096, 32768, &img)
         .partition("nvme0n1", "nvme0n1p2", "259:2", 2, 36864, 32768, &img)
-        .partition("nvme0n1", "nvme0n1p3", "259:3", 3, 69632, 135_135, &img)
+        .partition("nvme0n1", "nvme0n1p3", "259:3", 3, P3 as u64, 204_767 - P3 as u64, &img)
         .file("/sys/block/nvme0n1/device/model", "SAMSUNG MZVLB256HBHQ-000L7\n")
         .file("/sys/block/nvme0n1/device/serial", "S4ELNX0N000000\n")
         .symlink(&format!("/dev/disk/by-partuuid/{ESP_PART}"), "../../nvme0n1p1")
@@ -261,7 +292,7 @@ fn text(b: &Built, st: Stage) -> String {
 /// Everything B says and does: every stage's commands, the notes and the
 /// problems.
 fn all(b: &Built) -> String {
-    let stages: String = [Stage::Assemble, Stage::Format, Stage::Boot].iter().map(|st| text(b, *st)).collect();
+    let stages: String = [Stage::Partition, Stage::Assemble, Stage::Format, Stage::Boot].iter().map(|st| text(b, *st)).collect();
     format!("{stages}\n{}\n{:?}", b.notes.join("\n"), b.problems)
 }
 
@@ -321,6 +352,10 @@ fn lmde7_read_back() {
     assert_eq!(s(vg, &["physical_volumes", "0", "device"]), "dm-0");
     let lvs: Vec<&str> = arr(vg, &["logical_volumes"]).iter().map(|l| s(l, &["name"])).collect();
     assert_eq!(lvs, ["root", "swap"]);
+    // 256 of the PV's 3839 extents free, root in two pieces round the swap.
+    let sizes: Vec<Option<u64>> = arr(vg, &["logical_volumes"]).iter().map(|l| l.at(&["size_bytes"]).and_then(Value::as_u64).map(|n| n >> 22)).collect();
+    assert_eq!(sizes, [Some(3839 - 1024 - 256), Some(1024)]);
+    assert_eq!(arr(vg, &["logical_volumes", "0", "segments"]).len(), 2);
     let fstab = arr(&v, &["storage", "fstab"]);
     for (file, on) in [("/", "dm-1"), ("none", "dm-2"), ("/boot", "nvme0n1p2"), ("/boot/efi", "nvme0n1p1")] {
         let e = fstab.iter().find(|e| s(e, &["file"]) == file).unwrap();
@@ -376,6 +411,41 @@ fn lmde7_plan() {
         !bt.contains("grub-mkconfig") && !bt.contains("removable") && !bt.contains("EFI/ubuntu") && !bt.contains("dracut"),
         "{bt}"
     );
+}
+
+/// The partition table is made again as it was: every start and size to the
+/// sector, p3's unaligned one too, and the name "primary" three times.  On
+/// the scenario's small disk, and with the installer's own numbers on a
+/// 40 GiB one.
+#[test]
+fn lmde7_partitions_to_the_sector() {
+    assert_eq!((GEOM[2].0 % 2048, P3 % 2048, GEOM[2].0 % 8), (982, 982, 6));
+    let small = dump(Kind::Stock);
+    let int = |n: u64| Value::UInt(n);
+    let mut real = small.clone();
+    let Some(Value::Arr(disks)) = real.at(&["storage", "disks"]).cloned() else { panic!() };
+    let mut d = disks[0].clone();
+    set_at(&mut d, &["size_bytes"], int(DISK_SECTORS * 512));
+    set_at(&mut d, &["partition_table", "last_usable_lba"], int(DISK_SECTORS - 34));
+    set_at(&mut d, &["partition_table", "backup_lba"], int(DISK_SECTORS - 1));
+    let mut parts = arr(&d, &["partitions"]).to_vec();
+    for (p, (start, n)) in parts.iter_mut().zip(GEOM) {
+        for (k, x) in [("start_lba", start), ("end_lba", start + n - 1), ("sectors", n), ("start_bytes", start * 512), ("size_bytes", n * 512)] {
+            set_at(p, &[k], int(x));
+        }
+    }
+    set_at(&mut d, &["partitions"], Value::Arr(parts));
+    set_at(&mut real, &["storage", "disks"], Value::Arr(vec![d]));
+    let p3 = P3 as u64;
+    for (v, geom) in [(small, [(4096, 32768), (36864, 32768), (p3, 204_767 - p3)]), (real, GEOM)] {
+        let part = text(&plan_as_debian(&v, &[]), Stage::Partition);
+        for (i, (start, n)) in geom.iter().enumerate() {
+            let line = format!("/dev/nvme1n1p{} : start={start}, size={n}, type=", i + 1);
+            let at = part.find(&line).unwrap_or_else(|| panic!("{line}: {part}"));
+            let line = part[at..].lines().next().unwrap();
+            assert!(line.contains(", name=\"primary\""), "{line}");
+        }
+    }
 }
 
 /// LMDE 7 is planned exactly as Debian 13 is, whose tools these are: the

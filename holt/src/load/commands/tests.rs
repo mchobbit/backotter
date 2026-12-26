@@ -15893,11 +15893,17 @@ fn the_lvm_devices_file_survives_a_kill_at_every_step() {
 }
 
 /// STEPS run by bash in order, up to step I killed before its Nth command
-/// (STOP; None: all of them), with `cp` and `rm` half done on the way: a
-/// file made empty first, a directory filled or emptied entry by entry.
-/// Whether it was killed.
+/// (STOP; None: all of them), those in a `$(...)` counted with the others,
+/// with `cp`, `rm`, `cat` and `sed` half done on the way: a file made empty
+/// first, a directory filled or emptied entry by entry, half of the output
+/// written.  Whether it was killed.
 fn run_steps(steps: &[String], bin: &str, stop: Option<(usize, usize)>) -> bool {
-    let mut script = r#"set -T; n=0
+    let count = format!("{bin}/.count");
+    let _ = std::fs::remove_file(&count);
+    let mut script = r#"set -T
+half() { printf %s "${1:0:${#1}/2}"; printf %s "${1:${#1}/2}"; }
+cat() { local o; o=$(command cat "$@" && echo .) || return; half "${o%.}"; }
+sed() { local o; o=$(command sed "$@" && echo .) || return; half "${o%.}"; }
 cp() { local r=; [ "$1" != -a ] || { r=-a; shift; }; if [ -d "$1" ]; then mkdir -p "$2"; for i in "$1"/*; do [ ! -e "$i" ] || command cp $r "$i" "$2"; done; touch -r "$1" "$2"; else : > "$2"; command cp $r "$1" "$2"; fi; }
 rm() { shift; for i; do if [ -d "$i" ]; then for j in "$i"/*; do command rm -rf "$j"; done; fi; command rm -rf "$i"; done; }
 "#
@@ -15906,7 +15912,7 @@ rm() { shift; for i; do if [ -d "$i" ]; then for j in "$i"/*; do command rm -rf 
         let trap = match stop {
             Some((at, _)) if i > at => break,
             Some((at, n)) if i == at => {
-                format!("trap 'n=$((n+1)); [ $n -le {n} ] || kill -9 $BASHPID' DEBUG\n")
+                format!("step=$BASHPID; trap 'echo >> {count}; mapfile -t n < {count}; [ ${{#n[@]}} -le {n} ] || kill -9 $step $BASHPID' DEBUG\n")
             }
             _ => String::new(),
         };
@@ -16114,6 +16120,266 @@ fn slackwares_library_cache_survives_a_stop_anywhere_with_var_mounted_late() {
 #[test]
 fn slackwares_having_no_library_cache_survives_with_var_mounted_late() {
     slackware_stopped_anywhere("late-nothing", false, true);
+}
+
+/// A restored tree with health-checker's state file, and the step that sets
+/// its ID (`transactional::hc_script`).
+struct HealthChecker {
+    t: crate::testutil::TempDir,
+    bin: String,
+    step: String,
+}
+
+impl HealthChecker {
+    /// The backup's, and what one run without a stop makes of it.
+    const WAS: &'static str = "A=1\nLAST_WORKING_BTRFS_ID=269\nLAST_WORKING_SNAPSHOT=\"@/.snapshots/2/snapshot\"\nB=\u{e9} &\\/\nC=y";
+    const THEN: &'static str = "A=1\nLAST_WORKING_BTRFS_ID=281\nLAST_WORKING_SNAPSHOT=\"@/.snapshots/2/snapshot\"\nB=\u{e9} &\\/\nC=y";
+
+    fn new(name: &str) -> Self {
+        let t = crate::testutil::TempDir::new(name);
+        let (root, top) = (t.path().join("target"), t.path().join("top"));
+        std::fs::create_dir_all(top.join("@/.snapshots/2/snapshot")).unwrap();
+        let btrfs = r#"[ -d "$3" ] && printf '@\n\tSubvolume ID: \t\t%s\n' "$(cat "${0%/*}/../id")""#;
+        let bin = fakes(t.path(), &[("btrfs", btrfs.into())]);
+        let step = crate::load::transactional::hc_script(root.to_str().unwrap(), top.to_str().unwrap())
+            .replace(RUN_DIR, t.path().join("run").to_str().unwrap());
+        let h = Self { t, bin, step };
+        h.id("281");
+        h.fresh(Self::WAS);
+        h
+    }
+
+    fn p(&self, p: &str) -> std::path::PathBuf {
+        self.t.path().join(p)
+    }
+
+    fn file(&self) -> std::path::PathBuf {
+        self.p(&format!("target{}", crate::transactional::HC_STATE))
+    }
+
+    /// The ID that the path has here.
+    fn id(&self, id: &str) {
+        std::fs::write(self.p("id"), id).unwrap();
+    }
+
+    /// The file restored with TEXT, a hard link to it, and nothing kept.
+    fn fresh(&self, text: &str) {
+        for d in ["target", "run"] {
+            let _ = std::fs::remove_dir_all(self.p(d));
+        }
+        std::fs::create_dir_all(self.p("run")).unwrap();
+        std::fs::create_dir_all(self.file().parent().unwrap()).unwrap();
+        std::fs::write(self.file(), text).unwrap();
+        std::fs::hard_link(self.file(), self.p("target/link")).unwrap();
+        let st = std::process::Command::new("touch")
+            .args(["-d", "2020-01-02 03:04:05.123456789"])
+            .arg(self.file())
+            .status();
+        assert!(st.unwrap().success());
+    }
+
+    /// What is in the file, by its other link too (so the inode is the
+    /// same), and its time.
+    fn state(&self) -> String {
+        let read = |p| String::from_utf8_lossy(&std::fs::read(p).unwrap()).into_owned();
+        let (a, b) = (read(self.file()), read(self.p("target/link")));
+        format!("{a:?} {} {:?}", a == b, mtime(&self.file()))
+    }
+
+    /// What a run without a stop makes of the file restored with TEXT.
+    fn once(&self, text: &str) -> String {
+        self.fresh(text);
+        assert!(!run_steps(&[self.step.clone()], &self.bin, None));
+        self.state()
+    }
+
+    fn left(&self) -> usize {
+        std::fs::read_dir(self.p("run")).unwrap().count()
+    }
+
+    /// The step run by SH: whether it succeeded, and what it said.
+    fn run(&self, sh: &[&str]) -> (bool, String) {
+        let o = std::process::Command::new(sh[0])
+            .args(&sh[1..])
+            .args(["-c", &self.step])
+            .env("PATH", format!("{}:/usr/bin:/bin", self.bin))
+            .output()
+            .unwrap();
+        let said = [o.stdout, o.stderr].concat();
+        (o.status.success(), String::from_utf8_lossy(&said).into_owned())
+    }
+}
+
+/// health-checker's state file, its ID set in place: stopped anywhere, as
+/// often as it may be, and run again, the file is as after one run: the ID
+/// alone changed, the same inode and time.
+#[test]
+fn health_checkers_state_survives_a_stop_anywhere() {
+    if std::process::Command::new("bash").args(["-c", "true"]).output().is_err() {
+        eprintln!("skipped: no bash");
+        return;
+    }
+    let h = HealthChecker::new("hc-again");
+    let was = h.state();
+    let right = h.once(HealthChecker::WAS);
+    assert_eq!(right, was.replace("=269", "=281"));
+    let steps = [h.step.clone()];
+    // The ID last, or right already.
+    let id_last = "LAST_WORKING_SNAPSHOT=@/.snapshots/2/snapshot\nLAST_WORKING_BTRFS_ID=1\n";
+    for text in [id_last, HealthChecker::THEN] {
+        stopped_anywhere_and_run_again(text, &steps, &h.bin, &h.p("run"), &|| h.fresh(text), &|| h.state());
+    }
+    // Every state that stops leave, whatever number of them, each saved and
+    // stopped from again.
+    let disk = || {
+        let old = |p: &std::path::Path| mtime(p).elapsed().unwrap().as_secs() > 86400;
+        let kept = ["health-check.state", "health-check.state.new"].map(|f| {
+            let p = h.p("run").join(f);
+            p.exists().then(|| (std::fs::read_to_string(&p).unwrap(), old(&p)))
+        });
+        (std::fs::read_to_string(h.file()).unwrap(), old(&h.file()), kept)
+    };
+    let copy = |from: &str, to: &str| {
+        let _ = std::fs::remove_dir_all(h.p(to));
+        std::fs::create_dir(h.p(to)).unwrap();
+        let st = std::process::Command::new("cp")
+            .arg("-a")
+            .args([h.p(from).join("target"), h.p(from).join("run"), h.p(to)])
+            .status();
+        assert!(st.unwrap().success());
+    };
+    let back = |i: usize| {
+        for d in ["target", "run"] {
+            std::fs::remove_dir_all(h.p(d)).unwrap();
+        }
+        let st = std::process::Command::new("cp")
+            .arg("-a")
+            .args([h.p(&format!("saved{i}/target")), h.p(&format!("saved{i}/run")), h.p("")])
+            .status();
+        assert!(st.unwrap().success());
+    };
+    h.fresh(HealthChecker::WAS);
+    let mut seen = vec![disk()];
+    copy("", "saved0");
+    let mut from = 0;
+    while from < seen.len() {
+        for n in 0.. {
+            back(from);
+            if !run_steps(&steps, &h.bin, Some((0, n))) {
+                break;
+            }
+            let now = disk();
+            if seen.contains(&now) {
+                continue;
+            }
+            copy("", &format!("saved{}", seen.len()));
+            assert!(!run_steps(&steps, &h.bin, None));
+            assert_eq!(h.state(), right, "{:?}, stopped after {n}: {now:?}", seen[from]);
+            assert_eq!(h.left(), 0);
+            seen.push(now);
+        }
+        from += 1;
+    }
+    // As restored, with half a copy, a whole one without its time or name,
+    // and with the copy: the file as it was, half written, written, and with
+    // its time; then without the copy.
+    assert!(seen.len() >= 9, "{seen:#?}");
+}
+
+/// The file cut at any byte by a stop, in every shell, also where the path
+/// has another ID by the next run.
+#[test]
+fn health_checkers_state_cut_anywhere_is_made_whole() {
+    let h = HealthChecker::new("hc-cut");
+    let was = h.state();
+    for sh in shells() {
+        for n in 0..=HealthChecker::THEN.len() {
+            for id in if n % 9 == 0 { &["281", "290"][..] } else { &["281"] } {
+                h.fresh(HealthChecker::WAS);
+                h.id("281");
+                let kept = h.p("run/health-check.state");
+                std::fs::write(&kept, HealthChecker::WAS).unwrap();
+                let st = std::process::Command::new("touch").arg("-r").args([h.file(), kept]).status();
+                assert!(st.unwrap().success());
+                std::fs::write(h.file(), &HealthChecker::THEN.as_bytes()[..n]).unwrap();
+                h.id(id);
+                let (ok, said) = h.run(&sh);
+                assert!(ok, "{sh:?} {n}: {said}");
+                assert_eq!(h.state(), was.replace("=269", &format!("={id}")), "{sh:?} {n}: {said}");
+                assert_eq!(h.left(), 0, "{sh:?} {n}");
+            }
+        }
+    }
+}
+
+/// What is kept is used only for the file it is of: nothing is kept where
+/// /var wasn't mounted, it stays where /var isn't mounted later, and a file
+/// that isn't a stopped run's is taken as it is.
+#[test]
+fn health_checkers_kept_state_is_only_for_its_own_file() {
+    let h = HealthChecker::new("hc-own");
+    let right = h.once(HealthChecker::WAS);
+    let (var, away) = (h.p("target/var"), h.p("target/var.fs"));
+    let mounted = |yes: bool| {
+        if yes {
+            std::fs::remove_dir(&var).unwrap();
+            std::fs::rename(&away, &var).unwrap();
+        } else {
+            std::fs::rename(&var, &away).unwrap();
+            std::fs::create_dir(&var).unwrap();
+        }
+    };
+    let kept = h.p("run/health-check.state");
+    // As a stop with the file half written leaves it.
+    let stop = || {
+        h.fresh(HealthChecker::WAS);
+        std::fs::write(&kept, HealthChecker::WAS).unwrap();
+        let st = std::process::Command::new("touch").arg("-r").args([&h.file(), &kept]).status();
+        assert!(st.unwrap().success());
+        std::fs::write(h.file(), &HealthChecker::THEN[..50]).unwrap();
+    };
+    for sh in shells() {
+        h.fresh(HealthChecker::WAS);
+        mounted(false);
+        let (ok, said) = h.run(&sh);
+        assert!(!ok && said.contains("isn't in the restored /var"), "{said}");
+        assert_eq!(h.left(), 0);
+        mounted(true);
+        assert!(h.run(&sh).0);
+        assert_eq!(h.state(), right);
+
+        stop();
+        mounted(false);
+        assert!(!h.run(&sh).0);
+        assert!(kept.exists());
+        mounted(true);
+        let (ok, said) = h.run(&sh);
+        assert!(ok && said.contains("an earlier run stopped"), "{said}");
+        assert_eq!(h.state(), right);
+
+        // Restored again by hand: the same file.
+        stop();
+        let copy = std::fs::read(&kept).unwrap();
+        h.fresh(HealthChecker::WAS);
+        std::fs::write(&kept, copy).unwrap();
+        let st = std::process::Command::new("touch").arg("-r").args([&h.file(), &kept]).status();
+        assert!(st.unwrap().success());
+        assert!(h.run(&sh).0);
+        assert_eq!(h.state(), right);
+
+        // Changed since, or another restore's copy: its own text and time.
+        for (text, id) in [("269", "281"), ("281", "281")] {
+            let text = format!("LAST_WORKING_BTRFS_ID={text}\nLAST_WORKING_SNAPSHOT=@/.snapshots/2/snapshot\nnew=1\n");
+            stop();
+            std::fs::write(h.file(), &text).unwrap();
+            age(&h.file());
+            let was = h.state();
+            let (ok, said) = h.run(&sh);
+            assert!(ok && said.contains("isn't used"), "{said}");
+            assert_eq!(h.state(), was.replace("=269", &format!("={id}")));
+            assert_eq!(h.left(), 0);
+        }
+    }
 }
 
 /// `WHICH_DIR` says the same of a directory whatever the time zone, and its

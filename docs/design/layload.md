@@ -226,7 +226,8 @@ for the boot stage to put back (`load/kept.rs`): LVM's devices file
 (`lvm-devices`, its directory's time beside it), the metadata of GRUB's files
 (`grub-meta`), the times of EasyOS's running flags, what Slackware's mkinitrd
 changes beside its image (`slackware-initrd`), that the fallback loader was a
-copy of GRUB (`fallback-is-grub`), and every path's atime
+copy of GRUB (`fallback-is-grub`), health-checker's state file
+(`health-check.state`), and every path's atime
 (`atimes.before.gz`).  A boot stage that stopped leaves them, and one run
 again for the same restore uses them, for the tree has by then what the first
 one's programs wrote.
@@ -256,8 +257,18 @@ one's programs wrote.
   with `--removable` has ended.  That it was no copy isn't kept: a compare
   after `grub-install` says so too, and the first may have been made with the
   ESP not mounted.
+- `health-check.state` is health-checker's state file as restored, with its
+  time, there while the stage sets the file's ID in place.  It is made as
+  `health-check.state.new` and renamed, and goes once the file has its time
+  back.  The stage run again makes the file from it, but only where the file is
+  the copy or its beginning, whatever the ID: that is all a stop can leave.  A
+  file with any other text was changed or restored since, and is used as it is;
+  one that was only cut short by hand can't be told from a stop's.  Where the
+  file isn't there (`/var` not mounted), the stage fails, keeps nothing new and
+  leaves the copy.
 - After a reboot of the rescue system these are gone, and the stage run again
-  can't tell: it keeps mkinitrd's files, and leaves the fallback as it is.
+  can't tell: it keeps mkinitrd's files, leaves the fallback as it is, and takes
+  health-checker's file as it finds it.
 - `partition` and `format` remove the files only once they have ended well, and
   `restore` only once its copy has: one that failed first (a wrong password)
   has cost nothing.  Until `partition` or `format` ends, the mark has a
@@ -278,7 +289,8 @@ one's programs wrote.
   would have the atimes that load's own look at the tree gave.
 - No mark tells that a tree was restored anew by hand, for the same layout and
   targets, after a boot stage that stopped: LVM's file, Slackware's, the mark of
-  the fallback and the atimes are the first copy's then.  Nor do the printed
+  the fallback, health-checker's (where the text is the same) and the atimes are
+  the first copy's then.  Nor do the printed
   commands ask, run by hand: the plan names the files to remove first where
   they are another restore's, and says where they may be this one's own, which
   must stay.

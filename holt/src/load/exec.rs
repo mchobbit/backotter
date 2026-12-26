@@ -10834,6 +10834,8 @@ mod tests {
             "slackware-initrd",
             "slackware-initrd.new",
             "fallback-is-grub",
+            "health-check.state",
+            "health-check.state.new",
         ]
         .map(|f| format!("{RUN_DIR}/{f}"));
         let boot = |t: &Tree, s: &Sys, lay: &Layout, stops: bool| {
@@ -10914,8 +10916,9 @@ mod tests {
             "{said:?}"
         );
         assert_eq!(boot(&a).len(), 1, "its own were discarded");
-        // Slackware's half-made copy: nothing was changed yet, or all is back.
-        put(&["atimes.before.gz", "slackware-initrd.new/etc.time"]);
+        // Slackware's half-made copy: nothing was changed yet, or all is back;
+        // health-checker's: nothing was.
+        put(&["atimes.before.gz", "slackware-initrd.new/etc.time", "health-check.state.new"]);
         assert!(boot(&b).is_empty());
         assert!(!t.p(&format!("{RUN_DIR}/atimes.before.gz")).exists());
         // An older bko-holt's, which say nothing.

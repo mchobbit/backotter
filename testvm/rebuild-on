@@ -4,9 +4,21 @@ copied from Chopin, and the finished guest shipped to Chopin for its vm-store pu
 (docs/design/img-speed.md §12 F12).  Run on the Mac, from the repository (or a copy of it):
 
   rebuild-on inputs GUEST --host H [--dry-run]
+      the folders GUEST's build reads in H's /bkoscratch/rebuild-inputs (rebuild-one.sh --inputs
+      GUEST, this checkout's) from vm-store (docs/design/iso-store.md 3.3): testvm/inputs-ensure
+      --host H for its own folder (GUEST's entry in.GUEST, else the one it shares) and for each
+      folder its recipe names, so each becomes a link into H's store cache, fetched from Chopin.
+      A real folder on H is unpublished inputs: taken when it is Chopin's folder file for file
+      (SHA-256), else refused (move it aside).  A folder the recipe names that is no entry, or
+      a guest with no own entry built on another host than Chopin (its build would read Chopin's
+      vms/GUEST): then the tar copy below does the whole guest, as before the store
+      (BKO_INPUTS_FROM=store refuses those instead).  The holds it takes go at the end; the
+      build's rebuild-one.sh takes its own.  --dry-run: say what it would ensure.
+      With BKO_INPUTS_FROM=tar (the rollback, iso-store.md 6), the way before the store:
       copy into H's /bkoscratch/rebuild-inputs what GUEST's build reads there
       (rebuild-one.sh --inputs GUEST, this checkout's): its own folder (or the one it shares)
-      and each folder its recipe names, as Chopin holds them; a guest Chopin has no own folder
+      and each folder its recipe names, as Chopin holds them (a link into Chopin's store live
+      dir followed, its .vm-store.json left behind); a guest Chopin has no own folder
       for builds from its vms/ folder there, so that folder's input files
       (rebuild-one.sh --input-files) become H's rebuild-inputs/GUEST.  Host to host, by tar over
       ssh; a copied file over 64 MiB that H already holds elsewhere in rebuild-inputs (size and
@@ -17,7 +29,8 @@ copied from Chopin, and the finished guest shipped to Chopin for its vm-store pu
       both; exit 0 only when all are equal.  --dry-run: say what would be copied.
   rebuild-on build GUEST --reserve D M [--host H] [--dir DIR] [--testvm PATH] [--tag TAG] [--no-wait]
       the host: H, else the one pick-host --reserve D M chooses among the table's default amd64
-      build hosts (role build: not choubox); then inputs (as above), and on the host
+      build hosts (role build); then inputs (as above: a check that H can have them, the build
+      ensuring them again under its own pid), and on the host
       rebuild-one.sh from a fixed copy of testvm/ in DIR (default /bkoscratch/rebuild, so the
       guest lands in DIR/vms/GUEST), under that host's cmp-run.sh with GUEST=D%M (D GiB of RAM
       disk, M of memory; WEAR_TAG rebuild:TAG), detached.  The copy is the host's synced
@@ -38,7 +51,10 @@ Hosts are table names or ssh targets.  Chopin is the table's first fleet host (h
 fleet), or BKO_REBUILD_SOURCE.  For tests and private trials: BKO_REBUILD_SSH (ssh words),
 BKO_PICK_HOST, BKO_HOSTS_JSON, BKO_REBUILD_POLL (seconds, default 30), BKO_REBUILD_VM_STORE
 (Chopin's vm-store, default ~/backotter-work/testvm/vm-store), BKO_REBUILD_STORE_ROOT (passed
-to it as VM_STORE_ROOT: a private store).  Exit 0 ok; 1 refused or failed; 2 bad usage.
+to it as VM_STORE_ROOT: a private store), BKO_INPUTS_ENSURE (testvm/inputs-ensure; run here, with
+BKO_REBUILD_SSH's words and Chopin), BKO_INPUTS_FROM (auto, the default: the store, and tar
+for a guest with a folder that is no entry yet; store: the store only; tar: tar only).  Exit 0
+ok; 1 refused or failed; 2 bad usage.
 """
 
 import argparse
@@ -53,6 +69,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOST_PY = os.path.join(HERE, "rebuild_on_host.py")
 ONE = os.path.join(HERE, "rebuild-one.sh")
+ENSURE = os.path.join(HERE, "inputs-ensure")
 HOSTS_PY = os.path.join(HERE, "test2", "t2lib", "hosts.py")
 GUEST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 GIB = 1 << 30
@@ -156,7 +173,113 @@ def differ(want, got):
     return sorted(k for k in set(want) | set(got) if want.get(k) != got.get(k))
 
 
+def ensure_words():
+    return [os.environ.get("BKO_INPUTS_ENSURE") or ENSURE]
+
+
+def ensure_env(src):
+    """inputs-ensure's environment: this tool's ssh words and Chopin."""
+    return dict(os.environ, BKO_INPUTS_SSH=" ".join(shlex.quote(w) for w in ssh_words()), BKO_INPUTS_MIRROR=src)
+
+
+def ensure_one(host, name, token, src):
+    """(rc, kind) of inputs-ensure --host HOST --token TOKEN NAME: kind the line's last word
+    (in.NAME@VID or real), None when it failed; its messages passed on."""
+    r = subprocess.run(ensure_words() + ["--host", host, "--token", token, name], capture_output=True, text=True,
+                       env=ensure_env(src))
+    sys.stderr.write(r.stderr)
+    line = r.stdout.strip().splitlines()[-1] if r.returncode == 0 and r.stdout.strip() else ""
+    return r.returncode, (line.rsplit("\t", 1)[-1] if "\t" in line else None)
+
+
+def inputs_from():
+    w = os.environ.get("BKO_INPUTS_FROM") or "auto"
+    if w not in ("auto", "store", "tar"):
+        raise Refused(f"BKO_INPUTS_FROM is auto, store or tar, not {w!r}")
+    return w
+
+
 def cmd_inputs(a):
+    if inputs_from() == "tar":
+        return cmd_inputs_tar(a)
+    return cmd_inputs_store(a)
+
+
+def cmd_inputs_store(a):
+    """GUEST's folders on H by inputs-ensure (iso-store.md 3.3): links into H's store cache, which
+    fetches them from Chopin's mirror.  A real folder on H (unpublished inputs) is taken only when it
+    is Chopin's, file for file (SHA-256), as the tar path checks.  The holds go at the end: the
+    links stay (gc evicts them later) and rebuild-one.sh takes its own while it builds."""
+    src, host = source(), target(a.host)
+    own, uses = needs(a.guest, getattr(a, "one", ONE))
+    if a.dry_run:
+        for n in own + uses:
+            say(f"{n}: would ensure in.{n} on {host} (inputs-ensure; {'own: the first that is an entry' if n in own else 'uses'})")
+        return 0
+    token = f"rebuild-on-{os.getpid()}"
+    bad, got, nostore = [], [], []
+    auto = inputs_from() == "auto" and host != src
+
+    def real_is_chopins(name):
+        mine = hjson(host, "list", "--hash", name)["dirs"].get(name, {})
+        theirs = hjson(src, "list", "--hash", name)["dirs"].get(name)
+        if theirs is None:
+            return f"{host}:{name} is a real folder there, but {src} has no {name}: move it aside"
+        d = differ(theirs, mine)
+        if d:
+            return (f"{host}:{name} is a real folder that differs from {src}'s ({', '.join(d[:5])}"
+                    + (f" and {len(d) - 5} more" if len(d) > 5 else "") + "): move it aside")
+        return None
+
+    try:
+        mine = None
+        for n in own:
+            rc, kind = ensure_one(host, n, token, src)
+            if rc == 4:
+                continue
+            if rc:
+                bad.append(f"in.{n} can't be had on {host} (inputs-ensure exit {rc})")
+            elif kind == "real" and host != src and (why := real_is_chopins(n)):
+                bad.append(why)
+            else:
+                got.append(f"{n}={kind}")
+            mine = n
+            break
+        if mine is None and auto:
+            nostore.append(f"{a.guest} has no entry ({', '.join('in.' + n for n in own)})")
+        elif mine is None and host != src:
+            bad.append(f"{a.guest} has no entry ({', '.join('in.' + n for n in own)}), so its build reads "
+                       f"{src}'s vms/{a.guest}: BKO_INPUTS_FROM=tar copies that to {host}")
+        elif mine is None:
+            say(f"{a.guest}: no entry {', '.join('in.' + n for n in own)}: it builds from its vms/ folder on {host}")
+        for n in uses:
+            rc, kind = ensure_one(host, n, token, src)
+            if rc == 4 and auto:
+                nostore.append(f"in.{n}, which {a.guest}'s recipe names, is no entry")
+            elif rc == 4:
+                bad.append(f"in.{n}, which {a.guest}'s recipe names, is no entry and {host} has no folder of it: "
+                           f"BKO_INPUTS_FROM=tar copies {src}'s")
+            elif rc:
+                bad.append(f"in.{n} can't be had on {host} (inputs-ensure exit {rc})")
+            elif kind == "real" and host != src and (why := real_is_chopins(n)):
+                bad.append(why)
+            else:
+                got.append(f"{n}={kind}")
+    finally:
+        subprocess.run(ensure_words() + ["--release", token, "--host", host], capture_output=True, text=True,
+                       env=ensure_env(src))
+    if bad:
+        raise Refused("; ".join(bad))
+    if nostore:
+        # Folders not in vm-store yet (before iso-store.md I5, or a new OS's): Chopin's real
+        # folders by tar, as before the store (BKO_INPUTS_FROM=store refuses instead).
+        say(f"{'; '.join(nostore)}: copying {src}'s folders by tar (BKO_INPUTS_FROM=tar's way)")
+        return cmd_inputs_tar(a)
+    say(f"{host}: {a.guest}'s inputs are there: {' '.join(got) or 'its vms/ folder'}")
+    return 0
+
+
+def cmd_inputs_tar(a):
     src, host = source(), target(a.host)
     if host == src:
         say(f"{host} is the inputs' source: nothing to copy")

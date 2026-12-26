@@ -7,6 +7,7 @@ one's documents do (holt-json.md, bko-holt-source); lsblk is a fake; nothing
 here can reach a disk.  Everything runs anywhere with bash (3.2 too) and
 python3."""
 
+import fnmatch
 import json
 import os
 import re
@@ -149,6 +150,13 @@ class Words(LibBase):
         self.assertIn("won't start without forcing it", self.say("needs_force", "/dev/md127", "x"))
         self.assertIn("refused (zfs_failed): boom", self.say("zfs_failed", "rpool", "boom"))
 
+    def test_an_unreadable_config_names_no_option_the_stick_hasnt(self):
+        self.assertEqual(self.say("config_unreadable", "-", "/etc/fstab of the installed system can't be read (Input/output "
+                                  "error (os error 5)), so what it mounts can't be told (--allow-uncovered goes on without it)"),
+                         "/etc/fstab of the installed system can't be read (Input/output error (os error 5)), so what it "
+                         "mounts can't be told; repair that file on the installed system, or check its disk, then run "
+                         "bko-stick-backup again")
+
     def test_no_dev(self):
         self.assertEqual(self.say("uncovered", "-", "the installed system doesn't mount /dev/vdb1, so it wouldn't be "
                                                    "backed up (--allow-uncovered lists it instead)"),
@@ -179,9 +187,14 @@ class Stacked(LibBase):
         r = self.run_bash('INTERNAL=(nvme0n1 nvme1n1); stacked_disks && echo "STACKED [$STACK_WHAT]"')
         self.assertIn("STACKED [md RAID, LUKS, ZFS, LVM]", r.stdout)
 
-    def esps(self, rows, mounted):
+    def esps(self, rows, mounted, elsewhere=()):
+        # MOUNTED: in the tree at $SRC (findmnt -R); ELSEWHERE: mounted, but
+        # not there (bko-store scan's, a mount by hand), which counts as none.
         exe(self.t / "bin" / "lsblk", '#!/bin/bash\ncat <<"EOF"\n' + "".join(r + "\n" for r in rows) + "EOF\n")
-        exe(self.t / "bin" / "findmnt", '#!/bin/bash\n[[ " %s " == *" $3 "* ]]\n' % " ".join(mounted))
+        exe(self.t / "bin" / "findmnt", '#!/bin/bash\ncase "$*" in\n'
+            f'"-R -nro SOURCE {self.t}/src") printf "%s\\n" {" ".join(mounted)} ;;\n'
+            f'"-rn -S "*) [[ " {" ".join((*mounted, *elsewhere))} " == *" $3 "* ]] ;;\n'
+            '*) exit 1 ;;\nesac\n')
         r = self.run_bash('INTERNAL=(vda); unmounted_esps && echo "ESPS [$UNMOUNTED_ESPS]" || echo "NONE [$UNMOUNTED_ESPS]"')
         return r.stdout.split("REASON=")[0].strip()
 
@@ -196,6 +209,8 @@ class Stacked(LibBase):
                 "/dev/vda5 part  c12a7328-f81f-11d2-ba4b-00a0c93ec93b"]
         self.assertEqual(self.esps(rows, ["/dev/vda3"]), "ESPS [/dev/vda1 /dev/vda4]")
         self.assertEqual(self.esps(rows, ["/dev/vda1", "/dev/vda3", "/dev/vda4"]), "NONE []")
+        # Audit F2: an ESP mounted outside $SRC is one the installed system doesn't mount.
+        self.assertEqual(self.esps(rows, ["/dev/vda3", "/dev/vda4"], ["/dev/vda1"]), "ESPS [/dev/vda1]")
 
     def test_whole_disk_btrfs(self):
         self.lsblk({"vda": ["btrfs"]})
@@ -240,17 +255,233 @@ class Unreadable(LibBase):
                                  "/home\tsaved without its metadata: not a directory",
                                  "/gone\tleft out: x: No such file or directory"])
 
-    def words(self, partial, left):
+    def listed(self, text):
+        log = self.t / "backup.log"
+        log.write_text(textwrap.dedent(text))
+        fn = function(SCRIPT.read_text(), "unreadable_list")
+        r = self.run_bash(fn + f"unreadable_list {log}")
+        return r.stdout.split("REASON=")[0].strip().split("\n")
+
+    def test_the_forks_metadata_warnings(self):
+        # F6: the rustic_core fork's warnings that count toward exit 3
+        # (backend/ignore/mapper.rs, osattrs.rs, ignore.rs): the paths are in
+        # the backup, without that metadata.
+        s = self.t / "src"
+        self.assertEqual(self.listed(f"""\
+            2026-12-23T10:00:01 [WARN] - ignoring extended attribute security.selinux of {s}/etc/shadow: Permission denied (os error 13)
+            2026-12-23T10:00:01 [WARN] - ignoring extended attribute system.posix_acl_access of {s}/etc/shadow: Input/output error (os error 5)
+            2026-12-23T10:00:02 [WARN] - ignoring error obtaining xargs: Error getting xattrs for `"{s}/srv/a \\"q\\" \\u{{e9}}"`: `Os {{ code: 5, kind: Uncategorized, message: "Input/output error" }}`
+            2026-12-23T10:00:03 [WARN] - ignoring file flags of {s}/var/f: Operation not supported (os error 95)
+            2026-12-23T10:00:04 [WARN] - ignoring attributes of {s}/var/g: Input/output error (os error 5)
+            2026-12-23T10:00:05 [WARN] - {s}/home/ada/deep: .ignore not read (a path of PATH_MAX bytes or more), so what it excludes is backed up
+            """), [
+            "/etc/shadow\tsaved without its metadata: extended attribute security.selinux: Permission denied (os error 13); "
+            "saved without its metadata: extended attribute system.posix_acl_access: Input/output error (os error 5)",
+            '/srv/a "q" \u00e9\tsaved without its metadata: its extended attributes couldn\'t be listed: Input/output error',
+            "/var/f\tsaved without its metadata: file flags: Operation not supported (os error 95)",
+            "/var/g\tsaved without its metadata: attributes: Input/output error (os error 5)",
+            "/home/ada/deep\tsaved without its ignore file: .ignore not read (a path of PATH_MAX bytes or more), "
+            "so what it excludes is backed up"])
+
+    def test_left_out_wins_over_metadata(self):
+        s = self.t / "src"
+        self.assertEqual(self.listed(f"""\
+            2026-12-23T10:00:01 [WARN] - ignoring extended attribute user.x of {s}/srv/big: Input/output error (os error 5)
+            2026-12-23T10:00:02 [WARN] - error: scan {s}/srv/big: Input/output error (os error 5)
+            """), ["/srv/big\tleft out: Input/output error (os error 5)"])
+
+    def words(self, partial, left, unnamed="no", ign=None):
         fn = function(SCRIPT.read_text(), "partial_words")
-        r = self.run_bash(fn + f"PARTIAL={partial} LEFT_OUT={left}; partial_words")
+        n = "" if ign is None else f" NO_IGNORE={ign}"
+        r = self.run_bash(fn + f"PARTIAL={partial} LEFT_OUT={left}{n} PARTIAL_UNNAMED={unnamed}; partial_words")
         return r.stdout.split("REASON=")[0].strip()
+
+    def test_unnamed_is_not_said_left_out(self):
+        # F6: exit 3 with a log the list knows nothing of: never "NOT in the backup".
+        w = self.words(1, 0, "yes")
+        self.assertNotIn("NOT in the backup", w)
+        self.assertIn("doesn't say what", w)
+
+    def said(self, rows, partial, left):
+        f = self.t / "unreadable.txt"
+        f.write_text("".join(f"{p}\t{w}\n" for p, w in rows))
+        t = SCRIPT.read_text()
+        fn = function(t, "partial_list") + function(t, "partial_rest")
+        r = self.run_bash(fn + f"SNAP_ID=abc PARTIAL={partial} LEFT_OUT={left} PARTIAL_UNNAMED=no; "
+                               f"partial_list {f} /x/unreadable.txt; say \"$(partial_rest)\"")
+        return re.sub(r"^\S+ ", "", r.stdout.split("REASON=")[0].strip(), flags=re.M)
+
+    def test_metadata_losses_listed_apart_and_never_the_rest(self):
+        out = self.said([("/srv/big", "left out: Input/output error"),
+                         ("/etc/shadow", "saved without its metadata: extended attribute security.selinux: x")], 2, 1)
+        self.assertEqual(out.split("\n")[:4], [
+            "  Left out, NOT in the backup:", "    /srv/big: Input/output error",
+            "  Saved without some of their metadata (they ARE in the backup; a restore gives them back without what's said):",
+            "    /etc/shadow: saved without its metadata: extended attribute security.selinux: x"])
+        self.assertNotIn("The rest is backed up", out)
+        out = self.said([("/etc/shadow", "saved without its metadata: x")], 1, 0)
+        self.assertNotIn("Left out", out)
+        self.assertNotIn("The rest is backed up", out)
+        out = self.said([("/srv/big", "left out: Input/output error")], 1, 1)
+        self.assertNotIn("Saved without", out)
+        self.assertIn("The rest is backed up and checked: snapshot abc, tagged partial:1.", out)
 
     def test_partial_words(self):
         self.assertEqual(self.words(2, 2), "2 path(s) couldn't be read whole, and are NOT in the backup")
+        # (Audit 2026-12-23 review: "some of", as listed: an extended attribute
+        # lost is no owner, mode or times lost.)
         self.assertEqual(self.words(1, 0), "1 path(s) couldn't be read whole: they are in the backup WITHOUT "
-                                           "their metadata (owner, mode, times, attributes)")
+                                           "some of their metadata (as listed: an extended attribute, such as an "
+                                           "SELinux label or an ACL; flags; or all of it)")
         self.assertEqual(self.words(3, 1), "3 path(s) couldn't be read whole: 1 are NOT in the backup, "
-                                           "2 are in it WITHOUT their metadata")
+                                           "2 are in it WITHOUT some of their metadata")
+        self.assertEqual(self.words(3, 1, ign=0), self.words(3, 1))
+
+    def test_partial_words_an_ignore_file_not_read_lost_nothing(self):
+        # The fork's PATH_MAX warning (ignore.rs): the folder is in the backup
+        # whole, and what its ignore file excludes is in it too.
+        self.assertEqual(self.words(1, 0, ign=1), "1 path(s) couldn't be read whole: they are folders whose ignore "
+                                                  "file couldn't be read (a path of PATH_MAX bytes or more): they are "
+                                                  "in the backup whole, and what that file excludes is too")
+        self.assertEqual(self.words(4, 1, ign=1), "4 path(s) couldn't be read whole: 1 are NOT in the backup, 2 are "
+                                                  "in it WITHOUT some of their metadata, 1 are in it whole, but their "
+                                                  "ignore file couldn't be read (what it excludes is in it too)")
+        self.assertEqual(self.words(2, 0, ign=1), "2 path(s) couldn't be read whole: 1 are in the backup WITHOUT some "
+                                                  "of their metadata, 1 are in it whole, but their ignore file couldn't "
+                                                  "be read (what it excludes is in it too)")
+        self.assertEqual(self.words(3, 1, ign=2), "3 path(s) couldn't be read whole: 1 are NOT in the backup, 2 are in "
+                                                  "it whole, but their ignore file couldn't be read (what it excludes is "
+                                                  "in it too)")
+
+    def test_the_ignore_only_rows_are_counted_apart(self):
+        # NO_IGNORE: the rows that lost only their ignore file (a row that
+        # lost metadata too counts as metadata).
+        text = SCRIPT.read_text()
+        line = re.search(r"^    NO_IGNORE=\$\(awk .*$", text, re.M).group(0)
+        f = self.t / "work" / "unreadable.txt"
+        f.parent.mkdir(exist_ok=True)
+        f.write_text("/a\tsaved without its ignore file: .ignore not read\n"
+                     "/b\tsaved without its ignore file: .ignore not read; saved without its metadata: x\n"
+                     "/c\tsaved without its metadata: y; saved without its ignore file: z\n"
+                     "/d\tleft out: e\n/e\tsaved without its ignore file: .gitignore not read\n")
+        r = self.run_bash(line.strip() + '\necho "N=$NO_IGNORE"')
+        self.assertIn("N=2\n", r.stdout, r.stderr)
+        self.assertIn('"not read whole: $PARTIAL: $LEFT_OUT left out, $((PARTIAL - LEFT_OUT - NO_IGNORE)) without some '
+                      'of their metadata, $NO_IGNORE without their ignore file (unreadable.txt)"', text)
+
+    def test_a_refused_listing_above_the_tree_isnt_counted(self):
+        # The fork leaves out of exit 3 a PermissionDenied listing the
+        # extended attributes of a directory above the tree (mapper.rs: above
+        # && xattr_list_refused), as restic does: it is no path of the backup,
+        # and partial:N doesn't count it (audit 2026-12-23 review).
+        s = self.t / "src"
+        pd = '`Os { code: 13, kind: PermissionDenied, message: "Permission denied" }`'
+        io = '`Os { code: 5, kind: Uncategorized, message: "Input/output error" }`'
+        xa = "[WARN] - ignoring error obtaining xargs: Error getting xattrs for"
+        self.assertEqual(self.listed(f"""\
+            2026-12-23T10:00:01 {xa} `"{self.t}"`: {pd}
+            2026-12-23T10:00:01 {xa} `"/"`: {pd}
+            2026-12-23T10:00:02 {xa} `"{s}"`: {pd}
+            2026-12-23T10:00:03 {xa} `"{s}/etc"`: {pd}
+            2026-12-23T10:00:04 {xa} `"{self.t}"`: {io}
+            """), [
+            "/\tsaved without its metadata: its extended attributes couldn't be listed: Permission denied",
+            "/etc\tsaved without its metadata: its extended attributes couldn't be listed: Permission denied",
+            f"{self.t}\tsaved without its metadata: its extended attributes couldn't be listed: Input/output error"])
+
+    def warned(self, lines, snippet):
+        (self.t / "work" / "warnings.txt").write_text("".join("\t".join(x) + "\n" for x in lines))
+        t = SCRIPT.read_text()
+        fns = "".join(function(t, n) for n in ("partial_words", "partial_list", "partial_rest", "restore_words", "restore_whys", "show_warnings", "finish"))
+        r = self.run_bash(snippet, extra=fns)
+        return r.returncode, r.stdout.split("REASON=")[0]
+
+    def test_warnings_on_the_confirm_screen(self):
+        self.assertEqual(self.warned([("kept", "keep it")], "show_warnings"), (0, ""))
+        rc, out = self.warned([("refused", "no pools"), ("ask", "empty LV")] + [("warning", f"n{i}") for i in range(10)],
+                              "show_warnings")
+        lines = out.splitlines()
+        self.assertEqual(lines[:4], ["", "WARNING: a restore will REFUSE this backup as it is: no pools",
+                                     "WARNING: a restore will need a decision about this: empty LV", "Note: n0"])
+        self.assertEqual((len(lines), lines[-1]), (12, "... and 2 more: the whole list is in the log."))
+
+    FINISH = """OWN_MNT=no S0_PENDING=no ON_STICK=no HDR_DIR= STICK= PW= PW_OURS=no POWEROFF=no EXCL=() DEGRADED=()
+SNAP_ID=abc SNAP_CHECKED=yes LEFT_OUT=0 PARTIAL_UNNAMED=no LEFT=() GAPS=() RAW_DIRTY=no RESULT=PARTIAL
+sync() { :; }
+"""
+
+    def test_a_refused_restore_ends_partial(self):
+        for mark, kind, words in (("refused", "refused", "a restore will refuse this backup as it is"),
+                                  ("asks", "ask", "a restore will need a decision before it uses this backup")):
+            rc, out = self.warned([(kind, "no pools")], self.FINISH + f"PARTIAL=0 RESTORE={mark}; finish")
+            self.assertEqual(rc, 3, out)
+            self.assertIn(f"RESULT: PARTIAL: {words}:", out)
+            self.assertIn("no pools", out)
+            self.assertIn(f"tagged restore-{mark}", out)
+            self.assertNotIn("couldn't be read whole", out)
+            self.assertNotIn("Done: the backup is checked", out)
+            self.assertTrue(out.strip().splitlines()[-1].startswith(f"Done, but {words}"), out)
+
+    def test_unreadable_files_and_a_refused_restore(self):
+        (self.t / "work" / "unreadable.txt").write_text("/x\tleft out: I/O error\n")
+        rc, out = self.warned([("refused", "no pools")], self.FINISH + "PARTIAL=1 LEFT_OUT=1 RESTORE=refused; finish")
+        self.assertEqual((rc, out.count("RESULT: ")), (3, 1), out)
+        # (partial_list's sections, F6: what is left out under its heading.)
+        self.assertIn("Left out, NOT in the backup:", out)
+        self.assertIn("/x: I/O error", out)
+        self.assertIn("Also: a restore will refuse", out)
+
+    def test_a_failed_zfs_from_the_layout_to_the_result(self):
+        # What the dump marks when the system's zpool or zfs gave no answer,
+        # or a pool isn't imported (holt/src/report/zfs.rs), ends PARTIAL,
+        # never powered off; a layout without ZFS, or with one that answers,
+        # ends as before.
+        t = SCRIPT.read_text()
+        read = re.search(r'^"\$STOREPY" warnings "\$WORK/layout.json".*?^fi\n', t, re.M | re.S).group(0)
+        ends = re.search(r"^\[\[ \$PARTIAL -eq 0 && -z \$RESTORE \]\] \|\| RESULT=PARTIAL$", t, re.M).group(0)
+        fns = "".join(function(t, n) for n in ("restore_words", "restore_whys", "excl_text", "finish"))
+        fakes = 'die() { echo "DIED: $*"; exit 1; }\nsystemctl() { echo "systemctl $*"; }\n'
+        run = fakes + self.FINISH.replace("POWEROFF=no", "POWEROFF=yes").replace("RESULT=PARTIAL", "RESULT=PASS") + (
+            f"STACKED=no NO_IGNORE=0 LEFT_EMPTY=() NAME=BKOBACKUP STAMP=s MDIR= WROTE=yes ON_STICK=yes PARTIAL=0 RESTORE= STOREPY={BIN}/bko-store\n"
+            f"{read}{ends}\nfinish\n")
+        pool = {"imported_pools": [{"name": "rpool"}], "datasets": []}
+        lost = ["zpool status rpool failed: the pool's vdev tree isn't recorded",
+                "ZFS: the labels on sda4 have the pool tank in use, but `zpool list` failed",
+                "ZFS: the labels on sdb1 have the pool old exported, and it isn't imported here",
+                "ZFS: rpool/work is encrypted with the key of rpool/secure"]
+        for why, tools in [(w, pool) for w in lost] + [(None, None), (None, pool)]:
+            layout = {"storage": {"zfs": {"tools": tools}}, "warnings": ["something else"] + [why] * bool(why)}
+            if why:
+                layout["restore_refused"] = [{"text": why, "accept": None}]
+            (self.t / "work" / "layout.json").write_text(json.dumps(layout))
+            r = self.run_bash(run, extra=fns)
+            out, said = r.stdout.split("REASON=")[0], self.t / "work" / "RESULT"
+            self.assertTrue(said.exists(), r.stdout + r.stderr)
+            result = said.read_text()
+            said.unlink()
+            if why:
+                self.assertEqual((r.returncode, re.findall(r"RESULT: (\w+)", out)), (3, ["PARTIAL"]), out + r.stderr)
+                self.assertIn(why, out)
+                self.assertNotIn("systemctl", out)
+                self.assertEqual(result.splitlines()[0], "PARTIAL")
+                self.assertIn(f"\nrestore-refused\nit will refuse: {why}\n", result)
+            else:
+                self.assertEqual(r.returncode, 0, out + r.stderr)
+                self.assertIn("Done: the backup is checked.  You can shut down and remove the stick.\nsystemctl poweroff", out)
+                self.assertNotIn("refuse", out + result)
+                self.assertEqual(result.splitlines()[0], "PASS")
+
+    def test_bash_reads_the_script(self):
+        r = subprocess.run([BASH, "-n", str(SCRIPT)], capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+
+    def test_warnings_come_before_the_first_write(self):
+        t = SCRIPT.read_text()
+        read, shown = t.index('"$STOREPY" warnings "$WORK/layout.json"'), t.index("    show_warnings\n} | tee")
+        self.assertLess(read, shown)
+        self.assertLess(shown, t.index("STEP=done RESULT=DRY"))
+        self.assertIn('for tg in "${DEGRADED[@]}" ${RESTORE:+"restore-$RESTORE"}; do opts+=(--tag "$tg")', t)
+        self.assertIn('[[ $PARTIAL -eq 0 && -z $RESTORE ]] || RESULT=PARTIAL', t)
 
     def dir_with_a_lost_file(self, listed):
         """$SRC/usr/bin holding ld.gold, ld.bfd and a subdir; a fake rustic-bko whose
@@ -293,6 +524,25 @@ class Unreadable(LibBase):
         lines = r.stdout.split("REASON=")[0].strip().split("\n")
         self.assertEqual(lines, ["/usr/bin\tleft out: Error: Error while backing up `/usr/bin`"], r.stderr)
         self.assertFalse((self.t / "rustic-args").exists())
+
+    def test_each_run_starts_without_the_last_runs_logs(self):
+        # F12: rustic-bko's --log-file appends (log4rs) and /run/backotter
+        # lives for the whole boot: every log a run writes (rlog NAME) is
+        # removed at its start, or a second run's unreadable_list reads the
+        # first run's warnings too.
+        text = SCRIPT.read_text()
+        used = set(re.findall(r"\$\(rlog ([a-z0-9-]+)\)", text))
+        if '$(rlog "backup-$part")' in text:
+            parts = re.search(r"^    for part in ([a-z ]+); do$", text, re.M)
+            self.assertTrue(parts, "the ESP/BE loop moved")
+            used |= {"backup-" + x for x in parts.group(1).split()}
+        rm = re.search(r'^rm -f "\$RUN"/log/\{([a-z0-9,-]+)\}\.log((?: "\$RUN"/log/[a-z0-9*-]+\.log)*)$', text, re.M)
+        self.assertTrue(rm, "the run's rm of its logs moved")
+        self.assertIn("backup-be", used)
+        # (And by a glob after the list: the raw volumes' backup-raw*.)
+        globs = re.findall(r'"\$RUN"/log/([a-z0-9*-]+)\.log', rm.group(2))
+        left = {u for u in used - set(rm.group(1).split(",")) if not any(fnmatch.fnmatchcase(u, g) for g in globs)}
+        self.assertEqual(left, set())
 
     def test_list_waits_for_the_snapshot(self):
         # The list is made once the run's snapshot is known, from it.
@@ -364,16 +614,84 @@ class EspCopies(LibBase):
     def test_backed_up_then_merged_into_one_snapshot(self):
         t = SCRIPT.read_text()
         self.assertIn('--group-by "host,label" --as-path / --tag bko-unchecked', t)
-        self.assertIn('--group-by "host,label" --as-path /run/bko-esp', t)
-        self.assertIn('merge --delete --tag bko-unchecked "${SNAPOPTS[@]}" "${tree_snap[0]}" "${esp_snap[0]}"', t)
+        self.assertIn('--group-by "host,label" --as-path "$as"', t)
+        self.assertIn('from=$ESP_COPIES as=/run/bko-esp', t)
+        self.assertIn('from=$BE_COPIES as=/run/bko-be', t)
+        self.assertIn('merged=("${tree_snap[0]}")', t)
+        self.assertIn('merged+=("${part_snap[0]}")', t)
+        self.assertIn('merge --delete --tag bko-unchecked "${SNAPOPTS[@]}" "${merged[@]}"', t)
         # The tree first, then the copies, merged before the run's snapshot
         # is looked up; the snapshot keeps the tree's tags and host.
-        self.assertLess(t.index("save_rustic_log backup\n"), t.index("$(rlog backup-esp)"))
+        self.assertLess(t.index("save_rustic_log backup\n"), t.index('$(rlog "backup-$part")'))
         self.assertLess(t.index("merge --delete"), t.index("SNAP_ID=${NEW_SNAPS[0]}"))
         self.assertIn('opts+=(--tag "$tg"); SNAPOPTS+=(--tag "$tg")', t)
-        self.assertIn('SNAPOPTS+=(--tag "excluded:$p")', t)
+        self.assertIn('SNAPOPTS+=(--tag "excluded:$(tag_name "$p")")', t)
         self.assertIn('SNAPOPTS+=(--host "$SNAPHOST")', t)
         self.assertIn("esp_copies_dir", function(t, "open_stacked"))
+        self.assertIn("be_copies_dir", function(t, "open_stacked"))
+        self.assertIn('unreadable_list "$RUN/log/backup-be.log" "$SNAP_ID" "$BE_COPIES" /run/bko-be', t)
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class BeCopies(LibBase):
+    """F6 (the user 2026-12-16): source open mounts each inactive ZFS boot
+    environment's datasets on the stick, outside the tree (each extra entry
+    of kind zfs_be's `at`); the backup takes their one directory as
+    /run/bko-be and merges it with the tree's snapshot."""
+
+    AT = "/run/bko-holt/source/be"
+
+    def be(self, ds, rel, at=None):
+        return {"kind": "zfs_be", "dev": ds, "target": f"/run/bko-be/{rel}",
+                "at": at if at is not None else f"{self.AT}/{rel}", "fstype": "zfs"}
+
+    def copies(self, *extra):
+        p = self.t / "doc.json"
+        p.write_text(json.dumps(doc(extra=list(extra))))
+        return self.run_bash(f'SRC_DOC={p}; be_copies_dir; echo "BE_COPIES=[$BE_COPIES]"')
+
+    def test_doc_part(self):
+        d = doc(extra=[self.be("rpool/ROOT/old", "old"),
+                       {"kind": "esp_copy", "dev": "/dev/vdb1", "target": "/run/bko-esp/0b0b", "at": "/x/0b0b"}])
+        p = self.t / "doc.json"
+        p.write_text(json.dumps(d))
+        r = self.run_bash(f"source_doc {p} be_copies")
+        self.assertEqual(r.stdout.split("REASON=")[0].strip(), f"/run/bko-be/old\t{self.AT}/old")
+
+    def test_one_directory_on_the_stick(self):
+        r = self.copies(self.be("rpool/ROOT/old", "old"), self.be("rpool/ROOT/old/var", "old/var"),
+                        self.be("zroot/ROOT/b", "zroot/ROOT/b"))
+        self.assertIn(f"BE_COPIES=[{self.AT}]", r.stdout, r.stdout + r.stderr)
+        # Names with dots in them, .. too, are names like any other (the
+        # review of F6, 2026-12-16).
+        r = self.copies(self.be("zroot/ROOT/void..old", "void..old"), self.be("zroot/ROOT/void..old/v", "void..old/..v"),
+                        self.be("zroot/ROOT/.x", ".x"), self.be("zroot/ROOT/x..", "x../..."))
+        self.assertIn(f"BE_COPIES=[{self.AT}]", r.stdout, r.stdout + r.stderr)
+        r = self.copies({"kind": "esp_copy", "dev": "/dev/vdb1", "target": "/run/bko-esp/0b0b", "at": "/x/0b0b"})
+        self.assertIn("BE_COPIES=[]", r.stdout, r.stdout + r.stderr)
+
+    def test_refused_when_not_so(self):
+        # No `at`, two directories, a place that isn't the target's, one in
+        # the tree, a target outside /run/bko-be.
+        bad = [
+            [self.be("rpool/ROOT/old", "old", "")],
+            [self.be("rpool/ROOT/old", "old"), self.be("rpool/ROOT/new", "new", "/run/other/new")],
+            [self.be("rpool/ROOT/old", "old", f"{self.AT}/new")],
+            [self.be("rpool/ROOT/old", "old", f"{self.t}/src/run/old")],
+            [dict(self.be("rpool/ROOT/old", "old"), target="/run/elsewhere/old")],
+            [self.be("rpool/ROOT/old", "../old")],
+            [self.be("rpool/ROOT/old", "old/..")],
+            [self.be("rpool/ROOT/old", "old/../new")],
+            [self.be("rpool/ROOT/old", "./old")],
+            [self.be("rpool/ROOT/old", "old//var")],
+            [self.be("rpool/ROOT/old", "..")],
+            [self.be("rpool/ROOT/old", "old", f"{self.AT}/../be/old")],
+        ]
+        for extra in bad:
+            r = self.copies(*extra)
+            self.assertNotIn("BE_COPIES=[", r.stdout, extra)
+            self.assertIn("REASON=", r.stdout)
+            self.assertNotEqual(r.stdout.split("REASON=")[1].strip(), "", extra)
 
 
 class RestoreFinds(unittest.TestCase):
@@ -407,6 +725,57 @@ class RestoreFinds(unittest.TestCase):
         self.assertEqual(self.layout_of(("20261201-000000", "PASS"), ("20261205-000000", "PARTIAL"),
                                         ("20261209-000000", "FAIL")), "logs/20261205-000000/layout.json")
         self.assertEqual(self.layout_of(("20261211-000000", "FAIL")), "layout.json")
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class ReadmeLoad(LibBase):
+    """F9: README.txt's restore command names each disk by its /dev/disk/by-id
+    link, never by the kernel name it had at the backup, its serial beside it."""
+
+    def readme(self, only_disk="no"):
+        t = self.t
+        dev, byid = t / "dev", t / "by-id"
+        dev.mkdir()
+        byid.mkdir()
+        for n in ("nvme0n1", "nvme1n1", "nvme0n1p1", "vda"):
+            (dev / n).write_text("")
+        for link, to in (("nvme-eui.0025385", "nvme0n1"), ("nvme-Samsung_990_S7KGNU0X123", "nvme0n1"),
+                         ("nvme-Samsung_990_S7KGNU0X123-part1", "nvme0n1p1"), ("wwn-0x5002538e", "nvme1n1"),
+                         ("nvme-WD_SN770_22X9", "nvme1n1")):
+            os.symlink(dev / to, byid / link)
+        exe(t / "bin" / "lsblk", textwrap.dedent("""\
+            #!/bin/bash
+            case ${@: -1} in
+                */nvme0n1) echo "S7KGNU0X123" ;;
+                */nvme1n1) echo "22X9" ;;
+                *) echo "" ;;
+            esac
+            """))
+        s = SCRIPT.read_text()
+        fn = function(s, "disk_by_id") + function(s, "readme_load")
+        r = self.run_bash(fn + f"BY_ID={byid} INTERNAL=(nvme0n1 nvme1n1 vda) ONLY_DISK={only_disk} SNAP_ID=abc; readme_load")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.split("REASON=")[0], byid
+
+    def test_by_id_with_the_serial_beside_it(self):
+        out, b = self.readme()
+        self.assertIn(f"--map nvme0n1={b}/nvme-Samsung_990_S7KGNU0X123 --erase {b}/nvme-Samsung_990_S7KGNU0X123 \\\n", out)
+        self.assertIn(f"--map nvme1n1={b}/wwn-0x5002538e --erase {b}/wwn-0x5002538e \\\n", out)  # the WWN first
+        self.assertIn(f"nvme0n1, serial S7KGNU0X123: {b}/nvme-Samsung_990_S7KGNU0X123\n", out)
+        self.assertIn(f"nvme1n1, serial 22X9: {b}/wwn-0x5002538e\n", out)
+        # No by-id link at all: the kernel name, said as one that can change.
+        self.assertIn("--map vda=/dev/vda --erase /dev/vda \\\n", out)
+        self.assertIn("vda, serial none: no /dev/disk/by-id name", out)
+        self.assertNotIn("--only-disk", out)
+        self.assertNotIn("--map nvme0n1=/dev/nvme0n1", out)
+
+    def test_only_disk_by_id_too(self):
+        out, b = self.readme("yes")
+        self.assertIn(f"--erase {b}/nvme-Samsung_990_S7KGNU0X123 --only-disk {b}/nvme-Samsung_990_S7KGNU0X123 \\\n", out)
+        self.assertIn("--erase /dev/vda --only-disk vda \\\n", out)
+
+    def test_the_readme_runs_it(self):
+        self.assertIn("\n    readme_load\n", SCRIPT.read_text())
 
 
 @unittest.skipUnless(BASH, "needs bash")
@@ -462,6 +831,9 @@ with open(os.path.join(t, "keys-seen"), "a") as f:
     f.write(json.dumps(contents) + "\n")
 base = {"format": "bko-holt-source", "action": "open", "closed": [], "close_problems": [], "degraded": [],
         "extra": [], "unmounted": [], "notes": [], "opened": []}
+if sc.get("cut"):
+    print(json.dumps(base)[:40], end="")
+    print("bko-holt: standard output: No space left on device (os error 28)", file=sys.stderr); sys.exit(1)
 if sc.get("refuse"):
     base.update(ok=False, refused=[sc["refuse"]])
     print(json.dumps(base)); sys.exit(1)
@@ -542,6 +914,11 @@ class Open(LibBase):
         self.assertIn("REASON=/dev/vda2 wasn't shut down cleanly (its journal or log needs replaying); "
                       "boot the installed system and shut it down properly first", r.stdout)
 
+    def test_words_cut_short(self):
+        self.scenario(cut=True)
+        r = self.open_it("")
+        self.assertIn("REASON=bko-holt source open failed (exit 1): bko-holt: standard output: No space left on device", r.stdout)
+
     def test_refusal_without_a_dev(self):
         self.scenario(refuse={"code": "two_roots", "dev": None, "text": "want one installed system, found 2: a, b"})
         r = self.open_it("")
@@ -553,6 +930,53 @@ class Open(LibBase):
         r = self.run_bash('INTERNAL=(vda); release_src() { :; }; open_source; close_source && echo "CLOSED $SRC_OPEN"')
         self.assertIn("CLOSED no", r.stdout, r.stdout + r.stderr)
         self.assertIn("source close --json", (self.t / "calls").read_text())
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class ReleaseMnt(LibBase):
+    """release_mnt over a fake /proc, as on ImgTest2's ubuntu24+img close
+    (2026-12-15, bko-holt's copy of the same walk): the first process found
+    in udevd's namespace was a udev worker, gone before nsenter opened its
+    namespace.  The namespace must still be done, by the next process in it,
+    and each namespace only once; our own is never entered."""
+
+    def test_namespace_done_when_its_first_process_is_gone(self):
+        t = self.t
+        proc_ = t / "proc"
+        d = "/mnt/bko-src"
+        held = f"22 1 0:40 / {d} rw,relatime shared:9 - ext4 /dev/vda2 rw\n"
+        free = "21 1 0:20 / / rw - ext4 /dev/sdz1 rw\n"
+        # Glob order: 27677 464 468 500 600.
+        for pid, ns, comm, info in [("self", "mnt:[1]", "bash", free),
+                                    ("27677", "mnt:[2]", "(udev-worker)", held),
+                                    ("464", "mnt:[3]", "systemd-resolve", held),
+                                    ("468", "mnt:[2]", "systemd-udevd", held),
+                                    ("500", "mnt:[2]", "udevadm", held),
+                                    ("600", "mnt:[1]", "bash", held)]:
+            p = proc_ / pid
+            (p / "ns").mkdir(parents=True)
+            os.symlink(ns, p / "ns" / "mnt")
+            (p / "comm").write_text(comm + "\n")
+            (p / "mountinfo").write_text(info)
+        # nsenter -t PID -m umount --recursive DIR: the worker is gone by the
+        # time nsenter opens its namespace.
+        exe(t / "bin" / "nsenter", textwrap.dedent(f"""\
+            #!/bin/sh
+            if [ "$2" = 27677 ]; then
+                rm -r {proc_}/27677
+                echo "nsenter: cannot open /proc/$2/ns/mnt: No such file or directory" >&2
+                exit 1
+            fi
+            echo "$*" >> {t}/nsenter.log
+            """))
+        fn = function(LIB.read_text(), "release_mnt", "bko-stick-lib")
+        self.assertIn("/proc/", fn)
+        r = self.run_bash(f"release_mnt {d}", extra=fn.replace("/proc/", f"{proc_}/"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        log = t / "nsenter.log"
+        self.assertEqual(log.read_text() if log.exists() else "",
+                         f"-t 464 -m umount --recursive {d}\n-t 468 -m umount --recursive {d}\n",
+                         r.stdout + r.stderr)
 
 
 class Script(unittest.TestCase):
@@ -576,7 +1000,7 @@ class Script(unittest.TestCase):
         # refusal of what nothing mounts.
         t = SCRIPT.read_text()
         plain = re.search(r"^if stacked_disks; then\n.*?^else\n(.*?)^fi\n", t, re.M | re.S).group(1)
-        e6 = re.search(r"if unmounted_esps; then\n(.*?)\n    else\n(.*?)\n    fi\n", plain, re.S)
+        e6 = re.search(r"if unmounted_esps; then\n(.*?)\n        else\n(.*?)\n        fi\n", plain, re.S)
         self.assertTrue(e6, plain)
         self.assertLess(plain.index('mount_installed "$ROOT"'), plain.index("if unmounted_esps"))
         self.assertLess(e6.group(1).index('umount -R "$SRC"'), e6.group(1).index("open_stacked"))

@@ -18,7 +18,7 @@ use crate::screen::{Canvas, DIALOG};
 use crate::term::keys::Key;
 use crate::text::{cap, Clean};
 
-use super::list::{items_window, FRAME_COL, FRAME_W, ROW_COL, ROW_W};
+use super::list::{items_need, items_window, FRAME_COL, FRAME_W, ROW_COL, ROW_W};
 
 /// The most characters a field takes.
 pub const VALUE_MAX: usize = 32;
@@ -74,6 +74,11 @@ impl Serials {
 
     fn heights(&self) -> Vec<usize> {
         self.rows.iter().map(Vec::len).collect()
+    }
+
+    /// Rows that show any one disk whole, its serial too (`items_need`).
+    pub fn need(&self) -> usize {
+        items_need(&self.heights())
     }
 
     /// Put the focus on field `i`.
@@ -227,5 +232,18 @@ mod tests {
         let first = d.lines().find(|l| l.contains("Samsung")).unwrap_or("");
         assert!(first.contains("[      ]"), "{first:?}");
         assert_eq!(c.cursor.map(|(r, _)| r), d.lines().position(|l| l.contains("Samsung")).map(|r| r as u16));
+        // However few rows it has, the field typed into is on the screen.
+        for window in 3..=6 {
+            s.window = window;
+            for i in [0, 1, 2, 1, 0] {
+                s.focus(i);
+                let mut c = Canvas::new(8, 80, DIALOG);
+                s.draw(&mut c, 0, true);
+                let d = c.dump(Lines::Ascii, false);
+                assert!(c.cursor.is_some(), "field {i} in {window} rows: {d}");
+                // Its serial too, but for a middle one between both markers.
+                assert!(d.contains(&format!("S6PXNM0T41234{i}A")) || (i == 1 && window == 3), "serial {i} in {window} rows: {d}");
+            }
+        }
     }
 }

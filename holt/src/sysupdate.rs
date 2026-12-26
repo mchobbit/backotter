@@ -462,7 +462,7 @@ pub(crate) struct Input<'a> {
     pub arch: &'a str,
     /// The whole mount table, pseudo filesystems included.
     pub mounts: &'a [Mount],
-    /// The mounted ESPs, (device, mount point).
+    /// The mounted ESPs, (device, mount point), the system's own first.
     pub esps: &'a [(String, String)],
     /// Where an XBOOTLDR partition is mounted, if one is.
     pub xbootldr: Option<String>,
@@ -470,6 +470,8 @@ pub(crate) struct Input<'a> {
     pub parts: Vec<Part>,
     /// The device a mount is of (report's `mount_dev`).
     pub device: &'a dyn Fn(&Mount) -> Option<String>,
+    /// Whether another disk is over KDE Linux's btrfs or ESP.
+    pub own: Option<&'a crate::covered::OwnPlaces<'a>>,
     /// The image file a mount reads, as a path on the running system: its
     /// loop device's backing file, or a file-backed erofs mount's own
     /// (report's `image_file`).
@@ -1112,6 +1114,8 @@ pub(crate) struct KdeLinux {
     #[cfg_attr(not(test), allow(dead_code))]
     pub refusals: Vec<String>,
     pub warnings: Vec<String>,
+    /// Those of `warnings` that say load refuses the dump.
+    pub load_refuses: Vec<String>,
     /// The backup tree (docs/design/kde-linux.md, "One tree convention"),
     /// when the layout is one v1 supports.
     pub sources: Option<Vec<BackupSource>>,
@@ -1180,7 +1184,34 @@ fn kdelinux_read(
         }
         Some(if dir.is_empty() { "/".to_string() } else { dir.to_string() })
     });
-    if backing.is_none() {
+    // The btrfs top level mounted at T (subvol=/): the one `/` is a subvolume
+    // of, where another btrfs is mounted over it.
+    let root = inp.mounts.iter().rev().find(|m| m.target == "/");
+    let top_at = |t: &str| {
+        let mut tops = inp
+            .mounts
+            .iter()
+            .rev()
+            .filter(|m| m.target == t && m.fstype == "btrfs" && m.root == "/");
+        let last = tops.clone().next();
+        tops.find(|m| root.is_some_and(|r| r.devno == m.devno))
+            .or(last)
+    };
+    // Another disk over it: what is read there is no part of the system.  The
+    // image file isn't seen then, but /usr's source says where it was.
+    let place = top.clone().or_else(|| {
+        let file = &usr?.source;
+        let file = file.strip_prefix("/sysroot").unwrap_or(file);
+        Some(file.rsplit_once('/')?.0.to_string())
+    });
+    let own_top = place.as_deref().and_then(top_at);
+    let own_dev = own_top.and_then(|m| (inp.device)(m));
+    let hidden = |dev: &Option<String>, at: &Option<String>| {
+        inp.own?
+            .refusal("KDE Linux", dev.as_deref()?, at.as_deref()?)
+    };
+    let top_hidden = hidden(&own_dev, &place);
+    if backing.is_none() && top_hidden.is_none() {
         refusals.push(match usr {
             None => "this is KDE Linux, but /usr is not an erofs mount: a layout bko-holt hasn't seen".into(),
             Some(m) => format!(
@@ -1189,23 +1220,23 @@ fn kdelinux_read(
             ),
         });
     }
-    // The btrfs top level, mounted at <top> (subvol=/).
-    let top_mount = top.as_deref().and_then(|t| {
-        inp.mounts
-            .iter()
-            .rev()
-            .find(|m| m.target == t && m.fstype == "btrfs" && m.root == "/")
-    });
+    let top_mount = own_top.filter(|_| top.is_some());
     if let (Some(t), None) = (top.as_deref(), top_mount) {
         refusals.push(format!(
             "KDE Linux's image files are in {t}, which isn't the btrfs top level (subvol=/) mounted: a layout bko-holt hasn't seen"
         ));
     }
+    // The ESP, as dump found it mounted.
+    let esp = inp.esps.first().cloned();
+    let (esp_dev, esp_at) = esp.clone().unzip();
+    let top_seen = top_hidden.is_none();
+    refusals.extend(top_hidden);
+    refusals.extend(hidden(&esp_dev, &esp_at));
     let top_s = top.clone().unwrap_or_else(|| "/system".into());
     let at = |rel: &str| format!("{}/{rel}", top_s.trim_end_matches('/'));
     let entries = sys.list(&top_s);
     // RootFSv3 with etc-mstack only (Detection): older layouts refused.
-    if top_mount.is_some() {
+    if top_mount.is_some() && top_seen {
         let old: Vec<&String> = entries
             .iter()
             .filter(|e| {
@@ -1228,8 +1259,6 @@ fn kdelinux_read(
             }
         }
     }
-    // The ESP, as dump found it mounted.
-    let esp = inp.esps.first().cloned();
     if esp.is_none() {
         refusals.push("this is KDE Linux, and no ESP is mounted (gpt-auto mounts it at /boot): its UKIs would not be backed up; mount it and dump again".into());
     }
@@ -1328,19 +1357,25 @@ fn kdelinux_read(
             );
         }
     }
+    let mut load_refuses: Vec<String> = Vec::new();
     for h in &halves {
         let v = h.get("version").and_then(Value::as_str).unwrap_or("");
         let has = h.get("has").and_then(Value::as_str).unwrap_or("");
         let missing = h.get("missing").and_then(Value::as_str).unwrap_or("");
-        warnings.push(format!(
+        let is_booted = h.get("booted") == Some(&Value::Bool(true));
+        let text = format!(
             "KDE Linux version {v} is half there: it has its {}, not {missing}{}",
             if has == "uki" { "UKI" } else { "image file" },
-            if h.get("booted") == Some(&Value::Bool(true)) {
+            if is_booted {
                 " (the booted version: load refuses this dump)"
             } else {
                 " (an interrupted update, kept as is)"
             }
-        ));
+        );
+        if is_booted {
+            load_refuses.push(text.clone());
+        }
+        warnings.push(text);
     }
     let etc_snapshots: Vec<String> = sys
         .list(&at(SYSTEM_SUBVOL))
@@ -1438,6 +1473,7 @@ fn kdelinux_read(
         json,
         refusals,
         warnings,
+        load_refuses,
         sources,
         tree_devices,
     })

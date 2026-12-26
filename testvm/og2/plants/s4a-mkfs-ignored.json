@@ -1,0 +1,16 @@
+{
+ "kind": "patch",
+ "harness": "S4a",
+ "target": "load.failing-target",
+ "budget_slot_min": 120,
+ "params": {
+  "stages": [
+   "format"
+  ]
+ },
+ "expect": {
+  "kind": "fault",
+  "program": "bko-holt load"
+ },
+ "note": "load ignores a failed mkfs: on a zram target full at format the restore goes on over no filesystem"
+}

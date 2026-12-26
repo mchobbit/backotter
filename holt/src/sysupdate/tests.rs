@@ -191,6 +191,7 @@ fn kde_input_read(t: &Tree, mountinfo: &str, esp: bool) -> Option<Dump> {
             xbootldr: None,
             parts: Vec::new(),
             device: &device,
+            own: None,
             image_file: &backing,
             entry_selected: Some(format!("kde-linux_{V2}.efi")),
             gnome: gnomeos::Facts::default(),
@@ -566,6 +567,7 @@ fn kdelinux_half_versions() {
     assert_eq!(got, [(V1, "uki", false), ("202611280255", "uki", false)]);
     assert_eq!(k.warnings.len(), 2, "{:?}", k.warnings);
     assert!(k.warnings[0].contains("interrupted update"));
+    assert!(k.load_refuses.is_empty(), "{:?}", k.load_refuses);
     assert!(k.refusals.is_empty());
     // The booted version's UKI missing: said so (load refuses it).
     std::fs::remove_file(t.p(&format!("/boot/EFI/Linux/kde-linux_{V2}.efi"))).unwrap();
@@ -577,6 +579,11 @@ fn kdelinux_half_versions() {
             .any(|w| w.contains(V2) && w.contains("load refuses")),
         "{:?}",
         k.warnings
+    );
+    assert!(
+        k.load_refuses.len() == 1 && k.load_refuses[0].contains(V2),
+        "{:?}",
+        k.load_refuses
     );
 }
 
@@ -785,6 +792,7 @@ fn partition_targets_and_usrhash() {
             xbootldr: None,
             parts,
             device: &none,
+            own: None,
             image_file: &none,
             entry_selected: None,
             gnome: gnomeos::Facts::default(),
@@ -1116,6 +1124,7 @@ impl GnomeCase {
                 xbootldr: None,
                 parts: self.parts.clone(),
                 device: &device,
+                own: None,
                 image_file: &none,
                 entry_selected: Some("gnomeos_51.1-66.efi".into()),
                 gnome: gnomeos::Facts {

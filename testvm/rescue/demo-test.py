@@ -499,6 +499,32 @@ def test_schema_checker():
         "a stage after problems": good[:1] + ['{"event":"problems","problems":[{"code":"not_root","text":"x"}],"exit":4}'] + good[1:5] + ['{"event":"end","exit":4,"stopped":false,"secs":0.1}'],
         "a command run in a run that doesn't commit": good[:2] + [good[2].replace('"would":true', '"would":false'), '{"event":"cmd_done","stage":"partition","n":1,"status":0,"signal":null,"secs":0.1}'] + good[3:],
     }
+    # RT14's restart_needed, from a committed run's stream: it ends the run
+    # with exit 6, outside any stage.
+    with open(os.path.join(HERE, "scenarios", "app-rec-restart", "20-restore", "events")) as f:
+        rs = [l for l in f.read().splitlines() if l.startswith("{")]
+    assert '"restart_needed"' in rs[-2] and '"stage_done"' in rs[-3], rs[-3:]
+    bad_cases.update({
+        "restart_needed with end 0": rs[:-1] + [rs[-1].replace('"exit":6', '"exit":0')],
+        "exit 6 without restart_needed": rs[:-2] + [rs[-1]],
+        "restart_needed inside a stage": rs[:-3] + [rs[-2], rs[-3], rs[-1]],
+        "restart_needed not followed by end": rs[:-1] + ['{"event":"stopping","signal":"TERM"}', rs[-1]],
+        "restart_needed with next partition": rs[:-2] + [rs[-2].replace('"next":"assemble"', '"next":"partition"'), rs[-1]],
+    })
+    # Haiku's restart (RT14): end 6 right after it, and only then.
+    with open(os.path.join(HERE, "scenarios", "app-rec-goon-restart", "21-assemble", "events")) as f:
+        start, restart, end = [l for l in f.read().splitlines() if l.startswith("{")]
+    stage = '{"event":"stage","stage":"assemble","commands":9}'
+    bad_cases.update({
+        "a restart_needed without exit 6": [start, restart, end.replace('"exit":6', '"exit":0')],
+        "exit 6 without a restart_needed": [start, end],
+        "a stage after a restart_needed": [start, restart, stage, end],
+        "a restart_needed inside a stage": [start, stage, restart, end],
+        "a restart_needed in a run that doesn't commit": [start.replace('"commit":true', '"commit":false'), restart, end],
+        "a restart_needed before a stage the run hasn't": [start, restart.replace('"next":"assemble"', '"next":"boot"'), end],
+        "a restart_needed past a stage that neither ran nor was skipped": [start.replace('"stages":["assemble"]', '"stages":["assemble","format"]'), restart.replace('"next":"assemble"', '"next":"format"'), end],
+        "a restart_needed before partition": [start, restart.replace('"next":"assemble"', '"next":"partition"'), end],
+    })
     for what, lines in bad_cases.items():
         path = os.path.join(TMP, "bad.events")
         with open(path, "w") as f:

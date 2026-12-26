@@ -3,11 +3,18 @@
   {
    "binaries": {
     "bko-holt": {
-     "canary": "holt:alpine324",
-     "command": "t2 HoltTest2 alpine324",
+     "canary": "holt:fedora44",
+     "command": "t2 HoltTest2 fedora44",
      "digest": "8bb8df41689016264aa16e404b6b50366c9402248c7174d9638a3d1de6a21728",
      "state": "none",
      "why": "no PASS at its digest"
+    },
+    "bko-rescue": {
+     "canary": "holt:debian13+rescue",
+     "command": "t2 HoltTest2 debian13+rescue",
+     "digest": "f224f2d37d13632bf7bd2fdd6ceebf6f7c44cf976159416275e3f4f6146b42e9",
+     "state": "none",
+     "why": "no holt:debian13+rescue PASS at it"
     },
     "restic-bko": {
      "canary": "stic:sculpt2610",
@@ -28,9 +35,9 @@
    "differ": [],
    "est": {
     "gb": 0.0,
-    "gm": 3.0,
+    "gm": 9.88,
     "src": "tsv",
-    "wall_s": 180
+    "wall_s": 593
    },
    "host": "any",
    "key": "9661ed19830d3a062ce50a8476d9690b5478b7876730e077022670dbe88079e6",
@@ -42,7 +49,8 @@
    "last_pass": null,
    "part": null,
    "reasons": [
-    "linux/bko-holt 8bb8df416890: no PASS at its digest; run t2 HoltTest2 alpine324",
+    "linux/bko-holt 8bb8df416890: no PASS at its digest; run t2 HoltTest2 fedora44",
+    "linux/bko-rescue f224f2d37d13: no PASS at its digest (no holt:debian13+rescue PASS at it); run t2 HoltTest2 debian13+rescue",
     "linux/restic-bko 879213069877: no PASS at its digest; run t2 SticTest2 ROUND sculpt2610",
     "linux/rustic-bko 0e15cdd9c5ad: no PASS at its digest; run t2 SticTest2 ROUND sculpt2610"
    ],
@@ -62,16 +70,23 @@
      "state": "none",
      "why": "no PASS at its digest"
     },
+    "bko-rescue": {
+     "canary": "holt:freebsd15+rescue",
+     "command": "t2 HoltTest2 freebsd15+rescue",
+     "digest": "8e47c127a76be7828cdc41eaad91365f42b665b7f58d1b66d8c259b14a6124b7",
+     "state": "none",
+     "why": "no holt:freebsd15+rescue PASS at it"
+    },
     "restic-bko": {
-     "canary": "stic:ghostbsd26",
-     "command": "t2 SticTest2 ROUND ghostbsd26",
+     "canary": "stic:freebsd15-geli",
+     "command": "t2 SticTest2 ROUND freebsd15-geli",
      "digest": "30d10bfcdaa9a563cc514ede4ee953f1ab655777d2f96233e4eef87fa2be1f33",
      "state": "none",
      "why": "no PASS at its digest"
     },
     "rustic-bko": {
-     "canary": "stic:ghostbsd26",
-     "command": "t2 SticTest2 ROUND ghostbsd26",
+     "canary": "stic:freebsd15-geli",
+     "command": "t2 SticTest2 ROUND freebsd15-geli",
      "digest": "d175fa8d1c2cd07f89684b477273ded30ad56fb1c2eab2bff4e13002449db4a2",
      "state": "none",
      "why": "no PASS at its digest"
@@ -81,9 +96,9 @@
    "differ": [],
    "est": {
     "gb": 0.0,
-    "gm": 1.6,
+    "gm": 1.78,
     "src": "tsv",
-    "wall_s": 96
+    "wall_s": 107
    },
    "host": "any",
    "key": "a37f327d3eda06cbc82bb36a5f9a6498bc1c3f75914be55a19d0b000bee5e190",
@@ -96,8 +111,9 @@
    "part": null,
    "reasons": [
     "freebsd/bko-holt 59210e19f835: no PASS at its digest; run t2 HoltTest2 ghostbsd26",
-    "freebsd/restic-bko 30d10bfcdaa9: no PASS at its digest; run t2 SticTest2 ROUND ghostbsd26",
-    "freebsd/rustic-bko d175fa8d1c2c: no PASS at its digest; run t2 SticTest2 ROUND ghostbsd26"
+    "freebsd/bko-rescue 8e47c127a76b: no PASS at its digest (no holt:freebsd15+rescue PASS at it); run t2 HoltTest2 freebsd15+rescue",
+    "freebsd/restic-bko 30d10bfcdaa9: no PASS at its digest; run t2 SticTest2 ROUND freebsd15-geli",
+    "freebsd/rustic-bko d175fa8d1c2c: no PASS at its digest; run t2 SticTest2 ROUND freebsd15-geli"
    ],
    "refused": true,
    "rep": null,
@@ -114,6 +130,13 @@
      "digest": "2c73fa291e766d8fca631fc59d1a6af0993ff754d3b5082037b64975a54ac2ca",
      "state": "none",
      "why": "no PASS at its digest"
+    },
+    "bko-rescue": {
+     "canary": "holt:netbsd11+rescue",
+     "command": "t2 HoltTest2 netbsd11+rescue",
+     "digest": "7d5ef5508c4b612d0095c8ab1f25aabeba5cfc8152d459886a2acdd9f12b0cef",
+     "state": "none",
+     "why": "no holt:netbsd11+rescue PASS at it"
     },
     "restic-bko": {
      "canary": "stic:netbsd11",
@@ -134,9 +157,9 @@
    "differ": [],
    "est": {
     "gb": 0.0,
-    "gm": 1.3,
+    "gm": 12.38,
     "src": "tsv",
-    "wall_s": 80
+    "wall_s": 743
    },
    "host": "any",
    "key": "468d8a8d3e16f1ffdd7abf14abe30190cbded542df33d3988801124d8aeaea04",
@@ -149,6 +172,7 @@
    "part": null,
    "reasons": [
     "netbsd/bko-holt 2c73fa291e76: no PASS at its digest; run t2 HoltTest2 alpinebsd",
+    "netbsd/bko-rescue 7d5ef5508c4b: no PASS at its digest (no holt:netbsd11+rescue PASS at it); run t2 HoltTest2 netbsd11+rescue",
     "netbsd/restic-bko c8ab90feed8d: no PASS at its digest; run t2 SticTest2 ROUND netbsd11",
     "netbsd/rustic-bko 7618f1110cd9: no PASS at its digest; run t2 SticTest2 ROUND netbsd11"
    ],
@@ -167,6 +191,13 @@
      "digest": "8d019a6f324c227ac7766665d5812b78130b19dbb63e1bdfb80078be6eb82492",
      "state": "none",
      "why": "no PASS at its digest"
+    },
+    "bko-rescue": {
+     "canary": "holt:openbsd8+rescue",
+     "command": "t2 HoltTest2 openbsd8+rescue",
+     "digest": "d2e3822fe83b6a5831fdcf067a2f8d164218c1c72e3d124c375bcf775eb36ee3",
+     "state": "none",
+     "why": "no holt:openbsd8+rescue PASS at it"
     },
     "restic-bko": {
      "canary": "stic:openbsd8-crypt",
@@ -187,9 +218,9 @@
    "differ": [],
    "est": {
     "gb": 0.0,
-    "gm": 1.2,
+    "gm": 11.57,
     "src": "tsv",
-    "wall_s": 70
+    "wall_s": 694
    },
    "host": "any",
    "key": "1fad6ad6c74df8023576e26f82cbd134835d9a420c4fe1310a5566e523940b08",
@@ -202,6 +233,7 @@
    "part": null,
    "reasons": [
     "openbsd/bko-holt 8d019a6f324c: no PASS at its digest; run t2 HoltTest2 openbsd8",
+    "openbsd/bko-rescue d2e3822fe83b: no PASS at its digest (no holt:openbsd8+rescue PASS at it); run t2 HoltTest2 openbsd8+rescue",
     "openbsd/restic-bko 2b67f5e581bc: no PASS at its digest; run t2 SticTest2 ROUND openbsd8-crypt",
     "openbsd/rustic-bko 3343a242da0d: no PASS at its digest; run t2 SticTest2 ROUND openbsd8-crypt"
    ],
@@ -220,6 +252,13 @@
      "digest": "29a49119463369ff2204cb4ee1f2779647245da2d3a6072b4a3da359d414a66a",
      "state": "none",
      "why": "no PASS at its digest"
+    },
+    "bko-rescue": {
+     "canary": "holt:dragonfly6+rescue",
+     "command": "t2 HoltTest2 dragonfly6+rescue",
+     "digest": "4c3c644053c8b618943664fcc48d4aab578ebd6762627811949ccdbab4466ee0",
+     "state": "none",
+     "why": "no holt:dragonfly6+rescue PASS at it"
     },
     "restic-bko": {
      "canary": "stic:dragonfly6",
@@ -240,9 +279,9 @@
    "differ": [],
    "est": {
     "gb": 0.0,
-    "gm": 2.8,
+    "gm": 13.7,
     "src": "tsv",
-    "wall_s": 168
+    "wall_s": 822
    },
    "host": "any",
    "key": "6b233b5f60677395d53742f3f58160469f1cd168a8d8dc046e804ec33d8723c6",
@@ -255,6 +294,7 @@
    "part": null,
    "reasons": [
     "dragonfly/bko-holt 29a491194633: no PASS at its digest; run t2 HoltTest2 dragonfly6",
+    "dragonfly/bko-rescue 4c3c644053c8: no PASS at its digest (no holt:dragonfly6+rescue PASS at it); run t2 HoltTest2 dragonfly6+rescue",
     "dragonfly/restic-bko a8015103d5db: no PASS at its digest; run t2 SticTest2 ROUND dragonfly6",
     "dragonfly/rustic-bko 87350d635e74: no PASS at its digest; run t2 SticTest2 ROUND dragonfly6"
    ],
@@ -268,22 +308,29 @@
   {
    "binaries": {
     "bko-holt": {
-     "canary": "holt:omnios60",
-     "command": "t2 HoltTest2 omnios60",
+     "canary": "holt:oi2610",
+     "command": "t2 HoltTest2 oi2610",
      "digest": "9f334a07f8e86c70f862ee0cde57e97bfcfa0e15a7905bf1ee561628fedd1fe4",
      "state": "none",
      "why": "no PASS at its digest"
     },
+    "bko-rescue": {
+     "canary": "holt:omnios60+rescue",
+     "command": "t2 HoltTest2 omnios60+rescue",
+     "digest": "6268c6fb3eae45137ed9d9c9bdcc24b8de4eae934e1a306a4d34c7c8b8ab8773",
+     "state": "none",
+     "why": "no holt:omnios60+rescue PASS at it"
+    },
     "restic-bko": {
-     "canary": "stic:omnios60",
-     "command": "t2 SticTest2 ROUND omnios60",
+     "canary": "stic:oi2610",
+     "command": "t2 SticTest2 ROUND oi2610",
      "digest": "0d82a9690d13cfe7f7db9a96df9697ca946b296bae55916d1a43a2e8d69509ca",
      "state": "none",
      "why": "no PASS at its digest"
     },
     "rustic-bko": {
-     "canary": "stic:omnios60",
-     "command": "t2 SticTest2 ROUND omnios60",
+     "canary": "stic:oi2610",
+     "command": "t2 SticTest2 ROUND oi2610",
      "digest": "5a87834d63551527856e14d1aca40f746ecab8004dd5b9b515a55396e079d1b1",
      "state": "none",
      "why": "no PASS at its digest"
@@ -293,9 +340,9 @@
    "differ": [],
    "est": {
     "gb": 0.0,
-    "gm": 1.8,
+    "gm": 2.6,
     "src": "tsv",
-    "wall_s": 108
+    "wall_s": 156
    },
    "host": "any",
    "key": "1746ce57855e98d0cced64997e6aa01a57041c12f1b24f27229bf9e33f37514b",
@@ -307,9 +354,10 @@
    "last_pass": null,
    "part": null,
    "reasons": [
-    "illumos/bko-holt 9f334a07f8e8: no PASS at its digest; run t2 HoltTest2 omnios60",
-    "illumos/restic-bko 0d82a9690d13: no PASS at its digest; run t2 SticTest2 ROUND omnios60",
-    "illumos/rustic-bko 5a87834d6355: no PASS at its digest; run t2 SticTest2 ROUND omnios60"
+    "illumos/bko-holt 9f334a07f8e8: no PASS at its digest; run t2 HoltTest2 oi2610",
+    "illumos/bko-rescue 6268c6fb3eae: no PASS at its digest (no holt:omnios60+rescue PASS at it); run t2 HoltTest2 omnios60+rescue",
+    "illumos/restic-bko 0d82a9690d13: no PASS at its digest; run t2 SticTest2 ROUND oi2610",
+    "illumos/rustic-bko 5a87834d6355: no PASS at its digest; run t2 SticTest2 ROUND oi2610"
    ],
    "refused": true,
    "rep": null,
@@ -327,6 +375,13 @@
      "state": "none",
      "why": "no PASS at its digest"
     },
+    "bko-rescue": {
+     "canary": "holt:haiku6+rescue",
+     "command": "t2 HoltTest2 haiku6+rescue",
+     "digest": "4d0fbd6ccdac3badf01753d7cd8562950ba281df4ad80b04b6fa351cfd704125",
+     "state": "none",
+     "why": "no holt:haiku6+rescue PASS at it"
+    },
     "rustic-bko": {
      "canary": "stic:haiku6",
      "command": "t2 SticTest2 ROUND haiku6",
@@ -339,9 +394,9 @@
    "differ": [],
    "est": {
     "gb": 0.0,
-    "gm": 1.0,
+    "gm": 7.52,
     "src": "tsv",
-    "wall_s": 60
+    "wall_s": 451
    },
    "host": "any",
    "key": "8d3257785cac9be8451eea965312ec60878d9c76f214d0c22d7d2e9be47d0eef",
@@ -354,6 +409,7 @@
    "part": null,
    "reasons": [
     "haiku/bko-holt bb9e1e37dcbe: no PASS at its digest; run t2 HoltTest2 haiku6",
+    "haiku/bko-rescue 4d0fbd6ccdac: no PASS at its digest (no holt:haiku6+rescue PASS at it); run t2 HoltTest2 haiku6+rescue",
     "haiku/rustic-bko f0ca9138481d: no PASS at its digest; run t2 SticTest2 ROUND haiku6"
    ],
    "refused": true,
@@ -373,6 +429,7 @@
    "chopin": "2026-11-08T05:00:00Z",
    "cinqcent": "2026-11-08T05:00:00Z"
   },
+  "fresh": "fresh: 7 of 7 images have no PASS by a run of their own in 14 days (7 never had one)",
   "ledger_rows": 0,
   "pulled": {
    "chopin": null,
@@ -416,6 +473,7 @@
   "plan": true,
   "prefixes": [],
   "release": false,
+  "rest": false,
   "round": null,
   "stale": false,
   "sweep": false,

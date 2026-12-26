@@ -1,0 +1,16 @@
+--- a/holt/src/lzma.rs
++++ b/holt/src/lzma.rs
+@@ -507,6 +507,13 @@
+     let mut decoder = Decoder::new(RangeDecoder::new(b)?, lc, lp, pb, size);
+     while decoder.out.len() < size {
+         decoder.packet()?;
++        // OG2-PLANT: a match that ends at the buffer's end reads one element past the dictionary
++        if decoder.out.len() == size && !decoder.state.last_is_literal() {
++            // SAFETY: none: OG2-PLANT reads out[size], past the allocation (ASan, Miri find it);
++            // an unchecked read through the pointer (get_unchecked's debug precondition check
++            // would turn it into a plain abort that every test sees).
++            let _ = std::hint::black_box(unsafe { decoder.out.as_ptr().add(size).read() });
++        }
+     }
+     Ok(decoder.out)
+ }

@@ -52,3 +52,35 @@
 --- PASS: TestRestorerTargetNodeMountedBelow (0.52s)
     --- PASS: TestRestorerTargetNodeMountedBelow/ext4_lost+found (0.11s)
 PASS
+=== RUN   TestRestoreDeleteNamesOfSecondPassReplaced
+=== RUN   TestRestoreDeleteNamesOfSecondPassReplaced/symlink
+    testing.go:30: using low-security KDF parameters for test
+    config.go:59: disabling check of the chunker polynomial
+=== RUN   TestRestoreDeleteNamesOfSecondPassReplaced/symlink/delete
+=== RUN   TestRestoreDeleteNamesOfSecondPassReplaced/symlink/exact
+=== RUN   TestRestoreDeleteNamesOfSecondPassReplaced/symlink/dry-run
+=== RUN   TestRestoreDeleteNamesOfSecondPassReplaced/hardlink
+    testing.go:30: using low-security KDF parameters for test
+    config.go:59: disabling check of the chunker polynomial
+=== RUN   TestRestoreDeleteNamesOfSecondPassReplaced/hardlink/delete
+=== RUN   TestRestoreDeleteNamesOfSecondPassReplaced/hardlink/exact
+=== RUN   TestRestoreDeleteNamesOfSecondPassReplaced/hardlink/dry-run
+--- PASS: TestRestoreDeleteNamesOfSecondPassReplaced (0.02s)
+    --- PASS: TestRestoreDeleteNamesOfSecondPassReplaced/symlink (0.01s)
+        --- PASS: TestRestoreDeleteNamesOfSecondPassReplaced/symlink/delete (0.00s)
+        --- PASS: TestRestoreDeleteNamesOfSecondPassReplaced/symlink/exact (0.00s)
+        --- PASS: TestRestoreDeleteNamesOfSecondPassReplaced/symlink/dry-run (0.00s)
+    --- PASS: TestRestoreDeleteNamesOfSecondPassReplaced/hardlink (0.01s)
+        --- PASS: TestRestoreDeleteNamesOfSecondPassReplaced/hardlink/delete (0.00s)
+        --- PASS: TestRestoreDeleteNamesOfSecondPassReplaced/hardlink/exact (0.00s)
+        --- PASS: TestRestoreDeleteNamesOfSecondPassReplaced/hardlink/dry-run (0.00s)
+PASS
+=== RUN   TestRestoreExactOutsideNameKeepsFlags
+    testing.go:30: using low-security KDF parameters for test
+    config.go:59: disabling check of the chunker polynomial
+=== RUN   TestRestoreExactOutsideNameKeepsFlags/exact
+=== RUN   TestRestoreExactOutsideNameKeepsFlags/plain
+--- PASS: TestRestoreExactOutsideNameKeepsFlags (0.00s)
+    --- PASS: TestRestoreExactOutsideNameKeepsFlags/exact (0.00s)
+    --- PASS: TestRestoreExactOutsideNameKeepsFlags/plain (0.00s)
+PASS

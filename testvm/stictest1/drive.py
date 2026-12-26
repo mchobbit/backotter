@@ -72,9 +72,9 @@ Options:
   --exclude G,G   leave these guests out (repeatable)
   --first G,G     start these before the rest (a recheck's failed guests)
   --hosts H,H     of testvm/hosts.json's: chopin, cinqcent, copland, cage,
-                  czerny, choubox (default its default hosts: copland and cage
-                  since 2026-11-14, choubox since 2026-11-17, czerny since
-                  2026-11-19;
+                  czerny, clementi (default its default hosts: copland and cage
+                  since 2026-11-14, czerny since 2026-11-19, clementi since
+                  2026-12-13;
                   a guest that doesn't fit a small host is placed on the big
                   ones by itself, below)
   --slots N|H=N   checks of ours at once: N on every host, H=N on H
@@ -181,8 +181,8 @@ HOSTS = {r["name"]: dict(ssh=r["ssh"], slot_range=r["slot_range"], ports=tuple(r
          for r in HOSTS_TABLE.rows()}
 # --hosts' default, the table's default hosts (copland and cage joined
 # 2026-11-14, once HostTest2 and a representative per family had passed there,
-# design-classes.md: small hosts; choubox 2026-11-17, its trial runs waived by
-# the user; czerny 2026-11-19, by the user's choice).  A
+# design-classes.md: small hosts; czerny 2026-11-19 and clementi 2026-12-13, by
+# the user's choice; choubox was one 2026-11-17 to 2026-12-13).  A
 # guest a small host can't run is kept off it by its ceiling, image and
 # binaries, never by its name (too_big, novm, prefer).
 DEFAULT_HOSTS = HOSTS_TABLE.defaults()
@@ -1745,7 +1745,7 @@ def self_test():
             check(False, f"{g}: BIN_DIR bin/{spec[g].os}, want bin/{w}")
     check(all(spec[g].os == arch_bin_os(g, want_os.get(g, "linux")) for g in guests),
           f"BIN_DIR of {len(guests)} guests as their usage says (Linux guests and sculpt2610: bin/linux; the -arm64 ones bin/linux-arm64)")
-    for g, d, m, n, sl in (("debian13-zfs", 13, 5, 1, 1), ("ubuntu26-zfsmirror", 23, 4.5, 1, 1),
+    for g, d, m, n, sl in (("debian13-zfs", 5.5, 5, 1, 1), ("ubuntu26-zfs", 5.5, 5, 1, 1), ("ubuntu26-zfsmirror", 23, 4.5, 1, 1),
                            ("freebsd15-ufs", 3, 6, 3, 3), ("sculpt2610", 2, 2, 1, 0), ("mint22", 2, 4, 1, 1)):
         if g in spec:
             s = spec[g]
@@ -1764,9 +1764,10 @@ def self_test():
           f"HOSTS' slot ranges are guest-slot.sh's slot_range_here ({here_ranges})")
     check(all(int(HOSTS[h]["slot_range"].split("-")[0]) <= HOSTS[h]["ports"][0] <= HOSTS[h]["ports"][1]
               <= int(HOSTS[h]["slot_range"].split("-")[1]) for h in HOSTS), "every host's ports are in its slot range")
-    check(set(DEFAULT_HOSTS) <= set(HOSTS) and {"copland", "cage", "czerny", "choubox"} <= set(DEFAULT_HOSTS)
-          and all(HOSTS_TABLE.host_arch(h) == "amd64" for h in DEFAULT_HOSTS),
-          "every default host is an amd64 host of HOSTS, copland, cage, czerny and choubox among them")
+    check(set(DEFAULT_HOSTS) <= set(HOSTS) and {"copland", "cage", "czerny", "clementi"} <= set(DEFAULT_HOSTS)
+          and "choubox" not in HOSTS and all(HOSTS_TABLE.host_arch(h) == "amd64" for h in DEFAULT_HOSTS),
+          "every default host is an amd64 host of HOSTS, copland, cage, czerny and clementi among them; "
+          "choubox (a reserved row) is none")
     check(HOSTS["cage"] == dict(ssh="m@cage.local", slot_range="3000-3099", ports=(3080, 3099)),
           "cage: m@cage.local, slots 3000-3099, ports 3080-3099")
     rd = readme_estimates()
@@ -1806,7 +1807,8 @@ def self_test():
     for g, want in (("debian13-zfs", True), ("ubuntu24", True), ("ubuntu26-zfs", True),
                     ("ubuntu26-zfsmirror", True), ("qubes43", False), ("mint22", False)):
         if g in spec:
-            check(spec[g].overflow == want and (spec[g].d >= 13) == (g not in ("mint22",)),
+            # (debian13-zfs, ubuntu24 and ubuntu26-zfs within a small host's 9.0 since 2026-12-22: 5.5 5)
+            check(spec[g].overflow == want and (spec[g].d > 9.0) == (g not in ("mint22", "debian13-zfs", "ubuntu24", "ubuntu26-zfs")),
                   f"{g}: {'stic_scratch' if want else 'a plain --reserve'} {spec[g].d:g} {spec[g].m:g}")
     ov, sm = Spec("linux", 13, 5, overflow=True), (9.0, 10.1, 300.0)
     check(not over_ceiling(ov, sm) and over_ceiling(ov, (9.0, 10.1)) and over_ceiling(ov, (9.0, 10.1, 0.0))

@@ -32,6 +32,13 @@ sys.path.insert(0, T2)
 from t2lib import hosts as H  # noqa: E402
 from t2lib import plan, words  # noqa: E402
 
+sys.path.insert(0, HERE)
+import shtools  # noqa: E402
+
+# a6-stages.sh --dry-run resolves --run with GNU's realpath -m (BSD's has no -m;
+# it runs on Bigfoot): Homebrew's on a Mac.
+shtools.gnu_first("realpath")
+
 ARM = ["alpine324-arm64", "debian13-arm64", "debian13-zfs-arm64", "fedora44-arm64", "ubuntu26-arm64"]
 
 
@@ -396,6 +403,26 @@ class Driver(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("+tree:", p.stdout)
         self.assertIn("(dirty)", p.stdout)
+
+    def test_only_the_top_level_commit_file_is_the_runs_own(self):
+        os.makedirs(os.path.join(self.repo, "rescue"))
+        with open(os.path.join(self.repo, "rescue", "COMMIT"), "w") as f:
+            f.write("tracked\n")
+        g = lambda *a: subprocess.run(["git", "-C", self.repo] + list(a), check=True, capture_output=True)   # noqa: E731
+        g("add", "rescue/COMMIT")
+        g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "c2")
+        p = self.run_("--stamp", "c1", "--no-batch-check")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        tree = os.path.join(self.t, "home", "backotter-work", "a6-run", "c1", "tree")
+        self.assertEqual(rd(tree, "rescue", "COMMIT"), "tracked\n", "a COMMIT further down is shipped and counted")
+        # a top-level one would be overwritten by the run's own: refused before the host is asked anything
+        with open(os.path.join(self.repo, "COMMIT"), "w") as f:
+            f.write("the tree's own\n")
+        before = self.log("ssh.log")
+        p = self.run_("--dry-run", "--stamp", "c2", "--tree", self.repo)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("top-level COMMIT of its own", p.stderr)
+        self.assertEqual(self.log("ssh.log"), before)
 
     def test_status_fetch_and_stop_name_a_run(self):
         p = self.run_("--status")

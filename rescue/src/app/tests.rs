@@ -61,17 +61,42 @@ struct Seen {
     password_files: Vec<(PathBuf, u32)>,
     reachable: VecDeque<bool>,
     layouts: Vec<String>,
+    /// The layout on the console, by ckbcomp's arguments for the map
+    /// loadkeys loaded last; `half` after a loadkeys that failed.
+    console: String,
+    /// The layouts, by those arguments, ckbcomp can't compile, and those
+    /// loadkeys fails on half way.
+    no_compile: Vec<&'static str>,
+    no_load: Vec<&'static str>,
+    /// What start_load gives in place of a load.
+    no_start: Option<sys::NotStarted>,
+    /// systemd runs here (`new_unit`, systemctl), and what `systemctl
+    /// show` says, a question each.
+    systemd: Option<VecDeque<String>>,
+    /// run.json as it was when each of the Restore's loads was started.
+    run_json: Vec<String>,
+    /// The unit each load followed was said to run in.
+    attached: Vec<Option<String>>,
     /// bko-holt isn't found for this many lookups (then it is: the
     /// shell fixed PATH).
     holt_hidden: usize,
     /// The scenario calls that answered `load`, in order.
     loads: Vec<String>,
+    /// The plans' `problems`, in place of the scenario's, where it has any.
+    problems: Option<&'static str>,
     /// The Restore's loads: (command line, its environment, how), in order.
     started: Vec<Started>,
     /// The pids SIGTERM went to.
     terms: Vec<u32>,
     /// The pid of the load started last, from its events' start.
     load_pid: Option<u64>,
+    /// The system says no pid for a load it starts (systemctl's no answer).
+    no_main_pid: bool,
+    /// A load says nothing (it still reads the layout).
+    silent: bool,
+    /// What a load does in place of the scenario's: these events and exit
+    /// 1, or it doesn't start.
+    load_says: Option<Result<Vec<u8>, String>>,
     /// bko-holt's lock, when not the load's own (a lock naming another).
     lock: Option<String>,
     /// Paths that are there (the stick's partition).
@@ -107,11 +132,43 @@ struct Seen {
     /// The server takes only a key: rustic-bko without OPENDAL_KEY is
     /// refused.
     needs_key: bool,
+    /// The rest-server wants a login: rustic-bko finds no repository but
+    /// at this address, from its environment (`Cmd::repo_file`).
+    rest_address: Option<String>,
     /// `ssh-keygen -y` can't read the key without a passphrase.
     key_has_passphrase: bool,
     /// The key files `ssh-keygen -y` was given: path, mode, bytes.
     keys_checked: Vec<(PathBuf, u32, Vec<u8>)>,
+    /// Links `real_path` resolves (udev's `/dev/disk/by-uuid/UUID`).
+    links: Vec<(PathBuf, PathBuf)>,
+    /// Review's plans (a load with `--only-disk`) as this makes them of
+    /// the scenario's: its argument, how many came before.
+    review_plan: Option<fn(usize, String) -> String>,
+    review_plans: usize,
+    /// Every plan problem as this makes it of the scenario's (what another
+    /// bko-holt would say).
+    problem: Option<fn(&mut Value)>,
+    /// The processes that are there (`alive`), each with its start time
+    /// (`proc_start`; None: it can't be read).
+    procs: Vec<(u32, Option<&'static str>)>,
+    /// What a load attached to (an earlier bko-rescue's) still writes
+    /// after what its events file holds; `!gone PID` among them: that
+    /// process ends there, between two looks.
+    to_come: Vec<String>,
+    /// What happens before each look at run.json, one a look, in order.
+    on_look: VecDeque<OnLook>,
+    /// Events a load writes besides its recorded ones: each before the
+    /// first line that has the text named with it.
+    besides: Vec<(&'static str, String)>,
+    /// The same for every load before Review's.
+    disks_plan: Option<fn(usize, String) -> String>,
+    /// The status documents as this makes them of the scenario's (recorded
+    /// before `marks.snapshot`).
+    status: Option<fn(String) -> String>,
 }
+
+/// Something another bko-rescue does while the app looks on.
+type OnLook = Box<dyn FnOnce(&RefCell<Seen>)>;
 
 /// ssh-keyscan's answer for nas.local, as OpenSSH 10 writes it.
 const SCAN: &[u8] = b"# nas.local:22 SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\n\
@@ -200,13 +257,22 @@ struct FakeLoad {
     exit: Option<i32>,
     stderr: Vec<u8>,
     seen: Rc<RefCell<Seen>>,
+    pid: Option<u32>,
     detached: bool,
 }
 
 impl sys::Running for FakeLoad {
     fn read(&mut self, buf: &mut Vec<u8>, _max: usize) -> bool {
+        if self.seen.borrow().silent {
+            return true;
+        }
         for _ in 0..25 {
             match self.lines.pop_front() {
+                Some(l) if l.starts_with("!gone ") => {
+                    let pid: u32 = l[6..].parse().unwrap();
+                    self.seen.borrow_mut().procs.retain(|(p, _)| *p != pid);
+                    break;
+                }
                 Some(l) => {
                     buf.extend_from_slice(l.as_bytes());
                     buf.push(b'\n');
@@ -218,6 +284,9 @@ impl sys::Running for FakeLoad {
     }
     fn ended(&mut self, _pid: Option<u32>) -> Option<Option<i32>> {
         self.lines.is_empty().then_some(self.exit)
+    }
+    fn pid(&self) -> Option<u32> {
+        self.pid
     }
     fn term(&mut self, pid: u32) -> bool {
         self.seen.borrow_mut().terms.push(pid);
@@ -293,9 +362,42 @@ fn ok(stdout: Vec<u8>) -> Output {
 }
 
 impl Fake {
+    /// The features the api document it answers --version with lists.
+    fn api_features(&self) -> Vec<String> {
+        let v = self.version.clone().map(String::into_bytes).unwrap_or_else(|| fixture(&format!("scenarios/{}/01-version/stdout", self.holt)));
+        let v = if self.no_fit { v } else { with_fit(v) };
+        let doc = std::str::from_utf8(&v).ok().and_then(|t| crate::json::parse(t.trim()).ok());
+        doc.map(|d| d.arr_at(&["features"]).iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
+    }
+
+    /// The first flag of A a bko-holt with these features would refuse as
+    /// an unknown argument, by bko-holt's history (holt-json.md's open
+    /// question 50: a bko-holt listing a later feature had the flag
+    /// already), as fake-bko-holt's `refused_flag`.
+    fn refused_flag(&self, a: &[String]) -> Option<String> {
+        let f = self.api_features();
+        let has = |names: &[&str]| names.iter().any(|n| f.iter().any(|x| x == n));
+        a.iter().enumerate().find_map(|(i, x)| {
+            let ok = match x.as_str() {
+                "--ssh-key" => has(&["ssh_key"]),
+                "--repo-file" => has(&["repo_file"]),
+                "--wipe-secret" => has(&["wipe_secret", "stick_boot_default"]),
+                "--only-disk" => has(&["only_disk", "open_stage", "fit_per_disk"]),
+                "--fit" => has(&["fit_per_disk"]) && (!a.get(i + 1).is_some_and(|v| v.ends_with("=fill-lv")) || has(&["fit_fill_lv"])),
+                _ => true,
+            };
+            (!ok).then(|| x.clone())
+        })
+    }
+
     fn answer(&mut self, c: &Cmd, stdin: Option<&[u8]>) -> Output {
         let prog = c.prog.file_name().unwrap().to_string_lossy().to_string();
         let a: Vec<String> = c.args.iter().map(|x| x.to_string_lossy().to_string()).collect();
+        if prog == "bko-holt" && a[0] != "--version" {
+            if let Some(flag) = self.refused_flag(&a) {
+                panic!("fake: this bko-holt's api lists nothing that takes {flag}, so it refuses it as an unknown argument: {a:?}");
+            }
+        }
         match prog.as_str() {
             "bko-holt" => match a[0].as_str() {
                 "--version" => {
@@ -410,6 +512,30 @@ impl Fake {
                         if let Some(k) = self.keys {
                             stdout = String::from_utf8(stdout).unwrap().replace(LOVELACE_KEYS, k).into_bytes();
                         }
+                        if let Some(p) = self.seen.borrow().problems {
+                            let t = String::from_utf8(stdout).unwrap();
+                            stdout = match (t.split_once("\"problems\": [{"), t.split_once("}], \"notes\"")) {
+                                (Some((a, _)), Some((_, b))) => format!("{a}\"problems\": [{p}], \"notes\"{b}"),
+                                _ => t,
+                            }
+                            .into_bytes();
+                        }
+                        let mut seen = self.seen.borrow_mut();
+                        if let Some(f) = seen.problem {
+                            let mut v = crate::json::parse(&String::from_utf8(stdout).unwrap()).unwrap();
+                            v.get_mut("problems").and_then(Value::as_array_mut).into_iter().flatten().for_each(f);
+                            stdout = v.compact().into_bytes();
+                        }
+                        if let (Some(f), true) = (seen.review_plan, a.iter().any(|x| x == "--only-disk")) {
+                            stdout = f(seen.review_plans, String::from_utf8(stdout).unwrap()).into_bytes();
+                            seen.review_plans += 1;
+                        }
+                        if let (Some(f), false) = (seen.disks_plan, a.iter().any(|x| x == "--only-disk")) {
+                            stdout = f(0, String::from_utf8(stdout).unwrap()).into_bytes();
+                        }
+                        if let (Some(f), true) = (seen.status, a.windows(2).any(|w| w == ["--only", "status"])) {
+                            stdout = f(String::from_utf8(stdout).unwrap()).into_bytes();
+                        }
                         Output { code: Some(code), stdout, ..Output::default() }
                     }
                     None => Output { code: Some(98), stderr: format!("fake: no call of {} matches {a:?}", self.disks).into_bytes(), ..Output::default() },
@@ -464,7 +590,18 @@ impl Fake {
                         return Output { code: Some(1), stderr: e.into_bytes(), ..Output::default() };
                     }
                 }
-                let pf = PathBuf::from(&a[3]);
+                if let Some(want) = self.seen.borrow().rest_address.clone() {
+                    let given = c.repo_file.as_ref().map(|f| {
+                        assert_eq!(fs::metadata(f).unwrap().permissions().mode() & 0o777, 0o600);
+                        fs::read_to_string(f).unwrap()
+                    });
+                    assert_eq!(given.is_some(), !a.contains(&"--repository".to_string()), "{a:?}");
+                    if given != Some(want) {
+                        // As rustic-bko says of a 401 (its REST backend).
+                        return Output { code: Some(1), stderr: b"error: No repository config file found for `rest:http://REDACTED`.\n".to_vec(), ..Output::default() };
+                    }
+                }
+                let pf = PathBuf::from(&a[a.iter().position(|x| x == "--password-file").unwrap() + 1]);
                 let mode = fs::metadata(&pf).map(|m| m.permissions().mode() & 0o777).unwrap_or(0);
                 self.seen.borrow_mut().password_files.push((pf.clone(), mode));
                 let pw = fs::read(&pf).unwrap_or_default();
@@ -481,8 +618,13 @@ impl Fake {
                 ok(fixture(&format!("rustic/{}/{call}/stdout", self.rustic)))
             }
             "ckbcomp" => {
-                self.seen.borrow_mut().layouts.push(a.join(" "));
-                ok(b"keymaps 0-127\n".to_vec())
+                let x = a.join(" ");
+                let mut seen = self.seen.borrow_mut();
+                seen.layouts.push(x.clone());
+                if seen.no_compile.contains(&x.as_str()) {
+                    return Output { code: Some(1), stderr: b"Couldn't find file \"symbols/x\"\n".to_vec(), ..Output::default() };
+                }
+                ok(format!("# {x}\nkeymaps 0-127\n").into_bytes())
             }
             "mount" if a.iter().any(|x| x.starts_with("ro")) => panic!("a read-only mount of the stick: bko-holt stick --copy gives the layout"),
             "mount" if self.seen.borrow().mount_fails => Output { code: Some(32), stderr: b"mount: /x: can't read superblock on /dev/sdd3.\n".to_vec(), ..Output::default() },
@@ -504,7 +646,22 @@ impl Fake {
                 }
                 ok(Vec::new())
             }
-            "loadkeys" => ok(Vec::new()),
+            "loadkeys" => {
+                let map = fs::read_to_string(&a[0]).unwrap();
+                let x = map.lines().next().and_then(|l| l.strip_prefix("# ")).unwrap();
+                let mut seen = self.seen.borrow_mut();
+                if seen.no_load.contains(&x) {
+                    seen.console = "half".into();
+                    return Output { code: Some(1), stderr: b"KDSKBENT: Invalid argument\n".to_vec(), ..Output::default() };
+                }
+                seen.console = x.to_string();
+                ok(Vec::new())
+            }
+            "systemctl" => {
+                assert!(a.len() == 3 && a[..2] == ["show", "--property=LoadState,ActiveState,Job"], "{a:?}");
+                let said = self.seen.borrow_mut().systemd.as_mut().and_then(VecDeque::pop_front);
+                ok(said.unwrap_or_else(|| panic!("the fake's systemd has no more answers: {a:?}")).into_bytes())
+            }
             "gzip" => {
                 let f = PathBuf::from(a.last().unwrap());
                 let mut gz = b"gzip:".to_vec();
@@ -537,6 +694,16 @@ impl Fake {
             a.drain(i..i + 2);
         }
         self.seen.borrow_mut().wipe_secrets.push(wiped);
+        // The scenarios were recorded with --repo: --repo-file is matched in
+        // its place.
+        for x in a.iter_mut().filter(|x| *x == "--repo-file") {
+            *x = "--repo".into();
+        }
+        // And with sdb2 as what `problems` is about.
+        let about = self.seen.borrow().problems.and_then(|p| crate::json::parse(p).ok()?.get_str("dev").map(str::to_string));
+        for x in a.iter_mut().filter(|x| about.as_deref().is_some_and(|d| x.as_str() == d)) {
+            *x = "sdb2".into();
+        }
         self.call(&a)
     }
 
@@ -567,13 +734,28 @@ impl Sys for Fake {
         let o = self.answer(&c, stdin.as_deref());
         Box::new(Ready(o))
     }
-    fn start_load(&mut self, c: Cmd, how: sys::How, _events: &Path, _stderr: &Path) -> Result<Box<dyn sys::Running>, String> {
+    fn start_load(&mut self, c: Cmd, how: sys::How, _events: &Path, _stderr: &Path) -> Result<Box<dyn sys::Running>, sys::NotStarted> {
         self.seen.borrow_mut().started.push((c.line(), c.env.clone(), how));
+        let now = fs::read_to_string(self.base.join("run.json")).unwrap_or_default();
+        self.seen.borrow_mut().run_json.push(now);
+        if let Some(e) = self.seen.borrow().no_start.clone() {
+            return Err(e);
+        }
         let a: Vec<String> = c.args.iter().map(|x| x.to_string_lossy().to_string()).collect();
+        if let Some(flag) = self.refused_flag(&a) {
+            panic!("fake: this bko-holt's api lists nothing that takes {flag}, so it refuses it as an unknown argument: {a:?}");
+        }
         let call = self.call_seen(&a);
+        let says = self.seen.borrow().load_says.clone().transpose()?;
         let (lines, exit, stderr) = match &call {
+            _ if says.is_some() => (event_lines(&says.unwrap_or_default()), 1, Vec::new()),
             Some(d) => {
-                let lines = event_lines(&fs::read(d.join("events")).unwrap_or_default());
+                let mut lines = event_lines(&fs::read(d.join("events")).unwrap_or_default());
+                for (at, l) in &self.seen.borrow().besides {
+                    if let Some(i) = lines.iter().position(|x| x.contains(at)) {
+                        lines.insert(i, l.clone());
+                    }
+                }
                 let exit = fs::read_to_string(d.join("exit")).ok().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
                 (lines, exit, fs::read(d.join("stderr")).unwrap_or_default())
             }
@@ -581,16 +763,32 @@ impl Sys for Fake {
         };
         let pid = lines.front().and_then(|l| crate::json::parse(l).ok()).and_then(|v| v.get_u64("pid"));
         self.seen.borrow_mut().load_pid = pid;
-        Ok(Box::new(FakeLoad { lines, exit: Some(exit), stderr, seen: self.seen.clone(), detached: how == sys::How::Detached }))
+        let pid = pid.map(|p| p as u32).filter(|_| !self.seen.borrow().no_main_pid);
+        Ok(Box::new(FakeLoad { lines, exit: Some(exit), stderr, seen: self.seen.clone(), pid, detached: how == sys::How::Detached }))
     }
-    fn attach(&mut self, _events: &Path, _stderr: &Path) -> Result<Box<dyn sys::Running>, String> {
-        Err("the fake attaches to nothing".into())
+    fn attach(&mut self, pid: Option<u32>, events: &Path, stderr: &Path, unit: Option<&str>) -> Result<Box<dyn sys::Running>, String> {
+        self.seen.borrow_mut().attached.push(unit.map(str::to_string));
+        let mut lines = event_lines(&fs::read(events).map_err(|e| e.to_string())?);
+        let to_come: Vec<String> = self.seen.borrow_mut().to_come.drain(..).collect();
+        lines.extend(to_come);
+        let of = lines.front().and_then(|l| crate::json::parse(l).ok()).and_then(|v| v.get_u64("pid"));
+        // The file as it is once the load ended, and its process gone.
+        let whole: String = lines.iter().filter(|l| !l.starts_with('!')).map(|l| format!("{l}\n")).collect();
+        fs::write(events, whole).map_err(|e| e.to_string())?;
+        lines.extend(of.map(|p| format!("!gone {p}")));
+        let stderr = fs::read(stderr).map_err(|e| e.to_string())?;
+        // Not ours to reap: its exit status can't be had.
+        Ok(Box::new(FakeLoad { lines, exit: None, stderr, seen: self.seen.clone(), pid, detached: true }))
     }
-    fn alive(&self, _pid: u32) -> bool {
-        false
+    fn new_unit(&mut self) -> Option<String> {
+        let s = self.seen.borrow();
+        s.systemd.as_ref().map(|_| format!("bko-rescue-load-411-{}", s.started.len() + 1))
     }
-    fn proc_start(&self, _pid: u32) -> Option<String> {
-        None
+    fn alive(&self, pid: u32) -> bool {
+        self.seen.borrow().procs.iter().any(|(p, _)| *p == pid)
+    }
+    fn proc_start(&self, pid: u32) -> Option<String> {
+        self.seen.borrow().procs.iter().find(|(p, _)| *p == pid).and_then(|(_, at)| at.map(str::to_string))
     }
     fn exists(&self, path: &Path) -> bool {
         let s = self.seen.borrow();
@@ -623,6 +821,12 @@ impl Sys for Fake {
         if path == Path::new(sys::RAM_COPY_SOURCE) {
             return self.seen.borrow().source.clone().map(String::into_bytes).filter(|b| b.len() <= max);
         }
+        if path == self.base.join("run.json") {
+            let next = self.seen.borrow_mut().on_look.pop_front();
+            if let Some(f) = next {
+                f(&self.seen);
+            }
+        }
         fs::read(path).ok().filter(|b| b.len() <= max)
     }
     fn which(&self, name: &str) -> Option<PathBuf> {
@@ -632,6 +836,9 @@ impl Sys for Fake {
                 s.holt_hidden -= 1;
                 return None;
             }
+        }
+        if name == "systemctl" {
+            return self.seen.borrow().systemd.as_ref().map(|_| PathBuf::from("/fake/bin/systemctl"));
         }
         self.tools.contains(&name).then(|| PathBuf::from("/fake/bin").join(name))
     }
@@ -661,6 +868,9 @@ impl Sys for Fake {
     fn fat_id(&self, dev: &Path) -> Option<pending::FatId> {
         self.seen.borrow().parts.iter().find(|(p, _)| p == dev).map(|(_, id)| id.clone())
     }
+    fn real_path(&self, path: &Path) -> Option<PathBuf> {
+        self.seen.borrow().links.iter().find(|(l, _)| l == path).map(|(_, t)| t.clone())
+    }
 }
 
 fn scratch() -> PathBuf {
@@ -668,8 +878,11 @@ fn scratch() -> PathBuf {
     static N: AtomicUsize = AtomicUsize::new(0);
     // /tmp on macOS (development only), as on Linux: its own TMPDIR is
     // some 50 bytes long, and the screens would elide paths Linux's show.
+    // The name is short for the same reason: the Done screen says the log's
+    // path at length only while this directory's has at most 35 characters.
+    // With a 7-digit PID and a 3-digit count, that is a TMPDIR of up to 18.
     let tmp = if cfg!(target_os = "macos") { PathBuf::from("/tmp") } else { std::env::temp_dir() };
-    let d = tmp.join(format!("bko-rescue-app-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let d = tmp.join(format!("bkor-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = fs::remove_dir_all(&d);
     fs::DirBuilder::new().mode(0o700).create(&d).unwrap();
     d
@@ -728,20 +941,32 @@ fn tt(holt: &str, rustic: &str) -> T {
 /// The scripted Ui, with each dialog's screen kept (UTF-8 colour, as the
 /// goldens are) and its kind and title.  OK on a radio's blocked row also
 /// keeps the screen the full screen's runner then shows: that row
-/// focused, its why as the notice (`notices`).
+/// focused, its why as the notice (`notices`).  A view's lines and a
+/// message's text are kept whole too (`lists`).
 struct Shots {
     inner: Scripted,
     shots: Vec<(String, Canvas)>,
     notices: Vec<(String, Canvas)>,
+    lists: Vec<(String, Vec<String>)>,
 }
 
 impl Shots {
     fn new(r: impl IntoIterator<Item = Reply>) -> Shots {
-        Shots { inner: Scripted::new(r), shots: Vec::new(), notices: Vec::new() }
+        Shots { inner: Scripted::new(r), shots: Vec::new(), notices: Vec::new(), lists: Vec::new() }
     }
 
     fn shot(&mut self, title: &str, mut d: Dialog) {
         self.shots.push((title.to_string(), d.canvas()));
+    }
+
+    /// The lines of the last view or message titled `title`.
+    fn list(&self, title: &str) -> &[String] {
+        &self.lists.iter().rev().find(|(t, _)| t == title).unwrap_or_else(|| panic!("no {title:?}: {:?}", self.titles())).1
+    }
+
+    /// The text of the n-th message titled `title`, what is off the screen too.
+    fn whole(&self, title: &str, n: usize) -> String {
+        self.lists.iter().filter(|(t, _)| t == title).nth(n).unwrap_or_else(|| panic!("no {title:?} {n}: {:?}", self.titles())).1.join(" ")
     }
 
     /// The screen of the n-th dialog titled `title`, as text.
@@ -760,6 +985,13 @@ impl Shots {
             .filter(|l| !l.is_empty())
             .collect();
         rows.join(" ")
+    }
+
+    /// The button the n-th dialog titled `title` starts on.
+    fn focused(&self, title: &str, n: usize) -> String {
+        let d = self.shots.iter().filter(|(t, _)| t == title).nth(n).unwrap().1.dump(Lines::Utf8, true);
+        let rows: Vec<&str> = d.lines().collect();
+        (0..24).flat_map(|i| rows[i].chars().zip(rows[25 + i].chars())).filter(|(_, a)| *a == 'D').map(|(c, _)| c).collect()
     }
 
     fn titles(&self) -> Vec<String> {
@@ -812,6 +1044,10 @@ impl Ui for Shots {
         }
         a
     }
+    fn radio_live(&mut self, d: &Radio, moved: &mut dyn FnMut(usize)) -> Answer<usize> {
+        self.inner.moves.pop_front().unwrap_or_default().into_iter().for_each(moved);
+        self.radio(d)
+    }
     fn input(&mut self, d: &Input) -> Answer<String> {
         self.shot(d.chrome.title.as_str(), Dialog::input(d));
         self.inner.input(d)
@@ -826,10 +1062,12 @@ impl Ui for Shots {
     }
     fn message(&mut self, d: &Message) -> Answer<()> {
         self.shot(d.chrome.title.as_str(), Dialog::message(d));
+        self.lists.push((d.chrome.title.as_str().to_string(), d.text.as_str().lines().map(str::to_string).collect()));
         self.inner.message(d)
     }
     fn view(&mut self, d: &TextView) -> Answer<()> {
         self.shot(d.chrome.title.as_str(), Dialog::view(d));
+        self.lists.push((d.chrome.title.as_str().to_string(), d.lines.iter().map(|l| l.as_str().to_string()).collect()));
         self.inner.view(d)
     }
     fn progress(&mut self, d: &Progress, tick: &mut dyn FnMut() -> Tick) -> Answer<()> {
@@ -1068,11 +1306,11 @@ fn rustics_failures_each_have_their_help() {
                 self.0.pending_base()
             }
             fn sleep_ms(&mut self, _: u64) {}
-            fn start_load(&mut self, c: Cmd, how: sys::How, e: &Path, s: &Path) -> Result<Box<dyn sys::Running>, String> {
+            fn start_load(&mut self, c: Cmd, how: sys::How, e: &Path, s: &Path) -> Result<Box<dyn sys::Running>, sys::NotStarted> {
                 self.0.start_load(c, how, e, s)
             }
-            fn attach(&mut self, e: &Path, s: &Path) -> Result<Box<dyn sys::Running>, String> {
-                self.0.attach(e, s)
+            fn attach(&mut self, pid: Option<u32>, e: &Path, s: &Path, u: Option<&str>) -> Result<Box<dyn sys::Running>, String> {
+                self.0.attach(pid, e, s, u)
             }
             fn alive(&self, p: u32) -> bool {
                 self.0.alive(p)
@@ -1276,6 +1514,131 @@ fn a_dry_run_locks_and_reports_stay_in_ram() {
     assert!(p.contains("didn't confirm its lock"), "{p}");
 }
 
+/// stick-three's api document with each of OUT taken out of its features
+/// and each of IN added; `no_commit` true when DRY.
+fn api_with(out: &[&str], add: &[&str], dry: bool) -> String {
+    let mut v = String::from_utf8(fixture("scenarios/stick-three/01-version/stdout")).unwrap();
+    for f in out {
+        let q = format!("\"{f}\",");
+        assert!(v.contains(&q), "{f} in stick-three's api");
+        v = v.replacen(&q, "", 1);
+    }
+    for f in add {
+        v = v.replacen("\"features\":[", &format!("\"features\":[\"{f}\","), 1);
+    }
+    if dry {
+        v = v.replace(r#""no_commit":false"#, r#""no_commit":true"#);
+    }
+    v
+}
+
+/// Open question 50: a bko-holt without a flag every restore here passes
+/// (`--only-disk`; `--wipe-secret` in a run that may write) is refused at
+/// the start, before a machine is chosen, never as an unknown argument
+/// once the plans begin; one from before the feature was named that has
+/// the flag (it lists a later feature) is taken.
+#[test]
+fn a_bko_holt_without_a_flag_every_restore_passes_stops_at_the_start() {
+    let three = ["only_disk", "wipe_secret", "ssh_key"];
+    for (out, add, dry, lacks) in [
+        (&three[..], &[][..], false, Some("(--only-disk)")),
+        (&three[..], &[][..], true, Some("(--only-disk)")),
+        (&["wipe_secret", "ssh_key"][..], &[][..], false, Some("(--wipe-secret)")),
+        // A dry run never passes --wipe-secret.
+        (&["wipe_secret", "ssh_key"][..], &[][..], true, None),
+        // Named before the features were: open_stage or fit_per_disk says
+        // --only-disk, stick_boot_default --wipe-secret.
+        (&three[..], &["open_stage", "stick_boot_default"][..], false, None),
+        (&three[..], &["fit_per_disk", "stick_boot_default"][..], false, None),
+        (&three[..], &["fit_per_disk"][..], false, Some("(--wipe-secret)")),
+    ] {
+        let version = api_with(out, add, dry);
+        let mut t = t_with("stick-three", "lovelace", LINUX, dry, |f| {
+            f.version = Some(version);
+            f.no_fit = true;
+        });
+        let mut ui = Shots::new(if lacks.is_some() { vec![P, Reply::Quit] } else { script(&[&start(), &[Reply::Quit]]) });
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        let r = ran(&t);
+        match lacks {
+            Some(flag) => {
+                let p = ui.flat("Problem: this stick's bko-holt", 0);
+                assert!(p.contains("older than this bko-rescue") && p.contains(flag) && p.contains("nothing has been written"), "{out:?} {add:?} dry {dry}: {p}");
+                // Nothing but --version ran: Try again asks it again.
+                assert!(r.iter().all(|l| l == "/fake/bin/bko-holt --version --json"), "{r:?}");
+            }
+            None => {
+                assert_eq!(ui.titles(), ["Which machine is this?"], "{out:?} {add:?} dry {dry}");
+                assert!(r.iter().any(|l| l == "/fake/bin/bko-holt stick --json"), "{r:?}");
+            }
+        }
+    }
+    let version = api_with(&three, &[], false);
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| {
+        f.version = Some(version);
+        f.no_fit = true;
+    });
+    let mut ui = Shots::new([P, Reply::Quit]);
+    t.app.run(&mut ui);
+    ui.golden("Problem: this stick's bko-holt", 0, "holt-lacks-only-disk");
+}
+
+/// Open question 50: a bko-holt without `ssh_key` can't restore from an
+/// sftp server: Repository says so before the host key, a password or a
+/// plan, and nothing is run for that address; another machine's REST
+/// server goes on.
+#[test]
+fn a_bko_holt_without_ssh_key_stops_an_sftp_address_at_repository() {
+    let version = api_with(&["ssh_key"], &[], false);
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.version = Some(version));
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Back, Pick(1), Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert_eq!(ui.titles(), ["Which machine is this?", "Problem: this stick can't restore from an sftp server", "Which machine is this?", "The backup password"]);
+    let p = ui.flat("Problem: this stick can't restore from an sftp server", 0);
+    assert!(p.contains("lovelace's backups are at sftp://nas.local/backotter/lovelace") && p.contains("(--ssh-key)") && p.contains("< Type a location >"), "{p}");
+    assert!(!p.contains("Try again"), "{p}");
+    ui.golden("Problem: this stick can't restore from an sftp server", 0, "holt-no-sftp");
+    let r = ran(&t);
+    assert_eq!(r, ["/fake/bin/bko-holt --version --json", "/fake/bin/bko-holt stick --json"], "no keyscan, no rustic-bko, no plan");
+    // With ssh_key, the same machine goes on to its password.
+    let mut t = tt("stick-three", "lovelace");
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert_eq!(ui.titles(), ["Which machine is this?", "The backup password"]);
+}
+
+/// Open question 50's last guard, behind Start's and Repository's: a
+/// command line this bko-holt would refuse is never run.  Disks' plan (a
+/// load with --ssh-key, here past a Repository that let it through) stops
+/// on one problem screen that names the flag, Back goes back; each
+/// feature `needs` names has its own words.
+#[test]
+fn a_command_line_this_bko_holt_would_refuse_gets_one_problem_screen() {
+    let mut t = tt("stick-three", "lovelace");
+    t.app.holt = Some("/fake/bin/bko-holt".into());
+    t.app.version = Some("0.3.0".into());
+    t.app.holt_ssh_key = false;
+    let mut l = holt_args::Load::new(Path::new("/r/layout.json"), holt_args::Stage::Plan);
+    l.repo = Some("sftp://nas.local/backotter/lovelace".into());
+    l.ssh_key = Some("/run/bko-rescue/s-1-0/key".into());
+    let mut ui = Shots::new([Back]);
+    let r = t.app.holt_doc(&mut ui, &l, "bko-holt-plan", "Planning", "Planning the restore.");
+    assert!(matches!(r, Err(Go::Back)), "{r:?}");
+    let title = "Problem: this stick's bko-holt is older than its bko-rescue";
+    assert_eq!(ui.titles(), [title]);
+    let p = ui.flat(title, 0);
+    assert!(p.contains("needs bko-holt to restore from an sftp server (--ssh-key)") && p.contains("didn't run it"), "{p}");
+    assert!(!p.contains("Try again"), "{p}");
+    assert!(ran(&t).is_empty(), "nothing run: {:?}", ran(&t));
+    // With ssh_key it would run: the guard asks nothing else of this load.
+    t.app.holt_ssh_key = true;
+    assert_eq!(t.app.holt_lack(&HoltCmd::Load(&l)), None);
+    for f in ["only_disk", "wipe_secret", "ssh_key", "repo_file", "fit_per_disk", "fit_fill_lv"] {
+        assert_ne!(s::lacks_words(f), s::LACKS_OTHER, "{f}");
+        assert!(s::lacks_words(f).contains("(--"), "{f}: the flag named");
+    }
+}
+
 #[test]
 fn bko_holt_missing_too_old_or_two_sticks() {
     let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.tools = vec!["rustic-bko"]);
@@ -1391,6 +1754,205 @@ fn the_keyboard_offer_and_the_keyboard_screen() {
     let mut ui = Shots::new(script(&[&start(), &[Pick(0), Reply::Quit]]));
     t.app.run(&mut ui);
     assert!(ui.flat("The backup password", 0).contains("lovelace's backup names German (de, nodeadkeys): set it by hand"));
+}
+
+/// lovelace's backup with `keyboard` as `json` (BB7b: `at_setup` is the
+/// layout `bko-backup setup` recorded the password was typed on).
+fn keyboard_stick(json: &str) -> String {
+    stick_with(r#""keyboard":null"#, &format!(r#""keyboard":{json}"#))
+}
+
+/// Where `row` starts on the Keyboard screen's text.
+fn row_at(kb: &str, row: &str) -> usize {
+    kb.find(row).unwrap_or_else(|| panic!("no row {row:?}:\n{kb}"))
+}
+
+#[test]
+fn the_offer_takes_setups_keyboard_first_then_the_machines() {
+    // Setup's French first, though the machine's own and its desktop are
+    // German: the password was typed on French.
+    let stick = keyboard_stick(
+        r#"{"at_setup":{"layout":"fr","variant":null},"canonical":{"layout":"de","variant":"nodeadkeys","from":"xkb"},"desktop":[{"source":"kxkbrc","layouts":[{"layout":"de","variant":"nodeadkeys"},{"layout":"us","variant":null}]}]}"#,
+    );
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.stick = Some(stick));
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Reply::Yes, B(B_KEYBOARD), Pick(4), Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let offer = ui.flat("Keyboard for the password", 0);
+    assert!(offer.contains("lovelace used a French (AZERTY) keyboard (fr) when it was backed up.") && offer.contains("< Switch to French (AZERTY) >"), "{offer}");
+    assert!(offer.contains("Its desktop also had German (de, nodeadkeys), English (US)."), "{offer}");
+    let pw = ui.flat("The backup password", 0);
+    assert!(pw.contains("Keyboard: French (AZERTY) (fr), from lovelace's backup."), "{pw}");
+    // The Keyboard screen: set now (setup's), then the machine's own, then
+    // its desktop's, each lovelace's; then the rest.
+    let kb = ui.text("Keyboard layout", 0);
+    let fr = row_at(&kb, "(*) fr ");
+    let de = row_at(&kb, "( ) de nodeadkeys ");
+    let us = row_at(&kb, "( ) us ");
+    let gb = row_at(&kb, "( ) gb ");
+    assert!(fr < de && de < us && us < gb, "{kb}");
+    for row in ["(*) fr ", "( ) de nodeadkeys ", "( ) us "] {
+        assert!(kb[row_at(&kb, row)..].lines().next().unwrap().contains("lovelace's"), "{row}: {kb}");
+    }
+    assert_eq!(t.seen.borrow().layouts, ["-layout fr", "-layout gb"]);
+    ui.golden("Keyboard for the password", 0, "keyboard-offer-at-setup");
+    ui.golden("Keyboard layout", 0, "keyboard-at-setup");
+
+    // The other order: setup's German, the machine's own French.
+    let stick = keyboard_stick(r#"{"at_setup":{"layout":"de","variant":"nodeadkeys"},"canonical":{"layout":"fr","variant":null,"from":"xkb"}}"#);
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.stick = Some(stick));
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Reply::Yes, B(B_KEYBOARD), Pick(4), Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let offer = ui.flat("Keyboard for the password", 0);
+    assert!(offer.contains("lovelace used a German keyboard (de, nodeadkeys) when it was backed up.") && offer.contains("< Switch to German >"), "{offer}");
+    assert!(!offer.contains("Its desktop also had"), "{offer}");
+    assert!(ui.flat("The backup password", 0).contains("Keyboard: German (de, nodeadkeys), from lovelace's backup."));
+    let kb = ui.text("Keyboard layout", 0);
+    let de = row_at(&kb, "(*) de nodeadkeys ");
+    let fr = row_at(&kb, "( ) fr ");
+    let us = row_at(&kb, "( ) us ");
+    assert!(de < fr && fr < us, "{kb}");
+    assert!(kb[fr..].lines().next().unwrap().contains("lovelace's"), "{kb}");
+    assert!(!kb[us..].lines().next().unwrap().contains("lovelace's"), "{kb}");
+    assert_eq!(t.seen.borrow().layouts, ["-layout de -variant nodeadkeys", "-layout gb"]);
+
+    // Where the stick can't change it, the line names setup's layout.
+    let stick = keyboard_stick(r#"{"at_setup":{"layout":"fr","variant":null},"canonical":{"layout":"de","variant":null,"from":"xkb"}}"#);
+    let bsd = Where { os: Os::FreeBsd, ssh: false, serial: false };
+    let mut t = t_with("stick-three", "lovelace", bsd, false, |f| f.stick = Some(stick));
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Reply::Quit]]));
+    t.app.run(&mut ui);
+    assert!(ui.flat("The backup password", 0).contains("lovelace's backup names French (AZERTY) (fr): set it by hand"));
+}
+
+#[test]
+fn no_setup_keyboard_offers_the_machines_own() {
+    // autoreviewed: original kept
+    // No `at_setup` (a backup bko-store or an older tool wrote), null, or
+    // "ssh" (typed on another computer's keyboard): the machine's German.
+    for at in ["", r#""at_setup":null,"#, r#""at_setup":"ssh","#, r#""at_setup":{"layout":"F R","variant":null},"#] {
+        let stick = keyboard_stick(&format!(r#"{{{at}"canonical":{{"layout":"de","variant":null,"from":"xkb"}},"desktop":[{{"source":"kxkbrc","layouts":[{{"layout":"fr","variant":null}}]}}]}}"#));
+        let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.stick = Some(stick));
+        let mut ui = Shots::new(script(&[&start(), &[Pick(0), Reply::Yes, B(B_KEYBOARD), Pick(4), Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit, "{at}");
+        ui.done();
+        let offer = ui.flat("Keyboard for the password", 0);
+        assert!(offer.contains("lovelace used a German keyboard (de) when it was backed up.") && offer.contains("< Switch to German >"), "{at}: {offer}");
+        assert!(offer.contains("Its desktop also had French (AZERTY) (fr)."), "{at}: {offer}");
+        assert!(ui.flat("The backup password", 0).contains("Keyboard: German (de), from lovelace's backup."), "{at}");
+        let kb = ui.text("Keyboard layout", 0);
+        assert!(row_at(&kb, "(*) de ") < row_at(&kb, "( ) fr "), "{at}: {kb}");
+        assert_eq!(t.seen.borrow().layouts[0], "-layout de", "{at}");
+    }
+    // Neither: no offer, and the line says the backup doesn't say.
+    let stick = keyboard_stick(r#"{"at_setup":"ssh","canonical":null}"#);
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.stick = Some(stick));
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Reply::Quit]]));
+    t.app.run(&mut ui);
+    assert_eq!(ui.titles(), ["Which machine is this?", "The backup password"]);
+}
+
+const L_US: &str = "-layout us";
+const L_DE: &str = "-layout de";
+const L_FR: &str = "-layout fr";
+/// Their rows on the Keyboard screen while US is set and no machine chosen.
+const R_US: usize = 0;
+const R_DE: usize = 2;
+const R_FR: usize = 4;
+
+/// The Keyboard screen from Machine, with US set, ckbcomp failing on
+/// NO_COMPILE's layouts and loadkeys on NO_LOAD's: the focus over MOVES,
+/// then REPLIES, from the Keyboard screen on.
+fn keyboard_tried(no_compile: &[&'static str], no_load: &[&'static str], moves: &[&[usize]], replies: &[Reply]) -> (T, Shots) {
+    let mut t = tt("stick-three", "lovelace");
+    {
+        let mut s = t.seen.borrow_mut();
+        s.console = L_US.into();
+        s.no_compile = no_compile.to_vec();
+        s.no_load = no_load.to_vec();
+    }
+    let mut ui = Shots::new(script(&[&start(), &[B(B_KEYBOARD)], replies, &[Reply::Quit]]));
+    ui.inner.moves = moves.iter().map(|m| m.to_vec()).collect();
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    (t, ui)
+}
+
+/// QA 35: a layout that can't be loaded leaves the one there was, whatever
+/// the focus loaded on its way there.
+#[test]
+fn a_layout_that_fails_leaves_the_one_there_was() {
+    let failed = "French (AZERTY) (fr) couldn't be loaded, so the keyboard is as it was.";
+    for (no_compile, no_load, moves) in [
+        // German loaded on the way, French not even compiled.
+        (&[L_FR][..], &[][..], &[1, R_DE, 3, R_FR][..]),
+        // French's keys loaded in part, with or without German before.
+        (&[][..], &[L_FR][..], &[1, R_DE, 3, R_FR][..]),
+        (&[][..], &[L_FR][..], &[][..]),
+    ] {
+        let (t, ui) = keyboard_tried(no_compile, no_load, &[moves], &[Pick(R_FR), P]);
+        let m = ui.flat("The layout didn't load", 0);
+        assert!(m.contains(failed), "{m}");
+        assert_eq!(t.seen.borrow().console, L_US, "as the message says: {no_compile:?} {no_load:?} {moves:?}");
+        assert_eq!(t.app.keyboard.set, Xkb::of(&keyboard::US));
+        assert!(ui.flat("Which machine is this?", 1).contains("Keyboard: English (US)."));
+    }
+    // Nothing loaded before it: nothing to put back.
+    let (t, _) = keyboard_tried(&[L_FR], &[], &[&[]], &[Pick(R_FR), P]);
+    assert_eq!(t.seen.borrow().layouts, [L_FR]);
+    // The offer's layout, loaded in part.
+    let stick = german_stick();
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.stick = Some(stick));
+    t.seen.borrow_mut().no_load = vec!["-layout de -variant nodeadkeys"];
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Reply::Yes, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert!(ui.flat("The layout didn't load", 0).contains("so the keyboard is as it was."));
+    assert_eq!(t.seen.borrow().console, L_US);
+    assert!(ui.flat("The backup password", 0).contains("Keyboard: English (US)."));
+}
+
+/// QA 35: the one there was can't be loaded either: the message says which
+/// one the keyboard has, or that it isn't known, and so do the screens.
+#[test]
+fn a_layout_that_cant_be_put_back_is_said() {
+    // German is what is left, after OK on French and after Back.
+    for (replies, name) in [(&[Pick(R_FR), P][..], "French (AZERTY) (fr)"), (&[Back, P][..], "English (US)")] {
+        let (t, ui) = keyboard_tried(&[L_FR, L_US], &[], &[&[R_DE, R_FR]], replies);
+        let m = ui.flat("The layout didn't load", 0);
+        assert!(m.contains(&format!("{name} couldn't be loaded, and the keyboard isn't as it was: it is set to German (de) now.")), "{m}");
+        assert_eq!(t.seen.borrow().console, L_DE);
+        assert_eq!(t.app.keyboard.set, Xkb { layout: "de".into(), variant: None });
+        assert!(ui.flat("Which machine is this?", 1).contains("Keyboard: German (de)."));
+    }
+    // French's keys loaded in part: not known, until a layout loads.
+    let (t, ui) = keyboard_tried(&[L_US], &[L_FR], &[&[R_DE]], &[Pick(R_FR), P]);
+    let m = ui.flat("The layout didn't load", 0);
+    assert!(m.contains("French (AZERTY) (fr) couldn't be loaded, and the keyboard isn't as it was: it is set to an unknown layout now."), "{m}");
+    assert_eq!(t.seen.borrow().console, "half");
+    assert!(ui.flat("Which machine is this?", 1).contains("Keyboard: an unknown layout."));
+    let (t, ui) = keyboard_tried(&[L_US], &[L_FR], &[&[R_DE], &[]], &[Pick(R_FR), P, B(B_KEYBOARD), Pick(R_DE)]);
+    let kb = ui.text("Keyboard layout", 1);
+    assert!(kb.contains("(*) us              English (US)") && !kb.contains("unknown"), "{kb}");
+    assert_eq!((t.seen.borrow().console.as_str(), t.app.keyboard.set.name().as_str()), (L_DE, "German (de)"));
+    assert!(ui.flat("Which machine is this?", 2).contains("Keyboard: German (de)."));
+    // Back then keeps what the focus loaded: there is nothing to go back to.
+    let (t, ui) = keyboard_tried(&[L_US], &[L_FR], &[&[R_DE], &[R_DE]], &[Pick(R_FR), P, B(B_KEYBOARD), Back]);
+    assert_eq!(ui.titles().iter().filter(|x| *x == "The layout didn't load").count(), 1);
+    assert_eq!((t.seen.borrow().console.as_str(), t.app.keyboard.set.name().as_str()), (L_DE, "German (de)"));
+}
+
+/// Back and Esc put the layout there was back, as before; R_US by itself
+/// is loaded again, even though it is the one set.
+#[test]
+fn back_from_the_keyboard_screen_puts_the_layout_back() {
+    let (t, ui) = keyboard_tried(&[], &[], &[&[1, R_DE]], &[Back]);
+    assert_eq!(t.seen.borrow().layouts, ["-layout de -variant nodeadkeys", L_DE, L_US]);
+    assert_eq!((t.seen.borrow().console.as_str(), t.app.keyboard.set.name().as_str()), (L_US, "English (US)"));
+    assert!(ui.flat("Which machine is this?", 1).contains("Keyboard: English (US)."));
+    let (t, _) = keyboard_tried(&[], &[], &[&[]], &[Pick(R_US)]);
+    assert_eq!(t.seen.borrow().layouts, [L_US]);
 }
 
 #[test]
@@ -2145,8 +2707,8 @@ fn plain_mode_disks_transcripts() {
 }
 
 /// lovelace's stick, its keyboard German and its start-up prompt US (RT10l's
-/// `boot_prompt`, as rescue-screens.md's mock has it: initramfs-tools
-/// without KEYMAP=y).
+/// `boot_prompt`, as rescue-screens.md's mock has it: Debian without
+/// console-setup).
 fn german_boot_stick() -> String {
     String::from_utf8(fixture("scenarios/stick-three/02-stick/stdout")).unwrap().replacen(
         r#""keyboard":null"#,
@@ -2681,6 +3243,38 @@ fn headers_t(luks: Luks) -> T {
 
 const HEADER_FILES: [&str; 2] = ["luks2-header-bc000000-0000-4000-8000-00000000000a.img", "luks2-header-bc000000-0000-4000-8000-00000000000c.img"];
 
+/// The key given on Log in (holt-json.md's open question 49): every
+/// bko-holt run that reaches the sftp repository passes the session's copy
+/// as --ssh-key, the boot stage wipes it with the other secrets
+/// (--wipe-secret), and once the secrets are wiped no run passes it.
+#[test]
+fn the_sftp_key_goes_to_every_holt_run_that_reads_the_backup() {
+    let files: Vec<(String, Vec<u8>)> = HEADER_FILES.iter().map(|f| (f.to_string(), format!("LUKS header {f}").into_bytes())).collect();
+    let mut t = headers_t(Luks::Files(files));
+    let key = t.app.session.bytes_file("ssh-key", b"-----BEGIN OPENSSH PRIVATE KEY-----\n").unwrap();
+    t.app.ssh_key = Some(key.clone());
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, P, Pick(0), P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let r = ran(&t);
+    let arg = format!(" --ssh-key {} ", key.display());
+    let fetch = r.iter().find(|l| l.contains(" luks-headers ")).expect("a fetch");
+    assert!(fetch.contains(&arg), "{fetch}");
+    let loads: Vec<&String> = r.iter().filter(|l| l.contains("bko-holt load") && l.contains(" --repo ")).collect();
+    assert!(!loads.is_empty() && loads.iter().all(|l| l.contains(&arg)), "{r:#?}");
+    let mut run = t.app.full_load(holt_args::Stage::Through("close".into()), true).unwrap();
+    assert_eq!(run.ssh_key.as_deref(), Some(key.as_path()));
+    assert!(run.wipe_secrets.contains(&key), "{:?}", run.wipe_secrets);
+    run.commit = true;
+    let words: Vec<String> = holt_args::argv(&holt_args::HoltCmd::Load(&run), false).iter().map(|x| x.to_string_lossy().to_string()).collect();
+    let at = |w: &str| words.iter().enumerate().filter(|(_, x)| *x == w).map(|(i, _)| words[i + 1].clone()).collect::<Vec<_>>();
+    assert_eq!(at("--ssh-key"), [key.display().to_string()]);
+    assert!(at("--wipe-secret").contains(&key.display().to_string()), "{words:?}");
+    // A repository that isn't sftp gets none; after the wipe, none.
+    assert_eq!(t.app.ssh_key_for("/srv/restic"), None);
+    t.app.secrets_wiped = true;
+    assert_eq!(t.app.full_load(holt_args::Stage::Only("boot".into()), true).unwrap().ssh_key, None);
+}
+
 #[test]
 fn kept_headers_are_fetched_before_the_first_plan() {
     let files: Vec<(String, Vec<u8>)> = HEADER_FILES.iter().map(|f| (f.to_string(), format!("LUKS header {f}").into_bytes())).collect();
@@ -2864,6 +3458,99 @@ fn a_disk_left_alone_in_the_way_blocks_the_restore_with_bko_holts_why() {
     ui.golden(title, 0, "help-bystander");
 }
 
+/// Review's plans of app-lovelace, the WDC at sdb with no serial (so its
+/// size and kernel name confirm it, `2.00 TB sdb`): the first with a plan
+/// problem whose way on is Try again; the next, after it, another disk at
+/// sdb, another model of the same rounded size, with no serial either.
+fn sdb_swapped(n: usize, doc: String) -> String {
+    let mut v = crate::json::parse(&doc).unwrap();
+    for c in v.get_mut("candidates").and_then(Value::as_array_mut).unwrap() {
+        if c.get_str("node") == Some("sdb") {
+            c.put("serial", Value::Null);
+            if n > 0 {
+                c.put("model", "ST2000DM008-2UB102");
+                c.put("size_bytes", 2_000_000_000_000u64);
+            }
+        }
+    }
+    if n == 0 {
+        v.put("ok", false);
+        v.put("problems", Value::Arr(vec![Value::Obj(vec![("code".into(), "something_odd".into()), ("text".into(), "something odd, try again".into())])]));
+    }
+    v.compact()
+}
+
+/// Audit 2026-12-23 F11: a confirmation typed on Review is kept only for
+/// its own disk.  After a plan problem's Try again, the plan puts another
+/// disk at sdb (another model, the same rounded size, no serial): its
+/// row's `2.00 TB sdb`, typed for the disk before, is asked again, and
+/// Enter on Restore is refused; the Crucial's, the same disk, is kept.
+#[test]
+fn a_confirmation_typed_for_another_disk_is_asked_again_after_a_replan() {
+    let mut t = disks_t("app-lovelace", false);
+    t.seen.borrow_mut().review_plan = Some(sdb_swapped);
+    let pass = b"two words".to_vec();
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        // Review: both typed; the problem's Try again plans again.
+        &[Serials(vec!["F3A9C1".into(), "2.00 TB sdb".into()]), B(B_TRY), P],
+        &[Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let first = ui.text("Ready to restore", 0);
+    assert!(first.contains("WDC WD20EFRX-68EUZN0") && first.contains("2.00 TB sdb"), "{first}");
+    let again = ui.text("Ready to restore", 1);
+    assert!(again.contains("ST2000DM008-2UB102"), "the other disk: {again}");
+    let row = |name: &str| again.lines().find(|l| l.contains(name)).unwrap_or_default().to_string();
+    assert!(row("CT1000P3PSSD8").contains("[<A9C1 ]"), "the Crucial's, the same disk, kept: {again}");
+    assert!(row("ST2000DM008-2UB102").contains(&format!("[{:16}]", "")), "typed for the disk before, not kept: {again}");
+    assert_eq!(t.app.serials.iter().map(|x| x.value.as_str()).collect::<Vec<_>>(), ["F3A9C1"], "only the Crucial's kept");
+    assert!(t.app.reviewed.is_empty() && t.app.restore.is_none() && t.seen.borrow().started.is_empty(), "never a restore");
+    assert_eq!(t.seen.borrow().review_plans, 2);
+}
+
+/// Audit 2026-12-23 F11: the bystander's help says to disconnect a disk,
+/// then Try again: whatever disk was pulled, every confirmation is typed
+/// again (Enter on Restore with nothing typed is refused).
+#[test]
+fn the_bystanders_try_again_clears_every_confirmation() {
+    let mut t = disks_t("app-lovelace-bystander", false);
+    let pass = b"two words".to_vec();
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        &[Serials(vec!["F3A9C1".into(), "XK7HPL".into()]), B(B_TRY), P],
+        &[Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let again = ui.text("Ready to restore", 1);
+    assert_eq!(again.matches(&format!("[{:6}]", "")).count(), 2, "nothing kept: {again}");
+    assert_eq!(ui.titles().iter().filter(|x| *x == "Problem: a disk left alone is in the way").count(), 1, "{:?}", ui.titles());
+    assert!(t.app.serials.is_empty() && t.app.reviewed.is_empty());
+}
+
+/// Audit 2026-12-23 F11: Shell may change the disks: every confirmation
+/// typed on Review goes, and Review asks for them again.
+#[test]
+fn shell_clears_every_confirmation() {
+    let mut t = disks_t("app-lovelace", false);
+    t.seen.borrow_mut().review_plan = Some(sdb_swapped);
+    let pass = b"two words".to_vec();
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        // Review: both typed; Shell from the problem's help.
+        &[Serials(vec!["F3A9C1".into(), "2.00 TB sdb".into()]), Reply::Shell],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Shell);
+    ui.done();
+    assert!(t.app.serials.is_empty(), "{:?}", t.app.serials);
+    assert_eq!(t.app.step, Step::Review);
+}
+
 #[test]
 fn an_unread_lv_may_come_back_empty_when_the_user_says_so() {
     let mut t = disks_t("app-lovelace-empty", false);
@@ -2898,6 +3585,1017 @@ fn an_unread_lv_may_come_back_empty_when_the_user_says_so() {
     assert!(t.app.accept_empty.is_empty());
 }
 
+/// A raw volume whose image the backup hasn't (`raw_image_missing` with an
+/// `lv`, 2026-12-22): asked about as an unread LV is, in its own words; a
+/// yes passes `--accept-empty` on every load after it.  Without an `lv` (a
+/// raw partition, a wrong size, a failed listing, a volume that load makes
+/// something on) there is no way on.
+#[test]
+fn a_raw_volume_the_backup_lacks_comes_back_empty_on_a_yes() {
+    let lv = "nobara/reserve";
+    let problem = |lv: Option<&str>, mount: Option<&str>| plan::Problem {
+        code: "raw_image_missing".into(),
+        text: "raw volume nobara/reserve: its raw image isn't in snapshot 4444".into(),
+        lv: lv.map(str::to_string),
+        mount: mount.map(str::to_string),
+        ..plan::Problem::default()
+    };
+    for (mount, reply) in [(None, Reply::No), (None, Reply::Yes), (Some("/data"), Reply::Yes), (Some(""), Reply::Yes)] {
+        let mut t = disks_t("app-lovelace", false);
+        let yes = matches!(reply, Reply::Yes);
+        let mut ui = Shots::new(script(&[&[B(20), reply]]));
+        assert!(t.app.review_problem(&mut ui, &problem(Some(lv), mount)) == Go::Stay, "planned again either way");
+        ui.done();
+        let help = ui.flat("Problem: the plan has a problem", 0);
+        assert!(help.contains("< It may come back empty >") && help.contains("restore another backup, one that has it"), "{help}");
+        let q = ui.flat("Come back empty?", 0);
+        assert!(q.contains("nobara/reserve isn't in this backup, which has no image of it.") && q.contains("If its only copy is on a disk this restore erases, it is lost."), "{q}");
+        assert!(q.contains("at its size, EMPTY.") && q.contains("Let nobara/reserve come back empty?") && q.contains("Enter: No | Esc: no"), "{q}");
+        assert_eq!(q.contains("The restored fstab still names it, for /data: make its filesystem"), mount == Some("/data"), "{q}");
+        assert_eq!(q.contains("fstab"), mount == Some("/data"), "{q}");
+        assert_eq!(t.app.accept_empty, if yes { vec![lv.to_string()] } else { Vec::new() });
+        t.app.layout = Some("/x/layout.json".into());
+        for stage in [holt_args::Stage::Plan, holt_args::Stage::Status, holt_args::Stage::Only("boot".into())] {
+            assert_eq!(t.app.full_load(stage, false).unwrap().accept_empty, t.app.accept_empty);
+        }
+        if mount == Some("/data") {
+            ui.golden("Come back empty?", 0, "review-raw-missing");
+        }
+    }
+    let mut t = disks_t("app-lovelace", false);
+    let mut ui = Shots::new(script(&[&[Reply::Back]]));
+    t.app.review_problem(&mut ui, &problem(None, None));
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(!help.contains("come back empty") && help.contains(s::REVIEW_PROBLEM_TODO), "{help}");
+    // (holt/src/load/rawvol.rs `raw_stack_problems`: its words, whole.)
+    let stacked = plan::Problem {
+        text: "raw volume nobara/reserve (the origin of thin snapshots): its raw image /.bko-holt/raw/nobara/reserve.img isn't in snapshot 4444, and it can't come back empty, as load makes the LUKS container it had open as data (dm-6) on it: the source must be dumped and backed up again (a dump from an older bko-holt, which didn't count what was open on an LV as using it; dump again)".into(),
+        ..problem(None, None)
+    };
+    let mut t = disks_t("app-lovelace", false);
+    let mut ui = Shots::new(script(&[&[Reply::Back]]));
+    t.app.review_problem(&mut ui, &stacked);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("the source must be dumped and backed up again") && help.contains(s::REVIEW_PROBLEM_TODO), "{help}");
+    assert!(!help.contains(s::BTN_ACCEPT_EMPTY) && t.app.accept_empty.is_empty(), "{help}");
+}
+
+/// A filesystem whose only copy the restore would erase (`only_copy`,
+/// audit 2026-12-14 A27) and one bko-holt recognises nothing on
+/// (`fs_unrecognised`, A18): each problem's fix asks about that device
+/// alone, in plain words, the focus on No; a yes passes `--accept-empty
+/// DEV` on every load after it, and Review names it.
+#[test]
+fn a_filesystem_not_in_the_backup_comes_back_empty_on_a_yes() {
+    let mut t = disks_t("app-lovelace-only-copy", false);
+    let pass = b"two words".to_vec();
+    let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        // only_copy's problem; No: the same problem again; then yes.
+        &[serials(), B(20), Reply::No, P, serials(), B(20), Reply::Yes],
+        // Planned again with it: fs_unrecognised's, and yes.
+        &[P, serials(), B(20), Reply::Yes],
+        // No problem left: the run is Review's.
+        &[P, serials(), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("sdb2: its ext4") && help.contains("< It may be erased >"), "{help}");
+    assert!(help.contains("If you can do without what is on it, let the restore erase it and make it anew, empty."), "{help}");
+    let title = "Erase its only copy?";
+    assert_eq!(ui.titles().iter().filter(|x| *x == title).count(), 2, "{:?}", ui.titles());
+    let q = ui.flat(title, 0);
+    assert!(q.contains("sdb2 (ext4, listed in fstab for /srv/archive) is on the WDC WD20EFRX-68EUZN0 (sdb) right now, and that is its only copy"), "{q}");
+    assert!(q.contains("the restore erases sdb2 and makes it anew, EMPTY") && q.contains("Erase sdb2 and restore it empty?"), "{q}");
+    // No is the default: Enter and Esc say no.
+    assert!(q.contains("< Yes, erase it >") && q.contains("Enter: No | Esc: no"), "{q}");
+    let help = ui.flat("Problem: the plan has a problem", 2);
+    assert!(help.contains("sda4: nothing bko-holt recognises is on it") && help.contains("< It may come back empty >"), "{help}");
+    assert!(help.contains("move its files to a filesystem bko-holt can make"), "{help}");
+    let q = ui.flat("Come back empty?", 0);
+    assert!(q.contains("sda4 (reiserfs, mounted at /srv/old) holds something bko-holt doesn't recognise, so none of its files are in the backup."), "{q}");
+    assert!(q.contains("sda4 comes back EMPTY and is not mounted") && q.contains("fstab still names it") && q.contains("Let sda4 come back empty?"), "{q}");
+    assert_eq!(t.app.accept_empty, ["sdb2", "sda4"]);
+    // Named in what Review shows, and in its run.
+    let last = ui.flat("Ready to restore", 3);
+    assert!(last.contains("sdb2 comes back empty: its content isn't in the backup.") && last.contains("sda4 comes back empty"), "{last}");
+    assert_eq!(only_run(&t).accept_empty, t.app.accept_empty);
+    let plans: Vec<String> = holt_lines(&t).into_iter().map(|(l, _)| l).filter(|l| l.contains("--accept-empty")).collect();
+    assert!(plans[0].ends_with("--accept-empty sdb2"), "{plans:?}");
+    assert!(plans.last().unwrap().ends_with("--accept-empty sdb2 --accept-empty sda4"), "{plans:?}");
+    ui.golden(title, 0, "review-only-copy");
+    ui.golden("Come back empty?", 0, "review-fs-unrecognised");
+    ui.golden("Problem: the plan has a problem", 0, "help-only-copy");
+}
+
+/// The scenario's `only_copy` as bko-holt says it of the other cases: its
+/// WHY and WAY, and in its text HOW it came about.
+fn only_copy_as(p: &mut Value, why: &str, way: Option<&str>, how: &str) {
+    if p.get_str("code") != Some("only_copy") {
+        return;
+    }
+    let (anew, back) = if why == "own_tree" { ("anew, EMPTY", "with it made anew empty") } else { ("anew without those files", "without them") };
+    let todo = way.map_or(format!("back it up another way (or copy off what it holds), then give --accept-empty sdb2 to restore onto /dev/sdb {back}"), |w| {
+        format!("{w}, then dump and back up again (or copy off what it holds) before restoring onto /dev/sdb, or give --accept-empty sdb2 to restore {back}")
+    });
+    p.put("text", format!("sdb2: its ext4 \"archive\" is on /dev/sdb2 right now, as the dump found it, but {how}, and the restore would erase it and make it {anew}; {todo}"));
+    p.put("why", why);
+    p.put("way", way.map_or(Value::Null, Value::from));
+}
+
+/// `only_copy` says why the backup hasn't the files (`why`), and how the next
+/// one would have them (`way`): the help, the question and Review say what is
+/// true of that case, never that a filesystem was mounted nowhere, or that
+/// mounting it helps, where it isn't so.  Of a bko-holt that doesn't say, and
+/// for `unmounted`, the words are the ones for that; for a word this doesn't
+/// know they are true of any.
+#[test]
+fn the_question_of_an_only_copy_says_why_the_backup_has_not_its_files() {
+    const NOWHERE: &str = "it was mounted nowhere when the backup was made, so the backup has none of its files.";
+    const MOUNT: &str = "mount it and back up again, or copy off what it holds.";
+    const ONE: &str = "mount one of the two elsewhere instead, then back up again, or copy off what it holds.";
+    const COPY: &str = "copy off what it holds, or back it up another way";
+    const HID: &str = "it was hidden when the dump was made, mounted at /srv/archive, with /dev/sdc1 (ext4 \"new\") mounted over it, so";
+    struct Case {
+        problem: Option<fn(&mut Value)>,
+        title: &'static str,
+        /// Why the backup hasn't its files; how to keep them; how it comes
+        /// back.
+        says: [&'static str; 3],
+        change: &'static str,
+        golden: Option<&'static str>,
+    }
+    let empty = "the restore erases sdb2 and makes it anew, EMPTY.";
+    let without = "the restore erases sdb2 and makes it anew without them.";
+    let comes_empty = "sdb2 comes back empty: its content isn't in the backup.";
+    let comes_without = "sdb2 comes back without the files the backup doesn't have.";
+    let part = "Erase what the backup lacks?";
+    let cases = [
+        Case { problem: None, title: "Erase its only copy?", says: [NOWHERE, MOUNT, empty], change: comes_empty, golden: None },
+        Case { problem: Some(|p| only_copy_as(p, "unmounted", Some("mount it"), "it was mounted nowhere")), title: "Erase its only copy?", says: [NOWHERE, MOUNT, empty], change: comes_empty, golden: None },
+        Case {
+            problem: Some(|p| only_copy_as(p, "hidden", Some("mount one of the two elsewhere instead"), &format!("{HID} no backup of files has what is on it: this is its only copy"))),
+            title: "Erase its only copy?",
+            says: ["that is its only copy: when the backup was made, something else was mounted over it and hid it, so the backup has none of its files.", ONE, without],
+            change: comes_without,
+            golden: Some("hidden"),
+        },
+        Case {
+            problem: Some(|p| only_copy_as(p, "hidden_part", Some("mount one of the two elsewhere instead"), &format!("{HID} a backup of files has only part of what is on it: this is the only copy of the rest"))),
+            title: part,
+            says: ["the backup has only part of its files: when it was made, something else was mounted over some of them and hid them.  This is the only copy of the files the backup doesn't have.", ONE, without],
+            change: comes_without,
+            golden: Some("part"),
+        },
+        Case {
+            problem: Some(|p| only_copy_as(p, "part", Some("mount it whole"), "it was mounted at /mnt/y (only its directory /sub) when the dump was made, and the files beside that nowhere, so no backup of files has those: this is their only copy")),
+            title: part,
+            says: ["the backup has only part of its files: when it was made, only part of it was mounted.  This is the only copy of the files the backup doesn't have.", "mount it whole, then back up again, or copy off what it holds.", without],
+            change: comes_without,
+            golden: None,
+        },
+        // No simple way to have it in the next backup.
+        Case {
+            problem: Some(|p| only_copy_as(p, "hidden", None, &format!("{HID} no backup of files has what is on it: this is its only copy"))),
+            title: "Erase its only copy?",
+            says: ["something else was mounted over it and hid it", COPY, without],
+            change: comes_without,
+            golden: None,
+        },
+        Case {
+            problem: Some(|p| only_copy_as(p, "own_tree", None, "the backup of Ubuntu Core is its own tree, the gadget's four partitions only, so no backup of files has what is on it, though it was mounted at /srv/archive when the dump was made: this is its only copy")),
+            title: "Erase its only copy?",
+            says: [
+                "that is its only copy: a backup of this system holds the system's own partitions only, and sdb2 isn't one of them.  So the backup has none of its files, though it was mounted.",
+                "copy off what it holds, or back it up another way: a new backup of this system wouldn't have them either.",
+                empty,
+            ],
+            change: comes_empty,
+            golden: Some("own-tree"),
+        },
+        // The same system, and it wasn't mounted: that wouldn't help.
+        Case {
+            problem: Some(|p| only_copy_as(p, "unmounted", None, "it was mounted nowhere when the dump was made, so no backup of files has what is on it: this is its only copy")),
+            title: "Erase its only copy?",
+            says: [NOWHERE, "copy off what it holds, or back it up another way: a new backup of this system wouldn't have them, mounted or not.", empty],
+            change: comes_empty,
+            golden: None,
+        },
+        // (A way isn't taken from a case it may not be right for.)
+        Case {
+            problem: Some(|p| only_copy_as(p, "something_new", Some("do this"), "it is not in the backup")),
+            title: part,
+            says: ["the backup has none of its files, or not all of them.  This is the only copy of the files the backup doesn't have.", COPY, without],
+            change: comes_without,
+            golden: Some("unknown"),
+        },
+    ];
+    for c in &cases {
+        let mut t = disks_t("app-lovelace-only-copy", false);
+        t.seen.borrow_mut().problem = c.problem;
+        let pass = b"two words".to_vec();
+        let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+        let mut ui = Shots::new(script(&[
+            &to_disks(),
+            &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+            &[serials(), B(20), Reply::Yes],
+            &[P, serials(), B(20), Reply::Yes],
+            &[P, serials(), P, Reply::Quit],
+        ]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        let [why, keep, back] = c.says;
+        let q = one_spaced(&ui.flat(c.title, 0));
+        // (Longer than the screen: the rest scrolls.)
+        let help = one_spaced(&ui.whole("Problem: the plan has a problem", 0));
+        let end = if back == empty { "Erase sdb2 and restore it empty?" } else { "Erase sdb2 and restore it without them?" };
+        let keep_so = format!("To keep them, say No{} {keep}", if keep.starts_with("copy off") { " and" } else { "," });
+        for says in [why, back, &keep_so, end] {
+            assert!(q.contains(&one_spaced(says)), "{says:?}: {q}");
+        }
+        assert!(help.contains(&format!("Else stop here: {}", keep.split(": ").next().unwrap())), "{help}");
+        // Said only where it is so.
+        for (q, only, so) in [(&q, "mounted nowhere", why == NOWHERE), (&q, "mount it and back up again", keep == MOUNT), (&help, "Else stop here: mount it and", keep == MOUNT)] {
+            assert_eq!(q.contains(only), so, "{only:?}: {q}");
+        }
+        for q in [&q, &help.split("What can be done:").nth(1).unwrap().to_string()] {
+            assert_eq!(q.to_lowercase().contains("empty"), back == empty, "{q}");
+        }
+        // All of it is on the screen the answer is given on.
+        assert!(q.contains("Enter: No | Esc: no") && !q.contains("more"), "{q}");
+        let last = ui.flat("Ready to restore", 2);
+        assert!(last.contains(c.change), "{last}");
+        assert_eq!(last.contains("sdb2 comes back empty"), c.change == comes_empty, "{last}");
+        if let Some(name) = c.golden {
+            ui.golden(c.title, 0, &format!("review-only-copy-{name}"));
+            ui.golden("Problem: the plan has a problem", 0, &format!("help-only-copy-{name}"));
+        }
+    }
+}
+
+/// Two spaces after a full stop are one where the line breaks there.
+fn one_spaced(t: &str) -> String {
+    t.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Several LVs in one `only_copy` (`lvs`, 2026-12-25): the problem's screen
+/// lists them, and its fix asks about each in turn, until a No.
+#[test]
+fn an_only_copy_of_several_lvs_asks_about_each() {
+    let own = |dev: &str, why: &str| {
+        format!(r#"{{"code": "only_copy", "text": "x", "dev": "{dev}", "target": "sdb", "type": "ext4", "mount": "", "why": "{why}", "way": "mount it whole", "undated": true}}"#)
+    };
+    let all = [own("pve/vm-100-disk-0", "unmounted"), own("pve/vm-101-disk-0", "unmounted"), own("pve/data", "part")];
+    let text = "3 LVs with files that no backup has are on /dev/sdb3 right now: pve/vm-100-disk-0 (ext4), pve/vm-101-disk-0 (ext4), each: it was mounted nowhere; pve/data (ext4): it was mounted in part";
+    let json = all[0].replace(r#""text": "x""#, &format!(r#""text": "{text}", "lvs": [{}]"#, all.join(", ")));
+    let p = plan::problem(&crate::json::parse(&json).unwrap());
+    assert_eq!(p.lvs.len(), 3);
+    let names = ["pve/vm-100-disk-0", "pve/vm-101-disk-0", "pve/data"];
+    for yes in 0..=3 {
+        let mut t = disks_t("app-lovelace", false);
+        let mut replies = vec![B(20)];
+        replies.extend((0..yes).map(|_| Reply::Yes));
+        if yes < 3 {
+            replies.push(Reply::No);
+        }
+        let mut ui = Shots::new(script(&[&replies]));
+        assert!(t.app.review_problem(&mut ui, &p) == Go::Stay, "planned again either way");
+        ui.done();
+        let help = one_spaced(&ui.whole("Problem: the plan has a problem", 0));
+        assert!(names.iter().all(|n| help.contains(n)) && help.contains(&one_spaced(s::ONLY_COPY_LVS_TODO)), "{help}");
+        assert_eq!(t.app.accept_empty, names[..yes]);
+        assert_eq!(t.app.accept_empty_part, names[2..yes.max(2)]);
+        let q = one_spaced(&ui.flat("Erase its only copy?", 0));
+        assert!(q.contains("pve/vm-100-disk-0 (ext4) is on") && q.contains("or one that an earlier restore made, empty.") && q.contains("Enter: No | Esc: no"), "{q}");
+        if yes == 0 {
+            ui.golden("Problem: the plan has a problem", 0, "help-only-copy-lvs");
+        }
+    }
+}
+
+/// A btrfs's seed device (`only_copy` with `seed_of`, QA 66): the backup has
+/// the files, so the question doesn't say that it has none, but where they
+/// go, and that the device comes back empty.
+#[test]
+fn a_seed_device_comes_back_empty_only_on_a_yes() {
+    let mut t = disks_t("app-lovelace-only-copy", false);
+    t.seen.borrow_mut().review_plan = Some(|_, p| p.replace(r#""code": "only_copy","#, r#""code": "only_copy", "seed_of": "FS1","#));
+    let pass = b"two words".to_vec();
+    let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        &[serials(), B(20), Reply::Yes],
+        &[P, serials(), B(20), Reply::Yes],
+        &[P, serials(), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("Another btrfs is built on this seed device, and the restore can't build it so again."), "{help}");
+    let q = ui.flat("Leave the seed device empty?", 0);
+    assert!(q.contains("all the files go to the drive that was added, which must have room for them, and sdb2 comes back EMPTY, without its label."), "{q}");
+    assert!(q.contains("The backup has the files as that btrfs shows them.") && !q.contains("the backup has none") && q.contains("Enter: No | Esc: no"), "{q}");
+    assert_eq!(t.app.accept_empty, ["sdb2", "sda4"]);
+    let last = ui.flat("Ready to restore", 2);
+    assert!(last.contains("sdb2 comes back empty: its files go to the drive that was added to it."), "{last}");
+}
+
+/// Several btrfs on one seed device (`seed_of` names each) are one problem and
+/// one yes: the words are of all of them, and where the backup hasn't the files
+/// of one, never that they go to the added drives, or that it has none.
+#[test]
+fn a_seed_device_of_several_is_asked_about_for_all_of_them() {
+    let cases: [(fn(&mut Value), &str, &[&str], &str); 2] = [
+        (
+            |p| {
+                if p.get_str("code") == Some("only_copy") {
+                    p.put("seed_of", "FS1 FS2");
+                }
+            },
+            "It can put all the files of each on the drive that was added for it, and leave this one empty.",
+            &[
+                "several btrfs are built on it, and the restore can't build those again.",
+                "all the files of each go to the drive that was added for it, which must have room for them, and sdb2 comes back EMPTY, without its label.",
+                "The backup has the files as each of them shows them.",
+            ],
+            "sdb2 comes back empty: its files go to the drives that were added to it.",
+        ),
+        (
+            |p| {
+                if p.get_str("code") == Some("only_copy") {
+                    p.put("seed_of", "FS1 FS2");
+                    p.put("why", "hidden");
+                    p.put("way", "unmount what hides it");
+                }
+            },
+            "It can leave this one empty, but the backup doesn't have all the files.",
+            &[
+                "several btrfs are built on it, and the restore can't build those again.",
+                "The backup has none of its files, or not all of them.",
+                "this may be the only copy of those it doesn't have.",
+                "say No and copy off what it holds, or back it up another way.",
+            ],
+            "sdb2 comes back empty: its content isn't in the backup.",
+        ),
+    ];
+    for (problem, todo, says, change) in cases {
+        let mut t = disks_t("app-lovelace-only-copy", false);
+        t.seen.borrow_mut().problem = Some(problem);
+        let pass = b"two words".to_vec();
+        let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+        let mut ui = Shots::new(script(&[
+            &to_disks(),
+            &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+            &[serials(), B(20), Reply::Yes],
+            &[P, serials(), B(20), Reply::Yes],
+            &[P, serials(), P, Reply::Quit],
+        ]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        let help = one_spaced(&ui.whole("Problem: the plan has a problem", 0));
+        assert!(help.contains("Several btrfs are built on this seed device") && help.contains(todo), "{help}");
+        let q = one_spaced(&ui.flat("Leave the seed device empty?", 0));
+        for says in says {
+            assert!(q.contains(says), "{says:?}: {q}");
+        }
+        let last = ui.flat("Ready to restore", 2);
+        assert!(last.contains(change), "{last}");
+    }
+}
+
+/// The same where the backup hasn't the files of what is built on it either, or
+/// not all of them (`why`): never that they go to the added drive, and how to
+/// keep them.  On a No nothing is accepted.
+#[test]
+fn a_seed_device_whose_files_the_backup_lacks_is_said_to_be_the_only_copy() {
+    fn seed(p: &mut Value, why: &str, way: Option<&str>) {
+        if p.get_str("code") == Some("only_copy") {
+            p.put("seed_of", "FS1");
+            p.put("why", why);
+            p.put("way", way.map_or(Value::Null, Value::from));
+        }
+    }
+    let cases: [(fn(&mut Value), [&str; 3]); 4] = [
+        (
+            |p| seed(p, "hidden", Some("mount one of the two elsewhere instead")),
+            [
+                "something else was mounted over it and hid it, so the backup has none of its files.",
+                "this may be their only copy.",
+                "say No, mount one of the two elsewhere instead, then back up again, or copy off what it holds.",
+            ],
+        ),
+        (
+            |p| seed(p, "hidden_part", None),
+            [
+                "so the backup has only part of them.",
+                "this may be the only copy of those it doesn't have.",
+                "say No and copy off what it holds, or back it up another way.",
+            ],
+        ),
+        (
+            |p| seed(p, "own_tree", None),
+            [
+                "sdb2 isn't one of them, so the backup has none of its files.",
+                "this may be their only copy.",
+                "or back it up another way: a new backup of this system wouldn't have them either.",
+            ],
+        ),
+        (
+            |p| seed(p, "left_out", None),
+            [
+                "The backup has none of its files, or not all of them.",
+                "this may be the only copy of those it doesn't have.",
+                "say No and copy off what it holds",
+            ],
+        ),
+    ];
+    for (problem, says) in cases {
+        for yes in [true, false] {
+            let mut t = disks_t("app-lovelace-only-copy", false);
+            t.seen.borrow_mut().problem = Some(problem);
+            let pass = b"two words".to_vec();
+            let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+            let answers = if yes {
+                vec![B(20), Reply::Yes, P, serials(), B(20), Reply::Yes, P, serials(), P, Reply::Quit]
+            } else {
+                vec![B(20), Reply::No, Reply::Quit]
+            };
+            let mut ui = Shots::new(script(&[
+                &to_disks(),
+                &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+                &[serials()],
+                &answers,
+            ]));
+            assert_eq!(t.app.run(&mut ui), Exit::Quit);
+            ui.done();
+            let help = one_spaced(&ui.whole("Problem: the plan has a problem", 0));
+            assert!(help.contains("It can leave this one empty, but the backup doesn't have all the files."), "{help}");
+            let q = one_spaced(&ui.flat("Leave the seed device empty?", 0));
+            for says in ["sdb2 comes back EMPTY, without its label."].iter().chain(&says) {
+                assert!(q.contains(says), "{says:?}: {q}");
+            }
+            assert!(!q.contains("all the files go") && q.contains("Enter: No | Esc: no"), "{q}");
+            if yes {
+                assert_eq!(t.app.accept_empty, ["sdb2", "sda4"]);
+                let last = ui.flat("Ready to restore", 2);
+                assert!(last.contains("sdb2 comes back empty: its content isn't in the backup."), "{last}");
+            } else {
+                assert!(t.app.accept_empty.is_empty());
+                assert!(holt_lines(&t).iter().all(|(l, _)| !l.contains("--accept-empty")));
+            }
+        }
+    }
+}
+
+/// `/` on a filesystem bko-holt recognises nothing on: no flag takes it,
+/// so its problem offers no way through.
+#[test]
+fn an_unrecognised_root_offers_no_way_through() {
+    let mut t = disks_t("app-lovelace-root-unrecognised", false);
+    let pass = b"two words".to_vec();
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        &[Serials(vec!["F3A9C1".into(), "XK7HPL".into()]), Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("/ can't be left out, so no flag allows this"), "{help}");
+    assert!(!help.contains("come back empty") && help.contains(s::REVIEW_PROBLEM_TODO), "{help}");
+    assert!(!ui.titles().iter().any(|x| x == "Come back empty?"), "{:?}", ui.titles());
+    assert!(t.app.accept_empty.is_empty() && t.app.reviewed.is_empty());
+}
+
+/// An exported ZFS pool with the backed-up pool's name but another GUID,
+/// on a disk the restore wipes (`zfs_stale_pool`, audit 2026-12-14 list A,
+/// entry 6; A14): the problem's fix asks about that device alone, naming
+/// it, the disk it is on, the pool and both GUIDs, in plain words, the focus
+/// on No; a yes passes `--accept-empty DEV` on every load after it, and
+/// Review names it.
+#[test]
+fn an_old_pool_not_in_the_backup_is_erased_only_on_a_yes() {
+    let mut t = disks_t("app-lovelace-stale-pool", false);
+    let pass = b"two words".to_vec();
+    let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        // zfs_stale_pool's problem; No: the same problem again; then yes.
+        &[serials(), B(20), Reply::No, P, serials(), B(20), Reply::Yes],
+        // No problem left: the run is Review's.
+        &[P, serials(), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("sdb2: the exported ZFS pool rpool") && help.contains("< It may be erased >"), "{help}");
+    assert!(help.contains("If the old pool holds nothing you need (an old install's leftover, say), let the restore erase it."), "{help}");
+    let title = "Erase an old pool?";
+    assert_eq!(ui.titles().iter().filter(|x| *x == title).count(), 2, "{:?}", ui.titles());
+    let q = ui.flat(title, 0);
+    assert!(q.contains("sdb2, on the WDC WD20EFRX-68EUZN0 (sdb) right now, holds an old ZFS pool named rpool (GUID 9999999999999999999)."), "{q}");
+    assert!(q.contains("It is not the rpool that the backup has (GUID 15105800815207446011)") && q.contains("the backup has none of its data"), "{q}");
+    assert!(q.contains("the restore erases it") && q.contains("Erase the old pool rpool on sdb2?"), "{q}");
+    // No is the default: Enter and Esc say no.
+    assert!(q.contains("< Yes, erase it >") && q.contains("Enter: No | Esc: no"), "{q}");
+    assert_eq!(t.app.accept_empty, ["sdb2"]);
+    // Named in what Review shows, and in its run.
+    let last = ui.flat("Ready to restore", ui.titles().iter().filter(|x| *x == "Ready to restore").count() - 1);
+    assert!(last.contains("sdb2 is erased: the old pool on it isn't in the backup.") && !last.contains("comes back empty") && !last.contains("Problem:"), "{last}");
+    assert_eq!(only_run(&t).accept_empty, t.app.accept_empty);
+    let plans: Vec<String> = holt_lines(&t).into_iter().map(|(l, _)| l).filter(|l| l.contains("--accept-empty")).collect();
+    assert!(!plans.is_empty() && plans.iter().all(|l| l.ends_with("--accept-empty sdb2")), "{plans:?}");
+    ui.golden(title, 0, "review-stale-pool");
+    ui.golden("Problem: the plan has a problem", 0, "help-stale-pool");
+}
+
+/// The same for a pool that wasn't imported when the backup was made
+/// (`zfs_not_imported`, QA 2; bko-backup's setup can leave one out), in its
+/// own words.
+#[test]
+fn a_pool_not_in_the_backup_comes_back_empty_on_a_yes() {
+    let mut t = disks_t("app-lovelace-stale-pool", false);
+    t.seen.borrow_mut().problems =
+        Some(r#"{"code": "zfs_not_imported", "text": "ZFS pool tank has labels on disk but wasn't imported when the dump was made", "dev": "sdb2", "pool": "tank", "guid": "900"}"#);
+    let pass = b"two words".to_vec();
+    let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        &[serials(), B(20), Reply::No, P, serials(), B(20), Reply::Yes],
+        &[P, serials(), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("ZFS pool tank has labels on disk") && help.contains("< It may come back empty >"), "{help}");
+    assert!(help.contains("If you can do without that pool"), "{help}");
+    let q = ui.flat("Restore without a pool?", 0);
+    assert!(q.contains("The ZFS pool tank (GUID 900) on sdb2 wasn't imported when the backup was made, so the backup has none of its data."), "{q}");
+    assert!(q.contains("come back EMPTY") && q.contains("Restore without the pool tank?"), "{q}");
+    assert!(q.contains("< Yes, empty >") && q.contains("Enter: No | Esc: no"), "{q}");
+    assert_eq!(t.app.accept_empty, ["sdb2"]);
+    let last = ui.flat("Ready to restore", ui.titles().iter().filter(|x| *x == "Ready to restore").count() - 1);
+    assert!(last.contains("sdb2 comes back empty: its content isn't in the backup.") && !last.contains("Problem:"), "{last}");
+    assert_eq!(only_run(&t).accept_empty, t.app.accept_empty);
+}
+
+/// The same where bko-backup left something out (`only_copy` with
+/// `left_out`): the disk here is erased, whatever is on it.
+#[test]
+fn a_disk_is_erased_only_on_a_yes_where_something_was_left_out() {
+    let mut t = disks_t("app-lovelace-stale-pool", false);
+    t.seen.borrow_mut().problems = Some(
+        r#"{"code": "only_copy", "text": "/dev/sdb: it isn't blank", "dev": "/dev/sdb", "target": "sdb", "type": "", "mount": "", "left_out": "sdb2 (ntfs, 300 GiB), ZFS dataset tank/old"}"#,
+    );
+    let pass = b"two words".to_vec();
+    let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        &[serials(), B(20), Reply::No, P, serials(), B(20), Reply::Yes],
+        &[P, serials(), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("< It may be erased >") && help.contains("Else stop here, and copy off what it holds."), "{help}");
+    let q = ui.flat("Erase this disk?", 0);
+    assert!(q.contains("as bko-backup left them out: sdb2 (ntfs, 300 GiB), ZFS dataset tank/old. Everything on the WDC WD20EFRX-68EUZN0 (sdb) will be erased."), "{q}");
+    assert!(q.contains("< Yes, erase it >") && q.contains("Enter: No | Esc: no") && q.contains("Go on?"), "{q}");
+    assert_eq!(only_run(&t).accept_empty, ["/dev/sdb"]);
+    let last = ui.flat("Ready to restore", ui.titles().iter().filter(|x| *x == "Ready to restore").count() - 1);
+    assert!(last.contains("/dev/sdb is erased: what is on it may be in no backup.") && !last.contains("Problem:"), "{last}");
+    // Asked again once another disk is chosen, or an old one left out:
+    // bko-holt refuses the name of a disk that is no target.
+    let c = t.app.plan.as_ref().unwrap().candidates[0].clone();
+    t.app.map_to("sdb", &c, None);
+    assert_eq!(t.app.accept_empty, [""; 0]);
+    t.app.accept_empty = vec!["/dev/sdb".into(), "sda4".into()];
+    let mut ui = Shots::new(script(&[&[Reply::Yes]]));
+    assert!(matches!(t.app.leave_out_question(&mut ui, s::SCR_REVIEW, None, &["sdb".into()]), Ok(true)));
+    assert_eq!(t.app.accept_empty, [""; 0]);
+}
+
+/// The same for an old pool in a LUKS container on that disk
+/// (`zfs_stale_pool` with `container` and `container_at`, review-today
+/// P-5): the question says what the pool is in and where; a yes passes
+/// `--accept-empty` with the pool's device (dm-3).
+#[test]
+fn an_old_pool_in_a_luks_container_is_erased_only_on_a_yes() {
+    let mut t = disks_t("app-lovelace-stale-pool-luks", false);
+    let pass = b"two words".to_vec();
+    let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        &[serials(), B(20), Reply::Yes],
+        &[P, serials(), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("dm-3: the exported ZFS pool rpool") && help.contains("< It may be erased >"), "{help}");
+    let q = ui.flat("Erase an old pool?", 0);
+    assert!(
+        q.contains("dm-3, in a LUKS container on sdb2, on the WDC WD20EFRX-68EUZN0 (sdb) right now, holds an old ZFS pool named rpool (GUID 9999999999999999999)."),
+        "{q}"
+    );
+    assert!(q.contains("Erase the old pool rpool on dm-3?") && q.contains("Enter: No | Esc: no"), "{q}");
+    assert_eq!(t.app.accept_empty, ["dm-3"]);
+    let last = ui.flat("Ready to restore", ui.titles().iter().filter(|x| *x == "Ready to restore").count() - 1);
+    assert!(last.contains("dm-3 is erased: the old pool on it isn't in the backup.") && !last.contains("Problem:"), "{last}");
+    let plans: Vec<String> = holt_lines(&t).into_iter().map(|(l, _)| l).filter(|l| l.contains("--accept-empty")).collect();
+    assert!(!plans.is_empty() && plans.iter().all(|l| l.ends_with("--accept-empty dm-3")), "{plans:?}");
+}
+
+/// Where it isn't known whether the only copy, or an old pool, is still on
+/// a disk the restore wipes (`only_copy`'s and `zfs_stale_pool`'s `unread`,
+/// `only_copy`'s `undated`; the user's decision, 2026-12-22): asked about
+/// too, saying why it isn't known and never that it is there, the focus on
+/// No; a yes passes `--accept-empty DEV`.
+#[test]
+fn what_may_be_on_a_disk_that_cant_be_read_is_erased_only_on_a_yes() {
+    let mut t = disks_t("app-lovelace-may-be-there", false);
+    let pass = b"two words".to_vec();
+    let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        // No: the same problem again; then yes to each of the three.
+        &[serials(), B(20), Reply::No, P, serials(), B(20), Reply::Yes],
+        &[P, serials(), B(20), Reply::Yes],
+        &[P, serials(), B(20), Reply::Yes],
+        &[P, serials(), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("sdb2 can't be read at byte 0") && help.contains("< It may be erased >"), "{help}");
+    assert!(help.contains("copy off what can still be read of that disk, or restore onto another disk."), "{help}");
+    let title = "Erase what can't be read?";
+    assert_eq!(ui.titles().iter().filter(|x| *x == title).count(), 3, "{:?}", ui.titles());
+    let q = ui.flat(title, 0);
+    assert!(
+        q.contains("It isn't known whether sdb2 (ext4, listed in fstab for /srv/archive) is still on the WDC WD20EFRX-68EUZN0 (sdb): sdb2 can't be read at byte 0 (Input/output error (os error 5))."),
+        "{q}"
+    );
+    assert!(q.contains("this may be the only copy") && q.contains("Erase that disk, and restore sdb2 empty?"), "{q}");
+    // No is the default: Enter and Esc say no.
+    assert!(q.contains("< Yes, erase it >") && q.contains("Enter: No | Esc: no"), "{q}");
+    let q = ui.flat("Erase its only copy?", 0);
+    assert!(q.contains("sdb3 (vfat) is on the WDC WD20EFRX-68EUZN0 (sdb) right now.  It can't be told whether that is the old one"), "{q}");
+    assert!(q.contains("Enter: No | Esc: no") && !q.contains("that is its only copy"), "{q}");
+    let q = ui.flat(title, 2);
+    assert!(q.contains("It isn't known whether the old ZFS pool rpool (GUID 9999999999999999999) of dm-3 is still on the WDC WD20EFRX-68EUZN0 (sdb): "), "{q}");
+    assert_eq!(t.app.accept_empty, ["sdb2", "sdb3", "dm-3"]);
+    assert_eq!(only_run(&t).accept_empty, t.app.accept_empty);
+}
+
+/// A LUKS2 volume whose header metadata the backup couldn't read
+/// (`luks_unread`, the user's decision, 2026-12-22): the problem's fix asks
+/// about that device alone, saying what isn't kept, the focus on No; a yes
+/// passes `--accept-luks-defaults DEV` on every load after it, and Review
+/// names it.
+#[test]
+fn a_luks_volume_of_unread_metadata_gets_the_defaults_only_on_a_yes() {
+    let mut t = disks_t("app-lovelace-luks-unread", false);
+    let pass = b"two words".to_vec();
+    let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        // luks_unread's problem; No: the same problem again; then yes.
+        &[serials(), B(20), Reply::No, P, serials(), B(20), Reply::Yes],
+        // No problem left: the run is Review's.
+        &[P, serials(), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("sda3: the dump couldn't read its LUKS2 header's metadata") && help.contains("< Use the defaults >"), "{help}");
+    // The rest under it (pipe.rs reads this help to its end).
+    assert!(help.contains("What can be done: If cryptsetup's default encryption settings will do, v more below"), "{help}");
+    let title = "Use the default encryption?";
+    assert_eq!(ui.titles().iter().filter(|x| *x == title).count(), 2, "{:?}", ui.titles());
+    let q = ui.flat(title, 0);
+    assert!(q.contains("sda3 is an encrypted volume (LUKS2), and the backup couldn't read how it was made") && q.contains("allow-discards aren't known"), "{q}");
+    assert!(q.contains("Make sda3 with cryptsetup's defaults?") && q.contains("Enter: No | Esc: no"), "{q}");
+    assert_eq!(t.app.accept_luks_defaults, ["sda3"]);
+    assert!(t.app.accept_empty.is_empty());
+    let last = ui.flat("Ready to restore", ui.titles().iter().filter(|x| *x == "Ready to restore").count() - 1);
+    assert!(last.contains("sda3 is encrypted with cryptsetup's defaults: the backup couldn't read how it was.") && !last.contains("Problem:"), "{last}");
+    assert_eq!(only_run(&t).accept_luks_defaults, t.app.accept_luks_defaults);
+    let plans: Vec<String> = holt_lines(&t).into_iter().map(|(l, _)| l).filter(|l| l.contains("--accept-luks-defaults")).collect();
+    assert!(!plans.is_empty() && plans.iter().all(|l| l.ends_with("--accept-luks-defaults sda3")), "{plans:?}");
+    ui.golden(title, 0, "review-luks-unread");
+    ui.golden("Problem: the plan has a problem", 0, "help-luks-unread");
+    // Another snapshot or machine: asked again.
+    t.app.forget_disks();
+    assert!(t.app.accept_luks_defaults.is_empty());
+}
+
+/// A `luks_unread` the flag can't make (`accept` false): no fix offered.
+#[test]
+fn a_luks_volume_the_defaults_cannot_make_is_not_offered_them() {
+    for (accept, offered) in [(Some(false), false), (Some(true), true), (None, true)] {
+        let mut t = disks_t("app-lovelace-luks-unread", false);
+        let mut ui = Shots::new(script(&[&[Reply::Back]]));
+        let x = plan::Problem { code: plan::LUKS_UNREAD.into(), text: "sda3: no".into(), dev: Some("sda3".into()), accept, ..plan::Problem::default() };
+        t.app.review_problem(&mut ui, &x);
+        ui.done();
+        let help = ui.flat("Problem: the plan has a problem", 0);
+        assert_eq!(help.contains("< Use the defaults >"), offered, "{help}");
+        assert_eq!(help.contains("let the restore use them"), offered, "{help}");
+    }
+}
+
+/// A boot area the backup has no copy of (`boot_area_missing`, the user's
+/// decision, 2026-12-22): the problem's fix asks about it alone, saying
+/// whether the system starts without it and what is left to do, the focus on
+/// No; a yes accepts it, and Review names it.
+#[test]
+fn a_boot_area_the_backup_lacks_is_left_out_only_on_a_yes() {
+    let again = "before the first start by UEFI, put its boot loader (EFI/BOOT/BOOTX64.EFI) there";
+    let esp = plan::Problem {
+        code: plan::BOOT_AREA_MISSING.into(),
+        text: "vdb2: this EFI system partition was mounted nowhere, so its files aren't in the backup, and the dump has no copy of it".into(),
+        dev: Some("vdb2".into()),
+        what: Some("esp".into()),
+        why: Some("unread".into()),
+        boots: Some("unsure".into()),
+        again: Some(again.into()),
+        ..plan::Problem::default()
+    };
+    let title = "Restore without it?";
+    for yes in [false, true] {
+        let mut t = disks_t("app-lovelace-luks-unread", false);
+        let mut ui = Shots::new(script(&[&[B(20), if yes { Reply::Yes } else { Reply::No }]]));
+        t.app.review_problem(&mut ui, &esp);
+        ui.done();
+        let help = ui.flat("Problem: the plan has a problem", 0);
+        assert!(help.contains("< Go on without it >") && help.contains("a second try may read it"), "{help}");
+        let q = ui.flat(title, 0);
+        assert!(q.contains("vdb2 is an EFI system partition") && q.contains("it couldn't be read when the backup was made"), "{q}");
+        assert!(q.contains("vdb2 comes back EMPTY.") && q.contains("The restored system MAY NOT START until its boot loader is put back."), "{q}");
+        assert!(q.contains(&format!("After the restore, {again}.")) && q.contains("Enter: No | Esc: no"), "{q}");
+        ui.golden(title, 0, "review-boot-area");
+        if yes {
+            assert_eq!(t.app.accept_empty, ["vdb2"]);
+            assert_eq!(t.app.accept_empty_boot, [("vdb2".to_string(), Some(again.to_string()))]);
+            // Done's lines; one with nothing left to do has none.
+            t.app.accept_empty_boot.push(("vdb1".to_string(), None));
+            assert_eq!(t.app.boot_areas_again(), [format!("  - vdb2: {again}.")]);
+            // Another snapshot or machine: asked again.
+            t.app.forget_disks();
+        }
+        assert!(t.app.accept_empty.is_empty() && t.app.accept_empty_boot.is_empty());
+    }
+    // The other areas' words.
+    for (what, boots, loader, says) in [
+        ("esp", "yes", true, "the restore makes x anew with this system's own boot loader."),
+        ("boot_code", "yes", false, "The old machine started without it."),
+        ("gap", "unsure", false, "The start of the old disk x has boot code"),
+        ("boot_areas", "no", false, "THE RESTORED DISK WILL NOT START."),
+    ] {
+        let mut t = disks_t("app-lovelace-luks-unread", false);
+        let mut ui = Shots::new(script(&[&[B(20), Reply::Yes]]));
+        let x = plan::Problem { dev: Some("x".into()), what: Some(what.into()), boots: Some(boots.into()), loader, again: None, ..esp.clone() };
+        t.app.review_problem(&mut ui, &x);
+        ui.done();
+        let q = ui.flat(title, 0);
+        assert!(q.contains(says) && !q.contains("After the restore,"), "{what}: {q}");
+    }
+    // Too big to keep: a second try would leave it out too.
+    let mut t = disks_t("app-lovelace-luks-unread", false);
+    let mut ui = Shots::new(script(&[&[B(20), Reply::Yes]]));
+    t.app.review_problem(&mut ui, &plan::Problem { why: Some("too_big".into()), ..esp });
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("copy them off the old machine first") && !help.contains("a second try"), "{help}");
+    assert!(ui.flat(title, 0).contains("it was too big to keep"));
+    // What is left to do names the new disk's partition: another disk
+    // chosen for the old one, and it is asked again; the same one, not.
+    let c = |n: &str| plan::Disk { node: n.into(), ..plan::Disk::default() };
+    t.app.accept_empty.push("sda4".into());
+    t.app.map_to("vdb", &c("da0"), None);
+    assert_eq!(t.app.accept_empty, ["sda4"]);
+    t.app.accept_empty.push("vdb2".into());
+    t.app.accept_empty_boot.push(("vdb2".into(), Some("newfs_msdos /dev/da0p2".into())));
+    t.app.map_to("vdb", &c("da0"), None);
+    assert_eq!((t.app.accept_empty.len(), t.app.accept_empty_boot.len()), (2, 1));
+    t.app.map_to("vdb", &c("da1"), None);
+    assert_eq!(t.app.accept_empty, ["sda4"]);
+    assert!(t.app.accept_empty_boot.is_empty());
+}
+
+/// A disk left out takes what was accepted with it, which bko-holt would
+/// refuse as naming nothing; No keeps it.
+#[test]
+fn leaving_a_disk_out_forgets_what_was_accepted() {
+    for yes in [true, false] {
+        let mut t = disks_t("app-lovelace-leave-out", false);
+        t.app.accept_empty = vec!["sdb1".into(), "dm-3".into()];
+        t.app.accept_empty_pools = vec!["dm-3".into()];
+        t.app.accept_empty_part = vec!["sdb1".into()];
+        t.app.accept_empty_boot = vec![("sdb1".into(), None)];
+        t.app.accept_luks_defaults = vec!["sdb2".into()];
+        let mut ui = Shots::new(script(&[&[if yes { Reply::Yes } else { Reply::No }]]));
+        assert_eq!(t.app.leave_out_question(&mut ui, "Review", None, &["sdb".to_string()]).ok(), Some(yes));
+        ui.done();
+        assert_eq!(t.app.accept_empty_boot.is_empty(), yes);
+        let left = [&t.app.accept_empty, &t.app.accept_empty_pools, &t.app.accept_empty_part, &t.app.accept_luks_defaults].map(Vec::len);
+        assert_eq!(left, if yes { [0; 4] } else { [2, 1, 1, 1] });
+    }
+}
+
+/// An old disk that holds none of the backup (`disk_not_in_backup`, audit
+/// 2026-12-14 A6): Disks asks before a disk is chosen for it, the focus on
+/// No; Yes leaves it out (`--leave-out-disk sdb` on every load after it, no
+/// `--map` for it), and the restore goes on without a disk for it.
+#[test]
+fn a_disk_with_none_of_the_backup_is_left_out_on_a_yes() {
+    let mut t = disks_t("app-lovelace-leave-out", false);
+    let pass = b"two words".to_vec();
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        // Asked at once: Yes.
+        &[Reply::Yes],
+        // Planned again without it: old disk 1 onto the Crucial, as it is.
+        &[P, Pick(0), Pick(0), Pick(0), P],
+        &[B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        // Review: one disk to confirm.
+        &[Serials(vec!["F3A9C1".into()]), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let title = "Leave a disk out?";
+    assert_eq!(ui.titles().iter().filter(|x| *x == title).count(), 1, "asked once: {:?}", ui.titles());
+    let q = ui.flat(title, 0);
+    assert!(q.contains("The backup of this Ubuntu Core system holds the system's own files only.") && q.contains("Old disk 2 (WDC WD20EFRX-68EUZN0, 2.00 TB, /srv) holds none of them"), "{q}");
+    assert!(q.contains("nothing is erased or written for it") && q.contains("Leave it out of the restore?"), "{q}");
+    // No is the default: Enter and Esc say no.
+    assert!(q.contains("Enter: No | Esc: no"), "{q}");
+    let d = ui.text("Where each disk goes", 0);
+    assert!(d.contains("Old disk 2: WDC WD20EFRX-68EUZN0") && d.contains("-> left out: nothing is erased or written for it"), "{d}");
+    assert_eq!(t.app.leave_out, ["sdb"]);
+    // Every load after the yes names it, none maps it; none before.
+    let lines = holt_lines(&t);
+    assert!(!lines[0].0.contains("--leave-out-disk"), "{lines:#?}");
+    assert!(lines[1..].iter().all(|(l, _)| l.ends_with(" --leave-out-disk sdb") && !l.contains("--map sdb=")), "{lines:#?}");
+    let review = ui.flat("Ready to restore", 0);
+    assert!(review.contains("Old disk 2 (WDC WD20EFRX-68EUZN0) is left out: its files aren't in the backup."), "{review}");
+    assert!(!review.contains("WD-WCC4M5XK7HPL"), "one disk to confirm: {review}");
+    let run = only_run(&t);
+    assert_eq!(run.leave_out_disk, ["sdb"]);
+    assert!(run.map.iter().all(|(s, _)| s != "sdb"), "{:?}", run.map);
+    ui.golden(title, 0, "disks-leave-out");
+    // Another snapshot or machine: asked again.
+    t.app.forget_disks();
+    assert!(t.app.leave_out.is_empty() && t.app.leave_out_asked.is_empty());
+}
+
+/// No on Disks: the disk goes on as before (onto the WD Red here), never
+/// asked again there; Review's plan is refused and its problem offers it
+/// again (No: refused still; Yes: planned again without it).
+#[test]
+fn a_disk_with_none_of_the_backup_stays_unless_the_user_says_so() {
+    let mut t = disks_t("app-lovelace-leave-out", false);
+    let pass = b"two words".to_vec();
+    let both = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Reply::No],
+        &[Pick(0), Pick(0), Pick(0), P],
+        &[B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        // Restore: the problem's help; its fix asks: No, then Yes.
+        &[both(), B(20), Reply::No, P, both(), B(20), Reply::Yes],
+        // Planned again without it: one disk to confirm.
+        &[P, Serials(vec!["F3A9C1".into()]), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let title = "Leave a disk out?";
+    assert_eq!(ui.titles().iter().filter(|x| *x == title).count(), 3, "{:?}", ui.titles());
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("give load --leave-out-disk sdb") && help.contains("< Leave the disk out >"), "{help}");
+    assert!(help.contains("If the restored system can do without what is on that disk, leave it out"), "{help}");
+    assert!(ui.flat("Ready to restore", 0).contains("Problem: Ubuntu Core: the dump has sdb"));
+    assert_eq!(t.app.leave_out, ["sdb"]);
+    let lines = holt_lines(&t);
+    let with: Vec<usize> = lines.iter().enumerate().filter(|(_, (l, _))| l.contains("--leave-out-disk")).map(|(i, _)| i).collect();
+    // Only the last plan, Review's after the yes, and never with sdb mapped.
+    assert_eq!(with, [lines.len() - 1], "{lines:#?}");
+    let last = &lines.last().unwrap().0;
+    assert!(!last.contains("--map sdb=") && !last.contains("--only-disk /dev/disk/by-id/ata-WDC"), "{last}");
+    assert_eq!(only_run(&t).leave_out_disk, ["sdb"]);
+    ui.golden("Problem: the plan has a problem", 0, "review-leave-out");
+}
+
+/// A disk left out, its row chosen on Disks: asked again; No takes it back
+/// in (planned again without the flag), and Disks doesn't ask on its own
+/// again.
+#[test]
+fn a_disk_left_out_is_taken_back_from_its_row() {
+    let mut t = disks_t("app-lovelace-leave-out", false);
+    let mut ui = Shots::new(script(&[&to_disks(), &[Reply::Yes, P, Pick(1), Reply::No, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles().iter().filter(|x| *x == "Leave a disk out?").count(), 2, "{:?}", ui.titles());
+    assert!(t.app.leave_out.is_empty());
+    let lines = holt_lines(&t);
+    assert!(lines[1].0.ends_with(" --leave-out-disk sdb") && !lines.last().unwrap().0.contains("--leave-out-disk"), "{lines:#?}");
+    assert!(ui.flat("Where each disk goes", 1).contains("-> the same disk, found by its serial WD-WCC4M5XK7HPL"));
+}
+
+/// The scenario's disk to leave out as bko-holt refuses one of which the
+/// backup has a raw volume's image: IMAGES.
+fn left_out_images(p: &mut Value, images: &[&str]) {
+    let on = |n: &&str| crate::json::parse(&format!(r#"{{"name":"{n}","disks":["sdb"]}}"#)).unwrap();
+    let (image, that) = if images.len() == 1 { ("image of the raw volume", "that image") } else { ("images of the raw volumes", "those images") };
+    p.put("text", format!("Ubuntu Core: the dump has sdb (WDC WD20EFRX-68EUZN0, 1.8 TiB) too, of which the backup has only the {image} {}: its files aren't in the backup (the gadget's four partitions only), so a restore would erase its target and write nothing back but {that}, and the ext4 \"share\" on nas/share, which was mounted at /srv, would come back EMPTY; to leave the disk out (no target, nothing erased or written there, so not {that} either), give load --leave-out-disk sdb", images.join(", ")));
+    p.put("images", Value::Arr(images.iter().map(on).collect()));
+}
+
+/// Of a disk to leave out the backup may have the image of a raw volume
+/// (`disk_not_in_backup`'s `images`): the question, the help and Review say so,
+/// and that it isn't written either and stays in the backup; the same when
+/// the disk's row asks again, though no plan names it then.  An empty list is
+/// said as before.
+#[test]
+fn a_disk_to_leave_out_says_which_images_stay_in_the_backup() {
+    let title = "Leave a disk out?";
+    let run = |problem: fn(&mut Value)| {
+        let mut t = disks_t("app-lovelace-leave-out", false);
+        t.seen.borrow_mut().problem = Some(problem);
+        let pass = b"two words".to_vec();
+        let both = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+        let mut ui = Shots::new(script(&[
+            &to_disks(),
+            // No; Review's problem offers it again: yes.
+            &[Reply::No],
+            &[Pick(0), Pick(0), Pick(0), P],
+            &[B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+            &[both(), B(20), Reply::Yes],
+            &[P, Serials(vec!["F3A9C1".into()]), P, Reply::Quit],
+        ]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        assert_eq!(t.app.leave_out, ["sdb"]);
+        ui
+    };
+    let ui = run(|p| left_out_images(p, &["nas/blob"]));
+    let q = one_spaced(&ui.flat(title, 0));
+    for says in [
+        "Of Old disk 2 (WDC WD20EFRX-68EUZN0, 2.00 TB, /srv) it has only the image of the volume nas/blob, and none of its files, so restoring that disk would erase the disk it goes to and write nothing back but that image.",
+        "nothing is erased or written for it, so not that image either, which stays in the backup.",
+        "The restored system comes back without its files.",
+        "Leave it out of the restore?",
+        "Enter: No | Esc: no",
+    ] {
+        assert!(q.contains(says), "{says:?}: {q}");
+    }
+    assert!(!q.contains("holds none of them") && !q.contains("more"), "{q}");
+    // The same words from Review's problem.
+    assert_eq!(q.split("Leave it out").next().unwrap().replace("Disks", ""), one_spaced(&ui.flat(title, 1)).split("Leave it out").next().unwrap().replace("Review", ""));
+    let help = one_spaced(&ui.flat("Problem: the plan has a problem", 0));
+    assert!(help.contains("leave it out: nothing is erased or written for it. What the backup has an image of isn't written either, and stays in the backup."), "{help}");
+    let review = one_spaced(&ui.flat("Ready to restore", 1));
+    assert!(review.contains("Old disk 2 (WDC WD20EFRX-68EUZN0) is left out: its files aren't in the backup, and the image of the volume nas/blob isn't written."), "{review}");
+    ui.golden(title, 0, "disks-leave-out-image");
+    ui.golden("Problem: the plan has a problem", 0, "review-leave-out-image");
+
+    let ui = run(|p| left_out_images(p, &["nas/blob", "nas/more"]));
+    let q = one_spaced(&ui.flat(title, 0));
+    assert!(q.contains("only the images of the volumes nas/blob and nas/more, and none") && q.contains("so not those images either, which stay in the backup."), "{q}");
+    let review = one_spaced(&ui.flat("Ready to restore", 1));
+    assert!(review.contains("and the images of the volumes nas/blob and nas/more aren't written."), "{review}");
+
+    // None: the words for a disk with nothing of the backup.
+    let ui = run(|p| p.put("images", Value::Arr(Vec::new())));
+    let q = ui.flat(title, 0);
+    assert!(q.contains("holds none of them") && !q.contains("image"), "{q}");
+    assert!(!ui.flat("Ready to restore", 1).contains("image"));
+
+    // Left out, and asked again from its row.
+    let mut t = disks_t("app-lovelace-leave-out", false);
+    t.seen.borrow_mut().problem = Some(|p| left_out_images(p, &["nas/blob"]));
+    let mut ui = Shots::new(script(&[&to_disks(), &[Reply::Yes, P, Pick(1), Reply::Yes, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let q = ui.flat(title, 1);
+    assert!(q.contains("nas/blob") && q.contains("the backup.  The restored system comes back without"), "{q}");
+    t.app.forget_disks();
+    assert!(t.app.leave_out_images.is_empty());
+}
+
 #[test]
 fn review_blocks_a_disk_it_cant_show() {
     let mut t = disks_t("app-lovelace-unshown", false);
@@ -2914,6 +4612,101 @@ fn review_blocks_a_disk_it_cant_show() {
     assert!(t.app.reviewed.is_empty(), "never a run");
 }
 
+/// A further old disk of `with_own_disks`: its model, serial and mount points.
+fn another_own_disk(i: usize) -> (String, String, Vec<String>) {
+    match i {
+        0 => ("Samsung SSD 980 1TB".into(), "S649NX0T601234K".into(), vec!["/home".into()]),
+        1 => ("ST8000VN004-2M2101".into(), "WSD4ABCD".into(), vec!["/data".into()]),
+        _ => (format!("ST8000VN{i:03}-2M2101"), format!("WSE{i:05}"), ["photos", "films", "music"].map(|x| format!("/srv/nas/volume-{i}/{x}-of-everyone")).to_vec()),
+    }
+}
+
+/// Review's plan of app-lovelace with N more old disks, each going back to
+/// itself as the WDC does: most of the machine's disks are its own.
+fn with_own_disks<const N: usize>(_: usize, doc: String) -> String {
+    let mut v = crate::json::parse(&doc).unwrap();
+    let pair = v.get_arr("disks").unwrap()[1].clone();
+    let there = v.get_arr("candidates").unwrap().iter().find(|c| c.get_str("node") == Some("sdb")).unwrap().clone();
+    for i in 0..N {
+        let (model, serial, mounts) = another_own_disk(i);
+        let node = format!("sdx{i}");
+        let (mut pair, mut there) = (pair.clone(), there.clone());
+        let old = pair.get_mut("source").unwrap();
+        old.put("name", node.as_str());
+        old.put("mounts", Value::Arr(mounts.iter().map(|m| Value::from(m.as_str())).collect()));
+        there.put("target_of", node.as_str());
+        for d in [pair.get_mut("target").unwrap(), &mut there] {
+            d.put("node", node.as_str());
+            d.put("path", format!("/dev/{node}"));
+            d.put("by_id", format!("/dev/disk/by-id/ata-{serial}"));
+            d.put("model", model.as_str());
+            d.put("serial", serial.as_str());
+        }
+        v.get_mut("disks").and_then(Value::as_array_mut).unwrap().push(pair);
+        v.get_mut("candidates").and_then(Value::as_array_mut).unwrap().push(there);
+        v.get_mut("erase").and_then(Value::as_array_mut).unwrap().push(Value::from(format!("/dev/disk/by-id/ata-{serial}")));
+    }
+    v.compact()
+}
+
+/// To Review, and Quit there.
+fn to_review_and_quit() -> Vec<Reply> {
+    let pass = b"two words".to_vec();
+    script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass]), P, P, Reply::Quit],
+    ])
+}
+
+/// QA of 2026-12-23, number 37: three of the machine's own disks took two
+/// lines each, and the changes, the problem line and the disks left alone
+/// after them were cut.  One sentence names them all now.
+#[test]
+fn a_machines_own_disks_share_one_warning_on_review() {
+    let mut t = disks_t("app-lovelace", false);
+    t.seen.borrow_mut().review_plan = Some(with_own_disks::<2>);
+    let mut ui = Shots::new(to_review_and_quit());
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let r = ui.flat("Ready to restore", 0).split_whitespace().collect::<Vec<_>>().join(" ");
+    for want in [
+        "Anything saved after 22 Nov 2026 on lovelace's own disks is lost: the WDC WD20EFRX-68EUZN0 (/srv), the Samsung SSD 980 1TB (/home) and the ST8000VN004-2M2101 (/data). Changes: The encrypted disks open with the passphrase you typed.",
+        "Not touched: the KINGSTON SA400S37480G, this stick. No problems found. No disk is changed before you go on from here. Back is safe.",
+    ] {
+        assert!(r.contains(want), "{want}: {r}");
+    }
+    ui.golden("Ready to restore", 0, "review-own-disks");
+}
+
+/// app-lovelace's plan with `/` on the WDC, which goes back to itself.
+fn own_system_disk(_: usize, doc: String) -> String {
+    let mut v = crate::json::parse(&doc).unwrap();
+    // The status of the disks comes by here too, and names none.
+    if let Some(wdc) = v.get_mut("disks").and_then(Value::as_array_mut).and_then(|d| d.get_mut(1)) {
+        wdc.get_mut("source").unwrap().put("mounts", Value::Arr(vec!["/".into()]));
+    }
+    v.compact()
+}
+
+/// An own disk that held `/` is its machine's "own system disk", on Disks
+/// and on Review.
+#[test]
+fn an_own_disk_with_the_system_is_the_own_system_disk() {
+    let mut t = disks_t("app-lovelace", false);
+    t.seen.borrow_mut().disks_plan = Some(own_system_disk);
+    t.seen.borrow_mut().review_plan = Some(own_system_disk);
+    let mut ui = Shots::new(to_review_and_quit());
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    for (title, want) in [
+        (s::DISKS_TITLE, "Old disk 2 is lovelace's own system disk. It will be erased and refilled from the 22 Nov 2026 backup: anything saved on it after that is lost."),
+        ("Ready to restore", "The WDC WD20EFRX-68EUZN0 is lovelace's own system disk: anything saved on it after 22 Nov 2026 is lost."),
+    ] {
+        let r = ui.flat(title, 0).split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(r.contains(want), "{want}: {r}");
+    }
+}
+
 #[test]
 fn review_at_its_fullest() {
     // rescue-screens.md's fullest case: three disks, the system disk on
@@ -2927,7 +4720,7 @@ fn review_at_its_fullest() {
         disk("sdb", 2_000_398_934_016, "WDC WD20EFRX-68EUZN0", "WD-WCC4M5XK7HPL"),
     ];
     let rows: Vec<crate::ui::SerialRow> = disks.iter().enumerate().map(|(i, c)| super::review::serial_row(i + 1, s::WORD_ERASED, c).0).collect();
-    let text = format!("{}\n\n{}", s::review_head("lovelace", Some("Debian 13"), "22 Nov 2026 02:00 CET", Some("61.2 GB"), false), s::REVIEW_ERASE);
+    let text = format!("{}\n\n{}", s::review_head("lovelace", Some("Debian 13"), None, "22 Nov 2026 02:00 CET", Some("61.2 GB"), false), s::REVIEW_ERASE);
     let after = [
         format!("{:<10}{}", s::CHANGES, s::shrinks("/", "4.3", "465 GB", "445 GB", false)),
         format!("{:<10}{}", "", s::CHANGE_PASSPHRASE),
@@ -2949,15 +4742,22 @@ fn review_at_its_fullest() {
     let mut ui = Shots::new(Vec::new());
     ui.shot("fullest", Dialog::review(&r, &[]));
     let screen = ui.text("fullest", 0);
-    for want in ["50026B7782A1F3C4 [      ]", "2318E6F3A9C1     [      ]", "WD-WCC4M5XK7HPL  [      ]", "shrinks by 4.3 %", "Nothing has been changed on any disk yet."] {
+    for want in ["50026B7782A1F3C4 [      ]", "2318E6F3A9C1     [      ]", "WD-WCC4M5XK7HPL  [      ]", "shrinks by 4.3 %", "No disk is changed before you go on from here."] {
         assert!(screen.contains(want), "{want}: {screen}");
     }
     ui.golden("fullest", 0, "review-fullest");
+    // The backup's mark in the heading takes no row more.
+    let marked = s::review_head("lovelace", Some("Debian 13"), Some(s::INCOMPLETE), "22 Nov 2026 02:00 CET", Some("61.2 GB"), false);
+    r.text = Clean::text(&format!("{marked}\n\n{}", s::REVIEW_ERASE), cap::PROBLEM);
+    ui.shot("marked", Dialog::review(&r, &[]));
+    let with = ui.text("marked", 0);
+    assert!(with.contains("from the INCOMPLETE backup of"), "{with}");
+    assert_eq!(with.lines().skip(5).collect::<Vec<_>>(), screen.lines().skip(5).collect::<Vec<_>>(), "{with}");
 }
 
 // ---- RT12 part 2: Restore, Done, Failure ----
 
-use super::restore::{B_CANCEL, B_COMMANDS as B_SHOW, B_FIX as R_FIX, B_HELP, B_LEAVE, B_RAW as B_RAW_OUT, B_RESTART, B_STOP, B_TRY as R_TRY};
+use super::restore::{B_CANCEL, B_COMMANDS as B_SHOW, B_FIX as R_FIX, B_HELP, B_LEAVE, B_RAW as B_RAW_OUT, B_RESTART, B_STOP, B_TO_DO, B_TRY as R_TRY, LogAt};
 
 /// app-rec-*: to Review, its serials typed: up to the Restore's first
 /// tick.
@@ -3013,6 +4813,32 @@ fn a_restore_runs_to_done_and_saves_its_log() {
     let dir = t.app.session.dir.clone();
     drop(t.app);
     assert!(!dir.exists(), "the session's files wiped once the load is gone");
+}
+
+/// Open question 50: a bko-holt without `ssh_key` still restores from a
+/// REST server, to Done: Repository lets the address through, and no
+/// command line carries --ssh-key.
+#[test]
+fn a_bko_holt_without_ssh_key_restores_from_a_rest_server_to_done() {
+    let stick = String::from_utf8(fixture("scenarios/stick-three/02-stick/stdout")).unwrap();
+    assert!(stick.contains("sftp://nas.local/backotter/lovelace"));
+    let stick = stick.replacen("sftp://nas.local/backotter/lovelace", "rest:http://10.0.0.5:8000/lovelace", 1);
+    let version = api_with(&["ssh_key"], &[], false);
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, move |f| {
+        f.disks = "app-rec-restore".into();
+        f.stick = Some(stick);
+        f.version = Some(version);
+        f.in_turn = true;
+    });
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(B_RESTART)]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Done(0));
+    ui.done();
+    assert!(!t.app.holt_ssh_key, "the api read lists no ssh_key");
+    let seen = t.seen.borrow();
+    assert_eq!(seen.started.len(), 1, "{:#?}", seen.started);
+    assert!(seen.started[0].0.contains(" --repo rest:http://10.0.0.5:8000/lovelace ") && seen.started[0].0.ends_with(" --commit"), "{}", seen.started[0].0);
+    assert!(seen.ran.iter().map(|(l, _, _)| l).chain(seen.started.iter().map(|(l, _, _)| l)).all(|l| !l.contains("--ssh-key")), "no --ssh-key anywhere");
+    assert!(ui.titles().iter().any(|x| x == "lovelace is restored"), "{:?}", ui.titles());
 }
 
 #[test]
@@ -3075,6 +4901,38 @@ fn the_stick_pulled_after_bko_rescue_read_it_keeps_the_log_pending() {
     ui.done();
     assert!(!t.base.0.join("pending").exists());
     assert!(t.seen.borrow().ran.iter().any(|(l, _, _)| l.contains("/fake/bin/mount ")));
+}
+
+/// RT14 (Haiku): bko-holt stops after partitioning for a restart (its
+/// `restart_needed`, exit 6).  No Failure: Restart to go on, partitioning
+/// ticked and the rest waiting, what to do (the stick left in, Go on after
+/// it), and Restart, Shell and Power off; Restart restarts at once, the
+/// stick in and nothing asked about it, the session's secrets wiped first.
+#[test]
+fn a_restart_after_partitioning_offers_restart_and_go_on() {
+    let mut t = restore_t("app-rec-restart", false);
+    t.seen.borrow_mut().exists.push(PathBuf::from("/dev/sdc3"));
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(B_RESTART)]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Done(0));
+    ui.done();
+    let titles = ui.titles();
+    assert!(titles.iter().any(|x| x == "Restart to go on"), "{titles:?}");
+    assert!(!titles.iter().any(|x| x.contains("stopped") || x == "The stick is still in" || x.contains("is restored")), "{titles:?}");
+    let text = ui.text("Restart to go on", 0);
+    assert!(text.contains("[x] Make partitions") && text.contains("[ ] Make filesystems"), "{text}");
+    assert!(text.contains("< Restart >") && text.contains("< Power off >"), "{text}");
+    let flat = ui.flat("Restart to go on", 0);
+    assert!(flat.contains("Haiku sees new partitions only after a restart") && flat.contains("nothing has failed"), "{flat}");
+    // (The stage bko-holt's restart_needed names as next, assemble here,
+    // in its plain words: no fixed Make filesystems.)
+    assert!(flat.contains("Leave the stick in and press Restart.") && flat.contains("it offers Go on, which carries on from Set up RAID and encryption."), "{flat}");
+    let seen = t.seen.borrow();
+    assert_eq!(seen.started.len(), 1, "{:#?}", seen.started);
+    assert!(seen.started[0].0.contains(" --through close ") && seen.started[0].0.ends_with(" --commit"), "{}", seen.started[0].0);
+    assert_eq!(seen.offs, ["reboot"], "at once: no stick question");
+    drop(seen);
+    assert!(t.app.secrets_wiped && t.app.password.is_none() && t.app.keys.is_empty());
+    assert!(!t.base.0.join("run.json").exists(), "the run is over");
 }
 
 #[test]
@@ -3214,6 +5072,49 @@ fn the_secrets_go_at_keys_done_and_try_again_passes_none() {
 }
 
 #[test]
+fn audit_p1_try_again_after_the_tree_was_unmounted_mounts_and_boots_without_the_copy() {
+    // Audit review P-1: the boot stage failed after its key steps (the
+    // secrets wiped), then the tree was unmounted from the shell.
+    // bko-holt's status gives next mount and Go on's mount, boot, close:
+    // the copy is complete.  Try again ran mount, restore, boot, close
+    // from next (the whole copy again), and after the wipe refused it;
+    // now it runs status's three, with no secret, to Done.
+    let mut t = restore_t("app-rec-unmounted", false);
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(R_TRY), P, P, P, P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert!(t.app.secrets_wiped, "the wipe came");
+    assert!(ui.titles().iter().any(|x| x == "lovelace is restored"), "{:?}", ui.titles());
+    let seen = t.seen.borrow();
+    assert!(seen.loads.ends_with(&["30-status".to_string(), "31-plan".into(), "32-mount".into(), "33-boot".into(), "34-close".into()]), "{:?}", seen.loads);
+    let runs: Vec<&str> = seen.started.iter().map(|(l, _, _)| l.as_str()).collect();
+    assert_eq!(runs.len(), 4, "{runs:#?}");
+    assert!(runs[1].contains(" --only mount ") && runs[2].contains(" --only boot ") && runs[3].contains(" --only close "), "{runs:#?}");
+    assert!(!runs.iter().any(|r| r.contains(" --only restore ")), "{runs:#?}");
+    for r in &runs[1..] {
+        for w in [" --repo ", " --password-file ", " --key-file ", " --snapshot ", " --erase "] {
+            assert!(!r.contains(w), "{w}: {r}");
+        }
+    }
+}
+
+#[test]
+fn audit_p1_try_again_after_the_wipe_never_opens() {
+    // P-1's neighbour: the tree closed after the wipe, so Go on opens
+    // first, which needs md1_crypt's passphrase, wiped.  Try again says
+    // so and runs nothing, as before.
+    let mut t = restore_t("app-rec-closed-wiped", false);
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(R_TRY), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let m = ui.flat("Nothing to try again", 0);
+    assert!(m.contains("open, mount, boot, close") && m.contains("were wiped"), "{m}");
+    let seen = t.seen.borrow();
+    assert_eq!(seen.started.len(), 1, "nothing more started: {:#?}", seen.started);
+    assert!(seen.loads.ends_with(&["30-status".to_string()]), "{:?}", seen.loads);
+}
+
+#[test]
 fn the_secrets_gone_disks_moved_goes_back_to_the_password() {
     // After the wipe, Try again's plan writes a disk not confirmed: the
     // help's Disks leads to the repository's password, as Review's fixes
@@ -3251,7 +5152,7 @@ fn after_the_wipe_a_plan_that_needs_a_key_asks_for_it_once() {
     // one is asked for, typed once, then the runs pass it, and the next
     // keys_done wipes it again.
     let mut t = restore_t("app-rec-wiped-keys", false);
-    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(R_TRY), P, P, Secrets(vec![b"for md1".to_vec()]), P, P, P, P, Reply::Quit]]));
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(R_TRY), P, P, Secrets(vec![b"for md1".to_vec()]), P, P, P, P, P, P, Reply::Quit]]));
     assert_eq!(t.app.run(&mut ui), Exit::Quit);
     ui.done();
     let titles = ui.titles();
@@ -3259,9 +5160,16 @@ fn after_the_wipe_a_plan_that_needs_a_key_asks_for_it_once() {
     let asked = ui.flat("Passphrase 1 of 1", 1);
     assert!(asked.contains(s::PASS_AFTER_WIPE) && asked.contains(s::LABEL_PASSPHRASE) && !asked.contains(s::LABEL_AGAIN), "{asked}");
     let seen = t.seen.borrow();
-    assert!(seen.loads.ends_with(&["30-status".to_string(), "31-plan".into(), "32-status".into(), "33-plan".into(), "34-boot".into(), "35-close".into()]), "{:?}", seen.loads);
+    // Boot's keys_done wiped it again: close's run comes from a new plan
+    // with no key (RT14 haiku6 rt17e: bko-holt refused a run naming a
+    // wiped file, "isn't there").
+    assert!(seen.loads.ends_with(&["32-status".to_string(), "33-plan".into(), "33-plan".into(), "34-boot".into(), "35-plan".into(), "36-close".into()]), "{:?}", seen.loads);
     let runs: Vec<&str> = seen.started.iter().map(|(l, _, _)| l.as_str()).collect();
     assert!(runs[1].contains(" --only boot ") && runs[1].contains(" --key-file md1_crypt=") && !runs[1].contains(" --password-file "), "{runs:#?}");
+    assert_eq!(runs.len(), 3, "{runs:#?}");
+    for w in [" --repo ", " --password-file ", " --key-file ", " --snapshot ", " --wipe-secret "] {
+        assert!(runs[2].contains(" --only close ") && !runs[2].contains(w), "{w}: {runs:#?}");
+    }
     // The passphrase typed again goes with the next boot stage's keys.
     assert_eq!(runs[1].matches(" --wipe-secret ").count(), 1, "{runs:#?}");
     assert!(!runs[1].contains("/password "), "{runs:#?}");
@@ -3367,6 +5275,56 @@ fn a_full_done_under_a_wrong_clock_still_says_to_remove_the_stick() {
     ui.golden(title, 0, "done-log-clock");
 }
 
+/// The boot areas restored without, on Done: what is left to do, in full
+/// where the box has room.  Where it has none (FreeBSD's commands for two
+/// ESPs), one line and a button that shows it; "Remove the stick" is never
+/// cut, nor what counts bko-holt's warnings.
+#[test]
+fn a_full_done_puts_the_boot_areas_behind_a_button() {
+    let mut t = restore_t("app-rec-restore", false);
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(B_RESTART)]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Done(0));
+    let title = "lovelace is restored";
+    let again = |n: usize| {
+        format!("before the first start by UEFI, put its boot loader there from this rescue system: mount -t msdosfs /dev/da{n}p1 /mnt && mkdir -p /mnt/EFI/BOOT && cp /boot/loader.efi /mnt/EFI/BOOT/BOOTX64.EFI && umount /mnt (as root)")
+    };
+    let stick = t.app.restore.as_ref().unwrap().log.clone().unwrap();
+    let ram = LogAt::Ram { path: "/var/run/bko-rescue/restore-logs/20261123T142630Z.log.gz".into(), why: s::LOG_NO_FOLDER.into() };
+    let none = LogAt::None(s::LOG_NOT_READ.into());
+    let keys = std::mem::take(&mut t.app.keys);
+    for pass in [false, true] {
+        t.app.keys = if pass { keys.clone() } else { Vec::new() };
+        for log in [&stick, &none, &ram] {
+            t.app.restore.as_mut().unwrap().log = Some(log.clone());
+            for esps in 0..5 {
+                t.app.accept_empty_boot = (0..esps).map(|n| (format!("da{n}p1"), Some(again(n)))).collect();
+                // Nothing left to do for it: neither counted nor named.
+                t.app.accept_empty_boot.insert(0, ("da9p1".into(), None));
+                let short = esps > 1;
+                let what = format!("{log:?}, {esps} ESPs, passphrase {pass}");
+                let mut ui = Shots::new(script(&[if short { &[B(B_TO_DO), P] } else { &[] }, &[B(B_RESTART)]]));
+                t.app.done(&mut ui);
+                ui.done();
+                let flat = ui.flat(title, 0);
+                assert!(flat.contains("Remove the stick, then press Enter to restart into lovelace. < Restart >"), "{what}: {flat}");
+                assert_eq!(flat.contains("< To do >"), short, "{what}: {flat}");
+                assert_eq!(flat.contains("cp /boot/loader.efi"), !short && esps > 0, "{what}: {flat}");
+                assert!(!flat.contains("da9p1"), "{what}: {flat}");
+                if short {
+                    let more = esps - 1;
+                    assert!(flat.contains(&format!("Not in the backup, so still to do: da0p1 and {more} more (see < To do >).")), "{what}: {flat}");
+                    let all = ui.flat("Still to do", 0);
+                    assert!(all.contains(&format!("- da0p1: {}.", again(0))), "{what}: {all}");
+                }
+                if pass && esps == 2 && matches!(log, LogAt::Ram { .. }) {
+                    ui.golden(title, 0, "done-boot-areas");
+                    ui.golden("Still to do", 0, "done-to-do");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn install_without_an_entry_asks_then_runs_boot_and_close() {
     let mut t = restore_t("app-rec-fail", false);
@@ -3423,6 +5381,377 @@ fn a_signal_during_a_detached_restore_keeps_its_files() {
     drop(t.app);
     assert!(dir.join("k0").exists() && dir.join("password").exists(), "the key files outlive bko-rescue, as load does");
     sys::wipe_dir(&dir);
+}
+
+/// run.json's pid.
+fn run_pid(t: &T) -> Option<u64> {
+    let b = fs::read_to_string(t.base.0.join("run.json")).unwrap();
+    crate::json::parse(b.trim()).unwrap().get_u64("pid")
+}
+
+#[test]
+fn a_loads_pid_is_recorded_before_its_events_say_it() {
+    // The progress screen open, no `start` yet: a second bko-rescue finds
+    // the pid already.
+    let mut t = restore_t("app-rec-stop", false);
+    t.seen.borrow_mut().silent = true;
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let pid = t.seen.borrow().load_pid;
+    assert!(pid.is_some() && run_pid(&t) == pid, "{pid:?} {:?}", run_pid(&t));
+    assert_eq!(t.app.session.keep, Some(pid.map(|p| p as u32)));
+    // And before the load was started it named this run, not one before it.
+    let at_start = t.seen.borrow().run_json.concat();
+    assert!(at_start.contains("/events-1") && at_start.contains(r#""pid":null"#), "{at_start}");
+    // The system said none: from `start`, at the look that reads it (the
+    // progress screen, asked to its end, comes back for it).
+    let mut t = restore_t("app-rec-stop", false);
+    t.seen.borrow_mut().no_main_pid = true;
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let pid = t.seen.borrow().load_pid;
+    assert!(pid.is_some() && run_pid(&t) == pid, "{pid:?} {:?}", run_pid(&t));
+}
+
+use super::restore::{B_ANYWAY, B_FIRST, B_FOLLOW, B_LOOK};
+
+/// An earlier bko-rescue's session (its pid 990001), its load's EVENTS and
+/// run.json with PID, the restore's last run.
+fn earlier_session(t: &T, pid: Option<u32>, events: &[u8]) -> PathBuf {
+    let dir = t.base.0.join("s-990001-0");
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    for (n, b) in [("password", "pw"), ("k0", "for md1"), ("layout.json", "{}"), ("stderr-1", "")] {
+        fs::write(dir.join(n), b).unwrap();
+    }
+    fs::write(dir.join("events-1"), events).unwrap();
+    earlier_run_json(t, pid, Some(0));
+    dir
+}
+
+/// Its run.json, LEFT runs after the one it names (None: one written
+/// before it said so).
+fn earlier_run_json(t: &T, pid: Option<u32>, left: Option<u64>) {
+    let dir = t.base.0.join("s-990001-0");
+    let doc = crate::json::Obj::new()
+        .set("format", "bko-rescue-run")
+        .set("session", dir.display().to_string())
+        .set("events", dir.join("events-1").display().to_string())
+        .set("stderr", dir.join("stderr-1").display().to_string())
+        .set("pid", pid.map(u64::from))
+        .set("host", "lovelace")
+        .set_some("steps_left", left)
+        .build();
+    fs::write(t.base.0.join("run.json"), doc.compact()).unwrap();
+}
+
+/// A recorded run's events, with a `keys_done` before their end.
+fn with_keys_done(events: &str) -> Vec<u8> {
+    let mut e = String::from_utf8(fixture(events)).unwrap();
+    let end = e.rfind(r#"{"event":"end""#).unwrap();
+    e.insert_str(end, "{\"event\":\"keys_done\",\"stage\":\"boot\",\"n\":2}\n");
+    e.into_bytes()
+}
+
+/// The processes PIDS are there.
+fn there(t: &T, pids: &[u32]) {
+    t.seen.borrow_mut().procs = pids.iter().map(|p| (*p, None)).collect();
+}
+
+/// What the load of process PID writes once it is followed: a recorded
+/// run's EVENTS.
+fn follows(seen: &RefCell<Seen>, pid: u32, events: &[u8]) {
+    let mut lines: Vec<String> = event_lines(events).into();
+    let was = crate::json::parse(&lines[0]).unwrap().get_u64("pid").unwrap();
+    lines[0] = lines[0].replacen(&was.to_string(), &pid.to_string(), 1);
+    assert_eq!(crate::json::parse(&lines[0]).unwrap().get_u64("pid"), Some(u64::from(pid)));
+    seen.borrow_mut().to_come = lines;
+}
+
+const STARTED: &[u8] = b"{\"event\":\"start\",\"pid\":990002}\n";
+const ENDED: &[u8] = b"{\"event\":\"start\",\"pid\":990002}\n{\"event\":\"end\",\"exit\":0}\n";
+
+#[test]
+fn an_earlier_load_that_may_run_keeps_its_files() {
+    // Neither run.json nor the events name a pid, and no end came.
+    let mut t = tt("stick-three", "lovelace");
+    let dir = earlier_session(&t, None, b"");
+    let title = "A restore may still be running";
+    let mut ui = Shots::new(script(&[&[P, B(B_LOOK), P, B(B_ANYWAY), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), [title, title, "Which machine is this?"], "Look again looks again; Go on goes on");
+    let f = ui.flat(title, 0);
+    assert!(f.contains("a restore of lovelace") && f.contains("password and key files are kept"), "{f}");
+    ui.golden(title, 0, "earlier-unknown");
+    for n in ["password", "k0", "layout.json", "events-1"] {
+        assert!(dir.join(n).exists(), "{n}");
+    }
+    assert_eq!(fs::read(dir.join("k0")).unwrap(), b"for md1");
+    assert!(t.base.0.join("run.json").exists(), "the next look finds it too");
+}
+
+#[test]
+fn an_earlier_load_that_ended_has_its_files_wiped() {
+    for (pid, events) in [(Some(990002), &b""[..]), (Some(990002), STARTED), (None, STARTED), (None, ENDED), (Some(990002), ENDED)] {
+        let mut t = tt("stick-three", "lovelace");
+        let dir = earlier_session(&t, pid, events);
+        let mut ui = Shots::new(script(&[&start(), &[Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        assert_eq!(ui.titles(), ["Which machine is this?"]);
+        assert!(!dir.exists() && !t.base.0.join("run.json").exists(), "{pid:?}");
+        // Its bko-rescue still there (between two stages' runs, or asking
+        // for a passphrase again): it needs them, and wipes them itself.
+        let mut t = tt("stick-three", "lovelace");
+        there(&t, &[990001]);
+        let dir = earlier_session(&t, pid, events);
+        let mut ui = Shots::new(script(&[&[P, Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        assert_eq!(ui.titles(), ["A restore is still running"]);
+        assert!(ui.flat("A restore is still running", 0).contains("open in another bko-rescue on this computer (pid 990001)"));
+        assert_eq!(fs::read(dir.join("k0")).unwrap(), b"for md1", "{pid:?}");
+        assert!(dir.join("password").exists() && t.base.0.join("run.json").exists(), "{pid:?}");
+    }
+}
+
+#[test]
+fn following_a_restore_wipes_its_files_only_once_its_bko_rescue_is_gone() {
+    for open in [false, true] {
+        let mut t = tt("stick-three", "lovelace");
+        there(&t, if open { &[990001, 990002] } else { &[990002] });
+        follows(&t.seen, 990002, &with_keys_done("scenarios/app-rec-restore/20-restore/events"));
+        let dir = earlier_session(&t, Some(990002), b"");
+        let mut ui = Shots::new(script(&[&[P, B(B_FOLLOW), P, Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        assert_eq!(ui.titles().last().unwrap(), "debian13-stack is restored", "{:?}", ui.titles());
+        for f in [dir.join("layout.json"), dir.join("k0"), t.base.0.join("run.json")] {
+            assert_eq!(f.exists(), open, "{}", f.display());
+        }
+    }
+}
+
+#[test]
+fn a_followed_run_that_wasnt_the_last_never_ends_as_done() {
+    // Go on's restore stage, its connection dropped: boot and close never
+    // ran (2 left), or run.json doesn't say (None: it may have been all).
+    for (left, open) in [(Some(2), false), (Some(2), true), (None, false), (None, true)] {
+        let mut t = tt("stick-three", "lovelace");
+        there(&t, if open { &[990001, 990002] } else { &[990002] });
+        follows(&t.seen, 990002, &fixture("scenarios/app-rec-goon/24-restore/events"));
+        let dir = earlier_session(&t, Some(990002), b"");
+        earlier_run_json(&t, Some(990002), left);
+        // Its bko-rescue open: the next is waited for, with nothing to
+        // restart or go on with here.
+        let then: &[Reply] = if open { &[B(B_LEAVE)] } else { &[B(B_FIRST), P, P, Reply::Quit] };
+        let mut ui = Shots::new(script(&[&[P, B(B_FOLLOW), P], then]));
+        assert_eq!(t.app.run(&mut ui), if open { Exit::Done(0) } else { Exit::Quit });
+        ui.done();
+        assert_eq!(dir.join("k0").exists(), open);
+        if open {
+            assert_eq!(ui.titles(), ["A restore is still running"], "{left:?}");
+            continue;
+        }
+        let title = if left.is_some() { "debian13-stack isn't restored yet" } else { "debian13-stack may not be restored yet" };
+        assert_eq!(ui.titles(), ["A restore is still running", title, "Which machine is this?"], "{left:?}");
+        let text = ui.text(title, 0);
+        assert!(text.contains("[x] Copy your files back"), "{text}");
+        assert!(!text.contains("< Restart >") && !text.contains("< Power off >") && !text.contains("OK") && text.contains("< Go on >"), "{text}");
+        assert!(t.app.restore.is_none());
+    }
+}
+
+#[test]
+fn start_agains_first_close_isnt_shown_as_finish() {
+    // It only let go of what was open: the restore begins after it.
+    let mut t = tt("stick-three", "lovelace");
+    there(&t, &[990002]);
+    follows(&t.seen, 990002, &fixture("scenarios/app-rec-goon/26-close/events"));
+    earlier_session(&t, Some(990002), b"");
+    earlier_run_json(&t, Some(990002), Some(2));
+    let mut ui = Shots::new(script(&[&[P, B(B_FOLLOW), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let text = ui.text("debian13-stack isn't restored yet", 0);
+    assert!(!text.contains("[x]") && text.contains("[ ] Finish"), "{text}");
+}
+
+#[test]
+fn the_other_bko_rescues_next_run_is_followed_once_it_begins() {
+    let mut t = tt("stick-three", "lovelace");
+    there(&t, &[990001, 990002]);
+    follows(&t.seen, 990002, &fixture("scenarios/app-rec-goon/25-boot/events"));
+    let dir = earlier_session(&t, Some(990002), b"");
+    earlier_run_json(&t, Some(990002), Some(1));
+    // Not begun yet: it is waited for.
+    let mut ui = Shots::new(script(&[&[P, B(B_FOLLOW), P, Reply::Shell]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Shell);
+    ui.done();
+    assert_eq!(ui.titles(), ["A restore is still running"]);
+    // Its last run: that one's end is the restore's.
+    earlier_run_json(&t, Some(990003), Some(0));
+    fs::write(dir.join("events-1"), "").unwrap();
+    there(&t, &[990001, 990003]);
+    follows(&t.seen, 990003, &fixture("scenarios/app-rec-goon/26-close/events"));
+    let mut ui = Shots::new(script(&[&[P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), ["debian13-stack is restored"]);
+    assert!(dir.join("k0").exists(), "its own bko-rescue's to wipe");
+}
+
+#[test]
+fn a_followed_runs_successor_is_never_taken_for_it() {
+    let running = "A restore is still running";
+    // An earlier session whose run.json names 990002, LEFT runs after it;
+    // and what its bko-rescue does as it begins its next, 990003, with NEXT
+    // after that: events-1 anew, and run.json.
+    let two = |procs: &[u32], left, next| {
+        let t = tt("stick-three", "lovelace");
+        there(&t, procs);
+        follows(&t.seen, 990002, &with_keys_done("scenarios/app-rec-goon/25-boot/events"));
+        let dir = earlier_session(&t, Some(990002), b"");
+        earlier_run_json(&t, Some(990003), Some(next));
+        let new = fs::read_to_string(t.base.0.join("run.json")).unwrap();
+        earlier_run_json(&t, Some(990002), Some(left));
+        let at = dir.clone();
+        let begins = move |seen: &RefCell<Seen>| {
+            fs::write(at.join("events-1"), "").unwrap();
+            fs::write(at.with_file_name("run.json"), new).unwrap();
+            follows(seen, 990003, &with_keys_done("scenarios/app-rec-goon/25-boot/events"));
+        };
+        (t, dir, begins)
+    };
+    // While the question waits, the restore failed and Try again began its
+    // first run, events-1 again: asked anew, not followed as the last.
+    let (mut t, dir, begins) = two(&[990001, 990002, 990003], 0, 1);
+    follow::after(&t, 1, begins);
+    let mut ui = Shots::new(script(&[&[P, B(B_FOLLOW), P, B(B_FOLLOW), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), [running, running], "its next is waited for");
+    assert!(dir.join("k0").exists());
+    // The run followed ended, seen late: its bko-rescue began the next and
+    // is gone.  That one's files stay, and it is followed.
+    let (mut t, dir, begins) = two(&[990002, 990003], 1, 0);
+    follow::after(&t, 2, begins);
+    let mut ui = Shots::new(script(&[&[P, B(B_FOLLOW), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), [running]);
+    assert!(t.app.restore.as_ref().is_some_and(|r| r.run.is_some()));
+    for f in [dir.join("k0"), dir.join("layout.json"), t.base.0.join("run.json")] {
+        assert!(f.exists(), "{}", f.display());
+    }
+}
+
+#[test]
+fn a_restore_bko_holt_refuses_puts_anothers_run_json_back() {
+    // The other one's load runs and holds the lock; or ours doesn't start.
+    let sha = "d96eb1cb050075fea9a149802f66715587293889b6fbaa05015e53c0edfd54b1";
+    let held = format!("{{\"event\":\"start\",\"format\":\"bko-holt-events\",\"schema\":1,\"version\":\"0.2.6\",\"pid\":990003,\"commit\":true,\"dry_run\":false,\"stages\":[],\"plan_sha256\":\"{sha}\"}}\n{{\"event\":\"failed\",\"stage\":null,\"code\":\"lock_held\",\"pid\":990002,\"text\":\"another load is running\"}}\n{{\"event\":\"end\",\"exit\":1}}\n");
+    for (says, runs) in [(Ok(held.into_bytes()), vec![P]), (Err("no".to_string()), vec![])] {
+        let mut t = restore_t("app-rec-stop", false);
+        let dir = earlier_session(&t, None, b"");
+        let was = fs::read(t.base.0.join("run.json")).unwrap();
+        t.seen.borrow_mut().load_says = Some(says);
+        let mut ui = Shots::new(script(&[&[P, B(B_ANYWAY)], &to_restore(b"for md1")[1..], &runs, &[Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        assert!(ui.titles().last().unwrap().starts_with("Problem: the restore stopped"), "{:?}", ui.titles());
+        assert!(t.seen.borrow().run_json.concat().contains(&t.app.session.dir.display().to_string()), "ours, while it ran");
+        assert_eq!(fs::read(t.base.0.join("run.json")).unwrap(), was, "the other one's again");
+        assert!(dir.join("k0").exists());
+    }
+}
+
+#[test]
+fn a_run_json_of_a_session_that_is_gone_names_nothing() {
+    let mut t = tt("stick-three", "lovelace");
+    let dir = earlier_session(&t, None, b"");
+    fs::remove_dir_all(dir).unwrap();
+    let mut ui = Shots::new(script(&[&start(), &[Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert_eq!(ui.titles(), ["Which machine is this?"]);
+    assert!(!t.base.0.join("run.json").exists());
+}
+
+#[test]
+fn a_run_json_that_cant_be_written_leaves_none_of_our_own() {
+    // An older one of ours names a run that ended: read as this one's, it
+    // would have this one's files wiped.  Another session's stays.
+    for ours in [true, false] {
+        let mut t = restore_t("app-rec-stop", false);
+        let mut ui = Shots::new(script(&[&start(), &[Reply::Shell]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Shell);
+        earlier_session(&t, Some(990002), ENDED);
+        let run_json = t.base.0.join("run.json");
+        if ours {
+            fs::write(&run_json, format!(r#"{{"session":"{}"}}"#, t.app.session.dir.display())).unwrap();
+        }
+        fs::create_dir(t.base.0.join(format!("run.json.{}", std::process::id()))).unwrap();
+        let mut ui = Shots::new(script(&[&to_restore(b"for md1")[2..], &[Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        assert_eq!(run_json.exists(), !ours);
+    }
+}
+
+#[test]
+fn a_restore_systemd_may_have_started_keeps_its_files() {
+    let start = |e: sys::NotStarted, then: &[Reply]| {
+        let mut t = restore_t("app-rec-restore", false);
+        t.seen.borrow_mut().no_start = Some(e);
+        t.seen.borrow_mut().systemd = Some(VecDeque::new());
+        let mut ui = Shots::new(script(&[&to_restore(b"for md1"), then]));
+        let end = loop {
+            match t.app.run(&mut ui) {
+                Exit::Shell => {}
+                e => break e,
+            }
+        };
+        ui.done();
+        let dir = t.app.session.dir.clone();
+        let run_json = fs::read_to_string(t.base.0.join("run.json")).ok();
+        drop(t.app);
+        (ui, end, dir, run_json, t.base)
+    };
+    // systemd doesn't say: the restore may be running, so its files stay
+    // for it, and run.json leads the next bko-rescue to them.
+    let unsure = sys::NotStarted::Unsure { unit: "bko-rescue-load-411-1".into(), why: "no answer in 60 s".into() };
+    let (ui, end, dir, run_json, base) = start(unsure, &[Reply::Shell, Back, B(B_LEAVE)]);
+    let title = "Problem: the restore may be running";
+    assert_eq!((end, ui.titles().iter().filter(|x| *x == title).count()), (Exit::Done(1), 3), "{:?}", ui.titles());
+    let p = ui.flat(title, 0);
+    assert!(p.contains("didn't say whether it did (no answer in 60 s).") && p.contains("systemctl status bko-rescue-load-411-1"), "{p}");
+    assert!(p.contains("Don't turn the computer off, and don't start another restore."), "{p}");
+    assert!(!p.contains("Try again") && !p.contains("Power off") && !p.contains("couldn't be started"), "{p}");
+    ui.golden(title, 0, "may-run");
+    let rj = run_json.expect("run.json is there");
+    assert!(rj.contains(&dir.display().to_string()) && rj.contains("events-1") && rj.contains("\"pid\":null"), "{rj}");
+    assert!(dir.join("k0").exists() && dir.join("password").exists(), "wiped under a restore that may be running");
+    // That one asks systemd again: it runs, and is followed to its end.
+    for f in ["events-1", "stderr-1"] {
+        fs::write(dir.join(f), "").unwrap();
+    }
+    let mut next = t_with("stick-three", "lovelace", LINUX, false, |f| f.base = base.0.clone());
+    next.seen.borrow_mut().systemd = Some([String::new(), follow::unit("loaded", "active", "")].into());
+    next.seen.borrow_mut().to_come = follow::events_of(super::plan::STAGES, 6401);
+    let mut ui = Shots::new(script(&[&[P, P, B(super::restore::B_LOOK), P, P, Reply::Quit]]));
+    assert_eq!(next.app.run(&mut ui), Exit::Quit);
+    assert_eq!(ui.titles(), [title, "A restore is still running"]);
+    assert!(dir.join("k0").exists() && dir.join("password").exists(), "wiped under a restore that runs");
+    next.seen.borrow_mut().systemd = Some([follow::unit("loaded", "active", "")].into());
+    let mut ui = Shots::new(script(&[&[P, P, B(super::restore::B_FOLLOW), P, B(B_RESTART)]]));
+    assert_eq!(next.app.run(&mut ui), Exit::Done(0));
+    assert_eq!(ui.titles(), ["A restore is still running", "debian13-stack is restored"]);
+    assert!(!dir.exists() && !base.0.join("run.json").exists());
+    // It says the unit isn't there: it didn't start, and nothing is kept.
+    let no = sys::NotStarted::No("systemd-run: it failed".into());
+    let (ui, end, dir, run_json, _base) = start(no, &[Reply::Quit]);
+    assert_eq!((end, run_json, dir.exists()), (Exit::Quit, None, false));
+    let p = ui.flat("Problem: the restore stopped at \"Make partitions\"", 0);
+    assert!(p.contains("bko-holt couldn't be started: systemd-run: it failed") && p.contains("< Try again >") && p.contains("< Power off >"), "{p}");
 }
 
 #[test]
@@ -3486,6 +5815,27 @@ fn try_again_with_go_on_refused_and_no_next_says_why() {
 }
 
 #[test]
+fn audit_la1_try_again_with_go_on_refused_is_never_done() {
+    // Audit list A, entry 1: Try again's status after a reboot, a target
+    // open can't take back (no serial to tell it from the source's own
+    // disk), as bko-holt gives it: next null and all_done true (nothing
+    // open could take), beside Go on's refusal.  bko-rescue ended Done
+    // here, on a half-restored disk; it shows bko-holt's reason, as with
+    // all_done false, and runs nothing.
+    let mut t = restore_t("app-rec-nonext-done", false);
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(R_TRY), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert!(!ui.titles().iter().any(|x| x.ends_with(" is restored")), "{:?}", ui.titles());
+    let m = ui.flat("Nothing to try again", 0);
+    assert!(m.contains("Go on can't run: /dev/vdb: it can't be told from the source machine's own disk"), "{m}");
+    assert!(t.app.restore.as_ref().is_none_or(|r| !matches!(r.end, Some(super::restore::End::Done))), "never Done");
+    let seen = t.seen.borrow();
+    assert_eq!(seen.started.len(), 1, "nothing more started: {:#?}", seen.started);
+    assert!(seen.loads.ends_with(&["30-status".to_string()]), "{:?}", seen.loads);
+}
+
+#[test]
 fn install_without_an_entry_writes_only_the_disks_confirmed() {
     let mut t = restore_t("app-rec-moved", false);
     let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(B_HELP), B(R_FIX), Reply::Yes, P, B(B_FIX), P, Reply::Quit]]));
@@ -3517,11 +5867,42 @@ fn go_on_runs_each_stage_and_ticks_what_status_says_is_done() {
     for (r, st) in runs.iter().zip(["assemble", "format", "mount", "restore", "boot", "close"]) {
         assert!(r.contains(&format!(" --only {st} ")) && r.ends_with(" --commit") && !r.contains("--erase"), "{r}");
     }
+    // run.json says how many come after each, for a bko-rescue following.
+    let left: Vec<Option<u64>> = seen.run_json.iter().map(|j| crate::json::parse(j).unwrap().get_u64("steps_left")).collect();
+    assert_eq!(left, [5, 4, 3, 2, 1, 0].map(Some));
     let done = ui.text("lovelace is restored", 0);
     assert!(done.contains("[x] Make partitions           [x] Set up RAID and encryption"), "partition as status says: {done}");
     assert!(done.contains("[x] Make it bootable") && done.contains("[x] Finish") && !done.contains("[ ]"), "{done}");
 }
 
+
+/// RT14 (Haiku), the review of 602cbef6: Go on's runs are `--only STAGE`,
+/// and in the boot that partitioned bko-holt refuses the first of them for
+/// a restart (its restart mark: restart_needed, exit 6), as it does a
+/// `--through` after partition.  Restart to go on, not a Failure, naming
+/// the stage bko-holt gives; nothing else runs.  After the restart Go on
+/// is app-rec-goon's (`go_on_runs_each_stage_and_ticks_what_status_says_is_done`).
+#[test]
+fn go_on_before_the_restart_haiku_needs_offers_restart() {
+    let mut t = restore_t("app-rec-goon-restart", false);
+    let pass = b"for md1".to_vec();
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[B(B_DONE), P, P, Secrets(vec![pass.clone()]), P],
+        &[B(B_GO_ON), P, Serials(vec!["12.9 GB vdb".into(), "12.9 GB vdc".into()]), P, B(B_RESTART)],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Done(0));
+    ui.done();
+    let titles = ui.titles();
+    assert!(titles.iter().any(|x| x == "Restart to go on") && !titles.iter().any(|x| x.contains("stopped")), "{titles:?}");
+    let flat = ui.flat("Restart to go on", 0);
+    assert!(flat.contains("it offers Go on, which carries on from Set up RAID and encryption."), "{flat}");
+    let seen = t.seen.borrow();
+    let runs: Vec<&str> = seen.started.iter().map(|(l, _, _)| l.as_str()).collect();
+    assert_eq!(runs.len(), 1, "{runs:#?}");
+    assert!(runs[0].contains(" --only assemble ") && !runs[0].contains("--erase"), "{}", runs[0]);
+    assert_eq!(seen.offs, ["reboot"]);
+}
 
 #[test]
 fn go_on_after_a_reboot_opens_first() {
@@ -3568,6 +5949,27 @@ fn go_on_after_a_reboot_opens_first() {
     assert!(done.contains("[x] Make it bootable") && done.contains("[x] Finish"), "{done}");
 }
 
+/// Nor does what setup left out, which the disks hold right now: none of
+/// those runs erases it.
+#[test]
+fn go_on_after_a_reboot_leaves_what_no_backup_has() {
+    let mut t = restore_t("app-rec-reboot", false);
+    t.seen.borrow_mut().problems = Some(
+        r#"{"code": "only_copy", "text": "/dev/vdb: it isn't blank", "dev": "/dev/vdb", "target": "vdb", "type": "", "mount": "", "left_out": "sda9 (ext4, 1 GiB)"}"#,
+    );
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[B(B_DONE), P, P, Secrets(vec![b"for md1".to_vec()]), P],
+        &[B(B_GO_ON), P, Serials(vec!["12.9 GB vdb".into(), "12.9 GB vdc".into()]), P, P, P, P, P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let review = ui.flat("Ready to restore", 0);
+    assert!(review.contains("Nothing is erased") && review.contains("No problems found."), "{review}");
+    assert!(ui.titles().iter().all(|x| !x.starts_with("Problem")), "{:?}", ui.titles());
+    assert_eq!(t.seen.borrow().started.len(), 5);
+}
+
 #[test]
 fn go_on_after_a_close_opens_first() {
     // In the same session after close, the copy begun (RT10o's review):
@@ -3597,6 +5999,80 @@ fn go_on_after_a_close_opens_first() {
     for (r, st) in runs.iter().zip(["open", "mount", "restore", "boot", "close"]) {
         assert!(r.contains(&format!(" --only {st} ")) && r.ends_with(" --commit") && !r.contains("--erase"), "{r}");
     }
+}
+
+/// Go on is only for the backup the disks were being filled from: a copy
+/// deletes nothing, so another's would leave both backups' files there.
+/// When status's `marks.snapshot` is the one chosen, Resume is as ever;
+/// when it names none (a reboot forgot it, or an older bko-holt's mark
+/// doesn't say), Resume says so, with the date of the one chosen, and
+/// Enter there isn't Go on.
+#[test]
+fn go_on_says_which_backup_it_is_for() {
+    let named: fn(String) -> String = |d| {
+        let v = d.replace(r#""boot": false}"#, r#""boot": false, "snapshot": "a7f3c9015f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f"}"#);
+        assert_ne!(v, d);
+        v
+    };
+    let none: fn(String) -> String = |d| d.replace(r#""boot": false}"#, r#""boot": false, "snapshot": null}"#);
+    let title = "A restore was started here before";
+    for (scenario, status, known) in [("app-rec-closed", Some(named), true), ("app-rec-closed", None, false), ("app-rec-reboot", Some(none), false)] {
+        let mut t = restore_t(scenario, false);
+        t.seen.borrow_mut().status = status;
+        let pass = b"for md1".to_vec();
+        let mut ui = Shots::new(script(&[&to_disks(), &[B(B_DONE), P, P, Secrets(vec![pass]), P], &[B(B_GO_ON), P, Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        let r = ui.flat(title, 0);
+        let said = if known {
+            "Go on: nothing is erased."
+        } else {
+            "Go on: only for a restore of the same backup, the one of 22 Nov 2026 02:00 UTC+01:00."
+        };
+        assert!(r.contains(said) && r.contains("Which backup it was isn't known here.") != known, "{scenario}: {r}");
+        assert!(r.contains("Start again: everything on these disks is erased first.") && r.contains("asks for the serials."), "{r}");
+        assert_eq!(ui.focused(title, 0), if known { "< Go on >" } else { "< Back >" }, "{scenario}");
+        assert!(ui.flat("Ready to restore", 0).contains("No problems found."), "Go on is still there: {scenario}");
+        if scenario == "app-rec-reboot" {
+            ui.golden(title, 0, "resume-which-backup");
+        }
+    }
+}
+
+/// The disks are being filled from another backup than the one chosen:
+/// bko-holt's status has no Go on, so Resume offers Start again alone.  It
+/// wipes them first, so what its plan says of that copy, still there as the
+/// plan is made (`other_snapshot`, `remake_after_restore`), doesn't block it.
+#[test]
+fn another_backup_than_the_disks_starts_again() {
+    let mut t = disks_t("app-rec-debian13-again", false);
+    t.seen.borrow_mut().status = Some(|d| {
+        let v = d
+            .replace(r#""boot": false}"#, r#""boot": false, "snapshot": "3be04d2a5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f"}"#)
+            .replace("vdb: this session's restore began there, and the next stage would make it anew", "the copy on these disks is of another backup (snapshot 3be04d2a, not a7f3c901)");
+        assert!(v.contains("snapshot 3be04d2a"), "{v}");
+        v
+    });
+    t.seen.borrow_mut().review_plan = Some(|_, d| {
+        let two = r#"{"code": "other_snapshot", "text": "of snapshot 3be04d2a", "disk": "vda", "target": "vdb"}, {"code": "remake_after_restore", "text": "made anew", "disk": "vda", "target": "vdb", "stage": "format"}"#;
+        d.replacen(r#""problems": ["#, &format!(r#""problems": [{two}, "#), 1)
+    });
+    let (once, new) = (b"for md1".to_vec(), b"a new one".to_vec());
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[B(B_DONE), P, P, Secrets(vec![once]), P],
+        &[B(B_GO_ON), B(B_START_AGAIN), Secrets(vec![new.clone(), new])],
+        &[P, Serials(vec!["12.9 GB vdb".into(), "12.9 GB vdc".into()]), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let r = ui.flat("A restore was started here before", 0);
+    assert!(r.contains("It can't be gone on with: the copy on these disks is of another backup (snapshot 3be04d2a, not a7f3c901)."), "{r}");
+    assert!(!r.contains("< Go on >") && r.contains("< Start again >"), "{r}");
+    let review = ui.flat("Ready to restore", 0);
+    assert!(review.contains("No problems found."), "{review}");
+    let stages: Vec<holt_args::Stage> = t.app.reviewed.iter().map(|l| l.stage.clone()).collect();
+    assert_eq!(stages, [holt_args::Stage::Only("close".into()), holt_args::Stage::Only("partition".into()), holt_args::Stage::Through("close".into())]);
 }
 
 /// stick-three's api document as a bko-holt that writes
@@ -3868,6 +6344,106 @@ fn plain_mode_says_the_row_chooses_nothing() {
     let at = out.find("Which backup?").unwrap();
     let end = out.find("Planning").unwrap_or(out.len());
     golden("tests/screens/app-plain-snapshot-unchecked.txt", &out[at..end]);
+}
+
+/// lovelace's backups, the I-th tagged TAGS.
+fn snapshots_tagged(tagged: &[(usize, &[&str])]) -> Vec<u8> {
+    use crate::json::Value;
+    let mut v = crate::json::parse(&String::from_utf8(fixture("rustic/lovelace/02-snapshots/stdout")).unwrap()).unwrap();
+    let snaps = v.at_mut(&["0", "snapshots"]).and_then(Value::as_array_mut).unwrap();
+    for (i, tags) in tagged {
+        snaps[*i].put("tags", Value::Arr(tags.iter().map(|t| Value::Str((*t).into())).collect()));
+    }
+    (v.pretty() + "\n").into_bytes()
+}
+
+#[test]
+fn a_backup_that_lacks_something_is_marked_and_agreed_to_first() {
+    let tags: &[(usize, &[&str])] = &[(0, &["partial:3", "excluded:/home"]), (1, &["degraded:md0"]), (2, &["bko-unchecked", "partial:1"])];
+    let app = || t_with("stick-three", "lovelace", LINUX, false, |f| f.snapshots = Some(snapshots_tagged(tags)));
+    let first = [Pick(0), Sec(PASSWORD.to_vec()), P, P];
+    // The newest: marked in "newest"'s place and still chosen first; No
+    // goes back to the list, nothing chosen.
+    let mut t = app();
+    let mut ui = Shots::new(script(&[&start(), &first, &[Pick(0), Reply::No, Pick(0), Back, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles()[2..], ["Which backup?", s::GAPS_TITLE, "Which backup?", s::GAPS_TITLE, "Which backup?"]);
+    assert!(t.app.snap.is_none());
+    let snap = ui.text("Which backup?", 0);
+    assert!(snap.contains("(*) 22 Nov 2026 02:00 UTC+01:00    61.2 GB   incomplete   a7f3c901"), "{snap}");
+    assert!(snap.contains("( ) 21 Nov 2026 02:00 UTC+01:00    61.0 GB   degraded     3be04d2a"), "{snap}");
+    assert!(snap.contains("( ) 20 Nov 2026 02:00 UTC+01:00    60.9 GB   unchecked    d1185e77"), "{snap}");
+    assert!(ui.flat("Which backup?", 0).contains(s::MARKED_AFTER), "{snap}");
+    let gaps = ui.flat(s::GAPS_TITLE, 0);
+    for want in ["The backup of 22 Nov 2026 02:00 UTC+01:00:", "whole when it was made: 3.", "so empty after a restore: /home.", "Choosing it erases nothing yet.", "< Use this backup >", "< Choose another >"] {
+        assert!(gaps.contains(want), "{want}: {gaps}");
+    }
+    ui.golden("Which backup?", 0, "snapshot-incomplete");
+    ui.golden(s::GAPS_TITLE, 0, "backup-gaps");
+    // Yes: on to Disks.  Back and the same backup: not asked again;
+    // another one that lacks something: asked.
+    let mut t = app();
+    let mut ui = Shots::new(script(&[&start(), &first, &[Pick(0), Reply::Yes, P, Back, Pick(0), P, Back, Pick(1), Reply::Yes, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let disks = "Where each disk goes";
+    assert_eq!(ui.titles()[2..], ["Which backup?", s::GAPS_TITLE, disks, "Which backup?", disks, "Which backup?", s::GAPS_TITLE, disks]);
+    assert!(ui.flat(s::GAPS_TITLE, 1).contains("\"Restore this PC\" in the stick's boot menu can make it whole."), "{}", ui.text(s::GAPS_TITLE, 1));
+    assert_eq!(t.app.snap.as_deref().map(|s| &s[..8]), Some("3be04d2a"));
+    // A backup that lacks nothing: no question, no line.
+    let mut t = app();
+    let mut ui = Shots::new(script(&[&start(), &first, &[Pick(3), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert_eq!(ui.titles()[2..], ["Which backup?", disks]);
+    let mut t = tt("stick-three", "lovelace");
+    let mut ui = Shots::new(script(&[&start(), &first, &[Reply::Quit]]));
+    t.app.run(&mut ui);
+    assert!(!ui.flat("Which backup?", 0).contains("incomplete"));
+}
+
+#[test]
+fn a_question_with_every_gap_fits_its_screen() {
+    let long = format!("excluded:/{}", "x".repeat(200));
+    let tags: &[&str] = &["partial:18446744073709551615", &long, &long, &long, &long, "degraded:md0", "degraded:tank", "restore-refused"];
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.snapshots = Some(snapshots_tagged(&[(0, tags)])));
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, P, Pick(0), Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let flat = ui.flat(s::GAPS_TITLE, 0);
+    for want in ["The backup of", "and 1 more.", "md0 and tank.", "stops and says why.", "Use this backup all the same?", "< Choose another >"] {
+        assert!(flat.contains(want), "{want}: {}", ui.text(s::GAPS_TITLE, 0));
+    }
+}
+
+#[test]
+fn plain_mode_asks_about_a_backup_that_lacks_something() {
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.snapshots = Some(snapshots_tagged(&[(0, &["excluded:/home"])])));
+    let mut pl = Plain::new(FakeLine::typed("1\ncorrect horse\n1\nn\n1\ny\n"), Lines::Utf8);
+    t.app.run(&mut pl);
+    let out = pl.into_line().out;
+    assert!(out.contains("  1) 22 Nov 2026 02:00 UTC+01:00    61.2 GB   incomplete   a7f3c901"), "{out}");
+    assert_eq!(out.matches("so empty after a restore: /home.").count(), 2, "{out}");
+    assert!(out.contains("y) use this backup") && out.contains("n) choose another"), "{out}");
+    assert_eq!(t.app.snap.as_deref().map(|s| &s[..8]), Some("a7f3c901"));
+}
+
+#[test]
+fn review_says_the_backup_is_incomplete_or_degraded() {
+    for (tags, want) in [(&["excluded:/home", "degraded:md0"][..], "from the INCOMPLETE backup of 22 Nov 2026"), (&["degraded:md0"][..], "from the DEGRADED backup of 22 Nov 2026")] {
+        let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| {
+            f.disks = "app-lovelace".into();
+            f.snapshots = Some(snapshots_tagged(&[(0, tags)]));
+        });
+        let pass = b"two words".to_vec();
+        let mut ui = Shots::new(script(&[
+            &start(),
+            &[Pick(0), Sec(PASSWORD.to_vec()), P, P, Pick(0), Reply::Yes, P],
+            &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P, Reply::Quit],
+        ]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        let review = ui.flat("Ready to restore", 0);
+        assert!(review.contains(want), "{review}");
+    }
 }
 
 #[test]
@@ -4473,6 +7049,12 @@ fn a_stick_read_at_start_without_a_label_is_checked_by_its_serial() {
     assert!(t.app.save_to_stick(&f).unwrap_err().contains("isn't plugged in"));
 }
 
+// An earlier bko-rescue's restore, followed: tests/follow.rs.
+mod follow;
+
+// A restore's warnings, on its last screen: tests/warnings.rs.
+mod warnings;
+
 // Backups found on this computer's disks: tests/found.rs.
 mod found;
 
@@ -4480,4 +7062,8 @@ mod found;
 mod haiku;
 
 // An sftp repository: the host-key screen and the key file: tests/sftp.rs.
+mod rest;
 mod sftp;
+
+// The app under --ui=pipe, against the scripted Ui: tests/pipe.rs.
+mod pipe;

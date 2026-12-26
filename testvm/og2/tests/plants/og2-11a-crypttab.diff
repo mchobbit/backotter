@@ -1,0 +1,12 @@
+--- a/holt/src/mounts.rs
++++ b/holt/src/mounts.rs
+@@ -255,7 +255,8 @@
+         out.push(CrypttabEntry {
+             name: f[0].to_string(),
+             device: f[1].to_string(),
+-            key: f.get(2).unwrap_or(&"none").to_string(),
++            // OG2-PLANT: the key field read without checking it is there (og2's OG2-11a proof)
++            key: f[2].to_string(),
+             options: f.get(3).unwrap_or(&"").to_string(),
+         });
+     }

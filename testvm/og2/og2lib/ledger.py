@@ -12,9 +12,10 @@ trees), bin (the holt code digest, as t2's keys.holt_code; the round's tool vers
 (the toolchains).
 
 Rows are written only for a named run: OG2_WORD (or WORD) one of WORDS (the workflow's
-OtterGrind2, a by-hand `og2 grind`), never for a plant (§10).  Until "og2" is in t2lib's
-FAMILIES (a Phase 2 commit: testvm/og2/phase2/README.md) t2's validate() refuses family og2,
-so the rows are validated as if it were there and held in OG2_ROOT/runs/RUN/ledger-held.jsonl;
+OtterGrind2, a by-hand `og2 grind`), never for a plant (§10).  Phase 2 put "og2" in t2lib's
+FAMILIES (testvm/og2/phase2/README.md).  Where a t2lib lacks it (a checkout before Phase 2)
+t2's validate() refuses family og2, so the rows are validated as if it were there and held in
+OG2_ROOT/runs/RUN/ledger-held.jsonl;
 `og2 ledger-flush RUN` appends them once the line is in (the writer skips an origin already
 there, so a flush twice is harmless).
 """
@@ -101,7 +102,7 @@ def rows(run, results, newby, inp, word, commit=None):
     per = {}
     for r in results:
         job, res = r.get("job") or {}, r.get("result") or {}
-        if job.get("plant"):
+        if job.get("plant") or job.get("cls") == "build":      # a host's builds are no source's result
             continue
         per.setdefault((job.get("source"), job.get("target")), []).append((job, res))
     out = []
@@ -135,7 +136,7 @@ def family_known():
 
 
 def validate(row):
-    """t2's validate(), with family og2 taken as known when FAMILIES lacks it (Phase 2 pending)."""
+    """t2's validate(), with family og2 taken as known when FAMILIES lacks it (a t2lib before Phase 2)."""
     _, t2ledger = _t2()
     if FAMILY in t2ledger.FAMILIES:
         return t2ledger.validate(row)

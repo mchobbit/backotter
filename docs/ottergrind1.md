@@ -37,7 +37,7 @@ and in UTC.
 | Hard stop | `hard_stop` (default report_by + 30 min) | Nothing of this run may be live then (other sessions' scheduled tasks). |
 | Run label | `label` (required) | Names the notes dir, e.g. `r5` or `20261212`. |
 | Claim owner | `claim_owner` (required) | This controller's farm-claim label, e.g. `mac-main`, `linux-og`. |
-| Hosts | `hosts` (default `chopin,cinqcent,cage,czerny,choubox,copland,clementi`) | Named on every run. Clementi is enabled but not default, so a run that does not name it leaves it out. Bigfoot is never a test host. |
+| Hosts | `hosts` (default `chopin,cinqcent,cage,czerny,copland,clementi`) | Named on every run. These are the table's default hosts (Clementi since 2026-12-13; Choubox left the farm that day). Bigfoot is never a test host. |
 | Bin round | `round` (e.g. `rel16`; default: the promoted round) | Never promoted or rebuilt by the loop. |
 | Images | `images` (e.g. `dev.20261201.bf65165`; default: current) | Never rebuilt by the loop. |
 | Branch | `branch` (default `main`) | The second controller uses `og1/<YYYYMMDD>` ("Two controllers"). |
@@ -79,7 +79,7 @@ Allowed without asking:
 
 Only when the user says so: `git push` of main or the forks, promoting
 holt-bin or bko-bin, rebuilding rescue images, `vm-store push` to Bigfoot,
-any BackShot1/BackShot2/bs2/bs2all run, anything on the Thinkpad or other
+any BackShot1/BackShot2/bs2/bs2all run, anything on the A100 or other
 physical testbeds.
 
 ## Never
@@ -186,7 +186,7 @@ physical testbeds.
 
        ```sh
        cd ~/backotter-work/loop-wt && nohup python3 ~/git/backotter/testvm/ottergrind/t2-detached.py \
-           ./testvm/test2/t2 HoltTest2 stale --hosts chopin,cinqcent,cage,czerny,choubox,copland,clementi \
+           ./testvm/test2/t2 HoltTest2 stale --hosts chopin,cinqcent,cage,czerny,copland,clementi \
            --harness-stop 4 > NOTES_DIR/out/c2-holt.log 2>&1 &
        echo "$! holt NOTES_DIR/out/c2-holt.log" >> NOTES_DIR/out/c2.pids
        ```
@@ -202,14 +202,24 @@ physical testbeds.
      controller pids, each matched to its lock file) so the freeze has the
      farm.
    - **Classify** (light model): read each run's rows. A run that stopped
-     early (harness stop, host loss): rerun only its unfinished cells by name
+     early (harness stop, host loss; not HoltTest2's `first wave`, whose rest
+     waits for the fix): rerun only its unfinished cells by name
      from loop-wt with `--harness-stop 4`, before the cutoff, and wait. Every
-     non-PASS row (FAIL, FLAKY-FAIL, HARNESS, LOST, invalid, stop) gets a
-     kind: bug, flake, lines-only, harness, upstream, infra. Auto-accept a
-     lines-only GuestTest2 FAIL whose every new line matches a form already
-     accepted for that guest or a sibling (`~/backotter-work/test2/guest-baselines`,
-     this run's and earlier NOTES.md, the accepted-lines history under
-     testvm/test2): `t2 guest-lines RUN --accept GUEST`, one guest per call.
+     non-PASS row (FAIL, FLAKY-FAIL, TO-CLASS, HARNESS, LOST, invalid, stop)
+     gets a kind: bug, flake, lines-only, harness, upstream, infra. lines-only
+     is GuestTest2's TO-CLASS, as the run's report and `t2 ledger show` print
+     it: new log lines are all that is wrong. It is counted apart from FAIL,
+     with no fixer unless its lines show a defect. A guest row they print as
+     FAIL is never lines-only, also with `extra.to_class_only` true: a failed
+     unit, a down service, a wrong mount or kernel that was there before the
+     update too (an `after:*` need at LIMIT-NEW) is a bug, for a fixer who
+     mends it or classes it in testvm/test2/guest/limits.json with the reason;
+     the rerun of a real FAIL that has only new lines left is a flake.
+     Auto-accept a lines-only row whose every new line matches a form already
+     accepted for that guest or a sibling
+     (`~/backotter-work/test2/guest-baselines`, this run's and earlier
+     NOTES.md, the accepted-lines history under testvm/test2):
+     `t2 guest-lines RUN --accept GUEST`, one guest per call.
      Group failures that share a cause or code area into one entry. Append a
      "Cycle c" section to NOTES.md. Fix nothing.
    - **Triage** (in the background; the next cycle does not wait):
@@ -240,7 +250,8 @@ physical testbeds.
    for committers, up to 60 min for live runs). On a branch, merge
    `origin/main` once more first (clean merges only). On the main machine, if the
    round committed to the forks, build a new unpromoted bin round
-   (stick/build-round.sh) and sweep on it. sync-hosts.sh, reproject,
+   (stick/build-round.sh, with a ROUND name of its own: one a host holds from
+   other commits is refused) and sweep on it. sync-hosts.sh, reproject,
    `checkout --detach` loop-wt. Start BkoTest2All with the policy harness stop
    (no `--harness-stop 4`); it must end by report_by minus 2 h (drop
    ImgTest2All first if not). Logs `freeze-<family>.log`, pidfile
@@ -261,7 +272,8 @@ of the frozen head, `t2 SweepTest2 ROUND plan` first. Do not widen SweepTest2.
 
 Plain, short sentences:
 - the frozen commit, branch and round;
-- freeze counts per family, every non-PASS cell with its cause;
+- freeze counts per family (TO-CLASS apart from FAIL), every non-PASS cell
+  with its cause;
 - per cycle: bugs found, fix commits, retests;
 - coverage items done and not done;
 - new guests and corpus cases;
@@ -272,7 +284,7 @@ Plain, short sentences:
 - items needing the user;
 - what is unpushed (`git log origin/main..BRANCH`, each fork's
   `origin/backotter..backotter`), and on the second machine that the branch
-  waits for the main machine to merge, what main has that it lacks, and any
+  waits to be merged into main, what main has that it lacks, and any
   merge of main that conflicted;
 - a clear verdict: is the frozen head fit to promote into holt-bin and to
   rebuild the rescue images from, and what must be fixed first if not. On
@@ -311,7 +323,7 @@ reproject logs), REPORT.md. The usual t2 words a loop needs:
 
 See CLAUDE.md "Two controllers". In short: one OtterGrind1 at a time,
 enforced by `testvm/ottergrind/farm-claim`; the second machine runs it on
-`og1/<YYYYMMDD>` (pushed to origin, merged by the main machine) with
+`og1/<YYYYMMDD>` (pushed to origin, merged by the main machine or Bigfoot) with
 `fork_fixes` false; its sync-hosts.sh syncs its branch head while it holds
 the claim, so when it releases the claim the next controller syncs its own
 head before running.
@@ -323,11 +335,12 @@ only guards; the main machine's own farm-wide work (scheduled tasks
 included) should take the claim too (`farm-claim take --owner mac-main`) and
 release it after.
 
-**Merging the branch back** (on the main machine, after the second
+**Merging the branch back** (on the main machine or Bigfoot, after the second
 machine's REPORT.md, when the user says so):
 1. `git fetch origin`; read `git log --oneline main..origin/og1/DATE` and
    the report.
-2. Under the commit lock, from the primary checkout on main:
+2. Under the commit lock, from the primary checkout on main (on Bigfoot, from
+   a separate worktree at `origin/main`: CLAUDE.md, "Merging on Bigfoot"):
    `git merge --no-ff origin/og1/DATE` (no rebase: the branch is published).
    A conflict: resolve it only with the user, or `git merge --abort`.
 3. Retest: `t2 plan <Family> ... stale` per family and run what the merge

@@ -544,6 +544,9 @@ pub trait Ui {
     }
 
     /// Review's typed confirmation: `typed` in and out, a value a row.
+    /// What comes in was typed for that row's same disk (the app drops a
+    /// value whose disk changed, review.rs `typed_for`), so a row whose
+    /// value matches is confirmed already.
     fn review(&mut self, d: &Review, typed: &mut Vec<String>) -> Answer<()> {
         let _ = (d, typed);
         Answer::Quit
@@ -615,11 +618,14 @@ impl std::fmt::Debug for Reply {
 pub struct Scripted {
     pub replies: VecDeque<Reply>,
     pub asked: Vec<(&'static str, String)>,
+    /// The rows the focus moves over on each radio that is told of them
+    /// (`radio_live`), in turn, before its reply.
+    pub moves: VecDeque<Vec<usize>>,
 }
 
 impl Scripted {
     pub fn new(replies: impl IntoIterator<Item = Reply>) -> Scripted {
-        Scripted { replies: replies.into_iter().collect(), asked: Vec::new() }
+        Scripted { replies: replies.into_iter().collect(), ..Scripted::default() }
     }
 
     fn next<T>(&mut self, kind: &'static str, c: &Chrome, ok: impl FnOnce(Reply) -> Option<T>) -> Answer<T> {

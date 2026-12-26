@@ -17,14 +17,14 @@
 # sparky-bootstrap.sh).  Everything is written in WORK_DIR: the stick's copy
 # (with a fresh key added by stick/add-ssh-key.sh), a 40 GiB NVMe disk
 # (serial BKOSPKTEST), a fake mybig512 (USB, GPT, one 12 GiB XFS partition
-# labelled mybig512, as the Thinkpad's), OVMF's variables, keys, console
+# labelled mybig512, as the A100's), OVMF's variables, keys, console
 # logs.  The drive is staged over SSH as mybig512 is: the ISO and the script
 # in backshot1/sparky/, the keys in backshot1/keys/ with a fresh
 # disk-passphrase (24 lower-case letters and digits; no final newline, as
 # BackShot1 keeps it).  The firmware is OVMF's Secure Boot build with an
 # empty store, so Secure Boot is off but supported (a SecureBoot variable
-# there: securebootinstall runs), as on the Thinkpad.  8 GiB of RAM, as the
-# Thinkpad has.  Three boots:
+# there: securebootinstall runs), as on the A100.  8 GiB of RAM, as the
+# A100 has.  Three boots:
 #
 #   rescue     the stick, the blank disk and the drive: sparky-bootstrap.sh;
 #              then the teardown: nothing of the disk or /run/bko-sparky
@@ -64,16 +64,35 @@
 # refuses an attended run; the restore is done by hand, as Manjaro's GRUB
 # cryptodisk was).
 #
-# This proves the install and bs1-adopt only, never a backup: bko-holt dump
-# refuses ID=sparky today (not in holt/src/osrel.rs SUPPORTED, and ID_LIKE
-# doesn't count), so BackShot1's real run is BLOCKED until bko-holt supports
-# SparkyLinux 8 (docs/design/sparky.md, "Real run").
+# This proves the install and bs1-adopt only, never a backup.  BackShot1's
+# real run waited for bko-holt's support for ID=sparky (os/sparky:
+# holt/src/osrel.rs) and PASSED on the A100 on 2026-12-14
+# (docs/design/sparky.md, "Real run").
 #
 # DISK_DIR=DIR (the run's own) puts the NVMe disk's image in DIR instead: a
 # cool disk, as cmp-run.sh's "!" does, where a small host's RAM disk can't
 # hold the install.  ADD_SSH_KEY=FILE is stick/add-ssh-key.sh, where it
 # isn't ../../stick's.  PORT (default 2992, which no other bootstrap
 # rehearsal takes) must be free on 127.0.0.1; vm() checks it.
+#
+# SPARKY_GUEST=NAME, for testvm/make-sparky.sh (a rehearsal never sets it),
+# installs the test guest NAME: the rescue boot as above, its checks made,
+# with the host name NAME and a 32 GiB virtio disk (vda, the same serial: the
+# farm's bus, so the fstab module's SSD test reads vda's rotational flag).
+# The rescue boot keeps the Secure Boot build above: OVMF_CODE_4M.fd has no
+# SecureBoot variable, so on it securebootinstall would do nothing and the
+# guest would have no shim or signed GRUB, as the A100's install has.  One
+# more check of the variable store: BootOrder starts with grub-install's
+# \EFI\Sparky\shimx64.efi entry (the guest's firmware has an EFI shell, and
+# every boot of the guest is on this store, with no bootindex).  Then the
+# sparky boot alone, on OVMF_CODE_4M.fd (vm-run --no-secure-boot's firmware)
+# and that same store: the disk only, the passphrase typed at GRUB; its
+# checks made (the fstab and /tmp ones as the module decides for vda), and,
+# in BackShot1's adopt's place, the script SPARKY_GUEST_SETUP=FILE run as
+# root on it (bash -s, its output in WORK_DIR/guest-setup.log).  No nodrive
+# boot.  Prints INSTALLED in PASS's place; WORK_DIR/keys (id_ed25519,
+# disk-passphrase), WORK_DIR/vars.fd and DISK_DIR/internal.qcow2 are then
+# the guest's.
 #
 # Run it under `cmp-run.sh --reserve 8 12` with WEAR_TAG=sparky:rehearse
 # and DISK_DIR on /bkoscratch, on a host `pick-host --reserve 8 12` gives
@@ -93,8 +112,16 @@ PORT=${4:-2992}                  # a default no other bootstrap rehearsal uses; 
 HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKOSPKTEST HOST=spktest
+GUEST=${SPARKY_GUEST:-}         # a guest's install (above)
 TDEV=nvme0n1 SIZE=40G           # the target disk
-BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the Thinkpad's (thinkpad.conf)
+if [[ -n $GUEST ]]; then
+    [[ -n ${SPARKY_GUEST_SETUP:-} && -s $SPARKY_GUEST_SETUP ]] ||
+        { echo "sparky-bootstrap-qemu: SPARKY_GUEST needs SPARKY_GUEST_SETUP, the guest's setup script" >&2; exit 2; }
+    HOST=$GUEST TDEV=vda SIZE=32G
+fi
+# The ESP and the LUKS partition, as the bootstrap's part() names them.
+case $TDEV in *[0-9]) ESPP=${TDEV}p1 ROOTP=${TDEV}p2 ;; *) ESPP=${TDEV}1 ROOTP=${TDEV}2 ;; esac
+BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the A100's was
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/sparky
 KD=$B/backshot1/keys
@@ -105,7 +132,7 @@ die() { echo "sparky-bootstrap-qemu: $*" >&2; exit 1; }
 check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
 # What `backshot1 stage` copies of BackShot1's onto the drive (its scp line,
 # but the binaries: bs1-adopt and bs1-verify --unlock need none).
-BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi"
+BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi hold xcheck zimaos"
 # The record's fields as the rehearsal prints them (REC_FIELDS, run on the
 # guest after sourcing /etc/backshot1/luks-unlock), and what bs1-adopt must
 # have written (want_family_a, a pattern): family A, initramfs-tools, GRUB's
@@ -115,6 +142,13 @@ want_family_a() { echo '^family=A generator=initramfs-tools volumes= reason=GRUB
 # want_crypttab UUID: crypttab's line as the installer left it (the fstab
 # module's, sparkyhooks' key file in it), which family A leaves alone.
 want_crypttab() { printf '^luks-%s +UUID=%s +/crypto_keyfile.bin luks,discard,keyscript=/bin/cat$\n' "$1" "$1"; }
+# nvram_first FILE: in efibootmgr -v's FILE, BootOrder starts with the entry
+# for \EFI\Sparky\shimx64.efi (a guest's store: before OVMF's shell).
+nvram_first() {
+    local first
+    first=$(sed -n 's/^BootOrder: *\([0-9A-Fa-f]\{4\}\).*/\1/p' "$1")
+    [[ -n $first ]] && grep -E "^Boot$first\*? " "$1" | grep -qiF '\EFI\Sparky\shimx64.efi'
+}
 
 mkdir -p "$W"
 W=$(cd "$W" && pwd)
@@ -164,10 +198,17 @@ vm() {      # vm NAME [rescue|drive|-] [typed]: starts QEMU in the background
     local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
     local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
     # Secure Boot's firmware with an empty store (off, but supported, as on
-    # the Thinkpad).
+    # the A100).
     # shellcheck disable=SC2054  # QEMU's own commas
     local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
               -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")
+    # A guest's: a virtio disk, and, but for the rescue's boot (the installer
+    # looks for the SecureBoot variable), vm-run --no-secure-boot's firmware.
+    if [[ -n $GUEST ]]; then
+        d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "virtio-blk-pci,drive=internal,serial=$SERIAL")
+        [[ ${2:-} == rescue ]] ||
+            fw=(-machine q35 -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd")
+    fi
     case ${2:-} in
     rescue) d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1" "${big[@]}") ;;
     drive) d+=("${big[@]}") ;;
@@ -312,6 +353,12 @@ check "no process's mount namespace still holds the target" on backotter "sudo -
 check "no loop device is left on the ISO or its squashfs" on backotter "sudo -n sh -c 'test -z \"\$(losetup -nO BACK-FILE | grep -E \"bs1-backup|bko-sparky|filesystem.squashfs\")\"'"
 on backotter 'sudo -n efibootmgr -v' >"$W/efibootmgr-rescue.txt" 2>&1 || true
 check "grub-install made an NVRAM entry for \\EFI\\Sparky\\shimx64.efi or grubx64.efi" grep -qiE 'EFI.Sparky.(shim|grub)x64.efi' "$W/efibootmgr-rescue.txt"
+if [[ -n $GUEST ]]; then
+    # The guest boots on this store from now on (vars.fd, then its
+    # uefi-vars.fd), on a firmware with an EFI shell and with no bootindex,
+    # as vm-run boots it: grub-install's entry must come first.
+    check "BootOrder starts with \\EFI\\Sparky\\shimx64.efi's entry (shim: securebootinstall ran)" nvram_first "$W/efibootmgr-rescue.txt"
+fi
 check "the drive unmounts (the ISO isn't busy)" on backotter "sudo -n umount $B"
 vm_off backotter 'sudo -n systemctl poweroff'
 
@@ -324,7 +371,7 @@ uuid=
 # bs1-adopt twice.  Sets uuid, the root volume's LUKS UUID.
 adopt() {
     local n=$1 names=() rc x f0=${#fails[@]}
-    uuid=$(on root 'cryptsetup luksUUID /dev/nvme0n1p2' || true)
+    uuid=$(on root "cryptsetup luksUUID /dev/$ROOTP" || true)
     on root 'cat /etc/crypttab' >"$W/crypttab.installed" 2>&1 || true
     check "the drive mounts on the installed system" on root "$MOUNT_BIG && mkdir -p $BS1/bin $BS1/runs"
     printf 'SOURCE_HOST=%s\nINTERNAL_SERIAL=%s\nBACKUP_LABEL=%s\n' "$HOST" "$SERIAL" "$BIG" >"$W/bs1.conf"
@@ -375,16 +422,21 @@ booted() {
 
 if ((${#fails[@]} == 0)); then
     t0=$SECONDS
-    echo "== sparky: the disk and $BIG, from NVRAM, the passphrase typed at GRUB only"
-    vm sparky drive typed
+    if [[ -n $GUEST ]]; then
+        echo "== sparky: the guest's disk alone, from NVRAM, the passphrase typed at GRUB only"
+        vm sparky - typed
+    else
+        echo "== sparky: the disk and $BIG, from NVRAM, the passphrase typed at GRUB only"
+        vm sparky drive typed
+    fi
     shots sparky 30 60 90 150
     if wait_ssh root 900; then
         echo "  ok    root's SSH, with the fixed host key, $((SECONDS - t0)) s after power-on"
-        uuid=$(on root 'cryptsetup luksUUID /dev/nvme0n1p2' || true)
+        uuid=$(on root "cryptsetup luksUUID /dev/$ROOTP" || true)
         booted sparky
         on root 'cat /etc/os-release; hostname; systemctl is-enabled ssh.service avahi-daemon.service lightdm.service;
                  findmnt -R /; lsblk -o NAME,SIZE,FSTYPE,FSVER,LABEL,PARTLABEL,PARTTYPE; swapon --show; cat /etc/fstab /etc/crypttab /etc/crypttab.bak;
-                 cryptsetup luksDump /dev/nvme0n1p2 | grep -E "^(Version|Cipher|Hash|MK bits)|^Key Slot"; ls -la /boot /crypto_keyfile.bin;
+                 cryptsetup luksDump /dev/'"$ROOTP"' | grep -E "^(Version|Cipher|Hash|MK bits)|^Key Slot"; ls -la /boot /crypto_keyfile.bin;
                  find /boot/efi -type f | sort; grep -E "^GRUB_" /etc/default/grub; grep -E "^\s*(menuentry|submenu|cryptomount) " /boot/grub/grub.cfg;
                  cat /proc/cmdline; lsinitramfs /boot/initrd.img-* | grep -E "crypt|keyfile" | head -n 20; id tester;
                  grep -E "^(\[Seat|autologin-user|user-session|greeter-session)" /etc/lightdm/lightdm.conf;
@@ -394,20 +446,34 @@ if ((${#fails[@]} == 0)); then
         check "hostname is $HOST" test "$(on root cat /proc/sys/kernel/hostname)" = "$HOST"
         check "ssh and avahi are enabled" on root 'systemctl is-enabled -q ssh.service && systemctl is-enabled -q avahi-daemon.service'
         check "/ is ext4 on luks-<UUID>: LUKS1, GPT name root, no file system label, two key slots" \
-            on root 'test "$(findmnt -no FSTYPE /)" = ext4 && d=/dev/nvme0n1p2 && test "$(lsblk -dno PARTLABEL $d)" = root &&
+            on root 'test "$(findmnt -no FSTYPE /)" = ext4 && d=/dev/'"$ROOTP"' && test "$(lsblk -dno PARTLABEL $d)" = root &&
                      test "$(cryptsetup luksDump $d | sed -n "s/^Version:\s*//p")" = 1 && test -z "$(blkid -s LABEL -o value "$(findmnt -no SOURCE /)")" &&
                      test "$(cryptsetup luksDump $d | grep -c "^Key Slot [0-7]: ENABLED")" = 2 &&
                      cryptsetup open --test-passphrase --key-file=/crypto_keyfile.bin $d'
-        check "the ESP is vfat at /boot/efi (GPT p1 named EFI, 300 MiB at 2 MiB), /tmp a tmpfs, no swap" \
-            on root 'test "$(findmnt -no FSTYPE /boot/efi)" = vfat && test "$(findmnt -no SOURCE /boot/efi)" = /dev/nvme0n1p1 &&
-                     test "$(lsblk -dno PARTLABEL /dev/nvme0n1p1)" = EFI &&
-                     test "$(cat /sys/class/block/nvme0n1p1/start)" = 4096 && test "$(cat /sys/class/block/nvme0n1p1/size)" = 614400 &&
-                     test "$(findmnt -no FSTYPE /tmp)" = tmpfs && test -z "$(swapon --show --noheadings)"'
-        check "fstab: defaults everywhere, the ESP check 2, / 1, /tmp tmpfs (NVMe: an SSD), its only lines" \
-            on root 'grep -qE "^UUID=\S+ +/boot/efi +vfat +defaults +0 2$" /etc/fstab &&
-                     grep -qE "^/dev/mapper/luks-\S+ +/ +ext4 +defaults +0 1$" /etc/fstab &&
+        # The fstab module's SSD test reads the root's disk's rotational
+        # flag: an NVMe's is 0; a guest's vda may say either (1 on the farm),
+        # and with 1 fstab has no /tmp line.
+        rot=0
+        [[ -z $GUEST ]] || rot=$(on root "cat /sys/block/$TDEV/queue/rotational" || true)
+        ESP_OK='test "$(findmnt -no FSTYPE /boot/efi)" = vfat && test "$(findmnt -no SOURCE /boot/efi)" = /dev/'"$ESPP"' &&
+                     test "$(lsblk -dno PARTLABEL /dev/'"$ESPP"')" = EFI &&
+                     test "$(cat /sys/class/block/'"$ESPP"'/start)" = 4096 && test "$(cat /sys/class/block/'"$ESPP"'/size)" = 614400'
+        NO_SWAP='test -z "$(swapon --show --noheadings)"'
+        FSTAB_OK='grep -qE "^UUID=\S+ +/boot/efi +vfat +defaults +0 2$" /etc/fstab &&
+                     grep -qE "^/dev/mapper/luks-\S+ +/ +ext4 +defaults +0 1$" /etc/fstab'
+        if [[ $rot == 0 ]]; then
+            check "the ESP is vfat at /boot/efi (GPT p1 named EFI, 300 MiB at 2 MiB), /tmp a tmpfs, no swap" \
+                on root "$ESP_OK"' &&
+                     test "$(findmnt -no FSTYPE /tmp)" = tmpfs && '"$NO_SWAP"
+            check "fstab: defaults everywhere, the ESP check 2, / 1, /tmp tmpfs (NVMe: an SSD), its only lines" \
+                on root "$FSTAB_OK"' &&
                      grep -qE "^tmpfs +/tmp +tmpfs +defaults,noatime,mode=1777 +0 0$" /etc/fstab &&
                      test "$(grep -cv "^#" /etc/fstab)" = 3'
+        else
+            check "the ESP is vfat at /boot/efi (GPT p1 named EFI, 300 MiB at 2 MiB), no swap" on root "$ESP_OK && $NO_SWAP"
+            check "fstab: defaults everywhere, the ESP check 2, / 1, no /tmp line ($TDEV rotational $rot: a hard disk), its only lines" \
+                on root "$FSTAB_OK"' && ! grep -q "^tmpfs " /etc/fstab && test "$(grep -cv "^#" /etc/fstab)" = 2'
+        fi
         check "crypttab: sparkyhooks' key file in it, crypttab.bak with none; /crypto_keyfile.bin 600" \
             on root "test \"\$(grep -cv '^#' /etc/crypttab)\" = 1 && grep -v '^#' /etc/crypttab | grep -qE '$(want_crypttab "$uuid")' &&
                      grep -v '^#' /etc/crypttab.bak | grep -qE '^luks-$uuid +UUID=$uuid +none luks,discard,keyscript=/bin/cat\$' &&
@@ -435,9 +501,21 @@ if ((${#fails[@]} == 0)); then
                      test "$(readlink /var/lib/dbus/machine-id)" = /etc/machine-id &&
                      for s in /var/lib/urandom/random-seed /var/lib/systemd/random-seed; do test -s $s && test "$(stat -c %a $s)" = 600 || exit 1; done'
         check "the passphrase is in no file of /etc, /root or /boot" no_leak /etc /root /boot
-        echo "== sparky: BackShot1's bs1-adopt, twice"
-        adopt sparky
-        on root "umount $B" || true
+        if [[ -n $GUEST ]]; then
+            echo "== $GUEST: the guest's setup (guest-setup.log)"
+            if ((${#fails[@]} == 0)); then
+                set +e
+                ON_TIMEOUT=1800 on root 'bash -s' <"$SPARKY_GUEST_SETUP" >"$W/guest-setup.log" 2>&1
+                rc=$?
+                set -e
+                check "the guest's setup ran (exit $rc)" test "$rc" = 0
+                check "the passphrase is not in guest-setup.log" sh -c "! grep -qaF -f '$PASS' '$W/guest-setup.log'"
+            fi
+        else
+            echo "== sparky: BackShot1's bs1-adopt, twice"
+            adopt sparky
+            on root "umount $B" || true
+        fi
         vm_off root 'systemctl poweroff'
     else
         echo "  FAIL  the installed disk never answered on SSH (console-sparky.log, screen-sparky-*.png): did the initramfs ask too?"
@@ -445,6 +523,11 @@ if ((${#fails[@]} == 0)); then
     fi
     vm_kill
     unpass
+fi
+if [[ -n $GUEST ]]; then
+    if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
+    echo INSTALLED
+    exit 0
 fi
 
 if ((${#fails[@]} == 0)); then

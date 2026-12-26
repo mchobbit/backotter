@@ -221,6 +221,28 @@ class SpaceOf(unittest.TestCase):
         self.assertEqual(B.ssd_floor("copland"), 80.0)
         self.assertEqual(B.ssd_floor("nosuch"), 80.0)
 
+    def test_ssd_floor_from_the_environment(self):
+        """SSD_FLOOR_GIB (a run live with the user: deepin25 on chopin at 15, 2026-12-16) is the
+        plan's floor, as cmp-run.sh's ssd_room() reads it; unset, empty or not a number: hosts.json's."""
+        can = {"mint22": ["copland"]}
+        lead = {"mint22": "copland"}
+        with mock.patch.dict(B.SCRATCH, {("copland", "mint22"): "ssd"}, clear=True), \
+             mock.patch.dict(os.environ, {"SSD_FLOOR_GIB": "15"}):
+            self.assertEqual(B.ssd_floor("copland"), 15.0)
+            self.assertEqual(B.ssd_floor("nosuch"), 15.0)
+            need = B.space_of(["mint22"], can, lead, {"copland": [("mint22", 1, 0)]},
+                              {"copland": {"free": 10 ** 6 * GiB, "sources": {}}}, 10)["copland"][0]
+            rooms = {"copland": {"free": need.peak + 50 * GiB, "sources": {}}}   # under 80, over 15
+            _, _, why = B.space_of(["mint22"], can, lead, {"copland": [("mint22", 1, 0)]}, rooms, 10)["copland"]
+            self.assertIsNone(why)
+            rooms = {"copland": {"free": need.peak + 5 * GiB, "sources": {}}}
+            _, _, why = B.space_of(["mint22"], can, lead, {"copland": [("mint22", 1, 0)]}, rooms, 10)["copland"]
+            self.assertIn("+ 15 GiB margin", why)
+            self.assertIn("SSD_FLOOR_GIB", why)
+        for bad in ("", "x", "-5", "15G"):
+            with mock.patch.dict(os.environ, {"SSD_FLOOR_GIB": bad}):
+                self.assertEqual(B.ssd_floor("copland"), 80.0, bad)
+
     def test_run_refuses_naming_the_host(self):
         hosts = {"chopin": "m@chopin.local", "cinqcent": "m@cinqcent.local"}
         have = {h: {"alpine324", "debian12"} for h in hosts}

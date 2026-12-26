@@ -89,7 +89,9 @@ if vm_boot artix-dinit "$PORT" "$LOGS/vm" --snapshot --memory 3072; then
     vm_put "${BKO_TESTVM:-$WORK/testvm}/compare/rt-common.sh" /root/bko/rt-common.sh 644
     T=780 vm_ssh 'bash /root/bko/inner.sh' >"$LOGS/inner.log" 2>&1
     echo "inner.sh exit $?" >>"$LOGS/inner.log"
-    vm_ssh 'cat /root/bko/fails' >>"$FAILS"
+    vm_ssh 'cat /run/bko-fails' >>"$FAILS"
+    # A list lost or cut short on the way would say that nothing differed.
+    [[ $(tail -n 1 "$FAILS") == end ]] || printf '\nharness\tthe list of faults did not come back whole\n' >>"$FAILS"
     vm_ssh 'cat /root/bko/notes' >>"$NOTES"
     vm_ssh 'cd /root/bko && tar -cf - *.dump' | tar -C "$LOGS" -xf - 2>/dev/null
     grep -q '^== inner done' "$LOGS/inner.log" || printf 'harness\tinner.sh did not finish (%s)\n' "$LOGS/inner.log" >>"$FAILS"

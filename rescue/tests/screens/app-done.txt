@@ -1,13 +1,16 @@
  BackOtter rescue                                                           Done
-                                                                                
-                                                                                
-                                                                                
   ┌────────────────────────── lovelace is restored ──────────────────────────┐  
   │                                                                          │  
   │   [x] Make partitions           [x] Set up RAID and encryption           │  
   │   [x] Make filesystems          [x] Ready the filesystems                │  
   │   [x] Copy your files back      [x] Make it bootable                     │  
   │   [x] Finish                                       in 0 s                │  
+  │                                                                          │  
+  │ There were 2 warnings:                                                   │  
+  │   - restore boot/efi/EFI/BOOT/BOOTX64.EFI: linux.inode_flags 0x40000000  │  
+  │     not supported by the file system: Not a tty (os error 25)            │  
+  │   - linux.inode_flags 0x40000000 not supported by the file system: 28    │  
+  │     files, the first boot/efi/EFI/BOOT/BOOTX64.EFI                       │  
   │                                                                          │  
   │ At the next start, type the passphrase you chose for the disks.          │  
   │                                                                          │  
@@ -18,16 +21,16 @@
   │                < Restart >    < Shell >    < Power off >                 │  
   └──────────────────────────────────────────────────────────────────────────┘  
                                                                                 
-                                                                                
-                                                                                
-                                                                                
  Tab: buttons | Enter: press | s: shell                                         
 
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
@@ -44,24 +47,24 @@ bbdddddddddddddddddDDDDDDDDDDDddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 
 D 0;1;7;30;47
 b 0;37;44
 d 0;30;47
 s 0;40
  BackOtter rescue                                                           Done
-                                                                                
-                                                                                
-                                                                                
   +-------------------------- lovelace is restored --------------------------+  
   |                                                                          |  
   |   [x] Make partitions           [x] Set up RAID and encryption           |  
   |   [x] Make filesystems          [x] Ready the filesystems                |  
   |   [x] Copy your files back      [x] Make it bootable                     |  
   |   [x] Finish                                       in 0 s                |  
+  |                                                                          |  
+  | There were 2 warnings:                                                   |  
+  |   - restore boot/efi/EFI/BOOT/BOOTX64.EFI: linux.inode_flags 0x40000000  |  
+  |     not supported by the file system: Not a tty (os error 25)            |  
+  |   - linux.inode_flags 0x40000000 not supported by the file system: 28    |  
+  |     files, the first boot/efi/EFI/BOOT/BOOTX64.EFI                       |  
   |                                                                          |  
   | At the next start, type the passphrase you chose for the disks.          |  
   |                                                                          |  
@@ -71,8 +74,5 @@ s 0;40
   |                                                                          |  
   |                < Restart >    < Shell >    < Power off >                 |  
   +--------------------------------------------------------------------------+  
-                                                                                
-                                                                                
-                                                                                
                                                                                 
  Tab: buttons | Enter: press | s: shell                                         

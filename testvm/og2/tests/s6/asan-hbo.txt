@@ -1,0 +1,19 @@
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 1938212330
+#262144	pulse  cov: 912 ft: 2210 corp: 140/9811b lim: 4096 exec/s: 87381 rss: 61Mb
+=================================================================
+==58321==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x502000041df0 at pc 0x55e6f0a1b2c3 bp 0x7ffd3a2b1c40 sp 0x7ffd3a2b1c38
+READ of size 1 at 0x502000041df0 thread T0
+    #0 0x55e6f0a1b2c2 in core::ptr::read::h00aa11bb22cc33dd /rustc/0fa4ec6cde46fa17ab07acb5531cfe0dc1349ffa/library/core/src/ptr/mod.rs:1693:9
+    #1 0x55e6f0a1b2c2 in bko_holt::lzma::decode::h44dd55ee66ff7788 /bkoscratch/og2/runs/og2-20261218-c1/fuzz-holt.lzma-003/tree/holt/src/lzma.rs:295:51
+    #2 0x55e6f0a0f001 in og2_targets::holt::bytes::lzma::h99aa00bb11cc22dd /w/og2-wt/testvm/og2/targets/src/holt/bytes.rs:88:13
+    #3 0x55e6f09ff123 in rust_fuzzer_test_input /w/og2-wt/testvm/og2/fuzz/holt/fuzz_targets/lzma.rs:3:1
+
+0x502000041df0 is located 0 bytes after 16-byte region [0x502000041de0,0x502000041df0)
+allocated by thread T0 here:
+    #0 0x55e6f0912a3f in malloc /rustc/llvm/src/llvm-project/compiler-rt/lib/asan/asan_malloc_linux.cpp:68:3
+    #1 0x55e6f0a1a111 in bko_holt::lzma::decode::h44dd55ee66ff7788 /w/holt/src/lzma.rs:180:29
+
+SUMMARY: AddressSanitizer: heap-buffer-overflow /rustc/0fa4ec6cde46fa17ab07acb5531cfe0dc1349ffa/library/core/src/ptr/mod.rs:1693:9 in core::ptr::read::h00aa11bb22cc33dd
+Shadow bytes around the buggy address:
+==58321==ABORTING

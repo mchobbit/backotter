@@ -193,7 +193,7 @@ Five boots:
 2. **anaconda**: BootNext → shim → GRUB → Anaconda, nothing typed; its log
    through the virtio port; `-no-reboot`, so its reboot ends QEMU.
 3. **rhel**: the passphrase typed; the layout, boot loader, SELinux, units,
-   no AVC denial (`ausearch -m AVC,USER_AVC -ts boot`), no leak of the
+   no AVC denial (`ausearch --input-logs -m AVC,USER_AVC -ts boot`), no leak of the
    passphrase or of tester's password; then BackShot1's adopt (family S),
    twice.
 4. **rhel-drive**: unlocked from the drive's key file (family S).
@@ -208,9 +208,9 @@ The files on mybig512: `backshot1/rhel/rhel-bootstrap.sh`,
 On the rescue system, as root:
 
 ```
-mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup
+mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-a100 /mnt/bs1-backup
 bash /mnt/bs1-backup/backshot1/rhel/rhel-bootstrap.sh S7XMNF0Y787118 \
-  /mnt/bs1-backup/backshot1/rhel/rhel-10.3-x86_64-dvd.iso /mnt/bs1-backup/backshot1/keys thinkpad
+  /mnt/bs1-backup/backshot1/rhel/rhel-10.3-x86_64-dvd.iso /mnt/bs1-backup/backshot1/keys a100
 umount /mnt/bs1-backup && systemctl reboot
 ```
 

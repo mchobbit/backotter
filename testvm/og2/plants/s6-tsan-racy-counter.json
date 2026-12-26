@@ -1,0 +1,21 @@
+{
+ "kind": "patch",
+ "harness": "S6",
+ "target": "san.tsan",
+ "budget_slot_min": 30,
+ "params": {
+  "modules": [
+   "load::exec"
+  ]
+ },
+ "expect": {
+  "kind": "ub",
+  "tool": "tsan",
+  "report_kind": "data race",
+  "frames": [
+   "holt/src/load/exec.rs::run_cmd"
+  ]
+ },
+ "canary": false,
+ "note": "§10 S6 TSan: a static counter in an UnsafeCell wrapper with unsafe impl Sync, bumped by run_cmd's two pipe-reader threads with no synchronisation."
+}

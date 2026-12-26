@@ -1,0 +1,30 @@
+#!/bin/sh
+# OG2-PLANT: S3 [bb] FreeBSD extattr (docs/design/ottergrind2.md §10).  og2 prove copies this to
+# JOB/plant/s3-freebsd-extattr.wrap with rustic-bko's absolute path in place of the slot below;
+# og2lib/guestrt.py makes it over for the guest, running /root/og2/rustic-bko.real there.  It runs
+# the real rustic-bko; after a restore it removes the first user extattr of the first file (sorted)
+# in the restore's target (rustic's `restore SNAP DEST`, or a `--target DEST`), the planted wrong
+# thing.  Never a change to a fork, its tree or binary.
+@OG2_REAL@ "$@" || exit $?
+restore=0 target="" prev="" last=""
+for a in "$@"; do
+    [ "$a" = restore ] && restore=1
+    [ "$prev" = --target ] && target=$a
+    case $a in --target=*) target=${a#--target=} ;; esac
+    prev=$a last=$a
+done
+[ "$restore" = 1 ] || exit 0
+[ -n "$target" ] || target=$last
+fake=$target.og2-fake.list            # og2's unit tests: their stand-in filesystem is a listing
+if [ -f "$fake" ]; then
+    LC_ALL=C awk '!done && /^X user\./ { done = 1; next } { print }' "$fake" >"$fake.new" && mv "$fake.new" "$fake"
+    exit 0
+fi
+find "$target" -type f | LC_ALL=C sort | while IFS= read -r f; do
+    n=$(lsextattr -q user "$f" 2>/dev/null | awk '{ print $1 }')
+    if [ -n "$n" ]; then
+        rmextattr user "$n" "$f"
+        break
+    fi
+done
+exit 0

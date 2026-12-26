@@ -17,7 +17,7 @@
   │ Not touched: the KINGSTON SA400S37480G, this stick.  Problem:            │  
   │ /dev/mapper/cryptsrv (sdb1 of the layout) is here already, as dm-0 on    │  
   │ /dev/sda, which is left alone (--only-disk): assemble would find the     │  
-  │ name taken, and format, mount and close would act on that one; stop it > │  
+  │ v more below                                                             │  
   │                                                                          │  
   │         < Restore >    < Commands >    < Advanced >    < Back >          │  
   └──────────────────────────────────────────────────────────────────────────┘  
@@ -71,7 +71,7 @@ s 0;40
   | Not touched: the KINGSTON SA400S37480G, this stick.  Problem:            |  
   | /dev/mapper/cryptsrv (sdb1 of the layout) is here already, as dm-0 on    |  
   | /dev/sda, which is left alone (--only-disk): assemble would find the     |  
-  | name taken, and format, mount and close would act on that one; stop it > |  
+  | v more below                                                             |  
   |                                                                          |  
   |         < Restore >    < Commands >    < Advanced >    < Back >          |  
   +--------------------------------------------------------------------------+  

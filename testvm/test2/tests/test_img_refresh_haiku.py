@@ -246,8 +246,7 @@ class HaikuImgOne(TB.NetbsdImgOne):
 
     def setUp(self):
         super().setUp()
-        stub = (TB.STUB.replace("/netbsd/", "/haiku/").replace("/usr/local/bin/", BINDIR + "/")
-                .replace("root\\t", "bfs\\t"))
+        stub = TB.STUB.replace("/usr/local/bin/", BINDIR + "/").replace("root\\t", "bfs\\t")
         wr(os.path.join(self.w, "stick", "make-img-bsd.sh"), stub, 0o755)
         build = os.path.join(self.w, "stick", "haiku", "build.sh")
         if "refresh)" not in (rd(build) if os.path.exists(build) else ""):

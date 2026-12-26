@@ -6,10 +6,11 @@
 #            followed) or a fixed IPv4 address.
 #   SEED-IP  optional; used only while the name has never resolved.
 # Both services re-read this file every cycle: no restart needed.
-chopin    chopin.local    192.168.68.194
+chopin    chopin.local    192.168.68.184
 cinqcent  cinqcent.local  192.168.68.196
 cage      cage.local      192.168.68.199
 copland   copland.local   192.168.68.188
-choubox   choubox.local   192.168.68.195
+# choubox: out of the farm since 2026-12-13 (a BackShot1 testbed).
+# choubox   choubox.local   192.168.68.195
 czerny    czerny.local    192.168.68.52
 clementi  clementi.local  192.168.68.66

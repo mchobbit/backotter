@@ -3,7 +3,7 @@
 D15), from the Mac.
 
 Usage: img-seed.sh [--from HOST] [--check] [--media] [--builder] HOST...
-       img-seed.sh [--from HOST] [--check] [--media] --seeded
+       img-seed.sh [--from HOST] [--check] [--media] [--builder] --seeded
 
 For each HOST: /bkoscratch/imgbuild/server (root's) and ~/backotter-work/server -> it; the source's
 current slim (its `server/slim` link's slim-YYYYMMDD) and the ISO its report.txt names, copied
@@ -28,7 +28,11 @@ archive.ubuntu.com, security.ubuntu.com and apt.bcachefs.org.
               /bkoscratch/imgbuild/vms (or it has none): under the source's .vm-update.lock,
               refused while its disk is open, then every file's SHA-256 checked on both and the
               source's files unchanged since.  Its fingerprint file comes with it, so the host's
-              FreeBSD identity is the source's until a build there takes its own (§3.2)
+              FreeBSD identity is the source's until a build there takes its own (§3.2).
+              It is about 60 GiB, so only BUILDER_HOSTS (below) keep it: with --seeded or
+              several HOSTs only those are mended, and the others are left without it, which is
+              said and is no fault (nor is it with --check).  A HOST named alone gets the copy,
+              whichever it is
 
 The host half is stick/img-seed-host.sh, sent over ssh (no synced copy needed); the digests run
 each host's own stick/img_inputs.py, as the planner's facts do.  Exit 0 when every host is
@@ -57,6 +61,12 @@ SERVER = "/bkoscratch/imgbuild/server"
 MIN_VERSION = {"squashfs-tools": (4, 6), "xorriso": (1, 5)}
 TOOLS = ("squashfs-tools", "xorriso", "dosfstools", "mtools", "cpio", "initramfs-tools-bin")
 HTTPS = ("archive.ubuntu.com", "security.ubuntu.com", "apt.bcachefs.org")
+# The hosts that keep the FreeBSD image builder, vms/freebsd15-builder (the user, 2026-12-23): the
+# image round's reference, which is the default source here too, and one more.  This is the one
+# record of them; the other tools see for themselves whether a host has it.  (Not in
+# testvm/hosts.json, whose every edit re-keys stic's and the gate's cells, nor under
+# stick/freebsd/, a base input: there it would force a full FreeBSD build.)
+BUILDER_HOSTS = ("chopin", "czerny")
 
 
 class Usage(Exception):
@@ -198,7 +208,8 @@ def source_state(dest):
 
 
 def seed_host(name, dest, src_dest, slim, iso, want, opts, say):
-    """Seed (or with opts.check, look at) one host.  Returns its problems ([]: ready)."""
+    """Seed (or with opts.check, look at) one host.  Returns its problems ([]: ready).
+    opts.alone: it is the one HOST named (--builder then copies to any host)."""
     f = parse_facts(remote(dest, "facts")[1])
     bad = []
     if not opts.check:
@@ -236,11 +247,15 @@ def seed_host(name, dest, src_dest, slim, iso, want, opts, say):
         bad += [f"img-media/{p} dangles ({t})" for p, (k, t) in sorted(f["media"].items()) if k == "dangling"]
     if opts.builder:
         k, t = f.get("builder", ("none", "-"))
-        if k in ("dangling", "none") and not opts.check:
+        due = name in BUILDER_HOSTS or (opts.alone and not opts.check)
+        if k in ("dangling", "none") and due and not opts.check:
             seed_builder(name, dest, src_dest, say)
             k, t = parse_facts(remote(dest, "facts")[1]).get("builder", ("none", "-"))
-        if k in ("dangling", "none"):
+        if k in ("dangling", "none") and due:
             bad.append(f"vms/freebsd15-builder is {k}" + (f" ({t})" if t != "-" else ""))
+        elif k in ("dangling", "none"):
+            say(f"{name}: no vms/freebsd15-builder, and none copied: only {' and '.join(BUILDER_HOSTS)} "
+                f"keep it (about 60 GiB); `img-seed.sh --builder {name}` copies it there")
     return bad
 
 
@@ -313,6 +328,7 @@ def main(argv=None):
                     raise Usage(f"{h} is the source")
                 if h not in builders:
                     raise Usage(f"{h} is not an amd64 build host ({', '.join(builders)})")
+        a.alone = not a.seeded and len(set(hosts)) == 1
         verdict = {}
         for h in hosts:
             try:

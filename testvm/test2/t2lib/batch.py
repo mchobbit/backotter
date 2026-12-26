@@ -772,11 +772,14 @@ class Driver:
         argv = argv or self.entry_argv(e, hosts)
         self.entry_log(e.id, f"start ({why}): {' '.join(shlex.quote(a) for a in argv)}")
         logf = open(logp, "ab")
+        # (blocked in the wrapper till it has its handlers: an interrupt at its start isn't lost)
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
         try:
             p = subprocess.Popen([sys.executable, "-B", CHILD, d, "--"] + argv, stdin=subprocess.DEVNULL,
                                  stdout=logf, stderr=subprocess.STDOUT, start_new_session=True,
                                  cwd=self.checkout, env=self.child_env(e))
         finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
             logf.close()
         self.procs[e.id] = p
         write_json(os.path.join(d, "child"), {"pid": p.pid, "lstart": lstart(p.pid), "argv": argv, "t": time.time()})
@@ -919,7 +922,7 @@ class Driver:
             s.update(status="resume-wait", wait="its resume waits for its lock")
             self.log("its resume lost the lock race: waits", e.id)
             return
-        if self.stop and rc in INTERRUPTED_RC:
+        if self.stop and (rc in INTERRUPTED_RC or self.died_starting(e, rc)):
             self.interrupted(e, rc)
             return
         if rc in INTERRUPTED_RC and not (e.kind == "cmd" and not e.rerun):
@@ -937,6 +940,13 @@ class Driver:
             self._rows.pop(e.id, None)
             return
         self.finish(e, status, rc)
+
+    def died_starting(self, e, rc):
+        """The batch's SIGINT reached E's t2 while Python was still starting: that is exit 1 ("Fatal
+        Python error: init_import_site"), as a run with a FAIL has, but with no report.txt."""
+        if e.kind != "t2" or rc != 1 or e.id not in self.signalled:
+            return False
+        return not self.sentinels(e)["run_finished"]
 
     def cell_rows(self, e, status):
         """E's summary rows now (batchout.entry_summary: the ledger pulled from its hosts on the

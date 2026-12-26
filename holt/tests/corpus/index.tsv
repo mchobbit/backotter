@@ -23,6 +23,7 @@ debian13-4kn	cage	cg3	PASS	2026-12-04T07:45:44Z	2026-12-04T07:45:41Z	0.2.6	-	sam
 debian13-hostile	chopin	t2h-20261204T1100-740f	PASS	2026-12-04T11:10:43Z	2026-12-04T11:08:38Z	0.2.6	-	same	28	ok:28:157	0	0	0	same	ok:28	-
 debian13-stack	cinqcent	r4all	PASS	2026-11-08T02:30:36Z	2026-11-08T02:27:52Z	0.2.4	7e0364d7d0b090976efaeb01af0bb4339fc04d5be9136e3c11108a2e09dda471	same	35	ok:35:216	0	0	0	same	ok:35	-
 debian13-zfs	cinqcent	r4all	PASS	2026-11-08T02:36:52Z	2026-11-08T02:34:17Z	0.2.4	9c180ee07447c14d9878b8821c864e577746238c8787812d84d20566f3cbd823	changed	10	ok:10:111	0	0	0	same	ok:10	-
+deepin25	cinqcent	t2h-20261215T0027-33f7	PASS	2026-12-15T01:02:11Z	2026-12-15T00:34:25Z	0.2.6	-	same	29	ok:29:256	0	0	0	same	ok:29	-
 devuan6	chopin	r4all	PASS	2026-11-08T02:40:03Z	2026-11-08T02:37:51Z	0.2.4	38ad968a09162abcad3ae83ce7a3aadd395425f64ecfaece9d81f2b16f6a3c88	changed	8	ok:8:88	0	0	0	same	ok:8	-
 dragonfly6	cinqcent	r4all	PASS	2026-11-08T02:55:47Z	2026-11-08T02:42:45Z	0.2.4	c49b7388dc01e18ddb975bd40b4efa7d90478cbaf33877baab1eb9ae54e71cf5	changed	7	ok:7:77	1	1	440	same	ok:7	storage.disks.0.boot_code.code_b64=440/1ec39679
 elementary8	chopin	e4	dump	-	2026-11-15T03:04:56Z	0.2.6	-	same	18	ok:18:171	8	0	0	same	ok:18	-
@@ -43,8 +44,8 @@ gentoo	chopin	g2	dump	-	2026-11-12T12:45:28Z	0.2.4	-	same	19	ok:19:156	0	0	0	sam
 gentoo-systemd	chopin	g3	dump	-	2026-11-12T13:40:16Z	0.2.4	-	same	20	ok:20:161	0	0	0	same	ok:20	-
 ghostbsd26	chopin	r4all	PASS	2026-11-08T02:50:28Z	2026-11-08T02:46:48Z	0.2.4	3a57cceca3fb17a99688eab2e03b36aa8d03c9dab720cb97bcb431a8252ae458	changed	6	ok:6:50	0	2	62392	same	ok:6	storage.disks.0.partitions.0.boot_code.image_b64=61952/d63e4c63 storage.disks.0.boot_code.code_b64=440/0d5e38c2
 ghostbsd26-zfs	cinqcent	r4all	PASS	2026-11-08T02:50:57Z	2026-11-08T02:46:54Z	0.2.4	f9859fa36daa6ed35e006992ff6a95622338c90c93585ec7234a037bf1a710fb	changed	7	ok:7:70	0	2	178104	same	ok:7	storage.disks.0.partitions.0.boot_code.image_b64=177664/aaaca4d3 storage.disks.0.boot_code.code_b64=440/0d5e38c2
-gnomeos51	cinqcent	gn8	dump	-	2026-12-09T07:12:57Z	0.2.6	-	same	26	ok:26:138	0	0	0	same	ok:26	-
-gnomeos51-tpm	cinqcent	gn8	dump	-	2026-12-09T07:24:38Z	0.2.6	-	same	27	ok:27:142	0	0	0	same	ok:27	-
+gnomeos51	chopin	gn7b	PASS	2026-12-09T10:42:50Z	2026-12-09T10:34:32Z	0.2.6	-	same	26	ok:26:145	0	0	0	same	ok:26	-
+gnomeos51-tpm	chopin	gn7e	PASS	2026-12-09T10:54:26Z	2026-12-09T10:45:36Z	0.2.6	-	same	27	ok:27:149	0	0	0	same	ok:27	-
 guix15	chopin	gx3	dump	-	2026-11-14T06:32:55Z	0.2.6	-	same	14	ok:14:118	0	0	0	same	ok:14	-
 guix15-bios	chopin	gx3	dump	-	2026-11-14T06:32:58Z	0.2.6	-	same	13	ok:13:121	0	0	0	same	ok:13	-
 guix15-luks	chopin	glk6	PASS	2026-11-24T14:17:09Z	2026-11-24T14:10:47Z	0.2.6	663be3a5fd7a01dc6baabfb92eb0c6a2ef38f4c0b1fe280727bcf18a09ec679f	same	19	ok:19:141	0	0	0	same	ok:19	-
@@ -54,6 +55,7 @@ haiku6	chopin	r4all	PASS	2026-11-08T02:40:14Z	2026-11-08T02:36:25Z	0.2.4	bc28f52
 hardenedbsd15	cinqcent	r4all	PASS	2026-11-08T02:42:17Z	2026-11-08T02:37:19Z	0.2.4	abe8ce85847f09c92649c293290d38091568eb75b139c3325ac86f1e18071445	same	6	ok:6:37	0	2	62392	same	ok:6	storage.disks.0.partitions.1.boot_code.image_b64=61952/225ac46d storage.disks.0.boot_code.code_b64=440/0d5e38c2
 hardenedbsd15-zfs	chopin	hz1	dump	-	2026-11-15T02:42:48Z	0.2.6	-	same	7	ok:7:66	0	2	178104	same	ok:7	storage.disks.0.partitions.0.boot_code.image_b64=177664/91405ead storage.disks.0.boot_code.code_b64=440/0d5e38c2
 kali	cinqcent	k3	dump	-	2026-11-14T05:45:51Z	0.2.6	-	same	14	ok:14:107	0	0	0	same	ok:14	-
+kdelinux	cinqcent	k7f	PASS	2026-12-12T19:38:36Z	2026-12-12T19:29:53Z	0.2.6	-	same	26	ok:26:214	0	0	0	same	ok:26	-
 kinoite44	chopin	bzb6a	PASS	2026-11-11T14:15:47Z	2026-11-11T14:06:13Z	0.2.4	-	same	20	ok:20:129	0	0	0	same	ok:20	-
 leap16	chopin	l3	dump	-	2026-11-14T17:21:35Z	0.2.6	-	same	25	ok:25:164	0	0	0	same	ok:25	-
 mageia10	chopin	f17	dump	-	2026-12-03T10:02:40Z	0.2.6	1f1cec0145d91fe68e42af8b41056432aa9e461b02fad06d85480e5ca80633dc	same	15	ok:15:133	0	0	0	same	ok:15	-
@@ -88,6 +90,7 @@ sculpt2610	chopin	t2h-20261203T1152-78be	PASS	2026-12-03T12:04:12Z	2026-12-03T12
 slackware15	chopin	s4	dump	-	2026-11-15T02:56:02Z	0.2.6	-	same	7	ok:7:146	0	0	0	same	ok:6	-
 slackware15-uefi	chopin	s4	dump	-	2026-11-15T02:56:50Z	0.2.6	-	same	15	ok:15:140	0	0	0	same	ok:14	-
 solus49	chopin	s3	dump	-	2026-11-14T17:41:34Z	0.2.6	-	same	13	ok:13:107	0	0	0	same	ok:13	-
+steamos3	chopin	s7b	PASS	2026-12-14T19:51:16Z	2026-12-14T19:40:59Z	0.2.6	-	same	33	ok:33:396	1	0	0	same	ok:33	-
 tinyhat64	chopin	th9reg	PASS	2026-12-07T08:25:10Z	2026-12-07T08:22:54Z	0.2.6	-	same	11	ok:11:115	0	1	440	differs:8:problem:header+trailer	ok:11	boot.tinyhat.boot_areas.mbr_code_b64=440/29882981
 truenas25	chopin	t3	dump	-	2026-11-14T15:01:15Z	0.2.6	-	same	13	ok:13:362	0	0	0	same	ok:13	-
 tumbleweed	chopin	r4all	PASS	2026-11-08T02:22:00Z	2026-11-08T02:19:01Z	0.2.4	e19ee806417344236417ede6dd162d6ef9212a49b424c2b3eb455cee044db5aa	changed	18	ok:18:132	0	0	0	same	ok:18	-

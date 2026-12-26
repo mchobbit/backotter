@@ -5,4 +5,4 @@
 # does the planted wrong thing: the last argument's mtime set to second 1 of the epoch.
 @OG2_REAL@ "$@" || exit $?
 for last in "$@"; do :; done
-touch -m -d @1 "$last"
+TZ=UTC0 touch -m -t 197001010000.01 "$last"     # second 1 (POSIX -t: GNU and BSD touch both read it)

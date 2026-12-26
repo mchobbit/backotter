@@ -470,6 +470,8 @@ impl<L: Line> Plain<L> {
         }
         typed.resize(d.rows.len(), String::new());
         for (i, row) in d.rows.iter().enumerate() {
+            // Typed before for this row's same disk (the app keeps a value
+            // only while its row's disk is unchanged): not asked again.
             if ui::matches(&typed[i], &row.expect) {
                 continue;
             }

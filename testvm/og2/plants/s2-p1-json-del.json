@@ -1,0 +1,13 @@
+{
+ "kind": "patch",
+ "harness": "S2",
+ "target": "holt/prop_json",
+ "budget_slot_min": 30,
+ "expect": {
+  "kind": "oracle",
+  "oracle": "round-trip",
+  "path_prefix": "json"
+ },
+ "local_test": "props::s2_p1_json_del",
+ "local_expect": "oracle=round-trip path=json"
+}

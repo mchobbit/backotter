@@ -66,6 +66,7 @@ codes! {
         SectorSize => "sector_size",
         ReadOnly => "read_only",
         InUse => "in_use",
+        UseUnknown => "use_unknown",
         Held => "held",
         NotBlank => "not_blank",
         HeldUnreleasable => "held_unreleasable",
@@ -85,6 +86,7 @@ codes! {
         DataUnknown => "data_unknown",
         KeyNeeded => "key_needed",
         KeptHeaderKeyNeeded => "kept_header_key_needed",
+        KeptHeaderRequirement => "kept_header_requirement",
         KeyFileUnrestorable => "key_file_unrestorable",
         KeyNameUnusable => "key_name_unusable",
         KeyFileUnsafe => "key_file_unsafe",
@@ -92,12 +94,15 @@ codes! {
         RepoHasPassword => "repo_has_password",
         EraseRequired => "erase_required",
         RemakeAfterRestore => "remake_after_restore",
+        OtherSnapshot => "other_snapshot",
+        TreeNotTargets => "tree_not_targets",
         OpenRefused => "open_refused",
         KeyLost => "key_lost",
         PlanChanged => "plan_changed",
         ArchiverMissing => "archiver_missing",
         ArchiverNotBko => "archiver_not_bko",
         ToolMissing => "tool_missing",
+        ToolFailed => "tool_failed",
         LvmTooOld => "lvm_too_old",
         ThinUnsupported => "thin_unsupported",
         ZfsFeatureUnknown => "zfs_feature_unknown",
@@ -105,8 +110,17 @@ codes! {
         KernelCannotMount => "kernel_cannot_mount",
         ReformatRefused => "reformat_refused",
         LvUnread => "lv_unread",
+        LuksUnread => "luks_unread",
+        OpalKeySize => "opal_key_size",
+        LuksInlineIntegrity => "luks_inline_integrity",
         FsUnrecognised => "fs_unrecognised",
+        BootAreaMissing => "boot_area_missing",
+        OnlyCopy => "only_copy",
+        ZfsStalePool => "zfs_stale_pool",
+        ZfsNotImported => "zfs_not_imported",
+        DiskNotInBackup => "disk_not_in_backup",
         RawImageMissing => "raw_image_missing",
+        DumpMisread => "dump_misread",
         FromBugReport => "from_bug_report",
         NotRoot => "not_root",
         Unsupported => "unsupported",
@@ -118,6 +132,7 @@ codes! {
     /// Plan notes: holt-json.md's "Notes".
     NoteCode {
         TargetBigger => "target_bigger",
+        TargetUnread => "target_unread",
         FitChange => "fit_change",
         FitGrowElsewhere => "fit_grow_elsewhere",
         PoolRenamed => "pool_renamed",
@@ -125,14 +140,19 @@ codes! {
         Release => "release",
         SourceEmpty => "source_empty",
         LuksPbkdf => "luks_pbkdf",
+        LuksDefaults => "luks_defaults",
+        LuksIntegrityDropped => "luks_integrity_dropped",
+        KeptHeaderRequirement => "kept_header_requirement",
         Reformat => "reformat",
         Token => "token",
         StaysAttached => "stays_attached",
         ZfsFeaturesUnchecked => "zfs_features_unchecked",
         KernelMountUnchecked => "kernel_mount_unchecked",
         RawImagesUnchecked => "raw_images_unchecked",
+        SnapshotUnchecked => "snapshot_unchecked",
         DuplicateName => "duplicate_name",
         Bystanders => "bystanders",
+        NotRestored => "not_restored",
         Other => "other",
     }
 }
@@ -147,6 +167,7 @@ pub enum RefusalCode {
     BootDisk,
     RunningRoot,
     InUse,
+    UseUnknown,
     BackupDrive,
     ReadOnly,
     SectorSize,
@@ -154,10 +175,11 @@ pub enum RefusalCode {
 }
 
 impl RefusalCode {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::BootDisk,
         Self::RunningRoot,
         Self::InUse,
+        Self::UseUnknown,
         Self::BackupDrive,
         Self::ReadOnly,
         Self::SectorSize,
@@ -169,6 +191,7 @@ impl RefusalCode {
             Self::BootDisk => "boot_disk",
             Self::RunningRoot => "running_root",
             Self::InUse => "in_use",
+            Self::UseUnknown => "use_unknown",
             Self::BackupDrive => "backup_drive",
             Self::ReadOnly => "read_only",
             Self::SectorSize => "sector_size",
@@ -260,6 +283,7 @@ pub const REFORMAT_REASONS: &[&str] = &[
     "not_linux",
     "own_tools",
     "grub_reads",
+    "refind_reads",
     "not_convertible",
     "same_type",
     "multi_device",
@@ -519,12 +543,12 @@ mod tests {
     /// Every code in holt-json.md's tables, in their order, and nothing
     /// else, so the spec and this file can't drift apart.  Read from the
     /// repository's docs/ when the tree has it (a copy of holt/ alone
-    /// skips the check).
+    /// skips the check, or fails with BKO_HOLT_NEED_SPEC set).
     #[test]
     fn the_spec_lists_every_code() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/design/holt-json.md");
         let Ok(spec) = std::fs::read_to_string(path) else {
-            eprintln!("{path} isn't here: the codes aren't checked against the spec");
+            crate::skip::skip_unless(crate::skip::NEED_SPEC, &format!("{path} isn't here"));
             return;
         };
         let section = |from: &str, to: &str| -> String {
@@ -567,6 +591,36 @@ mod tests {
         }
         for r in REFORMAT_REASONS {
             assert!(ref_row.contains(&format!("`{r}`")), "{r}");
+        }
+        // Every field sizes.rs gives its problems, whose one code is
+        // layout_inconsistent, is in that row (og2 review 2026-12-23).
+        let sizes = include_str!("sizes.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert!(
+            sizes
+                .split("ProblemCode::")
+                .skip(1)
+                .all(|x| x.starts_with("LayoutInconsistent")),
+            "sizes.rs gives another code too: its fields aren't all this row's"
+        );
+        // (The literal may start on the next line: rustfmt wraps.)
+        let fields: Vec<&str> = sizes
+            .split(".with(")
+            .skip(1)
+            .filter_map(|x| x.trim_start().strip_prefix('"')?.split('"').next())
+            .collect();
+        assert!(
+            fields.contains(&"dev") && fields.contains(&"last_usable_lba"),
+            "{fields:?}"
+        );
+        let inconsistent = row("layout_inconsistent");
+        for f in fields {
+            assert!(
+                inconsistent.contains(&format!("`{f}`")),
+                "sizes.rs gives layout_inconsistent the field {f}, not in its row"
+            );
         }
         // The candidates' refusals, as the plan document's field list
         // gives them.

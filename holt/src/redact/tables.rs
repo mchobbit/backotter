@@ -27,7 +27,7 @@ pub(super) const TYPE_KEYS: [&str; 5] = [
     "vendor_guid",
 ];
 /// EFI vendors and the like: the same on every machine.
-pub(super) const WELL_KNOWN: [&str; 7] = [
+pub(super) const WELL_KNOWN: [&str; 15] = [
     crate::efi::GLOBAL,
     crate::efi::LOADER,
     crate::efi::SHIM,
@@ -35,6 +35,16 @@ pub(super) const WELL_KNOWN: [&str; 7] = [
     "d719b2cb-3d3a-4596-a3bc-dad00e67656f", // EFI image security database
     "00000000-0000-0000-0000-000000000000",
     "ffffffff-ffff-ffff-ffff-ffffffffffff",
+    // ZimaOS: the installer's fixed PARTUUIDs, the same on every install
+    // (crate::zimaos; load holds a plan to them).
+    crate::zimaos::GUIDS[0],
+    crate::zimaos::GUIDS[1],
+    crate::zimaos::GUIDS[2],
+    crate::zimaos::GUIDS[3],
+    crate::zimaos::GUIDS[4],
+    crate::zimaos::GUIDS[5],
+    crate::zimaos::GUIDS[6],
+    crate::zimaos::GUIDS[7],
 ];
 /// Hostnames installers give and live systems use: they identify no one.
 pub(super) const GENERIC_HOSTS: [&str; 44] = [
@@ -98,7 +108,7 @@ pub(super) const GENERIC_HOSTS: [&str; 44] = [
 ];
 /// Labels (lower case, trailing digits and '*' dropped) that installers
 /// and partitioners write: kept, because they help and identify no one.
-pub(super) const GENERIC_LABELS: [&str; 102] = [
+pub(super) const GENERIC_LABELS: [&str; 109] = [
     "",
     "efi",
     "esp",
@@ -227,6 +237,16 @@ pub(super) const GENERIC_LABELS: [&str; 102] = [
     // every install, which load makes again (crate::puppy).
     "puppy linux - grub",
     "puppy linux",
+    // ZimaOS: the installer's GPT names (trailing digits dropped) and FAT
+    // label, and its NVRAM entry's, the same on every install, which load
+    // holds a plan to and makes again (crate::zimaos).
+    "casaos-boot",
+    "casaos-kernel",
+    "casaos-system",
+    "casaos-bootstate",
+    "casaos-overlay",
+    "casaos-data",
+    "zimaos",
 ];
 /// The qubes Qubes OS 4.3 makes itself (its initial setup's system and
 /// default qubes, its templates, Whonix's): kept in qube names
@@ -274,6 +294,84 @@ pub(super) fn generic_qube(q: &str) -> bool {
 /// `USERDATA/root_ID`.
 pub(super) const GENERIC_USERS: [&str; 3] = ["root", "home", "lost+found"];
 
+/// Login names that say what an account is for, not whose it is
+/// (`generic_login`).  Most are words of the logs and of paths too.
+const GENERIC_LOGINS: [&str; 64] = [
+    "root",
+    "admin",
+    "administrator",
+    "alert",
+    "alerts",
+    "anonymous",
+    "archive",
+    "backup",
+    "bko",
+    "data",
+    "disk",
+    "docker",
+    "download",
+    "downloads",
+    "files",
+    "ftp",
+    "git",
+    "guest",
+    "host",
+    "local",
+    "login",
+    "mail",
+    "mdadm",
+    "media",
+    "mirror",
+    "monitor",
+    "monitoring",
+    "mount",
+    "music",
+    "nas",
+    "nfs",
+    "nobody",
+    "operator",
+    "photos",
+    "postmaster",
+    "public",
+    "raid",
+    "remote",
+    "repo",
+    "repository",
+    "restic",
+    "restore",
+    "rsync",
+    "rustic",
+    "server",
+    "service",
+    "sftp",
+    "share",
+    "shared",
+    "snapshot",
+    "snapshots",
+    "ssh",
+    "storage",
+    "store",
+    "sync",
+    "system",
+    "target",
+    "test",
+    "toor",
+    "user",
+    "video",
+    "videos",
+    "webdav",
+    "webmaster",
+];
+
+/// Whether U, a login name on a server or a folder under /media, is an
+/// account's purpose, a system's name or a layout's word: kept, as it would
+/// be replaced wherever the word is.
+pub(super) fn generic_login(u: &str) -> bool {
+    let l = u.to_ascii_lowercase();
+    let l = l.as_str();
+    GENERIC_LOGINS.contains(&l) || GENERIC_HOSTS.contains(&l) || GENERIC_LABELS.contains(&l)
+}
+
 /// A systemd-sysupdate slot's GPT name, which names a version, not anyone:
 /// GNOME OS's `gnomeos_usr_<version>` and `gnomeos_usr_v_<version>`
 /// (51.1-66, or "empty", its installer's empty pair), and sysupdate's own
@@ -295,7 +393,7 @@ pub const STRIP_MIN: usize = 3;
 /// A release medium's volume label: a system's name, its version and an
 /// architecture ("Ubuntu-Server 26.04.1 LTS amd64", "Fedora-S-dvd-x86_64-44").
 pub(super) fn release_label(low: &str) -> bool {
-    const SYSTEMS: [&str; 23] = [
+    const SYSTEMS: [&str; 24] = [
         "ubuntu",
         "debian",
         "fedora",
@@ -303,6 +401,8 @@ pub(super) fn release_label(low: &str) -> bool {
         "alma",
         // AlmaLinux's DVD and boot ISOs: "AlmaLinux-10-3-x86_64-dvd".
         "almalinux",
+        // CentOS Stream's DVD: "CentOS-Stream-10-BaseOS-x86_64".
+        "centos",
         "arch",
         "linuxmint",
         "mint",

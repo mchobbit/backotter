@@ -16,7 +16,7 @@
 //! variable.
 
 use super::Options;
-use super::commands::{Cmd, KeyAsk};
+use super::commands::{Cmd, GRUB_KEEP_FALLBACK, KeyAsk};
 use super::layout::{Disk, Layout};
 use super::plan::Planned;
 use super::target::{self, Mapping, System, TargetDisk};
@@ -38,7 +38,17 @@ pub const NO_COMMIT_VAR: &str = "BKO_HOLT_NO_COMMIT";
 /// passes each machine's `layouts_since` on, holt-json.md's open questions
 /// 22 and 32; `fit_fill_lv`: `--fit SRC=fill-lv`, the verdicts' `grow.lv`
 /// and the plan's `fit[].lv`, open question 37; `stick_boot_default`:
-/// `stick --boot-default`, boot-menu.md's B4).
+/// `stick --boot-default`, boot-menu.md's B4).  And the flags bko-rescue
+/// passes that an older bko-holt refuses as unknown arguments, so a newer
+/// bko-rescue refuses early instead (holt-json.md's open question 50):
+/// `only_disk`: load's `--only-disk` (3997e3e5; any bko-holt listing
+/// `open_stage` or `fit_per_disk` has it too); `wipe_secret`: load's
+/// `--wipe-secret` (e6ad44ee; any listing `stick_boot_default` has it);
+/// `ssh_key`: `--ssh-key` on load, luks-headers and snapshot-layout, and an
+/// sftp repository through rustic-bko's opendal:sftp (open question 49);
+/// `repo_file`: `--repo-file` on the same three (docs/design/bko-backup.md,
+/// BB12).  And `loop_mounts`, which the image build asks for: a disk whose
+/// file system bko-store mounted through a loop device counts as mounted.
 pub const FEATURES: &[&str] = &[
     "no_commit_env",
     "stop",
@@ -55,6 +65,11 @@ pub const FEATURES: &[&str] = &[
     "fit_fill_lv",
     "layouts_since",
     "stick_boot_default",
+    "only_disk",
+    "wipe_secret",
+    "ssh_key",
+    "repo_file",
+    "loop_mounts",
 ];
 
 /// The documents this bko-holt writes, each with the schemas it writes.
@@ -118,10 +133,14 @@ pub enum ErrorCode {
     /// written or removed, or what was read back isn't what was written
     /// (exit 1; boot-menu.md).
     BootWriteFailed,
+    /// `stick --boot-default ID`: the stick's image has a boot menu from
+    /// before it read `backotter/boot.env`, so nothing is written (exit 1;
+    /// boot-menu.md).
+    BootEnvUnread,
 }
 
 impl ErrorCode {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::BadArgs,
         Self::NoCommit,
         Self::LayoutUnreadable,
@@ -144,6 +163,7 @@ impl ErrorCode {
         Self::SystemRefused,
         Self::NotRoot,
         Self::BootWriteFailed,
+        Self::BootEnvUnread,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -170,6 +190,7 @@ impl ErrorCode {
             Self::SystemRefused => "system_refused",
             Self::NotRoot => "not_root",
             Self::BootWriteFailed => "boot_write_failed",
+            Self::BootEnvUnread => "boot_env_unread",
         }
     }
 }
@@ -293,10 +314,17 @@ pub fn header(format: &str) -> Obj {
 }
 
 /// One document as standard output carries it: one line, scrubbed of
-/// recovery keys and password= items' values as text plans are.
+/// recovery keys and secrets as text plans are (`redact::scrub_value`
+/// over each string, so a heredoc's network mount line is seen as a line,
+/// then `scrub_passwords` over the line), and of every repository URL's
+/// password (`plan::text_repo_redacted`; each event's own text and tail
+/// are redacted before their cut already, so this is a last net, ext-audit
+/// 006).  `plan_sha256` is over the commands, not this text.
 pub fn line(v: &Value) -> String {
-    crate::redact::scrub_passwords(&crate::redact::scrub_recovery_keys(&v.compact())).into_owned()
-        + "\n"
+    let v = crate::redact::scrub_value(v);
+    let c = crate::redact::scrub_recovery_keys(&v.compact()).into_owned();
+    let c = super::plan::text_repo_redacted(&c);
+    crate::redact::scrub_passwords(&c).into_owned() + "\n"
 }
 
 /// The `bko-holt-error` document: the whole of standard output when a run
@@ -367,14 +395,15 @@ pub(crate) fn env_of(c: &Cmd) -> Value {
 /// text is never in it: its size and SHA-256 stand for it.
 fn cmd_json(c: &Cmd) -> Value {
     let stdin = c.stdin.as_deref();
+    let shown = c.shown_stdin().filter(|_| !c.private);
     Obj::new()
         .set("kind", kind(c))
-        .set("argv", c.argv.clone())
+        .set("argv", c.shown_argv())
         .set("env", env_of(c))
         .set("why", c.why.clone())
         .set("path", c.write.clone())
         .set("dev", c.check.as_ref().map(|(d, _)| d.clone()))
-        .set("stdin", if c.private { None } else { stdin })
+        .set("stdin", shown)
         .set("stdin_bytes", stdin.map(str::len))
         .set(
             "stdin_sha256",
@@ -408,7 +437,9 @@ fn kernel_identity(sys: &Sys, t: &TargetDisk) -> (String, String) {
 /// size, kernel serial and WWID.  Not over the time, the text, the notes or
 /// the candidates; and not over whether the backup has a raw image's SHA-256
 /// beside it (`planned_argv`), which a stage after restore, alone, doesn't
-/// look for.
+/// look for, nor over where a kept LUKS2 header's file is (`planned_argv`
+/// again: the SHA-256 the dump kept stands for it), so a plan has the same
+/// hash on every run of it.
 pub fn plan_sha256(
     built: &super::commands::Built,
     mapping: &Mapping,
@@ -473,7 +504,7 @@ pub fn plan_sha256(
 
 /// What a disk here is, as the plan's targets and candidates both say it.
 fn disk_json(t: &TargetDisk) -> Obj {
-    Obj::new()
+    let mut o = Obj::new()
         .set("node", t.b.name.as_str())
         .set("path", t.path())
         .set("by_id", target::by_id(t))
@@ -483,7 +514,9 @@ fn disk_json(t: &TargetDisk) -> Obj {
         .set("wwid", t.b.wwid.clone())
         .set("sector", t.b.logical_block_size.max(512))
         .set("transport", t.b.transport())
-        .set("removable", t.b.removable)
+        .set("removable", t.b.removable);
+    o.put_some("unread", t.unread.clone());
+    o
 }
 
 /// This machine (`here`): its DMI UUID as the dump reads it, how it booted,
@@ -1044,11 +1077,7 @@ pub fn plan_doc(
             .map(|d| {
                 let largest = super::fit::largest(v, &d.name).map(|(name, _, bytes)| {
                     let at = super::fit::mount_of(v, &name);
-                    let used_bytes = layout
-                        .arr(&["storage", "mounts"])
-                        .iter()
-                        .find(|m| at.is_some() && m.get_str("target") == at.as_deref())
-                        .and_then(|m| m.get_u64("used_bytes"))
+                    let used_bytes = super::fit::used_at_mount(v, &name)
                         .or_else(|| super::fit::used_beyond_mounts(v, &name));
                     Obj::new()
                         .set("partition", name.as_str())
@@ -1102,7 +1131,7 @@ pub fn plan_doc(
                                 .set("contents", target::contents(sys, t))
                                 .set("ours", t.is_ours(d, &uuids))
                                 .set("recorded", recorded(node))
-                                .set("erase", target::is_erased(opts, t))
+                                .set("erase", target::is_erased(opts, t, sys))
                                 .set("will_erase", facts.is_some_and(|f| f.partition_runs))
                                 .set("writes", writes)
                                 .set(
@@ -1176,7 +1205,7 @@ pub fn plan_doc(
     // stages' (J20); empty when there is nothing to open.
     let open: Vec<Value> = p.built.open.iter().map(cmd_json).collect();
     let mut args = vec!["load".to_string()];
-    args.extend(opts.argv.iter().cloned());
+    args.extend(super::plan::args_shown(&opts.argv));
     let doc = header("bko-holt-plan")
         .set("ok", p.problems.is_empty())
         .set("exit", code)
@@ -1206,13 +1235,14 @@ pub fn plan_doc(
     line(&doc)
 }
 
-/// Writes TEXT on standard output, ignoring errors: a reader gone or a
-/// full RAM disk must not panic the run (`print!` would), as the log's
-/// writes ignore theirs.
+/// Writes TEXT on standard output.  An error stops nothing here (a reader
+/// gone or a full RAM disk must not end a run): the program's end tells it
+/// and judges by it (`crate::print::lost`; main.rs, `load::main`).
 pub fn write_stdout(text: &str) {
     let mut out = std::io::stdout().lock();
-    let _ = out.write_all(text.as_bytes());
-    let _ = out.flush();
+    if let Err(e) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        crate::print::keep(e);
+    }
 }
 
 // ---- the events (RT10f, RT10g) -------------------------------------------
@@ -1290,7 +1320,8 @@ pub fn event_line(v: Value) -> String {
 /// A step's argv in an event: each element over `EVENT_TEXT_MAX` by size
 /// and hash.
 fn argv_json(c: &Cmd) -> Value {
-    Value::Arr(c.argv.iter().map(|a| bounded(a, EVENT_TEXT_MAX)).collect())
+    let argv = c.shown_argv();
+    Value::Arr(argv.iter().map(|a| bounded(a, EVENT_TEXT_MAX)).collect())
 }
 
 /// The `start` event.  STAGES: the stages the run asks for, with the
@@ -1411,7 +1442,8 @@ pub fn failed_event(
 
 /// The program step C runs, by its file name: past a leading `chroot DIR`
 /// and `env NAME=VALUE...` (`chroot /mnt/bko-target grub-install ...` is
-/// grub-install's).  None for a step that runs nothing.
+/// grub-install's), and past `sh -c GRUB_KEEP_FALLBACK sh`, which runs
+/// grub-install as its arguments say.  None for a step that runs nothing.
 pub fn program_of(c: &Cmd) -> Option<String> {
     let base = |a: &str| a.rsplit('/').next().unwrap_or(a).to_string();
     let mut i = 0;
@@ -1428,6 +1460,7 @@ pub fn program_of(c: &Cmd) -> Option<String> {
                     i += 1;
                 }
             }
+            "sh" if c.argv.get(i + 2).map(String::as_str) == Some(GRUB_KEEP_FALLBACK) => i += 4,
             p => return Some(p.to_string()),
         }
     }
@@ -1510,6 +1543,48 @@ mod tests {
 
     fn s(a: &[&str]) -> Vec<String> {
         a.iter().map(ToString::to_string).collect()
+    }
+
+    /// Every --json line is redacted once more: a repository URL's password
+    /// as `REDACTED` wherever it is in the document, the line still JSON.
+    #[test]
+    fn a_line_holds_no_url_password() {
+        let v = Obj::new()
+            .set("text", "x rest:https://u:s3cret@h/r y")
+            .set("tail", Value::Arr(vec![Value::from("\"sftp://a:b\\\"c@h/\" said")]))
+            .build();
+        let l = line(&v);
+        assert!(!l.contains("s3cret"), "{l}");
+        let back = crate::json::parse(l.trim_end()).unwrap();
+        assert_eq!(back.get_str("text"), Some("x rest:https://u:REDACTED@h/r y"));
+    }
+
+    /// A --json line hides what load.log and a bug report hide (audit
+    /// P-7): a heredoc's CIFS fstab line inside a string, a pass= item;
+    /// the line is still JSON, and a document with none is as it was.
+    #[test]
+    fn a_line_holds_no_mount_secret() {
+        let text = "cat > /mnt/bko-target/etc/fstab <<'EOF'\n//nas/s /mnt/a cifs username=u,pass=Pw'1,uid=1 0 0\nEOF\n";
+        let v = Obj::new()
+            .set("text", text)
+            .set(
+                "argv",
+                Value::Arr(vec![Value::from("--secret"), Value::from("Pw2")]),
+            )
+            .build();
+        let l = line(&v);
+        assert!(!l.contains("Pw"), "{l}");
+        let back = crate::json::parse(l.trim_end()).unwrap();
+        assert_eq!(
+            back.get_str("text"),
+            Some(
+                "cat > /mnt/bko-target/etc/fstab <<'EOF'\n//nas/s /mnt/a cifs <mount-options> 0 0\nEOF\n"
+            )
+        );
+        let plain = Obj::new()
+            .set("text", "mkfs.ext4 -L root /dev/sdq2")
+            .build();
+        assert_eq!(line(&plain), plain.compact() + "\n");
     }
 
     #[test]
@@ -1632,7 +1707,8 @@ mod tests {
                 "system_fetch_failed",
                 "system_refused",
                 "not_root",
-                "boot_write_failed"
+                "boot_write_failed",
+                "boot_env_unread"
             ]
         );
         let d = error_doc(
@@ -1818,6 +1894,41 @@ mod tests {
             .iter()
             .filter_map(|p| p.get_str("code").map(str::to_string))
             .collect()
+    }
+
+    /// The largest partition's mount and space in use are those of a place where
+    /// it was seen.  Where another mount hid it, the dump has the size of that:
+    /// hidden everywhere, how full it was isn't known.
+    #[test]
+    fn the_largest_partition_isnt_as_full_as_what_hid_it() {
+        let t = rescue("json-hidden");
+        let sys = sys_of(&t);
+        let mount = |at: &str, used: u64, over: &str| {
+            let of = r#""source": "/dev/vda3", "device": "vda3", "fstype": "btrfs", "root": "/""#;
+            format!(
+                r#"{{"target": "{at}", {of}, "size_bytes": 14178844672, "used_bytes": {used}{over}}}"#
+            )
+        };
+        let over = r#", "covered_by": {"target": "/a", "source": "/dev/x1", "fstype": "ext4", "device": null, "root": "/", "seen": "all"}"#;
+        let largest = |mounts: &[String]| {
+            let dump = sample::fittable();
+            let (before, rest) = dump.split_once("\"mounts\": [").unwrap();
+            let (_, after) = rest.split_once(']').unwrap();
+            let mounts = mounts.join(", ");
+            let dump = format!("{before}\"backup_sources\": [], \"mounts\": [{mounts}]{after}");
+            let (_, doc, _) = plan(&dump, &["--map", "vda=vdb", "--json"], &sys);
+            let of = doc.arr_at(&["disks"])[0].at(&["source", "largest"]);
+            let of = of.unwrap();
+            let at = of.get_str("mount").map(str::to_string);
+            (at, of.get_u64("used_bytes"))
+        };
+        let (hidden, seen) = (mount("/a", 7, over), mount("/mnt/b", 9, ""));
+        for mounts in [[hidden.clone(), seen.clone()], [seen, hidden.clone()]] {
+            assert_eq!(largest(&mounts), (Some("/mnt/b".to_string()), Some(9)));
+        }
+        assert_eq!(largest(&[hidden]), (Some("/a".to_string()), None));
+        let told = largest(&[mount("/a", 7, "")]);
+        assert_eq!(told, (Some("/a".to_string()), Some(7)));
     }
 
     /// Every field of the plan document, in the spec's order, and what text
@@ -2084,6 +2195,8 @@ mod tests {
                 "!/.bko-holt/system.json",
                 "--glob",
                 "!/.bko-holt/source-open.json",
+                "--glob",
+                "!/.bko-holt/**",
                 "--glob",
                 "!/.bko-holt",
                 "latest",
@@ -2460,6 +2573,24 @@ mod tests {
         assert_eq!(v.get("open").unwrap().compact(), "[]");
     }
 
+    /// Open question 50: each flag bko-rescue passes that an older bko-holt
+    /// refuses has its api feature, and load takes it (a value flag, so
+    /// `--json`'s first pass skips its value).
+    #[test]
+    fn the_flag_features_are_listed_and_taken() {
+        for (feature, flag) in [
+            ("only_disk", "--only-disk"),
+            ("wipe_secret", "--wipe-secret"),
+            ("ssh_key", "--ssh-key"),
+            ("repo_file", "--repo-file"),
+        ] {
+            assert!(FEATURES.contains(&feature), "{feature}");
+            assert!(crate::load::VALUE_FLAGS.contains(&flag), "{flag}");
+        }
+        let mut seen = std::collections::HashSet::new();
+        assert!(FEATURES.iter().all(|f| seen.insert(*f)), "each feature once");
+    }
+
     /// `--fit SRC=fill-lv` (open question 37) in the plan document: `fit[].lv`
     /// (null for fill), `grow.lv` on the bigger candidate, the api's
     /// `fit_fill_lv`, and a `plan_sha256` of its own (the group's metadata
@@ -2561,9 +2692,9 @@ mod tests {
         (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
     }
 
-    /// The erase gate (J19) under --json: the source's own disk as found
-    /// (its table the layout's, so `is_ours`) needs --erase or this
-    /// session's record; text mode takes it as before.
+    /// The erase gate (J19): the source's own disk as found (its table the
+    /// layout's, so `is_ours`) needs --erase or this session's record, under
+    /// --json and, since audit mut-1, in text mode too.
     #[test]
     fn erase_gate() {
         let t = rescue("json-plan-gate");
@@ -2629,11 +2760,12 @@ mod tests {
                 .and_then(|c| c.get_bool("erase_needed")),
             Some(true)
         );
-        // Text mode: no gate, as before.
-        let (tcode, out, _) = crate::load::run(&opts(&a[..6]), &l, &s);
+        // Text mode: the same gate (audit mut-1; it had none, and took the
+        // source's own disk as found for load's own).
+        let (tcode, out, err) = crate::load::run(&opts(&a[..6]), &l, &s);
         assert!(
-            !out.contains("--erase /dev/vdb to wipe it"),
-            "{tcode}: {out}"
+            tcode == 4 && format!("{out}{err}").contains("--erase /dev/vdb to wipe it"),
+            "{tcode}: {out}{err}"
         );
         // --erase passes it, and the plan wipes.
         let mut erase = a.to_vec();
@@ -2761,6 +2893,9 @@ mod tests {
             o.only = Some(early);
             assert!(!late(&o), "{early:?}");
         }
+        // A mount stage only with this copy complete (below).
+        o.only = Some(crate::load::Stage::Mount);
+        assert!(!late(&o));
         let all = opts(&["--map", "vda=vdb", "--repo", "/r", "--through", "close", "--json"]);
         assert!(!late(&all));
         // A plan: its run would make the disks again (no table there yet,
@@ -2780,6 +2915,24 @@ mod tests {
         t.file("/dev/vdb", &table);
         t.file(&crate::load::status::restore_done_marker(), &mark);
         assert_eq!(needed(&through), 0);
+        // Go on's mount, boot, close once the tree was closed after a
+        // failed boot stage (audit review P-1): its mount asks for none.
+        let mount = opts(&["--map", "vda=vdb", "--only", "mount", "--json"]);
+        let keys = |o: &Options| {
+            super::super::plan::check(&lay, o, &s)
+                .problems
+                .0
+                .iter()
+                .filter(|p| p.code == super::super::codes::ProblemCode::KeyNeeded)
+                .count()
+        };
+        assert_eq!(keys(&mount), 0);
+        assert!(late(&mount));
+        // Without this copy's restore.done, its mount asks for them.
+        let done = std::fs::read(t.p(&crate::load::status::restore_done_marker())).unwrap();
+        std::fs::remove_file(t.p(&crate::load::status::restore_done_marker())).unwrap();
+        assert_eq!(keys(&mount), 2);
+        t.file(&crate::load::status::restore_done_marker(), done);
         // Begun again with --erase: the partition stage runs, so it does.
         assert_eq!(needed(&["--map", "vda=vdb", "--erase", "/dev/vdb", "--json"]), 2);
         std::fs::remove_file(t.p(&marker)).unwrap();
@@ -2933,6 +3086,56 @@ mod tests {
             "cryptroot=k/0",
         ]);
         assert_eq!(unsafe_check(&plan(&l, &a, &s).1), ["regular", "absolute"]);
+        // An sftp repository's key file is checked as one (crate::sftp).
+        t.file("/k/ssh", "-----BEGIN OPENSSH PRIVATE KEY-----\n");
+        mode("/k/ssh", 0o644);
+        let mut a = base.to_vec();
+        a.extend(["--repo", "sftp://nas/bko", "--password-file", "/k/0", "--ssh-key", "/k/ssh"]);
+        let v = plan(&l, &a, &s).1;
+        assert_eq!(unsafe_check(&v), ["mode"]);
+        assert!(
+            v.arr_at(&["problems"])
+                .iter()
+                .any(|p| p.get_str("text").is_some_and(|t| t.starts_with("--ssh-key /k/ssh: "))),
+            "{v:?}"
+        );
+        // --repo-file: the file checked as a key file, then that it holds a
+        // rest-server's address; the plan names the file, never the address
+        // nor its login (crate::repofile).
+        let address = crate::repofile::tests::ADDRESS;
+        t.file("/k/url", format!("{address}\n"));
+        let mut a = base.to_vec();
+        a.extend(["--repo-file", "/k/url", "--password-file", "/k/0"]);
+        mode("/k/url", 0o644);
+        let v = plan(&l, &a, &s).1;
+        assert_eq!(unsafe_check(&v), ["mode"]);
+        mode("/k/url", 0o600);
+        let (_, v, err) = plan(&l, &a, &s);
+        assert_eq!(unsafe_check(&v), Vec::<String>::new());
+        assert!(!codes(&v).contains(&"repo_has_password".to_string()));
+        let all = format!("{}{err}", v.compact());
+        assert!(!all.contains("nas.local") && !all.contains("s3"), "{all}");
+        assert!(all.contains(r#"["BKO_REPO_FILE","/k/url"]"#), "{all}");
+        assert!(
+            v.get_str("text")
+                .unwrap()
+                .contains("export RUSTIC_REPOSITORY=\"$(cat /k/url)\""),
+            "{all}"
+        );
+        // By hand, restic reads its own variable.
+        let mut r = a.clone();
+        r.extend(["--archiver", "/opt/restic-bko"]);
+        let v = plan(&l, &r, &s).1;
+        let text = v.get_str("text").unwrap();
+        assert!(
+            text.contains("export RESTIC_REPOSITORY=\"$(cat /k/url)\"")
+                && !text.contains("RUSTIC_REPOSITORY"),
+            "{text}"
+        );
+        t.file("/k/url", "sftp://nas/bko\n");
+        mode("/k/url", 0o600);
+        let v = plan(&l, &a, &s).1;
+        assert_eq!(unsafe_check(&v), ["address"]);
         // A password in the repository's URL: refused, and nowhere in the
         // document (args, the commands, their reasons, text), nor on
         // standard error.
@@ -2984,6 +3187,54 @@ mod tests {
             ("s3:https://h/b", false),
         ] {
             assert_eq!(crate::load::plan::repo_has_password(r), has, "{r}");
+        }
+    }
+
+    /// A password in --repo that isn't refused, as the address isn't a URL's,
+    /// is nowhere in the document either (third review of QA 30).  Its hash
+    /// is of what would run.
+    #[test]
+    fn a_password_that_is_not_refused_is_not_shown() {
+        let t = rescue("json-repo-password");
+        let s = sys_of(&t);
+        let l = sample::bios_mbr();
+        let doc = |repo: &str| {
+            let base = ["--map", "vda=vdb", "--json", "--password-file", "/k/0"];
+            let (_, v, err) = plan(&l, &[&base[..], &["--repo", repo]].concat(), &s);
+            assert!(!codes(&v).contains(&"repo_has_password".to_string()));
+            (v.get_str("plan_sha256").unwrap().to_string(), v, err)
+        };
+        for (repo, shown) in [
+            (
+                "rest:me:my Tr1f@0rce w1sdom@nas:8000/r",
+                "rest:me:REDACTED@nas:8000/r",
+            ),
+            (
+                "rclone::smb,host=nas,pass=Tr1f@0rce w1sdom:r",
+                "rclone::smb,host=nas,pass=<password>",
+            ),
+        ] {
+            let (hash, v, err) = doc(repo);
+            let all = v.compact() + &err;
+            for word in ["Tr1f", "0rce", "w1sdom"] {
+                assert!(!all.contains(word), "{word}: {all}");
+            }
+            assert!(all.contains(&format!(r#""--repo","{shown}""#)), "{all}");
+            assert!(
+                all.contains(&format!(r#""--repository","{shown}""#)),
+                "{all}"
+            );
+            assert!(
+                all.contains(&format!("snapshot latest of {shown}, with")),
+                "{all}"
+            );
+            assert_ne!(hash, doc(shown).0);
+            // Nor where a step writes it to a file.
+            let mut cmd = Cmd::write_file("/run/bko-holt/a.sh", format!("-r '{repo}'"));
+            cmd.repo = Some(repo.into());
+            let shown = shown.replace("<password>", "REDACTED");
+            let json = cmd_json(&cmd);
+            assert_eq!(json.get_str("stdin"), Some(&*format!("-r {shown}")));
         }
     }
 

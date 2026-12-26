@@ -1,6 +1,6 @@
 // ---- Tiny Hat 1 -------------------------------------------------------------
 
-use super::{arr, put, s, u};
+use super::{arr, put, s, u, without_sizes};
 use crate::bootcode::samples as grub;
 use crate::fatfs::testimg::{dir, fat16, file};
 use crate::json::Value;
@@ -25,7 +25,7 @@ const OWN_XFS: &str = crate::tinyhat::OWN_XFS_OPTIONS;
 
 /// How the scenario's machine differs from tinyhat64 after its build.
 #[derive(Clone)]
-struct Th {
+pub(super) struct Th {
     /// p3 THDATA there (else the image never booted).
     data: bool,
     /// The kernel's command line's persistence words.
@@ -209,7 +209,7 @@ fn data_files(t: &Tree, base: &str) {
 /// overlay of the squashfs (loop0, its backing file on the detached
 /// TINYHAT) and THDATA's root-<mkfs time>/upper, THDATA at /persist with
 /// persist's binds, TINYHAT detached, the ESP automounted at /media/vda1.
-fn live_tree(th: &Th) -> Tree {
+pub(super) fn live_tree(th: &Th) -> Tree {
     let t = Tree::new("scn-tinyhat");
     let img = disk(th.data);
     t.disk("vda", "254:0", &img, 512)
@@ -306,7 +306,7 @@ fn live_tree(th: &Th) -> Tree {
 
 /// dump's commands: its read-only mount of TINYHAT (vda2) and THDATA
 /// (offline: vdb2, vdb3), and unsquashfs on the squashfs.
-fn runner(boot_dev: &str, data_dev: &str) -> FakeRunner {
+pub(super) fn runner(boot_dev: &str, data_dev: &str) -> FakeRunner {
     let sfs = format!("{OWN_BOOT}/tinyhat/root.sfs");
     FakeRunner::default()
         .with(
@@ -475,6 +475,23 @@ fn tinyhat_guest() {
     assert!(bs.iter().all(|b| s(b, &["note"]).starts_with("Tiny Hat: ")));
 }
 
+/// grubenv changed since another dump in this boot: the ESP is read
+/// through its own node, as it is now, not through the whole disk's, whose
+/// cache (vda here) the mounted partitions have kept from that dump.
+#[test]
+fn tinyhat_live_reads_the_esp_as_it_is_now() {
+    let t = live_tree(&Th::default());
+    let mut now = esp();
+    let at = now.windows(5).position(|w| w == b"ttyS0").unwrap();
+    now[at + 4] = b'1';
+    t.file("/dev/vda1", now);
+    let v = super::run(&t, true, runner("/dev/vda2", "/dev/vda3"));
+    assert_eq!(
+        s(th(&v), &["grubenv", "th_cmdline"]),
+        "console=ttyS1,115200"
+    );
+}
+
 /// Each refusal the live dump makes (docs/design/tinyhat.md, "dump"), by
 /// its code, and the dump (lib's check) refused with it.
 #[test]
@@ -625,6 +642,55 @@ fn tinyhat_live_warnings() {
     assert_eq!(arr(&v, &["storage", "backup_sources"]).len(), 3);
 }
 
+/// A root --sysroot dump (`Sys::sysroot`, privileged) of a running
+/// tinyhat64 runs no command, so it makes no read-only mount of the
+/// detached TINYHAT, and nothing in the tree for one: no
+/// /run/bko-holt/tinyhat-boot, no /run/bko-holt.  The whole dump leaves
+/// the tree as it was; so does `report-bug --sysroot`'s (its own dump of
+/// the tree, `crate::bugreport::build`, with the `Sys` it makes).
+#[test]
+fn tinyhat_sysroot_untouched() {
+    let t = live_tree(&Th::default());
+    // dump's own mount's contents, which the scenario lays out where a
+    // fake mount would show them: no mount here, so none.
+    std::fs::remove_dir_all(t.p("/run/bko-holt")).unwrap();
+    let none = t.p("/nonexistent");
+    let before = super::tree_state(t.root(), &none);
+    let sys = Sys::sysroot(t.root(), true);
+    let os = crate::osrel::read(&sys);
+    let v = crate::report::build(&sys, os.as_ref(), "2026-11-04T00:00:00Z");
+    assert_eq!(s(&v, &["os", "id"]), "tinyhat");
+    assert!(v.at(&["boot", "tinyhat"]).is_some());
+    assert!(!t.p("/run/bko-holt").exists());
+    let after = super::tree_state(t.root(), &none);
+    let changed: Vec<_> = before
+        .iter()
+        .filter(|l| !after.contains(l))
+        .chain(after.iter().filter(|l| !before.contains(l)))
+        .collect();
+    assert!(changed.is_empty(), "{changed:#?}");
+    // Nothing mounted, so nothing said of a failed mount.
+    let w = v.get("warnings").map(Value::compact).unwrap_or_default();
+    assert!(!w.contains("read-only mount"), "{w}");
+    // report-bug --sysroot: the same.
+    let args = crate::bugreport::Args::default();
+    let report = crate::bugreport::build(&Sys::sysroot(t.root(), true), &args, "2026-11-04T00:00:00Z");
+    // (Its dump refuses the tree, TINYHAT unread, as dump's own would.)
+    assert!(
+        report.notes.iter().any(|n| n.contains("TINYHAT (vda2) couldn't be read")),
+        "{:?}",
+        report.notes
+    );
+    assert!(!t.p("/run/bko-holt").exists());
+    let after = super::tree_state(t.root(), &none);
+    let changed: Vec<_> = before
+        .iter()
+        .filter(|l| !after.contains(l))
+        .chain(after.iter().filter(|l| !before.contains(l)))
+        .collect();
+    assert!(changed.is_empty(), "{changed:#?}");
+}
+
 /// The disks of tinyhat64 attached to the rescue system as vdb (`dump
 /// --disk /dev/vdb`): TINYHAT and THDATA through dump's own read-only
 /// mounts, os-release and the packages out of the squashfs (with the
@@ -672,6 +738,7 @@ fn offline_run(t: &Tree) -> Result<Value, String> {
 fn offline_run_with(t: &Tree, r: FakeRunner) -> Result<Value, String> {
     let sys = Sys::new(t.root(), Box::new(r), true);
     crate::other::offline::report(&sys, &["/dev/vdb".to_string()], "2026-12-07T00:00:00Z")
+        .map(without_sizes)
 }
 
 /// The device-mapper snapshot dump makes of THDATA (vdb3) to replay its
@@ -1125,7 +1192,7 @@ fn tinyhat_load_plan() {
     ));
     let areas = pos(" boot-areas /run/x/l.json vda /dev/vdb");
     let log = pos(" log-copy /mnt/bko-target/persist /mnt/bko-target/persist/state/bko-holt\n");
-    let back = pos("atimes.after");
+    let back = pos("atimes-back");
     assert!(check < areas && areas < log && log < back, "{bt}");
     // Close: nothing is mounted at the target itself.
     assert!(stage_text(&b, Stage::Close).contains(" umount-tree /mnt/bko-target"));
@@ -1456,4 +1523,174 @@ fn tinyhat_i686_offline_load_plan() {
         "{:?}",
         b.notes
     );
+}
+
+// ---- audit 2026-12-14 (niche) -----------------------------------------------
+
+/// niche-1: a partition the user added to the Tiny Hat disk (p4, an ext4 not
+/// mounted) isn't in the backup tree, so load must not make it again empty:
+/// the dump or load refuses the layout (as Puppy's and EasyOS's check_layout
+/// do), or p4 is restored too.  Live and offline.
+#[test]
+#[ignore = "niche-1: a Tiny Hat user partition is made again empty"]
+fn audit_niche1_fourth_partition_is_not_made_again_empty() {
+    use crate::load::Stage;
+    const P4_UUID: &str = "0a1b2c3d-4444-4222-8333-444455556666";
+    let mut img = disk(true);
+    let p4 = (img.len() / 512) as u32;
+    img.resize(img.len() + 2048 * 512, 0);
+    mbr_entry(&mut img, 3, 0, 0x83, p4, 2048);
+    put(
+        &mut img,
+        p4 as usize,
+        &super::ext4_with("userdata", P4_UUID),
+    );
+
+    let t = live_tree(&Th::default());
+    t.disk("vda", "254:0", &img, 512).partition(
+        "vda",
+        "vda4",
+        "254:4",
+        4,
+        u64::from(p4),
+        2048,
+        &img,
+    );
+    let live = super::run(&t, true, runner("/dev/vda2", "/dev/vda3"));
+    let t = offline_tree_of(img, true, "set tinyhat_arch=x86_64\n");
+    let offline = offline_run(&t);
+
+    let mut lost = Vec::new();
+    for (how, dump, from, to) in [
+        ("live", Ok(live), "vda", "vdb"),
+        ("offline", offline, "vdb", "vdc"),
+    ] {
+        // Refused at dump: that is enough.
+        let mut v = match dump {
+            Ok(v) => v,
+            Err(e) if e.contains(&format!("{from}4")) => continue,
+            Err(e) => panic!("{how}: refused for another reason: {e}"),
+        };
+        xfs_sizes(&mut v, 1, 183_296, 1024);
+        xfs_sizes(&mut v, 2, 1_918_720, 4096);
+        assert_eq!(arr(&v, &["storage", "disks", "0", "partitions"]).len(), 4);
+        let b = plan_map(&v, &[], false, from, to);
+        let dev = format!("/dev/{to}4");
+        let restored = [Stage::Mount, Stage::Restore, Stage::Boot]
+            .iter()
+            .any(|st| stage_text(&b, *st).contains(&dev));
+        if crate::tinyhat::refusal(&v).is_none() && b.problems.is_empty() && !restored {
+            let made: Vec<String> = stage_text(&b, Stage::Format)
+                .lines()
+                .filter(|l| l.starts_with("mk") && l.split(' ').any(|w| w == dev))
+                .map(str::to_string)
+                .collect();
+            let said: Vec<&String> = b
+                .notes
+                .iter()
+                .filter(|n| n.contains(&dev) || n.contains(&format!("{from}4")))
+                .collect();
+            lost.push(format!(
+                "{how}: no refusal, no plan problem, {dev} never mounted or restored; format: {made:?}; notes naming it: {said:?}; dump warnings: {}",
+                v.get("warnings").map(Value::compact).unwrap_or_default()
+            ));
+        }
+    }
+    assert!(lost.is_empty(), "p4 comes back empty:\n{}", lost.join("\n"));
+}
+
+/// niche-3: the dump read the ESP through the automount at /media/vda1
+/// (`backup_sources`' `from`), mounted tz=UTC on a system whose `sys_tz` is
+/// -60: the restore's mount of the ESP must keep the FAT stamps as UTC too.
+#[test]
+#[ignore = "niche-3: an ESP's file times shift on Tiny Hat/Puppy/EasyOS"]
+fn audit_niche3_esp_keeps_the_tz_of_the_mount_it_was_read_through() {
+    let t = live_tree(&Th::default());
+    let mi = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+    let utc = mi.replace(
+        "/dev/vda1 rw,uid=1000,fmask=0022,dmask=0022",
+        "/dev/vda1 rw,uid=1000,fmask=0022,dmask=0022,tz=UTC",
+    );
+    assert_ne!(mi, utc);
+    t.file("/proc/self/mountinfo", utc);
+    let mut v = super::run_tz(&t, true, runner("/dev/vda2", "/dev/vda3"), Some(-60));
+    xfs_sizes(&mut v, 1, 183_296, 1024);
+    xfs_sizes(&mut v, 2, 1_918_720, 4096);
+    let esp_from: Vec<Option<&str>> = arr(&v, &["storage", "backup_sources"])
+        .iter()
+        .filter(|b| s(b, &["path"]) == "/run/tinyhat/esp")
+        .map(|b| b.get("from").and_then(Value::as_str))
+        .collect();
+    assert_eq!(esp_from, [Some("/media/vda1")]);
+    let b = plan_of(&v, &[], false);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let m = stage_text(&b, crate::load::Stage::Mount);
+    let esp = m
+        .lines()
+        .find(|l| {
+            l.starts_with("mount ") && l.ends_with(" /dev/vdb1 /mnt/bko-target/run/tinyhat/esp")
+        })
+        .unwrap_or_else(|| panic!("{m}"));
+    let opts: Vec<&str> = esp
+        .split(' ')
+        .nth(4)
+        .unwrap_or_default()
+        .split(',')
+        .collect();
+    assert!(
+        opts.contains(&"tz=UTC") || opts.contains(&"time_offset=0"),
+        "the source read the ESP's stamps as UTC (/media/vda1, tz=UTC); the restore writes them by sys_tz instead: {esp}"
+    );
+}
+
+/// niche-4: the read of the gap (sectors 1-2047) stops after sector 95, part
+/// way into GRUB's core.img (sectors 1-438), as `FileSource` stops at a bad
+/// sector: the dump must say so (or keep no gap), not keep the part read as
+/// the whole boot loader under its own SHA-256.  (The short read here is the
+/// end of a cut image file: the test has no device that fails with EIO.)
+#[test]
+fn audit_niche4_gap_read_short_is_not_kept_as_whole() {
+    let img = disk(true);
+    let d = crate::json::parse(r#"{"name": "vda", "partitions": [{"start_lba": 2048}]}"#).unwrap();
+    let areas = |len: usize| {
+        let t = Tree::new("scn-tinyhat-short-gap");
+        t.file("/dev/vda", &img[..len]);
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        crate::tinyhat::boot_areas_of(&sys, &d)
+    };
+    // The whole disk: all of core.img.
+    let a = areas(img.len()).unwrap();
+    assert_eq!(u(&a, &["gap", "last_sector"]), 438);
+
+    assert_eq!(
+        areas(96 * 512),
+        Err("reading stopped at byte 48640 of 1048064".to_string())
+    );
+    // The MBR's own sector.
+    assert_eq!(
+        areas(256),
+        Err("the MBR's sector couldn't be read".to_string())
+    );
+}
+
+/// The same through a whole dump of tinyhat64: no boot areas, why, and a
+/// warning that says whether load refuses it.
+#[test]
+fn a_boot_gap_read_short_is_said_by_the_dump() {
+    let t = live_tree(&Th::default());
+    let img = std::fs::read(t.p("/dev/vda")).unwrap();
+    t.file("/dev/vda", &img[..96 * 512]);
+    let v = super::run(&t, true, runner("/dev/vda2", "/dev/vda3"));
+    let th = v.at(&["boot", "tinyhat"]).unwrap();
+    assert_eq!(th.get("boot_areas"), Some(&Value::Null));
+    assert_eq!(
+        s(th, &["boot_areas_error"]),
+        "reading stopped at byte 48640 of 1048064"
+    );
+    let w: Vec<&str> = arr(&v, &["warnings"])
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|w| w.starts_with("Tiny Hat: the dump has no copy of vda's boot areas"))
+        .collect();
+    assert_eq!(w.len(), 1, "{:?}", v.get("warnings"));
 }

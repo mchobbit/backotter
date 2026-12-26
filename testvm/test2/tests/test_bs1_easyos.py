@@ -320,7 +320,7 @@ class RestoreWork(Common):
         (self.t / "diff.txt").write_text(diff)
         script = (f'RUN="{self.t}"\nATTEMPT="{self.t}"\nchanges=5\nsay() {{ echo "SAY: $*"; }}\ndie() {{ echo "DIE: $*" >&2; exit 1; }}\n'
                   f'{function(COMMON, "easyos_layout")}{function(COMMON, "easyos_flag_said")}{self.block()}echo "changes=$changes"\n')
-        return self.bash(script)
+        return self.bash(script + 'echo "strict: ${strict_left[*]-}"\n')
 
     DIFF = ('-    "mnt/nvme0n1p2/easyos/.session/tempwork/work"\n'
             '-    "mnt/nvme0n1p2/easyos/.session/tempwork/index/x"\n'
@@ -333,6 +333,8 @@ class RestoreWork(Common):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("changes=3", r.stdout)
         self.assertIn("2 of the diff's removals are under EasyOS's /mnt/nvme0n1p2/easyos/.session/tempwork/", r.stdout)
+        # Nor for the strict comparison: what is under tempwork, not tempwork itself.
+        self.assertIn("\nstrict: --without mnt/nvme0n1p2/easyos/.session/tempwork/ overlayfs's work directory, ", r.stdout)
 
     def test_working_directory_at_the_root(self):
         lay = layout()
@@ -340,6 +342,7 @@ class RestoreWork(Common):
         r = self.run_block(lay, '-    "mnt/nvme0n1p2/.session/tempwork/work"\n-    "mnt/nvme0n1p2/easyos/.session/tempwork/work"\n')
         self.assertIn("changes=4", r.stdout)
         self.assertIn("EasyOS's /mnt/nvme0n1p2/.session/tempwork/", r.stdout)
+        self.assertIn("\nstrict: --without mnt/nvme0n1p2/.session/tempwork/ ", r.stdout)
 
     def test_the_layouts_path(self):
         r = self.run_block(layout(at="/mnt/sda2"), self.DIFF)
@@ -370,6 +373,7 @@ class RestoreWork(Common):
         self.assertIn("changes=3", r.stdout)
         self.assertIn("EasyOS's running flag /mnt/nvme0n1p2/easyos/.fsckme.flg: removed by load", r.stdout)
         self.assertIn("EasyOS's running flag /mnt/nvme0n1p2/easyos/.XLOADED: true written false by load", r.stdout)
+        self.assertRegex(r.stdout, r"\nstrict: --without mnt/nvme0n1p2/easyos/\.fsckme\.flg a .* --without mnt/nvme0n1p2/easyos/\.XLOADED a ")
 
     def test_running_flags_only_where_the_log_says(self):
         # No such line (an older bko-holt; the command's own text doesn't count).
@@ -448,12 +452,33 @@ class Adopt(Base):
             body = body.replace(old, new)
         return body
 
+    def named(self, etc, kernel, **conf):
+        """easyos_check with those two names, and the conf's: what failed."""
+        (self.t / "etc/hostname").write_text(etc)
+        (self.t / "proc/hostname").write_text(kernel + "\n")
+        sets = "".join(f"{k}='{v}'\n" for k, v in conf.items())
+        r = self.bash(self.script(sets + "easyos_check"))
+        return r.returncode, re.findall(r"(?m)^bs1-adopt: FAIL  (.*)$", r.stderr)
+
+    def test_a_former_name(self):
+        # A backup from before the testbed was renamed: easyos_adopt never
+        # sets the name, so refusing it would be for good.
+        conf = {"SOURCE_HOST": "a100", "FORMER_NAMES": "thinkpad old"}
+        for name in ("a100", "thinkpad", "old"):
+            self.assertEqual(self.named(name, name, **conf), (0, []), name)
+        self.assertEqual(self.named("thinkpad\n", "thinkpad.local", **conf), (0, []))
+        for etc, kernel in (("x13", "x13"), ("a100", "thinkpad"), ("", "")):
+            rc, fails = self.named(etc, kernel, **conf)
+            self.assertEqual((rc, len(fails)), (1, 1), (etc, kernel, fails))
+            self.assertIn("the host name is a100, or the former thinkpad old", fails[0])
+        self.assertEqual(self.named("thinkpad", "thinkpad", SOURCE_HOST="a100", FORMER_NAMES="")[0], 1)
+
     def script(self, call, running="sshd"):
         t = self.t
         start = function(ADOPT, "start_service").replace("/etc/init.d/", f"{t}/etc/init.d/")
         return (f'here="{self.here}"\nkeys="{self.here}/keys"\nSOURCE_HOST=easy\ninit=rc.services\n'
                 f'EASYOS_START=sshd-backshot1\nEASYOS_IMAGE_SSHD="{t}/etc/init.d/sshd"\nEASYOS_HOSTS_ALLOW="{t}/etc/hosts.allow"\n'
-                f'running() {{ [[ " {running} " == *" $1 "* ]]; }}\n{start}{self.lib("easyos_adopt")}{self.lib("easyos_check")}\n{call}')
+                f'running() {{ [[ " {running} " == *" $1 "* ]]; }}\n{start}{self.lib("host_name_ours")}{self.lib("easyos_adopt")}{self.lib("easyos_check")}\n{call}')
 
     def test_init_system(self):
         body = function(ADOPT, "init_system")
@@ -667,6 +692,8 @@ class StickSerial(Base):
     def test_to_stick_matches_by_it(self):
         t = (BS1 / "bs1-to-stick").read_text()
         self.assertNotIn("lsblk -dno SERIAL", t)
+        self.assertIn("\nfind_stick\n", t)
+        t = (BS1 / "bs1-common").read_text()
         self.assertIn('serial=$(disk_serial "$1")', t)
         self.assertIn('[[ -n $d && $(disk_serial "$d") == "$STICK_SERIAL" ]] || continue', t)
 

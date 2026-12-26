@@ -476,7 +476,9 @@ class Guest:
             raise RuntimeError("boot FAILED (panic or initramfs)")
         if got == 1:
             try:
-                got = con.expect(bt.MENU, bt.PROMPT, timeout=20, nudge="")
+                # (bko-rescue's first screen, since RT13, takes longer than the old menu did:
+                # boot-test.py's wait.)
+                got = con.expect(bt.MENU, bt.PROMPT, timeout=90, nudge="")
             except TimeoutError:
                 raise RuntimeError("a login prompt, not BackOtter's console")
         if got == 0:

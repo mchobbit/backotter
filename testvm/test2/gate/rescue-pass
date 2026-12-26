@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""gate:rescue's PASS for a commit's bko-rescue, which stick/img-refresh-rescue.sh
+asks for before it fills an image set.
+
+Usage (on the controller, where the commit's git checkout and t2's ledger are):
+    rescue-pass COMMIT [--repo DIR]
+
+COMMIT is any name git has for it; DIR the checkout (default: this one).  On
+stdout, one word, COMMIT:ROW:CODE: the commit's 40 hex, the ID of the ledger
+row that passed its files (t2lib.gate.rescue_proven: the newest PASS, FAIL or
+FLAKY-FAIL of every file the layer is keyed on as COMMIT has it, bko-rescue's
+sources and tests and what they read of holt/ among them, must be a PASS,
+valid and committed; run at another commit, it counts while none of them
+differs), and the digest of bko-rescue's sources there (keys.rescue_code),
+which the build that goes into the set must have.  On stderr, what it says in
+words.
+
+It reads the ledger as last pulled (T2_MAC_ROOT/ledger): t2 pull first when
+another controller ran the layer.
+
+Exit: 0 there is one; 1 none, with why and what to run; 2 usage, no such
+commit or no ledger here.
+"""
+
+import os
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(HERE))
+
+from t2lib import COMMIT_SCOPE, SCOPE, gate, keys, ledger  # noqa: E402
+
+
+def rescue_rows():
+    """gate:rescue's rows in the ledger's files, as ledger.view merges them, or None: no files.
+    Only this cell's lines are parsed (the files hold a gigabyte)."""
+    d = ledger.ledger_dir()
+    names = sorted(n for n in os.listdir(d) if n.endswith(".jsonl")) if os.path.isdir(d) else []
+    out = []
+    for n in names:
+        with open(os.path.join(d, n), "rb") as f:
+            out.append((n, [r for r in (ledger.parse_line(x) for x in f if b'"gate:rescue"' in x) if r]))
+    return ledger.merge(out)[0] if names else None
+
+
+def main(argv):
+    def die(text):
+        print("rescue-pass: " + text, file=sys.stderr)
+        return 2
+    repo = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+    args = list(argv)
+    if "--repo" in args:
+        i = args.index("--repo")
+        if i + 1 >= len(args):
+            return die("--repo takes a directory")
+        repo = args[i + 1]
+        del args[i:i + 2]
+    if len(args) != 1 or args[0].startswith("-"):
+        return die("usage: rescue-pass COMMIT [--repo DIR]")
+    try:
+        src = keys.GitSource(repo, args[0], scope=SCOPE + COMMIT_SCOPE)
+    except (OSError, ValueError) as e:
+        return die(f"{e}: run it where the commit's checkout is, on the controller")
+    rows = rescue_rows()
+    if rows is None:
+        return die(f"no ledger in {ledger.ledger_dir()}: run it on the controller (t2 pull fills one)")
+    row, why = gate.rescue_proven(rows, src)
+    if row is None:
+        print(f"rescue-pass: no PASS for {src.commit[:7]}'s bko-rescue: {why}.  At that commit, t2 GateTest2 runs "
+              "the layer when it is due, t2 GateTest2 rescue whenever asked", file=sys.stderr)
+        return 1
+    print(f"{src.commit}:{row['id']}:{keys.rescue_code(src)}")
+    print(f"rescue-pass: gate:rescue PASS {row.get('t')} on {row.get('host')} (tested at "
+          f"{str(row.get('commit') or '?')[:7]}) had {src.commit[:7]}'s files", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -15,7 +15,7 @@ pub const FREEBSD_BOOT: &str = "83bd6b9d-7f41-11dc-be0b-001560b84f0f";
 
 /// The disks kern.disks lists, but CD drives and memory disks.
 pub fn disks(sys: &Sys) -> Vec<RawDisk> {
-    let list = sys.run("sysctl", &["-n", "kern.disks"]).unwrap_or_default();
+    let list = super::sysctl_disks(sys, "kern.disks");
     let mut names: Vec<&str> = list
         .split_whitespace()
         .filter(|n| !n.starts_with("cd") && !n.starts_with("md"))
@@ -24,7 +24,7 @@ pub fn disks(sys: &Sys) -> Vec<RawDisk> {
     names
         .into_iter()
         .filter_map(|n| {
-            let info = super::parse_diskinfo_v(&sys.run("diskinfo", &["-v", n])?);
+            let info = super::parse_diskinfo_v(&super::diskinfo(sys, &["-v", n], n)?);
             let get = |k: &str| {
                 info.iter()
                     .find(|(d, _)| d.starts_with(k))
@@ -410,10 +410,12 @@ pub fn needed_by_system(sys: &Sys, names: &[String], swap: bool) -> Vec<(String,
         return Vec::new();
     }
     let seen = read_named(sys, names);
-    let geom = geom_disks(
-        &sys.run("sysctl", &["-n", "kern.geom.conftxt"])
-            .unwrap_or_default(),
-    );
+    // No answer isn't "not needed": then the system may need every one.
+    let any = |why: &str| names.iter().map(|n| (n.clone(), why.to_string())).collect();
+    let Some(conftxt) = sys.ask("sysctl", &["-n", "kern.geom.conftxt"]) else {
+        return any("`sysctl -n kern.geom.conftxt` doesn't say what stands on it");
+    };
+    let geom = geom_disks(&conftxt);
     // The disks among NAMES a device spec stands on, with the provider
     // that says so.
     let under = |spec: &str| -> Vec<(String, String)> {
@@ -441,10 +443,9 @@ pub fn needed_by_system(sys: &Sys, names: &[String], swap: bool) -> Vec<(String,
             out.push((d, why));
         }
     };
-    let mount_list = sys
-        .run("mount", &["-p"])
-        .map(|t| mounts::parse_fstab(&t))
-        .unwrap_or_default();
+    let Some(mount_list) = sys.ask("mount", &["-p"]).map(|t| mounts::parse_fstab(&t)) else {
+        return any("`mount -p` doesn't say what is mounted on it");
+    };
     let mut pools: Option<Vec<(String, Vec<String>)>> = None;
     for m in mount_list
         .iter()
@@ -452,13 +453,18 @@ pub fn needed_by_system(sys: &Sys, names: &[String], swap: bool) -> Vec<(String,
     {
         if m.vfstype == "zfs" {
             let pool = m.spec.split('/').next().unwrap_or_default();
-            let pools = pools.get_or_insert_with(|| {
-                crate::load::target::parse_zpool_status(
-                    &sys.run("zpool", &["status", "-P"]).unwrap_or_default(),
-                )
-            });
+            if pools.is_none() {
+                let Some(t) = sys.ask("zpool", &["status", "-P"]) else {
+                    return any(&format!(
+                        "`zpool status -P` doesn't say where ZFS pool {pool} is, which has {}",
+                        m.file
+                    ));
+                };
+                pools = Some(crate::load::target::parse_zpool_status(&t));
+            }
             for vdev in pools
                 .iter()
+                .flatten()
                 .filter(|(n, _)| n == pool)
                 .flat_map(|(_, v)| v.iter())
             {
@@ -476,12 +482,10 @@ pub fn needed_by_system(sys: &Sys, names: &[String], swap: bool) -> Vec<(String,
         }
     }
     if swap {
-        for l in sys
-            .run("swapctl", &["-l"])
-            .unwrap_or_default()
-            .lines()
-            .skip(1)
-        {
+        let Some(list) = super::swapctl(Family::FreeBsd, sys) else {
+            return any("`swapctl -l` doesn't say what swap is on it");
+        };
+        for l in list.lines().skip(1) {
             let Some(f) = l.split_whitespace().next() else {
                 continue;
             };
@@ -491,6 +495,91 @@ pub fn needed_by_system(sys: &Sys, names: &[String], swap: bool) -> Vec<(String,
         }
     }
     out
+}
+
+/// Whether the pool imported as POOL stands on a disk of ONLY, those of the
+/// dump, by STATUS (`zpool status -P`) and the GEOM tree: so also one inside
+/// GELI, which the disks' own labels don't show.  Its data devices alone
+/// say so: with only a log or the like there, it is another disk's pool.  A
+/// disk of neither ONLY nor SEEN (diskinfo has no answer) is no disk of the
+/// dump.  Some(false) for a pool that isn't imported; None when it can't be
+/// told.
+fn on_kept_disk(
+    sys: &Sys,
+    pool: &str,
+    status: Option<&str>,
+    seen: &[ReadDisk],
+    only: &[String],
+) -> Option<bool> {
+    let mut aux = false;
+    let lines: Vec<&str> = status?
+        .lines()
+        .filter(|l| {
+            match l.trim() {
+                "logs" | "special" | "dedup" | "cache" | "spares" => aux = true,
+                t if t.starts_with("pool:") => aux = false,
+                _ => {}
+            }
+            !aux
+        })
+        .collect();
+    let pools = crate::load::target::parse_zpool_status(&lines.join("\n"));
+    let Some((_, vdevs)) = pools.into_iter().find(|(n, _)| n == pool) else {
+        return Some(false);
+    };
+    let on = disks_of(sys, &vdevs, seen);
+    (!on.is_empty()).then(|| on.iter().any(|d| only.contains(d)))
+}
+
+/// The disks VDEVS (`zpool status -P`'s paths) stand on, by the GEOM tree,
+/// else by the labels of SEEN.
+fn disks_of(sys: &Sys, vdevs: &[String], seen: &[ReadDisk]) -> Vec<String> {
+    let geom = geom_disks(&sys.ask("sysctl", &["-n", "kern.geom.conftxt"]).unwrap_or_default());
+    let mut on: Vec<String> = Vec::new();
+    for v in vdevs {
+        let p = v.strip_prefix("/dev/").unwrap_or(v);
+        match geom.iter().find(|(n, _)| n == p) {
+            Some((_, disks)) => on.extend(disks.iter().cloned()),
+            None => on.extend(
+                seen.iter()
+                    .filter(|d| resolve(v, std::slice::from_ref(*d)).is_some())
+                    .map(|d| d.0.name.clone()),
+            ),
+        }
+    }
+    on
+}
+
+/// Warns of each imported pool of the dump (its OS and STORAGE) with a vdev
+/// on a disk of LEFT_OUT that load refuses the dump for, as it has no such
+/// device (`unknown_vdevs`, load's own check).
+fn warn_split_pools(sys: &Sys, os: Value, storage: Value, seen: &[ReadDisk], left_out: &[String]) {
+    let v = Obj::new()
+        .set("format", crate::report::FORMAT)
+        .set("schema", crate::report::SCHEMA)
+        .set("os", os)
+        .set("storage", storage);
+    let Ok(l) = crate::load::layout::Layout::from_json(v.build()) else {
+        return;
+    };
+    for p in l.v.arr_at(&["storage", "zfs", "tools", "imported_pools"]) {
+        let (mut vdevs, mut disks) = (Vec::new(), Vec::new());
+        for x in crate::load::commands::unknown_vdevs(&l, p) {
+            let mut on = disks_of(sys, std::slice::from_ref(&x), seen);
+            on.retain(|d| left_out.contains(d));
+            if !on.is_empty() {
+                vdevs.push(x);
+            }
+            disks.extend(on);
+        }
+        if vdevs.is_empty() {
+            continue;
+        }
+        disks.sort();
+        disks.dedup();
+        let (n, disks) = (p.get_str("name").unwrap_or("?"), disks.join(" and "));
+        sys.warn_refused(format!("ZFS: the pool {n} is in this dump, but its {} is on {disks}, left out of this dump: bko-holt load refuses this layout; dump with {disks} too, or, if the system can do without the pool, export it (`zpool export {n}`) and leave out every disk it is on (it isn't in the backup then); then back up again", vdevs.join(", ")), None);
+    }
 }
 
 pub fn report(
@@ -515,7 +604,7 @@ fn label_pools<'a>(contents: impl Iterator<Item = &'a Content>) -> Vec<String> {
 }
 
 /// Whether ZFS dataset (or pool) `name` is in one of `pools`.
-fn in_pools(name: &str, pools: &[String]) -> bool {
+pub(crate) fn in_pools(name: &str, pools: &[String]) -> bool {
     pools.iter().any(|p| {
         name == p
             || name
@@ -525,8 +614,9 @@ fn in_pools(name: &str, pools: &[String]) -> bool {
 }
 
 /// The zfs section without the pools in `pools` (--only-disk's, of the
-/// disks left out): their label pools, zpool.cache entries, imported pools
-/// and datasets.
+/// disks left out): their zpool.cache entries, imported pools and datasets.
+/// (`zfs_section`, given them, says nothing of them either.)  Its label
+/// pools are the chosen disks' own, also one with such a name inside GELI.
 pub fn drop_pools(mut zfs: Value, pools: &[String]) -> Value {
     if pools.is_empty() {
         return zfs;
@@ -541,7 +631,6 @@ pub fn drop_pools(mut zfs: Value, pools: &[String]) -> Value {
     };
     for (k, v) in o.iter_mut() {
         match (k.as_str(), v) {
-            ("pools_from_labels", Value::Arr(a)) => a.retain(|p| !named(p)),
             ("zpool_cache", Value::Obj(c)) => c.retain(|(n, _)| !in_pools(n, pools)),
             ("tools", Value::Obj(t)) => {
                 for (k, v) in t.iter_mut() {
@@ -621,13 +710,13 @@ pub fn report_only(
         } else {
             Vec::new()
         });
+        if !left_out.contains(&d.name) {
+            sys.warn_unread(&d.path, &src);
+        }
         tables.push(table);
         seen.push((d, found, labels));
     }
-    let mount_list = sys
-        .run("mount", &["-p"])
-        .map(|t| mounts::parse_fstab(&t))
-        .unwrap_or_default();
+    let mount_list = mounts::parse_fstab(&super::listed(sys, "mount", &["-p"], super::NO_MOUNTS));
     // What --only-disk leaves out: the devices (disks and partitions) of
     // the disks not chosen, the pools only they hold, and the mounts of
     // those, with what's mounted below them or nullfs-mounted from there.
@@ -649,7 +738,7 @@ pub fn report_only(
                     .chain(whole[i].iter())
             }),
     );
-    let out_pools: Vec<String> = label_pools(
+    let mut out_pools: Vec<String> = label_pools(
         seen.iter()
             .enumerate()
             .filter(|(_, (d, _, _))| left_out.contains(&d.name))
@@ -662,6 +751,29 @@ pub fn report_only(
     .into_iter()
     .filter(|p| !kept_pools.contains(p))
     .collect();
+    // The pool imported under such a name may be another one, on a chosen
+    // disk inside GELI: it stays.
+    let mut elsewhere: Vec<String> = Vec::new();
+    if !out_pools.is_empty() {
+        let status = sys.ask("zpool", &["status", "-P"]);
+        out_pools.retain(|p| {
+            let mounted = |m: &mounts::FstabEntry| m.vfstype == "zfs" && in_pools(&m.spec, std::slice::from_ref(p));
+            match on_kept_disk(sys, p, status.as_deref(), &seen, only) {
+                Some(kept) => !kept,
+                None if mount_list.iter().any(mounted) => {
+                    sys.warn(format!("ZFS: a disk left out has the labels of a pool {p}, and `zpool status -P` doesn't say whether the pool {p} that is mounted here is that one or another on the disks of this dump: the dump keeps it and its mounts; if it is on the disk left out, export it (`zpool export {p}`), then dump and back up again"));
+                    false
+                }
+                None => true,
+            }
+        });
+        // Those left out that are imported.
+        elsewhere = crate::load::target::parse_zpool_status(status.as_deref().unwrap_or_default())
+            .into_iter()
+            .map(|(n, _)| n)
+            .filter(|n| out_pools.contains(n))
+            .collect();
+    }
     let under = |path: &str, top: &str| {
         path == top
             || path
@@ -718,6 +830,16 @@ pub fn report_only(
             if let Some((_, l)) = labels.iter().find(|(n, _)| *n == f.name) {
                 extra.put("glabel", l.as_str());
             }
+            // An ESP not mounted (so not in the backup: GhostBSD's
+            // pc-sysinstall never puts its ESP in fstab, nor does a
+            // mirror's second efiboot1) is kept as its bytes, as the other
+            // systems' dumps keep theirs (super::esp_image): load writes it
+            // back with the table instead of formatting it empty.  A
+            // mounted one (bsdinstall's /boot/efi) is restored from the
+            // backup as before.
+            if let Some(s) = &src {
+                super::esp_image(s, f, &mounted_at(&f.name), &mut extra);
+            }
             let ptype = f.field("type").unwrap_or("").to_ascii_lowercase();
             if ptype == FREEBSD_BOOT {
                 if let Some(s) = &src {
@@ -726,21 +848,20 @@ pub fn report_only(
                         start: f.start,
                         len: f.size,
                     };
-                    let kind = boot_partition_kind(&part);
                     // Its bytes, for load to write back (gpart bootcode
                     // would read the restored /boot instead, moving atimes).
-                    extra.put(
-                        "boot_code",
-                        Obj::new()
-                            .set("kind", kind)
-                            .set("image_b64", super::image_b64(&part)),
-                    );
+                    let code = super::boot_partition_obj(
+                        boot_partition_kind(&part),
+                        super::image_b64(&part),
+                    )
+                    .build();
                     boot_blocks.push(
                         Obj::new()
                             .set("partition", f.name.as_str())
-                            .set("kind", kind)
+                            .set("kind", code.get("kind").cloned())
                             .build(),
                     );
+                    extra.put("boot_code", code);
                 }
             }
             if f.contents.first().is_some_and(|c| c.kind == "ufs") {
@@ -833,9 +954,7 @@ pub fn report_only(
         ),
         None => Value::Null,
     };
-    let swaps: Vec<Value> = sys
-        .run("swapctl", &["-l"])
-        .unwrap_or_default()
+    let swaps: Vec<Value> = super::swaps_listed(Family::FreeBsd, sys)
         .lines()
         .skip(1)
         .filter_map(|l| {
@@ -855,14 +974,30 @@ pub fn report_only(
             ))
         })
         .collect();
-    let member_refs: Vec<(String, &Content)> =
-        members.iter().map(|(n, c)| (n.clone(), c)).collect();
+    // A label inside GELI on a chosen disk with the name of a pool imported
+    // from the disks left out is an old pool's, or a log of that one: load
+    // refuses no dump for it (as with those disks in the dump too), so it is
+    // left out, and said.
+    let member_refs: Vec<(String, &Content)> = members
+        .iter()
+        .filter(|(dev, c)| {
+            let label = |k: &str| c.extra.as_ref().filter(|_| c.kind == "zfs_member").and_then(|e| e.get(k));
+            let Some(p) = label("name").and_then(Value::as_str).filter(|n| elsewhere.iter().any(|e| e == n)) else {
+                return true;
+            };
+            let guid = label("pool_guid").and_then(Value::as_u64).map_or(String::new(), |g| format!(" (GUID {g})"));
+            sys.warn(format!("ZFS: {dev} has the labels of a pool {p}{guid}, and the pool {p} that is imported is on the disks left out: the dump has neither, so what the pool on {dev} holds isn't in the backup, and load makes nothing on {dev}; if it is another pool and holds data, import it under another name without mounting it (`zpool import -N GUID NEWNAME`), see that its datasets would hide no files of this system, mount them, then dump and back up again"));
+            false
+        })
+        .map(|(n, c)| (n.clone(), c))
+        .collect();
     let zfs = drop_pools(
         crate::report::zfs_section(
             sys,
             &member_refs,
             &["/etc/zfs/zpool.cache", "/boot/zfs/zpool.cache"],
             mount_list.iter().any(|m| m.vfstype == "zfs"),
+            &out_pools,
         ),
         &out_pools,
     );
@@ -886,16 +1021,19 @@ pub fn report_only(
                 })
                 .collect::<Vec<_>>(),
         );
+    if !left_out.is_empty() {
+        warn_split_pools(sys, super::os_json(sys, fam, os), storage.clone().build(), &seen, &left_out);
+    }
     let mut evidence = vec![format!(
         "machdep.bootmethod says {}",
         firmware.to_uppercase()
     )];
     for b in &boot_blocks {
-        evidence.push(format!(
-            "{} holds {}",
-            b.get("partition").and_then(Value::as_str).unwrap_or("?"),
-            b.get("kind").and_then(Value::as_str).unwrap_or("?")
-        ));
+        let part = b.get("partition").and_then(Value::as_str).unwrap_or("?");
+        evidence.push(match b.get("kind").and_then(Value::as_str) {
+            Some("unread") => format!("{part} couldn't be read"),
+            k => format!("{part} holds {}", k.unwrap_or("?")),
+        });
     }
     let efi = if firmware == "uefi" {
         sys.run("efibootmgr", &["-v"])
@@ -922,7 +1060,7 @@ pub fn report_only(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// What a dump with --exclude-disk or --only-disk can't leave out, as
@@ -1407,5 +1545,299 @@ mod tests {
         });
         assert_eq!(part_name("ada0", 1, &gpt), "ada0s1");
         assert_eq!(mbr_code_kind(&[0u8; 440]), "none");
+    }
+
+    // ---- dump, then load's plan of it -----------------------------------
+
+    /// A 4 MiB GPT disk with `parts` (type, first LBA, last LBA), their
+    /// GUIDs numbered in `disk`'s.
+    fn gpt_disk(disk: u32, parts: &[(&str, u64, u64)]) -> Vec<u8> {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        let guid = |n: usize| format!("bc000000-0000-4000-8000-{disk:08x}{n:04x}");
+        let guids: Vec<String> = (0..=parts.len()).map(guid).collect();
+        let mut img = vec![0u8; 8192 * 512];
+        write_gpt(
+            &mut img,
+            512,
+            &GptSpec {
+                disk_guid: &guids[0],
+                parts: parts
+                    .iter()
+                    .zip(&guids[1..])
+                    .map(|(&(ty, first, last), g)| (ty, g.as_str(), first, last, 0, ""))
+                    .collect(),
+            },
+        );
+        img
+    }
+
+    const UFS_T: &str = "516e7cb6-6ecf-11d6-8ff8-00022d09712b";
+
+    /// A UFS at `first` of `img`.
+    fn put_ufs(img: &mut [u8], first: usize) {
+        let ufs = probe::ufs::sample::image("");
+        img[first * 512..first * 512 + ufs.len()].copy_from_slice(&ufs);
+    }
+
+    fn diskinfo(n: &str, ident: &str) -> String {
+        format!(
+            "{n}\n\t512         \t# sectorsize\n\t4194304     \t# mediasize in bytes (4.0M)\n\t{ident}  \t# Disk ident.\n"
+        )
+    }
+
+    /// A UEFI FreeBSD on vtbd0: an ESP (p1, FAT16 with a loader in it) that
+    /// no fstab line or mount names, and a UFS root (p2) that both name by
+    /// `root`.  `data`: a second disk (its image), and the fstab and
+    /// `mount -p` line of what is on it.  Also the ESP's bytes.
+    fn uefi_ufs(
+        tag: &str,
+        root: &str,
+        data: Option<(Vec<u8>, &str)>,
+    ) -> (crate::testutil::Tree, crate::sys::FakeRunner, Vec<u8>) {
+        let mut img = gpt_disk(0, &[(crate::parttable::ESP, 40, 2087), (UFS_T, 4096, 8150)]);
+        let mut esp = probe::fat::sample::fat16(2048, 0x1a2b_3c4d, "EFI");
+        esp[1000 * 512..1000 * 512 + 16].copy_from_slice(b"loader.efi bytes");
+        img[40 * 512..2088 * 512].copy_from_slice(&esp);
+        put_ufs(&mut img, 4096);
+        let mut fstab = format!("{root}\t/\tufs\trw\t1\t1\n");
+        let mut mount = format!("{root}\t/\tufs\trw\t1 1\n");
+        let t = crate::testutil::Tree::new(tag);
+        t.file("/dev/vtbd0", img);
+        let mut r = crate::sys::FakeRunner::default()
+            .with("sysctl -n machdep.bootmethod", "UEFI")
+            .with("diskinfo -v vtbd0", &diskinfo("vtbd0", "S0"))
+            .with(
+                "dumpfs -m /dev/vtbd0p2",
+                "# newfs command for /dev/vtbd0p2 (/dev/vtbd0p2)\nnewfs -O 2 -U -j -t /dev/vtbd0p2 \n",
+            );
+        let mut disks = "vtbd0".to_string();
+        if let Some((image, line)) = data {
+            t.file("/dev/vtbd1", image);
+            disks += " vtbd1";
+            r = r.with("diskinfo -v vtbd1", &diskinfo("vtbd1", "S1")).with(
+                "dumpfs -m /dev/vtbd1p1",
+                "# newfs command for /dev/vtbd1p1 (/dev/vtbd1p1)\nnewfs -O 2 -U -j -t /dev/vtbd1p1 \n",
+            );
+            fstab += &format!("{line}\t2\t2\n");
+            mount += &format!("{line}\t2 2\n");
+        }
+        t.file("/etc/fstab", fstab);
+        let r = r
+            .with("sysctl -n kern.disks", &disks)
+            .with("mount -p", &mount);
+        (t, r, esp)
+    }
+
+    /// The dump of that system, load's plan of it onto vtbd4 (and vtbd5),
+    /// and the plan's commands, one line each: stage, words, why.
+    pub(in crate::other) fn dump_and_plan(
+        t: &crate::testutil::Tree,
+        r: crate::sys::FakeRunner,
+    ) -> (Value, crate::load::commands::Built, Vec<String>) {
+        use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        let os = crate::osrel::parse("ID=freebsd\nVERSION_ID=\"15.1\"\n");
+        let v = report(&sys, Family::FreeBsd, Some(&os), "2026-12-14T00:00:00Z");
+        let l = Layout::from_json(v.clone()).unwrap();
+        let Ok(Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
+            unreachable!()
+        };
+        let pairs = l
+            .disks
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (d.name.clone(), format!("vtbd{}", 4 + i)))
+            .collect();
+        let b = commands::build(
+            &l,
+            &o,
+            &Mapping {
+                pairs,
+                ..Mapping::default()
+            },
+        );
+        let lines = [
+            Stage::Partition,
+            Stage::Assemble,
+            Stage::Format,
+            Stage::Mount,
+            Stage::Boot,
+        ]
+        .iter()
+        .flat_map(|&s| b.stage(s).iter().map(move |c| (s, c)))
+        .filter(|(_, c)| !c.is_note())
+        .map(|(s, c)| {
+            format!(
+                "{s:?}: {} {} # {}",
+                c.argv.join(" "),
+                c.stdin.as_deref().unwrap_or(""),
+                c.why.as_deref().unwrap_or("")
+            )
+        })
+        .collect();
+        (v, b, lines)
+    }
+
+    /// Audit other-1: an ESP nothing mounts (no /boot/efi line in fstab) is
+    /// kept as its bytes, as holt/README.md says and as the labelled,
+    /// illumos and Haiku dumps do, so load writes it back, loader and all,
+    /// rather than running newfs_msdos on it.
+    #[test]
+    fn an_unmounted_freebsd_esp_is_imaged() {
+        let (t, r, esp) = uefi_ufs("fbsd-esp", "/dev/vtbd0p2", None);
+        let (v, b, lines) = dump_and_plan(&t, r);
+        let p = v.at(&["storage", "disks", "0", "partitions", "0"]).unwrap();
+        // The fixture: a FAT ESP, mounted nowhere.
+        assert_eq!(
+            p.at(&["content", "type"]).and_then(Value::as_str),
+            Some("vfat")
+        );
+        assert_eq!(
+            p.get("mounted_at"),
+            Some(&Value::from(Vec::<String>::new()))
+        );
+        let on_esp: Vec<&String> = lines.iter().filter(|l| l.contains("vtbd4p1")).collect();
+        assert!(
+            p.get("esp_image").is_some(),
+            "the unmounted ESP isn't in the dump (no esp_image for its {} bytes); dump warnings {:?}; plan problems {:?}, notes {:?}, commands on the new ESP {on_esp:#?}",
+            esp.len(),
+            v.get("warnings"),
+            b.problems,
+            b.notes
+        );
+    }
+
+    /// A listing without an answer isn't "none" (audit 2026-12-22): a dump
+    /// that can't list the disks ends, one disk or the mounts that give no
+    /// answer are a warning, and a source needs every disk it can't rule
+    /// out.
+    #[test]
+    fn a_dump_says_which_listing_gave_no_answer() {
+        let dump = |lost: &str| {
+            let (t, r, _) = uefi_ufs("fbsd-lost", "/dev/vtbd0p2", None);
+            let mut r = r
+                .with("sysctl -n kern.geom.conftxt", "")
+                .with("swapctl -l", "");
+            t.file("/etc/os-release", "ID=freebsd\nVERSION_ID=\"15.1\"\n");
+            r.answers.remove(lost);
+            let s = Sys::new(t.root(), Box::new(r), true);
+            let v = crate::other::dump(&s, Family::FreeBsd, "2026-12-22T00:00:00Z", &[]);
+            let needed = needed_by_system(&s, &["vtbd0".into(), "vtbd9".into()], false);
+            (v, s.warnings(), needed.len())
+        };
+        let (v, w, needed) = dump("");
+        assert!(
+            v.is_ok() && !w.iter().any(|w| w.contains("gives no answer")),
+            "{w:?}"
+        );
+        assert_eq!(needed, 1);
+        let e = dump("sysctl -n kern.disks").0.unwrap_err();
+        assert!(
+            e.starts_with(
+                "`sysctl -n kern.disks` gives no answer, so this system's disks can't be listed, "
+            ),
+            "{e}"
+        );
+        for cmd in ["diskinfo -v vtbd0", "mount -p", "swapctl -l"] {
+            let (v, w, needed) = dump(cmd);
+            let said = format!("`{cmd}` gives no answer: ");
+            assert!(v.is_ok() && w.iter().any(|w| w.starts_with(&said)), "{w:?}");
+            assert!(cmd != "mount -p" || needed == 2, "{needed}");
+        }
+        assert_eq!(dump("sysctl -n kern.geom.conftxt").2, 2);
+    }
+
+    /// An empty card reader, which can't be opened (ENXIO, as a socket on
+    /// Linux), isn't a disk that gives no answer.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_empty_card_reader_is_no_disk() {
+        let t = crate::testutil::Tree::new("fbsd-empty");
+        t.dir("/dev");
+        let _reader = std::os::unix::net::UnixListener::bind(t.p("/dev/da0")).unwrap();
+        let r = crate::sys::FakeRunner::default().with("sysctl -n kern.disks", "da0");
+        let calls = std::rc::Rc::clone(&r.calls);
+        let s = Sys::new(t.root(), Box::new(r), true);
+        assert!(disks(&s).is_empty() && s.warnings().is_empty());
+        assert_eq!(calls.borrow().len(), 2);
+    }
+
+    /// Audit other-2: fstab names / by its UFS's fs_id (/dev/ufsid/ID; the
+    /// dump resolves it).  newfs draws a new fs_id, so load must set the old
+    /// one, rewrite the line or refuse; else the restored system stops at
+    /// mountroot.
+    #[test]
+    #[ignore = "other-2: a UFS-id root is restored under a new id"]
+    fn a_ufsid_root_is_not_restored_under_a_new_id() {
+        let id = "6a1b2c3d01020304"; // probe::ufs::sample's fs_id
+        let (t, r, _) = uefi_ufs("fbsd-ufsid", &format!("/dev/ufsid/{id}"), None);
+        let (v, b, lines) = dump_and_plan(&t, r);
+        assert_eq!(
+            v.at(&["storage", "fstab", "0", "resolves_to"])
+                .and_then(Value::as_str),
+            Some("vtbd0p2")
+        );
+        // Set (the ID, or its halves, in a command), rewritten or refused
+        // (either names it).
+        assert!(
+            lines
+                .iter()
+                .chain(&b.problems)
+                .any(|l| l.contains("ufsid") || l.contains(&id[..8])),
+            "fstab names /dev/ufsid/{id}, and nothing in the plan keeps that name or refuses: problems {:?}, notes {:?}, commands {lines:#?}",
+            b.problems,
+            b.notes
+        );
+    }
+
+    /// Audit other-4: a data file system fstab mounts from a device the
+    /// dump can't resolve (a gmirror, a diskid name, a bsdlabel partition in
+    /// an MBR slice) is mounted for the restore, or the plan refuses: else
+    /// its files go into the root's file system and fstab names a device
+    /// load never made.
+    #[test]
+    #[ignore = "other-4: a FreeBSD data mount the dump cannot resolve is dropped"]
+    fn a_data_mount_the_dump_cannot_resolve_is_not_dropped() {
+        let gpt = || {
+            let mut img = gpt_disk(1, &[(UFS_T, 40, 8150)]);
+            put_ufs(&mut img, 40);
+            img
+        };
+        let bsdlabel = || {
+            let mut img = vec![0u8; 8192 * 512];
+            crate::parttable::build::mbr_entry(&mut img[..512], 0, 0, 0xa5, 64, 8000);
+            img[510] = 0x55;
+            img[511] = 0xaa;
+            let mut slice = bsd_slice(8000, 0, &[(0, 16, 7000)]);
+            put_ufs(&mut slice, 16);
+            img[64 * 512..8064 * 512].copy_from_slice(&slice);
+            img
+        };
+        let mut dropped = Vec::new();
+        for (spec, image) in [
+            ("/dev/mirror/data", gpt()),
+            ("/dev/diskid/DISK-S1p1", gpt()),
+            ("/dev/vtbd1s1a", bsdlabel()),
+        ] {
+            let line = format!("{spec}\t/data\tufs\trw");
+            let (t, r, _) = uefi_ufs("fbsd-data", "/dev/vtbd0p2", Some((image, &line)));
+            let (v, b, lines) = dump_and_plan(&t, r);
+            let mounted = lines
+                .iter()
+                .any(|l| l.starts_with("Mount: ") && l.contains("/mnt/bko-target/data"));
+            let refused = b
+                .problems
+                .iter()
+                .any(|p| p.contains("/data") || p.contains(spec));
+            if !mounted && !refused {
+                dropped.push(format!(
+                    "{spec}: not mounted and not refused; dump warnings {:?}; plan problems {:?}, notes {:?}",
+                    v.get("warnings"),
+                    b.problems,
+                    b.notes
+                ));
+            }
+        }
+        assert!(dropped.is_empty(), "{dropped:#?}");
     }
 }

@@ -4,10 +4,12 @@ copy's after it booted.  Prints one DIFF line per field that differs, and
 exits 1 if any field outside IGNORED differs.
 
 Usage: judge.py [--expect] [--new-uuids] [--removable] [--nvram-kept] [--disk-ports] [--reformat MOUNT=TYPE]...
+                [--steamos-preboot DST-ORIGINS.json] [--steamos-source SRC-ORIGINS.json]
                 [--grow BYTES | --fit BYTES [--fit-pct PCT | --fit-lv] | --degraded] SRC.json DST.json
-       judge.py fs FSMETA.py SRC-META.json DST-META.json [--no-atime] [--new-uuids] [--reformat MOUNT=TYPE]...
+       judge.py fs FSMETA.py SRC-META.json DST-META.json [--no-atime] [--new-uuids] [--drifted] [--reformat MOUNT=TYPE]...
                [--swap-files-of SRC.json] [--tinyhat-booted [--tinyhat-grow]] [--tinyhat-dump SRC.json]
                [--kdelinux VERSION|newest] [--gnomeos] [--easyos-dump SRC.json]
+               [--steamos-origins SRC-ORIGINS.json DST-ORIGINS.json]
        judge.py esp DIR
        judge.py bes SRC.json DST.json
        judge.py zbm SRC.json DST.json SRC-META.json DST-META.json
@@ -21,7 +23,11 @@ Usage: judge.py [--expect] [--new-uuids] [--removable] [--nvram-kept] [--disk-po
        judge.py gnomeos-tpm RAW.txt | gnomeos-policy TPM-POLICY.txt
        judge.py gnomeos-baseline VERSION=STATE.txt...
        judge.py gnomeos-boot SRC-STATE.txt DST-STATE.txt VERSION
+       judge.py steamos-slots STATE.txt | steamos-origins TREE [SRC.json]
+       judge.py steamos-baseline SLOT=STATE.txt...
+       judge.py steamos-boot SRC-STATE.txt DST-STATE.txt SLOT
        judge.py rawparts SRC.json DST.json
+       judge.py parrot SRC.txt DST.txt
        judge.py --fit-plan BYTES [--fit-pct PCT | --fit-lv] LAYOUT.json
 
 The fs form judges fsmeta.py's records of the source and the restored disk:
@@ -41,9 +47,17 @@ boot by set-oneshot after the default (others, newest first), the command
 the source's boot of that version (boot).  The gnomeos-* forms are the same
 for a GNOME OS source (judge_gnomeos, GNOMEOS_BOOT_KEYS: cells a and b of
 docs/design/gnome-os.md's HoltTest1), and gnomeos-policy sums up a TPM
-policy record (cells c and d).  The rawparts form holds the restored dump's
+policy record (cells c and d).  The steamos-* forms are ht1.sh's for a
+SteamOS source (judge_steamos, STEAMOS_BOOT_KEYS; S7 of docs/design/steamos.md):
+the booted slot and the other (slots), the source's boots of both (baseline), a
+restored boot held to the source's of that slot (boot), and what each /etc
+overlay origin names in a mounted tree (origins), for the fs form.  The rawparts form holds the restored dump's
 raw GPT partitions (GN3) to the source's: each one's SHA-256 and size, an
-empty slot's GPT entry only (rawpart_diffs).
+empty slot's GPT entry only (rawpart_diffs).  The parrot form holds a
+Parrot OS 7 restore's boot chain record (ht1.sh's PARROT_BOOT, parrot-boot.sh)
+to the source's: the LUKS1 key slots, the initrds, /boot's flags and
+compression property, GRUB's cryptomount, the ESP, the console's prompts
+(judge_parrot); the key slots' known difference is a KNOWN line, not a DIFF.
 
 --grow BYTES is for a restore onto disks BYTES bigger than the source's: a
 disk's size, GPT's last usable LBA and backup header, and the protective MBR's
@@ -107,6 +121,27 @@ BackShot2's option sweep (B9) adds what each of load's flags changes on purpose:
                a record without them is refused): the whole ESP at boot/ must be the
                source's bytes, a UKI's counter rename aside, and the staged raw
                images at .bko-holt/rawpart may be missing from the restored record
+--steamos-origins SRC-ORIGINS.json DST-ORIGINS.json
+               (fs form) steamos-origins' records of the source's and the restored
+               tree, which a SteamOS source's record (STEAMOS_SOURCE's comment; its
+               rules apply to any record that has that file) can't be judged without:
+               every trusted.overlay.origin in both /etc uppers must name in the
+               restored tree what it named in the source's (steamos_origins_judge)
+--steamos-preboot DST-ORIGINS.json
+               (dump form) steamos-origins' record of the restored tree, made
+               before its first boot: an /etc entry of the booted slot that
+               the source's dump paired and the restored one's doesn't, or
+               pairs with another lower file, is the restored system's own
+               doing (cupsd rotating a file) when that record has it, naming
+               its own lower file, and a replaced file can look so (at most
+               STEAMOS_CHANGED_MAX of them, never all: steamos_dump_judge)
+--steamos-source SRC-ORIGINS.json
+               (dump form, with --steamos-preboot) steamos-origins' record of
+               the source's disk, made after its shutdown: such an entry that
+               the source itself changed after its dump (this record has no
+               origin there, or another than the dump's) is excused when the
+               restored tree's record is the same there.  A record of either
+               option that is missing or can't be read excuses nothing
 --nvram-kept   tier 2's boots shared one NVRAM with the rescuer: the firmware's
                own boot entries (no HD() path: its disks, network, shell), the
                entries on a disk the machine doesn't have (the rescuer's own:
@@ -126,7 +161,9 @@ be kept by a restore, each with why.  judge.py prints which of them did differ,
 so the list can't grow without anyone seeing it.
 """
 
+import base64
 import copy
+import functools
 import hashlib
 import json
 import re
@@ -167,7 +204,7 @@ def load_json(path):
 # they may differ.
 IGNORED = [
     (r"^generated$", "when the dump was made"),
-    (r"^tool\.version$", "the bko-holt build"),
+    (r"^tool\.(version$|features\.)", "the bko-holt build"),
     (r"(^|\.)(used_bytes|available_bytes|free_blocks|free_inodes|bytes_used)$", "usage changes as the machine runs"),
     (r"(^|\.)(mkfs_time|creation_time|update_time|generation|events)$", "when a filesystem or array was made or last written"),
     (r"^storage\.btrfs\.\d+\.(subvolumes\.\d+|default_subvolume)\.gen$", "a btrfs subvolume's last-written generation"),
@@ -182,6 +219,7 @@ IGNORED = [
     (r"(^|\.)state$", "a mounted filesystem's clean flag"),
     (r"(^|\.)(last_mounted_on)$", "ext4 records where it was last mounted; the restore mounted it under /mnt/bko-target"),
     (r"^warnings$", "compared separately"),
+    (r"^restore_refused(\.|$)", "the warnings that say load refuses the dump, again"),
     (r"(^|\.)(sync_action|degraded)$", "md's background state"),
     (r"^storage\.loop_devices\.", "loop devices are attached at run time (snaps), in no fixed order"),
     (r"^storage\.mounts\.\d+\.(devno|size_bytes)$", "a mount's device number and size are the running system's (ZFS's change at each boot)"),
@@ -189,12 +227,12 @@ IGNORED = [
     (r"^storage\.disks\.\d+\.partitions\.\d+\.content\.device_uuid$", "an md member's own Device UUID: mdadm --create can't set it"),
     (r"\.content\.internal_uuid$", "bcachefs's internal UUID: bcachefs format sets only the user-visible one"),
     (r"\.content\.u64s$", "the bcachefs superblock's size, which grows with what the kernel records in it"),
-    (r"\.esp_image\.", "an ESP nothing mounts, kept byte for byte for load to write back: its loader rewrites it as the system runs (AlpineBSD's)"),
+    (r"\.esp_image(_format)?\.", "an ESP nothing mounts, kept byte for byte for load to write back, and its image's format (checksum, bytes stored, clusters in use: of the same bytes): its loader rewrites it as the system runs (AlpineBSD's)"),
     (r"\.(local_)?properties\.bootsize$", "illumos' zpool create -B property: load writes the ESP as the source's instead"),
     (r"^_illumos\.", "illumos: a pool's GUID can't be set (zpool reguid takes no -g there), and a clone (a boot environment) comes back as a plain dataset with files of its own, its origin snapshot not being backed up (judge.py bes holds the rest)"),
     (r"\.uuid:ufs$", "UFS's UUID (fs_id), HAMMER2's and RedoxFS's: their newfs makes a new one and takes none"),
     (r"\.links\.\d+:member$", "a by-uuid link of a filesystem's member UUID (bcachefs's), which can't be set"),
-    (r"^storage\.lvm\.volume_groups\.\d+\.(creation_host|seqno)$", "LVM records the last host to write the VG's metadata, and counts the writes"),
+    (r"^storage\.lvm\.volume_groups\.\d+\.creation_host$", "LVM records the last host to write the VG's metadata (its seqno is compared: lvm_seqno_why)"),
     (r"^storage\.lvm\.volume_groups\.\d+\.physical_volumes\.\d+\.device_hint$", "LVM's hint is the PV's path when the metadata was last written"),
     (r"(^|[.:])(top_guid|vdev_guid|metaslab_array|txg|alloc_space|vdev_zap_leaf|vdev_zap_top|vdev_zap_root)$", "ZFS vdev GUIDs and pool history can't be kept (the design's Identity section)"),
     (r"^storage\.zfs\.(pools_from_labels|tools\.imported_pools)\.\d+\.(top_level_vdevs|vdevs)\..*\.guid$", "ZFS vdev GUIDs can't be kept"),
@@ -206,7 +244,7 @@ IGNORED = [
     (r"^boot\.kernels\.installed\.\d+\.initrd_bytes$", "load's boot stage rebuilds every initramfs (update-initramfs -k all)"),
     (r"^boot\.truenas\.bes\.\d+\.(origin|clones)(\.|$)", "TrueNAS: a boot environment's clones come back as plain datasets, their origin snapshots not being backed up (the spec's Decision 4; judge.py bes holds the rest)"),
     (r"^boot\.zfsbootmenu\.bes\.\d+\.origin$", "ZFSBootMenu: a clone boot environment comes back as a plain dataset, its origin snapshot not being backed up (docs/design/zfsbootmenu.md, Decision 3a; judge.py zbm holds the rest)"),
-    (r"^storage\.luks_headers(\.|$)", "the LUKS2 headers the source's dump was asked to keep (--keep-luks-header: aeon's, for load to restore); the restored system's dump isn't asked: the containers themselves (UUID, keyslots, tokens) are compared"),
+    (r"^storage\.luks_headers(\.|$)", "the LUKS2 headers the source's dump was asked to keep (--keep-luks-header: aeon's and deepin's, for load to restore); the restored system's dump isn't asked (deepin's is, so its note in the warnings compares), and the header files are the run's: the containers themselves (UUID, keyslots, tokens) are compared"),
     (r"^boot\.easyos\.session\.(upper_entries|whiteouts|other_devices|tempwork_entries(\.\d+)?)$", "EasyOS: the session's counts are the running system's overlay upper and work directory, which change as it runs (judge.py fs holds the restored session's files to the source's)"),
 ]
 
@@ -217,12 +255,54 @@ EXPECT_IGNORED = [
 ]
 
 # What --new-uuids rewrites on the restored system, for the fs form.
-NEW_UUIDS_FILES = (r"^etc/(fstab|crypttab|mdadm\.conf|mdadm/mdadm\.conf|default/grub|kernel/cmdline|initramfs-tools/conf\.d/resume)$",)
+NEW_UUIDS_FILES = (r"^etc/(fstab|crypttab|mdadm\.conf|mdadm/mdadm\.conf|default/grub|kernel/cmdline|initramfs-tools/conf\.d/resume)$",
+                   r"^boot/(grub2?/grubenv|efi/EFI/[^/]+/grub\.cfg)$")
 
 # Identifier fields: what --new-uuids changes.
 ID_FIELD = re.compile(r"(^|\.)(uuid|disk_guid|disk_signature|hash_seed|luks_uuid|vg_uuid|lv_uuid|id|dm_uuid)$")
 
 
+# t2-only: luksunread
+# (No Test2 cell passes --luks-defaults, so none keys these blocks, and
+# without the flag they do nothing.)
+# --luks-defaults DEV: DEV's LUKS2 container was made with cryptsetup's
+# defaults (load --accept-luks-defaults: the dump it was made from couldn't
+# read the header's metadata).  What may differ in its content, by name; its
+# UUID, label, data offset, sector size, header and keyslot area sizes, flags,
+# requirements and its number of keyslots are compared as ever.
+LUKS_DEFAULTS = [
+    (r"^(segments\.\d+\.encryption|keyslots\.\d+\.(cipher|key_bits))$", "the cipher and key size"),
+    (r"^keyslots\.\d+\.kdf(_(hash|time|memory|cpus|iterations))?$", "the keyslots' KDF and its cost"),
+    (r"^tokens\.\d+(\.|$)", "the tokens"),
+]
+
+
+def luks_contents(d, dev, path=""):
+    """The flattened paths of the LUKS2 contents of the devices named DEV in D."""
+    out = []
+    if isinstance(d, dict):
+        c = d.get("content")
+        if d.get("name") == dev and isinstance(c, dict) and c.get("type") == "crypto_LUKS" and str(c.get("version")) == "2":
+            out.append(f"{path}.content." if path else "content.")
+        for k, x in d.items():
+            out += luks_contents(x, dev, f"{path}.{k}" if path else k)
+    elif isinstance(d, list):
+        for i, x in enumerate(d):
+            out += luks_contents(x, dev, f"{path}.{i}" if path else str(i))
+    return out
+
+
+def luks_defaults_why(k, made):
+    """Why field K may differ in a container of MADE ({content path: DEV})."""
+    for at, dev in made.items():
+        if k.startswith(at):
+            for p, what in LUKS_DEFAULTS:
+                if re.search(p, k[len(at):]):
+                    return f"--luks-defaults {dev}: {what}, cryptsetup's defaults as load --accept-luks-defaults said"
+    return None
+
+
+# t2-only-end
 def id_map(a, b):
     """{old: new} from the flattened source A and restored B, for --new-uuids:
     each identifier field's value at the same place.  Problems: an old value
@@ -258,6 +338,38 @@ def drop_removable(d):
             for f in e["contents"]["files"]:
                 if str(f.get("same_as", "")).upper().startswith("EFI/BOOT/"):
                     f.pop("same_as")
+
+
+def floppy_one_side(src, dst):
+    """An empty floppy drive (fdN: QEMU's i440fx floppy controller) in one
+    dump's storage.other_devices and not the other's, left out of that dump,
+    with a note; None when there is none. Whether the guest's floppy module
+    gets the controller is a race at boot: udev loads parport_pc at the same
+    time, and its Super-I/O probe holds 0x3f0-0x3f2 for a moment, so floppy's
+    request_region(0x3f2) can fail ("floppy0: Floppy io-port 0x03f2 in use")
+    and no fd0 appears (t2h-20261214T1638-d6b1 pclinuxos-bios+reformat-ext4's
+    source boot; 2 of the guest's 5 logged boots). Nothing a restore writes
+    makes a floppy drive. A floppy in both dumps is compared; one that holds
+    anything (content, partitions, a mount, a holder) is never left out."""
+    def floppies(d):
+        devs = (d.get("storage") or {}).get("other_devices")
+        return devs if isinstance(devs, list) else []
+
+    def empty_floppy(e):
+        return (isinstance(e, dict) and e.get("kind") == "floppy" and re.fullmatch(r"fd\d+", str(e.get("name")))
+                and e.get("content") is None and not e.get("partitions") and not e.get("mounted_at") and not e.get("holders"))
+
+    notes = []
+    for d, o, side in ((src, dst, "the source"), (dst, src, "the restored system")):
+        others = {e.get("name") for e in floppies(o) if isinstance(e, dict)}
+        gone = [e for e in floppies(d) if empty_floppy(e) and e.get("name") not in others]
+        if gone:
+            d["storage"]["other_devices"] = [e for e in floppies(d) if not any(e is g for g in gone)]
+            notes.append(f"{', '.join(e['name'] for e in gone)} on {side} only")
+    if not notes:
+        return None
+    return ("an empty floppy drive one boot's floppy module didn't get (its request for the controller's ports races "
+            "parport_pc's Super-I/O probe), left out: " + "; ".join(notes))
 
 
 # --disk-ports: a by-path link's leading PCI address, and what follows it.
@@ -345,6 +457,107 @@ def fallback_boot(src, dst):
             f"\"{s.get('description')}\", the entry the source booted, first in the boot order, and started it without a reset "
             "(BootCurrent and the loader's evidence not compared)")
 
+# t2-only: bs2
+
+
+# (BackShot2's only: no Test2 cell passes --no-nvram, so no cell keys this
+# block, and without the flag it does nothing.)
+FALLBACK_EFI = re.compile(r"(?i)efi/boot/(fallback|fb[a-z0-9]+)\.efi")
+
+
+def blank_nvram(src, dst):
+    """--no-nvram (BackShot2's, bs2-host apply): the restored boot's NVRAM held no
+    entry of the machine's (tier 1: each boot a fresh store; a tier 2 case's
+    --no-nvram: load wrote none), so the source's entries on its disks come back
+    only by shim's fallback on the removable path (fallback_boot()).  With no
+    such fallback at EFI/BOOT on a restored ESP (deepin25: fbx64.efi is in
+    EFI/deepin alone, so EFI/BOOT's shim starts GRUB and adds nothing; its source
+    boots the install's store, --guest-vars, through "deepin": bs2a-20261216-0758,
+    46 DIFFs), the source's entries on its disks that the restored NVRAM lacks
+    (by description and file) are left out of the source's dump, and their
+    numbers with them: each dump's entries are compared without number and
+    in_boot_order, its boot order, BootNext and BootCurrent as the entries'
+    descriptions; when the source booted through an entry left out, BootCurrent
+    and the loader evidence's "firmware booted" line (which follows from it) are
+    left out of both.  The other entries, their order, what the evidence
+    decides (name, shim, packages) and the ESPs' files still count.  Returns the
+    note saying so, or None (a fallback there, or nothing missing: as ever)."""
+    es, ed = ((d.get("boot") or {}).get("efi") for d in (src, dst))
+    if not isinstance(es, dict) or not isinstance(ed, dict):
+        return None
+
+    def on_disk(e):   # (nvram_kept()'s: an HD() path, on a partition the dump found)
+        return (any("HD(" in str(p) for p in e.get("device_path") or [])
+                and ((e.get("partition") or {}).get("device") or not isinstance(e.get("partition"), dict)))
+    have = {(e.get("description"), e.get("file")) for e in ed.get("entries") or []}
+    gone = [e for e in es.get("entries") or [] if on_disk(e) and (e.get("description"), e.get("file")) not in have]
+    if not gone:
+        return None
+    files = [str(f.get("path")) for e in dst["boot"].get("esps") or [] for f in (e.get("contents") or {}).get("files") or []]
+    if not files or any(FALLBACK_EFI.fullmatch(f) for f in files):
+        return None
+    nums = {e.get("number") for e in gone}
+    booted = es.get("boot_current") in nums
+    for d, efi, drop in ((src, es, nums), (dst, ed, set())):
+        name = {e.get("number"): e.get("description") for e in efi.get("entries") or []}
+        if isinstance(efi.get("boot_order"), list):
+            efi["boot_order"] = [name.get(n, n) for n in efi["boot_order"] if n not in drop]
+        for k in ("boot_next", "boot_current"):
+            if k not in efi:
+                continue
+            if efi[k] in drop or (k == "boot_current" and booted):
+                efi.pop(k)
+            else:
+                efi[k] = name.get(efi[k], efi[k])
+        efi["entries"] = [{k: v for k, v in e.items() if k not in ("number", "in_boot_order")}
+                          for e in efi.get("entries") or [] if not any(e is g for g in gone)]
+        ld = d["boot"].get("loader")
+        if booted and isinstance(ld, dict) and isinstance(ld.get("evidence"), list):
+            ld["evidence"] = [x for x in ld["evidence"] if not str(x).startswith("firmware booted ")]
+    what = ", ".join(f"\"{e.get('description')}\" ({e.get('file') or 'no file'})" for e in gone)
+    return (f"--no-nvram: the restored boot's NVRAM had no entry of the machine's, and no restored ESP holds shim's "
+            f"fallback at EFI/BOOT to make one: the source's {what} left out, the entries and the boot order compared "
+            "without their numbers" + (", BootCurrent and the loader's \"firmware booted\" not compared" if booted else ""))
+
+
+# FreeBSD's dump keeps `efibootmgr -v`'s text (boot.efibootmgr, holt/src/other/freebsd.rs),
+# no boot.efi: an entry's line ("+Boot0001* DESCRIPTION PATH"; + the current one), with
+# indented lines after it (the device the path maps to), and the BootCurrent, BootNext
+# and BootOrder lines.
+EFIBOOTMGR_ENTRY = re.compile(r"^[ +]Boot[0-9A-Fa-f]{4}(?=[* ])")
+EFIBOOTMGR_SESSION = re.compile(r"^Boot(Current|Next|Order)\s*:")
+
+
+def nvram_kept_text(d):
+    """--nvram-kept on FreeBSD's boot.efibootmgr text (BackShot2's tier 2 on
+    freebsd15-geli and freebsd15-geli-ufs): nvram_kept()'s rule on the text.
+    The firmware's own entries (no HD() path: its disks, network, shell) and
+    BootCurrent, BootNext and BootOrder are the rescue session's, so they go;
+    the entries with an HD() path are compared, as a set, without their
+    numbers and the current entry's +.  The rest (Boot to FW, Timeout, the
+    Unreferenced Variables heading) as it is.  OVMF names the disk it boots
+    by its PCI path, which --disk-ports puts behind a root port:
+    bs2a-20261221-1707's freebsd15-geli-f51e8d6e9d60aeb2 and
+    freebsd15-geli-ufs-f4caff3570481537, the source's "UEFI Misc Device
+    PciRoot(0x0)/Pci(0x3,0x0)" restored as ".../Pci(0x3,0x0)/Pci(0x0,0x0)"
+    (load wrote no entry: --no-nvram)."""
+    b = d.get("boot")
+    if not isinstance(b, dict) or not isinstance(b.get("efibootmgr"), str):
+        return
+    keep, ents, cur = [], [], None
+    for line in b["efibootmgr"].splitlines():
+        if EFIBOOTMGR_ENTRY.match(line):
+            cur = [line[9:]]
+            ents.append(cur)
+        elif cur is not None and line[:1].isspace() and line.strip():
+            cur.append(line.strip())
+        else:
+            cur = None
+            if not EFIBOOTMGR_SESSION.match(line):
+                keep.append(line)
+    on_disk = sorted({"\n".join(e) for e in ents if any("HD(" in x for x in e)})
+    b["efibootmgr"] = "\n".join(keep + ["(--nvram-kept: the entries on the machine's disks, as a set)"] + on_disk)
+# t2-only-end
 
 
 # GRUB 2.16's 31_efi_bootnext: a top-level menu entry "DESCRIPTION (EFI
@@ -376,22 +589,38 @@ def grub_bootnext(src, dst):
 
 # Fields added to the dump on 2026-11-05: a source dumped before then lacks them.
 # An imported pool's size (RT10m, 2026-12-07): a source dumped by an older
-# bko-holt lacks it; properties.size, compared, says the same.
+# bko-holt lacks it; properties.size, compared, says the same.  A FAT's
+# boot-sector geometry (the review of F5, 2026-12-16): compared where the
+# source's dump has it.  Which slot crypttab's key file opens (2026-12-25): a
+# source dumped before then lacks it, or one with too little memory free for
+# the test.  One the restored system lacks is a difference still: its key file
+# may open nothing.
 NEW_FIELDS = [r"^boot\.grub\.dir$", r"^boot\.grub\.grub_cfg\.lang$", r"\.content\.logical_block_size$",
-              r"^storage\.zfs\.tools\.imported_pools\.\d+\.size$"]
+              r"^storage\.zfs\.tools\.imported_pools\.\d+\.size$",
+              r"\.content\.(heads|sectors_per_track)$", r"\.content\.crypttab_key_file\."]
 
 # Paths (relative to /) load's boot stage writes, and the kinds of difference
 # each may show.  Anything else that differs is the restore's fault.
 # (A file the boot stage writes gets the SELinux policy's label for its path,
 # system_u, where the source's had the user that last wrote it.)
 _WRITTEN = {"content", "mtime", "mtime (dirs)", "atime", "atime (dirs)", "extra", "selinux"}
+_DIR_TIMES = {"mtime (dirs)", "atime (dirs)"}
+GRUB_PLATFORM = r"(?:i386-pc|(?:x86_64|i386|arm64)-efi)"
+GRUB_WHY = "grub-install and update-grub rewrite /boot/grub (Fedora's /boot/grub2)"
 BOOT_STAGE = [
-    (r"^boot/grub2?(/|$)", _WRITTEN | {"missing"}, "grub-install and update-grub rewrite /boot/grub (Fedora's /boot/grub2)"),
+    # In /boot/grub and /boot/grub2 only the files the two write, each held by
+    # boot_stage_holds to what they put there: GRUB's user.cfg (its password),
+    # custom.cfg, device.map, another theme or font are the restore's (script
+    # audit issue 12).  grubenv: grub-install makes one where there is none;
+    # its bytes only --reformat changes (REFORMAT_FILES).
+    (r"^boot/grub2?(/(fonts|locale|themes(/starfield)?|" + GRUB_PLATFORM + r"))?$", _DIR_TIMES | {"extra"}, GRUB_WHY),
+    (r"^boot/grub2?/(grub\.cfg|fonts/unicode\.pf2|themes/starfield/[^/]+)$", _WRITTEN, GRUB_WHY),
+    (r"^boot/grub2?/(locale/[^/]+\.mo|" + GRUB_PLATFORM + r"/[^/]+)$", _WRITTEN | {"missing"}, GRUB_WHY),
+    (r"^boot/grub2?/grubenv$", {"mtime", "atime", "extra"}, GRUB_WHY),
+    (r"^boot/grub2/install\.sh$", {"content", "mtime", "atime"}, "load names the new disk, by its /dev/disk/by-id name, in drakx's install.sh (Mageia, PCLinuxOS)"),
+    (r"^boot/grub2?/grub-btrfs\.cfg$", _WRITTEN | {"missing"}, "update-grub's 41_snapshots-btrfs lists the restored snapshots again (openMamba), or takes its menu away where load left them out (BigLinux's Timeshift)"),
     (r"^boot/loader(/entries(/[^/]+)?)?$", _WRITTEN, "grub2-mkconfig rewrites Fedora's BLS entries' options lines"),
     (r"^boot/(initrd\.img-[^/]+|initramfs-[^/]+|initrd-[^/]+)$", _WRITTEN, "the boot stage rebuilds every initramfs (Alpine's have no .img; openSUSE's are initrd-VERSION)"),
-    # Gentoo: load runs dracut itself, whose images are 0600 (its umask
-    # 077); installkernel had left the source's 0644 (gentoo, G5's g5-1).
-    (r"^boot/initramfs-[^/]*-gentoo[^/]*\.img$", {"mode"}, "dracut makes Gentoo's initramfs 0600 where installkernel had left it 0644"),
     # Garuda: load runs dracut-rebuild, whose dracut-install-garuda does
     # rm -f, dd and chmod 0644 on /boot/vmlinuz-PKGBASE before the images
     # (garuda, GA4's ga4-2): the same bytes in a new file, so only its times
@@ -414,16 +643,8 @@ BOOT_STAGE = [
     # AnduinOS (a5-1, a5-2): the source's own dracut run left the module's
     # mktemp file behind; the boot stage's run makes the directory afresh.
     (r"^var/lib/dracut/console-setup-dir/etc/console-setup/tmpkbd\.[A-Za-z0-9]+$", {"missing", "extra"}, "dracut's console-setup module leaves its temporary tmpkbd.XXXXXX behind, and its run in the boot stage remakes the directory"),
-    # openSUSE (Leap 16): the ESP's grub.cfg stub may change as
-    # /boot/grub2/grub.cfg does; OPENSUSE_KEPT holds the rest of the ESP.
-    (r"^boot/efi/EFI/opensuse/grub\.cfg$", _WRITTEN, "openSUSE's grub.cfg stub on the ESP, which only finds /boot/grub2's grub.cfg, may change with it (grub2-mkconfig)"),
-    (r"^boot/efi[^/]*/EFI(/|$)", _WRITTEN, "grub-install writes the ESPs' loaders (a second ESP by the distribution's hook)"),
-    (r"^(boot/)?efi/EFI(/(BOOT|Boot|systemd|Linux)(/.*)?)?$", _WRITTEN, "bootctl install rewrites systemd-boot and makes EFI/Linux in an ESP at /efi (AerynOS)"),
-    (r"^(boot/)?efi/loader(/(random-seed|keys))?$", _WRITTEN, "bootctl install writes a new random seed and makes loader/keys"),
-    # An ESP mounted as /boot itself (Chimera): its EFI/ is boot/EFI, which
-    # nothing but an ESP has, and its loader/ is boot/loader.
-    (r"^boot/EFI/(BOOT(/BOOT[A-Z0-9]+\.EFI)?|systemd(/systemd-boot[a-z0-9]+\.efi)?)$", _WRITTEN, "bootctl install rewrites systemd-boot in an ESP at /boot (Chimera)"),
-    (r"^boot/loader/random-seed$", _WRITTEN, "bootctl install writes a new random seed in an ESP at /boot"),
+    # (The ESPs' loaders: esp_stage, by what the source has there.)
+    (r"^boot/efi/EFI/ubuntu/grub(/grub\.cfg)?$", _WRITTEN - {"extra"}, "elementary's update-grub writes distinst's second grub.cfg, on the ESP, again"),
     (r"^etc/kernel/entry-token$", _WRITTEN, "bootctl install writes the entry token (all it writes in /etc/kernel; install.conf it only reads)"),
     (r"^etc/kernel$", {"mtime (dirs)", "atime (dirs)"}, "bootctl install replaces etc/kernel/entry-token"),
     # Proxmox: `proxmox-boot-tool init` adds each ESP's line, and load writes
@@ -432,22 +653,14 @@ BOOT_STAGE = [
     (r"^etc/apt/apt\.conf\.d/76pveconf$", {"mtime", "atime"}, "Proxmox's kernel postinst hook (proxmox-auto-removal), run by proxmox-boot-tool, writes its list of kernels apt keeps again"),
     (r"^etc/apt/apt\.conf\.d$", {"mtime (dirs)", "atime (dirs)"}, "proxmox-auto-removal replaces 76pveconf"),
     (r"^var/tmp/espmounts$", {"mtime (dirs)", "atime (dirs)"}, "proxmox-boot-tool mounts each ESP under /var/tmp/espmounts/ID while it works"),
-    (r"^efi/EFI/endeavouros(/|$)", _WRITTEN, "grub-install writes the loader in an ESP at /efi (EndeavourOS with GRUB)"),
-    # Load renews GRUB's fallback copy after grub-install (bko-holt e8986b2,
-    # BackShot2 fail-002): EndeavourOS's Calamares made it as EFI/boot/
-    # bootx64.efi, lower case, which bootctl's rule (EFI/BOOT, EFI/Boot)
-    # doesn't reach; vfat matches it by any case.
-    (r"^efi/EFI/(?i:boot/bootx64\.efi)$", _WRITTEN, "load renews GRUB's fallback copy, EFI/BOOT/BOOTX64.EFI (vfat: any case), after grub-install in an ESP at /efi (EndeavourOS with GRUB)"),
-    (r"^efi/EFI/gentoo(/|$)", _WRITTEN, "grub-install writes the loader in an ESP at /efi (Gentoo)"),
-    (r"^boot/EFI/gentoo(/|$)", _WRITTEN, "grub-install writes the loader in an ESP at /boot (Gentoo with systemd)"),
     (r"^(boot/)?efi/[0-9a-f]{32}/[^/]+/initrd$", _WRITTEN, "dracut --regenerate-all rebuilds a Type 1 entry's initrd, on the ESP under the machine id (EndeavourOS)"),
     (r"^(boot/)?efi/[0-9a-f]{32}/[^/]+$", {"mtime (dirs)", "atime (dirs)"}, "dracut replaces the initrd in its directory"),
     (r"^(tmp|var/tmp)$", {"mtime (dirs)", "atime (dirs)"}, "update-initramfs and update-grub work in temporary directories"),
     (r"^var/lib/os-prober(/|$)", _WRITTEN, "update-grub runs os-prober (GRUB_DISABLE_OS_PROBER=false)"),
     (r"^(var/log/kernelstub\.log|etc/kernelstub/configuration)$", _WRITTEN, "Pop!_OS's kernelstub, run after update-initramfs, logs and rewrites its configuration"),
-    (r"^boot/efi/loader/entries/[^/]+$", _WRITTEN, "kernelstub rewrites systemd-boot's entries"),
+    (r"^boot/efi/(loader/entries(/Pop_OS-[^/]+\.conf)?|EFI/Pop_OS-[^/]+(/(cmdline|initrd\.img(-previous)?|vmlinuz(-previous)?\.efi))?)$", _WRITTEN, "Pop!_OS's kernelstub copies the kernels and initrds to the ESP and rewrites systemd-boot's entries"),
     (r"^usr/lib/modules/[^/]+(/modules\.[^/]+)?$", _WRITTEN, "depmod, run by the initramfs rebuild (Pop!_OS), rewrites modules.*"),
-    (r"^boot(/EFI/Linux(/[^/]+\.efi)?|/limine\.conf(\.old)?)$", _WRITTEN, "Omarchy's mkinitcpio hook rebuilds the unified kernel image and Limine's entries"),
+    (r"^boot(/EFI/Linux(/omarchy[^/]*\.efi)?|/limine\.conf(\.old)?)$", _WRITTEN, "Omarchy's mkinitcpio hook rebuilds the unified kernel image and Limine's entries"),
     (r"^boot(/|$)", {"selinux"}, "the boot stage relabels /boot (setfiles): the policy's labels, where the source's can be stale (tumbleweed's update left its new kernel's files modules_object_t)"),
     # Qubes OS (ht1-offline.sh's backup): the raw volumes' images go in the
     # backup under /.bko-holt/raw, which load writes into their LVs instead.
@@ -458,6 +671,174 @@ BOOT_STAGE = [
     # source backed up with its mount point there has the bare directory.
     (r"^\.bko-holt/luks-headers$", {"missing", "extra", "mtime (dirs)", "atime (dirs)"}, "the backup's directory of the kept LUKS2 headers (/.bko-holt/luks-headers, holt-json.md's open question 12), which load fetches with bko-holt luks-headers and leaves out of the restored tree"),
 ]
+# The ESP load installs a boot loader on, and the loaders by which the source
+# shows it: GRUB's in its bootloader-id's directory, systemd-boot's.
+ESP_LOADER = re.compile(r"^(boot/efi|efi|boot)/EFI/([^/]+)/(grub|systemd-boot)(?:x64|aa64|ia32)\.efi$")
+ESP_GRUB_FILES = r"(?i:(?:boot|shim|grub|mm|fb)(?:x64|aa64|ia32)\.efi|boot(?:x64|aa64|ia32)\.csv|grub\.cfg)"
+ESP_GRUB_WHY = "grub-install writes the source's own loaders on the ESP, and load renews their fallback copy"
+ESP_BOOTCTL_WHY = "bootctl install puts systemd-boot on the ESP again and makes EFI/Linux and loader/keys"
+
+
+def esp_stage(before, drifted=False):
+    """BOOT_STAGE's rules for the source BEFORE's ESP (at /boot/efi, /efi or
+    /boot; script audit issue 12): what grub-install writes in the source's
+    own bootloader-id directory and in EFI/BOOT, or bootctl install there and
+    in EFI/systemd and loader/.  None where load runs neither: GRUB 2 through
+    shim (/boot/grub2: Fedora, Rocky, openSUSE), systemd-boot through shim,
+    NixOS and Guix, Limine; a second ESP isn't written either
+    (debian13-stack's /boot/efi2).  DRIFTED (--drifted: BackShot2's case, its
+    partitions perhaps numbered otherwise, load given --removable): what load
+    itself then does to NixOS's or Guix's loader.  boot_stage_holds judges
+    the bytes."""
+    found = [(m, p) for p, m in ((p, ESP_LOADER.match(p)) for p in before) if m]
+    if "nix/store" in before or "gnu/store" in before:
+        return [r for m, p in found if drifted and m.group(2).lower() != "boot" for r in (
+            (rf"^{re.escape(p)}$", {"content"} if "gnu/store" in before else set(), "load sets the partition number in the prefix of Guix's GRUB (bko-holt grub-prefix)"),
+            (rf"^{m.group(1)}/EFI(?:/(?i:boot(?:/boot(?:x64|aa64|ia32)\.efi)?))?$", _WRITTEN - {"mtime"}, "load's fallback copy of the store system's loader (--removable's, or its prefix set too)"))]
+    grubs = [(m, p) for m, p in found if m.group(3) == "grub"] if any(re.match(r"boot/grub/[^/]+-efi$", p) for p in before) else []
+    if len({m.group(1, 2) for m, _ in grubs if m.group(2).lower() != "boot"}) > 1:
+        # Another system's GRUB beside this one's, whose bytes are its own packages'.
+        made = set().union(*boot_copies(before)[1].values())
+        own = [(m, p) for m, p in grubs if before[p].get("sha256") in made]
+        grubs = own if any(m.group(2).lower() != "boot" for m, _ in own) else grubs
+    out = []
+    for esp in sorted({m.group(1) for m, _ in grubs}):
+        ids = "|".join(sorted({re.escape(m.group(2)) for m, _ in grubs if m.group(1) == esp}))
+        out += [(rf"^{esp}/EFI$", _DIR_TIMES, ESP_GRUB_WHY),
+                (rf"^{esp}/EFI/(?:{ids}|(?i:boot))(?:/{ESP_GRUB_FILES})?$", _WRITTEN, ESP_GRUB_WHY)]
+    for esp in sorted({m.group(1) for m, p in found if m.group(3) == "systemd-boot" and m.group(2) == "systemd"
+                       and not any(f"{p.rsplit('/', 1)[0]}/shim{a}.efi" in before for a in ("", "x64", "aa64"))}):
+        out += [(rf"^{esp}/(?:EFI(?:/(?i:boot)|/systemd|/Linux)?|loader(?:/keys)?)$", _DIR_TIMES | {"extra"}, ESP_BOOTCTL_WHY),
+                (rf"^{esp}/EFI/(?:(?i:boot/boot(?:x64|aa64|ia32)\.efi)|systemd/systemd-boot(?:x64|aa64|ia32)\.efi)$", _WRITTEN, ESP_BOOTCTL_WHY),
+                (rf"^{esp}/loader/random-seed$", _WRITTEN, "bootctl install writes a new random seed on the ESP")]
+    return out
+
+
+# The packages' own files that grub-install copies into /boot/grub, by their
+# name there; what it makes there itself; and the EFI binaries it, bootctl and
+# load copy to the ESP (shim, the signed GRUB, systemd-boot).
+GRUB_PACKAGED = re.compile(r"^(?:usr|(?:nix|gnu)/store/[^/]+)/(?:share|lib(?:64|exec)?)/(?:grub2?/(?:(" + GRUB_PLATFORM + r"/[^/]+|themes/starfield/[^/]+)|(unicode\.pf2))"
+                           r"|locale[^/]*/([^/]+)/LC_MESSAGES/grub2?\.mo)$")
+GRUB_MADE = re.compile(r"^" + GRUB_PLATFORM + r"/(?:core\.(?:img|efi)|grub\.efi|load\.cfg)$")
+EFI_PACKAGED = re.compile(r"(?i)^(?:(?:usr|(?:nix|gnu)/store)/(?:.*/)?[^/]+\.(?:efi|csv)[^/]*|boot/grub2?/[^/]+-efi/(?:core|grub)\.efi)$")
+
+
+def boot_copies(rec):
+    """What the boot tools copy, in the record REC: {name below /boot/grub:
+    its packages' sha256s}, and the same of the EFI binaries, by their names
+    in lower case (core.efi by its platform's directory too)."""
+    grub, efi = {}, {}
+    for p, e in rec.items():
+        if e.get("type") != "file":
+            continue
+        m = GRUB_PACKAGED.match(p)
+        if m:
+            grub.setdefault(m.group(1) or (f"fonts/{m.group(2)}" if m.group(2) else f"locale/{m.group(3)}.mo"), set()).add(e.get("sha256"))
+        elif e.get("size") and EFI_PACKAGED.match(p):
+            efi.setdefault("/".join(p.lower().split("/")[-2 if p.startswith("boot/") else -1:]), set()).add(e.get("sha256"))
+    return grub, efi
+
+
+def loader_bytes(kind, arch, efi):
+    """The sha256s the boot tools may give the loader KIND + ARCH + ".efi"
+    (shimx64.efi, systemd-bootaa64.efi) on the ESP, of boot_copies' EFI: its
+    own package's, the signed one's alone where there is one, as Debian's and
+    Ubuntu's grub-install and bootctl take it.  GRUB with no signed one is
+    the core.efi that grub-install made, beside an old shim too."""
+    own = [n for n in efi if n.startswith(f"{kind}{arch}.")]
+    signed = [n for n in own if "signed" in n]
+    if kind == "grub" and not signed:
+        own = [f"{({'x64': 'x86_64', 'aa64': 'arm64', 'ia32': 'i386'})[arch]}-efi/{f}.efi" for f in ("core", "grub")]
+    return set().union(*(efi.get(n, ()) for n in signed or own))
+
+
+def ubuntu_csv(arch, e, efi):
+    """Whether the record E can be the BOOT*.CSV of Ubuntu's grub-install
+    (its shim package alone has shim*.efi.signed.latest).  Debian's copies
+    the package's; Ubuntu's writes "shimx64.efi,NAME,,This is the boot entry
+    for NAME" in UTF-16, NAME being GRUB_DISTRIBUTOR's value of the day, so
+    a source renamed since its last grub-install gets other bytes.  No
+    record says NAME: the text's size, for one of 1 to 64 characters, is
+    what can be held (the other architectures' shim*.efi makes another)."""
+    name, rest = divmod((e.get("size") or 0) - 2 * len(f"shim{arch}.efi,,,This is the boot entry for \n"), 4)
+    return f"shim{arch}.efi.signed.latest" in efi and not rest and 1 <= name <= 64
+
+
+def loader_holds(p, before, after, efi):
+    """Whether the loader P on the ESP has in AFTER the bytes of what its
+    name says (loader_bytes, from boot_copies(AFTER)'s EFI).  EFI/BOOT's
+    boot*.efi is systemd-boot's copy where bootctl installs it; with GRUB it
+    is shim, or GRUB itself where the source's was (Linux Lite's and Sparky's
+    installer copies GRUB there, their shim in its own directory) or where
+    grub-install lacks shim or a signed GRUB (Kali, Arch)."""
+    name, sha = p.rsplit("/", 1)[1].lower(), (after.get(p) or {}).get("sha256")
+    m = re.match(r"(.+?)(x64|aa64|ia32)\.efi$", name)
+    if not m:   # BOOTX64.CSV
+        return sha in efi.get(name, ()) or ubuntu_csv(name[4:-4], after.get(p) or {}, efi)
+    kind, arch = m.groups()
+    if kind != "boot":
+        return sha in loader_bytes(kind, arch, efi)
+    there = {(x.group(3), e.get("sha256")) for q, e in before.items() for x in [ESP_LOADER.match(q)] if x and p.startswith(f"{x.group(1)}/EFI/")}
+    kinds = {k for k, _ in there}
+    if "grub" in kinds:
+        kinds.add("shim")
+        if ("grub", (before.get(p) or {}).get("sha256")) not in there and all(
+                any(n.startswith(f"{k}{arch}.") and "signed" in n for n in efi) for k in ("shim", "grub")):
+            kinds.remove("grub")
+    return any(sha in loader_bytes(k, arch, efi) for k in kinds)
+
+
+def selinux_type(e):
+    """The type in the SELinux label of the record E (fsmeta.py's hex), or None."""
+    try:
+        return bytes.fromhex((e.get("xattrs") or {}).get("security.selinux") or "").rstrip(b"\0").decode().split(":")[2]
+    except (IndexError, TypeError, ValueError):
+        return None
+
+
+def boot_stage_holds(kind, p, before, after, copies):
+    """Whether P, whose difference KIND a BOOT_STAGE rule excuses, is in the
+    restored record AFTER as the tool named there leaves it (script audit
+    issue 12); COPIES() is boot_copies(AFTER).  Its mode and owner no rule
+    excuses.  Asked of /boot and the ESPs only."""
+    if not re.match(r"(boot|efi)(/|$)", p):
+        return True
+    b, a = before.get(p) or {}, after.get(p) or {}
+    if kind == "selinux":
+        # setfiles gives the policy's type (never none, or unlabeled_t); a
+        # tool that wrote the file again, the source's type, another user.
+        t = selinux_type(a)
+        return t in ("boot_t", "system_map_t") or t not in (None, "unlabeled_t") and t == selinux_type(b)
+    if kind not in ("content", "extra", "missing"):
+        return True
+    if kind == "extra" and ((a.get("uid"), a.get("gid")) != (0, 0) or a.get("type") != "symlink" and a.get("mode", 0) & 0o022
+                            or selinux_type(after.get(p.rpartition("/")[0]) or {}) and selinux_type(a) in (None, "unlabeled_t")):
+        return False
+    if a.get("type") == "dir":
+        return True
+    name = re.sub(r"^boot/grub2?/", "", p)
+    if name == "grub-btrfs.cfg":
+        return "etc/grub.d/41_snapshots-btrfs" in after
+    if name == "install.sh":
+        return "boot/grub2/i386-pc" in before
+    if kind == "missing":
+        # A module or a translation the restored system's GRUB package has no
+        # more (its platform's others are there).
+        plat = name.split("/")[0] + "/"
+        return not GRUB_MADE.match(name) and name not in copies()[0] and (plat == "locale/" or any(n.startswith(plat) for n in copies()[0]))
+    if re.match(r"(fonts|locale|themes|" + GRUB_PLATFORM + r")/", name) and not GRUB_MADE.match(name):
+        return a.get("sha256") in copies()[0].get(name, ())
+    m = re.match(r"boot/efi/EFI/Pop_OS-[^/]+/(initrd\.img|vmlinuz)", p)
+    if m:
+        return any(e.get("sha256") == a.get("sha256") for q, e in after.items() if q.startswith(f"boot/{m.group(1)}-"))
+    if "nix/store" in before or "gnu/store" in before:   # (esp_stage's, with --drifted)
+        return a.get("size") == b.get("size") if not re.search(r"(?i)/EFI/BOOT/", p) else any(
+            e.get("sha256") == a.get("sha256") for q, e in after.items() if q != p and ESP_LOADER.match(q))
+    if re.search(r"/EFI/(?!Linux/)[^/]+/[^/]+\.(?i:efi|csv)$", p):
+        return loader_holds(p, before, after, copies()[1])
+    return True
+
+
 # A rEFInd source (PikaOS: EFI/refind, or "BOOTX64 mode"'s EFI/BOOT alone),
 # and what load must leave as the restore made it there.
 REFIND_SOURCE = r"(?i)^boot/(refind_linux\.conf|efi/EFI/[^/]+/refind(_x64\.efi|\.conf))$"
@@ -508,8 +889,8 @@ SOLUS_GLOBS = ((r"^boot/EFI/com\.solus-project/kernel-com\.solus-project\.[^/]+$
 # remakes only /boot/grub2/grub.cfg, then the NVRAM entry.  So every file in
 # EFI/opensuse (SUSE's signed shim, GRUB and MokManager, boot.csv) and in
 # the fallback EFI/boot must be byte for byte the source's: no ESP rule
-# excuses them.  The grub.cfg stub there is the one exception: like
-# /boot/grub2/grub.cfg it may change (BOOT_STAGE's rule for it).
+# excuses them.  The grub.cfg stub there changes only with --reformat
+# (REFORMAT_FILES).
 # EFI/opensuse's shim, GRUB and MokManager and EFI/boot/bootx64.efi must be
 # in the source's record.  (A transactional source, MicroOS, has its own
 # rules: TU_STAGE excuses nothing there.)
@@ -835,6 +1216,42 @@ def gnomeos_swap_why(k, a, b):
             "gnome-os.md, GN6), so its size is each boot's own; judge.py fs holds the restored file to the source's bytes")
 
 
+# OpenRC's udev-trigger (Gentoo's; Artix carries it to dinit as
+# /usr/lib/dinit/udev-trigger) writes /run/udev/rules.d/61-dev-root-link.rules
+# at each boot, a SYMLINK+="root" for the device / is on, after udevd has
+# started, and then runs `udevadm trigger` with no `udevadm control --reload`.
+# udevd (systemd 262's udev-manager.c, manager_reload) looks for changed rules
+# at most every 3 s, when it starts on queued events: an event that reached it
+# less than 3 s before the file was written leaves the trigger's events on
+# the old rules, and that boot has no /dev/root.  HoltTest2 artix-dinit
+# t2h-20261214T1426-4f5b clementi: the source's boot had it, the restored
+# boot (the same files: fsmeta 0 differences) lacked it; both boots of the
+# cell's two earlier runs had it.  load writes nothing under /run, and what
+# / is mounted from is compared in storage.mounts.
+DEV_ROOT_LINKS = re.compile(r"^(storage\..+)\.links\.\d+$")
+
+
+def dev_root_link_why(k, a, b):
+    """The dumps' form: why field K of the flattened dumps A (source) and B
+    (restored) may differ, when it is a links entry of the device mounted at
+    / in both and the two link lists differ by /dev/root alone, which one
+    boot's udev made and the other's didn't (DEV_ROOT_LINKS's comment); None
+    otherwise."""
+    m = DEV_ROOT_LINKS.match(k)
+    if not m:
+        return None
+    p = m.group(1)
+    if not all("/" in [v for x, v in d.items() if re.fullmatch(re.escape(p) + r"\.mounted_at\.\d+", x)] for d in (a, b)):
+        return None
+    la, lb = ([v for x, v in d.items() if re.fullmatch(re.escape(p) + r"\.links\.\d+", x)] for d in (a, b))
+    if ("/dev/root" in la) == ("/dev/root" in lb):
+        return None
+    if sorted(x for x in la if x != "/dev/root") != sorted(x for x in lb if x != "/dev/root"):
+        return None
+    return ("/dev/root is udev's link from a rule OpenRC's udev-trigger (Artix's dinit too) writes under /run at each boot, "
+            "racing udevd's 3-second rules check: one boot of the same files had it, the other didn't; nothing load restores")
+
+
 # A GNOME OS boot's state, as ht1.sh's GNOMEOS_STATE prints it: one "KEY
 # VALUE" line each, IMAGE_VERSION (/usr/lib/os-release), /usr's slot (its
 # dm-verity device's slaves, "GPTNAME=PARTUUID" each, sorted), the command
@@ -1136,6 +1553,476 @@ def judge_gnomeos(args):
     sys.exit(f"judge.py: no such form {what}")
 
 
+# A SteamOS 3 source (docs/design/steamos.md, S7): vm-mount's tree is the
+# booted slot's rootfs at /, its var at var, its efi at efi, the ESP at esp,
+# home at home, and the other slot's three at var/mnt, var/mnt/var and
+# var/mnt/efi.  The rules are bs1-manifest's STEAMOS_* (BackShot1's), as
+# regular expressions; judge-test.py holds the two to one another.
+#   - STEAMOS_KEPT: both rootfs trees whole (steamos_strict there: all but
+#     var/, home/, efi/ and esp/, and under var/mnt/ all but var/ and efi/),
+#     each efi's GRUB and partsets, and steamcl, its fallback copy, its
+#     version and its flag files on the ESP (vfat: case aside).  Nothing
+#     excuses a difference there but btrfs's own no-compress mark
+#     (steamos_flags_why), and what judge_fs excuses of every archiver (a
+#     socket, a link no archiver remakes): that is the test that load
+#     regenerated nothing (no initramfs, grub-install, update-grub or chroot).
+#   - STEAMOS_EXPECTED: all else that may differ, the rest of var, home, efi
+#     and esp being held to the source's record too.  The record is made
+#     before the restored disk boots, so bs1-manifest's per-boot churn (its
+#     STEAMOS_EXPECTED, STEAMOS_CONF_KEYS) has no place here: only what load
+#     itself writes, its STEAMOS_ADDED.
+#   - the /etc overlays' trusted.overlay.origin, which load rewrites to the
+#     restored lower's file handles: judged by what each names in its own
+#     tree, not excused (steamos_origins_judge).
+#   - STEAMOS_REQUIRED and STEAMOS_GLOBS: what the source's record must have,
+#     so that a tree mounted without a slot or an ESP can't pass.
+STEAMOS_SOURCE = "usr/lib/steamos-atomupd/client.conf"
+STEAMOS_KEPT = (r"^(?!(var|home|efi|esp)(/|$))"
+                r"|^var/mnt(?!/(var|efi)(/|$))(/|$)"
+                r"|^(var/mnt/)?efi/(?i:EFI/steamos/(grubx64\.efi|grub\.cfg)|SteamOS/partsets/.+)$"
+                r"|^esp/(?i:efi/boot/bootx64\.efi|efi/steamos/(steamcl\.efi|steamcl-(version|restricted|verbose|menu|nvram-debug)))$")
+STEAMOS_EXPECTED = [
+    (r"^home/\.steamos/offload/var/log/bko-holt(/[^/]+)?$", {"extra"},
+     "load's own log (/var/log/bko-holt): /var/log is home's .steamos/offload/var/log on SteamOS"),
+    (r"^home/\.steamos/offload/var/log$", {"mtime (dirs)", "atime (dirs)"}, "load makes its log's directory there"),
+]
+STEAMOS_REQUIRED = (STEAMOS_SOURCE, "var/mnt/" + STEAMOS_SOURCE)
+# (A regex, case aside where vfat's, and what it is called in the report.)
+STEAMOS_GLOBS = tuple((r, name) for top in ("", "var/mnt/") for r, name in (
+    (rf"^{top}boot/vmlinuz-[^/]+$", f"{top}boot/vmlinuz-*"),
+    (rf"^{top}boot/initramfs-[^/]+\.img$", f"{top}boot/initramfs-*.img"),
+    (rf"^{top}efi/(?i:EFI/steamos/grubx64\.efi)$", f"{top}efi/EFI/steamos/grubx64.efi"),
+    (rf"^{top}efi/(?i:EFI/steamos/grub\.cfg)$", f"{top}efi/EFI/steamos/grub.cfg"),
+    *((rf"^{top}efi/(?i:SteamOS/partsets/{p})$", f"{top}efi/SteamOS/partsets/{p}") for p in ("all", "self", "other", "shared", "A", "B")))) + (
+    (r"^esp/(?i:efi/steamos/steamcl\.efi)$", "esp/efi/steamos/steamcl.efi"),
+    (r"^esp/(?i:efi/boot/bootx64\.efi)$", "esp/efi/boot/bootx64.efi"),
+    (r"^esp/(?i:SteamOS/conf/A\.conf)$", "esp/SteamOS/conf/A.conf"),
+    (r"^esp/(?i:SteamOS/conf/B\.conf)$", "esp/SteamOS/conf/B.conf"))
+STEAMOS_ORIGIN = "trusted.overlay.origin"
+
+
+def steamos_is(before):
+    """Whether the record BEFORE is of a SteamOS 3 tree (STEAMOS_SOURCE)."""
+    return before.get(STEAMOS_SOURCE, {}).get("type") == "file"
+
+
+def steamos_flags_why(kind, p, before, after):
+    """Why the inode flags of P, a file of a SteamOS rootfs, may differ: its
+    records BEFORE and AFTER show btrfs's no-compress mark (m, FS_NOCOMP_FL)
+    on one side and c (FS_COMPR_FL) on the other, no other flag, and the
+    same btrfs.compression property.  None for anything else.  The kernel
+    (btrfs_inode_flags_to_fsflags) shows m in c's place, and sets it itself
+    on a file whose data didn't compress, unless compress-force is on: Valve's
+    images have it on 609 files of both slots (firmware already zstd's), all
+    with the property, and load writes both rootfs with compress-force=zstd."""
+    b, a = before.get(p) or {}, after.get(p) or {}
+    prop = (b.get("xattrs") or {}).get("btrfs.compression")
+    if kind != "inode flags" or not (b.get("type") == a.get("type") == "file" and b.get("btrfs") and a.get("btrfs")):
+        return None
+    if not prop or prop != (a.get("xattrs") or {}).get("btrfs.compression"):
+        return None
+    if {x.get("flags", 0) & ~0x1000 for x in (b, a)} != {0x400, 0x4}:
+        return None
+    return ("btrfs's own no-compress mark, shown in place of c: its heuristic sets it where data didn't compress, and load writes both rootfs "
+            "with compress-force=zstd, which sets none; the file's compression property is the same")
+
+
+def steamos_missing(before):
+    """What a SteamOS source's record lacks of STEAMOS_REQUIRED and
+    STEAMOS_GLOBS, and of each slot's manifest (its /etc one, a file or a
+    link to it)."""
+    out = [p for p in STEAMOS_REQUIRED if before.get(p, {}).get("type") != "file"]
+    out += [p for p in ("etc/steamos-atomupd/manifest.json", "var/mnt/etc/steamos-atomupd/manifest.json")
+            if before.get(p, {}).get("type") not in ("file", "symlink")]
+    return out + [name for r, name in STEAMOS_GLOBS if not any(re.search(r, p) and m.get("type") == "file" for p, m in before.items())]
+
+
+@functools.cache
+def bs1_manifest():
+    """BackShot1's bs1-manifest as a module (testvm/realworld/backshot1/, a
+    script with no .py): its overlay origin marks and their rules, which
+    load's own checks were reviewed against (docs/design/steamos.md)."""
+    import importlib.machinery
+    import importlib.util
+    import os
+    p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "realworld", "backshot1", "bs1-manifest")
+    loader = importlib.machinery.SourceFileLoader("bs1_manifest", os.path.normpath(p))
+    m = importlib.util.module_from_spec(importlib.util.spec_from_loader("bs1_manifest", loader))
+    keep, sys.dont_write_bytecode = sys.dont_write_bytecode, True   # (no bs1-manifestc beside it)
+    try:
+        loader.exec_module(m)
+    finally:
+        sys.dont_write_bytecode = keep
+    return m
+
+
+def steamos_origins(tree, layout=None):
+    """{path: [origin in hex, its mark]} for both slots' /etc upper roots and
+    every entry below them with a trusted.overlay.origin in TREE (vm-mount's,
+    read as root): what it names there (bs1-manifest's ovl_origin_mark and
+    ovl_entry_mark; LAYOUT, the source's dump, tells an entry copied up after
+    the dump from one it saw).  An upper root with none: ["", "none"]."""
+    import os
+    bm = bs1_manifest()
+    ctx = bm.OvlCtx(bm.ovl_layout_pairs(layout), bm.ovl_layout_seen(layout))
+
+    def value(p):
+        try:
+            return os.getxattr(p, STEAMOS_ORIGIN, follow_symlinks=False).hex()
+        except OSError:
+            return ""
+
+    def fail(e):
+        raise e
+    out = {}
+    for top, lower in bm.STEAMOS_UPPER_ROOTS.items():
+        root, etc = os.path.join(tree, top), os.path.join(tree, lower)
+        if not os.path.isdir(root) or not os.path.isdir(etc):
+            raise ValueError(f"no {top if not os.path.isdir(root) else lower} in {tree}")
+        out[top] = [value(root), bm.ovl_origin_mark(root, etc, etc)]
+        for d, dirs, files in os.walk(root, onerror=fail):
+            for n in dirs + files:
+                p = os.path.join(d, n)
+                v = value(p)
+                if v:
+                    rel = os.path.relpath(p, tree)
+                    out[rel] = [v, bm.ovl_entry_mark(tree, rel, ctx) or "unmarked"]
+    return out
+
+
+def steamos_origins_judge(before, after, so, do):
+    """(bad, ok): the /etc overlays' origins, SO and DO steamos_origins's of
+    the source and the restored tree, BEFORE and AFTER their fsmeta records.
+    BAD: {path: why}; OK: {path: why}, the paths whose only trusted.*
+    difference may be that origin.  Every origin in either is judged, the
+    unchanged too (one kept byte for byte names another inode, or none, once
+    the restore has made them all anew):
+      - an upper root must name its own tree's lower /etc on both sides
+        (else the slot's overlay doesn't mount: ESTALE), or have no origin
+        on both;
+      - an entry must name its own lower file on both sides, load's rewrite
+        (bs1-manifest's steamos_origin_rewritten), or be one load had no
+        proof to rewrite by, kept, that names nothing now
+        (steamos_origin_kept), or have the same origin and mark.
+    The origins must also be the records', so that neither is of another
+    tree."""
+    bm = bs1_manifest()
+    roots = set(bm.STEAMOS_UPPER_ROOTS)
+    bad, ok = {}, {}
+
+    def row(v, mark):
+        pairs = "-" if not v else f"{STEAMOS_ORIGIN}={base64.b64encode(bytes.fromhex(v)).decode()}"
+        return [""] * 6 + [bm.with_mark(pairs, mark)]
+
+    def recorded(rec):
+        return {p: e["xattrs"][STEAMOS_ORIGIN] for p, e in rec.items()
+                if any(p == t or p.startswith(t + "/") for t in roots) and (e.get("xattrs") or {}).get(STEAMOS_ORIGIN)}
+    for who, o, rec in (("source", so, recorded(before)), ("restored", do, recorded(after))):
+        for p in sorted(roots - set(o)):
+            bad[p] = f"the {who} tree's origins have no such upper root"
+        for p in sorted(p for p in set(rec) | set(o) if rec.get(p, "") != (o.get(p) or [""])[0]):
+            bad.setdefault(p, f"its {who} origin isn't the {who} record's")
+    for p in sorted((set(so) | set(do)) - set(bad)):
+        if p not in so or p not in do:
+            bad[p] = f"an origin on the {'source' if p in so else 'restored tree'} alone"
+            continue
+        (va, ma), (vb, mb) = so[p], do[p]
+        if p in roots:
+            if ma == mb == "none":
+                ok[p] = "no origin, as on the source"
+            elif ma == mb and ma in bm.OVL_LOWER_MARKS:
+                ok[p] = "names the restored lower /etc, as the source's named its own (load's rewrite)"
+            else:
+                bad[p] = f"an upper root's origin: names {ma!r} on the source, {mb!r} restored"
+        elif (va, ma) == (vb, mb):
+            ok[p] = "the same origin, naming the same"
+        elif bm.steamos_origin_kept(p, row(va, ma), row(vb, mb)):
+            ok[p] = "kept, and names no inode now (the kernel's \"origin unknown\"): one the dump had no pair for"
+        elif bm.steamos_origin_rewritten(p, row(va, ma), row(vb, mb)):
+            ok[p] = "names its own restored lower file, as the source's did (load's rewrite)"
+        else:
+            bad[p] = f"names {ma!r} on the source, {mb!r} restored"
+    return bad, ok
+
+
+# Why a restored dump may have left a copied-up entry unpaired (holt's
+# ovlorigin.rs, Why::code) once the running system put another file in its
+# place: the new file came with another file's origin, or one whose lower
+# file or path isn't there.  The other codes (lookup-failed, other-uuid,
+# other-flags, not-ovl-fb) are a lower that can't be read or isn't the one
+# the origin names, or a damaged origin: no file's replacement gives them.
+STEAMOS_REPLACED_WHY = ("other-file", "no-lower-file", "other-type", "no-lower-path")
+# How many of the booted slot's paired entries the restored system may have
+# changed between its boot and its dump.  Three: the files cupsd rotates that
+# the guest's dump pairs (cups/classes.conf, printers.conf and
+# subscriptions.conf.O, of 17 entries; most others are directories, which
+# nothing replaces).  More is an overlay or a dump gone wrong.
+STEAMOS_CHANGED_MAX = 3
+
+
+def steamos_record(path):
+    """steamos-origins' record at PATH; None, said in a line, when it is
+    missing or isn't one (it then excuses nothing)."""
+    try:
+        rec = load_json(path)
+        if isinstance(rec, dict):
+            return rec
+        why = "not a JSON object"
+    except (OSError, ValueError, EOFError) as e:
+        why = str(e)
+    print(f"no record of the /etc overlays' origins, so it excuses nothing: {path}: {why}")
+    return None
+
+
+def steamos_record_row(rec, path=None):
+    """[origin in hex, its mark] in REC (steamos_origins' record, or None) of
+    PATH (a dump's etc_origins path, or its "hex:" form) below the booted
+    slot's /etc upper, or of that upper root itself; None when REC has none."""
+    import os
+    top = next(iter(bs1_manifest().STEAMOS_UPPER_ROOTS))
+    if path is not None and path.startswith("hex:"):
+        path = os.fsdecode(bytes.fromhex(path[len("hex:"):]))
+    return (rec or {}).get(top if path is None else f"{top}/{path}")
+
+
+def steamos_names_lower(row):
+    """Whether ROW (steamos_record_row's) has an origin that names its own lower file."""
+    return isinstance(row, list) and len(row) == 2 and bool(row[0]) and row[1] in bs1_manifest().OVL_LOWER_MARKS
+
+
+def steamos_stale(pairs, disk, preboot):
+    """Those of PAIRS ({path: origin}, the source's dump's for the booted
+    slot) that the source changed after its dump and the restore has as the
+    source's disk had them: DISK (steamos_origins' record of the source's
+    disk after its shutdown) has no origin there, or another, and PREBOOT
+    (the restored tree's before its first boot) has the same row, or none,
+    too.  Nothing unless both records can tell "no origin" from "not read":
+    each has the upper root's origin, naming its lower /etc, and DISK has at
+    least one pair as the dump does (so it is of that slot)."""
+    if not all(steamos_names_lower(steamos_record_row(r)) for r in (disk, preboot)):
+        return set()
+    rows = {p: steamos_record_row(disk, p) for p, o in pairs.items() if o}
+    has = {p: r[0] for p, r in rows.items() if isinstance(r, list) and len(r) == 2}
+    if not any(has[p] == pairs[p] for p in has):
+        return set()
+    return {p for p, r in rows.items() if (r is None or p in has and has[p] != pairs[p]) and r == steamos_record_row(preboot, p)}
+
+
+def steamos_dump_judge(src, dst, preboot=None, disk=None):
+    """(bad, notes): the two dumps' boot.steamos fields that can't be the
+    same, judged and taken out of both, the rest left for the comparison of
+    every field:
+      - the booted slot's boot record: boot-count and boot-time, and the time
+        in its comment, are each boot's (steamcl and bootconf boot-ok); its
+        words, boot-attempts, boot-other and the rest are compared, as is the
+        other slot's whole record, which no boot of this one writes;
+      - slots[].etc_handle and etc_origins[].origin: file handles of inodes
+        the restore made anew (judge.py fs judges what each names); the paths
+        and their lower paths must be the source's, but for entries the
+        booted slot copied up after the source's dump, and for paired ones of
+        the booted slot that are gone or replaced in the restored dump (left
+        unpaired there only for a STEAMOS_REPLACED_WHY):
+          - that the source changed after its dump, by DISK, its disk's
+            origins after its shutdown, and PREBOOT, the restored tree's
+            before its first boot (steamos_stale);
+          - that the restored system changed between its boot and its dump:
+            PREBOOT has them naming their own lower file.  At most
+            STEAMOS_CHANGED_MAX entries may have changed so, and not all;
+      - when the dump's walk started, and compsize's sizes (how the kernel's
+        zstd and the extents fell out as load wrote the rootfs, whose files
+        judge.py fs compares)."""
+    s, d = ((x.get("boot") or {}).get("steamos") for x in (src, dst))
+    if not isinstance(s, dict) or not isinstance(d, dict):
+        return [], []
+    bad, notes = [], []
+    me = s.get("self")
+    cs, cd = (((x.get("esp") or {}).get("confs") or {}).get(me) for x in (s, d))
+    if isinstance(cs, dict) and isinstance(cd, dict) and me == d.get("self"):
+        for k in ("boot-count", "boot-time"):
+            if cs.get(k) and cd.get(k) and cs[k] != cd[k]:
+                notes.append(f"{me}.conf's {k}: {cs[k]} -> {cd[k]}")
+                cs[k] = cd[k] = "(each boot's own)"
+        for c in (cs, cd):
+            if isinstance(c.get("comment"), str):
+                c["comment"] = re.sub(r"^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}\] ", "[TIME] ", c["comment"])
+
+    def slots(x):
+        return {y.get("slot"): y for y in x.get("slots") or [] if isinstance(y, dict)}
+
+    def paths(items, field):
+        return {str(i.get("path") or f"hex:{i.get('path_hex')}"): i.get(field) or i.get(f"{field}_hex") for i in items if isinstance(i, dict)}
+    for name in sorted(set(slots(s)) & set(slots(d)), key=str):
+        a, b = slots(s)[name], slots(d)[name]
+        for k in ("etc_handle", "etc_origins_walk_started"):
+            if a.get(k) and b.get(k) and a[k] != b[k]:
+                notes.append(f"slot {name}'s {k}, anew")
+                a[k] = b[k] = "(anew)"
+        ca, cb = a.get("compsize"), b.get("compsize")
+        if isinstance(ca, dict) and isinstance(cb, dict) and set(ca) == set(cb) and ca != cb:
+            notes.append(f"slot {name}'s compsize: {ca.get('disk_bytes')} -> {cb.get('disk_bytes')} bytes on disk, of {ca.get('referenced_bytes')} -> {cb.get('referenced_bytes')}")
+            a["compsize"] = b["compsize"] = "(how the extents fell out)"
+        la, lb = a.get("etc_origins"), b.get("etc_origins")
+        ua, ub = a.get("etc_origins_seen_unpaired"), b.get("etc_origins_seen_unpaired")
+        if not all(isinstance(x, list) for x in (la, lb, ua, ub)):
+            continue
+        pa, pb = paths(la, "lower"), paths(lb, "lower")
+        na, nb = paths(ua, "why"), paths(ub, "why")
+        changed = [p for p in sorted(pa) if pa[p] != pb.get(p)]
+        stale, since = [], []
+        if name == me == d.get("self"):
+            found = steamos_stale(paths(la, "origin"), disk, preboot)
+            may = [p for p in changed if p not in nb or nb[p] in STEAMOS_REPLACED_WHY]
+            stale = [p for p in may if p in found]
+            since = [p for p in may if p not in found and steamos_names_lower(steamos_record_row(preboot, p))]
+            # (The stale ones aside: the disks' records show those.)
+            n, of = len(changed) - len(stale), len(pa) - len(stale)
+            if since and (n > STEAMOS_CHANGED_MAX or n == of):
+                bad.append(f"slot {name}: {n} of {of} paired /etc entries gone or replaced, more than the restored system's own doing "
+                           f"(at most {STEAMOS_CHANGED_MAX}, and not all)")
+                since = []
+        if stale:
+            notes.append(f"slot {name}: {len(stale)} paired /etc entries the source changed after its dump (its disk's record), "
+                         f"restored as its disk had them: {', '.join(stale)}")
+        if since:
+            notes.append(f"slot {name}: {len(since)} paired /etc entries restored right (the record before the restored disk's first boot), "
+                         f"gone or replaced since by the restored system: {', '.join(since)}")
+        for p in sorted(set(pa) - set(since) - set(stale)):
+            if p not in pb:
+                bad.append(f"slot {name}: /etc's copied-up {p} was paired with its lower file on the source, and isn't restored"
+                           + (f" (it has an origin there, unpaired: {nb[p]})" if p in nb else ""))
+            elif pa[p] != pb[p]:
+                bad.append(f"slot {name}: /etc's copied-up {p}: its lower file {pa[p]} -> {pb[p]}")
+        new = sorted((set(pb) | set(nb)) - set(pa) - set(na))
+        if new and name == me:
+            notes.append(f"slot {name}: {len(new)} /etc entries copied up since the source's dump: {', '.join(new[:6])}")
+        elif new:
+            bad.append(f"slot {name}: {len(new)} /etc entries with an origin the source's dump hadn't, and it hasn't booted since: {', '.join(new[:6])}")
+        for p in sorted(set(na) - set(nb)):
+            bad.append(f"slot {name}: /etc's copied-up {p} had an origin with no pair on the source ({na[p]}), and is {'paired' if p in pb else 'gone'} restored")
+        notes.append(f"slot {name}: {len(pa) - len(since) - len(stale)} /etc origins paired with the source's lower files, as restored")
+        for x in (a, b):
+            for k in ("etc_origins", "etc_origins_seen_unpaired", "etc_origins_unpaired"):
+                x.pop(k, None)
+    return bad, notes
+
+
+# A SteamOS boot's state, as ht1.sh's STEAMOS_STATE prints it: one "KEY
+# VALUE" line each.  slot (bootconf's this-image), root (/'s GPT name and
+# PARTUUID), ro (its btrfs ro property), build (manifest.json's buildid,
+# version and variant), bko-slot (the guest's own mark in each slot's /etc),
+# boot-unit (the unit that marks the boot good, its Result), boot-attempts
+# (the slot's record on the ESP after it), cmdline, and "file:PATH SHA256" for
+# GRUB and the partsets on the slot's /efi and steamcl's files on /esp.  ht1.sh boots
+# the source's default slot, the other by `--reboot-other` and the default
+# again, then the restored disk the same way, each in one QEMU;
+# `judge.py steamos-boot` holds each restored boot to the source's of that slot.
+STEAMOS_BOOT_KEYS = ("slot", "root", "ro", "build", "bko-slot", "boot-unit", "boot-attempts", "cmdline")
+STEAMOS_BOOT_FILES = ("file:/efi/EFI/steamos/grub.cfg", "file:/efi/EFI/steamos/grubx64.efi", "file:/efi/SteamOS/partsets/all",
+                      "file:/efi/SteamOS/partsets/self", "file:/efi/SteamOS/partsets/other",
+                      "file:/esp/efi/steamos/steamcl.efi", "file:/esp/efi/boot/bootx64.efi")
+
+
+def steamos_state(text):
+    """A SteamOS boot's state (STEAMOS_STATE's lines) as KEY -> VALUE; the first of a key wins."""
+    out = {}
+    for line in text.splitlines():
+        k, _, v = line.partition(" ")
+        if k in STEAMOS_BOOT_KEYS or k.startswith("file:/"):
+            out.setdefault(k, v.strip())
+    return out
+
+
+def steamos_boot_bad(s, slot):
+    """What makes the state S no good boot of SLOT, whatever it is compared with."""
+    out = [f"{k}: missing" for k in STEAMOS_BOOT_KEYS if not s.get(k)]
+    out += [f"{k}: {s.get(k) or 'missing'}" for k in STEAMOS_BOOT_FILES if not re.fullmatch(r"[0-9a-f]{64}", s.get(k, ""))]
+    if s.get("slot") != slot:
+        out.append(f"this-image says {s.get('slot') or 'nothing'}, not {slot}")
+    if not re.fullmatch(rf"rootfs-{re.escape(slot)} [0-9a-f-]{{36}}", s.get("root", "")):
+        out.append(f"/ is on {s.get('root') or 'nothing'}, not rootfs-{slot}")
+    if s.get("ro") != "true":
+        out.append(f"/'s btrfs ro property is {s.get('ro') or 'unread'}, not true")
+    if not re.fullmatch(r"(holo|steamos)-boot\.service success", s.get("boot-unit", "")):
+        out.append(f"the boot wasn't marked good: {s.get('boot-unit') or 'no unit'}")
+    if s.get("boot-attempts") != "0":
+        out.append(f"boot-attempts is {s.get('boot-attempts') or 'unread'}, not 0")
+    if not re.fullmatch(r"[0-9][0-9.]* \S+ \S+", s.get("build", "")):
+        out.append(f"build {s.get('build') or 'unread'}: not a buildid, a version and a variant")
+    return out
+
+
+def steamos_slots(state):
+    """(the booted slot, the other) of STATE.  ValueError when it names none."""
+    s = state.get("slot", "")
+    if s not in ("A", "B"):
+        raise ValueError(f"no slot in the boot's state (this-image: {s or 'nothing'})")
+    return s, "B" if s == "A" else "A"
+
+
+def steamos_boot_diffs(src, dst, slot):
+    """What makes the restored boot DST (a state) not the source's boot SRC
+    of SLOT: each must be a good boot of SLOT, and every value the same."""
+    out = [f"the source's boot of {slot}: {b}" for b in steamos_boot_bad(src, slot)]
+    out += [f"the restored boot of {slot}: {b}" for b in steamos_boot_bad(dst, slot)]
+    for k in sorted(set(src) | set(dst), key=lambda k: (k.startswith("file:"), k)):
+        if src.get(k) != dst.get(k):
+            out.append(f"{k}: {src.get(k, '<absent>')!r} -> {dst.get(k, '<absent>')!r}")
+    return out
+
+
+def steamos_baseline(states):
+    """What is wrong with the source's boots STATES (slot -> state): each a
+    good boot of its slot, both slots there, and with a root, a build, a
+    /etc/bko-slot and a command line of its own (so that a restored boot of
+    one can't pass for the other), and one steamcl."""
+    out = [f"{slot}: {b}" for slot, s in sorted(states.items()) for b in steamos_boot_bad(s, slot)]
+    if sorted(states) != ["A", "B"]:
+        out.append(f"the source booted {' and '.join(sorted(states)) or 'nothing'}, not both A and B")
+        return out
+    a, b = states["A"], states["B"]
+    for k in ("root", "build", "bko-slot", "cmdline"):
+        if a.get(k) == b.get(k):
+            out.append(f"both slots have {k} {a.get(k)!r}")
+    for k in sorted(k for k in set(a) | set(b) if k.startswith("file:/esp/") and a.get(k) != b.get(k)):
+        out.append(f"{k}: {a.get(k, '<absent>')!r} in A's boot, {b.get(k, '<absent>')!r} in B's")
+    return out
+
+
+def judge_steamos(args):
+    """judge.py steamos-slots STATE | steamos-baseline SLOT=STATE... |
+    steamos-boot SOURCE_STATE RESTORED_STATE SLOT | steamos-origins TREE [SRC.json]."""
+    def read(p):
+        with open(p, errors="replace") as f:
+            return steamos_state(f.read())
+    what = args[0]
+    if what == "steamos-slots":
+        try:
+            print(*steamos_slots(read(args[1])))
+        except (ValueError, OSError) as e:
+            sys.exit(f"judge.py {what}: {e}")
+        sys.exit(0)
+    if what == "steamos-origins":
+        try:
+            json.dump(steamos_origins(args[1], load_json(args[2]) if len(args) > 2 else None), sys.stdout, indent=0, sort_keys=True)
+        except (ValueError, OSError) as e:
+            sys.exit(f"judge.py {what}: {e}")
+        print()
+        sys.exit(0)
+    if what == "steamos-baseline":
+        bad = steamos_baseline({a.split("=", 1)[0]: read(a.split("=", 1)[1]) for a in args[1:]})
+        for b in bad:
+            print(f"DIFF {b}")
+        print(f"{len(bad)} problems; {len(args) - 1} boots: " + ", ".join(a.split("=", 1)[0] for a in args[1:]))
+        sys.exit(1 if bad else 0)
+    if what == "steamos-boot":
+        bad = steamos_boot_diffs(read(args[1]), read(args[2]), args[3])
+        for b in bad:
+            print(f"DIFF {b}")
+        print(f"{len(bad)} differences; {args[3]}: " + ", ".join(STEAMOS_BOOT_KEYS) + ", GRUB, the partsets and steamcl")
+        sys.exit(1 if bad else 0)
+    sys.exit(f"judge.py: no such form {what}")
+
+
 def rawpart_rows(d):
     """A dump's raw partitions (GN3's storage.disks[].partitions[].raw_partition),
     by PARTUUID (lower case): (partition, GPT name, type, raw_partition)."""
@@ -1391,6 +2278,17 @@ SNAPCORE_SOURCE = "run/mnt/data/system-data/var/lib/snapd/modeenv"   # (load's s
 SNAPCORE_STAGE = [
     (r"^run/mnt/data/system-data/var/log/bko-holt(/|$)", _WRITTEN, "load's own log, copied in by the snapcore boot stage (Ubuntu Core's /var/log is ubuntu-data's system-data/var/log)"),
     (r"^run/mnt/data/system-data/var/log$", {"mtime (dirs)", "atime (dirs)"}, "system-data/var/log/bko-holt made"),
+]
+# A deepin 25 source (docs/design/deepin.md; load's deepin boot stage,
+# holt/src/load/deepin.rs): the stage regenerates nothing (kernels,
+# initramfs, grub.cfg, shim and GRUB come back as dumped) and writes only its
+# log, to /persistent/var/log/bko-holt (the running system's /var/log/bko-holt:
+# /var is /persistent/var bound there).  So no generic boot-stage rule
+# applies: what load writes is that log and the directory it is made in.
+DEEPIN_SOURCE = "persistent/ostree/data/status.list"   # (load's deepin::MARKER)
+DEEPIN_STAGE = [
+    (r"^persistent/var/log/bko-holt(/|$)", _WRITTEN, "load's own log, copied in by the deepin boot stage (deepin's /var is /persistent/var)"),
+    (r"^persistent/var/log$", {"mtime (dirs)", "atime (dirs)"}, "persistent/var/log/bko-holt made"),
 ]
 SNAPCORE_HELD = r"^run/mnt/(ubuntu-seed|ubuntu-boot)(/|$)|\.snap$|^run/mnt/data/system-data/var/lib/snapd/(modeenv|state\.json)$"
 SNAPCORE_REQUIRED = (SNAPCORE_SOURCE, "run/mnt/data/system-data/var/lib/snapd/state.json",
@@ -2081,6 +2979,77 @@ def dm_by_name(d):
     return d
 
 
+# A zvol's kernel name (zdN) or its partition's (zdNpM), bare or under /dev,
+# the whole of a string.
+ZD_NAME = re.compile(r"(/dev/)?(zd\d+)(?:p(\d+))?")
+# storage's records of a configuration file: their words are the file's, but
+# for the devices the dump found a line to name.
+CONF_FILES = ("fstab", "vfstab", "crypttab", "dmcrypt", "mdadm_conf")
+CONF_FOUND = ("resolves_to", "ambiguous")
+
+
+def zvol_names(d):
+    """{zdN: its dataset} of the dump's zvols (storage.disks), by udev's
+    /dev/zvol/DATASET link, as load finds them."""
+    out = {}
+    for x in (d.get("storage") or {}).get("disks") or []:
+        ds = next((v[len("/dev/zvol/"):] for v in x.get("links") or [] if isinstance(v, str) and v.startswith("/dev/zvol/")), None)
+        if ds and re.fullmatch(r"zd\d+", x.get("name") or ""):
+            out[x["name"]] = ds
+    return out
+
+
+def zvols_by_link(src, dst):
+    """A zvol's kernel number (zdN) is the order its pool's zvols came up in
+    at this import: it changes from one import of a pool to the next (R11-A,
+    2026-12-23: rpool/r11/thinafter was zd0 on the source, zd48 restored),
+    and load doesn't choose it.  So where the two dumps number their zvols
+    differently, a zvol is compared with the one of its dataset, by the
+    /dev/zvol/DATASET link: storage.disks has the zvols after the other
+    disks, first those both dumps have, in the order of their datasets, then
+    those only one has (each a DIFF); a zdN is called zvol:DATASET and
+    /dev/zdN /dev/zvol/DATASET wherever storage names it (a partition's
+    zdNpM: ...-partM; the words of CONF_FILES stay the file's), and its
+    device number is that name's.  Its by-diskseq link is main's to ignore,
+    as any disk's.  Which zvols there are, their sizes, block sizes and
+    contents, and what is on them, stay compared.  Changes SRC and DST; the
+    note, or None when their numbers agree or they share no zvol."""
+    ns, nd = zvol_names(src), zvol_names(dst)
+    both = set(ns.values()) & set(nd.values())
+    if ns == nd or not both:
+        return None
+    for d, names in ((src, ns), (dst, nd)):
+        def named(v):
+            m = ZD_NAME.fullmatch(v)
+            ds = names.get(m.group(2)) if m else None
+            if ds is None:
+                return v
+            return ("/dev/zvol/" if m.group(1) else "zvol:") + ds + (f"-part{m.group(3)}" if m.group(3) else "")
+
+        def walk(v, conf):
+            if isinstance(v, dict):
+                return {(k if conf else named(k)): walk(x, conf and k not in CONF_FOUND) for k, x in v.items()}
+            if isinstance(v, list):
+                return [walk(x, conf) for x in v]
+            return named(v) if isinstance(v, str) and not conf else v
+
+        def place(x):
+            ds = names.get(x.get("name"))
+            if ds in both:
+                return 1, ds
+            return (2, ds or x["name"]) if re.fullmatch(r"zd\d+", x.get("name") or "") else (0, "")
+
+        st = d["storage"]
+        st["disks"].sort(key=place)
+        for x in st["disks"]:
+            for y in [x] + (x.get("partitions") or []) if x.get("name") in names else []:
+                y["devno"] = f"<{named(y['name'])}'s>"
+        d["storage"] = {k: walk(x, k in CONF_FILES) for k, x in st.items()}
+    rs, rd = {v: k for k, v in ns.items()}, {v: k for k, v in nd.items()}
+    return ("zvols compared by their /dev/zvol links: their zdN differ ("
+            + ", ".join(f"{ds} {rs.get(ds, 'none')} -> {rd.get(ds, 'none')}" for ds in sorted(set(rs) | set(rd)) if rs.get(ds) != rd.get(ds)) + ")")
+
+
 def lvcreate_made(d):
     """The LVs load makes anew by lvcreate, which vgcfgrestore can't
     (docs/design/vanillaos.md, V3): each thin pool, its data and metadata
@@ -2106,6 +3075,68 @@ def lvcreate_made(d):
                 names.add((vg.get("name"), lv.get("name")))
                 uuids.add(lv.get("id"))
     return names, uuids
+
+
+# A volume group's own fields LVM rewrites with any commit, not the group's
+# layout: lvm_seqno_why's sign of a fitted group is any other one differing.
+LVM_COMMIT_FIELDS = re.compile(r"^(seqno|creation_host|physical_volumes\.\d+\.device_hint)$")
+
+
+def lvm_seqno_why(k, va, vb, src, plan, a, b):
+    """Why volume group N's seqno (K: storage.lvm.volume_groups.N.seqno) may
+    be VB on the restored system where the source's is VA, or None.  load
+    restores a group at the source's seqno (docs/design/layload.md, "LVM:
+    from metadata"): the restored /etc/lvm/backup is the source's, and a
+    group at another seqno makes the restored system's first LVM command
+    (its boot's autoactivation) archive it into /etc/lvm/archive and write
+    it anew, which BackShot1's manifest then shows.  Both dumps are made
+    after a boot, so LVM's boot-time writes are on both sides.  Load's
+    exceptions all land above the source's, never below:
+    - a group with a thin pool (in SRC, the dump load was given): lvcreate
+      commits a pool or a thin LV two or three times, so load keeps the
+      dump's seqno in its metadata file;
+    - with --fit (PLAN), a group the fit changed (load's Fit::vgs): the one
+      judge.py's own plan resizes, or any whose record differs in the dumps
+      but for LVM_COMMIT_FIELDS (a PV's size or extents, an LV's size or
+      segments, each held to the plan on its own);
+    - a source seqno too small for close's lvchanges (one commit each, for a
+      read-only LV and an ACTIVATION_SKIP LV): the file's seqno is at least
+      0, vgcfgrestore commits 1, so the group lands at 1 + those.
+    Not seen here: a resumed load (HT_RESUME, debug-only), whose second close
+    runs those lvchanges again."""
+    m = re.fullmatch(r"storage\.lvm\.volume_groups\.(\d+)\.seqno", k)
+    if not m:
+        return None
+    if va is None:
+        return "the source's dump records no seqno for the group: load's metadata file has nothing to keep"
+    if not (isinstance(va, int) and isinstance(vb, int)):
+        return None
+    v = int(m.group(1))
+    groups = ((src.get("storage") or {}).get("lvm") or {}).get("volume_groups") or []
+    if v >= len(groups):
+        return None
+    vg = groups[v]
+    lvs = vg.get("logical_volumes") or []
+    if vb > va and any(s.get("type") == "thin-pool" for lv in lvs for s in lv.get("segments") or []):
+        return ("a group with a thin pool: load keeps the dump's seqno in its metadata file (lvcreate commits a pool "
+                "or a thin LV two or three times), so it lands above the source's")
+    if vb > va and plan is not None:
+        at = f"storage.lvm.volume_groups.{v}."
+        changed = v in plan["vgs"] or any(
+            x.startswith(at) and not LVM_COMMIT_FIELDS.match(x[len(at):]) and a.get(x, ABSENT) != b.get(x, ABSENT)
+            for x in set(a) | set(b))
+        if changed:
+            return ("a group the fit changed: load keeps the dump's seqno in its metadata file (the restored "
+                    "/etc/lvm/backup describes the group before the fit), so it lands above the source's")
+    writes = 0
+    for lv in lvs:
+        flags = list(lv.get("status") or []) + list(lv.get("flags") or [])
+        writes += "ACTIVATION_SKIP" in flags
+        writes += lv.get("status") is not None and "WRITE" not in flags
+    if va < 1 + writes and vb == 1 + writes:
+        return (f"the source's seqno {va} is below vgcfgrestore's commit and close's {writes} lvchange(s) "
+                f"(read-only, ACTIVATION_SKIP), so the group lands at {1 + writes}")
+    return None
 
 
 # A dm device's LVM layer (dm.lv_layer, its dm UUID's suffix) that reads a
@@ -2340,7 +3371,7 @@ def root_alias_live(kind, p, before, after, diff, slots):
 
 
 def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, reforms=(), swaps=(), th_booted=False, th_grow=False, th_arch="x86_64", kdelinux=None,
-             gnomeos=False, eos_dump=(False, ())):
+             gnomeos=False, eos_dump=(False, ()), sos_origins=None, drifted=False):
     import importlib.util
     spec = importlib.util.spec_from_file_location("fsmeta", fsmeta_py)
     fsmeta = importlib.util.module_from_spec(spec)
@@ -2377,6 +3408,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     solus = any(re.search(SOLUS_SOURCE, p) for p in before)
     tu = any(re.search(TU_SOURCE, p) for p in before)
     snapcore = before.get(SNAPCORE_SOURCE, {}).get("type") == "file"
+    deepin = before.get(DEEPIN_SOURCE, {}).get("type") == "file"
     tinyhat = before.get(TINYHAT_SOURCE, {}).get("type") == "file"
     if (th_booted or th_grow) and not tinyhat:
         sys.exit(f"judge.py fs: --tinyhat-booted and --tinyhat-grow are for a Tiny Hat source, and {src_path} has no {TINYHAT_SOURCE}")
@@ -2397,7 +3429,13 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     eos = easyos_trees(before)
     eos_flags, eos_wrong, eos_reset = easyos_flags(before, after, eos, *eos_dump)
     own_stage = own_stage + easyos_stage(eos) + eos_flags
-    own_only = tinyhat or bool(eos)
+    # SteamOS (STEAMOS_SOURCE's comment): load regenerates nothing, so its
+    # own stage only, as theirs.
+    sos = steamos_is(before)
+    if sos_origins and not sos:
+        sys.exit(f"judge.py fs: --steamos-origins is for a SteamOS tree, and {src_path} has no {STEAMOS_SOURCE}")
+    own_stage = own_stage + (STEAMOS_EXPECTED if sos else [])
+    own_only = tinyhat or bool(eos) or sos
     real, allowed = {}, {}
     renewed = set()   # (Mageia's fallback copies of GRUB, with the new GRUB's bytes)
     if mageia:
@@ -2465,6 +3503,16 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     if gos:
         for p in gnomeos_missing(before):
             real.setdefault("not in the source's record (GNOME OS's shim, systemd-boot, a UKI, the marker and the staged raw images)", []).append(p)
+    sos_ok = {}
+    if sos:
+        for p in steamos_missing(before):
+            real.setdefault("not in the source's record (SteamOS's two slots, their GRUB, partsets, kernels and manifests, steamcl and its boot records)", []).append(p)
+        if sos_origins:
+            sos_bad, sos_ok = steamos_origins_judge(before, after, *sos_origins)
+            for p, w in sorted(sos_bad.items()):
+                real.setdefault(f"overlay origin ({w})", []).append(p)
+        else:
+            real.setdefault("not judged (what the /etc overlays' origins name: --steamos-origins)", []).append(STEAMOS_ORIGIN)
     if snapcore:
         for p in snapcore_missing(before):
             real.setdefault("not in the source's record (Ubuntu Core's seed, boot and snaps)", []).append(p)
@@ -2481,13 +3529,21 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     def is_kept(kind, q):
         return (refind and re.search(REFIND_KEPT, q)) or (anduin and re.search(ANDUINOS_KEPT, q)) or (abroot and re.search(ABROOT_KEPT, q)) \
             or (solus and re.search(SOLUS_KEPT, q)) or (kdelinux and re.search(KDELINUX_KEPT, q)) or (opensuse and re.search(OPENSUSE_KEPT, q)) or (zbm and re.search(ZBM_KEPT, q)) \
-            or (elilo and re.search(ELILO_KEPT, q) and q not in copies) \
+            or (elilo and re.search(ELILO_KEPT, q) and q not in copies) or (sos and re.search(STEAMOS_KEPT, q)) \
             or (gos and re.search(GNOMEOS_KEPT, q) and not (renamed and q == "boot/EFI/Linux" and kind in GNOMEOS_RENAMED[1])) \
             or (mageia and ((re.search(MAGEIA_KEPT, q) and q not in renewed) or (q == MAGEIA_GRUBENV and kind in MAGEIA_GRUBENV_HELD)))
 
+    # (The loaders load keeps: no rule for the ESP they are on.)
+    boot_stage = BOOT_STAGE + ([] if refind or anduin or abroot or solus or opensuse or elilo else esp_stage(before, drifted))
+    made = functools.lru_cache(None)(lambda: boot_copies(after))
+
     def stage_why(kind, q):
-        return next((w for r, kinds, w in own_stage + (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else [] if own_only else BOOT_STAGE)
-                     if kind in kinds and re.search(r, q)), None)
+        why = next((w for r, kinds, w in own_stage + (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else DEEPIN_STAGE if deepin else [])
+                    if kind in kinds and re.search(r, q)), None)
+        if why or tu or snapcore or deepin or own_only:
+            return why
+        why = next((w for r, kinds, w in boot_stage if kind in kinds and re.search(r, q)), None)
+        return why if why and boot_stage_holds(kind, q, before, after, made) else None
     alias_slots = set() if tu else root_alias_slots(before, after)
     for kind, paths in diff.items():
         for p in paths:
@@ -2500,7 +3556,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
                 # Load's cp and touch -r of the remade initrd; its bytes are judged above.
                 why = "load copies the remade /boot/initrd.gz over the ESP's (as eliloconfig does)" if kind in ("content", "mtime", "atime") else None
             elif not why and not kept:
-                why = next((w for r, kinds, w in (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else [] if own_only else BOOT_STAGE) if kind in kinds and re.search(r, p)), None)
+                why = stage_why(kind, p)
             if not why and not kept and not tu:
                 # The booted root seen again through its snapper slot
                 # (openSUSE's / is the subvolume .snapshots/N/snapshot, and
@@ -2513,6 +3569,13 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
                 lw = live and not is_kept(kind, live) and stage_why(kind, live)
                 if lw:
                     why = f"the booted root again at {p[:-len(live) - 1]}, its snapper slot (the same subvolume as /): {lw}"
+            if not why and sos:
+                why = steamos_flags_why(kind, p, before, after)
+            if not why and kind == "trusted-xattr" and p in sos_ok:
+                # (Noted once for each trusted.* that differs: the origin alone.)
+                bx, ax = before[p]["xattrs"], after[p]["xattrs"]
+                if all(n == STEAMOS_ORIGIN for n in set(bx) | set(ax) if n.startswith("trusted.") and bx.get(n) != ax.get(n)):
+                    why = f"trusted.overlay.origin, the overlay's file handle of a lower inode, all made anew by the restore: {sos_ok[p]}"
             if not why and kind == "missing" and before.get(p, {}).get("type") == "socket":
                 why = "a socket is made by whatever listens on it; no archiver restores one"
             if not why and new_uuids and any(re.search(r, p) for r in NEW_UUIDS_FILES) and kind in _WRITTEN:
@@ -2575,6 +3638,11 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
         print(f"GNOME OS kept: {len(held)} paths of the ESP at boot/ (shim, systemd-boot, the UKIs, loader/) held to the source's bytes; "
               f"{len(images)} staged raw images left out by load (their bytes judged on the dumps)"
               f"{'; UKIs renamed by their boot counters: ' + ', '.join(renamed) if renamed else ''}")
+    if sos:
+        held = [p for p in before if re.search(STEAMOS_KEPT, p)]
+        other = sum(1 for p in held if p == "var/mnt" or p.startswith("var/mnt/"))
+        print(f"SteamOS kept: {len(held)} paths held to the source's: both rootfs trees, each efi's GRUB and partsets ({len(held) - other} with the booted slot's and "
+              f"the ESP's steamcl, {other} the other slot's); {len(sos_ok)} /etc overlay origins name in the restored tree what they named in the source's")
     if opensuse:
         held = sorted(p for p in before if re.search(OPENSUSE_KEPT, p))
         print(f"openSUSE's shim and signed GRUB kept: {len(held)} paths of EFI/opensuse and EFI/boot held to the source's bytes: {', '.join(p.removeprefix('boot/efi/EFI/') for p in held)}")
@@ -2608,6 +3676,8 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     if snapcore:
         held = [p for p in before if re.search(SNAPCORE_HELD, p)]
         print(f"Ubuntu Core: no boot-stage excuse but load's log: {len(held)} paths of ubuntu-seed, ubuntu-boot, the .snaps, modeenv and state.json held to the source's")
+    if deepin:
+        print("deepin: no boot-stage excuse but load's log in /persistent/var/log/bko-holt: /boot, the ESP and the layers held to the source's")
     n = sum(len(v) for v in real.values())
     print(f"{n} differences, {sum(len(v) for v in allowed.values())} from the boot stage")
     sys.exit(1 if n else 0)
@@ -3567,6 +4637,17 @@ def reformat_expect(src, dst, reforms):
             ss["fstab"] = [e for e in ss["fstab"] if not (e.get("resolves_to") == dev and e.get("file") in folded)]
             entry.update(type=to, options=generic_options(entry.get("options")),
                          passno=(1 if mount == "/" else 2) if to == "ext4" else 0)
+            # A label cut to the new type's limit (reformat.rs new_label):
+            # rewrite.rs names the filesystem by its UUID where the spec
+            # named the old label (audit rewrite-2).
+            old_label = (holder or {}).get("content", {}).get("label")
+            limit = {"xfs": 12, "ext4": 16}.get(to)
+            spec = entry.get("spec") or ""
+            if isinstance(old_label, str) and limit and len(old_label.encode()) > limit and (
+                    spec in (f"LABEL={old_label}", f'LABEL="{old_label}"')
+                    or spec.startswith("/dev/disk/by-label/")):
+                entry["spec"] = f"UUID={uuid}"
+                notes.append(f"--reformat {mount}={to}: fstab names it by UUID={uuid}, its label {old_label!r} cut to {to}'s limit")
         # Slackware's mkinitrd (load's mkinitrd_replay, 8ff49dc): a reformat
         # of / remakes the initrd by the source's command with -f the new
         # type (added when it had none) and the old type's module in -m the
@@ -3773,7 +4854,8 @@ def reformat_expect(src, dst, reforms):
 # The fs form's --reformat: what load's rewrite of the restored system
 # writes (rewrite.rs's files), whatever the type.
 REFORMAT_FILES = (r"^etc/(fstab|kernel/cmdline|cmdline\.d/[^/]+|default/grub|default/limine|mkinitcpio\.conf|mkinitcpio\.conf\.d/[^/]+|systemd/system/[^/]+\.mount)$",
-                  r"^(boot/|efi/|boot/efi/)?(loader/entries/[^/]+\.conf|limine\.conf|EFI/[^/]+/limine\.conf|refind_linux\.conf|EFI/[^/]+/refind\.conf)$")
+                  r"^(boot/|efi/|boot/efi/)?(loader/entries/[^/]+\.conf|limine\.conf|EFI/[^/]+/limine\.conf|refind_linux\.conf|EFI/[^/]+/refind\.conf"
+                  r"|grub2?/grubenv|EFI/[^/]+/(grubenv|grub\.cfg))$")
 # btrfs's inode flags no other type keeps: no-copy-on-write (C), compress (c), no-compress.
 BTRFS_ONLY_FLAGS = 0x00800000 | 0x4 | 0x400
 # A snapper snapshot (and the root's own alias among them): left out of a
@@ -4393,7 +5475,206 @@ def judge_qubes_check(src_path, dst_path):
     sys.exit(1 if bad else 0)
 
 
+def cmdline_newline(src, dst):
+    """bko-holt before 6b752c0d kept /proc/cmdline's trailing newline: on
+    boot.cmdline.words's last word, the storage value picked from it
+    (resume_offset "N\\n") and boot.ostree.karg.  Trailing blanks under
+    boot.cmdline and boot.ostree are dropped on both sides.  What the
+    newline hid is filled in from the other side, only where it agrees: a
+    bare last word (`ro\\n`) older holt couldn't pick into storage, when the
+    other side's words have it and its storage holds it as ""; and an
+    ostree= karg older holt couldn't resolve (stateroot, booted_deployment
+    and that deployment's booted null or false), when the other side's
+    karg is the same.  The note, or None when neither dump had a newline."""
+    def rstrip(v):
+        if isinstance(v, str):
+            return v.rstrip()
+        if isinstance(v, list):
+            return [rstrip(x) for x in v]
+        if isinstance(v, dict):
+            return {k: rstrip(x) for k, x in v.items()}
+        return v
+    old = {}
+    for side, d in (("source", src), ("restored", dst)):
+        boot = d.get("boot")
+        for k in ("cmdline", "ostree") if isinstance(boot, dict) else ():
+            new = rstrip(boot.get(k))
+            if new != boot.get(k):
+                old[side, k] = boot[k]
+                boot[k] = new
+    if not old:
+        return None
+    filled = []
+    for (side, k), was in old.items():
+        mine, theirs = (src, dst) if side == "source" else (dst, src)
+        me, them = mine["boot"][k], (theirs.get("boot") or {}).get(k)
+        if not (isinstance(me, dict) and isinstance(them, dict)):
+            continue
+        if k == "cmdline":
+            words = was.get("words")
+            last = words[-1] if isinstance(words, list) and words and isinstance(words[-1], str) else ""
+            st, ts = me.get("storage"), them.get("storage")
+            w = last.rstrip()
+            if (w and w != last and "=" not in w and isinstance(st, dict) and w not in st
+                    and isinstance(ts, dict) and ts.get(w) == "" and w in (them.get("words") or [])):
+                st[w] = ""
+                filled.append(f"{side} boot.cmdline.storage.{w}")
+        elif (isinstance(was.get("karg"), str) and was["karg"] != me.get("karg") and me.get("karg") == them.get("karg")
+              and me.get("stateroot") is None and me.get("booted_deployment") is None
+              and them.get("stateroot") is not None and them.get("booted_deployment") is not None):
+            me["stateroot"], me["booted_deployment"] = them["stateroot"], them["booted_deployment"]
+            for dep in me.get("deployments") or []:
+                if isinstance(dep, dict) and dep.get("path") == them["booted_deployment"] and dep.get("booted") is False:
+                    dep["booted"] = True
+            filled.append(f"{side} boot.ostree's booted deployment")
+    return ("/proc/cmdline's trailing newline (older bko-holt's dump) dropped from the "
+            + " and ".join(sorted({f"{side} boot.{k}" for side, k in old}))
+            + (f"; filled in from the other dump: {', '.join(filled)}" if filled else ""))
+
+
+# Parrot OS 7's boot chain (docs/design/parrot.md, "bko-holt support"): the
+# key slots load makes where the source had 0 (the passphrase) and 1
+# (/crypto_keyfile.bin).  Load's cryptodisk path makes the container with a
+# temporary key in slot 0, adds the passphrase (slot 1, at the source's
+# first slot's iterations) and the key file (slot 2, luksAddKey's own
+# benchmark), then removes the temporary key (the reviewer's reading,
+# 2026-12-12).  Nothing reads the numbers (GRUB and cryptsetup try every
+# slot), but it is restore output that isn't the source's: the user decides
+# on it at the fsmeta/judge review, so other slot numbers (each key still in
+# a slot of its own, the two the only ones) and the key file's slot's
+# iterations are printed as KNOWN, never passed or failed silently.  The
+# passphrase's slot's iterations are the source's (load's
+# --pbkdf-force-iterations): a difference there is a DIFF.
+PARROT_EXPECTED_SLOTS = (("0", "1"), ("1", "2"))   # (passphrase, key file): the source's, load's
+
+
+def parrot_record(path):
+    """parrot-boot.sh's lines, and ht1.sh's prompt counts, as a dict."""
+    r = {"slots": {}, "opens": {}, "initrd": {}, "grubefi": set()}
+    with open(path, errors="replace") as f:
+        for line in f:
+            w = line.split()
+            if not w:
+                continue
+            k, rest = w[0], w[1:]
+            if k == "luks" and len(rest) >= 2:
+                r["luks"] = (rest[0], rest[1], rest[2] if len(rest) > 2 else "")
+            elif k == "slot" and len(rest) == 2:
+                r["slots"][rest[0]] = rest[1]
+            elif k == "opens" and len(rest) == 2:
+                r["opens"][rest[0]] = rest[1]
+            elif k == "initrd" and len(rest) == 4:
+                r["initrd"][rest[0]] = tuple(rest[1:])
+            elif k == "grubefi":
+                if rest[:2] == ["cryptomount", "-u"] and len(rest) == 3:
+                    r["grubefi"].add(rest[2].lower())
+            elif k in ("bootattr", "bootcompression", "esp"):
+                r[k] = " ".join(rest)
+            elif k in ("grub-prompts", "initramfs-prompts") and len(rest) == 1:
+                r[k] = rest[0]
+            elif k == "nvram":
+                r[k] = " ".join(rest)
+    return r
+
+
+def parrot_diffs(s, d):
+    """(DIFF lines, KNOWN lines, ok notes) for the restored record D against the source's S."""
+    bad, known, ok = [], [], []
+    sl, dl = s.get("luks"), d.get("luks")
+    if not sl or sl[1] == "none":
+        bad.append("the source's record has no LUKS container for /")
+        return bad, known, ok
+    if not dl or dl[1] != sl[1]:
+        bad.append(f"/'s LUKS container: {dl[1] if dl else 'none'}, the source's {sl[1]}")
+    elif dl[2] != "1":
+        bad.append(f"/'s LUKS container is LUKS{dl[2] or '?'}, not LUKS1 (GRUB's cryptodisk reads /boot through it)")
+    else:
+        ok.append(f"LUKS1 {dl[1]}")
+    # The slots: two, the passphrase's and the key file's, nothing else.
+    so, do = s["opens"], d["opens"]
+    for side, o, slots in (("source", so, s["slots"]), ("restored", do, d["slots"])):
+        for key in ("passphrase", "keyfile"):
+            if o.get(key, "none") == "none":
+                bad.append(f"the {side}'s {'passphrase' if key == 'passphrase' else '/crypto_keyfile.bin'} opens no key slot")
+        if len(slots) != 2:
+            bad.append(f"the {side} has {len(slots)} enabled key slots ({', '.join(sorted(slots)) or 'none'}), not 2")
+        elif set(slots) != {o.get("passphrase"), o.get("keyfile")}:
+            bad.append(f"the {side}'s enabled slots {', '.join(sorted(slots))} aren't the passphrase's ({o.get('passphrase')}) and the key file's ({o.get('keyfile')}): a temporary key left?")
+    if not bad:
+        sp, sk, dp, dk = so["passphrase"], so["keyfile"], do["passphrase"], do["keyfile"]
+        if (sp, sk) == (dp, dk):
+            ok.append(f"key slots as the source's (passphrase {dp}, key file {dk})")
+        else:
+            why = ("load's temporary key took slot 0 and was removed" if ((sp, sk), (dp, dk)) == PARROT_EXPECTED_SLOTS
+                   else "not the 1 and 2 load was read to make: look at load.log's cryptsetup lines")
+            known.append(f"key slot numbers: the source's passphrase in slot {sp} and /crypto_keyfile.bin in slot {sk}, "
+                         f"the restored disk's in {dp} and {dk} ({why})")
+        si, di = s["slots"][sp], d["slots"][dp]
+        if si != di:
+            bad.append(f"the passphrase's slot: {si} PBKDF2 iterations on the source, {di} restored (GRUB's cryptomount pays it at every boot)")
+        else:
+            ok.append(f"the passphrase's slot at the source's {di} iterations")
+        si, di = s["slots"][sk], d["slots"][dk]
+        if si != di:
+            known.append(f"the key file's slot: {si} PBKDF2 iterations on the source, {di} restored (load's luksAddKey benchmarks its own cost)")
+        else:
+            ok.append(f"the key file's slot at the source's {di} iterations")
+    # The initrds: the source's names, mode 600, each with the key file and crypttab.
+    si, di = s["initrd"], d["initrd"]
+    if sorted(si) != sorted(di) or not di:
+        bad.append(f"initrds: {', '.join(sorted(di)) or 'none'}, the source's {', '.join(sorted(si)) or 'none'}")
+    for name, (mode, kf, ct) in sorted(di.items()):
+        if (mode, kf, ct) != ("600", "keyfile=yes", "crypttab=yes"):
+            bad.append(f"{name}: mode {mode}, {kf}, {ct} (wanted 600 with crypto_keyfile.bin and etc/crypttab)")
+    if not any(b.startswith(("initrds:", "initrd.img-")) for b in bad):
+        ok.append(f"{len(di)} initrd(s) 600 with the key file and crypttab")
+    # /boot: NOCOW and no compression, as the source's (fsmeta's judge lets btrfs's m go).
+    for k, what in (("bootattr", "/boot's flags"), ("bootcompression", "/boot's btrfs compression property")):
+        if s.get(k) != d.get(k) or d.get(k) in (None, "", "unknown"):
+            bad.append(f"{what}: {d.get(k) or 'none'}, the source's {s.get(k) or 'none'}")
+    if s.get("bootattr") == d.get("bootattr") and d.get("bootattr"):
+        ok.append(f"/boot {d['bootattr']}, compression {d.get('bootcompression')}")
+    # GRUB's image opens the restored container itself.
+    for side, r in (("source", s), ("restored", d)):
+        u = (r.get("luks") or ("", ""))[1].lower()
+        if u not in r["grubefi"] and u.replace("-", "") not in r["grubefi"]:
+            bad.append(f"the {side}'s EFI/Parrot/grubx64.efi doesn't embed cryptomount -u {u or '?'} ({', '.join(sorted(r['grubefi'])) or 'none'})")
+    if s.get("esp") != d.get("esp"):
+        bad.append(f"the ESP's EFI/: {d.get('esp') or 'nothing'}, the source's {s.get('esp') or 'nothing'}")
+    # The firmware booted GRUB through NVRAM's Parrot entry (an HD() path to
+    # \EFI\Parrot\grubx64.efi), the same entry on both sides: the restored
+    # disk boots from a copy of the source's store, and there is no EFI/BOOT.
+    want = re.compile(r"^Boot[0-9A-F]{4}\*? Parrot\s.*HD\(.*EFI.Parrot.grubx64\.efi", re.I)
+    for side, r in (("source", s), ("restored", d)):
+        if not want.search(r.get("nvram", "")):
+            bad.append(f"the {side} didn't boot through NVRAM's Parrot entry for \\EFI\\Parrot\\grubx64.efi: {r.get('nvram') or 'no record'}")
+    if s.get("nvram") != d.get("nvram") and want.search(d.get("nvram", "")) and want.search(s.get("nvram", "")):
+        bad.append(f"the restored disk booted through {d.get('nvram')}, the source through {s.get('nvram')}")
+    elif want.search(d.get("nvram", "")):
+        ok.append("booted through NVRAM's Parrot entry")
+    # GRUB asks once; the initramfs never does (the key file opens /).
+    for side, r in (("source", s), ("restored", d)):
+        if r.get("grub-prompts") != "1" or r.get("initramfs-prompts") != "0":
+            bad.append(f"the {side}'s console: GRUB asked {r.get('grub-prompts', '?')} times (wanted 1), the initramfs {r.get('initramfs-prompts', '?')} (wanted 0)")
+    return bad, known, ok
+
+
+def judge_parrot(src_path, dst_path):
+    """A Parrot OS 7 restore's boot chain record against the source's (judge.py
+    parrot): DIFF lines fail; KNOWN lines (PARROT_KNOWN_SLOTS, the key file's
+    slot's cost) are printed for the user's review and don't."""
+    bad, known, ok = parrot_diffs(parrot_record(src_path), parrot_record(dst_path))
+    for b in bad:
+        print(f"DIFF {b}")
+    for k in known:
+        print(f"KNOWN {k}")
+    print(f"{len(bad)} differences, {len(known)} known; " + "; ".join(ok))
+    sys.exit(1 if bad else 0)
+
+
 def main():
+    if sys.argv[1] == "parrot":
+        judge_parrot(*sys.argv[2:4])
     if sys.argv[1] == "esp":
         judge_esp(sys.argv[2])
     if sys.argv[1] == "bes":
@@ -4410,6 +5691,8 @@ def main():
         judge_kdelinux(sys.argv[1:])
     if sys.argv[1].startswith("gnomeos-"):
         judge_gnomeos(sys.argv[1:])
+    if sys.argv[1].startswith("steamos-"):
+        judge_steamos(sys.argv[1:])
     if sys.argv[1] == "rawparts":
         judge_rawparts(*sys.argv[2:4])
     if sys.argv[1] == "fs":
@@ -4421,16 +5704,34 @@ def main():
                  reforms=reformat_args(rest), swaps=swap_files_of(swaps_dump),
                  th_booted="--tinyhat-booted" in rest, th_grow="--tinyhat-grow" in rest, th_arch=tinyhat_arch(th_dump),
                  kdelinux=rest[rest.index("--kdelinux") + 1] if "--kdelinux" in rest[:-1] else None,
-                 gnomeos="--gnomeos" in rest, eos_dump=easyos_dump(eos_dump))
+                 gnomeos="--gnomeos" in rest, eos_dump=easyos_dump(eos_dump), drifted="--drifted" in rest,
+                 sos_origins=tuple(load_json(p) for p in rest[rest.index("--steamos-origins") + 1:][:2]) if "--steamos-origins" in rest[:-2] else None)
     grow, fit, pct, plan_only = 0, None, None, None
     flags = set()
     reforms = []
-    while sys.argv[1] in ("--expect", "--new-uuids", "--removable", "--nvram-kept", "--disk-ports", "--grow", "--fit", "--fit-pct", "--fit-plan", "--reformat", "--fit-lv"):
+    preboot = disk = None
+# t2-only: bs2
+    if "--no-nvram" in sys.argv[1:-2]:   # (blank_nvram(): BackShot2's only)
+        sys.argv.remove("--no-nvram")
+        flags.add("--no-nvram")
+# t2-only-end
+# t2-only: luksunread
+    luks_made = []
+    while "--luks-defaults" in sys.argv[1:-3]:
+        i = sys.argv.index("--luks-defaults")
+        luks_made.append(sys.argv[i + 1])
+        del sys.argv[i:i + 2]
+# t2-only-end
+    while sys.argv[1] in ("--steamos-preboot", "--steamos-source", "--expect", "--new-uuids", "--removable", "--nvram-kept", "--disk-ports", "--grow", "--fit", "--fit-pct", "--fit-plan", "--reformat", "--fit-lv"):
         if sys.argv[1] in ("--expect", "--new-uuids", "--removable", "--nvram-kept", "--disk-ports", "--fit-lv"):
             flags.add(sys.argv.pop(1))
             continue
         if sys.argv[1] == "--reformat":
             reforms += reformat_args(sys.argv[1:3])
+        elif sys.argv[1] == "--steamos-preboot":
+            preboot = steamos_record(sys.argv[2])
+        elif sys.argv[1] == "--steamos-source":
+            disk = steamos_record(sys.argv[2])
         elif sys.argv[1] == "--grow":
             grow = int(sys.argv[2])
         elif sys.argv[1] == "--fit":
@@ -4455,12 +5756,20 @@ def main():
     src = btrfs_by_path(md_by_name(illumos_normalise(load_json(sys.argv[1]))))
     dst = btrfs_by_path(md_by_name(illumos_normalise(load_json(sys.argv[2]))))
     illumos_clones(src, dst)
+    nl = cmdline_newline(src, dst)
+    if nl:
+        print(nl)
     # The same device-mapper devices numbered in another order: by name.
     ns, nd = dm_names(src), dm_names(dst)
     if ns != nd and sorted(ns.values()) == sorted(nd.values()):
         src, dst = dm_by_name(src), dm_by_name(dst)
         print(f"device-mapper devices compared by name: their dm-N differ ({', '.join(f'{v} {k}' for k, v in sorted(ns.items()) if nd.get(k) != v)} on the source)")
+    # The same zvols numbered in another order: by their datasets.
+    zv = zvols_by_link(src, dst)
+    if zv:
+        print(zv)
     tu_bad, tu_notes = transactional_judge(src, dst)
+    so_bad, so_notes = steamos_dump_judge(src, dst, preboot, disk)
     rf_bad, rf_notes = reformat_expect(src, dst, reforms) if reforms else ([], [])
     made_src, made_uuid_src = lvcreate_made(src)
     made_dst, made_uuid_dst = lvcreate_made(dst)
@@ -4477,11 +5786,22 @@ def main():
         print("btrfs snapshots load made after the main restore, sharing their bases' extents, compared with their IDs here "
               "(a subvolume after each on the source was made first, by format; load's plan notes it): "
               + ", ".join(f"{p} {a} -> {b}" for p, a, b in shared_moved))
+# t2-only: bs2
+    bn = blank_nvram(src, dst) if "--no-nvram" in flags else None
+    if bn:
+        print(bn)
+# t2-only-end
     for d in (src, dst):
         if "--removable" in flags:
             drop_removable(d)
         if "--nvram-kept" in flags:
             nvram_kept(d)
+# t2-only: bs2
+            nvram_kept_text(d)
+# t2-only-end
+    fl = floppy_one_side(src, dst)
+    if fl:
+        print(fl)
     fb = fallback_boot(src, dst)
     if fb:
         print(fb)
@@ -4525,13 +5845,31 @@ def main():
             if k.endswith(".md.array_state") and v in ("active", "clean", "active-idle", "write-pending"):
                 m[k] = "clean (or active)"
     real, ignored = [], {}
+# t2-only: luksunread
+    luks_at = {at: dev for dev in luks_made for at in luks_contents(src, dev)}
+    for dev in luks_made:
+        if dev not in luks_at.values():
+            sys.exit(f"judge.py: --luks-defaults {dev}: the source has no LUKS2 container on {dev}")
+# t2-only-end
     port_moves = set()
     geli = geli_records(src)
+    luks_kept = {h.get("device") for h in ((src.get("storage") or {}).get("luks_headers") or []) if isinstance(h, dict)}
     for k in sorted(set(a) | set(b)):
         if a.get(k, "<absent>") == b.get(k, "<absent>"):
             continue
         kk = geli_key(k, geli)
         why = next((w for p, w in IGNORED + (EXPECT_IGNORED if "--expect" in flags else []) if re.search(p, kk)), None)
+# t2-only: luksunread
+        if not why and luks_at:
+            why = luks_defaults_why(k, luks_at)
+# t2-only-end
+        # A LUKS header's format_id (probe/luks.rs: a hash of the salt
+        # luksFormat wrote once) names the luksFormat that made it: load's
+        # makes another, so it is compared only for a header the source's
+        # dump kept (storage.luks_headers), which load puts back as it was.
+        fid = k[: -len(".content.format_id")] + ".name" if k.endswith(".content.format_id") else None
+        if not why and fid in a and a[fid] not in luks_kept:
+            why = "which luksFormat made a LUKS header (a hash of its salt, probe/luks.rs): load's luksFormat makes another; a header the dump kept comes back with the source's (compared)"
         # GELI's provsize is its consumer's size: it may differ where the
         # partition's own size does, which is compared (or allowed) itself.
         gh = next((h for h, r in geli if k in (r + ".provsize", r + ".provsize_bytes")), None)
@@ -4596,6 +5934,8 @@ def main():
             why = "a swap file's usable pages: about one fewer for each extent the restored file lies in (its blocks' layout, not restored)"
         if not why:
             why = gnomeos_swap_why(k, a, b)
+        if not why:
+            why = dev_root_link_why(k, a, b)
         if not why and k == "time.rtc_from" and (va, vb) == ("default", "/etc/adjtime") and a.get("time.rtc") == b.get("time.rtc") == "utc":
             why = ("the source was dumped running, before a first shutdown whose script's hwclock made /etc/adjtime (slackware15's); "
                    "the backup, read after it, holds the file (judge.py fs holds it to the source's); the clock stays UTC")
@@ -4610,6 +5950,9 @@ def main():
             port_moves.add(mv)
             why = ("by-path links name the disk's PCI address, the virtual machine's: tier 2's restored boot puts each disk "
                    "behind a PCIe root port of its own (vm-run --disk-ports), the source's was on pcie.0; nothing load restores")
+        # A volume group's seqno: the source's, but where load can't keep it.
+        if not why:
+            why = lvm_seqno_why(k, va, vb, src, plan, a, b)
         # Thin pools and their LVs, made anew by lvcreate (lvcreate_made).
         m = re.match(r"^(storage\.lvm\.volume_groups\.\d+)\.logical_volumes\.(\d+)\.(.+)$", k)
         if not why and m:
@@ -4645,6 +5988,11 @@ def main():
         print(f"DIFF transactional: {x}")
     for x in tu_notes:
         print(x)
+    for x in so_bad:
+        real.append("steamos")
+        print(f"DIFF steamos: {x}")
+    if so_notes:
+        print(f"SteamOS's own per boot and per restore: {'; '.join(so_notes)}")
     for x in rf_bad:
         real.append("reformat")
         print(f"DIFF reformat: {x}")

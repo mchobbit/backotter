@@ -16,7 +16,7 @@
 //! version tries nothing.
 
 use super::codes::{Note, NoteCode, Notes, Problem, ProblemCode};
-use super::commands::{self, Built};
+use super::commands::{self, Built, Cmd};
 use super::layout::Layout;
 use super::{Options, Stage, plan, shell_quote};
 use crate::json::Value;
@@ -75,6 +75,16 @@ const XFS_V4: Feature = Feature {
     lacks: Some("crc"),
 };
 
+/// An XFS with ASCII case-insensitive names (mkfs.xfs -n version=ci; its
+/// version_flags' asciici).  The option came with Linux 6.2 (every older
+/// one mounts it), and it's off in Debian's 6.19.
+const XFS_ASCII_CI: Feature = Feature {
+    name: "asciici",
+    since: (0, 0),
+    config: Some("CONFIG_XFS_SUPPORT_ASCII_CI"),
+    lacks: None,
+};
+
 /// What an XFS with crc always has besides: mkfs.xfs refuses one without.
 const XFS_V5: [&str; 3] = ["crc", "ftype", "lazysbcount"];
 
@@ -83,6 +93,7 @@ const FEATURES: [(&str, &[Feature]); 4] = [
     (
         "xfs",
         &[
+            XFS_ASCII_CI,
             XFS_V4,
             feature("metadir", 6, 13),
             feature("parent", 6, 10),
@@ -125,8 +136,9 @@ const DRIVERS: [&str; 8] = [
 
 /// What the image's filesystem is made without: what names the source's, and
 /// its size and what follows from it.  (A second XFS or btrfs of a UUID
-/// that's mounted wouldn't mount.)
-const LEFT_OUT: [&str; 22] = [
+/// that's mounted wouldn't mount.)  Nor an ext's errors behaviour: the trial
+/// mount of one that says panic would panic the rescue system at an error.
+const LEFT_OUT: [&str; 23] = [
     "uuid",
     "label",
     "blocks",
@@ -149,6 +161,7 @@ const LEFT_OUT: [&str; 22] = [
     "sections_per_zone",
     "grub_env_block",
     "reserved_blocks",
+    "errors_behavior",
 ];
 
 /// The memory the image and its tmpfs can take, and what must be free for it.
@@ -199,9 +212,9 @@ fn made(built: &Built) -> Vec<Made<'_>> {
             .stages
             .iter()
             .flat_map(|(_, cmds)| cmds)
-            .filter(|m| m.argv.first().is_some_and(|p| p == "mount"))
-            .filter(|m| m.argv.iter().any(|a| devs.contains(&a.as_str())))
-            .filter_map(|m| m.argv.last().map(String::as_str))
+            .filter_map(Cmd::mount_argv)
+            .filter(|m| m.iter().any(|a| devs.contains(&a.as_str())))
+            .filter_map(|m| m.last().map(String::as_str))
             .collect();
         if let (Some(ty), false) = (content.get("type").and_then(Value::as_str), dirs.is_empty()) {
             out.push(Made {
@@ -219,7 +232,11 @@ fn made(built: &Built) -> Vec<Made<'_>> {
 /// release (all of them when it can't be read): the newest first, those that
 /// depend on how it was built before them.
 fn doubtful(ty: &str, c: &Value, kernel: &str) -> Vec<&'static Feature> {
-    let have = super::readback::features(c);
+    let mut have = super::readback::features(c);
+    // XFS's asciici is a version bit, not a feature.
+    if ty == "xfs" && commands::xfs_ascii_ci(c) {
+        have.push(XFS_ASCII_CI.name.to_string());
+    }
     let release = super::reformat::kernel_version(kernel);
     let mut out: Vec<&Feature> = FEATURES
         .iter()
@@ -246,12 +263,16 @@ fn scratch(c: &Value, off: &[&Feature]) -> Value {
             .filter(|(k, _)| !(k == "encoding" && is_off("casefold")))
             .map(|(k, v)| {
                 let v = match v {
-                    Value::Arr(a) if k == "features" || k == "compat_ro_features" => Value::Arr(
-                        a.iter()
-                            .filter(|f| !f.as_str().is_some_and(is_off))
-                            .cloned()
-                            .collect(),
-                    ),
+                    Value::Arr(a)
+                        if k == "features" || k == "compat_ro_features" || k == "version_flags" =>
+                    {
+                        Value::Arr(
+                            a.iter()
+                                .filter(|f| !f.as_str().is_some_and(is_off))
+                                .cloned()
+                                .collect(),
+                        )
+                    }
                     v => v.clone(),
                 };
                 (k.clone(), v)
@@ -449,13 +470,16 @@ fn mounted(sys: &Sys, ty: &str, dirs: &[&str]) -> bool {
         .any(|m| m.fstype == ty && dirs.contains(&m.target.as_str()))
 }
 
+/// /proc/meminfo's MemAvailable, in KiB.
+pub(crate) fn available_kib(sys: &Sys) -> Option<u64> {
+    sys.read("/proc/meminfo")?
+        .lines()
+        .find_map(|l| l.strip_prefix("MemAvailable:"))
+        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+}
+
 fn enough_memory(sys: &Sys) -> bool {
-    sys.read("/proc/meminfo").is_none_or(|t| {
-        t.lines()
-            .find_map(|l| l.strip_prefix("MemAvailable:"))
-            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
-            .is_none_or(|kib| kib >= FREE_MIB * 1024)
-    })
+    available_kib(sys).is_none_or(|kib| kib >= FREE_MIB * 1024)
 }
 
 /// "metadir, parent".
@@ -788,6 +812,25 @@ mod tests {
             .collect()
     }
 
+    /// A mount run by `sh -c '...; exec "$@"' sh mount ...` (openKylin's
+    /// mount points the physical root lacks, load/ostree.rs
+    /// `ostree_absent_mount_cmds`) is a mount of what format made.
+    #[test]
+    fn a_guarded_mount_counts() {
+        let mut b = built(&pclos(), true);
+        let m = &mut b.stages[1].1[1];
+        let mut argv: Vec<String> = ["sh", "-c", "[ ! -e /x ] || exit 0; exec \"$@\"", "sh"]
+            .map(String::from)
+            .to_vec();
+        argv.append(&mut m.argv);
+        m.argv = argv;
+        let dirs: Vec<Vec<&str>> = made(&b).iter().map(|x| x.dirs.clone()).collect();
+        assert_eq!(dirs, [["/mnt/bko-target"]]);
+        // Another script is no mount.
+        b.stages[1].1[1].argv[2] = "exec \"$@\"; true".into();
+        assert!(made(&b).is_empty());
+    }
+
     #[test]
     fn what_a_kernel_need_not_have() {
         assert_eq!(doubts(DEB13, &pclos()), ["metadir"]);
@@ -830,14 +873,24 @@ mod tests {
                 "ext4" => commands::EXT_SETTABLE.contains(&n),
                 "f2fs" => commands::F2FS_SETTABLE.contains(&n),
                 "btrfs" => commands::BTRFS_FEATURES.iter().any(|(sb, _)| *sb == n),
+                // A version bit: -n version=ci.
+                _ if n == XFS_ASCII_CI.name => {
+                    let mut ci = xfs(&[]);
+                    ci.put("version_flags", vec!["asciici"]);
+                    let on = commands::mkfs_xfs("d", &ci, None).join(" ");
+                    let off = commands::mkfs_xfs("d", &xfs(&[]), None).join(" ");
+                    on == off.replace("parent=0", "parent=0,version=ci")
+                }
                 _ => {
                     let n = f
                         .iter()
                         .find(|f| f.name == n)
                         .and_then(|f| f.lacks)
                         .unwrap_or(n);
-                    let on = commands::mkfs_xfs("d", &xfs(&[n]), None).join(" ");
-                    let off = commands::mkfs_xfs("d", &xfs(&[]), None).join(" ");
+                    // With projid32bit, which a V4 XFS without it would
+                    // also name (projid32bit=0).
+                    let on = commands::mkfs_xfs("d", &xfs(&[n, "projid32bit"]), None).join(" ");
+                    let off = commands::mkfs_xfs("d", &xfs(&["projid32bit"]), None).join(" ");
                     on == off.replace(&format!("{n}=0"), &format!("{n}=1")) && on != off
                 }
             };
@@ -903,8 +956,10 @@ mod tests {
             .set("hash_seed", "h-h")
             .set("descriptor_size", 64u64)
             .set("reserved_gdt_blocks", 127u64)
+            .set("errors_behavior", "panic")
             .set("features", vec!["resize_inode", "extent", "casefold"])
             .build();
+        // Nor -e panic: the trial's mount mustn't panic the rescue system.
         let (argv, mib) = mkfs("ext4", &scratch(&ext4, &[&casefold(5, 2)])).unwrap();
         assert_eq!(
             argv.join(" "),
@@ -1377,6 +1432,56 @@ mod tests {
         }
     }
 
+    /// XFS's ASCII case-insensitive names (a version bit) are in doubt
+    /// whatever the release, ahead of the V4 format, and a kernel built
+    /// without CONFIG_XFS_SUPPORT_ASCII_CI (Debian's 6.19) is refused.
+    #[test]
+    fn ascii_ci_names() {
+        // RHEL 6's: V4, 16-bit project IDs, case-insensitive.
+        let mut c = v4();
+        c.put("features", vec!["lazysbcount", "attr2"]);
+        c.put(
+            "version_flags",
+            vec!["attr", "nlink", "asciici", "morebits"],
+        );
+        for kernel in ["3.10.0", DEB13, NEW, "custom"] {
+            assert_eq!(doubts(kernel, &c), ["asciici", "the V4 format"], "{kernel}");
+        }
+        let mut v5 = pclos();
+        v5.put("version_flags", vec!["asciici"]);
+        assert_eq!(doubts(NEW, &v5), ["asciici"]);
+        assert_eq!(doubts(DEB13, &v5), ["asciici", "metadir"]);
+        let line = |off: &[&Feature]| mkfs("xfs", &scratch(&c, off)).unwrap().0.join(" ");
+        let full = "mkfs.xfs -f -m crc=0,finobt=0,rmapbt=0,reflink=0,inobtcount=0,bigtime=0,metadir=0 -i sparse=0,nrext64=0,size=256,exchange=0,projid32bit=0,maxpct=25 -n ftype=0,size=4096,parent=0,version=ci -b size=512 -s size=512 -l lazy-count=1,version=1 ./i";
+        assert_eq!(line(&[]), full);
+        assert_eq!(line(&[&XFS_ASCII_CI]), full.replace(",version=ci", ""));
+        let tree = Tree::new("kernelfs");
+        let trial = key(&tree, NEW, &c);
+        let on = |out: &str| {
+            check(
+                &sys(&tree, NEW, FakeRunner::default().with(&trial, out)),
+                &c,
+            )
+        };
+        let (p, n) = on("full mount\n1 ok\nagain mount\n");
+        assert!(n.0.is_empty(), "{:?}", n.0);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].code, ProblemCode::KernelCannotMount);
+        assert_eq!(
+            p[0].text,
+            "/dev/vdb3 (xfs, mounted at /): this system's kernel (7.2.12+deb13-amd64) can't mount xfs with asciici, which the source's has (tried on an image in memory: with it the mount fails, without it it doesn't): start a rescue system with a kernel built with CONFIG_XFS_SUPPORT_ASCII_CI"
+        );
+        // Without the V4 format as well.
+        let (p, _) = on("full mount\n1 mount\n2 ok\nagain mount\n");
+        assert!(
+            p[0].text.ends_with("can't mount xfs with asciici, the V4 format, which the source's has (tried on an image in memory: with them the mount fails, without them it doesn't): start a rescue system with a kernel built with CONFIG_XFS_SUPPORT_ASCII_CI and CONFIG_XFS_SUPPORT_V4"),
+            "{}",
+            p[0].text
+        );
+        let (p, n) = on("full ok\n");
+        assert!(p.is_empty() && n.0.is_empty(), "{p:?} {:?}", n.0);
+    }
+
     /// What's needed: casefold's release is each type's own.
     #[test]
     fn what_is_needed() {
@@ -1418,7 +1523,7 @@ mod tests {
             .stderr(Stdio::null())
             .status();
         if !able.is_ok_and(|s| s.success()) {
-            eprintln!("no user namespaces here: skipped");
+            crate::skip::skip("no user namespaces here");
             return;
         }
         let dir = crate::testutil::TempDir::new("kernelfs-hang");

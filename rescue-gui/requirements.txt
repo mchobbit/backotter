@@ -1,0 +1,9 @@
+# bko-rescue-gui's one dependency besides the stdlib, pinned with its hashes:
+#   python3 -m venv --without-pip VENV
+#   python3 -m pip --python VENV/bin/python install --require-hashes -r requirements.txt
+# The hashes are of the x86_64 manylinux_2_34 abi3 wheels (cp310 and newer),
+# the farm's and the stick's; an arm64 build adds its wheels' hashes here.
+PySide6-Essentials==6.12.1 \
+    --hash=sha256:a00502f8690532b30eb5a40fc2b9268cb43448c668030812f29b542c09f5cec2
+shiboken6==6.12.1 \
+    --hash=sha256:d03e14ac31e1c14929ac3962120000165a14d87ffef518c6b06457786c1b6f03

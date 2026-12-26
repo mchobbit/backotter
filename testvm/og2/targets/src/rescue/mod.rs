@@ -2,15 +2,18 @@
 //! untrusted bytes grouped by what they read, each target picking a
 //! parser by its first byte, as `text` does for holt.
 //!
-//!   plan_stick    `app::plan::read_plan`, `read_status`, `app::stick::read`
+//!   plan_stick    `app::plan::read_plan`, `read_status`, `app::stick::read`,
+//!                 `app::pending::read_fat_id` (the bytes as a file)
 //!   repo_restore  `app::repo::config_id`, `snapshots`,
-//!                 `app::restore::scan_tail` (private: the overlay), `read_lock`
+//!                 `app::restore::scan_tail` (private: the overlay), `read_lock`,
+//!                 `app::restlogin::Address::read` and `scrub`
 //!   time          `app::time::parse_rfc3339`, `Rule::parse` (and `at`),
 //!                 `tzif_rule`, `Zone::of`
 //!   keys_term     the keyboard JSON (`app::keyboard`), `term::keys::Decoder::feed`,
 //!                 `term::out::Lines::parse`, `term::profile::parse_colour`
 //!   text_secrets  `text::Clean` (oracle: no ESC, no control byte but `\n`,
-//!                 text.rs:1-8), `bip39`, `Secret::from_bytes`, plain mode's
+//!                 text.rs:1-8), `bip39`, `Secret::from_bytes`, the GUI's
+//!                 answer line (`pipe::flat::parse`), plain mode's
 //!                 `read_line` over a byte script (`Plain` over a scripted line)
 
 use crate::finding::{Finding, Verdict};
@@ -24,7 +27,15 @@ fn d<T: std::fmt::Debug>(t: T) {
 
 pub fn plan_stick(data: &[u8]) -> Verdict {
     use bko_rescue::app::{plan, stick};
-    let (a, rest) = arm(data, 3);
+    let (a, rest) = arm(data, 4);
+    if a == 3 {
+        // A stick's FAT identity off its device: the bytes as a file.
+        let f = crate::holt::docs::scratch_dir().join("fat.img");
+        if std::fs::write(&f, rest).is_ok() {
+            d(bko_rescue::app::pending::read_fat_id(&f));
+        }
+        return Ok(());
+    }
     let Ok(v) = json::parse(&text(rest)) else { return Ok(()) };
     match a {
         0 => d(plan::read_plan(&v)),
@@ -38,13 +49,13 @@ pub fn plan_stick(data: &[u8]) -> Verdict {
 }
 
 pub fn repo_restore(data: &[u8]) -> Verdict {
-    use bko_rescue::app::{repo, restore};
-    let (a, rest) = arm(data, 4);
+    use bko_rescue::app::{repo, restlogin::Address, restore};
+    let (a, rest) = arm(data, 5);
     match a {
         0 => d(repo::config_id(rest)),
         1 => d(repo::snapshots(rest)),
         2 => d(restore::read_lock(rest)),
-        _ => {
+        3 => {
             #[cfg(feature = "overlay")]
             {
                 let (whole, b) = match rest.split_first() {
@@ -54,6 +65,17 @@ pub fn repo_restore(data: &[u8]) -> Verdict {
                 d(bko_rescue::fuzz_api::scan_tail(b, whole));
             }
             let _ = rest;
+        }
+        _ => {
+            // A rest-server's address with its login's password, from the
+            // session's file (the first line), and what rustic-bko said.
+            let (url, said) = rest.split_at(rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len()));
+            let f = crate::holt::docs::scratch_dir().join("repo-url");
+            if std::fs::write(&f, url).is_ok() {
+                if let Ok(a) = Address::read(&f) {
+                    black_box(a.scrub(said));
+                }
+            }
         }
     }
     Ok(())
@@ -212,6 +234,7 @@ pub fn text_secrets(data: &[u8]) -> Verdict {
             }
         }
         2 => {
+            d(bko_rescue::pipe::flat::parse(rest));
             let s = bko_rescue::secret::Secret::from_bytes(rest);
             let n = s.len();
             if s.expose() != &rest[..n] || (n < rest.len() && !s.is_full()) {

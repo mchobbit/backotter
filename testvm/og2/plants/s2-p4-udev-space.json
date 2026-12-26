@@ -1,0 +1,13 @@
+{
+ "kind": "patch",
+ "harness": "S2",
+ "target": "holt/prop_names",
+ "budget_slot_min": 30,
+ "expect": {
+  "kind": "oracle",
+  "oracle": "round-trip",
+  "path_prefix": "udev"
+ },
+ "local_test": "props::s2_p4_udev_space",
+ "local_expect": "path=udev.encode"
+}

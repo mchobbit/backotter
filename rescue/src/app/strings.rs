@@ -4,6 +4,9 @@
 //! hostname, an address) is made by a function here from the cleaned
 //! parts; nothing from outside is ever a format string.
 
+use super::plan::Lack;
+use super::repo::Gap;
+
 // ---- Screens' names (the title line's right) ----
 pub const SCR_MACHINE: &str = "Machine";
 pub const SCR_NETWORK: &str = "Network";
@@ -67,19 +70,34 @@ pub const SCANNING: &str = "Looking for backups on this computer's disks.  Each 
 pub const FOUND_TEXT: &str = "Backups found on this computer's disks:";
 pub const FOUND_TYPE: &str = "Or type the address of your backup, as written on the sheet from when the backups were set up:";
 pub const FOUND_PICK_FIRST: &str = "Pick one first: move to it with the arrows, or type an address.";
+pub const BTN_LOOK_AGAIN: &str = "Look again";
+/// The scan gave no answer: that isn't "no backups".
+pub fn scan_failed(why: &str) -> String {
+    format!("Looking for backups on this computer's disks failed, so there may be some all the same: {why}")
+}
+/// Nothing found, and the scan couldn't look in these.
+pub fn scan_skipped(devices: &[String]) -> String {
+    format!("No backups were found here, but these couldn't be searched: {}.", some_of(devices))
+}
+
+/// At most three of NAMES: "a, b and c", "a, b, c and 2 more".
+fn some_of(names: &[String]) -> String {
+    let shown: Vec<&str> = names.iter().take(3).map(String::as_str).collect();
+    match (shown.as_slice(), names.len().saturating_sub(3)) {
+        ([], _) => String::new(),
+        ([a], _) => (*a).to_string(),
+        (s, 0) => format!("{} and {}", s[..s.len() - 1].join(", "), s[s.len() - 1]),
+        (s, n) => format!("{} and {n} more", s.join(", ")),
+    }
+}
 
 /// A store's machines on its row: "backups of lovelace and babbage", at
 /// most three named.
 pub fn found_of(names: &[String]) -> String {
-    let shown: Vec<&str> = names.iter().take(3).map(String::as_str).collect();
-    let more = names.len().saturating_sub(3);
-    let list = match (shown.as_slice(), more) {
-        ([], _) => return "backups".to_string(),
-        ([a], 0) => (*a).to_string(),
-        (s, 0) => format!("{} and {}", s[..s.len() - 1].join(", "), s[s.len() - 1]),
-        (s, n) => format!("{} and {n} more", s.join(", ")),
-    };
-    format!("backups of {list}")
+    if names.is_empty() {
+        return "backups".to_string();
+    }
+    format!("backups of {}", some_of(names))
 }
 
 /// The password screen for a store, before its machine is known.
@@ -92,6 +110,110 @@ pub fn opening_store(name: &str, disk: &str) -> String {
 /// Which machine? for a store: the password opened N machines' backups.
 pub fn which_store_text(n: usize) -> String {
     format!("The password opens the backups of {n} machines on this disk.  Pick the one you are restoring.")
+}
+/// Which machine? for a store where the backups of the machines FAILED
+/// couldn't be read (audit 2026-12-23 F13): the password opened N others.
+pub fn which_store_failed_text(n: usize, failed: &[&str]) -> String {
+    let machines = if n == 1 { "1 machine".to_string() } else { format!("{n} machines") };
+    let them = if failed.len() == 1 { format!("{}'s backups", failed[0]) } else { format!("the backups of {}", failed.join(", ")) };
+    format!("The password opens the backups of {machines} on this disk.  Also here, {them} couldn't be read, marked below: they are there, but can't be chosen until that is put right.  Pick the one you are restoring.")
+}
+/// Which machine? for a store where the password opened none: the
+/// backups of the machines FAILED couldn't be tried (an address that
+/// can't be used), and, if WRONG, the others said it isn't theirs (a try
+/// counted).  None can be chosen.
+pub fn which_store_none_text(wrong: bool, failed: &[&str]) -> String {
+    let them = if failed.len() == 1 { format!("{}'s backups", failed[0]) } else { format!("the backups of {}", failed.join(", ")) };
+    let first = if wrong { "The password opens none of the backups it could be tried on here.  Also here," } else { "The password couldn't be tried on any of the backups here, as" };
+    format!("{first} {them} couldn't be read, marked below: they are there, but can't be chosen until that is put right.  Back, then the password again, tries them again; Shell to look into it.")
+}
+/// A store's machine whose backups couldn't be read: NAME padded, then
+/// bko's name for why (`repo_error`).
+pub fn which_failed_row(name: &str, code: &str) -> String {
+    format!("{name}couldn't be read ({code})")
+}
+/// Under the list, a line each: NAME, why in WORDS, CODE.
+pub fn which_failed_line(name: &str, words: &str, code: &str) -> String {
+    format!("{name}: {words} ({code}).")
+}
+/// What OK on that row says.
+pub fn which_failed_why(name: &str, words: &str, code: &str) -> String {
+    format!("{name}'s backups couldn't be read: {words} ({code}).  Back, then the password again, tries them again; Shell to look into it.")
+}
+pub const STORE_TIMED_OUT: &str = "it took too long to answer";
+pub const STORE_UNREACHABLE: &str = "they can't be reached";
+pub const STORE_NOT_FOUND: &str = "no repository at their address";
+pub const STORE_LOGIN: &str = "the login was refused";
+pub const STORE_ERROR: &str = "rustic-bko couldn't read them";
+pub const STORE_LIST_UNREAD: &str = "rustic-bko's list of them couldn't be read";
+pub const STORE_PLACE: &str = "their address on this disk can't be used";
+
+// ---- A machine's backup drive (drive.rs) ----
+pub const DRIVE_TITLE: &str = "The backup drive";
+pub fn drive_labelled(label: &str) -> String {
+    format!("the drive labelled {label}")
+}
+pub fn drive_by_uuid(uuid: &str) -> String {
+    format!("the drive with file system UUID {uuid}")
+}
+pub fn drive_serial(serial: &str) -> String {
+    format!("serial {serial}")
+}
+pub const DRIVE_ENCRYPTED: &str = "encrypted";
+/// The drive isn't on any disk this computer has, or can't be read.
+pub fn drive_missing(name: &str, drive: &str) -> String {
+    format!("{name}'s backups are on {drive}, which isn't plugged in, or which this computer can't read.\n\nPlug it in, then choose Look again.  bko-rescue only reads it: nothing on it is changed.")
+}
+/// After `drive_missing`, for a drive that may be encrypted, its settings not
+/// saying so (a backup from before they did).
+pub const DRIVE_IF_ENCRYPTED: &str = "\n\nIf it is encrypted, unlock it first: choose Shell, find its DEVICE with lsblk -pf (crypto_LUKS), and type these, then its passphrase or recovery key:\n  blockdev --setro DEVICE\n  cryptsetup open --readonly DEVICE bko-drive";
+/// The drive's LUKS container is here, on DEVICE, locked: how to unlock it as
+/// MAPPING, read-only (`blockdev` first: cryptsetup writes a mended LUKS2
+/// header back even with --readonly).
+pub fn drive_locked(name: &str, drive: &str, device: &str, mapping: &str) -> String {
+    format!("{name}'s backups are on {drive}.  It is plugged in ({device}), but locked.\n\nTo unlock it, choose Shell and type these, then its passphrase or recovery key:\n  blockdev --setro {device}\n  cryptsetup open --readonly {device} {mapping}\n\nThen type exit, and choose Look again.  bko-rescue only reads the drive: nothing on it is changed.")
+}
+/// The same, unlocked as MAPPING, its file system still not there: how to
+/// start an LVM group in it, read-only.
+pub fn drive_unlocked(name: &str, drive: &str, device: &str, mapping: &str) -> String {
+    format!("{name}'s backups are on {drive}.  It is plugged in ({device}) and unlocked, but the file system they are on isn't there yet.\n\nIf it is on an LVM volume, start its group: choose Shell and type these, NAME being the group the first shows under VG:\n  pvs /dev/mapper/{mapping}\n  vgchange -ay --config activation/read_only_volume_list=NAME NAME\n\nThen type exit, and choose Look again.  bko-rescue only reads the drive: nothing on it is changed.")
+}
+/// The drive is here, but not the repository its settings name.
+pub fn drive_no_backups(name: &str, drive: &str, disk: &str) -> String {
+    format!("{drive} is plugged in ({disk}), but {name}'s backups aren't on it where the stick's settings say: they may have been moved, or this is another drive with the same name.\n\nPlug in the drive that holds them and choose Look again, or type their folder's location.")
+}
+/// The drive's UUID can't be looked up, and its label and serial fit more
+/// than one drive holding the machine's backups.
+pub fn drive_several(name: &str, drive: &str, n: usize) -> String {
+    format!("{n} drives plugged in look like {drive}, and each holds backups of {name}.\n\nUnplug all but the one to restore from, then choose Look again.")
+}
+/// The drive's file system is here, on DISK, but couldn't be mounted
+/// read-only (bko-store's reason WHY).
+pub fn drive_cant_read(name: &str, drive: &str, disk: &str, why: Option<&str>) -> String {
+    let why = why.map(|w| format!(" ({w})")).unwrap_or_default();
+    format!("{drive} is plugged in ({disk}), but this computer can't read it without changing it{why}, so {name}'s backups on it can't be opened.\n\nType the location of the backups' folder, or open the shell to look at the drive.")
+}
+/// Two or more file systems here have the drive's UUID (a copy of it
+/// plugged in beside it): which holds the newest backups can't be told.
+pub fn drive_copies(name: &str, drive: &str, disks: &[String]) -> String {
+    let list: Vec<String> = disks.iter().map(|d| format!("  {d}")).collect();
+    format!("{} drives plugged in are {drive}, or copies of it (one file system UUID):\n{}\n\nbko-rescue doesn't guess which holds {name}'s newest backups.  Unplug all but the one to restore from, then choose Look again.", disks.len(), list.join("\n"))
+}
+pub fn drive_cant_look(name: &str, drive: &str) -> String {
+    format!("{name}'s backups are on {drive}, but this stick can't look for drives: it has no bko-store.\n\nType the location of the backups' folder on the drive instead.")
+}
+/// The password screen for a machine whose drive was found.
+pub fn kept_on_drive(name: &str, disk: &str, url: &str) -> String {
+    format!("{name}'s backups are on {disk}, read without being changed, in this folder:\n  {url}")
+}
+/// The same, the drive mounted read-write before bko-rescue looked (from
+/// the shell): bko-rescue only reads it, but can't say nothing changes it.
+pub fn kept_on_drive_rw(name: &str, disk: &str, url: &str) -> String {
+    format!("{name}'s backups are on {disk}, in this folder:\n  {url}\n\nThe drive was mounted read-write, not by bko-rescue.  bko-rescue only reads the backups, but whatever mounted it may change it.")
+}
+/// A drive found by its label and serial, not its UUID.
+pub fn drive_guessed(uuid: &str) -> String {
+    format!("This drive was found by its label and serial, not by its file system (the stick names UUID {uuid}): it may be a copy, or a drive formatted since.  Go back if it isn't the one to restore from.")
 }
 
 // ---- An old stick's folder (scan.rs) ----
@@ -127,6 +249,59 @@ pub fn holt_says(what: &str) -> String {
     format!("This stick's bko-holt gave an answer bko-rescue can't use: {what}.")
 }
 pub const HOLT_NO_LOCK: &str = "This is a dry run, but bko-holt didn't confirm its lock (BKO_HOLT_NO_COMMIT), so bko-rescue stops here: nothing has been run that writes.";
+/// A needed api feature missing (holt-json.md's open question 50): what
+/// the stick's bko-holt has no part of, in `holt_lacks`' words.
+pub fn holt_lacks(what: &str) -> String {
+    format!("This stick's bko-holt is older than this bko-rescue: it can't {what}, and every restore here needs that.  bko-rescue stops here: nothing has been written.  Use a stick whose bko-holt and bko-rescue were made together.")
+}
+/// `only_disk`: load's `--only-disk`.
+pub const LACKS_ONLY_DISK: &str = "leave alone every disk but the ones chosen for the restore (--only-disk)";
+/// `wipe_secret`: load's `--wipe-secret`.
+pub const LACKS_WIPE_SECRET: &str = "wipe the passwords and keys typed here before the restored system runs anything (--wipe-secret)";
+/// `ssh_key`: `--ssh-key`.
+pub const LACKS_SSH_KEY: &str = "restore from an sftp server (--ssh-key)";
+/// `repo_file`: `--repo-file`.
+pub const LACKS_REPO_FILE: &str = "restore from a REST server that wants a login (--repo-file)";
+/// `fit_per_disk`: load's `--fit`.
+pub const LACKS_FIT: &str = "fit the old layout to each new disk's own size (--fit)";
+/// `fit_fill_lv`: load's `--fit DISK=fill-lv`.
+pub const LACKS_FIT_FILL_LV: &str = "grow a logical volume to fill its new disk (--fit DISK=fill-lv)";
+/// Any other feature a command line needs (none yet).
+pub const LACKS_OTHER: &str = "take this step's command line";
+/// The words for api feature F, as `holt_args::needs` names it.
+pub fn lacks_words(f: &str) -> &'static str {
+    match f {
+        "only_disk" => LACKS_ONLY_DISK,
+        "wipe_secret" => LACKS_WIPE_SECRET,
+        "ssh_key" => LACKS_SSH_KEY,
+        "repo_file" => LACKS_REPO_FILE,
+        "fit_per_disk" => LACKS_FIT,
+        "fit_fill_lv" => LACKS_FIT_FILL_LV,
+        _ => LACKS_OTHER,
+    }
+}
+/// `Problem::holt_lacks`: a step's command line this bko-holt would refuse
+/// (the last guard behind Start's and Repository's).
+pub const HOLT_LACKS_TITLE: &str = "this stick's bko-holt is older than its bko-rescue";
+pub fn holt_lacks_what(what: &str) -> String {
+    format!("This step needs bko-holt to {what}, and this stick's bko-holt can't: it is older than its bko-rescue.")
+}
+pub const HOLT_LACKS_WHY: &str = "bko-rescue didn't run it: an older bko-holt refuses a command line it doesn't know before doing anything.";
+pub const HOLT_LACKS_TODO: &str = "Use a stick whose bko-holt and bko-rescue were made together.";
+/// `ssh_key`: an sftp repository (holt-json.md's open questions 49 and 50).
+pub const HOLT_NO_SFTP_TITLE: &str = "this stick can't restore from an sftp server";
+pub fn holt_no_sftp_what(name: &str, url: &str) -> String {
+    format!("{name}'s backups are at {url}, an sftp server, and this stick's bko-holt is too old to restore from one.")
+}
+pub const HOLT_NO_SFTP_WHY: &str = "This stick's bko-holt is older than its bko-rescue: it can't reach an sftp server (--ssh-key), so every restore from one would fail before it began.  Nothing has been written.";
+pub const HOLT_NO_SFTP_TODO: &str = "Use a stick whose bko-holt and bko-rescue were made together, or a copy of the backups on a disk or a REST server (type its address).";
+/// `repo_file`: a rest-server that wants a login (bko-backup.md, BB12).
+pub const HOLT_NO_LOGIN_TITLE: &str = "this stick can't log in to a REST server";
+pub fn holt_no_login_what(name: &str, url: &str) -> String {
+    format!("{name}'s backups are at {url}, a REST server that wants a login, and this stick's bko-holt is too old to log in to one.")
+}
+pub const HOLT_NO_LOGIN_WHY: &str = "This stick's bko-holt is older than its bko-rescue: it can't be given a server's login (--repo-file), so every restore from this one would fail before it began.  Nothing has been written.";
+pub const HOLT_NO_LOGIN_TODO: &str = "Use a stick whose bko-holt and bko-rescue were made together, or a copy of the backups on a disk or a REST server without a login (type its address).";
 pub const STARTING: &str = "Reading this stick's settings.";
 /// Every screen's, in a dry run (rescue-tui.md, "Dry run").
 pub const DRY_RUN_BANNER: &str = "DRY RUN: nothing will be written";
@@ -254,6 +429,11 @@ pub const LAYOUT_FAILED_TITLE: &str = "The layout didn't load";
 pub fn layout_failed(name: &str) -> String {
     format!("{name} couldn't be loaded, so the keyboard is as it was.")
 }
+/// The layout there was couldn't be put back either: NOW is what the
+/// keyboard has (`Xkb::unknown`'s name when that isn't known).
+pub fn layout_not_back(name: &str, now: &str) -> String {
+    format!("{name} couldn't be loaded, and the keyboard isn't as it was: it is set to {now} now.  Pick a layout again, and try its keys, before you type a password.")
+}
 
 // ---- Recovery key ----
 pub const RECOVERY_TITLE: &str = "Recovery key";
@@ -311,6 +491,41 @@ pub const NEWEST_USUAL: &str = "  The newest is usually the one you want.";
 /// (holt-json.md's open question 22), and the line under the list.
 pub const UNCHECKED: &str = "unchecked";
 pub const UNCHECKED_AFTER: &str = "\"unchecked\": the check after that backup failed.  Its files may still be good, but it may hold no disk layout of its own.";
+/// The tag column of a snapshot the backup tool's tags say lacks something
+/// (`Snap::mark`), the line under the list, and the question once such a
+/// one is chosen.
+pub const INCOMPLETE: &str = "incomplete";
+pub const DEGRADED: &str = "degraded";
+pub const MARKED_AFTER: &str = "\"incomplete\" or \"degraded\": choose that backup to see what it lacks.";
+pub const GAPS_TITLE: &str = "This backup isn't whole";
+pub const BTN_USE_BACKUP: &str = "Use this backup";
+pub const BTN_CHOOSE_ANOTHER: &str = "Choose another";
+/// What the backup of WHEN lacks, a line each.
+pub fn gaps_text(when: &str, gaps: &[Gap]) -> String {
+    let mut t = format!("The backup of {when}:");
+    let mut left = Vec::new();
+    let mut degraded = Vec::new();
+    for g in gaps {
+        match g {
+            Gap::Partial(n) => {
+                let n = n.map_or_else(|| "an unknown number".to_string(), |n| n.to_string());
+                t.push_str(&format!("\n- Paths that couldn't be read whole when it was made: {n}.  They are missing, or come back without their owner and permissions."));
+            }
+            Gap::LeftOut(x) => left.push(x.clone()),
+            Gap::Degraded(x) => degraded.push(x.clone()),
+            Gap::Refused => t.push_str("\n- Its disk layout said that a restore refuses it as it is.  If so, bko-rescue stops and says why."),
+            Gap::Asks => t.push_str("\n- Its disk layout said that a restore needs a decision from you."),
+        }
+    }
+    if !left.is_empty() {
+        t.push_str(&format!("\n- Left out of it, so empty after a restore: {}.", some_of(&left)));
+    }
+    if !degraded.is_empty() {
+        t.push_str(&format!("\n- An array or pool with a disk missing or failing when it was made: {}.  Restored here, it may be degraded again, or the restore is refused.  \"Restore this PC\" in the stick's boot menu can make it whole.", some_of(&degraded)));
+    }
+    t.push_str("\n\nChoosing it erases nothing yet.  Use this backup all the same?");
+    t
+}
 /// The newest unchecked (holt-json.md's open question 28): the first row,
 /// which chooses nothing, what OK there says, and the words under the
 /// list in place of `NEWEST_USUAL`.
@@ -392,7 +607,16 @@ pub fn plain_own(date: &str) -> String {
     format!("It will be ERASED.  Anything saved on it after {date} is lost.")
 }
 pub fn own_disk(n: usize, host: &str, role: &str, date: &str) -> String {
-    format!("Old disk {n} is {host}'s own {role} disk.  It will be erased and refilled from the {date} backup: anything saved on it after that is lost.")
+    format!("Old disk {n} is {}.  It will be erased and refilled from the {date} backup: anything saved on it after that is lost.", own(host, role))
+}
+/// A disk of HOST's own by what it held (`disks::role`): `lovelace's own
+/// system disk`, `lovelace's own /srv disk`.
+fn own(host: &str, role: &str) -> String {
+    match role {
+        ROLE_SYSTEM => format!("{host}'s own {ROLE_SYSTEM_SHORT} disk"),
+        ROLE_NOTHING => format!("{host}'s own disk"),
+        _ => format!("{host}'s own {role} disk"),
+    }
 }
 pub const NOT_USED: &str = "Not used:";
 pub const NOT_OFFERED: &str = "Not offered:";
@@ -401,6 +625,8 @@ pub fn for_old_disk(n: usize) -> String {
     format!("for old disk {n}")
 }
 pub const BLANK: &str = "blank: nothing on it";
+/// A disk bko-holt met a read error on (its plan's `unread`).
+pub const UNREAD: &str = "can't all be read, and may be failing";
 pub fn has_data(partitions: usize, what: &str) -> String {
     match partitions {
         0 => format!("has data: {what}"),
@@ -408,10 +634,10 @@ pub fn has_data(partitions: usize, what: &str) -> String {
         n => format!("has data: {n} partitions, {what}"),
     }
 }
-/// "has data: ..." or "blank: ..." as plain mode's sentence: "It has
-/// data: ...", "It is blank: ...".
+/// "has data: ...", "can't all be read ..." or "blank: ..." as plain mode's
+/// sentence: "It has data: ...", "It is blank: ...".
 pub fn it(what: &str) -> String {
-    if what.starts_with("has ") {
+    if what.starts_with("has ") || what.starts_with("can't ") {
         format!("It {what}")
     } else {
         format!("It is {what}")
@@ -421,6 +647,7 @@ pub const REFUSED_STICK: &str = "this stick, never a target";
 pub const REFUSED_BACKUP: &str = "holds the backup being restored, never a target";
 pub const REFUSED_ROOT: &str = "holds the system running now, never a target";
 pub const REFUSED_IN_USE: &str = "in use now (mounted, or swap)";
+pub const REFUSED_UNKNOWN: &str = "may be in use now: this can't be found out";
 pub const REFUSED_READ_ONLY: &str = "read-only";
 pub const REFUSED_SECTOR: &str = "its sector size isn't the old disks'";
 pub const BTN_OK: &str = "OK";
@@ -998,6 +1225,12 @@ pub fn resume_head(host: &str) -> String {
 }
 pub const STARTED_NOT_FINISHED: &str = "started, not known to be finished";
 pub const RESUME_CHOICES: &str = "Go on: nothing is erased.  What isn't done is done again, your files copied back over what is there, then the rest.\nStart again: everything on these disks is erased first.\nEither way, Review comes next and asks for the serials.";
+/// The choices when which backup the disks were being filled from isn't
+/// known: Go on's line names the chosen one, made WHEN.
+pub fn resume_choices_unsure(when: &str) -> String {
+    let rest = RESUME_CHOICES.split_once('\n').map_or("", |x| x.1);
+    format!("Go on: only for a restore of the same backup, the one of {when}.  Which backup it was isn't known here.  Nothing is erased, so files of another would stay on these disks.\n{rest}")
+}
 pub fn resume_only_again(why: &str) -> String {
     format!("It can't be gone on with: {why}.\nStart again erases everything on these disks first.  Review comes next and asks for the serials.")
 }
@@ -1027,11 +1260,13 @@ pub fn review_unshown(nodes: &str) -> String {
 pub const REVIEW_NO_ROWS: &str = "bko-holt's plan names no disk to write, so there is nothing to confirm: go back to Disks, or make a report.";
 pub const BTN_TO_PASSPHRASES: &str = "Go back to the passphrases";
 pub const BTN_TO_RESUME: &str = "Go back to the Resume choice";
-pub fn review_head(host: &str, os: Option<&str>, when: &str, size: Option<&str>, same: bool) -> String {
+/// MARK: what `Snap::mark` says the backup is, if anything.
+pub fn review_head(host: &str, os: Option<&str>, mark: Option<&str>, when: &str, size: Option<&str>, same: bool) -> String {
     let os = os.map(|x| format!(" ({x})")).unwrap_or_default();
+    let mark = mark.map(|x| x.to_ascii_uppercase() + " ").unwrap_or_default();
     let size = size.map(|x| format!(", {x}")).unwrap_or_default();
     let from = if same { "Backed up from this computer." } else { "Backed up from a different computer." };
-    format!("Restore {host}{os} from the backup of {when}{size}.  {from}")
+    format!("Restore {host}{os} from the {mark}backup of {when}{size}.  {from}")
 }
 pub const REVIEW_ERASE: &str = "These disks will be ERASED, then filled from the backup.  Type the last six characters of each serial.  Check it against the label on the disk if you can: that's how you know it is the right disk.";
 pub const REVIEW_ERASE_PLAIN: &str = "These disks will be ERASED, then filled from the backup:";
@@ -1064,7 +1299,17 @@ pub fn confirmed(n: usize) -> String {
     format!("Disk {n} confirmed.")
 }
 pub fn own_disk_review(name: &str, host: &str, role: &str, date: &str) -> String {
-    format!("The {name} is {host}'s own {role} disk: anything saved on it after {date} is lost.")
+    format!("The {name} is {}: anything saved on it after {date} is lost.", own(host, role))
+}
+/// Two or more of them, each by its name and what it held: one sentence,
+/// what is lost first, as a long one goes on past the screen's end.
+pub fn own_disks_review(disks: &[(String, String)], host: &str, date: &str) -> String {
+    let named: Vec<String> = disks.iter().map(|(name, role)| format!("the {name} ({role})")).collect();
+    let list = match named.as_slice() {
+        [rest @ .., last] if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        x => x.concat(),
+    };
+    format!("Anything saved after {date} on {host}'s own disks is lost: {list}.")
 }
 pub const CHANGES: &str = "Changes:";
 pub const CHANGES_NONE: &str = "Changes: none.";
@@ -1077,7 +1322,9 @@ pub fn not_touched(what: &str) -> String {
 }
 pub const THIS_STICK: &str = "this stick";
 pub const NOTHING_ELSE: &str = "no other disk";
-pub const NOTHING_CHANGED: &str = "Nothing has been changed on any disk yet.  Back is safe.";
+/// Review's last line.  An earlier run may have changed the disks (Resume,
+/// a failed run's fix), so it says nothing of what was.
+pub const NOTHING_CHANGED: &str = "No disk is changed before you go on from here.  Back is safe.";
 pub fn shrinks(m: &str, pct: &str, old: &str, new: &str, decided: bool) -> String {
     match (m, decided) {
         (_, true) => format!("{m} shrinks by {pct} %, from {old} to {new}, as you chose."),
@@ -1102,11 +1349,40 @@ pub fn grows(m: &str, pct: &str, old: &str, new: &str, fill: bool, short: bool, 
 pub fn made_as(m: &str, to: &str, was: &str) -> String {
     format!("{m} is made as {to}, not {was}.")
 }
+/// An accepted `zfs_stale_pool`'s device (Review's changes).
+pub fn pool_is_erased(dev: &str) -> String {
+    format!("{dev} is erased: the old pool on it isn't in the backup.")
+}
+/// The same for disk AT here (`/dev/sda`), where bko-backup left something out.
+pub fn is_erased(at: &str) -> String {
+    format!("{at} is erased: what is on it may be in no backup.")
+}
+/// An accepted `boot_area_missing`'s device or disk (Review's changes).
+pub fn boot_area_change(dev: &str) -> String {
+    format!("{dev}: its boot files or boot code aren't restored, as the backup has no copy of them.")
+}
 pub fn comes_back_empty(lv: &str) -> String {
     format!("{lv} comes back empty: its content isn't in the backup.")
 }
-pub fn come_back_empty(n: usize) -> String {
-    format!("{n} LVs come back empty: their content isn't in the backup.")
+/// The same for an `only_copy` of which the backup may have a part, or others'
+/// files for its place (`Lack::empties`).
+pub fn comes_back_without(dev: &str) -> String {
+    format!("{dev} comes back without the files the backup doesn't have.")
+}
+pub fn come_back_without(n: usize) -> String {
+    format!("{n} filesystems come back without the files the backup doesn't have.")
+}
+/// An accepted `luks_unread`'s device (Review's changes).
+pub fn luks_defaults_change(dev: &str) -> String {
+    format!("{dev} is encrypted with cryptsetup's defaults: the backup couldn't read how it was.")
+}
+/// N of them, LVS when every one is an LV (`VG/LV`).
+pub fn come_back_empty(n: usize, lvs: bool) -> String {
+    if lvs {
+        format!("{n} LVs come back empty: their content isn't in the backup.")
+    } else {
+        format!("{n} filesystems and LVs come back empty: their content isn't in the backup.")
+    }
 }
 pub const CHANGE_PASSPHRASE: &str = "The encrypted disks open with the passphrase you typed.";
 pub const NO_OTHER_FS: &str = "Another filesystem: not for this system.";
@@ -1129,8 +1405,451 @@ pub fn accept_empty(lv: &str) -> String {
     format!("{lv} was not active when the backup's layout was made, so its content isn't in the backup.  Nothing can give it back from there.\n\nThe restored system gets {lv} at its size, without its content.  Everything else is restored as before.\n\nLet {lv} come back empty?")
 }
 pub const BTN_LEAVE_EMPTY: &str = "Yes, empty";
+/// A raw volume whose image the backup hasn't (holt-json.md's
+/// `raw_image_missing` with an `lv`): empty only on an explicit yes too.
+pub const RAW_MISSING_TODO: &str = "If you can do without what was on it, let it come back empty.  Else restore another backup, one that has it, or make a report.";
+/// MOUNT: where the restored fstab mounts it, if anywhere.
+pub fn raw_missing(lv: &str, mount: Option<&str>) -> String {
+    let fstab = mount.map(|m| format!("  The restored fstab still names it, for {m}: make its filesystem, or take that line out, before starting the restored system.")).unwrap_or_default();
+    format!(
+        "{lv} isn't in this backup, which has no image of it.  If its only copy is on a disk this restore erases, it is lost.\n\n\
+         The restored system gets {lv} at its size, EMPTY.{fstab}  Everything else is restored as before.\n\n\
+         Let {lv} come back empty?"
+    )
+}
+/// A LUKS2 volume whose header metadata the backup couldn't read
+/// (holt-json.md's `luks_unread`, the user's decision, 2026-12-22): made
+/// with cryptsetup's defaults only on an explicit yes, No the default.
+pub const LUKS_UNREAD_TODO: &str = "If cryptsetup's default encryption settings will do, let the restore use them.  Else restore another backup, made when that header could be read, or make a report.";
+pub const BTN_LUKS_DEFAULTS: &str = "Use the defaults";
+pub const LUKS_UNREAD_TITLE: &str = "Use the default encryption?";
+pub const BTN_USE_DEFAULTS: &str = "Yes, use them";
+pub fn luks_unread(dev: &str) -> String {
+    format!(
+        "{dev} is an encrypted volume (LUKS2), and the backup couldn't read how it was made: its cipher, key size, passphrase cost, tokens and options such as allow-discards aren't known.\n\n\
+         If you go on, the restore makes {dev} with cryptsetup's defaults for them.  It is still encrypted, with the passphrase you give, and its files are restored as before.\n\n\
+         Make {dev} with cryptsetup's defaults?"
+    )
+}
+/// A filesystem whose files the backup doesn't have, or not all (`Lack`), its
+/// only copy on a disk the restore wipes (holt-json.md's `only_copy`, audit
+/// 2026-12-14 A27): erased and made anew without them only on an explicit
+/// yes, No the default.
+pub const BTN_ERASE_ONLY_COPY: &str = "It may be erased";
+pub const ONLY_COPY_TODO: &str = "If you can do without what is on it, let the restore erase it and make it anew, empty.  Else stop here: mount it and back up again, or copy off what it holds.";
+/// The same of several LVs, one problem for all.
+pub const ONLY_COPY_LVS_TODO: &str = "If you can do without what is on them, let the restore erase them and make them anew: each is asked about on its own.  Else stop here: mount them and back up again, or copy off what they hold.";
+/// The same for each LACK (WAY: `only_copy_keep`'s).
+pub fn only_copy_todo(lack: Lack, way: Option<&str>) -> String {
+    let go_on = match lack {
+        Lack::Unmounted => return ONLY_COPY_TODO.to_string(),
+        Lack::Hidden => "If you can do without what is on it, let the restore erase it and make it anew without its files.",
+        Lack::UnmountedApart | Lack::OwnTree => "If you can do without what is on it, let the restore erase it and make it anew, empty.",
+        Lack::HiddenPart | Lack::Part | Lack::Unknown => "If you can do without the files the backup doesn't have, let the restore erase it and make it anew without them.",
+    };
+    format!("{go_on}  Else stop here: {}.", only_copy_keep(lack, way))
+}
+/// How to keep the files of one: WAY, what bko-holt says to do for the next
+/// backup to have them, only where it was hidden or mounted in part: no backup ever has them
+/// where it isn't the system's own.
+fn only_copy_keep(lack: Lack, way: Option<&str>) -> String {
+    match way.filter(|_| matches!(lack, Lack::Hidden | Lack::HiddenPart | Lack::Part)) {
+        Some(w) => format!("{w}, then back up again, or copy off what it holds"),
+        None => "copy off what it holds, or back it up another way".to_string(),
+    }
+}
+pub const ONLY_COPY_TITLE: &str = "Erase its only copy?";
+/// Where the backup has part of its files, or may have.
+pub const ONLY_COPY_PART_TITLE: &str = "Erase what the backup lacks?";
+pub fn only_copy_title(lack: Lack) -> &'static str {
+    match lack {
+        Lack::HiddenPart | Lack::Part | Lack::Unknown => ONLY_COPY_PART_TITLE,
+        _ => ONLY_COPY_TITLE,
+    }
+}
+/// LACK: why the backup hasn't its files; DEV: the device; TY, MOUNT: its type
+/// and fstab's mount point, when the plan names them; DISK: the disk it is on
+/// now; WAY: `only_copy_keep`'s.
+pub fn only_copy(lack: Lack, dev: &str, ty: Option<&str>, mount: Option<&str>, disk: Option<&str>, way: Option<&str>) -> String {
+    let what = type_and_line(ty, mount);
+    let on = disk.map(|d| format!(" on {d}")).unwrap_or_default();
+    let why = match lack {
+        Lack::Unmounted => {
+            return format!(
+                "{dev}{what} is{on} right now, and that is its only copy: it was mounted nowhere when the backup was made, so the backup has none of its files.\n\n\
+                 If you go on, the restore erases {dev} and makes it anew, EMPTY.  Nothing can give its files back after that.  To keep them, say No, mount it and back up again, or copy off what it holds.\n\n\
+                 Erase {dev} and restore it empty?"
+            );
+        }
+        Lack::UnmountedApart => "and that is its only copy: it was mounted nowhere when the backup was made, so the backup has none of its files.".to_string(),
+        Lack::Hidden => "and that is its only copy: when the backup was made, something else was mounted over it and hid it, so the backup has none of its files.".to_string(),
+        Lack::HiddenPart => "and the backup has only part of its files: when it was made, something else was mounted over some of them and hid them.  This is the only copy of the files the backup doesn't have.".to_string(),
+        Lack::Part => "and the backup has only part of its files: when it was made, only part of it was mounted.  This is the only copy of the files the backup doesn't have.".to_string(),
+        Lack::OwnTree => format!("and that is its only copy: a backup of this system holds the system's own partitions only, and {dev} isn't one of them.  So the backup has none of its files, though it was mounted."),
+        Lack::Unknown => "and the backup has none of its files, or not all of them.  This is the only copy of the files the backup doesn't have.".to_string(),
+    };
+    let (anew, end) = anew_as(lack);
+    let too = kept_by_none(lack);
+    // (With a way the first is what to do before a backup.)
+    let keep = only_copy_keep(lack, way);
+    let say_no = if keep.starts_with("copy off") { "say No and" } else { "say No," };
+    format!(
+        "{dev}{what} is{on} right now, {why}\n\n\
+         If you go on, the restore erases {dev} and makes it {anew}.  Nothing can give those files back after that.  To keep them, {say_no} {keep}{too}.\n\n\
+         Erase {dev} and restore it {end}?"
+    )
+}
+/// How the restore makes one with LACK, and how the question says it.
+fn anew_as(lack: Lack) -> (&'static str, &'static str) {
+    if lack.empties() { ("anew, EMPTY", "empty") } else { ("anew without them", "without them") }
+}
+/// That no backup ever has the files of one with LACK, after how to keep them.
+fn kept_by_none(lack: Lack) -> &'static str {
+    match lack {
+        Lack::UnmountedApart => ": a new backup of this system wouldn't have them, mounted or not",
+        Lack::OwnTree => ": a new backup of this system wouldn't have them either",
+        _ => "",
+    }
+}
+/// A filesystem's type and the mount point fstab lists it for, in brackets.
+fn type_and_line(ty: Option<&str>, mount: Option<&str>) -> String {
+    match (ty, mount) {
+        (Some(t), Some(m)) => format!(" ({t}, listed in fstab for {m})"),
+        (Some(t), None) => format!(" ({t})"),
+        (None, Some(m)) => format!(" (listed in fstab for {m})"),
+        (None, None) => String::new(),
+    }
+}
+/// The fix and the question of an `only_copy` for a btrfs's seed device
+/// (`seed_of`): the backup has the files, but not that btrfs's make-up; or, with
+/// a LACK, not the files either (WAY: `only_copy_keep`'s).  SEVERAL: more than
+/// one btrfs is built on it.
+pub fn only_copy_seed_todo(lacks: bool, several: bool) -> String {
+    let built = if several {
+        "Several btrfs are built on this seed device, and the restore can't build them so again."
+    } else {
+        "Another btrfs is built on this seed device, and the restore can't build it so again."
+    };
+    let can = if lacks {
+        "It can leave this one empty, but the backup doesn't have all the files."
+    } else if several {
+        "It can put all the files of each on the drive that was added for it, and leave this one empty."
+    } else {
+        "It can put all its files on the drive that was added, and leave this one empty."
+    };
+    format!("{built}  {can}")
+}
+pub const ONLY_COPY_SEED_TITLE: &str = "Leave the seed device empty?";
+pub fn only_copy_seed(lack: Option<Lack>, several: bool, dev: &str, way: Option<&str>) -> String {
+    let built = if several {
+        "several btrfs are built on it, and the restore can't build those again"
+    } else {
+        "another btrfs is built on it, and the restore can't build that again"
+    };
+    if let Some(lack) = lack {
+        let (why, of) = lacks(lack, dev);
+        let keep = only_copy_keep(lack, way);
+        let say_no = if keep.starts_with("copy off") { "say No and" } else { "say No," };
+        return format!(
+            "{dev} is a seed device: {built}.  {why}.  If you go on, {dev} comes back EMPTY, without its label.\n\n\
+             On the old disk itself, the restore erases {dev}, and this may be {of}.  To keep them, {say_no} {keep}{}.\n\n\
+             Go on, with {dev} left empty?",
+            kept_by_none(lack)
+        );
+    }
+    let (go, shows) = if several {
+        ("all the files of each go to the drive that was added for it", "each of them")
+    } else {
+        ("all the files go to the drive that was added", "that btrfs")
+    };
+    format!(
+        "{dev} is a seed device: {built}.  If you go on, {go}, which must have room for them, and {dev} comes back EMPTY, without its label.\n\n\
+         The backup has the files as {shows} shows them.  What was changed or deleted there since is on {dev} alone: on the old disk itself, the restore erases it.\n\n\
+         Go on, with {dev} left empty?"
+    )
+}
+/// An accepted seed device whose files the backup has (Review's changes).
+pub fn seed_comes_back_empty(dev: &str, several: bool) -> String {
+    let to = if several { "drives that were added" } else { "drive that was added" };
+    format!("{dev} comes back empty: its files go to the {to} to it.")
+}
+/// Why the backup hasn't the files of DEV, a sentence without its end, and what
+/// this may be the only copy of.
+fn lacks(lack: Lack, dev: &str) -> (String, &'static str) {
+    let why = match lack {
+        Lack::Unmounted | Lack::UnmountedApart => "It was mounted nowhere when the backup was made, so the backup has none of its files".to_string(),
+        Lack::Hidden => "When the backup was made, something else was mounted over it and hid it, so the backup has none of its files".to_string(),
+        Lack::HiddenPart => "When the backup was made, something else was mounted over some of its files and hid them, so the backup has only part of them".to_string(),
+        Lack::Part => "When the backup was made, only part of it was mounted, so the backup has only part of its files".to_string(),
+        Lack::OwnTree => format!("A backup of this system holds the system's own partitions only, and {dev} isn't one of them, so the backup has none of its files"),
+        Lack::Unknown => "The backup has none of its files, or not all of them".to_string(),
+    };
+    let of = if matches!(lack, Lack::HiddenPart | Lack::Part | Lack::Unknown) { "the only copy of those it doesn't have" } else { "their only copy" };
+    (why, of)
+}
+/// `only_copy` where it can't be told whether what is there is the one the dump
+/// found or an earlier restore's (its `undated`).
+pub fn only_copy_undated(lack: Lack, dev: &str, ty: Option<&str>, mount: Option<&str>, disk: Option<&str>, way: Option<&str>) -> String {
+    let what = type_and_line(ty, mount);
+    let on = disk.map(|d| format!(" on {d}")).unwrap_or_default();
+    let (why, of) = lacks(lack, dev);
+    let empty = if lack.empties() { ", empty" } else { "" };
+    let (anew, end) = anew_as(lack);
+    // (Unmounted: mounting it is how to see it, and to have it backed up.)
+    let keep = match lack {
+        Lack::Unmounted => String::new(),
+        _ => format!("  To keep its files, {}{}.", only_copy_keep(lack, way), kept_by_none(lack)),
+    };
+    format!(
+        "{dev}{what} is{on} right now.  It can't be told whether that is the old one, with its files, or one that an earlier restore made{empty}.  {why}: this may be {of}.\n\n\
+         If you go on, the restore erases {dev} and makes it {anew}.  Nothing can give its files back after that.  To see what it holds, say No and mount it.{keep}\n\n\
+         Erase {dev} and restore it {end}?"
+    )
+}
+/// The same for DISK here, which isn't blank and may hold THINGS, what
+/// bko-backup left out: everything on it is erased, only on an explicit yes.
+pub const LEFT_OUT_TODO: &str = "If you can do without what is on that disk, let the restore erase it.  Else stop here, and copy off what it holds.";
+pub const LEFT_OUT_TITLE: &str = "Erase this disk?";
+pub fn left_out(things: &str, disk: &str) -> String {
+    format!(
+        "These aren't in the backup, as bko-backup left them out: {things}.\n\n\
+         Everything on {disk} will be erased.  Nothing can give it back after that.  To keep something on it, say No and copy it off first.\n\n\
+         Go on?"
+    )
+}
+/// What isn't in the backup and may be on a disk that can't be read
+/// (`only_copy`'s and `zfs_stale_pool`'s `unread`, the user's decision,
+/// 2026-12-22): erased only on an explicit yes, No the default.
+pub const UNREAD_TITLE: &str = "Erase what can't be read?";
+pub const UNREAD_TODO: &str = "If you can do without what may still be on it, let the restore erase it.  Else stop here: copy off what can still be read of that disk, or restore onto another disk.";
+/// LACK, DEV, TY, MOUNT and DISK as for `only_copy`; WHY: what can't be read;
+/// POOL: the old ZFS pool that was on it (`old_pool`), if that is what.
+pub fn unread(lack: Lack, dev: &str, ty: Option<&str>, mount: Option<&str>, disk: Option<&str>, why: &str, pool: Option<&str>) -> String {
+    let what = type_and_line(ty, mount);
+    let on = disk.unwrap_or("a disk this restore erases");
+    let (held, lost, of, ask) = match pool {
+        Some(p) => (
+            format!("{p} of {dev}"),
+            "It wasn't imported when the backup was made, so the backup has none of its data".to_string(),
+            "the only copy",
+            format!("Erase that disk, and {p} with it?"),
+        ),
+        None => {
+            let (lost, of) = lacks(lack, dev);
+            let of = if of == "their only copy" { "the only copy" } else { of };
+            (format!("{dev}{what}"), lost, of, format!("Erase that disk, and restore {dev} {}?", anew_as(lack).1))
+        }
+    };
+    format!(
+        "It isn't known whether {held} is still on {on}: {why}.  {lost}: this may be {of}.\n\n\
+         If you go on, the restore erases that disk.  Nothing can give back what was on it after that.  To keep it, say No, then copy off what can still be read of the disk, or restore onto another one.\n\n\
+         {ask}"
+    )
+}
+/// An old ZFS pool's name and GUID, as `unread` says them.
+pub fn old_pool(pool: Option<&str>, guid: Option<&str>) -> String {
+    let named = pool.map(|p| format!(" {p}")).unwrap_or_default();
+    let id = guid.map(|g| format!(" (GUID {g})")).unwrap_or_default();
+    format!("the old ZFS pool{named}{id}")
+}
+pub const BTN_ERASE_IT: &str = "Yes, erase it";
+/// A filesystem bko-holt recognises nothing on that the system mounts
+/// (holt-json.md's `fs_unrecognised`, audit 2026-12-14 A18): left empty
+/// and unmounted only on an explicit yes, No the default.
+pub const FS_UNRECOGNISED_TODO: &str = "If you can do without what is on it, let it come back empty.  Else move its files to a filesystem bko-holt can make and back up again, or make a report.";
+pub const FS_UNRECOGNISED_TITLE: &str = "Come back empty?";
+/// DEV: the device; TY, MOUNT: its type and mount point, when the plan
+/// names them; FSTAB: the restored fstab still names it.
+pub fn fs_unrecognised(dev: &str, ty: Option<&str>, mount: Option<&str>, fstab: bool) -> String {
+    let what = match (ty, mount) {
+        (Some(t), Some(m)) => format!(" ({t}, mounted at {m})"),
+        (Some(t), None) => format!(" ({t})"),
+        (None, Some(m)) => format!(" (mounted at {m})"),
+        (None, None) => String::new(),
+    };
+    let under = mount.map_or_else(|| "under it".to_string(), |m| format!("under {m}"));
+    let fstab = if fstab {
+        "  The restored system's fstab still names it: make its filesystem, or take that line out, before you start the restored system."
+    } else {
+        ""
+    };
+    format!(
+        "{dev}{what} holds something bko-holt doesn't recognise, so none of its files are in the backup.  Nothing can give them back from there.\n\n\
+         If you go on, {dev} comes back EMPTY and is not mounted: what it holds now is erased if its disk is restored here, and what the backup has {under} is restored into the filesystem above it.{fstab}\n\n\
+         Let {dev} come back empty?"
+    )
+}
+/// An exported ZFS pool with the imported pool's name but another GUID,
+/// that no backup has, on a disk the restore wipes (holt-json.md's
+/// `zfs_stale_pool`, audit 2026-12-14 list A, entry 6; A14): erased only on
+/// an explicit yes, No the default.
+pub const ZFS_STALE_POOL_TODO: &str = "If the old pool holds nothing you need (an old install's leftover, say), let the restore erase it.  Else stop here: import it under another name and back up again, or restore onto another disk.";
+pub const ZFS_STALE_POOL_TITLE: &str = "Erase an old pool?";
+/// DEV: the device; POOL: the pool's name (the restored pool's too); GUID
+/// and LIVE: the old pool's GUID and the backed-up pool's, when the plan
+/// names them; DISK: the disk it is on now; WITHIN: for a pool on LUKS or
+/// md, what it is in (`stale_pool_container`'s words).
+pub fn zfs_stale_pool(dev: &str, pool: Option<&str>, guid: Option<&str>, live: Option<&str>, disk: Option<&str>, within: Option<&str>) -> String {
+    let on = match (within, disk) {
+        (Some(w), Some(d)) => format!(", in {w}, on {d} right now,"),
+        (Some(w), None) => format!(", in {w},"),
+        (None, Some(d)) => format!(", on {d} right now,"),
+        (None, None) => String::new(),
+    };
+    let named = pool.map(|p| format!(" named {p}")).unwrap_or_default();
+    let id = guid.map(|g| format!(" (GUID {g})")).unwrap_or_default();
+    let the = pool.map_or_else(|| "the pool".to_string(), |p| format!("the {p}"));
+    let live = live.map(|g| format!(" (GUID {g})")).unwrap_or_default();
+    let erase = pool.map_or_else(|| format!("the old pool on {dev}"), |p| format!("the old pool {p} on {dev}"));
+    format!(
+        "{dev}{on} holds an old ZFS pool{named}{id}.  It is not {the} that the backup has{live}: it wasn't imported when the backup was made, so the backup has none of its data.\n\n\
+         If you go on, the restore erases it.  Nothing can give its data back after that.  To keep it, say No, then import it under another name and back up again, or restore onto another disk.\n\n\
+         Erase {erase}?"
+    )
+}
+/// A ZFS pool that wasn't imported when the backup was made, so that the
+/// backup has none of it (holt-json.md's `zfs_not_imported`, QA 2):
+/// restored without only on an explicit yes, No the default.
+pub const ZFS_NOT_IMPORTED_TODO: &str = "If you can do without that pool (it was left out of the backup on purpose, say), let it come back empty.  Else stop here: import it and back up again.";
+pub const ZFS_NOT_IMPORTED_TITLE: &str = "Restore without a pool?";
+/// DEV: one of its devices; POOL and GUID: its name and GUID, when the plan
+/// names them.
+pub fn zfs_not_imported(dev: &str, pool: Option<&str>, guid: Option<&str>) -> String {
+    let named = pool.map(|p| format!(" {p}")).unwrap_or_default();
+    let id = guid.map(|g| format!(" (GUID {g})")).unwrap_or_default();
+    format!(
+        "The ZFS pool{named}{id} on {dev} wasn't imported when the backup was made, so the backup has none of its data.  Nothing can give it back from there.\n\n\
+         If you go on, {dev} and anything else that pool is on come back EMPTY, and what they hold now is erased if their disks are restored here.  To keep it, say No, then import the pool and back up again.\n\n\
+         Restore without the pool{named}?"
+    )
+}
+/// A boot area the backup has no copy of (holt-json.md's
+/// `boot_area_missing`, the user's decision, 2026-12-22): restored without
+/// it only on an explicit yes, No the default.
+pub const BOOT_AREA_TODO: &str = "If you can, back up the old machine again first: a second try may read it.  Or restore another backup.  Or let the restore go on without it.";
+pub const BOOT_AREA_TOO_BIG_TODO: &str = "To keep its files, copy them off the old machine first (or, on FreeBSD, mount it and back up again).  Or let the restore go on without it.";
+pub const BTN_WITHOUT_BOOT_AREA: &str = "Go on without it";
+pub const BOOT_AREA_TITLE: &str = "Restore without it?";
+pub const BTN_YES_GO_ON: &str = "Yes, go on";
+/// DEV: the partition, or the old disk for boot code in none; WHAT: `esp`,
+/// `boot_code`, or the code at the disk's start; TOO_BIG: it was too big to
+/// keep, else it couldn't be read; BOOTS: `yes`, `no` or not known; LOADER:
+/// the restore puts the system's own boot loader there; AGAIN: what to do
+/// once it is done, in bko-holt's words.
+pub fn boot_area(dev: &str, what: &str, too_big: bool, boots: &str, loader: bool, again: Option<&str>) -> String {
+    let why = if too_big { "it was too big to keep" } else { "it couldn't be read when the backup was made" };
+    let (is, on) = match what {
+        "esp" => (
+            format!("{dev} is an EFI system partition: its files start a system by UEFI.  It was mounted nowhere, so they aren't in the backup, and {why}."),
+            if loader { format!("the restore makes {dev} anew with this system's own boot loader.  Any other files it had are lost") } else { format!("{dev} comes back EMPTY") },
+        ),
+        "boot_code" => (format!("{dev} is a boot partition: its code starts the system by BIOS.  The backup has no copy of it: {why}."), "the restore writes no boot code there".to_string()),
+        _ => (format!("The start of the old disk {dev} has boot code, which starts the system by BIOS.  The backup has no copy of it: {why}."), "the restore writes no boot code there".to_string()),
+    };
+    let starts = match (loader, boots) {
+        (true, _) => "",
+        (_, "yes") => "  The old machine started without it.",
+        (_, "no") => "  Nothing else starts this system: THE RESTORED DISK WILL NOT START.",
+        _ => "  The restored system MAY NOT START until its boot loader is put back.",
+    };
+    let again = again.map(|a| format!("\n\nAfter the restore, {a}.")).unwrap_or_default();
+    format!("{is}\n\nIf you go on, {on}.{starts}  Everything else is restored as before.{again}\n\nRestore without it?")
+}
+/// Done's, for the boot areas restored without (`boot_area`'s AGAIN).
+pub const BOOT_AREAS_AGAIN: &str = "Not in the backup, so still to do:";
+pub fn boot_area_again(dev: &str, again: &str) -> String {
+    format!("  - {dev}: {again}.")
+}
+/// ... where they don't fit Done's box: the first's DEV, how many MORE, and
+/// the button that shows them.
+pub fn boot_areas_short(dev: &str, more: usize) -> String {
+    let and = if more > 0 { format!(" and {more} more") } else { String::new() };
+    format!("{BOOT_AREAS_AGAIN} {dev}{and} (see < {BTN_TO_DO} >).")
+}
+pub const BTN_TO_DO: &str = "To do";
+pub const TO_DO_TITLE: &str = "Still to do";
+/// A stale pool's container (`zfs_stale_pool`'s `container`, for a pool on
+/// LUKS or md: review-today P-5), as `zfs_stale_pool` says it: TYPE, the
+/// probe's name; AT, the target's device that holds it now.
+pub fn stale_pool_container(ty: &str, at: Option<&str>) -> String {
+    let what = match ty {
+        "crypto_LUKS" => "a LUKS container",
+        "linux_raid_member" => "an md (software RAID) array",
+        _ => "a container",
+    };
+    match at {
+        Some(a) => format!("{what} on {a}"),
+        None => what.to_string(),
+    }
+}
 pub const BTN_DONT: &str = "No";
 pub const BTN_TO_DISKS: &str = "Go back and change it";
+/// An old disk that holds none of the backup (plan.rs `NOT_IN_BACKUP`,
+/// audit 2026-12-14 A6): left out only on an explicit yes, No the default.
+pub const LEAVE_OUT_TITLE: &str = "Leave a disk out?";
+/// DISKS: each old disk, `old_disk_named`'s; OS: the system, as bko-holt
+/// names it; IMAGES: the volumes on them that the backup has images of, when
+/// it has any.
+pub fn leave_out(os: Option<&str>, disks: &[String], images: Option<&[String]>) -> String {
+    let sys = os.map_or_else(|| "this system".to_string(), |o| format!("this {o} system"));
+    if let Some(images) = images {
+        return leave_out_images(&sys, disks, images);
+    }
+    let (list, holds, it, goes, its) = match disks {
+        [one] => (one.clone(), "holds", "it", "the disk it goes to", "its"),
+        [rest @ .., last] => (format!("{} and {last}", rest.join(", ")), "hold", "them", "the disks they go to", "their"),
+        [] => ("An old disk".to_string(), "holds", "it", "the disk it goes to", "its"),
+    };
+    format!(
+        "The backup of {sys} holds the system's own files only.  {list} {holds} none of them: nothing on {it} is in the backup, so restoring {it} would erase {goes} and leave {that} empty.\n\n\
+         Leave {it} out, and {it} get{s} no disk here: nothing is erased or written for {it}, and the restored system comes back without {its} files.  An old disk that is in this computer is not touched.\n\n\
+         Leave {it} out of the restore?",
+        s = if disks.len() > 1 { "" } else { "s" },
+        that = if disks.len() > 1 { "them" } else { "it" }
+    )
+}
+/// `leave_out`'s where the backup has images of volumes on DISKS.
+fn leave_out_images(sys: &str, disks: &[String], images: &[String]) -> String {
+    let (list, that, goes, it, gets, its) = match disks {
+        [rest @ .., last] if !rest.is_empty() => (format!("{} and {last}", rest.join(", ")), "those disks", "the disks they go to", "them", "they get", "their"),
+        _ => (disks.first().map_or("an old disk", String::as_str).to_string(), "that disk", "the disk it goes to", "it", "it gets", "its"),
+    };
+    let (image, many) = images_of(images);
+    let (those, stay) = if many { ("those images", "stay") } else { ("that image", "stays") };
+    format!(
+        "The backup of {sys} holds the system's own files.  Of {list} it has only {image}, and none of {its} files, so restoring {that} would erase {goes} and write nothing back but {those}.\n\n\
+         Leave {it} out, and {gets} no disk here: nothing is erased or written for {it}, so not {those} either, which {stay} in the backup.  The restored system comes back without {its} files.  An old disk that is in this computer is not touched.\n\n\
+         Leave {it} out of the restore?"
+    )
+}
+/// The images of VOLUMES, within a sentence, and whether they are several.
+/// (None named: the plan says that there are some, but not of what.)
+fn images_of(volumes: &[String]) -> (String, bool) {
+    match volumes {
+        [] => ("images of volumes".to_string(), true),
+        [one] => (format!("the image of the volume {one}"), false),
+        [rest @ .., last] => (format!("the images of the volumes {} and {last}", rest.join(", ")), true),
+    }
+}
+/// `Old disk 2 (WDC WD20EFRX-68EUZN0, 2.00 TB, /srv)`.
+pub fn old_disk_named(n: usize, name: &str, size: &str, role: &str) -> String {
+    format!("Old disk {n} ({name}, {size}, {role})")
+}
+pub const BTN_LEAVE_OUT: &str = "Yes, leave out";
+/// Review's problem: the fix that asks.
+pub const BTN_TO_LEAVE_OUT: &str = "Leave the disk out";
+pub const LEAVE_OUT_TODO: &str = "If the restored system can do without what is on that disk, leave it out: nothing is erased or written for it.  Else go back, or make a report.";
+pub const LEAVE_OUT_IMAGES_TODO: &str = "If the restored system can do without what is on that disk, leave it out: nothing is erased or written for it.  What the backup has an image of isn't written either, and stays in the backup.  Else go back, or make a report.";
+/// Disks' row for an old disk left out, and plain mode's line.
+pub const LEFT_OUT_ROW: &str = "left out: nothing is erased or written for it";
+pub const PLAIN_LEFT_OUT: &str = "It is left out: nothing is erased or written for it.";
+/// Review's "Changes:" line for it (IMAGES: `leave_out`'s).
+pub fn left_out_change(disk: &str, images: Option<&[String]>) -> String {
+    match images.map(images_of) {
+        None => format!("{disk} is left out: its files aren't in the backup."),
+        Some((image, many)) => format!("{disk} is left out: its files aren't in the backup, and {image} {} written.", if many { "aren't" } else { "isn't" }),
+    }
+}
 /// A disk `--only-disk` leaves alone that the plan would still touch
 /// (plan.rs, `BYSTANDER_CODES`; approved 2026-12-09 by the user).
 pub const BYSTANDER_TITLE: &str = "a disk left alone is in the way";
@@ -1185,6 +1904,10 @@ pub const BTN_LOG: &str = "see the log";
 pub const NOW_STARTING: &str = "Now: starting bko-holt.";
 pub const NOW_STOPPING: &str = "Now: stopping, once the command running ends.";
 pub const NOW_BETWEEN: &str = "Now: between stages.";
+/// Between two runs of a restore another bko-rescue, pid PID, runs.
+pub fn now_next(pid: u32) -> String {
+    format!("Now: waiting for the next step.  The bko-rescue that runs this restore starts it, and may be waiting for you there (pid {pid}).  {}", end_it(pid))
+}
 pub fn now(what: &str) -> String {
     format!("Now: {what}.")
 }
@@ -1283,6 +2006,11 @@ pub const LOGS_CLOCK_SHORT: &str = "A clock looks wrong, so no old log was remov
 pub fn log_in_ram(path: &str, why: &str) -> String {
     format!("The log couldn't be saved on the stick ({why}).  It is at\n  {path}\nin this computer's memory only: it's lost when the computer is turned off.")
 }
+/// `log_in_ram` in short, when an end screen's box has no room for its
+/// rows (the last line must show).
+pub fn log_in_ram_short(path: &str) -> String {
+    format!("The log is in this computer's memory only:\n  {path}")
+}
 pub fn log_none(why: &str) -> String {
     format!("No log was saved: {why}.")
 }
@@ -1312,6 +2040,73 @@ pub const DONE_KEYS: &str = "Tab: buttons | Enter: press | s: shell";
 pub const DRY_DONE_KEYS: &str = "Tab: buttons | Enter: press | l: commands | s: shell";
 pub const STICK_IN_TITLE: &str = "The stick is still in";
 pub const STICK_IN: &str = "Remove the stick first, or the computer may start from it again.";
+// ---- 10c. Restart to go on (Haiku: new partitions are seen only at boot) ----
+pub const SCR_RESTART: &str = "Restart";
+pub const RESTART_TITLE: &str = "Restart to go on";
+pub const RESTART_TEXT: &str = "The disks are partitioned.  Haiku sees new partitions only after a restart, so the restore stops here for now: nothing has failed.\n\nLeave the stick in and press Restart.  bko-rescue starts again from the stick: choose this machine, the same backup and the same disks, and it offers Go on";
+/// The end of `RESTART_TEXT`: the stage Go on carries on from, LABEL its
+/// plain words (bko-holt's `restart_needed`'s `next`).
+pub fn restart_goes_on(label: &str) -> String {
+    format!(", which carries on from {label}.")
+}
+// What bko-holt warned of, on a restore's last screen (QA 6).
+pub const BTN_WARNINGS: &str = "Warnings";
+pub const WARNINGS_KEY: &str = "w: warnings";
+pub const WARNINGS_TITLE: &str = "What bko-holt warned of";
+/// Over a list of the N warnings, or of the first of them, with MORE of
+/// them under < Warnings >.
+pub fn warned(n: usize, more: bool) -> String {
+    format!("{}{}:", there_were(n), if more { " (Warnings shows more)" } else { "" })
+}
+/// N warnings, none of them listed: no room.
+pub fn warned_see(n: usize) -> String {
+    format!("{}.  Warnings shows {}.", there_were(n), if n == 1 { "it" } else { "them" })
+}
+/// The last line under < Warnings >, when N of them aren't kept.
+pub fn warned_more(n: usize) -> String {
+    format!("And {} more, not listed here.", count(n))
+}
+fn there_were(n: usize) -> String {
+    if n == 1 {
+        "There was 1 warning".to_string()
+    } else {
+        format!("There were {} warnings", count(n))
+    }
+}
+/// As the figures under the gauge have it.
+fn count(n: usize) -> String {
+    crate::demo::thousands(u64::try_from(n).unwrap_or(u64::MAX))
+}
+pub const RESTART_KEYS: &str = "Tab: buttons | Enter: press | s: shell";
+// ---- 10d. A followed step's end, the restore not over ----
+/// KNOWN: the run.json of the bko-rescue that started it says more steps
+/// come (an older one's says nothing).
+pub fn step_title(name: &str, known: bool) -> String {
+    format!("{name} {} restored yet", if known { "isn't" } else { "may not be" })
+}
+pub fn step_text(name: &str, known: bool) -> String {
+    let what = if known {
+        "That was one step of the restore, and not the last.  The bko-rescue that ran it is gone, so nothing starts the rest."
+    } else {
+        "That was one step of the restore.  The bko-rescue that ran it is gone, and didn't say whether more steps come after it."
+    };
+    format!("{what}  Don't restart yet: {name} may not start from these disks.\n\nGo on leads to the first screen.  Choose this machine, the same backup and the same disks there: bko-rescue finds the restore begun here, and offers to go on with it.")
+}
+/// `step_text`, with that bko-rescue still open (`go_on_there` follows).
+pub fn step_elsewhere(known: bool) -> String {
+    format!("That was one step of the restore{}", if known { ", and not the last.  The next one didn't start." } else { ".  It isn't known here whether more steps come after it." })
+}
+/// A followed restore's bko-rescue, pid PID, is still open: only that one
+/// goes on, tries again, or restarts.
+pub fn go_on_there(pid: u32) -> String {
+    format!("The bko-rescue that runs this restore is still open (pid {pid}): go on there.  {}", end_it(pid))
+}
+pub fn restart_there(pid: u32) -> String {
+    format!("The bko-rescue that ran this restore is still open (pid {pid}): restart from there.  {}", end_it(pid))
+}
+fn end_it(pid: u32) -> String {
+    format!("If you can't get to it, end it from the shell here:\n  kill {pid}")
+}
 pub const OFF_FAILED_TITLE: &str = "That didn't work";
 pub fn off_failed(what: &str, why: &str) -> String {
     format!("{what} failed: {why}\n\nThe shell can do it by hand.")
@@ -1341,6 +2136,12 @@ pub const FAILURE_KEYS: &str = "Tab: buttons | Enter: press | h: help | r: repor
 pub const POWER_OFF_TITLE: &str = "Turn the computer off?";
 pub const POWER_OFF_TEXT: &str = "The disks stay as they are, half written.  After a restart, the restore may have to start again from the beginning: what this session knows of them goes with the power.";
 pub const NOT_STARTED: &str = "bko-holt couldn't be started";
+pub const MAY_RUN_TITLE: &str = "the restore may be running";
+/// systemd doesn't say whether it started bko-holt, in UNIT (WHY: what came
+/// instead).
+pub fn may_run(unit: &str, why: &str) -> String {
+    format!("systemd was asked to start bko-holt, and didn't say whether it did ({why}).  The restore may be running, and writing the disks.\n\nDon't turn the computer off, and don't start another restore.  Leave bko-rescue and start it again: it finds a restore that is running, and shows it.  In the shell, this tells whether it runs:\n  systemctl status {unit}\n\n{BACKUP_SAFE}")
+}
 pub const BAD_EVENTS: &str = "bko-holt's events didn't make sense";
 pub const NO_END: &str = "bko-holt ended without its end event";
 pub const NOT_ASKED: &str = "bko-holt didn't run what was asked for";
@@ -1385,6 +2186,7 @@ pub fn moved_unknown(node: &str) -> String {
 }
 pub const MOVED_WHY: &str = "Try again writes only the disks whose confirmation you typed, as they were then.  Another disk may have taken one's name, or a disk was added or taken out.";
 pub const MOVED_TODO: &str = "Go back to Disks, choose the disks again, and confirm them on Review.  Nothing more was written.";
+pub const BTN_FIRST: &str = "First screen";
 pub const ATTACHED_NO_RETRY: &str = "This restore was started by an earlier bko-rescue, so it can't be tried again from here: start again from the first screen.";
 
 // ---- A stage's command failed: the help ----
@@ -1427,6 +2229,10 @@ pub const GENERAL_TITLE: &str = "a command bko-holt runs failed";
 pub const GENERAL_WHY: &str = "Raw output shows the command, its exit status and what it said.";
 pub const GENERAL_TODO: &str = "Try again runs the stage again.  If it fails the same way, make a report: the shell has the disks as they are, mounted at /mnt/bko-target.";
 pub const REPORT_TODO: &str = "Make a report: this is bko-holt's to fix.  The shell has the disks as they are, mounted at /mnt/bko-target.";
+/// bko-holt refused to write (`commit_refused`): what happened says why,
+/// and where the way on is the shell's (Haiku's older restart mark, RT14:
+/// the partition stage again there, a restart, then Resume), says so.
+pub const REFUSED_TODO: &str = "Nothing was written, and trying again would be refused the same way.  If what happened says how to go on, do that in the shell.  Otherwise make a report: this is bko-holt's to fix.";
 pub const RAW_FAILED_TITLE: &str = "What the command said";
 pub fn raw_command(line: &str) -> String {
     format!("Command: {line}")
@@ -1439,10 +2245,25 @@ pub const RAW_STDERR: &str = "bko-holt's own standard error:";
 
 // ---- An earlier bko-rescue's restore ----
 pub const EARLIER_TITLE: &str = "A restore is still running";
-pub fn earlier(name: &str, pid: u32) -> String {
-    format!("A restore of {name}, started by an earlier bko-rescue, is still running here (bko-holt, pid {pid}).  It goes on by itself: Follow it shows it, as it was shown.")
+/// PID: its bko-holt's, once that said it.
+pub fn earlier(name: &str, pid: Option<u32>) -> String {
+    let pid = pid.map(|p| format!(", pid {p}")).unwrap_or_default();
+    format!("A restore of {name}, started by an earlier bko-rescue, is still running here (bko-holt{pid}).  It goes on by itself: Follow it shows it, as it was shown.")
+}
+/// The same, with that bko-rescue (pid PID) still open.
+pub fn earlier_open(name: &str, pid: u32) -> String {
+    format!("A restore of {name} is open in another bko-rescue on this computer (pid {pid}).  Follow it shows its steps here too, and changes nothing there.")
 }
 pub const BTN_FOLLOW: &str = "Follow it";
+pub const ASKING_SYSTEMD: &str = "Asking systemd whether an earlier restore is running.";
+/// MAY_RUN_TITLE at the next start, while systemd still doesn't say.
+pub fn may_run_yet(name: &str, unit: &str) -> String {
+    format!("An earlier bko-rescue asked systemd to start a restore of {name}.  It may be running now, and writing the disks, or may still start: systemd doesn't say.\n\nDon't turn the computer off.  bko-rescue starts no other restore until this is known.  Look again asks systemd once more, and shows a restore that is running.  In the shell, this tells whether it runs:\n  systemctl status {unit}\n\n{BACKUP_SAFE}")
+}
+pub const EARLIER_UNKNOWN_TITLE: &str = "A restore may still be running";
+pub fn earlier_unknown(name: &str) -> String {
+    format!("Another bko-rescue started a restore of {name}, and this one can't tell whether it is still running.  So its password and key files are kept, in memory only: a restart of this computer clears them.  Look again checks once more.  Go on leaves that restore alone: while it runs, bko-holt refuses to start a second one.")
+}
 
 // ---- Problems and their help ----
 pub const BACKUP_SAFE: &str = "Your backup is safe: nothing in it has been changed.";
@@ -1517,6 +2338,21 @@ pub fn login_text(host: &str, user: &str) -> String {
     format!("bko-rescue logs in to {host} with an SSH key, never a password.  Type the path of the private key file that logs in as {user} (one without a passphrase), for example on a USB stick mounted from the shell:")
 }
 pub const LOGIN_AFTER: &str = "The key is copied into this session's memory, used only to read the backups, and wiped when bko-rescue ends.  An empty field: root's own keys only.";
+// A rest-server that wants a login (restlogin.rs).
+pub fn rest_login_text(name: &str, host: &str, user: &str) -> String {
+    format!("{name}'s backups are on {host}, which wants a login: the password of its user {user}.")
+}
+pub const REST_LOGIN_TYPE: &str = "Type the server's password:";
+pub const REST_LOGIN_TYPE_PLAIN: &str = "Type the server's password, or press Enter alone for other choices:";
+pub const REST_LOGIN_AFTER: &str = "This is the server's password, not the backup's: that one is asked for next.  It is kept in this session's memory only, and wiped when bko-rescue ends.";
+pub const REST_LOGIN_TOO_LONG: &str = "The address with this password in it is too long to use.";
+pub fn rest_refused_why(user: &str) -> String {
+    format!("The server refused the login as {user} (it then says no more than that nothing is there), or there's no repository at that address: it may be typed wrong, or the backups were moved.")
+}
+pub const REST_REFUSED_TODO: &str = "Type the server's password again.  If the address is wrong, go back to the first screen and type it, as written on the sheet from when the backups were set up.";
+pub const REST_NO_LOGIN_WHY: &str = "The server answered, but gave no repository at that address: it may be typed wrong, the backups were moved, or the server wants a login.";
+pub const REST_NO_LOGIN_TODO: &str = "Type the address again, as written on the sheet from when the backups were set up.  For a server that wants a login, put its user's name in the address: rest:https://NAME@server/folder.";
+pub const BTN_LOG_IN_AGAIN: &str = "Log in again";
 pub const KEY_NOT_ABSOLUTE: &str = "Type the whole path, from /.";
 pub const KEY_UNREADABLE: &str = "That file can't be read.";
 pub const KEY_TOO_BIG: &str = "That file is too big to be a key.";
@@ -1664,7 +2500,7 @@ pub const REPORT_FAILED: &str = "bko-holt report-bug didn't write the report.  R
 pub const REPORT_NO_STRIP: &str = "The list of what to take out of it (the password hint, the typed address) couldn't be written, so no report was made:";
 pub const VIEW_TITLE: &str = "The report";
 pub const ADVANCED_TITLE: &str = "Advanced: a report that isn't redacted";
-pub const ADVANCED_TEXT: &str = "The report you saved replaces these with stand-ins.  This one keeps them as they are:\n  - the hostname and machine-id\n  - disk serials and WWIDs\n  - the UUIDs and GUIDs of disks, partitions and filesystems\n  - partition and filesystem labels\n  - user names, and the MAC addresses of network ports\n  - ZFS GUIDs, hostids, disk signatures and FAT serials\n  - the backup's address and key-file paths\nNeither report holds a password, a passphrase or a key.";
+pub const ADVANCED_TEXT: &str = "The report you saved replaces these with stand-ins.  This one keeps them as they are:\n  - the hostname and machine-id\n  - disk serials and WWIDs\n  - the UUIDs and GUIDs of disks, partitions and filesystems\n  - partition and filesystem labels\n  - user names, and MAC, IP and e-mail addresses\n  - ZFS GUIDs, hostids, disk signatures and FAT serials\n  - the backup's address and key-file paths\nNeither report holds a password, a passphrase or a key.";
 pub const ADVANCED_WARN: &str = "GitHub issues are public: anyone can read them.  Don't attach this report to an issue.  Share it privately: with whoever set up your backups, or with the developer if they ask for it.";
 pub const ADVANCED_PLAIN: &str = "To make it, type YES.  Enter alone shows the other choices, Back among them.";
 pub const TYPE_YES: &str = "To make it, type YES:";
@@ -1682,34 +2518,53 @@ pub const NO_RAM_FOR_SECRETS: &str = "no file system in memory for the passwords
 pub const ALL: &[&str] = &[
     SCR_MACHINE, SCR_NETWORK, SCR_REPOSITORY, SCR_KEYBOARD, SCR_SNAPSHOT, SCR_REPORT, SCR_DISKS, SCR_START, START_TITLE, CHECK_HOLT_TITLE, CHECKING_HOLT, MACHINE_TITLE,
     MACHINE_NONE_HERE, MACHINE_AFTER, MACHINE_PICK_FIRST, NO_NAME, BTN_TYPE_LOCATION, BTN_KEYBOARD, STATE_CHECKSUM_BAD,
-    SCAN_TITLE, SCANNING, FOUND_TEXT, FOUND_TYPE, FOUND_PICK_FIRST, LAYOUT_OLD_NONE, LAYOUT_OLD_UNREADABLE, LAYOUT_OLD_HEADERS,
+    SCAN_TITLE, SCANNING, FOUND_TEXT, FOUND_TYPE, FOUND_PICK_FIRST, DRIVE_TITLE, BTN_LOOK_AGAIN, DRIVE_ENCRYPTED, DRIVE_IF_ENCRYPTED, LAYOUT_OLD_NONE, LAYOUT_OLD_UNREADABLE, LAYOUT_OLD_HEADERS,
     STATE_CHECKSUM_MISSING, STATE_SCHEMA_UNKNOWN, STATE_UNREADABLE, STATE_OTHER, STATE_NO_REPO, STATE_BAD_REPO, LOCATION_TITLE, LOCATION_ASK,
     LOCATION_EXAMPLES, LOCATION_MISSING, LOCATION_DAMAGED, LOCATION_UNREADABLE, LOCATION_EMPTY, LOCATION_NO_HOLT,
     LOCATION_EMPTY_FIELD, LOCATION_BAD, KEYBOARD_BEFORE_TYPING, TWO_STICKS_TITLE, TWO_STICKS, BTN_RETRY, HOLT_TITLE,
-    HOLT_TOO_OLD, HOLT_NO_LOCK, STARTING, DRY_RUN_BANNER, NETWORK_TITLE, NETWORK_PORTS, NETWORK_NO_PORTS, NETWORK_CANT_LIST, PORT_NO_CABLE,
+    HOLT_TOO_OLD, HOLT_NO_LOCK, LACKS_ONLY_DISK, LACKS_WIPE_SECRET, LACKS_SSH_KEY, LACKS_FIT, LACKS_FIT_FILL_LV, LACKS_OTHER, HOLT_LACKS_TITLE, HOLT_LACKS_WHY, HOLT_LACKS_TODO, HOLT_NO_SFTP_TITLE, HOLT_NO_SFTP_WHY, HOLT_NO_SFTP_TODO, STARTING, DRY_RUN_BANNER, NETWORK_TITLE, NETWORK_PORTS, NETWORK_NO_PORTS, NETWORK_CANT_LIST, PORT_NO_CABLE,
     PORT_NO_ADDRESS, PORT_UP, PORT_UNKNOWN, NO_WIFI, BTN_TRY_AGAIN, BTN_SET_BY_HAND, NETWORK_WAITING, SET_BY_HAND_TITLE,
     SET_BY_HAND, KB_SSH_SHORT, KB_SERIAL_SHORT, PASSWORD_TITLE, TYPE_PASSWORD, PASSWORD_NOT_THIS, PASSWORD_KEPT, TYPE_PASSWORD_PLAIN, PASSWORD_KEPT_PLAIN, BTN_KEPT, YZ_SWAPPED, HINT_HEAD, BTN_RECOVERY,
     OPENING_TITLE, FROM_DEFAULT, FROM_CHOSEN, K_CHANGES, KEYBOARD_SSH, KEYBOARD_SERIAL, KEYBOARD_FIXED, OFFER_TITLE,
     OFFER_DESKTOP, BTN_ANOTHER_LAYOUT, LAYOUT_TITLE, LAYOUT_TEXT, TRY_IT, LAYOUT_FAILED_TITLE, RECOVERY_TITLE, RECOVERY_TEXT,
     RECOVERY_PLAIN, RECOVERY_AFTER, RECOVERY_CHECKING, RECOVERY_SUM, RECOVERY_NOT_IT, RECOVERY_PROBLEM_TITLE, WHICH_TITLE,
-    WHICH_PICK_FIRST, SNAPSHOT_TITLE, NEWEST, NEWEST_USUAL, NONE_ROW, NONE_ROW_WHY, SNAPSHOT_NO_PATH, NEWEST_UNCHECKED, NO_SNAPSHOTS_TITLE, BACKUP_SAFE,
+    STORE_TIMED_OUT, STORE_UNREACHABLE, STORE_NOT_FOUND, STORE_LOGIN, STORE_ERROR, STORE_LIST_UNREAD, STORE_PLACE,
+    WHICH_PICK_FIRST, SNAPSHOT_TITLE, NEWEST, NEWEST_USUAL, NONE_ROW, NONE_ROW_WHY, SNAPSHOT_NO_PATH, NEWEST_UNCHECKED, INCOMPLETE, DEGRADED, MARKED_AFTER, GAPS_TITLE, BTN_USE_BACKUP, BTN_CHOOSE_ANOTHER, NO_SNAPSHOTS_TITLE, BACKUP_SAFE,
     WHAT_HAPPENED, WHY, TODO, BTN_REPORT, BTN_RAW, BTN_NETWORK, BTN_MACHINE, RAW_TITLE, UNREACHABLE_WHY, UNREACHABLE_TODO,
-    UNREACHABLE_TITLE, NOT_FOUND_WHY, NOT_FOUND_TODO, NOT_FOUND_TITLE, LOGIN_WHY, LOGIN_TODO, LOGIN_TITLE, LOGIN_KEY_WHY, LOGIN_KEY_TODO, LOGIN_OTHER_TODO, KEY_CHANGED_TITLE, KEY_CHANGED_WHY, KEY_CHANGED_TODO, KEY_UNKNOWN_TITLE, KEY_UNKNOWN_WHY, KEY_UNKNOWN_TODO, BTN_USE_KEY, HOSTKEY_ASKING_TITLE, BTN_THEY_MATCH, HOSTKEY_KEYS, HOSTKEY_NOT_KEPT, HOSTKEY_NO_HOME, LOGIN_AFTER, KEY_NOT_ABSOLUTE, KEY_UNREADABLE, KEY_TOO_BIG, KEY_PUBLIC, KEY_NOT_KEY, KEY_PASSPHRASE, MISMATCH_WHY,
+    UNREACHABLE_TITLE, NOT_FOUND_WHY, NOT_FOUND_TODO, NOT_FOUND_TITLE, LOGIN_WHY, LOGIN_TODO, LOGIN_TITLE, LOGIN_KEY_WHY, LOGIN_KEY_TODO, LOGIN_OTHER_TODO, KEY_CHANGED_TITLE, KEY_CHANGED_WHY, KEY_CHANGED_TODO, KEY_UNKNOWN_TITLE, KEY_UNKNOWN_WHY, KEY_UNKNOWN_TODO, BTN_USE_KEY, HOSTKEY_ASKING_TITLE, BTN_THEY_MATCH, HOSTKEY_KEYS, HOSTKEY_NOT_KEPT, HOSTKEY_NO_HOME, LOGIN_AFTER, REST_LOGIN_AFTER, REST_LOGIN_TOO_LONG, REST_REFUSED_TODO, REST_NO_LOGIN_WHY, REST_NO_LOGIN_TODO, REST_LOGIN_TYPE, REST_LOGIN_TYPE_PLAIN, BTN_LOG_IN_AGAIN, HOLT_NO_LOGIN_TITLE, HOLT_NO_LOGIN_WHY, HOLT_NO_LOGIN_TODO, LACKS_REPO_FILE, KEY_NOT_ABSOLUTE, KEY_UNREADABLE, KEY_TOO_BIG, KEY_PUBLIC, KEY_NOT_KEY, KEY_PASSPHRASE, MISMATCH_WHY,
     MISMATCH_TODO, MISMATCH_TITLE, ERROR_WHY, ERROR_TODO, ERROR_TITLE, UNREADABLE_LIST, MAKING_REPORT_TITLE, MAKING_REPORT,
     REPORT_TITLE, REPORT_DRY_RUN, REPORT_GITHUB, REPORT_REDACTED, REPORT_PRIVATE, BTN_VIEW, BTN_ADVANCED,
     REPORT_FAILED_TITLE, REPORT_FAILED, REPORT_NO_STRIP, VIEW_TITLE, ADVANCED_TITLE, ADVANCED_TEXT, ADVANCED_WARN, ADVANCED_PLAIN, TYPE_YES,
     TYPE_YES_FIRST, BTN_MAKE_IT, YES, SESSION_FAILED, NO_RAM_FOR_SECRETS,
-    SCR_PASSPHRASES, SCR_RESUME, SCR_REVIEW, SCR_RESTORE, SCR_DONE, SCR_FAILURE, BTN_BACK, DISKS_TITLE, DISKS_KEYS, PLANNING_TITLE, PLANNING, PLANNING_FIT, PLANNING_REVIEW, STATUS_TITLE, STATUS_TEXT, ROLE_SYSTEM, ROLE_SYSTEM_SHORT, ROLE_NOTHING, BY_WWID, BY_IDENTITY, WILL_BE_ERASED, CHOSEN_BY_YOU, NO_TARGET, PLAIN_NO_TARGET, PLAIN_ERASED, NOT_USED, NOT_OFFERED, ALREADY_USED, BLANK, REFUSED_STICK, REFUSED_BACKUP, REFUSED_ROOT, REFUSED_IN_USE, REFUSED_READ_ONLY, REFUSED_SECTOR, BTN_OK, BTN_THESE_ARE_RIGHT, PLAN_FAILED_TITLE, PLAN_FAILED_WHY, PLAN_FAILED_TODO, NO_LAYOUT_TITLE, NO_LAYOUT_WHY, NO_LAYOUT_TODO, NO_LAYOUT_ON_STICK_WHY, NO_LAYOUT_ON_STICK_TODO, LAYOUT_NONE_TYPED, LAYOUT_NO_ID, LAYOUT_NO_HOLT, LAYOUT_NOT_WRITTEN, HEADERS_TITLE, HEADERS_TEXT, HEADERS_FAILED_TITLE, HEADERS_FAILED_WHY, HEADERS_FAILED_TODO, HEADERS_MISMATCH_STICK_TODO, HEADERS_MISMATCH_UNASKED_TODO, LAYOUT_DIFFERS, HEADERS_NO_REPO, HEADERS_NOT_WRITTEN, SNAP_LAYOUT_TITLE, SNAP_LAYOUT_TEXT, SNAP_LAYOUT_FAILED_TITLE, SNAP_LAYOUT_FAILED_WHY, SNAP_LAYOUT_FAILED_TODO, SNAP_LAYOUT_NOT_WRITTEN, LAYOUT_MISSING_TITLE, LAYOUT_MISSING_UNCHECKED, LAYOUT_MISSING_WHY, LAYOUT_MISSING_TODO, UNCHECKED, UNCHECKED_AFTER, NO_LAYOUT_IN_BACKUP_WHY, NO_LAYOUT_IN_BACKUP_TODO, LAYOUT_NONE_TYPED_IN_BACKUP, NO_LAYOUT_NOTICE_TITLE, ADVICE_ROOM, ADVICE_TOO_BIG, ADVICE_NONE, FROM_BACKUP, NOT_FROM_BACKUP, NOT_FROM_BACKUP_TOO_BIG, NO_LAYOUT_ON_STICK_FIRST, NO_LAYOUT_ON_STICK_FIRST_TOO_BIG, NO_LAYOUT_IN_BACKUP_FIRST, NO_LAYOUT_IN_BACKUP_FIRST_TOO_BIG, SHELL_LOOKS, ONE_DISK_KEYS, PUT_IT_ON, NO_SERIAL, NO_CANDIDATES, CANT_RESIZE_WHY, MUCH_SMALLER, A_LITTLE_SMALLER, TOO_SMALL, BIGGER, LITTLE_SMALLER_TITLE, LITTLE_BIGGER_TITLE, MUCH_SMALLER_TITLE, MUCH_BIGGER_TITLE, OFFER_KEYS, SLACK_TEXT, OR_ANOTHER, BTN_SHRINK, BTN_GROW, BTN_KEEP_SIZES, BTN_ANOTHER_DISK, DECIDE_WHY, BEYOND_LIMIT, NO_FIT_ON_STICK, NO_FIT_SMALLER, CHOOSE_ANOTHER, CHOOSE_ONE_FIRST, PASS_NEW, PASS_KEPT_HEADER, PASS_RESUME, LABEL_PASSPHRASE, LABEL_AGAIN, PASSPHRASE_KEYS, PASS_EMPTY, PASS_MISMATCH, BOOT_KB_TITLE, KEYS_DIFFER_TITLE, KEYS_DIFFER_KEYS, BTN_TYPE_ANOTHER, BTN_KEEP_THIS_ONE, PASS_TYPE_ANOTHER, KEY_BLOCKED_TITLE, KEY_FILE_ELSEWHERE, KEY_BLOCKED_TODO, RESUME_TITLE, STARTED_NOT_FINISHED, RESUME_CHOICES, BTN_GO_ON, BTN_START_AGAIN, REVIEW_TITLE, REVIEW_KEYS, REVIEW_ERASE, REVIEW_ERASE_PLAIN, WORD_ERASED, WORD_WRITTEN, WORD_GOES_ON, CHANGES, CHANGES_NONE, NO_PROBLEMS, THIS_STICK, NOTHING_ELSE, NOTHING_CHANGED, CHANGE_PASSPHRASE, NO_OTHER_FS, BTN_RESTORE, BTN_RESTORE_NOW, BTN_SHOW_WHAT, BTN_COMMANDS, BTN_EVERY_COMMAND, REVIEW_PROBLEM_TITLE, REVIEW_PROBLEM_WHY, ERASE_PROBLEM_WHY, REVIEW_PROBLEM_TODO, LV_UNREAD_TODO, BTN_ACCEPT_EMPTY, ACCEPT_EMPTY_TITLE, BTN_LEAVE_EMPTY, BTN_DONT, BTN_TO_DISKS, BYSTANDER_TITLE, A_DISK_LEFT_ALONE, BYSTANDER_WHY, BYSTANDER_TODO, BYSTANDER_NEEDED_TODO, BTN_TO_PASSPHRASES, BTN_TO_RESUME, RESUME_KEYS, REVIEW_KEYS_DRY, REVIEW_NO_ROWS, YZ_SWAPPED_BOOT, DECIDE_KEYS, MUCH_BIGGER_KEYS, COMMANDS_TITLE, OPEN_HEAD, OPEN_NOTHING, OPEN_UNLISTED, OPEN_THEN, ADVANCED_FS_TITLE, ADVANCED_FS_TEXT, ADVANCED_FS_AFTER, AS_IT_WAS, CHANGED, CANT_CHANGE, BTN_UNDO_ALL,
+    SCR_PASSPHRASES, SCR_RESUME, SCR_REVIEW, SCR_RESTORE, SCR_DONE, SCR_FAILURE, BTN_BACK, DISKS_TITLE, DISKS_KEYS, PLANNING_TITLE, PLANNING, PLANNING_FIT, PLANNING_REVIEW, STATUS_TITLE, STATUS_TEXT, ROLE_SYSTEM, ROLE_SYSTEM_SHORT, ROLE_NOTHING, BY_WWID, BY_IDENTITY, WILL_BE_ERASED, CHOSEN_BY_YOU, NO_TARGET, PLAIN_NO_TARGET, PLAIN_ERASED, NOT_USED, NOT_OFFERED, ALREADY_USED, BLANK, UNREAD, REFUSED_STICK, REFUSED_BACKUP, REFUSED_ROOT, REFUSED_IN_USE, REFUSED_UNKNOWN, REFUSED_READ_ONLY, REFUSED_SECTOR, BTN_OK, BTN_THESE_ARE_RIGHT, PLAN_FAILED_TITLE, PLAN_FAILED_WHY, PLAN_FAILED_TODO, NO_LAYOUT_TITLE, NO_LAYOUT_WHY, NO_LAYOUT_TODO, NO_LAYOUT_ON_STICK_WHY, NO_LAYOUT_ON_STICK_TODO, LAYOUT_NONE_TYPED, LAYOUT_NO_ID, LAYOUT_NO_HOLT, LAYOUT_NOT_WRITTEN, HEADERS_TITLE, HEADERS_TEXT, HEADERS_FAILED_TITLE, HEADERS_FAILED_WHY, HEADERS_FAILED_TODO, HEADERS_MISMATCH_STICK_TODO, HEADERS_MISMATCH_UNASKED_TODO, LAYOUT_DIFFERS, HEADERS_NO_REPO, HEADERS_NOT_WRITTEN, SNAP_LAYOUT_TITLE, SNAP_LAYOUT_TEXT, SNAP_LAYOUT_FAILED_TITLE, SNAP_LAYOUT_FAILED_WHY, SNAP_LAYOUT_FAILED_TODO, SNAP_LAYOUT_NOT_WRITTEN, LAYOUT_MISSING_TITLE, LAYOUT_MISSING_UNCHECKED, LAYOUT_MISSING_WHY, LAYOUT_MISSING_TODO, UNCHECKED, UNCHECKED_AFTER, NO_LAYOUT_IN_BACKUP_WHY, NO_LAYOUT_IN_BACKUP_TODO, LAYOUT_NONE_TYPED_IN_BACKUP, NO_LAYOUT_NOTICE_TITLE, ADVICE_ROOM, ADVICE_TOO_BIG, ADVICE_NONE, FROM_BACKUP, NOT_FROM_BACKUP, NOT_FROM_BACKUP_TOO_BIG, NO_LAYOUT_ON_STICK_FIRST, NO_LAYOUT_ON_STICK_FIRST_TOO_BIG, NO_LAYOUT_IN_BACKUP_FIRST, NO_LAYOUT_IN_BACKUP_FIRST_TOO_BIG, SHELL_LOOKS, ONE_DISK_KEYS, PUT_IT_ON, NO_SERIAL, NO_CANDIDATES, CANT_RESIZE_WHY, MUCH_SMALLER, A_LITTLE_SMALLER, TOO_SMALL, BIGGER, LITTLE_SMALLER_TITLE, LITTLE_BIGGER_TITLE, MUCH_SMALLER_TITLE, MUCH_BIGGER_TITLE, OFFER_KEYS, SLACK_TEXT, OR_ANOTHER, BTN_SHRINK, BTN_GROW, BTN_KEEP_SIZES, BTN_ANOTHER_DISK, DECIDE_WHY, BEYOND_LIMIT, NO_FIT_ON_STICK, NO_FIT_SMALLER, CHOOSE_ANOTHER, CHOOSE_ONE_FIRST, PASS_NEW, PASS_KEPT_HEADER, PASS_RESUME, LABEL_PASSPHRASE, LABEL_AGAIN, PASSPHRASE_KEYS, PASS_EMPTY, PASS_MISMATCH, BOOT_KB_TITLE, KEYS_DIFFER_TITLE, KEYS_DIFFER_KEYS, BTN_TYPE_ANOTHER, BTN_KEEP_THIS_ONE, PASS_TYPE_ANOTHER, KEY_BLOCKED_TITLE, KEY_FILE_ELSEWHERE, KEY_BLOCKED_TODO, RESUME_TITLE, STARTED_NOT_FINISHED, RESUME_CHOICES, BTN_GO_ON, BTN_START_AGAIN, REVIEW_TITLE, REVIEW_KEYS, REVIEW_ERASE, REVIEW_ERASE_PLAIN, WORD_ERASED, WORD_WRITTEN, WORD_GOES_ON, CHANGES, CHANGES_NONE, NO_PROBLEMS, THIS_STICK, NOTHING_ELSE, NOTHING_CHANGED, CHANGE_PASSPHRASE, NO_OTHER_FS, BTN_RESTORE, BTN_RESTORE_NOW, BTN_SHOW_WHAT, BTN_COMMANDS, BTN_EVERY_COMMAND, REVIEW_PROBLEM_TITLE, REVIEW_PROBLEM_WHY, ERASE_PROBLEM_WHY, REVIEW_PROBLEM_TODO, LV_UNREAD_TODO, BTN_ACCEPT_EMPTY, ACCEPT_EMPTY_TITLE, BTN_LEAVE_EMPTY, BTN_ERASE_ONLY_COPY, ONLY_COPY_TODO, ONLY_COPY_LVS_TODO, ONLY_COPY_TITLE, LEFT_OUT_TODO, LEFT_OUT_TITLE, ONLY_COPY_SEED_TITLE, ONLY_COPY_PART_TITLE, BTN_ERASE_IT, FS_UNRECOGNISED_TODO, FS_UNRECOGNISED_TITLE, ZFS_STALE_POOL_TODO, ZFS_STALE_POOL_TITLE, UNREAD_TITLE, UNREAD_TODO, BOOT_AREA_TODO, BOOT_AREA_TOO_BIG_TODO, BTN_WITHOUT_BOOT_AREA, BOOT_AREA_TITLE, BTN_YES_GO_ON, BOOT_AREAS_AGAIN, BTN_TO_DO, TO_DO_TITLE, BTN_DONT, BTN_TO_DISKS, LEAVE_OUT_TITLE, BTN_LEAVE_OUT, BTN_TO_LEAVE_OUT, LEAVE_OUT_TODO, LEAVE_OUT_IMAGES_TODO, LEFT_OUT_ROW, PLAIN_LEFT_OUT, BYSTANDER_TITLE, A_DISK_LEFT_ALONE, BYSTANDER_WHY, BYSTANDER_TODO, BYSTANDER_NEEDED_TODO, BTN_TO_PASSPHRASES, BTN_TO_RESUME, RESUME_KEYS, REVIEW_KEYS_DRY, REVIEW_NO_ROWS, YZ_SWAPPED_BOOT, DECIDE_KEYS, MUCH_BIGGER_KEYS, COMMANDS_TITLE, OPEN_HEAD, OPEN_NOTHING, OPEN_UNLISTED, OPEN_THEN, ADVANCED_FS_TITLE, ADVANCED_FS_TEXT, ADVANCED_FS_AFTER, AS_IT_WAS, CHANGED, CANT_CHANGE, BTN_UNDO_ALL,
+    RAW_MISSING_TODO,
     RESTORE_AFTER, DRY_AFTER, RESTORE_KEYS, BTN_CANCEL, BTN_STOP_PLAIN, BTN_LOG, NOW_STARTING, NOW_STOPPING, NOW_BETWEEN, NOTHING_TO_DO, FAILED_WORD, STOPPED_WORD, LESS_THAN_A_MINUTE, STOP_TITLE, DRY_STOP_TITLE, DRY_STOP_TEXT, BTN_KEEP_GOING, BTN_STOP, STOP_KEYS, STOP_FAILED_TITLE, STOP_NO_PID, STOP_NO_LOCK, STOP_LOCK_OTHER, STOP_NOT_SENT, LOG_TITLE, DRY_LOG_TITLE, LOG_NONE,
-    DONE_PASSPHRASE, AFTER_FIRST, LOG_NO_HOLT_LOG, LOG_NO_FOLDER, LOG_NOT_READ, LOGS_CLOCK_SHORT, BTN_RESTART, BTN_POWER_OFF, BTN_RESTART_ANYWAY, BTN_SHOW_COMMANDS, BTN_LEAVE, DONE_KEYS, DRY_DONE_KEYS, STICK_IN_TITLE, STICK_IN, OFF_FAILED_TITLE,
-    STOPPED_EARLY, STOPPED_BY_YOU, BTN_HELP, FAILURE_KEYS, POWER_OFF_TITLE, POWER_OFF_TEXT, NOT_STARTED, BAD_EVENTS, NO_END, NOT_ASKED, UNCLEAR, ATTACHED_NO_RETRY,
-    STICK_GONE, BTN_NO_ENTRY, BTN_PASSPHRASE_AGAIN, HELP_KEYS, BOOT_TITLE, BOOT_WHY_UEFI, BOOT_TODO_UEFI, BOOT_WHY_BIOS, BOOT_TODO_BIOS, NO_ENTRY_TITLE, NO_ENTRY_TEXT, PASSPHRASE_TITLE_HELP, PASSPHRASE_WHAT, PASSPHRASE_WHY, PASSPHRASE_TODO, COPY_TITLE, COPY_WHAT, COPY_WHY, COPY_TODO, LOCK_TITLE, LOCK_WHAT, LOCK_WHY, LOCK_TODO, STOPPED_TITLE, STOPPED_WHAT, BOOT_WHY_READ_ONLY, NO_NEXT_TITLE, NO_NEXT, MOVED_TITLE, WORD_SIZE, WORD_MODEL, WORD_LINK, WORD_SERIAL, MOVED_WHY, MOVED_TODO, STOPPED_TODO, CHECKS_TITLE, CHECKS_WHY, CHECKS_TODO, GENERAL_TITLE, GENERAL_WHY, GENERAL_TODO, REPORT_TODO, RAW_FAILED_TITLE, RAW_TAIL, RAW_STDERR, EARLIER_TITLE, BTN_FOLLOW,
+    DONE_PASSPHRASE, AFTER_FIRST, LOG_NO_HOLT_LOG, LOG_NO_FOLDER, LOG_NOT_READ, LOGS_CLOCK_SHORT, BTN_RESTART, BTN_POWER_OFF, BTN_RESTART_ANYWAY, BTN_SHOW_COMMANDS, BTN_LEAVE, DONE_KEYS, SCR_RESTART, RESTART_TITLE, RESTART_TEXT, BTN_WARNINGS, WARNINGS_KEY, WARNINGS_TITLE, RESTART_KEYS, DRY_DONE_KEYS, STICK_IN_TITLE, STICK_IN, OFF_FAILED_TITLE,
+    STOPPED_EARLY, STOPPED_BY_YOU, BTN_HELP, FAILURE_KEYS, POWER_OFF_TITLE, POWER_OFF_TEXT, NOT_STARTED, BAD_EVENTS, NO_END, NOT_ASKED, UNCLEAR, BTN_FIRST, ATTACHED_NO_RETRY,
+    STICK_GONE, BTN_NO_ENTRY, BTN_PASSPHRASE_AGAIN, HELP_KEYS, BOOT_TITLE, BOOT_WHY_UEFI, BOOT_TODO_UEFI, BOOT_WHY_BIOS, BOOT_TODO_BIOS, NO_ENTRY_TITLE, NO_ENTRY_TEXT, PASSPHRASE_TITLE_HELP, PASSPHRASE_WHAT, PASSPHRASE_WHY, PASSPHRASE_TODO, COPY_TITLE, COPY_WHAT, COPY_WHY, COPY_TODO, LOCK_TITLE, LOCK_WHAT, LOCK_WHY, LOCK_TODO, STOPPED_TITLE, STOPPED_WHAT, BOOT_WHY_READ_ONLY, NO_NEXT_TITLE, NO_NEXT, MOVED_TITLE, WORD_SIZE, WORD_MODEL, WORD_LINK, WORD_SERIAL, MOVED_WHY, MOVED_TODO, STOPPED_TODO, CHECKS_TITLE, CHECKS_WHY, CHECKS_TODO, GENERAL_TITLE, GENERAL_WHY, GENERAL_TODO, REPORT_TODO, REFUSED_TODO, RAW_FAILED_TITLE, RAW_TAIL, RAW_STDERR, EARLIER_TITLE, BTN_FOLLOW, EARLIER_UNKNOWN_TITLE,
 ];
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::text::Clean;
+
+    /// An own disk by what it held, as `disks::role` says it.
+    #[test]
+    fn an_own_disk_is_named_by_what_it_held() {
+        for (role, own) in [(ROLE_SYSTEM, "own system disk"), ("/srv", "own /srv disk"), ("/srv, /home", "own /srv, /home disk"), (ROLE_NOTHING, "own disk")] {
+            assert_eq!(own_disk_review("CT1000P3PSSD8", "lovelace", role, "22 Nov 2026"), format!("The CT1000P3PSSD8 is lovelace's {own}: anything saved on it after 22 Nov 2026 is lost."));
+            assert_eq!(
+                own_disk(1, "lovelace", role, "22 Nov 2026"),
+                format!("Old disk 1 is lovelace's {own}.  It will be erased and refilled from the 22 Nov 2026 backup: anything saved on it after that is lost.")
+            );
+        }
+        let both = [("CT1000P3PSSD8".to_string(), ROLE_SYSTEM.to_string()), ("ST8000VN004-2M2101".to_string(), ROLE_NOTHING.to_string())];
+        assert_eq!(
+            own_disks_review(&both, "lovelace", "22 Nov 2026"),
+            "Anything saved after 22 Nov 2026 on lovelace's own disks is lost: the CT1000P3PSSD8 (the system) and the ST8000VN004-2M2101 (nothing mounted from it)."
+        );
+    }
 
     #[test]
     fn every_string_is_clean_as_it_is() {
@@ -1719,10 +2574,36 @@ mod tests {
         }
         for s in [
             machine_here("x", "y"),
+            holt_lacks(LACKS_ONLY_DISK),
+            holt_lacks(LACKS_WIPE_SECRET),
+            holt_lacks_what(LACKS_SSH_KEY),
+            holt_no_sftp_what("lovelace", "sftp://nas.local/backotter/lovelace"),
             found_of(&["lovelace".to_string(), "babbage".to_string()]),
             store_kept("WD Elements 25A3, 4.00 TB", "/run/bko-store/sdb4"),
+            drive_labelled("BKO BACKUP"),
+            drive_by_uuid("ABCD-1234"),
+            drive_serial("WX12"),
+            drive_missing("lovelace", "the drive labelled BKO (ext4)"),
+            drive_locked("lovelace", "the drive labelled BKO (encrypted, ext4)", "/dev/sdb1", "bko-sdb1"),
+            drive_unlocked("lovelace", "the drive labelled BKO (encrypted, ext4)", "/dev/sdb1", "bko-sdb1"),
+            drive_no_backups("lovelace", "the drive labelled BKO (ext4)", "WD Elements 25A3, 4.00 TB"),
+            drive_several("lovelace", "the drive labelled BKO (ext4)", 2),
+            drive_cant_look("lovelace", "the drive labelled BKO (ext4)"),
+            kept_on_drive("lovelace", "WD Elements 25A3, 4.00 TB", "/run/bko-store/sdb4/backotter/machines/x/repo"),
+            kept_on_drive_rw("lovelace", "WD Elements 25A3, 4.00 TB", "/mnt/backotter/machines/x/repo"),
+            drive_guessed("1b2c3d4e-0000-4000-8000-000000000001"),
+            drive_cant_read("lovelace", "the drive labelled BKO (xfs)", "/dev/sdb1", Some("mount: wrong fs type")),
+            drive_cant_read("lovelace", "the drive labelled BKO (xfs)", "/dev/sdb1", None),
+            drive_copies("lovelace", "the drive labelled BKO (ext4)", &["WD Elements 25A3, 4.00 TB".to_string(), "/dev/sdc1".to_string()]),
             opening_store("lovelace", "WD Elements 25A3, 4.00 TB"),
             which_store_text(2),
+            which_store_failed_text(1, &["babbage"]),
+            which_store_failed_text(2, &["babbage", "turing"]),
+            which_store_none_text(false, &["babbage"]),
+            which_store_none_text(true, &["babbage", "turing"]),
+            which_failed_row("babbage    ", "repo_error"),
+            which_failed_line("babbage", STORE_ERROR, "repo_error"),
+            which_failed_why("babbage", STORE_TIMED_OUT, "timeout"),
             layout_from_old(Some("22 Nov 2026 01:00 UTC")),
             layout_from_old(None),
             network_text("x", "y"),
@@ -1733,10 +2614,17 @@ mod tests {
             hostkey_title("nas.local"),
             hostkey_text("nas.local", "SHA256:x", "/etc/ssh/ssh_host_ed25519_key.pub"),
             login_title("nas.local"),
+            rest_login_text("lovelace", "nas.local", "m"),
+            rest_refused_why("m"),
+            holt_no_login_what("lovelace", "rest:https://m@nas.local/lovelace"),
             login_text("nas.local", "root"),
             offer("lovelace", "German", "de, nodeadkeys", "English (US)"),
             report_in_ram("/run/bko-rescue/reports/x"),
             stop_text("lovelace", true),
+            problem_title(MAY_RUN_TITLE),
+            may_run("bko-rescue-load-411-1", "no answer in 60 s"),
+            may_run_yet("lovelace", "bko-rescue-load-411-1"),
+            ASKING_SYSTEMD.to_string(),
             open_check("/dev/md/1"),
             open_stdin(412),
             row_cant_resize("/", Some("41.7 GB")),
@@ -1746,12 +2634,33 @@ mod tests {
             dry_done(92, Some(("184,233 files, 41.7 GB", 1))),
             token_tpm2("cryptroot"),
             log_on_stick_at("lovelace", "backotter/machines/x", "20261123T141812Z.log.gz"),
+            log_in_ram_short("/run/bko-rescue/restore-logs/20261123T141812Z.log.gz"),
             logs_clock("2000-01-01 00:03:12", "2026-11-23 14:18:12"),
             logs_clock("2000-01-01 00:03:12", "2000-01-01 00:03:12"),
-            earlier("lovelace", 4711),
+            earlier("lovelace", Some(4711)),
+            earlier("lovelace", None),
+            step_title("lovelace", true),
+            step_text("lovelace", true),
+            step_text("lovelace", false),
+            warned(1, false),
+            warned(1234, true),
+            warned_see(1),
+            warned_see(1234),
+            warned_more(1234),
+            step_elsewhere(true),
+            step_elsewhere(false),
+            go_on_there(4711),
+            restart_there(4711),
+            now_next(4711),
+            earlier_open("lovelace", 4711),
+            earlier_unknown("lovelace"),
             old_disk(1, "Samsung SSD 870 EVO 500GB", "500 GB", ROLE_SYSTEM),
             shrink_text(true, "/", "465 GB", "445 GB", "4.3", Some("41.7 GB")),
-            review_head("lovelace", Some("Debian 13"), "22 Nov 2026 02:00 CET", Some("61.2 GB"), false),
+            review_head("lovelace", Some("Debian 13"), None, "22 Nov 2026 02:00 CET", Some("61.2 GB"), false),
+            review_head("lovelace", Some("Debian 13"), Some(INCOMPLETE), "22 Nov 2026 02:00 CET", Some("61.2 GB"), false),
+            scan_failed("it took too long, and was stopped"),
+            scan_skipped(&["sdc1".to_string(), "sdd2".to_string()]),
+            gaps_text("22 Nov 2026 02:00 CET", &[Gap::Partial(Some(3)), Gap::LeftOut("/home".into()), Gap::Degraded("md0".into()), Gap::Refused, Gap::Asks]),
             boot_kb("lovelace", "German", "English (US)", Some("German"), Some(YZ_SWAPPED_BOOT), None),
             boot_kb("lovelace", "English (US)", "German", None, None, Some("the passphrase for /home")),
             kb_start_differs("English (US)", "lovelace", &["English (US)".to_string(), "German".to_string()]),
@@ -1761,10 +2670,74 @@ mod tests {
             by_size_tail("12.9 GB vdb", true),
             review_unshown("sdq"),
             bystander_what("the KINGSTON SA400S37480G", "x"),
+            leave_out(Some("Ubuntu Core"), &[old_disk_named(2, "WDC WD20EFRX-68EUZN0", "2.00 TB", "/srv")], None),
+            leave_out(None, &["Old disk 2".to_string(), "Old disk 3".to_string(), "Old disk 4".to_string()], None),
+            leave_out(None, &["Old disk 2".to_string(), "Old disk 3".to_string()], Some(&["nas/a".to_string(), "nas/b".to_string()])),
+            only_copy(Lack::Unmounted, "sdb2", Some("ext4"), Some("/data"), Some("the WDC WD20EFRX-68EUZN0 (sdb)"), None),
+            only_copy(Lack::Unmounted, "sdb2", None, None, None, None),
+            only_copy(Lack::Hidden, "sdb2", None, None, None, Some("mount it elsewhere")),
+            only_copy(Lack::HiddenPart, "sdb2", None, None, None, None),
+            only_copy(Lack::Part, "sdb2", None, None, None, Some("mount it whole")),
+            only_copy(Lack::OwnTree, "sdb2", None, None, None, None),
+            only_copy(Lack::UnmountedApart, "sdb2", None, None, None, None),
+            only_copy(Lack::Unknown, "sdb2", None, None, None, None),
+            only_copy_todo(Lack::Hidden, Some("mount it elsewhere")),
+            only_copy_todo(Lack::HiddenPart, None),
+            only_copy_todo(Lack::OwnTree, None),
+            comes_back_without("sdb2"),
+            come_back_without(3),
+            left_out("sdb2 (ntfs \"Windows\", 300 GiB), ZFS dataset tank/old", "the WDC WD20EFRX-68EUZN0 (sdb)"),
+            only_copy_seed(None, false, "sdb2", None),
+            only_copy_seed(None, true, "sdb2", None),
+            only_copy_seed(Some(Lack::Hidden), false, "sdb2", Some("mount it elsewhere")),
+            only_copy_seed(Some(Lack::HiddenPart), false, "sdb2", None),
+            only_copy_seed(Some(Lack::OwnTree), false, "sdb2", None),
+            only_copy_seed(Some(Lack::Unknown), false, "sdb2", None),
+            only_copy_seed(Some(Lack::Unknown), true, "sdb2", None),
+            only_copy_seed_todo(false, false),
+            only_copy_seed_todo(true, false),
+            only_copy_seed_todo(true, true),
+            only_copy_seed_todo(false, true),
+            seed_comes_back_empty("sdb2", false),
+            seed_comes_back_empty("sdb2", true),
+            only_copy_undated(Lack::Unmounted, "sdb2", Some("vfat"), Some("/data"), Some("the WDC WD20EFRX-68EUZN0 (sdb)"), None),
+            only_copy_undated(Lack::Hidden, "sdb2", None, None, None, Some("mount it elsewhere")),
+            only_copy_undated(Lack::HiddenPart, "sdb2", None, None, None, None),
+            only_copy_undated(Lack::Part, "sdb2", None, None, None, Some("mount it whole")),
+            only_copy_undated(Lack::OwnTree, "sdb2", None, None, None, None),
+            only_copy_undated(Lack::UnmountedApart, "sdb2", None, None, None, None),
+            only_copy_undated(Lack::Unknown, "sdb2", None, None, None, None),
+            unread(Lack::Unmounted, "sdb2", Some("ext4"), Some("/data"), Some("the WDC WD20EFRX-68EUZN0 (sdb)"), "sdb2 can't be read at byte 0 (x)", None),
+            unread(Lack::HiddenPart, "sdb2", None, None, None, "x", None),
+            unread(Lack::OwnTree, "sdb2", None, None, None, "x", None),
+            unread(Lack::Unmounted, "sdb2", None, None, None, "x", Some(&old_pool(None, None))),
+            fs_unrecognised("sd0d", Some("gefs"), Some("/data"), true),
+            fs_unrecognised("vg/x", None, None, false),
+            raw_missing("pve/vm-101-disk-0", Some("/data")),
+            raw_missing("pve/vm-101-disk-0", None),
+            zfs_stale_pool("vdb1", Some("rpool"), Some("900"), Some("777"), Some("the WDC WD20EFRX-68EUZN0 (sdb)"), None),
+            zfs_stale_pool("vdb1", None, None, None, None, None),
+            zfs_stale_pool("dm-3", Some("rpool"), Some("900"), Some("777"), Some("the WDC WD20EFRX-68EUZN0 (sdb)"), Some(&stale_pool_container("crypto_LUKS", Some("sdb2")))),
+            zfs_stale_pool("md127", None, None, None, None, Some(&stale_pool_container("linux_raid_member", None))),
+            stale_pool_container("other", None),
+            zfs_not_imported("vdb1", Some("tank"), Some("900")),
+            zfs_not_imported("vdb1", None, None),
+            boot_area("vdb2", "esp", true, "unsure", false, Some("put it there")),
+            boot_area("dk0", "esp", false, "yes", true, None),
+            boot_area("vtbd0p1", "boot_code", false, "yes", false, None),
+            boot_area("vda", "boot_areas", false, "no", false, None),
+            boot_area_change("vda"),
+            boot_area_again("vdb2", "put it there"),
+            boot_areas_short("vdb2", 1),
+            come_back_empty(3, false),
+            left_out_change("Old disk 2 (WDC WD20EFRX-68EUZN0)", None),
+            left_out_change("Old disk 2 (WDC WD20EFRX-68EUZN0)", Some(&["nas/a".to_string()])),
             opens_disks(&["the system disk (CT1000P3PSSD8)".to_string(), "the /srv disk (WDC WD20EFRX-68EUZN0)".to_string()]),
+            own_disks_review(&[("CT1000P3PSSD8".to_string(), ROLE_SYSTEM.to_string()), ("WDC WD20EFRX-68EUZN0".to_string(), "/srv".to_string())], "lovelace", "22 Nov 2026"),
             headers_failed("x"),
             layout_from_stick("20 Nov 2026 03:00 CET"),
             snap_layout_failed("x"),
+            layout_not_back("French (AZERTY) (fr)", "an unknown layout"),
             layout_missing_since("1 Dec 2026 03:00 CET"),
             left_out_why(Some("stick_full"), Some(20 << 20), false),
             left_out_why(Some("system_too_big"), Some(70 << 20), false),
@@ -1783,6 +2756,19 @@ mod tests {
         ] {
             assert_eq!(Clean::text(&s, usize::MAX).as_str(), s);
         }
+    }
+
+    /// Every gap is named, long lists cut after three.
+    #[test]
+    fn what_a_backup_lacks_in_words() {
+        let left = |v: &[&str]| v.iter().map(|x| Gap::LeftOut(x.to_string())).collect::<Vec<_>>();
+        let t = gaps_text("22 Nov 2026 02:00 CET", &left(&["/a", "/b", "/c", "/d", "vg0/e"]));
+        assert_eq!(t, "The backup of 22 Nov 2026 02:00 CET:\n- Left out of it, so empty after a restore: /a, /b, /c and 2 more.\n\nChoosing it erases nothing yet.  Use this backup all the same?");
+        assert!(gaps_text("x", &left(&["/a", "/b"])).contains(": /a and /b."));
+        assert!(gaps_text("x", &[Gap::Partial(Some(1))]).contains("whole when it was made: 1.  "));
+        assert!(gaps_text("x", &[Gap::Partial(None)]).contains("whole when it was made: an unknown number.  "));
+        assert!(gaps_text("x", &[Gap::Degraded("md0".into())]).contains("made: md0.  Restored here, it may be degraded again, or the restore is refused.  \"Restore this PC\""));
+        assert!(gaps_text("x", &[Gap::Refused]).contains("a restore refuses it as it is") && gaps_text("x", &[Gap::Asks]).contains("needs a decision from you"));
     }
 
     /// Open question 47: the characters named, the rest counted.

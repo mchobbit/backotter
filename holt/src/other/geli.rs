@@ -19,8 +19,8 @@ use super::{Found, RawDisk};
 use crate::bytes::FileSource;
 use crate::json::{Obj, Value};
 use crate::load::RUN_DIR;
-use crate::load::commands::{Builder, Cmd, OnMark};
-use crate::load::layout::Layout;
+use crate::load::commands::{Builder, Cmd, OnMark, Undo};
+use crate::load::layout::{Layout, TableKind};
 use crate::mounts::FstabEntry;
 use crate::probe::geli::{self as meta, Meta};
 use crate::probe::{self, Content};
@@ -248,7 +248,7 @@ impl Source {
             }
         }
         Self {
-            attached: parse_list(&sys.run("geli", &["list"]).unwrap_or_default()),
+            attached: parse_list(&sys.ask("geli", &["list"]).unwrap_or_default()),
             loader: parse_conf(&sys.read("/boot/loader.conf").unwrap_or_default()),
             rc,
         }
@@ -311,6 +311,12 @@ pub fn dump_partition(
     });
     let provider = att.map_or_else(|| format!("{}.eli", f.name), |a| a.name.clone());
     let mut names = names_of(f, glabel);
+    let open = |n: &&String| sys.exists(&format!("/dev/{n}.eli"));
+    if let Some(n) = names.iter().find(open).filter(|_| att.is_none()) {
+        sys.warn(format!(
+            "/dev/{n}.eli: `geli list` doesn't list it: what is in it isn't in the dump"
+        ));
+    }
     if let Some(a) = att {
         if !names.contains(&a.consumer) {
             names.push(a.consumer.clone());
@@ -323,7 +329,10 @@ pub fn dump_partition(
         let size = provider_size(sys, &dev, f.size, m);
         if sys.privileged {
             match FileSource::open_sized(&sys.p(&dev), size) {
-                Ok(s) => inner = probe::probe_all(&s),
+                Ok(s) => {
+                    inner = probe::probe_all(&s);
+                    sys.warn_unread(&dev, &s);
+                }
                 Err(e) => sys.warn(format!("{dev}: {e}")),
             }
         }
@@ -373,7 +382,20 @@ pub fn dump_partition(
     rec.put("onetime", att.is_some_and(|a| a.onetime));
     rec.put("content", probe::content_json(&inner));
     rec.put("keyed_by", keyed_by.as_str());
+    // A key file with a symbolic link on its path: where it leads in the
+    // source's tree (docs/design/geli-zfs-key-link.md), so load can refuse
+    // one the restore can't set a key slot from before `geli init`.
+    let links: Vec<Value> = files
+        .iter()
+        .filter_map(|k| {
+            crate::keylink::of_path(sys, k)
+                .map(|l| l.into_entry(Obj::new().set("key_file", k.as_str()).into()))
+        })
+        .collect();
     rec.put("keyfiles", files);
+    if !links.is_empty() {
+        rec.put("keyfile_links", links);
+    }
     for (k, v) in ufs.0 {
         rec.put(&k, v);
     }
@@ -469,6 +491,11 @@ struct Prov {
     meta: Option<Meta>,
     /// What --key-file NAME= takes for it.
     names: Vec<String>,
+    /// Its GPT names, the provider's own first when it was attached by one,
+    /// then the partition's label's (gpt/LABEL) and its partition GUID's
+    /// (gptid/UUID): names the restored table keeps, so a metadata backup
+    /// `geli init -B` wrote under one stays right (`geli_boot`).
+    gpt_names: Vec<String>,
     disk_sector: u64,
     size: u64,
 }
@@ -487,21 +514,53 @@ impl Prov {
             .filter_map(|x| x.as_str().map(str::to_string))
             .collect()
     }
+
+    /// The link the dump found on key file K's path (`keyfile_links`), if
+    /// any: none in a dump made before it was recorded (2026-12-21).
+    fn keyfile_link(&self, k: &str) -> Option<crate::keylink::Link> {
+        self.rec
+            .get("keyfile_links")?
+            .as_array()?
+            .iter()
+            .find(|e| e.get("key_file").and_then(Value::as_str) == Some(k))
+            .and_then(crate::keylink::Link::recorded)
+    }
+
+    /// Why the restore can't set key slot 0 from key file K, a path under
+    /// the target (`safe_target_subpath`): it is under /dev, /proc, /sys or
+    /// /run, which the restore doesn't bring back (a raw key device the
+    /// rescue system would read as its own; `bko-holt key-path` refuses it
+    /// too), or the dump found a link on its path that leads to nothing the
+    /// restore brings back (`keylink::Link::refusal`).  None for a path
+    /// that isn't under the target, which `geli_refusals` names as such.
+    fn keyfile_refusal(&self, k: &str) -> Option<String> {
+        if !crate::load::commands::safe_target_subpath(k) {
+            return None;
+        }
+        if !crate::keylink::in_restored_tree(k) {
+            return Some(format!(
+                "{k} is under /dev, /proc, /sys or /run, which the restore doesn't bring back"
+            ));
+        }
+        self.keyfile_link(k).and_then(|l| l.refusal(k))
+    }
 }
 
 fn providers(layout: &Layout) -> Vec<Prov> {
     let mut out = Vec::new();
     for d in &layout.disks {
-        let whole = (d.name.clone(), d.content.clone(), None, d.size_bytes);
+        let whole = (d.name.clone(), d.content.clone(), None, None, d.size_bytes);
+        let gpt = d.table.as_ref().is_some_and(|t| t.kind == TableKind::Gpt);
         let parts = d.parts.iter().map(|p| {
             (
                 p.name.clone(),
                 p.content.clone(),
                 p.label.clone(),
+                p.uuid.clone().filter(|_| gpt),
                 p.sectors * d.sector_size,
             )
         });
-        for (name, content, label, size) in std::iter::once(whole).chain(parts) {
+        for (name, content, label, uuid, size) in std::iter::once(whole).chain(parts) {
             if content.get("type").and_then(Value::as_str) != Some("geli") {
                 continue;
             }
@@ -516,23 +575,77 @@ fn providers(layout: &Layout) -> Vec<Prov> {
                 .and_then(Value::as_str)
                 .map_or_else(|| format!("{name}.eli"), str::to_string);
             let mut names = vec![name.clone()];
-            names.extend(label.and_then(|l| freebsd::gpt_node(&l)));
+            let node = label.and_then(|l| freebsd::gpt_node(&l));
+            names.extend(node.clone());
             let base = provider.trim_end_matches(".eli").to_string();
             if !names.contains(&base) {
-                names.push(base);
+                names.push(base.clone());
             }
+            let mut gpt_names = Vec::new();
+            if base.starts_with("gpt/") || base.starts_with("gptid/") {
+                gpt_names.push(base);
+            }
+            gpt_names.extend(node);
+            gpt_names.extend(uuid.filter(|u| is_guid(u)).map(|u| format!("gptid/{}", u.to_ascii_lowercase())));
+            let mut seen = Vec::new();
+            gpt_names.retain(|n| {
+                let new = !seen.contains(n);
+                seen.push(n.clone());
+                new
+            });
             out.push(Prov {
                 src: name,
                 provider,
                 rec,
                 meta: m,
                 names,
+                gpt_names,
                 disk_sector: d.sector_size,
                 size,
             });
         }
     }
     out
+}
+
+/// Each provider's GPT names that are its for certain (`geli_boot`'s
+/// backup names): one a provider was attached by is that provider's (GEOM
+/// made the node for it); any other only when no other provider of the
+/// layout has it too.  GPT labels can repeat, and a disk copied whole
+/// repeats its partition GUIDs: GEOM gives such a node to whichever
+/// partition it tastes first, so a backup under it names neither for
+/// certain, and is left as it is.
+fn gpt_owned(provs: &[Prov]) -> Vec<Vec<String>> {
+    let attached = |p: &Prov, n: &str| p.provider.trim_end_matches(".eli") == n;
+    provs
+        .iter()
+        .map(|p| {
+            p.gpt_names
+                .iter()
+                .filter(|n| {
+                    if provs.iter().any(|o| attached(o, n)) {
+                        attached(p, n)
+                    } else {
+                        provs.iter().filter(|o| o.gpt_names.contains(n)).count() == 1
+                    }
+                })
+                .cloned()
+                .collect()
+        })
+        .collect()
+}
+
+/// A GUID as GPT writes it, 8-4-4-4-12 hex digits: what /dev/gptid/ names.
+fn is_guid(u: &str) -> bool {
+    let b = u.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                *c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
 }
 
 /// What's inside the GELI provider on `src`, for format: (its .eli name,
@@ -592,6 +705,58 @@ const GELI_PASS_MAX: u64 = 255;
 
 pub(crate) fn tmp_key(src: &str) -> String {
     format!("{RUN_DIR}/keys/{}.key", super::safe_run_token(src, "prov"))
+}
+
+/// The boot stage's setkey words for SRC's restored key file K (keyed by
+/// KEYED): K resolved inside the restored tree T into the shell variable
+/// VAR (`bko-holt key-path`, docs/design/geli-zfs-key-link.md), as the
+/// restored system's loader and rc.d/geli read it (a chroot at T's root),
+/// never followed in the rescue system: an absolute link, or `..` past /,
+/// would key the provider with the rescuer's file.  A refusal, or a
+/// `key-path` that can't run, fails the step there, before setkey and
+/// before the step after it removes the temporary key, with a text saying
+/// what still opens the provider and how to go on.  `key-path` runs as
+/// `"${BKO_HOLT:-bko-holt}"`: exec gives a key step `BKO_HOLT`, the
+/// bko-holt running the plan (on FreeBSD, the rescue image's own build).
+fn setkey_key_path(t: &str, k: &str, var: &str, src: &str, keyed: KeyedBy) -> String {
+    use crate::keylink::{REFUSED, REFUSED_LINK, Why, call};
+    use crate::load::shell_quote as q;
+    let failed = format!(
+        "{src}: bko-holt key-path (BKO_HOLT, else the bko-holt on PATH) could not be run, so GELI key slot 0 was not set and nothing was changed; exit status"
+    );
+    format!(
+        "{var}=$({}) || {{ s=$?; case $s in {REFUSED}) echo {} >&2 ;; {REFUSED_LINK}) echo {} >&2 ;; *) echo {} \"$s\" >&2 ;; esac; exit $s; }}; ",
+        call(t, k, false, Why::Stderr),
+        q(&setkey_refused(src, k, keyed, false)),
+        q(&setkey_refused(src, k, keyed, true)),
+        q(&failed),
+    )
+}
+
+/// The text of a refused key file K of SRC's provider (`setkey_key_path`);
+/// LINKED: refused with a symbolic link on its path (`REFUSED_LINK`).
+/// Before setkey the provider holds only the temporary key: assemble made
+/// it with `-P -K` that key whether keyed by key files alone or by both
+/// (boot's setkey sets the passphrase too).
+fn setkey_refused(src: &str, k: &str, keyed: KeyedBy, linked: bool) -> String {
+    let tmp = tmp_key(src);
+    let go_on = match (linked, keyed) {
+        (false, KeyedBy::Both) => format!(
+            "To go on, put {k} back in the restored tree as the source had it (the backup may not hold it), and run the boot stage again"
+        ),
+        (false, _) => format!(
+            "To go on, put {k} back in the restored tree as the source had it (the backup may not hold it), and run the boot stage again; or start again from the format stage with --key-file {src}=FILE (FILE: the key the source's key file held): the provider is then made with FILE's key, no key slot is set from {k}, and it stays as restored"
+        ),
+        (true, KeyedBy::Both) => format!(
+            "To go on, put the file the link leads to back in the restored tree as the source had it (on a filesystem the restore brings back), and run the boot stage again: --key-file gives a provider keyed by a passphrase and key files only its passphrase, so nothing else can set its key slot 0"
+        ),
+        (true, _) => format!(
+            "To go on, if the backup lacks the file the link leads to (on a filesystem the restore brings back), put that file back in the restored tree as the source had it and run the boot stage again; or start again from the format stage with --key-file {src}=FILE (FILE: the key the source's key file held): the provider is then made with FILE's key, no key slot is set from {k}, and it stays as restored"
+        ),
+    };
+    format!(
+        "{src}: GELI key slot 0 not set: bko-holt key-path refused the restored key file {k} (above). Nothing was changed: the provider still opens only with the temporary key {tmp}, while this run has it (in RAM: after a reboot nothing opens it, and the restore starts again from the format stage). {go_on}"
+    )
 }
 
 impl Builder<'_> {
@@ -698,7 +863,12 @@ impl Builder<'_> {
             // key file with a new passphrase: one to ask for.
             let unlock = match keyed {
                 KeyedBy::Passphrase | KeyedBy::Both => "passphrase",
-                KeyedBy::Keyfile if p.keyfiles().is_empty() => "key_file_elsewhere",
+                KeyedBy::Keyfile
+                    if p.keyfiles().is_empty()
+                        || p.keyfiles().iter().any(|k| p.keyfile_refusal(k).is_some()) =>
+                {
+                    "key_file_elsewhere"
+                }
                 KeyedBy::Keyfile | KeyedBy::Unknown => "temporary",
             };
             self.key_asks.push(crate::load::commands::KeyAsk {
@@ -861,7 +1031,13 @@ impl Builder<'_> {
                 argv: at,
                 ..Cmd::default()
             });
-            self.closers.push(Cmd::new(&["geli", "detach", &eli]));
+            let detach = Cmd::new(&["geli", "detach", &eli]);
+            self.undo.push(Undo {
+                nodes: vec![eli.clone()],
+                close: detach.clone(),
+                wipe: Vec::new(),
+            });
+            self.closers.push(detach);
             self.open_geli(&p.src, &dev, &eli, &open_key);
             if m.auth() {
                 let ss = m.sectorsize.max(512);
@@ -971,6 +1147,18 @@ impl Builder<'_> {
                     self.problems.push(format!(
                         "{src}: GELI key file path {k:?} isn't an absolute path under the target"
                     ));
+                } else if let Some(why) = p.keyfile_refusal(&k) {
+                    // Before `geli init`: the boot stage's `key-path` would
+                    // refuse it after the provider was made with a
+                    // temporary key (docs/design/geli-zfs-key-link.md).
+                    let go_on = if p.keyed_by() == KeyedBy::Both {
+                        "--key-file gives a provider keyed by a passphrase and key files only its passphrase, so none covers it".to_string()
+                    } else {
+                        format!("give --key-file {src}=FILE (the key the source's key file held)")
+                    };
+                    self.problems.push(format!(
+                        "{src}: GELI key file {why}: the restore can't set the provider's key slot 0 from it; {go_on}"
+                    ));
                 }
             }
         }
@@ -978,12 +1166,16 @@ impl Builder<'_> {
     }
 
     /// After the restore: the restored key files put in for the temporary
-    /// ones, and /var/backups' metadata backup written again for the new
-    /// provider (D5).
+    /// ones, and /var/backups' and /boot's metadata backups written again
+    /// for the new providers (D5), all providers' at once (`backup_script`).
     pub(crate) fn geli_boot(&mut self) -> Vec<Cmd> {
         let t = self.opts.target.clone();
+        let q = crate::load::shell_quote;
         let mut out = Vec::new();
-        for p in providers(self.layout) {
+        let mut backs = Vec::new();
+        let provs = providers(self.layout);
+        let owned = gpt_owned(&provs);
+        for (p, gpt) in provs.iter().zip(owned) {
             let (Some(dev), Some(m)) = (self.names.dev(&p.src), p.meta.clone()) else {
                 continue;
             };
@@ -997,11 +1189,18 @@ impl Builder<'_> {
                     .iter()
                     .all(|k| crate::load::commands::safe_target_subpath(k))
             {
-                let mut a: Vec<String> =
-                    vec!["geli".into(), "setkey".into(), "-n".into(), "0".into()];
-                for k in p.keyfiles() {
-                    a.extend(["-K".into(), format!("{t}{k}")]);
+                // Each key file resolved inside T as the restored system
+                // reads it (`bko-holt key-path`), never followed in the
+                // rescue system: a refusal fails the step before setkey,
+                // and the temporary key stays (setkey_key_path).
+                let mut resolve = String::new();
+                let mut words = String::from("geli setkey -n 0");
+                for (i, k) in p.keyfiles().iter().enumerate() {
+                    let var = format!("k{}", i.saturating_add(1));
+                    resolve += &setkey_key_path(&t, k, &var, &p.src, keyed);
+                    words += &format!(" -K \"${var}\"");
                 }
+                let mut a: Vec<String> = Vec::new();
                 let mut pass = None;
                 if keyed == KeyedBy::Both {
                     let f = match self.geli_key(&p, 0) {
@@ -1025,20 +1224,23 @@ impl Builder<'_> {
                     a.push("-P".into());
                 }
                 a.push(dev.clone());
+                for w in &a {
+                    words.push(' ');
+                    words += &q(w);
+                }
                 // The key steps (holt-json.md's open question 25): first
                 // in the stage, before RUN_DIR/keys is wiped.  Each can run
                 // again: setkey and delkey set a slot, never add one.
-                out.push(Cmd {
-                    argv: a,
-                    why: Some(format!(
-                        "{}: the restored key file{} {}",
-                        p.src,
-                        if p.keyfiles().len() == 1 { "" } else { "s" },
-                        p.keyfiles().join(", ")
-                    )),
-                    key_step: true,
-                    ..Cmd::default()
-                });
+                out.push(
+                    Cmd::new(&["sh", "-c", &format!("{resolve}{words}")])
+                        .why(format!(
+                            "{}: the restored key file{} {}",
+                            p.src,
+                            if p.keyfiles().len() == 1 { "" } else { "s" },
+                            p.keyfiles().join(", ")
+                        ))
+                        .key_step(),
+                );
                 out.push(Cmd::new(&["rm", "-f", &tmp_key(&p.src)]).key_step());
                 if keyed == KeyedBy::Both {
                     out.extend(self.geli_slot1(&p, &m, &dev).into_iter().map(Cmd::key_step));
@@ -1050,34 +1252,270 @@ impl Builder<'_> {
             // geli init's backup of the source's metadata describes a
             // master key that no longer exists: `geli restore` from it
             // would destroy the new provider.
+            // A backup under one of the provider's GPT names (`geli init
+            // -B` on /dev/gpt/LABEL writes gpt_LABEL.eli) keeps that name:
+            // the restored table keeps the labels and partition GUIDs.
             let tgt = dev.trim_start_matches("/dev/").replace('/', "_");
             let mut cands = vec![p.src.replace('/', "_")];
-            let base = p.provider.trim_end_matches(".eli").replace('/', "_");
-            if !cands.contains(&base) {
-                cands.push(base);
+            let base = p.provider.trim_end_matches(".eli");
+            if !gpt.iter().any(|n| n == base) {
+                let base = base.replace('/', "_");
+                if !cands.contains(&base) {
+                    cands.push(base);
+                }
             }
-            // Each word shell-quoted; $n too, when a name needs it (a plain
-            // name's script stays as it was).
-            let q = crate::load::shell_quote;
-            let n = if cands.iter().all(|c| q(c) == *c) {
-                "$n"
-            } else {
-                "\"$n\""
-            };
-            let list = cands.iter().map(|c| q(c)).collect::<Vec<_>>().join(" ");
-            let b = q(&format!("{t}/var/backups"));
-            let (qd, qb) = (q(&dev), q(&format!("{t}/var/backups/{tgt}.eli")));
+            backs.push(Backup {
+                src: p.src.clone(),
+                dev,
+                tgt,
+                cands,
+                labels: gpt.iter().map(|n| n.replace('/', "_")).collect(),
+            });
+        }
+        if !backs.is_empty() {
+            let srcs = backs
+                .iter()
+                .map(|b| b.src.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let one = backs.len() == 1;
+            let meta = format!("{RUN_DIR}/geli-meta");
             out.push(
-                Cmd::new(&["sh", "-c", &format!("f=; for n in {list}; do [ ! -f {b}/{n}.eli ] || f=1; done; [ -z \"$f\" ] || {{ (umask 077; geli backup {qd} {qb}) && for n in {list}; do [ {n} = {} ] || rm -f {b}/{n}.eli; done; }}", q(&tgt))])
-                    .why(format!("{}: /var/backups' GELI metadata backup, written again for the new provider (the restored one is the old provider's)", p.src)),
+                Cmd::new(&["sh", "-c", &format!("b={}; {}", q(&format!("{t}/var/backups")), backup_script(&backs, &meta))])
+                    .why(if one {
+                        format!("{srcs}: /var/backups' GELI metadata backup, written again for the new provider (the restored one is the old provider's)")
+                    } else {
+                        format!("{srcs}: /var/backups' GELI metadata backups, written again for the new providers (the restored ones are the old providers'), every one before any old name goes")
+                    }),
+            );
+            // The same for /boot's (geli.md load step 5): bsdinstall's
+            // boot-pool layout makes its provider with `geli init -B
+            // /boot/PROV.eli`, and its /boot is a link into the boot pool
+            // (bootpool/boot), so the directory is the link's, when that
+            // stays in the target; never one outside it (the rescuer's).
+            let qt = q(&t);
+            out.push(
+                Cmd::new(&["sh", "-c", &format!("b=$(realpath {bt} 2>/dev/null) || exit 0; case $b in {qt}/*) ;; *) echo \"/boot leads outside the target ($b): its GELI metadata backups are left as they are\" >&2; exit 0 ;; esac; {}", backup_script(&backs, &meta), bt = q(&format!("{t}/boot")))])
+                    .why(if one {
+                        format!("{srcs}: /boot's GELI metadata backup (geli init -B, the boot-pool layout's), written again for the new provider (the restored one is the old provider's)")
+                    } else {
+                        format!("{srcs}: /boot's GELI metadata backups (geli init -B, the boot-pool layout's), written again for the new providers (the restored ones are the old providers'), every one before any old name goes")
+                    })
+                    .may_lack(&["realpath"]),
             );
         }
         out
     }
 }
 
+/// One provider's metadata backup, to be written again (`geli_boot`): the
+/// new provider's device, the backup's name for it (`geli init -B`'s
+/// default, the device's), the device names the source's backup may have,
+/// and its GPT names (gpt_LABEL, gptid_UUID), which the restored table
+/// keeps: the first of these the source's backup has is the new backup's
+/// name, in place of the device's.
+struct Backup {
+    src: String,
+    dev: String,
+    tgt: String,
+    cands: Vec<String>,
+    labels: Vec<String>,
+}
+
+/// The script that writes the backups again in the directory `$b`, using
+/// the directory `meta` (load's, in RAM) for the new providers' metadata
+/// as read now.  First which providers had a backup there, all of them
+/// before anything is written; then every new backup read into `meta`, and
+/// only when all are read each put in place; then each written one's old
+/// names removed, never a name some provider's new backup now holds.  One
+/// provider's new name can be another's old one (a mirror restored with its
+/// disks' names shifted or swapped).  Nothing but the backups' own names is
+/// written in `$b` when no name is shared so, so a name kept (the source's
+/// device and the new one the same) is written over in place and the
+/// directory keeps the times the restore gave it.
+///
+/// The boot stage runs again (after a rescue reboot, or a retry after a
+/// failed step), so the script must too: a name that is another
+/// provider's new name counts as this provider's old backup only while it
+/// isn't that provider's metadata as it is now (an old backup describes a
+/// master key and salt that no longer exist), and a provider's own new name
+/// holding its own metadata means it had one.  Once one provider's new
+/// backup goes over another's old name, the names alone can no longer tell
+/// (a write stopped part-way leaves a name holding neither), so when names
+/// are shared, which providers had one is kept in `$b/.bko-had`, written
+/// and synced before the first name is written over and removed only when
+/// all is done; a run that finds it takes it as it is.  A provider whose
+/// backup can't be read fails the script with every name as it was.
+///
+/// A provider with GPT names (`Backup::labels`) keeps the first of them
+/// the source's backup has as its new name, chosen at the start of every
+/// run (the name is written over, never removed, so a run again chooses the
+/// same); its device name is then nobody's new name, and whether names are
+/// shared (`.bko-had`) is known only then.
+fn backup_script(bs: &[Backup], meta: &str) -> String {
+    // A GPT name always in quotes, as its redacted form is (report-bug's
+    // proof: a label's pseudonym needs no quoting where the label may).
+    let q = |n: &str| {
+        if bs.iter().any(|b| b.labels.iter().any(|l| n == l || n == format!("{l}.eli"))) {
+            format!("'{}'", n.replace('\'', "'\\''"))
+        } else {
+            crate::load::shell_quote(n)
+        }
+    };
+    let at = |n: &str| format!("\"$b\"/{}", q(&format!("{n}.eli")));
+    let owner = |n: &str| bs.iter().position(|b| b.tgt == n);
+    // A provider with GPT names has its new name in $n{i}, chosen before
+    // anything is written: the first GPT name the source's backup has (a
+    // name never removed once chosen, so a run again chooses the same),
+    // else the device's.  Its device name is someone's new name only when
+    // it was chosen.
+    let dynamic = |i: usize| !bs[i].labels.is_empty();
+    let new_at = |i: usize| {
+        if dynamic(i) {
+            format!("\"$b\"/\"$n{i}.eli\"")
+        } else {
+            at(&bs[i].tgt)
+        }
+    };
+    let chose = |j: usize, n: &str| format!("[ \"$n{j}\" = {} ]", q(n));
+    let names = |b: &Backup| b.cands.iter().chain(&b.labels).cloned().collect::<Vec<_>>();
+    // Names shared for certain (another provider's device name, always its
+    // new one), or only when that provider chose its device name.
+    let (mut shared, mut maybe) = (false, false);
+    for (i, b) in bs.iter().enumerate() {
+        for j in b.cands.iter().filter_map(|n| owner(n)).filter(|j| *j != i) {
+            if dynamic(j) {
+                maybe = true;
+            } else {
+                shared = true;
+            }
+        }
+    }
+    // Shared for certain: the names alone are kept as before.
+    let maybe = maybe && !shared;
+    let had = "\"$b\"/.bko-had";
+    let mut s = format!(
+        "umask 077; d={}; rm -rf \"$d\"; mkdir -p \"$d\" || exit 1; trap 'rm -rf \"$d\"' EXIT; m() {{ [ -f \"$d\"/$1 ] || geli backup \"$2\" \"$d\"/$1 || exit 1; }}; ",
+        q(meta)
+    );
+    for (i, b) in bs.iter().enumerate().filter(|(i, _)| dynamic(*i)) {
+        s += &format!("n{i}={}; ", q(&b.tgt));
+        for l in b.labels.iter().rev() {
+            s += &format!("[ ! -f {} ] || n{i}={}; ", at(l), q(l));
+        }
+    }
+    if maybe {
+        s += "s=; ";
+        for (i, b) in bs.iter().enumerate() {
+            for n in &b.cands {
+                if let Some(j) = owner(n).filter(|j| *j != i) {
+                    s += &format!("[ \"$n{j}\" != {} ] || s=1; ", q(n));
+                }
+            }
+        }
+    }
+    let mut find = String::new();
+    for (i, b) in bs.iter().enumerate() {
+        s += &format!("f{i}=; ");
+        for n in &names(b) {
+            match owner(n) {
+                Some(j) if j != i && dynamic(j) => {
+                    find += &format!(
+                        "[ ! -f {f} ] || {{ {c} && m {j} {dev} && cmp -s {f} \"$d\"/{j}; }} || f{i}=1; ",
+                        f = at(n),
+                        c = chose(j, n),
+                        dev = q(&bs[j].dev)
+                    );
+                }
+                Some(j) if j != i => {
+                    find += &format!(
+                        "[ ! -f {f} ] || {{ m {j} {dev}; cmp -s {f} \"$d\"/{j}; }} || f{i}=1; ",
+                        f = at(n),
+                        dev = q(&bs[j].dev)
+                    );
+                }
+                _ => find += &format!("[ ! -f {} ] || f{i}=1; ", at(n)),
+            }
+        }
+        if !b.cands.contains(&b.tgt) {
+            find += &format!(
+                "[ ! -f {f} ] || {{ m {i} {dev}; ! cmp -s {f} \"$d\"/{i}; }} || f{i}=1; ",
+                f = at(&b.tgt),
+                dev = q(&b.dev)
+            );
+        }
+    }
+    let name_of = |i: usize| {
+        if dynamic(i) {
+            format!("\"$n{i}\"")
+        } else {
+            q(&bs[i].tgt)
+        }
+    };
+    if shared || maybe {
+        let arms: String = (0..bs.len())
+            .map(|i| format!("{}) f{i}=1 ;; ", name_of(i)))
+            .collect();
+        s += &format!(
+            "if [ -f {had} ]; then while read -r n; do case $n in {arms}esac; done < {had}; else {find}fi; "
+        );
+    } else {
+        s += &find;
+    }
+    // Every new backup read before any name is written: one that can't be
+    // leaves them all as they were.
+    for (i, b) in bs.iter().enumerate() {
+        s += &format!("[ -z \"$f{i}\" ] || m {i} {}; ", q(&b.dev));
+    }
+    let when = if maybe { "[ -z \"$s\" ] || " } else { "" };
+    if shared || maybe {
+        let any: String = (0..bs.len()).map(|i| format!("$f{i}")).collect();
+        let lines: String = (0..bs.len())
+            .map(|i| format!("[ -z \"$f{i}\" ] || echo {}; ", name_of(i)))
+            .collect();
+        s += &format!(
+            "{when}[ -z \"{any}\" ] || [ -f {had} ] || {{ {{ {lines}}} > {had}.new && mv {had}.new {had} && sync; }} || exit 1; "
+        );
+    }
+    // Written over an existing name, a backup keeps that file's inode,
+    // owner and mode, as geli backup's own write did.
+    for i in 0..bs.len() {
+        s += &format!("[ -z \"$f{i}\" ] || cat \"$d\"/{i} > {} || exit 1; ", new_at(i));
+    }
+    for (i, b) in bs.iter().enumerate() {
+        let mut rm = String::new();
+        for n in names(b).iter().filter(|n| dynamic(i) || **n != b.tgt) {
+            // Never the name this provider chose.
+            let mine = if dynamic(i) {
+                format!("{} || ", chose(i, n))
+            } else {
+                String::new()
+            };
+            match owner(n).filter(|j| *j != i) {
+                Some(j) if dynamic(j) => {
+                    rm += &format!(
+                        "{mine}{{ [ -n \"$f{j}\" ] && {}; }} || rm -f {}; ",
+                        chose(j, n),
+                        at(n)
+                    );
+                }
+                Some(j) => rm += &format!("{mine}[ -n \"$f{j}\" ] || rm -f {}; ", at(n)),
+                None => rm += &format!("{mine}rm -f {}; ", at(n)),
+            }
+        }
+        if !rm.is_empty() {
+            s += &format!("[ -z \"$f{i}\" ] || {{ {rm}}}; ");
+        }
+    }
+    if shared || maybe {
+        s += &format!("{when}rm -f {had} || exit 1; ");
+    }
+    s += "exit 0";
+    s
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// `keyed_by`'s words, typed (`RustAudit1` H9-15): each the dump writes
@@ -1401,6 +1839,7 @@ mod tests {
         };
         let r = r
             .with("sysctl -n kern.disks", "da0 vtbd1 vtbd0 cd0")
+            .with("sysctl -n kern.geom.conftxt", "")
             .with("diskinfo -v vtbd1", &disk("vtbd1"))
             .with("diskinfo -v da0", &disk("da0"))
             .with(
@@ -1510,9 +1949,261 @@ mod tests {
         let v = freebsd::drop_pools(zfs.clone(), &["lane".to_string()]);
         assert_eq!(
             v.compact(),
-            r#"{"pools_from_labels":[{"name":"zroot"}],"zpool_cache":{"zroot":{},"laneX":{}},"tools":{"imported_pools":[{"name":"zroot"}],"datasets":[{"name":"zroot/ROOT"},{"name":"laneX/a"}]}}"#
+            r#"{"pools_from_labels":[{"name":"zroot"},{"name":"lane"}],"zpool_cache":{"zroot":{},"laneX":{}},"tools":{"imported_pools":[{"name":"zroot"}],"datasets":[{"name":"zroot/ROOT"},{"name":"laneX/a"}]}}"#
         );
         assert_eq!(freebsd::drop_pools(zfs.clone(), &[]), zfs);
+    }
+
+    /// `freebsd_ufs_on_geli` as a system on ZFS: its root pool, zroot (GUID
+    /// 777), inside vtbd0p3.eli, with /usr/home in it.  vtbd1's one
+    /// partition holds another zroot (GUID 700), an earlier install's.
+    fn two_zroots() -> (crate::testutil::Tree, crate::sys::FakeRunner) {
+        const COLS: &str = "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies";
+        let (t, r) = freebsd_ufs_on_geli();
+        let vdev = |guid: u32, dev: &str, size: usize| {
+            let cfg = crate::json::parse(&format!(
+                r#"{{"version": 5000, "name": "zroot", "state": 0, "txg": 4, "pool_guid": {guid}, "hostname": "h", "top_guid": 1, "guid": 1,
+                    "vdev_children": 1, "vdev_tree": {{"type": "disk", "id": 0, "guid": 1, "path": "/dev/{dev}", "whole_disk": 1, "ashift": 12}}}}"#
+            ))
+            .unwrap();
+            probe::zfs::pack::vdev(size, &cfg)
+        };
+        t.file("/dev/vtbd0p3.eli", vdev(777, "vtbd0p3.eli", 2 << 20));
+        let mut old = one_part_disk("zfs1", None);
+        let label = vdev(700, "vtbd1p1", 8111 * 512);
+        old[40 * 512..40 * 512 + label.len()].copy_from_slice(&label);
+        t.file("/dev/vtbd1", old);
+        t.file("/etc/fstab", "/dev/vtbd0p2.eli\tnone\tswap\tsw\t0\t0\n/dev/gpt/efiboot0\t/boot/efi\tmsdosfs\trw\t2\t2\n");
+        let row = |name: &str, at: &str| {
+            format!("{name}\tfilesystem\t1\t1000\t96\t{at}\ton\tyes\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tnfsv4\tsa\tlegacy\tnone\toff\tsensitive\ton\toff\t1\n")
+        };
+        let r = r
+            .with("sysctl -n kern.disks", "vtbd1 vtbd0")
+            .with("diskinfo -v vtbd1", "vtbd1\n\t512         \t# sectorsize\n\t4194304     \t# mediasize in bytes (4.0M)\n")
+            .with("diskinfo /dev/vtbd0p3.eli", "/dev/vtbd0p3.eli\t4096\t2097152\t512\n")
+            .with(
+                "sysctl -n kern.geom.conftxt",
+                "0 DISK vtbd0 4194304 512 hd 16 sc 63\n1 PART vtbd0p3 3124736 512 i 3 o 1048576 ty freebsd-ufs xs GPT\n2 ELI vtbd0p3.eli 3121152 4096\n0 DISK vtbd1 4194304 512 hd 16 sc 63\n1 PART vtbd1p1 4152832 512 i 1 o 20480 ty freebsd-ufs xs GPT\n",
+            )
+            .with("mount -p", "zroot/ROOT/default\t/\tzfs\trw\t0 0\n/dev/gpt/efiboot0\t/boot/efi\tmsdosfs\trw\t2 2\nzroot/usr/home\t/usr/home\tzfs\trw\t0 0\n")
+            .with("zpool list -H -o name", "zroot\n")
+            .with("zpool get -H -p -o property,value,source all zroot", "guid\t777\t-\n")
+            .with("zpool status -j --json-int -P zroot", r#"{"pools": {"zroot": {"vdevs": {"zroot": {"vdevs": {}}}}}}"#)
+            .with("zpool status -P", &zroot_on("vtbd0p3.eli"))
+            .with(COLS, &(row("zroot", "none") + &row("zroot/ROOT/default", "/") + &row("zroot/usr/home", "/usr/home")))
+            .with_zfs_props("zroot\tmountpoint\tnone\tlocal\nzroot/ROOT/default\tmountpoint\t/\tlocal\nzroot/usr/home\tmountpoint\t/usr/home\tlocal\n");
+        (t, r)
+    }
+
+    /// `zpool status -P` of a pool zroot on device DEV.
+    fn zroot_on(dev: &str) -> String {
+        format!("  pool: zroot\n state: ONLINE\nconfig:\n\n\tNAME                STATE     READ WRITE CKSUM\n\tzroot               ONLINE       0     0     0\n\t  /dev/{dev}   ONLINE       0     0     0\n\nerrors: No known data errors\n")
+    }
+
+    /// What a dump of `two_zroots` with vtbd0 alone has of zroot: its
+    /// mounts, the devices of its labels, how many imported pools and
+    /// datasets; and the dump's warnings of it.
+    fn zroot_kept(t: &crate::testutil::Tree, r: crate::sys::FakeRunner) -> (Vec<String>, Vec<String>, (usize, usize), Vec<String>) {
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        let v = freebsd::report_only(&sys, super::super::Family::FreeBsd, None, "x", &["vtbd0".to_string()]);
+        let strs = |a: &[Value], k: &str| a.iter().filter_map(|m| m.get_str(k)).map(str::to_string).collect::<Vec<_>>();
+        let zfs = |p: &[&str]| v.arr_at(&[&["storage", "zfs"], p].concat()).to_vec();
+        let labels = zfs(&["pools_from_labels"]);
+        (
+            strs(v.arr_at(&["storage", "mounts"]), "target"),
+            labels.iter().flat_map(|l| l.arr_at(&["member_devices"])).filter_map(Value::as_str).map(str::to_string).collect(),
+            (zfs(&["tools", "imported_pools"]).len(), zfs(&["tools", "datasets"]).len()),
+            sys.warnings().into_iter().filter(|w| w.contains("zroot")).collect(),
+        )
+    }
+
+    /// The root pool of the disk --only-disk keeps lies inside GELI, so the
+    /// disk's own labels don't show it, and the disk left out holds a pool of
+    /// the same name: the dump keeps the root pool and its mounts.
+    #[test]
+    fn a_pool_on_geli_is_kept_beside_a_left_out_namesake() {
+        let (t, r) = two_zroots();
+        let (mounts, labels, tools, warned) = zroot_kept(&t, r);
+        assert_eq!(mounts, ["/", "/boot/efi", "/usr/home"]);
+        assert_eq!(labels, ["vtbd0p3.eli"]);
+        assert_eq!(tools, (1, 3));
+        assert_eq!(warned, Vec::<String>::new());
+
+        // zpool doesn't say where the mounted zroot is: kept, and said.
+        let (t, mut r) = two_zroots();
+        r.answers.remove("zpool status -P");
+        let (mounts, labels, tools, warned) = zroot_kept(&t, r);
+        assert_eq!(mounts, ["/", "/boot/efi", "/usr/home"]);
+        assert_eq!((labels.len(), tools), (1, (1, 3)));
+        assert!(warned.len() == 1 && warned[0].contains("a disk left out has the labels of a pool zroot"), "{warned:?}");
+    }
+
+    /// Neither pool of that name is imported: the one inside GELI on the disk
+    /// that stays is in the dump, which says that load refuses it, as with
+    /// the other disk's pool gone or of another name.
+    #[test]
+    fn a_pool_not_imported_on_geli_is_said_beside_a_left_out_namesake() {
+        let (t, r) = two_zroots();
+        let r = r
+            .with("mount -p", "/dev/gpt/efiboot0\t/boot/efi\tmsdosfs\trw\t2 2\n")
+            .with("zpool list -H -o name", "")
+            .with("zpool status -P", "no pools available\n");
+        let (_, labels, tools, warned) = zroot_kept(&t, r);
+        assert_eq!((labels, tools), (vec!["vtbd0p3.eli".to_string()], (0, 0)));
+        assert!(
+            warned.len() == 1 && warned[0].contains("the ZFS pool zroot (GUID 777) on vtbd0p3.eli of disk vtbd0 isn't imported: nothing in it is in the backup"),
+            "{warned:?}"
+        );
+    }
+
+    /// The zroot imported is the left-out disk's; the one inside GELI on the
+    /// disk that stays is an old one.  Load doesn't refuse the dump for that,
+    /// as it doesn't with both disks in it, and the dump says it isn't in the
+    /// backup.
+    #[test]
+    fn an_old_namesake_on_geli_of_an_imported_left_out_pool_is_said() {
+        let (t, r) = two_zroots();
+        let r = r
+            .with("mount -p", "/dev/vtbd0p2\t/\tufs\trw\t1 1\nzroot/usr/home\t/usr/home\tzfs\trw\t0 0\n")
+            .with("zpool get -H -p -o property,value,source all zroot", "guid\t700\t-\n")
+            .with("zpool status -P", &zroot_on("vtbd1p1"));
+        let (mounts, labels, tools, warned) = zroot_kept(&t, r);
+        assert_eq!(mounts, ["/"]);
+        assert_eq!((labels, tools), (vec![], (0, 0)));
+        assert!(warned.len() == 1 && warned[0].contains("vtbd0p3.eli has the labels of a pool zroot (GUID 777)"), "{warned:?}");
+        assert!(!warned[0].contains("refuses"), "{warned:?}");
+    }
+
+    /// The pool of that name is the left-out disk's: left out as before, with
+    /// its mounts and without a word, also with a cache, log or special device
+    /// on the disk that stays, or half a mirror on a disk that is failing
+    /// (vtbd2: diskinfo has no answer), which is none of the dump's either.
+    #[test]
+    fn a_left_out_pool_stays_out() {
+        let on = zroot_on("vtbd1p1");
+        let with = |class: &str| on.replace("\n\nerrors", &format!("\n\t{class}\n\t  /dev/vtbd0p2   ONLINE       0     0     0\n\nerrors"));
+        let failing = on.replace("\n\nerrors", "\n\t  /dev/vtbd2p1   FAULTED      0     0     0\n\nerrors");
+        for status in [on.clone(), with("cache"), with("logs"), with("special"), failing] {
+            let (t, r) = two_zroots();
+            t.file("/dev/vtbd0p3.eli", probe::ufs::sample::image(""));
+            let geom = r.answers["sysctl -n kern.geom.conftxt"].clone() + "0 DISK vtbd2 4194304 512 hd 16 sc 63\n1 PART vtbd2p1 4152832 512 i 1 o 20480 ty freebsd-zfs xs GPT\n";
+            let r = r
+                .with("sysctl -n kern.disks", "vtbd2 vtbd1 vtbd0")
+                .with("sysctl -n kern.geom.conftxt", &geom)
+                .with("diskinfo /dev/vtbd0p3.eli", "/dev/vtbd0p3.eli\t4096\t131072\t32\n")
+                .with("mount -p", "/dev/vtbd0p3.eli\t/\tufs\trw\t1 1\nzroot/usr/home\t/usr/home\tzfs\trw\t0 0\n")
+                .with("zpool status -P", &status);
+            let (mounts, labels, tools, warned) = zroot_kept(&t, r);
+            assert_eq!(mounts, ["/"], "{status}");
+            assert_eq!((labels.len(), tools), (0, (0, 0)));
+            assert_eq!(warned, Vec::<String>::new());
+        }
+    }
+
+    /// A pool with devices both on a disk of the dump and on one left out:
+    /// load refuses it for those the dump doesn't have, and the dump says so,
+    /// by load's own word: a pool in GELI there or on a plain partition, a
+    /// mirror's half or a log.  Nothing is said where load has them all: with
+    /// both disks in the dump, or the pool exported and all its disks left out.
+    #[test]
+    fn a_pool_partly_on_a_left_out_disk_is_said() {
+        let vdev = |path: &str| format!(r#""{path}": {{"name": "{path}", "vdev_type": "disk", "path": "{path}"}}"#);
+        // The pool's data on DATA, its log on LOG; imported or not.
+        let dump = |data: &[&str], log: &[&str], imported: bool, only: &[&str]| {
+            let (t, r) = two_zroots();
+            let join = |d: &[&str]| d.iter().map(|p| vdev(p)).collect::<Vec<_>>().join(", ");
+            let json = format!(r#"{{"pools": {{"zroot": {{"vdevs": {{"zroot": {{"vdevs": {{{}}}}}}}, "logs": {{{}}}}}}}}}"#, join(data), join(log));
+            let lines = |d: &[&str]| d.iter().map(|p| format!("\t  {p}   ONLINE  0 0 0\n")).collect::<String>();
+            let text = format!("  pool: zroot\n state: ONLINE\nconfig:\n\n\tNAME STATE READ WRITE CKSUM\n\tzroot ONLINE 0 0 0\n{}\tlogs\n{}\nerrors: No known data errors\n", lines(data), lines(log));
+            let mut r = r
+                .with("mount -p", "/dev/vtbd0p2\t/\tufs\trw\t1 1\nzroot/usr/home\t/usr/home\tzfs\trw\t0 0\n")
+                .with("zpool status -j --json-int -P zroot", &json)
+                .with("zpool status -P", &text);
+            if !imported {
+                r = r
+                    .with("mount -p", "/dev/vtbd0p2\t/\tufs\trw\t1 1\n")
+                    .with("zpool list -H -o name", "")
+                    .with("zpool status -P", "no pools available\n");
+            }
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let os = crate::osrel::parse("ID=freebsd\nVERSION_ID=\"15.1\"\n");
+            let only: Vec<String> = only.iter().map(ToString::to_string).collect();
+            let v = freebsd::report_only(&sys, super::super::Family::FreeBsd, Some(&os), "x", &only);
+            let marks: Vec<String> = v.arr_at(&["restore_refused"]).iter().filter_map(|m| m.get_str("text")).filter(|m| m.contains("left out of this dump")).map(str::to_string).collect();
+            let l = crate::load::layout::Layout::from_json(v).unwrap();
+            let Ok(crate::load::Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else { unreachable!() };
+            let pairs = l.disks.iter().map(|d| (d.name.clone(), d.name.clone())).collect();
+            let b = crate::load::commands::build(&l, &o, &crate::load::target::Mapping { pairs, ..Default::default() });
+            let refused: Vec<String> = b.problems.into_iter().filter(|p| p.starts_with("ZFS vdev ")).collect();
+            (marks, refused)
+        };
+        let (eli, p1) = ("/dev/vtbd0p3.eli", "/dev/vtbd1p1");
+        let said = |vdev: &str, disk: &str| {
+            (
+                vec![format!("ZFS: the pool zroot is in this dump, but its {vdev} is on {disk}, left out of this dump: bko-holt load refuses this layout; dump with {disk} too, or, if the system can do without the pool, export it (`zpool export zroot`) and leave out every disk it is on (it isn't in the backup then); then back up again")],
+                vec![format!("ZFS vdev {vdev} isn't a device the layout knows")],
+            )
+        };
+        assert_eq!(dump(&[eli, p1], &[], true, &["vtbd0"]), said(p1, "vtbd1"));
+        assert_eq!(dump(&[eli], &[p1], true, &["vtbd0"]), said(p1, "vtbd1"));
+        // Its label on a plain partition of the disk kept.
+        assert_eq!(dump(&[eli, p1], &[], true, &["vtbd1"]), said(eli, "vtbd0"));
+        // All of it on the disk left out, inside GELI.
+        assert_eq!(dump(&[eli], &[], true, &["vtbd1"]), said(eli, "vtbd0"));
+        let none = (vec![], vec![]);
+        assert_eq!(dump(&[eli, p1], &[], true, &[]), none);
+        assert_eq!(dump(&[eli, p1], &[], true, &["vtbd0", "vtbd1"]), none);
+        assert_eq!(dump(&[eli], &[], true, &["vtbd0"]), none);
+        assert_eq!(dump(&[eli], &[], false, &["vtbd1"]), none);
+    }
+
+    /// The pool of a disk left out has no say in whether load refuses the
+    /// dump, which has nothing of it (F5 of 904f1d11's review): an encrypted
+    /// clone outside its encryption root, a `zpool status` or `zpool get`
+    /// that fails.  With the disk in the dump, each is marked.
+    #[test]
+    fn a_left_out_pools_troubles_arent_marked() {
+        const COLS: &str = "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies";
+        let report = |healthy: bool, only: &[&str]| {
+            let (t, r) = freebsd_ufs_on_geli();
+            let cfg = crate::json::parse(r#"{"name": "lane", "pool_guid": 700, "guid": 9, "state": 0}"#).unwrap();
+            let mut img = vec![0u8; 8192 * 512];
+            let vdev = probe::zfs::pack::vdev(img.len(), &cfg);
+            img[..vdev.len()].copy_from_slice(&vdev);
+            t.file("/dev/vtbd1", img);
+            let row = |name: &str, root: &str| {
+                format!("{name}\tfilesystem\t1\t1000\t96\tnone\ton\tno\taes-256-gcm\t{root}\tpassphrase\tprompt\tavailable\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tnone\toff\tsensitive\ton\ton\t1\n")
+            };
+            let list = row("lane", "lane") + &row("lane/a", "lane/a") + &row("lane/clone", "lane/a");
+            let mut r = r
+                .with("sysctl -n kern.disks", "vtbd1 vtbd0")
+                .with("diskinfo -v vtbd1", "vtbd1\n\t512         \t# sectorsize\n\t4194304     \t# mediasize in bytes (4.0M)\n")
+                .with("zpool list -H -o name", "lane\n")
+                .with(COLS, &list)
+                .with_zfs_props("lane\tmountpoint\tnone\tlocal\n");
+            if healthy {
+                r = r
+                    .with("zpool get -H -p -o property,value,source all lane", "guid\t700\t-\n")
+                    .with("zpool status -j --json-int -P lane", r#"{"pools": {"lane": {"vdevs": {"lane": {"vdevs": {}}}}}}"#);
+            }
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let only: Vec<String> = only.iter().map(ToString::to_string).collect();
+            let v = freebsd::report_only(&sys, super::super::Family::FreeBsd, None, "x", &only);
+            let zfs = |k: &str| v.arr_at(&["storage", "zfs", "tools", k]).len();
+            let marks: Vec<String> =
+                v.arr_at(&["restore_refused"]).iter().filter_map(|m| m.get_str("text")).filter(|m| m.contains("lane")).map(str::to_string).collect();
+            let error = v.at(&["storage", "zfs", "tools", "error"]).is_some();
+            (marks, (zfs("imported_pools"), zfs("datasets"), error))
+        };
+        let (marks, has) = report(true, &[]);
+        assert!(marks.len() == 1 && marks[0].contains("lane/clone is encrypted with the key of lane/a"), "{marks:?}");
+        assert_eq!(has, (1, 3, false));
+        let (marks, has) = report(false, &[]);
+        assert!(marks.len() == 3 && marks[0].contains("none of pool lane's settings") && marks[1].starts_with("zpool status lane failed"), "{marks:?}");
+        assert_eq!(has, (1, 3, true));
+        for healthy in [true, false] {
+            assert_eq!(report(healthy, &["vtbd0"]), (vec![], (0, 0, false)), "healthy: {healthy}");
+        }
     }
 
     /// cnames-3, end to end: a dump's fstab entries that name a partition
@@ -1547,6 +2238,77 @@ mod tests {
         assert_eq!(to("/mnt/a").as_deref(), Some("vtbd1p1"), "{}", v.pretty());
         assert_eq!(to("/mnt/b").as_deref(), Some("vtbd1p1"));
         assert_eq!(to("/mnt/c"), None);
+    }
+
+    /// A FreeBSD whose `tunefs -p DEV` answers as the real one does: each
+    /// line of its report is a warnx (sbin/tunefs/tunefs.c, `printfs`), so
+    /// on stderr, and it exits 0.  The child runs through `RealRunner`, with
+    /// the pipes the dump's own commands get.  /dev/vtbd0p3.eli has POSIX.1e
+    /// ACLs on, any other device `NFSv4` ACLs.  The rest is the table's.
+    struct TunefsOnStderr(crate::sys::FakeRunner);
+
+    impl crate::sys::Runner for TunefsOnStderr {
+        fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
+            if prog != "tunefs" {
+                return self.0.run(prog, args);
+            }
+            let (a, n) = if args.last() == Some(&"/dev/vtbd0p3.eli") {
+                ("enabled", "disabled")
+            } else {
+                ("disabled", "enabled")
+            };
+            let script = format!(
+                "printf '%s\\n' \
+                 'tunefs: POSIX.1e ACLs: (-a)                                {a}' \
+                 'tunefs: NFSv4 ACLs: (-N)                                   {n}' >&2"
+            );
+            crate::sys::RealRunner {
+                timeout: crate::sys::TIME_LIMIT,
+            }
+            .run_file("/bin/sh", &["-c", &script])
+        }
+    }
+
+    /// r2errors-1: UFS with ACLs turned on by tunefs, plain and inside GELI,
+    /// is dumped with them on.  `load` replays `tunefs -a|-N enable` from
+    /// these fields alone, and newfs has no option for either.
+    #[test]
+    #[ignore = "r2errors-1: tunefs ACLs are not dumped"]
+    fn audit_r2errors1_tunefs_acls_are_dumped() {
+        let (t, r) = freebsd_ufs_on_geli();
+        t.file("/dev/vtbd1", one_part_disk("data", Some("data")));
+        let r = r.with("sysctl -n kern.disks", "vtbd1 vtbd0").with(
+            "diskinfo -v vtbd1",
+            "vtbd1\n\t512         \t# sectorsize\n\t4194304     \t# mediasize in bytes (4.0M)\n",
+        );
+        let sys = Sys::new(t.root(), Box::new(TunefsOnStderr(r)), true);
+        let v = freebsd::report(&sys, super::super::Family::FreeBsd, None, "x");
+        let part = |name: &str| {
+            v.at(&["storage", "disks"])
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|d| d.get("partitions").and_then(Value::as_array))
+                .flatten()
+                .find(|p| p.get("name").and_then(Value::as_str) == Some(name))
+                .unwrap_or_else(|| panic!("no {name}: {}", v.pretty()))
+        };
+        let plain = part("vtbd1p1").get("tunefs");
+        let geli = part("vtbd0p3").at(&["geli", "tunefs"]);
+        // Both were asked, and each tunefs exited 0.
+        assert!(plain.is_some() && geli.is_some(), "{}", v.pretty());
+        let on = |tunefs: Option<&Value>, flag: &str| {
+            tunefs
+                .and_then(|o| o.get(flag))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        assert_eq!(
+            (on(plain, "-N"), on(geli, "-a")),
+            (Some("enabled".to_string()), Some("enabled".to_string())),
+            "tunefs recorded: plain {plain:?}, on GELI {geli:?}; warnings {:?}",
+            v.get("warnings")
+        );
     }
 
     #[test]
@@ -1672,6 +2434,277 @@ mod tests {
         );
     }
 
+    /// The same root and a labelled swap on a disk with 4096-byte sectors:
+    /// GELI's metadata and the GEOM label start the last of those, not the
+    /// last 512 bytes.  Both are found, and it plans.
+    #[test]
+    fn a_4kn_disk_is_dumped_as_a_512_byte_one_is() {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        const SS: usize = 4096;
+        let guid: Vec<String> = (1..=4)
+            .map(|n| format!("bc000000-0000-4000-8000-00000000001{n}"))
+            .collect();
+        let mut img = vec![0u8; 2048 * SS];
+        write_gpt(
+            &mut img,
+            SS,
+            &GptSpec {
+                disk_guid: &guid[0],
+                parts: vec![
+                    (ESP_T, &guid[1], 6, 99, 0, "efiboot0"),
+                    (SWAP_T, &guid[2], 100, 255, 0, "swap"),
+                    (UFS_T, &guid[3], 256, 2039, 0, "root0"),
+                ],
+            },
+        );
+        let label = &mut img[255 * SS..256 * SS];
+        label[..12].copy_from_slice(b"GEOM::LABEL\0");
+        label[16] = 2;
+        label[20..25].copy_from_slice(b"swap0");
+        label[36..44].copy_from_slice(&(156 * SS as u64).to_le_bytes());
+        let provsize = 1784 * SS as u64;
+        let sector =
+            probe::geli::sample::sector(7, 0x282, 22, 256, 0, provsize, 4096, 1, 3_031_038, 0);
+        img[2039 * SS..2039 * SS + 512].copy_from_slice(&sector);
+        let (t, r) = freebsd_ufs_on_geli();
+        t.file("/dev/vtbd0", &img);
+        t.file(
+            "/etc/fstab",
+            "/dev/vtbd0p3.eli\t/\tufs\trw\t1\t1\n/dev/label/swap0\tnone\tswap\tsw\t0\t0\n",
+        );
+        let r = r
+            .with("diskinfo -v vtbd0", "vtbd0\n\t4096        \t# sectorsize\n\t8388608     \t# mediasize in bytes (8.0M)\n")
+            .with("mount -p", "/dev/vtbd0p3.eli\t/\tufs\trw\t1 1\n")
+            .with("swapctl -l", "Device:       1024-blocks      Used:\n/dev/label/swap0     620 0\n");
+        let (v, b, lines) = freebsd::tests::dump_and_plan(&t, r);
+        let p = |n: &str| v.at(&["storage", "disks", "0", "partitions", n]).unwrap();
+        assert_eq!(p("1").get("glabel").and_then(Value::as_str), Some("swap0"));
+        assert_eq!(
+            p("2").at(&["content", "type"]).and_then(Value::as_str),
+            Some("geli")
+        );
+        let g = p("2").get("geli").expect("a geli record");
+        assert_eq!(g.get("provsize").and_then(Value::as_u64), Some(provsize));
+        assert_eq!(
+            g.at(&["content", "type"]).and_then(Value::as_str),
+            Some("ufs")
+        );
+        for (list, i) in [("fstab", "1"), ("swaps", "0")] {
+            let e = v.at(&["storage", list, i]).unwrap();
+            assert_eq!(
+                e.get("resolves_to")
+                    .or_else(|| e.get("device"))
+                    .and_then(Value::as_str),
+                Some("vtbd0p2"),
+                "{list}: {}",
+                e.compact()
+            );
+        }
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        for want in [
+            "Assemble: geli init -b -g -e AES-XTS -l 256 -s 4096 ",
+            "Format: newfs -O 2 -U -a 32 -b 32768 -j -s 4 -t /dev/vtbd4p3.eli ",
+            "Format: glabel label swap0 /dev/vtbd4p2 ",
+        ] {
+            assert!(
+                lines.iter().any(|l| l.starts_with(want)),
+                "{want:?} not in {lines:#?}"
+            );
+        }
+    }
+
+    /// An ESP that isn't mounted (GhostBSD's pc-sysinstall puts none in
+    /// fstab) is kept as its bytes (`esp_image`), as the other systems'
+    /// dumps keep theirs, so load writes it back with the table; a mounted
+    /// one (bsdinstall's /boot/efi, in the backup) isn't, its record as
+    /// before.
+    #[test]
+    fn dump_images_an_unmounted_esp_only() {
+        // A FAT that fits p1's 60 sectors: one sector per FAT, 16 root
+        // entries (so FAT12, as the probe counts its clusters).
+        let mut fat = probe::fat::sample::fat16(60, 0x1a2b_3c4d, "EFISYS");
+        fat[17..19].copy_from_slice(&16u16.to_le_bytes());
+        fat[22..24].copy_from_slice(&1u16.to_le_bytes());
+        for mounted in [true, false] {
+            let (t, r) = freebsd_ufs_on_geli();
+            // p1, the ESP: LBA 40-99.
+            let mut img = std::fs::read(t.p("/dev/vtbd0")).unwrap();
+            img[40 * 512..100 * 512].copy_from_slice(&fat);
+            t.file("/dev/vtbd0", &img);
+            let r = if mounted {
+                r
+            } else {
+                t.file("/etc/fstab", "/dev/vtbd0p3.eli\t/\tufs\trw\t1\t1\n/dev/vtbd0p2.eli\tnone\tswap\tsw\t0\t0\n");
+                r.with("mount -p", "/dev/vtbd0p3.eli\t/\tufs\trw\t1 1\n")
+            };
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let v = freebsd::report(&sys, super::super::Family::FreeBsd, None, "x");
+            let p = |i: &str| {
+                v.at(&["storage", "disks", "0", "partitions", i])
+                    .cloned()
+                    .unwrap()
+            };
+            let p1 = p("0");
+            assert_eq!(
+                p1.at(&["content", "type"]).and_then(Value::as_str),
+                Some("vfat")
+            );
+            for i in ["1", "2"] {
+                assert!(p(i).get("esp_image").is_none(), "{i}");
+            }
+            if mounted {
+                assert!(!v.pretty().contains("esp_image"), "{}", v.pretty());
+                assert_eq!(
+                    p1.get("mounted_at").and_then(Value::as_array).map(Vec::len),
+                    Some(1)
+                );
+                continue;
+            }
+            assert_eq!(p1.get("esp_image_too_big"), None);
+            let Some(Value::Arr(chunks)) = p1.get("esp_image") else {
+                panic!("no esp_image: {}", p1.pretty());
+            };
+            // The chunks, where they were, are the partition's bytes.
+            let mut back = vec![0u8; fat.len()];
+            for c in chunks {
+                let off = usize::try_from(c.get("offset").and_then(Value::as_u64).unwrap()).unwrap();
+                let b = crate::bytes::unbase64(c.get("b64").and_then(Value::as_str).unwrap()).unwrap();
+                back[off..off + b.len()].copy_from_slice(&b);
+            }
+            assert!(back == fat);
+        }
+    }
+
+    /// A freebsd-boot partition whose read falls short (its last sectors are
+    /// past the end of the image) is "unread", with why and no bytes, not
+    /// the "empty" its zeros so far would make it.
+    #[test]
+    fn a_boot_partition_read_short_is_unread_not_empty() {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        for (sectors, kind) in [(8192usize, "empty"), (8154, "unread")] {
+            let (t, r) = freebsd_ufs_on_geli();
+            let mut img = std::fs::read(t.p("/dev/vtbd0")).unwrap();
+            write_gpt(
+                &mut img,
+                512,
+                &GptSpec {
+                    disk_guid: "bc000000-0000-4000-8000-000000000001",
+                    parts: vec![
+                        (ESP_T, "bc000000-0000-4000-8000-000000000002", 40, 99, 0, "efiboot0"),
+                        (SWAP_T, "bc000000-0000-4000-8000-000000000003", 100, 2047, 0, "swap0"),
+                        (UFS_T, "bc000000-0000-4000-8000-000000000004", 2048, 8150, 0, "root0"),
+                        (freebsd::FREEBSD_BOOT, "bc000000-0000-4000-8000-000000000005", 8151, 8158, 0, "boot0"),
+                    ],
+                },
+            );
+            t.file("/dev/vtbd0", &img[..sectors * 512]);
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let v = freebsd::report(&sys, super::super::Family::FreeBsd, None, "x");
+            let code = v
+                .at(&["storage", "disks", "0", "partitions", "3", "boot_code"])
+                .unwrap();
+            assert_eq!(code.str_at(&["kind"]), Some(kind));
+            assert_eq!(
+                code.str_at(&["error"]),
+                (kind == "unread").then_some("reading stopped at byte 1536 of 4096")
+            );
+            let warned = v
+                .get("warnings")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|w| w.starts_with("vtbd0p4: the dump has no copy of this partition's boot code"));
+            assert_eq!(warned, kind == "unread", "{:?}", v.get("warnings"));
+        }
+    }
+
+    /// Load of a FreeBSD dump whose ESP was kept as its bytes: the
+    /// partition stage writes them with the table (write-table reads the
+    /// layout's `esp_image`, its why says so, the ESP zeroed whole first),
+    /// so the format stage makes no FAT there (a newfs_msdos would leave it
+    /// empty) and nothing mounts it; the same dump with the ESP mounted
+    /// formats and mounts it as before, its write-table no ESP's.
+    #[test]
+    fn an_imaged_esp_is_written_not_formatted() {
+        use crate::load::Stage;
+        let text = std::fs::read_to_string(format!(
+            "{}/tests/corpus/freebsd15-geli/src.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let k = [
+            "--key-file",
+            "vtbd0p3=/k/geli.pass",
+            "--repo",
+            "/root/repo",
+            "--password-file",
+            "/root/pw",
+            "--archiver",
+            "/root/rustic-bko",
+        ];
+        let esp_fmt = |f: &[String]| {
+            f.iter()
+                .any(|x| x.starts_with("newfs_msdos") && x.contains("/dev/vtbd1p1"))
+        };
+        // write-table's why, in the partition stage: whether it writes an
+        // imaged ESP (other/load.rs's imaged_esps).
+        let table_why = |b: &crate::load::commands::Built| -> String {
+            let w: Vec<&str> = b
+                .stage(Stage::Partition)
+                .iter()
+                .filter(|c| c.argv.iter().any(|a| a.contains(" write-table ")))
+                .filter_map(|c| c.why.as_deref())
+                .collect();
+            assert_eq!(w.len(), 1, "{w:?}");
+            w[0].to_string()
+        };
+        let b = plan(j(&text), &k);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        assert!(esp_fmt(&stage(&b, Stage::Format)), "{:?}", stage(&b, Stage::Format));
+        assert!(stage(&b, Stage::Mount).iter().any(|x| x.ends_with(" /mnt/bko-target/boot/efi")));
+        let w = table_why(&b);
+        assert!(!w.contains("ESP"), "{w}");
+        // The ESP not mounted: not in mounts or fstab, imaged.
+        let mut v = j(&text);
+        let p1 = at_mut(&mut v, &["storage", "disks", "0", "partitions", "0"]);
+        put(p1, "mounted_at", Value::Arr(vec![]));
+        put(
+            p1,
+            "esp_image",
+            j(r#"[{"offset": 0, "b64": "6zyQ"}, {"offset": 4096, "b64": "QlRY"}]"#),
+        );
+        for k in ["mounts", "fstab"] {
+            let Value::Arr(a) = at_mut(&mut v, &["storage", k]) else {
+                unreachable!()
+            };
+            let n = a.len();
+            a.retain(|m| {
+                m.get("target").or_else(|| m.get("file")).and_then(Value::as_str)
+                    != Some("/boot/efi")
+            });
+            assert_eq!(a.len(), n - 1, "{k}");
+        }
+        let b = plan(v, &k);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let f = stage(&b, Stage::Format);
+        assert!(!esp_fmt(&f), "{f:?}");
+        assert!(!f.iter().any(|x| x.contains("vtbd1p1")), "{f:?}");
+        assert!(
+            b.notes
+                .iter()
+                .any(|n| n == "vtbd0p1: the ESP, written as the source's with the partition table"),
+            "{:?}",
+            b.notes
+        );
+        let m = stage(&b, Stage::Mount);
+        assert!(!m.iter().any(|x| x.contains("boot/efi")), "{m:?}");
+        assert_eq!(
+            table_why(&b),
+            "vtbd0 -> /dev/vtbd1: the source's table, GUIDs and boot code exactly, and the ESP vtbd0p1 as the source's bytes (zeroed whole, then its non-zero runs)"
+        );
+    }
+
     #[test]
     fn a_pool_on_geli_is_the_providers() {
         // The guest's pool: its vdev is vtbd0p3.eli, a member under that
@@ -1723,6 +2756,149 @@ mod tests {
             ])
             .and_then(Value::as_str),
             Some("geli")
+        );
+    }
+
+    /// `freebsd_ufs_on_geli` with a second disk, vtbd1 (`disk`, its image):
+    /// GELI on `consumer` (all of it, or a partition), attached, with a UFS
+    /// in the provider, which fstab mounts on /data.
+    fn with_geli_data(
+        t: &crate::testutil::Tree,
+        r: crate::sys::FakeRunner,
+        disk: Vec<u8>,
+        consumer: &str,
+    ) -> crate::sys::FakeRunner {
+        let eli = format!("/dev/{consumer}.eli");
+        t.file("/dev/vtbd1", disk)
+            .file(&eli, probe::ufs::sample::image(""));
+        // The fake's ESP holds no FAT: left unmounted here, so that the plan
+        // has no problem but what the second disk brings.
+        let without_esp = |text: &str| -> String {
+            text.lines()
+                .filter(|l| !l.contains("/boot/efi"))
+                .map(|l| format!("{l}\n"))
+                .collect()
+        };
+        let fstab = without_esp(&std::fs::read_to_string(t.p("/etc/fstab")).unwrap());
+        t.file(
+            "/etc/fstab",
+            format!("{fstab}{eli}\t/data\tufs\trw\t2\t2\n"),
+        );
+        let list = format!(
+            "{GUEST_LIST}\nGeom name: {consumer}.eli\nState: ACTIVE\nFlags: AUTORESIZE\nProviders:\n1. Name: {consumer}.eli\nConsumers:\n1. Name: {consumer}\n"
+        );
+        let mount = format!(
+            "{}{eli}\t/data\tufs\trw\t2 2\n",
+            without_esp(&r.answers["mount -p"])
+        );
+        r.with("sysctl -n kern.disks", "vtbd1 vtbd0")
+            .with(
+                "diskinfo -v vtbd1",
+                "vtbd1\n\t512         \t# sectorsize\n\t4194304     \t# mediasize in bytes (4.0M)\n",
+            )
+            .with("geli list", &list)
+            .with(&format!("diskinfo {eli}"), &format!("{eli}\t4096\t131072\t32\n"))
+            .with(
+                &format!("dumpfs -m {eli}"),
+                &format!("# newfs command for {eli} ({eli})\nnewfs -O 2 -U -j -t {eli} \n"),
+            )
+            .with("mount -p", &mount)
+    }
+
+    /// The GELI metadata `geli init` leaves in the last of `bytes`.
+    fn data_metadata(bytes: u64) -> Vec<u8> {
+        probe::geli::sample::sector(7, 0x200, 22, 256, 0, bytes, 4096, 1, 3_031_038, 0)
+    }
+
+    /// Audit other-3: rc.d/geli's list is fstab's .eli lines (not swap, not
+    /// noauto) and then `geli_devices` (rc.subr's `geli_make_list`), so a
+    /// provider only fstab names is attached with its `geli_X_flags`' -k
+    /// too: the dump records that key file, and load sets it.
+    #[test]
+    #[ignore = "other-3: a provider-only GELI key file is not set back"]
+    fn key_files_of_a_provider_only_fstab_lists() {
+        let (t, r) = freebsd_ufs_on_geli();
+        t.file("/etc/rc.conf", "geli_vtbd1p1_flags=\"-k /root/data.key\"\n");
+        let mut disk = one_part_disk("", None);
+        disk[8150 * 512..8151 * 512].copy_from_slice(&data_metadata(8111 * 512));
+        let r = with_geli_data(&t, r, disk, "vtbd1p1");
+        let (v, b, lines) = freebsd::tests::dump_and_plan(&t, r);
+        let g = v
+            .at(&["storage", "disks", "1", "partitions", "0", "geli"])
+            .unwrap();
+        // The fixture: attached, its UFS read.
+        assert_eq!(g.get("attached"), Some(&Value::Bool(true)));
+        assert_eq!(
+            g.at(&["content", "type"]).and_then(Value::as_str),
+            Some("ufs")
+        );
+        let setkey: Vec<&String> = lines.iter().filter(|l| l.contains("geli setkey")).collect();
+        assert!(
+            g.get("keyfiles") == Some(&Value::from(vec!["/root/data.key"]))
+                && setkey
+                    .iter()
+                    .any(|l| l.contains("key-path /mnt/bko-target /root/data.key")),
+            "rc.d/geli attaches vtbd1p1 with -k /root/data.key, but the dump says keyed_by {:?}, keyfiles {:?}, and load sets {setkey:?}; plan problems {:?}",
+            g.get("keyed_by"),
+            g.get("keyfiles"),
+            b.problems
+        );
+    }
+
+    /// Audit other-5: GELI on a whole disk (the handbook's `geli init
+    /// /dev/ada1`; `newfs /dev/ada1.eli`) is recorded as a partition's is, so
+    /// load makes the file system inside it, mounts that and sets the key
+    /// file back.
+    #[test]
+    #[ignore = "other-5: GELI on a whole disk is not recorded or remade"]
+    fn geli_on_a_whole_disk_is_recorded_and_remade() {
+        let (t, r) = freebsd_ufs_on_geli();
+        t.file(
+            "/etc/rc.conf",
+            "geli_devices=\"vtbd1\"\ngeli_vtbd1_flags=\"-k /root/ada1.key\"\n",
+        );
+        let mut disk = vec![0u8; 8192 * 512];
+        disk[8191 * 512..].copy_from_slice(&data_metadata(8192 * 512));
+        let r = with_geli_data(&t, r, disk, "vtbd1");
+        let (v, b, lines) = freebsd::tests::dump_and_plan(&t, r);
+        // The fixture: the disk is GELI's, with no partition table.
+        assert_eq!(
+            v.at(&["storage", "disks", "1", "content", "type"])
+                .and_then(Value::as_str),
+            Some("geli")
+        );
+        let has = |stage: &str, words: &[&str]| {
+            lines
+                .iter()
+                .any(|l| l.starts_with(stage) && words.iter().all(|w| l.contains(w)))
+        };
+        let missing: Vec<&str> = [
+            (
+                "the disk's geli record",
+                v.at(&["storage", "disks", "1", "geli"]).is_some(),
+            ),
+            (
+                "newfs on the provider",
+                has("Format: newfs ", &["/dev/vtbd5.eli"]),
+            ),
+            (
+                "/data mounted from the provider",
+                has("Mount: ", &["/dev/vtbd5.eli", "/mnt/bko-target/data"]),
+            ),
+            (
+                "the key file set back",
+                has("Boot: sh -c ", &["geli setkey", "key-path /mnt/bko-target /root/ada1.key"]),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(what, there)| (!there).then_some(what))
+        .collect();
+        let on_disk: Vec<&String> = lines.iter().filter(|l| l.contains("vtbd5")).collect();
+        assert!(
+            missing.is_empty(),
+            "GELI on the whole of vtbd1 lacks {missing:?}; plan problems {:?}, notes {:?}, commands on the new disk {on_disk:#?}",
+            b.problems,
+            b.notes
         );
     }
 
@@ -1842,7 +3018,7 @@ mod tests {
         v
     }
 
-    fn put(v: &mut Value, key: &str, x: Value) {
+    pub(crate) fn put(v: &mut Value, key: &str, x: Value) {
         let Value::Obj(o) = v else {
             panic!("not an object")
         };
@@ -1894,7 +3070,7 @@ mod tests {
 
     /// The same disk with UFS as / on vtbd0p3.eli (no pool), and fstab's
     /// swap onetime on vtbd0p2.eli.
-    fn ufs_on_geli(change: impl Fn(&mut Value)) -> Value {
+    pub(crate) fn ufs_on_geli(change: impl Fn(&mut Value)) -> Value {
         let mut v = zfs_on_geli(|r| {
             put(
                 r,
@@ -1954,6 +3130,43 @@ mod tests {
             .collect()
     }
 
+    /// The boot stage's setkey step: its index among the stage's commands
+    /// that aren't notes (as `stage` lists them), and its script.
+    fn setkey_script(b: &crate::load::commands::Built) -> (usize, String) {
+        let cmds: Vec<&Cmd> = b
+            .stage(crate::load::Stage::Boot)
+            .iter()
+            .filter(|c| !c.is_note())
+            .collect();
+        let i = cmds
+            .iter()
+            .position(|c| c.argv.get(2).is_some_and(|a| a.contains("geli setkey")))
+            .unwrap_or_else(|| panic!("no setkey step: {cmds:#?}"));
+        assert!(cmds[i].key_step, "{:?}", cmds[i]);
+        assert_eq!(&cmds[i].argv[..2], ["sh", "-c"]);
+        (i, cmds[i].argv[2].clone())
+    }
+
+    /// SCRIPT (`setkey_script`) resolves each of KEYS inside the target
+    /// with `bko-holt key-path`, in order, then runs SETKEY with them.
+    fn assert_setkey(script: &str, keys: &[&str], setkey: &str) {
+        let mut at = 0;
+        for (n, k) in keys.iter().enumerate() {
+            let call = format!(
+                "k{}=$(\"${{BKO_HOLT:-bko-holt}}\" key-path /mnt/bko-target {k}) || {{ s=$?; case $s in 3) echo ",
+                n + 1
+            );
+            let i = script[at..]
+                .find(&call)
+                .unwrap_or_else(|| panic!("{call}: {script}"));
+            at += i + call.len();
+        }
+        assert!(
+            script.ends_with(&format!("exit $s; }}; {setkey}")),
+            "{setkey}: {script}"
+        );
+    }
+
     #[test]
     fn root_pool_on_geli_attended() {
         use crate::load::Stage;
@@ -2007,13 +3220,20 @@ mod tests {
         // Boot: the metadata backup again for the new provider (D5).
         let bt = stage(&b, Stage::Boot);
         let bk = bt.iter().find(|x| x.contains("geli backup")).unwrap();
-        assert!(
-            bk.contains(
-                "for n in vtbd0p3; do [ ! -f /mnt/bko-target/var/backups/$n.eli ] || f=1; done"
-            ),
-            "{bk}"
-        );
-        assert!(bk.contains("geli backup /dev/vtbd1p3 /mnt/bko-target/var/backups/vtbd1p3.eli) && for n in vtbd0p3; do [ $n = vtbd1p3 ] || rm -f"), "{bk}");
+        for want in [
+            "b=/mnt/bko-target/var/backups; ",
+            "f0=; [ ! -f \"$b\"/vtbd0p3.eli ] || f0=1; ",
+            "[ -z \"$f0\" ] || m 0 /dev/vtbd1p3; ",
+            // Its new name the source backup's GPT name, else the device's.
+            "n0=vtbd1p3; ",
+            "[ ! -f \"$b\"/'\\''gpt_zfs0.eli'\\'' ] || n0='\\''gpt_zfs0'\\''; ",
+            "[ -z \"$f0\" ] || cat \"$d\"/0 > \"$b\"/\"$n0.eli\" || exit 1; ",
+            "[ -z \"$f0\" ] || { [ \"$n0\" = vtbd0p3 ] || rm -f \"$b\"/vtbd0p3.eli; ",
+        ] {
+            assert!(bk.contains(want), "{want}: {bk}");
+        }
+        // One provider, no name shared: nothing else written in $b.
+        assert!(!bk.contains(".bko-had"), "{bk}");
         assert!(!bt.iter().any(|x| x.contains("setkey")));
     }
 
@@ -2167,6 +3387,32 @@ mod tests {
         assert!(why.starts_with("/dev/vtbd1p3.eli is authenticated (HMAC/SHA256): every sector's checksum is written once, all 14 GiB of it (about 2 min"), "{why}");
     }
 
+    /// og2 2c5b84305ce2573f: a layout partition whose sectors in bytes don't
+    /// fit in 64 bits overflowed in `providers`: a panic with overflow
+    /// checks, and in a release build a wrapped size in the plan's text.
+    /// Such a layout is refused before anything is worked out from it
+    /// (layout.rs `impossible_numbers`), with the partition and the field
+    /// named; one of 2^49 bytes is a provider of that size.
+    #[test]
+    fn og2_2c5b84305ce2573f_a_provider_size_past_u64() {
+        let sized = |sectors: u64| {
+            let mut v = zfs_on_geli(|r| {
+                put(r, "flags_raw", Value::from("0x52"));
+                put(r, "aalgo_id", Value::from(18u64));
+                put(r, "sectorsize", Value::from(512u64));
+            });
+            let p3 = at_mut(&mut v, &["storage", "disks", "0", "partitions", "2"]);
+            put(p3, "sectors", Value::from(sectors));
+            Layout::from_json(v)
+        };
+        let why = sized(1 << 55).err().unwrap();
+        assert!(
+            why.starts_with("vtbd0p3: the layout gives sectors 36028797018963968, more than any device has"),
+            "{why}"
+        );
+        assert_eq!(providers(&sized(1 << 40).unwrap())[0].size, 1 << 49);
+    }
+
     #[test]
     fn what_this_rescue_geli_cannot_make_is_refused() {
         let cases: Vec<(Box<dyn Fn(&mut Value)>, &str)> = vec![
@@ -2287,13 +3533,11 @@ mod tests {
         );
         assert_eq!(a[3], format!("geli attach -p -k {tmp} /dev/vtbd1p3"));
         let bt = stage(&b, Stage::Boot);
-        let i = bt
-            .iter()
-            .position(|x| x.starts_with("geli setkey"))
-            .unwrap();
-        assert_eq!(
-            bt[i],
-            "geli setkey -n 0 -K /mnt/bko-target/boot/keys/root.key -P /dev/vtbd1p3"
+        let (i, script) = setkey_script(&b);
+        assert_setkey(
+            &script,
+            &["/boot/keys/root.key"],
+            "geli setkey -n 0 -K \"$k1\" -P /dev/vtbd1p3",
         );
         assert_eq!(bt[i + 1], format!("rm -f {tmp}"));
         // The key steps, then RUN_DIR/keys wiped (holt-json.md's open
@@ -2323,21 +3567,21 @@ mod tests {
             "geli init -b -g -e AES-XTS -l 256 -s 4096 -V 7 -P -K {tmp} -B none /dev/vtbd1p3"
         )));
         let bt = stage(&b, Stage::Boot);
-        let i = bt
-            .iter()
-            .position(|x| x.starts_with("geli setkey"))
-            .unwrap();
+        let (i, script) = setkey_script(&b);
         assert!(bt[i - 1].contains("stty -echo"), "{bt:?}");
         let pass = format!("{RUN_DIR}/keys/vtbd0p3.pass");
-        assert_eq!(
-            bt[i],
-            format!(
-                "geli setkey -n 0 -K /mnt/bko-target/boot/keys/root.key -i 3031038 -J {pass} /dev/vtbd1p3"
-            )
+        assert_setkey(
+            &script,
+            &["/boot/keys/root.key"],
+            &format!("geli setkey -n 0 -K \"$k1\" -i 3031038 -J {pass} /dev/vtbd1p3"),
         );
         assert_eq!(bt[i + 2], format!("rm -f {pass}"));
         let b = plan(ufs_on_geli(kf(true)), &["--key-file", "gpt/zfs0=/p"]);
-        assert!(stage(&b, Stage::Boot).contains(&"geli setkey -n 0 -K /mnt/bko-target/boot/keys/root.key -i 3031038 -J /p /dev/vtbd1p3".to_string()));
+        assert_setkey(
+            &setkey_script(&b).1,
+            &["/boot/keys/root.key"],
+            "geli setkey -n 0 -K \"$k1\" -i 3031038 -J /p /dev/vtbd1p3",
+        );
         assert_eq!((b.keys[0].unlock, b.keys[0].given), ("passphrase", true));
         // Both under --json: the passphrase is a question (keys, and
         // key_needed without --key-file), and no /dev/tty prompt is built.
@@ -2354,17 +3598,270 @@ mod tests {
             .flat_map(|s| stage(&b, *s))
             .collect();
         assert!(!all.iter().any(|x| x.contains("/dev/tty")), "{all:?}");
-        assert!(stage(&b, Stage::Boot).contains(&format!("geli setkey -n 0 -K /mnt/bko-target/boot/keys/root.key -i 3031038 -J {pass} /dev/vtbd1p3")));
+        assert_setkey(
+            &setkey_script(&b).1,
+            &["/boot/keys/root.key"],
+            &format!("geli setkey -n 0 -K \"$k1\" -i 3031038 -J {pass} /dev/vtbd1p3"),
+        );
         let b = plan(
             ufs_on_geli(kf(true)),
             &["--json", "--key-file", "gpt/zfs0=/p"],
         );
         assert!(b.coded_problems().is_empty(), "{:?}", b.problems);
-        assert!(stage(&b, Stage::Boot).contains(&"geli setkey -n 0 -K /mnt/bko-target/boot/keys/root.key -i 3031038 -J /p /dev/vtbd1p3".to_string()));
+        assert_setkey(
+            &setkey_script(&b).1,
+            &["/boot/keys/root.key"],
+            "geli setkey -n 0 -K \"$k1\" -i 3031038 -J /p /dev/vtbd1p3",
+        );
         // A key file alone: nothing to ask, a temporary key.
         assert_eq!(
             plan(ufs_on_geli(kf(false)), &["--json"]).keys[0].unlock,
             "temporary"
+        );
+    }
+
+    /// docs/design/geli-zfs-key-link.md: the boot stage's setkey step run
+    /// by sh, with a fake bko-holt (`BKO_HOLT`, as exec gives a key step)
+    /// and geli.  Each key file is resolved inside the target, in order,
+    /// and setkey gets what `key-path` printed.  A refusal (3: no link on
+    /// the path; 4: a link) or a `key-path` that can't run fails the step
+    /// before setkey, saying why, what still opens the provider and how to
+    /// go on; the temporary key's removal is the next step, so it stays.
+    #[test]
+    fn setkey_resolves_the_key_files_inside_the_target_under_sh() {
+        use std::os::unix::fs::PermissionsExt;
+        let two = |both: bool| {
+            move |r: &mut Value| {
+                put(r, "keyed_by", Value::from(if both { "both" } else { "keyfile" }));
+                put(r, "keyfiles", Value::from(vec!["/boot/keys/a.key", "/boot/keys/b.key"]));
+                if !both {
+                    put(r, "iterations", Value::from(-1i64));
+                }
+            }
+        };
+        let d = crate::testutil::TempDir::new("geli-setkey-sh");
+        let bin = d.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = d.path().join("log");
+        let fake = |name: &str, body: String| {
+            let f = bin.join(name);
+            std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        fake("geli", format!("echo \"geli $*\" >> {}", log.display()));
+        // key-path T K: refuses B.key with $CODE, else prints T/r/K.
+        fake(
+            "holt",
+            "[ \"$1\" = key-path ] || exit 9; case \"$3\" in /boot/keys/b.key) [ \"$CODE\" = 0 ] || { echo \"bko-holt key-path: $3: why\" >&2; exit \"$CODE\"; } ;; esac; echo \"$2/r$3\"".into(),
+        );
+        let run = |script: &str, holt: &str, code: u8| {
+            let _ = std::fs::remove_file(&log);
+            let o = std::process::Command::new("/bin/sh")
+                .args(["-c", script])
+                .env("BKO_HOLT", holt)
+                .env("CODE", code.to_string())
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap();
+            (
+                o.status.code(),
+                String::from_utf8_lossy(&o.stderr).into_owned(),
+                std::fs::read_to_string(&log).unwrap_or_default(),
+            )
+        };
+        let holt = bin.join("holt").display().to_string();
+        let tmp = format!("{RUN_DIR}/keys/vtbd0p3.key");
+        for both in [false, true] {
+            let given: &[&str] = if both { &["--key-file", "vtbd0p3=/p"] } else { &[] };
+            let b = plan(ufs_on_geli(two(both)), given);
+            assert!(b.problems.is_empty(), "{:?}", b.problems);
+            let (i, script) = setkey_script(&b);
+            let rest = if both { "-i 3031038 -J /p" } else { "-P" };
+            assert_setkey(
+                &script,
+                &["/boot/keys/a.key", "/boot/keys/b.key"],
+                &format!("geli setkey -n 0 -K \"$k1\" -K \"$k2\" {rest} /dev/vtbd1p3"),
+            );
+            // The temporary key goes only in the step after it.
+            assert_eq!(stage(&b, crate::load::Stage::Boot)[i + 1], format!("rm -f {tmp}"));
+            // Resolved: setkey takes the files key-path printed.
+            let (code, err, geli) = run(&script, &holt, 0);
+            assert_eq!(code, Some(0), "{err}");
+            assert_eq!(
+                geli,
+                format!("geli setkey -n 0 -K /mnt/bko-target/r/boot/keys/a.key -K /mnt/bko-target/r/boot/keys/b.key {rest} /dev/vtbd1p3\n")
+            );
+            // Refused, no link (3) and a link (4): no setkey, and the text.
+            for code in [3u8, 4] {
+                let (c, err, geli) = run(&script, &holt, code);
+                assert_eq!((c, geli.as_str()), (Some(i32::from(code)), ""), "{err}");
+                assert!(
+                    err.starts_with("bko-holt key-path: /boot/keys/b.key: why\nvtbd0p3: GELI key slot 0 not set: bko-holt key-path refused the restored key file /boot/keys/b.key (above). Nothing was changed: the provider still opens only with the temporary key ")
+                        && err.contains(&tmp),
+                    "{both} {code}: {err}"
+                );
+                let go_on = match (code, both) {
+                    (3, _) => "To go on, put /boot/keys/b.key back in the restored tree",
+                    (_, true) => "--key-file gives a provider keyed by a passphrase and key files only its passphrase",
+                    _ => "or start again from the format stage with --key-file vtbd0p3=FILE",
+                };
+                assert!(err.contains(go_on), "{both} {code}: {err}");
+                // --key-file is a way on for a provider keyed by key files
+                // alone, missing key file or link; never for one keyed by
+                // both (it would give only the passphrase).
+                assert_eq!(
+                    err.contains("or start again from the format stage with --key-file vtbd0p3=FILE"),
+                    !both,
+                    "{both} {code}: {err}"
+                );
+                assert!(!err.contains("warning"), "{err}");
+            }
+            // key-path can't run (no bko-holt): that, with its status.
+            let (c, err, geli) = run(&script, "/nonexistent/bko-holt", 0);
+            assert_eq!((c, geli.as_str()), (Some(127), ""), "{err}");
+            assert!(
+                err.ends_with("vtbd0p3: bko-holt key-path (BKO_HOLT, else the bko-holt on PATH) could not be run, so GELI key slot 0 was not set and nothing was changed; exit status 127\n"),
+                "{err}"
+            );
+        }
+    }
+
+    /// docs/design/geli-zfs-key-link.md: `key-path` reads a GELI key file
+    /// as the restored loader and rc.d/geli do, a chroot at the target's
+    /// root, never through the rescue system: bsdinstall's relative /boot
+    /// -> bootpool/boot is followed into the target's boot pool, an
+    /// absolute link from the target's root, `..` past / stays at it; a
+    /// link into /dev (a raw key device the rescuer's /dev would answer)
+    /// and a loop are refused with `REFUSED_LINK`.
+    #[test]
+    fn key_path_reads_geli_key_files_inside_the_target() {
+        use crate::keylink::resolve;
+        let t = crate::testutil::Tree::new("geli-key-path");
+        let root = t.root().display().to_string();
+        let at = |k: &str| {
+            let p = resolve(&root, k, None).unwrap_or_else(|e| panic!("{k}: {e:?}"));
+            format!("/{}", p.strip_prefix(t.root()).unwrap().display())
+        };
+        t.file("/bootpool/boot/encryption.key", "k")
+            .symlink("/boot", "bootpool/boot");
+        assert_eq!(at("/boot/encryption.key"), "/bootpool/boot/encryption.key");
+        t.file("/root/geli.key", "k")
+            .symlink("/etc/geli/abs.key", "/root/geli.key");
+        assert_eq!(at("/etc/geli/abs.key"), "/root/geli.key");
+        t.symlink("/etc/geli/up.key", "../../../../../root/geli.key");
+        assert_eq!(at("/etc/geli/up.key"), "/root/geli.key");
+        // The restored tree's /dev: an empty directory (the restore
+        // doesn't bring back what is below it).
+        t.dir("/dev");
+        for (k, to, why) in [
+            ("/etc/geli/dev.key", "/dev/da1", "under /dev, /proc, /sys or /run"),
+            ("/etc/geli/loop.key", "/etc/geli/loop.key", "loops"),
+        ] {
+            t.symlink(k, to);
+            let e = resolve(&root, k, None).unwrap_err();
+            assert!(e.linked && e.text.contains(why), "{k}: {e:?}");
+        }
+        // A `:` is a name's, not crypttab's path:device.
+        t.file("/etc/geli/a:b.key", "k");
+        assert_eq!(at("/etc/geli/a:b.key"), "/etc/geli/a:b.key");
+    }
+
+    /// docs/design/geli-zfs-key-link.md: the dump records where a key
+    /// file's link leads (`keyfile_links`, only for one with a link), and
+    /// load refuses one the restore can't set key slot 0 from at plan
+    /// time, before `geli init`: a link into /run, dangling, a loop, and a
+    /// key file under /dev; not one into the target's own tree (bsdinstall's
+    /// /boot), nor any with --key-file for a provider keyed by key files
+    /// alone (no restored key file is used).
+    #[test]
+    fn a_geli_key_files_link_is_recorded_and_refused_in_the_plan() {
+        let (t, r) = freebsd_ufs_on_geli();
+        t.file("/boot/loader.conf", "geli_vtbd0p3_keyfile0_load=\"YES\"\ngeli_vtbd0p3_keyfile0_type=\"vtbd0p3:geli_keyfile0\"\ngeli_vtbd0p3_keyfile0_name=\"/boot/keys/root.key\"\ngeli_vtbd0p3_keyfile1_load=\"YES\"\ngeli_vtbd0p3_keyfile1_type=\"vtbd0p3:geli_keyfile1\"\ngeli_vtbd0p3_keyfile1_name=\"/boot/run.key\"\ngeli_vtbd0p3_keyfile2_load=\"YES\"\ngeli_vtbd0p3_keyfile2_type=\"vtbd0p3:geli_keyfile2\"\ngeli_vtbd0p3_keyfile2_name=\"/boot/plain.key\"\n");
+        t.file("/bootpool/keys/root.key", "k")
+            .symlink("/boot/keys", "../bootpool/keys")
+            .symlink("/boot/run.key", "/run/geli/k")
+            .file("/run/geli/k", "the dump system's")
+            .file("/boot/plain.key", "k");
+        let os = crate::osrel::parse("ID=freebsd\nVERSION_ID=\"15.1\"\n");
+        let v = freebsd::report(
+            &Sys::new(t.root(), Box::new(r), true),
+            super::super::Family::FreeBsd,
+            Some(&os),
+            "x",
+        );
+        let g = v
+            .at(&["storage", "disks", "0", "partitions", "2", "geli"])
+            .unwrap()
+            .clone();
+        assert_eq!(
+            g.get("keyfile_links").map(Value::compact).as_deref(),
+            Some(
+                r#"[{"key_file":"/boot/keys/root.key","key_file_resolved":"/bootpool/keys/root.key","key_file_regular":true},{"key_file":"/boot/run.key","key_file_resolved":"/run/geli/k","key_file_regular":false}]"#
+            )
+        );
+        // Redacted for a bug report, the paths go too.
+        let (rv, _) = crate::redact::redact(&v);
+        assert!(!rv.compact().contains("root.key"), "{}", rv.compact());
+        // The plan: the link into /run refused, nothing else.
+        let refusal = |b: &crate::load::commands::Built| -> Vec<String> {
+            b.problems
+                .iter()
+                .filter(|p| p.contains("GELI key file"))
+                .cloned()
+                .collect()
+        };
+        let b = plan(v.clone(), &[]);
+        assert_eq!(
+            refusal(&b),
+            ["vtbd0p3: GELI key file /boot/run.key is a symbolic link to /run/geli/k, under /dev, /proc, /sys or /run, which the restore doesn't bring back: the restore can't set the provider's key slot 0 from it; --key-file gives a provider keyed by a passphrase and key files only its passphrase, so none covers it"]
+        );
+        // A dump made before keyfile_links: the boot stage refuses it.
+        let mut old = v.clone();
+        let Value::Obj(o) = at_mut(&mut old, &["storage", "disks", "0", "partitions", "2", "geli"]) else {
+            unreachable!()
+        };
+        o.retain(|(k, _)| k != "keyfile_links");
+        assert_eq!(refusal(&plan(old, &[])), Vec::<String>::new());
+        // Keyed by key files alone: the same, else --key-file.
+        let keyfile = |links: Value, keyfiles: Vec<&str>| {
+            ufs_on_geli(move |r| {
+                put(r, "keyed_by", Value::from("keyfile"));
+                put(r, "iterations", Value::from(-1i64));
+                put(r, "keyfiles", Value::from(keyfiles.clone()));
+                put(r, "keyfile_links", links.clone());
+            })
+        };
+        for (k, link, why) in [
+            ("/etc/geli/k", r#"{"key_file":"/etc/geli/k","key_file_resolved":"/etc/geli/gone","key_file_regular":false}"#, "/etc/geli/k is a symbolic link to /etc/geli/gone, which wasn't a regular file when the dump was made (a dangling link, or a directory, FIFO or device)"),
+            ("/etc/geli/k", r#"{"key_file":"/etc/geli/k","key_file_resolved":null,"key_file_regular":false}"#, "/etc/geli/k is a symbolic link that loops"),
+            ("/dev/da1", "null", "/dev/da1 is under /dev, /proc, /sys or /run, which the restore doesn't bring back"),
+        ] {
+            let links = if link == "null" { Value::Arr(vec![]) } else { Value::Arr(vec![j(link)]) };
+            let b = plan(keyfile(links.clone(), vec![k]), &[]);
+            assert_eq!(
+                refusal(&b),
+                [format!("vtbd0p3: GELI key file {why}: the restore can't set the provider's key slot 0 from it; give --key-file vtbd0p3=FILE (the key the source's key file held)")]
+            );
+            // --key-file covers it: its key is the one asked for.
+            let b = plan(keyfile(links, vec![k]), &["--key-file", "vtbd0p3=/media/k"]);
+            assert!(b.problems.is_empty(), "{:?}", b.problems);
+            assert_eq!((b.keys[0].unlock, b.keys[0].given), ("key_file_elsewhere", true), "{k}");
+            assert!(!stage(&b, crate::load::Stage::Boot).iter().any(|x| x.contains("setkey")));
+        }
+        // A link into the target's own tree plans as a plain key file.
+        let b = plan(
+            keyfile(
+                Value::Arr(vec![j(r#"{"key_file":"/boot/encryption.key","key_file_resolved":"/bootpool/boot/encryption.key","key_file_regular":true}"#)]),
+                vec!["/boot/encryption.key"],
+            ),
+            &[],
+        );
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        assert_eq!(b.keys[0].unlock, "temporary");
+        assert_setkey(
+            &setkey_script(&b).1,
+            &["/boot/encryption.key"],
+            "geli setkey -n 0 -K \"$k1\" -P /dev/vtbd1p3",
         );
     }
 
@@ -2431,13 +3928,11 @@ mod tests {
             stage(&b, Stage::Assemble)
         );
         let bt = stage(&b, Stage::Boot);
-        let i = bt
-            .iter()
-            .position(|x| x.starts_with("geli setkey"))
-            .unwrap_or_else(|| panic!("{bt:?}"));
-        assert_eq!(
-            bt[i],
-            "geli setkey -n 0 -K /mnt/bko-target/boot/geli.key -i 3031038 -J /k/geli.pass /dev/vtbd1p3"
+        let (i, script) = setkey_script(&b);
+        assert_setkey(
+            &script,
+            &["/boot/geli.key"],
+            "geli setkey -n 0 -K \"$k1\" -i 3031038 -J /k/geli.pass /dev/vtbd1p3",
         );
         assert_eq!(bt[i + 1], format!("rm -f {tmp}"));
         // Text mode: attended, boot asks for it on the terminal, before setkey.
@@ -2445,17 +3940,735 @@ mod tests {
         assert!(b.problems.is_empty(), "{:?}", b.problems);
         assert_eq!(b.keys[0].unlock, "passphrase");
         let bt = stage(&b, Stage::Boot);
-        let i = bt
-            .iter()
-            .position(|x| x.starts_with("geli setkey"))
-            .unwrap_or_else(|| panic!("{bt:?}"));
+        let (i, script) = setkey_script(&b);
         assert!(bt[i - 1].contains("stty -echo </dev/tty"), "{bt:?}");
+        assert_setkey(
+            &script,
+            &["/boot/geli.key"],
+            &format!(
+                "geli setkey -n 0 -K \"$k1\" -i 3031038 -J {RUN_DIR}/keys/vtbd0p3.pass /dev/vtbd1p3"
+            ),
+        );
+    }
+
+    /// geli.md load step 5 for bsdinstall's boot-pool layout (F11): the
+    /// provider made with `geli init -B /boot/PROV.eli` and keyed by both,
+    /// /boot a link into the boot pool.  The boot stage writes /boot's
+    /// metadata backup again for the new provider, after setkey (the backup
+    /// holds the key slots), through the link, removes the stale one, and
+    /// never writes where /boot leads outside the target.
+    #[test]
+    fn boot_pool_layouts_boot_backup_is_written_again_after_setkey() {
+        use crate::load::Stage;
+        use std::os::unix::fs::PermissionsExt;
+        let b = plan(
+            zfs_on_geli(|r| {
+                put(r, "keyed_by", Value::from("both"));
+                put(r, "keyfiles", Value::from(vec!["/boot/encryption.key"]));
+            }),
+            &["--key-file", "vtbd0p3=/k/geli.pass"],
+        );
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let bt = stage(&b, Stage::Boot);
+        let (setkey, script) = setkey_script(&b);
+        assert_setkey(
+            &script,
+            &["/boot/encryption.key"],
+            "geli setkey -n 0 -K \"$k1\" -i 3031038 -J /k/geli.pass /dev/vtbd1p3",
+        );
+        let var = bt
+            .iter()
+            .position(|x| x.contains("/var/backups"))
+            .unwrap_or_else(|| panic!("{bt:?}"));
+        let boot = bt
+            .iter()
+            .position(|x| x.contains("realpath /mnt/bko-target/boot"))
+            .unwrap_or_else(|| panic!("{bt:?}"));
+        assert!(setkey < var && var < boot, "{bt:?}");
+        // The script itself, run with a geli that writes its arguments.
+        let script = b
+            .stage(Stage::Boot)
+            .iter()
+            .find(|c| c.argv.get(2).is_some_and(|a| a.contains("realpath")))
+            .map(|c| c.argv[2].clone())
+            .unwrap();
+        let tmp = crate::testutil::TempDir::new("geli-boot-backup");
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("geli"), "#!/bin/sh\necho \"$*\" >\"$3\"\n").unwrap();
+        std::fs::set_permissions(bin.join("geli"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let meta = tmp.path().join("run").display().to_string();
+        let run = |t: &std::path::Path| {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(
+                    script
+                        .replace("/mnt/bko-target", &t.display().to_string())
+                        .replace(RUN_DIR, &meta),
+                )
+                .env("PATH", &path)
+                .output()
+                .unwrap()
+        };
+        // /boot a relative link into the boot pool, the stale backup there.
+        let t = tmp.path().join("t");
+        std::fs::create_dir_all(t.join("bootpool/boot")).unwrap();
+        std::os::unix::fs::symlink("bootpool/boot", t.join("boot")).unwrap();
+        std::fs::write(t.join("bootpool/boot/vtbd0p3.eli"), "old").unwrap();
+        std::fs::write(t.join("bootpool/boot/other.eli"), "kept").unwrap();
+        let o = run(&t);
+        assert!(o.status.success(), "{o:?}");
+        assert!(!t.join("bootpool/boot/vtbd0p3.eli").exists());
+        let new = t.join("bootpool/boot/vtbd1p3.eli");
         assert_eq!(
-            bt[i],
-            format!(
-                "geli setkey -n 0 -K /mnt/bko-target/boot/geli.key -i 3031038 -J {RUN_DIR}/keys/vtbd0p3.pass /dev/vtbd1p3"
+            std::fs::read_to_string(&new).unwrap(),
+            format!("backup /dev/vtbd1p3 {meta}/geli-meta/0\n")
+        );
+        assert_eq!(std::fs::metadata(&new).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(t.join("bootpool/boot/other.eli")).unwrap(), "kept");
+        assert_eq!(std::fs::read_dir(t.join("bootpool/boot")).unwrap().count(), 2);
+        // The source's backup under the partition's GPT name (geli init -B
+        // on /dev/gpt/zfs0): rewritten under that name, nothing else.
+        let t4 = tmp.path().join("t4");
+        std::fs::create_dir_all(t4.join("bootpool/boot")).unwrap();
+        std::os::unix::fs::symlink("bootpool/boot", t4.join("boot")).unwrap();
+        std::fs::write(t4.join("bootpool/boot/gpt_zfs0.eli"), "old").unwrap();
+        let o = run(&t4);
+        assert!(o.status.success(), "{o:?}");
+        assert_eq!(
+            std::fs::read_to_string(t4.join("bootpool/boot/gpt_zfs0.eli")).unwrap(),
+            format!("backup /dev/vtbd1p3 {meta}/geli-meta/0\n")
+        );
+        assert_eq!(std::fs::read_dir(t4.join("bootpool/boot")).unwrap().count(), 1);
+        // No backup of the source's there: nothing written.
+        let t2 = tmp.path().join("t2");
+        std::fs::create_dir_all(t2.join("boot")).unwrap();
+        let o = run(&t2);
+        assert!(o.status.success(), "{o:?}");
+        assert_eq!(std::fs::read_dir(t2.join("boot")).unwrap().count(), 0);
+        // /boot leading outside the target: left alone, said so.
+        let t3 = tmp.path().join("t3");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&t3).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("vtbd0p3.eli"), "rescuer's").unwrap();
+        std::os::unix::fs::symlink(&outside, t3.join("boot")).unwrap();
+        let o = run(&t3);
+        assert!(o.status.success(), "{o:?}");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("/boot leads outside the target"), "{o:?}");
+        assert_eq!(std::fs::read_to_string(outside.join("vtbd0p3.eli")).unwrap(), "rescuer's");
+        assert!(!outside.join("vtbd1p3.eli").exists());
+    }
+
+    /// A mirror's backups, written again together: one provider's new
+    /// name another's old one (names shifted by the rescuer's disk, or
+    /// swapped), each provider still ends with its own fresh backup and
+    /// no old one is left; a provider with none on the source gets none;
+    /// when one provider's backup fails, every name stays as it was and
+    /// the script fails.  The boot stage runs again (a rescue reboot, a
+    /// retry): every case ends the same after a second run, and a failed
+    /// run's retry ends as a run that never failed, also one stopped while
+    /// writing a name over another provider's old one, or a failed run
+    /// after that; a name kept leaves the directory's times alone.
+    #[test]
+    fn a_mirrors_backups_survive_shifted_and_swapped_names() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = crate::testutil::TempDir::new("geli-mirror-backup");
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // A geli that writes its device into the backup (a provider's
+        // metadata as it is now), failing for the device $FAIL names.
+        std::fs::write(
+            bin.join("geli"),
+            "#!/bin/sh\n[ \"$2\" != \"$FAIL\" ] || exit 1\necho \"$2\" >\"$3\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(bin.join("geli"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A cat that fails with $FAIL "cat", its target already truncated
+        // by the shell (a write stopped part-way, or a full disk).
+        std::fs::write(
+            bin.join("cat"),
+            "#!/bin/sh\n[ \"$FAIL\" != cat ] || exit 1\nexec /bin/cat \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(bin.join("cat"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let meta = tmp.path().join("meta").display().to_string();
+        let bk = |src: &str, dev: &str| Backup {
+            src: src.into(),
+            dev: format!("/dev/{dev}"),
+            tgt: dev.into(),
+            cands: vec![src.into()],
+            labels: vec![],
+        };
+        // The script run once per entry of `fails` (each the device whose
+        // backup fails in that run, or ""), in one directory.
+        let runs = |name: &str, bs: &[Backup], have: &[&str], fails: &[&str]| {
+            let d = tmp.path().join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            // As geli init -B leaves them (a backup written over one
+            // keeps its mode).
+            for h in have {
+                let x = d.join(format!("{h}.eli"));
+                std::fs::write(&x, "old").unwrap();
+                std::fs::set_permissions(&x, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let mut ok = Vec::new();
+            for fail in fails {
+                let o = std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(format!("b={}; {}", d.display(), backup_script(bs, &meta)))
+                    .env("PATH", &path)
+                    .env("FAIL", fail)
+                    .output()
+                    .unwrap();
+                ok.push(o.status.success());
+                // load's scratch directory never outlives a run.
+                assert!(!std::path::Path::new(&meta).exists(), "{name}");
+            }
+            let mut l: Vec<(String, String)> = std::fs::read_dir(&d)
+                .unwrap()
+                .map(|e| {
+                    let e = e.unwrap();
+                    let m = e.metadata().unwrap().permissions().mode() & 0o777;
+                    let c = std::fs::read_to_string(e.path()).unwrap();
+                    (
+                        e.file_name().to_string_lossy().to_string(),
+                        format!("{} {m:o}", c.trim()),
+                    )
+                })
+                .collect();
+            l.sort();
+            (ok, l)
+        };
+        let f = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+            v.iter().map(|(a, b)| ((*a).to_string(), (*b).to_string())).collect()
+        };
+        // Shifted: the rescuer is vtbd0, so vtbd0p4 -> vtbd1p4 -> vtbd2p4.
+        let shift = [bk("vtbd0p4", "vtbd1p4"), bk("vtbd1p4", "vtbd2p4")];
+        let both = f(&[
+            ("other.eli", "old 600"),
+            ("vtbd1p4.eli", "/dev/vtbd1p4 600"),
+            ("vtbd2p4.eli", "/dev/vtbd2p4 600"),
+        ]);
+        let have = ["vtbd0p4", "vtbd1p4", "other"];
+        assert_eq!(runs("shift", &shift, &have, &[""]), (vec![true], both.clone()));
+        // Run again: vtbd1p4.eli is the first provider's new backup now,
+        // not the second's old one.
+        assert_eq!(runs("shift2", &shift, &have, &["", ""]), (vec![true, true], both.clone()));
+        // The second provider's backup fails: nothing changes; the retry
+        // ends as one run would have.
+        assert_eq!(
+            runs("shiftbad", &shift, &have, &["/dev/vtbd2p4"]),
+            (
+                vec![false],
+                f(&[("other.eli", "old 600"), ("vtbd0p4.eli", "old 600"), ("vtbd1p4.eli", "old 600")])
             )
         );
+        assert_eq!(
+            runs("shiftretry", &shift, &have, &["/dev/vtbd2p4", "", ""]),
+            (vec![false, true, true], both)
+        );
+        // Swapped: ada0p4 <-> ada1p4.
+        let swap = [bk("ada0p4", "ada1p4"), bk("ada1p4", "ada0p4")];
+        let swapped = f(&[("ada0p4.eli", "/dev/ada0p4 600"), ("ada1p4.eli", "/dev/ada1p4 600")]);
+        assert_eq!(
+            runs("swap", &swap, &["ada0p4", "ada1p4"], &["", ""]),
+            (vec![true, true], swapped)
+        );
+        // The second provider had no backup on the source: still none,
+        // also after a second run.
+        assert_eq!(
+            runs("one", &shift, &["vtbd0p4"], &["", ""]),
+            (vec![true, true], f(&[("vtbd1p4.eli", "/dev/vtbd1p4 600")]))
+        );
+        // Only the second had one: vtbd1p4.eli is its old backup, the
+        // first provider's new name.
+        assert_eq!(
+            runs("second", &shift, &["vtbd1p4"], &["", ""]),
+            (vec![true, true], f(&[("vtbd2p4.eli", "/dev/vtbd2p4 600")]))
+        );
+        // No backups there at all: nothing written.
+        assert_eq!(runs("none", &shift, &[], &["", ""]), (vec![true, true], vec![]));
+        // A name kept (the source's device and the new one the same).
+        let same = [bk("vtbd0p4", "vtbd0p4")];
+        assert_eq!(
+            runs("same", &same, &["vtbd0p4"], &["", ""]),
+            (vec![true, true], f(&[("vtbd0p4.eli", "/dev/vtbd0p4 600")]))
+        );
+        // A run stopped between its writes (power lost): the first
+        // provider's backup in place over the second's old one, the
+        // second's not yet written.  The next run still knows the second
+        // had one.
+        let d = tmp.path().join("stopped");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("vtbd0p4.eli"), "old").unwrap();
+        std::fs::write(d.join("vtbd1p4.eli"), "/dev/vtbd1p4\n").unwrap();
+        std::fs::write(d.join(".bko-had"), "vtbd1p4\nvtbd2p4\n").unwrap();
+        for p in std::fs::read_dir(&d).unwrap() {
+            std::fs::set_permissions(p.unwrap().path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(
+            runs("stopped", &shift, &[], &[""]),
+            (
+                vec![true],
+                f(&[("vtbd1p4.eli", "/dev/vtbd1p4 600"), ("vtbd2p4.eli", "/dev/vtbd2p4 600")])
+            )
+        );
+        // The first write stopped part-way over a name the second provider
+        // never had (vtbd1p4.eli left empty): the retry still gives it none.
+        let one = f(&[("vtbd1p4.eli", "/dev/vtbd1p4 600")]);
+        assert_eq!(runs("cutone", &shift, &["vtbd0p4"], &["cat", ""]), (vec![false, true], one.clone()));
+        assert_eq!(runs("cutone2", &shift, &["vtbd0p4"], &["cat", "", ""]), (vec![false, true, true], one));
+        // The same over the second's old backup, then a run whose backup
+        // fails, then the retry: the second keeps its backup.
+        let both = f(&[("vtbd1p4.eli", "/dev/vtbd1p4 600"), ("vtbd2p4.eli", "/dev/vtbd2p4 600")]);
+        assert_eq!(
+            runs("cutbad", &shift, &["vtbd0p4", "vtbd1p4"], &["cat", "/dev/vtbd2p4", ""]),
+            (vec![false, false, true], both)
+        );
+        assert_eq!(
+            runs("cutswap", &swap, &["ada0p4", "ada1p4"], &["cat", "/dev/ada0p4", "", ""]),
+            (
+                vec![false, false, true, true],
+                f(&[("ada0p4.eli", "/dev/ada0p4 600"), ("ada1p4.eli", "/dev/ada1p4 600")])
+            )
+        );
+        // A name kept: written over in place, the directory's times as the
+        // restore set them.
+        let d = tmp.path().join("kept");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("vtbd0p4.eli"), "old").unwrap();
+        let st = std::process::Command::new("touch")
+            .args(["-t", "200101010000"])
+            .arg(&d)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let before = std::fs::metadata(&d).unwrap().modified().unwrap();
+        let o = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("b={}; {}", d.display(), backup_script(&same, &meta)))
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        assert_eq!(std::fs::read_to_string(d.join("vtbd0p4.eli")).unwrap(), "/dev/vtbd0p4\n");
+        assert_eq!(std::fs::metadata(&d).unwrap().modified().unwrap(), before);
+    }
+
+    /// A fake geli (and cat) for `backup_script`'s runs: geli writes its
+    /// device into the backup, failing for the device $FAIL names; cat
+    /// fails with $FAIL "cat", its target already truncated by the shell.
+    fn backup_bin(tmp: &std::path::Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = tmp.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for (n, body) in [
+            ("geli", "#!/bin/sh\n[ \"$2\" != \"$FAIL\" ] || exit 1\necho \"$2\" >\"$3\"\n"),
+            ("cat", "#!/bin/sh\n[ \"$FAIL\" != cat ] || exit 1\nexec /bin/cat \"$@\"\n"),
+        ] {
+            std::fs::write(bin.join(n), body).unwrap();
+            std::fs::set_permissions(bin.join(n), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default())
+    }
+
+    /// `backup_script` run in `d` once per entry of `fails`: each run's
+    /// success, then the directory's files as (name, "content mode").
+    fn backup_runs(
+        d: &std::path::Path,
+        bs: &[Backup],
+        path: &str,
+        fails: &[&str],
+    ) -> (Vec<bool>, Vec<(String, String)>) {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = d.with_extension("meta").display().to_string();
+        let mut ok = Vec::new();
+        for fail in fails {
+            let o = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("b={}; {}", d.display(), backup_script(bs, &meta)))
+                .env("PATH", path)
+                .env("FAIL", fail)
+                .output()
+                .unwrap();
+            ok.push(o.status.success());
+            assert!(!std::path::Path::new(&meta).exists());
+        }
+        let mut l: Vec<(String, String)> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                let m = e.metadata().unwrap().permissions().mode() & 0o777;
+                let c = std::fs::read_to_string(e.path()).unwrap();
+                (e.file_name().to_string_lossy().to_string(), format!("{} {m:o}", c.trim()))
+            })
+            .collect();
+        l.sort();
+        (ok, l)
+    }
+
+    /// A GPT name two providers have (a label repeated; a disk copied
+    /// whole, its GUIDs too) is neither's, unless one was attached by it:
+    /// GEOM gives the node to whichever it tastes first.  A mirror whose
+    /// members share a label leaves a backup under it as it is, each
+    /// member's own backup renamed for its new device, never both written
+    /// to the one name.
+    #[test]
+    fn a_gpt_name_two_providers_have_is_neithers() {
+        let pv = |provider: &str, gpt: &[&str]| Prov {
+            src: provider.trim_end_matches(".eli").replace('/', "_"),
+            provider: provider.into(),
+            rec: Value::Null,
+            meta: None,
+            names: vec![],
+            gpt_names: gpt.iter().map(|n| (*n).to_string()).collect(),
+            disk_sector: 512,
+            size: 0,
+        };
+        let provs = [
+            pv("vtbd0p4.eli", &["gpt/dup", "gptid/aaa"]),
+            pv("vtbd1p4.eli", &["gpt/dup", "gptid/bbb"]),
+            pv("gpt/own.eli", &["gpt/own", "gptid/ccc"]),
+            pv("vtbd3p4.eli", &["gpt/own", "gptid/ccc"]),
+            pv("vtbd4p4.eli", &["gpt/solo"]),
+        ];
+        let v = |n: &[&str]| n.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            gpt_owned(&provs),
+            vec![v(&["gptid/aaa"]), v(&["gptid/bbb"]), v(&["gpt/own"]), v(&[]), v(&["gpt/solo"])]
+        );
+
+        let tmp = crate::testutil::TempDir::new("geli-gpt-dup");
+        let path = backup_bin(tmp.path());
+        let d = tmp.path().join("m");
+        std::fs::create_dir_all(&d).unwrap();
+        for h in ["gpt_dup", "vtbd0p4", "vtbd1p4"] {
+            std::fs::write(d.join(format!("{h}.eli")), "old").unwrap();
+        }
+        let bk = |src: &str, dev: &str, gid: &str| Backup {
+            src: src.into(),
+            dev: format!("/dev/{dev}"),
+            tgt: dev.into(),
+            cands: vec![src.into()],
+            labels: vec![gid.into()],
+        };
+        let shift = [bk("vtbd0p4", "vtbd1p4", "gptid_aaa"), bk("vtbd1p4", "vtbd2p4", "gptid_bbb")];
+        let (ok, l) = backup_runs(&d, &shift, &path, &["", ""]);
+        assert_eq!(ok, vec![true, true]);
+        let names: Vec<String> = l.iter().map(|(n, c)| format!("{n} {}", c.split(' ').next().unwrap())).collect();
+        assert_eq!(names, vec!["gpt_dup.eli old", "vtbd1p4.eli /dev/vtbd1p4", "vtbd2p4.eli /dev/vtbd2p4"]);
+    }
+
+    /// A provider whose source attached it by a GPT name, or whose source
+    /// backup `geli init -B` wrote under one (gpt_LABEL.eli, gptid_UUID.eli):
+    /// the restored table keeps the labels and partition GUIDs, so the new
+    /// backup keeps the source's name, written over in place (the
+    /// directory's times kept); a source backup under the device's name is
+    /// renamed for the new device as before.  Mirrors mixing the two, names
+    /// shifted or swapped, end with each provider's fresh backup under its
+    /// source's kind of name and no old one; every case ends the same after
+    /// a second run, a failed run changes nothing, and a run stopped while
+    /// writing ends, retried, as one that never stopped.
+    #[test]
+    fn a_backup_under_a_gpt_name_keeps_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = crate::testutil::TempDir::new("geli-gpt-backup");
+        let path = backup_bin(tmp.path());
+        const U0: &str = "gptid_0e1d2c3b-0000-4000-8000-00000000000a";
+        let bk = |src: &str, dev: &str, labels: &[&str]| Backup {
+            src: src.into(),
+            dev: format!("/dev/{dev}"),
+            tgt: dev.into(),
+            cands: vec![src.into()],
+            labels: labels.iter().map(|l| (*l).to_string()).collect(),
+        };
+        let dir = |name: &str, have: &[&str]| {
+            let d = tmp.path().join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            for h in have {
+                let x = d.join(format!("{h}.eli"));
+                std::fs::write(&x, "old").unwrap();
+                std::fs::set_permissions(&x, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            d
+        };
+        let f = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+            v.iter().map(|(a, b)| ((*a).to_string(), (*b).to_string())).collect()
+        };
+        let one = [bk("vtbd0p4", "vtbd1p4", &["gpt_disk0", U0])];
+        // Label-named: kept, in place, the directory's times kept; again.
+        let d = dir("label", &["gpt_disk0", "other"]);
+        assert!(std::process::Command::new("touch").args(["-t", "200101010000"]).arg(&d).status().unwrap().success());
+        let before = std::fs::metadata(&d).unwrap().modified().unwrap();
+        let want = f(&[("gpt_disk0.eli", "/dev/vtbd1p4 600"), ("other.eli", "old 600")]);
+        assert_eq!(backup_runs(&d, &one, &path, &["", ""]), (vec![true, true], want));
+        assert_eq!(std::fs::metadata(&d).unwrap().modified().unwrap(), before);
+        // By partition GUID: that name kept.
+        let d = dir("gptid", &[U0]);
+        let want = f(&[(&format!("{U0}.eli"), "/dev/vtbd1p4 600")]);
+        assert_eq!(backup_runs(&d, &one, &path, &["", ""]), (vec![true, true], want));
+        // Both GPT names: the first kept, the other (stale) removed.
+        let d = dir("bothgpt", &["gpt_disk0", U0]);
+        let want = f(&[("gpt_disk0.eli", "/dev/vtbd1p4 600")]);
+        assert_eq!(backup_runs(&d, &one, &path, &["", ""]), (vec![true, true], want));
+        // Device-named, the partition labelled: the new device's name, as
+        // before; again.
+        let d = dir("device", &["vtbd0p4"]);
+        let want = f(&[("vtbd1p4.eli", "/dev/vtbd1p4 600")]);
+        assert_eq!(backup_runs(&d, &one, &path, &["", ""]), (vec![true, true], want.clone()));
+        // A device name and a GPT name both: the GPT name kept, the stale
+        // device one removed.
+        let d = dir("devlabel", &["vtbd0p4", "gpt_disk0"]);
+        let want = f(&[("gpt_disk0.eli", "/dev/vtbd1p4 600")]);
+        assert_eq!(backup_runs(&d, &one, &path, &["", ""]), (vec![true, true], want));
+        // The device's name kept (same disk) and a GPT one: the stale
+        // device one goes.
+        let same = [bk("vtbd0p4", "vtbd0p4", &["gpt_disk0"])];
+        let d = dir("samedev", &["vtbd0p4", "gpt_disk0"]);
+        let want = f(&[("gpt_disk0.eli", "/dev/vtbd0p4 600")]);
+        assert_eq!(backup_runs(&d, &same, &path, &["", ""]), (vec![true, true], want));
+        // None there: nothing written.
+        let d = dir("none", &[]);
+        assert_eq!(backup_runs(&d, &one, &path, &["", ""]), (vec![true, true], vec![]));
+        // The backup fails: nothing changes; the retry ends as one run.
+        let d = dir("labelbad", &["gpt_disk0"]);
+        assert_eq!(
+            backup_runs(&d, &one, &path, &["/dev/vtbd1p4", ""]),
+            (vec![false, true], f(&[("gpt_disk0.eli", "/dev/vtbd1p4 600")]))
+        );
+
+        // A mirror, names shifted (vtbd0p4 -> vtbd1p4 -> vtbd2p4), both
+        // providers labelled.
+        let shift = [bk("vtbd0p4", "vtbd1p4", &["gpt_disk0"]), bk("vtbd1p4", "vtbd2p4", &["gpt_disk1"])];
+        // Both label-named: each kept in place, nothing else written.
+        let d = dir("m-labels", &["gpt_disk0", "gpt_disk1"]);
+        assert!(std::process::Command::new("touch").args(["-t", "200101010000"]).arg(&d).status().unwrap().success());
+        let before = std::fs::metadata(&d).unwrap().modified().unwrap();
+        let both = f(&[("gpt_disk0.eli", "/dev/vtbd1p4 600"), ("gpt_disk1.eli", "/dev/vtbd2p4 600")]);
+        assert_eq!(backup_runs(&d, &shift, &path, &["", ""]), (vec![true, true], both));
+        assert_eq!(std::fs::metadata(&d).unwrap().modified().unwrap(), before);
+        // The first label-named, the second device-named under the first's
+        // new device name: vtbd1p4.eli is the second's old backup, never
+        // taken for the first's new one.
+        let mixed = f(&[("gpt_disk0.eli", "/dev/vtbd1p4 600"), ("vtbd2p4.eli", "/dev/vtbd2p4 600")]);
+        let d = dir("m-mixed", &["gpt_disk0", "vtbd1p4"]);
+        assert_eq!(backup_runs(&d, &shift, &path, &["", ""]), (vec![true, true], mixed.clone()));
+        let d = dir("m-mixedbad", &["gpt_disk0", "vtbd1p4"]);
+        assert_eq!(
+            backup_runs(&d, &shift, &path, &["/dev/vtbd2p4"]),
+            (vec![false], f(&[("gpt_disk0.eli", "old 600"), ("vtbd1p4.eli", "old 600")]))
+        );
+        assert_eq!(backup_runs(&d, &shift, &path, &["cat", "/dev/vtbd1p4", "", ""]).1, mixed);
+        // The other way round: the first device-named, the second
+        // label-named.  vtbd1p4.eli is the first's new name; the second's
+        // old device name (vtbd1p4) is not its to remove.
+        let rev = f(&[("gpt_disk1.eli", "/dev/vtbd2p4 600"), ("vtbd1p4.eli", "/dev/vtbd1p4 600")]);
+        let d = dir("m-rev", &["vtbd0p4", "gpt_disk1"]);
+        assert_eq!(backup_runs(&d, &shift, &path, &["", ""]), (vec![true, true], rev.clone()));
+        let d = dir("m-revcut", &["vtbd0p4", "gpt_disk1"]);
+        assert_eq!(backup_runs(&d, &shift, &path, &["cat", "/dev/vtbd2p4", "", ""]), (vec![false, false, true, true], rev));
+        // Both device-named while the partitions are labelled: as an
+        // unlabelled mirror's, through .bko-had (a stopped run retried).
+        let devs = f(&[("vtbd1p4.eli", "/dev/vtbd1p4 600"), ("vtbd2p4.eli", "/dev/vtbd2p4 600")]);
+        let d = dir("m-devs", &["vtbd0p4", "vtbd1p4"]);
+        assert_eq!(backup_runs(&d, &shift, &path, &["", ""]), (vec![true, true], devs.clone()));
+        let d = dir("m-devscut", &["vtbd0p4", "vtbd1p4"]);
+        assert_eq!(backup_runs(&d, &shift, &path, &["cat", "/dev/vtbd2p4", ""]), (vec![false, false, true], devs));
+        // A labelled provider beside an unlabelled one, names swapped
+        // (ada0p4 <-> ada1p4): the first label-named, the second
+        // device-named under the first's new device name.
+        let swap = [bk("ada0p4", "ada1p4", &["gpt_disk0"]), bk("ada1p4", "ada0p4", &[])];
+        let d = dir("m-swap", &["gpt_disk0", "ada1p4"]);
+        assert_eq!(
+            backup_runs(&d, &swap, &path, &["cat", "", ""]),
+            (vec![false, true, true], f(&[("ada0p4.eli", "/dev/ada0p4 600"), ("gpt_disk0.eli", "/dev/ada1p4 600")]))
+        );
+        let d = dir("m-swapdev", &["ada0p4", "ada1p4"]);
+        assert_eq!(
+            backup_runs(&d, &swap, &path, &["", ""]),
+            (vec![true, true], f(&[("ada0p4.eli", "/dev/ada0p4 600"), ("ada1p4.eli", "/dev/ada1p4 600")]))
+        );
+    }
+
+    /// The plan's backup scripts check the provider's GPT names: the
+    /// partition's label's and its partition GUID's (gpt_zfs0, gptid_...),
+    /// the label's first.
+    #[test]
+    fn the_boot_stage_checks_the_providers_gpt_names() {
+        use crate::load::Stage;
+        let b = plan(zfs_on_geli(|_| {}), &[]);
+        let bt = stage(&b, Stage::Boot);
+        let bk = bt.iter().find(|x| x.contains("/var/backups")).unwrap();
+        assert!(
+            bk.contains("n0=vtbd1p3; [ ! -f \"$b\"/'\\''gptid_bc000000-0000-4000-8000-000000000004.eli'\\'' ] || n0='\\''gptid_bc000000-0000-4000-8000-000000000004'\\''; [ ! -f \"$b\"/'\\''gpt_zfs0.eli'\\'' ] || n0='\\''gpt_zfs0'\\''; "),
+            "{bk}"
+        );
+        assert!(bk.contains("[ -z \"$f0\" ] || cat \"$d\"/0 > \"$b\"/\"$n0.eli\" || exit 1; "), "{bk}");
+    }
+
+    /// The boot-pool layout's ESP (F11): fstab says /boot/efi, /boot being
+    /// a link to bootpool/boot, and the source had it mounted at
+    /// /bootpool/boot/efi (`mount -p`, resolved).  The mount stage mounts it
+    /// there, so its directory doesn't stand where the restore makes the
+    /// link, and the restore spares that msdosfs root's errors; a source
+    /// whose mount is fstab's own path is mounted there as before.
+    #[test]
+    fn an_esp_below_a_link_is_mounted_where_the_source_had_it() {
+        use crate::load::Stage;
+        let text = std::fs::read_to_string(format!(
+            "{}/tests/corpus/freebsd15-geli/src.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let k = [
+            "--key-file",
+            "vtbd0p3=/k/geli.pass",
+            "--repo",
+            "/root/repo",
+            "--password-file",
+            "/root/pw",
+            "--archiver",
+            "/root/rustic-bko",
+        ];
+        let moved = text.replace("\"target\": \"/boot/efi\"", "\"target\": \"/bootpool/boot/efi\"");
+        assert_ne!(moved, text);
+        let b = plan(j(&moved), &k);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let m = stage(&b, Stage::Mount);
+        assert!(
+            m.contains(&"mkdir -p /mnt/bko-target/bootpool/boot/efi".to_string()),
+            "{m:?}"
+        );
+        assert!(
+            m.iter().any(|x| x.starts_with("mount -t msdosfs") && x.ends_with(" /mnt/bko-target/bootpool/boot/efi")),
+            "{m:?}"
+        );
+        assert!(!m.iter().any(|x| x.contains("/mnt/bko-target/boot/efi")), "{m:?}");
+        let fat: String = b
+            .stage(Stage::Restore)
+            .iter()
+            .filter_map(|c| c.stdin.clone())
+            .collect();
+        assert!(fat.contains("[WARN] restore bootpool/boot/efi: chmod failed."), "{fat}");
+        assert!(!fat.contains("[WARN] restore boot/efi: chmod failed."), "{fat}");
+        let r = stage(&b, Stage::Restore).join("\n");
+        assert!(r.contains("the root of /bootpool/boot/efi: msdosfs"), "{r}");
+        // As fstab says, where the source had it there.
+        let b = plan(j(&text), &k);
+        let m = stage(&b, Stage::Mount);
+        assert!(m.contains(&"mkdir -p /mnt/bko-target/boot/efi".to_string()), "{m:?}");
+        assert!(!m.iter().any(|x| x.contains("bootpool")), "{m:?}");
+        // A mount elsewhere whose last component isn't fstab's: fstab's.
+        let other = text.replace("\"target\": \"/boot/efi\"", "\"target\": \"/mnt/esp\"");
+        let m = stage(&plan(j(&other), &k), Stage::Mount);
+        assert!(m.contains(&"mkdir -p /mnt/bko-target/boot/efi".to_string()), "{m:?}");
+    }
+
+    /// The restored zpool.cache files: every pool's cachefile set to the
+    /// first (/etc/zfs's), the others given its contents, each where it
+    /// really is (/boot a relative link into bootpool); one leading outside
+    /// the target is left; two paths to one file are one.
+    #[test]
+    fn every_zpool_cache_names_the_new_pools() {
+        use crate::load::Stage;
+        use std::os::unix::fs::PermissionsExt;
+        let text = std::fs::read_to_string(format!(
+            "{}/tests/corpus/freebsd15-geli/src.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let b = plan(j(&text), &["--key-file", "vtbd0p3=/k/geli.pass"]);
+        let script = b
+            .stage(Stage::Boot)
+            .iter()
+            .find(|c| c.argv.get(2).is_some_and(|a| a.contains("zpool set cachefile")))
+            .map(|c| c.argv[2].clone())
+            .unwrap_or_else(|| panic!("{:?}", stage(&b, Stage::Boot)));
+        assert!(script.contains("for p in zroot; do"), "{script}");
+        let tmp = crate::testutil::TempDir::new("zpool-cache");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = root.join("zpool.log");
+        std::fs::write(
+            bin.join("zpool"),
+            format!(
+                "#!/bin/sh\n[ \"$1\" = set ] || exit 1\necho \"$*\" >>{}\necho \"$3\" >\"${{2#cachefile=}}\"\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(bin.join("zpool"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let run = |t: &std::path::Path| {
+            let _ = std::fs::remove_file(&log);
+            let o = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(script.replace("/mnt/bko-target", &t.display().to_string()))
+                .env("PATH", &path)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{o:?}");
+            (
+                std::fs::read_to_string(&log).unwrap_or_default(),
+                String::from_utf8_lossy(&o.stderr).to_string(),
+            )
+        };
+        // Both, /boot a relative link into the boot pool.
+        let t = root.join("t");
+        std::fs::create_dir_all(t.join("etc/zfs")).unwrap();
+        std::fs::create_dir_all(t.join("bootpool/boot/zfs")).unwrap();
+        std::os::unix::fs::symlink("bootpool/boot", t.join("boot")).unwrap();
+        std::fs::write(t.join("etc/zfs/zpool.cache"), "old").unwrap();
+        std::fs::write(t.join("bootpool/boot/zfs/zpool.cache"), "old").unwrap();
+        std::fs::set_permissions(
+            t.join("bootpool/boot/zfs/zpool.cache"),
+            std::fs::Permissions::from_mode(0o640),
+        )
+        .unwrap();
+        let (l, _) = run(&t);
+        assert_eq!(l, format!("set cachefile={}/etc/zfs/zpool.cache zroot\n", t.display()));
+        assert_eq!(std::fs::read_to_string(t.join("etc/zfs/zpool.cache")).unwrap(), "zroot\n");
+        assert_eq!(
+            std::fs::read_to_string(t.join("bootpool/boot/zfs/zpool.cache")).unwrap(),
+            "zroot\n"
+        );
+        let m = std::fs::metadata(t.join("bootpool/boot/zfs/zpool.cache")).unwrap();
+        assert_eq!(m.permissions().mode() & 0o777, 0o640);
+        // /boot/zfs's alone.
+        let t2 = root.join("t2");
+        std::fs::create_dir_all(t2.join("boot/zfs")).unwrap();
+        std::fs::write(t2.join("boot/zfs/zpool.cache"), "old").unwrap();
+        let (l, _) = run(&t2);
+        assert_eq!(l, format!("set cachefile={}/boot/zfs/zpool.cache zroot\n", t2.display()));
+        assert!(!t2.join("etc/zfs/zpool.cache").exists());
+        // /boot leading outside the target: left as it is.
+        let t3 = root.join("t3");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(outside.join("zfs")).unwrap();
+        std::fs::write(outside.join("zfs/zpool.cache"), "theirs").unwrap();
+        std::fs::create_dir_all(t3.join("etc/zfs")).unwrap();
+        std::fs::write(t3.join("etc/zfs/zpool.cache"), "old").unwrap();
+        std::os::unix::fs::symlink(&outside, t3.join("boot")).unwrap();
+        let (l, e) = run(&t3);
+        assert_eq!(l, format!("set cachefile={}/etc/zfs/zpool.cache zroot\n", t3.display()));
+        assert_eq!(std::fs::read_to_string(outside.join("zfs/zpool.cache")).unwrap(), "theirs");
+        assert!(e.contains("/boot/zfs/zpool.cache leads outside the target"), "{e}");
+        // Two paths to one file: one.
+        let t4 = root.join("t4");
+        std::fs::create_dir_all(t4.join("etc/zfs")).unwrap();
+        std::fs::create_dir_all(t4.join("boot")).unwrap();
+        std::fs::write(t4.join("etc/zfs/zpool.cache"), "old").unwrap();
+        std::os::unix::fs::symlink("../etc/zfs", t4.join("boot/zfs")).unwrap();
+        let (l, _) = run(&t4);
+        assert_eq!(l, format!("set cachefile={}/etc/zfs/zpool.cache zroot\n", t4.display()));
+        // None: nothing set.
+        let t5 = root.join("t5");
+        std::fs::create_dir_all(&t5).unwrap();
+        assert_eq!(run(&t5).0, "");
     }
 
     #[test]

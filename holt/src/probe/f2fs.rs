@@ -44,6 +44,22 @@ fn volume_name(b: &[u8]) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// Where the F2FS on SRC keeps its checkpoints, the first thing that using it
+/// changes: from which byte on, and how many.  They come with its second
+/// zone, which mkfs.f2fs's -s and -z put further in.
+pub fn checkpoints(src: &dyn ByteSource) -> Option<(u64, u64)> {
+    let b = src.read_exact_at(1024, 84)?;
+    if le32(&b, 0) != MAGIC {
+        return None;
+    }
+    let block = 1u64.checked_shl(le32(&b, 16))?;
+    let (from, end) = (u64::from(le32(&b, 76)), u64::from(le32(&b, 80)));
+    Some((
+        from.checked_mul(block)?,
+        end.saturating_sub(from).checked_mul(block)?,
+    ))
+}
+
 pub fn probe(src: &dyn ByteSource) -> Option<Content> {
     let b = src.read_exact_at(1024, 3072)?;
     if le32(&b, 0) != MAGIC {
@@ -115,6 +131,9 @@ pub mod sample {
         s[28..32].copy_from_slice(&1u32.to_le_bytes());
         s[36..44].copy_from_slice(&3_407_872_u64.to_le_bytes());
         s[48..52].copy_from_slice(&6655u32.to_le_bytes());
+        s[72..76].copy_from_slice(&512u32.to_le_bytes());
+        s[76..80].copy_from_slice(&512u32.to_le_bytes());
+        s[80..84].copy_from_slice(&1536u32.to_le_bytes());
         for (i, b) in (0..16u8).enumerate() {
             s[108 + i] = 0x80 + b;
         }

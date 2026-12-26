@@ -62,6 +62,42 @@ def stub_zoo(stick):
     wr(os.path.join(os.path.dirname(stick), "testvm", "vm-store"), ZOO_VM_STORE, 0o755)
 
 
+# A stub make-img-bsd.sh's `boot P IMG`: it appends to IMG the boot loader's file of P, one of the platforms whose
+# test copy differs in it (stick/img_pair.py), ending as build.sh ends it, and prints its line of the tree listing.
+BOOT_SH = r"""
+boot() {
+    case $1 in freebsd) f=/boot/loader.conf ;; netbsd) f=/boot.cfg ;; *) return 0 ;; esac
+    { echo "The boot loader's file"; cat "$(dirname "$0")/$1/boot-tail.release"; } >"$2.boot"
+    cat "$2.boot" >>"$2"
+    printf 'root\t%s\tf\t0644\t0:0\t%s\t%s\t-\n' $f "$(wc -c <"$2.boot" | tr -d ' ')" \
+        "$({ sha256sum "$2.boot" 2>/dev/null || shasum -a 256 "$2.boot"; } | cut -d' ' -f1)"
+    rm "$2.boot"
+}
+"""
+# The plain stub make-img-bsd.sh: the release image and its listing (another build's with --test, as the real one's);
+# $HOOK runs after them ($d is the image's directory).
+BUILD_STUB = "#!/bin/sh\n" + BOOT_SH + r"""
+again=
+[ "$1" != --test ] || { shift; again=" of a second build"; }
+P=$1 d=$2
+export d
+[ -z "$CALLS" ] || echo "$BKO_BUILDER_ID" >>"$CALLS"
+echo "image$again" >"$d/x.img"
+{ printf 'root\t/\td\t0755\t0:0\t0\t-\t-\n'; boot "$P" "$d/x.img"
+  printf 'root\t/usr/local/bin/bko-holt\tf\t0755\t0:0\t1\taa\t-\n'; } >"$BKO_TREE_OUT"
+[ -z "$HOOK" ] || sh -c "$HOOK"
+echo "Wrote $d/x.img (1 MiB), image 0123abcd-0000-4000-8000-000000000000"
+"""
+
+
+def stub_pair(stick):
+    """stick/img_pair.py and what it reads, into STICK, a stub stick/."""
+    for f in ("img_pair.py", "img_pair_linux.py", "img_gpt.py", "freebsd/boot-tail.release", "freebsd/boot-tail.test",
+              "netbsd/boot-tail.release", "netbsd/boot-tail.test"):
+        os.makedirs(os.path.dirname(os.path.join(stick, f)), exist_ok=True)
+        shutil.copy2(os.path.join(STICK, f), os.path.join(stick, f))
+
+
 def copy_repo(dst):
     """The repo's stick/ and testvm/vm-run under DST, as a host's copy has them (and stub_zoo's vm-store)."""
     shutil.copytree(STICK, os.path.join(dst, "stick"), ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
@@ -70,8 +106,9 @@ def copy_repo(dst):
     wr(os.path.join(dst, "testvm", "vm-store"), ZOO_VM_STORE, 0o755)
 
 
-def make_world(root, gen="ab" * 32):
-    """A host: BKO_WORK with bko-bin, holt-bin, media and the snapshot builders, its stick/ copy."""
+def make_world(root, gen="ab" * 32, rescue=True):
+    """A host: BKO_WORK with bko-bin, holt-bin, rescue-bin (every image carries bko-rescue; RESCUE
+    False: none), media and the snapshot builders, its stick/ copy."""
     w = os.path.join(root, "work")
     copy_repo(w)
     for p in II.PLATFORMS:
@@ -79,6 +116,9 @@ def make_world(root, gen="ab" * 32):
         wr(os.path.join(w, "bko-bin", p, "rustic-bko"), f"rustic {p}\n", 0o755)
         wr(os.path.join(w, "holt-bin", p, "bko-holt"), f"holt {p}\n", 0o755)
         wr(os.path.join(w, "holt-bin", p, "COMMIT"), "cd" * 20 + "\n")
+        if rescue:
+            wr(os.path.join(w, "rescue-bin", p, "bko-rescue"), f"rescue {p}\n", 0o755)
+            wr(os.path.join(w, "rescue-bin", p, "COMMIT"), "cd" * 20 + "\n")
     wr(os.path.join(w, "bko-bin", "BUILD-INFO"), "bko-bin set from round rel99, assembled now\n")
     wr(os.path.join(w, "img-media", "netbsd", "11.1", "base.tar.xz"), "base\n")
     wr(os.path.join(w, "img-media", "netbsd", "MEDIA"), "11.1/base.tar.xz\n")
@@ -258,10 +298,27 @@ class Digests(EnvCase):
             self.assertEqual((a[0], a[1]), before[p][:2], p)
             self.assertNotEqual(a[2], before[p][2], p)
 
+    def test_the_pair_checks_linux_half_is_no_input(self):
+        """A change to what the pair check knows of Linux's --test menu makes no platform due: that half only reads.
+        img_pair.py, which writes the VM platforms' test copies, is a base input of those six."""
+        stick = os.path.join(self.w, "stick")
+        menu = [n for n in sorted(os.listdir(stick)) if n.startswith("img_pair") and "plymouth.splash" in rd(os.path.join(stick, n))]
+        before = {p: self.three(p) for p in II.PLATFORMS}
+        for files, moves in ((menu, []), (["img_pair.py"], [p for p in II.PLATFORMS if p != "linux"])):
+            for f in files:
+                with open(os.path.join(stick, f), "a") as g:
+                    g.write("# changed\n")
+            now = {p: self.three(p) for p in II.PLATFORMS}
+            self.assertEqual([p for p in II.PLATFORMS if now[p][0] != before[p][0]], moves, files)
+            self.assertEqual({p: now[p][1:] for p in now}, {p: before[p][1:] for p in now}, files)
+        self.assertEqual(menu, ["img_pair_linux.py"])
+
     def test_the_mode_list_is_in_tests(self):
         modes = self.dig("linux")["tests"]["modes"]
         self.assertEqual(modes, ["bios", "uefi", "uefi-secureboot", "cdrom", "uefi-2stick", "bios-2stick", "uefi-toram",
-                                 "uefi-toram-repo", "uefi-backup-ram"])
+                                 "uefi-toram-repo", "uefi-backup-ram", "uefi-restore-ram-otherdisk",
+                                 "bios-boot-env", "uefi-splash", "uefi-secureboot-splash", "bios-splash",
+                                 "uefi-toram-splash", "bios-safe"])
         self.assertEqual(self.dig("freebsd")["tests"]["modes"], ["bios", "uefi"])
 
     def test_two_hosts_with_the_same_inputs_agree(self):
@@ -379,6 +436,7 @@ class TreeList(unittest.TestCase):
         swaps = II.swap_rows("freebsd", WT)
         base = ["root\t/bin/sh\tf\t0755\t0:0\t2\taa\t-",
                 "root\t/usr/local/bin/bko-holt\tf\t0755\t0:0\t5\tbb\t-",
+                "root\t/usr/local/bin/bko-rescue\tf\t0755\t0:0\t5\tff\t-",
                 "root\t/usr/local/bin/restic-bko\tf\t0755\t0:0\t5\tcc\t-",
                 "root\t/.disk/backotter.json\tf\t0644\t0:0\t5\tdd\t-",
                 "root\t/etc/fstab\tf\t0644\t0:0\t5\tee\t-",
@@ -391,7 +449,7 @@ class TreeList(unittest.TestCase):
         self.assertNotEqual(II.os_manifest(other, swaps)[0], m)
         self.assertEqual(II.os_manifest(base[:1], swaps)[1],
                          ["root:/usr/local/bin/restic-bko", "root:/usr/local/bin/bko-holt",
-                          "root:/.disk/backotter.json", "root:/etc/fstab", "root:/conf/base/etc/fstab"])
+                          "root:/usr/local/bin/bko-rescue", "root:/.disk/backotter.json", "root:/etc/fstab", "root:/conf/base/etc/fstab"])
 
     def test_every_platform_has_a_swap_list(self):
         for p in II.PLATFORMS:
@@ -410,15 +468,11 @@ class ImgOne(EnvCase):
         self.i = os.path.join(self.t, "images")
         self.path = os.path.join(self.t, "path")
         s = os.path.join(self.w, "stick")
-        self.calls = os.path.join(self.t, "calls")
-        # The stub build: one image and a listing, both copies; $HOOK runs between them.
-        wr(os.path.join(s, "make-img-bsd.sh"),
-           '#!/bin/sh\nif [ "$1" = --test ]; then d=$3; else d=$2; fi\n'
-           'echo "$BKO_BUILDER_ID" >>' + self.calls + '\n'
-           'printf "root\\t/\\td\\t0755\\t0:0\\t0\\t-\\t-\\nroot\\t/usr/local/bin/bko-holt\\tf\\t0755\\t0:0\\t1\\taa\\t-\\n" >"$BKO_TREE_OUT"\n'
-           'echo image >"$d/x.img"\n[ -z "$HOOK" ] || sh -c "$HOOK"\n'
-           'echo "Wrote $d/x.img (1 MiB), image 0123abcd-0000-4000-8000-000000000000"\n', 0o755)
-        wr(os.path.join(s, "boot-test.py"), "print('  ok   tools  all')\n")
+        self.calls, self.boots = os.path.join(self.t, "calls"), os.path.join(self.t, "boots")
+        wr(os.path.join(s, "make-img-bsd.sh"), BUILD_STUB, 0o755)
+        # (self.boots: which image each mode booted.)
+        wr(os.path.join(s, "boot-test.py"),
+           f"import sys\nopen({self.boots!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\nprint('  ok   tools  all')\n")
         wr(os.path.join(s, "compress-images.sh"), "#!/bin/sh\nexit 0\n", 0o755)
         wr(os.path.join(self.path, "flock"), "#!/bin/sh\nexit 0\n", 0o755)
         wr(os.path.join(self.path, "timeout"), '#!/bin/sh\nshift\nexec "$@"\n', 0o755)
@@ -432,7 +486,8 @@ class ImgOne(EnvCase):
         wr(os.path.join(self.w, "vms", "freebsd15-builder", "vm-run-options"), "--uefi\n")
 
     def run_one(self, platform, **env):
-        e = dict(os.environ, BKO_IMG_DIR=self.i, FP=self.fp, HOOK="", PATH=self.path + ":" + os.environ["PATH"])
+        e = dict(os.environ, BKO_IMG_DIR=self.i, FP=self.fp, HOOK="", CALLS=self.calls,
+                 PATH=self.path + ":" + os.environ["PATH"])
         e.update(env)
         return subprocess.run([BASH, os.path.join(self.w, "stick", "img-one.sh"), platform], env=e,
                               capture_output=True, text=True)
@@ -460,10 +515,54 @@ class ImgOne(EnvCase):
         self.assertEqual(p["base"]["inputs"]["builder"]["kind"], "generation")
         self.assertNotIn(".inputs-start.json", os.listdir(os.path.join(self.i, "netbsd")))
         self.assertIn("provenance: base", rd(os.path.join(self.i, "netbsd", "result.txt")))
-        # make-img-bsd.sh got the identity to recheck, for both copies.
+        # make-img-bsd.sh ran once, and got the identity to recheck.
         ids = rd(self.calls).splitlines()
-        self.assertEqual(len(ids), 2)
+        self.assertEqual(len(ids), 1)
         self.assertEqual(json.loads(ids[0])["generation"], "ab" * 32)
+
+    def test_the_test_copy_is_the_release_image_and_the_provenance_says_so(self):
+        """C2: one build.  What boots is made from the release image, the pair check runs before it, and its
+        record is the provenance's `pair`."""
+        for p, k in (("netbsd", "root:/boot.cfg"), ("freebsd", "root:/boot/loader.conf"), ("dragonfly", None)):
+            with self.subTest(platform=p):
+                r = self.run_one(p)
+                d = os.path.join(self.i, p)
+                self.assertEqual(r.returncode, 0, r.stderr + rd(os.path.join(d, "result.txt")))
+                rel, tst = rd(os.path.join(d, "x.img")), rd(os.path.join(d, "test", "x.img"))
+                if k:
+                    old, new = (rd(os.path.join(STICK, p, "boot-tail." + x)) for x in ("release", "test"))
+                    self.assertTrue(rel.endswith(old))
+                    self.assertEqual(tst, rel[:-len(old)] + new)
+                else:
+                    self.assertEqual(tst, rel)
+                v = self.prov(p)
+                self.assertEqual((v["pair"]["release_sha256"], v["pair"]["test_sha256"], v["pair"]["differs"]),
+                                 (v["release"]["sha256"], v["test"]["sha256"], [k] if k else []))
+                self.assertEqual(v["release"]["image_id"], v["test"]["image_id"])
+                self.assertIn('pair check: {"differs":', rd(os.path.join(d, "result.txt")))
+        self.assertTrue(rd(self.boots))
+        for line in rd(self.boots).splitlines():
+            self.assertIn("test/x.img", line)
+
+    def test_no_listing_or_an_empty_one_fails_the_build_before_anything_boots(self):
+        """A listing that failed was only mentioned, and the build went on to its boots."""
+        for hook, why in ((': >"$BKO_TREE_OUT"', "os-tree.txt is empty"), ('rm "$BKO_TREE_OUT"', "os-tree.txt is missing")):
+            with self.subTest(why=why):
+                r = self.run_one("dragonfly", HOOK=hook)
+                d = os.path.join(self.i, "dragonfly")
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertEqual(rd(os.path.join(d, "done.exit")), "1\n")
+                self.assertIn(why, rd(os.path.join(d, "result.txt")))
+                self.assertFalse(os.path.exists(os.path.join(d, "provenance.json")))
+                self.assertFalse(os.path.exists(self.boots))
+
+    def test_a_release_image_without_its_boot_tail_fails_the_build(self):
+        r = self.run_one("netbsd", HOOK='echo "timeout=9" >>"$d/x.img"; sed -i.bak "s/timeout=5/timeout=7/" "$d/x.img"; '
+                                        'rm "$d/x.img.bak"')
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("no test copy of the release image: the release image has root:/boot.cfg",
+                      rd(os.path.join(self.i, "netbsd", "result.txt")))
+        self.assertFalse(os.path.exists(self.boots))
 
     def test_a_vm_update_during_the_build_refuses(self):
         hook = f"python3 -c 'import sys; sys.path.insert(0, \"{HERE}\"); import test_img_inputs as t; " \
@@ -536,10 +635,11 @@ class ImgOne(EnvCase):
         names = set(os.listdir(d)) - {"prev-" + x for x in ()}
         for n in ("x.img", "bko-bin.sha256", "bko-holt.commit", "build.log", "result.txt", "done.exit", "test"):
             self.assertIn(n, names)
-        self.assertEqual(names - {"x.img", "bko-bin.sha256", "bko-holt.commit", "build.log", "result.txt",
+        self.assertEqual(names - {"x.img", "bko-bin.sha256", "bko-holt.commit", "bko-rescue.commit", "build.log", "result.txt",
                                   "done.exit", "test", "compress.log", "provenance.json", "os-tree.txt", "inputs.log",
-                                  "SHA256SUMS", "retain.log"}, set())
-        self.assertEqual(rd(os.path.join(d, "x.img")), "image\n")
+                                  "SHA256SUMS", "retain.log", "pair.json"}, set())
+        self.assertEqual(rd(os.path.join(d, "x.img")),
+                         "image\nThe boot loader's file\n" + rd(os.path.join(STICK, "netbsd", "boot-tail.release")))
 
     # img-speed.md I12 (§8.3): provenance's holt_build and holt_code, from HoltTest2's record of
     # the bko-holt the image carries (T2_HOST_ROOT/holt-bin/CODE/build-PLAT.json).
@@ -590,6 +690,8 @@ class GuestLock(EnvCase):
            "BUILD_VM_PORT=2999 BUILD_VM_MODE=snapshot\nfetch() { MEDIA=(m.img); }\n")
         wr(os.path.join(self.w, "bko-bin", "fakebsd", "restic-bko"), "r\n", 0o755)
         wr(os.path.join(self.w, "holt-bin", "fakebsd", "bko-holt"), "h\n", 0o755)
+        # every image carries bko-rescue (docs/design/rescue-tui.md): the builder checks it first
+        wr(os.path.join(self.w, "rescue-bin", "fakebsd", "bko-rescue"), "b\n", 0o755)
         set_generation(self.w, "fakevm", "12" * 32)
         wr(os.path.join(self.w, "vms", "fakevm", "id_ed25519"), "key\n")
         self.path = os.path.join(self.t, "path")

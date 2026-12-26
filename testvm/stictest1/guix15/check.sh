@@ -10,6 +10,17 @@
 # PASS/FAIL/LIMIT lines, writes results.json; exit 0 if nothing FAILs.
 # Logs: $STC_LOGS/run-TIME/ (STC_LOGS: ~/backotter-work/stictest1/GUEST/logs
 # by default).  guix15/check.sh and guix15-bios/check.sh are the same file.
+# torture.sh's big-random is 128 MiB here, not 1 GiB (TORTURE_BIG_MB, as
+# guix15-lvm's and guix15-zfs's since 2026-12-04; here since 2026-12-22, the
+# user's choice): it lands seven times on the guest's root (source, four
+# restores, two repositories), which the overlay holds in the RAM disk.
+# Measured on ubuntu24 (2026-12-22, Chopin): the RAM disk's peak (rdpeak)
+# went from 10.40 to 4.62 GiB, all 49 checks still PASS.
+# With it (2026-12-22) guix15's rdpeak was 3.01 GiB (Cinqcent) and
+# guix15-bios's 2.82 (Chopin), all PASS: --reserve 10.5 5 went to 4.5 5 (the
+# larger peak rounded up to a half GiB, plus 1; D + M, the scope's
+# memory.high, still over 1.1 x their upeak of 6.65-6.78 GiB).
+TORTURE_BIG_MB=128
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 G=$(basename "$HERE")
@@ -25,7 +36,7 @@ if [[ ${1:-} == --inner ]]; then
     for f in "$BIN/restic-bko" "$BIN/rustic-bko" "$C/torture.sh" "$C/rt-common.sh" "$HERE/../guix15/inner.sh"; do
         vm_put "$f" "/root/$(basename "$f")" || { echo "FAIL copy: $f"; exit 1; }
     done
-    T=1800 vm_sh "bash /root/inner.sh" >"$OUT/guest.out" 2>"$OUT/guest.err"
+    T=1800 vm_sh "TORTURE_BIG_MB=$TORTURE_BIG_MB bash /root/inner.sh" >"$OUT/guest.out" 2>"$OUT/guest.err"
     echo "inner exit $?" >>"$OUT/guest.err"
     T=60 vm_ssh "cat /root/st1.tgz" >"$OUT/st1.tgz" 2>/dev/null && tar -C "$OUT" -xzf "$OUT/st1.tgz"
     exit 0
@@ -37,7 +48,7 @@ OUT=$STC_LOGS/run-$(date +%Y%m%d-%H%M%S)
 mkdir -p "$OUT"
 . "$C/guest-slot.sh"
 slot_take 3 "$(slot_range_here)"
-HOT_C=90 "$WORK/cmp-run.sh" --reserve 10.5 5 timeout 2400 "$HERE/check.sh" --inner "$BIN" "$PORT" "$PFX" "$OUT" >"$OUT/run.log" 2>&1
+HOT_C=90 "$WORK/cmp-run.sh" --reserve 4.5 5 timeout 2400 "$HERE/check.sh" --inner "$BIN" "$PORT" "$PFX" "$OUT" >"$OUT/run.log" 2>&1
 slot_give
 lines=$(grep -E '^(PASS|FAIL|LIMIT) ' "$OUT/guest.out" 2>/dev/null)
 [[ -n $lines ]] || lines="FAIL check ran: no results (see $OUT/run.log, guest.err)"

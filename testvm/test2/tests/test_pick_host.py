@@ -235,7 +235,7 @@ class Ranking(unittest.TestCase):
         self.assertEqual(ranked[0], {"host": "cage", "free": (9.0, 16.0), "line_room": (9.0, 16.0),
                                      "ceiling": (9.0, 11.2),
                                      "waiting": 3, "load": 1.0, "nproc": 16, "fits_now": True,
-                                     "score": 2.0, "load_per_core": 0.06, "note": None})
+                                     "score": 2.0, "load_per_core": 0.06, "busy": False, "note": None})
 
     def test_a_host_whose_line_would_hold_the_job_back_does_not_fit_now(self):
         """Cage's free room holds the reserve, but a waiter it may not pass (one that has
@@ -282,6 +282,57 @@ class Ranking(unittest.TestCase):
         ps = {"cage": probe(free=(9.0, 18.0), line_room=None, waiting=2, load=0.1),
               "copland": probe(host="copland", free=(4.0, 8.0), load=8.0)}
         self.assertEqual([x["host"] for x in ph.rank(ps, reserve=(4, 4))[0]], ["copland", "cage"])
+
+
+class Overloaded(unittest.TestCase):
+    """An overloaded host (BUSY_LOAD) ranks after every other the job fits on now, however much
+    more room it has, and is still a candidate."""
+
+    ROOMY = {"free": (29.0, 40.0), "ceiling": (29.0, 23.2), "nproc": 12}
+
+    def order(self, ps, reserve=(1, 4), **kw):
+        ranked, dropped = ph.rank(ps, reserve=reserve, **kw)
+        self.assertEqual(dropped, {})
+        self.assertEqual(sorted(x["host"] for x in ranked), sorted(ps), "a host lost")
+        return [x["host"] for x in ranked]
+
+    def test_a_roomier_host_that_is_overloaded_comes_after_an_idle_one(self):
+        ps = {"cinqcent": probe(host="cinqcent", load=46.0, **self.ROOMY),
+              "clementi": probe(host="clementi", free=(9.0, 16.0), load=2.0)}
+        self.assertEqual(self.order(ps), ["clementi", "cinqcent"])
+        self.assertEqual([x["busy"] for x in ph.rank(ps, reserve=(1, 4))[0]], [False, True])
+        ps["cinqcent"].update(load=11.9)                     # under one task a CPU
+        self.assertEqual(self.order(ps), ["cinqcent", "clementi"])
+        ps["cinqcent"].update(load=12.0)
+        self.assertEqual(self.order(ps), ["clementi", "cinqcent"])
+
+    def test_of_overloaded_hosts_the_least_loaded_comes_first(self):
+        ps = {"chopin": probe(host="chopin", load=60.0, **self.ROOMY),
+              "cinqcent": probe(host="cinqcent", load=30.0, **self.ROOMY),
+              "cage": probe(free=(9.0, 16.0), load=17.0)}
+        self.assertEqual(self.order(ps), ["cage", "cinqcent", "chopin"])
+
+    def test_the_only_host_that_fits_now_is_taken_however_loaded(self):
+        ps = {"cinqcent": probe(host="cinqcent", load=60.0, **self.ROOMY),
+              "cage": probe(free=(9.0, 3.0), load=0.1)}
+        self.assertEqual(self.order(ps), ["cinqcent", "cage"])
+        ps = {"cinqcent": ps["cinqcent"]}
+        self.assertEqual(self.order(ps), ["cinqcent"])
+
+    def test_where_the_job_does_not_fit_now_the_load_says_nothing(self):
+        """It waits for the jobs that make the load to end: the roomiest first, as ever."""
+        ps = {"cinqcent": probe(host="cinqcent", free=(29.0, 4.0), ceiling=(29.0, 23.2), nproc=12, load=60.0),
+              "cage": probe(free=(9.0, 1.0), load=0.1)}
+        self.assertEqual(self.order(ps), ["cinqcent", "cage"])
+
+    def test_the_shared_hosts_penalty_counts(self):
+        ps = {"chopin": probe(host="chopin", load=8.0, **self.ROOMY), "cage": probe(free=(9.0, 16.0), load=8.0)}
+        self.assertEqual(self.order(ps), ["chopin", "cage"])
+        self.assertEqual(self.order(ps, rows=rows(chopin={"roles": ["fleet"]}, cage={})), ["cage", "chopin"])
+
+    def test_a_host_whose_load_is_not_known_counts_as_overloaded(self):
+        ps = {"cinqcent": probe(host="cinqcent", load=None, **self.ROOMY), "cage": probe(free=(9.0, 16.0))}
+        self.assertEqual(self.order(ps), ["cage", "cinqcent"])
 
 
 class Figures(unittest.TestCase):
@@ -477,6 +528,8 @@ class TheCommandLine(unittest.TestCase):
         self.assertEqual(sorted(got["candidates"]), sorted(defaults))
         self.assertEqual(got["dropped"], {})
         self.assertEqual(len(got["ranked"]), len(defaults))
+        for x in got["ranked"]:                                  # holt-warm reads these
+            self.assertEqual((x["ssh"], x["busy"], x["fits_now"]), (table.ssh(x["host"]), False, True))
         rc, out, err = self.run_main(["--guest", "nosuchguest", "--field", "name"], ps)
         self.assertEqual((rc, out), (1, ""))
         self.assertIn("no host can take this job now or ever", err)

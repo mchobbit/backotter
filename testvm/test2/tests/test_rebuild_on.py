@@ -67,6 +67,34 @@ mkdir -p "$RB_FARM/$name$path" && cp -R "$src". "$RB_FARM/$name$path"
 FAKE_VMSTORE = """#!/bin/sh
 echo "${VM_STORE_ROOT:-} $*" >>"$HOME/vm-store.log"
 """
+# testvm/inputs-ensure, faked for rebuild-on's store path: each call logged (RB_FARM/ensure.jsonl,
+# with its BKO_INPUTS_MIRROR); --host H's NAME: a real folder in H's inputs is "real", else the exit
+# RB_FARM/ensure-rules.json gives "HOST:NAME" (default 4, no such entry), 0 printing in.NAME@VID.
+FAKE_FARM_ENSURE = r"""#!/usr/bin/env python3
+import json, os, sys
+farm, args = os.environ["RB_FARM"], sys.argv[1:]
+with open(os.path.join(farm, "ensure.jsonl"), "a") as f:
+    f.write(json.dumps({"args": args, "mirror": os.environ.get("BKO_INPUTS_MIRROR")}) + "\n")
+if "--release" in args:
+    sys.exit(0)
+host = args[args.index("--host") + 1]
+name = host.split("@")[-1].split(".")[0]
+n = args[-1]
+p = os.path.join(farm, name, "inputs", n)
+if os.path.isdir(p):
+    print(f"{host}:{p}\treal")
+    sys.exit(0)
+try:
+    rules = json.load(open(os.path.join(farm, "ensure-rules.json")))
+except OSError:
+    rules = {}
+rc = rules.get(f"{name}:{n}", 4)
+if rc == 0:
+    print(f"{host}:{p}\tin.{n}@i0123456789abcdef")
+else:
+    print(f"inputs-ensure (fake): in.{n}: exit {rc}", file=sys.stderr)
+sys.exit(rc)
+"""
 
 
 def wr(path, text, mode=None):
@@ -100,6 +128,11 @@ class Farm(unittest.TestCase):
         for k in ("BKO_REBUILD_SOURCE", "BKO_REBUILD_FLOOR_GIB", "BKO_REBUILD_STORE_ROOT"):
             self.env.pop(k, None)
         self.env["BKO_REBUILD_FLOOR_GIB"] = "0"
+        # The tar path (BKO_INPUTS_FROM=tar, iso-store.md's rollback) for these classes; StoreInputs
+        # tests the store's.
+        self.env["BKO_INPUTS_FROM"] = "tar"
+        wr(os.path.join(self.bin, "inputs-ensure"), FAKE_FARM_ENSURE, 0o755)
+        self.env["BKO_INPUTS_ENSURE"] = os.path.join(self.bin, "inputs-ensure")
 
     def p(self, host, *rel):
         return os.path.join(self.farm, host, *rel)
@@ -153,7 +186,7 @@ class RebuildOneModes(unittest.TestCase):
             # every rebuild-inputs folder the guest's lines name is listed
             for line in text.splitlines():
                 if re.match(rf"^(\S+\|)*{re.escape(g)}(\|\S+)*\)", line):
-                    for n in re.findall(r"/bkoscratch/rebuild-inputs/([A-Za-z0-9._-]+)", line):
+                    for n in re.findall(r"(?:/bkoscratch/rebuild-inputs|\$IN)/([A-Za-z0-9._-]+)", line):
                         self.assertTrue(f"own {n}" in out or f"uses {n}" in out, f"{g}: {n} not in {out}")
 
     def test_input_files_filter(self):
@@ -177,6 +210,166 @@ class RebuildOneModes(unittest.TestCase):
                            env=dict(os.environ, REBUILD_DIR="/nonexistent-rebuild"))
         self.assertEqual(r.returncode, 2)
         self.assertIn("run /nonexistent-rebuild/testvm/rebuild-one.sh", r.stderr)
+
+
+# inputs-ensure, faked for rebuild-one.sh --ensure: each call logged (RB_IE/calls.jsonl); a NAME's
+# exit from RB_IE/rules.json (default 4, no such entry); on 0 it links IN/NAME to RB_IE/store/NAME
+# (when that is there and IN/NAME isn't) and prints its line.
+FAKE_ENSURE = r"""#!/usr/bin/env python3
+import json, os, sys
+d = os.environ["RB_IE"]
+args = sys.argv[1:]
+with open(os.path.join(d, "calls.jsonl"), "a") as f:
+    f.write(json.dumps(args) + "\n")
+if args[:1] == ["--release"]:
+    sys.exit(0)
+rules = json.load(open(os.path.join(d, "rules.json")))
+name = args[-1]
+rc = rules.get(name, 4)
+if rc == 0:
+    inp, st = os.environ["BKO_REBUILD_ONE_IN"], os.path.join(d, "store", name)
+    p = os.path.join(inp, name)
+    if os.path.isdir(p) and not os.path.islink(p):
+        print(f"m@here.local:{p}\treal")
+        sys.exit(0)
+    if os.path.isdir(st) and not os.path.lexists(p):
+        os.symlink(st, p)
+    print(f"m@here.local:{p}\tin.{name}@i0123456789abcdef")
+else:
+    print(f"inputs-ensure (fake): in.{name}: exit {rc}", file=sys.stderr)
+sys.exit(rc)
+"""
+
+
+class RebuildOneEnsure(unittest.TestCase):
+    """rebuild-one.sh's inputs from vm-store (iso-store.md 3.3), by its --ensure mode: what a build
+    would ensure, hold under its pid and stage from, then released at exit."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="t2-rebuild-one-ensure-")
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.ie = os.path.join(self.d, "ie")
+        self.inp = os.path.join(self.d, "rebuild-inputs")
+        self.der = os.path.join(self.d, "rebuild-derived")
+        os.makedirs(os.path.join(self.ie, "store"))
+        os.makedirs(self.inp)
+        wr(os.path.join(self.d, "inputs-ensure"), FAKE_ENSURE, 0o755)
+        self.env = dict(os.environ, RB_IE=self.ie, BKO_INPUTS_ENSURE=os.path.join(self.d, "inputs-ensure"),
+                        BKO_REBUILD_ONE_IN=self.inp, BKO_REBUILD_DERIVED=self.der, BKO_REBUILD_DERIVED_COPY="full",
+                        REBUILD_DIR=os.path.join(self.d, "rb"))
+        self.rules({})
+
+    def rules(self, r):
+        wr(os.path.join(self.ie, "rules.json"), json.dumps(r))
+
+    def store(self, name, files):
+        for rel, text in files.items():
+            wr(os.path.join(self.ie, "store", name, rel), text)
+
+    def ensure(self, g, env=None):
+        r = subprocess.run(["bash", ONE, "--ensure", g], capture_output=True, text=True, timeout=60,
+                           env=env or self.env)
+        src = next((l.split(" ", 1)[1] for l in r.stdout.splitlines() if l.startswith("SRC ")), None)
+        return r, src
+
+    def calls(self):
+        p = os.path.join(self.ie, "calls.jsonl")
+        return [json.loads(l) for l in rd(p).splitlines()] if os.path.exists(p) else []
+
+    def test_own_entry_held_under_the_pid_and_released(self):
+        self.rules({"alpine324": 0})
+        r, src = self.ensure("alpine324")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(src, os.path.join(self.inp, "alpine324"))
+        self.assertIn("== alpine324: inputs: alpine324=in.alpine324@i0123456789abcdef", r.stdout)
+        c = self.calls()
+        self.assertEqual(c[0][:2], ["--token", c[0][1]])
+        self.assertRegex(c[0][1], r"^rebuild-alpine324-\d+$")
+        self.assertEqual(c[0][2], "--pid")
+        self.assertEqual(c[0][4:], ["alpine324"])
+        self.assertEqual(c[-1], ["--release", c[0][1]])
+
+    def test_shared_folder_when_the_own_has_no_entry(self):
+        self.rules({"elementary8": 0})
+        r, src = self.ensure("elementary8-luks")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(src, os.path.join(self.inp, "elementary8"))
+        self.assertEqual([x[-1] for x in self.calls()[:-1]], ["elementary8-luks", "elementary8"])
+
+    def test_no_entry_falls_back_to_the_vms_folder(self):
+        r, src = self.ensure("mint22")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(src, "/home/m/backotter-work/vms/mint22")
+        self.assertIn("no entry in.mint22: its inputs from /home/m/backotter-work/vms/mint22", r.stdout)
+
+    def test_an_entry_that_cant_be_had_stops_with_no_fallback(self):
+        self.rules({"elementary8-luks": 1, "elementary8": 0})
+        r, src = self.ensure("elementary8-luks")
+        self.assertEqual(r.returncode, 2)
+        self.assertIsNone(src)
+        self.assertIn("in.elementary8-luks is an entry, but this host can't have it (inputs-ensure exit 1)", r.stderr)
+        self.assertEqual([x[-1] for x in self.calls()[:-1]], ["elementary8-luks"])
+        self.assertEqual(self.calls()[-1][0], "--release")      # released all the same
+
+    def test_used_folders_too(self):
+        self.rules({"pikaos4": 0, "ubuntu-core24": 1})
+        r, src = self.ensure("pikaos4-luks")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([x[-1] for x in self.calls()[:-1]], ["pikaos4-luks", "pikaos4"])
+        self.assertIn("pikaos4=in.pikaos4@", r.stdout)
+        r, _ = self.ensure("uc24")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("in.ubuntu-core24 can't be had here (inputs-ensure exit 1): not building", r.stderr)
+        # a used folder with no entry: said, not stopped
+        self.rules({})
+        r, _ = self.ensure("pikaos4-luks")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("no entry in.pikaos4 and no folder", r.stdout)
+
+    def test_a_real_folder_is_used(self):
+        self.rules({"alpine324": 0})
+        os.makedirs(os.path.join(self.inp, "alpine324"))
+        r, src = self.ensure("alpine324")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("alpine324=real", r.stdout)
+
+    def test_proxmox_and_qubes_get_a_derived_folder(self):
+        self.rules({"proxmox9": 0})
+        self.store("proxmox9", {"proxmox-ve_9.2-1.iso": "ISO", "key.asc": "k", "sub/x.deb": "deb",
+                                ".vm-store.json": "{}"})
+        wr(os.path.join(self.der, "proxmox9", "proxmox-ve_9.2-1-auto-part-abc.iso"), "prepared")
+        wr(os.path.join(self.der, "proxmox9", "stale.asc"), "old")
+        r, _ = self.ensure("proxmox9-mirror")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = os.path.join(self.der, "proxmox9")
+        got = sorted(os.path.relpath(os.path.join(a, f), d) for a, _, fs in os.walk(d) for f in fs)
+        self.assertEqual(got, ["key.asc", "proxmox-ve_9.2-1-auto-part-abc.iso", "proxmox-ve_9.2-1.iso", "sub/x.deb"])
+        self.assertFalse(os.path.islink(d))
+        self.assertIn("3 input file(s)", r.stdout)
+        self.assertIn("3 copied anew, 1 dropped", r.stdout)
+        r, _ = self.ensure("proxmox9")
+        self.assertIn("0 copied anew, 0 dropped", r.stdout)
+        src = os.path.join(self.ie, "store", "proxmox9", "key.asc")
+        wr(src, "k2")
+        os.utime(src, (1, 1))
+        r, _ = self.ensure("proxmox9")
+        self.assertIn("1 copied anew", r.stdout)
+        self.assertEqual(rd(os.path.join(d, "key.asc")), "k2")
+        self.assertEqual(rd(os.path.join(d, "proxmox-ve_9.2-1-auto-part-abc.iso")), "prepared")
+        # the builder's word: its --iso-dir is the derived folder
+        text = rd(ONE)
+        self.assertIn('make-proxmox.sh --iso-dir $DER/proxmox9', text)
+        self.assertIn('make-qubes.sh --iso-dir $DER/qubes43', text)
+        r = subprocess.run(["bash", ONE, "--inputs", "qubes43"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.stdout.split("\n")[:-1], ["own qubes43"])
+
+    def test_without_inputs_ensure_the_folders_as_they_are(self):
+        os.makedirs(os.path.join(self.inp, "alpine324"))
+        r, src = self.ensure("alpine324", env=dict(self.env, BKO_INPUTS_ENSURE=os.path.join(self.d, "none")))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(src, os.path.join(self.inp, "alpine324"))
+        self.assertIn("alpine324=as-found", r.stdout)
+        self.assertEqual(self.calls(), [])
 
 
 class Inputs(Farm):
@@ -275,6 +468,139 @@ class Inputs(Farm):
         r = self.run_("inputs", "alpine324", "--host", "chopin")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("is the inputs' source: nothing to copy", r.stdout)
+
+
+class StoreInputs(Farm):
+    """rebuild-on inputs GUEST --host H by vm-store (iso-store.md 3.3): inputs-ensure per folder."""
+
+    def setUp(self):
+        super().setUp()
+        self.env["BKO_INPUTS_FROM"] = "store"
+
+    def rules(self, r):
+        wr(os.path.join(self.farm, "ensure-rules.json"), json.dumps(r))
+
+    def calls(self):
+        p = os.path.join(self.farm, "ensure.jsonl")
+        return [json.loads(l) for l in rd(p).splitlines()] if os.path.exists(p) else []
+
+    def test_own_and_used_entries_then_released(self):
+        self.rules({"cage:pikaos4-luks": 0, "cage:pikaos4": 0})
+        r = self.run_("inputs", "pikaos4-luks", "--host", "cage")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("pikaos4-luks=in.pikaos4-luks@i0123456789abcdef pikaos4=in.pikaos4@", r.stdout)
+        c = self.calls()
+        self.assertEqual([x["args"][-1] for x in c[:-1]], ["pikaos4-luks", "pikaos4"])
+        self.assertTrue(all(x["mirror"] == "m@chopin.local" for x in c))
+        tok = c[0]["args"][c[0]["args"].index("--token") + 1]
+        self.assertEqual(c[-1]["args"], ["--release", tok, "--host", "m@cage.local"])
+        self.assertFalse(os.path.exists(self.p("cage", "inputs", "pikaos4")))     # nothing copied by tar
+        self.assertNotIn(" copy ", self.ssh_log())
+
+    def test_shared_folder_and_no_entry(self):
+        self.rules({"cage:elementary8": 0})
+        r = self.run_("inputs", "elementary8-luks", "--host", "cage")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("elementary8=in.elementary8@", r.stdout)
+        # no own entry: its build would read Chopin's vms/ folder, which only the tar path copies
+        self.rules({})
+        r = self.run_("inputs", "alpine324", "--host", "cage")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("alpine324 has no entry (in.alpine324), so its build reads m@chopin.local's vms/alpine324: "
+                      "BKO_INPUTS_FROM=tar copies that to m@cage.local", r.stderr)
+        # on Chopin itself that is fine: rebuild-one.sh falls back to its vms/ folder there
+        r = self.run_("inputs", "alpine324", "--host", "chopin")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("no entry in.alpine324: it builds from its vms/ folder", r.stdout)
+
+    def test_a_used_folder_that_is_no_entry_or_cant_be_had(self):
+        self.rules({"cage:pikaos4-luks": 0})
+        r = self.run_("inputs", "pikaos4-luks", "--host", "cage")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("in.pikaos4, which pikaos4-luks's recipe names, is no entry", r.stderr)
+        self.rules({"cage:pikaos4-luks": 0, "cage:pikaos4": 5})
+        r = self.run_("inputs", "pikaos4-luks", "--host", "cage")
+        self.assertIn("in.pikaos4 can't be had on m@cage.local (inputs-ensure exit 5)", r.stderr)
+        self.assertEqual(self.calls()[-1]["args"][0], "--release")
+
+    def test_a_real_folder_on_the_host_must_be_chopins(self):
+        self.inputs("chopin", "alpine324", {"a.iso": "A", "sub/k": "k"})
+        self.inputs("cage", "alpine324", {"a.iso": "A", "sub/k": "k"})
+        wr(self.p("chopin", "inputs", "alpine324", ".vm-store.json"), "{}")    # a live dir's record: not an input
+        r = self.run_("inputs", "alpine324", "--host", "cage")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("alpine324=real", r.stdout)
+        wr(self.p("cage", "inputs", "alpine324", "a.iso"), "B")
+        r = self.run_("inputs", "alpine324", "--host", "cage")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is a real folder that differs from m@chopin.local's (a.iso): move it aside", r.stderr)
+        # an own folder Chopin has none of would shadow the shared one
+        self.inputs("cage", "elementary8-luks", {"e.iso": "stale"})
+        r = self.run_("inputs", "elementary8-luks", "--host", "cage")
+        self.assertIn("is a real folder there, but m@chopin.local has no elementary8-luks: move it aside", r.stderr)
+
+    def test_dry_run(self):
+        r = self.run_("inputs", "pikaos4-luks", "--host", "cage", "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("pikaos4: would ensure in.pikaos4 on m@cage.local", r.stdout)
+        self.assertEqual(self.calls(), [])
+
+    def test_build_checks_then_builds_without_a_copy(self):
+        self.rules({"cage:alpine324": 0})
+        wr(self.p("cage", "home", "backotter-work", "testvm", "rebuild-one.sh"), "# the synced copy\n")
+        r = self.run_("build", "alpine324", "--reserve", "4", "4", "--dir", "rb", "--tag", "s1")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("alpine324's inputs are there: alpine324=in.alpine324@", r.stdout)
+        self.assertIn("s1 on m@cage.local: exit 0", r.stdout)
+        self.assertFalse(os.path.exists(self.p("cage", "inputs", "alpine324")))
+
+
+class AutoInputs(Farm):
+    """BKO_INPUTS_FROM unset (auto): the store, and Chopin's folders by tar for what is no entry yet."""
+
+    def setUp(self):
+        super().setUp()
+        self.env.pop("BKO_INPUTS_FROM", None)
+
+    def test_no_entry_yet_copies_by_tar(self):
+        self.inputs("chopin", "alpine324", {"a.iso": "A", "sub/k": "k"})
+        r = self.run_("inputs", "alpine324", "--host", "cage")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("alpine324 has no entry (in.alpine324): copying m@chopin.local's folders by tar", r.stdout)
+        self.assertEqual(rd(self.p("cage", "inputs", "alpine324", "sub", "k")), "k")
+        # an entry: no tar
+        wr(os.path.join(self.farm, "ensure-rules.json"), json.dumps({"cage:pikaos4-luks": 0, "cage:pikaos4": 0}))
+        r = self.run_("inputs", "pikaos4-luks", "--host", "cage")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertFalse(os.path.exists(self.p("cage", "inputs", "pikaos4")))
+        self.env["BKO_INPUTS_FROM"] = "bogus"
+        self.assertEqual(self.run_("inputs", "alpine324", "--host", "cage").returncode, 1)
+
+
+class TarFollowsStoreLinks(Farm):
+    """BKO_INPUTS_FROM=tar with Chopin's folder a link into its store live dir (iso-store.md 6):
+    the files are copied, the record is not, and the copy's folders are writable."""
+
+    def test_linked_folder_copied(self):
+        live = self.p("chopin", "store", "live", "in.alpine324", "i0123456789abcdef", "in.alpine324")
+        wr(os.path.join(live, "a.iso"), "A" * 3000)
+        wr(os.path.join(live, "sub", "k"), "k")
+        wr(os.path.join(live, ".vm-store.json"), "{}")
+        os.chmod(os.path.join(live, "sub"), 0o555)
+        os.chmod(live, 0o555)
+        self.addCleanup(os.chmod, live, 0o755)
+        self.addCleanup(os.chmod, os.path.join(live, "sub"), 0o755)
+        os.makedirs(self.p("chopin", "inputs"))
+        os.symlink(live, self.p("chopin", "inputs", "alpine324"))
+        r = self.run_("inputs", "alpine324", "--host", "cage")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("(2 files, SHA-256 equal)", r.stdout)
+        got = self.p("cage", "inputs", "alpine324")
+        self.assertFalse(os.path.islink(got))
+        self.assertEqual(sorted(os.listdir(got)), ["a.iso", "sub"])
+        self.assertTrue(os.stat(got).st_mode & 0o200 and os.stat(os.path.join(got, "sub")).st_mode & 0o200)
+        r = self.run_("inputs", "alpine324", "--host", "cage")
+        self.assertIn("held already, the same as m@chopin.local's (2 files)", r.stdout)
 
 
 class Build(Farm):

@@ -41,9 +41,9 @@ class HostIO(tg.FakeIO):
         pass
 
 
-def make(bad, hosts=("chopin", "cinqcent")):
+def make(bad, hosts=("chopin", "cinqcent"), summ=None):
     io, jobs = HostIO(bad), tg.FakeJobs()
-    io.summ["debian12"] = tg.summary()
+    io.summ["debian12"] = summ or tg.summary()
     r, rs, _ctx, _ = tg.make(["debian12"], io, jobs, hosts=hosts)
     p = os.path.join(rs.mac_root, "guest-baselines", "debian12.json")
     os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -70,6 +70,14 @@ class Baselines(unittest.TestCase):
         self.assertTrue(any(n.startswith("guest:debian12: ran on chopin, where its baseline wasn't written")
                             for n in res["notes"]), res["notes"])
         self.assertEqual(res["exit"], 0)
+
+    def test_its_new_lines_are_called_what_the_reports_call_them(self):
+        """The note that says not to accept them: with none to compare with, new lines are all it has, not a FAIL."""
+        r, _jobs = make({"chopin"}, ("chopin",), tg.summary("FAIL", "fail", to_class_only=True, needs={"logs": "DIFF"}, fails=["logs: 9 lines not yet accepted"]))
+        res = r.run()
+        self.assertEqual([n.split("its new lines are ", 1)[1] for n in res["notes"] if "its new lines are " in n],
+                         ["judged as with none (attempt 1 TO-CLASS); don't accept them from this run"])
+        self.assertEqual((res["cells"][0]["verdict"], res["exit"]), ("FAIL", 1))
 
     def test_every_host_written_changes_nothing(self):
         r, jobs = make(set())

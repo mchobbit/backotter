@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run on the Mac. Adds Czerny's keys to the farm, the way Cage's were added:
-#  - m@czerny into m's authorized_keys on chopin, cinqcent, cage, copland, choubox and czerny itself
+#  - m@czerny into m's authorized_keys on chopin, cinqcent, cage, copland and czerny itself
+#    (and on choubox when it ran, 2026-11-19; choubox left the farm 2026-12-13)
 #  - root@czerny into root's authorized_keys on chopin
 #  - Czerny's host keys into m's known_hosts on every peer (and root's on chopin)
 #  - Czerny's own known_hosts gets cage's and its own host keys (it inherited Cage's file)
@@ -21,7 +22,7 @@ add() { # host user file line...
     $pre chmod 600 \$f" && echo "ok   $h $u $f" || echo "FAIL $h $u $f"
 }
 
-for h in chopin cinqcent cage copland choubox czerny; do
+for h in chopin cinqcent cage copland czerny; do
   add $h m /home/m/.ssh/authorized_keys "$MKEY"
   [ $h = czerny ] || add $h m /home/m/.ssh/known_hosts "$HK"
 done
@@ -34,10 +35,10 @@ add czerny m /home/m/.ssh/known_hosts "$HK" "localhost $(echo "$HK" | head -1 | 
 add czerny root /root/.ssh/known_hosts "$HK"
 
 echo; echo "== check: m@czerny -> each peer, and peers -> czerny"
-for h in chopin cinqcent cage copland choubox czerny; do
+for h in chopin cinqcent cage copland czerny; do
   printf '%-9s ' $h; ssh m@czerny.local "ssh -o BatchMode=yes -o ConnectTimeout=8 m@$h.local hostname" 2>&1 | tail -1
 done
-for h in chopin cinqcent cage copland choubox; do
+for h in chopin cinqcent cage copland; do
   printf '%-9s -> czerny: ' $h; ssh m@$h.local 'ssh -o BatchMode=yes -o ConnectTimeout=8 m@czerny.local hostname' 2>&1 | tail -1
 done
 printf 'root@czerny -> root@chopin: '; ssh m@czerny.local 'sudo -n ssh -o BatchMode=yes -o ConnectTimeout=8 root@chopin.local hostname' 2>&1 | tail -1

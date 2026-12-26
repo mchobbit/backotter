@@ -1,4 +1,4 @@
-"""kubuntu-bootstrap.sh (testvm/realworld: Kubuntu 26.04.1 on the Thinkpad,
+"""kubuntu-bootstrap.sh (testvm/realworld: Kubuntu 26.04.1 on the A100,
 the Lenovo A100, from the rescue stick, laid out as Kubuntu's Calamares does
 "Erase disk" with "Encrypt system" and btrfs) and its QEMU rehearsal: the
 arguments, and the installer's rules as the script's own functions run them
@@ -126,21 +126,21 @@ class Arguments(unittest.TestCase):
 
     def test_good_command_lines(self):
         iso = "/mnt/bs1-backup/backshot1/kubuntu/kubuntu-26.04.1-desktop-amd64.iso"
-        self.accepted("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "thinkpad")
+        self.accepted("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "a100")
         self.accepted("BKOKUBTEST", iso, "/mnt/bs1-backup/backshot1/keys", "kubtest")
 
     def test_bad_command_lines(self):
         iso, keys = "/x/k.iso", "/x/keys"
         self.refused("usage:")
         self.refused("usage:", "S7XMNF0Y787118", iso, keys)
-        self.refused("usage:", "S7XMNF0Y787118", iso, keys, "thinkpad", "extra")
-        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "thinkpad")
-        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "Thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "-thinkpad")
+        self.refused("usage:", "S7XMNF0Y787118", iso, keys, "a100", "extra")
+        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "a100")
+        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "a100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "A100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "-a100")
         self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "think.pad")
-        self.refused("absolute paths", "S7XMNF0Y787118", "k.iso", keys, "thinkpad")
-        self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "thinkpad")
+        self.refused("absolute paths", "S7XMNF0Y787118", "k.iso", keys, "a100")
+        self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "a100")
 
 
 class Pins(unittest.TestCase):
@@ -366,9 +366,9 @@ class Locale(Base):
         self.assertEqual(self.out("locale_conf_text en_US.UTF-8"), "".join(f"{k}=en_US.UTF-8\n" for k in keys))
 
     def test_hosts(self):
-        self.assertEqual(self.out("hosts_text thinkpad"),
+        self.assertEqual(self.out("hosts_text a100"),
                          "# Standard host addresses\n127.0.0.1  localhost\n::1        localhost ip6-localhost ip6-loopback\n"
-                         "ff02::1    ip6-allnodes\nff02::2    ip6-allrouters\n# This host address\n127.0.1.1  thinkpad\n")
+                         "ff02::1    ip6-allnodes\nff02::2    ip6-allrouters\n# This host address\n127.0.1.1  a100\n")
 
 
 class Passphrase(Base):
@@ -434,8 +434,6 @@ class RehearsalBs1(unittest.TestCase):
         self.assertIn("BIG=mybig512", QTEXT)
         self.assertIn('mkfs.xfs -q -L "$BIG"', QTEXT)
         self.assertNotIn("mkfs.ext4", QTEXT)
-        # thinkpad.conf's label, which bs1-luks puts in crypttab's key spec.
-        self.assertIn("BACKUP_LABEL=mybig512", (BS1 / "thinkpad.conf").read_text())
 
     def test_four_boots(self):
         for want in ("vm rescue rescue", "vm kubuntu drive", "vm kubuntu-drive drive", "vm kubuntu-nodrive\n",
@@ -512,7 +510,9 @@ class AdoptFamilyD(unittest.TestCase):
         exe(self.bin / "blkid", "#!/bin/sh\necho mybig512\n")
         exe(self.bin / "cryptsetup", "#!/bin/sh\nexit 0\n")
         exe(self.bin / "modinfo", "#!/bin/sh\nexit 0\n")
-        exe(self.bin / "sleep", "#!/bin/sh\nexit 0\n")
+        # bs1-luks sleeps after the stamp its new images must be newer than: the fake one lets the
+        # file clock's tick (up to 10 ms) pass, or a fake remake is as old as the stamp.
+        exe(self.bin / "sleep", f"#!/bin/sh\nexec {shutil.which('sleep')} 0.02\n")
         # The remade image: the keyscript and the record when the line in
         # crypttab gives cryptroot the keyscript (its hook copies it).
         rel = str(t).lstrip("/")
@@ -705,8 +705,10 @@ echo "$HOST $TDEV $SIZE"
         grub = self.t / "grub"
         grub.write_text(f"GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX_DEFAULT='{cmd}'\nGRUB_CMDLINE_LINUX=\"\"\nGRUB_DISTRIBUTOR='Kubuntu'\n")
         cfg = self.t / "grub.cfg"
-        for f in ("chpasswd", "rm", "systemctl", "id", "hostname"):
-            exe(self.bin / f, "#!/bin/sh\ncat >/dev/null 2>&1 </dev/null; exit 0\n")
+        for f in ("rm", "systemctl", "id", "hostname"):
+            exe(self.bin / f, "#!/bin/sh\nexit 0\n")
+        # It reads its input, as the real one: else printf's SIGPIPE, under pipefail, ends the script (141).
+        exe(self.bin / "chpasswd", "#!/bin/sh\ncat >/dev/null\n")
         exe(self.bin / "update-grub", f"#!/bin/sh\nsed -n \"s/^GRUB_CMDLINE_LINUX_DEFAULT='\\(.*\\)'$/  linux \\/vmlinuz \\1/p\" {grub} >{cfg}\n")
         if subprocess.run(["sed", "--version"], capture_output=True).returncode != 0:
             # BSD sed (the Mac's): its -i takes a suffix; the guest's is GNU's.

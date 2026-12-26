@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# bko-temps: this host's CPU temperature, a line a minute on stdout:
+#
+#   UTC HOST MEAN MAX      2026-12-23T16:57:00Z chopin 45.1 52.3
+#
+# the minute's start, then the mean and the highest, in C, of its readings,
+# one every 5 s.  Installed as /usr/local/sbin/bko-temps by
+# testvm/farm-monitor/install-sender.sh; bko-temps.service runs it, so the
+# lines go to this host's journal and, streamed with it, to Bigfoot's: no
+# file, sync or rotation of their own.  testvm/compare/wear-report.py --heat
+# says from them how hot the CPU was while each logged job ran (testvm/
+# telemetry's snapshots, 15 min apart, miss most jobs).
+# The sensor is the one cmp-run.sh's HOT_C goes by: k10temp's Tctl, or
+# coretemp's package.
+set -euo pipefail
+export TZ=UTC
+
+sensor=
+for h in /sys/class/hwmon/hwmon*; do
+    case $(cat "$h/name" 2>/dev/null) in
+        k10temp|coretemp) sensor=$h/temp1_input; break ;;
+    esac
+done
+[[ -r $sensor ]] || { echo "bko-temps: no k10temp or coretemp in /sys/class/hwmon" >&2; exit 1; }
+
+host=$(hostname -s)
+minute='' n=0 sum=0 max=0
+while :; do
+    printf -v now '%(%Y-%m-%dT%H:%M)T' -1
+    if [[ $now != "$minute" ]]; then
+        if ((n)); then
+            mean=$((sum / n))
+            printf '%s:00Z %s %d.%d %d.%d\n' "$minute" "$host" \
+                $((mean / 1000)) $((mean % 1000 / 100)) $((max / 1000)) $((max % 1000 / 100))
+        fi
+        minute=$now n=0 sum=0 max=0
+    fi
+    read -r t <"$sensor"
+    n=$((n + 1)) sum=$((sum + t)) max=$((t > max ? t : max))
+    sleep 5
+done

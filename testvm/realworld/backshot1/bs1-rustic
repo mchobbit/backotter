@@ -1,0 +1,132 @@
+#!/bin/sh
+# BackShot1: rustic-bko for a network repository (README.md, "Network
+# repository").  Every rustic-bko run against a run's repository on the REST
+# server goes through this, BackShot1's own and bko-holt load's (its
+# --archiver): its arguments name the repository with the REST login's user
+# and no password (-r rest:http://bs1@HOST:PORT/bs1/RUN, as bko-holt load
+# gets it in --repo too), and this takes that argument out and hands
+# rustic-bko the URL with the drive's keys/rest-password in it in
+# RUSTIC_REPOSITORY instead.  So the password is in no process's arguments
+# (ps, /proc/PID/cmdline).  rustic-bko prints the URL's password as *** in
+# its own lines, but some of its errors name the repository as it got it
+# (a backend that won't load, a URL that won't parse), so its standard
+# error goes through a filter that writes the password, raw or
+# percent-encoded, as ***; its standard output (dump's bytes, ls's JSON) is
+# left alone.  Anything else (a repository on the drive, a URL with no user
+# or with a password of its own, --version) goes to rustic-bko as it is.
+#
+# rustic-bko is exec'd, not waited for: its exit status and a death by a
+# signal reach bko-holt as they are, and bko-holt load's stop, a SIGINT to
+# the archiver's pid when it runs in load's process group, reaches it, not
+# a shell in its way.  The filter reads its standard error from a FIFO in
+# the background and ends when rustic-bko (and anything it started) has
+# closed it.
+#
+# Not run from bs1-common: bko-holt runs it too.  POSIX sh, so the FreeBSD
+# stick's /bin/sh runs it (it has no /bin/bash).  BS1_RUSTIC_EXE and
+# BS1_REST_PASSWORD move rustic-bko and the password file for the unit tests.
+
+set -u
+LC_ALL=C
+export LC_ALL
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+exe=${BS1_RUSTIC_EXE:-$here/bin/rustic-bko}
+pwf=${BS1_REST_PASSWORD:-$here/keys/rest-password}
+
+# urlenc TEXT: TEXT percent-encoded for a URL's userinfo: all but RFC 3986's
+# unreserved characters, byte by byte.  printf is the shell's own, so the
+# bytes are in no process's arguments.
+urlenc() {
+    _s=$1 _o=''
+    while [ -n "$_s" ]; do
+        _r=${_s#?}
+        _c=${_s%"$_r"}
+        _s=$_r
+        case $_c in
+            [A-Za-z0-9._~-]) _o=$_o$_c ;;
+            *) _o=$_o$(printf '%%%02X' "'$_c") ;;
+        esac
+    done
+    printf '%s' "$_o"
+}
+
+# The repository argument: -r, --repo or --repository, its value apart or
+# after an =, when the value is a rest: URL; the first one only.  (An option
+# of a subcommand's that took a rest: URL as its value would be taken too:
+# rustic-bko has none.)  Found first; taken out below, each other argument
+# kept in its place, only in the case this is for.
+url='' prev=''
+for a in "$@"; do
+    if [ -z "$url" ]; then
+        case $prev in -r | --repo | --repository) case $a in rest:*) url=$a ;; esac ;; esac
+        case $a in --repo=rest:* | --repository=rest:*) url=${a#*=} ;; esac
+    fi
+    prev=$a
+done
+
+# rest:SCHEME://USER@REST, USER without a password (no :, no /): the one
+# case this is for.
+case $url in
+    rest:http://* | rest:https://*) ;;
+    *) exec "$exe" "$@" ;;
+esac
+scheme=${url#rest:}
+scheme=${scheme%%://*}
+login=${url#rest:"$scheme"://}
+user=${login%%@*}
+rest=${login#*@}
+case $user in
+    "$login" | '' | */* | *:*) exec "$exe" "$@" ;;
+esac
+[ -n "$rest" ] || exec "$exe" "$@"
+
+{ [ -r "$pwf" ] && [ -s "$pwf" ]; } || { echo "bs1-rustic: the repository $url needs the REST login's password, and $pwf is missing or empty (backshot1 stage puts it there)" >&2; exit 1; }
+pw=$(cat "$pwf")
+[ -n "$pw" ] || { echo "bs1-rustic: $pwf holds no password" >&2; exit 1; }
+enc=$(urlenc "$pw")
+
+# The arguments again, the repository's taken out.
+held='' gone=''
+for a in "$@"; do
+    shift
+    if [ -n "$held" ]; then
+        if [ -z "$gone" ] && [ "$a" = "$url" ]; then held='' gone=1; continue; fi
+        set -- "$@" "$held"
+        held=''
+    fi
+    if [ -z "$gone" ]; then
+        case $a in
+            -r | --repo | --repository) held=$a; continue ;;
+            --repo=rest:* | --repository=rest:*) if [ "${a#*=}" = "$url" ]; then gone=1; continue; fi ;;
+        esac
+    fi
+    set -- "$@" "$a"
+done
+[ -z "$held" ] || set -- "$@" "$held"
+
+# The filter: standard input to standard output, the password
+# (percent-encoded, then raw) written as ***.  awk takes the two from its
+# environment, never its arguments, and matches them as text, not as
+# patterns.
+# shellcheck disable=SC2016  # awk's, not the shell's
+REDACT_AWK='BEGIN { n = 0
+    if (ENVIRON["BS1_PW_ENC"] != "") s[++n] = ENVIRON["BS1_PW_ENC"]
+    if (ENVIRON["BS1_PW"] != "" && ENVIRON["BS1_PW"] != ENVIRON["BS1_PW_ENC"]) s[++n] = ENVIRON["BS1_PW"] }
+{ line = $0
+  for (i = 1; i <= n; i++) {
+      out = ""
+      while ((j = index(line, s[i])) > 0) { out = out substr(line, 1, j - 1) "***"; line = substr(line, j + length(s[i])) }
+      line = out line
+  }
+  print line; fflush() }'
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/bs1-rustic.XXXXXX") || { echo "bs1-rustic: no temporary directory for the error filter's FIFO" >&2; exit 1; }
+mkfifo -m 600 "$tmp/err" || { rmdir "$tmp"; echo "bs1-rustic: no FIFO for the error filter in $tmp" >&2; exit 1; }
+# Both ends of the FIFO are open (the filter's here, rustic-bko's by the
+# exec's redirection) before it's removed, so nothing is left behind.
+# shellcheck disable=SC2094  # the FIFO, read here and written by rustic-bko
+{ rm -f "$tmp/err"; rmdir "$tmp"; BS1_PW=$pw BS1_PW_ENC=$enc awk "$REDACT_AWK" >&2; } <"$tmp/err" &
+RUSTIC_REPOSITORY="rest:$scheme://$user:$enc@$rest"
+unset pw enc
+export RUSTIC_REPOSITORY
+exec "$exe" "$@" 2>"$tmp/err"

@@ -10,7 +10,9 @@
 # guests' (docs/design/geli.md, docs/design/geli2.md), small by hand:
 # freebsd15-geli-bios (ZFS root on GELI, onetime swap) and
 # freebsd15-geli-ufs (UFS root on GELI with key slot 1, and /data on a
-# provider a key file alone opens, that key file on the encrypted root).
+# provider a key file alone opens, that key file on the encrypted root), and
+# freebsd15-geli-bootpool (the installer's boot-pool layout: zroot on a
+# provider keyed by both, its key file /boot/encryption.key in bootpool).
 # ht1-illumos-be.sh, its part for illumos' inactive boot environments, is a
 # file of functions and is sourced; its layouts are at the end.
 # One "ok" or "FAIL" line a case; exit 1 if any case FAILs.
@@ -21,7 +23,7 @@ BSD=$HERE/ht1-bsd.sh
 
 # The functions under test, by name: each from its "name() {" to the next
 # line that is a "}" of its own (none of their heredocs has one).
-want=(geli_provs sr_vols geli_fstab_mp onetime_swaps geli_files_list geli_slot1_script mount_script umount_script log_panicked wait_why vm_wait resc_up backup_failed put list_tree list_tree_watched list_poll_sh list_diag_sh rescuer_kernel rescuer_fma_sh rescuer_fma)
+want=(geli_provs sr_vols geli_fstab_mp geli_keycopy geli_holds_pool onetime_swaps geli_files_list geli_slot1_script mount_script umount_script log_panicked wait_why img_dead vm_wait resc_up backup_failed put ask list_tree list_err list_tree_watched list_poll_sh list_diag_sh rescuer_kernel rescuer_fma_sh rescuer_fma source_state restored_state tree_compare list_attrs attrs_plant_sh attrs_planted attrs_plant_resc attrs_compare rescue_status_exported)
 src=""
 for f in "${want[@]}"; do
     one=$(sed -n "/^$f() {/,/^}$/p" "$BSD")
@@ -40,7 +42,7 @@ PLAT=freebsd
 RN=(vtbd0 vtbd1 vtbd2)
 # shellcheck disable=SC2034
 GELI_DIR=/tmp/ht1-geli GELI_KEY=/tmp/ht1-geli/passphrase GELI_KEY1=/tmp/ht1-geli/passphrase-slot1
-T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+T=$(mktemp -d "${TMPDIR:-/tmp}/ht1-bsd-test.XXXXXX") || exit 2; trap 'rm -rf "$T"' EXIT
 
 ncase=0 nfail=0
 chk() { local what=$1; shift
@@ -121,8 +123,40 @@ json.dump(d, open(sys.argv[1], "w"))
 PY
 }
 
+# freebsd15-geli-bootpool: p1 the ESP, p2 the plain bootpool (/boot a link
+# into it), p3 onetime swap, p4 zroot on GELI keyed by both, its key file
+# /boot/encryption.key (loader.conf's geli_vtbd0p4_keyfile0_*).
+mk_bootpool() { # FILE
+    python3 - "$1" <<'PY'
+import json, sys
+d = {"os": {"family": "freebsd", "id": "freebsd"}, "storage": {
+    "disks": [{"name": "vtbd0", "size_bytes": 16 << 30, "partitions": [
+        {"name": "vtbd0p1", "content": {"type": "vfat"}},
+        {"name": "vtbd0p2", "content": {"type": "zfs_member", "usage": "filesystem", "pool_name": "bootpool"}},
+        {"name": "vtbd0p3", "content": None},
+        {"name": "vtbd0p4", "content": {"type": "geli", "usage": "crypto"},
+         "geli": {"version": 7, "flags": ["BOOT"], "ealgo": "AES-XTS", "keylen": 256,
+                  "aalgo": None, "provsize": 1 << 30, "sectorsize": 4096, "keys": [0],
+                  "iterations": 3031038, "provider": "vtbd0p4.eli", "attached": True,
+                  "onetime": False, "keyed_by": "both", "keyfiles": ["/boot/encryption.key"],
+                  "content": [{"type": "zfs_member", "usage": "filesystem", "pool_name": "zroot"}]}},
+    ]}],
+    "zfs": {"pools_from_labels": [], "zpool_cache": None, "tools": {
+        "imported_pools": [{"name": "bootpool", "properties": {"guid": "5551"}, "vdevs": {}},
+                           {"name": "zroot", "properties": {"guid": "7772", "bootfs": "zroot/ROOT/default"}, "vdevs": {}}],
+        "datasets": [{"name": "bootpool", "mountpoint": "/bootpool", "mounted": "yes", "canmount": "on"},
+                     {"name": "zroot/ROOT/default", "mountpoint": "/", "mounted": "yes", "canmount": "noauto"}]}},
+    "fstab": [{"spec": "/dev/gpt/efiboot0", "file": "/boot/efi", "type": "msdosfs", "options": "rw,late", "resolves_to": "vtbd0p1"},
+              {"spec": "/dev/vtbd0p3.eli", "file": "none", "type": "swap", "options": "sw", "resolves_to": "vtbd0p3", "eli": True}],
+    "swaps": [{"device": "vtbd0p3", "onetime": True, "size_bytes": 2 << 30}],
+}}
+json.dump(d, open(sys.argv[1], "w"))
+PY
+}
+
 mk_ufs "$T/ufs.json"
 mk_bios "$T/bios.json"
+mk_bootpool "$T/bootpool.json"
 
 # ---- geli_provs ------------------------------------------------------
 
@@ -231,6 +265,31 @@ chk "mount_script: the onetime swap is not attached or mounted" no "$T/mount-bio
 chk "umount_script: the attached list is read back for the detach" \
     eval 'umount_script "$T/mount-bios-u" /mnt/src >/dev/null 2>&1; umount_script "$T/bios.json" /mnt/src | grep -qF "geli detach"'
 
+# The boot-pool layout: zroot's provider is keyed by both, its key file in
+# bootpool behind the /boot link, which no fstab entry names and the pool on
+# the provider hides: geli_keycopy names it, the source phase copies it, and
+# the mount script attaches with the copy before any pool is imported.
+chk "geli_keycopy: the boot-pool layout's p4 and its key file" \
+    eval '[[ $(geli_keycopy "$T/bootpool.json") == "vtbd0p4 /boot/encryption.key" ]]'
+chk "geli_keycopy: nothing for the -ufs guest (its key file on the mounted UFS root)" \
+    eval '[[ -z $(geli_keycopy "$T/ufs.json") && -z $(geli_keycopy "$T/both.json") ]]'
+chk "geli_keycopy: nothing for a passphrase provider" eval '[[ -z $(geli_keycopy "$T/bios.json") ]]'
+mount_script "$T/bootpool.json" 1 /mnt/src > "$T/mount-bootpool.sh" 2>&1
+chk "mount_script: the boot-pool layout's p4 attached with the passphrase and the key file's copy" \
+    hasx "$T/mount-bootpool.sh" "[ -c /dev/vtbd1p4.eli ] || geli attach -r -j $GELI_KEY -k $GELI_DIR/kf-vtbd0p4-0 /dev/vtbd1p4"
+chk "mount_script: never the key file's path in the tree it can't read yet" no "$T/mount-bootpool.sh" "/mnt/src/boot/encryption.key"
+chk "mount_script: the attach comes before the first import" \
+    before "$T/mount-bootpool.sh" "geli attach" "zpool import"
+chk "mount_script: both pools imported read-only" \
+    eval 'hasx "$T/mount-bootpool.sh" "zpool import -f -N -o readonly=on -R /mnt/src 5551" &&
+          hasx "$T/mount-bootpool.sh" "zpool import -f -N -o readonly=on -R /mnt/src 7772"'
+chk "mount_script: nothing left waiting for a key file" no "$T/mount-bootpool.sh" "mounts nothing that holds the key file|not on one file system"
+chk "mount_script: the boot-pool script parses" bash -n "$T/mount-bootpool.sh"
+chk "geli_holds_pool: the boot-pool layout's p4 holds zroot" geli_holds_pool "$T/bootpool.json" vtbd0p4
+chk "geli_holds_pool: the -bios guest's p3 (a content object, not a list) too" geli_holds_pool "$T/bios.json" vtbd0p3
+chk "geli_holds_pool: not the -ufs guest's /data provider" eval '! geli_holds_pool "$T/ufs.json" vtbd0p4'
+chk "geli_holds_pool: not a partition with no GELI" eval '! geli_holds_pool "$T/bootpool.json" vtbd0p2'
+
 # ---- geli_slot1_script ------------------------------------------------
 
 geli_slot1_script "$T/ufs.json" 1 > "$T/slot1.sh" 2>&1
@@ -311,6 +370,36 @@ rm -f "$R/ups" "$R/c.log.panic-1"; BOOTS=0 UP_AT=9 PANICS=9 HT_NOTE=""
 CONSOLE_KEY= resc_up key "$R/img" "$R/c.log" > "$T/resc3.out" 2>&1; rc=$?
 chk "resc_up: a panic on the second boot too is a failure (2), with no third" eval '((rc == 2 && BOOTS == 2))'
 chk "resc_up: and says so" has "$T/resc3.out" "panicked at boot again"
+
+# An image rescuer: img-boot.py says in LOG.vm-run that no sshd will come,
+# and the rebuild's own lines (cut out) end the wait and give that line.
+IMGWHY="img-boot: console-rescue FAIL: only the console's fallback menu came up; no sshd started"
+rebuild_boot=$(awk '/^        IMG_BOOT=1 resc_up /{on=1; print "if true; then"} on{print} on && /vm_down "\$rkey"; return; }$/{exit}' "$BSD")
+img_rebuild() ( # SAID-AT WHAT: WHAT comes in the 'N'th sleep; report and "waited N" to stdout
+    at=$1 what=$2 n=0 rkey=key IMG=1 try=t ifw=() s_decoy=() all_dst=() rfw=()
+    mkdir -p "$R/logs"
+    sleep() { n=$((n + 1)); [[ $n != "$at" ]] || echo "$what" >> "$R/logs/rescuer-serial.log.vm-run"; }
+    vm_up() { cp "$T/nb-fine.log" "$2"; : > "$2.vm-run"; }
+    sshk() { return 255; }; ht_qemus() { echo 999999999; }
+    bad() { echo "FAIL $*"; }; vm_down() { echo down; }
+    kill() { echo "kill $*"; }
+    eval "boot() { $rebuild_boot
+echo up; }"
+    boot; echo "waited $n"
+)
+chk "the rebuild's rescuer lines were found" eval '[[ $rebuild_boot == *"rescuer boots"* ]]'
+img_rebuild 2 "$IMGWHY" > "$T/img1.out" 2>&1
+chk "rebuild: an image whose bko-rescue never came up: no more wait, and the FAIL says why" eval '[[ $(cat "$T/img1.out") == "FAIL rescuer boots: $IMGWHY
+kill 999999999
+down
+waited 2" ]]'
+img_rebuild 2 "note: console-rescue not checked" > "$T/img2.out" 2>&1
+chk "rebuild: another silent image rescuer: the whole wait, and no kill" eval '[[ $(cat "$T/img2.out") == "FAIL rescuer boots
+down
+waited 120" ]]'
+printf '%s\n' "$IMGWHY" > "$T/nb-panic.log.vm-run"; sshk() { return 255; }
+vm_wait key "$T/nb-panic.log"; rc=$?; sshk() { ((BOOTS >= UP_AT)); }
+chk "vm_wait: a panicked image is a panic still, booted again" eval '((rc == 2))'
 
 # A NetBSD rescuer boots with one vCPU (heartbeat(9), resc_up): --cpus 1
 # last, after the rescuer guest's own options, so vm-run's last --cpus is 1;
@@ -404,6 +493,382 @@ chk "put: the remote's own failure isn't tried again" eval '((rc == 1 && NSSH ==
 SSH_RCS=(255 255 0) NSSH=0; put key "$T/f" /root/f 2>/dev/null; rc=$?
 chk "put: two 255s are a 255, with no third" eval '((rc == 255 && NSSH == 2))'
 
+# ask: an answer is whole or it is none.  sshk stubbed as a guest whose sh is
+# this machine's, with the stub tools of $T/stubs first: ANS says how each try
+# goes ("" whole; "late": whole, but with stderr, ssh's other channel, after all
+# of stdout, and the login shell's own word on it; "cut N": its first N lines,
+# then ssh's 255; "lost": 255 and nothing; "slow": cut by timeout, 124).
+STUBS=$T/stubs; mkdir -p "$STUBS"
+guest_sshk() {
+    # shellcheck disable=SC2329,SC2317
+    sshk() { local a=${ANS[NASK]-}; NASK=$((NASK + 1))
+        case $a in
+            "") printf '%s\n' "$2" | PATH=$STUBS:$PATH sh -s ;;
+            late) printf '%s\n' "$2" | PATH=$STUBS:$PATH sh -s 2> "$T/late.err"; a=$?; { cat "$T/late.err"; echo "login: no home"; } >&2; return $a ;;
+            cut*) printf '%s\n' "$2" | PATH=$STUBS:$PATH sh -s 2>/dev/null | head -n "${a#cut }"; return 255 ;;
+            slow) echo "half a li"; return 124 ;;
+            *) return 255 ;;
+        esac
+    }
+}
+ANS=() NASK=0
+guest_sshk
+aq() { NASK=0; ASK_RC=x ASK_WHY=x; ask key "$@" 2> "$T/ask.err"; }
+aq 'echo a; echo; echo b' "$T/ask.out"; rc=$?
+chk "ask: a whole answer is the script's output and its status, the first time" eval '((rc == 0 && NASK == 1)) && [[ $ASK_RC == 0 && $(cat "$T/ask.out"; echo .) == $'"'"'a\n\nb\n.'"'"' ]]'
+aq 'echo "HT1-END 0 or so"; echo a; exit 7' "$T/ask.out"; rc=$?
+chk "ask: a script that exits has its own status in ASK_RC" eval '((rc == 0)) && [[ $ASK_RC == 7 && $(tail -n 1 "$T/ask.out") == a ]]'
+aq 'printf "no newline"' "$T/ask.out"; rc=$?
+chk "ask: a last line with no newline is whole too" eval '((rc == 0)) && [[ $ASK_RC == 0 && $(cat "$T/ask.out") == "no newline" ]]'
+aq 'true' "$T/ask.out"; rc=$?
+chk "ask: a script with nothing to say is whole, and OUT empty" eval '((rc == 0)) && [[ $ASK_RC == 0 && ! -s $T/ask.out ]]'
+aq 'cat; echo after' "$T/ask.out"; rc=$?
+chk "ask: a script that reads its stdin doesn't eat the end's line" eval '((rc == 0)) && [[ $(cat "$T/ask.out") == after ]]'
+aq 'echo out; echo err >&2' "$T/ask.out" "$T/ask.e2"; rc=$?
+chk "ask: with ERR, stderr is there and not in OUT" eval '[[ $(cat "$T/ask.out") == out && $(cat "$T/ask.e2") == err ]]'
+ANS=(late); aq 'echo out; echo "tool: gave up" >&2; exit 1' "$T/ask.out"; rc=$?
+chk "ask: a tool's last message is no cut answer though ssh brings stderr last: whole, the first time" eval '((rc == 0 && NASK == 1)) && [[ $ASK_RC == 1 && $(tail -n 2 "$T/ask.out" | tr "\n" "|") == "out|tool: gave up|" ]]'
+chk "ask: what else came on ssh's stderr is in OUT too, before the answer" eval '[[ $(head -n 1 "$T/ask.out") == "login: no home" ]] && [[ -z $(ls "$T" | grep "^ask\.out\.") ]]'
+# shellcheck disable=SC2016  # (the guest's shell's)
+ANS=(late); aq 'echo out; kill -9 $(sh -c '"'echo \$PPID'"')' "$T/ask.out"; rc=$?
+chk "ask: nor is what the guest's shell says of a killed one" eval '((rc == 0 && NASK == 1)) && [[ $ASK_RC == 137 ]] && hasx "$T/ask.out" out'
+ANS=(late); aq 'echo out; echo err >&2' "$T/ask.out" "$T/ask.e2"; rc=$?
+chk "ask: with ERR, a late stderr is all there" eval '((rc == 0 && NASK == 1)) && [[ $(cat "$T/ask.out") == out && $(tr "\n" "|" < "$T/ask.e2") == "err|login: no home|" ]]'
+ANS=(lost "cut 1" ""); aq 'echo a; echo b' "$T/ask.out"; rc=$?
+chk "ask: no answer, then one cut half way: asked a third time, said on stderr" eval '((rc == 0 && NASK == 3)) && [[ $(tr "\n" " " < "$T/ask.out") == "a b " ]] && has "$T/ask.err" "^ht1-bsd: no whole answer for ask.out \(ssh exit 255\), try 3 of 3$"'
+ANS=("cut 1" "cut 1" "cut 2"); aq 'echo a; echo b' "$T/ask.out"; rc=$?
+chk "ask: three cut ones are none: 1, OUT empty, ASK_WHY" eval '((rc == 1 && NASK == 3)) && [[ ! -s $T/ask.out && $ASK_WHY == "no whole answer from the guest in 3 tries (ssh exit 255, 2 lines, cut)" ]]'
+ANS=(slow slow slow); aq 'echo a' "$T/ask.out"; rc=$?
+chk "ask: so are three timeouts" eval '((rc == 1)) && [[ ! -s $T/ask.out && $ASK_WHY == *"(ssh exit 124, 1 lines, cut)" ]]'
+
+# The boot state and the health, the source's and the restored system's: each
+# answer whole, or a harness FAIL (HARN), never a PASS nor the restore's FAIL.
+# (BOOTSTATE is the driver's own, over a stub of each system's service tool.)
+# shellcheck disable=SC2034
+gkey=key
+say_verdicts() {
+    # shellcheck disable=SC2329,SC2317
+    ok() { say "PASS $*"; }
+    # shellcheck disable=SC2329,SC2317
+    bad() { say "FAIL $*"; }
+    # shellcheck disable=SC2329,SC2317
+    harness() { say "HARN $*"; }
+}
+say_verdicts
+bootstate_of() { local G=$1; eval "$(sed -n '/^GPATH=/,/^esac$/p' "$BSD")"; printf '%s' "$BOOTSTATE"; }
+stub() { printf '#!/bin/sh\n%s\n' "$2" > "$STUBS/$1"; chmod 755 "$STUBS/$1"; }
+flag() { : > "$T/$1"; }
+unflag() { local x; for x in "$@"; do rm -f "${T:?}/$x"; done; }
+for x in a b; do stub "svc-$x" "[ -e $T/down-$x ] && echo '$x is not running.' || echo '$x is running as pid 1.'"; done
+stub service "[ ! -e $T/noservice ] || exit 1; echo $STUBS/svc-a; echo $STUBS/svc-b"
+stub rcctl "[ ! -e $T/noservice ] || exit 1; case \$2 in on) echo a; echo b ;; failed) [ ! -e $T/down-a ] || { echo a; exit 1; } ;; esac"
+stub pgrep "exit 1"
+stub svcs "[ ! -e $T/noservice ] || exit 1; case \$3 in state) echo online ;; *) echo 'online svc:/b'; [ ! -e $T/down-a ] || echo 'maintenance svc:/a' ;; esac"
+stub ps "echo /usr/bin/s6-svscan"
+stub s6-rc "[ ! -e $T/noservice ] || exit 1; case \$1 in -a) echo b ;; -da) [ ! -e $T/down-a ] || echo a ;; esac"
+mkdir -p "$R/logs"
+HEALTH_OK='echo "2 fstab mounts mounted"; echo "load log kept"; exit 0'
+HEALTH=$HEALTH_OK
+norep() { rm -f "${R:?}/report.txt"; NASK=0; }
+src_state() { local x; for x in source restored; do rm -f "${R:?}/logs/$x-bootstate.txt" "${R:?}/logs/$x-health.txt"; done; norep; source_state 2>/dev/null; }
+dst_state() { norep; restored_state 2>/dev/null; }
+rep() { cat "$R/report.txt" 2>/dev/null; }
+for x in freebsd15 netbsd11 alpinebsd openbsd8 dragonfly6 omnios60; do
+    BOOTSTATE=$(bootstate_of "$x"); ANS=(); unflag down-a noservice
+    want=a; [[ $x == omnios60 ]] && want=svc:/a; [[ $x =~ ^(freebsd|netbsd|dragonfly) ]] && want=svc-a
+    HEALTH='echo "2 fstab mounts mounted"; echo "FAIL /var/log/bko-holt/load.log missing"; exit 1'; src_state; HEALTH=$HEALTH_OK
+    chk "$x: a source with nothing down: its state read, and it is empty" eval '[[ -z $(rep) && -f $R/logs/source-bootstate.txt && ! -s $R/logs/source-bootstate.txt ]]'
+    dst_state
+    chk "$x: the same restored: PASS" eval '[[ $(rep) == "PASS boot state as the source'"'"'s (0 services down on both)"$'"'\n'"'"PASS health: 2 fstab mounts mounted, load log kept" ]]'
+    flag down-a; dst_state
+    chk "$x: a service that didn't come up on the restored system is a FAIL" eval '[[ $(rep) == "FAIL boot state: source , restored down $want "* ]]'
+    flag noservice; dst_state
+    chk "$x: one whose service tool lists nothing is a FAIL, not \"none down\"" eval '[[ $(rep) == "FAIL boot state: the restored system'"'"'s: exit 1: "* ]]'
+    BOOTSTATE="echo '$x: not found' >&2; $BOOTSTATE"; ANS=(late late late); dst_state; BOOTSTATE=$(bootstate_of "$x"); ANS=()
+    chk "$x: so with a message of the tool's that ssh brings last, not the harness's" eval '[[ $(rep | head -n 1) == "FAIL boot state: the restored system'"'"'s: exit 1: "*" no service"* ]]'
+    src_state
+    chk "$x: and on the source the harness's, with no state to compare with" eval '[[ $(rep) == "HARN boot state: the source'"'"'s: exit 1: "* && ! -e $R/logs/source-bootstate.txt ]]'
+done
+unflag down-a noservice
+# Haiku's: launch_daemon's services and the teams (haiku6's own words for
+# them, colours and all); three readings alike with the desktop in them.
+stub sleep "echo x >> $T/sleeps; [ ! -e $T/late ] || [ \$(grep -c x $T/sleeps) -lt 3 ] || rm -f $T/no-desktop $T/late"
+stub launch_roster "[ ! -e $T/noservice ] || exit 1; printf '%b\n' 'Name Type State Enabled' '\\033[1mx-vnd.be-post service \\033[0mstopped yes' 'x-vnd.be-tskb service running yes' 'x-vnd.haiku-installer job stopped yes' 'x-vnd.be-psrv service stopped yes'
+[ -e $T/notified ] && echo 'x-vnd.haiku-notification_server service running yes' || echo 'x-vnd.haiku-notification_server service stopped yes'
+[ -e $T/down-a ] && echo 'x-vnd.haiku-media_server service stopped yes' || echo 'x-vnd.haiku-media_server service running yes'"
+stub ps "[ \$# = 0 ] || exec /bin/ps \"\$@\"
+echo 'Team                                                  Id #Threads  Gid  Uid '
+echo 'kernel_team                                            1       35    0    0 '
+echo '/boot/system/servers/launch_daemon user               57        2    0    0 '
+echo \"/packages/openssh-10/.self/lib/openssh/sshd-session -D -R   \$\$        1    0    0 \"
+[ -e $T/no-desktop ] || { echo '/boot/system/Deskbar                                 111        6    0    0 '; echo \"/boot/system/Tracker                                 \$\$        9    0    0 \"; }
+[ ! -e $T/notified ] || echo '/boot/system/servers/notification_server             312        2    0    0 '
+[ -e $T/down-a ] || echo '/boot/system/servers/media_server                     64        4    0    0 '
+echo '/boot/system/bin/sshd -D                             120        1    0    0 '
+echo '/bin/ps                                              223        1    0    0 '"
+BOOTSTATE=$(bootstate_of haiku6); rm -f "${T:?}/sleeps"; src_state; dst_state
+chk "haiku6: its services and teams, not what runs on demand nor its own session" eval '[[ $(tr "\n" "|" < "$R/logs/source-bootstate.txt") == "down x-vnd.be-post|up /boot/system/Deskbar|up /boot/system/Tracker|up /boot/system/bin/sshd -D|up /boot/system/servers/launch_daemon user|up /boot/system/servers/media_server|" ]]'
+chk "haiku6: the same restored: PASS, after three readings alike each" eval '[[ $(rep | head -n 1) == "PASS boot state as the source'"'"'s (1 services down on both, 5 teams up)" && $(grep -c x "$T/sleeps") == 4 ]]'
+flag notified; dst_state
+chk "haiku6: a notification server started on demand is no difference" eval '[[ $(rep | head -n 1) == "PASS boot state as "* ]]'
+unflag notified; flag down-a; dst_state
+chk "haiku6: a service that didn't come up: FAIL, only what differs" eval '[[ $(rep | head -n 1) == "FAIL boot state: source up /boot/system/servers/media_server , restored down x-vnd.haiku-media_server " ]]'
+unflag down-a; flag no-desktop; rm -f "${T:?}/sleeps"; dst_state
+chk "haiku6: a desktop that never comes up: waited for, then FAIL" eval '[[ $(rep | head -n 1) == "FAIL boot state: source up /boot/system/Deskbar up /boot/system/Tracker , restored " && $(grep -c x "$T/sleeps") == 24 ]]'
+flag late; rm -f "${T:?}/sleeps"; dst_state
+chk "haiku6: one that comes up late: PASS" eval '[[ $(rep | head -n 1) == "PASS boot state as "* && ! -e $T/no-desktop ]]'
+unflag late no-desktop; flag noservice; dst_state
+chk "haiku6: no launch_daemon to ask: FAIL" eval '[[ $(rep | head -n 1) == "FAIL boot state: the restored system'"'"'s: exit 1: "* ]]'
+unflag noservice; rm -f "${STUBS:?}/sleep" "${STUBS:?}/ps"
+unflag down-a noservice
+BOOTSTATE=$(bootstate_of openbsd8)
+src_state; ANS=(lost lost lost); dst_state
+chk "the restored boot state never read: a harness FAIL, though the source's is as empty" eval '[[ $(rep) == "HARN boot state: the restored system'"'"'s: no whole answer from the guest in 3 tries"*"PASS health: "* ]]'
+flag down-a; ANS=(); src_state; ANS=("cut 1" "cut 1" "cut 1"); dst_state
+chk "  cut before its end, what it says being the source's: the same" eval '[[ $(rep | head -n 1) == "HARN boot state: the restored system'"'"'s: "* ]]'
+ANS=(lost lost lost); src_state; ANS=(); dst_state
+chk "the source's never read: the restored system's isn't compared, a harness FAIL" eval '[[ $(rep | head -n 1) == "HARN boot state: not compared: the source'"'"'s was never read" ]]'
+unflag down-a
+src_state; ANS=("" "cut 1" lost "cut 2"); dst_state
+chk "a health check cut half way: a harness FAIL, not \"health: 2 fstab mounts mounted\"" eval '[[ $(rep | tail -n 1) == "HARN health: the restored system'"'"'s: no whole answer"* ]]'
+ANS=("" lost ""); dst_state
+chk "  lost once and then whole: PASS" eval '[[ $(rep | tail -n 1) == "PASS health: 2 fstab mounts mounted, load log kept" ]]'
+HEALTH='echo "2 fstab mounts mounted"; exit 0; echo "load log kept"'; ANS=(); dst_state
+chk "  one that ended before its last question: FAIL" eval '[[ $(rep | tail -n 1) == "FAIL health: the check ended early (exit 0): 2 fstab mounts mounted" ]]'
+HEALTH='echo "FAIL no swap"; echo "FAIL load log missing"; exit 1'; src_state; dst_state
+chk "  load's log missing is no excuse of the source's own (Haiku's words for it too)" eval '[[ $(rep | tail -n 1) == "FAIL health: FAIL load log missing "* ]]'
+HEALTH='echo "FAIL no swap"; echo "load log kept"; exit 1'; dst_state
+chk "  a FAIL the source has too: PASS" eval '[[ $(rep | tail -n 1) == "PASS health: load log kept" ]]'
+rm -f "${R:?}/logs/source-health.txt"; dst_state
+chk "  and with the source's health never read: a harness FAIL" eval '[[ $(rep | tail -n 1) == "HARN health: the source'"'"'s was never read"*"FAIL no swap"* ]]'
+
+# The listings and their comparison.  list_tree's own script, over a stub
+# mtree (mt-rc: its exit) and this machine's awk.
+PLAT=freebsd MTREE_KEYS=type,size
+mkdir -p "$T/tree"
+eval "$(declare -f list_attrs | sed '1s/list_attrs/list_attrs_here/')"
+# shellcheck disable=SC2329,SC2317
+list_attrs() { echo "echo '# HT1 kind of $1'"; }
+stub mtree "case \$1 in -c) printf '%s\\n' '. type=dir \\' '    size=0' 's type=socket size=0' 'f type=file size=1' ;; esac; exit \$(cat $T/mt-rc)"
+echo 0 > "$T/mt-rc"; ANS=(); aq "$(list_tree "$T/tree")" "$T/l" "$T/l.err"
+chk "list_tree: mtree -c's spec, long lines joined, no sockets, and list_attrs' lines" eval '[[ $(tr -s " " < "$T/l") == ". type=dir size=0"$'"'\n'"'"f type=file size=1"$'"'\n'"'"# HT1 kind of ." ]] && ! list_err "$T/l" "$T/l.err"'
+echo 1 > "$T/mt-rc"; aq "$(list_tree "$T/tree")" "$T/l" "$T/l.err"; echo "mtree: ./x: Input/output error" > "$T/l.err"
+chk "list_tree: an mtree -c that gave up says so, though the pipe's status is awk's" eval '[[ $ASK_RC == 0 && $(list_err "$T/l" "$T/l.err") == "mtree -c: exit 1: mtree: ./x: Input/output error" ]]'
+PLAT=haiku
+stub find 'case "$*" in *sha256sum*) echo "abc  ./f"; exit $(cat '"$T"'/mt-rc) ;; *"! -type d"*) echo "f 644 0 0 1 1.0  ./f" ;; *) echo "d 755 0 0 1.0 ." ;; esac'
+aq "$(list_tree "$T/tree")" "$T/l"
+chk "list_tree: so does a find or sha256sum that failed (Haiku, illumos)" eval '[[ $(list_err "$T/l" /dev/null) == "find or sha256sum failed" ]]'
+echo 0 > "$T/mt-rc"; aq "$(list_tree "$T/tree")" "$T/l"
+chk "list_tree: and a whole one is sorted, with no such line" eval '[[ $(tr "\n" "|" < "$T/l") == "# HT1 kind of .|abc  ./f|d 755 0 0 1.0 .|f 644 0 0 1 1.0  ./f|" ]] && ! list_err "$T/l" /dev/null'
+
+# tree_compare, in a subshell of its own stubs' names put back after.
+# (cd /mnt/dst: this machine has none.)
+# shellcheck disable=SC2034
+rkey=key RH=/root PUTRC=0
+# shellcheck disable=SC2329,SC2317
+put() { return "$PUTRC"; }
+eval "$(declare -f sshk | sed '1s/sshk/sshk_here/')"
+# shellcheck disable=SC2329,SC2317
+sshk() { sshk_here "$1" "${2//\/mnt\/dst/$T/tree}"; }
+tc() { norep; tree_compare 2>/dev/null; }
+cmpis() { [[ $(tr '\n' '|' < "$R/logs/fsmeta-compare.txt") == "$1" ]]; }
+PLAT=freebsd; echo ". type=dir" > "$R/src.listing"; : > "$R/logs/fsmeta-src.log"
+mt() { stub mtree "printf '%s\\n' $1; exit $2"; }
+mt "'var/log:' '	modification time (a, b)' 'extra: var/log/bko-holt'" 2; ANS=(); tc; rc=$?
+chk "tree_compare: mtree's report (exit 2: something differs) is for the count" eval '((rc == 0)) && [[ -z $(rep) ]] && cmpis "var/log:|	modification time (a, b)|extra: var/log/bko-holt|"'
+ANS=("cut 1" "cut 1" "cut 1"); tc; rc=$?
+chk "tree_compare: a report cut half way is no agreement: a harness FAIL" eval '((rc == 1)) && [[ $(rep) == "HARN mtree: not compared: no whole answer from the guest in 3 tries"* ]]'
+ANS=(lost "cut 2" ""); tc; rc=$?
+chk "tree_compare: tried again, and then whole" eval '((rc == 0)) && [[ -z $(rep) ]]'
+ANS=(); mt "'extra: var/log/bko-holt' 'mtree: ./usr/lib/x: Input/output error'" 1; tc; rc=$?
+chk "tree_compare: an mtree that gave up (exit 1) is a FAIL that says so" eval '((rc == 1)) && [[ $(rep) == "FAIL mtree: it didn'"'"'t finish: exit 1 after 2 lines: mtree: ./usr/lib/x: Input/output error" ]]'
+stub mtree "echo 'mtree: ./usr/lib/x: Input/output error' >&2; echo 'extra: var/log/bko-holt'; exit 1"; ANS=(late late late); tc; rc=$?
+chk "tree_compare: the same on stderr, before the report's last lines (a pipe's buffer) and last over ssh" eval '((rc == 1)) && [[ $(rep) == "FAIL mtree: it didn'"'"'t finish: exit 1 after 3 lines: mtree: ./usr/lib/x: Input/output error" ]]'
+ANS=(); stub mtree "exit 0"; tc; rc=$?
+chk "tree_compare: an mtree with nothing to say never saw load's own log: FAIL" eval '((rc == 1)) && [[ $(rep) == "FAIL mtree: the comparison doesn'"'"'t name load'"'"'s own log"*": 0 lines" ]]'
+PUTRC=255; tc; rc=$?
+chk "tree_compare: the source's listing not in the rescuer: a harness FAIL" eval '((rc == 1)) && [[ $(rep) == "HARN mtree: not compared: the source'"'"'s listing into the rescuer: ssh exit 255" ]]'
+PUTRC=0; : > "$R/src.listing"; tc; rc=$?
+chk "tree_compare: no listing of the source: a harness FAIL (the backup's line says whose fault)" eval '((rc == 1)) && [[ $(rep) == "HARN mtree: not compared: no listing of the source'"'"'s files (the backup'"'"'s)" ]]'
+printf '%s\n' ". type=dir" "HT1-LIST-ERR mtree -c: exit 1" > "$R/src.listing"; tc; rc=$?
+chk "tree_compare: nor one its own tool didn't finish" eval '((rc == 1)) && [[ $(rep) == "HARN mtree: not compared: the listing of the source'"'"'s files isn'"'"'t whole: mtree -c: exit 1" ]]'
+# Haiku: the listing of the restored tree, and this machine's diff.
+PLAT=haiku
+# shellcheck disable=SC2329,SC2317
+list_tree() { echo "cat $T/dst"; }
+printf '%s\n' "abc  ./f" "f 644 0 0 1 1.0  ./f" > "$R/src.listing"
+{ cat "$R/src.listing"; echo "d 755 0 0 1.0 ./system/var/log/bko-holt"; } > "$T/dst"
+tc; rc=$?
+chk "tree_compare: Haiku's listings compared" eval '((rc == 0)) && cmpis "extra: d 755 0 0 1.0 ./system/var/log/bko-holt|"'
+ANS=(lost lost lost); tc; rc=$?
+chk "tree_compare: Haiku's restored listing never read: a harness FAIL, not 2 files missing" eval '((rc == 1)) && [[ $(rep) == "HARN mtree: not compared: the listing of the restored files in the rescuer: no whole answer"* ]]'
+ANS=(); cp "$R/src.listing" "$T/dst"; tc; rc=$?
+chk "tree_compare: two listings alike, load's log in neither: FAIL" eval '((rc == 1)) && [[ $(rep) == "FAIL mtree: the comparison doesn'"'"'t name load'"'"'s own log"* ]]'
+echo "HT1-LIST-ERR find or sha256sum failed" >> "$T/dst"; tc; rc=$?
+chk "tree_compare: a restored tree its tools couldn't read whole: FAIL" eval '((rc == 1)) && [[ $(rep) == "FAIL mtree: not compared: the listing of the restored files in the rescuer: find or sha256sum failed"* ]]'
+# illumos: list_tree_watched's 255 is no answer, its 124 a stall that is the run's to report.
+# shellcheck disable=SC2329,SC2317
+be_tree_judge() { say "BEs judged"; }
+# shellcheck disable=SC2329,SC2317,SC2034
+list_tree_watched() { cp "$T/dst" "$3"; LIST_WHY="why $LWRC"; return "$LWRC"; }
+PLAT=illumos; printf '%s\n' "abc  ./f" "f 644 0 0 1 1.0  ./f" "d 755 0 0 1.0 ./var/log/bko-holt" > "$T/dst"
+LWRC=255; tc; rc=$?
+chk "tree_compare: illumos, a listing that never came back: a harness FAIL" eval '((rc == 1)) && [[ $(rep) == "HARN mtree: not compared: the listing of the restored files in the rescuer: why 255" ]]'
+LWRC=124; tc; rc=$?
+chk "tree_compare: illumos, a stalled one: FAIL, as it was" eval '((rc == 1)) && [[ $(rep) == "FAIL mtree: not compared: the listing of the restored files in the rescuer: why 124" ]]'
+LWRC=1; tc; rc=$?
+chk "tree_compare: illumos, one that failed: FAIL" eval '((rc == 1)) && [[ $(rep) == "FAIL mtree: not compared: "*": exit 1: "* ]]'
+LWRC=0; tc; rc=$?
+chk "tree_compare: illumos, a whole one compared, the boot environments' part last" eval '((rc == 0)) && [[ $(rep) == "BEs judged" ]] && cmpis "extra: d 755 0 0 1.0 ./var/log/bko-holt|"'
+# The backup's listing of the source (the driver's own lines, cut out): none that is
+# whole is the harness's, whoever's fault, and there is no half of one to compare with.
+source_listing=$(awk '/^    local lrc/{on=1} on{print} on && /^    umount_script /{exit}' "$BSD" | sed '$d')
+eval "source_list() { $source_listing
+}"
+sl() { norep; echo stale > "$R/src.listing"; source_list 2>/dev/null; }
+slis() { [[ $(rep) == "$1" && $(cat "$R/src.listing") == "${2-}" ]]; }
+chk "the backup's listing lines were found" eval '[[ $source_listing == *"the listing of the source"* ]]'
+PLAT=freebsd
+list_tree() { echo "cat $T/dst"; }
+echo ". type=dir" > "$T/dst"; sl
+chk "the source's listing: whole, and nothing said" slis "" ". type=dir"
+printf '%s\n' ". type=dir" "HT1-LIST-ERR getfacl" > "$T/dst"; sl
+chk "the source's listing: a tool of it that failed: a harness FAIL, and no listing" slis "HARN the listing of the source's files: getfacl"
+norep; tree_compare 2>/dev/null
+chk "  and the verify's is the harness's too" eval '[[ $(rep) == "HARN mtree: not compared: no listing of the source"* ]]'
+list_tree() { echo "echo half; echo 'sh: Killed' >&2; exit 137"; }; sl
+chk "the source's listing: ended early: the same" slis "HARN the listing of the source's files: exit 137: sh: Killed"
+list_tree() { echo true; }; sl
+chk "the source's listing: empty: the same" slis "HARN the listing of the source's files: empty (logs/fsmeta-src.log)"
+ANS=(lost "cut 1" lost); sl; ANS=()
+chk "the source's listing: never whole: the same" eval '[[ $(rep) == "HARN the listing of the source'"'"'s files: no whole answer from the guest in 3 tries"* && ! -s $R/src.listing ]]'
+PLAT=illumos; echo "d 755 0 0 1.0 ." > "$T/dst"
+for LWRC in 124 1 255; do
+    sl
+    chk "the source's listing: illumos' watched one, exit $LWRC: the same" eval '[[ $(rep) == "HARN the listing of the source'"'"'s files: "*"why $LWRC"* && ! -s $R/src.listing ]]'
+done
+list_tree() { echo "cat $T/dst"; }
+
+# The ACLs, extended attributes and links.  list_attrs' own scripts, over stub
+# tools that print what each system's do (freebsd15, alpinebsd's rescuer,
+# omnios60 and haiku6, 2026-12-23).
+TB=$'\t'
+eval "$(declare -f list_attrs_here | sed '1s/list_attrs_here/list_attrs/')"
+mkdir -p "$T/haiku"; cp "$HERE/../haiku/attrs.py" "$T/haiku/"   # (T is the driver's testvm/)
+stub find 'case "$*" in
+*" -acl "*getfacl*) printf "%s\n" "# file: ./a b" "# owner: 0" "# group: 0" "            user:1:rw------------:-------:allow" "            owner@:rw-p--aARWcCos:-------:allow" "" "# file: ./d" "# owner: 0" "# group: 0" "        everyone@:r-----a-R-c--s:fd-----:allow" ;;
+*"lsextattr -h user"*) printf ".\t\n./a b\tone\ttwo\n./l\t\n" ;;
+*"lsextattr -h system"*) printf ".\t\n./s\tsys\n" ;;
+*" -links "*) printf "%s\t%s\n" ./z 5:7 ./b 5:9 ./a 5:7 ./c 5:7 ./only 5:8 ;;
+*) echo "?? $*" ;; esac; exit $(cat '"$T"'/mt-rc)'
+stub getextattr '[ ! -e '"$T"'/unread ] || exit 1; echo "$4 $5	"; echo "   000   76 20 31                                           v 1"'
+at() { local G=$1 PLAT=$2; aq "$(list_attrs "$T/tree")" "$T/l" "$T/l.err"; }
+X1=$(printf '%s' "$(PATH=$STUBS:$PATH getextattr -h -q -x user one "./a b")" | cksum)
+want_x() { printf '# HT1 %s\t%s\t%s %s\n' "$1" "$2" "$3" "$(printf '%s' "$(PATH=$STUBS:$PATH getextattr -h -q -x "$1" "$3" "$2")" | cksum)"; }
+echo 0 > "$T/mt-rc"; at freebsd15 freebsd
+{ printf '# HT1 acl\t./a b\tuser:1:rw------------:-------:allow,owner@:rw-p--aARWcCos:-------:allow\n# HT1 acl\t./d\teveryone@:r-----a-R-c--s:fd-----:allow\n'; want_x system ./s sys; want_x user "./a b" one; want_x user "./a b" two; } > "$T/want"
+chk "list_attrs: FreeBSD's ACLs and the extended attributes of both namespaces, one line each" eval '[[ -n $X1 && $ASK_RC == 0 ]] && cmp -s "$T/l" "$T/want"'
+at alpinebsd netbsd
+chk "list_attrs: AlpineBSD's extended attributes, by NetBSD's tools (no ACLs)" eval 'cmp -s "$T/l" <(grep -v "^# HT1 acl" "$T/want")'
+for x in netbsd11:netbsd openbsd8:openbsd dragonfly6:dragonfly; do
+    chk "list_attrs: nothing for ${x%:*}, which has none" eval '[[ -z $(G=${x%:*} PLAT=${x#*:} list_attrs /) ]]'
+done
+echo 1 > "$T/mt-rc"; at freebsd15 freebsd
+chk "list_attrs: a getfacl or lsextattr that failed says so" eval '[[ $(grep -c "^HT1-LIST-ERR " "$T/l") == 3 && $(list_err "$T/l" /dev/null) == getfacl ]]'
+echo 0 > "$T/mt-rc"; flag unread; at freebsd15 freebsd; unflag unread
+chk "list_attrs: so does a value that couldn't be read" eval '[[ $(list_err "$T/l" /dev/null) == "getextattr system sys ./s" ]]'
+# (illumos' own find, ls and cksum are named by their paths, and the first find is GNU's.)
+stub il-find 'case "$*" in *-acl*) echo ./f ;; *-xattr*) echo ./x ;; *"ls -d/c"*) printf "%s\n" "drwxr-xr-x  27 root     sys           39 Oct 22 16:53 ." "		{A------m----}" "-rw-r--r--   1 root     root           8 Dec 24 00:12 ./a b" "		{AH-S---m----}" "crw-------   1 root     sys      13,  0 Dec 24 00:12 ./t" "		{}" ;; esac; exit $(cat '"$T"'/mt-rc)'
+stub il-ls 'case $1 in -dV) printf "%s\n" "-rw-r--r--+  1 root     root           8 Dec 24 00:12 ./f" "        user:daemon:rw------------:-------:allow" "             owner@:rw-p--aARWcCos:-------:allow" ;; -ln) echo "-rw-r--r--   1 0        0             12 Dec 24 00:12 $2" ;; esac'
+stub runat 'mkdir -p '"$T"'/xa && cd '"$T"'/xa && : > SUNWattr_ro && : > SUNWattr_rw && echo planted > n && sh -c "$2"'
+stub il-cksum 'exec cksum'
+eval "$(declare -f sshk | sed '1s/sshk/sshk_il/')"
+# shellcheck disable=SC2329,SC2317
+sshk() { sshk_il "$1" "$(sed 's#/usr/bin/\(find\|ls\|cksum\)#il-\1#g; s#/usr/bin/find#il-find#g; s#/usr/bin/ls#il-ls#g; s#/usr/bin/cksum#il-cksum#g' <<<"$2")"; }
+at omnios60 illumos
+printf '# HT1 %s\t%s\t%s\n' acl ./f "user:daemon:rw------------:-------:allow,owner@:rw-p--aARWcCos:-------:allow" dos "./a b" "{AH-S---m----}" link ./c ./a link ./z ./a xattr ./x "n -rw-r--r-- 0 0 $(echo planted | cksum)" > "$T/want"
+chk "list_attrs: illumos' ACLs, named attributes (none of the system's own), DOS attributes but a new file's, and links by the first name" eval '[[ $ASK_RC == 0 ]] && cmp -s "$T/l" "$T/want"'
+echo 1 > "$T/mt-rc"; at omnios60 illumos
+chk "list_attrs: each of illumos' finds that failed says so" eval '[[ $(grep -c "^HT1-LIST-ERR " "$T/l") == 4 ]]'
+PY3=$(command -v python3)
+stub python3 'case $1 in -) cat > '"$T"'/attrs.py; echo "{\"path\": \"a b\", \"attrs\": {\"BEOS:TYPE\": [\"4d494d53\", 11, \"aa\"], \"ht1:n\": [\"4c4f4e47\", 4, \"bb\"]}}"; echo "{\"path\": \"fifo\", \"attrs\": null}"; exit $(cat '"$T"'/mt-rc) ;; esac; exec '"$PY3"' "$@"'
+echo 0 > "$T/mt-rc"; at haiku6 haiku
+chk "list_attrs: Haiku's typed attributes, by the attrs.py it takes along" eval '[[ $(cat "$T/l") == "# HT1 attr${TB}a b${TB}BEOS:TYPE 4d494d53 11 aa"$'"'\n'"'"# HT1 attr${TB}a b${TB}ht1:n 4c4f4e47 4 bb" ]] && cmp -s "$T/attrs.py" "$HERE/../haiku/attrs.py"'
+echo 1 > "$T/mt-rc"; at haiku6 haiku
+chk "list_attrs: an attrs.py that failed says so" eval '[[ $(list_err "$T/l" /dev/null) == attrs.py ]]'
+rm -f "${STUBS:?}/python3" "${STUBS:?}/find"
+echo 0 > "$T/mt-rc"
+# attrs_planted: each kind planted, or said to be none.
+kinds_of() { local G=$1; eval "$(sed -n '/^GPATH=/,/^esac$/p' "$BSD")"; echo "${ATTR_KINDS[*]}"; }
+chk "ATTR_KINDS: what each system is asked for" eval '[[ $(for x in freebsd15 ghostbsd26 netbsd11 alpinebsd openbsd8 dragonfly6 omnios60 oi2610 haiku6; do kinds_of "$x"; done | tr "\n" "|") == "acl user system|acl user system||user system|||acl xattr dos link|acl xattr dos link|attr|" ]]'
+for x in freebsd15 alpinebsd omnios60 haiku6; do
+    chk "attrs_plant_sh: $x's plants each of its kinds" eval '[[ -z $(for k in $(kinds_of $x); do G=$x PLAT=$(G=$x; eval "$(sed -n "/^GPATH=/,/^esac\$/p" "$BSD")"; echo $PLAT) attrs_plant_sh | grep -qE "HT1-PLANTED ($k|.f)\"" || echo "$k"; done) ]]'
+done
+pl() { norep; attrs_planted "$R/logs/source-attrs.txt" "$@" 2>/dev/null; }
+ATTR_KINDS=(acl user); ANS=()
+pl key 'echo HT1-PLANTED user; echo "HT1-NONE acl: a UFS with neither"'; rc=$?
+chk "attrs_planted: planted, or none with its reason: 0" eval '((rc == 0)) && [[ -z $(rep) ]]'
+pl key 'echo HT1-PLANTED user; echo "setfacl: acl: Operation not supported"'; rc=$?
+chk "attrs_planted: a kind the tool refused is a harness FAIL with what it said" eval '((rc == 1)) && [[ $(rep) == "HARN attributes: no acl planted in the source: setfacl: acl: Operation not supported" ]]'
+ANS=(lost lost lost); pl key 'echo x'; rc=$?
+chk "attrs_planted: no answer is one too, and leaves no list" eval '((rc == 1)) && [[ $(rep) == "HARN attributes: not planted in the source: no whole answer"* && ! -e $R/logs/source-attrs.txt ]]'
+ANS=(); pl; rc=$?
+chk "attrs_planted: a verify whose source phase planted nothing" eval '((rc == 1)) && [[ $(rep) == "HARN attributes: no acl user planted in the source: logs/source-attrs.txt isn'"'"'t there"* ]]'
+# AlpineBSD's: in the rescuer, the source mounted read-write by the mount
+# script's own lines, unmounted before and after.
+# shellcheck disable=SC2329,SC2317
+umount_script() { echo "echo UMOUNT >> $T/order"; }
+echo 'set -e; mkdir -p /mnt/src; mount -r -t ffs NAME=A /mnt/src' > "$R/logs/backup-mount.sh"
+stub mount "echo \"\$*\" >> $T/order"; stub setextattr "echo \"\$2 in \$PWD\" >> $T/order"
+eval "$(declare -f sshk_here | sed '1s/sshk_here/sshk_src/')"
+# shellcheck disable=SC2329,SC2317
+sshk() { sshk_src "$1" "${2//\/mnt\/src/$T/tree}"; }
+mkdir -p "$T/tree/root"; ATTR_KINDS=(user system); rm -f "${T:?}/order"
+G=alpinebsd PLAT=netbsd; norep; attrs_plant_resc 2>/dev/null; rc=$?
+chk "attrs_plant_resc: AlpineBSD's planted in its source mounted read-write, and unmounted" eval '((rc == 0)) && [[ -z $(rep) && $(tr "\n" "|" < "$T/order") == "UMOUNT|-t ffs NAME=A $T/tree|ht1.user in "*"/tree/root/ht1-attrs|ht1.system in "*"/tree/root/ht1-attrs|UMOUNT|" ]]'
+rm -f "${T:?}/order"; G=freebsd15 PLAT=freebsd; attrs_plant_resc
+chk "attrs_plant_resc: nothing for the others" eval '[[ ! -e $T/order ]]'
+unset -f umount_script
+# attrs_compare: the source's listing against the restored tree's.
+sshk() { sshk_here "$1" "${2//\/mnt\/dst/$T/tree}"; }
+# shellcheck disable=SC2329,SC2317
+list_attrs() { echo "cat $T/dst"; }
+HT() { printf '# HT1 %s\t%s\t%s\n' "$@"; }
+ac() { norep; attrs_compare 2>/dev/null; }
+ATTR_KINDS=(acl user system)
+printf '%s\n' "HT1-PLANTED acl" "HT1-PLANTED user" "HT1-PLANTED system" > "$R/logs/source-attrs.txt"
+HT acl ./root/ht1-attrs/acl A system ./root/ht1-attrs/system "n 1 2" user ./root/ht1-attrs/user "n 3 4" user ./usr/x "m 5 6" > "$T/src"
+{ echo ". type=dir"; cat "$T/src"; } > "$R/src.listing"; cp "$T/src" "$T/dst"; ac
+chk "attrs_compare: the same on both: PASS, with what they are" eval '[[ $(rep) == "PASS attributes: the source'"'"'s 4 are the restored tree'"'"'s (1 acl, 1 system, 2 user)" ]]'
+HT acl ./root/ht1-attrs/acl B system ./root/ht1-attrs/system "n 1 2" user ./root/ht1-attrs/user "n 3 4" > "$T/dst"; ac
+chk "attrs_compare: an ACL that changed and an attribute that is gone: FAIL, each named" eval '[[ $(rep) == "FAIL attributes: 3 differences: missing: acl ./root/ht1-attrs/acl A missing: user ./usr/x m 5 6 extra: acl ./root/ht1-attrs/acl B "* || $(rep) == "FAIL attributes: 3 differences: "* ]] && [[ $(sort "$R/logs/attrs-compare.txt" | tr "\n" "|") == "extra: acl ./root/ht1-attrs/acl B|missing: acl ./root/ht1-attrs/acl A|missing: user ./usr/x m 5 6|" ]]'
+: > "$T/dst"; ac
+chk "attrs_compare: a restore that brought none back: FAIL" eval '[[ $(rep) == "FAIL attributes: 4 differences: "* ]]'
+ANS=(lost "cut 1" "cut 2"); cp "$T/src" "$T/dst"; ac
+chk "attrs_compare: the restored tree's listing never whole: a harness FAIL" eval '[[ $(rep) == "HARN attributes: not compared: the restored ones'"'"' listing: no whole answer"* ]]'
+ANS=(); echo "HT1-LIST-ERR getfacl" >> "$T/dst"; ac
+chk "attrs_compare: a tool that failed on the restored tree: FAIL" eval '[[ $(rep) == "FAIL attributes: not compared: the restored ones'"'"' listing: getfacl" ]]'
+echo ". type=dir" > "$R/src.listing"; : > "$T/dst"; ac
+chk "attrs_compare: a source whose listing found none of the planted ones: a harness FAIL, not 0 of 0" eval '[[ $(rep) == "HARN attributes: the source'"'"'s listing doesn'"'"'t have the acl planted in it" ]]'
+printf '%s\n' "HT1-NONE acl: a UFS with neither" "HT1-PLANTED user" "HT1-PLANTED system" > "$R/logs/source-attrs.txt"
+grep -v "HT1 acl" "$T/src" > "$R/src.listing"; cp "$R/src.listing" "$T/dst"; ac
+chk "attrs_compare: a kind the source's root can't hold isn't asked for" eval '[[ $(rep) == "PASS attributes: the source'"'"'s 3 are the restored tree'"'"'s (1 system, 2 user)" ]]'
+ATTR_KINDS=(); ac
+chk "attrs_compare: nothing said for a system that has none" eval '[[ -z $(rep) ]]'
+# (illumos and Haiku: out of the listings tree_compare had, which leaves them to it.)
+PLAT=haiku ATTR_KINDS=(attr); echo "HT1-PLANTED attr" > "$R/logs/source-attrs.txt"
+{ HT attr home/ht1-attrs/attr "n 1"; echo "abc  ./f"; } > "$R/src.listing"
+{ HT attr home/ht1-attrs/attr "n 2"; echo "abc  ./f"; echo "d 755 0 0 1.0 ./system/var/log/bko-holt"; } > "$T/dst"
+tc; rc=$?
+chk "tree_compare: the attributes' lines aren't its own to count" eval '((rc == 0)) && cmpis "extra: d 755 0 0 1.0 ./system/var/log/bko-holt|"'
+ac
+chk "attrs_compare: they are its, from the listing the tree's comparison read" eval '[[ $(rep) == "FAIL attributes: 2 differences: missing: attr home/ht1-attrs/attr n 1 extra: attr home/ht1-attrs/attr n 2 " ]]'
+# (The functions as the driver has them, for what follows.)
+unset -f be_tree_judge ok bad harness; eval "$src"; ANS=()
+norep
+chk "ht1-bsd.sh: the state checks and the comparison are the driver's own" eval '[[ $(grep -cE "^    (source_state|restored_state)\$" "$BSD") == 2 ]] && grep -qE "^ +if tree_compare; then\$" "$BSD" && grep -qE "^ +attrs_compare\$" "$BSD"'
+chk "ht1-bsd.sh, ht1-illumos-be.sh: no boot state or health read but through ask" eval '! grep -hE "sshk .*(BOOTSTATE|HEALTH)" "$BSD" "$HERE/ht1-illumos-be.sh"'
+
 # list_tree_watched: the illumos listing under a watchdog
 # (t2h-20261127T1312-9ca9: omnios58-mirror's verify listing hung, the
 # rescuer idle, until the job's 30-minute stall).  sshk stubbed as the
@@ -460,7 +925,7 @@ chk "list_tree_watched: one that keeps going past HT_LIST_MAX_SEC is 125" eval '
 sshk() { return 255; }
 lw; rc=$?
 chk "list_tree_watched: one that can't be started is 255, and says so" eval '((rc == 255)) && [[ $LIST_WHY == "it could not be started in the rescuer" ]]'
-chk "list_poll_sh: done with the status of its own token only" eval 'list_poll_sh > "$T/poll.sh"; d=$(mktemp -d); sed "s|/tmp/ht1-list|$d/l|g" "$T/poll.sh" > "$d/p.sh"; echo "tok1 3" > "$d/l.rc"; [[ $(sh "$d/p.sh" tok1) == "done 3" && $(sh "$d/p.sh" tok2) == "run "* ]]'
+chk "list_poll_sh: done with the status of its own token only" eval 'list_poll_sh > "$T/poll.sh"; d=$T/poll; mkdir "$d"; sed "s|/tmp/ht1-list|$d/l|g" "$T/poll.sh" > "$d/p.sh"; echo "tok1 3" > "$d/l.rc"; [[ $(sh "$d/p.sh" tok1) == "done 3" && $(sh "$d/p.sh" tok2) == "run "* ]]'
 chk "list_poll_sh: else the listing's CPU and the pools' reads but rpool's" eval 'list_poll_sh | grep -qF "kstat -p -m zfs -c disk -s nread" && list_poll_sh | grep -qF ":rpool:nread"'
 chk "list_diag_sh: kernel stacks (mdb, no pstack or pfiles: they hang on a process in zio_wait) before the pool commands" eval 'list_diag_sh > "$T/diag.sh" && before "$T/diag.sh" "::findstack -v" "zpool status" && before "$T/diag.sh" "::stacks -m zfs" "zpool status" && no "$T/diag.sh" "^ *(pstack|pfiles) "'
 chk "list_diag_sh: the queues read before the disks are, and after" eval 'before "$T/diag.sh" "vq > /tmp/ht1-list.vq0" "dd if=" && before "$T/diag.sh" "dd if=" "vq > /tmp/ht1-list.vq1"'
@@ -477,7 +942,6 @@ chk "list_diag_sh, list_poll_sh: sh that parses" eval 'list_diag_sh | sh -n && l
 # The illumos listings of the backup and the verify go through it.
 chk "ht1-bsd.sh: the backup's illumos listing under the watchdog" grep -qF 'list_tree_watched "$rkey" /mnt/src "$R/src.listing" "$R/logs/fsmeta-src.log" "$R/logs/backup-list-stall.txt"' "$BSD"
 chk "ht1-bsd.sh: the verify's illumos listing under the watchdog" grep -qF 'list_tree_watched "$rkey" /mnt/dst "$R/dst.listing" "$R/logs/fsmeta-dst.log" "$R/logs/verify-list-stall.txt"' "$BSD"
-chk "ht1-bsd.sh: a stalled verify listing is a FAIL that names it" grep -qF 'bad "mtree: not compared: the listing of the restored files in the rescuer: $LIST_WHY"' "$BSD"
 unset HT_LIST_POLL_SEC HT_LIST_STALL_SEC HT_LIST_MAX_SEC
 
 # rescuer_kernel: the illumos rescuer's uname -v logged, and an OmniOS older
@@ -714,7 +1178,7 @@ sshk() { local c=$2
             printf 'unix:0:system_misc:boot_time\t200\r\n' ;;
         "nohup /usr/sbin/shutdown -y -i6 -g0 < /dev/null > /dev/null 2>&1 &") : > "$T/rebooted" ;;
         *"uname -v"*) printf '%s\n' "root $GUESTS" "uname omnios-r1" ;;
-        BOOTSTATE) printf '%s' "$DOWN" ;;
+        *$'\n'BOOTSTATE$'\n'*HT1-END*) [[ $DOWN != lost ]] || return 255; printf '%s' "$DOWN"; printf '\nHT1-END 0\n' ;;
         *) echo "unexpected: $c" >> "$T/unexpected" ;;
     esac
 }
@@ -757,6 +1221,13 @@ UPRC=1; be_src rpool/ROOT/omnios
 chk "be_boot_source: a source that doesn't come up again: a note, no baseline" eval '[[ $(report) == "note: harness: "*"its second boot: no SSH"* && ! -e $BS && $VMDOWN == 1 ]]'
 UPRC=0; be_dst rpool/ROOT/omnios
 chk "be_boot_restored: with no baseline the BE by itself" eval '[[ $(report) == "PASS old boot environment activated and booted (omnios): "*"no baseline of the source"* ]]'
+# shellcheck disable=SC2329,SC2317
+harness() { say "HARN $*"; }
+be_src rpool/ROOT/omnios; DOWN=lost; be_dst rpool/ROOT/omnios 2>/dev/null
+chk "be_boot_restored: its services never read: a harness FAIL, not the source's" eval '[[ $(report) == "HARN old boot environment activated and booted (omnios): / is rpool/ROOT/omnios; not compared with the source: the services down: no whole answer"* ]]'
+be_src rpool/ROOT/omnios 2>/dev/null; DOWN=$'down svc:/a\n'; be_dst rpool/ROOT/omnios
+chk "be_boot_restored: nor the source's: the same" eval '[[ $(report) == "HARN old boot environment activated and booted (omnios): "*"not compared with the source: "* ]]'
+be_src rpool/ROOT/omnios
 chk "the boot check runs nothing else in the guest" eval '[[ ! -e $T/unexpected ]]'
 
 # HT_BE_MODE: an activation awaiting its reboot.  The dump: oi-1 booted, the
@@ -788,7 +1259,7 @@ sshk() { local c=$2
         "beadm activate 'omnios'") return "$BEADM" ;;
         *"zpool get -H -o value bootfs 'rpool'"*) echo "bootfs $GUESTS" ;;
         *"uname -v"*) printf '%s\n' "root $GUESTS" "uname omnios-r1" ;;
-        BOOTSTATE) printf '%s' "$DOWN" ;;
+        *$'\n'BOOTSTATE$'\n'*HT1-END*) [[ $DOWN != lost ]] || return 255; printf '%s' "$DOWN"; printf '\nHT1-END 0\n' ;;
         /tmp/bko-holt) cat "$R/dumps/src.json" ;;
         *) echo "unexpected: $c" >> "$T/unexpected" ;;
     esac
@@ -831,8 +1302,51 @@ chk "pending: a dump that shows no activation is a FAIL" eval '[[ $(report) == "
 chk "HT_BE_MODE: nothing else is run in the guest" eval '[[ ! -e $T/unexpected ]]'
 # The driver's calls, each for illumos alone (no other system sources the file).
 chk "ht1-bsd.sh: sources ht1-illumos-be.sh for illumos only" eval '[[ $(grep -cF ". \"\$HERE/ht1-illumos-be.sh\"" "$T/bsd-code") == 1 ]] && grep -B1 -F ". \"\$HERE/ht1-illumos-be.sh\"" "$T/bsd-code" | grep -qxF "if [[ \$PLAT == illumos ]]; then"'
-chk "ht1-bsd.sh: every call is illumos'" eval '! grep -E "\bbe_[a-z_]+( |\$|\))" "$T/bsd-code" | grep -vE "PLAT (!=|==) illumos|^ +be_tree_judge\$"'
-chk "ht1-bsd.sh: be_tree_judge right after the illumos comparison, before the count" eval 'grep -A1 -F "> \"\$R/logs/fsmeta-compare.txt\"" "$T/bsd-code" | grep -qx " *be_tree_judge" && before "$T/bsd-code" "^ *be_tree_judge\$" "local diffs; diffs="'
+chk "ht1-bsd.sh: every call is illumos'" eval '! grep -E "\bbe_[a-z_]+( |\$|\))" "$T/bsd-code" | grep -vE "PLAT (!=|==) illumos"'
+chk "ht1-bsd.sh: be_tree_judge right after the illumos comparison, before the count" eval 'grep -A1 -F "name load'"'"'s own log" "$T/bsd-code" | grep -qx "    \[\[ \$PLAT != illumos \]\] || be_tree_judge" && before "$T/bsd-code" "be_tree_judge\$" "local diffs; diffs="'
+
+# ---- BOOT_STAGE_RE: the entries the boot stage writes, nothing below them ---------
+eval "$(grep '^BOOT_STAGE_RE=' "$BSD")"
+bsre() { grep -vE "$BOOT_STAGE_RE" <<<"$1"; }   # what of mtree's lines is still a difference
+chk "BOOT_STAGE_RE: the boot stage's own entries are excused, in mtree's three forms" eval '[[ -z $(bsre "var/log: 
+extra: var/log/bko-holt
+missing: ./boot/zfs/zpool.cache
+boot/zfs/zpool.cache: 
+bootpool/boot/zfs/zpool.cache: 
+etc/zfs/zpool.cache: 
+boot/zfs: 
+extra: ./bootpool/boot/zfs
+.sujournal: ") ]]'
+chk "BOOT_STAGE_RE: load's log directory is open below" eval '[[ -z $(bsre "extra: var/log/bko-holt/load.log
+var/log/bko-holt/run/x: ") ]]'
+below="missing: var/log/messages
+var/log/auth.log: 
+extra: boot/zfs/other.cache
+missing: ./etc/zfs/exports
+etc/zfs/compatibility.d/x: 
+missing: bootpool/boot/zfs/x
+var/log/bko-holt2: "
+chk "BOOT_STAGE_RE: a file below an excused directory isn't" eval '[[ $(bsre "$below") == "$below" ]]'
+
+# ---- HT_VARIANT=rescue: load status after bko-rescue's restore ---------
+# Close exports the pools: format's "not made yet" is a note only when every dataset it names
+# is of a pool assemble finds missing (rt14x's freebsd15); anything else is held to it.
+st() {  # ASSEMBLE FORMAT: a status text with those rows (status's own spacing)
+    printf '# bko-holt load status for /root/layout.json (target tree /mnt/bko-target)\npartition  done          \nassemble   %s\nformat     %s\nclose      done          \nnext: nothing; every stage is done\n' "$1" "$2" > "$T/st.txt"
+}
+st "not done       (missing: pool zroot)" "not done       (not made yet: zroot/ROOT, zroot/ROOT/default, zroot/var/log)"
+chk "rescue_status_exported: an exported pool's datasets alone: a note" rescue_status_exported "$T/st.txt"
+st "not done       (missing: pool zroot, pool data)" "not done       (not made yet: data/x, zroot/ROOT)"
+chk "rescue_status_exported: two exported pools' datasets: a note" rescue_status_exported "$T/st.txt"
+st "not done       (missing: pool zroot)" "not done       (not made yet: zroot/ROOT, tank/home)"
+chk "rescue_status_exported: a dataset of a pool assemble doesn't miss: held to it" eval '! rescue_status_exported "$T/st.txt"'
+st "nothing to do " "not done       (not made yet: zroot/ROOT)"
+chk "rescue_status_exported: no pool missing: held to it" eval '! rescue_status_exported "$T/st.txt"'
+st "not done       (missing: pool zroot)" "not done       (failed: /dev/vtbd1p2)"
+chk "rescue_status_exported: format not done for another reason: held to it" eval '! rescue_status_exported "$T/st.txt"'
+st "not done       (missing: md0, pool zroot)" "not done       (not made yet: zroot/ROOT)"
+chk "rescue_status_exported: an array missing beside the pool, its dataset only: a note" rescue_status_exported "$T/st.txt"
+chk "ht1-bsd.sh: the rescue status check calls it for format alone" eval 'grep -qF "if [[ \$st == format ]] && rescue_status_exported \"\$sf\"; then" "$BSD"'
 
 if ((nfail == 0)); then echo "ht1-bsd-test: all $ncase cases ok"; exit 0; fi
 echo "ht1-bsd-test: $nfail of $ncase cases FAIL"

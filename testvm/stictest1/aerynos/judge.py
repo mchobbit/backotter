@@ -18,6 +18,7 @@ def load(p):
         else: d[l.split("|", 1)[0]] = l
     return d
 src = load(f"{O}/src.dump")
+if "." not in src: out("harness", "FAIL", "no dump of the source: nothing below was compared")
 KIND = {"caps": "security.capability on f2fs (synthetic v2 ep, setcap v2 and v3: the guest has no file capability of its own)",
         "xattr": "user/trusted/security xattrs on f2fs (empty, binary, large, 40 names; files, dirs, symlinks)",
         "acl": "POSIX ACLs, access + default, on f2fs",

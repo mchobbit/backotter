@@ -37,7 +37,7 @@ V = 1   # the row schema's version
 # digested beside it but never keyed.
 HARD = ("bin", "harness", "judge", "guest", "xguest", "rescuer", "host")
 GROUPS = HARD + ("plumbing", "soft")
-FAMILIES = ("gate", "stic", "holt", "guest", "img", "bs2")   # guest and img: reserved for later pieces; bs2: BackShot2 (docs/design/backshot2.md)
+FAMILIES = ("gate", "stic", "holt", "guest", "img", "bs2", "og2")   # guest and img: reserved for later pieces; bs2: BackShot2 (docs/design/backshot2.md); og2: OtterGrind2's sidecar rows (docs/design/ottergrind2.md §6)
 KINDS = ("run", "carried", "class")
 VERDICTS = ("PASS", "FAIL", "FLAKY-FAIL", "HARNESS", "LOST")
 CLASSES = ("pass", "fail", "harness", "lost", "known-flake")
@@ -45,6 +45,13 @@ NEED_VALUES = ("PASS", "FAIL", "LIMIT", "LIMIT-NEW", "SKIP", "DIFF")
 
 # What a private copy (and every source a key reads) leaves out (contract 1.3).
 SCOPE = ("testvm", "stick", "holt")
+# What two gate layers read beside them, always as a commit has it: rescue/ (gate:rescue), and
+# (gate:holt) bko-holt's JSON protocol, which a test of holt's compares its codes with, and the
+# open findings holt's ignored tests pin.  They are in no private copy, dirty map or copy ID, so an
+# uncommitted edit there touches no cell's key or committed rule (keys.CheckoutSource plans them
+# from HEAD, gate.put_committed ships the copy's commit's).
+HOLT_SPEC, AUDIT_LEDGER = "docs/design/holt-json.md", "docs/audit-ledger.md"
+COMMIT_SCOPE = ("rescue", HOLT_SPEC, AUDIT_LEDGER)
 EXCLUDE_NAMES = ("__pycache__", ".DS_Store")
 EXCLUDE_PREFIXES = ("holt/target/",)
 
@@ -57,8 +64,8 @@ EXCLUDE_PREFIXES = ("holt/target/",)
 # facts.ceiling, some cell's reservation exceeds) after those among the cells
 # that fit it, and the cells that don't fit it are placed on the other hosts
 # only, then too.  Every amd64 host is default: copland and cage joined
-# 2026-11-14, choubox 2026-11-17 (its trial runs waived by the user, its two
-# loop cells being over its ceiling), czerny 2026-11-19 by the user's choice;
+# 2026-11-14, czerny 2026-11-19 and clementi 2026-12-13 by the user's choice
+# (choubox, default 2026-11-17 to 2026-12-13, is a reserved row: no host here);
 # bigfoot, the arm64 host, is known and not default.
 # The per-host gate cells are gate_hosts()'s;
 # host_class(H) is H's class in the table (big, small; None: not a known host).
@@ -268,7 +275,7 @@ def excluded(relpath):
 
 def tree_files(root, scope=None):
     """{relpath: abs path} of ROOT's regular files and symlinks (relpaths with /),
-    the exclusions left out; SCOPE limits it to those top-level names."""
+    the exclusions left out; SCOPE limits it to those top-level names, or single files."""
     out = {}
     tops = [s for s in scope if os.path.lexists(os.path.join(root, s))] if scope else [None]
     for top in tops:

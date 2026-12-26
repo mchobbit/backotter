@@ -3,7 +3,7 @@
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 use bko_holt::load::jsonout;
-use bko_holt::sys::{FakeRunner, Sys};
+use bko_holt::{eprint, eprintln, print, println};
 use std::io::Write;
 use std::process::ExitCode;
 
@@ -14,8 +14,8 @@ const USAGE: &str = "Usage: bko-holt dump [--compact] [--sysroot DIR]
        bko-holt stick --json
        bko-holt stick --copy INSTALL_ID OUT --json
        bko-holt recovery-words OUT --json
-       bko-holt luks-headers LAYOUT DIR --repo REPO [--password-file FILE] [--json] ...
-       bko-holt snapshot-layout OUT --repo REPO [--password-file FILE] [--json] ...
+       bko-holt luks-headers LAYOUT DIR --repo REPO|--repo-file FILE [--json] ...
+       bko-holt snapshot-layout OUT --repo REPO|--repo-file FILE [--json] ...
        bko-holt rawpart-stage [--dev-dir DIR] LAYOUT DIR
        bko-holt source open --disk DISK... [--key-file NAME=FILE]... [--json] ...
        bko-holt source close [--json]
@@ -80,9 +80,11 @@ records and says so under \"warnings\".
 
   --compact       one line of JSON instead of an indented document
   --only-disk DISK
-                  leave out every other whole disk and its partitions (nvme0n1;
-                  repeat for more), so that a rescue stick or a backup drive
-                  plugged in stays out of the layout
+                  leave out every other whole disk, its partitions and what
+                  sits on such disks alone (an md array, an opened LUKS
+                  container, a ZFS pool) (nvme0n1; repeat for more), so that
+                  a rescue stick or a backup drive plugged in stays out of
+                  the layout
   --exclude-disk DISK
                   leave out this whole disk and its partitions (repeat for
                   more), as --only-disk leaves out the disks it doesn't name:
@@ -128,13 +130,14 @@ SOURCE_DATE_EPOCH, when set, fixes the report's timestamp.
 /// under `BKO_HOLT_NO_COMMIT` they refuse to run at all (load never runs them
 /// without --commit, which the variable refuses, so only a bug or a hand
 /// would).
-const WRITING_HELPERS: [&str; 16] = [
+const WRITING_HELPERS: [&str; 17] = [
     "snapcore-boot-areas",
     "boot-areas",
     "md-lbs",
     "umount-tree",
     "efi-dedupe",
     "grub-prefix",
+    "grub-meta",
     "luks1-digest",
     "raw-write",
     "write-table",
@@ -158,7 +161,65 @@ const DUMP_VALUE_FLAGS: &[&str] = &[
 ];
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // std::env::args() would panic on an argument that isn't UTF-8.
+    let given: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let args: Vec<String> = given
+        .iter()
+        .filter_map(|a| a.to_str().map(str::to_string))
+        .collect();
+    if let Some(i) = given.iter().position(|a| a.to_str().is_none()) {
+        return not_utf8(i + 1, &args);
+    }
+    let code = command(&args);
+    // What was printed is most commands' result: cut short, it doesn't end
+    // with 0 (nor does load's, which looks itself).
+    if args.first().is_some_and(|a| a == "load") {
+        return code;
+    }
+    if let Some(e) = print::lost() {
+        eprintln!("bko-holt: standard output: {e}");
+        if code == ExitCode::SUCCESS && !tells_what_it_did(&args) {
+            return ExitCode::from(1);
+        }
+    }
+    code
+}
+
+/// Whether ARGS' status says what the command made, wrote or closed: true
+/// still when its text was cut short (`source close`'s 1 would have the
+/// stick call for a reboot over disks that are closed).  `source open`'s
+/// isn't one: what it opened is only in its text.
+fn tells_what_it_did(args: &[String]) -> bool {
+    let Some(cmd) = args.first().map(String::as_str) else {
+        return false;
+    };
+    let has = |f: &str| args.iter().any(|a| a == f);
+    if has("--help") || has("-h") {
+        return false;
+    }
+    WRITING_HELPERS.contains(&cmd)
+        || matches!(
+            cmd,
+            "recovery-key-file" | "recovery-words" | "luks-headers" | "snapshot-layout"
+        )
+        || cmd == "source" && args.get(1).is_some_and(|a| a == "close")
+        || cmd == "stick" && (has("--copy") || has("--boot-default"))
+}
+
+/// Argument N isn't UTF-8; READABLE are those that are.  It isn't quoted:
+/// it may hold a repository's password.
+fn not_utf8(n: usize, readable: &[String]) -> ExitCode {
+    let line = format!(
+        "bko-holt: argument {n} isn't UTF-8 text, which bko-holt can't take: give a file by a path in UTF-8, such as a symbolic link to it"
+    );
+    if readable.iter().any(|a| jsonout::is_json_flag(a)) {
+        jsonout::write_stdout(&jsonout::error_doc(2, jsonout::ErrorCode::BadArgs, &line));
+    }
+    eprintln!("{line}");
+    ExitCode::from(2)
+}
+
+fn command(args: &[String]) -> ExitCode {
     if let Some(h) = args
         .first()
         .filter(|a| WRITING_HELPERS.contains(&a.as_str()))
@@ -174,7 +235,9 @@ fn main() -> ExitCode {
             let code = bko_holt::load::main(&args[1..]);
             if matches!(
                 code,
-                bko_holt::load::EXIT_FAILED | bko_holt::load::EXIT_UNSUPPORTED
+                bko_holt::load::EXIT_FAILED
+                    | bko_holt::load::EXIT_UNSUPPORTED
+                    | bko_holt::load::EXIT_PANIC
             ) {
                 eprint!("{}", report_hint());
             }
@@ -197,11 +260,20 @@ fn main() -> ExitCode {
         Some("umount-tree") => ExitCode::from(bko_holt::load::umounttree::main(&args[1..])),
         Some("efi-dedupe") => ExitCode::from(bko_holt::load::efidedupe::main(&args[1..])),
         Some("grub-prefix") => ExitCode::from(bko_holt::load::grubprefix::main(&args[1..])),
+        Some("grub-meta") => ExitCode::from(bko_holt::load::grubmeta::main(&args[1..])),
         Some("luks1-digest") => ExitCode::from(bko_holt::load::luks1digest::main(&args[1..])),
         Some("raw-write") => ExitCode::from(bko_holt::load::rawvol::main(&args[1..])),
         // Reads and writes nothing but its report: load's boot stage on
         // GNOME OS (load/gnomeos.rs).
         Some("gnomeos-check") => ExitCode::from(bko_holt::load::gnomeos::main(&args[1..])),
+        // Reads and writes nothing but its report: load's boot stage on
+        // ZimaOS (load/zimaos.rs).
+        Some("zimaos-check") => ExitCode::from(bko_holt::load::zimaos::main(&args[1..])),
+        // Reads one disk's GPT for the ZimaOS dump's scan of this machine's
+        // disks, in a process of its own (zimaos.rs `host_disks`).
+        Some(bko_holt::zimaos::READ_GPT) => {
+            ExitCode::from(bko_holt::zimaos::read_gpt_main(&args[1..]))
+        }
         Some("rawpart-stage") => ExitCode::from(bko_holt::rawpart::main(&args[1..])),
         Some("write-table") => ExitCode::from(bko_holt::load::writetable::main(&args[1..])),
         Some("rewrite") => ExitCode::from(bko_holt::load::rewrite::main(&args[1..])),
@@ -225,6 +297,9 @@ fn main() -> ExitCode {
         // btrfs that isn't mounted (a dump's mount hint names it; README.md).
         // It writes no disk.
         Some("ro-mount") => ExitCode::from(bko_holt::rolog::main(&args[1..])),
+        // Nor here: load's boot stage's key steps (keylink.rs): a key file
+        // of the restored tree as the restored system reads it.  Reads only.
+        Some("key-path") => ExitCode::from(bko_holt::keylink::main(&args[1..])),
         Some("-h" | "--help") => {
             print!("{USAGE}");
             ExitCode::SUCCESS
@@ -296,6 +371,9 @@ fn dump(args: &[String]) -> ExitCode {
         eprintln!("{line}");
         return ExitCode::from(2);
     }
+    // cryptsetup's children hold keys, and a LUKS header's copy is in memory
+    // (lukscopy.rs).
+    bko_holt::sys::no_core_dumps();
     let mut compact = false;
     let mut sysroot: Option<String> = None;
     let mut disks: Vec<String> = Vec::new();
@@ -356,91 +434,52 @@ fn dump(args: &[String]) -> ExitCode {
             }
         }
     }
-    if keyboard_desktop && !disks.is_empty() {
-        // The systems --disk describes get no keyboard section.
-        eprintln!("bko-holt dump: --keyboard-desktop doesn't go with --disk\n\n{DUMP_USAGE}");
-        return ExitCode::from(2);
-    }
-    let sys = match sysroot {
-        Some(d) => {
-            if !std::path::Path::new(&d).is_dir() {
-                eprintln!("bko-holt dump: --sysroot {d}: not a directory");
-                return ExitCode::from(2);
-            }
-            Sys::new(
-                d,
-                Box::new(FakeRunner::default()),
-                bko_holt::sys::euid() == 0,
-            )
+    let req = bko_holt::DumpRequest {
+        compact,
+        sysroot,
+        disks,
+        only,
+        exclude,
+        luks,
+        keyboard_desktop,
+    };
+    // The whole dump but the parsing above and the write below
+    // (bko_holt::dump_layout, which bko-backup runs in-process too).
+    let mut warned = Vec::new();
+    let result = bko_holt::dump_layout_warned(&req, &mut warned);
+    // Also in the layout's "warnings": a person who runs dump sees them here,
+    // and a refused dump has no layout.
+    let warnings = || {
+        for w in &warned {
+            let w: String = bko_holt::redact::scrub_recovery_keys(w)
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            // The layout is written: a closed standard error is no failure.
+            let _ = writeln!(std::io::stderr(), "bko-holt dump: warning: {w}");
         }
-        // Chrooted into a system `bko-holt source open` mounted (the
-        // stick's dump), the dump reads from the disks what the stick's own
-        // boot would show; on the running system this is None.
-        None => Sys::host().with_source(bko_holt::source::chrooted_source()),
-    }
-    .with_keyboard_desktop(keyboard_desktop);
-    if !disks.is_empty() {
-        for (flag, l) in [("--only-disk", &only), ("--exclude-disk", &exclude)] {
-            if !l.is_empty() {
-                eprintln!("bko-holt dump: {flag} and --disk don't go together\n\n{DUMP_USAGE}");
-                return ExitCode::from(2);
+    };
+    let text = match result {
+        Ok(t) => t,
+        Err(e) => {
+            warnings();
+            bko_holt::sys::end_if_stopped(&format!("bko-holt dump: {}", e.message));
+            if e.usage {
+                eprintln!("bko-holt dump: {}\n\n{DUMP_USAGE}", e.message);
+            } else {
+                eprintln!("bko-holt dump: {}", e.message);
             }
-        }
-    }
-    // Every form of a disk's name as its kernel name, the exclusions as
-    // what's kept, and a disk the system needs refused (bko_holt::choose_disks).
-    let chosen = match bko_holt::choose_disks(&sys, &only, &exclude) {
-        Ok(o) => o,
-        Err((code, e)) => {
-            eprintln!("bko-holt dump: {e}");
-            if code == 3 {
+            if e.report_hint {
                 eprint!("{}", report_hint());
             }
-            return ExitCode::from(code);
+            return ExitCode::from(e.code);
         }
     };
-    if !disks.is_empty() && (!luks.keep.is_empty() || luks.dir.is_some()) {
-        eprintln!(
-            "bko-holt dump: --keep-luks-header and --luks-header-dir don't go with --disk\n\n{DUMP_USAGE}"
-        );
-        return ExitCode::from(2);
-    }
-    let result = if disks.is_empty() {
-        bko_holt::dump_with(&sys, &chosen, &luks)
-    } else {
-        bko_holt::other::offline::report(&sys, &disks, &bko_holt::timestamp())
-    };
-    let report = match result {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("bko-holt dump: {e}");
-            eprint!("{}", report_hint());
-            return ExitCode::from(3);
-        }
-    };
-    let text = if compact {
-        report.compact() + "\n"
-    } else {
-        report.pretty()
-    };
-    // Never a recovery key, whatever a file the dump read held.
-    let text = bko_holt::redact::scrub_recovery_keys(&text);
-    if text.len() as u64 > bko_holt::LAYOUT_MAX {
-        eprintln!(
-            "bko-holt dump: the layout is {} bytes, more than load reads ({}): not written",
-            text.len(),
-            bko_holt::LAYOUT_MAX
-        );
-        eprint!("{}", report_hint());
-        return ExitCode::from(3);
-    }
     let mut out = std::io::stdout().lock();
-    if out
-        .write_all(text.as_bytes())
-        .and_then(|()| out.flush())
-        .is_err()
-    {
+    if let Err(e) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        print::keep(e); // told by main
         return ExitCode::from(1);
     }
+    warnings();
     ExitCode::SUCCESS
 }

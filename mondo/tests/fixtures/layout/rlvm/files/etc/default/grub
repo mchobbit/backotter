@@ -1,0 +1,9 @@
+GRUB_TIMEOUT=5
+GRUB_DISTRIBUTOR="$(sed 's, release .*$,,g' /etc/system-release)"
+GRUB_DEFAULT=saved
+GRUB_DISABLE_SUBMENU=true
+GRUB_TERMINAL="serial console"
+GRUB_SERIAL_COMMAND="serial --speed=115200"
+GRUB_CMDLINE_LINUX="console=tty0 crashkernel=2G-64G:256M,64G-:512M resume=UUID=b045d99f-7cde-44c8-a429-cfdb710efa38 rd.lvm.lv=rl_rocky10-lvm/root rd.lvm.lv=rl_rocky10-lvm/swap console=ttyS0,115200n8"
+GRUB_DISABLE_RECOVERY="true"
+GRUB_ENABLE_BLSCFG=true

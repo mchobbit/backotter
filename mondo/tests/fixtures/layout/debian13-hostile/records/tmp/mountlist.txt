@@ -1,0 +1,6 @@
+/dev/mapper/vda2_crypt / ext4 6289408 af5646b7-63fd-4e1d-949b-54e5169dd1f4
+/dev/vda1 /boot/efi vfat 262144 7F1F-071B
+/dev/vda3 /data ext4 524288 14022435-124c-4d84-b24e-6dfe2df74681
+/dev/vda4 /srv/a ext4 327680 387f1812-9959-478a-9585-e5091ec30d25
+/dev/vda5 /srv/b xfs 327680 2f1264fb-9233-45cc-bf60-3188a85138eb
+/dev/vda6 swap swap 524284 07086dd4-3c82-483d-a409-c19be5e3bcf0

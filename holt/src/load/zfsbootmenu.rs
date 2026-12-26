@@ -24,8 +24,9 @@
 //! Also here, for any ZFS encryption root, not `ZFSBootMenu`'s only: a key
 //! file inside the restored tree (keylocation=file:///etc/zfs/zroot.key on
 //! a dataset of the pool), whose content --key-file gave; after the restore
-//! the restored file must be that key, or the initramfs would carry one
-//! that doesn't open the pool.
+//! the restored file, a link on its path followed inside the target
+//! (`bko-holt key-path`), must be that key, or the initramfs would carry
+//! one that doesn't open the pool.
 
 use super::commands::{Builder, Cmd};
 use super::shell_quote;
@@ -35,7 +36,8 @@ fn s(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_string)
 }
 
-/// The shell test that key file RESTORED holds the key in file KEY, else
+/// The shell test that key file R holds the key in file K (shell words:
+/// quoted already, or a variable, `zfs_key_file_checks`' `"$k"`), else
 /// MSG on stderr and exit 1.  A raw key (RAW) is read whole, 32 bytes, so
 /// it must be the same byte for byte.  A passphrase or hex key is read by
 /// libzfs's `get_key_material_raw` (`lib/libzfs/libzfs_crypto.c`, `OpenZFS`
@@ -43,8 +45,7 @@ fn s(v: &Value, k: &str) -> Option<String> {
 /// ("\r" stays): so the two files may also differ by one '\n' at the end of
 /// either (a key file written by `echo PASSPHRASE >`, as the `ZFSBootMenu`
 /// guide has it).  Any other difference fails.
-pub(crate) fn key_file_check(key: &str, restored: &str, raw: bool, msg: &str) -> String {
-    let (k, r) = (shell_quote(key), shell_quote(restored));
+fn key_file_check(k: &str, r: &str, raw: bool, msg: &str) -> String {
     let same = if raw {
         format!("cmp -s {k} {r}")
     } else {
@@ -82,7 +83,8 @@ impl Builder<'_> {
 
     /// The boot stage's check of each encryption root whose key file is in
     /// the restored tree and whose key --key-file gave: the restored file
-    /// is that key under the target T, byte for byte but for the one
+    /// (resolved inside the target T by `bko-holt key-path`; a refusal
+    /// fails the step) is that key, byte for byte but for the one
     /// newline at the end libzfs drops from a passphrase or hex key
     /// (`key_file_check`).  The restored file is never rewritten.
     pub(crate) fn zfs_key_file_checks(&self, t: &str) -> Vec<Cmd> {
@@ -100,12 +102,29 @@ impl Builder<'_> {
                 "ZFS encryption root {name}: the restored {path} is not the key --key-file {name}={key} gave, so the initramfs would carry a key that does not open the pool; give the key the source kept there"
             );
             let raw = s(ds, "keyformat").as_deref() == Some("raw");
+            // PATH as the restored system reads it (its initramfs, a
+            // chroot at T's root): resolved inside T (`bko-holt key-path`,
+            // docs/design/geli-zfs-key-link.md), never followed in the
+            // rescue system, where an absolute link or `..` past / would
+            // compare the rescuer's file.  A refusal fails the step: the
+            // restored file can't be shown to be the key.
+            let refused = format!(
+                "ZFS encryption root {name}: bko-holt key-path refused the restored key file {path} (above), so it can't be checked against the key --key-file {name}={key} gave, and the initramfs may carry no key that opens the pool. Nothing was changed: the pool opens with that key. To go on, put {path} (or the file a symbolic link on its path leads to, on a filesystem the restore brings back) back in the restored tree as the source had it, and run the boot stage again"
+            );
+            let failed = format!(
+                "ZFS encryption root {name}: bko-holt key-path (BKO_HOLT, else the bko-holt on PATH) could not be run, so the restored key file {path} was not checked; exit status"
+            );
+            let script = format!(
+                "k=$({}) || {{ s=$?; case $s in {}|{}) echo {} >&2 ;; *) echo {} \"$s\" >&2 ;; esac; exit $s; }}; {}",
+                crate::keylink::call(t, &path, false, crate::keylink::Why::Stderr),
+                crate::keylink::REFUSED,
+                crate::keylink::REFUSED_LINK,
+                shell_quote(&refused),
+                shell_quote(&failed),
+                key_file_check(&shell_quote(key), crate::keylink::VAR, raw, &msg),
+            );
             out.push(
-                Cmd::new(&[
-                    "sh",
-                    "-c",
-                    &key_file_check(key, &format!("{t}{path}"), raw, &msg),
-                ])
+                Cmd::new(&["sh", "-c", &script])
                 .why(format!(
                     "{name}: the restored key file {path} must be the key it was made with"
                 )),
@@ -286,8 +305,8 @@ mod tests {
             let o = std::process::Command::new("sh")
                 .arg("-c")
                 .arg(key_file_check(
-                    k.to_str().unwrap(),
-                    r.to_str().unwrap(),
+                    &crate::load::shell_quote(k.to_str().unwrap()),
+                    &crate::load::shell_quote(r.to_str().unwrap()),
                     raw,
                     "zroot: not the key",
                 ))

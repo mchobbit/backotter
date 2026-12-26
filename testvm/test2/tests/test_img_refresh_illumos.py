@@ -209,7 +209,7 @@ echo "make-img-bsd t=$t parent=$parent tp=$BKO_TREE_PARENT" >>"$CALLS"
 h() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1 || shasum -a 256 "$1" | cut -d' ' -f1; }
 id=$(python3 -c 'import uuid; print(uuid.uuid4())')
 ids() {
-    for f in "$BKO_BIN/illumos/restic-bko" "$BKO_BIN/illumos/rustic-bko" "$BKO_HOLT_BIN/illumos/bko-holt"; do
+    for f in "$BKO_BIN/illumos/restic-bko" "$BKO_BIN/illumos/rustic-bko" "$BKO_HOLT_BIN/illumos/bko-holt" "$BKO_RESCUE_BIN/illumos/bko-rescue"; do
         [ -f "$f" ] && printf 'archive\t/usr/local/bin/%s\tf\t0755\t0:0\t1\t%s\t-\n' "${f##*/}" "$(h "$f")"
     done
     for x in archive stick; do printf '%s\t/.disk/backotter.json\tf\t0444\t0:0\t9\t%s\t-\n' $x "$id"; done
@@ -268,9 +268,9 @@ class IllumosImgOne(TB.NetbsdImgOne):
         self.assertEqual((p["mode"], p["parent"]["test_sha256"]), ("refresh", a["test"]["sha256"]))
         self.assertEqual(p["base"]["os_manifest"], a["base"]["os_manifest"])
         self.assertIn("refresh check: release:", res)
-        self.assertEqual(rd(self.calls).splitlines()[-2:],
-                         [f"make-img-bsd t=0 parent={pd}/{a['release']['file']} tp={pd}/os-tree.txt",
-                          f"make-img-bsd t=1 parent={pd}/{a['test']['file']} tp={pd}/test/os-tree.txt"])
+        self.assertEqual(rd(self.calls).splitlines()[1:],
+                         [f"make-img-bsd t=0 parent={pd}/{a['release']['file']} tp={pd}/os-tree.txt"])
+        self.assertEqual((p["pair"]["test_sha256"], p["pair"]["differs"]), (p["release"]["sha256"], []))
 
     def test_an_extra_change_is_refused_as_c2(self):
         a = self.full()

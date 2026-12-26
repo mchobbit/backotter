@@ -1,0 +1,712 @@
+//! ZFS snapshots (docs/design/bko-backup.md, "Consistency model"): which
+//! datasets a run snapshots, listed from the tree and the machine's facts
+//! before anything is made.  Pure; `zfs_live.rs` makes them.
+//!
+//! - Per pool, one `zfs snapshot DS@bko-backup-<stamp> ...` naming every
+//!   dataset of the tree on it (atomic across them): each entry the system
+//!   mounts read-write, and each `canmount=on` dataset nothing mounts
+//!   (coverage.rs's `Origin::Unmounted`), which BB5 mounted read-only
+//!   live: while that mount lasted the system couldn't mount the dataset
+//!   itself (one superblock per dataset: EBUSY), so it is read from its
+//!   snapshot instead and the system may mount it during the run.
+//! - Read live instead, said (open question 17): every dataset of a pool
+//!   with more than `DATASETS_MAX` in the tree (Docker's zfs driver's
+//!   layers, each a mount of its own while its container runs), or under
+//!   `zfs_free_pct` free (`zpool list`'s free of its size); a dataset
+//!   whose `quota`, its own or an ancestor's, has less than
+//!   `quota_left_pct` left (snapshots count against `quota`, not
+//!   `refquota`); one whose key isn't loaded (encrypted: snapshotted only
+//!   with its key loaded); one whose room or whose pool's couldn't be read;
+//!   one whose name `zfs_live.rs` would refuse (`refused`).
+//!   A dataset nothing mounts that is read live is mounted read-only as BB5
+//!   did (`quiescent`: the system can't mount it meanwhile), and said so.
+//! - A dataset the system mounts read-only (its superblock `ro`) is
+//!   `quiescent` (`snap::plan`, before this); a hint's (an inactive boot
+//!   environment) too.  A `mountpoint=legacy` dataset the system mounts
+//!   (fstab) is an entry as any other: a snapshot mounts as legacy ones do.
+//!   One nothing mounts isn't in the tree (coverage.rs, said there).
+
+use crate::tree::{Entry, Origin};
+use std::collections::BTreeMap;
+
+/// The most datasets of one pool a run snapshots (btrfs.rs's
+/// `SUBVOLS_MAX`, for the same reason).
+pub const DATASETS_MAX: usize = 1000;
+
+/// How many of a pool's paths a line names.
+const SHOWN_MAX: usize = 8;
+
+/// One dataset of a pool's snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ds {
+    /// Its path in the tree.
+    pub path: String,
+    pub dataset: String,
+    /// Nothing mounts it (`canmount=on`, coverage.rs): the system shows the
+    /// file system above at its path.
+    pub unmounted: bool,
+}
+
+/// One pool's snapshot: every dataset named in one `zfs snapshot`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolPlan {
+    pub pool: String,
+    /// In the tree's order.
+    pub datasets: Vec<Ds>,
+}
+
+impl PoolPlan {
+    /// The tree's paths it gives.
+    pub fn paths(&self) -> Vec<String> {
+        self.datasets.iter().map(|d| d.path.clone()).collect()
+    }
+
+    /// The datasets named, each once, in order.
+    pub fn names(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for d in &self.datasets {
+            if !out.contains(&d.dataset) {
+                out.push(d.dataset.clone());
+            }
+        }
+        out
+    }
+}
+
+/// A pool's room (`zpool list -Hp -o name,size,free`), bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolRoom {
+    pub size: u64,
+    pub free: u64,
+}
+
+/// What the machine tells of one dataset (`zfs get -Hp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DsFacts {
+    /// `used`: its own, its descendants' and its snapshots' bytes.
+    pub used: u64,
+    /// `quota`; 0: none.
+    pub quota: u64,
+    /// `keystatus` isn't `unavailable` (unencrypted: `-`).
+    pub key_loaded: bool,
+    /// `refreservation` (0: none) and `referenced`: a snapshot of a
+    /// dataset with a refreservation takes up to its referenced bytes (the
+    /// lesser) out of the pool's free space, to keep the reservation.
+    pub refreservation: u64,
+    pub referenced: u64,
+}
+
+impl DsFacts {
+    /// What its snapshot takes out of the pool's free space at once.
+    pub fn reserve(&self) -> u64 {
+        self.refreservation.min(self.referenced)
+    }
+}
+
+/// The ZFS facts a plan needs: each pool's room, each dataset's of the
+/// tree and of every dataset above one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Facts {
+    pub pools: BTreeMap<String, PoolRoom>,
+    pub datasets: BTreeMap<String, DsFacts>,
+    /// Pools read live, why (the sweep left a busy snapshot there).
+    pub held: BTreeMap<String, String>,
+}
+
+/// How one entry is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    /// In pool group K's snapshot (K: its index in `Planned::groups`).
+    Snapshot(usize),
+    /// Read live (a dataset nothing mounts: mounted read-only), why.
+    Live(String),
+}
+
+/// The ZFS part of a run's plan.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Planned {
+    pub groups: Vec<PoolPlan>,
+    /// Per tree path.
+    pub reads: BTreeMap<String, Decision>,
+    pub said: Vec<String>,
+}
+
+/// PATHS as a line names them: the first `SHOWN_MAX`, and how many more.
+pub fn shown(paths: &[String]) -> String {
+    let mut out = paths
+        .iter()
+        .take(SHOWN_MAX)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if paths.len() > SHOWN_MAX {
+        use std::fmt::Write;
+        let _ = write!(out, " and {} more", paths.len() - SHOWN_MAX);
+    }
+    out
+}
+
+/// DS and every dataset above it, DS first.
+pub fn lineage(ds: &str) -> Vec<String> {
+    let mut out = vec![ds.to_string()];
+    let mut cur = ds;
+    while let Some((up, _)) = cur.rsplit_once('/') {
+        out.push(up.to_string());
+        cur = up;
+    }
+    out
+}
+
+/// The datasets whose facts a plan of ENTRIES needs: each zfs entry's
+/// (the system's mounts and the datasets nothing mounts), and every
+/// dataset above one, each once, sorted.
+pub fn wanted(entries: &[Entry]) -> Vec<String> {
+    let mut out = std::collections::BTreeSet::new();
+    for e in entries {
+        if e.fstype == "zfs" && matches!(e.origin, Origin::Live { .. } | Origin::Unmounted(_)) {
+            out.extend(lineage(&e.source));
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// The pools of `wanted`'s datasets.
+pub fn pools(datasets: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = datasets
+        .iter()
+        .map(|d| crate::tree::sources::pool_of(d).to_string())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// `zpool list -Hp -o name,size,free`'s OUT.
+pub fn parse_pools(out: &str) -> BTreeMap<String, PoolRoom> {
+    out.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            let [name, size, free] = f.as_slice() else {
+                return None;
+            };
+            Some((
+                (*name).to_string(),
+                PoolRoom {
+                    size: size.trim().parse().ok()?,
+                    free: free.trim().parse().ok()?,
+                },
+            ))
+        })
+        .filter(|(_, r)| r.size > 0)
+        .collect()
+}
+
+/// `zfs get -Hp -o name,property,value GET_PROPS`'s OUT: the datasets it
+/// gave every property of (`refreservation` and `referenced`: 0 when not
+/// given).
+pub fn parse_get(out: &str) -> BTreeMap<String, DsFacts> {
+    let mut props: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for l in out.lines() {
+        let f: Vec<&str> = l.split('\t').collect();
+        if let [name, prop, value] = f.as_slice() {
+            props
+                .entry((*name).to_string())
+                .or_default()
+                .insert((*prop).to_string(), value.trim().to_string());
+        }
+    }
+    props
+        .into_iter()
+        .filter_map(|(name, p)| {
+            let num = |k: &str| -> Option<u64> {
+                match p.get(k)?.as_str() {
+                    "-" | "none" => Some(0),
+                    v => v.parse().ok(),
+                }
+            };
+            let key = p.get("keystatus")?;
+            Some((
+                name,
+                DsFacts {
+                    used: num("used")?,
+                    quota: num("quota")?,
+                    key_loaded: key != "unavailable",
+                    refreservation: num("refreservation").unwrap_or(0),
+                    referenced: num("referenced").unwrap_or(0),
+                },
+            ))
+        })
+        .collect()
+}
+
+/// The properties `parse_get` reads.
+pub const GET_PROPS: &str = "used,quota,keystatus,refreservation,referenced";
+
+/// Whether R leaves at least PCT percent of the pool free.
+pub fn pool_room_ok(r: &PoolRoom, pct: u64) -> bool {
+    u128::from(r.free) * 100 >= u128::from(r.size) * u128::from(pct)
+}
+
+/// Whether a QUOTA with USED bytes of it used has at least PCT percent
+/// left (no quota: yes).
+pub fn quota_ok(used: u64, quota: u64, pct: u64) -> bool {
+    quota == 0
+        || u128::from(quota.saturating_sub(used)) * 100 >= u128::from(quota) * u128::from(pct)
+}
+
+/// Whether DS is a plain dataset name `zfs` won't take for an option or a
+/// snapshot.  ZFS allows spaces in it, at its start and end too.
+pub fn plain(ds: &str) -> bool {
+    !ds.is_empty()
+        && !ds.starts_with(['-', '/'])
+        && !ds.ends_with('/')
+        && !ds.contains(['@', '#', '\0', '\n', '\t'])
+        && !ds.split('/').any(|c| c.is_empty() || c == "." || c == "..")
+}
+
+/// The longest name ZFS takes (a snapshot's with its dataset's), bytes.
+const NAME_MAX: usize = 255;
+
+/// Why `zfs_live.rs` makes no snapshot of a dataset named DS, or None: the
+/// plan reads such a one live, or its name would fail every run.
+pub fn refused(ds: &str) -> Option<&'static str> {
+    // As long as a run's name gets (its stamp, maybe `-N`).
+    let snap = crate::sweep::snap_name("20261216-101500-99");
+    if !plain(ds) {
+        Some("its name isn't one `zfs` can be given")
+    } else if ds.len() + "@".len() + snap.len() > NAME_MAX {
+        Some("its name is too long for a snapshot of it (ZFS takes 255 bytes)")
+    } else {
+        None
+    }
+}
+
+/// Why dataset DS can't be snapshotted, or None.
+fn blocked(ds: &str, facts: &Facts, quota_pct: u64) -> Option<String> {
+    if let Some(why) = refused(ds) {
+        return Some(why.into());
+    }
+    let Some(own) = facts.datasets.get(ds) else {
+        return Some("its room couldn't be read".into());
+    };
+    if !own.key_loaded {
+        return Some("it is encrypted and its key isn't loaded".into());
+    }
+    for a in lineage(ds) {
+        let Some(f) = facts.datasets.get(&a) else {
+            return Some(format!("the room of {a}, above it, couldn't be read"));
+        };
+        if !quota_ok(f.used, f.quota, quota_pct) {
+            let whose = if a == ds {
+                "its quota".to_string()
+            } else {
+                format!("the quota of {a}, above it,")
+            };
+            return Some(format!(
+                "{whose} has less than {quota_pct}% left ({} of {} bytes used; a snapshot counts against it)",
+                f.used, f.quota
+            ));
+        }
+    }
+    None
+}
+
+/// The ZFS reading of ENTRIES (the tree's zfs entries that could be
+/// snapshotted: the system's read-write mounts and the datasets nothing
+/// mounts, in the tree's order), from FACTS and the margins.
+pub fn plan(entries: &[&Entry], facts: &Facts, free_pct: u64, quota_pct: u64) -> Planned {
+    let mut out = Planned::default();
+    let mut by_pool: BTreeMap<String, Vec<&Entry>> = BTreeMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for e in entries {
+        let pool = crate::tree::sources::pool_of(&e.source).to_string();
+        if !by_pool.contains_key(&pool) {
+            order.push(pool.clone());
+        }
+        by_pool.entry(pool).or_default().push(e);
+    }
+    for pool in order {
+        let es = &by_pool[&pool];
+        let shown_paths = shown(&es.iter().map(|e| e.path.clone()).collect::<Vec<_>>());
+        let pool_why = match facts.pools.get(&pool) {
+            _ if facts.held.contains_key(&pool) => facts.held.get(&pool).cloned(),
+            _ if es.len() > DATASETS_MAX => Some(format!(
+                "more than {DATASETS_MAX} of its datasets are in the tree ({})",
+                es.len()
+            )),
+            None => Some("the pool's room couldn't be read".to_string()),
+            Some(r) if !pool_room_ok(r, free_pct) => Some(format!(
+                "less than {free_pct}% of the pool is free ({} of {} bytes)",
+                r.free, r.size
+            )),
+            Some(_) => None,
+        };
+        if let Some(why) = &pool_why {
+            out.said
+                .push(format!("ZFS pool {pool} ({shown_paths}): read live: {why}"));
+        }
+        let mut group = PoolPlan {
+            pool: pool.clone(),
+            datasets: Vec::new(),
+        };
+        let k = out.groups.len();
+        // The pool's free space less what the refreservations of the
+        // datasets snapshotted so far take.
+        let mut free = facts.pools.get(&pool).map_or(0, |r| r.free);
+        let size = facts.pools.get(&pool).map_or(0, |r| r.size);
+        let mut reserved: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for e in es {
+            let unmounted = matches!(e.origin, Origin::Unmounted(_));
+            let why = pool_why.clone().or_else(|| {
+                let w = blocked(&e.source, facts, quota_pct).or_else(|| {
+                    let r = facts.datasets.get(&e.source).map_or(0, DsFacts::reserve);
+                    if r == 0 || reserved.contains(e.source.as_str()) {
+                        return None;
+                    }
+                    let left = free.saturating_sub(r);
+                    if pool_room_ok(&PoolRoom { size, free: left }, free_pct) {
+                        free = left;
+                        reserved.insert(&e.source);
+                        None
+                    } else {
+                        Some(format!(
+                            "its refreservation would take {r} bytes of the pool's free space at its snapshot, leaving {left} of {size} bytes (less than {free_pct}%)"
+                        ))
+                    }
+                });
+                if let Some(w) = &w {
+                    out.said.push(format!(
+                        "ZFS dataset {} ({}): read live: {w}",
+                        e.source, e.path
+                    ));
+                }
+                w
+            });
+            if let Some(w) = why {
+                if unmounted {
+                    out.said.push(format!(
+                        "ZFS dataset {} ({}), which nothing mounts, is mounted read-only for the backup instead of its snapshot: until the run ends, the system can't mount it itself",
+                        e.source, e.path
+                    ));
+                }
+                out.reads.insert(e.path.clone(), Decision::Live(w));
+            } else {
+                group.datasets.push(Ds {
+                    path: e.path.clone(),
+                    dataset: e.source.clone(),
+                    unmounted,
+                });
+                out.reads.insert(e.path.clone(), Decision::Snapshot(k));
+            }
+        }
+        if !group.datasets.is_empty() {
+            out.groups.push(group);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree::Hint;
+
+    fn entry(path: &str, ds: &str, unmounted: bool) -> Entry {
+        Entry {
+            path: path.into(),
+            fstype: "zfs".into(),
+            source: ds.into(),
+            device: None,
+            subvol: None,
+            origin: if unmounted {
+                Origin::Unmounted(Hint {
+                    device: ds.into(),
+                    fstype: "zfs".into(),
+                    options: "ro,zfsutil,nodev,nosuid,noexec".into(),
+                    command: None,
+                })
+            } else {
+                Origin::Live { from: path.into() }
+            },
+        }
+    }
+
+    fn ds(used: u64, quota: u64) -> DsFacts {
+        DsFacts {
+            used,
+            quota,
+            key_loaded: true,
+            refreservation: 0,
+            referenced: used,
+        }
+    }
+
+    fn facts() -> Facts {
+        Facts {
+            pools: [
+                (
+                    "rpool".to_string(),
+                    PoolRoom {
+                        size: 1000,
+                        free: 500,
+                    },
+                ),
+                (
+                    "tank".to_string(),
+                    PoolRoom {
+                        size: 1000,
+                        free: 99,
+                    },
+                ),
+            ]
+            .into(),
+            datasets: [
+                ("rpool", ds(500, 0)),
+                ("rpool/ROOT", ds(300, 0)),
+                ("rpool/ROOT/ubuntu", ds(300, 0)),
+                ("rpool/home", ds(95, 100)),
+                ("rpool/home/m", ds(10, 0)),
+                ("rpool/data", ds(10, 0)),
+                ("rpool/srv", ds(80, 100)),
+                ("tank", ds(900, 0)),
+                ("tank/media", ds(900, 0)),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+            held: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn names_and_lineage() {
+        assert_eq!(lineage("a/b/c"), ["a/b/c", "a/b", "a"]);
+        assert_eq!(lineage("a"), ["a"]);
+        let es = [
+            entry("/", "rpool/ROOT/ubuntu", false),
+            entry("/data", "rpool/data", true),
+            Entry {
+                origin: Origin::Hint(Hint {
+                    device: "rpool/ROOT/old".into(),
+                    fstype: "zfs".into(),
+                    options: "ro,zfsutil".into(),
+                    command: None,
+                }),
+                ..entry("/run/bko-be/old", "rpool/ROOT/old", false)
+            },
+            Entry {
+                fstype: "vfat".into(),
+                ..entry("/boot/efi", "/dev/vda1", false)
+            },
+        ];
+        let w = wanted(&es);
+        assert_eq!(
+            w,
+            ["rpool", "rpool/ROOT", "rpool/ROOT/ubuntu", "rpool/data"]
+        );
+        assert_eq!(pools(&w), ["rpool"]);
+    }
+
+    #[test]
+    fn parsed() {
+        let p = parse_pools("rpool\t1000\t500\nbad line\ntank\t0\t0\n");
+        assert_eq!(p.len(), 1);
+        assert_eq!(p["rpool"].free, 500);
+        // A name may hold spaces, at its end too.
+        let p = parse_pools("My Pool \t1000\t500\n");
+        assert_eq!(p["My Pool "].size, 1000);
+        let g = parse_get(
+            "rpool\tused\t500\nrpool\tquota\t0\nrpool\tkeystatus\t-\n\
+             rpool/enc\tused\t10\nrpool/enc\tquota\t100\nrpool/enc\tkeystatus\tunavailable\n\
+             rpool/half\tused\t10\n",
+        );
+        assert_eq!(g.len(), 2, "{g:?}");
+        assert!(g["rpool"].key_loaded && g["rpool"].quota == 0);
+        assert!(!g["rpool/enc"].key_loaded && g["rpool/enc"].quota == 100);
+        assert_eq!(g["rpool"].reserve(), 0);
+        let g = parse_get(
+            "v\tused\t9\nv\tquota\t0\nv\tkeystatus\t-\nv\trefreservation\t50\nv\treferenced\t20\n",
+        );
+        assert_eq!((g["v"].refreservation, g["v"].referenced), (50, 20));
+        assert_eq!(g["v"].reserve(), 20);
+    }
+
+    #[test]
+    fn plain_names() {
+        for d in [
+            "rpool",
+            "rpool/ROOT/ubuntu_abc",
+            "tank/a.b-c:d",
+            "tank/My Data",
+            "tank/ odd ",
+        ] {
+            assert!(plain(d), "{d:?}");
+        }
+        for d in ["", "-o", "/x", "a/", "a//b", "a@s", "a#b", "a/../b"] {
+            assert!(!plain(d), "{d:?}");
+        }
+    }
+
+    /// A dataset with spaces in its name is snapshotted as any other; one
+    /// the maker would refuse (its name too long for a snapshot's) is read
+    /// live, said, and the pool's others are snapshotted.
+    #[test]
+    fn read_live_by_name() {
+        let fits = format!("rpool/{}", "x".repeat(219));
+        let long = format!("rpool/{}", "x".repeat(220));
+        let es = [
+            entry("/", "rpool/ROOT/ubuntu", false),
+            entry("/My Data", "rpool/My Data", false),
+            entry("/fits", &fits, false),
+            entry("/long", &long, false),
+            entry("/odd", "rpool/ odd ", false),
+        ];
+        let refs: Vec<&Entry> = es.iter().collect();
+        let mut f = facts();
+        for d in ["rpool/My Data", &fits, &long, "rpool/ odd "] {
+            f.datasets.insert(d.to_string(), ds(10, 0));
+        }
+        let p = plan(&refs, &f, 10, 10);
+        assert_eq!(
+            p.groups[0].names(),
+            ["rpool/ROOT/ubuntu", "rpool/My Data", &fits, "rpool/ odd "]
+        );
+        assert_eq!(
+            p.said,
+            [format!(
+                "ZFS dataset {long} (/long): read live: its name is too long for a snapshot of it (ZFS takes 255 bytes)"
+            )]
+        );
+        let snap = crate::sweep::snap_name("20261216-101500-99");
+        assert_eq!(format!("{fits}@{snap}").len(), 255);
+        assert!(p.groups[0].names().iter().all(|d| refused(d).is_none()));
+        assert!(refused(&long).is_some() && refused("a@b").is_some());
+    }
+
+    #[test]
+    fn room_rules() {
+        assert!(pool_room_ok(
+            &PoolRoom {
+                size: 100,
+                free: 10
+            },
+            10
+        ));
+        assert!(!pool_room_ok(&PoolRoom { size: 100, free: 9 }, 10));
+        assert!(quota_ok(1000, 0, 10));
+        assert!(quota_ok(90, 100, 10));
+        assert!(!quota_ok(91, 100, 10));
+        assert!(!quota_ok(120, 100, 10));
+    }
+
+    /// One snapshot per pool naming its datasets; a pool short of room, a
+    /// quota near full (its own, an ancestor's), a locked key and unknown
+    /// room each read live, said; a dataset nothing mounts in the
+    /// snapshot, or (read live) mounted read-only and said.
+    #[test]
+    fn planned() {
+        let es = [
+            entry("/", "rpool/ROOT/ubuntu", false),
+            entry("/data", "rpool/data", true),
+            entry("/home", "rpool/home", false),
+            entry("/home/m", "rpool/home/m", false),
+            entry("/media", "tank/media", false),
+            entry("/srv", "rpool/srv", false),
+            entry("/srv/x", "rpool/srv/x", true),
+        ];
+        let refs: Vec<&Entry> = es.iter().collect();
+        let p = plan(&refs, &facts(), 10, 10);
+        assert_eq!(p.groups.len(), 1, "{p:?}");
+        let g = &p.groups[0];
+        assert_eq!(g.pool, "rpool");
+        assert_eq!(g.paths(), ["/", "/data", "/srv"]);
+        assert_eq!(g.names(), ["rpool/ROOT/ubuntu", "rpool/data", "rpool/srv"]);
+        assert!(g.datasets[1].unmounted && !g.datasets[0].unmounted);
+        assert_eq!(p.reads["/"], Decision::Snapshot(0));
+        for path in ["/home", "/home/m", "/media", "/srv/x"] {
+            assert!(
+                matches!(p.reads[path], Decision::Live(_)),
+                "{path}: {:?}",
+                p.reads[path]
+            );
+        }
+        let said = p.said.join("\n");
+        assert!(
+            said.contains("ZFS dataset rpool/home (/home): read live: its quota has less than 10% left (95 of 100 bytes used"),
+            "{said}"
+        );
+        assert!(
+            said.contains("ZFS dataset rpool/home/m (/home/m): read live: the quota of rpool/home, above it, has less than 10% left"),
+            "{said}"
+        );
+        assert!(
+            said.contains("ZFS pool tank (/media): read live: less than 10% of the pool is free (99 of 1000 bytes)"),
+            "{said}"
+        );
+        assert!(
+            said.contains("ZFS dataset rpool/srv/x (/srv/x): read live: its room couldn't be read"),
+            "{said}"
+        );
+        assert!(
+            said.contains("ZFS dataset rpool/srv/x (/srv/x), which nothing mounts, is mounted read-only for the backup instead of its snapshot"),
+            "{said}"
+        );
+        // Over DATASETS_MAX of a pool: the pool read live.
+        let many: Vec<Entry> = (0..=DATASETS_MAX)
+            .map(|n| entry(&format!("/d/{n}"), &format!("rpool/d/{n}"), false))
+            .collect();
+        let refs2: Vec<&Entry> = many.iter().collect();
+        let p2 = plan(&refs2, &facts(), 10, 10);
+        assert!(p2.groups.is_empty());
+        assert!(
+            p2.said[0]
+                .ends_with("read live: more than 1000 of its datasets are in the tree (1001)"),
+            "{}",
+            &p2.said[0][p2.said[0].len() - 80..]
+        );
+        // Refreservations: each snapshot takes up to its referenced bytes
+        // out of the pool's 500 free; the one that would leave under 10%
+        // (100 of 1000) is read live, said.
+        let mut f = facts();
+        for (d, r) in [("rpool/ROOT/ubuntu", 300), ("rpool/data", 300)] {
+            let x = f.datasets.get_mut(d).unwrap();
+            x.refreservation = 1000;
+            x.referenced = r;
+        }
+        let p = plan(&refs[..2], &f, 10, 10);
+        assert_eq!(p.groups[0].paths(), ["/"], "{:?}", p.said);
+        assert!(
+            p.said.iter().any(|s| s.starts_with("ZFS dataset rpool/data (/data): read live: its refreservation would take 300 bytes of the pool's free space at its snapshot, leaving 0 of 1000 bytes")),
+            "{:?}",
+            p.said
+        );
+        // The sweep left a busy snapshot in the pool: read live.
+        let mut f = facts();
+        f.held.insert(
+            "rpool".into(),
+            "a run's leftover snapshot rpool/x@bko-backup-20261221-101500 is busy".into(),
+        );
+        let p = plan(&refs[..1], &f, 10, 10);
+        assert!(p.groups.is_empty());
+        assert!(
+            p.said[0].starts_with("ZFS pool rpool (/): read live: a run's leftover"),
+            "{:?}",
+            p.said
+        );
+        // A locked key; no facts at all.
+        let mut f = facts();
+        f.datasets.get_mut("rpool/data").unwrap().key_loaded = false;
+        let p = plan(&refs[..2], &f, 10, 10);
+        assert_eq!(p.groups[0].paths(), ["/"]);
+        assert!(p.said[0].ends_with("read live: it is encrypted and its key isn't loaded"));
+        let p = plan(&refs, &Facts::default(), 10, 10);
+        assert!(p.groups.is_empty());
+        assert!(
+            p.said
+                .iter()
+                .any(|s| s.starts_with("ZFS pool rpool (/, /data, /home, /home/m, /srv, /srv/x): read live: the pool's room couldn't be read")),
+            "{:?}",
+            p.said
+        );
+    }
+}

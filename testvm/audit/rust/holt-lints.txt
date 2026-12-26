@@ -44,6 +44,7 @@
 [parser-files]
 src/probe/*.rs
 src/parttable.rs
+src/lukscopy.rs
 src/luksheader.rs
 src/mdsb.rs
 src/bootcode.rs

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Rehearse gentoo-bootstrap.sh end to end in QEMU, as the Thinkpad (the
+# Rehearse gentoo-bootstrap.sh end to end in QEMU, as the A100 (the
 # Lenovo A100) will run it: the rescue stick installs Gentoo (systemd, LVM
 # on LUKS2, dracut, GRUB) onto a blank NVMe disk from a fake mybig512, then
 # BackShot1's family S (bs1-luks) makes it unlock from that drive.  On a KVM
@@ -14,7 +14,7 @@
 # WORK_DIR: the stick's copy (a fresh key added by stick/add-ssh-key.sh), a
 # 100 GiB sparse NVMe disk (serial BKOGENTOOTEST: the script's 64 GiB root
 # fits), a fake mybig512 (USB, GPT, one XFS partition labelled mybig512, as
-# the Thinkpad's), OVMF's variables (no Secure Boot), keys, console logs,
+# the A100's), OVMF's variables (no Secure Boot), keys, console logs,
 # QMP screendumps (screen-*.png).  8 GiB of RAM and 4 CPUs.  The passphrase
 # is a fresh one in keys/disk-passphrase (lower-case letters and digits, no
 # final newline, as BackShot1 keeps it, and as QEMU's sendkey can type).
@@ -23,7 +23,7 @@
 #   rescue        the stick, the blank disk and the drive.  The drive is
 #                 staged over SSH as mybig512 is (backshot1/gentoo/: the
 #                 script, bootstrap/gentoo.sh, the inputs; backshot1/keys/),
-#                 then the stick runs, as root, the Thinkpad's command line
+#                 then the stick runs, as root, the A100's command line
 #                 with the rehearsal's serial and host name:
 #                   gentoo-bootstrap.sh --detach BKOGENTOOTEST gentootest
 #                 (BKO_GENTOO_CMDLINE puts the kernel's log on the serial
@@ -99,7 +99,7 @@ PORT=${4:-2991}
 HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKOGENTOOTEST HOST=gentootest
-BIG=mybig512                    # bs1.conf's BACKUP_LABEL, as the Thinkpad's
+BIG=mybig512                    # bs1.conf's BACKUP_LABEL, as the A100's
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 G=$B/backshot1/gentoo
 die() { echo "gentoo-bootstrap-qemu: $*" >&2; exit 1; }
@@ -247,7 +247,7 @@ while [ ! -e "$3" ]; do
     sleep 0.2
 done
 SH
-# A failed earlier run's leftover, as on the Thinkpad after one: an NVRAM
+# A failed earlier run's leftover, as on the A100 after one: an NVRAM
 # entry (oldos) for a partition that run's wipe took away, whose GUID only
 # the drive's old-partuuids still has.
 put /dev/stdin /run/bko-seed-oldos.sh 755 <<'SH'
@@ -359,7 +359,7 @@ booted() {
     check "the firmware booted Boot$cur, \\EFI\\gentoo\\grubx64.efi" sh -c "grep -E '^Boot$cur' '$W/$n-facts.txt' | grep -qi 'EFI.gentoo.grubx64.efi'"
 }
 
-# BackShot1's family S, as on the Thinkpad.
+# BackShot1's family S, as on the A100.
 BS1=/mnt/bs1-backup/backshot1
 MOUNT_BIG="mkdir -p /mnt/bs1-backup; for i in \$(seq 15); do mount LABEL=$BIG /mnt/bs1-backup 2>/dev/null && break; sleep 2; done; mountpoint -q /mnt/bs1-backup"
 LUKS_FILES='sha256sum /etc/crypttab /etc/dracut.conf.d/* /boot/initramfs-*.img /etc/backshot1/luks-unlock /usr/local/lib/backshot1/* 2>&1'

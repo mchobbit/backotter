@@ -300,6 +300,7 @@ struct PollFd {
 const POLLIN: c_short = 1;
 pub const SIGHUP: c_int = 1;
 pub const SIGINT: c_int = 2;
+pub const SIGQUIT: c_int = 3;
 pub const SIGTERM: c_int = 15;
 pub const SIGKILL: c_int = 9;
 /// `pid_t`: an int in every family (the header test checks its size).
@@ -358,6 +359,8 @@ unsafe extern "C" {
     fn kill(pid: Pid, sig: c_int) -> c_int;
     fn ttyname(fd: c_int) -> *mut c_char;
     fn setsid() -> Pid;
+    fn getsid(pid: Pid) -> Pid;
+    fn dup2(from: c_int, to: c_int) -> c_int;
     // NetBSD renames statvfs for each layout of its struct (10's f_mntfromlabel).
     #[cfg_attr(target_os = "netbsd", link_name = "__statvfs90")]
     fn statvfs(path: *const c_char, buf: *mut StatvfsBuf) -> c_int;
@@ -384,7 +387,9 @@ const SYMS: &[(&str, &str)] = &[
     ("kill", "kill"),
     ("ttyname", "ttyname"),
     ("setsid", "setsid"),
+    ("getsid", "getsid"),
     ("statvfs", STATVFS_LINK),
+    ("dup2", "dup2"),
 ];
 
 /// Spare bytes after our termios, so a system struct bigger than ours
@@ -726,6 +731,23 @@ pub fn new_session(cmd: &mut std::process::Command) {
     }
 }
 
+/// Whether this process leads its session (getsid(0) is its own pid):
+/// then its exit is its terminal's hang-up, and on the BSDs and macOS a
+/// revoke of it (`tty::drain_if_leader`).
+pub fn session_leader() -> bool {
+    // SAFETY: getsid() takes any pid; 0 is the caller, which always exists.
+    let sid = unsafe { getsid(0) };
+    sid != -1 && u32::try_from(sid).ok() == Some(std::process::id())
+}
+
+/// `to` made a copy of `from` (dup2), closing what `to` was: `--ui=pipe`
+/// puts /dev/null on fd 0 and stderr on fd 1 once the protocol has fds
+/// of its own (pipe/wire.rs).  The copy isn't close-on-exec.
+pub fn dup_onto(from: c_int, to: c_int) -> io::Result<()> {
+    // SAFETY: dup2() takes any two ints; a bad fd is an EBADF error.
+    check(unsafe { dup2(from, to) })
+}
+
 /// Whether a process (or a zombie) `pid` is there: kill(pid, 0).
 pub fn exists(pid: u32) -> bool {
     match Pid::try_from(pid) {
@@ -882,6 +904,7 @@ pub fn abi_lines() -> Vec<String> {
     v.push(format!("const POLLIN {:#x}", POLLIN));
     v.push(format!("const SIGHUP {:#x}", SIGHUP));
     v.push(format!("const SIGINT {:#x}", SIGINT));
+    v.push(format!("const SIGQUIT {:#x}", SIGQUIT));
     v.push(format!("const SIGTERM {:#x}", SIGTERM));
     v.push(format!("const SIGKILL {:#x}", SIGKILL));
     v.push(format!("size pid_t {}", size_of::<Pid>()));
@@ -922,7 +945,7 @@ mod tests {
         keys.dedup();
         assert_eq!(keys.len(), v.len());
         assert!(v.iter().skip_while(|l| !l.starts_with("sym ")).all(|l| l.starts_with("sym ")));
-        assert_eq!(v.iter().filter(|l| l.starts_with("sym ")).count(), 10);
+        assert_eq!(v.iter().filter(|l| l.starts_with("sym ")).count(), 12);
     }
 
     #[cfg(target_os = "linux")]

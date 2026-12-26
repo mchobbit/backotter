@@ -5,6 +5,11 @@ R=~/ck/rustic
 export TZ=UTC0 RUSTIC_PASSWORD=stictest RUSTIC_REPOSITORY=$HOME/ck/repo RUSTIC_NO_PROGRESS=true
 ex() { echo "EXIT $1 $2" >>"$OUT/exits.txt"; }
 step() { echo "== $* ($(date +%T))"; }
+# A comparison writes a line for each difference and none when there is none, so
+# one that dies has to leave a line too.
+compare() {  # OUT.txt cmp|anc ITS-ARGUMENTS: ck.py's, into OUT.txt
+    python3 ck.py "${@:2}" >"$OUT/$1" || printf 'harness\t%s: ck.py %s ended with %s\n' "$1" "$2" $? >>"$OUT/$1"
+}
 # The two spare disks: raw devices other than the boot disk's.
 boot=$(df /boot | awk '/Device:/ {print $NF}')
 bootdir=${boot%/*}
@@ -76,34 +81,34 @@ step backup
 $R init >"$OUT/init.log" 2>&1; ex init $?
 $R backup --set-atime yes "$src" >"$OUT/backup.log" 2>&1; ex backup $?
 python3 ck.py dump "$src" "$OUT/src-after.json"
-python3 ck.py cmp "$OUT/src.json" "$OUT/src-after.json" source "$SKIP" >"$OUT/cmp-source.txt"
+compare cmp-source.txt cmp "$OUT/src.json" "$OUT/src-after.json" source "$SKIP"
 
 step restore1 fresh BFS
 $R restore --numeric-id "latest" /bkoB/r1 >"$OUT/restore1.log" 2>&1; ex restore1 $?
 python3 ck.py dump "/bkoB/r1$src" "$OUT/r1.json"
-python3 ck.py cmp "$OUT/src.json" "$OUT/r1.json" restore1 "$SKIP" >"$OUT/cmp-restore1.txt"
+compare cmp-restore1.txt cmp "$OUT/src.json" "$OUT/r1.json" restore1 "$SKIP"
 { grep -q "socket made" "$OUT/socket.txt" && echo made || echo "not made"; [ -e "/bkoB/r1$src/sock" ] && echo restored || echo skipped; } >"$OUT/sockets.txt"
 python3 ck.py dump /bkoB/r1/bkoA "$OUT/r1all.json"
-python3 ck.py anc "$OUT/srcall.json" "$OUT/r1all.json" >"$OUT/cmp-ancestors.txt"
+compare cmp-ancestors.txt anc "$OUT/srcall.json" "$OUT/r1all.json"
 
 step restore2 over a changed tree
 python3 ck.py mutate "/bkoB/r1$src" >"$OUT/mutate.log" 2>&1; ex mutate $?
 $R restore --numeric-id --delete "latest:$src" "/bkoB/r1$src" >"$OUT/restore2.log" 2>&1; ex restore2 $?
 python3 ck.py dump "/bkoB/r1$src" "$OUT/r2.json"
-python3 ck.py cmp "$OUT/src.json" "$OUT/r2.json" restore2 "$SKIP" >"$OUT/cmp-restore2.txt"
+compare cmp-restore2.txt cmp "$OUT/src.json" "$OUT/r2.json" restore2 "$SKIP"
 
 step restore3 onto /boot
 rm -rf /boot/home/ck/r3
 $R restore --numeric-id "latest:$src" /boot/home/ck/r3 >"$OUT/restore3.log" 2>&1; ex restore3 $?
 python3 ck.py dump /boot/home/ck/r3 "$OUT/r3.json"
-python3 ck.py cmp "$OUT/src.json" "$OUT/r3.json" restore3 "$SKIP" >"$OUT/cmp-restore3.txt"
+compare cmp-restore3.txt cmp "$OUT/src.json" "$OUT/r3.json" restore3 "$SKIP"
 
 step restore4 onto ramfs
 r4=/boot/system/var/shared_memory/ck-r4
 rm -rf $r4
 $R restore --numeric-id "latest:$src" $r4 >"$OUT/restore4.log" 2>&1; ex restore4 $?
 python3 ck.py dump $r4 "$OUT/r4.json"
-python3 ck.py cmp "$OUT/src.json" "$OUT/r4.json" restore4-ramfs "$SKIP" >"$OUT/cmp-restore4.txt"
+compare cmp-restore4.txt cmp "$OUT/src.json" "$OUT/r4.json" restore4-ramfs "$SKIP"
 rm -rf $r4
 
 step snapshot naming and determinism
@@ -150,7 +155,7 @@ RUSTIC_REPOSITORY=/bkoB/nrrepo asuser /bkoB/rustic-nr backup --set-atime yes /bk
 RUSTIC_REPOSITORY=/bkoB/nrrepo asuser /bkoB/rustic-nr restore --numeric-id latest:/bkoA/nr /bkoB/nrdst/nr >"$OUT/nr-restore.log" 2>&1; ex nr-restore $?
 python3 ck.py dump /bkoA/nr "$OUT/nr-src.json"
 python3 ck.py dump /bkoB/nrdst/nr "$OUT/nr-dst.json"
-python3 ck.py cmp "$OUT/nr-src.json" "$OUT/nr-dst.json" nonroot "$SKIP" >"$OUT/cmp-nonroot.txt"
+compare cmp-nonroot.txt cmp "$OUT/nr-src.json" "$OUT/nr-dst.json" nonroot "$SKIP"
 
 grep -iH 'warn\|error' "$OUT"/backup.log "$OUT"/restore[1234].log "$OUT"/nr-backup.log "$OUT"/nr-restore.log "$OUT"/backup2.log >"$OUT/warnings.txt"
 $R --version >"$OUT/version.txt" 2>&1

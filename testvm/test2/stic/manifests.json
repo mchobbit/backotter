@@ -678,6 +678,25 @@
     "entry:testvm/test2/stic/limits.json#gentoo"
    ]
   },
+  "gentoo-btrfs": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/gentoo-btrfs/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/gentoo-btrfs/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#gentoo-btrfs"
+   ]
+  },
   "gentoo-systemd": {
    "os": "linux",
    "bins": [
@@ -805,7 +824,7 @@
    "judge": [
     "entry:testvm/test2/stic/limits.json#guix15-lvm"
    ],
-   "notes": "guix15/inner.sh, shared with guix15, guix15-bios and guix15-luks (its check.sh is guix15-luks's, but for the header and TORTURE_BIG_MB=128: a 128 MiB big-random, which at 1 GiB filled the root, t2s-20261204T0459-8358); ext4 / on an LV like guix15's; the guest boots with console-passphrase typed by vm-lib.sh's vm_boot (console-boot.py)"
+   "notes": "guix15/inner.sh, shared with guix15, guix15-bios and guix15-luks (its check.sh is guix15-luks's, but for the header; TORTURE_BIG_MB=128 since 2026-12-04: a 128 MiB big-random, which at 1 GiB filled the root, t2s-20261204T0459-8358; guix15, guix15-bios and guix15-luks since 2026-12-22); ext4 / on an LV like guix15's; the guest boots with console-passphrase typed by vm-lib.sh's vm_boot (console-boot.py)"
   },
   "guix15-zfs": {
    "os": "linux",
@@ -822,7 +841,7 @@
    "judge": [
     "entry:testvm/test2/stic/limits.json#guix15-zfs"
    ],
-   "notes": "guix15/inner.sh, shared with guix15, guix15-bios and guix15-luks (its check.sh is guix15-luks's, but for the header and TORTURE_BIG_MB=128: a 128 MiB big-random, which at 1 GiB filled the root, t2s-20261204T0459-8358); ext4 / like guix15's, its fixture on ext4 scratch disks: the guest's ZFS pool (/home, /data) isn't part of it"
+   "notes": "guix15/inner.sh, shared with guix15, guix15-bios and guix15-luks (its check.sh is guix15-luks's, but for the header; TORTURE_BIG_MB=128 since 2026-12-04: a 128 MiB big-random, which at 1 GiB filled the root, t2s-20261204T0459-8358; guix15, guix15-bios and guix15-luks since 2026-12-22); ext4 / like guix15's, its fixture on ext4 scratch disks: the guest's ZFS pool (/home, /data) isn't part of it"
   },
   "haiku6": {
    "os": "haiku",
@@ -1456,6 +1475,29 @@
     "entry:testvm/test2/stic/limits.json#solus49"
    ],
    "notes": "kali's check with the ESP at /boot (out of fstab: clr-boot-manager mounts it); the FAT32s are made in the guest (its dosfstools) with the geometry read from the guest's ESP"
+  },
+  "steamos3": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/steamos3/**",
+    "testvm/stictest1/vanilla3/fatattr.py",
+    "testvm/stictest1/vanilla3/gpt.py",
+    "testvm/stictest1/vanilla3/nodecopy.py",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/steamos3/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#steamos3"
+   ],
+   "notes": "the guest is only in the caches of hosts it was copied to, never in the vm-store (Decision 13, EULA): the check is offered to those hosts only"
   },
   "tinyhat64": {
    "os": "linux",

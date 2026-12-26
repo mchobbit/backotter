@@ -7,6 +7,7 @@
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 use bko_holt::recovery::{self, Words};
+use bko_holt::{eprint, eprintln, print, println};
 use std::io::{IsTerminal, Read, Write};
 use std::process::ExitCode;
 
@@ -35,7 +36,26 @@ aren't a recovery key (or there's no random source), 2 for bad arguments.
 ";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = command();
+    // Words that didn't get out aren't a new key.
+    if let Some(e) = print::lost() {
+        eprintln!("bko-recovery-words: standard output: {e}");
+        if code == ExitCode::SUCCESS {
+            return ExitCode::from(1);
+        }
+    }
+    code
+}
+
+fn command() -> ExitCode {
+    // Not std::env::args(), whose panic would echo the argument.
+    let Ok(args) = std::env::args_os()
+        .skip(1)
+        .map(std::ffi::OsString::into_string)
+        .collect::<Result<Vec<String>, _>>()
+    else {
+        return usage_error("an argument isn't UTF-8 text");
+    };
     match args.first().map(String::as_str) {
         Some("new") if args.len() == 1 => new(),
         Some("new" | "check")

@@ -102,16 +102,25 @@ location; Restore, Done and Failure have no Back.
   in one, they're typed.  Letters are commands only, never a jump to a list
   row, and either case works.  Every button with a letter shows it on the
   key line, the same letter everywhere: `s` Shell, `h` Help, `r` Report,
-  `o` Raw output, `c` Commands, `l` log, `v` View it, `k` Keyboard.
+  `o` Raw output, `c` Commands, `l` log, `v` View it, `k` Keyboard,
+  `w` Warnings.
 - **Lists** show as many rows as fit; a longer one scrolls with the focus,
   and shows `^ more above` and `v more below` as its first or last row,
-  only when there is more that way.
+  only when there is more that way.  An item of several rows (a disk)
+  scrolls whole, and its list is high enough to show any one of them whole
+  between the two: the lines under the list give way.
 - **Text** wraps at word boundaries to the box's 72 columns.  A long
   word (a path, a serial) never breaks: it goes on a line of its own.  Text
   views (Commands, the log, raw output, the report) never wrap: a long line
-  is cut with `>` at the edge, and Left and Right scroll sideways.  Sizes
-  are in GB or TB, decimal, with three significant figures, as disks are
-  sold; serials are always shown whole.
+  is cut with `>` at the edge, and Left and Right scroll sideways.  The
+  text under a list or fields, and a message's or a question's, is never
+  cut: where it doesn't fit, it scrolls as a list does.  The focus never
+  starts on it.  Tab reaches it, the arrows and Space move it, and Enter
+  goes on, without pressing it, to the button the focus starts on, or
+  else the first.  On a message's buttons Up and Down move the text too,
+  and Enter still presses the button.  Sizes are in GB or TB, decimal,
+  with three significant figures, as disks are sold; serials are always
+  shown whole.
 - **Times** are UTC until a machine is chosen.  From then on they are in
   that machine's own time zone, as its backup recorded it, and always
   carry the zone: `22 Nov 2026 02:00 CET`.  The Machine screen shows each
@@ -336,6 +345,12 @@ rustic-bko repository), so typing is the fallback.
   screen's look, without the "this computer" check) comes before Snapshot;
   with one hostname it's skipped.
 - < Shell > is here for a backup drive that needs mounting by hand.
+- Nothing listed because the search failed or took too long: the screen
+  says so and why, never that there are no backups.  Nothing found, but
+  filesystems it couldn't look in: they are named (three, then how many
+  more).  Both have < Look again >, which unmounts what the search left
+  and searches once more.  An image without the search program says
+  nothing, as before (2026-12-22, the user).
 - Drawn by itself, as here, it's the first screen: no Back, and `L`, `C`
   and `P` work as on Machine.  Chosen from Machine, it has < Back > after
   < Shell >, and Back goes to Machine.
@@ -360,6 +375,58 @@ rustic-bko repository), so typing is the fallback.
   rows (Enter takes the one chosen) and `t` asks for the address.  An
   old stick's folder is read read-only (backup-store.md's open question
   2; built 2026-12-10).
+
+### The backup drive
+
+A machine whose backups bko-backup keeps on a local drive is named by
+that drive's file system, not a path (bko-backup.md, "Targets and
+repository layout", 2026-12-22): its row's `repository.drive`.  Chosen on
+Machine, it goes to this step before the password.  The disks are
+scanned as for Type a location (read-only, nothing replayed) and the
+drive is looked for by its file system's UUID, else by its label and
+serial.  Found: no screen of its own, straight to the password, which
+names the disk:
+
+    lovelace's backups are on WD Elements 25A3, 4.00 TB, read without
+    being changed, in this folder:
+      /run/bko-store/tty1/sdb4/backotter/machines/0b7e3c52-.../repo
+
+"read without being changed" only when its mount is read-only; a drive
+mounted read-write before (from the shell) is said to be.  A drive found
+by its label and serial, its UUID not the one the stick names, says it
+may be a copy or a drive formatted since.  Back from the password is
+Machine.
+
+Not found, "The backup drive" says why, with < Look again > (the scan's
+mounts released and the disks looked at anew), < Type a location >,
+< Shell > and < Back > (Machine):
+
+- it isn't plugged in, or this computer can't read it (one its settings
+  give no disk's serial may be in a LUKS container they don't name, being
+  from before 2026-12-23: how to unlock one is added);
+- it is plugged in, but locked: the LUKS container its settings name is
+  here, its file system isn't.  How to unlock it, read-only, from the
+  shell, which comes back to a fresh look at the disks (the keyboard
+  offer first, as its passphrase is typed there):
+
+      lovelace's backups are on the drive labelled BKO (encrypted, ext4).
+      It is plugged in (/dev/sdb1), but locked.
+
+      To unlock it, choose Shell and type these, then its passphrase or
+      recovery key:
+        blockdev --setro /dev/sdb1
+        cryptsetup open --readonly /dev/sdb1 bko-sdb1
+
+  Unlocked so, its file system still not here (it is on an LVM volume,
+  which nothing on the stick starts by itself): how to start the group;
+- it is plugged in, but the machine's backups aren't on it where the
+  stick's settings say;
+- it is plugged in, but can't be mounted read-only (bko-store's reason);
+- it and copies of it (the same file system UUID) are plugged in, listed:
+  unplug all but the one to restore from (bko-rescue never guesses which
+  holds the newest backups);
+- several drives fit its label and serial;
+- this stick has no bko-store (no Look again).
 
 ## 2. Network
 
@@ -461,6 +528,28 @@ The screens say "your backups" and name the place.
   only.  The path typed goes in the bug report's strip file; the key's
   bytes go nowhere else.  The keyboard offer comes before the password.
 
+### A server that wants a login
+
+Built 2026-12-22 (bko-backup.md, BB12).  A REST address with a user's name
+in it (`rest:https://NAME@nas.local/lovelace`: system.json's, or typed)
+gets a screen of its own before the backup password's: "Log in to
+nas.local", one unseen field, "Type the server's password:" (golden
+`app-rest-login`).
+
+- The address with the password in it (percent-encoded) is `repo-url` in
+  the session's directory (0600), one of the secret files: wiped at
+  bko-holt's `--wipe-secret` and when the session ends.  bko-holt gets its
+  path (`--repo-file`), rustic-bko its text in `RUSTIC_REPOSITORY`.  It is
+  never in an argument, a log, the bug report or on the stick, which keep
+  the address with the user's name only.
+- rustic-bko says no more of a refused login (401) than that nothing is
+  there, so it is `repo_not_found` ("no backups at that address"), whose
+  words name both, with < Log in again > (golden `app-problem-rest-login`).
+- An address without a user's name on a server that wants one ends in the
+  same problem, which says to type `NAME@` in it.  A typed address with a
+  password in it is still refused.
+- Another address drops the login.
+
 ### The keyboard offer
 
 Shown once, before the first password is typed (the login for nas.local
@@ -560,6 +649,11 @@ longer the first screen (it was step 1 of `ui.md`'s "Screens").
   field tests it.  What's typed there is thrown away.  OK keeps it; Back
   and Esc put back the layout there was, and both return to the screen
   that opened this one.
+- A layout that can't be loaded leaves the one there was too, here and at
+  both offers: it is loaded again when the console has another by then.
+  When that fails as well, the message and the keyboard lines name the
+  layout the keyboard has now, or say "an unknown layout": a `loadkeys`
+  that failed may have changed some of the keys.
 - Rows are XKB names (layout and variant), the same names the dump
   records.  The Linux stick compiles any of them with `ckbcomp | loadkeys`;
   the BSD and illumos sticks use their mapping table, and a row it can't
@@ -781,7 +875,9 @@ longer the first screen (it was step 1 of `ui.md`'s "Screens").
   machine?".  Tags such as `weekly` are shown.  A backup the backup tool
   tagged `bko-unchecked` (its check after the backup failed; holt-json.md's
   open question 22) shows "unchecked" there instead, before "newest", and
-  a line under the list says what it means.
+  a line under the list says what it means.  One that lacks something
+  shows "incomplete" or "degraded" there ("A backup that lacks
+  something", below).
 - The layout comes from the chosen backup's `system.json` (built:
   holt-json.md's open question 15).  On Disks, once the backup is chosen,
   `bko-holt snapshot-layout` reads it from that backup, the newest too.
@@ -870,6 +966,42 @@ longer the first screen (it was step 1 of `ui.md`'s "Screens").
 - backup-store.md's one layout (approved 2026-12-07, not built) keeps
   "checked" as no `bko-unchecked` tag, so this row stays as it is there.
 
+### A backup that lacks something
+
+```text
+ BackOtter rescue                                                       Snapshot
+
+  ┌──────────────────────── This backup isn't whole ─────────────────────────┐
+  │                                                                          │
+  │ The backup of 22 Nov 2026 02:00 CET:                                     │
+  │ - Paths that couldn't be read whole when it was made: 3.  They are       │
+  │ missing, or come back without their owner and permissions.               │
+  │ - Left out of it, so empty after a restore: /home.                       │
+  │                                                                          │
+  │ Choosing it erases nothing yet.  Use this backup all the same?           │
+  │                                                                          │
+  │                < Use this backup >    < Choose another >                 │
+  └──────────────────────────────────────────────────────────────────────────┘
+```
+
+- 2026-12-22, the user: a mark, one question, and the mark again in
+  Review.  bko-stick-backup's tags say what a backup lacks: `partial:N`,
+  `excluded:PATH` (a folder, or a raw volume as `VG/LV`), `degraded:NAME`,
+  `restore-refused` and `restore-asks` (`Snap::gaps`).
+- Its tag column says "incomplete", or "degraded" when a degraded array or
+  pool is all, after "unchecked" and before "newest"; a
+  line under the list says to choose it to see what it lacks.  The newest
+  keeps the focus: the question is what stops a hurried Enter.
+- Choosing it names every gap (three names of a kind, then how many more)
+  and asks, the focus on < Choose another >, Esc the same.  No disk has
+  been chosen yet.  The backup in use isn't asked about again.
+- For a degraded array or pool it names "Restore this PC", which gives each
+  missing disk a new one (stick-stacks.md); bko-rescue doesn't, so an array
+  comes back degraded, and load refuses a pool in its plan.  (The tag is
+  there for a failing disk too, which is in the layout and comes back whole.)
+- Review's heading then says "from the INCOMPLETE backup of" or "from the
+  DEGRADED backup of".
+
 ## 5. Disks
 
 `plan --json` with no `--map`, run once on entry.  Disks matched by
@@ -911,7 +1043,7 @@ identity come chosen and say so.
   unless the plan grows a field for it.
 - Every row that goes to a disk says ERASED in words.  A disk matched by
   serial (the same disk moved over) gets the line under the list, and
-  Review repeats it.
+  Review repeats it, several of them in one sentence.
 - Refused disks are always listed with the reason in words: this stick,
   the backup drive ("holds the backup being restored, never a target"),
   the running root, in use, read-only, too small, sector size.
@@ -1418,16 +1550,20 @@ that the same keys give the same characters there.
   passphrase's containers, by name or device, give where it is typed at
   start and with which map; a dump without `prompts` (or with null) by
   `keyboard.boot_prompt`, the machine's one answer.  A list that names
-  none of them: no start-up prompt asks it, so no offer.  lovelace is Debian: initramfs-tools loads the
-  console map only with `KEYMAP=y` in `initramfs.conf` (initramfs.conf(5)),
-  and it has the default, `n`, so the prompt is US (`us_fallback`).  On a
-  system whose prompt loads the map (dracut's i18n module, mkinitcpio's
+  none of them: no start-up prompt asks it, so no offer.  lovelace is Debian
+  without console-setup: cryptsetup-initramfs asks for the console map
+  (`KEYMAP=y`, over `initramfs.conf`'s default `n`), but setupcon, which
+  compiles it, isn't there, so the prompt is US (`us_fallback`).  On a
+  system whose prompt loads the map (Debian and Ubuntu with
+  console-setup, dracut's i18n module, mkinitcpio's
   `keymap` or `sd-vconsole` hook, booster's `vconsole: true`, mkinitfs's
   keymap feature) the offer is to switch to that map.  FreeBSD's loader
   (GELI), OpenBSD's boot (softraid) and GRUB's own prompt without a GRUB
   keymap (Manjaro's LUKS1) are always US.
 - Not shown when the layouts already agree, when the dump doesn't know the
-  prompt's layout or the passphrase is asked at prompts of different
+  prompt's layout (nor does one made before 2026-12-23 that says US
+  because of Debian's `initramfs.conf KEYMAP=n`, unless the machine's own
+  layout is US) or the passphrase is asked at prompts of different
   layouts (the Passphrases line says so instead), over ssh or serial, or
   on Haiku.
 - The same holds for an old passphrase typed here (a kept header, a
@@ -1474,8 +1610,17 @@ taken as done.
  Tab: buttons | Enter: press | Esc: back
 ```
 
-- Focus starts on < Go on >.  The disks are named, model and serial, so
-  they can be checked against what was meant.
+- Focus starts on < Go on >, except as the next point says.  The disks
+  are named, model and serial, so they can be checked against what was
+  meant.
+- Go on is only for the backup the disks were being filled from: the copy
+  deletes nothing, so another's would leave both backups' files there.
+  `status` names that backup (`marks.snapshot`) until a reboot.  When it
+  names none, and Go on wouldn't make the file systems anew, Go on's line
+  is "Go on: only for a restore of the same backup, the one of 22 Nov 2026
+  02:00 UTC+01:00.  Which backup it was isn't known here.  Nothing is
+  erased, so files of another would stay on these disks.", and the focus
+  starts on < Back >.
 - "Copy your files back" counts as done only when load has marked it
   complete (a mark written when the archiver exits 0; RT10).  `status`
   today calls it done once `/etc/fstab` and `/etc/os-release` exist, which
@@ -1491,7 +1636,8 @@ taken as done.
   `partition`).
 - After a reboot, on the old computer's own disks, or when a container's
   only key was a temporary one the reboot lost, there is no Go on: only
-  Start again, with bko-holt's reason.
+  Start again, with bko-holt's reason.  Nor when the copy on the disks is
+  known to be of another backup than the one chosen, or made by hand.
 - Start again goes to Review as for new disks.
 - Back goes to Passphrases (or Disks, with no encryption).
 
@@ -1519,7 +1665,7 @@ confirmation before anything is written.
   │ on it after 22 Nov 2026 is lost.                                         │
   │ Changes: none.  No problems found.                                       │
   │ Not touched: this stick, the KINGSTON SA400S37480G.                      │
-  │ Nothing has been changed on any disk yet.  Back is safe.                 │
+  │ No disk is changed before you go on from here.  Back is safe.            │
   │                                                                          │
   │         < Restore >    < Commands >    < Advanced >    < Back >          │
   └──────────────────────────────────────────────────────────────────────────┘
@@ -1534,12 +1680,19 @@ confirmation before anything is written.
 - < Restore > presses only when every field matches, case-insensitive;
   otherwise it says which disk doesn't.  A disk with no serial asks for its
   size and model instead.
+- The last line says nothing of what was: an earlier run may have changed
+  the disks (Resume, a failed restore's fix that leads back here).
 - "Backed up from this computer" or "from a different computer" comes
   from comparing `dmi.system_uuid` with this computer's.
 - Fed by `plan --json`: `source`, `erase`, `disks`, `candidates`,
   `problems`, `notes`.  Any problem left replaces "No problems found" with
   its line and blocks < Restore >; Enter on that line opens its help screen.
-- The erase list scrolls when there are more disks than fit.  "Changes:"
+- The erase list scrolls when there are more disks than fit, and so does
+  the text under it (Conventions), so all of it can be read with any
+  number of disks.  Two or more of the machine's own disks share one
+  warning, which names each with what it held: "Anything saved after 22
+  Nov 2026 on lovelace's own disks is lost: the WDC WD20EFRX-68EUZN0
+  (/srv) and the Samsung SSD 980 1TB (/home)."  "Changes:"
   lists, one per line, what differs from the old machine: a partition that
   shrinks or grows on any disk (from the plan's `fit`), a filesystem made as another type, a new
   passphrase.  The fullest case is drawn below.  A shrink of more than
@@ -1596,7 +1749,7 @@ the KINGSTON with a shrink, and `/srv` made XFS.
   │ The WDC WD20EFRX-68EUZN0 is lovelace's own /srv disk: anything saved     │
   │ on it after 22 Nov 2026 is lost.                                         │
   │ Not touched: this stick.  No problems found.                             │
-  │ Nothing has been changed on any disk yet.  Back is safe.                 │
+  │ No disk is changed before you go on from here.  Back is safe.            │
   │                                                                          │
   │         < Restore >    < Commands >    < Advanced >    < Back >          │
   └──────────────────────────────────────────────────────────────────────────┘
@@ -1604,7 +1757,8 @@ the KINGSTON with a shrink, and `/srv` made XFS.
 ```
 
 - Four disks still fit with one fewer "Changes" line; more than that, the
-  list scrolls (`v 1 more below`) and stays three rows high.
+  list scrolls (`v 1 more below`) and stays three rows high, or four where
+  a disk's serial has a row of its own.
 - The passphrase line doesn't say "new": bko-rescue can't tell whether
   the one typed is the old one.  It names the disks it opens instead.
 
@@ -1802,9 +1956,15 @@ reverse-video space: the bar is reverse-video spaces in every profile
 - Without `progress` events the bar is a timer only ("running for 21
   min").  A skipped stage shows `[-]` and "nothing to do".
 - `l` shows the log's last 200 lines in a text view; Esc there comes back.
-- `end` with exit 0 goes to Done; `failed`, or `end` with any other exit,
-  goes to Failure.  If bko-rescue restarts, it finds load still running
-  and carries on here.
+- `end` with exit 0 goes to Done, once no run is left to start;
+  `failed`, or `end` with any other exit, goes to Failure.  If bko-rescue
+  restarts, it finds load still running and carries on here; a run it
+  only followed goes to Done when it was the restore's last ("10d. A
+  followed step's end").  While the bko-rescue that started the restore is
+  still open, this one only looks on ("10e. A restore another bko-rescue
+  still runs").  If it can't tell whether load runs, it keeps the restore's
+  files and says so ("A restore may still be running"): with Look again, Go
+  on and Shell, or, where systemd was asked to start it, 10b's screen.
 - A dry run keeps its title ("What restoring lovelace would do"); each
   stage shows `[~]` and "would run N commands" once through.  Since
   holt-json.md's open question 5 (built 2026-12-09) its restore stage's
@@ -1893,9 +2053,9 @@ reverse-video space: the bar is reverse-video spaces in every profile
  Tab: buttons | Enter: press | s: shell
 ```
 
-- Focus starts on < Restart >.  Each "after the first start" line comes
-  from `tokens` and `notes` (TPM2 or FIDO2 to enrol again, a renamed pool,
-  a reformat, a new UUID).
+- Focus starts on < Restart > (or < Warnings >, below).  Each "after the
+  first start" line comes from `tokens` and `notes` (TPM2 or FIDO2 to
+  enrol again, a renamed pool, a reformat, a new UUID).
 - The log is written to the config partition (read-write only for this,
   then flushed and read-only again), as
   `backotter/machines/<install id>/restore-logs/<time>.log.gz`, and to the
@@ -1910,6 +2070,25 @@ reverse-video space: the bar is reverse-video spaces in every profile
   long error), the words go short: "A clock looks wrong, so no old log
   was removed."; and when that doesn't fit either, they go.  The
   screen's last line is never cut for them.
+- What bko-holt warned of during the restore (its `warning` events, from
+  every run) comes after the stages, each in its own words and whole: "the
+  restored system may not find its root" is the end of a long one.  The
+  commands' come first, then the archiver's.  When the 17 rows don't hold
+  them all, the archiver's are left out first, then the clock's long
+  words, then the commands'.  The line over those shown then says "There
+  were 303 warnings (Warnings shows more):"; with none shown it is "There
+  were 2 warnings.  Warnings shows them."
+- < Warnings > (`w`) is there only when some aren't on the screen, and has
+  the focus at first when a command's is one of them: Enter restarts, and
+  it may be about that start.  Its text view lists up to 64 of the
+  commands' and 64 of the archiver's from each run, then "And 238 more,
+  not listed here."
+- A warning given again as a stage runs again (Try again) counts once.
+  The plain text mode shows five, and all under `w`.
+- A dry run's Done and the screens of 10c, 10d and 10e show them the same
+  way.  For a followed restore they are read from the events of its runs,
+  as far as those are still there.  A stopped restore's (10b) are at the
+  end of Raw output, under < Help >.
 - If the stick is still in when < Restart > is pressed, a message says
   "Remove the stick first, or the computer may start from it again", with
   < Restart anyway >.
@@ -1921,6 +2100,35 @@ reverse-video space: the bar is reverse-video spaces in every profile
   archiver commands not run, `not_run`, whose files aren't counted).  From
   a stick's bko-holt before it, nothing about figures.  Its buttons are <
   Show the commands >, < Leave bko-rescue > and < Shell >.
+
+With three warnings, one of them a command's:
+
+```text
+ BackOtter rescue                                                           Done
+  ┌────────────────────────── lovelace is restored ──────────────────────────┐
+  │                                                                          │
+  │   [x] Make partitions           [x] Set up RAID and encryption           │
+  │   [x] Make filesystems          [x] Ready the filesystems                │
+  │   [x] Copy your files back      [x] Make it bootable                     │
+  │   [x] Finish                                       in 0 s                │
+  │                                                                          │
+  │ There were 3 warnings (Warnings shows more):                             │
+  │   - bko-holt: warning: the disk restored onto needs the mkinitfs feature │
+  │     nvme, which /etc/mkinitfs/mkinitfs.conf doesn't name, and this       │
+  │     mkinitfs has no such feature: left as it is; the restored system may │
+  │     not find its root                                                    │
+  │                                                                          │
+  │ At the next start, type the passphrase you chose for the disks.          │
+  │                                                                          │
+  │ The log is on the stick, in lovelace's folder.                           │
+  │                                                                          │
+  │ Remove the stick, then press Enter to restart into lovelace.             │
+  │                                                                          │
+  │        < Restart >    < Warnings >    < Shell >    < Power off >         │
+  └──────────────────────────────────────────────────────────────────────────┘
+
+ Tab: buttons | Enter: press | s: shell | w: warnings
+```
 
 ## 10b. Failure
 
@@ -1954,6 +2162,16 @@ reverse-video space: the bar is reverse-video spaces in every profile
 - Focus starts on < Help >, which opens the stage's help screen (below).
 - Fed by `failed` (stage, text, log) and `end`.  The stage's error is
   shown in full: in a text view if it's longer than the space here.
+- A load that couldn't be started comes here too.  When systemd doesn't
+  say whether it started it, the title is "Problem: the restore may be
+  running", and the text says so: don't turn the computer off, don't start
+  another restore; bko-rescue started again finds a restore that is
+  running, and `systemctl status UNIT` in the shell tells whether it runs.
+  It has only < Shell > (the focus) and < Leave bko-rescue >, and the
+  session's files stay for the restore.  Started again, bko-rescue asks
+  systemd first.  While that still doesn't say, this is its only screen,
+  with < Look again > (the focus) before those two: nothing is wiped, and
+  no other restore can be started.
 - < Try again > runs `status --json`, then `--only STAGE --commit` per
   stage from `next` to `close`.  < Shell > leaves the disks as they are,
   mounted at `/mnt/bko-target`, for a look or `bko-holt load` by hand.
@@ -1961,7 +2179,149 @@ reverse-video space: the bar is reverse-video spaces in every profile
 - < Power off > asks first: "The disks stay as they are, half written.
   After a restart, the restore may have to start again from the beginning:
   what this session knows of them goes with the power." (open question 40).
+- A followed restore (one an earlier bko-rescue started) can't be tried
+  again from here, its arguments were the other's: the text says to start
+  again from the first screen, and < First screen >, in < Try again >'s
+  place, goes there.  (While that bko-rescue is open: 10e.)
 - No Back.
+
+## 10d. A followed step's end
+
+(10c, "Restart to go on", is Haiku's: `rescue-tui.md`, "Haiku: the restart
+after partitioning".)
+
+```text
+ BackOtter rescue                                                        Restore
+
+
+  ┌─────────────────── debian13-stack isn't restored yet ────────────────────┐
+  │                                                                          │
+  │   [x] Make partitions           [x] Set up encryption                    │
+  │   [-] Make filesystems          [ ] Ready the filesystems                │
+  │   [x] Copy your files back      [ ] Make it bootable                     │
+  │   [ ] Finish                                                             │
+  │                                                                          │
+  │ That was one step of the restore, and not the last.  The bko-rescue that │
+  │ ran it is gone, so nothing starts the rest.  Don't restart yet:          │
+  │ debian13-stack may not start from these disks.                           │
+  │                                                                          │
+  │ Go on leads to the first screen.  Choose this machine, the same backup   │
+  │ and the same disks there: bko-rescue finds the restore begun here, and   │
+  │ offers to go on with it.                                                 │
+  │                                                                          │
+  │                          < Go on >    < Shell >                          │
+  └──────────────────────────────────────────────────────────────────────────┘
+
+
+
+ Tab: buttons | Enter: press | s: shell
+```
+
+- Go on and Start again are several runs of `bko-holt load`, and only the
+  bko-rescue that started them has the ones still to come.  When it is
+  gone (a crash, a closed SSH session) and the next one follows the run it
+  left, that run's end isn't the restore's: this screen comes then, never
+  Done.  `run.json` says how many runs come after the one it names
+  (`steps_left`), and which stages those before it did or passed over
+  (`done`, `skipped`), ticked here.
+- A followed run that was the last goes to Done, and so does an ordinary
+  restore, which is one run through every stage.
+- An older bko-rescue's `run.json` has none of these.  Unless the run went
+  through every stage by itself, the title is then "debian13-stack may not
+  be restored yet", and the text says that the bko-rescue that ran it
+  "didn't say whether more steps come after it".
+- Focus starts on < Go on >, which goes to the first screen.  With the
+  same machine, backup and disks, Resume offers to go on from what
+  `status` finds.
+- No < Restart > and no < Power off >: bko-holt's records of this restore
+  are in memory.  No Back, and no log is saved, as the restore isn't over.
+
+## 10e. A restore another bko-rescue still runs
+
+```text
+ BackOtter rescue                                                        Restore
+
+  ┌─────────────────────────── Restoring lovelace ───────────────────────────┐
+  │                                                                          │
+  │   [x] Make partitions                                                    │
+  │   [x] Set up encryption                                                  │
+  │   [-] Make filesystems          nothing to do                            │
+  │   [x] Ready the filesystems                                              │
+  │   [x] Copy your files back      21 min                                   │
+  │   [ ] Make it bootable                                                   │
+  │   [ ] Finish                                                             │
+  │                                                                          │
+  │ Now: waiting for the next step.  The bko-rescue that runs this restore   │
+  │ starts it, and may be waiting for you there (pid 411).  If you can't get │
+  │ to it, end it from the shell here:                                       │
+  │   kill 411                                                               │
+  │                                                                          │
+  │                                                                          │
+  │                                                                     0:00 │
+  │                                                                          │
+  │                    < Leave bko-rescue >    < Shell >                     │
+  └──────────────────────────────────────────────────────────────────────────┘
+
+ Tab: buttons | Enter: press | s: shell
+```
+
+- A bko-rescue started while another is open (on another console, over
+  SSH) and has a run going, or one still to start, only looks on.  Its
+  first screen is "A restore is still running": "A restore of
+  debian13-stack is open in another bko-rescue on this computer (pid 411).
+  Follow it shows its steps here too, and changes nothing there.", with
+  < Follow it > and < Shell >.
+- `run.json` names the bko-rescue that wrote it (`owner`: its pid and, on
+  Linux, its start time, so that a pid used again isn't taken for it); an
+  older one's is known by the pid in its session's name.  With no start
+  time to compare, any process of that pid counts as it: nothing an open
+  one needs is wiped on a doubt.
+- While it is open, nothing of its session is wiped here, not even at
+  `keys_done` (it does that itself): the password, the key files and the
+  layout are what its next run reads.  That run is followed by itself,
+  from its first event on: `run.json` names it before it is started.
+  When none has started after a second or so the screen above comes, and
+  stays until one does.
+- The restore's end while it is open: Done as below, and a step's end
+  ("That was one step of the restore, and not the last.  The next one
+  didn't start."), have only < Leave bko-rescue > and < Shell >.  Failure
+  has < Help >, < Shell >, < Report > and < Leave bko-rescue >.  Restart,
+  Power off, Go on, Try again and the log are the other one's.  Leave
+  ends this bko-rescue only.
+- Once it is gone, and no run it started goes on, its session's files are
+  wiped and the usual end screens come: Done, 10b with < First screen >,
+  10d with < Go on >.  Whether it is gone is looked at when a run ends,
+  while the next one is waited for, and after a Shell: `kill 411` there
+  ends one that can't be got to (an SSH session that hangs, say).  Gone
+  while it was starting a run, it leads back to the first screen, which
+  asks systemd whether that run is there (10b).
+
+```text
+ BackOtter rescue                                                           Done
+
+
+
+
+  ┌─────────────────────── debian13-stack is restored ───────────────────────┐
+  │                                                                          │
+  │   [x] Make partitions           [x] Set up encryption                    │
+  │   [-] Make filesystems          [x] Ready the filesystems                │
+  │   [x] Copy your files back      [x] Make it bootable                     │
+  │   [x] Finish                                       in 0 s                │
+  │                                                                          │
+  │ The bko-rescue that ran this restore is still open (pid 411): restart    │
+  │ from there.  If you can't get to it, end it from the shell here:         │
+  │   kill 411                                                               │
+  │                                                                          │
+  │                    < Leave bko-rescue >    < Shell >                     │
+  └──────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+ Tab: buttons | Enter: press | s: shell
+```
 
 ## Problems and their help
 
@@ -1990,8 +2350,141 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   back empty?", the focus on No).  A yes passes `--accept-empty VG/LV` from
   then on, Review plans again and lists it under Changes; another such LV
   is asked about in its turn.  Another snapshot or machine asks again.
+- `luks_unread` (2026-12-22): a plan problem, a LUKS2 volume whose header
+  metadata the backup couldn't read, so how it was encrypted isn't known.
+  Fix: < Use the defaults >, which asks about that `dev` alone ("Use the
+  default encryption?", the focus on No, Esc no), saying what isn't kept
+  and that the files are restored as before.  A yes passes
+  `--accept-luks-defaults DEV` from then on; Review plans again and lists
+  it under Changes.  Not for a `dev` already accepted, nor where the
+  problem says `accept` false (the flag can't make it).  Another snapshot or
+  machine asks again, and so does leaving an old disk out.
+- `only_copy` and `fs_unrecognised` (audit 2026-12-14 A27 and A18; list
+  A, entry 4): plan problems, a filesystem whose files, or some of them,
+  aren't in the backup.  `only_copy`: their only copy is on a disk this
+  restore wipes.  `fs_unrecognised`:
+  bko-holt recognises nothing on it.  Fix: < It may be erased > or < It
+  may come back empty >, which asks about that `dev` alone ("Erase its
+  only copy?" or "Come back empty?", the focus on No, Esc no), naming the
+  device, its type and mount point, and for `only_copy` the disk it is on,
+  as the problem carries them, and saying that its files are lost.  Where
+  `only_copy` can't say that it is there (2026-12-22), nor does the
+  question: with `unread` it is "Erase what can't be read?" and gives the
+  reason, with `undated` it says that an earlier restore may have made
+  what is there.  With `lvs` (2026-12-25), several LVs in one problem, the
+  problem's screen lists them all, and its fix asks about each in turn, until a
+  No.  With `seed_of`, a btrfs's seed device, it is "Leave the
+  seed device empty?": the files are in the backup, and go to the drive
+  that was added; where it names several btrfs, the words are of all of
+  them, and with `why` those of one this doesn't know, as it may be of one
+  of them only.  A yes
+  passes `--accept-empty DEV` from then on; Review plans again and lists
+  it under Changes.  `only_copy`'s `why` (2026-12-24, plan.rs `Lack`) says
+  why the backup hasn't the files, and chooses the words of the question,
+  of the help and of the line under Changes:
+  - `unmounted`, or no `why` (an older bko-holt): it was mounted nowhere, so
+    the backup has none of its files; it is made anew, EMPTY.  To keep them:
+    mount it and back up again, or copy off what it holds.  With `way` null
+    (a partition beside a system whose backup is its own tree only) a new
+    backup wouldn't have them, mounted or not: copy them off, or back them up
+    another way.
+  - `hidden`: something else was mounted over it and hid it, so the backup
+    has none of its files; it is made anew without them (not "empty": it may
+    get the files of the one that hid it).  To keep them: `way`, as it is,
+    "then back up again, or copy off what it holds"; with `way` null as for
+    `own_tree`.
+  - `hidden_part`: the backup has only part of its files, as something else
+    was mounted over the others; "Erase what the backup lacks?".  To keep
+    them: as for `hidden`.
+  - `part`: the backup has only part of its files, as only directories of it
+    were mounted; the rest as for `hidden_part`.
+  - `own_tree`: a backup of this system holds the system's own partitions
+    only, and it isn't one, though it was mounted; it is made anew, EMPTY.
+    To keep them: copy them off, or back them up another way, as a new backup
+    of this system wouldn't have them either.
+  - a word bko-rescue doesn't know: the backup has none of its files, or not
+    all of them; "Erase what the backup lacks?"; copy them off, or back them
+    up another way.
+
+  Changes says "sdb2 comes back empty: its content isn't in the backup", or
+  for `hidden`, `hidden_part`, `part` and a word it doesn't know "sdb2 comes back
+  without the files the backup doesn't have".  bko-stick-restore says the
+  same on its confirm screen, for each `--accept-empty DEV`, and heads those
+  four "Comes back without the files the backup doesn't have", not "Comes
+  back EMPTY".
+  No fix for an `fs_unrecognised` whose `mount` is
+  `/`, which bko-holt can't leave out, nor for a `dev` already accepted.
+- `zfs_stale_pool` (audit 2026-12-14 list A, entry 6; A14): a plan
+  problem, an exported ZFS pool with the backed-up pool's name but another
+  GUID, which no backup has, on a disk this restore wipes (an old
+  install's leftover pool on a reused disk, say).  Fix: < It may be erased
+  >, which asks about that `dev` alone ("Erase an old pool?", the focus on
+  No, Esc no), naming the device, the disk it is on, the pool's name and
+  both GUIDs, and saying that the backup has none of its data and the
+  restore erases it.  For a pool on LUKS or md (review-today P-5), it also
+  says what the pool is in and where ("dm-3, in a LUKS container on sdb2,
+  on ..."), from the problem's `container` and `container_at`.  With
+  `unread` (2026-12-22): "Erase what can't be read?", as `only_copy`'s.  A yes
+  passes `--accept-empty DEV` from then on; Review plans again and lists
+  it under Changes.  Not for a `dev` already accepted.
+- `only_copy` with `left_out` (QA 22): the backup says that bko-backup left
+  something out, and a disk this restore erases isn't blank.  One question
+  for each such disk ("Erase this disk?", the focus on No, Esc no): what
+  isn't in the backup, and that everything on the disk is erased.  A yes as
+  for the others, but asked again once another disk is chosen or one is left
+  out.
+- `zfs_not_imported` (QA 2): a plan problem, a ZFS pool that wasn't
+  imported when the backup was made.  Fix: < It may come back empty >,
+  which asks about that pool alone ("Restore without a pool?", the focus on
+  No, Esc no), naming it, its GUID and the device.  A yes as for the others.
+- `boot_area_missing` (2026-12-22): a plan problem, a boot area the backup
+  has no copy of, as it couldn't be read or was too big to keep: an EFI
+  system partition nothing mounted, a boot partition, or the boot code at a
+  disk's start.  Fix: < Go on without it >, which asks about that `dev`
+  alone ("Restore without it?", the focus on No, Esc no), saying what it
+  holds, whether the restored system starts without it (from `boots` and
+  `loader`) and what is left to do (`again`).  A yes passes
+  `--accept-empty DEV` from then on; Review plans again and lists it under
+  Changes, and Done repeats `again` ("Not in the backup, so still to
+  do:"); where that doesn't fit its box, Done has one line and < To do >,
+  which shows it ("Still to do").  Not for a `dev` already accepted.  Another snapshot or machine
+  asks again, and so does leaving an old disk out or choosing another disk
+  for one (`again` names the new disk's partition).
+- `disk_not_in_backup` (audit 2026-12-14 A6, 2026-12-18): a plan
+  problem, an old disk of which the backup has no files, on a system whose
+  backup is its own tree only (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu
+  Core, ZimaOS, SteamOS); restoring it would erase its new disk and leave it
+  empty.  Since 2026-12-24 the backup may have the image of a raw volume on
+  it (the problem's `images`; none, or an older bko-holt that has no such
+  field: it has nothing of that disk).  The question then says that this image
+  is all it has of the disk, and would be all that is written back; that,
+  left out, the image isn't written either and stays in the backup.  So do
+  the help and the line under Changes ("..., and the image of the volume
+  nas/blob isn't written"), and bko-stick-restore's question and confirm
+  screen.  Disks asks once, when its first plan has it and before a disk
+  is chosen for it ("Leave a disk out?", the focus on No, Esc no): a yes
+  passes `--leave-out-disk SRC` for each of the problem's `disks` from
+  then on, drops their `--map`, and the overview shows the disk "left
+  out"; Enter on that row asks again, and No takes it back in.  Review's
+  problem has the same fix, < Leave the disk out >, asking the same;
+  Review then plans again and lists it under Changes.  Another snapshot
+  or machine asks again.
 - `raw_image_missing`: a plan problem, the snapshot lacks an image the plan
-  needs.  No fix: another snapshot.
+  needs.  With an `lv` (2026-12-22: a raw volume the backup hasn't): the
+  fix `lv_unread` has, saying that the volume isn't in the backup, that
+  its only copy may be on a disk this restore erases, and where the
+  restored fstab still names it (`mount`).  Without one (a raw partition,
+  an image of the wrong size, a listing that failed, a raw volume that load
+  makes something on, such as a LUKS container): no fix, another snapshot;
+  for the last bko-holt's text says to dump and back up the source again.
+- `dump_misread` (audit 2026-12-14 Batch 4): a plan problem, something the
+  dump read wrongly that would fail after the wipe or come back as other
+  bytes the restored system names (`what`: `fs_type`, `fat_label`,
+  `label`, `mount_point`, `root_line`).  No fix: bko-rescue has no screen
+  of its own for it yet, so it is shown as a code it doesn't know (below):
+  bko-holt's text, which says what to change on the source (an ASCII or
+  UTF-8 label, fstab by UUID=) before backing up again, or for `fs_type`
+  to dump again, and the restore blocked.
 - The reformat refusals: plan problems with `--reformat`.  No fix: shown
   on Advanced, where another type can be chosen.
 - `wrong_passphrase`: not bko-holt's code but bko-rescue's reading of a
@@ -2027,6 +2520,14 @@ bko-rescue's own, from its `rustic-bko snapshots` and sftp runs:
   Type a location, Shell, Report; never a silent switch.
 - `repo_error`: anything else rustic-bko reports (a damaged repository, a
   crash).  Try again, Shell, Report.
+- `holt_no_sftp` (holt-json.md's open question 50, 2026-12-14): an sftp
+  address, and the stick's bko-holt has no `ssh_key` in its api (it is
+  from before `--ssh-key`, so every restore from the server would fail at
+  its first plan).  Shown on Repository before the host key or a
+  password.  Fix: Type a location (a copy on a disk or a REST server),
+  Another machine; Shell, Report, Back.  No Try again.
+- `holt_no_login` (bko-backup.md, BB12): the same for a REST address with a
+  login and a bko-holt without `repo_file` in its api.
 
 ### With a fix: the disk is a little smaller
 
@@ -2257,7 +2758,7 @@ stick's config partition, flushes, then says where it is.
   │  │ disk serials and WWIDs, such as 2318E6F3A9C1                       │  │
   │  │ the UUIDs and GUIDs of disks, partitions and filesystems           │  │
   │  │ partition and filesystem labels, such as "photos"                  │  │
-  │  │ user names, and the MAC addresses of network ports                 │  │
+  │  │ user names, and MAC, IP and e-mail addresses                       │  │
   │  │ ZFS GUIDs, hostids, disk signatures and FAT serials                │  │
   │  │ the backup's address (sftp://nas.local/...) and key-file paths     │  │
   │  └────────────────────────────────────────────────────────────────────┘  │
@@ -2279,7 +2780,7 @@ stick's config partition, flushes, then says where it is.
   Enter alone.
 - The list is what `redact.rs` hides (its `Kind`s): hostnames,
   machine-ids, UUIDs and GUIDs, serials and WWIDs, labels, user names,
-  MAC addresses, other identifiers, key-file paths, and the repository
+  MAC, e-mail and IP addresses, other identifiers, key-file paths, and the repository
   and password-file paths.  The stand-ins are listed by kind, with the
   examples taken from this machine.
 - It runs `bko-holt report-bug --no-redact --output FILE`, with FILE the
@@ -2409,7 +2910,7 @@ asked for one disk at a time.
 Review
 Restore lovelace (Debian 13) from the backup of 22 Nov 2026 02:00 CET.
 Backed up from a different computer.
-Nothing has been changed on any disk yet.
+No disk is changed before you go on from here.  Back is safe.
 These disks will be ERASED, then filled from the backup:
   Disk 1: CT1000P3PSSD8, 1.00 TB, serial 2 3 1 8 E 6 F 3 A 9 C 1
   Disk 2: WDC WD20EFRX-68EUZN0, 2.00 TB,
@@ -2540,8 +3041,9 @@ the file to whoever set up your backups.
   o) OK   v) view it   a) advanced: a report that isn't redacted
 Choose [o, v, a]: a
 A report that isn't redacted keeps lovelace's hostname and machine-id,
-disk serials, UUIDs, labels, user names, MAC addresses, other IDs, the
-backup's address and key-file paths.  It holds no password or key.
+disk serials, UUIDs, labels, user names, MAC, IP and e-mail addresses,
+other IDs, the backup's address and key-file paths.  It holds no password
+or key.
 GitHub issues are public: don't attach it to an issue.  Share it
 privately, with whoever set up your backups or the developer.
 To make it, type YES, or press Enter alone to go back: yes
@@ -2580,7 +3082,7 @@ For RT10 and `holt-json.md` (D12), each named above where it's used:
                  "cmdline": null},
      "boot_prompt": {"where": "initramfs", "builder": "initramfs-tools",
                      "native": null, "us_fallback": true,
-                     "why": "initramfs.conf KEYMAP=n (vda3_crypt)",
+                     "why": "conf-hooks.d/cryptsetup KEYMAP=y, but console-setup isn't installed (vda3_crypt)",
                      "xkb": {"layout": "us", "variant": null}},
      "prompts": [{"kind": "luks", "name": "vda3_crypt",
                   "uuid": "6c1e…", "device": "vda3",
@@ -2594,7 +3096,7 @@ For RT10 and `holt-json.md` (D12), each named above where it's used:
      "at_setup": null,
      "canonical": {"layout": "de", "variant": "nodeadkeys",
                    "from": "xkb"},
-     "notes": ["boot prompt uses US: initramfs.conf KEYMAP=n"]
+     "notes": ["the start-up prompt uses US: conf-hooks.d/cryptsetup KEYMAP=y, but console-setup isn't installed (vda3_crypt)"]
    }
    ```
 
@@ -2637,7 +3139,9 @@ For RT10 and `holt-json.md` (D12), each named above where it's used:
      module, mkinitcpio's `keymap` or `sd-vconsole` hook, booster's
      `vconsole: true` (dracut.cmdline(7), mkinitcpio(8)).
    - Debian family and Chimera: `/etc/default/keyboard` (keyboard(5));
-     the prompt has it only with `KEYMAP=y` (initramfs.conf(5)).
+     the prompt has it only with `KEYMAP=y` (initramfs.conf(5)), which
+     cryptsetup-initramfs's and ZFS's `conf-hooks.d` files say last, and
+     console-setup installed.
    - OpenRC: `/etc/conf.d/keymaps`; Alpine `/etc/conf.d/loadkmap` (a
      `.bmap.gz` path, the name read from the file name).  Void
      `/etc/rc.conf` `KEYMAP=`; Slackware `/etc/rc.d/rc.keymap`.  NixOS

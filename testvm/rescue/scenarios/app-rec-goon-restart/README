@@ -1,0 +1,2 @@
+Built by ../../make-disk-fixtures.py: app-rec-goon on Haiku before the restart (RT14): Go on's
+first run (--only assemble) stops for a restart (restart_needed, end 6, exit 6).

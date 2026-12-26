@@ -186,9 +186,15 @@ class Retain(unittest.TestCase):
         self.assertEqual(self.run_retain(os.path.join(self.t, "nowhere")).returncode, 2)
 
 
-def publish_world(**kw):
-    """Four non-fleet builders; cinqcent and copland hold today's proven set."""
+def publish_world(paired=True):
+    """Four non-fleet builders; cinqcent and copland hold today's proven set, built since img-one.sh compares the
+    release image with the test copy (its provenance's `pair`), or before (PAIRED False)."""
     g, rows, pvs = TR.fresh_world()
+    for h in ("cinqcent", "copland"):
+        for p in PLATS if paired else ():
+            pv = g[h]["facts"]["images"][p]["provenance"]
+            pv["pair"] = {"platform": p, "release_sha256": pv["release"]["sha256"], "test_sha256": pv["test"]["sha256"],
+                          "entries": 9, "differs": []}
     g = {h: g[h] for h in ("cinqcent", "copland", "cage", "czerny")}
     for h in ("cage", "czerny"):
         g[h]["facts"]["images"] = {}
@@ -234,6 +240,58 @@ class Rules(unittest.TestCase):
         self.assertIn("haiku", str(c.exception))
         self.assertIn("+img panel", str(c.exception))
 
+    def test_a_skipped_panel_is_refused_and_the_way_on_named(self):
+        """A parent's proof may have skipped its panel (test_img_round.py's
+        test_panel_not_needed_is_proven); a release's may not (test2.md: "A release requires the
+        panel")."""
+        g, rows, pvs = publish_world()
+        s = pvs["haiku"]["test"]["sha256"]
+        others = [r for r in rows if r["cell"] != "img:haiku"]
+        skipped = TR.pass_row("haiku", s, panel={"result": "none", "needed": False})
+        with self.assertRaises(P.Refused) as c:
+            self.choose(g, others + [skipped])
+        self.assertIn("haiku (cinqcent: not proven (C4): its restore test (the +img panel) was skipped as not needed, "
+                      "and a release needs it passed: testvm/test2/t2 ImgTest2 haiku release --hosts cinqcent,copland tests it",
+                      str(c.exception))
+        self.assertNotIn("linux (", str(c.exception))
+        # Another image on copland: the command keeps to the refused one's holders, each to its own.
+        g["copland"]["facts"]["images"]["haiku"]["test_sha256"] = "9" * 64
+        g["copland"]["facts"]["images"]["haiku"]["provenance"] = dict(
+            pvs["haiku"], test=dict(pvs["haiku"]["test"], sha256="9" * 64))
+        with self.assertRaises(P.Refused) as c:
+            self.choose(g, others + [skipped])
+        self.assertIn("release --hosts cinqcent tests it", str(c.exception))
+        self.assertIn("release --hosts copland tests it", str(c.exception))
+        g, _, _ = publish_world()
+        # The panel run later on the same image proves it, and a later row that skipped it takes nothing back.
+        later = TR.pass_row("haiku", s, t="2026-11-26T13:00:00Z")
+        again = TR.pass_row("haiku", s, panel={"result": "none", "needed": False}, t="2026-11-26T14:00:00Z")
+        h, e = self.choose(g, others + [skipped, later, again])
+        self.assertEqual(e["haiku"]["proof"], "ImgTest2 PASS 2026-11-26T13:00:00Z (chopin), its +img panel passed")
+
+    def test_illumos_is_sent_to_a_big_host(self):
+        """Its panel's oi2610 can't run on a small one: the command alone would never prove the image."""
+        g, rows, pvs = publish_world()
+        rows = [r for r in rows if r["cell"] != "img:illumos"] + \
+            [TR.pass_row("illumos", pvs["illumos"]["test"]["sha256"], panel={"result": "none", "needed": False})]
+        with self.assertRaises(P.Refused) as c:
+            self.choose(g, rows, host="copland")
+        self.assertIn("illumos release --hosts copland,cinqcent tests it)", str(c.exception))
+        g["cinqcent"]["facts"]["images"] = {}
+        with self.assertRaises(P.Refused) as c:
+            self.choose(g, rows, plats=["illumos"])
+        self.assertIn("illumos release --hosts copland tests it, with one of chopin, cinqcent added that holds this image "
+                      "too (img-xcopy.sh): oi2610 needs a big host", str(c.exception))
+
+    def test_every_platform_has_a_panel_to_pass(self):
+        # (So the command a refusal names can prove any of them.)
+        with open(os.path.join(T2, "classes.json"), encoding="utf-8") as f:
+            panels = json.load(f)["holt"]["img_panel"]
+        for p in P.PLATFORMS:
+            with self.subTest(platform=p):
+                self.assertTrue(panels[p].get("guests"))
+                self.assertFalse(panels[p].get("blocked"))
+
     def test_a_set_past_the_cadence_is_refused_naming_the_platform(self):
         g, rows, pvs = publish_world()
         old = TR.provenance("dragonfly", TR.dig("dragonfly"), epoch="2026-11-01")
@@ -247,6 +305,92 @@ class Rules(unittest.TestCase):
         self.assertIn("26 days old", str(c.exception))
         # Within the cadence it publishes: 14 days is still in.
         self.assertEqual(len(self.choose(g, rows, today=TR.datetime.date(2026, 11, 15))[1]), 7)
+
+    def test_an_image_without_bko_rescue_is_refused_naming_the_platform(self):
+        # (Every image carries bko-rescue since 2026-12-14: one built before is not published.)
+        g, rows, pvs = publish_world()
+        for h in ("cinqcent", "copland"):
+            # (the two holders may share one provenance dict)
+            g[h]["facts"]["images"]["haiku"]["provenance"]["bins"].pop("bko-rescue", None)
+            g[h]["facts"]["images"]["netbsd"]["provenance"]["bins"].pop("rescue_commit", None)
+        with self.assertRaises(P.Refused) as c:
+            self.choose(g, rows)
+        self.assertIn("haiku (cinqcent: no bko-rescue in it (its provenance records none): every image carries "
+                      "bko-rescue: rebuild it", str(c.exception))
+        self.assertIn("netbsd (cinqcent: no bko-rescue in it (its provenance records no rescue_commit)", str(c.exception))
+        self.assertNotIn("linux (", str(c.exception))
+
+    def test_an_image_whose_pair_check_isnt_in_its_provenance_is_refused_naming_the_platform(self):
+        """C2: only the test copy is booted.  The provenance of every build says that the release image was compared
+        with it, by both SHA-256: null, or two other images', isn't that."""
+        g, rows, pvs = publish_world()
+        good = g["cinqcent"]["facts"]["images"]["openbsd"]["provenance"]["pair"]
+        for bad in (None, {}, dict(good, release_sha256="0" * 64), dict(good, test_sha256="0" * 64),
+                    dict(good, release_sha256=good["test_sha256"], test_sha256=good["release_sha256"])):
+            with self.subTest(pair=bad):
+                for h in ("cinqcent", "copland"):
+                    g[h]["facts"]["images"]["openbsd"]["provenance"]["pair"] = bad
+                with self.assertRaises(P.Refused) as c:
+                    self.choose(g, rows)
+                self.assertIn("openbsd (cinqcent: its provenance doesn't show that the release image and the tested copy "
+                              "are one build (C2, img_pair.py): rebuild it", str(c.exception))
+                self.assertNotIn("linux (", str(c.exception))
+        # A host whose image has it is taken over one whose image hasn't.
+        im = g["copland"]["facts"]["images"]["openbsd"]
+        im["provenance"] = dict(im["provenance"], pair=good)
+        h, entries = self.choose(g, rows)
+        self.assertEqual((h, all(e["paired"] for e in entries.values())), ("copland", True))
+
+    def test_an_image_from_before_the_pair_check_is_published_until_the_cadence_ends_it(self):
+        g, rows, pvs = publish_world(paired=False)
+        self.assertFalse(any(e["paired"] for e in self.choose(g, rows)[1].values()))
+        with self.assertRaisesRegex(P.Refused, "past the cadence"):
+            self.choose(g, rows, today=TR.datetime.date(2026, 12, 11))
+
+    def test_an_image_built_since_the_pair_check_but_without_it_is_refused(self):
+        """A stick/ from before the check builds two images again, whatever the day: only the day tells such a set from one
+        that the check came too late for."""
+        g, rows, pvs = publish_world(paired=False)
+        for when, ok in (("2026-12-23T23:59:59Z", True), ("2026-12-24T00:00:00Z", False), ("2027-02-01T09:00:00Z", False),
+                         (None, False)):
+            for h in ("cinqcent", "copland"):
+                im = g[h]["facts"]["images"]["openbsd"]
+                im["provenance"] = dict(im["provenance"], built={"host": h, "when": when})
+            with self.subTest(built=when):
+                if ok:
+                    self.assertFalse(self.choose(g, rows)[1]["openbsd"]["paired"])
+                    continue
+                with self.assertRaises(P.Refused) as c:
+                    self.choose(g, rows)
+                self.assertIn(f"openbsd (cinqcent: built {when[:10] if when else 'on no known day'} by a stick/ without the "
+                              "check that the release image and the tested copy are one build (C2, img_pair.py): sync stick/ "
+                              "and rebuild it", str(c.exception))
+                self.assertNotIn("linux (", str(c.exception))
+        # (With the check, on any day.)
+        g, rows, pvs = publish_world()
+        for p in PLATS:
+            g["cinqcent"]["facts"]["images"][p]["provenance"]["built"] = {"host": "x", "when": "2027-02-01T09:00:00Z"}
+        self.assertTrue(all(e["paired"] for e in self.choose(g, rows, host="cinqcent")[1].values()))
+
+    def test_a_set_with_the_pair_check_is_taken_before_one_without(self):
+        """Whatever the load; and of two hosts with older images, the one with fewer of them."""
+        g, rows, pvs = publish_world()
+        g["copland"]["probe"] = TR.probe(load=15.9)
+        self.assertEqual(self.choose(g, rows)[0], "cinqcent")
+
+        def drop(h, plats):
+            for p in plats:
+                im = g[h]["facts"]["images"][p]
+                im["provenance"] = {k: v for k, v in im["provenance"].items() if k != "pair"}
+        drop("cinqcent", ["haiku", "netbsd"])
+        h, e = self.choose(g, rows)
+        self.assertEqual((h, all(x["paired"] for x in e.values())), ("copland", True))
+        drop("copland", ["illumos"])
+        h, e = self.choose(g, rows)
+        self.assertEqual((h, [p for p in PLATS if not e[p]["paired"]]), ("copland", ["illumos"]))
+        self.assertEqual(self.choose(g, rows, host="cinqcent")[0], "cinqcent")
+        drop("copland", ["linux"])
+        self.assertEqual(self.choose(g, rows)[0], "cinqcent")       # (as many: the load decides)
 
     def test_no_host_with_every_platform_is_refused(self):
         g, rows, pvs = publish_world()
@@ -282,6 +426,16 @@ class Rules(unittest.TestCase):
         r = run("--facts-dir", cli.facts, "--today", "2026-11-27", "--dry-run", "s20261127")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("img-publish s20261127: on ", r.stdout)
+        self.assertNotIn("note:", r.stdout)
+        # Images from before the pair check are named.
+        for h in ("cinqcent", "copland"):
+            for p in ("linux", "haiku"):
+                g[h]["facts"]["images"][p]["provenance"].pop("pair", None)
+        cli.write(g, rows)
+        r = run("--facts-dir", cli.facts, "--today", "2026-11-27", "--dry-run", "s20261127")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r"(?m)^  note: (linux, haiku|haiku, linux): built before img-one.sh compared the release "
+                                   r"image with the tested copy \(C2\): only the copy was booted$")
         r = run("--facts-dir", cli.facts, "--today", "2026-12-31", "--dry-run", "s1")
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertIn("past the cadence", r.stderr)
@@ -312,7 +466,9 @@ class HostSide(unittest.TestCase):
             wr(os.path.join(d, f"bko-rescue-{p}.img"), (p + " image\n") * 5000)
             wr(os.path.join(d, "done.exit"), "0\n")
             wr(os.path.join(d, "provenance.json"), '{"platform": "%s"}\n' % p)
-            wr(os.path.join(d, "bko-bin.sha256"), "x\n")
+            wr(os.path.join(d, "bko-bin.sha256"), "%s  ./bko-holt\n%s  ./bko-rescue\n" % ("1" * 64, "2" * 64))
+            wr(os.path.join(d, "bko-holt.commit"), "a" * 40 + "\n")
+            wr(os.path.join(d, "bko-rescue.commit"), "b" * 40 + "\n")
             self.sums[p] = sha_file(os.path.join(d, f"bko-rescue-{p}.img"))
         self.before = {p: os.stat(os.path.join(self.i, p, f"bko-rescue-{p}.img")) for p in self.sums}
 
@@ -332,7 +488,8 @@ class HostSide(unittest.TestCase):
         for p, h in self.sums.items():
             n = f"bko-rescue-{p}.img"
             o = os.path.join(out, p)
-            self.assertEqual(sorted(os.listdir(o)), sorted(["SHA256SUMS", n + ".xz", "provenance.json", "bko-bin.sha256"]))
+            self.assertEqual(sorted(os.listdir(o)), sorted(["SHA256SUMS", n + ".xz", "provenance.json", "bko-bin.sha256",
+                                                            "bko-holt.commit", "bko-rescue.commit"]))
             with lzma.open(os.path.join(o, n + ".xz")) as f:
                 self.assertEqual(hashlib.sha256(f.read()).hexdigest(), h)
             self.assertEqual(rd(os.path.join(o, "SHA256SUMS")),
@@ -342,13 +499,28 @@ class HostSide(unittest.TestCase):
             self.assertEqual((st.st_ino, st.st_size, st.st_mtime_ns, st.st_nlink),
                              (self.before[p].st_ino, self.before[p].st_size, self.before[p].st_mtime_ns, 1))
             self.assertEqual(sorted(os.listdir(os.path.join(self.i, p))),
-                             sorted([n, "done.exit", "provenance.json", "bko-bin.sha256"]))
+                             sorted([n, "done.exit", "provenance.json", "bko-bin.sha256", "bko-holt.commit",
+                                     "bko-rescue.commit"]))
         self.assertEqual(json.loads(rd(os.path.join(out, "PUBLISHED.json"))), {"set": "s1"})
         self.assertIn("publish:s1:netbsd --reserve 0 8", rd(os.path.join(self.t, "cmp.log")))
         # A set is published once.
         r = self.run_host()
         self.assertEqual(r.returncode, 3)
         self.assertIn("is there already", r.stderr)
+
+    def test_an_image_without_bko_rescue_is_refused(self):
+        # (Every image carries bko-rescue since 2026-12-14: img_publish.py refuses it first; this is the host's own.)
+        os.remove(os.path.join(self.i, "netbsd", "bko-rescue.commit"))
+        r = self.run_host()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("netbsd: no %s/netbsd/bko-rescue.commit (every image carries bko-holt and bko-rescue" % self.i,
+                      r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.i, "publish", ".s1.part")))
+        wr(os.path.join(self.i, "netbsd", "bko-rescue.commit"), "b" * 40 + "\n")
+        wr(os.path.join(self.i, "netbsd", "bko-bin.sha256"), "%s  ./bko-holt\n" % ("1" * 64))
+        r = self.run_host()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("netbsd: its bko-bin.sha256 has no ./bko-rescue (rebuild it)", r.stderr)
 
     def test_an_image_that_isnt_the_proven_one_is_refused(self):
         r = self.run_host(f"netbsd=bko-rescue-netbsd.img={'0' * 64}")

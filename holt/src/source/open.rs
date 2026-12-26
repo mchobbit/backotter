@@ -9,10 +9,14 @@ use super::host::{Host, Out};
 use super::parse::{self, Dev, norm_uuid};
 use super::state::{State, Step};
 use crate::json::{Obj, Value};
-use crate::sys::safe_dev_name;
-use std::collections::BTreeMap;
+use crate::parttable::{TRIGGER, Unshown};
+use crate::sys::{dm_escaped, safe_dev_name, safe_luks_name};
+use crate::zfs_text;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+#[path = "deepin.rs"]
+mod deepin;
 #[path = "extra.rs"]
 mod extra;
 #[cfg(test)]
@@ -21,6 +25,47 @@ pub(super) use extra::{MASK_RE, SHARED_NAME_RE, esp_masks, shared_lib_names};
 /// An md array being put together: its UUID, its members with their event
 /// counts, and the first member's `mdadm --examine --export`.
 type MdGroup = (String, Vec<(String, u64)>, BTreeMap<String, String>);
+
+/// The pools whose bootfs can't be read, each with why.
+type Unread = Vec<(String, String)>;
+
+/// The way out of two LVs of one volume group that hold the same: no disk to
+/// disconnect, and `source open` activates both but for LVM's own mark.
+const LV_ADVICE: &str = "in the installed system, remove the snapshot or copy if it isn't needed (lvremove VG/LV), or mark it as one LVM doesn't activate (lvchange --setactivationskip y VG/LV: it is then listed as not backed up), and try again";
+
+/// How two devices that hold the same thing stand to each other.
+enum Pair {
+    /// Two LVs of the opened volume group VG.
+    Lvs(String),
+    /// Both on DISK.
+    OneDisk(String),
+    /// On two disks whose WWNs differ.
+    TwoDisks,
+    /// On two disks with one WWN: a copy, or one disk by two paths, which
+    /// nothing here tells apart for sure (docs/design/stick-stacks.md).
+    OneWwn(String, String),
+    Unknown,
+}
+
+/// The guard's refusals: a disk that is offline or fails takes no command.
+const LEAVE_IT_OUT: &str =
+    "; if that disk doesn't answer (dmesg says), leave it out: give --disk for the others only";
+
+/// Whether D is an md array.
+fn is_array(d: &Dev) -> bool {
+    d.kname.starts_with("md") && !matches!(d.ty.as_str(), "disk" | "part")
+}
+
+/// The disk NAME, whose partitions the kernel doesn't show: WHAT is wrong, the
+/// WAY out, and how `unmounted` lists it.
+struct Hidden {
+    name: String,
+    /// An md array, assembled by this open.
+    array: bool,
+    fstype: &'static str,
+    what: String,
+    way: String,
+}
 
 /// What `source open` was asked.
 #[derive(Debug, Clone, Default)]
@@ -62,6 +107,14 @@ fn refuse_dev<T>(code: &'static str, dev: &str, text: impl Into<String>) -> R<T>
         text: text.into(),
         dev: Some(dev.to_string()),
     })
+}
+
+/// Why fstab's mount point AT isn't one to mount on (`safe_target`).
+fn no_mount_point(at: &str) -> String {
+    if at.contains(char::REPLACEMENT_CHARACTER) {
+        return format!("fstab: {at}: a mount point whose name isn't UTF-8 isn't handled yet");
+    }
+    format!("fstab: {at} isn't a directory in the installed system (or goes through a link)")
 }
 
 /// The filesystem types a root is looked for on, besides btrfs and ZFS.
@@ -114,6 +167,17 @@ const NOT_MOUNTED: &[&str] = &[
     "pstore",
 ];
 
+/// fstab types of a share whose name may look like a file's path (9p's and
+/// virtiofs's tags, `GlusterFS`'s volume file).
+const SHARES: &[&str] = &["9p", "virtiofs", "glusterfs"];
+
+/// One of `mount_rest`'s mounts: a dataset (its name and mount point
+/// under the altroot) or an fstab line.
+enum Item {
+    Dataset(String, String),
+    Line(crate::mounts::FstabEntry),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RootAt {
     Dev {
@@ -137,6 +201,8 @@ pub struct Root {
     pub at: RootAt,
     /// `ABRoot`'s present root's label (`vos-a` or `vos-b`).
     pub abroot: Option<String>,
+    /// deepin's Roota (`deepin`).
+    pub deepin: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +213,73 @@ struct BtrfsFs {
     subvols: Vec<parse::Subvol>,
 }
 
+type Row = BTreeMap<String, String>;
+
+/// A volume group LVM passes over (`lvm_passed_over`), or a PV it doesn't
+/// list (no `vg` or `id` then).
+#[derive(Debug, Clone, Default)]
+struct Passed {
+    pvs: Vec<String>,
+    /// Other devices holding one of `pvs` too.
+    twins: Vec<Twin>,
+    vg: String,
+    id: String,
+    /// What its PVs are, for people.
+    what: String,
+    next: Next,
+    /// The system ID it isn't opened for.
+    sysid: String,
+    /// How many visible LVs it has.
+    count: Option<usize>,
+    /// Those the installed system may mount, when all of them are known.
+    lvs: Option<Vec<String>>,
+}
+
+/// A device that holds the PV of another, and HOW (`Opener::copy_words`).
+#[derive(Debug, Clone)]
+struct Twin {
+    of: String,
+    dev: String,
+    how: String,
+}
+
+impl Passed {
+    /// Every device of it.
+    fn devs(&self) -> impl Iterator<Item = &String> {
+        self.pvs.iter().chain(self.twins.iter().map(|t| &t.dev))
+    }
+
+    /// "DEV is a PV of ...", for people.
+    fn says(&self) -> String {
+        let each: Vec<String> = self
+            .pvs
+            .iter()
+            .map(|p| {
+                self.twins
+                    .iter()
+                    .filter(|t| t.of == *p)
+                    .fold(p.clone(), |s, t| format!("{s} (and {}, {})", t.dev, t.how))
+            })
+            .collect();
+        match self.what.strip_prefix("a PV") {
+            Some(rest) if each.len() > 1 => format!("{} are PVs{rest}", each.join(", ")),
+            _ => format!("{} is {}", each.join(", "), self.what),
+        }
+    }
+}
+
+/// What to do about a VG LVM passes over.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Next {
+    #[default]
+    Disconnect,
+    /// Another host's, by its system ID.
+    Foreign,
+    /// The installed system's own, by its system ID.
+    Own,
+    Exported,
+}
+
 #[derive(Debug, Clone)]
 struct MdOpen {
     dev: String,
@@ -155,6 +288,7 @@ struct MdOpen {
 
 #[derive(Debug, Clone)]
 struct LuksOpen {
+    dev: String,
     name: String,
     uuid: String,
 }
@@ -168,10 +302,19 @@ pub struct Opener<'a> {
     pub disk_info: Vec<Value>,
     devs: Vec<Dev>,
     done: Vec<String>,
+    /// The whole disks that are opened as they look, though an md superblock
+    /// marks them as a RAID1's (`whole_disks`).
+    marked: Vec<String>,
     md_open: Vec<MdOpen>,
     luks_open: Vec<LuksOpen>,
     pools: Vec<String>,
     btrfs: Vec<BtrfsFs>,
+    passed: Vec<Passed>,
+    /// Disks whose partitions the kernel doesn't show (`check_table`): the
+    /// disk, what is wrong, and what can be done.
+    unshown: Vec<Hidden>,
+    /// The root mounted at the altroot.
+    mounted: Option<Root>,
     names_md: BTreeMap<String, String>,
     names_luks: BTreeMap<String, String>,
     last_key: Option<usize>,
@@ -198,16 +341,22 @@ impl<'a> Opener<'a> {
                 altroot: o.altroot.clone(),
                 etc_upper: None,
                 tree_esps: Vec::new(),
+                tree_bes: Vec::new(),
+                view: Vec::new(),
                 steps: Vec::new(),
             },
             disks: Vec::new(),
             disk_info: Vec::new(),
             devs: Vec::new(),
             done: Vec::new(),
+            marked: Vec::new(),
             md_open: Vec::new(),
             luks_open: Vec::new(),
             pools: Vec::new(),
             btrfs: Vec::new(),
+            passed: Vec::new(),
+            unshown: Vec::new(),
+            mounted: None,
             names_md: BTreeMap::new(),
             names_luks: BTreeMap::new(),
             last_key: None,
@@ -234,6 +383,11 @@ impl<'a> Opener<'a> {
     ///
     /// The refusal that stopped it; the caller closes what `state` holds.
     pub fn run(&mut self) -> R<()> {
+        self.run_steps()
+            .map_err(|e| self.missing_unshown(self.missing_passed(e)))
+    }
+
+    fn run_steps(&mut self) -> R<()> {
         self.check_keys()?;
         self.start()?;
         self.created = true;
@@ -260,6 +414,7 @@ impl<'a> Opener<'a> {
         self.mount_rest(&root)?;
         self.extra_filesystems(&root)?;
         self.subvolumes_and_tops()?;
+        self.judge_passed(&self.fstab_text(&root))?;
         self.coverage()?;
         self.final_checks()
     }
@@ -287,17 +442,41 @@ impl<'a> Opener<'a> {
     }
 
     /// STEP recorded, then ARGV run; when it fails, whatever it left is
-    /// undone and the record dropped, and its output given back.
-    #[allow(clippy::needless_pass_by_value)]
+    /// undone (`undo_failed`), and its output given back.  A name that is
+    /// in use here already is the rescue system's own, never to be undone:
+    /// a mapping of that name isn't made, and an array's step goes by its
+    /// members only.
     fn act(&mut self, step: Step, argv: &[&str]) -> R<Result<Out, Out>> {
+        let step = match step {
+            Step::Dm { name } if close::name_there(self.h, &name) => {
+                return Ok(Err(Out::fail(1, &close::name_taken(&name))));
+            }
+            Step::Md { dev, members } if self.h.lexists(&dev) => Step::Md {
+                dev: String::new(),
+                members,
+            },
+            s => s,
+        };
         self.record(step.clone())?;
         let out = self.h.run(argv);
         if out.ok() {
             return Ok(Ok(out));
         }
-        let _ = close::undo(self.h, &step);
-        self.unrecord(&step);
+        self.undo_failed(&step);
         Ok(Err(out))
+    }
+
+    /// What STEP's failed command left, undone, and the record dropped.
+    /// When that can't be undone the record stays: the close tries it
+    /// again, and keeps the disks read-only until it's gone.
+    fn undo_failed(&mut self, step: &Step) {
+        match close::undo(self.h, step) {
+            // (A guard or a scan that failed left nothing to undo.)
+            Err(e) if !matches!(step, Step::SetRo { .. } | Step::BtrfsScan) => self.note(format!(
+                "a failed step left something open, to be closed with the rest: {e}"
+            )),
+            _ => self.unrecord(step),
+        }
     }
 
     fn cmd(&self, argv: &[&str]) -> Out {
@@ -475,7 +654,7 @@ impl<'a> Opener<'a> {
                 self.disks.push(k);
             }
         }
-        for k in &self.disks {
+        for k in &self.disks.clone() {
             let name = format!("/dev/{k}");
             let tree = Self::subtree(&all, &name);
             if let Some(d) = tree.iter().find(|d| d.label == "BACKOTTER") {
@@ -499,6 +678,48 @@ impl<'a> Opener<'a> {
                     ),
                 );
             }
+            // By multipathd, not a source left open.  Its udev rules hide
+            // what a path holds, and drop its partitions, until the table is
+            // read again and udev told.
+            let map = tree.iter().find(|d| d.ty == "mpath");
+            if map.is_some() || tree.first().is_some_and(|d| d.fstype == "mpath_member") {
+                let wwn = tree.first().and_then(|d| self.wwn(d));
+                let paths: Vec<&str> = all
+                    .iter()
+                    .filter(|d| match map {
+                        Some(m) => d.children.contains(&m.name),
+                        None => {
+                            d.name == name
+                                || d.ty == "disk"
+                                    && d.fstype == "mpath_member"
+                                    && wwn.is_some()
+                                    && self.wwn(d) == wwn
+                        }
+                    })
+                    .map(|d| d.name.as_str())
+                    .collect();
+                let held = match map.map(|m| m.name.strip_prefix("/dev/mapper/").unwrap_or(&m.name))
+                {
+                    Some(map) => format!(
+                        "{name} is held by the multipath map {map}, which multipathd made: a disk isn't opened through its map; stop multipathd (systemctl stop multipathd, and multipathd.socket where there is one), remove the map (multipath -f {map}), then"
+                    ),
+                    None => format!(
+                        "{name} is still marked as a multipath map's path (mpath_member), which hides what is on it;"
+                    ),
+                };
+                return refuse_dev(
+                    "in_use",
+                    &name,
+                    format!(
+                        "{held} make its paths plain disks again ({}; then {TRIGGER}), and try again",
+                        paths
+                            .iter()
+                            .map(|p| format!("blockdev --rereadpt {p}"))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    ),
+                );
+            }
             if let Some(d) = tree.iter().find(|d| d.ty != "disk" && d.ty != "part") {
                 return refuse_dev(
                     "in_use",
@@ -516,6 +737,7 @@ impl<'a> Opener<'a> {
                     format!("{name} isn't in lsblk's list"),
                 );
             };
+            self.check_table(d, &all)?;
             self.disk_info.push(
                 Obj::new()
                     .set("name", k.as_str())
@@ -524,6 +746,7 @@ impl<'a> Opener<'a> {
                     .build(),
             );
         }
+        self.left_out_twins(&all);
         for dir in [&self.o.work, &self.o.altroot] {
             self.h.mkdir(dir).map_err(|e| Refusal {
                 code: "state_unwritable",
@@ -535,6 +758,18 @@ impl<'a> Opener<'a> {
             return refuse(
                 "altroot_unsafe",
                 format!("{} isn't a directory", self.o.altroot),
+            );
+        }
+        // The tree's mounts are looked for by the altroot's name, and the
+        // kernel lists them by its real path.
+        if let Some(real) = self
+            .h
+            .realpath(&self.o.altroot)
+            .filter(|r| *r != self.o.altroot)
+        {
+            return refuse(
+                "altroot_unsafe",
+                format!("{} is really {real}: give --altroot {real}", self.o.altroot),
             );
         }
         if is_mounted(self.h, &self.o.altroot) {
@@ -568,7 +803,7 @@ impl<'a> Opener<'a> {
                 return refuse_dev(
                     "guard_failed",
                     &dev,
-                    format!("blockdev --setro {dev}: {}", o.why()),
+                    format!("blockdev --setro {dev}: {}{LEAVE_IT_OUT}", o.why()),
                 );
             }
             let ro = self.cmd(&["blockdev", "--getro", &dev]);
@@ -576,7 +811,7 @@ impl<'a> Opener<'a> {
                 return refuse_dev(
                     "guard_failed",
                     &dev,
-                    format!("{dev} isn't read-only after blockdev --setro"),
+                    format!("{dev} isn't read-only after blockdev --setro{LEAVE_IT_OUT}"),
                 );
             }
             self.opened.push(
@@ -589,10 +824,238 @@ impl<'a> Opener<'a> {
         Ok(())
     }
 
+    /// The whole disk D's size in bytes, as the kernel has it.
+    fn disk_size(&self, d: &Dev) -> Option<u64> {
+        let sectors = self.h.read(&format!("/sys/block/{}/size", d.kname))?;
+        sectors.trim().parse::<u64>().ok()?.checked_mul(512)
+    }
+
+    /// The whole disk D's sector size, as the kernel has it.
+    fn sector_size(&self, d: &Dev) -> u64 {
+        self.h
+            .read(&format!("/sys/block/{}/queue/logical_block_size", d.kname))
+            .and_then(|t| t.trim().parse().ok())
+            .unwrap_or(512)
+    }
+
+    /// Why the kernel shows no partition of the whole disk D, which has a
+    /// table, and how many that has.  None for a disk that holds something
+    /// as a whole (a filesystem, whose first sector may look like an MBR; a
+    /// RAID or pool member, with an older table or one that is the array's)
+    /// and isn't `marked`, and for `parttable::unshown`'s.
+    fn unshown(&self, d: &Dev) -> Option<(Unshown, usize)> {
+        let marked = self.marked.contains(&d.name);
+        if !(d.fstype.is_empty() || marked || self.old_fat(d)) || !d.children.is_empty() {
+            return None;
+        }
+        let ss = self.sector_size(d);
+        let size = self.disk_size(d).unwrap_or(u64::MAX);
+        let Some(src) = self.h.direct(&d.name) else {
+            // (No size: a card reader with no card.)
+            return (size > 0).then_some((Unshown::Unreadable, 0));
+        };
+        crate::parttable::unshown(&*src, ss, size)
+    }
+
+    /// Whether the whole disk D's filesystem is only an old one's remains
+    /// under its GPT (`parttable::under_gpt`).
+    fn old_fat(&self, d: &Dev) -> bool {
+        d.ty == "disk"
+            && (self.h.direct(&d.name))
+                .is_some_and(|src| crate::parttable::under_gpt(&*src, &d.fstype))
+    }
+
+    /// The whole disk D, of ALL, or the md array D, when its partitions
+    /// aren't shown: refused,
+    /// or, where the kernel doesn't take its table, noted with
+    /// --allow-uncovered and listed (`coverage`).  One whose GPT has lost its
+    /// start, or both copies, is noted: it was wiped, more often than not.
+    /// So is one that can't be read.
+    fn check_table(&mut self, d: &Dev, all: &[Dev]) -> R<()> {
+        let Some((why, n)) = self.unshown(d) else {
+            return Ok(());
+        };
+        let again = |w: &Unshown| matches!(w, Unshown::Unread(_) | Unshown::Dynamic);
+        let mut paths = vec![d.name.as_str()];
+        if again(&why) {
+            let wwn = self.wwn(d);
+            paths.extend(
+                all.iter()
+                    .filter(|x| x.ty == "disk" && x.name != d.name)
+                    .filter(|x| wwn.is_some() && self.wwn(x) == wwn)
+                    .filter(|x| self.unshown(x).is_some_and(|(w, _)| again(&w)))
+                    .map(|x| x.name.as_str()),
+            );
+        }
+        let (what, mut way) = why.says(n, &paths);
+        let name = &d.name;
+        let array = is_array(d);
+        // (This open stops the array again: what the kernel is told of it
+        // by hand doesn't last.)
+        if array && !matches!(why, Unshown::Unreadable) {
+            way = "if anything on it is still wanted, assemble the array by hand, repair its table and stop it again".into();
+        }
+        let out = if array {
+            "the array's disks"
+        } else {
+            "the disk"
+        };
+        let lost = "so nothing on it would be opened or named";
+        if again(&why) && !array {
+            return refuse_dev(
+                "partitions_unread",
+                name,
+                format!(
+                    "{name}: {what}, {lost}: {way}, and try again; if it still shows none, leave the disk out"
+                ),
+            );
+        }
+        let wiped = matches!(
+            why,
+            Unshown::Damaged { pmbr: false } | Unshown::NoPmbr | Unshown::Lost
+        );
+        let unread = why == Unshown::Unreadable;
+        if !wiped && !unread && !self.o.allow_uncovered {
+            return refuse_dev(
+                "partitions_unread",
+                name,
+                format!(
+                    "{name}: {what}, {lost}: {way}, and try again; or leave {out} out (--allow-uncovered lists it instead)"
+                ),
+            );
+        }
+        self.note(format!(
+            "WARNING: {name}: {what}: not opened, not backed up; {way}"
+        ));
+        self.unshown.push(Hidden {
+            name: name.clone(),
+            array,
+            fstype: if unread { "unknown" } else { "gpt" },
+            what,
+            way,
+        });
+        Ok(())
+    }
+
+    /// A note for the disks of ALL left out that have the WWN of one that is
+    /// opened: a copy may hold what that one doesn't.
+    fn left_out_twins(&mut self, all: &[Dev]) {
+        let disks = || all.iter().filter(|d| d.ty == "disk");
+        let ours = |d: &Dev| self.disks.contains(&d.kname);
+        let mut notes = Vec::new();
+        for d in disks().filter(|d| ours(d)) {
+            let Some(wwn) = self.wwn(d) else { continue };
+            let twins: Vec<&str> = disks()
+                .filter(|x| !ours(x) && self.wwn(x).as_ref() == Some(&wwn))
+                .map(|x| x.name.as_str())
+                .collect();
+            if !twins.is_empty() {
+                notes.push(format!(
+                    "{}, left out, has the WWN of {}: if it is that disk by another path, nothing is missing; if it is a copy, what was changed on it isn't in the backup",
+                    twins.join(" and "),
+                    d.name
+                ));
+            }
+        }
+        for n in notes {
+            self.note(n);
+        }
+    }
+
+    /// The refusal E, and, where it misses the root or an fstab line's
+    /// device, each disk that may have it but whose partitions the kernel
+    /// doesn't show.
+    fn missing_unshown(&self, mut e: Refusal) -> Refusal {
+        if matches!(e.code, "no_root" | "fstab_device_missing") {
+            for h in &self.unshown {
+                e.text += &format!(
+                    "; it may be on {}: {}: {}, and try again",
+                    h.name, h.what, h.way
+                );
+            }
+        }
+        e
+    }
+
+    /// The disk D's WWN, where it is one no other disk has.
+    fn wwn(&self, d: &Dev) -> Option<String> {
+        crate::blockdev::wwn(|p| self.h.read(p), &d.kname)
+    }
+
+    /// How A and B, which hold the same thing, stand to each other.
+    fn pair(&self, a: &str, b: &str) -> Pair {
+        let lv = |n: &str| {
+            let d = self.dev(n).filter(|d| d.ty != "crypt")?;
+            let (vg, _) = crate::blockdev::split_lvm_dm_name(d.name.strip_prefix("/dev/mapper/")?)?;
+            self.state
+                .steps
+                .iter()
+                .any(|s| matches!(s, Step::Vg { vg: v, .. } if *v == vg))
+                .then_some(vg)
+        };
+        if let Some(vg) = lv(a).filter(|v| lv(b).as_ref() == Some(v)) {
+            return Pair::Lvs(vg);
+        }
+        let disk = |n: &str| {
+            self.devs.iter().find(|d| {
+                d.ty == "disk"
+                    && Self::subtree(&self.devs, &d.name)
+                        .iter()
+                        .any(|x| x.name == n)
+            })
+        };
+        let (Some(x), Some(y)) = (disk(a), disk(b)) else {
+            return Pair::Unknown;
+        };
+        if x.name == y.name {
+            return Pair::OneDisk(x.name.clone());
+        }
+        match (self.wwn(x), self.wwn(y)) {
+            (Some(v), Some(w)) if v == w => Pair::OneWwn(x.name.clone(), y.name.clone()),
+            (Some(_), Some(_)) => Pair::TwoDisks,
+            _ => Pair::Unknown,
+        }
+    }
+
+    /// What B is, which holds the same thing as A.
+    fn copy_words(&self, a: &str, b: &str) -> String {
+        match self.pair(a, b) {
+            Pair::Lvs(vg) => format!("a snapshot or a copy of it, both in volume group {vg}"),
+            Pair::OneDisk(d) => format!("a copy of it, both on {d}"),
+            Pair::TwoDisks => "a copy of it: they are two different disks".into(),
+            Pair::OneWwn(..) => "a copy of it, or its disk by another path: the two disks have one WWN; leave one of them out (--disk), or shut down and disconnect it".into(),
+            Pair::Unknown => "a copy of it, or the same disk by another path".into(),
+        }
+    }
+
+    /// The refusal of A and B, which both hold WHAT, not shown to be one
+    /// disk: which of two copies to back up isn't for the stick to say.
+    fn twice(&self, code: &'static str, a: &str, b: &str, what: &str) -> Refusal {
+        let why = match self.pair(a, b) {
+            Pair::Lvs(vg) => format!(
+                "and are two LVs of volume group {vg}, so one is a snapshot or a copy: not opened; {LV_ADVICE}"
+            ),
+            Pair::OneDisk(d) => format!(
+                "and are both on {d}, so one is a copy: not opened; remove the copy and try again"
+            ),
+            Pair::TwoDisks => "and are two different disks (their WWNs differ), so one is a copy: not opened; disconnect the copy and try again".into(),
+            Pair::OneWwn(x, y) => format!(
+                "and their disks have one WWN, so they may be one disk by two paths, or one is a copy: not opened; leave one of {x} and {y} out (--disk with the others only), or shut down and disconnect it: either path, or the copy"
+            ),
+            Pair::Unknown => "and no WWN shows them to be one disk: not opened; if one is a copy of the other, disconnect the copy and try again; if they are one disk by two paths, which the stick can't tell, disconnect one path and try again".into(),
+        };
+        Refusal {
+            code,
+            text: format!("{a} and {b} hold the same {what}, {why}"),
+            dev: None,
+        }
+    }
+
     // ---- the layers --------------------------------------------------------
 
     fn open_layers(&mut self) -> R<()> {
         self.refresh()?;
+        self.whole_disks()?;
         for _ in 0..4 {
             let n = self.state.steps.len();
             self.md_layer()?;
@@ -608,7 +1071,28 @@ impl<'a> Opener<'a> {
         self.zfs_layer()?;
         self.refresh()?;
         self.btrfs_layer()?;
+        self.array_tables()?;
         self.d3()
+    }
+
+    /// `check_table` for the md arrays, and a note for each that has
+    /// partitions, which load doesn't make (`md_partitions`).
+    fn array_tables(&mut self) -> R<()> {
+        self.unshown.retain(|h| !h.array);
+        let mut seen = BTreeSet::new();
+        for d in self.devs.clone() {
+            if is_array(&d) && seen.insert(d.kname.clone()) {
+                self.check_table(&d, &[])?;
+                let mut on = d.children.iter().filter_map(|c| self.dev(c));
+                if on.any(|c| c.ty == "part") {
+                    self.note(format!(
+                        "WARNING: {} has a partition table: its files are backed up, but bko-holt load makes no partitions inside an md array, so it won't restore this disk layout",
+                        d.name
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Everything but the guards undone, for the second pass.
@@ -622,9 +1106,11 @@ impl<'a> Opener<'a> {
         self.luks_open.clear();
         self.pools.clear();
         self.btrfs.clear();
+        self.passed.clear();
         self.degraded.clear();
         self.unmounted.clear();
         self.mounts.clear();
+        self.state.view.clear();
         self.opened.retain(|v| v.get_str("kind") == Some("set_ro"));
         self.open_layers()
     }
@@ -713,10 +1199,63 @@ impl<'a> Opener<'a> {
         Ok(format!("/dev/mapper/{name}"))
     }
 
+    /// Looks for the whole disks that an md superblock marks as those of a
+    /// RAID1 whose data starts where they do, and that show partitions.  Two
+    /// or more of one array are refused; one alone is opened as the disk it
+    /// looks like, with a note.
+    fn whole_disks(&mut self) -> R<()> {
+        let mut found = Vec::new();
+        for d in self.devs.iter().filter(|d| d.ty == "disk") {
+            let Some(src) = self.h.direct(&d.name) else {
+                continue;
+            };
+            let ss = self.sector_size(d);
+            if let Some(md) = crate::probe::md::member(&*src, ss) {
+                // (To stop an array doesn't bring its disks' partitions back.)
+                let table = crate::parttable::unshown(&*src, ss, src.size());
+                let hidden = matches!(table, Some((Unshown::Unread(_), _)));
+                let parts = hidden || !d.children.is_empty();
+                // (One with nothing on it may have lost its table.)
+                if parts || crate::probe::probe_all(&*src).len() < 2 {
+                    found.push((d.clone(), md, parts));
+                }
+            }
+        }
+        self.marked.clear();
+        for (d, md, _) in found.iter().filter(|x| x.2) {
+            let all: Vec<&str> = (found.iter().filter(|x| x.1.uuid == md.uuid))
+                .map(|x| x.0.name.as_str())
+                .collect();
+            let array = md.array();
+            if all.len() > 1 {
+                return refuse_dev(
+                    "md_unhandled",
+                    &all.join(" "),
+                    format!(
+                        "{} are disks of one RAID1 ({array}) that is partitioned inside, and one may be out of date: back up the running system instead; if it no longer starts, connect only the one of them known to be current; if that RAID1 was given up long ago and the disks are in use by themselves, its old superblocks are the cause, and backing up the running system works then too",
+                        all.join(" and ")
+                    ),
+                );
+            }
+            self.marked.push(d.name.clone());
+            if d.children.is_empty() {
+                self.check_table(d, &[])?;
+            }
+            self.note(format!(
+                "{} is marked as a disk of a RAID1 ({array}, last updated {}), but opened as a disk of its own; if this machine runs on that array, the backup is of one half of it, maybe an old or incomplete one, which bko-holt load restores as a plain disk",
+                d.name,
+                crate::report::rfc3339(md.updated)
+            ));
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_lines)]
     fn md_layer(&mut self) -> R<()> {
         // UUID -> (members with their event counts, the export of the first).
         let mut groups: Vec<MdGroup> = Vec::new();
+        // Each member, its own ID and its event count.
+        let mut ids: Vec<(String, String, u64)> = Vec::new();
         let cands: Vec<String> = self
             .devs
             .iter()
@@ -743,6 +1282,16 @@ impl<'a> Opener<'a> {
                 None => parse::examine_events(&self.cmd(&["mdadm", "--examine", &m]).stdout)
                     .unwrap_or(0),
             };
+            let id = ex.get("MD_DEV_UUID").cloned().unwrap_or_default();
+            // `mdadm --assemble` takes one of two, and says nothing.  (With
+            // other event counts the lower is stale, and named.)
+            if let Some((a, ..)) = ids
+                .iter()
+                .find(|(_, i, e)| !id.is_empty() && *i == id && *e == events)
+            {
+                return Err(self.twice("md_unhandled", a, &m, "RAID member"));
+            }
+            ids.push((m.clone(), id, events));
             match groups.iter_mut().find(|g| g.0 == uuid) {
                 Some(g) => g.1.push((m, events)),
                 None => groups.push((uuid, vec![(m, events)], ex)),
@@ -891,11 +1440,38 @@ impl<'a> Opener<'a> {
     // LUKS -----------------------------------------------------------------
 
     /// D5: a volume with no keyslot a passphrase or key file opens.
-    fn d5(&mut self, dev: &str, fsver: &str) -> R<()> {
+    /// INSTALLED: a name DEV has on the installed system too.
+    fn d5(&mut self, dev: &str, fsver: &str, installed: &str) -> R<()> {
         let json = if fsver == "1" {
             None
         } else {
             let o = self.cmd(&["cryptsetup", "luksDump", "--dump-json-metadata", dev]);
+            // Only a LUKS2 header has the JSON dump (LUKS1, or a cryptsetup
+            // before 2.4, fails): not read, the volume isn't taken for LUKS1.
+            if let Some(e) = o
+                .ok()
+                .then(|| crate::json::parse(&o.stdout).err())
+                .flatten()
+            {
+                self.log_unread(&o.stdout);
+                return refuse_dev(
+                    "luks_unreadable",
+                    dev,
+                    format!(
+                        "{dev}'s LUKS2 metadata can't be read (cryptsetup luksDump --dump-json-metadata: {e}), so its keyslots, and whether it has integrity, aren't known: not opened; see {}",
+                        super::LOG
+                    ),
+                );
+            }
+            if o.ok() && parse::luks2_reencrypt_crashed(&o.stdout) {
+                return refuse_dev(
+                    "luks_unhandled",
+                    dev,
+                    format!(
+                        "a re-encryption of {dev} was interrupted while it ran, and opening it would write to the disk to repair it, so no passphrase opens it read-only: not opened; start the installed system, finish the re-encryption there (cryptsetup reencrypt --resume-only {installed}), and try again"
+                    ),
+                );
+            }
             if o.ok() && parse::luks2_integrity(&o.stdout) {
                 return refuse_dev(
                     "luks_unhandled",
@@ -982,6 +1558,9 @@ impl<'a> Opener<'a> {
                 format!("{name:?} can't be a mapping's name"),
             );
         }
+        if close::name_there(self.h, name) {
+            return refuse_dev("in_use", dev, close::name_taken(name));
+        }
         let step = Step::Luks {
             name: name.to_string(),
         };
@@ -1006,8 +1585,7 @@ impl<'a> Opener<'a> {
             why = o.why();
         }
         let Some((i, kn)) = opened else {
-            let _ = close::undo(self.h, &step);
-            self.unrecord(&step);
+            self.undo_failed(&step);
             return refuse_dev(
                 "no_key",
                 dev,
@@ -1015,13 +1593,10 @@ impl<'a> Opener<'a> {
             );
         };
         self.last_key = Some(i);
-        let ro = self.cmd(&["blockdev", "--getro", &format!("/dev/mapper/{name}")]);
+        let node = format!("/dev/mapper/{}", dm_escaped(name));
+        let ro = self.cmd(&["blockdev", "--getro", &node]);
         if ro.stdout.trim() != "1" {
-            return refuse_dev(
-                "not_read_only",
-                dev,
-                format!("/dev/mapper/{name} isn't read-only"),
-            );
+            return refuse_dev("not_read_only", dev, format!("{node} isn't read-only"));
         }
         Ok(kn)
     }
@@ -1034,6 +1609,9 @@ impl<'a> Opener<'a> {
             .filter(|d| !self.done.contains(&d.name))
             .cloned()
             .collect();
+        // All of them looked at before a key is asked for: what no key
+        // helps with is said first.
+        let mut found: Vec<(Dev, String)> = Vec::new();
         for d in cands {
             let uuid = if d.uuid.is_empty() {
                 self.must("luks_unreadable", &["cryptsetup", "luksUUID", &d.name])?
@@ -1042,7 +1620,21 @@ impl<'a> Opener<'a> {
             } else {
                 d.uuid.clone()
             };
-            self.d5(&d.name, &d.fsver)?;
+            self.d5(&d.name, &d.fsver, &format!("/dev/disk/by-uuid/{uuid}"))?;
+            // (The other one may be open already: it was on a disk, this one
+            // is on an LV.)
+            let open = self.luks_open.iter().map(|l| (&l.dev, &l.uuid));
+            let before = found.iter().map(|(b, u)| (&b.name, u));
+            if let Some((a, _)) = open
+                .chain(before)
+                .find(|(_, u)| norm_uuid(u) == norm_uuid(&uuid))
+            {
+                let what = format!("LUKS volume ({uuid})");
+                return Err(self.twice("luks_unhandled", a, &d.name, &what));
+            }
+            found.push((d, uuid));
+        }
+        for (d, uuid) in found {
             let name = self
                 .names_luks
                 .get(&norm_uuid(&uuid))
@@ -1055,9 +1647,19 @@ impl<'a> Opener<'a> {
                 d.kname.clone(),
                 d.name.clone(),
             ];
+            if let Some(l) = self.luks_open.iter().find(|l| l.name == name) {
+                return refuse(
+                    "names_differ",
+                    format!(
+                        "{} and {} would both be opened as {name}, by the installed system's crypttab or kernel command line: not opened; leave the disk that isn't the system's out (--disk with the others only), or correct that file, and try again",
+                        l.dev, d.name
+                    ),
+                );
+            }
             let key = self.luks_open(&d.name, &name, &names)?;
             self.done.push(d.name.clone());
             self.luks_open.push(LuksOpen {
+                dev: d.name.clone(),
                 name: name.clone(),
                 uuid: norm_uuid(&uuid),
             });
@@ -1077,13 +1679,15 @@ impl<'a> Opener<'a> {
 
     // LVM ------------------------------------------------------------------
 
+    /// LVM's settings to see PVS only.  A disk in /etc/multipath/wwids is one
+    /// too: `start` refuses those a map holds.
     fn lvm_base(pvs: &[String]) -> String {
         let accept = pvs.iter().fold(String::new(), |mut s, p| {
             let _ = write!(s, "\"a|{}|\", ", parse::regex_exact(p));
             s
         });
         format!(
-            "devices {{ use_devicesfile=0 global_filter=[ {accept}\"r|.*|\" ] scan_lvs=0 hints=\"none\" }} global {{ metadata_read_only=1 use_lvmlockd=0 use_lvmpolld=0 event_activation=0 thin_check_options=[ \"-q\" ] }} backup {{ backup=0 archive=0 }}"
+            "devices {{ use_devicesfile=0 global_filter=[ {accept}\"r|.*|\" ] scan_lvs=0 hints=\"none\" multipath_component_detection=0 }} global {{ metadata_read_only=1 use_lvmlockd=0 use_lvmpolld=0 event_activation=0 thin_check_options=[ \"-q\" ] }} backup {{ backup=0 archive=0 }}"
         )
     }
 
@@ -1117,6 +1721,541 @@ impl<'a> Opener<'a> {
         }
     }
 
+    /// The rows of KIND in the JSON report ARGS (on PVS) prints.  One that
+    /// can't be read is refused: taken as no rows, the VG would stay closed
+    /// without a word, its PVs being passed over as a layer's members.
+    fn lvm_rows(
+        &self,
+        cfg: &str,
+        args: &[&str],
+        kind: &str,
+        pvs: &[String],
+    ) -> R<Vec<BTreeMap<String, String>>> {
+        let text = self.lvm_must(cfg, args)?;
+        self.lvm_read(&text, args[0], kind, pvs)
+    }
+
+    fn lvm_read(
+        &self,
+        text: &str,
+        cmd: &str,
+        kind: &str,
+        pvs: &[String],
+    ) -> R<Vec<BTreeMap<String, String>>> {
+        parse::lvm_report(text, kind).or_else(|e| {
+            self.log_unread(text);
+            refuse(
+                "lvm_failed",
+                format!(
+                    "{cmd}'s JSON report on {} can't be read ({e}); see {}",
+                    pvs.join(", "),
+                    super::LOG
+                ),
+            )
+        })
+    }
+
+    /// The start of an output that can't be read, for the log.
+    fn log_unread(&self, text: &str) {
+        let start: String = text.chars().take(400).collect();
+        self.h.log(&format!("  not read: {start:?}"));
+    }
+
+    /// The VGs on PVS that LVM passes over without a word, kept in
+    /// `passed`: another host's (its system ID) and a shared one (its lock
+    /// type, which needs lvmlockd), which aren't among VGS, what `vgs`
+    /// listed; an exported one, which only `lvs` leaves out; and a PV `pvs`
+    /// has no row for (a clustered VG's).  Never opened: another machine may
+    /// have them in use.  `judge_passed` says what comes of them.  The rows
+    /// of `pvs`, none from an lvm2 too old for it.
+    fn lvm_passed_over(&mut self, cfg: &str, pvs: &[String], vgs: &[Row]) -> R<Vec<Row>> {
+        let args = [
+            "pvs",
+            "--foreign",
+            "--shared",
+            "--reportformat",
+            "json",
+            "-o",
+            "pv_name,pv_uuid,vg_name,vg_uuid,vg_attr,vg_systemid,vg_lock_type,lv_count,pv_mda_used_count,pe_start",
+            "--units",
+            "b",
+            "--nosuffix",
+        ];
+        let o = self.lvm(cfg, &args);
+        if !o.ok() {
+            if parse::lvm_too_old(&o.stderr) {
+                return Ok(Vec::new());
+            }
+            return refuse(
+                "lvm_failed",
+                format!("{} failed: {}", args.join(" "), o.why()),
+            );
+        }
+        let rows = self.lvm_read(&o.stdout, "pvs", "pv", pvs)?;
+        let field = |r: &Row, k: &str| r.get(k).cloned().unwrap_or_default();
+        let real = |p: &str| self.h.realpath(p).unwrap_or_else(|| p.to_string());
+        let mut found: Vec<Passed> = Vec::new();
+        for r in &rows {
+            let (vg, id) = (field(r, "vg_name"), field(r, "vg_uuid"));
+            let listed = vgs.iter().any(|v| field(v, "vg_uuid") == id);
+            let exported = parse::vg_exported(r);
+            // `[unknown]`: a PV that isn't here.
+            let pv = field(r, "pv_name");
+            // In no VG that LVM knows of, and with no metadata area in use to
+            // say so itself: its VG's metadata may be on a disk that isn't
+            // here (an lvm2 before 2.02.146 didn't mark such a PV as used).
+            if vg.is_empty() && field(r, "pv_mda_used_count") == "0" && !pv.starts_with('[') {
+                found.push(Passed {
+                    count: (!self.holds_data(&pv, &field(r, "pe_start"))).then_some(0),
+                    what: self.damaged(&pv).unwrap_or_else(|| "a PV without metadata (its volume group's is on a disk that isn't here, or it is left over from a removed one)".into()),
+                    pvs: vec![pv],
+                    ..Passed::default()
+                });
+                continue;
+            }
+            if vg.is_empty() || (listed && !exported) || pv.starts_with('[') {
+                continue;
+            }
+            if let Some(p) = found.iter_mut().find(|p| p.id == id) {
+                p.pvs.push(pv);
+                continue;
+            }
+            let (sysid, lock) = (field(r, "vg_systemid"), field(r, "vg_lock_type"));
+            // It holds none of its VG's metadata, and no PV that does is here.
+            let unknown = vg == "[unknown]";
+            let (whose, next) = if !matches!(lock.as_str(), "" | "none") {
+                (
+                    format!(
+                        "is shared between machines (lock type {lock:?}, which needs lvmlockd)"
+                    ),
+                    Next::Disconnect,
+                )
+            } else if !listed && !sysid.is_empty() {
+                (
+                    format!("belongs to another host (system ID {sysid:?})"),
+                    Next::Foreign,
+                )
+            } else if exported {
+                ("is exported".to_string(), Next::Exported)
+            } else {
+                ("vgs doesn't list".to_string(), Next::Disconnect)
+            };
+            found.push(Passed {
+                what: if unknown {
+                    self.damaged(&pv).unwrap_or_else(|| {
+                        "a PV of a volume group whose metadata isn't found (on a disk that isn't here?)".into()
+                    })
+                } else {
+                    format!("a PV of volume group {vg:?}, which {whose}")
+                },
+                pvs: vec![pv],
+                twins: Vec::new(),
+                next,
+                sysid,
+                vg: if unknown { String::new() } else { vg },
+                id,
+                count: field(r, "lv_count").parse().ok().filter(|_| !unknown),
+                lvs: None,
+            });
+        }
+        for p in pvs {
+            let uuid = self
+                .devs
+                .iter()
+                .find(|d| d.name == *p)
+                .map(|d| d.uuid.clone())
+                .unwrap_or_default();
+            if rows.iter().any(|r| real(&field(r, "pv_name")) == real(p)) {
+                continue;
+            }
+            // A copy of a PV that has a row, or another path to it: LVM
+            // lists one of them.
+            if let Some(r) = rows
+                .iter()
+                .find(|r| !uuid.is_empty() && field(r, "pv_uuid") == uuid)
+            {
+                let pv = field(r, "pv_name");
+                if let Some(f) = found.iter_mut().find(|f| f.pvs.contains(&pv)) {
+                    f.twins.push(Twin {
+                        how: self.copy_words(&pv, p),
+                        of: pv,
+                        dev: p.clone(),
+                    });
+                }
+                continue;
+            }
+            found.push(Passed {
+                pvs: vec![p.clone()],
+                what: "a PV that LVM doesn't list (of a clustered volume group?)".into(),
+                ..Passed::default()
+            });
+        }
+        found.retain(|p| {
+            if p.count == Some(0) {
+                let none = if p.vg.is_empty() {
+                    "no filesystem is found at its start"
+                } else {
+                    "it has no visible LVs"
+                };
+                self.notes.push(format!("{}: not opened; {none}", p.says()));
+            }
+            p.count != Some(0)
+        });
+        if found.iter().any(|p| !p.id.is_empty()) {
+            let o = self.lvm(
+                cfg,
+                &[
+                    "lvs",
+                    "--foreign",
+                    "--shared",
+                    "--reportformat",
+                    "json",
+                    "-o",
+                    "vg_uuid,lv_name,lv_attr",
+                ],
+            );
+            let lvs = o
+                .ok()
+                .then(|| parse::lvm_report(&o.stdout, "lv").ok())
+                .flatten()
+                .unwrap_or_default();
+            for p in found.iter_mut().filter(|p| !p.id.is_empty()) {
+                let mine: Vec<&Row> = lvs.iter().filter(|l| field(l, "vg_uuid") == p.id).collect();
+                // Not each of them listed (an exported VG's never are).
+                if p.count.is_none_or(|n| mine.len() < n) {
+                    continue;
+                }
+                // Not a thin pool (its volumes are listed too), nor an LV
+                // the installed system doesn't activate either.
+                p.lvs = Some(
+                    mine.iter()
+                        .filter(|l| {
+                            let a = field(l, "lv_attr");
+                            !a.starts_with('t') && a.chars().nth(9) != Some('k')
+                        })
+                        .map(|l| field(l, "lv_name"))
+                        .collect(),
+                );
+            }
+        }
+        for p in &found {
+            let mut p = p.clone();
+            // Whose it is isn't known before the root is.
+            if p.next == Next::Foreign {
+                p.what = format!(
+                    "a PV of volume group {:?}, which has a system ID ({:?})",
+                    p.vg, p.sysid
+                );
+            }
+            self.note(format!("{}: not opened", p.says()));
+        }
+        self.passed.extend(found);
+        Ok(rows)
+    }
+
+    /// What PV is, where its own metadata area is damaged.  Only one area,
+    /// near its start, is looked at.
+    fn damaged(&self, pv: &str) -> Option<String> {
+        const LOOK: usize = 2 << 20;
+        let b = self.h.read_dev(pv, LOOK)?;
+        let d = crate::probe::lvm::probe(&crate::bytes::MemSource(b))?
+            .details
+            .build();
+        let [area] = d.get_arr("metadata_areas")?.as_slice() else {
+            return None;
+        };
+        let end = area
+            .get("offset")?
+            .as_u64()?
+            .checked_add(area.get("size")?.as_u64()?)?;
+        let e = d.get_str("metadata_error")?;
+        // Ignored, or empty: its VG's is on another PV.
+        (end <= LOOK as u64 && !e.starts_with("metadata area is ")).then(|| {
+            format!(
+                "a PV whose own metadata area is damaged ({e}), so its volume group isn't known"
+            )
+        })
+    }
+
+    /// Whether PV's extents, which begin at START (bytes), begin with
+    /// something known, swap aside: a filesystem in an LV.  Other bytes may be left from
+    /// before it was a PV.
+    fn holds_data(&self, pv: &str, start: &str) -> bool {
+        const LOOK: usize = 1 << 20;
+        let Some(start) = start.parse().ok().filter(|s| *s <= 64 * LOOK) else {
+            return false;
+        };
+        self.h
+            .read_dev(pv, start + LOOK)
+            .and_then(|b| b.get(start..).map(<[u8]>::to_vec))
+            .is_some_and(|b| {
+                let found = crate::probe::probe_all(&crate::bytes::MemSource(b));
+                found.iter().any(|c| c.kind != "swap")
+            })
+    }
+
+    /// The VGs opened.
+    fn opened_vgs(&self) -> Vec<&str> {
+        self.opened
+            .iter()
+            .filter(|v| v.get_str("kind") == Some("vg"))
+            .filter_map(|v| v.get_str("vg"))
+            .collect()
+    }
+
+    /// The VGs LVM passed over, the installed system's fstab being TEXT:
+    /// those it starts without (each LV has noauto, nofail or swap lines
+    /// only, or is one LVM skips), and the others.  A VG with the installed
+    /// system's own system ID is opened there, so an LV with a nofail line is
+    /// mounted; where its ID can't be told, it may be.  A name an opened VG
+    /// has is that VG's in fstab.
+    fn sort_passed(&self, text: &str) -> (Vec<Passed>, Vec<Passed>) {
+        let lines = crate::mounts::parse_fstab(text);
+        let opened = self.opened_vgs();
+        let own = if self.passed.iter().any(|p| p.next == Next::Foreign) {
+            self.own_system_ids()
+        } else {
+            Some(super::systemid::Own::default())
+        };
+        let spared = |p: &Passed, lv: &String| {
+            let names = [
+                format!("/dev/{}/{lv}", p.vg),
+                format!("/dev/mapper/{}", parse::dm_name(&p.vg, lv)),
+            ];
+            let away: &[&str] = match (p.next, &own) {
+                (Next::Own, _) | (Next::Foreign, None) => &["noauto"],
+                _ => &["noauto", "nofail"],
+            };
+            let mut its = lines.iter().filter(|e| names.contains(&e.spec)).peekable();
+            its.peek().is_some()
+                && its
+                    .all(|e| e.vfstype == "swap" || e.options.split(',').any(|o| away.contains(&o)))
+        };
+        self.passed
+            .iter()
+            .cloned()
+            .map(|mut p| {
+                if p.next == Next::Foreign
+                    && own.as_ref().is_some_and(|o| o.has(&p.sysid))
+                {
+                    p.next = Next::Own;
+                    p.what = format!(
+                        "a PV of volume group {:?}, which has the installed system's own system ID ({:?})",
+                        p.vg, p.sysid
+                    );
+                }
+                p
+            })
+            .partition(|p| {
+                p.lvs.as_ref().is_some_and(|l| {
+                    l.is_empty()
+                        || (!opened.contains(&p.vg.as_str()) && l.iter().all(|lv| spared(p, lv)))
+                })
+            })
+    }
+
+    /// The system IDs whose VGs the installed system opens (`systemid`).
+    fn own_system_ids(&self) -> Option<super::systemid::Own> {
+        let alt = &self.o.altroot;
+        super::systemid::own_ids(&|rel| {
+            let text = self.read_in(alt, rel);
+            let there = || {
+                self.view_path(rel)
+                    .unwrap_or_else(|| self.in_root(alt, rel))
+                    .is_some_and(|p| self.h.lexists(&p))
+            };
+            if text.is_none() && there() {
+                return None;
+            }
+            Some(text)
+        })
+    }
+
+    /// What comes of the VGs LVM passed over: listed in `unmounted` where
+    /// the installed system starts without them (`sort_passed`), or with
+    /// --allow-uncovered; else refused.
+    fn judge_passed(&mut self, text: &str) -> R<()> {
+        let (spared, others) = self.sort_passed(text);
+        if !others.is_empty() && !self.o.allow_uncovered {
+            return Err(self.passed_refusal(&others, " (--allow-uncovered lists it instead)"));
+        }
+        let why = "; the installed system starts without its LVs (fstab's noauto, nofail or swap lines, or LVs that LVM skips)";
+        for (p, why) in spared
+            .iter()
+            .map(|p| (p, why))
+            .chain(others.iter().map(|p| (p, "")))
+        {
+            for pv in p.devs() {
+                self.unmounted.push(
+                    Obj::new()
+                        .set("kind", "filesystem")
+                        .set("name", pv.as_str())
+                        .set("fstype", "LVM2_member")
+                        .set("why", format!("{}: not opened, not backed up{why}", p.what))
+                        .build(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The refusal E, or, where what it misses (the root, or an fstab line's
+    /// device) may be in a VG LVM passed over, that VG's.  --allow-uncovered
+    /// brings neither back.
+    fn missing_passed(&self, e: Refusal) -> Refusal {
+        if self.o.allow_uncovered || self.passed.is_empty() {
+            return e;
+        }
+        let may: Vec<Passed> = match (e.code, &self.mounted) {
+            ("no_root", _) => self.passed.clone(),
+            ("fstab_device_missing", Some(root)) => {
+                let spec = e.dev.as_deref().unwrap_or_default();
+                self.sort_passed(&self.fstab_text(root))
+                    .1
+                    .into_iter()
+                    .filter(|p| self.may_hold(p, spec))
+                    .collect()
+            }
+            _ => return e,
+        };
+        if may.is_empty() {
+            return e;
+        }
+        self.passed_refusal(&may, "")
+    }
+
+    /// Whether the missing device SPEC, of an fstab line, may be an LV of P:
+    /// by its VG's name where it gives one.
+    fn may_hold(&self, p: &Passed, spec: &str) -> bool {
+        // A partition, by its own name or by its place.
+        if ["PARTUUID=", "PARTLABEL="]
+            .iter()
+            .any(|k| spec.starts_with(k))
+        {
+            return false;
+        }
+        let name = match spec.strip_prefix("/dev/") {
+            // Device-mapper's are the only links by-id has to an LV.
+            Some(n) => match n.strip_prefix("disk/by-id/") {
+                Some(id) => match id.strip_prefix("dm-name-") {
+                    Some(dm) => format!("mapper/{dm}"),
+                    None => return id.starts_with("dm-uuid-LVM-"),
+                },
+                None if ["by-partuuid/", "by-partlabel/", "by-path/"]
+                    .iter()
+                    .any(|d| n.strip_prefix("disk/").is_some_and(|n| n.starts_with(d))) =>
+                {
+                    return false;
+                }
+                None if n.starts_with("disk/") => return true,
+                None => n.to_string(),
+            },
+            // A filesystem's UUID or label.
+            None => return true,
+        };
+        let of = |vg: &str| {
+            let dm = format!("mapper/{}", parse::dm_name(vg, ""));
+            name.strip_prefix(vg).is_some_and(|r| r.starts_with('/'))
+                || name.strip_prefix(&dm).is_some_and(|r| !r.starts_with('-'))
+        };
+        if p.vg.is_empty() {
+            return name.contains('/');
+        }
+        of(&p.vg) && !self.opened_vgs().contains(&p.vg.as_str())
+    }
+
+    /// Whether any PV of P is on a disk of the root's, which can't be
+    /// disconnected.
+    fn beside_root(&self, p: &Passed) -> bool {
+        let root = self
+            .mounted
+            .as_ref()
+            .map(|r| self.root_disks(r))
+            .unwrap_or_default();
+        !root.is_empty()
+            && p.devs()
+                .any(|p| self.disks_of(p).iter().any(|d| root.contains(d)))
+    }
+
+    fn passed_refusal(&self, passed: &[Passed], flag: &str) -> Refusal {
+        let each: Vec<String> = passed
+            .iter()
+            .map(|p| {
+                let next = match (p.next, self.beside_root(p)) {
+                    (Next::Own, _) => {
+                        "the stick can't open a volume group with a system ID: back up from the running installed system".to_string()
+                    }
+                    (Next::Exported, true) => {
+                        "import it on the installed system (vgimport), and try again".into()
+                    }
+                    (Next::Exported, false) => {
+                        "import it on the installed system (vgimport), or disconnect that disk, and try again".into()
+                    }
+                    (Next::Disconnect, true) => "back up from the running installed system".into(),
+                    (Next::Foreign, true) => format!(
+                        "if `lvm systemid` on the installed system says {:?}, it is this machine's own: back up from the running system instead; if not, the installed system doesn't open it either: to leave it out, give each of its LVs a noauto line in the installed system's /etc/fstab, and try again",
+                        p.sysid
+                    ),
+                    (Next::Disconnect, false) => {
+                        "disconnect that disk and try again, or back up from the running installed system".into()
+                    }
+                    (Next::Foreign, false) => format!(
+                        "if `lvm systemid` on the installed system says {:?}, it is this machine's own: back up from the running system instead; if not, disconnect that disk and try again",
+                        p.sysid
+                    ),
+                };
+                format!(
+                    "{}: LVM passes over it here and it isn't opened, so what is on it wouldn't be backed up; {next}",
+                    p.says()
+                )
+            })
+            .collect();
+        Refusal {
+            code: "uncovered",
+            text: format!("{}{flag}", each.join(". ")),
+            dev: None,
+        }
+    }
+
+    /// The filter's settings (`lvm_base`) for VG alone: without the PVs of
+    /// another VG of its name (an exported one), which LVM can't tell from
+    /// it by name.  ROWS: `pvs`'s.
+    fn lvm_alone(base: &str, vg: &Row, vgs: &[Row], rows: &[Row], pvs: &[Dev]) -> R<String> {
+        let field = |r: &Row, k: &str| r.get(k).cloned().unwrap_or_default();
+        let (name, id) = (field(vg, "vg_name"), field(vg, "vg_uuid"));
+        let other = |r: &&Row| field(r, "vg_name") == name && field(r, "vg_uuid") != id;
+        let theirs: Vec<&Row> = rows.iter().filter(other).collect();
+        let twins: Vec<&Row> = vgs.iter().filter(other).collect();
+        if twins.iter().any(|v| !parse::vg_exported(v)) || (!twins.is_empty() && theirs.is_empty())
+        {
+            return refuse(
+                "lvm_failed",
+                format!(
+                    "two volume groups here are named {name}: not opened; rename one of them on the installed system (vgrename UUID NAME: {id} or {}), or disconnect its disk, and try again",
+                    twins
+                        .iter()
+                        .map(|v| field(v, "vg_uuid"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            );
+        }
+        if theirs.is_empty() {
+            return Ok(base.to_string());
+        }
+        let own: Vec<String> = pvs
+            .iter()
+            .filter(|d| {
+                !theirs.iter().any(|r| {
+                    field(r, "pv_name") == d.name
+                        || (!d.uuid.is_empty() && field(r, "pv_uuid") == d.uuid)
+                })
+            })
+            .map(|d| d.name.clone())
+            .collect();
+        Ok(Self::lvm_base(&own))
+    }
+
     #[allow(clippy::too_many_lines)]
     fn lvm_layer(&mut self) -> R<()> {
         let pvs: Vec<String> = self
@@ -1135,39 +2274,42 @@ impl<'a> Opener<'a> {
         self.done.extend(pvs.iter().cloned());
         let base = Self::lvm_base(&pvs);
         let q = Self::lvm_cfg(&base, &[]);
-        let vgs = parse::lvm_report(
-            &self.lvm_must(
-                &q,
-                &[
-                    "vgs",
-                    "--reportformat",
-                    "json",
-                    "-o",
-                    "vg_name,vg_uuid,vg_attr",
-                ],
-            )?,
+        let vgs = self.lvm_rows(
+            &q,
+            &[
+                "vgs",
+                "--reportformat",
+                "json",
+                "-o",
+                "vg_name,vg_uuid,vg_attr",
+            ],
             "vg",
-        )
-        .unwrap_or_default();
-        let lvs = parse::lvm_report(
-            &self.lvm_must(
-                &q,
-                &[
-                    "lvs",
-                    "-a",
-                    "--reportformat",
-                    "json",
-                    "--units",
-                    "s",
-                    "--nosuffix",
-                    "-o",
-                    "vg_name,lv_name,segtype,lv_attr,lv_uuid,pool_lv,thin_id,lv_size,chunk_size,lv_health_status",
-                ],
-            )?,
+            &pvs,
+        )?;
+        let rows = self.lvm_passed_over(&q, &pvs, &vgs)?;
+        let lvs = self.lvm_rows(
+            &q,
+            &[
+                "lvs",
+                "-a",
+                "--reportformat",
+                "json",
+                "--units",
+                "s",
+                "--nosuffix",
+                "-o",
+                "vg_name,lv_name,segtype,lv_attr,lv_uuid,pool_lv,thin_id,lv_size,chunk_size,lv_health_status",
+            ],
             "lv",
-        )
-        .unwrap_or_default();
-        for vg in &vgs {
+            &pvs,
+        )?;
+        let seen: Vec<Dev> = self
+            .devs
+            .iter()
+            .filter(|d| pvs.contains(&d.name))
+            .cloned()
+            .collect();
+        for vg in vgs.iter().filter(|v| !parse::vg_exported(v)) {
             let name = vg.get("vg_name").cloned().unwrap_or_default();
             if !crate::sys::safe_lvm_name(&name) {
                 return refuse_dev(
@@ -1255,6 +2397,19 @@ impl<'a> Opener<'a> {
                 }
             }
             let ro: Vec<String> = plain.iter().map(|lv| format!("{name}/{lv}")).collect();
+            let base = Self::lvm_alone(&base, vg, &vgs, &rows, &seen)?;
+            // LVM would refuse to activate anything on them.
+            if !ro.is_empty() || !pools.is_empty() {
+                let id = field(vg, "vg_uuid");
+                for r in rows.iter().filter(|r| field(r, "vg_uuid") == id) {
+                    let pv = field(r, "pv_uuid");
+                    let mut on = seen.iter().filter(|d| !pv.is_empty() && d.uuid == pv);
+                    if let (Some(a), Some(b)) = (on.next(), on.next()) {
+                        let what = format!("PV of volume group {name}");
+                        return Err(self.twice("lvm_failed", &a.name, &b.name, &what));
+                    }
+                }
+            }
             let cfg = Self::lvm_cfg(&base, &ro);
             self.record(Step::Vg {
                 vg: name.clone(),
@@ -1501,6 +2656,47 @@ impl<'a> Opener<'a> {
 
     // ZFS ------------------------------------------------------------------
 
+    /// What the pool member DEV's first label says of it and its pool.
+    fn zfs_label(&self, dev: &str) -> Option<Value> {
+        let b = self.h.read_dev(dev, 512 << 10)?;
+        let c = crate::probe::zfs::probe(&crate::bytes::MemSource(b))?;
+        Some(c.details.build())
+    }
+
+    /// Those of MEMBERS that are of none of POOLS, the pools `zpool import`
+    /// lists (it passes over a destroyed one, and one imported already),
+    /// into `unmounted`: nothing on them is opened.  Not a spare or a cache
+    /// device, which holds no files of its own, nor a disk with partitions:
+    /// what labels it shows are its last one's, or left from before them.
+    fn zfs_unlisted(&mut self, members: &[String], pools: &[parse::ScanPool]) {
+        for m in members {
+            if self.dev(m).is_some_and(|d| !d.children.is_empty()) {
+                continue;
+            }
+            let why = if let Some(l) = self.zfs_label(m) {
+                let is = |k: &str| l.get_str(k).unwrap_or("?").to_string();
+                let (id, state) = (is("pool_guid"), is("pool_state"));
+                if matches!(state.as_str(), "spare" | "l2cache") || pools.iter().any(|p| p.id == id) {
+                    continue;
+                }
+                format!(
+                    "it is of ZFS pool {} (ID {id}, {state}), which zpool import doesn't list: not opened, not backed up",
+                    is("pool_name")
+                )
+            } else {
+                "its ZFS label can't be read, so whether a pool opened here has it can't be told: if none has, it is not backed up".into()
+            };
+            self.unmounted.push(
+                Obj::new()
+                    .set("kind", "filesystem")
+                    .set("name", m.as_str())
+                    .set("fstype", "zfs_member")
+                    .set("why", why)
+                    .build(),
+            );
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn zfs_layer(&mut self) -> R<()> {
         let members: Vec<String> = self
@@ -1511,6 +2707,24 @@ impl<'a> Opener<'a> {
             .collect();
         if members.is_empty() {
             return Ok(());
+        }
+        // `zpool import` takes one of two devices with one label, and says
+        // nothing.  (A disk's label may be its last partition's too.)
+        let mut seen: Vec<(&String, String)> = Vec::new();
+        for m in &members {
+            let label = self.zfs_label(m);
+            let Some(id) = label.as_ref().and_then(|l| l.get_str("vdev_guid")) else {
+                continue;
+            };
+            let id = id.to_string();
+            let on = |a: &str, b: &String| self.dev(a).is_some_and(|d| d.children.contains(b));
+            if let Some((a, _)) = seen
+                .iter()
+                .find(|(a, i)| *i == id && !on(a, m) && !on(m, a))
+            {
+                return Err(self.twice("pool_import_failed", a, m, "ZFS pool member"));
+            }
+            seen.push((m, id));
         }
         let mut dargs: Vec<&str> = Vec::new();
         for m in &members {
@@ -1531,7 +2745,35 @@ impl<'a> Opener<'a> {
                 ),
             );
         }
+        // The pools imported here already: never this open's to export.
+        let here = self.must("pool_import_failed", &["zpool", "list", "-H", "-o", "name"])?;
         for (i, p) in pools.iter().enumerate() {
+            // Both go into zpool's argv, the name into a path under /run
+            // too: a pool's ID is a number, and it is what is imported.
+            if !crate::sys::safe_pool_name(&p.name) {
+                return refuse_dev(
+                    "name_unsafe",
+                    &p.name,
+                    format!("pool {:?} isn't a name ZFS makes", p.name),
+                );
+            }
+            if !crate::sys::is_pool_id(&p.id) {
+                return refuse_dev(
+                    "name_unsafe",
+                    &p.name,
+                    format!("pool {}'s ID {:?} isn't a number", p.name, p.id),
+                );
+            }
+            if here.lines().any(|n| n == p.name) {
+                return refuse_dev(
+                    "pool_import_failed",
+                    &p.name,
+                    format!(
+                        "a pool named {0} is imported on this system already, so the disks' {0} can't be: export that one first (`zpool export`), or start from a rescue system without it",
+                        p.name
+                    ),
+                );
+            }
             if pools[..i].iter().any(|q| q.name == p.name) {
                 return refuse_dev(
                     "pool_import_failed",
@@ -1560,10 +2802,11 @@ impl<'a> Opener<'a> {
                 alt.as_str(),
             ];
             argv.extend(&dargs);
-            argv.push(if p.id.is_empty() { &p.name } else { &p.id });
+            argv.push(&p.id);
             if let Err(o) = self.act(
                 Step::Pool {
                     pool: p.name.clone(),
+                    id: p.id.clone(),
                 },
                 &argv,
             )? {
@@ -1615,6 +2858,7 @@ impl<'a> Opener<'a> {
                     .build(),
             );
         }
+        self.zfs_unlisted(&members, &pools);
         self.settle();
         self.keystores()?;
         self.zfs_keys()
@@ -1632,7 +2876,7 @@ impl<'a> Opener<'a> {
             {
                 continue;
             }
-            let dev = format!("/dev/zvol/{ds}");
+            let dev = crate::load::commands::zvol_link(&ds);
             for _ in 0..30 {
                 if self.h.lexists(&dev) {
                     break;
@@ -1643,16 +2887,18 @@ impl<'a> Opener<'a> {
             if !self.h.lexists(&dev) {
                 return refuse_dev("keystore_missing", &ds, format!("{ds} has no device {dev}"));
             }
-            self.d5(&dev, "")?;
+            self.d5(&dev, "", &dev)?;
             let name = format!("keystore-{pool}");
-            let key = self.luks_open(&dev, &name, &[ds.clone(), name.clone()])?;
+            // As device-mapper names its node: `\x20` for a space.
+            let map = crate::report::udev_encode(&name);
+            let key = self.luks_open(&dev, &map, &[ds.clone(), name])?;
             let dir = format!("/run/keystore/{pool}");
             self.h.mkdir(&dir).map_err(|e| Refusal {
                 code: "mount_failed",
                 text: format!("can't make {e}"),
                 dev: None,
             })?;
-            let mapper = format!("/dev/mapper/{name}");
+            let mapper = format!("/dev/mapper/{map}");
             if let Err(o) = self.act(
                 Step::Mount {
                     target: dir.clone(),
@@ -1669,13 +2915,49 @@ impl<'a> Opener<'a> {
                 Obj::new()
                     .set("kind", "keystore")
                     .set("pool", pool.as_str())
-                    .set("name", name.as_str())
+                    .set("name", map.as_str())
                     .set("mounted", dir.as_str())
                     .set("key", key)
                     .build(),
             );
         }
         Ok(())
+    }
+
+    /// DS's property PROP, whole, whatever text it holds.
+    fn zfs_value(&self, prop: &str, ds: &str) -> R<String> {
+        let v = self.must("zfs_failed", &["zfs", "get", "-H", "-o", "value", prop, ds])?;
+        Ok(v.strip_suffix('\n').unwrap_or(&v).to_string())
+    }
+
+    /// The pools' file systems, as `zfs list` has them: each one's name,
+    /// its PLAIN columns and its FREE ones.  Those are free text, which
+    /// whoever may set it on a dataset of his own (`zfs allow`) can make
+    /// read as another's row (`crate::zfs_text`): so they are listed by
+    /// themselves and told by the names, and what can't be told so is asked
+    /// for alone.
+    fn zfs_rows(&self, plain: &[&str], free: &[&str]) -> R<Vec<Vec<String>>> {
+        let list = |cols: &[&str]| {
+            let cols = format!("name,{}", cols.join(","));
+            let mut argv = vec!["zfs", "list", "-r", "-H", "-o", &cols, "-t", "filesystem"];
+            argv.extend(self.pools.iter().map(String::as_str));
+            self.must("zfs_failed", &argv)
+        };
+        let mut rows = parse::tab_rows(&list(plain)?);
+        rows.retain(|r| r.len() == plain.len() + 1);
+        let names: Vec<String> = rows.iter().map(|r| r[0].clone()).collect();
+        let text = list(free)?;
+        let recs = zfs_text::records(&text, &names, 1);
+        for ((row, name), rec) in rows.iter_mut().zip(&names).zip(recs) {
+            let told = rec
+                .map(|r| r.split('\t').map(str::to_string).collect::<Vec<_>>())
+                .filter(|v| v.len() == free.len());
+            row.extend(match told {
+                Some(v) => v,
+                None => free.iter().map(|c| self.zfs_value(c, name)).collect::<R<_>>()?,
+            });
+        }
+        Ok(rows)
     }
 
     fn zfs_keys(&mut self) -> R<()> {
@@ -1687,7 +2969,7 @@ impl<'a> Opener<'a> {
             "-p",
             "-o",
             "name,property,value",
-            "encryptionroot,keystatus,keyformat,keylocation",
+            "encryptionroot,keystatus",
             "-t",
             "filesystem,volume",
         ];
@@ -1699,7 +2981,8 @@ impl<'a> Opener<'a> {
             if g("encryptionroot") != ds || g("keystatus") != "unavailable" {
                 continue;
             }
-            let kl = g("keylocation");
+            // (Free text: asked for alone, not among the others.)
+            let kl = self.zfs_value("keylocation", &ds)?;
             let key = if let Some(path) = kl
                 .strip_prefix("file://")
                 .filter(|p| p.starts_with("/run/keystore/") && self.h.lexists(p))
@@ -1755,6 +3038,50 @@ impl<'a> Opener<'a> {
 
     // btrfs and D3 -----------------------------------------------------------
 
+    /// The seed devices the btrfs on M is built on, as its chunk tree has
+    /// them: each one's ID in it and the UUID of the btrfs it is of.  Read
+    /// from the tree's root block: `-t chunk` opens the other trees too,
+    /// which may be on a seed that isn't here, and then shows nothing.  Only
+    /// MEMBERS (device, UUID) are looked at (`--noscan`).
+    fn btrfs_seeds(&self, m: &str, members: &[(String, String)]) -> Vec<(u64, String)> {
+        let dump = self.cmd(&["btrfs", "inspect-internal", "dump-super", m]);
+        let Some(root) = parse::btrfs_chunk_root(&dump.stdout) else {
+            return Vec::new();
+        };
+        let mut argv = vec!["btrfs", "inspect-internal", "dump-tree", "--noscan"];
+        argv.extend(["--follow", "-b", root, m]);
+        argv.extend(members.iter().map(|x| x.0.as_str()).filter(|x| *x != m));
+        let mut devs = parse::btrfs_chunk_devs(&self.cmd(&argv).stdout);
+        let id = parse::btrfs_devid(&dump.stdout);
+        let own = devs.iter().find(|d| Some(d.0) == id).map(|d| d.1.clone());
+        devs.retain(|d| own.as_ref().is_some_and(|o| d.1 != *o));
+        devs
+    }
+
+    /// The seed device ID of the btrfs UUID as the installed system can tell
+    /// it, where the stick's name for it may be another disk's: with its
+    /// disk's serial when it is one of MEMBERS.
+    fn seed_words(&self, id: u64, uuid: &str, members: &[(String, String)]) -> String {
+        let is = |m: &str| {
+            let dump = self.cmd(&["btrfs", "inspect-internal", "dump-super", m]);
+            parse::btrfs_devid(&dump.stdout) == Some(id)
+        };
+        let serial = members
+            .iter()
+            .find(|x| x.1 == uuid && is(&x.0))
+            .and_then(|x| {
+                self.devs.iter().find(|d| {
+                    d.ty == "disk"
+                        && Self::subtree(&self.devs, &d.name)
+                            .iter()
+                            .any(|k| k.name == x.0)
+                })
+            })
+            .and_then(|d| self.serials(d).into_iter().next());
+        let serial = serial.map_or_else(String::new, |s| format!(", disk serial {s}"));
+        format!("devid {id}, btrfs {uuid}{serial}")
+    }
+
     fn btrfs_layer(&mut self) -> R<()> {
         let members: Vec<(String, String)> = self
             .devs
@@ -1765,15 +3092,10 @@ impl<'a> Opener<'a> {
         if members.is_empty() {
             return Ok(());
         }
-        if let Err(o) = self.act(Step::BtrfsScan, &["btrfs", "device", "scan", "--forget"])? {
-            return refuse(
-                "command_failed",
-                format!("btrfs device scan --forget: {}", o.why()),
-            );
-        }
-        for (m, _) in &members {
-            self.must("command_failed", &["btrfs", "device", "scan", m])?;
-        }
+        // The kernel takes one of two devices with one ID, whichever: looked
+        // at before it is told of them.
+        let mut supers: Vec<(&String, &String, Option<u64>, crate::rolog::BtrfsSuper)> = Vec::new();
+        let mut marked = Vec::new();
         for (m, uuid) in &members {
             let out = self.cmd(&["btrfs", "inspect-internal", "dump-super", m]);
             let Some(sb) = crate::rolog::parse_dump_super(&out.stdout) else {
@@ -1783,6 +3105,38 @@ impl<'a> Opener<'a> {
                     format!("{m}'s btrfs superblock can't be read: {}", out.why()),
                 );
             };
+            if parse::btrfs_seeding(&out.stdout) {
+                marked.push(m.clone());
+            }
+            let id = parse::btrfs_devid(&out.stdout);
+            if let Some((a, _, i, _)) = supers
+                .iter()
+                .find(|(_, _, i, s)| s.fsid == sb.fsid && (*i == id || i.is_none() || id.is_none()))
+            {
+                if i.is_none() || id.is_none() {
+                    return refuse_dev(
+                        "btrfs_copies",
+                        m,
+                        format!(
+                            "{a} and {m} are both of btrfs {uuid}, and which of its devices each is can't be read from their superblocks, so one may be a copy of the other: not opened; if one is, disconnect it and try again"
+                        ),
+                    );
+                }
+                let what = format!("device of btrfs {uuid}");
+                return Err(self.twice("btrfs_copies", a, m, &what));
+            }
+            supers.push((m, uuid, id, sb));
+        }
+        if let Err(o) = self.act(Step::BtrfsScan, &["btrfs", "device", "scan", "--forget"])? {
+            return refuse(
+                "command_failed",
+                format!("btrfs device scan --forget: {}", o.why()),
+            );
+        }
+        for (m, _) in &members {
+            self.must("command_failed", &["btrfs", "device", "scan", m])?;
+        }
+        for (m, uuid, _, sb) in supers {
             if sb.log_root != 0 {
                 return refuse_dev(
                     "log_replay",
@@ -1795,6 +3149,38 @@ impl<'a> Opener<'a> {
             }
             let here = members.iter().filter(|x| x.1 == *uuid).count();
             if sb.num_devices > here as u64 {
+                // A seed device counts, under a UUID of its own.  If this
+                // btrfs is itself a seed of another one here, that is the
+                // one the system mounts, and it counts them all.
+                let mut built = (m, uuid, self.btrfs_seeds(m, &members));
+                for (x, u) in &members {
+                    let seeds = self.btrfs_seeds(x, &members);
+                    if seeds.iter().any(|s| s.1 == *built.1) {
+                        built = (x, u, seeds);
+                    }
+                }
+                let (dev, fs, seeds) = built;
+                if !seeds.is_empty() {
+                    let ids: Vec<String> = seeds.iter().map(|s| s.0.to_string()).collect();
+                    let named: Vec<String> = seeds
+                        .iter()
+                        .map(|(i, u)| self.seed_words(*i, u, &members))
+                        .collect();
+                    let (on, them) = if seeds.len() == 1 {
+                        ("a seed device", "the seed")
+                    } else {
+                        ("seed devices", "the seeds")
+                    };
+                    return refuse_dev(
+                        "btrfs_unhandled",
+                        dev,
+                        format!(
+                            "btrfs {fs} is built on {on} ({}), which a restore can't make again: not opened; in the installed system, take {them} out of it (btrfs device remove {} MOUNTPOINT), and try again",
+                            named.join("; "),
+                            ids.join(" ")
+                        ),
+                    );
+                }
                 return refuse_dev(
                     "btrfs_missing_device",
                     m,
@@ -1812,6 +3198,15 @@ impl<'a> Opener<'a> {
                     top: None,
                     subvols: Vec::new(),
                 }),
+            }
+        }
+        for f in self.btrfs.clone() {
+            if f.members.iter().any(|m| marked.contains(m)) {
+                self.note(format!(
+                    "WARNING: btrfs {} ({}) is a seed device, and no btrfs built on it is here: another disk may hold one, with newer files; what is backed up is the seed's own state (to back up the newer files, name that disk too, with --disk)",
+                    f.uuid,
+                    f.members.join(", ")
+                ));
             }
         }
         self.opened.push(
@@ -1931,7 +3326,14 @@ impl<'a> Opener<'a> {
         Some(format!("{root}/{}", parts.join("/")))
     }
 
+    /// The file REL under ROOT; the mounted installed system's, through its
+    /// own layers where it has them (`deepin`).
     fn read_in(&self, root: &str, rel: &str) -> Option<String> {
+        if root == self.o.altroot {
+            if let Some(p) = self.view_path(rel) {
+                return self.h.read(&p?);
+            }
+        }
         self.h.read(&self.in_root(root, rel)?)
     }
 
@@ -2001,38 +3403,41 @@ impl<'a> Opener<'a> {
         Ok(Some(v))
     }
 
-    fn zfs_root_candidates(&self) -> Vec<String> {
+    /// The datasets to look for the root in: each pool's bootfs, else those
+    /// mounted at /.  And the pools whose bootfs can't be read, with why:
+    /// each dataset of theirs that it may name is among the first.
+    fn zfs_root_candidates(&self) -> R<(Vec<String>, Unread)> {
         let mut c = Vec::new();
+        let mut unread = Vec::new();
         for p in &self.pools {
-            let b = self
-                .cmd(&["zpool", "get", "-H", "-o", "value", "bootfs", p])
-                .stdout
-                .trim()
-                .to_string();
+            let o = self.cmd(&["zpool", "get", "-H", "-o", "value", "bootfs", p]);
+            if !o.ok() {
+                unread.push((p.clone(), o.why()));
+                continue;
+            }
+            let b = o.stdout.trim_end_matches('\n').to_string();
             if !b.is_empty() && b != "-" {
                 c.push(b);
             }
         }
-        if !c.is_empty() || self.pools.is_empty() {
-            return c;
+        if self.pools.is_empty() || (!c.is_empty() && unread.is_empty()) {
+            return Ok((c, unread));
         }
-        let mut argv = vec![
-            "zfs",
-            "list",
-            "-r",
-            "-H",
-            "-o",
-            "name,mountpoint,canmount,org.zfsbootmenu:active",
-            "-t",
-            "filesystem",
-        ];
-        argv.extend(self.pools.iter().map(String::as_str));
+        let named = !c.is_empty();
+        let rows = self.zfs_rows(&["canmount"], &["mountpoint", crate::zfs_be::ZBM_ACTIVE])?;
         let mut on = Vec::new();
-        for r in parse::tab_rows(&self.cmd(&argv).stdout) {
-            let [ds, mp, cm, act] = r.as_slice() else {
+        let mut maybe = Vec::new();
+        for r in &rows {
+            let [ds, cm, mp, act] = r.as_slice() else {
                 continue;
             };
-            if (*mp == self.o.altroot || mp == "/") && cm != "off" && act != "off" {
+            let at_root = mp == "/" || crate::mounts::mount_point(mp) == self.o.altroot;
+            let pool = ds.split('/').next().unwrap_or_default();
+            if unread.iter().any(|(p, _)| p == pool) {
+                if (at_root || mp == "legacy") && cm != "off" {
+                    maybe.push(ds.clone());
+                }
+            } else if !named && at_root && cm != "off" && act != "off" {
                 c.push(ds.clone());
                 if cm == "on" {
                     on.push(ds.clone());
@@ -2041,7 +3446,9 @@ impl<'a> Opener<'a> {
         }
         // Several boot environments and no bootfs: the one that mounts at
         // boot (canmount=on), the others being noauto.
-        if on.is_empty() { c } else { on }
+        let mut c = if on.is_empty() { c } else { on };
+        c.extend(maybe);
+        Ok((c, unread))
     }
 
     fn zfs_mount_argv<'s>(ds: &'s str, legacy: bool, at: &'s str) -> Vec<&'s str> {
@@ -2056,12 +3463,19 @@ impl<'a> Opener<'a> {
     fn find_root(&mut self) -> R<Root> {
         let mut cands: Vec<(Root, String)> = Vec::new();
         let alt = self.o.altroot.clone();
-        for ds in self.zfs_root_candidates() {
-            let legacy = self
-                .cmd(&["zfs", "get", "-H", "-o", "value", "mountpoint", &ds])
-                .stdout
-                .trim()
-                == "legacy";
+        let (datasets, unread) = self.zfs_root_candidates()?;
+        for ds in datasets {
+            let got = self.cmd(&["zfs", "get", "-H", "-o", "value", "mountpoint", &ds]);
+            let mp = got.stdout.trim();
+            // zfs mount would leave the altroot (`safe_target` sees to the
+            // other datasets).
+            if mp.split('/').any(|c| c == "..") {
+                self.note(format!(
+                    "ZFS {ds}'s mount point {mp} has a .. part: not mounted to look"
+                ));
+                continue;
+            }
+            let legacy = mp == "legacy";
             let argv: Vec<String> = Self::zfs_mount_argv(&ds, legacy, &alt)
                 .iter()
                 .map(ToString::to_string)
@@ -2075,6 +3489,7 @@ impl<'a> Opener<'a> {
                             legacy,
                         },
                         abroot: None,
+                        deepin: false,
                     },
                     String::new(),
                 )),
@@ -2084,6 +3499,30 @@ impl<'a> Opener<'a> {
                 None => self.note(format!("ZFS {ds} won't mount to look")),
             }
         }
+        for (pool, why) in unread {
+            let roots: Vec<&str> = cands
+                .iter()
+                .filter_map(|(r, _)| match &r.at {
+                    RootAt::Zfs { dataset, .. } => Some(dataset.as_str()),
+                    _ => None,
+                })
+                .filter(|d| d.split('/').next() == Some(pool.as_str()))
+                .collect();
+            let text = format!("pool {pool}'s bootfs can't be read ({why})");
+            if roots.len() > 1 {
+                return refuse_dev(
+                    "command_failed",
+                    &pool,
+                    format!(
+                        "{text}, and it says which of its installed systems boots ({}); see {}",
+                        roots.join(", "),
+                        super::LOG
+                    ),
+                );
+            }
+            self.note(text);
+        }
+        let mut unlisted: Vec<String> = Vec::new();
         for i in 0..self.btrfs.len() {
             let (uuid, dev) = (self.btrfs[i].uuid.clone(), self.btrfs[i].members[0].clone());
             let top = format!("{}/top-{uuid}", self.o.work);
@@ -2114,12 +3553,14 @@ impl<'a> Opener<'a> {
                     );
                 }
             }
-            let def = parse::get_default(
-                &self
-                    .cmd(&["btrfs", "subvolume", "get-default", &top])
-                    .stdout,
-            )
-            .unwrap_or(5);
+            let o = self.cmd(&["btrfs", "subvolume", "get-default", &top]);
+            let def = if o.ok() {
+                parse::get_default(&o.stdout).ok_or_else(|| {
+                    format!("it says {:?}", o.stdout.lines().next().unwrap_or_default())
+                })
+            } else {
+                Err(o.why())
+            };
             // The filesystem's label: ABRoot's two roots (vos-a, vos-b) are
             // btrfs on Vanilla OS's thin LVs (vanilla3).
             let label = self
@@ -2128,58 +3569,53 @@ impl<'a> Opener<'a> {
                 .find(|d| d.name == dev)
                 .map(|d| d.label.clone())
                 .unwrap_or_default();
-            let list =
-                parse::subvol_list(&self.cmd(&["btrfs", "subvolume", "list", "-q", &top]).stdout);
+            let o = self.cmd(&["btrfs", "subvolume", "list", "-q", &top]);
+            if !o.ok() {
+                let text = format!("{dev}'s btrfs subvolumes can't be listed ({})", o.why());
+                if self.is_root(&top) {
+                    return refuse_dev(
+                        "command_failed",
+                        &dev,
+                        format!(
+                            "{text}: its top level holds an installed system, and whether another one does isn't known; see {}",
+                            super::LOG
+                        ),
+                    );
+                }
+                if !self.o.allow_uncovered {
+                    return refuse(
+                        "uncovered",
+                        format!(
+                            "{text}, so those that wouldn't be backed up can't be named, nor an installed system found in one (--allow-uncovered goes on without); see {}",
+                            super::LOG
+                        ),
+                    );
+                }
+                self.note(format!("{text}: those that aren't backed up aren't named, and an installed system in one isn't found"));
+                unlisted.push(text);
+            }
+            let list = if o.ok() {
+                parse::subvol_list(&o.stdout)
+            } else {
+                Vec::new()
+            };
             self.btrfs[i].top = Some(top.clone());
             self.btrfs[i].subvols.clone_from(&list);
-            let def_path = if def == 5 {
-                Some(String::new())
-            } else {
-                list.iter().find(|s| s.id == def).map(|s| s.path.clone())
+            let picked = match def {
+                Ok(d) => self.btrfs_root_subvols(&uuid, &top, d, &list)?,
+                Err(why) => self.btrfs_roots_any_default(&dev, &uuid, &top, &why, &list)?,
             };
-            let at = |p: &str| {
-                if p.is_empty() {
-                    top.clone()
-                } else {
-                    format!("{top}/{p}")
-                }
-            };
-            if let Some(p) = def_path.filter(|p| self.is_root(&at(p))) {
+            for (id, path) in picked {
                 cands.push((
                     Root {
                         at: RootAt::Btrfs {
                             dev: dev.clone(),
                             uuid: uuid.clone(),
-                            id: def,
-                            path: p,
+                            id,
+                            path,
                         },
                         abroot: None,
-                    },
-                    label.clone(),
-                ));
-                continue;
-            }
-            let found: Vec<&parse::Subvol> = list
-                .iter()
-                .filter(|s| s.parent_uuid == "-" && self.is_root(&at(&s.path)))
-                .collect();
-            // A root inside another (an nspawn machine under
-            // @/var/lib/machines, a container's base layer) is that
-            // system's content, not a second installed system.
-            for s in found.iter().filter(|s| {
-                !found
-                    .iter()
-                    .any(|o| o.path != s.path && s.path.starts_with(&format!("{}/", o.path)))
-            }) {
-                cands.push((
-                    Root {
-                        at: RootAt::Btrfs {
-                            dev: dev.clone(),
-                            uuid: uuid.clone(),
-                            id: s.id,
-                            path: s.path.clone(),
-                        },
-                        abroot: None,
+                        deepin: false,
                     },
                     label.clone(),
                 ));
@@ -2208,13 +3644,14 @@ impl<'a> Opener<'a> {
                 &probe,
                 |s| {
                     (
-                        s.is_root(&probe),
+                        s.is_root(&probe) || s.is_deepin_root(&probe),
+                        s.is_deepin_root(&probe),
                         s.puppy_dirs(&probe),
                         crate::easyos::is_wkg_dir(&s.h.list(&format!("{probe}/easyos"))),
                     )
                 },
             )? {
-                Some((false, dirs, wkg)) => {
+                Some((false, _, dirs, wkg)) => {
                     frugal.extend(
                         dirs.into_iter()
                             .map(|x| format!("{}:{}", d.name, if x.is_empty() { "/" } else { &x })),
@@ -2223,13 +3660,14 @@ impl<'a> Opener<'a> {
                         easyos.push(format!("{}:/easyos", d.name));
                     }
                 }
-                Some((true, _, _)) => cands.push((
+                Some((true, deepin, _, _)) => cands.push((
                     Root {
                         at: RootAt::Dev {
                             dev: d.name.clone(),
                             fstype: d.fstype.clone(),
                         },
                         abroot: None,
+                        deepin,
                     },
                     d.label.clone(),
                 )),
@@ -2249,6 +3687,26 @@ impl<'a> Opener<'a> {
                 })?;
             r.abroot = Some(present);
             return Ok(r);
+        }
+        // ZimaOS (crate::zimaos): its `/` is a squashfs slot, its /etc an
+        // overlay on p7; no installed root to open, read offline instead.
+        // Its fixed PARTUUIDs are conclusive, so it is told before EasyOS's
+        // working dir and Puppy's frugal install (an easyos/ dir on p7 or p8
+        // doesn't make it EasyOS); those two have no such GUIDs.
+        let zima: Vec<&str> = self
+            .devs
+            .iter()
+            .filter(|d| crate::zimaos::GUIDS.contains(&d.partuuid.to_ascii_lowercase().as_str()))
+            .map(|d| d.name.as_str())
+            .collect();
+        if cands.is_empty() && !zima.is_empty() {
+            return refuse(
+                "zimaos",
+                format!(
+                    "ZimaOS ({}), not an installed root: its / is a read-only squashfs slot and its /etc an overlay, so there is no / to open or to run the dump in; `bko-holt dump --disk DISK` reads it offline (p1-p7 raw, casaos-data's files)",
+                    zima.join(", ")
+                ),
+            );
         }
         // EasyOS's working partition (crate::easyos): likewise files on a
         // partition, no installed root.
@@ -2274,23 +3732,341 @@ impl<'a> Opener<'a> {
         }
         match cands.len() {
             1 => Ok(cands.remove(0).0),
+            0 if !unlisted.is_empty() => refuse(
+                "command_failed",
+                format!(
+                    "no installed system found, and {}; see {}",
+                    unlisted.join("; "),
+                    super::LOG
+                ),
+            ),
             0 => refuse(
                 "no_root",
                 "no installed system here: no filesystem on the internal disks has /etc/fstab and an os-release",
             ),
-            _ => refuse(
-                "two_roots",
-                format!(
-                    "want one installed system, found {}: {}",
-                    cands.len(),
-                    cands
+            _ => {
+                let devs: Vec<&Dev> = cands
+                    .iter()
+                    .filter_map(|c| match &c.0.at {
+                        RootAt::Dev { dev, .. } => self.dev(dev),
+                        _ => None,
+                    })
+                    .collect();
+                let twice = devs.iter().enumerate().find_map(|(i, b)| {
+                    let a = devs[..i]
                         .iter()
-                        .map(|c| root_words(&c.0))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            ),
+                        .find(|a| !a.uuid.is_empty() && a.uuid == b.uuid)?;
+                    let way = match self.pair(&a.name, &b.name) {
+                        Pair::Lvs(_) => LV_ADVICE.to_string(),
+                        Pair::OneDisk(_) => "remove the copy, and try again".into(),
+                        _ => "open only one of the two disks (--disk), or disconnect the other"
+                            .into(),
+                    };
+                    Some(format!(
+                        "; {} has {}'s UUID ({}): {way}",
+                        b.name,
+                        a.name,
+                        self.copy_words(&a.name, &b.name)
+                    ))
+                });
+                refuse(
+                    "two_roots",
+                    format!(
+                        "want one installed system, found {}: {}{}",
+                        cands.len(),
+                        cands
+                            .iter()
+                            .map(|c| root_words(&c.0))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        twice.unwrap_or_default()
+                    ),
+                )
+            }
         }
+    }
+
+    /// `btrfs_root_subvols` of DEV when its default subvolume can't be read
+    /// (WHY): refused when that decides which subvolume is the root, so when
+    /// not every one it could be gives the same.
+    fn btrfs_roots_any_default(
+        &mut self,
+        dev: &str,
+        uuid: &str,
+        top: &str,
+        why: &str,
+        list: &[parse::Subvol],
+    ) -> R<Vec<(u64, String)>> {
+        // 0: one that holds no root.
+        let mut ids = vec![0];
+        if self.is_root(top) {
+            ids.push(5);
+        }
+        ids.extend(
+            list.iter()
+                .filter(|s| self.is_root(&format!("{top}/{}", s.path)))
+                .map(|s| s.id),
+        );
+        let text = format!("{dev}'s default btrfs subvolume can't be read ({why})");
+        let notes = self.notes.len();
+        let mut all = Vec::new();
+        for id in ids {
+            self.notes.truncate(notes);
+            all.push(self.btrfs_root_subvols(uuid, top, id, list));
+        }
+        all.dedup();
+        if all.len() > 1 {
+            return refuse_dev(
+                "command_failed",
+                dev,
+                format!(
+                    "{text}, and it decides which of its subvolumes is the installed system; see {}",
+                    super::LOG
+                ),
+            );
+        }
+        self.note(text);
+        all.remove(0)
+    }
+
+    /// The subvolumes (ID, path) of the btrfs UUID, its top level mounted
+    /// at TOP, that hold the installed root.  What boots is the subvolume
+    /// the kernel command line's `rootflags=subvol=` or `subvolid=` names,
+    /// else the default subvolume (btrfs(5): `subvol=` overrides the
+    /// default).  A rolled-back root (Timeshift's restore, `mv @ @.old;
+    /// btrfs subvolume snapshot SNAP @`, `snapper rollback`) is a snapshot,
+    /// and the default may be one that doesn't boot, so:
+    /// - the root-holding subvolumes the boot entries name (grub.cfg and
+    ///   loader entries on the root and its /boot, /efi, /boot/efi,
+    ///   /etc/kernel/cmdline, grub's defaults; a line whose `root=` is
+    ///   another filesystem left out): one is the root; several are two
+    ///   installed systems when two of them aren't snapshots, else the
+    ///   default among them (openSUSE's loader entries, one a snapshot),
+    ///   else refused;
+    /// - none named: the default subvolume when it holds a root, else
+    ///   each non-snapshot one (a root inside another being its content),
+    ///   refused when the one's fstab mounts / from another root-holding
+    ///   subvolume (which of the two boots can't be told).
+    ///
+    /// The command lines are read from that pick, else (no pick: an
+    /// old root deleted after a rollback) from every root-holding one.
+    #[allow(clippy::too_many_lines)]
+    fn btrfs_root_subvols(
+        &mut self,
+        uuid: &str,
+        top: &str,
+        def: u64,
+        list: &[parse::Subvol],
+    ) -> R<Vec<(u64, String)>> {
+        let at = |p: &str| {
+            if p.is_empty() {
+                top.to_string()
+            } else {
+                format!("{top}/{p}")
+            }
+        };
+        // (ID, path, a snapshot) of each subvolume holding a root, the top
+        // level's own (5, "") included.
+        let mut roots: Vec<(u64, String, bool)> = Vec::new();
+        if self.is_root(top) {
+            roots.push((5, String::new(), false));
+        }
+        for s in list {
+            if self.is_root(&at(&s.path)) {
+                roots.push((s.id, s.path.clone(), s.parent_uuid != "-"));
+            }
+        }
+        let words = |p: &str| {
+            if p.is_empty() {
+                "the top level".to_string()
+            } else {
+                p.to_string()
+            }
+        };
+        let pick: Vec<(u64, String)> = if let Some(d) = roots.iter().find(|r| r.0 == def) {
+            vec![(d.0, d.1.clone())]
+        } else {
+            let found: Vec<&(u64, String, bool)> =
+                roots.iter().filter(|r| r.0 != 5 && !r.2).collect();
+            // A root inside another (an nspawn machine under
+            // @/var/lib/machines, a container's base layer) is that
+            // system's content, not a second installed system.
+            found
+                .iter()
+                .filter(|s| {
+                    !found
+                        .iter()
+                        .any(|o| o.1 != s.1 && s.1.starts_with(&format!("{}/", o.1)))
+                })
+                .map(|s| (s.0, s.1.clone()))
+                .collect()
+        };
+        let from: Vec<String> = if pick.is_empty() {
+            roots.iter().map(|r| r.1.clone()).collect()
+        } else {
+            pick.iter().map(|r| r.1.clone()).collect()
+        };
+        let mut texts = Vec::new();
+        let mut seen = BTreeSet::new();
+        for p in &from {
+            let dir = at(p);
+            texts.extend(self.own_boot_texts(&dir));
+            texts.extend(self.boot_texts_in(&dir, &mut seen)?.0);
+        }
+        let mut named: Vec<(u64, String, bool)> = Vec::new();
+        let mut rootless: BTreeSet<String> = BTreeSet::new();
+        for b in texts.iter().flat_map(|t| parse::cmdline_root_subvols(t)) {
+            // root= on another filesystem: that line boots another system.
+            if b.root
+                .as_deref()
+                .and_then(|r| self.resolve_spec(r))
+                .is_some_and(|d| !d.uuid.eq_ignore_ascii_case(uuid))
+            {
+                continue;
+            }
+            let hit = roots.iter().find(|r| match (b.subvolid, &b.subvol) {
+                (Some(id), _) => r.0 == id,
+                (None, Some(p)) => r.1 == *p,
+                (None, None) => false,
+            });
+            match hit {
+                Some(r) => {
+                    if !named.iter().any(|n| n.0 == r.0) {
+                        named.push(r.clone());
+                    }
+                }
+                None => {
+                    rootless.insert(b.subvolid.map_or_else(
+                        || words(b.subvol.as_deref().unwrap_or_default()),
+                        |id| format!("ID {id}"),
+                    ));
+                }
+            }
+        }
+        for r in rootless {
+            self.note(format!(
+                "btrfs {uuid}: a kernel command line boots subvolume {r}, which holds no /etc/fstab and os-release: passed over"
+            ));
+        }
+        if named.is_empty() {
+            if let [(id, p)] = pick.as_slice() {
+                let fstab = self.read_in(&at(p), "etc/fstab").unwrap_or_default();
+                let line = crate::mounts::parse_fstab(&fstab)
+                    .into_iter()
+                    .find(|e| e.file == "/" && e.vfstype == "btrfs")
+                    .filter(|e| {
+                        self.resolve_spec(&e.spec)
+                            .is_none_or(|d| d.uuid.eq_ignore_ascii_case(uuid))
+                    });
+                if let Some(e) = line {
+                    let fs = parse::cmdline_root_subvols(&format!("rootflags={}", e.options));
+                    let other = fs.first().and_then(|b| {
+                        roots.iter().find(|r| {
+                            r.0 != *id
+                                && match (b.subvolid, &b.subvol) {
+                                    (Some(i), _) => r.0 == i,
+                                    (None, Some(s)) => r.1 == *s,
+                                    (None, None) => false,
+                                }
+                        })
+                    });
+                    if let Some(o) = other {
+                        return refuse(
+                            "two_roots",
+                            format!(
+                                "btrfs {uuid}: {} (ID {id}) holds an installed system{}, and its fstab mounts / from {} (ID {}), which holds one too; no kernel command line here names either (rootflags=subvol=), so which of the two boots can't be told",
+                                words(p),
+                                if *id == def {
+                                    " and is the default subvolume"
+                                } else {
+                                    ""
+                                },
+                                words(&o.1),
+                                o.0
+                            ),
+                        );
+                    }
+                }
+            }
+            return Ok(pick);
+        }
+        if named.len() == 1 {
+            return Ok(named.into_iter().map(|n| (n.0, n.1)).collect());
+        }
+        let mains: Vec<&(u64, String, bool)> = named.iter().filter(|n| !n.2).collect();
+        let mains: Vec<(u64, String)> = mains
+            .iter()
+            .filter(|s| {
+                !mains
+                    .iter()
+                    .any(|o| o.1 != s.1 && s.1.starts_with(&format!("{}/", o.1)))
+            })
+            .map(|s| (s.0, s.1.clone()))
+            .collect();
+        if mains.len() >= 2 {
+            return Ok(mains);
+        }
+        if let Some(d) = named.iter().find(|n| n.0 == def) {
+            return Ok(vec![(d.0, d.1.clone())]);
+        }
+        refuse(
+            "two_roots",
+            format!(
+                "btrfs {uuid}: the kernel command lines boot several subvolumes that hold an installed system ({}), none of them the default subvolume: which one boots can't be told",
+                named
+                    .iter()
+                    .map(|n| words(&n.1))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )
+    }
+
+    /// The kernel command lines the installed system at DIR keeps in
+    /// itself: grub's defaults, /etc/kernel/cmdline, and a /boot of its
+    /// own (loader entries, grub.cfg).
+    fn own_boot_texts(&self, dir: &str) -> Vec<String> {
+        let mut files: Vec<String> = [
+            "etc/default/grub",
+            "etc/kernel/cmdline",
+            "boot/grub/grub.cfg",
+            "boot/grub2/grub.cfg",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        if let Some(d) = self.in_root(dir, "boot/loader/entries") {
+            for f in self.h.list(&d) {
+                if std::path::Path::new(&f)
+                    .extension()
+                    .is_some_and(|e| e == "conf")
+                {
+                    files.push(format!("boot/loader/entries/{f}"));
+                }
+            }
+        }
+        files.iter().filter_map(|f| self.read_in(dir, f)).collect()
+    }
+
+    /// Limine's lines, without the comments, in the boot directory BOOT (""
+    /// or with its `/`) under DIR: limine.conf at the top, in limine/, or
+    /// beside the EFI binary.
+    fn limine_texts(&self, dir: &str, boot: &str) -> Vec<String> {
+        let mut files = vec![
+            format!("{boot}limine.conf"),
+            format!("{boot}limine/limine.conf"),
+        ];
+        let efi = format!("{boot}EFI");
+        if let Some(d) = self.in_root(dir, &efi) {
+            let conf = |e: &String| format!("{efi}/{e}/limine.conf");
+            files.extend(self.h.list(&d).iter().map(conf));
+        }
+        files
+            .iter()
+            .filter_map(|f| self.read_in(dir, f))
+            .map(|t| parse::uncommented(&t))
+            .flat_map(|t| t.lines().map(str::to_string).collect::<Vec<_>>())
+            .collect()
     }
 
     /// `ABRoot` (Vanilla OS): the present root's label from `vos-boot`'s
@@ -2366,6 +4142,11 @@ impl<'a> Opener<'a> {
         Ok(())
     }
 
+    fn fstab_text(&self, root: &Root) -> String {
+        self.read_in(&self.o.altroot, &self.fstab_path(root))
+            .unwrap_or_default()
+    }
+
     fn fstab_path(&self, root: &Root) -> String {
         if let Some(l) = &root.abroot {
             let p = format!("var/lib/abroot/etc/{l}/fstab");
@@ -2379,7 +4160,53 @@ impl<'a> Opener<'a> {
         "etc/fstab".into()
     }
 
+    /// That REL of the installed system, a file that is there, can't be
+    /// read, and why, so that WHAT it tells isn't known.
+    pub(super) fn unreadable_config(&self, rel: &str, what: &str) -> Option<String> {
+        let path = self
+            .view_path(rel)
+            .unwrap_or_else(|| self.in_root(&self.o.altroot, rel))?;
+        let why = self.h.unreadable(&path)?;
+        Some(format!(
+            "/{rel} of the installed system can't be read ({why}), so {what} can't be told"
+        ))
+    }
+
+    /// The installed system's own files that say what it mounts and how its
+    /// volumes are named, read later as empty when they can't be read: one
+    /// that is there and can't be is refused, a note with --allow-uncovered.
+    /// To be asked when /etc's layers and /var (`ABRoot`'s fstab) are there.
+    fn check_configs(&mut self, root: &Root) -> R<()> {
+        // autoreviewed: original kept
+        let arrays = "the names of its RAID arrays";
+        let own = self.fstab_path(root);
+        let debian = "etc/mdadm/mdadm.conf";
+        let mut files = vec![
+            (own.as_str(), "what it mounts"),
+            ("etc/crypttab", "the names of its encrypted volumes"),
+            (debian, arrays),
+        ];
+        // Read only without the other (`read_names`).
+        if self.read_in(&self.o.altroot, debian).is_none() {
+            files.push(("etc/mdadm.conf", arrays));
+        }
+        for (rel, what) in files {
+            let Some(text) = self.unreadable_config(rel, what) else {
+                continue;
+            };
+            if !self.o.allow_uncovered {
+                return refuse(
+                    "config_unreadable",
+                    format!("{text} (--allow-uncovered goes on without it)"),
+                );
+            }
+            self.note(format!("WARNING: {text}: taken as empty"));
+        }
+        Ok(())
+    }
+
     fn mount_root(&mut self, root: &Root) -> R<()> {
+        self.mounted = Some(root.clone());
         let alt = self.o.altroot.clone();
         match &root.at {
             RootAt::Dev { dev, fstype } => {
@@ -2467,6 +4294,9 @@ impl<'a> Opener<'a> {
                 }
             }
         }
+        if root.deepin {
+            self.deepin_view()?;
+        }
         self.root = Some(root_json(root, &self.os_of(&alt)));
         if let Some(l) = root.abroot.clone() {
             self.note(format!("ABRoot: the present root is {l}"));
@@ -2493,7 +4323,7 @@ impl<'a> Opener<'a> {
                 )?;
             }
         }
-        Ok(())
+        self.check_configs(root)
     }
 
     fn unmount_last(&mut self, target: &str) -> R<()> {
@@ -2541,7 +4371,7 @@ impl<'a> Opener<'a> {
                 || dev
                     .strip_prefix("/dev/md")
                     .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-            if ok {
+            if ok && !dev.contains('\u{fffd}') {
                 self.names_md.insert(norm_uuid(&uuid), dev);
             } else {
                 self.note(format!(
@@ -2564,7 +4394,8 @@ impl<'a> Opener<'a> {
             if d.fstype != "crypto_LUKS" {
                 continue;
             }
-            if safe_dev_name(&e.name) {
+            self.kernel_name_note(&format!("crypttab: {}", e.name), &e.device, &d);
+            if Self::usable(&e.name) {
                 self.names_luks.insert(norm_uuid(&d.uuid), e.name.clone());
             } else {
                 self.note(format!(
@@ -2573,26 +4404,10 @@ impl<'a> Opener<'a> {
                 ));
             }
         }
-        let mut files: Vec<String> = [
-            "etc/default/grub",
-            "etc/kernel/cmdline",
-            "boot/grub/grub.cfg",
-            "boot/grub2/grub.cfg",
-        ]
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-        if let Some(dir) = self.in_root(&alt, "boot/loader/entries") {
-            for f in self.h.list(&dir) {
-                if std::path::Path::new(&f)
-                    .extension()
-                    .is_some_and(|e| e == "conf")
-                {
-                    files.push(format!("boot/loader/entries/{f}"));
-                }
-            }
-        }
-        let mut texts: Vec<String> = files.iter().filter_map(|f| self.read_in(&alt, f)).collect();
+        let mut texts: Vec<String> = self.own_boot_texts(&alt);
+        let limine = self.read_in(&alt, "etc/default/limine");
+        let mut limine: Vec<String> = limine.iter().map(|t| parse::uncommented(t)).collect();
+        limine.extend(self.limine_texts(&alt, "boot/"));
         let unnamed = |s: &Self| {
             s.luks_open
                 .iter()
@@ -2605,7 +4420,9 @@ impl<'a> Opener<'a> {
                 }
                 // systemd-boot's entries are on the ESP or XBOOTLDR, grub's
                 // config on /boot: separate filesystems, not mounted yet.
-                texts = self.boot_texts()?;
+                let (more, its) = self.boot_texts()?;
+                texts.extend(more);
+                limine.extend(its);
             }
             for l in self.luks_open.clone() {
                 if self.names_luks.contains_key(&l.uuid) || l.name.starts_with("keystore-") {
@@ -2613,12 +4430,13 @@ impl<'a> Opener<'a> {
                 }
                 if let Some(n) = texts
                     .iter()
-                    .find_map(|t| parse::cmdline_luks_name(t, &l.uuid).filter(|n| safe_dev_name(n)))
+                    .find_map(|t| parse::cmdline_luks_name(t, &l.uuid).filter(|n| Self::usable(n)))
                 {
                     self.names_luks.insert(l.uuid.clone(), n);
                 }
             }
         }
+        self.name_root(&texts, &limine);
         let md = self
             .md_open
             .iter()
@@ -2630,14 +4448,111 @@ impl<'a> Opener<'a> {
         Ok(md || luks)
     }
 
+    /// Whether the installed system's NAME for a LUKS volume's mapping is
+    /// one to open it under.  One that isn't all UTF-8 (U+FFFD,
+    /// `Host::read`) isn't known here.
+    fn usable(name: &str) -> bool {
+        safe_luks_name(name) && !name.contains('\u{fffd}')
+    }
+
+    /// Names the LUKS volume `/` is on, if that is one and has no name yet:
+    /// as Limine's lines (LIMINE) have it by its UUID, else as fstab has it
+    /// for `/`, else as Arch's or Alpine's hook does, there or in TEXTS, which
+    /// opens this volume and no other.  A name that another volume here has
+    /// isn't this one's.  Without one it stays `luks-UUID`, on the second pass
+    /// too.
+    fn name_root(&mut self, texts: &[String], limine: &[String]) {
+        let Some(root) = &self.mounted else {
+            return;
+        };
+        let on = |l: &&LuksOpen| {
+            let mut within = Self::subtree(&self.devs, &l.dev).into_iter();
+            within.any(|d| self.is_on(root, d))
+        };
+        let mut on = self.luks_open.iter().filter(on);
+        let (Some(l), None) = (on.next(), on.next()) else {
+            return;
+        };
+        let dev = self.dev(&l.dev);
+        let Some(dev) = dev.filter(|_| !self.names_luks.contains_key(&l.uuid)) else {
+            return;
+        };
+        let itself = |c: &String| self.dev(c).is_some_and(|d| self.is_on(root, d));
+        // (An LV may be another device of the root's btrfs.)
+        let slash = crate::mounts::parse_fstab(&self.fstab_text(root))
+            .into_iter()
+            .find(|e| e.file == "/")
+            .filter(|_| dev.children.iter().any(itself))
+            .filter(|e| self.dev(&e.spec).is_none_or(|d| d.ty == "crypt"))
+            .and_then(|e| e.spec.strip_prefix("/dev/mapper/").map(str::to_string));
+        // The kernel may find the disks in another order here: of its
+        // /dev/sda2 only the partition's number counts, and after any tag.
+        let rank = |spec: &str| match spec.strip_prefix("/dev/") {
+            Some(k) if !k.contains('/') => {
+                (parse::partition_number(k) == parse::partition_number(&dev.kname)).then_some(1)
+            }
+            _ => self.is_at(spec, dev).then_some(0),
+        };
+        let mut hooks: Vec<(u8, String)> = texts
+            .iter()
+            .map(|t| parse::uncommented(t))
+            .chain(limine.iter().cloned())
+            .flat_map(|t| parse::cmdline_crypt_root(&t))
+            .filter_map(|(spec, name)| Some((rank(&spec)?, name)))
+            .collect();
+        hooks.sort_by_key(|h| h.0);
+        let others = |n: &String| {
+            let mut others = self.luks_open.iter().filter(|o| o.uuid != l.uuid);
+            others.any(|o| self.names_luks.get(&o.uuid).unwrap_or(&o.name) == n)
+        };
+        let name = limine
+            .iter()
+            .filter_map(|t| parse::cmdline_luks_name(t, &l.uuid))
+            .chain(slash)
+            .chain(hooks.into_iter().map(|h| h.1))
+            .find(|n| Self::usable(n) && !others(n))
+            .unwrap_or_else(|| l.name.clone());
+        let uuid = l.uuid.clone();
+        self.names_luks.insert(uuid, name);
+    }
+
+    /// Whether ROOT is on D itself, with no layer between: D may be any device
+    /// of its btrfs, or any of its pool.
+    fn is_on(&self, root: &Root, d: &Dev) -> bool {
+        match &root.at {
+            RootAt::Dev { dev, .. } => d.name == *dev,
+            RootAt::Btrfs { uuid, .. } => d.fstype == "btrfs" && d.uuid == *uuid,
+            RootAt::Zfs { dataset, .. } => {
+                d.fstype == "zfs_member" && dataset.split('/').next() == Some(d.label.as_str())
+            }
+        }
+    }
+
+    /// Whether SPEC is a name of DEV's, be it another's too.
+    fn is_at(&self, spec: &str, dev: &Dev) -> bool {
+        self.resolve_among(std::slice::from_ref(dev), spec)
+            .is_some_and(|d| d.name == dev.name)
+    }
+
     /// The kernel command lines on the installed system's /boot, /efi and
-    /// /boot/efi filesystems (loader entries, grub.cfg), each mounted
-    /// read-only at the probe directory for the look.
-    fn boot_texts(&mut self) -> R<Vec<String>> {
+    /// /boot/efi filesystems (loader entries, grub.cfg), and Limine's there,
+    /// each mounted read-only at the probe directory for the look.
+    fn boot_texts(&mut self) -> R<(Vec<String>, Vec<String>)> {
         let alt = self.o.altroot.clone();
-        let fstab = self.read_in(&alt, "etc/fstab").unwrap_or_default();
+        self.boot_texts_in(&alt, &mut BTreeSet::new())
+    }
+
+    /// `boot_texts` for the installed system at DIR (its fstab names the
+    /// filesystems), each device once: those in SEEN are passed over, and
+    /// those looked at are added.
+    fn boot_texts_in(
+        &mut self,
+        dir: &str,
+        seen: &mut BTreeSet<String>,
+    ) -> R<(Vec<String>, Vec<String>)> {
+        let fstab = self.read_in(dir, "etc/fstab").unwrap_or_default();
         let probe = self.probe_dir();
-        let mut out = Vec::new();
+        let (mut out, mut limine) = (Vec::new(), Vec::new());
         for e in crate::mounts::parse_fstab(&fstab) {
             if !matches!(e.file.as_str(), "/boot" | "/efi" | "/boot/efi") {
                 continue;
@@ -2649,7 +4564,10 @@ impl<'a> Opener<'a> {
                 .mounts
                 .iter()
                 .any(|m| m.get_str("source") == Some(&d.name));
-            if mounted || !matches!(d.fstype.as_str(), "vfat" | "ext2" | "ext3" | "ext4" | "xfs") {
+            if mounted
+                || !matches!(d.fstype.as_str(), "vfat" | "ext2" | "ext3" | "ext4" | "xfs")
+                || !seen.insert(d.name.clone())
+            {
                 continue;
             }
             self.h.mkdir(&probe).map_err(|e| Refusal {
@@ -2676,16 +4594,23 @@ impl<'a> Opener<'a> {
                             }
                         }
                     }
-                    t
+                    (t, s.limine_texts(&probe, ""))
                 },
             )?;
-            out.extend(got.unwrap_or_default());
+            let (texts, more) = got.unwrap_or_default();
+            out.extend(texts);
+            limine.extend(more);
         }
-        Ok(out)
+        Ok((out, limine))
     }
 
     /// The device of ours an fstab or crypttab SPEC names.
     fn resolve_spec(&self, spec: &str) -> Option<Dev> {
+        self.resolve_among(&self.devs, spec)
+    }
+
+    /// `resolve_spec`, a tag looked for on DEVS only.
+    fn resolve_among(&self, devs: &[Dev], spec: &str) -> Option<Dev> {
         // KEY=VALUE, or KEY="VALUE" (libblkid takes off a pair of quotes
         // only: a GPT name may end in a quote, debian13-hostile's `data, "x"`).
         let tag = |key: &str| -> Option<(String, String)> {
@@ -2697,8 +4622,7 @@ impl<'a> Opener<'a> {
             Some((key.to_string(), v.to_string()))
         };
         let by = |k: &str, v: &str| -> Option<Dev> {
-            self.devs
-                .iter()
+            devs.iter()
                 .find(|d| {
                     let f = match k {
                         "UUID" => &d.uuid,
@@ -2740,10 +4664,88 @@ impl<'a> Opener<'a> {
             }
         }
         let real = self.h.realpath(spec)?;
+        // A link two devices ask for (by the WWN, of a disk by two paths or
+        // a copy) is to one of them, maybe the one left out.
+        let asks = |d: &&Dev| {
+            self.h
+                .read(&format!("/run/udev/data/b{}", d.majmin))
+                .is_some_and(|t| {
+                    crate::blockdev::parse_udev(&t)
+                        .links
+                        .iter()
+                        .any(|l| l == spec)
+                })
+        };
         self.devs
             .iter()
             .find(|d| d.name == real || format!("/dev/{}", d.kname) == real)
+            .or_else(|| self.devs.iter().find(asks))
             .cloned()
+    }
+
+    /// open-5: fstab's or crypttab's SPEC (for WHAT: "fstab: /srv/a"), a
+    /// disk's kernel name, is read in this system's numbering of the disks,
+    /// which the installed system's need not be: said, with the disk it
+    /// took (a full restore puts each filesystem back where it was read
+    /// from, but the backup's paths may be another disk's).
+    fn kernel_name_note(&mut self, what: &str, spec: &str, d: &Dev) {
+        if !crate::load::misread::kernel_disk_name(spec) {
+            return;
+        }
+        let serial = self
+            .devs
+            .iter()
+            .filter(|x| x.ty == "disk" && x.children.contains(&d.name))
+            .flat_map(|x| self.serials(x))
+            .next()
+            .map_or_else(String::new, |s| format!(", on the disk with serial {s}"));
+        self.note(format!(
+            "{what} names {spec}, a kernel name, read as this system numbers the disks ({}{serial}); the installed system may number them otherwise, so check that this is the device it means (UUID=, LABEL= or PARTUUID= don't depend on the numbering)",
+            d.name
+        ));
+    }
+
+    /// open-5: fstab's `/` line, by a disk's kernel name (SPEC), names
+    /// another device than the one the root was found on: this system
+    /// numbers the disks otherwise than the installed one, and the dump
+    /// would record / as that device's, so a restore would mount another
+    /// filesystem at /.  Refused; there is no way past but fstab by UUID=.
+    fn root_line(&self, spec: &str, root: &Root) -> R<()> {
+        if !crate::load::misread::kernel_disk_name(spec) {
+            return Ok(());
+        }
+        let (dev, uuid) = match &root.at {
+            RootAt::Dev { dev, .. } => (
+                dev.clone(),
+                self.dev(dev).map(|d| d.uuid.clone()).unwrap_or_default(),
+            ),
+            RootAt::Btrfs { dev, uuid, .. } => (dev.clone(), uuid.clone()),
+            RootAt::Zfs { .. } => return Ok(()),
+        };
+        // A name no device has here is no device: the dump resolves it to
+        // nothing, and load mounts / from what was mounted there.
+        let named = match self.resolve_spec(spec) {
+            Some(d) => d.name,
+            None => match self.h.realpath(spec) {
+                Some(r) => r,
+                None => return Ok(()),
+            },
+        };
+        let same = named == dev
+            || (!uuid.is_empty()
+                && self
+                    .dev(&named)
+                    .is_some_and(|d| norm_uuid(&d.uuid) == norm_uuid(&uuid)));
+        if same {
+            return Ok(());
+        }
+        refuse_dev(
+            "root_line_elsewhere",
+            spec,
+            format!(
+                "fstab mounts / from {spec}, which is {named} as this system numbers the disks, but the installed system's root is on {dev}: the disks are numbered otherwise here, and the backup would record / on the wrong device; change fstab's / line to UUID= (or LABEL=, PARTUUID=) on the installed system, then back up again"
+            ),
+        )
     }
 
     // the rest of the tree ---------------------------------------------------
@@ -2766,30 +4768,33 @@ impl<'a> Opener<'a> {
         true
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn mount_datasets(&mut self, root: &Root) -> R<()> {
+    /// The pools' datasets to mount (dataset, its mount point under the
+    /// altroot, the path in the installed system) and those with
+    /// mountpoint `legacy` or `none` (dataset, mountpoint, key status) to
+    /// look into when nothing mounts them (`look_into_unmounted`); what
+    /// isn't backed up is listed in `unmounted` here.  Mounted by
+    /// `mount_rest`, in one list with fstab's lines.
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    fn dataset_plan(
+        &mut self,
+        root: &Root,
+    ) -> R<(Vec<(String, String, String)>, Vec<(String, String, String)>)> {
+        let mut plan = Vec::new();
+        let mut looks = Vec::new();
         if self.pools.is_empty() {
-            return Ok(());
+            return Ok((plan, looks));
         }
         let alt = self.o.altroot.clone();
         let root_ds = match &root.at {
             RootAt::Zfs { dataset, .. } => dataset.clone(),
             _ => String::new(),
         };
-        let mut argv = vec![
-            "zfs",
-            "list",
-            "-r",
-            "-H",
-            "-o",
-            "name,canmount,mountpoint,keystatus,mounted",
-            "-t",
-            "filesystem",
-        ];
-        let pools = self.pools.clone();
-        argv.extend(pools.iter().map(String::as_str));
-        let mut rows = parse::tab_rows(&self.must("zfs_failed", &argv)?);
-        rows.sort_by(|a, b| a.get(2).cmp(&b.get(2)));
+        let mut rows = self.zfs_rows(&["canmount", "keystatus", "mounted"], &["mountpoint"])?;
+        // ZFS keeps a mountpoint's extra slashes, the kernel doesn't.
+        for mp in rows.iter_mut().filter_map(|r| r.get_mut(4)) {
+            *mp = crate::mounts::mount_point(mp);
+        }
+        rows.sort_by(|a, b| a.get(4).cmp(&b.get(4)));
         // The other boot environments (another dataset at / that can be
         // mounted): neither they nor their children (the HOWTO layout's
         // ROOT/ubuntu_X/var/lib) are the installed system's.  A canmount=off
@@ -2804,12 +4809,12 @@ impl<'a> Opener<'a> {
                 r.first()
                     .is_some_and(|d| *d != root_ds && !(root_ds.starts_with(&format!("{d}/"))))
                     && r.get(1).is_some_and(|c| c != "off")
-                    && r.get(2).is_some_and(|m| *m == alt || m == "/")
+                    && r.get(4).is_some_and(|m| *m == alt || m == "/")
             })
             .filter_map(|r| r.first().cloned())
             .collect();
         for r in rows {
-            let [ds, cm, mp, ks, mounted] = r.as_slice() else {
+            let [ds, cm, ks, mounted, mp] = r.as_slice() else {
                 continue;
             };
             if *ds == root_ds {
@@ -2842,7 +4847,9 @@ impl<'a> Opener<'a> {
                 }
                 continue;
             }
-            if cm == "off" || cm == "noauto" {
+            // canmount=noauto with a legacy or none mountpoint is looked
+            // into below like canmount=on (mount(8) takes it either way).
+            if cm == "off" || (cm == "noauto" && real_mp) {
                 if real_mp {
                     let why = if cm == "noauto" && *mp == alt {
                         format!(
@@ -2861,7 +4868,15 @@ impl<'a> Opener<'a> {
                 }
                 continue;
             }
-            if !real_mp || mounted == "yes" {
+            if !real_mp {
+                // legacy: mounted by fstab, else by whatever mounts it
+                // (a .mount unit, a script, Docker); none: by nothing.
+                if matches!(mp.as_str(), "legacy" | "none") {
+                    looks.push((ds.clone(), mp.clone(), ks.clone()));
+                }
+                continue;
+            }
+            if mounted == "yes" {
                 continue;
             }
             if ks == "unavailable" {
@@ -2873,42 +4888,305 @@ impl<'a> Opener<'a> {
                 ));
                 continue;
             };
-            if is_mounted(self.h, mp) {
+            plan.push((ds.clone(), mp.clone(), rel.to_string()));
+        }
+        Ok((plan, looks))
+    }
+
+    /// The pools' ZFS volumes (a VM's disk, a swap), but a keystore, which
+    /// `keystores` opened: each is listed in `unmounted`, as a backup holds
+    /// files and load makes a volume again empty.  Nothing here needs them,
+    /// so volumes that can't be listed stop nothing.  Their names.
+    fn volumes(&mut self) -> Vec<String> {
+        let mut names = Vec::new();
+        if self.pools.is_empty() {
+            return names;
+        }
+        let mut argv = vec![
+            "zfs",
+            "list",
+            "-r",
+            "-H",
+            "-p",
+            "-o",
+            "name,volsize",
+            "-t",
+            "volume",
+        ];
+        let pools = self.pools.clone();
+        argv.extend(pools.iter().map(String::as_str));
+        let o = self.cmd(&argv);
+        if !o.ok() {
+            self.note(format!(
+                "the pools' ZFS volumes can't be listed ({}): any there are aren't backed up",
+                o.why()
+            ));
+        }
+        for r in parse::tab_rows(&o.stdout) {
+            let [name, size] = r.as_slice() else {
+                continue;
+            };
+            if pools.iter().any(|p| *name == format!("{p}/keystore")) {
+                continue;
+            }
+            let size = size.parse().map_or_else(
+                |_| String::new(),
+                |b| format!(" of {}", crate::report::human(b)),
+            );
+            self.unmounted.push(
+                Obj::new()
+                    .set("kind", "volume")
+                    .set("name", name.as_str())
+                    .set(
+                        "why",
+                        format!(
+                            "a ZFS volume{size}: not backed up; a restore makes it again, empty"
+                        ),
+                    )
+                    .build(),
+            );
+            names.push(name.clone());
+        }
+        names
+    }
+
+    /// The one of VOLUMES (`volumes`) that the device fstab's SPEC names
+    /// is, or is a partition of: by the volume's own link, or by where
+    /// udev's link of a tag leads.  A LUKS mapping's device is what
+    /// crypttab has for it.
+    fn volume_of(&self, spec: &str, volumes: &[String]) -> Option<String> {
+        let tab = self.read_in(&self.o.altroot, "etc/crypttab");
+        let tab = crate::mounts::parse_crypttab(&tab.unwrap_or_default());
+        let luks = spec
+            .strip_prefix("/dev/mapper/")
+            .and_then(|n| tab.iter().find(|c| dm_escaped(&c.name) == n));
+        let link = parse::udev_link(luks.map_or(spec, |c| &c.device));
+        let real = self.h.realpath(&link);
+        let on = |path: &str, dev: &str, part: &str| {
+            path.strip_prefix(dev).is_some_and(|r| {
+                r.is_empty()
+                    || r.strip_prefix(part)
+                        .is_some_and(|n| n.parse::<u32>().is_ok())
+            })
+        };
+        volumes
+            .iter()
+            .find(|v| {
+                // (udev's link has a + for a space.)
+                let dev = format!("/dev/zvol/{}", v.replace(' ', "+"));
+                on(&link, &dev, "-part")
+                    || real
+                        .as_ref()
+                        .is_some_and(|r| self.h.realpath(&dev).is_some_and(|d| on(r, &d, "p")))
+            })
+            .cloned()
+    }
+
+    /// fstab's LINES whose device is no device (`parse::names_device`),
+    /// passed over with a note, once the rest is mounted.  An image file or
+    /// a directory of the installed system, or the directories mergerfs
+    /// pools, are in the tree as they are; one the tree hasn't is listed in
+    /// `unmounted`.  The others are shares and kernel views of a type
+    /// `NOT_MOUNTED` hasn't.
+    fn no_devices(&mut self, lines: &[crate::mounts::FstabEntry]) {
+        let alt = self.o.altroot.clone();
+        for e in lines {
+            if !e.spec.starts_with('/')
+                || e.spec.starts_with("//")
+                || SHARES.contains(&e.vfstype.as_str())
+            {
                 self.note(format!(
-                    "ZFS {ds}: {rel} is mounted already, not mounted again"
+                    "fstab: {} ({}, {}) is on no disk of this machine: not mounted, not backed up",
+                    e.file, e.spec, e.vfstype
                 ));
                 continue;
             }
-            if !self.safe_target(rel) {
-                return refuse_dev(
-                    "target_unsafe",
-                    ds,
-                    format!(
-                        "ZFS {ds}'s mount point {rel} isn't a directory in the installed system (or goes through a link)"
-                    ),
+            let there = |p: &str| {
+                self.view_path(p)
+                    .unwrap_or_else(|| self.in_root(&alt, p))
+                    .filter(|p| self.h.lexists(p))
+            };
+            let from = if e.vfstype == "mergerfs" {
+                parse::mergerfs_branches(&e.spec)
+            } else {
+                vec![(e.spec.as_str(), e.spec.as_str())]
+            };
+            let gone: Vec<&str> = from
+                .iter()
+                .filter(|(_, at)| there(at).is_none())
+                .map(|(name, _)| *name)
+                .collect();
+            if !gone.is_empty() {
+                self.unmounted.push(
+                    Obj::new()
+                        .set("kind", "missing")
+                        .set("name", e.file.as_str())
+                        .set(
+                            "why",
+                            format!(
+                                "fstab mounts it from {}, which isn't in the tree: not backed up",
+                                gone.join(", ")
+                            ),
+                        )
+                        .build(),
                 );
+                continue;
             }
-            let mp = mp.clone();
-            self.mount_at("mount_failed", ds, &mp, &["zfs", "mount", ds], "zfs", "ro")?;
+            if from != [(e.spec.as_str(), e.spec.as_str())] {
+                self.note(format!(
+                    "fstab: {} is a mount of the directories {}: not mounted (they are in the tree, and backed up as such)",
+                    e.file, e.spec
+                ));
+                continue;
+            }
+            let what = if there(&e.spec).is_some_and(|at| self.h.is_real_dir(&at)) {
+                "directory"
+            } else {
+                "file"
+            };
+            self.note(format!(
+                "fstab: {} is a mount of the {what} {}: not mounted (the {what} is in the tree, and backed up as one)",
+                e.file, e.spec
+            ));
+        }
+    }
+
+    /// The dataset DS mounted at MP (REL in the installed system), once
+    /// its parents are.
+    fn mount_dataset(&mut self, ds: &str, mp: &str, rel: &str) -> R<()> {
+        if is_mounted(self.h, mp) {
+            self.note(format!(
+                "ZFS {ds}: {rel} is mounted already, not mounted again"
+            ));
+            return Ok(());
+        }
+        if !self.safe_target(rel) {
+            return refuse_dev(
+                "target_unsafe",
+                ds,
+                format!(
+                    "ZFS {ds}'s mount point {rel} isn't a directory in the installed system (or goes through a link)"
+                ),
+            );
+        }
+        self.mount_at("mount_failed", ds, mp, &["zfs", "mount", ds], "zfs", "ro")
+    }
+
+    /// The datasets with mountpoint `legacy` or `none` (canmount on or
+    /// noauto) that no fstab line mounted: nothing here knows where the
+    /// installed system has them (a .mount unit, a script, Docker's or
+    /// LXD's own), so they aren't backed up.  Each is looked into
+    /// read-only at the probe directory: one holding files is listed in
+    /// `unmounted`, so the run doesn't pass over it in silence (load makes
+    /// it empty); an empty one gets a note.
+    fn look_into_unmounted(&mut self, looks: &[(String, String, String)]) -> R<()> {
+        let probe = self.probe_dir();
+        for (ds, mp, ks) in looks {
+            if self
+                .mounts
+                .iter()
+                .any(|m| m.get_str("source") == Some(ds.as_str()))
+            {
+                continue;
+            }
+            let what = if mp == "legacy" {
+                "mountpoint=legacy and no fstab line (a .mount unit or a script mounts it?)"
+            } else {
+                "mountpoint=none"
+            };
+            let unmounted = |s: &mut Self, why: String| {
+                s.unmounted.push(
+                    Obj::new()
+                        .set("kind", "dataset")
+                        .set("name", ds.as_str())
+                        .set("why", why)
+                        .build(),
+                );
+            };
+            if ks == "unavailable" {
+                unmounted(
+                    self,
+                    format!("{what}, and its key isn't loaded: not mounted, not backed up"),
+                );
+                continue;
+            }
+            self.h.mkdir(&probe).map_err(|e| Refusal {
+                code: "mount_failed",
+                text: format!("can't make {e}"),
+                dev: None,
+            })?;
+            let opts = if mp == "legacy" { "ro" } else { "ro,zfsutil" };
+            let got = self.probe(
+                &["mount", "-t", "zfs", "-o", opts, ds, &probe],
+                &probe,
+                |s| s.h.empty(&probe),
+            )?;
+            match got {
+                Some(Some(true)) => self.note(format!(
+                    "ZFS {ds} ({what}) isn't mounted and holds no files: nothing to back up"
+                )),
+                Some(Some(false)) => unmounted(
+                    self,
+                    format!("{what}: not mounted, not backed up; it holds files"),
+                ),
+                Some(None) => unmounted(
+                    self,
+                    format!("{what}: not mounted, not backed up; its files can't be listed, so whether it holds any can't be told"),
+                ),
+                None => unmounted(
+                    self,
+                    format!("{what}: won't mount to look into, not mounted, not backed up"),
+                ),
+            }
         }
         Ok(())
     }
 
     #[allow(clippy::too_many_lines)]
     fn mount_rest(&mut self, root: &Root) -> R<()> {
-        self.mount_datasets(root)?;
+        let (datasets, looks) = self.dataset_plan(root)?;
+        let volumes = self.volumes();
         let alt = self.o.altroot.clone();
         self.etc_upper(root)?;
         let fstab_rel = self.fstab_path(root);
         let text = self.read_in(&alt, &fstab_rel).unwrap_or_default();
-        let mut lines = crate::mounts::parse_fstab(&text);
-        lines.sort_by(|a, b| a.file.cmp(&b.file));
         let root_dev = match &root.at {
             RootAt::Dev { dev, .. } => dev.clone(),
             _ => String::new(),
         };
-        for e in lines {
+        // The datasets and fstab's lines in one list, in path order, so
+        // that a parent is mounted before what is below it, whichever
+        // kind each is (a dataset at /home/media below an fstab /home is
+        // mounted over /home's filesystem, not hidden under it).  At the
+        // same path the dataset is mounted, the line passed over.  A
+        // dataset whose mount point the line's filesystem hasn't is
+        // mounted before it instead (`mount_hidden_first`).
+        let lines = crate::mounts::parse_fstab(&text);
+        let mut all_ds = datasets.clone();
+        all_ds.sort_by(|a, b| a.2.cmp(&b.2));
+        let line_files: Vec<String> = lines.iter().map(|e| e.file.clone()).collect();
+        let mut early: BTreeSet<String> = BTreeSet::new();
+        let mut items: Vec<(String, Item)> = datasets
+            .into_iter()
+            .map(|(ds, mp, rel)| (rel, Item::Dataset(ds, mp)))
+            .collect();
+        items.extend(lines.into_iter().map(|e| (e.file.clone(), Item::Line(e))));
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut no_devices = Vec::new();
+        for (rel, item) in items {
+            let e = match item {
+                Item::Dataset(ds, mp) => {
+                    if !early.contains(&ds) {
+                        self.mount_dataset(&ds, &mp, &rel)?;
+                    }
+                    continue;
+                }
+                Item::Line(e) => e,
+            };
             let opts: Vec<&str> = e.options.split(',').collect();
+            if e.file == "/" {
+                self.root_line(&e.spec, root)?;
+            }
             if e.file == "/" || e.file == "none" || !e.file.starts_with('/') {
                 continue;
             }
@@ -2945,14 +5223,7 @@ impl<'a> Opener<'a> {
                     );
                 }
                 if !self.safe_target(&e.file) {
-                    return refuse_dev(
-                        "target_unsafe",
-                        &e.spec,
-                        format!(
-                            "fstab: {} isn't a directory in the installed system (or goes through a link)",
-                            e.file
-                        ),
-                    );
+                    return refuse_dev("target_unsafe", &e.spec, no_mount_point(&e.file));
                 }
                 self.mount_at(
                     "mount_failed",
@@ -2962,10 +5233,47 @@ impl<'a> Opener<'a> {
                     "zfs",
                     "ro",
                 )?;
+                early.extend(self.mount_hidden_first(
+                    &e.file,
+                    (e.spec.as_str(), "zfs", "ro"),
+                    &all_ds,
+                    &line_files,
+                )?);
                 continue;
             }
             let Some(d) = self.resolve_spec(&e.spec) else {
-                let why = format!("fstab: {} ({}) isn't on the internal disks", e.file, e.spec);
+                if !parse::names_device(&e.spec) {
+                    no_devices.push(e);
+                    continue;
+                }
+                // On a ZFS volume, which is here but never opened, or in
+                // LUKS on one: passed over where a device that isn't here is.
+                if let Some(vol) = self.volume_of(&e.spec, &volumes) {
+                    let why = format!("is on the ZFS volume {vol}, and volumes aren't opened");
+                    if !self.o.allow_uncovered
+                        && self.degraded.is_empty()
+                        && !opts.iter().any(|o| matches!(*o, "nofail" | "noauto"))
+                    {
+                        return refuse_dev(
+                            "zfs_unhandled",
+                            &e.spec,
+                            format!(
+                                "fstab: {} ({}) {why}: it wouldn't be backed up",
+                                e.file, e.spec
+                            ),
+                        );
+                    }
+                    self.unmounted.push(
+                        Obj::new()
+                            .set("kind", "filesystem")
+                            .set("name", e.spec.as_str())
+                            .set("fstype", e.vfstype.as_str())
+                            .set("why", format!("fstab: {} {why}: not backed up", e.file))
+                            .build(),
+                    );
+                    continue;
+                }
+                let mut why = format!("fstab: {} ({}) isn't on the internal disks", e.file, e.spec);
                 // nofail, or noauto (never mounted at boot: an external
                 // disk's line): its device away is no fault.
                 if let Some(o) = ["nofail", "noauto"].into_iter().find(|o| opts.contains(o)) {
@@ -2997,13 +5305,23 @@ impl<'a> Opener<'a> {
                     );
                     continue;
                 }
-                let code = if e.spec.starts_with('/') && self.h.realpath(&e.spec).is_some() {
+                let here = (e.spec.starts_with('/')).then(|| self.h.realpath(&e.spec));
+                let code = if let Some(real) = here.flatten() {
+                    why += &format!(": it is {real}, on a disk left out (not given with --disk)");
                     "not_internal"
                 } else {
+                    let md = ["/dev/md", "/dev/disk/by-id/md-"];
+                    let md = md.iter().any(|p| e.spec.starts_with(p));
+                    if let Some(d) = self.marked.first().filter(|_| md) {
+                        why += &format!(
+                            "; it may be a partition of the RAID1 that {d} is a disk of, which isn't opened as that: in the installed system, name it by its UUID in /etc/fstab, shut down and try again"
+                        );
+                    }
                     "fstab_device_missing"
                 };
                 return refuse_dev(code, &e.spec, why);
             };
+            self.kernel_name_note(&format!("fstab: {}", e.file), &e.spec, &d);
             if d.name == root_dev {
                 self.note(format!(
                     "fstab: {} is the root's own device: not mounted again",
@@ -3036,14 +5354,7 @@ impl<'a> Opener<'a> {
                 continue;
             }
             if !self.safe_target(&e.file) {
-                return refuse_dev(
-                    "target_unsafe",
-                    &d.name,
-                    format!(
-                        "fstab: {} isn't a directory in the installed system (or goes through a link)",
-                        e.file
-                    ),
-                );
+                return refuse_dev("target_unsafe", &d.name, no_mount_point(&e.file));
             }
             let fat = if fstype == "vfat" {
                 self.fat_defaults(&alt)
@@ -3051,9 +5362,98 @@ impl<'a> Opener<'a> {
                 None
             };
             let o = parse::fs_options_fat(&fstype, &e.options, fat.as_ref());
-            self.mount_with_fstab(&d.name, &target, &fstype, &o)?;
+            let used = self.mount_with_fstab(&d.name, &target, &fstype, &o)?;
+            early.extend(self.mount_hidden_first(
+                &e.file,
+                (d.name.as_str(), fstype.as_str(), used.as_str()),
+                &all_ds,
+                &line_files,
+            )?);
         }
-        Ok(())
+        self.no_devices(&no_devices);
+        self.look_into_unmounted(&looks)
+    }
+
+    /// After fstab's line at FILE was mounted from SRC (its type and the
+    /// options it was mounted with): the datasets right below it whose
+    /// mount point isn't a directory on its filesystem, and those below
+    /// them.  `zfs mount` makes a missing mount point, so the installed
+    /// system mounted those before FILE, which hides them there (a
+    /// dataset mounted by zfs-mount.service, then an ext4 at its parent).
+    /// They are mounted the same way here: FILE's mount undone, they
+    /// mounted (refused, as ever, where the filesystem below has no
+    /// directory either), FILE mounted again over them, and a note.  The
+    /// backup then holds what the installed system shows at their path,
+    /// as before audit open-4, instead of a refusal of the whole open.
+    /// Their names, for `mount_rest` to pass over.
+    fn mount_hidden_first(
+        &mut self,
+        file: &str,
+        (src, fstype, opts): (&str, &str, &str),
+        datasets: &[(String, String, String)],
+        lines: &[String],
+    ) -> R<Vec<String>> {
+        let below = |r: &str, p: &str| r.starts_with(&format!("{}/", p.trim_end_matches('/')));
+        let mut hidden: Vec<&(String, String, String)> = Vec::new();
+        for d in datasets.iter().filter(|d| below(&d.2, file)) {
+            if hidden.iter().any(|h| below(&d.2, &h.2)) {
+                hidden.push(d);
+                continue;
+            }
+            // Below another mount below FILE: on that one's filesystem.
+            let between = datasets
+                .iter()
+                .map(|o| &o.2)
+                .chain(lines)
+                .any(|o| below(&d.2, o) && below(o, file));
+            if !between && !is_mounted(self.h, &d.1) && !self.safe_target(&d.2) {
+                hidden.push(d);
+            }
+        }
+        if hidden.is_empty() {
+            return Ok(Vec::new());
+        }
+        let target = format!("{}{file}", self.o.altroot);
+        let step = Step::Mount {
+            target: target.clone(),
+        };
+        if let Err(e) = close::undo(self.h, &step) {
+            return refuse("close_failed", e);
+        }
+        self.unrecord(&step);
+        if let Some(i) = self
+            .mounts
+            .iter()
+            .rposition(|m| m.get_str("target") == Some(file))
+        {
+            self.mounts.remove(i);
+        }
+        for (ds, mp, rel) in &hidden {
+            self.mount_dataset(ds, mp, rel)?;
+            if hidden.iter().any(|h| below(rel, &h.2)) {
+                continue;
+            }
+            // (Not to be listed counts as holding some.)
+            let files = self.h.empty(mp) != Some(true);
+            self.note(format!(
+                "{}ZFS {ds}'s mount point {rel} isn't a directory on fstab's {file} ({src}), so the installed system mounts {file} over it: mounted before {file}, as there, its files are hidden under {file}{}",
+                if files { "WARNING: " } else { "" },
+                if files {
+                    " and not backed up"
+                } else {
+                    " (it holds none)"
+                }
+            ));
+        }
+        self.mount_at(
+            "mount_failed",
+            src,
+            &target,
+            &["mount", "-t", fstype, "-o", opts, src, &target],
+            fstype,
+            opts,
+        )?;
+        Ok(hidden.iter().map(|h| h.0.clone()).collect())
     }
 
     /// The installed kernel's vfat defaults (`parse::fat_defaults`), from
@@ -3233,6 +5633,16 @@ impl<'a> Opener<'a> {
             .as_ref()
             .and_then(|r| r.get_str("abroot"))
             .map(str::to_string);
+        for h in &self.unshown {
+            self.unmounted.push(
+                Obj::new()
+                    .set("kind", "filesystem")
+                    .set("name", h.name.as_str())
+                    .set("fstype", h.fstype)
+                    .set("why", format!("{}: not opened, not backed up", h.what))
+                    .build(),
+            );
+        }
         let mut missing = Vec::new();
         for d in self.devs.clone() {
             if d.fstype.is_empty() || CONTAINERS.contains(&d.fstype.as_str()) {
@@ -3265,6 +5675,9 @@ impl<'a> Opener<'a> {
             }) {
                 continue;
             }
+            if self.old_fat(&d) {
+                continue;
+            }
             // An ESP copy (D9, E2): mounted on the stick, outside the tree,
             // and backed up from there.
             if self.state.tree_esps.iter().any(|e| e.dev == d.kname) {
@@ -3280,24 +5693,35 @@ impl<'a> Opener<'a> {
                 );
                 continue;
             }
-            let covered = ours.iter().any(|m| {
-                if d.fstype == "btrfs" {
-                    m.fstype == "btrfs"
-                        && self
-                            .resolve_spec(&m.source)
-                            .is_some_and(|x| x.uuid == d.uuid)
-                } else {
-                    m.source == d.name
-                        || m.devno == d.majmin
-                        || self
-                            .h
-                            .realpath(&m.source)
-                            .is_some_and(|r| r == format!("/dev/{}", d.kname))
-                }
-            });
-            if covered {
+            let covers = |d: &Dev| {
+                ours.iter().any(|m| {
+                    if d.fstype == "btrfs" {
+                        m.fstype == "btrfs"
+                            && self
+                                .resolve_spec(&m.source)
+                                .is_some_and(|x| x.uuid == d.uuid)
+                    } else {
+                        m.source == d.name
+                            || m.devno == d.majmin
+                            || self
+                                .h
+                                .realpath(&m.source)
+                                .is_some_and(|r| r == format!("/dev/{}", d.kname))
+                    }
+                })
+            };
+            if covers(&d) {
                 continue;
             }
+            // A copy of one that is, or another path to it.
+            let twin = self
+                .devs
+                .iter()
+                .find(|x| x.name != d.name && !d.uuid.is_empty() && x.uuid == d.uuid && covers(x))
+                .map(|x| x.name.clone());
+            let of = twin.map_or_else(String::new, |x| {
+                format!(", with {x}'s UUID: {}", self.copy_words(&x, &d.name))
+            });
             if self.o.allow_uncovered {
                 self.unmounted.push(
                     Obj::new()
@@ -3306,12 +5730,12 @@ impl<'a> Opener<'a> {
                         .set("fstype", d.fstype.as_str())
                         .set(
                             "why",
-                            "the installed system doesn't mount it: not backed up",
+                            format!("the installed system doesn't mount it{of}: not backed up"),
                         )
                         .build(),
                 );
             } else {
-                missing.push(format!("{} ({})", d.name, d.fstype));
+                missing.push(format!("{} ({}{of})", d.name, d.fstype));
             }
         }
         if missing.is_empty() {

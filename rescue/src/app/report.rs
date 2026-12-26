@@ -71,8 +71,17 @@ pub const REPORT_MAX: u64 = 64 * 1024 * 1024;
 /// each machine): 22 MiB.
 pub const REPORT_ROOM_MIN: u64 = LOG_GZ_MAX * (LOGS_KEPT as u64 + 1);
 
-/// How long report-bug may take: it runs `bko-holt dump` and plans.
-pub const REPORT_MS: u64 = 600_000;
+/// How long report-bug may take: it runs `bko-holt dump` and plans.  On a
+/// machine with imported ZFS pools the dump goes through every dataset up to
+/// five times, each with 10 minutes (holt's report/zfs.rs, WALK_LIMIT), and
+/// a report that says zfs hangs is wanted, not one killed first: those five,
+/// and 10 minutes for the rest.
+pub const REPORT_MS: u64 = (ZFS_WALKS * 600 + 600) * 1000;
+
+/// The most zfs commands of WALK_LIMIT one dump runs one after another:
+/// report/zfs.rs's zfs_list (three where zfs lacks a column) and
+/// zfs_datasets' two.
+const ZFS_WALKS: u64 = 5;
 
 /// The most of a report the View it screen reads.
 pub const VIEW_MAX: usize = 4 * 1024 * 1024;
@@ -662,6 +671,26 @@ mod tests {
         }
         assert_eq!(REPORT_ROOM_MIN, 22 * MIB, "bko-holt's LOG_MAX x (LOGS_KEPT + 1)");
         assert_eq!((mib(22 * MIB as u128 - 1, false), mib(22 * MIB as u128 + 1, true)), ("21.9 MiB".to_string(), "22.1 MiB".to_string()));
+    }
+
+    /// report-bug's dump isn't killed while a zfs that hangs, or is slow, is
+    /// still within its own limits (review of 47a9a72b5, Z2).
+    #[test]
+    fn a_report_outlives_the_dumps_zfs_walks() {
+        let holt = concat!(env!("CARGO_MANIFEST_DIR"), "/../holt/src/report/zfs.rs");
+        let text = match fs::read_to_string(holt) {
+            Ok(t) => t,
+            Err(e) => return eprintln!("{holt}: {e}: the limits aren't compared (build from a repo-shaped tree with holt/src to)"),
+        };
+        let limit = text
+            .split_once("const WALK_LIMIT: Duration = Duration::from_secs(")
+            .and_then(|(_, r)| r.split_once(')')?.0.parse::<u64>().ok())
+            .expect("holt's WALK_LIMIT, in seconds");
+        // Named where it is made and by the three walks: get (run twice),
+        // list (twice at most) and the columns' (once).
+        let code = text.lines().filter(|l| !l.trim_start().starts_with("//"));
+        assert_eq!(code.filter(|l| l.contains("WALK_LIMIT")).count(), 4, "{holt}: count ZFS_WALKS again");
+        assert!(REPORT_MS >= (ZFS_WALKS * limit + 600) * 1000, "{REPORT_MS} ms, {ZFS_WALKS} walks of {limit} s");
     }
 
     #[test]

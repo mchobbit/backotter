@@ -104,6 +104,7 @@ sums() { (cd "$1$D" && find . -type f -exec sha256 {} + | sort); sha256 -q "$1/u
 blk() { for f in $D/sparse $D/real-sparse-vmboot /usr/mdec/vmboot; do stat -f '%b %z' "$1$f"; done; }
 lst "" | grep -v '|Socket|' >/tmp/src.lst; grp "" >/tmp/src.grp; sums "" >/tmp/src.sum; blk "" >/tmp/src.blk
 echo "fixture entries: $(wc -l </tmp/src.lst)  link groups: $(wc -l </tmp/src.grp)"
+for f in lst grp sum blk; do [ -s /tmp/src.$f ] || res FAIL harness "no record of the source (src.$f)"; done
 grep -E 'dev-|/dev/(console|wd0a)\|' /tmp/src.lst | head -12
 
 ok=1
@@ -115,9 +116,11 @@ done
 [ $ok = 1 ] && res PASS "Both tools back up the fixture" "exit 0" || res FAIL "Both tools back up the fixture" "a backup exited non-zero"
 
 # ---- snapshot identity
-ndiff() {  # PATH -> /tmp/n.diff
+ndiff() {  # PATH -> /tmp/n.diff: the nodes that differ, or for want of a comparison a line each for "." and the rest
+    : >/tmp/n.diff
     rt_nodes $R /root/repo-restic "$1" >/tmp/n.restic && rt_nodes $R /root/repo-rustic "$1" >/tmp/n.rustic &&
-        rt_node_diff /tmp/n.restic /tmp/n.rustic >/tmp/n.diff
+        rt_node_diff /tmp/n.restic /tmp/n.rustic >/tmp/n.diff || [ -s /tmp/n.diff ] ||
+        printf '  .: no comparison of %s\nno comparison of %s\n' "$1" "$1" >/tmp/n.diff
 }
 echo "## nodes /mnt"; ndiff /mnt; s=$?; cat /tmp/n.diff | head -40
 # Ancestors of the backup paths: /mnt itself (.), bkof, top, anc1, anc2.
@@ -145,8 +148,12 @@ $rt_awk -F'|' 'BEGIN{OFS="|"} NR == FNR { m[$1] = $2; next } $1 ~ /^\/dev\// && 
     /tmp/dev.mtime /tmp/src.lst >/tmp/src.lst2 && mv /tmp/src.lst2 /tmp/src.lst
 ndiff /usr/mdec; [ -s /tmp/n.diff ] && echo "/usr/mdec nodes differ: $(head -3 /tmp/n.diff)"
 need="Sockets skipped (no node)"
-cat /tmp/n.restic /tmp/n.rustic | grep -q 'type=socket' && res FAIL "$need" "socket node" || {
-    rt_nodes $R /root/repo-rustic $D | grep -q 'type=socket' && res FAIL "$need" "socket node" || res PASS "$need" "none in either snapshot"; }
+sk=""           # (/tmp/n.restic and n.rustic are /usr/mdec's by now)
+for t in restic rustic; do
+    rt_nodes $R /root/repo-$t $D >/tmp/n.sock && [ -s /tmp/n.sock ] || sk="$sk no whole listing of $t's snapshot;"
+    grep -q 'type="socket"' /tmp/n.sock && sk="$sk socket node in $t's snapshot;"
+done
+[ -z "$sk" ] && res PASS "$need" "none in either snapshot" || res FAIL "$need" "${sk# }"
 
 # ---- four directions into fresh FFS2, then once more over the restored tree
 restore() {  # TOOL REPO TARGET

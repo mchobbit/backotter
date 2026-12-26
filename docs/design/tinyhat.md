@@ -216,8 +216,10 @@ A new `holt/src/tinyhat.rs` holds it, with `boot.tinyhat` in the report.
   (`persist` grow): a plan note says so.
 - **Format:** `mkfs_xfs` runs as `env TEST_DIR=1 TEST_DEV=1 QA_CHECK_FS=xfs
   mkfs.xfs ...` **only** when the source's log is under 64 MiB or the
-  filesystem under 300 MiB, for any source. `jsonout::program_of` already
-  reads through `env`. FAT16 and the volume id as they were.
+  filesystem under 300 MiB, for any source (its size as mkfs.xfs makes it:
+  without a last allocation group under 16 MiB, which mkfs.xfs leaves out
+  before it looks), and for one allocation group. `jsonout::program_of`
+  already reads through `env`. FAT16 and the volume id as they were.
 - **Mount, restore:** the three roots.
 - **Boot stage** (`tinyhat_boot`), regenerating nothing:
   1. Checks `boot/vmlinuz`, `boot/initramfs.img`, `boot/grub/grub.cfg`,
@@ -582,7 +584,8 @@ bko-holt's dump for Tiny Hat, live and offline (`dump --disk`); uncommitted.
   else a vfat `ro` hint).
 - **Refusal codes:** `iso`, `machine_save_file`, `no_thdata`,
   `persist_not_thdata`, `arch` (aarch64, rpi4, no `arch.cfg`), `duplicate`,
-  `layout`, `boot_unread`, `data_unread`, `os_release`. **Warnings:**
+  `layout`, `boot_unread`, `data_unread`, `os_release`, `covered` (since
+  2026-12-24: another disk mounted over one of the three). **Warnings:**
   `pacman_locked`, `persist_low_free` (< 5 %), `other_mount`, `upper_in_ram`,
   `machine_mode`, `i686_offline` (offline i686 accepted as data, with
   `os.machine=i686`, for TH9), `no_current_root`.

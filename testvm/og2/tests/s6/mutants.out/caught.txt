@@ -1,0 +1,5 @@
+src/luksfetch.rs:161:5: replace check_bytes -> Option<String> with Some(String::new())
+src/luksfetch.rs:161:5: replace check_bytes -> Option<String> with Some("xyzzy".into())
+src/luksfetch.rs:161:45: replace != with == in check_bytes
+src/luksfetch.rs:172:5: replace repo_path -> String with String::new()
+src/luksfetch.rs:172:5: replace repo_path -> String with "xyzzy".into()

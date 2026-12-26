@@ -1,0 +1,13 @@
+load
+*
+--json
+--through
+plan
+--map
+vda=*
+--map
+vdb=*
+--only-disk
+*
+--only-disk
+*

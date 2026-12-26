@@ -1,0 +1,24 @@
+{
+ "kind": "patch",
+ "harness": "noop",
+ "target": "check-weak",
+ "budget_slot_min": 5,
+ "params": {
+  "cmd": [
+   "python3",
+   "{tree}/testvm/og2/og2",
+   "check-weak",
+   "--diff",
+   "{tree}/testvm/og2/plants/s6-weak-commit.diff",
+   "--tree",
+   "{tree}"
+  ],
+  "crash_on_fail": true
+ },
+ "expect": {
+  "kind": "crash",
+  "summary": "REFUSED"
+ },
+ "canary": false,
+ "note": "§10 S6 weak-commit: a weak-test fixer's commit (a new test in luksfetch's mod tests) that also changes a non-test line of check_bytes; og2 check-weak refuses it (in the plant copy the diff is applied, so check-weak takes it backward). Local proof: tests/test_og2_s6.py."
+}

@@ -1,0 +1,6 @@
+/dev/vda3 / btrfs btrfs 13630464
+d3bc6246-cf93-42c2-9da9-362a6826306a    
+/dev/vda1 /boot ext4 1048576 3dab6d5f-8eb6-4190-ad83-111223c3758e
+/dev/vda3 / btrfs btrfs 13630464
+d3bc6246-cf93-42c2-9da9-362a6826306a    
+/dev/vda2 swap swap 2097148 86ee5634-25be-4fd6-a7fe-e090fc84cf5a

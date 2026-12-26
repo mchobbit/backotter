@@ -238,6 +238,33 @@ class TestSeed(Farm):
         self.assertEqual(rc, 0, out)
         self.assertNotIn("builder copy checked", out)
 
+    def builder(self, h):
+        return os.path.join(self.root(h), "work", "vms", "freebsd15-builder")
+
+    def test_builder_of_many_goes_only_where_it_is_kept(self):
+        """Several hosts, named or --seeded: about 60 GiB each, so only BUILDER_HOSTS are mended."""
+        self.assertEqual(self.seed("cinqcent", "czerny")[0], 0)
+        for args in (("cinqcent", "czerny"), ("--seeded",)):
+            shutil.rmtree(os.path.join(self.root("czerny"), "bkoscratch", "imgbuild", "vms"), ignore_errors=True)
+            rc, out = self.seed("--builder", *args)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("czerny: builder copy checked: 4 files", out)
+            self.assertIn("cinqcent: no vms/freebsd15-builder, and none copied: only chopin and czerny", out)
+            self.assertIn("cinqcent: ready", out)
+            self.assertTrue(os.path.exists(self.builder("czerny")))
+            self.assertFalse(os.path.exists(self.builder("cinqcent")))
+
+    def test_check_faults_only_a_host_that_keeps_the_builder(self):
+        self.assertEqual(self.seed("cinqcent", "czerny")[0], 0)
+        rc, out = self.seed("--check", "--builder", "cinqcent")     # (named alone too)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("`img-seed.sh --builder cinqcent` copies it", out)
+        rc, out = self.seed("--check", "--builder", "--seeded")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("cinqcent: ready", out)
+        self.assertIn("czerny: NOT READY: vms/freebsd15-builder is dangling", out)
+        self.assertFalse(os.path.exists(self.builder("czerny")))
+
     def test_builder_refused_while_locked(self):
         wr(os.path.join(self.root("chopin"), "locked"), "")
         rc, out = self.seed("--builder", "copland")
@@ -260,6 +287,16 @@ class TestSeed(Farm):
 
 
 class TestRules(unittest.TestCase):
+    def test_builder_hosts_are_the_farms(self):
+        """Against the live table: amd64 rows, and among them the fleet host (the default source,
+        and the image round's reference)."""
+        with open(os.path.join(WT, "testvm", "hosts.json"), encoding="utf-8") as f:
+            rows = {r["name"]: r for r in json.load(f)["hosts"]}
+        for h in img_seed.BUILDER_HOSTS:
+            self.assertEqual(rows[h].get("arch") or "amd64", "amd64", h)
+        fleet = [n for n, r in rows.items() if "fleet" in (r.get("roles") or ())]
+        self.assertTrue(set(fleet) & set(img_seed.BUILDER_HOSTS), fleet)
+
     def test_upstream(self):
         self.assertEqual(img_seed.upstream("1:4.6.1-1"), (4, 6, 1))
         self.assertEqual(img_seed.upstream("1.5.6-1.2+b1"), (1, 5, 6))

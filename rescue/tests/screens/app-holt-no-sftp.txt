@@ -1,0 +1,78 @@
+ BackOtter rescue                                                     Repository
+                                                                                
+                                                                                
+  ┌───────── Problem: this stick can't restore from an sftp server ──────────┐  
+  │                                                                          │  
+  │ What happened: lovelace's backups are at                                 │  
+  │ sftp://nas.local/backotter/lovelace, an sftp server, and this stick's    │  
+  │ bko-holt is too old to restore from one.                                 │  
+  │                                                                          │  
+  │ Why: This stick's bko-holt is older than its bko-rescue: it can't reach  │  
+  │ an sftp server (--ssh-key), so every restore from one would fail before  │  
+  │ it began.  Nothing has been written.                                     │  
+  │                                                                          │  
+  │ What can be done: Use a stick whose bko-holt and bko-rescue were made    │  
+  │ together, or a copy of the backups on a disk or a REST server (type its  │  
+  │ address).                                                                │  
+  │                                                                          │  
+  │ Your backup is safe: nothing in it has been changed.                     │  
+  │                                                                          │  
+  │  < Type a location > < Another machine > < Shell > < Report > < Back >   │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+                                                                                
+                                                                                
+ Left/Right: button | Enter: Shell | s: shell | r: report | Esc: back           
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddddddddddddddddddddddddddddddddddddddddddDDDDDDDDDddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+D 0;1;7;30;47
+b 0;37;44
+d 0;30;47
+s 0;40
+ BackOtter rescue                                                     Repository
+                                                                                
+                                                                                
+  +--------- Problem: this stick can't restore from an sftp server ----------+  
+  |                                                                          |  
+  | What happened: lovelace's backups are at                                 |  
+  | sftp://nas.local/backotter/lovelace, an sftp server, and this stick's    |  
+  | bko-holt is too old to restore from one.                                 |  
+  |                                                                          |  
+  | Why: This stick's bko-holt is older than its bko-rescue: it can't reach  |  
+  | an sftp server (--ssh-key), so every restore from one would fail before  |  
+  | it began.  Nothing has been written.                                     |  
+  |                                                                          |  
+  | What can be done: Use a stick whose bko-holt and bko-rescue were made    |  
+  | together, or a copy of the backups on a disk or a REST server (type its  |  
+  | address).                                                                |  
+  |                                                                          |  
+  | Your backup is safe: nothing in it has been changed.                     |  
+  |                                                                          |  
+  |  < Type a location > < Another machine > < Shell > < Report > < Back >   |  
+  +--------------------------------------------------------------------------+  
+                                                                                
+                                                                                
+ Left/Right: button | Enter: Shell | s: shell | r: report | Esc: back           

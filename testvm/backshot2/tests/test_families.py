@@ -1,12 +1,16 @@
 """The families registry (bs2lib/families/__init__.py; docs/design/bs2-all.md,
 "The family interface (A1)"): discovery, one family per corpus dump, each
 Linux guest's family and traits, PLANNED for the rest, the conflicts it
-refuses; then the golden case hashes and the smoke run over every Linux
-corpus dump."""
+refuses; then the golden case hashes.  (test_family_smoke.py: the smoke run
+over every Linux corpus dump.)"""
 
+import fcntl
+import glob
 import json
 import os
+import tempfile
 import unittest
+from unittest import mock
 
 import corpus_cases as K
 from bs2lib import case as C, dumpx, edits as E, families as F, rules, tables
@@ -31,6 +35,8 @@ EXPECTED = {
     "debian13": ("linux", ["initramfs-tools"]),
     "debian13-stack": ("linux", ["initramfs-tools"]),
     "debian13-zfs": ("linux", ["initramfs-tools"]),
+    # deepin 25: no --reformat (the deepin trait); its initramfs-tools is its base's.
+    "deepin25": ("linux", ["deepin", "initramfs-tools"]),
     "devuan6": ("linux", ["initramfs-tools"]),
     "elementary8": ("linux", ["initramfs-tools"]),
     "elementary8-luks": ("linux", ["initramfs-tools"]),
@@ -84,6 +90,12 @@ PLANNED_GUESTS = {
 
 # The non-Linux corpus guests with a family: it, and its traits.
 BUILT_GUESTS = {"sculpt2610": ("sculpt", [])}
+# Since 2026-12-17 (A4-A6) every other one too, each by its os.family (PLANNED_GUESTS' pieces).
+FAMILY_OF = {"freebsd": "freebsd", "ghostbsd": "freebsd", "hardenedbsd": "freebsd", "alpinebsd": "netbsd",
+             "netbsd": "netbsd", "openbsd": "openbsd", "dragonfly": "dragonfly", "omnios": "illumos", "oi": "illumos",
+             "haiku": "haiku", "redox": "redox"}
+for _g in sorted(set(PLANNED_GUESTS) | {g for g in K.guests() if F.os_key(K.dump(g)) not in ("linux", "genode")}):
+    BUILT_GUESTS[_g] = (next(v for k, v in FAMILY_OF.items() if _g.startswith(k)), [])
 
 
 class Fake:
@@ -126,13 +138,16 @@ class TestRegistry(unittest.TestCase):
         self.assertGreaterEqual(len(got), 40)
 
     def test_planned_for_the_rest(self):
-        got = {g: F.skipped(g, K.dump(g)) for g in K.guests() if F.os_key(K.dump(g)) != "linux" and g not in BUILT_GUESTS}
-        self.assertEqual({g: v for g, v in got.items() if g in PLANNED_GUESTS}, {g: v for g, v in PLANNED_GUESTS.items() if g in got})
-        self.assertGreaterEqual(len(got), 15)
-        self.assertTrue(set(got.values()) <= set(F.PLANNED.values()), got)
-        self.assertEqual(set(F.PLANNED.values()), {"A4", "A5", "A6"})
+        # Nothing is planned since A4-A6's families (2026-12-17): each guest's family is the
+        # piece PLANNED_GUESTS named, and a dump of an OS with none would be "unplanned".
+        self.assertEqual(F.PLANNED, {})
+        for g, piece in PLANNED_GUESTS.items():
+            if g in K.guests():
+                self.assertEqual(F.family_of(g, K.dump(g)).piece, piece, g)
         for g in K.linux_guests() + sorted(BUILT_GUESTS):
             self.assertIsNone(F.skipped(g, K.dump(g)))
+        x = dict(K.dump("haiku6"), os={"family": "plan9"})
+        self.assertEqual(F.skipped("plan9", x), "unplanned")
 
     def test_refuses_two_modules_of_a_name(self):
         with self.assertRaisesRegex(F.RegistryError, "two modules named 'x'"):
@@ -250,6 +265,54 @@ class TestRegistry(unittest.TestCase):
         self.assertEqual(h.tier0, "plan")
 
 
+class TestShared(unittest.TestCase):
+    """corpus_cases.py's two savings change nothing that is tested."""
+
+    def containers(self, v, seen):
+        if isinstance(v, (dict, list)) and id(v) not in seen:
+            seen[id(v)] = v
+            for x in (v.values() if isinstance(v, dict) else v):
+                self.containers(x, seen)
+        return seen
+
+    def test_the_real_clone_and_the_quick_one(self):
+        """dumpx.clone() (CLONE) and what stands in for it here: both a whole copy, equal, typed
+        and ordered alike, that shares no dict or list with the dump."""
+        for g in K.guests():
+            d = K.dump(g)
+            mine = self.containers(d, {})
+            text = json.dumps(d)
+            for f in (K.CLONE, K.quick_clone):
+                x = f(d)
+                self.assertEqual(json.dumps(x), text, g)
+                self.assertFalse(set(self.containers(x, {})) & set(mine), g)
+        # What a dump holds twice, a copy holds twice too (edits write one record through either).
+        one = {"a": [1]}
+        for f in (K.CLONE, K.quick_clone):
+            x = f({"p": one, "q": [one]})
+            self.assertIs(x["p"], x["q"][0])
+            self.assertIsNot(x["p"], one)
+
+    def test_once(self):
+        """BS2_TEST_CASES: drawn once, read back equal; a draw that raises is kept by nobody."""
+        with tempfile.TemporaryDirectory() as t, mock.patch.dict(os.environ, BS2_TEST_CASES=t):
+            drawn = []
+
+            def draw():
+                drawn.append(1)
+                return ({"seed": 0, "edits": [1.5, None]},)
+
+            def bad():
+                raise ValueError("no")
+            self.assertRaises(ValueError, K.once, "x", bad)
+            self.assertEqual([K.once("x", draw) for _ in range(3)], [({"seed": 0, "edits": [1.5, None]},)] * 3)
+            self.assertEqual(len(drawn), 1)
+            self.assertEqual(K.once("y", lambda: 2), 2)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("BS2_TEST_CASES", None)
+            self.assertEqual([K.once("x", lambda: 3), K.once("x", lambda: 4)], [3, 4])
+
+
 class TestGolden(unittest.TestCase):
     """Each family's case hashes, seeds 0-199 over its corpus dumps
     (tests/golden/FAMILY.json).  Rewritten only on purpose, with a new
@@ -261,6 +324,8 @@ class TestGolden(unittest.TestCase):
         from bs2lib import GENERATOR
         files = sorted(f for f in os.listdir(K.GOLDEN) if f.endswith(".json"))
         self.assertIn("alpine.json", files)
+        for _ in K.shared(K.guests()):
+            pass
         for f in files:
             with open(os.path.join(K.GOLDEN, f)) as fh:
                 g = json.load(fh)
@@ -280,26 +345,42 @@ class TestGolden(unittest.TestCase):
                 self.assertEqual(bad, [], f"{fam}/{guest}: seeds {bad[:10]} draw other cases than the golden's")
 
 
-class TestSmoke(unittest.TestCase):
-    """Every Linux corpus dump: seeds 0-299 (caps {}) draw without an
-    exception, the same twice, and every case's drifted layout passes the
-    rules and the source's quirks."""
+class TestShare(unittest.TestCase):
+    """corpus_cases in a t2 self-test (BS2_TEST_CASES): a guest's cases are drawn by the first test
+    file to want them, for them all."""
 
-    def test_every_linux_dump(self):
-        from bs2lib import generate as G
-        # tinyhat64's TINYHAT (vda2, XFS) is 97 % full by design (docs/design/tinyhat.md), so the
-        # rules' 1.1 x used + metadata margin refuses even the source's own size: no BackShot2
-        # lane for Tiny Hat yet (bs2lib/sources.py EXCLUDE)
-        for g in (g for g in K.linux_guests() if g != "tinyhat64"):
-            d = K.dump(g)
-            h = F.hooks(g, d)
-            cs = K.cases(g)
-            self.assertEqual(len(cs), K.SEEDS)
-            for seed in range(0, K.SEEDS, 10):
-                self.assertEqual(G.generate(g, None, d, seed, caps={}), cs[seed], f"{g} seed {seed}: not deterministic")
-            for seed, c in enumerate(cs):
-                bad = rules.check(d, C.replay(c, d), c["edits"], hooks=h)
-                self.assertEqual(bad, [], f"{g} seed {seed}")
+    def test_drawn_once_a_run(self):
+        two, drawn, real = ("alpine324", "debian13"), [], K.G.generate
+
+        def generate(guest, *a, **kw):
+            drawn.append(guest)
+            return real(guest, *a, **kw)
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, BS2_TEST_CASES=d), \
+                mock.patch.object(K, "SEEDS", 3), mock.patch.object(K.G, "generate", generate):
+            def file():
+                """What another test file of the run reads: it has no cases of its own yet."""
+                with mock.patch.dict(K._CASES, clear=True):
+                    got = {g: K.cases(g) for g in K.shared(two)}
+                    return [got[g] for g in two]
+            one = file()
+            self.assertEqual(drawn, ["alpine324"] * 3 + ["debian13"] * 3)
+            self.assertEqual(one, [tuple(real(g, None, K.dump(g), s, caps={}) for s in range(3)) for g in two])
+            self.assertEqual(file(), one)
+            self.assertEqual(len(drawn), 6)
+            # One that another file is drawing now is left to it, till there is no other.
+            for p in glob.glob(os.path.join(d, "cases-*[!k]")):
+                os.unlink(p)
+            alpine, = glob.glob(os.path.join(d, "cases-alpine324-*.lock"))
+            with open(alpine, "w") as held, mock.patch.dict(K._CASES, clear=True):
+                fcntl.flock(held, fcntl.LOCK_EX)
+                self.assertEqual(list(K.shared(two)), ["debian13", "alpine324"])
+                self.assertIsNone(K.cases("alpine324", wait=False))
+                self.assertEqual(drawn[6:], ["debian13"] * 3)
+            # One drawn already comes first.
+            with mock.patch.dict(K._CASES, clear=True):
+                self.assertEqual(next(K.shared(two)), "debian13")
+            self.assertEqual(file(), one)
+            self.assertEqual(drawn[9:], ["alpine324"] * 3)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,12 @@
+--- a/holt/src/bytes.rs
++++ b/holt/src/bytes.rs
+@@ -828,6 +828,9 @@
+     if last == 1 || (pads > 0 && !padded) || acc != 0 {
+         return None;
+     }
++    if pads > 0 {
++        out.pop(); // OG2-PLANT: the last byte dropped when padded
++    }
+     Some(out)
+ }
+ 

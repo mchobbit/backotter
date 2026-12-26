@@ -32,7 +32,6 @@ set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 TESTVM=$(dirname "$HERE")
 PROG=uc-offline
-KEY=/bkoscratch/rebuild-inputs/ubuntu-core24/uc24-fde.recovery
 
 die() { echo "$PROG: FAIL $*" >&2; exit 1; }
 # A result line, kept in logs/result.txt too: the images go on a pass.
@@ -63,6 +62,12 @@ vmdir=$WORK/vms/$guest
 holt=${holt:-$HERE/../../holt-bin/linux/bko-holt}
 out=${out:-/mnt/bko-ram/rolog-r7/$guest}
 rkey=$WORK/vms/debian13/id_ed25519
+# uc24-fde's recovery key: the guest's own recovery-key (docs/design/iso-store.md D6: in its
+# vms/ folder, a link to uc24-fde.recovery beside it), else where it was kept before,
+# /bkoscratch/rebuild-inputs/ubuntu-core24/; given to make-dirty as --key.
+KEY=$vmdir/recovery-key
+[[ -r $KEY ]] || KEY=/bkoscratch/rebuild-inputs/ubuntu-core24/uc24-fde.recovery
+keyopt=(); [[ $guest != uc24-fde ]] || keyopt=(--key "$KEY")
 [[ -x $holt ]] || refuse "no bko-holt $holt (--holt)"
 [[ -f $rescuer ]] || refuse "no rescuer image $rescuer"
 [[ -f $rkey && -f $vmdir/$guest.qcow2 ]] || refuse "no $guest or debian13 guest under $WORK/vms"
@@ -76,7 +81,7 @@ echo "$PROG: $guest: bko-holt $(sha256sum "$holt" | cut -d' ' -f1)"
 trap 'vm_halt' EXIT
 
 # --- 1. The dirty overlay --------------------------------------------------------
-"$HERE/make-dirty" --out "$out/dirty" --port "$port" "$guest" ubuntu-data 2>&1 | tee "$out/logs/make-dirty.txt"
+"$HERE/make-dirty" --out "$out/dirty" --port "$port" ${keyopt[@]+"${keyopt[@]}"} "$guest" ubuntu-data 2>&1 | tee "$out/logs/make-dirty.txt"
 dirty=$out/dirty/$guest.qcow2
 dirty_was=$(stat -c '%s %Y %i' "$dirty")
 IFS=$'\t' read -r _ _ uuid file token _ _ sha _ _ <"$out/dirty/targets.tsv"
@@ -144,7 +149,7 @@ fail=0
 n=$(written "$out/disk.qcow2")
 result "the rescuer's overlay of the disk holds $n bytes of its own"
 [[ $n == 0 ]] || { result "FAIL something wrote to the disk"; fail=1; }
-"$HERE/make-dirty" --check "$out/dirty" --image "$out/disk.qcow2" 2>&1 | tee "$out/logs/check.txt" || { result "FAIL make-dirty --check"; fail=1; }
+"$HERE/make-dirty" --check "$out/dirty" --image "$out/disk.qcow2" ${keyopt[@]+"${keyopt[@]}"} 2>&1 | tee "$out/logs/check.txt" || { result "FAIL make-dirty --check"; fail=1; }
 
 # --- 5. Control: plain ro writes --------------------------------------------------
 qemu-img create -q -f qcow2 -b "$dirty" -F qcow2 "$out/control.qcow2"

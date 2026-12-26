@@ -183,9 +183,12 @@ asuser $RESTIC -r $N/repo-r --no-cache restore latest:$N/src --target $N/dst-r >
 asuser $RUSTIC -r $N/repo-u --no-progress --no-cache init >/dev/null 2>&1; asuser $RUSTIC -r $N/repo-u --no-progress --no-cache backup --set-atime yes $N/src > $C/nr-u-backup.out 2>&1; c=$?
 asuser $RUSTIC -r $N/repo-u --no-progress --no-cache restore --numeric-id latest:$N/src $N/dst-u > $C/nr-u.out 2>&1; e=$?
 dump $N/dst-r > $C/nr-r.dump; dump $N/dst-u > $C/nr-u.dump
-x=$(diff $C/nr-src.dump $C/nr-r.dump | grep -c '^>'); y=$(diff $C/nr-src.dump $C/nr-u.dump | grep -c '^>')
+differ() {  # A B: how many lines differ, on either side (a path that's gone is only in A); "?" if diff can't say
+    local d; d=$(diff "$1" "$2"); if [ $? -le 1 ]; then grep -c '^[<>]' <<<"$d"; else echo '?'; fi
+}
+x=$(differ $C/nr-src.dump $C/nr-r.dump); y=$(differ $C/nr-src.dump $C/nr-u.dump)
 diff $C/nr-src.dump $C/nr-r.dump | head; diff $C/nr-src.dump $C/nr-u.dump | head; cat $C/nr-r.out $C/nr-u.out | grep -i "warn\|error" | head
-if [ $a$b$c$e = 0000 ] && [ $x = 0 ] && [ $y = 0 ]; then R "Non-root backup and restore (uid 4321, no name)" PASS "both tools exit 0, restored trees identical (user xattr, setgid dir, hard link, holes, fifo)"
+if [ $a$b$c$e = 0000 ] && [ -s $C/nr-src.dump ] && [ "$x" = 0 ] && [ "$y" = 0 ]; then R "Non-root backup and restore (uid 4321, no name)" PASS "both tools exit 0, restored trees identical (user xattr, setgid dir, hard link, holes, fifo)"
 else R "Non-root backup and restore (uid 4321, no name)" FAIL "restic backup $a restore $b ($x lines differ); rustic backup $c restore $e ($y lines differ)"; fi
 for d in rr uu ru ur; do umount /t/$d/boot /t/$d 2>/dev/null; done
 sync

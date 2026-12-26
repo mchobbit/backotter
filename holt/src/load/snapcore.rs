@@ -293,6 +293,8 @@ impl Builder<'_> {
             }
         }
         let encrypted = sc.get("encrypted") == Some(&Value::Bool(true));
+        // (A kept header nothing can read isn't written back: `luks_unread`.)
+        let unread = super::luksunread::kept_unread(&self.layout.v);
         if encrypted {
             self.notes.push("Ubuntu Core: the LUKS2 header files the dump kept (by default in /run/bko-holt/luks-headers, RAM) must be kept with the dump: load reads them beside the layout, or in --luks-header-dir".into());
         }
@@ -307,7 +309,9 @@ impl Builder<'_> {
                 Err(e) => self.problems.push(e),
             }
         } else if encrypted {
-            self.notes.push("Ubuntu Core with TPM-sealed FDE: both LUKS2 headers come back byte for byte. On the same machine (the same TPM and Secure Boot variables, dbx included) it boots unattended only if nothing was resealed since the backup: a kernel, gadget or snapd refresh or a new recovery system after it reseals the keys and advances the TPM's policy counter, which revokes the restored sealed keys. On another TPM, after a firmware or dbx reset, or after such a reseal, run mode can't unlock and reboots in a loop: load with --new-machine, whose first boot is recover mode".into());
+            if !unread {
+                self.notes.push("Ubuntu Core with TPM-sealed FDE: both LUKS2 headers come back byte for byte. On the same machine (the same TPM and Secure Boot variables, dbx included) it boots unattended only if nothing was resealed since the backup: a kernel, gadget or snapd refresh or a new recovery system after it reseals the keys and advances the TPM's policy counter, which revokes the restored sealed keys. On another TPM, after a firmware or dbx reset, or after such a reseal, run mode can't unlock and reboots in a loop: load with --new-machine, whose first boot is recover mode".into());
+            }
         } else {
             self.notes.push("Ubuntu Core (unencrypted): restored file for file; it boots unattended on any machine by UEFI".into());
         }
@@ -331,7 +335,7 @@ impl Builder<'_> {
         let mut out = vec![Cmd::note(format!(
             "refuses to start unless {t}/{MARKER} is there: the restored ubuntu-data"
         ))];
-        out.push(Cmd::new(&["sh", "-c", &self.atimes(&t, "if-missing")]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
+        out.push(self.atimes_cmd(&t, "if-missing"));
         let what = "Ubuntu Core: ubuntu-seed, ubuntu-boot, ubuntu-save and ubuntu-data are restored as they were; no grub-install, no update-grub, no initramfs, no chroot, and no UEFI entry (shim's fallback on the restored seed makes it at the first boot)";
         self.notes.push(what.into());
         out.push(Cmd::note(what));
@@ -350,7 +354,8 @@ impl Builder<'_> {
                 }
                 None => self.problems.push(format!("Ubuntu Core: {disk}, the disk with the gadget's partitions, isn't mapped to a target")),
             }
-        } else {
+        // (Couldn't be read: load/bootarea.rs says it.)
+        } else if sc.get("boot_areas_error").is_none() {
             self.notes.push("Ubuntu Core: the dump has neither the MBR's boot code nor BIOS Boot's core.img, so the restored disk boots by UEFI only".into());
         }
         if self.opts.new_machine && sc.get("encrypted") == Some(&Value::Bool(true)) {
@@ -733,21 +738,16 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn atimes_cover_run_mnt() {
-        use crate::load::RUN_DIR;
         let t = Tree::new("snapcore-atimes");
         t.file("/run/mnt/data/system-data/var/lib/snapd/modeenv", "m")
             .file("/run/other/x", "x")
             .file("/etc/x", "x");
         let root = t.root().to_string_lossy().into_owned();
         let list = |run_mnt: bool| {
-            let cmd = super::super::commands::atimes_cmd_in(
-                &root,
-                "before",
-                &[],
-                run_mnt.then_some("mnt"),
-            )
-            .replace(&format!("{RUN_DIR}/atimes.before"), &format!("{root}/list"))
-            .replace(&format!("mkdir -p -m 700 {RUN_DIR} && "), "");
+            let cmd = format!(
+                "{} > {root}/list",
+                super::super::commands::atimes_list(&root, &[], &[], run_mnt.then_some("mnt"))
+            );
             assert!(run(&cmd).0, "{cmd}");
             std::fs::read(t.p("/list"))
                 .unwrap()

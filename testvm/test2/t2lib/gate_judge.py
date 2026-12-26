@@ -624,7 +624,9 @@ def selftest_outcome(results):
             continue
         needs[suite] = "PASS" if rc == 0 else "FAIL"
         if rc != 0:
-            fails.append(f"{suite}: exit {rc}: " + tail(text, 3))
+            # (Cut off at its limit: the line that names what still ran.)
+            cutoff = [l.strip() for l in (text or "").splitlines() if "; still running: " in l] if rc == 124 else []
+            fails.append(f"{suite}: exit {rc}: " + (cut(cutoff[-1], 160) if cutoff else tail(text, 3)))
     return Outcome(needs, fails)
 
 

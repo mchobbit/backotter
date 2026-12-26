@@ -1,6 +1,7 @@
 //! testvm/og2/sig-golden.tsv: the one SIG definition (docs/design/ottergrind2.md
 //! §5.2), shared with og2lib's sig.py, whose tests check the same rows.
-//! `kind` rows are og2lib's other kinds (sig.py only): counted, not checked.
+//! `kind` rows are og2lib's other kinds and `ck` rows its cause keys (sig.py
+//! only): counted, not checked.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -71,7 +72,7 @@ fn golden_vectors() {
                     assert_eq!(p.sig(), r[3], "{at}");
                 }
             },
-            "kind" => {}
+            "kind" | "ck" => {}
             t => panic!("{at}: unknown row type {t}"),
         }
     }

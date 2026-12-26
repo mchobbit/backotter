@@ -1,5 +1,5 @@
 """ultramarine-bootstrap.sh (testvm/realworld: Ultramarine Linux 45 on the
-Thinkpad, the Lenovo A100, from the rescue system, laid out as its Anaconda
+A100, from the rescue system, laid out as its Anaconda
 Web UI does "Use entire disk" with "Encrypt") and its QEMU rehearsal: the
 arguments, and the installer's rules as the script's own functions run them
 from its text: the partition table (against the farm guest fedora44-uefi's
@@ -11,7 +11,10 @@ list, the passphrase file's shape; the rsync passes and the SELinux relabel
 as text.  The rehearsal's BackShot1 phase: what it stages (`backshot1
 stage`'s scripts), and bs1-luks's family S on the installer's own crypttab
 line (its options discard,x-initrd.attach) against what the rehearsal then
-checks on the guest (want_crypttab, want_record).  No root, no disk: the
+checks on the guest (want_crypttab, want_record).  The ultramarine45 farm
+guest (make-ultramarine.sh, the rehearsal's ULTRAMARINE_GUEST mode): its
+QEMU line, its stop before adopt, its first boot's setup script, the check
+boot's, the evidence its failure keeps.  No root, no disk: the
 script stops at its root check.  Only the bs1-luks runs need bash 4 (they
 are skipped without one); the rest runs on bash 3.2."""
 
@@ -108,21 +111,21 @@ class Arguments(unittest.TestCase):
 
     def test_good_command_lines(self):
         iso = "/mnt/bs1-backup/backshot1/ultramarine/ultramarine-45-live-anaconda-x86_64.iso"
-        self.accepted("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "thinkpad")
+        self.accepted("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "a100")
         self.accepted("BKOUMTEST", iso, "/mnt/bs1-backup/backshot1/keys", "umtest")
 
     def test_bad_command_lines(self):
         iso, keys = "/x/u.iso", "/x/keys"
         self.refused("usage:")
         self.refused("usage:", "S7XMNF0Y787118", iso, keys)
-        self.refused("usage:", "S7XMNF0Y787118", iso, keys, "thinkpad", "extra")
-        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "thinkpad")
-        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "Thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "-thinkpad")
+        self.refused("usage:", "S7XMNF0Y787118", iso, keys, "a100", "extra")
+        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "a100")
+        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "a100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "A100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "-a100")
         self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "think.pad")
-        self.refused("absolute paths", "S7XMNF0Y787118", "u.iso", keys, "thinkpad")
-        self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "thinkpad")
+        self.refused("absolute paths", "S7XMNF0Y787118", "u.iso", keys, "a100")
+        self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "a100")
 
 
 class Pins(unittest.TestCase):
@@ -517,7 +520,8 @@ class PolicyBlames(unittest.TestCase):
             raise OSError(errno.ENODATA, "no label")
         stdin = io.TextIOWrapper(io.BytesIO(b"".join(os.fsencode(p) + b"\0" for p in paths)))
         stdout, stderr = io.TextIOWrapper(io.BytesIO()), io.StringIO()
-        with mock.patch.dict(sys.modules, {"selinux": sel}), mock.patch("os.getxattr", getxattr), \
+        # (create: macOS's os has no getxattr; the snippet runs on Linux, and this stands in for it.)
+        with mock.patch.dict(sys.modules, {"selinux": sel}), mock.patch("os.getxattr", getxattr, create=True), \
                 mock.patch.object(sys, "argv", ["-c", str(root), str(image), str(fc)]), \
                 mock.patch.object(sys, "stdin", stdin), mock.patch.object(sys, "stdout", stdout), \
                 mock.patch.object(sys, "stderr", stderr):
@@ -595,7 +599,6 @@ class RehearsalBs1(unittest.TestCase):
     def test_the_drive_is_a_fake_mybig512(self):
         self.assertIn("BIG=mybig512", QTEXT)
         self.assertIn('mkfs.xfs -q -L "$BIG"', QTEXT)
-        self.assertIn("BACKUP_LABEL=mybig512", (BS1 / "thinkpad.conf").read_text())
 
     def test_four_boots(self):
         for want in ("vm rescue rescue", "vm ultramarine drive", "vm ultramarine-drive drive", "vm ultramarine-nodrive\n",
@@ -809,6 +812,402 @@ class FamilyS(unittest.TestCase):
         tab.write_text(r.stdout)
         r2 = subprocess.run([BASH4, "-c", script, "x", str(tab), edit], capture_output=True, text=True, timeout=30)
         self.assertEqual(r2.stdout, r.stdout)
+
+
+class Guest(Base):
+    """The ultramarine45 farm guest: make-ultramarine.sh around the
+    rehearsal's ULTRAMARINE_GUEST mode, which a rehearsal never enters (its
+    QEMU line, its checks and its boots stay as they were); the guest's own
+    hardware (a 32 GiB disk on virtio, OVMF without Secure Boot), its
+    partitions' names (vda1, not nvme0n1p1), its stop before BackShot1's
+    adopt, the first boot's setup script (the serial console after the
+    installer's words in GRUB_CMDLINE_LINUX, /etc/kernel/cmdline and every
+    BLS entry), the prompt console-boot.py must see.
+    ultramarine-bootstrap.sh itself has no guest case."""
+
+    MAKE = TESTVM / "make-ultramarine.sh"
+    HEAD = re.compile(r"^SERIAL=BKOUMTEST.*?^fi\n", re.M | re.S)
+    KARGS = "console=tty0 console=ttyS0,115200n8 plymouth.enable=0"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="um-guest-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+        self.log = self.t / "qemu-argv"
+
+    def exe(self, name, text):
+        p = self.bin / name
+        p.write_text(text)
+        p.chmod(0o755)
+
+    def bash(self, script, env=None):
+        return subprocess.run([BASH, "-c", "set -euo pipefail\n" + script], capture_output=True, text=True, timeout=30,
+                              env={"PATH": f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C",
+                                   "HOME": str(self.t), **(env or {})})
+
+    def qemu_argv(self, guest, what="rescue"):
+        """vm()'s QEMU command line, the rehearsal's head run for real with GUEST."""
+        self.exe("qemu-system-x86_64", f"#!/bin/sh\nprintf '%s\\n' \"$@\" >{self.log}\n")
+        (self.t / "setup.sh").write_text("true\n")
+        env = {"ULTRAMARINE_GUEST": guest, "ULTRAMARINE_GUEST_SETUP": str(self.t / "setup.sh")} if guest else {}
+        r = self.bash(f"""W={self.t} OVMF=/o PORT=2997 INTERNAL=/i.qcow2
+{self.HEAD.search(QTEXT).group(0)}BIG=mybig512
+{function('vm', QTEXT)}vm rescue {what}
+wait
+echo "$HOST $TDEV [$PS] $SIZE"
+""", env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip(), self.log.read_text().splitlines()
+
+    @staticmethod
+    def opts(argv, flag):
+        return [b for a, b in zip(argv, argv[1:]) if a == flag]
+
+    def test_rehearsal_unchanged(self):
+        for what in ("rescue", "drive", ""):
+            names, argv = self.qemu_argv("", what)
+            self.assertEqual(names, "umtest nvme0n1 [p] 40G")
+            dev = self.opts(argv, "-device")
+            self.assertIn("nvme,drive=internal,serial=BKOUMTEST", dev)
+            self.assertEqual([d for d in dev if "bootindex" in d],
+                             ["usb-storage,bus=usb.0,drive=stick,bootindex=1"] if what == "rescue" else [])
+            self.assertEqual(self.opts(argv, "-machine"), ["q35,smm=on"])
+            self.assertEqual(self.opts(argv, "-global"), ["driver=cfi.pflash01,property=secure,value=on"])
+            self.assertIn("if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.secboot.fd", self.opts(argv, "-drive"))
+        # Its ultramarine boot and what follows, outside guest mode.
+        self.assertIn('        echo "== ultramarine: the disk and $BIG, from NVRAM, the passphrase typed"\n        vm ultramarine drive\n    fi\n', QTEXT)
+        self.assertIn("else shots ultramarine 20 40 70; fi", QTEXT)
+
+    def test_guest_hardware(self):
+        names, argv = self.qemu_argv("ultramarine45")
+        self.assertEqual(names, "ultramarine45 vda [] 32G")
+        dev = self.opts(argv, "-device")
+        self.assertIn("virtio-blk-pci,drive=internal,serial=BKOUMTEST", dev)
+        self.assertFalse([d for d in dev if d.startswith("nvme")])
+        self.assertIn("usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512", dev)
+        self.assertEqual([d for d in dev if "bootindex" in d], ["usb-storage,bus=usb.0,drive=stick,bootindex=1"])
+        self.assertEqual(self.opts(argv, "-machine"), ["q35"])
+        self.assertEqual(self.opts(argv, "-global"), [])
+        self.assertIn("if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.fd", self.opts(argv, "-drive"))
+        self.assertIn(f"if=pflash,format=raw,unit=1,file={self.t}/vars.fd", self.opts(argv, "-drive"))
+        # The first boot: the disk alone, and first in the boot order (that
+        # firmware has an "EFI Internal Shell": nobara44's first build).
+        _, argv = self.qemu_argv("ultramarine45", "")
+        dev = self.opts(argv, "-device")
+        self.assertEqual([d for d in dev if d.startswith("usb-storage")], [])
+        self.assertEqual([d for d in dev if "bootindex" in d], ["virtio-blk-pci,drive=internal,serial=BKOUMTEST,bootindex=1"])
+        # The installer wants MIN_DISK_GIB, 16.
+        self.assertLess(int(re.search(r"^MIN_DISK_GIB=(\d+)$", TEXT, re.M).group(1)), 32)
+
+    def test_guest_mode_needs_its_setup(self):
+        (self.t / "empty").write_text("")
+        for env in ({}, {"ULTRAMARINE_GUEST_SETUP": str(self.t / "empty")}):
+            r = self.bash(self.HEAD.search(QTEXT).group(0), {"ULTRAMARINE_GUEST": "ultramarine45", **env})
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("ULTRAMARINE_GUEST needs ULTRAMARINE_GUEST_SETUP", r.stderr)
+
+    def test_firmware_boots_on_a_failed_boot(self):
+        (self.t / "console-ultramarine.log").write_bytes(
+            b"\x1b[2J\x1b[01;01HBdsDxe: loading Boot0002 \"EFI Internal Shell\" from Fv(7cb8)/FvFile(7c04)\r\n\x1b[0mShell> \r\n")
+        r = self.bash(f"W={self.t}\n{function('firmware_boots', QTEXT)}firmware_boots ultramarine; firmware_boots none\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [
+            "        the firmware's boot options (console-ultramarine.log):",
+            '          BdsDxe: loading Boot0002 "EFI Internal Shell" from Fv(7cb8)/FvFile(7c04)',
+            "        the firmware's boot options (console-none.log):",
+            "          none on the serial console"])
+        self.assertIn("[[ -z $GUEST ]] || firmware_boots ultramarine\n", QTEXT)
+
+    def test_partition_names_follow_the_disk(self):
+        # Every partition the ultramarine boot's checks name is TDEV + PS + N
+        # (nvme0n1p1 in the rehearsal, vda1 in a guest).
+        self.assertEqual(QTEXT.count("nvme0n1"), 2)   # TDEV's value and its comment
+        self.assertNotRegex(QTEXT, r"\}p[123]\b")
+        # The GPT check as the guest's shell gets it, in both modes.
+        m = re.search(r'check "GPT: p1 .*? \\\n\s+on root (.*?% 2048 \)\) = 0\')\n', QTEXT, re.S)
+        self.assertTrue(m)
+        for env, d, p in (("TDEV=nvme0n1 PS=p", "nvme0n1", "nvme0n1p"), ("TDEV=vda PS=''", "vda", "vda")):
+            r = self.bash(f"{env}\nprintf '%s' {m.group(1)}\n")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.exe("findmnt", f"#!/bin/sh\ncase $3 in /boot/efi) echo /dev/{p}1 ;; /boot) echo /dev/{p}2 ;; esac\n")
+            self.exe("lsblk", f"""#!/bin/sh
+case "$2 $3" in
+"PTTYPE /dev/{d}") echo gpt ;;
+"TYPE /dev/{d}") printf 'disk\\npart\\npart\\npart\\n' ;;
+"FSTYPE /dev/{p}1") echo vfat ;; "FSTYPE /dev/{p}2") echo ext4 ;; "FSTYPE /dev/{p}3") echo crypto_LUKS ;;
+"SIZE /dev/{p}1") echo 629145600 ;; "SIZE /dev/{p}2") echo 2147483648 ;;
+"PARTLABEL /dev/{p}1") echo "EFI System Partition" ;; "PARTTYPE /dev/{p}1") echo c12a7328-f81f-11d2-ba4b-00a0c93ec93b ;;
+"PARTLABEL /dev/{p}2"|"PARTLABEL /dev/{p}3") echo ;;
+*) echo "lsblk $*" >&2; exit 1 ;;
+esac
+""")
+            self.exe("cat", f"""#!/bin/sh
+case $1 in /sys/class/block/{p}1/start) echo 2048 ;; /sys/class/block/{p}3/start) echo 5425152 ;; /sys/class/block/{p}3/size) echo 61681664 ;;
+*) echo "cat $*" >&2; exit 1 ;; esac
+""")
+            r2 = self.bash(r.stdout)
+            self.assertEqual((r2.returncode, r2.stderr), (0, ""), env)
+            for f in ("findmnt", "lsblk", "cat"):
+                (self.bin / f).unlink()
+
+    def test_guest_mode_stops_before_adopt_and_the_later_boots(self):
+        setup = QTEXT.index("ON_TIMEOUT=1800 on root 'bash -s' <\"$ULTRAMARINE_GUEST_SETUP\"")
+        stop = QTEXT.index("    echo INSTALLED\n    exit 0\nfi\n")
+        self.assertLess(QTEXT.index("vm rescue rescue"), setup)
+        self.assertLess(setup, stop)
+        self.assertLess(stop, QTEXT.index("vm ultramarine-drive drive"))
+        self.assertLess(stop, QTEXT.index("vm ultramarine-nodrive\n"))
+        # adopt runs only outside guest mode, in the same boot; the guest's
+        # first boot has no drive.
+        block = QTEXT[QTEXT.index('        if [[ -n $GUEST ]]; then\n            echo "== $GUEST'):stop]
+        self.assertRegex(block, r"(?s)        else\n            echo \"== ultramarine: BackShot1's bs1-adopt, twice\"\n.*?then adopt ultramarine;")
+        first = QTEXT[QTEXT.index('echo "== ultramarine: the guest'):QTEXT.index("    typer ultramarine ")]
+        self.assertIn("        vm ultramarine\n    else\n", first)
+        self.assertIn('"${ADD_SSH_KEY:-$HERE/../../stick/add-ssh-key.sh}"', QTEXT)
+        self.assertIn('qemu-img create -q -f qcow2 "$INTERNAL" "$SIZE"', QTEXT)
+
+    def test_the_bootstrap_has_no_guest_case(self):
+        for word in ("GUEST", "ttyS0", "plymouth.enable"):
+            self.assertNotIn(word, TEXT)
+
+    def setup_script(self):
+        text = self.MAKE.read_text()
+        consts = "".join(line(n, text) + "\n" for n in ("USERNAME", "KARGS"))
+        r = self.bash(consts + function("setup_script", text) + "setup_script '$6$salt$h4sh/x.y'")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def fake_root(self, entries, mkconfig=""):
+        """The installer's files under self.t/r (GRUB's defaults and the
+        command line as ultramarine-bootstrap.sh writes and checks them, the
+        space of the empty GRUB_CMDLINE_LINUX_DEFAULT at its end), the
+        setup's tools faked (grub2-mkconfig also runs MKCONFIG); returns the
+        setup script with its paths moved there."""
+        self.cmd = self.out(f"kernel_cmdline {BTRFS} {UUID}").strip()
+        self.root = root = self.t / "r"
+        for d in ("etc/default", "etc/kernel", "boot/loader/entries", "boot/grub2", "root", "proc/sys/kernel"):
+            (root / d).mkdir(parents=True)
+        # The guest's host name, which the setup prints last (a Mac has no /proc).
+        (root / "proc/sys/kernel/hostname").write_text("ultramarine45\n")
+        (root / "etc/default/grub").write_text(self.out(f'grub_defaults_text "$(grub_args {UUID})"'))
+        (root / "etc/kernel/cmdline").write_text(self.cmd + " \n")
+        os.chmod(root / "etc/kernel/cmdline", 0o640)
+        for name, opts in entries.items():
+            (root / "boot/loader/entries" / name).write_text(
+                f"title Ultramarine Linux (7.3.6-300.fc45.x86_64) 45 (KDE Plasma Edition)\nversion 7.3.6-300.fc45.x86_64\n"
+                f"linux /vmlinuz-7.3.6\ninitrd /initramfs-7.3.6.img\noptions {self.cmd + ' ' if opts is None else opts}\n"
+                f"grub_users $grub_users\ngrub_arg --unrestricted\ngrub_class ultramarine\n")
+        (root / "root/tester-password").write_text("x\n")
+        self.exe("chpasswd", "#!/bin/sh\ncat >/dev/null\n")
+        for f in ("systemctl", "id"):
+            self.exe(f, "#!/bin/sh\nexit 0\n")
+        self.exe("restorecon", f"#!/bin/sh\necho \"$@\" >>{self.t}/restorecon-argv\n")
+        self.exe("grub2-mkconfig", f"#!/bin/sh\n[ \"$1 $2\" = \"-o /boot/grub2/grub.cfg\" ] || exit 9\n{mkconfig}\n"
+                                   f"echo blscfg >{root}/boot/grub2/grub.cfg\necho done\n")
+        s = self.setup_script()
+        for path in ("/etc/default/grub", "/etc/kernel/cmdline", "/boot/loader/entries", "/root/", "/proc/sys/kernel/hostname"):
+            s = s.replace(path, f"{root}{path}")
+        # (grub2-mkconfig's -o stays as it is: the fake checks it.)
+        return s.replace("/boot/grub2/grub.cfg || {", f"{root}/boot/grub2/grub.cfg || {{")
+
+    def check_result(self, end=""):
+        root = self.root
+        grub = (root / "etc/default/grub").read_text()
+        self.assertEqual(grub, self.out(f'grub_defaults_text "$(grub_args {UUID}) {self.KARGS}"'))
+        self.assertEqual((root / "etc/kernel/cmdline").read_text(), f"{self.cmd} {self.KARGS}{end}\n")
+        for e in (root / "boot/loader/entries").iterdir():
+            lines = e.read_text().splitlines()
+            self.assertEqual([l for l in lines if l.startswith("options ")], [f"options {self.cmd} {self.KARGS}{end}"], e.name)
+            self.assertIn("grub_users $grub_users", lines)
+        self.assertEqual(list(root.rglob("*.bko-new")), [])
+
+    def test_setup_script_adds_the_serial_console_once(self):
+        body = self.fake_root({"m-7.3.6-300.fc45.x86_64.conf": None, "m-0-rescue.conf": None})
+        self.assertIn("chpasswd -e", body)
+        self.assertIn("systemctl set-default multi-user.target", body)
+        files = [self.root / "etc/default/grub", self.root / "etc/kernel/cmdline", *(self.root / "boot/loader/entries").iterdir()]
+        inodes = [f.stat().st_ino for f in files]
+        for _ in range(2):
+            r = self.bash(body)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.check_result()
+        self.assertNotIn("$6$salt", r.stdout + r.stderr)
+        # Written in place: the mode and the SELinux label stay; restorecon
+        # is asked about each, and the files the tools wrote.
+        self.assertEqual([f.stat().st_ino for f in files], inodes)
+        self.assertEqual((self.root / "etc/kernel/cmdline").stat().st_mode & 0o777, 0o640)
+        asked = (self.t / "restorecon-argv").read_text().split()
+        self.assertEqual(asked[0], "-v")
+        for f in (*map(str, files), "/etc/shadow", "/boot/grub2/grub.cfg", "/etc/systemd/system/default.target"):
+            self.assertIn(f, asked)
+        self.assertEqual(list((self.root / "root").iterdir()), [])
+        self.assertEqual((self.root / "boot/grub2/grub.cfg").read_text(), "blscfg\n")
+
+    def test_setup_script_takes_grub2_mkconfigs_own_command_lines(self):
+        # 10_linux's update_bls_cmdline writes /etc/kernel/cmdline and every
+        # entry's options from GRUB_CMDLINE_LINUX, a space at the end; a
+        # second run doesn't add the words again.
+        r = self.t / "r"
+        body = self.fake_root({"m-7.3.6.conf": None, "m-0-rescue.conf": None}, f"""
+. {r}/etc/default/grub 2>/dev/null
+c="root=UUID={BTRFS} ro rootflags=subvol=root $GRUB_CMDLINE_LINUX "
+echo "$c" >{r}/etc/kernel/cmdline
+for e in {r}/boot/loader/entries/*.conf; do sed "s|^options .*|options $c|" "$e" >{r}/x; cat {r}/x >"$e"; done; rm {r}/x""")
+        for _ in range(2):
+            p = self.bash(body)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.check_result(" ")
+
+    def test_setup_script_refuses(self):
+        # An entry that takes its options from grubenv's kernelopts, no
+        # entry at all, an entry grub2-mkconfig wrote without the words, no
+        # GRUB_CMDLINE_LINUX line: nothing would carry the serial console.
+        r = self.t / "r"
+        for entries, mkconfig, spoil, why in (
+                ({"m.conf": "$kernelopts"}, "", "", "takes $kernelopts from grubenv"),
+                ({}, "", "", "no BLS entry"),
+                ({"m.conf": None}, f"e={r}/boot/loader/entries/m.conf; sed 's/ console=ttyS0[^ ]*//' $e >{r}/x; cat {r}/x >$e", "", "hasn't the serial console once"),
+                ({"m.conf": None}, "", f"echo GRUB_TIMEOUT=5 >{r}/etc/default/grub", 'not one GRUB_CMDLINE_LINUX="..." line')):
+            body = self.fake_root(entries, mkconfig)
+            p = self.bash(f"{spoil}\n{body}")
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            self.assertIn(why, p.stdout)
+            shutil.rmtree(r)
+
+    def check_boot(self, cpu="GenuineIntel", failed="", mce="", **files):
+        """check_script's checks in a faked ultramarine45; returns (rc, output)."""
+        text = self.MAKE.read_text()
+        s = self.bash(function("check_script", text) + "check_script").stdout
+        r = self.t / "c"
+        shutil.rmtree(r, True)
+        (r / "root").mkdir(parents=True)
+        cmd = self.out(f"kernel_cmdline {BTRFS} {UUID}").strip()
+        have = {"cpuinfo": f"vendor_id\t: {cpu}\n", "cmdline": f"BOOT_IMAGE=(hd0,gpt2)/vmlinuz-7 {cmd} {self.KARGS} \n", "hostname": "ultramarine45\n",
+                "os-release": "ID=ultramarine\nVERSION_ID=45\n", "crypttab": f"{MAP} UUID={UUID} none discard,x-initrd.attach\n", "fstab": FSTAB, **files}
+        for k, v in have.items():
+            (r / k).write_text(v)
+        for a, b in (("/proc/cpuinfo", "cpuinfo"), ("/proc/cmdline", "cmdline"), ("/proc/sys/kernel/hostname", "hostname"),
+                     ("/etc/os-release", "os-release"), ("/etc/crypttab", "crypttab"), ("/etc/fstab", "fstab")):
+            s = s.replace(a, str(r / b))
+        (r / "failed").write_text(failed)
+        (r / "mce").write_text(mce)
+        self.exe("systemctl", f"""#!/bin/sh
+case $1 in is-system-running) [ -s {r}/failed ] && {{ echo degraded; exit 1; }}; echo running ;; --failed) cat {r}/failed ;;
+get-default) echo multi-user.target ;; is-enabled) exit 0 ;; esac
+""")
+        self.exe("journalctl", f"#!/bin/sh\ncat {r}/mce\n")
+        self.exe("findmnt", f"""#!/bin/sh
+case "$*" in "-no SOURCE /") echo "/dev/mapper/{MAP}[/root]" ;; "-no FSTYPE,SOURCE /") echo "btrfs  /dev/mapper/{MAP}[/root]" ;;
+"-no FSTYPE,SOURCE /home") echo "btrfs  /dev/mapper/{MAP}[/home]" ;; esac
+""")
+        self.exe("efibootmgr", "#!/bin/sh\nprintf 'BootCurrent: 0002\\nBootOrder: 0002,0000\\nBoot0000* UiApp\\nBoot0002* Ultramarine\\tHD(1,GPT)/\\\\EFI\\\\fedora\\\\shimx64.efi\\n'\n")
+        for n, o in (("swapon", "echo /dev/zram0"), ("blkid", "echo ultramarine"), ("getenforce", "echo Enforcing"), ("restorecon", ":"), ("timeout", 'shift; exec "$@"'),
+                     ("getent", "echo 'x:$6$a$b:1::::::'"), ("lsblk", ":"), ("btrfs", ":"), ("df", ":"), ("ausearch", "cat >/dev/null")):
+            self.exe(n, f"#!/bin/sh\n{o}\n")
+        p = subprocess.run([BASH, "-s"], input=s, capture_output=True, text=True, timeout=30,
+                           env={"PATH": f"{self.bin}:/usr/bin:/bin", "LC_ALL": "C"})
+        self.assertEqual(p.stderr, "")
+        return p.returncode, p.stdout
+
+    def test_check_boot(self):
+        rc, out = self.check_boot()
+        self.assertEqual((rc, re.findall(r"(?m)^FAIL.*", out)), (0, []), out)
+        self.assertEqual(len(re.findall(r"(?m)^ok    ", out)), 12, out)
+        mce = "mcelog.service loaded failed failed Machine Check Exception Logging Daemon\n"
+        refuses = "mcelog: ERROR: AMD Processor family 25: mcelog does not support this processor.\n"
+        for kw, bad in ((dict(cpu="AuthenticAMD", failed=mce, mce=refuses), None),
+                        (dict(failed=mce, mce=refuses), "no unit failed"),
+                        (dict(cpu="AuthenticAMD", failed=mce, mce="exited"), "no unit failed"),
+                        (dict(cpu="AuthenticAMD", failed=mce + "foo.service loaded failed failed Foo\n", mce=refuses), "no unit failed"),
+                        (dict(hostname="umtest\n"), "hostname"),
+                        (dict(cmdline=f"root=UUID={BTRFS} ro rootflags=subvol=root rd.luks.uuid={MAP} rhgb quiet\n"), "the command line"),
+                        (dict(crypttab=f"{MAP} UUID={UUID} {KEYSPEC} discard\n"), "crypttab")):
+            rc, out = self.check_boot(**kw)
+            fails = re.findall(r"(?m)^FAIL  (.*)", out)
+            self.assertEqual((rc, len(fails)), (1, 1) if bad else (0, 0), (kw, out))
+            if bad:
+                self.assertIn(bad, fails[0])
+
+    def test_console_boot_sees_systemds_prompt(self):
+        """console-boot.py types the passphrase at systemd-cryptsetup's
+        prompt (the initramfs asks on the last console=, ttyS0)."""
+        src = (TESTVM / "console-boot.py").read_text()
+        prompt = re.compile(eval(re.search(r"^PROMPT = re\.compile\((rb\".*\")\)$", src, re.M).group(1)))
+        self.assertTrue(prompt.search(f"\r\nPlease enter passphrase for disk {MAP}: ".encode()))
+        self.assertIn("enter passphrase for disk", self.MAKE.read_text())
+        self.assertTrue(self.KARGS.split()[-2].startswith("console=ttyS0"))
+
+    def test_builder_parses_and_refuses(self):
+        r = subprocess.run([BASH, "-n", str(self.MAKE)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.access(self.MAKE, os.X_OK))
+        iso = self.t / "ultramarine-45-live-anaconda-x86_64.iso"
+        iso.write_text("")
+        for args, why in ((["ultramarine44", "/x", "/y", "/z"], "NAME is ultramarine45"),
+                          (["ultramarine45", "/nonexistent.iso", "/y", "/z"], "no such ISO"),
+                          (["ultramarine45", str(self.MAKE), "/y", "/z"], "the ISO should be ultramarine-45-live-anaconda-x86_64.iso"),
+                          (["ultramarine45", str(iso), "/nonexistent.img", "/z"], "no such rescue image"),
+                          (["ultramarine45"], "usage:")):
+            r = subprocess.run([BASH, str(self.MAKE), *args], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(why, r.stderr)
+
+    def run_cleanup(self, rc):
+        """make-ultramarine's cleanup trap on exit RC, over a work dir as the
+        rehearsal leaves it; returns WORK_DIR's failed-* dirs."""
+        text = self.MAKE.read_text()
+        self.assertIn("trap cleanup EXIT\n", text)
+        wdir, work = self.t / "wd", self.t / "work"
+        uq = work / "uq"
+        (uq / "keys").mkdir(parents=True)
+        wdir.mkdir()
+        for f in ("console-ultramarine.log", "bootstrap.log", "ultramarine-avc.txt", "screen-ultramarine-40s.png", "vars.fd",
+                  "stick.img", "stick.qcow2", "mybig512.raw", "monitor-ultramarine.sock"):
+            (uq / f).write_text(f)
+        for f in ("disk-passphrase", "id_ed25519", "id_ed25519.pub", "ssh_host_ed25519_key"):
+            (uq / "keys" / f).write_text(f)
+        (work / "vm-run.log").write_text("vm-run")
+        (work / "setup.sh").write_text("HASH=x")
+        os.chmod(uq / "bootstrap.log", 0o444)
+        r = self.bash(f"wdir={wdir} work={work} qemu_pid=''\n{function('keep_evidence', text)}{function('cleanup', text)}"
+                      f"trap cleanup EXIT\nexit {rc}\n")
+        self.assertEqual(r.returncode, rc, r.stderr)
+        self.assertFalse(work.exists())
+        return sorted(wdir.glob("failed-*")), r.stderr
+
+    def test_failure_keeps_the_evidence(self):
+        dirs, err = self.run_cleanup(1)
+        self.assertEqual(len(dirs), 1)
+        self.assertRegex(dirs[0].name, r"^failed-\d{8}T\d{6}$")
+        self.assertIn(f"the failure's logs, screens and NVRAM are in {dirs[0]}", err)
+        self.assertEqual(sorted(p.name for p in dirs[0].iterdir()),
+                         sorted(["console-ultramarine.log", "bootstrap.log", "ultramarine-avc.txt", "screen-ultramarine-40s.png",
+                                 "vars.fd", "vm-run.log", "disk-passphrase", "id_ed25519", "id_ed25519.pub"]))
+        for f in ("disk-passphrase", "id_ed25519", "id_ed25519.pub"):
+            self.assertEqual(os.stat(dirs[0] / f).st_mode & 0o777, 0o600, f)
+
+    def test_success_keeps_no_failed_dir(self):
+        self.assertEqual(self.run_cleanup(0), ([], ""))
+
+    def test_builder_names_what_the_farm_reads(self):
+        text = self.MAKE.read_text()
+        self.assertIn(f'KARGS="{self.KARGS}"', text)
+        self.assertIn('RUN_OPTIONS="--uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOUMTEST --memory 4096"', text)
+        self.assertRegex(QTEXT, r"(?m)^SERIAL=BKOUMTEST ")
+        for f in ("console-passphrase", "uefi-vars.fd", "root-password", "id_ed25519", "vm-run-options",
+                  "qemu-img snapshot -c fresh-install", "console-boot.py", "ULTRAMARINE_GUEST=$name ULTRAMARINE_GUEST_SETUP=",
+                  "DISK_DIR=$wdir", "realworld/ultramarine-bootstrap-qemu.sh", "== INSTALLED"):
+            self.assertIn(f, text)
+
+    def test_rebuild_one(self):
+        one = TESTVM / "rebuild-one.sh"
+        r = subprocess.run([BASH, str(one), "--inputs", "ultramarine45"], capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout.split("\n")[:-1]), (0, ["own ultramarine45", "uses kubuntu2604-rescue"]), r.stderr)
+        text = one.read_text()
+        self.assertRegex(text, r"\nultramarine45\) cmd=\(asm \$T/make-ultramarine\.sh ultramarine45 "
+                               r"\"\$SRC/ultramarine-45-live-anaconda-x86_64\.iso\" \$IN/kubuntu2604-rescue/rescue-test\.img \"\$W\"\) ;;\n")
+        self.assertRegex(text, r"\ncase \$G in [^\n]*\|ultramarine45[|)]")
 
 
 if __name__ == "__main__":

@@ -65,7 +65,7 @@ while [[ ${1:-} == --* ]]; do
     shift 2
 done
 if [[ -n $BIG ]]; then [[ $# -eq 0 ]] || usage; else [[ $# -gt 0 ]] || usage; fi
-name='^[A-Za-z0-9][A-Za-z0-9_.-]*([+](bigger|oneshot|degraded|smaller|fitbigger|nearfull|refuse|img|reformat-[a-z0-9]+))?$'
+name='^[A-Za-z0-9][A-Za-z0-9_.-]*([+](bigger|oneshot|degraded|smaller|fitbigger|nearfull|refuse|img|rescue|json|reformat-[a-z0-9]+))?$'
 for n; do [[ $n =~ $name ]] || { echo "ram-size.sh: not GUEST[+VARIANT]: $n" >&2; exit 2; }; done
 [[ -r $TABLE && ! -d $TABLE ]] || { echo "ram-size.sh: no table $TABLE" >&2; exit 2; }
 [[ -r $PEAKS && ! -d $PEAKS ]] || PEAKS=/dev/null   # no run logged yet
@@ -129,7 +129,7 @@ awk -F'\t' -v host="$HOST" -v cls="$CLASS" -v big="$BIG" -v names="$*" '
         return d " " m " " src
     }
     function vname(gv,   n) {   # peaks.tsv gv -> GUEST[+VARIANT]
-        n = gv; if (match(n, /-(bigger|oneshot|degraded|smaller|fitbigger|nearfull|refuse|img|reformat-[a-z0-9]+)$/)) n = substr(n, 1, RSTART - 1) "+" substr(n, RSTART + 1)
+        n = gv; if (match(n, /-(bigger|oneshot|degraded|smaller|fitbigger|nearfull|refuse|img|rescue|json|reformat-[a-z0-9]+)$/)) n = substr(n, 1, RSTART - 1) "+" substr(n, RSTART + 1)
         return n
     }
     BEGIN { ce = 1; cg = 5; cp = 6; cs = 7; cr = 9; cv = 11; cd = 12; ca = 13 }
@@ -179,7 +179,7 @@ awk -F'\t' -v host="$HOST" -v cls="$CLASS" -v big="$BIG" -v names="$*" '
         for (n in td) known[n] = 1
         for (n in known) { g = n; sub(/[+].*/, "", g); base[g] = 1 }
         for (g in base) { known[g] = 1
-            split("bigger oneshot degraded smaller fitbigger nearfull refuse img", vs, " ")
+            split("bigger oneshot degraded smaller fitbigger nearfull refuse img rescue json", vs, " ")
             for (i in vs) known[g "+" vs[i]] = 1 }
         for (n in known) { split(size(n), r, " "); if (r[1] + 0 >= big + 0) print n | "sort" }
         close("sort")

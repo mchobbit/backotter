@@ -1,0 +1,12 @@
+{
+ "name": "fail-011-openbsd-bigger-target-raw-part",
+ "source": "openbsd8@gen:5ab0c836906b91931b3aa7f46172adbf38206e750e5a61ac3388689635924eb7",
+ "seed": 100005,
+ "generator": "13",
+ "edits": [
+   {"by_bytes": 751828992, "disk": "sd0", "op": "target_size"}],
+ "target": {"sd0": {"size_bytes": 17931698176}},
+ "load_options": [],
+ "failed": {"check": "load partition", "excerpt": ["FAIL load partition: exit 1, want 0: bko-holt load: partition: disklabel failed (exit status: 1): disklabel: DIOCWDINFO: Device busy", "the partition stage wrote the source's disklabel as it was (c: 33554432) on the 35022848-sector target; OpenBSD's setdisklabel() refuses (EBUSY) a label that shrinks an open partition, and disklabel(8) holds the raw partition c open (/dev/rsd1c)"], "tier": 1},
+ "from": "openbsd8-495b8c69e4020c85 (tier 1, cinqcent, replay-20261221-extra-t1 of bs2a-20261221-1829; reproduced by hand in a throwaway openbsd8 rescuer with a blank 17931698176-byte second disk); shrunk by hand: its content drift (ffs-1, seed 45) left out (any bigger OpenBSD target fails the same way)",
+ "finding": "bko-holt"}

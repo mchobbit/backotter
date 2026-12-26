@@ -1,0 +1,38 @@
+   Compiling bko-rescue v0.1.0 (/home/m/copy/rescue)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3m 31s
+     Running unittests src/lib.rs (/mnt/bko-ram/run-rescue/target/debug/deps/bko_rescue-d1a272b741496b3e)
+
+running 494 tests
+test app::holt_args::tests::needs_names_each_later_flag ... ok
+test app::holt_args::tests::a_restore_passes_commit_only_when_asked ... ok
+test app::holt_args::tests::the_other_commands ... ok
+test app::pending::tests::a_lock_in_proc_locks ... ok
+test app::holt_args::tests::a_dry_run_never_adds_commit ... ok
+test app::disks::tests::contents_and_refusals_in_words ... ok
+test app::keyboard::tests::each_key_from_the_prompts ... ok
+test pipe::tests::a_view_past_four_mib_keeps_its_last_lines ... ok
+test demo::tests::a_big_events_file_is_read_in_pieces ... ok
+test text::tests::random_strings ... ok
+test pipe::tests::fuzz_answers_against_every_dialog has been running for over 60 seconds
+test pipe::tests::fuzz_answers_against_every_dialog ... ok
+
+test result: ok. 494 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 119.98s
+
+     Running unittests src/main.rs (/mnt/bko-ram/run-rescue/target/debug/deps/bko_rescue-3ecfb7052fb9b667)
+
+running 3 tests
+test tests::the_pipe_takes_no_terminal_options ... ok
+test tests::options ... ok
+test tests::bad_options ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/pipe_binary.rs (/mnt/bko-ram/run-rescue/target/debug/deps/pipe_binary-ca020f0252bc0b8b)
+
+running 4 tests
+test another_version_is_a_bye_and_exit_3 ... ok
+test a_closed_stdin_is_a_hang_up_and_the_bye_follows_the_wipe ... ok
+test a_quit_ends_it_with_0 ... ok
+test sigterm_to_its_pid_is_bye_signal_and_143 ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.62s

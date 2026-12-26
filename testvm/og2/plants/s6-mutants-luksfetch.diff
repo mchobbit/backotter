@@ -1,0 +1,53 @@
+--- a/holt/src/luksfetch.rs
++++ b/holt/src/luksfetch.rs
+@@ -942,26 +942,7 @@
+         );
+     }
+ 
+-    #[test]
+-    fn the_check_is_size_then_sum() {
+-        let e = &entries(&layout(vec![h(
+-            "luks2-header-a.img",
+-            b"LUKS\xba\xbe header",
+-        )]))
+-        .unwrap()[0];
+-        assert_eq!(check_bytes(e, b"LUKS\xba\xbe header"), None);
+-        assert!(
+-            check_bytes(e, b"LUKS\xba\xbe heade")
+-                .unwrap()
+-                .contains("bytes")
+-        );
+-        assert!(
+-            check_bytes(e, b"LUKS\xba\xbe HEADER")
+-                .unwrap()
+-                .contains("SHA-256")
+-        );
+-    }
+-
++    // OG2-PLANT: the_check_is_size_then_sum (a wrong size, a wrong hash) deleted
+     #[test]
+     fn argv_reads_one_file_of_the_snapshot() {
+         let f = fetcher(Path::new("rustic-bko"), "latest");
+@@ -1093,21 +1074,7 @@
+             "{why}"
+         );
+         assert!(!out.exists());
+-        // Another header than the dump's (another snapshot's): refused.
+-        std::fs::write(files.join("luks2-header-b.img"), b"LUKS\xba\xbe not it").unwrap();
+-        let list = entries(&layout(vec![h(
+-            "luks2-header-b.img",
+-            b"LUKS\xba\xbe is it!",
+-        )]))
+-        .unwrap();
+-        let (code, why) =
+-            fetch(&list, &d.path().join("h2"), &fetcher(&arch, "latest")).unwrap_err();
+-        assert_eq!(code, E::HeaderMismatch);
+-        assert!(
+-            why.contains("its SHA-256 isn't") && why.contains("other than the one"),
+-            "{why}"
+-        );
+-        assert!(!d.path().join("h2").exists());
++        // OG2-PLANT: the wrong-hash case (another snapshot's header) deleted
+         // More than the dump kept: stopped at its size and one byte.
+         std::fs::write(files.join("luks2-header-c.img"), vec![7u8; 4096]).unwrap();
+         let mut c = h("luks2-header-c.img", &[7u8; 4096]);

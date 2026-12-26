@@ -1,0 +1,8 @@
+--- test_shell_and_back
+ok   shell: exit 130 (130 sh: no job control in this shell
+[?1034hsh-3.2$ echo shell-$((6*7))
+sh-3.2$ exit
+exit)
+ok   shell: the terminal's settings put back
+ok   restore-plain: every key and password file removed ([] left)
+0 failed

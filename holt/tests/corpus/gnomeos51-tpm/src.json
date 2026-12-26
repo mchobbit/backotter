@@ -5,7 +5,7 @@
     "name": "bko-holt",
     "version": "0.2.6"
   },
-  "generated": "2026-12-09T07:24:38Z",
+  "generated": "2026-12-09T10:45:36Z",
   "privileged": true,
   "host": {
     "hostname": "host-1",
@@ -578,13 +578,13 @@
           "label": "root",
           "version": null,
           "total_bytes": 43428851712,
-          "bytes_used": 70889472,
+          "bytes_used": 81813504,
           "num_devices": 1,
           "sector_size": 4096,
           "node_size": 16384,
           "stripe_size": 4096,
           "checksum": "crc32c",
-          "generation": 67,
+          "generation": 83,
           "features": ["mixed_backref", "big_metadata", "extended_iref", "skinny_metadata", "no_holes"],
           "compat_ro_features": ["free_space_tree", "free_space_tree_valid", "block_group_tree"],
           "device": {
@@ -611,7 +611,7 @@
         "path": "/dev/loop0",
         "kind": "loop",
         "devno": "7:0",
-        "size_bytes": 32920551424,
+        "size_bytes": 32920567808,
         "size": "30.7 GiB",
         "logical_sector_size": 512,
         "physical_sector_size": 512,
@@ -620,7 +620,7 @@
         "links": [
           "/dev/disk/by-diskseq/14",
           "/dev/disk/by-label/label-2",
-          "/dev/disk/by-loop-inode/0:39-860",
+          "/dev/disk/by-loop-inode/0:39-991",
           "/dev/disk/by-uuid/bc000000-0000-4000-8000-00000000000d"
         ],
         "holders": [],
@@ -634,8 +634,8 @@
           "label": "label-2",
           "version": "1",
           "page_size": 4096,
-          "last_page": 8037243,
-          "size_bytes": 32920551424,
+          "last_page": 8037247,
+          "size_bytes": 32920567808,
           "bad_pages": 0
         },
         "mounted_at": [],
@@ -698,7 +698,7 @@
         "subvolumes": [
           {
             "id": 256,
-            "gen": 65,
+            "gen": 67,
             "parent": 5,
             "top_level": 5,
             "parent_uuid": null,
@@ -750,7 +750,7 @@
           },
           {
             "id": 260,
-            "gen": 71,
+            "gen": 85,
             "parent": 5,
             "top_level": 5,
             "parent_uuid": null,
@@ -788,8 +788,8 @@
         "options": "rw,nodev,relatime",
         "super_options": "rw,space_cache=v2,subvolid=5,subvol=/",
         "size_bytes": 43428851712,
-        "used_bytes": 80293888,
-        "available_bytes": 42800926720
+        "used_bytes": 100122624,
+        "available_bytes": 42781196288
       },
       {
         "target": "/boot",
@@ -865,7 +865,7 @@
       {
         "file": "/dev/loop0",
         "type": "partition",
-        "size_bytes": 32920547328,
+        "size_bytes": 32920563712,
         "used_bytes": 0,
         "priority": -1,
         "device": "loop0"
@@ -881,7 +881,7 @@
         "luks_uuid": "bc000000-0000-4000-8000-00000000000a",
         "label": "label-1",
         "file": "luks2-header-bc000000-0000-4000-8000-00000000000a.img",
-        "written_to": "/run/bko-gn8-hdr/luks2-header-bc000000-0000-4000-8000-00000000000a.img",
+        "written_to": "/run/bko-holt/luks-headers/luks2-header-bc000000-0000-4000-8000-00000000000a.img",
         "bytes": 16777216,
         "sha256": "0fdcf88ee1a073a62241db27ab746249ee255db1dc2c42dbf68bf29de6bb1758"
       }
@@ -1841,7 +1841,7 @@
           {
             "device": "loop0",
             "file": "/swap/label-2",
-            "size_bytes": 32920547328
+            "size_bytes": 32920563712
           }
         ],
         "refusals": []
@@ -1881,11 +1881,11 @@
     "posix_rule": null,
     "utc_offset_seconds": null,
     "abbreviation": null,
-    "measured_at": "2026-12-09T07:24:38Z",
+    "measured_at": "2026-12-09T10:45:36Z",
     "rtc": "utc",
     "rtc_from": "default"
   },
   "warnings": [
-    "GNOME OS: the root's LUKS2 header is a file in /run/bko-gn8-hdr: keep it with this dump, in the same directory as the layout (load looks there, or in its --luks-header-dir)"
+    "GNOME OS: the root's LUKS2 header is a file in /run/bko-holt/luks-headers (RAM, gone at the next boot): keep it with this dump, in the same directory as the layout (load looks there, or in its --luks-header-dir)"
   ]
 }

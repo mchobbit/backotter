@@ -53,7 +53,7 @@ DATASET=rpool/bko-build
 CONFIG_SECTORS=524288           # marker.py's config.img, 256 MiB
 ESP_SECTORS=69632               # mkgpt.py's 34 MiB
 BA_ROOM_KB=49152                # free space in the RAM disk's file system
-BINS="restic-bko rustic-bko bko-holt bko-rescue"   # in /usr/local/bin, in the boot archive; bko-rescue optional until RT13
+BINS="restic-bko rustic-bko bko-holt bko-rescue"   # in /usr/local/bin, in the boot archive; every image has bko-rescue (make-img-bsd.sh)
 HEADROOM_MIN_KIB=65536          # free in the archive and on s2: at least this (img-speed.md §4.2)
 console_dir=usr/local/lib/backotter
 here=$(pwd)
@@ -376,11 +376,8 @@ make_disk() {
 # Make the system in the current directory (kayak's miniroot) BackOtter's.
 configure() {
     mkdir -p usr/local/bin
-    cp "$here/in/restic-bko" "$here/in/rustic-bko" "$here/in/bko-holt" usr/local/bin/
-    chmod 755 usr/local/bin/restic-bko usr/local/bin/rustic-bko usr/local/bin/bko-holt
-    if [ -f "$here/in/bko-rescue" ]; then
-        cp "$here/in/bko-rescue" usr/local/bin/ && chmod 755 usr/local/bin/bko-rescue
-    fi
+    cp "$here/in/restic-bko" "$here/in/rustic-bko" "$here/in/bko-holt" "$here/in/bko-rescue" usr/local/bin/
+    chmod 755 usr/local/bin/restic-bko usr/local/bin/rustic-bko usr/local/bin/bko-holt usr/local/bin/bko-rescue
     mkdir -p .disk home
     cp "$here/in/backotter.json" .disk/
     chmod 444 .disk/backotter.json
@@ -533,8 +530,8 @@ zero_free() {
 # into its file on s2 with its SHA-1 in boot_archive.hash, and s2's marker and
 # .volsetid (the id sites) rewritten, each in place.  The ESP, the boot code and the
 # GPT stay as they are; the host writes config.img into its partition and gives the
-# GPT new GUIDs.  The release and the test copy are each refreshed from their own
-# parent, so TEST plays no part.  Exit 3 when the binaries don't fit the archive or
+# GPT new GUIDs.  Only the release image is refreshed (the test copy is a copy of
+# it), so TEST plays no part.  Exit 3 when the binaries don't fit the archive or
 # the new archive doesn't fit s2.
 refresh() {
     for f in backotter.json bko-holt refresh-lib.sh; do

@@ -10,12 +10,14 @@ typing). Nothing here starts without the user's go in chat.
 |---|---|
 | Stick written and keyed | the user's second USB stick |
 | F2, first look (read-only) | the keyed stick |
-| F3, lane drive | F2, **F6 (not built)**, a drive chosen (Q1) |
-| F8 `zfs`, F9 `ufs` | F3, **F7 (not built)** |
+| F3, lane drive | F2, a drive chosen (Q1) |
+| F8 `zfs`, F9 `ufs` | F3 |
 | F10 `zfs-geli`, goal 1 | F8 and F9 PASS |
-| F11, goal 2 | F11's QEMU half (not built), F2's `lsdev` (Q2) |
+| F11, goal 2 | F11's QEMU half (not built yet), F2's `lsdev` (Q2) |
 
-Only the stick and F2 can be done before F6 and F7 exist.
+F6 and F7 are done (2026-12-08, rehearsed again 2026-12-12). mybig512 is gone since
+2026-12-14: skip every step about it below; the Linux stick (the 117 GB BackOtter
+stick) takes its place in `NEVER_PARTUUIDS`. The current plan is geli-unmet.md, "Plan, 2026-12-14".
 
 ## Before F2: the stick
 
@@ -55,14 +57,14 @@ drive. Boot the stick by F12. At the end swap back and F12 the Linux stick.
 - **User:** a drive of 128 GB or more (Q1, and its label). After seeing its
   serial, size and model, say yes to formatting that serial.
 - **Claude:** fill `LANE_SERIAL`, `STICK_SERIAL` and `NEVER_PARTUUIDS` in
-  `testvm/realworld/backshot1/thinkpad-bsd.conf` (all empty today; take
+  `testvm/realworld/backshot1/a100-bsd.conf` (all empty today; take
   mybig512's GUIDs from its current rescue-disk layout, and note FreeBSD's
   ident for it may differ from the Linux serial). Then
   `format-lane SERIAL` (shows only), `format-lane SERIAL --yes`,
   `stage --rescue TOOLS_DIR`, a multi-GB write and read-back by SHA-256.
 - `TOOLS_DIR` (FreeBSD bash and python3, pkgbase media, bko-holt,
   rustic-bko) has to be prepared; no saved copy was found.
-- All commands run with `BS1_CONF=thinkpad-bsd.conf`.
+- All commands run with `--on a100-bsd` (`BS1_CONF=a100-bsd.conf`).
 
 ## F10: goal 1
 

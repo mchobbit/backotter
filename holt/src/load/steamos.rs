@@ -78,12 +78,15 @@ pub fn fstab_of_the_eight(layout: &Value, e: &Value) -> bool {
 
 /// Whether the btrfs FS (storage.btrfs) is one of the two rootfs.
 pub fn is_rootfs(layout: &Value, fs: &Value) -> bool {
-    of(layout).is_some_and(|st| {
-        SLOTS.iter().any(|x| {
-            role(st, &format!("rootfs-{x}"))
-                .and_then(|r| s(r, "device"))
-                .is_some_and(|d| strs(fs.get("devices")).contains(&d))
-        })
+    of(layout).is_some_and(|st| is_rootfs_of(st, fs))
+}
+
+/// The same, of the dump's boot.steamos.
+pub fn is_rootfs_of(st: &Value, fs: &Value) -> bool {
+    SLOTS.iter().any(|x| {
+        role(st, &format!("rootfs-{x}"))
+            .and_then(|r| s(r, "device"))
+            .is_some_and(|d| strs(fs.get("devices")).contains(&d))
     })
 }
 
@@ -92,6 +95,24 @@ fn slot<'a>(st: &'a Value, x: &str) -> Option<&'a Value> {
     objs(st.get("slots"))
         .into_iter()
         .find(|v| v.get("slot").and_then(Value::as_str) == Some(x))
+}
+
+/// The partitions boot.steamos ST has as not read (dump warns of them too).
+pub(crate) fn unread(st: &Value) -> Vec<String> {
+    let mut unread: Vec<String> = Vec::new();
+    for x in SLOTS {
+        for k in ["efi", "rootfs", "var"] {
+            if role(st, &format!("{k}-{x}")).is_some()
+                && !slot(st, x).is_some_and(|v| yes(v, &["read", k]))
+            {
+                unread.push(format!("{k}-{x}"));
+            }
+        }
+    }
+    if st.get("esp").is_none_or(Value::is_null) && role(st, "esp").is_some() {
+        unread.push("esp".into());
+    }
+    unread
 }
 
 /// The roles whose partition is on the disk D.
@@ -104,6 +125,31 @@ pub fn roles_on(st: &Value, d: &super::layout::Disk) -> Vec<&'static str> {
                 .is_some_and(|n| d.parts.iter().any(|p| p.name == n))
         })
         .collect()
+}
+
+/// `dump`'s warnings for the report V of a `SteamOS` system: each other disk in
+/// use (a Steam Deck's SD card), whose files aren't in the backup, with the
+/// option that answers it; none where load leaves them all in
+/// (`steamos_layout_problems`).
+pub(crate) fn dump_warnings(v: &Value) -> Vec<(String, Option<&'static str>)> {
+    let layout = of(v).and_then(|_| super::layout::Layout::from_json(v.clone()).ok());
+    let Some((st, layout)) = of(v).zip(layout) else {
+        return Vec::new();
+    };
+    let used = layout.disks.iter().filter(|d| d.used);
+    let (system, others): (Vec<_>, Vec<_>) = used.partition(|d| !roles_on(st, d).is_empty());
+    let names = |l: &[&super::layout::Disk]| l.iter().map(|d| d.name.clone()).collect();
+    let (system, others): (Vec<String>, Vec<String>) = (names(&system), names(&others));
+    let stuck = super::unbacked::cant_leave_out(&layout, &others, &system).is_some();
+    let accept = (!stuck).then_some("--leave-out-disk");
+    let only = system.join(" --only-disk ");
+    let said = others.iter().map(|n| {
+        let unless = accept.map_or_else(String::new, |a| {
+            format!(" unless it is told to leave that disk out ({a} {n})")
+        });
+        (format!("SteamOS: disk {n} isn't the system's, so its files are not in the backup, and a restore would leave it empty: load refuses this layout{unless}; a dump with --only-disk {only} doesn't list it"), accept)
+    });
+    said.collect()
 }
 
 /// Slot X's boot record's own loader, as the dump found it: the value, and
@@ -543,19 +589,7 @@ impl Builder<'_> {
         if yes(st, &["mounts_skipped"]) || yes(st, &["pending", "rauc_active"]) {
             self.problems.push("SteamOS: an update was being written when the dump was made (rauc.service was active): the other slot was half-written and wasn't read; dump and back up again once it has finished".into());
         } else {
-            let mut unread: Vec<String> = Vec::new();
-            for x in SLOTS {
-                for k in ["efi", "rootfs", "var"] {
-                    if role(st, &format!("{k}-{x}")).is_some()
-                        && !slot(st, x).is_some_and(|v| yes(v, &["read", k]))
-                    {
-                        unread.push(format!("{k}-{x}"));
-                    }
-                }
-            }
-            if st.get("esp").is_none_or(Value::is_null) && role(st, "esp").is_some() {
-                unread.push("esp".into());
-            }
+            let unread = unread(st);
             if !unread.is_empty() {
                 self.problems.push(format!("SteamOS: the dump couldn't read {} (not run as root, or its read-only mount failed), so the plan can't tell whether the system can be restored; dump again as root", unread.join(", ")));
             }
@@ -673,7 +707,10 @@ impl Builder<'_> {
             .filter_map(|l| role(st, l).and_then(|r| s(r, "device")))
             .collect();
         let mut others = Vec::new();
-        let mut parts = Vec::new();
+        // The user's partitions beside the eight: those that format makes anew,
+        // and those that load makes nothing on.
+        let (mut anew, mut left) = (Vec::new(), Vec::new());
+        let apart = super::apart::all(self.layout);
         let mut system = Vec::new();
         for d in self.layout.disks.iter().filter(|d| d.used) {
             if !d.parts.iter().any(|p| roles.contains(&p.name)) {
@@ -683,20 +720,58 @@ impl Builder<'_> {
             system.push(d.name.clone());
             for p in d.parts.iter().filter(|p| !roles.contains(&p.name)) {
                 // The verity ones are refused above.
-                if let Some(ty) = s(&p.content, "type").filter(|ty| ty != "swap") {
-                    parts.push(format!("{} ({ty})", p.name));
+                let unknown = || super::apart::unknown(self.layout, &p.name);
+                if let Some(ty) = s(&p.content, "type")
+                    .or_else(unknown)
+                    .filter(|ty| ty != "swap")
+                {
+                    let nothing = super::unbacked::LEFT_EMPTY.contains(&ty.as_str())
+                        || apart.iter().any(|a| a.dev == p.name);
+                    let to = if nothing { &mut left } else { &mut anew };
+                    to.push(format!("{} ({ty})", p.name));
                 }
             }
         }
         // The user's call (2026-12-03): offered, never done by itself.
         if !others.is_empty() && !system.is_empty() {
-            let names: Vec<&str> = others.iter().map(|(n, _)| n.as_str()).collect();
+            let names: Vec<String> = others.iter().map(|(n, _)| n.clone()).collect();
             let what: Vec<&str> = others.iter().map(|(_, d)| d.as_str()).collect();
-            self.problems.push(format!("SteamOS: the dump has {} too, which isn't the system's disk: its files aren't in the backup (the eight SteamOS partitions only), so a restore would erase its target and leave it empty; to leave it out (no target, nothing erased or written there), give load --leave-out-disk {}; or dump again with --only-disk {}", what.join("; "), names.join(" --leave-out-disk "), system.join(" --only-disk ")));
+            let stuck = super::unbacked::cant_leave_out(self.layout, &names, &system);
+            let tree = "the eight SteamOS partitions only";
+            let text = self.images_text("SteamOS", tree, &others, stuck.as_deref());
+            let text = text.unwrap_or_else(|| {
+                let todo = stuck.clone().unwrap_or_else(|| format!("to leave it out (no target, nothing erased or written there), give load --leave-out-disk {}; or dump again with --only-disk {}", names.join(" --leave-out-disk "), system.join(" --only-disk ")));
+                format!("SteamOS: the dump has {} too, which isn't the system's disk: its files aren't in the backup ({tree}), so a restore would erase its target and leave it empty; {todo}", what.join("; "))
+            });
+            // Coded as the own-tree systems' (load/unbacked.rs
+            // `other_disk_problems`): bko-rescue offers to leave them out.
+            // (Not where load can't.)
+            let images = super::unbacked::images_on(self.layout, &names);
+            let names = if stuck.is_some() { Vec::new() } else { names };
+            self.coded(
+                super::codes::Problem::new(super::codes::ProblemCode::DiskNotInBackup, text)
+                    .with("disks", names)
+                    .with("system", system.clone())
+                    .with("os", "SteamOS")
+                    .with("images", images),
+            );
         }
-        if !parts.is_empty() {
-            self.notes.push(format!("SteamOS: WARNING: {} of the system's disk {} not in the backup, which is the eight SteamOS partitions only: made anew and EMPTY on the target, and whatever the target holds there is erased", parts.join(", "), if parts.len() == 1 { "is" } else { "are" }));
-        }
+        let mut note = |parts: &[String], [one, more]: [&str; 2]| {
+            let (are, back) = match parts.len() {
+                0 => return,
+                1 => ("is", one),
+                _ => ("are", more),
+            };
+            self.notes.push(format!("SteamOS: WARNING: {} of the system's disk {are} not in the backup, which is the eight SteamOS partitions only: {back}, and whatever the target holds there is erased", parts.join(", ")));
+        };
+        note(&anew, ["made anew and EMPTY on the target"; 2]);
+        note(
+            &left,
+            [
+                "load makes nothing on it, so its partition comes back EMPTY",
+                "load makes nothing on them, so their partitions come back EMPTY",
+            ],
+        );
     }
 
     /// The check's expectations, from boot.steamos and the target's disks.
@@ -777,6 +852,10 @@ impl Builder<'_> {
     /// with a warning (`crate::ovlorigin`).  The copied-up entries the dump
     /// paired with their own lower files (`slots[].etc_origins`, on its
     /// standard input) are rewritten the same way; the others are checked.
+    /// A slot whose var had no upper when the dump was made (it never
+    /// booted: `etc_origins_upper_absent`) has the step too, told so with
+    /// --upper-absent: it finds nothing to do unless one is restored after
+    /// all.  Without the flag a missing upper is a warning.
     fn steamos_origins(&self, st: &Value) -> Vec<Cmd> {
         let t = &self.opts.target;
         let Some(slf) = self_slot(st) else {
@@ -814,6 +893,13 @@ impl Builder<'_> {
                 if paired.is_some() {
                     a.extend(["--entries".into(), "-".into()]);
                 }
+                let absent = slot(st, x)
+                    .and_then(|v| v.get("etc_origins_upper_absent"))
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                if absent {
+                    a.push("--upper-absent".into());
+                }
                 a.push(format!("{}/{ETC_UPPER}", at(var)));
                 a.push(format!("{}/etc", at(root)));
                 let entries = if paired.is_some() {
@@ -821,11 +907,16 @@ impl Builder<'_> {
                 } else {
                     ""
                 };
+                let why = if absent {
+                    format!("{vl} had no /etc upper when the dump was made (slot {x} never booted): nothing to do, unless one is restored after all, whose {} then is rewritten to the restored /etc's handle if it named the source's", crate::ovlorigin::XATTR)
+                } else {
+                    format!("{vl}'s /etc upper root: its {} names the source {rl}'s /etc by inode, which the restore made anew; 3.8's initramfs mounts the overlay with the index on, which checks it (ESTALE otherwise): rewritten to the restored /etc's handle, nothing else changed, when it named the source's /etc{entries}", crate::ovlorigin::XATTR)
+                };
                 Some(
                     Cmd {
                         argv: a,
                         stdin: paired.map(|p| p + "\n"),
-                        why: Some(format!("{vl}'s /etc upper root: its {} names the source {rl}'s /etc by inode, which the restore made anew; 3.8's initramfs mounts the overlay with the index on, which checks it (ESTALE otherwise): rewritten to the restored /etc's handle, nothing else changed, when it named the source's /etc{entries}", crate::ovlorigin::XATTR)),
+                        why: Some(why),
                         ..Cmd::default()
                     }
                     .warns(),
@@ -852,7 +943,7 @@ impl Builder<'_> {
         let mut out = vec![Cmd::note(format!(
             "refuses to start unless {t}/{MARKER} is there: the restored rootfs"
         ))];
-        out.push(Cmd::new(&["sh", "-c", &self.atimes(&t, "if-missing")]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
+        out.push(self.atimes_cmd(&t, "if-missing"));
         let what = "SteamOS: the ESP (steamcl, the boot records), both efi partitions (GRUB, the partsets) and both rootfs are restored as they were; no mkinitcpio, no grub-install, no update-grub, no steamcl-install, no chroot: every PARTUUID and fsid they name is kept";
         self.notes.push(what.into());
         out.push(Cmd::note(what));

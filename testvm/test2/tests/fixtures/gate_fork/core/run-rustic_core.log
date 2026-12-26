@@ -1,0 +1,233 @@
+=== backend::local_destination::bko::tests::selinux_label_never_removed
+
+running 1 test
+test backend::local_destination::bko::tests::selinux_label_never_removed ... ok
+
+successes:
+
+successes:
+    backend::local_destination::bko::tests::selinux_label_never_removed
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 460 filtered out; finished in 0.00s
+
+=== backend::osattrs::linux::tests::fat_attrs_on_vfat
+
+running 1 test
+test backend::osattrs::linux::tests::fat_attrs_on_vfat ... ok
+
+successes:
+
+successes:
+    backend::osattrs::linux::tests::fat_attrs_on_vfat
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 460 filtered out; finished in 0.02s
+
+=== backend::osattrs::linux::tests::restore_takes_off_fat_attrs_the_node_lacks
+
+running 1 test
+test backend::osattrs::linux::tests::restore_takes_off_fat_attrs_the_node_lacks ... ok
+
+successes:
+
+successes:
+    backend::osattrs::linux::tests::restore_takes_off_fat_attrs_the_node_lacks
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 460 filtered out; finished in 0.01s
+
+=== backend::osattrs::linux::tests::restore_leaves_fat_casefolding_quietly
+
+running 1 test
+test backend::osattrs::linux::tests::restore_leaves_fat_casefolding_quietly ... ok
+
+successes:
+
+successes:
+    backend::osattrs::linux::tests::restore_leaves_fat_casefolding_quietly
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 460 filtered out; finished in 0.20s
+
+=== backend::osattrs::linux::tests::xfs_options_on_xfs
+
+running 1 test
+test backend::osattrs::linux::tests::xfs_options_on_xfs ... ok
+
+successes:
+
+successes:
+    backend::osattrs::linux::tests::xfs_options_on_xfs
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 460 filtered out; finished in 0.09s
+
+=== backend::osattrs::linux::tests::xfs_rtinherit_refused_alone
+
+running 1 test
+test backend::osattrs::linux::tests::xfs_rtinherit_refused_alone ... ok
+
+successes:
+
+successes:
+    backend::osattrs::linux::tests::xfs_rtinherit_refused_alone
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 460 filtered out; finished in 0.04s
+
+=== backend::osattrs::linux::tests::restore_takes_off_inherited_flags_on_btrfs
+
+running 1 test
+test backend::osattrs::linux::tests::restore_takes_off_inherited_flags_on_btrfs ... ok
+
+successes:
+
+successes:
+    backend::osattrs::linux::tests::restore_takes_off_inherited_flags_on_btrfs
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 460 filtered out; finished in 0.01s
+
+=== backend::osattrs::linux::tests::restore_leaves_casefolding_the_node_lacks
+
+running 1 test
+test backend::osattrs::linux::tests::restore_leaves_casefolding_the_node_lacks ... ok
+
+successes:
+
+successes:
+    backend::osattrs::linux::tests::restore_leaves_casefolding_the_node_lacks
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 460 filtered out; finished in 0.07s
+
+=== backend::osattrs::linux::tests::clear_restricting_flags_clears_i_and_a_only
+
+running 1 test
+test backend::osattrs::linux::tests::clear_restricting_flags_clears_i_and_a_only ... ok
+
+successes:
+
+successes:
+    backend::osattrs::linux::tests::clear_restricting_flags_clears_i_and_a_only
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 460 filtered out; finished in 0.00s
+
+=== backend::osattrs::linux::tests::restricting_flags_held_go_back_on_other_names
+
+running 1 test
+test backend::osattrs::linux::tests::restricting_flags_held_go_back_on_other_names ... ok
+
+successes:
+
+successes:
+    backend::osattrs::linux::tests::restricting_flags_held_go_back_on_other_names
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 460 filtered out; finished in 0.00s
+
+=== backend::osattrs::linux::tests::restore_takes_off_dos_flags_the_node_lacks
+
+running 1 test
+test backend::osattrs::linux::tests::restore_takes_off_dos_flags_the_node_lacks ... ok
+
+successes:
+
+successes:
+    backend::osattrs::linux::tests::restore_takes_off_dos_flags_the_node_lacks
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 460 filtered out; finished in 0.25s
+
+=== backend::osattrs::linux::tests::zfs_dos_flags_round_trip
+
+running 1 test
+test backend::osattrs::linux::tests::zfs_dos_flags_round_trip ... ok
+
+successes:
+
+successes:
+    backend::osattrs::linux::tests::zfs_dos_flags_round_trip
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 460 filtered out; finished in 0.00s
+
+=== backend::osattrs::linux::tests::bcachefs_dir_options_inherited
+
+running 1 test
+test backend::osattrs::linux::tests::bcachefs_dir_options_inherited ... ok
+
+successes:
+
+successes:
+    backend::osattrs::linux::tests::bcachefs_dir_options_inherited
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 460 filtered out; finished in 0.00s
+
+=== backend::osattrs::sparse::tests::hidden_hole_in_preallocated_file
+
+running 1 test
+test backend::osattrs::sparse::tests::hidden_hole_in_preallocated_file ... ok
+
+successes:
+
+---- backend::osattrs::sparse::tests::hidden_hole_in_preallocated_file stdout ----
+/mnt/bko-ram/audit-gate-forks-8/ext4/d (f_type Some(ef53)): 8212 blocks for 4194304 bytes, a hole at 2052096
+hidden_hole_in_preallocated_file: holes found and filled
+
+
+successes:
+    backend::osattrs::sparse::tests::hidden_hole_in_preallocated_file
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 460 filtered out; finished in 0.02s
+
+=== backend::osattrs::sparse::tests::hidden_holes_real_files
+
+running 1 test
+test backend::osattrs::sparse::tests::hidden_holes_real_files ... ok
+
+successes:
+
+successes:
+    backend::osattrs::sparse::tests::hidden_holes_real_files
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 460 filtered out; finished in 0.01s
+
+=== backend::osattrs::sparse::tests::zfs_holes_left_alone
+
+running 1 test
+test backend::osattrs::sparse::tests::zfs_holes_left_alone ... ok
+
+successes:
+
+successes:
+    backend::osattrs::sparse::tests::zfs_holes_left_alone
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 460 filtered out; finished in 0.01s
+
+=== backend::osattrs::sparse::tests::btrfs_allocates_only_nocow
+
+running 1 test
+test backend::osattrs::sparse::tests::btrfs_allocates_only_nocow ... ok
+
+successes:
+
+successes:
+    backend::osattrs::sparse::tests::btrfs_allocates_only_nocow
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 460 filtered out; finished in 0.00s
+
+=== backend::osattrs::sparse::tests::has_holes_generic_seek_hole
+
+running 1 test
+test backend::osattrs::sparse::tests::has_holes_generic_seek_hole ... ok
+
+successes:
+
+successes:
+    backend::osattrs::sparse::tests::has_holes_generic_seek_hole
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 460 filtered out; finished in 0.01s
+
+=== commands::restore::fresh::tests::target_fresh_with_a_mount_in_it
+
+running 1 test
+test commands::restore::fresh::tests::target_fresh_with_a_mount_in_it ... ok
+
+successes:
+
+successes:
+    commands::restore::fresh::tests::target_fresh_with_a_mount_in_it
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 460 filtered out; finished in 0.01s
+

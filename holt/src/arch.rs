@@ -1199,7 +1199,8 @@ mod tests {
     /// The corpus's two ARM64 fixtures (holt/tests/corpus/arm64-grub-shim
     /// and arm64-systemd-boot, its README) are these trees' dumps, which
     /// `golden_plans.rs` plans as it plans every guest's.  The tool's version
-    /// aside, they must be the same; `BKO_HOLT_GOLDEN=bless` writes them.
+    /// and features aside (the fixtures are from before it had any), they
+    /// must be the same; `BKO_HOLT_GOLDEN=bless` writes them.
     #[test]
     fn arm64_corpus_fixtures_are_these_dumps() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1247,7 +1248,7 @@ mod tests {
                     _ => {}
                 }
             }
-            let mut v = dump(&t);
+            let mut v = crate::wholedisk::as_before::unmarked(dump(&t));
             drop_usage(&mut v);
             let text = v
                 .pretty()

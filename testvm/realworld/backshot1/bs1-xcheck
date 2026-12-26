@@ -1,0 +1,757 @@
+#!/usr/bin/env python3
+"""BackShot1All's extra checks on a restored system (docs/design/bs1-all.md,
+"Extra-check ids"), after bs1-verify: what verify itself doesn't look at,
+for the rows that ask (rows.json's extra_checks).
+
+bs1-xcheck RUN [--half A|B|R] ID...
+
+On the backup drive beside bs1-verify, run as root on the installed system
+by `backshot1 xcheck`.  It reads runs/RUN/layout.json, runs/RUN/baseline/
+and, for the plan-* ids, the newest restore attempt's plan.txt, and asks the
+running system; it changes nothing there (an LV of raw-volume that isn't
+active is activated, as bs1-restore's own check does).  One line per id:
+
+    XCHECK ID PASS|FAIL|NA DETAIL
+
+ID is one word: a space or % in it (an nvram-entry=LABEL) is written %20 or
+%25, so nvram-entry=Alpine Linux prints as nvram-entry=Alpine%20Linux.
+
+NA: the check doesn't apply to this run (DETAIL says why).  Exit 0: no
+FAIL; 1: some FAIL; 2: usage, an unknown id (nothing checked).
+
+The ids:
+  luks-uuid            every LUKS device of layout.json has its UUID and its
+                       LUKS version (the header's own)
+  zpool                zpool status -x healthy; the pools' names layout.json's
+                       (not rpool_bko)
+  zfs-keystore         the keystore zvol and each encrypted dataset's
+                       encryption root as layout.json's
+  selinux              the mode /etc/selinux/config sets (Enforcing where the
+                       source was), and no AVC denial this boot
+  plan-fresh           (B) the attempt's plan.txt: the partition stage runs,
+                       and lets go of nothing first
+  plan-rlm             (B, Rocky) the same, but deactivating VG rlm is allowed
+  check-boot           bs1-verify --boot RUN passes
+  deployments          rpm-ostree's deployments the baseline's
+  pve                  proxmox-boot-tool status lists an ESP; pve-cluster and
+                       pveproxy active; /etc/pve mounted; root's
+                       authorized_keys resolves
+  zbm-bes              every boot environment of layout.json there; /etc/hostid
+                       the baseline's (its manifest's SHA-256)
+  snapper              snapper list has the baseline's snapshots
+  subvols              the btrfs subvolumes of layout.json all there (snapper's
+                       snapshots are the snapper check's)
+  default-subvol       each btrfs's default subvolume layout.json's
+  boot-entries-initrd  every loader entry's initrd is on its partition
+  ukis                 each UKI in EFI/Linux has its loader entry
+  nixos-gen            every nixos-generation-N.conf finds its kernel and initrd
+  efibootmgr           efibootmgr is installed
+  nvram-entry=LABEL    an NVRAM boot entry LABEL exists
+  recovery             /recovery mounted and its loader entry there (Pop!_OS)
+  ro-root              / is mounted read-only (Aeon)
+  raw-volume           each raw volume restored: its SHA-256 the baseline's
+                       (rawvol.txt, by bs1-common's rawvol_same)
+
+With --half A or R the plan-* ids are NA: only B's restore (load's own
+wipe, --load-wipes) is judged by its plan.
+"""
+
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+RUNS = os.path.join(HERE, "runs")
+IDS = ("luks-uuid", "zpool", "zfs-keystore", "selinux", "plan-fresh", "plan-rlm", "check-boot", "deployments", "pve",
+       "zbm-bes", "snapper", "subvols", "default-subvol", "boot-entries-initrd", "ukis", "nixos-gen", "efibootmgr",
+       "recovery", "ro-root", "raw-volume")
+EFI_GUID = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
+# The login's PATH, then bs1-common's: sbin, NixOS's and Guix's.
+os.environ["PATH"] = ":".join([os.environ.get("PATH", ""), "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin",
+                               "/sbin", "/bin", "/run/current-system/sw/bin", "/run/wrappers/bin"])
+os.environ["LC_ALL"] = "C"
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+# Tests only: the running system's root, put before its paths.
+ROOT = os.environ.get("BS1_XCHECK_ROOT", "")
+
+
+class NA(Exception):
+    pass
+
+
+class Fail(Exception):
+    pass
+
+
+def at(path):
+    return ROOT + path
+
+
+def run(argv, timeout=600):
+    """(exit, stdout, stderr); 127 when there is no such program."""
+    try:
+        p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                           timeout=timeout, universal_newlines=True, errors="replace")
+    except FileNotFoundError:
+        return 127, "", f"{argv[0]}: not found"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"{argv[0]}: no answer in {timeout} s"
+    return p.returncode, p.stdout, p.stderr
+
+
+def one_line(s, n=300):
+    s = " ".join(str(s).split())
+    return s if len(s) <= n else s[:n - 3] + "..."
+
+
+class Run:
+    def __init__(self, name, half):
+        self.name, self.half = name, half
+        self.dir = os.path.join(RUNS, name)
+        self._layout = None
+
+    @property
+    def layout(self):
+        if self._layout is None:
+            try:
+                with open(os.path.join(self.dir, "layout.json")) as f:
+                    self._layout = json.load(f)
+            except (OSError, ValueError) as e:
+                raise Fail(f"can't read {self.name}/layout.json: {e}")
+        return self._layout
+
+    @property
+    def storage(self):
+        return self.layout.get("storage") or {}
+
+    def baseline(self, name):
+        return os.path.join(self.dir, "baseline", name)
+
+    def attempt(self):
+        """The newest restore attempt, as bs1-verify takes it."""
+        a = sorted(glob.glob(os.path.join(self.dir, "restores", "*[0-9]")))
+        if not a:
+            raise Fail(f"{self.name} has no restore attempt")
+        return a[-1]
+
+    def manifest_row(self, rel):
+        """baseline/manifest.tsv's row for REL (no leading /), split, or None."""
+        want = rel + "\t"
+        try:
+            with open(self.baseline("manifest.tsv"), errors="replace") as f:
+                for line in f:
+                    if line.startswith(want):
+                        return line.rstrip("\n").split("\t")
+        except OSError:
+            raise Fail("no baseline/manifest.tsv")
+        return None
+
+
+def walk(v):
+    if isinstance(v, dict):
+        yield v
+        for x in v.values():
+            yield from walk(x)
+    elif isinstance(v, list):
+        for x in v:
+            yield from walk(x)
+
+
+def dev_of_uuid(u):
+    p = at(f"/dev/disk/by-uuid/{u}")
+    if os.path.exists(p):
+        return p
+    # No udev (Alpine): blkid's probe, or BusyBox's findfs.
+    for argv in (["blkid", "-c", "/dev/null", "-U", u], ["findfs", f"UUID={u}"]):
+        rc, out, _ = run(argv, 60)
+        if rc == 0 and out.strip():
+            return at(out.strip().splitlines()[0])
+    return None
+
+
+def check_luks_uuid(r):
+    want = {}
+    for d in walk(r.storage):
+        if d.get("type") == "crypto_LUKS" and d.get("uuid"):
+            want[str(d["uuid"]).lower()] = str(d.get("version") or "")
+    if not want:
+        raise NA("layout.json has no LUKS device")
+    bad, good = [], []
+    for u, v in sorted(want.items()):
+        dev = dev_of_uuid(u)
+        if not dev:
+            bad.append(f"{u}: no device")
+            continue
+        try:
+            with open(dev, "rb") as f:
+                head = f.read(8)
+        except OSError as e:
+            bad.append(f"{u}: {dev}: {e.strerror}")
+            continue
+        if head[:6] != b"LUKS\xba\xbe":
+            bad.append(f"{u}: {dev} has no LUKS header")
+            continue
+        have = str(int.from_bytes(head[6:8], "big"))
+        if v and have != v:
+            bad.append(f"{u}: LUKS{have}, the source's LUKS{v}")
+        else:
+            good.append(f"{u} LUKS{have}")
+    if bad:
+        raise Fail("; ".join(bad))
+    return f"{len(good)} LUKS devices: " + ", ".join(good)
+
+
+def layout_pools(r):
+    z = r.storage.get("zfs") or {}
+    names = [p.get("name") for p in ((z.get("tools") or {}).get("imported_pools") or []) if p.get("name")]
+    if not names:
+        names = [p.get("name") for p in (z.get("pools_from_labels") or []) if p.get("name")]
+    return sorted(set(names))
+
+
+def check_zpool(r):
+    want = layout_pools(r)
+    if not want:
+        raise NA("layout.json has no ZFS pool")
+    rc, out, err = run(["zpool", "status", "-x"])
+    if rc != 0:
+        raise Fail(f"zpool status -x exited {rc}: {one_line(err or out)}")
+    if "all pools are healthy" not in out and not all(f"pool '{p}' is healthy" in out for p in want):
+        raise Fail(f"zpool status -x: {one_line(out)}")
+    rc, out, err = run(["zpool", "list", "-H", "-o", "name"])
+    if rc != 0:
+        raise Fail(f"zpool list exited {rc}: {one_line(err)}")
+    have = sorted(set(out.split()))
+    if "rpool_bko" in have:
+        raise Fail(f"a pool is named rpool_bko (pools: {' '.join(have)})")
+    if have != want:
+        raise Fail(f"pools {' '.join(have) or 'none'}, the source's {' '.join(want)}")
+    return f"healthy: {' '.join(have)}"
+
+
+def check_zfs_keystore(r):
+    ds = ((r.storage.get("zfs") or {}).get("tools") or {}).get("datasets") or []
+    keystores = [d["name"] for d in ds if d.get("type") == "volume" and str(d.get("name", "")).endswith("/keystore")]
+    roots = {d["name"]: d.get("encryptionroot") for d in ds
+             if d.get("name") and d.get("encryption") not in (None, "off", "-")}
+    if not keystores and not roots:
+        raise NA("layout.json has no keystore zvol and no encrypted dataset")
+    rc, out, err = run(["zfs", "list", "-H", "-o", "name,type,encryptionroot", "-t", "filesystem,volume"])
+    if rc != 0:
+        raise Fail(f"zfs list exited {rc}: {one_line(err)}")
+    have = {}
+    for line in out.splitlines():
+        f = line.split("\t")
+        if len(f) >= 3:
+            have[f[0]] = (f[1], f[2])
+    bad = []
+    for k in keystores:
+        if have.get(k, ("",))[0] != "volume":
+            bad.append(f"no keystore zvol {k}")
+    for name, root in sorted(roots.items()):
+        if name not in have:
+            bad.append(f"no {name}")
+        elif root and have[name][1] != root:
+            bad.append(f"{name}'s encryption root is {have[name][1]}, the source's {root}")
+    if bad:
+        raise Fail("; ".join(bad))
+    return f"keystore {' '.join(keystores) or 'none'}; {len(roots)} encrypted datasets, roots " + \
+        " ".join(sorted(set(v for v in roots.values() if v)))
+
+
+def check_selinux(r):
+    mode = None
+    try:
+        with open(at("/etc/selinux/config")) as f:
+            for line in f:
+                m = re.match(r"\s*SELINUX\s*=\s*(\w+)", line)
+                if m:
+                    mode = m.group(1).lower()
+    except OSError:
+        pass
+    if mode in (None, "disabled"):
+        raise NA(f"SELinux is {mode or 'not configured'} in /etc/selinux/config")
+    now = None
+    try:
+        with open(at("/sys/fs/selinux/enforce")) as f:
+            now = "enforcing" if f.read().strip() == "1" else "permissive"
+    except OSError:
+        rc, out, _ = run(["getenforce"], 60)
+        if rc == 0:
+            now = out.strip().lower()
+    if now != mode:
+        raise Fail(f"SELinux is {now or 'off'}, /etc/selinux/config says {mode}")
+    denials = []
+    rc, out, err = run(["ausearch", "-m", "AVC,USER_AVC", "-ts", "boot"])
+    if rc == 0:
+        denials = [ln for ln in out.splitlines() if "denied" in ln]
+    elif rc == 127 or "<no matches>" not in (out + err):
+        rc, out, err = run(["journalctl", "-b", "-o", "cat", "--no-pager"])
+        if rc != 0:
+            raise Fail(f"can't read this boot's AVC denials: journalctl exited {rc}: {one_line(err)}")
+        denials = [ln for ln in out.splitlines() if re.search(r"avc:\s+denied", ln)]
+    if denials:
+        raise Fail(f"{len(denials)} AVC denials this boot; first: {one_line(denials[0], 200)}")
+    return f"{now}, no AVC denial this boot"
+
+
+# The commands load's partition stage lets go of a disk with (release.rs,
+# commands.rs release_cmds): before its wipefs.
+RELEASE = re.compile(r"^(zpool export|cryptsetup close|mdadm --stop|dmsetup remove|vgchange\b.*--activate n)\b")
+VG_OFF = re.compile(r"^vgchange\b.*--activate n '?([^' ]+)'?\s*$")
+
+
+def check_plan(r, allow_vg=None):
+    if r.half in ("A", "R"):
+        raise NA(f"half {r.half}: only B's plan (load's own wipe) is judged")
+    p = os.path.join(r.attempt(), "plan.txt")
+    try:
+        with open(p, errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError as e:
+        raise Fail(f"no {os.path.relpath(p, r.dir)}: {e.strerror}")
+    heads = [ln for ln in lines if ln.startswith("# ---- partition")]
+    if "# ---- partition ----" not in heads:
+        raise Fail(f"the partition stage doesn't run: {heads[0] if heads else 'no partition stage'}")
+    i = lines.index("# ---- partition ----") + 1
+    section = []
+    while i < len(lines) and not lines[i].startswith("# ---- "):
+        section.append(lines[i])
+        i += 1
+    released, bad = [], []
+    for ln in section:
+        if ln.startswith("#") or not RELEASE.match(ln):
+            continue
+        released.append(ln)
+        m = VG_OFF.match(ln)
+        if not (allow_vg and m and m.group(1) == allow_vg):
+            bad.append(ln)
+    if bad:
+        raise Fail(f"the partition stage lets go of {len(bad)} first: {one_line(bad[0], 200)}")
+    return "the partition stage runs" + (f", letting go of VG {allow_vg} only" if released else ", nothing to let go of")
+
+
+def check_boot(r):
+    rc, out, err = run(["bash", os.path.join(HERE, "bs1-verify"), "--boot", r.name], 3600)
+    text = (out + err).strip().splitlines()
+    if rc == 2 and any("--boot is for" in ln for ln in text):
+        raise NA("not an ostree, ABRoot, SteamOS, sysupdate or deepin system")
+    if rc != 0:
+        raise Fail(f"bs1-verify --boot exited {rc}: {one_line(text[-1] if text else '')}")
+    return one_line(text[-1] if text else "bs1-verify --boot passed")
+
+
+def check_deployments(r):
+    b = r.baseline("deployments.txt")
+    if not os.path.exists(b):
+        raise NA("no baseline/deployments.txt (not ostree)")
+    with open(b, errors="replace") as f:
+        then = [ln for ln in f.read().splitlines() if ln.startswith("rpm-ostree ")]
+    rc, out, err = run([sys.executable, "-B", os.path.join(HERE, "bs1-ostree"), "rpm-ostree"])
+    if rc != 0:
+        raise Fail(f"bs1-ostree rpm-ostree exited {rc}: {one_line(err)}")
+    now = [ln for ln in out.splitlines() if ln.startswith("rpm-ostree ")]
+    if now != then:
+        gone = [x for x in then if x not in now]
+        new = [x for x in now if x not in then]
+        raise Fail(f"rpm-ostree's deployments differ: gone {one_line(gone, 120) if gone else 'none'}; new {one_line(new, 120) if new else 'none'}")
+    return f"{len(now)} rpm-ostree lines, the baseline's"
+
+
+def check_pve(r):
+    if not shutil.which("proxmox-boot-tool") and not os.path.exists(at("/usr/bin/pveversion")):
+        raise NA("not Proxmox VE (no proxmox-boot-tool)")
+    bad = []
+    rc, out, err = run(["proxmox-boot-tool", "status"])
+    if rc != 0 or not re.search(r"\b[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}\b", out):
+        bad.append(f"proxmox-boot-tool status lists no ESP (exit {rc}: {one_line(err or out, 120)})")
+    for u in ("pve-cluster", "pveproxy"):
+        rc, out, _ = run(["systemctl", "is-active", u], 60)
+        if out.strip() != "active":
+            bad.append(f"{u} is {out.strip() or 'unknown'}")
+    if not os.path.ismount(at("/etc/pve")):
+        bad.append("/etc/pve isn't mounted")
+    k = at("/root/.ssh/authorized_keys")
+    if os.path.islink(k) and not os.path.exists(k):
+        bad.append(f"root's authorized_keys links to {os.readlink(k)}, which isn't there")
+    elif not os.path.exists(k):
+        bad.append("root has no authorized_keys")
+    if bad:
+        raise Fail("; ".join(bad))
+    return "ESP listed; pve-cluster, pveproxy active; /etc/pve mounted; authorized_keys resolves"
+
+
+def sha256_file(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_zbm_bes(r):
+    ds = ((r.storage.get("zfs") or {}).get("tools") or {}).get("datasets") or []
+    bes = sorted(d["name"] for d in ds if d.get("name") and d.get("type") == "filesystem" and d.get("mountpoint") == "/")
+    if not bes:
+        raise NA("layout.json has no ZFS boot environment (no dataset at /)")
+    rc, out, err = run(["zfs", "list", "-H", "-o", "name", "-t", "filesystem"])
+    if rc != 0:
+        raise Fail(f"zfs list exited {rc}: {one_line(err)}")
+    have = set(out.split())
+    gone = [b for b in bes if b not in have]
+    row = r.manifest_row("etc/hostid")
+    p = at("/etc/hostid")
+    try:
+        now = sha256_file(p)
+    except OSError:
+        now = None
+    bad = [f"no boot environment {b}" for b in gone]
+    if row is None and now is not None:
+        bad.append("/etc/hostid is there, and wasn't in the backup")
+    elif row is not None and (len(row) < 7 or row[6] != now):
+        bad.append(f"/etc/hostid's SHA-256 is {now or 'none (no file)'}, the baseline's {row[6] if len(row) > 6 else '?'}")
+    if bad:
+        raise Fail("; ".join(bad))
+    return f"boot environments {' '.join(bes)}; /etc/hostid {'the baseline' if row else 'absent, as in the baseline'}"
+
+
+SNAP = re.compile(r"^\.snapshots/(\d+)/info\.xml\t")
+
+
+def check_snapper(r):
+    if not shutil.which("snapper"):
+        raise NA("no snapper")
+    then = set()
+    try:
+        with open(r.baseline("manifest.tsv"), errors="replace") as f:
+            for line in f:
+                m = SNAP.match(line)
+                if m:
+                    then.add(int(m.group(1)))
+    except OSError:
+        raise Fail("no baseline/manifest.tsv")
+    rc, out, err = run(["snapper", "--no-dbus", "-c", "root", "list"])
+    if rc != 0:
+        if not then and "Unknown config" in (out + err):
+            raise NA("no snapper config root, and the baseline had no snapshot")
+        raise Fail(f"snapper list exited {rc}: {one_line(err or out)}")
+    now = set()
+    for line in out.splitlines():
+        m = re.match(r"^\s*(\d+)[\s*+\-]*[|│]", line)
+        if m and int(m.group(1)) != 0:
+            now.add(int(m.group(1)))
+    gone = sorted(then - now)
+    if gone:
+        raise Fail(f"snapper lists {len(now)} snapshots; the baseline's {' '.join(map(str, gone))} aren't there")
+    return f"{len(then)} baseline snapshots there ({len(now)} listed)"
+
+
+def btrfs_fs(r):
+    fs = [b for b in (r.storage.get("btrfs") or []) if b.get("uuid")]
+    if not fs:
+        raise NA("layout.json has no btrfs")
+    return fs
+
+
+def btrfs_mount(uuid):
+    rc, out, _ = run(["findmnt", "-rno", "TARGET", "-S", f"UUID={uuid}"], 60)
+    t = out.split("\n")[0].strip() if rc == 0 else ""
+    if not t:
+        raise Fail(f"the btrfs {uuid} isn't mounted")
+    return t.encode().decode("unicode_escape")
+
+
+def subvol_path(p):
+    p = str(p or "")
+    return p[len("<FS_TREE>/"):] if p.startswith("<FS_TREE>/") else p
+
+
+SNAPPER_SNAPSHOT = re.compile(r"(^|/)\.snapshots/\d+/snapshot$")
+
+
+def check_subvols(r):
+    n, bad = 0, []
+    for b in btrfs_fs(r):
+        want = {subvol_path(s.get("path")) for s in b.get("subvolumes") or [] if s.get("path")}
+        want = {p for p in want if not SNAPPER_SNAPSHOT.search(p)}
+        t = btrfs_mount(b["uuid"])
+        rc, out, err = run(["btrfs", "subvolume", "list", "-a", t])
+        if rc != 0:
+            raise Fail(f"btrfs subvolume list -a {t} exited {rc}: {one_line(err)}")
+        have = set()
+        for line in out.splitlines():
+            i = line.find(" path ")
+            if line.startswith("ID ") and i >= 0:
+                have.add(subvol_path(line[i + 6:]))
+        gone = sorted(want - have)
+        n += len(want)
+        bad += [f"{b['uuid']}: no {g}" for g in gone]
+    if bad:
+        raise Fail(f"{len(bad)} subvolumes missing: {one_line('; '.join(bad), 250)}")
+    return f"{n} subvolumes there"
+
+
+def check_default_subvol(r):
+    out_ = []
+    for b in btrfs_fs(r):
+        d = b.get("default_subvolume") or {}
+        want = "" if d.get("id") == 5 and not d.get("path") else subvol_path(d.get("path"))
+        t = btrfs_mount(b["uuid"])
+        rc, out, err = run(["btrfs", "subvolume", "get-default", t])
+        if rc != 0:
+            raise Fail(f"btrfs subvolume get-default {t} exited {rc}: {one_line(err)}")
+        line = out.strip()
+        if line.startswith("ID 5 ") or line == "ID 5" or "(FS_TREE)" in line:
+            have = ""
+        else:
+            i = line.find(" path ")
+            have = subvol_path(line[i + 6:]) if i >= 0 else line
+        if have != want:
+            raise Fail(f"{t}'s default subvolume is {have or 'the top level (5)'}, the source's {want or 'the top level (5)'}")
+        out_.append(f"{t}: {want or 'top level (5)'}")
+    return "; ".join(out_)
+
+
+def loader_roots():
+    """The ESP and XBOOTLDR mount points that hold loader entries or UKIs."""
+    roots = []
+    for opt in ("--print-esp-path", "--print-boot-path"):
+        rc, out, _ = run(["bootctl", opt], 60)
+        if rc == 0 and out.strip():
+            roots.append(at(out.strip().splitlines()[0]))
+    for p in ("/boot/efi", "/efi", "/boot"):
+        roots.append(at(p))
+    seen, out_ = set(), []
+    for p in roots:
+        rp = os.path.realpath(p)
+        if rp in seen or not os.path.isdir(p):
+            continue
+        if os.path.isdir(os.path.join(p, "loader")) or os.path.isdir(os.path.join(p, "EFI")):
+            seen.add(rp)
+            out_.append(p)
+    return out_
+
+
+def entries():
+    """(root, file name, {key: [values]}) for each loader entry."""
+    out = []
+    for root in loader_roots():
+        for f in sorted(glob.glob(os.path.join(root, "loader", "entries", "*.conf"))):
+            keys = {}
+            try:
+                with open(f, errors="replace") as h:
+                    for line in h:
+                        line = line.strip()
+                        if not line or line.startswith("#"):
+                            continue
+                        k, _, v = line.partition(" ")
+                        keys.setdefault(k, []).append(v.strip())
+            except OSError:
+                continue
+            out.append((root, os.path.basename(f), keys))
+    return out
+
+
+def on_part(root, path):
+    return os.path.exists(os.path.join(root, path.lstrip("/")))
+
+
+def check_boot_entries_initrd(r):
+    es = [e for e in entries() if e[2].get("initrd")]
+    if not es:
+        raise NA("no loader entry with an initrd")
+    bad = []
+    for root, name, keys in es:
+        for i in keys["initrd"]:
+            for p in i.split():
+                if not on_part(root, p):
+                    bad.append(f"{name}: {p}")
+    if bad:
+        raise Fail(f"{len(bad)} initrds missing: {one_line('; '.join(bad), 250)}")
+    return f"{len(es)} entries, every initrd there"
+
+
+def check_ukis(r):
+    ukis = []
+    for root in loader_roots():
+        ukis += [(root, f) for f in sorted(glob.glob(os.path.join(root, "EFI", "Linux", "*.efi")))]
+    if not ukis:
+        raise NA("no UKI in EFI/Linux")
+    named = set()
+    rc, out, _ = run(["bootctl", "list", "--no-pager"])
+    if rc == 0:
+        named |= set(re.findall(r"[^/\s]+\.efi", out))
+    for _, _, keys in entries():
+        for k in ("efi", "uki", "linux"):
+            for v in keys.get(k, []):
+                named.add(os.path.basename(v.split()[0]) if v.split() else "")
+    for root in loader_roots():
+        for conf in glob.glob(os.path.join(root, "limine.conf")) + glob.glob(os.path.join(root, "*", "limine.conf")):
+            try:
+                with open(conf, errors="replace") as f:
+                    named |= set(re.findall(r"[^/\s]+\.efi", f.read()))
+            except OSError:
+                pass
+    gone = [os.path.relpath(f, root) for root, f in ukis if os.path.basename(f) not in named]
+    if gone:
+        raise Fail(f"{len(gone)} UKIs have no loader entry: {one_line(' '.join(gone), 250)}")
+    return f"{len(ukis)} UKIs, each with its entry"
+
+
+def check_nixos_gen(r):
+    es = [e for e in entries() if re.match(r"nixos-generation-\d+(-specialisation-.*)?\.conf$", e[1])]
+    if not es:
+        raise NA("no nixos-generation-N.conf entry")
+    bad = []
+    for root, name, keys in es:
+        for k in ("linux", "initrd"):
+            vs = keys.get(k) or []
+            if not vs:
+                bad.append(f"{name}: no {k} line")
+            for v in vs:
+                for p in v.split():
+                    if not on_part(root, p):
+                        bad.append(f"{name}: {p}")
+    if bad:
+        raise Fail(f"{len(bad)} kernels or initrds missing: {one_line('; '.join(bad), 250)}")
+    return f"{len(es)} generations, each finds its kernel and initrd"
+
+
+def check_efibootmgr(r):
+    p = shutil.which("efibootmgr")
+    if not p:
+        raise Fail("efibootmgr isn't installed")
+    return p
+
+
+def nvram_labels():
+    v = at("/sys/firmware/efi/efivars")
+    if not os.path.isdir(v):
+        raise Fail("no efivarfs (not booted by UEFI?)")
+    if not glob.glob(os.path.join(v, "*")) and not ROOT:
+        run(["mount", "-t", "efivarfs", "efivarfs", v], 60)
+    out = {}
+    for f in glob.glob(os.path.join(v, f"Boot[0-9A-F][0-9A-F][0-9A-F][0-9A-F]-{EFI_GUID}")):
+        try:
+            with open(f, "rb") as h:
+                b = h.read()
+        except OSError:
+            continue
+        # efivarfs's 4 bytes of attributes, then EFI_LOAD_OPTION: Attributes
+        # (4), FilePathListLength (2), Description (UCS-2, NUL-ended).
+        end = 10
+        while end + 1 < len(b) and b[end:end + 2] != b"\0\0":
+            end += 2
+        out[os.path.basename(f)[4:8]] = b[10:end].decode("utf-16-le", "replace")
+    return out
+
+
+def check_nvram(r, label):
+    have = nvram_labels()
+    hits = sorted(k for k, v in have.items() if v == label)
+    if not hits:
+        raise Fail(f"no NVRAM entry \"{label}\"; entries: {one_line(', '.join(sorted(set(have.values()))), 200)}")
+    return f"Boot{','.join(hits)} \"{label}\""
+
+
+def check_recovery(r):
+    in_layout = any(e.get("file") == "/recovery" for e in r.storage.get("fstab") or [])
+    if not in_layout:
+        raise NA("no /recovery in the source's fstab")
+    bad = []
+    if not os.path.ismount(at("/recovery")):
+        bad.append("/recovery isn't mounted")
+    if not [e for e in entries() if "recovery" in e[1].lower()]:
+        bad.append("no recovery loader entry")
+    if bad:
+        raise Fail("; ".join(bad))
+    return "/recovery mounted, its loader entry there"
+
+
+def check_ro_root(r):
+    rc, out, _ = run(["findmnt", "-no", "OPTIONS", "/"], 60)
+    opts = out.strip().split("\n")[0].split(",") if rc == 0 else []
+    if "ro" not in opts and not (os.statvfs(at("/")).f_flag & os.ST_RDONLY):
+        raise Fail(f"/ is mounted {opts[0] if opts else 'read-write'}")
+    return "/ is read-only"
+
+
+def check_raw_volume(r):
+    rec = r.baseline("rawvol.txt")
+    if not os.path.exists(rec) or os.path.getsize(rec) == 0:
+        raise NA("no baseline/rawvol.txt (no raw volume)")
+    rc, out, err = run(["bash", "-c", '. "$1/bs1-common" && rawvol_same "$2" "$3"', "bs1-xcheck", HERE,
+                        os.path.join(r.dir, "layout.json"), rec], 7200)
+    lines = [ln for ln in out.splitlines() if ln.strip()]
+    if rc != 0:
+        bad = [ln for ln in lines if ln.startswith("DIFFERS")]
+        raise Fail(one_line("; ".join(bad) or err or f"rawvol_same exited {rc}", 250))
+    return f"{len(lines)} raw volumes, each the baseline's: " + one_line(" ".join(ln.split()[0] for ln in lines), 200)
+
+
+CHECKS = {
+    "luks-uuid": check_luks_uuid, "zpool": check_zpool, "zfs-keystore": check_zfs_keystore, "selinux": check_selinux,
+    "plan-fresh": lambda r: check_plan(r), "plan-rlm": lambda r: check_plan(r, "rlm"), "check-boot": check_boot,
+    "deployments": check_deployments, "pve": check_pve, "zbm-bes": check_zbm_bes, "snapper": check_snapper,
+    "subvols": check_subvols, "default-subvol": check_default_subvol, "boot-entries-initrd": check_boot_entries_initrd,
+    "ukis": check_ukis, "nixos-gen": check_nixos_gen, "efibootmgr": check_efibootmgr, "recovery": check_recovery,
+    "ro-root": check_ro_root, "raw-volume": check_raw_volume,
+}
+
+
+def usage(msg=None):
+    if msg:
+        print(f"bs1-xcheck: {msg}", file=sys.stderr)
+    print("usage: bs1-xcheck RUN [--half A|B|R] ID...", file=sys.stderr)
+    sys.exit(2)
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        sys.exit(0 if argv else 2)
+    name, rest = argv[0], argv[1:]
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$", name):
+        usage(f"\"{name}\" isn't a run's name")
+    half = None
+    if rest[:1] == ["--half"]:
+        if len(rest) < 2 or rest[1] not in ("A", "B", "R"):
+            usage("--half is A, B or R")
+        half, rest = rest[1], rest[2:]
+    if not rest:
+        usage("no id")
+    for i in rest:
+        if i not in CHECKS and not (i.startswith("nvram-entry=") and len(i) > len("nvram-entry=")):
+            usage(f"no id \"{i}\" (ids: {' '.join(IDS)} nvram-entry=LABEL)")
+    r = Run(name, half)
+    if not os.path.isdir(r.dir):
+        print(f"bs1-xcheck: no run {name} on the drive ({r.dir})", file=sys.stderr)
+        sys.exit(1)
+    failed = False
+    for i in rest:
+        try:
+            if i.startswith("nvram-entry="):
+                detail = check_nvram(r, i[len("nvram-entry="):])
+            else:
+                detail = CHECKS[i](r)
+            status = "PASS"
+        except NA as e:
+            status, detail = "NA", str(e)
+        except Fail as e:
+            status, detail = "FAIL", str(e)
+        except Exception as e:  # a check that broke is a FAIL, said as such
+            status, detail = "FAIL", f"the check broke: {type(e).__name__}: {e}"
+        failed |= status == "FAIL"
+        # The id one word, as a reader splits it: nvram-entry=Alpine%20Linux.
+        word = re.sub(r"[%\s]", lambda m: "%%%02X" % ord(m.group()), i)
+        print(f"XCHECK {word} {status} {one_line(detail) or '-'}", flush=True)
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

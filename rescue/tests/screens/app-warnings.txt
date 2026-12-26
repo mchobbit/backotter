@@ -1,0 +1,77 @@
+ BackOtter rescue                                                           Done
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+  ┌──────────────────────── What bko-holt warned of ─────────────────────────┐  
+  │ There were 3 warnings:                                                   │  
+  │   - bko-holt: warning: the disk restored onto needs the mkinitfs feature │  
+  │     nvme, which /etc/mkinitfs/mkinitfs.conf doesn't name, and this       │  
+  │     mkinitfs has no such feature: left as it is; the restored system may │  
+  │     not find its root                                                    │  
+  │   - restore boot/efi/EFI/BOOT/BOOTX64.EFI: linux.inode_flags 0x40000000  │  
+  │     not supported by the file system: Not a tty (os error 25)            │  
+  │   - linux.inode_flags 0x40000000 not supported by the file system: 28    │  
+  │     files, the first boot/efi/EFI/BOOT/BOOTX64.EFI                       │  
+  │                                                                          │  
+  │                               <  Close  >                                │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+ Arrows: line | Left/Right: sideways | Space: page | Tab: next | Enter: Close   
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+b 0;37;44
+d 0;30;47
+s 0;40
+ BackOtter rescue                                                           Done
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+  +------------------------ What bko-holt warned of -------------------------+  
+  | There were 3 warnings:                                                   |  
+  |   - bko-holt: warning: the disk restored onto needs the mkinitfs feature |  
+  |     nvme, which /etc/mkinitfs/mkinitfs.conf doesn't name, and this       |  
+  |     mkinitfs has no such feature: left as it is; the restored system may |  
+  |     not find its root                                                    |  
+  |   - restore boot/efi/EFI/BOOT/BOOTX64.EFI: linux.inode_flags 0x40000000  |  
+  |     not supported by the file system: Not a tty (os error 25)            |  
+  |   - linux.inode_flags 0x40000000 not supported by the file system: 28    |  
+  |     files, the first boot/efi/EFI/BOOT/BOOTX64.EFI                       |  
+  |                                                                          |  
+  |                               <  Close  >                                |  
+  +--------------------------------------------------------------------------+  
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+ Arrows: line | Left/Right: sideways | Space: page | Tab: next | Enter: Close   

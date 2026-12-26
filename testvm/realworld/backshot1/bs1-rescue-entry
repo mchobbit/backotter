@@ -1,0 +1,42 @@
+#!/bin/bash
+# BackShot1: bs1-to-stick's "BKO rescue" boot entry deleted, on the Linux
+# rescue stick, as `backshot1 reboot` leaves it for the restored system on a
+# testbed without STICK_SWITCH (the A100, the X13).  As root.  On g3,
+# bs1-stick-switch internal does it; on the FreeBSD stick, bs1-lane
+# rescue-entry.
+#
+# Usage: bs1-rescue-entry
+#
+# By then the entry has done its one job: BootNext named it once, the
+# firmware used that up starting the stick, and bs1-restore has pointed
+# BootNext at the restored system since.  The next boots are the internal
+# disk's whether the entry is there or not, and a finished run leaves no
+# "BKO rescue" in the firmware (user, 2026-12-16).  Only an entry described
+# exactly "BKO rescue" whose HD() node names this stick's ESP goes (bs1-efi
+# delete LABEL PARTITION), with its number in BootOrder or BootNext should
+# either have it; another of that description is kept, and said.
+# bs1-restore's BootNext stays.  The stick is found as bs1-to-stick finds
+# it.  Exit 1, saying why, when anything fails: `reboot` warns and restarts
+# anyway (the next to-stick deletes every "BKO rescue" entry before it
+# makes its own).
+
+# shellcheck disable=SC1091
+. "$(dirname "$(readlink -f "$0")")/bs1-common"
+
+LABEL="BKO rescue"      # bs1-to-stick's
+# shellcheck disable=SC2034  # die's
+STEP="the stick's boot entry"
+[[ $# -eq 0 ]] || { echo "usage: bs1-rescue-entry" >&2; exit 2; }
+[[ $OSTYPE != freebsd* ]] || die "this is the Linux stick's: the FreeBSD stick's is bs1-lane rescue-entry"
+if [[ ! -d /sys/firmware/efi ]]; then
+    say "this system wasn't booted by UEFI: no boot entry to delete"
+    exit 0
+fi
+
+find_stick
+# bs1-to-stick's ESP.
+# shellcheck disable=SC2154  # find_stick sets disk
+esp=$(lsblk -lnpo NAME,FSTYPE,LABEL "/dev/$disk" | awk '$2 == "vfat" && $3 == "ESP" { print $1; exit }')
+[[ -n $esp ]] || die "/dev/$disk has no vfat partition labelled ESP: no entry deleted"
+python3 "$HERE/bs1-efi" delete "$LABEL" "$esp" || die "the \"$LABEL\" entry for $esp may still be in the firmware (bs1-efi, above)"
+say "no \"$LABEL\" entry for the stick's ESP ($esp) is left in the firmware"

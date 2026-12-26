@@ -4,7 +4,10 @@ bko-holt, and the weekly VM reference's records (MAC_ROOT/holt-ref/PLAT.json).
 No host.  Run from the worktree: python3 -m unittest discover testvm/test2/tests.
 """
 
+import contextlib
 import datetime
+import importlib.util
+import io
 import json
 import os
 import shutil
@@ -120,6 +123,41 @@ class HoltRefCli(unittest.TestCase):
             r = self.run_(*args)
             self.assertEqual(r.returncode, 2, (args, r.stderr))
             self.assertIn("holt-ref:", r.stderr)
+
+    def ref_module(self):
+        spec = importlib.util.spec_from_file_location("holt_ref", self.TOOL)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        return m
+
+    def test_ref_guests_are_sources(self):
+        """Every REF_GUEST guest is a current HoltTest2 source of its platform (omnios58, gone
+        since omnios60 took its place, made t2 refuse run A)."""
+        m = self.ref_module()
+        self.assertEqual(m.not_sources(m.REF_GUEST.values()), {})
+        sf = keys.Specs(keys.TreeSource(WT)).get("holt")
+        for p, g in m.REF_GUEST.items():
+            self.assertEqual(sf.entry(g).get("plat"), p, g)
+        for p in m.REF_GUEST:
+            self.assertEqual(m.not_sources(m.guests_of(p, True)), {}, p)
+
+    def test_a_stale_guest_is_named(self):
+        m = self.ref_module()
+        bad = m.not_sources(["omnios58", m.REF_GUEST["freebsd"]])
+        self.assertEqual(list(bad), ["omnios58"])
+        self.assertIn("classes.json holt.sources", bad["omnios58"])
+
+    def test_run_refuses_a_stale_guest_before_run_a(self):
+        m = self.ref_module()
+        m.REF_GUEST["illumos"] = "omnios58"
+
+        def no_ref(*a, **k):
+            raise AssertionError("run A started")
+        m.Ref = no_ref
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(m.cmd_run(["illumos"]), 2)
+        self.assertIn("omnios58: not in classes.json holt.sources", err.getvalue())
 
     def test_due_reads_the_records(self):
         d = holtbuild.load(keys.TreeSource(WT))

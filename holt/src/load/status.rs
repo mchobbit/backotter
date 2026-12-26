@@ -4,9 +4,11 @@
 //! from the one before the backup: it's a mark in `RUN_DIR`, so after the rescue
 //! system reboots the stage runs again, which is harmless.
 
-use super::codes::{Problem, ProblemCode, Problems};
+use super::anew;
+use super::codes::{Note, NoteCode, Problem, ProblemCode, Problems};
 use super::commands;
 use super::layout::Layout;
+use super::snapid;
 use super::target;
 use super::{EXIT_OK, EXIT_PLAN_PROBLEMS, Options, RUN_DIR, Stage};
 use crate::json::{Obj, Value};
@@ -44,11 +46,13 @@ pub fn keys_done_here(layout: &Layout, mapping: &target::Mapping, sys: &Sys) -> 
 /// The copy marks (holt-json.md, J10), beside boot.done and never in the
 /// restored tree: restore.started is written as the restore stage begins
 /// and restore.done after its last command and its read-back, both with
-/// `restore_mark_text`.  A partition stage that runs removes both (the disks
-/// are new again).  Written in text mode too, where nothing reads them, so
-/// a --json run after a text one sees the truth; under --json the restore
-/// row is done only with restore.done, so a stopped or failed copy always
-/// runs again.
+/// `copy_mark_text`.  A partition stage that runs removes both (the disks
+/// are new again).  Written in text mode too, so a --json run after a text
+/// one sees the truth; under --json the restore row is done only with
+/// restore.done, so a stopped or failed copy always runs again.  In text
+/// mode it's not done while restore.started is this layout's on these
+/// targets and restore.done isn't (audit meta-3); without restore.started
+/// the tree decides, as before.
 pub fn restore_started_marker() -> String {
     format!("{RUN_DIR}/restore.started")
 }
@@ -60,6 +64,458 @@ pub fn restore_started_marker() -> String {
 /// close.  A partition stage that runs removes it.
 pub fn opened_marker() -> String {
     format!("{RUN_DIR}/opened")
+}
+
+/// Written as a committed boot stage begins, which removes boot.done (a
+/// boot stage run again that fails leaves the earlier run's work half
+/// redone: it isn't done, and `--through` runs it again; audit rewrite-6).
+/// The boot stage unmounts the inactive boot environments and the tree
+/// ESPs first, so the mount row counts them done while unmounted once it
+/// began (`tree_unmounted`).  Removed where boot.done is.  It holds
+/// `restore_mark_text`: while it's this layout's on these targets and
+/// there's no boot.done, the boot stage began and didn't end, and status's
+/// `next` isn't null once the tree is closed (audit list A, entry 1).
+pub fn boot_started_marker() -> String {
+    format!("{RUN_DIR}/boot.started")
+}
+
+/// Whether the session's last boot stage was this layout's on these targets,
+/// which boot.started tells (boot.done alone, an older bko-holt's, doesn't).
+fn boot_began_here(layout: &Layout, mapping: &target::Mapping, sys: &Sys) -> bool {
+    match sys.read(&boot_started_marker()) {
+        Some(t) => t == restore_mark_text(layout, mapping),
+        None => sys.exists(&boot_marker()),
+    }
+}
+
+/// `boot_began_here`, and it ended.
+fn boot_done_here(layout: &Layout, mapping: &target::Mapping, sys: &Sys) -> bool {
+    sys.exists(&boot_marker()) && boot_began_here(layout, mapping, sys)
+}
+
+/// Written with `restore_mark_text` as a committed partition, assemble or
+/// format stage begins, and removed after its last command and its
+/// settle (and the partition stage's records), before its read-back: while
+/// it's there and this layout's on these targets, the stage stopped or
+/// failed part way in this session, and its row isn't done whatever the
+/// disks show.  What these stages do after the structure the rows read is
+/// there (the protective MBR's bytes, `zpool reguid`, tune2fs, the
+/// features' read-back, btrfs's subvolumes, default, properties and
+/// quotas, keystores) is seen by nothing else, so `--through` and Try
+/// again would skip it for good (audit exec-1, exec-3).  A partition stage
+/// that runs removes the other two, and so does a stage from restore on that
+/// ended well: what they make was there (mount is refused while one of them
+/// is, `anew::unfinished_problem`).  A reboot clears them, as it does the
+/// other marks.
+pub fn unfinished_marker(s: Stage) -> String {
+    format!("{RUN_DIR}/{}.unfinished", s.name())
+}
+
+/// Whether STAGE's unfinished mark is this layout's on these targets.
+pub(crate) fn unfinished_here(
+    s: Stage,
+    layout: &Layout,
+    mapping: &target::Mapping,
+    sys: &Sys,
+) -> bool {
+    if s == Stage::Assemble {
+        return assemble_began(layout, mapping, sys).is_some();
+    }
+    sys.read(&unfinished_marker(s))
+        .is_some_and(|t| t == restore_mark_text(layout, mapping))
+}
+
+/// How things were as an assemble stage began that hasn't ended, in its
+/// first attempt: what of all that it makes was open (`commands::Undo`'s
+/// nodes), and the members of the arrays that hold what they held when they
+/// are made again (`anew`'s `whole_arrays`).
+#[derive(Default)]
+pub(crate) struct AssembleBegan {
+    pub open: Vec<String>,
+    pub whole: Vec<String>,
+}
+
+/// What assemble.unfinished says: `restore_mark_text`, then BEGAN, a line
+/// for each.
+pub(crate) fn assemble_unfinished_text(
+    layout: &Layout,
+    mapping: &target::Mapping,
+    began: &AssembleBegan,
+) -> String {
+    let open = began.open.iter().map(|x| format!("open {x}\n"));
+    let whole = began.whole.iter().map(|x| format!("whole {x}\n"));
+    restore_mark_text(layout, mapping) + &open.chain(whole).collect::<String>()
+}
+
+/// Its BEGAN, where one is there that is this layout's on these targets.
+pub(crate) fn assemble_began(
+    layout: &Layout,
+    mapping: &target::Mapping,
+    sys: &Sys,
+) -> Option<AssembleBegan> {
+    let text = sys.read(&unfinished_marker(Stage::Assemble))?;
+    let lines = text.strip_prefix(&restore_mark_text(layout, mapping))?;
+    let mut began = AssembleBegan::default();
+    for line in lines.lines() {
+        match line.split_once(' ')? {
+            ("open", x) => began.open.push(x.into()),
+            ("whole", x) => began.whole.push(x.into()),
+            _ => return None,
+        }
+    }
+    Some(began)
+}
+
+/// What partition.unfinished says: `restore_mark_text`, then a `disk`
+/// line for each target in SYSTEM, with its size and kernel identity as
+/// its partition record names them (`target::kernel_size`,
+/// `target::kernel_identity`).  The
+/// kernel name alone could be another disk's by the rerun (one unplugged
+/// and another, used, come up under its name), which would be wiped
+/// without --erase (audit exec-3, Batch 6 concern 2).
+pub(crate) fn partition_unfinished_text(
+    layout: &Layout,
+    mapping: &target::Mapping,
+    system: &target::System,
+    sys: &Sys,
+) -> String {
+    let mut s = restore_mark_text(layout, mapping);
+    for (_, tgt) in &mapping.pairs {
+        if let Some(t) = system.disk(tgt) {
+            s += &format!("{}\n", unfinished_disk_line(t, sys));
+        }
+    }
+    s
+}
+
+/// Target T's `disk` line in partition.unfinished.
+fn unfinished_disk_line(t: &target::TargetDisk, sys: &Sys) -> String {
+    let (serial, wwid) = target::kernel_identity(sys, t);
+    format!(
+        "disk {} size={} serial={serial} wwid={wwid}",
+        t.b.name,
+        target::kernel_size(sys, t)
+    )
+}
+
+/// Whether partition.unfinished is LAYOUT's and names source disk SRC on
+/// target T, with T's size and kernel identity as they are now: this
+/// session's partition stage began on T for it (the erase gate let it
+/// through then) and didn't end.
+pub(crate) fn partition_unfinished_on(
+    layout: &Layout,
+    src: &str,
+    t: &target::TargetDisk,
+    sys: &Sys,
+) -> bool {
+    let head = format!(
+        "layout {} {}",
+        layout.hostname(),
+        layout.str_at(&["generated"]).unwrap_or("-")
+    );
+    let pair = format!("target {src} {}", t.b.name);
+    let disk = unfinished_disk_line(t, sys);
+    sys.read(&unfinished_marker(Stage::Partition))
+        .is_some_and(|text| {
+            let mut l = text.lines();
+            l.next() == Some(head.as_str()) && {
+                let rest: Vec<&str> = l.collect();
+                rest.contains(&pair.as_str()) && rest.contains(&disk.as_str())
+            }
+        })
+}
+
+/// `disk_marks` written as a copy begins, with the snapshot it is of
+/// (`SNAPSHOT_LINE`), and again as it ends (`WHOLE`), and gone as
+/// restore.started is, but only from the disks made anew: that one is the
+/// session's last copy's alone, which may be onto other disks
+/// (`copied_onto`).
+pub(crate) const COPIED: &str = "copied";
+
+/// A line of a disk's mark: another disk was there with its size, serial and
+/// WWID as it was written.
+const TWIN: &str = "twin";
+
+/// Where a disk's marks are (layload.md, "The marks"): each a file in
+/// `RUN_DIR/WHAT` named by a hash of the disk's size, serial and WWID, as a
+/// disk that came loose may be back under another name, and by its name:
+/// some USB bridges give every disk the same serial, and then, as with none,
+/// the name is all that tells one from another.
+struct DiskFiles {
+    dir: String,
+    hash: String,
+    name: String,
+    /// The disk has a serial or a WWID.
+    known: bool,
+    /// Another disk that is there has the same.
+    twin: bool,
+}
+
+/// What tells target T from other disks, whatever its name, and whether that
+/// does: not where it has no serial and no WWID, or another of SYSTEM's disks
+/// has the same.
+pub(crate) fn disk_identity(
+    t: &target::TargetDisk,
+    system: &target::System,
+    sys: &Sys,
+) -> (String, bool) {
+    let files = DiskFiles::of("", t, system, sys);
+    let (serial, wwid) = target::kernel_identity(sys, t);
+    let size = target::kernel_size(sys, t);
+    (
+        format!("size={size} serial={serial} wwid={wwid}"),
+        files.known && !files.twin,
+    )
+}
+
+impl DiskFiles {
+    /// Target T's marks WHAT, T one of SYSTEM's disks.
+    fn of(what: &str, t: &target::TargetDisk, system: &target::System, sys: &Sys) -> Self {
+        let id = |t| (target::kernel_size(sys, t), target::kernel_identity(sys, t));
+        let (size, (serial, wwid)) = id(t);
+        let known = !(serial.is_empty() && wwid.is_empty());
+        let mut others = system.disks.iter().filter(|o| o.b.name != t.b.name);
+        Self {
+            dir: format!("{RUN_DIR}/{what}"),
+            hash: crate::bytes::sha256_hex(format!("{size}\n{serial}\n{wwid}").as_bytes()),
+            name: t.b.name.clone(),
+            known,
+            twin: known && others.any(|o| id(o) == id(t)),
+        }
+    }
+
+    /// The one by the name the disk has now.
+    fn own(&self) -> String {
+        format!("{}/{}-{}", self.dir, self.hash, self.name)
+    }
+
+    /// The disk's under other names, with what they say: none where a twin
+    /// is there, or was, whose they may be.
+    fn elsewhere(&self, sys: &Sys) -> Vec<(String, String)> {
+        if !self.known || self.twin {
+            return Vec::new();
+        }
+        let files = sys.list(&self.dir).into_iter();
+        files
+            .filter(|f| f.starts_with(&self.hash))
+            .map(|f| format!("{}/{f}", self.dir))
+            .filter(|f| *f != self.own())
+            .filter_map(|f| sys.read(&f).map(|says| (f, says)))
+            .filter(|(_, says)| !says.lines().any(|l| l == TWIN))
+            .collect()
+    }
+}
+
+/// The mark WHAT to write for each of MAPPING's targets: its file, and what
+/// it says, the disk's own line (`unfinished_disk_line`) and SAYS.
+pub(crate) fn disk_marks(
+    what: &str,
+    says: &str,
+    mapping: &target::Mapping,
+    system: &target::System,
+    sys: &Sys,
+) -> Vec<(String, String)> {
+    let targets = mapping.pairs.iter().filter_map(|(_, t)| system.disk(t));
+    targets
+        .map(|t| {
+            let files = DiskFiles::of(what, t, system, sys);
+            let mut text = unfinished_disk_line(t, sys) + "\n";
+            if files.twin {
+                text += &format!("{TWIN}\n");
+            }
+            (files.own(), text + says)
+        })
+        .collect()
+}
+
+/// The files of the marks WHAT that MAPPING's targets have, under other
+/// names too: what goes as they get new ones.
+pub(crate) fn disk_marked(
+    what: &str,
+    mapping: &target::Mapping,
+    system: &target::System,
+    sys: &Sys,
+) -> Vec<String> {
+    let targets = mapping.pairs.iter().filter_map(|(_, t)| system.disk(t));
+    targets
+        .flat_map(|t| {
+            let files = DiskFiles::of(what, t, system, sys);
+            let others = files.elsewhere(sys).into_iter().map(|(f, _)| f);
+            others.chain([files.own()]).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// What target T's mark WHAT says, and whether that is surely about T: not
+/// where two disks have its serial and WWID, or had as it was written.
+pub(crate) fn disk_says(
+    what: &str,
+    t: &target::TargetDisk,
+    system: &target::System,
+    sys: &Sys,
+) -> Option<(String, bool)> {
+    let files = DiskFiles::of(what, t, system, sys);
+    if let Some(says) = sys.read(&files.own()) {
+        let sure = !files.twin && !says.lines().any(|l| l == TWIN);
+        return Some((says, sure));
+    }
+    let mut others = files.elsewhere(sys).into_iter();
+    let (_, says) = others.next()?;
+    others.next().is_none().then_some((says, true))
+}
+
+/// Haiku's restart mark (RT14): Haiku publishes a new table's partitions
+/// only at boot, so a stage after partition can't run in the boot the
+/// table was written in.  A committed partition stage on such a system
+/// writes it as it begins and again at its end: `restore_mark_text`, a
+/// `boot_id ID` line (this boot's identity, `crate::sys::boot_id`: not the
+/// clock's, which can be set), and at the end a `heads TGT SHA` line for
+/// each target (`target::partition_heads`: what its partitions begin with,
+/// which only format changes).  Any later stage of a committed run is
+/// refused while it names this boot (`partitioned_this_boot`: exit 6,
+/// `restart_needed`), whatever the run's shape (`--only`, `--through` with
+/// partition skipped), and while it names no boot that can be told from
+/// this one (an older bko-holt's `boot SECS`, by the clock: `ThisBoot::
+/// CantTell`).  After the restart the heads tie the partition record to the
+/// disk it was written on (`target::recorded_ours`).  Haiku's `RUN_DIR` is
+/// on the boot volume, so the mark lasts across boots; a partition stage
+/// that runs writes it anew, so only the latest partition stage's speaks.
+pub fn restart_marker() -> String {
+    format!("{RUN_DIR}/partitioned.boot")
+}
+
+/// Written as a committed format stage begins on a system that restarts
+/// after partition (Haiku, `restart_marker`), as the restart mark is
+/// (`restart_mark_text`): `restore_mark_text` and a `boot_id ID` line (the
+/// boot format began in), and again at the stage's end with a `heads TGT
+/// SHA` line for each target (`target::partition_heads`: what format
+/// made).  From the stage's start the targets hold format's work, not what
+/// the partition stage left, so their heads no longer match the restart
+/// mark's; the boot (no restart since, so T's node is still the disk
+/// format began on) or format's end heads tie them to the disk instead
+/// (`target::recorded_ours`).  A partition stage that runs removes it.
+pub fn format_began_marker() -> String {
+    format!("{RUN_DIR}/format.began")
+}
+
+/// Whether a mark names this boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThisBoot {
+    /// Its `boot_id` is this boot's.
+    Yes,
+    /// No mark, or its `boot_id` is another boot's.
+    No,
+    /// A mark with no `boot_id`: an older bko-holt's, whose `boot SECS`
+    /// came from the clock, so nothing tells whether a restart came since;
+    /// or one whose `boot_id` is no identity (a torn or edited mark).
+    CantTell,
+}
+
+/// The restart mark's text (`restart_marker`): `restore_mark_text`, the
+/// boot BOOT, and HEADS, (target, `target::partition_heads`) each.  With
+/// CLOCK_BOOT (`crate::sys::clock_boot_time`) also a `boot SECS` line, for
+/// an older bko-holt that reads the mark (the stick re-flashed, or the
+/// binary swapped, while `RUN_DIR` stays): it knows no `boot_id`, and with
+/// no `boot` line it would take the mark for another boot's and format
+/// before the restart.  This bko-holt never reads `boot SECS`
+/// (`names_boot` goes by `boot_id` alone).
+pub(crate) fn restart_mark_text(
+    layout: &Layout,
+    mapping: &target::Mapping,
+    boot: &crate::sys::BootId,
+    clock_boot: Option<std::time::SystemTime>,
+    heads: &[(String, String)],
+) -> String {
+    let mut s = restore_mark_text(layout, mapping);
+    s += &format!("boot_id {}\n", boot.as_str());
+    if let Some(secs) = clock_boot.and_then(|b| b.duration_since(std::time::UNIX_EPOCH).ok()) {
+        s += &format!("boot {}\n", secs.as_secs());
+    }
+    for (t, h) in heads {
+        s += &format!("heads {t} {h}\n");
+    }
+    s
+}
+
+/// Whether the restart mark says a partition stage ran in the boot BOOT
+/// (`ThisBoot`; no mark: `No`).  Any layout's: a table written in this boot
+/// is unseen until a restart, whichever restore wrote it.
+pub fn partitioned_this_boot(sys: &Sys, boot: &crate::sys::BootId) -> ThisBoot {
+    sys.read(&restart_marker())
+        .map_or(ThisBoot::No, |t| names_boot(&t, boot))
+}
+
+/// Whether a mark's TEXT names the boot BOOT: by its `boot_id` line, or
+/// `CantTell` with none (an older mark's `boot SECS`, the clock's) or one
+/// that is no identity (a torn or edited mark: nothing says which boot).
+fn names_boot(text: &str, boot: &crate::sys::BootId) -> ThisBoot {
+    let mut ids = text.lines().filter_map(|l| l.strip_prefix("boot_id "));
+    match ids.next().and_then(|id| crate::sys::BootId::parse(id.trim())) {
+        None => ThisBoot::CantTell,
+        Some(id) if id == *boot => ThisBoot::Yes,
+        Some(_) => ThisBoot::No,
+    }
+}
+
+/// The `heads` the mark at MARKER gives target TGT, when it is LAYOUT's
+/// and names source disk SRC on TGT.
+fn mark_heads(marker: &str, layout: &Layout, src: &str, tgt: &str, sys: &Sys) -> Option<String> {
+    let text = sys.read(marker)?;
+    if !names_pair(&text, layout, src, tgt) {
+        return None;
+    }
+    let want = format!("heads {tgt} ");
+    text.lines()
+        .find_map(|l| l.strip_prefix(want.as_str()).map(|h| h.trim().to_string()))
+}
+
+/// The `heads` the restart mark gives target TGT (what the partition stage
+/// left), when the mark is LAYOUT's and names source disk SRC on TGT.
+pub(crate) fn recorded_heads(layout: &Layout, src: &str, tgt: &str, sys: &Sys) -> Option<String> {
+    mark_heads(&restart_marker(), layout, src, tgt, sys)
+}
+
+/// The `heads` format.began gives target TGT (what a format stage of
+/// LAYOUT, SRC on TGT, made by its end).
+pub(crate) fn format_made_heads(
+    layout: &Layout,
+    src: &str,
+    tgt: &str,
+    sys: &Sys,
+) -> Option<String> {
+    mark_heads(&format_began_marker(), layout, src, tgt, sys)
+}
+
+/// Whether format.began is LAYOUT's, names source disk SRC on TGT, and
+/// names the boot BOOT by its identity: a format stage onto TGT began in
+/// this boot, so with no restart since TGT's node is still that disk.  An
+/// older format.began (`boot SECS`, the clock's: `ThisBoot::CantTell`), or
+/// no BOOT, says nothing of the disk: false.
+pub(crate) fn format_began_this_boot(
+    layout: &Layout,
+    src: &str,
+    tgt: &str,
+    sys: &Sys,
+    boot: Option<&crate::sys::BootId>,
+) -> bool {
+    boot.is_some_and(|b| {
+        sys.read(&format_began_marker()).is_some_and(|t| {
+            names_pair(&t, layout, src, tgt) && names_boot(&t, b) == ThisBoot::Yes
+        })
+    })
+}
+
+/// Whether a mark's TEXT (`restore_mark_text` first) is LAYOUT's and has
+/// SRC's target line naming TGT.
+fn names_pair(text: &str, layout: &Layout, src: &str, tgt: &str) -> bool {
+    let head = format!(
+        "layout {} {}",
+        layout.hostname(),
+        layout.str_at(&["generated"]).unwrap_or("-")
+    );
+    let pair = format!("target {src} {tgt}");
+    let mut l = text.lines();
+    l.next() == Some(head.as_str()) && l.any(|x| x == pair)
 }
 
 /// The copy's complete mark: see `restore_started_marker`.
@@ -79,6 +535,195 @@ pub fn restore_mark_text(layout: &Layout, mapping: &target::Mapping) -> String {
         s += &format!("target {src} {tgt}\n");
     }
     s
+}
+
+/// The copy marks' last line: the snapshot copied (`copying`).  An older
+/// bko-holt's marks have none.
+const SNAPSHOT_LINE: &str = "snapshot ";
+
+/// `COPIED`'s last line once the copy is whole.
+const WHOLE: &str = "whole";
+
+/// What restore.started and restore.done hold: `restore_mark_text`, and
+/// SNAP, which snapshot the disks are filled from (`other_snapshot`).
+pub fn copy_mark_text(layout: &Layout, mapping: &target::Mapping, snap: Option<&str>) -> String {
+    let mark = restore_mark_text(layout, mapping);
+    snap.map_or_else(|| mark.clone(), |s| format!("{mark}{SNAPSHOT_LINE}{s}\n"))
+}
+
+/// What a copy of SNAP writes as it begins, or ends (ENDED): restore.started
+/// or restore.done, and each target's `COPIED`.
+pub(crate) fn marks_of_copy(
+    ended: bool,
+    layout: &Layout,
+    mapping: &target::Mapping,
+    system: &target::System,
+    snap: Option<&str>,
+    sys: &Sys,
+) -> Vec<(String, String)> {
+    let mut of = snap.map_or_else(String::new, |s| format!("{SNAPSHOT_LINE}{s}\n"));
+    let mut path = restore_started_marker();
+    if ended {
+        of += &format!("{WHOLE}\n");
+        path = restore_done_marker();
+    }
+    let mut marks = disk_marks(COPIED, &of, mapping, system, sys);
+    marks.insert(0, (path, copy_mark_text(layout, mapping, snap)));
+    marks
+}
+
+/// Whether a copy onto one of these targets began in this session and didn't
+/// end, whichever disk the session's last was onto.
+fn copy_stopped(mapping: &target::Mapping, system: &target::System, sys: &Sys) -> bool {
+    let mut targets = mapping.pairs.iter().filter_map(|(_, t)| system.disk(t));
+    targets.any(|t| {
+        disk_says(COPIED, t, system, sys).is_some_and(|(x, _)| !x.lines().any(|l| l == WHOLE))
+    })
+}
+
+/// Whether the copy mark at PATH is this layout's on these targets,
+/// whichever snapshot it names.
+pub(crate) fn copy_marked(
+    path: &str,
+    layout: &Layout,
+    mapping: &target::Mapping,
+    sys: &Sys,
+) -> bool {
+    sys.read(path).is_some_and(|t| {
+        t.strip_prefix(restore_mark_text(layout, mapping).as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(SNAPSHOT_LINE))
+    })
+}
+
+/// --snapshot's SNAP for a message: its ID's first 8 characters.
+fn short_snapshot(snap: &str) -> String {
+    let id = snap.split(':').next().unwrap_or_default();
+    if id.len() > 8 && snapid::is_id(id) {
+        format!("{}{}", &id[..8], &snap[id.len()..])
+    } else {
+        snap.to_string()
+    }
+}
+
+/// OPTS's snapshot for a message: a word with the ID it has now.
+fn given_snapshot(opts: &Options, sys: &Sys) -> String {
+    let given = short_snapshot(&opts.snapshot);
+    match snapid::named(opts, sys) {
+        Ok(s) if s != opts.snapshot => format!("{given} ({})", short_snapshot(&s)),
+        _ => given,
+    }
+}
+
+/// The snapshot this session's copy onto target TGT is of, whatever
+/// layout's: each backup of a machine has a layout of its own.  From the
+/// disk's own mark (`COPIED`), as restore.started is the session's last
+/// copy's alone; and whether that is surely this disk's (`disk_says`).
+/// None: no copy began on it, or its mark names none.
+pub(crate) fn copied_onto(tgt: &str, system: &target::System, sys: &Sys) -> Option<(String, bool)> {
+    let (text, sure) = disk_says(COPIED, system.disk(tgt)?, system, sys)?;
+    let snap = text.lines().find_map(|l| l.strip_prefix(SNAPSHOT_LINE))?;
+    Some((snap.to_string(), sure))
+}
+
+/// `copied_onto` of the first of these targets that has one.
+pub(crate) fn copied_snapshot(
+    mapping: &target::Mapping,
+    system: &target::System,
+    sys: &Sys,
+) -> Option<(String, bool)> {
+    let mut targets = mapping.pairs.iter().map(|(_, t)| t);
+    targets.find_map(|t| copied_onto(t, system, sys))
+}
+
+/// `copied_onto` target TGT, when OPTS restore another: a copy deletes
+/// nothing, so one over it would leave both backups' files there, and it
+/// isn't this one's either.  Without --repo OPTS name none.
+fn other_onto(
+    tgt: &str,
+    system: &target::System,
+    opts: &Options,
+    sys: &Sys,
+) -> Option<(String, bool)> {
+    opts.repo.as_ref()?;
+    copied_onto(tgt, system, sys).filter(|(s, _)| snapid::same(s, opts, sys) == snapid::Same::No)
+}
+
+/// `other_onto` of the first of these targets that has one.
+pub(crate) fn other_snapshot(
+    mapping: &target::Mapping,
+    system: &target::System,
+    opts: &Options,
+    sys: &Sys,
+) -> Option<(String, bool)> {
+    let mut targets = mapping.pairs.iter().map(|(_, t)| t);
+    targets.find_map(|t| other_onto(t, system, opts, sys))
+}
+
+/// `other_onto`'s snapshot SNAP for a message: which, where it is SURE.
+fn of_other(snap: &str, sure: bool) -> String {
+    if sure {
+        format!("of snapshot {}", short_snapshot(snap))
+    } else {
+        "of another backup, going by its name (another disk has its serial number)".into()
+    }
+}
+
+/// `copied_snapshot`, when nothing says whether it is the one OPTS restore,
+/// for which it counts: what to say.
+fn unsure_snapshot(
+    mapping: &target::Mapping,
+    system: &target::System,
+    opts: &Options,
+    sys: &Sys,
+) -> Option<String> {
+    opts.repo.as_ref()?;
+    let (there, _) = copied_snapshot(mapping, system, sys)?;
+    let snapid::Same::Unknown(why) = snapid::same(&there, opts, sys) else {
+        return None;
+    };
+    Some(format!(
+        "this session's copy there is of snapshot {}, and whether {} is that one isn't known ({why})",
+        short_snapshot(&there),
+        short_snapshot(&opts.snapshot)
+    ))
+}
+
+/// The snapshot a copy with OPTS that begins now is of, for the copy marks,
+/// and what to say where a later run can't tell another from it.  Its ID;
+/// where the archiver doesn't say, what the marks there name, as it counts
+/// as that one (`snapshot_note` says so), else --snapshot's word.  None
+/// without --repo: the copy is made by hand.
+pub(crate) fn copying(
+    mapping: &target::Mapping,
+    system: &target::System,
+    opts: &Options,
+    sys: &Sys,
+) -> (Option<String>, Option<String>) {
+    if opts.repo.is_none() {
+        return (None, None);
+    }
+    let named = snapid::named(opts, sys);
+    let there = || copied_snapshot(mapping, system, sys).map(|(snap, _)| snap);
+    let why = match named.or_else(|why| there().ok_or(why)) {
+        Ok(snap) => return (Some(snap), None),
+        Err(why) => why,
+    };
+    let snap = opts.snapshot.clone();
+    let said = format!(
+        "WARNING: which snapshot {snap} is isn't known ({why}), so a later run can't tell another backup from it; {}",
+        erase_first(mapping, system)
+    );
+    (Some(snap), Some(said))
+}
+
+/// How another backup goes onto MAPPING's targets after one.
+fn erase_first(mapping: &target::Mapping, system: &target::System) -> String {
+    let mut erase = String::new();
+    for (_, t) in &mapping.pairs {
+        let path = system.disk(t).map(target::TargetDisk::path);
+        erase += &format!(" --erase {}", path.unwrap_or(format!("/dev/{t}")));
+    }
+    format!("to restore another one onto the disks, wipe them first (--only partition with{erase})")
 }
 
 /// The targets restore.started names: a restore began on each in this
@@ -105,11 +750,17 @@ fn restore_started_here(layout: &Layout, sys: &Sys) -> bool {
         .is_some_and(|t| t.lines().next() == Some(want.as_str()))
 }
 
-/// Whether restore.done says this layout's copy onto these targets ran to
-/// its end in this session.
-pub(crate) fn restore_complete(layout: &Layout, mapping: &target::Mapping, sys: &Sys) -> bool {
-    sys.read(&restore_done_marker())
-        .is_some_and(|t| t == restore_mark_text(layout, mapping))
+/// Whether restore.done says this layout's copy onto these targets, of the
+/// snapshot OPTS name, ran to its end in this session.
+pub(crate) fn restore_complete(
+    layout: &Layout,
+    mapping: &target::Mapping,
+    system: &target::System,
+    opts: &Options,
+    sys: &Sys,
+) -> bool {
+    copy_marked(&restore_done_marker(), layout, mapping, sys)
+        && other_snapshot(mapping, system, opts, sys).is_none()
 }
 
 /// The file a container's temporary key is in (`KeyAsk`'s `temporary`: the
@@ -226,7 +877,7 @@ fn tally(ok: usize, total: usize) -> State {
 /// once mount had run, format read as not done, /dev/sd1a or a softraid
 /// volume's 739d98841b65e745.a (/dev/sd3a) unreadable.  There it's the raw
 /// device (/dev/rsd3a), which reads the same; `open_dev` sizes it.
-fn read_path(sys: &Sys, fam: Option<Family>, node: &str) -> String {
+pub(crate) fn read_path(sys: &Sys, fam: Option<Family>, node: &str) -> String {
     let p = crate::other::node_path(sys, node);
     match fam {
         Some(Family::OpenBsd) if p.starts_with("/dev/") => p.replacen("/dev/", "/dev/r", 1),
@@ -241,6 +892,20 @@ pub(crate) fn kind_at(sys: &Sys, fam: Option<Family>, node: &str) -> Option<Stri
         .into_iter()
         .next()
         .map(|c| c.kind)
+}
+
+/// Whether a crypt dm device of LAYOUT sits on the source device SRC,
+/// straight or through others (dm-integrity under LUKS2's).
+pub(crate) fn crypt_over(layout: &Layout, src: &str, depth: usize) -> bool {
+    layout.arr(&["storage", "dm_devices"]).iter().any(|d| {
+        let Some(n) = d.get("name").and_then(Value::as_str) else {
+            return false;
+        };
+        let under = layout.slaves(n);
+        under.iter().any(|x| x == src)
+            && (d.at(&["dm", "target"]).and_then(Value::as_str) == Some("crypt")
+                || (depth < 8 && crypt_over(layout, n, depth + 1)))
+    })
 }
 
 /// The UUID of what's on a device node, read from the device.
@@ -307,14 +972,48 @@ pub(crate) struct Reading<'a> {
     pub built: commands::Built,
     /// The layout's pools imported from the target disks.
     pub imported: Vec<String>,
+    /// What else of the layout is open there now: its name on the source
+    /// and its node.
+    pub containers: Vec<(String, String)>,
     /// What assemble makes is there on the targets but not all open
     /// (assemble's row not done), and the open stage can open it: every
     /// target's table is the layout's and every partition the layout gives
     /// an identifier carries it (J14).
     pub openable: bool,
+    /// The stages before close whose unfinished mark is this layout's on
+    /// these targets (`unfinished_here`): this session's assemble or
+    /// format stage began and didn't end.  `next_stage` names the first
+    /// even once close's row reads done.
+    pub unfinished: Vec<Stage>,
+    /// This session's restore of the layout onto these targets didn't
+    /// reach the end of its boot stage, by its marks
+    /// (`restore_left_unfinished`): `next_stage` names the first of
+    /// mount, restore and boot not done even once close's row reads done.
+    pub left_unfinished: bool,
+    /// A target's raw device (a partition, or a disk with no table)
+    /// carries its md, LUKS, LVM or ZFS label with the layout's
+    /// identifier, as close's row reads them: an assemble stage made it
+    /// (the partition stage zeroes what was there), in this session or an
+    /// earlier one, ended or not.  Assemble can't make it again over that
+    /// (`next_stage`, audit review P-3's residual).  Not once a copy began
+    /// in this session (restore.started, any), as close's note needs too
+    /// (exec.rs `closed_before_made`, P-4).
+    pub assembled_seen: bool,
 }
 
 pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<'a> {
+    read_as(given, opts, sys, true)
+}
+
+/// As `read`; with COPY_MARKS false, the restore row is the tree's alone
+/// in text mode (the restore stage's own read-back, which comes before
+/// its restore.done: exec.rs).
+pub(crate) fn read_as<'a>(
+    given: &'a Layout,
+    opts: &Options,
+    sys: &Sys,
+    copy_marks: bool,
+) -> Reading<'a> {
     // The disks hold what --fit-largest made of the layout, so that's the
     // one every row is read against (target::prepare, fit.rs).
     let target::Prepared {
@@ -335,7 +1034,7 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
         };
         // A disk with no table has nothing to check, unless it's named with
         // --erase: then the stage that wipes it is done only by its record.
-        if d.table.is_none() && !target::is_erased(opts, t) {
+        if d.table.is_none() && !target::is_erased(opts, t, sys) {
             continue;
         }
         total += 1;
@@ -345,6 +1044,12 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
         // otherwise it's the source's own disk as found.
         if target::partition_counts_done(layout, d, t, opts, sys) {
             ok += 1;
+        } else if target::partition_done(d, t)
+            && partition_unfinished_on(layout, src, t, sys)
+        {
+            why.push(format!(
+                "/dev/{tgt}: this session's partition stage on it stopped or failed before its end"
+            ));
         } else if target::unrecorded(layout, d, t, opts, sys) {
             why.push(if d.table.is_some() {
                 format!("/dev/{tgt}: the source's table, but no record that load wrote it, and --erase wipes it")
@@ -381,9 +1086,14 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
         .iter()
         .filter(|(src, _)| !built.thin_snapshots.iter().any(|l| l.src == *src))
         .collect();
+    // A node on a disk that is no target is another's, which the plan
+    // refuses (target::bystander_problems).
+    let others = target::elsewhere(opts, &system, sys, &targets, &built.made);
+    let is_others = |node: &str| others.iter().any(|e| e.node == node);
+    let is_here = |node: &str| sys.exists(&crate::other::node_path(sys, node)) && !is_others(node);
     let mut missing: Vec<String> = assembled
         .iter()
-        .filter(|(_, node)| !sys.exists(&crate::other::node_path(sys, node)))
+        .filter(|(_, node)| !is_here(node))
         .map(|(_, n)| n.clone())
         .collect();
     missing.extend(
@@ -424,6 +1134,10 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
             st = State::Partly;
         }
     }
+    if st == State::Done && unfinished_here(Stage::Assemble, layout, &mapping, sys) {
+        st = State::Partly;
+        why = "this session's assemble stage stopped or failed before its end".into();
+    }
     out.push((Stage::Assemble, st, why));
 
     // format: each filesystem's UUID on its device, and the ZFS datasets.
@@ -431,7 +1145,7 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
         .run("zfs", &["list", "-H", "-o", "name"])
         .map(|o| {
             o.lines()
-                .map(|l| l.trim().to_string())
+                .map(str::to_string)
                 .filter(|d| {
                     imported
                         .iter()
@@ -443,6 +1157,10 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
     let fam = Family::of_layout(&layout.v);
     let mut bad = vec![];
     for (node, ty, uuid) in &built.filesystems {
+        if is_others(node) {
+            bad.push(format!("{node} ({ty})"));
+            continue;
+        }
         // UFS and HAMMER2 can't be given the source's UUID: the type shows it.
         if matches!(ty.as_str(), "ufs" | "hammer2" | "befs" | "redoxfs") {
             if kind_at(sys, fam, node).as_deref() != Some(ty.as_str()) {
@@ -468,18 +1186,49 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
     } else {
         tally(total - bad.len(), total)
     };
+    let unfinished = st == State::Done && unfinished_here(Stage::Format, layout, &mapping, sys);
+    let older = st == State::Done && anew::older(layout, &mapping, &system, &built, sys).is_some();
     out.push((
         Stage::Format,
-        st,
-        if bad.is_empty() {
+        if unfinished {
+            State::Partly
+        } else if older {
+            State::NotDone
+        } else {
+            st
+        },
+        if unfinished {
+            "this session's format stage stopped or failed before its end".into()
+        } else if older {
+            "the file systems there are from before this session's partition stage".into()
+        } else if bad.is_empty() {
             String::new()
         } else {
             format!("not made yet: {}", bad.join(", "))
         },
     ));
 
-    // mount: the tree under --target.
-    let mounted: Vec<&str> = system.mounts.iter().map(|m| m.target.as_str()).collect();
+    // mount: the tree under --target.  A mount at one of its mount points
+    // that is on a disk here but on none of the targets (another restore's
+    // tree left mounted, a disk mounted there by hand) isn't the stage
+    // done for them: the stage mounts theirs over it (audit exec-2).  Nor
+    // is one that another mount hides: theirs with another restore's tree
+    // mounted over it since (audit exec-2-only).
+    let targets: Vec<String> = mapping.pairs.iter().map(|(_, t)| t.clone()).collect();
+    let mut mounted: Vec<&str> = Vec::new();
+    let mut foreign: Vec<String> = Vec::new();
+    for m in &system.mounts {
+        if built.mount_points.contains(&m.target) {
+            if crate::mounts::hidden(&system.mounts, m) {
+                continue;
+            }
+            if let Some(d) = target::foreign_disk(sys, &system, &targets, m) {
+                foreign.push(format!("{} is {d}'s", m.target));
+                continue;
+            }
+        }
+        mounted.push(m.target.as_str());
+    }
     let unmounted_all: Vec<String> = built
         .mount_points
         .iter()
@@ -492,12 +1241,29 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
     // part of the mount stage's row, which would want it run again, and
     // `zfs mount` refuses what's mounted.
     let bes_apart = fam == Some(Family::Illumos);
-    let unmounted = tree_unmounted(
-        &unmounted_all,
-        &opts.target,
-        be_dir,
-        bes_apart || sys.exists(&boot_marker()),
-    );
+    // The boot stage ran here, or began (boot.started: it unmounts the inactive
+    // boot environments and the tree ESPs first).
+    let boot_ran = boot_began_here(layout, &mapping, sys);
+    let mut unmounted = tree_unmounted(&unmounted_all, &opts.target, be_dir, bes_apart || boot_ran);
+    // openKylin's mount points its physical root lacks (load/ostree.rs
+    // `absent_mount_points`): the boot stage unmounts them too.  As the
+    // mount stage's guard: only once a restored tree is there (ostree's
+    // MARKER), so a boot.done left from an earlier load on a new target
+    // doesn't call the mount stage done.
+    if boot_ran
+        && sys.exists(&format!(
+            "{}/{}",
+            opts.target.trim_end_matches('/'),
+            super::ostree::MARKER
+        ))
+    {
+        let absent = super::ostree::absent_mount_points(layout);
+        let t = opts.target.trim_end_matches('/');
+        unmounted.retain(|p| {
+            !p.strip_prefix(t)
+                .is_some_and(|rel| absent.iter().any(|a| a == rel))
+        });
+    }
     let total = built
         .mount_points
         .iter()
@@ -508,8 +1274,14 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
         tally(total - unmounted.len(), total),
         if unmounted.is_empty() {
             String::new()
-        } else {
+        } else if foreign.is_empty() {
             format!("not mounted: {}", unmounted.join(", "))
+        } else {
+            format!(
+                "not mounted: {}; {}, which is no target",
+                unmounted.join(", "),
+                foreign.join(", ")
+            )
         },
     ));
     let tree_up = total > 0 && unmounted.is_empty();
@@ -520,15 +1292,19 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
     // On ostree, the physical root has no etc: the repository's config.  On
     // ABRoot, the present root's abimage.abr (its raw etc is the image's).
     // On Ubuntu Core, ubuntu-data's modeenv (it has no `/` of its own).
+    // On deepin, status.list on /persistent (the raw / has an etc/fstab but
+    // no os-release; load/deepin.rs).
     // On KDE Linux, @system/etc/machine-id (/ is the btrfs top level;
     // load/kdelinux.rs's MARKER, a file format doesn't make).
     // On GNOME OS, the root's etc/machine-id (no fstab; load/gnomeos.rs).
     // On SteamOS, the image's manifest.json on the rootfs at /.
     // On Tiny Hat, TINYHAT's squashfs (it has no `/` of its own).
     // On Puppy, the frugal install's initrd.gz (load/puppy.rs).
+    // On ZimaOS, p7's upper_etc (live) or p8's .log (load/zimaos.rs).
     let restored = tree_up
         && match Family::of_layout(&layout.v) {
-            None if crate::load::ostree::of(&layout.v).is_none()
+            None if crate::load::deepin::of(&layout.v).is_none()
+                && crate::load::ostree::of(&layout.v).is_none()
                 && crate::load::abroot::of(&layout.v).is_none()
                 && crate::load::snapcore::of(&layout.v).is_none()
                 && crate::load::kdelinux::of(&layout.v).is_none()
@@ -536,6 +1312,7 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
                 && crate::load::steamos::of(&layout.v).is_none()
                 && crate::load::tinyhat::of(&layout.v).is_none()
                 && crate::load::puppy::of(&layout.v).is_none()
+                && crate::load::zimaos::of(&layout.v).is_none()
                 && crate::load::easyos::of(&layout.v).is_none() =>
             {
                 sys.exists(&format!("{t}/etc/fstab")) && sys.exists(&format!("{t}/etc/os-release"))
@@ -544,7 +1321,7 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
         };
     // Not from the tree: a backup of a machine restored before holds that
     // restore's /var/log/bko-holt, so the log there says nothing about this one.
-    let booted = tree_up && sys.exists(&boot_marker());
+    let booted = tree_up && boot_done_here(layout, &mapping, sys);
     let unseen = if tree_up {
         ""
     } else {
@@ -559,12 +1336,37 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
     };
     // Under --json the tree's files aren't enough (a stopped copy has them,
     // and so has the old system on its own disk): this session's complete
-    // mark is needed too (J10).  Text mode's row is as it was.
-    if opts.json && restored && !restore_complete(layout, &mapping, sys) {
+    // mark is needed too (J10).  Text mode reads the tree, unless this
+    // session's restore stage began on these targets (restore.started,
+    // this layout's) and didn't end (no restore.done): a stage that failed
+    // after the main copy (shared snapshots, root-meta, the atimes, the
+    // thin snapshots) leaves the tree's files, and `--through` would skip
+    // it as done (audit meta-3, VM M2-T2).  Another snapshot's copy is
+    // neither mode's.
+    let marked = restored && (opts.json || copy_marks);
+    let other = marked.then(|| other_snapshot(&mapping, &system, opts, sys));
+    if let Some((snap, sure)) = other.flatten() {
+        out.push((
+            Stage::Restore,
+            State::Partly,
+            format!("this session's copy there is {}", of_other(&snap, sure)),
+        ));
+    } else if opts.json && restored && !restore_complete(layout, &mapping, &system, opts, sys) {
         out.push((
             Stage::Restore,
             State::Partly,
             "the copy didn't finish in this session".into(),
+        ));
+    } else if copy_marks
+        && restored
+        && (copy_stopped(&mapping, &system, sys)
+            || copy_marked(&restore_started_marker(), layout, &mapping, sys)
+                && !restore_complete(layout, &mapping, &system, opts, sys))
+    {
+        out.push((
+            Stage::Restore,
+            State::Partly,
+            "this session's restore stage began and didn't end".into(),
         ));
     } else if !unmade.is_empty() {
         let list = unmade.join(", ");
@@ -592,7 +1394,9 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
             } else {
                 State::Unknown
             },
-            if restored {
+            if marked {
+                unsure_snapshot(&mapping, &system, opts, sys).unwrap_or_default()
+            } else if restored {
                 String::new()
             } else {
                 unseen.into()
@@ -623,19 +1427,38 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
     // carrying the source's UUID.
     // (An OpenBSD softraid volume stays attached after close, as
     // other/softraid.rs says: its partitions don't count as open.)
+    let containers: Vec<(String, String)> = built
+        .made
+        .iter()
+        .filter(|(_, n)| !crate::other::softraid::is_volume_node(n) && is_here(n))
+        .cloned()
+        .collect();
     let open = unmounted_all.len() < built.mount_points.len()
-        || built.made.iter().any(|(_, n)| {
-            !crate::other::softraid::is_volume_node(n)
-                && sys.exists(&crate::other::node_path(sys, n))
-        })
+        || !containers.is_empty()
         || built.pools.iter().any(|p| imported.contains(p));
     // Probe whole-disk (`table: null`) and non-UUID leaves alongside
     // partitioned disks, and treat `Partition == Nothing` as satisfied for
     // `Close` once on-disk signatures match.
     let mut unsigned = vec![];
     let mut checked = 0usize;
+    // A raw device carries what assemble makes on it, with the layout's
+    // identifier: an md member's, a LUKS header's, a PV's or a pool's
+    // label.  The partition stage zeroes each partition's head and tail,
+    // so after it alone none does (`Reading::assembled_seen`).
+    let mut assembled_seen = false;
+    let mut blank = vec![];
     let illumos = fam == Some(Family::Illumos);
     let mut check_raw = |name: &str, node: String| {
+        // A replace's old device, or a spare that was in use: made as
+        // nothing, or as a spare (`Built::zfs_set_aside`).
+        if built.zfs_set_aside.iter().any(|d| d == name) {
+            return;
+        }
+        // An md member the kernel had marked faulty, left out of the
+        // create: nothing is made on it (audit cmds-1).
+        if built.md_left_out.iter().any(|d| d == name) {
+            return;
+        }
         let ty = layout
             .content(name)
             .and_then(|c| c.get("type"))
@@ -647,10 +1470,17 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
             }
             return;
         }
+        // NTFS and exFAT: the format stage leaves them empty (BackOtter
+        // makes neither), so they carry no UUID after it (audit r2stacks-2).
+        if matches!(ty, Some("ntfs" | "exfat")) {
+            return;
+        }
         if illumos && ty == Some("zfs_member") {
             checked += 1;
             if kind_at(sys, fam, &node).as_deref() != Some("zfs_member") {
                 unsigned.push(node);
+            } else {
+                assembled_seen = true;
             }
             return;
         }
@@ -667,7 +1497,21 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
         };
         checked += 1;
         if uuid_at(sys, fam, &node) != Some(want.to_ascii_lowercase()) {
-            unsigned.push(node);
+            // A LUKS container closed when the dump was made: load makes
+            // nothing on it (the plan's note, rawvol.rs `closed_luks_note`).
+            if ty == Some("crypto_LUKS") && !crypt_over(layout, name, 0) {
+                unsigned.push(format!(
+                    "{node} ({name}'s LUKS container was closed when the dump was made: load doesn't make it, and its content isn't in the backup)"
+                ));
+            } else {
+                blank.push((name.to_string(), node.clone()));
+                unsigned.push(node);
+            }
+        } else if matches!(
+            ty,
+            Some("linux_raid_member" | "crypto_LUKS" | "LVM2_member" | "zfs_member")
+        ) {
+            assembled_seen = true;
         }
     };
     for (src, tgt) in &mapping.pairs {
@@ -684,6 +1528,26 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
             check_raw(&p.name, commands::part_node(layout, d, tgt, p.number));
         }
     }
+    // An array that can do without a member: so does the open stage.
+    for a in layout.arr(&["storage", "md_arrays"]) {
+        let members = a.at(&["md", "members"]).and_then(Value::as_array);
+        let members = members
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m.get_str("device"));
+        let members: Vec<&str> = members
+            .filter(|m| !built.md_left_out.iter().any(|d| d == m))
+            .collect();
+        let without = || {
+            blank
+                .iter()
+                .filter(|(dev, _)| members.contains(&dev.as_str()))
+        };
+        let level = a.at(&["md", "level"]).and_then(Value::as_str);
+        if without().count() <= super::open::can_miss(level.unwrap_or_default(), members.len()) {
+            unsigned.retain(|n| !without().any(|(_, node)| node == n));
+        }
+    }
     let partitioned = out
         .iter()
         .find(|r| r.0 == Stage::Partition)
@@ -696,9 +1560,12 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
     let tables = mapping.pairs.iter().all(|(src, tgt)| {
         matches!((layout.disk(src), system.disk(tgt)), (Some(d), Some(t)) if target::partition_done(d, t))
     });
+    // (Not this session's own assemble stage, stopped or failed: what it
+    // made is open, not an earlier session's to open.)
     let openable = sys.privileged
         && tables
         && checked > 0
+        && !unfinished_here(Stage::Assemble, layout, &mapping, sys)
         && unsigned.is_empty()
         && out
             .iter()
@@ -723,9 +1590,16 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
         opts,
         &system,
         sys,
+        &mapping,
         &built.made,
+        &built.pools,
     ));
     problems.retain(|p| !p.contains("isn't blank"));
+    let unfinished = [Stage::Assemble, Stage::Format]
+        .into_iter()
+        .filter(|s| unfinished_here(*s, layout, &mapping, sys))
+        .collect();
+    let left_unfinished = restore_left_unfinished(layout, &mapping, &system, &out, opts, sys);
     Reading {
         rows: out,
         problems,
@@ -734,23 +1608,139 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
         layout: prepared,
         built,
         imported,
+        containers,
         openable,
+        unfinished,
+        left_unfinished,
+        assembled_seen: assembled_seen && !sys.exists(&restore_started_marker()),
     }
+}
+
+/// Whether this session's marks say its restore of LAYOUT onto these
+/// targets began and didn't reach the end of its boot stage (audit list A,
+/// entry 1).  Once the tree is closed, close's row reads done and the
+/// rows of mount, restore and boot say nothing (they read not done or
+/// unknown with nothing mounted), so only the marks can tell:
+/// - restore.started is this layout's on these targets and restore.done
+///   isn't (a restore stage that failed or stopped, then close);
+/// - boot.started is, and there's no boot.done (a boot stage that failed);
+/// - the open stage took the disks (opened, this layout's) and no boot
+///   stage ran since (a resume after a reboot that stopped before boot);
+/// - this session's load made something on a target (its record, or
+///   `anew::Left`) and the copy (restore.done) or the boot stage (boot.done)
+///   hasn't ended since: a lone `--through format`, or format alone over a
+///   restore that had finished, or a failure whose marks are gone.  But not
+///   where the boot stage ended on a copy made by hand (`anew::Left`).
+///
+/// With none of these (a reboot cleared them, or nothing of this
+/// session's is on these targets) the tree decides, as before: a
+/// `--only close` repair after a reboot, a run that ended, a loader repair
+/// that booted.  ROWS are status's so far (boot's reads nothing on a
+/// family whose boot stage has nothing to do).
+fn restore_left_unfinished(
+    layout: &Layout,
+    mapping: &target::Mapping,
+    system: &target::System,
+    rows: &[(Stage, State, String)],
+    opts: &Options,
+    sys: &Sys,
+) -> bool {
+    let mark = restore_mark_text(layout, mapping);
+    let here = |path: String| sys.read(&path).is_some_and(|t| t == mark);
+    let complete = restore_complete(layout, mapping, system, opts, sys);
+    let booted = boot_done_here(layout, mapping, sys)
+        || rows
+            .iter()
+            .any(|r| r.0 == Stage::Boot && r.1 == State::Nothing);
+    let opened = here(opened_marker());
+    let recorded = mapping.pairs.iter().any(|(src, tgt)| {
+        matches!(
+            (layout.disk(src), system.disk(tgt)),
+            (Some(d), Some(t)) if target::load_wrote(layout, d, t, sys)
+        )
+    });
+    let left = anew::left(mapping, system, sys);
+    (copy_marked(&restore_started_marker(), layout, mapping, sys) && !complete)
+        || (here(boot_started_marker()) && !booted)
+        || (opened && !booted)
+        || ((recorded && !opened || left.here) && !(complete && booted) && !left.booted)
 }
 
 /// The stage text mode names after `next:`: before close, the first one
 /// not done; once the tree's closed, close counts as the last one done,
-/// and there's none (None: "nothing; every stage is done").
-fn next_stage(rows: &[(Stage, State, String)]) -> Option<Stage> {
+/// and there's none (None: "nothing; every stage is done"), unless a
+/// stage of UNFINISHED (`Reading::unfinished`) began in this session and
+/// didn't end: then the first of them.  Close reads done once nothing is
+/// open and every filesystem's UUID is on its device, which a format
+/// stage stopped after its last mkfs leaves too (before its subvolumes,
+/// default and quotas): `next` was null and `all_done` true under a
+/// `format partly` row, and bko-rescue's Try again ended Done with
+/// nothing restored (audit Batch 6 re-check, exec-1 J1).  Else, while
+/// `left_unfinished` (`Reading::left_unfinished`: this session's restore
+/// didn't reach the end of its boot stage, by its marks), the first of
+/// mount, restore and boot not done: mount, as the tree is closed, so
+/// the copy or the boot stage runs again only once it's mounted again
+/// (audit list A, entry 1: `--only close` after a failed restore or boot
+/// stage, or a lone `--through format`, read "every stage is done").
+/// Other rows under a closed tree say nothing (mount, restore and boot
+/// read not done or unknown with nothing mounted, format and assemble
+/// partly or not done with containers closed), so they don't count.
+fn next_stage(
+    rows: &[(Stage, State, String)],
+    unfinished: &[Stage],
+    left_unfinished: bool,
+    assembled_seen: bool,
+) -> Option<Stage> {
     if rows.last().is_some_and(|r| r.1 == State::Done) {
-        return None;
+        let before_close = || rows.iter().take_while(|r| r.0 != Stage::Close);
+        let stopped = before_close()
+            .find(|r| unfinished.contains(&r.0) && !matches!(r.1, State::Done | State::Nothing))
+            .map(|r| r.0);
+        if stopped.is_some() || !left_unfinished {
+            return stopped;
+        }
+        return Some(
+            before_close()
+                .find(|r| {
+                    matches!(r.0, Stage::Mount | Stage::Restore | Stage::Boot)
+                        && !matches!(r.1, State::Done | State::Nothing)
+                })
+                .map_or(Stage::Mount, |r| r.0),
+        );
     }
-    Some(
-        rows.iter()
-            .take_while(|r| r.0 != Stage::Close)
-            .find(|r| !matches!(r.1, State::Done | State::Nothing))
-            .map_or(Stage::Close, |r| r.0),
-    )
+    let first = rows
+        .iter()
+        .take_while(|r| r.0 != Stage::Close)
+        .find(|r| !matches!(r.1, State::Done | State::Nothing))
+        .map_or(Stage::Close, |r| r.0);
+    if first == Stage::Assemble && closed_after_a_stop_in_making(rows, unfinished, assembled_seen) {
+        return Some(Stage::Partition);
+    }
+    Some(first)
+}
+
+/// After a stop or failure in assemble or format (UNFINISHED holds it), or
+/// an assemble that ran on these disks and no copy began since
+/// (ASSEMBLED_SEEN, `Reading::assembled_seen`: a `--through assemble` that
+/// ended leaves no mark), and a close that let go of everything (close's row says only
+/// "not made: ...", its word when nothing of load's is open): assemble
+/// can't make again over what it made, and close's own note (exec.rs,
+/// `closed_before_made`) says to start again with `--only partition
+/// --erase`, so `next` is partition, not assemble (audit review P-3, and
+/// its residual).  After the partition stage alone (then close) no raw
+/// device carries assemble's labels, and assemble stays next.
+fn closed_after_a_stop_in_making(
+    rows: &[(Stage, State, String)],
+    unfinished: &[Stage],
+    assembled_seen: bool,
+) -> bool {
+    (assembled_seen
+        || unfinished
+            .iter()
+            .any(|s| matches!(s, Stage::Assemble | Stage::Format)))
+        && rows.last().is_some_and(|r| {
+            r.0 == Stage::Close && r.1 == State::NotDone && r.2.starts_with("not made: ")
+        })
 }
 
 pub fn run(layout: &Layout, opts: &Options, sys: &Sys) -> (u8, String, String) {
@@ -791,7 +1781,15 @@ pub fn run(layout: &Layout, opts: &Options, sys: &Sys) -> (u8, String, String) {
             }
         );
     }
-    match next_stage(&rows) {
+    // Text mode has no Go on: with the tree closed after an unfinished
+    // restore, `next_stage`'s mount needs what assemble made opened first,
+    // which `--only open` does (audit review P-2; status_doc's `resume`
+    // says so with `opening`).
+    let next = match next_stage(&rows, &r.unfinished, r.left_unfinished, r.assembled_seen) {
+        Some(Stage::Mount) if r.openable => Some(Stage::Open),
+        n => n,
+    };
+    match next {
         None => out += "next: nothing; every stage is done\n",
         Some(s) => out += &format!("next: {}\n", s.name()),
     }
@@ -838,6 +1836,69 @@ pub(crate) fn remake_problems(
     out
 }
 
+/// Whether a run that does WOULD copies over what the disks hold: it has no
+/// partition or format stage of its own making them anew first.
+fn copies_over(would: &super::plan::WouldRun) -> bool {
+    would.restore && !would.partition && !would.remaking.contains(&Stage::Format)
+}
+
+/// Another snapshot's copy is never gone on with (`other_snapshot`), in
+/// text mode too: a run that would copy over it (`copies_over`) is refused
+/// on each target, an `other_snapshot`.  WOULD is what the run would run.
+pub(crate) fn snapshot_problems(
+    mapping: &target::Mapping,
+    system: &target::System,
+    would: &super::plan::WouldRun,
+    opts: &Options,
+    sys: &Sys,
+) -> Vec<Problem> {
+    if !copies_over(would) {
+        return Vec::new();
+    }
+    mapping
+        .pairs
+        .iter()
+        .filter_map(|(src, tgt)| Some((src, tgt, other_onto(tgt, system, opts, sys)?)))
+        .map(|(src, tgt, (snap, sure))| {
+            let (of, given) = (of_other(&snap, sure), given_snapshot(opts, sys));
+            let path = system
+                .disk(tgt)
+                .map_or_else(|| format!("/dev/{tgt}"), target::TargetDisk::path);
+            // Never named where it may be the other disk's.
+            let snap = sure.then_some(snap);
+            let that = snap.as_deref().map_or_else(String::new, |snap| {
+                let of = short_snapshot(snap);
+                format!("give --snapshot {of} to go on with that one; ")
+            });
+            let text = format!(
+                "{src} -> {path}: the copy this session's restore began on it is {of}, not {given}, and a copy deletes nothing, so files of both would be there; {that}to start again, run --only partition with --erase {path}, which wipes it first"
+            );
+            Problem::new(ProblemCode::OtherSnapshot, text)
+                .with("disk", src)
+                .with("target", tgt)
+                .with("snapshot", snap)
+                .with("given", opts.snapshot.as_str())
+        })
+        .collect()
+}
+
+/// Such a run's note where nothing says whether the copy it goes on with is
+/// of its own snapshot (`unsure_snapshot`).
+pub(crate) fn snapshot_note(
+    mapping: &target::Mapping,
+    system: &target::System,
+    would: &super::plan::WouldRun,
+    opts: &Options,
+    sys: &Sys,
+) -> Option<Note> {
+    let said = copies_over(would).then(|| unsure_snapshot(mapping, system, opts, sys))??;
+    let text = format!(
+        "WARNING: {said}, so this run takes it for that one; {}",
+        erase_first(mapping, system)
+    );
+    Some(Note::new(NoteCode::SnapshotUnchecked, text))
+}
+
 /// `load LAYOUT --only status --json` (holt-json.md, "bko-holt-status"):
 /// status's rows as a document, with the session's marks, each target's
 /// identity, the temporary keys, whether "Go on" can be offered, and
@@ -856,9 +1917,9 @@ pub fn json_run(layout: &Layout, opts: &Options, sys: &Sys) -> (u8, String, Stri
 /// The stages Go on runs, each `--only STAGE --commit`, when it opens
 /// (J14): open, then mount unless the tree is up, restore unless this
 /// session's copy is complete (its mark, COMPLETE: the row can't see a
-/// closed tree) or seen, boot unless this session's boot ran (BOOTED) or
-/// its row is done or nothing, and close.  Never assemble or format: what
-/// they made is opened.
+/// closed tree) or seen, boot unless this session's boot ran (BOOTED) on
+/// that copy or its row is done or nothing, and close.  Never assemble or
+/// format: what they made is opened.
 fn resume_stages_opening(
     rows: &[(Stage, State, String)],
     complete: bool,
@@ -869,7 +1930,7 @@ fn resume_stages_opening(
     for s in [Stage::Mount, Stage::Restore, Stage::Boot] {
         let marked = match s {
             Stage::Restore => complete,
-            Stage::Boot => booted,
+            Stage::Boot => booted && !out.contains(&Stage::Restore.name()),
             _ => false,
         };
         if !marked && !matches!(st(s), Some(State::Done | State::Nothing)) {
@@ -929,13 +1990,15 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         .filter(|(d, t)| target::load_wrote(layout, d, t, sys))
         .map(|(_, t)| t.b.name.as_str())
         .collect();
-    let booted = sys.exists(&boot_marker());
+    let booted = boot_done_here(layout, &r.mapping, sys);
     let started = restore_started_here(layout, sys);
-    let complete = restore_complete(layout, &r.mapping, sys);
+    let complete = restore_complete(layout, &r.mapping, &r.system, opts, sys);
     // This session's copy complete and its boot run (both marks; a
-    // restore's start removes them): nothing is left but close, which
-    // needs nothing opened, so Go on never opens (nor needs a key).
-    let finished = complete && booted;
+    // restore's start removes them), or its boot run on a copy made by hand:
+    // nothing is left but close, which needs nothing opened, so Go on never
+    // opens (nor needs a key).
+    let by_hand = anew::left(&r.mapping, &r.system, sys).booted;
+    let finished = complete && booted || by_hand;
 
     let stages: Vec<Value> = if ok {
         r.rows
@@ -951,7 +2014,11 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     } else {
         Vec::new()
     };
-    let mut next = if ok { next_stage(&r.rows) } else { None };
+    let mut next = if ok {
+        next_stage(&r.rows, &r.unfinished, r.left_unfinished, r.assembled_seen)
+    } else {
+        None
+    };
     if ok && finished && next.is_some() {
         next = Some(Stage::Close);
     }
@@ -974,11 +2041,16 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         !recorded.contains(&t.b.name.as_str()) && target::resumable(layout, d, t).is_ok()
     });
     let all_done = ok && next.is_none() && !(earlier_restore && !booted);
+    let there = copied_snapshot(&r.mapping, &r.system, sys);
     let marks = Obj::new()
         .set("partitioned", recorded.clone())
         .set("restore_started", started)
         .set("restore_complete", complete)
-        .set("boot", booted);
+        .set("boot", booted)
+        .set(
+            "snapshot",
+            there.as_ref().filter(|x| x.1).map(|x| x.0.as_str()),
+        );
     let targets: Vec<Value> = pairs
         .iter()
         .map(|(d, t)| {
@@ -1035,7 +2107,19 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     // Whether "Go on" is safe: only on disks this session's partition
     // stage wrote, or an earlier restore's that open takes (never the old
     // system's own disk, J19), no temporary key lost, and nothing made anew
-    // over this session's restore (J14).
+    // over this session's restore (J14), nor another snapshot copied over it.
+    if let Some((snap, sure)) = other_snapshot(&r.mapping, &r.system, opts, sys) {
+        let of = if sure {
+            let (of, given) = (short_snapshot(&snap), given_snapshot(opts, sys));
+            format!("snapshot {of}, not {given}")
+        } else {
+            "going by its name: another disk has its serial number".into()
+        };
+        why.insert(
+            0,
+            format!("the copy on these disks is of another backup ({of})"),
+        );
+    }
     if !ok {
         why.insert(0, "the disks can't all be matched to the layout".into());
     }
@@ -1059,8 +2143,11 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     // open, format's row reads the file systems as they are: not all
     // there means the first run stopped before format ended, and only
     // Start again makes them (behind containers the row can't tell until
-    // they're open; mount then fails on what's missing).
-    if opening
+    // they're open; mount then fails on what's missing).  In the session
+    // its partition stage ran in, the mark tells, whatever is there.
+    if opening && anew::left(&r.mapping, &r.system, sys).due {
+        why.push("no format stage has ended since this session's partition stage, and Go on opens what's there without making anything; start again".into());
+    } else if opening
         && matches!(assembled_row, Some(State::Nothing))
         && !matches!(row(Stage::Format), Some(State::Done | State::Nothing))
     {
@@ -1072,6 +2159,11 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
             .unwrap_or_default();
         why.push(format!("the file systems format makes aren't all there ({missing}), and Go on after a reboot opens what's there without making anything; start again"));
     }
+    // (As `resume_stages_opening` has it.)
+    let mut copies =
+        opening && !complete && !matches!(row(Stage::Restore), Some(State::Done | State::Nothing));
+    // Nobody knows whether a copy made by hand is of the backup asked for.
+    copies |= by_hand;
     if !opening {
         let mut through = opts.clone();
         through.only = None;
@@ -1089,9 +2181,23 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
             &r.built,
             || r.rows.clone(),
         );
-        for p in remake_problems(&r.mapping, &r.system, &would, sys) {
-            why.push(p.text);
+        let remake = remake_problems(&r.mapping, &r.system, &would, sys);
+        let mut kept = if remake.is_empty() {
+            super::keptwipe::problems(layout, &through, &r.system, sys, &r.mapping, &r.built, &would)
+        } else {
+            Vec::new()
+        };
+        if remake.is_empty() && kept.is_empty() {
+            kept = anew::problems(
+                layout, &through, &r.system, sys, &r.mapping, &r.built, &would,
+            );
         }
+        why.extend(remake.into_iter().chain(kept).map(|p| p.text));
+        copies |= would.copies;
+    }
+    if copies {
+        let not = anew::copy_problems(opts, &r.system, sys, &r.mapping, &r.built);
+        why.extend(not.into_iter().map(|p| p.text));
     }
     let go_on = why.is_empty();
     let runs: Vec<&str> = if !go_on {
@@ -1099,10 +2205,18 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     } else if opening {
         resume_stages_opening(&r.rows, complete, booted)
     } else {
+        // From mount with this session's copy complete (restore.done,
+        // this layout's on these targets): a boot stage that failed, then
+        // close.  The copy isn't made again; mount, boot, close, as
+        // `resume_stages_opening` skips it (audit review P-1).  Boot's own
+        // check (the restored tree's marker file) still stands, and a
+        // later assemble or format stage takes restore.done away.
+        let copied = next == Some(Stage::Mount) && complete;
         next.map_or_else(Vec::new, |n| {
             Stage::WRITING
                 .iter()
                 .filter(|s| **s >= n)
+                .filter(|s| !(copied && **s == Stage::Restore))
                 .map(|s| s.name())
                 .collect()
         })
@@ -1114,13 +2228,8 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
 
     // What of the layout is open now (as close reads it).
     let containers: Vec<Value> = r
-        .built
-        .made
+        .containers
         .iter()
-        .filter(|(_, n)| {
-            !crate::other::softraid::is_volume_node(n)
-                && sys.exists(&crate::other::node_path(sys, n))
-        })
         .map(|(src, node)| {
             Obj::new()
                 .set("source", src.as_str())
@@ -1191,6 +2300,36 @@ mod tests {
     use crate::sys::FakeRunner;
     use crate::testutil::Tree;
 
+    /// Which boot a mark names (RT14): by its `boot_id` alone; an older
+    /// mark (`boot SECS` only) or a `boot_id` that is no identity can't
+    /// tell (fail safe), and the `boot SECS` written beside `boot_id` for
+    /// an older reader changes nothing.
+    #[test]
+    fn a_mark_names_its_boot_by_its_identity() {
+        let id = |c: &str| crate::sys::BootId::parse(&c.repeat(32)).unwrap();
+        let (this, other) = (id("a"), id("b"));
+        let l = Layout::from_json(crate::json::parse(&sample::bios_mbr()).unwrap()).unwrap();
+        let m = target::Mapping {
+            pairs: vec![("vda".to_string(), "vdb".to_string())],
+            ..Default::default()
+        };
+        let clock = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let mark = restart_mark_text(&l, &m, &this, Some(clock), &[("vdb".into(), "h".into())]);
+        assert!(mark.contains(&format!("\nboot_id {}\nboot 1800000000\nheads vdb h\n", this.as_str())), "{mark}");
+        assert_eq!(names_boot(&mark, &this), ThisBoot::Yes);
+        assert_eq!(names_boot(&mark, &other), ThisBoot::No);
+        let plain = restart_mark_text(&l, &m, &this, None, &[]);
+        assert!(!plain.contains("\nboot "), "{plain}");
+        assert_eq!(names_boot(&plain, &this), ThisBoot::Yes);
+        let old = plain.replace(&format!("boot_id {}", this.as_str()), "boot 1800000000");
+        assert_eq!(names_boot(&old, &this), ThisBoot::CantTell);
+        for torn in ["boot_id ", "boot_id aaaa", "boot_id AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "boot_idx"] {
+            let t = plain.replace(&format!("boot_id {}", this.as_str()), torn);
+            assert_eq!(names_boot(&t, &this), ThisBoot::CantTell, "{torn}");
+            assert_eq!(names_boot(&t, &other), ThisBoot::CantTell, "{torn}");
+        }
+    }
+
     #[test]
     fn blank_disk_means_partition_next() {
         let t = Tree::new("load-status");
@@ -1209,6 +2348,60 @@ mod tests {
         assert!(out.contains("partition  not done"), "{out}");
         assert!(out.contains("assemble   nothing to do"), "{out}");
         assert!(out.contains("next: partition\n"), "{out}");
+    }
+
+    /// Audit review P-3: after a stop in assemble (or format) and a close
+    /// that let go of everything, close's note says `--only partition
+    /// --erase`, and `next` says partition too, not assemble (which can't
+    /// make again over what it made).  While something is still open (no
+    /// "not made" from close), or with no stop marked, `next` is as before.
+    #[test]
+    fn next_after_a_stop_in_assemble_and_close_is_partition() {
+        let row = |s: Stage, st: State, why: &str| (s, st, why.to_string());
+        let rows = |close: (State, &str)| {
+            vec![
+                row(Stage::Partition, State::Done, ""),
+                row(Stage::Assemble, State::Partly, "not there: /dev/md/1"),
+                row(Stage::Format, State::NotDone, ""),
+                row(Stage::Mount, State::NotDone, ""),
+                row(Stage::Restore, State::NotDone, ""),
+                row(Stage::Boot, State::Unknown, ""),
+                row(Stage::Close, close.0, close.1),
+            ]
+        };
+        let closed = rows((State::NotDone, "not made: /dev/vdb1, /dev/vdb2"));
+        let open = rows((State::NotDone, "still open: /dev/md/0"));
+        for u in [&[Stage::Assemble][..], &[Stage::Format][..]] {
+            assert_eq!(
+                next_stage(&closed, u, false, false),
+                Some(Stage::Partition),
+                "{u:?}"
+            );
+            assert_eq!(
+                next_stage(&open, u, false, false),
+                Some(Stage::Assemble),
+                "{u:?}"
+            );
+        }
+        assert_eq!(
+            next_stage(&closed, &[], false, false),
+            Some(Stage::Assemble)
+        );
+        // P-3's residual: an assemble that ended (no mark), then close.
+        // What it made is on the raw devices: partition, as close's note.
+        assert_eq!(
+            next_stage(&closed, &[], false, true),
+            Some(Stage::Partition)
+        );
+        assert_eq!(next_stage(&open, &[], false, true), Some(Stage::Assemble));
+        // Assemble done, format the first not done: as before.
+        let mut f = closed.clone();
+        f[1].1 = State::Done;
+        assert_eq!(
+            next_stage(&f, &[Stage::Format], false, false),
+            Some(Stage::Format)
+        );
+        assert_eq!(next_stage(&f, &[], false, true), Some(Stage::Format));
     }
 
     /// The sample layout's MBR with its root partition `root` sectors long:
@@ -1401,6 +2594,12 @@ mod tests {
         let pr = target::prepare(&l, &fit_opts(&["--fit", "vda=fill-lv"]), &s);
         let p = pr.mapping.problems.iter().find(|p| p.code == ProblemCode::FittedOtherPct).expect("fitted_other_pct");
         assert_eq!((p.str_field("flag"), p.str_field("partition")), (Some("--fit vda=fill"), Some("vda3")));
+        // Either fit changes vg0 (its PV's size; fill-lv its root LV too):
+        // load writes it at the dump's seqno (commands.rs, `restore_seqno`).
+        assert_eq!(pr.mapping.fitted_vgs, vec!["vg0".to_string()]);
+        let pr = target::prepare(&l, &fit_opts(&["--fit", "vda=fill"]), &s);
+        assert_eq!(pr.mapping.fitted_vgs, vec!["vg0".to_string()]);
+        assert!(target::prepare(&l, &fit_opts(&[]), &s).mapping.fitted_vgs.is_empty());
         // fill-lv made it: fill is told.
         let (_t, s) = at(Some(new));
         let (_, out, _) = run(&l, &fit_opts(&["--fit", "vda=fill-lv"]), &s);
@@ -1538,6 +2737,9 @@ mod tests {
             hard_use: vec![],
             boot_medium: false,
             holds_root: false,
+            use_unknown: None,
+            unread: None,
+            mounted: vec![],
         };
         let disks = vec![
             disk("vtbd0", vec![]),
@@ -1613,6 +2815,47 @@ mod tests {
         assert!(target::vdev_on_targets(&sys_linux, &["sda"], "dm-0"));
         assert!(!target::vdev_on_targets(&sys_linux, &["sda"], "dm-1"));
         assert!(!target::vdev_on_targets(&sys_linux, &["sda"], "sdaa1"));
+    }
+
+    /// ZFS allows a space at a name's end: such a dataset, there, isn't
+    /// one of those format has still to make.
+    #[test]
+    fn a_dataset_whose_name_ends_in_a_space_is_there() {
+        let t = Tree::new("load-status-zfs-space");
+        t.disk("vdb", "253:16", &[], 512)
+            .file("/sys/block/vdb/size", "33554432\n")
+            .partition("vdb", "vdb3", "253:19", 3, 2048, 65536, &[])
+            .file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        let corpus = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/corpus/debian13-zfs/src.json"
+        );
+        let json = std::fs::read_to_string(corpus)
+            .unwrap()
+            .replace("\"rpool/srv\"", "\"rpool/my srv \"");
+        let l = Layout::from_json(crate::json::parse(&json).unwrap()).unwrap();
+        let there: Vec<&str> = l
+            .arr(&["storage", "zfs", "tools", "datasets"])
+            .iter()
+            .filter_map(|d| d.get_str("name"))
+            .collect();
+        assert!(there.contains(&"rpool/my srv "), "{there:?}");
+        let zfs = FakeRunner::default()
+            .with("zpool list -H -o name,altroot", "rpool\t/mnt/bko-target\n")
+            .with(
+                "zpool status -P",
+                "  pool: rpool\nconfig:\n\trpool  ONLINE\n\t  /dev/vdb3  ONLINE\n",
+            )
+            .with("zfs list -H -o name", &(there.join("\n") + "\n"));
+        let s = Sys::new(t.root(), Box::new(zfs), true);
+        let args = ["l.json".into(), "--map".into(), "vda=vdb".into()];
+        let Ok(Parsed::Run(o)) = parse_args(&args) else {
+            unreachable!()
+        };
+        let (rows, _) = rows(&l, &o, &s);
+        let format = rows.iter().find(|r| r.0 == Stage::Format).unwrap();
+        assert_eq!(format.2, "not made yet: /dev/vdb1 (ext4), /dev/vdb2 (swap)");
     }
 
     /// tn6-3: the boot stage unmounts the inactive BEs it restored; after
@@ -1919,7 +3162,9 @@ mod tests {
             m.get_arr("partitioned").is_some()
                 && m.get_bool("restore_started").is_some()
                 && m.get_bool("restore_complete").is_some()
-                && m.get_bool("boot").is_some(),
+                && m.get_bool("boot").is_some()
+                && m.get("snapshot")
+                    .is_some_and(|x| x.is_null() || x.as_str().is_some()),
             "{m:?}"
         );
         for t in v.arr_at(&["targets"]) {
@@ -2026,7 +3271,7 @@ mod tests {
         assert_eq!(v.get_str("next"), Some("partition"));
         assert_eq!(
             v.at(&["marks"]).unwrap().compact(),
-            r#"{"partitioned":[],"restore_started":false,"restore_complete":false,"boot":false}"#
+            r#"{"partitioned":[],"restore_started":false,"restore_complete":false,"boot":false,"snapshot":null}"#
         );
         assert_eq!(
             v.at(&["targets"]).unwrap().compact(),
@@ -2154,7 +3399,17 @@ mod tests {
         assert_eq!(restore(&v), ("done".to_string(), String::new()));
         assert_eq!(v.bool_at(&["marks", "restore_complete"]), Some(true));
         golden("copy-done", &v);
-        // Text mode's rows never read the marks.
+        // Text mode, this layout's start mark and no complete one (a restore
+        // that exited 1 with files lost, B1): partly, not "done, next:
+        // boot".
+        let done_mark = mark(&l, &s);
+        let _ = std::fs::remove_file(t.p(&restore_done_marker()));
+        let (_, ptext, _) = crate::load::run(&opts_j(&a), &l, &s);
+        assert!(ptext.contains("restore    partly"), "{ptext}");
+        assert!(ptext.contains("began and didn't end"), "{ptext}");
+        assert!(!ptext.contains("next: boot"), "{ptext}");
+        t.file(&restore_done_marker(), done_mark);
+        // Text mode's rows: done with both marks, as with none.
         let (_, text2, _) = crate::load::run(&opts_j(&a), &l, &s);
         assert_eq!(text, text2);
         // Another layout's start mark: not this layout's copy, though it
@@ -2369,12 +3624,170 @@ mod tests {
         assert_eq!(v.get_str("next"), Some("restore"));
         assert_eq!(
             v.at(&["marks"]).unwrap().compact(),
-            r#"{"partitioned":["vdb"],"restore_started":true,"restore_complete":false,"boot":false}"#
+            r#"{"partitioned":["vdb"],"restore_started":true,"restore_complete":false,"boot":false,"snapshot":null}"#
         );
         assert_eq!(
             v.at(&["resume"]).unwrap().compact(),
             r#"{"go_on":true,"why":[],"stages":["restore","boot","close"]}"#
         );
+    }
+
+    /// An ID by its first 8 characters, and a path after it.
+    #[test]
+    fn a_snapshot_in_a_message() {
+        let id = "3a91f0c27be845d1a6c2f9e07d4b8153c6e2a07f9d1b4c8e5f30a7b2d9c4e611";
+        let path = format!("{id}:/mnt/bko-src");
+        assert_eq!(short_snapshot(id), "3a91f0c2");
+        assert_eq!(short_snapshot(&path), "3a91f0c2:/mnt/bko-src");
+        assert_eq!(short_snapshot("latest"), "latest");
+    }
+
+    /// A copy is gone on with, and taken as done, only for the snapshot it
+    /// is of: another's can have the same layout, and the archiver deletes
+    /// nothing, so both backups' files would be left there, or this one's
+    /// never copied (the marks named the layout and the disks alone).  Its
+    /// own snapshot goes on as before, by its short ID too, and so do a run
+    /// that doesn't say which, and a mark that names none (an older
+    /// bko-holt's).
+    #[test]
+    fn a_copy_of_another_snapshot_does_not_go_on() {
+        const A: &str = "3a91f0c27be845d1a6c2f9e07d4b8153c6e2a07f9d1b4c8e5f30a7b2d9c4e611";
+        const B: &str = "b70d52e49f1c38a6e5d2c4b7a90f6e1328d5c7a4f3b19e60d8c2a5f7e1b4963d";
+        let t = rescue_j("status-json-snapshot", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let l = known_disks(&t);
+        // The next backup's: the same disks, dumped a day later.
+        let later = l.replacen(
+            r#""schema": 1,"#,
+            r#""schema": 1, "generated": "2026-12-02T02:00:00Z","#,
+            1,
+        );
+        record(&t, &l, &s);
+        mounted(&t);
+        formatted(&t);
+        let base = [
+            "--map",
+            "vda=vdb",
+            "--repo",
+            "/srv/r",
+            "--password-file",
+            "/k/pw",
+            "--snapshot",
+        ];
+        // The restore stage run for snapshot A, so the marks are its own.
+        let copy = |stops: bool| {
+            let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+            let o = opts_j(&[&base[..], &[A, "--only", "restore", "--commit"]].concat());
+            let step = |c: &commands::Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                if stops && c.shell().contains(" --repository /srv/r") {
+                    t.file("/mnt/bko-target/home/me/x", "part of it");
+                    Err("stopped".to_string())
+                } else {
+                    Ok(Vec::new())
+                }
+            };
+            let (code, out, err) = crate::load::exec::run_with(&lay, &o, &s, &o.stages(), &step);
+            assert_eq!(code != EXIT_OK, stops, "{out}{err}");
+        };
+        let status = |l: &str, a: &[&str]| {
+            let v = doc_of(l, &[a, &["--only", "status", "--json"]].concat(), &s).1;
+            schema(&v);
+            let row = v.arr_at(&["stages"])[4].clone();
+            assert_eq!(row.get_str("name"), Some("restore"));
+            let said = |k: &str| row.get_str(k).unwrap().to_string();
+            (
+                (said("state"), said("why")),
+                v.at(&["resume"]).unwrap().compact(),
+                v.at(&["marks", "snapshot"]).cloned(),
+            )
+        };
+        let refused = r#"{"go_on":false,"why":["the copy on these disks is of another backup (snapshot 3a91f0c2, not b70d52e4)"],"stages":[]}"#;
+        let text = "vda -> /dev/vdb: the copy this session's restore began on it is of snapshot 3a91f0c2, not b70d52e4, and a copy deletes nothing, so files of both would be there; give --snapshot 3a91f0c2 to go on with that one; to start again, run --only partition with --erase /dev/vdb, which wipes it first";
+        for stops in [false, true] {
+            copy(stops);
+            for l in [&l, &later] {
+                // Status: not this one's copy, and no Go on.
+                let (row, resume, mark) = status(l, &[&base[..], &[B]].concat());
+                assert_eq!(
+                    (row.0.as_str(), row.1.as_str(), resume.as_str()),
+                    (
+                        "partly",
+                        "this session's copy there is of snapshot 3a91f0c2",
+                        refused
+                    ),
+                    "{stops}"
+                );
+                assert_eq!(mark, Some(Value::from(A)), "{stops}");
+                let a = [&base[..], &[B, "--only", "status"]].concat();
+                let (_, out, _) = crate::load::run(&opts_j(&a), l, &s);
+                assert!(
+                    out.contains("restore    partly") && out.contains("snapshot 3a91f0c2"),
+                    "{stops}: {out}"
+                );
+                // The plan and every run that would copy: refused, in text
+                // mode too, before any stage.
+                let (code, v, _) = doc_of(l, &[&base[..], &[B, "--json"]].concat(), &s);
+                let p: Vec<&Value> = v
+                    .arr_at(&["problems"])
+                    .iter()
+                    .filter(|p| p.get_str("code") == Some("other_snapshot"))
+                    .collect();
+                assert_eq!((code, p.len()), (EXIT_PLAN_PROBLEMS, 1), "{stops}: {v:?}");
+                assert_eq!(
+                    ["disk", "target", "snapshot", "given", "text"].map(|k| p[0].get_str(k)),
+                    [Some("vda"), Some("vdb"), Some(A), Some(B), Some(text)]
+                );
+                for run in [["--through", "close"], ["--only", "restore"]] {
+                    for json in [&[][..], &["--json"]] {
+                        let a = [&base[..], &[B], &run[..], json].concat();
+                        let (code, _, out) = run_problems(l, &a, &s);
+                        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{stops} {run:?}: {out}");
+                        assert!(out.contains(text), "{stops} {run:?} {json:?}: {out}");
+                    }
+                }
+            }
+            // Its own, by its full ID or its short one: as before.
+            let runs = if stops {
+                r#"["restore","boot","close"]"#
+            } else {
+                r#"["boot","close"]"#
+            };
+            let goes_on = format!(r#"{{"go_on":true,"why":[],"stages":{runs}}}"#);
+            for snap in [A, &A[..8]] {
+                let (row, resume, _) = status(&l, &[&base[..], &[snap]].concat());
+                assert_eq!(row.0 == "done", !stops, "{row:?}");
+                assert_eq!(resume, goes_on, "{snap}");
+                let a = [&base[..], &[snap, "--through", "close"]].concat();
+                let (code, _, out) = run_problems(&l, &a, &s);
+                assert_eq!(code, EXIT_OK, "{stops} {snap}: {out}");
+            }
+            // Not said which: the layout and the disks decide.
+            assert_eq!(status(&l, &base[..2]).1, goes_on);
+            // An older bko-holt's marks: as before, and nothing named.
+            let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+            let p = target::prepare(&lay, &opts_j(&base[..2]), &s);
+            let on_disk = disk_marked(COPIED, &p.mapping, &p.system, &s);
+            for m in on_disk
+                .into_iter()
+                .chain([restore_started_marker(), restore_done_marker()])
+            {
+                if let Some(x) = s.read(&m) {
+                    t.file(&m, x.replace(&format!("snapshot {A}\n"), ""));
+                }
+            }
+            let (_, resume, named) = status(&l, &[&base[..], &[B]].concat());
+            assert_eq!((resume, named), (goes_on, Some(Value::Null)));
+        }
+        // The ways on: a run that wipes first, or one that copies nothing.
+        copy(true);
+        for extra in [
+            &["--only", "partition", "--erase", "/dev/vdb"][..],
+            &["--only", "close"],
+            &["--through", "mount"],
+        ] {
+            let (_, _, out) = run_problems(&l, &[&base[..], &[B], extra].concat(), &s);
+            assert!(!out.contains("snapshot 3a91f0c2"), "{extra:?}: {out}");
+        }
     }
 
     /// `remake_after_restore` (J19): once a restore began on a target, a run
@@ -2717,5 +4130,714 @@ mod tests {
         t.file("/proc/self/mountinfo", "37 36 253:17 / /mnt/bko-target/boot rw,relatime - ext4 /dev/vdb1 rw\n");
         assert_eq!(resume(&s), r#"{"go_on":true,"why":[],"stages":["close"]}"#);
         assert_eq!(doc_of(&l, &a, &s).1.get_str("next"), Some("close"));
+    }
+
+    /// Audit review P-2: a LUKS tree closed after this session's restore
+    /// didn't end (here: the copy began, then close).  Text mode said
+    /// `next: mount`, which fails on a closed container; it says `open`,
+    /// as Go on's stages begin.  Under --json `next` stays mount (Go on's
+    /// `resume.stages` say open first).  With the container open again, or
+    /// on a layout with nothing to open, it's mount as before.
+    #[test]
+    fn audit_p2_text_next_opens_a_closed_tree_first() {
+        let t = rescue_j("status-p2-closed-luks", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let l = luks_keyfile();
+        formatted(&t);
+        t.file(
+            "/dev/vdb3",
+            crate::probe::luks::sample::luks2("a3a3a3a3-0000-4000-8000-000000000003", ""),
+        );
+        record(&t, &l, &s);
+        t.file(&format!("{RUN_DIR}/keys/cryptroot"), "k");
+        t.file(&restore_started_marker(), mark(&l, &s));
+        let base = [
+            "--map",
+            "vda=vdb",
+            "--repo",
+            "/srv/r",
+            "--password-file",
+            "/k/pw",
+            "--only",
+            "status",
+        ];
+        let text = |s: &Sys| crate::load::run(&opts_j(&base), &l, s).1;
+        let out = text(&s);
+        assert!(
+            out.contains("\nclose      done") && out.ends_with("\nnext: open\n"),
+            "{out}"
+        );
+        let v = doc_of(&l, &[&base[..], &["--json"]].concat(), &s).1;
+        assert_eq!(v.get_str("next"), Some("mount"));
+        assert_eq!(
+            v.at(&["resume", "stages"]).unwrap().compact(),
+            r#"["open","mount","restore","boot","close"]"#
+        );
+        // The copy complete, boot not run (a boot stage that failed, then
+        // close): open still comes first.
+        t.file(&restore_done_marker(), mark(&l, &s))
+            .file(&boot_started_marker(), mark(&l, &s));
+        assert!(text(&s).ends_with("\nnext: open\n"), "{}", text(&s));
+        // Opened again (its node there): assemble's row done, nothing to
+        // open, so not open (the fake node holds no filesystem: format).
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let r = read(&lay, &opts_j(&base), &s);
+        for (_, node) in &r.built.made {
+            t.file(&crate::other::node_path(&s, node), "");
+        }
+        let out = text(&s);
+        assert!(
+            out.contains("\nassemble   done") && !out.contains("next: open"),
+            "{out}"
+        );
+    }
+
+    /// Audit review P-3's residual: a `--through assemble` that ended (no
+    /// unfinished mark), then `--only close`.  Close's row says only "not
+    /// made" (format never ran) and its note says to start again with
+    /// `--only partition --erase`; status said `next: assemble`, which
+    /// can't make again over what it made.  The LUKS header assemble made
+    /// is on its partition: next is partition, as the note.  After the
+    /// partition stage alone (no header: it zeroes the partitions), then
+    /// close, assemble is next, as before.
+    #[test]
+    fn audit_p3_next_after_an_ended_assemble_and_close_is_partition() {
+        let t = rescue_j("status-p3-assembled-closed", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let l = luks_keyfile();
+        record(&t, &l, &s);
+        let base = [
+            "--map",
+            "vda=vdb",
+            "--repo",
+            "/srv/r",
+            "--password-file",
+            "/k/pw",
+            "--only",
+            "status",
+        ];
+        let next = |s: &Sys| {
+            let out = crate::load::run(&opts_j(&base), &l, s).1;
+            let v = doc_of(&l, &[&base[..], &["--json"]].concat(), s).1;
+            (
+                out.lines().last().unwrap_or("").to_string(),
+                v.get_str("next").map(str::to_string),
+                out,
+            )
+        };
+        // Partition, then close: nothing of assemble's on the disk.
+        let (text, json, out) = next(&s);
+        assert!(
+            out.contains("\nclose      not done       (not made: "),
+            "{out}"
+        );
+        assert_eq!(
+            (text.as_str(), json.as_deref()),
+            ("next: assemble", Some("assemble")),
+            "{out}"
+        );
+        // Assemble ended (its LUKS header there), then close.
+        t.file(
+            "/dev/vdb3",
+            crate::probe::luks::sample::luks2("a3a3a3a3-0000-4000-8000-000000000003", ""),
+        );
+        let (text, json, out) = next(&s);
+        assert!(
+            out.contains("\nassemble   not done")
+                && out.contains("(not made: /dev/vdb1, /dev/vdb2)"),
+            "{out}"
+        );
+        assert_eq!(
+            (text.as_str(), json.as_deref()),
+            ("next: partition", Some("partition")),
+            "{out}"
+        );
+        // A copy began in this session (restore.started, any): close's
+        // note isn't given then (P-4), and `next` is as before.
+        t.file(&restore_started_marker(), "x\n");
+        let (text, json, out) = next(&s);
+        assert_eq!(
+            (text.as_str(), json.as_deref()),
+            ("next: assemble", Some("assemble")),
+            "{out}"
+        );
+        std::fs::remove_file(t.p(&restore_started_marker())).unwrap();
+        // Still open (its node there): close comes first, not partition.
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let r = read(&lay, &opts_j(&base), &s);
+        for (_, node) in &r.built.made {
+            t.file(&crate::other::node_path(&s, node), "");
+        }
+        let (text, _, out) = next(&s);
+        assert_ne!(text, "next: partition", "{out}");
+    }
+
+    /// A partition past the disk's end in the dump, its table on the target
+    /// as found (an MBR disk cloned onto one a little smaller: Linux keeps
+    /// it, cut short).  A run that writes no table there (--only mount,
+    /// --only restore, a resume) is not refused for it; one that writes the
+    /// table (--only partition, sfdisk would refuse it) is.
+    #[test]
+    fn a_partition_past_the_disk_refused_only_where_the_table_is_written() {
+        let mut table = source_mbr();
+        crate::parttable::build::mbr_entry(&mut table, 2, 0, 0x83, 5_861_376, 27_693_064);
+        let t = rescue_j("status-past-in-place", &table);
+        let s = sys_j(&t, FakeRunner::default());
+        let l = sample::bios_mbr().replacen(
+            r#""start_lba": 5861376, "sectors": 27693056"#,
+            r#""start_lba": 5861376, "sectors": 27693064"#,
+            1,
+        );
+        assert!(l.contains("27693064"));
+        formatted(&t);
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let past = |a: &[&str]| {
+            let mut v = vec!["--map", "vda=vdb", "--repo", "/r"];
+            v.extend(a);
+            target::prepare(&lay, &opts_j(&v), &s)
+                .mapping
+                .problems
+                .iter()
+                .filter(|p| p.to_string().contains("end past the end of the disk"))
+                .map(|p| (p.str_field("dev").map(str::to_string), p.to_string()))
+                .collect::<Vec<_>>()
+        };
+        for a in [&["--only", "mount"][..], &["--only", "restore"], &["--only", "boot"], &["--through", "close"], &[]] {
+            assert!(past(a).is_empty(), "{a:?}: {:?}", past(a));
+        }
+        for a in [&["--only", "partition"][..], &["--erase", "vdb"]] {
+            let p = past(a);
+            assert_eq!(p.len(), 1, "{a:?}: {p:?}");
+            assert_eq!(p[0].0.as_deref(), Some("vda3"), "{a:?}");
+        }
+    }
+
+    /// An NTFS the source's fstab mounts, on the target as found (the
+    /// source's own disk in place, a resume, `--only mount`): mounted as
+    /// main mounted it, so the backup's files under it go into it, not onto
+    /// the root beneath it (the VM's in-place round).  Blank there, or on a
+    /// disk this run partitions (which zeroes it, --erase with no record):
+    /// not mounted, and the backup's files under it left out (audit
+    /// r2stacks-2).
+    #[test]
+    fn ntfs_found_on_a_target_not_partitioned_is_mounted() {
+        let t = rescue_j("status-ntfs-found", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let l = sample::bios_mbr()
+            .replacen(
+                r#""content": {"type": "swap", "usage": "other", "uuid": "5e5e5e5e-0000-4000-8000-000000000002", "label": null, "page_size": 4096}"#,
+                r#""content": {"type": "ntfs", "usage": "filesystem", "uuid": "0123456789ABCDEF", "label": "winc"}"#,
+                1,
+            )
+            .replacen(
+                r#"{"spec": "UUID=5e5e5e5e-0000-4000-8000-000000000002", "file": "none", "type": "swap", "options": "sw", "freq": 0, "passno": 0, "resolves_to": "vda2"}"#,
+                r#"{"spec": "UUID=0123456789ABCDEF", "file": "/mnt/windows", "type": "ntfs3", "options": "defaults,nofail", "freq": 0, "passno": 0, "resolves_to": "vda2"}"#,
+                1,
+            );
+        assert!(l.contains(r#""type": "ntfs""#) && l.contains(r#""file": "/mnt/windows""#));
+        formatted(&t);
+        let mut ntfs = vec![0u8; 65536];
+        ntfs[3..11].copy_from_slice(b"NTFS    ");
+        ntfs[11..13].copy_from_slice(&512u16.to_le_bytes());
+        ntfs[13] = 8;
+        ntfs[0x28..0x30].copy_from_slice(&3_905_535u64.to_le_bytes());
+        ntfs[0x48..0x50].copy_from_slice(&0x0123_4567_89ab_cdefu64.to_le_bytes());
+        ntfs[510..512].copy_from_slice(&[0x55, 0xaa]);
+        t.file("/dev/vdb2", ntfs.clone());
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let plan = |a: &[&str]| {
+            let mut v = vec!["--map", "vda=vdb", "--repo", "/r"];
+            v.extend(a);
+            let o = opts_j(&v);
+            let m = target::prepare(&lay, &o, &s).mapping;
+            let found = m.windows_found.clone();
+            (found, commands::build(&lay, &o, &m))
+        };
+        let mounted = |b: &commands::Built| {
+            b.stage(Stage::Mount)
+                .iter()
+                .any(|c| c.argv.first().is_some_and(|p| p == "mount") && c.argv.iter().any(|a| a == "/dev/vdb2"))
+        };
+        let left_out = |b: &commands::Built| {
+            b.stage(Stage::Restore).iter().any(|c| {
+                c.stdin.as_deref().is_some_and(|g| g.lines().any(|x| x == "!/mnt/windows/**"))
+                    || c.argv.iter().any(|a| a == "!/mnt/windows/**")
+            })
+        };
+        // In place: --only mount, --only restore, --through (the table is
+        // the layout's, so the partition stage doesn't run).
+        for a in [&["--only", "mount"][..], &["--only", "restore"], &["--through", "close"], &[]] {
+            let (found, b) = plan(a);
+            assert_eq!(found, vec!["vda2".to_string()], "{a:?}");
+            assert!(mounted(&b), "{a:?}: {:#?}", b.stage(Stage::Mount));
+            assert!(!left_out(&b), "{a:?}");
+            assert!(b.notes.iter().any(|n| n.contains("mounted for the restore as found")), "{a:?}: {:#?}", b.notes);
+            assert!(b.problems.is_empty(), "{a:?}: {:?}", b.problems);
+        }
+        // --erase, no record that load wrote the table: the partition stage
+        // runs and zeroes it, so it is as on a blank target.
+        let (found, b) = plan(&["--erase", "vdb"]);
+        assert!(found.is_empty(), "{found:?}");
+        assert!(!mounted(&b) && left_out(&b));
+        // --only partition: nothing found (it zeroes it).
+        assert!(plan(&["--only", "partition"]).0.is_empty());
+        // Blank there (the format stage's empty partition, a resume after a
+        // restore onto blank disks): not mounted, left out.
+        t.file("/dev/vdb2", vec![0u8; 65536]);
+        for a in [&["--only", "mount"][..], &["--only", "restore"], &[]] {
+            let (found, b) = plan(a);
+            assert!(found.is_empty(), "{a:?}: {found:?}");
+            assert!(!mounted(&b) && left_out(&b), "{a:?}");
+        }
+        // An exFAT there for an NTFS of the layout: not the same filesystem.
+        let mut exfat = vec![0u8; 65536];
+        exfat[3..11].copy_from_slice(b"EXFAT   ");
+        exfat[72..80].copy_from_slice(&3_905_536u64.to_le_bytes());
+        exfat[100..104].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        exfat[105] = 1;
+        exfat[108] = 9;
+        exfat[109] = 3;
+        exfat[510..512].copy_from_slice(&[0x55, 0xaa]);
+        t.file("/dev/vdb2", exfat);
+        assert!(plan(&["--only", "mount"]).0.is_empty());
+        // And status's rows read the same tree: with the NTFS there, its
+        // mount point is the tree's.
+        t.file("/dev/vdb2", ntfs);
+        let r = read(&lay, &opts_j(&["--map", "vda=vdb"]), &s);
+        assert!(
+            r.built.mount_points.iter().any(|p| p == "/mnt/bko-target/mnt/windows"),
+            "{:?}",
+            r.built.mount_points
+        );
+    }
+
+    /// NTFS and exFAT: the format stage leaves them empty (BackOtter makes
+    /// neither), so close's row doesn't want their UUID there: a dual-boot
+    /// restore that went through every stage reads closed, not "not made"
+    /// (audit r2stacks-2; the VM's restore booted and still ended exit 1).
+    #[test]
+    fn close_wants_no_uuid_on_a_partition_format_leaves_empty() {
+        let t = rescue_j("status-close-ntfs", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let l = sample::bios_mbr()
+            .replacen(
+                r#""content": {"type": "swap", "usage": "other", "uuid": "5e5e5e5e-0000-4000-8000-000000000002", "label": null, "page_size": 4096}"#,
+                r#""content": {"type": "ntfs", "usage": "filesystem", "uuid": "0123456789ABCDEF", "label": "winc"}"#,
+                1,
+            )
+            .replacen(
+                r#",
+      {"spec": "UUID=5e5e5e5e-0000-4000-8000-000000000002", "file": "none", "type": "swap", "options": "sw", "freq": 0, "passno": 0, "resolves_to": "vda2"}"#,
+                "",
+                1,
+            );
+        assert!(l.contains(r#""type": "ntfs""#) && !l.contains(r#""type": "swap""#));
+        record(&t, &l, &s);
+        formatted(&t);
+        // Left empty: the partition stage zeroed its ends.
+        t.file("/dev/vdb2", vec![0u8; 65536]);
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let close = || {
+            rows(&lay, &opts_j(&["--map", "vda=vdb"]), &s)
+                .0
+                .into_iter()
+                .find(|r| r.0 == Stage::Close)
+                .unwrap()
+        };
+        let r = close();
+        assert_eq!((r.1, r.2.as_str()), (State::Done, ""), "{r:?}");
+        // The ext4 not made is still seen.
+        t.file("/dev/vdb1", vec![0u8; 65536]);
+        let r = close();
+        assert_eq!((r.1, r.2.as_str()), (State::NotDone, "not made: /dev/vdb1"), "{r:?}");
+    }
+
+    /// An md member the kernel had marked faulty and out of the array is
+    /// left out of the create (commands.rs `md`), so its partition carries
+    /// no md superblock after a restore that went through every stage:
+    /// close's row doesn't want one there (audit cmds-1, whose VM restore
+    /// booted and still read "next: assemble").  The same member in a slot
+    /// is still wanted.
+    #[test]
+    fn close_wants_no_superblock_on_a_faulty_md_member() {
+        let t = rescue_j("status-close-md-faulty", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let with = |member: &str| {
+            sample::bios_mbr()
+                .replacen(
+                    r#""content": {"type": "swap", "usage": "other", "uuid": "5e5e5e5e-0000-4000-8000-000000000002", "label": null, "page_size": 4096}"#,
+                    r#""content": {"type": "linux_raid_member", "usage": "raid", "uuid": "a1a1a1a1-0000-4000-8000-000000000001", "label": "deb13:0", "metadata": "1.2", "super_offset_bytes": 4096}"#,
+                    1,
+                )
+                .replacen(
+                    r#",
+      {"spec": "UUID=5e5e5e5e-0000-4000-8000-000000000002", "file": "none", "type": "swap", "options": "sw", "freq": 0, "passno": 0, "resolves_to": "vda2"}"#,
+                    "",
+                    1,
+                )
+                .replacen(
+                    r#""md_arrays": [],"#,
+                    &format!(
+                        r#""md_arrays": [{{"name": "md0", "kind": "md", "size_bytes": 1999634432, "slaves": ["vda2"], "partitions": [], "content": null, "mounted_at": [],
+                          "md": {{"level": "raid1", "raid_disks": 2, "metadata_version": "1.2", "uuid": "a1a1a1a1:00004000:80000000:00000001", "name": "deb13:0",
+                                  "members": [{member}]}}}}],"#
+                    ),
+                    1,
+                )
+        };
+        let faulty = with(r#"{"device": "vda2", "slot": "none", "state": "faulty"}"#);
+        assert!(faulty.contains(r#""state": "faulty""#) && !faulty.contains(r#""type": "swap""#));
+        record(&t, &faulty, &s);
+        formatted(&t);
+        // Left out: the partition stage zeroed its ends, nothing made on it.
+        t.file("/dev/vdb2", vec![0u8; 65536]);
+        let close = |l: &str| {
+            let lay = Layout::from_json(crate::json::parse(l).unwrap()).unwrap();
+            rows(&lay, &opts_j(&["--map", "vda=vdb"]), &s)
+                .0
+                .into_iter()
+                .find(|r| r.0 == Stage::Close)
+                .unwrap()
+        };
+        let r = close(&faulty);
+        assert_eq!((r.1, r.2.as_str()), (State::Done, ""), "{r:?}");
+        // In a slot, it is made, and its superblock is wanted.
+        let active = with(r#"{"device": "vda2", "slot": "0", "state": "in_sync"}"#);
+        record(&t, &active, &s);
+        let r = close(&active);
+        assert_eq!((r.1, r.2.as_str()), (State::NotDone, "not made: /dev/vdb2"), "{r:?}");
+    }
+
+    /// The mount row reads the tree's mount points as mounted only from
+    /// the targets: another disk's tree there (an earlier restore's, left
+    /// mounted by --through restore) isn't the stage done for them, or
+    /// --through would skip it and restore and boot into that disk's (audit
+    /// exec-2).  What nothing here can name is taken as before.
+    #[test]
+    fn another_disks_tree_is_not_the_targets_mounted() {
+        let t = rescue_j("status-other-disks-tree", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let l = sample::bios_mbr();
+        record(&t, &l, &s);
+        formatted(&t);
+        mounted(&t);
+        // The partitions in sysfs, as the kernel lists them; vdc another
+        // disk with the same layout's table.
+        let part = |disk: &str, n: u32, devno: &str| {
+            let b = format!("/sys/block/{disk}/{disk}{n}");
+            t.file(&format!("{b}/dev"), format!("{devno}\n"))
+                .file(&format!("{b}/partition"), format!("{n}\n"))
+                .file(&format!("{b}/start"), "2048\n")
+                .file(&format!("{b}/size"), "2048\n")
+                .dir(&format!("{b}/holders"));
+        };
+        part("vdb", 1, "253:17");
+        part("vdb", 3, "253:19");
+        t.disk("vdc", "253:32", &source_mbr(), 512)
+            .file("/sys/block/vdc/size", "33554432\n");
+        part("vdc", 1, "253:33");
+        part("vdc", 3, "253:35");
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let mount = || {
+            rows(&lay, &opts_j(&["--map", "vda=vdb"]), &s)
+                .0
+                .into_iter()
+                .find(|r| r.0 == Stage::Mount)
+                .unwrap()
+        };
+        let vdb = "36 35 253:19 / /mnt/bko-target rw,relatime - btrfs /dev/vdb3 rw\n37 36 253:17 / /mnt/bko-target/boot rw,relatime - ext4 /dev/vdb1 rw\n";
+        let vdc = "40 35 253:35 / /mnt/bko-target rw,relatime - btrfs /dev/vdc3 rw\n41 40 253:33 / /mnt/bko-target/boot rw,relatime - ext4 /dev/vdc1 rw\n";
+        // The target's own tree: done, as before.
+        assert_eq!(mount().1, State::Done, "{:?}", mount());
+        // vdc's: not done, and said whose it is.
+        t.file("/proc/self/mountinfo", vdc);
+        let r = mount();
+        assert_eq!(r.1, State::NotDone, "{r:?}");
+        assert!(
+            r.2.contains("/mnt/bko-target is vdc's, /mnt/bko-target/boot is vdc's, which is no target"),
+            "{r:?}"
+        );
+        // The target's mounted over vdc's (the mount stage's): done.
+        t.file("/proc/self/mountinfo", format!("{vdc}{}", vdb.replace("36 35", "42 40").replace("37 36", "43 42")));
+        assert_eq!(mount().1, State::Done, "{:?}", mount());
+        // Nothing here names it (a device that is gone, an anonymous one):
+        // taken as the run's own, as before.
+        t.file(
+            "/proc/self/mountinfo",
+            "36 35 0:45 / /mnt/bko-target rw,relatime - btrfs /dev/vdx3 rw\n37 36 0:46 / /mnt/bko-target/boot rw,relatime - ext4 /dev/vdx1 rw\n",
+        );
+        assert_eq!(mount().1, State::Done, "{:?}", mount());
+        // Close reads the same: vdc's tree left there isn't the run's open.
+        t.file("/proc/self/mountinfo", vdc);
+        let close = rows(&lay, &opts_j(&["--map", "vda=vdb"]), &s)
+            .0
+            .into_iter()
+            .find(|r| r.0 == Stage::Close)
+            .unwrap();
+        assert_ne!(close.2, "still open", "{close:?}");
+    }
+
+    // ---- restore fidelity: what a mutation run found no test held ----------
+
+    /// A complete mark left by the restore of another backup of the same
+    /// machine (same host, same disks, another dump time) isn't this one's:
+    /// taken for it, --through would skip the restore and keep the older
+    /// backup's files.
+    #[test]
+    fn another_backups_complete_mark_is_not_this_ones() {
+        let t = rescue_j("status-json-other-backup", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let at = "2026-12-01T00:00:00Z";
+        let l = sample::bios_mbr().replacen('{', &format!(r#"{{"generated": "{at}","#), 1);
+        record(&t, &l, &s);
+        mounted(&t);
+        let restore = || {
+            doc_of(&l, &["--map", "vda=vdb", "--only", "status", "--json"], &s)
+                .1
+                .arr_at(&["stages"])
+                .iter()
+                .find(|r| r.get_str("name") == Some("restore"))
+                .and_then(|r| r.get_str("state").map(str::to_string))
+                .unwrap()
+        };
+        assert!(mark(&l, &s).contains(at));
+        t.file(
+            &restore_done_marker(),
+            mark(&l, &s).replace(at, "2001-02-03T04:05:06Z"),
+        );
+        assert_eq!(restore(), "partly");
+        t.file(&restore_done_marker(), mark(&l, &s));
+        assert_eq!(restore(), "done");
+    }
+
+    /// Open records the disks it takes only where the open gate would take
+    /// them (`target::resumable`): in text mode, which has no gate, never the
+    /// source machine's own disk, which the record would later let load skip
+    /// partitioning or treat as its own work.
+    #[test]
+    fn open_adopts_no_record_for_the_sources_own_disk() {
+        let t = rescue_j("status-open-adopt-same", &source_mbr());
+        t.file("/sys/block/vdb/device/wwid", "naa.5000c500a1b2c3d4\n");
+        formatted(&t);
+        let s = sys_j(&t, FakeRunner::default());
+        let same = sample::bios_mbr().replacen(
+            r#""wwid": null"#,
+            r#""wwid": "naa.5000c500a1b2c3d4""#,
+            1,
+        );
+        let a = opts_j(&[
+            "--map",
+            "vda=vdb",
+            "--repo",
+            "/srv/r",
+            "--password-file",
+            "/k/pw",
+            "--only",
+            "open",
+            "--commit",
+        ]);
+        let (code, out, err) = crate::load::run(&a, &same, &s);
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert!(s.exists(&opened_marker()), "{out}{err}");
+        assert!(!s.exists(&target::table_record("vdb")), "{out}{err}");
+    }
+
+    /// An LV grown to another size than this plan's (another fit made it)
+    /// leaves assemble not done even with every node there: the restore
+    /// would copy into a volume that isn't the source's.
+    #[test]
+    fn an_lv_of_another_size_is_not_assembled() {
+        let l = Layout::from_json(crate::json::parse(&sample::fittable_lvm(false)).unwrap()).unwrap();
+        let grown = mbr_with(27_693_056 + 2_097_152);
+        let lvs = "lvs --devicesfile  --devices /dev/vdb3 --noheadings --nosuffix --units b -o lv_size vg0/root";
+        let o = fit_opts(&["--fit", "vda=fill-lv"]);
+        for (extents, done) in [(3508u64, true), (3252, false)] {
+            let t = bigger_target(grown.clone());
+            let s = Sys::new(
+                t.root(),
+                Box::new(FakeRunner::default().with(lvs, &format!("  {}\n", extents * 4_194_304))),
+                true,
+            );
+            let r = read(&l, &o, &s);
+            assert!(!r.built.made.is_empty());
+            for (_, node) in &r.built.made {
+                t.file(&crate::other::node_path(&s, node), "");
+            }
+            let (rows, _) = rows(&l, &o, &s);
+            let row = rows.iter().find(|r| r.0 == Stage::Assemble).unwrap();
+            assert_eq!(row.1 == State::Done, done, "{row:?}");
+        }
+    }
+
+    // ---- audit list A, entry 1: a failed or unfinished restore read as done
+
+    /// Open findings list A, entry 1 (Batch 6 re-check concern 1, Batch 4
+    /// concern 2, b5-resume and b6-reformat side observations): with the
+    /// tree closed (nothing open, every UUID on its device) close's row
+    /// reads done, and `next` looked only at assemble's and format's
+    /// unfinished marks.  So `--only close` after a restore or boot stage
+    /// that failed, or a lone `--through format`, read "next: nothing;
+    /// every stage is done" and `all_done: true`, and bko-rescue's Try
+    /// again ended Done on a half-restored disk.  Now, while this
+    /// session's marks say its restore of this layout onto these targets
+    /// didn't reach the end of boot, `next` is mount (the tree has to be
+    /// mounted again first), in text mode and under --json.  With no
+    /// marks (a reboot, or a `--only close` repair after one) the tree
+    /// decides, as before; a run that ended, a loader repair and a resume
+    /// that booted read done.
+    #[test]
+    fn audit_la1_a_closed_tree_after_an_unfinished_restore_is_not_all_done() {
+        // What this session left in RUN_DIR before its close: the
+        // partition record, restore.started, restore.done, boot.started,
+        // boot.done, opened; and the `next` status must give.
+        struct Case {
+            name: &'static str,
+            record: bool,
+            started: bool,
+            complete: bool,
+            boot_started: bool,
+            booted: bool,
+            opened: bool,
+            next: Option<&'static str>,
+        }
+        let case = |name, record, started, complete, boot_started, booted, opened, next| Case {
+            name,
+            record,
+            started,
+            complete,
+            boot_started,
+            booted,
+            opened,
+            next,
+        };
+        let cases = [
+            // A restore stage that failed (after the archiver, or the
+            // archiver itself), then `--only close` (bko-rescue's Start
+            // again begins so, and a text user may run it).
+            case("restore-failed", true, true, false, false, false, false, Some("mount")),
+            // The same on the source's own disk as found, in text mode
+            // (partition skipped as done: no record).
+            case("restore-failed-own-disk", false, true, false, false, false, false, Some("mount")),
+            // A boot stage that failed, then close.
+            case("boot-failed", true, true, true, true, false, false, Some("mount")),
+            case("boot-failed-own-disk", false, true, true, true, false, false, Some("mount")),
+            // A lone `--through format` (or partition and format alone):
+            // nothing mounted, nothing restored.
+            case("through-format", true, false, false, false, false, false, Some("mount")),
+            // A resume that opened (after a reboot) and stopped before boot.
+            case("opened-not-booted", true, false, false, false, false, true, Some("mount")),
+            // Legitimate ends: a run to close, a loader repair (open, mount,
+            // boot, close) or a resume that booted, and a reboot (no marks:
+            // the tree decides, as for a `--only close` repair after one).
+            case("clean", true, true, true, true, true, false, None),
+            case("own-disk-clean", false, true, true, true, true, false, None),
+            case("loader-repair", true, false, false, true, true, true, None),
+            case("reboot", false, false, false, false, false, false, None),
+        ];
+        let l = sample::bios_mbr();
+        let base = ["--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", "--only", "status"];
+        let mut wrong = Vec::new();
+        for c in &cases {
+            let t = rescue_j(&format!("status-la1-{}", c.name), &source_mbr());
+            let s = sys_j(&t, FakeRunner::default());
+            formatted(&t);
+            let m = mark(&l, &s);
+            if c.record {
+                record(&t, &l, &s);
+            }
+            for (on, path) in [
+                (c.started, restore_started_marker()),
+                (c.complete, restore_done_marker()),
+                (c.boot_started, boot_started_marker()),
+                (c.opened, opened_marker()),
+            ] {
+                if on {
+                    t.file(&path, m.as_str());
+                }
+            }
+            if c.booted {
+                t.file(&boot_marker(), "");
+            }
+            let (code, text, err) = crate::load::run(&opts_j(&base), &l, &s);
+            assert_eq!(code, EXIT_OK, "{}: {text}{err}", c.name);
+            let (code, v, err) = doc_of(&l, &[&base[..], &["--json"]].concat(), &s);
+            assert_eq!(code, EXIT_OK, "{}: {err}", c.name);
+            // The shape: the tree closed, close's row done.
+            let close = v
+                .arr_at(&["stages"])
+                .iter()
+                .find(|r| r.get_str("name") == Some("close"))
+                .and_then(|r| r.get_str("state").map(str::to_string));
+            assert_eq!(close.as_deref(), Some("done"), "{}: {text}", c.name);
+            let want_text = c.next.map_or_else(
+                || "\nnext: nothing; every stage is done\n".to_string(),
+                |n| format!("\nnext: {n}\n"),
+            );
+            let got = (
+                text.contains(&want_text),
+                v.get_str("next").map(str::to_string),
+                v.get_bool("all_done"),
+            );
+            let want = (true, c.next.map(str::to_string), Some(c.next.is_none()));
+            if got != want {
+                wrong.push(format!(
+                    "{}: want next {:?} (all_done {}), got text {:?}, json next {:?}, all_done {:?}",
+                    c.name,
+                    c.next,
+                    c.next.is_none(),
+                    text.lines().last(),
+                    got.1,
+                    got.2
+                ));
+                continue;
+            }
+            // Where it isn't done and the session's partition stage wrote
+            // the disk, Go on (Try again) runs from mount to close: the
+            // tree is mounted again before the copy or boot runs.  With
+            // the copy complete (restore.done), not the copy again: mount,
+            // boot, close (audit review P-1).
+            if c.next.is_some() && c.record && !c.opened {
+                let stages = if c.complete {
+                    r#"["mount","boot","close"]"#
+                } else {
+                    r#"["mount","restore","boot","close"]"#
+                };
+                assert_eq!(
+                    v.at(&["resume"]).unwrap().compact(),
+                    format!(r#"{{"go_on":true,"why":[],"stages":{stages}}}"#),
+                    "{}",
+                    c.name
+                );
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The boot stage's start mark names the layout and targets, as the
+    /// copy marks do (audit list A, entry 1): a boot stage that began and
+    /// didn't end is this restore's, not another layout's in the session.
+    #[test]
+    fn audit_la1_a_failed_boot_stage_leaves_its_start_mark_for_this_layout() {
+        let t = rescue_j("status-la1-boot-mark", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let l = sample::bios_mbr();
+        record(&t, &l, &s);
+        mounted(&t);
+        formatted(&t);
+        t.file(&restore_started_marker(), mark(&l, &s))
+            .file(&restore_done_marker(), mark(&l, &s));
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let o = opts_j(&["--map", "vda=vdb", "--only", "boot", "--commit"]);
+        let fail = |c: &commands::Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            if c.shell().contains("grub-install") {
+                Err("grub-install: it failed".to_string())
+            } else {
+                Ok(Vec::new())
+            }
+        };
+        let (code, out, err) = crate::load::exec::run_with(&lay, &o, &s, &[Stage::Boot], &fail);
+        assert_eq!(code, super::super::EXIT_FAILED, "{out}{err}");
+        assert!(!s.exists(&boot_marker()), "{out}{err}");
+        assert_eq!(s.read(&boot_started_marker()), Some(mark(&l, &s)), "{out}{err}");
     }
 }

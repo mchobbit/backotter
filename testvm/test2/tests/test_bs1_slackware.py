@@ -163,6 +163,103 @@ exit 0
 
 
 @unittest.skipUnless(BASH, "needs bash")
+class DinitBoot(Base):
+    """system_settled and failed_units under dinit, and bs1-verify's two
+    checks: from dinitctl list's lines as dinitctl(8) and its source have
+    them (KaOS's and Chimera's dinit)."""
+
+    UP = "[{+}     ] boot\n[{+}     ] sshd (pid: 314)\n[{s}     ] swap\n[     {-}] recovery\n[[+]     ] tty1 (pid: 9)\n"
+    BAD = "[     {X}] hwclock (exit status: 1)\n[ X      ] late (signal: 9)\n"
+
+    def setUp(self):
+        super().setUp()
+        (self.t / "proc1").mkdir()
+        (self.t / "proc1/comm").write_text("init\n")
+        (self.t / "proc1/exe").symlink_to("/usr/bin/dinit")
+        self.list = self.t / "list"
+        for tool in ("readlink", "comm", "cat", "seq", "sort", "awk", "sleep"):
+            if not (self.bin / tool).exists():
+                (self.bin / tool).symlink_to(shutil.which(tool))
+        # Each list in turn, the last for good.
+        exe(self.bin / "dinitctl", f"""#!/bin/sh
+[ "$*" = list ] || exit 2
+n=$(cat "{self.t}/n" 2>/dev/null || echo 0)
+[ -e "{self.list}.$n" ] || n=$((n - 1))
+cat "{self.list}.$n" || exit 1
+echo $((n + 1)) >"{self.t}/n"
+""")
+
+    def lists(self, *texts):
+        for p in (*self.t.glob("list.*"), *self.t.glob("n")):
+            p.unlink()
+        for i, t in enumerate(texts):
+            (self.t / f"list.{i}").write_text(t)
+
+    def lib(self):
+        c = BS1 / "bs1-common"
+        return (f'PID1="{self.t}/proc1" RC_M=/nonexistent RC_D_RC=/nonexistent PCLINUXOS_RELEASE=/nonexistent\n'
+                "sleep() { :; }\nis_puppy() { false; }\nis_easyos() { false; }\n"
+                + "".join(function(c, n) for n in ("pid1_name", "dinit_services", "system_settled", "failed_units", "failed_units_by"))
+                + re.search(r"^is_dinit\(\) .*\n", c.read_text(), re.M).group(0))
+
+    def settled(self, *texts):
+        self.lists(*texts)
+        r = self.bash(self.lib() + "system_settled\n")
+        return r.returncode, r.stdout.strip()
+
+    def test_settled(self):
+        self.assertEqual(self.settled(self.UP), (0, "dinit-finished"))
+        self.assertEqual(self.settled(self.UP + self.BAD), (0, "dinit-finished"))
+        for box in ("[{ }<<   ]", "[[ ]<<   ]", "[   <<{ }]", "[{ }>>   ]", "[   >>{ }]"):
+            with self.subTest(box=box):
+                self.assertEqual(self.settled(f"{self.UP}{box} net\n", self.UP), (0, "dinit-finished"))
+                self.assertEqual(self.settled(f"{self.UP}{box} net\n"), (1, "dinit: net changing"))
+        self.assertEqual(self.settled(""), (1, "unknown"))     # dinit doesn't answer
+
+    def test_failed_units(self):
+        self.lists(self.UP + self.BAD)
+        self.assertEqual(self.bash(self.lib() + "failed_units; failed_units_by").stdout, "hwclock\nlate\ndinit\n")
+
+    def test_another_pid_1_with_dinitctl(self):
+        """dinit beside another init (its user services): not asked."""
+        (self.t / "proc1/exe").unlink()
+        (self.t / "proc1/exe").symlink_to("/usr/bin/runit-init")
+        self.lists(self.UP)
+        r = self.bash(self.lib() + 'command() { [[ $2 == dinitctl ]]; }\nsystem_settled; failed_units; failed_units_by || echo nothing\n')
+        self.assertEqual(r.stdout, "no-systemd\nnothing\n")
+
+    def verify(self, now, before="", by="dinit\n", unknown=False):
+        """bs1-verify's two checks, as written."""
+        base = self.t / "run/baseline"
+        base.mkdir(parents=True, exist_ok=True)
+        (base / "failed-units.txt").write_text(before)
+        (base / "failed-units-by.txt").unlink(missing_ok=True)
+        if by:
+            (base / "failed-units-by.txt").write_text(by)
+        self.lists(now)
+        v = (BS1 / "bs1-verify").read_text()
+        a = v.index("if [[ $state == no-systemd ]]")
+        block = v[a:v.index('check "the same swap is in use"', a)]
+        r = self.bash(self.lib() + ("is_dinit() { false; }\ncommand() { false; }\n" if unknown else "")
+                      + function(BS1 / "bs1-verify", "boot_finished") + f'RUN="{self.t}/run" ATTEMPT="{self.t}/run" cron_at_boot=\n'
+                      'say() { :; }\nnot_applicable() { echo "n/a ${1%%:*}"; }\n'
+                      'check() { local w=$1; shift; if "$@" >/dev/null; then echo "ok ${w%% (*}"; else echo "FAIL ${w%% (*}"; fi; }\n'
+                      'settled=0\nstate=$(system_settled) || settled=$?\n' + block)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.splitlines()
+
+    def test_verify(self):
+        boot, unit = "the boot finished", "no unit fails that didn't before the backup"
+        self.assertEqual(self.verify(self.UP), [f"ok {boot}", f"ok {unit}"])
+        self.assertEqual(self.verify(self.UP + self.BAD), [f"ok {boot}", f"FAIL {unit}"])
+        self.assertEqual(self.verify(self.UP + self.BAD, "hwclock\nlate\n"), [f"ok {boot}", f"ok {unit}"])
+        self.assertEqual(self.verify(self.UP + "[{ }<<   ] net\n"), [f"FAIL {boot}", f"ok {unit}"])
+        # A baseline from before dinit was asked; an init nobody knows.
+        self.assertEqual(self.verify(self.UP + self.BAD, by=""), [f"ok {boot}", f"n/a {unit}"])
+        self.assertEqual(self.verify(self.UP, by="", unknown=True), [f"n/a {boot}", f"n/a {unit}"])
+
+
+@unittest.skipUnless(BASH, "needs bash")
 class StartRcD(Base):
     """start_service under rc.d: the first rc.NAME there is, made executable
     (rc.M starts it at boot), restarted, or started when restart fails."""

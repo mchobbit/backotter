@@ -87,7 +87,7 @@ class Flow(unittest.TestCase):
         qs = [c for c in starts if "ht1-queue.sh" in c]
         self.assertEqual(len(qs), 2)
         self.assertTrue(all("HT_HOLT_BIN" not in c for c in qs), qs)
-        self.assertEqual(sorted(self.remote.written[("cinqcent", holt.QUEUE + "/t2h-20261108T0300-abcd/todo")].split()),   # (the queue host: F15)
+        self.assertEqual(sorted(self.remote.written[("chopin", holt.QUEUE + "/t2h-20261108T0300-abcd/todo")].split()),   # (the queue host: F15)
                          ["aerynos+img", "debian12+img"])
         self.assertEqual(res["exit"], 0, res)
 
@@ -104,6 +104,29 @@ class Flow(unittest.TestCase):
         qs = [c[0] for h, op, *c in r.calls if op == "start" and "ht1-queue.sh" in c[0]]
         self.assertIn("ONLY_ELSEWHERE=debian12", qs[1])
         self.assertTrue(any("a build is under way" in n for n in res["notes"]))
+
+    def test_a_rescue_cell_takes_the_pin_and_the_build_and_the_gate(self):
+        """+rescue (docs/design/rescue-tui.md "The +rescue cells"): the pinned image, with CODE's bko-holt on it."""
+        r = Remote({}, pins={"cinqcent": {"linux": {"ok": False, "why": "a build is under way (no done.exit)"}}})
+        self.go([self.PC("holt:debian13+rescue", "changed:bin", keys_=self.both()),
+                 self.PC("holt:debian13", "holt:code", keys_=self.both())], remote=r)
+        self.assertEqual(self.gated, 1)
+        self.assertEqual({h: p for h, p, _ in r.pins_asked}, {"chopin": ["linux"], "cinqcent": ["linux"]})
+        starts = [c[0] for h, op, *c in r.calls if op == "start"]
+        self.assertEqual(len([c for c in starts if "build-holt.sh" in c]), 1)
+        qs = [c for c in starts if "ht1-queue.sh" in c]
+        self.assertTrue(all("HT_HOLT_BIN=" in c for c in qs), qs)
+        # a host with no usable pin leaves that line alone to the others, not its guest's plain one
+        self.assertEqual([re.findall(r"ONLY_ELSEWHERE=('[^']*'|\S*)", c) for c in qs if "debian13+rescue" in c],
+                         [["debian13+rescue"]])
+        self.assertEqual(sorted(r.written[("chopin", holt.QUEUE + "/t2h-20261108T0300-abcd/todo")].split()),
+                         ["debian13", "debian13+rescue"])
+
+    def test_a_rescue_cell_alone_has_them_too(self):
+        self.go([self.PC("holt:netbsd11+rescue", "changed:bin", keys_=self.both())])
+        self.assertEqual(self.gated, 1)
+        self.assertEqual({h: p for h, p, _ in self.remote.pins_asked}, {"chopin": ["netbsd"], "cinqcent": ["netbsd"]})
+        self.assertEqual(len([1 for h, op, *c in self.remote.calls if op == "start" and "build-holt.sh" in c[0]]), 1)
 
     def test_a_mixed_run_builds_for_the_plain_cells_and_gates(self):
         self.go([self.PC("holt:debian13", "holt:code", keys_=self.both()),
@@ -212,12 +235,13 @@ class Driver(unittest.TestCase):
             self.assertNotIn("ConnectTimeout=5 -o ServerAliveInterval=15", src(name), name)
             self.assertEqual(src(name).count("-o ConnectTimeout=$SSH_CTO -o ServerAliveInterval=15"), n, name)
         ht = src("ht1-bsd.sh")
-        listing = ht[ht.index("# Sockets aren't backed up"):ht.index('umount_script "$R/dumps/src.json" /mnt/src')]
-        self.assertIn("for li in 1 2 3; do", listing)
-        self.assertIn("[[ $lrc == 255 && ! -s $R/src.listing && ! -s $R/logs/fsmeta-src.log ]] || break", listing)
+        a = ht.index("# Sockets aren't backed up")
+        listing = ht[a:ht.index('umount_script "$R/dumps/src.json" /mnt/src', a)]
+        # (ask: an answer without its end is asked for 3 times, ht1-bsd-test.sh has its cases)
+        self.assertIn('ask "$rkey" "$(list_tree /mnt/src)" "$R/src.listing" "$R/logs/fsmeta-src.log"', listing)
         self.assertIn("elif [[ ! -s $R/src.listing ]]; then", listing)
-        verify = ht[ht.index('bad "mtree: not compared'):]
-        self.assertLess(verify.index('bad "mtree: not compared'), verify.index('mtree -f $RH/src.mtree'))
+        verify = ht[ht.index("\ntree_compare() {"):]
+        self.assertLess(verify.index("if [[ ! -s $R/src.listing ]]; then"), verify.index("mtree -f $RH/src.mtree"))
 
     def test_bsd_rescuer_disks_named_or_a_fail_line(self):
         # (copland 2026-11-19, omnios58-mirror: iostat -En a serial short, RN 3 of 4, and the
@@ -229,8 +253,10 @@ class Driver(unittest.TestCase):
         self.assertLess(loop.index("iostat -En"), loop.index("(( ${#RN[@]} >= want )) && break"))
         self.assertIn("return 1", ready)
         calls = re.findall(r"^.*\brescuer_ready \$\(\(.*$", ht, re.M)
-        # (the fifth: the rescuer's reboot after the rebuild, RT10o c69a7240)
-        self.assertEqual(len(calls), 5)
+        # (the fifth: the rescuer's reboot after the rebuild, RT10o c69a7240; the sixth:
+        # HT_VARIANT=rescue's reboot into this copy's launcher, RT14; the seventh: the
+        # restart bko-rescue asks for after partitioning on Haiku, RT14 602cbef6)
+        self.assertEqual(len(calls), 7)
         for c in calls:
             self.assertRegex(c, r"rescuer_ready \$\(\([^)]*\)\) \|\| \{ harness .*\$RR_WHY|if ! rescuer_ready ", c)
         # ht_end: a run cut short says so in a FAIL line, counted in its RESULT's.
@@ -271,14 +297,19 @@ class Driver(unittest.TestCase):
                 self.skipTest("no realpath or awk")
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(r.stdout.split(), ["debian12+img", "5", "4", "table"])
+            r = subprocess.run(["bash", os.path.join(HT, "ram-size.sh"), "--table", table, "--peaks", "/dev/null", "debian12+rescue"],
+                               capture_output=True, text=True)
+            self.assertEqual(r.stdout.split(), ["debian12+rescue", "5", "4", "table"], r.stderr)    # (its guest's size)
             r = subprocess.run(["bash", os.path.join(HT, "ram-size.sh"), "--table", table, "--peaks", "/dev/null", "debian12+nope"],
                                capture_output=True, text=True)
             self.assertEqual(r.returncode, 2)
 
     def test_the_queue_takes_the_variant(self):
         q = src("ht1-queue.sh")
-        self.assertRegex(q, r"LINE_RE=.*\|img[|)]")
-        self.assertRegex(q, r"\((?:[a-z]+\|)*img(?:\|[a-z0-9+\[\]-]+)*\)\$ \]\] && gv=")
+        for v in ("img", "rescue"):
+            for name in ("ht1-queue.sh", "ht1-farm.sh"):
+                self.assertRegex(src(name), rf"LINE_RE=.*\|{v}[|)]", name)
+            self.assertRegex(q, rf"\((?:[a-z]+\|)*{v}(?:\|[a-z0-9+\[\]-]+)*\)\$ \]\] && gv=")
 
     def test_img_boot_shell_lines(self):
         import importlib.util
@@ -351,7 +382,8 @@ class Driver(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("img_boot", os.path.join(HT, "img-boot.py"))
         m = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(m)
-        script = ("import sys\nfor i in range(2):\n print('Choose [1-4]: ',end='',flush=True)\n sys.stdin.readline()\n"
+        script = ("import sys\nfor i in range(2):\n print('BackOtter rescue stick (placeholder console) on x\\n\\nChoose [1-4]: ',"
+                  "end='',flush=True)\n sys.stdin.readline()\n"
                   " print('# ',end='',flush=True)\n while 'BKO-IMG-SSHD' not in sys.stdin.readline(): pass\n print('rebooted',flush=True)\n")
         with tempfile.TemporaryDirectory() as t:
             key = os.path.join(t, "k.pub")
@@ -363,6 +395,47 @@ class Driver(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             with open(log) as f:
                 self.assertEqual(f.read().count("Choose [1-4]: "), 2)
+
+    def test_bko_rescues_first_screen_leads_to_the_menu(self):
+        # Since RT13 the console runs bko-rescue (rescue-tui.md, D7): its first screen's key line,
+        # then s (after a Tab when no list has the focus) to its shell, there exec $BKO_MENU to
+        # the console's menu, and 1 as before.  A Machine screen (a list) and a Type a location
+        # (a text field), each once.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("img_boot", os.path.join(HT, "img-boot.py"))
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        lines = (" Arrows | Tab: next | Enter: OK | s: shell | L: lines | C: colour | P: plain",
+                 " Tab: next | Enter: OK | s: shell | L: lines | C: colour | P: plain")
+        script = ("import os, sys\n"
+                  "def key():\n return os.read(0, 1)\n"
+                  "def line():\n b = b''\n while not b.endswith(b'\\n'):\n  c = key()\n  if not c: sys.exit(4)\n  b += c\n return b.decode()\n"
+                  f"for i, kl in enumerate({lines!r}):\n"
+                  " sys.stdout.write('\\x1b[24;1H' + kl + '\\x1b[0m'); sys.stdout.flush()\n"
+                  " got = key()\n"
+                  " if i == 1:\n"
+                  "  if got != b'\\t': print('NOT-TAB', got, flush=True); sys.exit(3)\n"
+                  "  got = key()\n"
+                  " if got != b's': print('NOT-S', got, flush=True); sys.exit(3)\n"
+                  " print('A shell.', flush=True); print('# ', end='', flush=True)\n"
+                  " if line().strip() != 'exec $BKO_MENU': print('NOT-EXEC', flush=True); sys.exit(3)\n"
+                  " print('Choose [1-4]: ', end='', flush=True)\n"
+                  " if line() != '1\\n': sys.exit(3)\n"
+                  " print('# ', end='', flush=True)\n"
+                  " while 'BKO-IMG-SSHD' not in line(): pass\n"
+                  " print('rebooted', flush=True)\n")
+        with tempfile.TemporaryDirectory() as t:
+            key = os.path.join(t, "k.pub")
+            with open(key, "w") as f:
+                f.write("ssh-" + "ed25519 AAAA t2\n")
+            log = os.path.join(t, "console.log")
+            r = subprocess.run([sys.executable, os.path.join(HT, "img-boot.py"), log, "linux", key, "--", sys.executable, "-c", script],
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(log) as f:
+                out = f.read()
+            self.assertEqual(out.count("Choose [1-4]: "), 2, out)
+            self.assertNotIn("NOT-", out)
 
 
 if __name__ == "__main__":

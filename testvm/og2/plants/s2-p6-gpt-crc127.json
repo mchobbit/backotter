@@ -1,0 +1,13 @@
+{
+ "kind": "patch",
+ "harness": "S2",
+ "target": "prop.P6-tables",
+ "budget_slot_min": 30,
+ "expect": {
+  "kind": "oracle",
+  "oracle": "sgdisk",
+  "path_prefix": "tables"
+ },
+ "local_test": "props::s2_p6_gpt_crc127",
+ "local_expect": "module=load::writetable"
+}

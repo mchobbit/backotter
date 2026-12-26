@@ -3,12 +3,14 @@
 # other guests don't, from the host as make-debian-stack.sh does: names and
 # labels that are hard to quote, a FAT media byte that isn't 0xf8, LUKS1
 # with /boot inside and a key file in the initramfs, a home under /var; or,
-# with --4kn, a plain system on a disk of 4096-byte sectors.  HoltTest2's
-# family D (testvm/test2/classes.json); OtterGrind1 round 4's C-GUESTS.
+# with --4kn, a plain system on a disk of 4096-byte sectors; or, with
+# --luks2, the hostile disk with its root on LUKS2.  HoltTest2's family D
+# (testvm/test2/classes.json); OtterGrind1 round 4's C-GUESTS.
 #
-# Usage: sudo ./make-debian-hostile.sh [--4kn] WORK_DIR NAME
+# Usage: sudo ./make-debian-hostile.sh [--4kn | --luks2] WORK_DIR NAME
 #   e.g. sudo ./make-debian-hostile.sh vms/debian13-hostile debian13-hostile
 #        sudo ./make-debian-hostile.sh --4kn vms/debian13-4kn debian13-4kn
+#        sudo ./make-debian-hostile.sh --luks2 /bkoscratch/debian13-hostile-l2-build debian13-hostile-l2
 #
 # debian13-hostile (default): UEFI with Secure Boot (shim-signed and
 # grub-efi-amd64-signed), one GPT disk of DISK_SIZE (9 GiB), 512-byte
@@ -37,6 +39,21 @@
 # makes on this host (GRUB's PBKDF2 is slow: a second or two at the prompt).
 # The user tester's home is /var/home/tester, and /home is a link to
 # var/home (as Fedora's Atomic and openSUSE's MicroOS lay it out).
+#
+# debian13-hostile-l2 (--luks2): the same disk, but partition 2 is LUKS2,
+# its keyslots made with fixed costs so that a comparison can expect exact
+# values (R10, the GRUB-read LUKS2 passphrase keyslot):
+#   slot 0  the passphrase: argon2id, memory 262144 KiB, 4 threads, time
+#           cost 4 (--pbkdf-force-iterations 4), as an installer's first slot
+#   slot 1  /crypto_keyfile.bin: PBKDF2 sha256, 100000 iterations (cheap;
+#           crypttab names it, the initramfs opens the root with it)
+#   slot 2  the passphrase again: PBKDF2 sha256, 400000 iterations, the slot
+#           GRUB 2.12 actually opens (it has no argon2: it skips slot 0)
+# The build checks each slot with --test-passphrase --key-slot N and every
+# keyslot's cost in the header's JSON; the first boot checks the costs
+# again and that GRUB has no argon2.mod.  A comparison guest only: built
+# under /bkoscratch/debian13-hostile-l2-build (testvm/janitor-rules.tsv),
+# never vm-store published, no classes.json entry.
 #
 # debian13-4kn (--4kn): UEFI with Secure Boot as above, one GPT disk of
 # 8 GiB with 4096-byte logical and physical sectors (losetup --sector-size
@@ -86,13 +103,39 @@ NAME_TWIN='twin'
 LABEL_TWIN='same'
 # /data's fstab source: NAME_DATA with its space as \040 (fstab(5)).
 FSTAB_DATA='PARTLABEL=data,\040"x"'
+# --luks2: the keyslots' costs, checked against `cryptsetup luksDump
+# --dump-json-metadata` (stdin) at the build and again at the first boot.
+L2_COSTS='
+import json, sys
+ks = json.load(sys.stdin)["keyslots"]
+want = {
+    "0": {"type": "argon2id", "time": 4, "memory": 262144, "cpus": 4},
+    "1": {"type": "pbkdf2", "hash": "sha256", "iterations": 100000},
+    "2": {"type": "pbkdf2", "hash": "sha256", "iterations": 400000},
+}
+bad = []
+if sorted(ks) != sorted(want):
+    bad.append("keyslots %s, not %s" % (sorted(ks), sorted(want)))
+for n, w in want.items():
+    kdf = ks.get(n, {}).get("kdf", {})
+    for k, v in w.items():
+        if kdf.get(k) != v:
+            bad.append("slot %s kdf.%s is %r, not %r" % (n, k, kdf.get(k), v))
+for b in bad:
+    print("bko-l2-costs: " + b, file=sys.stderr)
+sys.exit(1 if bad else 0)
+'
 
 here=$(dirname "$(realpath "$0")")
 die() { echo "make-debian-hostile: $*" >&2; exit 1; }
 
-kn=no
-[[ ${1:-} == --4kn ]] && { kn=yes; shift; }
-[[ $# -eq 2 ]] || die "usage: $0 [--4kn] WORK_DIR NAME"
+kn=no l2=no
+case ${1:-} in
+    --4kn) kn=yes; shift ;;
+    --luks2) l2=yes; shift ;;
+esac
+[[ ${1:-} != --* ]] || die "usage: $0 [--4kn | --luks2] WORK_DIR NAME"
+[[ $# -eq 2 ]] || die "usage: $0 [--4kn | --luks2] WORK_DIR NAME"
 name=$2
 [[ $name =~ ^[a-z][a-z0-9-]*$ ]] || die "NAME is a host name: lower-case letters, digits and -"
 [[ $EUID -eq 0 ]] || die "must run as root"
@@ -105,6 +148,7 @@ for f in OVMF_CODE_4M.secboot.fd OVMF_VARS_4M.ms.fd; do
     [[ -s /usr/share/OVMF/$f ]] || die "no /usr/share/OVMF/$f (ovmf)"
 done
 if [[ $kn == yes ]]; then SECTOR=4096 DISK_SIZE=8G; else SECTOR=512 DISK_SIZE=9G; fi
+if [[ $l2 == yes ]]; then luks_type=LUKS2; else luks_type=LUKS1; fi
 mkdir -p "$1"
 cd "$1"
 work_dir=$(pwd)
@@ -174,10 +218,29 @@ else
     openssl rand -base64 24 | tr -dc 'A-Za-z0-9' >console-passphrase
     head -c 2048 /dev/urandom >"$work_dir/.crypto_keyfile.bin"
     umask 022
-    cryptsetup luksFormat --batch-mode --type luks1 --pbkdf pbkdf2 --hash sha256 --iter-time 300 \
-        --key-file console-passphrase "${dev}p2"
-    cryptsetup luksAddKey --batch-mode --pbkdf pbkdf2 --iter-time 300 --key-slot 1 \
-        --key-file console-passphrase "${dev}p2" "$work_dir/.crypto_keyfile.bin"
+    if [[ $l2 == yes ]]; then
+        # Fixed costs (the header comment's table), not benchmarked ones.
+        cryptsetup luksFormat --batch-mode --type luks2 --key-slot 0 \
+            --pbkdf argon2id --pbkdf-memory 262144 --pbkdf-parallel 4 --pbkdf-force-iterations 4 \
+            --key-file console-passphrase "${dev}p2"
+        cryptsetup luksAddKey --batch-mode --key-slot 1 \
+            --pbkdf pbkdf2 --hash sha256 --pbkdf-force-iterations 100000 \
+            --key-file console-passphrase "${dev}p2" "$work_dir/.crypto_keyfile.bin"
+        cryptsetup luksAddKey --batch-mode --key-slot 2 \
+            --pbkdf pbkdf2 --hash sha256 --pbkdf-force-iterations 400000 \
+            --key-file console-passphrase "${dev}p2" console-passphrase
+        for s in 0 2; do
+            cryptsetup open --test-passphrase --key-slot $s --key-file console-passphrase "${dev}p2" ||
+                die "the passphrase doesn't open slot $s"
+        done
+        cryptsetup luksDump --dump-json-metadata "${dev}p2" | python3 -c "$L2_COSTS" ||
+            die "the LUKS2 keyslots' costs aren't the fixed ones"
+    else
+        cryptsetup luksFormat --batch-mode --type luks1 --pbkdf pbkdf2 --hash sha256 --iter-time 300 \
+            --key-file console-passphrase "${dev}p2"
+        cryptsetup luksAddKey --batch-mode --pbkdf pbkdf2 --iter-time 300 --key-slot 1 \
+            --key-file console-passphrase "${dev}p2" "$work_dir/.crypto_keyfile.bin"
+    fi
     cryptsetup open --test-passphrase --key-slot 1 --key-file "$work_dir/.crypto_keyfile.bin" "${dev}p2" ||
         die "the key file doesn't open slot 1"
     # Opened here under the guest's own name, so that cryptsetup-initramfs's
@@ -247,7 +310,7 @@ EOF
 else
     cat >"$root/etc/fstab" <<EOF
 # Written by BackOtter's make-debian-hostile.sh.
-# / is LUKS1 (vda2_crypt, crypttab); /data by its GPT name, data, "x"
+# / is $luks_type (vda2_crypt, crypttab); /data by its GPT name, data, "x"
 # (fstab(5): the space as \\040); /srv/a and /srv/b by UUID, since both
 # partitions are named twin and both file systems labelled same.
 UUID=$(uuid "$rootdev") / ext4 errors=remount-ro 0 1
@@ -337,10 +400,23 @@ findmnt -rno TARGET,SOURCE,FSTYPE | grep -E '^(/|/boot/efi) '
 update-initramfs -u -k all
 EOF
     else
-        cat <<'EOF'
-cryptsetup status vda2_crypt | head -n 3
+        echo 'cryptsetup status vda2_crypt | head -n 3'
+        if [[ $l2 == yes ]]; then
+            # The three keyslots' fixed costs (L2_COSTS, as a file of its
+            # own beside this one), and GRUB without argon2: it opens slot 2.
+            cat <<'EOF'
+cryptsetup luksDump --dump-json-metadata /dev/vda2 | python3 /etc/bko-l2-costs.py
+echo "bko-first-boot: LUKS2 keyslot costs ok"
+[ ! -e /usr/lib/grub/x86_64-efi/argon2.mod ]
+echo "bko-first-boot: no argon2.mod"
+EOF
+        else
+            cat <<'EOF'
 # Both keyslots: the passphrase (slot 0) and the key file (slot 1).
 cryptsetup luksDump /dev/vda2 | grep -E '^Key Slot [01]: ENABLED$' | wc -l | grep -qx 2
+EOF
+        fi
+        cat <<'EOF'
 cryptsetup open --test-passphrase --key-slot 1 --key-file /crypto_keyfile.bin /dev/vda2
 findmnt -rno TARGET,SOURCE,FSTYPE | grep -E '^(/|/boot/efi|/data|/srv/a|/srv/b) '
 for m in / /boot/efi /data /srv/a /srv/b; do mountpoint -q $m; done
@@ -354,13 +430,14 @@ EOF
     fi
     cat <<'EOF'
 rm -f /etc/systemd/system/multi-user.target.wants/bko-first-boot.service \
-    /etc/systemd/system/bko-first-boot.service /etc/bko-first-boot
+    /etc/systemd/system/bko-first-boot.service /etc/bko-first-boot /etc/bko-l2-costs.py
 sync
 echo "bko-first-boot: done"
 systemctl --no-block poweroff
 EOF
 } >"$root/etc/bko-first-boot"
 chmod 755 "$root/etc/bko-first-boot"
+[[ $l2 == no ]] || printf '%s' "$L2_COSTS" >"$root/etc/bko-l2-costs.py"
 cat >"$root/etc/systemd/system/bko-first-boot.service" <<'EOF'
 [Unit]
 Description=BackOtter build: check the boot, rebuild the initramfs, power off

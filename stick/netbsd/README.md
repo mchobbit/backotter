@@ -50,7 +50,10 @@ sets extracted as root (so no mtree spec is needed), then `makefs`, `gpt` and
 BIOS: the protective MBR's `gptmbr.bin` (`gpt biosboot -i 2`) loads partition 2's
 `bootxx_ffsv2`, which loads `/boot`.  UEFI: `BOOTX64.EFI` finds the `bootme`
 partition.  Both read `/boot.cfg` (menu: normal, console on the serial port,
-single-user, boot prompt; `--test` puts the console on com0 and waits 1 s).  The
+single-user, boot prompt).  Its end is `boot-tail.release`, a 5 s wait; in the test
+copy, `boot-tail.test` is written over it (`../img_pair.py`; the two are as long as
+each other), which puts the console on com0 and waits 1 s, and nothing else differs
+from the release image.  `--test` builds such an image by hand.  The
 kernel finds its root wedge from the boot loader; no Secure Boot (NetBSD's loaders
 aren't signed).  No first-boot resize, unlike NetBSD's own live image.
 

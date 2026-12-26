@@ -236,12 +236,10 @@ class HeatFields(unittest.TestCase):
     checks, and Chopin's address in its row."""
 
     def test_the_real_table(self):
-        self.assertEqual(H.limit("chopin", "hot_max"), 95)
-        self.assertEqual(H.limit("chopin", "xz_threads"), 2)
-        for h in H.names():
-            if h != "chopin":
-                self.assertIsNone(H.limit(h, "hot_max"), h)
-                self.assertEqual(H.limit(h, "xz_threads"), 4, h)
+        # (cinqcent waits over 95 too since 2026-12-23, the hotter of the two by then; its xz keeps 4 threads.)
+        self.assertEqual({h: H.limit(h, "hot_max") for h in H.names()},
+                         {h: 95 if h in ("chopin", "cinqcent") else None for h in H.names()})
+        self.assertEqual({h: H.limit(h, "xz_threads") for h in H.names()}, {h: 2 if h == "chopin" else 4 for h in H.names()})
         self.assertEqual(H.ssh_fallback("chopin"), ["-o", "HostKeyAlias=chopin.local", "m@192.168.68.184"])   # its lease since 2026-11-28
 
     def test_bad_values_refused(self):

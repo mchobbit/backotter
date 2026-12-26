@@ -3,7 +3,8 @@
 # desktop) on a real machine from another running Linux (the BackOtter rescue
 # stick), the way Nobara's own installer, Calamares 3.3.14-151.fc44 with
 # kpmcore 26.08.3 and Nobara's patches, does "Erase disk" with "Encrypt
-# system" and everything else left as it was, for BackShot1
+# system" and everything else left as it was (or, with --fs btrfs, the file
+# system set to btrfs and the swap as --swap says), for BackShot1
 # (docs/design/nobara.md).  The installer's exec sequence is replayed step by
 # step from its settings and module code (the ISO's
 # /usr/share/calamares/settings.conf and modules/*.conf, the Python modules
@@ -14,8 +15,13 @@
 # as the live session is; the target-side jobs run chrooted into the new
 # system, as Calamares's target_env_call does.  As root, on the rescue:
 #
-#   nobara-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME
+#   nobara-bootstrap.sh [--fs ext4|btrfs] [--swap suspend|file] SERIAL ISO KEYS_DIR HOSTNAME
 #
+#   --fs      the installer's file system drop-down: ext4 (its default, "ext4
+#             with LVM") or btrfs, the only other one it offers
+#   --swap    its swap drop-down, for btrfs: suspend ("Swap (with
+#             Hibernate)", initialSwapChoice, the default) or file ("Swap to
+#             file"); ext4 takes only suspend (its swap is a volume)
 #   SERIAL    the one disk to ERASE, by serial number (lsblk -dno SERIAL):
 #             not a USB disk, not the one holding ISO or KEYS_DIR, not the
 #             stick's
@@ -70,6 +76,41 @@
 # through the ESP's fallback EFI/BOOT/BOOTX64.EFI (shim, whose fbx64 makes
 # the "Fedora" NVRAM entry from EFI/fedora/BOOTX64.CSV).
 #
+# --fs btrfs (docs/design/nobara.md, "The btrfs layout"): no LVM (the patched
+# doAutopartition sets nobaraLvmFileSystem only for ext4 and xfs), and the
+# swap is the stock partition module's.  p1 and p2 as above; then
+#   p3  to the root's end, GPT name root (layoutApply's default label),
+#       type 0FC63DAF: LUKS2 as above, opened as luks-<LUKS UUID>, holding
+#       btrfs (mkfs.btrfs --force; btrfs filesystem label "": no label;
+#       btrfs check), subvolumes /@ at / and /@home at /home (mount.conf's
+#       btrfsSubvolumes), and with --swap file /@swap at /swap
+#   p4  --swap suspend: the swap partition, UNENCRYPTED (doAutopartition's
+#       createNewPartition, and the patch's swap exception in
+#       createPartitions), from the root's end (4 KiB-aligned) to the last
+#       usable sector, the suggestion's size (1.1 x the RAM ramp, as for
+#       ext4's swap volume), no GPT name, type 0657FD6D, mkswap then
+#       swaplabel --label swap; left out when the disk hasn't room for
+#       32 GiB + 600 MiB + the swap after the ESP (the installer's rule)
+# --swap file: no p4; fstab's job makes /swap/swapfile, 512 MiB of zeros
+# (chattr +C +m first: no CoW, no compression), mode 600, mkswap.  The mount
+# module mounts the btrfs with mount.conf's options, makes the subvolumes,
+# unmounts it and mounts each (subvol=/@,... ; /@swap with the btrfs_swap
+# options).  fstab: the btrfs lines name /dev/mapper/luks-<UUID>, pass 0,
+# options subvol=/@,defaults,relatime,compress=zstd:1,discard=async,
+# X-fstrim.notrim,x-systemd.device-timeout=0 (/@swap: subvol=/@swap,
+# defaults,relatime,discard=async,X-fstrim.notrim), swap UUID= or
+# /swap/swapfile, and /tmp on a tmpfs when the root's disk is an SSD (here
+# the partition's disk is read).  crypttab: the fstab module's padded line,
+# luks-<UUID> UUID=<UUID> none luks,discard,x-initrd.attach (no rewrite).
+# luksbootkeyfile: /boot is unencrypted, so no key file; dracutlukscfg
+# writes /etc/dracut.conf.d/calamares-luks.conf (install_items /etc/crypttab;
+# no swap line: the swap isn't LUKS).  nobaralvm (configure) writes only
+# offline.json, storage.json {"fs": "btrfs"} and GRUB_DEFAULT=saved.
+# grubcfg: GRUB_CMDLINE_LINUX_DEFAULT 'quiet rhgb rd.luks.uuid=U
+# rd.luks.options=U=discard,x-initrd.attach splash [resume=UUID=<p4>]', no
+# GRUB_ENABLE_CRYPTODISK (/boot is unencrypted: GRUB asks for nothing);
+# grub2-mkconfig's 10_linux adds root=UUID=<btrfs> rootflags=subvol=@.
+#
 # A stock installer-made system: unlocked at boot by the typed passphrase
 # (systemd-cryptsetup in dracut's initramfs asks behind Plymouth), no key
 # file, no BackShot1 unlock (bs1-adopt adds it afterwards: family S, which
@@ -87,7 +128,7 @@
 # file of the new system.  Prints BKO-NOBARA-INSTALL-OK.
 #
 # Where this is not the installer: the live session's swapon of the new swap
-# volume is left out (it only puts the live session's pages there);
+# volume (btrfs: partition) is left out (it only puts the live session's pages there);
 # /etc/grub.d/30_os-prober is non-executable while the script builds
 # (restored after), so the stick and the backup drive aren't listed in the
 # new grub.cfg; the live kernel is Nobara's EAC kernel (the ISO's pxeboot
@@ -98,7 +139,7 @@
 # left out.
 
 set -euo pipefail
-USAGE="usage: nobara-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME"
+USAGE="usage: nobara-bootstrap.sh [--fs ext4|btrfs] [--swap suspend|file] SERIAL ISO KEYS_DIR HOSTNAME"
 ISO_SHA256=0d2c5426370645b6590ac785607cc9d7d858dd54385ebc4d987887af2e8124ea
 ISO_NAME=Nobara-44-Desktop-2026-12-04.iso
 # The installer's layout (doAutopartition, partition.conf, Nobara's patches).
@@ -111,6 +152,14 @@ BOOT_NAME=boot
 PV_NAME="Nobara LVM (system, home, rollback)"
 GUID_ESP=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
 GUID_LINUX=0FC63DAF-8483-4772-8E79-3D69D8477DE4
+# btrfs: the root partition's default label, the swap partition's type
+# (kpmcore's sfdisk typemap), mount.conf's options and subvolumes, the
+# fstab module's swap file.
+ROOT_NAME=root
+GUID_SWAP=0657FD6D-A4AB-43C4-84E5-0933C84B4F4F
+BTRFS_OPTS=defaults,relatime,compress=zstd:1,discard=async,X-fstrim.notrim,x-systemd.device-timeout=0
+BTRFS_SWAP_OPTS=defaults,relatime,discard=async,X-fstrim.notrim
+SWAPFILE_MIB=512
 REQUIRED_GIB=32
 EFI_ID=fedora
 # The image's two kernels; the live session runs the EAC one.
@@ -163,6 +212,43 @@ layout_sfdisk() {
     echo "start=$s3, size=$((last - s3 + 1)), type=$GUID_LINUX, name=\"$PV_NAME\""
 }
 
+# swap_partition_fits SECTORS SWAP_BYTES: doAutopartition's shouldCreateSwap:
+# the space after the ESP (to the last usable sector) is more than
+# requiredStorage + 600 MiB + the swap.
+swap_partition_fits() {
+    local first=$(( (ESP_START_MIB + ESP_MIB) * 2048 ))
+    (( ($(last_usable "$1") - first + 1) * 512 > REQUIRED_GIB * 1073741824 + 600 * 1048576 + $2 ))
+}
+
+# btrfs_root_end SECTORS SWAP_BYTES: the root partition's last sector:
+# doAutopartition's lastSectorForRoot, the last usable sector less the swap
+# (SWAP_BYTES / 512 + 1 sectors), its end on 4 KiB; with no swap partition
+# (SWAP_BYTES 0) the last usable sector.
+btrfs_root_end() {
+    local last x
+    last=$(last_usable "$1")
+    if (( $2 == 0 )); then echo "$last"; return 0; fi
+    x=$((last - ($2 / 512 + 1)))
+    echo $((x - (x + 1) % 8))
+}
+
+# layout_btrfs_sfdisk SECTORS SWAP_BYTES: the btrfs choice's partition table:
+# the ESP and /boot as for ext4, the root (GPT name root) to btrfs_root_end,
+# and with SWAP_BYTES > 0 the swap partition after it to the last usable
+# sector (no GPT name: partition.conf sets no swapPartitionName).
+layout_btrfs_sfdisk() {
+    local mib=2048 s1 s2 s3 end
+    s1=$((ESP_START_MIB * mib))
+    s2=$((s1 + ESP_MIB * mib))
+    s3=$((s2 + BOOT_MIB * mib))
+    end=$(btrfs_root_end "$1" "$2")
+    echo "label: gpt"
+    echo "start=$s1, size=$((ESP_MIB * mib)), type=$GUID_ESP, name=\"$ESP_NAME\""
+    echo "start=$s2, size=$((BOOT_MIB * mib)), type=$GUID_LINUX, name=\"$BOOT_NAME\""
+    echo "start=$s3, size=$((end - s3 + 1)), type=$GUID_LINUX, name=\"$ROOT_NAME\""
+    if (( $2 > 0 )); then echo "start=$((end + 1)), size=$(( $(last_usable "$1") - end )), type=$GUID_SWAP"; fi
+}
+
 # swap_suggestion RAM_BYTES: the partition module's swapSuggestion for
 # initialSwapChoice suspend (FullSwap: no 8 GiB cap, no 10% cap): twice the
 # RAM up to 4 GiB, 8 GiB up to 8 GiB, the RAM above; times 1.1, rounded
@@ -200,6 +286,13 @@ kernel_params() {
     printf 'rd.lvm.lv=%s/root rd.lvm.lv=%s/swap rd.luks.uuid=%s rd.luks.options=%s=discard,x-initrd.attach\n' "$1" "$1" "$2" "$2"
 }
 
+# btrfs_kernel_params LUKS_UUID: grubcfg's cryptdevice_params for a claimed
+# LUKS root under dracut (no nobaraLvmKernelParams, no key file word: no
+# mkinitcpio systemd hook).
+btrfs_kernel_params() {
+    printf 'rd.luks.uuid=%s rd.luks.options=%s=discard,x-initrd.attach\n' "$1" "$1"
+}
+
 # fstab_disk_name DEVICE: the fstab module's disk_name_for_partition (the
 # root volume's /dev/VG/root gives "root").
 fstab_disk_name() {
@@ -226,7 +319,7 @@ crypttab_line() { printf '%-21s %-45s %s %s\n' "$1" "$2" "$3" "$4"; }
 # and swap volumes), each with the mount module's options for its mount
 # point (none for swap: defaults); /tmp on a tmpfs only when the root's
 # disk is an SSD.
-fstab_text() {
+fstab_header() {
     cat <<'EOF'
 # /etc/fstab: static file system information.
 #
@@ -236,11 +329,32 @@ fstab_text() {
 #
 # <file system>             <mount point>  <type>  <options>  <dump>  <pass>
 EOF
+}
+fstab_text() {
+    fstab_header
     fstab_line "UUID=$1" /boot/efi vfat defaults,relatime,umask=0077 2
     fstab_line "UUID=$2" /boot ext4 defaults,relatime,nodiscard 2
     fstab_line "UUID=$3" / ext4 defaults,relatime,nodiscard 1
     fstab_line "UUID=$4" /home ext4 defaults,relatime,nodiscard 2
     fstab_line "UUID=$5" swap swap defaults 0
+    if [[ $6 == yes ]]; then fstab_line tmpfs /tmp tmpfs defaults,relatime,mode=1777 0; fi
+}
+
+# fstab_btrfs_text ESP_UUID BOOT_UUID MAPPER SWAP_UUID SWAPFILE ROOT_SSD: the
+# btrfs choice's /etc/fstab, globalstorage's partitions in disk order: the
+# ESP, /boot, the root, whose line becomes one per subvolume (mount's
+# btrfsSubvolumes: /, /home, and /swap with SWAPFILE yes), named by its LUKS
+# mapping, pass 0; the swap partition (SWAP_UUID, empty for none); then
+# the swap file the fstab module adds (SWAPFILE yes); /tmp as fstab_text.
+fstab_btrfs_text() {
+    fstab_header
+    fstab_line "UUID=$1" /boot/efi vfat defaults,relatime,umask=0077 2
+    fstab_line "UUID=$2" /boot ext4 defaults,relatime,nodiscard 2
+    fstab_line "/dev/mapper/$3" / btrfs "subvol=/@,$BTRFS_OPTS" 0
+    fstab_line "/dev/mapper/$3" /home btrfs "subvol=/@home,$BTRFS_OPTS" 0
+    if [[ $5 == yes ]]; then fstab_line "/dev/mapper/$3" /swap btrfs "subvol=/@swap,$BTRFS_SWAP_OPTS" 0; fi
+    if [[ -n $4 ]]; then fstab_line "UUID=$4" swap swap defaults 0; fi
+    if [[ $5 == yes ]]; then fstab_line /swap/swapfile swap swap defaults 0; fi
     if [[ $6 == yes ]]; then fstab_line tmpfs /tmp tmpfs defaults,relatime,mode=1777 0; fi
 }
 
@@ -282,16 +396,27 @@ dracut_lvm_conf() {
         "$(kernel_params "$1" "$2")"
 }
 
+# dracut_luks_conf: dracutlukscfg's /etc/dracut.conf.d/calamares-luks.conf
+# for an encrypted root with an unencrypted /boot and no LUKS swap.
+dracut_luks_conf() {
+    printf '# Configuration file automatically written by the Calamares system installer\n'
+    printf '# (This file is written once at install time and should be safe to edit.)\n'
+    printf '# Enables support for LUKS full disk encryption with single sign on from GRUB.\n\n'
+    printf '# force installing /etc/crypttab even if hostonly="no"\ninstall_items+=" /etc/crypttab "\n'
+}
+
 # grub_default_text KERNEL_PARAMS SWAP_UUID PLYMOUTH DISTRIBUTOR: grubcfg's
 # /etc/default/grub (overwrite true): its defaults in key order (the
 # module's configuration reaches Python as a QVariantMap, so sorted), then
 # the command line (kernel_params, nobaraLvmKernelParams, splash with
 # Plymouth, resume= for the swap volume) and the distributor.  No
-# GRUB_ENABLE_CRYPTODISK: the root volume carries no luksMapperName.
+# GRUB_ENABLE_CRYPTODISK: the root volume carries no luksMapperName (and
+# with btrfs, /boot is unencrypted).  btrfs: btrfs_kernel_params, and
+# SWAP_UUID empty with a swap file (no resume=).
 grub_default_text() {
     local cmd="quiet rhgb $1"
     [[ $3 != yes ]] || cmd="$cmd splash"
-    cmd="$cmd resume=UUID=$2"
+    [[ -z $2 ]] || cmd="$cmd resume=UUID=$2"
     printf "GRUB_DEFAULT='saved'\nGRUB_DISABLE_RECOVERY='true'\nGRUB_DISABLE_SUBMENU='true'\nGRUB_ENABLE_BLSCFG='true'\n"
     printf "GRUB_TERMINAL_OUTPUT='console'\nGRUB_TIMEOUT='5'\nGRUB_CMDLINE_LINUX_DEFAULT='%s'\nGRUB_DISTRIBUTOR='%s'\n" "$cmd" "$4"
 }
@@ -410,20 +535,24 @@ PY
 # nobaralvm_files ROOT VG PV ROOT_BYTES HOME_BYTES RESERVE_BYTES SWAP_BYTES:
 # nobaralvm's configure, its files: offline.json, storage.json
 # (nobaraLvmCreated as globalstorage gives it back, a QVariantMap: keys in
-# order) and /etc/default/grub's GRUB_DEFAULT=saved.
+# order) and /etc/default/grub's GRUB_DEFAULT=saved.  nobaralvm_files ROOT
+# alone: the btrfs choice's (nobaraGuidedStorage with nothing created:
+# storage.json {"fs": "btrfs"}).
 nobaralvm_files() {
     "${PY[@]}" - "$@" <<'PY'
 import json, re, sys
 from pathlib import Path
 root = Path(sys.argv[1])
-plan = dict(rootBytes=int(sys.argv[4]), homeBytes=int(sys.argv[5]), reserveBytes=int(sys.argv[6]), swapBytes=int(sys.argv[7]))
-created = dict(sorted(dict(vg=sys.argv[2], pv=sys.argv[3], fs="ext4", encrypted=True, **plan).items()))
+created = None
+if len(sys.argv) > 2:
+    plan = dict(rootBytes=int(sys.argv[4]), homeBytes=int(sys.argv[5]), reserveBytes=int(sys.argv[6]), swapBytes=int(sys.argv[7]))
+    created = dict(sorted(dict(vg=sys.argv[2], pv=sys.argv[3], fs="ext4", encrypted=True, **plan).items()))
 policy = root / "etc/nobara-updater/offline.json"
 policy.parent.mkdir(parents=True, exist_ok=True)
 settings = json.loads(policy.read_text()) if policy.exists() else {}
 settings["require_offline_recovery"] = True
 policy.write_text(json.dumps(settings, indent=2) + "\n")
-(policy.parent / "storage.json").write_text(json.dumps(created, indent=2) + "\n")
+(policy.parent / "storage.json").write_text(json.dumps(created or {"fs": "btrfs"}, indent=2) + "\n")
 defaults = root / "etc/default/grub"
 text = defaults.read_text() if defaults.exists() else ""
 text = re.sub(r"(?m)^\s*GRUB_DEFAULT=.*\n?", "", text)
@@ -432,6 +561,17 @@ PY
 }
 
 # --- Arguments --------------------------------------------------------------------------
+FS=ext4 SWAP=suspend
+while [[ $# -gt 0 && $1 == --* ]]; do
+    case $1 in
+    --fs) [[ $# -ge 2 ]] || die "$USAGE"; FS=$2; shift 2 ;;
+    --swap) [[ $# -ge 2 ]] || die "$USAGE"; SWAP=$2; shift 2 ;;
+    *) die "$USAGE" ;;
+    esac
+done
+[[ $FS == ext4 || $FS == btrfs ]] || die "--fs takes ext4 or btrfs (the installer's two), not \"$FS\""
+[[ $SWAP == suspend || $SWAP == file ]] || die "--swap takes suspend or file, not \"$SWAP\""
+[[ $FS == btrfs || $SWAP == suspend ]] || die "--swap $SWAP is for --fs btrfs: ext4's swap is a volume of the installer's LVM layout"
 [[ $# -eq 4 ]] || die "$USAGE"
 SERIAL=$1 ISO=$2 KEYS=$3 HOST=$4
 [[ $SERIAL =~ ^[A-Za-z0-9._-]+$ ]] || die "SERIAL \"$SERIAL\" isn't a plain serial number"
@@ -489,7 +629,7 @@ if src=$(findmnt -nro SOURCE /cdrom 2>/dev/null) && [[ -n $src ]]; then on_disk 
 mps=$(lsblk -nro MOUNTPOINTS "$DISK") || die "lsblk can't list what is mounted from $DISK"
 if grep -q . <<<"$mps"; then die "something on $DISK is mounted"; fi
 part() { case $DISK in *[0-9]) echo "${DISK}p$1" ;; *) echo "$DISK$1" ;; esac; }
-ESP=$(part 1) BOOTP=$(part 2) PVP=$(part 3)
+ESP=$(part 1) BOOTP=$(part 2) PVP=$(part 3) SWAPP=""
 lss=$(blockdev --getss "$DISK")
 [[ $lss == 512 ]] || die "$DISK has $lss-byte logical sectors: this replay of the installer's layout knows only 512"
 sectors=$(blockdev --getsz "$DISK")
@@ -500,11 +640,27 @@ ram=$(awk '$1 == "MemTotal:" { print $2 }' /proc/meminfo)
 [[ $ram =~ ^[0-9]+$ ]] || die "no MemTotal in /proc/meminfo"
 ram=$((ram * 1024))
 SWAP_SUGGESTED=$(swap_suggestion "$ram")
-pv_sectors=$(layout_sfdisk "$sectors" | sed -n '4s/.* size=\([0-9]*\),.*/\1/p')
-plan=$(lvm_plan $((pv_sectors * 512)) "$SWAP_SUGGESTED" $((REQUIRED_GIB * 1073741824))) ||
-    die "$DISK ($((sectors / 2097152)) GiB) can't hold the installer's LVM layout (its Next button stays off); it needs about 98 GiB"
-read -r ROOT_B HOME_B RESERVE_B SWAP_B <<<"$plan"
-echo "plan: root=$ROOT_B home=$HOME_B reserve=$RESERVE_B swap=$SWAP_B (MemTotal $ram B, suggested swap $SWAP_SUGGESTED B, PV partition $((pv_sectors * 512)) B)"
+if [[ $FS == ext4 ]]; then
+    pv_sectors=$(layout_sfdisk "$sectors" | sed -n '4s/.* size=\([0-9]*\),.*/\1/p')
+    plan=$(lvm_plan $((pv_sectors * 512)) "$SWAP_SUGGESTED" $((REQUIRED_GIB * 1073741824))) ||
+        die "$DISK ($((sectors / 2097152)) GiB) can't hold the installer's LVM layout (its Next button stays off); it needs about 98 GiB"
+    read -r ROOT_B HOME_B RESERVE_B SWAP_B <<<"$plan"
+    echo "plan: root=$ROOT_B home=$HOME_B reserve=$RESERVE_B swap=$SWAP_B (MemTotal $ram B, suggested swap $SWAP_SUGGESTED B, PV partition $((pv_sectors * 512)) B)"
+else
+    # The welcome module's requiredStorage; with btrfs the partition module
+    # needs nothing more (its swap partition is left out without room).
+    (( sectors * 512 >= REQUIRED_GIB * 1073741824 )) || die "$DISK ($((sectors / 2097152)) GiB) is under welcome.conf's requiredStorage ($REQUIRED_GIB GiB)"
+    SWAP_B=0
+    if [[ $SWAP == suspend ]]; then
+        if swap_partition_fits "$sectors" "$SWAP_SUGGESTED"; then SWAP_B=$SWAP_SUGGESTED SWAPP=$(part 4)
+        else echo "no room for the swap partition ($SWAP_SUGGESTED B): the installer makes none"; fi
+    fi
+    root_end=$(btrfs_root_end "$sectors" "$SWAP_B")
+    if [[ $SWAP == file ]]; then swapdesc="file /swap/swapfile ($SWAPFILE_MIB MiB)"
+    elif [[ -n $SWAPP ]]; then swapdesc="partition $(( ($(last_usable "$sectors") - root_end) * 512 )) B, unencrypted"
+    else swapdesc=none; fi
+    echo "plan: btrfs root partition $(( (root_end - (ESP_START_MIB + ESP_MIB + BOOT_MIB) * 2048 + 1) * 512 )) B, swap $swapdesc (MemTotal $ram B, suggested swap $SWAP_SUGGESTED B)"
+fi
 
 # --- The live system: the ISO's squashfs under a tmpfs, chrooted into -----------------
 # $W is a private tmpfs: nothing mounted below it reaches other mount
@@ -598,6 +754,22 @@ req=$(awk '$1 == "requiredStorage:" { print $2; exit }' "$L/usr/share/calamares/
 [[ $req == "$REQUIRED_GIB" ]] || die "welcome.conf's requiredStorage is \"$req\", not $REQUIRED_GIB"
 grep -qx 'defaultFileSystemType:  "ext4"' "$L/usr/share/calamares/modules/partition.conf" ||
     die "partition.conf's defaultFileSystemType isn't ext4: the layout below isn't the installer's"
+if [[ $FS == btrfs ]]; then
+    # The settings the btrfs replay follows, as the ISO has them.
+    for t in mkfs.btrfs btrfs swaplabel chattr; do
+        live sh -c "command -v $t" >/dev/null || die "the live root has no $t"
+    done
+    for want in 'availableFileSystemTypes:  ["ext4","btrfs"]' 'initialSwapChoice: suspend' \
+        '    - suspend   # At least main memory size' '    - file      # To swap file instead of partition'; do
+        grep -qxF "$want" "$L/usr/share/calamares/modules/partition.conf" || die "partition.conf has no line \"$want\": the btrfs layout below isn't the installer's"
+    done
+    ! grep -qE '^[[:space:]]*swapPartitionName:' "$L/usr/share/calamares/modules/partition.conf" ||
+        die "partition.conf names the swap partition: the btrfs layout below leaves it unnamed"
+    for want in '    - mountPoint: /' '      subvolume: /@' '    - mountPoint: /home' '      subvolume: /@home' \
+        'btrfsSwapSubvol: /@swap' "      options: [ ${BTRFS_OPTS//,/, } ]" "      options: [ ${BTRFS_SWAP_OPTS//,/, } ]"; do
+        grep -qxF "$want" "$L/usr/share/calamares/modules/mount.conf" || die "mount.conf has no line \"$want\": the btrfs layout below isn't the installer's"
+    done
+fi
 
 # --- partition: erase, the table, the file systems, LUKS, the PV ----------------------
 step "erasing $DISK ($SERIAL, $(lsblk -dno SIZE,MODEL "$DISK" | tr -s ' '))"
@@ -616,14 +788,23 @@ dd if=/dev/zero of="$DISK" bs=512 seek=$((sectors - 2048)) count=2048 conv=fsync
 blockdev --rereadpt "$DISK" 2>/dev/null || true
 udevadm settle
 
-step "partitioning: $ESP_NAME ${ESP_MIB} MiB at ${ESP_START_MIB} MiB, $BOOT_NAME ${BOOT_MIB} MiB, \"$PV_NAME\" to sector $(last_usable "$sectors")"
-layout_sfdisk "$sectors" | live sfdisk --quiet --wipe always "$DISK"
+if [[ $FS == ext4 ]]; then
+    step "partitioning: $ESP_NAME ${ESP_MIB} MiB at ${ESP_START_MIB} MiB, $BOOT_NAME ${BOOT_MIB} MiB, \"$PV_NAME\" to sector $(last_usable "$sectors")"
+    layout_sfdisk "$sectors" | live sfdisk --quiet --wipe always "$DISK"
+else
+    step "partitioning: $ESP_NAME ${ESP_MIB} MiB at ${ESP_START_MIB} MiB, $BOOT_NAME ${BOOT_MIB} MiB, $ROOT_NAME to sector $root_end$([[ -z $SWAPP ]] || echo ", swap to sector $(last_usable "$sectors")")"
+    layout_btrfs_sfdisk "$sectors" "$SWAP_B" | live sfdisk --quiet --wipe always "$DISK"
+fi
 udevadm settle
 for _ in $(seq 20); do [[ -b $ESP && -b $BOOTP && -b $PVP ]] && break; sleep 1; udevadm settle; done
 [[ -b $ESP && -b $BOOTP && -b $PVP ]] || die "no $ESP, $BOOTP and $PVP after partitioning"
-for p in "$ESP" "$BOOTP" "$PVP"; do dd if=/dev/zero of="$p" bs=1M count=4 conv=fsync status=none; done
+if [[ -n $SWAPP ]]; then
+    for _ in $(seq 20); do [[ -b $SWAPP ]] && break; sleep 1; udevadm settle; done
+    [[ -b $SWAPP ]] || die "no $SWAPP after partitioning"
+fi
+for p in "$ESP" "$BOOTP" "$PVP" ${SWAPP:+"$SWAPP"}; do dd if=/dev/zero of="$p" bs=1M count=4 conv=fsync status=none; done
 
-step "file systems, LUKS2 and the PV, with the live system's tools (kpmcore's commands)"
+step "file systems, LUKS2 and $([[ $FS == ext4 ]] && echo "the PV" || echo "btrfs"), with the live system's tools (kpmcore's commands)"
 live mkfs.fat -F32 -I -v "$ESP" >/dev/null
 live fatlabel "$ESP" -r >/dev/null
 live fsck.fat -a -w -v "$ESP" >/dev/null
@@ -638,54 +819,91 @@ MAP=luks-$LUKS_UUID
 live cryptsetup open --key-file=- "$PVP" "$MAP" <"$KEY"
 live cryptsetup luksDump "$PVP" | grep -E '^(Version|UUID|Label):|^\s+(cipher|sector|PBKDF|Hash):' | sort -u || true
 udevadm settle
-PV=/dev/mapper/$MAP
-live lvm pvcreate --force "$PV" >/dev/null
-live lvm pvck --verbose "$PV" >/dev/null
+if [[ $FS == ext4 ]]; then
+    PV=/dev/mapper/$MAP
+    live lvm pvcreate --force "$PV" >/dev/null
+    live lvm pvck --verbose "$PV" >/dev/null
+else
+    # The root: btrfs on the mapping (luks2::create, then the label and check
+    # jobs on the inner file system: no label).
+    live mkfs.btrfs --force "/dev/mapper/$MAP" >/dev/null
+    live btrfs filesystem label "/dev/mapper/$MAP" ""
+    live btrfs check "/dev/mapper/$MAP" >/dev/null
+    # The swap partition, unencrypted: mkswap, the type (sfdisk --part-type,
+    # in the table above), swaplabel; linuxswap has no check.
+    if [[ -n $SWAPP ]]; then
+        live mkswap "$SWAPP" >/dev/null
+        live swaplabel --label swap "$SWAPP"
+    fi
+fi
+uuid() { blkid -s UUID -o value "$1"; }
 
 # --- nobaralvm (create) -------------------------------------------------------------------
-step "nobaralvm: the VG and its volumes"
-[[ $(live blkid -s TYPE -o value "$PV") == LVM2_member ]] || die "$PV isn't an LVM PV"
-pvsize=$(live lvm pvs --noheadings --units b --nosuffix -o pv_size "$PV" | tr -d ' ')
-(( pvsize >= ROOT_B + HOME_B + RESERVE_B + SWAP_B + 4194304 )) || die "the PV ($pvsize B) is smaller than the plan"
-VG=nobara_$(od -An -tx1 -N6 /dev/urandom | tr -d ' \n')
-live lvm vgcreate --physicalextentsize 4M --devices "$PV" "$VG" "$PV" >/dev/null
-vgfree=$(live lvm vgs --noheadings --units b --nosuffix -o vg_free "$VG" | tr -d ' ')
-(( vgfree >= ROOT_B + HOME_B + RESERVE_B + SWAP_B )) || die "the VG ($vgfree B free) can't hold the plan"
-live lvm lvcreate --yes --devices "$PV" --size "${ROOT_B}B" --name root "$VG" >/dev/null
-live lvm lvcreate --yes --devices "$PV" --size "${HOME_B}B" --name home "$VG" >/dev/null
-live lvm lvcreate --yes --devices "$PV" --size "${SWAP_B}B" --name swap "$VG" >/dev/null
-live lvm lvcreate --yes --devices "$PV" --size "${RESERVE_B}B" --name nobara_reserve \
-    --permission r --zero n --wipesignatures n --addtag nobara.rollback.reserve "$VG" >/dev/null
-live udevadm settle
-# The stick's udev makes the /dev/VG/LV links; should it not, lvm does.
-[[ -b /dev/$VG/root && -b /dev/$VG/home && -b /dev/$VG/swap ]] || live lvm vgmknodes "$VG"
-[[ -b /dev/$VG/root && -b /dev/$VG/home && -b /dev/$VG/swap ]] || die "no /dev/$VG/root, home and swap"
-live mkfs.ext4 -L nobara_root -O metadata_csum "/dev/$VG/root" >/dev/null
-live tune2fs -l "/dev/$VG/root" | grep -E '^Filesystem features:' | grep -qw metadata_csum || die "the root volume has no metadata_csum"
-live mkfs.ext4 -L nobara_home -O metadata_csum "/dev/$VG/home" >/dev/null
-live tune2fs -l "/dev/$VG/home" | grep -E '^Filesystem features:' | grep -qw metadata_csum || die "the home volume has no metadata_csum"
-live mkswap -L swap "/dev/$VG/swap" >/dev/null
-udevadm settle
-uuid() { blkid -s UUID -o value "$1"; }
-ESP_UUID=$(uuid "$ESP") BOOT_UUID=$(uuid "$BOOTP")
-ROOT_UUID=$(uuid "/dev/$VG/root") HOME_UUID=$(uuid "/dev/$VG/home") SWAP_UUID=$(uuid "/dev/$VG/swap")
-for u in "$ESP_UUID" "$BOOT_UUID" "$ROOT_UUID" "$HOME_UUID" "$SWAP_UUID"; do [[ -n $u ]] || die "a new file system has no UUID"; done
-KPARAMS=$(kernel_params "$VG" "$LUKS_UUID")
-live lvm lvs -o lv_name,lv_size,lv_attr,lv_tags --units b "$VG"
+if [[ $FS == ext4 ]]; then
+    step "nobaralvm: the VG and its volumes"
+    [[ $(live blkid -s TYPE -o value "$PV") == LVM2_member ]] || die "$PV isn't an LVM PV"
+    pvsize=$(live lvm pvs --noheadings --units b --nosuffix -o pv_size "$PV" | tr -d ' ')
+    (( pvsize >= ROOT_B + HOME_B + RESERVE_B + SWAP_B + 4194304 )) || die "the PV ($pvsize B) is smaller than the plan"
+    VG=nobara_$(od -An -tx1 -N6 /dev/urandom | tr -d ' \n')
+    live lvm vgcreate --physicalextentsize 4M --devices "$PV" "$VG" "$PV" >/dev/null
+    vgfree=$(live lvm vgs --noheadings --units b --nosuffix -o vg_free "$VG" | tr -d ' ')
+    (( vgfree >= ROOT_B + HOME_B + RESERVE_B + SWAP_B )) || die "the VG ($vgfree B free) can't hold the plan"
+    live lvm lvcreate --yes --devices "$PV" --size "${ROOT_B}B" --name root "$VG" >/dev/null
+    live lvm lvcreate --yes --devices "$PV" --size "${HOME_B}B" --name home "$VG" >/dev/null
+    live lvm lvcreate --yes --devices "$PV" --size "${SWAP_B}B" --name swap "$VG" >/dev/null
+    live lvm lvcreate --yes --devices "$PV" --size "${RESERVE_B}B" --name nobara_reserve \
+        --permission r --zero n --wipesignatures n --addtag nobara.rollback.reserve "$VG" >/dev/null
+    live udevadm settle
+    # The stick's udev makes the /dev/VG/LV links; should it not, lvm does.
+    [[ -b /dev/$VG/root && -b /dev/$VG/home && -b /dev/$VG/swap ]] || live lvm vgmknodes "$VG"
+    [[ -b /dev/$VG/root && -b /dev/$VG/home && -b /dev/$VG/swap ]] || die "no /dev/$VG/root, home and swap"
+    live mkfs.ext4 -L nobara_root -O metadata_csum "/dev/$VG/root" >/dev/null
+    live tune2fs -l "/dev/$VG/root" | grep -E '^Filesystem features:' | grep -qw metadata_csum || die "the root volume has no metadata_csum"
+    live mkfs.ext4 -L nobara_home -O metadata_csum "/dev/$VG/home" >/dev/null
+    live tune2fs -l "/dev/$VG/home" | grep -E '^Filesystem features:' | grep -qw metadata_csum || die "the home volume has no metadata_csum"
+    live mkswap -L swap "/dev/$VG/swap" >/dev/null
+    udevadm settle
+    ESP_UUID=$(uuid "$ESP") BOOT_UUID=$(uuid "$BOOTP")
+    ROOT_UUID=$(uuid "/dev/$VG/root") HOME_UUID=$(uuid "/dev/$VG/home") SWAP_UUID=$(uuid "/dev/$VG/swap")
+    for u in "$ESP_UUID" "$BOOT_UUID" "$ROOT_UUID" "$HOME_UUID" "$SWAP_UUID"; do [[ -n $u ]] || die "a new file system has no UUID"; done
+    KPARAMS=$(kernel_params "$VG" "$LUKS_UUID")
+    live lvm lvs -o lv_name,lv_size,lv_attr,lv_tags --units b "$VG"
+else
+    step "nobaralvm: nothing to create (btrfs: no nobaraLvmFileSystem)"
+    udevadm settle
+    ESP_UUID=$(uuid "$ESP") BOOT_UUID=$(uuid "$BOOTP") BTRFS_UUID=$(uuid "/dev/mapper/$MAP") SWAP_UUID=""
+    [[ -z $SWAPP ]] || SWAP_UUID=$(uuid "$SWAPP")
+    for u in "$ESP_UUID" "$BOOT_UUID" "$BTRFS_UUID" ${SWAPP:+"$SWAP_UUID"}; do [[ -n $u ]] || die "a new file system has no UUID"; done
+    KPARAMS=$(btrfs_kernel_params "$LUKS_UUID")
+fi
 
 # --- mount ------------------------------------------------------------------------------
 # In lexical order of the mount points, the partitions' and mount.conf's
 # extraMounts together (Calamares's chcon --reference before each mount is
 # left out: SELinux is disabled in the image).  The installer swaps onto the
-# new swap volume too (left out, above).
+# new swap volume (or btrfs's swap partition) too (left out, above).
 TL=$(live mktemp -d /tmp/calamares-root-XXXXXXXX)
 T=$L$TL
 step "mounting the target at $TL"
-mount -t ext4 -o defaults,relatime,nodiscard "/dev/$VG/root" "$T"
+if [[ $FS == ext4 ]]; then
+    mount -t ext4 -o defaults,relatime,nodiscard "/dev/$VG/root" "$T"
+else
+    # The root's own mount: the btrfs as a whole, mount.conf's options; the
+    # subvolumes made (mount.conf's btrfsSubvolumes, and /@swap for the swap
+    # file); unmounted, then each subvolume mounted (/home before /boot: they
+    # come with the root's).
+    mount -t btrfs -o "$BTRFS_OPTS" "/dev/mapper/$MAP" "$T"
+    subvols=(@ @home); [[ $SWAP != file ]] || subvols+=(@swap)
+    for s in "${subvols[@]}"; do live btrfs subvolume create "$TL/$s" >/dev/null; done
+    umount "$T"
+    mount -t btrfs -o "subvol=/@,$BTRFS_OPTS" "/dev/mapper/$MAP" "$T"
+    mkdir -p "$T/home"; mount -t btrfs -o "subvol=/@home,$BTRFS_OPTS" "/dev/mapper/$MAP" "$T/home"
+    if [[ $SWAP == file ]]; then mkdir -p "$T/swap"; mount -t btrfs -o "subvol=/@swap,$BTRFS_SWAP_OPTS" "/dev/mapper/$MAP" "$T/swap"; fi
+fi
 mkdir -p "$T/boot"; mount -t ext4 -o defaults,relatime,nodiscard "$BOOTP" "$T/boot"
 mkdir -p "$T/boot/efi"; mount -t vfat -o defaults,relatime,umask=0077 "$ESP" "$T/boot/efi"
 mkdir -p "$T/dev"; mount --bind /dev "$T/dev"; mount --make-rslave "$T/dev"
-mkdir -p "$T/home"; mount -t ext4 -o defaults,relatime,nodiscard "/dev/$VG/home" "$T/home"
+if [[ $FS == ext4 ]]; then mkdir -p "$T/home"; mount -t ext4 -o defaults,relatime,nodiscard "/dev/$VG/home" "$T/home"; fi
 mkdir -p "$T/proc"; mount -t proc -o defaults,relatime proc "$T/proc"
 mkdir -p "$T/run"; mount -t tmpfs -o defaults,relatime tmpfs "$T/run"
 if [[ -d /run/udev ]]; then mkdir -p "$T/run/udev"; mount --bind /run/udev "$T/run/udev"; mount --make-rslave "$T/run/udev"; fi
@@ -710,7 +928,8 @@ echo "copy took $(( $(date +%s) - t0 )) s (rsync $rc), $(du -sh -x "$T" | cut -f
 # Files written below from outside the target: none may be a link out of it
 # (an absolute link would land on the stick's own file).
 for f in etc/fstab etc/crypttab etc/timezone etc/vconsole.conf etc/X11/xorg.conf.d/00-keyboard.conf \
-    etc/locale.conf etc/default/locale etc/dracut.conf.d/90-nobara-lvm.conf etc/nobara-updater/offline.json \
+    etc/locale.conf etc/default/locale etc/dracut.conf.d/90-nobara-lvm.conf etc/dracut.conf.d/calamares-luks.conf \
+    etc/nobara-updater/offline.json \
     etc/nobara-updater/storage.json etc/default/grub etc/hostname etc/hosts etc/sudoers.d/10-installer \
     etc/greetd/environments etc/greetd/config.toml root/tester-password root/root-password \
     var/lib/urandom/random-seed var/lib/systemd/random-seed etc/ssh/sshd_config.d/10-backshot1.conf; do
@@ -757,29 +976,60 @@ locale_conf_text "$LOCALE" >"$T/etc/locale.conf"
 locale_conf_text "$LOCALE" >"$T/etc/default/locale"
 # luksbootkeyfile: the container has no mount point ("Nothing to do for
 # LUKS."); dracutlukscfg: the root volume has no luksMapperName ("/ not
-# encrypted, skipping").
+# encrypted, skipping").  btrfs: luksbootkeyfile finds /boot unencrypted
+# ("/boot partition is not encrypted, skipping keyfile creation"), and
+# dracutlukscfg writes calamares-luks.conf (the root is LUKS, /boot isn't).
+if [[ $FS == btrfs ]]; then
+    mkdir -p "$T/etc/dracut.conf.d"
+    dracut_luks_conf >"$T/etc/dracut.conf.d/calamares-luks.conf"
+fi
 
 # --- fstab ------------------------------------------------------------------------------
 step "fstab, crypttab, nobaralvm (configure)"
-root_ssd=$(disk_ssd /sys/block "$(fstab_disk_name "/dev/$VG/root")")
-fstab_text "$ESP_UUID" "$BOOT_UUID" "$ROOT_UUID" "$HOME_UUID" "$SWAP_UUID" "$root_ssd" >"$T/etc/fstab"
-crypttab_text "$MAP" "$LUKS_UUID" >"$T/etc/crypttab"
-mkdir -p "$T/boot/efi" "$T/boot" "$T/home"
+if [[ $FS == ext4 ]]; then
+    root_ssd=$(disk_ssd /sys/block "$(fstab_disk_name "/dev/$VG/root")")
+    fstab_text "$ESP_UUID" "$BOOT_UUID" "$ROOT_UUID" "$HOME_UUID" "$SWAP_UUID" "$root_ssd" >"$T/etc/fstab"
+    crypttab_text "$MAP" "$LUKS_UUID" >"$T/etc/crypttab"
+    mkdir -p "$T/boot/efi" "$T/boot" "$T/home"
+else
+    swapfile=no
+    if [[ $SWAP == file ]]; then
+        # create_swapfile: made empty, chattr +C +m (on the live system: no
+        # CoW, no compression), filled with zeros, mode 600, mkswap.
+        swapfile=yes
+        : >"$T/swap/swapfile"
+        live chattr +C +m "$TL/swap/swapfile"
+        head -c $((SWAPFILE_MIB * 1048576)) /dev/zero >"$T/swap/swapfile"
+        chmod 600 "$T/swap/swapfile"
+        live mkswap "$TL/swap/swapfile" >/dev/null
+    fi
+    # The root's disk: the LUKS partition's (globalstorage's device).
+    root_ssd=$(disk_ssd /sys/block "$(fstab_disk_name "$PVP")")
+    fstab_btrfs_text "$ESP_UUID" "$BOOT_UUID" "$MAP" "$SWAP_UUID" "$swapfile" "$root_ssd" >"$T/etc/fstab"
+    crypttab_text "$MAP" "$LUKS_UUID" >"$T/etc/crypttab"
+    mkdir -p "$T/boot/efi" "$T/boot"
+fi
 
 # --- nobaralvm@lvmconfigure ---------------------------------------------------------------
-rm -f "$T/etc/lvm/devices/system.devices"
-in_root lvmdevices --adddev "$PV" >/dev/null
-[[ -s $T/etc/lvm/devices/system.devices ]] || die "lvmdevices made no /etc/lvm/devices/system.devices"
-mkdir -p "$T/etc/dracut.conf.d"
-dracut_lvm_conf "$VG" "$LUKS_UUID" >"$T/etc/dracut.conf.d/90-nobara-lvm.conf"
-[[ -f $T/usr/lib/systemd/system/fstrim.timer ]] || die "the new system has no fstrim.timer"
-live systemctl --root="$TL" enable fstrim.timer >/dev/null 2>&1
-crypttab_rewrite "$T/etc/crypttab" "$MAP" "$LUKS_UUID" >"$W/crypttab" || die "crypttab hasn't exactly one $MAP line"
-cat "$W/crypttab" >"$T/etc/crypttab"
-nobaralvm_files "$TL" "$VG" "$PV" "$ROOT_B" "$HOME_B" "$RESERVE_B" "$SWAP_B"
-sed 's/^/    /' "$T/etc/fstab" | grep -v '^    #'
-sed 's/^/    /' "$T/etc/crypttab" | grep -v '^    #'
-sed 's/^/    /' "$T/etc/lvm/devices/system.devices" | grep -v '^    #'
+if [[ $FS == ext4 ]]; then
+    rm -f "$T/etc/lvm/devices/system.devices"
+    in_root lvmdevices --adddev "$PV" >/dev/null
+    [[ -s $T/etc/lvm/devices/system.devices ]] || die "lvmdevices made no /etc/lvm/devices/system.devices"
+    mkdir -p "$T/etc/dracut.conf.d"
+    dracut_lvm_conf "$VG" "$LUKS_UUID" >"$T/etc/dracut.conf.d/90-nobara-lvm.conf"
+    [[ -f $T/usr/lib/systemd/system/fstrim.timer ]] || die "the new system has no fstrim.timer"
+    live systemctl --root="$TL" enable fstrim.timer >/dev/null 2>&1
+    crypttab_rewrite "$T/etc/crypttab" "$MAP" "$LUKS_UUID" >"$W/crypttab" || die "crypttab hasn't exactly one $MAP line"
+    cat "$W/crypttab" >"$T/etc/crypttab"
+    nobaralvm_files "$TL" "$VG" "$PV" "$ROOT_B" "$HOME_B" "$RESERVE_B" "$SWAP_B"
+    sed 's/^/    /' "$T/etc/fstab" | grep -v '^    #'
+    sed 's/^/    /' "$T/etc/crypttab" | grep -v '^    #'
+    sed 's/^/    /' "$T/etc/lvm/devices/system.devices" | grep -v '^    #'
+else
+    nobaralvm_files "$TL"
+    sed 's/^/    /' "$T/etc/fstab" | grep -v '^    #'
+    sed 's/^/    /' "$T/etc/crypttab" | grep -v '^    #'
+fi
 
 # --- shellprocess@desktop (on the live system), usersq --------------------------------------
 step "the desktop ($DESKTOP), users: $USERNAME, host name $HOST"
@@ -937,8 +1187,19 @@ leaks=$(grep -rlaF -f "$KEY" "$T/etc" "$T/root" "$T/boot" 2>/dev/null || true)
 # /etc/kernel/cmdline).
 ent=$T/boot/loader/entries/$MID-$KN.conf
 [[ -s $ent ]] || die "no boot entry ${ent#"$T"} (kernel-install's, for $KN)"
-grep -E '^options ' "$ent" | grep -qw "root=/dev/mapper/$VG-root" && grep -E '^options ' "$ent" | grep -qw "rd.luks.uuid=$LUKS_UUID" ||
-    die "${ent#"$T"}'s options lack root=/dev/mapper/$VG-root or rd.luks.uuid=$LUKS_UUID"
+if [[ $FS == ext4 ]]; then
+    grep -E '^options ' "$ent" | grep -qw "root=/dev/mapper/$VG-root" && grep -E '^options ' "$ent" | grep -qw "rd.luks.uuid=$LUKS_UUID" ||
+        die "${ent#"$T"}'s options lack root=/dev/mapper/$VG-root or rd.luks.uuid=$LUKS_UUID"
+else
+    # 10_linux's: the btrfs's UUID, and rootflags=subvol= for the root's
+    # subvolume (make_system_path_relative_to_its_root /, its / cut off).
+    for w in "root=UUID=$BTRFS_UUID" rootflags=subvol=@ "rd.luks.uuid=$LUKS_UUID"; do
+        grep -E '^options ' "$ent" | tr ' ' '\n' | grep -qxF "$w" || die "${ent#"$T"}'s options lack $w"
+    done
+    [[ -s $T/etc/dracut.conf.d/calamares-luks.conf && ! -e $T/etc/dracut.conf.d/90-nobara-lvm.conf ]] ||
+        die "btrfs: no dracutlukscfg's calamares-luks.conf, or a 90-nobara-lvm.conf"
+    ! grep -q '^GRUB_ENABLE_CRYPTODISK' "$T/etc/default/grub" || die "/etc/default/grub has GRUB_ENABLE_CRYPTODISK, but /boot isn't encrypted"
+fi
 for e in "$T/etc/kernel/cmdline" "$T/boot/loader/entries/$MID-"*.conf; do
     [[ -e $e ]] || continue
     ! grep -qE 'boot=casper|/casper/|bko-' "$e" || die "${e#"$T"} has the stick's command line in it"
@@ -954,7 +1215,14 @@ grep -q '^[[:space:]]*blscfg' "$T/boot/grub2/grub.cfg" || die "/boot/grub2/grub.
 step "facts"
 lsblk -o NAME,SIZE,FSTYPE,LABEL,PARTLABEL,PARTTYPE "$DISK"
 live cryptsetup luksDump "$PVP" | grep -E '^(Version|UUID):|^\s+(cipher|sector|PBKDF|Hash|Key):' | sort -u
-live lvm lvs -o lv_name,lv_size,lv_attr,lv_tags --units b "$VG"
+if [[ $FS == ext4 ]]; then live lvm lvs -o lv_name,lv_size,lv_attr,lv_tags --units b "$VG"
+else
+    live btrfs subvolume list "$TL"
+    if [[ $SWAP == file ]]; then
+        live lsattr "$TL/swap/swapfile"
+        live btrfs inspect-internal map-swapfile "$TL/swap/swapfile" || true
+    fi
+fi
 findmnt -rno TARGET,SOURCE,FSTYPE,OPTIONS -R "$T" | grep -vE " (proc|sysfs|tmpfs|efivarfs|devtmpfs) " | sed "s|^$T|/|; s|^//|/|"
 grep -E '^GRUB_(DISTRIBUTOR|CMDLINE_LINUX_DEFAULT|DEFAULT)=' "$T/etc/default/grub"
 echo "kernel/cmdline: $(cat "$T/etc/kernel/cmdline" 2>/dev/null)"

@@ -249,8 +249,8 @@ before the backup.
   snapshot, then `plan.txt`), plus `index.tsv` and the corpus README. Done
   when two corpus builds have the same sha256, leak scans are 0, and no
   other plan changes.
-- **judge.py** (`BOOT_STAGE`): the GRUB rule `^boot/efi[^/]*/EFI(/|$)`
-  already covers `EFI/BigLinux`. New rules: `boot/grub/grub-btrfs.cfg`,
+- **judge.py** (`BOOT_STAGE`): the GRUB rule for the source's own
+  bootloader-id directory (`esp_stage`) covers `EFI/BigLinux`. New rules: `boot/grub/grub-btrfs.cfg`,
   written by grub-mkconfig's `41_snapshots-btrfs`, and the dump comparison
   allowing exactly the Timeshift snapshots the plan said it would leave out
   (their subvolumes and `timeshift-btrfs/snapshots/DATE` directories). Each

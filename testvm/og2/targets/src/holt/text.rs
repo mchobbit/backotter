@@ -2,7 +2,8 @@
 //! files, the first byte picking the parser (`ARMS`, `% ARMS.len()`), the
 //! rest its text.  The private ones (`pub(crate)`: blockdev, boot and its
 //! packages, slackware, abroot, ostree, transactional, sysupdate, steamos,
-//! store, qubes, zfs_be, zfsbootmenu, arch, keyboard, tz) come through
+//! store, qubes, zfs_be, zfsbootmenu, arch, keyboard, tz, boot::ugrd,
+//! stick's settings, ovlorigin's pairs) come through
 //! the overlay; without it their arms run nothing.  Oracle: no panic, no
 //! hang, no allocation past libFuzzer's limit.
 
@@ -56,6 +57,7 @@ pub const ARMS: &[Arm] = &[
     }),
     ("other::haiku", |t, _b| {
         d(bko_holt::other::haiku::parse_df(t));
+        d(bko_holt::other::haiku::parse_df_wrapped(t));
         d(bko_holt::other::haiku::parse_df_volume(t, "/boot"));
     }),
     ("other::parse_diskinfo_v", |t, _b| d(bko_holt::other::parse_diskinfo_v(t))),
@@ -65,7 +67,6 @@ pub const ARMS: &[Arm] = &[
     }),
     ("xfslog::parse_logprint", |t, _b| d(bko_holt::xfslog::parse_logprint(t))),
     ("report::zfs", |t, _b| {
-        d(bko_holt::report::parse_zfs_get(t));
         d(bko_holt::report::parse_zpool_status_text(t, "rpool").map(|v| v.compact()));
     }),
     ("report::btrfs", |t, _b| {
@@ -226,13 +227,79 @@ pub const ARMS: &[Arm] = &[
         let _ = t;
     })),
     ("sys::parse_df_pk*", |t, _b| overlay(t, |t| {
+        lines(t, |l| d(bko_holt::sys::BootId::parse(l)));
         #[cfg(feature = "overlay")]
         d(bko_holt::fuzz_api::sys_df_pk(t));
         let _ = t;
     })),
-    ("load::rawlist*", |t, _b| overlay(t, |t| {
+    // And rewrite's reading of a restored file as text: unedited, it is written back byte for byte.
+    ("load::rawlist*", |t, b| overlay(t, |t| {
         #[cfg(feature = "overlay")]
-        d(bko_holt::fuzz_api::rawlist_parse(t));
+        {
+            d(bko_holt::fuzz_api::rawlist_parse(t));
+            assert!(bko_holt::fuzz_api::rewrite_raw_keeps(b), "rewrite's Raw: decode then encode isn't the file's bytes");
+        }
+        let _ = (t, b);
+    })),
+    // Rows inventory.tsv gained after OG2-4 (appended, as every arm).
+    ("easyos", |t, _b| {
+        d(bko_holt::easyos::parse_cmdline(t));
+        d(bko_holt::easyos::parse_pupstate(t));
+        d(bko_holt::easyos::parse_specs(t));
+    }),
+    ("puppy", |t, _b| {
+        d(bko_holt::puppy::parse_distro_specs(t));
+        d(bko_holt::puppy::parse_pupstate(t));
+        d(bko_holt::puppy::parse_savespec(t));
+    }),
+    ("load::archcap+rootmeta", |t, _b| {
+        lines(t, |l| {
+            d(bko_holt::load::archcap::parse(l));
+            d(bko_holt::load::rootmeta::Ts::parse(l));
+        });
+    }),
+    ("mounts::parse_dmcrypt", |t, _b| d(bko_holt::mounts::parse_dmcrypt(t))),
+    ("ovlorigin", |t, b| {
+        d(bko_holt::ovlorigin::parse(b));
+        lines(t, |l| d(bko_holt::ovlorigin::Handle::parse_text(l)));
+        if let Ok(v) = bko_holt::json::parse(t) {
+            d(bko_holt::ovlorigin::Paired::from_json(&v));
+            for x in v.as_array().into_iter().flatten() {
+                d(bko_holt::ovlorigin::Paired::from_json(x));
+            }
+        }
+    }),
+    ("sftp::parse", |t, _b| lines(t, |l| d(bko_holt::sftp::parse(l)))),
+    ("source::state::Step::from_json", |t, _b| {
+        if let Ok(v) = bko_holt::json::parse(t) {
+            d(bko_holt::source::state::Step::from_json(&v));
+            for x in v.as_array().into_iter().flatten() {
+                d(bko_holt::source::state::Step::from_json(x));
+            }
+        }
+    }),
+    ("stick::boot::parse_choice", |t, _b| {
+        let (id, timeout) = t.split_once('\n').map_or((t, None), |(a, b)| (a, Some(b)));
+        d(bko_holt::stick::boot::parse_choice(id, timeout));
+        d(bko_holt::stick::boot::parse_choice(id, None));
+    }),
+    ("zimaos", |t, _b| {
+        d(bko_holt::zimaos::parse_answer(t));
+        d(bko_holt::zimaos::parse_cmdline(t));
+    }),
+    ("boot::ugrd*", |t, _b| overlay(t, |t| {
+        #[cfg(feature = "overlay")]
+        d(bko_holt::fuzz_api::ugrd_cryptsetup(t));
+        let _ = t;
+    })),
+    ("stick::parse_settings*", |t, _b| overlay(t, |t| {
+        #[cfg(feature = "overlay")]
+        d(bko_holt::fuzz_api::stick_settings(_b));
+        let _ = t;
+    })),
+    ("ovlorigin::read_pairs*", |t, _b| overlay(t, |t| {
+        #[cfg(feature = "overlay")]
+        d(bko_holt::fuzz_api::ovlorigin_pairs(t));
         let _ = t;
     })),
 ];

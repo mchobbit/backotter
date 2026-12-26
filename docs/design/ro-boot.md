@@ -609,11 +609,29 @@ from knowledge, not tested; each is a follow-up:
   removable ones read-write, and the stick keeps that state.  A BFS mount
   replays its journal.
 
+## The RTC (2026-12-23)
+
+chrony's `rtcsync` (in Ubuntu's `chrony.conf`) tells the kernel the clock
+is synced, and the kernel then writes the system time to the machine's RTC
+every 11 minutes, in UTC.  A machine that keeps its RTC in local time (one
+that also boots Windows) comes back from a rescue session with its clock
+off by its time zone.  systemd-timesyncd does the same once it syncs, and has
+no setting to stop it.
+
+Chosen (the user approved the rescue/stick audit's F20 fix, 2026-12-23):
+no `rtcsync`, NTP kept.  `build-backotter-layer.sh` comments `rtcsync`,
+`rtcfile` and `rtcautotrim` out of every file in the base's `/etc/chrony`
+(`no_rtc_sync`; chrony's directives are case-insensitive), and refuses a
+`chrony.conf` that reads settings from outside `/etc/chrony` or a symbolic
+link there.  It masks `systemd-timesyncd.service` (MASK_UNITS), and the
+report says which.  chrony still sets the stick's own clock: without
+`rtcsync` it leaves the kernel's clock marked unsynced, so the kernel never
+writes the RTC.  This ships with the next full layer build: a refresh
+(`--refresh-from`) keeps its parent's layer (img_inputs.py's C2) and only
+notes in its report that the parent still syncs the RTC.
+
 ## Follow-ups, not in this change
 
-- chrony's `rtcsync` writes the machine's RTC every 11 minutes once
-  synced, which shifts the clock of a Windows machine that keeps it in
-  local time.  It needs a choice: no `rtcsync`, or no NTP.
 - The ro-boot test in every image round (`boot-test.py`), so a new casper
   or base can't bring this back unnoticed.
 - The BSD and Haiku items above, each needing a boot test first.  The

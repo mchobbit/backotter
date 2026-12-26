@@ -106,6 +106,7 @@ def fake_bins(d, restic=True, holt="holt"):
     for n in (["restic-bko"] if restic else []) + ["rustic-bko"]:
         write(os.path.join(d, n), FAKE_TOOL, 0o755)
     write(os.path.join(d, "bko-holt"), f"#!/bin/sh\necho bko-holt {holt}\n", 0o755)
+    write(os.path.join(d, "bko-rescue"), f"#!/bin/sh\necho bko-rescue {holt}\n", 0o755)   # (every image has one)
     return d
 
 
@@ -182,6 +183,7 @@ class Judge(test_rg.Base):
         os.makedirs(work)
         return rg.judge_boot(log, 0, plat, restic, self.stock(), work), log
 
+    @unittest.skipUnless(test_rg.LINUX, "rm --one-file-system: GNU rm only (rg's builds run on the Linux hosts)")
     def test_all_pass_and_the_repos_come_through(self):
         for plat, restic in (("linux", True), ("haiku", False)):
             res, log = self.judge(plat, restic)
@@ -212,6 +214,7 @@ class Judge(test_rg.Base):
         self.assertEqual(res["stock-restic"][0], "HARNESS")
         self.assertIn("not stock restic", res["stock-restic"][1])
 
+    @unittest.skipUnless(test_rg.LINUX, "rm --one-file-system: GNU rm only (rg's builds run on the Linux hosts)")
     def test_a_cut_dump_is_a_harness_problem(self):
         log = typed_log(self.t, "linux")
         cut = log[:log.index(b"BKO-L6X ") + 40] + b"\n"
@@ -282,7 +285,7 @@ class SetBase(test_rg.Base):
 
     def make_set(self, d, plat="haiku", bins=None, mode="full"):
         """A set with images, SHA256SUMS, provenance, bko-bin.sha256 and os-tree.txt listings."""
-        bins = bins or {"rustic-bko": "a" * 64, "bko-holt": "b" * 64}
+        bins = bins or {"rustic-bko": "a" * 64, "bko-holt": "b" * 64, "bko-rescue": "c" * 64}
         sums = {}
         for k, sub in (("release", ""), ("test", "test")):
             img = os.path.join(d, sub, f"backotter-live-{plat}-x-amd64.img")
@@ -323,12 +326,17 @@ class Offline(SetBase):
 
     def test_release_bins(self):
         d = self.make_set(os.path.join(self.t, "set"))
-        rec = {"rustic-bko": "a" * 64, "bko-holt": "b" * 64}
+        rec = {"rustic-bko": "a" * 64, "bko-holt": "b" * 64, "bko-rescue": "c" * 64}
         self.assertEqual(rg.check_release_bins(d, "haiku", self.tree, rec)[0], "PASS")
         v = rg.check_release_bins(d, "haiku", self.tree, dict(rec, **{"bko-holt": "e" * 64}))
         self.assertEqual(v[0], "FAIL")
         self.assertIn("release: bko-holt is bbbbbbbbbbbb", v[1])
         self.assertEqual(rg.check_release_bins(d, "haiku", self.tree, {})[0], "FAIL")
+        # Every image carries bko-rescue (2026-12-14): one without it fails.
+        d2 = self.make_set(os.path.join(self.t, "set2"), bins={"rustic-bko": "a" * 64, "bko-holt": "b" * 64})
+        v = rg.check_release_bins(d2, "haiku", self.tree, {"rustic-bko": "a" * 64, "bko-holt": "b" * 64})
+        self.assertEqual(v[0], "FAIL")
+        self.assertIn("no bfs:/system/non-packaged/bin/bko-rescue", v[1])
 
     def test_inputs(self):
         w = self.init()
@@ -409,7 +417,7 @@ class Run(SetBase):
         super().tearDown()
 
     def recorded(self):
-        return {n: sha_file(os.path.join(self.bins, n)) for n in ("rustic-bko", "bko-holt")}
+        return {n: sha_file(os.path.join(self.bins, n)) for n in ("rustic-bko", "bko-holt", "bko-rescue")}
 
     def l6(self, w, run, source="grind", setdir=None):
         said = []
@@ -418,6 +426,7 @@ class Run(SetBase):
         with open(os.path.join(plan["out"], "result.json")) as f:
             return rc, json.load(f), "\n".join(said)
 
+    @unittest.skipUnless(test_rg.LINUX, "rm --one-file-system: GNU rm only (rg's builds run on the Linux hosts)")
     def test_pass_then_a_planted_swap_fails_manifest_bins(self):
         w = self.init()
         self.make_set(os.path.join(w.images, "haiku"), bins=self.recorded())

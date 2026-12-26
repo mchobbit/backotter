@@ -1,0 +1,77 @@
+ BackOtter rescue                                                        Restore
+                                                                                
+  ┌─────────────────────────── Restoring lovelace ───────────────────────────┐  
+  │                                                                          │  
+  │   [x] Make partitions                                                    │  
+  │   [x] Set up encryption                                                  │  
+  │   [-] Make filesystems          nothing to do                            │  
+  │   [x] Ready the filesystems                                              │  
+  │   [x] Copy your files back      21 min                                   │  
+  │   [ ] Make it bootable                                                   │  
+  │   [ ] Finish                                                             │  
+  │                                                                          │  
+  │ Now: waiting for the next step.  The bko-rescue that runs this restore   │  
+  │ starts it, and may be waiting for you there (pid 411).  If you can't get │  
+  │ to it, end it from the shell here:                                       │  
+  │   kill 411                                                               │  
+  │                                                                          │  
+  │                                                                          │  
+  │                                                                     0:00 │  
+  │                                                                          │  
+  │                    < Leave bko-rescue >    < Shell >                     │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+                                                                                
+ Tab: buttons | Enter: press | s: shell                                         
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+b 0;37;44
+d 0;30;47
+s 0;40
+ BackOtter rescue                                                        Restore
+                                                                                
+  +--------------------------- Restoring lovelace ---------------------------+  
+  |                                                                          |  
+  |   [x] Make partitions                                                    |  
+  |   [x] Set up encryption                                                  |  
+  |   [-] Make filesystems          nothing to do                            |  
+  |   [x] Ready the filesystems                                              |  
+  |   [x] Copy your files back      21 min                                   |  
+  |   [ ] Make it bootable                                                   |  
+  |   [ ] Finish                                                             |  
+  |                                                                          |  
+  | Now: waiting for the next step.  The bko-rescue that runs this restore   |  
+  | starts it, and may be waiting for you there (pid 411).  If you can't get |  
+  | to it, end it from the shell here:                                       |  
+  |   kill 411                                                               |  
+  |                                                                          |  
+  |                                                                          |  
+  |                                                                     0:00 |  
+  |                                                                          |  
+  |                    < Leave bko-rescue >    < Shell >                     |  
+  +--------------------------------------------------------------------------+  
+                                                                                
+ Tab: buttons | Enter: press | s: shell                                         

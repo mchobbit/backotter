@@ -1,0 +1,25 @@
+{
+ "kind": "wrap",
+ "harness": "S4bbb",
+ "target": "bb.power-cut",
+ "tool": "rustic",
+ "budget_slot_min": 90,
+ "params": {
+  "tool": "rustic",
+  "ops": [
+   "backup"
+  ],
+  "frac": [
+   1.3,
+   1.6
+  ],
+  "cases_n": 2
+ },
+ "expect": {
+  "kind": "fault",
+  "fault": "power-cut",
+  "outcome": "repo-broken",
+  "program": "rustic-bko"
+ },
+ "note": "\u00a710 S4b power cut [bb]: rustic-bko's backup in the fault guest, then its newest pack truncated by one byte, then the cut (drawn past the calibrated wall); after the fresh --snapshot boot rule 1 fails (repo-broken). Local proof with the stand-in env: tests/test_og2_bbfault.py."
+}

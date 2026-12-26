@@ -474,8 +474,8 @@ manifest.
     small factor of the source's;
   - `load.log` has no `AlreadyExists`, and grub.cfg (with grub-btrfs.cfg)
     lists the restored snapshots.
-- **`judge.py`:** `^boot/efi[^/]*/EFI(/|$)` already covers
-  `boot/efi/EFI/Garuda` and `EFI/boot`. `^boot/grub2?(/|$)` covers
+- **`judge.py`:** `esp_stage` covers `boot/efi/EFI/Garuda` and `EFI/boot`
+  (the loaders load writes). `BOOT_STAGE` has a rule for
   `grub-btrfs.cfg`. `^boot/(…|initramfs-[^/]+|…)$` covers both images.
   `(tmp|var/tmp)$` covers @tmp's root directory. New rules come only for
   paths the first run shows, with judge-test.py cases. *Check* in

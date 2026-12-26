@@ -41,6 +41,7 @@ pub(super) fn md_spans(s: &str) -> Vec<(usize, usize)> {
 
 pub(super) fn mac_spans(s: &str) -> Vec<(usize, usize)> {
     let mut out = pattern_spans(s, &[2, 2, 2, 2, 2, 2], b':', is_hex);
+    let known = out.len();
     // EFI's "MAC:525400123456" (a PXE entry's description) and "MAC(5254...".
     for pre in ["MAC:", "MAC("] {
         let b = s.as_bytes();
@@ -54,6 +55,66 @@ pub(super) fn mac_spans(s: &str) -> Vec<(usize, usize)> {
                 out.push((st, st + 12));
             }
             from = st;
+        }
+    }
+    // Beside a colon of the text's ("authenticated 52:54:00:12:34:56: ok",
+    // "addr:52:54:..."), after a DHCP client's 01, and the two a firewall's
+    // log line has before the packet's type (MAC=, 14 pairs).
+    let run = |c: char| c.is_ascii_hexdigit() || c == ':';
+    let mut at = 0;
+    while let Some(i) = s[at..].find(run) {
+        let st = at + i;
+        at = s[st..].find(|c| !run(c)).map_or(s.len(), |n| st + n);
+        let end = at - usize::from(s[..at].ends_with(':'));
+        let groups: Vec<&str> = s[st..end.max(st)].split(':').collect();
+        let pairs = groups.iter().rev().take_while(|g| g.len() == 2).count();
+        let glued = s[..st].ends_with(char::is_alphanumeric);
+        let ends = match groups.len() {
+            14 if pairs == 14 && s[..st].ends_with("MAC=") => vec![end - 24, end - 6],
+            6 if pairs == 6 && !glued => vec![end],
+            7 if pairs == 6 || pairs == 7 && (glued || groups[0] == "01") => vec![end],
+            _ => Vec::new(),
+        };
+        for e in ends {
+            if out[..known].binary_search(&(e - 17, e)).is_err() {
+                out.push((e - 17, e));
+            }
+        }
+    }
+    // On a kernel command line: PXELINUX's BOOTIF=01-52-54-00-12-34-56 (the
+    // first pair is the hardware type), dracut's ifname=NAME:MAC and
+    // ip=...:MTU:MAC; and systemd's names for a card of no known slot.
+    for (i, pre) in s.match_indices("BOOTIF=") {
+        let st = i + pre.len() + 3;
+        let mac = s.get(st..st + 17).map(str::as_bytes);
+        if mac.is_some_and(|m| fits(m, &[2, 2, 2, 2, 2, 2], b'-', is_hex)) {
+            out.push((st, st + 17));
+        }
+    }
+    for pre in ["ifname=", "ip="] {
+        for (i, _) in s.match_indices(pre) {
+            let st = i + pre.len();
+            let end = s[st..]
+                .find(|c: char| c.is_whitespace() || "\"'\\".contains(c))
+                .map_or(s.len(), |n| st + n);
+            let mac = end.saturating_sub(17);
+            if mac > st
+                && s.as_bytes()[mac - 1] == b':'
+                && s.get(mac..end)
+                    .is_some_and(|m| fits(m.as_bytes(), &[2, 2, 2, 2, 2, 2], b':', is_hex))
+            {
+                out.push((mac, end));
+            }
+        }
+    }
+    for pre in ["enx", "wlx", "wwx"] {
+        for (i, _) in s.match_indices(pre) {
+            let st = i + pre.len();
+            let word = !s[..i].ends_with(char::is_alphanumeric);
+            let digits = s[st..].bytes().take_while(|&c| is_hex(c)).count();
+            if word && digits == 12 {
+                out.push((st, st + 12));
+            }
         }
     }
     out

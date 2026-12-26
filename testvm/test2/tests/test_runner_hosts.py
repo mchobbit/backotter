@@ -389,6 +389,7 @@ class QueueCantWhy(unittest.TestCase):
         w = f"no {self.w}/vms/freebsd15-ufs/*.qcow2 here (rescuer of freebsd14)"
         self.assertEqual(self.why("freebsd14"), w)
         self.assertEqual(self.why("freebsd14+img"), w)
+        self.assertEqual(self.why("freebsd14+rescue"), w)
         self.assertEqual(self.why("netbsd10"), f"no {self.w}/vms/netbsd11/*.qcow2 here (rescuer of netbsd10)")
         self.assertEqual(self.why("haiku6"), f"no {self.w}/vms/haiku6/*.qcow2 here")   # its own image first
         self.assertIsNone(self.why("debian13"))   # a Linux line has none
@@ -420,6 +421,7 @@ class QueueCantWhy(unittest.TestCase):
         self.assertEqual(self.why("debian13"), f"no rescuer {self.l}/rescuer/rescuer.qcow2 here")
         self.assertEqual(self.why("redox"), f"no rescuer {self.l}/rescuer/rescuer.qcow2 here")   # ht1-offline.sh's too
         self.assertIsNone(self.why("debian13+img"))   # the pinned image is its rescuer
+        self.assertIsNone(self.why("debian13+rescue"))
         self.assertIsNone(self.why("freebsd15"))      # rescued by a BSD guest
         # (a UEFI guest too, the UEFI rescuer there: ht1.sh asks for the plain one before it picks)
         g = os.path.join(self.w, "vms", "pop24")
@@ -432,6 +434,7 @@ class QueueCantWhy(unittest.TestCase):
         self.assertEqual(self.why("debian13"), f"no f2fs-tools and jfsutils debs in {self.l}/bin here")
         self.assertIsNone(self.why("redox"))          # ht1-offline.sh copies no debs
         self.assertIsNone(self.why("debian13+img"))
+        self.assertIsNone(self.why("debian13+rescue"))
 
     def test_pclinuxos_bios(self):
         """pclinuxos-bios's rebuild boots the UEFI rescuer's kernel (ht1.sh's RKERN, which refuses
@@ -485,7 +488,7 @@ class QueueCantWhy(unittest.TestCase):
         firmware options), HOSTSBV is sbverify where root's PATH has it, and the runner's start
         line says which."""
         q, h = rd(QUEUE), rd(os.path.join(HT, "ht1.sh"))
-        self.assertIn('read -ra o < "$W/vms/$G/vm-run-options"', h)
+        self.assertIn('read -ra o < "$GD/vm-run-options"', h)
         self.assertIn('mok=0; [[ " ${fw[*]} " == *" --mok "* ]] && mok=1', h)
         self.assertIn('sbverify --cert "$pem" "$f"', h)
         self.assertIn('read -ra o < "$W/vms/$1/vm-run-options"; [[ " ${o[*]-} " == *" --mok "* ]]', q)
@@ -675,6 +678,8 @@ class QueueLaunchPlace(unittest.TestCase):
         line over the ceiling under --reserve 0 M as before 2026-11-23."""
         job, _, _ = self.launch("debian13+img=15%4", after="2.0 21.2")
         self.assertEqual(job, f"HT_RAM=1 WEAR_TAG=ht1:r1:debian13-img HT_VARIANT=img --reserve 15 4 {self.JOB} debian13 r1")
+        job, _, _ = self.launch("debian13+rescue=15%4", after="2.0 21.2")
+        self.assertEqual(job, f"HT_RAM=1 WEAR_TAG=ht1:r1:debian13-rescue HT_VARIANT=rescue --reserve 15 4 {self.JOB} debian13 r1")
         job, last, said = self.launch("vanilla3+img=30%4")
         self.assertIsNone(job, "cant_why's: back to the others")
         self.assertEqual(said, ["BACK vanilla3+img=30%4: not started here: over"])
@@ -1050,7 +1055,13 @@ class Ht1Refuses(unittest.TestCase):
         self.bin, self.resc = os.path.join(self.t, "bin"), os.path.join(self.t, "rescuer", "rescuer.qcow2")
         self.resc_arm = os.path.join(self.t, "rescuer", "rescuer-arm64.qcow2")
         text = rd(os.path.join(HT, "ht1.sh"))
-        for old, new in (("BIN=/bkoscratch/holttest1d/bin\n", f"BIN={self.bin}\n"),
+        # W too: ht1.sh reads $W/vms/$G/vm-run-options before its checks end, and the real
+        # /home/m/backotter-work is a farm host's guests (pop24's options) or, on the Mac, an
+        # autofs lookup that hangs in the kernel when automountd wedges (state U: no timeout
+        # can kill it; self-test 2026-12-19 hung 8 h on pop24 there).
+        self.w = os.path.join(self.t, "work")
+        for old, new in (("W=/home/m/backotter-work\n", f"W={self.w}\n"),
+                         ("BIN=/bkoscratch/holttest1d/bin\n", f"BIN={self.bin}\n"),
                          ("/bkoscratch/holttest1d/rescuer/rescuer.qcow2}", self.resc + "}"),
                          ("/bkoscratch/holttest1d/rescuer/rescuer-arm64.qcow2}", self.resc_arm + "}")):
             self.assertEqual(text.count(old), 1, old)
@@ -1093,7 +1104,7 @@ class Ht1Refuses(unittest.TestCase):
         p = self.run_ht1()
         self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
         self.assertIn(f"ht1: no rescuer {self.resc} on ", p.stderr)
-        self.assertIn("HT_RESCUER_IMG=/home/m/backotter-work/vms/debian13/debian13.qcow2 takes the plain guest", p.stderr)
+        self.assertIn(f"HT_RESCUER_IMG={self.w}/vms/debian13/debian13.qcow2 takes the plain guest", p.stderr)
         self.assertNotIn("PASSED", p.stdout)
         self.assertEqual(self.run_ht1("rebuild").returncode, 2)
         self.assertEqual(self.run_ht1("source", "backup").stdout.strip(), "PASSED")   # no rebuild: no rescuer needed
@@ -1156,7 +1167,8 @@ class HoltPick(unittest.TestCase):
     W/holt-bin/PLAT/bko-holt, which its SHA256SUMS must vouch for; never bin/'s by default."""
 
     def setUp(self):
-        self.t = tempfile.mkdtemp(prefix="t2-holt-pick-")
+        # realpath: on macOS /var is a link to /private/var, and the scripts see the latter.
+        self.t = os.path.realpath(tempfile.mkdtemp(prefix="t2-holt-pick-"))
         self.addCleanup(shutil.rmtree, self.t, True)
         self.w = os.path.join(self.t, "w")
         self.hb = os.path.join(self.w, "holt-bin")

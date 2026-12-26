@@ -1,0 +1,4 @@
+/dev/vda6 / ext4 10485760 2c445e08-8dc4-4871-b4e6-51fce408079b
+/dev/vda1 /boot ext4 1024000 18315f69-e8e6-46fa-bbb6-3d61e4cbb38a
+/dev/vda5 swap swap 2047996 c24c7369-48ab-40a7-8c54-ea15c1174d49
+/dev/vda7 /home ext4 3215360 7ddca24c-6a15-493c-921b-76ffe25dc041

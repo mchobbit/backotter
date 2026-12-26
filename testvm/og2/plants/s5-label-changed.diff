@@ -1,0 +1,12 @@
+--- a/holt/src/load/commands.rs
++++ b/holt/src/load/commands.rs
+@@ -6146,7 +6146,8 @@
+         a.extend(["-U".into(), u]);
+     }
+     if let Some(l) = s(c, "label") {
+-        a.extend(["-L".into(), l]);
++        // OG2-PLANT: a "safe" ext label: " ' $ ` and a newline made _
++        a.extend(["-L".into(), l.replace(['"', '\'', '$', '`', '\n'], "_")]);
+     }
+     if let Some(b) = num(c, "block_size") {
+         a.extend(["-b".into(), b.to_string()]);

@@ -1,0 +1,10 @@
+# Written by BackOtter's make-debian-hostile.sh.
+# / is LUKS1 (vda2_crypt, crypttab); /data by its GPT name, data, "x"
+# (fstab(5): the space as \040); /srv/a and /srv/b by UUID, since both
+# partitions are named twin and both file systems labelled same.
+UUID=af5646b7-63fd-4e1d-949b-54e5169dd1f4 / ext4 errors=remount-ro 0 1
+UUID=7F1F-071B /boot/efi vfat umask=0077 0 1
+UUID=14022435-124c-4d84-b24e-6dfe2df74681 /data ext4 defaults 0 2
+UUID=387f1812-9959-478a-9585-e5091ec30d25 /srv/a ext4 defaults 0 2
+UUID=2f1264fb-9233-45cc-bf60-3188a85138eb /srv/b xfs defaults 0 2
+UUID=07086dd4-3c82-483d-a409-c19be5e3bcf0 none swap sw 0 0

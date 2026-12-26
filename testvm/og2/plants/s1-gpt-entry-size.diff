@@ -1,15 +1,23 @@
 --- a/holt/src/parttable.rs
 +++ b/holt/src/parttable.rs
-@@ -281,9 +281,10 @@
- fn read_entries(src: &dyn ByteSource, ss: u64, h: &Header) -> Option<Vec<u8>> {
-     if h.entry_count == 0
-         || h.entry_count > MAX_ENTRIES
--        || h.entry_size < 128
-+        // OG2-PLANT: an entry size of 127 is taken, and read_gpt then slices 128 bytes of each
-+        || h.entry_size < 127
-         || h.entry_size > 4096
--        || h.entry_size % 8 != 0
-+        || (h.entry_size % 8 != 0 && h.entry_size != 127)
-     {
+@@ -356,8 +356,9 @@
+ fn read_valid_entries(src: &dyn ByteSource, ss: u64, h: &Header) -> Option<Vec<u8>> {
+     // autorewritten
+     let sane = (1..=MAX_ENTRIES).contains(&h.entry_count)
+-        && (128..=4096).contains(&h.entry_size)
+-        && h.entry_size % 8 == 0;
++        // OG2-PLANT: an entry size of 127 is taken, and parse_gpt_entry then slices 128 bytes of each
++        && (127..=4096).contains(&h.entry_size)
++        && (h.entry_size % 8 == 0 || h.entry_size == 127);
+     if !h.crc_ok || !sane {
          return None;
      }
+@@ -401,7 +402,7 @@
+         first_lba: le64(entry, 32),
+         last_lba: le64(entry, 40),
+         attributes: le64(entry, 48),
+-        name: utf16le(sub(entry, 56, 72)),
++        name: utf16le(&entry[56..128]), // OG2-PLANT
+     })
+ }
+ 

@@ -2,8 +2,9 @@
 a system with no efibootmgr (AerynOS).  On a fake sysfs and a plain
 directory for efivarfs: the load option's bytes against efibootmgr
 --create's (captured on OVMF), the HD() node of an MBR and a 4Kn disk,
-oneshot's number, BootOrder and BootNext, delete's tidying, and a list that
-survives entries it can't parse.  No root, no firmware."""
+oneshot's number, BootOrder and BootNext, delete's tidying (and its
+narrowing to the entries that name one partition), and a list that survives
+entries it can't parse.  No root, no firmware."""
 
 import contextlib
 import importlib.machinery
@@ -14,6 +15,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -186,6 +188,69 @@ class Variables(unittest.TestCase):
         self.assertEqual(self.f.run(["delete", "BKO restored"]), "")
         self.assertEqual(self.f.get("BootOrder"), u16s(2, 1, 0))
         self.assertEqual(self.f.get("BootNext"), u16s(1))
+
+    def stick_entry(self, label="BKO rescue", partuuid=PARTUUID, num=1, ahead=b""):
+        """An entry as bs1-to-stick makes it (efibootmgr --create's bytes), for
+        PARTITION num NUM with GUID PARTUUID, AHEAD the nodes a firmware may
+        put before HD()."""
+        hd = struct.pack("<BBHIQQ16sBB", 4, 1, 42, num, 2048, 2097152, uuid.UUID(partuuid).bytes_le, 2, 2)
+        return option(label, ahead + hd + E.file_node("\\EFI\\BOOT\\BOOTX64.EFI") + b"\x7f\xff\x04\x00")
+
+    def test_delete_for_a_partition(self):
+        """Only the entries of that description whose HD() names the
+        partition: not one for another partition or GUID, nor one with no
+        HD() at all; another description is never touched, whatever it names."""
+        other = "0e5c3a61-0000-4000-8000-000000000001"
+        self.f.put("Boot0002", self.stick_entry())
+        self.f.put("Boot0003", self.stick_entry(partuuid=other))               # another stick's ESP
+        self.f.put("Boot0004", self.stick_entry(num=2))                        # the GUID, another number
+        self.f.put("Boot0005", option("BKO rescue"))                           # no HD() at all
+        self.f.put("Boot0006", self.stick_entry(label="BKO rescue 2"))         # not exactly the label
+        self.f.put("Boot0007", self.stick_entry(label="debian"))
+        # A firmware's full path: PciRoot(0x0)/Pci(0x14,0x0)/USB(1,0) ahead of HD().
+        self.f.put("Boot0008", self.stick_entry(ahead=bytes.fromhex("02010c00d041030a00000000" "010106000014" "030506000100")))
+        self.f.put("BootOrder", u16s(2, 7, 1, 0))
+        self.f.put("BootNext", u16s(8))
+        out = self.f.run(["delete", "BKO rescue", "/dev/nvme0n1p1"])
+        self.assertEqual(sorted(ln for ln in out.splitlines() if ln.startswith("deleted")),
+                         ["deleted Boot0002 (BKO rescue)", "deleted Boot0008 (BKO rescue)"])
+        for n in (3, 4, 5):
+            self.assertIn(f"kept Boot000{n} (BKO rescue): it names another partition than /dev/nvme0n1p1", out)
+        self.assertEqual(self.f.names(), ["Boot0000", "Boot0001", "Boot0003", "Boot0004", "Boot0005", "Boot0006", "Boot0007", "BootOrder"])
+        self.assertEqual(self.f.get("BootOrder"), u16s(7, 1, 0))
+
+    def test_delete_for_a_partition_keeps_bs1_restores_bootnext(self):
+        self.f.put("Boot0002", self.stick_entry())
+        self.f.put("BootNext", u16s(1))
+        self.f.run(["delete", "BKO rescue", "/dev/nvme0n1p1"])
+        self.assertNotIn("Boot0002", self.f.names())
+        self.assertEqual(self.f.get("BootNext"), u16s(1))
+        self.assertEqual(self.f.get("BootOrder"), u16s(1, 0))
+
+    def test_delete_for_an_mbr_partition(self):
+        """On a dos disk the node holds the disk's signature: the number tells
+        its partitions apart."""
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        f = Fake(d.name, num=1, pttype="dos", partuuid="a1b2c3d4-01")
+        sig = bytes.fromhex("d4c3b2a1") + bytes(12)
+        for n, num, s in ((2, 1, sig), (3, 2, sig), (4, 1, bytes.fromhex("01020304") + bytes(12))):
+            hd = struct.pack("<BBHIQQ16sBB", 4, 1, 42, num, 2048, 4096, s, 1, 1)
+            f.put(f"Boot{n:04X}", option("BKO rescue", hd + b"\x7f\xff\x04\x00"))
+        f.run(["delete", "BKO rescue", "/dev/nvme0n1p1"])
+        self.assertEqual(f.names(), ["Boot0003", "Boot0004"])
+
+    def test_delete_for_what_isnt_a_partition_deletes_nothing(self):
+        self.f.put("Boot0002", self.stick_entry())
+        with self.assertRaises(SystemExit):
+            self.f.run(["delete", "BKO rescue", "/dev/nvme0n1"])
+        self.assertIn("Boot0002", self.f.names())
+
+    def test_usage(self):
+        for argv in (["delete"], ["delete", "BKO rescue", "/dev/sdb2", "x"]):
+            with self.assertRaises(SystemExit) as e:
+                self.f.run(argv)
+            self.assertEqual(e.exception.code, E.__doc__)
 
     def test_list_skips_what_isnt_an_entry(self):
         self.f.put("BootCurrent", u16s(1))

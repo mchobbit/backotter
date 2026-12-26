@@ -1,0 +1,807 @@
+//! The tree itself (docs/design/bko-backup.md, Run step 8), in the tool's
+//! mount namespace (`ns::enter` first: every mount here is the tool's
+//! alone and goes with it): each entry, parents first, bound read-only,
+//! non-recursively, at `T/PATH`, from its live mount point or from the
+//! read-only mount its hint makes (`HINT_DIR/N`); `release` takes it all
+//! away again.
+//!
+//! Nothing is reached by a path a link could redirect.  The way to
+//! `T/PATH` is walked one component at a time, each held `O_PATH |
+//! O_NOFOLLOW`; a symbolic link on it refuses the run (exit 3), and every
+//! mount is made onto the descriptor held (`/proc/self/fd/N`).  Each bind
+//! is then checked in the mount table: a mount at exactly `T/PATH`, of
+//! the source mount's device and root, read-only.  So a bind that a
+//! changed directory led elsewhere is caught, whatever happened on the
+//! source's side.  A live source must be its file system's root (a
+//! btrfs subvolume's own root): a bind of a directory of one would back up
+//! that directory as the whole file system.
+//!
+//! A mount point the tree hasn't (a hint's `/run/bko-be/NAME` under the
+//! root file system's own `/run`; a file system the system mounts
+//! under a tmpfs): the deepest directory on the way that is there is
+//! staged.  It may hold only directories on its source (none at all, or
+//! empty ones such as the `run/lock` of Void's root file system tarball,
+//! up to `STAGE_DIRS_MAX` of them); a tmpfs is mounted over it in the
+//! tree, those directories made again in it, then the missing ones (0755,
+//! root), and the directory's own metadata and each copied one's (mode,
+//! owner, times, extended attributes, the security label and ACLs among
+//! them, inode flags) put on them once the tree is whole
+//! (`load/rootmeta.rs`'s `apply`, as a restore puts a snapshot's root
+//! back), so the snapshot's nodes for them are the source's.  A staged
+//! directory that holds anything else (a file, a link, a device) is
+//! refused (exit 3).
+//!
+//! A mount point that is there in the file system above and isn't empty:
+//! for a live source, the running system's mount hides those entries too,
+//! and they are said; for a hint's or a dataset nothing mounts, the
+//! running system shows them and the mount would hide them, so it is
+//! refused (exit 3, `tree_hidden`).
+
+use super::{Entry, HINT_DIR, Origin, Plan, TREE_DIR};
+use crate::exit::{Exit, Stop};
+use crate::ns::sys;
+use bko_holt::json::Obj;
+use bko_holt::mounts::Mount;
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const O_PATH: i32 = 0o10_000_000;
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+const O_NOFOLLOW: i32 = 0o100_000;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+const O_NOFOLLOW: i32 = 0o400_000;
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+const O_DIRECTORY: i32 = 0o40_000;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+const O_DIRECTORY: i32 = 0o200_000;
+
+/// How long a hint's mount may take (a log replayed into a throwaway
+/// snapshot by `bko-holt ro-mount`).
+pub const HINT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Where things go, and the bko-holt that runs a hint's command.
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub tree: PathBuf,
+    pub hint_dir: PathBuf,
+    pub holt: PathBuf,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            tree: PathBuf::from(TREE_DIR),
+            hint_dir: PathBuf::from(HINT_DIR),
+            holt: PathBuf::from(super::BUNDLE_HOLT),
+        }
+    }
+}
+
+/// One entry, in the tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Built {
+    pub path: String,
+    pub fstype: String,
+    pub source: String,
+    /// `live`, `hint`, `unmounted`, `snapshot` (a btrfs snapshot's view),
+    /// `view` (a live subvolume's view) or `nested` (a nested subvolume's).
+    pub how: &'static str,
+}
+
+/// The most directories a staged directory may hold on its source (each
+/// made again in its tmpfs).
+pub const STAGE_DIRS_MAX: usize = 256;
+
+/// A staged directory: a tmpfs over it in the tree.
+#[derive(Debug)]
+struct Staged {
+    /// Its path in the snapshot.
+    path: String,
+    /// Its own root, held.
+    root: File,
+    /// The source directory's metadata (`snapshot_root`'s form).
+    meta: bko_holt::json::Value,
+    /// The directories it holds on its source, parents first, by their
+    /// path under it, each with its metadata.
+    dirs: Vec<(String, bko_holt::json::Value)>,
+}
+
+/// The directories under DIR (held), parents first (`a`, `a/b`), each
+/// with its metadata; an error naming the first entry that isn't a
+/// directory, or saying there are more than `STAGE_DIRS_MAX`.
+fn skeleton(dir: &File, shown: &str) -> Result<Vec<(String, bko_holt::json::Value)>, String> {
+    let mut out = Vec::new();
+    let mut todo = vec![(
+        String::new(),
+        dir.try_clone().map_err(|e| format!("{shown}: {e}"))?,
+    )];
+    while let Some((rel, at)) = todo.pop() {
+        let mut names: Vec<(String, std::fs::FileType)> = Vec::new();
+        for e in std::fs::read_dir(fd_path(&at)).map_err(|e| format!("{shown}/{rel}: {e}"))? {
+            let e = e.map_err(|e| format!("{shown}/{rel}: {e}"))?;
+            let n = e
+                .file_name()
+                .into_string()
+                .map_err(|n| format!("{shown}/{rel}: {n:?} isn't UTF-8"))?;
+            let t = e
+                .file_type()
+                .map_err(|e| format!("{shown}/{rel}{n}: {e}"))?;
+            names.push((n, t));
+        }
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut subs = Vec::new();
+        for (n, t) in names {
+            let r = format!("{rel}{n}");
+            if !t.is_dir() {
+                return Err(format!("{shown}/{r} isn't a directory"));
+            }
+            if out.len() >= STAGE_DIRS_MAX {
+                return Err(format!(
+                    "{shown} holds more than {STAGE_DIRS_MAX} directories"
+                ));
+            }
+            let f = hold(&format!("{}/{n}", fd_path(&at)), O_DIRECTORY)
+                .map_err(|e| format!("{shown}/{r}: {e}"))?
+                .ok_or_else(|| format!("{shown}/{r} went away"))?;
+            let meta = crate::rootmeta::root_meta(Path::new(&format!("{}/.", fd_path(&f))))
+                .map_err(|e| format!("{shown}/{r}: {e}"))?;
+            out.push((r.clone(), meta));
+            subs.push((format!("{r}/"), f));
+        }
+        // Depth first, in name order: every directory after its parent.
+        todo.extend(subs.into_iter().rev());
+    }
+    Ok(out)
+}
+
+/// The tree, built.
+#[derive(Debug)]
+pub struct Tree {
+    pub dir: PathBuf,
+    pub built: Vec<Built>,
+    /// Every staged directory, by its path in the snapshot.
+    pub staged: Vec<String>,
+    hints: Vec<PathBuf>,
+    stages: Vec<Staged>,
+    released: bool,
+}
+
+fn failed(e: impl Into<String>) -> Stop {
+    Stop::new(Exit::Failed, "tree", e)
+}
+
+fn refused(code: &'static str, e: impl Into<String>) -> Stop {
+    Stop::new(Exit::Refused, code, e)
+}
+
+/// The mount table of this thread's namespace.
+fn mount_table() -> Result<Vec<Mount>, Stop> {
+    crate::ns::read_lossy("/proc/thread-self/mountinfo")
+        .map(|t| bko_holt::mounts::parse_mountinfo(&t))
+        .map_err(|e| failed(format!("/proc/thread-self/mountinfo: {e}")))
+}
+
+/// The mount on top at exactly TARGET.
+fn top_at<'a>(mounts: &'a [Mount], target: &str) -> Option<&'a Mount> {
+    mounts.iter().rev().find(|m| m.target == target)
+}
+
+fn has_opt(options: &str, o: &str) -> bool {
+    options.split(',').any(|x| x == o)
+}
+
+fn fd_path(f: &File) -> String {
+    format!("/proc/self/fd/{}", f.as_raw_fd())
+}
+
+/// P held `O_PATH | O_NOFOLLOW` (FLAGS added); None when nothing is there.
+fn hold(p: &str, flags: i32) -> std::io::Result<Option<File>> {
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_PATH | O_NOFOLLOW | flags)
+        .open(p)
+    {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The walk from DIR (held) down COMPONENTS: the deepest directory there
+/// is, and how many components were found.
+///
+/// # Errors
+///
+/// A component is a link or not a directory (refused), or can't be read.
+fn walk(dir: File, comps: &[&str], shown: &str) -> Result<(File, usize), Stop> {
+    let mut cur = dir;
+    for (i, c) in comps.iter().enumerate() {
+        let p = format!("{}/{c}", fd_path(&cur));
+        match hold(&p, 0) {
+            Ok(Some(f)) => {
+                let m = f.metadata().map_err(|e| failed(format!("{shown}: {e}")))?;
+                let at = comps[..=i].join("/");
+                if m.file_type().is_symlink() {
+                    return Err(refused(
+                        "tree_link",
+                        format!(
+                            "/{at} is a symbolic link on the way to {shown} in the tree: refused, as a link could lead a mount elsewhere"
+                        ),
+                    ));
+                }
+                if !m.is_dir() {
+                    return Err(refused(
+                        "tree_link",
+                        format!("/{at} isn't a directory, on the way to {shown} in the tree"),
+                    ));
+                }
+                cur = f;
+            }
+            Ok(None) => return Ok((cur, i)),
+            Err(e) => return Err(failed(format!("{shown}: {e}"))),
+        }
+    }
+    Ok((cur, comps.len()))
+}
+
+impl Tree {
+    /// The tree for PLAN, made in this process's mount namespace (call
+    /// `ns::enter` first), each step said to SAY.
+    ///
+    /// # Errors
+    ///
+    /// Refused (3): a link on a mount point's way, a live source that is
+    /// a directory of its file system, a staged directory that isn't
+    /// empty.  Failed (1): a mount failed, a source is no longer mounted
+    /// where the dump saw it, a bind isn't what was asked for.  What was
+    /// mounted is taken away again before it returns.
+    pub fn build(plan: &Plan, o: &Options, say: &mut dyn FnMut(&str)) -> Result<Self, Stop> {
+        let mut t = Tree {
+            dir: o.tree.clone(),
+            built: Vec::new(),
+            staged: Vec::new(),
+            hints: Vec::new(),
+            stages: Vec::new(),
+            released: false,
+        };
+        match t.make(plan, o, say) {
+            Ok(()) => Ok(t),
+            Err(e) => {
+                t.release();
+                Err(e)
+            }
+        }
+    }
+
+    fn make(&mut self, plan: &Plan, o: &Options, say: &mut dyn FnMut(&str)) -> Result<(), Stop> {
+        let tree = path_str(&self.dir)?;
+        let table = mount_table()?;
+        if table
+            .iter()
+            .any(|m| m.target == tree || m.target.starts_with(&format!("{tree}/")))
+        {
+            return Err(failed(format!("{tree} is mounted already")));
+        }
+        make_dir_700(&self.dir)?;
+        make_dir_700(&o.hint_dir)?;
+        if plan.entries.first().map(|e| e.path.as_str()) != Some("/") {
+            return Err(failed("the tree's first entry isn't /"));
+        }
+        for (n, e) in plan.entries.iter().enumerate() {
+            let (from, how) = match &e.origin {
+                Origin::Live { from } => (from.clone(), "live"),
+                Origin::View(v) => (v.at.clone(), if v.snapshot { "snapshot" } else { "view" }),
+                Origin::Nested(v) => (v.at.clone(), "nested"),
+                Origin::Hint(h) | Origin::Unmounted(h) => {
+                    let dir = o.hint_dir.join(n.to_string());
+                    make_dir_700(&dir)?;
+                    let dir = path_str(&dir)?;
+                    self.hints.push(PathBuf::from(&dir));
+                    mount_hint(h, &dir, &o.holt, &e.path)?;
+                    let how = if matches!(e.origin, Origin::Hint(_)) {
+                        "hint"
+                    } else {
+                        "unmounted"
+                    };
+                    (dir, how)
+                }
+            };
+            let table = mount_table()?;
+            let Some(src) = top_at(&table, &from).cloned() else {
+                return Err(failed(format!(
+                    "{} ({} {}): nothing is mounted at {from} now",
+                    e.path, e.fstype, e.source
+                )));
+            };
+            check_source(e, &src, how)?;
+            let hidden = self.bind(e, &src, &tree)?;
+            if hidden > 0 {
+                say(&format!(
+                    "tree: {}: {} the file system above has in its own {}, under the mount the running system has there too, {} in the backup",
+                    e.path,
+                    entries(hidden),
+                    e.path,
+                    if hidden == 1 { "isn't" } else { "aren't" }
+                ));
+            }
+            say(&format!(
+                "tree: {} ({} {}) {}",
+                e.path,
+                e.fstype,
+                e.source,
+                match how {
+                    "live" => format!("bound from {from}"),
+                    // A btrfs snapshot's root is its path; a ZFS one's
+                    // `/`, its source the snapshot's name.
+                    "snapshot" if src.root == "/" => {
+                        format!("bound from its snapshot ({})", src.source)
+                    }
+                    "snapshot" => format!("bound from its snapshot ({})", src.root),
+                    "view" => format!("bound from its live subvolume ({})", src.root),
+                    "nested" => format!(
+                        "bound from {} ({}), a nested subvolume's",
+                        if matches!(&e.origin, Origin::Nested(v) if v.snapshot) {
+                            "its snapshot"
+                        } else {
+                            "the live subvolume"
+                        },
+                        src.root
+                    ),
+                    "hint" => "mounted read-only as the dump's hint says".to_string(),
+                    _ => "mounted read-only (nothing mounts it)".to_string(),
+                }
+            ));
+            self.built.push(Built {
+                path: e.path.clone(),
+                fstype: e.fstype.clone(),
+                source: e.source.clone(),
+                how,
+            });
+        }
+        self.finish_stages(say)
+    }
+
+    /// E bound from SRC's mount (its top at its target) at TREE/PATH; how
+    /// many entries the file system above has in its directory there,
+    /// which the bind hides (as the running system's mount hides them).
+    ///
+    /// # Errors
+    ///
+    /// Refused (`tree_hidden`) when E is a hint's or a dataset nothing
+    /// mounts and that directory isn't empty: the running system shows
+    /// those files, and the bind would leave them out.
+    fn bind(&mut self, e: &Entry, src: &Mount, tree: &str) -> Result<usize, Stop> {
+        let comps = super::components(&e.path);
+        let top = hold(tree, O_DIRECTORY)
+            .map_err(|x| failed(format!("{tree}: {x}")))?
+            .ok_or_else(|| failed(format!("{tree} isn't there")))?;
+        let (mut at, found) = walk(top, &comps, &e.path)?;
+        let mut hidden = 0;
+        if found < comps.len() {
+            at = self.stage(at, &comps, found, &e.path, tree)?;
+        } else if !comps.is_empty() {
+            hidden = std::fs::read_dir(fd_path(&at))
+                .map_err(|x| failed(format!("{}: {x}", e.path)))?
+                .count();
+            // A snapshot's view or a nested subvolume's stands where the
+            // running system's mount is: what it hides, the system's hides.
+            // A dataset nothing mounts read from its snapshot is still one
+            // the running system doesn't mount.
+            let unmounted = match &e.origin {
+                Origin::Hint(_) | Origin::Unmounted(_) => true,
+                Origin::View(v) => v.unmounted,
+                Origin::Live { .. } | Origin::Nested(_) => false,
+            };
+            if hidden > 0 && unmounted {
+                return Err(refused(
+                    "tree_hidden",
+                    format!(
+                        "{} ({} {}): the running system doesn't mount it, and the file system above has {} in its own {}, which the running system shows: mounted there for the backup, it would leave them out (move them, or mount it where the system does)",
+                        e.path,
+                        e.fstype,
+                        e.source,
+                        entries(hidden),
+                        e.path
+                    ),
+                ));
+            }
+        }
+        let from = hold(&src.target, O_DIRECTORY)
+            .map_err(|x| failed(format!("{}: {x}", src.target)))?
+            .ok_or_else(|| failed(format!("{} isn't there", src.target)))?;
+        sys::mount(
+            Some(&fd_path(&from)),
+            &fd_path(&at),
+            None,
+            sys::MS_BIND,
+            None,
+        )
+        .map_err(|x| failed(format!("{}: can't bind {} there: {x}", e.path, src.target)))?;
+        let want = if e.path == "/" {
+            tree.to_string()
+        } else {
+            format!("{tree}{}", e.path)
+        };
+        let top = hold(tree, O_DIRECTORY)
+            .map_err(|x| failed(format!("{tree}: {x}")))?
+            .ok_or_else(|| failed(format!("{tree} isn't there")))?;
+        let (now, n) = walk(top, &comps, &e.path)?;
+        if n < comps.len() {
+            return Err(failed(format!("{want} went away after its bind")));
+        }
+        let p = fd_path(&now);
+        sys::mount(
+            None,
+            &p,
+            None,
+            sys::MS_REMOUNT
+                | sys::MS_BIND
+                | sys::MS_RDONLY
+                | sys::MS_NOSUID
+                | sys::MS_NODEV
+                | sys::MS_NOEXEC,
+            None,
+        )
+        .map_err(|x| failed(format!("{want}: can't make its bind read-only: {x}")))?;
+        sys::mount(None, &p, None, sys::MS_PRIVATE, None)
+            .map_err(|x| failed(format!("{want}: can't make its bind private: {x}")))?;
+        let table = mount_table()?;
+        match top_at(&table, &want) {
+            Some(m) if m.devno == src.devno && m.root == src.root && has_opt(&m.options, "ro") => {
+                Ok(hidden)
+            }
+            Some(m) => Err(failed(format!(
+                "{want}: the bind is of {} (device {}, root {}, {}), not of {} (device {}, root {})",
+                m.source, m.devno, m.root, m.options, src.source, src.devno, src.root
+            ))),
+            None => Err(failed(format!("{want}: no mount there after its bind"))),
+        }
+    }
+
+    /// The directory at COMPS[..FOUND] (AT, held) staged, and the rest of
+    /// COMPS made in it; the last one, held.
+    fn stage(
+        &mut self,
+        at: File,
+        comps: &[&str],
+        found: usize,
+        path: &str,
+        tree: &str,
+    ) -> Result<File, Stop> {
+        let dir_path = format!("/{}", comps[..found].join("/"));
+        let dev = at
+            .metadata()
+            .map_err(|e| failed(format!("{dir_path}: {e}")))?
+            .dev();
+        let ours = self
+            .stages
+            .iter()
+            .any(|s| s.root.metadata().is_ok_and(|m| m.dev() == dev));
+        let mut cur = at;
+        if !ours {
+            let p = format!("{}/.", fd_path(&cur));
+            let dirs = skeleton(&cur, &dir_path).map_err(|why| {
+                refused(
+                    "tree_stage",
+                    format!(
+                        "{path} isn't in the tree, and {dir_path}, where it would go, holds more than empty directories on its own file system (under what the running system mounts there: {why}): the tree can't place it"
+                    ),
+                )
+            })?;
+            let meta = crate::rootmeta::root_meta(Path::new(&p))
+                .map_err(|e| failed(format!("{dir_path}: {e}")))?;
+            sys::mount(
+                Some("bko-backup-stage"),
+                &fd_path(&cur),
+                Some("tmpfs"),
+                sys::MS_NOSUID | sys::MS_NODEV | sys::MS_NOEXEC,
+                Some("mode=0755,size=1m"),
+            )
+            .map_err(|e| failed(format!("{dir_path}: can't stage it: {e}")))?;
+            let top = hold(tree, O_DIRECTORY)
+                .map_err(|x| failed(format!("{tree}: {x}")))?
+                .ok_or_else(|| failed(format!("{tree} isn't there")))?;
+            let (root, n) = walk(top, &comps[..found], &dir_path)?;
+            if n < found || root.metadata().is_ok_and(|m| m.dev() == dev) {
+                return Err(failed(format!("{dir_path}: its stage isn't there")));
+            }
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(O_PATH | O_DIRECTORY)
+                .open(fd_path(&root))
+                .map_err(|e| failed(format!("{dir_path}: {e}")))?;
+            for (r, _) in &dirs {
+                std::fs::create_dir(format!("{}/{r}", fd_path(&held))).map_err(|e| {
+                    failed(format!("{dir_path}/{r}: can't make it in its stage: {e}"))
+                })?;
+            }
+            self.stages.push(Staged {
+                path: dir_path.clone(),
+                root: held,
+                meta,
+                dirs,
+            });
+            self.staged.push(dir_path);
+            cur = root;
+        }
+        for (i, c) in comps.iter().enumerate().skip(found) {
+            let p = format!("{}/{c}", fd_path(&cur));
+            match std::fs::create_dir(&p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(failed(format!("/{}: {e}", comps[..=i].join("/")))),
+            }
+            cur = match hold(&p, O_DIRECTORY) {
+                Ok(Some(f)) => f,
+                Ok(None) => return Err(failed(format!("/{} went away", comps[..=i].join("/")))),
+                Err(e) => return Err(failed(format!("/{}: {e}", comps[..=i].join("/")))),
+            };
+        }
+        Ok(cur)
+    }
+
+    /// Each staged directory's own metadata put on its tmpfs's root, once
+    /// nothing more is made in it.
+    fn finish_stages(&self, say: &mut dyn FnMut(&str)) -> Result<(), Stop> {
+        for s in &self.stages {
+            // The copied directories deepest first, then the stage's root.
+            let all = s
+                .dirs
+                .iter()
+                .rev()
+                .map(|(r, m)| {
+                    (
+                        format!("{}/{r}", s.path.trim_end_matches('/')),
+                        format!("{}/{r}", fd_path(&s.root)),
+                        m,
+                    )
+                })
+                .chain(std::iter::once((
+                    s.path.clone(),
+                    format!("{}/.", fd_path(&s.root)),
+                    &s.meta,
+                )));
+            for (shown, at, meta) in all {
+                let m = bko_holt::load::rootmeta::RootMeta::of_layout(
+                    &Obj::new()
+                        .set(bko_holt::load::rootmeta::KEY, meta.clone())
+                        .build(),
+                )
+                .map_err(|e| failed(format!("{shown}: {e}")))?
+                .ok_or_else(|| failed(format!("{shown}: no metadata")))?;
+                let r = apply(&at, &m);
+                for w in &r.warnings {
+                    say(&format!("tree: {shown} staged: {w}"));
+                }
+                if !r.failed.is_empty() {
+                    return Err(failed(format!(
+                        "{shown}: its own metadata can't be put on its stage in the tree: {}",
+                        r.failed.join("; ")
+                    )));
+                }
+            }
+            sys::mount(
+                None,
+                &fd_path(&s.root),
+                None,
+                sys::MS_REMOUNT | sys::MS_RDONLY | sys::MS_NOSUID | sys::MS_NODEV | sys::MS_NOEXEC,
+                None,
+            )
+            .map_err(|e| {
+                failed(format!(
+                    "{}: its stage can't be made read-only: {e}",
+                    s.path
+                ))
+            })?;
+            say(&format!(
+                "tree: {} staged (a tmpfs with its metadata{}, for the mount points the running system has under it)",
+                s.path,
+                if s.dirs.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " and the {} it holds on its source: {}",
+                        if s.dirs.len() == 1 {
+                            "directory".to_string()
+                        } else {
+                            format!("{} directories", s.dirs.len())
+                        },
+                        s.dirs
+                            .iter()
+                            .map(|(r, _)| r.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
+            ));
+        }
+        Ok(())
+    }
+
+    /// Takes the tree away: the tree and everything under it, then the
+    /// hint mounts (a throwaway snapshot `bko-holt ro-mount` made goes
+    /// with its mount).  Said, not failed: what is left goes with the
+    /// namespace.
+    pub fn release(&mut self) -> Vec<String> {
+        if self.released {
+            return Vec::new();
+        }
+        self.released = true;
+        self.stages.clear();
+        let mut left = Vec::new();
+        let mounted = |p: &str| {
+            mount_table().is_ok_and(|t| {
+                t.iter()
+                    .any(|m| m.target == p || m.target.starts_with(&format!("{p}/")))
+            })
+        };
+        if let Some(t) = self.dir.to_str() {
+            if mounted(t) {
+                if let Err(e) = sys::umount2(t, sys::MNT_DETACH) {
+                    left.push(format!("{t}: {e}"));
+                }
+            }
+        }
+        for h in self.hints.iter().rev() {
+            if let Some(p) = h.to_str() {
+                while mounted(p) {
+                    if let Err(e) = sys::umount2(p, sys::MNT_DETACH) {
+                        left.push(format!("{p}: {e}"));
+                        break;
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir(h);
+        }
+        let _ = std::fs::remove_dir(&self.dir);
+        left
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+fn apply(p: &str, m: &bko_holt::load::rootmeta::RootMeta) -> bko_holt::load::rootmeta::Report {
+    bko_holt::load::rootmeta::apply(Path::new(p), m, &mut bko_holt::load::rootmeta::Real)
+}
+
+#[cfg(not(target_pointer_width = "64"))]
+fn apply(p: &str, _: &bko_holt::load::rootmeta::RootMeta) -> bko_holt::load::rootmeta::Report {
+    bko_holt::load::rootmeta::Report {
+        failed: vec![format!("{p}: not on a 32-bit system")],
+        ..Default::default()
+    }
+}
+
+/// `1 entry`, `N entries`.
+fn entries(n: usize) -> String {
+    if n == 1 {
+        "1 entry".into()
+    } else {
+        format!("{n} entries")
+    }
+}
+
+fn path_str(p: &Path) -> Result<String, Stop> {
+    p.to_str()
+        .map(str::to_string)
+        .ok_or_else(|| failed(format!("{} isn't UTF-8", p.display())))
+}
+
+fn make_dir_700(d: &Path) -> Result<(), Stop> {
+    use std::os::unix::fs::DirBuilderExt;
+    match std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(d)
+    {
+        Ok(()) => {}
+        Err(e) => return Err(failed(format!("can't make {}: {e}", d.display()))),
+    }
+    let m = std::fs::symlink_metadata(d).map_err(|e| failed(format!("{}: {e}", d.display())))?;
+    if !m.is_dir() {
+        return Err(failed(format!("{} isn't a directory", d.display())));
+    }
+    Ok(())
+}
+
+/// The live mount SRC is the whole of E's file system: its root, a btrfs
+/// subvolume's own root (the dump's `subvol`), a ZFS dataset's root.  Its type and
+/// source are the dump's.
+fn check_source(e: &Entry, src: &Mount, how: &str) -> Result<(), Stop> {
+    // A view the run made: its file system's type, and exactly the root
+    // (the snapshot, or the live subvolume) it was made of.
+    if let Origin::View(v) | Origin::Nested(v) = &e.origin {
+        if src.fstype != e.fstype || src.root != v.root {
+            return Err(failed(format!(
+                "{}: {} is a {} mount of {} now, not the {} view of {} the run made",
+                e.path, v.at, src.fstype, src.root, e.fstype, v.root
+            )));
+        }
+        return Ok(());
+    }
+    if src.fstype != e.fstype {
+        return Err(failed(format!(
+            "{}: {} is a {} mount now, not the dump's {}",
+            e.path, src.target, src.fstype, e.fstype
+        )));
+    }
+    if how == "live" && src.source != e.source {
+        return Err(failed(format!(
+            "{}: {} is mounted from {} now, not the dump's {}",
+            e.path, src.target, src.source, e.source
+        )));
+    }
+    let whole = match src.fstype.as_str() {
+        "btrfs" => {
+            src.is_subvolume_root()
+                && match (&e.subvol, src.btrfs_subvol()) {
+                    (Some(want), Some(have)) => want.trim_matches('/') == have.trim_matches('/'),
+                    _ => true,
+                }
+        }
+        // A dataset's own mount shows its root, `/`, as any other's.
+        _ => src.root == "/",
+    };
+    if !whole {
+        return Err(refused(
+            "tree_partial",
+            format!(
+                "{} ({} {}): {} shows {} of it, not its root, so the backup would take that directory for the whole file system: mount its root there",
+                e.path, e.fstype, e.source, src.target, src.root
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The read-only mount H makes, at DIR: its command (the bundle's
+/// bko-holt, its last word DIR), or the system's mount.
+fn mount_hint(h: &super::Hint, dir: &str, holt: &Path, path: &str) -> Result<(), Stop> {
+    // The command is `bko-holt SUB ARG... MOUNTPOINT` (sources.rs): the
+    // bundle's bko-holt runs SUB with its arguments, DIR for MOUNTPOINT.
+    // No `--archiver`: ro-mount and xfs-mount run no archiver and take none.
+    let out = if let Some(c) = &h.command {
+        let mut args: Vec<String> = c[1..c.len() - 1].to_vec();
+        args.push(dir.to_string());
+        crate::tool::run(holt, &args, HINT_TIMEOUT)
+            .map(|o| (o, format!("{} {}", holt.display(), args.join(" "))))
+    } else {
+        let args = ["-t", &h.fstype, "-o", &h.options, "--", &h.device, dir];
+        crate::tool::system("mount", &args, HINT_TIMEOUT)
+            .map(|o| (o, crate::tool::shown("mount", &args)))
+    }
+    .map_err(|e| failed(format!("{path}: {e}")))?;
+    if !out.0.ok() {
+        return Err(failed(format!("{path}: {}", out.0.why(&out.1))));
+    }
+    let table = mount_table()?;
+    let Some(m) = top_at(&table, dir) else {
+        return Err(failed(format!(
+            "{path}: `{}` mounted nothing at {dir}",
+            out.1
+        )));
+    };
+    if !has_opt(&m.options, "ro") {
+        sys::mount(
+            None,
+            dir,
+            None,
+            sys::MS_REMOUNT | sys::MS_BIND | sys::MS_RDONLY,
+            None,
+        )
+        .map_err(|e| {
+            failed(format!(
+                "{path}: its mount at {dir} isn't read-only and can't be made so: {e}"
+            ))
+        })?;
+    }
+    Ok(())
+}

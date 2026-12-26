@@ -14,6 +14,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 T2 = os.path.dirname(HERE)
@@ -270,6 +271,10 @@ class Lifecycle(unittest.TestCase):
         os.environ["T2_MAC_ROOT"] = self.mac
         run.copies.make = lambda checkout, hosts, log=None, pv=None: {
             h: types.SimpleNamespace(id="fixture", path=f"/fake/{h}") for h in hosts}
+        # the end-of-run wear probe (run.finish) asks the world's hosts: an ssh that answers nothing
+        # (stopped in tearDown, not a cleanup: a test here runs doCleanups itself)
+        self.no_ssh = mock.patch.dict(os.environ, {"T2_SSH": "false"})
+        self.no_ssh.start()
         self.seen, self.said = [], []
 
         def fake_run(c, p):
@@ -279,6 +284,7 @@ class Lifecycle(unittest.TestCase):
         run.runner = lambda fam: types.SimpleNamespace(run=fake_run, resume=lambda *a, **k: self.fail("resumed"))
 
     def tearDown(self):
+        self.no_ssh.stop()
         run.runner, run.copies.make, old = self.saved
         if old is None:
             os.environ.pop("T2_MAC_ROOT", None)

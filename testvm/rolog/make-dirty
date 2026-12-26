@@ -35,7 +35,7 @@
 # in DIR for a later boot of the overlay (vm-run --uefi-vars and --tpm).
 # --port: the guest's SSH port (default 2695).  --marker: NAME, else random.
 # --key: uc24-fde's recovery key file (default
-# /bkoscratch/rebuild-inputs/ubuntu-core24/uc24-fde.recovery).
+# $BKO_WORK/vms/uc24-fde/recovery-key, a link to uc24-fde.recovery beside it).
 #
 # --check DIR reads DIR/targets.tsv and looks again, at DIR/GUEST.qcow2 or
 # at --image IMAGE (an overlay of it that was booted since, say): every
@@ -49,7 +49,6 @@ set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 TESTVM=$(dirname "$HERE")
 PROG=make-dirty
-KEY_DEFAULT=/bkoscratch/rebuild-inputs/ubuntu-core24/uc24-fde.recovery
 
 die() { echo "$PROG: $*" >&2; exit 1; }
 refuse() { echo "$PROG: $*" >&2; exit 2; }
@@ -258,6 +257,7 @@ judge() {
 
 parse_args "$@"
 WORK=${BKO_WORK:-$HOME/backotter-work}
+KEY_DEFAULT=$WORK/vms/uc24-fde/recovery-key
 
 for t in qemu-img sudo findmnt dmsetup losetup blockdev; do
     command -v "$t" >/dev/null || [[ -x /usr/sbin/$t ]] || HOST_LACKS=${HOST_LACKS:-$t}

@@ -1,6 +1,6 @@
 """openmandriva-bootstrap.sh (testvm/realworld: OpenMandriva Lx ROME 26.09
 x86_64 Plasma 6 Wayland, the rolling snapshot of 2026-09-27, on the
-Thinkpad, the Lenovo A100, from the rescue stick, laid out as its Calamares
+A100, from the rescue stick, laid out as its Calamares
 3.4.3 does "Erase disk" with "Encrypt system") and its QEMU rehearsal: the
 arguments, and the installer's rules as the script's own functions run them
 from its text: the partition table (the ESP, the root up to
@@ -231,9 +231,25 @@ BSDCPIO = "#!/bin/sh\necho 'bsdcpio 3.8.9 - libarchive 3.8.9 zlib/1.3.1.zlib-ng 
 GNU_CPIO = "#!/bin/sh\necho 'cpio (GNU cpio) 2.15'\n"
 
 
+def working_bsdtar():
+    """The first bsdtar here that runs (PATH's, else macOS's own /usr/bin/bsdtar), or None.  A
+    MacPorts bsdtar can be first on a Mac's PATH and not start (a library of an older ICU
+    gone)."""
+    for t in (shutil.which("bsdtar"), "/usr/bin/bsdtar"):
+        if not t or not os.access(t, os.X_OK):
+            continue
+        try:
+            r = subprocess.run([t, "--version"], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if r.returncode == 0 and r.stdout.startswith("bsdtar "):
+            return t
+    return None
+
+
 def bsdtar_into(bin_dir):
-    """bin_dir/bsdtar: the real one if there is one (macOS), else the stand-in."""
-    real = shutil.which("bsdtar")
+    """bin_dir/bsdtar: a real one that runs if there is one (macOS), else the stand-in."""
+    real = working_bsdtar()
     if real:
         os.symlink(real, bin_dir / "bsdtar")
     else:
@@ -279,21 +295,21 @@ class Arguments(unittest.TestCase):
 
     def test_good_command_lines(self):
         iso = "/mnt/bs1-backup/backshot1/openmandriva/" + pinned("ISO_NAME")
-        self.accepted("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "thinkpad")
+        self.accepted("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "a100")
         self.accepted("BKOOMVTEST", iso, "/mnt/bs1-backup/backshot1/keys", "omvtest")
 
     def test_bad_command_lines(self):
         iso, keys = "/x/o.iso", "/x/keys"
         self.refused("usage:")
         self.refused("usage:", "S7XMNF0Y787118", iso, keys)
-        self.refused("usage:", "S7XMNF0Y787118", iso, keys, "thinkpad", "extra")
-        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "thinkpad")
-        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "Thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "-thinkpad")
+        self.refused("usage:", "S7XMNF0Y787118", iso, keys, "a100", "extra")
+        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "a100")
+        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "a100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "A100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "-a100")
         self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "think.pad")
-        self.refused("absolute paths", "S7XMNF0Y787118", "o.iso", keys, "thinkpad")
-        self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "thinkpad")
+        self.refused("absolute paths", "S7XMNF0Y787118", "o.iso", keys, "a100")
+        self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "a100")
 
 
 class Pins(unittest.TestCase):
@@ -688,9 +704,9 @@ class Locale(Base):
                          "EndSection\n")
 
     def test_hosts(self):
-        self.assertEqual(self.out("hosts_text thinkpad"),
+        self.assertEqual(self.out("hosts_text a100"),
                          "# Standard host addresses\n127.0.0.1  localhost\n::1        localhost ip6-localhost ip6-loopback\n"
-                         "ff02::1    ip6-allnodes\nff02::2    ip6-allrouters\n# This host address\n127.0.1.1  thinkpad\n")
+                         "ff02::1    ip6-allnodes\nff02::2    ip6-allrouters\n# This host address\n127.0.1.1  a100\n")
 
 
 SETTINGS = """---
@@ -1066,7 +1082,6 @@ class RehearsalBs1(unittest.TestCase):
     def test_the_drive_is_a_fake_mybig512(self):
         self.assertIn("BIG=mybig512", QTEXT)
         self.assertIn('mkfs.xfs -q -L "$BIG"', QTEXT)
-        self.assertIn("BACKUP_LABEL=mybig512", (BS1 / "thinkpad.conf").read_text())
 
     def test_three_boots(self):
         for want in ("vm rescue rescue", "vm omv drive typed", "vm omv-nodrive - typed",
@@ -1179,7 +1194,11 @@ class InitrdRead(unittest.TestCase):
         script = ("set -euo pipefail\n" + f'T="{self.root}" BIN="{self.bin}" KVER={KVER} MAP={MAP} LUKS_UUID={UUID}\n'
                   + function("die") + fake_in_root
                   + "".join(function(f) for f in ("initrd_lsinitrd", "initrd_skip", "initrd_main", "initrd_read")) + body)
-        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=60)
+        # LC_ALL=C: initrd_skip reads an image's first bytes with tr, which is GNU's on the target
+        # (bytes in any locale); a Mac's BSD tr says "Illegal byte sequence" at a gzip header
+        # in a UTF-8 locale (Python sets LC_CTYPE to one for its children).
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=60,
+                           env={**os.environ, "LC_ALL": "C"})
         return r.returncode, r.stdout, r.stderr
 
     def read(self, *args):

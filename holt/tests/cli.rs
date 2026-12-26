@@ -12,7 +12,9 @@ fn bin(args: &[&str], env: &[(&str, &str)]) -> Output {
     let exe = std::env::var("BKO_HOLT_BIN")
         .unwrap_or_else(|_| env!("CARGO_BIN_EXE_bko-holt").to_string());
     let mut c = Command::new(exe);
-    c.args(args);
+    // The archiver thread cap (load/archcap.rs) a shell may export changes
+    // the plans; ENV gives it when a test wants one.
+    c.args(args).env_remove("BKO_ARCHIVER_THREADS");
     for (k, v) in env {
         c.env(k, v);
     }
@@ -25,6 +27,54 @@ fn stdout(o: &Output) -> String {
 
 fn stderr(o: &Output) -> String {
     String::from_utf8(o.stderr.clone()).unwrap()
+}
+
+/// dump leaves no core file: its limit is 0, for it and its children.
+/// Looked at while it waits to write to a full socket.
+/// (Under testvm/holt-warm the hard limit is 0 already, which shows
+/// nothing: run the test binary from a login shell there to see it fail.)
+#[cfg(target_os = "linux")]
+#[test]
+fn dump_makes_no_core_file() {
+    use std::io::{ErrorKind, Read, Write};
+    let (mut into, mut from) = std::os::unix::net::UnixStream::pair().unwrap();
+    into.set_nonblocking(true).unwrap();
+    let mut full = 0;
+    loop {
+        match into.write(&[b' '; 4096]) {
+            Ok(n) => full += n,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    into.set_nonblocking(false).unwrap();
+    let t = Tree::new("cli-core");
+    t.debian13().disk("vda", "254:0", &vec![0u8; 1 << 20], 512);
+    let exe = std::env::var("BKO_HOLT_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_bko-holt").to_string());
+    let mut c = Command::new(exe)
+        .args(["dump", "--sysroot", t.root().to_str().unwrap()])
+        .stdout(std::os::fd::OwnedFd::from(into))
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let core = || {
+        let l = std::fs::read_to_string(format!("/proc/{}/limits", c.id())).unwrap_or_default();
+        let l = l.lines().find(|l| l.starts_with("Max core file size"))?.to_string();
+        Some(l.split_whitespace().skip(4).take(2).collect::<Vec<_>>().join(" "))
+    };
+    let mut got = None;
+    for _ in 0..200 {
+        got = core();
+        if got.as_deref() == Some("0 0") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let mut out = Vec::new();
+    from.read_to_end(&mut out).unwrap();
+    c.wait().unwrap();
+    assert_eq!(got.as_deref(), Some("0 0"));
+    assert!(out.len() > full, "it was still to write");
 }
 
 #[test]
@@ -76,6 +126,94 @@ fn bad_arguments_exit_2() {
     assert!(stderr(&o).contains("not a directory"));
 }
 
+/// bko-holt with ARGS, its standard output or error (ERR) on what takes no
+/// writing.
+fn onto(args: &[&str], sink: std::process::Stdio, err: bool) -> Output {
+    let exe = std::env::var("BKO_HOLT_BIN")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_bko-holt").to_string());
+    let mut c = Command::new(exe);
+    c.args(args);
+    if err { c.stderr(sink) } else { c.stdout(sink) };
+    c.output().unwrap()
+}
+
+/// A stream whose reader has gone.
+fn no_reader() -> std::process::Stdio {
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    drop(theirs);
+    std::os::fd::OwnedFd::from(ours).into()
+}
+
+/// Output that can't be written ends in no panic (exit 101), and a result
+/// cut short not in 0.
+#[test]
+fn output_that_cant_be_written() {
+    for a in [&["--license"][..], &["--version"], &["dump", "--help"]] {
+        let o = onto(a, no_reader(), false);
+        assert_eq!(o.status.code(), Some(1), "{a:?}");
+        assert!(stderr(&o).starts_with("bko-holt: standard output: Broken pipe"), "{a:?}: {}", stderr(&o));
+        // Linux's file that is always full.
+        if cfg!(target_os = "linux") {
+            let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+            let o = onto(a, full.into(), false);
+            assert_eq!(o.status.code(), Some(1), "{a:?}");
+            assert!(
+                stderr(&o).starts_with("bko-holt: standard output: No space left on device")
+                    && stderr(&o).lines().count() == 1,
+                "{a:?}: {}",
+                stderr(&o)
+            );
+        }
+    }
+    let o = onto(&["--frobnicate"], no_reader(), true);
+    assert_eq!(o.status.code(), Some(2));
+    // A JSON document, and a dump, which name the error too.
+    let o = onto(&["source", "close", "--help"], no_reader(), false);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    let t = Tree::new("cli-cut-short");
+    t.debian13();
+    let root = t.root().to_str().unwrap();
+    for (a, exit) in [
+        (&["dump", "--sysroot", root][..], 1),
+        (&["stick", "--sysroot", root, "--json"], 1),
+        (&["load", "/no/such/layout.json", "--sysroot", root, "--json"], 2),
+    ] {
+        let o = onto(a, no_reader(), false);
+        assert_eq!(o.status.code(), Some(exit), "{a:?}: {}", stderr(&o));
+        assert_eq!(stderr(&o).matches("bko-holt: standard output: Broken pipe").count(), 1, "{a:?}: {}", stderr(&o));
+    }
+}
+
+/// An argument that isn't UTF-8: refused by its place, not quoted.
+#[test]
+fn an_argument_that_isnt_utf8_exits_2() {
+    use std::os::unix::ffi::OsStrExt;
+    let exe = std::env::var("BKO_HOLT_BIN")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_bko-holt").to_string());
+    let odd = std::ffi::OsStr::from_bytes(b"/mnt/B\xfcro/layout.json");
+    let o = Command::new(&exe).arg("load").arg(odd).output().unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(stdout(&o).is_empty());
+    let e = stderr(&o);
+    assert!(e.starts_with("bko-holt: argument 2 isn't UTF-8 text"), "{e}");
+    assert!(!e.contains("ro/layout") && e.lines().count() == 1, "{e}");
+    let o = Command::new(&exe).arg(odd).output().unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(stderr(&o).starts_with("bko-holt: argument 1 isn't"));
+    // Under --json, a document as well.
+    let o = Command::new(&exe)
+        .arg("load")
+        .arg(odd)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    let v = json::parse(&stdout(&o)).unwrap();
+    assert_eq!(v.get_str("format"), Some("bko-holt-error"));
+    assert_eq!(v.get_str("code"), Some("bad_args"));
+    assert_eq!(v.get_str("text"), Some(stderr(&o).trim_end()));
+}
+
 #[test]
 fn refuses_other_systems_with_exit_3() {
     let t = Tree::new("cli-buster");
@@ -94,6 +232,62 @@ fn refuses_other_systems_with_exit_3() {
     let empty = Tree::new("cli-empty");
     let o = bin(&["dump", "--sysroot", empty.root().to_str().unwrap()], &[]);
     assert_eq!(o.status.code(), Some(3));
+}
+
+/// dump's warnings are printed too, one line each: after the layout, which
+/// stays JSON alone on standard output, and with exit 0.
+#[test]
+fn dump_prints_its_warnings() {
+    let t = Tree::new("cli-warnings");
+    t.debian13().disk("vda", "254:0", &vec![0u8; 1 << 20], 512);
+    // A vfat that fstab mounts and nothing has mounted, its label shaped
+    // like a recovery key and followed by an escape.
+    let key = ["cbdefghi"; 8].join("-");
+    t.file(
+        "/etc/fstab",
+        format!("PARTLABEL={key}\u{1b}[31m /boot/efi vfat defaults 0 1\n"),
+    );
+    let o = bin(&["dump", "--sysroot", t.root().to_str().unwrap()], &[]);
+    let err = stderr(&o);
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    let v = json::parse(&stdout(&o)).unwrap();
+    let said: Vec<&str> = err
+        .lines()
+        .filter(|l| l.starts_with("bko-holt dump: warning: "))
+        .collect();
+    assert_eq!(
+        Some(said.len()),
+        v.get("warnings").and_then(Value::as_array).map(|a| a.len()),
+        "{err}"
+    );
+    assert!(
+        said.iter()
+            .any(|l| l.contains("fstab mounts a vfat /boot/efi (PARTLABEL=<recovery-key>")),
+        "{err}"
+    );
+    assert!(!err.contains(&key) && !err.contains('\u{1b}'), "{err}");
+}
+
+/// A dump that isn't root's: load refuses it, and the dump says so.
+#[test]
+fn unprivileged_dump_is_marked_as_refused() {
+    let t = Tree::new("cli-refused");
+    t.debian13().disk("vda", "254:0", &vec![0u8; 1 << 20], 512);
+    let o = bin(&["dump", "--sysroot", t.root().to_str().unwrap()], &[]);
+    let v = json::parse(&stdout(&o)).unwrap();
+    let texts: Vec<&str> = v
+        .get("restore_refused")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.get("text").and_then(Value::as_str))
+        .collect();
+    let root = v.get("privileged") == Some(&Value::Bool(true));
+    assert_eq!(
+        texts.iter().any(|x| x.starts_with("not running as root")),
+        !root,
+        "{texts:?}"
+    );
 }
 
 #[test]
@@ -195,6 +389,35 @@ fn sysroot_dump_keyboard_and_time() {
     let o = bin(&["dump", "--keyboard-desktop", "--disk", "/dev/null"], &env);
     assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
     assert!(stderr(&o).contains("--keyboard-desktop doesn't go with --disk"));
+}
+
+/// A dump whose zfs tools failed is one load refuses: dump says so on
+/// standard error, once, marks it in the layout (`restore_refused`, which a
+/// stick's backup reads), and still writes it and ends with 0 (review of
+/// 7b5648fc3, Z1).  (Under --sysroot no command is run, so a mounted ZFS
+/// without a zpool that answers.)  Without ZFS neither says a word of it.
+#[test]
+fn dump_says_when_zfs_failed() {
+    for (name, fstype, fails) in [("cli-zfs-lost", "zfs", true), ("cli-no-zfs", "ext4", false)] {
+        let t = Tree::new(name);
+        t.debian13()
+            .disk("vda", "254:0", &vec![0u8; 1 << 20], 512)
+            .file("/proc/self/mountinfo", format!("22 1 0:20 / / rw,relatime shared:1 - {fstype} rpool/ROOT/debian rw\n"));
+        let o = bin(&["dump", "--sysroot", t.root().to_str().unwrap()], &[]);
+        assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+        let v = json::parse(&stdout(&o)).unwrap();
+        let e = v.str_at(&["storage", "zfs", "tools", "error"]);
+        assert_eq!(e.is_some(), fails, "{e:?}");
+        // (Not the line a user who isn't root gets, which names ZFS labels.)
+        let zfs = |l: &&str| l.contains("ZFS") && !l.contains("not running as root");
+        let said: Vec<String> = stderr(&o).lines().filter(zfs).map(str::to_string).collect();
+        let want: Vec<String> = e.iter().map(|e| format!("bko-holt dump: warning: {e}")).collect();
+        assert_eq!(said, want);
+        assert!(!fails || want[0].contains("bko-holt load refuses this dump"), "{want:?}");
+        let marks: Vec<&str> =
+            v.arr_at(&["restore_refused"]).iter().filter_map(|m| m.get_str("text")).filter(zfs).collect();
+        assert_eq!(marks, e.into_iter().collect::<Vec<_>>());
+    }
 }
 
 /// Dumps the machine the tests run on (a Debian 13 host or guest) and checks
@@ -368,4 +591,57 @@ fn compare_with_lsblk(v: &Value, ls: &Value, privileged: bool) -> Result<usize, 
         checked += 1;
     }
     Ok(checked)
+}
+
+/// `ovl-origin` (load's step on `SteamOS`) on a var with no /etc upper: with
+/// --upper-absent (the dump saw none: a slot that never booted) nothing to
+/// do, no warning; without it, or with the dump's pairs, that the upper is
+/// missing.  Never advice to remove an xattr.
+#[test]
+#[cfg(target_os = "linux")]
+fn ovl_origin_without_an_upper() {
+    let t = Tree::new("ovl-no-upper");
+    t.file("root/etc/hostname", "x\n");
+    let origin =
+        "00fb29004d651004c475094853b71ccacc991d8c8d0701000000000000050000000000000009000000";
+    t.file(
+        "pairs",
+        format!(r#"[{{"path":"ssh/x","lower":"ssh/x","origin":"{origin}"}}]"#),
+    );
+    t.file("none", "[]");
+    let p = |x: &str| t.p(x).to_string_lossy().into_owned();
+    let (upper, lower) = (p("var/lib/overlays/etc/upper"), p("root/etc"));
+    let (none, pairs) = (p("none"), p("pairs"));
+    let source = ["ovl-origin", "--source", "77:0701", "--what", "slot B"];
+    let run = |extra: &[&str]| {
+        let o = bin(&[&source[..], extra, &[&upper, &lower]].concat(), &[]);
+        assert_eq!(o.status.code(), Some(0), "{extra:?}");
+        (stdout(&o), stderr(&o))
+    };
+    for extra in [
+        &["--upper-absent"][..],
+        &["--upper-absent", "--entries", none.as_str()][..],
+    ] {
+        let (o, e) = run(extra);
+        assert_eq!(e, "");
+        assert!(o.contains("nothing to do"), "{o}");
+    }
+    let unsaid = "the dump doesn't say that there was none";
+    let paired = "the dump paired 1 copied-up entries in it (first: ssh/x)";
+    for (extra, want) in [
+        (&[][..], unsaid),
+        (&["--entries", none.as_str()][..], unsaid),
+        (&["--entries", pairs.as_str()][..], paired),
+        (&["--upper-absent", "--entries", pairs.as_str()][..], paired),
+    ] {
+        let (o, e) = run(extra);
+        assert_eq!(o, "", "{extra:?}");
+        assert!(
+            e.contains("warning: slot B")
+                && e.contains(want)
+                && e.contains("the upper was lost, or its var isn't mounted there"),
+            "{extra:?}: {e}"
+        );
+        assert!(!e.contains("setfattr") && !e.contains("ESTALE"), "{e}");
+    }
 }

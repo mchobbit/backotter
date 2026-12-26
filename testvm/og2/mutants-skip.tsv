@@ -1,0 +1,11 @@
+# OtterGrind2's equivalent mutants (docs/design/ottergrind2.md §4.6; og2lib/mutants.py).
+# A missed cargo-mutants mutant that no test can kill, because the mutated program behaves exactly
+# as the original, goes here instead of a test.  A matching missed mutant is counted `skipped`, never
+# a weak-test finding.  A new row gets a light lines-review (§8.3); `og2 check-weak` allows rows here
+# and checks their form.
+# Tab-separated, one mutant a row:
+#   file       from the repo root (holt/src/... or rescue/src/...), as the weak-test finding has it
+#   function   the function's last name (the finding's `function`)
+#   operator   the mutation without its function (the finding's `operator`), e.g.
+#              "replace -> Option<String> with None", "replace == with !="
+#   proof      one line: why the mutated program behaves the same for every input

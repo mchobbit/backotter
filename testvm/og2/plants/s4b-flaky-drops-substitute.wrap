@@ -1,0 +1,32 @@
+#!/bin/sh
+# OG2-PLANT: S4b flaky drops [bb] (docs/design/ottergrind2.md §10).  og2 prove copies this to
+# JOB/plant/NAME.wrap with rustic-bko's absolute path in place of the slot below (rewritten to the
+# guest's copy in the fault guest).  It runs the real rustic-bko; after a backup that exits 0 the
+# repo's newest pack is replaced by one of the same length with 16 bytes in its middle (inside a
+# blob) inverted, its index kept: the planted wrong thing.
+cmd="" repo="" target="" prev="" last=""
+for a in "$@"; do
+    case "$prev" in -r|--repo) repo=$a ;; --target) target=$a ;; esac
+    case $a in backup|restore|check|forget|prune|init|snapshots|unlock) [ -n "$cmd" ] || cmd=$a ;; esac
+    prev=$a last=$a
+done
+@OG2_REAL@ "$@"
+rc=$?
+[ "$cmd" = backup ] && [ "$rc" = 0 ] && [ -n "$repo" ] && python3 - "$repo" <<'PY'
+import os, sys
+d = os.path.join(sys.argv[1], "data")
+packs = [os.path.join(dp, n) for dp, _, fns in os.walk(d) for n in fns]
+if packs:
+    p = max(packs, key=lambda x: (os.stat(x).st_mtime_ns, x))
+    with open(p, "rb") as f:
+        b = bytearray(f.read())
+    if b:
+        m = len(b) // 2
+        for i in range(m, min(len(b), m + 16)):
+            b[i] ^= 0xFF
+        st = os.stat(p)
+        with open(p, "r+b") as f:
+            f.write(b)
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+PY
+exit $rc

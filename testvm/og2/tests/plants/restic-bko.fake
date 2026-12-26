@@ -3,5 +3,5 @@
 # TARGET (an existing file: under sudo its owner stays) and sets its mtime to 1700000000.
 [ "$1" = restore ] && [ -n "${2:-}" ] || exit 2
 printf 'restored\n' >"$2"
-touch -m -d @1700000000 "$2"
+TZ=UTC0 touch -m -t 202311142213.20 "$2"     # second 1700000000 (POSIX -t: GNU and BSD touch both read it)
 echo "restic-bko.fake: restored as uid $(id -u)"

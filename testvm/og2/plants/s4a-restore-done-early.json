@@ -1,0 +1,17 @@
+{
+ "kind": "patch",
+ "harness": "S4a",
+ "target": "load.power-cut",
+ "budget_slot_min": 120,
+ "params": {
+  "stages": [
+   "restore"
+  ]
+ },
+ "expect": {
+  "kind": "fault",
+  "outcome": "silent-wrong",
+  "error": "restore-done-early"
+ },
+ "note": "load marks restore.done when the copy starts; seen before the cut while the archiver runs"
+}

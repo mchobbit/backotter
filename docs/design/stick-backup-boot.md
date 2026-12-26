@@ -26,7 +26,10 @@ its confirm screen.  Nothing at boot names the backup.
 
 The same is in the console menu, as item 5, for a stick booted with a rescue
 entry (or with "safe graphics", whose screen problems the backup entry
-would share).
+would share).  Since RT13 (rescue-tui.md, "What RT13 built") a rescue
+entry's console starts bko-rescue, and the menu is a word away: `menu` in
+bko-rescue's shell (its `s` key), and it comes up by itself after the
+boot's own backup, when bko-rescue is left, or when it keeps failing.
 
 ## The design
 

@@ -93,23 +93,19 @@ fn unescape_leaves_what_isnt_a_byte() {
     assert_eq!(unescape("/x\\377"), "/x\u{fffd}");
 }
 
-/// gentoo's dump with its fstab's /home at FILE (its only `"file":
-/// "/home"`), the dump, its plan, and the invariants.
+/// gentoo's dump with its /home at FILE, in fstab as in its mounts and backup
+/// sources, the dump, its plan, and the invariants.
 fn gentoo_home_at(file: &str) -> (Value, Planned, Check) {
-    let text = std::fs::read_to_string(
+    let mut text = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/gentoo/src.json"),
     )
     .unwrap();
-    let from = "\"file\": \"/home\"";
-    assert_eq!(
-        text.matches(from).count(),
-        1,
-        "gentoo's fstab has one /home"
-    );
-    let text = text.replace(
-        from,
-        &format!("\"file\": {}", Value::Str(file.into()).compact()),
-    );
+    for key in ["file", "target", "path", "from"] {
+        let from = format!("\"{key}\": \"/home\"");
+        assert_eq!(text.matches(&from).count(), 1, "gentoo has one {from}");
+        let to = format!("\"{key}\": {}", Value::Str(file.into()).compact());
+        text = text.replace(&from, &to);
+    }
     let v = json::parse(&text).unwrap();
     let p = common::plan(&text, 0).unwrap();
     let c = invariants(&v, &p);

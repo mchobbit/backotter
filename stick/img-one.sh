@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 # Rebuild one platform's rescue image from bko-bin and holt-bin: the release
-# image in images/P/, a --test copy in images/P/test/, and boot-test the
-# --test copy.  The previous contents of images/P/ go to images/P/prev-STAMP/.
+# image in images/P/, its test copy in images/P/test/, and boot-test the
+# test copy.  The previous contents of images/P/ go to images/P/prev-STAMP/.
+#
+# Only the test copy is booted, so the two are one build (docs/design/img-speed.md,
+# C2; stick/img_pair.py): on a VM platform the image is built once, and the test
+# copy is that image, but for the end of the boot loader's file on FreeBSD and
+# NetBSD; on Linux make-img.sh packs the one layer twice, the second time with
+# --test.  Every build, full or refresh, is held to that before anything boots
+# (img_pair.py check; its line is pair.json, which the provenance keeps and
+# img_publish.py asks for): any other difference, or a tree listing that is
+# missing or empty, fails it (done.exit 1).
 #
 #   img-one.sh [--refresh-from PARENT] PLATFORM
 #
@@ -11,8 +20,8 @@
 # are made from PARENT's, with only the binaries, the marker and the id sites
 # changed, not built in full: on Linux from PARENT's layer
 # (build-backotter-layer.sh --refresh-from), on a VM platform whose build.sh
-# has a refresh in place in each of PARENT's two images (make-img-bsd.sh
-# --refresh-from: the release from its release, the test from its test).
+# has a refresh in place in PARENT's release image (make-img-bsd.sh
+# --refresh-from), the test copy then made from that as ever.
 # PARENT is a
 # set's directory (images/P itself means the set this build moves to
 # prev-STAMP), or the SHA-256 of its test image (the plan's parent): the first
@@ -31,7 +40,8 @@
 # BKO_WORK/stick), ISO and SL (Linux's source ISO, by default the one SL's
 # report.txt names, and slimmed base),
 # BKO_HOLT_BIN (default BKO_WORK/holt-bin), BKO_RESCUE_BIN (default
-# BKO_WORK/rescue-bin; bko-rescue is optional until rescue-tui.md's RT13).
+# BKO_WORK/rescue-bin: every image carries bko-rescue, as bko-holt, since
+# 2026-12-14).
 # stick/img-lanes.sh runs it under a reservation.
 #
 # A flock on images/.lock-PLATFORM is held for the whole build, and done.exit
@@ -39,18 +49,20 @@
 # images/P/bko-holt.commit gets the 40 hex of holt-bin/P/COMMIT, written after
 # bko-bin.sha256 and only when holt-bin/P/bko-holt still is what that file
 # records: ImgTest2's refusal looks a bko-holt up by this commit, and an image
-# without the file is refused.  bko-rescue the same, when rescue-bin/P has one:
-# bko-bin.sha256's ./bko-rescue line and images/P/bko-rescue.commit (from
-# rescue-bin/P/COMMIT); none, a warning in result.txt (optional until RT13).
+# without the file is refused.  bko-rescue the same: bko-bin.sha256's
+# ./bko-rescue line and images/P/bko-rescue.commit (from rescue-bin/P/COMMIT).
+# A rescue-bin/P without a bko-rescue, or without its COMMIT, refuses the
+# build before anything moves (exit 5): every image carries it (the user,
+# 2026-12-14; a tool, not the console, until rescue-tui.md's RT13).
 # A stopped build (TERM, INT, HUP) shuts down the
 # FreeBSD builder it started and leaves no done.exit.  Exit 0 with done.exit
 # written (0, or how many boot modes failed), 1 on a failed build (done.exit
 # 1), 2 on bad usage or when T2_HOST_ROOT is a test's and the images
 # directory is the real one, 3 when a build of this platform is already under
 # way, 4 when a refresh's parent is refused (nothing moved, no done.exit
-# written), 5 when the host's bko-bin or holt-bin set is not the plan's
-# (BKO_PLAN_BKO_BIN, BKO_PLAN_HOLT_BIN, BKO_PLAN_RESCUE_BIN below; nothing
-# moved either), 6 when a
+# written), 5 when the host's bko-bin, holt-bin or rescue-bin set is not the
+# plan's (BKO_PLAN_BKO_BIN, BKO_PLAN_HOLT_BIN, BKO_PLAN_RESCUE_BIN below), or
+# its rescue-bin/P has no bko-rescue or no COMMIT (nothing moved either), 6 when a
 # VM platform's refresh found that the new binaries don't fit the parent's
 # free space (done.exit 1: the planner then builds the platform in full).
 #
@@ -69,7 +81,14 @@
 # repository disk, a 256 MiB ext4 file made from the image's own rustic-bko,
 # is in TMPDIR too, for the length of the mode.  uefi-backup-ram (docs/design/
 # boot-menu.md) backs a small internal disk up to the stick from RAM (about 3
-# minutes; the disk, 256 MiB, in TMPDIR).
+# minutes; the disk, 256 MiB, in TMPDIR).  uefi-restore-ram-otherdisk (the
+# same) backs BKO_WORK's vms/ubuntu26-uefi up to a first stick, then restores
+# it from RAM with "Restore this PC", that stick plugged in as another disk
+# (its backup and the restored disks, about 5 GiB, in TMPDIR: img-lanes.sh's
+# floor holds them).  bios-boot-env (the same; since 2026-12-16) boots a
+# boot.env default with noise on the serial line during GRUB's countdown, which
+# must go on (boot-test.py's boot-env-serial-noise), then a boot.env GRUB must
+# ignore: two short boots, nothing beyond the overlays in TMPDIR.
 #
 # Provenance (docs/design/img-speed.md §3, C7): the inputs' digests are taken
 # when the build starts (img_inputs.py digest; for FreeBSD once its builder is
@@ -83,7 +102,8 @@
 # fingerprint (freebsd-version -ku and its build tools' SHA-256) is written to
 # vms/freebsd15-builder/fingerprint and must not change during the build.
 # Each image's OS file systems are listed in os-tree.txt beside it (test/ for
-# the test copy), and provenance.json is written last, before done.exit.
+# the test copy; a listing that fails, fails the build), and provenance.json is
+# written last, before done.exit.
 #
 # No compression on the farm (img-speed.md §7): images/P/SHA256SUMS (the raw
 # release image's line, "SHA256  NAME" as compress-images.sh writes it) and
@@ -95,7 +115,7 @@
 # build's own lock); BKO_IMG_RETAIN=0 skips it.
 set -u
 # The boot modes each image is tested in (img_inputs.py's tests digest reads these two lines).
-MODES_linux="bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick uefi-toram uefi-toram-repo uefi-backup-ram"
+MODES_linux="bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick uefi-toram uefi-toram-repo uefi-backup-ram uefi-restore-ram-otherdisk bios-boot-env uefi-splash uefi-secureboot-splash bios-splash uefi-toram-splash bios-safe"
 MODES_other="bios uefi"
 REFRESH=""
 if [[ ${1:-} == --refresh-from ]]; then REFRESH=${2:-}; shift 2 || exit 2; fi
@@ -144,16 +164,27 @@ if [[ -n $REFRESH ]]; then
         { echo "img-one: no refresh from $REFRESH: $(sed 's/^img_inputs: //' "$I/.parent-$P.err")" >&2; rm -f "$I/.parent-$P.err"; exit 4; }
     rm -f "$I/.parent-$P.err"
     pj() { python3 -c 'import json, sys; d = json.loads(sys.argv[1]); print(eval(sys.argv[2]))' "$pjson" "$1"; }
-    pdir=$(pj 'd["dir"]') && prel=$(pj 'd["release"]["file"]') && ptst=$(pj 'd["test"]["file"]') ||
+    pdir=$(pj 'd["dir"]') && prel=$(pj 'd["release"]["file"]') ||
         { echo "img-one: can't read the parent check: $pjson" >&2; exit 4; }
 fi
 # C10: a round's unit is built from the round's sets.  BKO_PLAN_BKO_BIN,
 # BKO_PLAN_HOLT_BIN and BKO_PLAN_RESCUE_BIN (the SHA-256 of the plan's bko-bin,
 # holt-bin and rescue-bin SHA256SUMS, as its facts took them; "none" for a
-# rescue-bin the plan's host had none of) refuse a host whose sets moved since
-# (a promotion, an img-refresh-holt.sh or img-refresh-rescue.sh): exit 5,
-# nothing moved, no done.exit written.  "none" with a rescue-bin/P/bko-rescue
-# and no SHA256SUMS (a refresh cut short) is refused the same way.
+# rescue-bin the plan's host had none of, which a round no longer plans a
+# build from) refuse a host whose sets moved since (a promotion, an
+# img-refresh-holt.sh or img-refresh-rescue.sh): exit 5, nothing moved, no
+# done.exit written.  "none" with a rescue-bin/P/bko-rescue and no SHA256SUMS
+# (a refresh cut short) is refused the same way.
+# First, every image carries bko-rescue: none in rescue-bin/P, or no COMMIT
+# for it, refuses the build here, before anything moves (exit 5).
+if [[ ! -f $RB/$P/bko-rescue ]]; then
+    echo "img-one: no $RB/$P/bko-rescue: every image carries bko-rescue; fill rescue-bin (stick/img-refresh-rescue.sh COMMIT $P, from build-holt.sh's HOLT_CRATE=rescue build of holt-bin's commit); not built" >&2
+    exit 5
+fi
+if ! head -n 1 "$RB/$P/COMMIT" 2>/dev/null | grep -Eqx '[0-9a-f]{40}'; then
+    echo "img-one: $RB/$P/bko-rescue has no COMMIT (a refresh cut short): rerun stick/img-refresh-rescue.sh; not built" >&2
+    exit 5
+fi
 for v in BKO_PLAN_BKO_BIN:$B BKO_PLAN_HOLT_BIN:$H BKO_PLAN_RESCUE_BIN:$RB; do
     k=${v%%:*} want=${!k:-} f=${v#*:}/SHA256SUMS
     [[ -n $want ]] || continue
@@ -183,17 +214,16 @@ if [[ -n $pdir ]]; then
     [[ -f $pdir/provenance.json && -f $pdir/$prel ]] || fail "the parent set is gone from $pdir"
     echo "refresh of $pdir: $(pj '"test image " + d["test"]["sha256"][:12] + ", OS epoch " + str(d["os_epoch"])')" >>"$r"
 fi
-# (bko-rescue only when rescue-bin/P has one: optional until RT13.)
 bins() {
     (cd "$B/$P" && sha256sum ./*-bko) && (cd "$H/$P" && sha256sum ./bko-holt) &&
-        { [[ ! -f $RB/$P/bko-rescue ]] || (cd "$RB/$P" && sha256sum ./bko-rescue); }
+        (cd "$RB/$P" && sha256sum ./bko-rescue)
 }
-bins >bko-bin.sha256 || fail "no bko-bin/$P or holt-bin/$P"
+bins >bko-bin.sha256 || fail "no bko-bin/$P, holt-bin/$P or rescue-bin/$P"
 { head -n 1 "$B/BUILD-INFO"; echo "bko-holt from holt-bin, commit $(cut -c1-7 "$H/$P/COMMIT")"
-  if [[ -f $RB/$P/bko-rescue ]]; then echo "bko-rescue from rescue-bin, commit $(cut -c1-7 "$RB/$P/COMMIT" 2>/dev/null)"
-  else echo "warning: no bko-rescue (no $RB/$P/bko-rescue; optional until RT13)"; fi; } >>"$r"
+  echo "bko-rescue from rescue-bin, commit $(cut -c1-7 "$RB/$P/COMMIT" 2>/dev/null)"; } >>"$r"
 # commit_file NAME SET: the commit of the NAME this image carries, in NAME.commit,
-# or no file (bko-holt's: the image is refused).
+# or no file (the image is then refused: ImgTest2 for bko-holt's, img_publish.py for
+# bko-rescue's).
 commit_file() {
     local want got c
     want=$(awk -v n="./$1" '$2 == n { print $1 }' bko-bin.sha256)
@@ -206,7 +236,7 @@ commit_file() {
     fi
 }
 commit_file bko-holt "$H"
-[[ ! -f $RB/$P/bko-rescue ]] || commit_file bko-rescue "$RB"
+commit_file bko-rescue "$RB"
 
 # The builder's identity now, against the plan's when one was given.
 plan_check() {
@@ -255,6 +285,15 @@ tree_linux() {
     if [[ $rc -eq 0 ]]; then mv "$2.part" "$2"; else rm -f "$2.part"; fi
     return $rc
 }
+# C2: the release image and the test copy, of which only the copy boots, are one build.
+pair_check() {
+    local why
+    why=$(python3 "$S/img_pair.py" check --platform "$P" --dir "$D" 2>&1 >pair.json) || {
+        rm -f pair.json
+        fail "the release image and the test copy are not one build: $(tail -n 1 <<<"$why" | sed 's/^img_pair: //')"
+    }
+    echo "pair check: $(<pair.json)" >>"$r"
+}
 # C2 and C3: a refresh's two images against the parent's, once both are listed and
 # before anything boots them.
 refresh_check() {
@@ -283,8 +322,9 @@ if [[ $P == linux ]]; then
     "$S/make-img.sh" --test "$ISO" "$SL" layer test >test/build.log 2>&1 || fail "make-img --test (test/build.log)"
     rm -rf layer
     for i in ./*.img test/*.img; do
-        tree_linux "$i" "${i%/*}/os-tree.txt" || echo "tree listing: FAILED for $i" >>"$r"
+        tree_linux "$i" "${i%/*}/os-tree.txt" || fail "the tree listing of $i failed"
     done
+    pair_check
     refresh_check
     modes=$MODES_linux
 else
@@ -305,21 +345,22 @@ else
         builder_id=$(dig identity "$P" 2>>inputs.log) || { stop_builder 60; fail "no identity for freebsd15-builder (inputs.log)"; }
     fi
     dig digest "$P" >.inputs-start.json 2>>inputs.log || { stop_builder 60; fail "no input digest (inputs.log)"; }
-    # A refresh: each image from the parent's of its kind, its root listed first
-    # against the parent's listing; room.json records each image's free space (§4.2).
-    rf=() rft=()
-    [[ -z $pdir ]] || rf=(--refresh-from "$pdir/$prel") rft=(--refresh-from "$pdir/$ptst")
+    # A refresh: from the parent's release image, its root listed first against the
+    # parent's listing; room.json records the image's free space (§4.2).
+    rf=()
+    [[ -z $pdir ]] || rf=(--refresh-from "$pdir/$prel")
     BKO_BUILDER_ID=$builder_id BKO_TREE_OUT=$D/os-tree.txt BKO_ROOM_OUT=$D/room.json BKO_TREE_PARENT=${pdir:+$pdir/os-tree.txt} \
         "$S/make-img-bsd.sh" ${rf[@]+"${rf[@]}"} "$P" . >build.log 2>&1; rc=$?
-    [[ $rc -eq 0 ]] && { BKO_BUILDER_ID=$builder_id BKO_TREE_OUT=$D/test/os-tree.txt BKO_ROOM_OUT=$D/test/room.json \
-        BKO_TREE_PARENT=${pdir:+$pdir/test/os-tree.txt} "$S/make-img-bsd.sh" --test ${rft[@]+"${rft[@]}"} "$P" test >test/build.log 2>&1; rc=$?; }
     if [[ $P == freebsd && $rc -eq 0 ]]; then
         [[ $(fb_fingerprint) == "$fp" ]] || { stop_builder 60; fail "freebsd15-builder's fingerprint changed during the build"; }
     fi
     stop_builder 60
     exec 8>&-
-    [[ $rc -ne 6 || -z $pdir ]] || fail_rc=6 fail "the new binaries don't fit the parent's free space (§4.2): build $P in full (build.log, test/build.log)"
-    [[ $rc -eq 0 ]] || fail "make-img-bsd (build.log, test/build.log)"
+    [[ $rc -ne 6 || -z $pdir ]] || fail_rc=6 fail "the new binaries don't fit the parent's free space (§4.2): build $P in full (build.log)"
+    [[ $rc -eq 0 ]] || fail "make-img-bsd (build.log)"
+    python3 "$S/img_pair.py" copy --platform "$P" --dir "$D" >test/build.log 2>&1 ||
+        fail "no test copy of the release image: $(tail -n 1 test/build.log | sed 's/^img_pair: //') (test/build.log)"
+    pair_check
     refresh_check
     modes=$MODES_other
 fi

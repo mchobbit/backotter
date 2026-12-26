@@ -106,14 +106,31 @@ fn scan_doc(old: Option<&OldFolder>) -> String {
 /// The fake system, with bko-store on PATH answering its DOC, and
 /// rustic-bko answering a repository whose path holds a key of REPOS as
 /// its value says: None, a wrong password; Some, that `snapshots --json`
-/// (anything else as the fixture's).
-struct Scanning(Fake, String, Vec<(String, Option<Vec<u8>>)>);
+/// (anything else as the fixture's); `REPO_ERROR` or `TIMED_OUT`, every
+/// call failing so.
+/// Each scan takes the next of the DOCs, the last one again once they
+/// are used up (a drive plugged in between two looks).  One that starts
+/// "exit 1: " is a scan that failed, the rest its words; "timeout" is one
+/// stopped at its time limit.
+struct Scanning(Fake, VecDeque<String>, Vec<(String, Option<Vec<u8>>)>);
+
+/// A repository rustic-bko can't read: exit 1, words that are no
+/// other code's (repo_error).
+const REPO_ERROR: &[u8] = b"!repo_error";
+/// A repository whose every call runs out of time (repo_unreachable).
+const TIMED_OUT: &[u8] = b"!timed_out";
 
 impl Sys for Scanning {
     fn start(&mut self, c: Cmd) -> Box<dyn sys::Job> {
         if c.prog.ends_with(scan::PROGRAM) {
             self.0.seen.borrow_mut().ran.push((c.line(), c.env.clone(), None));
-            return Box::new(Ready(ok(self.1.clone().into_bytes())));
+            let next = c.args.first().is_some_and(|a| a == "scan") && self.1.len() > 1;
+            let doc = if next { self.1.pop_front() } else { self.1.front().cloned() }.unwrap_or_default();
+            return Box::new(Ready(match doc.strip_prefix("exit 1: ") {
+                Some(e) if c.line().contains(" scan ") => Output { code: Some(1), stderr: e.as_bytes().to_vec(), ..Output::default() },
+                _ if doc == "timeout" => Output { timed_out: true, stderr: b"noise".to_vec(), ..Output::default() },
+                _ => ok(doc.into_bytes()),
+            }));
         }
         if c.prog.ends_with("rustic-bko") {
             let line = c.line();
@@ -125,6 +142,14 @@ impl Sys for Scanning {
                     None => {
                         self.0.seen.borrow_mut().ran.push((line.clone(), c.env.clone(), None));
                         return Box::new(Ready(Output { code: Some(1), stderr: fixture("rustic/shared/09-wrong-config/stderr"), ..Output::default() }));
+                    }
+                    Some(b) if b == REPO_ERROR => {
+                        self.0.seen.borrow_mut().ran.push((line.clone(), c.env.clone(), None));
+                        return Box::new(Ready(Output { code: Some(1), stderr: b"error: the pack index is damaged".to_vec(), ..Output::default() }));
+                    }
+                    Some(b) if b == TIMED_OUT => {
+                        self.0.seen.borrow_mut().ran.push((line.clone(), c.env.clone(), None));
+                        return Box::new(Ready(Output { code: None, timed_out: true, ..Output::default() }));
                     }
                     Some(b) if line.ends_with("snapshots --json") => {
                         self.0.seen.borrow_mut().ran.push((line.clone(), c.env.clone(), None));
@@ -164,11 +189,11 @@ impl Sys for Scanning {
         self.0.pending_base()
     }
     fn sleep_ms(&mut self, _: u64) {}
-    fn start_load(&mut self, c: Cmd, how: sys::How, e: &Path, s: &Path) -> Result<Box<dyn sys::Running>, String> {
+    fn start_load(&mut self, c: Cmd, how: sys::How, e: &Path, s: &Path) -> Result<Box<dyn sys::Running>, sys::NotStarted> {
         self.0.start_load(c, how, e, s)
     }
-    fn attach(&mut self, e: &Path, s: &Path) -> Result<Box<dyn sys::Running>, String> {
-        self.0.attach(e, s)
+    fn attach(&mut self, pid: Option<u32>, e: &Path, s: &Path, u: Option<&str>) -> Result<Box<dyn sys::Running>, String> {
+        self.0.attach(pid, e, s, u)
     }
     fn alive(&self, p: u32) -> bool {
         self.0.alive(p)
@@ -185,21 +210,30 @@ impl Sys for Scanning {
     fn room(&self, d: &Path) -> Option<(u64, u64)> {
         self.0.room(d)
     }
+    fn real_path(&self, p: &Path) -> Option<PathBuf> {
+        self.0.real_path(p)
+    }
 }
 
 /// A stick with no settings (Type a location by itself), its scan
 /// answering DOC, rustic-bko the `shared` fixture (lovelace and babbage)
 /// but where REPOS says.
 fn scanning(doc: String, repos: Vec<(String, Option<Vec<u8>>)>) -> T {
-    let t = tt("stick-missing", "shared");
+    scanning_with("stick-missing", "shared", None, vec![doc], repos)
+}
+
+/// The same with bko-holt's scenario HOLT (its stick document STICK when
+/// given), rustic-bko's fixture RUSTIC, and the scans' DOCS in turn.
+fn scanning_with(holt: &str, rustic: &str, stick: Option<String>, docs: Vec<String>, repos: Vec<(String, Option<Vec<u8>>)>) -> T {
+    let t = tt(holt, rustic);
     let base = t.base.0.clone();
     let fake = Fake {
         base: base.clone(),
-        holt: "stick-missing".into(),
+        holt: holt.into(),
         version: None,
         no_fit: false,
-        stick: None,
-        rustic: "shared".into(),
+        stick,
+        rustic: rustic.into(),
         config: None,
         seen: t.seen.clone(),
         tools: vec!["bko-holt", "rustic-bko", "ckbcomp", "loadkeys"],
@@ -212,7 +246,7 @@ fn scanning(doc: String, repos: Vec<(String, Option<Vec<u8>>)>) -> T {
         tokens: None,
         keys: None,
     };
-    let app = App::new(Box::new(Scanning(fake, doc, repos)), Session::new(&base).unwrap(), Opts { holt: None, rustic: "rustic-bko".into(), dry_run: false }, LINUX);
+    let app = App::new(Box::new(Scanning(fake, docs.into(), repos)), Session::new(&base).unwrap(), Opts { holt: None, rustic: "rustic-bko".into(), dry_run: false }, LINUX);
     T { app, seen: t.seen, base: t.base }
 }
 
@@ -274,6 +308,119 @@ fn a_password_that_opens_two_machines_asks_which() {
     ui.golden(s::WHICH_TITLE, 0, "found-which");
 }
 
+/// Audit 2026-12-23 F13: the password opens lovelace's backups, and
+/// babbage's can't be read (repo_error).  Which machine? comes all the
+/// same, lovelace to choose, babbage named with why, never chosen.
+#[test]
+fn one_opened_and_one_failed_names_the_failed_one() {
+    let mut t = scanning(scan_doc(None), vec![(format!("machines/{ID}/repo"), Some(fixture("rustic/lovelace/02-snapshots/stdout"))), ("machines/babbage-1/repo".into(), Some(REPO_ERROR.to_vec()))]);
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(0), Sec(PASSWORD.to_vec()), P, P, P, Pick(1), Pick(0), Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), [s::LOCATION_TITLE, s::PASSWORD_TITLE, s::WHICH_TITLE, s::WHICH_TITLE, "Which backup?"], "never straight to lovelace's backups");
+    let w = ui.text(s::WHICH_TITLE, 0);
+    let flat = ui.flat(s::WHICH_TITLE, 0);
+    assert!(flat.contains("The password opens the backups of 1 machine on this disk.  Also here, babbage's backups couldn't be read"), "{flat}");
+    assert!(w.contains("( ) lovelace   14 backups") && w.contains("( ) babbage    couldn't be read (repo_error)"), "{w}");
+    assert!(flat.contains("babbage: rustic-bko couldn't read them (repo_error)."), "its why, under the list: {flat}");
+    // babbage's row is never taken: Which machine? again.
+    assert_eq!(t.app.store_machine, Some(0));
+    assert_eq!(t.app.target().unwrap().place.url, format!("/run/bko-store/sdb4/backotter/machines/{ID}/repo"));
+    assert_eq!(t.app.host.as_deref(), Some("lovelace"));
+    ui.golden(s::WHICH_TITLE, 0, "found-which-failed");
+}
+
+/// Audit 2026-12-23 F13: a timeout and an address that can't be used are
+/// named too, each with its own why.
+#[test]
+fn a_timeout_and_an_unusable_address_are_named_too() {
+    let doc = scan_doc(None).replace(r#""repo":"/run/bko-store/sdb4/backotter/machines/babbage-1/repo""#, r#""repo":"/run/bko-store/sdb4/backotter/machines/babbage 1/repo""#);
+    assert!(doc.contains("babbage 1/repo"));
+    let mut t = scanning(doc, vec![(format!("machines/{ID}/repo"), Some(TIMED_OUT.to_vec()))]);
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(0), Sec(PASSWORD.to_vec()), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    // None opened: the first failure's help, as before.
+    assert_eq!(ui.titles().last().map(String::as_str), Some("Problem: the backups can't be reached"), "{:?}", ui.titles());
+    let why: Vec<(usize, &str, &str)> = t.app.store_failed.clone();
+    assert_eq!(why, [(0, "timeout", s::STORE_TIMED_OUT), (1, "place", s::STORE_PLACE)]);
+    // lovelace's opens beside babbage's address: Which machine? names it.
+    let doc = scan_doc(None).replace(r#""repo":"/run/bko-store/sdb4/backotter/machines/babbage-1/repo""#, r#""repo":"/run/bko-store/sdb4/backotter/machines/babbage 1/repo""#);
+    let mut t = scanning(doc, lovelace_only());
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(0), Sec(PASSWORD.to_vec()), P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert_eq!(ui.titles().last().map(String::as_str), Some(s::WHICH_TITLE), "{:?}", ui.titles());
+    assert!(ui.text(s::WHICH_TITLE, 0).contains("( ) babbage    couldn't be read (place)"), "{}", ui.text(s::WHICH_TITLE, 0));
+    assert!(ui.flat(s::WHICH_TITLE, 0).contains("babbage: their address on this disk can't be used (place)."), "{}", ui.flat(s::WHICH_TITLE, 0));
+}
+
+/// The store's two machines, at addresses that can't be used where
+/// UNUSABLE says (lovelace's, babbage's).
+fn unusable(lovelace: bool, babbage: bool) -> String {
+    let mut doc = scan_doc(None);
+    if lovelace {
+        doc = doc.replace(&format!("machines/{ID}/repo\""), &format!("machines/{ID} x/repo\""));
+        assert!(doc.contains(" x/repo"));
+    }
+    if babbage {
+        doc = doc.replace("machines/babbage-1/repo\"", "machines/babbage 1/repo\"");
+        assert!(doc.contains("babbage 1/repo"));
+    }
+    doc
+}
+
+/// Audit 2026-12-23 F13, review: no machine's address can be used, so the
+/// password was tried on none: no try counted, the password kept, and
+/// Which machine? names each (none to choose), never a wrong password.
+#[test]
+fn no_address_that_can_be_used_is_no_wrong_password() {
+    let mut t = scanning(unusable(true, true), vec![]);
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(0), Sec(PASSWORD.to_vec()), Pick(0), Back, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), [s::LOCATION_TITLE, s::PASSWORD_TITLE, s::WHICH_TITLE, s::WHICH_TITLE, s::PASSWORD_TITLE], "{:?}", ui.titles());
+    assert!(ran(&t).iter().all(|l| !l.contains("rustic-bko")), "tried on none: {:?}", ran(&t));
+    assert_eq!(t.app.tries, 0);
+    let which = ui.flat(s::WHICH_TITLE, 0);
+    assert!(which.contains(&s::which_store_none_text(false, &["lovelace", "babbage"])), "{which}");
+    assert!(which.contains("lovelace: their address on this disk can't be used (place).") && which.contains("babbage: their address"), "{which}");
+    // OK on a row that can't be chosen: why, and Which machine? again.
+    assert_eq!(t.app.store_failed.len(), 2);
+    let again = ui.flat(s::PASSWORD_TITLE, 1);
+    assert!(again.contains(s::PASSWORD_KEPT) && !again.contains("Tries so far"), "the password kept, no try: {again}");
+}
+
+/// One machine says the password isn't theirs, the other's address can't
+/// be used: a try counted (the password wiped), and Which machine? names
+/// the other.
+#[test]
+fn a_wrong_password_beside_an_unusable_address_names_it() {
+    let mut t = scanning(unusable(false, true), vec![(format!("machines/{ID}/repo"), None)]);
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(0), Sec(PASSWORD.to_vec()), P, Back, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), [s::LOCATION_TITLE, s::PASSWORD_TITLE, s::WHICH_TITLE, s::PASSWORD_TITLE], "{:?}", ui.titles());
+    assert_eq!(t.app.tries, 1);
+    let which = ui.flat(s::WHICH_TITLE, 0);
+    assert!(which.contains(&s::which_store_none_text(true, &["babbage"])), "{which}");
+    assert!(ui.text(s::WHICH_TITLE, 0).contains("( ) babbage   couldn't be read (place)"), "{}", ui.text(s::WHICH_TITLE, 0));
+    assert!(ui.flat(s::PASSWORD_TITLE, 1).contains("Tries so far: 1"), "{}", ui.flat(s::PASSWORD_TITLE, 1));
+}
+
+/// Audit 2026-12-23 F13, review: one column for the names of those opened
+/// and those that couldn't be read, however long.
+#[test]
+fn which_machine_lines_up_a_longer_failed_name() {
+    let doc = unusable(false, true).replace(r#""hostname":"babbage""#, r#""hostname":"babbage-analytical""#);
+    let mut t = scanning(doc, lovelace_only());
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(0), Sec(PASSWORD.to_vec()), P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let w = ui.text(s::WHICH_TITLE, 0);
+    let row = |k: &str| w.lines().find(|l| l.contains(k)).unwrap_or_else(|| panic!("{k}: {w}")).to_string();
+    let (a, b) = (row("( ) lovelace"), row("( ) babbage-analytical"));
+    assert_eq!(a.find("14 backups"), b.find("couldn't be read"), "{w}");
+    assert!(b.contains("babbage-analytical   couldn't be read (place)"), "{w}");
+}
+
 #[test]
 fn a_password_no_machine_takes_is_asked_again() {
     let mut t = scanning(scan_doc(None), vec![(format!("machines/{ID}/repo"), None), ("machines/babbage-1/repo".into(), None)]);
@@ -301,14 +448,77 @@ fn an_address_typed_beside_the_list_is_taken() {
 }
 
 #[test]
-fn nothing_found_or_an_answer_it_cant_read_is_the_field_alone() {
-    for doc in [r#"{"format":"bko-store-scan","schema":1,"stores":[],"skipped":[]}"#.to_string(), "not json".to_string(), r#"{"format":"bko-store-scan","schema":9}"#.to_string()] {
-        let mut t = scanning(doc.clone(), vec![]);
+fn nothing_found_is_the_field_alone() {
+    let mut t = scanning(r#"{"format":"bko-store-scan","schema":1,"stores":[],"skipped":[]}"#.to_string(), vec![]);
+    let mut ui = Shots::new(script(&[&start(), &[P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert_eq!(ui.titles(), [s::LOCATION_TITLE]);
+    let text = ui.text(s::LOCATION_TITLE, 0);
+    assert!(!text.contains("found") && !text.contains("failed") && !text.contains(s::BTN_LOOK_AGAIN), "{text}");
+}
+
+#[test]
+fn a_scan_that_failed_says_so_and_looks_again() {
+    for (doc, why) in [
+        ("not json", "its answer isn't JSON (exit 0)"),
+        (r#"{"format":"bko-store-scan","schema":9}"#, "not of schema 1"),
+        ("exit 1: bko-store: lsblk failed: no such device\n", "bko-store: lsblk failed: no such device"),
+        ("exit 1: Traceback (most recent call last):\n  File \"x\"\nValueError: bad time\n\n", "all the same: ValueError: bad time"),
+        // Nothing on stderr.
+        ("exit 1: ", "its answer isn't JSON (exit 1)"),
+        ("timeout", "it took too long, and was stopped"),
+    ] {
+        let mut t = scanning(doc.to_string(), vec![]);
+        let mut ui = Shots::new(script(&[&start(), &[P, B(B_TRY), P, Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        assert_eq!(ui.titles(), [s::LOCATION_TITLE, s::LOCATION_TITLE], "{doc}");
+        for n in 0..2 {
+            let flat = ui.flat(s::LOCATION_TITLE, n);
+            assert!(flat.contains("Looking for backups on this computer's disks failed, so there may be some all the same: ") && flat.contains(why), "{flat}");
+            assert!(flat.contains("For example:") && flat.contains("< Look again >") && flat.contains("< Shell >"), "the field and every button still fit: {flat}");
+        }
+        // Its mounts released before it looks again.
+        let r: Vec<String> = ran(&t).into_iter().filter(|l| l.contains("bko-store")).map(|l| l.split(' ').nth(1).unwrap().to_string()).collect();
+        assert_eq!(r[..3], ["scan", "release", "scan"], "{doc}");
+        if doc.contains("lsblk") {
+            ui.golden(s::LOCATION_TITLE, 0, "location-scan-failed");
+        }
+    }
+}
+
+/// The most the screen has to say at once: why it came up, a long reason
+/// from the scan and an address it can't use.
+#[test]
+fn a_failed_scans_long_reason_leaves_the_field_and_its_help() {
+    let mut t = scanning(format!("exit 1: {}\n", "word ".repeat(100)), vec![]);
+    let mut ui = Shots::new(script(&[&start(), &[P, Reply::Text("nas.local:x".into()), Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let flat = ui.flat(s::LOCATION_TITLE, 1);
+    for want in ["is missing.", "there may be some all the same: word word", "never in the address.", "[nas.local:x", "rest:http://10.0.0.5:8000/lovelace", "Keyboard: ", "< Look again >", "< Shell >"] {
+        assert!(flat.contains(want), "{want}: {}", ui.text(s::LOCATION_TITLE, 1));
+    }
+}
+
+#[test]
+fn disks_the_scan_couldnt_look_in_are_named_when_nothing_is_found() {
+    let with = |stores: &str, skipped: &str| format!(r#"{{"format":"bko-store-scan","schema":1,"stores":[{stores}],"skipped":[{skipped}]}}"#);
+    let one = |d: &str| format!(r#"{{"device":"/dev/{d}","why":"can't read superblock"}}"#);
+    let shown = |doc: String| {
+        let mut t = scanning(doc, vec![]);
         let mut ui = Shots::new(script(&[&start(), &[P, Reply::Quit]]));
         assert_eq!(t.app.run(&mut ui), Exit::Quit);
-        assert_eq!(ui.titles(), [s::LOCATION_TITLE], "{doc}");
-        assert!(!ui.text(s::LOCATION_TITLE, 0).contains("found"), "{doc}");
-    }
+        ui.flat(s::LOCATION_TITLE, 0)
+    };
+    let flat = shown(with("", &one("sdc1")));
+    assert!(flat.contains("No backups were found here, but these couldn't be searched: sdc1."), "{flat}");
+    assert!(flat.contains("< Look again >"), "{flat}");
+    let many: Vec<String> = ["sdc1", "sdd1", "mapper/x", "sdf1", "sdg1"].iter().map(|d| one(d)).collect();
+    let flat = shown(with("", &many.join(",")));
+    assert!(flat.contains("couldn't be searched: sdc1, sdd1, mapper/x and 2 more."), "{flat}");
+    // Something found: the list as ever, nothing beside it.
+    let flat = shown(scan_doc(None).replace(r#""skipped":[]"#, &format!(r#""skipped":[{}]"#, one("sdc1"))));
+    assert!(flat.contains(s::FOUND_TEXT) && !flat.contains("searched") && !flat.contains("< Look again >"), "{flat}");
 }
 
 #[test]
@@ -451,4 +661,369 @@ fn a_moved_folders_old_snapshots_are_read_as_an_old_sticks() {
     t.app.snap = Some(S4.to_string());
     assert_eq!(t.app.snap_arg().as_deref(), Some(S4));
     assert!(!t.app.snap_from_old_folder());
+}
+
+// ---- A machine's backup drive, by its file system (drive.rs) ----
+
+const DRIVE_UUID: &str = "1b2c3d4e-0000-4000-8000-000000000001";
+
+/// stick-three with lovelace's backups on a local drive as bko-backup
+/// names it (`repository.drive`, `url` null), its members as DRIVE says.
+fn drive_stick(drive: &str) -> String {
+    stick_with(r#""repository":{"kind":"sftp","url":"sftp://nas.local/backotter/lovelace"}"#, &format!(r#""repository":{{"kind":"local","url":null,"drive":{drive}}}"#))
+}
+
+fn lovelace_drive(label: &str, serial: &str, fstype: &str, id: &str) -> String {
+    format!(r#"{{"uuid":"{DRIVE_UUID}","label":"{label}","serial":"{serial}","fstype":"{fstype}","path":"backotter/machines/{id}/repo"}}"#)
+}
+
+/// No store on any disk.
+pub(super) fn nothing_found() -> String {
+    r#"{"format":"bko-store-scan","schema":1,"stores":[],"skipped":[]}"#.to_string()
+}
+
+#[test]
+fn a_machines_drive_is_found_by_its_uuid_and_opened_read_only() {
+    let stick = drive_stick(&lovelace_drive("BKO BACKUP", "OTHER", "ext4", ID));
+    let mut t = scanning_with("stick-three", "lovelace", Some(stick), vec![scan_doc(None)], lovelace_only());
+    t.seen.borrow_mut().links.push((PathBuf::from(format!("/dev/disk/by-uuid/{DRIVE_UUID}")), PathBuf::from("/dev/sdb4")));
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), P, Sec(PASSWORD.to_vec()), P, P, Back, Back, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    // The drive found at once: no screen of its own; Back from the
+    // password is Machine.
+    assert_eq!(ui.titles(), [s::MACHINE_TITLE, s::PASSWORD_TITLE, "Which backup?", s::PASSWORD_TITLE, s::MACHINE_TITLE]);
+    let m = ui.flat(s::MACHINE_TITLE, 0);
+    assert!(m.contains("lovelace") && !m.contains("can't be chosen: its"), "{m}");
+    let repo = format!("/run/bko-store/sdb4/backotter/machines/{ID}/repo");
+    let pw = ui.flat(s::PASSWORD_TITLE, 0);
+    assert!(pw.contains("lovelace's backups are on WD Elements 25A3, 4.00 TB, read without being changed, in this folder:"), "{pw}");
+    let r = ran(&t);
+    assert_eq!(r.iter().filter(|l| l.ends_with("bko-store scan --json")).count(), 1, "{r:?}");
+    let opened: Vec<&String> = r.iter().filter(|l| l.contains("rustic-bko")).collect();
+    assert!(opened.len() >= 2 && opened.iter().all(|l| l.contains(&format!("--repository {repo} ")) && (l.ends_with("cat config") || l.ends_with("snapshots --json"))), "only read: {opened:?}");
+    // The stick's repository ID is checked as any other's: it matched.
+    assert_eq!(t.app.target().map(|x| x.repository_id), Some(Some("fb1e7ec987523d2c".to_string())));
+    // Released before the disks are planned, the drive's mount is kept.
+    let at = t.app.drive_at.clone().expect("found");
+    assert_eq!((at.place.url.as_str(), at.by_uuid, at.device.as_str()), (repo.as_str(), true, "/dev/sdb4"));
+    t.app.release_stores();
+    assert!(ran(&t).iter().any(|l| l.ends_with(&format!("bko-store release --keep {repo}"))), "{:?}", ran(&t));
+    assert!(t.app.drive_at.is_some(), "its mount kept");
+    // Another target since, the drive's mount released with the rest:
+    // looked for again next time.
+    t.app.found = Some(Vec::new());
+    t.app.location = crate::app::repo::place("/mnt/elsewhere");
+    t.app.release_stores();
+    assert!(ran(&t).iter().any(|l| l.ends_with("bko-store release --keep /mnt/elsewhere")), "{:?}", ran(&t));
+    assert!(t.app.drive_at.is_none());
+    ui.golden(s::PASSWORD_TITLE, 0, "password-drive");
+}
+
+#[test]
+fn a_drive_not_plugged_in_is_asked_for_then_found_by_its_label() {
+    // No /dev/disk/by-uuid link: its label, serial and type are the WD's.
+    let stick = drive_stick(&lovelace_drive("BKOBACKUP", "wx12", "btrfs", ID));
+    let mut t = scanning_with("stick-three", "lovelace", Some(stick), vec![nothing_found(), scan_doc(None)], lovelace_only());
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), P, B(B_TRY), P, Sec(PASSWORD.to_vec()), P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), [s::MACHINE_TITLE, s::DRIVE_TITLE, s::PASSWORD_TITLE, "Which backup?"]);
+    let d = ui.flat(s::DRIVE_TITLE, 0);
+    assert!(d.contains("lovelace's backups are on the drive labelled BKOBACKUP (btrfs, serial wx12), which isn't plugged in, or which this computer can't read."), "{d}");
+    assert!(d.contains("Plug it in, then choose Look again.  bko-rescue only reads it: nothing on it is changed."), "{d}");
+    assert!(!d.contains("encrypted"), "its file system was on the disk itself (a serial): {d}");
+    let text = ui.text(s::DRIVE_TITLE, 0);
+    assert!(text.contains("< Look again >") && text.contains("< Type a location >") && text.contains("< Back >"), "{text}");
+    // Look again: the scan's mounts released, the disks looked at anew.
+    let r = ran(&t);
+    let scans: Vec<usize> = r.iter().enumerate().filter(|(_, l)| l.ends_with("bko-store scan --json")).map(|(i, _)| i).collect();
+    let release = r.iter().position(|l| l.ends_with("bko-store release")).expect("released");
+    assert!(scans.len() == 2 && scans[0] < release && release < scans[1], "{r:?}");
+    let at = t.app.drive_at.clone().expect("found");
+    assert_eq!((at.by_uuid, at.place.url.clone()), (false, format!("/run/bko-store/sdb4/backotter/machines/{ID}/repo")));
+    ui.golden(s::DRIVE_TITLE, 0, "drive-missing");
+}
+
+const LUKS_UUID: &str = "5a5a5a5a-0000-4000-8000-000000000005";
+
+/// stick-three with lovelace's drive encrypted: its file system in the LUKS
+/// container LUKS_UUID (`luks_uuid`).
+fn locked_stick() -> String {
+    let d = lovelace_drive("BKOBACKUP", "", "btrfs", ID);
+    drive_stick(&format!(r#"{},"luks_uuid":"{LUKS_UUID}"}}"#, d.strip_suffix('}').unwrap()))
+}
+
+/// The link FROM to DEV, as udev makes it.
+fn link(t: &T, from: &str, dev: &str) {
+    t.seen.borrow_mut().links.push((PathBuf::from(from), PathBuf::from(dev)));
+}
+
+/// STICK's drive plugged in, its container on sdb1; the scans' DOCS in turn.
+fn plugged_in(stick: String, docs: Vec<String>) -> T {
+    let t = scanning_with("stick-three", "lovelace", Some(stick), docs, lovelace_only());
+    link(&t, &format!("/dev/disk/by-uuid/{LUKS_UUID}"), "/dev/sdb1");
+    t
+}
+
+pub(super) fn locked_drive(docs: Vec<String>) -> T {
+    plugged_in(locked_stick(), docs)
+}
+
+#[test]
+fn a_locked_drive_says_how_to_unlock_it_then_is_found() {
+    // QA 7: plugged in, its LUKS container locked, so only that is here:
+    // never "isn't plugged in".
+    let mut t = locked_drive(vec![nothing_found(), nothing_found(), uuid_doc(DRIVE_UUID, true, false, "")]);
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), P, B(B_TRY), P, Reply::Shell]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Shell);
+    ui.done();
+    assert_eq!(ui.titles(), [s::MACHINE_TITLE, s::DRIVE_TITLE, s::DRIVE_TITLE]);
+    let d = ui.flat(s::DRIVE_TITLE, 1);
+    assert!(d.contains("lovelace's backups are on the drive labelled BKOBACKUP (encrypted, btrfs).  It is plugged in (/dev/sdb1), but locked."), "{d}");
+    assert!(!d.contains("isn't plugged in"), "{d}");
+    // The commands, each on a line of its own: read-only, the header too.
+    let text = ui.text(s::DRIVE_TITLE, 1);
+    for c in ["  blockdev --setro /dev/sdb1 ", "  cryptsetup open --readonly /dev/sdb1 bko-sdb1 "] {
+        assert!(text.lines().any(|l| l.contains(c)), "{c}: {text}");
+    }
+    assert!(text.contains("< Look again >") && text.contains("< Shell >"), "{text}");
+    assert!(t.app.drive_at.is_none() && !ran(&t).iter().any(|l| l.contains("rustic-bko")));
+    // Unlocked in the shell: looked for anew after it, and found.
+    link(&t, &format!("/dev/disk/by-uuid/{DRIVE_UUID}"), "/dev/dm-0");
+    link(&t, "/dev/mapper/bko-sdb1", "/dev/dm-0");
+    let mut found = Shots::new(script(&[&[P, Sec(PASSWORD.to_vec()), P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut found), Exit::Quit);
+    found.done();
+    assert_eq!(found.titles(), [s::PASSWORD_TITLE, "Which backup?"]);
+    assert!(t.app.drive_at.as_ref().is_some_and(|a| a.by_uuid));
+    // Every scan's mounts let go before the next, and before the shell.
+    let r = ran(&t);
+    let stores: Vec<bool> = r.iter().filter(|l| l.contains("bko-store ")).map(|l| l.ends_with("bko-store scan --json")).collect();
+    assert_eq!(stores, [true, false, true, false, true], "{r:?}");
+    ui.golden(s::DRIVE_TITLE, 0, "drive-locked");
+}
+
+#[test]
+fn a_locked_drives_passphrase_is_typed_on_its_own_keyboard() {
+    // In the shell, so the layout is offered before the screen that says
+    // so, not first at the password.
+    let german = locked_stick().replacen(r#""keyboard":null"#, r#""keyboard":{"canonical":{"layout":"de","variant":null,"from":"xkb"}}"#, 1);
+    let mut t = plugged_in(german, vec![nothing_found()]);
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), P, Reply::Yes, Reply::Shell]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Shell);
+    ui.done();
+    assert_eq!(ui.titles(), [s::MACHINE_TITLE, s::OFFER_TITLE, s::DRIVE_TITLE]);
+    assert_eq!(t.seen.borrow().layouts, ["-layout de"]);
+}
+
+#[test]
+fn a_drive_unlocked_with_lvm_in_it_says_how_to_start_its_group() {
+    // Opened as the screen says, but its file system is on an LV, which
+    // nothing on the stick starts by itself.
+    let mut t = locked_drive(vec![nothing_found()]);
+    link(&t, "/dev/mapper/bko-sdb1", "/dev/dm-0");
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), P, B(B_LOCATION), Back, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert_eq!(ui.titles()[..3], [s::MACHINE_TITLE, s::DRIVE_TITLE, s::LOCATION_TITLE]);
+    let d = ui.flat(s::DRIVE_TITLE, 0);
+    assert!(d.contains("It is plugged in (/dev/sdb1) and unlocked, but the file system they are on isn't there yet."), "{d}");
+    let text = ui.text(s::DRIVE_TITLE, 0);
+    for c in ["  pvs /dev/mapper/bko-sdb1 ", "  vgchange -ay --config activation/read_only_volume_list=NAME NAME "] {
+        assert!(text.lines().any(|l| l.contains(c)), "{c}: {text}");
+    }
+    ui.golden(s::DRIVE_TITLE, 0, "drive-unlocked");
+}
+
+#[test]
+fn an_encrypted_drive_that_isnt_plugged_in() {
+    // Its container isn't here either: said as any other, with no word on
+    // unlocking it yet.
+    let mut t = scanning_with("stick-three", "lovelace", Some(locked_stick()), vec![nothing_found()], lovelace_only());
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), P, Back, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let d = ui.flat(s::DRIVE_TITLE, 0);
+    assert!(d.contains("lovelace's backups are on the drive labelled BKOBACKUP (encrypted, btrfs), which isn't plugged in"), "{d}");
+    assert!(!d.contains("cryptsetup"), "{d}");
+    // A backup from before the container was named: no disk's serial is all
+    // that tells it may be encrypted, and that it may be here, locked.
+    let older = drive_stick(&lovelace_drive("BKOBACKUP", "", "btrfs", ID));
+    let mut t = scanning_with("stick-three", "lovelace", Some(older), vec![nothing_found()], lovelace_only());
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), P, Back, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let d = ui.flat(s::DRIVE_TITLE, 0);
+    assert!(d.contains("on the drive labelled BKOBACKUP (btrfs), which isn't plugged in") && d.contains("If it is encrypted, unlock it first"), "{d}");
+    let text = ui.text(s::DRIVE_TITLE, 0);
+    for c in ["  blockdev --setro DEVICE ", "  cryptsetup open --readonly DEVICE bko-drive "] {
+        assert!(text.lines().any(|l| l.contains(c)), "{c}: {text}");
+    }
+    ui.golden(s::DRIVE_TITLE, 0, "drive-maybe-locked");
+}
+
+#[test]
+fn a_locked_drive_in_plain_mode() {
+    let mut t = locked_drive(vec![nothing_found()]);
+    let mut pl = Plain::new(FakeLine::typed("1\ns\n"), Lines::Utf8);
+    assert_eq!(t.app.run(&mut pl), Exit::Shell);
+    let out = pl.into_line().out;
+    assert!(out.contains("It is plugged in (/dev/sdb1), but locked."), "{out}");
+    assert!(out.contains("\n  blockdev --setro /dev/sdb1\n  cryptsetup open --readonly /dev/sdb1 bko-sdb1\n"), "{out}");
+}
+
+#[test]
+fn a_drive_here_without_the_backups_or_left_by_back() {
+    // The UUID names sdb4, which holds lovelace's folder under another ID
+    // only: said, never another drive by its hints; Type a location lists
+    // what was found.
+    let stick = drive_stick(&lovelace_drive("BKOBACKUP", "WX12", "btrfs", "moved-away"));
+    let mut t = scanning_with("stick-three", "lovelace", Some(stick.clone()), vec![scan_doc(None)], lovelace_only());
+    t.seen.borrow_mut().links.push((PathBuf::from(format!("/dev/disk/by-uuid/{DRIVE_UUID}")), PathBuf::from("/dev/sdb4")));
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), P, B(B_LOCATION), Back, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), [s::MACHINE_TITLE, s::DRIVE_TITLE, s::LOCATION_TITLE, s::MACHINE_TITLE]);
+    let d = ui.flat(s::DRIVE_TITLE, 0);
+    assert!(d.contains("the drive labelled BKOBACKUP (btrfs, serial WX12) is plugged in (WD Elements 25A3, 4.00 TB), but lovelace's backups aren't on it where the stick's settings say"), "{d}");
+    assert!(ui.text(s::LOCATION_TITLE, 0).contains("WD Elements 25A3, 4.00 TB: backups of lovelace and babbage"));
+    assert!(t.app.drive_at.is_none() && !ran(&t).iter().any(|l| l.contains("rustic-bko")));
+    // Back from the drive's screen: Machine; a stick with no bko-store:
+    // it can't look, and says so.
+    let mut t = scanning_with("stick-three", "lovelace", Some(stick), vec![scan_doc(None)], lovelace_only());
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), P, Back, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert_eq!(ui.titles(), [s::MACHINE_TITLE, s::DRIVE_TITLE, s::MACHINE_TITLE]);
+    let stick = drive_stick(&lovelace_drive("BKOBACKUP", "WX12", "btrfs", ID));
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.stick = Some(stick));
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), B(B_LOCATION), Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert_eq!(ui.titles(), [s::MACHINE_TITLE, s::DRIVE_TITLE, s::LOCATION_TITLE]);
+    let d = ui.text(s::DRIVE_TITLE, 0);
+    assert!(ui.flat(s::DRIVE_TITLE, 0).contains("this stick can't look for drives: it has no bko-store."), "{d}");
+    assert!(!d.contains("Look again"), "{d}");
+}
+
+#[test]
+fn an_older_backups_private_path_is_read_as_before() {
+    // A system.json from before the drive was named (BB10's proof,
+    // finding 1): bko-backup's own path, no drive.  The machine can be
+    // chosen, nothing is looked for, and the password goes to that path
+    // as it always did (its help then offers Type a location).
+    let old = format!("/run/bko-backup/target/backotter/machines/{ID}/repo");
+    let stick = stick_with(r#""repository":{"kind":"sftp","url":"sftp://nas.local/backotter/lovelace"}"#, &format!(r#""repository":{{"kind":"local","url":"{old}"}}"#));
+    let mut t = scanning_with("stick-three", "lovelace", Some(stick), vec![scan_doc(None)], vec![]);
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles()[..2], [s::MACHINE_TITLE, s::PASSWORD_TITLE]);
+    assert!(ui.flat(s::PASSWORD_TITLE, 0).contains("lovelace's backups are kept in this folder:"), "{}", ui.flat(s::PASSWORD_TITLE, 0));
+    let r = ran(&t);
+    assert!(!r.iter().any(|l| l.contains("bko-store")), "{r:?}");
+    assert!(r.iter().any(|l| l.contains("rustic-bko") && l.contains(&format!("--repository {old} "))), "{r:?}");
+    assert!(t.app.drive_at.is_none());
+}
+
+/// The WD's store as a scan from 2026-12-22 lists it: its file system's
+/// UUID U and whether its mount is read-only; and, with COPY, a second
+/// device sdc4 with the same UUID holding the same machines (a dd copy).
+fn uuid_doc(u: &str, read_only: bool, copy: bool, skipped: &str) -> String {
+    let wd = scan_doc(None);
+    let at = r#""label":"BKOBACKUP","top":"/run/bko-store/sdb4","mounted_here":true,"#;
+    let mut d = wd.replace(at, &format!(r#""label":"BKOBACKUP","uuid":"{u}","top":"/run/bko-store/sdb4","mounted_here":{read_only},"read_only":{read_only},"#));
+    if copy {
+        let start = d.find(r#"{"device":"/dev/sdb4""#).unwrap();
+        let end = d.rfind(r#"],"skipped""#).unwrap();
+        let st = d[start..end].replace("sdb4", "sdc4").replace("WD Elements 25A3", "WD Elements copy");
+        d.insert_str(end, &format!(",{st}"));
+    }
+    d.replace(r#""skipped":[]"#, &format!(r#""skipped":[{skipped}]"#))
+}
+
+#[test]
+fn a_drive_and_its_copy_are_never_chosen_between() {
+    // BB10 review: a dd copy of the drive (its UUID, its repository ID)
+    // beside it: which holds the newest backups can't be told.
+    let stick = drive_stick(&lovelace_drive("BKOBACKUP", "WX12", "btrfs", ID));
+    let mut t = scanning_with("stick-three", "lovelace", Some(stick.clone()), vec![uuid_doc(DRIVE_UUID, true, true, "")], lovelace_only());
+    t.seen.borrow_mut().links.push((PathBuf::from(format!("/dev/disk/by-uuid/{DRIVE_UUID}")), PathBuf::from("/dev/sdb4")));
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), P, Back, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert_eq!(ui.titles(), [s::MACHINE_TITLE, s::DRIVE_TITLE, s::MACHINE_TITLE]);
+    let d = ui.flat(s::DRIVE_TITLE, 0);
+    assert!(d.contains("2 drives plugged in are the drive labelled BKOBACKUP (btrfs, serial WX12), or copies of it"), "{d}");
+    assert!(d.contains("WD Elements 25A3, 4.00 TB") && d.contains("WD Elements copy, 4.00 TB") && d.contains("Unplug all but the one"), "{d}");
+    assert!(t.app.drive_at.is_none() && !ran(&t).iter().any(|l| l.contains("rustic-bko")));
+    // A copy the scan couldn't read: the same.
+    let skipped = r#"{"device":"/dev/sdc4","uuid":"1B2C3D4E-0000-4000-8000-000000000001","why":"a copy of /dev/sdb4's filesystem"}"#;
+    let mut t = scanning_with("stick-three", "lovelace", Some(stick.clone()), vec![uuid_doc(DRIVE_UUID, true, false, skipped)], lovelace_only());
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), P, Back, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let d = ui.flat(s::DRIVE_TITLE, 0);
+    assert!(d.contains("2 drives plugged in") && d.contains("/dev/sdc4"), "{d}");
+    // Only the copy, unreadable: why it can't be read.
+    let doc = r#"{"format":"bko-store-scan","schema":1,"stores":[],"skipped":[{"device":"/dev/sdb4","uuid":"1b2c3d4e-0000-4000-8000-000000000001","why":"mount: wrong fs type"}]}"#;
+    let mut t = scanning_with("stick-three", "lovelace", Some(stick), vec![doc.to_string()], lovelace_only());
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), P, Back, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let d = ui.flat(s::DRIVE_TITLE, 0);
+    assert!(d.contains("is plugged in (/dev/sdb4), but this computer can't read it without changing it (mount: wrong fs type)"), "{d}");
+}
+
+#[test]
+fn a_drive_found_by_its_hints_or_mounted_read_write_is_said_so() {
+    // Its UUID isn't here (another file system has its label and serial),
+    // and the drive was mounted read-write from the shell.
+    let stick = drive_stick(&lovelace_drive("BKOBACKUP", "WX12", "btrfs", ID));
+    let mut t = scanning_with("stick-three", "lovelace", Some(stick.clone()), vec![uuid_doc("9f9f9f9f-0000-4000-8000-000000000009", false, false, "")], lovelace_only());
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), P, Sec(PASSWORD.to_vec()), P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert_eq!(ui.titles()[..2], [s::MACHINE_TITLE, s::PASSWORD_TITLE]);
+    let pw = ui.flat(s::PASSWORD_TITLE, 0);
+    assert!(!pw.contains("read without being changed"), "{pw}");
+    assert!(pw.contains("The drive was mounted read-write, not by bko-rescue."), "{pw}");
+    assert!(pw.contains(&format!("This drive was found by its label and serial, not by its file system (the stick names UUID {DRIVE_UUID})")), "{pw}");
+    let at = t.app.drive_at.clone().expect("found");
+    assert_eq!((at.by_uuid, at.read_only), (false, false));
+    // By its UUID, read-only: neither said.
+    let mut t = scanning_with("stick-three", "lovelace", Some(stick), vec![uuid_doc(DRIVE_UUID, true, false, "")], lovelace_only());
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), P, Sec(PASSWORD.to_vec()), P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let pw = ui.flat(s::PASSWORD_TITLE, 0);
+    assert!(pw.contains("read without being changed") && !pw.contains("found by its label"), "{pw}");
+}
+
+/// A backup bko-stick-backup merged from several paths (the ESPs nothing
+/// mounts, the inactive ZFS boot environments, raw volumes' images) is one
+/// of `/`: it can be chosen, and bko-holt gets it by its ID alone, in a
+/// moved folder too.  What a stopped run left of a merge isn't listed.
+#[test]
+fn a_backup_merged_from_several_paths_can_be_chosen() {
+    const S4: &str = "4444444444444444444444444444444444444444444444444444444444444444";
+    const S5: &str = "5555555555555555555555555555555555555555555555555555555555555555";
+    const S6: &str = "6666666666666666666666666666666666666666666666666666666666666666";
+    let old = OldFolder::new("merged");
+    let repo = format!("{}/repo", old.machine().display());
+    let doc = scan_doc(Some(&old)).replace(r#""layout":"old-stick""#, r#""layout":"store""#);
+    let one = |id: &str, t: &str, label: &str, paths: &str, tags: &str| {
+        format!(r#"{{"time":"{t}","tree":"ee","label":"{label}","paths":{paths},"hostname":"thinkpad","tags":{tags},"id":"{id}"}}"#)
+    };
+    let snaps = format!(
+        "[{},{},{},{}]",
+        one(S1, "2026-11-20T01:00:00Z", "", r#"["/mnt/bko-src"]"#, "[]"),
+        one(S4, "2026-12-08T01:00:00Z", "", r#"["/","/.bko-holt/raw/pve/vm-101-disk-0.img","/run/bko-be","/run/bko-esp"]"#, "[]"),
+        one(S5, "2026-12-09T01:00:00Z", "", r#"["/run/bko-esp"]"#, r#"["bko-unchecked"]"#),
+        one(S6, "2026-12-09T02:00:00Z", "bko-raw", r#"["/.bko-holt/raw/pve/vm-101-disk-0.img"]"#, r#"["bko-unchecked"]"#)
+    );
+    let mut t = scanning(doc, vec![(repo, Some(snaps.into_bytes()))]);
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(1), Sec(PASSWORD.to_vec()), P, P, Pick(0), Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let list = ui.text("Which backup?", 0);
+    assert!(list.contains("44444444") && list.contains("11111111"), "{list}");
+    assert!(!list.contains("55555555") && !list.contains("66666666") && !list.contains("unchecked") && !list.contains("couldn't be read"), "{list}");
+    assert_eq!(ui.titles().iter().filter(|x| *x == "Which backup?").count(), 1, "{:?}", ui.titles());
+    assert_eq!(t.app.snap.as_deref(), Some(S4), "the first row");
+    assert_eq!(t.app.snap_arg().as_deref(), Some(S4));
+    assert!(!t.app.snap_from_old_folder());
+    t.app.layout = Some("/x/layout.json".into());
+    assert_eq!(t.app.full_load(holt_args::Stage::Plan, false).unwrap().snapshot.as_deref(), Some(S4));
 }

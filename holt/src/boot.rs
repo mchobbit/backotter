@@ -8,6 +8,7 @@ use crate::sys::Sys;
 
 // --- Package databases (boot/packages.rs) ---------------------------------------
 
+mod gentoo_bls;
 mod packages;
 pub(crate) use packages::*;
 
@@ -69,6 +70,83 @@ pub(crate) fn shell_words(line: &str) -> Vec<String> {
         words.push(cur);
     }
     words
+}
+
+/// Whether mkinitramfs's `maybe_add_conf` takes a conf.d file of NAME:
+/// `basename "$1" | grep '^[[:alnum:]][[:alnum:]\._-]*$' | grep -qv
+/// '\.dpkg-.*$'`, line by line as grep reads it (a name with a newline is
+/// two lines): some line of letters, digits, `\` (a bracket expression's
+/// backslash is itself), `.`, `_` and `-`, a letter or digit first, that
+/// has no `.dpkg-`.  `[[:alnum:]]` as the C locale has it (ASCII).  That's
+/// an approximation: mkinitramfs's greps run in the system's locale
+/// (zh_CN.UTF-8 on openKylin), where `[[:alnum:]]` also matches non-ASCII
+/// letters, so a conf.d file whose name has them is taken there and not
+/// here.  Irrelevant in practice: no package or admin names one so.
+fn initramfs_conf_name_taken(name: &str) -> bool {
+    name.split('\n')
+        .filter(|l| {
+            l.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+                && l.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '\\' | '.' | '_' | '-'))
+        })
+        .any(|l| !l.contains(".dpkg-"))
+}
+
+/// initramfs-tools' settings as mkinitramfs sources them (openKylin 3.0
+/// SP1's /usr/sbin/mkinitramfs, as Debian's): initramfs.conf; then each
+/// conf.d file in /usr/share/initramfs-tools/conf.d whose name
+/// /etc/initramfs-tools/conf.d has nothing at (`[ -e ]`: a dangling link
+/// masks nothing), then each of /etc's, of both only those
+/// `maybe_add_conf` takes (a name `initramfs_conf_name_taken` takes, there
+/// by `[ -e ]`, not a directory); then each file of
+/// /usr/share/initramfs-tools/conf-hooks.d (any name, there by `[ -e ]`,
+/// not a directory).  Each directory in
+/// name order (bytes: the C locale's glob; `*` leaves out dot names).
+/// Every assignment in that order: the last of a name is the one that
+/// counts.  Values as `parse_shell_assignments` has them: an expansion or
+/// a command substitution is kept as written, not run.  Existence follows
+/// links, as `[ -e ]` does (through the running /etc: on ostree, the
+/// booted deployment's, kylin's overlay included).
+pub(crate) fn initramfs_tools_conf(sys: &Sys) -> Vec<(String, String)> {
+    const ETC: &str = "/etc/initramfs-tools/conf.d";
+    const SHARE: &str = "/usr/share/initramfs-tools/conf.d";
+    const HOOKS: &str = "/usr/share/initramfs-tools/conf-hooks.d";
+    let there = |f: &str| std::fs::metadata(sys.p(f)).is_ok();
+    let mut out = sys
+        .read("/etc/initramfs-tools/initramfs.conf")
+        .map(|t| parse_shell_assignments(&t))
+        .unwrap_or_default();
+    let names = |d: &str| {
+        let mut v: Vec<String> = sys
+            .list(d)
+            .into_iter()
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        v.sort();
+        v
+    };
+    let share: Vec<String> = names(SHARE)
+        .into_iter()
+        .filter(|n| !there(&format!("{ETC}/{n}")))
+        .filter(|n| initramfs_conf_name_taken(n))
+        .collect();
+    let etc: Vec<String> = names(ETC)
+        .into_iter()
+        .filter(|n| initramfs_conf_name_taken(n))
+        .collect();
+    let hooks = names(HOOKS);
+    for (dir, list) in [(SHARE, share), (ETC, etc), (HOOKS, hooks)] {
+        for n in list {
+            let f = format!("{dir}/{n}");
+            if !there(&f) || sys.is_dir(&f) {
+                continue;
+            }
+            if let Some(t) = sys.read(&f) {
+                out.extend(parse_shell_assignments(&t));
+            }
+        }
+    }
+    out
 }
 
 /// KEY=value assignments from a shell file like /etc/default/grub, values
@@ -313,36 +391,79 @@ fn grub_json(sys: &Sys) -> Value {
 /// load's plan checks a read-only system's entries against
 /// (load/transactional.rs).  Not those at its top: a /boot that is the ESP
 /// keeps every kernel there, and boot.kernels lists them.
+///
+/// To `ESP_INVENTORY_DEPTH` directories below EFI/ and loader/, and about
+/// `ESP_INVENTORY_CAP` files: the old walk's (each directory's entries
+/// sorted, EFI/ before loader/, then the entries' kernels; it stops at the
+/// first directory it starts with the cap's files listed, but lists a
+/// directory it started whole).  When everything fits, that is every file,
+/// as it always was.  Over that, the list is the old walk's files and, on
+/// top, the files of the `drivers*` directories (rEFInd's EFI drivers,
+/// which load's `--reformat` check reads) and of loader/entries, the
+/// ESP's own kernels (`is_esp_kernel`: rEFInd boots those without a
+/// driver, and that check says so) and the kernels the entries name, up to
+/// the cap's of those (audit list A item
+/// 13: a large rEFInd theme in EFI/BOOT used to fill the list before
+/// EFI/refind's drivers); never fewer than the old walk listed, so what
+/// the loader detection and load read from it (refind.conf,
+/// BOOTX64.EFI...) stays.  Still in the walk's order.  `truncated` says
+/// whether any file was left out, `truncated_drivers` names each
+/// `drivers*` directory not listed whole (a deeper one too).  Both are
+/// written on a list that left a file out, a non-empty directory deeper
+/// than the walk goes included, whatever its length; `truncated` (false)
+/// alone on one of the cap's files or more that left nothing out; neither
+/// otherwise, as in a dump older than the flag (whose list of 500 or more
+/// may have been cut, unsaid).
 pub(crate) fn esp_inventory(sys: &Sys, mount: &str) -> Value {
-    let mut files: Vec<(String, u64)> = Vec::new();
-    fn walk(sys: &Sys, base: &str, rel: &str, depth: usize, out: &mut Vec<(String, u64)>) {
-        if depth > 4 || out.len() >= 500 {
+    /// The tree under EFI/ and loader/: every file to the depth, in walk
+    /// order, with its size, whether it is a priority file and whether the
+    /// old walk listed it (`old`, how many it had listed); and the
+    /// directories one below the depth, which aren't listed (non-empty ones
+    /// only).
+    #[derive(Default)]
+    struct Tree {
+        files: Vec<InvFile>,
+        deeper: Vec<String>,
+        old: usize,
+    }
+    /// OLD: whether the old walk got as far as this directory's parent.
+    fn walk(sys: &Sys, base: &str, rel: &str, depth: usize, old: bool, t: &mut Tree) {
+        let dir = format!("{base}/{rel}");
+        let names = sys.list(&dir);
+        if depth > ESP_INVENTORY_DEPTH {
+            if !names.is_empty() {
+                t.deeper.push(rel.to_string());
+            }
             return;
         }
-        let dir = if rel.is_empty() {
-            base.to_string()
-        } else {
-            format!("{base}/{rel}")
-        };
-        for e in sys.list(&dir) {
-            let r = if rel.is_empty() {
-                e.clone()
-            } else {
-                format!("{rel}/{e}")
-            };
+        // The old walk checked the cap only here, where a directory starts.
+        let old = old && t.old < ESP_INVENTORY_CAP;
+        let first = is_drivers_dir(rel) || rel.eq_ignore_ascii_case("loader/entries");
+        for e in names {
+            let r = format!("{rel}/{e}");
             let p = format!("{base}/{r}");
             if sys.is_dir(&p) {
-                walk(sys, base, &r, depth + 1, out);
+                walk(sys, base, &r, depth + 1, old, t);
             } else if let Some(sz) = sys.file_size(&p) {
-                out.push((r, sz));
+                t.old += usize::from(old);
+                t.files.push(InvFile {
+                    first: first || is_esp_kernel(&r),
+                    path: r,
+                    size: sz,
+                    old,
+                });
             }
         }
     }
+    let mut tree = Tree::default();
     for top in sys.list(mount) {
         if top.eq_ignore_ascii_case("EFI") || top.eq_ignore_ascii_case("loader") {
-            walk(sys, mount, &top, 0, &mut files);
+            walk(sys, mount, &top, 0, true, &mut tree);
         }
     }
+    // The kernels and initrds the entries name outside EFI/ and loader/,
+    // once each (a priority file each).
+    let mut kernels: Vec<InvFile> = Vec::new();
     let entries = format!("{mount}/loader/entries");
     for f in sys
         .list(&entries)
@@ -361,16 +482,25 @@ pub(crate) fn esp_inventory(sys: &Sys, mount: &str) -> Value {
             let r = p.trim_start_matches('/').to_string();
             if !r.contains('/')
                 || r.split('/').any(|c| c.is_empty() || c == "..")
-                || files.iter().any(|(x, _)| x.eq_ignore_ascii_case(&r))
-                || files.len() >= 500
+                || tree.files.iter().any(|f| f.path.eq_ignore_ascii_case(&r))
+                || kernels.iter().any(|f| f.path.eq_ignore_ascii_case(&r))
             {
                 continue;
             }
             if let Some(sz) = sys.file_size(&format!("{mount}/{r}")) {
-                files.push((r, sz));
+                // The old walk took one while it had fewer than the cap's.
+                let old = tree.old < ESP_INVENTORY_CAP;
+                tree.old += usize::from(old);
+                kernels.push(InvFile {
+                    path: r,
+                    size: sz,
+                    first: true,
+                    old,
+                });
             }
         }
     }
+    let (files, truncated_drivers) = esp_inventory_cut(tree.files, kernels, &tree.deeper);
     let efi: Vec<&(String, u64)> = files
         .iter()
         .filter(|(p, _)| p.to_ascii_lowercase().ends_with(".efi"))
@@ -399,18 +529,107 @@ pub(crate) fn esp_inventory(sys: &Sys, mount: &str) -> Value {
     let stub = find("EFI/debian/grub.cfg")
         .and_then(|p| sys.read(&format!("{mount}/{p}")))
         .map(|t| parse_grub_cfg(&t));
-    Obj::new()
-        .set("files", list)
-        .set(
-            "debian_grub_stub",
-            stub.map(|g| {
-                Obj::new()
-                    .set("search_uuids", g.search_uuids)
-                    .set("prefix", g.prefix)
-                    .set("configfile", g.configfile)
-            }),
-        )
-        .build()
+    let mut o = Obj::new().set("files", list).set(
+        "debian_grub_stub",
+        stub.map(|g| {
+            Obj::new()
+                .set("search_uuids", g.search_uuids)
+                .set("prefix", g.prefix)
+                .set("configfile", g.configfile)
+        }),
+    );
+    // Said when the list is cut, and when it holds the cap's files though
+    // nothing is cut; not otherwise, so that a list under the cap is the
+    // one it always was (a dump older than the flag: no `truncated`, its
+    // list cut or not when it holds the cap's files or more).
+    if truncated_drivers.is_some() || files.len() >= ESP_INVENTORY_CAP {
+        o.put("truncated", truncated_drivers.is_some());
+    }
+    o.put_some("truncated_drivers", truncated_drivers);
+    o.build()
+}
+
+/// How many files `esp_inventory` lists of one ESP at most.
+pub(crate) const ESP_INVENTORY_CAP: usize = 500;
+/// How deep below EFI/ and loader/ it lists (EFI/ itself is 0).
+const ESP_INVENTORY_DEPTH: usize = 4;
+
+/// Whether REL (a file's path on an ESP) is a kernel of the ESP's own,
+/// which rEFInd may boot without a driver: a vmlinuz* anywhere, or a file
+/// under EFI/Linux/ (unified kernel images); load's `--reformat` check
+/// (load/reformat.rs, refind_reads) reads the ESP's list the same way.
+pub(crate) fn is_esp_kernel(rel: &str) -> bool {
+    let l = rel.to_ascii_lowercase();
+    l.rsplit('/').next().is_some_and(|f| f.starts_with("vmlinuz"))
+        || l.starts_with("efi/linux/")
+}
+
+/// Whether REL (a directory's path on an ESP) is a `drivers*` directory,
+/// where rEFInd keeps its EFI drivers (`EFI/refind/drivers_x64`), case
+/// aside as FAT has it.
+pub(crate) fn is_drivers_dir(rel: &str) -> bool {
+    rel.rsplit('/')
+        .next()
+        .is_some_and(|d| d.to_ascii_lowercase().starts_with("drivers"))
+}
+
+/// A file `esp_inventory`'s walk found: its path on the ESP and size,
+/// whether it is a priority file (a `drivers*` directory's, loader/entries',
+/// an entry's kernel) and whether the old walk listed it.
+struct InvFile {
+    path: String,
+    size: u64,
+    first: bool,
+    old: bool,
+}
+
+/// `esp_inventory`'s choice of files from the whole tree TREE (walk
+/// order), the entries' KERNELS (after it) and the directories DEEPER than
+/// it lists: all of them, in that order, when they fit the cap and nothing
+/// is deeper, with None; else the old walk's files and the priority files
+/// (up to the cap's of those), still in that order, with None when that
+/// is every file and nothing is deeper, else Some of the `drivers*`
+/// directories not listed whole (a deeper one among them).
+fn esp_inventory_cut(
+    tree: Vec<InvFile>,
+    kernels: Vec<InvFile>,
+    deeper: &[String],
+) -> (Vec<(String, u64)>, Option<Vec<String>>) {
+    let all: Vec<InvFile> = tree.into_iter().chain(kernels).collect();
+    if all.len() <= ESP_INVENTORY_CAP && deeper.is_empty() {
+        return (all.into_iter().map(|f| (f.path, f.size)).collect(), None);
+    }
+    // Never fewer than the old walk listed (the loader detection reads
+    // refind.conf, BOOTX64.EFI and the like from this list); the priority
+    // files on top, up to the cap's of them.
+    let mut room = ESP_INVENTORY_CAP;
+    let keep: Vec<bool> = all
+        .iter()
+        .map(|f| {
+            let k = f.old || (f.first && room > 0);
+            if f.first && room > 0 {
+                room -= 1;
+            }
+            k
+        })
+        .collect();
+    if keep.iter().all(|k| *k) && deeper.is_empty() {
+        return (all.into_iter().map(|f| (f.path, f.size)).collect(), None);
+    }
+    let mut cut: Vec<String> = Vec::new();
+    for (f, k) in all.iter().zip(&keep) {
+        let dir = f.path.rsplit_once('/').map_or("", |(d, _)| d);
+        if !k && is_drivers_dir(dir) && !cut.iter().any(|c| c == dir) {
+            cut.push(dir.to_string());
+        }
+    }
+    cut.extend(deeper.iter().filter(|d| is_drivers_dir(d)).cloned());
+    let files = all
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(f, k)| k.then_some((f.path, f.size)))
+        .collect();
+    (files, Some(cut))
 }
 
 /// The first of `candidates` (a path under `under`, or an absolute path when
@@ -660,7 +879,7 @@ pub(crate) fn proxmox_boot_json(
             mounted_at: None,
         };
         let Some(dev) = device else {
-            sys.warn(format!("{PROXMOX_BOOT_UUIDS} lists ESP {uuid}, but no file system here has that volume ID (proxmox-boot-tool status says the same)"));
+            sys.warn_refused(format!("{PROXMOX_BOOT_UUIDS} lists ESP {uuid}, but no disk in this dump has a file system with that volume ID: bko-holt load refuses this layout; if that ESP's disk is gone, `proxmox-boot-tool clean` takes it off the list, and if --only-disk or --exclude-disk left it out, dump with it; then back up again"), None);
             esps.push(e);
             continue;
         };
@@ -699,6 +918,12 @@ pub(crate) fn proxmox_boot_json(
             e.systemd_boot = sd;
         }
         esps.push(e);
+    }
+    // (Not root: said once for the whole dump.)
+    for e in esps.iter().filter(|e| sys.privileged && e.mode.is_none()) {
+        if let Some(dev) = &e.device {
+            sys.warn_refused(format!("ESP {} ({dev}): what proxmox-boot-tool boots from it (systemd-boot or GRUB) isn't known, as it couldn't be read or has neither: bko-holt load refuses this layout; see what `proxmox-boot-tool status` says of it (`proxmox-boot-tool init` sets one up), then dump and back up again", e.uuid), None);
+        }
     }
     let manual: Option<Vec<String>> =
         sys.read("/etc/kernel/proxmox-boot-manual-kernels")
@@ -774,6 +999,11 @@ pub(crate) fn kernels_json(sys: &Sys, running: Option<&str>) -> Value {
     // replaced as initrd-V.img.old.
     let mut old_copies: Vec<&str> = Vec::new();
     for f in &files {
+        // Gentoo genkernel 3's leftovers (kernel-genkernel-ARCH-K, its
+        // initramfs and System.map): not a kernel named genkernel-ARCH-K.
+        if f.split_once('-').is_some_and(|(_, v)| v.starts_with("genkernel-")) {
+            continue;
+        }
         if (f.ends_with(".old")
             && [
                 "vmlinuz-",
@@ -914,7 +1144,10 @@ pub(crate) fn kernels_json(sys: &Sys, running: Option<&str>) -> Value {
 }
 
 /// /proc/cmdline split into words, with the storage-related ones picked out.
+/// The file's trailing newline is trimmed first (shell_words splits on
+/// blanks only), so neither the last word nor its value carries it.
 pub(crate) fn cmdline_json(cmdline: &str) -> Value {
+    let cmdline = cmdline.trim();
     let words = shell_words(cmdline);
     let mut picked = Obj::new();
     for w in &words {
@@ -947,7 +1180,7 @@ pub(crate) fn cmdline_json(cmdline: &str) -> Value {
         }
     }
     Obj::new()
-        .set("raw", cmdline.trim())
+        .set("raw", cmdline)
         .set("words", words)
         .set("storage", picked)
         .build()
@@ -962,7 +1195,8 @@ pub(crate) const INSTALL_CONF: &[&str] =
 /// distribution's (docs/design/gentoo.md): installkernel's install.conf
 /// names it (`initrd_generator`: dracut, ugrd or none; `uki_generator`; layout,
 /// where the images go).  Without one: none if /boot has no initramfs-*,
-/// genkernel if it's installed, else dracut.  The generator, then the
+/// genkernel if it's installed, else dracut if that is, else unknown
+/// (which load refuses).  The generator, then the
 /// boot.initramfs fields only Gentoo's dumps have: installkernel (the file
 /// and its three keys, or null), evidence, and `lib_modules_initrd` (the
 /// kernels with an image at /lib/modules/K/initrd, which load refuses).
@@ -992,10 +1226,13 @@ fn gentoo_initramfs(
             .set("uki_generator", key("uki_generator"))
             .build()
     });
-    let in_boot = sys
-        .list("/boot")
-        .iter()
-        .any(|f| f.starts_with("initramfs-") && !f.ends_with(".old"));
+    // genkernel 3's leftovers (initramfs-genkernel-ARCH-K) are no kernel's
+    // image (kernels_json skips them too), so they make no generator.
+    let in_boot = sys.list("/boot").iter().any(|f| {
+        f.starts_with("initramfs-")
+            && !f.starts_with("initramfs-genkernel-")
+            && !f.ends_with(".old")
+    });
     let generator = match (&conf, key("initrd_generator").filter(|g| !g.is_empty())) {
         (Some((p, _)), Some(g)) => {
             why.push(format!("{p} says initrd_generator={g}"));
@@ -1015,9 +1252,17 @@ fn gentoo_initramfs(
             } else if has("genkernel") {
                 why.push("genkernel is installed".into());
                 "genkernel".into()
-            } else {
+            } else if has("dracut") {
                 why.push("/boot has initramfs-* and genkernel isn't installed".into());
+                why.push("dracut is installed".into());
                 "dracut".into()
+            } else {
+                // Not dracut's, as far as this can tell (a hand-made cpio,
+                // better-initramfs, ugrd without installkernel): load
+                // refuses it by name (GF1).
+                why.push("/boot has initramfs-* and genkernel isn't installed".into());
+                why.push("dracut isn't installed either".into());
+                "unknown".into()
             }
         }
     };
@@ -1044,14 +1289,17 @@ fn gentoo_initramfs(
         .into_iter()
         .filter(|k| sys.is_file(&format!("/lib/modules/{k}/initrd")))
         .collect();
-    (
-        Some(generator),
-        vec![
-            ("installkernel", installkernel.into()),
-            ("evidence", why.into()),
-            ("lib_modules_initrd", lib_initrd.into()),
-        ],
-    )
+    let mut fields = vec![
+        ("installkernel", installkernel.into()),
+        ("evidence", why.into()),
+        ("lib_modules_initrd", lib_initrd.into()),
+    ];
+    // ugrd's containers and key files (boot/ugrd.rs), when it has a
+    // configuration: only then, so no other Gentoo dump changes.
+    if let Some(u) = ugrd::json(sys) {
+        fields.push(("ugrd", u));
+    }
+    (Some(generator), fields)
 }
 
 /// `initramfs_json` with no ESPs mounted, for the tests.
@@ -1097,8 +1345,12 @@ fn initramfs_json_esps(
         || ["/usr/lib64/kernel", "/usr/lib/kernel"]
             .iter()
             .any(|d| sys.list(d).iter().any(|f| f.starts_with(SOLUS_INITRD)));
+    // MocaccinoOS: mocaccino-dracut's dracut, whatever luet names its package.
+    let mocaccino = !ostree && is_mocaccino(sys);
     let generator = if let Some(g) = gentoo_generator.as_deref() {
         Some(g)
+    } else if mocaccino {
+        Some("dracut")
     } else if prebuilt {
         Some("prebuilt")
     } else if has("mkinitcpio") {
@@ -1118,10 +1370,7 @@ fn initramfs_json_esps(
     } else {
         None
     };
-    let conf = sys
-        .read("/etc/initramfs-tools/initramfs.conf")
-        .map(|t| parse_shell_assignments(&t))
-        .unwrap_or_default();
+    let conf = initramfs_tools_conf(sys);
     let resume = sys
         .read("/etc/initramfs-tools/conf.d/resume")
         .and_then(|t| {
@@ -1130,9 +1379,10 @@ fn initramfs_json_esps(
                 .find(|(k, _)| k == "RESUME")
                 .map(|(_, v)| v)
         });
+    // The last assignment wins, as mkinitramfs sources them.
     let pick = |k: &str| {
         conf.iter()
-            .find(|(key, _)| key == k)
+            .rfind(|(key, _)| key == k)
             .map(|(_, v)| v.clone())
     };
     let mut o = Obj::new()
@@ -1157,7 +1407,76 @@ fn initramfs_json_esps(
     if generator == Some("mkinitcpio") {
         o.put_some("encrypt_key", crate::keyboard::encrypt_hook_key(sys));
     }
+    // dracut's install_items carrying a key file crypttab doesn't name
+    // (MocaccinoOS's Calamares): likewise only where there is one.
+    if generator == Some("dracut") {
+        o.put_some("dracut_key", crate::keyboard::dracut_key(sys));
+    }
+    // MocaccinoOS: whether its mocaccino-dracut is there, which load runs.
+    if mocaccino {
+        o.put("mocaccino_dracut", sys.is_file(MOCACCINO_DRACUT));
+        o.put_some("mocaccino_dracut_conf", mocaccino_dracut_conf(sys));
+    }
     o.build()
+}
+
+/// `MocaccinoOS`'s initramfs maker (docs/design/mocaccino.md).
+pub(crate) const MOCACCINO_DRACUT: &str = "/usr/bin/mocaccino-dracut";
+
+/// The file mocaccino-dracut sources first, which can set its variables.
+pub(crate) const MOCACCINO_DRACUT_CONF: &str = "/etc/mocaccino-dracut.conf";
+
+/// mocaccino-dracut's variables that /etc/mocaccino-dracut.conf can set
+/// (`${VAR:-default}` in the script): where its images go and what they
+/// and the kernels are called, then dracut's arguments.
+pub(crate) const MOCACCINO_DRACUT_VARS: [&str; 7] = [
+    "MOCACCINO_INITRD_DIR",
+    "MOCACCINO_INITRD_PREFIX",
+    "MOCACCINO_KERNEL_PREFIX",
+    "MOCACCINO_INITRD_SUFFIX",
+    "MOC_DEFAULT_KTYPE",
+    "MOC_ARCH",
+    "MOCACCINO_DRACUT_COMMON_ARGS",
+];
+
+/// `boot.initramfs.mocaccino_dracut_conf`: with /etc/mocaccino-dracut.conf
+/// there, which of `MOCACCINO_DRACUT_VARS` it names (any line that isn't a
+/// comment with the name as a word: bash sources the file, so a name
+/// anywhere may set it), and "source" where it sources another file or
+/// runs eval, which could set anything; null when it can't be read.
+/// None without the file.
+pub(crate) fn mocaccino_dracut_conf(sys: &Sys) -> Option<Value> {
+    if !sys.exists(MOCACCINO_DRACUT_CONF) && sys.readlink(MOCACCINO_DRACUT_CONF).is_none() {
+        return None;
+    }
+    let Some(t) = sys.read(MOCACCINO_DRACUT_CONF) else {
+        return Some(Value::Null);
+    };
+    let mut named: Vec<&str> = Vec::new();
+    for l in t.lines() {
+        let l = l.trim_start();
+        if l.starts_with('#') {
+            continue;
+        }
+        let words: Vec<&str> = l
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|w| !w.is_empty())
+            .collect();
+        for v in MOCACCINO_DRACUT_VARS {
+            if words.contains(&v) && !named.contains(&v) {
+                named.push(v);
+            }
+        }
+        let dot = l.split([';', '&', '|', '(', '{']).any(|c| {
+            let c = c.trim_start();
+            c == "." || c.starts_with(". ") || c.starts_with(".\t")
+        });
+        let sources = dot || words.contains(&"source") || words.contains(&"eval");
+        if sources && !named.contains(&"source") {
+            named.push("source");
+        }
+    }
+    Some(Value::Arr(named.into_iter().map(Value::from).collect()))
 }
 
 /// Debian's initramfs-tools' tool, which other generators' packages put
@@ -1655,10 +1974,13 @@ fn with_solus_kernels(
 /// `TREE_ESP_DIR`, at theirs), which join it the same way after them; `zfs_tools` is storage.zfs.tools, whose boot
 /// environments boot.zfsbootmenu lists when a mounted ESP holds a
 /// `ZFSBootMenu` image (`crate::zfsbootmenu`).
+/// `PACKAGES_ERROR`: why the package list couldn't be read (`Unread`), and
+/// PACKAGES is then only what the initramfs generator is found by.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn boot_json(
     sys: &Sys,
     packages: &[Package],
+    packages_error: Option<&str>,
     esps: &[(String, String)],
     efi_boot: Value,
     mbr_codes: Vec<(String, String)>,
@@ -1674,6 +1996,8 @@ pub(crate) fn boot_json(
     // The machine's boot names (crate::arch): BOOTX64.EFI or BOOTAA64.EFI.
     let names = crate::arch::names_of(sys);
     let mut sd_boot = None;
+    // Where sd_boot was read (an unmounted ESP's: none).
+    let mut sd_boot_at: Option<String> = None;
     // (device, mount point, contents, systemd-boot's files)
     let mut read: Vec<(String, Option<String>, Value, Option<Value>)> = esps
         .iter()
@@ -1737,6 +2061,7 @@ pub(crate) fn boot_json(
             });
         }
         if sd_boot.is_none() {
+            sd_boot_at = mnt.clone().filter(|_| sd.is_some());
             sd_boot = sd;
         }
         esp_list.push(
@@ -1752,6 +2077,7 @@ pub(crate) fn boot_json(
         // Not on ostree: those are ostree's own entries, which GRUB's
         // blscfg reads (boot.ostree.entries).
         sd_boot = systemd_boot_json(sys, "/boot");
+        sd_boot_at = sd_boot.as_ref().map(|_| "/boot".to_string());
     }
     let current_file = efi_boot
         .get("boot_current")
@@ -1808,6 +2134,34 @@ pub(crate) fn boot_json(
         }
     }
     let is_ostree = ostree.is_some();
+    let initramfs = initramfs_json_esps(sys, packages, is_ostree, esps);
+    if let Some(why) = packages_error {
+        sys.warn(format!("{why}: the package list isn't recorded"));
+        if initramfs.get("generator").is_none_or(Value::is_null)
+            && initramfs.get("update_initramfs").is_none()
+        {
+            sys.warn_refused("no initramfs generator's program was found, and the package list couldn't be read: bko-holt load refuses this dump; repair the package database and dump again", None);
+        }
+    }
+    // Gentoo's: on Gentoo only, so no other system's dump changes; its
+    // bls and generic_uki (boot/gentoo_bls.rs, GF5 and GF8) only where
+    // there is one.
+    let gentoo = (is_gentoo(sys) && !is_ostree).then(|| {
+        let mut g = gentoo_json(sys, packages);
+        if let Value::Obj(go) = &mut g {
+            if let Some(b) = sd_boot_at
+                .as_deref()
+                .zip(sd_boot.as_ref())
+                .and_then(|(at, sd)| gentoo_bls::bls_json(sys, at, sd))
+            {
+                go.push(("bls".into(), b));
+            }
+            if gentoo_bls::generic_uki(sys) {
+                go.push(("generic_uki".into(), Value::from(true)));
+            }
+        }
+        g
+    });
     let mut o = Obj::new()
         .set("loader", loader)
         .set("efi", efi_boot)
@@ -1828,11 +2182,13 @@ pub(crate) fn boot_json(
             sys.read("/proc/cmdline").map(|c| cmdline_json(&c)),
         )
         .set("kernel_cmdline_file", sys.read_trim("/etc/kernel/cmdline"))
-        .set(
-            "initramfs",
-            initramfs_json_esps(sys, packages, is_ostree, esps),
-        )
-        .set("packages", pk);
+        .set("initramfs", initramfs);
+    // Not an empty list, nor null, which load's --reformat takes for one:
+    // no list, and why.
+    match packages_error {
+        Some(why) => o.put("packages_error", why),
+        None => o.put("packages", pk),
+    }
     o.put_some("ostree", ostree);
     o.put_some("refind", refind_json(sys));
     o.put_some("store", crate::store::guix_json(sys));
@@ -1850,7 +2206,40 @@ pub(crate) fn boot_json(
         o.put_some("elilo", elilo_json(sys, esps));
         o.put_some("slackware", slackware_json(sys, packages));
     }
+    o.put_some("gentoo", gentoo);
     o.build()
+}
+
+/// boot.gentoo, on Gentoo only (docs/design/gentoo-finish.md, GF1 and D4):
+/// `chost`, the CHOST most of Portage's installed packages were built for
+/// (their /var/db/pkg CHOST files; null with none), whose musl (`-linux-musl...`) load
+/// notes as untested; and `split_usr`, whether /bin is a directory rather
+/// than a link into /usr (merged-usr, the 23.0 profiles'), which load
+/// refuses.
+pub(crate) fn gentoo_json(sys: &Sys, packages: &[Package]) -> Value {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for p in packages.iter().filter(|p| !p.arch.is_empty()) {
+        match counts.iter_mut().find(|(a, _)| *a == p.arch) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((&p.arch, 1)),
+        }
+    }
+    // The most packages' CHOST; of two as many, the first seen.
+    let chost = counts
+        .iter()
+        .fold(None::<(&str, usize)>, |best, &(a, n)| match best {
+            Some((_, m)) if m >= n => best,
+            _ => Some((a, n)),
+        })
+        .map(|(a, _)| a);
+    let split_usr = match sys.readlink("/bin") {
+        Some(t) => !t.trim_start_matches('/').starts_with("usr/"),
+        None => sys.is_dir("/bin"),
+    };
+    Obj::new()
+        .set("chost", chost)
+        .set("split_usr", split_usr)
+        .build()
 }
 
 /// `AnduinOS`'s Machine Owner Key: anduinos-secureboot-toolkit makes it at
@@ -1913,6 +2302,7 @@ pub(crate) fn refind_json(sys: &Sys) -> Option<Value> {
 
 mod mkinitrd_rh;
 mod slackware;
+mod ugrd;
 pub(crate) use mkinitrd_rh::*;
 pub(crate) use slackware::*;
 
@@ -2086,6 +2476,38 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
         );
     }
 
+    /// /proc/cmdline ends in a newline; no word, picked value or raw keeps it.
+    #[test]
+    fn cmdline_trailing_newline() {
+        for end in ["\n", "\r\n"] {
+            let c = cmdline_json(&format!(
+                "BOOT_IMAGE=/vmlinuz-linux root=UUID=abc rw resume=UUID=def resume_offset=1625636{end}"
+            ));
+            let words: Vec<&str> = c
+                .get("words")
+                .and_then(Value::as_array)
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert_eq!(words.last(), Some(&"resume_offset=1625636"), "{end:?}");
+            assert!(words.iter().all(|w| !w.contains(['\n', '\r'])), "{end:?}");
+            assert_eq!(
+                c.at(&["storage", "resume_offset"]).and_then(Value::as_str),
+                Some("1625636"),
+                "{end:?}"
+            );
+            assert_eq!(
+                c.get("raw").and_then(Value::as_str),
+                Some("BOOT_IMAGE=/vmlinuz-linux root=UUID=abc rw resume=UUID=def resume_offset=1625636"),
+                "{end:?}"
+            );
+        }
+        // A bare word last: its storage value is "" (not "\n").
+        let c = cmdline_json("root=/dev/vda2 ro\n");
+        assert_eq!(c.at(&["storage", "ro"]).and_then(Value::as_str), Some(""));
+    }
+
     fn pk(names: &[&str]) -> Vec<Package> {
         names
             .iter()
@@ -2122,66 +2544,59 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
 
     #[test]
     fn offline_loader_past_a_shared_esps_other_entries() {
+        // autorewritten
         // NVRAM's first entry for the system's ESP is Windows Boot
         // Manager's: passed over for the system's own.
-        let entry = |n: u64, dev: &str, file: &str| {
-            Obj::new()
-                .set("in_boot_order", n)
-                .set("file", file)
-                .set("partition", Obj::new().set("device", dev).build())
-                .build()
-        };
-        let nv = Obj::new()
-            .set(
-                "entries",
-                vec![
-                    entry(0, "nvme0n1p1", "\\EFI\\Microsoft\\Boot\\bootmgfw.efi"),
-                    entry(1, "sdz1", "\\EFI\\stick\\BOOTX64.EFI"),
-                    entry(2, "nvme0n1p1", "\\EFI\\ubuntu\\shimx64.efi"),
-                ],
-            )
-            .build();
+        let nv = crate::json::parse(
+            r#"{"entries": [
+                {"in_boot_order": 0, "partition": {"device": "nvme0n1p1"},
+                 "file": "\\EFI\\Microsoft\\Boot\\bootmgfw.efi"},
+                {"in_boot_order": 1, "partition": {"device": "sdz1"},
+                 "file": "\\EFI\\stick\\BOOTX64.EFI"},
+                {"in_boot_order": 2, "partition": {"device": "nvme0n1p1"},
+                 "file": "\\EFI\\ubuntu\\shimx64.efi"}]}"#,
+        )
+        .unwrap();
         assert_eq!(
             offline_boot_file(&nv, &["nvme0n1p1".into()]).as_deref(),
             Some("\\EFI\\ubuntu\\shimx64.efi")
         );
+        let packages = pk(&["grub-efi-amd64-signed", "shim-signed"]);
+        let grub_via_shim = |offline: bool, current_file: Option<&str>, esp_files: &[&str]| {
+            let v = detect_loader(&Evidence {
+                uefi: true,
+                current_file: current_file.map(str::to_string),
+                loader_info: None,
+                shim_variables: false,
+                mbr_codes: vec![],
+                packages: &packages,
+                esp_files: esp_files.iter().map(ToString::to_string).collect(),
+                fallback_copy_of: None,
+                zbm_images: vec![],
+                offline,
+            });
+            assert_eq!(v.get_str("name"), Some("grub"), "{esp_files:?}");
+            v.get_bool("via_shim")
+        };
         // An entry that names nothing known (the fallback path, not a copy
         // of shim): shim beside grubx64.efi on the ESP still tells.
-        let p = pk(&["grub-efi-amd64-signed", "shim-signed"]);
-        let ev = |offline: bool| Evidence {
-            uefi: true,
-            current_file: Some("\\EFI\\BOOT\\BOOTX64.EFI".into()),
-            loader_info: None,
-            shim_variables: false,
-            mbr_codes: vec![],
-            packages: &p,
-            esp_files: vec![
-                "EFI/BOOT/BOOTX64.EFI".into(),
-                "EFI/ubuntu/grubx64.efi".into(),
-                "EFI/ubuntu/shimx64.efi".into(),
-            ],
-            fallback_copy_of: None,
-            zbm_images: vec![],
-            offline,
-        };
-        let v = detect_loader(&ev(true));
-        assert_eq!(v.get("name").and_then(Value::as_str), Some("grub"));
-        assert_eq!(v.get("via_shim"), Some(&Value::Bool(true)));
-        // SUSE's shim.efi beside grubx64.efi (leap16), with no entry.
-        let mut e = ev(true);
-        e.current_file = None;
-        e.esp_files = vec![
-            "EFI/opensuse/grub.efi".into(),
-            "EFI/opensuse/grubx64.efi".into(),
-            "EFI/opensuse/shim.efi".into(),
+        let fallback = Some("\\EFI\\BOOT\\BOOTX64.EFI");
+        let ubuntu = [
+            "EFI/BOOT/BOOTX64.EFI",
+            "EFI/ubuntu/grubx64.efi",
+            "EFI/ubuntu/shimx64.efi",
         ];
-        let v = detect_loader(&e);
-        assert_eq!(v.get("via_shim"), Some(&Value::Bool(true)));
-        e.esp_files.pop();
-        assert_eq!(detect_loader(&e).get("via_shim"), Some(&Value::Bool(false)));
+        assert_eq!(grub_via_shim(true, fallback, &ubuntu), Some(true));
         // The running system: as before (its MOK variables tell).
-        let v = detect_loader(&ev(false));
-        assert_eq!(v.get("via_shim"), Some(&Value::Bool(false)));
+        assert_eq!(grub_via_shim(false, fallback, &ubuntu), Some(false));
+        // SUSE's shim.efi beside grubx64.efi (leap16), with no entry.
+        let suse = [
+            "EFI/opensuse/grub.efi",
+            "EFI/opensuse/grubx64.efi",
+            "EFI/opensuse/shim.efi",
+        ];
+        assert_eq!(grub_via_shim(true, None, &suse), Some(true));
+        assert_eq!(grub_via_shim(true, None, &suse[..2]), Some(false));
     }
 
     #[test]
@@ -2698,6 +3113,445 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
         assert_eq!(files.len(), 11);
     }
 
+    /// esp_inventory's walk before list A item 13 (the cap checked only
+    /// where a directory's walk starts, EFI/BOOT before EFI/refind), kept
+    /// here to hold the new one to it: its paths and sizes.
+    fn old_esp_inventory(sys: &Sys, mount: &str) -> Vec<(String, u64)> {
+        let mut files: Vec<(String, u64)> = Vec::new();
+        fn walk(sys: &Sys, base: &str, rel: &str, depth: usize, out: &mut Vec<(String, u64)>) {
+            if depth > 4 || out.len() >= 500 {
+                return;
+            }
+            for e in sys.list(&format!("{base}/{rel}")) {
+                let r = format!("{rel}/{e}");
+                let p = format!("{base}/{r}");
+                if sys.is_dir(&p) {
+                    walk(sys, base, &r, depth + 1, out);
+                } else if let Some(sz) = sys.file_size(&p) {
+                    out.push((r, sz));
+                }
+            }
+        }
+        for top in sys.list(mount) {
+            if top.eq_ignore_ascii_case("EFI") || top.eq_ignore_ascii_case("loader") {
+                walk(sys, mount, &top, 0, &mut files);
+            }
+        }
+        let entries = format!("{mount}/loader/entries");
+        for f in sys.list(&entries).into_iter().filter(|f| f.ends_with(".conf")) {
+            for l in sys.read(&format!("{entries}/{f}")).unwrap_or_default().lines() {
+                let mut w = l.split_whitespace();
+                let (Some("linux" | "initrd"), Some(p)) = (w.next(), w.next()) else {
+                    continue;
+                };
+                let r = p.trim_start_matches('/').to_string();
+                if !r.contains('/')
+                    || r.split('/').any(|c| c.is_empty() || c == "..")
+                    || files.iter().any(|(x, _)| x.eq_ignore_ascii_case(&r))
+                    || files.len() >= 500
+                {
+                    continue;
+                }
+                if let Some(sz) = sys.file_size(&format!("{mount}/{r}")) {
+                    files.push((r, sz));
+                }
+            }
+        }
+        files
+    }
+
+    /// The paths and sizes of an inventory.
+    fn inv_files(inv: &Value) -> Vec<(String, u64)> {
+        inv.get("files")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .map(|f| {
+                (
+                    f.get("path").and_then(Value::as_str).unwrap().to_string(),
+                    f.get("size").and_then(Value::as_u64).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// A rEFInd ESP as PikaOS installs it (rEFInd in EFI/refind and again
+    /// in EFI/BOOT, an ext4 driver in each drivers_x64), with N theme icons
+    /// in EFI/BOOT/THEME/icons.
+    fn refind_esp(t: &Tree, theme: &str, n: usize) {
+        for d in ["/esp/EFI/BOOT", "/esp/EFI/refind"] {
+            t.file(&format!("{d}/refind.conf"), "timeout 5\n")
+                .file(&format!("{d}/drivers_x64/ext4_x64.efi"), vec![4u8; 40])
+                .file(&format!("{d}/icons/os_linux.png"), "p")
+                .file(&format!("{d}/keys/refind.cer"), "c");
+        }
+        t.file("/esp/EFI/BOOT/BOOTX64.EFI", vec![1u8; 30])
+            .file("/esp/EFI/refind/refind_x64.efi", vec![1u8; 30]);
+        for i in 0..n {
+            t.file(&format!("/esp/EFI/BOOT/{theme}/icons/os_{i:04}.png"), "i");
+        }
+    }
+
+    /// Under the cap (list A item 13), the inventory is the one the old
+    /// walk made, in its order, with no `truncated` or `truncated_drivers`:
+    /// stock PikaOS (its ESP close to the cap), an entry's kernels outside
+    /// EFI/ and loader/.  At the cap itself, `truncated` false.
+    #[test]
+    fn esp_inventory_under_the_cap_is_unchanged() {
+        let shapes: [(&str, usize); 3] = [("themes/a", 10), ("themes/a", 486), ("0big", 485)];
+        for (theme, n) in shapes {
+            let t = Tree::new("esp-cap-under");
+            refind_esp(&t, theme, n);
+            t.file("/esp/loader/entries/a.conf", "linux /k/vmlinuz\ninitrd /k/initrd\n")
+                .file("/esp/k/vmlinuz", vec![9u8; 12])
+                .file("/esp/k/initrd", vec![8u8; 13]);
+            let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+            let inv = esp_inventory(&s, "/esp");
+            let old = old_esp_inventory(&s, "/esp");
+            assert!(old.len() <= ESP_INVENTORY_CAP, "{theme} {n}: {}", old.len());
+            assert_eq!(inv_files(&inv), old, "{theme} {n}");
+            // The same keys as before: no `truncated` under 500 files.
+            let keys: Vec<&str> = match &inv {
+                Value::Obj(o) => o.iter().map(|(k, _)| k.as_str()).collect(),
+                _ => vec![],
+            };
+            assert_eq!(keys, ["files", "debian_grub_stub"], "{theme} {n}");
+            // The same_as and debian_grub_stub fields as before.
+            let f = inv.get("files").and_then(Value::as_array).unwrap();
+            let boot = f
+                .iter()
+                .find(|x| x.get("path").and_then(Value::as_str) == Some("EFI/BOOT/BOOTX64.EFI"))
+                .unwrap();
+            assert_eq!(
+                boot.get("same_as").and_then(Value::as_str),
+                Some("EFI/refind/refind_x64.efi")
+            );
+            assert!(inv.get("debian_grub_stub").is_some_and(Value::is_null));
+        }
+        // 500 files exactly (10 + 490): all of them, not truncated.
+        let t = Tree::new("esp-cap-500");
+        refind_esp(&t, "themes/a", 490);
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+        let inv = esp_inventory(&s, "/esp");
+        assert_eq!(inv_files(&inv), old_esp_inventory(&s, "/esp"));
+        assert_eq!(inv_files(&inv).len(), ESP_INVENTORY_CAP);
+        assert_eq!(inv.get("truncated").and_then(Value::as_bool), Some(false));
+        assert!(inv.get("truncated_drivers").is_none());
+    }
+
+    /// Over the cap (list A item 13, the audit's D1 and D2 shapes): a large
+    /// theme in EFI/BOOT, walked first, filled the old list, which then
+    /// left out EFI/refind (and, with the theme named to sort first,
+    /// EFI/BOOT's drivers too) without a word.  Now every drivers_x64 file
+    /// and loader entry is listed on top of the old list, which is kept
+    /// whole (the D2 VM run: a list of 500 cut from the theme's icons lost
+    /// EFI/BOOT/refind.conf and BOOTX64.EFI, and the loader detection with
+    /// them), in walk order, `truncated` true and no drivers directory cut.
+    #[test]
+    fn esp_inventory_over_the_cap_lists_the_drivers_first() {
+        // D1: themes/big in EFI/BOOT (after drivers_x64). D2: a btrfs
+        // driver in EFI/refind only. D2b: the theme ahead of drivers_x64.
+        for (theme, btrfs_in_refind) in [("themes/big", false), ("themes/big", true), ("0big", false)] {
+            let t = Tree::new("esp-cap-over");
+            refind_esp(&t, theme, 900);
+            if btrfs_in_refind {
+                t.file("/esp/EFI/refind/drivers_x64/btrfs_x64.efi", vec![5u8; 50]);
+            }
+            t.file("/esp/loader/entries/a.conf", "linux /k/vmlinuz\n")
+                .file("/esp/k/vmlinuz", vec![9u8; 12]);
+            let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+            let old = old_esp_inventory(&s, "/esp");
+            let old_drivers: Vec<&str> = old
+                .iter()
+                .map(|(p, _)| p.as_str())
+                .filter(|p| p.contains("/drivers_x64/"))
+                .collect();
+            assert!(!old_drivers.contains(&"EFI/refind/drivers_x64/ext4_x64.efi"));
+            assert_eq!(old_drivers.is_empty(), theme == "0big", "{old_drivers:?}");
+            let inv = esp_inventory(&s, "/esp");
+            let files = inv_files(&inv);
+            let paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+            // Every file the old walk listed, and the priority ones it missed.
+            for o in &old {
+                assert!(files.contains(o), "{theme}: {} of the old list left out", o.0);
+            }
+            let added: Vec<&str> = paths
+                .iter()
+                .copied()
+                .filter(|p| !old.iter().any(|(o, _)| o == p))
+                .collect();
+            assert!(
+                added.iter().all(|p| p.contains("/drivers_x64/")
+                    || p.starts_with("loader/entries/")
+                    || *p == "k/vmlinuz"),
+                "{theme}: {added:?}"
+            );
+            for want in ["EFI/BOOT/refind.conf", "EFI/BOOT/BOOTX64.EFI"] {
+                assert!(paths.contains(&want), "{theme}: {want} not listed");
+            }
+            assert_eq!(inv.get("truncated").and_then(Value::as_bool), Some(true));
+            assert_eq!(
+                inv.get("truncated_drivers")
+                    .and_then(Value::as_array)
+                    .map(Vec::len),
+                Some(0)
+            );
+            for want in [
+                "EFI/BOOT/drivers_x64/ext4_x64.efi",
+                "EFI/refind/drivers_x64/ext4_x64.efi",
+                "loader/entries/a.conf",
+                "k/vmlinuz",
+            ] {
+                assert!(paths.contains(&want), "{theme}: {want} not listed");
+            }
+            assert_eq!(
+                paths.contains(&"EFI/refind/drivers_x64/btrfs_x64.efi"),
+                btrfs_in_refind
+            );
+            // In walk order: the full walk's order, with files left out.
+            let mut it = paths.iter();
+            let mut walked: Vec<String> = Vec::new();
+            fn all(sys: &Sys, base: &str, rel: &str, out: &mut Vec<String>) {
+                for e in sys.list(&format!("{base}/{rel}")) {
+                    let r = format!("{rel}/{e}");
+                    if sys.is_dir(&format!("{base}/{r}")) {
+                        all(sys, base, &r, out);
+                    } else {
+                        out.push(r);
+                    }
+                }
+            }
+            all(&s, "/esp", "EFI", &mut walked);
+            all(&s, "/esp", "loader", &mut walked);
+            walked.push("k/vmlinuz".into());
+            let mut next = it.next();
+            for w in &walked {
+                if next.is_some_and(|p| *p == w) {
+                    next = it.next();
+                }
+            }
+            assert!(next.is_none(), "{theme}: not in walk order at {next:?}");
+            // EFI/refind's rEFInd itself, past the old list, is left out.
+            assert!(!paths.contains(&"EFI/refind/refind_x64.efi"), "{theme}");
+        }
+    }
+
+    /// The ESP's own kernels past the old list (vmlinuz*, EFI/Linux/'s
+    /// unified images) are listed on top of it too: load's `--reformat`
+    /// check notes them where a cut list with only the drivers listed
+    /// would have refused (a large theme in EFI/BOOT ahead of EFI/Linux).
+    #[test]
+    fn esp_inventory_over_the_cap_lists_the_esps_kernels() {
+        let t = Tree::new("esp-cap-kernels");
+        refind_esp(&t, "0big", 900);
+        t.file("/esp/EFI/Linux/arch-linux.efi", vec![7u8; 20])
+            .file("/esp/EFI/zz/vmlinuz-6.1", vec![6u8; 20])
+            .file("/esp/EFI/zz/other.png", "o");
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+        let old = old_esp_inventory(&s, "/esp");
+        assert!(!old.iter().any(|(p, _)| p.starts_with("EFI/Linux/")));
+        let inv = esp_inventory(&s, "/esp");
+        let paths: Vec<String> = inv_files(&inv).into_iter().map(|(p, _)| p).collect();
+        for want in ["EFI/Linux/arch-linux.efi", "EFI/zz/vmlinuz-6.1"] {
+            assert!(paths.iter().any(|p| p == want), "{want} not listed");
+        }
+        assert!(!paths.iter().any(|p| p == "EFI/zz/other.png"));
+        assert!(is_esp_kernel("EFI/BOOT/VMLINUZ.EFI") && is_esp_kernel("EFI/Linux/a/b.efi"));
+        assert!(!is_esp_kernel("EFI/LinuxX/a.efi") && !is_esp_kernel("EFI/refind/refind_x64.efi"));
+    }
+
+    /// A drivers directory itself cut (list A item 13): one past the old
+    /// walk with more files than the cap, and one deeper than the walk
+    /// goes, are named in `truncated_drivers`; a deeper directory of other
+    /// files makes the list `truncated` without one, and leaves the files as
+    /// they were.  One the old walk started is listed whole, as it was, and
+    /// a list that leaves nothing out says `truncated` false.
+    #[test]
+    fn esp_inventory_names_the_drivers_directories_it_cuts() {
+        let t = Tree::new("esp-cap-drivers");
+        for i in 0..520 {
+            t.file(&format!("/esp/EFI/refind/drivers_x64/d{i:03}_x64.efi"), vec![1u8; i + 1]);
+        }
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+        let inv = esp_inventory(&s, "/esp");
+        assert_eq!(inv_files(&inv), old_esp_inventory(&s, "/esp"));
+        assert_eq!(inv_files(&inv).len(), 520);
+        assert_eq!(inv.get("truncated").and_then(Value::as_bool), Some(false));
+        assert!(inv.get("truncated_drivers").is_none());
+        // Behind a theme the old walk listed first: 500 of the drivers.
+        for i in 0..600 {
+            t.file(&format!("/esp/EFI/BOOT/0big/i{i:03}.png"), "i");
+        }
+        let inv = esp_inventory(&s, "/esp");
+        let files = inv_files(&inv);
+        assert_eq!(files.len(), 600 + ESP_INVENTORY_CAP);
+        assert!(files.iter().any(|(p, _)| p == "EFI/refind/drivers_x64/d499_x64.efi"));
+        assert!(!files.iter().any(|(p, _)| p == "EFI/refind/drivers_x64/d500_x64.efi"));
+        assert_eq!(inv.get("truncated").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            inv.at(&["truncated_drivers", "0"]).and_then(Value::as_str),
+            Some("EFI/refind/drivers_x64")
+        );
+
+        let t = Tree::new("esp-cap-deep");
+        t.file("/esp/EFI/a/b/c/d/x.efi", "x")
+            .file("/esp/EFI/a/b/c/d/e/f.png", "f");
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+        let inv = esp_inventory(&s, "/esp");
+        assert_eq!(inv_files(&inv), old_esp_inventory(&s, "/esp"));
+        assert_eq!(inv.get("truncated").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            inv.get("truncated_drivers").and_then(Value::as_array).map(Vec::len),
+            Some(0)
+        );
+        t.file("/esp/EFI/a/b/c/d/drivers_x64/ext4_x64.efi", "e");
+        let inv = esp_inventory(&s, "/esp");
+        assert_eq!(
+            inv.at(&["truncated_drivers", "0"]).and_then(Value::as_str),
+            Some("EFI/a/b/c/d/drivers_x64")
+        );
+        // An empty directory down there cuts nothing.
+        let t = Tree::new("esp-cap-deep-empty");
+        t.file("/esp/EFI/a/b/c/d/x.efi", "x").dir("/esp/EFI/a/b/c/d/e");
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+        let inv = esp_inventory(&s, "/esp");
+        assert!(inv.get("truncated").is_none());
+    }
+
+    /// MODULES (and COMPRESS) as mkinitramfs has them: initramfs.conf,
+    /// then /usr/share's conf.d (one /etc's names masks it, by `[ -e ]`:
+    /// not a dangling link), then /etc's, then conf-hooks.d, in name
+    /// order, the last assignment winning; a conf.d file overrides
+    /// initramfs.conf both ways (dep to most, most to dep), a name
+    /// mkinitramfs skips (`.dpkg-old`, a leading dot or `~`) or a
+    /// directory doesn't.  The same through ostree's running /etc.
+    #[test]
+    fn initramfs_tools_conf_d_overrides() {
+        let modules = |files: &[(&str, &str)]| {
+            let t = Tree::new("itconf");
+            t.file(
+                "/etc/initramfs-tools/initramfs.conf",
+                "MODULES=dep\nCOMPRESS=zstd\n",
+            );
+            for (f, c) in files {
+                t.file(f, c);
+            }
+            let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+            let i = initramfs_json(&s, &pk(&["initramfs-tools"]), false);
+            (
+                i.get("modules").and_then(Value::as_str).map(str::to_string),
+                i.get("compress").and_then(Value::as_str).map(str::to_string),
+            )
+        };
+        let m = |x: &str, c: &str| (Some(x.to_string()), Some(c.to_string()));
+        assert_eq!(modules(&[]), m("dep", "zstd"));
+        let most = "/etc/initramfs-tools/conf.d/modules";
+        assert_eq!(modules(&[(most, "MODULES=most\n")]), m("most", "zstd"));
+        // Later in name order wins; a file's own last assignment too.
+        assert_eq!(
+            modules(&[
+                ("/etc/initramfs-tools/conf.d/10a", "MODULES=most\n"),
+                ("/etc/initramfs-tools/conf.d/20b", "MODULES=list\nMODULES=dep\nCOMPRESS=gzip\n"),
+            ]),
+            m("dep", "gzip")
+        );
+        assert_eq!(
+            modules(&[
+                ("/etc/initramfs-tools/conf.d/20b", "MODULES=dep\n"),
+                ("/etc/initramfs-tools/conf.d/10a", "MODULES=most\n"),
+            ]),
+            m("dep", "zstd")
+        );
+        // Skipped as mkinitramfs skips them.
+        for f in [
+            "/etc/initramfs-tools/conf.d/x.dpkg-old",
+            "/etc/initramfs-tools/conf.d/.hidden",
+            "/etc/initramfs-tools/conf.d/x~",
+            "/etc/initramfs-tools/conf.d/dir/f",
+        ] {
+            assert_eq!(modules(&[(f, "MODULES=most\n")]), m("dep", "zstd"), "{f}");
+        }
+        // /usr/share's, before /etc's, and masked by an /etc file of its name.
+        let share = "/usr/share/initramfs-tools/conf.d/";
+        assert_eq!(
+            modules(&[(&format!("{share}zz"), "MODULES=most\n")]),
+            m("most", "zstd")
+        );
+        assert_eq!(
+            modules(&[
+                (&format!("{share}zz"), "MODULES=most\n"),
+                ("/etc/initramfs-tools/conf.d/aa", "MODULES=dep\n"),
+            ]),
+            m("dep", "zstd")
+        );
+        assert_eq!(
+            modules(&[
+                (&format!("{share}zz"), "MODULES=most\n"),
+                ("/etc/initramfs-tools/conf.d/zz", "COMPRESS=lz4\n"),
+            ]),
+            m("dep", "lz4")
+        );
+        // conf-hooks.d (any name but a dot's, not a directory), after
+        // /etc's conf.d, in name order.
+        let hooks = "/usr/share/initramfs-tools/conf-hooks.d/";
+        assert_eq!(
+            modules(&[
+                ("/etc/initramfs-tools/conf.d/zz", "MODULES=most\nCOMPRESS=lz4\n"),
+                (&format!("{hooks}a~"), "MODULES=list\n"),
+                (&format!("{hooks}b.dpkg-old"), "COMPRESS=xz\n"),
+            ]),
+            m("list", "xz")
+        );
+        for f in [format!("{hooks}.hidden"), format!("{hooks}dir/f")] {
+            assert_eq!(modules(&[(&f, "MODULES=most\n")]), m("dep", "zstd"), "{f}");
+        }
+        // The name filter, as `maybe_add_conf`'s two greps have it.
+        for (n, want) in [
+            ("modules", true),
+            ("10-a_b.c", true),
+            ("a\\b", true),
+            ("x.dpkg-old", false),
+            ("x~", false),
+            ("_x", false),
+            (".x", false),
+            ("a b", false),
+            ("", false),
+            ("é", false),
+            ("bad~\ngood", true),
+            ("a.dpkg-x\nb.dpkg-y", false),
+        ] {
+            assert_eq!(initramfs_conf_name_taken(n), want, "{n:?}");
+        }
+        // Existence follows links, as `[ -e ]`: a dangling link in /etc
+        // masks nothing and is sourced as nothing; a link to a file is read.
+        let t = Tree::new("itconf-links");
+        t.file("/etc/initramfs-tools/initramfs.conf", "MODULES=dep\n")
+            .file("/usr/share/initramfs-tools/conf.d/m", "MODULES=most\n")
+            .file("/usr/share/initramfs-tools/conf.d/l", "COMPRESS=lz4\n")
+            .file("/x/c", "COMPRESS=gzip\n");
+        t.symlink("/etc/initramfs-tools/conf.d/m", "nowhere");
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+        let i = initramfs_json(&s, &pk(&["initramfs-tools"]), false);
+        assert_eq!(
+            (i.get("modules").and_then(Value::as_str), i.get("compress").and_then(Value::as_str)),
+            (Some("most"), Some("lz4"))
+        );
+        t.symlink("/etc/initramfs-tools/conf.d/z", &t.p("/x/c").to_string_lossy());
+        let i = initramfs_json(&s, &pk(&["initramfs-tools"]), false);
+        assert_eq!(i.get("compress").and_then(Value::as_str), Some("gzip"));
+        // And most to dep.
+        let t = Tree::new("itconf-most");
+        t.file("/etc/initramfs-tools/initramfs.conf", "MODULES=most\n")
+            .file("/etc/initramfs-tools/conf.d/dep", "MODULES=dep\n");
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+        assert_eq!(
+            initramfs_json(&s, &pk(&["initramfs-tools"]), true)
+                .get("modules")
+                .and_then(Value::as_str),
+            Some("dep")
+        );
+    }
+
     #[test]
     fn kernels_and_initramfs() {
         let t = Tree::new("kernels");
@@ -2829,7 +3683,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             .file("/boot/initramfs-lts", vec![0u8; 7])
             .file("/lib/apk/db/installed", apk);
         let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
-        assert_eq!(installed_packages(&s).len(), 2);
+        assert_eq!(installed_packages(&s).unwrap().len(), 2);
         let k = kernels_json(&s, None);
         let list = k.get("installed").unwrap().as_array().unwrap();
         assert_eq!(list.len(), 1);
@@ -2933,6 +3787,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
         let b = boot_json(
             &s,
             &p,
+            None,
             &[],
             Value::Null,
             vec![],
@@ -2947,6 +3802,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
         let b = boot_json(
             &s,
             &p,
+            None,
             &[],
             Value::Null,
             vec![],
@@ -2988,7 +3844,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             )
             .file("/proc/sys/kernel/osrelease", format!("{v}\n"));
         let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
-        let p = installed_packages(&s);
+        let p = installed_packages(&s).unwrap();
         let names: Vec<&str> = p.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(
             names,
@@ -2997,6 +3853,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
         let b = boot_json(
             &s,
             &p,
+            None,
             &[],
             Value::Null,
             vec![("vda".into(), "grub2".into())],

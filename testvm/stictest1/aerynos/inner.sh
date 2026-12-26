@@ -201,10 +201,13 @@ asuser $RUSTIC -r $N/repo-u --no-progress --no-cache init >/dev/null 2>&1; asuse
 asuser $RUSTIC -r $N/repo-u --no-progress --no-cache restore --numeric-id latest:$N/src $N/dst-u > $C/nr-u.out 2>&1; e=$?
 dump $N/dst-r > $C/nr-r.dump; dump $N/dst-u > $C/nr-u.dump
 nro() { sed 's/|ro=[NI]*|/|ro=|/' "$1"; }  # N/I are f2fs's own state (judge.py keeps them apart too)
-x=$(diff <(nro $C/nr-src.dump) <(nro $C/nr-r.dump) | grep -c '^>'); y=$(diff <(nro $C/nr-src.dump) <(nro $C/nr-u.dump) | grep -c '^>')
+differ() {  # A B: how many lines differ, on either side (a path that's gone is only in A); "?" if diff can't say
+    local d; d=$(diff "$1" "$2"); if [ $? -le 1 ]; then grep -c '^[<>]' <<<"$d"; else echo '?'; fi
+}
+x=$(differ <(nro $C/nr-src.dump) <(nro $C/nr-r.dump)); y=$(differ <(nro $C/nr-src.dump) <(nro $C/nr-u.dump))
 xr=$(diff $C/nr-src.dump $C/nr-r.dump | grep -c '^>'); yr=$(diff $C/nr-src.dump $C/nr-u.dump | grep -c '^>')
 diff $C/nr-src.dump $C/nr-r.dump | head; diff $C/nr-src.dump $C/nr-u.dump | head; cat $C/nr-r.out $C/nr-u.out | grep -i "warn\|error" | head
-if [ $a$b$c$e = 0000 ] && [ $x = 0 ] && [ $y = 0 ]; then R "Non-root backup and restore (uid 4321, no name)" PASS "both tools exit 0, restored trees identical (user xattr, setgid dir, hard link, holes, fifo) but for f2fs inline data N ($xr/$yr lines)"
+if [ $a$b$c$e = 0000 ] && [ -s $C/nr-src.dump ] && [ "$x" = 0 ] && [ "$y" = 0 ]; then R "Non-root backup and restore (uid 4321, no name)" PASS "both tools exit 0, restored trees identical (user xattr, setgid dir, hard link, holes, fifo) but for f2fs inline data N ($xr/$yr lines)"
 else R "Non-root backup and restore (uid 4321, no name)" FAIL "restic backup $a restore $b ($x lines differ beyond N/I, $xr raw); rustic backup $c restore $e ($y lines differ beyond N/I, $yr raw)"; fi
 for d in rr uu ru ur; do umount /t/$d 2>/dev/null; done
 sync

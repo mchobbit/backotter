@@ -23,8 +23,9 @@ body:
         ```
 
         Issues are public, so the file is redacted: hostnames, UUIDs, serial numbers, labels,
-        user names, key-file paths, MAC addresses and the machine-id become pseudonyms such as
-        `host-1` and `label2`.  It's plain text: read it before you attach it.
+        user names, key-file paths, MAC, IP and e-mail addresses, file servers and the machine-id
+        become pseudonyms such as `host-1` and `label2`.  It's plain text: read it before you
+        attach it.
   - type: dropdown
     id: doing
     attributes:

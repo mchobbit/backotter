@@ -30,7 +30,8 @@ they enter the repository; nothing found may stay.  Two parts:
                classes still count
       key     a private key (BEGIN ... PRIVATE KEY) or an SSH public key
       host     the test hosts' names, chopin, cinqcent, copland, cage, czerny,
-               choubox and bigfoot (cage as a word only); allowed in index.tsv
+               choubox (out of the farm since 2026-12-13, its name still
+               private), clementi and bigfoot (cage as a word only); allowed in index.tsv
                and README.md, and anywhere with --allow-hosts (fixtures)
 (b) Strings, with --strings FILE (JSON lines {"k": KIND, "v": VALUE}, made by
     `leakscan.py strings` on each host and never moved off it) and --git-email
@@ -83,7 +84,9 @@ import re
 import subprocess
 import sys
 
-HOSTS = ("chopin", "cinqcent", "copland", "cage", "czerny", "choubox", "bigfoot")   # t2lib.KNOWN_HOSTS (this runs on its own too)
+# Every row of testvm/hosts.json, the reserved ones too: a host out of the farm (choubox) is
+# still a private name.  (By hand: this runs on its own too.)
+HOSTS = ("chopin", "cinqcent", "copland", "cage", "czerny", "choubox", "clementi", "bigfoot")
 # Files that may name the hosts (R6.3): the corpus's index and README.
 HOST_NAMES_OK = ("index.tsv", "README.md")
 SKIP_DIRS = ("__pycache__",)

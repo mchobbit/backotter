@@ -1,6 +1,8 @@
 // ---- Ubuntu Core 24 -------------------------------------------------------
 
-use super::{LINUX, MIB, arr, efi_load_option, ext4_with, luks_lvm_tree, put, run, s, u};
+use super::{
+    LINUX, MIB, arr, efi_load_option, ext4_with, luks_lvm_tree, put, run, s, u, without_sizes,
+};
 use crate::bootcode::samples as grub;
 use crate::json::Value;
 use crate::parttable::build::{GptSpec, write_gpt};
@@ -26,7 +28,7 @@ const UC_SEED_PARTUUID: &str = "954a6c14-611b-4b9f-a025-0c0dcd9ac146";
 /// 20240603 on pc-kernel 1803, and bko-20261114 on 3908), one kernel,
 /// hello at two revisions.  FDE: ubuntu-save and ubuntu-data are LUKS2
 /// (ubuntu-save-enc, ubuntu-data-enc) opened as dm-1 and dm-0.
-fn snapcore_tree(fde: bool) -> Tree {
+pub(super) fn snapcore_tree(fde: bool) -> Tree {
     use crate::efi::GLOBAL;
     let t = Tree::new(if fde { "scn-uc24-fde" } else { "scn-uc24" });
     let mut img = vec![0u8; 96 * MIB];
@@ -332,7 +334,7 @@ struct SnapcoreRunner {
 impl crate::sys::Runner for SnapcoreRunner {
     fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
         if prog == "cryptsetup" && args.first() == Some(&"luksHeaderBackup") {
-            let dev = std::fs::read(self.root.join(args[1].trim_start_matches('/'))).ok()?;
+            let dev = std::fs::read(crate::lukscopy::given(&self.root, args[1])).ok()?;
             std::fs::write(
                 self.root.join(args[3].trim_start_matches('/')),
                 &dev[..dev.len().min(2 * 16384 + 16_744_448)],
@@ -347,9 +349,14 @@ impl crate::sys::Runner for SnapcoreRunner {
     }
 }
 
-fn snapcore_sys(t: &Tree, changes: &str) -> Sys {
+pub(super) fn snapcore_sys(t: &Tree, changes: &str) -> Sys {
+    snapcore_sys_with(t, changes, FakeRunner::default())
+}
+
+/// The same, where the commands that MORE has answers for give those.
+pub(super) fn snapcore_sys_with(t: &Tree, changes: &str, more: FakeRunner) -> Sys {
     let base = "/run/mnt/data/system-data/var/lib/snapd/snaps/core24_2307.snap";
-    let inner = FakeRunner::default()
+    let inner = more
         .with(&format!("unsquashfs -cat {base} usr/lib/os-release"), crate::osrel::tests::UBUNTU_CORE)
         .with("snap changes", &format!("ID   Status  Spawn               Ready               Summary\n1    Done    today at 12:30 UTC  today at 12:31 UTC  Initialize system state\n{changes}"));
     Sys::new(
@@ -363,7 +370,7 @@ fn snapcore_sys(t: &Tree, changes: &str) -> Sys {
 }
 
 /// `run`, through SYS (its runner a `SnapcoreRunner`).
-fn snapcore_run(sys: &Sys) -> Value {
+pub(super) fn snapcore_run(sys: &Sys) -> Value {
     let os = crate::osrel::read(sys);
     crate::osrel::check_supported(os.as_ref()).unwrap();
     let v = crate::report::build(sys, os.as_ref(), "2026-11-14T00:00:00Z");
@@ -374,7 +381,7 @@ fn snapcore_run(sys: &Sys) -> Value {
     if let Err(e) = crate::bugreport::check_plan(&v.pretty()) {
         panic!("redaction: {e}");
     }
-    v
+    without_sizes(v)
 }
 
 fn snapcore_plan(v: &Value, extra: &[&str]) -> crate::load::commands::Built {
@@ -620,6 +627,7 @@ fn snapcore_guest() {
     }
     assert!(!m.contains("/mnt/bko-target\n"), "{m}");
     let bt = text(Stage::Boot);
+    crate::load::commands::assert_atimes_by_bash(&bt);
     // The atimes of the tree under run/mnt are listed, and put back.
     for st in [Stage::Restore, Stage::Boot] {
         let x = text(st);
@@ -654,7 +662,7 @@ fn snapcore_guest() {
     let log = pos(
         " log-copy /mnt/bko-target/run/mnt/data/system-data /mnt/bko-target/run/mnt/data/system-data/var/log/bko-holt\n",
     );
-    let back = pos("atimes.after");
+    let back = pos("atimes-back");
     assert!(check < areas && areas < log && log < back, "{bt}");
     // --new-machine is for FDE; --new-uuids isn't restored.
     assert!(
@@ -676,6 +684,25 @@ fn snapcore_guest() {
             .problems
             .iter()
             .any(|p| p == "--new-machine is for an encrypted Ubuntu Core; this layout isn't one")
+    );
+}
+
+/// pc-core.img written anew (a gadget's update) since another dump in this
+/// boot: BIOS Boot is read through its own node, as it is now, not through
+/// the whole disk's, whose cache (vda here) the mounted ones have kept.
+#[test]
+fn snapcore_reads_bios_boot_as_it_is_now() {
+    let t = snapcore_tree(false);
+    let mut now = std::fs::read(t.p("/dev/vda1")).unwrap();
+    now[2047] = 0xa5;
+    t.file("/dev/vda1", &now);
+    let v = snapcore_run(&snapcore_sys(&t, ""));
+    assert_eq!(
+        s(
+            &v,
+            &["boot", "snapcore", "boot_areas", "bios_boot", "sha256"]
+        ),
+        crate::bytes::sha256_hex(&now[..2048])
     );
 }
 
@@ -774,20 +801,21 @@ fn snapcore_fde_guest() {
             .starts_with("vda5: its kept LUKS2 header's data segment needs 1000016777215 bytes")),
         "{p:?}"
     );
-    // ext-audit 011: an offset and size past 2^64 bytes is the most
-    // there is, still too big, not wrapped round to a small need.
+    // ext-audit 011: an offset and size past 2^64 bytes is not wrapped
+    // round to a small need: a size no device has refuses the layout
+    // (layout.rs `impossible_size`).
     let huge = crate::json::parse(&v.compact().replace(
         "\"size\":\"dynamic\"",
         &format!("\"size\":\"{}\"", u64::MAX),
     ))
     .unwrap();
-    let p = snapcore_plan(&huge, &kf).problems;
+    let e = crate::load::layout::Layout::from_json(huge).err().unwrap_or_default();
     assert!(
-        p.iter().any(|x| x.starts_with(&format!(
-            "vda5: its kept LUKS2 header's data segment needs {} bytes",
+        e.starts_with(&format!(
+            "vda4: the layout gives size \"{}\", more than any device has",
             u64::MAX
-        ))),
-        "{p:?}"
+        )),
+        "{e}"
     );
     let text = |b: &crate::load::commands::Built, st: Stage| {
         b.stage(st).iter().map(Cmd::shell).collect::<String>()
@@ -808,6 +836,17 @@ fn snapcore_fde_guest() {
         ),
     ] {
         assert!(asm.contains(&l), "{l}: {asm}");
+    }
+    // Each container's ends are zeroed before its header is written back
+    // (load/commands.rs, kept_wipe): nothing of the old contents is there at
+    // its first open.
+    for d in ["/dev/vdb4", "/dev/vdb5"] {
+        let at = |w: String| asm.find(&w).unwrap_or_else(|| panic!("no {w}: {asm}"));
+        let (w, z) = (at(format!("wipefs --all {d}\n")), at(format!("d={d}; o=")));
+        assert!(
+            w < z && z < at(format!("luksHeaderRestore --batch-mode {d} ")),
+            "{asm}"
+        );
     }
     let cmds: String = asm
         .lines()
@@ -905,6 +944,81 @@ fn snapcore_fde_guest() {
             .iter()
             .any(|c| c.argv.get(1).is_some_and(|a| a == "luksFormat")),
         "the generic path, refused by the problem above"
+    );
+}
+
+/// snapd's state.json there but not JSON: the snaps are read from their
+/// files alone, and the dump says so.
+#[test]
+fn snapcore_unreadable_state_is_warned_of() {
+    let t = snapcore_tree(false);
+    let f = "/run/mnt/data/system-data/var/lib/snapd/state.json";
+    t.file(f, "{\"data\": {\"snaps\"");
+    let v = snapcore_run(&snapcore_sys(&t, ""));
+    let w = arr(&v, &["warnings"]);
+    assert_eq!(w.len(), 1, "{w:?}");
+    let text = w[0].as_str().unwrap();
+    assert!(
+        text.contains("state.json") && text.contains("at byte 17"),
+        "{text}"
+    );
+    assert_eq!(crate::snapcore::refusal(&v), None);
+}
+
+/// A bad sector in BIOS Boot (here past the end of the disk's image cut
+/// short): no boot areas, why, and a warning.
+#[test]
+fn snapcore_boot_areas_read_short_are_said() {
+    let t = snapcore_tree(false);
+    let img = std::fs::read(t.p("/dev/vda")).unwrap();
+    t.file("/dev/vda", &img[..2050 * 512])
+        .file("/dev/vda1", &img[2048 * 512..2050 * 512]);
+    let v = snapcore_run(&snapcore_sys(&t, ""));
+    let sc = v.at(&["boot", "snapcore"]).unwrap();
+    assert_eq!(sc.get("boot_areas"), Some(&Value::Null));
+    assert_eq!(
+        s(sc, &["boot_areas_error"]),
+        "reading stopped at byte 1024 of 1048576"
+    );
+    let w: Vec<&str> = arr(&v, &["warnings"])
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|w| w.starts_with("Ubuntu Core: the dump has no copy of vda's boot areas"))
+        .collect();
+    assert_eq!(w.len(), 1, "{:?}", v.get("warnings"));
+}
+
+/// Whether a refresh is under way, where that can't be told: a `snap
+/// changes` without an answer and a run grubenv that can't be read are
+/// warnings, not "none"; a grubenv that isn't there is nothing to say.
+#[test]
+fn snapcore_a_refresh_that_cant_be_told_is_said() {
+    let grubenv = "/run/mnt/ubuntu-boot/EFI/ubuntu/grubenv";
+    let said = |t: &Tree, inner: FakeRunner| -> Vec<String> {
+        let base = "/run/mnt/data/system-data/var/lib/snapd/snaps/core24_2307.snap";
+        let inner = inner.with(
+            &format!("unsquashfs -cat {base} usr/lib/os-release"),
+            crate::osrel::tests::UBUNTU_CORE,
+        );
+        let root = t.root().to_path_buf();
+        let v = snapcore_run(&Sys::new(t.root(), Box::new(SnapcoreRunner { inner, root }), true));
+        assert_eq!(crate::snapcore::refusal(&v), None);
+        arr(&v, &["warnings"]).iter().filter_map(Value::as_str).map(str::to_string).collect()
+    };
+    let answers = || FakeRunner::default().with("snap changes", "");
+    let t = snapcore_tree(false);
+    let w = said(&t, FakeRunner::default());
+    assert!(w.len() == 1 && w[0].starts_with("Ubuntu Core: `snap changes` gave no answer"), "{w:?}");
+    // No changes at all is an answer.
+    assert_eq!(said(&t, answers()), Vec::<String>::new());
+    std::fs::remove_file(t.p(grubenv)).unwrap();
+    assert_eq!(said(&t, answers()), Vec::<String>::new());
+    // A directory in its place: there, and no read of it works.
+    t.dir(grubenv);
+    let w = said(&t, answers());
+    assert!(
+        w.len() == 1 && w[0].starts_with(&format!("Ubuntu Core: the run grubenv {grubenv} can't be read (")),
+        "{w:?}"
     );
 }
 
@@ -1014,4 +1128,12 @@ fn snapcore_refusals() {
     .unwrap();
     let p = snapcore_plan(&v, &[]).problems;
     assert!(p.iter().any(|x| x.starts_with("Ubuntu Core: ubuntu-seed (vda2) would be 37740032 bytes (36 MiB, 8.5 KiB smaller) instead of the gadget's 37748736 bytes")), "{p:?}");
+}
+
+/// Ubuntu Core with a directory rpm left when it was used as a tool.
+#[test]
+fn ubuntu_core_with_a_stray_rpm_database() {
+    super::stray_rpm_database(&snapcore_tree(false), |t| {
+        snapcore_run(&snapcore_sys(t, ""))
+    });
 }

@@ -25,6 +25,7 @@ KNOWN = {
     "img": ["linux", "freebsd", "netbsd", "openbsd", "dragonfly", "illumos", "haiku"],
 }
 KNOWN["holt"]["variants"]["img"] = ["debian13", "freebsd15"]
+KNOWN["holt"]["variants"]["rescue"] = ["debian13", "freebsd15"]
 
 
 def P(text):
@@ -173,6 +174,16 @@ class NewWords(unittest.TestCase):
         self.assertEqual((w.form, w.names, w.variants), ("names", ["holt:debian13+img", "holt:freebsd15+img"], []))
         w = P("HoltTest2 debian13 +img")
         self.assertEqual((w.names, w.variants), (["holt:debian13"], ["img"]))
+
+    def test_rescue_variant(self):
+        """One name, or every +rescue cell: HoltTest2All has them already."""
+        self.assertEqual(P("HoltTest2 debian13+rescue").names, ["holt:debian13+rescue"])
+        w = P("HoltTest2 +rescue")
+        self.assertEqual((w.form, w.names, w.variants), ("bare", [], ["rescue"]))
+        for text, needle in (("HoltTest2 arch+rescue", "doesn't apply"), ("HoltTest2All +rescue", "already runs every variant cell")):
+            with self.assertRaises(words.Refused) as cm:
+                P(text)
+            self.assertIn(needle, str(cm.exception))
 
     def test_refusals(self):
         def no(text, needle):

@@ -1,0 +1,11 @@
+{
+ "kind": "patch",
+ "harness": "S4a",
+ "target": "load.archiver-killed",
+ "budget_slot_min": 120,
+ "expect": {
+  "kind": "fault",
+  "program": "bko-holt load"
+ },
+ "note": "load takes any archiver exit as success: a killed archiver's restore goes on to boot and close; the judges differ (silent-wrong) or the rerun differs"
+}

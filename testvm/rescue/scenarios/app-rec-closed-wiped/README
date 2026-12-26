@@ -1,0 +1,4 @@
+Built by ../../make-disk-fixtures.py from rec-debian13-stack's recorded documents:
+app-rec-wiped's run (the secrets wiped at keys_done, then the boot stage fails), then
+closed (`--only close` from the shell).  Go on opens first, which needs md1_crypt's
+passphrase, wiped: Try again runs nothing (audit review P-1's neighbour).

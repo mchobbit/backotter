@@ -29,26 +29,27 @@ guests.  A guest passes only when every check passes.  Status is as of
 
 | Test | Systems | Guests | Status |
 |---|---|---|---|
-| 1D | Debian 13, Proxmox VE 9, TrueNAS 25.10 | `debian13`, `debian13-zfs`, `debian13-stack`, `debian13-hostile`, `debian13-4kn`, `proxmox9`, `proxmox9-mirror`, `truenas25`, `truenas25-mirror` | passes (the Proxmox guests on Chopin and Cinqcent only, 2026-11-14: `proxmox9` runs `pve6-10` Chopin and `pve6-12` Cinqcent, `proxmox9-mirror` `pve6-11` Chopin and `pve6-13` Cinqcent, the mirror's disks also booted alone; the ESPs judged by content, `judge.py esp`; docs/design/proxmox.md; the TrueNAS guests on Chopin and Cinqcent only, 2026-11-14: `truenas25` runs `tn6-8` Chopin and `tn6-7` Cinqcent, `truenas25-mirror` `tn6-6` Chopin and `tn6-5` Cinqcent: every boot environment by tree (the inactive ones at `run/bko-be/V`, as dump's backup sources), `judge.py bes`, the ESPs by content, grub.cfg's menu, the config databases, the oldest BE activated and booted; the mirror with `HT_POOLS=boot-pool`, its data pool's disk kept, each boot disk booted alone; docs/design/truenas.md; `debian13-hostile` and `debian13-4kn` since 2026-12-04, HoltTest2 sources only (testvm/make-debian-hostile.sh: GPT names with `"` and `, `, duplicate names and labels, a 0xf0 ESP, LUKS1 with /boot inside and a key file in the initramfs; and a 4096-byte-sector disk, `vm-run --disk-block-sizes`, whose rescuer gives every target and the decoy the source's sector size)) |
+| 1D | Debian 13, Debian 14 (forky, testing), Proxmox VE 9, TrueNAS 25.10 | `debian13`, `debian13-zfs`, `debian13-stack`, `debian13-hostile`, `debian13-4kn`, `debian14`, `proxmox9`, `proxmox9-mirror`, `truenas25`, `truenas25-mirror` | passes (the Proxmox guests on Chopin and Cinqcent only, 2026-11-14: `proxmox9` runs `pve6-10` Chopin and `pve6-12` Cinqcent, `proxmox9-mirror` `pve6-11` Chopin and `pve6-13` Cinqcent, the mirror's disks also booted alone; the ESPs judged by content, `judge.py esp`; docs/design/proxmox.md; the TrueNAS guests on Chopin and Cinqcent only, 2026-11-14: `truenas25` runs `tn6-8` Chopin and `tn6-7` Cinqcent, `truenas25-mirror` `tn6-6` Chopin and `tn6-5` Cinqcent: every boot environment by tree (the inactive ones at `run/bko-be/V`, as dump's backup sources), `judge.py bes`, the ESPs by content, grub.cfg's menu, the config databases, the oldest BE activated and booted; the mirror with `HT_POOLS=boot-pool`, its data pool's disk kept, each boot disk booted alone; docs/design/truenas.md; `debian13-hostile` and `debian13-4kn` since 2026-12-04, HoltTest2 sources only (testvm/make-debian-hostile.sh: GPT names with `"` and `, `, duplicate names and labels, a 0xf0 ESP, LUKS1 with /boot inside and a key file in the initramfs; and a 4096-byte-sector disk, `vm-run --disk-block-sizes`, whose rescuer gives every target and the decoy the source's sector size); `debian14` (Debian 14 forky: make-debian14.sh around debian14-bootstrap-qemu.sh, LUKS2 XFS /, LUKS2 btrfs /home and a LUKS2 ZFS data pool tank, the last two opened by key files, shim and GRUB, the root's passphrase typed on ttyS0 by `console-boot.py`): run `deb14a` on Cinqcent, 2026-12-15, with os/debian14's bko-holt, fsmeta 0 differences and one judged diff (the key-file key slots' argon2 cost on /home and tank) approved by the user 2026-12-15; registered in Test2 2026-12-16, held until its first HoltTest2 run gives its corpus dump; docs/design/debian14.md "The farm guest (debian14)") |
 | 1M | Linux Mint | `mint22` | passes |
-| 1U | Ubuntu, KDE neon, AnduinOS, elementary OS, Kubuntu | `ubuntu24`, `ubuntu24-uefi`, `ubuntu24-luks`, `ubuntu26-uefi`, `ubuntu26-zfsmirror`, `ubuntu26-raid` (and `degraded`), `ubuntu26-luks`, `neon24`, `anduinos2`, `elementary8`, `elementary8-luks`, `kubuntu2604` | passes (`neon24`: run `ht1u` on both hosts, 2026-11-14; `anduinos2`: runs `a5-3` Chopin and `a5-4` Cinqcent, 2026-11-14, under Secure Boot with its MOK-signed GRUB kept), but for the elementary OS guests (docs/design/elementary.md, "The elementary OS guests" below): both registered, neither yet run to a PASS. `elementary8`'s first runs, `elem6c2` Chopin and `elem6q2` Cinqcent (2026-11-14), passed every load stage, fsmeta, the lone boot and health, and FAILed "the dumps differ" only on grub.cfg entries os-prober had leaked from the build host into the guest, fixed in make-from-live.sh (1677865); `elementary8-luks` has had no run; `kubuntu2604` (make-kubuntu.sh, Calamares's LUKS2 Btrfs layout, docs/design/kubuntu.md) wired 2026-12-10, held until built and run (ram-sizes.tsv est.) |
+| 1U | Ubuntu, KDE neon, AnduinOS, elementary OS, Kubuntu, Lubuntu, TUXEDO OS | `ubuntu24`, `ubuntu24-uefi`, `ubuntu24-luks`, `ubuntu26-uefi`, `ubuntu26-zfsmirror`, `ubuntu26-raid` (and `degraded`), `ubuntu26-luks`, `neon24`, `anduinos2`, `elementary8`, `elementary8-luks`, `kubuntu2604`, `lubuntu2604`, `tuxedo` | passes (`neon24`: run `ht1u` on both hosts, 2026-11-14; `anduinos2`: runs `a5-3` Chopin and `a5-4` Cinqcent, 2026-11-14, under Secure Boot with its MOK-signed GRUB kept), but for the elementary OS guests (docs/design/elementary.md, "The elementary OS guests" below): both registered, neither yet run to a PASS. `elementary8`'s first runs, `elem6c2` Chopin and `elem6q2` Cinqcent (2026-11-14), passed every load stage, fsmeta, the lone boot and health, and FAILed "the dumps differ" only on grub.cfg entries os-prober had leaked from the build host into the guest, fixed in make-from-live.sh (1677865); `elementary8-luks` has had no run; `kubuntu2604` (make-kubuntu.sh, Calamares's LUKS2 Btrfs layout, docs/design/kubuntu.md) wired 2026-12-10, held until built and run (ram-sizes.tsv est.); `tuxedo` (make-tuxedo.sh, tux-install.sh's LUKS2 + LVM layout behind an ext3 /boot, docs/design/tuxedo.md) passed HoltTest1 `tux1` on Cinqcent 2026-12-12 with os/tuxedo's bko-holt (fsmeta and judge 0 differences, approved by the user 2026-12-13), wired 2026-12-13, held until published and its corpus dump is in (ram-sizes.tsv from tux1's peak) |
 | 1Z | Zorin OS | `zorin18` | passes |
-| 1F | Fedora, Rocky Linux, Fedora Kinoite (ostree, Bazzite's base) | `fedora44`, `fedora44-uefi`, `fedora44-raid`, `rocky10`, `rocky10-lvm`, `rocky10-raid5`, `kinoite44` | passes (`fedora44-raid` and `rocky10-raid5`: run `raid022`; `kinoite44`: run `bzb6a`; both below) |
+| 1F | Fedora, Rocky Linux, Fedora Kinoite (ostree, Bazzite's base), Ultramarine Linux | `fedora44`, `fedora44-uefi`, `fedora44-raid`, `rocky10`, `rocky10-lvm`, `rocky10-thinlvm`, `rocky10-raid5`, `kinoite44`, `ultramarine45` | passes (`rocky10-thinlvm` (`make-rocky.sh --thinlvm`: BIOS, Anaconda's autopart --type=thinp, / XFS on a thin LV in pool00, swap linear, 2026-12-21): not built or run yet, held in Test2; `fedora44-raid` and `rocky10-raid5`: run `raid022`; `kinoite44`: run `bzb6a`; both below; `ultramarine45` (Ultramarine 45, a Fedora 45 remix: make-ultramarine.sh around ultramarine-bootstrap-qemu.sh, Anaconda's LUKS2 + btrfs with an ext4 /boot, shim and GRUB with BLS entries, its passphrase typed on ttyS0 by `console-boot.py`): run `um1` on Cinqcent, 2026-12-14, with os/ultramarine's bko-holt, fsmeta 0 differences and judge 0 of 819 fields, approved by the user 2026-12-15; registered in Test2 2026-12-15, held until its first HoltTest2 run gives its corpus dump; docs/design/ultramarine.md "The farm guest (ultramarine45)") |
 | 1A | Arch, Alpine (3.24, 3.25), AerynOS, Artix (dinit, s6) | `arch`, `alpine324`, `alpine325`, `aerynos`, `artix-dinit`, `artix-s6` | passes; `alpine325` since 2026-12-07 (HoltTest2 t2h-20261207T2305-5977, chopin; its ram-sizes.tsv row is still an estimate) |
 | 1C | CachyOS, MX Linux | `cachyos`, `mx25`, `cachyos-zfs` | `cachyos` and `mx25` pass; `cachyos-zfs` (UEFI, Limine, / on ZFS; `make-cachyos-zfs.sh`, 2026-11-13) not run yet: it needs a host with OpenZFS (`needs_host_zfs`) |
 | (1All only) | EndeavourOS, Manjaro, Garuda Linux, BigLinux, pearOS | `endeavouros`, `endeavouros-grub`, `manjaro`, `garuda`, `biglinux` (`make-arch.sh --live`: each one's own live ISO, with its installer's defaults), `pearos2611` (make-pearos.sh: its Calamares's LUKS1 layout with /boot inside, docs/design/pearos.md) | passes on both hosts (runs `eosmj1` to `eosmj5`; `garuda`: `ga4-4` Chopin and `ga4-5` Cinqcent, 2026-11-14, with snap-pac's 4 snapshots restored as shared ones; it needs rustic-bko 0.11.4+backotter.11 or later, since rel6's .9 restores the first shared snapshot wrong (`HT_ROUND=t2r-58a6955-3bb01f1-99b9b56` for those runs); the shipped set has it since rel8 (.13); `biglinux`: `bl4-2` Chopin and `bl4-3` Cinqcent, 2026-11-14, with `HT_SOURCE_PREP=prep/biglinux-timeshift.sh`'s 3 Timeshift snapshots left out); `pearos2611` wired 2026-12-12 (os/pearos), held until built and run (ram-sizes.tsv est.) |
 | 1V | Void Linux (musl; glibc on ZFSBootMenu) | `void-musl`, `void-zbm`, `void-zbm-enc` | passes (`void-musl`: run `z7a` on all four hosts, 2026-11-15; the ZFSBootMenu guests on Chopin and Cinqcent only, the hosts with OpenZFS: `void-zbm` runs `z7a` on both, `void-zbm-enc` (native encryption, ZBM's passphrase typed by `console-keys.py --passphrase`) `z7b` on both, 2026-11-15, and again as `z7c` (2026-11-16: `void-zbm-enc` on both, `void-zbm` on Chopin) under `judge.py zbm-boot`, which checks the prompts and the key file per boot; both boot environments judged by tree and booted from ZBM's menu on the source and on the restored disk; docs/design/zfsbootmenu.md) |
-| 1G | Gentoo Linux | `gentoo`, `gentoo-systemd` | passes on both hosts (2026-11-12, bko-holt 7760c9e7c497 and rel6's rustic-bko: `gentoo` runs `g5-3` Cinqcent and `g5-4` Chopin, with GRUB's embedded lvmid that of the restored vg0/root; `gentoo-systemd` `g5-2` Cinqcent and `g5-5` Chopin) |
-| 1Obscure | Pop!_OS, NixOS, Guix System, Omarchy, Sculpt OS, Redox, openSUSE Tumbleweed, openSUSE MicroOS, openSUSE Aeon, openSUSE Leap 16, Debian 12, Chimera Linux, PikaOS, Kali Linux, Vanilla OS, Solus, Slackware, Qubes OS, PCLinuxOS, Mageia, KDE Linux, GNOME OS, Tiny Hat, EasyOS | `pop24`, `nixos2605`, `guix15`, `guix15-bios`, `guix15-luks`, `guix15-lvm`, `guix15-zfs`, `omarchy`, `sculpt2610`, `redox`, `tumbleweed`, `microos`, `aeon`, `leap16`, `debian12`, `chimera`, `chimera-uefi`, `chimera-zfs`, `pikaos4`, `pikaos4-luks`, `kali`, `vanilla3`, `solus49`, `slackware15`, `slackware15-uefi`, `qubes43`, `pclinuxos`, `pclinuxos-bios`, `mageia10`, `kdelinux`, `kdelinux-luks`, `gnomeos51`, `gnomeos51-tpm`, `tinyhat64` (plus `tinyhat64+bigger` and `+smaller`: cells c and d), `easyos` | passes, but for `gnomeos51` and `gnomeos51-tpm` (on two hosts, 2026-12-09: `gnomeos51` runs `gn7a` Cinqcent and `gn7b` Chopin, `gnomeos51-tpm` `gn7d` Cinqcent and `gn7e` Chopin, all PASS; docs/design/gnome-os.md "What GN7 found": UEFI, shim and systemd-boot with GNOME OS's UKIs, two /usr slots as raw erofs and dm-verity partitions, staged for the backup by `bko-holt rawpart-stage`, the btrfs top level as /; each version booted (the older by `bootctl set-oneshot`), cells a and b; `gnomeos51-tpm` under Secure Boot with its root in LUKS2 sealed to its TPM: cell c, a restored boot on a copy of the source's TPM and uefi-vars.fd that must unlock unattended, and cell d, a new TPM and a setup-mode store, the recovery key typed by `console-boot.py`, GNOME's re-seal, then an unattended boot; docs/design/gnome-os.md, GN7; "The GNOME OS guests" below; ram-sizes.tsv est.) and for `kdelinux` and `kdelinux-luks` (wired 2026-12-09, not run yet: UEFI, systemd-boot with KDE Linux's UKIs, the btrfs top level with an erofs image file and an /etc layer per version, `kdelinux` two versions, each booted (V1 by `bootctl set-oneshot`), `kdelinux-luks` one under gpt-auto's LUKS2 with its passphrase typed by `console-boot.py`; docs/design/kde-linux.md, K7; "The KDE Linux guests" below; ram-sizes.tsv est.) and for `guix15-lvm` and `guix15-zfs` (wired 2026-12-02, not run yet: UEFI, LUKS1 holding LVM with ext4 / and XFS /home, the passphrase typed at GRUB's prompt and the initrd's as on `guix15-luks`; and ext4 / with a ZFS pool for /home and /data that the guest's own `zfs` Shepherd service imports, so `needs_host_zfs`; docs/design/guix.md "guix15-lvm and guix15-zfs"; ram-sizes.tsv est.) and for `aeon` (wired 2026-11-15, not run yet: systemd-boot BLS, LUKS2 sealed to its own TPM; docs/design/aeon.md, A4; "The transactional-update guest" below) and for `qubes43` (plumbing only, 2026-11-15: `ht1-offline.sh`'s Qubes path, below; not run: it waits for bko-holt's Q2-Q4, docs/design/qubes.md) and for `slackware15` and `slackware15-uefi` (BIOS with LILO, UEFI with ELILO; docs/design/slackware.md, S6), wired 2026-11-15 and not run yet, and `leap16` (UEFI with Secure Boot through SUSE's shim, btrfs with snapper, SELinux enforcing; docs/design/leap16.md), wired 2026-11-15 and not run yet: `prep/tumbleweed-snapper.sh` is its default prep, and its restored disk must boot under Secure Boot, Enforcing, with no AVC denial beyond ht1.sh's `SELINUX_KNOWN` (`mageia10` on two hosts, 2026-12-03: runs `mga5a` Cinqcent (on the SSD) and `mga5b` Cage, UEFI, GRUB 2 without shim in an ESP at /boot/EFI, booted alone through its own NVRAM entry, docs/design/mageia.md "What M5 found"; `--reformat /=xfs` is refused by design (run `mga5r` Czerny: GRUB reads /boot from /), so it has no reformat cell; `pclinuxos` on two hosts, 2026-12-02: runs `pc6a` Chopin and `pc6b` Cage (UEFI, GRUB 2 without shim in an ESP at /boot/EFI, booted alone from the EFI/BOOT fallback), `pclinuxos-bios` `pc6a` Chopin and `pc6b` Cage (BIOS, an ext4 /boot, XFS / with metadir, the UEFI rescuer's kernel booted by SeaBIOS), and with `HT_VARIANT=reformat-ext4` `pc6r` Chopin and `pc6s` Cage, with a bko-holt built from main (holt-bin's refuses PCLinuxOS until it is promoted), docs/design/pclinuxos.md "What PC6 ran"; `solus49` on both hosts, 2026-11-14: runs `s5-3` Cinqcent and `s5-4` Chopin, under Secure Boot with Solus's MOK, the ESP at /boot out of fstab held byte for byte, booted alone through shim and systemd-boot, docs/design/solus.md; the Chimera guests on both hosts, 2026-11-12: `chimera` runs `c5-1` Cinqcent and `c5-2` Chopin, `chimera-uefi` `c5-3` Cinqcent and `c5-4` Chopin, `chimera-zfs` `c5-5` Chopin and `c5-6` Cinqcent; the PikaOS guests on both hosts, 2026-11-14: `pikaos4` runs `p6-4` Chopin and `p6-5` Cinqcent, `pikaos4-luks` `p6-6` Chopin and `p6-7` Cinqcent, booted alone from the EFI/BOOT fallback, `pikaos4-luks` with its passphrase typed by `console-boot.py`; rEFInd's ESP files and `refind_linux.conf` byte-identical, docs/design/pikaos.md; `kali` on both hosts, 2026-11-14: runs `k5-1` Chopin and `k5-2` Cinqcent, booted alone from the EFI/BOOT fallback with fresh OVMF variables, docs/design/kali.md; `vanilla3` on both hosts, 2026-11-14: runs `v7-1` Chopin and `v7-2` Cinqcent, on /bkoscratch ("The ABRoot guest" below), both roots booted alone, the other picked on GRUB's serial menu by `console-keys.py`, docs/design/vanillaos.md; the Guix guests on both hosts, 2026-11-14: `guix15` runs `gx6-2` Chopin and `gx6-4` Cinqcent (UEFI, booted alone through Guix's NVRAM entry, read from efivarfs by `nvboot-efivars.sh`: Guix has no efibootmgr; `gx6-3` Cinqcent FAILed once on one 4 KiB hole rustic-bko didn't keep in a hard-linked store file, not seen again), `guix15-bios` `gx6-5` Chopin and `gx6-6` Cinqcent (BIOS, GRUB written by `grub-bios-setup` from the source's own images); `guix15-luks` `glk5` Cinqcent and `glk6` Chopin, 2026-11-24 (UEFI, LUKS1 cryptroot holding Btrfs `@`, `@home`, `@gnu`, GRUB's and the initrd's passphrase typed by `console-boot.py`, both generations booted on each side; with bko-holt c2e9302's LUKS1 volume key digest: `glk3`/`glk4` before it FAILed on `mk_iterations` 394795 -> 1000 alone, `glk1` on vm-mount's missing `/gnu` and `/home` before 4b66165; docs/design/guix.md guix15-luks); with the previous generation booted too, picked on GRUB's serial menu ("GNU system, old configurations...") on the source and on the restored disk alone: `guix15` `gx6-14` Chopin and `gx6-16` Cinqcent, `guix15-bios` `gx6-15` Chopin and `gx6-17` Cinqcent, docs/design/guix.md; `microos` on both hosts, 2026-11-14: runs `aeon2c` Cinqcent (a whole run) and `aeon1` Chopin (verify rerun after the fixes; a whole run there still to do), "The transactional-update guest" below, docs/design/aeon.md); `tinyhat64` (Tiny Hat 1.0.9, UEFI: cells a-d by ht1.sh's Tiny Hat block, HoltTest1 passes on chopin and cinqcent 2026-12-07 per docs/design/tinyhat.md TH6; Test2 registered by TH7, 2026-12-08, no HoltTest2 run yet); `easyos` (EasyOS 7.5.3, passes on Czerny alone (run `eo3`, 2026-12-12, bko-holt bba54f10d687; judge result approved by the user), "The EasyOS guest" below) |
+| 1G | Gentoo Linux | `gentoo`, `gentoo-systemd`, `gentoo-btrfs`, `gentoo-sdboot`, `gentoo-uki`, `gentoo-luks`, `gentoo-ugrd` | passes on both hosts (2026-11-12, bko-holt 7760c9e7c497 and rel6's rustic-bko: `gentoo` runs `g5-3` Cinqcent and `g5-4` Chopin, with GRUB's embedded lvmid that of the restored vg0/root; `gentoo-systemd` `g5-2` Cinqcent and `g5-5` Chopin); not rerun since gentoo-finish.md's GF1 dropped judge.py's Gentoo initramfs mode excuse (cee883b5); `gentoo-btrfs`, `gentoo-sdboot`, `gentoo-uki`, `gentoo-luks` and `gentoo-ugrd` (gentoo-finish.md GF4, GF5, GF8, GF6a, GF7) not built or run yet, held |
+| 1Obscure | Pop!_OS, NixOS, Guix System, Omarchy, Sculpt OS, Redox, openSUSE Tumbleweed, openSUSE MicroOS, openSUSE Aeon, openSUSE Leap 16, Debian 12, Chimera Linux, PikaOS, Kali Linux, Parrot OS, Vanilla OS, Solus, Slackware, Qubes OS, PCLinuxOS, Mageia, KDE Linux, GNOME OS, SteamOS, Tiny Hat, EasyOS, deepin | `pop24`, `nixos2605`, `guix15`, `guix15-bios`, `guix15-luks`, `guix15-lvm`, `guix15-zfs`, `omarchy`, `sculpt2610`, `redox`, `tumbleweed`, `microos`, `aeon`, `leap16`, `debian12`, `chimera`, `chimera-uefi`, `chimera-zfs`, `pikaos4`, `pikaos4-luks`, `kali`, `parrot7`, `vanilla3`, `solus49`, `slackware15`, `slackware15-uefi`, `qubes43`, `pclinuxos`, `pclinuxos-bios`, `mageia10`, `kdelinux`, `kdelinux-luks`, `gnomeos51`, `gnomeos51-tpm`, `steamos3`, `tinyhat64` (plus `tinyhat64+bigger` and `+smaller`: cells c and d), `easyos`, `deepin25` | passes, but for `steamos3` (wired 2026-12-14, no PASS yet, its HoltTest1 not in Test2 until S8: UEFI, steamcl and two slots, each a read-only btrfs image with its own var and efi, both booted by SteamOS's own `--reboot-other`; docs/design/steamos.md, S7; "The SteamOS guest" below; ram-sizes.tsv from its first run's peaks) and for `gnomeos51` and `gnomeos51-tpm` (on two hosts, 2026-12-09: `gnomeos51` runs `gn7a` Cinqcent and `gn7b` Chopin, `gnomeos51-tpm` `gn7d` Cinqcent and `gn7e` Chopin, all PASS; docs/design/gnome-os.md "What GN7 found": UEFI, shim and systemd-boot with GNOME OS's UKIs, two /usr slots as raw erofs and dm-verity partitions, staged for the backup by `bko-holt rawpart-stage`, the btrfs top level as /; each version booted (the older by `bootctl set-oneshot`), cells a and b; `gnomeos51-tpm` under Secure Boot with its root in LUKS2 sealed to its TPM: cell c, a restored boot on a copy of the source's TPM and uefi-vars.fd that must unlock unattended, and cell d, a new TPM and a setup-mode store, the recovery key typed by `console-boot.py`, GNOME's re-seal, then an unattended boot; docs/design/gnome-os.md, GN7; "The GNOME OS guests" below; ram-sizes.tsv est.) and for `kdelinux` and `kdelinux-luks` (wired 2026-12-09; on two hosts, 2026-12-12: `kdelinux` runs `k7e` Chopin and `k7f` Cinqcent, on /bkoscratch, `kdelinux-luks` `k7d` Cinqcent and `k7g` Chopin, all PASS, docs/design/kde-linux.md "What K7 found": UEFI, systemd-boot with KDE Linux's UKIs, the btrfs top level with an erofs image file and an /etc layer per version, `kdelinux` two versions, each booted (V1 by `bootctl set-oneshot`), `kdelinux-luks` one under gpt-auto's LUKS2 with its passphrase typed by `console-boot.py`; docs/design/kde-linux.md, K7; "The KDE Linux guests" below; ram-sizes.tsv from the runs' peaks) and for `parrot7` (wired 2026-12-12 on branch os/parrot; run `p7a` Cinqcent PASS 2026-12-12, one KNOWN key-slot cost difference, accepted by the user 2026-12-12: Parrot OS 7.5 as BackShot1's `parrot-bootstrap.sh` installs it, UEFI, GRUB 2.14 without shim in EFI/Parrot, LUKS1 holding btrfs `@` and `@home` with /boot inside, the passphrase typed at GRUB's prompt by `console-boot.py` on the source and on the restored disk, the initramfs opening / with `/crypto_keyfile.bin`; unpublished and not in Test2: `HT_GUEST_DIR` names its folder; `logs/judge-parrot.txt` holds its boot chain (`judge.py parrot`), with load's key slot numbers as a KNOWN note; docs/design/parrot.md "The parrot7 guest"; ram-sizes.tsv est.) and for `guix15-lvm` and `guix15-zfs` (wired 2026-12-02, not run yet: UEFI, LUKS1 holding LVM with ext4 / and XFS /home, the passphrase typed at GRUB's prompt and the initrd's as on `guix15-luks`; and ext4 / with a ZFS pool for /home and /data that the guest's own `zfs` Shepherd service imports, so `needs_host_zfs`; docs/design/guix.md "guix15-lvm and guix15-zfs"; ram-sizes.tsv est.) and for `aeon` (wired 2026-11-15, not run yet: systemd-boot BLS, LUKS2 sealed to its own TPM; docs/design/aeon.md, A4; "The transactional-update guest" below) and for `qubes43` (plumbing only, 2026-11-15: `ht1-offline.sh`'s Qubes path, below; not run: it waits for bko-holt's Q2-Q4, docs/design/qubes.md) and for `slackware15` and `slackware15-uefi` (BIOS with LILO, UEFI with ELILO; docs/design/slackware.md, S6), wired 2026-11-15 and not run yet, and `leap16` (UEFI with Secure Boot through SUSE's shim, btrfs with snapper, SELinux enforcing; docs/design/leap16.md), wired 2026-11-15 and not run yet: `prep/tumbleweed-snapper.sh` is its default prep, and its restored disk must boot under Secure Boot, Enforcing, with no AVC denial beyond ht1.sh's `SELINUX_KNOWN` (`mageia10` on two hosts, 2026-12-03: runs `mga5a` Cinqcent (on the SSD) and `mga5b` Cage, UEFI, GRUB 2 without shim in an ESP at /boot/EFI, booted alone through its own NVRAM entry, docs/design/mageia.md "What M5 found"; `--reformat /=xfs` is refused by design (run `mga5r` Czerny: GRUB reads /boot from /), so it has no reformat cell; `pclinuxos` on two hosts, 2026-12-02: runs `pc6a` Chopin and `pc6b` Cage (UEFI, GRUB 2 without shim in an ESP at /boot/EFI, booted alone from the EFI/BOOT fallback), `pclinuxos-bios` `pc6a` Chopin and `pc6b` Cage (BIOS, an ext4 /boot, XFS / with metadir, the UEFI rescuer's kernel booted by SeaBIOS), and with `HT_VARIANT=reformat-ext4` `pc6r` Chopin and `pc6s` Cage, with a bko-holt built from main (holt-bin's refuses PCLinuxOS until it is promoted), docs/design/pclinuxos.md "What PC6 ran"; `solus49` on both hosts, 2026-11-14: runs `s5-3` Cinqcent and `s5-4` Chopin, under Secure Boot with Solus's MOK, the ESP at /boot out of fstab held byte for byte, booted alone through shim and systemd-boot, docs/design/solus.md; the Chimera guests on both hosts, 2026-11-12: `chimera` runs `c5-1` Cinqcent and `c5-2` Chopin, `chimera-uefi` `c5-3` Cinqcent and `c5-4` Chopin, `chimera-zfs` `c5-5` Chopin and `c5-6` Cinqcent; the PikaOS guests on both hosts, 2026-11-14: `pikaos4` runs `p6-4` Chopin and `p6-5` Cinqcent, `pikaos4-luks` `p6-6` Chopin and `p6-7` Cinqcent, booted alone from the EFI/BOOT fallback, `pikaos4-luks` with its passphrase typed by `console-boot.py`; rEFInd's ESP files and `refind_linux.conf` byte-identical, docs/design/pikaos.md; `kali` on both hosts, 2026-11-14: runs `k5-1` Chopin and `k5-2` Cinqcent, booted alone from the EFI/BOOT fallback with fresh OVMF variables, docs/design/kali.md; `vanilla3` on both hosts, 2026-11-14: runs `v7-1` Chopin and `v7-2` Cinqcent, on /bkoscratch ("The ABRoot guest" below), both roots booted alone, the other picked on GRUB's serial menu by `console-keys.py`, docs/design/vanillaos.md; the Guix guests on both hosts, 2026-11-14: `guix15` runs `gx6-2` Chopin and `gx6-4` Cinqcent (UEFI, booted alone through Guix's NVRAM entry, read from efivarfs by `nvboot-efivars.sh`: Guix has no efibootmgr; `gx6-3` Cinqcent FAILed once on one 4 KiB hole rustic-bko didn't keep in a hard-linked store file, not seen again), `guix15-bios` `gx6-5` Chopin and `gx6-6` Cinqcent (BIOS, GRUB written by `grub-bios-setup` from the source's own images); `guix15-luks` `glk5` Cinqcent and `glk6` Chopin, 2026-11-24 (UEFI, LUKS1 cryptroot holding Btrfs `@`, `@home`, `@gnu`, GRUB's and the initrd's passphrase typed by `console-boot.py`, both generations booted on each side; with bko-holt c2e9302's LUKS1 volume key digest: `glk3`/`glk4` before it FAILed on `mk_iterations` 394795 -> 1000 alone, `glk1` on vm-mount's missing `/gnu` and `/home` before 4b66165; docs/design/guix.md guix15-luks); with the previous generation booted too, picked on GRUB's serial menu ("GNU system, old configurations...") on the source and on the restored disk alone: `guix15` `gx6-14` Chopin and `gx6-16` Cinqcent, `guix15-bios` `gx6-15` Chopin and `gx6-17` Cinqcent, docs/design/guix.md; `microos` on both hosts, 2026-11-14: runs `aeon2c` Cinqcent (a whole run) and `aeon1` Chopin (verify rerun after the fixes; a whole run there still to do), "The transactional-update guest" below, docs/design/aeon.md); `tinyhat64` (Tiny Hat 1.0.9, UEFI: cells a-d by ht1.sh's Tiny Hat block, HoltTest1 passes on chopin and cinqcent 2026-12-07 per docs/design/tinyhat.md TH6; Test2 registered by TH7, 2026-12-08, no HoltTest2 run yet); `easyos` (EasyOS 7.5.3, passes on Czerny alone (run `eo3`, 2026-12-12, bko-holt bba54f10d687; judge result approved by the user), "The EasyOS guest" below); `deepin25` (deepin 25.3.0, immutable, LUKS2 + LVM: make-deepin.sh around deepin-bootstrap-qemu.sh, its passphrase typed on the keyboard, an NVMe disk and virtio-vga; registered 2026-12-14 as a HoltTest2 source only, held until its first run gives its corpus dump: no HoltTest run yet; ram-sizes.tsv est.; docs/design/deepin.md "The farm guest") |
 | 1H | Haiku | `haiku6` | passes (run `haiku024`, rustic-bko 0.11.4+backotter.7, which restores the volume root's metadata: Tracker's empty `trash` had made a new BFS volume look used) |
 | 1I | illumos | `omnios60`, `omnios60-mirror`, `oi2610`, `oi2610-bios` | all pass, and restore the inactive boot environments as full copies (FO3, 2026-12-03: `omnios60` and `omnios60-mirror` runs `fo3b` Chopin and `fo3c` Cage, `oi2610` `fo3e` Chopin and Cage, `oi2610-bios` `fo3e` Cage and Cinqcent; before, with `omnios58` for `omnios60`: `omnios58-mirror`: run `raid6`, the restored `rpool` ONLINE on both disks; OpenIndiana's two: runs `o5d` on chopin, `o5e`/`o5f` on cinqcent; updated, with two boot environments, `o6a` (`oi2610`) and `o6c-oi` (`oi2610-bios`) on chopin, and `oi2610+img` from the 2026-11-16 illumos image, `o6img2` on chopin and `o7img-oi` on cinqcent; docs/design/openindiana.md) |
 | 1BSD | FreeBSD, OpenBSD, NetBSD, GhostBSD, HardenedBSD, DragonFly BSD, AlpineBSD | `freebsd15`, `freebsd15-ufs`, `freebsd15-mirror`, `freebsd15-geli`, `freebsd15-geli-bios`, `freebsd15-geli-ufs`, `openbsd8`, `netbsd11`, `ghostbsd26`, `ghostbsd26-zfs`, `hardenedbsd15`, `hardenedbsd15-zfs`, `dragonfly6`, `alpinebsd` | passes; `freebsd15-geli` (root pool on GELI, docs/design/geli.md) passes since G5 (`geli3`); `freebsd15-geli-bios` (bsdinstall's BIOS GELI default, onetime swap) and `freebsd15-geli-ufs` (UFS root on GELI with key slot 1, an authenticated key-file `/data`; docs/design/geli2.md) pass on cinqcent (`geli2a`, `geli2b`), cage and copland (`geli2c`), 2026-11-17; `hardenedbsd15-zfs` (ZFS root, `hardenedbsd15`'s twin, 2026-11-15) not run yet |
 
-**SteamOS 3** (`steamos3`, docs/design/steamos.md) is to join 1Obscure and
-HoltTest1All, but isn't in either yet: ht1.sh has no SteamOS source or
-verify step (S7, pending) and Test2 doesn't list the guest (S8), so it has
-no place in the table above and no run.  The guest is in Chopin's and
-Cinqcent's caches only, not in the vm-store (Decision 13: Valve's EULA).
+**SteamOS 3** (`steamos3`, docs/design/steamos.md) is wired in ht1.sh and
+judge.py (S7, 2026-12-14; "The SteamOS guest" below), and its one run so far
+(s7a, Chopin, 2026-12-14) FAILed on one difference between the dumps; Test2's
+HoltTest1 doesn't list the guest (S8), so it isn't in `holttest1all.batch`:
+run it by hand.  The guest is in Chopin's and Cinqcent's caches only, not in
+the vm-store (Decision 13: Valve's EULA).
 
 **The EasyOS guest** (`easyos`, docs/design/easyos.md) is EasyOS 7.5.3 as
 `realworld/easyos-bootstrap.sh` installs it, made by `testvm/make-easyos.sh`
@@ -151,10 +152,11 @@ initramfs asks "Please unlock disk cryptdata:" and console-boot.py types
 `console-passphrase`, which also reaches vm-mount's `--key` and load's
 `--key-file` as for every console-passphrase guest (nothing in ht1.sh is
 theirs).  load's grub-install rewrites the ESP's stub `EFI/ubuntu/grub.cfg`
-to point at /boot/grub, which update-grub remakes, and leaves distinst's
-`EFI/ubuntu/grub/` copy stale: `judge.py fs`'s `boot/efi*/EFI` rule and
-the dump judge's ESP size rule cover both (`elem6c2`: 0 fsmeta differences,
-the ESP's two changed sizes ignored), so neither has a rule of its own.  Both
+to point at /boot/grub, and elementary's update-grub, which remakes
+/boot/grub/grub.cfg, writes the same bytes to distinst's second one,
+`EFI/ubuntu/grub/grub.cfg`: `judge.py fs` has a rule for each, the dump
+judge's ESP size rule covers both (`elem6c2`: 0 fsmeta differences, the
+ESP's two changed sizes ignored).  Both
 guests' group is `data`, distinst's name for every install: like the
 `ubuntu-vg` guests they may share a host, by vm-mount's own LV names, but
 that is untried, and the spec runs them one after the other first.
@@ -273,8 +275,8 @@ source and on the restored disk, each boot alone:
   promoted again a run needs `HT_HOLT` or `HT_HOLT_BIN` naming a build
   from main.
 
-**The KDE Linux guests** (wired 2026-12-09, not run yet; docs/design/kde-linux.md,
-K7): `kdelinux` and `kdelinux-luks` (`testvm/kdelinux/install.sh`,
+**The KDE Linux guests** (wired 2026-12-09, PASS on Chopin and Cinqcent
+2026-12-12, runs `k7d`-`k7g`; docs/design/kde-linux.md, K7): `kdelinux` and `kdelinux-luks` (`testvm/kdelinux/install.sh`,
 `testvm/make-kdelinux.sh`) are KDE Linux: UEFI with Secure Boot off, an ESP and a
 root-x86-64 partition holding a btrfs whose top level has `@system` (the
 installer's root, the ESP at `@system/boot`), `etc.mstack.v` (an /etc layer
@@ -380,6 +382,79 @@ and a btrfs top level as /.
   the fallback should the enrolment not run unattended.
 - **Room.**  ram-sizes.tsv's rows are estimates until the first runs: D 20,
   MEM 10 each (the guests boot with 8 GiB).
+
+**The SteamOS guest** (wired 2026-12-14, no PASS yet;
+docs/design/steamos.md, S7): `steamos3` is SteamOS 3 as Valve's installer
+puts it down, updated once: UEFI without Secure Boot, eight GPT partitions:
+the ESP with steamcl, and for each slot, A (3.8.14) and B (3.9.5), an efi
+(GRUB and the partsets), a rootfs (a read-only btrfs image) and a var (ext4:
+/etc's overlay upper); home (ext4, casefold) holds /var/log, /root and more
+as `.steamos/offload`, bind-mounted.  steamcl starts the slot that the ESP's
+boot records (`SteamOS/conf/A.conf`, `B.conf`) choose: B, then A when asked.
+
+- **Both slots' boots.**  On a source with
+  `/usr/lib/steamos-atomupd/client.conf` and `holo-bootconf` (3.8:
+  `steamos-bootconf`), the source phase records its default boot, reboots
+  into the other slot with `holo-reboot --reboot-other` (3.8:
+  `steamos-reboot`), records it, and reboots back the same way, all in one
+  QEMU, then dumps.  Each boot (`STEAMOS_STATE`, `logs/source-steamos-A.txt`
+  and `-B.txt`) shows bootconf's `this-image`, `/`'s GPT name and PARTUUID,
+  its btrfs `ro` property, the manifest's buildid, version and variant,
+  `/etc/bko-slot`, whether `holo-boot.service` (3.8: `steamos-boot.service`)
+  marked the boot good (waited for: it starts after graphical.target), the
+  slot's `boot-attempts`, `/proc/cmdline`, and the SHA-256 of GRUB, the
+  partsets and steamcl's files.  `judge.py steamos-baseline` wants a good
+  boot of each slot, each with a root, build, mark and command line of its
+  own, and the default must show the same as its first boot.  The restored
+  disk boots its default (dumped as ever), the other slot and the default
+  again, in one `--snapshot` QEMU: a new one would drop the choice, which
+  is on the ESP.  Each boot must show exactly what the source's of that slot
+  did (`judge.py steamos-boot`), and its boot state no line the source's
+  lacked (3.9.5 is `degraded` by `kdumpst-init.service` on the source too).
+- **What the file check holds.**  `judge.py fs` finds SteamOS by
+  `client.conf` in the source's record and drops every boot stage rule:
+  load regenerates nothing there.  `STEAMOS_KEPT` is both rootfs trees
+  whole, each efi's GRUB and partsets, and steamcl, its fallback copy and
+  its flag files on the ESP; the rest of var, home, efi and the ESP (the boot
+  records too) is held to the source's record as well, since it is made before the
+  restored disk boots.  `STEAMOS_EXPECTED` is load's log
+  (`home/.steamos/offload/var/log/bko-holt`) and its directory's times.
+  btrfs's own no-compress mark may go from a file that keeps its compression
+  property (609 in the guest: load writes with `compress-force=zstd`).  The
+  source's record must have both slots' kernels, initramfs, GRUB, partsets
+  and manifests, steamcl and both boot records.
+- **The /etc overlays' origins.**  load rewrites each upper's
+  `trusted.overlay.origin`, a file handle of the lower's inode, which the
+  restore made anew.  While each tree is mounted, `judge.py steamos-origins`
+  records what every origin in both uppers names there (37 in the guest),
+  with bs1-manifest's marks (the source's dump says which the dump saw), and
+  `judge.py fs --steamos-origins` wants each to name in the restored tree
+  what it named in the source's: an upper root its own lower /etc, or the
+  slot wouldn't mount it; an origin left as it was is judged too, which no
+  record would show as a difference.
+- **What the dump check lets by** (`steamos_dump_judge`): the booted slot's
+  `boot-count`, `boot-time` and its comment's time, the handles, when the
+  dump's walk started, and compsize's sizes.  The other slot's boot record,
+  `boot-attempts`, `boot-other`, each origin's path and lower path, and all
+  else in `boot.steamos` are compared.  The restored dump is made after the
+  restored system booted, which may by then have rotated a copied-up file: an
+  entry of the booted slot that the source's dump paired, gone or replaced in
+  the restored one, is a counted note when `restored-steamos-origins.json`
+  (made before that boot; `--steamos-preboot`) has it naming its own lower
+  file, and a DIFF otherwise: also when the restored dump left it unpaired
+  for a reason no replaced file gives (`STEAMOS_REPLACED_WHY`), and when more
+  than 3 of the slot's paired entries changed (`STEAMOS_CHANGED_MAX`: the
+  files cupsd rotates), or all.  The source runs on after its dump too: an
+  entry it changed before its shutdown, so that `source-steamos-origins.json`
+  (made from its disk; `--steamos-source`) has no origin there or another than
+  the dump's, is a counted note when `restored-steamos-origins.json` has the
+  same there (s7a: cupsd rotated `cups/subscriptions.conf.O`).  `judge.py fs`
+  holds the files themselves to the source's disk either way.
+- **Room.**  D 16, MEM 4, from the first run's peaks (s7a on Chopin: 14.2 GiB
+  of RAM disk, 2.5 GiB anon).  Only Chopin
+  and Cinqcent have the guest, and the archivers mustn't preallocate on
+  btrfs (bko-bin's since 2026-12-03 don't; docs/design/steamos.md "What S5
+  found"): an older one fills a 5 GiB rootfs.
 
 **The transactional-update guest** (2026-11-14, docs/design/aeon.md, M5):
 `microos` (`make-opensuse.sh microos`) is openSUSE MicroOS: UEFI with
@@ -545,7 +620,7 @@ no CPU and the pools but the rescuer's `rpool` read nothing for
 `HT_LIST_STALL_SEC` (300) s, or it runs past `HT_LIST_MAX_SEC` (3600), the
 run FAILs at once ("mtree: not compared: the listing of the restored files
 in the rescuer: no progress for ...", or the backup's "the listing of the
-source's files: exit 124, ...") with the rescuer's state in
+source's files: exit 124, ...", a harness FAIL) with the rescuer's state in
 `logs/verify-list-stall.txt` (`backup-list-stall.txt`): the listing's kernel
 stacks and open files (mdb, which a process stuck in `zio_wait` can't stop
 as pstack and pfiles would), `::stacks`, `::zio_state`, every vioblk queue's
@@ -573,7 +648,54 @@ than r151060, ...)"); the illumos image's build refuses one too
 (stick/illumos/platform.conf's `BASE_RELEASE_MIN`, and its build VM's
 kernel in `build.sh info`).  The boot state is the enabled services that say they
 aren't running (FreeBSD's `service -e`, OpenBSD's `rcctl ls failed`,
-illumos' `svcs`).
+illumos' `svcs`, AlpineBSD's `s6-rc -da list`).  Haiku's is launch_daemon's
+enabled services that don't run and, "up TEAM", the servers, sshd, the
+Deskbar and the Tracker that do, read once three readings 5 s apart agree and
+have the desktop in them (120 s at most, then as it is): one that lost its
+desktop or a server FAILs with what is missing.  Left out are the three
+services applications start on demand (notification, MIDI and print
+servers).
+
+The listings, mtree's comparison, the boot state and the health check each
+prove that they ran to their end (`ask`): the guest says so, with the
+script's exit status, in a last line that is taken off the record.  An
+answer without it (a lost ssh, a timeout, a guest gone) is asked for 3 times
+and is then a harness FAIL ("... no whole answer from the guest in 3 tries",
+the run's class HARNESS when nothing else failed), never a PASS and never
+the restore's FAIL.  What the tools say of themselves counts too: an mtree
+that gave up (exit 1; 0 and 2 are its two verdicts), a find or sha256sum
+that failed, a service tool that lists no service at all, or a health check
+that ended before its last question is a FAIL that says so (a harness one on
+the source, whose listing is then emptied: the verify compares with none),
+and a comparison that doesn't name `var/log/bko-holt`, load's
+own log and new in every restored tree, compared nothing: a FAIL.
+
+Neither listing shows ACLs, extended attributes or (find's) hard links, so
+`list_attrs` lists them after it, in lines `# HT1 KIND<TAB>PATH<TAB>VALUE` of
+the same `src.listing` (comments to mtree), and `attrs_compare` holds the
+restored tree's to them: "attributes: the source's N are the restored tree's
+(...)", else a FAIL with what is missing and extra (`logs/attrs-compare.txt`).
+Each source gets a file of every kind first, in `ht1-attrs` in root's home
+(`/boot/home` on Haiku; `logs/source-attrs.txt` says which), before the dump
+and the backup, and a source's listing without them is a harness FAIL: the
+stock systems have next to none of most kinds.
+
+| System | Listed and planted | Not compared, and why |
+|---|---|---|
+| FreeBSD, HardenedBSD, GhostBSD | `acl` (getfacl, of what `find -acl` names), `user` and `system` (extended attributes of both namespaces) | `acl` on a UFS root: none of the guests has ACLs on (`tunefs -a`, `-N`), and setfacl is refused there.  bko-holt doesn't record those two flags, so a UFS that had them would come back without (the ignored test `r2errors-1` in holt/src/other/geli.rs) |
+| AlpineBSD | `user` and `system`, planted by the backup's rescuer (it has no tools of its own) | ACLs: its FFSv2ea root is mounted without them |
+| NetBSD | | its root is FFSv2, which has neither ("Operation not supported"; FFSv2ea has) |
+| OpenBSD, DragonFly | | their base systems have no tool that lists or sets ACLs or extended attributes (openbsd8, dragonfly6) |
+| illumos | `acl` (`ls -V`), `xattr` (named attributes: mode, owner, checksum), `dos` (`ls -/c`, where it isn't a new file's `{A------m----}`), `link` (each further name of a file, with its first) | |
+| Haiku | `attr` (BFS attributes, with type, size and hash, by testvm/haiku/attrs.py) | hard links: BFS has none |
+
+Everything listed must come back; there is no excused difference.  Hard links
+on the BSDs are mtree's `nlink`.
+
+Of mtree's own differences, those of the entries the boot stage writes are
+excused (`BOOT_STAGE_RE`: `var/log`, the `zpool.cache`s and their
+directories, `.sujournal`), not a file below one of them, `var/log/bko-holt`
+alone excepted.
 
 The guest's disks are its image and its `vm-run-options`' `--disk` ones
 (named relative to its directory), as `ht1.sh` takes them, and each goes
@@ -638,6 +760,38 @@ it:
   that `geli status` shows the key-file provider attached, that `/data` is
   mounted from it, and that its files match the source's.
 
+`freebsd15-geli-bootpool` (`make-freebsd.sh --bootpool-geli`; F11 of
+docs/design/freebsd-bs1.md, BackShot1's family F in QEMU) is the installer's
+boot-pool layout: UEFI, a plain pool `bootpool` holding `/boot` (`/boot` a
+link to `bootpool/boot`), onetime swap, and `zroot` on `vtbd0p4.eli`, made
+with `-b` (no GELIBOOT) and keyed by both the passphrase and
+`/boot/encryption.key` (`keyed_by: both`), which the loader preloads.  The
+loader asks `GELI Passphrase:` itself (loader.conf's
+`geom_eli_passphrase_prompt`), which console-boot.py answers.  For it:
+- The rescuer can't read the key file before the attach (it is in bootpool,
+  behind a link in the pool on the provider, and no fstab entry names it),
+  so the source phase copies each such key file from the live source into
+  `R/geli-keys` (mode 600; `geli_keycopy` says which), and the mount
+  scripts attach with the copy (`geli attach -r -j PASS -k
+  /tmp/ht1-geli/kf-vtbd0p4-0`), put in the rescuer's tmpfs beside the
+  passphrase and gone with it.  A pass deletes `R/geli-keys`.
+- The rebuild gives load `--key-file vtbd0p4=...`; load makes the provider
+  with a temporary key and `setkey`s it with the restored key file, then
+  writes `/boot/vtbd0p4.eli` (the installer's `geli init -B` backup) again
+  for the new provider (geli.md load step 5), and both zpool.cache files
+  (`/etc/zfs`'s, which imports bootpool at boot, and bootpool's) name the
+  new pools, so mtree may see `bootpool/boot/*.eli`, `bootpool/boot/zfs`
+  and the zpool.cache files change.
+- Load mounts the ESP where the source had it, `/bootpool/boot/efi`
+  (fstab says `/boot/efi`, through the link).
+- No listing of the provider's own files and no fstab mount on it: it holds
+  a pool, whose files are the tree's.  Verify checks that the restored
+  system's kernel attached it at boot.
+The guest isn't published and has no Test2 cell (2026-12-15): it was built
+on cinqcent and on chopin, each in `/bkoscratch/freebsd15-geli-bootpool-build`
+behind a link `~/backotter-work/vms/freebsd15-geli-bootpool`.  HoltTest1
+run c1p3 PASS on both (2026-12-15).
+
 `ht1-bsd-test.sh` (run by ht1-lib-test.sh) tests these readers and script
 writers on synthetic layouts, and ht1-illumos-be.sh's functions (below).
 
@@ -656,8 +810,12 @@ reach the restored labels.
 When the source's dump lists an inactive boot environment (BE) among its
 `storage.backup_sources`, at `/var/run/bko-be/NAME`, load restores it as a
 full copy (a plain dataset, also where the source's is a clone), and the run
-checks it.  With a dump that lists none (an older bko-holt's, a guest with
-one BE) there is nothing here to do.
+checks it.  With a dump that lists none (a guest with one BE) there is
+nothing more to do here than the first check:
+- Right after the dump the running source is asked for its own list
+  (`beadm list -H`, `logs/source-beadm.txt`), and an inactive BE of it that
+  the dump lacks is a FAIL that names it, an older bko-holt's dump, which
+  has none, included.  A list that couldn't be read is a harness FAIL.
 - The mount script puts a tmpfs at `MP/var/run`, as the running system has,
   and each BE dataset on it as the dump's hint says: `bko-holt zfs-mount -r`
   (the run's bko-holt, put into the backup's and the verify's rescuers) or
@@ -755,7 +913,8 @@ Other tools these runs need:
 **Which host.** Don't pick one by habit. `testvm/pick-host --reserve D M
 --guest GUEST --needs rescuer --needs debs` (D and M from `ram-size.sh` or
 `ram-sizes.tsv`) prints the default host with the most room now that can run
-it, over every default amd64 host. For a set of guests, `ht1-farm.sh` (below,
+it, over every default amd64 host (one whose CPUs are overloaded only when it
+fits on no other now). For a set of guests, `ht1-farm.sh` (below,
 "Queues") spreads one queue over every default host instead.
 
 `ht1.sh GUEST RUN [PHASE...]`, run as root on a test host under a
@@ -830,6 +989,28 @@ That works on a failure's state, which comes back into RAM from
 /bkoscratch for it, but not on a pass's records, which keep no disks or
 repository: run those from `source`.
 
+Two phases do two things at once where the run's reservation holds the
+memory both need (since 2026-12-23): `backup` has fsmeta.py record the source
+while rustic-bko backs it up, and `verify` boots the restored disk while the
+same disk is recorded and judged.  The checks, their lines and the verdict are
+those of a run in turn; both parts end before anything uses what they made, and
+before the verdict.  Neither part can change what the other reads: the disks
+are open read-only on both sides (vm-mount `--ro`, QEMU's `-snapshot`), and a
+restored disk that was written to all the same is the harness's FAIL.  The
+report's `overlap:` lines say what ran at once, or in turn and why:
+
+- `verify` needs what the guest's source phase took (`logs/phases.tsv`) and a
+  tenth, and 8.5 times the source's record as JSON for the judging: a guest
+  with a big tree or a big VM (`garuda`, `deepin25`, `qubes43`, `gnomeos51`)
+  runs in turn unless M covers that;
+- `backup` gives rustic-bko 1.8 GiB and the record the rest of M; a record
+  that needs more fails there and is made again after the backup (a `note:`
+  line);
+- either needs a CPU free (the load, and one, within the host's CPUs);
+- always in turn: raw volumes staged for the backup, BackShot2's cases,
+  EasyOS's timed boot, and everything under `HT_OVERLAP=0` or without a
+  reservation.
+
 `HT_SOURCE_PREP=FILE` runs a script of the test's as root in the source,
 in its throwaway overlay, before the dump, and reboots the source when its
 last line is `REBOOT`.  `prep/tumbleweed-snapper.sh` gives tumbleweed four
@@ -847,12 +1028,20 @@ rounds; the prep keeps its own place (on a writable file system).
 docs/design/leap16.md, L5), whose round trip so covers snapper's chain, the
 old root and a rolled-back default too.
 
-**SELinux on the restored boot** (ht1.sh's `selinux_check`): `leap16*` must
-come up Enforcing, with no relabel pending and no kind of AVC denial since
-boot beyond `SELINUX_KNOWN` (empty until a run shows one to class), or it
-FAILs; `tumbleweed*`, `fedora*` and `rocky*` get the same line as a note
-until each has passed with it once.  The source's state is in
-`logs/source-selinux.txt`, the restored disk's in `logs/restored-selinux.txt`.
+**SELinux on the restored boot** (ht1.sh's `selinux_check`): `leap16*`,
+`tumbleweed*`, `fedora*`, `rocky*`, `ultramarine*` and `kinoite*` must come up
+Enforcing, with no relabel pending and no kind of AVC denial since boot that
+the source's own boot hadn't (beyond `SELINUX_KNOWN`, empty until a run shows
+one to class), or it FAILs. A kind is the permissions, comm, contexts and
+class: a file's name and a sandbox's categories are left out. A record cut
+short, and a source that isn't Enforcing itself, are HARNESS failures. Two get
+the line as a note: `fedora44-arm64`, until a run or a trial boot shows it
+passes, and `nobara*`, whose kernels lack SELinux. The denials are auditd's
+log's and the journal's, which alone has those from before auditd started;
+until 2026-12-23 `ausearch` read its empty stdin instead of the log, so a
+record from before then that says `avc-log auditd` shows no denial whatever
+there was. The source's state is in `logs/source-selinux.txt`, the restored
+disk's in `logs/restored-selinux.txt`.
 `leap16*`'s restored boot must also be under Secure Boot (`sb_check`, mokutil).
 
 `HT_REFORMAT="MOUNT=TYPE ..."` restores onto another filesystem type: every
@@ -919,10 +1108,19 @@ Each run also checks, as the plan asks:
   source; one that fails there too isn't counted.
 - the boot state: the init system's overall state (systemd's
   `is-system-running --wait`) and each failed unit or service that isn't
-  up; the restored boot may have no line its source's lacked.  ht1.sh's
-  `FLAKY_UNITS` leaves out, guest by guest, a unit that fails on some
-  boots and not others whatever the restore did
-  (`logs/bootstate-raw.txt` has each boot as it was): `vanilla3`'s
+  up; the restored boot may have no line its source's lacked.  Under runit
+  (Void, Peppermint) that is each service `sv status` hasn't had in `run`
+  for 10 s, under Debian's sysvinit (`mx25`) each script of the runlevel
+  whose own `status` doesn't say 0.  An init system ht1.sh's `BOOTSTATE`
+  has no branch for is a HARNESS failure that names it, at the end of the
+  source's boot (until 2026-12-23 both machines said `unknown init`, a
+  PASS), and so is no answer; the source's boot of another slot (a rollback,
+  the other root, version or boot environment) is held to the same.
+  ht1.sh's `FLAKY_UNITS` leaves out, guest by guest, a unit that fails on
+  some boots and not others whatever the restore did
+  (`logs/bootstate-raw.txt` has each boot as it was): `peppermint`'s five
+  services that give up when they start before dbus's supervisor
+  (avahi-daemon, bluetooth, elogind, lightdm, network-manager), `vanilla3`'s
   `systemd-networkd-wait-online.service`, and `shadow.service` on
   `endeavouros` and `endeavouros-grub`.  EndeavourOS's installer leaves
   six groups out of /etc/gshadow, so `grpck -r` exits 2 in the guests' own
@@ -937,13 +1135,18 @@ Each run also checks, as the plan asks:
   GRUB's serial menu, on the source first and then on the restored disk,
   which must show what the source's boots did, grub.cfg unwritten and no
   integrity repair by mount-sys ("The ABRoot guest" above).
+- on a SteamOS source, its two slots booted in turn by `--reboot-other` in
+  one QEMU, and its default again, on the source first and then on the
+  restored disk, which must show what the source's boots did ("The SteamOS
+  guest" above).
 - GRUB's embedded LVM ids: every EFI binary on the restored machine's
   mounted vfat file systems that names its prefix by
   `(lvmid/VG-UUID/LV-UUID)` (GRUB's core image when /boot/grub is on an
   LV, as on `gentoo`: load's grub-install re-embeds it) must name the LV
   that holds /boot/grub, by `lvs -o vg_uuid,lv_uuid`; the report says
-  whether those are the source's UUIDs too.  A machine with no such
-  binary has no line (`logs/restored-lvmid.txt`, `source-lvmid.txt`).
+  whether those are the source's UUIDs too.  A source with no such
+  binary has no line (`logs/restored-lvmid.txt`, `source-lvmid.txt`); where
+  the source has one and the restored machine none, that is a FAIL.
 - a guest whose `vm-run-options` enroll a MOK (`--mok`: `anduinos2`, whose
   GRUB is signed on the machine with its own key) boots, source and
   restored disk alike, under Secure Boot with that MOK in shim's MokList.
@@ -1042,6 +1245,22 @@ Each run also checks, as the plan asks:
   saying how many of the UUIDs its records name are on the restored file
   system.  Recorded, never judged.
 
+A check that goes by something of the source's says nothing when that isn't
+there, so a run that lost one would pass like any other.  Two things hold
+that (script audit issue 17).  The records of the embedded LVM ids, the key
+files and the read-only snapshots end in a line of their own, and one
+without it (the ssh got no answer, or was cut) is a harness FAIL, not a
+guest with none.  And `ht_always`, in `ht1.sh` and in `ht1-bsd.sh`, lists
+what runs of the guests with such a thing always say: void-zbm's and
+OpenIndiana's second boot environment, an ostree rollback, an NVRAM entry, a
+key file.  A run with no other FAIL that says fewer of those lines is
+HARNESS, and the FAIL names the check.  A new guest with one gets a line
+there (`test_ht1_quiet.py` fails where a Test2 guest's dump in
+holt/tests/corpus shows one and the list lacks the guest, and asks for a
+line of its own for a guest with no dump there yet); a guest that loses it
+for good (an update) leaves it.  BackShot2's cases aren't held to
+the list.
+
 It differs from the plan above in these ways:
 
 - **The rescuer** is a throwaway overlay of a rescuer image, driven over
@@ -1068,11 +1287,34 @@ It differs from the plan above in these ways:
   is usage.  `judge.py` names both when they differ.
 - **The file check** records fsmeta of the source (mounted read-only) and
   of the restored disk, and `judge.py fs` compares them.  Only what `load`'s
-  boot stage writes by design may differ (`BOOT_STAGE`): `/boot/grub` (or
-  `grub2`), the ESPs' loaders, the rebuilt initramfs files and BLS
-  entries, `zpool.cache`, `/var/log/bko-holt`, dracut's and os-prober's
-  state, and the temporary directories.  `judge.py` lists each with its
-  reason, and prints how many paths each one covered.
+  boot stage writes by design may differ (`BOOT_STAGE`): the rebuilt
+  initramfs files and BLS entries, `zpool.cache`, `/var/log/bko-holt`,
+  dracut's and os-prober's state, the temporary directories, and of GRUB's
+  and the ESP's files only these (script audit issue 12):
+  - in `/boot/grub` (or `grub2`): `grub.cfg`, the platform's modules, the
+    translations, `unicode.pf2` and the starfield theme, each with the
+    restored GRUB package's own bytes.  A module or translation may be gone
+    only where that package has it no more.  `user.cfg` (GRUB's password),
+    `custom.cfg` and other themes are the source's; so are `grubenv`'s
+    bytes, but with `--reformat`;
+  - on the ESP, where load runs grub-install (`/boot/grub`): the loaders and
+    `grub.cfg` in the source's own bootloader-id directory and in
+    `EFI/BOOT`; where it runs `bootctl install`: systemd-boot's, the random
+    seed and `loader/keys`.  Each loader must be a copy of the restored
+    system's own of that name: shim's, MokManager's, fallback's and
+    systemd-boot's in `/usr`, and as `grub*.efi` the signed GRUB there, or
+    grub-install's `core.efi` where none is installed.  `EFI/BOOT/BOOT*.EFI`
+    is shim or systemd-boot, or GRUB where the source's was or where there
+    is no shim or no signed GRUB.  `BOOT*.CSV` is the shim package's, or of
+    the size of the text that Ubuntu's grub-install writes there itself with
+    `GRUB_DISTRIBUTOR`'s name.  Load installs none for Fedora, Rocky,
+    openSUSE, AnduinOS, Limine, rEFInd, ZFSBootMenu, ELILO, Solus, NixOS or
+    Guix, and never writes a second ESP: there the ESP is the source's (a
+    Guix or NixOS loader in a BackShot2 case, `--drifted`, aside);
+  - `/boot`'s SELinux labels may become the policy's, never unlabeled.
+
+  A changed file's mode and owner always count.  `judge.py` lists each rule
+  with its reason, and prints how many paths each one covered.
 - **The dump check** is `judge.py SRC.json DST.json`.  `IGNORED` names
   what can't be kept or changes at every boot, each with its reason: ZFS
   vdev GUIDs and object numbers, btrfs subvolume UUIDs, md members'
@@ -1327,7 +1569,11 @@ the stick, onto an old target: the panel is `holt.img_panel` in
   command-line options (`AuthorizedKeysFile`, `PermitRootLogin
   prohibit-password`, `AllowUsers`, no passwords), which win over the
   image's own settings.  Nothing in the image file changes.  The menu, the
-  prompt and the typing rates are `stick/boot-test.py`'s.
+  prompt and the typing rates are `stick/boot-test.py`'s, and so is
+  `console-rescue`: an image whose console runs bko-rescue must have shown
+  bko-rescue's own screen by then.  At its fallback menu alone no sshd is
+  started, `logs/rescuer-serial.log.vm-run` says why, and the run FAILs at
+  "rescuer boots" at once, with that line.
   `img-boot.d/PLATFORM.json` holds what differs: FreeBSD turns its line
   editor off first, DragonFly is typed at 960 bytes a second, illumos adds
   `/usr/lib/ssh` to the PATH and marks root `NP` (not locked) in the
@@ -1373,11 +1619,14 @@ passed since 2026-11-17.
 2026-11-24) is a plain run, in `RUN/GUEST-json`, whose rebuild and verify
 run a second time with bko-holt's `--json`, the way bko-rescue will run
 it; both drivers take it (ht1.sh, ht1-bsd.sh), and it needs a bko-holt
-with `--json` (`HT_HOLT`, until holt-bin's has one).  HoltTest1's only:
-no Test2 cell is a json one, its lines in the drivers are `# t2-only:
-json` blocks (which key no cell), and its own files, `ht1-json.sh` (the
-second pass) and `ht1-json.py` (its checks; `ht1-json-test.py` tests
-them), are the json variant's harness in holt/spec.json alone.
+with `--json` (`HT_HOLT`, until holt-bin's has one).  Since 2026-12-23 it
+is HoltTest2's cell `GUEST+json` on debian13-stack and freebsd15-geli
+(docs/design/rescue-tui.md, "The +json cells"); on another guest it is run
+by hand.  Its lines in the drivers are `# t2-only: json` blocks, and its
+own files `ht1-json.sh` (the second pass) and `ht1-json.py` (its checks;
+`ht1-json-test.py` tests them): those cells alone key them.  It keeps both
+rebuilds' targets, so it needs more of the RAM disk than the plain run
+(ram-sizes.tsv's json rows; another guest's by hand: `=D`).
 
 - **The text run** is a plain run's but for its key files: in both runs
   the passphrase file and the repository's password file are copies in a
@@ -1453,6 +1702,155 @@ both), `freebsd15-geli`, `openbsd8-crypt` (softraid CRYPTO), `omnios58`
 (ZFS) and `haiku6`, reserved 9, 6, 8, 7 and 7 GiB of RAM disk (peaks 5.6,
 1.6, 5.6, 3.9 and 5.8) and 4-5 GiB of memory (peaks 2.5-3.1 anon).
 
+## A LUKS2 header the dump can't read
+
+Two plain runs of a guest with one LUKS2 container (`ubuntu26-luks`), for
+load's `luks_unread` and `--accept-luks-defaults` (docs/design/layload.md).
+`HT_SOURCE_PREP` readies the damage to the header's metadata on the running
+source, ht1.sh does it last before the dump and reads it back from the disk,
+and nothing reboots; two settings do the rest.
+HoltTest1's only: their lines in ht1.sh and judge.py are `# t2-only:
+luksunread` blocks, which key no Test2 cell, and such a run writes no ledger
+row (`testvm/test2/tests/test_ht1_luksunread.py` tests them).
+
+- **A**, `prep/luks-damage-first.sh` with `HT_KEEP_LUKS=1`: the first copy.
+  The dump runs with `--keep-luks-header all` and the header is written back,
+  without a flag; judge.py allows nothing.
+- **B**, `prep/luks-damage-both.sh` with
+  `HT_LOAD_ARGS="--accept-luks-defaults vda3"`: both copies.  cryptsetup's
+  luksHeaderBackup refuses such a header, so none is kept.  Before anything
+  is written, load without the flag must exit 4 with `luks_unread` and no
+  other problem (logs/rebuild-luks-unread.json); then every load call from
+  the dry run on has it, and judge.py's `--luks-defaults vda3` lets that
+  container's cipher and key size, KDF and tokens differ, by name.
+
+The dump must have `json_error` for the damaged container, else the run is
+HARNESS: any cryptsetup command that reads the header as root repairs a
+damaged first copy from the second (run lu1a, 2026-12-22: ht1.sh's own
+`cryptsetup status`, between the prep and the dump), so the damage may be gone
+before the dump reads it.  The dump itself must not write to the source: its
+own cryptsetup calls run on a private copy of the header (holt/src/lukscopy.rs),
+so logs/source-luks-unread.txt says "copy 1 still damaged" after it (up to run
+lu2a, 2026-12-22, "was repaired": the dump's luksHeaderBackup had done it).
+After the dump the header is put back as it was, since the backup
+opens the container offline, and the source is dumped again:
+dumps/src-read.json is what judge.py holds the restored system to, the data
+offset, sector size, UUID and label included.  B's new container gets the
+guest's old passphrase, so it doesn't show that the old one is lost.
+
+## Comparison runs
+
+Settings for the fsmeta/judge comparisons of one bko-holt against another
+(BASE and FIX, each by `HT_HOLT_BIN=DIR`, DIR/linux/ and DIR/freebsd/
+inside; the user approved the comparisons 2026-12-23).  No Test2 cell
+sets them: their lines are `# t2-only:` blocks (`redump`, `no-t2-row`,
+`key-file-from`, `new-passphrase`, `bootunread`, `guest-key`, `probe`) in
+ht1.sh, ht1-bsd.sh, ht1-offline.sh and ht1-lib.sh, which key no cell
+(`testvm/test2/tests/test_ht1_cmp.py` tests them; `source-disks` in ht1.sh
+and `whole-disks` in vm-mount are cmp-wd-test.py's).  ht1-offline.sh, which
+ht1.sh hands `redox`, `sculpt*` and `qubes*` before it reads them, takes
+`HT_NO_T2_ROW` and refuses the others (exit 2) before anything is made.
+
+- `HT_NO_T2_ROW=1` (ht1.sh, ht1-bsd.sh, ht1-offline.sh): the run writes
+  no Test2 ledger row.  Every comparison run sets it: rows_holt's
+  DEBUG_ENV doesn't know `HT_HOLT_BIN`, so such a run's row, a planned
+  FAIL too, would count for its cell.
+- `HT_SOURCE_REDUMP='NAME=FILE[:off] ...'` (ht1.sh, ht1-bsd.sh): after the
+  source's dump, in the same boot, the source is dumped again by each FILE
+  (an absolute path on the host: another bko-holt build), with the main
+  dump's own flags, into dumps/src-NAME.json (stderr
+  logs/source-dump-NAME.err), in the order given; logs/redump.txt names
+  each FILE by its sha256.  `:off` (ht1.sh only) first runs a fault prep's
+  `/run/bko-fault/off`, once: the fault stays off for every later dump.
+  So `HT_SOURCE_REDUMP="clean=FIX:off baseclean=BASE"` beside a fault prep
+  gives the clean dumps judge.py is run on by hand, and
+  `HT_SOURCE_REDUMP=base=BASE` on a healthy source gives BASE's dump beside
+  the run's own.
+- `HT_KEY_FILE_FROM=STAGE` (ht1.sh, a plain run of a source with a
+  passphrase): the `--key-file` arguments ht1.sh gives load are left out of
+  the dry run, of every stage before STAGE and of their status calls, and
+  given from STAGE on.  `boot` is crypttab-key-link's mixed case: the
+  containers are made with load's temporary key, which the boot stage's
+  key step removes.  With no `--key-file` to leave out, the run is HARNESS.
+- `HT_NEW_PASSPHRASE=1` (ht1.sh; with `HT_KEY_FILE_FROM` at format, mount,
+  restore or boot, and `HT_NO_T2_ROW=1`; not close, which leaves the boot
+  stage no `--key-file`, so its key step leaves one keyslot whichever
+  bko-holt runs it): assemble's prompt for a new passphrase, emulated on
+  a container that has none (KL-M's option (b),
+  on chimera-uefi).  Load asks for one beside its temporary key where GRUB
+  reads /boot through the container or the encrypt hook opens it with a key
+  file of its own, and ht1's ssh can't answer it.  Between the restore and
+  boot stages, each container of a `--key-file NAME=FILE` that
+  `HT_KEY_FILE_FROM` kept from assemble (so made with the temporary key
+  `/run/bko-holt/keys/NAME`, a `/` in NAME as `_`) gets FILE, the share's
+  passphrase, in a keyslot of its own: `cryptsetup luksAddKey
+  --key-file=/run/bko-holt/keys/NAME` with the `--pbkdf` options (and
+  LUKS2's `--hash=`) of the container's last luksFormat in load.log, as the
+  prompt's luksAddKey has them; then FILE must open it, and its luksDump
+  is kept (logs/rebuild-newpass.txt).  The note says whether FILE has the
+  bytes of the key file crypttab gives NAME in the restored tree.  If it
+  has, the boot stage's key step finds that the key file opens the
+  container already, and a bko-holt that then removes the temporary key
+  leaves one keyslot (FILE's, maybe at index 1), one that doesn't leaves
+  two.  It tests that removal, not the prompt.  A NAME with no such
+  luksFormat (a ZFS encryption root) is left as it is, with a note.  It is
+  HARNESS when the luksFormat names a keyslot (`--key-slot=`: which one
+  the prompt would take isn't known), when assemble asked for a passphrase
+  itself, when the add or the check fails, or when no container had the
+  temporary key.
+- `HT_GUEST_KEY=FILE` (ht1.sh; with `HT_NO_T2_ROW=1`): the guest's key when
+  vms/GUEST has none, for a source a prep encrypted (R11's
+  prep/zfs-r11-vault.pass on debian13-zfs).  It is the run's gpass: vm-mount
+  `--key`, the share's passphrase, load's `--key-file NAME=/mnt/share/passphrase`
+  for each LUKS volume and each ZFS encryption root with a passphrase, and
+  the boot stage's key-file check.  Never drop a key file into the shared
+  vms/GUEST instead: other sessions' runs read it.  A guest with a key of
+  its own refuses it (exit 2).
+- `HT_PROBE=FILE` (ht1.sh; with `HT_NO_T2_ROW=1`): a read-only script of the
+  test's, copied to the guest's /run/ht-probe and run as root by `sh` (300 s
+  at most), in the source right after its dump (logs/probe-src.txt, stderr
+  probe-src.err, exit status probe-src.rc) and in the restored system once
+  its boot state is read, before its dump (probe-dst.*).  Its exit status
+  is a note, never a verdict: it is an oracle that doesn't go through
+  bko-holt's dump, which judge.py can't be (two dumps that lose a value
+  the same way agree).  R11's is probe/zfs-r11-probe.sh, judged by
+  `cmp-rig.py r11`.
+- `HT_SOURCE_DISKS='SIZE[,SIZE...]'` (ht1.sh, a plain run of a guest on
+  virtio disks; with `HT_NO_T2_ROW=1`): blank disks (`1G`, `512M`) after the
+  guest's own, which an `HT_SOURCE_PREP` lays out.  From then on each is a
+  disk like those: in every boot, with a target of its own that load is told
+  to map and erase, in the dump, the backup and the judges.  Its content may
+  be on the disk itself, with no partition: vm-mount then counts such a disk
+  as one (`VM_MOUNT_WHOLE_DISKS=1`, set for the run's calls alone).  Six
+  disks at most, the guest's own too.
+- `HT_SOURCE_PREP_KEY=1` (as above, a guest with a passphrase): the
+  passphrase is in the source's /run/ht-prep-pass, root's alone, during each
+  round of the prep, for a container that is to open with it.
+- `cmp-wd.sh` (with cmp-wd-guest.sh and cmp-wd.py) is the whole-disk
+  comparison's rig (2026-12-23): what is on a disk itself, over or under what
+  is left of a partition table, through the BIOS rescuer, each side loading
+  its own dump.  Its header has the cases (wd-A, B, M, F, C, V).  The booted
+  guests' preps are prep/wd-luks.sh (debian13-hostile), prep/wd-md.sh
+  (fedora44-raid) and prep/wd-mixed.sh (fedora44-uefi).  cmp-wd-test.py tests
+  all of it without a VM.
+- `HT_VARIANT=bootunread` (ht1-bsd.sh, a FreeBSD source started by BIOS;
+  in `RUN/GUEST-bootunread`) is a plain run, not `+img`: the run's own
+  bko-holt does the load.  The load's layout.json is
+  dumps/src-bootunread.json, the source's dump with its one freebsd-boot
+  partition's `boot_code` copied from `HT_BOOTUNREAD_PART` (default
+  vtbd1p1) of `HT_BOOTUNREAD_FROM`, a real dump of a boot area read with an
+  error; judge.py reads the source's own dump.  `HT_BOOTUNREAD=base`: the
+  load goes on as a plain run's, the partition on the new disk is noted as
+  written or all zeros, and the restored disk's boot is waited for
+  `HT_BOOTUNREAD_WAIT` polls (default 24, a few minutes).
+  `HT_BOOTUNREAD=fix`: load without `--accept-empty PART` must exit 4 with
+  `boot_area_missing` for that partition alone (logs/rebuild-bootunread.json),
+  inside the refusals' first and last MiB check; every other load call
+  gets the flag; after close the partition must be all zeros, and the
+  `gpart bootcode ... DISK` line of load's note runs in the rescuer with
+  DISK the new disk (logs/rebuild-bootunread-again.txt) before the verify.
+  No `HT_THROUGH`, `HT_RESUME` or `HT_QUICK`.
+
 ## An ESP made by format: HT_VARIANT=espfmt
 
 `HT_VARIANT=espfmt` (ht1-bsd.sh only; H7-09b's end-to-end proof, built
@@ -1470,6 +1868,126 @@ PLAT`, as ImgTest2 leaves it) and the RAM disk, as `+img` does:
     cd ~/backotter-work && WEAR_TAG=ht1:RUN:GUEST-espfmt HT_PORT=2692 HT_VARIANT=espfmt \
       setsid -f ./cmp-run.sh --reserve D M \
         sudo -E testvm/holttest1d/ht1.sh GUEST RUN >/bkoscratch/holttest1d/RUN-GUEST-espfmt.log 2>&1 </dev/null
+
+## bko-rescue on the serial console: HT_VARIANT=rescue
+
+`HT_VARIANT=rescue` (docs/design/rescue-tui.md, RT14; built 2026-12-19 on
+the branch `bko-rescue`) is an `+img` run, in `RUN/GUEST-rescue`
+(`GUEST-rescue-full` with `HT_RESCUE_UI=full`), whose rebuild is
+bko-rescue's, answered over the image's serial console as a person would,
+instead of `bko-holt load`'s stages over SSH.  Source, backup and verify
+are as ever (fsmeta, the boot, health, judge.py's dumps).  The rebuild:
+
+- `config-part.py` writes the source's `system.json` (its dump as the
+  layout, the backup's hostname and repository ID, the repository where
+  the image sees it, a typed password) onto the image's BACKOTTER partition
+  in the run's overlay, before the image boots: only the 64 KiB chunks it
+  changed go into the overlay (`qemu-io write -s`), read back after; the
+  pinned image is never written.
+- This copy's launcher replaces the image's over SSH (RT13's launchers are
+  newer than any image so far): on Linux the serial getty is restarted
+  into it (the run's sshd first moved into a scope of its own, or the
+  restart would take it); on FreeBSD, NetBSD, OpenBSD and DragonFly the
+  root is remounted read-write and the image reboots into it, and
+  img-boot.py starts sshd again from its menu; Haiku's (its
+  `stick/haiku/console` and `on-serial.py`) the same, its BFS root being
+  writable already; on illumos, whose root is the boot archive in RAM, the
+  run's sshd is started again in a contract of its own (`ctrun`, from
+  img-boot.py's own sshd line) and the serial console's SMF instance
+  (`backotter/console:serial`) is restarted into it from the shell
+  img-boot.py left (an image without `ctrun`: that shell execs the
+  launcher as `on-tty` starts it).  `logs/rescue-image.txt` has the
+  image's bko-rescue version and each file's sha256, read back over SSH
+  and hashed on the host (the illumos image has no sha256 tool).
+- `rescue-drive.py` connects to img-boot.py's relay (`IMG_BOOT_RELAY`, a
+  Unix socket in R), reads `bko-rescue --profile` in bko-rescue's own
+  shell, and answers: the machine, the password, the newest backup, each
+  old disk onto its target, Review's confirmations, Restore, Done.  Plain
+  mode (`TERM=dumb`'s numbered questions), or `HT_RESCUE_UI=full`, where
+  every byte after the first screen goes through `testvm/rescue/screen.py`
+  (a sequence outside the console's profile is a FAIL) and the Done box
+  must draw whole.  `logs/rescue/` has the transcript, the profile and
+  `result.json`.
+- Then `load --only status` must say partition, format and close done and
+  nothing next (on the BSDs format's datasets of a pool close exported, which
+  status can't see, are a note), and the decoy must keep its filesystem.
+
+No refusals, dry run or stage-by-stage load: bko-rescue's one `load
+--through close` is the rebuild.  Plain mode is HoltTest2's cell
+`GUEST+rescue` (docs/design/rescue-tui.md, "The +rescue cells") and writes
+its ledger row, a run by hand too; full mode is no cell and writes none.  Its
+lines are `# t2-only: rescue` blocks, which key those cells alone.  Not built yet,
+and refused at the start (exit 2), never run with a setting dropped:
+GELI or softraid sources, UEFI sources (bko-rescue's load
+writes NVRAM, and verify boots on a fresh one), arm64 guests (the getty
+restart is ttyS0's), and `HT_FIT`, `HT_REFORMAT`, `HT_POOLS` (so
+`truenas25-mirror`, unless `HT_POOLS` is set, empty), `HT_THROUGH`,
+`HT_RESUME` and `HT_QUICK`, which bko-rescue's one load doesn't take.  On
+the BSDs it stopped at the disk chooser: bko-holt's plan refused every disk
+when the repository is on a mount other than `/` (docs/design/rescue-tui.md,
+"What RT14 built"), fixed in bko-holt (`holds()`: an empty device number
+matches nothing); with that bko-holt and this branch's bko-rescue put on
+the image (`HT_RESCUE_HOLT`, `HT_RESCUE_BIN`) freebsd15, openbsd8, netbsd11
+and dragonfly6 pass, plain and full (2026-12-20), and omnios60 too, the
+same day.  Haiku publishes a new table's partitions only at boot: there
+bko-holt stops after partition (exit 6) and bko-rescue shows Restart to go
+on; the driver presses Restart (its exit 3), ht1-bsd.sh waits for the
+restart, readies the disks and the repository again (status and bko-holt's
+partition records in `logs/rescue-status-restarted.txt`), and runs the
+driver again with `--resume`, which requires Resume's Go on and goes on to
+Done (the first pass in `logs/rescue-1/`, `logs/rescue-drive-1.log`;
+docs/design/rescue-tui.md, "Haiku: the restart after partitioning").
+A restart asked for anywhere else is a FAIL.  The driver's `--backup-disk`
+(the repository's disk, by name; not on illumos, whose rows show models)
+requires bko-rescue to say it "holds the backup being restored" and fails
+a chooser that offers it.  `logs/rescue-plan.txt` has the image's df and
+bko-holt's plan without `--map`, as Disks asks it.  On illumos every
+virtio disk is a "Virtio Block Device" with no serial in bko-holt's plan,
+so the decoy is made 2 GiB bigger there and the driver picks a target its
+chooser doesn't name by its size (`--target-size`, given there alone: on
+the other systems the decoy is the target's size, so a size could pick it;
+the chooser is read once its redraw has ended).  The driver puts
+each `--map` pair onto the old disk whose row names its source (a disk shown
+by its model goes by position), and stops when the rows aren't one a pair.
+A decoy whose label blkid can't find (exit 2) is a FAIL; only no answer
+over ssh is a HARNESS.  A run whose bko-rescue doesn't reach Done skips
+verify.  The ok line names the bko-rescue it drove (its version, which has
+no commit, its sha256's head, the pin's or `HT_RESCUE_BIN`'s): a PASS
+without `HT_RESCUE_BIN` tests the pin's bko-rescue, not this copy's.  Every
+file put on the image (launcher, bko-rescue, bko-store) is checked by its
+sha256 before it is renamed into place.  On FreeBSD and NetBSD the harness
+loads the zfs module before bko-rescue when the image hasn't (bko-holt's
+plan loads it, a source without ZFS too, and its version line would land on
+the screen): the ok line carries that as a known finding.  A run whose
+phases didn't all run (a shell error in one ends the phase loop) is a
+harness FAIL, not a PASS.
+`HT_RESCUE_BIN=FILE` puts FILE on the image as its bko-rescue, for one newer
+than the pin's (ht1.sh with this copy's bko-store beside it; ht1-bsd.sh onto
+the root with the launcher, before the reboot or the console's restart).
+`HT_RESCUE_HOLT=FILE` puts FILE there as the image's bko-holt too, the one
+bko-rescue's plan and load run, and the source's and verify's dumps are
+FILE's (the backup keeps the pin's rustic-bko):
+build both natively with `build-holt.sh` (`HOLT_CRATE=rescue` for
+bko-rescue) into a directory of the run's own.  In a Test2 run (`T2_CELLS`)
+the two are always given, what the next image will carry unless set:
+rescue-bin's `PLAT/bko-rescue`, refused (exit 2) where the host hasn't it, and
+the run's own bko-holt (`HT_HOLT_BIN`'s).  `HT_RESCUE_REST=1` (ht1.sh only;
+bko-backup.md, BB12) puts the repository behind a rest-server of the run's own
+that wants a login (`restic-rest-server` on the host's loopback, 10.0.2.2 from
+the image; a password made for the run): system.json has the address with the
+user's name only, and the driver types a wrong password at bko-rescue's "Log in to",
+presses Log in again, and types the right one.  At Done the password may be
+nowhere (bko-rescue's session file with it, `repo-url`, is wiped before the
+boot stage's programs run; one left is a FAIL): the image, its config
+partition (raw), its journal, the command lines sampled during the restore
+and the run's logs are searched for it, and the server's log must have the
+refusal and the data read.  It is no cell's run, and writes no Test2 ledger
+row.  The variant needs the pin and the RAM disk, as `+img` does, and mtools
+and qemu-io on the host:
+
+    cd ~/backotter-work && WEAR_TAG=ht1:RUN:GUEST HT_PORT=2697 HT_VARIANT=rescue [HT_RESCUE_UI=full] \
+      setsid -f ./cmp-run.sh --reserve 6 5 \
+        sudo -E testvm/holttest1d/ht1.sh GUEST RUN >/bkoscratch/holttest1d/RUN-GUEST-rescue.log 2>&1 </dev/null
 
 ## Where a run works, and what it keeps
 
@@ -1531,7 +2049,14 @@ All three drivers write the same way, through `ht1-lib.sh`:
   before its RESULT line: …`, `… was ended by SIGTERM …`, `FAIL harness: …:
   the run was stopped …`; the driver's stderr, the job's log, has bash's
   own reason) and `RESULT: FAIL (…; ended … before its RESULT, exit N)`,
-  that FAIL counted.  `logs/kept.txt` says which:
+  that FAIL counted.  A run that comes to its end without every phase it
+  was asked for is a FAIL too: an arithmetic or expansion error in a phase
+  (a `$((…))` over a command's empty answer) ends bash's whole loop over
+  the phases, and the driver goes on after it with no FAIL said, which was
+  a PASS until 2026-12-23.  `ht_phase_end` counts the phases that end, and
+  `ht_summary` says the harness's failure (`FAIL the run ended after 2 of
+  its 4 phases (…), with no FAIL said: a shell error in the rebuild phase
+  (the run's log)`, exit 1).  `logs/kept.txt` says which:
   `pass:`, `overrun:`, `swept:` or `lost: records only …`, or `fail:
   everything kept …`.
 
@@ -1681,10 +2206,12 @@ All three drivers write the same way, through `ht1-lib.sh`:
   `kept.txt`) and this host's facts and appends one row to
   `T2_HOST_ROOT/ledger/HOST.jsonl` (default `/bkoscratch/test2`): the
   cell (`holt:GUEST[+VARIANT]`), its verdict (PASS, FAIL, HARNESS for a
-  refusal, an overrun or no RESULT line, LOST for a run ended by a signal
-  or whose records couldn't be copied), the per-check needs, the inputs it
-  was keyed on, the tree's commit (a copy's `T2-COPY.json`, else the
-  synced tree's `.backotter-commit`) and the wear tag.  It is best effort:
+  refusal, an overrun, no RESULT line or a `RESULT: PASS` whose report and
+  phases.tsv don't show every phase asked for begun and ended, LOST for a
+  run ended by a signal or whose records couldn't be copied), the
+  per-check needs, the inputs it was keyed on, the tree's commit (a copy's
+  `T2-COPY.json`, else the synced tree's `.backotter-commit`) and the wear
+  tag.  It is best effort:
   at most 35 s, nothing written into R or K, and one `note:` line in the
   caller's log, `note: Test2 ledger row ID` or why there is none (no
   `t2-host` in that testvm/, its exit, or `took over 30 s`); the exit code,
@@ -1717,6 +2244,16 @@ All three drivers write the same way, through `ht1-lib.sh`:
   judge-test.py`, or `python3 -m unittest discover`), over hand-made dumps:
   the `--fit` mode's cases, where a wrong partition, a wrong amount, a
   changed UUID or a fit that didn't happen must all fail.
+- **Where they run.** `t2 self-test`, so gate:selftest, runs
+  `judge-test.py`, and every other `*-test.sh` and `*-test.py` here as a
+  test each (`testvm/test2/tests/test_ht1_programs.py`): the `cmp-*` rigs',
+  `fault-prep-test.sh`, `ht1-bsd-test.sh`, `ht1-json-test.py` and, on a
+  Linux controller only (it reads `/proc`), `ht1-snap-test.sh` without an
+  IMAGE.  That file runs three programs from outside this directory too
+  (`compare/rt-decoder-test.sh`, `go-netbsd-fix-test.sh` and
+  `rolog/make-dirty-test.sh`).  By hand
+  still: `ht1-lib-test.sh` on a host, after a change of `ht1-lib.sh`,
+  `ht1.sh`, `ht1-queue.sh` or `ram-size.sh`, and `ht1-snap-test.sh IMAGE`.
 
 Each run also records, in `logs/`:
 
@@ -1727,7 +2264,9 @@ Each run also records, in `logs/`:
   ht1.sh, of the run's copy of it in the share), rustic-bko, the driver,
   ht1-lib.sh, judge.py, fsmeta.py, vm-run, vm-mount and the debs and
   bcachefs; the rescuer image and the guest's disks (size, mtime, inode,
-  and the rescuer's `.sha256`).  The report's `binaries:` line has
+  and the rescuer's `.sha256`); for `HT_VARIANT=rescue`, also the sha256
+  of rescue-drive.py, config-part.py, img-boot.py, drive.py, screen.py and
+  the launchers the run puts on the image.  The report's `binaries:` line has
   bko-holt's and rustic-bko's sums, and where rustic-bko came from.
   ht1.sh's report also has a `note:` line naming any setting for debugging
   or tests that is set (`HT_QUICK`, `HT_THROUGH`, `HT_KEEP`, `HT_FAIL_AT`,
@@ -1807,7 +2346,7 @@ as root, no RAM disk) says why in its `.out` file only: its log,
 `queue/RUN/runner-HOST.log`, begins once it runs.
 
 - **todo** has a line per guest, `GUEST[+VARIANT][=D][%M]` (`#` starts a
-  comment): `+bigger`, `+oneshot`, `+degraded`, `+img`, `+smaller`,
+  comment): `+bigger`, `+oneshot`, `+degraded`, `+img`, `+json`, `+smaller`,
   `+fitbigger`, `+nearfull` or `+refuse` is `HT_VARIANT`, and `=D`
   and `%M` override ram-size.sh's sizes.  `ht1-queue.sh --order GUEST...`
   prints guests biggest first, for writing it.  Lines are taken from the

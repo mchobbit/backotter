@@ -932,3 +932,163 @@ typed, typed without it) and `bs1-qemu.py --virtio --luks-typed --luks-off`
 on `pikaos4-luks` PASS on Chopin (run `pika-4-20261127-064355`, the
 restored system unlocked by the drive, verify 0 unexpected)
 (docs/design/pikaos.md, "Rehearsed").  Not yet run on the Thinkpad.
+
+## Built, family S and systemd-gpt-auto-generator (2026-12-12)
+
+The problem comes from CentOS Stream 10's Standard Partition install
+(docs/design/centos.md, "Rehearsal 2"). blivet gives /home's LUKS partition
+the Discoverable Partitions type Linux /home. systemd-gpt-auto-generator
+then opens it in the booted system as `home`, whatever crypttab says.
+crypttab's unit for the same partition, `luks-<UUID>`, races it at each
+boot. After adopt, gpt-auto's unit would have no key, and it asks with no
+timeout. The user chose option A on 2026-12-12.
+
+- **The fix.** Family S renames such a late volume's crypttab line to
+  gpt-auto's name (`lk_ga_volume`). crypttab's
+  `systemd-cryptsetup@home.service` is in /run/systemd/generator, which has
+  priority over gpt-auto's copy in generator.late (systemd.unit(5)). So
+  crypttab's unit replaces gpt-auto's and opens /home with the drive's key
+  spec.
+- **When it applies.** `lk_ga_name` follows systemd 257:
+  systemd-gpt-auto-generator(8), and upstream v257's gpt-auto-generator.c,
+  dissect-image.c, blockdev-util.c and proc-cmdline.c. All of these must
+  hold:
+  - systemd is init, and the generator is installed and not masked;
+  - this is not a container;
+  - `systemd.gpt_auto` is not false, in the SystemdOptions EFI variable or
+    then /proc/cmdline (`rd.systemd.gpt_auto` counts only in the initrd);
+  - the partition is on the root's disk (`blockdev_get_root`: one dm level
+    down, a single disk) and the disk is GPT;
+  - its type is Linux /home (`home`) or Linux server data (`srv`), with no
+    no-auto attribute, and it is the first partition of that type.
+  - /var, /var/tmp and swap are left out: their rules were not verified.
+- **Only the name field changes.** `lk_tab_edit`'s S edit takes `|NEW|OLD`.
+  It matches the line by the open name, NEW or OLD, so the line is renamed
+  whichever unit won this boot's race, and a rerun reproduces it.
+- **Refusals.** The install is attended when the old name or the volume's
+  UUID is used elsewhere, which the rename could break: the command line,
+  fstab, kdump.conf, dracut's configuration, GRUB's defaults,
+  /etc/kernel/cmdline, the BLS entries or /etc/systemd/system. Both the
+  plain and the unit-name forms count (dashes escaped as `\x2d`), in the
+  files and in their path names (drop-in directories, `.wants` links). It
+  is also attended when crypttab has more than one line for the volume.
+- **A behaviour change.** Before this, a family S install whose /home-typed
+  partition fstab mounts as `/dev/mapper/luks-<UUID>` was adopted. It is
+  now family A (attended), because the rename would break that mount.
+  Mounts by file system UUID, as Anaconda writes them, are not affected.
+- **SystemdOptions.** It is read as `proc_cmdline_parse()` reads it: PID 1's
+  one-line copy, `/run/systemd/efivars/SystemdOptions-<vendor>` (v257's
+  efivars.c). PID 1 writes no copy under Secure Boot, so there only
+  /proc/cmdline counts.
+- **The record.** It lists the volume under its new name. It gains
+  `renamed='NEW:UUID:OLD ...'` only when a line was actually renamed. A
+  line already named `home`, or no line at all (gpt-auto opened /home
+  alone, and adopt adds the line under that name), is no rename. The rename
+  is logged only once the install is family S. So other records stay byte
+  for byte as before. `--luks-off` puts crypttab back from its
+  original.
+- **Unchanged.** Other families, early volumes, and family S volumes gpt-auto
+  doesn't open are handled exactly as before.
+
+Unit tests:
+- test_bs1_luks.py: `TabEdit`'s rename cases, `GptAutoName`, `AdoptGptAuto`
+  on EL10's files, and `AdoptD`'s family D case;
+- test_centos_bootstrap.py: `FamilyS.test_home_renamed_for_gpt_auto`.
+
+Not rehearsed yet: the CentOS rehearsal's drive boot checks it.
+
+## Built, family S late volumes under SELinux (2026-12-12)
+
+CentOS Stream 10's rehearsal 3 (docs/design/centos.md, "Rehearsal 3") hung
+in the drive boot, and nothing opened /home. The cause is not CentOS's
+alone. It holds for any family S install on dracut with SELinux on and a
+late volume.
+
+- systemd-cryptsetup-generator mounts a line's key device on
+  `/run/systemd/cryptsetup/keydev-NAME`, and mkdirs that directory itself.
+  Only EEXIST is allowed. On any other error the line gets no unit (v257's
+  `generate_device_mount`).
+- In the booted system, EL10's policy lets the generator's domain
+  (`systemd_cryptsetup_generator_t`) search /run/systemd (`init_var_run_t`),
+  but not add to it.
+- An early volume's directory was made in the initramfs, which has no
+  policy, so it works. A late volume's line gets no unit, and its device
+  waits with no time limit.
+
+The fix:
+
+- `lk_kd_setup`'s dracut module `98backshot1-keydev` writes a tmpfiles.d
+  file into the image only, not into the root's tmpfiles.d. It makes
+  `/run/systemd/cryptsetup` and each late volume's `keydev-NAME`, mode
+  0700, in the initramfs. The booted system's mkdir then finds them.
+- **Why search is enough.** At switch-root, systemd's mount_setup relabels
+  /run after loading the policy. So the directories are `init_var_run_t`,
+  and the generator's mkdir stops at EEXIST before any permission check.
+- **Newer policies.** Those that label a new `cryptsetup` directory in
+  /run/systemd by name (`init_pid_filetrans`) are still hit whenever an
+  early volume exists: the initramfs made the directory, and the relabel
+  made it `init_var_run_t`.
+- **When it applies.** Only on dracut, and only when SELinux is on. On
+  means selinuxfs is mounted, or /etc/selinux/config's last `SELINUX=` is
+  `enforcing` or `permissive`: an adopt in a `selinux=0` boot must still
+  serve the next normal boot.
+  - The module is not added on every S:dracut install with a late volume.
+    An install without SELinux doesn't need it, and is left as it was.
+- **Checks.** `lk_check` checks the remade image's lines. It also checks
+  that the image has systemd-tmpfiles and
+  `sysinit.target.wants/systemd-tmpfiles-setup.service`. The module's
+  `depends()` names systemd alone, on purpose: an old dracut that lacks
+  systemd-tmpfiles still builds, and this check refuses that image.
+- **Kernel updates.** Later kernel and dracut updates keep the module,
+  because 90-backshot1.conf asks for it (intended). `--luks-off` removes
+  both.
+- **Names.** A late volume whose name is not plain (`[A-Za-z0-9._:-]`)
+  makes the install attended. systemd's `keydev-NAME-umount.service` can
+  hold neither `+` nor `@`.
+- **Not handled:** a late `header=FILE:DEV` line's `headerdev-NAME`. With
+  no early volume and a name-labelling policy, the module's
+  /run/systemd/cryptsetup line leaves that directory `init_var_run_t`, so
+  the generator couldn't add `headerdev-NAME`.
+
+Unit tests (test_bs1_luks.py, `AdoptGptAuto`):
+- the directory for /home, renamed or not, and none for the early volumes;
+- rerun, then off;
+- none without SELinux or without a late volume;
+- SELinux from /etc/selinux/config alone, including permissive, a quoted
+  value, a later `disabled`, and a commented line;
+- a late name with `+` or `@`: attended;
+- `lk_check` failing on an image without the file, and on one without
+  systemd-tmpfiles or its setup unit.
+
+The fake dracut runs the module's `install()`. The image's real dracut and
+systemd-tmpfiles were also tried on the rehearsal's image, in a chroot.
+
+Not rehearsed yet.
+
+## A key mount left after the boot (2026-12-14)
+
+- **What happened.** On g3 (CentOS Stream 10, family S), a boot unlocked by
+  the drive left the drive mounted, read-only, at
+  `/run/systemd/cryptsetup/keydev-luks-UUID`. The booted system's systemd had
+  started the key mount again for the root volume, which was open already, so
+  its umount service did not run again. It is a race: the next boot left
+  nothing.
+- **The effect.** `backshot1` took the first mount of the drive's label, this
+  one, and phase 1 stopped: "Read-only file system".
+- **The fix.** `backshot1`'s `DRIVE` never takes a mount under
+  `/run/systemd/cryptsetup/keydev-*` (or `/run/cryptsetup-keydev-*`). It uses
+  another mount of the label, or makes its own.
+- **Why it remounts first.** A mounted file system has one superblock, and
+  the kernel refuses a read-write mount of it while it is read-only (EBUSY,
+  "Can't mount, would change RO state", fs/super.c). So when only key mounts
+  are there, `DRIVE` remounts one read-write, then mounts the drive at its
+  own place. The key mount stays: an unmount could take the key from a volume
+  still being opened. From the kernel's source; not run on a real leftover
+  yet.
+- `release-drive` unmounts every mount of the label, as before;
+  `reboot-other` does now too. The FreeBSD lane has no such mounts.
+- `backshot1`'s `LANE_SH` (`drive-info`, `drive-label`) does as `DRIVE`, by
+  the drive's partition; it remounts before a new label too, which ext4
+  takes only read-write.
+
+Unit tests: test_bs1_drive.py, test_bs1_steps.py (`LaneSh`).

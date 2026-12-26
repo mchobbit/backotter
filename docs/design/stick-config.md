@@ -117,14 +117,22 @@ only those two variables, never commands.  It is a GRUB environment block
 
 GRUB uses `bko_default` only when it is one of the harmless ids, which boot
 the BackOtter menu and never back up or restore:
-`advanced>bko-rescue`, `advanced>bko-rescue-nomodeset`,
-`advanced>more>bko-rescue-serial`, `advanced>more>bko-rescue-toram` and
-`advanced>more>bko-rescue-toram-serial`.  Any other value is ignored and the
-menu waits as usual.  Remote access then needs `authorized_keys` as well.
+`other>bko-rescue`, `other>bko-rescue-nomodeset`, `other>bko-rescue-serial`,
+`other>bko-rescue-toram` and `other>bko-rescue-toram-serial`, or the same
+entries' paths in the older menus, before Other Options (`advanced>bko-rescue`,
+`advanced>bko-rescue-nomodeset`, `advanced>more>bko-rescue-serial`,
+`advanced>more>bko-rescue-toram` and `advanced>more>bko-rescue-toram-serial`)
+and with Advanced inside Other Options (`other>advanced>bko-rescue` and so on),
+which it takes as aliases (boot-menu.md, "Automatic low-RAM mode").  Any other value is ignored and the menu waits as usual.  Remote access then needs `authorized_keys` as well.
 
 `bko-holt stick --boot-default ID [--boot-timeout N]` writes the file;
-`--boot-default none` removes it.  No image ships one, so a stick boots
-nothing by itself unless someone asked.
+`--boot-default none` removes it.  It runs only on Linux started off that
+very stick (holt/src/stick/boot.rs): it finds the partition through the
+disk the running system was started from (`/cdrom`, or `live-media=`), so
+it can't write a stick that is merely plugged in, nor from another
+computer; README.txt says so for someone who finds the partition in a file
+manager.  No image ships one, so a stick boots nothing by itself unless
+someone asked.
 
 ## The image marker, inside the image
 
@@ -321,6 +329,16 @@ control character, or holds a password (`user:password@`: never in a URL,
 the stick asks for it) is refused: that machine's own URL stands, the rest
 of the file applies, and a note names the machine, never the URL.
 
+An `sftp://[USER@]HOST[:PORT]/PATH` URL's PATH is always from `/` on the
+server, never from the login's home as restic's `sftp:` takes it
+(approved 2026-12-10 by the user): rustic-bko reaches sftp through
+opendal, whose root is absolute.  The login name is the URL's USER, else
+root; the login is by key only (no password), and the server's key must
+be in root's known_hosts in RAM first (bko-rescue's host-key screen).
+bko-rescue does so (built 2026-12-10), and bko-holt's own runs too
+(built 2026-12-14: holt/src/sftp.rs, `--ssh-key FILE`; holt-json.md's
+open question 49, backup-store.md's open question 3).
+
 Readers (`bko-holt stick`, holt-json.md's "bko-holt-stick") strip a UTF-8
 byte-order mark first, since some Windows editors write one and JSON
 doesn't allow it, and read the file with the same 64 KiB limit as
@@ -498,7 +516,8 @@ What the backup tool must do (not built: it comes with the backup tool):
 
 1. Run `bko-holt dump --luks-header-dir D`, D a new directory of its own,
    mode 0700, in RAM (dump's default, `/run/bko-holt/luks-headers`, is in
-   RAM too).  The dump names each file (`luks2-header-UUID.img`).
+   RAM too).  The dump names each file (`luks2-header-UUID.img`; another
+   container's with that UUID, a cloned disk's, `luks2-header-UUID-sdb3.img`).
 2. Back up those files in the same snapshot as the system's files, at
    `/.bko-holt/luks-headers/FILE` (`luksfetch::REPO_DIR` in bko-holt).
    Same snapshot: the headers and the layout are from one moment.  With a
@@ -833,7 +852,10 @@ What the backup tool must do (not built: it comes with the backup tool):
    tool never forgets one by ID, and never removes the tag.  Only the user
    removes one, by hand (`forget ID`).  The tool's status says how many it
    keeps.  (The tool's forget policy itself isn't designed yet; this is
-   the one rule it must keep.)
+   the one rule it must keep.)  One exception (the user, 2026-12-22): a
+   snapshot labelled `bko-raw` is one raw volume's image, not a backup, and
+   bko-stick-backup removes those its own stopped run left (stick-backup.md,
+   "Raw volumes").
 3. Write nothing to the stick for that backup (step 4 of "Which copy
    wins" isn't reached): the stick keeps the copy of the last backup that
    passed.
@@ -1144,7 +1166,11 @@ passwords.
 Cheap sticks yanked mid-write are how FAT gets corrupted.  `backotter stick
 repair` makes the same checks as a write (marker present, the config partition's
 number and size as recorded) and runs `fsck.vfat -a` on the config partition.
-Only if that fails, and only after the user confirms, it reformats the config
+When the file system is then clean, its label and serial are the recorded ones
+and only `stick.json` is bad, it writes that file again, nothing else, and asks
+nothing (decided by the user, 2026-12-22; bko-backup.md, "Stick update").
+Only if more than that is wrong, or that file can't be written, and only
+after the user confirms, it reformats the config
 partition with the recorded label and serial and writes `stick.json` again,
 keeping `stick_id` if it could still be read.  It is the one command that
 formats anything, and it never touches the rest of the stick.
@@ -1183,6 +1209,12 @@ compares `system.json`'s `requirements` with the marker:
   document, with its words; a marker with no `holt_features` is warned
   too.  marker.py only says so on standard error, so an image built from
   an older holt-bin is still made;
+- when system.json's repository is on a rest-server that wants a login (a
+  user's name in its address), the marker's `holt_features` should list
+  `repo_file` (bko-backup.md, BB12, 2026-12-22): without it the stick
+  can't log in, and bko-rescue stops at Repository.  `schema_warnings`
+  gives `rest_login_unsupported`, for a marker with no `holt_features`
+  too;
 - for kernel modules, the backup tool can't check the stick's module list from
   the marker alone; schema 1 only warns when the machine runs a newer kernel
   series than the stick (say 7.2 against 7.0);

@@ -2,12 +2,14 @@
 # Build a FreeBSD test guest for BackOtter: an unattended install from an
 # official ISO into a qcow2 disk image, under QEMU with KVM.
 #
-# Usage: ./make-freebsd.sh [--uefi-geli | --bios-geli | --geli-ufs | --zfs-mirror]
+# Usage: ./make-freebsd.sh [--uefi-geli | --bios-geli | --bootpool-geli | --geli-ufs |
+#                           --zfs-mirror]
 #                          VERSION ROOT_FS WORK_DIR
 #   e.g. ./make-freebsd.sh 15.1 zfs vms/freebsd15
 #        ./make-freebsd.sh 14.5 ufs vms/freebsd14-ufs
 #        ./make-freebsd.sh --uefi-geli 15.1 zfs vms/freebsd15-geli
 #        ./make-freebsd.sh --bios-geli 15.1 zfs vms/freebsd15-geli-bios
+#        ./make-freebsd.sh --bootpool-geli 15.1 zfs vms/freebsd15-geli-bootpool
 #        ./make-freebsd.sh --geli-ufs 15.1 ufs vms/freebsd15-geli-ufs
 #        ./make-freebsd.sh --zfs-mirror 15.1 zfs vms/freebsd15-mirror
 #
@@ -23,9 +25,9 @@
 #   id_ed25519, .pub      SSH key that logs in as root
 #   install-serial.log    the installer's serial console
 #   vm-run-options        with CPUS or MEMORY set: "--cpus N --memory MB",
-#                         how vm-run must boot it; with --uefi-geli or
-#                         --geli-ufs, "--uefi --no-secure-boot" (the loader
-#                         isn't signed)
+#                         how vm-run must boot it; with --uefi-geli,
+#                         --bootpool-geli or --geli-ufs, "--uefi
+#                         --no-secure-boot" (the loader isn't signed)
 #   console-passphrase    with any GELI option: GELI's passphrase (mode 600),
 #                         which the loader asks for on the console at boot
 #   console-passphrase-slot1, geli-p4.key
@@ -56,6 +58,21 @@
 # which asks for the passphrase), the pool on GELI as --uefi-geli's, and the
 # swap partition onetime-encrypted (/dev/vtbd0p2.eli in fstab).  Host name
 # fbsdN-gelib.  docs/design/geli2.md.
+#
+# --bootpool-geli (zfs only): what bsdinstall makes with "Encrypt Disks?
+# yes" and a boot pool (ZFSBOOT_BOOT_POOL, 2 GB): UEFI, ESP, a plain pool
+# "bootpool" holding /boot (/boot a link to bootpool/boot), onetime swap,
+# and zroot on a GELI provider made with -b but not -g, keyed by the
+# passphrase and the key file /boot/encryption.key both (geli.md's
+# keyed_by both), which the loader preloads (loader.conf's
+# geli_PROV_keyfile0_*).  The loader asks "GELI Passphrase:" itself
+# (geom_eli_passphrase_prompt), and the kernel attaches the provider with
+# that and the key file.  The layout family F of BackShot1's FreeBSD lane
+# unlocks without typing (docs/design/freebsd-bs1.md, D7, F11).  15.1's
+# scripted install of it neither finishes nor boots as it is: see
+# freebsd/installerconfig for the three fixes (bootpool unmounted before
+# the installer's export of zroot, zpool.cache copied to /etc/zfs, the ESP
+# mounted late).  Host name fbsdN-gelip.
 #
 # --geli-ufs (ufs only): UEFI, UFS root on GELI with GELIBOOT (passphrase in
 # key slot 0, console-passphrase-slot1's in slot 1), plain swap, and /data on
@@ -97,17 +114,18 @@ while [[ ${1:-} == --* ]]; do
     case $1 in
     --uefi-geli) geli=yes gelivar=uefi ;;
     --bios-geli) geli=yes gelivar=bios ;;
+    --bootpool-geli) geli=yes gelivar=bootpool ;;
     --geli-ufs) geli=yes gelivar=ufs ;;
     --zfs-mirror) mirror=yes ;;
     *) die "unknown option $1" ;;
     esac
     shift
 done
-[[ $# -eq 3 ]] || die "usage: $0 [--uefi-geli | --bios-geli | --geli-ufs | --zfs-mirror] VERSION ROOT_FS WORK_DIR"
+[[ $# -eq 3 ]] || die "usage: $0 [--uefi-geli | --bios-geli | --bootpool-geli | --geli-ufs | --zfs-mirror] VERSION ROOT_FS WORK_DIR"
 version=$1 root_fs=$2
 [[ $version =~ ^[0-9]+\.[0-9]+$ ]] || die "VERSION looks like 15.1, not '$version'"
 case $root_fs in zfs|ufs) ;; *) die "ROOT_FS must be zfs or ufs" ;; esac
-[[ $gelivar != uefi && $gelivar != bios || $root_fs == zfs ]] || die "--$gelivar-geli needs ROOT_FS zfs"
+[[ $gelivar != uefi && $gelivar != bios && $gelivar != bootpool || $root_fs == zfs ]] || die "--$gelivar-geli needs ROOT_FS zfs"
 [[ $gelivar != ufs || $root_fs == ufs ]] || die "--geli-ufs needs ROOT_FS ufs"
 [[ $mirror == no || $root_fs == zfs ]] || die "--zfs-mirror needs ROOT_FS zfs"
 [[ $mirror == no || $geli == no ]] || die "--zfs-mirror and a GELI option don't go together"
@@ -120,6 +138,7 @@ announce_url=https://www.freebsd.org/releases/${version}R/announce.asc
 guest_name=${GUEST_NAME:-fbsd$major}
 [[ $gelivar == uefi ]] && guest_name=${GUEST_NAME:-fbsd$major-geli}
 [[ $gelivar == bios ]] && guest_name=${GUEST_NAME:-fbsd$major-gelib}
+[[ $gelivar == bootpool ]] && guest_name=${GUEST_NAME:-fbsd$major-gelip}
 [[ $gelivar == ufs ]] && guest_name=${GUEST_NAME:-fbsd$major-gelu}
 [[ $mirror == yes ]] && guest_name=${GUEST_NAME:-fbsd$major-mirror}
 [[ $guest_name =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "GUEST_NAME '$guest_name' isn't a host name"
@@ -167,11 +186,12 @@ hash=$(printf '%s' "$password" | openssl passwd -6 -stdin)
 [[ -e id_ed25519 ]] || ssh-keygen -q -t ed25519 -N '' -C "root@$guest_name test guest" -f id_ed25519
 umask 022
 
-boot_type=BIOS extra_map=() extra_files=() zfs_disks=vtbd0 zfs_vdev=stripe swap_geli=
+boot_type=BIOS extra_map=() extra_files=() zfs_disks=vtbd0 zfs_vdev=stripe swap_geli= boot_pool=
 [[ $mirror == yes ]] && zfs_disks="vtbd0 vtbd1" zfs_vdev=mirror
-[[ $gelivar == bios ]] && swap_geli=1
-if [[ $gelivar == uefi || $gelivar == bios ]]; then
-    [[ $gelivar == uefi ]] && boot_type=UEFI
+[[ $gelivar == bios || $gelivar == bootpool ]] && swap_geli=1
+[[ $gelivar == bootpool ]] && boot_pool=1
+if [[ $gelivar == uefi || $gelivar == bios || $gelivar == bootpool ]]; then
+    [[ $gelivar == uefi || $gelivar == bootpool ]] && boot_type=UEFI
     umask 077
     openssl rand -base64 24 | tr -dc 'A-Za-z0-9' >console-passphrase
     umask 022
@@ -204,6 +224,7 @@ fi
 sed -e "s|@ROOT_PASSWORD_HASH@|$hash|" -e "s|@HOSTNAME@|$guest_name|g" -e "s|@ROOT_FS@|$root_fs|g" \
     -e "s|@AUTHORIZED_KEY@|$(cat id_ed25519.pub)|" -e "s|@BOOT_TYPE@|$boot_type|" \
     -e "s|@ZFS_DISKS@|$zfs_disks|" -e "s|@ZFS_VDEV_TYPE@|$zfs_vdev|" -e "s|@ZFS_SWAP_GELI@|$swap_geli|" \
+    -e "s|@ZFS_BOOT_POOL@|$boot_pool|" \
     "$here/freebsd/installerconfig" >"$work/installerconfig"
 if grep -n '@[A-Z_]\+@' "$work/installerconfig"; then die "installerconfig placeholders left unfilled"; fi
 xorriso -osirrox on -indev "$ISO" -extract /boot/loader.conf "$work/loader.conf" 2>/dev/null ||
@@ -215,7 +236,7 @@ rm -f "$media"
 # The ISO's own El Torito images are hidden outside its file tree, so xorriso
 # can't carry them over; boot the copy from /boot/cdboot instead (BIOS only:
 # the installer runs by BIOS even when it installs a UEFI guest, --uefi-geli,
-# --geli-ufs).
+# --bootpool-geli, --geli-ufs).
 xorriso -indev "$ISO" -outdev "$media" \
     -boot_image any discard -boot_image any bin_path=/boot/cdboot \
     -boot_image any emul_type=no_emulation -boot_image any load_size=2048 \
@@ -251,7 +272,7 @@ grep -q '^BACKOTTER-INSTALL: OK' install-serial.log ||
 qemu-img snapshot -c fresh-install "$DISK"
 [[ $mirror == no ]] || qemu-img snapshot -c fresh-install "$DISK_B"
 opts=()
-[[ $gelivar == uefi || $gelivar == ufs ]] && opts+=(--uefi --no-secure-boot)
+[[ $gelivar == uefi || $gelivar == bootpool || $gelivar == ufs ]] && opts+=(--uefi --no-secure-boot)
 [[ $mirror == yes ]] && opts+=(--disk "$DISK_B")
 [[ $CPUS == 2 && $MEMORY == 2048 ]] || opts+=(--cpus "$CPUS" --memory "$MEMORY")
 [[ ${#opts[@]} -eq 0 ]] || echo "${opts[*]}" >vm-run-options

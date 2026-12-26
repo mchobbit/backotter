@@ -19,7 +19,9 @@ polls every POLL_S (30 s) for the stop files and its wall: on a stop, or past wa
 ends only the pids in KEEP/pids: fuzzers (proc) SIGINT, then SIGKILL after GRACE_S (30 s);
 root children `sudo -n kill`; guests QMP quit.  The verdict: PASS (exit 0, no finding), FAIL
 (raw findings in KEEP/findings.jsonl), HARNESS (another exit, a class not built yet, the
-overrun), STOPPED (a stop file).  Handlers come with their steps (jobs.BUILT); today only og2's
+overrun; a fuzz job's exit 3 also when it had findings before: they are collected all the same),
+STOPPED (a stop file).  Handlers come with their steps (jobs.BUILT): replay and
+minimize (OG2-11a, og2lib/rm.py: KEEP/replay.jsonl, KEEP/minimized.jsonl) and og2's
 test class `noop` (sleep; params: seconds, exit, finding, ignore_int; cmd: an argv run once with
 {tree}, {keep}, {ram} and {tool:NAME} filled in, and crash_on_fail: its failing output is a crash
 finding: og2's plant self-tests use it as a harness).
@@ -38,7 +40,7 @@ import subprocess
 import sys
 import time
 
-from . import (Og2Error, canonical, guard, host_root, jobs, pid_alive, ram_root, read_json, read_jsonl,
+from . import (Og2Error, canonical, guard, host_root, jobs, pid_alive, proc_zombie, ram_root, read_json, read_jsonl,
                short_host, utc_now, write_json, wt_dir)
 
 POLL_S = float(os.environ.get("OG2_POLL_S") or 30)
@@ -100,10 +102,53 @@ sys.exit(int(p.get("exit", 0)))
 """
 
 
+S6_HANDLER = ("import sys; sys.path.insert(0, {og2!r}); from og2lib import s6; "
+              "sys.exit(s6.handler_main({cls!r}))")
+RM_HANDLER = ("import sys; sys.path.insert(0, {og2!r}); from og2lib import rm; "
+              "sys.exit(rm.handler_main({cls!r}))")
+PROP_HANDLER = ("import sys; sys.path.insert(0, {og2!r}); from og2lib import props; "   # OG2-5
+                "sys.exit(props.handler_main())")
+LAYOUT_HANDLER = ("import sys; sys.path.insert(0, {og2!r}); from og2lib import layouts; "   # OG2-9
+                  "sys.exit(layouts.handler_main())")
+FUZZ_HANDLER = ("import sys; sys.path.insert(0, {og2!r}); from og2lib import fuzz; "   # S1: og2lib/fuzz.py
+                "sys.exit(fuzz.handler_main())")
+S4A_HANDLER = ("import sys; sys.path.insert(0, {og2!r}); from og2lib import {mod}; "   # OG2-7
+               "sys.exit({mod}.handler_main())")
+
+
 def handler_argv(job):
     """(argv, None) for a built class, (None, why) for one built in a later step."""
     if job["cls"] == "noop":
         return [sys.executable, "-c", NOOP], None
+    if job["cls"] in ("replay", "minimize"):            # OG2-11a: og2lib/rm.py
+        og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        return [sys.executable, "-c", RM_HANDLER.format(og2=og2, cls=job["cls"])], None
+    if job["cls"] in ("san", "mutants"):               # OG2-10: og2lib/s6.py
+        og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        return [sys.executable, "-c", S6_HANDLER.format(og2=og2, cls=job["cls"])], None
+    if job["cls"] == "layout" or (job["cls"] == "rescuer" and str(job.get("target") or "").startswith("layout.")):
+        og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # OG2-9: og2lib/layouts.py (S5)
+        return [sys.executable, "-c", LAYOUT_HANDLER.format(og2=og2)], None
+    if job["cls"] == "prop":                            # OG2-5: og2lib/props.py (bb.*: parity.py)
+        og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        return [sys.executable, "-c", PROP_HANDLER.format(og2=og2)], None
+    if job["cls"] == "fuzz":                            # S1 (OG2-4's og2-fuzz): og2lib/fuzz.py
+        og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        return [sys.executable, "-c", FUZZ_HANDLER.format(og2=og2)], None
+    if job["cls"] == "build":                           # dispatch's first job on a host: og2lib/fuzz.py
+        og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        return [sys.executable, "-c", FUZZ_HANDLER.format(og2=og2).replace("handler_main", "build_main")], None
+    if job["cls"] in ("faultguest", "rescuer") and not str(job.get("target") or "").startswith("bb."):
+        og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # OG2-7: S4a, P7 md/LVM, RMvm
+        mod = "faultguest" if job["cls"] == "faultguest" else "loadkill"
+        return [sys.executable, "-c", S4A_HANDLER.format(og2=og2, mod=mod)], None
+    if job["cls"] == "fault" or (job["cls"] == "faultguest" and str(job.get("target") or "").startswith("bb.")):
+        og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # OG2-8: S4b host faults, fault guest
+        mod = "bbfault" if job["cls"] == "fault" else "bbguest"
+        return [sys.executable, "-c", S4A_HANDLER.format(og2=og2, mod=mod)], None
+    if job["cls"] == "guest":                           # OG2-6: S3 [bb], og2lib/guestrt.py
+        og2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        return [sys.executable, "-c", S4A_HANDLER.format(og2=og2, mod="guestrt")], None
     return None, f"class {job['cls']} is built in {jobs.built_in(job['cls'])}; og2-host has no handler for it yet"
 
 
@@ -171,11 +216,7 @@ def running(pid):
     """pid_alive, a zombie (exited, not reaped yet: our own child) counting as gone."""
     if not pid_alive(pid):
         return False
-    try:
-        with open(f"/proc/{int(pid)}/stat", encoding="utf-8", errors="replace") as f:
-            return f.read().rsplit(")", 1)[-1].split()[0] != "Z"
-    except (OSError, IndexError, ValueError):
-        return True
+    return proc_zombie(pid) is not True       # unreadable: running (/proc's stat, or the Mac's ps)
 
 
 def end_pids(keep, grace=None, sleep=time.sleep):
@@ -271,8 +312,11 @@ def run_job(path, poll=None, now=time.time):
             break
     if verdict is None:
         n = len(read_jsonl(os.path.join(keep, "findings.jsonl")))
-        if n:
-            verdict, reason = "FAIL", f"{n} raw finding{'s' if n != 1 else ''}"
+        found = f"{n} raw finding{'s' if n != 1 else ''}"
+        if rc == 3 and job["cls"] == "fuzz":           # fuzz.Harness: what it found before never hides it
+            verdict, reason = "HARNESS", "handler exit 3" + (f"; {found} kept" if n else "")
+        elif n:
+            verdict, reason = "FAIL", found
         elif rc == 0:
             verdict = "PASS"
         else:
@@ -303,7 +347,7 @@ def job_status(keep):
 
 
 def probe(run):
-    """{host, run, stop, beacon, jobs: [{job, status, cls, reserve, slots, vm, verdict}]}."""
+    """{host, run, stop, beacon, jobs: [{job, status, cls, reserve, slots, vm, verdict, wall_s (what it ran)}]}."""
     base = os.path.join(host_root(), "runs", run)
     out = []
     try:
@@ -317,7 +361,8 @@ def probe(run):
             continue
         res = read_json(os.path.join(keep, "result.json")) or {}
         out.append({"job": n, "status": job_status(keep), "cls": j.get("cls"), "reserve": j.get("reserve"),
-                    "slots": j.get("slots"), "vm": j.get("vm"), "item": j.get("item"), "verdict": res.get("verdict")})
+                    "slots": j.get("slots"), "vm": j.get("vm"), "item": j.get("item"), "verdict": res.get("verdict"),
+                    "wall_s": res.get("wall_s")})
     return {"host": short_host(), "run": run, "stop": os.path.exists(run_stop_path(run)),
             "beacon": os.path.exists(os.path.join(T2_HOST_ROOT, "batch-running.json")), "jobs": out}
 

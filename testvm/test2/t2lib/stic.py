@@ -11,7 +11,7 @@ the copy, write_cells, replan, the StopEngine) after the pull, facts, preflight,
 plan and copy (steps 1-5), and does the pull, the derived rows and the report
 after (steps 8-10).  Called without a ctx.run (by hand, or by tests), the run is
 this module's own: ctx.options["run"] gives its id, directories and copy (or it
-makes them), it takes MAC_ROOT/runs/.lock-stic, and it writes the derived rows.
+makes them), it takes MAC_ROOT/runs/.lock-stic, and it writes no derived rows.
 
 The flow (2.2):
   1. The round: built when the plan's set is pending (the fork heads' round,
@@ -26,7 +26,7 @@ The flow (2.2):
      cached by path, size, mtime and inode); then every key again.  Without it
      such a guest's rows could never be valid.
   2. cells.json on every host (R1 6), each host's planned keys in it.
-  3. The fast archiver gate (gate:fork:*, gate:fork-root:restic, gate:bin:*)
+  3. The fast archiver gate (gate:fork:*, gate:fork-root:*, gate:bin:*)
      when the gate plan has any of them due: a failure starts no guest, and a
      gate that can't be loaded or planned refuses the run (exit 2).  As a
      SweepTest2 child (options.gate_fresh) every layer is due, fresh: a layer
@@ -63,12 +63,17 @@ The flow (2.2):
      running on the same --out, and counts the rows its first part fed again;
      an error here stops our drive.py (SIGINT, then SIGTERM: its PID is ours),
      whose started checks run on for a resume.
+     A guest that is due for a FAIL at one host's key, where the hosts' inputs
+     differ, has to pass on that host (the plan's own_host), and drive.py takes no
+     host per guest: once that round is over, one more of the same mark for each
+     such host, with --hosts HOST and an --out of its own.
   5. One more drive.py round, mark RUN-r2 and cells-r2.json, for the reruns of
      the host-lost rows (attempt 2, rerun_why host-lost: a pass is a PASS) and of
      the FAILs (attempt 2, rerun_of attempt 1's row, the known flake attempt 1's
      FAIL lines match: rows_stic's full-line match) and the class members of a
      representative whose attempt 1 FAILed (fanout:CLASS, their attempt 1),
-     a known flake or not, unless the run was stopped.
+     a known flake or not, unless the run was stopped (and one for each host as in
+     step 4).
   6. The result: per cell, ran or not, its rows (the decisive one last, also
      as final_row) and final verdict, for run.py's derived rows (a class row
      for each class-pending member of a representative that passed) and report.
@@ -95,6 +100,8 @@ import time
 
 from . import harness_stop, mac_root, utc_now
 from . import facts as factsmod
+from . import report
+from . import swap as swapmod
 
 DRIVE = os.path.join("testvm", "stictest1", "drive.py")
 POLL = 30
@@ -271,8 +278,8 @@ class Stops:
 
 # Run on a host after wear.py's own functions (stdin, read only): this run's bytes on
 # the physical disks by its wear tags in jobs.log (R22: never other sessions'), and
-# the host's pswpout counter.
-HOST_LOAD = r'''
+# the host's swap-out to disk (facts_host.swap_out, sent with it).
+HOST_LOAD = swapmod.CODE + r'''
 _d = json.loads(_T2_DATA)
 _run, _lo = _d["run"], _d.get("lo")
 _jobs = read_jobs(_d.get("log") or DEFAULT_LOG) or []
@@ -282,15 +289,6 @@ for _j in _jobs:
     if (_run in _p or _run + "-r2" in _p) and (_lo is None or (_j.t or 0) >= _lo):
         _ours += _j.physical_bytes()
         _kept += _j.kept_bytes()   # a job's SSD scratch (scratch=ssd) and a failed run's kept state (keep=)
-_sw = None
-try:
-    with open("/proc/vmstat") as _f:
-        for _l in _f:
-            if _l.startswith("pswpout "):
-                _sw = int(_l.split()[1])
-except OSError:
-    pass
-import os as _os
 _boot = _up = None   # the host rule's look (run.HostWatch): the boot id and the uptime
 try:
     with open("/proc/sys/kernel/random/boot_id") as _f:
@@ -299,7 +297,7 @@ try:
         _up = float(_f.read().split()[0])
 except (OSError, ValueError, IndexError):
     pass
-sys.stdout.write(json.dumps({"ours": _ours, "kept": _kept, "pswpout": _sw, "page": _os.sysconf("SC_PAGE_SIZE"),
+sys.stdout.write(json.dumps({"ours": _ours, "kept": _kept, "swap_out": swap_out(),
                              "boot": _boot, "up_s": _up}) + "\n")
 '''
 
@@ -340,17 +338,6 @@ class Env:
         except Exception as e:   # noqa: BLE001 - the rows already pulled still count
             self.log(f"pull: {type(e).__name__}: {e}")
         return list(ledger.view(fill_wear=False).rows)
-
-    def append_mac(self, rows):
-        from . import ledger, mac_ledger_file
-        done = []
-        for r in rows:
-            c = ledger.complete(r, host="mac")
-            e = ledger.validate(c)
-            if e:
-                raise SticError(f"derived row {r.get('origin')}: " + "; ".join(e[:6]))
-            done.append(c)
-        return ledger.append(mac_ledger_file(), done) if done else []
 
     def spawn(self, argv, logpath, env):
         """drive.py, here: a Popen, its output to LOGPATH (in our process group: a
@@ -456,7 +443,7 @@ class Env:
         return r.rc == 0, r.errtext.strip()[-300:]
 
     def host_load(self, host, run, lo):
-        """{ours, kept, pswpout, page, boot, up_s} on HOST (R22's inputs, and the host rule's look;
+        """{ours, kept, swap_out, boot, up_s} on HOST (R22's inputs, and the host rule's look;
         kept: the part of ours the write rule leaves out, wear.Job.kept_bytes: the jobs' SSD
         scratch, scratch=ssd, and failed runs' kept state, keep=),
         {"answer": False} when HOST didn't answer (the ssh failed or timed out), or None."""
@@ -671,7 +658,7 @@ class SticRun:
                     if rr is None:
                         continue
                     cells[guest_of(pc.cell)] = self.entry(pc, h, int(rr.get("attempt") or 2), {
-                        k: v for k, v in rr.items() if k in ("rerun_of", "flake", "rule", "reasons", "rerun_why")})
+                        k: v for k, v in rr.items() if k in ("rerun_of", "flake", "rule", "reasons", "rerun_why", "first_fails")})
                 elif pc.status == "due":
                     cells[guest_of(pc.cell)] = self.entry(pc, h)
             doc = {"v": 1, "run": self.info["id"], "word": self.info["word"], "family": "stic", "attempt": attempt,
@@ -866,6 +853,9 @@ class SticRun:
             gp = self._gp
             if gp is None:
                 gp = self._gp = gate.gate_plan(gctx) if hasattr(gate, "gate_plan") else None
+                self.state["gate_notes"] = report.class_lines(gp) if getattr(gp, "cells", None) else []
+                for n in self.state["gate_notes"]:
+                    self.log("gate: " + n)
         except Exception as e:   # noqa: BLE001 - a gate that can't be planned refuses the run
             return False, f"the {part} archiver gate can't be planned: {type(e).__name__}: {cut(e, 200)}"
         if gp is None:
@@ -997,16 +987,16 @@ class SticRun:
             self.env.sleep(SLOW_SETTLE_S)   # (cmp-run.sh takes its place in the line a moment after it starts)
 
     # -- 4./5. drive.py --
-    def drive_argv(self, mark, guests, cells_path, attempt, first):
+    def drive_argv(self, mark, guests, cells_path, attempt, first, host=None):
         c = self.info["copy"]
-        out = os.path.join(self.info["mac_dir"], "drive" if mark == self.info["id"] else "drive-r2")
+        out = os.path.join(self.info["mac_dir"], ("drive" if mark == self.info["id"] else "drive-r2") + (f"-{host}" if host else ""))
         argv = [sys.executable, "-B", os.path.join(self.ctx.checkout, DRIVE),
                 "--t2-run", self.info["id"], "--t2-copy", c["path"], "--t2-cells", cells_path,
                 "--t2-attempt", str(attempt), "--logs-mark", mark, "--bin", self.info["bin"], "--out", out,
                 "--stop-file", os.path.join(self.info["mac_dir"], "stop"),
                 "--skip-file", os.path.join(self.info["mac_dir"], "skip"),
                 "--hold-file", os.path.join(self.info["mac_dir"], "hold"),
-                "--hosts", ",".join(self.info["hosts"])]
+                "--hosts", host or ",".join(self.info["hosts"])]
         if first:
             argv += ["--first", ",".join(first)]
         w = getattr(getattr(self, "engine", None), "watch", None)   # (a host that never answers again: its checks LOST)
@@ -1080,20 +1070,19 @@ class SticRun:
                 n += 1
         self.log(f"resume: {n} row(s) of the run's first part counted again by the stop rules")
 
-    def swap0(self, host, now_pages):
-        """pswpout at the run's start on HOST: the facts the run began with, else the first reading."""
+    def swapped(self, host, now):
+        """The bytes swapped out to disk on HOST since the run's start (the facts the run began
+        with, else the first reading) at NOW (swap.reading's), or None."""
         with self.mu:
             base = self.state.setdefault("swap0", {})
-            if host not in base:
+            if not isinstance(base.get(host), list):    # (an older run's: a bare pswpout)
                 opts = getattr(self.ctx, "options", None) or {}
                 for f in ((opts.get("facts_start") or {}).get(host), (self.ctx.facts or {}).get(host)):
-                    v = ((f or {}).get("preflight") or {}).get("pswpout")
-                    if isinstance(v, int):
-                        base[host] = v
+                    v = swapmod.reading(((f or {}).get("preflight") or {}).get("swap_out"))
+                    if v is not None:
+                        base[host] = list(v)
                         break
-                else:
-                    base[host] = now_pages
-            return base[host]
+            return swapmod.since(base, host, now)
 
     def check_hosts(self):
         """R22's host rules: swap-out on a host (HostHolds: it holds that host alone), and this
@@ -1120,9 +1109,7 @@ class SticRun:
                     self.act(ans, said[-1][len(ans):].lstrip(": ") if said else f"{h}: held by the host rule")
             if got.get("answer") is False:
                 continue
-            sw = got.get("pswpout")
-            base = self.swap0(h, sw) if isinstance(sw, int) else None
-            swap = (sw - base) * int(got.get("page") or 4096) if isinstance(sw, int) and isinstance(base, int) else None
+            swap = self.swapped(h, swapmod.reading(got.get("swap_out")))
             ours, kept = got.get("ours"), got.get("kept")
             kept = kept if isinstance(kept, (int, float)) and kept > 0 else 0
             with self.mu:
@@ -1164,15 +1151,24 @@ class SticRun:
     def landed(self, mark):
         return self.final_rows(mark)
 
-    def drive_round(self, mark, guests, cells_path, attempt, first=()):
-        argv, out = self.drive_argv(mark, guests, cells_path, attempt, first)
+    def drive_rounds(self, mark, guests, cells_path, attempt, first=()):
+        """MARK's drive.py rounds: GUESTS on any host, then, for each host that a guest must run on (PlanCell.own_host), its."""
+        at = {guest_of(c.cell): c.own_host for c in self.plan.cells}
+        for host in [None] + sorted({at.get(g) for g in guests} - {None}):
+            gs = [g for g in guests if at.get(g) == host]
+            if gs and (host is None or not self.stopped()):
+                self.drive_round(mark, gs, cells_path, attempt, [g for g in first if g in gs], host)
+
+    def drive_round(self, mark, guests, cells_path, attempt, first=(), host=None):
+        argv, out = self.drive_argv(mark, guests, cells_path, attempt, first, host)
+        name = f"{mark} on {host}" if host else mark
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", T2_HOST_ROOT=self.host_root())
         with self.mu:
-            self.state.setdefault("drives", {})[mark] = {"argv": argv, "out": out, "guests": list(guests)}
+            self.state.setdefault("drives", {})[name] = {"argv": argv, "out": out, "guests": list(guests)}
         self.save()
         busy, n, waited = self._env("driver_busy"), 0, False
         if busy is not None and busy(out):   # a resumed run's earlier drive.py runs on: no second one
-            self.log(f"drive.py {mark}: an earlier drive.py still runs on {out}: waiting for it")
+            self.log(f"drive.py {name}: an earlier drive.py still runs on {out}: waiting for it")
             waited = True
             while busy(out):
                 self.feed_rows(mark)
@@ -1185,22 +1181,22 @@ class SticRun:
                 self.env.sleep(POLL)
         if self.guards_check():   # a run-wide stop before this round began: no drive.py at all
             if waited:   # (the earlier drive.py ran checks: what it did, not "not started")
-                landed = self.landed(mark)
+                landed = [g for g in self.landed(mark) if g in guests]
                 ds = (self._env("drive_state") or (lambda o: None))(out) or {}
                 with self.mu:
-                    self.state["drives"][mark].update(
+                    self.state["drives"][name].update(
                         exit=None, rows=len(landed), started=sorted(g for g, j in (ds.get("jobs") or {}).items() if g in guests),
                         skipped="the earlier drive.py ended; no new one: a run-wide stop rule tripped")
                 self.save()
-                self.log(f"drive.py {mark}: the earlier one ended; no new one: a run-wide stop rule tripped")
+                self.log(f"drive.py {name}: the earlier one ended; no new one: a run-wide stop rule tripped")
                 return None
             with self.mu:
-                self.state["drives"][mark].update(exit=None, rows=0, started=[],
+                self.state["drives"][name].update(exit=None, rows=0, started=[],
                                                   skipped="a run-wide stop rule tripped before it began")
             self.save()
-            self.log(f"drive.py {mark}: not started: a run-wide stop rule tripped")
+            self.log(f"drive.py {name}: not started: a run-wide stop rule tripped")
             return None
-        self.log(f"drive.py {mark}: {len(guests)} checks: {' '.join(guests)}")
+        self.log(f"drive.py {name}: {len(guests)} checks: {' '.join(guests)}")
         p = self.env.spawn(argv, os.path.join(out, "drive.out"), env)
         rc, n = None, 0
         try:
@@ -1221,12 +1217,12 @@ class SticRun:
                 stop = self._env("stop_child")
                 if stop is not None:
                     stop(p, self.log)
-        landed = self.landed(mark)
+        landed = [g for g in self.landed(mark) if g in guests]
         ds = (self._env("drive_state") or (lambda o: None))(out) or {}
         started = sorted(g for g, j in (ds.get("jobs") or {}).items() if g in guests)
         big = {g: x for g, x in (ds.get("too_big") or {}).items() if g in guests}
         with self.mu:
-            d = self.state["drives"][mark]
+            d = self.state["drives"][name]
             d.update(exit=rc, rows=len(landed), started=started)
             if big:   # over every host's ceiling: drive.py started none of them (the plan keeps them off)
                 d["too_big"] = big
@@ -1269,7 +1265,7 @@ class SticRun:
 
     # -- 5. reruns and fan-out --
     def reruns(self, rows1):
-        """cells-r2.json's cells: {cell: {attempt, rerun_of, flake, rule, reasons}}: the FAILs
+        """cells-r2.json's cells: {cell: {attempt, rerun_of, flake, first_fails, rule, reasons}}: the FAILs
         again (attempt 2, with the known flake rows_stic matched over attempt 1's full FAIL
         lines and run.out: the row's extra.flake), and the members of a representative whose
         attempt 1 FAILed (fanout:CLASS, attempt 1), a known flake or not: a run has one
@@ -1280,8 +1276,8 @@ class SticRun:
                 if r.get("verdict") not in RERUN_VERDICTS:
                     continue
                 fl = (r.get("extra") or {}).get("flake")
-                out[r["cell"]] = {"attempt": 2, "rerun_of": r["id"], "flake": fl, "rule": "rerun",
-                                  "reasons": [f"attempt 1 {r['verdict']} (row {r['id']})"
+                out[r["cell"]] = {"attempt": 2, "rerun_of": r["id"], "flake": fl, "first_fails": list(r.get("fails") or []),
+                                  "rule": "rerun", "reasons": [f"attempt 1 {r['verdict']} (row {r['id']})"
                                               + (" (a known flake)" if fl else "")]}
         for r in rows1.values():   # (judged again: one that landed before its host went away is host-lost now)
             if r.get("verdict") in INCONCLUSIVE and r.get("id"):
@@ -1308,37 +1304,6 @@ class SticRun:
                                                f"(row {r['id']}){fl}"]})
         return out
 
-    # -- 6. derived rows (only when this module runs the run itself) --
-    def inputs_for(self, pc, host=None):
-        res = getattr(pc, "res", None) or {}
-        hosts = ([host] if host else []) + [h for h in self.info["hosts"] if h != host]
-        for h in hosts:
-            if h in res and getattr(res[h], "inputs", None):
-                return res[h].inputs, getattr(res[h], "spec", None)
-        from . import keys
-        src = keys.TreeSource(self.ctx.checkout)
-        specs = keys.Specs(src)
-        for h in hosts:
-            f = (self.ctx.facts or {}).get(h)
-            if f:
-                r = keys.resolve(pc.cell, src, f, specs, {"set": self.info.get("set")})
-                return r.inputs, r.spec
-        return None, None
-
-    def derived(self, pc, kind, via, rule, reasons, needs=None, host=None):
-        inputs, spec = self.inputs_for(pc, host)
-        if inputs is None:
-            return None
-        c = self.info["copy"]
-        dirty = c.get("dirty")
-        return {"origin": f"derived:{self.info['id']}:{pc.cell}:{kind}", "family": "stic", "cell": pc.cell,
-                "kind": kind, "start": None, "run": self.info["id"], "word": self.info["word"], "rule": rule,
-                "reasons": list(reasons)[:20], "attempt": 1, "inputs": inputs, "spec": spec, "planned_key": None,
-                "valid": True, "verdict": "PASS", "class": "pass", "needs": dict(needs or {}), "counts": {},
-                "fails": [], "gm": 0.0, "wall_s": 0, "waits_s": 0, "wear": {}, "ram_peak_kib": None, "seed": None,
-                "commit": c.get("commit"), "committed": dirty == {}, "dirty": dirty, "copy": c.get("id") or "copy",
-                "logs": None, "meta": {"derived": kind}, "extra": {}, "via": via, "note": None}
-
     def decisive(self, r1, r2):
         """(the cell's decisive row, its verdict): attempt 2's, unless it is HARNESS or LOST
         after attempt 1's FAIL, which then stands."""
@@ -1348,36 +1313,13 @@ class SticRun:
         fin = r2 or r1
         return fin, (fin or {}).get("verdict")
 
-    def derived_rows(self, rows1, rows2):
-        rows, notes = [], []
-        for cl in self.plan.classes or []:
-            rep = guest_of(cl.get("rep") or "")
-            r, v = self.decisive(rows1.get(rep), rows2.get(rep))
-            if r is None or v != "PASS" or not r.get("valid"):
-                continue
-            ran = set(rows1) | set(rows2)
-            for m in cl.get("members") or []:
-                pc = self.plan.cell(m if m.startswith("stic:") else f"stic:{m}")
-                if pc is None or guest_of(pc.cell) == rep or pc.status != "class-pending" or guest_of(pc.cell) in ran:
-                    continue
-                d = self.derived(pc, "class", r["id"], f"class:{cl.get('class')}",
-                                 [f"covered by {rep}'s PASS (row {r['id']})"], r.get("needs"), r.get("host"))
-                if d is None:
-                    notes.append(f"no inputs for {pc.cell}: no class row")
-                    continue
-                d["meta"].update({"class": cl.get("class"), "rep": f"stic:{rep}"})
-                rows.append(d)
-        word = getattr(self.plan, "word", None)
-        if getattr(word, "form", "bare") == "bare" or getattr(word, "stale", False):
-            for pc in self.plan.by_status("carried"):
-                if not pc.via:
-                    continue
-                d = self.derived(pc, "carried", pc.via, pc.rule or "carry", pc.reasons)
-                if d is None:
-                    notes.append(f"no inputs for {pc.cell}: no carried row")
-                    continue
-                rows.append(d)
-        return rows, notes
+    def stopped(self):
+        return any(s.split(" ")[0].rstrip(":") in STOPPING for s in self.stops)
+
+    def refused(self):
+        """Why drive.py started nothing of attempt 1's, each of its rounds refused; or None."""
+        ds = [d.get("refused") for n, d in (self.state.get("drives") or {}).items() if n.split(" ")[0] == self.info["id"]]
+        return ds[0] if ds and all(ds) else None
 
     # -- the whole --
     def go(self, resume=False):
@@ -1422,21 +1364,19 @@ class SticRun:
                 slow = threading.Thread(target=self.slow_gate, daemon=True)
                 slow.start()
                 self.slow_first()
-                self.drive_round(info["id"], guests, info["cells_path"], 1, self.first_guests(pcs))
+                self.drive_rounds(info["id"], guests, info["cells_path"], 1, self.first_guests(pcs))
             with self.mu:
                 st["phase"] = "drive2"
             self.save()
         rows1 = self.final_rows(info["id"])
-        stopped = any(s.split(" ")[0].rstrip(":") in STOPPING for s in self.stops)
-        refused1 = ((st.get("drives") or {}).get(info["id"]) or {}).get("refused")
         if st["phase"] == "drive2":
-            rr = {} if refused1 else self.reruns(rows1)
+            rr = {} if self.refused() else self.reruns(rows1)
             g2 = sorted(guest_of(c) for c in rr)
-            if g2 and not stopped:
+            if g2 and not self.stopped():
                 with self.mu:
                     st["reruns"] = rr
                 self.write_cells(2, rr)
-                self.drive_round(info["id"] + "-r2", g2, info["cells_r2_path"], 2, [])
+                self.drive_rounds(info["id"] + "-r2", g2, info["cells_r2_path"], 2)
             elif g2:
                 self.log(f"no rerun round: the run stopped ({'; '.join(self.stops)}): {' '.join(g2)}")
             with self.mu:
@@ -1445,17 +1385,11 @@ class SticRun:
         if slow is not None:
             slow.join()
         rows2 = self.final_rows(info["id"] + "-r2")
-        derived, ids, notes = [], [], []
-        if self.rs is None:   # run.py's finish() writes them when it runs the run
-            derived, notes = self.derived_rows(rows1, rows2)
-            ids = self.env.append_mac(derived) if derived else []
-            with self.mu:
-                st["derived"] = [list(x) for x in ids]
         with self.mu:
             st["phase"] = "done"
             st["end"] = utc_now()
         self.save()
-        return self.result(rows1, rows2, derived, ids, notes)
+        return self.result(rows1, rows2)
 
     def started(self, cell):
         g = guest_of(cell)
@@ -1471,17 +1405,14 @@ class SticRun:
                 return factsmod.too_big_words(x.get("needs") or [0, 0], x.get("ceilings") or {}, True)
         return None
 
-    def result(self, rows1, rows2, derived=(), ids=(), notes=()):
+    def result(self, rows1, rows2):
         st = self.state
         want = set(st.get("due") or []) | set(st.get("reruns") or {})
         cells, bad = [dict(c, outcome=c.get("outcome") or "ran") for c in st.get("gate_cells") or []], []
         # (a gate layer that didn't pass stopped the run, but a host-lost slow one stops nothing: it fails here)
         bad += [f"{c.get('cell')} {c.get('verdict')} (host lost)" for c in st.get("gate_cells") or []
                 if c.get("host_lost") and c.get("verdict") not in ("PASS", None)]
-        notes = list(notes)
-        by_cell = {}
-        for x, (rid, _) in zip(derived, ids):
-            by_cell.setdefault(x["cell"], []).append((x, rid))
+        notes = ["gate: " + n for n in st.get("gate_notes") or []]
         for pc in self.plan.cells:
             g = guest_of(pc.cell)
             r1, r2 = rows1.get(g), rows2.get(g)
@@ -1505,10 +1436,7 @@ class SticRun:
                 elif fin.get("valid") is False:
                     bad.append(f"{pc.cell} PASS, but its row {fin.get('id')} is invalid: {cut(fin.get('note'), 140)}")
                 continue
-            d = by_cell.get(pc.cell) or []
-            if d:
-                outcome = d[0][0]["kind"]
-            elif pc.cell in want and self.too_big(pc.cell):
+            if pc.cell in want and self.too_big(pc.cell):
                 outcome = "too-big"
                 bad.append(f"{pc.cell} too big: {self.too_big(pc.cell)}")
             elif pc.cell in want:
@@ -1520,10 +1448,7 @@ class SticRun:
                 outcome = "skipped"
             cells.append({"cell": pc.cell, "outcome": outcome, "attempt": 1, "rule": pc.rule,
                           "reasons": ([self.too_big(pc.cell)] if outcome == "too-big" else []) + list(pc.reasons or []),
-                          "rows": [rid for _, rid in d],
-                          "final_row": d[0][1] if d else None,
-                          "verdict": "PASS" if d else None, "gm": 0.0, "wall_s": 0, "gb": None,
-                          "host": "mac" if d else None})
+                          "rows": [], "final_row": None, "verdict": None, "gm": 0.0, "wall_s": 0, "gb": None, "host": None})
         for mark, d in sorted((st.get("drives") or {}).items()):
             notes.append(f"drive.py {mark}: exit {d.get('exit')}, {d.get('rows', 0)} row(s)"
                          + (f"; REFUSED: {d['refused']}" if d.get("refused") else "")
@@ -1535,7 +1460,7 @@ class SticRun:
             notes.append(f"imgsum: {st['imgsum']}")
         if st.get("rekey"):
             notes.append(f"rekey: {st['rekey']}")
-        refused = st.get("refused") or ((st.get("drives") or {}).get(self.info["id"]) or {}).get("refused")
+        refused = st.get("refused") or self.refused()
         if refused:
             ex = EXIT_REFUSED
             notes.append(f"refused: {refused}")

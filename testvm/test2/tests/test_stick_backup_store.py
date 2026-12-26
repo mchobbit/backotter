@@ -20,6 +20,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TESTS = Path(__file__).resolve().parent
 BIN = TESTS.parent.parent.parent / "stick" / "layer" / "usr" / "local" / "bin"
@@ -128,6 +129,22 @@ class SystemJson(Base):
         self.assertIn("time", d)
         self.assertNotIn("layouts_since", d, "the writer leaves the key out until there is one")
 
+    def test_warnings_refusals_first(self):
+        p = self.dump(warnings=["a note", "no pools:\n\x1b[31m load refuses", "empty LV", "other disk", "new option",
+                                "keep it (load looks there, or in its --luks-header-dir)"],
+                      restore_refused=[{"text": "empty LV", "accept": "--accept-empty"},
+                                       {"text": "no pools:\n\x1b[31m load refuses", "accept": None},
+                                       {"text": "other disk", "accept": "--leave-out-disk"},
+                                       {"text": "new option", "accept": "--accept-later"}])
+        self.assertEqual(self.cli("warnings", p).stdout.splitlines(),
+                         ["refused\tno pools: [31m load refuses", "refused\tnew option", "ask\tempty LV", "ask\tother disk",
+                          "warning\ta note", "kept\tkeep it (load looks there, or in its --luks-header-dir)"])
+
+    def test_warnings_none(self):
+        # A dump from before restore_refused, with and without warnings.
+        self.assertEqual(self.cli("warnings", self.dump()).stdout, "")
+        self.assertEqual(self.cli("warnings", self.dump(warnings=["x"])).stdout, "warning\tx\n")
+
     def test_only_a_dump_is_taken(self):
         p = self.t / "x.json"
         p.write_text('{"format": "something"}')
@@ -218,7 +235,7 @@ class BkoHoltDir(unittest.TestCase):
     alone: kept (less what load never restores and the paths the snapshot adds
     its own at) exactly when the layout has raw volumes, else left out."""
 
-    def run_block(self, src_entries, raw_volumes, stacked="no"):
+    def run_block(self, src_entries, raw_volumes, stacked="no", link=None):
         t = Path(tempfile.mkdtemp(prefix="bko-holt-dir-"))
         self.addCleanup(shutil.rmtree, t, True)
         src = t / "src [x]"
@@ -230,6 +247,8 @@ class BkoHoltDir(unittest.TestCase):
             else:
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text("x")
+        if link is not None:
+            (src / ".bko-holt" / "raw").symlink_to(link)
         dm = [{"name": "dm-1", "raw_volume": {"image": "/.bko-holt/raw/vg/lv.img"} if raw_volumes else None}]
         (t / "layout.json").write_text(json.dumps({"format": "bko-holt", "storage": {"dm_devices": dm}}))
         text = SCRIPT.read_text()
@@ -262,6 +281,15 @@ class BkoHoltDir(unittest.TestCase):
         self.assertIn(g + "/source-open.json", opts)
         self.assertIn("WARNING: the installed system's own /.bko-holt/source-open.json is left out", out)
 
+    def test_a_raw_that_isnt_a_directory_is_left_out(self):
+        # It would take the images' place when their snapshots are merged in.
+        for target in (None, ".", "nowhere"):
+            opts, out, src = self.run_block([".bko-holt/raw"] if target is None else [".bko-holt/notes"], raw_volumes=True,
+                                            link=target)
+            g = "!%s/.bko-holt/raw" % str(src).replace("[", "\\[").replace("]", "\\]")
+            self.assertIn(g, opts, target)
+            self.assertIn("WARNING: the installed system's own /.bko-holt/raw isn't a directory", out)
+
     def test_a_bko_holt_that_isnt_a_directory_is_left_out(self):
         opts, out, src = self.run_block([".bko-holt"], raw_volumes=True)
         self.assertEqual(opts[-1], "!%s/.bko-holt" % str(src).replace("[", "\\[").replace("]", "\\]"))
@@ -277,6 +305,52 @@ class Snapshots(Base):
         rows = [l for l in out.read_text().splitlines() if not l.startswith("#")]
         self.assertEqual(rows, ["bko2612061000  checked  thinkpad  " + sid(1)[:8],
                                 "bko2612071638  unchecked  thinkpad  " + sid(2)[:8] + "  excluded:/home"])
+
+    def test_backups_txt_says_partial_and_degraded(self):
+        # Audit 2026-12-23 F14: a partial or degraded backup is checked, never
+        # shown as a whole one.
+        p = self.snaps(snap(1, "2026-12-05T10:00:00Z", ["degraded:md0"]),
+                       snap(2, "2026-12-06T10:00:00Z", ["partial:12", "excluded:/srv", "bko-holt"]),
+                       snap(3, "2026-12-07T10:00:00Z"))
+        out = self.t / "backups.txt"
+        self.cli("backups-txt", p, out, "--hostname", "thinkpad")
+        text = out.read_text()
+        rows = [l for l in text.splitlines() if not l.startswith("#")]
+        self.assertEqual(rows, ["bko2612051000  checked  thinkpad  " + sid(1)[:8] + "  degraded:md0",
+                                "bko2612061000  checked  thinkpad  " + sid(2)[:8] + "  partial:12  excluded:/srv",
+                                "bko2612071000  checked  thinkpad  " + sid(3)[:8]])
+        self.assertIn("# partial:N: N paths couldn't be read whole", text)
+
+    def test_backups_txt_says_what_a_restore_will_do(self):
+        # The tags of a run that ended PARTIAL for its layout, or for a raw
+        # volume left out (stick-backup.md): beside "checked", each explained.
+        p = self.snaps(snap(1, "2026-12-05T10:00:00Z", ["restore-refused"]),
+                       snap(2, "2026-12-06T10:00:00Z", ["excluded:pve/vm-100-disk-0", "restore-asks"]),
+                       snap(3, "2026-12-07T10:00:00Z", ["bko-holt", "x-excluded:y"]))
+        out = self.t / "backups.txt"
+        self.cli("backups-txt", p, out, "--hostname", "thinkpad")
+        text = out.read_text()
+        rows = [l for l in text.splitlines() if not l.startswith("#")]
+        self.assertEqual(rows, ["bko2612051000  checked  thinkpad  " + sid(1)[:8] + "  restore-refused",
+                                "bko2612061000  checked  thinkpad  " + sid(2)[:8] + "  excluded:pve/vm-100-disk-0  restore-asks",
+                                "bko2612071000  checked  thinkpad  " + sid(3)[:8]])
+        head = " ".join(l[2:] for l in text.splitlines() if l.startswith("# "))
+        for want in ("excluded:NAME: the folder or volume NAME was left out",
+                     "restore-refused: a restore will refuse the backup as it is",
+                     "restore-asks: a restore will need a decision"):
+            self.assertIn(want, head)
+
+    def test_backups_txt_says_a_partition_left_empty(self):
+        # bko-stick-backup --leave-empty's left-empty:NAME (audit 2026-12-23
+        # review): said as excluded: is, and no less checked.
+        p = self.snaps(snap(1, "2026-12-05T10:00:00Z", ["left-empty:sda3", "excluded:/srv"]))
+        out = self.t / "backups.txt"
+        self.cli("backups-txt", p, out, "--hostname", "thinkpad")
+        text = out.read_text()
+        rows = [l for l in text.splitlines() if not l.startswith("#")]
+        self.assertEqual(rows, ["bko2612051000  checked  thinkpad  " + sid(1)[:8] + "  left-empty:sda3  excluded:/srv"])
+        self.assertIn("left-empty:NAME: the\n# partition NAME was left empty (a restore makes it again, empty).", text)
+        self.assertFalse(store.not_whole("left-empty:sda3"))
 
     def test_q46_tags_every_snapshot_newer_than_the_checked_one(self):
         p = self.snaps(snap(1, "2026-12-01T00:00:00Z"), snap(2, "2026-12-02T00:00:00Z"),
@@ -392,6 +466,41 @@ class Store(Base):
         self.assertEqual((o["layout"], o["hostname"], o["backups"], o["newest"]),
                          ("old-stick", "babbage", 3, "2026-12-05T10:11:12Z"))
 
+    def test_a_partial_or_degraded_backup_isnt_counted_plainly_checked(self):
+        self.make_store(self.t)
+        m = self.t / "backotter" / "machines" / UUID
+        p = self.snaps(snap(1, "2026-12-05T10:00:00Z"),
+                       snap(2, "2026-12-06T10:00:00Z", ["partial:3"]),
+                       snap(3, "2026-12-07T10:00:00Z", ["degraded:rpool"]),
+                       snap(4, "2026-12-08T10:00:00Z", ["bko-unchecked", "partial:1"]), name="p.json")
+        self.cli("backups-txt", p, m / "backups.txt", "--hostname", "lovelace")
+        i = json.loads(self.cli("machine-info", m).stdout)
+        self.assertEqual((i["backups"], i["checked"], i["newest_checked"]), (4, 1, "2026-12-05T10:00:00Z"),
+                         "only the whole one is plainly checked")
+        self.assertEqual((i["checked_partial"], i["newest_checked_partial"]), (2, "2026-12-07T10:00:00Z"))
+        self.assertEqual(i["newest"], "2026-12-08T10:00:00Z")
+
+    def test_a_backup_whose_run_ended_partial_isnt_counted_plainly_checked(self):
+        # Every tag of such a run (stick-backup.md); a folder left out by
+        # choice ends PASS, so its backup is plainly checked.
+        self.make_store(self.t)
+        m = self.t / "backotter" / "machines" / UUID
+        for n, tag in enumerate(("restore-refused", "restore-asks", "excluded:pve/vm-100-disk-0", "partial:3")):
+            p = self.snaps(snap(1, "2026-12-05T10:00:00Z", ["excluded:/home"]),
+                           snap(2, "2026-12-07T10:00:00Z", [tag]), name="p%d.json" % n)
+            self.cli("backups-txt", p, m / "backups.txt", "--hostname", "lovelace")
+            i = json.loads(self.cli("machine-info", m).stdout)
+            self.assertEqual((i["backups"], i["checked"], i["newest_checked"]), (2, 1, "2026-12-05T10:00:00Z"), tag)
+            self.assertEqual((i["checked_partial"], i["newest_checked_partial"]), (1, "2026-12-07T10:00:00Z"), tag)
+
+    def test_a_backup_that_left_a_partition_empty_is_checked(self):
+        self.make_store(self.t)
+        m = self.t / "backotter" / "machines" / UUID
+        p = self.snaps(snap(1, "2026-12-05T10:00:00Z", ["left-empty:nvme0n1p5"]), name="p.json")
+        self.cli("backups-txt", p, m / "backups.txt", "--hostname", "lovelace")
+        i = json.loads(self.cli("machine-info", m).stdout)
+        self.assertEqual((i["backups"], i["checked"], i["checked_partial"]), (1, 1, 0))
+
     def test_an_old_folder_says_what_bko_rescue_reads_it_by(self):
         # backup-store.md's open question 2: bko-rescue reads the old
         # layout read-only, as bko-stick-restore does.
@@ -458,6 +567,17 @@ mkdir -p "$last/backotter/machines/%(u)s/repo" && echo '{"format": "backotter-st
 echo x >"$last/backotter/machines/%(u)s/repo/config"
 """ % {"t": self.t, "u": UUID})
         exe(b / "umount", "#!/bin/sh\necho \"umount $*\" >>%s/calls\n" % self.t)
+        # blkid: a btrfs device's own UUID from t/subs.json, else nothing
+        # (never the host's real blkid on a made-up device).
+        exe(b / "blkid", """#!/usr/bin/env python3
+import json, sys
+try:
+    subs = json.load(open("%s/subs.json"))
+except OSError:
+    sys.exit(2)
+v = subs.get(sys.argv[-1])
+print(v) if v else sys.exit(2)
+""" % self.t)
         return {"PATH": "%s:/usr/bin:/bin" % b, "LC_ALL": "C"}
 
     def test_scan_reads_mounted_filesystems_and_mounts_the_rest_read_only(self):
@@ -474,10 +594,56 @@ echo x >"$last/backotter/machines/%(u)s/repo/config"
         self.assertEqual(devs["/dev/sdb1"]["disk"]["model"], "WD Elements 25A3")
         self.assertTrue(devs["/dev/sdb2"]["mounted_here"])
         calls = (self.t / "calls").read_text().splitlines()
-        self.assertEqual(calls, ["mount -t xfs -o ro,norecovery,nodev,nosuid,noexec /dev/sdb2 %s/base/sdb2" % self.t],
+        self.assertEqual(calls, ["mount -t xfs -o ro,norecovery,loop,nodev,nosuid,noexec /dev/sdb2 %s/base/sdb2" % self.t],
                          "only sdb2, read-only with no log replayed; never swap or the squashfs")
         r = self.cli("scan", "--json", "--no-mount", "--base", self.t / "b2", env=env)
         self.assertEqual([s["device"] for s in json.loads(r.stdout)["stores"]], ["/dev/sdb1"])
+
+    def test_nothing_is_written_through_a_mount_of_the_scan(self):
+        # ro,noload alone doesn't keep ext4 from its orphan cleanup (audit 2026-12-22): an ext, XFS or
+        # F2FS is mounted through a read-only loop device; a btrfs, whose fsid a loop device would show
+        # a second time, and the ones without a journal are not.
+        self.assertEqual({fs for fs, o in store.RO_OPTS.items() if "loop" in o.split(",")},
+                         {"ext2", "ext3", "ext4", "xfs", "f2fs"})
+        self.assertTrue(all(o.split(",")[0] == "ro" for o in store.RO_OPTS.values()))
+
+    def test_the_mount_of_an_earlier_scan_is_found_at_its_loop_device(self):
+        env = self.fake_tools(None)
+        self.cli("scan", "--json", "--base", self.t / "base", env=env)
+        nodes = json.loads((self.t / "lsblk.json").read_text())["blockdevices"]
+        for n, back, offset in (("loop1", "/dev/sdb2", "0"), ("loop2", "/dev/sdb1", "1048576"), ("loop0", "/x.squashfs", "0")):
+            d = self.t / "sys" / n / "loop"
+            d.mkdir(parents=True)
+            (d / "backing_file").write_text(back + "\n")
+            (d / "offset").write_text(offset + "\n")
+        at = str(self.t / "base" / "sdb2")
+        nodes += [{"name": "/dev/loop1", "kname": "/dev/loop1", "type": "loop", "fstype": "xfs", "mountpoints": [at]},
+                  {"name": "/dev/loop2", "kname": "/dev/loop2", "type": "loop", "fstype": "ext4", "mountpoints": ["/part"]}]
+        old = store.lsblk, store.SYS_BLOCK
+        store.lsblk, store.SYS_BLOCK = (lambda: nodes), str(self.t / "sys")
+        try:
+            found = store.scan(str(self.t / "base"), do_mount=False)
+        finally:
+            store.lsblk, store.SYS_BLOCK = old
+        self.assertEqual([(s["device"], s["top"]) for s in found["stores"]], [("/dev/sdb2", at)])
+
+    def test_another_consoles_mounts_are_not_read_but_mounted_again(self):
+        # tty1's and the serial console's bko-rescue each scan into a folder of their own
+        # (rescue-tui.md, "What RT13 built"): one's release must not take what the other reads.
+        env = self.fake_tools("/run/bko-store/ttyS0/sdb1")
+        d = json.loads(self.cli("scan", "--json", "--base", self.t / "base", env=env).stdout)
+        devs = {s["device"]: s for s in d["stores"]}
+        self.assertEqual((devs["/dev/sdb1"]["top"], devs["/dev/sdb1"]["mounted_here"]), (str(self.t / "base" / "sdb1"), True))
+        calls = (self.t / "calls").read_text().splitlines()
+        self.assertEqual([c.split()[-1] for c in calls], [str(self.t / "base" / "sdb1"), str(self.t / "base" / "sdb2")])
+        f = store.foreign
+        self.assertTrue(f("/run/bko-store/sdb1", "/run/bko-store/tty1"))
+        self.assertTrue(f("/run/bko-store/ttyS0/sdb1", "/run/bko-store/tty1"))
+        self.assertFalse(f("/run/bko-store/tty1/sdb1", "/run/bko-store/tty1"))
+        self.assertFalse(f("/run/bko-store/sdb1", "/run/bko-store"), "the one folder of an older bko-rescue: its own")
+        self.assertTrue(f("/run/bko-store/tty1/sdb1", "/run/bko-store"))
+        self.assertFalse(f("/media/usb", "/run/bko-store/tty1"), "the person's own mounts are read as before")
+        self.assertFalse(f("/run/bko-storex/a", "/run/bko-store/tty1"))
 
     def test_scan_unmounts_what_holds_no_store(self):
         env = self.fake_tools(None)
@@ -486,6 +652,59 @@ echo x >"$last/backotter/machines/%(u)s/repo/config"
         self.assertEqual(d["stores"], [])
         calls = (self.t / "calls").read_text().splitlines()
         self.assertEqual([c.split()[0] for c in calls], ["mount", "umount", "mount", "umount"])
+
+    def test_a_damaged_date_costs_its_line_not_the_scan(self):
+        mnt = self.t / "already"
+        self.make_store(mnt)
+        self.make_old(mnt)
+        txt = mnt / "backotter" / "machines" / UUID / "backups.txt"
+        good = txt.read_text()
+        rows = [l for l in good.splitlines() if l.startswith("bko")]
+        # The 99th month, the 31st of April and the 25th hour, last and first.
+        bad = [rows[-1].replace(rows[-1].split()[0], "bko" + x) for x in ("2699999999", "2604311200", "2612072500")]
+        readme = mnt / "backups" / "machines" / ("root-" + UUID) / "README.txt"
+        readme.write_text(readme.read_text().replace("20261205-101112", "20269905-101112"))
+        env = self.fake_tools(str(mnt))
+
+        def scanned():
+            r = self.cli("scan", "--json", "--no-mount", "--base", self.t / "base", env=env)
+            d = json.loads(r.stdout)
+            self.assertEqual(([s["device"] for s in d["stores"]], d["skipped"]), (["/dev/sdb1"], []))
+            return {m["id"]: m for m in d["stores"][0]["machines"]}
+        for text in (good + "\n".join(bad) + "\n", "\n".join(bad) + "\n" + good):
+            txt.write_text(text)
+            m = scanned()
+            self.assertEqual([m[UUID][k] for k in ("backups", "checked", "newest", "newest_checked", "hostname")],
+                             [2, 1, "2026-12-07T16:38:00Z", "2026-12-06T10:00:00Z", "lovelace"])
+            self.assertEqual((m["root-" + UUID]["backups"], m["root-" + UUID]["newest"]), (3, None))
+        txt.write_text("\n".join(bad) + "\n")
+        m = scanned()[UUID]
+        self.assertEqual((m["backups"], m["newest"], m["newest_checked"]), (0, None, None))
+
+    def test_a_filesystem_that_makes_no_sense_is_named_and_the_others_read(self):
+        mnt = self.t / "already"
+        self.make_store(mnt)
+        # (The JSON reader's own answer to brackets without end: RecursionError.)
+        deep = self.t / "deep"
+        (deep / "backotter").mkdir(parents=True)
+        (deep / "backotter" / "store.json").write_text("[" * 200000)
+        nodes = [{"name": "/dev/sd%s1" % x, "type": "part", "fstype": "ext4", "mountpoints": [str(top)]}
+                 for x, top in (("a", self.t / "odd"), ("b", deep), ("c", mnt))]
+        real = store.store_machines
+
+        def machines(top):
+            if top.endswith("odd"):
+                raise ValueError("no sense")
+            return real(top)
+        old = store.lsblk, store.store_machines
+        store.lsblk, store.store_machines = (lambda: nodes), machines
+        try:
+            d = store.scan(str(self.t / "base"), False)
+        finally:
+            store.lsblk, store.store_machines = old
+        self.assertEqual([s["device"] for s in d["stores"]], ["/dev/sdc1"])
+        self.assertEqual([k["device"] for k in d["skipped"]], ["/dev/sda1", "/dev/sdb1"])
+        self.assertEqual(d["skipped"][0]["why"], "no sense")
 
     def test_a_btrfs_on_two_devices_is_listed_once(self):
         mnt = self.t / "already"
@@ -501,6 +720,171 @@ echo x >"$last/backotter/machines/%(u)s/repo/config"
         self.assertEqual([(s["device"], s["top"], s["mounted_here"]) for s in out["stores"]],
                          [("/dev/sdc1", str(mnt), False)], "once, at the member's mount; nothing mounted again")
         self.assertFalse((self.t / "calls").exists())
+
+    def test_each_store_names_its_uuid_and_whether_it_is_read_only(self):
+        # bko-rescue finds a machine's backup drive by its filesystem's UUID
+        # (bko-backup.md, "Targets and repository layout"), and says the drive
+        # is read without being changed only when its mount is read-only.
+        mnt = self.t / "already"
+        self.make_store(mnt)
+        env = self.fake_tools(str(mnt))
+        d = json.loads((self.t / "lsblk.json").read_text())
+        parts = d["blockdevices"][0]["children"]
+        parts[0]["uuid"], parts[1]["uuid"] = "1b2c3d4e-0000-4000-8000-000000000001", "5e6f-7a8b"
+        (self.t / "lsblk.json").write_text(json.dumps(d))
+        out = json.loads(self.cli("scan", "--json", "--base", self.t / "base", env=env).stdout)
+        devs = {s["device"]: s for s in out["stores"]}
+        self.assertEqual((devs["/dev/sdb1"]["uuid"], devs["/dev/sdb2"]["uuid"]), ("1b2c3d4e-0000-4000-8000-000000000001", "5e6f-7a8b"))
+        self.assertIs(devs["/dev/sdb2"]["read_only"], True, "the scan's own mount")
+        self.assertIsNone(devs["/dev/sdb1"]["read_only"], "a mount mountinfo doesn't list: can't be told")
+        # A mount failed: skipped, with its UUID.
+        exe(self.t / "bin" / "mount", "#!/bin/sh\necho 'mount: wrong fs type' >&2; exit 32\n")
+        out = json.loads(self.cli("scan", "--json", "--base", self.t / "b2", env=env).stdout)
+        self.assertEqual([(k["device"], k["uuid"]) for k in out["skipped"]], [("/dev/sdb2", "5e6f-7a8b")])
+
+    def test_a_mounts_read_only_from_mountinfo(self):
+        old = store.mountinfo
+        try:
+            store.mountinfo = lambda: [("/media/a", ["rw", "relatime"], ["rw"]), ("/media/b", ["ro"], ["rw"]),
+                                       ("/media/c", ["rw"], ["ro", "norecovery"]), ("/media/a", ["ro"], ["ro"]),
+                                       ("/media/d", ["rw"], ["rw"])]
+            self.assertEqual([store.mount_ro(m) for m in ("/media/a", "/media/b", "/media/c", "/media/d", "/x")],
+                             [True, True, True, False, None], "the last mount there; its own options or its filesystem's")
+        finally:
+            store.mountinfo = old
+        if os.path.exists("/proc/self/mountinfo"):
+            self.assertIn("/", [m[0] for m in store.mountinfo()])
+
+    def test_a_btrfs_copy_is_skipped_as_one_not_taken_for_a_member(self):
+        # A dd clone of a btrfs device has its UUID and its device UUID too;
+        # another member of one filesystem has a device UUID of its own.
+        mnt = self.t / "already"
+        self.make_store(mnt)
+        env = self.fake_tools(None)
+        d = json.loads((self.t / "lsblk.json").read_text())
+        parts = d["blockdevices"][0]["children"]
+        one = {"name": "/dev/sdc1", "kname": "/dev/sdc1", "type": "part", "fstype": "btrfs", "label": "pool",
+               "uuid": "1111-2222", "size": 1, "model": None, "serial": None, "tran": None, "mountpoints": [str(mnt)]}
+        parts[:] = [dict(one), dict(one, name="/dev/sdd1", kname="/dev/sdd1", mountpoints=[None])]
+        (self.t / "lsblk.json").write_text(json.dumps(d))
+        (self.t / "subs.json").write_text(json.dumps({"/dev/sdc1": "aaaa", "/dev/sdd1": "aaaa"}))
+        out = json.loads(self.cli("scan", "--json", "--base", self.t / "base", env=env).stdout)
+        self.assertEqual([(s["device"], s["uuid"]) for s in out["stores"]], [("/dev/sdc1", "1111-2222")])
+        self.assertEqual([(k["device"], k["uuid"], k["copy_of"]) for k in out["skipped"]], [("/dev/sdd1", "1111-2222", "/dev/sdc1")])
+        (self.t / "subs.json").write_text(json.dumps({"/dev/sdc1": "aaaa", "/dev/sdd1": "bbbb"}))
+        out = json.loads(self.cli("scan", "--json", "--base", self.t / "base", env=env).stdout)
+        self.assertEqual(([s["device"] for s in out["stores"]], out["skipped"]), (["/dev/sdc1"], []), "two members: one filesystem")
+        # udev's record says it first.
+        udev = self.t / "udev"
+        udev.mkdir()
+        (udev / "b8:33").write_text("E:ID_FS_UUID_SUB=cccc\nE:ID_FS_TYPE=btrfs\n")
+        old = store.UDEV_DATA
+        try:
+            store.UDEV_DATA = str(udev)
+            self.assertEqual(store.uuid_sub({"name": "/dev/sdc1", "maj:min": "8:33"}), "cccc")
+        finally:
+            store.UDEV_DATA = old
+
+    def test_a_seed_device_is_listed_with_the_btrfs_built_on_it(self):
+        # `btrfstune -S 1 A`, then `btrfs device add B` on its mount, makes a
+        # btrfs with a UUID of its own on both, which has the newer files.
+        # The kernel mounts one of the two at a time, so this mount does too.
+        b = self.t / "bin"
+        self.fake_tools(None)
+        exe(b / "mount", """#!/usr/bin/env python3
+import json, os, sys
+t = "%(t)s"
+dev, mnt = sys.argv[-2:]
+fss = json.load(open(t + "/fss.json"))
+fs = fss[os.path.basename(dev)]
+at = json.load(open(t + "/at.json"))
+used = [u for d in at.values() for u in fss[d]["on"]]
+if set(used) & set(fs["on"]):
+    sys.exit("mount: %%s already mounted or mount point busy." %% dev)
+if fs.get("broken"):
+    sys.exit("mount: wrong fs type, bad option, bad superblock on %%s" %% dev)
+at[mnt] = os.path.basename(dev)
+json.dump(at, open(t + "/at.json", "w"))
+for i, u in enumerate(fs["on"], 1):
+    d = "%%s/sysfs/%%s" %% (t, fs["on"][-1])
+    os.makedirs("%%s/devinfo/%%d" %% (d, i))
+    os.makedirs("%%s/devices/%%s" %% (d, next(n for n, f in fss.items() if f["on"][-1] == u)))
+    if not fs.get("old_kernel"):
+        open("%%s/devinfo/%%d/fsid" %% (d, i), "w").write(u + "\\n")
+if fs["store"]:
+    os.makedirs(mnt + "/backotter/machines/%(u)s/repo")
+    open(mnt + "/backotter/store.json", "w").write('{"format": "backotter-store", "schema": 1}')
+    open(mnt + "/backotter/machines/%(u)s/repo/config", "w").write("x")
+""" % {"t": self.t, "u": UUID})
+        exe(b / "umount", """#!/usr/bin/env python3
+import json, os, shutil, sys
+t = "%s"
+at = json.load(open(t + "/at.json"))
+fs = json.load(open(t + "/fss.json"))[at.pop(sys.argv[-1])]
+json.dump(at, open(t + "/at.json", "w"))
+shutil.rmtree("%%s/sysfs/%%s" %% (t, fs["on"][-1]))
+for f in os.listdir(sys.argv[-1]):
+    shutil.rmtree(os.path.join(sys.argv[-1], f))
+""" % self.t)
+
+        def scan(**fss):
+            nodes = []
+            for n, f in fss.items():
+                sb = bytearray(0x1000)
+                sb[0x40:0x48] = b"_BHRfS_M"
+                sb[0x38:0x40] = (1 | (f["seed"] << 32)).to_bytes(8, "little")
+                (self.t / n).write_bytes(bytes(0x10000) + sb)
+                nodes.append({"name": str(self.t / n), "kname": str(self.t / n), "type": "disk", "fstype": "btrfs",
+                              "uuid": f["on"][-1], "size": 1, "mountpoints": [f.get("at")]})
+            (self.t / "lsblk.json").write_text(json.dumps({"blockdevices": nodes}))
+            (self.t / "fss.json").write_text(json.dumps(fss))
+            (self.t / "at.json").write_text("{}")
+            base = Path(tempfile.mkdtemp(prefix="base", dir=self.t))
+            path = "%s:%s" % (b, os.environ["PATH"])
+            with mock.patch.dict(os.environ, {"PATH": path}), mock.patch.object(store, "SYS_BTRFS", str(self.t / "sysfs")):
+                d = store.scan(str(base))
+            shutil.rmtree(self.t / "sysfs", True)
+            return ([os.path.basename(x["device"]) for x in d["stores"]],
+                    [os.path.basename(x["device"]) for x in d["skipped"]])
+
+        a = {"on": ["aaaa"], "seed": True, "store": True}
+        new = {"on": ["aaaa", "bbbb"], "seed": False, "store": True}
+        for old in (False, True):
+            self.assertEqual(scan(vdc=a, vdd=dict(new, old_kernel=old)), (["vdd"], []), "the newer backups")
+            self.assertEqual(scan(vdd=dict(new, old_kernel=old), vdc=a), (["vdd"], []))
+        top = {"on": ["aaaa", "bbbb", "cccc"], "seed": False, "store": True}
+        self.assertEqual(scan(vdc=a, vdd=dict(new, seed=True), vde=top), (["vde"], []), "a seed on a seed")
+        # What only the seed has is listed still.
+        self.assertEqual(scan(vdc=a, vdd=dict(new, store=False)), (["vdc"], []))
+        self.assertEqual(scan(vdc=a, vdd=dict(new, broken=True)), (["vdc"], ["vdd"]))
+        self.assertEqual(scan(vdc=a), (["vdc"], []), "a seed with nothing built on it")
+        # One that somebody has mounted.
+        mnt = self.t / "already"
+        self.make_store(mnt)
+        for i, u in enumerate(new["on"], 1):
+            (self.t / "sysfs" / "bbbb" / "devinfo" / str(i)).mkdir(parents=True)
+            (self.t / "sysfs" / "bbbb" / "devinfo" / str(i) / "fsid").write_text(u + "\n")
+        self.assertEqual(scan(vdc=a, vdd=dict(new, at=str(mnt))), (["vdd"], []))
+
+    def test_the_searchs_mounts_through_a_loop_device_are_let_go_of(self):
+        # /dev/loop3 has the UUID that the installed system's fstab names (audit 2026-12-22).
+        b = self.t / "bin"
+        b.mkdir()
+        exe(b / "losetup", '#!/bin/sh\n[ "$*" = "-nO NAME -j /dev/sda2" ] && echo /dev/loop3\n')
+        exe(b / "findmnt", """#!/bin/sh
+case "$*" in
+"-rno TARGET --source /dev/loop3") echo /run/bko-store/tty1/sda2 ;;
+"-rno TARGET --source /dev/sda2") echo /mnt/mine ;;
+*) exit 1 ;;
+esac
+""")
+        exe(b / "umount", '#!/bin/sh\necho "umount $*" >>%s/calls\n' % self.t)
+        text = SCRIPT.read_text()
+        f = re.search(r"^release_store_mounts\(\) \{\n.*?^\}\n", text, re.M | re.S).group(0)
+        subprocess.run(["bash", "-c", "set -uo pipefail; LOG=/dev/null; say() { :; }\n" + f + "release_store_mounts /dev/sda2"],
+                       env={"PATH": "%s:/usr/bin:/bin" % b}, check=False)
+        self.assertEqual((self.t / "calls").read_text(), "umount /run/bko-store/tty1/sda2\n")
+        self.assertLess(text.index('release_store_mounts "$p"'), text.index("\nif stacked_disks; then"))
 
     def test_release_unmounts_the_scans_mounts_but_the_chosen_one(self):
         base = self.t / "base"

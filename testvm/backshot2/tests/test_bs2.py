@@ -83,6 +83,88 @@ class TestApply(unittest.TestCase):
         # A dump without the section is left as it is.
         self.assertNotIn("keyboard", E.apply(copy.deepcopy(ALPINE), [E.build(ALPINE, "renumber", {"disk": "vda", "from": 3, "to": 4})]))
 
+    def test_renumber_follows_freebsd_records(self):
+        # bs2a-20261221-1312: boot.loader.evidence names the freebsd-boot
+        # partition, glabels list by partition order, and zpool status keys
+        # its vdevs by /dev path; the drifted dump follows all three.
+        g = corpus("ghostbsd26")
+        d = E.apply(g, [E.build(g, "renumber", {"disk": "vtbd0", "from": 2, "to": 11}),
+                        E.build(g, "renumber", {"disk": "vtbd0", "from": 1, "to": 4})])
+        d = E.apply(d, [E.build(d, "renumber", {"disk": "vtbd0", "from": 11, "to": 8})])
+        self.assertIn("vtbd0p4 holds gptboot", d["boot"]["loader"]["evidence"])
+        self.assertEqual([(x["device"], x["label"]) for x in d["storage"]["glabels"]],
+                         [("vtbd0p3", "swap0"), ("vtbd0p8", "rootfs0")])
+        f = corpus("freebsd15")
+        d = E.apply(f, [E.build(f, "renumber", {"disk": "vtbd0", "from": 3, "to": 4})])
+        self.assertNotIn("vtbd0p3", json.dumps(d["storage"]))
+        self.assertIn("/dev/vtbd0p4", json.dumps(d["storage"]["zfs"]))
+        # A GELI provider follows its partition (bs2a-20261221-1707's
+        # freebsd15-geli-7fa39886b34424a6): vtbd0p3.eli becomes vtbd0p16.eli.
+        g = corpus("freebsd15-geli")
+        d = E.apply(g, [E.build(g, "renumber", {"disk": "vtbd0", "from": 3, "to": 16})])
+        self.assertEqual(dumpx.part(dumpx.disk(d), 16)["geli"]["provider"], "vtbd0p16.eli")
+        z = json.dumps(d["storage"]["zfs"])
+        self.assertNotIn("vtbd0p3", z)
+        self.assertIn('"/dev/vtbd0p16.eli"', z)
+        self.assertEqual(E._rename_strings(["vtbd0p3.elix", "/dev/vtbd0p3.eli"], "vtbd0p3", "vtbd0p16"),
+                         ["vtbd0p3.elix", "/dev/vtbd0p16.eli"])
+        # A word, not a prefix: vtbd0p1 in vtbd0p10 stays.
+        self.assertEqual(E._rename_words("vtbd0p10 holds gptboot", "vtbd0p1", "vtbd0p6"), "vtbd0p10 holds gptboot")
+
+    def test_freebsd_swap_follows_its_partition(self):
+        # bs2a-20261221-1312's freebsd15-1401ca62724b2d49: vtbd0p2 891 sectors
+        # smaller, FreeBSD's swap whole pages of it.
+        f = corpus("freebsd15")
+        d = E.apply(f, [E.build(f, "resize", {"disk": "vtbd0", "partition": 2, "by_sectors": -891, "grow_fs": True})])
+        self.assertEqual(d["storage"]["swaps"][0]["size_bytes"], 2147024896)
+        # NetBSD (bs2a-20261221-1707's alpinebsd-38ac6cbf8f54c829 and -1952d2a6e2cb3d70):
+        # swapctl -l's blocks, the wedge's whole size, not cut to pages.
+        a = corpus("alpinebsd")
+        for by, want in ((-868140, 1702995968), (-927, 2147009024)):
+            d = E.apply(a, [E.build(a, "resize", {"disk": "ld0", "partition": 2, "by_sectors": by, "grow_fs": True})])
+            self.assertEqual(d["storage"]["swaps"][0]["size_bytes"], want)
+        # Every BSD source's own swaps are what the rules give (ghostbsd26's
+        # glabel'd one a page short of its partition): an untouched dump is unchanged.
+        seen = set()
+        for name in sorted(os.listdir(CORPUS)):
+            p = os.path.join(CORPUS, name, "src.json")
+            if not os.path.exists(p):
+                continue
+            src = dumpx.load(p)
+            fam = (src.get("os") or {}).get("family")
+            if fam not in ("freebsd", "netbsd", "openbsd", "dragonfly"):
+                continue
+            seen.add(fam)
+            d = copy.deepcopy(src)
+            E.follow_bsd_swaps(d)
+            self.assertEqual(d["storage"].get("swaps"), src["storage"].get("swaps"), name)
+        self.assertEqual(seen, {"freebsd", "netbsd", "openbsd", "dragonfly"})
+
+    def test_openbsd_label_follows_a_bigger_target(self):
+        # replay-20261221-obsd's openbsd8-495b8c69e4020c85 (bko-holt 057b38a0): on a
+        # target 751828992 bytes bigger the restored label reads the disk's own total
+        # sectors and c, and cylinders = total / sectors/cylinder; nothing else moves.
+        o = corpus("openbsd8")
+        src = dumpx.disk(o)["disklabel"]
+        d = E.apply(o, [E.build(o, "target_size", {"disk": "sd0", "by_bytes": 751828992})])
+        got = dumpx.disk(d)["disklabel"]
+        changed = [(a, b) for a, b in zip(src.splitlines(), got.splitlines()) if a != b]
+        self.assertEqual(len(src.splitlines()), len(got.splitlines()))
+        self.assertEqual([b for _, b in changed], [
+            "cylinders: 2180", "total sectors: 35022848",
+            "  c:         35022848                0  unused                    "])
+        self.assertIn("boundend: 33554432", got)
+        self.assertEqual(json.dumps(E.apply(o, []), sort_keys=True), json.dumps(o, sort_keys=True))
+        # A smaller or equal target: the label as it was.
+        for by in (-1048576, 0):
+            d = E.apply(o, [{"op": "target_size", "disk": "sd0", "by_bytes": by}])
+            self.assertEqual(dumpx.disk(d)["disklabel"], src)
+        self.assertEqual(E.openbsd_label_grown(src, 0), src)
+        # Another family's target_size changes nothing in the dump.
+        f = corpus("freebsd15")
+        self.assertEqual(json.dumps(E.apply(f, [E.build(f, "target_size", {"disk": "vtbd0", "by_bytes": 512})]), sort_keys=True),
+                         json.dumps(f, sort_keys=True))
+
     def test_gap_and_swap_order(self):
         e = E.build(ALPINE, "resize", {"disk": "vda", "partition": 3, "by_sectors": -4096})
         d = E.apply(ALPINE, [e])
@@ -265,6 +347,18 @@ class TestApply(unittest.TestCase):
         at = f"storage.disks.{i}.partitions.{j}."
         self.assertEqual(want[at + "content.hidden_sectors"], want[at + "start_lba"])
         self.assertLess(want[at + "start_lba"], esp["start_lba"])
+
+    def test_moved_fat_with_no_hidden_sectors_keeps_0(self):
+        # FreeBSD's newfs_msdos writes 0 on a GPT partition, and load makes it
+        # so where the ESP now starts (bs2a-20261221-1707's
+        # freebsd15-geli-ufs-75f784a174e02564: 2161 expected, 0 restored).
+        for src in ("freebsd15-geli-ufs", "freebsd15-geli"):
+            d = corpus(src)
+            e = E.build(d, "gap_before", {"disk": "vtbd0", "partition": 1, "sectors": 113})
+            self.assertNotIn("sets", e)
+            esp = dumpx.part(dumpx.disk(E.apply(d, [e])), 1)
+            self.assertEqual(esp["content"]["hidden_sectors"], 0)
+            self.assertEqual(esp["start_lba"], dumpx.part(dumpx.disk(d), 1)["start_lba"] + 113)
 
 
 class TestModels(unittest.TestCase):
@@ -908,6 +1002,95 @@ class TestJudgeExpect(unittest.TestCase):
         self.assertEqual(self.judge_dumps(src, dst, "--grow", "0").returncode, 1)
 
     @staticmethod
+    def blank_boot(src):
+        """SRC's restored dump as a fresh NVRAM boots it with no shim fallback at EFI/BOOT
+        (deepin25, bs2a-20261216-0758): its "deepin" entry gone, the firmware's own numbered
+        anew from 0000, BootCurrent the disk's firmware entry, no "firmware booted" line."""
+        d = copy.deepcopy(src)
+        efi = d["boot"]["efi"]
+        left = [e for e in efi["entries"] if e["description"] != "deepin"]
+        new = {e["number"]: f"{i:04X}" for i, e in enumerate(left)}
+        efi["boot_order"] = [new[n] for n in efi["boot_order"] if n in new]
+        for e in left:
+            e["number"] = new[e["number"]]
+            e["in_boot_order"] = efi["boot_order"].index(e["number"])
+        efi["entries"] = left
+        efi["boot_current"] = next(e["number"] for e in left if "NVMe" in e["description"])
+        d["boot"]["loader"]["evidence"] = [x for x in d["boot"]["loader"]["evidence"] if not x.startswith("firmware booted ")]
+        return d
+
+    def judge_blank(self, src, dst, *flags):
+        with tempfile.TemporaryDirectory() as t:
+            a, b = os.path.join(t, "a.json"), os.path.join(t, "b.json")
+            dump(src, a)
+            dump(dst, b)
+            return self.judge("--expect", *flags, a, b)
+
+    def test_no_nvram_without_a_fallback(self):
+        # bs2a-20261216-0758 deepin25 tier 1 (cinqcent): its source boots the install's NVRAM
+        # through "deepin"; the restored disk, on a fresh one, by EFI/BOOT's shim, which has no
+        # fbx64.efi beside it to make that entry again: 46 DIFFs, all boot.efi and the evidence.
+        src = corpus("deepin25")
+        dst = self.blank_boot(src)
+        r = self.judge_blank(src, dst)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn('DIFF boot.efi.entries.2.description: "deepin" -> ', r.stdout)
+        r = self.judge_blank(src, dst, "--no-nvram")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("DIFF", r.stdout)
+        self.assertIn('--no-nvram: the restored boot\'s NVRAM had no entry of the machine\'s', r.stdout)
+        self.assertIn('the source\'s "deepin" (\\EFI\\deepin\\shimx64.efi) left out', r.stdout)
+        # Where it comes first, as ht1.sh passes BS2_JUDGE, and with --grow.
+        r = self.judge_blank(src, dst, "--grow", "0", "--no-nvram")
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_no_nvram_still_judges_the_rest(self):
+        src = corpus("deepin25")
+        # A fallback at EFI/BOOT would have made the entry again: its absence counts.
+        dst = self.blank_boot(src)
+        dst["boot"]["esps"][0]["contents"]["files"].append({"path": "EFI/boot/fbx64.efi", "size": 5})
+        src2 = copy.deepcopy(src)
+        src2["boot"]["esps"][0]["contents"]["files"].append({"path": "EFI/boot/fbx64.efi", "size": 5})
+        r = self.judge_blank(src2, dst, "--no-nvram")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn('"deepin"', r.stdout)
+        # The firmware's own entries, their order, and the rest of the evidence still count.
+        dst = self.blank_boot(src)
+        dst["boot"]["efi"]["boot_order"][:2] = dst["boot"]["efi"]["boot_order"][1::-1]
+        r = self.judge_blank(src, dst, "--no-nvram")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn('DIFF boot.efi.boot_order.0: "UiApp" -> "UEFI QEMU NVMe Ctrl SERIAL1 1"', r.stdout)
+        dst = self.blank_boot(src)
+        dst["boot"]["efi"]["entries"][-1]["description"] = "EFI Shell"
+        self.assertEqual(self.judge_blank(src, dst, "--no-nvram").returncode, 1)
+        dst = self.blank_boot(src)
+        dst["boot"]["loader"]["evidence"] = dst["boot"]["loader"]["evidence"][1:]
+        self.assertEqual(self.judge_blank(src, dst, "--no-nvram").returncode, 1)
+        dst = self.blank_boot(src)
+        dst["boot"]["loader"]["via_shim"] = False
+        self.assertEqual(self.judge_blank(src, dst, "--no-nvram").returncode, 1)
+        # An ESP file gone is a DIFF as ever.
+        dst = self.blank_boot(src)
+        dst["boot"]["esps"][0]["contents"]["files"] = [f for f in dst["boot"]["esps"][0]["contents"]["files"]
+                                                     if f["path"] != "EFI/deepin/BOOTX64.CSV"]
+        self.assertEqual(self.judge_blank(src, dst, "--no-nvram").returncode, 1)
+        # Nothing missing: the same dump passes, and an entry kept is compared as ever.
+        self.assertEqual(self.judge_blank(src, src, "--no-nvram").returncode, 0)
+        dst = copy.deepcopy(src)
+        dst["boot"]["efi"]["entries"][2]["device_path"] = ["HD(1,GPT,00000000-0000-4000-8000-000000000000,0x800,0x96000)/File(\\EFI\\deepin\\shimx64.efi)"]
+        self.assertEqual(self.judge_blank(src, dst, "--no-nvram").returncode, 1)
+
+    def test_no_nvram_with_nvram_kept(self):
+        # Tier 2 with the case's --no-nvram: the shared store's rescuer entries aside, the
+        # machine's entries are compared as a set, and "deepin" is expected missing.
+        src = corpus("deepin25")
+        dst = self.blank_boot(src)
+        r = self.judge_blank(src, dst, "--nvram-kept", "--disk-ports")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        r = self.judge_blank(src, dst, "--nvram-kept", "--disk-ports", "--no-nvram")
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    @staticmethod
     def moved(d, moves):
         """D's by-path links with each PCI address in MOVES {old: new} replaced, as tier 2's root ports leave them."""
         d = copy.deepcopy(d)
@@ -927,6 +1110,35 @@ class TestJudgeExpect(unittest.TestCase):
             dump(src, a)
             dump(dst, b)
             return self.judge("--expect", "--nvram-kept", *flags, a, b)
+
+    def test_nvram_kept_on_freebsds_efibootmgr_text(self):
+        # bs2a-20261221-1707's freebsd15-geli-f51e8d6e9d60aeb2 and freebsd15-geli-ufs-f4caff3570481537
+        # (tier 2): OVMF's own entry for the disk, behind a root port (--disk-ports).
+        src = corpus("freebsd15-geli")
+        dst = copy.deepcopy(src)
+        t = dst["boot"]["efibootmgr"]
+        self.assertIn("+Boot0001* UEFI Misc Device PciRoot(0x0)/Pci(0x3,0x0)\n", t)
+        t = t.replace("PciRoot(0x0)/Pci(0x3,0x0)\n", "PciRoot(0x0)/Pci(0x3,0x0)/Pci(0x0,0x0)\n")
+        t = t.replace("BootOrder  : 0000, 0001", "BootOrder  : 0001, 0000").replace("BootCurrent: 0001", "BootCurrent: 0000")
+        dst["boot"]["efibootmgr"] = t
+        self.assertEqual(self.judge_dumps(src, dst, "--disk-ports", "--no-nvram").returncode, 0)
+        with tempfile.TemporaryDirectory() as d:
+            a, b = os.path.join(d, "a.json"), os.path.join(d, "b.json")
+            dump(src, a)
+            dump(dst, b)
+            r = self.judge("--expect", "--disk-ports", "--no-nvram", a, b)   # without --nvram-kept it counts
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("DIFF boot.efibootmgr", r.stdout)
+        # An entry on the machine's disks counts, as a set: without its number or the +.
+        hd = " Boot0007* FreeBSD HD(1,GPT,bc000000-0000-4000-8000-000000000002,0x28,0x82000)/File(\\efi\\freebsd\\loader.efi)\n" \
+             "                      vtbd0p1:/efi/freebsd/loader.efi (null)\n"
+        src["boot"]["efibootmgr"] = src["boot"]["efibootmgr"].replace(" Boot0000*", hd + " Boot0000*")
+        dst["boot"]["efibootmgr"] = t.replace(" Boot0006*", hd.replace(" Boot0007*", "+Boot0009*") + " Boot0006*")
+        self.assertEqual(self.judge_dumps(src, dst, "--disk-ports", "--no-nvram").returncode, 0)
+        dst["boot"]["efibootmgr"] = t
+        r = self.judge_dumps(src, dst, "--disk-ports", "--no-nvram")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("DIFF boot.efibootmgr", r.stdout)
 
     def test_disk_ports_move_by_path_links(self):
         # bs2a-20261124-1738: fedora44-uefi (cage) and aerynos (czerny), dumped on pcie.0 slot 3
@@ -993,6 +1205,34 @@ class TestJudgeExpect(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertIn(want, r.stdout.splitlines())
 
+    def test_apply_no_nvram(self):
+        # bs2a-20261216-0758: tier 1 on UEFI ran load --no-nvram --no-nvram (ht1.sh's and the
+        # case's); every tier 1 UEFI judge, and a tier 2 one of a --no-nvram case, gets --no-nvram.
+        host = os.path.join(BS2, "bs2-host")
+        uefi = corpus("deepin25")
+        env = {k: v for k, v in os.environ.items() if k != "HT_NVRAM"}
+        with tempfile.TemporaryDirectory() as t:
+            src, p = f"{t}/src.json", f"{t}/c.case"
+            dump(uefi, src)
+
+            def apply(opts, tier, flag="1", **more):
+                C.write(p, {"source": "deepin25", "edits": [], "load_options": opts})
+                r = subprocess.run([sys.executable, host, "apply", p, src, f"{t}/out.json", "--tier", str(tier), "--uefi", flag],
+                                   capture_output=True, text=True, env=dict(env, **more))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return [x for x in r.stdout.splitlines() if x.startswith(("BS2_FLAGS=", "BS2_JUDGE="))]
+            self.assertEqual(apply(["--no-nvram", "--new-uuids"], 1),
+                             ["BS2_FLAGS=(--new-uuids)", "BS2_JUDGE=(--expect --new-uuids --no-nvram)"])
+            self.assertEqual(apply([], 1), ["BS2_FLAGS=()", "BS2_JUDGE=(--expect --no-nvram)"])
+            # HT_NVRAM=1: ht1.sh adds none, so the case's stays (once).
+            self.assertEqual(apply(["--no-nvram", "--no-nvram"], 1, HT_NVRAM="1"),
+                             ["BS2_FLAGS=(--no-nvram)", "BS2_JUDGE=(--expect --no-nvram)"])
+            self.assertEqual(apply(["--no-nvram"], 2),
+                             ["BS2_FLAGS=(--no-nvram)", "BS2_JUDGE=(--expect --nvram-kept --disk-ports --no-nvram)"])
+            self.assertEqual(apply([], 2), ["BS2_FLAGS=()", "BS2_JUDGE=(--expect --nvram-kept --disk-ports)"])
+            # (bs2-offline.sh's --uefi 0 on a UEFI dump: its flags as the case has them.)
+            self.assertEqual(apply(["--no-nvram"], 1, "0"), ["BS2_FLAGS=(--no-nvram)", "BS2_JUDGE=(--expect --no-nvram)"])
+
     def test_apply_reformat_out_of_flags(self):
         # --reformat goes to BS2_REFORMAT (ht1-bs2.sh makes it HT_REFORMAT), never BS2_FLAGS or a judge's flags.
         host = os.path.join(BS2, "bs2-host")
@@ -1007,6 +1247,8 @@ class TestJudgeExpect(unittest.TestCase):
                 lines = r.stdout.splitlines()
                 self.assertIn(flags, lines)
                 self.assertIn(reformat, lines)
+                # (judge.py fs: load may set the prefix of a store system's GRUB for the case's layout.)
+                self.assertIn("BS2_FSJUDGE=(--drifted --new-uuids)", lines)
                 self.assertNotIn("--reformat", r.stdout)
 
     def test_bs2_reformat_sets_ht_reformat(self):

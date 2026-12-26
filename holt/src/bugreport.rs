@@ -12,6 +12,7 @@
 
 use crate::json::{Obj, Value};
 use crate::load::{self, Options, Parsed, RUN_DIR};
+use crate::redact::address::{self, Known};
 use crate::redact::{Collector, Redactor};
 use crate::sys::{FakeRunner, Sys};
 use std::process::ExitCode;
@@ -47,17 +48,27 @@ an issue at https://github.com/mchobbit/backotter/issues :
     file, the last plan and status documents and its own log
 
 GitHub issues are public, so by default every hostname, machine-id, UUID,
-serial number, label, user name (from /home paths and Ubuntu's USERDATA
-datasets, in the dump, the logs and the error output alike), key-file path,
-MAC address, repository and password-file path gets a pseudonym (host-1,
-label2, bc000000-...-0003), the same one everywhere in the file, so
-references still resolve.  Sizes, offsets, feature flags, types and the
-device topology stay as they are.  It prints what it redacted, what it
-kept, and the file's path.  Read the file before you attach it: it is
-plain text, and a user name that is in no home directory's path (the
-\"by USER\" of restic's lock message) stays as it is.  A password= item's
-value (LILO's lilo.conf can hold one) is <password> everywhere in the
-file, --no-redact or not.
+serial number, label, user name (from /home and /run/media paths and
+Ubuntu's USERDATA datasets, in the dump, the logs and the error output
+alike), key-file path, MAC address, e-mail address, IP address, repository
+(an sftp one's server, login name and folder too), password-file and ssh-key
+path gets a pseudonym (host-1, label2, bc000000-...-0003), the same one
+everywhere in the file, so references still resolve.  So do the server and
+the login name in a network mount, a URL, USER@HOST:/PATH and restic's and
+ssh's messages.  Sizes, offsets, feature flags, types and the device
+topology stay as they are.  It prints what it redacted, what it kept, what
+still looks like an e-mail or IP address, and the file's path.  Read the
+file before you attach it: it is plain text, and a name with nothing around
+it to say what it is (a person's in a comment) stays as it is (--strip-file
+replaces it).  The value of a
+password=, password2=, pass=, pass2=, passwd=, passphrase= or secret=
+item (LILO's lilo.conf, a mount's options; also as --KEY VALUE and
+\"KEY\": \"VALUE\") and a URL's password are <password> or REDACTED
+everywhere in the file, and a network mount's options (cifs, smb3, smbfs,
+ceph, davfs, sshfs, curlftpfs, ncpfs) are <mount-options> in fstab's,
+mountinfo's and findmnt's lines and a mount command's -o, --no-redact or
+not.  load's output and log hide the same.  Of arguments that load refused
+the report has the flags' names and the .json layout only.
 
   --output FILE   write the report here (default: bko-report-DATE.txt in
                   the current directory)
@@ -177,7 +188,7 @@ pub fn main(args: &[String]) -> ExitCode {
             eprintln!("bko-holt report-bug: --sysroot {d}: not a directory");
             return ExitCode::from(2);
         }
-        Some(d) => Sys::new(d, Box::new(FakeRunner::default()), crate::sys::euid() == 0),
+        Some(d) => Sys::sysroot(d, crate::sys::euid() == 0),
         None => Sys::host(),
     };
     let now = crate::timestamp();
@@ -262,6 +273,10 @@ struct Run {
     exit: Option<u64>,
     stderr: Option<String>,
     time: Option<String>,
+    /// The archiver thread cap the run's own environment named
+    /// (`BKO_ARCHIVER_THREADS`, load/archcap.rs): its plan has it unless
+    /// its arguments give `--archiver-threads`.
+    env_cap: Option<u32>,
 }
 
 /// The layout at PATH: under SYS's root when it's absolute, else from here.
@@ -278,6 +293,22 @@ fn read_any(sys: &Sys, path: &str) -> std::io::Result<String> {
 /// How much of the end of a --stderr file is read: far more than its last
 /// `LOG_LINES` lines, which are what the report keeps.
 const STDERR_TAIL_MAX: u64 = 16 << 20;
+
+/// The end of the file at PATH, its last `STDERR_TAIL_MAX` bytes at most,
+/// whole lines only: a line the cut split is left out, as its rest could
+/// be a repository URL's password without the `SCHEME://` the report's
+/// redaction looks for (ext-audit 006).
+fn read_tail_lines(path: &str) -> std::io::Result<Vec<u8>> {
+    let p = std::path::Path::new(path);
+    let len = std::fs::metadata(p)?.len();
+    // One byte more: the one before the cut, a newline when it split none.
+    let mut b = crate::bytes::read_tail(p, STDERR_TAIL_MAX + 1)?;
+    if len > STDERR_TAIL_MAX {
+        let start = b.iter().position(|&x| x == b'\n').map_or(b.len(), |i| i + 1);
+        b.drain(..start);
+    }
+    Ok(b)
+}
 
 fn tail(text: &str, n: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
@@ -300,6 +331,7 @@ fn last_run(sys: &Sys, a: &Args) -> Option<Run> {
             exit: None,
             stderr: None,
             time: None,
+            env_cap: None,
         });
     }
     let path = format!("{RUN_DIR}/{LAST_RUN}");
@@ -317,6 +349,11 @@ fn last_run(sys: &Sys, a: &Args) -> Option<Run> {
         exit: v.get("exit").and_then(Value::as_u64),
         stderr: v.get("stderr").and_then(Value::as_str).map(str::to_string),
         time: v.get("time").and_then(Value::as_str).map(str::to_string),
+        env_cap: v
+            .get("archiver_threads_env")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| (1..=load::archcap::MAX).contains(n)),
     })
 }
 
@@ -342,19 +379,10 @@ pub fn record_load_run(args: &[String], exit: u8, stderr: &str) {
     let cwd = std::env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    let err = tail_bytes(stderr, 65536);
-    let v = Obj::new()
-        .set("format", "bko-holt-last-load")
-        .set("time", crate::timestamp())
-        .set("version", env!("CARGO_PKG_VERSION"))
-        .set("cwd", cwd)
-        .set(
-            "args",
-            Value::Arr(args.iter().map(|a| Value::Str(a.clone())).collect()),
-        )
-        .set("exit", u64::from(exit))
-        .set("stderr", err)
-        .build();
+    // The cap the run took from its environment, if any (an invalid one
+    // ended it with exit 2 before it ran anything).
+    let env_cap = load::archcap::from_env().ok().flatten();
+    let v = load_run_record(args, exit, stderr, &cwd, env_cap);
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         let _ = std::fs::DirBuilder::new()
@@ -364,6 +392,41 @@ pub fn record_load_run(args: &[String], exit: u8, stderr: &str) {
         let _ = std::fs::set_permissions(RUN_DIR, std::fs::Permissions::from_mode(0o700));
     }
     let _ = write_private_file(&format!("{RUN_DIR}/{LAST_RUN}"), &v.pretty());
+}
+
+/// `record_load_run`'s document for a run of ARGS in CWD that exited EXIT
+/// and wrote STDERR: ARGS as a report shows them (`shown_args`), and the
+/// password of every repository URL in STDERR as `REDACTED` (`Known`,
+/// `load::plan::text_repo_redacted`: text mode takes `--repo
+/// rest:https://user:pass@host/`, and its failure may quote the archiver's
+/// words), before it is cut to its last 64 KiB, as a cut could leave a
+/// password's start the redaction no longer sees.  ENV_CAP: the archiver
+/// thread cap `BKO_ARCHIVER_THREADS` named in the run's environment
+/// (load/archcap.rs), as `archiver_threads_env`, so that report-bug's plan
+/// of the run has it whatever report-bug's own environment says.
+pub(crate) fn load_run_record(
+    args: &[String],
+    exit: u8,
+    stderr: &str,
+    cwd: &str,
+    env_cap: Option<u32>,
+) -> Value {
+    let err = Known::of(args).hide(stderr);
+    let err = load::plan::text_repo_redacted(&err);
+    let err = tail_bytes(&err, 65536);
+    Obj::new()
+        .set("format", "bko-holt-last-load")
+        .set("time", crate::timestamp())
+        .set("version", env!("CARGO_PKG_VERSION"))
+        .set("cwd", cwd)
+        .set(
+            "args",
+            Value::Arr(shown_args(args).into_iter().map(Value::Str).collect()),
+        )
+        .set("exit", u64::from(exit))
+        .set("stderr", err)
+        .set_some("archiver_threads_env", env_cap.map(u64::from))
+        .build()
 }
 
 /// TEXT in the file at PATH, 0600; a PATH that isn't a regular file (a
@@ -673,25 +736,117 @@ fn attached_values(text: &str) -> Vec<Value> {
         .collect()
 }
 
-/// The flags whose value is a repository or a password file: load's own
+/// The flags whose value is a repository or a password file (or the file
+/// that holds a rest-server's address, and the variable that names it to an
+/// archiver step: crate::repofile): load's own
 /// (a plan document's `args`) and the archiver's (its argv in a plan's
 /// stages, in `cmd` and `failed` events, in a log's command lines).
-const SECRET_FLAGS: [&str; 3] = ["--repo", "--repository", "--password-file"];
+const SECRET_FLAGS: [&str; 5] = [
+    "--repo",
+    "--repository",
+    "--password-file",
+    "--repo-file",
+    crate::repofile::ENV,
+];
+
+/// The flags whose value is a key file's path: --wipe-secret's (the
+/// caller's own key and password files), --ssh-key's and opendal's
+/// `OPENDAL_KEY` (an sftp repository's key, crate::sftp).
+const KEY_PATH_FLAGS: [&str; 3] = ["--wipe-secret", "--ssh-key", "OPENDAL_KEY"];
+
+/// The variables an sftp repository's archiver steps run with whose value
+/// says where the repository is (crate::sftp, `env`).
+const SFTP_VARS: [&str; 3] = ["OPENDAL_ENDPOINT", "OPENDAL_ROOT", "OPENDAL_USER"];
+
+/// An sftp repository's folder, learned as a secret (replaced wherever it
+/// appears) when it is this long at least: a shorter one (`/bko`) would
+/// take bko-holt's own paths with it, so it is replaced only where it is
+/// said to be the folder (`short_root`).
+const SFTP_ROOT_MIN: usize = 8;
+
+/// A short sftp folder R, replaced only as opendal's `OPENDAL_ROOT`: in a
+/// log's command line (`OPENDAL_ROOT=R`, shell-quoted as `Cmd::shell`
+/// writes it) and in a plan's or an event's `env` pair (`["OPENDAL_ROOT",
+/// "R"]`, compact or pretty).  A log line or plan step that names it so
+/// would otherwise keep a folder named after a person or a machine.
+fn short_root(c: &mut Collector, r: &str) {
+    let j = Value::Str(r.to_string()).compact();
+    let j = j[1..j.len() - 1].to_string();
+    let mut forms = vec![["OPENDAL_ROOT=".to_string(), load::shell_quote(r), String::new()]];
+    for sep in [",", ", "] {
+        forms.push([format!("\"OPENDAL_ROOT\"{sep}\""), j.clone(), "\"".to_string()]);
+    }
+    c.learn_keyed(r, forms);
+}
+
+/// A load run's ARGS as its record and a report show them: the passwords in
+/// addresses hidden; of ARGS that load refuses, whichever of them it is
+/// for, the flags' names and the layout only.
+fn shown_args(args: &[String]) -> Vec<String> {
+    if is_refused(args) {
+        return args.iter().map(|a| address::refused(a)).collect();
+    }
+    let args = load::plan::args_shown(args);
+    let url = |a: &String| load::plan::text_repo_redacted(&load::plan::repo_redacted(a)).into_owned();
+    args.iter().map(url).collect()
+}
+
+/// Whether load refuses ARGS (but for what a report's plan leaves out), or
+/// did: a record then has no values.
+fn is_refused(args: &[String]) -> bool {
+    load::parse_args(&plan_args(args)).is_err() || args.iter().any(|a| a == "REDACTED")
+}
 
 /// What FLAG's VALUE teaches the Collector: a repository or a password
-/// file (`Kind::Secret`), or --key-file NAME=FILE's FILE (and
-/// --wipe-secret's FILE, the same files).  A value that is itself a flag is
-/// a flag with its value missing.
+/// file (`Kind::Secret`), an sftp repository's server, login name and
+/// folder too (crate::sftp: its archiver steps' `OPENDAL_*` variables say
+/// them apart), or a key file's path: --key-file NAME=FILE's FILE and
+/// `KEY_PATH_FLAGS`'.  A value that is itself a flag is a flag with its
+/// value missing.
 fn learn_flag(c: &mut Collector, flag: &str, value: &str) {
-    if value.starts_with("--") {
+    if value.starts_with("--") || value == "REDACTED" {
         return;
     }
+    let root = |c: &mut Collector, r: &str| {
+        if r.len() >= SFTP_ROOT_MIN {
+            c.learn_secret(r);
+        } else {
+            short_root(c, r);
+        }
+    };
     if SECRET_FLAGS.contains(&flag) {
-        c.learn_secret(value);
+        // As `Redactor::text` leaves it when it replaces the names.
+        let shown = crate::redact::scrub_passwords(&address::shown(value)).into_owned();
+        c.learn_secret(&shown);
+        // The archiver's errors name its server alone too, and a REST
+        // server's address without the `rest:`.
+        c.learn_text(&shown);
+        if let Some(url) = shown.strip_prefix("rest:") {
+            let url = url.trim_end_matches('/');
+            c.learn_secret(url);
+            // rustic-bko's errors leave the login out.
+            if let (Some((scheme, _)), Some((_, rest))) =
+                (url.split_once("://"), url.split_once("REDACTED@"))
+            {
+                c.learn_secret(&format!("{scheme}://{rest}"));
+            }
+        }
+        if let Some(Ok(s)) = crate::sftp::parse(value) {
+            c.learn_login(Some(&s.user), Some(&s.host));
+            root(c, &s.root);
+        }
     } else if flag == "--key-file" {
         c.learn_key_file(value.split_once('=').map_or(value, |(_, f)| f));
-    } else if flag == "--wipe-secret" {
+    } else if KEY_PATH_FLAGS.contains(&flag) {
         c.learn_key_file(value);
+    } else if flag == "OPENDAL_ENDPOINT" {
+        let hp = value.strip_prefix("ssh://").unwrap_or(value);
+        let host = hp.rsplit_once(':').map_or(hp, |(h, _)| h);
+        c.learn_login(None, Some(host.trim_start_matches('[').trim_end_matches(']')));
+    } else if flag == "OPENDAL_USER" {
+        c.learn_login(Some(value), None);
+    } else if flag == "OPENDAL_ROOT" {
+        root(c, value);
     }
 }
 
@@ -725,9 +880,21 @@ fn learn_text_flags(c: &mut Collector, text: &str) {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b"_-.=".contains(&b))
     };
     let words: Vec<&str> = text.split_whitespace().collect();
+    // A step's variables as `Cmd::shell` writes them: VAR=VALUE.
+    for w in &words {
+        let w = w.trim_start_matches(['\'', '"']);
+        if let Some((k, v)) = w.split_once('=') {
+            if k == "OPENDAL_KEY" || k == crate::repofile::ENV || SFTP_VARS.contains(&k) {
+                let v = v.trim_matches(['\'', '"', ',', ';', ')', '`']);
+                if !v.is_empty() && !placeholder(v) {
+                    learn_flag(c, k, v);
+                }
+            }
+        }
+    }
     for w in words.windows(2) {
         let f = w[0].trim_start_matches(['\'', '"']);
-        if !(SECRET_FLAGS.contains(&f) || f == "--key-file" || f == "--wipe-secret") {
+        if !(SECRET_FLAGS.contains(&f) || f == "--key-file" || KEY_PATH_FLAGS.contains(&f)) {
             continue;
         }
         let v = w[1]
@@ -745,12 +912,23 @@ fn learn_text_flags(c: &mut Collector, text: &str) {
 /// text, the flags' values in it, and each bko-holt document or event in
 /// it, its argument lists' too.
 pub fn learn_attachment(c: &mut Collector, text: &str) {
-    learn_text_flags(c, text);
-    c.learn_text(text);
+    learn_kept(c, text);
     for v in attached_values(text) {
         learn_argv_values(c, &v);
         c.learn(&v);
     }
+}
+
+/// Learns the names in TEXT, a file's, and gives the end of it that the
+/// report keeps (`LOG_LINES`).
+fn learn_kept(c: &mut Collector, text: &str) -> String {
+    learn_text_flags(c, text);
+    let kept = tail(text, LOG_LINES);
+    if kept != text {
+        c.learn_cut(text);
+    }
+    c.learn_text(&kept);
+    kept
 }
 
 /// The `--no-redact` report's first line: every Kind the redaction would
@@ -764,6 +942,20 @@ fn not_redacted_line() -> String {
     format!(
         "NOT redacted: it holds this machine's {}, as they are.\n",
         kinds.join(", ")
+    )
+}
+
+/// The line for the terminal, never the file, that names the addresses still
+/// in the report's TEXT (`redact::leftovers`): none when there are none.
+fn left_line(text: &str) -> String {
+    let left = crate::redact::leftovers(text);
+    if left.is_empty() {
+        return String::new();
+    }
+    format!(
+        "Still in the file: {}{}\n  These look like e-mail or IP addresses: look at them before you post it.\n",
+        left.iter().take(8).cloned().collect::<Vec<_>>().join(", "),
+        if left.len() > 8 { ", ..." } else { "" }
     )
 }
 
@@ -797,6 +989,8 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
     // keeps the pseudonyms it gets without it (RustAudit1 H5-01).
     let mut run_text: Vec<String> = Vec::new();
     let run = last_run(sys, a);
+    let shown = run.as_ref().map_or_else(Vec::new, |r| shown_args(&r.args));
+    let known = run.as_ref().map_or_else(Known::default, |r| Known::of(&r.args));
     match &run {
         None => parts.push(Part {
             title: "last bko-holt load run".into(),
@@ -804,26 +998,35 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
         }),
         Some(r) => {
             let mut t = format!("from {}{}\n", r.source, r.time.as_ref().map(|t| format!(", {t}")).unwrap_or_default());
-            let command = r.args.iter().map(|x| load::shell_quote(x)).collect::<Vec<_>>().join(" ");
+            let command = shown.iter().map(|x| load::shell_quote(x)).collect::<Vec<_>>().join(" ");
             t += &format!("command: bko-holt load {command}\n");
             run_text.push(command);
             if let Some(cwd) = &r.cwd {
                 t += &format!("in: {cwd}\n");
                 run_text.push(cwd.clone());
             }
+            if let Some(n) = r.env_cap {
+                t += &format!("environment: {}={n}\n", load::archcap::ENV);
+            }
             if let Some(e) = r.exit {
                 t += &format!("exit status: {e}\n");
             }
-            if let Some(err) = &r.stderr {
+            if let Some(err) = r.stderr.as_ref().map(|err| known.hide(err)) {
                 t += &format!("---- its error output\n{}", if err.is_empty() { "(none)\n".to_string() } else { err.clone() });
-                run_text.push(err.clone());
+                run_text.push(err);
             }
             parts.push(Part { title: "last bko-holt load run".into(), body: Body::Text(t) });
-            match load::parse_args(&plan_args(&r.args)) {
+            match load::parse_args(&plan_args(&shown)) {
+                _ if is_refused(&r.args) => notes.push("load refuses that run's arguments; its plan isn't in the report".into()),
                 Ok(Parsed::Run(mut o)) => {
                     // The report's plan and status read as text mode's,
                     // whatever the run was.
                     o.json = false;
+                    // The run's thread cap from its own environment, not
+                    // report-bug's (parse_args reads none).
+                    if !o.archiver_threads_given {
+                        o.archiver_threads = r.env_cap;
+                    }
                     if !o.layout.starts_with('/') {
                         if let Some(cwd) = &r.cwd {
                             o.layout = format!("{}/{}", cwd.trim_end_matches('/'), o.layout);
@@ -838,15 +1041,6 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
                         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => notes.push(format!("{}: bigger than load reads ({} bytes); its plan isn't in the report", o.layout, crate::LAYOUT_MAX)),
                         Err(_) => notes.push(format!("{}: can't read it; its plan isn't in the report", o.layout)),
                     }
-                    for (_, f) in &o.key_files {
-                        c.learn_key_file(f);
-                    }
-                    if let Some(r) = &o.repo {
-                        c.learn_secret(r);
-                    }
-                    if let Some(p) = &o.password_file {
-                        c.learn_secret(p);
-                    }
                     run_opts = Some(o);
                 }
                 Ok(Parsed::Help) => {}
@@ -859,10 +1053,20 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
     let own = crate::dump(sys);
     match &own {
         Ok(v) => c.learn(v),
-        Err(e) => notes.push(format!("bko-holt dump of this system failed: {e}")),
+        Err(e) => {
+            crate::sys::end_if_stopped(&format!("bko-holt report-bug: {e}"));
+            notes.push(format!("bko-holt dump of this system failed: {e}"));
+        }
     }
     if let Some((_, v, _)) = &layout {
         c.learn(v);
+    }
+    // The run's own arguments, whether load takes them or not.
+    for (i, a) in run.iter().flat_map(|r| r.args.iter().enumerate()) {
+        let next = run.as_ref().and_then(|r| r.args.get(i + 1));
+        if let Some((f, v)) = a.split_once('=').or(next.map(|v| (a.as_str(), v.as_str()))) {
+            learn_flag(&mut c, f, v);
+        }
     }
     for t in &run_text {
         c.learn_text(t);
@@ -877,30 +1081,28 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
         log_paths.extend(names.into_iter().map(|n| format!("{d}/{n}")));
     }
     for p in log_paths {
-        if let Some(t) = sys.read(&p) {
-            learn_text_flags(&mut c, &t);
-            c.learn_text(&t);
-            logs.push((p, tail(&t, LOG_LINES)));
+        if let Some(t) = sys.read(&p).map(|t| known.hide(&t)) {
+            let kept = learn_kept(&mut c, &t);
+            logs.push((p, kept));
         }
     }
     let mut saved: Vec<(String, String)> = Vec::new();
     for p in &a.stderr {
-        match crate::bytes::read_tail(std::path::Path::new(p), STDERR_TAIL_MAX) {
+        match read_tail_lines(p) {
             Ok(b) => {
-                let t = String::from_utf8_lossy(&b).into_owned();
+                let t = known.hide(&String::from_utf8_lossy(&b));
                 c.learn_text(p);
-                learn_text_flags(&mut c, &t);
-                c.learn_text(&t);
-                saved.push((p.clone(), tail(&t, LOG_LINES)));
+                let kept = learn_kept(&mut c, &t);
+                saved.push((p.clone(), kept));
             }
             Err(e) => notes.push(format!("--stderr {p}: {e}")),
         }
     }
     let mut attached: Vec<(String, String)> = Vec::new();
     for p in &a.attach {
-        match crate::bytes::read_tail(std::path::Path::new(p), STDERR_TAIL_MAX) {
+        match read_tail_lines(p) {
             Ok(b) => {
-                let t = String::from_utf8_lossy(&b).into_owned();
+                let t = known.hide(&String::from_utf8_lossy(&b));
                 c.learn_text(p);
                 learn_attachment(&mut c, &t);
                 attached.push((p.clone(), tail(&t, LOG_LINES)));
@@ -943,8 +1145,8 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
         let red = r.value(v);
         let red_text = red.pretty();
         let ro = redacted_opts(o, &r);
-        let (code, out, err) = load::run(&ro, &red_text, sys);
-        let shown_args = run.as_ref().map(|x| plan_args(&x.args)).unwrap_or_default();
+        let (code, out, err) = load::run_or_panicked(&ro, &red_text, sys);
+        let shown_args = plan_args(&shown);
         let mut body = format!(
             "bko-holt load {} -- exit {code}\n",
             shown_args
@@ -956,7 +1158,7 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
         let (code0, out0, err0) = if a.no_redact {
             (code, out.clone(), err.clone())
         } else {
-            load::run(o, text, sys)
+            load::run_or_panicked(o, text, sys)
         };
         if a.no_redact {
             body += &(out + &err);
@@ -991,7 +1193,9 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
         // as --map instead.
         let mut how = String::new();
         if so.maps.is_empty() && !a.no_redact {
-            so.maps = load::disk_pairs(o, text, sys)
+            // (Where this panics, the plan above has, and says why.)
+            so.maps = load::caught(|| load::disk_pairs(o, text, sys))
+                .unwrap_or_default()
                 .into_iter()
                 .map(|(src, t)| (r.text(&src), t))
                 .collect();
@@ -1006,7 +1210,7 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
                 );
             }
         }
-        let (code, out, err) = load::run(&so, &red_text, sys);
+        let (code, out, err) = load::run_or_panicked(&so, &red_text, sys);
         parts.push(Part {
             title: "status of the target disks (--only status)".into(),
             body: Body::Text(format!("exit {code}\n{how}{out}{err}")),
@@ -1084,7 +1288,9 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
     let terminal = if a.no_redact {
         "Not redacted (--no-redact): don't post this file publicly.\n".to_string()
     } else {
-        r.summary(true)
+        // The originals, for the terminal only: still never a repository
+        // URL's password (ext-audit 006).
+        load::plan::text_repo_redacted(&r.summary(true)).into_owned() + &left_line(&text)
     };
     Bundle {
         text,
@@ -1166,7 +1372,8 @@ impl std::error::Error for CheckPlanError {}
 /// of the redacted dump, with the pseudonyms mapped back, is the plan of the
 /// original, byte for byte, Problems and exit status too; the redacted dump
 /// maps back to the original; and no identifier is left in the redacted
-/// dump or its plan.  Returns the number of identifiers and plan lines.
+/// dump or its plan, nor anything shaped like an e-mail or IP address,
+/// learned or not.  Returns the number of identifiers and plan lines.
 ///
 /// # Errors
 ///
@@ -1195,7 +1402,8 @@ pub fn check_plan(layout_text: &str) -> Result<(usize, usize), CheckPlanError> {
         );
     }
     let rtext = rv.pretty();
-    let leaks = r.leaks(&rtext);
+    let mut leaks = r.leaks(&rtext);
+    leaks.extend(crate::redact::leftovers(&rtext));
     if !leaks.is_empty() {
         return fail(
             F::LeftInDump,
@@ -1285,30 +1493,71 @@ pub fn check_plan(layout_text: &str) -> Result<(usize, usize), CheckPlanError> {
     // A pseudonym maps back to the name as it is, so a line that holds a
     // name in an escaped form (sfdisk's name="a \"b\"", a shell-quoted
     // 'it'\''s') maps back to another line: that line is the same when the
-    // original's, redacted, is the redacted dump's.
+    // original's, redacted, is the redacted dump's.  A load option's
+    // optional data as load writes it (printf's octal escapes, or bytes as
+    // --unicode text) holds a name's stand-in in that form: the line is
+    // the same when its stand-ins map back there.  A stand-in can change
+    // which of the two load writes (`efi_optional_data_as_bytes`): the
+    // plans are the same when they are with both as bytes.
+    let line_ok =
+        |x: &str, b: &str, o: &str| b == o || r.text(o) == x || r.unredact_optional_data(b) == o;
+    let lines_ok = |red: &str, back: &str, orig: &str| {
+        red.lines().count() == orig.lines().count()
+            && back.lines().count() == orig.lines().count()
+            && red
+                .lines()
+                .zip(back.lines())
+                .zip(orig.lines())
+                .all(|((x, b), o)| line_ok(x, b, o))
+    };
     let same = |red: &str, back: &str, orig: &str| {
         back == orig
-            || (red.lines().count() == orig.lines().count()
-                && red
-                    .lines()
-                    .zip(back.lines())
-                    .zip(orig.lines())
-                    .all(|((x, b), o)| b == o || r.text(o) == x))
+            || lines_ok(red, back, orig)
+            || lines_ok(
+                &efi_optional_data_as_bytes(red),
+                &efi_optional_data_as_bytes(back),
+                &efi_optional_data_as_bytes(orig),
+            )
+    };
+    // The first line none of that makes the same (not the first that
+    // differs: an escaped name's line differs and is the same).
+    let what = |red: &str, back: &str, orig: &str| {
+        red.lines()
+            .zip(back.lines())
+            .zip(orig.lines())
+            .enumerate()
+            .find(|(_, ((x, b), o))| !line_ok(x, b, o))
+            .map_or_else(
+                || first_diff(back, orig),
+                |(i, ((_, b), o))| {
+                    format!(
+                        "line {}: {b:?} (redacted, mapped back) vs {o:?} (original)",
+                        i + 1
+                    )
+                },
+            )
     };
     if back.0 != orig.0 || !same(&red.1, &back.1, &orig.1) || !same(&red.2, &back.2, &orig.2) {
         let what = if back.0 != orig.0 {
             format!("exit {} vs {}", back.0, orig.0)
-        } else if back.1 != orig.1 {
-            first_diff(&back.1, &orig.1)
+        } else if !same(&red.1, &back.1, &orig.1) {
+            what(&red.1, &back.1, &orig.1)
         } else {
-            first_diff(&back.2, &orig.2)
+            what(&red.2, &back.2, &orig.2)
         };
         return fail(
             F::PlanDiffers,
             format!("the plan of the redacted dump differs: {what}"),
         );
     }
-    let leaks = r.leaks(&(red.1.clone() + &red.2));
+    let mut rplan = red.1.clone() + &red.2;
+    // The steps that run bko-holt itself name it by its path: a developer's
+    // is in their home directory, and their login name may be the dump's.
+    if let Ok(exe) = std::env::current_exe() {
+        rplan = rplan.replace(&*exe.to_string_lossy(), "bko-holt");
+    }
+    let mut leaks = r.leaks(&rplan);
+    leaks.extend(crate::redact::leftovers(&rplan));
     if !leaks.is_empty() {
         return fail(
             F::LeftInPlan,
@@ -1368,6 +1617,99 @@ fn sorted_lines(s: &str) -> Vec<&str> {
     let mut v: Vec<&str> = s.lines().collect();
     v.sort_unstable();
     v
+}
+
+/// PLAN with each UEFI entry's optional data as bytes, whichever way
+/// load writes it (`load::commands`, the UEFI entries): efibootmgr's
+/// `--unicode TEXT` (TEXT's UTF-16LE), or `--append-binary-args FILE`
+/// with the comment and the printf line that write FILE before it, each
+/// as `--optional-data 'OCTAL'` on the efibootmgr line (printf's octal
+/// escapes, which `Redactor::unredact_optional_data` maps back).  For
+/// `check_plan`: a name's stand-in (ASCII) can make the redacted dump's
+/// data UTF-16 text where the original's isn't (an Arabic name's UTF-8
+/// puts a lone surrogate in a pair), so load writes it the other way.
+/// --unicode text has no final NUL, so bytes go without their trailing
+/// NUL pairs.
+fn efi_optional_data_as_bytes(plan: &str) -> String {
+    let octal = |mut b: Vec<u8>| -> String {
+        if b.len() % 2 == 0 {
+            while b.len() >= 2 && b[b.len() - 2..] == [0, 0] {
+                b.truncate(b.len() - 2);
+            }
+        }
+        let o: String = b.iter().map(|c| format!("\\{c:03o}")).collect();
+        format!("--optional-data '{o}'")
+    };
+    let lines: Vec<&str> = plan.lines().collect();
+    // (file, its bytes) of each printf line, and the lines to leave out.
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut drop = vec![false; lines.len()];
+    for (i, l) in lines.iter().enumerate() {
+        let Some(cmd) = l.strip_prefix("sh -c ") else {
+            continue;
+        };
+        let (cmd, _) = load::shell_word(cmd);
+        let Some((data, file)) = cmd
+            .strip_prefix("printf '")
+            .and_then(|c| c.split_once("' > "))
+            .filter(|(_, f)| f.contains("efi-optional-data-"))
+        else {
+            continue;
+        };
+        let d = data.as_bytes();
+        if d.len() % 4 != 0 {
+            continue;
+        }
+        let byte = |c: &[u8]| {
+            if c[0] != b'\\' || !c[1..].iter().all(|x| (b'0'..=b'7').contains(x)) {
+                return None;
+            }
+            u8::try_from(c[1..].iter().fold(0u32, |n, x| n * 8 + u32::from(x - b'0'))).ok()
+        };
+        let bytes: Option<Vec<u8>> = d.chunks(4).map(byte).collect();
+        let Some(bytes) = bytes else {
+            continue;
+        };
+        files.push((file.trim_matches('\'').to_string(), bytes));
+        drop[i] = true;
+        if i > 0 && lines[i - 1].starts_with("# UEFI entry ") {
+            drop[i - 1] = true;
+        }
+    }
+    let mut out = String::with_capacity(plan.len());
+    for (i, l) in lines.iter().enumerate() {
+        if drop[i] {
+            continue;
+        }
+        let mut line = l.to_string();
+        if l.starts_with("efibootmgr ") {
+            for flag in [" --unicode ", " --append-binary-args "] {
+                let Some(at) = line.find(flag) else {
+                    continue;
+                };
+                let (word, len) = load::shell_word(&line[at + flag.len()..]);
+                let bytes = if flag == " --unicode " {
+                    Some(word.encode_utf16().flat_map(u16::to_le_bytes).collect())
+                } else {
+                    files
+                        .iter()
+                        .find(|(f, _)| *f == word)
+                        .map(|(_, b)| b.clone())
+                };
+                if let Some(b) = bytes {
+                    line = format!(
+                        "{} {}{}",
+                        &line[..at],
+                        octal(b),
+                        &line[at + flag.len() + len..]
+                    );
+                }
+            }
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
 }
 
 fn first_diff(a: &str, b: &str) -> String {
@@ -1673,6 +2015,89 @@ mod tests {
         let b = build(&sys, &a, "2026-11-07T03:42:00Z");
         assert!(b.text.contains("alice-pc") && b.text.contains("NOT redacted"));
         assert!(!b.text.contains("==== redaction"));
+    }
+
+    /// A run whose plan panics, and panics again here: the report is made
+    /// all the same, with the panic's words where the plan would be.
+    #[test]
+    fn a_plan_that_panics_is_in_the_report() {
+        /// Panics at what only a load run asks.
+        struct Panics;
+        impl crate::sys::Runner for Panics {
+            fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
+                assert!(
+                    prog != "zpool" || args != ["list", "-H", "-o", "name,altroot"],
+                    "no slot 7 on alice-pc"
+                );
+                None
+            }
+        }
+        let t = Tree::new("report-bug-panic");
+        t.debian13();
+        let layout = load::layout::sample::bios_mbr().replace("\"deb13\"", "\"alice-pc\"");
+        t.file("/srv/l/layout.json", &layout);
+        let v = load_run_record(
+            &s(&["layout.json"]),
+            load::EXIT_PANIC,
+            "bko-holt load: internal error, the run ended here: no slot 7 on alice-pc\n",
+            "/srv/l",
+            None,
+        );
+        t.file(&format!("{RUN_DIR}/{LAST_RUN}"), v.pretty());
+        let sys = Sys::new(t.root(), Box::new(Panics), true);
+        let b = build(&sys, &Args::default(), "2026-11-07T03:42:00Z");
+        let part = |title: &str| {
+            let at = b.text.find(title).unwrap_or_else(|| panic!("no {title:?} in:\n{}", b.text));
+            b.text[at..].split("\n==== ").next().unwrap().to_string()
+        };
+        let why = "bko-holt load: internal error, the run ended here: no slot 7 on host-1\n";
+        assert!(part("==== last bko-holt load run").contains(why), "{}", b.text);
+        let plan = part("==== plan for that run");
+        assert!(plan.contains("-- exit 101\n") && plan.contains(why), "{plan}");
+        let status = part("==== status of the target disks");
+        assert!(status.contains("exit 101\n") && status.contains(why), "{status}");
+        assert!(b.text.contains("==== layout: ") && b.text.ends_with("==== end\n"));
+        assert!(!b.text.contains("alice-pc"), "{}", b.text);
+    }
+
+    /// The archiver thread cap the last run took from its own environment
+    /// (last-load.json's `archiver_threads_env`) is in the report's plan
+    /// of it, report-bug's own environment aside; an `--archiver-threads`
+    /// in its arguments wins.
+    #[test]
+    fn the_runs_env_cap_is_in_its_plan() {
+        let v = load_run_record(&s(&["l.json"]), 1, "", "/root", Some(2));
+        assert_eq!(v.get("archiver_threads_env").and_then(Value::as_u64), Some(2));
+        let v = load_run_record(&s(&["l.json"]), 1, "", "/root", None);
+        assert!(v.get("archiver_threads_env").is_none());
+        for (extra, capped) in [(&[][..], true), (&["--archiver-threads", "0"][..], false)] {
+            let t = Tree::new("report-bug-env-cap");
+            t.debian13();
+            t.file("/proc/self/mountinfo", "")
+                .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+            t.disk("vdb", "253:16", &[], 512)
+                .file("/sys/block/vdb/size", "33554432\n");
+            t.file("/srv/l/layout.json", load::layout::sample::bios_mbr());
+            let mut args = s(&["layout.json", "--map", "vda=vdb", "--repo", "/srv/bko-repo"]);
+            args.extend(s(extra));
+            let last = Obj::new()
+                .set("cwd", "/srv/l")
+                .set("args", Value::Arr(args.into_iter().map(Value::Str).collect()))
+                .set("exit", 1u64)
+                .set("stderr", "")
+                .set("archiver_threads_env", 2u64)
+                .build();
+            t.file(&format!("{RUN_DIR}/{LAST_RUN}"), last.pretty());
+            let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+            let txt = build(&sys, &Args::default(), "2026-12-15T12:00:00Z").text;
+            assert!(txt.contains("environment: BKO_ARCHIVER_THREADS=2\n"), "{txt}");
+            assert!(txt.contains("==== plan for that run"), "{txt}");
+            assert_eq!(
+                txt.contains("GOMAXPROCS=2 RAYON_NUM_THREADS=2"),
+                capped,
+                "{extra:?}:\n{txt}"
+            );
+        }
     }
 
     /// Free text is scanned as the dump is: a user name, a UUID and a MAC
@@ -2044,9 +2469,630 @@ mod tests {
             "help's placeholder is kept: {txt}"
         );
         assert!(
-            txt.contains("REDACTED1") && txt.contains("REDACTED5"),
+            txt.contains("REDACTED1") && txt.contains("REDACTED4") && txt.contains("REDACTED6"),
             "{txt}"
         );
+    }
+
+    /// An sftp repository (crate::sftp): its server, login name, folder
+    /// and key, from --repo and --ssh-key in a plan's `args`, and from the
+    /// `OPENDAL_*` variables alone in a log's command line and a `cmd`
+    /// event's `env`.
+    #[test]
+    fn an_sftp_repositorys_parts_are_learned() {
+        let t = Tree::new("report-bug-sftp");
+        t.debian13();
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        let strs = |v: &[&str]| Value::Arr(v.iter().map(|x| Value::Str(x.to_string())).collect());
+        let plan = Obj::new()
+            .set("format", "bko-holt-plan")
+            .set("schema", 1u64)
+            .set(
+                "args",
+                strs(&["load", "l.json", "--repo", "sftp://zelda@zeldas-nas.example.org/srv/bko/zelda", "--ssh-key", "/run/bko-rescue/k/ssh-key", "--json"]),
+            )
+            .build();
+        let ev = Obj::new()
+            .set("event", "cmd")
+            .set("stage", "restore")
+            .set("argv", strs(&["rustic-bko", "--repository", "opendal:sftp", "restore"]))
+            .set(
+                "env",
+                Value::Arr(vec![
+                    strs(&["OPENDAL_ENDPOINT", "ssh://[fd00::77]:2222"]),
+                    strs(&["OPENDAL_ROOT", "/tank/backups/hyrule"]),
+                    strs(&["OPENDAL_USER", "ganon"]),
+                    strs(&["OPENDAL_KEY", "/run/bko-rescue/k2/id_hyrule"]),
+                ]),
+            )
+            .build();
+        let plan_path = t.root().join("plan.json");
+        std::fs::write(&plan_path, plan.pretty()).unwrap();
+        let ev_path = t.root().join("events");
+        std::fs::write(&ev_path, ev.compact() + "\n").unwrap();
+        let log_path = t.root().join("load.log");
+        std::fs::write(&log_path, "RUSTIC_STRICT_EXIT=true OPENDAL_ENDPOINT=ssh://linknas.example.org:22 OPENDAL_ROOT=/volume1/bko/link OPENDAL_KNOWN_HOSTS_STRATEGY=strict OPENDAL_USER=linkbk OPENDAL_KEY=/run/bko-rescue/k3/id_link rustic-bko --repository opendal:sftp restore latest /mnt/bko-target\n").unwrap();
+        let sys = Sys::new(
+            t.root(),
+            Box::new(FakeRunner::default().with(
+                "uname -s -r -v -m",
+                "Linux 7.0.0-30-generic #30 SMP x86_64\n",
+            )),
+            true,
+        );
+        let path = |p: &std::path::Path| p.display().to_string();
+        let a = Args {
+            attach: vec![path(&plan_path), path(&ev_path), path(&log_path)],
+            ..Args::default()
+        };
+        let txt = &build(&sys, &a, "2026-11-24T12:00:00Z").text;
+        for gone in [
+            "zeldas-nas",
+            "zelda",
+            "/srv/bko/zelda",
+            "/k/ssh-key",
+            "fd00::77",
+            "/tank/backups/hyrule",
+            "ganon",
+            "id_hyrule",
+            "linknas",
+            "/volume1/bko/link",
+            "linkbk",
+            "id_link",
+        ] {
+            assert!(!txt.contains(gone), "{gone} in:\n{txt}");
+        }
+        assert!(txt.contains("OPENDAL_KNOWN_HOSTS_STRATEGY=strict"), "{txt}");
+        assert!(txt.contains("/run/bko-rescue/k/keyfile"), "{txt}");
+    }
+
+    /// A short sftp folder (under `SFTP_ROOT_MIN`) is replaced where it is
+    /// named as `OPENDAL_ROOT`: a log's `OPENDAL_ROOT=/zelda`, a pretty
+    /// plan's and a compact event's env pair; the same letters elsewhere
+    /// (bko-holt's own `/bko...` paths) stay.
+    #[test]
+    fn a_short_sftp_folder_is_replaced_as_opendal_root() {
+        let t = Tree::new("report-bug-sftp-short");
+        t.debian13();
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        let strs = |v: &[&str]| Value::Arr(v.iter().map(|x| Value::Str(x.to_string())).collect());
+        let plan = Obj::new()
+            .set("format", "bko-holt-plan")
+            .set("schema", 1u64)
+            .set(
+                "env",
+                Value::Arr(vec![strs(&["OPENDAL_ROOT", "/epona"]), strs(&["OPENDAL_USER", "root"])]),
+            )
+            .build();
+        let ev = Obj::new()
+            .set("event", "cmd")
+            .set("stage", "restore")
+            .set("env", Value::Arr(vec![strs(&["OPENDAL_ROOT", "/navi"])]))
+            .build();
+        let plan_path = t.root().join("plan.json");
+        std::fs::write(&plan_path, plan.pretty()).unwrap();
+        let ev_path = t.root().join("events");
+        std::fs::write(&ev_path, ev.compact() + "\n").unwrap();
+        let log_path = t.root().join("load.log");
+        std::fs::write(&log_path, "OPENDAL_ENDPOINT=ssh://nas.example.org:22 OPENDAL_ROOT=/zelda OPENDAL_KNOWN_HOSTS_STRATEGY=strict OPENDAL_USER=root rustic-bko --repository opendal:sftp restore latest /mnt/bko-target\nOPENDAL_ROOT=/bko rustic-bko -P /run/bko-holt/archiver-profile.toml snapshots\n").unwrap();
+        let sys = Sys::new(
+            t.root(),
+            Box::new(FakeRunner::default().with(
+                "uname -s -r -v -m",
+                "Linux 7.0.0-30-generic #30 SMP x86_64\n",
+            )),
+            true,
+        );
+        let path = |p: &std::path::Path| p.display().to_string();
+        let a = Args {
+            attach: vec![path(&plan_path), path(&ev_path), path(&log_path)],
+            ..Args::default()
+        };
+        let txt = &build(&sys, &a, "2026-11-24T12:00:00Z").text;
+        for gone in ["zelda", "/epona", "/navi", "OPENDAL_ROOT=/bko "] {
+            assert!(!txt.contains(gone), "{gone} in:\n{txt}");
+        }
+        assert!(txt.contains("OPENDAL_ROOT=REDACTED"), "{txt}");
+        assert!(txt.contains("\"OPENDAL_ROOT\", \"REDACTED"), "{txt}");
+        assert!(txt.contains("\"OPENDAL_ROOT\",\"REDACTED"), "{txt}");
+        for kept in ["/mnt/bko-target", "/run/bko-holt/archiver-profile.toml"] {
+            assert!(txt.contains(kept), "{kept} not in:\n{txt}");
+        }
+    }
+
+    /// The report on a load run of ARGS that said SAID: the recorded run,
+    /// or with WORDS one given after `--`, WORDS before its arguments.  A
+    /// --stderr file holds SAID too.
+    fn report_on(args: &[String], said: &[u8], words: Option<&[&str]>) -> Bundle {
+        let load_args = words.map(|w| s(w).into_iter().chain(args.iter().cloned()).collect());
+        report_as(
+            args,
+            said,
+            Args {
+                load_args,
+                ..Args::default()
+            },
+        )
+    }
+
+    /// All that report-bug writes and prints of a load run of ARGS that
+    /// said SAID, the recorded one or GIVEN after `--`: its report, which
+    /// has SAID in an attached JSON file and in load.log too, its summary
+    /// and its notes.
+    fn all_said(args: &[String], said: &str, given: bool, no_redact: bool) -> String {
+        let b = report_as(
+            args,
+            said.as_bytes(),
+            Args {
+                attach: s(&["root/events.json"]),
+                load_args: given.then(|| args.to_vec()),
+                no_redact,
+                ..Args::default()
+            },
+        );
+        [b.text, b.terminal, b.notes.join("\n")].join("\n")
+    }
+
+    /// The report A asks for, on a load run of ARGS that said SAID.
+    fn report_as(args: &[String], said: &[u8], a: Args) -> Bundle {
+        let t = Tree::new("report-bug-run-args");
+        t.debian13();
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        t.disk("vdb", "253:16", &[], 512)
+            .file("/sys/block/vdb/size", "33554432\n");
+        t.file("/srv/l/layout.json", load::layout::sample::bios_mbr());
+        t.file("/root/errors.txt", said);
+        let refused = load::parse_args(args)
+            .err()
+            .map(|e| format!("bko-holt load: {e}\n"));
+        let err = refused.unwrap_or_default() + &String::from_utf8_lossy(said);
+        t.file(
+            &format!("{RUN_DIR}/{LAST_RUN}"),
+            load_run_record(args, 1, &err, "/srv/l", None).pretty(),
+        );
+        let log = Known::of(args).hide(&err);
+        let log = load::plan::text_repo_redacted(&log);
+        t.file(
+            &format!("{RUN_DIR}/log/load.log"),
+            crate::redact::scrub_passwords(&log).into_owned(),
+        );
+        t.file(
+            "/root/events.json",
+            Obj::new().set("stderr", err).build().compact(),
+        );
+        let at = |p: &str| t.root().join(p).display().to_string();
+        let a = Args {
+            stderr: vec![at("root/errors.txt")],
+            attach: a.attach.iter().map(|p| at(p)).collect(),
+            ..a
+        };
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        build(&sys, &a, "2026-12-23T12:00:00Z")
+    }
+
+    /// QA 30: after a run with an sftp repository, the report has none of
+    /// its server, login name, folder and ssh key, nor the password file;
+    /// a REST server's neither.
+    #[test]
+    fn a_load_runs_own_arguments_are_learned() {
+        for (repo, said, secrets) in [
+            (
+                "sftp://zelda@hyrule.example.org:2222/srv/bko/castle",
+                "zelda@hyrule.example.org: Permission denied (publickey).\n",
+                &["zelda", "hyrule", "castle"][..],
+            ),
+            // Too short to be replaced as words.
+            (
+                "sftp://zo@nas/navi",
+                "zo@nas: Permission denied (publickey).\n",
+                &["zo@", "@nas", "=zo", "navi"],
+            ),
+            // The folder's `@` ends no password.
+            (
+                "sftp://zelda@hyrule:2222/srv/navi@castle",
+                "sftp://zelda@hyrule:2222/srv/navi@castle: no\n",
+                &["zelda", "hyrule", "navi", "castle"],
+            ),
+            (
+                "sftp://zelda@[fd00::7]/srv/navi@castle",
+                "no config in '/srv/navi@castle'\n",
+                &["zelda", "fd00::7", "navi", "castle"],
+            ),
+            (
+                "rest:https://zelda:s3cret@hyrule.lan:8000/castle",
+                "error sending request for url (https://hyrule.lan:8000/castle/config)\n",
+                &["zelda", "s3cret", "hyrule", "castle"],
+            ),
+            (
+                "rest:https://zelda:s3cret@hyrule.example.org:8000/castle",
+                "Head \"https://zelda:***@hyrule.example.org:8000/castle/config\": 401\n",
+                &["zelda", "s3cret", "hyrule", "castle"],
+            ),
+        ] {
+            let mut args = s(&["/srv/l/layout.json", "--map", "vda=vdb", "--repo", repo]);
+            args.extend(s(&["--password-file", "/root/malon.pw"]));
+            if repo.starts_with("sftp") {
+                args.extend(s(&["--ssh-key", "/root/.ssh/id_epona"]));
+            }
+            for words in [None, Some(&[][..])] {
+                let txt = report_on(&args, said.as_bytes(), words).text;
+                assert!(txt.contains("==== plan for that run"), "{txt}");
+                for x in secrets.iter().chain(&["malon", "id_epona"]) {
+                    let left = txt.lines().find(|l| l.contains(x));
+                    assert_eq!(left, None, "{repo}: {x}");
+                }
+            }
+        }
+    }
+
+    /// Of arguments load refuses the record, the report and load's message
+    /// have the flags' names and the layout; the report has no name of the
+    /// others either.
+    #[test]
+    fn refused_arguments_are_not_shown() {
+        let repo = "sftp://zelda@hyrule/srv/bko/castle";
+        for (given, shown) in [
+            (&["-p", "Tr1f0rce"][..], "-p REDACTED"),
+            (&["-pTr1f0rce"], "REDACTED"),
+            (&["--repo-password=Tr1f=0rce"], "--repo-password=REDACTED"),
+            (&["Tr1f", "0rce"], "REDACTED REDACTED"),
+            (&["Tr1f:0rce@x.json"], "REDACTED"),
+            (&["--rep", repo, "b.json"], "--rep REDACTED b.json"),
+        ] {
+            let mut args = s(&["/srv/l/layout.json", "--repo", repo]);
+            args.extend(s(given));
+            let said = load::parse_args(&args).unwrap_err();
+            assert!(!said.contains("Tr1f") && !said.contains("zelda"), "{said}");
+            let line = format!("command: bko-holt load /srv/l/layout.json --repo REDACTED {shown}\n");
+            for given in [false, true] {
+                for no_redact in [false, true] {
+                    let txt = all_said(&args, "", given, no_redact);
+                    assert!(txt.contains(&line), "not {line} in:\n{txt}");
+                    assert!(!txt.contains("Tr1f") && !txt.contains("0rce"), "{txt}");
+                    assert!(!txt.contains("==== plan for that run"), "{txt}");
+                }
+            }
+            let txt = report_on(&args, b"zelda@hyrule: no\n", Some(&[])).text;
+            for x in ["zelda", "hyrule", "castle"] {
+                assert!(!txt.contains(x), "{x}: {args:?}:\n{txt}");
+            }
+        }
+    }
+
+    /// A password that is the login name, the folder and a word of the
+    /// report too: only the address loses it, or a gap would name it.
+    #[test]
+    fn a_password_is_no_word_to_replace() {
+        let repo = "rest:https://backup:backup@nas/backup";
+        let args = &ways_to_give(repo)[0];
+        let said = "no backup in this backup: https://backup:backup@nas/backup\n";
+        let v = load_run_record(args, 1, said, "/", None);
+        let want = "no backup in this backup: https://backup:REDACTED@nas/backup\n";
+        assert_eq!(v.get_str("stderr"), Some(want));
+        assert!(all_said(args, said, false, true).contains(want));
+        // Nor is a key file's name one.
+        let args = s(&["l.json", "--key-file", "secret=/k/epona"]);
+        assert_eq!(shown_args(&args), args);
+        assert_eq!(Known::of(&args).hide("secret=/k/epona"), "secret=/k/epona");
+    }
+
+    /// Each address below with no password and with each a person may have
+    /// (second review of QA 30): its two words are `Tr1f` and `0rce`.
+    fn addresses_with_passwords() -> Vec<String> {
+        let mut all = Vec::new();
+        for address in [
+            "rest:https://zelda:PW@hyrule.example.org:8000/castle",
+            "rest:http://zelda:PW@hyrule/castle/backup",
+            "rest:zelda:PW@hyrule:8000/castle",
+            "https://zelda:PW@hyrule:8000/castle",
+            "sftp://zelda:PW@hyrule/srv/castle",
+            "sftp:zelda:PW@hyrule:srv/castle",
+            "s3:https://zelda:PW@hyrule/castle",
+            "REST:HTTPS://zelda:PW@HYRULE.example.org/castle",
+            "ftp://zelda:PW@hyrule/castle",
+            "res:https://zelda:PW@hyrule/castle",
+            "restic:https://zelda:PW@hyrule/castle",
+            "rest::https://zelda:PW@hyrule/castle",
+            "rest: https://zelda:PW@hyrule/castle",
+            "webdav:https://zelda:PW@hyrule/castle",
+        ] {
+            all.push(address.replace(":PW@", "@"));
+            for between in [
+                "", " ", "\"", "'", "/", "#", "?", "@", ":", "%2F", "%", "\\", "\n", "\t", "ä",
+                "`", "$", ",", "&pass=", " ://", "@x/ ",
+            ] {
+                all.push(address.replace("PW", &format!("Tr1f{between}0rce")));
+            }
+        }
+        all
+    }
+
+    /// Where a run's record hides an address's password, load can tell, so
+    /// that no archiver is asked with it (QA 3); not of the address itself.
+    #[test]
+    fn a_recorded_address_says_its_password_is_hidden() {
+        let mut all = addresses_with_passwords();
+        all.extend(reviewed_addresses());
+        for repo in all {
+            let v = load_run_record(&ways_to_give(&repo)[0], 1, "", "/srv/l", None);
+            let shown = v.arr_at(&["args"])[4].as_str().unwrap();
+            // (The login name goes with it in a kind load doesn't know.)
+            let hides = shown != repo;
+            assert!(hides || !repo.contains("0rce"), "{shown:?}");
+            assert_eq!(address::is_hidden(shown), hides, "{shown:?}");
+            assert!(!address::is_hidden(&repo), "{repo:?}");
+        }
+    }
+
+    /// The ways to give load the repository REPO, three of them mistyped.
+    fn ways_to_give(repo: &str) -> [Vec<String>; 4] {
+        let args = |given: &[&str]| {
+            let mut args = s(&["/srv/l/layout.json", "--map", "vda=vdb"]);
+            args.extend(s(given));
+            args
+        };
+        [
+            args(&["--repo", repo, "--password-file", "/root/malon.pw"]),
+            args(&[&format!("--repo={repo}"), "--password-file=/root/malon.pw"]),
+            args(&["--repositry", repo, "--password-file", "/root/malon.pw"]),
+            args(&["-r", repo, "--password-file", "/root/malon.pw"]),
+        ]
+    }
+
+    /// TEXT as it was before QA 30 (a7a891b1d): the password of each URL in
+    /// it `REDACTED` from its first `:` to its last `@`, before a `/`, a
+    /// line's end or one of CLOSES.
+    fn hidden_before(text: &str, closes: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some((before, url)) = rest.split_once("://") {
+            let end = url.find(|c| "/\n".contains(c) || closes.contains(c));
+            let login = url[..end.unwrap_or(url.len())].rfind('@').unwrap_or(0);
+            let from = url[..login].find(':').map_or(login, |k| k + 1);
+            let password = if from < login { "REDACTED" } else { "" };
+            out += &[before, "://", &url[..from], password].concat();
+            rest = &url[login..];
+        }
+        out + rest
+    }
+
+    /// Those of `reviewed_addresses` with `zelda:PW@` in them, by every PW.
+    fn reviewed_urls() -> Vec<String> {
+        let mut all = Vec::new();
+        for address in [
+            "rest:https://zelda:PW@hyrule:8000/castle",
+            "rest:http://zelda:PW@hyrule:8000/",
+            "rest:zelda:PW@hyrule:8000/castle",
+            "https://zelda:PW@hyrule/castle",
+            "sftp://zelda:PW@hyrule/srv/castle",
+        ] {
+            for password in [
+                "Tr1f 0rce@w1sdom c0urage",
+                "Tr1f@0rce w1sdom",
+                "Tr1f @ 0rce",
+                "Tr1f @0rce w1sdom",
+                "Tr1f@ 0rce w1sdom",
+                "Tr1f 0rce @w1sdom c0urage",
+                "Tr1f@0rce @w1sdom @ c0urage",
+                "Tr1f \"0rce@w1sdom\" c0urage",
+                "Tr1f's 0rce@w1sdom c0urage",
+                "Tr1f/0rce w1sdom@c0urage now",
+                "Tr1f 0rce/w1sdom@c0urage now",
+                "Tr1f@0rce w1sdom/c0urage",
+                "Tr1f@0rce/w1sdom\"",
+                "Tr1f@0rce / w1sdom :)",
+                "Tr1f@0rce w1sdom #7",
+                "Tr1f# 0rce:w1sdom",
+                "Tr1f? 0rce w1sdom",
+                "Tr1f% 0rce",
+                "Tr1f@: 0rce#1",
+                "Tr1f, 0rce@w1sdom, c0urage",
+                "Tr1f: 0rce@w1sdom: c0urage",
+                "Tr1f - 0rce@w1sdom - c0urage",
+                "Tr1f & 0rce@w1sdom",
+                "Tr1f 0rce ://w1sdom@c0urage",
+                "Tr1f pass=0rce w1sdom",
+                "Tr1f, 0rce&password=w1sdom",
+                "8131 0rce@w1sdom",
+            ] {
+                all.push(address.replace("PW", password));
+            }
+        }
+        all
+    }
+
+    /// The addresses the later reviews of QA 30 had wrong.  The words of a password are `Tr1f`, `0rce`,
+    /// `w1sdom` and `c0urage`; without one, all of an address stays.
+    fn reviewed_addresses() -> Vec<String> {
+        let mut all = reviewed_urls();
+        for repo in [
+            // Among an rclone remote's options, not obscured.
+            "rclone::sftp,host=hyrule,user=zelda,pass=Tr1f@0rce:/srv/castle",
+            "rclone::smb,pass=Tr1f@0rce@w1sdom,user=zelda@hyrule.org,host=hyrule:castle",
+            "rclone::webdav,url=\"https://hyrule:8000/dav\",user=zelda,pass=Tr1f@0rce:castle",
+            "rclone::webdav,url=https://hyrule,user=zelda,pass='Tr1f:0rce,@w1sdom':castle",
+            // With a space in it, which ends a value in a text.
+            "rclone::sftp,host=hyrule,user=zelda,pass=Tr1f 0rce@w1sdom c0urage:castle",
+            "rclone::sftp,key_file_pass=Tr1f: 0rce, w1sdom!,user=zelda,host=hyrule:/castle",
+            "rclone::smb,host=hyrule,pass=\"Tr1f 0rce:w1sdom\":castle",
+            "rclone::smb,host=hyrule,pass=Tr1f 0rce@w1sdom",
+            "rclone::http,url='https://zelda:Tr1f@0rce@hyrule/dav',no_head=true:castle",
+            // The same with no `rclone:`.
+            ":sftp,host=hyrule,user=zelda,pass=Tr1f@0rce:/srv/castle",
+            // In a query after what can't be a port.
+            "rest:https://hyrule:80OO/castle?password=Tr1f@0rce",
+            "hyrule:castle?password=Tr1f@0rce",
+            // An `@` a sign too early, by which `@https` may be the login
+            // name, or too late.
+            "rest:@https://zelda:Tr1f\"0rce@hyrule:8000/castle",
+            // What an archiver takes for a folder has a URL in it.
+            "https:/z/elda: @lon ://lon: 0rce@hyrule:8000/castle",
+            "rest:https://zelda:@Tr1f 0rce@hyrule:8000/castle",
+        ] {
+            all.push(repo.into());
+        }
+        all.extend(PLAIN.map(String::from));
+        all
+    }
+
+    /// Addresses with no password, which stay as they are.
+    const PLAIN: [&str; 14] = [
+            "rclone:gdrive:castle/zelda@hyrule",
+            "rclone:zelda@hyrule:castle",
+            "rclone::local:/srv/zelda@hyrule",
+            "RCLONE:gdrive:castle/zelda@hyrule",
+            "b2:castle:zelda@hyrule",
+            "gs:castle:/zelda@hyrule",
+            "azure:castle:/zelda@hyrule",
+            "swift:castle:/zelda@hyrule",
+            "s3:hyrule/castle/zelda@home",
+            "s3:https://hyrule/castle/zelda@home",
+            "sftp:hyrule:/srv/castle/zelda@home",
+            "/srv/castle/zelda@hyrule",
+            "/media/castle:1/zelda@hyrule",
+            "rest:https://hyrule:80OO/castle",
+    ];
+
+    /// The reviews' addresses (QA 30), as load and the archivers may say
+    /// them: no word of a password is in load's output more often than
+    /// before QA 30, nor in a run's record or a report at all; the rest of
+    /// what was said is.
+    #[test]
+    fn no_word_of_a_password_is_shown() {
+        let mut all = reviewed_addresses();
+        all.extend(addresses_with_passwords());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let left = std::sync::Mutex::new(Vec::new());
+        let words = ["Tr1f", "0rce", "w1sdom", "c0urage", "8131"];
+        let check = |repo: &str| {
+            let mut wrong = Vec::new();
+            // rustic-bko leaves the kind out.
+            let kinds = ["rest:", "rclone:", "RCLONE:"];
+            let said = kinds.iter().find_map(|k| repo.strip_prefix(k));
+            let said = said.unwrap_or(repo);
+            // Go takes a `#` for the end of a URL's server and folder, and
+            // what is after the `:` for a port.
+            let cut = said.split('#').next().unwrap();
+            let port = cut.split('/').find(|p| p.contains("Tr1f")).unwrap_or("");
+            let port = port.split_once(':').map_or("", |(_, port)| port);
+            let said = format!(
+                "Fatal: unable to open repository at {repo}: no such host\n\
+                 Could not load the backend `REST Backend` at `{said}`. Please check the backend.\n\
+                 Fatal: parse {said:?}: is it there?\n\
+                 Fatal: parse {cut:?}: invalid port {:?} after host\n\
+                 rustic-bko --repository {} snapshots\n{}\n",
+                format!(":{port}"),
+                load::shell_quote(repo),
+                Value::Str(format!("none at {repo}, nor {said:?}")).compact()
+            );
+            let mut shown = |what: &str, text: &str| {
+                for l in text.lines().filter(|l| words.iter().any(|w| l.contains(w))) {
+                    wrong.push(format!("{repo:?}, {what}: {l}"));
+                }
+            };
+            for args in ways_to_give(repo) {
+                let v = load_run_record(&args, 1, &said, "/", None);
+                shown("the record", &v.pretty());
+            }
+            let args = &ways_to_give(repo)[0];
+            // A recorded run's address is hidden: what it said was, by load.
+            let hidden = Known::of(args).hide(&said);
+            for (given, said) in [(false, &hidden), (true, &said)] {
+                for no_redact in [false, true] {
+                    let txt = all_said(args, said, given, no_redact);
+                    shown(&format!("given {given}, --no-redact {no_redact}"), &txt);
+                    for rest in [" no such host\n", " Please check the backend.\n"] {
+                        if !txt.contains(rest) {
+                            shown("gone", &format!("Tr1f {rest}"));
+                        }
+                    }
+                }
+            }
+            // Quotes were seen only at the start of the URL's own word.
+            let word = " \t\"";
+            let before = repo.split("://").next().unwrap();
+            let quoted = if before.contains(' ') { word } else { "" };
+            for (t, closes) in [
+                (&format!("{repo:?}"), quoted),
+                (&load::shell_quote(repo), quoted),
+                (&said, word),
+            ] {
+                let (old, new) = (hidden_before(t, closes), load::plan::text_repo_redacted(t));
+                for w in words {
+                    if new.matches(w).count() > old.matches(w).count() {
+                        shown("load's output", &new);
+                    }
+                }
+            }
+            left.lock().unwrap().extend(wrong);
+        };
+        std::thread::scope(|sc| {
+            for _ in 0..8 {
+                sc.spawn(|| {
+                    while let Some(repo) =
+                        all.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        check(repo);
+                    }
+                });
+            }
+        });
+        let left = left.into_inner().unwrap();
+        assert!(left.is_empty(), "{}:\n{}", left.len(), left.join("\n"));
+        for repo in PLAIN {
+            assert_eq!(address::shown(repo), repo);
+        }
+    }
+
+    /// A text-mode run's record holds no repository URL's password: not in
+    /// its args, not in its error output, even where the 64 KiB cut falls
+    /// inside the URL (ext-audit 006).
+    #[test]
+    fn a_load_run_record_redacts_url_passwords() {
+        let repo = "rest:https://zelda:s3cret@nas.example.org:8000/zelda";
+        let args = s(&["l.json", "--repo", repo, "--commit"]);
+        let said = format!("bko-holt load: restore: rustic-bko failed (exit status: 1):\n    error: {repo} said 401\n");
+        let v = load_run_record(&args, 1, &said, "/root", None);
+        let text = v.pretty();
+        assert!(!text.contains("s3cret"), "{text}");
+        assert_eq!(
+            v.arr_at(&["args"])[2].as_str(),
+            Some("rest:https://zelda:REDACTED@nas.example.org:8000/zelda")
+        );
+        assert!(v.get("stderr").and_then(Value::as_str).unwrap().contains("zelda:REDACTED@nas"));
+        // The cut 64 KiB before the end falls inside the URL's user name.
+        let at = "error: rest:https://ze".len();
+        let long = format!("x\nerror: {repo}\n{}", "y".repeat(65536 - (repo.len() + "error: \n".len() - at)));
+        assert!(tail_bytes(&long, 65536).starts_with("lda:s3cret@"), "the case is the cut's");
+        let v = load_run_record(&args, 1, &long, "/root", None);
+        let err = v.get("stderr").and_then(Value::as_str).unwrap();
+        assert!(!err.contains("s3cret") && err.len() <= 65536, "{}", &err[..80]);
+    }
+
+    /// A password typed with a space or a `"` in it: the argument still
+    /// recorded with it `REDACTED` (as before ext-audit 006's redaction of
+    /// text mode's record, --json's was `repo_redacted`), and the plan's
+    /// shell-quoted command and Go's quoting of the URL in the error output
+    /// alike.
+    #[test]
+    fn a_load_run_record_redacts_passwords_with_spaces_and_quotes() {
+        for pw in ["s3 cret", "s3\"cret", "s3'cret x"] {
+            let repo = format!("rest:https://zelda:{pw}@nas/r");
+            let args = s(&["l.json", "--repo", &repo, "--json"]);
+            let said = format!(
+                "rustic-bko --repository {} restore latest /mnt/bko-target\nFatal: parse {:?}: net/url: invalid userinfo\n",
+                load::shell_quote(&repo),
+                repo.strip_prefix("rest:").unwrap()
+            );
+            let v = load_run_record(&args, 1, &said, "/root", None);
+            let text = v.pretty();
+            assert!(!text.contains("cret"), "{pw:?}: {text}");
+            assert_eq!(v.arr_at(&["args"])[2].as_str(), Some("rest:https://zelda:REDACTED@nas/r"));
+            assert_eq!(text.matches("zelda:REDACTED@nas").count(), 3, "{text}");
+        }
     }
 
     #[test]
@@ -2268,6 +3314,412 @@ mod tests {
             );
         assert!(l.contains("s3cret") && l.contains("my img pass"));
         l
+    }
+
+    /// A repository URL's password reaches no report, --no-redact or not:
+    /// in a record written before load redacted its own (its args), and in
+    /// the archiver's words in a form that isn't the repository learned
+    /// whole (no `rest:`), as the error output and a --stderr file hold
+    /// them (ext-audit 006).
+    #[test]
+    fn url_passwords_reach_no_report() {
+        let t = Tree::new("report-bug-url-password");
+        t.debian13();
+        let repo = "rest:https://zelda:s3cret@nas.example.org:8000/zelda";
+        let said = "error: https://zelda:s3cret@nas.example.org:8000/zelda/config: 401 Unauthorized\n";
+        let last = Obj::new()
+            .set("cwd", "/root")
+            .set(
+                "args",
+                Value::Arr(s(&["layout.json", "--repo", repo]).into_iter().map(Value::Str).collect()),
+            )
+            .set("exit", 1u64)
+            .set("stderr", said)
+            .build();
+        t.file(&format!("{RUN_DIR}/{LAST_RUN}"), last.pretty());
+        t.file("/root/err.txt", said);
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        for no_redact in [false, true] {
+            let b = build(
+                &sys,
+                &Args {
+                    no_redact,
+                    stderr: vec![t.root().join("root/err.txt").display().to_string()],
+                    ..Args::default()
+                },
+                "2026-12-14T12:00:00Z",
+            );
+            assert!(!b.text.contains("s3cret"), "--no-redact {no_redact}:\n{}", b.text);
+            assert!(!b.terminal.contains("s3cret"), "{}", b.terminal);
+            if no_redact {
+                assert!(b.text.contains("https://zelda:REDACTED@nas.example.org:8000/zelda/config"), "{}", b.text);
+            } else {
+                // The login name and the server, which only this text names.
+                assert!(
+                    !b.text.contains("zelda") && !b.text.contains("nas.example.org"),
+                    "{}",
+                    b.text
+                );
+            }
+        }
+    }
+
+    /// r2bugreport-3 (audit 2026-12-14): the secrets of fstab's mount
+    /// options reach no redacted report: CIFS's pass= and password2=, Ceph's
+    /// secret=, and the whole of a password= value that has a quote or a
+    /// backslash in it.  A network mount's line (cifs, ceph, ...) keeps its
+    /// type, source and mount point, its options field `<mount-options>`;
+    /// another mount's options lose only the values of pass=, secret= and
+    /// the like, each to its `,`.  The same in mountinfo, and in an attached
+    /// file's fstab and mountinfo lines, --no-redact or not.
+    #[test]
+    fn r2bugreport_3_mount_option_secrets_reach_no_report() {
+        let t = Tree::new("report-bug-mount-secrets");
+        t.debian13();
+        let fstab = "//nas/s0 /mnt/a cifs username=alice,password=PlainControl0,uid=1000 0 0\n\
+                 //nas/s1 /mnt/b cifs username=alice,pass=SecretOfPass1,uid=1000 0 0\n\
+                 //nas/s2 /mnt/c cifs username=alice,password2=SecretOfPassTwo2,uid=1000 0 0\n\
+                 10.0.0.5:6789:/ /mnt/d ceph name=admin,secret=AQBsecretOfCeph3==,noatime 0 0\n\
+                 //nas/s4 /mnt/e cifs username=alice,password=Ab'TailAfterQuote4,uid=1000 0 0\n\
+                 //nas/s5 /mnt/f cifs username=alice,password=Cd\\TailAfterBackslash5,uid=1000 0 0\n\
+                 /srv/enc /mnt/g fuse.gocryptfs pass=Ef'TailInFuse6,secret=GhFuse7\\x,,y,allow_other 0 0\n\
+                 #//nas/s8 /mnt/h cifs pass2=CommentedOut8 0 0\n";
+        let mountinfo = "40 1 0:50 / /mnt/a rw,relatime - cifs //nas/s0 rw,vers=3.1.1,username=alice,password=MountinfoPw9,uid=1000\n\
+                 41 1 0:51 / /mnt/d rw,relatime shared:9 - ceph 10.0.0.5:6789:/ rw,name=admin,secret=MountinfoCeph10==\n";
+        t.file("/proc/self/mountinfo", mountinfo)
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n")
+            .file("/etc/fstab", fstab)
+            .file("/root/fstab.txt", format!("{fstab}{mountinfo}"));
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let secrets = [
+            "PlainControl0",
+            "SecretOfPass1",
+            "SecretOfPassTwo2",
+            "AQBsecretOfCeph3",
+            "TailAfterQuote4",
+            "TailAfterBackslash5",
+            "TailInFuse6",
+            "GhFuse7",
+            "CommentedOut8",
+            "MountinfoPw9",
+            "MountinfoCeph10",
+        ];
+        for no_redact in [false, true] {
+            let a = Args {
+                no_redact,
+                attach: vec![t.root().join("root/fstab.txt").display().to_string()],
+                ..Args::default()
+            };
+            let b = build(&sys, &a, "2026-12-14T12:00:00Z");
+            // The control: fstab's lines are in the report, a network mount's
+            // type, source and mount point kept, its options left out.  The
+            // source's server is a pseudonym in a redacted one.
+            assert_eq!(b.text.contains("//nas/"), no_redact, "{}", b.text);
+            assert_eq!(b.text.contains("10.0.0.5"), no_redact, "{}", b.text);
+            let server = |s: &str| {
+                if no_redact {
+                    s.to_string()
+                } else {
+                    s.replace("//nas/", "//host1/")
+                        .replace("10.0.0.5", "address1")
+                }
+            };
+            for (spec, file, ty) in [
+                ("//nas/s0", "/mnt/a", "cifs"),
+                ("10.0.0.5:6789:/", "/mnt/d", "ceph"),
+            ] {
+                let spec = server(spec);
+                let entry = format!(
+                    "\"spec\": \"{spec}\",\n        \"file\": \"{file}\",\n        \"type\": \"{ty}\",\n        \"options\": \"<mount-options>\""
+                );
+                assert!(
+                    b.text.contains(&entry),
+                    "--no-redact {no_redact}: {entry}\n{}",
+                    b.text
+                );
+            }
+            // fstab's six network lines (the commented-out one isn't an
+            // entry) and mountinfo's two, whose super_options go too.
+            assert_eq!(
+                b.text
+                    .matches("\"super_options\": \"<mount-options>\"")
+                    .count(),
+                2,
+                "--no-redact {no_redact}:\n{}",
+                b.text
+            );
+            assert_eq!(
+                b.text.matches("\"options\": \"<mount-options>\"").count(),
+                8,
+                "--no-redact {no_redact}:\n{}",
+                b.text
+            );
+            // Another mount's options: only the values go, each to its `,`.
+            assert!(
+                b.text
+                    .contains("\"options\": \"pass=<password>,secret=<password>,allow_other\""),
+                "--no-redact {no_redact}:\n{}",
+                b.text
+            );
+            // The attached file's lines, as text.
+            for line in [
+                "//nas/s0 /mnt/a cifs <mount-options> 0 0\n",
+                "10.0.0.5:6789:/ /mnt/d ceph <mount-options> 0 0\n",
+                "#//nas/s8 /mnt/h cifs <mount-options> 0 0\n",
+                "40 1 0:50 / /mnt/a <mount-options> - cifs //nas/s0 <mount-options>\n",
+                "41 1 0:51 / /mnt/d <mount-options> shared:9 - ceph 10.0.0.5:6789:/ <mount-options>\n",
+                "/srv/enc /mnt/g fuse.gocryptfs pass=<password>,secret=<password>,allow_other 0 0\n",
+            ] {
+                let line = server(line);
+                assert!(
+                    b.text.contains(&line),
+                    "--no-redact {no_redact}: {line}\n{}",
+                    b.text
+                );
+            }
+            let leaked: Vec<&str> = secrets
+                .into_iter()
+                .filter(|x| b.text.contains(x) || b.terminal.contains(x))
+                .collect();
+            let lines: Vec<&str> = b
+                .text
+                .lines()
+                .filter(|l| leaked.iter().any(|x| l.contains(x)))
+                .collect();
+            assert!(
+                leaked.is_empty(),
+                "--no-redact {no_redact}: in the report: {leaked:?}\n{}",
+                lines.join("\n")
+            );
+        }
+    }
+
+    /// An e-mail address, an IP address and a server that no field of the
+    /// dump names go from every part of the report: mdadm.conf's MAILADDR,
+    /// load's log, --stderr's text (restic's lock message) and --attach's.
+    /// The repository's server goes without its `rest:` too, as restic's
+    /// errors name it.  Nothing is said to be left; --no-redact says
+    /// nothing of it either.
+    #[test]
+    fn addresses_and_servers_reach_no_report() {
+        let t = Tree::new("report-bug-addresses");
+        t.debian13();
+        let said = "Fatal: Head \"http://tower:8000/config\": dial tcp 203.0.113.9:8000: refused\n\
+                    dial tcp: lookup tower on 198.51.100.7:53: no such host\n\
+                    repository is already locked by PID 4711 on oldbox by ganon (UID 1000, GID 1000)\n";
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n")
+            .file("/etc/mdadm/mdadm.conf", "MAILADDR zelda@example.org\n")
+            .file("/root/err.txt", said)
+            .file(
+                "/root/notes.txt",
+                "To: link@example.net\nssh ganon@198.51.100.7\n",
+            );
+        let last = Obj::new()
+            .set(
+                "args",
+                Value::Arr(
+                    s(&["l.json", "--repo", "rest:http://tower:8000/"])
+                        .into_iter()
+                        .map(Value::Str)
+                        .collect(),
+                ),
+            )
+            .set("exit", 1u64)
+            .set(
+                "stderr",
+                "rustic: http://tower:8000/keys: 401, ask zelda@example.org\n",
+            )
+            .build();
+        t.file(&format!("{RUN_DIR}/{LAST_RUN}"), last.pretty());
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let names = [
+            "zelda",
+            "example.org",
+            "example.net",
+            "link@",
+            "tower",
+            "oldbox",
+            "ganon",
+            "203.0.113.9",
+            "198.51.100.7",
+        ];
+        for no_redact in [false, true] {
+            let path = |f: &str| vec![t.root().join(f).display().to_string()];
+            let b = build(
+                &sys,
+                &Args {
+                    no_redact,
+                    stderr: path("root/err.txt"),
+                    attach: path("root/notes.txt"),
+                    ..Args::default()
+                },
+                "2026-12-22T12:00:00Z",
+            );
+            let left: Vec<_> = names.iter().filter(|n| b.text.contains(**n)).collect();
+            assert_eq!(
+                left.len(),
+                if no_redact { names.len() } else { 0 },
+                "{left:?} in:\n{}",
+                b.text
+            );
+            assert!(!b.terminal.contains("Still in the file"), "{}", b.terminal);
+            assert_eq!(
+                b.terminal.contains("zelda@example.org -> address"),
+                !no_redact,
+                "{}",
+                b.terminal
+            );
+        }
+    }
+
+    /// A password with an '@' in it (a URL's, a mount option's, LILO's) is
+    /// no address or login name to name on the terminal; nor is what
+    /// stands in its place.
+    #[test]
+    fn passwords_are_no_names() {
+        let d = crate::json::parse(
+            r#"{"os": {"id": "debian"}, "boot": {"lilo": {"options": ["password=my ab@cd.example"]}},
+                "storage": {"fstab": [{"spec": "//nas/a", "file": "/mnt/a", "type": "cifs", "options": "username=u,password=ef@gh.example"}]}}"#,
+        )
+        .unwrap();
+        let mut c = Collector::new();
+        c.learn(&d);
+        for repo in [
+            "rest:https://zelda:s3cret@nas.example.org/x",
+            "sftp://ganon:pwpw@tower:/r",
+            "rest:https://zelda:pa ss@nas.example.org/r",
+        ] {
+            learn_flag(&mut c, "--repo", repo);
+        }
+        c.learn_text(
+            "get https://zelda:t0ken@github.com/x\n{\"password\": \"ij\\\"kl@mn.example\"}\n",
+        );
+        let r = c.seal();
+        let shown: Vec<&str> = r
+            .entries
+            .iter()
+            .filter(|e| !matches!(e.kind, crate::redact::Kind::Secret))
+            .map(|e| e.original.as_str())
+            .collect();
+        for name in ["zelda", "ganon", "tower", "nas.example.org"] {
+            assert!(shown.contains(&name), "{name}: {shown:?}");
+        }
+        for part in [
+            "ab@", "cd.ex", "ef@", "gh.ex", "s3cret", "pwpw", "ss@", "t0ken", "kl@", "mn.ex",
+            "REDACTED",
+        ] {
+            assert!(!shown.iter().any(|x| x.contains(part)), "{part}: {shown:?}");
+        }
+        // The terminal's list (`build`) has the repositories, no password.
+        let shown = load::plan::text_repo_redacted(&r.summary(true)).into_owned();
+        for part in ["s3cret", "pwpw", "pa ss"] {
+            assert!(!shown.contains(part), "{part} in:\n{shown}");
+        }
+        assert!(
+            shown.contains("rest:https://zelda:REDACTED@nas.example.org/r -> "),
+            "{shown}"
+        );
+        assert_eq!(
+            r.text("sftp://ganon:pwpw@tower:/r https://zelda:x@github.com/y")
+                .matches("REDACTED")
+                .count(),
+            2
+        );
+    }
+
+    /// Of a long log only what the report keeps is searched for addresses;
+    /// a name its start alone says to be one is still replaced in the rest,
+    /// as is the server of a --repo there.
+    #[test]
+    fn a_long_logs_start_still_says_names() {
+        let t = Tree::new("report-bug-long-log");
+        t.debian13();
+        let start = "lstat /home/zelda/x: denied, client 203.0.113.9\nrustic-bko --repo rest:http://tower:8000/ check\n";
+        let end = "user zelda is unknown to http://tower:8000/keys, client 198.51.100.7\n";
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n")
+            .file(
+                "/root/long.txt",
+                [start, &"line\n".repeat(LOG_LINES), end].concat(),
+            );
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let a = Args {
+            stderr: vec![t.root().join("root/long.txt").display().to_string()],
+            ..Args::default()
+        };
+        let b = build(&sys, &a, "2026-12-22T12:00:00Z");
+        assert!(b.text.contains("earlier lines left out") && b.text.contains("is unknown to"));
+        for gone in ["zelda", "tower", "198.51.100.7"] {
+            assert!(!b.text.contains(gone), "{gone} in:\n{}", b.text);
+        }
+        assert!(
+            b.terminal.contains("198.51.100.7 -> ") && !b.terminal.contains("203.0.113.9"),
+            "{}",
+            b.terminal
+        );
+    }
+
+    /// An address still in the finished text is named on the terminal, each
+    /// once and no more than eight.
+    #[test]
+    fn what_is_left_is_named_on_the_terminal() {
+        assert_eq!(
+            left_line("host-1 address1 getty@tty1.service 2.8.6.2\n"),
+            ""
+        );
+        let l = left_line("a zelda@example.org b\nzelda@example.org 203.0.113.9:22\n");
+        assert!(
+            l.starts_with("Still in the file: zelda@example.org, 203.0.113.9\n"),
+            "{l}"
+        );
+        let many: String = (0..9).map(|i| format!("u{i}@example.org\n")).collect();
+        let l = left_line(&many);
+        assert!(
+            l.contains("u7@example.org, ...\n") && !l.contains("u8@"),
+            "{l}"
+        );
+    }
+
+    /// `check_plan` refuses a dump whose redaction leaves an address: here
+    /// in a field of os-release, which are kept as they are.
+    #[test]
+    fn an_address_left_in_a_dump_is_a_failure() {
+        let mut d = crate::json::parse(&load::layout::sample::bios_mbr()).unwrap();
+        let Value::Obj(kv) = &mut d else { panic!() };
+        for (k, v) in kv.iter_mut() {
+            if let (true, Value::Obj(os)) = (k == "os", v) {
+                os.push((
+                    "support".to_string(),
+                    Value::Str("zelda@example.org".to_string()),
+                ));
+            }
+        }
+        let e = check_plan(&d.pretty()).unwrap_err();
+        assert!(matches!(e.kind, CheckPlanFailure::LeftInDump), "{e}");
+        assert!(e.to_string().contains("zelda@example.org"), "{e}");
+    }
+
+    /// A --stderr or --attach file over `STDERR_TAIL_MAX`: the line its cut
+    /// split is left out (its rest, `lda:s3cret@nas/r`, has no `://`), a
+    /// line the cut didn't split kept.
+    #[test]
+    fn a_long_file_s_split_line_is_left_out() {
+        let t = Tree::new("report-bug-tail-lines");
+        let max = usize::try_from(STDERR_TAIL_MAX).unwrap();
+        let line = "error: rest:https://zelda:s3cret@nas/r\n";
+        let k = line.find("lda:").unwrap();
+        let rest = max - (line.len() - k);
+        let body = [vec![b'x'; 10], line.as_bytes().to_vec(), vec![b'\n'; rest]].concat();
+        t.file("/split", String::from_utf8(body).unwrap());
+        let p = t.root().join("split").display().to_string();
+        let b = read_tail_lines(&p).unwrap();
+        assert!(b.len() == rest && b.iter().all(|&x| x == b'\n'));
+        // The cut right after a newline: the line after it is whole.
+        let body = [vec![b'x'; 9], b"\n".to_vec(), vec![b'y'; max - 1], b"\n".to_vec()].concat();
+        t.file("/whole", String::from_utf8(body).unwrap());
+        let b = read_tail_lines(&t.root().join("whole").display().to_string()).unwrap();
+        assert_eq!(b.len(), max);
     }
 
     /// A LILO password reaches no report: not by the layout's boot.lilo

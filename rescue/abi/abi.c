@@ -118,6 +118,7 @@ int main(int argc, char **argv)
 	CONST(POLLIN);
 	CONST(SIGHUP);
 	CONST(SIGINT);
+	CONST(SIGQUIT);
 	CONST(SIGTERM);
 	CONST(SIGKILL);
 	SIZE("pid_t", pid_t);
@@ -147,7 +148,9 @@ int main(int argc, char **argv)
 		kill(0, 0);
 		(void)ttyname(0);
 		(void)setsid();
+		(void)getsid(0);
 		(void)statvfs("/", &sv);
+		(void)dup2(0, 0);
 	}
 	return 0;
 }

@@ -1,0 +1,5 @@
+{
+ "v": 1,
+ "notes": "The checks a stic, holt or img cell may lack though its last PASS made them (testvm/test2/README.md, A check that went; t2lib/run.py prev_needs_of). Without an entry such a run is no PASS until the check is back, or the cell's own check or judge changed. An entry is wanted only when the check went for a good reason that no harness or judge change shows (a guest that lost what it looked at, say), and only until each of its cells has passed once without it: delete it then. cells: {CELL, or a pattern as holt:*: {NEED: why, with the date}}.",
+ "cells": {}
+}

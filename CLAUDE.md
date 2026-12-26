@@ -8,21 +8,76 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
 - The main machine is the user's Mac (farm-claim label `mac-main`). There,
   work on `main` and commit there; do not create your own branches or
   worktree branches, except an OS branch (see "OS branches"). Any other machine, for any work, works on a branch and
-  never commits to `main` (see "Two controllers"); if you cannot tell which
+  never commits to `main` (see "Two controllers"); Bigfoot may also merge
+  branches into `main` (see "Merging on Bigfoot" below). If you cannot tell which
   machine you are on, ask. The forks (restic, rustic, rustic_core) commit on
-  their branch `backotter` (main machine only).
-- Never push unless the user asks. Exception, once the user has agreed to the
-  branch flow: a second controller pushes its own `og1/<YYYYMMDD>` or
-  `og2/<YYYYMMDD>` branch (never `main`, never `--force`).
+  their branch `backotter` (main machine, and Bigfoot: see "Fork commits on
+  Bigfoot" below).
+- Push when you think it's appropriate, without asking (user, 2026-12-25), in
+  accordance with the best practices at
+  https://gitmore.io/resources/checklists/git-workflow-standards-checklist
+  Here that means:
+  - Push finished commits soon, and any branch with new commits at least daily.
+    A commit of unfinished work says WIP.
+  - Before pushing `main` or a fork's `backotter`: fetch, merge what is new, and
+    have the tests of what changed pass. A push takes every commit on the
+    branch, other sessions' too: look at `git log origin/main..main` first.
+  - Never push secrets (the forks are public). Read the staged diff before
+    committing; if a secret gets out, tell the user at once so it's revoked.
+  - Never force-push `main` or a branch that others use, and never rewrite pushed
+    commits. A fork's `backotter`, rebased onto a release, is force-pushed only
+    when the user asks. On a branch of your own: `--force-with-lease`.
+  - Where the checklist and this file differ, this file stands: commits go
+    straight on `main` on the main machine, with no pull requests, and merges
+    are `--no-ff`. A named procedure's own limits on pushing stand too.
+  - A second controller pushes only its own `og1/<YYYYMMDD>`, `og2/<YYYYMMDD>`
+    or `rg1/<YYYYMMDD>` branch and the branches its sessions made (`fix/...`,
+    `feat/...`, `os/...`), never with `--force`, and never `main`, except
+    Bigfoot's merges.
+- Merging on Bigfoot (user, 2026-12-26): Claude on Bigfoot may merge finished
+  branches into `main` and push `main`. Only merges (`--no-ff`): its own
+  commits still go on its branch. The push rules above hold: fetch first, and
+  have the tests of what changed pass.
+  - Merge in a separate worktree at `origin/main`, never by switching the
+    shared checkout to `main`.
+  - If the push is refused because `main` moved, fetch and merge again; never
+    force it.
+  - A conflict: resolve it only with the user, or `git merge --abort`.
+  - What a branch needs before it merges (the OS gate, the user's approval of
+    restore output, a named procedure's own OK) is unchanged.
+- Fork commits on Bigfoot (user, 2026-12-26): Claude on Bigfoot may commit to the
+  forks (`~/git/rustic_core`, `~/git/rustic`, `~/git/restic`) on their branch
+  `backotter`, and push it. The rules for the forks and for pushing hold as on
+  the main machine, and:
+  - Fetch first, and start only from a clean fork that is level with
+    `origin/backotter`. If the push is refused because it moved, fetch and
+    rebase your own unpushed commits; never force it.
+  - Before the push: a separate review, the fork's tests of what changed, and,
+    for restore output, the user's approval.
+  - Order: rustic_core, then rustic (`cargo update -p rustic_core`), then restic.
+  - Rebasing `backotter` onto an upstream release stays on the main machine.
+  - Named procedures (OtterGrind1, OtterGrind2, RescueGrind1) and OS branches
+    still make no fork commits from Bigfoot.
 - The checkout is shared with other sessions. Run `git status` first, stage only
   your own hunks (explicit pathspecs, `git add -p`, or `git apply --cached`),
   and never revert, stash, reset or commit another session's uncommitted work.
   Commit under the lock: `until mkdir /tmp/bko-commit.lock 2>/dev/null; do sleep 3; done; git commit ...; rmdir /tmp/bko-commit.lock`.
 - Source-code changes (bko-holt, the forks, scripts, test tools) are made by
-  High-effort subagents or workflow agents; reviews run at High too. Never use
-  max, xhigh or ultra effort. Every High-effort subagent runs on Opus: pass
+  subagents or workflow agents.
+- Effort: every subagent, workflow agent and session (forks included) that
+  Claude starts runs at High, whatever its job (user, 2026-12-24): pass
+  `effort: "high"` on every Agent call and workflow agent, and set High on
+  every session you start. Never low, medium, xhigh, max or ultra, unless the
+  user names another level for that piece of work. The sessions the user
+  launches are theirs to set (usually Medium): don't let an agent or session
+  inherit that. This overrides any other level in an older doc or spec.
+  Exception (user, 2026-12-24): the helpers that OtterGrind1's and
+  RescueGrind1's scripts set to `low` (waiting, set commands, usage checks)
+  stay at low.
+- Source-code writers, reviews, fixers and spec writers run on Opus: pass
   `model: "opus"` on the Agent call (and in workflow agent definitions), never
-  inherit the parent's model.
+  inherit the parent's model. On the Agent tool a hook
+  (`.claude/hooks/require-opus.sh`) requires Opus for every High agent.
 - Restore fidelity comes first. Whatever a restore writes must keep exactly what
   the source had: mode, owner, SELinux label, xattrs, ACLs, inodes and links,
   symlinks, timestamps. Hardening (private modes, temp-then-rename, refusing
@@ -50,7 +105,7 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   must match. A `plan.json` listing your cell proves nothing. Never kill a run's
   host processes or `rm -rf` its dirs.
 - `testvm/sync-hosts.sh` runs only from the primary checkout on `main` (a
-  second controller: on its `og1/` or `og2/` branch), never from a worktree, never with
+  second controller: on its `og1/`, `og2/` or `rg1/` branch), never from a worktree, never with
   testvm/ or stick/ dirty, only while no t2 run of yours is live, and, while a
   farm claim is live, only by its holder: it asks the claim itself and refuses
   otherwise (`SYNC_HOSTS_IGNORE_CLAIM=1` is the user's override only). Always
@@ -59,8 +114,7 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   To test other work, rsync it to `~/backotter-work/<name>-wt` on a host and run
   from there.
 - Spread jobs with `testvm/pick-host --reserve D M --guest G`; never default to
-  chopin+cinqcent and never route around the small hosts' ceilings. Choubox has
-  no build role.
+  chopin+cinqcent and never route around the small hosts' ceilings.
 - Heavy test work goes in `/mnt/bko-ram` under `cmp-run.sh --reserve D M` (as
   `m`, not root), with `WEAR_TAG=FAMILY:RUN[:CELL]`. A pass deletes the bulk; a
   failure's state moves to `/bkoscratch`.
@@ -76,7 +130,13 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   A controller machine needs no access to Bigfoot. Exception (user, 2026-12-08):
   Bigfoot itself may be the second controller (`linux-og`). As a controller it
   only drives the farm over ssh; the rules above still hold for it.
-- Choubox also holds the user's own projects; never touch anything of theirs.
+  Exception (user, 2026-12-13): the ZFS dataset `DantePool/backotter-backshots`
+  (`/media/DantePool/backotter-backshots`, owner m) is BackShot1's network
+  backup store (its REST server), for every testbed.
+  Use only that dataset; never touch DantePool's other datasets.
+- Choubox is no longer a farm host (user, 2026-12-13): it is the BackShot1
+  testbed `g3`, renamed that day, a disabled row under its old name in
+  testvm/hosts.json. The user approved wiping it, its data saved on Bigfoot.
 - Never attach images with raw `qemu-nbd`: take `/run/lock/backotter-nbd.lock`
   or use `vm-mount`. One compare.py at a time. Wrap ssh to a slirp guest in
   `timeout`. Wait on exit files, not `pgrep -f`.
@@ -95,7 +155,7 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   restore output; light models for start, classify and lines-review agents.
 - Pass `--harness-stop 4` on loop runs and resumes; a freeze uses the policy
   value (no flag). Name every host with `--hosts` when a non-default host
-  (clementi) should take part.
+  should take part.
 - Use `testvm/holt-warm test TAG` for holt cargo tests (one tag per concurrent
   user). Run the test suite once (the fixer, not the reviewer). Keep
   `t2 self-test` green.
@@ -112,8 +172,9 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   (`~/backotter-work/test2/runs`) are local to it, so two controllers cannot see
   each other's runs.
 - Controllers so far: the user's Mac (`mac-main`, commits on main) and Bigfoot
-  (`linux-og`, user m, works on `og1/<YYYYMMDD>` (OtterGrind1) or
-  `og2/<YYYYMMDD>` (OtterGrind2) branches).
+  (`linux-og`, user m, works on `og1/<YYYYMMDD>` (OtterGrind1),
+  `og2/<YYYYMMDD>` (OtterGrind2) or `rg1/<YYYYMMDD>` (RescueGrind1; user,
+  2026-12-20) branches).
 - Only one OtterGrind1 or OtterGrind2, or any other farm-wide run (BkoTest2All, SweepTest2,
   HoltTest2All, a `t2 batch`, a sync-hosts round), at a time, on either
   machine, scheduled tasks included. The farm claim enforces it:
@@ -128,11 +189,11 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   no farm-wide run or scheduled farm task in the window (the second account
   cannot see the main machine's schedule).
 - The main machine's sessions keep committing on `main`. The second machine
-  works on a branch `og1/<YYYYMMDD>` or `og2/<YYYYMMDD>` cut from `origin/main`, merges
+  works on a branch `og1/<YYYYMMDD>`, `og2/<YYYYMMDD>` or `rg1/<YYYYMMDD>` cut from `origin/main`, merges
   `origin/main` into it at each cycle start (clean merges only), pushes that
-  branch to origin after each commit, and the main machine merges it back
-  (docs/ottergrind1.md "Two controllers"). The second machine makes no fork
-  commits, no `vm-store publish` and adds no guests; those go to the report.
+  branch to origin after each commit, and the main machine or Bigfoot merges
+  it back (docs/ottergrind1.md "Two controllers"). The second machine makes no fork
+  commits in these runs, no `vm-store publish` and adds no guests; those go to the report.
 - holt-warm tags start with the claim label (warm dirs live on the hosts).
 - Accepted guest lines and controller ledger rows move between controllers
   only with `testvm/ottergrind/merge-controller-state` (a union, never a copy
@@ -155,7 +216,8 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   branch head, never from the shared checkout: a PASS from a copy with
   another session's uncommitted files doesn't count for ImgTest2 or C4
   (the committed rule). Copy the bin round to every host t2 will use
-  (`build-round.sh --dist-only`, e.g. Choubox) before SticTest2.
+  (`build-round.sh --dist-only`, for a host that built none of it) before
+  SticTest2.
 - Procedure: docs/ottergrind1.md. Setup of a new controller:
   docs/ottergrind1-setup.md.
 
@@ -165,13 +227,13 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   `~/git/backotter-os-<name>`, on any machine, only when the user's prompt
   says so and names the base. Procedure, gate and the session prompt:
   docs/os-branches.md (user, 2026-12-12).
-- An OS branch commits only to itself (never `main`, `og1/*`, `og2/*`, never
+- An OS branch commits only to itself (never `main`, `og1/*`, `og2/*`, `rg1/*`, never
   the forks), merges `origin/main` in at each day's start (clean merges
-  only), and is pushed only when the user asks. It never runs
+  only), and is pushed by the push rule in "Repo and git". It never runs
   `testvm/sync-hosts.sh`, takes the farm claim, publishes images or adds
   guests; it tests from a `~/backotter-work/<name>-wt` copy.
 - It merges when the OS passes the gate in docs/os-branches.md; the main
-  machine merges it into `main` (`--no-ff`) and deletes it.
+  machine or Bigfoot merges it into `main` (`--no-ff`) and deletes it.
 
 ## Naming
 - BackOtter abbreviates to `bko`/`BKO` (restic-bko, BKO-CHECK), never `bo`/`BO`.
@@ -181,3 +243,10 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   CarpetBeater, BackShot*) mean their defined runs. Do not widen SweepTest2.
   Exception (user, 2026-12-08): after OtterGrind2's first run, its `rescue`
   and `og2:replay` gate layers join GateTest2 and SweepTest2.
+- BackShot1's testbeds are a100 (once "thinkpad"), x13 and g3 (once
+  "choubox"). A run is asked for as "Run BackShot1 on x13" (user, 2026-12-13);
+  with no testbed named, ask which, never assume one. Naming it is the user's
+  OK to erase that machine's internal disk, for that one run. Stop and ask at
+  anything unexpected: data that doesn't look like a test install, or another
+  session using the machine. A request that names an OS or layout:
+  testvm/realworld/backshot1/README.md, "Asking for a run".

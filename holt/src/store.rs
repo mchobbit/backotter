@@ -656,10 +656,16 @@ pub(crate) fn root_arg(a: &str) -> Option<&str> {
 /// partition otherwise would stop in grub rescue, and load refuses it
 /// (load/commands.rs, the store BIOS arm).  None without a core.img, or
 /// when its prefix names no partition by number ("($root)/...", after a
-/// search); one that can't be read as GRUB's is a warning.
+/// search); one that can't be read, or not as GRUB's, is a warning.
 fn core_img_part(sys: &Sys) -> Option<String> {
     let path = "/boot/grub/i386-pc/core.img";
-    let b = sys.read_bytes(path)?;
+    let b = match sys.read_or_why(path) {
+        Ok(b) => b?,
+        Err(why) => {
+            sys.warn(format!("Guix: {path} can't be read ({why}), so the partition number GRUB finds /boot/grub by can't be told: load can't refuse a layout that numbers that partition otherwise, where GRUB would stop in grub rescue"));
+            return None;
+        }
+    };
     match crate::load::grubprefix::core_prefix(&b) {
         Ok(p) => p
             .as_deref()

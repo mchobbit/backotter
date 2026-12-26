@@ -21,16 +21,72 @@ pub fn le(b: &[u8], at: usize, n: usize) -> u64 {
 }
 
 /// CRC-32 (IEEE 802.3, as GPT, zlib and ZFS's labels' outer layers use).
+/// Eight bytes a step, by table, and a block of zeros in one: this crate is
+/// instrumented as holt is, every loop round and branch a call into
+/// libFuzzer, and bit by bit the checksums of a GPT's entries (nearly all
+/// zeros) cost an input more than its parsing.
 pub fn crc32(b: &[u8]) -> u32 {
-    let mut c = !0u32;
-    for &x in b {
-        c ^= u32::from(x);
-        for _ in 0..8 {
-            c = if c & 1 != 0 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 };
+    !b.chunks(ZEROS).fold(!0u32, |c, block| {
+        if block == [0; ZEROS] {
+            return (0..4).fold(0, |v, i| v ^ CRC_ZEROS[i][(c >> (8 * i) & 0xff) as usize]);
         }
-    }
-    !c
+        let steps = block.chunks_exact(8);
+        let rest = steps.remainder();
+        let c = steps.fold(c, |c, s| {
+            let v = c ^ u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+            let at = |t: usize, x: u32| CRC[t][(x & 0xff) as usize];
+            at(7, v) ^ at(6, v >> 8) ^ at(5, v >> 16) ^ at(4, v >> 24)
+                ^ at(3, u32::from(s[4])) ^ at(2, u32::from(s[5])) ^ at(1, u32::from(s[6])) ^ at(0, u32::from(s[7]))
+        });
+        rest.iter().fold(c, |c, &x| CRC[0][((c ^ u32::from(x)) & 0xff) as usize] ^ (c >> 8))
+    })
 }
+
+/// What `crc32` takes in one step when it is all zeros.
+const ZEROS: usize = 1024;
+
+/// `CRC_ZEROS[i][x]`: the state whose byte I is X (the rest 0), `ZEROS`
+/// zero bytes on.  A state's bytes go on each by itself, xored.
+static CRC_ZEROS: [[u32; 256]; 4] = {
+    let mut t = [[0u32; 256]; 4];
+    let mut i = 0;
+    while i < 1024 {
+        let (mut c, mut n) = ((i as u32 % 256) << (8 * (i / 256)), 0);
+        while n < ZEROS {
+            c = CRC[0][(c & 0xff) as usize] ^ (c >> 8);
+            n += 1;
+        }
+        t[i / 256][i % 256] = c;
+        i += 1;
+    }
+    t
+};
+
+/// `CRC[n][x]`: the byte X with N zero bytes after it.
+static CRC: [[u32; 256]; 8] = {
+    let mut t = [[0u32; 256]; 8];
+    let mut i = 0;
+    while i < 256 {
+        let (mut c, mut k) = (i as u32, 0);
+        while k < 8 {
+            c = if c & 1 != 0 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 };
+            k += 1;
+        }
+        t[0][i] = c;
+        i += 1;
+    }
+    let mut n = 1;
+    while n < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let c = t[n - 1][i];
+            t[n][i] = t[0][(c & 0xff) as usize] ^ (c >> 8);
+            i += 1;
+        }
+        n += 1;
+    }
+    t
+};
 
 /// SHA-256 of B, as 64 lower-case hex digits.
 pub fn sha256_hex(b: &[u8]) -> String {
@@ -130,7 +186,20 @@ mod tests {
 
     #[test]
     fn crc32_known_value() {
-        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        assert_eq!((crc32(b""), crc32(b"123456789")), (0, 0xcbf4_3926));
+        // Against holt's own, at every length about its step.
+        let b: Vec<u8> = (0..70u32).map(|i| (i * 37 + 5) as u8).collect();
+        for n in 0..b.len() {
+            assert_eq!(crc32(&b[..n]), bko_holt::bytes::crc32(&b[..n]), "{n} bytes");
+        }
+        // And with blocks of zeros, before, between and after others.
+        let mut b = vec![0u8; 16 << 10];
+        assert_eq!(crc32(&b), bko_holt::bytes::crc32(&b));
+        b[2000..2070].fill(7);
+        b[9000] = 1;
+        for n in [16 << 10, (16 << 10) - 1, 8193, 1024, 1023] {
+            assert_eq!(crc32(&b[..n]), bko_holt::bytes::crc32(&b[..n]), "{n} bytes");
+        }
     }
 
     #[test]

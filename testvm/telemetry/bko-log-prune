@@ -4,8 +4,8 @@
 #   /var/log/bko-telemetry   the telemetry batches (testvm/telemetry), via the
 #                            receiver's own prune as bkotel (age, then each
 #                            host's share of the 8 GiB cap)
-#   /var/log/journal/remote  farm-monitor's uploaded journals: vacuum by age
-#                            (its MaxUse=6G size cap stays as it is)
+#   /home/journal-remote     farm-monitor's uploaded journals: vacuum by age
+#                            (journal-remote's own MaxUse cap stays as it is)
 #   /var/log/bko-farm        farm-monitor's heartbeat and netconsole logs:
 #                            rotated copies older than KEEP_DAYS (logrotate
 #                            makes them; the live .log files are never touched)
@@ -28,7 +28,7 @@ if [ -d "$d" ] && [ -x /usr/local/bin/bko-telemetry-recv ]; then
     report telemetry "$d" "$b" $?
 fi
 
-d=/var/log/journal/remote
+d=/home/journal-remote
 if [ -d "$d" ]; then
     b=$(kib "$d")
     timeout -k 10 600 journalctl -q -D "$d" --vacuum-time="${keep}d" >/dev/null

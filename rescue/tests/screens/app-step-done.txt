@@ -1,0 +1,78 @@
+ BackOtter rescue                                                        Restore
+                                                                                
+                                                                                
+  ┌─────────────────── debian13-stack isn't restored yet ────────────────────┐  
+  │                                                                          │  
+  │   [x] Make partitions           [x] Set up encryption                    │  
+  │   [-] Make filesystems          [ ] Ready the filesystems                │  
+  │   [x] Copy your files back      [ ] Make it bootable                     │  
+  │   [ ] Finish                                                             │  
+  │                                                                          │  
+  │ That was one step of the restore, and not the last.  The bko-rescue that │  
+  │ ran it is gone, so nothing starts the rest.  Don't restart yet:          │  
+  │ debian13-stack may not start from these disks.                           │  
+  │                                                                          │  
+  │ Go on leads to the first screen.  Choose this machine, the same backup   │  
+  │ and the same disks there: bko-rescue finds the restore begun here, and   │  
+  │ offers to go on with it.                                                 │  
+  │                                                                          │  
+  │                          < Go on >    < Shell >                          │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+                                                                                
+                                                                                
+                                                                                
+ Tab: buttons | Enter: press | s: shell                                         
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddddddddddddddddddddddddddDDDDDDDDDddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+D 0;1;7;30;47
+b 0;37;44
+d 0;30;47
+s 0;40
+ BackOtter rescue                                                        Restore
+                                                                                
+                                                                                
+  +------------------- debian13-stack isn't restored yet --------------------+  
+  |                                                                          |  
+  |   [x] Make partitions           [x] Set up encryption                    |  
+  |   [-] Make filesystems          [ ] Ready the filesystems                |  
+  |   [x] Copy your files back      [ ] Make it bootable                     |  
+  |   [ ] Finish                                                             |  
+  |                                                                          |  
+  | That was one step of the restore, and not the last.  The bko-rescue that |  
+  | ran it is gone, so nothing starts the rest.  Don't restart yet:          |  
+  | debian13-stack may not start from these disks.                           |  
+  |                                                                          |  
+  | Go on leads to the first screen.  Choose this machine, the same backup   |  
+  | and the same disks there: bko-rescue finds the restore begun here, and   |  
+  | offers to go on with it.                                                 |  
+  |                                                                          |  
+  |                          < Go on >    < Shell >                          |  
+  +--------------------------------------------------------------------------+  
+                                                                                
+                                                                                
+                                                                                
+ Tab: buttons | Enter: press | s: shell                                         

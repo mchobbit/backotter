@@ -1,6 +1,6 @@
 """BkoTest2 and SweepTest2: the conductor (contract 2.3, 2.4; package K6).
 
-    conduct(word, hosts, checkout, out=print)    t2 BkoTest2 [ROUND] [stale] [plan], t2 SweepTest2 [ROUND] [plan]
+    conduct(word, hosts, checkout, out=print)    t2 BkoTest2 [ROUND] [stale] [plan], t2 SweepTest2 [ROUND | rest] [plan]
     resume(run, hosts, out=print)                t2 resume t2b-X | t2w-X
 
 No new scheduler: every family's VM work already waits in cmp-run.sh's first-come line on each
@@ -47,6 +47,13 @@ only when every child ended with no stop of any kind, none was refused, every du
 decisive row and every guest's identity held.  The coverage lines name the guests with no
 SticTest check, those in no spec, what wasn't runnable, and (SweepTest2) the soft-stale images
 and the age of each image's panel.
+
+SweepTest2 rest finishes the last sweep: the cells of the All forms that no part of it gave a
+decisive row (bko.json's "rest": its run and date, the parts' stamps, the cells) are this run's
+universe, at that sweep's round.  A result stands whatever changed since: the bare words run what
+a change made due.  The children's gate steps run what is due, not fresh, as the sweep's own
+layers ran before.  Its sweep.json names the parts, and "t" is when the first of them ended: a
+sweep is as old as its oldest results.  run.open_sweep says until when one can be finished.
 
 MAC_ROOT/runs/t2b-S/bko.json (t2w-S/bko.json) holds the phases, the children, identity_bad,
 identity_drops, extra_due, the guards (saved whenever they change, with each family's share of
@@ -331,6 +338,10 @@ class Env:
 
     def plan(self, word, ctx):
         return planmod.make(word, ctx)
+
+    def cells(self, word, ctx):
+        """Every cell of WORD's family."""
+        return planmod.Planner(word, ctx).universe()
 
     def preview(self):
         from . import copies
@@ -720,9 +731,9 @@ class Conductor:
         uni = plan_cells if plan_cells is not None else (self.universe or {}).get(fam)
         if uni:
             c.options["universe"] = list(uni)
-        if self.universe is not None and fam in ("stic", "holt"):
+        if self.universe is not None and fam in ("stic", "holt") and not self.word.rest:
             c.options["gate_universe"] = list(self.universe.get("gate") or [])
-        if self.word.sweep and fam in ("stic", "holt"):
+        if self.word.sweep and fam in ("stic", "holt") and not self.word.rest:
             c.options["gate_fresh"] = True
         bad = self.doc.get("identity_bad") or {}
         if bad and fam in ("stic", "holt"):
@@ -742,13 +753,27 @@ class Conductor:
                 runmod.write_json(lk.info, {"run": run, "pid": os.getpid(), "start": utc_now(), "composite": self.run})
 
     # -- the whole --
+    def take_rest(self):
+        """SweepTest2 rest's cells: this run's universe."""
+        r = self.doc["rest"]
+        if r.get("cells") is None:      # (a resume has them)
+            have = set().union(*(decisive_cells(self.ctx.ledger, s) for s in r["parts"]))
+            r["cells"] = [c for f in self.families() for c in self.env.cells(self.words[f], self.child_ctx(f)) if c not in have]
+        self.universe = split_universe(r["cells"], self.fam) or {}
+        by = ", ".join(f"{len(self.universe[f])} {report.NOUN[f]}" for f in self.families())
+        self.note(f"the rest of {r['run']} (its first part ended {r['t'][:10]}): " + (by or "no cell left"))
+
     def conduct(self):
         w = self.word
         try:
-            known = self.env.known(self.env.light_ctx())
+            light = self.env.light_ctx()
+            known = self.env.known(light)
+            if w.rest:
+                self.doc["rest"] = runmod.open_sweep(self.mac_root, light.classes.get("policy"), self.env.now())
+                w.round = self.doc["rest"]["round"]
             for f in self.families():
                 self.words[f] = child_word(w, f, known)
-        except (words.Refused, Refused) as e:
+        except (words.Refused, runmod.Refused) as e:
             self.say(f"t2: {e}")
             return EXIT_REFUSED
         if w.plan:
@@ -780,6 +805,9 @@ class Conductor:
         """Step 3's `plan`: every child's provisional plan, then one total.  Writes nothing."""
         try:
             self.ctx = self.env.make_ctx(self.word, log=self.say)
+            if self.word.rest:
+                self.take_rest()
+                self.say(self.notes[-1])
             plans = self.provisional()
         except (planmod.PlanError, Refused) as e:
             self.say(f"t2: {e}")
@@ -890,7 +918,7 @@ class Conductor:
         own = sorted({self.run} | set(self.stamp_runs(self.stamp))
                      | {c.get("run") for c in ((saved or {}).get("children") or {}).values() if c.get("run")})
         if saved is None:
-            self.doc = {"v": 1, "run": self.run, "stamp": self.stamp, "family": self.fam, "word": self.word.to_json(),
+            self.doc = {**self.doc, "v": 1, "run": self.run, "stamp": self.stamp, "family": self.fam, "word": self.word.to_json(),
                         "text": self.word.text, "hosts": self.hosts, "universe": getattr(self.word, "universe", None),
                         "phase": "start", "phases": {"start": utc_now()}, "children": {}, "identity_bad": {},
                         "identity_drops": {}, "extra_due": {}, "copy": None, "notes": [], "start": utc_now(),
@@ -933,7 +961,9 @@ class Conductor:
         w = self.word
         try:
             self.ctx = self.env.make_ctx(w, log=self.say)
-        except Refused as e:
+            if w.rest:
+                self.take_rest()
+        except (planmod.PlanError, Refused) as e:
             self.say(f"t2: {e}")
             return EXIT_REFUSED
         bad = self.env.preflight(self.ctx.facts, self.hosts)
@@ -1053,11 +1083,12 @@ class Conductor:
         self.phase("identity")
         g = self.env.runner("guest")
         bad, wrote, failed = {}, False, []
-        if g is not None and hasattr(g, "pre_plan"):
+        gs = None if self.universe is None else \
+            sorted({guest_of(c) for f in ("stic", "holt", "guest") for c in self.universe.get(f) or ()})
+        if g is not None and hasattr(g, "pre_plan") and gs != []:   # (a cut with no guest's cell; [] would say every guest)
             pctx = copymod.copy(self.ctx)          # (the same facts: pre_plan's sums and stats land in them)
             pctx.options = dict(self.ctx.options)
-            if self.universe is not None:
-                gs = sorted({guest_of(c) for f in ("stic", "holt", "guest") for c in self.universe.get(f) or ()})
+            if gs:
                 pctx.options["universe"] = [f"guest:{x}" for x in gs]
 
             def heard(text):
@@ -1475,7 +1506,8 @@ class Conductor:
         for f in PLAN_ORDER[self.fam]:
             w = words.FAMILY_WORD[f] + "All"
             if self.universe is not None and not self.universe.get(f):
-                out.append(f"{w}: not in --universe")
+                if not self.word.rest:      # (else the sweep has them all already)
+                    out.append(f"{w}: not in --universe")
                 continue
             st = kids.get(f) or {}
             if st.get("state") == "not-run" or st.get("state") in (None, "unstarted", "running"):
@@ -1659,7 +1691,9 @@ class Conductor:
             sw = {"stamp": self.stamp, "run": self.run, "children": {f: (kids.get(f) or {}).get("run") for f in order},
                   "complete": not miss, "missing": miss, "t": utc_now(), "hosts": list(self.hosts),
                   "hosts_with_facts": [h for h in self.hosts if h in (getattr(self.ctx, "facts", None) or {})]}
-            if self.universe is not None:   # (test only, never in the default root: conduct refuses it there)
+            if w.rest:
+                sw.update(t=self.doc["rest"]["t"], parts=self.doc["rest"]["parts"], ended=utc_now())
+            elif self.universe is not None:   # (test only, never in the default root: conduct refuses it there)
                 sw["universe"] = getattr(self.word, "universe", None) or sorted(c for v in self.universe.values() for c in v)
             runmod.write_json(os.path.join(self.rdir(), "sweep.json"), sw)
             self.doc["sweep"] = sw
@@ -1755,6 +1789,7 @@ def resume(run, hosts=None, out=print, env=None, checkout=None):
         out(f"t2: {run}'s word doesn't parse now: {e}")
         return EXIT_REFUSED
     word.universe = doc.get("universe")
+    word.round = word.round or (doc.get("rest") or {}).get("round")
     try:
         c = Conductor(word, hosts, checkout, out=out, env=env)
         for f in c.families():

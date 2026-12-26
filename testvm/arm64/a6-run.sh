@@ -182,6 +182,9 @@ else
     COMMIT=$(git rev-parse HEAD) || die "no HEAD"
     git archive --format=tar -o "$TMP/tree.tar" HEAD || die "git archive HEAD failed"
 fi
+# (tree/COMMIT is written over there, below: a file of the tree's own would be lost, or miscounted.)
+[ -z "$(tar -tf "$TMP/tree.tar" | grep -E '^COMMIT(/|$)')" ] ||
+    refuse "the tree to ship has a top-level COMMIT of its own, where the run records its commit: rename or remove it"
 SUM=$(shasum -a 256 "$TMP/tree.tar" | cut -d' ' -f1)
 
 rsh true || refuse "$HOST doesn't answer (ssh)"
@@ -206,7 +209,7 @@ fi
 echo "a6-run: shipping $COMMIT ($(wc -c <"$TMP/tree.tar" | tr -d ' ') bytes, sha256 ${SUM:0:12}) to $HOST:$BASE/$D/tree"
 rsh "mkdir -p $BASE/$D/tree && cd $BASE/$D && tar -C tree -xf - && printf '%s\n' '$COMMIT' >tree/COMMIT && cp tree/COMMIT COMMIT" <"$TMP/tree.tar" ||
     refuse "shipping the tree failed"
-got=$(rsh "cd $BASE/$D/tree && find . ! -type d ! -name COMMIT | wc -l" | tr -d ' ')
+got=$(rsh "cd $BASE/$D/tree && find . ! -type d ! -path ./COMMIT | wc -l" | tr -d ' ')
 want=$(tar -tf "$TMP/tree.tar" | grep -v '/$' | wc -l | tr -d ' ')
 if [ "$got" != "$want" ]; then
     [ "$MODE" != dry ] || rsh "rm -rf $BASE/$D"

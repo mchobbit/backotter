@@ -54,6 +54,51 @@ def apply_one(d, e):
     op.apply(d, e)
     apply_sets(d, e.get("sets") or {})
     follow_snapcore(d)
+    follow_bsd_swaps(d)
+
+
+FREEBSD_PAGE = 4096
+
+
+def follow_bsd_swaps(d):
+    """A BSD's swap partitions hold nothing the dump records (no content), so a
+    resize's sets can't follow storage.swaps' size_bytes; it follows here,
+    from the partition, as each system reports a swap device's size (an
+    untouched dump is unchanged: every corpus dump's own swaps are what
+    these rules give).
+    - FreeBSD: as its swap pager sizes the provider (swaponsomething(): cut
+      to whole pages), the provider being the partition, less its last
+      sector when the swap is a glabel's (/dev/label/: the label is there;
+      ghostbsd26's swap0 is a page short of its partition).
+      bs2a-20261221-1312's freebsd15-1401ca62724b2d49: vtbd0p2 891 sectors
+      smaller, its swap 2147024896 bytes.
+    - NetBSD (alpinebsd's dk wedges): the wedge's whole size.  bko-holt's
+      dump reads `swapctl -l`'s 512-blocks (holt/src/other/mod.rs
+      swapctl_list), the device's block count as swap_on() took it
+      (swd_nblks), not cut to pages: bs2a-20261221-1707's restored
+      alpinebsd-38ac6cbf8f54c829 and -1952d2a6e2cb3d70 swap 1702995968
+      and 2147009024 bytes on dk1s of exactly those sizes, neither whole
+      pages.
+    OpenBSD's and DragonFly's swaps are disklabel partitions inside a
+    slice, no dumped partition of their own: left as they are."""
+    fam = (d.get("os") or {}).get("family")
+    if fam not in ("freebsd", "netbsd"):
+        return
+    parts = {}
+    for dk in dumpx.disks(d):
+        for p in dk.get("partitions") or []:
+            parts[p.get("name")] = (p, dumpx.sector(dk))
+    for w in dumpx.storage(d).get("swaps") or []:
+        if not isinstance(w, dict) or not isinstance(w.get("size_bytes"), int):
+            continue
+        p, ss = parts.get(w.get("device"), (None, 512))
+        if p is None or p.get("content") is not None or not isinstance(p.get("size_bytes"), int):
+            continue
+        if fam == "netbsd":
+            w["size_bytes"] = p["size_bytes"]
+            continue
+        b = p["size_bytes"] - (ss if str(w.get("file") or "").startswith("/dev/label/") else 0)
+        w["size_bytes"] = b - b % FREEBSD_PAGE
 
 
 def follow_snapcore(d):
@@ -173,19 +218,49 @@ def part_name(dk, number):
     return f"{n}p{number}" if n[-1].isdigit() else f"{n}{number}"
 
 
+# What a provider on a partition is called by its partition's name: FreeBSD's GELI
+# provider OLD.eli (bs2a-20261221-1707's freebsd15-geli-7fa39886b34424a6: vtbd0p3.eli
+# renumbered, its geli.provider, the pool's member and vdev path and key vtbd0p16.eli).
+PROVIDER_SUFFIXES = (".eli",)
+
+
 def _rename_strings(v, old, new):
-    """V with every string equal to OLD or /dev/OLD renamed, recursively."""
+    """V with every string equal to OLD or /dev/OLD (or either with a
+    PROVIDER_SUFFIXES suffix) renamed, recursively; a dict's keys too
+    (FreeBSD's `zpool status -j` keys a pool's vdevs by /dev/vtbd0pN:
+    bs2a-20261221-1312's freebsd15 cases)."""
     if isinstance(v, str):
-        if v == old:
-            return new
-        if v == "/dev/" + old:
-            return "/dev/" + new
+        for sfx in ("",) + PROVIDER_SUFFIXES:
+            if v == old + sfx:
+                return new + sfx
+            if v == "/dev/" + old + sfx:
+                return "/dev/" + new + sfx
         return v
     if isinstance(v, list):
         return [_rename_strings(x, old, new) for x in v]
     if isinstance(v, dict):
-        return {k: _rename_strings(x, old, new) for k, x in v.items()}
+        return {_rename_strings(k, old, new): _rename_strings(x, old, new) for k, x in v.items()}
     return v
+
+
+def _rename_words(s, old, new):
+    """S with OLD renamed where it stands as a word (not vtbd0p1 in vtbd0p10)."""
+    return re.sub(rf"(?<![\w.]){re.escape(old)}(?![\w])", new, s) if isinstance(s, str) else s
+
+
+def _sort_glabels(d, dk):
+    """storage.glabels in the order bko-holt's FreeBSD dump lists them: a
+    disk's labels by its partitions' table order (holt/src/other/freebsd.rs
+    reads them partition by partition).  Only DK's own entries move, within
+    the slots they hold."""
+    gl = dumpx.storage(d).get("glabels")
+    if not isinstance(gl, list):
+        return
+    num = {p.get("name"): p.get("number") for p in dk.get("partitions") or []}
+    slots = [i for i, g in enumerate(gl) if isinstance(g, dict) and g.get("device") in num]
+    mine = sorted((gl[i] for i in slots), key=lambda g: num[g["device"]])
+    for i, g in zip(slots, mine):
+        gl[i] = g
 
 
 def renumber_part(d, dk, p, to):
@@ -216,6 +291,13 @@ def renumber_part(d, dk, p, to):
         if k != "topology":
             st[k] = _rename_strings(st[k], old, new)
     d["boot"] = _rename_strings(d.get("boot"), old, new)
+    # boot.loader.evidence's sentences name partitions ("vtbd0p1 holds
+    # gptboot", bko-holt's FreeBSD dump), and the glabels follow their
+    # partitions' new order (bs2a-20261221-1312's ghostbsd26 cases).
+    ld = (d.get("boot") or {}).get("loader")
+    if isinstance(ld, dict) and isinstance(ld.get("evidence"), list):
+        ld["evidence"] = [_rename_words(s, old, new) for s in ld["evidence"]]
+    _sort_glabels(d, dumpx.disk(d, dk["name"]) or dk)
     # keyboard.prompts names the partition a container sits on (and a
     # GELI provider by it): holt-json.md's open question 34.
     if d.get("keyboard") is not None:
@@ -280,14 +362,18 @@ def movable(d, dk, p):
 
 def _moved(d, dk, moves):
     """The sets for partitions that moved (number -> new start): a FAT's
-    hidden sectors are its start, as mkfs.fat records.  (Not one the dump
-    keeps byte for byte, esp_image, Sculpt OS's: its boot sector goes back as
-    it was.)"""
+    hidden sectors are its start, as mkfs.fat records.  One recording 0
+    keeps 0, as load makes it (holt/src/load/fit.rs, judge.py's fit_expect:
+    "0 stays 0"; FreeBSD's newfs_msdos writes 0 on a GPT partition:
+    bs2a-20261221-1707's freebsd15-geli-ufs-75f784a174e02564, its ESP moved
+    from 2048 to 2161, 0 in the source and restored alike).
+    (Not one the dump keeps byte for byte, esp_image, Sculpt OS's: its boot
+    sector goes back as it was.)"""
     sets = {}
     for num, start in moves.items():
         p = dumpx.part(dk, num)
         c = p.get("content") or {}
-        if c.get("type") == "vfat" and "hidden_sectors" in c and "esp_image" not in p:
+        if c.get("type") == "vfat" and c.get("hidden_sectors") not in (None, 0) and "esp_image" not in p:
             sets[p["name"]] = {"content": {"hidden_sectors": start}}
     return sets
 
@@ -858,13 +944,54 @@ class FatGeometry(Op):
         raise Invalid("fat_geometry is tier 3's, not drawn in milestone 1")
 
 
+def openbsd_label_grown(text, by_sectors):
+    """OpenBSD's disklabel TEXT (disklabel(8)'s, as bko-holt dumps it) on a
+    target BY_SECTORS bigger: what the restored disk's label reads.  OpenBSD
+    keeps c (the raw partition) and "total sectors" at the disk's own size,
+    and disklabel prints cylinders as total / sectors/cylinder; every other
+    line stays the source's (boundend too: load writes the source's).  bko-holt
+    057b38a0's openbsd_whole_disk(): bs2's replay-20261221-obsd
+    openbsd8-495b8c69e4020c85, +751828992 bytes, restored total sectors
+    35022848, cylinders 2180 (16065 a cylinder), c 35022848.  On a target
+    whose total is no more than the label's c, TEXT as it is (load leaves
+    the prototype alone there)."""
+    def num(key):
+        m = re.search(rf"(?m)^{re.escape(key)}:\s*(\d+)\s*$", text)
+        return int(m.group(1)) if m else None
+    total, spc = num("total sectors"), num("sectors/cylinder")
+    mc = re.search(r"(?m)^(\s*c:)(\s+)(\d+)", text)
+    if total is None or mc is None:
+        return text
+    new = total + by_sectors
+    if new <= int(mc.group(3)):
+        return text
+    field = mc.group(2) + mc.group(3)
+    out = text[:mc.start()] + mc.group(1) + (str(new).rjust(len(field)) if len(str(new)) < len(field) else " " + str(new)) + text[mc.end():]
+    out = re.sub(r"(?m)^total sectors:.*$", f"total sectors: {new}", out)
+    if spc:
+        out = re.sub(r"(?m)^cylinders:.*$", f"cylinders: {new // spc}", out)
+    return out
+
+
 class TargetSize(Op):
-    """target_size DISK: the target disk is SIZE_BYTES; the layout itself is unchanged."""
+    """target_size DISK: the target disk is SIZE_BYTES; the layout itself is unchanged,
+    but for what the target's own size rewrites in the restored dump: OpenBSD's
+    disklabel text on a bigger target (openbsd_label_grown).  A case draws one
+    target_size a disk (generate.py); a second one grows the label from where the
+    first left it."""
     name = "target_size"
     numeric = ("by_bytes",)
 
     def apply(self, d, e):
-        pass
+        if ((d.get("os") or {}).get("family")) != "openbsd":
+            return
+        dk = dumpx.disk(d, e.get("disk"))
+        if not dk or not isinstance(dk.get("disklabel"), str):
+            return
+        m = re.search(r"(?m)^bytes/sector:\s*(\d+)", dk["disklabel"])
+        bps = int(m.group(1)) if m else dumpx.sector(dk)
+        if e["by_bytes"] > 0 and e["by_bytes"] % bps == 0:
+            dk["disklabel"] = openbsd_label_grown(dk["disklabel"], e["by_bytes"] // bps)
 
     def build(self, d, params):
         dk = dumpx.disk(d, params.get("disk"))

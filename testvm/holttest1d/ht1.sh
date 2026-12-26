@@ -29,13 +29,15 @@
 #   source   dump the live guest (a throwaway overlay; the guest's own
 #            image is never written), with its boot state as the baseline
 #   backup   rustic-bko backup of the overlay mounted read-only, as
-#            compare.py does; fsmeta.py records it
+#            compare.py does; fsmeta.py records it, beside the backup
+#            where the reservation has the memory for both
 #   rebuild  a rescuer VM (a throwaway debian13 overlay) gets a blank disk
 #            and the share (9p, read-only); bko-holt load's safety checks
 #            must refuse, then each stage runs with --commit, `status`
 #            checked after each
-#   verify   fsmeta.py compares the restored disk with the source; then the
-#            restored disk boots alone (writes thrown away) and is dumped;
+#   verify   fsmeta.py compares the restored disk with the source, and the
+#            restored disk boots alone (writes thrown away) and is dumped, at
+#            once where the reservation has the memory for both, else in turn;
 #            judge.py compares the dumps.  An ostree source (kinoite44) has
 #            its rollback deployment booted too, on the source before its
 #            dump and on the restored disk after its dump, each boot held
@@ -64,7 +66,15 @@
 #            backup (rawpart_stage) and judged on the dumps (judge.py
 #            rawparts), with judge.py fs --gnomeos; gnomeos51-tpm's restored
 #            disk boots on the source's TPM (cell c) and on a new one
-#            (cell d: gnomeos_cell_d; README "The GNOME OS guests")
+#            (cell d: gnomeos_cell_d; README "The GNOME OS guests").
+#            A SteamOS source (steamos3) has its other slot booted too, by
+#            SteamOS's own `--reboot-other` over SSH, and its default again,
+#            all in one QEMU (the choice is kept on the ESP), on the source
+#            before its dump and on the restored disk after its dump, each
+#            held to the source's (steamos_source, steamos_verify), and
+#            judge.py fs gets --steamos-origins, what the /etc overlays'
+#            origins name in each tree (steamos_origins; README "The SteamOS
+#            guest")
 #
 # Where it works (ht1-lib.sh): with HT_RAM unset, in RAM when the run holds
 # a reservation of at least 1 GiB, else on /bkoscratch (a note: line says
@@ -94,6 +104,11 @@
 # what the change predicts; the source's btrfs read-only snapshots are then
 # left out by design, so one missing after the restore isn't a FAIL.
 #
+# HT_GUEST_DIR=DIR reads the guest from DIR (an absolute path, named GUEST,
+# holding GUEST.qcow2 and the files ~/backotter-work/vms/GUEST would hold)
+# instead of ~/backotter-work/vms/GUEST: a guest built on one host and not
+# in the vm-store (an OS branch's: parrot7, docs/design/parrot.md "The
+# parrot7 guest").  The report's note: line names it.
 # HT_HOLT_BIN=DIR takes bko-holt from DIR/bko-holt, else DIR/linux/bko-holt
 # (DIR/PLATFORM/bko-holt in ht1-bsd.sh), instead of holt-bin's: HoltTest2's
 # builds (T2_HOST_ROOT/holt-bin/CODE) or a set laid out as holt-bin is; a
@@ -121,6 +136,7 @@
 # targets' (bkotgtI), so each is known to be another disk than the
 # source's.  `--only open --json --commit` must exit 0, and rebuild goes on
 # with the stages after open (logs rebuild-STAGE-3);
+# HT_OVERLAP=0 has backup's and verify's two parts run in turn;
 # HT_KEEP=1 leaves the rescuer running after rebuild, its disks and load's
 # state as they are, for a look inside.  A rebuild first stops a rescuer
 # kept up by the last try; on /bkoscratch a run from source refuses while
@@ -169,6 +185,59 @@ GARCH=amd64 PLAT=linux
 if [[ $GARCH == arm64 && $(uname -m) != aarch64 || $GARCH == amd64 && $(uname -m) == aarch64 ]]; then
     echo "ht1: $G is an $GARCH guest, and $(hostname -s) is $(uname -m): run it on a host of its architecture" >&2; exit 2
 fi
+# t2-only: rescue
+# "rescue" (docs/design/rescue-tui.md, RT14): an +img run (below) whose rebuild is
+# bko-rescue's, driven over the image's serial console as a person would, instead of
+# bko-holt load's stages over SSH: the source's system.json goes onto the image's config
+# partition in the overlay first (config-part.py), this copy's launcher (RT13's
+# stick/layer/usr/lib/backotter/console) replaces the image's over SSH, the serial getty is
+# restarted so that the launcher starts bko-rescue there, and rescue-drive.py answers its
+# screens through img-boot.py's relay (IMG_BOOT_RELAY): plain mode, or with
+# HT_RESCUE_UI=full the full screen held to screen.py's interpreter.  No refusals, dry run or
+# stages of ht1.sh's own: bko-rescue's one load --through close is the rebuild; verify is
+# as ever.  HT_RESCUE_BIN=FILE puts FILE on the image as its bko-rescue (and this copy's
+# bko-store beside it), for a bko-rescue newer than the pin's; HT_RESCUE_HOLT=FILE puts FILE
+# there as its bko-holt, and the dumps are FILE's too.
+# HT_RESCUE_REST=1 (bko-backup.md, BB12): the repository is reached over a REST server of
+# this run's own on the host's loopback (10.0.2.2 from the image) that wants a login;
+# system.json has its address with the user's name and no password, which is typed at
+# bko-rescue's "Log in to", a wrong one first; afterwards nothing on the image, its config
+# partition, any command line sampled during the restore or the run's logs may hold it.
+# Plain mode, in GUEST-rescue, is HoltTest2's cell GUEST+rescue; full mode, in
+# GUEST-rescue-full, and HT_RESCUE_REST=1 are no cell and write no Test2 ledger row.  In a
+# Test2 run (T2_CELLS) the two binaries aren't the pin's but what the next image will carry:
+# rescue-bin's bko-rescue (stick/img-refresh-rescue.sh's set) and the run's own bko-holt
+# (HT_HOLT_BIN's, CODE's build).  (A t2-only block, as these below: only the +rescue cells
+# key them, and they do nothing in another run.)
+RESCUE="" RESCUE_UI="" RESCUE_FAILED=""
+if [[ ${HT_VARIANT:-} == rescue ]]; then
+    RESCUE_UI=${HT_RESCUE_UI:-plain}
+    [[ $RESCUE_UI == plain || $RESCUE_UI == full ]] || { echo "HT_RESCUE_UI: plain or full, not $RESCUE_UI" >&2; exit 2; }
+    [[ -z ${T2_CELLS:-} ]] || export HT_RESCUE_BIN=${HT_RESCUE_BIN:-$W/rescue-bin/$PLAT/bko-rescue}
+    for v in HT_RESCUE_BIN HT_RESCUE_HOLT; do
+        [[ -z ${!v:-} || ( -f ${!v} && -x ${!v} ) ]] || { echo "ht1: $v: no executable ${!v}" >&2; exit 2; }
+    done
+    [[ -z ${HT_RESCUE_REST:-} || $HT_RESCUE_REST == 1 ]] || { echo "ht1: HT_RESCUE_REST: 1 or unset, not $HT_RESCUE_REST" >&2; exit 2; }
+    for c in ${HT_RESCUE_REST:+restic-rest-server setpriv}; do
+        command -v "$c" >/dev/null || { echo "ht1: HT_RESCUE_REST: no $c on $(hostname -s)" >&2; exit 2; }
+    done
+    # (The variant's own inputs: checked here, and their sha256s in logs/manifest.txt.)
+    RESCUE_INPUTS=("$HERE/config-part.py" "$HERE/rescue-drive.py" "$HERE/img-boot.py" "$T/rescue/drive.py" "$T/rescue/screen.py"
+                   "$(dirname "$T")/stick/layer/usr/lib/backotter/console" "$(dirname "$T")/stick/layer/usr/local/bin/bko-store")
+    for f in "${RESCUE_INPUTS[@]}"; do
+        [[ -r $f ]] || { echo "ht1: HT_VARIANT=rescue: no $f in this copy" >&2; exit 2; }
+    done
+    for c in mmd mcopy mdir qemu-io; do
+        command -v "$c" >/dev/null || { echo "ht1: HT_VARIANT=rescue: no $c on $(hostname -s) (mtools, qemu-utils)" >&2; exit 2; }
+    done
+    RESCUE=1 HT_VARIANT=img
+    if [[ $RESCUE_UI != plain ]]; then
+        ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_RESCUE_UI=$RESCUE_UI is no cell's run: the +rescue cells are plain mode's)" >&2; }
+    elif [[ -n ${HT_RESCUE_REST:-} ]]; then
+        ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_RESCUE_REST=1 is no cell's run: the +rescue cells' repository is on the share)" >&2; }
+    fi
+fi
+# t2-only-end
 HOLT=""; [[ ${HT_VARIANT:-} == img ]] || ht_holt_pick "$PLAT"
 # HT_VARIANT (README's HoltTest1D plan): "bigger" rebuilds onto disks 1 GiB
 # bigger than the source's (GPT's backup header must move to the new end);
@@ -205,8 +274,8 @@ fi
 # t2-only: json
 # "json" (docs/design/holt-json.md, "Testing"; RT10j) is a plain run whose
 # rebuild and verify run again with --json (ht1-json.sh), in a directory of
-# its own, GUEST-json.  (No Test2 cell is a json one: these blocks key no
-# cell, and do nothing in any other run.)
+# its own, GUEST-json: HoltTest2's GUEST+json cells.  (Only those cells key
+# these blocks, and they do nothing in any other run.)
 JSON_RUN=""
 [[ $VARIANT != json ]] || JSON_RUN=1 VARIANT=""
 # t2-only-end
@@ -274,6 +343,260 @@ for f in ${HT_REFORMAT:-}; do
     [[ $f == /*=* ]] || { echo "HT_REFORMAT: MOUNT=TYPE ..., not $f" >&2; exit 2; }
     REFORMAT+=(--reformat "$f")
 done
+# t2-only: luksunread
+# A LUKS2 header the dump can't read (README's section of that name), with
+# HT_SOURCE_PREP=prep/luks-damage-first.sh or prep/luks-damage-both.sh, whose
+# last line names the device (LUKS-UNREAD DEV) ht1.sh damages last before the
+# dump, by the prep's /run/ht-luks-damage:
+# HT_KEEP_LUKS=1 dumps the source with --keep-luks-header all, and puts the
+# headers beside the layout for load.  HT_LOAD_ARGS="ARG ..." gives every load
+# call from the dry run on those arguments (words of plain characters).  With
+# --accept-luks-defaults DEV among them, load without them must first exit 4
+# with luks_unread and no other problem, and judge.py lets DEV's cipher, KDF
+# and tokens differ.  The dump must have json_error for each device the prep
+# names, else the run is HARNESS.  Its header is then put back (the backup
+# opens the container offline) and the source dumped again for judge.py
+# (dumps/src-read.json), which so holds the restored header to a read one.
+# (No Test2 cell sets these: the blocks key no cell and do nothing in another
+# run, and such a run writes no ledger row.)
+LUNREAD="" LOAD_ARGS=()
+if [[ -n ${HT_KEEP_LUKS:-}${HT_LOAD_ARGS:-} ]]; then
+    [[ -z ${HT_KEEP_LUKS:-} || $HT_KEEP_LUKS == 1 ]] || { echo "HT_KEEP_LUKS: 1 or unset, not $HT_KEEP_LUKS" >&2; exit 2; }
+    [[ -z $VARIANT && -z $RF_VARIANT && -z $JSON_RUN && -z $RESCUE && -z $ROLOG && -z ${HT_REFORMAT:-} ]] ||
+        { echo "HT_KEEP_LUKS and HT_LOAD_ARGS go with a plain run" >&2; exit 2; }
+    read -ra LOAD_ARGS <<<"${HT_LOAD_ARGS:-}"
+    for f in "${LOAD_ARGS[@]}"; do
+        [[ $f =~ ^[A-Za-z0-9@%+=:,./_-]+$ ]] || { echo "HT_LOAD_ARGS: $f has a character a shell would take" >&2; exit 2; }
+    done
+    LUNREAD=1
+    ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_KEEP_LUKS and HT_LOAD_ARGS are not the plain cell's run)" >&2; }
+fi
+# t2-only-end
+# t2-only: redump
+# HT_SOURCE_REDUMP='NAME=FILE[:off] ...' (ht1-lib.sh's ht_redump_parse, README
+# "Comparison runs"): after the source's dump, the source dumped again in the same boot
+# by each FILE, with the main dump's flags, into dumps/src-NAME.json; ":off" turns the
+# source prep's fault off first (/run/bko-fault/off).
+ht_redump_parse
+# t2-only-end
+# t2-only: no-t2-row
+# HT_NO_T2_ROW=1 (README "Comparison runs"): the run writes no Test2 ledger row, whatever
+# else it sets.  A comparison's run (a fault prep, another bko-holt by HT_HOLT_BIN) isn't
+# its cell's, and rows_holt's DEBUG_ENV doesn't know HT_HOLT_BIN, so its row would count
+# for holt:GUEST, a planned FAIL too.  (No Test2 cell sets it.)
+case ${HT_NO_T2_ROW:-} in
+    "") ;;
+    1) ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_NO_T2_ROW=1)" >&2; } ;;
+    *) echo "HT_NO_T2_ROW: 1 or unset, not $HT_NO_T2_ROW" >&2; exit 2 ;;
+esac
+# t2-only-end
+# t2-only: key-file-from
+# HT_KEY_FILE_FROM=STAGE (README "Comparison runs"; crypttab-key-link's mixed case): the
+# --key-file arguments ht1.sh gives load for the source's encrypted volumes are left out
+# of the dry run and of every stage before STAGE (and of the status calls after them),
+# and given to STAGE and every stage after it, as one who made the containers without a
+# key file and booted with one would.  boot: the containers are made with load's
+# temporary key, which the boot stage's key step removes.  A plain run only, and a source
+# with a passphrase (else the rebuild says the run tests nothing, a harness FAIL).
+# (No Test2 cell sets it.)
+KFF="" KFF_KEYS=() KFF_REST=()
+if [[ -n ${HT_KEY_FILE_FROM:-} ]]; then
+    case $HT_KEY_FILE_FROM in partition|assemble|format|mount|restore|boot|close) ;;
+        *) echo "HT_KEY_FILE_FROM: a load stage (partition, assemble, format, mount, restore, boot, close), not $HT_KEY_FILE_FROM" >&2; exit 2 ;;
+    esac
+    [[ -z $VARIANT && -z $RF_VARIANT && -z $JSON_RUN && -z $RESCUE && -z $ROLOG && -z $LUNREAD && -z ${HT_REFORMAT:-} && -z ${HT_RESUME:-} ]] ||
+        { echo "HT_KEY_FILE_FROM goes with a plain run (no HT_VARIANT, HT_REFORMAT, HT_ROLOG, HT_KEEP_LUKS, HT_LOAD_ARGS or HT_RESUME)" >&2; exit 2; }
+    KFF=$HT_KEY_FILE_FROM
+fi
+# The --key-file pairs of FLAGS (load's flags) into KFF_KEYS, and the others into
+# KFF_REST.  Exit 1 when there are none (the harness's FAIL said).
+kff_split() {  # FLAG...
+    local a=("$@") i
+    KFF_KEYS=() KFF_REST=()
+    for ((i = 0; i < ${#a[@]}; i++)); do
+        if [[ ${a[i]} == --key-file ]] && ((i + 1 < ${#a[@]})); then KFF_KEYS+=(--key-file "${a[i + 1]}"); i=$((i + 1))
+        else KFF_REST+=("${a[i]}"); fi
+    done
+    if ((${#KFF_KEYS[@]} == 0)); then
+        harness "HT_KEY_FILE_FROM=$KFF: load gets no --key-file for this source, so the run tests nothing"; return 1
+    fi
+    say "note: HT_KEY_FILE_FROM=$KFF: ${KFF_KEYS[*]} left out of the dry run and the stages before $KFF, given from $KFF on"
+}
+# t2-only-end
+# t2-only: new-passphrase
+# HT_NEW_PASSPHRASE=1 (README "Comparison runs"; KL-M's option (b) in the comparisons of
+# 2026-12-23): assemble's prompt for a new passphrase, emulated on a container that has
+# none.  Load asks for one beside its temporary key where GRUB reads /boot through the
+# container or the encrypt hook opens it with a key file of its own (load/commands.rs's
+# `ask`), and ht1's ssh types nothing.  Here, between the restore and boot stages, each
+# container of a --key-file NAME=FILE that HT_KEY_FILE_FROM kept from assemble, which so
+# made it with load's temporary key /run/bko-holt/keys/NAME, gets FILE (the share's
+# passphrase) in a keyslot of its own: cryptsetup luksAddKey --key-file=THAT KEY, with
+# that luksFormat's own --pbkdf options (and LUKS2's --hash=), as the prompt's luksAddKey
+# has them.  It tests the boot stage's key step beside a key the user keeps (the
+# temporary key's removal), not the prompt.  It goes with HT_KEY_FILE_FROM at format,
+# mount, restore or boot (the first three read no --key-file, so they act as boot does),
+# not close: the boot stage would then have no --key-file, and its key step (the restored
+# key file added unless it opens the container, then the temporary key removed) leaves
+# one keyslot whichever bko-holt runs it, so the run could show nothing; and with
+# HT_NO_T2_ROW=1: such a run is not its cell's.  (No Test2 cell sets it.)
+NEWPASS=""
+if [[ -n ${HT_NEW_PASSPHRASE:-} ]]; then
+    [[ $HT_NEW_PASSPHRASE == 1 ]] || { echo "HT_NEW_PASSPHRASE: 1 or unset, not $HT_NEW_PASSPHRASE" >&2; exit 2; }
+    case $KFF in format|mount|restore|boot) ;;
+        *) echo "HT_NEW_PASSPHRASE goes with HT_KEY_FILE_FROM=format, mount, restore or boot (assemble without --key-file, so with load's temporary key, and the boot stage with it), not ${KFF:-none}" >&2; exit 2 ;;
+    esac
+    [[ ${HT_NO_T2_ROW:-} == 1 ]] || { echo "HT_NEW_PASSPHRASE goes with HT_NO_T2_ROW=1" >&2; exit 2; }
+    case ${HT_THROUGH:-} in ""|boot|close) ;;
+        *) echo "HT_NEW_PASSPHRASE: its step comes before the boot stage, which HT_THROUGH=$HT_THROUGH leaves out" >&2; exit 2 ;;
+    esac
+    NEWPASS=1
+fi
+# The step, before the boot stage, in the rescuer (rkey): for each NAME=FILE of KFF_KEYS,
+# the last luksFormat in load.log (logs/rebuild-newpass-load.log) whose key is
+# /run/bko-holt/keys/NAME (a '/' in NAME as '_': load's temp_key_name); then that
+# luksAddKey, a check that FILE opens the container, and its luksDump
+# (logs/rebuild-newpass.txt).  The note names the luksAddKey, and whether FILE has the
+# bytes of the key file crypttab gives NAME in the restored tree.  A NAME with no such
+# luksFormat (a ZFS encryption root's) is left as it is, and said.  Exit 1 (a harness
+# FAIL said) when the luksFormat names a keyslot (--key-slot=: which one the prompt
+# would take isn't known here), when assemble asked for a passphrase itself (a
+# luksAddKey of its own with the temporary key), when the add or the check fails, or
+# when no container had the temporary key.
+newpass_add() {
+    local f=$R/logs/rebuild-newpass.txt log=$R/logs/rebuild-newpass-load.log i name file out rc n=0 same L=()
+    : > "$f"
+    TMO=120 sshk "$rkey" 'cat /run/bko-holt/log/load.log' > "$log" 2>> "$f" ||
+        { harness "HT_NEW_PASSPHRASE: the rescuer's load.log couldn't be read before the boot stage (logs/rebuild-newpass.txt)"; return 1; }
+    for ((i = 1; i < ${#KFF_KEYS[@]}; i += 2)); do
+        name=${KFF_KEYS[i]%%=*} file=${KFF_KEYS[i]#*=}
+        out=$(python3 -I - "$log" "/run/bko-holt/keys/${name//\//_}" "$file" "$S/layout.json" "$name" 2>&1 <<'PY'
+import json, shlex, sys
+log, tmp, new, layout, name = sys.argv[1:]
+# The last luksFormat whose key is TMP, and a luksAddKey with TMP after it (assemble's prompt).
+fmt = asked = None
+with open(log, encoding="utf-8", errors="replace") as f:
+    for line in f:
+        if tmp not in line:
+            continue
+        try:
+            w = shlex.split(line)
+        except ValueError:
+            continue
+        keys = [x[len("--key-file="):] for x in w if x.startswith("--key-file=")]
+        keys += [w[j + 1] for j in range(len(w) - 1) if w[j] == "--key-file"]
+        if tmp not in keys:
+            continue
+        if "luksFormat" in w:
+            fmt, asked = w, None
+        elif fmt is not None and "luksAddKey" in w and asked is None:
+            asked = w
+if fmt is None:
+    print(f"load.log has no luksFormat with the temporary key {tmp}")
+    sys.exit(3)
+if asked is not None:
+    sys.exit(f"assemble asked for a new passphrase itself ({shlex.join(asked)}): there is no prompt to stand for")
+args = fmt[fmt.index("luksFormat") + 1:]
+slot = [x for x in args if x.startswith("--key-slot")]
+if slot:
+    sys.exit(f"its luksFormat names a keyslot ({slot[0]}): which one assemble's prompt would take isn't known here")
+dev = args[-1] if args else ""
+if not dev.startswith("/dev/"):
+    sys.exit(f"its luksFormat's last word {dev!r} isn't a device")
+# The prompt's own options (load/commands.rs's `ask`): luksFormat's --pbkdf*, and LUKS2's --hash=.
+luks1 = "--type=luks1" in args
+opts = [x for x in args if x.startswith("--pbkdf") or (not luks1 and x.startswith("--hash="))]
+key = ""
+try:
+    with open(layout, encoding="utf-8") as f:
+        tab = json.load(f)["storage"].get("crypttab") or []
+    key = next((e.get("key_file") or "" for e in tab if isinstance(e, dict) and e.get("name") == name), "")
+except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    pass
+key = key if isinstance(key, str) and key.startswith("/") else ""
+print(dev)
+print(shlex.join(["cryptsetup", "luksAddKey", f"--key-file={tmp}", *opts, dev, new]))
+print(shlex.join(["cryptsetup", "open", "--test-passphrase", f"--key-file={new}", dev])
+      + "; r=$?; " + shlex.join(["cryptsetup", "luksDump", dev]) + "; exit $r")
+print(shlex.join(["cmp", "-s", new, "/mnt/bko-target" + key]) if key else "")
+print(key)
+PY
+        ); rc=$?
+        if ((rc == 3)); then say "note: HT_NEW_PASSPHRASE: $name: $out, so it isn't a container assemble made with it: left as it is"; continue; fi
+        ((rc == 0)) || { harness "HT_NEW_PASSPHRASE: $name: ${out//$'\n'/ }"; return 1; }
+        mapfile -t L <<<"$out"
+        printf '+ %s\n' "${L[1]}" >> "$f"
+        TMO=600 sshk "$rkey" "${L[1]}" >> "$f" 2>&1 ||
+            { harness "HT_NEW_PASSPHRASE: $name: its luksAddKey failed (logs/rebuild-newpass.txt: $(grep -v '^$' "$f" | tail -n 1))"; return 1; }
+        printf '+ %s\n' "${L[2]}" >> "$f"
+        TMO=600 sshk "$rkey" "${L[2]}" >> "$f" 2>&1 ||
+            { harness "HT_NEW_PASSPHRASE: $name: $file doesn't open ${L[0]} after its luksAddKey (logs/rebuild-newpass.txt)"; return 1; }
+        same=""
+        if [[ -n ${L[3]:-} ]]; then
+            TMO=120 sshk "$rkey" "${L[3]}" >> "$f" 2>&1
+            case $? in
+                0) same="; the restored key file ${L[4]} has its bytes" ;;
+                1) same="; the restored key file ${L[4]} has other bytes" ;;
+                *) same="; whether the restored key file ${L[4]} has its bytes couldn't be read" ;;
+            esac
+        fi
+        say "note: HT_NEW_PASSPHRASE: $name: $file added to ${L[0]} with the temporary key, as assemble's prompt for a new passphrase would have, and opens it: ${L[1]}$same"
+        n=$((n + 1))
+    done
+    ((n > 0)) || { harness "HT_NEW_PASSPHRASE: assemble made no container with load's temporary key, so there is no prompt to stand for, and the run tests nothing"; return 1; }
+}
+# t2-only-end
+# t2-only: probe
+# HT_PROBE=FILE (README "Comparison runs"; R11's probe/zfs-r11-probe.sh): a read-only
+# script of the test's, copied to /run/ht-probe and run as root by sh (TMO 300) in the
+# source right after its dump (logs/probe-src.txt, stderr probe-src.err) and in the
+# restored system once its boot has settled, before its dump (logs/probe-dst.txt).  Its
+# exit status goes to logs/probe-src.rc and probe-dst.rc and is never a verdict: an
+# oracle that doesn't go through bko-holt's dump, judged by hand or by cmp-rig.py.  It
+# goes with HT_NO_T2_ROW=1: such a run is not its cell's.  (No Test2 cell sets it.)
+PROBE=""
+if [[ -n ${HT_PROBE:-} ]]; then
+    [[ -f $HT_PROBE && -r $HT_PROBE ]] || { echo "HT_PROBE: no file $HT_PROBE" >&2; exit 2; }
+    [[ ${HT_NO_T2_ROW:-} == 1 ]] || { echo "HT_PROBE goes with HT_NO_T2_ROW=1" >&2; exit 2; }
+    PROBE=$(realpath "$HT_PROBE")
+fi
+# ht_probe src|dst KEY: PROBE run in the guest up on PORT, its records in logs/probe-WHO.*.
+ht_probe() {
+    [[ -n $PROBE ]] || return 0
+    local f=$R/logs/probe-$1 rc
+    if scpk "$2" "$PROBE" root@127.0.0.1:/run/ht-probe 2> "$f.err"; then
+        TMO=300 sshk "$2" 'sh /run/ht-probe; r=$?; rm -f /run/ht-probe; exit $r' > "$f.txt" 2>> "$f.err"; rc=$?
+    else
+        rc=scp; : > "$f.txt"
+    fi
+    echo "$rc" > "$f.rc"
+    say "note: HT_PROBE ${PROBE##*/} in the $([[ $1 == src ]] && echo source || echo "restored system"): exit $rc, $(wc -l < "$f.txt" | tr -d ' ') lines (logs/probe-$1.txt)"
+}
+# t2-only-end
+# t2-only: source-disks
+# HT_SOURCE_DISKS='SIZE[,SIZE...]' (README "Comparison runs"; the whole-disk comparison of
+# 2026-12-23): blank disks (1G, 512M) after the source's own, for a prep to lay out
+# (prep/wd-*.sh).  Each is a disk like those from then on: in every boot, with a target of
+# its own mapped and erased; the backup reads what is on it as a whole (vm-mount's
+# VM_MOUNT_WHOLE_DISKS).  HT_SOURCE_PREP_KEY=1: the guest's passphrase for the prep, in the
+# source's /run/ht-prep-pass (root's alone) before each of its rounds, gone after it.
+# A plain run only, with HT_NO_T2_ROW=1: such a run is not its cell's.  (No Test2 cell sets them.)
+SDISKS=()
+if [[ -n ${HT_SOURCE_DISKS:-}${HT_SOURCE_PREP_KEY:-} ]]; then
+    [[ -z ${HT_SOURCE_DISKS:-} ]] || IFS=, read -ra SDISKS <<<"$HT_SOURCE_DISKS"
+    for i in "${SDISKS[@]}"; do [[ $i =~ ^[1-9][0-9]*[MG]$ ]] || { echo "HT_SOURCE_DISKS: sizes as 512M or 1G, by commas, not '$HT_SOURCE_DISKS'" >&2; exit 2; }; done
+    [[ ${HT_SOURCE_PREP_KEY:-1} == 1 ]] || { echo "HT_SOURCE_PREP_KEY: 1 or unset, not $HT_SOURCE_PREP_KEY" >&2; exit 2; }
+    [[ ${HT_NO_T2_ROW:-} == 1 ]] || { echo "HT_SOURCE_DISKS and HT_SOURCE_PREP_KEY go with HT_NO_T2_ROW=1" >&2; exit 2; }
+    [[ -z $VARIANT && -z $RF_VARIANT && -z $JSON_RUN && -z $RESCUE && -z $ROLOG && -z $LUNREAD && -z ${HT_REFORMAT:-} && -z ${HT_RESUME:-} ]] ||
+        { echo "HT_SOURCE_DISKS and HT_SOURCE_PREP_KEY go with a plain run (no HT_VARIANT, HT_REFORMAT, HT_ROLOG, HT_KEEP_LUKS, HT_LOAD_ARGS or HT_RESUME)" >&2; exit 2; }
+fi
+# prep_key put|drop: the guest's passphrase as the prep's file (as the share's: no final newline), or that gone.
+prep_key() {
+    [[ ${HT_SOURCE_PREP_KEY:-} == 1 ]] || return 0
+    if [[ $1 == put ]]; then printf '%s' "$(cat "$gpass")" | sshk "$gkey" 'umask 077; cat > /run/ht-prep-pass'
+    else sshk "$gkey" 'rm -f /run/ht-prep-pass'; fi
+}
+# t2-only-end
 # DELTA: how far the targets are from the source's disks.  FIT: load is given
 # --fit-largest FIT_PCT, so it fits the layout to them.  FITONLY: the run is a
 # refusal, and stops after plan.
@@ -319,6 +642,9 @@ GV=$G${VARIANT:+-$VARIANT}$FIT_SFX${HT_DELTA_GIB:+-${HT_DELTA_GIB}g}
 # t2-only: json
 [[ -z $JSON_RUN ]] || GV=$G-json
 # t2-only-end
+# t2-only: rescue
+if [[ -n $RESCUE ]]; then GV=$G-rescue; [[ $RESCUE_UI == plain ]] || GV+=-$RESCUE_UI; fi
+# t2-only-end
 # bs2: a BackShot2 case (testvm/backshot2/ht1-bs2.sh: its hooks, and GV the case's name).
 BS2_FLAGS=() BS2_VFW=() BS2_FSJUDGE=() BS2_FSMETA=()
 # shellcheck source=../backshot2/ht1-bs2.sh
@@ -337,6 +663,16 @@ if [[ $VARIANT == img ]]; then
     export HT_RUSTIC=$IMG_PIN/rustic-bko HT_HOLT=$IMG_PIN/bko-holt
     HOLT=$HT_HOLT IMG_PLAT=$PLAT
 fi
+# t2-only: rescue
+# (HT_VARIANT is rescue again: the manifest's, and the row's.  The run's one bko-holt, its
+# dumps' and the one rescue_rebuild puts on the image: HT_RESCUE_HOLT's file; in a Test2 run
+# HT_HOLT_BIN's; else the pin's, as +img's.)
+if [[ -n $RESCUE ]]; then
+    HT_VARIANT=rescue
+    if [[ -n ${HT_RESCUE_HOLT:-} ]]; then export HT_HOLT=$HT_RESCUE_HOLT; HOLT=$HT_HOLT
+    elif [[ -n ${T2_CELLS:-} ]]; then unset HT_HOLT; ht_holt_pick "$PLAT"; export HT_RESCUE_HOLT=$HOLT; fi
+fi
+# t2-only-end
 # The pin as this run took it: the image's and the binaries' size, mtime and
 # inode, and rescuer.img.sha256's hash (what the row is keyed to).  A re-pin
 # renames over them; the rebuild checks the pin is still this one, else it
@@ -396,7 +732,14 @@ if [[ -n $JSON_RUN ]]; then
 fi
 # t2-only-end
 
-gkey=$W/vms/$G/id_ed25519
+# GD: the guest's folder (HT_GUEST_DIR's, else vms/GUEST).
+GD=$W/vms/$G
+if [[ -n ${HT_GUEST_DIR:-} ]]; then
+    GD=${HT_GUEST_DIR%/}
+    [[ $GD == /* && ${GD##*/} == "$G" && -f $GD/$G.qcow2 ]] ||
+        { echo "ht1: HT_GUEST_DIR=$HT_GUEST_DIR: an absolute path to a folder named $G, with $G.qcow2 in it" >&2; exit 2; }
+fi
+gkey=$GD/id_ed25519
 rkey=$W/vms/$RESCUER/id_ed25519
 # The guest's disks (vm-run-options' --disk, after its own image) and
 # firmware options (--uefi and the like, for the source and restored boots).
@@ -404,14 +747,14 @@ rkey=$W/vms/$RESCUER/id_ed25519
 # --guest-tpm state (GTPM: aeon's aeon.tpm, which its disk's key is sealed
 # to) too: the source boots on a copy of it, the restored disk on a new
 # machine's TPM (gvars; docs/design/aeon.md, A4).
-imgs=("$W/vms/$G/$G.qcow2") fw=() GVFROM="" GTPM=""
-if [[ -f $W/vms/$G/vm-run-options ]]; then
-    read -ra o < "$W/vms/$G/vm-run-options"
+imgs=("$GD/$G.qcow2") fw=() GVFROM="" GTPM=""
+if [[ -f $GD/vm-run-options ]]; then
+    read -ra o < "$GD/vm-run-options"
     for ((i = 0; i < ${#o[@]}; i++)); do
         case ${o[i]} in
-        --disk) d=${o[++i]}; [[ $d == /* ]] || d=$W/vms/$G/$d; imgs+=("$d") ;;
-        --guest-vars) d=${o[++i]}; [[ $d == /* ]] || d=$W/vms/$G/$d; GVFROM=$d ;;
-        --guest-tpm) d=${o[++i]}; [[ $d == /* ]] || d=$W/vms/$G/$d; GTPM=$d ;;
+        --disk) d=${o[++i]}; [[ $d == /* ]] || d=$GD/$d; imgs+=("$d") ;;
+        --guest-vars) d=${o[++i]}; [[ $d == /* ]] || d=$GD/$d; GVFROM=$d ;;
+        --guest-tpm) d=${o[++i]}; [[ $d == /* ]] || d=$GD/$d; GTPM=$d ;;
         *) fw+=("${o[i]}") ;;
         esac
     done
@@ -445,9 +788,30 @@ fi
 # reads is set by here).  Nothing is made until ht_begin.
 ht_paths
 S=$R/share
+# t2-only: rescue
+if [[ -n $RESCUE ]]; then
+    # (A Unix socket's path: at most 107 bytes.)
+    export IMG_BOOT_RELAY=$R/console.sock
+    ((${#IMG_BOOT_RELAY} < 100)) || { echo "ht1: HT_VARIANT=rescue: $IMG_BOOT_RELAY is too long a path for the console's socket (a shorter RUN)" >&2; exit 2; }
+fi
+# t2-only-end
 # (+img in RAM only: on disk R is K, where a killed run would leave the key.)
 [[ $VARIANT != img || $HT_MODE == ram ]] || { echo "ht1: +img: only in the RAM disk (under cmp-run.sh --reserve, not HT_RAM=0): on disk the run's key would be in $K" >&2; exit 2; }
 uefi=0; [[ " ${fw[*]} " == *" --uefi "* ]] && uefi=1
+# t2-only: rescue
+# What the rescue variant isn't built for is refused, never run with its settings dropped:
+# a UEFI source (bko-rescue's load writes NVRAM, where +img runs pass --no-nvram), an arm64
+# one (the getty restart is ttyS0's), and the knobs rescue_rebuild doesn't pass on (HT_FIT,
+# HT_REFORMAT, HT_POOLS, TrueNAS mirror's own HT_POOLS too, HT_THROUGH, HT_RESUME, HT_QUICK).
+if [[ -n $RESCUE ]]; then
+    ((uefi == 0)) || { echo "ht1: HT_VARIANT=rescue: not built for UEFI sources yet ($G)" >&2; exit 2; }
+    [[ $GARCH == amd64 ]] || { echo "ht1: HT_VARIANT=rescue: not built for $GARCH guests yet ($G)" >&2; exit 2; }
+    case $G in truenas*-mirror) [[ -n ${HT_POOLS+set} ]] || { echo "ht1: HT_VARIANT=rescue: not built for $G (its own HT_POOLS=boot-pool)" >&2; exit 2; } ;; esac
+    for v in HT_FIT HT_REFORMAT HT_POOLS HT_THROUGH HT_RESUME HT_QUICK; do
+        [[ -z ${!v:-} ]] || { echo "ht1: HT_VARIANT=rescue: $v isn't passed to bko-rescue: unset it" >&2; exit 2; }
+    done
+fi
+# t2-only-end
 detached=""
 if [[ $VARIANT == degraded ]]; then
     ((${#imgs[@]} >= 2)) || { echo "HT_VARIANT=degraded: $G has one disk" >&2; exit 2; }
@@ -497,7 +861,7 @@ fi
 # OVMF_CODE_4M.fd's), and not for BackShot2, whose NVRAM is its own (tier 2's
 # shared store, judge.py's --nvram-kept and --new-uuids); otherwise each boot
 # has a fresh store, as ever.  GV_ENTRY: the store has an entry on a disk.
-GVARS=${GVFROM:-$W/vms/$G/uefi-vars.fd} GV_ENTRY=0
+GVARS=${GVFROM:-$GD/uefi-vars.fd} GV_ENTRY=0
 ((uefi)) && [[ $VARIANT != bs2 && -f $GVARS && " ${fw[*]} " == *" --no-secure-boot "* ]] || GVARS=""
 [[ -n $GVARS ]] && command -v virt-fw-vars >/dev/null &&
     virt-fw-vars -i "$GVARS" --print 2>/dev/null | grep -qE '^Boot[0-9A-F]{4} .*devpath=Partition\(' && GV_ENTRY=1
@@ -525,6 +889,15 @@ $(<"$HERE/nvboot-efivars.sh")
 # What the load runs in the rescuer (+img: the image's own, as a user's would).
 RHOLT=/mnt/share/bko-holt RARCH=/mnt/share/rustic-bko
 if [[ $VARIANT == img ]]; then RHOLT=/usr/local/bin/bko-holt RARCH=/usr/local/bin/rustic-bko; fi
+# t2-only: source-disks
+if ((${#SDISKS[@]})); then
+    [[ $SBUS == virtio && ${#SBLK[@]} == 0 ]] || { echo "HT_SOURCE_DISKS: $G's own disks are $SBUS${SBLK[*]:+, of ${SBLK[*]}-byte sectors}: virtio disks of 512-byte ones only" >&2; exit 2; }
+    # (The rescuer has its own disk, a target for each and the decoy: vda to vdh.)
+    ((${#imgs[@]} + ${#SDISKS[@]} + 2 <= 8)) || { echo "HT_SOURCE_DISKS: $G's ${#imgs[@]} disks and ${#SDISKS[@]} more are too many: 6 at most" >&2; exit 2; }
+    for i in "${!SDISKS[@]}"; do imgs+=("$R/blank-$i.qcow2"); done
+    export VM_MOUNT_WHOLE_DISKS=1
+fi
+# t2-only-end
 n=${#imgs[@]}
 src=() dst=() extra_src=() extra_dst=() map=() erase=()
 letters=(a b c d e f g h)
@@ -569,7 +942,21 @@ PY
 # A recovery-key (aeon: tik's, which its kept LUKS2 header still has) serves
 # vm-mount and load too, and is typed at the restored disk's prompts: its
 # TPM2 token doesn't unseal on a new machine's TPM (gvars).
-gpass=""; for f in console-passphrase zfs-passphrase luks-passphrase luks-keyfile recovery-key; do [[ -f $W/vms/$G/$f ]] && gpass=$W/vms/$G/$f && break; done
+gpass=""; for f in console-passphrase zfs-passphrase luks-passphrase luks-keyfile recovery-key; do [[ -f $GD/$f ]] && gpass=$GD/$f && break; done
+# t2-only: guest-key
+# HT_GUEST_KEY=FILE (README "Comparison runs"; R11's prep/zfs-r11-vault.pass): the
+# guest's key when vms/GUEST has none, for a source a prep encrypted: it is gpass, so
+# vm-mount --key, the share's passphrase and load's --key-file for each LUKS volume and
+# each ZFS encryption root with a passphrase.  Never a file dropped into the shared
+# vms/GUEST, which other runs read.  A guest with a key of its own refuses it.  It goes
+# with HT_NO_T2_ROW=1: such a run is not its cell's.  (No Test2 cell sets it.)
+if [[ -n ${HT_GUEST_KEY:-} ]]; then
+    [[ -f $HT_GUEST_KEY && -s $HT_GUEST_KEY ]] || { echo "HT_GUEST_KEY: no file $HT_GUEST_KEY, or it is empty" >&2; exit 2; }
+    [[ ${HT_NO_T2_ROW:-} == 1 ]] || { echo "HT_GUEST_KEY goes with HT_NO_T2_ROW=1" >&2; exit 2; }
+    [[ -z $gpass ]] || { echo "HT_GUEST_KEY: $G has a key of its own ($gpass)" >&2; exit 2; }
+    gpass=$(realpath "$HT_GUEST_KEY")
+fi
+# t2-only-end
 ckey=$gpass; [[ $gpass != */luks-keyfile ]] || ckey=""
 # Where the run works and what a pass keeps (ht1-lib.sh; README "Where a run works, and what it keeps").
 HT_BULK=(share 'src-*.qcow2' 'dst-*.qcow2' decoy.qcow2 rescuer.qcow2 rescuer-vmlinuz rescuer-initrd rustic-bko tmp img-key img-key.pub source-vars.fd restored-vars.fd 'restored-disk*-vars.fd')
@@ -577,17 +964,61 @@ HT_BULK+=(source.tpm restored.tpm)   # (a --guest-tpm guest's: gvars)
 # (GNOME OS: the raw partitions' images for the backup, rawpart_stage; the
 # restored boots' TPMs and variable stores of cells c and d, gnomeos_cell_c
 # and gnomeos_cell_d.)
+HT_BULK+=(rawvol-stage)   # (the raw volumes' images for the backup: rawvol_stage)
 HT_BULK+=(rawpart-stage restored-same.tpm restored-same-vars.fd restored-setup-vars.fd)
 HT_BULK+=('source-zbm-*-vars.fd' 'restored-zbm-*-vars.fd')   # (ZFSBootMenu's menu boots: zbm_menu_boot)
 HT_BULK+=(dst-booted.qcow2)   # (Tiny Hat's restored boots kept on an overlay: tinyhat_verify)
 [[ $VARIANT != bs2 ]] || HT_BULK+=(rescuer-vars.fd)   # (a resumed UEFI rescuer's NVRAM)
+# t2-only: luks-vm
+# A LUKS volume whose cipher this host's kernel lacks (the openkylin guest's
+# sm4-xts-plain64: the farm's Debian kernels have no SM4) is opened by
+# vm-mount in a helper VM, this run's rescuer image booted on an overlay of
+# its own (vm-luks-vm, in R/luks-vm), whose kernel has it, and the opened
+# volume comes back here as an nbd device: the backup's, verify's and the
+# restored journal's mounts then go on here as for any guest
+# (docs/design/openkylin.md "HoltTest guest").  The helper is up only while
+# such a mount is, never with another VM of the run's, so it takes the run's
+# SSH port.  vm-mount asks for it only where a volume's cipher is missing
+# here: every other guest's volumes open on this host as ever.  (A t2-only
+# block, which keys no HoltTest cell.)
+if [[ -n $gpass && $VARIANT != img && $VARIANT != bs2 && $RKERN == 0 ]]; then
+    export VM_LUKS_VM_IMAGE=$RESCUER_IMG VM_LUKS_VM_KEY=$rkey VM_LUKS_VM_PORT=$PORT VM_LUKS_VM_DIR=$R/luks-vm VM_LUKS_VM_OPTS="${rfw[*]}"
+    HT_BULK+=(luks-vm)
+fi
+# t2-only-end
 HT_ZIP=(src-meta.json dst-meta.json)
 # t2-only: json
 [[ -z $JSON_RUN ]] || HT_ZIP+=(dst-meta-json.json)
 # t2-only-end
 # Settings that change what a run checks, or its rescuer: its report names them.
-dbg=""; for v in HT_QUICK HT_THROUGH HT_RESUME HT_KEEP HT_FAIL_AT HT_RESCUER HT_RESCUER_IMG HT_RESCUER_UEFI_IMG HT_SOURCE_PREP HT_BOOT_EACH_DISK HT_NVRAM HT_REFORMAT HT_POOLS HT_GNOMEOS_D_NOSB; do [[ -z ${!v:-} ]] || dbg+=" $v=${!v}"; done
+dbg=""; for v in HT_QUICK HT_THROUGH HT_RESUME HT_KEEP HT_FAIL_AT HT_RESCUER HT_RESCUER_IMG HT_RESCUER_UEFI_IMG HT_SOURCE_PREP HT_BOOT_EACH_DISK HT_NVRAM HT_REFORMAT HT_POOLS HT_GNOMEOS_D_NOSB HT_GUEST_DIR; do [[ -z ${!v:-} ]] || dbg+=" $v=${!v}"; done
 [[ -z $dbg ]] || ht_note "set for debugging or tests:$dbg"
+# t2-only: luksunread
+[[ -z $LUNREAD ]] || ht_note "set for a test:${HT_KEEP_LUKS:+ HT_KEEP_LUKS=1}${HT_LOAD_ARGS:+ HT_LOAD_ARGS=$HT_LOAD_ARGS}"
+# t2-only-end
+# t2-only: redump
+((${#REDUMP_NAMES[@]} == 0)) || ht_note "set for a test: HT_SOURCE_REDUMP=$HT_SOURCE_REDUMP"
+# t2-only-end
+# t2-only: no-t2-row
+[[ -z ${HT_NO_T2_ROW:-} ]] || ht_note "set for a test: HT_NO_T2_ROW=1"
+# t2-only-end
+# t2-only: key-file-from
+[[ -z $KFF ]] || ht_note "set for a test: HT_KEY_FILE_FROM=$KFF"
+# t2-only-end
+# t2-only: new-passphrase
+[[ -z $NEWPASS ]] || ht_note "set for a test: HT_NEW_PASSPHRASE=1"
+# t2-only-end
+# t2-only: guest-key
+[[ -z ${HT_GUEST_KEY:-} ]] || ht_note "set for a test: HT_GUEST_KEY=$gpass"
+# t2-only-end
+# t2-only: probe
+[[ -z $PROBE ]] || ht_note "set for a test: HT_PROBE=$PROBE"
+# t2-only-end
+# t2-only: source-disks
+[[ ${HT_SOURCE_PREP_KEY:-} != 1 || -n $gpass ]] || { echo "HT_SOURCE_PREP_KEY: $G has no passphrase" >&2; exit 2; }
+((${#SDISKS[@]} == 0)) || { HT_BULK+=('blank-*.qcow2'); ht_note "set for a test: HT_SOURCE_DISKS=$HT_SOURCE_DISKS"; }
+[[ -z ${HT_SOURCE_PREP_KEY:-} ]] || ht_note "set for a test: HT_SOURCE_PREP_KEY=1"
+# t2-only-end
 # A transactional-update guest's own history of slots (docs/design/aeon.md, M5).
 case $G in microos*|aeon*) [[ -n ${HT_SOURCE_PREP+set} ]] || HT_SOURCE_PREP=$HERE/prep/microos-tu.sh ;; esac
 # openSUSE Leap 16: snapper's chain, the old root and a rolled-back default
@@ -608,6 +1039,9 @@ case ${PHASES[0]} in
     verify)  ht_seed decoy.qcow2 rescuer.qcow2 tmp/ ;;
 esac
 ht_begin; mkdir -p "$S"
+# t2-only: source-disks
+for i in "${!SDISKS[@]}"; do [[ -f $R/blank-$i.qcow2 ]] || qemu-img create -q -f qcow2 "$R/blank-$i.qcow2" "${SDISKS[i]}" || ht_die "no blank disk $R/blank-$i.qcow2"; done
+# t2-only-end
 ht_rustic_take "$PLAT"
 # bko-holt as the run starts (bin/'s may be replaced while it runs): the
 # dumps and the load are one build's.
@@ -640,7 +1074,7 @@ rawpart_stage() {
     local mp=$1 want got st nbd p u
     # (No dump, or a broken one: the source phase said so already.)
     [[ -s $R/dumps/src.json ]] || return 0
-    want=$(python3 -I -c "$RAWPARTS_PY" "$R/dumps/src.json" 2>/dev/null) || { say "note: rawpart: dumps/src.json unreadable: no raw partition staged"; return 0; }
+    want=$(python3 -I -c "$RAWPARTS_PY" "$R/dumps/src.json" 2>/dev/null) || { say "note: harness: rawpart: dumps/src.json unreadable: no raw partition staged"; return 0; }
     [[ -n $want ]] || return 0
     want=$(sort <<<"$want")
     st=/run/vm-mount/$(systemd-escape --path "$(realpath "$mp")")
@@ -672,8 +1106,125 @@ rawpart_unstage() {
     if mountpoint -q "$b" 2>/dev/null; then umount "$b" 2>/dev/null || umount -l "$b"; fi
     rm -rf "$RAWDEV" "$RAWSTAGE"
 }
+# The raw volumes' images (crate::qubes::raw_volumes: an LV the dump takes
+# as its bytes, not its files: one holding nothing bko-holt recognises,
+# such as Nobara's read-only nobara_reserve, docs/design/nobara.md G7; a
+# partition table; a type load can't make).  The dump lists each as a
+# backup source of fstype raw, from null, at /.bko-holt/raw/VG/LV.img of
+# the backup's tree, which load lists before it erases anything and writes
+# back to its LV (bko-holt raw-write).  Nothing mounts them, so a backup of
+# the mounted tree alone has none, and load refuses it (exit 4, "the raw
+# images in the backup couldn't be checked").  rawvol_source makes
+# /.bko-holt/raw in the live source's root, their mount point, as a backup
+# of the running machine would.  rawvol_stage MOUNTPOINT copies each LV
+# sparse from vm-mount's read-only mapping of it (its state's "lv VG LV
+# DMNAME" line; a group LVM activated itself, /dev/VG/LV) into RAWVOLSTAGE
+# (R's, HT_BULK) as VG/LV.img, each its dump's size, with its SHA-256
+# beside it (LV.img.sha256, which load checks the image by), refusing one
+# the stage's file system has no room for at the LV's full size; gives the
+# stage's root the mount point's mode, owner, xattrs and times (the
+# backup's node of /.bko-holt/raw is the stage's root, and the restore
+# keeps that directory: only what is under it goes to the LVs); and binds
+# it read-only there.  rawvol_unstage unbinds and removes it, after the
+# backup and before fsmeta's record of the source (which the restored
+# tree, without the images, is held to), and from ht_release after a cut.
+# Exit 1 (a FAIL said) when a dump with raw volumes can't be staged.
+RAWVOLSTAGE=$R/rawvol-stage RAWVOL_MAPPER=/dev/mapper
+# A line each: VG LV SIZE_BYTES PATH ("?" first for one that isn't
+# /dev/VG/LV at /.bko-holt/raw/VG/LV.img, SIZE "?" for one with no size).
+RAWVOLS_PY='import json, sys
+d = json.load(open(sys.argv[1]))
+st = d.get("storage") or {}
+size = {}
+for g in (st.get("lvm") or {}).get("volume_groups") or []:
+    for l in g.get("logical_volumes") or []:
+        size[(g.get("name"), l.get("name"))] = l.get("size_bytes")
+for b in st.get("backup_sources") or []:
+    p, src = str(b.get("path") or ""), str(b.get("source") or "")
+    if b.get("fstype") != "raw" or not p.startswith("/.bko-holt/raw/"):
+        continue
+    w = src[len("/dev/"):].split("/") if src.startswith("/dev/") else []
+    if len(w) != 2 or not all(w) or p != f"/.bko-holt/raw/{w[0]}/{w[1]}.img":
+        print("?", src or "?", "?", p)
+        continue
+    print(w[0], w[1], size.get((w[0], w[1])) or "?", p)'
+# SRC DST: DST (a directory) given SRC's owner, mode, xattrs (ACLs and the
+# SELinux label among them) and atime and mtime.
+RAWVOL_META_PY='import os, sys
+src, dst = sys.argv[1], sys.argv[2]
+st = os.lstat(src)
+os.chown(dst, st.st_uid, st.st_gid)
+os.chmod(dst, st.st_mode & 0o7777)
+for n in os.listxattr(src, follow_symlinks=False):
+    os.setxattr(dst, n, os.getxattr(src, n, follow_symlinks=False), follow_symlinks=False)
+os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)'
+# The raw volumes' mount point in the live source (gkey's guest): made when
+# the dump lists any.  Exit 1 (a FAIL said) when it can't be made.
+rawvol_source() {
+    local n
+    [[ -s $R/dumps/src.json ]] || return 0
+    n=$(python3 -I -c "$RAWVOLS_PY" "$R/dumps/src.json" 2>/dev/null | grep -c .) || n=0
+    [[ $n -gt 0 ]] || return 0
+    sshk "$gkey" 'mkdir -p /.bko-holt/raw' ||
+        { bad "rawvol: make /.bko-holt/raw in the source's root (the $n raw volumes' mount point for the backup)"; return 1; }
+    ok "rawvol: the dump lists $n raw volumes; /.bko-holt/raw made in the source's root, their images' mount point for the backup"
+}
+rawvol_stage() {
+    local mp=$1 want st vg lv bytes path dev dm img sum have free n=0 err
+    # (No dump, or a broken one: the source phase said so already.)
+    [[ -s $R/dumps/src.json ]] || return 0
+    want=$(python3 -I -c "$RAWVOLS_PY" "$R/dumps/src.json" 2>/dev/null) || { say "note: harness: rawvol: dumps/src.json unreadable: no raw volume staged"; return 0; }
+    [[ -n $want ]] || return 0
+    if grep -q '^?' <<<"$want"; then
+        bad "rawvol: a raw volume's source isn't /dev/VG/LV at /.bko-holt/raw/VG/LV.img: $(grep '^?' <<<"$want" | head -n 2 | cut -d' ' -f2,4 | tr '\n' ' ')"; return 1
+    fi
+    st=/run/vm-mount/$(systemd-escape --path "$(realpath "$mp")")
+    [[ -s $st ]] || { bad "rawvol: no vm-mount state for $mp ($st)"; return 1; }
+    [[ -d $mp/.bko-holt/raw ]] || { bad "rawvol: the source's tree has no .bko-holt/raw to bind the images at (rawvol_source makes it)"; return 1; }
+    rm -rf "$RAWVOLSTAGE"; mkdir -p "$RAWVOLSTAGE"; : > "$R/logs/rawvol-stage.txt"
+    while read -r vg lv bytes path; do
+        [[ $bytes =~ ^[0-9]+$ ]] || { bad "rawvol: $vg/$lv: the dump has no size of it"; rawvol_unstage; return 1; }
+        dm=$(awk -v g="$vg" -v l="$lv" '$1 == "lv" && $2 == g && $3 == l { print $4 }' "$st" | tail -n 1)
+        if [[ -n $dm ]]; then
+            dev=$RAWVOL_MAPPER/$dm
+        elif awk -v g="$vg" '$1 == "vg" && $2 == g { f = 1 } END { exit !f }' "$st"; then
+            dev=/dev/$vg/$lv   # (a group LVM activated itself, under its own names)
+        else
+            bad "rawvol: $vg/$lv: vm-mount set up no volume group $vg ($st)"; rawvol_unstage; return 1
+        fi
+        [[ -r $dev ]] || { bad "rawvol: $vg/$lv: no $dev (not active?)"; rawvol_unstage; return 1; }
+        have=$(blockdev --getsize64 "$dev" 2>/dev/null || stat -L -c %s "$dev")
+        [[ $have == "$bytes" ]] || { bad "rawvol: $vg/$lv: $dev holds $have bytes, the dump's LV $bytes"; rawvol_unstage; return 1; }
+        free=$(df -B1 --output=avail "$RAWVOLSTAGE" | tail -n 1 | tr -d ' ')
+        [[ $free =~ ^[0-9]+$ ]] || free=0
+        ((free > bytes)) ||
+            { bad "rawvol: $vg/$lv: $((bytes >> 20)) MiB wouldn't surely fit in $RAWVOLSTAGE ($((free >> 20)) MiB free; run on /bkoscratch: HT_RAM=0)"; rawvol_unstage; return 1; }
+        img=$RAWVOLSTAGE/${path#/.bko-holt/raw/}
+        mkdir -p "${img%/*}"
+        if ! err=$(cp --sparse=always "$dev" "$img" 2>&1); then
+            bad "rawvol: $vg/$lv: copy $dev: $err"; rawvol_unstage; return 1
+        fi
+        sum=$(sha256sum < "$img" | cut -c1-64)
+        [[ ${#sum} == 64 ]] || { bad "rawvol: $vg/$lv: no SHA-256 of $img"; rawvol_unstage; return 1; }
+        echo "$sum  ${img##*/}" > "$img.sha256"
+        echo "$vg/$lv $bytes $sum $dev" >> "$R/logs/rawvol-stage.txt"
+        n=$((n + 1))
+    done <<<"$want"
+    if ! err=$(python3 -I -c "$RAWVOL_META_PY" "$mp/.bko-holt/raw" "$RAWVOLSTAGE" 2>&1); then
+        bad "rawvol: give the stage the mode, owner, xattrs and times of $mp/.bko-holt/raw: $(tail -n 1 <<<"$err")"; rawvol_unstage; return 1
+    fi
+    if ! mount --bind "$RAWVOLSTAGE" "$mp/.bko-holt/raw" || ! mount -o remount,bind,ro,noatime "$mp/.bko-holt/raw"; then
+        bad "rawvol: bind the staged images read-only at $mp/.bko-holt/raw"; rawvol_unstage; return 1
+    fi
+    ok "rawvol: $n raw volumes staged from the source's LVs ($(cut -d' ' -f1 "$R/logs/rawvol-stage.txt" | paste -sd ' ' -); each its dump's size, a .sha256 beside it: $(du -sh "$RAWVOLSTAGE" | cut -f1) on disk) and bound read-only at .bko-holt/raw for the backup"
+}
+rawvol_unstage() {
+    local b=$SRC_MP/.bko-holt/raw
+    if mountpoint -q "$b" 2>/dev/null; then umount "$b" 2>/dev/null || umount -l "$b"; fi
+    rm -rf "$RAWVOLSTAGE"
+}
 HT_MOUNTED=""
-ht_release() { [[ $VARIANT != bs2 ]] || { bs2_repo_release; bs2_rescuer_keep; }; rawpart_unstage; rm -f "$R/img-key" "$R/img-key.pub"; [[ -n $HT_MOUNTED ]] && mountpoint -q "$HT_MOUNTED" && "$T/vm-umount" "$HT_MOUNTED" >/dev/null 2>&1; rmdir "$SRC_MP" "$DST_MP" 2>/dev/null; [[ $VARIANT != bs2 ]] || bs2_dst_release; }
+ht_release() { [[ $VARIANT != bs2 ]] || { bs2_repo_release; bs2_rescuer_keep; }; rawpart_unstage; rawvol_unstage; rm -f "$R/img-key" "$R/img-key.pub"; [[ -n $HT_MOUNTED ]] && mountpoint -q "$HT_MOUNTED" && "$T/vm-umount" "$HT_MOUNTED" >/dev/null 2>&1; rmdir "$SRC_MP" "$DST_MP" 2>/dev/null; [[ $VARIANT != bs2 ]] || bs2_dst_release; }
 
 # ConnectTimeout is SSH_CTO (ht1-lib.sh, 30 s: a rescuer's sshd busy after a
 # big write can take longer than 5 s to answer); vm_wait's polls keep their
@@ -782,16 +1333,54 @@ vm_up() { # IMAGE LOG [vm-run options...] [-- QEMU_ARGS...]
 # (The waits below ask every second, for at least as long as they gave when
 # they asked every 5 s: a guest up in 11 s was seen at 15 then, about 2.5 s
 # lost a boot, and as much a shutdown.)
-vm_wait() { local key=$1 end=$((SECONDS + 600))
-    while ((SECONDS < end)); do TMO=8 sshk "$key" true 2>/dev/null && return 0; sleep 1; done
+# (LOG: a rescue image's console log; once img_dead says why it will never
+# answer, there is nothing to wait for.)
+vm_wait() { local key=$1 log=${2:-} end=$((SECONDS + 600))   # KEY [LOG]
+    while ((SECONDS < end)); do
+        TMO=8 sshk "$key" true 2>/dev/null && return 0
+        [[ -z $log || -z $(img_dead "$log") ]] || return 1
+        sleep 1
+    done
     return 1
+}
+# img_dead LOG: img-boot.py's line when bko-rescue's screen never came up on
+# the image's console: it starts no sshd then.  Nothing for another rescuer.
+img_dead() { grep -a '^img-boot: console-rescue FAIL: ' "$1.vm-run" 2>/dev/null | head -n 1; }
+# What PORT (QEMU's forward of the guest's port 22) says once vm_wait gave
+# up, while the VM is still up: one line for a FAIL.  A connection QEMU closes
+# at once is no guest listening; one that stays silent is a guest (or its
+# network) that doesn't answer; a banner is an sshd that refused the key.
+port_note() {
+    python3 -I - "$1" <<'EOF' 2>/dev/null || echo "port $1: not probed"
+import socket, sys
+p = int(sys.argv[1])
+try:
+    s = socket.create_connection(("127.0.0.1", p), timeout=5)
+except OSError as e:
+    print(f"port {p}: no connection ({e.strerror or e}): QEMU's forward is gone")
+    sys.exit(0)
+s.settimeout(15)
+try:
+    b = s.recv(256)
+except OSError:
+    print(f"port {p}: connected, no SSH banner in 15 s: the guest or its network doesn't answer")
+    sys.exit(0)
+if not b:
+    print(f"port {p}: connected, closed with no banner: nothing in the guest took port 22")
+else:
+    line = b.splitlines()[0].decode("ascii", "replace").strip()[:60]
+    print(f"port {p}: the guest's sshd answered ({line}): SSH with the key failed")
+EOF
 }
 # Reboot the guest over SSH and wait for its next boot (a new boot ID: its
 # SSH answers for a while after `systemctl reboot`, so vm_wait can't tell).
-vm_reboot() { local key=$1 id now
+# CMD, when given, is what reboots it (SteamOS's --reboot-other), its output
+# in LOG.
+vm_reboot() { local key=$1 cmd=${2:-} log=${3:-/dev/null} id now
     id=$(TMO=20 sshk "$key" cat /proc/sys/kernel/random/boot_id) && [[ -n $id ]] || return 1
     # Guix System (Shepherd) has no systemctl: its own reboot.
-    TMO=20 sshk "$key" 'if command -v systemctl >/dev/null; then systemctl reboot; else reboot; fi' >/dev/null 2>&1
+    [[ -n $cmd ]] || cmd='if command -v systemctl >/dev/null; then systemctl reboot; else reboot; fi'
+    TMO=20 sshk "$key" "$cmd" >"$log" 2>&1
     local end=$((SECONDS + 600))
     while ((SECONDS < end)); do
         now=$(TMO=8 sshk "$key" cat /proc/sys/kernel/random/boot_id 2>/dev/null) && [[ -n $now && $now != "$id" ]] && return 0
@@ -852,7 +1441,8 @@ rf_health() {
     ok "health: findmnt --verify's one warning more is the reformat's: / at pass 0 (--reformat /=$rf; logs/restored-findmnt.txt)"
 }
 # Boot state: line 1 systemd's overall state (or the init system's name;
-# Slackware's BSD-style rc and PCLinuxOS's rc.d with their runlevel), then for
+# Debian's sysvinit, Slackware's BSD-style rc and PCLinuxOS's rc.d with their
+# runlevel; "unknown init: ..." for one it doesn't know: bootstate_known), then for
 # Slackware each rc script that is executable (on) whose daemon isn't running,
 # for PCLinuxOS each service its runlevel's rcN.d starts whose daemon isn't
 # running (or, when its daemon isn't known here, with no /var/lock/subsys
@@ -873,6 +1463,16 @@ rf_health() {
 # runlevel, or rc-status shows a service starting) and dinit (while dinitctl
 # list shows one starting, "<<"), and PCLinuxOS (while its rc, or the prcsys
 # it starts the services by, runs).  Each wait logs on stderr.
+# systemd is PID 1's name or executable, not /run/systemd/system alone:
+# KaOS's dinit makes that directory (its rcboot.sh) with no systemctl there,
+# so run kaos1 compared nothing with nothing ("as the source's ()").  Where
+# neither tells (a PID 1 that is only "init"), systemctl decides.  66
+# (Obarun) goes by PID 1's name, 66-scandir, and its `66` command.
+# OpenRC shows a supervise-daemon service up as "[ started 00:00:04 (0) ]"
+# (its uptime and restarts; Nitrux 7's dbus, NetworkManager, elogind ...):
+# started, as a plain "[ started ]" (before: "down" on both sides); and a
+# "Stacked Runlevel: NAME" line (Nitrux's async, stacked on default) is no
+# service: its services count in the runlevel it is stacked on.
 BOOTSTATE='if grep -qs "^DISTRO_NAME_NORMAL=.EasyOS" /etc/DISTRO_SPECS; then
     # EasyOS (BusyBox init): /etc/rc.d/rc[.]services starts each executable
     # /etc/init.d script; until it ends (300 s at most), then the daemons of
@@ -886,12 +1486,36 @@ BOOTSTATE='if grep -qs "^DISTRO_NAME_NORMAL=.EasyOS" /etc/DISTRO_SPECS; then
     for p in sshd-backshot1:sshd network-manager:NetworkManager; do
         [ -x "/etc/init.d/${p%%:*}" ] || continue; pidof "${p#*:}" >/dev/null || echo "down ${p%%:*}"
     done | sort
-elif [ -d /run/systemd/system ]; then
+elif [ -d /run/systemd/system ] && { p=$(cat /proc/1/comm 2>/dev/null); [ "$p" = systemd ] || p=$(readlink /proc/1/exe 2>/dev/null) || p=
+        case ${p##*/} in systemd|"systemd (deleted)") ;; ""|init|"init (deleted)") command -v systemctl >/dev/null ;; *) false ;; esac; }; then
     timeout 300 systemctl is-system-running --wait; systemctl --failed --no-legend --plain | awk "{print \$1}" | sort
+elif [ "$(cat /proc/1/comm 2>/dev/null)" = 66-scandir ] && command -v 66 >/dev/null; then
+    # 66 (Obarun): each service `66 status` lists as enabled, with the Status
+    # line of its own `66 status NAME` ("enabled, up (pid N) ...", "enabled,
+    # done ..."), each call bounded; while one is starting, stopping,
+    # finishing or restarting (or one does not answer), wait (300 s at most);
+    # then "down NAME" for each neither up nor done.  The login shell of root
+    # is zsh there: no unquoted variable is split and no pattern globs.
+    s66() { timeout 10 66 status 2>/dev/null | awk "{ gsub(/\033\[[0-9;]*m/, \"\") } /^[|\`]-[^ ]+ \(pid=.*state=Enabled/ { sub(/^[|\`]-/, \"\"); sub(/ .*\$/, \"\"); print }" |
+        while read -r n; do echo "$n $(timeout 10 66 status "$n" 2>/dev/null | awk "{ gsub(/\033\[[0-9;]*m/, \"\") } sub(/^Status *: */, \"\") { print; exit }")"; done; }
+    echo 66
+    t=$(date +%s) i=0; while [ $i -lt 300 ] && s66 | awk "{ sub(/^[^ ]+ ?/, \"\") } /^\$|(^|[^a-z])(starting|stopping|finishing|restarting)([^a-z]|\$)/ { f = 1 } END { exit !f }"; do sleep 2; i=$(($(date +%s) - t)); done; [ $i = 0 ] || echo "bootstate: waited ${i} s for 66" >&2
+    s66 | awk "!/^[^ ]+ enabled, (up \(pid [0-9]+\)|done)( |\$)/ {print \"down \" \$1}" | sort
+elif [ "$(cat /proc/1/comm 2>/dev/null)" = runit ]; then
+    # runit (Void, Peppermint): a service is up once `sv status` has had it
+    # in "run" for 10 s; one that keeps dying is started again each second
+    # and never is.  Wait until each has been in its state for 10 s, up or
+    # not (60 s at most), then "down NAME" for each that is not up.  (Not its
+    # log service, after the ";".)
+    rsv() { for d in /var/service/* /etc/service/* /run/runit/service/*; do [ ! -d "$d" ] || echo "${d##*/} $(sv status "$d" 2>&1 | sed "s/;.*//;q")"; done |
+        awk "{ t = 0; for (i = 3; i <= NF; i++) if (\$i ~ /^[0-9]+s,?\$/) t = \$i + 0 } t < 10 { print \"new \" \$1 } \$2 != \"run:\" || t < 10 { print \"down \" \$1 }" | sort -u; }
+    echo runit
+    t=$(date +%s) i=0; while [ $i -lt 60 ] && rsv | grep -q "^new "; do sleep 2; i=$(($(date +%s) - t)); done; [ $i = 0 ] || echo "bootstate: waited ${i} s for runit" >&2
+    rsv | sed -n "/^down /p"
 elif command -v rc-status >/dev/null; then
     echo openrc
     i=0; while [ $i -lt 300 ] && { grep -qsxE "openrc|rc" /proc/[0-9]*/comm || rc-status -a 2>/dev/null | grep -q "\[ *starting"; }; do sleep 1; i=$((i + 1)); done; [ $i = 0 ] || echo "bootstate: waited ${i} s for openrc" >&2
-    { rc-status -a | awk "/^Runlevel: / {lv=\$2; next} /^Dynamic Runlevel: / {lv=\$3; next} (lv == \"sysinit\" || lv == \"boot\" || lv == \"default\" || lv == \"needed/wanted\") && !/\\[ *started *\\]/ {print \"down \" \$1}"
+    { rc-status -a | awk "/^Runlevel: / {lv=\$2; next} /^Dynamic Runlevel: / {lv=\$3; next} /^Stacked Runlevel: / {next} (lv == \"sysinit\" || lv == \"boot\" || lv == \"default\" || lv == \"needed/wanted\") && !/\\[ *started( [^]]*)?\\]/ {print \"down \" \$1}"
       rc-status --crashed | sed "s/^/crashed /"; } | sort
 elif command -v dinitctl >/dev/null; then
     echo dinit
@@ -927,8 +1551,20 @@ elif [ -f /etc/rc.d/rc.M ] && [ -f /etc/slackware-version ]; then
     for p in rc.sshd:sshd rc.syslog:syslogd rc.crond:crond rc.atd:atd rc.acpid:acpid rc.udev:udevd rc.elogind:elogind-daemon rc.messagebus:dbus-daemon rc.inet1:dhcpcd rc.ntpd:ntpd rc.cups:cupsd; do
         [ -x "/etc/rc.d/${p%%:*}" ] || continue; pgrep -x "${p#*:}" >/dev/null || echo "down ${p%%:*}"
     done | sort
+elif [ -d /etc/rcS.d ] && command -v runlevel >/dev/null; then
+    # sysvinit with rc (MX): it keeps no record of its services, so each
+    # script the runlevel starts is asked, once rc is done, by its own status
+    # action: "down NAME" for one that does not say 0 (one with no such action
+    # never does, on the source and on the restored machine alike).  Until
+    # two rounds 10 s apart say the same (60 s at most).
+    i=0; while [ $i -lt 300 ] && { runlevel | grep -q unknown || ps -e -o args= | grep -q "^/bin/sh /etc/init\.d/rc "; }; do sleep 1; i=$((i + 1)); done; [ $i = 0 ] || echo "bootstate: waited ${i} s for rc" >&2
+    rl=$(runlevel | cut -d " " -f 2)
+    echo "sysv-rc runlevel $rl"
+    sysv() { for s in /etc/rcS.d/S* /etc/rc"$rl".d/S*; do [ -x "$s" ] || continue; n=${s##*/S??}; timeout 20 "/etc/init.d/$n" status >/dev/null 2>&1 </dev/null || echo "down $n"; done | sort -u; }
+    a=$(sysv) i=0; while [ $i -lt 6 ]; do sleep 10; b=$(sysv); [ "$b" != "$a" ] || break; a=$b i=$((i + 1)); done
+    [ -z "$a" ] || echo "$a"
 else
-    echo "unknown init"
+    echo "unknown init: $(cat /proc/1/comm 2>/dev/null) ($(readlink /proc/1/exe 2>/dev/null))"
 fi'
 # FLAKY_UNITS (space-separated): units known to fail on some boots of this
 # guest and not others, whatever the restore did: left out of its boot
@@ -949,6 +1585,13 @@ case $G in
     # source's boot never did (run t2h-20261122T2116-b591: the source up at
     # 23:57 UTC, the restored disk at 00:02, "degraded shadow.service").
     endeavouros*) FLAKY_UNITS="shadow.service" ;;
+    # Debian's runit starts all services at once, and the run scripts of these
+    # five begin with `sv start dbus || exit 170`: one that comes before
+    # dbus's own supervisor is there gives up for that boot (finish-exec:
+    # `sv d`).  Seen in two of six boots of the stock guest (2026-12-23):
+    # bluetooth and lightdm down in one, network-manager in the other
+    # ("invoke-run: ERROR 170 in network-manager"), which then has no SSH.
+    peppermint*) FLAKY_UNITS="avahi-daemon bluetooth elogind lightdm network-manager" ;;
 esac
 # TrueNAS (docs/design/truenas.md): its middleware wants more than vm-run's
 # 2 GiB, so the source's and the restored boots get 4 GiB (the spec's T6;
@@ -960,7 +1603,7 @@ bootstate() {
     local o; o=$(sshk "$1" "$BOOTSTATE")
     [[ -n $FLAKY_UNITS ]] || { printf '%s\n' "$o"; return; }
     { echo "== $(date -u +%FT%TZ)"; printf '%s\n' "$o"; } >> "$R/logs/bootstate-raw.txt"
-    printf '%s\n' "$o" | awk -v f=" $FLAKY_UNITS " 'NR == 1 { first = $0; next } index(f, " " $1 " ") { d = 1; next } { rest[++n] = $0 }
+    printf '%s\n' "$o" | awk -v f=" $FLAKY_UNITS " 'NR == 1 { first = $0; next } index(f, " " $NF " ") { d = 1; next } { rest[++n] = $0 }
         END { if (first == "degraded" && n == 0 && d) first = "running"; print first; for (i = 1; i <= n; i++) print rest[i] }'
 }
 # bootstate_same SOURCE RESTORED (two bootstate files): the restored boot
@@ -972,21 +1615,51 @@ bootstate_same() {
     local s r; s=$(head -1 "$1"); r=$(head -1 "$2")
     [[ $s == "$r" || ($s == degraded && $r == running) ]] && [[ -z $(comm -13 <(tail -n +2 "$1") <(tail -n +2 "$2")) ]]
 }
+# bootstate_known FILE (a source's bootstate file, of its default boot or of
+# another slot's): it says something, and of an init system BOOTSTATE knows;
+# else a harness FAIL that names it: held to itself it was a PASS on every
+# runit and sysvinit guest (script audit, issue 27).  A restored machine's
+# alone is a difference, bootstate_same's.
+bootstate_known() {
+    local s; s=$(head -1 "$1" 2>/dev/null)
+    case $s in
+        "unknown init"*) harness "the source's boot state: $s: ht1.sh's BOOTSTATE has no branch for this init system" ;;
+        "") harness "the source's boot state: no answer (logs/${1##*/})" ;;
+        *) return 0 ;;
+    esac
+    return 1
+}
 # GRUB's core image names its prefix by (lvmid/VG-UUID/LV-UUID) when
 # /boot/grub is on an LV (Gentoo: grub-install re-embeds it on load).  One
 # EMBED line per EFI binary on a mounted vfat file system per id it embeds,
 # then GRUBLV: the VG and LV UUIDs of the LV holding /boot/grub (none: "-"),
-# and its VG/LV name.
+# and its VG/LV name.  Its last line, GRUBLV's, says the record is whole.
 LVMID='for m in $(findmnt -rn -t vfat -o TARGET); do find "$m" -xdev -type f -iname "*.efi"; done | sort -u | while read -r f; do
     for id in $(grep -a -o "lvmid/[0-9A-Za-z-]*/[0-9A-Za-z-]*" "$f" | sort -u); do echo "EMBED $f $id"; done
 done
 d=$(findmnt -n -o SOURCE --target /boot/grub 2>/dev/null)
 l=$(lvs --noheadings -o vg_uuid,lv_uuid,vg_name,lv_name "$d" 2>/dev/null | awk "NF == 4 {print \"lvmid/\" \$1 \"/\" \$2 \" \" \$3 \"/\" \$4}")
 echo "GRUBLV ${l:--}"'
-lvmid_check() {  # the restored guest's: every embedded lvmid is /boot/grub's LV
+# The checks that go by a record of the source's and one of the restored
+# guest's: one that isn't whole (an ssh that got no answer, or was cut) says
+# nothing of what the guest has, so it isn't one with nothing to check.
+# (A source's from before 2026-12-24, in a K's or by hand: rerun its source phase.)
+record_whole() {  # WHAT LAST FILE: FILE (logs/FILE) has its LAST line (an ERE of it); else a harness FAIL
+    grep -qE "^($2)\$" "$R/logs/$3" 2>/dev/null && return 0
+    harness "$1: not checked: no whole answer from the ${3%%-*} system (logs/$3: $(tail -n 1 "$R/logs/$3" 2>/dev/null | grep . || echo nothing))"; return 1
+}
+lvmid_check() {  # the restored guest's: every embedded lvmid is /boot/grub's LV, and none of the source's is lost
     sshk "$1" "$LVMID" > "$R/logs/restored-lvmid.txt" 2>&1
-    grep -q '^EMBED ' "$R/logs/restored-lvmid.txt" || return 0
+    record_whole "GRUB's embedded lvmid" 'GRUBLV .+' source-lvmid.txt || return 0
+    record_whole "GRUB's embedded lvmid" 'GRUBLV .+' restored-lvmid.txt || return 0
     local want got bad
+    if ! grep -q '^EMBED ' "$R/logs/restored-lvmid.txt"; then
+        # (Neither has one: /boot/grub is on no LV, or GRUB finds it another way.)
+        got=$(awk '/^EMBED / {print $2}' "$R/logs/source-lvmid.txt" | sort -u | tr '\n' ' ')
+        [[ -z $got ]] ||
+            bad "GRUB's embedded lvmid: the source has one in $got, the restored system in no EFI binary on a mounted ESP (logs/source-lvmid.txt, restored-lvmid.txt)"
+        return 0
+    fi
     want=$(awk '/^GRUBLV / {print $2}' "$R/logs/restored-lvmid.txt")
     got=$(awk '/^EMBED / {print $3}' "$R/logs/restored-lvmid.txt" | sort -u)
     bad=$(awk -v w="$want" '/^EMBED / && $3 != w {print $2 " " $3}' "$R/logs/restored-lvmid.txt")
@@ -1002,7 +1675,9 @@ lvmid_check() {  # the restored guest's: every embedded lvmid is /boot/grub's LV
 # passphrase (gpass, on stdin) each open the volume; then whether the
 # initramfs asked at the console (it shouldn't: the key file opened it).
 # The restored system must have every "ok" line the source has.
+# (Its line "end": the record is whole.)
 KEYFILES='umask 077; cat > /run/ht1-pass
+[ -e /etc/crypttab ] || { rm -f /run/ht1-pass; echo end; exit 0; }
 while read -r n d k o <&3; do
     case $n in ""|\#*) continue ;; esac
     case $k in ""|none|-|/dev/*) continue ;; esac
@@ -1011,7 +1686,7 @@ while read -r n d k o <&3; do
     if cryptsetup open --test-passphrase --key-file "$k" "$d" 2>/dev/null; then echo "ok $n: key file $k opens it"; else echo "FAIL $n: key file $k"; fi
     if [ ! -s /run/ht1-pass ]; then :; elif cryptsetup open --test-passphrase --key-file /run/ht1-pass "$d" 2>/dev/null; then echo "ok $n: the passphrase opens it"; else echo "FAIL $n: the passphrase"; fi
 done 3< /etc/crypttab
-rm -f /run/ht1-pass'
+rm -f /run/ht1-pass; echo end'
 keyfiles_record() {  # keyfiles_record source|restored KEY SERIAL-LOG
     local f=$R/logs/$1-keyfiles.txt
     if [[ -n $gpass && $gpass != */luks-keyfile ]]; then sshk "$2" "$KEYFILES" < "$gpass" > "$f" 2>&1; else sshk "$2" "$KEYFILES" < /dev/null > "$f" 2>&1; fi
@@ -1020,12 +1695,67 @@ keyfiles_record() {  # keyfiles_record source|restored KEY SERIAL-LOG
 }
 keyfiles_check() {  # the restored guest's, against the source's
     keyfiles_record restored "$1" "$R/logs/restored-serial.log"
-    grep -q '^ok ' "$R/logs/source-keyfiles.txt" 2>/dev/null || return 0
+    record_whole "crypttab's key files" end source-keyfiles.txt || return 0
+    grep -q '^ok ' "$R/logs/source-keyfiles.txt" || return 0
+    record_whole "crypttab's key files" end restored-keyfiles.txt || return 0
     local lost; lost=$(comm -23 <(grep '^ok ' "$R/logs/source-keyfiles.txt" | sort) <(grep '^ok ' "$R/logs/restored-keyfiles.txt" | sort))
     if [[ -z $lost ]]; then
         ok "crypttab's key files as on the source: $(grep '^ok ' "$R/logs/restored-keyfiles.txt" | sed 's/^ok //' | tr '\n' ';' | sed 's/;$//; s/;/; /g')"
     else
-        bad "crypttab's key files: $(echo "$lost" | sed 's/^ok //' | tr '\n' ';' | sed 's/;$//; s/;/; /g') on the source, not on the restored system ($(grep -v '^ok ' "$R/logs/restored-keyfiles.txt" | tr '\n' ' '))"
+        bad "crypttab's key files: $(echo "$lost" | sed 's/^ok //' | tr '\n' ';' | sed 's/;$//; s/;/; /g') on the source, not on the restored system ($(grep -vE '^(ok |end$)' "$R/logs/restored-keyfiles.txt" | tr '\n' ' '))"
+    fi
+}
+# Parrot OS 7 (parrot7: Calamares's LUKS1 with /boot inside, GRUB
+# cryptodisk, /crypto_keyfile.bin in the initramfs; docs/design/parrot.md,
+# "bko-holt support").  What HoltTest must show there that no other check
+# does (KEYFILES has the key file and the passphrase opening the volume and
+# the initramfs asking nothing; the dumps the LUKS1 header, its two slots
+# and their first one's iterations; fsmeta the key file's bytes and mode,
+# the initrds' mode, /boot's C flag, fstab, crypttab, /etc/default/grub,
+# grub.d/grub.cfg and lightdm.conf): PARROT_BOOT (parrot-boot.sh, its lines) records which slot each
+# key opens and every slot's iterations, each initrd's key file and
+# crypttab, /boot's flags (fsmeta's judge lets btrfs's m go) and its
+# compression property, the cryptomount -u GRUB's image embeds (load's
+# grub-install writes it again) and the ESP's EFI/ directories;
+# parrot_record adds the serial console's GRUB and initramfs prompts and
+# the NVRAM entry the guest booted through (NVBOOT: the restored disk boots
+# from a copy of the source's store, so the source's entry must still find
+# GRUB on the restored ESP).
+# parrot_check holds the restored disk's record to the source's (judge.py
+# parrot): a DIFF fails; a KNOWN line (load's key slots numbered 1 and 2
+# where the source's are 0 and 1, and the key file's slot at load's own
+# benchmarked cost) passes, printed as a note for the user to decide at the
+# fsmeta/judge review.
+parrot=0; case $G in parrot*) parrot=1 ;; esac
+PARROT_BOOT=$(<"$HERE/parrot-boot.sh")
+parrot_record() {  # parrot_record source|restored KEY SERIAL-LOG
+    ((parrot)) || return 0
+    local f=$R/logs/$1-parrot.txt
+    if [[ -n $gpass && $gpass != */luks-keyfile ]]; then sshk "$2" "$PARROT_BOOT" < "$gpass" > "$f" 2>&1; else sshk "$2" "$PARROT_BOOT" < /dev/null > "$f" 2>&1; fi
+    { echo "grub-prompts $(grep -aci 'enter passphrase for' "$3")"; echo "initramfs-prompts $(grep -aci 'please unlock disk' "$3")"
+      printf 'nvram '; sshk "$2" "$NVBOOT" 2>&1 | head -1; } >> "$f"
+}
+parrot_check() {  # the restored guest's, against the source's
+    ((parrot)) || return 0
+    parrot_record restored "$1" "$R/logs/restored-serial.log"
+    local out rc l
+    out=$(python3 "$HERE/judge.py" parrot "$R/logs/source-parrot.txt" "$R/logs/restored-parrot.txt" 2>&1); rc=$?
+    printf '%s\n' "$out" > "$R/logs/judge-parrot.txt"
+    while IFS= read -r l; do say "note: $G: ${l#KNOWN } (KNOWN: a difference load makes by design, approved pending: the user decides at the fsmeta/judge review; logs/judge-parrot.txt)"; done < <(grep '^KNOWN ' <<<"$out")
+    if ((rc == 0)); then
+        ok "$G: $(tail -n 1 <<<"$out")"
+    else
+        bad "$G: $(grep '^DIFF ' <<<"$out" | sed 's/^DIFF //' | head -n 5 | tr '\n' ';' | sed 's/;$//; s/;/; /g') (logs/judge-parrot.txt)"
+    fi
+}
+# Parrot with HT_NVRAM=1: load's own NVRAM entry (made with the source's
+# label, for the ID the source's entry has) in the rescuer's NVRAM.
+parrot_nvram_check() {
+    ((parrot)) && [[ ${HT_NVRAM:-} == 1 ]] || return 0
+    if grep -qiE '^Boot[0-9A-F]{4}\*? Parrot[[:space:]].*EFI.Parrot.grubx64\.efi' "$R/logs/rescuer-nvram.txt"; then
+        ok "$G: load made NVRAM's Parrot entry for \\EFI\\Parrot\\grubx64.efi (HT_NVRAM=1, logs/rescuer-nvram.txt)"
+    else
+        bad "$G: no NVRAM entry Parrot for \\EFI\\Parrot\\grubx64.efi after load (HT_NVRAM=1, logs/rescuer-nvram.txt)"
     fi
 }
 # A guest whose vm-run-options enroll a MOK (--mok: AnduinOS's GRUB, signed
@@ -1038,7 +1768,7 @@ mok=0; [[ " ${fw[*]} " == *" --mok "* ]] && mok=1
 # its own; docs/design/leap16.md, L5) must boot under Secure Boot too, the
 # source and the restored disk alike: sb_check wants "SecureBoot enabled".
 sbreq=0; case $G in leap16*) [[ $uefi == 1 && " ${fw[*]} " != *" --no-secure-boot "* ]] && sbreq=1 ;; esac
-MOKCERT=$W/vms/$G/$G-mok.der
+MOKCERT=$GD/$G-mok.der
 SBSTATE='mokutil --sb-state 2>&1; [ -f /var/lib/shim-signed/mok/MOK.der ] && mokutil --test-key /var/lib/shim-signed/mok/MOK.der 2>&1; true'
 # BackShot2's tier 2 (ht1-bs2.sh's bs2_setup) boots every guest, a --mok one
 # too, with --no-secure-boot (the firmware without Secure Boot): there the
@@ -1067,45 +1797,67 @@ sb_check() {  # the restored guest's Secure Boot state, against the source's
 # SELinux (docs/design/leap16.md, L5): a label the restore wrote wrongly, or
 # one the boot stage made, shows only as a denial.  SELINUX_STATE prints
 # getenforce's word, "relabel pending FILE" for a relabel left for the next
-# boot, and "avc N KEY" for each kind of AVC denial since boot (KEY: the
+# boot, "avc N KEY" for each kind of AVC denial since boot (KEY: the
 # permissions, comm, name, scontext, tcontext, tclass and permissive; pids,
-# inodes and devices left out), from auditd's log when it runs, else the
-# journal.  leap16 must come up Enforcing with no relabel pending and no
-# denial beyond SELINUX_KNOWN; tumbleweed, fedora* and rocky* get the same
-# line as a note, no FAIL, until each has passed with it once.  Other
-# guests: nothing.
-selinux=none; case $G in leap16*) selinux=check ;; tumbleweed*|fedora*|rocky*) selinux=note ;; esac
+# inodes and devices left out), then "end".  Two logs, N the larger count:
+# auditd's when it runs (--input-logs: ausearch reads its stdin otherwise,
+# under ssh, and finds nothing) and the journal, which has what came before
+# auditd started.
+# A guest under `check` must come up Enforcing, with no relabel pending and no
+# kind of denial (selinux_kinds) that its source's own boot lacked, beyond
+# SELINUX_KNOWN; `note` is the same line with no FAIL, for a guest that no
+# run or trial boot has shown to pass: fedora44-arm64 (no farm host but the
+# arm64 one has it) and nobara* (its kernels lack SELinux, and the image has
+# an /.autorelabel of its own).  Other guests: nothing (microos* and aeon*:
+# ht1-tu.sh's own).
+selinux=none
+case $G in
+    fedora44-arm64*|nobara*) selinux=note ;;
+    leap16*|tumbleweed*|fedora*|rocky*|ultramarine*|kinoite*) selinux=check ;;
+esac
 # Denials expected on a restored boot: "ERE<TAB>reason", matched against KEY.
 SELINUX_KNOWN=()
-SELINUX_STATE='command -v getenforce >/dev/null 2>&1 || { echo "selinux none"; exit 0; }
+SELINUX_STATE='command -v getenforce >/dev/null 2>&1 || { echo "selinux none"; echo end; exit 0; }
 echo "selinux $(getenforce 2>/dev/null)"
 for f in /.autorelabel /etc/selinux/.autorelabel; do [ -e "$f" ] && echo "relabel pending $f"; done
-if command -v ausearch >/dev/null 2>&1 && systemctl -q is-active auditd 2>/dev/null; then l=auditd; else l=journal; fi
-echo "avc-log $l"
-{ if [ $l = auditd ]; then ausearch -m AVC,USER_AVC -ts boot -r 2>/dev/null; else journalctl -b -o cat 2>/dev/null; fi; } |
+a=; if command -v ausearch >/dev/null 2>&1 && systemctl -q is-active auditd 2>/dev/null; then a=auditd+; fi
+echo "avc-log ${a}journal"
+{ [ -z "$a" ] || ausearch --input-logs -m AVC,USER_AVC -ts boot -r 2>/dev/null </dev/null | sed "s/^/auditd /"; journalctl -b -o cat 2>/dev/null | sed "s/^/journal /"; } |
     grep "avc: *denied" | awk "{ k = \$0; sub(/.*denied *\\{ */, \"\", k); sub(/ *\\}.*/, \"\", k); k = \"{ \" k \" }\"
-        for (i = 1; i <= NF; i++) if (\$i ~ /^(comm|name|scontext|tcontext|tclass|permissive)=/) k = k \" \" \$i; print k }" |
-    sort | uniq -c | awk "{ n = \$1; \$1 = \"\"; print \"avc \" n \$0 }"
-true'
+        for (i = 2; i <= NF; i++) if (\$i ~ /^(comm|name|scontext|tcontext|tclass|permissive)=/) k = k \" \" \$i
+        c = ++n[\$1 k]; if (c > m[k]) m[k] = c } END { for (k in m) print \"avc \" m[k] \" \" k }" | sort -k 3
+echo end'
 selinux_record() {  # WHO KEY
     [[ $selinux != none ]] || return 0
     sshk "$2" "$SELINUX_STATE" > "$R/logs/$1-selinux.txt" 2>&1
 }
+# The kinds of denial in FILE (SELINUX_STATE's output), one a line, sorted: its
+# KEYs less name= (a temporary file's is another each boot; a wrong label shows
+# in tcontext) and the MCS categories a sandbox draws.
+selinux_kinds() { sed -nE 's/^avc [0-9]+ //p' "$1" 2>/dev/null | sed -E 's/ name=[^ ]*//; s/:c[0-9]+([.,]c[0-9]+)*( |$)/\2/g' | sort -u; }
 selinux_check() {  # KEY: the restored guest's SELinux mode, relabel and denials
     [[ $selinux != none ]] || return 0
     selinux_record restored "$1"
-    local f=$R/logs/restored-selinux.txt s=$R/logs/source-selinux.txt mode n k e known line unk=() why=()
-    mode=$(sed -n 's/^selinux //p' "$f")
-    while read -r _ _ k; do
+    local f=$R/logs/restored-selinux.txt s=$R/logs/source-selinux.txt mode smode n k e known line x unk=() why=()
+    for x in "$s" "$f"; do
+        grep -qx end "$x" 2>/dev/null && continue
+        line="SELinux on the restored guest: no whole answer in logs/${x##*/}"
+        if [[ $selinux == note ]]; then say "note: $line"; else harness "$line"; fi
+        return 0
+    done
+    mode=$(sed -n 's/^selinux //p' "$f") smode=$(sed -n 's/^selinux //p' "$s")
+    while read -r k; do
         known=""
         for e in ${SELINUX_KNOWN[@]+"${SELINUX_KNOWN[@]}"}; do [[ $k =~ ${e%%$'\t'*} ]] && { known=${e#*$'\t'}; break; }; done
         if [[ -n $known ]]; then why+=("$known"); else unk+=("$k"); fi
-    done < <(grep '^avc ' "$f")
+    done < <(comm -13 <(selinux_kinds "$s") <(selinux_kinds "$f"))
     n=$(awk '/^avc / {s += $2} END {print s + 0}' "$f")
-    line="SELinux on the restored guest: ${mode:-no answer}, $n AVC denial(s) since boot (in $(sed -n 's/^avc-log //p' "$f")), ${#unk[@]} kind(s) beyond the known list${why:+ (known: ${why[*]})}, $(grep -q '^relabel pending' "$f" && grep '^relabel pending' "$f" | tr '\n' ' ' || echo "no relabel pending"); the source's: $(sed -n 's/^selinux //p' "$s" 2>/dev/null), $(awk '/^avc / {s += $2} END {print s + 0}' "$s" 2>/dev/null) denial(s) (logs/restored-selinux.txt)"
+    line="SELinux on the restored guest: $mode, $n AVC denial(s) since boot (in $(sed -n 's/^avc-log //p' "$f")), ${#unk[@]} kind(s) the source's boot had not${why:+ (known: ${why[*]})}, $(grep -q '^relabel pending' "$f" && grep '^relabel pending' "$f" | tr '\n' ' ' || echo "no relabel pending"); the source's: $smode, $(awk '/^avc / {s += $2} END {print s + 0}' "$s") denial(s) (logs/restored-selinux.txt)"
     if [[ $selinux == note ]]; then say "note: $line"; return 0; fi
     if [[ $mode == Enforcing && ${#unk[@]} == 0 ]] && ! grep -q '^relabel pending' "$f"; then
         ok "$line"
+    elif [[ $smode != Enforcing ]]; then
+        harness "$line: the source isn't Enforcing itself"
     else
         bad "$line${unk:+: ${unk[*]:0:3}}"
     fi
@@ -1370,8 +2122,9 @@ pclos_boot_check() {  # KEY: the restored guest booted a remade nash image of /'
 # level, its ro property and `btrfs filesystem du` total, exclusive and set
 # shared bytes where a mount reaches it ("unmounted" where none does).  load
 # makes each a snapshot of its origin and restores it with --clone-from, so
-# its extents stay shared (docs/design/btrfs-snapshots.md).
-SNAPS='command -v btrfs >/dev/null || exit 0
+# its extents stay shared (docs/design/btrfs-snapshots.md).  Its last line,
+# "end", says the record is whole.
+SNAPS='command -v btrfs >/dev/null || { echo end; exit 0; }
 M=$(findmnt -rn -t btrfs -o UUID,TARGET,FSROOT | sort -u)
 for u in $(echo "$M" | cut -d" " -f1 | sort -u); do
     m=$(echo "$M" | awk -v u="$u" "\$1 == u {print \$2; exit}")
@@ -1403,7 +2156,8 @@ EOF
             echo "SNAP $p unmounted"
         fi
     done
-done'
+done
+echo end'
 # Tiny Hat (docs/design/tinyhat.md, "Tests": HoltTest1 1Obscure, TH6;
 # tinyhat64): / is an overlay of TINYHAT's squashfs and THDATA's upper, so
 # the restore's proof is what the system shows, not what a root holds.
@@ -1780,7 +2534,7 @@ easyos_source() {  # the source's record, held to easyos_check
     else
         bad "EasyOS, source: $(tr '\n' ';' <<<"$why" | sed 's/;$//; s/;/; /g') (logs/source-easyos.txt)"
     fi
-    [[ -n $(eo_val "$R/logs/source-easyos.txt" whiteout) ]] || say "note: EasyOS: no overlay marks (prep/easyos-overlay.sh didn't run): the whiteout and opaque directory aren't checked"
+    [[ -n $(eo_val "$R/logs/source-easyos.txt" whiteout) ]] || say "note: harness: EasyOS: no overlay marks (prep/easyos-overlay.sh didn't run): the whiteout and opaque directory aren't checked"
 }
 easyos_compare() {  # WHO: logs/WHO-easyos.txt against the source's and easyos_check
     ((easyos)) || return 0
@@ -1883,8 +2637,10 @@ PY
 # not counting its initramfs images: the boot stage rebuilds the origin's, so
 # the snapshot's own copies are its alone (anduinos2's 87 MiB, run a5-1).
 snaps_check() {
-    grep -q '^SNAP ' "$R/logs/source-snaps.txt" 2>/dev/null || return 0
+    record_whole "btrfs read-only snapshots" end source-snaps.txt || return 0
+    grep -q '^SNAP ' "$R/logs/source-snaps.txt" || return 0
     TMO=1800 sshk "$1" "$SNAPS" > "$R/logs/restored-snaps.txt" 2>&1
+    record_whole "btrfs read-only snapshots" end restored-snaps.txt || return 0
     local out rc=0
     # HT_REFORMAT: a snapshot of a btrfs made another type isn't restored
     # (docs/design/reformat.md); one that is still there is judged as ever.
@@ -1952,7 +2708,12 @@ PY
 }
 snapmgr_record() {  # WHO KEY
     sshk "$2" "$SNAPMGR" > "$R/logs/$1-snapmgr.txt" 2>&1
-    [[ -s $R/logs/$1-snapmgr.txt ]] || { rm -f "$R/logs/$1-snapmgr.txt"; return 0; }
+    if [[ ! -s $R/logs/$1-snapmgr.txt ]]; then
+        rm -f "$R/logs/$1-snapmgr.txt"
+        [[ $1 != restored || ! -s $R/logs/source-snapmgr.txt ]] ||
+            say "note: harness: the snapshot manager's CLI said nothing on the restored system, as if it weren't there; it did on the source (logs/source-snapmgr.txt)"
+        return 0
+    fi
     [[ $1 == restored ]] || return 0
     local sum; sum=$(snapmgr_summary "$R/logs/restored-snapmgr.txt")
     say "note: the snapshot manager after the restore (recorded, not judged; logs/restored-snapmgr.txt, source-snapmgr.txt): $sum"
@@ -2012,6 +2773,109 @@ done
 [ "$n" = 1 ] || { echo "$n BLS entries lead to a deployment other than the booted $b" >&2; exit 1; }
 grub2-editenv /boot/grub2/grubenv set default="$id" && echo "$id"'
 OSTREE_UNSET='grub2-editenv /boot/grub2/grubenv unset default'
+# t2-only: kylin
+# openKylin (docs/design/openkylin.md "HoltTest guest": both guests,
+# openkylin and openkylin-custom, whose /boot is the second partition too,
+# the openkylin* glob below) boots Debian's GRUB
+# from (,gpt2)/grub: grub-editenv, /boot/grub/grubenv (there, empty, from
+# the install), and a grub.cfg (ostree's, in /boot/loader, linked from
+# /boot/grub) made by grub-mkconfig, whose header boots next_entry once and
+# empties it, and whose 41_custom sources /boot/grub/custom.cfg last.  Its
+# 15_ostree (kylin's grub2-generate) writes one plain entry, the default
+# deployment's; the other deployment has only "Factory Restore", in the
+# submenu "System Restore Mode", whose factory-restore argument has kylin's
+# initramfs (systemkybackup) ask y/n on Plymouth and then wipe the system
+# back to the factory deployment.  So no grub.cfg entry boots it plainly
+# (oky1: next_entry 3, the Factory Restore entry counted as top-level, was
+# no top-level entry, and GRUB booted the default).  OSTREE_OTHER there
+# writes custom.cfg with one entry, --id bko-ht1-rollback: the body of the
+# grub.cfg entry whose ostree= leads to the deployment other than the
+# booted one (a plain one if there is, else the restore one), less
+# kybackup's mode arguments (backup, restore, restore-retain-userdata,
+# rollback-backup, factory-restore, ostree-factory-restore), refused if its
+# linux line still has "backup" or "restore" in it (system-layer's test);
+# then sets next_entry to that ID.  It refuses an existing custom.cfg, no
+# grubenv, or one with a next_entry.  OSTREE_UNSET deletes custom.cfg (only
+# ht1.sh's) and takes the emptied next_entry out again, which leaves
+# grubenv byte for byte as it was; KYLIN_GRUBENV (grubenv's sha256 and
+# custom.cfg's absence) is ostree_source's proof.  (A t2-only block, which
+# keys no HoltTest cell.)
+case $G in
+openkylin*)
+OSTREE_OTHER='g=/boot/grub; u=$g/custom.cfg; id=bko-ht1-rollback; set -f
+b=$(readlink -f "$(tr " " "\n" </proc/cmdline | sed -n "s/^ostree=//p")")
+[ -f "$g/grub.cfg" ] || { echo "no $g/grub.cfg" >&2; exit 1; }
+[ -s "$g/grubenv" ] || { echo "no $g/grubenv: GRUB would load none" >&2; exit 1; }
+[ ! -e "$u" ] || { echo "$u is there already" >&2; exit 1; }
+! grub-editenv "$g/grubenv" list | grep -q "^next_entry=" || { echo "$g/grubenv has a next_entry already" >&2; exit 1; }
+in=0; d=""; plain=""; kept=""
+while IFS= read -r l; do
+    t=${l#"${l%%[![:space:]]*}"}
+    case $t in
+    "menuentry "*) in=1; body=""; o=""; mode=""; continue ;;
+    "}"*) [ "$in" = 1 ] || continue; in=0 ;;
+    *)  [ "$in" = 1 ] || continue
+        case $t in
+        linux[[:space:]]*)
+            s=""
+            for w in $t; do
+                case $w in
+                ostree=*) o=${w#ostree=} ;;
+                backup|restore|restore-retain-userdata|rollback-backup|factory-restore|ostree-factory-restore) mode="$mode $w"; continue ;;
+                esac
+                s="${s:+$s }$w"
+            done
+            t=$s ;;
+        esac
+        body="$body$t
+"
+        continue ;;
+    esac
+    [ -n "$o" ] || continue
+    r=$(readlink -f "$o"); [ "$r" != "$b" ] || continue
+    [ -z "$d" ] || [ "$d" = "$r" ] || { echo "GRUB entries of $g/grub.cfg lead to $d and $r, besides the booted $b" >&2; exit 1; }
+    d=$r
+    if [ -z "$mode" ]; then [ -n "$plain" ] || plain=$body; else [ -n "$kept" ] || kept=$body; fi
+done < "$g/grub.cfg"
+[ -n "$d" ] || { echo "0 GRUB entries of $g/grub.cfg lead to a deployment other than the booted $b" >&2; exit 1; }
+body=${plain:-$kept}
+! printf "%s" "$body" | grep -E "^linux[[:space:]]" | grep -qE "backup|restore" || { echo "the entry for $d keeps a restore-mode argument" >&2; exit 1; }
+if ! { echo "# bko-ht1: one boot of $d (ht1.sh OSTREE_OTHER); OSTREE_UNSET deletes this file"
+        echo "menuentry \"bko-ht1: $(basename "$d")\" --id $id {"
+        printf "%s" "$body"
+        echo "}"; } > "$u" || ! sync || ! grub-editenv "$g/grubenv" set next_entry=$id; then
+    rm -f "$u"; exit 1
+fi
+echo "$id"'
+OSTREE_UNSET='g=/boot/grub; u=$g/custom.cfg
+if [ -e "$u" ]; then head -n 1 "$u" | grep -q "^# bko-ht1: " || { echo "$u is not made by ht1.sh" >&2; exit 1; }; rm -f "$u"; fi
+grub-editenv "$g/grubenv" unset next_entry && sync'
+KYLIN_GRUBENV='sha256sum </boot/grub/grubenv; if [ -e /boot/grub/custom.cfg ]; then echo "custom.cfg $(sha256sum </boot/grub/custom.cfg)"; else echo "no custom.cfg"; fi'
+;;
+esac
+# kylin_lacks_check: the restored physical root lacks the mount points the
+# source's did, no more and no fewer, as vm-mount says of each ("vm-mount:
+# openKylin: the physical root lacks: LIST", in the backup's and verify's
+# mount logs): a directory load left in it (/data) shows nowhere else, as
+# vm-mount's tree has the mount on it.  An openkylin guest whose backup
+# log has no such line fails; any other guest has none.
+KYLIN_LACKS='vm-mount: openKylin: the physical root lacks: '
+kylin_lacks_check() {
+    local src dst
+    src=$(grep -h "^$KYLIN_LACKS" "$R/logs/backup-mount.log" 2>/dev/null | tail -n 1)
+    dst=$(grep -h "^$KYLIN_LACKS" "$R/logs/verify-mount.log" 2>/dev/null | tail -n 1)
+    if [[ -z $src ]]; then
+        [[ $G != openkylin* ]] || bad "openKylin: the source's mount said nothing of the mount points its physical root lacks (logs/backup-mount.log)"
+        return 0
+    fi
+    src=${src#"$KYLIN_LACKS"} dst=${dst#"$KYLIN_LACKS"}
+    if [[ $dst == "$src" ]]; then
+        ok "openKylin: the restored physical root lacks the source's mount points, no more and no fewer: $src"
+    else
+        bad "openKylin: the restored physical root lacks ${dst:-(vm-mount said nothing of it)}, the source's $src (logs/backup-mount.log, logs/verify-mount.log)"
+    fi
+}
+# t2-only-end
 # The source's baseline: its two BLS entries (B5 and B6 need the two
 # deployments B1 built), each deployment booted, and the default again for
 # the dump, with grubenv as it was.  The rollback reboots in the same QEMU,
@@ -2030,11 +2894,15 @@ ostree_source() {
     [[ $ne == 2 ]] || { bad "ostree: the source has ${ne:-no} BLS entries, not the default's and the rollback's"; return 1; }
     sshk "$gkey" "$OSTREE_STATE" > "$L/source-ostree-first.txt" 2>&1
     sshk "$gkey" 'sha256sum </boot/grub2/grubenv' > "$L/source-grubenv-before.txt" 2>&1
+# t2-only: kylin
+    [[ $G != openkylin* ]] || sshk "$gkey" "$KYLIN_GRUBENV" > "$L/source-grubenv-before.txt" 2>&1
+# t2-only-end
     id=$(sshk "$gkey" "$OSTREE_OTHER" 2>"$L/source-ostree-other.err") ||
         { bad "ostree: no rollback entry on the source: $(tail -1 "$L/source-ostree-other.err")"; return 1; }
     vm_reboot "$gkey" || { bad "ostree: the source's rollback entry $id boots (no SSH; logs/source-serial.log)"; return 1; }
     sshk "$gkey" "$OSTREE_STATE" > "$L/source-ostree-rollback.txt" 2>&1
     bootstate "$gkey" > "$L/source-rollback-bootstate.txt"
+    bootstate_known "$L/source-rollback-bootstate.txt" || return 1
     sshk "$gkey" "$OSTREE_UNSET" || { bad "ostree: grub2-editenv unset default on the source"; return 1; }
     vm_down "$gkey"
     gvars source; local vfw=("${VFW[@]}")
@@ -2042,6 +2910,9 @@ ostree_source() {
     vm_wait "$gkey" || { bad "ostree: the source boots its default entry again (no SSH; logs/source-serial-3.log)"; return 1; }
     sshk "$gkey" "$OSTREE_STATE" > "$L/source-ostree.txt" 2>&1
     sshk "$gkey" 'sha256sum </boot/grub2/grubenv' > "$L/source-grubenv-after.txt" 2>&1
+# t2-only: kylin
+    [[ $G != openkylin* ]] || sshk "$gkey" "$KYLIN_GRUBENV" > "$L/source-grubenv-after.txt" 2>&1
+# t2-only-end
     a=$(sed -n 's/^deployment //p' "$L/source-ostree.txt") r=$(sed -n 's/^deployment //p' "$L/source-ostree-rollback.txt")
     if [[ -z $a || -z $r || $a == "$r" ]]; then
         bad "ostree: the source's rollback boot ($id) booted ${r:-nothing}, its default ${a:-nothing}"; return 1
@@ -2128,6 +2999,7 @@ guix_source() {
     grep -q 'console-keys.py: typed' "$L/source-serial-prev.log" || { bad "guix: GRUB's menu never showed \"$GUIX_PICK_RE\" on the source's serial console"; return 1; }
     sshk "$gkey" "$GUIX_STATE" > "$L/source-guix-prev.txt" 2>&1
     bootstate "$gkey" > "$L/source-prev-bootstate.txt"
+    bootstate_known "$L/source-prev-bootstate.txt" || return 1
     vm_down "$gkey"
     CONSOLE_KEY=$ckey vm_up "${src[0]}" "$L/source-serial-3.log" "${fw[@]}" "${svfw[@]}" "${extra_src[@]}"
     vm_wait "$gkey" || { bad "guix: the source boots its generation $n again (no SSH; logs/source-serial-3.log)"; return 1; }
@@ -2245,6 +3117,7 @@ abroot_source() {
     grep -q 'console-keys.py: typed' "$L/source-serial-other.log" || { bad "abroot: GRUB's menu never showed \"$ABROOT_OTHER\" on the source's serial console"; return 1; }
     sshk "$gkey" "$ABROOT_STATE" > "$L/source-abroot-other.txt" 2>&1
     bootstate "$gkey" > "$L/source-other-bootstate.txt"
+    bootstate_known "$L/source-other-bootstate.txt" || return 1
     mountsys_check source-other "$L/source-serial-other.log" "$gkey"
     vm_down "$gkey"
     vm_up "${src[0]}" "$L/source-serial-3.log" "${fw[@]}" "${svfw[@]}" "${extra_src[@]}"
@@ -2339,6 +3212,7 @@ kdelinux_source() {
         kdelinux_oneshot source "$v" || return 1
         sshk "$gkey" "$KDELINUX_STATE" > "$L/source-kdelinux-$v.txt" 2>&1
         bootstate "$gkey" > "$L/source-kdelinux-$v-bootstate.txt"
+        bootstate_known "$L/source-kdelinux-$v-bootstate.txt" || return 1
         args+=("$v=$L/source-kdelinux-$v.txt")
     done
     if ((${#others[@]})); then
@@ -2388,6 +3262,120 @@ kdelinux_verify() {
         fi
     done
 }
+# A SteamOS 3 guest (steamos3; docs/design/steamos.md, S7) has two slots, A
+# and B, each a read-only btrfs image with its own var (/etc's overlay upper)
+# and efi (GRUB and the partsets).  steamcl on the ESP starts the one the
+# boot records there name (SteamOS/conf/{A,B}.conf); `holo-reboot
+# --reboot-other` (3.8: steamos-reboot) writes them for the other slot, which
+# stays the choice until it is asked again.  So the other slot's boot and the
+# one back are reboots in the same QEMU, never a new --snapshot one, which
+# would drop those records: on the source before its dump (its writes go into
+# the backup: the records end as they began, the default chosen), and on the
+# restored disk after its dump.  STEAMOS_STATE is what a boot shows (judge.py's
+# STEAMOS_BOOT_KEYS and STEAMOS_BOOT_FILES); it waits for the unit that marks
+# the boot good, which starts after graphical.target, so boot-attempts is this
+# boot's last word.  (No single quote in it: ht1.sh has it in a pair.)
+# shellcheck disable=SC2016  # the guest's
+STEAMOS_STATE='bc=$(command -v holo-bootconf || command -v steamos-bootconf); slot=$("$bc" this-image 2>/dev/null)
+u=holo-boot.service; systemctl cat $u >/dev/null 2>&1 || u=steamos-boot.service
+p() { systemctl show -p "$1" --value $u 2>/dev/null; }
+i=0; while [ $i -lt 180 ]; do
+    case $(p ActiveState),$(p ExecMainExitTimestampMonotonic) in active,*|failed,*|inactive,[1-9]*) break ;; esac
+    sleep 1; i=$((i + 1))
+done
+case $(p ActiveState),$(p ExecMainExitTimestampMonotonic) in active,*|inactive,[1-9]*) r=$(p Result) ;; *) r="never ran ($(p ActiveState))" ;; esac
+m() { sed -n "s/^.*\"$1\": *\"\([^\"]*\)\".*/\1/p" /etc/steamos-atomupd/manifest.json | head -n 1; }
+echo "slot ${slot:-none}"
+echo "root $(lsblk -dno PARTLABEL,PARTUUID "$(findmnt -vno SOURCE /)" | tr -s " ")"
+echo "ro $(btrfs property get -ts / ro 2>&1 | sed -n "s/^ro=//p")"
+echo "build $(m buildid) $(m version) $(m variant)"
+echo "bko-slot $(cat /etc/bko-slot 2>/dev/null)"
+echo "boot-unit $u $r"
+ls /efi/SteamOS /esp/SteamOS >/dev/null 2>&1   # (automounts)
+echo "boot-attempts $(sed -n "s/^boot-attempts:[[:space:]]*//p" "/esp/SteamOS/conf/$slot.conf" 2>/dev/null)"
+echo "cmdline $(cat /proc/cmdline)"
+for f in /efi/EFI/steamos/grub.cfg /efi/EFI/steamos/grubx64.efi /efi/SteamOS/partsets/* /esp/efi/boot/bootx64.efi /esp/efi/steamos/steamcl.efi \
+    /esp/efi/steamos/steamcl-version /esp/efi/steamos/steamcl-restricted /esp/efi/steamos/steamcl-verbose /esp/efi/steamos/steamcl-menu; do
+    [ -f "$f" ] && echo "file:$f $(sha256sum < "$f" | cut -d" " -f1)"
+done; :'
+# shellcheck disable=SC2016  # the guest's
+STEAMOS_OTHER='r=$(command -v holo-reboot || command -v steamos-reboot) && "$r" --reboot-other'
+# Exit 0 for a SteamOS source (steamos_source's record).
+steamos_is() { [[ -s $R/logs/source-steamos-slots.txt ]]; }
+# WHO NAME: the running guest's state in logs/WHO-steamos-NAME.txt.
+steamos_state() { TMO=300 sshk "$gkey" "$STEAMOS_STATE" > "$R/logs/$1-steamos-$2.txt" 2> "$R/logs/$1-steamos-$2.err"; }
+# WHO SLOT: the running guest reboots into its other slot, which is SLOT.
+# Exit 1 (a FAIL said) when nothing answers on a new boot.
+steamos_reboot_other() {
+    vm_reboot "$gkey" "$STEAMOS_OTHER" "$R/logs/$1-steamos-reboot-$2.log" && return 0
+    bad "steamos: $1: slot $2 boots by --reboot-other (no SSH on a new boot; logs/$1-steamos-reboot-$2.log, logs/$1-serial.log)"; return 1
+}
+# The source's baseline: logs/source-steamos-{A,B}.txt, the other slot's boot
+# state, and source-steamos-slots.txt, the default first.  Exit 1 when the
+# run can go no further.
+steamos_source() {
+    local L=$R/logs out own other
+    steamos_state source first
+    out=$(python3 "$HERE/judge.py" steamos-slots "$L/source-steamos-first.txt" 2>&1) ||
+        { bad "steamos: the source's slots: $out (logs/source-steamos-first.txt)"; return 1; }
+    read -r own other <<<"$out"
+    steamos_reboot_other source "$other" || return 1
+    steamos_state source "$other"
+    bootstate "$gkey" > "$L/source-steamos-other-bootstate.txt"
+    bootstate_known "$L/source-steamos-other-bootstate.txt" || return 1
+    steamos_reboot_other source "$own" || return 1
+    steamos_state source "$own"
+    cmp -s "$L/source-steamos-first.txt" "$L/source-steamos-$own.txt" ||
+        { bad "steamos: the source's boot of $own after $other isn't its first: $(diff "$L/source-steamos-first.txt" "$L/source-steamos-$own.txt" | grep '^[<>]' | head -2 | tr '\n' ' ')"; return 1; }
+    python3 "$HERE/judge.py" steamos-baseline "$own=$L/source-steamos-$own.txt" "$other=$L/source-steamos-$other.txt" > "$L/source-steamos-baseline.txt" 2>&1 ||
+        { bad "steamos: the source's boots: $(grep '^DIFF' "$L/source-steamos-baseline.txt" | head -3 | tr '\n' ' ')(logs/source-steamos-baseline.txt)"; return 1; }
+    printf '%s\n' "$own" "$other" > "$L/source-steamos-slots.txt"
+    ok "steamos: the source booted its default slot $own ($(sed -n 's/^build //p' "$L/source-steamos-$own.txt")), $other ($(sed -n 's/^build //p' "$L/source-steamos-$other.txt")) by --reboot-other and $own again, each marked good, with boot-attempts 0"
+}
+# TREE WHO [SRC.json]: what the /etc overlays' origins name in TREE, a
+# mounted SteamOS disk, for judge.py fs (R/logs/WHO-steamos-origins.json).
+steamos_origins() {
+    steamos_is || return 0
+    local f=$R/logs/$2-steamos-origins
+    rm -f "$f.json"
+    python3 "$HERE/judge.py" steamos-origins "$1" ${3:+"$3"} > "$f.json" 2> "$f.err" && rm -f "$f.err" && return 0
+    rm -f "$f.json"
+    bad "steamos: read the $2 tree's /etc overlay origins: $(tail -n 1 "$f.err") (logs/$2-steamos-origins.err)"
+}
+# SLOT NAME HOW: the restored boot's state (logs/restored-steamos-NAME.txt)
+# held to the source's boot of SLOT.
+steamos_judge_boot() {
+    local L=$R/logs j=$R/logs/restored-steamos-$2-judge.txt
+    steamos_state restored "$2"
+    if python3 "$HERE/judge.py" steamos-boot "$L/source-steamos-$1.txt" "$L/restored-steamos-$2.txt" "$1" > "$j" 2>&1; then
+        ok "steamos: the restored $3 of slot $1 is the source's: this-image, rootfs-$1's PARTUUID, ro=true, the build, /etc/bko-slot, marked good, boot-attempts 0, the command line, GRUB, the partsets and steamcl"
+    else
+        bad "steamos: the restored $3 of slot $1 isn't the source's: $(grep '^DIFF' "$j" | head -4 | tr '\n' ' ')(logs/${j##*/})"
+    fi
+}
+# SLOT SOURCE RESTORED: the restored boot's state (systemd's) against the source's of SLOT.
+steamos_bootstate() {
+    local L=$R/logs
+    bootstate "$gkey" > "$L/$3"
+    if bootstate_same "$L/$2" "$L/$3"; then
+        ok "steamos: slot $1's boot state as the source's ($(tr '\n' ' ' < "$L/$3" | sed 's/ $//'))"
+    else
+        bad "steamos: slot $1's boot state: source $(tr '\n' ' ' < "$L/$2"), restored $(tr '\n' ' ' < "$L/$3")"
+    fi
+}
+# The restored disk's boots against the baseline: the default (booted
+# already, and dumped), the other slot and the default again.
+steamos_verify() {
+    local L=$R/logs own other
+    { read -r own; read -r other; } < "$L/source-steamos-slots.txt"
+    steamos_judge_boot "$own" "$own" "default boot"
+    steamos_reboot_other restored "$other" || return
+    steamos_judge_boot "$other" "$other" "--reboot-other boot"
+    steamos_bootstate "$other" source-steamos-other-bootstate.txt restored-steamos-other-bootstate.txt
+    steamos_reboot_other restored "$own" || return
+    steamos_judge_boot "$own" back "--reboot-other boot back"
+    steamos_bootstate "$own" source-bootstate.txt restored-steamos-back-bootstate.txt
+}
 # A GNOME OS guest (gnomeos51; gnomeos51-tpm, its root in LUKS2 with the key
 # sealed to its TPM; docs/design/gnome-os.md, GN7): two versions, each a
 # /usr slot (the raw partitions gnomeos_usr_V, its erofs, and
@@ -2411,8 +3399,10 @@ echo "entry $([ -r "$f" ] && tail -c +5 "$f" | tr -d "\0")"
 echo "ukis $(ls /boot/EFI/Linux 2>/dev/null | grep -E "^gnomeos_.*[.]efi\$" | sed -E "s/[+][0-9]+(-[0-9]+)?[.]efi\$/.efi/" | LC_ALL=C sort | paste -sd " " -)"
 echo "cmdline $(cat /proc/cmdline)"'
 # The firmware's Secure Boot and setup mode (efivarfs: the value is the
-# byte after the 4-byte attributes), the source's and each restored boot's.
-GNOMEOS_SB='for v in SecureBoot SetupMode; do echo "$v $(od -An -tu1 -j4 -N1 /sys/firmware/efi/efivars/$v-8be4df61-93ca-11d2-aa0d-00e098032b8c 2>/dev/null | tr -d " ")"; done'
+# byte after the 4-byte attributes, the fifth), the source's and each
+# restored boot's.  od reads the whole variable, no -j or -N, which
+# uutils' od (Ubuntu 26.10's 0.12) fails on an efivarfs file.
+GNOMEOS_SB='for v in SecureBoot SetupMode; do set -- $(od -An -tu1 -v /sys/firmware/efi/efivars/$v-8be4df61-93ca-11d2-aa0d-00e098032b8c 2>/dev/null); echo "$v ${5:-}"; done'
 # FILE, a GNOMEOS_SB record, in words for the report: "SecureBoot 1
 # SetupMode 0"; a variable it couldn't read "absent" (firmware without Secure
 # Boot has neither: gnomeos51's OVMF), and Secure Boot then off.  The records
@@ -2480,6 +3470,56 @@ PY
     export VM_MOUNT_GNOMEOS_USR=no VM_MOUNT_GNOMEOS_ESP_OPTS=$o
     say "note: gnomeos: vm-mount here without /usr (VM_MOUNT_GNOMEOS_USR=no) and the ESP with -o ${o:-nothing more} (the source dump's FAT time, as load mounts it)"
 }
+# t2-only: mx254luks
+# MX 25.4's private guest (docs/design/mx.md, "HoltTest"; no Test2 cell has it, and
+# another guest's run does nothing here).  mx_env, for every vm-mount of its disks here
+# (backup, verify, the restored journal):
+# - VM_MOUNT_CRYPTTAB=1: /home, a LUKS volume of its own that fstab names by its
+#   crypttab name, is mounted too, and a mount of fstab's that isn't there fails
+#   vm-mount, and so the run.  Run mxl1 had /home on neither side, and only
+#   vm-mount's logs said so.
+# - VM_MOUNT_FAT_OPTS: the ESP's FAT time option as load's fat_time_option has it from
+#   the source's dump (as gnomeos_env's).  sysvinit's hwclock gives MX's kernel the
+#   time zone (Paris: sys_tz_minuteswest -60), so load writes the ESP with
+#   time_offset=60, and read without it here its files are an hour newer than the
+#   source's (mxl1: EFI/debian).
+# Exit 1 (a FAIL said) when the dump can't say.
+mx_env() {
+    [[ $G == mx254luks ]] || return 0
+    local o
+    o=$(python3 -I - "$R/dumps/src.json" 2> "$R/logs/mx-env.err" <<'PY'
+import json, sys
+st = json.load(open(sys.argv[1])).get("storage") or {}
+m = next((m for m in st.get("mounts") or [] if m.get("target") == "/boot/efi" and m.get("fstype") == "vfat"), None)
+if m is None:
+    sys.exit("no vfat mount at /boot/efi in the dump")
+named = [o for o in (str(m.get("options") or "") + "," + str(m.get("super_options") or "")).split(",") if o.startswith(("tz=", "time_offset="))]
+tz = st.get("sys_tz_minuteswest")
+if named:
+    print(named[0])
+elif isinstance(tz, int) and not isinstance(tz, bool) and abs(tz) <= 24 * 60:
+    print("tz=UTC" if tz == 0 else f"time_offset={-tz}")
+else:
+    sys.exit(f"no time zone of the source's kernel in the dump (sys_tz_minuteswest {tz})")
+PY
+    ) || { bad "mx254luks: the ESP's time option from the source's dump (dumps/src.json): $(tail -n 1 "$R/logs/mx-env.err")"; return 1; }
+    rm -f "$R/logs/mx-env.err"
+    export VM_MOUNT_CRYPTTAB=1 VM_MOUNT_FAT_OPTS=$o
+    say "note: mx254luks: vm-mount here with every mount of fstab's or none (VM_MOUNT_CRYPTTAB=1), and the ESP with -o $o (the source dump's FAT time, as load mounts it)"
+}
+# mx_home: /home's own files are in both fsmeta records, so the comparison is of them too.
+mx_home() {
+    [[ $G == mx254luks ]] || return 0
+    local w n=()
+    # (The record is one long line of JSON, {"PATH": {...}, ...}: a line a brace, for grep's sake.)
+    for w in src dst; do n+=("$(zstd -dcfq "$(ht_meta "$w")" 2>/dev/null | tr '{' '\n' | grep -acE '"home/tester/([^"\]|\\.)+": $')"); done
+    if ((n[0] > 0 && n[1] > 0)); then
+        ok "mx254luks: /home, a LUKS volume of its own, is compared too: ${n[0]} paths under home/tester in the source's record, ${n[1]} in the restored disk's"
+    else
+        bad "mx254luks: /home isn't compared: ${n[0]} paths under home/tester in the source's record, ${n[1]} in the restored disk's (logs/backup-mount.log, logs/verify-mount.log)"
+    fi
+}
+# t2-only-end
 # WHO VERSION: the running guest's next boot is VERSION's UKI (judge.py
 # gnomeos-oneshot's bootctl set-oneshot, the entry ID `bootctl list` gives
 # its first profile), a reboot in the same QEMU.  Exit 1 (a FAIL said) when
@@ -2519,6 +3559,7 @@ gnomeos_source() {
         gnomeos_oneshot source "$v" || return 1
         sshk "$gkey" "$GNOMEOS_STATE" > "$L/source-gnomeos-$v.txt" 2>&1
         bootstate "$gkey" > "$L/source-gnomeos-$v-bootstate.txt"
+        bootstate_known "$L/source-gnomeos-$v-bootstate.txt" || return 1
         args+=("$v=$L/source-gnomeos-$v.txt")
     done
     if ((${#others[@]})); then
@@ -2973,6 +4014,119 @@ d=\$(mktemp -d /run/rolog.XXXXXX) && mount -o ro \"\$(blkid -L vos-init)\" \$d &
     fi
 }
 # t2-only-end
+# t2-only: luksunread
+# HT_KEEP_LUKS's and HT_LOAD_ARGS's checks (above).  The devices the source's
+# prep damaged the header of, and those --accept-luks-defaults names.
+lunread_devs() { sed -n 's/^LUKS-UNREAD \([A-Za-z0-9]*\)$/\1/p' "$R/logs/source-prep.txt" 2>/dev/null; }
+lunread_accepted() {
+    local i
+    for ((i = 1; i < ${#LOAD_ARGS[@]}; i++)); do
+        [[ ${LOAD_ARGS[i-1]} != --accept-luks-defaults ]] || echo "${LOAD_ARGS[i]}"
+    done
+}
+# DUMP DEV...: exit 0 when each DEV's LUKS2 content in DUMP has json_error,
+# 3 when none has, else 1; a line for each.
+lunread_errors() {
+    python3 -I - "$@" <<'PY'
+import json, sys
+def walk(v, out):
+    if isinstance(v, dict):
+        c = v.get("content")
+        if isinstance(c, dict) and c.get("type") == "crypto_LUKS":
+            out[v.get("name")] = c.get("json_error")
+        for x in v.values():
+            walk(x, out)
+    elif isinstance(v, list):
+        for x in v:
+            walk(x, out)
+try:
+    found = {}
+    walk(json.load(open(sys.argv[1]))["storage"], found)
+except (OSError, ValueError, KeyError, TypeError) as e:
+    sys.exit("%s can't be read: %s" % (sys.argv[1], e))
+errs = [found.get(d) if d in found else "" for d in sys.argv[2:]]
+for d, e in zip(sys.argv[2:], errs):
+    print("%s: %s" % (d, e or ("json_error absent" if d in found else "no LUKS container of that name")))
+if any(d not in found for d in sys.argv[2:]):
+    sys.exit(1)
+sys.exit(0 if all(errs) else 3 if not any(errs) else 1)
+PY
+}
+# Last before the source's dump: the damage its prep readied, read back.
+# (Not in the prep: any cryptsetup command that reads the header repairs a
+# damaged first copy, HEALTH's `cryptsetup status` among them.)
+lunread_damage() {
+    local log=$R/logs/source-luks-damage.txt
+    rm -f "$log"
+    [[ -n ${HT_SOURCE_PREP:-} && -n $(lunread_devs) ]] || return 0
+    if ! sshk "$gkey" 'sh /run/ht-luks-damage' > "$log" 2>&1; then
+        harness "the source's LUKS2 header couldn't be damaged before the dump (logs/source-luks-damage.txt: $(tail -n 1 "$log"))"; return 1
+    fi
+    ok "the source's LUKS2 header damaged, last before the dump ($(paste -sd ';' "$log"))"
+}
+# After the source's dump: the damage must have been in it, or the run tests
+# nothing.  Then the header goes back, and dumps/src-read.json is the source's
+# dump with it read.  Exit 1: the run ends here.
+lunread_source() {
+    local devs said log=$R/logs/source-luks-unread.txt
+    rm -f "$R/dumps/src-read.json" "$log"
+    [[ -n ${HT_SOURCE_PREP:-} ]] || rm -f "$R/logs/source-prep.txt"
+    read -ra devs <<<"$(lunread_devs | tr '\n' ' ')"
+    ((${#devs[@]})) || return 0
+    if ! said=$(lunread_errors "$R/dumps/src.json" "${devs[@]}" 2>&1); then
+        harness "the source's dump has no json_error for the header ${HT_SOURCE_PREP##*/} damaged: ${said//$'\n'/; }"; return 1
+    fi
+    ok "the source's dump couldn't read the damaged LUKS2 header (${said//$'\n'/; })"
+    if ! sshk "$gkey" 'sh /run/ht-luks-undo' > "$log" 2>&1; then
+        harness "the source's LUKS2 header couldn't be put back after the dump (logs/source-luks-unread.txt: $(tail -n 1 "$log"))"; return 1
+    fi
+    if ! sshk "$gkey" /root/bko-holt dump > "$R/dumps/src-read.json" 2> "$R/logs/source-dump-read.err"; then
+        bad "dump of the source with its LUKS2 header back: $(tail -n 1 "$R/logs/source-dump-read.err")"; return 1
+    fi
+    said=$(lunread_errors "$R/dumps/src-read.json" "${devs[@]}" 2>&1)
+    if [[ $? != 3 ]]; then
+        harness "the source's second dump, its LUKS2 header back, still can't read it: ${said//$'\n'/; }"; return 1
+    fi
+    say "note: the source's LUKS2 header put back after its dump, and dumped again (dumps/src-read.json), which judge.py compares ($(grep 'copy 1' "$log"))"
+}
+# load's ARGS (no --accept-luks-defaults yet), before anything is written: a
+# plan with --json must exit 4, its only problems luks_unread, one for each
+# container HT_LOAD_ARGS accepts, each saying the flag can make it.  (--json
+# wants a key file nobody else can read: a copy.)
+lunread_refusal() {
+    local devs args=("$@") f=$R/logs/rebuild-luks-unread.json keys=/run/ht1-luksunread rc why
+    read -ra devs <<<"$(lunread_accepted | tr '\n' ' ')"
+    ((${#devs[@]})) || return 0
+    args=("${args[@]//=\/mnt\/share\/passphrase/=$keys/passphrase}")
+    TMO=600 sshk "$rkey" "echo started >&2; { [ ! -f /mnt/share/passphrase ] || { install -d -m 700 $keys && install -m 600 /mnt/share/passphrase $keys/passphrase; }; } && $RHOLT load /mnt/share/layout.json ${args[*]} --json; r=\$?; rm -rf $keys; exit \$r" > "$f" 2> "${f%.json}.err"
+    rc=$?
+    if ! grep -qx started "${f%.json}.err" || [[ $rc == 255 || $rc == 124 ]]; then
+        harness "load without --accept-luks-defaults: ssh got no answer (exit $rc; logs/rebuild-luks-unread.err)"; return 1
+    fi
+    if why=$(python3 -I - "$f" "$rc" "${devs[@]}" 2>&1 <<'PY'
+import json, sys
+f, rc, want = sys.argv[1], sys.argv[2], sorted(sys.argv[3:])
+if rc != "4":
+    sys.exit("exit %s, want 4" % rc)
+p = json.load(open(f)).get("problems") or []
+got = sorted(str(x.get("dev")) for x in p if x.get("code") == "luks_unread" and x.get("accept") is True)
+if got != want or len(p) != len(want):
+    sys.exit("want luks_unread for %s alone, accept true: %s" % (", ".join(want), json.dumps(p)[:600]))
+PY
+    ); then
+        ok "load without --accept-luks-defaults refuses (exit 4): luks_unread for ${devs[*]}, and no other problem"
+    else
+        bad "load without --accept-luks-defaults: $(tail -n 1 <<<"$why") (logs/rebuild-luks-unread.json)"; return 1
+    fi
+}
+# phase_verify's jsrc and how: the source's dump with its header read, and
+# what a container made with cryptsetup's defaults may differ in.
+lunread_judge() {
+    local d
+    [[ ! -s $R/dumps/src-read.json ]] || jsrc=$R/dumps/src-read.json
+    while read -r d; do how+=(--luks-defaults "$d"); done < <(lunread_accepted)
+}
+# t2-only-end
 # Proxmox (docs/design/proxmox.md): proxmox-boot-tool's ESPs, listed by volume
 # ID in /etc/kernel/proxmox-boot-uuids, are mounted by nothing, so neither the
 # backup nor fsmeta's record of MP holds them.  Each one on the disks vm-mount
@@ -3279,6 +4433,7 @@ zbm_source() {
         IFS=$'\t' read -r _ idx name ds bfs mnt kver words <<<"$l"
         ((!mnt)) || continue
         zbm_menu_boot source "${src[0]}" "$idx" "$name" "${extra_src[@]}" || return 1
+        bootstate_known "$L/source-zbm-$name-bootstate.txt" || return 1
         zbm_judge_boot source "$name" "$ds" "$kver" "$words" "$L/source-zbm-$name-serial.log" "$p" || return 1
     done
 }
@@ -3372,8 +4527,14 @@ phase_source() {
         : > "$R/logs/source-prep.txt"
         while :; do
             scpk "$gkey" "$HT_SOURCE_PREP" root@127.0.0.1:/root/ht-source-prep
+            # t2-only: source-disks
+            prep_key put || { harness "HT_SOURCE_PREP_KEY: the guest's passphrase wasn't put in the source"; vm_down "$gkey"; return; }
+            # t2-only-end
             TMO=1800 sshk "$gkey" 'sh /root/ht-source-prep; r=$?; rm -f /root/ht-source-prep; exit $r' > "$rout" 2>&1
             local prc=$?
+            # t2-only: source-disks
+            prep_key drop
+            # t2-only-end
             { ((round == 1)) || echo "== round $round"; cat "$rout"; } >> "$R/logs/source-prep.txt"
             if ((prc != 0)); then
                 bad "preparing the source with ${HT_SOURCE_PREP##*/}$( ((round > 1)) && echo ", round $round") (logs/source-prep.txt): $(tail -1 "$rout")"
@@ -3412,7 +4573,16 @@ phase_source() {
     rm -f "$R/logs/source-kdelinux"*
     # And a GNOME OS source each version's boot, and its TPM policy (gnomeos_source).
     rm -f "$R/logs/source-gnomeos"* "$R/logs/source-tpm-policy.txt"
-    case $(sshk "$gkey" 'if [ -e /run/ostree-booted ]; then echo ostree; elif [ -f /usr/share/abroot/abroot.json ] && command -v abroot >/dev/null; then echo abroot; elif [ -d /var/guix/profiles ] && command -v guix >/dev/null; then echo guix; elif command -v tukit >/dev/null && findmnt -no OPTIONS / | tr , "\n" | grep -qx ro; then echo tu; elif [ -f /data/freenas-v1.db ] && command -v midclt >/dev/null; then echo truenas; elif grep -qxE "ID=\"?org[.]gnome[.]os\"?" /usr/lib/os-release 2>/dev/null && lsblk -no PARTLABEL | grep -q "^gnomeos_usr_"; then echo gnomeos; elif [ -d /system/etc.mstack.v ] && ls /system/kde-linux_*.erofs >/dev/null 2>&1; then echo kdelinux; else echo plain; fi') in
+    # And a SteamOS source its other slot, then its default again (steamos_source).
+    rm -f "$R/logs/source-steamos"*
+    # deepin 25's immutable system (deepin25; docs/design/deepin.md) comes
+    # first: its initramfs writes /run/ostree-booted, but it has no BLS
+    # entries and no ostree deployments that boot as ostree_source wants
+    # (holt/src/deepin.rs, bs1-common is_deepin).  Its source is the plain
+    # one: /, /persistent, /boot and /boot/efi, dumped as they are, with
+    # its LUKS2 header kept (dflags, below).
+    local deepin=0
+    case $(sshk "$gkey" 'if [ -f /persistent/ostree/data/status.list ] && grep -sqxE "ID=\"?deepin\"?" /etc/os-release /usr/lib/os-release; then echo deepin; elif [ -e /run/ostree-booted ]; then echo ostree; elif [ -f /usr/share/abroot/abroot.json ] && command -v abroot >/dev/null; then echo abroot; elif [ -d /var/guix/profiles ] && command -v guix >/dev/null; then echo guix; elif command -v tukit >/dev/null && findmnt -no OPTIONS / | tr , "\n" | grep -qx ro; then echo tu; elif [ -f /data/freenas-v1.db ] && command -v midclt >/dev/null; then echo truenas; elif grep -qxE "ID=\"?org[.]gnome[.]os\"?" /usr/lib/os-release 2>/dev/null && lsblk -no PARTLABEL | grep -q "^gnomeos_usr_"; then echo gnomeos; elif [ -d /system/etc.mstack.v ] && ls /system/kde-linux_*.erofs >/dev/null 2>&1; then echo kdelinux; elif [ -f /usr/lib/steamos-atomupd/client.conf ] && { command -v holo-bootconf || command -v steamos-bootconf; } >/dev/null; then echo steamos; else echo plain; fi') in
         ostree) ostree_source || { vm_down "$gkey"; return; } ;;
         abroot) abroot_source || { vm_down "$gkey"; return; } ;;
         guix) guix_source || { vm_down "$gkey"; return; } ;;
@@ -3420,6 +4590,8 @@ phase_source() {
         truenas) truenas_source || { vm_down "$gkey"; return; } ;;
         kdelinux) kdelinux_source || { vm_down "$gkey"; return; } ;;
         gnomeos) gnomeos_source || { vm_down "$gkey"; return; } ;;
+        steamos) steamos_source || { vm_down "$gkey"; return; } ;;
+        deepin) deepin=1 ;;
         plain) ;;
         *) bad "source: no answer over SSH to whether it is ostree"; vm_down "$gkey"; return ;;
     esac
@@ -3427,10 +4599,12 @@ phase_source() {
     [[ -z $ROLOG ]] || rolog_dirty || { vm_down "$gkey"; return; }
 # t2-only-end
     bootstate "$gkey" > "$R/logs/source-bootstate.txt"
+    bootstate_known "$R/logs/source-bootstate.txt" || { vm_down "$gkey"; return; }
     tinyhat_record source "$gkey"
     easyos_source
     sshk "$gkey" "$LVMID" > "$R/logs/source-lvmid.txt" 2>&1
     keyfiles_record source "$gkey" "$R/logs/source-serial.log"
+    parrot_record source "$gkey" "$R/logs/source-serial.log"
     ((mok || sbreq)) && sshk "$gkey" "$SBSTATE" > "$R/logs/source-sbstate.txt" 2>&1
     selinux_record source "$gkey"
     ((solus)) && sshk "$gkey" "$SOLUS_LOADER" > "$R/logs/source-loader.txt" 2>&1
@@ -3460,18 +4634,33 @@ phase_source() {
     # RAM, never in the backup): load restores them, so the recovery key
     # and the TPM2 token come back (docs/design/aeon.md, A2).  The files go
     # beside the layout in the share, where load looks for them.
+    # deepin keeps its header too, as BackShot1 and the stick do
+    # (docs/design/deepin.md, plan item 3): its installer's usec-full-crypt
+    # token, the volume key and the salts come back only with it, and judge
+    # compares the restored container's tokens and sequence_id to the
+    # source's (t2h-20261214T1941-c179).  load opens it with the passphrase
+    # (--key-file luks_crypt0=/mnt/share/passphrase).
     local dflags=()
-    if [[ -n $GTPM ]]; then
+    if [[ -n $GTPM ]] || ((deepin)); then
         read -ra dflags <<<"$(sshk "$gkey" 'for d in $(blkid -t TYPE=crypto_LUKS -o device); do printf -- "--keep-luks-header %s " "$d"; done')"
     fi
+# t2-only: luksunread
+    [[ ${HT_KEEP_LUKS:-} != 1 ]] || dflags=(--keep-luks-header all)
+# t2-only-end
 # t2-only: rolog
     [[ -z $ROLOG ]] || { rolog_nodm_dump && sshk "$gkey" 'echo "bko-rolog: dump" > /dev/kmsg'; } || { vm_down "$gkey"; return; }
+# t2-only-end
+# t2-only: luksunread
+    [[ -z $LUNREAD ]] || lunread_damage || { vm_down "$gkey"; return; }
 # t2-only-end
     if sshk "$gkey" /root/bko-holt dump "${dflags[@]}" > "$R/dumps/src.json" 2> "$R/logs/source-dump.err"; then
         ok "dump on the live source${dflags[*]:+ (${dflags[*]})}"
     else
         bad "dump on the live source: $(tail -1 "$R/logs/source-dump.err")"
     fi
+# t2-only: probe
+    ht_probe src "$gkey"
+# t2-only-end
 # t2-only: rolog
     # (The dump's exit status is 0 when the report line above says PASS.)
     [[ -z $ROLOG ]] || rolog_dump_checks "$(grep -q '^PASS dump on the live source' "$R/report.txt" && echo 0 || echo failed)"
@@ -3484,7 +4673,14 @@ phase_source() {
             bad "copy the source's kept LUKS2 headers (/run/bko-holt/luks-headers) to the share"
         fi
     fi
+# t2-only: luksunread
+    [[ -z $LUNREAD ]] || lunread_source || { vm_down "$gkey"; return; }
+# t2-only-end
+# t2-only: redump
+    ((${#REDUMP_NAMES[@]} == 0)) || ht_redump "$gkey" /root gput "${dflags[@]}"
+# t2-only-end
     sshk "$gkey" 'rm -f /root/bko-holt'
+    rawvol_source || { vm_down "$gkey"; return; }
     if zbm_is "$R/dumps/src.json"; then zbm_source || { vm_down "$gkey"; return; }; fi
     vm_down "$gkey"
 # t2-only: rolog
@@ -3494,12 +4690,23 @@ phase_source() {
     [[ $VARIANT != bs2 ]] || bs2_after_source
 }
 
+# phase_backup's record of the source beside rustic-bko, in at most KIB of memory
+# (address space, which python3's use is all but 0.1 GiB of).
+src_record_beside() {  # KIB
+    (ulimit -v "$1"; exec python3 "$T/compare/fsmeta.py" record "$SRC_MP" "$(ht_meta_new src)") > "$R/logs/fsmeta-src.log" 2>&1 && return 0
+    mv -f "$R/logs/fsmeta-src.log" "$R/logs/fsmeta-src-beside.log"
+    return 1
+}
+
 phase_backup() {
     [[ $VARIANT != bs2 ]] || { phase_backup_bs2; return; }
     say "== backup"
     tinyhat_env || return
     easyos_env || return
     gnomeos_env || return
+# t2-only: mx254luks
+    mx_env || return
+# t2-only-end
     rm -rf "$S/repo"; head -c 24 /dev/urandom | base64 > "$S/repo-password"
     mkdir -p "$SRC_MP"
     local key=(); [[ -n $gpass ]] && key=(--key "$gpass")
@@ -3514,16 +4721,38 @@ phase_backup() {
         (trap '' TERM INT HUP; exec "$T/vm-umount" "$SRC_MP") >> "$R/logs/backup-mount.log" 2>&1; HT_MOUNTED=
         return
     fi
+    if ! rawvol_stage "$SRC_MP"; then
+        rawpart_unstage
+        (trap '' TERM INT HUP; exec "$T/vm-umount" "$SRC_MP") >> "$R/logs/backup-mount.log" 2>&1; HT_MOUNTED=
+        return
+    fi
 # t2-only: rolog
     [[ -z $ROLOG ]] || rolog_backup_mounts || return
 # t2-only-end
+    # The source's record, beside the backup: both only read the source, mounted
+    # read-only.  Not with raw volumes staged (below).  rustic-bko has 1.8 GiB of
+    # the reservation (118 of 120 guests' backup phases peaked at 1.76 or less;
+    # garuda's 2.98 and openkylin's 3.57 come with a larger M), the record the
+    # rest (0.93 GiB for deepin25's 682515 paths).  One that needs more fails
+    # there (src_record_beside) and is made after the backup, as it is where the
+    # two can't run together.
+    local rgib=1887436 beside=0 recorded=0
+    if [[ ! -e $RAWVOLSTAGE ]] && ht_overlap "the source's record, beside its backup" $((rgib + 524288)); then
+        beside=1; ht_beside src_record_beside $(($(ht_reserved_mem) - rgib))
+    fi
     local rustic=("$RUSTIC" -r "$S/repo" --password-file "$S/repo-password" --no-progress --no-cache)
     if "${rustic[@]}" init > "$R/logs/backup.log" 2>&1 && "${rustic[@]}" backup --set-atime yes "$SRC_MP" >> "$R/logs/backup.log" 2>&1; then
         ok "rustic-bko backup ($(du -sh "$S/repo" | cut -f1))"
     else
         bad "rustic-bko backup (logs/backup.log)"
     fi
-    python3 "$T/compare/fsmeta.py" record "$SRC_MP" "$(ht_meta_new src)" > "$R/logs/fsmeta-src.log" 2>&1 || bad "fsmeta record of the source"
+    # (The raw volumes' images are in the backup; the record is of the tree without them, as the restore makes it.)
+    rawvol_unstage
+    if ((beside)); then
+        if ht_join; then recorded=1; else say "note: the source's record beside its backup failed (logs/fsmeta-src-beside.log): made again after it"; fi
+    fi
+    ((recorded)) || python3 "$T/compare/fsmeta.py" record "$SRC_MP" "$(ht_meta_new src)" > "$R/logs/fsmeta-src.log" 2>&1 || bad "fsmeta record of the source"
+    steamos_origins "$SRC_MP" source "$R/dumps/src.json"
     esp_record "$SRC_MP" src >> "$R/logs/esp-record.log" 2>&1 || bad "record the source's ESPs that nothing mounts (logs/esp-record.log)"
     truenas_record "$SRC_MP" src
     rawpart_unstage
@@ -3637,6 +4866,231 @@ except (OSError, ValueError):
 sys.exit(0 if has(d.get("storage", d) if isinstance(d, dict) else d) else 1)' "$1" "$2"
 }
 
+# t2-only: rescue
+# HT_VARIANT=rescue's config partition (rescue_config, RT14): the backup's hostname (its
+# snapshots', which bko-rescue lists a machine's backups by) and repository ID, read here
+# with the run's rustic-bko, and the source's dump as the machine's system.json, written
+# onto the image's BACKOTTER partition in the new overlay by config-part.py
+# (logs/rescue-config.log, and the document as logs/system.json).  RESCUE_HOST: the
+# hostname.  Exit 1 (a harness FAIL said) when it can't be.
+rescue_config() {
+    local log=$R/logs/rescue-config.log rustic=("$RUSTIC" -r "$S/repo" --password-file "$S/repo-password" --no-progress --no-cache) id
+    : > "$log"
+    RESCUE_HOST=$("${rustic[@]}" snapshots --json 2>>"$log" | python3 -c '
+import json, sys
+flat = []
+for g in json.load(sys.stdin):
+    flat += g["snapshots"] if isinstance(g, dict) and isinstance(g.get("snapshots"), list) else [g]
+hosts = sorted({s.get("hostname") for s in flat if s.get("hostname")})
+if len(hosts) != 1:
+    sys.exit("the backup has %d hostnames (%s), not one" % (len(hosts), hosts))
+print(hosts[0])' 2>>"$log")
+    id=$("${rustic[@]}" cat config 2>>"$log" | python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])' 2>>"$log")
+    if [[ -z $RESCUE_HOST || -z $id ]]; then
+        harness "config partition: the backup's hostname and repository ID couldn't be read (logs/rescue-config.log: $(tail -n 1 "$log"))"; return 1
+    fi
+    local iid url=/mnt/share/repo
+    if [[ -n ${HT_RESCUE_REST:-} ]]; then
+        rest_up || return 1
+        url=rest:http://bko@10.0.2.2:$REST_PORT/repo/
+    fi
+    iid=$(python3 -B "$HERE/config-part.py" "$R/rescuer.qcow2" --layout "$S/layout.json" --hostname "$RESCUE_HOST" \
+              --repo-url "$url" --repo-id "$id" --out "$R/logs/system.json" 2>>"$log") ||
+        { harness "config partition: config-part.py (logs/rescue-config.log: $(tail -n 1 "$log"))"; return 1; }
+    ok "config partition: $RESCUE_HOST's system.json (install ID $iid, the source's dump as its layout, the repository $id at $url) on the image's BACKOTTER partition, in the overlay"
+}
+# HT_RESCUE_REST's server: restic-rest-server over S (its /repo) on a free loopback port,
+# with one login of this run's (user bko; its password in R/rest, 0700, with characters an
+# address must encode), checked to take it and no other.  REST_PORT, REST_PID.  It dies with
+# this shell; rest_down stops it by its PID.
+rest_up() {
+    local d=$R/rest c="" i
+    rest_down; rm -rf "$d"
+    (umask 077 && mkdir -p "$d" && python3 -I - "$d" <<'EOS'
+import base64, hashlib, secrets, sys, urllib.parse
+d = sys.argv[1]
+pw = "bb12/%s@%s%%:x" % (secrets.token_hex(8), secrets.token_hex(8))
+open(d + "/password", "w").write(pw)
+# What to look for: its two random parts, which every form of it has.
+open(d + "/forms", "w").write("\n".join([pw[5:21], pw[22:38]]) + "\n")
+open(d + "/htpasswd", "w").write("bko:{SHA}" + base64.b64encode(hashlib.sha1(pw.encode()).digest()).decode() + "\n")
+EOS
+    ) || { harness "rest-server: its login couldn't be made"; return 1; }
+    REST_PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    setpriv --pdeathsig TERM "$(type -P restic-rest-server)" --path "$S" --listen "127.0.0.1:$REST_PORT" \
+        --htpasswd-file "$d/htpasswd" --log "$R/logs/rest-access.log" </dev/null >"$R/logs/rest-server.log" 2>&1 &
+    REST_PID=$!
+    for ((i = 0; i < 30; i++)); do
+        c=$(rest_codes "$d/password"); [[ $c == none* ]] || break
+        sleep 1
+    done
+    [[ $c == "200 401 401" ]] || { harness "rest-server on 127.0.0.1:$REST_PORT: HTTP $c for the run's login, a wrong one and none, not 200 401 401 (logs/rest-server.log)"; return 1; }
+    ok "rest-server up on 127.0.0.1:$REST_PORT: it takes this run's login, and refuses a wrong one and none"
+}
+rest_codes() {
+    python3 -I - "$REST_PORT" "$1" <<'EOS'
+import base64, sys, urllib.error, urllib.request
+pw = open(sys.argv[2]).read()
+op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def code(login):
+    h = {"Authorization": "Basic " + base64.b64encode(login.encode()).decode()} if login else {}
+    try:
+        return op.open(urllib.request.Request("http://127.0.0.1:%s/repo/config" % sys.argv[1], headers=h), timeout=10).status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except OSError:
+        return "none"
+print(code("bko:" + pw), code("bko:not " + pw), code(None))
+EOS
+}
+rest_down() {
+    [[ -n ${REST_PID:-} ]] || return 0
+    kill "$REST_PID" 2>/dev/null; wait "$REST_PID" 2>/dev/null
+    REST_PID=
+}
+# HT_RESCUE_REST: where the login's password may not be, with the rescuer still up at Done:
+# anywhere on the image (bko-rescue's session file, repo-url, had it until bko-holt's
+# --wipe-secret took it before the boot stage's programs: one left there is a failed wipe), the
+# config partition (raw), the command lines sampled during the restore (logs/rescue/argv.txt)
+# and this run's logs.  The forms go over ssh's stdin, never in a command line.
+rest_secret_check() {
+    local forms=$R/rest/forms f found
+    [[ $(sshk "$rkey" 'cat > /dev/null; echo up' < "$forms") == up ]] || { harness "rest-server: the image didn't answer for the login's search"; return; }
+    found=$(sshk "$rkey" 'cat > /dev/shm/bb12-forms; grep -rlaF -D skip -f /dev/shm/bb12-forms /run /tmp /var /etc /root /mnt/backotter* /dev/shm 2>/dev/null | grep -v "^/dev/shm/bb12-forms$" | while read -r f; do stat -c "%a %n" "$f"; done; d=$(blkid -L BACKOTTER) && { grep -qaF -f /dev/shm/bb12-forms "$d" && echo "on the config partition $d"; echo "looked: $d"; }; journalctl --no-pager -o cat 2>/dev/null | grep -qF -f /dev/shm/bb12-forms && echo "in the journal"; rm -f /dev/shm/bb12-forms' < "$forms" 2>&1)
+    printf '%s\n' "$found" > "$R/logs/rescue/login-found.txt"
+    grep -q '^looked: /dev/' <<<"$found" || harness "rest-server: the config partition wasn't searched for the login (logs/rescue/login-found.txt)"
+    # (A repo-url still in the session's folder, restlogin.rs's file, is one of these: not wiped.)
+    f=$(grep -v '^looked: ' <<<"$found")
+    [[ -z $f ]] && ok "the login's password: nowhere on the image at Done (bko-rescue's session file with it wiped), nor on its config partition or in its journal" ||
+        bad "the login's password is on the image: ${f//$'\n'/; } (logs/rescue/login-found.txt)"
+    if [[ $(grep -c rustic "$R/logs/rescue/argv.txt") -gt 0 && $(grep -c -- --repo-file "$R/logs/rescue/argv.txt") -gt 0 ]]; then
+        ok "$(wc -l < "$R/logs/rescue/argv.txt") command lines sampled on the image during the restore, bko-holt's --repo-file and rustic-bko's among them"
+    else
+        bad "the command lines sampled on the image have no bko-holt --repo-file or no rustic-bko (logs/rescue/argv.txt)"
+    fi
+    f=$(grep -rlaF -f "$forms" "$R/logs")
+    [[ -z $f ]] && ok "the login's password is in none of this run's logs (command lines, system.json, transcript, load.log, the stick's machines/)" ||
+        bad "the login's password is in ${f//$'\n'/ }"
+    local refused reads
+    refused=$(grep -c '" 401 .*"rustic"$' "$R/logs/rest-access.log"); reads=$(grep -cE '"GET /repo/data/.*" 20[06] .*"rustic"$' "$R/logs/rest-access.log")
+    if ((refused > 0 && reads > 0)); then
+        ok "rest-server: rustic-bko's wrong login refused (401, $refused), and $reads reads of the repository's data with the right one"
+    else
+        bad "rest-server's access log: $refused requests of rustic-bko's refused, $reads reads of the repository's data: neither may be 0 (logs/rest-access.log)"
+    fi
+}
+# HT_VARIANT=rescue's rebuild (RT14), with the rescuer up, the share mounted and the decoy
+# (DECOY) made: the image's own bko-rescue said (logs/rescue-image.txt) and this copy's
+# launcher put in place of its console over SSH (with HT_RESCUE_BIN, that bko-rescue and
+# this copy's bko-store too; with HT_RESCUE_HOLT, that bko-holt); then rescue-drive.py
+# restarts the serial getty from the shell img-boot.py left, and takes bko-rescue from its
+# first screen to Done (logs/rescue/: transcript.txt, result.json; logs/rescue-drive.log).
+# The decoy must keep its filesystem, `status` must see partition, format and close done and
+# nothing next, and load.log is kept, as for the stages.  Then the rescuer goes down.
+rescue_rebuild() {
+    local decoy=$1 stick rc pairs=() a pp=() why
+    stick=$(dirname "$T")/stick
+    local bins="/usr/local/bin/bko-rescue $RHOLT /usr/lib/backotter/console /usr/local/bin/bko-store"
+    sshk "$rkey" "echo \"image: \$(/usr/local/bin/bko-rescue --version 2>&1)\"; sha256sum $bins 2>&1" \
+        > "$R/logs/rescue-image.txt" 2>&1
+    # rput FILE PATH: FILE onto the image at PATH, executable, by a temp file renamed over it
+    # once its sha256 is FILE's (an empty or short copy is never put in place).
+    rput() {
+        local h; h=$(sha256sum < "$1" | cut -d' ' -f1)
+        sshk "$rkey" "cat > '$2.rt14' && h=\$(sha256sum < '$2.rt14' | cut -d' ' -f1) && { [ \"\$h\" = $h ] || { echo \"$2.rt14: sha256 \$h, not $h\"; exit 1; }; } && chmod 755 '$2.rt14' && mv -f '$2.rt14' '$2'" \
+            < "$1" >> "$R/logs/rescuer-setup.log" 2>&1
+    }
+    rput "$stick/layer/usr/lib/backotter/console" /usr/lib/backotter/console ||
+        { harness "rescue image: this copy's launcher couldn't be put in place of its console (logs/rescuer-setup.log)"; vm_down "$rkey"; return; }
+    if [[ -n ${HT_RESCUE_BIN:-} ]]; then
+        rput "$HT_RESCUE_BIN" /usr/local/bin/bko-rescue && rput "$stick/layer/usr/local/bin/bko-store" /usr/local/bin/bko-store ||
+            { harness "rescue image: HT_RESCUE_BIN's bko-rescue couldn't be put on it (logs/rescuer-setup.log)"; vm_down "$rkey"; return; }
+    fi
+    if [[ -n ${HT_RESCUE_HOLT:-} ]]; then
+        rput "$HT_RESCUE_HOLT" "$RHOLT" ||
+            { harness "rescue image: HT_RESCUE_HOLT's bko-holt couldn't be put on it (logs/rescuer-setup.log)"; vm_down "$rkey"; return; }
+    fi
+    sshk "$rkey" "echo \"now: \$(/usr/local/bin/bko-rescue --version 2>&1)\"; sha256sum $bins 2>&1" \
+        >> "$R/logs/rescue-image.txt" 2>&1
+    # (The bko-rescue the run drove, in the ok line: its version (no commit in it) and its
+    # sha256's head, the pin's unless HT_RESCUE_BIN's; and HT_RESCUE_HOLT's bko-holt.)
+    local ver
+    ver="$(sed -n 's/^now: //p' "$R/logs/rescue-image.txt" | head -n 1), sha256 $(awk '$2 == "/usr/local/bin/bko-rescue" { h = substr($1, 1, 12) } END { print h }' "$R/logs/rescue-image.txt"), $( [[ -n ${HT_RESCUE_BIN:-} ]] && echo "HT_RESCUE_BIN's" || echo "the pin's")"
+    [[ -z ${HT_RESCUE_HOLT:-} ]] || ver+="; bko-holt sha256 $(awk -v f="$RHOLT" '$2 == f { h = substr($1, 1, 12) } END { print h }' "$R/logs/rescue-image.txt"), HT_RESCUE_HOLT's"
+    # (Not in ${V:+...}: an apostrophe there opens a quote, as ht1-bsd.sh's.)
+    local put_note=""
+    [[ -z ${HT_RESCUE_BIN:-} ]] || put_note+=", HT_RESCUE_BIN's bko-rescue ($HT_RESCUE_BIN) with this copy's bko-store"
+    [[ -z ${HT_RESCUE_HOLT:-} ]] || put_note+=", HT_RESCUE_HOLT's bko-holt ($HT_RESCUE_HOLT)"
+    say "note: the image's $(sed -n 's/^image: //p' "$R/logs/rescue-image.txt"), the pin's build; this copy's launcher in place of its console$put_note"
+    # img-boot.py's sshd was started from the serial console's shell, so it is in the serial
+    # getty's unit, which the restart stops: it goes into a scope of its own first.
+    sshk "$rkey" 'p=$(cat /run/sshd.pid 2>/dev/null) && [ -n "$p" ] && busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit "ssa(sv)a(sa(sv))" bko-rt14-sshd.scope fail 1 PIDs au 1 "$p" 0 && sleep 1 && grep -q bko-rt14-sshd.scope /proc/$p/cgroup' \
+        >> "$R/logs/rescuer-setup.log" 2>&1 ||
+        { harness "rescue image: the run's sshd couldn't be moved out of the serial getty's unit (logs/rescuer-setup.log)"; vm_down "$rkey"; return; }
+    for a in "${map[@]}"; do [[ $a == --map ]] || pairs+=("$a"); done
+    if [[ -n $gpass ]]; then
+        [[ $gpass == *-passphrase ]] || { bad "HT_VARIANT=rescue: $G's key is $(basename "$gpass"), and bko-rescue asks for a passphrase"; vm_down "$rkey"; return; }
+        pp=(--passphrase-file "$gpass")
+    fi
+    rm -rf "$R/logs/rescue"
+    local login=() sampler=
+    if [[ -n ${HT_RESCUE_REST:-} ]]; then
+        login=(--login-file "$R/rest/password" --login-wrong)
+        mkdir -p "$R/logs/rescue"
+        # Every command line the image has while bko-rescue runs, once each, ten looks a second.
+        TMO=4600 sshk "$rkey" 'rm -f /run/bb12-stop; while [ ! -e /run/bb12-stop ]; do for p in /proc/[0-9]*/cmdline; do tr "\000\n" "  " < $p 2>/dev/null; echo; done; sleep 0.1; done 2>/dev/null | awk "!s[\$0]++ { print; fflush() }"' \
+            > "$R/logs/rescue/argv.txt" 2>/dev/null </dev/null &
+        sampler=$!
+    fi
+    timeout 4500 python3 -B "$HERE/rescue-drive.py" --socket "$IMG_BOOT_RELAY" --ui "$RESCUE_UI" --hostname "$RESCUE_HOST" \
+        --password-file "$S/repo-password" "${pp[@]}" "${login[@]}" --map "$(IFS=,; echo "${pairs[*]}")" --out "$R/logs/rescue" \
+        --restart "setsid -f systemctl --no-block restart serial-getty@ttyS0.service" --timeout 3600 > "$R/logs/rescue-drive.log" 2>&1
+    rc=$?
+    if [[ -n $sampler ]]; then
+        sshk "$rkey" 'touch /run/bb12-stop' || kill "$sampler" 2>/dev/null
+        wait "$sampler" 2>/dev/null
+    fi
+    why=$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d.get("why") or "", "|", " ".join(d.get("profile", {}).get(k, "?").split()[0] for k in ("mode", "lines", "colour")) if d.get("profile") else "")' \
+              "$R/logs/rescue/result.json" 2>/dev/null)
+    if ((rc == 0)); then
+        ok "bko-rescue ($ver; $RESCUE_UI$( [[ $RESCUE_UI == full ]] && echo ", ${why#*| }")) restored $RESCUE_HOST onto ${pairs[*]} over the serial console (logs/rescue/transcript.txt)"
+    else
+        bad "bko-rescue over the serial console ($ver; $RESCUE_UI): ${why%% |*} (rc $rc; logs/rescue/transcript.txt, logs/rescue-drive.log)"
+        RESCUE_FAILED=1
+    fi
+    sshk "$rkey" 'cat /run/bko-holt/log/load.log' > "$R/logs/rebuild-load.log" 2>/dev/null
+    # What bko-rescue left on the stick's config partition (the machine's folder: system.json,
+    # its restore logs), read-only.
+    sshk "$rkey" 'd=$(blkid -L BACKOTTER) && mkdir -p /tmp/bko-rt14-cp && mount -o ro "$d" /tmp/bko-rt14-cp && { tar -C /tmp/bko-rt14-cp -cf - backotter/machines; r=$?; umount /tmp/bko-rt14-cp; exit $r; }' \
+        > "$R/logs/rescue/stick-machines.tar" 2>/dev/null || say "note: the config partition's machines/ couldn't be copied (logs/rescue/stick-machines.tar)"
+    [[ -z ${HT_RESCUE_REST:-} ]] || rest_secret_check
+    # (blkid's own exit said beside its output: 2, no label or filesystem, is a lost decoy, a
+    # FAIL; only no answer at all, ssh's, is the harness's.)
+    local out label
+    out=$(sshk "$rkey" "blkid -o value -s LABEL $decoy; echo \"blkid-rc=\$?\"")
+    if [[ $out =~ (^|$'\n')blkid-rc=([0-9]+)$ ]]; then
+        label=${out%blkid-rc=*}; label=${label%$'\n'}
+        [[ $label == ht1decoy ]] || bad "the decoy lost its filesystem (its label ${label:-none}, blkid exit ${BASH_REMATCH[2]})"
+    else
+        harness "the decoy's label couldn't be read after bko-rescue's restore: ssh got no answer"
+    fi
+    if ((rc == 0)); then
+        if ht_status_read "$R/logs/rebuild-status-after-rescue.txt" sshk "$rkey" "$RHOLT load /mnt/share/layout.json ${map[*]} --only status"; then
+            local st
+            for st in partition format close; do
+                grep -q "^$st  *done" "$R/logs/rebuild-status-after-rescue.txt" || bad "status after bko-rescue's restore: $(grep "^$st " "$R/logs/rebuild-status-after-rescue.txt")"
+            done
+            grep -q "^next: nothing" "$R/logs/rebuild-status-after-rescue.txt" || bad "status after bko-rescue's restore: $(grep '^next' "$R/logs/rebuild-status-after-rescue.txt")"
+        else
+            harness "the load status after bko-rescue's restore couldn't be read (logs/rebuild-status-after-rescue.txt)"
+        fi
+    fi
+    vm_down "$rkey"
+    rest_down
+    rm -rf "$R/rest"
+    rm -f "$R/rescuer.qcow2" "$R/img-key" "$R/img-key.pub" "$IMG_BOOT_RELAY"
+}
+# t2-only-end
 phase_rebuild() {
     say "== rebuild"
     # A rescuer HT_KEEP left up from the last try.
@@ -3656,6 +5110,9 @@ phase_rebuild() {
     else
         qemu-img create -q -f qcow2 -b "$RESCUER_IMG" -F qcow2 "$R/rescuer.qcow2"
     fi
+    # t2-only: rescue
+    [[ -z $RESCUE ]] || rescue_config || return
+    # t2-only-end
     # HT_POOLS: the disks of the pools it leaves out are kept, not targets.
     pools_keep
     # (DOFF: an offline dump's disks are named as the rescuer saw them, vdb on: th_offline.)
@@ -3722,7 +5179,12 @@ phase_rebuild() {
     fi
     IMG_BOOT=${IMG_PLAT:-} vm_up "$R/rescuer.qcow2" "$R/logs/rescuer-serial.log" "${rfw[@]}" "${rblk[@]}" "${rser[@]}" --memory 3072 "${disks[@]}" -- "${RKARGS[@]}" \
         -virtfs "local,path=$S,mount_tag=bkoshare,security_model=none,readonly=on${BS2_VIRTFS_MORE:-}"
-    vm_wait "$rkey" || { bad "rescuer boots"; vm_down "$rkey"; return; }
+    vm_wait "$rkey" "$R/logs/rescuer-serial.log" ||
+        { local why; why=$(img_dead "$R/logs/rescuer-serial.log"); bad "rescuer boots${why:+: $why}"
+          # (No sshd to power it off by: vm_down would wait 180 s for that.)
+          # shellcheck disable=SC2046  # PIDs
+          [[ -z $why ]] || kill $(ht_qemus "$R") 2>/dev/null
+          vm_down "$rkey"; return; }
     fi
     if [[ $VARIANT == img ]]; then
         # (After QEMU opened the image: the pin unchanged now means the
@@ -3758,6 +5220,9 @@ phase_rebuild() {
     ok "rescuer up, share mounted"
     # t2-only: json
     [[ -z $JSON_RUN ]] || json_keys_put "$rkey" || { bad "rescuer setup (the key files into $JKEYS)"; vm_down "$rkey"; return; }
+    # t2-only-end
+    # t2-only: rescue
+    if [[ -n $RESCUE ]]; then rescue_rebuild "$decoy"; return; fi
     # t2-only-end
     # (bs2's leftovers set: a seed, and what the rescuer found on the disk.)
     [[ $VARIANT != bs2 ]] || bs2_before_load || { vm_down "$rkey"; return; }
@@ -3806,6 +5271,16 @@ for ds in ((d["storage"].get("zfs") or {}).get("tools") or {}).get("datasets") o
         print(f"--key-file {ds['name']}=/mnt/share/passphrase")
 PY
 ))
+# t2-only: luksunread
+    if [[ -n $LUNREAD ]]; then
+        lunread_refusal "${map[@]}" "${flags[@]}" || { kept_or_down; return; }
+        flags+=("${LOAD_ARGS[@]}")
+    fi
+# t2-only-end
+# t2-only: key-file-from
+    # (The key files come back in the stage loop, at KFF.)
+    if [[ -n $KFF ]]; then kff_split "${flags[@]}" || { kept_or_down; return; }; flags=("${KFF_REST[@]}"); fi
+# t2-only-end
     # The fitting variants' own checks come before the dry run (and for
     # nearfull and refuse they are as far as the run goes), on load's
     # arguments as they are here, without --fit-largest: one of the checks is
@@ -3894,6 +5369,13 @@ PY
         ((resumed)) && tag=$s-$((resumed + 1))
         [[ $s == restore || $s == oneshot ]] && extra=("${repo[@]}")
         [[ $s == oneshot ]] && how=(--through close)
+# t2-only: key-file-from
+        [[ -z $KFF || $s != "$KFF" ]] || map+=("${KFF_KEYS[@]}")
+# t2-only-end
+# t2-only: new-passphrase
+        # (Between the restore and boot stages: what assemble's prompt would have made.)
+        [[ -z $NEWPASS || $s != boot ]] || newpass_add || { kept_or_down; return; }
+# t2-only-end
         TMO=3600 load_step 0 "$tag" "${map[@]}" "${extra[@]}" "${how[@]}" --commit || {
             sshk "$rkey" 'cat /run/bko-holt/log/load.log' > "$R/logs/rebuild-load.log"
             # What the rescuer looked like when the stage failed.
@@ -3923,6 +5405,7 @@ PY
     sshk "$rkey" 'cat /run/bko-holt/log/load.log' > "$R/logs/rebuild-load.log"
     ! gnomeos_is || gnomeos_load_check
     [[ ${HT_NVRAM:-} != 1 ]] || sshk "$rkey" 'efibootmgr -v' > "$R/logs/rescuer-nvram.txt" 2>&1
+    parrot_nvram_check
     [[ $VARIANT != bs2 ]] || bs2_after_load
     [[ ${HT_KEEP:-} == 1 ]] && { kept_or_down; return; }
     # (bs2: QEMU quits once the targets are let go of and synced: ht1-bs2.sh.)
@@ -4023,7 +5506,10 @@ restored_journal() {
         rm -rf "$d"; RJ_NOTE="no journal: its disks don't mount, logs/restored-journal-mount.log"; return
     fi
     HT_MOUNTED=$DST_MP
+    # (SteamOS: /var/log is a bind of home's .steamos/offload/var/log, and
+    # var's own var/log an empty mount point: docs/design/steamos.md.)
     j=$DST_MP/var/log/journal
+    [[ -d $DST_MP/home/.steamos/offload/var/log/journal ]] && j=$DST_MP/home/.steamos/offload/var/log/journal
     id=$(grep -aoE 'bootid=[0-9a-f]{32}' "$R/logs/restored-serial.log" | tail -n 1 | cut -d= -f2)
     if [[ ! -d $j ]]; then
         RJ_NOTE="no journal: no /var/log/journal on the restored root"
@@ -4038,26 +5524,46 @@ restored_journal() {
     rm -rf "$d"
 }
 
-phase_verify() {
-    say "== verify"
-    tinyhat_env || return
-    easyos_env || return
-    gnomeos_env || return
-    pools_keep   # (HT_POOLS's kept disks: boot_each_disk)
-    [[ $VARIANT != bs2 ]] || bs2_verify_begin
-    # A rescuer HT_KEEP left up has the targets open.
-    [[ -z $(ht_qemus "$R") ]] || vm_down "$rkey"
-    mkdir -p "$DST_MP"
-    local key=(); [[ -n $gpass ]] && key=(--key "$gpass")
-    local -x VM_MOUNT_BTRFS_ROOT; VM_MOUNT_BTRFS_ROOT=$(tu_mount_root)   # (as in backup)
+# What the restored disk's record beside its boot needs of memory, in KiB: the
+# guest's, as its source phase measured it (phases.tsv: the same boot and dump),
+# with a tenth on top, and the judging's, 8.5 times the source's record as JSON
+# (fsmeta.py compare and judge.py hold both records: 5.2 to 8.6 times it over 47
+# kept records of 25 MB to 670 MB, chopin and clementi 2026-12-23; python3's own
+# 64 MiB count for more in a smaller one).  Nothing where either is unknown.
+verify_need() {
+    local vm f js; f=$(ht_meta src)
+    vm=$(awk -F'\t' '$1 == "source" { a = $5 } END { print a }' "$R/logs/phases.tsv" 2>/dev/null)
+    [[ $vm =~ ^[1-9][0-9]*$ && -s $f ]] || return 0
+    if [[ $f == *.zst ]]; then js=$(zstd -dcq -- "$f" | wc -c); else js=$(stat -c %s "$f"); fi
+    [[ $js =~ ^[1-9][0-9]*$ ]] || return 0
+    echo $((vm * 11 / 10 + 65536 + js / 1024 * 17 / 2))
+}
+dst_stat() { stat -L -c '%n: %s bytes, written %y' "${dst[@]}" 2>&1; }
+# The record made beside the boot (phase_verify's dst0, from before both) is of
+# the disk as load left it: its files weren't written since.
+dst_unwritten() {
+    [[ -n $dst0 ]] || return 0
+    local now; now=$(dst_stat)
+    [[ $now == "$dst0" ]] || harness "the restored disk was written to while it was recorded beside its boot: $(comm -13 <(sort <<<"$dst0") <(sort <<<"$now") | tr '\n' ';'), before: $(comm -23 <(sort <<<"$dst0") <(sort <<<"$now") | tr '\n' ';')"
+    dst0=""
+}
+
+# phase_verify's: the restored disk mounted read-only, recorded and judged
+# against the source's record, with the checks of its files (its key,
+# VM_MOUNT_BTRFS_ROOT).
+verify_tree() {
     # (As in backup: vm-mount and vm-umount ignore TERM, INT and HUP.)
     if (trap '' TERM INT HUP; exec "$T/vm-mount" --ro "${extra_dst[@]}" "${key[@]}" "${dst[0]}" "$DST_MP") > "$R/logs/verify-mount.log" 2>&1; then
         HT_MOUNTED=$DST_MP
         python3 "$T/compare/fsmeta.py" record "$DST_MP" "$(ht_meta_new dst)" "${BS2_FSMETA[@]}" > "$R/logs/fsmeta-dst.log" 2>&1
         [[ $VARIANT != bs2 ]] || bs2_after_dst_record
+        steamos_origins "$DST_MP" restored
         esp_record "$DST_MP" dst >> "$R/logs/esp-record.log" 2>&1 || bad "record the restored ESPs that nothing mounts (logs/esp-record.log)"
         truenas_record "$DST_MP" dst
         mok_check "$DST_MP"
+# t2-only: kylin
+        kylin_lacks_check
+# t2-only-end
 # t2-only: rolog
         [[ -z $ROLOG ]] || rolog_restored_tree
 # t2-only-end
@@ -4065,6 +5571,9 @@ phase_verify() {
         tu_record_dst "$DST_MP"
         (trap '' TERM INT HUP; exec "$T/vm-umount" "$DST_MP") >> "$R/logs/verify-mount.log" 2>&1; HT_MOUNTED=
         python3 "$T/compare/fsmeta.py" compare "$(ht_meta src)" "$(ht_meta dst)" > "$R/logs/fsmeta-compare.txt" 2>&1
+# t2-only: mx254luks
+        mx_home
+# t2-only-end
         # (--reformat onto btrfs: the source's swap files, which load makes again NOCOW.)
         swapsof=(); [[ ${#REFORMAT[@]} -eq 0 || ! -f $R/dumps/src.json ]] || swapsof=(--swap-files-of "$R/dumps/src.json")
         # (Tiny Hat: the source's dump says its architecture, and so the ESP's loader.)
@@ -4074,6 +5583,10 @@ phase_verify() {
         local kdl=(); [[ ! -s $R/logs/source-kdelinux-versions.txt ]] || kdl=(--kdelinux "$(head -n 1 "$R/logs/source-kdelinux-versions.txt")")
         # (GNOME OS: the ESP held to the source's bytes, the staged raw images left out: judge.py's GNOMEOS_SOURCE.)
         ! gnomeos_is || kdl+=(--gnomeos)
+        # (SteamOS: what the /etc overlays' origins, which load rewrites, name in each tree; without both a DIFF.)
+        if steamos_is && [[ -s $R/logs/source-steamos-origins.json && -s $R/logs/restored-steamos-origins.json ]]; then
+            kdl+=(--steamos-origins "$R/logs/source-steamos-origins.json" "$R/logs/restored-steamos-origins.json")
+        fi
         # (EasyOS: a running one's dump, so load's reset of its running
         # flags is expected, and required: judge.py's easyos_flags.)
         ((easyos)) && kdl+=(--easyos-dump "$R/dumps/src.json")
@@ -4093,6 +5606,40 @@ phase_verify() {
         truenas_judge_tree
     else
         bad "mount the restored disk"
+    fi
+}
+
+phase_verify() {
+    say "== verify"
+    # t2-only: rescue
+    [[ -z $RESCUE_FAILED ]] || { say "note: verify not run: bko-rescue's restore didn't end in Done (its FAIL above)"; return; }
+    # t2-only-end
+    tinyhat_env || return
+    easyos_env || return
+    gnomeos_env || return
+# t2-only: mx254luks
+    mx_env || return
+# t2-only-end
+    pools_keep   # (HT_POOLS's kept disks: boot_each_disk)
+    [[ $VARIANT != bs2 ]] || bs2_verify_begin
+    # A rescuer HT_KEEP left up has the targets open.
+    [[ -z $(ht_qemus "$R") ]] || vm_down "$rkey"
+    mkdir -p "$DST_MP"
+    local key=(); [[ -n $gpass ]] && key=(--key "$gpass")
+    local -x VM_MOUNT_BTRFS_ROOT; VM_MOUNT_BTRFS_ROOT=$(tu_mount_root)   # (as in backup)
+    # The files as load left them, recorded and judged, and the restored disk's
+    # own boot: both at once where ht_overlap has the room, else in turn, the
+    # files first.  Neither writes to the disk: vm-mount --ro and its qemu-nbd
+    # and QEMU under -snapshot all open it read-only, the boot's writes going to
+    # its overlay in R/tmp; dst_unwritten holds the run to that.  Always in turn:
+    # BackShot2's cases (ht1-bs2.sh has steps between the two) and EasyOS's,
+    # whose boot is timed (easyos_boot).
+    local dst0=""
+    if [[ $VARIANT != bs2 ]] && ((!easyos)) && ht_overlap "the restored disk's record, beside its boot" "$(verify_need)"; then
+        dst0=$(dst_stat); HT_MOUNTED=$DST_MP
+        ht_beside verify_tree
+    else
+        verify_tree
     fi
     slack_mbr_check
     # A --guest-tpm guest's restored disk boots on a new machine's TPM (gvars).
@@ -4114,8 +5661,9 @@ phase_verify() {
     local t0=$SECONDS
     CONSOLE_KEY=$ckey vm_up "${dst[0]}" "$R/logs/restored-serial.log" --snapshot "${fw[@]}" "${dvfw[@]}" "${BS2_VFW[@]}" "${extra_dst[@]}"
     if ! vm_wait "$gkey"; then
-        snap_hold "$R"; vm_down "$gkey"; restored_journal
-        bad "the restored disk boots by itself (no SSH; logs/restored-serial.log; $RJ_NOTE)"; return
+        local pn="its QEMU had ended"; [[ -z $(ht_qemus "$R") ]] || pn=$(port_note "$PORT")
+        snap_hold "$R"; vm_down "$gkey"; ht_join; dst_unwritten; restored_journal
+        bad "the restored disk boots by itself (no SSH: $pn; logs/restored-serial.log; $RJ_NOTE)"; return
     fi
     ok "the restored disk boots by itself, SSH with the guest's key"
     easyos_boot restored $((SECONDS - t0))
@@ -4143,17 +5691,22 @@ phase_verify() {
         fi
     fi
     bootstate "$gkey" > "$R/logs/restored-bootstate.txt"
-    if ! bootstate_same "$R/logs/source-bootstate.txt" "$R/logs/restored-bootstate.txt"; then
+    if ! bootstate_known "$R/logs/source-bootstate.txt"; then :   # (a K's from before: rerun its source phase)
+    elif ! bootstate_same "$R/logs/source-bootstate.txt" "$R/logs/restored-bootstate.txt"; then
         bad "boot state: source $(tr '\n' ' ' < "$R/logs/source-bootstate.txt"), restored $(tr '\n' ' ' < "$R/logs/restored-bootstate.txt")"
     elif cmp -s <(head -1 "$R/logs/source-bootstate.txt") <(head -1 "$R/logs/restored-bootstate.txt"); then
         ok "boot state as the source's ($(head -1 "$R/logs/restored-bootstate.txt"))"
     else
         ok "boot state no worse than the source's (running; the source's $(tr '\n' ' ' < "$R/logs/source-bootstate.txt" | sed 's/ $//'))"
     fi
+# t2-only: probe
+    ht_probe dst "$gkey"
+# t2-only-end
     tinyhat_record restored "$gkey"; tinyhat_compare restored "$( ((uefi)) && echo uefi || echo bios)"
     easyos_record restored "$gkey"; easyos_compare restored
     lvmid_check "$gkey"
     keyfiles_check "$gkey"
+    parrot_check "$gkey"
     sb_check "$gkey"
     selinux_check "$gkey"
     solus_loader_check "$gkey"
@@ -4181,8 +5734,21 @@ phase_verify() {
     gput "$gkey" "$S/bko-holt" /root/bko-holt
     ! gnomeos_is || gnomeos_check
     solus_mount_boot restored "$gkey"
-    sshk "$gkey" '/root/bko-holt dump; rm -f /root/bko-holt' > "$R/dumps/dst.json" 2> "$R/logs/restored-dump.err" || bad "dump of the restored system"
+    # A deepin source's dump kept its LUKS2 header (phase_source's dflags),
+    # and dump's deepin note (a warning) depends on that: the restored
+    # system's is made with the same flags, so the notes compare
+    # (t2h-20261214T2127-a64c).  The header goes to /run/bko-holt/luks-headers
+    # (RAM); storage.luks_headers is judge.py's to ignore.
+    local rflags=()
+    if python3 -I -c 'import json, sys
+d = json.load(open(sys.argv[1]))
+sys.exit(0 if (d.get("boot") or {}).get("deepin") and (d.get("storage") or {}).get("luks_headers") else 1)' "$R/dumps/src.json" 2>/dev/null; then
+        read -ra rflags <<<"$(sshk "$gkey" 'for d in $(blkid -t TYPE=crypto_LUKS -o device); do printf -- "--keep-luks-header %s " "$d"; done')"
     fi
+    sshk "$gkey" "/root/bko-holt dump${rflags[*]:+ ${rflags[*]}}; rm -f /root/bko-holt" > "$R/dumps/dst.json" 2> "$R/logs/restored-dump.err" || bad "dump of the restored system"
+    fi
+    # (What follows reads what verify_tree wrote, or mounts the disk.)
+    ht_join; dst_unwritten
     # An ostree source's baseline (its source phase): the rollback boots too,
     # after the dump, which is of the default boot as the source's was.
     [[ ! -f $R/logs/source-ostree-rollback.txt ]] || ostree_verify
@@ -4200,6 +5766,8 @@ phase_verify() {
     [[ ! -f $R/logs/source-kdelinux-versions.txt ]] || kdelinux_verify
     # And a GNOME OS source's other versions, by bootctl set-oneshot.
     ! gnomeos_is || gnomeos_verify
+    # And a SteamOS source's other slot and its default again, by --reboot-other.
+    ! steamos_is || steamos_verify
     if [[ $VARIANT == bs2 ]]; then bs2_restored_down; else vm_down "$gkey"; fi
     # A GNOME OS source with GTPM: cell d, the restored disk on a new machine.
     gnomeos_cell_d
@@ -4222,8 +5790,17 @@ phase_verify() {
 # t2-only: rolog
     [[ -z $ROLOG ]] || rolog_judge_src
 # t2-only-end
+# t2-only: luksunread
+    [[ -z $LUNREAD ]] || lunread_judge
+# t2-only-end
+    # SteamOS: what the restored /etc overlays' origins named before the first
+    # boot, which the restored system may have changed by its dump, and what
+    # the source's did on its disk, which it may have changed after its dump.
+    local preboot=()
+    ! steamos_is || [[ ! -s $R/logs/restored-steamos-origins.json ]] || preboot=(--steamos-preboot "$R/logs/restored-steamos-origins.json")
+    ! steamos_is || [[ ! -s $R/logs/source-steamos-origins.json ]] || preboot+=(--steamos-source "$R/logs/source-steamos-origins.json")
     # (--reformat first: --degraded has to come right before the dumps.)
-    if python3 "$HERE/judge.py" "${REFORMAT[@]}" "${how[@]}" "$jsrc" "$R/dumps/dst.json" > "$R/logs/judge.txt" 2>&1; then
+    if python3 "$HERE/judge.py" "${REFORMAT[@]}" "${preboot[@]}" "${how[@]}" "$jsrc" "$R/dumps/dst.json" > "$R/logs/judge.txt" 2>&1; then
         ok "the dumps agree ($(tail -1 "$R/logs/judge.txt"))"
     else
         bad "the dumps differ: $(grep -c '^DIFF' "$R/logs/judge.txt") fields (logs/judge.txt)"
@@ -4259,14 +5836,70 @@ phase_verify() {
     # t2-only-end
 }
 
+# What a run of these guests always says, for ht1-lib.sh's ht_always_held.  Most of the checks here go
+# by what the source is found to have (its dump, its records, a file beside its disk), and without it
+# they say nothing: another boot environment or slot to boot, an NVRAM entry, a key file, a snapshot.
+# A guest added here has said each in its runs; one that loses the thing for good (an update of the
+# guest) leaves the list.  Not BackShot2's cases, which change the layout, nor a run by hand whose
+# setting takes a check away.
+ht_always() {
+    [[ $VARIANT != bs2 && -n ${HT_SOURCE_PREP-unset} && ! $dbg =~ \ HT_(THROUGH|SOURCE_PREP|BOOT_EACH_DISK)= ]] || return 0
+    cat <<'EOF'
+source 1 deepin25|gnomeos51-tpm the source's kept LUKS2 headers copied
+backup 1 nobara44 rawvol:
+backup 1 gnomeos51(-tpm)? rawpart:
+verify 1 gentoo|alpine324-lvm|guix15-lvm GRUB's embedded lvmid
+verify 1 chimera-uefi|debian13-hostile|debian14|gentoo-systemd|peppermint|sparky crypttab's key files as on the source
+verify 1 anduinos2|garuda|kdelinux(-luks)?|leap16|microos|tumbleweed btrfs read-only snapshots
+verify 1 cachyos-zfs|debian14|deepin25|guix15(-luks|-lvm|-zfs)?|kaos|kdelinux(-luks)?|lubuntu2604|mageia10|nobara44|pearos2611|pikaos4|proxmox9(-mirror)?|sparky|steamos3|truenas25|tuxedo|ultramarine45|void-zbm(-enc)? the restored disk booted through the source's NVRAM entry
+verify 1 proxmox9(-mirror)? proxmox-boot-tool's ESPs
+verify 1 truenas25(-mirror)? TrueNAS's ESPs
+verify 2 proxmox9-mirror|truenas25-mirror restored disk
+verify 1 kinoite44 ostree: the restored rollback boot
+verify 1 vanilla3 abroot: the restored "
+verify 2 guix15(-bios|-luks|-lvm|-zfs)? guix: the restored disk boots generation
+verify 3 microos transactional: slot
+verify 1 truenas25(-mirror)? TrueNAS: every BE's config database
+verify 1 truenas25(-mirror)? TrueNAS: the oldest BE activated and booted
+verify 1 kdelinux kdelinux: the restored set-oneshot boot
+verify 1 kdelinux-luks kdelinux: the restored default boot
+verify 1 gnomeos51(-tpm)? gnomeos: the restored set-oneshot boot
+verify 1 gnomeos51(-tpm)? raw partitions:
+verify 2 gnomeos51-tpm cell c:
+verify 2 gnomeos51-tpm cell d:
+verify 1 steamos3 steamos: the restored --reboot-other boot of slot
+verify 2 void-zbm(-enc)? ZFSBootMenu: the restored boot of
+verify 1 void-zbm(-enc)? ZFSBootMenu: images, boot environments
+EOF
+}
+
 : > "$R/report.txt"
 say "HoltTest1 $G, run $RUN, $(date -u +%FT%TZ), phases: ${PHASES[*]}"
 ht_manifest "$RESCUER_IMG" "$BIN/bcachefs" "$BIN"/*.deb "$S/bko-holt"
+# t2-only: rescue
+# (The driver, its helpers and the launchers this copy puts on the image, by their sha256: the
+# manifest's own list has the harness, not them.  And the bko-rescue the run will drive.)
+[[ -z $RESCUE ]] || for f in "${RESCUE_INPUTS[@]}" "${HT_RESCUE_BIN:-$IMG_PIN/bko-rescue}"; do
+    [[ ! -f $f ]] || echo "sha256 $(sha256sum "$f" | cut -d' ' -f1) $f"
+done >>"$R/logs/manifest.txt"
+# (phases.tsv's rows before this run's phases: a rerun of some phases in R has the others'.)
+rows0=0; [[ -z $RESCUE ]] || rows0=$(awk 'NR > 1' "$R/logs/phases.tsv" 2>/dev/null | grep -c .)
+# t2-only-end
 # Each phase needs the one before it: stop at the first that fails.
 for p in "${PHASES[@]}"; do
     ht_phase_start "$p"; "phase_$p"; [[ $VARIANT != bs2 ]] || bs2_phase_after "$p"; ht_phase_end "$p"
     [[ $fails == 0 ]] || { say "stopped after $p"; break; }
 done
+# t2-only: rescue
+# A shell error in a phase (bash's "bad substitution", say) ends the whole loop above, and
+# the script goes on from here with no FAIL said: a PASS (as ht1-bsd.sh's rt14u run had it).
+# With no FAIL, every phase asked for has its phases.tsv row.
+if [[ -n $RESCUE && $fails == 0 ]]; then
+    ran=$(($(awk 'NR > 1' "$R/logs/phases.tsv" 2>/dev/null | grep -c .) - rows0))
+    ((ran == ${#PHASES[@]})) ||
+        harness "the run ended after $ran of its ${#PHASES[@]} phases (${PHASES[*]}), with no FAIL said: a shell error in the ${PHASES[ran]:-next} phase (the run's log)"
+fi
+# t2-only-end
 # t2-only: json
 [[ -z $JSON_RUN ]] || json_done
 # t2-only-end

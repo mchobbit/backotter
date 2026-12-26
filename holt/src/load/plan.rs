@@ -6,6 +6,7 @@ use super::commands::{self, Built};
 use super::layout::Layout;
 use super::target::{self, Mapping};
 use super::{EXIT_OK, EXIT_PLAN_PROBLEMS, Options, Stage};
+use crate::redact::address;
 use crate::sys::Sys;
 
 /// Where `plan` looks for the programs the stages run.  Haiku's own come
@@ -45,20 +46,43 @@ pub fn on_path(sys: &Sys, prog: &str) -> bool {
     find(sys, prog).is_some()
 }
 
+/// Where a script finds PROGRAM: there too where only the caller's PATH,
+/// which a step's shell has, leads to it.
+fn on_shells_path(sys: &Sys, prog: &str) -> bool {
+    on_path(sys, prog)
+        || std::env::var_os("PATH").is_some_and(|p| {
+            std::env::split_paths(&p).any(|d| sys.is_file(&d.join(prog).to_string_lossy()))
+        })
+}
+
 /// The programs each stage runs here (not inside the restored system's
-/// chroot, whose own tools are restored with it).
-fn missing_tools(sys: &Sys, built: &Built) -> Vec<Problem> {
+/// chroot, whose own tools are restored with it): each step's own, and, of
+/// the stages SCRIPTS, those its script can't do without (load/shtools.rs).
+fn missing_tools(sys: &Sys, built: &Built, scripts: &[Stage]) -> Vec<Problem> {
     let mut out: Vec<Problem> = Vec::new();
     for (stage, cmds) in &built.stages {
         // The wipe after boot's key steps is bko-holt's own (exec.rs).
-        for c in cmds.iter().filter(|c| !c.argv.is_empty() && !c.wipes_keys) {
-            // Behind `env VAR=VALUE...` (mkfs.xfs of a small XFS): the
-            // program env runs.
-            let behind = (c.argv[0] == "env")
-                .then(|| super::jsonout::program_of(c))
-                .flatten();
-            let prog = behind.as_ref().unwrap_or(&c.argv[0]);
-            if !on_path(sys, prog) && !out.iter().any(|m| m.starts_with(&format!("{prog} "))) {
+        for c in cmds.iter().filter(|c| !c.wipes_keys) {
+            let mut missing: Vec<String> = Vec::new();
+            if let Some(first) = c.argv.first() {
+                // Behind `env VAR=VALUE...` (mkfs.xfs of a small XFS): the
+                // program env runs.
+                let behind = (first == "env")
+                    .then(|| super::jsonout::program_of(c))
+                    .flatten();
+                let prog = behind.as_ref().unwrap_or(first);
+                if !on_path(sys, prog) {
+                    missing.push(prog.clone());
+                }
+            }
+            if scripts.contains(stage) {
+                let needed = super::shtools::needed(c).into_iter();
+                missing.extend(needed.filter(|p| !on_shells_path(sys, p)));
+            }
+            for prog in missing {
+                if out.iter().any(|m| m.starts_with(&format!("{prog} "))) {
+                    continue;
+                }
                 out.push(
                     Problem::new(
                         ProblemCode::ToolMissing,
@@ -76,9 +100,75 @@ fn missing_tools(sys: &Sys, built: &Built) -> Vec<Problem> {
     out
 }
 
+/// The tools that are installed here and don't work, for a run that wipes
+/// the targets: `lvm version` fails and BUILT makes volume groups, `lvm
+/// segtypes` fails and it makes thin pools, or `zpool upgrade -v` fails and
+/// it makes pools (not those that come back with a raw volume's bytes).
+/// None of the three touches a disk.  The assemble stage's commands of the
+/// same tool would fail too, once the partition stage has erased
+/// everything; so it is said before, as for a tool that isn't installed
+/// (`missing_tools`), and no option goes on (the user's decision,
+/// 2026-12-22).  On Linux, zpool answers only once the zfs module is loaded,
+/// which nothing may have done yet: loaded first, as the filesystems' are
+/// (kernelfs.rs `has_driver`).  Not for a run that wipes nothing: a later
+/// stage must not be kept from disks that are erased already.
+fn failing_tools(sys: &Sys, built: &Built) -> Vec<Problem> {
+    let steps = |prog: &'static str| {
+        let assemble = built.stage(Stage::Assemble).iter();
+        assemble.filter(move |c| c.argv.first().is_some_and(|a| a == prog))
+    };
+    // (vgcfgrestore's last argument is the group.)
+    let groups: Vec<&str> = steps("vgcfgrestore")
+        .filter_map(|c| c.argv.last().map(String::as_str))
+        .collect();
+    let problem = |prog: &str, args: &[&str], text: String| {
+        Problem::new(ProblemCode::ToolFailed, text)
+            .with("program", prog)
+            .with("command", format!("{prog} {}", args.join(" ")))
+    };
+    let mut out = Vec::new();
+    // lvcreate makes the thin pools; the other LVs are vgcfgrestore's.
+    let asked = [
+        (!groups.is_empty()).then_some("version"),
+        steps("lvcreate").next().map(|_| "segtypes"),
+    ];
+    let failed = asked
+        .into_iter()
+        .flatten()
+        .find(|a| sys.fails("lvm", &[*a]));
+    if let Some(arg) = failed {
+        let thin = if arg == "segtypes" {
+            "thin pools of the "
+        } else {
+            ""
+        };
+        out.push(problem("lvm", &[arg], format!(
+            "LVM doesn't work here: `lvm {arg}` fails, so the {thin}volume group(s) {} couldn't be made, and the restore would stop with the disks already erased; run it to see why, or start a current rescue stick, then plan again",
+            groups.join(", ")
+        )));
+    }
+    if built.pools.is_empty() || !sys.installed("zpool") {
+        return out;
+    }
+    let linux = crate::other::Family::current().is_none();
+    if linux && sys.runs_commands() && !sys.exists("/sys/module/zfs") {
+        let _ = sys.run("modprobe", &["-q", "zfs"]);
+    }
+    let args = ["upgrade", "-v"];
+    if sys.fails("zpool", &args) {
+        let how = if linux { " (`modprobe zfs`)" } else { "" };
+        out.push(problem("zpool", &args, format!(
+            "ZFS doesn't work here: `zpool upgrade -v` fails, so the pool(s) {} couldn't be made, and the restore would stop with the disks already erased; run it to see why, load ZFS's kernel module{how} or start a current rescue stick, then plan again",
+            built.pools.join(", ")
+        )));
+    }
+    out
+}
+
 /// load's LVM commands take --devices and --devicesfile, which lvm2 has had
 /// since 2.03.12: an older one is a problem for a layout with volume groups.
-/// (An lvm that won't say its version is left to `missing_tools`.)
+/// (An lvm that won't say its version is left to `missing_tools` and
+/// `failing_tools`.)
 fn lvm_problem(sys: &Sys, layout: &Layout) -> Option<Problem> {
     if layout
         .v
@@ -106,7 +196,8 @@ fn lvm_problem(sys: &Sys, layout: &Layout) -> Option<Problem> {
 /// lvm2 with thin support (`lvm segtypes` lists thin-pool), `thin_check`
 /// (thin-provisioning-tools: lvm2 runs it on a pool's metadata when it
 /// activates the pool) and the kernel's dm-thin-pool.  What can't be asked
-/// (no lvm, no kernel release) is left to `missing_tools`.
+/// (no lvm, no kernel release) is left to `missing_tools`, an lvm that fails
+/// to `failing_tools`.
 fn thin_problems(sys: &Sys, layout: &Layout) -> Vec<Problem> {
     use crate::json::Value;
     let thin = layout
@@ -203,7 +294,7 @@ fn source_disks(layout: &Layout, dev: &str) -> Vec<String> {
 }
 
 /// "a", "a and b", "a, b and c".
-fn and_list(items: &[String]) -> String {
+pub(super) fn and_list(items: &[String]) -> String {
     match items.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
         Some((last, _)) => last.clone(),
@@ -417,9 +508,9 @@ fn zfs_problems(sys: &Sys, layout: &Layout, notes: &mut Notes) -> Vec<Problem> {
         return out;
     }
     // No zpool here, or one that fails: nothing can be said about its
-    // features, and a missing zpool is missing_tools' to report.  One that
-    // answers (exit 0) with no table we can read, or with nothing at all,
-    // leaves them unchecked: a note says so, as no reason to refuse.
+    // features, and that is missing_tools' or failing_tools' to report.
+    // One that answers (exit 0) with no table we can read, or with nothing
+    // at all, leaves them unchecked: a note says so, as no reason to refuse.
     let ran = sys.run("zpool", &["upgrade", "-v"]);
     let known = ran.as_deref().map(zpool_features);
     let mut unchecked: Vec<&str> = Vec::new();
@@ -560,6 +651,80 @@ fn archiver_problem(sys: &Sys, opts: &Options) -> Option<Problem> {
     }
 }
 
+/// Why --repo-file's file gives the archiver no address, for a run that
+/// has the archiver read the repository yet (`rawlist::before_restore`:
+/// bko-rescue's is wiped with its keys in the boot stage).  Under --json,
+/// what `json_problems` says of the file itself isn't said again.
+fn repo_file_problem(opts: &Options, sys: &Sys) -> Option<Problem> {
+    let f = opts.repo_file.as_deref()?;
+    if !super::rawlist::before_restore(opts) {
+        return None;
+    }
+    if opts.json && key_file_unsafe(sys, f, false).is_some() {
+        return None;
+    }
+    let why = crate::repofile::unusable(f, &sys.p(f))?;
+    Some(
+        Problem::new(
+            ProblemCode::KeyFileUnsafe,
+            format!("--repo-file {f}: it {why}"),
+        )
+        .with("name", crate::json::Value::Null)
+        .with("path", f)
+        .with("check", "address"),
+    )
+}
+
+/// The archiver EXE must know every option the restore stage gives it
+/// (`Built::restore_options`): an older rustic-bko stops at one it doesn't
+/// know (--target-metadata, since 0.11.4+backotter.10), with the targets
+/// erased already, and one without --strict-exit would pass over what it
+/// couldn't restore.  Its `restore --help` lists what it knows, each option
+/// at the start of a line; no answer to that is no problem of it.  Not for
+/// a run of one stage that doesn't come before the restore's.
+fn archiver_lacks(sys: &Sys, opts: &Options, exe: &str, built: &Built) -> Option<Problem> {
+    if built.restore_options.is_empty()
+        || matches!(
+            opts.only,
+            Some(Stage::Open | Stage::Boot | Stage::Close | Stage::Status)
+        )
+    {
+        return None;
+    }
+    let help = sys.run_file(exe, &["restore", "--help"])?;
+    let known: Vec<&str> = help
+        .lines()
+        .flat_map(|l| {
+            l.split_whitespace()
+                .take_while(|w| w.starts_with('-'))
+                .map(|w| w.trim_end_matches(','))
+        })
+        .collect();
+    let lacks: Vec<&str> = built
+        .restore_options
+        .iter()
+        .map(String::as_str)
+        .filter(|o| !known.contains(o))
+        .collect();
+    if lacks.is_empty() {
+        return None;
+    }
+    let version = sys.run_file(exe, &["--version"]).unwrap_or_default();
+    Some(
+        Problem::new(
+            ProblemCode::ArchiverNotBko,
+            format!(
+                "{} ({}) has no restore {}, which the restore stage gives it: use rustic-bko 0.11.4+backotter.11 or newer",
+                opts.archiver,
+                version.trim(),
+                lacks.join(", ")
+            ),
+        )
+        .with("program", &opts.archiver)
+        .with("version", version.trim()),
+    )
+}
+
 pub struct Planned {
     pub mapping: Mapping,
     pub built: Built,
@@ -600,7 +765,7 @@ fn json_problems(layout: &Layout, opts: &Options, sys: &Sys, built: &Built) -> V
     let mut out = Vec::new();
     if let Some(repo) = &opts.repo {
         if repo_has_password(repo) {
-            out.push(Problem::new(ProblemCode::RepoHasPassword, "--repo: the repository's URL holds a password; under --json it goes in --password-file FILE, never on the command line"));
+            out.push(Problem::new(ProblemCode::RepoHasPassword, "--repo: the repository's URL holds a password; under --json a rest-server's login goes in --repo-file FILE, never on the command line"));
         }
         if opts.password_file.is_none() {
             out.push(Problem::new(ProblemCode::PasswordNeeded, "--repo: give the repository's password with --password-file FILE (under --json nothing asks for it)"));
@@ -628,17 +793,22 @@ fn json_problems(layout: &Layout, opts: &Options, sys: &Sys, built: &Built) -> V
             passphrase.push(name.to_string());
         }
     }
+    // The key file's NAME, else the flag of a file of the repository's:
+    // its password, its address with a login (crate::repofile), its sftp
+    // key (crate::sftp).
     let files = opts
         .key_files
         .iter()
-        .map(|(n, f)| (Some(n.as_str()), f.as_str()))
-        .chain(opts.password_file.iter().map(|f| (None, f.as_str())));
-    for (name, path) in files {
+        .map(|(n, f)| (Some(n.as_str()), "--key-file", f.as_str()))
+        .chain(opts.password_file.iter().map(|f| (None, "--password-file", f.as_str())))
+        .chain(opts.repo_file.iter().map(|f| (None, "--repo-file", f.as_str())))
+        .chain(opts.ssh_key.iter().map(|f| (None, "--ssh-key", f.as_str())));
+    for (name, flag, path) in files {
         let typed = name.is_some_and(|n| passphrase.iter().any(|p| p == n));
         if let Some((check, why)) = key_file_unsafe(sys, path, typed) {
             let flag = match name {
-                Some(n) => format!("--key-file {n}={path}"),
-                None => format!("--password-file {path}"),
+                Some(n) => format!("{flag} {n}={path}"),
+                None => format!("{flag} {path}"),
             };
             out.push(Problem::new(ProblemCode::KeyFileUnsafe, format!("{flag}: {why}; under --json a key file must be a private file of bko-holt's own user")).with("name", name).with("path", path).with("check", check));
         }
@@ -678,14 +848,30 @@ pub fn repo_redacted(repo: &str) -> String {
     format!("{scheme}://{user}:REDACTED@{host}{path}")
 }
 
+/// The password in this load run's own arguments (`load::main`), which
+/// `text_repo_redacted` hides wherever its address is, quoted or not.
+pub(crate) static KNOWN: std::sync::OnceLock<address::Known> = std::sync::OnceLock::new();
+
 /// TEXT with the password of every repository URL in it as `REDACTED`:
 /// `repo_redacted`'s rule for each `SCHEME://`, not only the first (a
 /// load.log line, a command as `Cmd::shell` writes it, an archiver's
-/// stderr: ext-audit 006).  In text a URL's authority ends at its first
-/// `/`, white space or `"` (`{:?}`'s quote), none of which restic's URL
-/// parser takes in a password.  TEXT with no such URL is given back as it
-/// is.
+/// stderr: ext-audit 006), but to the last `@` in the URL's word, as a
+/// password may have a `/` in it (QA 30).  It is for the text of others:
+/// load hides the password of an address it knows before that goes into a
+/// line (`address::shown`).  A URL's word ends, as `url_end` says, at its
+/// closing quote when it opens with one (`{:?}`'s and Go's `%q`'s `"`, a
+/// shell's `'`), else at white space or `"`: a password typed with a space
+/// or a quote in it (rustic-bko takes one, percent-encoding it) is redacted
+/// whole where it is quoted.  What Go says is wrong in a URL goes too
+/// (`wrong_url_parts`), and the run's own password first (`KNOWN`).  TEXT with no such URL is given back as it is.
 pub fn text_repo_redacted(text: &str) -> std::borrow::Cow<'_, str> {
+    match KNOWN.get() {
+        Some(known) => urls_redacted(&known.hide(text)).into_owned().into(),
+        None => urls_redacted(text),
+    }
+}
+
+fn urls_redacted(text: &str) -> std::borrow::Cow<'_, str> {
     let mut out = String::new();
     // TEXT's bytes before DONE are in OUT; the next `://` is looked for
     // from AT.
@@ -693,32 +879,127 @@ pub fn text_repo_redacted(text: &str) -> std::borrow::Cow<'_, str> {
     let mut at = 0;
     while let Some(i) = text[at..].find("://") {
         let start = at + i + 3;
-        let rest = &text[start..];
-        let end = rest
-            .find(|c: char| c == '/' || c == '"' || c.is_whitespace())
-            .unwrap_or(rest.len());
-        let userinfo = rest[..end].rsplit_once('@').map(|(u, _)| u);
-        if let Some((userinfo, user)) =
-            userinfo.and_then(|u| u.split_once(':').map(|(user, _)| (u, user)))
-        {
-            // Up to and with the colon after the user name.
-            out.push_str(&text[done..=start + user.len()]);
-            out.push_str("REDACTED");
-            done = start + userinfo.len();
+        let url = &text[start..url_end(text, at, at + i, start)];
+        // (Up to another URL in the same quotes.)
+        let url = url.split("://").next().unwrap_or(url);
+        at = start;
+        // (An image's tag, `docker://HOST/NAME:TAG@sha256:...`, is after a
+        // `/`.)
+        let colon = url.find([':', '/']).filter(|&k| url[k..].starts_with(':'));
+        let sftp = text[..start].ends_with("sftp://");
+        if sftp && address::is_plain_sftp(&format!("sftp://{url}")) {
+            continue;
         }
-        at = start + end;
+        if let Some((colon, last)) = colon.zip(url.rfind('@')).filter(|(k, last)| k < last) {
+            out.push_str(&text[done..=start + colon]);
+            out.push_str("REDACTED");
+            // A `pass=` there may have the `@`: nothing would say any more
+            // that what is after it is a password's.
+            let item = address::item(&url[colon..]).is_some_and(|(k, _)| colon + k < last);
+            done = start + if item { url.len() } else { last };
+            at = done;
+        }
     }
-    if done == 0 {
-        return std::borrow::Cow::Borrowed(text);
+    let out = if done == 0 {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(out + &text[done..])
+    };
+    wrong_url_parts(&out).map_or(out, std::borrow::Cow::Owned)
+}
+
+/// TEXT without what Go's url.Parse says is wrong in a URL (`parse "URL":
+/// invalid port ":s3c" after host`, `invalid URL escape "%cr"`), a part of
+/// its password where that has a `/`, `#` or `?`, or a `%`; nor the port at
+/// the end of the URL it quotes, which it cuts at a `#`.  None: it says
+/// nothing.
+fn wrong_url_parts(text: &str) -> Option<String> {
+    let mut out: Option<String> = None;
+    for said in ["invalid port ", "invalid URL escape "] {
+        for (i, _) in text.match_indices(said) {
+            let rest = &text[i + said.len()..];
+            // Its quotes, escaped where the whole is in a JSON string.
+            let slashes = rest.len() - rest.trim_start_matches('\\').len();
+            if !rest[slashes..].starts_with('"') {
+                continue;
+            }
+            let quote = &rest[..=slashes];
+            let start = text.len() - rest.len() + quote.len();
+            let end = url_end(text, start - 1, start, start);
+            let part = text[start..end].trim_end_matches('\\');
+            let (before, part) = part.strip_prefix(':').map_or((quote, part), |p| (":", p));
+            if !part.is_empty() {
+                let whole = format!("{before}{part}{quote}");
+                let hidden = format!("{before}REDACTED{quote}");
+                out = Some(out.as_deref().unwrap_or(text).replace(&whole, &hidden));
+            }
+        }
     }
-    out.push_str(&text[done..]);
-    std::borrow::Cow::Owned(out)
+    out
+}
+
+/// Where in TEXT the word of the URL whose `://` is at SEP (the rest of it
+/// from START) ends, for `text_repo_redacted`.  Always at a line's end.
+/// Else by the quote the URL's word opens with (the
+/// nearest `"` or `'` before SEP, after FROM, the last URL's end, with no
+/// white space between):
+/// - `"`, after K backslashes (K is 1 in a JSON string's `\"`): at the
+///   first `"` after no more than K backslashes; one after more is a quote
+///   escaped inside the string (`{:?}`'s and `%q`'s `\"`, JSON's `\\\"`).
+/// - `'` (`shell_quote`): at the first `'` that doesn't begin `'\''` (in
+///   a JSON string `'\\''`), the shell's quote inside a quoted word.
+/// - none: at white space or `"`.
+fn url_end(text: &str, from: usize, sep: usize, start: usize) -> usize {
+    let b = text.as_bytes();
+    let backslashes = |k: usize| b[..k].iter().rev().take_while(|&&c| c == b'\\').count();
+    let opener = text[from..sep]
+        .char_indices()
+        .map(|(i, c)| (from + i, c))
+        .rev()
+        .find(|&(_, c)| c.is_whitespace() || c == '"' || c == '\'')
+        .filter(|&(_, c)| c == '"' || c == '\'');
+    // The length of the shell's `'\''` at E (`'\\''` in a JSON string),
+    // or 0.
+    let inner_quote = |e: usize| {
+        let n = b[e + 1..].iter().take_while(|&&c| c == b'\\').count();
+        if b[e] == b'\'' && n > 0 && b[e + 1 + n..].starts_with(b"''") { n + 3 } else { 0 }
+    };
+    let mut e = start;
+    while let Some(c) = text[e..].chars().next() {
+        let end = c == '\n'
+            || match opener {
+                Some((q, '"')) => c == '"' && backslashes(e) <= backslashes(q),
+                Some(_) => c == '\'' && inner_quote(e) == 0,
+                None => c == '"' || c.is_whitespace(),
+            };
+        if end {
+            break;
+        }
+        e += match opener {
+            Some((_, '\'')) if c == '\'' => inner_quote(e),
+            _ => c.len_utf8(),
+        };
+    }
+    e
 }
 
 /// ARGS with each that holds a repository URL's password redacted
 /// (`repo_redacted)`: a --json run's `args` and its last-load.json.
 pub fn args_redacted(args: &[String]) -> Vec<String> {
     args.iter().map(|a| repo_redacted(a)).collect()
+}
+
+/// ARGS as the log's first line and a document's `args` have them: --repo's
+/// value with its password hidden by itself (`address::shown`), whatever is
+/// in it.
+pub(crate) fn args_shown(args: &[String]) -> Vec<String> {
+    let mut args = args.to_vec();
+    for i in 1..args.len() {
+        if args[i - 1] == "--repo" {
+            args[i] = address::shown(&args[i]);
+        }
+    }
+    args
 }
 
 /// The first of the key-file checks PATH fails (holt-json.md, "Secrets"
@@ -859,16 +1140,95 @@ fn check_listed(
         opts,
         &system,
         sys,
+        &mapping,
         &built.made,
+        &built.pools,
     ));
+    // ZimaOS: its fixed PARTUUIDs on a disk here that isn't a target.
+    problems.extend(super::zimaos::host_problems(layout, &system, &mapping));
     problems.extend(built.coded_problems());
     problems.extend(no_archiver);
+    problems.extend(
+        exe.as_deref()
+            .and_then(|exe| archiver_lacks(sys, opts, exe, &built)),
+    );
+    problems.extend(repo_file_problem(opts, sys));
     problems.extend(raw_problems);
-    problems.extend(missing_tools(sys, &built));
+    // What only a script runs, for a run that wipes the targets, in the
+    // stages it runs (a plan: all of them): with the disks erased already, a
+    // stage run on its own goes on as far as it can.
+    let wipes = sys.privileged && target::partition_runs(layout, opts, &system, sys, &mapping);
+    let scripts = match opts.stages() {
+        _ if !wipes => Vec::new(),
+        run if run.iter().any(|s| s.writes()) => run,
+        _ => Stage::WRITING.to_vec(),
+    };
+    problems.extend(missing_tools(sys, &built, &scripts));
+    // A filesystem mounted nowhere at the dump, its only copy on a target
+    // this run wipes (load/unbacked.rs, audit r2stacks-3).
+    let only = super::unbacked::only_copy_problems(
+        crate::other::Family::current(),
+        layout,
+        opts,
+        sys,
+        &system,
+        &mapping,
+        &built,
+    );
+    problems.retain(|p| !super::apart::said_by(p, &only));
+    problems.extend(only);
+    // A same-named stale ZFS pool's label on a target this run wipes
+    // (load/unbacked.rs, audit list A entry 6).
+    problems.extend(super::unbacked::stale_pool_problems(
+        crate::other::Family::current(),
+        layout,
+        opts,
+        sys,
+        &system,
+        &mapping,
+        &built,
+    ));
+    // Before zpool is asked for its features: this loads its module.
+    if wipes {
+        problems.extend(failing_tools(sys, &built));
+    }
+    // Where bko-backup left something out, each target that isn't blank and
+    // that this run would erase something on (load/left_out.rs).
+    let writes = || {
+        let rows = || super::status::rows(given, opts, sys).0;
+        would_run(layout, opts, sys, &system, &mapping, &built, rows).writes
+    };
+    problems.extend(super::left_out::problems(layout, opts, sys, &system, &mapping, writes));
     problems.extend(lvm_problem(sys, layout));
     problems.extend(thin_problems(sys, layout));
+    // `--only restore` and `--only boot` write into whatever is mounted at
+    // the tree; no stage of theirs mounts the targets' over another disk's
+    // (audit exec-2-only): at a place or above it, on a disk or a ZFS pool
+    // on one (A25's gaps).  --through's mount row counts neither that one
+    // nor one of the targets' it hides, so its mount stage runs.
+    if let Some(stage @ (Stage::Restore | Stage::Boot)) = opts.only {
+        let targets: Vec<String> = mapping.pairs.iter().map(|(_, t)| t.clone()).collect();
+        let places: Vec<String> = std::iter::once(opts.target.clone())
+            .chain(built.mount_points.iter().cloned())
+            .collect();
+        for (path, disk) in target::foreign_tree(sys, &system, &targets, &opts.target, &places) {
+            problems.push(
+                Problem::new(
+                    ProblemCode::TreeNotTargets,
+                    format!(
+                        "{path} is {disk}'s, which is no target: --only {} would write into that disk's tree, not the targets'.  Unmount it (or close that restore), then run the mount stage (--only mount, or --through {})",
+                        stage.name(),
+                        stage.name()
+                    ),
+                )
+                .with("path", path.as_str())
+                .with("disk", disk.as_str()),
+            );
+        }
+    }
     let mut notes = mapping.notes.clone();
     notes.extend(built.coded_notes());
+    notes.extend(super::left_out::note(layout));
     notes.extend(raw_notes.0);
     let restored: Vec<String> = mapping.pairs.iter().map(|(s, _)| s.clone()).collect();
     notes.extend(duplicate_name_notes(
@@ -888,9 +1248,8 @@ fn check_listed(
     if !sys.privileged {
         problems.push(Problem::new(ProblemCode::NotRoot, "not running as root: the target disks' tables and signatures can't be read, so blank disks can't be told from used ones"));
     }
-    // Under --json (holt-json.md, J19, J20 and "Secrets"): the erase gate,
-    // the run's own arguments, and the plan's hash.  Text mode never comes
-    // here.
+    // Under --json (holt-json.md, J20 and "Secrets"): the run's own
+    // arguments and the plan's hash, below; text mode never comes there.
     // open (J14): a container whose only key was load's temporary one can't
     // be opened once that key is gone (a reboot), or once boot replaced it
     // with the restored key file, which is inside it.
@@ -906,13 +1265,83 @@ fn check_listed(
     if keys_done_late(layout, opts, sys, &system, &mapping) {
         problems.retain(|p| !KEY_STEP_CODES.contains(&p.code));
     }
+    // The erase gate (J19).  Under --json, on every target of every run
+    // but open's.  In text mode (since audit mut-1), only on a target this
+    // run would make something anew on (`would_run`'s writes: partition,
+    // or assemble's or format's creating commands): without it the
+    // partition stage wiped the source's own disk as found with no --erase
+    // (run for its changed table, or for another target's sake).  A text
+    // run of later stages on disks that already hold the layout's table
+    // and filesystems (a resume after a reboot, which forgets the records:
+    // `--only mount`, restore, boot, close, an `--only boot` repair) wipes
+    // nothing and goes on without --erase, as it always did.  open wipes
+    // nothing: under --json its gate takes an earlier restore's disks
+    // (J14) in place of --erase's.
+    if !only_open {
+        let gate = target::erase_gate(layout, opts, &system, sys, &mapping);
+        if opts.json || gate.is_empty() {
+            problems.extend(gate);
+        } else {
+            let would = would_run(layout, opts, sys, &system, &mapping, &built, || {
+                super::status::rows(given, opts, sys).0
+            });
+            let wiped = |p: &Problem| {
+                would
+                    .writes
+                    .iter()
+                    .any(|(t, w)| !w.is_empty() && p.str_field("target") == Some(t.as_str()))
+            };
+            for p in gate {
+                if wiped(&p) {
+                    problems.push(p);
+                    continue;
+                }
+                // A run that wipes nothing, but this session's records
+                // (a partition record, restore.started) put the source
+                // disk on another disk than this target: without --map the
+                // mapping takes the source's own disk, and a resume would
+                // go on over the old system in place (`--only restore`
+                // writing the backup's older files over it).  Still
+                // refused, saying which disk and what to pass.  With no
+                // record (a reboot cleared them), as before.
+                let (Some(src), Some(tgt)) = (p.str_field("disk"), p.str_field("target")) else {
+                    continue;
+                };
+                let (Some(d), Some(t)) = (layout.disk(src), system.disk(tgt)) else {
+                    continue;
+                };
+                let elsewhere = target::recorded_elsewhere(layout, d, tgt, sys);
+                let by_map = opts.maps.iter().any(|(s, _)| s == src);
+                if !elsewhere.is_empty() {
+                    let src = src.to_string();
+                    problems.push(target::elsewhere_problem(
+                        p, &src, t, &elsewhere, &system, by_map,
+                    ));
+                    continue;
+                }
+                // The same across a reboot, which clears those records:
+                // with no --map for it, the source disk went to its own
+                // disk, and another attached disk carries its identifiers
+                // (an earlier restore's from this dump).  A resume of that
+                // restore would go on over the old system in place; still
+                // refused, naming that disk, and --map to either disk goes
+                // on (audit resume-no-map-in-place).  With no such disk (an
+                // in-place resume on the own disks), as before.
+                if !by_map {
+                    let others = target::carried_elsewhere(layout, d, opts, &system, &mapping);
+                    if !others.is_empty() {
+                        let src = src.to_string();
+                        problems.push(target::carried_problem(p, &src, t, &others, &system));
+                    }
+                }
+            }
+        }
+    }
+    let mut kept_wipe = None;
+    let mut remade = Vec::new();
     let json = opts.json.then(|| {
-        // open wipes nothing: its gate takes an earlier restore's disks
-        // (J14) in place of --erase's.
         if only_open {
             problems.extend(target::open_gate(layout, &system, sys, &mapping));
-        } else {
-            problems.extend(target::erase_gate(layout, opts, &system, sys, &mapping));
         }
         problems.extend(json_problems(layout, opts, sys, &built));
         let plan_sha256 = super::jsonout::plan_sha256(&built, &mapping, &system, sys);
@@ -934,8 +1363,46 @@ fn check_listed(
         let would = would_run(layout, opts, sys, &system, &mapping, &built, || super::status::rows(given, opts, sys).0);
         // Nothing made anew over this session's restore (J19).
         problems.extend(super::status::remake_problems(&mapping, &system, &would, sys));
+        problems.extend(super::status::snapshot_problems(&mapping, &system, &would, opts, sys));
+        if would.copies {
+            problems.extend(super::anew::copy_problems(opts, &system, sys, &mapping, &built));
+        }
+        notes.extend(super::status::snapshot_note(&mapping, &system, &would, opts, sys));
+        remade = super::anew::problems(layout, opts, &system, sys, &mapping, &built, &would);
+        kept_wipe = Some(super::keptwipe::problems(layout, opts, &system, sys, &mapping, &built, &would));
         JsonFacts { plan_sha256, recorded, partition_runs: would.partition, writes: would.writes }
     });
+    // Nothing copied over another snapshot's copy, nor over files copied by
+    // hand, in text mode either, nor made anew that a restore may be in,
+    // without --erase.
+    let mut targets = mapping.pairs.iter().filter_map(|(_, t)| system.disk(t));
+    let used = sys.privileged && targets.any(|t| !t.blank() && !target::is_erased(opts, t, sys));
+    let marked = super::anew::here(&mapping, &system, sys);
+    if !opts.json && (used || marked || super::status::copied_snapshot(&mapping, &system, sys).is_some()) {
+        let would = would_run(layout, opts, sys, &system, &mapping, &built, || super::status::rows(given, opts, sys).0);
+        problems.extend(super::status::snapshot_problems(&mapping, &system, &would, opts, sys));
+        if would.copies {
+            problems.extend(super::anew::copy_problems(opts, &system, sys, &mapping, &built));
+        }
+        notes.extend(super::status::snapshot_note(&mapping, &system, &would, opts, sys));
+        remade = super::anew::problems(layout, opts, &system, sys, &mapping, &built, &would);
+    }
+    // Nothing cleared under a kept LUKS2 header but what this session has
+    // just emptied (load/keptwipe.rs): in text mode too.
+    if !opts.json && !built.kept.is_empty() {
+        let would = would_run(layout, opts, sys, &system, &mapping, &built, || super::status::rows(given, opts, sys).0);
+        kept_wipe = Some(super::keptwipe::problems(layout, opts, &system, sys, &mapping, &built, &would));
+    }
+    for p in kept_wipe.into_iter().flatten().chain(remade) {
+        // (A target refused for the same already isn't twice.)
+        let said = problems.iter().any(|q| {
+            matches!(q.code, ProblemCode::EraseRequired | ProblemCode::RemakeAfterRestore)
+                && q.str_field("target") == p.str_field("target")
+        });
+        if !said {
+            problems.push(p);
+        }
+    }
     Planned {
         mapping,
         built,
@@ -960,9 +1427,10 @@ pub(crate) const KEY_STEP_CODES: &[ProblemCode] = &[
 /// Whether boot's key steps ran in this `RUN_DIR` for this layout on these
 /// targets (`status::keys_done_here`) and OPTS runs nothing before boot: the
 /// boot stage again, close, a status; or a plan (`--through plan`) whose
-/// run would skip every stage before boot: this restore's copy complete
-/// (restore.done) and the partition stage not running again (no
-/// `--erase` that makes it run).  Then no key is needed: boot skips its key
+/// run would skip every stage before boot, or a mount stage (Go on's
+/// mount, boot, close once the tree was closed: audit review P-1), with
+/// this restore's copy complete (restore.done) and the partition stage
+/// not running again (no `--erase` that makes it run).  Then no key is needed: boot skips its key
 /// steps (exec.rs).  A marker another restore in this session left, or a
 /// plan of a restore begun again, needs the keys as ever.
 pub(crate) fn keys_done_late(
@@ -982,10 +1450,12 @@ pub(crate) fn keys_done_late(
     {
         return true;
     }
-    stages
-        .iter()
-        .all(|s| matches!(s, Stage::Plan | Stage::Status | Stage::Boot | Stage::Close))
-        && super::status::restore_complete(layout, mapping, sys)
+    stages.iter().all(|s| {
+        matches!(
+            s,
+            Stage::Plan | Stage::Status | Stage::Mount | Stage::Boot | Stage::Close
+        )
+    }) && super::status::restore_complete(layout, mapping, system, opts, sys)
         && !target::partition_runs(layout, opts, system, sys, mapping)
 }
 
@@ -1000,6 +1470,11 @@ pub struct WouldRun {
     /// Of assemble and format, the ones that run, with a command that
     /// makes something.
     pub remaking: Vec<Stage>,
+    /// Whether it reaches the restore stage.
+    pub restore: bool,
+    /// Whether that copies onto what the disks hold: it isn't done, and no
+    /// partition or format stage of the run makes them anew first.
+    pub copies: bool,
     /// Per target, the stages that would make something anew on it.
     pub writes: Vec<(String, Vec<&'static str>)>,
 }
@@ -1065,7 +1540,12 @@ pub(crate) fn would_run(
         .collect();
     WouldRun {
         partition,
+        copies: runs_stage(Stage::Restore)
+            && !skipped(Stage::Restore)
+            && !partition
+            && !remaking.contains(&Stage::Format),
         remaking,
+        restore: runs_stage(Stage::Restore),
         writes,
     }
 }
@@ -1146,6 +1626,15 @@ fn render(layout: &Layout, opts: &Options, p: &Planned, elide: bool) -> (u8, Str
             out += &format!("#   {l}\n");
         }
     }
+    // How the archiver commands below, which don't say it, are given the
+    // repository (crate::repofile).
+    if let Some(f) = &opts.repo_file {
+        let q = crate::load::shell_quote(f);
+        let var = crate::repofile::given_to(&opts.archiver);
+        out += &format!(
+            "#\n# Repository: the rest-server address in {f}, which bko-holt gives the archiver in\n# its environment.  To run an archiver command below by hand, first:\n#   export {var}=\"$(cat {q})\"\n"
+        );
+    }
     if !p.problems.is_empty() {
         out += &format!(
             "#\n# Problems ({}): nothing can be written until they're fixed\n",
@@ -1185,7 +1674,7 @@ fn render(layout: &Layout, opts: &Options, p: &Planned, elide: bool) -> (u8, Str
     } else {
         out.push('\n');
     }
-    // Never a recovery key nor a password= item's value (crate::redact),
+    // Never a recovery key nor a secret (crate::redact::scrub_passwords),
     // whatever the layout held.
     let out =
         crate::redact::scrub_passwords(&crate::redact::scrub_recovery_keys(&out)).into_owned();
@@ -1235,6 +1724,159 @@ mod tests {
         );
         assert!(lvm_version("  LVM version:     2.03.11(2) (2021-01-08)\n").unwrap() < (2, 3, 12));
         assert_eq!(lvm_version("nothing"), None);
+    }
+
+    /// What a restore of L onto vdb runs, on S.
+    fn built_of(l: &Layout, s: &Sys) -> Built {
+        let o = opts(&["--map", "vda=vdb"]);
+        let p = target::prepare(l, &o, s);
+        commands::build(&p.layout, &o, &p.mapping)
+    }
+
+    /// `check`'s `tool_failed` problems for L onto vdb with ARGS, on a
+    /// system whose tools are RUNNER's.
+    fn failed_tools(t: &Tree, runner: FakeRunner, l: &Layout, args: &[&str]) -> Vec<Problem> {
+        let s = Sys::new(t.root(), Box::new(runner), true);
+        let mut a = vec!["--map", "vda=vdb"];
+        a.extend(args);
+        let p = check(l, &opts(&a), &s).problems.0;
+        p.into_iter()
+            .filter(|x| x.code == ProblemCode::ToolFailed)
+            .collect()
+    }
+
+    /// An lvm or a zpool that is installed and fails is refused before the
+    /// wipe, for a layout that needs it: naming what it couldn't make.  Not
+    /// for one that doesn't (never asked), a group or pool that assemble
+    /// doesn't make, a tool that isn't installed (`missing_tools`), nor in a
+    /// run that wipes nothing.
+    #[test]
+    fn a_tool_that_fails_is_refused_before_the_wipe() {
+        let t = tree();
+        // (Its PV on a device of the layout, as a dump finds it: a PV on
+        // none is refused on its own account, `unmakeable::lost_pvs`.)
+        let vg = crate::probe::lvm::sample::thin_vg().compact();
+        let on = vg.replacen(r#""device_hint":"/dev/vda3""#, r#""device":"vda3","device_hint":"/dev/vda3""#, 1);
+        assert_ne!(on, vg);
+        let vgs = format!(r#""lvm": {{"volume_groups": [{on}]}}"#);
+        let text = sample::bios_mbr().replace(r#""lvm": {"volume_groups": []}"#, &vgs);
+        let vg = Layout::from_json(crate::json::parse(&text).unwrap()).unwrap();
+        let zfs = zfs_made("{}");
+        let broken = |cmd: &str| FakeRunner::default().exits(cmd, 1);
+        for (cmd, l, prog, words) in [
+            (
+                "lvm version",
+                &vg,
+                "lvm",
+                "LVM doesn't work here: `lvm version` fails, so the volume group(s) vos-root couldn't be made",
+            ),
+            (
+                "lvm segtypes",
+                &vg,
+                "lvm",
+                "LVM doesn't work here: `lvm segtypes` fails, so the thin pools of the volume group(s) vos-root couldn't be made",
+            ),
+            (
+                "zpool upgrade -v",
+                &zfs,
+                "zpool",
+                "ZFS doesn't work here: `zpool upgrade -v` fails, so the pool(s) rpool couldn't be made",
+            ),
+        ] {
+            for args in [&[][..], &["--only", "partition"]] {
+                let p = failed_tools(&t, broken(cmd), l, args);
+                assert_eq!(p.len(), 1, "{cmd} {args:?}: {p:?}");
+                assert!(p[0].text.starts_with(words), "{}", p[0].text);
+                assert!(
+                    p[0].text
+                        .contains("the restore would stop with the disks already erased"),
+                    "{}",
+                    p[0].text
+                );
+                assert_eq!(p[0].str_field("program"), Some(prog));
+                assert_eq!(p[0].str_field("command"), Some(cmd));
+            }
+            // A later stage, on disks that are erased already.
+            for stage in ["assemble", "format", "mount", "restore", "boot", "close"] {
+                let a = ["--only", stage, "--repo", "/srv/r"];
+                let p = failed_tools(&t, broken(cmd), l, &a);
+                assert!(p.is_empty(), "{cmd}, {stage}: {p:?}");
+            }
+            // Not installed; a layout that doesn't need it.
+            let runner = broken(cmd).without(prog);
+            assert!(failed_tools(&t, runner, l, &[]).is_empty(), "{cmd}");
+            let runner = broken(cmd);
+            let calls = runner.calls.clone();
+            assert!(failed_tools(&t, runner, &layout(), &[]).is_empty(), "{cmd}");
+            let calls = calls.borrow();
+            assert!(
+                !calls.iter().any(|c| c == cmd || c == "modprobe -q zfs"),
+                "{calls:?}"
+            );
+        }
+        // The layout has them, and assemble makes none.
+        let s = Sys::new(
+            t.root(),
+            Box::new(broken("lvm version").exits("zpool upgrade -v", 1)),
+            true,
+        );
+        for l in [&vg, &zfs] {
+            let mut b = built_of(l, &s);
+            assert_eq!(failing_tools(&s, &b).len(), 1);
+            b.stages.retain(|(stage, _)| *stage != Stage::Assemble);
+            b.pools.clear();
+            assert!(failing_tools(&s, &b).is_empty());
+        }
+        // One that works.
+        let ok = FakeRunner::default().with("lvm version", "  LVM version:     2.03.31(2)\n");
+        assert!(failed_tools(&t, ok, &vg, &[]).is_empty());
+        let ok = FakeRunner::default().with("zpool upgrade -v", UPGRADE_V);
+        assert!(failed_tools(&t, ok, &zfs, &[]).is_empty());
+        // Not root: `not_root` says it.
+        let s = Sys::new(t.root(), Box::new(broken("zpool upgrade -v")), false);
+        let p = check(&zfs, &opts(&["--map", "vda=vdb"]), &s).problems;
+        assert!(
+            !p.iter().any(|x| x.code == ProblemCode::ToolFailed),
+            "{p:?}"
+        );
+    }
+
+    /// zpool fails until the zfs module is loaded, which nothing on the
+    /// rescue system may have done: the plan loads it, and refuses nothing.
+    #[test]
+    fn zfs_module_is_loaded_before_zpool_is_asked() {
+        #[derive(Default)]
+        struct Unloaded(std::cell::Cell<bool>);
+        impl crate::sys::Runner for Unloaded {
+            fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
+                match (prog, args) {
+                    ("modprobe", ["-q", "zfs"]) => {
+                        self.0.set(true);
+                        Some(String::new())
+                    }
+                    ("zpool", ["upgrade", "-v"]) if self.0.get() => Some(UPGRADE_V.into()),
+                    _ => None,
+                }
+            }
+        }
+        let t = tree();
+        let s = Sys::new(t.root(), Box::new(Unloaded::default()), true);
+        let b = built_of(&zfs_made("{}"), &s);
+        assert_eq!(b.pools, ["rpool"]);
+        assert!(failing_tools(&s, &b).is_empty());
+        // In a plan, before zpool is asked which features it has.
+        let s = Sys::new(t.root(), Box::new(Unloaded::default()), true);
+        let newer = zfs_made(r#"{"from_the_future": "active"}"#);
+        let p = check(&newer, &opts(&["--map", "vda=vdb"]), &s).problems;
+        let has = |c: ProblemCode| p.iter().any(|x| x.code == c);
+        assert!(
+            has(ProblemCode::ZfsFeatureUnknown) && !has(ProblemCode::ToolFailed),
+            "{p:?}"
+        );
+        // Loaded already, and zpool fails all the same: said, not loaded again.
+        t.file("/sys/module/zfs/initstate", "live\n");
+        let s = Sys::new(t.root(), Box::new(Unloaded::default()), true);
+        assert_eq!(failing_tools(&s, &b).len(), 1);
     }
 
     /// A thin pool needs lvm2's thin-pool, `thin_check` and dm-thin-pool; a
@@ -1604,8 +2246,8 @@ mod tests {
             assert!(zfs_problems(&s, &none, &mut notes).is_empty());
             assert!(notes.0.is_empty(), "{:?}", notes.0);
         }
-        // A zpool that fails, or isn't there, is no note: missing_tools
-        // has the second.
+        // A zpool that fails, or isn't there, is no note: failing_tools
+        // and missing_tools have those.
         let mute = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
         let mut notes = Notes::new();
         assert!(zfs_problems(&mute, &older, &mut notes).is_empty());
@@ -1642,8 +2284,19 @@ mod tests {
     /// A dump with one pool, rpool, carrying FEATURES and LOCAL: all
     /// `zfs_problems` looks at.
     fn zfs_dump(features: &str, local: &str) -> Layout {
+        zfs_dump_on(features, local, "{}")
+    }
+
+    /// `zfs_dump`'s pool on vda2, so that assemble makes it.
+    fn zfs_made(features: &str) -> Layout {
+        let vda2 = r#"{"/dev/vda2": {"vdev_type": "disk", "path": "/dev/vda2"}}"#;
+        let vdevs = format!(r#"{{"vdevs": {{"rpool": {{"vdevs": {vda2}}}}}}}"#);
+        zfs_dump_on(features, "{}", &vdevs)
+    }
+
+    fn zfs_dump_on(features: &str, local: &str, vdevs: &str) -> Layout {
         let pool = format!(
-            "{{\"name\": \"rpool\", \"features\": {features}, \"local_properties\": {local}, \"vdevs\": {{}}}}"
+            "{{\"name\": \"rpool\", \"features\": {features}, \"local_properties\": {local}, \"vdevs\": {vdevs}}}"
         );
         let text = sample::bios_mbr().replace(
             "\"zfs\": {\"pools_from_labels\": [], \"tools\": null}",
@@ -1696,7 +2349,7 @@ mod tests {
         );
         assert!(zfs_problems(&s, &off, &mut Notes::new()).is_empty());
         // No answer from zpool (none installed, or one that fails):
-        // missing_tools has the first, and neither is a reason to refuse
+        // missing_tools' and failing_tools' to say, not this one's
         // (zfs_feature_table_unread has a table we can't read).
         let mute = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
         assert!(zfs_problems(&mute, &older, &mut Notes::new()).is_empty());
@@ -1777,6 +2430,63 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("names mycustom"), "{out}");
+    }
+
+    /// A pool's log, cache and spare vdevs come back, each under its class
+    /// word, a mirrored log as a mirror.
+    #[test]
+    fn zpool_create_keeps_log_cache_and_spare_vdevs() {
+        let part = |n: u32| {
+            format!(
+                r#"{{"name": "vda{n}", "number": {n}, "start_lba": {}, "sectors": 2048, "type": "0xbf", "bootable": false,
+                     "content": {{"type": "zfs_member", "usage": "other", "label": "bpool"}}}}"#,
+                4_000_000 + n * 4096
+            )
+        };
+        let disk = |n: u32| {
+            format!(
+                r#""/dev/vda{n}": {{"name": "/dev/vda{n}", "vdev_type": "disk", "path": "/dev/vda{n}"}}"#
+            )
+        };
+        let parts = format!(
+            r#""label": "bpool"}}}}, {}, {}, {}, {}"#,
+            part(2),
+            part(3),
+            part(5),
+            part(6)
+        );
+        let vdevs = format!(
+            r#""logs": {{"mirror-1": {{"name": "mirror-1", "vdev_type": "mirror", "vdevs": {{{}, {}}}}}}},
+               "l2cache": {{{}}}, "spares": {{{}}},"#,
+            disk(2),
+            disk(3),
+            disk(5),
+            disk(6)
+        );
+        let dump = bpool_dump()
+            .replacen(r#""label": "bpool"}}"#, &parts, 1)
+            .replace(r#""logs": null, "l2cache": null, "spares": null,"#, &vdevs);
+        let l = Layout::from_json(crate::json::parse(&dump).unwrap()).unwrap();
+        let b = commands::build(
+            &l,
+            &opts(&["--map", "vda=vdb"]),
+            &Mapping {
+                pairs: vec![("vda".into(), "vdb".into())],
+                ..Mapping::default()
+            },
+        );
+        let create = b
+            .stage(Stage::Assemble)
+            .iter()
+            .map(commands::Cmd::shell)
+            .find(|c| c.contains("zpool create"))
+            .unwrap();
+        assert!(
+            create.trim_end().ends_with(
+                " bpool /dev/vdb1 log mirror /dev/vdb2 /dev/vdb3 cache /dev/vdb5 spare /dev/vdb6"
+            ),
+            "{create}"
+        );
     }
 
     /// A pool shaped like Ubuntu's ZFS install boot pool: most features
@@ -1938,6 +2648,99 @@ mod tests {
             &s,
         );
         assert_eq!(code, EXIT_OK, "{out}{err}");
+    }
+
+    /// `restore --help` of rustic 0.11.4+backotter.3, its options' lines.
+    const OLD_HELP: &str = "Restore (a path within) a snapshot
+
+Usage: rustic-bko restore [OPTIONS] <SNAPSHOT[:PATH]> <DESTINATION>
+
+Options:
+      --delete
+          Remove all files/dirs in destination which are not contained in snapshot.
+      --numeric-id
+          Use numeric ids instead of user/group when restoring uid/gui
+      --sparse <SPARSE>
+  -h, --help
+          Print help (see a summary with '-h')
+      --glob <GLOB>
+      --glob-file <FILE>
+  -P, --use-profile <PROFILE>
+      --no-progress
+      --json-progress
+      --progress-interval <DURATION>
+  -r, --repository <REPOSITORY>
+  -p, --password-file <PASSWORD_FILE>
+";
+
+    /// An archiver that says it is `BackOtter`'s but is older than an option
+    /// the restore stage gives it is refused by the plan, before anything is
+    /// erased (audit R2-05, A-MAJ-5): --target-metadata would stop it in the
+    /// restore stage, --strict-exit it would ignore.  One that has them all
+    /// is not, nor one whose help doesn't answer.
+    #[test]
+    fn an_archiver_without_the_restores_options_is_refused_first() {
+        use crate::load::codes::ProblemCode as C;
+        let t = tree();
+        let sys = |version: &str, help: Option<&str>| {
+            let mut r = FakeRunner::default().with("/usr/sbin/rustic-bko --version", version);
+            if let Some(h) = help {
+                r = r.with("/usr/sbin/rustic-bko restore --help", h);
+            }
+            Sys::new(t.root(), Box::new(r), true)
+        };
+        let with = |more: &[&str]| {
+            more.iter().fold(OLD_HELP.to_string(), |h, o| {
+                format!("{h}      {o}\n          Its description\n")
+            })
+        };
+        let old = "rustic 0.11.4+backotter.3\n";
+        let args = ["--map", "vda=vdb", "--repo", "/srv/r"];
+        let s = sys(old, Some(OLD_HELP));
+        let (code, out, _) = run(&layout(), &opts(&args), &s);
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}");
+        assert!(
+            out.contains("rustic-bko (rustic 0.11.4+backotter.3) has no restore --target-metadata, --strict-exit, which the restore stage gives it"),
+            "{out}"
+        );
+        // A run that would erase stops there too, with nothing written.
+        let mut commit = args.to_vec();
+        commit.extend(["--through", "restore", "--commit"]);
+        let (code, _, err) = crate::load::exec::run(
+            &layout(),
+            &opts(&commit),
+            &s,
+            &[Stage::Partition, Stage::Assemble, Stage::Format],
+        );
+        assert_eq!(code, EXIT_PLAN_PROBLEMS);
+        assert!(err.contains("nothing was written"), "{err}");
+        let lacks = |s: &Sys, args: &[&str]| {
+            check(&layout(), &opts(args), s)
+                .problems
+                .iter()
+                .filter(|p| p.code == C::ArchiverNotBko)
+                .map(|p| p.text.clone())
+                .collect::<Vec<_>>()
+        };
+        // An option another's description names is not one it has.
+        let named = format!("{OLD_HELP}      --strict-exit\n          Not --target-metadata\n");
+        assert_eq!(lacks(&sys(old, Some(&named)), &args).len(), 1);
+        // Without a repository load never runs it, nor in a stage of its own
+        // after the restore.
+        assert!(lacks(&s, &args[..2]).is_empty());
+        for only in ["boot", "close"] {
+            let mut a = args.to_vec();
+            a.extend(["--only", only]);
+            assert!(lacks(&s, &a).is_empty(), "{only}");
+        }
+        let new = "rustic 0.12.0+backotter.10\n";
+        for help in [
+            Some(with(&["--target-metadata", "--strict-exit"])),
+            None,
+        ] {
+            let s = sys(new, help.as_deref());
+            assert!(lacks(&s, &args).is_empty(), "{help:?}");
+        }
     }
 
     /// The codes `check()` gives its own problems, with their fields, and the
@@ -2165,6 +2968,40 @@ mod tests {
         );
     }
 
+    /// A-MAJ-14: `blockdev` runs only inside the partition stage's
+    /// `sh -c`, after `wipefs` and a `dd`, and `gzip` only in the restore
+    /// stage's last step: without one, the plan has to say so, not the step.
+    #[test]
+    fn a_tool_only_a_script_runs_is_missed_first() {
+        let t = tree();
+        let missing = |a: &[&str]| -> Vec<String> {
+            let runner = FakeRunner::default()
+                .with("/usr/sbin/rustic-bko --version", "rustic 0.11.4+backotter.4\n");
+            let s = Sys::new(t.root(), Box::new(runner), true);
+            let p = check(&layout(), &opts(&[&["--map", "vda=vdb", "--repo", "/srv/r"], a].concat()), &s);
+            p.problems
+                .iter()
+                .filter(|p| p.code == ProblemCode::ToolMissing)
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(missing(&[]), [""; 0]);
+        for p in ["blockdev", "gzip"] {
+            std::fs::remove_file(t.p(&format!("/usr/bin/{p}"))).unwrap();
+        }
+        let blockdev = "blockdev isn't installed here (the partition stage runs it)";
+        let gzip = "gzip isn't installed here (the restore stage runs it)";
+        assert_eq!(missing(&[]), [blockdev, gzip]);
+        assert_eq!(missing(&["--through", "close"]), [blockdev, gzip]);
+        // Not a stage this run runs, or nothing is wiped.
+        assert_eq!(missing(&["--through", "mount"]), [blockdev]);
+        assert_eq!(missing(&["--only", "close"]), [""; 0]);
+        assert_eq!(missing(&["--only", "restore"]), [""; 0]);
+        // One its script does without (the closing's `if mountpoint -q`).
+        std::fs::remove_file(t.p("/usr/bin/mountpoint")).unwrap();
+        assert_eq!(missing(&[]), [blockdev, gzip]);
+    }
+
     #[test]
     fn problems_give_exit_4() {
         let t = tree();
@@ -2255,6 +3092,92 @@ mod tests {
         assert!(seen > 100, "{seen}");
     }
 
+    /// Audit mut-1, residual 3 of its text-mode gate: text mode refuses
+    /// a run without --erase only on a target `would_run`'s `writes` names,
+    /// so a creating step's `Cmd::on` (from `disks_under`, `pool_disks`)
+    /// is now a safety input: a step that makes something on several disks
+    /// must name each of them, or a run that remakes it over the source's
+    /// own disks would be let by on all but one.  Pinned for a btrfs
+    /// filesystem made on two disks' partitions (fedora44-raid: vda3 and
+    /// vdb3, `mkfs.btrfs` in format) and a pool on two disks
+    /// (ubuntu26-zfsmirror: `zpool create` in assemble), each disk mapped:
+    /// the step is on both, and `--only format` or `--only assemble` writes
+    /// both targets.
+    #[test]
+    fn a_step_making_one_thing_on_two_disks_writes_both_targets() {
+        let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("corpus");
+        let t = tree();
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let system = target::System {
+            disks: vec![],
+            mounts: vec![],
+            pools: vec![],
+            pvs: vec![],
+            devs: vec![],
+            swaps: vec![],
+        };
+        for (dir, stage, what) in [
+            ("fedora44-raid", Stage::Format, "mkfs.btrfs"),
+            ("ubuntu26-zfsmirror", Stage::Assemble, "zpool create"),
+        ] {
+            let l = Layout::from_json(
+                crate::json::parse(
+                    &std::fs::read_to_string(corpus.join(dir).join("src.json")).unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let pairs: Vec<(String, String)> = l
+                .disks
+                .iter()
+                .filter(|d| d.used)
+                .enumerate()
+                .map(|(i, d)| (d.name.clone(), format!("sd{}", (b'q' + i as u8) as char)))
+                .collect();
+            let targets: Vec<&str> = pairs
+                .iter()
+                .filter(|(s, _)| s == "vda" || s == "vdb")
+                .map(|(_, t)| t.as_str())
+                .collect();
+            assert_eq!(targets.len(), 2, "{dir}: {pairs:?}");
+            let m = Mapping {
+                pairs: pairs.clone(),
+                ..Mapping::default()
+            };
+            let o = opts(&["--repo", "/srv/r", "--only", stage.name()]);
+            let b = commands::build(&l, &o, &m);
+            let steps: Vec<&commands::Cmd> = b
+                .stage(stage)
+                .iter()
+                .filter(|c| !c.is_note() && c.check.is_none() && c.shell().contains(what))
+                .collect();
+            assert_eq!(steps.len(), 1, "{dir}: {what}: {:?}", b.stage(stage));
+            let c = steps[0];
+            for d in ["vda", "vdb"] {
+                assert!(
+                    c.on.iter().any(|x| x == d),
+                    "{dir}: {what} not on {d}: {:?}: {}",
+                    c.on,
+                    c.shell()
+                );
+            }
+            let would = would_run(&l, &o, &sys, &system, &m, &b, || {
+                unreachable!("--only reads no rows")
+            });
+            for tgt in &targets {
+                let w = would.writes.iter().find(|(t, _)| t == tgt).map(|(_, w)| w);
+                assert_eq!(
+                    w,
+                    Some(&vec![stage.name()]),
+                    "{dir}: {tgt}: {:?}",
+                    would.writes
+                );
+            }
+        }
+    }
+
     /// A password in --repo's URL: refused, and replaced wherever the
     /// --json run would show or record it.
     #[test]
@@ -2285,6 +3208,13 @@ mod tests {
             args_redacted(&a),
             ["l", "--repo", "rest:https://me:REDACTED@nas/r", "--json"]
         );
+        // As a line shows them, --repo's whatever it is, and nothing else.
+        let a = ["l@me:x@y", "--repo", "rest:me:p w@nas/r", "--json"].map(String::from);
+        assert_eq!(
+            args_shown(&a),
+            ["l@me:x@y", "--repo", "rest:me:REDACTED@nas/r", "--json"]
+        );
+        assert_eq!(args_shown(&["--repo".to_string()]), ["--repo"]);
     }
 
     /// Every URL in a text has its password redacted, not only the first
@@ -2329,6 +3259,138 @@ mod tests {
             text_repo_redacted("no URL: u:p@h"),
             std::borrow::Cow::Borrowed(_)
         ));
+    }
+
+    /// A password typed with a space or a quote in it (rustic-bko takes
+    /// one, percent-encoding it; Go's url.Parse quotes it in its error) is
+    /// redacted whole where its URL is quoted: load.log's `{:?}` of the
+    /// arguments, `Cmd::shell`'s `'...'` (a `'` in it as `'\''`), Go's
+    /// `%q`, a JSON string of any of them.  A quoted URL's span ends at its
+    /// closing quote, not at an escaped one, and the next URL is still
+    /// seen.  Unquoted, a URL still ends at white space.
+    #[test]
+    fn text_repo_redacted_quoted_urls() {
+        for (t, want) in [
+            (
+                "==== bko-holt load 1.0 [\"l.json\", \"--repo\", \"rest:https://u:pa ss@h/r\"]",
+                "==== bko-holt load 1.0 [\"l.json\", \"--repo\", \"rest:https://u:REDACTED@h/r\"]",
+            ),
+            (
+                "[\"--repo\", \"rest:https://u:a \\\"b\\\" c@h\", \"--commit\"]",
+                "[\"--repo\", \"rest:https://u:REDACTED@h\", \"--commit\"]",
+            ),
+            (
+                "rustic-bko --repository 'rest:https://u:it'\\''s me@h/r' restore latest /mnt",
+                "rustic-bko --repository 'rest:https://u:REDACTED@h/r' restore latest /mnt",
+            ),
+            (
+                "x '--repo=rest:https://u:p q@h' y",
+                "x '--repo=rest:https://u:REDACTED@h' y",
+            ),
+            (
+                "Fatal: parse \"https://u:pa\\\"ss w@h/r\": net/url: invalid userinfo",
+                "Fatal: parse \"https://u:REDACTED@h/r\": net/url: invalid userinfo",
+            ),
+            (
+                "{\"text\":\"parse \\\"https://u:pa\\\\\\\"ss w@h/r\\\": invalid\"}",
+                "{\"text\":\"parse \\\"https://u:REDACTED@h/r\\\": invalid\"}",
+            ),
+            (
+                "{\"text\":\"\\\"https://h:1\\\" then u@x\"}",
+                "{\"text\":\"\\\"https://h:1\\\" then u@x\"}",
+            ),
+            (
+                "\"https://h:1 and https://u:pw@x\"",
+                "\"https://h:1 and https://u:REDACTED@x\"",
+            ),
+            ("see https://h:1 u@x", "see https://h:1 u@x"),
+            ("'https://h:1\nu:v@w'", "'https://h:1\nu:v@w'"),
+        ] {
+            assert_eq!(text_repo_redacted(t), want, "{t}");
+        }
+        // The JSON lines stay JSON.
+        let v = crate::json::Obj::new()
+            .set("text", "parse \"https://u:pa\\\"ss w@h/r\": invalid; 'sftp://a:b'\\''c d@h/'")
+            .build()
+            .compact();
+        let r = text_repo_redacted(&v);
+        let back = crate::json::parse(&r).unwrap();
+        assert_eq!(
+            back.get_str("text"),
+            Some("parse \"https://u:REDACTED@h/r\": invalid; 'sftp://a:REDACTED@h/'")
+        );
+    }
+
+    /// A password with a `/`, `#` or `?` in it, where a URL's authority
+    /// ends (review of QA 30): redacted whole, and so is its start where Go
+    /// says that it is no port, or a bad escape in it.  A port, an image's
+    /// name and a usage text's placeholder stay, but not a port before a
+    /// later `@`, which may be a part of a password.
+    #[test]
+    fn text_repo_redacted_authority_ends_early() {
+        let said = |t: &str| format!("Fatal: parse {t} after host");
+        let json = |t: &str| crate::json::Value::Str(t.into()).compact();
+        for (t, want) in [
+            (
+                "--repo rest:https://u:pa/ss@h:80/r --commit",
+                "--repo rest:https://u:REDACTED@h:80/r --commit",
+            ),
+            (
+                "at `https://u:pa/s@s/x@h/r`. Please",
+                "at `https://u:REDACTED@h/r`. Please",
+            ),
+            (
+                "'https://u:p/a s'\\''s@h/r' x",
+                "'https://u:REDACTED@h/r' x",
+            ),
+            // Another URL in the same quotes, or a scheme too many.
+            (
+                "'https://u:pa ss@https://h/r, http://v:q@h/r'",
+                "'https://u:REDACTED@https://h/r, http://v:REDACTED@h/r'",
+            ),
+            (
+                &said("\"https://u:pa/ss@h/r/\": invalid port \":pa\""),
+                &said("\"https://u:REDACTED@h/r/\": invalid port \":REDACTED\""),
+            ),
+            (
+                &said("\"https://u:p\\\"a\": invalid port \":p\\\"a\""),
+                &said("\"https://u:REDACTED\": invalid port \":REDACTED\""),
+            ),
+            (
+                "\"https://u:p%zz@h\": invalid URL escape \"%zz\"",
+                "\"https://u:REDACTED@h\": invalid URL escape \"REDACTED\"",
+            ),
+        ] {
+            for (t, want) in [(t.to_string(), want.to_string()), (json(t), json(want))] {
+                assert_eq!(text_repo_redacted(&t), want, "{t}");
+                assert_eq!(text_repo_redacted(&want), want);
+            }
+        }
+        for t in [
+            "https://h:8000/r, https://h:80: refused, 'https://h:80', https://h:",
+            "https://h:80OO/r, https://h:x: no, https://h:80OO",
+            "docker://quay.io/x:tag@sha256:7 sftp://h/a@b http://u@h/a:c@b",
+            "sftp://[USER@]HOST[:PORT]/PATH https://HOST:PORT/x",
+            "https://u:REDACTED@h https://u:REDACTED https://u:RED",
+        ] {
+            assert_eq!(text_repo_redacted(t), t);
+        }
+        for (t, want) in [
+            (
+                "https://u:12/34@h/r sftp://h:22/a@b",
+                "https://u:REDACTED@h/r sftp://h:REDACTED@b",
+            ),
+            (
+                "https://u:p@s/x@h/r http://[fd00::7]:80/a@b",
+                "https://u:REDACTED@h/r http://[fd00:REDACTED@b",
+            ),
+            (
+                "at https://nas:80x/r?pass=a@b c: no",
+                "at https://nas:REDACTED c: no",
+            ),
+        ] {
+            assert_eq!(text_repo_redacted(t), want);
+        }
     }
 
     /// OG4 cnames-2: an fstab or crypttab entry the dump marks `ambiguous`
@@ -2493,5 +3555,74 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("# Problems"), "{out}");
+    }
+
+    /// Mutation audit: `plan` itself carries the bystander check, so a disk
+    /// left alone whose ESP the restore's proxmox-boot-tool would find by
+    /// volume ID stops the run.
+    #[test]
+    fn a_bystander_the_stages_would_touch_stops_the_plan() {
+        let t = tree();
+        let esp = crate::probe::fat::sample::fat32(8192, 0x1234_abcd, "EFI");
+        t.disk("vdc", "253:32", &[], 512)
+            .file("/sys/block/vdc/size", "33554432\n")
+            .partition("vdc", "vdc1", "253:33", 1, 2048, 8192, &[])
+            .file("/dev/vdc1", &esp);
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let o = opts(&["--map", "vda=vdb", "--exclude-disk", "vdc"]);
+        let vid = target::scan(&s, &o, &[]).disk("vdc").unwrap().uuids.clone();
+        assert!(!vid.is_empty(), "the ESP's volume ID wasn't read");
+        let mut v = crate::json::parse(&sample::bios_mbr()).unwrap();
+        if let crate::json::Value::Obj(top) = &mut v {
+            for (k, x) in top.iter_mut() {
+                if let ("boot", crate::json::Value::Obj(b)) = (k.as_str(), x) {
+                    b.push((
+                        "proxmox_boot".into(),
+                        crate::json::parse(&format!(r#"{{"uuids": ["{}"]}}"#, vid[0])).unwrap(),
+                    ));
+                }
+            }
+        }
+        let l = Layout::from_json(v).unwrap();
+        let p = check(&l, &o, &s);
+        assert!(
+            p.problems
+                .iter()
+                .any(|x| x.code == crate::load::codes::ProblemCode::BystanderTouched),
+            "{:?}",
+            p.problems
+        );
+    }
+
+    /// Mutation audit: a ZFS dataset's passphrase file that ends in a
+    /// newline is refused, as a LUKS key's is: the newline would be part of
+    /// the passphrase the restored pool asks for.
+    #[test]
+    fn a_dataset_passphrase_file_ending_in_a_newline_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tree();
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let j = sample::bios_mbr().replace(
+            r#""zfs": {"pools_from_labels": [], "tools": null}"#,
+            r#""zfs": {"pools_from_labels": [], "tools": {"imported_pools": [], "datasets": [{"name": "rpool/secret", "encryptionroot": "rpool/secret", "keyformat": "passphrase"}]}}"#,
+        );
+        assert_ne!(j, sample::bios_mbr());
+        let l = Layout::from_json(crate::json::parse(&j).unwrap()).unwrap();
+        let mode = |p: &str, m: u32| {
+            std::fs::set_permissions(t.p(p), std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let built = commands::build(&l, &opts(&[]), &Mapping::default());
+        let unsafe_keys = |content: &str| {
+            t.file("/keys/secret", content);
+            mode("/keys", 0o700);
+            mode("/keys/secret", 0o600);
+            let o = opts(&["--key-file", "rpool/secret=/keys/secret"]);
+            json_problems(&l, &o, &s, &built)
+                .iter()
+                .filter_map(|p| p.str_field("check").map(str::to_string))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(unsafe_keys("correct horse"), Vec::<String>::new());
+        assert_eq!(unsafe_keys("correct horse\n"), ["newline"]);
     }
 }

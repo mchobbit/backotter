@@ -57,10 +57,11 @@ if [ -n "$l" ]; then echo "$t"; else echo "${t%% *}"; fi
 [ "$1" = list ] && [ -e "$T/list-$2" ] || exit 1
 echo Providers:
 n=0
-for p in $(cat "$T/list-$2"); do n=$((n + 1)); echo "$n. Name: $p"; echo "   rawtype: 165"; done
+for p in $(cat "$T/list-$2"); do n=$((n + 1)); t=165; case $p in *:*) t=${p#*:} p=${p%%:*} ;; esac; echo "$n. Name: $p"; echo "   rawtype: $t"; done
 echo Consumers:
 """)
-        exe(self.bin / "mount", "#!/bin/sh\nprintf '/dev/nda0p1\\t/boot/efi\\tmsdosfs\\trw\\t2\\t2\\nzroot/ROOT/default\\t/\\tzfs\\trw\\t0\\t0\\n'\n")
+        exe(self.bin / "mount", "#!/bin/sh\nif [ -e \"$T/mounts\" ]; then cat \"$T/mounts\"; exit 0; fi\n"
+                                "printf '/dev/nda0p1\\t/boot/efi\\tmsdosfs\\trw\\t2\\t2\\nzroot/ROOT/default\\t/\\tzfs\\trw\\t0\\t0\\n'\n")
         exe(self.bin / "sysctl", "#!/bin/sh\necho nda0\n")
         exe(self.bin / "glabel", "#!/bin/sh\nexit 0\n")
         exe(self.bin / "zpool", """#!/bin/sh
@@ -120,6 +121,186 @@ case "$*" in *-vHP*) printf 'zroot\\n\\t/dev/nda0p3\\n' | sed 's,^\\t,,' ;; *) e
     def test_inactive_be(self):
         self.zfs([("zroot/ROOT/old", "no", "noauto", "/", 5 << 30)])
         self.stops("an inactive boot environment?")
+
+    ESP = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+    ROOT_ONLY = "zroot/ROOT/default\t/\tzfs\trw\t0\t0\n"
+
+    def test_unmounted_esp_is_kept_as_an_image(self):
+        """GhostBSD's stock install (F13): the ESP in no fstab line, so not
+        mounted; bko-holt's dump keeps it as an image (bsd_esp_images checks
+        the layout), so it is let by, and said; on MBR by type 239 too."""
+        (self.t / "mounts").write_text(self.ROOT_ONLY)
+        for esp in (self.ESP, self.ESP.upper(), "239"):
+            self.parts(nda0=[f"nda0p1:{esp}", "nda0p2", "nda0p3"])
+            r = self.bash("check_coverage nda0; echo covered")
+            self.assertEqual(r.stdout, "/dev/nda0p1 (msdosfs, an ESP) isn't mounted, so it isn't in the backup: "
+                                       "kept as an image by bko-holt\ncovered\n", r.stderr)
+
+    def test_unmounted_fat_elsewhere_stops(self):
+        """A FAT that isn't on an EFI system partition, unmounted, still stops it."""
+        (self.t / "mounts").write_text(self.ROOT_ONLY)
+        for t in ("516e7cb6-6ecf-11d6-8ff8-00022d09712b", "12"):
+            self.parts(nda0=[f"nda0p1:{t}", "nda0p2", "nda0p3"])
+            self.stops("/dev/nda0p1 (msdosfs) isn't mounted")
+
+    def test_unmounted_ufs_on_an_esp_type_stops(self):
+        (self.t / "mounts").write_text(self.ROOT_ONLY)
+        self.parts(nda0=[f"nda0p1:{self.ESP}", "nda0p2", "nda0p3"])
+        self.types({"nda0p1": "ufs"})
+        self.stops("/dev/nda0p1 (ufs) isn't mounted")
+
+    def test_mounted_esp_says_nothing(self):
+        self.parts(nda0=[f"nda0p1:{self.ESP}", "nda0p2", "nda0p3"])
+        r = self.bash("check_coverage nda0; echo covered")
+        self.assertEqual(r.stdout, "covered\n", r.stderr)
+
+
+def layout(*parts, fstab=None):
+    import json
+    storage = {"disks": [{"name": "nda0", "partitions": list(parts)}]}
+    if fstab is not None:
+        storage["fstab"] = fstab
+    return json.dumps({"storage": storage})
+
+
+# bsdinstall's ESP line, as the dump has it.
+FSTAB_ESP = [{"spec": "/dev/gpt/efiboot0", "file": "/boot/efi", "type": "msdosfs", "resolves_to": "nda0p1"}]
+
+
+def esp(name="nda0p1", uuid="AAAA0000-0000-4000-8000-000000000001", mounted=(), content="vfat", **kw):
+    return {"name": name, "type": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "uuid": uuid,
+            "content": {"type": content} if content else None, "mounted_at": list(mounted), **kw}
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class EspImages(Fakes):
+    """bsd_esp_images: an unmounted ESP must be in the layout as its image
+    (else the restore would make it empty); bsd_esp_images_same: verify's
+    check that it came back byte for byte."""
+
+    IMG = [{"offset": 0, "b64": "6zyQ"}, {"offset": 4096, "b64": "QlRYQlRY"}]
+
+    def images(self, text):
+        (self.t / "l.json").write_text(text)
+        return self.bash('bsd_esp_images "$T/l.json"; echo "rc $?"')
+
+    def test_kept(self):
+        r = self.images(layout(esp(esp_image=self.IMG), {"name": "nda0p2", "type": "516e7cba-6ecf-11d6-8ff8-00022d09712b"}))
+        self.assertEqual(r.stdout, "nda0p1: the ESP, not mounted: kept as an image by bko-holt (9 bytes in 2 runs), "
+                                   "written back with the table\nrc 0\n", r.stderr)
+
+    def test_mounted_or_no_fat_says_nothing(self):
+        r = self.images(layout(esp(mounted=["/boot/efi"]), esp("nda0p2", content=None), fstab=FSTAB_ESP))
+        self.assertEqual(r.stdout, "rc 0\n", r.stderr)
+        # An fstab line at its mount point that the dump couldn't resolve
+        # is enough: the restore mounts it from there.
+        r = self.images(layout(esp(mounted=["/boot/efi"]), fstab=[{"spec": "/dev/x", "file": "/boot/efi"}]))
+        self.assertEqual(r.stdout, "rc 0\n", r.stderr)
+
+    def test_mounted_by_hand_stops(self):
+        """Mounted with no fstab line for it (by hand): no image, and the
+        restore mounts only what fstab lists, so it would come back empty."""
+        for fstab in (None, [], [{"spec": "/dev/nda0p3", "file": "none", "type": "swap", "resolves_to": "nda0p3"}],
+                      [{**FSTAB_ESP[0], "resolves_to": "nda1p1", "file": "/boot/efi1"}]):
+            r = self.images(layout(esp(mounted=["/mnt/esp"]), fstab=fstab))
+            self.assertTrue(r.stdout.endswith("rc 1\n"), f"{fstab}: {r.stdout}{r.stderr}")
+            self.assertIn("nda0p1 (an ESP) is mounted at /mnt/esp, but not from fstab", r.stdout)
+            self.assertIn("unmount it, or add it to fstab", r.stdout)
+
+    def test_kept_fat_or_raw_says_which(self):
+        """bko-holt since 2026-12-18 says what it kept (esp_image_format):
+        a FAT's metadata and allocated clusters, or the whole partition."""
+        fat = {"version": 2, "kind": "fat", "fat": "FAT32", "allocated_clusters": 301, "stored_bytes": 9, "crc32": 1}
+        r = self.images(layout(esp(esp_image=self.IMG, esp_image_format=fat)))
+        self.assertEqual(r.stdout, "nda0p1: the ESP, not mounted: kept as an image by bko-holt (9 bytes in 2 runs: "
+                                   "its FAT32's metadata and 301 allocated clusters, free clusters written as zeros), "
+                                   "written back with the table\nrc 0\n", r.stderr)
+        raw = {"version": 2, "kind": "raw", "why": "a cluster chain loops", "stored_bytes": 9, "crc32": 1}
+        r = self.images(layout(esp(esp_image=self.IMG, esp_image_format=raw)))
+        self.assertIn("(9 bytes in 2 runs: the whole partition (a cluster chain loops))", r.stdout)
+
+    def test_no_image_stops(self):
+        for kw, why in (({"esp_image_too_big": True}, "more than bko-holt's 64 MiB of it isn't zeros"),
+                        ({"esp_image_too_big": True, "esp_image_format": {"version": 2, "kind": "fat", "fat": "FAT16"}},
+                         "more than bko-holt's 64 MiB of it is in use (its FAT16's metadata and allocated clusters)"),
+                        ({"esp_image_too_big": True, "esp_image_format": {"version": 2, "kind": "raw", "why": "it is NTFS or exFAT, not FAT"}},
+                         "more than bko-holt's 64 MiB of it isn't zeros (kept whole: it is NTFS or exFAT, not FAT)"),
+                        ({}, "bko-holt kept no image of it")):
+            r = self.images(layout(esp(**kw)))
+            self.assertTrue(r.stdout.endswith("rc 1\n"), r.stdout + r.stderr)
+            self.assertIn(f"nda0p1 (an ESP) isn't mounted, so it isn't in the backup, and {why}", r.stdout)
+
+    def test_mbr_esp(self):
+        p = esp(esp_image=self.IMG)
+        p["type"] = "0xef"
+        self.assertIn("rc 0", self.images(layout(p)).stdout)
+        self.assertIn("rc 1", self.images(layout({**p, "esp_image": None})).stdout)
+
+    def same(self, before, after):
+        (self.t / "b.json").write_text(before)
+        (self.t / "a.json").write_text(after)
+        return self.bash('bsd_esp_images_same "$T/b.json" "$T/a.json"; echo "rc $?"')
+
+    def test_same_bytes(self):
+        before = layout(esp(esp_image=self.IMG))
+        r = self.same(before, layout(esp(uuid="aaaa0000-0000-4000-8000-000000000001", esp_image=self.IMG)))
+        self.assertEqual(r.stdout, "nda0p1: the same bytes as the backup's image (2 runs)\nrc 0\n", r.stderr)
+        r = self.same(before, layout(esp(esp_image=self.IMG[:1])))
+        self.assertEqual(r.stdout, "nda0p1: its bytes differ from the backup's image (first at offset 4096)\nrc 1\n", r.stderr)
+        # The same bytes cut into other runs are the same.
+        split = [{"offset": 0, "b64": "6zyQ"}, {"offset": 4096, "b64": "QlRY"}, {"offset": 4099, "b64": "QlRY"}]
+        r = self.same(before, layout(esp(esp_image=split)))
+        self.assertEqual(r.stdout, "nda0p1: the same bytes as the backup's image (2 runs)\nrc 0\n", r.stderr)
+        r = self.same(before, layout(esp(mounted=["/boot/efi"]), fstab=FSTAB_ESP))
+        self.assertEqual(r.stdout, "nda0p1: the backup kept its image; the restored system's dump has none\nrc 1\n", r.stderr)
+        # Another partition's GUID is no match.
+        r = self.same(before, layout(esp(uuid="bbbb0000-0000-4000-8000-000000000002", esp_image=self.IMG)))
+        self.assertIn("rc 1", r.stdout)
+        # A FAT image of the restored ESP against the backup's whole-partition
+        # one: what it holds must be the backup's; the backup's bytes it
+        # doesn't hold (free clusters, now zeros) are no difference.
+        fat = {"version": 2, "kind": "fat"}
+        r = self.same(before, layout(esp(esp_image=self.IMG[:1], esp_image_format=fat)))
+        self.assertEqual(r.stdout, "nda0p1: the restored ESP's FAT and allocated clusters are the backup's "
+                                   "whole-partition image's bytes (1 runs; its free clusters now zeros)\nrc 0\n", r.stderr)
+        r = self.same(before, layout(esp(esp_image=[{"offset": 0, "b64": "6zyR"}], esp_image_format=fat)))
+        self.assertEqual(r.stdout, "nda0p1: its bytes differ from the backup's image (first at offset 2)\nrc 1\n", r.stderr)
+        # Both FAT images: they must be the same bytes, free clusters and all.
+        b2 = layout(esp(esp_image=self.IMG, esp_image_format=fat))
+        r = self.same(b2, layout(esp(esp_image=self.IMG[:1], esp_image_format=fat)))
+        self.assertIn("rc 1", r.stdout)
+        r = self.same(b2, layout(esp(esp_image=self.IMG, esp_image_format=fat)))
+        self.assertEqual(r.stdout, "nda0p1: the same bytes as the backup's image (2 runs, its FAT and allocated clusters)\nrc 0\n", r.stderr)
+        # Nothing kept: nothing to compare.
+        self.assertEqual(self.same(layout(esp(mounted=["/boot/efi"]), fstab=FSTAB_ESP), before).stdout, "rc 0\n")
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class Disks(Fakes):
+    """bsd_disks leaves out a da with no medium (a card reader's empty slot),
+    so internal_disk, disk_of and bs1-restore's three-disk check never see it."""
+
+    def setUp(self):
+        super().setUp()
+        exe(self.bin / "sysctl", "#!/bin/sh\necho da2 nda0 da1 da0\n")
+        exe(self.bin / "diskinfo", """#!/bin/sh
+for d; do :; done
+d=${d#/dev/}
+case $d in
+da2) echo "diskinfo: /dev/da2: ioctl(DIOCGMEDIASIZE) failed, probably not a disk." >&2; exit 1 ;;
+da1) echo "diskinfo: /dev/da1: Permission denied" >&2; exit 1 ;;
+esac
+printf '\t512\t# sectorsize\n\t%s\t# Disk ident.\n' "ID-$d"
+""")
+
+    def test_empty_slot_left_out(self):
+        """da1's other failure keeps it in: only DIOCGMEDIASIZE means no medium."""
+        r = self.bash("bsd_disks")
+        self.assertEqual(r.stdout.split(), ["da0", "da1", "nda0"], r.stderr)
+
+    def test_internal_disk_with_an_empty_slot(self):
+        r = self.bash("INTERNAL_SERIAL=ID-nda0; internal_disk")
+        self.assertEqual(r.stdout, "nda0\n", r.stderr)
 
 
 @unittest.skipUnless(BASH, "needs bash")
@@ -193,12 +374,13 @@ class DriverGuard(unittest.TestCase):
         (self.t / "state").mkdir()
         (self.t / "state/rescue-ip").write_text("192.0.2.9\n")
         self.conf = self.t / "c.conf"
-        self.conf.write_text("LANE_OS=freebsd\nINTERNAL_SERIAL=S\nBACKUP_LABEL=BS1BSD\nLANE_SERIAL=L\nSTICK_SERIAL=T\n")
+        self.conf.write_text("SOURCE_HOST=a100\nLANE_OS=freebsd\nINTERNAL_SERIAL=S\nBACKUP_LABEL=BS1BSD\nLANE_SERIAL=L\nSTICK_SERIAL=T\n")
         exe(self.t / "bin/ssh", """#!/bin/sh
 for a; do l=$a; done
 w=; for a; do case $a in root@*) w=host ;; backotter@*) w=rescue ;; esac; done
 case $l in
-true) [ ! -e "$T/host-down" ] || exit 255 ;;
+*'|| exit 96') [ ! -e "$T/$w-down" ] || exit 255; [ ! -e "$T/$w-wrong" ] || exit 96 ;;     # has_disk
+true) [ ! -e "$T/$w-down" ] || exit 255 ;;
 *guard*) cat >/dev/null; echo "$w guard" >>"$T/log"; [ ! -e "$T/refuse" ] ;;
 *fsck*) echo "$w drive" >>"$T/log" ;;
 *) echo "$w other" >>"$T/log" ;;

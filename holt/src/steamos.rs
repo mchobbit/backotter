@@ -445,16 +445,6 @@ pub(crate) fn find(disks: &[Value]) -> Option<(String, Vec<Role>, Vec<String>)> 
     None
 }
 
-/// Those of ROLES that are partitions of the disk D (a dump's).
-fn on_disk<'a>(d: &'a Value, roles: &'a [Role]) -> impl Iterator<Item = &'a Role> {
-    d.get("partitions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|p| p.get("name").and_then(Value::as_str))
-        .filter_map(|n| roles.iter().find(|r| r.dev == n))
-}
-
 /// F(BASE) with ROLE readable at BASE: where the running system mounts it,
 /// else a read-only mount of dump's own (unless `MAY_MOUNT` is false: an
 /// update is running), removed after, which reads its current state and
@@ -672,7 +662,8 @@ fn rootfs_json(sys: &Sys, base: &str, slot: &str, dir: &str, o: &mut Obj) -> Vec
     // The rootfs's own /etc's file handle (`TYPE:HEX`), not the overlay's
     // over it on the booted slot: what the slot's var's /etc upper root's
     // trusted.overlay.origin names, which load rewrites to the restored
-    // /etc's (crate::ovlorigin).  Left out where it can't be read.
+    // /etc's (crate::ovlorigin).  Left out where it can't be read (a
+    // warning, when privileged).
     o.put_some("etc_handle", sys.tree_handle(base, "etc").map(|h| h.text()));
     o.put("vmlinuz", vmlinuz);
     o.put("initramfs", initramfs);
@@ -686,21 +677,33 @@ fn var_json(sys: &Sys, base: &str, o: &mut Obj) {
     o.put("dirlock", !sys.list(&join(base, DIRLOCK)).is_empty());
 }
 
-/// Whether systemd says UNIT is active.
-fn active(sys: &Sys, unit: &str) -> bool {
-    sys.run_any("systemctl", &["is-active", unit])
-        .is_some_and(|o| o.trim() == "active")
+/// Whether systemd says UNIT is active, or being started; None when it gives
+/// no answer (where commands run and there is a systemctl).
+fn active(sys: &Sys, unit: &str) -> Option<bool> {
+    if !sys.runs_commands() || !sys.installed("systemctl") {
+        return Some(false);
+    }
+    match sys.run_any("systemctl", &["is-active", unit])?.trim() {
+        "" => None,
+        state => Some(matches!(state, "active" | "activating")),
+    }
 }
 
 /// boot.steamos for a running `SteamOS` system: OS is os-release's ID, DISKS
-/// the dump's.  None when this isn't `SteamOS`, or `/` isn't on rootfs-A or
-/// rootfs-B (said).
-pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump> {
+/// the dump's; OWN tells whether another disk is over one of the eight, which
+/// refuses the dump (`refusal`).  None when this isn't `SteamOS`, or `/` isn't
+/// on rootfs-A or rootfs-B (said).
+pub(crate) fn read(
+    sys: &Sys,
+    os: Option<&str>,
+    disks: &[Value],
+    own: &crate::covered::OwnPlaces<'_>,
+) -> Option<Dump> {
     if os != Some(OS_ID) {
         return None;
     }
     let Some((slf, roles, extra)) = find(disks) else {
-        sys.warn("SteamOS: / is not on a GPT partition named rootfs-A or rootfs-B, so the dump has no boot.steamos and treats this as an ordinary system");
+        sys.warn_refused("SteamOS: / is not on a GPT partition named rootfs-A or rootfs-B, so the dump has no boot.steamos: bko-holt load restores SteamOS's own layout only, and refuses this one", None);
         return None;
     };
     let oth = other_slot(&slf);
@@ -711,33 +714,23 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
         .filter(|l| role(l).is_none())
         .collect();
     if !missing.is_empty() {
-        sys.warn(format!(
-            "SteamOS: the disk holding / has no partition named {}: load refuses this layout",
-            missing.join(", ")
-        ));
-    }
-    // Another disk in use (a Steam Deck's SD card): not in the backup.
-    let system = disks
-        .iter()
-        .find(|d| on_disk(d, &roles).next().is_some())
-        .and_then(|d| d.get("name").and_then(Value::as_str))
-        .unwrap_or("the system's");
-    for d in disks.iter().filter(|d| {
-        !crate::rawpart::unmapped_kind(d)
-            && ["partition_table", "content"]
-                .iter()
-                .any(|k| d.get(k).is_some_and(|v| !v.is_null()))
-            && on_disk(d, &roles).next().is_none()
-    }) {
-        let n = d.get("name").and_then(Value::as_str).unwrap_or("?");
-        sys.warn(format!("SteamOS: disk {n} isn't the system's, so its files are not in the backup, and a restore would leave it empty: load refuses this layout unless it is told to leave that disk out (--leave-out-disk {n}); a dump with --only-disk {system} doesn't list it"));
+        sys.warn_refused(
+            format!(
+                "SteamOS: the disk holding / has no partition named {}: load refuses this layout",
+                missing.join(", ")
+            ),
+            None,
+        );
     }
     // An update running: dump makes no mounts of its own (RAUC writes the
     // other slot's partitions raw); the plan refuses such a dump anyway.
     let (rauc, atomupd) = (active(sys, "rauc.service"), active(sys, "atomupd.service"));
-    let skip = rauc;
+    let skip = rauc == Some(true);
     if skip {
-        sys.warn("SteamOS: rauc.service is active (an update is being written): the other slot's partitions weren't mounted to read them; dump again once it has finished");
+        sys.warn_refused("SteamOS: rauc.service is active (an update is being written): the other slot's partitions weren't mounted to read them, and load refuses this dump; dump again once it has finished", None);
+    }
+    if rauc.is_none() {
+        sys.warn("SteamOS: systemctl gave no answer about rauc.service, so whether an update is being written can't be told: if one is, the other slot is half-written in this backup; see that none is, or dump and back up again");
     }
 
     // The ESP.
@@ -805,7 +798,7 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
         .set("sync_trigger_slot", sync.filter(|t| !t.is_empty()))
         .set("rauc_active", rauc)
         .set("atomupd_active", atomupd);
-    let json = Obj::new()
+    let mut json = Obj::new()
         .set("self", slf.as_str())
         .set("other", oth)
         .set("roles", roles.iter().map(Role::json).collect::<Vec<_>>())
@@ -818,6 +811,11 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
         .set("warnings", said.warnings())
         .set("warning_codes", said.codes())
         .build();
+    let unread = crate::load::steamos::unread(&json);
+    // (Not root: said once for the whole dump.)
+    if sys.privileged && !skip && !unread.is_empty() {
+        sys.warn_refused(format!("SteamOS: {} couldn't be read, so whether this system can be restored isn't known: load refuses this layout; dump and back up again once they can be read", unread.join(", ")), None);
+    }
 
     // backup_sources: the eight at the tree's paths.
     let mut sources: Vec<BackupSource> = roles
@@ -856,6 +854,10 @@ pub(crate) fn read(sys: &Sys, os: Option<&str>, disks: &[Value]) -> Option<Dump>
         })
         .collect();
     sources.sort_by(|a, b| a.path.cmp(&b.path));
+    let refusals = own.refusals("SteamOS", &sources);
+    if !refusals.is_empty() {
+        json.put("refusals", refusals);
+    }
     Some(Dump {
         json,
         sources,
@@ -995,6 +997,17 @@ fn read_slot<'a>(
         profiles,
         top_level,
     }
+}
+
+/// Why a dump can't be used, when it's `SteamOS`'s and refused.
+pub(crate) fn refusal(v: &Value) -> Option<String> {
+    let r: Vec<&str> = v
+        .at(&["boot", "steamos", "refusals"])
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    (!r.is_empty()).then(|| r.join("; "))
 }
 
 /// BOOT (the dump's boot section) with boot.steamos in it and the other

@@ -1,0 +1,134 @@
+#!/bin/bash
+# BackShot1: the switch on g3's rescue stick: whether the machine starts the
+# stick's rescue system or its internal disk.  As root, on the installed
+# system (bs1-to-stick) or on the stick (`backshot1 reboot`).
+#
+# Usage: bs1-stick-switch stick|internal
+#
+# For a testbed whose bs1.conf has STICK_SWITCH=yes: its firmware starts the
+# stick whenever it is plugged in, whatever BootNext and BootOrder say, and
+# follows those only once the stick's GRUB has left with "exit 1" (README.md,
+# "g3's switch").  So the ESP's boot/grub/grub.cfg begins with a snippet that
+# does that where boot/grub/bs1-internal.cfg is: there is "internal", renamed
+# to bs1-internal.off is "stick".  It rests at "internal", so that a system
+# under test that restarts itself comes back to itself.
+#
+# It finds the one stick as bs1-to-stick does, puts the snippet at the top of
+# a grub.cfg that hasn't got it (a stick written anew), the rest of the file
+# as it was, sets the switch, and reads both back from a read-only mount.
+# "internal" also deletes bs1-to-stick's "BKO rescue" entry, and BootNext if
+# it names that: still pending, it would lead back to the stick.  Another
+# BootNext (bs1-restore's) stays.  Exit 1, saying why, when anything fails.
+
+# shellcheck disable=SC1091
+. "$(dirname "$(readlink -f "$0")")/bs1-common"
+
+LABEL="BKO rescue"      # bs1-to-stick's
+state=${1:-}
+case $#$state in 1stick | 1internal) ;; *) echo "usage: bs1-stick-switch stick|internal" >&2; exit 2 ;; esac
+# shellcheck disable=SC2034  # die's
+STEP="the stick's switch"
+[[ ${STICK_SWITCH:-} == yes && $OSTYPE != freebsd* ]] || die "bs1.conf has no STICK_SWITCH=yes: nothing changed"
+
+# Both as tested on g3 (2026-12-13).  $root is the ESP there: ESP_CFG
+# (stick/make-img.sh), which follows, hasn't changed it yet.
+snippet() {
+    cat <<'EOF'
+# BackShot1 g3: this firmware starts the stick whatever BootNext says.  With
+# boot/grub/bs1-internal.cfg here, hand over to the internal disk; Esc, or a
+# loader that fails, goes on to the rescue system below.
+if [ -e "($root)/boot/grub/bs1-internal.cfg" ]; then
+    source "($root)/boot/grub/bs1-internal.cfg"
+fi
+EOF
+}
+exit_cfg() {
+    cat <<'EOF'
+echo "BackShot1: leaving the stick for the internal disk. Press Esc for the rescue system."
+if sleep --verbose --interruptible 5; then
+    exit 1
+fi
+EOF
+}
+
+kt=$(mktemp -d) || die "can't make a temporary directory"
+own=''
+cleanup() {
+    # Never rm -r: $kt/mnt may still be the stick.
+    if [[ -n $own ]]; then umount "${kt:?}/mnt" 2>/dev/null; rmdir "${kt:?}/mnt" 2>/dev/null; fi
+    rm -f "${kt:?}/snippet" "${kt:?}/exit" "${kt:?}/old" "${kt:?}/top" "${kt:?}/want"
+    rmdir "${kt:?}" 2>/dev/null
+}
+trap cleanup EXIT
+
+# put FILE DEST: FILE's bytes as DEST, by DEST.new, synced, renamed, synced.
+put() {
+    rm -f "${2:?}.new"
+    cp "$1" "$2.new" && sync && mv -f "$2.new" "$2" && sync && return
+    rm -f "${2:?}.new"
+    die "can't write ${2#"$dir/"} on $esp"
+}
+
+find_stick
+# bs1-to-stick's ESP.
+# shellcheck disable=SC2154  # find_stick sets disk
+esp=$(lsblk -lnpo NAME,FSTYPE,LABEL "/dev/$disk" | awk '$2 == "vfat" && $3 == "ESP" { print $1; exit }')
+[[ -n $esp ]] || die "/dev/$disk has no vfat partition labelled ESP: nothing changed"
+{ snippet >"$kt/snippet" && exit_cfg >"$kt/exit"; } || die "can't write in $kt"
+
+# Where a desktop has it mounted, there, as bs1-to-stick does with BACKOTTER.
+m=$(findmnt -rno TARGET -S "$esp" 2>/dev/null | head -n 1)
+if [[ -n $m ]]; then
+    dir=$(printf '%b' "$m")
+    say "the stick's ESP ($esp) is mounted at $dir already: using it there"
+else
+    dir=$kt/mnt
+    mkdir "$dir" || die "can't make a mount point in $kt"
+    own=1
+    mount -t vfat -o flush,nosuid,nodev,noexec "$esp" "$dir" || die "can't mount $esp, the stick's ESP: nothing changed"
+fi
+g=$dir/boot/grub
+[[ -s $g/grub.cfg ]] || die "$esp has no boot/grub/grub.cfg, so it isn't a BackOtter stick's ESP: nothing changed"
+
+cat "$g/grub.cfg" >"$kt/old" || die "can't read $esp's boot/grub/grub.cfg: nothing changed"
+head -c $(($(wc -c <"$kt/snippet"))) "$kt/old" >"$kt/top"
+if same_bytes "$kt/top" "$kt/snippet"; then
+    cat "$kt/old" >"$kt/want" || die "can't write in $kt"
+else
+    ! grep -q bs1-internal "$kt/old" ||
+        die "$esp's boot/grub/grub.cfg has another switch than this script's: take it out (or write the stick anew): nothing changed"
+    cat "$kt/snippet" "$kt/old" >"$kt/want" || die "can't write in $kt"
+    put "$kt/want" "$g/grub.cfg"
+    say "the stick's ESP ($esp) has the switch now (boot/grub/grub.cfg)"
+fi
+if [[ $state == internal ]]; then
+    same_bytes "$kt/exit" "$g/bs1-internal.cfg" || put "$kt/exit" "$g/bs1-internal.cfg"
+    rm -f "${g:?}/bs1-internal.off"
+elif [[ -e $g/bs1-internal.cfg ]]; then
+    mv -f "$g/bs1-internal.cfg" "$g/bs1-internal.off" || die "can't rename boot/grub/bs1-internal.cfg on $esp"
+fi
+sync
+
+if [[ -n $own ]]; then
+    umount "$dir" || die "can't unmount $esp"
+    mount -t vfat -o ro,nosuid,nodev,noexec "$esp" "$dir" || die "can't mount $esp again to read the switch back"
+fi
+same_bytes "$kt/want" "$g/grub.cfg" ||
+    die "boot/grub/grub.cfg on $esp, read back, isn't what was written (the stick may be failing)"
+if [[ $state == internal ]]; then
+    same_bytes "$kt/exit" "$g/bs1-internal.cfg" ||
+        die "boot/grub/bs1-internal.cfg on $esp, read back, isn't what was written (the stick may be failing)"
+else
+    [[ ! -e $g/bs1-internal.cfg ]] ||
+        die "boot/grub/bs1-internal.cfg is still on $esp, read back (the stick may be failing)"
+fi
+if [[ -n $own ]]; then
+    umount "$dir" || die "can't unmount $esp"
+    rmdir "${kt:?}/mnt"
+    own=''
+fi
+
+if [[ $state == internal ]]; then
+    python3 "$HERE/bs1-efi" delete "$LABEL" || die "the switch is at \"internal\", but BootNext may still name \"$LABEL\", the stick"
+fi
+say "the stick's switch ($esp) is at \"$state\""

@@ -466,6 +466,7 @@ fn raw_gpt_partitions_leave_no_staging_directory() {
     let text = cmd.stdin.as_deref().unwrap_or("");
     for g in [
         "!/.bko-holt",
+        "!/.bko-holt/**",
         "!/.bko-holt/rawpart",
         "!/.bko-holt/rawpart/**",
     ] {

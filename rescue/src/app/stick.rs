@@ -110,6 +110,10 @@ pub struct Machine {
     pub this_computer: bool,
     pub repo_kind: Option<String>,
     pub repo_url: Option<String>,
+    /// A local repository's drive, by its file system (bko-backup's
+    /// `repository.drive`): looked for on this computer's disks
+    /// (drive.rs) in place of `repo_url`, which is null then.
+    pub drive: Option<Drive>,
     pub repository_id: Option<String>,
     pub keyboard: Option<Value>,
     pub time: Option<Value>,
@@ -130,9 +134,10 @@ pub struct Machine {
 
 impl Machine {
     /// It can be chosen: its settings are good, and its backups' address
-    /// is one this stick can open (`repo::place`).
+    /// is one this stick can open (`repo::place`), or their drive is one
+    /// it can look for.
     pub fn ok(&self) -> bool {
-        self.state == "ok" && self.hostname.is_some() && self.repo_url.as_deref().and_then(super::repo::place).is_some()
+        self.state == "ok" && self.hostname.is_some() && (self.drive.is_some() || self.repo_url.as_deref().and_then(super::repo::place).is_some())
     }
 
     /// What to say of its layout before the password (holt-json.md's open
@@ -173,6 +178,73 @@ impl Machine {
         match &self.hostname {
             Some(h) => Clean::line(h, cap::HOSTNAME),
             None => Clean::ours(s::NO_NAME),
+        }
+    }
+}
+
+/// The drive a local repository is on (bko-backup's `repository.drive`,
+/// docs/design/bko-backup.md, "Targets and repository layout"): its file
+/// system's UUID, the hints it is looked for by when the UUID can't be
+/// (its label, its disk's serial, its type), and the repository's path
+/// from the file system's top.  Every string is cleaned before it is shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Drive {
+    pub uuid: String,
+    pub label: Option<String>,
+    pub serial: Option<String>,
+    pub fstype: Option<String>,
+    pub path: String,
+    /// The LUKS container its file system is in (an encrypted drive), by
+    /// its UUID: all that is here of it while it is locked.  None too in a
+    /// backup from before bko-backup named it.
+    pub luks_uuid: Option<String>,
+}
+
+/// The longest UUID taken: a GPT or btrfs one is 36 characters, a FAT
+/// serial 9, an NTFS one 16.
+pub const DRIVE_UUID_MAX: usize = 64;
+
+impl Drive {
+    /// The row's `repository.drive`, when it is one this can look for: a
+    /// UUID of letters, digits and `-` only, and a path from the top of
+    /// plain names (no `.`, `..` or empty one, nothing absolute, no control
+    /// character).  Anything else is none (fail closed: the machine's
+    /// address then decides whether it can be chosen).
+    pub fn read(v: Option<&Value>) -> Option<Drive> {
+        let v = v.filter(|v| v.as_object().is_some())?;
+        let is_uuid = |u: &String| u.len() <= DRIVE_UUID_MAX && u.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        let uuid = opt_str(v, "uuid").filter(is_uuid)?;
+        let path = opt_str(v, "path")?;
+        if path.len() > cap::LINE || path.starts_with('/') || path.chars().any(char::is_control) || path.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
+            return None;
+        }
+        let hint = |k: &str| opt_str(v, k).map(|x| x.trim().to_string()).filter(|x| !x.is_empty() && !x.chars().any(char::is_control));
+        let luks_uuid = opt_str(v, "luks_uuid").filter(is_uuid);
+        Some(Drive { uuid, label: hint("label"), serial: hint("serial"), fstype: hint("fstype"), path, luks_uuid })
+    }
+
+    /// How the screens name it: `the drive labelled L (ext4, serial S)`,
+    /// `encrypted` first when it is, else by its UUID; cleaned.
+    pub fn words(&self) -> String {
+        let clean = |x: &str| Clean::line(x, 48).as_str().to_string();
+        let mut more = Vec::new();
+        if self.luks_uuid.is_some() {
+            more.push(s::DRIVE_ENCRYPTED.to_string());
+        }
+        if let Some(t) = &self.fstype {
+            more.push(clean(t));
+        }
+        if let Some(sn) = &self.serial {
+            more.push(s::drive_serial(&clean(sn)));
+        }
+        let head = match &self.label {
+            Some(l) => s::drive_labelled(&clean(l)),
+            None => s::drive_by_uuid(&clean(&self.uuid)),
+        };
+        if more.is_empty() {
+            head
+        } else {
+            format!("{head} ({})", more.join(", "))
         }
     }
 }
@@ -248,6 +320,7 @@ pub fn read(v: &Value, version: Option<&str>) -> Result<Stick, String> {
                 this_computer: m.get_bool("this_computer") == Some(true),
                 repo_kind: repo.and_then(|r| opt_str(r, "kind")),
                 repo_url: repo.and_then(|r| opt_str(r, "url")),
+                drive: Drive::read(repo.and_then(|r| r.get("drive"))),
                 repository_id: opt_str(m, "repository_id"),
                 keyboard: m.get("keyboard").filter(|k| !k.is_null()).cloned(),
                 time: m.get("time").filter(|t| !t.is_null()).cloned(),
@@ -300,6 +373,60 @@ mod tests {
         assert_eq!((st.state.as_str(), st.machines.len()), ("missing", 0));
         assert!(read(&scenario("stick-three", "02-stick"), Some("0.3.0")).is_err(), "another version");
         assert!(read(&crate::json::parse(r#"{"format":"bko-holt-stick","schema":2}"#).unwrap(), None).is_err());
+    }
+
+    #[test]
+    fn a_local_drive_by_its_file_system() {
+        // bko-backup's `repository.drive` (its `url` null): the machine can
+        // be chosen by it; one this can't look for is none, and the row
+        // with no address then can't be chosen.
+        let mut v = scenario("stick-three", "02-stick");
+        let set = |v: &mut Value, r: &str| {
+            if let Some(Value::Arr(ms)) = v.get_mut("machines") {
+                ms[0].put("repository", crate::json::parse(r).unwrap());
+            }
+        };
+        set(&mut v, r#"{"kind":"local","url":null,"drive":{"uuid":"1b2c3d4e-0000-4000-8000-000000000001","label":" BKO BACKUP ","serial":"WX12","fstype":"ext4","path":"backotter/machines/x/repo"}}"#);
+        let m = &read(&v, None).unwrap().machines[0];
+        assert!(m.ok() && m.repo_url.is_none());
+        let d = m.drive.clone().unwrap();
+        assert_eq!((d.uuid.as_str(), d.label.as_deref(), d.serial.as_deref(), d.fstype.as_deref(), d.path.as_str()), ("1b2c3d4e-0000-4000-8000-000000000001", Some("BKO BACKUP"), Some("WX12"), Some("ext4"), "backotter/machines/x/repo"));
+        assert_eq!(d.words(), "the drive labelled BKO BACKUP (ext4, serial WX12)");
+        set(&mut v, r#"{"kind":"local","url":null,"drive":{"uuid":"ABCD-1234","label":null,"serial":null,"fstype":null,"path":"backotter/machines/x/repo"}}"#);
+        let m = &read(&v, None).unwrap().machines[0];
+        assert_eq!(m.drive.as_ref().unwrap().words(), "the drive with file system UUID ABCD-1234");
+        assert!(d.luks_uuid.is_none() && m.drive.as_ref().unwrap().luks_uuid.is_none(), "a document without the key");
+        // In a LUKS container; one named by no UUID is none, the drive kept.
+        for (luks, want, words) in [
+            (r#""5a5a5a5a-0000-4000-8000-000000000005""#, Some("5a5a5a5a-0000-4000-8000-000000000005"), "the drive labelled BKO (encrypted, ext4)"),
+            ("null", None, "the drive labelled BKO (ext4)"),
+            (r#""../sdb1""#, None, "the drive labelled BKO (ext4)"),
+            ("7", None, "the drive labelled BKO (ext4)"),
+        ] {
+            set(&mut v, &format!(r#"{{"kind":"local","url":null,"drive":{{"uuid":"ABCD-1234","label":"BKO","serial":null,"fstype":"ext4","path":"backotter/machines/x/repo","luks_uuid":{luks}}}}}"#));
+            let d = read(&v, None).unwrap().machines[0].drive.clone().unwrap();
+            assert_eq!((d.luks_uuid.as_deref(), d.words().as_str()), (want, words), "{luks}");
+        }
+        for bad in [
+            r#"{"uuid":"","path":"backotter/machines/x/repo"}"#,
+            r#"{"uuid":"../sdb1","path":"backotter/machines/x/repo"}"#,
+            r#"{"uuid":"a b","path":"backotter/machines/x/repo"}"#,
+            r#"{"uuid":"u","path":"/run/bko-backup/target/backotter/machines/x/repo"}"#,
+            r#"{"uuid":"u","path":"backotter/../../etc"}"#,
+            r#"{"uuid":"u","path":"backotter//repo"}"#,
+            r#"{"uuid":"u"}"#,
+            r#""sdb1""#,
+        ] {
+            set(&mut v, &format!(r#"{{"kind":"local","url":null,"drive":{bad}}}"#));
+            let m = &read(&v, None).unwrap().machines[0];
+            assert!(m.drive.is_none() && !m.ok(), "{bad}");
+        }
+        // An older backup's private path (BB10's proof, finding 1): read
+        // as before, an absolute path, no drive.
+        set(&mut v, r#"{"kind":"local","url":"/run/bko-backup/target/backotter/machines/x/repo"}"#);
+        let m = &read(&v, None).unwrap().machines[0];
+        assert!(m.ok() && m.drive.is_none());
+        assert_eq!(m.repo_url.as_deref(), Some("/run/bko-backup/target/backotter/machines/x/repo"));
     }
 
     #[test]

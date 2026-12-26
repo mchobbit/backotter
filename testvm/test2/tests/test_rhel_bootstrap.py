@@ -1,5 +1,5 @@
 """rhel-bootstrap.sh (testvm/realworld: Red Hat Enterprise Linux 10.3 on the
-Thinkpad, the Lenovo A100, by Anaconda itself: the rescue system stages the
+A100, by Anaconda itself: the rescue system stages the
 DVD's installer on the disk, boots it once by BootNext, and a kickstart asks
 for Anaconda's automatic layout with "Encrypt my data") and its QEMU
 rehearsal: the arguments, and the script's rules as its own functions run
@@ -159,21 +159,21 @@ class Arguments(unittest.TestCase):
 
     def test_good_command_lines(self):
         iso = "/mnt/bs1-backup/backshot1/rhel/rhel-10.3-x86_64-dvd.iso"
-        self.accepted(SERIAL, iso, "/mnt/bs1-backup/backshot1/keys", "thinkpad")
+        self.accepted(SERIAL, iso, "/mnt/bs1-backup/backshot1/keys", "a100")
         self.accepted("BKORHELTEST", iso, "/mnt/bs1-backup/backshot1/keys", "rheltest")
 
     def test_bad_command_lines(self):
         iso, keys = "/x/r.iso", "/x/keys"
         self.refused("usage:")
         self.refused("usage:", SERIAL, iso, keys)
-        self.refused("usage:", SERIAL, iso, keys, "thinkpad", "extra")
-        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "thinkpad")
-        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "thinkpad")
-        self.refused("isn't a plain host name", SERIAL, iso, keys, "Thinkpad")
-        self.refused("isn't a plain host name", SERIAL, iso, keys, "-thinkpad")
+        self.refused("usage:", SERIAL, iso, keys, "a100", "extra")
+        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "a100")
+        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "a100")
+        self.refused("isn't a plain host name", SERIAL, iso, keys, "A100")
+        self.refused("isn't a plain host name", SERIAL, iso, keys, "-a100")
         self.refused("isn't a plain host name", SERIAL, iso, keys, "think.pad")
-        self.refused("absolute paths", SERIAL, "r.iso", keys, "thinkpad")
-        self.refused("absolute paths", SERIAL, iso, "keys", "thinkpad")
+        self.refused("absolute paths", SERIAL, "r.iso", keys, "a100")
+        self.refused("absolute paths", SERIAL, iso, "keys", "a100")
 
 
 class Pins(unittest.TestCase):
@@ -410,7 +410,7 @@ class Cpio(Base):
 
 def kickstart(env="graphical-server-environment"):
     r = subprocess.run([BASH, "-c", "set -euo pipefail\n" + CONSTANTS + "".join(function(f) for f in FUNCTIONS) +
-                        f"ks_text {SERIAL} 512110190592 {SID} thinkpad {DRIVE} /backshot1/keys {DRIVE} {env}"],
+                        f"ks_text {SERIAL} 512110190592 {SID} a100 {DRIVE} /backshot1/keys {DRIVE} {env}"],
                        capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr
     return r.stdout
@@ -429,7 +429,7 @@ class Kickstart(unittest.TestCase):
         lines = [line for line in main.splitlines() if line and not line.startswith("#")]
         self.assertEqual(lines, [
             "text", "xconfig --startxonboot", "lang en_US.UTF-8", "keyboard us", "timezone Europe/Paris --utc",
-            "network --bootproto=dhcp --device=link --activate --hostname=thinkpad", "firstboot --disable",
+            "network --bootproto=dhcp --device=link --activate --hostname=a100", "firstboot --disable",
             "selinux --enforcing", "firewall --enabled --service=ssh,mdns", "services --enabled=sshd,avahi-daemon",
             "rootpw --lock", "%include /tmp/bko-rhel-storage.ks", "reboot"])
         # No installation source of its own (the boot's inst.repo), no network one.
@@ -591,13 +591,12 @@ class RehearsalBs1(unittest.TestCase):
         self.assertIn("BIG=mybig512", QTEXT)
         self.assertIn('mkfs.xfs -q -L "$BIG"', QTEXT)
         # Partitions 1-3 the rescue image (a hybrid ISO, so the bootstrap's
-        # udev rule is exercised), the rescue booted from it, as on the Thinkpad.
+        # udev rule is exercised), the rescue booted from it, as on the A100.
         self.assertIn('cp --sparse=always "$IMG" "$BIGRAW"', QTEXT)
         self.assertIn("sgdisk -e -a 2048 -n 4:", QTEXT)
         self.assertIn('serial=$BIG_SERIAL,bootindex=1"', QTEXT)
         self.assertIn('a udev rule for serial $BIG_SERIAL', QTEXT)
         self.assertIn("org.fedoraproject.anaconda.log.0", QTEXT)
-        self.assertIn("BACKUP_LABEL=mybig512", (BS1 / "thinkpad.conf").read_text())
 
     def test_five_boots(self):
         order = ["vm rescue rescue", "vm anaconda anaconda", "vm rhel drive", "adopt rhel\n", "vm rhel-drive drive",

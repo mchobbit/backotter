@@ -1,0 +1,15 @@
+{
+ "kind": "wrap",
+ "harness": "S2bb",
+ "target": "bb.P9.ext4",
+ "tool": "restic",
+ "budget_slot_min": 30,
+ "expect": {
+  "kind": "guest",
+  "fsmeta_kind": "mtime",
+  "attr": "mtime",
+  "value_class": "negative-nsec",
+  "direction": "->restic-bko"
+ },
+ "note": "§10 S2 P9 [bb]: restic-bko's restore, then each negative mtime's nanoseconds sign-flipped (os.utime(ns=)); found as an fsmeta mtime difference in the restores onto restic-bko (a fork finding blaming restic-bko). Local proof (stand-in layer and tools): tests/test_og2_parity.py."
+}

@@ -1,0 +1,82 @@
+[package]
+name = "bko-backup"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Back up the running Linux system with rustic-bko, its disk layout in each snapshot, for bko-rescue to restore"
+license = "GPL-3.0-or-later"
+publish = false
+
+# bko-holt's library and nothing else (docs/design/bko-backup.md, decision
+# 2): it builds offline as bko-holt does.  rustic-bko runs beside it as a
+# child process, never linked (decision 3).
+[dependencies]
+bko-holt = { path = "../holt" }
+
+[lib]
+name = "bko_backup"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bko-backup"
+path = "src/main.rs"
+
+# Test-only (BB5's QEMU proof, before BB6's run exists): never shipped,
+# built only with `--features proof`.
+[[bin]]
+name = "bko-backup-proof"
+path = "src/bin/bko-backup-proof.rs"
+required-features = ["proof"]
+
+[features]
+proof = []
+
+# As root: enter() in a child process of its own.  No test harness: the
+# harness's threads would make enter() refuse (it needs one thread).
+[[test]]
+name = "ns_root"
+harness = false
+
+# As root: the live tree built from tmpfs sources, in a child process
+# that enters its own namespace (one thread, as ns_root).
+[[test]]
+name = "tree_root"
+harness = false
+
+[[test]]
+name = "snap_root"
+harness = false
+
+[[test]]
+name = "zfs_root"
+harness = false
+
+[[test]]
+name = "lvm_root"
+harness = false
+
+[[test]]
+name = "drive_root"
+harness = false
+
+[profile.release]
+lto = true
+strip = true
+
+# bko-holt's lint policy (holt/Cargo.toml; RustAudit1 RA3, decision D3).
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_qualifications = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+must_use_candidate = "allow"
+module_name_repetitions = "allow"
+similar_names = "allow"
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"

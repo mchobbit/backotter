@@ -1,0 +1,46 @@
+     Running unittests src/lib.rs (/bkoscratch/og2/warm/holt-miri-nightly-2026-10-31/miri/x86_64-unknown-linux-gnu/debug/deps/bko_holt-77e6a1b2c3d4e5f6)
+
+running 2 tests
+test lzma::tests::decodes_liblzma_raw_lzma1 ... error: Undefined Behavior: memory access failed: attempting to access 1 byte, but got alloc188342+0x4000 which is at or beyond the end of the allocation of size 16384 bytes
+   --> /home/m/backotter-work/og2-wt/.rustup/toolchains/nightly-2026-10-31-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/ptr/mod.rs:1693:9
+    |
+1693 |         crate::intrinsics::read_via_copy(src)
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ Undefined Behavior occurred here
+    |
+    = help: this indicates a bug in the program: it performed an invalid operation, and caused Undefined Behavior
+    = help: see https://doc.rust-lang.org/nightly/reference/behavior-considered-undefined.html for further information
+help: alloc188342 was allocated here:
+   --> src/lzma.rs:180:29
+    |
+180 |     let mut out: Vec<u8> = Vec::with_capacity(size);
+    |                             ^^^^^^^^^^^^^^^^^^^^^^^^
+    = note: BACKTRACE (of the first span) on thread `lzma::tests::d`:
+    = note: inside `std::ptr::read::<u8>` at /home/m/.rustup/toolchains/nightly-2026-10-31-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/ptr/mod.rs:1693:9: 1693:46
+    = note: inside `std::ptr::const_ptr::<impl *const u8>::read` at /home/m/.rustup/toolchains/nightly-2026-10-31-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/ptr/const_ptr.rs:1384:18: 1384:38
+note: inside `lzma::decode`
+   --> src/lzma.rs:295:51
+    |
+295 |             let _ = std::hint::black_box(unsafe { out.as_ptr().add(out.len()).read() });
+    |                                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: inside `lzma::tests::decodes_liblzma_raw_lzma1`
+   --> src/lzma.rs:355:19
+    |
+355 |         let got = decode(&RAW[..], 3, 0, 2, PLAIN_LEN).unwrap();
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: inside closure
+   --> src/lzma.rs:351:30
+    |
+350 |     #[test]
+    |     ------- in this attribute macro expansion
+351 |     fn decodes_liblzma_raw_lzma1() {
+    |                              ^^
+    = note: this error originates in the attribute macro `test` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+note: some details are omitted, run with `MIRIFLAGS=-Zmiri-backtrace=full` for a verbose backtrace
+
+error: aborting due to 1 previous error
+
+error: test failed, to rerun pass `--lib`
+
+Caused by:
+  process didn't exit successfully: `/home/m/.rustup/toolchains/nightly-2026-10-31-x86_64-unknown-linux-gnu/bin/cargo-miri runner /bkoscratch/og2/warm/holt-miri-nightly-2026-10-31/miri/x86_64-unknown-linux-gnu/debug/deps/bko_holt-77e6a1b2c3d4e5f6 'lzma::'` (exit status: 1)

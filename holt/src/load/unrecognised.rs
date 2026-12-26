@@ -12,8 +12,9 @@
 
 use super::codes::{Problem, ProblemCode};
 use super::commands::Builder;
-use super::layout::device_in;
+use super::layout::{Layout, MdUse, device_in};
 use crate::json::Value;
+use crate::parttable::NOTHING_TO_BACK_UP;
 
 /// What names a device: the first of these found for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,15 +50,45 @@ pub(crate) struct Named {
     /// A disk with no partition table: with nothing on it, load maps no
     /// target to it.
     pub whole: bool,
+    /// A disk with a GPT, mounted as a whole (`under_gpt`): the dump has
+    /// the table alone, and load makes that.
+    pub gpt: bool,
+    /// The dump has partitions in that GPT.
+    pub parts: bool,
+    /// Only fstab names it: a line that means one of its `parts` or is left
+    /// over, or one that isn't mounted.  (A disk mounted as a whole has an
+    /// older one's table, whatever the kernel shows of it.)
+    pub unmounted: bool,
     /// A GELI provider that wasn't attached at dump time: what is on it
     /// isn't known.
     pub detached: bool,
+    /// An md array, not a disk (told apart only with `gpt`).
+    pub array: bool,
 }
 
 impl Named {
     /// `/` can't be left out: the restore would have nowhere to go.
     fn root(&self) -> bool {
         self.mounts.iter().any(|m| m == "/")
+    }
+
+    /// A healthy partitioned disk, as far as the dump shows.
+    fn partitioned(&self) -> bool {
+        self.parts && self.unmounted
+    }
+
+    /// What to do about a `partitioned` one.
+    fn partitioned_fix(&self) -> &'static str {
+        if self.array {
+            NAME_NO_ARRAY
+        } else {
+            NAME_THE_PARTITION
+        }
+    }
+
+    /// What messages call it, with a `gpt`.
+    fn thing(&self) -> &'static str {
+        if self.array { "array" } else { "disk" }
     }
 
     /// "fstab mounts /data (ffs) from it".
@@ -69,7 +100,29 @@ impl Named {
             By::Backup => format!("the backup reads {at} from it"),
         }
     }
+
+    /// What the dump lacks.
+    fn lacks(&self) -> &'static str {
+        if self.array && self.partitioned() {
+            "it has a GPT with partitions, and a dump looks for no filesystem on such an array itself"
+        } else if self.array && self.gpt {
+            "it has a GPT, an older one's remains most likely, so the dump has that table and nothing of what is on the array itself"
+        } else if self.partitioned() {
+            "it has a GPT with partitions, and a dump looks for no filesystem on such a disk itself"
+        } else if self.gpt {
+            "it has a GPT, an older one's remains most likely, so the dump has that table and nothing of what is on the disk itself"
+        } else {
+            "nothing bko-holt recognises is on it"
+        }
+    }
 }
+
+/// What to do about a `partitioned` array: load makes no partitions in one
+/// (`Builder::md_partitions`), so naming one of them is no way out.
+const NAME_NO_ARRAY: &str = "take the line out if it is left over, or, if there is a filesystem on the array itself, move its files to one on a disk's partition";
+
+/// What to do about a `partitioned` one.
+const NAME_THE_PARTITION: &str = "name the partition in that line if one is meant, take the line out if it is left over, or, if there is a filesystem on the disk itself, move its files to one on a partition";
 
 fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str)
@@ -87,6 +140,7 @@ fn own_tree(v: &Value) -> bool {
         || super::snapcore::of(v).is_some()
         || super::tinyhat::of(v).is_some()
         || super::puppy::of(v).is_some()
+        || super::zimaos::of(v).is_some()
         || super::easyos::of(v).is_some()
 }
 
@@ -136,9 +190,18 @@ fn needs_fs(t: &str) -> bool {
 
 /// Whether device D has nothing recognised on it and nothing else says what
 /// load does with it.  Only an explicit `"content": null` counts: a
-/// partitioned disk may have no such key.
-fn blank(d: &Value) -> bool {
+/// partitioned disk may have no such key.  WHOLE: D is a whole disk, whose
+/// sector 0 the dump always reads as `boot_code` (`kind: none` when it is
+/// all zero), and reads as an MBR `partition_table` when it ends in 55AA
+/// (a loader put on a filesystem on the whole disk): only its partitions
+/// make it a container (`probe-3`).  (A whole disk with a
+/// GPT: `under_gpt`.)
+fn blank(d: &Value, whole: bool) -> bool {
     let set = |k: &str| d.get(k).is_some_and(|x| !x.is_null());
+    let mbr = d
+        .at(&["partition_table", "type"])
+        .and_then(Value::as_str)
+        .is_some_and(|t| matches!(t, "dos" | "mbr"));
     let some = |k: &str| {
         d.get(k)
             .and_then(Value::as_array)
@@ -157,15 +220,39 @@ fn blank(d: &Value) -> bool {
         && !set("raw_partition")
         && !set("raw_volume")
         && !set("esp_image")
-        && !set("boot_code")
+        && (whole || !set("boot_code"))
         // A container of partitions, or a softraid chunk or key disk.
-        && !set("partition_table")
+        && ((whole && mbr) || !set("partition_table"))
         && !some("partitions")
         && !some("label_partitions")
         && !set("softraid_volume")
         // Plain dm-crypt: crypttab's at each boot (a random key), or a
         // problem of its own.
         && d.at(&["dm", "crypt_type"]).and_then(Value::as_str) != Some("PLAIN")
+}
+
+/// Whether the whole disk or md array D has a GPT and nothing recognised on
+/// itself, which is what a dump has of a filesystem made over an older GPT
+/// whose backup copy is still there (`report::examine` looks for none on a
+/// GPT disk).  With partitions in the table (shown by the kernel still: a btrfs
+/// leaves the primary copy alone) on Linux only, where a mount's device is
+/// the one it names.
+fn under_gpt(d: &Value, linux: bool) -> bool {
+    let none = |k: &str| (arr(d, &[k])).is_empty();
+    d.get("content").is_some_and(Value::is_null)
+        && s(d, "kind").is_none_or(|k| matches!(k, "disk" | "md"))
+        && !crate::rawpart::unmapped_kind(d)
+        && d.at(&["partition_table", "type"]).and_then(Value::as_str) == Some("gpt")
+        && (linux || none("partitions") && none("label_partitions"))
+}
+
+/// Whether load mounts fstab's line E all the same when it is `noauto`
+/// (`Builder::unmounted_kind`).
+fn mounted_anyway(e: &Value) -> bool {
+    let at = s(e, "file").unwrap_or_default();
+    has_option(e, &["x-systemd.automount"])
+        || matches!(at, "/boot" | "/efi")
+        || at.starts_with("/boot/")
 }
 
 /// The source device a mount, fstab or backup source entry E names as SRC:
@@ -192,6 +279,9 @@ pub(crate) fn named(v: &Value) -> Vec<Named> {
     if own_tree(v) {
         return out;
     }
+    let linux = crate::other::Family::of_layout(v).is_none();
+    // (GNOME OS's fstab lines aren't mounted for the restore.)
+    let gnome = super::gnomeos::of(v).is_some();
     let mut add = |e: &Value, src: Option<&str>, by: By, at: Option<&str>, ty: Option<&str>| {
         let (Some(src), Some(at), Some(ty)) = (src, at, ty) else {
             return;
@@ -200,22 +290,33 @@ pub(crate) fn named(v: &Value) -> Vec<Named> {
             return;
         }
         let dev = provider(v, e, src);
-        let Some(d) = device_in(v, dev).filter(|d| blank(d)) else {
-            return;
-        };
         let whole = arr(v, &["storage", "disks"])
             .iter()
             .any(|x| s(x, "name") == Some(dev));
+        let array = is_array(v, dev);
+        let gpt =
+            (whole || array) && !gnome && device_in(v, dev).is_some_and(|d| under_gpt(d, linux));
+        let Some(d) = device_in(v, dev).filter(|d| gpt || blank(d, whole)) else {
+            return;
+        };
         // A noauto line on a whole disk with nothing on it (a card reader,
-        // a removable drive): not mounted at boot and no target made.
-        // Mounted or backed up all the same, it is named for that.
-        if whole && by == By::Fstab && has_option(e, &["noauto"]) {
+        // a removable drive): not mounted at boot and no target made.  A
+        // nofail one likewise: boot goes on without it.  Mounted or backed
+        // up all the same, it is named for that.
+        // (One with a table gets a target, and its nofail line a mount.)
+        let skipped = if gpt {
+            has_option(e, &["noauto"]) && !mounted_anyway(e)
+        } else {
+            has_option(e, &["noauto", "nofail"])
+        };
+        if (whole || gpt) && by == By::Fstab && skipped {
             return;
         }
         if let Some(n) = out.iter_mut().find(|n| n.dev == dev) {
             if !n.mounts.iter().any(|m| m == at) {
                 n.mounts.push(at.to_string());
             }
+            n.unmounted &= by == By::Fstab;
             return;
         }
         out.push(Named {
@@ -225,7 +326,14 @@ pub(crate) fn named(v: &Value) -> Vec<Named> {
             mounts: vec![at.to_string()],
             fstype: ty.to_string(),
             whole,
+            gpt,
+            parts: gpt
+                && ["partitions", "label_partitions"]
+                    .iter()
+                    .any(|k| !arr(d, &[k]).is_empty()),
+            unmounted: by == By::Fstab,
             detached: d.get("attached").and_then(Value::as_bool) == Some(false),
+            array: gpt && array,
         });
     };
     for e in arr(v, &["storage", "fstab"]) {
@@ -277,7 +385,7 @@ const DATA_TYPES: [&str; 8] = [
 const DATA_LABEL_TYPES: [&str; 3] = ["4.2BSD", "HAMMER2", "ext2fs"];
 
 /// What messages call device D, of source name DEV: an LV's `VG/LV`.
-fn called(d: &Value, dev: &str) -> String {
+pub(crate) fn called(d: &Value, dev: &str) -> String {
     match (
         d.at(&["dm", "vg"]).and_then(Value::as_str),
         d.at(&["dm", "lv"]).and_then(Value::as_str),
@@ -287,8 +395,8 @@ fn called(d: &Value, dev: &str) -> String {
     }
 }
 
-/// A data partition, LV or md array with nothing recognised on it that
-/// nothing names at all.
+/// A partition, LV or md array with nothing recognised on it that nothing
+/// names at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Unused {
     pub dev: String,
@@ -313,6 +421,11 @@ pub(crate) fn unused(v: &Value) -> Vec<Unused> {
     ] {
         used.extend(arr(v, &["storage", list]).iter().filter_map(|e| s(e, key)));
     }
+    used.extend(
+        arr(v, &["storage", "dmcrypt", "entries"])
+            .iter()
+            .filter_map(|e| s(e, "resolves_to")),
+    );
     for d in arr(v, &["storage", "dm_devices"]) {
         used.extend(arr(d, &["slaves"]).iter().filter_map(Value::as_str));
     }
@@ -327,7 +440,7 @@ pub(crate) fn unused(v: &Value) -> Vec<Unused> {
     let mut out = Vec::new();
     let mut add = |d: &Value, what: &'static str| {
         if let Some(n) = s(d, "name") {
-            if blank(d) && !used.contains(&n) {
+            if blank(d, false) && !used.contains(&n) {
                 out.push(Unused {
                     dev: n.to_string(),
                     name: called(d, n),
@@ -336,14 +449,23 @@ pub(crate) fn unused(v: &Value) -> Vec<Unused> {
             }
         }
     };
+    // Beside Linux, one of any other type is another system's (Apple APFS),
+    // which bko-backup leaves out by name.  A BSD's own slice, with nothing
+    // on it, holds its disklabel.
+    let partitions = if crate::other::Family::of_layout(v).is_none() {
+        ("partitions", "type", NOTHING_TO_BACK_UP, false)
+    } else {
+        ("partitions", "type", &DATA_TYPES[..], true)
+    };
     for sect in ["disks", "softraid_volumes"] {
         for d in arr(v, &["storage", sect]) {
-            for (list, key, types) in [
-                ("partitions", "type", &DATA_TYPES[..]),
-                ("label_partitions", "fstype", &DATA_LABEL_TYPES[..]),
+            for (list, key, types, there) in [
+                partitions,
+                ("label_partitions", "fstype", &DATA_LABEL_TYPES[..], true),
             ] {
                 for p in arr(d, &[list]) {
-                    if s(p, key).is_some_and(|t| types.iter().any(|x| x.eq_ignore_ascii_case(t))) {
+                    let one = |t: &str| types.iter().any(|x| x.eq_ignore_ascii_case(t));
+                    if s(p, key).is_some_and(|t| one(t) == there) {
                         add(p, "partition");
                     }
                 }
@@ -379,30 +501,41 @@ pub(crate) fn unused(v: &Value) -> Vec<Unused> {
     out
 }
 
-/// `dump`'s warnings for the report V.
-pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
-    let root = if v.get("privileged").and_then(Value::as_bool) == Some(false) {
-        " (this dump ran without root and had only udev's records: dump again as root first)"
-    } else {
-        ""
-    };
+/// Whether DEV is an md array of V.
+fn is_array(v: &Value, dev: &str) -> bool {
+    let arrays = arr(v, &["storage", "md_arrays"]);
+    arrays.iter().any(|a| s(a, "name") == Some(dev))
+}
+
+/// Whether DEV is a partition of an md array, which load never makes: its
+/// `md_partitions` decides about it, and `--accept-empty` answers nothing.
+fn on_md(v: &Value, dev: &str) -> bool {
+    arr(v, &["storage", "md_arrays"])
+        .iter()
+        .flat_map(|a| arr(a, &["partitions"]))
+        .any(|p| s(p, "name") == Some(dev))
+}
+
+/// V as load reads it, when it has an md array with partitions.
+fn md_layout(v: &Value) -> Option<Layout> {
+    arr(v, &["storage", "md_arrays"])
+        .iter()
+        .any(|a| !arr(a, &["partitions"]).is_empty())
+        .then(|| Layout::from_json(v.clone()).ok())?
+}
+
+/// `dump`'s warnings of the devices in `named` that load doesn't refuse: an
+/// md array's partitions the boot does without.  (Not in a dump that load
+/// doesn't read at all, one not made as root.)
+pub(crate) fn dump_notes(v: &Value) -> Vec<String> {
+    let l = md_layout(v);
+    let used = |dev: &str| l.as_ref().is_none_or(|l| l.md_partition_use(dev).is_some());
     named(v)
         .iter()
+        .filter(|n| on_md(v, &n.dev) && !used(&n.dev))
         .map(|n| {
-            let flag = if n.root() {
-                String::new()
-            } else {
-                format!(" unless given --accept-empty {}", n.name)
-            };
-            if n.detached {
-                return format!(
-                    "{}: its GELI provider isn't attached, so what is on it isn't known, though {}: bko-holt load refuses this layout{flag}; attach it (geli attach), then dump and back up again{root}",
-                    n.name,
-                    n.how()
-                );
-            }
             format!(
-                "{}: nothing bko-holt recognises is on it, though {}: bko-holt load can't make that filesystem again, and refuses this layout{flag}; move those files to a filesystem it can make, then dump and back up again{root}",
+                "{}: nothing bko-holt recognises is on it, though {}: a restore doesn't make it (bko-holt load makes no partitions inside an md array), and restores what the backup has of it into the filesystem above",
                 n.name,
                 n.how()
             )
@@ -410,7 +543,203 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
         .collect()
 }
 
+/// `dump`'s warning of each md array with partitions the restored system
+/// needs, whatever is on them: load refuses it (`md_partitions`).  Not
+/// firmware RAID, which load makes in no shape (report.rs says so).
+fn md_warnings(v: &Value) -> Vec<String> {
+    let Some(l) = md_layout(v) else {
+        return Vec::new();
+    };
+    arr(v, &["storage", "md_arrays"])
+        .iter()
+        .filter(|a| {
+            !a.str_at(&["md", "metadata_version"])
+                .is_some_and(|m| m.starts_with("external:"))
+        })
+        .filter_map(|a| {
+            let used: Vec<(&str, MdUse)> = arr(a, &["partitions"])
+                .iter()
+                .filter_map(|p| s(p, "name"))
+                .filter_map(|p| Some((p, l.md_partition_use(p)?)))
+                .collect();
+            let names: Vec<&str> = used.iter().map(|(p, _)| *p).collect();
+            // No way out while a stack keeps one of them in use.
+            let nofail = if used.iter().all(|(_, u)| *u == MdUse::Fstab) {
+                ", or give their fstab lines nofail if the system can do without them"
+            } else {
+                ""
+            };
+            (!used.is_empty()).then(|| {
+                format!(
+                    "md array {} has a partition table, and its partitions {} are in use: bko-holt load makes no partitions inside an md array, and refuses this layout; put what they hold on the array itself (or on partitions under it){nofail}, then dump and back up again",
+                    s(a, "name").unwrap_or("?"),
+                    names.join(", ")
+                )
+            })
+        })
+        .collect()
+}
+
+/// `dump`'s warnings for the report V, all of what load refuses, each with
+/// the option that answers it (`Sys::warn_refused`).
+pub(crate) fn dump_warnings(v: &Value) -> Vec<(String, Option<&'static str>)> {
+    let root = if v.get("privileged").and_then(Value::as_bool) == Some(false) {
+        " (this dump ran without root and had only udev's records: dump again as root first)"
+    } else {
+        ""
+    };
+    named(v)
+        .iter()
+        .filter(|n| !on_md(v, &n.dev))
+        .map(|n| {
+            let accept = (!n.root()).then_some("--accept-empty");
+            let flag = accept.map_or_else(String::new, |a| format!(" unless given {a} {}", n.name));
+            if n.detached {
+                let text = format!(
+                    "{}: its GELI provider isn't attached, so what is on it isn't known, though {}: bko-holt load refuses this layout{flag}; attach it (geli attach), then dump and back up again{root}",
+                    n.name,
+                    n.how()
+                );
+                return (text, accept);
+            }
+            let fix = if n.partitioned() {
+                n.partitioned_fix().to_string()
+            } else if n.gpt {
+                // (Not to clear a table whose partitions may be in use.)
+                let clear = if n.parts {
+                    String::new()
+                } else {
+                    format!("{}, or ", super::unmakeable::clear_table(&n.dev, n.thing()))
+                };
+                let to = if n.array { "a disk's" } else { "a" };
+                format!("{clear}move those files to a filesystem on {to} partition")
+            } else {
+                "move those files to a filesystem it can make".to_string()
+            };
+            let text = format!(
+                "{}: {}, though {}: bko-holt load can't make that filesystem again, and refuses this layout{flag}; {fix}, then dump and back up again{root}",
+                n.name,
+                n.lacks(),
+                n.how()
+            );
+            (text, accept)
+        })
+        // (No option answers these: bko-rescue and the stick don't offer
+        // --leave-out-disk for a table load can't make.)
+        .chain(super::unmakeable::dump_warnings(v).into_iter().map(|t| (t, None)))
+        .chain(md_warnings(v).into_iter().map(|t| (t, None)))
+        .collect()
+}
+
+/// Whether fstab's SPEC could name a whole disk: `UUID=`, `LABEL=` or a
+/// path under /dev (by-id, by-uuid), not a swap file or a partition: by
+/// `PARTUUID=` or `PARTLABEL=`, or by udev's link of one (by-partuuid/,
+/// by-partlabel/, and a by-id/, by-path/ or by-diskseq/ name's `-partN`).
+/// A kernel name is taken as it is: sdb1 and nvme0n1 both end in a number.
+fn could_be_a_disk(spec: &str) -> bool {
+    let link = |dir: &str| {
+        spec.strip_prefix("/dev/disk/")
+            .and_then(|x| x.strip_prefix(dir))
+    };
+    let numbered = |name: &str| {
+        name.rsplit_once("-part")
+            .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let partition = ["by-partuuid/", "by-partlabel/"]
+        .into_iter()
+        .any(|d| link(d).is_some())
+        || ["by-id/", "by-path/", "by-diskseq/"]
+            .into_iter()
+            .filter_map(link)
+            .any(numbered);
+    !partition
+        && ["UUID=", "LABEL=", "/dev/"]
+            .iter()
+            .any(|p| spec.starts_with(p))
+}
+
+/// mkswap's options that give the swap made again the name fstab's SPEC
+/// has for it, a space after them: `-U` for `UUID=` or udev's by-uuid/
+/// link, `-L` for `LABEL=` or its by-label/ link; none for the disk's own
+/// name (/dev/sdb, by-id/), which needs none.
+fn mkswap_names(spec: &str) -> String {
+    let tag = |v: &str| {
+        let (libmount, systemd) = crate::report::tag_value(v);
+        libmount.unwrap_or(systemd).to_string()
+    };
+    let link = |dir: &str| {
+        spec.strip_prefix("/dev/disk/")
+            .and_then(|x| x.strip_prefix(dir))
+            .map(crate::report::udev_decode)
+    };
+    let (flag, name) = if let Some(v) = spec.strip_prefix("UUID=") {
+        ("-U", tag(v))
+    } else if let Some(v) = spec.strip_prefix("LABEL=") {
+        ("-L", tag(v))
+    } else if let Some(v) = link("by-uuid/") {
+        ("-U", v)
+    } else if let Some(v) = link("by-label/") {
+        ("-L", v)
+    } else {
+        return String::new();
+    };
+    if name.is_empty() {
+        return String::new();
+    }
+    format!("{flag} {} ", super::shell_quote(&name))
+}
+
 impl Builder<'_> {
+    /// A note for each whole disk and md array being restored that was swap
+    /// and has a GPT with no partition: the dump has that table alone
+    /// (`under_gpt`), so it comes back as no swap.
+    fn swap_under_gpt(&mut self) {
+        let v = &self.layout.v;
+        let mut notes = Vec::new();
+        let disks = arr(v, &["storage", "disks"]).iter().map(|d| (d, "disk"));
+        let arrays = arr(v, &["storage", "md_arrays"]).iter();
+        for (d, thing) in disks.chain(arrays.map(|d| (d, "array"))) {
+            let Some(n) = s(d, "name").filter(|n| self.names.dev(n).is_some()) else {
+                continue;
+            };
+            if !under_gpt(d, false) {
+                continue;
+            }
+            let lines: Vec<&Value> = arr(v, &["storage", "fstab"])
+                .iter()
+                .filter(|e| s(e, "type") == Some("swap"))
+                .collect();
+            let its = lines.iter().find(|e| s(e, "resolves_to") == Some(n));
+            let on = (arr(v, &["storage", "swaps"]).iter()).any(|e| s(e, "device") == Some(n));
+            if its.is_none() && !on {
+                continue;
+            }
+            // (udev names no UUID for a disk with a table and a swap: a line
+            // by one is tied to nothing.)  Only a spec that could be the
+            // disk's: by UUID=, LABEL= or a /dev path, never a swap file's
+            // or a partition's (`could_be_a_disk`).
+            let line = its.or_else(|| {
+                let mut l = lines.iter().filter(|e| {
+                    s(e, "resolves_to").is_none() && s(e, "spec").is_some_and(could_be_a_disk)
+                });
+                l.next().filter(|_| l.next().is_none())
+            });
+            let spec = line.and_then(|e| s(e, "spec"));
+            let names = spec.map_or(String::new(), |x| {
+                format!("; the restored fstab still names it ({x})")
+            });
+            // wipefs first: mkswap keeps a partition table it finds (even
+            // with -f, the backup GPT at the disk's end), so the line would
+            // name nothing still.
+            let id = spec.map_or(String::new(), mkswap_names);
+            let dev = thing.to_uppercase();
+            notes.push(format!(
+                "{n}: it was swap on the {thing} itself, over a GPT with no partition, so the dump has that table and not the swap: it comes back as no swap{names}: make it again before booting the restored system (`wipefs -a {dev}`, which clears the table that mkswap alone leaves, then `mkswap {id}{dev}`), or take its line out if it has one"
+            ));
+        }
+        self.notes.extend(notes);
+    }
+
     /// The plan's problem for each of `named` on a disk being restored (or a
     /// disk with nothing at all on it, which gets no target), or
     /// with --accept-empty the note of what comes back instead, and its
@@ -445,7 +774,11 @@ impl Builder<'_> {
                 self.accepted.extend(asked);
                 self.unmade.insert(n.dev.clone());
                 let at = n.mounts.join(", ");
-                let line = if in_fstab {
+                let line = if n.array && n.partitioned() {
+                    "; the restored fstab still names it, so take the line out before booting the restored system".to_string()
+                } else if n.partitioned() {
+                    "; the restored fstab still names it, so name the partition in that line (or take the line out) before booting the restored system".to_string()
+                } else if in_fstab {
                     format!(
                         "; the restored fstab still names it, so make its {} (or take the line out) before booting the restored system",
                         n.fstype
@@ -468,6 +801,12 @@ impl Builder<'_> {
             };
             let fix = if n.root() {
                 "; / can't be left out, so no flag allows this: move the system to a filesystem bko-holt load can make, then dump and back up again".to_string()
+            } else if n.partitioned() {
+                format!(
+                    "; {}, then dump and back up again, or give --accept-empty {} to restore without that mount",
+                    n.partitioned_fix(),
+                    n.name
+                )
             } else {
                 format!(
                     "; move those files to a filesystem bko-holt load can make (or stop mounting it), then dump and back up again, or give --accept-empty {} to restore with it left empty and unmounted",
@@ -490,9 +829,15 @@ impl Builder<'_> {
                 )
             } else {
                 format!(
-                    "{}: nothing bko-holt recognises is on it (its content in the dump is null), but {}: load would make no filesystem there, and {would}{fix}",
+                    "{}: {} (its content in the dump is null), but {}: load would make no filesystem there, and {would}{fix}{}",
                     n.name,
-                    n.how()
+                    n.lacks(),
+                    n.how(),
+                    if n.gpt && !n.parts {
+                        super::unmakeable::newer(&self.layout.v)
+                    } else {
+                        ""
+                    }
                 )
             };
             self.coded(
@@ -503,8 +848,11 @@ impl Builder<'_> {
                     .with("by", n.by.as_str()),
             );
         }
+        self.swap_under_gpt();
         for u in unused(&self.layout.v) {
-            if self.names.dev(&u.dev).is_some() {
+            // (left_out.rs has a note of its own.)
+            let left_out = super::left_out::is(self.layout, &u.dev);
+            if !left_out && self.names.dev(&u.dev).is_some() {
                 self.notes.push(format!(
                     "{}: nothing bko-holt recognises is on it and nothing the dump ties to it mounts it: it comes back as an empty {}",
                     u.name, u.what
@@ -816,7 +1164,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["vda2"]
         );
-        assert_eq!(dump_warnings(&v), Vec::<String>::new());
+        assert_eq!(dump_warnings(&v), vec![]);
         let b = plan(&v, &[]);
         assert_eq!(b.problems, base);
         assert!(
@@ -829,20 +1177,45 @@ mod tests {
         );
     }
 
+    /// QA 10: beside Linux so is one of any type (Apple APFS, another
+    /// system's slice), but those with nothing to back up (Microsoft
+    /// reserved, swap).
+    #[test]
+    fn an_unused_partition_of_any_type_is_a_note() {
+        let of = |ty: &str| {
+            unused(&j(&format!(
+                r#"{{"storage": {{"disks": [{{"name": "sda", "partitions": [{{"name": "sda3", "type": "{ty}", "content": null}}]}}]}}}}"#
+            )))
+            .len()
+        };
+        for ty in [
+            "7c3457ef-0000-11aa-aa11-00306543ecac",
+            "48465300-0000-11AA-AA11-00306543ECAC",
+            crate::parttable::MS_BASIC_DATA,
+            "0xa6",
+            "0x83",
+        ] {
+            assert_eq!(of(ty), 1, "{ty}");
+        }
+        for ty in NOTHING_TO_BACK_UP {
+            assert_eq!(of(ty), 0, "{ty}");
+        }
+    }
+
     #[test]
     fn dump_warns() {
         let mut v = openbsd_gefs();
         let w = dump_warnings(&v);
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(
-            w[0].starts_with("sd0d: nothing bko-holt recognises is on it, though fstab mounts /data (gefs) from it")
-                && w[0].contains("--accept-empty sd0d")
-                && !w[0].contains("without root"),
-            "{}",
-            w[0]
+            w[0].0.starts_with("sd0d: nothing bko-holt recognises is on it, though fstab mounts /data (gefs) from it")
+                && w[0].0.contains("--accept-empty sd0d")
+                && !w[0].0.contains("without root")
+                && w[0].1 == Some("--accept-empty"),
+            "{w:?}"
         );
         v.put("privileged", false);
-        assert!(dump_warnings(&v)[0].contains("without root"));
+        assert!(dump_warnings(&v)[0].0.contains("without root"));
     }
 
     /// Each reason a device may have no `content` and still be fine.
@@ -896,6 +1269,7 @@ mod tests {
             r#"{"snapcore": {}}"#,
             r#"{"tinyhat": {}}"#,
             r#"{"puppy": {}}"#,
+            r#"{"zimaos": {}}"#,
             r#"{"sysupdate": {"kdelinux": {}}}"#,
         ] {
             assert_eq!(named(&j(&format!(r#"{{{mounted}, "boot": {boot}}}"#))), []);
@@ -909,7 +1283,7 @@ mod tests {
         let mut v = corpus("freebsd15-geli-ufs");
         let base = plan(&v, &[]).problems;
         list(&mut v, &["storage", "disks", "0", "partitions"]).push(j(
-            r#"{"name": "vtbd0p9", "number": 9, "type": "516e7cb6-6ecf-11d6-8ff8-00022d09712b", "start_lba": 40, "sectors": 8, "content": {"type": "geli"},
+            r#"{"name": "vtbd0p9", "number": 9, "type": "516e7cb6-6ecf-11d6-8ff8-00022d09712b", "uuid": "bc000000-0000-4000-8000-000000000009", "start_lba": 40, "sectors": 8, "content": {"type": "geli"},
                 "geli": {"provider": "vtbd0p9.eli", "attached": false, "content": null}}"#,
         ));
         list(&mut v, &["storage", "fstab"]).push(j(
@@ -918,7 +1292,7 @@ mod tests {
         let w = dump_warnings(&v);
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(
-            w[0].contains("geli attach") && !w[0].contains("move those files"),
+            w[0].0.contains("geli attach") && !w[0].0.contains("move those files"),
             "{w:?}"
         );
         let b = plan(&v, &[]);
@@ -984,7 +1358,7 @@ mod tests {
                     .unwrap()
                     .used
             );
-            assert!(dump_warnings(&v)[0].starts_with("vdz: "));
+            assert!(dump_warnings(&v)[0].0.starts_with("vdz: "));
             let b = plan(&v, &[]);
             let p = refused(&b);
             assert_eq!(p.len(), 1, "{options} {mounted}: {:?}", b.problems);

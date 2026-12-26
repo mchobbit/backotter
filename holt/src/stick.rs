@@ -10,7 +10,8 @@
 //! `two_sticks`.  On Linux the disk found is held to bko-stick-lib's
 //! two-stick guard (`two_sticks_linux`; ro-boot.md, "Two sticks"): another
 //! stick that could be the one this system came from is `two_sticks` too.
-//! It is read through that disk's own device by fatfs.rs,
+//! It is read through that disk's own device (on Linux the partition's, as
+//! it is now: `Sys::open_part`) by fatfs.rs,
 //! mounted nowhere, and nothing on it is trusted: each file has its limit,
 //! each machine's system.json its checksum.
 //!
@@ -49,7 +50,7 @@
 
 pub mod boot;
 
-use crate::bytes::{ByteSource, OffsetSource};
+use crate::bytes::{ByteSource, FileSource, OffsetSource};
 use crate::fatfs::{Entry, Volume};
 use crate::json::{Obj, Value};
 use crate::load::jsonout;
@@ -83,11 +84,16 @@ stick.
                   Linux sticks: make the stick's boot menu boot entry ID by
                   itself once it has shown for --boot-timeout seconds, for a
                   computer reached only over the network.  ID is one of
-                  advanced>bko-rescue, advanced>bko-rescue-nomodeset,
-                  advanced>more>bko-rescue-serial,
-                  advanced>more>bko-rescue-toram and
-                  advanced>more>bko-rescue-toram-serial: the BackOtter menu,
-                  which writes nothing without a person.  Written as
+                  other>bko-rescue, other>bko-rescue-nomodeset,
+                  other>bko-rescue-serial, other>bko-rescue-toram and
+                  other>bko-rescue-toram-serial: the BackOtter menu, which
+                  writes nothing without a person.  Their paths in the older
+                  menus are taken too: other>advanced>bko-rescue and so on,
+                  and from before Other Options advanced>bko-rescue,
+                  advanced>bko-rescue-nomodeset and
+                  advanced>more>bko-rescue-serial, -toram and -toram-serial,
+                  which boot on a stick of any menu; a stick whose menu is
+                  older than a path refuses it.  Written as
                   backotter/boot.env on the config partition of the stick
                   this system was started from (mounted for the write).
                   `none` removes the file: the menu waits for a key again.
@@ -105,7 +111,8 @@ Exit status: 0 when the config partition was read (with --copy: and OUT
 written; with --boot-default: and boot.env written or removed), 1 when it
 is missing, damaged or unreadable, or with --copy when the machine's layout
 can't be had (the document says why), or with --boot-default when boot.env
-couldn't be written or removed, 2 for bad arguments, an OUT that isn't a new
+couldn't be written or removed, or the stick's image is too old to read it
+(nothing written), 2 for bad arguments, an OUT that isn't a new
 file in a private directory, or --boot-default not as root or under
 BKO_HOLT_NO_COMMIT.
 ";
@@ -132,6 +139,11 @@ const SMALL_MAX: u64 = 64 << 10;
 /// The longest string field passed on from a system.json (a hostname, a
 /// URL, the hint): one longer makes the machine `unreadable`.
 pub const FIELD_MAX: usize = 4096;
+
+/// The members of system.json's `backup.repository.drive` a row passes on
+/// (bko-backup's local drive: docs/design/bko-backup.md, "Targets and
+/// repository layout"), each a string or null.
+pub const REPO_DRIVE_KEYS: [&str; 6] = ["uuid", "label", "serial", "fstype", "path", "luks_uuid"];
 
 /// The biggest `keyboard` or `time` section passed on, as compact JSON:
 /// a bigger one of system.json's own makes the machine `unreadable`, a
@@ -544,6 +556,17 @@ struct Located {
     size: u64,
     /// Its own device, when the system names one.
     dev: Option<String>,
+}
+
+impl Located {
+    /// The partition, to read, and the byte it starts at in what was opened:
+    /// its own device on Linux (`Sys::open_part`), elsewhere its disk's.
+    fn open(&self, sys: &Sys, fam: Option<Family>) -> Option<(FileSource, u64)> {
+        match &self.dev {
+            Some(dev) if fam.is_none() => sys.open_part(dev, &self.disk.path, self.start),
+            _ => Some((crate::other::open(sys, &self.disk)?, self.start)),
+        }
+    }
 }
 
 /// The `bko-holt-stick` document for this system (FAM: Linux when None),
@@ -1015,7 +1038,7 @@ fn read_stick(
         .set("found_by", loc.found_by)
         .build();
     d.dev = loc.dev.clone();
-    let src = crate::other::open(sys, &loc.disk).ok_or_else(|| {
+    let (src, start) = loc.open(sys, fam).ok_or_else(|| {
         (
             not_ok(
                 "unreadable",
@@ -1026,7 +1049,7 @@ fn read_stick(
     })?;
     let part = OffsetSource {
         inner: &src,
-        start: loc.start,
+        start,
         len: loc.size,
     };
     let want = m.sectors.saturating_mul(512);
@@ -1834,6 +1857,38 @@ fn judge(
     fields(o, state, why, Some(&v), m)
 }
 
+/// A row's `repository`: system.json's `kind` and `url`, and a local
+/// repository's `drive`, by its file system (bko-backup writes it in place
+/// of a path, which only its own run's mount namespace had), passed on for
+/// bko-rescue to find the drive by, each member a string or null.  READ is
+/// `fields`' reader (a member over `FIELD_MAX` makes the row unreadable).
+fn repository(sys: Option<&Value>, read: &mut dyn FnMut(&str, &[&str]) -> Value) -> Value {
+    let row = Obj::new()
+        .set(
+            "kind",
+            read("repository.kind", &["backup", "repository", "kind"]),
+        )
+        .set(
+            "url",
+            read("repository.url", &["backup", "repository", "url"]),
+        );
+    let drive = sys.and_then(|doc| doc.at(&["backup", "repository", "drive"]));
+    if drive.and_then(Value::as_object).is_none() {
+        return row.build();
+    }
+    let mut members = Obj::new();
+    for key in REPO_DRIVE_KEYS {
+        members = members.set(
+            key,
+            read(
+                &format!("repository.drive.{key}"),
+                &["backup", "repository", "drive", key],
+            ),
+        );
+    }
+    row.set("drive", members).build()
+}
+
 /// The machine's fields after `path`: STATE (made `schema_unknown` for a
 /// schema this stick or bko-holt can't read), and what system.json V says.
 fn fields(o: Obj, state: &str, why: Option<String>, v: Option<&Value>, m: &Marker) -> Value {
@@ -1867,15 +1922,9 @@ fn fields(o: Obj, state: &str, why: Option<String>, v: Option<&Value>, m: &Marke
         .build();
     let written = s("written", &["written"]);
     let dmi = s("dmi_uuid", &["machine", "dmi", "system_uuid"]);
-    let repo = v.and_then(|v| v.at(&["backup", "repository"])).map(|_| {
-        Obj::new()
-            .set(
-                "kind",
-                s("repository.kind", &["backup", "repository", "kind"]),
-            )
-            .set("url", s("repository.url", &["backup", "repository", "url"]))
-            .build()
-    });
+    let repo = v
+        .and_then(|v| v.at(&["backup", "repository"]))
+        .map(|_| repository(v, &mut s));
     let repo_id = s("repository_id", &["backup", "repository_id"]);
     let hint = s(HINT_KEY, &[HINT_KEY]);
     let mut big: Option<&str> = None;
@@ -2003,13 +2052,31 @@ pub const STICK_FEATURE: &str = "snapshot_layout";
 /// it: such a stick is warned too.
 pub const SINCE_FEATURE: &str = "layouts_since";
 
+/// The api feature a stick's bko-holt must have for a repository on a
+/// rest-server that wants a login (bko-backup.md, BB12): `--repo-file`, the
+/// one way the login reaches the archiver.  bko-rescue's "Log in to" came
+/// with it, and stops such a restore at Repository without it
+/// (`holt_no_login`).
+pub const LOGIN_FEATURE: &str = "repo_file";
+
+/// Whether system.json's repository is on a rest-server that wants a login:
+/// its address has a user's name (`rest:https://USER@HOST/PATH`).
+fn wants_login(system: &Value) -> bool {
+    system
+        .str_at(&["backup", "repository", "url"])
+        .filter(|u| u.starts_with("rest:"))
+        .and_then(|u| u.split_once("://"))
+        .and_then(|(_, r)| r.split('/').next())
+        .is_some_and(|server| server.contains('@'))
+}
+
 /// A warning of the write-time check, stick-config.md's "Is this stick good
 /// enough?": the backup tool still writes system.json, and says TEXT.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StickWarning {
     /// `system_schema_unread`, `dump_schema_unread`,
-    /// `snapshot_layout_missing`, `layouts_since_missing` or
-    /// `stick_room_short`.
+    /// `snapshot_layout_missing`, `layouts_since_missing`,
+    /// `rest_login_unsupported` or `stick_room_short`.
     pub code: &'static str,
     pub text: String,
 }
@@ -2025,9 +2092,9 @@ pub struct StickWarning {
 /// every snapshot the backup tool makes holds `/.bko-holt/system.json`, and
 /// an older bko-holt restores it onto the disks.  And `SINCE_FEATURE`
 /// (open question 32): without it, a backup whose read-back failed is
-/// planned from the stick's copy.  Neither warning depends on SYSTEM.  The
-/// backup tool isn't built: this is the check it calls, here where the
-/// marker is read.
+/// planned from the stick's copy.  Neither warning depends on SYSTEM.  And
+/// `LOGIN_FEATURE`, when SYSTEM's repository is on a rest-server that wants
+/// a login: without it the stick can't log in.
 pub fn schema_warnings(m: &Marker, system: &Value) -> Vec<StickWarning> {
     let list = |l: &[u64]| {
         if l.is_empty() {
@@ -2082,6 +2149,18 @@ pub fn schema_warnings(m: &Marker, system: &Value) -> Vec<StickWarning> {
             "this stick's bko-holt doesn't list layouts_since among its features, so it"
         };
         w.push(StickWarning { code: "layouts_since_missing", text: format!("{why} may not tell a backup whose check failed (bko-unchecked, or made since this machine's backups began to hold their own layout) from an older one: if such a backup holds no layout of its own, the stick may restore it from the stick's copy, another backup's layout, and not say so; write a newer image to the stick") });
+    }
+    let login = m
+        .holt_features
+        .as_ref()
+        .map(|f| f.iter().any(|x| x == LOGIN_FEATURE));
+    if login != Some(true) && wants_login(system) {
+        let why = if login.is_none() {
+            "this stick's image is from before images named their bko-holt's features, so it"
+        } else {
+            "this stick's bko-holt doesn't list repo_file among its features, so it"
+        };
+        w.push(StickWarning { code: "rest_login_unsupported", text: format!("{why} can't log in to the server this machine's backups are on, and a restore from the stick stops there; write a newer image to the stick") });
     }
     w
 }
@@ -3249,7 +3328,7 @@ fn part_dev(
             crate::other::freebsd::part_name(&d.name, n, t)
         )),
         Family::DragonFly => Some(format!("/dev/{}s{n}", d.name)),
-        Family::Haiku => Some(crate::other::haiku::part_path(&d.name, n)),
+        Family::Haiku => crate::other::haiku::part_path(d, n, t),
         Family::Illumos => Some(format!(
             "/dev/dsk/{}",
             crate::other::illumos::slice_name(&d.name, n)
@@ -3289,7 +3368,7 @@ pub mod sample {
     /// 32768 sectors (16 MiB) with serial 3F2A-9C71.
     pub fn marker(n: u32) -> String {
         format!(
-            "{{\n  \"format\": \"backotter-image\",\n  \"schema\": 1,\n  \"image_id\": \"{IMAGE_ID}\",\n  \"built\": \"2026-11-20T10:00:00Z\",\n  \"platform\": \"linux\",\n  \"system_schemas\": [1],\n  \"dump_schemas\": [1],\n  \"holt_features\": [\"no_commit_env\", \"stop\", \"progress\", \"candidates\", \"sizes\", \"stick\", \"recovery_words\", \"stick_copy\", \"luks_headers\", \"snapshot_layout\", \"open_stage\", \"fit_per_disk\", \"fit_fill_lv\", \"layouts_since\", \"stick_boot_default\"],\n  \"config_partition\": {{\"number\": {n}, \"sectors\": 32768, \"label\": \"BACKOTTER\", \"fat_serial\": \"3F2A-9C71\"}}\n}}\n"
+            "{{\n  \"format\": \"backotter-image\",\n  \"schema\": 1,\n  \"image_id\": \"{IMAGE_ID}\",\n  \"built\": \"2026-11-20T10:00:00Z\",\n  \"platform\": \"linux\",\n  \"system_schemas\": [1],\n  \"dump_schemas\": [1],\n  \"holt_features\": [\"no_commit_env\", \"stop\", \"progress\", \"candidates\", \"sizes\", \"stick\", \"recovery_words\", \"stick_copy\", \"luks_headers\", \"snapshot_layout\", \"open_stage\", \"fit_per_disk\", \"fit_fill_lv\", \"layouts_since\", \"stick_boot_default\", \"only_disk\", \"wipe_secret\", \"ssh_key\", \"repo_file\", \"loop_mounts\"],\n  \"config_partition\": {{\"number\": {n}, \"sectors\": 32768, \"label\": \"BACKOTTER\", \"fat_serial\": \"3F2A-9C71\"}}\n}}\n"
         )
     }
 
@@ -3439,6 +3518,63 @@ mod tests {
         )
     }
 
+    /// A local drive by its file system (bko-backup's `repository.drive`):
+    /// passed on member by member, each a string or null; a row without
+    /// one has none; a member too long makes the row unreadable.
+    #[test]
+    fn a_local_repositorys_drive_is_passed_on() {
+        let one = |repo: &str| {
+            let body = system(LOVELACE, "lovelace", "", "").replace(
+                "{\"kind\": \"sftp\", \"url\": \"sftp://nas.local/backotter/lovelace\"}",
+                repo,
+            );
+            assert!(body.contains(repo), "{body}");
+            let t = linux_tree(
+                &config(vec![machine_dir(LOVELACE, &body, Some(&sum(&body)))]),
+                None,
+            );
+            let (v, code) = doc(&t);
+            assert_eq!(code, 0, "{}", v.pretty());
+            v.arr_at(&["machines"])[0].clone()
+        };
+        let m = one(
+            "{\"kind\": \"local\", \"url\": null, \"drive\": {\"uuid\": \"1b2c3d4e-0000-4000-8000-000000000001\", \"label\": \"BKO\", \"serial\": null, \"fstype\": \"ext4\", \"path\": \"backotter/machines/x/repo\", \"luks_uuid\": \"5a5a5a5a-0000-4000-8000-000000000005\", \"other\": 1}}",
+        );
+        assert_eq!(m.get_str("state"), Some("ok"), "{}", m.compact());
+        assert_eq!(
+            m.get("repository").unwrap().compact(),
+            r#"{"kind":"local","url":null,"drive":{"uuid":"1b2c3d4e-0000-4000-8000-000000000001","label":"BKO","serial":null,"fstype":"ext4","path":"backotter/machines/x/repo","luks_uuid":"5a5a5a5a-0000-4000-8000-000000000005"}}"#
+        );
+        // Not a string, or not there (a drive that isn't encrypted has no
+        // `luks_uuid`): null.  Not an object, or none: no drive.
+        let m = one("{\"kind\": \"local\", \"url\": null, \"drive\": {\"uuid\": 7}}");
+        for key in ["uuid", "luks_uuid"] {
+            assert!(
+                m.at(&["repository", "drive", key])
+                    .is_some_and(Value::is_null),
+                "{key}"
+            );
+        }
+        let m = one("{\"kind\": \"local\", \"url\": \"/r\", \"drive\": \"sdb1\"}");
+        assert_eq!(
+            m.get("repository").unwrap().compact(),
+            r#"{"kind":"local","url":"/r"}"#
+        );
+        let m = one("{\"kind\": \"local\", \"url\": \"/r\"}");
+        assert!(m.at(&["repository", "drive"]).is_none());
+        let long = "x".repeat(FIELD_MAX + 1);
+        let m = one(&format!(
+            "{{\"kind\": \"local\", \"url\": null, \"drive\": {{\"uuid\": \"u\", \"label\": \"{long}\", \"path\": \"p\"}}}}"
+        ));
+        assert_eq!(m.get_str("state"), Some("unreadable"));
+        assert!(
+            m.get_str("why")
+                .is_some_and(|w| w.contains("repository.drive.label")),
+            "{}",
+            m.compact()
+        );
+    }
+
     #[test]
     fn reads_the_machines_off_the_boot_disk() {
         let t = linux_tree(
@@ -3496,6 +3632,18 @@ mod tests {
             Some("4c4c4544-0000-1111-2222-333344445555")
         );
         crate::testutil::golden_json("stick-json", "three", &v);
+    }
+
+    /// Machines backed up to the stick since an earlier look in this boot:
+    /// the partition is read through its own node, as it is now, not through
+    /// the whole disk's, whose cache (sdc here) /cdrom has kept.
+    #[test]
+    fn reads_the_partition_as_it_is_now() {
+        let t = linux_tree(&config(vec![]), None);
+        t.file("/dev/sdc3", config(three()));
+        let (v, code) = doc(&t);
+        assert_eq!(code, 0, "{}", v.pretty());
+        assert_eq!(v.arr_at(&["machines"]).len(), 3);
     }
 
     /// `config(three())` with FILES in backotter/ in place of the shipped
@@ -4924,7 +5072,7 @@ mod tests {
         );
         // An image from 134286f up to open question 32 (round-20261206,
         // the mybig512 rescue disk): snapshot_layout, but not layouts_since.
-        let mid = parse_marker(&marker(3).replace(", \"layouts_since\", \"stick_boot_default\"]", "]")).unwrap();
+        let mid = parse_marker(&marker(3).replace(", \"layouts_since\", \"stick_boot_default\", \"only_disk\", \"wipe_secret\", \"ssh_key\", \"repo_file\", \"loop_mounts\"]", "]")).unwrap();
         assert!(mid.holt_features.as_ref().is_some_and(|f| f.iter().any(|x| x == STICK_FEATURE) && !f.iter().any(|x| x == SINCE_FEATURE)));
         assert_eq!(
             schema_warnings(&mid, &sys).iter().map(|w| w.code).collect::<Vec<_>>(),
@@ -4944,6 +5092,56 @@ mod tests {
         assert_eq!(
             schema_warnings(&empty, &v2).iter().map(|w| w.code).collect::<Vec<_>>(),
             ["system_schema_unread", "snapshot_layout_missing", "layouts_since_missing"]
+        );
+    }
+
+    #[test]
+    fn write_time_login_check() {
+        // BB12: a rest-server that wants a login needs --repo-file.
+        let sys = |url: &str| {
+            Obj::new()
+                .set("schema", 1u64)
+                .set(
+                    "backup",
+                    Obj::new().set(
+                        "repository",
+                        Obj::new().set("kind", "rest").set("url", url),
+                    ),
+                )
+                .build()
+        };
+        let login = sys("rest:https://bko@nas:8000/m");
+        let codes = |m: &Marker, v: &Value| {
+            schema_warnings(m, v).iter().map(|w| w.code).collect::<Vec<_>>()
+        };
+        let new = parse_marker(&marker(3)).unwrap();
+        assert!(crate::load::jsonout::FEATURES.contains(&LOGIN_FEATURE));
+        assert_eq!(codes(&new, &login), Vec::<&str>::new());
+        // An image from before BB12: this alone, and only for a login.
+        let old = parse_marker(&marker(3).replace(", \"repo_file\"", "")).unwrap();
+        assert_eq!(codes(&old, &login), ["rest_login_unsupported"]);
+        assert_eq!(
+            schema_warnings(&old, &login)[0].text,
+            "this stick's bko-holt doesn't list repo_file among its features, so it can't log in to the server this machine's backups are on, and a restore from the stick stops there; write a newer image to the stick"
+        );
+        for none in [
+            "rest:https://nas:8000/m",
+            "rest:https://nas/m@x",
+            "sftp://bko@nas/m",
+            "/srv/bko@nas",
+        ] {
+            assert_eq!(codes(&old, &sys(none)), Vec::<&str>::new(), "{none}");
+        }
+        let line = marker(3)
+            .lines()
+            .find(|l| l.contains("holt_features"))
+            .unwrap()
+            .to_string()
+            + "\n";
+        let none = parse_marker(&marker(3).replace(&line, "")).unwrap();
+        assert_eq!(
+            codes(&none, &login),
+            ["snapshot_layout_missing", "layouts_since_missing", "rest_login_unsupported"]
         );
     }
 
@@ -6587,7 +6785,16 @@ mod tests {
             Some("/dev/da8s2")
         );
         assert_eq!(
-            pd(&quiet, Family::Haiku, "usb_0_0", 2, &mbr_t).as_deref(),
+            pd(&quiet, Family::Haiku, "usb_0_0", 1, &mbr_t).as_deref(),
+            Some("/dev/disk/usb/0/0/0")
+        );
+        // Haiku counts no empty entry: the table's 3 is its second here.
+        let mut gap = vec![0u8; 1 << 20];
+        mbr_entry(&mut gap[..512], 1, 0x80, 0xeb, 8, 56);
+        mbr_entry(&mut gap[..512], 2, 0, 0x0c, 64, 1024);
+        let gap_t = crate::parttable::read_table(&crate::bytes::MemSource(gap), 512).unwrap();
+        assert_eq!(
+            pd(&quiet, Family::Haiku, "usb_0_0", 3, &gap_t).as_deref(),
             Some("/dev/disk/usb/0/0/1")
         );
         assert_eq!(

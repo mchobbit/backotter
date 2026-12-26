@@ -371,12 +371,12 @@ pub fn mark_with(
                         }
                         let h = sha256_of(&src, size);
                         if h.is_none() {
-                            sys.warn(format!("{name}: a raw partition, but its {size} bytes couldn't all be read for its SHA-256: load refuses a plan without it"));
+                            sys.warn_refused(format!("{name}: a raw partition, but its {size} bytes couldn't all be read for its SHA-256: load refuses a plan without it"), None);
                         }
                         h
                     }
                     None => {
-                        sys.warn(format!("{name}: a raw partition, but dump couldn't open {path} for its SHA-256 (not root?): load refuses a plan without it"));
+                        sys.warn_refused(format!("{name}: a raw partition, but dump couldn't open {path} for its SHA-256 (not root?): load refuses a plan without it"), None);
                         None
                     }
                 }
@@ -953,6 +953,7 @@ mod tests {
                 .is_some_and(Value::is_null)
         );
         assert!(sys.warnings().iter().any(|w| w.contains("SHA-256")));
+        assert_eq!(sys.restore_refused().map(|r| r.len()), Some(1));
     }
 
     fn marked(t: &Tree, disk: &str, mounts: &str) -> (Value, Vec<Value>) {

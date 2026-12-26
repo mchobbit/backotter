@@ -8,6 +8,7 @@ events and logs shaped as bko-holt's:
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -26,8 +27,8 @@ def check(ok, what):
         fails += 1
 
 
-def run(*a):
-    p = subprocess.run([sys.executable, "-I", PY] + list(a), capture_output=True, text=True)
+def run(*a, py=PY):
+    p = subprocess.run([sys.executable, "-I", py] + list(a), capture_output=True, text=True)
     return p.returncode, p.stdout + p.stderr
 
 
@@ -290,6 +291,16 @@ def test_record():
           "record: a nonzero exit kept, 0 left out")
 
 
+def fake_that(name, old, new):
+    """ht1-json.py beside a fake-bko-holt that has NEW for OLD."""
+    for n in ("holttest1d/ht1-json.py", "rescue/fake-bko-holt"):
+        to = os.path.join(TMP, "fake-" + name, n)
+        os.makedirs(os.path.dirname(to))
+        with open(os.path.join(HERE, "..", n), encoding="utf-8") as f, open(to, "w", encoding="utf-8") as g:
+            g.write(f.read().replace(old, new))
+    return os.path.join(TMP, "fake-" + name, "holttest1d", "ht1-json.py")
+
+
 def put_call(d, name, argv, out=None, events=None, exit=0):
     for ext, text in ((".argv", "\n".join(argv) + "\n"), (".json", out), (".events", events), (".exit", "%d\n" % exit)):
         if text is not None:
@@ -316,8 +327,15 @@ def test_record_replay():
     check(rc == 0 and calls == want, "record: each stage's plan before it, its status after it (%s)" % calls)
     check("7 calls replayed in order" in o and "2 --expect-plan from the plan before it" in o,
           "record: then replayed through the fake, each call by its own recording, each --expect-plan from the plan before it (%s)" % o.strip().splitlines()[-1:])
+    # A start event may differ from the recording's in its pid alone: not with a fake that gives another version too.
+    rc, o = run("replay", out, py=fake_that("version", 'e["pid"] = os.getpid()', 'e["pid"], e["version"] = os.getpid(), "9"'))
+    check(rc == 1 and "03-partition: its output isn't the recording's" in o, "replay: a start event unlike the recording's in more than its pid fails")
+    # The fake's watcher of a call's keys outlives the call and logs into the replay's directory.
+    seen = os.path.join(TMP, "seen")
+    rc, o = run("replay", out, py=fake_that("slow", 'log({"left": p})', 'time.sleep(1); open(%r, "a").write("x")' % seen))
+    n = os.path.getsize(seen) if os.path.exists(seen) else 0
+    check(rc == 0 and n == len(want), "replay: over only when the fake's watchers are (%d of %d)" % (n, len(want)))
     # Without the stage plans (the first recordings'), the stages can't be replayed.
-    import shutil
     shutil.rmtree(os.path.join(out, "02-plan-partition"))
     rc, o = run("replay", out)
     check(rc == 1 and "03-partition: answered by None" in o, "replay: a stage whose plan isn't recorded fails (%s)" % o.strip().splitlines()[:1])
@@ -325,7 +343,7 @@ def test_record_replay():
     env = dict(os.environ, FAKE_BKO_HOLT_SCENARIO=out)
     env.pop("FAKE_BKO_HOLT_STATE", None)
     fake = os.path.join(HERE, "..", "rescue", "fake-bko-holt")
-    keys = tempfile.mkdtemp(prefix="ht1-json-test-keys-")
+    keys = tempfile.mkdtemp(prefix="keys-", dir=TMP)
     k = os.path.join(keys, "k")
     with open(k, "w") as f:
         f.write("0123456789abcdef")
@@ -350,5 +368,6 @@ def test_recorded_scenarios():
 for t in (test_stream, test_same, test_inlog, test_logcmp, test_refused, test_verdict_doc_status, test_record, test_record_replay,
           test_recorded_scenarios):
     t()
+shutil.rmtree(TMP)
 print("%d failed" % fails)
 sys.exit(1 if fails else 0)

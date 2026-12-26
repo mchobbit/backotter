@@ -108,10 +108,12 @@ Chopin when Cinqcent can't.  Commands follow the projects' CI
   line (restic 0.20.0: `go 1.26.10`, no toolchain line, so
   `~/sdk/go1.26.10`), `GOTOOLCHAIN=local`.
 - rustic_core: `cargo test --all-targets --all-features --workspace
-  --examples --no-fail-fast`, and the same with `--doc`.  The fork's patched
+  --examples --no-fail-fast -- --show-output` (why: "What the environment
+  changes", below), and the same with `--doc`.  The fork's patched
   walkdir (`vendor/walkdir`: `longpath.rs`, `noatime.rs`) is excluded from
   the workspace, so a tree that has it also gets `cargo test --manifest-path
-  vendor/walkdir/Cargo.toml --no-fail-fast` (`walkdir.log`; its rows are
+  vendor/walkdir/Cargo.toml --no-fail-fast -- --show-output`
+  (`walkdir.log`; its rows are
   "added by the fork", stock having none).
 - rustic: `cargo test --locked --all-targets --features release --workspace
   --no-fail-fast`, and `--doc`.  Stock takes rustic_core 0.14.0 from
@@ -183,12 +185,31 @@ over 95 °C.
 - `RUST_BACKTRACE` is unset: with it, rustic_core's insta snapshots of
   errors (`tests/errors.rs`, `test_check` cases 3 and 4) fail on stock too.
 - Tests run as user m, without root: the fork's tests that mount file
-  systems or set restricting flags skip (15 restic tests, listed as added
-  and skipped).  GateTest2 runs those as root on their own
+  systems or set restricting flags skip, or pass with their subtests
+  skipped (32 restic tests at 1e849b32c, listed as added and skipped or
+  passed).  GateTest2 runs those as root on their own
   (`gate:fork-root:restic`, `testvm/test2/gate/fork-root.sh`): only the ones
-  `testvm/test2/gate/restic-root-tests.txt` lists, each reviewed (14 at
-  restic 5253b20), compiled as m with these caches and run as root with
-  their temporary files in a reserved RAM directory.
+  `testvm/test2/gate/restic-root-tests.txt` lists, each reviewed, compiled
+  as m with these caches and run as root with their temporary files in a
+  reserved RAM directory.
+- Rust tests can't skip: rustic_core's fork's that need root, or a file
+  system of a kind m's tmpfs isn't, print why and return, and cargo calls
+  them ok.  `audit-host.sh` runs them with `--show-output`, and
+  `results.py` counts one that printed such a line (`SAID_SKIP`) as skipped
+  (21 of 753 at 3cece1b2f).  GateTest2 runs them as root too
+  (`gate:fork-root:rustic_core`, `testvm/test2/gate/fork-root-core.sh`,
+  `rustic_core-root-tests.txt`), with a ZFS pool, btrfs, ext4, JFS and
+  bcachefs of its own in RAM; a listed test that still says it was skipped
+  FAILs.  A test that returns early and prints nothing can't be told from a
+  pass by its output: `testvm/test2/gate/rust-quiet-tests.py` finds those in
+  the source, and the layer FAILs for one its list doesn't review.
+- Nothing here runs under Go's race detector, as upstream's CI also does.
+  GateTest2 does it when the restic fork's commit changes, for the packages
+  where goroutines share what the fork added (`gate:fork-race:restic`,
+  `testvm/test2/gate/fork-race.sh`; about 2 minutes): a data race FAILs, but
+  for upstream's own in `file_saver.go`, which `restic-race.txt` names.  One
+  run is one sample: that race came once in 300 repeats of the tests that
+  cancel a backup.
 
 ## Fork-only failures, 2026-11-04
 

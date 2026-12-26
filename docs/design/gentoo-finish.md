@@ -21,6 +21,52 @@ silently. GF1-GF11 are the milestones and D1-D12 the decisions. The
 estimates use gentoo.md's scale: its 4.75 d (est.) of G1-G7 were all done
 on 2026-11-12, so a day here is a unit of work, not a calendar day.
 
+## Status 2026-12-13
+
+GF1-GF8 are code on the branch `og1/20261211` (the second controller,
+Bigfoot), not yet merged into `main`, so not on main as "Order" below
+says. Nothing written since GF1 has run on the farm: what checks it is
+unit tests, holt scenarios, and gentoo.sh run whole under stand-ins
+(`test_gentoo_bootstrap.py`). The five new guests are registered in Test2
+and held in `testvm/test2/holds.json`: none is built, published or
+farm-tested. Their builds, SticTest1, HoltTest1 and bs1-qemu runs wait
+for the farm claim, and their `vm-store publish` is the main machine's (a
+second controller publishes nothing and adds no guests).
+
+| # | Done as code | Still needs on the farm |
+|---|---|---|
+| GF1 | (a)-(g) and the review: cee883b5, 3260189c, beba7297, 9e621458, 21da1f35, 5a961bea, fb1e5d0e, 37d61d47. judge.py's Gentoo mode excuse is gone; `gentoo` and `gentoo-systemd`'s golden plans re-blessed | HoltTest1 1G on `gentoo` and `gentoo-systemd` on two hosts, with the excuse gone: not run since. The Secure Boot refusal stays scenario-only (Risks) |
+| GF2 | the scenario `gentoo_btrfs_subvolumes`, after run `gentoo-2.18-20261201-140722` (06840e34) | the corpus rows and re-dumps: open (below) |
+| GF3 | `phase1 --detach`, `cycle --phase1`, bs1-qemu.py's `--detach` and `--ssh-drop`, the btrfs subvolume record and check (a6a285c5); its commit has test_bs1_*.py passing (1059) | every `bs1-qemu.py` rehearsal in its "Done when" |
+| GF4 | `gentoo-btrfs`'s build, `LAYOUT=efi-btrfs` (5fa9330a); registered (09514efd); `stictest1/gentoo-btrfs` (2dc64295) | the build on one host and its match on a second, `vm-update --try`, publish, the corpus dump, SticTest1 (written, never run) and HoltTest1 1G on two hosts, bs1-qemu with GF3's check |
+| GF5 | dump's `boot.gentoo.bls`, load's `bls` arm (`load/gentoo_bls.rs`) and `gentoo-sdboot` registered (92aa797e); its build (5fa9330a); review 57dbc734 (only this machine's token's entries remade, `BOOTCTL_KEEP_ETC`) | as GF4 without SticTest1 and bs1-qemu; GuestTest2's K-gentoo must read the ESP's kernels first (holds.json) |
+| GF6a | dump's `storage.dmcrypt`, load's checks and keyslots (b0b70e0b); `gentoo-luks`'s build (1b4a0f2d, 233d9076); registered (7d9d86ae) | as GF5 |
+| GF6b | BackShot1 family R (ec01d665): `bs1-luks`, `bs1-unlock-key --dracut-done`, test_bs1_luks.py's cases | `bs1-qemu.py --luks-typed --strip-embedded-key` on `gentoo-luks`, once it is built |
+| GF7 | dump's `boot.initramfs.ugrd`, load's `UGRD_ONE_IMAGE` (3032d8c9); `gentoo-ugrd`'s build (1b4a0f2d); registered (7d9d86ae). The *check* was settled from ugrd's docs and source only | as GF5; whether ugrd's validation passes in the rescue chroot is for HoltTest1 to show (the plan notes it as untested) |
+| GF8 | the prebuilt `generic-uki` kept, `gentoo-uki` registered (ffd8b832); its build (5fa9330a) | as GF5; GuestTest2's K-gentoo must read the ESP's `EFI/Linux` UKIs first (holds.json) |
+
+Open, and why:
+
+- **GF2's corpus rows.** `bs1-gentoo-btrfs` and `bs1-gentoo-luks` need the
+  two A100 runs' bs1-backup dumps. They aren't on Bigfoot (no run
+  directory under ~/backotter-work), so they come from the Mac's run
+  directories or mybig512 (GF2's *check*). Re-dumping `gentoo` and
+  `gentoo-systemd` at the current bko-holt (index.tsv still has their
+  holt-0.2.4 dumps) needs the guests booted on the farm.
+- **GF9.** Its rows run in a BackShot1All on the A100, with the user's
+  hands (the stick, the Done clicks), and lean on GF3's `--detach`, which
+  is not rehearsed yet. bs1-all.md still lists Gentoo among the rows with
+  no backup on the drive.
+- **GF10.** Everything in it is measured or read from runs that haven't
+  happened: the new guests' `estimates.tsv` and `ram-sizes.tsv` rows are
+  estimates, GuestTest2's image-states need built guests, the BackShot2
+  results of `bs2all-20261128-101037` aren't on Bigfoot either, and D12's
+  monthly rehearsals aren't set up in CarpetBeater.
+
+GF11 (this section, gentoo.md's status table, backshot1/README.md,
+holt/README.md, layload.md and HoltTest1's 1G row) is done in the repo;
+memory `gentoo-support.md` is on the Mac and not updated from here.
+
 ## Summary
 
 - **First, four ways a Gentoo restore can come back wrong without failing.**

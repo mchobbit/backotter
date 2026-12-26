@@ -472,7 +472,7 @@ pub(crate) fn read(sys: &Sys, cfg: &Config, fss: &[Fs]) -> Dump {
     // LV or the other root busy; the plan refuses such a dump anyway.
     let locked = sys.exists(LOCK);
     if locked {
-        sys.warn(format!("ABRoot: {LOCK} is there (an abroot upgrade or pkg is running): the init LV and the other root weren't mounted to read them; dump again once it has finished"));
+        sys.warn_refused(format!("ABRoot: {LOCK} is there (an abroot upgrade or pkg is running): the init LV and the other root weren't mounted to read them, and load refuses this dump; dump again once it has finished"), None);
     }
 
     // The master grub.cfg.
@@ -617,10 +617,14 @@ pub(crate) fn read(sys: &Sys, cfg: &Config, fss: &[Fs]) -> Dump {
         && labels.len() == 2
         && labels.iter().all(|l| by_label(&Some(l.clone())).is_some())
         && la != lb;
+    let v1_system = sys.is_dir("/.system");
+    if !thin_two_roots || v1_system {
+        sys.warn_refused("ABRoot: this isn't the layout bko-holt load restores (ABRoot v2 with thinProvisioning, its init volume, and two roots by the labels in abroot.json): load refuses this dump", None);
+    }
     let json = Obj::new()
         .set("config", config)
         .set("thin_two_roots", thin_two_roots)
-        .set("v1_system", sys.is_dir("/.system"))
+        .set("v1_system", v1_system)
         .set("present", present.clone())
         .set("future", future.clone())
         .set("grub", grub)
@@ -1052,6 +1056,13 @@ mod tests {
         t.file(CONFIGS[1], "{\"thinProvisioning\": false}");
         let d = read(&s, &config(&s).unwrap(), &fss);
         assert_eq!(d.json.get("thin_two_roots"), Some(&Value::Bool(false)));
+        // load refuses it (`abroot_problems`), and the dump says so.
+        let r = Value::from(s.restore_refused().unwrap()).compact();
+        assert!(
+            r.contains("ABRoot: this isn't the layout bko-holt load restores")
+                && r.contains(r#""accept":null"#),
+            "{r}"
+        );
     }
 
     /// `add_to_boot` puts boot.abroot last and the init kernels after /boot's.

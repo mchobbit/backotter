@@ -23,12 +23,13 @@ holds the procedure and the prompt that starts a session.
    - adversarial review of every `holt/src` change (High effort);
    - HoltTest of the OS's restore, and an fsmeta/judge comparison of
      restore output: the user approves the result;
-   - the A100 run (BackShot1), only after the user says so, on the disk
+   - a BackShot1 run on a real testbed (x13, g3 or a100: any one counts;
+     user, 2026-12-14), only after the user says so, on the disk
      serial the user confirms;
    - the row in `docs/design/bs1-all.md`, and a memory note.
 4. **Merge.** The session reports "ready to merge" with the gate's evidence.
-   The main machine (`mac-main`) merges the branch into `main` with
-   `--no-ff`, and then the branch is deleted. A branch that stalls for more
+   The main machine (`mac-main`) or Bigfoot (CLAUDE.md, "Merging on
+   Bigfoot") merges the branch into `main` with `--no-ff`, and then the branch is deleted. A branch that stalls for more
    than a week is reported to the user, not left to drift.
 
 What an OS branch never does: run `testvm/sync-hosts.sh` (it tests from a
@@ -36,7 +37,9 @@ What an OS branch never does: run `testvm/sync-hosts.sh` (it tests from a
 images to the vm-store, add farm guests, or commit to the forks. Those go in
 its report. Shared files (`holt/src/osrel.rs`, `holt/src/load/commands.rs`,
 `holt/src/scenarios.rs`, `testvm/realworld/backshot1/bs1-*`) are touched in
-small, self-contained hunks, so two OS branches merge cleanly.
+small, self-contained hunks, so two OS branches merge cleanly. Tests must not
+hard-code the full SUPPORTED list or a new name's neighbours in it: check
+membership (`SUPPORTED.iter().any(..)`), in the OS's own scenario file.
 
 ## The prompt
 
@@ -51,7 +54,8 @@ docs/os-branches.md first, and follow them.
 - Branch: os/<name>, cut from <BASE: origin/main, or a named branch/commit>,
   in its own worktree ~/git/backotter-os-<name>. Work only there. Never
   commit to main, og1/* or og2/*, never run sync-hosts.sh, never take the
-  farm claim. Commit under the lock CLAUDE.md gives; don't push unless I ask.
+  farm claim. Commit under the lock CLAUDE.md gives; push
+  os/<name> by its push rule.
 - Where it stands: <WHAT EXISTS: design doc, bootstrap scripts, rehearsal
   result, known gaps — or "nothing yet">.
 - Install target: <the ISO and its sha256, the layout (ESP, LUKS or not,
@@ -64,10 +68,10 @@ from a copy in ~/backotter-work/<name>-wt, checking disk space first: other
 sessions share the farm. Source changes are made by High-effort Opus
 subagents (model "opus"); changes to holt/src get an adversarial review.
 Any bko-holt change that alters restore output needs my approval with the
-fsmeta/judge comparison. Ask me again before touching the A100, which many
+fsmeta/judge comparison. Ask me again before touching a testbed, which many
 sessions want, and only erase the disk with the serial I confirm. At the
 start of each work day merge origin/main into the branch (clean merges
 only). When the gate passes, update the OS's row in docs/design/bs1-all.md,
 write a memory note, and report "ready to merge" with the evidence; the
-main machine merges it.
+main machine or Bigfoot merges it.
 ```

@@ -36,16 +36,28 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TESTVM = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(TESTVM, "test2"))
 
-HARNESS_FILES = ("backshot2/bs2lib/*.py", "backshot2/bs2-host", "holttest1d/ht1.sh", "holttest1d/ht1-lib.sh",
-                 "holttest1d/judge.py", "compare/fsmeta.py")
+# What a case's verdict depends on, as globs under testvm/: bs2lib (tier 0, the families, the
+# rules), bs2-host and BackShot2's case drivers and hooks (backshot2/*.sh: ht1-bs2.sh,
+# ht1-bsd-bs2-PLAT.sh, bs2-bsd.sh, bs2-offline.sh, leftovers-probe.sh; bs2-qmp.py, tier 2's
+# hot-plug), and HoltTest1's drivers they run (ht1.sh, ht1-bsd.sh, ht1-lib.sh) and judges.
+# Per-guest helpers (ht1-illumos-be.sh, sculpt-check.sh, redox/console.py, vm-run) are left
+# out, as HoltTest2 keys them per entry; the bs2 key is one for every source.
+HARNESS_FILES = ("backshot2/bs2lib/*.py", "backshot2/bs2lib/families/*.py", "backshot2/bs2-host",
+                 "backshot2/*.sh", "backshot2/bs2-qmp.py", "holttest1d/ht1.sh", "holttest1d/ht1-bsd.sh",
+                 "holttest1d/ht1-lib.sh", "holttest1d/judge.py", "compare/fsmeta.py")
+VARIANT = "bs2"   # a file's "# t2-only: GLOB" blocks count when GLOB matches it (t2lib/keys.py only_text)
 
 
 def harness():
+    """{"testvm/PATH": "sha256:HEX"} of HARNESS_FILES' files, sorted, each less the t2-only
+    blocks of other variants (HoltTest2's json, rescue, rolog...): as HoltTest2 keys them, so
+    a bs2 block re-keys every bs2 row and another variant's doesn't."""
+    from t2lib import keys
     out = {}
-    for pat in HARNESS_FILES:
-        for p in sorted(glob.glob(os.path.join(TESTVM, pat))):
-            with open(p, "rb") as f:
-                out["testvm/" + os.path.relpath(p, TESTVM)] = "sha256:" + hashlib.sha256(f.read()).hexdigest()
+    for p in sorted({p for pat in HARNESS_FILES for p in glob.glob(os.path.join(TESTVM, pat))}):
+        with open(p, "rb") as f:
+            data = keys.only_text(f.read(), VARIANT)
+        out["testvm/" + os.path.relpath(p, TESTVM)] = "sha256:" + hashlib.sha256(data).hexdigest()
     return out
 
 

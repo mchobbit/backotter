@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""og2-loadkill: OtterGrind2's S4a rescuer cases (docs/design/ottergrind2.md §4.4; OG2-7): bko-holt
+load under a power cut, an archiver kill, a damaged repository and a failing target, in BackShot2's
+tier-1 rescuer (testvm/backshot2/bs2-host tier1, family og2, BS2_NO_LEDGER=1), judged by ht1's
+judge.py and fsmeta.py.  The body of og2-host's `rescuer` jobs (load.*, RMvm's replay.vm).
+
+  og2-loadkill gen TARGET SEED               print the case SEED draws (no VM)
+  og2-loadkill judge CASE REPORT [REPORT2] [--fired JSON]
+                                             judge ht1 report.txt files as og2 would (no VM)
+  og2-loadkill run JOB.json                  one job as og2-host runs it
+  og2-loadkill replay CASE... [--holt BIN] [--keep DIR]
+                                             CASEs again (a host), findings into DIR/replay-findings.jsonl
+  og2-loadkill measure [--target T] [--cases N] [--seed S] [--holt BIN] [--keep DIR]
+                                             N cases (default 3) of T (default load.power-cut), printing
+                                             each case's wall and the mean (§16: the rescuer case time)
+
+Exit: 0 ran, 1 a replay found its SIG again, 2 bad usage, 3 HARNESS.
+"""
+
+import argparse
+import json
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from og2lib import Og2Error, file_sha256, ram_root, read_json, read_jsonl, utc_stamp  # noqa: E402
+from og2lib import faultguest as FG  # noqa: E402
+from og2lib import loadkill as LK  # noqa: E402
+from og2lib import sig as SIG  # noqa: E402
+
+TREE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def _runner(a, job):
+    keep = a.keep or tempfile.mkdtemp(prefix="og2-lk-")
+    ram = tempfile.mkdtemp(prefix="og2-lk-", dir=ram_root() if os.path.isdir(ram_root()) else None)
+    holt = (os.path.abspath(a.holt), file_sha256(a.holt)) if a.holt else None
+    return LK.Runner(job, keep, ram, a.tree or TREE, holt=holt), keep
+
+
+def cmd_gen(a):
+    print(json.dumps(LK.gen_case(a.target, int(a.seed)), indent=1, sort_keys=True))
+    return 0
+
+
+def cmd_judge(a):
+    case = read_json(a.case)
+    with open(a.report, encoding="utf-8", errors="replace") as f:
+        r1 = LK.parse_report(f.read())
+    r2 = None
+    if a.report2:
+        with open(a.report2, encoding="utf-8", errors="replace") as f:
+            r2 = LK.parse_report(f.read())
+    fired = json.loads(a.fired) if a.fired else {"fired": True}
+    v, fs = LK.judge(case, r1, r2, fired, a.case)
+    print(json.dumps({"verdict": v, "findings": fs, "run1": r1, "run2": r2}, indent=1, sort_keys=True))
+    return 0
+
+
+def cmd_run(a):
+    os.environ["OG2_JOB"] = a.job
+    return LK.handler_main()
+
+
+def cmd_replay(a):
+    cases = [read_json(p) for p in a.cases]
+    if not all(isinstance(c, dict) and c.get("target") in LK.TARGETS for c in cases):
+        raise Og2Error("not rescuer cases")
+    job = {"run": "replay", "job": f"lk-{utc_stamp()}", "cls": "rescuer", "target": cases[0]["target"],
+           "params": {"cases": cases, "findings_file": "replay-findings.jsonl", "case_min_s": 0}}
+    r, keep = _runner(a, job)
+    rc = r.run()
+    again = set()
+    for raw in read_jsonl(os.path.join(keep, "replay-findings.jsonl")):
+        try:
+            again.add(SIG.of(raw)[2])
+        except Og2Error:
+            pass
+    want = {c.get("sig") for c in cases if c.get("sig")}
+    print(json.dumps({"keep": keep, "found": sorted(again), "again": sorted(want & again)}, indent=1))
+    return 3 if rc == 3 else (1 if want & again else 0)
+
+
+def cmd_measure(a):
+    cases = [LK.gen_case(a.target, int(a.seed) + k) for k in range(int(a.cases))]
+    job = {"run": "measure", "job": f"lk-{utc_stamp()}", "cls": "rescuer", "target": a.target,
+           "params": {"cases": cases, "case_min_s": 0}}
+    os.environ.setdefault("OG2_WALL_S", str(3600 * 4))
+    r, keep = _runner(a, job)
+    rc = r.run()
+    for c in r.summary["cases"]:
+        print(f"{c['case']}: {c['kind']} {c['verdict']}: run {c['wall_s']} s, case {c.get('case_wall_s')} s")
+    print(json.dumps({"keep": keep, "case_time_s": r.summary.get("case_time_s")}, sort_keys=True))
+    return rc
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="og2-loadkill", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    p = sp.add_parser("gen")
+    p.add_argument("target", choices=LK.TARGETS)
+    p.add_argument("seed")
+    p.set_defaults(fn=cmd_gen)
+    p = sp.add_parser("judge")
+    p.add_argument("case")
+    p.add_argument("report")
+    p.add_argument("report2", nargs="?")
+    p.add_argument("--fired")
+    p.set_defaults(fn=cmd_judge)
+    p = sp.add_parser("run")
+    p.add_argument("job")
+    p.set_defaults(fn=cmd_run)
+    for name, fn in (("replay", cmd_replay), ("measure", cmd_measure)):
+        p = sp.add_parser(name)
+        if name == "replay":
+            p.add_argument("cases", nargs="+")
+        else:
+            p.add_argument("--target", default="load.power-cut", choices=LK.TARGETS)
+            p.add_argument("--cases", default="3")
+            p.add_argument("--seed", default="1")
+        p.add_argument("--holt")
+        p.add_argument("--keep")
+        p.add_argument("--tree")
+        p.set_defaults(fn=fn)
+    a = ap.parse_args(argv)
+    try:
+        return a.fn(a)
+    except (Og2Error, FG.Harness, ValueError, OSError) as e:
+        print(f"og2-loadkill: {e}", file=sys.stderr)
+        return 3 if isinstance(e, FG.Harness) else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

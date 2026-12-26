@@ -542,10 +542,10 @@ for a stock install, and a new backup taken with bko-holt 0b642f72…
   `/bkoscratch/pearos-wt/judge-*` on each host.
 
 ```
-mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup
+mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-a100 /mnt/bs1-backup
 bash /mnt/bs1-backup/backshot1/pearos/pearos-bootstrap.sh S7XMNF0Y787118 \
     /mnt/bs1-backup/backshot1/pearos/pearOS-NiceC0re-2026.11-x86_64.iso \
-    /mnt/bs1-backup/backshot1/keys thinkpad
+    /mnt/bs1-backup/backshot1/keys a100
 ```
 
 The stick needs its wired network for chwd-install. The passphrase is then
@@ -573,6 +573,32 @@ attended, as with Manjaro.
   mkinitcpio and grub-install (docs/design/layload.md, "Keys follow the
   original system"). Dumps made before it have no field and restore as
   before.
+- **bko-holt, os/linuxlite (2026-12-20; approved for pearOS 2026-12-20):**
+  Linux Lite's key-slot fix (docs/design/linuxlite.md, "The key file's
+  key slot") changes pearOS's restore output too.  A dump from that
+  bko-holt also tries `/crypto_keyfile.bin` read-only and records it in
+  the LUKS content (`key_files`, slot 1, its iterations), and load then
+  puts the slots back as the source's: the temporary key in slot 7, the
+  new passphrase in slot 0, the key file in slot 1 at the source's
+  slot-1 cost (before: the key file in slot 2 at cryptsetup's benchmark,
+  slot 0 empty), and the boot step checks the restored file first (a
+  warning and no slot if it isn't a plain file).  A dump without the
+  field restores as before.  It needs the user's approval and its own
+  fsmeta/judge comparison on pearos2611 (both dumps from the new
+  bko-holt, live, as root) before os/linuxlite merges.
+  **The comparison (2026-12-20, Chopin, HoltTest1 on pearos2611):** OLD
+  `pr1-old` (bko-holt d31d60db) and NEW `pr1-new` (from 512bf7ba, code
+  a7d7cf9e) both PASS: fsmeta 0 differences (415 from the boot stage),
+  judge 0 differences (580 fields OLD, 583 NEW: the three are NEW's
+  `key_files` record, equal on both sides, `/crypto_keyfile.bin` slot 1
+  at 6432980 iterations). The rebuild logs' cryptsetup lines show the
+  change: OLD adds the key file with no `--key-slot` and at the rescue's
+  benchmark cost; NEW adds the passphrase with `--key-slot=0` at slot 0's
+  6472690 and the key file with `--key-slot=1
+  --pbkdf-force-iterations=6432980`, the source's. ht1.sh gives load
+  `--key-file`, so the new luksAddKey prompt wasn't met. Records:
+  `chopin:/bkoscratch/holttest1d/pr1-{old,new}/pearos2611/`. **Approved
+  by the user 2026-12-20.**
 - **bs1-luks / bs1-common:** nothing is needed for family A. Hands-free
   would need a GRUB `cryptomount -k` family for mkinitcpio (see above).
 - **testvm/janitor-rules.tsv:** the rehearsal's WORK_DIRs and the NVMe image

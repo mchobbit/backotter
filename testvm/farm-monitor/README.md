@@ -1,7 +1,7 @@
 # Farm monitor on Bigfoot
 
 Bigfoot watches the build and test hosts (chopin, cinqcent, cage, copland,
-czerny) live, so the next freeze leaves a record from outside the machine
+czerny, clementi) live, so the next freeze leaves a record from outside the machine
 that froze. Three pieces:
 
 - **netconsole**: each host's kernel sends its console messages over UDP to
@@ -13,6 +13,9 @@ that froze. Three pieces:
 - **heartbeat**: Bigfoot pings each host and opens its port 22 every 15 s,
   and logs every change between up, ping-only and down, with times and how
   long the host was gone.
+
+Each host's CPU temperature goes along in its journal, a line a minute, to
+say how hot a test job got ("CPU temperature" below).
 
 ## Why
 
@@ -32,10 +35,11 @@ the last seconds.
 
 | piece | on each host | on Bigfoot |
 |---|---|---|
-| journal | `systemd-journal-upload.service` (package `systemd-journal-remote`), `/etc/systemd/journal-upload.conf.d/bko-farm.conf` | `systemd-journal-remote.socket` on TCP 19532, plain HTTP; `/var/log/journal/remote/remote-IP.journal` |
+| journal | `systemd-journal-upload.service` (package `systemd-journal-remote`), `/etc/systemd/journal-upload.conf.d/bko-farm.conf` | `systemd-journal-remote.socket` on TCP 19532, plain HTTP; `/home/journal-remote/remote-IP.journal` |
 | netconsole | `/usr/local/sbin/bko-netconsole`, `bko-netconsole.service` (boot) and `.timer` (every 10 min), `/etc/default/bko-netconsole` | `bko-farm-netconsole.service` on UDP 6666; `/var/log/bko-farm/netconsole/IP.log`, `by-name/NAME.log` |
 | heartbeat | nothing | `bko-farm-heartbeat.service`; `/var/log/bko-farm/heartbeat.log`, `/var/log/bko-farm/status` |
 | panic sysctls | `/etc/sysctl.d/91-bko-farm-panic.conf`, only where nothing else sets them | |
+| CPU temperature | `/usr/local/sbin/bko-temps`, `bko-temps.service`: a line a minute in the journal | in the host's journal there |
 
 Bigfoot's settings: `/etc/bko-farm/hosts` (one `NAME ADDRESS [SEED-IP]`
 per line, re-read every cycle), the journal-remote drop-ins
@@ -44,9 +48,12 @@ per line, re-read every cycle), the journal-remote drop-ins
 `/etc/logrotate.d/bko-farm`. The two services run as the system user
 `bko-farm`, at nice 10, with at most 128 MB each.
 
-Disk on Bigfoot (55G root, 40G free on 2026-11-17): journal-remote keeps
-at most 6G and leaves 10G free (`MaxUse=6G`, `KeepFree=10G`, files of
-128M); the logs under `/var/log/bko-farm` rotate weekly or at 50M, 8 kept;
+Disk on Bigfoot: journal-remote writes to `/home/journal-remote` (since
+2026-12-14; `/var` is 22G with ~7G free, and `KeepFree=10G` there had cut
+the journals to ~2 days), keeps at most 30G and leaves 20G free on `/home`
+(`MaxUse=30G`, `KeepFree=20G`, files of 128M); `bko-log-prune`
+(testvm/telemetry) vacuums them to 30 days. Re-running the installer moves
+what an older install left in `/var/log/journal/remote`. The logs under `/var/log/bko-farm` rotate weekly or at 50M, 8 kept;
 a netconsole file over 256 MiB takes no more lines until it is rotated.
 
 ## Not encrypted, not authenticated
@@ -133,12 +140,18 @@ console, so the local screen shows warnings too.
 
 ### Panic sysctls
 
-The sender sets `kernel.panic=10`, `kernel.softlockup_panic=1` and
-`kernel.hardlockup_panic=1`, each only when it is 0 and no sysctl file
-sets it, in `/etc/sysctl.d/91-bko-farm-panic.conf`. A lockup then panics,
-netconsole carries the panic out, and the host reboots 10 s later.
+The sender sets `kernel.panic=10`, `kernel.softlockup_panic=1`,
+`kernel.hardlockup_panic=1` and `kernel.panic_on_oops=1`, each only when it
+is 0 and no other sysctl file sets it, in
+`/etc/sysctl.d/91-bko-farm-panic.conf`. A lockup or an oops then panics,
+netconsole carries the panic out, and the host reboots 10 s later. Without
+`panic_on_oops` an oops kills only the task it hit, whose locks stay held:
+the host can go on half dead while the heartbeat calls it up. That key is
+new on 2026-12-23 (Chopin, Cinqcent and Copland lacked it); a host with an
+earlier install's file gets it when the sender runs again, which writes the
+file whole.
 
-Cage already has all three, and more, from 2026-11-13: see Cage's
+Cage already has all four, and more, from 2026-11-13: see Cage's
 `/etc/bko-watchdog.README` (the SP5100 TCO watchdog through systemd's
 `RuntimeWatchdogSec=60s`, lockups and oopses panic, panics reboot after
 10 s and leave their dmesg in efi_pstore; files
@@ -146,6 +159,30 @@ Cage already has all three, and more, from 2026-11-13: see Cage's
 `/etc/systemd/system.conf.d/bko-watchdog.conf`,
 `/etc/sysctl.d/90-bko-lockup.conf`). The sender sees
 `90-bko-lockup.conf`, adds nothing there and leaves that setup alone.
+
+## CPU temperature
+
+`bko-temps.service` (since 2026-12-23) logs the CPU's temperature, a line a
+minute, in the host's journal, which streams it to Bigfoot and rotates it
+(about five weeks back on a host, 30 days on Bigfoot):
+
+    2026-12-23T16:08:00Z cinqcent 54.3 57.6
+
+is the minute's start (UTC), the host, and the mean and the highest of
+twelve readings, C, of the sensor cmp-run.sh's `HOT_C` goes by (Tctl). It
+is the record of how hot each test job got: telemetry's snapshots are 15
+minutes apart, and 92 % of the farm's jobs since 2026-12-09 were shorter.
+On a host,
+
+    python3 ~/backotter-work/testvm/compare/wear-report.py --heat [--since 2026-12-24] [--tag PREFIX]
+
+joins the lines with the wear log's jobs: how hot the CPU was while each job
+type's jobs ran, and the hottest jobs (the script's header). For all hosts at
+once, give it a directory per host with that host's
+`/bkoscratch/wear/jobs.log`, one of them also with a `temps.log`: every
+host's lines, from Bigfoot's
+
+    sudo journalctl -q -D /home/journal-remote -u bko-temps -o cat
 
 ## Reading the results
 
@@ -167,9 +204,9 @@ On Bigfoot. The journal files belong to `systemd-journal-remote`, so
   frozen userspace still completes the TCP handshake).
 - A host's last log lines before a freeze:
 
-      sudo journalctl -D /var/log/journal/remote _HOSTNAME=cage --until '2026-11-16 22:14' -n 100
-      sudo journalctl -D /var/log/journal/remote _HOSTNAME=cage -k -n 50     # kernel only
-      sudo journalctl --file '/var/log/journal/remote/remote-192.168.68.199*' -f
+      sudo journalctl -D /home/journal-remote _HOSTNAME=cage --until '2026-11-16 22:14' -n 100
+      sudo journalctl -D /home/journal-remote _HOSTNAME=cage -k -n 50     # kernel only
+      sudo journalctl --file '/home/journal-remote/remote-192.168.68.199*' -f
 
   One file per sending IP: after a DHCP move a host has two; `_HOSTNAME=`
   finds both.
@@ -182,7 +219,7 @@ On Bigfoot. The journal files belong to `systemd-journal-remote`, so
 - The services themselves: `journalctl -u bko-farm-heartbeat -u bko-farm-netconsole -u systemd-journal-remote`.
 
 On a host: `sudo bko-netconsole --status`, `journalctl -u bko-netconsole`,
-`systemctl status systemd-journal-upload`.
+`sudo journalctl -u bko-temps -n 5`, `systemctl status systemd-journal-upload`.
 
 ## Testing
 
@@ -193,7 +230,7 @@ From a host, after its install:
 
 On Bigfoot, within a few seconds:
 
-    sudo journalctl -D /var/log/journal/remote -t bko-farm-test -n 5
+    sudo journalctl -D /home/journal-remote -t bko-farm-test -n 5
     grep 'bko-farm netconsole test' /var/log/bko-farm/netconsole/by-name/cage.log
 
 The `<4>` message is a warning: it reaches netconsole only because the
@@ -209,6 +246,10 @@ current session open, it survives).
 - Bigfoot runs two small Python processes and journal-remote, and takes
   the four journals' write rate on its 990 PRO.
 - A host's journal goes out once more over the LAN.
+- `bko-temps` is a small shell that reads one sysfs file every 5 s, and its
+  1,440 lines a day add 2 to 8 % to what a host's journal takes (17,000 to
+  60,000 lines a day on 2026-12-22): about 1.5 MB, with no write or sync of
+  its own.
 
 ## Uninstall
 
@@ -217,11 +258,12 @@ On each host, then Bigfoot:
     sudo bko-farm-monitor/install-sender.sh --uninstall [--purge]
     sudo bko-farm-monitor/install-collector.sh --uninstall [--purge]
 
-The sender removes the target, puts the log level and its panic sysctls
-back, and disables journal-upload. The collector removes its services,
-drop-ins, logrotate, user and files, and keeps what it received unless
-`--purge`. `--purge` also removes the package `systemd-journal-remote`,
-only where this installer installed it. Then the ufw rules, if added:
+The sender removes the target and `bko-temps`, puts the log level and its
+panic sysctls back, and disables journal-upload. The collector removes its
+services, drop-ins, logrotate, user and files, and keeps what it received
+unless `--purge`. `--purge` also removes the package
+`systemd-journal-remote`, only where this installer installed it. Then the
+ufw rules, if added:
 
     sudo ufw delete allow from 192.168.68.0/24 to any port 19532 proto tcp
     sudo ufw delete allow from 192.168.68.0/24 to any port 6666 proto udp

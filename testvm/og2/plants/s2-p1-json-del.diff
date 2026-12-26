@@ -1,0 +1,20 @@
+--- a/holt/src/json.rs
++++ b/holt/src/json.rs
+@@ -324,7 +324,7 @@
+             '\t' => out.push_str("\\t"),
+             '\u{8}' => out.push_str("\\b"),
+             '\u{c}' => out.push_str("\\f"),
+-            c if c.is_ascii_control() => {
++            c if c < ' ' => { // OG2-PLANT: U+007F printed raw
+                 let _ = write!(out, "\\u{:04x}", u32::from(c));
+             }
+             c => out.push(c),
+@@ -593,7 +593,7 @@
+         let mut out = String::new();
+         loop {
+             let start = self.pos;
+-            while !matches!(self.peek(), None | Some(b'"' | b'\\' | 0..0x20)) {
++            while !matches!(self.peek(), None | Some(b'"' | b'\\' | 0..0x20 | 0x7f)) { // OG2-PLANT: a raw U+007F refused
+                 self.pos += 1;
+             }
+             out.push_str(&self.text[start..self.pos]);

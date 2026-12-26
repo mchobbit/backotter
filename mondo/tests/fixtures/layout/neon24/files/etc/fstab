@@ -1,0 +1,4 @@
+# Written by BackOtter's make-from-live.sh
+UUID=01bcf066-59b4-4bf3-a6cb-2fc06836a0fe / ext4 defaults 0 1
+UUID=03F9-CE1D /boot/efi vfat defaults 0 2
+/swapfile swap swap defaults 0 0

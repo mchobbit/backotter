@@ -541,12 +541,13 @@ mod tests {
     /// (the test's TMPDIR: tmpfs since Linux 6.0, ext4, btrfs, xfs): an
     /// immutable file and an append-only directory refuse their removal
     /// until the walk has cleared them, and their other flags stay.  Skipped
-    /// (passing) where it can't be set up.
+    /// where it can't be set up, which with BKO_HOLT_NEED_ROOT set fails.
     #[cfg(target_os = "linux")]
     #[test]
     fn kernel_flags_cleared_as_root() {
+        use crate::skip::{NEED_ROOT, skip_unless};
         if crate::sys::euid() != 0 {
-            eprintln!("kernel_flags_cleared_as_root: skipped, not root");
+            skip_unless(NEED_ROOT, "not root");
             return;
         }
         let t = crate::testutil::TempDir::new("unflag-root");
@@ -557,17 +558,14 @@ mod tests {
         let dir = File::open(d.join("dir")).unwrap();
         let mut k = Kernel;
         let Ok(Some(had)) = k.get(&f) else {
-            eprintln!(
-                "kernel_flags_cleared_as_root: skipped, no inode flags in {}",
-                t.path().display()
+            skip_unless(
+                NEED_ROOT,
+                &format!("no inode flags in {}", t.path().display()),
             );
             return;
         };
         if k.set(&f, had | IMMUTABLE).is_err() {
-            eprintln!(
-                "kernel_flags_cleared_as_root: skipped, +i refused in {}",
-                t.path().display()
-            );
+            skip_unless(NEED_ROOT, &format!("+i refused in {}", t.path().display()));
             return;
         }
         let dhad = k.get(&dir).unwrap().unwrap();

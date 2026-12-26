@@ -11,8 +11,10 @@ target=$2
 q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 : >"$target"
 sudo -n sh -c "$(q "$tool") restore $(q "$target")" || { echo "harness-mtime: sudo -n or $tool failed" >&2; exit 3; }
-got=$(stat -c %Y "$target")
-echo "harness-mtime: $tool restore: mtime $got (want 1700000000), uid $(stat -c %u "$target")"
+# GNU stat -c, else BSD stat -f (a Mac runs these tests too).
+st() { stat -c "$1" "$3" 2>/dev/null || stat -f "$2" "$3"; }
+got=$(st %Y %m "$target")
+echo "harness-mtime: $tool restore: mtime $got (want 1700000000), uid $(st %u %u "$target")"
 if [ "$got" != 1700000000 ]; then
     printf '{"kind": "oracle", "fields": {"oracle": "fsmeta", "path": "mtime", "value_class": "changed", "module": "selftest"}, "fork": {"tool": "restic-bko", "version": "selftest"}, "summary": "restore: mtime %s, want 1700000000"}\n' "$got" >>"$OG2_KEEP/findings.jsonl"
 fi

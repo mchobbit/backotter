@@ -98,7 +98,8 @@ def rd(n):
     try: return open(os.path.join(log, n), errors="replace").read()
     except OSError: return None
 def diffs(n):
-    t = rd(n) or ""
+    t = rd(n)
+    if t is None: return {"harness": ["no " + n]}
     out = {}
     for l in t.splitlines():
         if "\t" in l:
@@ -156,7 +157,7 @@ say("PASS" if "mknod exit 0" in mk else "LIMIT", "device nodes", "made in the fi
 so = (rd("sockets.txt") or "").split()
 say("LIMIT" if so[:2] == ["not", "made"] else ("PASS" if so[-1:] == ["skipped"] else "FAIL"), "sockets skipped", " ".join(so), E("sockets.txt"))
 a = diffs("cmp-ancestors.txt")
-say("FAIL" if a else "PASS", "ancestor directories' metadata (mode, owner, mtime, attributes)", "; ".join(a.get("ancestors", []))[:300] or "anc1, anc2 identical", E("cmp-ancestors.txt"))
+say("FAIL" if a else "PASS", "ancestor directories' metadata (mode, owner, mtime, attributes)", "; ".join(x for v in a.values() for x in v)[:300] or "anc1, anc2 identical", E("cmp-ancestors.txt"))
 s = diffs("cmp-source.txt")
 say("FAIL" if s else "PASS", "backup leaves the source's metadata alone (atimes incl.)", "; ".join(x for v in s.values() for x in v)[:300] or "source dump unchanged", E("cmp-source.txt"))
 nr = diffs("cmp-nonroot.txt")

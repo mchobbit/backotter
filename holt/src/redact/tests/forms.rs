@@ -667,3 +667,46 @@ fn duplicate_name_note_passes_report_bugs_proof() {
     }
     assert!(s.contains("\"picked_by\": \"udev_link\""));
 }
+
+/// Batch 4 (load/misread.rs): load refuses a FAT label that isn't ASCII,
+/// and a label read with U+FFFD that fstab names, so their pseudonyms keep
+/// that oddness: the redacted dump's plan is the same refusal as the
+/// original's, and report-bug's proof holds.  debian13-stack's ESP on vda1
+/// gets `DONNÉES`; its /boot ext4 on md0 `Donn\u{fffd}es`, by `LABEL=`.
+#[test]
+fn labels_load_refuses_keep_their_oddness_in_the_pseudonym() {
+    let mut text = std::fs::read_to_string(format!(
+        "{}/tests/corpus/debian13-stack/src.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let uuid = "bc000000-0000-4000-8000-00000000000f";
+    let ext_at = format!("\"uuid\": \"{uuid}\"");
+    for (at, label) in [
+        ("\"uuid\": \"BC00-0001\"", "DONN\u{c9}ES"),
+        (ext_at.as_str(), "Donn\u{fffd}es"),
+    ] {
+        let a = text.find(at).expect("the filesystem");
+        let l = text[a..].find("\"label\": null").expect("its label") + a;
+        text.replace_range(
+            l..l + "\"label\": null".len(),
+            &format!("\"label\": {}", Value::from(label).compact()),
+        );
+    }
+    let spec = format!("\"spec\": \"UUID={uuid}\"");
+    assert!(text.contains(&spec));
+    text = text.replace(&spec, &format!("\"spec\": {}", Value::from("LABEL=Donn\u{fffd}es").compact()));
+    let r = crate::bugreport::check_plan(&text);
+    assert!(r.is_ok(), "{:?}", r.err().map(|e| e.to_string()));
+    let (red, _) = redact(&parse(&text).unwrap());
+    let fat = red
+        .at(&["storage", "disks", "0", "partitions", "0", "content", "label"])
+        .and_then(Value::as_str)
+        .unwrap();
+    assert!(!fat.is_ascii() && !fat.contains("DONN"), "{fat}");
+    let ext = red
+        .at(&["storage", "md_arrays", "0", "content", "label"])
+        .and_then(Value::as_str)
+        .unwrap();
+    assert!(ext.contains('\u{fffd}') && !ext.contains("Donn"), "{ext}");
+}

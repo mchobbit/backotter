@@ -32,8 +32,32 @@ claude/backshot2-alpine-fc847f, which merges main, after it took in 8f3398a.
   generator. The generator comes from installkernel's own config, not from
   the distribution. The guests are built from a stage3 and binary packages.
 - Only dracut is supported, the Thinkpad's and both guests' generator;
-  genkernel, ugrd, UKIs and shim are refused by name.
+  genkernel, ugrd, UKIs and shim are refused by name. (So specified; since
+  docs/design/gentoo-finish.md, ugrd, systemd-boot's `bls` layout and the
+  prebuilt `generic-uki` are in the code: "Status" below.)
 - ~4.75 d (est.), half of it the guests.
+
+## Status
+
+2026-12-13. The Thinkpad this spec was written for is gone; the A100 took
+its place for BackShot1. docs/design/gentoo-finish.md (GF1-GF11) is the
+plan that finishes Gentoo support, and its "Status 2026-12-13" says what
+of it is done. Its GF1-GF8 are code on `og1/20261211`, not yet on `main`.
+
+| Variant | Guest | Code | Built | Tested |
+|---|---|---|---|---|
+| OpenRC, LVM (ext4 /, XFS /home), ESP /efi, `installkernel[dracut,grub]` | `gentoo` | G2 (2026-11-12); GF1's fixes since | yes (G1) | SticTest1 `g4f`, HoltTest1 1G `g5-3` and `g5-4`, bs1-qemu `g6-3` and `g6-4`, all 2026-11-12, before GF1; BackShot1 on the first Thinkpad, `gentoo-2.18-20261112-185749` PASS. HoltTest1 1G not rerun since GF1 |
+| systemd, LVM on LUKS2, ESP as /boot | `gentoo-systemd` | G2, G3; GF1's fixes since | yes (G3) | SticTest1 `g4f`, HoltTest1 1G `g5-2` and `g5-5`, bs1-qemu `g6-5` and `g6-6` and family S (2026-11-13), before GF1; on the A100, `gentoo-2.18-20261127-203852` PASS (family S; "Gentoo on the A100"). HoltTest1 1G not rerun since GF1 |
+| OpenRC, btrfs `@`/`@home`, ESP /efi; the guest adds the compat layout, two kernels, `.old` copies, `intel-uc.img` | `gentoo-btrfs` | GF4's build; bko-holt's btrfs path unchanged, with GF2's scenario | **no**: held | the guest: nothing (its SticTest1 entry is written, never run). The A100's OpenRC install on btrfs (one kernel, the `grub` layout): `gentoo-2.18-20261201-140722` PASS ("OpenRC on btrfs on the A100") |
+| systemd-boot, installkernel's `bls` layout, ESP /efi, ext4 / | `gentoo-sdboot` | GF5 | **no**: held | scenarios only |
+| OpenRC, LVM on LUKS2 opened by dracut without systemd, a second volume by `/etc/conf.d/dmcrypt` | `gentoo-luks` | GF6a; BackShot1's family R (GF6b) | **no**: held | scenarios and test_bs1_luks.py only |
+| OpenRC, LUKS2 holding btrfs `@`/`@home`, ugrd | `gentoo-ugrd` | GF7 | **no**: held | scenarios only; ugrd in a rescue chroot is untried |
+| systemd-boot, `gentoo-kernel-bin[generic-uki]`, installkernel's `uki` layout | `gentoo-uki` | GF8 | **no**: held | scenarios only |
+
+The last five are registered in Test2 (HoltTest1 1G, GuestTest2) and held
+in `testvm/test2/holds.json` until built: not built, not published to the
+vm-store and not farm-tested. Their builds and runs wait for the farm
+claim, and the publish is the main machine's.
 
 ## Why
 
@@ -134,7 +158,9 @@ claude/backshot2-alpine-fc847f, which merges main, after it took in 8f3398a.
   failure on Gentoo. Gentoo gets its own arms: `dracut` as above; `none`
   runs nothing and notes it (a unit test, no guest: untested on a real
   boot); `genkernel`, `ugrd`, a UKI generator, a non-grub layout and a
-  kernel with `/lib/modules/K/initrd` are refused, each by name.
+  kernel with `/lib/modules/K/initrd` are refused, each by name. (As
+  specified; GF5, GF7 and GF8 of gentoo-finish.md have since added
+  `ugrd`, the `bls` layout and the prebuilt `generic-uki`: "Status".)
 - Secure Boot through shim: the UEFI GRUB arm would write an unsigned GRUB
   over a signed one. On Gentoo with `via_shim`, it refuses.
 - `remake_grub_cfg()`'s os-prober bind of `/usr/bin/true` is fine on 23.0's
@@ -215,6 +241,10 @@ services. Every input is checked:
 |---|---|---|---|
 | `gentoo` | UEFI, GRUB x86_64-efi, id `gentoo` | `efi-lvm` | the Thinkpad's setup: OpenRC, glibc, 23.0, `gentoo-kernel-bin`, `installkernel[dracut,grub]`, `lvm2[lvm]`; BackShot1's rehearsal guest |
 | `gentoo-systemd` | UEFI, GRUB x86_64-efi | `luks-esp`: ESP as /boot, / ext4 on LVM on LUKS2, keyfile in the initramfs as on `chimera-uefi` | systemd's dracut with its crypt module, `rd.luks` on the command line, a host-only image rebuilt in a chroot over LUKS; HoltTest1's oneshot candidate |
+
+gentoo-finish.md adds five more (`gentoo-btrfs`, `gentoo-sdboot`,
+`gentoo-luks`, `gentoo-ugrd`, `gentoo-uki`), registered but not built yet:
+"Status" above.
 
 Each one gets: `rebuild-one.sh` lines, the SticTest1 entry,
 `holttest1d/ram-sizes.tsv` rows (est. D 7, MEM 4 until a run measures it),
@@ -364,8 +394,9 @@ and bko-holt 7760c9e7c497 (395e643's holt/, built on Chopin):
   xfsprogs (its work disk is ext4).
 - **HoltTest1 1G:** the first run, `g5-1` (Chopin), failed only fsmeta: the
   boot stage's dracut writes `/boot/initramfs-K.img` 0600, where
-  installkernel had left it 0644. judge.py allows that mode on a Gentoo
-  kernel's initramfs (a name with `-gentoo`), with judge-test cases. Then
+  installkernel had left it 0644. judge.py then allowed that mode on a
+  Gentoo kernel's initramfs (a name with `-gentoo`), with judge-test
+  cases (removed since: see the end of this item). Then
   `gentoo` passed as `g5-3` (Cinqcent) and `g5-4` (Chopin), and
   `gentoo-systemd` as `g5-2` (Cinqcent) and `g5-5` (Chopin): every load
   stage, the boot alone, 0 fsmeta differences (393 and 391 paths from the
@@ -374,6 +405,10 @@ and bko-holt 7760c9e7c497 (395e643's holt/, built on Chopin):
   the restored vg0/root by `lvs -o vg_uuid,lv_uuid`, which are the source's
   (vgcfgrestore keeps them). `gentoo-systemd`'s GRUB, on an ESP at /boot,
   embeds none. RAM-disk peaks 5.4 GiB for both: `ram-sizes.tsv` D 7, MEM 4.
+  Since gentoo-finish.md's GF1(a) (cee883b5), load's Gentoo dracut
+  (`DRACUT_ONE_IMAGE_KEEP_MODE`) puts the image's mode and owner back, and
+  judge.py's excuse and its judge-test case are gone: a 0600 image is a
+  mode difference again. 1G hasn't been rerun since.
 - **GuestTest1:** both guests are now covered by SticTest1 (0 FAIL on both
   hosts); the open item is G1's (no image-state yet; ping's privilege
   was ruled 2026-11-12 by the user: cap_net_raw or setuid root).
@@ -417,6 +452,14 @@ the shipped rustic-bko, the pinned Test2 rescue image `rescuer.img`
   "What already works" says of an emerge.
 
 ## Gentoo on the A100
+
+**On the A100, 2026-11-27: BackShot1 run `gentoo-2.18-20261127-203852`
+PASS**, this section's install (systemd, LVM on LUKS2), family S: the
+first Gentoo with systemd's dracut over LUKS on real hardware. Its numbers
+(files compared, times) were kept only in the Mac's memory and run
+directory, not in the repo (gentoo-finish.md, item 15). Its backup is on
+mybig512 for gentoo-finish.md's GF9 row. The install and its QEMU
+rehearsal follow.
 
 2026-11-27.  The Thinkpad is now a Lenovo A100 (Intel graphics, r8169
 wired NIC, NVMe serial `S7XMNF0Y787118`), and Decision 7's install (the
@@ -580,8 +623,15 @@ GiB of 231,402 files backed up, restored, booted by its `gentoo` NVRAM
 entry, `bs1-verify` 268,180 files compared, nothing unexpected.  And the
 systemd path again (`gentoo-bootstrap-qemu.sh` with no `--openrc`, the
 same host and image): PASS, the same 59 checks as at 94a1522 (install 1010
-s, the typed, drive and no-drive boots 41 s, 20 s and 71 s).  Not yet run
-on the A100.
+s, the typed, drive and no-drive boots 41 s, 20 s and 71 s).
+
+**On the A100, 2026-12-01:** run `gentoo-2.18-20261201-140722` PASS
+hands-free (268,178 files compared, nothing unexpected; the round 5 min),
+after `gentoo-2.18-20261201-135939` failed only on a log the controller's
+hand-started phase 1 wrote into `/` (backshot1/README.md, "OpenRC on
+btrfs"; GF3's `phase1 --detach` replaces that). Its backup is on
+mybig512 for gentoo-finish.md's GF9 row. The `gentoo-btrfs` guest (GF4)
+is this install with what a long-lived Gentoo adds; it isn't built yet.
 
 ## Pieces to build (ordered, est.)
 
@@ -647,18 +697,29 @@ the user says so.
 
 - **genkernel, ugrd, UKIs** (`uki_generator`), **shim**, and installkernel
   layouts other than `grub`/`compat` (systemd-boot's `bls` among them):
-  refused by `load` with a message naming them.
+  refused by `load` with a message naming them. Since gentoo-finish.md
+  (code only, "Status"): ugrd (GF7), the `bls` layout (GF5) and the `uki`
+  layout with the prebuilt `generic-uki` (GF8) are planned; genkernel,
+  shim, dracut- and ukify-made UKIs and the other layouts stay refused,
+  and Secure Boot with the owner's own keys is refused too (GF1(c)).
 - **Hand-built kernels without an initramfs:** generator `none`, no
   initramfs step and a note, with a unit test and a scenario; no guest, so
   untested on a real boot.
 - **musl profiles:** nothing in dump or load depends on libc, and Void and
-  Chimera cover musl, but there is no Gentoo musl guest.
+  Chimera cover musl, but there is no Gentoo musl guest. Since GF1(f), a
+  musl CHOST gets an "untested" note in the plan.
 - **ZFS:** neither `zfs` nor `zfs-kmod` is on the binhost, and the Thinkpad
   isn't on ZFS. A later `gentoo-zfs` is its own piece (est. +0.75 d).
-- **Split-usr profiles:** not claimed; load stops at the os-prober bind.
+  Since GF1(f), a Gentoo ZFS root is refused at plan time.
+- **Split-usr profiles:** not claimed; load stopped at the os-prober bind.
+  Since GF1(f), refused at plan time (`boot.gentoo.split_usr`).
 - Funtoo, Calculate and other `ID_LIKE=gentoo` systems: refused.
-- BackShot2 cases on Gentoo: later, through BackShot2All. Changes to the
-  rescue image.
+- BackShot2 on Gentoo: `gentoo` and `gentoo-systemd` are BackShot2All
+  sources (bs2-all.md, "Other Linux, one disk"), and
+  `bs2all-20261128-101037` ran their tier 1 and 2 cases (gentoo-finish.md,
+  item 16); their results aren't written up yet (GF10). The new guests join once
+  they have corpus rows.
+- Changes to the rescue image.
 
 ## Decisions for the user
 

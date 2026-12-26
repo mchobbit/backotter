@@ -6,6 +6,9 @@
 
 use std::path::{Path, PathBuf};
 
+#[path = "common/skip.rs"]
+mod skip;
+
 fn jsons(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
@@ -28,7 +31,7 @@ fn jsons(dir: &Path, out: &mut Vec<PathBuf>) {
 #[test]
 fn redacted_dumps_plan_the_same() {
     let Some(dir) = std::env::var_os("BKO_HOLT_DUMPS") else {
-        eprintln!("BKO_HOLT_DUMPS isn't set: no real dumps checked");
+        skip::skip("BKO_HOLT_DUMPS isn't set: no real dumps checked");
         return;
     };
     let mut files = Vec::new();
@@ -103,7 +106,7 @@ fn named(v: &bko_holt::json::Value, out: &mut Vec<String>) {
 #[test]
 fn redacted_plan_documents_leave_nothing() {
     let Some(dir) = std::env::var_os("BKO_HOLT_DUMPS") else {
-        eprintln!("BKO_HOLT_DUMPS isn't set: no plan documents checked");
+        skip::skip("BKO_HOLT_DUMPS isn't set: no plan documents checked");
         return;
     };
     let mut files = Vec::new();

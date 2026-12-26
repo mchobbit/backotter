@@ -54,9 +54,9 @@ class HostHoldsRule(unittest.TestCase):
         self.assertIsNone(h.feed("stic", "cage", 0))
         c.t += 2 * MIN
         self.assertIsNone(h.feed("stic", "cage", int(1.2 * GIB)))
-        self.assertEqual(h.held(), {"cage": "cage: 1.20 GiB swapped out in the last 10 min"})
+        self.assertEqual(h.held(), {"cage": "cage: 1.20 GiB swapped out to disk in the last 10 min"})
         self.assertEqual(len(h.notes()), 1)
-        self.assertTrue(h.notes()[0].startswith("held cage: 1.20 GiB swapped out in the last 10 min"))
+        self.assertTrue(h.notes()[0].startswith("held cage: 1.20 GiB swapped out to disk in the last 10 min"))
 
     def test_slow_swap_over_hours_holds_nothing(self):
         """The old rule's case: swap-out counted since the run began tripped on a slow trickle."""
@@ -209,7 +209,7 @@ class HoltHolds(unittest.TestCase):
         return {("chopin", f"{holt.QUEUE}/{self.QRUN}/todo"): text}
 
     def test_a_held_host_gets_max_0_then_its_own_back(self):
-        r = self.runner({"cage": "cage: 1.50 GiB swapped out in the last 10 min"}, self.todo("debian13\n"))
+        r = self.runner({"cage": "cage: 1.50 GiB swapped out to disk in the last 10 min"}, self.todo("debian13\n"))
         r.sync_holds(self.QRUN)
         self.assertEqual(r.remote.writes, [("cage", self.path("cage"), "0\n")])
         self.assertEqual(list(r.state["queues"][self.QRUN]["held"]), ["cage"])
@@ -257,7 +257,7 @@ class GuestHolds(unittest.TestCase):
         for n in names:
             io.summ[n] = tg.summary()
         r, rs, _, _ = tg.make(names, io, jobs)
-        rs.stops.held = lambda: {"chopin": "chopin: 2.00 GiB swapped out in the last 10 min"}
+        rs.stops.held = lambda: {"chopin": "chopin: 2.00 GiB swapped out to disk in the last 10 min"}
         th = threading.Thread(target=r.run, daemon=True)
         th.start()
         th.join(20)
@@ -272,7 +272,7 @@ class ImgHolds(unittest.TestCase):
         state = {"n": 0}
 
         def held():
-            return {"cage": "cage: 1.10 GiB swapped out in the last 10 min"} if state["n"] < 2 else {}
+            return {"cage": "cage: 1.10 GiB swapped out to disk in the last 10 min"} if state["n"] < 2 else {}
 
         def sleep(s):
             state["n"] += 1
@@ -285,7 +285,7 @@ class ImgHolds(unittest.TestCase):
         r.boot_cell = lambda pc, host: booted.append((state["n"], host))
         r.worker("cage", [types.SimpleNamespace(cell="img:linux", rule="img:new")])
         self.assertEqual(booted, [(2, "cage")])
-        self.assertEqual(said, ["cage: HOLD: cage: 1.10 GiB swapped out in the last 10 min: its next image waits"])
+        self.assertEqual(said, ["cage: HOLD: cage: 1.10 GiB swapped out to disk in the last 10 min: its next image waits"])
         self.assertIsNone(img.Runner.held(types.SimpleNamespace(rs=types.SimpleNamespace(stops=object())), "cage"))
 
 

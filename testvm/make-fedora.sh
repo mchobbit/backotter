@@ -8,6 +8,7 @@
 #        ./make-fedora.sh --uefi --name fedora44-uefi 44-1.7 vms/fedora44-uefi
 #        ./make-fedora.sh --uefi --raid --name fedora44-raid 44-1.7 vms/fedora44-raid
 #        ./make-fedora.sh --ostree quay.io/fedora/fedora-kinoite:44 --name kinoite44 44-1.7 vms/kinoite44
+#        ./make-fedora.sh --ostree quay.io/fedora/fedora-kinoite:45 --name kinoite45 45-1.4 vms/kinoite45
 #        ./make-fedora.sh --arch arm64 --uefi --name fedora44-arm64 44-1.7 vms/fedora44-arm64
 #
 # RELEASE is a Fedora release and compose number, as in the ISO's name
@@ -92,6 +93,7 @@ MEMORY=2048
 # Fedora's release keys, per https://fedoraproject.org/security/
 declare -A RELEASE_KEYS=(
     [44]=36F612DCF27F7D1A48A835E4DBFCF71C6D9F90A6   # Fedora (44)
+    [45]=4F50A6114CD5C6976A7F1179655A4B02F577861E   # Fedora (45)
 )
 INSTALL_TIMEOUT=2400
 BOOT_TIMEOUT=900
@@ -244,11 +246,12 @@ fi
 mkdir "$work/www"
 sed -e "s|@HOSTNAME@|$guest_name|" -e "s|@ROOT_PASSWORD_HASH@|$hash|" \
     -e "s|@AUTHORIZED_KEY@|$(cat id_ed25519.pub)|" -e "s|@IMAGE_URL@|$image_url|" \
-    -e "/^@STORAGE@\$/{r $here/fedora/storage-$storage.ks" -e "d}" "$here/fedora/$ks" >"$work/www/ks.cfg"
+    -e "/^@STORAGE@\$/{r $here/fedora/storage-$storage.ks" -e d -e '}' "$here/fedora/$ks" >"$work/www/ks.cfg"
 if [[ $arch == arm64 ]]; then
     # The serial console is virt's PL011; mcelog is x86's (no package to
     # leave out on aarch64).
-    sed -i -e 's/console=ttyS0,115200n8/console=ttyAMA0,115200n8/g' -e '/^-mcelog$/d' "$work/www/ks.cfg"
+    sed -i.bak -e 's/console=ttyS0,115200n8/console=ttyAMA0,115200n8/g' -e '/^-mcelog$/d' "$work/www/ks.cfg"
+    rm -f "$work/www/ks.cfg.bak"
     ! grep -qE 'ttyS0|mcelog$' "$work/www/ks.cfg" || die "ks.cfg still names ttyS0 or mcelog; fix the arm64 arm's sed"
 fi
 if grep -n '@[A-Z_]\+@' "$work/www/ks.cfg"; then die "ks.cfg placeholders left unfilled"; fi

@@ -52,6 +52,15 @@
 # with workdir MOUNTPOINT/.systemd-etc-workdir and redirect_dir=on, as
 # systemd-confext mounts it; on a read-only mount the upper is a second lower
 # layer, as for ABRoot.  /usr is the image's: nothing installs or rebuilds.
+# deepin 25 (vm-mount put Roota at MOUNTPOINT, _dde_data at /persistent):
+# the default deployment's system as the initramfs puts it together
+# (ostree_paths.py's "deepin" has the rules): /usr, /opt and /etc the
+# overlays of its layers, with the guest's own upper and work directories, so
+# a command's writes to /opt and /etc are the guest's; /var, /home, /root and
+# /usr/local bound from /persistent; /usr, /ostree and /persistent/ostree
+# read-only, as booted.  On a read-only mount each upper is the first lower
+# layer.  So nothing installs or rebuilds here: the booted guest's wrappers
+# (deepin-immutable-ctl) do that.
 # SteamOS 3 (vm-mount put one slot's rootfs at MOUNTPOINT, its /etc the raw
 # lower): /etc is the overlay the guest boots with, lowerdir MOUNTPOINT/etc,
 # upperdir and workdir MOUNTPOINT/var/lib/overlays/etc/{upper,work}; on a
@@ -145,6 +154,57 @@ if [[ ! -e $mp/etc/fstab && ! -L $mp/etc/fstab && -d $mp/boot/EFI/org.gnome.os ]
     fi
     mounted+=("$mp/etc")
     gnomeos=yes
+fi
+# deepin, before the checks below: they read the composed /usr.
+if [[ -f $mp/persistent/ostree/data/status.list && -d $mp/ostree/deploy/deepin/deploy ]]; then
+    [[ ! -e $mp/usr/bin ]] || die "$mp is deepin with a /usr already (another vm-chroot at work?)"
+    layers=$(python3 -I "$here/ostree_paths.py" deepin "$mp") || die "$mp is deepin, but its default deployment can't be put together (above)"
+    layer() { sed -n "s/^$1 //p" <<<"$layers"; }
+    # paths WORD...: each from MOUNTPOINT, joined by ":".
+    paths() { local IFS=:; echo "${*/#/$mp/}"; }
+    dro=no
+    [[ ,$(findmnt -n -o OPTIONS --mountpoint "$mp/persistent"), != *,ro,* ]] || dro=yes
+    # over DIR LOWERS: the overlay of DIR (usr, opt, etc, var), its lowers
+    # joined by ":"; on a read-only mount its upper is the first of them.
+    over() {
+        local d=$1 low=$2 up work r=on o=""
+        up=$mp/$(layer "$d upper") work=$mp/$(layer "$d work")
+        [[ $(layer "$d redirect") != off ]] || r=off
+        if [[ $dro == yes ]]; then
+            [[ ! -d $up ]] || low=$up:$low
+            # (An overlay needs two lowers where it has no upper: one is a bind.)
+            if [[ $low != *:* ]]; then mount --bind "$low" "$mp/$d"; mounted+=("$mp/$d"); return; fi
+            [[ $r == off ]] || r=follow
+            o=ro,lowerdir=$low,redirect_dir=$r
+        else
+            mkdir -p "$up" "$work"
+            o=lowerdir=$low,upperdir=$up,workdir=$work,redirect_dir=$r
+            [[ $d != usr ]] || o=ro,$o
+        fi
+        # By mount(2), as the initramfs does: the new mount API takes no option
+        # of 256 bytes or more, and three lowers are twice that.
+        LIBMOUNT_FORCE_MOUNT2=always mount -t overlay "$d-overlay" -o "$o" "$mp/$d"
+        mounted+=("$mp/$d")
+    }
+    # bound WHAT AT: directory WHAT at MOUNTPOINT/AT, if both are there.
+    bound() {
+        [[ -d $1 && ! -L $1 && -d $mp/$2 && ! -L $mp/$2 ]] || return 0
+        mount --bind "$1" "$mp/$2"
+        mounted+=("$mp/$2")
+    }
+    for d in usr opt etc; do
+        read -r -a lowers <<<"$(layer "$d lower")"
+        over "$d" "$(paths "${lowers[@]}")"
+    done
+    var=$(sed -n 's/^var \(persistent.*\)/\1/p' <<<"$layers")
+    if [[ -n $(layer "var upper") ]]; then over var "$mp/$var"; else bound "$mp/$var" var; fi
+    bound "$mp/var/usrlocal" usr/local
+    bound "$mp/persistent/home" home
+    bound "$mp/persistent/root" root
+    for d in ostree persistent/ostree; do
+        bound "$mp/$d" "$d"
+        mount -o remount,bind,ro "$mp/$d"
+    done
 fi
 [[ -n $kdelinux || -n $gnomeos || -e $root/etc/fstab || -L $root/etc/fstab ]] || die "$mp does not look like a mounted guest (run vm-mount first)"
 # The guest's machine, from its /bin/sh's ELF header (its links followed

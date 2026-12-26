@@ -1,7 +1,8 @@
 //! Redaction for bug reports (`bko-holt report-bug`).  GitHub issues are
 //! public, and a dump names the machine: its hostname, machine-id, every
 //! UUID and GUID, disk serials and WWIDs, labels, user names (in /home
-//! paths), key-file paths and MAC addresses.  Each of those gets a
+//! paths), key-file paths, MAC addresses, e-mail and IP addresses, and the
+//! servers and login names of a mount or a URL.  Each of those gets a
 //! pseudonym, the same one everywhere it appears, in every form it takes
 //! (upper and lower case, with and without dashes, md's colon form, the
 //! device-mapper escaping, GPT's mixed-endian bytes in an EFI load option),
@@ -9,8 +10,14 @@
 //! header, still resolves.  Sizes, offsets, feature flags, partition and
 //! filesystem types, kernel device names and the topology stay as they are,
 //! and so do names that identify no one (an installer's default hostname,
-//! labels such as EFI or swap0).  A recovery key and a `password=` item's
-//! value (LILO's) are never in a report, `--no-redact` or not.
+//! labels such as EFI or swap0).  A recovery key, a secret's value (a
+//! `password=`, `password2=`, `pass=`, `pass2=`, `passwd=`, `passphrase=`
+//! or `secret=` item, LILO's or a mount's, in its `KEY=VALUE`, `--KEY
+//! VALUE` and `"KEY": "VALUE"` forms; a URL's password; a CIFS user name's
+//! `%PASS`), and a network mount's whole options field
+//! (`scrub::is_network_mount`) are never in a report, `--no-redact` or not.
+//! load hides the same in everything it prints and logs
+//! (`scrub_passwords`, `scrub_value`).
 //!
 //! A `Collector` learns the identifiers from one or more dumps (and any
 //! extra values, such as a repository URL), then `seal` gives the
@@ -20,18 +27,24 @@
 
 use crate::json::Value;
 
+pub(crate) mod address;
 mod collect;
 mod redactor;
 mod scrub;
 mod seal;
 mod seal_ids;
 mod seal_names;
+mod shapes;
 mod spans;
 mod tables;
 
 pub use collect::Collector;
 pub use redactor::Redactor;
-pub use scrub::{PASSWORD_MARK, RECOVERY_KEY_MARK, scrub_passwords, scrub_recovery_keys};
+pub use scrub::{
+    MOUNT_OPTIONS_MARK, PASSWORD_MARK, RECOVERY_KEY_MARK, scrub_passwords, scrub_recovery_keys,
+    scrub_value,
+};
+pub use shapes::leftovers;
 pub use tables::{STRIP_MIN, is_b64_key, is_blob_key};
 
 use spans::{is_alnum, is_hex};
@@ -47,6 +60,8 @@ pub enum Kind {
     User,
     KeyFile,
     Mac,
+    /// An e-mail address, an IP address.
+    Address,
     /// ZFS GUIDs, hostids, MBR disk signatures, FAT and NTFS serials, DUIDs.
     Id,
     /// A repository, a password file: given on load's command line.
@@ -56,7 +71,7 @@ pub enum Kind {
 impl Kind {
     /// Every kind, in the summary's order (report-bug's `--no-redact` line
     /// names them all from here, so it can't drift).
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Hostname,
         Self::MachineId,
         Self::Uuid,
@@ -65,6 +80,7 @@ impl Kind {
         Self::User,
         Self::KeyFile,
         Self::Mac,
+        Self::Address,
         Self::Id,
         Self::Secret,
     ];
@@ -79,6 +95,7 @@ impl Kind {
             Self::User => "user names",
             Self::KeyFile => "key-file paths",
             Self::Mac => "MAC addresses",
+            Self::Address => "e-mail and IP addresses",
             Self::Id => {
                 "other identifiers (ZFS GUIDs, hostids, disk signatures, FAT/NTFS serials, DUIDs)"
             }
@@ -90,7 +107,13 @@ impl Kind {
     pub fn shown(self) -> bool {
         matches!(
             self,
-            Self::Hostname | Self::Label | Self::User | Self::KeyFile | Self::Serial | Self::Secret
+            Self::Hostname
+                | Self::Label
+                | Self::User
+                | Self::KeyFile
+                | Self::Serial
+                | Self::Address
+                | Self::Secret
         )
     }
 }
@@ -118,17 +141,54 @@ enum Edge {
     Right,
     /// Not preceded by one (a serial in FreeBSD's DISK-SERIALp2).
     Left,
+    /// One side of a login (`Sealer::keyed`): a login name with an '@' after
+    /// it, which stays for the server's; "@SERVER" with a login name before
+    /// it (not the subvolume @home); "SERVER:/" at a path's start (not
+    /// `/data:/data`).
+    Login,
+    /// One of several servers: a ',' after it, which stays for the next
+    /// one's form (`, not HOST`).
+    List,
+    /// A server's or a login name after the text that says it is one: not
+    /// the start of a longer one (`//nas` in `//nas.example.org`), nor the
+    /// login name before an '@'.
+    Name,
 }
 
 impl Edge {
     fn fits(self, b: &[u8], i: usize, len: usize) -> bool {
         let edge = |c: u8| match self {
             Self::Any => false,
-            Self::Word | Self::Right | Self::Left => is_alnum(c),
+            Self::Word | Self::Right | Self::Left | Self::Login | Self::List | Self::Name => {
+                is_alnum(c)
+            }
             Self::Hex => is_hex(c),
         };
-        (self == Self::Right || i == 0 || !edge(b[i - 1]))
-            && (self == Self::Left || b.get(i + len).is_none_or(|&c| !edge(c)))
+        // The last letter of a JSON string's escape (\n, \u003c) is no part
+        // of the word after it.
+        let escape = i >= 2 && b[i - 2] == b'\\' && matches!(b[i - 1], b'n' | b'r' | b't')
+            || i >= 6 && b[i - 6..].starts_with(b"\\u") && b[i - 4..i].iter().all(|&c| is_hex(c));
+        let prev = i.checked_sub(1).map(|j| b[j]).filter(|_| !escape);
+        let next = b.get(i + len).copied();
+        let open = |c: Option<u8>| !c.is_some_and(edge);
+        let whole = || {
+            let more = matches!(next, Some(b'.' | b'-' | b'_'));
+            open(next) && !(more && b.get(i + len + 1).is_some_and(|&c| is_alnum(c)))
+        };
+        match self {
+            Self::Login if b[i] == b'@' => {
+                prev.is_some_and(|c| is_alnum(c) || c >= 0x80 || b"_-.+%>".contains(&c)) && whole()
+            }
+            Self::Login if b[i + len - 1] == b'/' => {
+                open(prev) && !matches!(prev, Some(b'/' | b'@'))
+            }
+            Self::Login => open(prev) && next == Some(b'@'),
+            Self::List => open(prev) && next == Some(b','),
+            Self::Name => next != Some(b'@') && whole(),
+            Self::Right => open(next),
+            Self::Left => open(prev),
+            Self::Any | Self::Word | Self::Hex => open(prev) && open(next),
+        }
     }
 }
 
@@ -160,6 +220,10 @@ enum Ident {
     Dec(u64, usize),
     Name(Kind, String),
     Path(Kind, String),
+    /// A value replaced only where something around it says what it is
+    /// (`Collector::learn_keyed`): the value, and each form it takes as
+    /// [before, the value as written there, after].
+    Keyed(Kind, String, Vec<[String; 3]>),
     /// A string given to be stripped (report-bug's `--strip-file`): replaced
     /// wherever it appears, as an other identifier.
     Strip(String),
@@ -171,6 +235,8 @@ fn kind_key(kind: Kind, key: &str) -> bool {
         Kind::Hostname => HOST_KEYS.contains(&key),
         Kind::Serial => SERIAL_KEYS.contains(&key),
         Kind::Label => LABEL_KEYS.contains(&key),
+        // mdadm.conf's: whom it writes to.
+        Kind::User => ["mailaddr", "mailfrom"].contains(&key),
         _ => false,
     }
 }

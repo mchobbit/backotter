@@ -43,6 +43,11 @@ OVMF = "/usr/share/OVMF"
 CODE = "OVMF_CODE_4M.fd"
 VARS = "OVMF_VARS_4M.fd"
 MENU = "Choose \\[1-[456]\\]:"   # [1-5] since stick-backup-boot.md, [1-6] with a backup on the stick
+# Since RT13 the console shows bko-rescue first (docs/design/rescue-tui.md, D7), and the menu is a
+# command in its shell: stick/boot-test.py's RESCUE_FIRST and PLAIN_FIRST, as text (group 1: the
+# key line up to its Shell key, "Arrows" in it when a list has the focus).
+RESCUE_FIRST = r"([^\x1b\r\n]*)\| s: shell \|(?:[^\x1b\r\n]*\|)? L: lines \| C: colour \| P: plain"
+PLAIN_FIRST = r"Choose \[[^\]\r\n]*, s\]: "
 PROMPT = r"root@backotter[^\r\n]*[#$] $"
 SSH = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
        "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR"]
@@ -56,6 +61,7 @@ class Console:
         self.log = open(log_path, "ab")
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.buf = ""
+        self.last: re.Match[str] | None = None
 
     def expect(self, *patterns: str, timeout: float) -> int:
         end = time.monotonic() + timeout
@@ -64,6 +70,7 @@ class Console:
                 m = re.search(p, self.buf, re.M)
                 if m:
                     self.buf = self.buf[m.end():]
+                    self.last = m
                     return i
             left = end - time.monotonic()
             if left <= 0:
@@ -157,7 +164,15 @@ def nvme(path: str, boot: bool = False) -> list[str]:
 
 
 def to_shell(con: Console) -> None:
-    con.expect(MENU, timeout=300)
+    """The console's item 1, a root login shell.  On an image since RT13, from bko-rescue's first
+    screen: its shell (s, after a Tab when no list has the focus, as boot-test.py's
+    Console.to_menu; Enter alone in that shell is harmless), then the menu there."""
+    got = con.expect(MENU, RESCUE_FIRST, PLAIN_FIRST, timeout=300)
+    if got != 0:
+        con.send("s" if got == 2 or "Arrows" in con.last[1] else "\ts")
+        con.expect(r"[$#] $", timeout=60)
+        con.send("exec $BKO_MENU")
+        con.expect(MENU, timeout=60)
     con.send("1")
     con.expect(PROMPT, timeout=30)
     con.shell("stty -echo; export PS1='root@backotter# ' TERM=dumb")

@@ -1,0 +1,30 @@
+{
+ "packages": {
+  "cmd/restic": {
+   "result": "pass",
+   "secs": 20.418,
+   "tests": 130,
+   "tail": ""
+  },
+  "internal/archiver": {
+   "result": "pass",
+   "secs": 8.907,
+   "tests": 58,
+   "tail": ""
+  },
+  "internal/fs": {
+   "result": "pass",
+   "secs": 81.153,
+   "tests": 126,
+   "tail": ""
+  },
+  "internal/restorer": {
+   "result": "pass",
+   "secs": 10.247,
+   "tests": 90,
+   "tail": ""
+  }
+ },
+ "failed": [],
+ "races": []
+}

@@ -1,0 +1,31 @@
+# The guests for which a real backup of the same boot had the records that
+# make.py writes.  calibrate.py adds a line when all of its texts are the same but
+# for the differences it allows.  A kind of disks that none of these has is
+# "uncalibrated" in results.tsv.
+guest	date
+debian12	2026-12-23
+debian13-hostile	2026-12-23
+endeavouros-grub	2026-12-23
+rocky10-lvm	2026-12-23
+rocky10-thinlvm	2026-12-23
+ubuntu24-luks	2026-12-23
+ubuntu24-uefi	2026-12-23
+ubuntu26-raid	2026-12-23
+debian13-old	2026-12-24
+devuan6	2026-12-24
+kali	2026-12-24
+rocky10-old	2026-12-24
+ubuntu26-uefi	2026-12-24
+kali-old-kernel	2026-12-24
+zorin18-ext4	2026-12-24
+neon24	2026-12-24
+mx25	2026-12-24
+mint22-ext4	2026-12-24
+debian13-4kn	2026-12-24
+elementary8	2026-12-24
+debian13	2026-12-25
+debian13-sv	2026-12-25
+fedora44	2026-12-25
+fedora44-uefi	2026-12-25
+mint22	2026-12-25
+zorin18	2026-12-25

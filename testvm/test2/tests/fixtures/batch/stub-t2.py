@@ -6,6 +6,10 @@ does (run.acquire_locks, "pending" then the run id), makes a run dir, sleeps and
 
 T2_STUB_CONF (a JSON file) sets each word's behaviour, by its first argument:
     {"HoltTest2": {"sleep": 2, "exit": 0, "ignore_int": false, "busy_once": "/path/marker"}, ...}
+until: a path: it runs on till that file is there (or its directory is gone, or 120 s), not for "sleep".
+touch: a path it makes once its run has started.
+int_once: a path: the first start (while it isn't there) makes it and waits, with no run yet; a SIGINT then ends
+it with exit 1, as Python ends when the signal comes while it starts.
 busy_once: the first start (while MARKER isn't there) prints run.Busy's refusal and exits 2.
 cells: {CELL: [VERDICT, REASON, LOGS]}: the plan's due cells, and a ledger row for each in
 MAC_ROOT/ledger/mac.jsonl (VERDICT null: no row, as a cell whose host went away).
@@ -61,6 +65,10 @@ def main(argv):
         return int(c.get("exit", 0))
     word = argv[0]
     c = conf.get(word) or {}
+    if c.get("int_once") and not os.path.exists(c["int_once"]):
+        signal.signal(signal.SIGINT, lambda *_: os._exit(1))
+        open(c["int_once"], "w").close()
+        time.sleep(60)
     e = bf.Entry("t2", argv)
     if c.get("busy_once") and not os.path.exists(c["busy_once"]):
         open(c["busy_once"], "w").close()
@@ -105,9 +113,16 @@ def main(argv):
         runmod.write_json(os.path.join(rd, f"cells-{h}.json"), {"host": h})
     note(f"START {word} {run} {','.join(hosts)} UNKNOWN_MAX={os.environ.get('T2_UNKNOWN_MAX')} "
          f"T2_SSH={os.environ.get('T2_SSH')}")
+    if c.get("touch"):
+        open(c["touch"], "w").close()
     print(f"stub: {word} as {run} on {','.join(hosts)}", flush=True)
     try:
-        time.sleep(float(c.get("sleep", 0.5)))
+        if c.get("until"):
+            end = time.time() + 120
+            while time.time() < end and os.path.isdir(os.path.dirname(c["until"])) and not os.path.exists(c["until"]):
+                time.sleep(0.05)
+        else:
+            time.sleep(float(c.get("sleep", 0.5)))
     except KeyboardInterrupt:
         note(f"INT {run}")
         return 130

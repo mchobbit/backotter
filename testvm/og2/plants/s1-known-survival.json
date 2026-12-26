@@ -7,7 +7,7 @@
   "kind": "oracle",
   "oracle": "mem-file",
   "known_hits": 2,
-  "whole_wall": true
+  "known_survived": 2
  },
  "local_test": "known_survival::known_panics_are_survived_and_the_plant_still_found",
  "local_expect": "oracle=mem-file"

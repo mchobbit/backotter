@@ -3,8 +3,10 @@
 //! `bko-holt load`'s `--json` document of the same dump with the same
 //! arguments plus `--json` (`common::plan_onto`), kept pretty-printed with its
 //! `generated` and `version` replaced, and its `plan_sha256`: a hash over
-//! the commands as they run, which name the test's own binary and tree
-//! (common names them `bko-holt` and HEADERS in the document only).  Each
+//! the commands as they run, which name the test's own binary (common names
+//! it `bko-holt`, and the tree's header directory HEADERS, in the document
+//! only; the hash takes a kept header by its SHA-256, not by that path, so
+//! it is the same on every run: `corpus_plan_hashes_are_stable`).  Each
 //! must hold:
 //!
 //!   - the document as kept (`BKO_HOLT_JSON_GOLDEN=bless` writes it again);
@@ -61,7 +63,8 @@ fn document(guest: &str) -> (String, Value, usize) {
                 "generated" => *x = Value::from("GENERATED"),
                 "version" => *x = Value::from("VERSION"),
                 // Over the commands as run, whose paths are the test's own
-                // (its binary for write-table, its tree for kept headers).
+                // (its binary for write-table; a kept header is hashed by
+                // its SHA-256, not by its path in the tree).
                 "plan_sha256" => {
                     assert!(
                         x.as_str().is_some_and(
@@ -535,6 +538,78 @@ fn corpus_plan_documents() {
         }
     }
     eprintln!("{} plan documents, the largest {largest} bytes", list.len());
+    assert!(errs.is_empty(), "{}", errs.join("\n"));
+}
+
+/// J20's hash is the plan's own, the same on every run of it: each corpus
+/// dump planned twice with --json, each time in a rescue system of its own
+/// (`common::plan_onto` makes a new temp tree for each plan, so what load
+/// reads there is at another path each time), has one `plan_sha256`.  The
+/// dumps that keep LUKS2 headers (deepin25, gnomeos51-tpm, uc24-fde) get
+/// them by --luks-header-dir in that tree; their hash changed from one run
+/// to the next until it took each header by the SHA-256 the dump kept.
+/// It plans the guests on up to 4 threads, to keep its time down.
+#[test]
+fn corpus_plan_hashes_are_stable() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hash = |g: &str, src: &str| -> Option<String> {
+        let p = common::plan_onto(src, &|_, size| size, &["--json".to_string()])
+            .unwrap_or_else(|e| panic!("{g}: {e}"));
+        let line = p.out.lines().next().unwrap_or_default();
+        json::parse(line)
+            .unwrap_or_else(|e| panic!("{g}: not one JSON document ({}): {}", e.message, p.out))
+            .get_str("plan_sha256")
+            .map(str::to_string)
+    };
+    let list = guests();
+    let next = AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(4));
+    // Each guest: whether its dump keeps LUKS2 headers, and its two hashes.
+    let mut rows: Vec<(String, bool, Option<String>, Option<String>)> = std::thread::scope(|sc| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                sc.spawn(|| {
+                    let mut out = Vec::new();
+                    while let Some(g) = list.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let src =
+                            std::fs::read_to_string(corpus().join(g).join("src.json")).unwrap();
+                        let keeps = json::parse(&src)
+                            .unwrap()
+                            .at(&["storage", "luks_headers"])
+                            .and_then(Value::as_array)
+                            .is_some_and(|h| !h.is_empty());
+                        out.push((g.clone(), keeps, hash(g, &src), hash(g, &src)));
+                    }
+                    out
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    });
+    rows.sort();
+    let (mut errs, mut hashed, mut kept) = (Vec::new(), 0, 0);
+    for (g, keeps, first, again) in &rows {
+        if first.is_some() {
+            hashed += 1;
+            kept += usize::from(*keeps);
+        }
+        if first != again {
+            let show = |h: &Option<String>| h.clone().unwrap_or_else(|| "null".into());
+            errs.push(format!(
+                "{g}: plan_sha256 {}, then {}",
+                show(first),
+                show(again)
+            ));
+        }
+    }
+    eprintln!("{hashed} plans with a plan_sha256, {kept} of them keeping LUKS2 headers");
+    assert!(
+        hashed > 50 && kept >= 3,
+        "{hashed} plans with a plan_sha256, {kept} of them keeping LUKS2 headers"
+    );
     assert!(errs.is_empty(), "{}", errs.join("\n"));
 }
 

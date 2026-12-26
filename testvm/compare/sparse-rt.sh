@@ -60,6 +60,7 @@
 # the times (not a check).
 #
 # Usage: sparse-rt.sh RESTIC RUSTIC [OLD_RESTIC OLD_RUSTIC]
+#   ("" for one with no old build)
 #   as root.  On Linux it makes the file system to test itself (SPARSE_FS);
 #   elsewhere (a BSD or illumos guest: guest-run.sh with this script,
 #   rt-common.sh and the binaries) it works in a directory (SPARSE_DIR) of
@@ -127,10 +128,10 @@ die() { echo "sparse-rt: $*" >&2; exit 2; }
 uid=$(id -u 2>/dev/null) || uid=$(/usr/xpg4/bin/id -u)   # illumos' id has no -u
 [ "$uid" = 0 ] || die "run it as root"
 abspath() { case $1 in /*) echo "$1" ;; *) echo "$(pwd)/$1" ;; esac; }
-for b in "$@"; do [ -x "$b" ] || die "no $b"; done
+for b in "$1" "$2" ${3:+"$3"} ${4:+"$4"}; do [ -x "$b" ] || die "no $b"; done
 RESTIC=$(abspath "$1") RUSTIC=$(abspath "$2")
 OLD_RESTIC="" OLD_RUSTIC=""
-[ $# -eq 4 ] && OLD_RESTIC=$(abspath "$3") OLD_RUSTIC=$(abspath "$4")
+[ $# -eq 4 ] && OLD_RESTIC=${3:+$(abspath "$3")} OLD_RUSTIC=${4:+$(abspath "$4")}
 here=$(cd "$(dirname "$0")" && pwd)
 os=$(uname -s)
 # illumos: GNU truncate, grep and awk before the system's (as nonroot-inner.sh).
@@ -831,8 +832,8 @@ fi
 echo "== $os $(uname -r), $FS at $MP$( [ "$FS" = zfs ] && echo " (pool $POOL, compression $(zfs get -H -o value compression "$POOL"))")"
 echo "   restic: $RESTIC ($($RESTIC version 2>&1 | head -n 1))"
 echo "   rustic: $RUSTIC ($($RUSTIC --version 2>&1 | head -n 1))"
-[ -n "$OLD_RESTIC" ] && echo "   old restic: $OLD_RESTIC ($($OLD_RESTIC version 2>&1 | head -n 1))" &&
-    echo "   old rustic: $OLD_RUSTIC ($($OLD_RUSTIC --version 2>&1 | head -n 1))"
+[ -n "$OLD_RESTIC" ] && echo "   old restic: $OLD_RESTIC ($($OLD_RESTIC version 2>&1 | head -n 1))"
+[ -n "$OLD_RUSTIC" ] && echo "   old rustic: $OLD_RUSTIC ($($OLD_RUSTIC --version 2>&1 | head -n 1))"
 [ "$zslack" -eq 0 ] || echo "   ZFS $zds compresses: slack of $((zslack / 1024)) KiB over a restored file's bound (an indirect block's sector, in each of its $zc copies)"
 
 # The files.  put FILE BLOCK COUNT: COUNT 4 KiB blocks of random data at

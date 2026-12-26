@@ -14,6 +14,10 @@ use crate::json::Obj;
 
 const SB: u64 = 0x10000;
 
+/// The superblock flag of a seed (`btrfstune -S 1`): read-only, for another
+/// btrfs to be built on.
+pub(crate) const SEEDING: u64 = 1 << 32;
+
 /// GRUB's environment block in btrfs's reserved first MiB: 1 sector at
 /// sector 512 (256 KiB), where GRUB can write (it can't write a file on
 /// btrfs).  openSUSE's GRUB and Ubuntu's keep it there, and the grubenv
@@ -102,6 +106,9 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
         );
     if incompat & 0x400 != 0 {
         d.put("metadata_uuid", uuid(sub(&b, 0x23b, 16)));
+    }
+    if le64(&b, 0x38) & SEEDING != 0 {
+        d.put("seeding", true);
     }
     // Its variables (none, often: GRUB writes next_entry there and clears it).
     if let Some(e) = src
@@ -223,6 +230,20 @@ mod tests {
             Some(&Value::from(vec!["metadata_uuid", "incompat_bit40"]))
         );
         assert_eq!(d.get("checksum").and_then(Value::as_str), Some("xxhash64"));
+    }
+
+    /// A seed (`btrfstune -S 1`): its flag, as the kernel has it.
+    #[test]
+    fn a_seed_says_so() {
+        let mut img = image("", 0);
+        let seeding = |img: &[u8]| {
+            let d = probe(&MemSource(img.to_vec())).unwrap().details.build();
+            d.get("seeding").and_then(Value::as_bool)
+        };
+        img[0x10038..0x10040].copy_from_slice(&1u64.to_le_bytes());
+        assert_eq!(seeding(&img), None);
+        img[0x10038..0x10040].copy_from_slice(&0x1_0000_0001u64.to_le_bytes());
+        assert_eq!(seeding(&img), Some(true));
     }
 
     /// GRUB's environment block at 256 KiB: its variables, none, or no

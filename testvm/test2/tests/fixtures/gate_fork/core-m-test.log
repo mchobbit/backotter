@@ -1,0 +1,169 @@
+     Running unittests src/lib.rs (/bkoscratch/bko-audit/cache/target/rustic_core/debug/deps/rustic_core-9b7fc49fa90fba08)
+
+running 19 tests
+test backend::local_destination::bko::tests::selinux_label_never_removed ... ok
+test backend::osattrs::linux::tests::bcachefs_dir_options_inherited ... ok
+test backend::osattrs::linux::tests::fat_attrs_on_vfat ... ok
+test backend::osattrs::linux::tests::restore_leaves_casefolding_the_node_lacks ... ok
+test backend::osattrs::linux::tests::restore_leaves_fat_casefolding_quietly ... ok
+test backend::osattrs::linux::tests::restore_takes_off_fat_attrs_the_node_lacks ... ok
+test backend::osattrs::linux::tests::restore_takes_off_inherited_flags_on_btrfs ... ok
+test backend::osattrs::linux::tests::xfs_options_on_xfs ... ok
+test backend::osattrs::linux::tests::xfs_rtinherit_refused_alone ... ok
+test backend::osattrs::sparse::tests::btrfs_allocates_only_nocow ... ok
+test backend::osattrs::sparse::tests::has_holes_finds_holes ... ok
+test backend::osattrs::sparse::tests::has_holes_generic_seek_hole ... ok
+test backend::osattrs::sparse::tests::hidden_hole_in_preallocated_file ... ok
+test backend::osattrs::sparse::tests::hidden_holes_real_files ... ok
+test backend::osattrs::sparse::tests::hole_block_size_at_least_512 ... ok
+test backend::osattrs::sparse::tests::zfs_holes_left_alone ... ok
+test commands::restore::files_writer::tests::interleaved_writes_with_evictions ... ok
+test commands::restore::budget::tests::byte_budget_waits_and_gives_back ... ok
+test commands::restore::fresh::tests::target_fresh_with_a_mount_in_it ... ok
+
+running 1 test
+test commands::restore::prepare::tests::no_entry_after_put_back ... test backend::osattrs::sparse::seek::tests::hole_reader_real_random_layouts ... ok
+test commands::restore::prepare::tests::removal_and_put_back_errors_both_reported ... ok
+test commands::restore::prepare::tests::removal_leaves_the_links_directory_and_its_links ... ok
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 460 filtered out; finished in 0.50s
+
+
+successes:
+
+---- backend::local_destination::bko::tests::selinux_label_never_removed stdout ----
+can't set security.selinux in /mnt/bko-ram/bko-audit/mrun/.tmpvyZVdp
+
+---- backend::osattrs::linux::tests::fat_attrs_on_vfat stdout ----
+skipped: needs root, to mount a file system
+
+---- backend::osattrs::linux::tests::restore_leaves_casefolding_the_node_lacks stdout ----
+skipped: needs root, to mount a file system
+
+---- backend::osattrs::linux::tests::restore_leaves_fat_casefolding_quietly stdout ----
+skipped: needs root, to mount a file system
+
+---- backend::osattrs::linux::tests::restore_takes_off_fat_attrs_the_node_lacks stdout ----
+skipped: needs root, to mount a file system
+
+---- backend::osattrs::linux::tests::restore_takes_off_inherited_flags_on_btrfs stdout ----
+skipped: needs root, to mount a file system
+
+---- backend::osattrs::linux::tests::xfs_options_on_xfs stdout ----
+skipped: needs root, to mount a file system
+
+---- backend::osattrs::linux::tests::xfs_rtinherit_refused_alone stdout ----
+skipped: needs root, to mount a file system
+
+---- backend::osattrs::sparse::tests::btrfs_allocates_only_nocow stdout ----
+BKO_TEST_BTRFS_DIR not set
+
+---- backend::osattrs::sparse::tests::has_holes_generic_seek_hole stdout ----
+BKO_TEST_GENERIC_SEEK_HOLE_DIR not set
+
+---- backend::osattrs::sparse::tests::hidden_hole_in_preallocated_file stdout ----
+skipped: blocks*512 < size in /mnt/bko-ram/bko-audit/mrun (f_type Some(1021994)): 8184 blocks, 4194304 bytes
+
+---- backend::osattrs::sparse::tests::hidden_holes_real_files stdout ----
+no FIEMAP in /mnt/bko-ram/bko-audit/mrun/.tmpHDqFTR: Operation not supported (os error 95)
+no FIEMAP in /mnt/bko-ram/bko-audit/mrun/.tmpHDqFTR: Operation not supported (os error 95)
+
+---- backend::osattrs::sparse::tests::hole_block_size_at_least_512 stdout ----
+block size 4096
+
+---- backend::osattrs::sparse::tests::zfs_holes_left_alone stdout ----
+BKO_TEST_ZFS_DIR not set
+
+---- commands::restore::files_writer::tests::interleaved_writes_with_evictions stdout ----
+max_idle 1, 8 threads: 220 reopened
+max_idle 3, 16 threads: 103 reopened
+
+---- commands::restore::budget::tests::byte_budget_waits_and_gives_back stdout ----
+
+thread 'commands::restore::budget::tests::byte_budget_waits_and_gives_back' (2984728) panicked at crates/core/src/commands/restore/budget.rs:109:13:
+a write task panics, holding 7 bytes
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- commands::restore::fresh::tests::target_fresh_with_a_mount_in_it stdout ----
+not root: no mount
+
+successes:
+    backend::local_destination::bko::tests::selinux_label_never_removed
+    backend::osattrs::linux::tests::bcachefs_dir_options_inherited
+    backend::osattrs::linux::tests::fat_attrs_on_vfat
+    backend::osattrs::linux::tests::restore_leaves_casefolding_the_node_lacks
+    backend::osattrs::linux::tests::restore_leaves_fat_casefolding_quietly
+    backend::osattrs::linux::tests::restore_takes_off_fat_attrs_the_node_lacks
+    backend::osattrs::linux::tests::restore_takes_off_inherited_flags_on_btrfs
+    backend::osattrs::linux::tests::xfs_options_on_xfs
+    backend::osattrs::linux::tests::xfs_rtinherit_refused_alone
+    backend::osattrs::sparse::tests::btrfs_allocates_only_nocow
+    backend::osattrs::sparse::tests::has_holes_finds_holes
+    backend::osattrs::sparse::tests::has_holes_generic_seek_hole
+    backend::osattrs::sparse::tests::hidden_hole_in_preallocated_file
+    backend::osattrs::sparse::tests::hidden_holes_real_files
+    backend::osattrs::sparse::tests::hole_block_size_at_least_512
+    backend::osattrs::sparse::tests::zfs_holes_left_alone
+    commands::restore::budget::tests::byte_budget_waits_and_gives_back
+    commands::restore::files_writer::tests::interleaved_writes_with_evictions
+    commands::restore::fresh::tests::target_fresh_with_a_mount_in_it
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.04s
+
+     Running tests/integration.rs (/bkoscratch/bko-audit/cache/target/rustic_core/debug/deps/integration-fdd816494a0cb54e)
+
+running 12 tests
+test integration::prune::test_prune_parallel_and_backup ... ok
+test integration::restore::test_restore_delete_leaves_a_case_variant ... ok
+test integration::restore::test_restore_exact_flags_left_where_nothing_changes ... ok
+test integration::restore::test_restore_exact_flags_back_on_other_names ... ok
+test integration::restore::test_restore_exact_delete_link_group_in_the_way ... ok
+test integration::restore::test_restore_xfs_options ... ok
+test integration::restore::test_restore_xfs_options_destination ... ok
+test integration::restore::test_restore_xfs_options_stopped ... ok
+test integration::restore::test_restore_sparse ... ok
+
+successes:
+
+---- integration::prune::test_prune_parallel_and_backup stdout ----
+[crates/core/tests/integration/prune.rs:245:5] repo.check(check_opts) = Ok(
+    CheckResults(
+        [],
+    ),
+)
+
+---- integration::restore::test_restore_delete_leaves_a_case_variant stdout ----
+skipped: needs root, to mount a file system
+
+---- integration::restore::test_restore_exact_flags_left_where_nothing_changes stdout ----
+no immutable flag in /mnt/bko-ram/bko-audit/mrun/.tmpPTi0dr
+
+---- integration::restore::test_restore_exact_flags_back_on_other_names stdout ----
+no immutable flag in /mnt/bko-ram/bko-audit/mrun/.tmpdPXLrP
+
+---- integration::restore::test_restore_exact_delete_link_group_in_the_way stdout ----
+no immutable flag in /mnt/bko-ram/bko-audit/mrun/.tmp0yFrUL
+
+---- integration::restore::test_restore_xfs_options stdout ----
+skipped: needs root, to mount a file system
+
+---- integration::restore::test_restore_xfs_options_destination stdout ----
+skipped: needs root, to mount a file system
+
+---- integration::restore::test_restore_xfs_options_stopped stdout ----
+skipped: needs root, to mount a file system
+
+
+successes:
+    integration::prune::test_prune_parallel_and_backup
+    integration::restore::test_restore_delete_leaves_a_case_variant
+    integration::restore::test_restore_exact_delete_link_group_in_the_way
+    integration::restore::test_restore_exact_flags_back_on_other_names
+    integration::restore::test_restore_exact_flags_left_where_nothing_changes
+    integration::restore::test_restore_sparse
+    integration::restore::test_restore_xfs_options
+    integration::restore::test_restore_xfs_options_destination
+    integration::restore::test_restore_xfs_options_stopped
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.53s

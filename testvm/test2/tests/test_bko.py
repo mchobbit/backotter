@@ -834,7 +834,7 @@ class TestSweep(Base):
         run, sw = self.sweep_doc()
         self.assertFalse(sw["complete"])
         self.assertTrue(any(want in m for m in sw["missing"]), sw["missing"])
-        self.assertIsNone(runmod.last_sweep(self.w.mac))     # an incomplete sweep doesn't count
+        self.assertIsNone(runmod.last_sweep(self.w.mac).get("t"))     # an incomplete sweep doesn't count
         return sw
 
     def test_incomplete_for_each_stop_kind(self):
@@ -1045,7 +1045,7 @@ SRUN = f"t2s-{STAMP}"
 class SPC:
     def __init__(self, cell, status="due"):
         self.cell, self.status, self.rule, self.reasons = cell, status, "new", []
-        self.keys = {"chopin": H64("9")}
+        self.keys, self.own_host = {"chopin": H64("9")}, None
         self.res = {}
 
 
@@ -1318,7 +1318,7 @@ class TestFixes(Base):
         sw = runmod.read_json(os.path.join(self.w.mac, "runs", run, "sweep.json"))
         self.assertFalse(sw["complete"])
         self.assertTrue(any("holt:debian12" in m for m in sw["missing"]), sw["missing"])
-        self.assertIsNone(runmod.last_sweep(self.w.mac))
+        self.assertIsNone(runmod.last_sweep(self.w.mac).get("t"))
 
     def test_a_report_without_a_stop_but_an_unrun_cell_isnt_0(self):
         run, doc = self.crash("BkoTest2 rel4", {"holt": self.dies_after_plan("holt")})
@@ -1357,6 +1357,11 @@ class TestFixes(Base):
         seen = {}
 
         def holt(world, w_, ctx, shared, out):
+            # (Not while the main thread still starts the children: one it hadn't started is rightly left for the resume.)
+            t = time.time()
+            while {e[1] for e in self.runs_of()} < set(bko.PARALLEL) and time.time() - t < 20:
+                time.sleep(0.01)
+            seen["ran"] = sorted(e[1] for e in self.runs_of())
             signal.pthread_kill(main, signal.SIGINT)
             t = time.time()
             while not shared.guards.tripped() and time.time() - t < 5:
@@ -1372,6 +1377,7 @@ class TestFixes(Base):
         self.addCleanup(signal.signal, signal.SIGINT, old)
         before = signal.getsignal(signal.SIGINT)
         ex = self.conduct("BkoTest2 rel4")
+        self.assertEqual(seen.get("ran"), sorted(bko.PARALLEL))
         self.assertEqual(ex, 130)
         self.assertEqual(seen["tripped"], [bko.INTERRUPTED])
         self.assertEqual(seen["locks"], ALL_LOCKS)              # held while a child still ran

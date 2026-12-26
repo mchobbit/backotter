@@ -1,0 +1,26 @@
+{
+ "kind": "wrap",
+ "harness": "S4bbb",
+ "target": "bb.enospc",
+ "tool": "restic",
+ "budget_slot_min": 30,
+ "params": {
+  "tool": "restic",
+  "ops": [
+   "restore"
+  ],
+  "room_frac": [
+   0.02,
+   0.3
+  ],
+  "cases_n": 2
+ },
+ "expect": {
+  "kind": "fault",
+  "fault": "enospc",
+  "outcome": "silent-wrong",
+  "operation": "restore",
+  "program": "restic-bko"
+ },
+ "note": "\u00a710 S4b ENOSPC [bb]: restic-bko's restore exits 0 whatever the real one did; onto a target with too little room it fails, the wrapper says 0: rule 3, silent-wrong. Local proof: tests/test_og2_bbfault.py."
+}

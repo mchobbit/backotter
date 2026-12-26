@@ -79,6 +79,21 @@ class TestVerdict(unittest.TestCase):
         self.assertEqual(v, "HARNESS")
         self.assertEqual(check, "phase rebuild never ended; phase verify never ran (log ends: == rebuild)")
 
+    def test_ht1_libs_own_fail_for_it_is_the_same_harness(self):
+        # (ht_summary's since 2026-12-23, through ht1.sh's harness() or bs2-offline.sh's bad(): neither a
+        # check of load's that failed nor where the log ends.)
+        why = ("the run ended after 2 of its 4 phases (source backup rebuild verify), with no FAIL said: "
+               "a shell error in the rebuild phase (the run's log)")
+        want = T1.verdict_of(FALSE_REPORT, FALSE_TSV, FALSE_LOG)
+        for result in (f"RESULT: FAIL (1; harness: {why})", "RESULT: FAIL (1)"):
+            rep, log = (t.replace(SUMMARY + "RESULT: PASS", f"FAIL {why}\n{SUMMARY}{result}") for t in (FALSE_REPORT, FALSE_LOG))
+            self.assertIn("FAIL the run ended after 2", log)
+            self.assertEqual(T1.verdict_of(rep, FALSE_TSV, log), want)
+            self.assertEqual(T1.verdict_of(rep, FALSE_TSV)[1], "phase rebuild never ended; phase verify never ran (log ends: == rebuild)")
+            # (By its own words when the records show no gap.)
+            self.assertEqual(T1.verdict_of(rep + "== verify\n", PASS_TSV, log),
+                             ("HARNESS", "the run ended after N of its N phases", ["FAIL " + why]))
+
     def test_a_real_pass(self):
         self.assertEqual(T1.verdict_of(PASS_REPORT, PASS_TSV, PASS_REPORT), ("PASS", None, []))
 

@@ -12,8 +12,8 @@
 # stick/add-ssh-key.sh), a 40 GiB NVMe disk (serial BKOANDUTEST), a USB
 # drive (ext4, label BKOANDUDRIVE) holding the ISO, OVMF's variables, keys,
 # console logs.  The firmware is OVMF's Secure Boot build with an empty
-# store, so Secure Boot is off but supported, as on the Thinkpad.  8 GiB of
-# RAM, as the Thinkpad has (the installer sizes swap from it).  Two boots:
+# store, so Secure Boot is off but supported, as on the A100.  8 GiB of
+# RAM, as the A100 has (the installer sizes swap from it).  Two boots:
 #
 #   rescue    the stick, the blank disk and the drive: anduinos-bootstrap.sh
 #   anduinos  the disk alone, from NVRAM: SSH as root with the fixed host

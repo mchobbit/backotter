@@ -1,0 +1,654 @@
+{
+ "format": "bko-holt",
+ "schema": 1,
+ "privileged": true,
+ "os": {
+  "id": "neon",
+  "version_id": "24.04",
+  "version_codename": "noble",
+  "pretty_name": "KDE neon User Edition",
+  "debian_version": "trixie/sid",
+  "kernel_release": "7.0.0-38-generic",
+  "kernel_version": "#38~24.04.4-Ubuntu SMP PREEMPT_DYNAMIC Mon Sep 14 16:37:11 UTC 2",
+  "architecture": "x86_64",
+  "machine": "x86_64"
+ },
+ "firmware": {
+  "mode": "uefi",
+  "platform_size": 64,
+  "efi_arch": "x64",
+  "secure_boot": false,
+  "setup_mode": false,
+  "efivars_readable": true
+ },
+ "storage": {
+  "disks": [
+   {
+    "name": "nvme0n1",
+    "kind": "disk",
+    "size_bytes": 512110190592,
+    "logical_sector_size": 512,
+    "physical_sector_size": 512,
+    "model": "NVME DISK",
+    "serial": null,
+    "wwid": null,
+    "partition_table": {
+     "type": "gpt",
+     "sector_size": 512,
+     "disk_guid": "4e8a27ad-5fb1-46bf-919a-72d1fd556881",
+     "revision": "1.0",
+     "header_size": 92,
+     "first_usable_lba": 2048,
+     "last_usable_lba": 1000215182,
+     "entries_lba": 2,
+     "entry_count": 128,
+     "entry_size": 128,
+     "primary_header_ok": true,
+     "backup_header": "ok",
+     "backup_lba": 1000215215,
+     "backup_at_end": true
+    },
+    "partitions": [
+     {
+      "name": "nvme0n1p1",
+      "number": 1,
+      "start_lba": 2048,
+      "sectors": 614400,
+      "size_bytes": 314572800,
+      "type": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+      "uuid": "6b6183ae-4ed0-496f-8d04-a490577922aa",
+      "partlabel": "",
+      "content": {
+       "type": "vfat",
+       "usage": "filesystem",
+       "uuid": "2AFB-E884",
+       "label": "EFI",
+       "version": "FAT32",
+       "fat_bits": 32,
+       "bytes_per_sector": 512,
+       "sectors_per_cluster": 8,
+       "cluster_size": 4096,
+       "reserved_sectors": 32,
+       "fats": 2,
+       "fat_sectors": 600,
+       "total_sectors": 614400,
+       "size_bytes": 314572800,
+       "clusters": 76646,
+       "hidden_sectors": 2048,
+       "media": "0xf8",
+       "oem_name": "mkfs.fat",
+       "root_cluster": 2,
+       "fsinfo_sector": 1,
+       "backup_boot_sector": 6,
+       "boot_sector_label": "EFI"
+      },
+      "mounted_at": [
+       "/boot/efi"
+      ]
+     },
+     {
+      "name": "nvme0n1p2",
+      "number": 2,
+      "start_lba": 616448,
+      "sectors": 995403776,
+      "size_bytes": 509646733312,
+      "type": "0fc63daf-8483-4772-8e79-3d69d8477de4",
+      "uuid": "c24fde86-6d0b-401f-a022-1b226cd74c77",
+      "partlabel": "",
+      "content": {
+       "type": "ext4",
+       "usage": "filesystem",
+       "uuid": "3c89faac-7096-4062-8443-05b69de2511b",
+       "label": null,
+       "version": "1.0",
+       "block_size": 4096,
+       "blocks": 124425472,
+       "size_bytes": 509646733312,
+       "free_blocks": 120210492,
+       "reserved_blocks": 6221273,
+       "inodes": 31113216,
+       "free_inodes": 30875591,
+       "inode_size": 256,
+       "inodes_per_group": 8192,
+       "blocks_per_group": 32768,
+       "first_data_block": 0,
+       "revision": 1,
+       "features": [
+        "has_journal",
+        "ext_attr",
+        "resize_inode",
+        "dir_index",
+        "orphan_file",
+        "filetype",
+        "needs_recovery",
+        "extent",
+        "64bit",
+        "flex_bg",
+        "metadata_csum_seed",
+        "sparse_super",
+        "large_file",
+        "huge_file",
+        "dir_nlink",
+        "extra_isize",
+        "metadata_csum",
+        "orphan_present"
+       ],
+       "state": "clean",
+       "has_errors": false,
+       "errors_behavior": "continue",
+       "creator_os": "Linux",
+       "reserved_gdt_blocks": 1024,
+       "default_hash": "half_md4",
+       "hash_seed": "8c42da41-177b-4f4c-bb03-c55fd531a570",
+       "mkfs_time": 1797366447,
+       "last_mounted_on": "/",
+       "flex_bg_size": 16,
+       "descriptor_size": 64,
+       "min_extra_isize": 32,
+       "want_extra_isize": 32,
+       "journal_inode": 8
+      },
+      "mounted_at": [
+       "/"
+      ]
+     },
+     {
+      "name": "nvme0n1p3",
+      "number": 3,
+      "start_lba": 996020224,
+      "sectors": 4194304,
+      "size_bytes": 2147483648,
+      "type": "0fc63daf-8483-4772-8e79-3d69d8477de4",
+      "uuid": "de0ad3c7-66a6-4c25-8bf5-cfe5491dcc88",
+      "partlabel": "debian",
+      "content": {
+       "type": "ext4",
+       "usage": "filesystem",
+       "uuid": "7c963e60-a9e9-4688-9250-23110ccd5571",
+       "label": "debian_root",
+       "version": "1.0",
+       "block_size": 4096,
+       "blocks": 524288,
+       "size_bytes": 2147483648,
+       "free_blocks": 498001,
+       "reserved_blocks": 26214,
+       "inodes": 131072,
+       "free_inodes": 131057,
+       "inode_size": 256,
+       "inodes_per_group": 8192,
+       "blocks_per_group": 32768,
+       "first_data_block": 0,
+       "revision": 1,
+       "features": [
+        "has_journal",
+        "ext_attr",
+        "resize_inode",
+        "dir_index",
+        "orphan_file",
+        "filetype",
+        "extent",
+        "64bit",
+        "flex_bg",
+        "metadata_csum_seed",
+        "sparse_super",
+        "large_file",
+        "huge_file",
+        "dir_nlink",
+        "extra_isize",
+        "metadata_csum"
+       ],
+       "state": "clean",
+       "has_errors": false,
+       "errors_behavior": "continue",
+       "creator_os": "Linux",
+       "reserved_gdt_blocks": 255,
+       "default_hash": "half_md4",
+       "hash_seed": "f11b0b6b-bfb0-40fe-a130-8db94f1a9c5c",
+       "mkfs_time": 1797366592,
+       "last_mounted_on": "/tmp/tmp.DeccBY57ha",
+       "flex_bg_size": 16,
+       "descriptor_size": 64,
+       "min_extra_isize": 32,
+       "want_extra_isize": 32,
+       "journal_inode": 8
+      },
+      "mounted_at": [
+       "/mnt/debian"
+      ]
+     }
+    ],
+    "boot_code": {
+     "kind": "none",
+     "first_bytes": "00000000000000000000000000000000",
+     "post_mbr_gap": {
+      "sectors": 2047,
+      "nonzero_sectors_in_first_mib": 2
+     }
+    },
+    "content": null,
+    "mounted_at": []
+   }
+  ],
+  "md_arrays": [],
+  "dm_devices": [],
+  "lvm": {
+   "volume_groups": []
+  },
+  "zfs": {
+   "pools_from_labels": [],
+   "zpool_cache": null,
+   "tools": null
+  },
+  "btrfs": [],
+  "xfs_external_logs": [],
+  "mounts": [
+   {
+    "target": "/",
+    "source": "/dev/nvme0n1p2",
+    "fstype": "ext4",
+    "devno": "259:2",
+    "device": "nvme0n1p2",
+    "root": "/",
+    "options": "rw,relatime",
+    "super_options": "rw",
+    "size_bytes": 500496900096,
+    "used_bytes": 8282107904,
+    "available_bytes": 466715680768
+   },
+   {
+    "target": "/boot/efi",
+    "source": "/dev/nvme0n1p1",
+    "fstype": "vfat",
+    "devno": "259:1",
+    "device": "nvme0n1p1",
+    "root": "/",
+    "options": "rw,relatime",
+    "super_options": "rw,fmask=0022,dmask=0022,codepage=437,iocharset=iso8859-1,shortname=mixed,errors=remount-ro",
+    "size_bytes": 313942016,
+    "used_bytes": 11182080,
+    "available_bytes": 302759936
+   },
+   {
+    "target": "/mnt/bs1-backup",
+    "source": "/dev/sda4",
+    "fstype": "ext4",
+    "devno": "8:4",
+    "device": null,
+    "root": "/",
+    "options": "rw,relatime",
+    "super_options": "rw",
+    "size_bytes": 106343243776,
+    "used_bytes": 13585854464,
+    "available_bytes": 92740612096
+   },
+   {
+    "target": "/mnt/debian",
+    "source": "/dev/nvme0n1p3",
+    "fstype": "ext4",
+    "devno": "259:3",
+    "device": "nvme0n1p3",
+    "root": "/",
+    "options": "ro,relatime",
+    "super_options": "ro",
+    "size_bytes": 2040373248,
+    "used_bytes": 561152,
+    "available_bytes": 1915662336
+   }
+  ],
+  "backup_sources": [
+   {
+    "path": "/",
+    "from": "/",
+    "device": "nvme0n1p2",
+    "fstype": "ext4",
+    "source": "/dev/nvme0n1p2",
+    "subvol": null
+   },
+   {
+    "path": "/boot/efi",
+    "from": "/boot/efi",
+    "device": "nvme0n1p1",
+    "fstype": "vfat",
+    "source": "/dev/nvme0n1p1",
+    "subvol": null
+   },
+   {
+    "path": "/mnt/debian",
+    "from": "/mnt/debian",
+    "device": "nvme0n1p3",
+    "fstype": "ext4",
+    "source": "/dev/nvme0n1p3",
+    "subvol": null
+   }
+  ],
+  "swaps": [
+   {
+    "file": "/swapfile",
+    "type": "file",
+    "size_bytes": 536866816,
+    "used_bytes": 0,
+    "priority": -1,
+    "device": null
+   }
+  ],
+  "fstab": [
+   {
+    "spec": "UUID=3c89faac-7096-4062-8443-05b69de2511b",
+    "file": "/",
+    "type": "ext4",
+    "options": "defaults",
+    "freq": 0,
+    "passno": 1,
+    "resolves_to": "nvme0n1p2"
+   },
+   {
+    "spec": "UUID=2AFB-E884",
+    "file": "/boot/efi",
+    "type": "vfat",
+    "options": "defaults",
+    "freq": 0,
+    "passno": 2,
+    "resolves_to": "nvme0n1p1"
+   },
+   {
+    "spec": "/swapfile",
+    "file": "swap",
+    "type": "swap",
+    "options": "defaults",
+    "freq": 0,
+    "passno": 0,
+    "resolves_to": null
+   }
+  ],
+  "crypttab": [],
+  "mdadm_conf": null,
+  "sys_tz_minuteswest": 0
+ },
+ "boot": {
+  "loader": {
+   "name": "grub",
+   "firmware": "uefi",
+   "via_shim": true,
+   "package": "grub-efi-amd64-signed",
+   "shim_package": "shim-signed",
+   "evidence": [
+    "firmware booted \\EFI\\debian\\shimx64.efi",
+    "shim's MOK variables are set",
+    "package grub-efi-amd64-signed is installed"
+   ]
+  },
+  "efi": {
+   "boot_current": "0030",
+   "boot_next": null,
+   "boot_order": [
+    "0030",
+    "002D"
+   ],
+   "timeout_seconds": 1,
+   "entries": [
+    {
+     "number": "002D",
+     "load_option_hex": "010000005e004b004400450020006e0065006f006e00200055007300650072002000450064006900740069006f006e00000004012a000100000000080000000000000060090000000000ae83616bd04e6f498d04a490577922aa0202040430005c004500460049005c006e0065006f006e005c007300680069006d007800360034002e0065006600690000007fff0400",
+     "description": "KDE neon User Edition",
+     "active": true,
+     "hidden": false,
+     "category": "boot",
+     "in_boot_order": 1,
+     "device_path": [
+      "HD(1,GPT,6b6183ae-4ed0-496f-8d04-a490577922aa,0x800,0x96000)/File(\\EFI\\neon\\shimx64.efi)"
+     ],
+     "partition": {
+      "number": 1,
+      "table": "gpt",
+      "uuid": "6b6183ae-4ed0-496f-8d04-a490577922aa",
+      "start_lba": 2048,
+      "sectors": 614400,
+      "device": "nvme0n1p1"
+     },
+     "file": "\\EFI\\neon\\shimx64.efi",
+     "optional_data_bytes": 0
+    },
+    {
+     "number": "0030",
+     "load_option_hex": "010000006200640065006200690061006e00000004012a000100000000080000000000000060090000000000ae83616bd04e6f498d04a490577922aa0202040434005c004500460049005c00640065006200690061006e005c007300680069006d007800360034002e0065006600690000007fff0400",
+     "description": "debian",
+     "active": true,
+     "hidden": false,
+     "category": "boot",
+     "in_boot_order": 0,
+     "device_path": [
+      "HD(1,GPT,6b6183ae-4ed0-496f-8d04-a490577922aa,0x800,0x96000)/File(\\EFI\\debian\\shimx64.efi)"
+     ],
+     "partition": {
+      "number": 1,
+      "table": "gpt",
+      "uuid": "6b6183ae-4ed0-496f-8d04-a490577922aa",
+      "start_lba": 2048,
+      "sectors": 614400,
+      "device": "nvme0n1p1"
+     },
+     "file": "\\EFI\\debian\\shimx64.efi",
+     "optional_data_bytes": 0
+    }
+   ],
+   "loader_interface": {
+    "loader_info": null,
+    "loader_device_partuuid": null,
+    "loader_image_identifier": null,
+    "loader_entry_selected": null,
+    "loader_entry_default": null,
+    "stub_info": null,
+    "loader_system_token": true
+   },
+   "shim_variables": [
+    "MokListRT",
+    "MokListTrustedRT",
+    "MokListXRT",
+    "SbatLevelRT"
+   ]
+  },
+  "esps": [
+   {
+    "device": "nvme0n1p1",
+    "mounted_at": "/boot/efi",
+    "contents": {
+     "files": [
+      {
+       "path": "EFI/BOOT/BOOTX64.EFI",
+       "size": 966664,
+       "same_as": "EFI/neon/shimx64.efi"
+      },
+      {
+       "path": "EFI/BOOT/fbx64.efi",
+       "size": 88344
+      },
+      {
+       "path": "EFI/BOOT/mmx64.efi",
+       "size": 856280,
+       "same_as": "EFI/neon/mmx64.efi"
+      },
+      {
+       "path": "EFI/debian/BOOTX64.CSV",
+       "size": 108
+      },
+      {
+       "path": "EFI/debian/fbx64.efi",
+       "size": 118832
+      },
+      {
+       "path": "EFI/debian/grub.cfg",
+       "size": 117
+      },
+      {
+       "path": "EFI/debian/grubx64.efi",
+       "size": 2684352
+      },
+      {
+       "path": "EFI/debian/mmx64.efi",
+       "size": 873904
+      },
+      {
+       "path": "EFI/debian/shimx64.efi",
+       "size": 1036152
+      },
+      {
+       "path": "EFI/neon/BOOTX64.CSV",
+       "size": 168
+      },
+      {
+       "path": "EFI/neon/grub.cfg",
+       "size": 117
+      },
+      {
+       "path": "EFI/neon/grubx64.efi",
+       "size": 2660232
+      },
+      {
+       "path": "EFI/neon/mmx64.efi",
+       "size": 856280,
+       "same_as": "EFI/BOOT/mmx64.efi"
+      },
+      {
+       "path": "EFI/neon/shimx64.efi",
+       "size": 966664,
+       "same_as": "EFI/BOOT/BOOTX64.EFI"
+      },
+      {
+       "path": "EFI/ubuntu/grub.cfg",
+       "size": 117
+      }
+     ],
+     "debian_grub_stub": {
+      "search_uuids": [
+       "7c963e60-a9e9-4688-9250-23110ccd5571"
+      ],
+      "prefix": "($root)/boot/grub",
+      "configfile": "$prefix/grub.cfg"
+     }
+    }
+   }
+  ],
+  "grub": {
+   "dir": "/boot/grub",
+   "installed_platforms": [
+    "x86_64-efi"
+   ],
+   "grub_cfg": {
+    "entries": [
+     "KDE neon User Edition GNU/Linux",
+     "Advanced options for KDE neon User Edition GNU/Linux>KDE neon User Edition GNU/Linux, with Linux 7.0.0-38-generic",
+     "Advanced options for KDE neon User Edition GNU/Linux>KDE neon User Edition GNU/Linux, with Linux 7.0.0-38-generic (recovery mode)",
+     "Memory test (memtest86+x64.efi)",
+     "Memory test (memtest86+x64.efi, serial console)",
+     "UEFI Firmware Settings"
+    ],
+    "search_uuids": [
+     "3c89faac-7096-4062-8443-05b69de2511b"
+    ],
+    "modules": [
+     "all_video",
+     "efi_gop",
+     "efi_uga",
+     "ieee1275_fb",
+     "vbe",
+     "vga",
+     "video_bochs",
+     "video_cirrus",
+     "part_gpt",
+     "ext2",
+     "gfxterm",
+     "gfxmenu",
+     "png",
+     "gzio",
+     "bli"
+    ],
+    "default_linux": "/boot/vmlinuz-7.0.0-38-generic root=UUID=3c89faac-7096-4062-8443-05b69de2511b ro quiet splash $vt_handoff",
+    "default_initrd": "/boot/initrd.img-7.0.0-38-generic",
+    "lang": null
+   },
+   "grubenv": {},
+   "default_grub": {
+    "GRUB_DEFAULT": "0",
+    "GRUB_TIMEOUT_STYLE": "hidden",
+    "GRUB_TIMEOUT": "0",
+    "GRUB_DISTRIBUTOR": "KDE neon User Edition",
+    "GRUB_CMDLINE_LINUX_DEFAULT": "quiet splash",
+    "GRUB_CMDLINE_LINUX": "",
+    "GRUB_THEME": "/boot/grub/themes/breeze/theme.txt"
+   },
+   "debconf": {
+    "grub-pc/install_devices": "",
+    "grub2/enable_os_prober": "false",
+    "grub2/linux_cmdline": "",
+    "grub2/linux_cmdline_default": "quiet splash"
+   }
+  },
+  "systemd_boot": null,
+  "kernels": {
+   "installed": [
+    {
+     "version": "7.0.0-38-generic",
+     "vmlinuz_bytes": 17029512,
+     "initrd_bytes": 87296076,
+     "config": true,
+     "running": true,
+     "modules_installed": true
+    }
+   ],
+   "symlinks": {
+    "/boot/vmlinuz": "vmlinuz-7.0.0-38-generic"
+   }
+  },
+  "cmdline": {
+   "raw": "BOOT_IMAGE=/boot/vmlinuz-7.0.0-38-generic root=UUID=3c89faac-7096-4062-8443-05b69de2511b ro quiet splash vt.handoff=7",
+   "words": [
+    "BOOT_IMAGE=/boot/vmlinuz-7.0.0-38-generic",
+    "root=UUID=3c89faac-7096-4062-8443-05b69de2511b",
+    "ro",
+    "quiet",
+    "splash",
+    "vt.handoff=7\n"
+   ],
+   "storage": {
+    "BOOT_IMAGE": "/boot/vmlinuz-7.0.0-38-generic",
+    "root": "UUID=3c89faac-7096-4062-8443-05b69de2511b",
+    "ro": ""
+   }
+  },
+  "kernel_cmdline_file": null,
+  "initramfs": {
+   "generator": "initramfs-tools",
+   "modules": "most",
+   "compress": "zstd",
+   "resume": null,
+   "crypttab_in_initramfs": true
+  },
+  "packages": {
+   "grub-pc": "2.12-1ubuntu7.3",
+   "grub-pc-bin": "2.12-1ubuntu7.3",
+   "grub-efi-amd64-bin": "2.12-1ubuntu7.3",
+   "grub-efi-amd64-signed": "1.202.5+2.12-1ubuntu7.3",
+   "grub-efi-ia32-bin": "2.12-1ubuntu7.3",
+   "grub2-common": "2.12-1ubuntu7.3",
+   "grub-common": "2.12-1ubuntu7.3",
+   "shim-signed": "1.58+15.8-0ubuntu1",
+   "mokutil": "0.6.0-2build3",
+   "efibootmgr": "18-1build2",
+   "os-prober": "1.81ubuntu4",
+   "initramfs-tools": "0.142ubuntu25.8",
+   "lvm2": "2.03.16-3ubuntu3.2",
+   "thin-provisioning-tools": "0.9.0-2ubuntu5.1",
+   "cryptsetup": "2:2.7.0-1ubuntu4.2",
+   "cryptsetup-initramfs": "2:2.7.0-1ubuntu4.2",
+   "cryptsetup-bin": "2:2.7.0-1ubuntu4.2",
+   "e2fsprogs": "1.47.0-2.4~exp1ubuntu4.1",
+   "dosfstools": "4.2-1.1build1",
+   "ntfs-3g": "1:2022.10.3-1.2ubuntu3.2",
+   "jfsutils": "1.1.15-5build4",
+   "linux-base": "4.5ubuntu9+24.04.2"
+  }
+ },
+ "host": {
+  "hostname": "neon"
+ }
+}

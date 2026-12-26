@@ -1,0 +1,30 @@
+#!/bin/sh
+# OG2-PLANT: S3 [bb] OmniOS ACL (docs/design/ottergrind2.md §10).  og2 prove copies this to
+# JOB/plant/s3-omnios-acl.wrap with restic-bko's absolute path in place of the slot below;
+# og2lib/guestrt.py makes it over for the guest, running /root/og2/restic-bko.real there.  It runs
+# the real restic-bko; after a restore (`restore SNAP --target DEST`) it removes ACL entry 0 of
+# the first file (sorted) in DEST that has a named-user entry (/usr/bin/chmod A0-), the planted
+# wrong thing.  Never a change to a fork, its tree or binary.
+@OG2_REAL@ "$@" || exit $?
+restore=0 target="" prev="" last=""
+for a in "$@"; do
+    [ "$a" = restore ] && restore=1
+    [ "$prev" = --target ] && target=$a
+    case $a in --target=*) target=${a#--target=} ;; esac
+    prev=$a last=$a
+done
+[ "$restore" = 1 ] || exit 0
+[ -n "$target" ] || target=$last
+fake=$target.og2-fake.list            # og2's unit tests: their stand-in filesystem is a listing
+if [ -f "$fake" ]; then
+    LC_ALL=C awk '/^P / { file = 0 } /^S regular/ { file = 1 }
+         !done && file && /^A user:/ { done = 1; next } { print }' "$fake" >"$fake.new" && mv "$fake.new" "$fake"
+    exit 0
+fi
+find "$target" -type f | LC_ALL=C sort | while IFS= read -r f; do
+    if /usr/bin/ls -dV "$f" 2>/dev/null | tail -n +2 | grep -q '^ *user:'; then
+        /usr/bin/chmod A0- "$f"
+        break
+    fi
+done
+exit 0

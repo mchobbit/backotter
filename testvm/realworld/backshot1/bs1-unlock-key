@@ -60,6 +60,18 @@
 #   it; fetched when cryptsetup can't tell), and removes the key.  Both
 #   always exit 0.
 #
+#   unlock-key --dracut-done (family R: dracut without systemd, whose crypt
+#   module read the key itself, from the drive rd.luks.key= on GRUB's
+#   command line names; BackShot1's dracut module's pre-mount hook, once
+#   every volume the initramfs opens is open): for each of the record's R
+#   volumes, marks NAME drive when it is open, dracut's probe found the key
+#   on the drive (DRACUT_KEYS, /tmp/luks.keys: probe-keydev writes it only
+#   then) and that key, read again from the drive without waiting, opens the
+#   volume; typed when it isn't open, the probe found no key, or the key
+#   doesn't fit (cryptroot-ask then asked); fetched when cryptsetup can't
+#   tell.  A drive plugged in only after dracut gave up waiting (its
+#   rd.luks.key.tout) may still read as drive.  Always exits 0.
+#
 # Each use adds "NAME drive" or "NAME typed" to /run/backshot1-unlock,
 # which the initramfs hands on to the booted system (family Z: ZFSBootMenu's
 # boot-sel.d hook puts it on the booted kernel's command line, bs1.zbm=);
@@ -79,6 +91,7 @@ MARK=$R/run/backshot1-unlock
 MNT=$R/run/backshot1-keydev
 NODRIVE=$R/run/backshot1-nodrive
 KEYS_D=$R/run/cryptsetup-keys.d
+DRACUT_KEYS=$R/tmp/luks.keys
 
 mark() { mkdir -p "${MARK%/*}" 2>/dev/null; echo "$1 $2" >>"$MARK"; }
 # The drive's device is there (in a test, a file stands in for it).
@@ -137,6 +150,7 @@ umask 077
 mode=keyscript
 case ${1:-} in
 --to) mode=to ;; --zfs) mode=zfs ;; --keystore) mode=keystore ;; --keystore-done) mode=keystore-done ;;
+--dracut-done) mode=dracut-done ;;
 --booster-fifos) mode=booster-fifos ;; --booster) mode=booster ;; --booster-run) mode=booster-run ;;
 esac
 
@@ -308,6 +322,37 @@ if [ $mode = keystore ] || [ $mode = keystore-done ]; then
         rm -f "$f"
     done
     rmdir "$KEYS_D" 2>/dev/null
+    exit 0
+fi
+
+if [ $mode = dracut-done ]; then
+    for v in $volumes; do
+        [ "${v##*:}" = R ] || continue
+        n=${v%%:*} u=${v#*:}; u=${u%%:*}
+        if ! present "$R/dev/mapper/$n"; then mark "$n" typed; continue; fi
+        if [ ! -s "$DRACUT_KEYS" ]; then
+            echo "BackShot1: dracut found no key on the backup drive for $n; it was asked for" >&2
+            mark "$n" typed
+            continue
+        fi
+        tmp=$R/run/backshot1-key.$$
+        wait=0
+        if fetch "$tmp"; then
+            # Exit 2 is "no key slot opened": the drive's key didn't fit, so
+            # cryptroot-ask asked.
+            cryptsetup open --test-passphrase --key-file "$tmp" "$R/dev/disk/by-uuid/$u" >/dev/null 2>&1
+            rc=$?
+            if [ $rc -eq 0 ]; then mark "$n" drive
+            elif [ $rc -eq 2 ]; then
+                echo "BackShot1: the drive's key doesn't open $n; it was asked for" >&2
+                mark "$n" typed
+            else mark "$n" fetched
+            fi
+        else
+            mark "$n" fetched
+        fi
+        rm -f "$tmp"
+    done
     exit 0
 fi
 

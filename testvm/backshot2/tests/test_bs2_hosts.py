@@ -7,6 +7,7 @@ queue's slot cap.  Nothing here reaches a host (held() is stood in for):
 """
 
 import contextlib
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -158,6 +159,58 @@ class GuixSources(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("BS2_HOLT", None)
             self.assertNotIn("BS2_HOLT", B.reuse_env())
+
+    def test_planner_passed_on(self):
+        """BS2_PLANNER reaches every host command as BS2_HOLT does (bs2a-20261216-0516: set on
+        the Mac only, chopin's tier 0 planned with bin/'s old bs2_plan): tier 0's light(), root()'s
+        cmp-run.sh and sudo -E, a tier 1 by hand, the queue's start."""
+        env = {"BS2_PLANNER": "/home/m/backotter-work/p/bs2_plan", "BS2_HOLT": "/h/bko-holt"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(B.HOSTS_TABLE, "job_slice", lambda h: None):
+            self.assertIn("BS2_PLANNER=/home/m/backotter-work/p/bs2_plan ", B.reuse_env())
+            for cmd in (B.light("chopin", f"{B.HOST_BS2} tier0 deepin25 2 --run r-t0", "bs2:r:tier0"),
+                        B.root(f"{B.HOST_BS2} tier0-cases x.case --run r"), B.reserve_tier1("/x.case")):
+                self.assertIn("BS2_PLANNER=/home/m/backotter-work/p/bs2_plan ", cmd)
+                self.assertIn("sudo -E", cmd)
+        with mock.patch.dict(os.environ, {}):
+            os.environ.pop("BS2_PLANNER", None)
+            self.assertNotIn("BS2_PLANNER", B.reuse_env())
+
+    def test_holt_bin_passed_on(self):
+        """HT_HOLT_BIN (a holt-bin set on the hosts) reaches every host command as BS2_PLANNER
+        does: tier 0's light() (draws, sweeps), root()'s cmp-run.sh and sudo -E, a tier 1 by
+        hand (replay); the queue's start takes reuse_env() too.  On the host, bs2-host bins()
+        keys a BSD source's rows to that set's PLATFORM/bko-holt."""
+        s = "/bkoscratch/test2/holt-bin/90641d8a"
+        with mock.patch.dict(os.environ, {"HT_HOLT_BIN": s}), mock.patch.object(B.HOSTS_TABLE, "job_slice", lambda h: None):
+            self.assertIn(f"HT_HOLT_BIN={s} ", B.reuse_env())
+            for cmd in (B.light("chopin", f"{B.HOST_BS2} tier0 freebsd15 2 --run r-t0", "bs2:r:tier0"),
+                        B.root(f"{B.HOST_BS2} tier0-cases x.case --run r"), B.reserve_tier1("/x.case")):
+                self.assertIn(f"HT_HOLT_BIN={s} ", cmd)
+                self.assertIn("sudo -E", cmd)
+        with mock.patch.dict(os.environ, {}):
+            os.environ.pop("HT_HOLT_BIN", None)
+            self.assertNotIn("HT_HOLT_BIN", B.reuse_env())
+        H = load_host()
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(f"{d}/freebsd")
+            with open(f"{d}/freebsd/bko-holt", "wb") as f:
+                f.write(b"a holt-bin set's bko-holt")
+            with mock.patch.dict(os.environ, {"HT_HOLT_BIN": d}):
+                b = H.bins("freebsd15")
+                self.assertIsNone(H.holt_for("freebsd15"))   # ht1-bsd.sh picks HT_HOLT_BIN's itself
+            self.assertEqual(b["freebsd/bko-holt"], "sha256:" + hashlib.sha256(b"a holt-bin set's bko-holt").hexdigest())
+
+    def test_ssd_floor_passed_on(self):
+        """SSD_FLOOR_GIB (bs2's ssd_floor()) reaches the hosts' commands as BS2_PLANNER does, so the
+        cmp-run.sh that admits a case's --reserve-ssd (bs2-host queue's, lane's) keeps the plan's floor."""
+        with mock.patch.dict(os.environ, {"SSD_FLOOR_GIB": "15"}), \
+             mock.patch.object(B.HOSTS_TABLE, "job_slice", lambda h: None):
+            self.assertIn("SSD_FLOOR_GIB=15 ", B.reuse_env())
+            self.assertIn(f"SSD_FLOOR_GIB=15 {B.HOST_BS2} lane /x.case -- ./cmp-run.sh", B.reserve_tier1("/x.case"))
+            self.assertIn("SSD_FLOOR_GIB=15 ", B.root(f"{B.HOST_BS2} tier0-cases x.case --run r"))
+        with mock.patch.dict(os.environ, {}):
+            os.environ.pop("SSD_FLOOR_GIB", None)
+            self.assertNotIn("SSD_FLOOR_GIB", B.reuse_env())
 
     def test_tree_name(self):
         self.assertEqual(B.WT, os.environ.get("BS2_WT") or "bs2-wt")

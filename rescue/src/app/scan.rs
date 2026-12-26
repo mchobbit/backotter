@@ -27,8 +27,11 @@
 //! snapshot newer than it is unchecked; with no README.txt every one; with
 //! no usable ID the newest).  Nothing there is moved, tagged or written.
 //!
-//! No program (an image from before it) or a scan that fails: nothing is
-//! listed, and typing is all there is, as before.  The scan is Linux's.
+//! No program (an image from before it): nothing is listed, and typing is
+//! all there is, as before.  A scan that fails lists nothing too, but Type
+//! a location says so and why, and < Look again > scans once more; the
+//! same with nothing found, when the scan names filesystems it couldn't
+//! look in (its `skipped`).  The scan is Linux's.
 //!
 //! A typed address may name a machine's folder in a store
 //! (`.../backotter/machines/ID`, as README.txt and the store's own
@@ -111,7 +114,30 @@ pub struct Store {
     pub top: String,
     /// Its disk as people tell disks apart: "WD Elements 25A3, 4.00 TB".
     pub disk: String,
+    /// The file system's label and type, and its disk's serial, as lsblk
+    /// gives them: what a machine's drive (drive.rs) is looked for by when
+    /// its UUID can't be.
+    pub label: Option<String>,
+    pub fstype: Option<String>,
+    pub serial: Option<String>,
+    /// The file system's UUID, as lsblk gives it: what a machine's drive
+    /// is found by (drive.rs).  None from a bko-store before 2026-12-22.
+    pub uuid: Option<String>,
+    /// Its mount is read-only: the scan's own (`mounted_here`), or another
+    /// that mountinfo says is.  A mount someone made read-write (from the
+    /// shell) isn't, and the drive's screens don't say it is unchanged.
+    pub read_only: bool,
     pub machines: Vec<Found>,
+}
+
+/// A file system the scan couldn't read read-only (its `skipped`): its
+/// mount failed (a type or option the kernel refuses, an XFS copy whose
+/// UUID is mounted already), or it is a btrfs copy of another device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Skipped {
+    pub device: String,
+    pub uuid: Option<String>,
+    pub why: Option<String>,
 }
 
 impl Store {
@@ -128,18 +154,46 @@ fn path_ok(p: &str) -> bool {
     p.starts_with('/') && !p.chars().any(char::is_control)
 }
 
-/// `bko-store scan --json`.
+/// The variable the Linux console sets for each bko-rescue it starts: its
+/// own folder for the scan's mounts, `/run/bko-store/<tty>` (rescue-tui.md,
+/// "What RT13 built").  tty1 and the serial console each run a bko-rescue;
+/// with one folder between them, one's scan or release would unmount what
+/// the other reads or kept.
+pub const BASE_VAR: &str = "BKO_STORE_BASE";
+/// Where every scan's folder is (bko-store's SCAN_ROOT).
+const BASE_ROOT: &str = "/run/bko-store/";
+
+/// `--base DIR` for BASE, when it is a folder of its own in /run/bko-store
+/// (one name, no control characters, not `.` or `..`); else nothing, and
+/// bko-store's default, /run/bko-store.
+fn base_args(base: Option<&str>) -> Vec<std::ffi::OsString> {
+    match base.and_then(|b| b.strip_prefix(BASE_ROOT)) {
+        Some(n) if !n.is_empty() && n != "." && n != ".." && !n.contains('/') && !n.chars().any(char::is_control) => {
+            vec!["--base".into(), format!("{BASE_ROOT}{n}").into()]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn base_env() -> Option<String> {
+    std::env::var(BASE_VAR).ok()
+}
+
+/// `bko-store scan --json [--base DIR]`.
 pub fn cmd(prog: &Path) -> Cmd {
-    let mut c = Cmd::new(prog, vec!["scan".into(), "--json".into()]);
+    let mut args: Vec<std::ffi::OsString> = vec!["scan".into(), "--json".into()];
+    args.extend(base_args(base_env().as_deref()));
+    let mut c = Cmd::new(prog, args);
     c.stdout_max = super::DOC_MAX;
     c.timeout_ms = SCAN_MS;
     c
 }
 
-/// `bko-store release [--keep PATH]`: the scan's mounts unmounted, but
-/// the one PATH (the chosen repository, a local path) is in.
+/// `bko-store release [--base DIR] [--keep PATH]`: the scan's mounts
+/// unmounted, but the one PATH (the chosen repository, a local path) is in.
 pub fn release_cmd(prog: &Path, keep: Option<&str>) -> Cmd {
     let mut args: Vec<std::ffi::OsString> = vec!["release".into()];
+    args.extend(base_args(base_env().as_deref()));
     if let Some(k) = keep {
         args.push("--keep".into());
         args.push(k.into());
@@ -151,7 +205,7 @@ pub fn release_cmd(prog: &Path, keep: Option<&str>) -> Cmd {
 
 /// The stores of a `bko-store-scan` document, in its order, each with its
 /// machines (a store with none is left out).  Anything it can't read is an
-/// error: the caller lists nothing.
+/// error: the caller lists nothing, and says why.
 pub fn read(v: &Value) -> Result<Vec<Store>, String> {
     if v.get_str("format") != Some(FORMAT) {
         return Err(format!("not a {FORMAT} document"));
@@ -209,10 +263,41 @@ pub fn read(v: &Value) -> Result<Vec<Store>, String> {
             });
         }
         if !machines.is_empty() {
-            out.push(Store { device, top, disk, machines });
+            let hint = |x: Option<&Value>| x.and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
+            let (label, fstype, serial, uuid) = (hint(st.get("label")), hint(st.get("fstype")), hint(st.at(&["disk", "serial"])), uuid_of(st));
+            // An older bko-store says nothing of it: its own mounts were
+            // read-only, another's can't be told.
+            let read_only = match st.get("read_only") {
+                Some(v) => v.as_bool() == Some(true),
+                None => st.get_bool("mounted_here") == Some(true),
+            };
+            out.push(Store { device, top, disk, label, fstype, serial, uuid, read_only, machines });
         }
     }
     Ok(out)
+}
+
+/// A store's or skipped file system's `uuid`, when it is one (letters,
+/// digits and `-`, as a drive's: stick.rs's `Drive::read`).
+fn uuid_of(v: &Value) -> Option<String> {
+    let u = v.get_str("uuid")?.trim();
+    (!u.is_empty() && u.len() <= super::stick::DRIVE_UUID_MAX && u.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).then(|| u.to_string())
+}
+
+/// The file systems a `bko-store-scan` document says it skipped, in its
+/// order (each with a device); none when it isn't one.
+pub fn skipped(v: &Value) -> Vec<Skipped> {
+    if v.get_str("format") != Some(FORMAT) || v.get_u64("schema") != Some(SCHEMA) {
+        return Vec::new();
+    }
+    v.arr_at(&["skipped"])
+        .iter()
+        .filter_map(|k| {
+            let device = k.get_str("device").filter(|d| path_ok(d))?.to_string();
+            let why = k.get_str("why").map(str::trim).filter(|w| !w.is_empty()).map(str::to_string);
+            Some(Skipped { device, uuid: uuid_of(k), why })
+        })
+        .collect()
 }
 
 /// An old stick's folder's snapshots (newest first) its README.txt
@@ -290,6 +375,33 @@ mod tests {
     }
 
     #[test]
+    fn a_stores_uuid_and_whether_its_mount_is_read_only() {
+        let st = read(&doc(LOVELACE)).unwrap();
+        assert_eq!((st[0].uuid.clone(), st[0].read_only), (None, true), "an older scan: its own mount");
+        let with = |extra: &str, skipped: &str| {
+            crate::json::parse(&format!(
+                r#"{{"format":"bko-store-scan","schema":1,"stores":[{{"device":"/dev/sdb4","top":"/media/x","mounted_here":false{extra},
+                "disk":{{"name":"/dev/sdb"}},"machines":[{LOVELACE}]}}],"skipped":[{skipped}]}}"#
+            ))
+            .unwrap()
+        };
+        let st = read(&with(r#","uuid":"1B2C-3D4E","read_only":null"#, "")).unwrap();
+        assert_eq!((st[0].uuid.as_deref(), st[0].read_only), (Some("1B2C-3D4E"), false), "can't be told: not read-only");
+        assert!(read(&with(r#","read_only":true"#, "")).unwrap()[0].read_only);
+        assert!(!read(&with("", "")).unwrap()[0].read_only, "another's mount, an older scan");
+        assert_eq!(read(&with(r#","uuid":"../x""#, "")).unwrap()[0].uuid, None);
+        let k = skipped(&with("", r#"{"device":"/dev/sdc1","uuid":"1B2C-3D4E","why":"a copy"},{"device":"/dev/sdd1","why":" "},{"uuid":"x"},{"device":"rel"}"#));
+        assert_eq!(
+            k,
+            vec![
+                Skipped { device: "/dev/sdc1".into(), uuid: Some("1B2C-3D4E".into()), why: Some("a copy".into()) },
+                Skipped { device: "/dev/sdd1".into(), uuid: None, why: None }
+            ]
+        );
+        assert!(skipped(&crate::json::parse(r#"{"format":"other","skipped":[{"device":"/dev/sdc1"}]}"#).unwrap()).is_empty());
+    }
+
+    #[test]
     fn a_store_row_names_its_machines() {
         let one = read(&doc(LOVELACE)).unwrap();
         assert_eq!(one[0].row(), "WD Elements 25A3, 4.00 TB: backups of lovelace");
@@ -305,6 +417,18 @@ mod tests {
         assert!(read(&doc(r#"{"id":"x","repo":"relative/repo"}"#)).is_err());
         assert!(read(&doc(r#"{"id":"x"}"#)).is_err());
         assert_eq!(read(&doc("")).unwrap(), vec![], "a store with no machine isn't listed");
+    }
+
+    #[test]
+    fn a_consoles_own_base_and_nothing_else() {
+        let a = |b: &str| base_args(Some(b)).iter().map(|x| x.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(a("/run/bko-store/tty1"), ["--base", "/run/bko-store/tty1"]);
+        assert_eq!(a("/run/bko-store/ttyS0"), ["--base", "/run/bko-store/ttyS0"]);
+        for bad in ["", "/run/bko-store", "/run/bko-store/", "/run/bko-store/..", "/run/bko-store/.", "/run/bko-store/a/b",
+                    "/tmp/x", "/run/bko-store/a\nb", "run/bko-store/tty1"] {
+            assert!(a(bad).is_empty(), "{bad:?}");
+        }
+        assert!(base_args(None).is_empty());
     }
 
     /// holt-json.md's open question 46, as `bko-store q46` picks them.

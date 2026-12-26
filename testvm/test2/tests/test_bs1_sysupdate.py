@@ -17,9 +17,13 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
 
 if os.geteuid() == 0:
     # These run BackShot1's scripts against fakes; as root, one slip reaches
@@ -253,6 +257,98 @@ def row(mode="0o100644", size="5", sha="aa", mtime="1"):
     return [mode, "0", "0", size, mtime, sha, ""]
 
 
+class TestOlderSlotAllowed(unittest.TestCase):
+    """The user's decision of 2026-12-18 (gnome-os.md GN11): GNOME OS's four
+    TPM units may fail on an older slot's boot, nothing else, nowhere else."""
+    TPM = ["systemd-pcrlogin@0.service", "systemd-pcrlogin@60578.service",
+           "systemd-pcrproduct.service", "systemd-tpm2-setup-early.service"]
+    OLDER = {"id": "org.gnome.os", "version": "51.1",
+             "usrhash": "bc000000000040008000000000000005bc000000000040008000000000000003"}
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        layout = self.t / "layout.json"
+        layout.write_text(json.dumps(corpus()))
+        self.base = self.t / "sysupdate.txt"
+        self.base.write_text("\n".join(S.record(str(layout), None, copy.deepcopy(LIVE))) + "\n")
+
+    def allowed(self, units, **kw):
+        return S.older_slot_allowed(str(self.base), units, {**self.OLDER, **kw})
+
+    def test_older_slot(self):
+        self.assertEqual(self.allowed(self.TPM + ["x.service", "systemd-pcrlogin.service"]), self.TPM)
+
+    def test_nowhere_else(self):
+        default = dict(version="51.1-66", usrhash="bc000000000040008000000000000008bc000000000040008000000000000007")
+        for kw in (default, dict(usrhash="ff"), dict(usrhash=None), dict(version="52.0"), dict(version=None),
+                   dict(id="kde-linux"), dict(id=None)):
+            with self.subTest(**{k: str(v) for k, v in kw.items()}):
+                self.assertEqual(self.allowed(self.TPM, **kw), [])
+
+    def test_baseline_not_newest(self):
+        lines = [ln for ln in self.base.read_text().splitlines() if not ln.startswith("newest ")]
+        self.base.write_text("\n".join(lines + ["newest 51.2"]) + "\n")
+        self.assertEqual(self.allowed(self.TPM), [])
+        self.base.write_text("")
+        self.assertEqual(self.allowed(self.TPM), [])
+
+    def test_main(self):
+        # Not the older slot here (this machine's os-release): none, exit 0.
+        r = subprocess.run([sys.executable, str(BS1 / "bs1-sysupdate"), "older-slot-allowed", str(self.base), *self.TPM],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+
+    def visit_units(self, allowed, before, baseline=()):
+        """bs1-verify's visit_units on a sysupdate image, bs1-sysupdate
+        older-slot-allowed answering ALLOWED: what it says, and visit_bad."""
+        d = self.t
+        (d / "bin").mkdir(exist_ok=True)
+        if not shtools.gnu_bin(d / "bin", "paste"):
+            self.skipTest("bs1-verify's visit_units needs GNU paste (stdin with no file) (on a Mac, Homebrew's coreutils)")
+        (d / "run/baseline").mkdir(parents=True, exist_ok=True)
+        (d / "run/baseline/failed-units.txt").write_text("".join(u + "\n" for u in baseline))
+        (d / "allowed").write_text("".join(u + "\n" for u in allowed))
+        (d / "asked").unlink(missing_ok=True)
+        script = f"""
+            say() {{ echo "$*"; }}
+            is_puppy() {{ false; }}; is_easyos() {{ false; }}; is_dinit() {{ false; }}; is_deepin() {{ false; }}
+            is_systemd_booted() {{ true; }}
+            is_sysupdate() {{ true; }}
+            python3() {{ [[ $1 == t && $2 == older-slot-allowed && $3 == {d}/run/baseline/sysupdate.txt ]] || exit 9; shift 3; echo "$*" >{d}/asked; cat {d}/allowed; }}
+            systemctl() {{
+                case $1 in
+                    is-system-running) echo degraded; false ;;
+                    --failed) printf '%s loaded failed failed X\\n' {" ".join(before)} | grep -v '^ ' ;;
+                esac
+            }}
+            {bash_functions(BS1 / "bs1-common", "failed_units")}
+            {bash_functions(BS1 / "bs1-verify", "visit_before", "visit_units")}
+            RUN={d}/run SYSUPDATE_TOOL=t LOG={d}/log
+            visit_before
+            visit_units
+            echo "bad: $visit_bad" """
+        r = subprocess.run(["bash", "-uc", script], capture_output=True, text=True, timeout=30,
+                           env={**os.environ, "PATH": f"{d}/bin:{os.environ['PATH']}"})
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        *said, bad = r.stdout.splitlines()
+        return said, bad[len("bad: "):], (d / "asked").read_text().strip() if (d / "asked").exists() else None
+
+    def test_visit_units(self):
+        x = "x.service"
+        said, bad, asked = self.visit_units(self.TPM, self.TPM + [x])
+        self.assertEqual(bad, x)
+        self.assertEqual(asked, " ".join(sorted(self.TPM + [x])))
+        self.assertIn("allowed on the older slot: " + " ".join(self.TPM) + " (bs1-sysupdate's OLDER_SLOT_ALLOWED)", [ln.strip() for ln in said])
+        # The default slot (bs1-sysupdate allows none): each still fails.
+        said, bad, _ = self.visit_units([], self.TPM)
+        self.assertEqual(bad, " ".join(self.TPM))
+        self.assertFalse(any("allowed" in ln for ln in said), said)
+        # Nothing new failed: bs1-sysupdate isn't asked.
+        _, bad, asked = self.visit_units(self.TPM, [x], baseline=[x])
+        self.assertEqual((bad, asked), ("", None))
+
+
 class TestManifest(unittest.TestCase):
     def setUp(self):
         self.t = Path(tempfile.mkdtemp())
@@ -380,7 +476,7 @@ class TestCommon(unittest.TestCase):
         self.assertNotIn("fwupd", m.group(1))
         self.assertRegex(t, r'(?m)^UPDATER_DAEMONS="systemd-sysupdated fwupd"')
         self.assertRegex(t, r'(?m)^SYSUPDATE_MASK="[^"]*fwupd\.service')
-        self.assertIn("if is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy || is_easyos; then", t)
+        self.assertIn("if is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy || is_easyos || is_overlayroot; then", t)
 
     def test_package_list(self):
         su = self.bin / "systemd-sysupdate"
@@ -456,6 +552,54 @@ class TestCommon(unittest.TestCase):
         self.assertEqual(r.stdout.splitlines()[1], "  root typed")
         self.assertRegex(r.stdout.splitlines()[0], r"^attended: root wasn't opened by its TPM2 token")
 
+    def unlock_no_record(self, journal, names="root", sysupdate=True):
+        # x13, 2026-12-18: GNOME OS's root opened by its TPM2 token with no
+        # /etc/backshot1/luks-unlock; unlock_mode said "attended ... root typed".
+        exe(self.bin / "journalctl", f"#!/bin/sh\necho 'Set cipher aes'\n{journal}\n")
+        exe(self.bin / "systemd-escape", '#!/bin/sh\necho "$1"\n')
+        pre = (f"LUKS_REC={self.t}/no-such-record\nluks_names() {{ printf '%s\\n' {names}; }}\ngrub_luks_boot() {{ :; }}\n"
+               "zfs_passphrase_roots() { :; }\nlayout_zfs_passphrase() { :; }\n"
+               f"is_sysupdate() {{ return {0 if sysupdate else 1}; }}")
+        return self.sh("unlock_mode vda", "luks_rec", "unlock_how", "unlock_mode", pre=pre)
+
+    def test_unlock_by_tpm_with_no_record(self):
+        r = self.unlock_no_record("echo 'Automatically discovered security TPM2 token unlocks volume.'")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout.splitlines()
+        self.assertEqual(out[1:], ["  root own"])
+        self.assertTrue(out[0].startswith("own: every volume opens with no one typing (by its TPM2 token at this boot: root; no "), out[0])
+        # The verify block reads the volumes back from that line.
+        self.assertEqual(re.sub(r".*\(by its TPM2 token at this boot:([^;)]*).*", r"\1", out[0]).split(), ["root"])
+        # Typed (no token line): attended, as before.
+        r = self.unlock_no_record("echo 'Please enter recovery key for disk root:'")
+        self.assertEqual(r.stdout.splitlines(), ["attended: not set up to unlock from the drive (no %s/no-such-record: bs1-adopt)" % self.t, "  root typed"])
+        # Two volumes, only root's token line: attended, root still own.
+        r = self.unlock_no_record('case "$*" in *systemd-cryptsetup@root.service*) '
+                                  "echo 'Automatically discovered security TPM2 token unlocks volume.' ;; esac",
+                                  names="root home")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["attended: not set up to unlock from the drive (no %s/no-such-record: bs1-adopt)" % self.t,
+                                                 "  root own", "  home typed"])
+
+    def test_no_record_off_a_sysupdate_image_is_typed(self):
+        # A root enrolled with systemd-cryptenroll --tpm2-device on another
+        # distro, never adopted: dump keeps no header there, so load makes a
+        # new one with no token and the restored first boot asks.  Typed, as
+        # before 2026-12-23 (cycle refuses it), whatever this boot's journal
+        # says; and the journal isn't asked.
+        tpm = "echo 'Automatically discovered security TPM2 token unlocks volume.'"
+        for names, want in (("root", ["  root typed"]), ("root home", ["  root typed", "  home typed"])):
+            with self.subTest(names=names):
+                r = self.unlock_no_record(f'echo "$*" >>"{self.t}/journalctl.log"\n{tpm}', names=names, sysupdate=False)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stderr, "")
+                self.assertEqual(r.stdout.splitlines(),
+                                 ["attended: not set up to unlock from the drive (no %s/no-such-record: bs1-adopt)" % self.t, *want])
+                self.assertFalse((self.t / "journalctl.log").exists())
+        # The same journal on a sysupdate image: own (above).
+        r = self.unlock_no_record(tpm)
+        self.assertTrue(r.stdout.startswith("own: "), r.stdout)
+
 
 class TestLuks(unittest.TestCase):
     """bs1-luks's lk_sysupdate: own by the LUKS2 header's systemd-tpm2 token."""
@@ -519,14 +663,19 @@ class TestWiring(unittest.TestCase):
         self.assertIn("sysupdate_hold_updates", t)
         self.assertLess(t.index("why=$(sysupdate_busy)"), t.index("    sysupdate_hold_updates"))
         self.assertLess(t.index("sysupdate-before.txt"), t.index('step "the layout"'))
-        self.assertIn('$(dump_flags "$RUN")', t)
+        # Never below the drive's root, which others may write (deepin's run c1).
+        self.assertIn('$(dump_flags "$hdr") >"$RUN/layout.json"', t)
+        self.assertLess(t.index('keep_headers "$hdr" "$RUN"'), t.index('why=$(sysupdate_preflight "$RUN/layout.json")'))
+        self.assertIn('[[ -z $hdr ]] || rm -rf "$hdr"; ', t)
         self.assertIn("baseline/sysupdate.txt", t.replace('"$B/sysupdate.txt"', "baseline/sysupdate.txt"))
         # Staged after the manifest, before the backup; unstaged after it and on exit.
         self.assertLess(t.index('bs1-manifest" "$TREE" "$B/manifest.tsv"'), t.index('rawpart_stage "$RUN/layout.json"'))
         self.assertLess(t.index('rawpart_stage "$RUN/layout.json"'), t.index('backup --set-atime yes'))
         self.assertLess(t.index('backup --set-atime yes'), t.index("    rawpart_unstage\n"))
-        self.assertIn("trap 'rawpart_unstage; drop_tree' EXIT", t)
-        self.assertIn("need=$((need + 2 * raw))", t)
+        self.assertIn("rawpart_unstage; drop_tree || exit 1' EXIT", t)
+        # Twice in the room check: staged, then in the repository on the drive (room_need).
+        self.assertIn('room=$(room_need "$disk" "$RUN/layout.json")', t)
+        self.assertIn("echo \"$((used + 2 * raw + rv)) ", (BS1 / "bs1-common").read_text())
         self.assertIn('startswith("/.bko-holt/rawpart/")', t)
 
     def test_unhinted_check(self):
@@ -570,13 +719,15 @@ class TestWiring(unittest.TestCase):
         self.assertIn('python3 "$SYSUPDATE_TOOL" boot-check "$B/sysupdate.txt"', t)
         self.assertIn("sysupdate_raw_same_as_backup", t)
         self.assertIn("was opened by its TPM2 token at this boot", t)
+        # With no record, the baseline's own line names the token's volumes.
+        self.assertIn("s/.*(by its TPM2 token at this boot:\\([^;)]*\\).*/\\1/p", t)
 
     def test_dispatcher_and_qemu(self):
         t = (BS1 / "backshot1").read_text()
         self.assertEqual(len(re.findall(r"bs1-\{[^}]*\bsteamos,sysupdate\b", t)), 2)
         q = (BS1 / "bs1-qemu.py").read_text()
         self.assertIn('"steamos", "sysupdate", "adopt"', q)
-        self.assertIn("up = sysupdate_boots(root, vm, run, restores)", q)
+        self.assertIn("vm, up = sysupdate_boots(root, vm, run, restores, typed_boot if typed_restore else None)", q)
         self.assertIn('"recovery-key")', q)
         Q = load("bs1_qemu_sysupdate_under_test", BS1 / "bs1-qemu.py")
         with tempfile.TemporaryDirectory() as d:

@@ -1,0 +1,2 @@
+Hand-written by ../../make-disk-fixtures.py: lovelace, its sdb holding none of the backup
+(disk_not_in_backup, audit 2026-12-14 A6) until --leave-out-disk sdb.

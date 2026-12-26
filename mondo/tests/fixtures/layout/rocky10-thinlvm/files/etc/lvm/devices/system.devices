@@ -1,0 +1,6 @@
+# LVM uses devices listed in this file.
+# Created by LVM command lvs pid 31605 at Mon Dec 21 14:45:55 2026
+# HASH=3042070139
+HOSTNAME=rocky10-thinlvm
+VERSION=1.1.5
+IDTYPE=devname IDNAME=/dev/vda3 DEVNAME=/dev/vda3 PVID=9euQTPrxdYqLTOxweqnBxxLpg0U6O1QX PART=3

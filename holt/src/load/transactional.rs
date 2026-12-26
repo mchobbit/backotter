@@ -19,7 +19,7 @@
 //! `SELinux` label; and ends as every Linux boot stage does, the read-only
 //! flags last.
 
-use super::commands::{Builder, Cmd, atimes_cmd, btrfs_top, log_copy};
+use super::commands::{Builder, Cmd, btrfs_top, log_copy};
 use super::layout::all_devices;
 use super::{RUN_DIR, shell_quote};
 use crate::json::Value;
@@ -67,7 +67,7 @@ issub() { [ -n "$(subid "$1")" ]; }
 pub fn check_script(t: &str, top: &str, mode: &str, kept: &[String]) -> String {
     let kept: Vec<String> = kept.iter().map(|u| u.to_ascii_lowercase()).collect();
     format!(
-        r#"t=$(readlink -f {t}) || exit 1; top={top}; kept=' {kept} '; errs=; nbad=0; n=0
+        r#"t=$(readlink -f {t}) || exit 1; top={top}; kept={kept}; errs=; nbad=0; n=0
 err() {{ errs="${{errs}}transactional: $*
 "; nbad=$((nbad + 1)); }}
 {SUBVOL_FNS}uuids() {{ awk '
@@ -114,7 +114,8 @@ echo "transactional: {mode}: $n snapshot entries lead to restored kernels and su
 "#,
         t = shell_quote(t),
         top = shell_quote(top),
-        kept = kept.join(" "),
+        // The dump's, so quoted whole: a LUKS header's UUID is any text.
+        kept = shell_quote(&format!(" {} ", kept.join(" "))),
         mode = shell_quote(mode),
     )
 }
@@ -352,7 +353,10 @@ pub fn bls_sorted(entries: &[Value]) -> Vec<&Value> {
         o.then_with(|| vercmp(&ib, &ia))
             .then_with(|| match (ca, cb) {
                 (Some((la, da)), Some((lb, db))) => lb.cmp(&la).then(da.cmp(&db)),
-                _ => std::cmp::Ordering::Equal,
+                // systemd-boot calls these equal, which orders nothing
+                // between two others that differ (sort_by may panic): one
+                // with a counter first, as a dump lists them.
+                _ => cb.is_some().cmp(&ca.is_some()),
             })
     });
     v
@@ -767,7 +771,7 @@ impl Builder<'_> {
             "refuses to start unless {t}/etc/fstab is the restored system's (its / matches the layout's)"
         ))];
         out.extend(self.restored_key_files(&t));
-        out.push(Cmd::new(&["sh", "-c", &atimes_cmd(&t, "if-missing", &self.ro_shared())]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
+        out.push(self.atimes_cmd(&t, "if-missing"));
         out.push(Cmd::note("transactional-update: no initramfs, grub2-mkconfig, grub2-install, shim-install, sdbootutil or relabel of the root, and no chroot"));
         let fs = self
             .layout
@@ -876,7 +880,8 @@ elif command -v grub-bios-setup >/dev/null; then echo \"the rescue system's grub
 else echo \"transactional: neither the source nor the rescue system has a grub-bios-setup, to write the source's BIOS GRUB to {d}\" >&2; exit 1; fi"
                     ),
                 ])
-                .why(format!("the source's own BIOS GRUB (boot.img and core.img in {}/i386-pc) to the MBR and BIOS boot partition of {d}, by grub2-bios-setup", self.grub_dir())),
+                .why(format!("the source's own BIOS GRUB (boot.img and core.img in {}/i386-pc) to the MBR and BIOS boot partition of {d}, by grub2-bios-setup", self.grub_dir()))
+                .may_lack(&["grub-bios-setup"]),
             );
         }
         if self.layout.uefi() && !self.opts.no_nvram {
@@ -1035,6 +1040,14 @@ mod tests {
             !m.contains("ro=vfs") && !m.contains(" /mnt/bko-target/etc\n"),
             "{m}"
         );
+        let mut auto = v.clone();
+        let line = auto.at_mut(&["storage", "fstab", "0"]).unwrap();
+        line.put("type", "auto");
+        let by_auto = plan(&auto, &["--repo", "/srv/repo"]);
+        assert_eq!(
+            text(by_auto.stage(Stage::Mount)).replace("-t auto", "-t btrfs"),
+            m
+        );
         // Boot: nothing regenerated, nothing chrooted, nothing relabelled
         // but the log.
         let bt = text(b.stage(Stage::Boot));
@@ -1061,6 +1074,7 @@ mod tests {
         ] {
             assert!(!run.contains(no), "{no}: {bt}");
         }
+        crate::load::commands::assert_atimes_by_bash(&bt);
         let t = top();
         let listed = pos(&bt, "atimes.before");
         let mount = pos(
@@ -1089,7 +1103,7 @@ mod tests {
             &bt,
             "security.selinux /mnt/bko-target/var/log /mnt/bko-target/var/log/bko-holt /mnt/bko-target\n",
         );
-        let back = pos(&bt, "atimes.after");
+        let back = pos(&bt, "atimes-back");
         let ro = pos(
             &bt,
             &format!("btrfs property set -ts {t}/@/.snapshots/2/snapshot ro true\n"),
@@ -1174,6 +1188,39 @@ mod tests {
         assert!(bt.contains(&format!("mkdir -p {safe}\n")), "{bt}");
         assert!(bt.contains(&format!(" {safe}\n")), "{bt}");
         assert!(!bt.contains("/btrfs/../"), "{bt}");
+    }
+
+    /// The boot check gets the layout's UUIDs as one quoted word, whatever is
+    /// in them: here a LUKS container's that was closed when the dump was
+    /// made, which load doesn't make and so doesn't refuse.
+    #[test]
+    fn microos_kept_uuids_are_one_quoted_word() {
+        let kept = |uuid: Option<&str>| {
+            let mut v = microos();
+            if let Some(u) = uuid {
+                let c = j(r#"{"type": "crypto_LUKS", "usage": "crypto", "uuid": "", "version": "2"}"#);
+                set_at(&mut v, &["storage", "disks", "0", "partitions", "0", "content"], c);
+                let at = ["storage", "disks", "0", "partitions", "0", "content", "uuid"];
+                set_at(&mut v, &at, Value::Str(u.into()));
+            }
+            let b = plan(&v, &["--repo", "/srv/repo"]);
+            assert!(b.problems.is_empty(), "{uuid:?}: {:?}", b.problems);
+            let script = b
+                .stage(Stage::Boot)
+                .iter()
+                .find_map(|c| c.argv.get(2).filter(|a| a.contains("; kept=")).cloned())
+                .unwrap();
+            let (_, rest) = script.split_once("; kept=").unwrap();
+            let (word, _) = crate::load::shell_word(rest);
+            word.strip_suffix(';').unwrap().to_string()
+        };
+        let real = format!(" bc00-0001 {UUID} ");
+        assert_eq!(kept(None), real);
+        for odd in ["o'dd", "o\"dd", "!#", "o dd", "\u{e9}"] {
+            let mut want = ["bc00-0001", UUID, odd];
+            want.sort_unstable();
+            assert_eq!(kept(Some(odd)), format!(" {} ", want.join(" ")));
+        }
     }
 
     /// The image's protective MBR has a disk signature (KIWI's), which
@@ -1337,7 +1384,7 @@ mod tests {
         // Read-only on both slots, last, in boot.
         let bt = text(b.stage(Stage::Boot));
         let r1 = pos(&bt, &format!("{t}/@/.snapshots/1/snapshot ro true"));
-        assert!(pos(&bt, "atimes.after") < r1, "{bt}");
+        assert!(pos(&bt, "atimes-back") < r1, "{bt}");
     }
 
     /// A pending update: slot 3 the default, 2 booted.  / is still 2 (what
@@ -1411,6 +1458,61 @@ mod tests {
             &format!("btrfs subvolume set-default {t}/@/.snapshots/3/snapshot\n"),
         );
         assert!(three < ro3 && ro3 < default, "{r}");
+    }
+
+    /// The dump couldn't read the booted slot's read-only flag nor the
+    /// default subvolume: the slot is read-only, as every one is, and the
+    /// default, in boot.transactional too; the stages are the same, and the
+    /// notes say what was taken.
+    #[test]
+    fn microos_unread_slot_and_default() {
+        let read = microos();
+        let mut v = read.clone();
+        set_at(
+            &mut v,
+            &["storage", "btrfs", "0", "default_subvolume"],
+            Value::Null,
+        );
+        set_at(&mut v, &["boot", "transactional", "default"], Value::Null);
+        let subs = v
+            .at_mut(&["storage", "btrfs", "0", "subvolumes"])
+            .and_then(Value::as_array_mut)
+            .unwrap();
+        let slot = subs
+            .iter_mut()
+            .find(|x| {
+                x.get("path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| p.ends_with("@/.snapshots/2/snapshot"))
+            })
+            .unwrap();
+        slot.put("readonly", Value::Null);
+        let l = Layout::from_json(v.clone()).unwrap();
+        assert_eq!(
+            l.str_at(&["boot", "transactional", "default", "path"]),
+            Some("@/.snapshots/2/snapshot")
+        );
+        let (a, b) = (
+            plan(&read, &["--repo", "/srv/repo"]),
+            plan(&v, &["--repo", "/srv/repo"]),
+        );
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        for st in [
+            Stage::Format,
+            Stage::Mount,
+            Stage::Restore,
+            Stage::Boot,
+            Stage::Close,
+        ] {
+            assert_eq!(text(b.stage(st)), text(a.stage(st)), "{st:?}");
+        }
+        for n in [
+            "whether @/.snapshots/2/snapshot was read-only: restored read-only",
+            "its default subvolume: taken is @/.snapshots/2/snapshot",
+        ] {
+            assert!(b.notes.iter().any(|x| x.contains(n)), "{n}: {:?}", b.notes);
+            assert!(!a.notes.iter().any(|x| x.contains(n)), "{n}");
+        }
     }
 
     /// `LAST_WORKING_SNAPSHOT` names a slot that gets a new ID (1, shared):
@@ -1596,7 +1698,8 @@ mod tests {
     fn grub_check_runs() {
         let (t, tt, top) = grub_tree();
         let path = fake_btrfs(&t);
-        let kept = vec!["BC00-0001".to_string(), RU.to_uppercase()];
+        // (A UUID with a quote in it is a word of the list like any other.)
+        let kept = ["BC00-0001", "o'dd", &RU.to_uppercase()].map(str::to_string);
         let script = check_script(&tt, &top, "grub", &kept)
             .replace(&format!("{RUN_DIR}/"), &format!("{}/", t.p("/").display()));
         let (ok, out, err) = sh(&script, &path);
@@ -2518,5 +2621,73 @@ mod tests {
                 "a-3+0-3.conf"
             ]
         );
+    }
+
+    /// Entries of one ID, some without a tries counter, in any order a
+    /// layout lists them: always one order (sort_by may panic on one that
+    /// contradicts itself), the one a dump's own list, by name, gives.
+    #[test]
+    fn boot_entries_of_one_id_have_one_order() {
+        let e = |f: &str| crate::json::Obj::new().set("file", f).build();
+        let mut names: Vec<String> = (1..=30).rev().map(|n| format!("aeon+{n}.conf")).collect();
+        names.push("aeon.conf".into());
+        for step in 1..names.len() {
+            // 31 is a prime: each step gives another order.
+            let list: Vec<Value> = (0..names.len())
+                .map(|i| e(&names[i * step % names.len()]))
+                .collect();
+            let got: Vec<&str> = bls_sorted(&list)
+                .iter()
+                .filter_map(|x| x.get_str("file"))
+                .collect();
+            assert_eq!(got, names, "step {step}");
+        }
+    }
+
+    /// MicroOS with slot 1 and its nested /etc as the source had them
+    /// read-only or not.
+    fn microos_ro(slot: bool, etc: bool) -> Value {
+        let mut v = microos();
+        for (path, ro) in [
+            ("@/.snapshots/1/snapshot", slot),
+            ("@/.snapshots/1/snapshot/etc", etc),
+        ] {
+            let i = v
+                .at(&["storage", "btrfs", "0", "subvolumes"])
+                .and_then(Value::as_array)
+                .unwrap()
+                .iter()
+                .position(|s| {
+                    s.get("path").and_then(Value::as_str) == Some(&format!("<FS_TREE>/{path}"))
+                })
+                .unwrap()
+                .to_string();
+            set_at(
+                &mut v,
+                &["storage", "btrfs", "0", "subvolumes", &i, "readonly"],
+                Value::Bool(ro),
+            );
+        }
+        v
+    }
+
+    /// A read-only subvolume nested in a shared snapshot is read-only again,
+    /// whether or not its slot is; and in a writable slot the atimes list
+    /// leaves it out.
+    #[test]
+    fn mutation_a_read_only_child_is_read_only_again() {
+        let t = top();
+        let set = format!("btrfs property set -ts {t}/@/.snapshots/1/snapshot/etc ro true\n");
+        for slot in [true, false] {
+            let b = plan(&microos_ro(slot, true), &["--repo", "/srv/repo"]);
+            let r = text(b.stage(Stage::Restore));
+            assert!(r.contains(&set), "slot read-only {slot}: {r}");
+            if !slot {
+                assert!(
+                    r.contains("-o -path /mnt/bko-target/.snapshots/1/snapshot/etc "),
+                    "{r}"
+                );
+            }
+        }
     }
 }

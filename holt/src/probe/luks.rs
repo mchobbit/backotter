@@ -1,6 +1,8 @@
 //! LUKS1 and LUKS2 headers.  Records what cryptsetup would need to make the
 //! same container again (cipher, key size, sector size, KDF, data offset,
-//! label, UUID); never salts, digests or key material.
+//! label, UUID); never salts, digests or key material.  One salt's hash
+//! names which luksFormat made the header (`format_id`), so that one made
+//! again under the same UUID tells itself apart.
 
 // A parser of on-disk bytes: here a panic is a damaged disk crashing a restore (RA3).
 #![warn(
@@ -59,6 +61,8 @@ fn luks1(b: &[u8]) -> Content {
     // try, and what GRUB's cryptomount spends opening it (Guix's installer
     // makes LUKS1 that GRUB opens, docs/design/guix.md "guix15-luks").
     d.put_some("keyslot_iterations", first_iterations);
+    // The volume key digest's salt (mkDigestSalt).
+    d.put_some("format_id", format_id(sub(b, 132, 32)));
     Content {
         kind: "crypto_LUKS".into(),
         usage: "crypto",
@@ -77,6 +81,8 @@ fn luks2(src: &dyn ByteSource, b: &[u8]) -> Content {
         .set("sequence_id", be64(b, 16));
     d.put_some("subsystem", crate::bytes::label(sub(b, 208, 48)));
     d.put("checksum_algorithm", crate::bytes::cstr(sub(b, 72, 32)));
+    // The primary binary header's salt (for its checksum).
+    d.put_some("format_id", format_id(sub(b, 104, 64)));
     // The JSON area follows the 4 KiB binary header, up to hdr_size.
     if (16384..=4 << 20).contains(&hdr_size) {
         let area = src.read_at(4096, (hdr_size - 4096) as usize);
@@ -99,6 +105,22 @@ fn luks2(src: &dyn ByteSource, b: &[u8]) -> Content {
         details: d,
         extra: None,
     }
+}
+
+/// Which luksFormat made a header, from SALT, a random salt luksFormat
+/// wrote into it once (LUKS2: the primary binary header's; LUKS1: the
+/// volume key digest's): the first 16 hex digits of its SHA-256, never the
+/// salt.  Keyslot changes keep it; a container made again (under the same
+/// UUID, as load makes the source's) has another; luksHeaderRestore puts
+/// the same one back.  None where the salt is all zero (not a real
+/// header's).
+fn format_id(salt: &[u8]) -> Option<String> {
+    if salt.iter().all(|&b| b == 0) {
+        return None;
+    }
+    let mut h = crate::bytes::sha256_hex(salt);
+    h.truncate(16);
+    Some(h)
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -144,7 +166,9 @@ fn summarize(v: &Value, d: &mut Obj) {
                     .set("type", s(k, "type"))
                     .set(
                         "key_bits",
-                        k.get("key_size").and_then(Value::as_u64).map(|n| n * 8),
+                        k.get("key_size")
+                            .and_then(Value::as_u64)
+                            .map(|n| n.saturating_mul(8)),
                     )
                     .set("priority", k.get("priority").and_then(Value::as_u64))
                     .set("cipher", k.get("area").and_then(|a| s(a, "encryption")))
@@ -216,8 +240,28 @@ pub mod sample {
     /// A LUKS2 header like `cryptsetup luksFormat --type luks2` makes, with
     /// one argon2id keyslot and the 16 KiB default header.
     pub fn luks2(uuid: &str, label: &str) -> Vec<u8> {
+        with_json(
+            uuid,
+            label,
+            r#"{"keyslots":{"0":{"type":"luks2","key_size":64,"af":{"type":"luks1","stripes":4000,"hash":"sha256"},"area":{"type":"raw","offset":"32768","size":"258048","encryption":"aes-xts-plain64","key_size":64},"kdf":{"type":"argon2id","time":4,"memory":1048576,"cpus":4,"salt":"c2FsdA=="}}},"tokens":{"0":{"type":"systemd-tpm2","keyslots":["0"]}},"segments":{"0":{"type":"crypt","offset":"16777216","size":"dynamic","iv_tweak":"0","encryption":"aes-xts-plain64","sector_size":4096}},"digests":{"0":{"type":"pbkdf2","keyslots":["0"],"segments":["0"],"hash":"sha256","iterations":1000,"salt":"eA==","digest":"eA=="}},"config":{"json_size":"12288","keyslots_size":"16744448","flags":["allow-discards"]}}"#,
+        )
+    }
+
+    /// A plain `cryptsetup -q luksFormat` with cryptsetup 2.7's defaults
+    /// (Ubuntu 24.04; TUXEDO OS's tux-install.sh, HoltTest1 tux1's source
+    /// dump): one argon2id keyslot (time 6, 1 GiB, 4 threads), 512-byte
+    /// sectors, no token and no persistent flags.
+    pub fn luks2_plain(uuid: &str, label: &str) -> Vec<u8> {
+        with_json(
+            uuid,
+            label,
+            r#"{"keyslots":{"0":{"type":"luks2","key_size":64,"af":{"type":"luks1","stripes":4000,"hash":"sha256"},"area":{"type":"raw","offset":"32768","size":"258048","encryption":"aes-xts-plain64","key_size":64},"kdf":{"type":"argon2id","time":6,"memory":1048576,"cpus":4,"salt":"c2FsdA=="}}},"tokens":{},"segments":{"0":{"type":"crypt","offset":"16777216","size":"dynamic","iv_tweak":"0","encryption":"aes-xts-plain64","sector_size":512}},"digests":{"0":{"type":"pbkdf2","keyslots":["0"],"segments":["0"],"hash":"sha256","iterations":1000,"salt":"eA==","digest":"eA=="}},"config":{"json_size":"12288","keyslots_size":"16744448"}}"#,
+        )
+    }
+
+    /// Both binary headers (16 KiB each) with JSON as their metadata.
+    pub(super) fn with_json(uuid: &str, label: &str, json: &str) -> Vec<u8> {
         let mut img = vec![0u8; 1 << 20];
-        let json = r#"{"keyslots":{"0":{"type":"luks2","key_size":64,"af":{"type":"luks1","stripes":4000,"hash":"sha256"},"area":{"type":"raw","offset":"32768","size":"258048","encryption":"aes-xts-plain64","key_size":64},"kdf":{"type":"argon2id","time":4,"memory":1048576,"cpus":4,"salt":"c2FsdA=="}}},"tokens":{"0":{"type":"systemd-tpm2","keyslots":["0"]}},"segments":{"0":{"type":"crypt","offset":"16777216","size":"dynamic","iv_tweak":"0","encryption":"aes-xts-plain64","sector_size":4096}},"digests":{"0":{"type":"pbkdf2","keyslots":["0"],"segments":["0"],"hash":"sha256","iterations":1000,"salt":"eA==","digest":"eA=="}},"config":{"json_size":"12288","keyslots_size":"16744448","flags":["allow-discards"]}}"#;
         for off in [0usize, 16384] {
             let h = &mut img[off..off + 4096];
             h[0..6].copy_from_slice(if off == 0 {
@@ -233,7 +277,20 @@ pub mod sample {
             h[168..168 + uuid.len()].copy_from_slice(uuid.as_bytes());
             img[off + 4096..off + 4096 + json.len()].copy_from_slice(json.as_bytes());
         }
+        seal(&mut img);
         img
+    }
+
+    /// Both copies in IMG made whole: each one's offset and checksum, after
+    /// a change of its metadata too.
+    pub fn seal(img: &mut [u8]) {
+        for off in [0usize, 16384] {
+            let h = &mut img[off..off + 16384];
+            h[256..264].copy_from_slice(&(off as u64).to_be_bytes());
+            h[448..512].fill(0);
+            let sum = crate::bytes::sha256(h);
+            h[448..480].copy_from_slice(&sum);
+        }
     }
 }
 
@@ -298,6 +355,41 @@ mod tests {
         }
     }
 
+    /// cryptsetup 2.7's plain luksFormat (TUXEDO OS): no token, no
+    /// persistent flag, 512-byte sectors.
+    #[test]
+    fn luks2_plain_summary() {
+        let d = probe(&MemSource(sample::luks2_plain(U, "")))
+            .unwrap()
+            .details
+            .build();
+        assert_eq!(d.get("tokens"), Some(&Value::Arr(vec![])));
+        assert_eq!(d.get("config_flags"), Some(&Value::Arr(vec![])));
+        assert_eq!(
+            d.at(&["segments", "0", "sector_size"])
+                .and_then(Value::as_u64),
+            Some(512)
+        );
+        assert_eq!(
+            d.at(&["keyslots", "0", "kdf_time"]).and_then(Value::as_u64),
+            Some(6)
+        );
+    }
+
+    #[test]
+    fn luks2_key_size_past_u64_bits() {
+        let img = sample::with_json(
+            "a3a3a3a3-0000-4000-8000-000000000004",
+            "",
+            r#"{"keyslots":{"0":{"type":"luks2","key_size":18446744073709551615}},"tokens":{},"segments":{},"digests":{},"config":{}}"#,
+        );
+        let d = probe(&MemSource(img)).unwrap().details.build();
+        assert_eq!(
+            d.get_arr("keyslots").unwrap()[0].get_u64("key_bits"),
+            Some(u64::MAX)
+        );
+    }
+
     #[test]
     fn luks2_bad_json_and_sizes() {
         let mut img = sample::luks2(U, "");
@@ -332,6 +424,46 @@ mod tests {
                 .get("secondary_header"),
             Some(&Value::Bool(false))
         );
+    }
+
+    /// `format_id`: a hash of the salt luksFormat wrote once (LUKS2's
+    /// primary binary header's, LUKS1's digest's), 16 hex digits, not the
+    /// salt; another salt (a container made again under the same UUID) has
+    /// another; keyslots, label and sequence id don't move it; an all-zero
+    /// salt has none.
+    #[test]
+    fn format_id_names_the_luksformat_that_made_the_header() {
+        let id = |img: &[u8]| {
+            probe(&MemSource(img.to_vec()))
+                .unwrap()
+                .details
+                .build()
+                .get("format_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        let mut a = sample::luks2(U, "cryptroot");
+        assert_eq!(id(&a), None);
+        a[104..168].fill(0x5a);
+        let got = id(&a).unwrap();
+        assert_eq!(got.len(), 16);
+        assert!(got.bytes().all(|b| b.is_ascii_hexdigit()), "{got}");
+        assert_eq!(got, crate::bytes::sha256_hex(&[0x5a; 64])[..16]);
+        // The same header with another sequence id, label and keyslots.
+        let mut same = sample::luks2_plain(U, "other");
+        same[104..168].fill(0x5a);
+        same[16..24].copy_from_slice(&9u64.to_be_bytes());
+        assert_eq!(id(&same).as_deref(), Some(got.as_str()));
+        let mut again = a.clone();
+        again[104] = 0x5b;
+        assert_ne!(id(&again).as_deref(), Some(got.as_str()));
+        // LUKS1: the digest's salt, bytes 132..164.
+        let mut b = vec![0u8; 4096];
+        b[0..6].copy_from_slice(MAGIC);
+        b[6..8].copy_from_slice(&1u16.to_be_bytes());
+        assert_eq!(id(&b), None);
+        b[132..164].fill(0x77);
+        assert_eq!(id(&b).unwrap(), crate::bytes::sha256_hex(&[0x77; 32])[..16]);
     }
 
     #[test]

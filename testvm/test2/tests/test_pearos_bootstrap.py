@@ -1,5 +1,5 @@
 """pearos-bootstrap.sh (testvm/realworld: pearOS NiceC0re 2026.11 on the
-Thinkpad, the Lenovo A100, from the rescue stick, laid out as pearOS's
+A100, from the rescue stick, laid out as pearOS's
 Calamares 3.4.2 does "Erase disk" with "Encrypt system") and its QEMU
 rehearsal: the arguments, the installer files it pins, and the installer's
 rules as the script's own functions run them from its text: the partition
@@ -232,21 +232,21 @@ class Arguments(unittest.TestCase):
 
     def test_good_command_lines(self):
         iso = "/mnt/bs1-backup/backshot1/pearos/pearOS-NiceC0re-2026.11-x86_64.iso"
-        self.accepted("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "thinkpad")
+        self.accepted("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "a100")
         self.accepted("BKOPEARTEST", iso, "/mnt/bs1-backup/backshot1/keys", "peartest")
 
     def test_bad_command_lines(self):
         iso, keys = "/x/p.iso", "/x/keys"
         self.refused("usage:")
         self.refused("usage:", "S7XMNF0Y787118", iso, keys)
-        self.refused("usage:", "S7XMNF0Y787118", iso, keys, "thinkpad", "extra")
-        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "thinkpad")
-        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "Thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "-thinkpad")
+        self.refused("usage:", "S7XMNF0Y787118", iso, keys, "a100", "extra")
+        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "a100")
+        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "a100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "A100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "-a100")
         self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "think.pad")
-        self.refused("absolute paths", "S7XMNF0Y787118", "p.iso", keys, "thinkpad")
-        self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "thinkpad")
+        self.refused("absolute paths", "S7XMNF0Y787118", "p.iso", keys, "a100")
+        self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "a100")
 
 
 class Pins(unittest.TestCase):
@@ -955,7 +955,6 @@ class RehearsalBs1(unittest.TestCase):
     def test_the_drive_is_a_fake_mybig512(self):
         self.assertIn("BIG=mybig512", QTEXT)
         self.assertIn('mkfs.xfs -q -L "$BIG"', QTEXT)
-        self.assertIn("BACKUP_LABEL=mybig512", (BS1 / "thinkpad.conf").read_text())
 
     def test_three_boots(self):
         for want in ("vm rescue rescue", "vm pearos drive typed", "vm pearos-nodrive - typed",
@@ -1152,8 +1151,10 @@ echo "$HOST $TDEV $SIZE $PT"
         grub.write_text(f"GRUB_DEFAULT=0\nGRUB_DISTRIBUTOR=\"pearOS NiceC0re\"\nGRUB_CMDLINE_LINUX_DEFAULT='{cmd}'\n"
                         "GRUB_CMDLINE_LINUX=\"\"\nGRUB_ENABLE_CRYPTODISK=y\n")
         cfg = self.t / "grub.cfg"
-        for f in ("chpasswd", "systemctl", "hostname"):
-            exe(self.bin / f, "#!/bin/sh\ncat >/dev/null 2>&1 </dev/null; exit 0\n")
+        for f in ("systemctl", "hostname"):
+            exe(self.bin / f, "#!/bin/sh\nexit 0\n")
+        # It reads its input, as the real one: else printf's SIGPIPE, under pipefail, ends the script (141).
+        exe(self.bin / "chpasswd", "#!/bin/sh\ncat >/dev/null\n")
         exe(self.bin / "grub-mkconfig", "#!/bin/sh\n{ echo '  cryptomount -u 0f1e2d3c4b5a49688776a5b4c3d2e1f0'; "
             f"sed -n \"s/^GRUB_CMDLINE_LINUX_DEFAULT='\\(.*\\)'$/  linux \\/boot\\/vmlinuz-linux-cachyos-lts \\1/p\" {grub}; }} >{cfg}\n")
         if subprocess.run(["sed", "--version"], capture_output=True).returncode != 0:

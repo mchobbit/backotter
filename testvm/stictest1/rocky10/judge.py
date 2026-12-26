@@ -108,7 +108,7 @@ line("FAIL" if status.get("nodes") != "0" or n < 50 else "PASS", "the two tools'
      (nd[:900] if status.get("nodes") != "0" else f"{n} nodes at and below the backed-up path, identical") if n >= 50 else f"only {n} nodes decoded: {rd('nodes-restic.err')[:300]}")
 # Backup leaves the source alone.
 sa = js("src-after.cmp.json") or {}
-d = sa.get("differences", {})
+d = sa.get("differences", "no comparison (src-after.cmp.json)")
 line("FAIL" if d else "PASS", "backup leaves the source's metadata (atimes) alone", json.dumps(d)[:600] if d else "identical before and after both backups")
 # Restore over existing.
 bad = []

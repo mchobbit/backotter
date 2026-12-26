@@ -1,0 +1,18 @@
+# What gate:fork-race:restic runs under Go's race detector
+# (testvm/test2/gate/fork-race.sh), and the data races it knows.
+#
+#   package DIR        # why: what of the fork's runs there beside goroutines
+#   known FILE: LINE   # a race of upstream's own, by the statement that takes
+#                      # no lock (its text, not its number, which moves), and
+#                      # where it is written down
+#
+# A race is known when one of its two accesses is at a "known" line and the
+# other is in the same file (or its stack is lost); every other one FAILs its
+# package's need.  Take a line out once upstream has fixed its race.
+
+package cmd/restic          # the commands' integration tests: backup, restore, dump and rewrite whole
+package internal/archiver   # the backup: archiver.go's warnedMu, --add-file, files read by their extents
+package internal/fs         # nodes read and written: sync.Maps of file systems and devices
+package internal/restorer   # the restore's workers: warnedMu, --delete, --exact, holes
+
+known internal/archiver/file_saver.go: fnr.node = node   # saveFile's, without the lock completeError writes it under when a blob save fails; in stock restic 0.20.0 too, seen only when a backup is cancelled (docs/design/holt-json.md, 2026-12-07)

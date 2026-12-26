@@ -168,8 +168,9 @@ class FactsHost(unittest.TestCase):
             f.write("%s  bko.img\n%s  bko.img.xz\n" % ("3" * 64, "4" * 64))
         with open(os.path.join(d, "done.exit"), "w") as f:
             f.write("0\n")
-        with open(os.path.join(d, "bko-holt.commit"), "w") as f:
-            f.write("a" * 40 + "\n")
+        for n, c in (("bko-holt", "a"), ("bko-rescue", "b")):
+            with open(os.path.join(d, n + ".commit"), "w") as f:
+                f.write(c * 40 + "\n")
         with open(os.path.join(d, "result.txt"), "w") as f:
             f.write("bko-bin set from round rel4\nmore\n")
         return tp
@@ -193,7 +194,7 @@ class FactsHost(unittest.TestCase):
         self.assertEqual(im["release"], {"name": "bko.img", "sha256": "3" * 64})
         self.assertEqual((im["test"]["name"], im["test"]["size"]), ("bko.img", 5))
         self.assertEqual(im["pin"], {"sha256": "5" * 64, "current": True, "bins_stale": False})
-        self.assertEqual((im["done_exit"], im["holt_commit"]), (0, "a" * 40))
+        self.assertEqual((im["done_exit"], im["holt_commit"], im["rescue_commit"]), (0, "a" * 40, "b" * 40))
         self.assertEqual(im["bko_bin_info"], "bko-bin set from round rel4")
         # the image moved: the pin isn't current
         os.utime(tp, ns=(1, 1))
@@ -201,11 +202,12 @@ class FactsHost(unittest.TestCase):
         self.assertFalse(j["images"]["netbsd"]["pin"]["current"])
         # no commit file, no pin, no done.exit
         os.remove(os.path.join(images, "netbsd", "bko-holt.commit"))
+        os.remove(os.path.join(images, "netbsd", "bko-rescue.commit"))
         os.remove(os.path.join(images, "netbsd", "done.exit"))
         shutil.rmtree(os.path.join(hr, "img-pin"))
         _, j = self.probe({"images": True, "guests": []}, extra=["--images", images, "--host-root", hr])
         im = j["images"]["netbsd"]
-        self.assertEqual((im["holt_commit"], im["done_exit"]), (None, None))
+        self.assertEqual((im["holt_commit"], im["rescue_commit"], im["done_exit"]), (None, None, None))
         self.assertEqual(im["pin"], {"sha256": None, "current": False, "bins_stale": False})
         # not asked for
         _, j = self.probe({"guests": []}, extra=["--images", images, "--host-root", hr])
@@ -278,6 +280,7 @@ class FactsHost(unittest.TestCase):
         self.assertEqual((p["tctl_c"], p["nvme_c"]), (47.75, {"nvme0": 32.85}))
         self.assertEqual((p["ram"]["mounted"], p["ram"]["reserve_rows"], p["ram"]["wait_rows"]), (True, 2, 0))
         self.assertEqual((p["mem_available_kib"], p["swap_used_kib"], p["pswpout"]), (57495328, 2244, 18062))
+        self.assertEqual(p["swap_out"], {"how": "all", "bytes": 18062 * os.sysconf("SC_PAGE_SIZE")})   # no /proc/swaps
         self.assertTrue(p["kvm"])
         self.assertEqual(p["diskstats"], {"nvme0n1": {"model": "FAKE_NVME_2TB", "sectors_written": 568163601},
                                           "sda": {"model": "FAKE_SATA_1TB", "sectors_written": 4000}})

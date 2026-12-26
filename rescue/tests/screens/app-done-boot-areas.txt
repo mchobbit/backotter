@@ -1,0 +1,78 @@
+ BackOtter rescue                                                           Done
+  ┌────────────────────────── lovelace is restored ──────────────────────────┐  
+  │                                                                          │  
+  │   [x] Make partitions           [x] Set up RAID and encryption           │  
+  │   [x] Make filesystems          [x] Ready the filesystems                │  
+  │   [x] Copy your files back      [x] Make it bootable                     │  
+  │   [x] Finish                                       in 0 s                │  
+  │ There were 2 warnings.  Warnings shows them.                             │  
+  │ At the next start, type the passphrase you chose for the disks.          │  
+  │                                                                          │  
+  │ Not in the backup, so still to do: da0p1 and 1 more (see < To do >).     │  
+  │                                                                          │  
+  │ The log couldn't be saved on the stick (this backup's machine has no     │  
+  │ folder on the stick).  It is at                                          │  
+  │   /var/run/bko-rescue/restore-logs/20261123T142630Z.log.gz               │  
+  │ in this computer's memory only: it's lost when the computer is turned    │  
+  │ off.                                                                     │  
+  │                                                                          │  
+  │ Remove the stick, then press Enter to restart into lovelace.             │  
+  │                                                                          │  
+  │  < Restart >    < Warnings >    < To do >    < Shell >    < Power off >  │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+                                                                                
+ Tab: buttons | Enter: press | s: shell | w: warnings                           
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddDDDDDDDDDDDddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+D 0;1;7;30;47
+b 0;37;44
+d 0;30;47
+s 0;40
+ BackOtter rescue                                                           Done
+  +-------------------------- lovelace is restored --------------------------+  
+  |                                                                          |  
+  |   [x] Make partitions           [x] Set up RAID and encryption           |  
+  |   [x] Make filesystems          [x] Ready the filesystems                |  
+  |   [x] Copy your files back      [x] Make it bootable                     |  
+  |   [x] Finish                                       in 0 s                |  
+  | There were 2 warnings.  Warnings shows them.                             |  
+  | At the next start, type the passphrase you chose for the disks.          |  
+  |                                                                          |  
+  | Not in the backup, so still to do: da0p1 and 1 more (see < To do >).     |  
+  |                                                                          |  
+  | The log couldn't be saved on the stick (this backup's machine has no     |  
+  | folder on the stick).  It is at                                          |  
+  |   /var/run/bko-rescue/restore-logs/20261123T142630Z.log.gz               |  
+  | in this computer's memory only: it's lost when the computer is turned    |  
+  | off.                                                                     |  
+  |                                                                          |  
+  | Remove the stick, then press Enter to restart into lovelace.             |  
+  |                                                                          |  
+  |  < Restart >    < Warnings >    < To do >    < Shell >    < Power off >  |  
+  +--------------------------------------------------------------------------+  
+                                                                                
+ Tab: buttons | Enter: press | s: shell | w: warnings                           

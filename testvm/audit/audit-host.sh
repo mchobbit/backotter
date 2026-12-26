@@ -22,7 +22,9 @@
 #                go test -count=1 -json -p 8 ./...; and go build ./cmd/restic
 #                with CGO_ENABLED=0 for each of CROSS (below)
 #   rustic_core  cargo test --all-targets --all-features --workspace
-#                --examples --no-fail-fast; the same with --doc; and, in a
+#                --examples --no-fail-fast -- --show-output (a test that
+#                returned early says why there: results.py counts it as
+#                skipped, not passed); the same with --doc; and, in a
 #                tree with vendor/walkdir (the fork: its patched walkdir is
 #                excluded from the workspace, so --workspace runs none of
 #                its tests), cargo test --manifest-path
@@ -186,7 +188,7 @@ run_rustic_core() {
     rust_env
     own_target "$SRC"
     step "cargo test" "$OUT/test.log" cargo "${CARGO_CFG[@]}" test --all-targets --all-features \
-        --workspace --examples --no-fail-fast
+        --workspace --examples --no-fail-fast -- --show-output
     step "cargo test --doc" "$OUT/doctest.log" cargo "${CARGO_CFG[@]}" test --doc --all-features \
         --workspace --no-fail-fast
     # The fork's vendored walkdir (longpath.rs, noatime.rs and its hunks in
@@ -195,7 +197,7 @@ run_rustic_core() {
     # baseline has none of these rows and the fork's show as added.
     if [[ -f vendor/walkdir/Cargo.toml ]]; then
         step "cargo test walkdir" "$OUT/walkdir.log" cargo "${CARGO_CFG[@]}" test \
-            --manifest-path vendor/walkdir/Cargo.toml --no-fail-fast
+            --manifest-path vendor/walkdir/Cargo.toml --no-fail-fast -- --show-output
     fi
     python3 "$here/results.py" cargo "$OUT"
 }

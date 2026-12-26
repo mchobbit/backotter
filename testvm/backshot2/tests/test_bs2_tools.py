@@ -161,6 +161,174 @@ class HostTools(unittest.TestCase):
                 held.close()
 
 
+DA, DBASE = "09d7" * 16 + ".0", "8ce1" * 16 + ".1"   # deepin's default deployment, its base
+DLAYER = "a769c2cac15c142a"
+
+
+def deepin_tree(root):
+    """deepin 25's Roota with _dde_data at persistent, as vm-mount mounts them, in small
+    (testvm/test2/tests/test_deepin_tree.py's shape): Roota's /usr and /etc empty."""
+    def put(p, text=""):
+        os.makedirs(os.path.dirname(f"{root}/{p}"), exist_ok=True)
+        with open(f"{root}/{p}", "w") as f:
+            f.write(text)
+    for d in ("usr", "etc", "opt", "var", "boot"):
+        os.makedirs(f"{root}/{d}")
+    put("etc/fstab", "UUID=p /persistent ext4 rw 0 2\n")
+    own = f"persistent/ostree/data/{DA}"
+    put(f"{own}/checkout/usr/share/deepin-immutable-ctl/state/ostree-parent", DBASE + "\n")
+    put(f"{own}/checkout/etc/which", "own\n")
+    put(f"{own}/config", f"upper={DLAYER}\nlower=default\n")
+    put("persistent/ostree/data/status.list", f"{DA}\n")
+    put(f"ostree/deploy/deepin/deploy/{DBASE}/usr/bin/env")
+    put(f"ostree/deploy/deepin/deploy/{DBASE}/etc/base")
+    os.makedirs(f"{root}/persistent/overlay/data/{DA}/usr-upper")
+    os.makedirs(f"{root}/persistent/overlay/data/layer-{DLAYER}/usr")
+    put("persistent/var/lib/x")
+
+
+class DeepinTools(unittest.TestCase):
+    """bs2a-20261216-0354: deepin25's tools were Roota copied raw, its /usr empty and its
+    layers (13.9 GiB) in, so tools_fresh() (no /usr/bin/env) never held, and tier0_cases()
+    died "its tools here aren't its generation ... after copying them"."""
+
+    def test_the_view_of_its_default_deployment(self):
+        with tempfile.TemporaryDirectory() as t:
+            deepin_tree(t)
+            v = dict(H.deepin_view(t))
+            self.assertEqual(sorted(v), ["etc", "usr"])           # (/opt: never in the tools)
+            over = "persistent/overlay/data"
+            self.assertEqual(v["usr"], ["mount", "-t", "overlay", "bko-tools-usr", "-o",
+                                        f"ro,lowerdir={t}/{over}/layer-{DLAYER}/usr:{t}/{over}/{DA}/usr-upper:"
+                                        f"{t}/persistent/ostree/data/{DA}/checkout/usr:"
+                                        f"{t}/ostree/deploy/deepin/deploy/{DBASE}/usr,redirect_dir=follow", f"{t}/usr"])
+            # /etc: no upper or lower layer dir here, its own files and its base's.
+            self.assertIn(f"lowerdir={t}/persistent/ostree/data/{DA}/checkout/etc:"
+                          f"{t}/ostree/deploy/deepin/deploy/{DBASE}/etc,", v["etc"][5])
+            self.assertEqual(v["etc"][-1], f"{t}/etc")
+
+    def test_a_layer_alone_is_bound(self):
+        with tempfile.TemporaryDirectory() as t:
+            deepin_tree(t)
+            shutil.rmtree(f"{t}/persistent/ostree/data/{DA}/checkout/etc")
+            self.assertEqual(dict(H.deepin_view(t))["etc"],
+                             ["mount", "--bind", f"{t}/ostree/deploy/deepin/deploy/{DBASE}/etc", f"{t}/etc"])
+
+    def test_any_other_source_has_none(self):
+        with tempfile.TemporaryDirectory() as t:
+            os.makedirs(f"{t}/usr/bin")
+            self.assertEqual(H.deepin_view(t), [])
+
+    def test_one_that_cant_be_put_together(self):
+        with tempfile.TemporaryDirectory() as t:
+            deepin_tree(t)
+            os.remove(f"{t}/persistent/ostree/data/{DA}/checkout/usr/share/deepin-immutable-ctl/state/ostree-parent")
+            with self.assertRaises(ValueError):
+                H.deepin_view(t)
+
+    def test_rsync_leaves_its_layers_out(self):
+        a = H.tools_rsync_args("/w/mnt", "/s/tools", deepin=True)
+        for x in ("/persistent/*", "/ostree/*", "/sysroot/*"):
+            self.assertIn(f"--exclude={x}", a)
+        self.assertFalse([w for w in H.tools_rsync_args("/w/mnt", "/s/tools") if "persistent" in w])
+
+    def test_copy_tools_mounts_the_view_and_takes_it_down(self):
+        """copy_tools() on a deepin: /usr and /etc mounted (by mount(2)) before the rsync,
+        which leaves the layers out, and unmounted, last first, before vm-umount."""
+        calls = []
+
+        def run(argv, **kw):
+            calls.append(("run", list(argv)))
+            if argv[0].endswith("/vm-mount"):
+                deepin_tree(argv[-1])
+                return subprocess.CompletedProcess(argv, 0, "deepin: Roota at /\n", "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        def sh(argv, **kw):
+            calls.append(("sh", list(argv), (kw.get("env") or {}).get("LIBMOUNT_FORCE_MOUNT2")))
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(H, "RAM", f"{t}/ram"), \
+                mock.patch.object(H, "VMS", f"{t}/vms"), mock.patch.object(H.subprocess, "run", run), \
+                mock.patch.object(H, "sh", sh), mock.patch.object(H, "du_bytes", lambda p: 7), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            os.makedirs(f"{t}/vms/deepin25")
+            os.makedirs(f"{t}/d")
+            n = H.copy_tools("deepin25", f"{t}/k", f"{t}/d", "img:ab")
+            with open(f"{t}/d/tools.json") as f:
+                self.assertEqual(json.load(f)["gen"], "img:ab")
+        self.assertEqual(n, 7)
+        self.assertIn("deepin's default deployment", err.getvalue())
+        mounts = [c for c in calls if c[0] == "sh" and c[1][0] == "mount"]
+        self.assertEqual([c[1][-1].rsplit("/", 1)[1] for c in mounts], ["usr", "etc"])
+        self.assertTrue(all(c[2] == "always" for c in mounts))
+        rs = [c[1] for c in calls if c[0] == "sh" and c[1][0] == "rsync"]
+        self.assertEqual(len(rs), 1)
+        self.assertIn("--exclude=/persistent/*", rs[0])
+        i = calls.index(next(c for c in calls if c[0] == "sh" and c[1][0] == "rsync"))
+        after = [c[1] for c in calls[i + 1:] if c[0] == "run"]
+        self.assertEqual([a[0] for a in after[:2]], ["umount", "umount"])
+        self.assertTrue(after[0][1].endswith("/etc") and after[1][1].endswith("/usr"))
+        self.assertTrue(after[2][0].endswith("/vm-umount"))
+
+
+class OldHolt(unittest.TestCase):
+    """old_holt(): bin/'s bko-holt (no BS2_HOLT) more than a day older than the host's
+    promoted holt-bin, and another build, or bin/'s bs2_plan (no BS2_PLANNER) that old, is
+    said at a preparation and a tier 0 sweep (bs2a-20261216-0354 and -0451: bin/'s of
+    2026-12-01 refused Deepin 25 at its dump and in every tier 0 plan); never a refusal."""
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.t)
+        os.makedirs(f"{self.t}/bin")
+        self.bin, self.plan, self.promoted = f"{self.t}/bin/bko-holt", f"{self.t}/bin/bs2_plan", f"{self.t}/holt-bin"
+        for p, body, age in ((self.bin, b"old", 15 * 86400), (self.plan, b"plan", 15 * 86400), (self.promoted, b"new", 0)):
+            with open(p, "wb") as f:
+                f.write(body)
+            self.age(p, age)
+        self.env = mock.patch.dict(os.environ)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        os.environ.pop("BS2_HOLT", None)
+        os.environ.pop("BS2_PLANNER", None)
+
+    @staticmethod
+    def age(p, s):
+        t0 = 1_800_000_000 - s
+        os.utime(p, (t0, t0))
+
+    def old(self):
+        with mock.patch.object(H, "ROOT", self.t):
+            return H.old_holt(self.bin, self.promoted, self.plan)
+
+    def test_said_when_older_and_another_build(self):
+        w = self.old()
+        self.assertIn("warning", w)
+        self.assertIn(f"BS2_HOLT={self.promoted}", w)
+        self.assertIn(self.plan, w)
+
+    def test_not_with_bs2_holt_and_bs2_planner(self):
+        os.environ["BS2_HOLT"] = self.promoted
+        w = self.old()
+        self.assertNotIn("BS2_HOLT=", w)
+        self.assertIn(self.plan, w)                       # the planner is still bin/'s
+        os.environ["BS2_PLANNER"] = self.plan
+        self.assertIsNone(self.old())
+
+    def test_not_when_the_same_or_recent(self):
+        self.age(self.plan, 0)
+        with open(self.promoted, "wb") as f:
+            f.write(b"old")
+        self.assertIsNone(self.old())                     # the same build, copied later
+        with open(self.promoted, "wb") as f:
+            f.write(b"new")
+        self.age(self.promoted, 15 * 86400 - 3600)
+        self.assertIsNone(self.old())                     # within a day
+
+    def test_not_without_a_holt_bin(self):
+        os.remove(self.promoted)
+        self.assertIsNone(self.old())
+
+
 class Tier0Tools(unittest.TestCase):
     """tier0_cases(): dry runs as root in tools copied where it runs; never silently none."""
 

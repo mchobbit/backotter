@@ -5,6 +5,8 @@
   og2-host run KEEP/job.json     run one job (og2lib/hostrun.py run_job); prints its result
   og2-host probe RUN             this host's jobs of RUN, the stop file and t2's batch beacon (JSON)
   og2-host stop RUN [JOB...]     touch RUN/stop (no JOB) and each job's stop file
+  og2-host residue               what og2 left here: loop and dm devices, mounts, processes, RAM dirs,
+                                 paths the janitor's plan does not classify (og2lib/stoptest.py; JSON)
   og2-host prove NAME RUN [--tools K=ABS]... [--round-bin ABS]
                                  plant NAME's job here (og2lib/plants.py prove_here): a copy of
                                  og2-wt patched (or its wrapper), the harness, the copy deleted;
@@ -20,7 +22,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from og2lib import Og2Error, hostrun, plants  # noqa: E402
+from og2lib import Og2Error, hostrun, plants, stoptest  # noqa: E402
 
 EXIT = {"PASS": 0, "FAIL": 1, "HARNESS": 3, "STOPPED": 5}
 
@@ -38,6 +40,9 @@ def main(argv=None):
             return EXIT[res["verdict"]]
         if word == "probe" and len(rest) == 1:
             print(json.dumps(hostrun.probe(rest[0]), sort_keys=True))
+            return 0
+        if word == "residue" and not rest:
+            print(json.dumps(stoptest.residue(), sort_keys=True))
             return 0
         if word == "prove" and len(rest) >= 2:
             tools, rb, i = {}, None, 2

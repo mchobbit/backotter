@@ -177,6 +177,18 @@ fn el10_release_labels_are_kept() {
     assert!(!release_label("almalinux-desktop"));
 }
 
+/// CentOS Stream 10's DVD volume label ("CentOS-Stream-10-BaseOS-x86_64",
+/// the pinned 20261207.0 ISO's) is a release label, on another system's
+/// dump too.
+#[test]
+fn centos_stream_release_label_is_kept() {
+    let d = parse(r#"{"os": {"id": "debian"}, "storage": {"disks": [{"name": "vda", "serial": "1", "partitions": [{"content": {"type": "iso9660", "label": "CentOS-Stream-10-BaseOS-x86_64"}}]}]}}"#).unwrap();
+    let (r, red) = redact(&d);
+    assert_eq!(r.pretty(), d.pretty(), "{}", red.summary(true));
+    assert!(release_label("centos-stream-10-baseos-x86_64"));
+    assert!(!release_label("centos-home"));
+}
+
 /// Proxmox VE: its installer's default hostname kept (os-release says
 /// Debian, so "proxmox" isn't an os word), and its ISO's names as
 /// release labels.

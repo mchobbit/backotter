@@ -27,9 +27,14 @@ bko kernel "$(uname -r)"
 bko systemd "$(systemctl --version | head -1)"
 
 # --- Secure Boot, TPM ---------------------------------------------------------
-efivar() {  # NAME-GUID: the variable's data bytes (after the 4 attribute bytes), as hex
-    local f=/sys/firmware/efi/efivars/$1
-    [[ -r $f ]] && od -An -tx1 -v -j4 "$f" | tr -d ' \n'
+# efivar NAME-GUID: the variable's data bytes (after the 4 attribute bytes),
+# as hex.  od reads the whole variable, no -j: uutils' od (Ubuntu 26.10's
+# 0.12) fails "cannot skip past end of combined input" on an efivarfs file.
+efivar() {
+    local f=/sys/firmware/efi/efivars/$1 b=()
+    [[ -r $f ]] || return 1
+    read -r -d '' -a b < <(od -An -tx1 -v "$f") || true
+    (( ${#b[@]} > 4 )) && printf '%s' "${b[@]:4}"
 }
 sb=$(efivar SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c); sm=$(efivar SetupMode-8be4df61-93ca-11d2-aa0d-00e098032b8c)
 bko secure_boot "${sb:-none}"

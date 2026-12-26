@@ -13,7 +13,14 @@ Usage: vm-store init ROOT --role mirror|cache [--cap SIZE --floor SIZE]
        vm-store gc [--keep N|all] [--prune-only] [--dry-run] [--json]
        vm-store list [GUEST] [--source NAME] [--json]
        vm-store status [--farm] [--json]
-       vm-store verify [--where local|bigfoot] [GUEST...] [--json]
+       vm-store verify [--where local|bigfoot] [GUEST...] [--deep] [--json]
+       vm-store publish --from DIR --inputs [in.NAME] [--include GLOB]... [--exclude GLOB]... [--note T] [--push]
+       vm-store link --inputs in.NAME[@VID]... [--adopt] [--hold TOKEN [--pid PID] [--hours N]] [--offline] [--dry-run]
+       vm-store hold in.NAME[@VID] TOKEN [--pid PID] [--hours N]
+       vm-store release TOKEN [in.NAME]
+       vm-store export in.NAME[@VID] DIR
+       vm-store status --inputs [--json]
+       vm-store verify --where bigfoot --sha in.NAME[@VID]...
 
 Chopin publishes vms/GUEST into its mirror (/bkoscratch/bko-store), weekly
 for changed guests, and pushes it to Bigfoot (/media/DantePool/bt/BkoStore),
@@ -21,11 +28,15 @@ the copy of record, which only Chopin talks to; the other hosts' caches
 (/bkoscratch/bko-cache) fetch a version from Chopin with ensure (with Chopin
 down, they use what they hold, as --offline), which prints a guest
 folder made of it (disks as links to read-only objects: boot it with --ram or
---snapshot); on a cache host, link points vms/GUEST at it.
+--snapshot); on a cache host, link points vms/GUEST at it.  Rebuild inputs
+(installer ISOs and other build media) are entries in.NAME of kind inputs
+(docs/design/iso-store.md): `link --inputs` points /bkoscratch/rebuild-inputs/NAME
+at reflink copies of them, on a cache or on Chopin.
 testvm/store/README.md has the rest, and
 docs/design/image-store.md the contract.
 
-Exit status: 0 ok, 1 failure, 2 usage, 3 busy (try later), 4 no room.
+Exit status: 0 ok, 1 failure, 2 usage, 3 busy (try later), 4 no room, 6 no such
+inputs entry.
 """
 import sys
 from pathlib import Path

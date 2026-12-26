@@ -104,9 +104,9 @@ The defaults are what every host had before the table had limits.
 Ties (tie_key, tie_order; docs/design/img-speed.md F13, FD2).  A planner that rates two
 hosts the same (the same load so far, the same finish) breaks the tie by tie_key: the host's
 class (class_rank: big first), then its heat (the cooler first), then its place in the
-table, never by the table's order alone, so Chopin, the first row, no longer gets every
-tie.  The table's order stays what lists keep (names, reports); nothing reads its first row
-as the fleet host (that is the fleet role: guest.py first_host).
+table, never by the table's order alone, which gave Chopin, the first row, every tie.
+The table's order stays what lists keep (names, reports); nothing reads its first row as
+the fleet host (that is the fleet role: guest.py first_host).
 
 Command line (what hosts.sh wraps; exit 0 ok, 1 no such host, 2 usage or a bad table):
     hosts.py names [--all] [--default] [--role R] [--class C] [--arch A] [--field F] [--ties]

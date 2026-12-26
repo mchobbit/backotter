@@ -1,0 +1,13 @@
+{
+ "kind": "wrap",
+ "harness": "S3bb",
+ "target": "bb.tree.linux-f2fs",
+ "tool": "rustic",
+ "budget_slot_min": 90,
+ "expect": {
+  "kind": "guest",
+  "fsmeta_kind": "acl",
+  "direction": "->rustic-bko"
+ },
+ "note": "§10 S3: in the Linux guest (f2fs), rustic-bko's restore, then the first named-user ACL entry of the first file (sorted) that has one removed (setfacl -x); found as an acl difference between the source's and the restore's getfacl listings (and fsmeta's system.posix_acl_access where python3 is), blaming rustic-bko. Local proof (stand-in layer): tests/test_og2_s3.py."
+}

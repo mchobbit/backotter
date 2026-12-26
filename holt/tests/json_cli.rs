@@ -35,8 +35,11 @@ fn run_in(args: &[&str], env: &[(&str, &str)], stdin: Option<&str>) -> (Output, 
         "{args:?}: give --sysroot"
     );
     let mut c = Command::new(exe());
+    // Nor the archiver thread cap (load/archcap.rs) a shell may export,
+    // which changes the plans and their plan_sha256.
     c.args(args)
         .env_remove("BKO_HOLT_NO_COMMIT")
+        .env_remove("BKO_ARCHIVER_THREADS")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (k, v) in env {
@@ -1475,6 +1478,21 @@ fn recovery_words_is_a_document() {
         (Some(false), Some("count"), Some(11))
     );
     assert!(!std::path::Path::new(&pw1).exists());
+    // Its document cut short (the reader gone): OUT is written, so 0, and
+    // the lost words are told.
+    let pw2 = k.join("2").to_string_lossy().into_owned();
+    std::fs::write(k.join("typed"), &typed).unwrap();
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    drop(theirs);
+    let o = Command::new(exe())
+        .args(["recovery-words", &pw2, "--json"])
+        .stdin(std::fs::File::open(k.join("typed")).unwrap())
+        .stdout(std::os::fd::OwnedFd::from(ours))
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(err(&o).starts_with("bko-holt: standard output: Broken pipe"), "{}", err(&o));
+    assert_eq!(std::fs::read_to_string(&pw2).unwrap(), words);
     // A directory others may enter, more than 1 KiB, no --json, a word as OUT.
     std::fs::set_permissions(&k, std::fs::Permissions::from_mode(0o755)).unwrap();
     let (o, read) = run_in(&["recovery-words", &pw1, "--json"], &[], Some(words));
@@ -1530,8 +1548,9 @@ fn luks_headers_fetches_what_load_reads() {
     std::fs::write(
         &arch,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\nfor a; do last=$a; done\nf='{}'/\"${{last##*/}}\"\n[ -f \"$f\" ] || {{ echo 'error: Path not found' >&2; exit 1; }}\ncat \"$f\"\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\nprintf '%s %s %s\\n' \"$OPENDAL_ENDPOINT\" \"$OPENDAL_ROOT\" \"$OPENDAL_USER\" > '{}'\nfor a; do last=$a; done\nf='{}'/\"${{last##*/}}\"\n[ -f \"$f\" ] || {{ echo 'error: Path not found' >&2; exit 1; }}\ncat \"$f\"\n",
             t.p("/argv").display(),
+            t.p("/env").display(),
             snap.display()
         ),
     )
@@ -1659,7 +1678,10 @@ fn luks_headers_fetches_what_load_reads() {
         );
     }
     let argv = without_profiles(&std::fs::read_to_string(t.p("/argv")).unwrap());
-    assert!(argv.starts_with(&format!("--repository\nsftp://nas.local/bko\n--password-file\n{}\n--no-progress\ndump\n1a2b3c4d:/.bko-holt/luks-headers/", path("pw"))), "{argv}");
+    // The sftp repository through opendal (bko_holt::sftp), its address in
+    // the variables.
+    assert!(argv.starts_with(&format!("--repository\nopendal:sftp\n--password-file\n{}\n--no-progress\ndump\n1a2b3c4d:/.bko-holt/luks-headers/", path("pw"))), "{argv}");
+    assert_eq!(std::fs::read_to_string(t.p("/env")).unwrap(), "ssh://nas.local:22 /bko root\n");
     assert!(!argv.contains("repository password") && !out(&o).contains("repository password"));
     // load takes DIR: no problem with the headers there (the missing
     // header's problem, naming this command, is scenarios.rs's, on mapped
@@ -1716,7 +1738,7 @@ fn luks_headers_fetches_what_load_reads() {
     // left out, so they are --glob arguments, with no glob file.
     assert!(
         with.get_str("text").unwrap().contains(
-            "restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt/source-open.json' --glob '!/.bko-holt' "
+            "restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt/source-open.json' --glob '!/.bko-holt/**' --glob '!/.bko-holt' "
         ) && !with.get_str("text").unwrap().contains("restore.globs"),
         "{}",
         with.get_str("text").unwrap()
@@ -2105,7 +2127,7 @@ fn snapshot_layout_writes_the_snapshots_own_layout() {
     assert_eq!(
         argv,
         format!(
-            "--repository\nsftp://nas.local/bko\n--password-file\n{pw}\n--no-progress\ndump\n1a2b3c4d:/.bko-holt/system.json\n"
+            "--repository\nopendal:sftp\n--password-file\n{pw}\n--no-progress\ndump\n1a2b3c4d:/.bko-holt/system.json\n"
         )
     );
     assert!(!out(&o).contains("repository password"));
@@ -2299,6 +2321,18 @@ fn source_refuses_its_arguments() {
                 "vda",
                 "--altroot",
                 "/",
+                "--json",
+            ],
+            "bko-holt source open: --altroot needs an absolute directory, not /",
+        ),
+        (
+            &[
+                "source",
+                "open",
+                "--disk",
+                "vda",
+                "--altroot",
+                "//./",
                 "--json",
             ],
             "bko-holt source open: --altroot needs an absolute directory, not /",

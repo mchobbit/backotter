@@ -11,7 +11,7 @@
 //! that boot (`PCLinuxOS`'s repository has it), each of its images is made
 //! again by dracut, under the name it has.
 
-use super::commands::{Builder, Cmd, DRACUT_ONE_IMAGE};
+use super::commands::{Builder, Cmd, DRACUT_ONE_IMAGE, DRACUT_ONE_IMAGE_TAB};
 use crate::boot::MKINITRD_RH;
 use crate::json::Value;
 use std::path::Path;
@@ -32,15 +32,28 @@ fn s(v: &Value, k: &str) -> Option<String> {
 ///   this machine's devices under their names here (seen on the pclinuxos
 ///   guest; `BLKID_FILE` in the environment doesn't stop it), so an empty tmpfs
 ///   is over /etc/blkid meanwhile.
+///
+/// The directory's mtime is kept in it, as `.delete.map.bko-holt` (made in
+/// /tmp, then renamed in, once the owner's delete.map is aside), and taken
+/// out again last.  A kill while mkinitrd runs (bko-holt's SIGKILL after a
+/// stop, a power cut) leaves it, the owner's file aside and mkinitrd's
+/// delete.map (audit mut-9b): with it there, a run again is a rerun, which
+/// removes that delete.map first, puts nothing aside again (what is aside
+/// is the owner's) and keeps the first run's mtime.  Without it, a
+/// delete.map.bko-holt already there is the owner's too (a stop before the
+/// mark was made, or an older bko-holt's kill): it isn't overwritten.
 pub(crate) const MKINITRD_ONE: &str = "k=$1; [ -d \"/lib/modules/$k/kernel\" ] || { echo \"kernel $k has no modules: its restored /boot/initrd-$k.img stays\"; exit 0; }; \
 INITRDOPTS=; c=/etc/sysconfig/installkernel; [ ! -f \"$c\" ] || . \"$c\"; \
-m=/usr/lib/kbd/keymaps/i386/include/delete.map; w=; o=; \
-if [ -f \"$m.gz\" ]; then w=$(mktemp) && touch -r \"${m%/*}\" \"$w\" || exit; if [ -e \"$m\" ] || [ -L \"$m\" ]; then mv \"$m\" \"$m.bko-holt\" || exit; o=1; fi; fi; \
+m=/usr/lib/kbd/keymaps/i386/include/delete.map; q=${m%/*}/.delete.map.bko-holt; w=; o=; \
+if [ -f \"$m.gz\" ]; then if [ -e \"$q\" ]; then rm -f \"$m\" || exit; \
+else w=$(mktemp) && touch -r \"${m%/*}\" \"$w\" || exit; \
+if [ ! -e \"$m.bko-holt\" ] && [ ! -L \"$m.bko-holt\" ] && { [ -e \"$m\" ] || [ -L \"$m\" ]; }; then mv \"$m\" \"$m.bko-holt\" || exit; fi; \
+mv -f \"$w\" \"$q\" || exit; fi; w=1; [ ! -e \"$m.bko-holt\" ] && [ ! -L \"$m.bko-holt\" ] || o=1; fi; \
 b=; [ ! -d /etc/blkid ] || { mount -n -t tmpfs tmpfs /etc/blkid && b=1; }; \
 mkinitrd -f \"/boot/initrd-$k.img\" \"$k\" $INITRDOPTS; s=$?; \
 [ -z \"$b\" ] || umount -n /etc/blkid || umount -n -l /etc/blkid; \
 [ -z \"$o\" ] || mv -f \"$m.bko-holt\" \"$m\" || [ \"$s\" -ne 0 ] || s=1; \
-[ -z \"$w\" ] || { touch -r \"$w\" \"${m%/*}\" && rm -f \"$w\"; } || [ \"$s\" -ne 0 ] || s=1; exit \"$s\"";
+[ -z \"$w\" ] || { w=$(mktemp) && mv -f \"$q\" \"$w\" && touch -r \"$w\" \"${m%/*}\" && rm -f \"$w\"; } || [ \"$s\" -ne 0 ] || s=1; exit \"$s\"";
 
 /// The kernels whose image load makes again: the dump's images the
 /// generator made (mkinitrd, or dracut where it made the ones that boot)
@@ -240,7 +253,8 @@ impl Builder<'_> {
         }
         made.iter()
             .map(|k| {
-                Cmd::new(&["chroot", t, "sh", "-c", DRACUT_ONE_IMAGE, "sh", k, &format!("/boot/initrd-{k}.img")])
+                let image = format!("/boot/initrd-{k}.img");
+                self.dracut_one(t, DRACUT_ONE_IMAGE, DRACUT_ONE_IMAGE_TAB, k, &image)
                     .why(format!("kernel {k}'s initramfs, under the name GRUB boots it by, with the restored image's modules and resume"))
             })
             .collect()

@@ -590,15 +590,20 @@ def record(out, logdir, guest):
 
 
 FAKE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "rescue", "fake-bko-holt")
+# A `start` event's pid: the fake gives its own (bko-rescue stops the run by it), a recording the recorded run's.
+START_PID = re.compile(r'^(\{"event":"start",.*?"pid":)\d+', re.M)
 
 
 def replay(scen):
+    import select
     import subprocess
     import tempfile
     calls = sorted(d for d in os.listdir(scen) if os.path.isdir(os.path.join(scen, d)))
     if not calls:
         return fail(["%s: no calls" % scen])
     errs, hashed = [], 0
+    # Every call has w open, and so has the watcher it leaves behind, which logs into tmp what became of the keys.
+    r, w = os.pipe()
     with tempfile.TemporaryDirectory(prefix="ht1-replay-") as tmp:
         os.chmod(tmp, 0o700)
         keys = os.path.join(tmp, "keys")
@@ -641,7 +646,7 @@ def replay(scen):
                     i += 2
                     continue
                 i += 1
-            p = subprocess.run([sys.executable, "-I", FAKE] + argv, env=env, capture_output=True, timeout=600)
+            p = subprocess.run([sys.executable, "-I", FAKE] + argv, env=env, capture_output=True, timeout=600, pass_fds=(w,))
             want_exit = 0
             if os.path.isfile(os.path.join(d, "exit")):
                 with open(os.path.join(d, "exit")) as f:
@@ -666,8 +671,11 @@ def replay(scen):
             else:
                 with open(os.path.join(d, "events"), encoding="utf-8", errors="surrogateescape") as f:
                     rec = "".join(l.strip() + "\n" for l in f if l.strip().startswith("{"))
-            if out != rec:
+            if START_PID.sub(r"\1*", out) != START_PID.sub(r"\1*", rec):
                 errs.append("%s: its output isn't the recording's" % c)
+        os.close(w)
+        select.select([r], [], [], 60)      # the watchers are done: tmp can go
+    os.close(r)
     if errs:
         return fail(["%s: %s" % (scen, e) for e in errs])
     print("%d calls replayed in order, each by its own recording, %d --expect-plan from the plan before it" % (len(calls), hashed))

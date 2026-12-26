@@ -112,8 +112,8 @@ def parse_keep(s):
             keep["fails"] = True
             continue
         k, _, v = part.partition("=")
-        if k not in ("days", "newest", "hours") or not v.isdigit():
-            raise Usage(f"bad keep {part!r}: days=N, hours=N, newest=N or fails")
+        if k not in ("days", "faildays", "newest", "hours") or not v.isdigit():
+            raise Usage(f"bad keep {part!r}: days=N, faildays=N, hours=N, newest=N or fails")
         keep[k] = int(v)
     return keep
 
@@ -287,6 +287,30 @@ def verdict_index(base):
     return _VERDICTS[base]
 
 
+OG2_RUNS = "/bkoscratch/og2/runs/"
+OG2_FINDING_DAYS = 14   # an og2 job dir with a finding: kept 14 days (ottergrind2.md §5.1)
+
+
+def og2_verdict(unit, now=None):
+    """An og2 job dir RUN/JOB: its KEEP/verdict.json's (og2-host writes it): PASS for PASS,
+    HARNESS or STOPPED; FAIL (a finding) until its file is FINDING_DAYS old, then EXPIRED;
+    None without one.  testvm/og2/og2lib/janitor.py og2_verdict() is the same rule, tested."""
+    p = os.path.join(unit, "verdict.json")
+    try:
+        with open(p) as f:
+            v = json.load(f)
+    except (OSError, ValueError):
+        return None
+    verdict = v.get("verdict") if isinstance(v, dict) else None
+    if verdict != "FAIL":
+        return "PASS" if verdict in ("PASS", "HARNESS", "STOPPED") else None
+    try:
+        age = (now or time.time()) - os.stat(p).st_mtime
+    except OSError:
+        return "FAIL"
+    return "EXPIRED" if age > OG2_FINDING_DAYS * 86400 else "FAIL"
+
+
 def bs2_verdict(unit):
     """A BackShot2 case dir RUN-tN/CASE: its verdict from runs/RUN/*.jsonl (the newest row),
     FIXED when a later PASS of the same case (a replay, any run) followed a FAIL.  None when
@@ -304,6 +328,42 @@ def bs2_verdict(unit):
         if any(r[2] == "PASS" and r[1] > last for r in rows):
             return "FIXED"
     return v
+
+
+def holt_run_verdict(unit):
+    """A HoltTest1 run dir (holttest1d/RUN: a dir per guest, an earlier attempt's moved
+    to GUEST.N): PASS when it has a guest dir and every one of them (earlier attempts too)
+    has a report.txt whose last RESULT line is "RESULT: PASS" and no logs/kept.txt saying the
+    run was swept (rows_holt's PASS); else why not, naming the first guest that isn't."""
+    try:
+        guests = sorted(e.name for e in os.scandir(unit) if e.is_dir(follow_symlinks=False))
+    except OSError:
+        return "unreadable"
+    if not guests:
+        return "no guest dirs"
+    for g in guests:
+        try:
+            with open(os.path.join(unit, g, "report.txt"), errors="replace") as f:
+                res = [l.rstrip("\n") for l in f if l.startswith("RESULT:")]
+        except OSError:
+            return f"{g}: no report.txt"
+        if not res or res[-1].strip() != "RESULT: PASS":
+            return f"{g}: {res[-1].strip() if res else 'no RESULT line'}"
+        try:
+            with open(os.path.join(unit, g, "logs", "kept.txt"), errors="replace") as f:
+                if f.read(64).startswith("swept:"):
+                    return f"{g}: swept"
+        except OSError:
+            pass
+    return "PASS"
+
+
+def run_verdict(unit):
+    """The verdict of a run record: a BackShot2 case (in a RUN-tN dir) by bs2_verdict, anything
+    else as a HoltTest1 run dir.  "PASS" only for a run that passed."""
+    if re.search(r"-t[0-9]+\Z", os.path.basename(os.path.dirname(unit))):
+        return bs2_verdict(unit) or "no verdict found"
+    return holt_run_verdict(unit)
 
 
 # ---- the plan ----------------------------------------------------------------------------
@@ -362,12 +422,15 @@ def plan(rules, host=HOSTNAME, now=None, min_idle_hours=6, sizes=True):
                 why = f"younger than {rule['keep']['days']} days"
             elif "hours" in rule["keep"] and u["changed"] and now - u["changed"] < rule["keep"]["hours"] * 3600:
                 why = f"younger than {rule['keep']['hours']} h"
+            elif ("faildays" in rule["keep"] and u["changed"] and now - u["changed"] < rule["keep"]["faildays"] * 86400
+                  and (v := run_verdict(p)) != "PASS"):
+                why = f"younger than {rule['keep']['faildays']} days and not a passed run ({v})"
             elif rule["keep"].get("fails") and not (os.path.exists(os.path.join(p, ".janitor-release"))
                                                     or any(fnmatch.fnmatch(p, h) for h in releases)):
-                v = bs2_verdict(p)
+                v = og2_verdict(p, now) if p.startswith(OG2_RUNS) else bs2_verdict(p)
                 if v is None:
                     why = "no verdict found for it (held as triage)"
-                elif v not in ("PASS", "FIXED"):
+                elif v not in ("PASS", "FIXED", "EXPIRED"):
                     why = f"verdict {v}, not fixed (held as triage)"
             u["keep"] = why
             units.append(u)

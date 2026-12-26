@@ -34,8 +34,8 @@ Each boot: the image as a 16 GiB qcow2 overlay in --work, through vm-run (the
 platform's rescuer guest's vm-run-options less its disks and firmware, and
 img-boot.d's disk_bus, as ht1-bsd.sh's +img boots it), its serial console on
 our pipe (img-boot.py's way), its human monitor on a unix socket.  At the
-serial menu ("Choose [1-4]: ") Shell is picked and sshd started with a key of
-this run's (img-boot.py's shell_lines), the shell left again; the binary and
+serial menu ("Choose [1-4]: "; since RT13 through bko-rescue's first screen,
+SerialLine.to_menu) Shell is picked and sshd started with a key of this run's (img-boot.py's shell_lines), the shell left again; the binary and
 run.sh (the guest's side: stty -a before and after, --profile, --check-tty,
 the spike, the spike's panic) are copied to /tmp/bko-spike over ssh.  Then:
 
@@ -316,6 +316,21 @@ class SerialLine:
                 self.cv.notify_all()
 
     def expect(self, *patterns, timeout):
+        i = self.wait(patterns, timeout)
+        m = self.last
+        if patterns[i] is bt.MENU and not bt.OLD_MENU.fullmatch(m[0]):
+            self.to_menu(m)
+        return i
+
+    def to_menu(self, m):
+        """bko-rescue's first screen (RT13), as boot-test.py's Console.to_menu: s (Tab
+        first when no list has the focus) to its shell, there the console's menu."""
+        self.send("s" if b"Arrows" in (m[1] or b"") else "\ts" if m[1] is not None else "s\n")
+        self.wait((bt.PROMPT,), 60)
+        self.send(bt.TO_MENU + "\n")
+        self.wait((bt.OLD_MENU,), 60)
+
+    def wait(self, patterns, timeout):
         end = time.monotonic() + timeout
         with self.cv:
             while True:

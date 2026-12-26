@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""og2-fault-guest: OtterGrind2's S4a fault guest (docs/design/ottergrind2.md §4.4; OG2-7), the body of
+og2-host's `faultguest` jobs (dump.failing-disk, dump.damaged-stack, prop.P7-mdlvm, RMvm's
+replay.vm-fg).  debian13-stack under `vm-run --snapshot` only; every dm table, md array, LVM VG and
+mount over a failing device lives inside the guest, never on a host's kernel.
+
+  og2-fault-guest gen TARGET SEED            print the case SEED draws (no VM)
+  og2-fault-guest scripts CASE [--run R --job J]
+                                             print the guest scripts a case runs (layout or stack,
+                                             the dm create and fault scripts, the cleanup): no VM
+  og2-fault-guest run JOB.json               one job as og2-host runs it (OG2_KEEP, OG2_RAM, OG2_TREE
+                                             set by og2-host; a host under cmp-run.sh --reserve 5 3)
+  og2-fault-guest replay CASE... [--holt BIN] [--keep DIR]
+                                             CASEs again in one boot (a host; RAM in /mnt/bko-ram),
+                                             findings into DIR/replay-findings.jsonl
+  og2-fault-guest plain-holt [--tree T]      build S4a's plain bko-holt (a host); prints path, sha256
+  og2-fault-guest vm-queue [--freeze on|off] [--stage WT] [--run-start ISO]
+                                             the controller's RMvm queue (the window's VM cases: open
+                                             and fixed-this-run SIGs, newest fixes first, 2 guest-hours);
+                                             --freeze on: every VM SIG from the next stage on (§8.4)
+
+Exit: 0 ran, 1 a replay found its SIG again, 2 bad usage, 3 HARNESS.
+"""
+
+import argparse
+import json
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from og2lib import Og2Error, read_json, ram_root, utc_stamp, write_json  # noqa: E402
+from og2lib import faults as F  # noqa: E402
+from og2lib import faultguest as FG  # noqa: E402
+from og2lib import faultcase as FC  # noqa: E402
+
+TREE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def cmd_gen(a):
+    print(json.dumps(F.gen_case(a.target, int(a.seed)), indent=1, sort_keys=True))
+    return 0
+
+
+def cmd_scripts(a):
+    c = read_json(a.case)
+    if not isinstance(c, dict):
+        raise Og2Error(f"{a.case}: not a case")
+    if c["target"] == "dump.failing-disk":
+        print("# layout\n" + F.layout_script(c, a.run, a.job))
+        nm, create, fault = F.arm_script(c, a.run, a.job, int(c["disk_bytes"]) // F.SECTOR)
+        print(f"# dm {nm}: create\n{create}\n# fault\n{fault}")
+    else:
+        print("# stack\n" + F.stack_script(c, a.run, a.job))
+    print("# cleanup\n" + F.cleanup_script(a.run, a.job))
+    return 0
+
+
+def cmd_run(a):
+    os.environ["OG2_JOB"] = a.job
+    return FG.handler_main()
+
+
+def cmd_replay(a):
+    cases = []
+    for p in a.cases:
+        c = read_json(p)
+        if not isinstance(c, dict) or c.get("target") not in F.TARGETS:
+            raise Og2Error(f"{p}: not a fault-guest case")
+        cases.append(c)
+    keep = a.keep or tempfile.mkdtemp(prefix="og2-fg-replay-")
+    ram = tempfile.mkdtemp(prefix="og2-fg-", dir=ram_root() if os.path.isdir(ram_root()) else None)
+    job = {"run": "replay", "job": f"fg-{utc_stamp()}", "cls": "faultguest", "target": cases[0]["target"],
+           "params": {"cases": cases, "findings_file": "replay-findings.jsonl", "margin_s": 0}}
+    holt = None
+    if a.holt:
+        from og2lib import file_sha256
+        holt = (os.path.abspath(a.holt), file_sha256(a.holt))
+    rc = FG.Runner(job, keep, ram, a.tree or TREE, holt=holt).run()
+    from og2lib import read_jsonl, sig as SIG
+    again = set()
+    for raw in read_jsonl(os.path.join(keep, "replay-findings.jsonl")):
+        try:
+            again.add(SIG.of(raw)[2])
+        except Og2Error:
+            pass
+    want = {c.get("sig") for c in cases if c.get("sig")}
+    print(json.dumps({"keep": keep, "found": sorted(again), "sigs": sorted(want),
+                      "again": sorted(want & again)}, indent=1))
+    if rc == 3:
+        return 3
+    return 1 if want & again else 0
+
+
+def cmd_plain(a):
+    path, sha = FG.plain_holt(a.tree or TREE, {})
+    print(path, sha)
+    return 0
+
+
+def cmd_queue(a):
+    if a.freeze:
+        print("freeze mark:", FC.request_freeze(on=a.freeze == "on"), a.freeze)
+    if a.stage:
+        print(json.dumps(FC.stage_vm(a.stage, run_start=a.run_start), indent=1, sort_keys=True))
+        return 0
+    q = FC.vm_queue(run_start=a.run_start, freeze=FC.freeze_requested())
+    for s, k in q:
+        print(f"{k:10} {s}")
+    print(f"{len(q)} VM case(s){' (freeze)' if FC.freeze_requested() else ''}")
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="og2-fault-guest", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    p = sp.add_parser("gen")
+    p.add_argument("target", choices=F.TARGETS)
+    p.add_argument("seed")
+    p.set_defaults(fn=cmd_gen)
+    p = sp.add_parser("scripts")
+    p.add_argument("case")
+    p.add_argument("--run", default="RUN")
+    p.add_argument("--job", default="JOB")
+    p.set_defaults(fn=cmd_scripts)
+    p = sp.add_parser("run")
+    p.add_argument("job")
+    p.set_defaults(fn=cmd_run)
+    p = sp.add_parser("replay")
+    p.add_argument("cases", nargs="+")
+    p.add_argument("--holt")
+    p.add_argument("--keep")
+    p.add_argument("--tree")
+    p.set_defaults(fn=cmd_replay)
+    p = sp.add_parser("plain-holt")
+    p.add_argument("--tree")
+    p.set_defaults(fn=cmd_plain)
+    p = sp.add_parser("vm-queue")
+    p.add_argument("--freeze", choices=("on", "off"))
+    p.add_argument("--stage")
+    p.add_argument("--run-start")
+    p.set_defaults(fn=cmd_queue)
+    a = ap.parse_args(argv)
+    try:
+        return a.fn(a)
+    except (Og2Error, FG.Harness, ValueError) as e:
+        print(f"og2-fault-guest: {e}", file=sys.stderr)
+        return 3 if isinstance(e, FG.Harness) else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

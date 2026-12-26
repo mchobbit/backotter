@@ -1,4 +1,4 @@
-"""og2's ledger rows (ottergrind2.md §6): cells, verdicts, keys, t2's validate(), the Phase 2 hold."""
+"""og2's ledger rows (ottergrind2.md §6): cells, verdicts, keys, t2's validate(), the hold for a t2lib without og2."""
 
 import os
 import sys
@@ -44,13 +44,25 @@ class Rows(og2test.Og2Case):
             self.assertEqual(r["origin"], f"og2:og2-t-c1:{r['cell'][4:]}")
             self.assertEqual(r["key"], keys.key(r["cell"], r["inputs"]))
 
-    def test_t2_refuses_og2_until_phase2(self):
+    def test_t2_takes_og2_after_phase2(self):
+        """Phase 2 put og2 in t2lib's FAMILIES: t2's own validate() takes og2's rows as they are."""
         r = self.rows([res("a", "PASS")])[0]
-        if "og2" not in t2lib.FAMILIES:
+        self.assertIn("og2", t2lib.FAMILIES)
+        self.assertEqual(t2ledger.FAMILIES, t2lib.FAMILIES)
+        self.assertTrue(LG.family_known())
+        self.assertEqual(t2ledger.validate(r), [])
+        self.assertEqual(LG.validate(r), [])
+
+    def test_hold_without_og2_family(self):
+        """A t2lib without og2 (a controller not yet at Phase 2) refuses the family; og2's validate()
+        takes it as known for the call only."""
+        r = self.rows([res("a", "PASS")])[0]
+        fam = tuple(f for f in t2lib.FAMILIES if f != "og2")
+        with mock.patch.object(t2lib, "FAMILIES", fam), mock.patch.object(t2ledger, "FAMILIES", fam):
             self.assertTrue(any("family" in e for e in t2ledger.validate(r)))
             self.assertFalse(LG.family_known())
-        self.assertEqual(LG.validate(r), [])
-        self.assertEqual(t2ledger.FAMILIES, t2lib.FAMILIES)     # restored
+            self.assertEqual(LG.validate(r), [])
+            self.assertEqual(t2ledger.FAMILIES, fam)            # restored
 
     def test_inputs_and_keys(self):
         h = LG.harness()

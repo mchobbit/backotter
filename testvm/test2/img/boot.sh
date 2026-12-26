@@ -6,8 +6,13 @@
 # MODE: bios, uefi, uefi-secureboot, cdrom (BIOS, the image as a CD), or
 # Linux's uefi-toram and uefi-toram-repo (run from RAM, the stick pulled:
 # docs/design/rescue-ram.md; the -repo mode's repository disk is in TMPDIR,
-# the RAM disk, too), and uefi-backup-ram (a backup to the stick from RAM:
-# docs/design/boot-menu.md; its 256 MiB disk in TMPDIR).  For each,
+# the RAM disk, too), uefi-backup-ram (a backup to the stick from RAM:
+# docs/design/boot-menu.md; its 256 MiB disk in TMPDIR) and
+# uefi-restore-ram-otherdisk (vms/ubuntu26-uefi backed up to a stick, then
+# restored from RAM off it: the same; about 5 GiB in TMPDIR, which img.py's
+# reservation holds, MODE_TMP_GIB) and bios-boot-env (a boot.env default, with
+# noise on the serial line during GRUB's countdown, which must go on: the
+# same, "Headless boxes").  For each,
 # stick/boot-test.py writes OUT/boot-MODE.log (the serial console),
 # OUT/boot-MODE.out (its verdicts) and OUT/boot-MODE.rc.
 # stick/boot-modes.sh runs them, N at once (default 1; img.py picks N from the host's ceiling and

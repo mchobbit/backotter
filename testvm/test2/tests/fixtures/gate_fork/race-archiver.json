@@ -1,0 +1,131 @@
+{"Action": "start", "Package": "github.com/restic/restic/internal/archiver"}
+{"Action": "run", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused", "Output": "=== RUN   TestAddFileRefused\n"}
+{"Action": "run", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/in_the_backup"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/in_the_backup", "Output": "=== RUN   TestAddFileRefused/in_the_backup\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/in_the_backup", "Output": "    testing.go:30: using low-security KDF parameters for test\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/in_the_backup", "Output": "    config.go:59: disabling check of the chunker polynomial\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/in_the_backup", "Output": "    add_files_test.go:233: chdir to /mnt/bko-ram/audit-gate-forks-30-p/tmp/restic-test-1846402396\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/in_the_backup", "Output": "    add_files_test.go:240: chdir back to /bkoscratch/bko-audit/src/restic-1e849b32cdd5/internal/archiver\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/in_the_backup", "Output": "--- PASS: TestAddFileRefused/in_the_backup (0.00s)\n"}
+{"Action": "pass", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/in_the_backup", "Elapsed": 0}
+{"Action": "run", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "=== RUN   TestAddFileRefused/a_file_in_a_dir\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "    testing.go:30: using low-security KDF parameters for test\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "    config.go:59: disabling check of the chunker polynomial\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "    add_files_test.go:233: chdir to /mnt/bko-ram/audit-gate-forks-30-p/tmp/restic-test-2795598917\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "==================\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "WARNING: DATA RACE\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "Write at 0x00c000130800 by goroutine 248:\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "  github.com/restic/restic/internal/archiver.(*fileSaver).saveFile()\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "      /bkoscratch/bko-audit/src/restic-1e849b32cdd5/internal/archiver/file_saver.go:300 +0x1329\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "  github.com/restic/restic/internal/archiver.(*fileSaver).worker()\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "      /bkoscratch/bko-audit/src/restic-1e849b32cdd5/internal/archiver/file_saver.go:326 +0x1f0\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "  github.com/restic/restic/internal/archiver.newFileSaver.func2()\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "      /bkoscratch/bko-audit/src/restic-1e849b32cdd5/internal/archiver/file_saver.go:50 +0x54\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "  golang.org/x/sync/errgroup.(*Group).Go.func1()\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "      /bkoscratch/bko-audit/cache/gomod/golang.org/x/sync@v0.25.0/errgroup/errgroup.go:93 +0x86\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "Previous write at 0x00c000130800 by goroutine 267:\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "  github.com/restic/restic/internal/archiver.(*fileSaver).saveFile.func2()\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "      /bkoscratch/bko-audit/src/restic-1e849b32cdd5/internal/archiver/file_saver.go:199 +0x2e4\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "  github.com/restic/restic/internal/archiver.(*fileSaver).saveFile.func3()\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "      /bkoscratch/bko-audit/src/restic-1e849b32cdd5/internal/archiver/file_saver.go:267 +0x2a4\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "  github.com/restic/restic/internal/repository.(*blobSaverRepo).SaveBlobAsync.(*Repository).saveBlobAsync.func1()\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "      /bkoscratch/bko-audit/src/restic-1e849b32cdd5/internal/repository/repository.go:1056 +0xfa\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "  golang.org/x/sync/errgroup.(*Group).Go.func1()\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "      /bkoscratch/bko-audit/cache/gomod/golang.org/x/sync@v0.25.0/errgroup/errgroup.go:93 +0x86\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "Goroutine 248 (running) created at:\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "  golang.org/x/sync/errgroup.(*Group).Go()\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "      /bkoscratch/bko-audit/cache/gomod/golang.org/x/sync@v0.25.0/errgroup/errgroup.go:78 +0x11c\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "  github.com/restic/restic/internal/archiver.newFileSaver()\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "      /bkoscratch/bko-audit/src/restic-1e849b32cdd5/internal/archiver/file_saver.go:49 +0x3ed\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "  github.com/restic/restic/internal/archiver.(*Archiver).runWorkers()\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "      /bkoscratch/bko-audit/src/restic-1e849b32cdd5/internal/archiver/archiver.go:1032 +0xe4\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "  github.com/restic/restic/internal/archiver.(*Archiver).Snapshot.func1.1()\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "      /bkoscratch/bko-audit/src/restic-1e849b32cdd5/internal/archiver/archiver.go:1078 +0x10d\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "  golang.org/x/sync/errgroup.(*Group).Go.func1()\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "      /bkoscratch/bko-audit/cache/gomod/golang.org/x/sync@v0.25.0/errgroup/errgroup.go:93 +0x86\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "Goroutine 267 (finished) created at:\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "  golang.org/x/sync/errgroup.(*Group).Go()\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "      /bkoscratch/bko-audit/cache/gomod/golang.org/x/sync@v0.25.0/errgroup/errgroup.go:78 +0x11c\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "  github.com/restic/restic/internal/repository.(*Repository).saveBlobAsync()\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "      /bkoscratch/bko-audit/src/restic-1e849b32cdd5/internal/repository/repository.go:1053 +0x26c\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "  github.com/restic/restic/internal/repository.(*blobSaverRepo).SaveBlobAsync()\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "      /bkoscratch/bko-audit/src/restic-1e849b32cdd5/internal/repository/repository.go:629 +0x65\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "  github.com/restic/restic/internal/archiver.(*fileSaver).saveFile()\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "      /bkoscratch/bko-audit/src/restic-1e849b32cdd5/internal/archiver/file_saver.go:264 +0x1076\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "  github.com/restic/restic/internal/archiver.(*fileSaver).worker()\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "      /bkoscratch/bko-audit/src/restic-1e849b32cdd5/internal/archiver/file_saver.go:326 +0x1f0\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "  github.com/restic/restic/internal/archiver.newFileSaver.func2()\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "      /bkoscratch/bko-audit/src/restic-1e849b32cdd5/internal/archiver/file_saver.go:50 +0x54\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "  golang.org/x/sync/errgroup.(*Group).Go.func1()\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "      /bkoscratch/bko-audit/cache/gomod/golang.org/x/sync@v0.25.0/errgroup/errgroup.go:93 +0x86\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "==================\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "    add_files_test.go:240: chdir back to /bkoscratch/bko-audit/src/restic-1e849b32cdd5/internal/archiver\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "    testing.go:1712: race detected during execution of test\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Output": "--- FAIL: TestAddFileRefused/a_file_in_a_dir (0.00s)\n"}
+{"Action": "fail", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_in_a_dir", "Elapsed": 0}
+{"Action": "run", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_dir_at_PATH"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_dir_at_PATH", "Output": "=== RUN   TestAddFileRefused/a_dir_at_PATH\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_dir_at_PATH", "Output": "    testing.go:30: using low-security KDF parameters for test\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_dir_at_PATH", "Output": "    config.go:59: disabling check of the chunker polynomial\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_dir_at_PATH", "Output": "    add_files_test.go:233: chdir to /mnt/bko-ram/audit-gate-forks-30-p/tmp/restic-test-251394561\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_dir_at_PATH", "Output": "    add_files_test.go:240: chdir back to /bkoscratch/bko-audit/src/restic-1e849b32cdd5/internal/archiver\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_dir_at_PATH", "Output": "--- PASS: TestAddFileRefused/a_dir_at_PATH (0.00s)\n"}
+{"Action": "pass", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_dir_at_PATH", "Elapsed": 0}
+{"Action": "run", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_on_the_way"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_on_the_way", "Output": "=== RUN   TestAddFileRefused/a_file_on_the_way\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_on_the_way", "Output": "    testing.go:30: using low-security KDF parameters for test\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_on_the_way", "Output": "    config.go:59: disabling check of the chunker polynomial\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_on_the_way", "Output": "    add_files_test.go:233: chdir to /mnt/bko-ram/audit-gate-forks-30-p/tmp/restic-test-2254682594\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_on_the_way", "Output": "    add_files_test.go:240: chdir back to /bkoscratch/bko-audit/src/restic-1e849b32cdd5/internal/archiver\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_on_the_way", "Output": "--- PASS: TestAddFileRefused/a_file_on_the_way (0.01s)\n"}
+{"Action": "pass", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_file_on_the_way", "Elapsed": 0.01}
+{"Action": "run", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/twice"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/twice", "Output": "=== RUN   TestAddFileRefused/twice\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/twice", "Output": "    testing.go:30: using low-security KDF parameters for test\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/twice", "Output": "    config.go:59: disabling check of the chunker polynomial\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/twice", "Output": "    add_files_test.go:233: chdir to /mnt/bko-ram/audit-gate-forks-30-p/tmp/restic-test-2362406043\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/twice", "Output": "    add_files_test.go:240: chdir back to /bkoscratch/bko-audit/src/restic-1e849b32cdd5/internal/archiver\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/twice", "Output": "--- PASS: TestAddFileRefused/twice (0.00s)\n"}
+{"Action": "pass", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/twice", "Elapsed": 0}
+{"Action": "run", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/below_another"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/below_another", "Output": "=== RUN   TestAddFileRefused/below_another\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/below_another", "Output": "    testing.go:30: using low-security KDF parameters for test\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/below_another", "Output": "    config.go:59: disabling check of the chunker polynomial\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/below_another", "Output": "    add_files_test.go:233: chdir to /mnt/bko-ram/audit-gate-forks-30-p/tmp/restic-test-1162118835\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/below_another", "Output": "    add_files_test.go:240: chdir back to /bkoscratch/bko-audit/src/restic-1e849b32cdd5/internal/archiver\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/below_another", "Output": "--- PASS: TestAddFileRefused/below_another (0.00s)\n"}
+{"Action": "pass", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/below_another", "Elapsed": 0}
+{"Action": "run", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_symlink"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_symlink", "Output": "=== RUN   TestAddFileRefused/a_symlink\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_symlink", "Output": "    testing.go:30: using low-security KDF parameters for test\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_symlink", "Output": "    config.go:59: disabling check of the chunker polynomial\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_symlink", "Output": "    add_files_test.go:233: chdir to /mnt/bko-ram/audit-gate-forks-30-p/tmp/restic-test-259689913\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_symlink", "Output": "    add_files_test.go:240: chdir back to /bkoscratch/bko-audit/src/restic-1e849b32cdd5/internal/archiver\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_symlink", "Output": "--- PASS: TestAddFileRefused/a_symlink (0.00s)\n"}
+{"Action": "pass", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_symlink", "Elapsed": 0}
+{"Action": "run", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_directory"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_directory", "Output": "=== RUN   TestAddFileRefused/a_directory\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_directory", "Output": "    testing.go:30: using low-security KDF parameters for test\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_directory", "Output": "    config.go:59: disabling check of the chunker polynomial\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_directory", "Output": "    add_files_test.go:233: chdir to /mnt/bko-ram/audit-gate-forks-30-p/tmp/restic-test-4001198422\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_directory", "Output": "    add_files_test.go:240: chdir back to /bkoscratch/bko-audit/src/restic-1e849b32cdd5/internal/archiver\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_directory", "Output": "--- PASS: TestAddFileRefused/a_directory (0.00s)\n"}
+{"Action": "pass", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/a_directory", "Elapsed": 0}
+{"Action": "run", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/missing"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/missing", "Output": "=== RUN   TestAddFileRefused/missing\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/missing", "Output": "    testing.go:30: using low-security KDF parameters for test\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/missing", "Output": "    config.go:59: disabling check of the chunker polynomial\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/missing", "Output": "    add_files_test.go:233: chdir to /mnt/bko-ram/audit-gate-forks-30-p/tmp/restic-test-4166831352\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/missing", "Output": "    add_files_test.go:240: chdir back to /bkoscratch/bko-audit/src/restic-1e849b32cdd5/internal/archiver\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/missing", "Output": "--- PASS: TestAddFileRefused/missing (0.00s)\n"}
+{"Action": "pass", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused/missing", "Elapsed": 0}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused", "Output": "--- FAIL: TestAddFileRefused (0.03s)\n"}
+{"Action": "fail", "Package": "github.com/restic/restic/internal/archiver", "Test": "TestAddFileRefused", "Elapsed": 0.03}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Output": "FAIL\n"}
+{"Action": "output", "Package": "github.com/restic/restic/internal/archiver", "Output": "FAIL\tgithub.com/restic/restic/internal/archiver\t43.811s\n"}
+{"Action": "fail", "Package": "github.com/restic/restic/internal/archiver", "Elapsed": 43.811}

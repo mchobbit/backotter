@@ -36,7 +36,7 @@ ESP_MIB=64                      # FAT32 needs 65525 clusters: 33 MiB of 512 byte
 CONFIG_PART=3                   # as platform.conf says
 CONFIG_SECTORS=524288           # marker.py's, 256 MiB
 RW=/.backotter-rw               # the tmpfs behind /etc, /var, /root and /home
-BINS="restic-bko rustic-bko bko-holt bko-rescue"   # in /usr/local/bin; bko-rescue optional until RT13
+BINS="restic-bko rustic-bko bko-holt bko-rescue"   # in /usr/local/bin; every image has bko-rescue (make-img-bsd.sh)
 HEADROOM_MIN_KIB=65536          # the root's free space: at least this (img-speed.md §4.2)
 
 # kernel_release KERNEL: "11.1" from "NetBSD 11.1 (GENERIC) #0: ..." in its
@@ -289,22 +289,21 @@ EOF
     install -m 555 "$in/restic-bko" "$r/usr/local/bin/"
     [ ! -f "$in/rustic-bko" ] || install -m 555 "$in/rustic-bko" "$r/usr/local/bin/"
     install -m 555 "$in/bko-holt" "$r/usr/local/bin/"
-    [ ! -f "$in/bko-rescue" ] || install -m 555 "$in/bko-rescue" "$r/usr/local/bin/"
+    install -m 555 "$in/bko-rescue" "$r/usr/local/bin/"
     install -m 444 "$in/backotter.json" "$r/.disk/backotter.json"
 
-    # BIOS boot's second stage, and the boot menu (for UEFI too).
+    # BIOS boot's second stage, and the boot menu (for UEFI too).  The menu's
+    # end is boot-tail.release, over which stick/img_pair.py writes boot-tail.test
+    # (the console on com0) in the test copy: as long as each other.
     cp "$r/usr/mdec/boot" "$r/boot"
     {
         echo "banner=BackOtter rescue stick, NetBSD $(kernel_release "$r/netbsd")"
-        if [ "${TEST:-0}" = 1 ]; then
-            echo "consdev=com0,115200"
-        fi
         echo "menu=Boot BackOtter:boot netbsd"
         echo "menu=Boot BackOtter, console on the serial port:consdev com0,115200;boot netbsd"
         echo "menu=Boot BackOtter single-user:boot netbsd -s"
         echo "menu=Boot prompt:prompt"
         echo "default=1"
-        echo "timeout=$([ "${TEST:-0}" = 1 ] && echo 1 || echo 5)"
+        cat "$in/boot-tail.$([ "${TEST:-0}" = 1 ] && echo test || echo release)"
     } >"$r/boot.cfg"
 }
 
@@ -445,8 +444,8 @@ fsck_clean() {
 # refresh: out/image.img, the parent (make-img-bsd.sh puts it there), with the
 # binaries and the marker swapped in place in its root (img-speed.md §4.2).  The ESP, the boot code and
 # the GPT stay as they are; the host writes config.img into its partition and
-# gives the GPT new GUIDs.  The release and the test copy are each refreshed
-# from their own parent, so TEST plays no part.
+# gives the GPT new GUIDs.  Only the release image is refreshed
+# (stick/img_pair.py makes the test copy from it), so TEST plays no part.
 refresh() {
     for f in backotter.json bko-holt refresh-lib.sh; do
         [ -e "$in/$f" ] || die "no in/$f"

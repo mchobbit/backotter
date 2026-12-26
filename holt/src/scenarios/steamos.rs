@@ -4,7 +4,7 @@
 //! the dump reads them through read-only mounts of its own, whose contents
 //! are the trees under /run/bko-holt/steamos-PARTLABEL here.
 
-use super::{arr, put, s};
+use super::{arr, put, s, warning_texts, without_sizes};
 use crate::json::{Obj, Value};
 use crate::parttable::ESP;
 use crate::parttable::build::{GptSpec, write_gpt};
@@ -550,7 +550,9 @@ fn steamos_dump_fakes(
     if let Err(e) = crate::bugreport::check_plan(&v.pretty()) {
         panic!("redaction: {e}");
     }
-    (v, sys.warnings())
+    let v = without_sizes(v);
+    let warnings = warning_texts(&v);
+    (v, warnings)
 }
 
 fn source<'a>(v: &'a Value, path: &str) -> &'a Value {
@@ -768,6 +770,38 @@ fn steamos_fresh_install() {
     assert_eq!(s(&v, &["boot", "packages", "grub"]), "2:2.12-holo1");
 }
 
+/// A file kept under /mnt on the running slot (on its var, no mount there):
+/// the backup's tree has the other slot's rootfs over that directory, so the
+/// file isn't backed up, and the dump must at least say so.
+#[test]
+#[ignore = "immutable-3: SteamOS files under /mnt are left out unsaid"]
+fn steamos_files_under_mnt_are_said() {
+    let st = Steam::default();
+    let (v, warnings) = steamos_dump_fakes(
+        st,
+        steamos_runner(st),
+        &[],
+        &[("/var/mnt/myscripts/backup.sh", "#!/bin/sh\n")],
+        &[],
+    );
+    // The tree's /var/mnt is the other slot's rootfs, not var's directory.
+    assert_eq!(s(source(&v, "/var/mnt"), &["device"]), "vda5");
+    let paths: Vec<(&str, Option<&str>)> = arr(&v, &["storage", "backup_sources"])
+        .iter()
+        .map(|x| (s(x, &["path"]), x.get("from").and_then(Value::as_str)))
+        .collect();
+    let in_a_source = paths
+        .iter()
+        .any(|(_, f)| f.is_some_and(|f| f.starts_with("/var/mnt")));
+    let said = warnings
+        .iter()
+        .any(|w| w.contains("/var/mnt") || w.contains("/mnt/") || w.contains("myscripts"));
+    assert!(
+        in_a_source || said,
+        "/mnt/myscripts/backup.sh is in no backup source (path, from): {paths:?}; and no warning names it: {warnings:?}"
+    );
+}
+
 /// The other slot not cleanly unmounted (a hard power-off mid-update):
 /// rootfs-B's log tree is replayed into a throwaway snapshot, never into
 /// rootfs-B; var-B's journal needs recovery, but its journal is on another
@@ -824,7 +858,16 @@ fn steamos_other_slot_not_cleanly_unmounted() {
             && text.contains("it isn't read"),
         "{text}"
     );
-    assert_eq!(w, vec![text.to_string()]);
+    // load refuses a dump without it, and the dump says so.
+    assert_eq!(w.len(), 2, "{w:?}");
+    assert_eq!(w[0], text);
+    assert!(
+        w[1].starts_with("SteamOS: var-B couldn't be read, so "),
+        "{w:?}"
+    );
+    assert_eq!(super::refusals(&v), vec![(w[1].clone(), None)]);
+    let p = plan(&v, &[]).problems;
+    assert!(has(&p, "SteamOS: the dump couldn't read var-B ("), "{p:?}");
     let calls = calls.borrow();
     assert!(
         !calls
@@ -1130,6 +1173,32 @@ fn steamos_update_running() {
     assert!(source(&v, "/var/mnt").get("mount").is_some());
 }
 
+/// RAUC being started is an update about to be written, as one running; no
+/// word of it from systemctl isn't "no": said, and recorded as unknown.
+#[test]
+fn steamos_update_starting_or_unknown() {
+    const ASKED: &str = "systemctl is-active rauc.service";
+    let st = Steam::default();
+    let refused = |v: &Value| v.at(&["boot", "steamos", "mounts_skipped"]) == Some(&Value::Bool(true));
+    let (v, w) = steamos_dump_with(st, steamos_runner(st).with(ASKED, "activating\n"));
+    assert!(refused(&v) && w.iter().any(|x| x.starts_with("SteamOS: rauc.service is active")), "{w:?}");
+    // It couldn't be asked (killed at the time limit), or systemd gave it no
+    // answer: nothing on standard output.
+    let mut silent = steamos_runner(st);
+    silent.answers.remove(ASKED);
+    for r in [silent, steamos_runner(st).with(ASKED, "")] {
+        let (v, w) = steamos_dump_with(st, r);
+        assert!(
+            w.iter().any(|x| x.starts_with("SteamOS: systemctl gave no answer about rauc.service")),
+            "{w:?}"
+        );
+        assert_eq!(v.at(&["boot", "steamos", "pending", "rauc_active"]), Some(&Value::Null));
+        assert!(!refused(&v));
+    }
+    let (_, w) = steamos_dump(st);
+    assert!(!w.iter().any(|x| x.contains("rauc.service")), "{w:?}");
+}
+
 /// Not SteamOS's layout: / on a partition by another name.
 #[test]
 fn steamos_found_only_by_roles() {
@@ -1141,6 +1210,27 @@ fn steamos_found_only_by_roles() {
         .unwrap()
         .put("partlabel", "root");
     assert!(crate::steamos::find(&disks).is_none());
+    // load refuses such a layout whatever it is given: the dump marks it.
+    let t = Tree::new("steamos-no-roles");
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let own = crate::covered::OwnPlaces::new(&sys, &[], &|_| None, &|_| None);
+    assert!(crate::steamos::read(&sys, Some("steamos"), &disks, &own).is_none());
+    let r = Value::from(sys.restore_refused().unwrap());
+    let r = r.as_array().unwrap();
+    assert!(
+        r.len() == 1
+            && s(&r[0], &["text"]).contains("refuses this one")
+            && r[0].get("accept") == Some(&Value::Null),
+        "{r:?}"
+    );
+    let mut v = v;
+    *v.at_mut(&["storage", "disks"]).unwrap() = Value::Arr(disks);
+    v.at_mut(&["boot"]).unwrap().put("steamos", Value::Null);
+    let p = plan(&v, &[]).problems;
+    assert!(
+        has(&p, "SteamOS: / wasn't on a partition named rootfs-A"),
+        "{p:?}"
+    );
 }
 
 /// The load plan of V: vda onto vdb.
@@ -1173,6 +1263,32 @@ fn argvs(b: &crate::load::commands::Built, st: crate::load::Stage) -> Vec<Vec<St
 
 fn has(list: &[String], what: &str) -> bool {
     list.iter().any(|x| x.contains(what))
+}
+
+/// The rootfs's read-only flag that the dump couldn't read: said there, and
+/// refused by load.
+#[test]
+fn steamos_rootfs_flag_not_read_is_refused() {
+    let st = Steam::default();
+    let mut r = steamos_runner(st);
+    r.answers
+        .retain(|k, _| !k.starts_with("btrfs property get -t s "));
+    let (v, warnings) = steamos_dump_with(st, r);
+    assert!(
+        has(
+            &warnings,
+            "SteamOS: whether its rootfs is read-only couldn't be read"
+        ),
+        "{warnings:?}"
+    );
+    let b = plan(&v, &[]);
+    for x in ["A", "B"] {
+        assert!(
+            has(&b.problems, &format!("whether rootfs-{x} was read-only")),
+            "{:?}",
+            b.problems
+        );
+    }
 }
 
 /// Every state S4 restores (docs/design/steamos.md, "load"): the table as
@@ -1404,6 +1520,25 @@ fn steamos_load_plans() {
             assert!(!boot[*i].iter().any(|x| x == "--source"), "{:?}", boot[*i]);
             assert!(boot[*i].iter().any(|x| x == "--source-uuid"), "{:?}", boot[*i]);
         }
+        // A slot with no upper in the dump: the step says so, and isn't
+        // given pairs.
+        for x in SLOT {
+            let sl = arr(&v, &["boot", "steamos", "slots"])
+                .iter()
+                .find(|v| v.get("slot").and_then(Value::as_str) == Some(x))
+                .unwrap();
+            let absent = sl.get("etc_origins_upper_absent").is_some();
+            let c = b
+                .stage(Stage::Boot)
+                .iter()
+                .find(|c| has(&c.argv, &format!("SteamOS slot {x}'s /etc overlay")))
+                .unwrap();
+            let why = c.why.as_deref().unwrap();
+            assert_eq!(why.contains("had no /etc upper"), absent, "{x}: {why}");
+            assert!(!(absent && has(&c.argv, "--entries")), "{:?}", c.argv);
+            let told = c.argv.iter().any(|a| a == "--upper-absent");
+            assert_eq!(told, absent, "{:?}", c.argv);
+        }
 
         // --no-nvram.
         let nn = argvs(&plan(&v, &["--no-nvram"]), Stage::Boot);
@@ -1467,18 +1602,22 @@ fn steamos_etc_handles() {
                 .unwrap_or_else(|| panic!("{x}: {boot:?}"));
             assert_eq!(a[1], "ovl-origin");
             let n = a.len();
-            assert_eq!(
-                a[2..n - 2],
-                [
-                    "--what".to_string(),
-                    format!("SteamOS slot {x}'s /etc overlay"),
-                    "--source".into(),
-                    h[i].into(),
-                    "--source-uuid".into(),
-                    st.fsid(i).into()
-                ],
-                "{a:?}"
-            );
+            let mut want = vec![
+                "--what".to_string(),
+                format!("SteamOS slot {x}'s /etc overlay"),
+                "--source".into(),
+                h[i].into(),
+                "--source-uuid".into(),
+                st.fsid(i).into(),
+            ];
+            // A slot the dump saw no upper in (it never booted): told so.
+            let sl = slots
+                .iter()
+                .find(|v| v.get("slot").and_then(Value::as_str) == Some(x));
+            if sl.unwrap().get("etc_origins_upper_absent").is_some() {
+                want.push("--upper-absent".into());
+            }
+            assert_eq!(a[2..n - 2], want, "{a:?}");
             assert_eq!(a[n - 2], format!("{var}/lib/overlays/etc/upper"));
             assert_eq!(a[n - 1], format!("{root}/etc"));
         }
@@ -1927,6 +2066,21 @@ fn steamos_load_beyond_the_eight() {
         "{:?}",
         b.problems
     );
+    // Coded, with the disks --leave-out-disk takes (bko-rescue's offer).
+    let coded: Vec<_> = b
+        .coded_problems()
+        .0
+        .into_iter()
+        .filter(|p| p.code == crate::load::codes::ProblemCode::DiskNotInBackup)
+        .collect();
+    assert!(
+        coded.len() == 1
+            && coded[0].text.starts_with("SteamOS: the dump has mmcblk0 (")
+            && coded[0].field("disks") == Some(&Value::Arr(vec!["mmcblk0".into()]))
+            && coded[0].field("system") == Some(&Value::Arr(vec!["vda".into()]))
+            && coded[0].str_field("os") == Some("SteamOS"),
+        "{coded:?}"
+    );
     // A partition of the user's on the system's disk: made anew, empty.
     let extra = |ty: &str| {
         edit(&|w| {
@@ -2254,6 +2408,38 @@ fn steamos_dump_warns_of_another_disk() {
     put(&mut img, 0, &ext4(0x90, "games", false));
     t.disk("vdb", "254:16", &img, 512);
     assert!(warned(&dump()));
+    let accept = |v: &Value| {
+        let r = super::refusals(v);
+        assert_eq!(r.len(), 1, "{r:?}");
+        r[0].clone().1
+    };
+    assert_eq!(accept(&dump()).as_deref(), Some("--leave-out-disk"));
+    // One with a ZFS vdev load can't leave out: no option named.
+    let cfg = Obj::new()
+        .set("name", "tank")
+        .set("pool_guid", 7u64)
+        .set("guid", 8u64)
+        .build();
+    let img = crate::probe::zfs::pack::vdev(4 * super::MIB, &cfg);
+    t.disk("vdb", "254:16", &img, 512);
+    let v = dump();
+    assert_eq!(
+        s(&v, &["storage", "disks", "1", "content", "type"]),
+        "zfs_member"
+    );
+    // (The pool is refused for itself too: it isn't imported.)
+    let r = super::refusals(&v);
+    assert!(r.len() == 2 && r[1].0.contains("the ZFS pool tank (GUID 7) on vdb isn't imported"), "{r:?}");
+    let (text, option) = r[0].clone();
+    assert!(text.starts_with("SteamOS: disk vdb") && option.is_none(), "{text}");
+    assert!(
+        !text.contains("--leave-out-disk") && text.contains("--only-disk vda"),
+        "{text}"
+    );
+    let x = crate::load::layout::Layout::from_json(v)
+        .unwrap()
+        .leave_out_disks(&["vdb".to_string()]);
+    assert!(has(&x.problems, "a ZFS pool's vdev"), "{:?}", x.problems);
 }
 
 /// A boot record's own loader, in the dump: a program on that slot's efi

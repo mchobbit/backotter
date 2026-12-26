@@ -30,7 +30,7 @@ const VER_SECTORS: u64 = 2048;
 /// dm-verity over B, /etc the confext overlay whose upper is the root's
 /// own etc, 51.1-66's swap file on loop0.  The real PARTUUIDs, types, GPT
 /// names and attributes.
-fn gnomeos_tree(luks_root: bool) -> Tree {
+pub(super) fn gnomeos_tree(luks_root: bool) -> Tree {
     use crate::efi::{GLOBAL, LOADER};
     let t = Tree::new(if luks_root {
         "scn-gnomeos51-tpm"
@@ -203,7 +203,7 @@ struct GnomeRunner {
 impl crate::sys::Runner for GnomeRunner {
     fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
         if prog == "cryptsetup" && args.first() == Some(&"luksHeaderBackup") {
-            let dev = std::fs::read(self.root.join(args[1].trim_start_matches('/'))).ok()?;
+            let dev = std::fs::read(crate::lukscopy::given(&self.root, args[1])).ok()?;
             std::fs::write(
                 self.root.join(args[3].trim_start_matches('/')),
                 &dev[..dev.len().min(16 << 20)],
@@ -296,6 +296,14 @@ fn gnomeos_guest() {
         crate::load::gnomeos::MARKER
     );
     assert_eq!(crate::load::gnomeos::esp_at(&v).as_deref(), Some("/boot"));
+
+    // A raw partition never comes back empty, whoever asks.
+    let b = plan(&v, &["--accept-empty", "vda2"]);
+    assert!(
+        b.problems.len() == 1 && b.problems[0].starts_with("--accept-empty vda2: "),
+        "{:?}",
+        b.problems
+    );
 
     let b = plan(&v, &[]);
     assert!(b.problems.is_empty(), "{:?}", b.problems);
@@ -485,6 +493,33 @@ fn gnomeos_tpm_guest() {
     );
 }
 
+/// A root --sysroot dump (`Sys::sysroot`, privileged) of gnomeos51-tpm
+/// runs no `cryptsetup luksHeaderBackup`, so it makes nothing in the tree
+/// for the LUKS2 root's header (no /run/bko-holt/luks-headers, no
+/// /run/bko-holt); it says the header isn't kept, in the words of the
+/// command's failure.  The whole dump leaves the tree as it was.
+#[test]
+fn gnomeos_sysroot_untouched() {
+    let t = gnomeos_tree(true);
+    assert!(!t.p("/run/bko-holt").exists());
+    let none = t.p("/nonexistent");
+    let before = super::tree_state(t.root(), &none);
+    let sys = Sys::sysroot(t.root(), true);
+    let os = crate::osrel::read(&sys);
+    let v = crate::report::build(&sys, os.as_ref(), "2026-12-09T00:00:00Z");
+    assert!(v.at(&["boot", "sysupdate", "gnomeos"]).is_some());
+    assert!(!t.p("/run/bko-holt").exists());
+    let after = super::tree_state(t.root(), &none);
+    let changed: Vec<_> = before
+        .iter()
+        .filter(|l| !after.contains(l))
+        .chain(after.iter().filter(|l| !before.contains(l)))
+        .collect();
+    assert!(changed.is_empty(), "{changed:#?}");
+    let w = v.get("warnings").map(Value::compact).unwrap_or_default();
+    assert!(w.contains("`cryptsetup luksHeaderBackup "), "{w}");
+}
+
 /// What version 1 refuses at plan time: --new-uuids; a source without the
 /// restore marker; a slot partition that isn't raw in the dump; BIOS; a
 /// dump's own refusal; a layout it doesn't know; a dropped root header.
@@ -608,4 +643,10 @@ fn gnomeos_load_problems() {
         &plan(&v, &["--key-file", "luks-root=/run/key"]),
         "GNOME OS: the dump kept no LUKS2 header of the root (vda6)",
     );
+}
+
+/// GNOME OS with a directory rpm left when it was used as a tool.
+#[test]
+fn gnomeos_with_a_stray_rpm_database() {
+    super::stray_rpm_database(&gnomeos_tree(false), |t| dump(t, false));
 }

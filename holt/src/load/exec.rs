@@ -17,23 +17,29 @@
 //! run under `BKO_HOLT_NO_COMMIT` runs the restore's archiver read-only
 //! (`dry_stage`).
 
-use super::codes::FailureCode;
+use super::anew;
+use super::codes::{FailureCode, Problems};
 use super::commands::Cmd;
 use super::jsonout::{self, FailFacts};
+use super::kept;
+use super::keptwipe;
 use super::layout::Layout;
 use super::status::{self, State};
+use super::treestate;
 use super::{
-    EXIT_FAILED, EXIT_OK, EXIT_PLAN_PROBLEMS, EXIT_STOPPED, Options, RUN_DIR, Stage, plan,
+    EXIT_FAILED, EXIT_OK, EXIT_PLAN_PROBLEMS, EXIT_RESTART, EXIT_STOPPED, Options, RUN_DIR, Stage,
+    plan,
 };
 use crate::json::{Obj, Value};
-use crate::sys::Sys;
-use std::io::{BufRead, Write};
+use crate::sys::{Aside, Sys};
+use std::io::{BufRead, Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// TEXT into the log, whatever the mode: a password= item's value as
-/// <password> (`crate::redact::scrub_passwords`: LILO's copy of lilo.conf,
-/// `RustAudit1` HD1-01), and the password of every repository URL in it as
+/// TEXT into the log, whatever the mode: every secret's value as
+/// <password> and a network mount's options as <mount-options>
+/// (`crate::redact::scrub_passwords`: LILO's copy of lilo.conf, `RustAudit1`
+/// HD1-01; an fstab heredoc's cifs line, audit P-7), and the password of every repository URL in it as
 /// `REDACTED` (`plan::text_repo_redacted`: text mode takes `--repo
 /// rest:https://user:pass@host/`, and the URL is in the run's arguments, the
 /// archiver's command and maybe its stderr, ext-audit 006).  The log goes
@@ -49,6 +55,18 @@ fn log_line(log: &mut Option<std::fs::File>, text: &str) {
     }
 }
 
+/// A key step's `BKO_HOLT`: this bko-holt, which its script runs as
+/// `"${BKO_HOLT:-bko-holt}" key-path` (`crate::keylink::call`), so the plan's
+/// text names no machine's path and the step finds the bko-holt that runs
+/// it, on PATH or not (`HoltTest1`'s /mnt/share/bko-holt).
+fn key_step_env(c: &Cmd, cmd: &mut Command) {
+    if c.key_step {
+        if let Ok(exe) = std::env::current_exe() {
+            cmd.env("BKO_HOLT", exe);
+        }
+    }
+}
+
 /// Runs one step for real.  A command's output goes to the log (and, for
 /// the restore's archiver, the terminal sees nothing until it's done).  It
 /// gives back, for a command that `warns`, its stderr's `warning:` lines,
@@ -58,31 +76,106 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
     if c.is_note() {
         return Ok(Vec::new());
     }
-    if let Some((dev, content)) = &c.check {
-        super::readback::check(sys, dev, content)?;
-        log_line(log, &format!("{dev}: read back as the source's"));
-        return Ok(Vec::new());
+    if c.check.is_some() {
+        return read_back(c, log, sys);
     }
     if let Some(path) = &c.write {
         return write_file(path, c.stdin.as_deref().unwrap_or(""), c.private).map(|()| Vec::new());
     }
+    // --repo-file's address, read now (crate::repofile), for the archiver's
+    // environment alone; its password in none of what it writes, as the log
+    // and a failure quote it.
+    let address = crate::repofile::for_env(&c.env)?;
+    let (tx, rx) = std::sync::mpsc::channel::<Piece>();
+    let no_thread = |e| no_thread(&c.argv[0], &e);
+    let (feeder, out_r, err_r) = (
+        feed(c).map_err(no_thread)?,
+        reader(false, tx.clone()).map_err(no_thread)?,
+        reader(true, tx).map_err(no_thread)?,
+    );
+    // A SIGTERM or SIGHUP to bko-holt from here on waits for the command
+    // (crate::sys::catch_term_signals): passed on to it, then its masters
+    // ended, then the run dies of it (`term_stop`).
+    crate::sys::term_begin();
+    // An sftp repository's ssh masters ended when it is done
+    // (crate::sftp::Masters).
+    let masters = crate::sftp::Masters::for_env(&c.env);
     let mut cmd = Command::new(&c.argv[0]);
+    masters.set(&mut cmd);
     cmd.args(&c.argv[1..])
         .env("LC_ALL", "C")
         .envs(c.env.iter().map(|(k, v)| (k, v)))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    key_step_env(c, &mut cmd);
+    if let Some(a) = &address {
+        a.set(&mut cmd);
+    }
+    // The archiver's thread cap, when the step has one (archcap.rs).
+    super::archcap::pin(&mut cmd, &c.env);
     // No stdin given: the terminal's, so cryptsetup can ask for a passphrase.
     cmd.stdin(if c.stdin.is_some() {
         Stdio::piped()
     } else {
         Stdio::inherit()
     });
-    let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", c.argv[0]))?;
-    let feeder = feed(c, &mut child);
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("{}: {e}", c.argv[0]))?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => Running {
+            child,
+            shell: by_shell(&c.argv),
+        },
+        Err(e) => {
+            term_stop(log, masters)?;
+            return Err(format!("{}: {e}", c.argv[0]));
+        }
+    };
+    let feeder = feeder.map(|f| f.with(child.child.stdin.take()));
+    out_r.with(child.child.stdout.take());
+    err_r.with(child.child.stderr.take());
+    // Its standard output and error, and how many of the two are open.
+    let mut got = [Vec::new(), Vec::new()];
+    let mut open = got.len();
+    let mut silence = Silence::new();
+    let waited = wait_passing_term(&mut child.child, &mut || {
+        for (is_err, piece) in rx.try_iter() {
+            silence.broken();
+            match piece {
+                Some(p) => got[usize::from(is_err)].extend(p),
+                None => open -= 1,
+            }
+        }
+        if let Some(secs) = silence.due() {
+            let text = silent_text(c, secs);
+            log_line(log, &text);
+            eprintln!("bko-holt load: {text}");
+        }
+    });
+    // Stopped: the rest of its output is left unread (an orphan of the
+    // command's may hold its pipes).
+    term_stop(log, masters)?;
+    let status = waited.map_err(|e| format!("{}: {e}", c.argv[0]))?;
+    let ended = Instant::now();
+    while open > 0 && !drained(ended, &silence) {
+        match rx.recv_timeout(DRAIN_POLL) {
+            Ok((is_err, Some(p))) => {
+                silence.broken();
+                got[usize::from(is_err)].extend(p);
+            }
+            Ok((_, None)) => open -= 1,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let [stdout, stderr] = got;
+    let mut out = std::process::Output {
+        status,
+        stdout,
+        stderr,
+    };
+    if let Some(a) = &address {
+        out.stdout = a.scrub(&out.stdout);
+        out.stderr = a.scrub(&out.stderr);
+    }
     let unfed = fed_error(feeder);
     log_line(log, &String::from_utf8_lossy(&out.stdout));
     log_line(log, &String::from_utf8_lossy(&out.stderr));
@@ -90,7 +183,7 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
         if let Some(e) = unfed {
             return Err(format!("{}: writing its input: {e}", c.argv[0]));
         }
-        let err = String::from_utf8_lossy(&out.stderr);
+        let err = err_redacted(&out.stderr);
         Ok(if c.warns {
             err.lines()
                 .filter(|l| l.contains("warning:"))
@@ -100,26 +193,291 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
             Vec::new()
         })
     } else {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let tail: Vec<&str> = err
-            .lines()
-            .rev()
-            .take(5)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        Err(format!(
-            "{} failed ({}){}",
-            c.argv[0],
-            out.status,
-            if tail.is_empty() {
-                String::new()
-            } else {
-                format!(":\n    {}", tail.join("\n    "))
-            }
-        ))
+        let err = err_redacted(&out.stderr);
+        Err(failed_text(c, &c.argv[0], &out.status, &err, &stderr_tail(&err)))
     }
+}
+
+/// The read-back C, and its warning, where a failure of C is only that.
+pub(super) fn read_back(
+    c: &Cmd,
+    log: &mut Option<std::fs::File>,
+    sys: &Sys,
+) -> Result<Vec<String>, String> {
+    let Some((dev, content)) = &c.check else {
+        return Ok(Vec::new());
+    };
+    let (said, warnings) = match super::readback::check(sys, dev, content) {
+        Ok(()) => (format!("{dev}: read back as the source's"), Vec::new()),
+        Err(e) if c.warns => (format!("warning: {e}"), vec![format!("warning: {e}")]),
+        Err(e) => return Err(e),
+    };
+    log_line(log, &said);
+    Ok(warnings)
+}
+
+/// Whether ARGV runs a shell, by itself or in the target (chroot DIR sh).
+fn by_shell(argv: &[String]) -> bool {
+    argv.iter()
+        .any(|a| matches!(a.as_str(), "sh" | "bash" | "/bin/sh" | "/bin/bash"))
+}
+
+/// Why PROG wasn't started: E, the system refused a thread for its pipes.
+fn no_thread(prog: &str, e: &std::io::Error) -> String {
+    format!("{prog}: not started, no thread for it: {e}")
+}
+
+/// `run_cmd`'s command, killed when a panic unwinds past it: std would
+/// leave it running, and a rerun mustn't meet a second archiver on the
+/// tree.  Under --json the panic hook does it
+/// (`arm`), to its whole process group; here the command shares load's, so
+/// of a SHELL command only the shell goes, and the operator is told.
+struct Running {
+    child: std::process::Child,
+    shell: bool,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            // (Nothing to signal once it has been waited for: std knows.)
+            let _ = self.child.kill();
+            if self.shell {
+                eprintln!(
+                    "bko-holt load: it was running a shell command, whose programs (the archiver, say) may still run: see that they have ended before another load"
+                );
+            }
+        }
+    }
+}
+
+/// How long a command given text mode's SIGTERM or SIGHUP may take to end
+/// before it gets SIGKILL.
+const TERM_GRACE: Duration = Duration::from_secs(10);
+
+/// How long the pipes of a step that has ended are read on while nothing
+/// comes: what it wrote is in them by then, and what still holds one open is
+/// a program it left running (LVM's dmeventd, a FUSE driver), whose end
+/// load would wait for forever.
+const DRAIN: Duration = Duration::from_secs(3);
+
+/// The same, of a program that keeps writing.
+const DRAIN_MOST: Duration = Duration::from_secs(60);
+
+/// One wait for a step's output.
+const DRAIN_POLL: Duration = Duration::from_millis(100);
+
+/// Whether the pipes of a step that ENDED then are read enough.
+fn drained(ended: Instant, silence: &Silence) -> bool {
+    let t = ended.elapsed();
+    (t >= DRAIN && silence.since.elapsed() >= DRAIN) || t >= DRAIN_MOST
+}
+
+/// How long a step is without output before load says so, and each time as
+/// long again after that (5, 10, 20, 40 minutes...).
+const SILENT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 300 });
+
+/// How long a running step has written nothing.
+struct Silence {
+    since: Instant,
+    next: Duration,
+}
+
+impl Silence {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            next: SILENT,
+        }
+    }
+
+    /// It wrote something.
+    fn broken(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Its seconds, when it is time to say so.
+    fn due(&mut self) -> Option<u64> {
+        let t = self.since.elapsed();
+        (t >= self.next).then(|| {
+            self.next *= 2;
+            t.as_secs()
+        })
+    }
+}
+
+/// What load says of step C, SECS without output.  Nothing is wrong with it
+/// for that, and nothing is done to it.
+fn silent_text(c: &Cmd, secs: u64) -> String {
+    let what = c.why.clone().unwrap_or_else(|| c.shown_argv().join(" "));
+    let what = plan::text_repo_redacted(what.lines().next().unwrap_or_default());
+    format!(
+        "no output for {} minutes, still running (a copy, a mkfs or a dd can be silent for hours): {}",
+        secs / 60,
+        jsonout::clipped(&what, 200)
+    )
+}
+
+/// Waits for CHILD, `run_cmd`'s command, with TICK at each look.  A SIGTERM
+/// or SIGHUP bko-holt took meanwhile (crate::sys::catch_term_signals) goes
+/// on to CHILD (alone: it shares bko-holt's process group), and SIGKILL
+/// after `TERM_GRACE`.
+fn wait_passing_term(
+    child: &mut std::process::Child,
+    tick: &mut dyn FnMut(),
+) -> std::io::Result<std::process::ExitStatus> {
+    let pid = i32::try_from(child.id()).unwrap_or(0);
+    let mut passed: Option<Instant> = None;
+    let mut nap = Duration::from_millis(1);
+    loop {
+        if let Some(s) = child.try_wait()? {
+            return Ok(s);
+        }
+        if let Some(sig) = crate::sys::term_pending() {
+            match passed {
+                None if pid > 0 => {
+                    crate::sys::send_signal(pid, sig);
+                    passed = Some(Instant::now());
+                }
+                Some(t) if t.elapsed() >= TERM_GRACE => {
+                    let _ = child.kill();
+                }
+                _ => {}
+            }
+        }
+        tick();
+        std::thread::sleep(nap);
+        nap = (nap * 2).min(Duration::from_millis(10));
+    }
+}
+
+/// The end of `run_cmd`'s command: MASTERS ended, and when a signal came
+/// while it ran (crate::sys::term_end), the log told, and an error.  The run
+/// dies of the signal then (crate::sys::term_taken), as it would have with
+/// no handler, but first writes down what the stage made.
+fn term_stop(log: &mut Option<std::fs::File>, masters: crate::sftp::Masters) -> Result<(), String> {
+    // Ended first: a signal meanwhile still waits for them.
+    drop(masters);
+    let Some(sig) = crate::sys::term_end() else {
+        return Ok(());
+    };
+    let sig = crate::sys::signal_name(sig);
+    log_line(
+        log,
+        &format!("STOPPED: {sig} (the command it ran ended first)"),
+    );
+    Err(format!("stopped by {sig}"))
+}
+
+/// Text mode's step: `run_cmd`.  While a stage makes something, a Ctrl-C
+/// waits for the command too, which gets its own.
+fn run_text(
+    c: &Cmd,
+    log: &mut Option<std::fs::File>,
+    sys: &Sys,
+    _: &mut Events<'_>,
+    at: &At,
+) -> Result<Vec<String>, StepFail> {
+    crate::sys::catch_interrupt(at.stage.makes());
+    run_cmd(c, log, sys).map_err(StepFail::of_text)
+}
+
+/// A command's standard error ERR as its failure, its warnings and their
+/// events quote it: every repository URL's password as `REDACTED`
+/// (`plan::text_repo_redacted`: text mode takes `--repo
+/// rest:https://user:pass@host/`, and the archiver may say the URL),
+/// before any line is picked or cut (ext-audit 006).
+fn err_redacted(err: &[u8]) -> String {
+    plan::text_repo_redacted(&String::from_utf8_lossy(err)).into_owned()
+}
+
+/// How many of the files an archiver could not restore a failure's text
+/// names (the log has every one).
+const LOST_FILES_SHOWN: usize = 10;
+
+/// ERR's last 5 lines: a failed command's `tail`.
+fn stderr_tail(err: &str) -> Vec<&str> {
+    let mut tail: Vec<&str> = err.lines().rev().take(5).collect();
+    tail.reverse();
+    tail
+}
+
+/// How step C, PROG, failed with STATUS: `PROG failed (STATUS)`, then its
+/// standard error's TAIL, a line each.  For the archiver, the cause its
+/// standard error ERR gives where its last lines don't
+/// (`crate::sftp::archiver_cause`: ssh's reason an sftp login failed, which
+/// rustic-bko writes above its multi-line summary), else rustic-bko's own
+/// `Message:` (`crate::sftp::archiver_message`: e.g. that the repository
+/// has no config file, which sits above its last 5 lines) after the
+/// status: `PROG failed (STATUS): CAUSE`.
+fn failed_text(
+    c: &Cmd,
+    prog: &str,
+    status: &std::process::ExitStatus,
+    err: &str,
+    tail: &[&str],
+) -> String {
+    // Said already: in the tail's lines joined as the cause joins its own
+    // (a `Message:` paragraph of 2 or 3 lines is in no one tail line).
+    let joined = tail
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let said = |k: &String| joined.contains(k.as_str());
+    let cause = if c.archiver {
+        match crate::sftp::archiver_cause(err) {
+            Some(k) => Some(k).filter(|k| !said(k)),
+            None => crate::sftp::archiver_message(err).filter(|k| !said(k)),
+        }
+    } else {
+        None
+    };
+    let mut text = format!("{prog} failed ({status})");
+    // rustic-bko's exit 1: it restored what it could and names each file it
+    // could not, one `[ERROR] restore PATH: contents not restored` line
+    // each, above its "Some additional details / Backtrace" lines; the
+    // names say more than those lines (B1's VM check).
+    let lost = if c.archiver {
+        crate::sftp::archiver_lost_files(err)
+    } else {
+        Vec::new()
+    };
+    if !lost.is_empty() {
+        text.push_str(&format!(
+            ": the contents of {} {} could not be restored, so {} no contents on the target:",
+            lost.len(),
+            if lost.len() == 1 { "file" } else { "files" },
+            if lost.len() == 1 { "it has" } else { "they have" },
+        ));
+        for f in lost.iter().take(LOST_FILES_SHOWN) {
+            text.push_str("\n    ");
+            text.push_str(f);
+        }
+        if lost.len() > LOST_FILES_SHOWN {
+            text.push_str(&format!(
+                "\n    ... and {} more; the log names every one",
+                lost.len() - LOST_FILES_SHOWN
+            ));
+        }
+        text.push_str(
+            "\n    To find what is damaged in the repository, run `rustic-bko check --read-data` on it.",
+        );
+        return text;
+    }
+    if let Some(k) = cause {
+        text.push_str(": ");
+        text.push_str(&k);
+        for l in tail {
+            text.push_str("\n    ");
+            text.push_str(l);
+        }
+    } else if !tail.is_empty() {
+        text.push_str(":\n    ");
+        text.push_str(&tail.join("\n    "));
+    }
+    text
 }
 
 /// How a step failed: the text text mode prints after `bko-holt load:
@@ -161,6 +519,20 @@ pub struct Events<'a> {
     /// A dry run under `BKO_HOLT_NO_COMMIT` (open question 5): the
     /// restore stage's archiver runs as `restore --dry-run` (`dry_archiver`).
     dry_archiver: bool,
+    /// This boot's identity, on a system that sees a new table's
+    /// partitions only once restarted (Haiku's: `restart_boot`), or why it
+    /// can't be had there; else None.  A committed partition stage writes
+    /// it in its restart mark, and a committed run's later stage stops for
+    /// a restart while the mark names this boot
+    /// (`status::partitioned_this_boot`: `restart_needed`, exit 6).  With
+    /// no identity, or a mark that names no boot one can be told by, a
+    /// committed run writes nothing from partition on (`commit_refused`).
+    booted_at: Option<Result<crate::sys::BootId, String>>,
+    /// When this boot began by the clock, where `booted_at` is wanted
+    /// (Haiku's: `crate::sys::clock_boot_time`): the `boot SECS` line the
+    /// marks carry for an older bko-holt (`status::restart_mark_text`),
+    /// never read to tell a boot.
+    clock_boot: Option<std::time::SystemTime>,
     stopping: bool,
     /// The run's lock, let go just before `end`, so a reader acting on
     /// `end` finds it gone.
@@ -175,6 +547,8 @@ impl<'a> Events<'a> {
             stop,
             signal: || "SIGTERM",
             dry_archiver: false,
+            booted_at: restart_boot(),
+            clock_boot: restart_clock(),
             stopping: false,
             lock: None,
         }
@@ -187,6 +561,8 @@ impl<'a> Events<'a> {
             stop,
             signal: || "SIGTERM",
             dry_archiver: false,
+            booted_at: restart_boot(),
+            clock_boot: restart_clock(),
             stopping: false,
             lock: None,
         }
@@ -206,6 +582,30 @@ impl<'a> Events<'a> {
             dry_archiver: on,
             ..self
         }
+    }
+
+    /// The same, on a system that restarts after partition in the boot
+    /// BOOT (or whose boot can't be told: Err), or (None) on one that
+    /// doesn't (`booted_at`; tests).
+    #[must_use]
+    pub fn booted_at(self, boot: Option<Result<crate::sys::BootId, String>>) -> Self {
+        Events {
+            booted_at: boot,
+            clock_boot: None,
+            ..self
+        }
+    }
+
+    /// The same, the marks' `boot SECS` line (for an older bko-holt) from
+    /// CLOCK_BOOT (`clock_boot`; tests: `booted_at` leaves none).
+    #[must_use]
+    pub fn clock_boot(self, clock_boot: Option<std::time::SystemTime>) -> Self {
+        Events { clock_boot, ..self }
+    }
+
+    /// This boot's identity, where one is needed and known (`booted_at`).
+    fn boot(&self) -> Option<crate::sys::BootId> {
+        self.booted_at.as_ref().and_then(|b| b.as_ref().ok()).cloned()
     }
 
     fn emit(&mut self, v: Value) {
@@ -247,6 +647,50 @@ impl<'a> Events<'a> {
     }
 }
 
+/// This boot's identity (`crate::sys::boot_id`), on a system that sees a
+/// new partition table's partitions only once restarted: Haiku publishes
+/// them at boot (RT14: the format stage found no disk device for them).
+/// Err there when it can't be had; None elsewhere.
+fn restart_boot() -> Option<Result<crate::sys::BootId, String>> {
+    crate::sys::boot_id()
+        .filter(|_| crate::other::Family::current() == Some(crate::other::Family::Haiku))
+}
+
+/// When this boot began by the clock, where `restart_boot` is wanted
+/// (`Events::clock_boot`): for an older bko-holt's reading of the marks.
+fn restart_clock() -> Option<std::time::SystemTime> {
+    crate::sys::clock_boot_time()
+        .filter(|_| crate::other::Family::current() == Some(crate::other::Family::Haiku))
+}
+
+/// The text of the stop for a restart after the partition stage
+/// (`restart_needed`), NEXT the stage the run would have gone on with.
+fn restart_text(next: Stage) -> String {
+    format!(
+        "this system sees the new partitions only once restarted: restart it, then run the same load again; it goes on from {}",
+        next.name()
+    )
+}
+
+/// What each of P's targets' partitions begin with now
+/// (`target::partition_heads`, by its partition record's lines), for the
+/// restart mark and format.began; a target that can't be read gets no
+/// line, so its record makes it no one's after the restart
+/// (`target::recorded_ours`).
+fn restart_heads(layout: &Layout, p: &plan::Planned, sys: &Sys) -> Vec<(String, String)> {
+    p.mapping
+        .pairs
+        .iter()
+        .filter_map(|(src, tgt)| {
+            let ss = layout.disk(src)?.sector_size;
+            let path = super::target::table_record(tgt);
+            let rec = p.mapping.records.iter().find(|(x, _)| *x == path)?;
+            let h = super::target::partition_heads(&rec.1, tgt, ss, sys)?;
+            Some((tgt.clone(), h))
+        })
+        .collect()
+}
+
 /// What runs one step under `run_core`: `run_cmd_json`, `run_cmd`, or a test's
 /// stand-in.
 type Step<'a> = &'a dyn Fn(
@@ -275,53 +719,64 @@ fn logged_shell(c: &Cmd) -> String {
     }
 }
 
-/// One line of a child's output, from its standard output (false) or
-/// error (true); None at the end of that stream.
+/// A child's output as it comes, a line or a piece of one, from its
+/// standard output (false) or error (true); None at the end of that stream.
 type Piece = (bool, Option<Vec<u8>>);
 
-/// Reads R a line at a time into TX, then says it ended.
-fn reader<R: std::io::Read + Send + 'static>(
-    r: R,
+/// The line PIECE ends, of the stream whose unfinished line is REST; at the
+/// stream's end, what is left of one.
+fn line_of(rest: &mut Vec<u8>, piece: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let end = piece.is_none();
+    rest.extend(piece.unwrap_or_default());
+    (!rest.is_empty() && (end || rest.ends_with(b"\n"))).then(|| std::mem::take(rest))
+}
+
+/// Reads what it is given into TX, never more than a line at a time, then
+/// says it ended.  It reads on with nobody there to take it: a program a
+/// step left running would die of its next write.
+fn reader<R: Read + Send + 'static>(
     is_err: bool,
     tx: std::sync::mpsc::Sender<Piece>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
+) -> std::io::Result<Aside<R, ()>> {
+    Aside::new(move |r: R| {
         let mut r = std::io::BufReader::new(r);
         loop {
-            let mut buf = Vec::new();
-            match r.read_until(b'\n', &mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    if tx.send((is_err, Some(buf))).is_err() {
-                        return;
-                    }
+            let n = match r.fill_buf() {
+                Ok([]) => break,
+                Ok(b) => {
+                    let n = b.iter().position(|c| *c == b'\n').map_or(b.len(), |i| i + 1);
+                    let _ = tx.send((is_err, Some(b[..n].to_vec())));
+                    n
                 }
-            }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => 0,
+                Err(_) => break,
+            };
+            r.consume(n);
         }
         let _ = tx.send((is_err, None));
     })
 }
 
-/// C's input written to CHILD on a thread of its own, beside the reading:
-/// a child that writes much before it reads can't stall the two, and one
-/// that exits before reading it all still has its exit and output seen.
+/// C's input written to the child on a thread of its own, beside the
+/// reading: a child that writes much before it reads can't stall the two,
+/// and one that exits before reading it all still has its exit and output
+/// seen.
 fn feed(
     c: &Cmd,
-    child: &mut std::process::Child,
-) -> Option<std::thread::JoinHandle<std::io::Result<()>>> {
-    let (Some(input), Some(mut pipe)) = (c.stdin.clone(), child.stdin.take()) else {
-        return None;
+) -> std::io::Result<Option<Aside<std::process::ChildStdin, std::io::Result<()>>>> {
+    let Some(input) = c.stdin.clone() else {
+        return Ok(None);
     };
-    Some(std::thread::spawn(move || pipe.write_all(input.as_bytes())))
+    Aside::new(move |mut pipe: std::process::ChildStdin| pipe.write_all(input.as_bytes())).map(Some)
 }
 
 /// How FEEDER's writing failed, if it did.
 fn fed_error(
-    feeder: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    feeder: Option<std::thread::JoinHandle<Option<std::io::Result<()>>>>,
 ) -> Option<std::io::Error> {
     feeder.and_then(|f| {
         f.join()
-            .unwrap_or_else(|_| Err(std::io::Error::other("its writer panicked")))
+            .unwrap_or_else(|_| Some(Err(std::io::Error::other("its writer panicked"))))?
             .err()
     })
 }
@@ -367,10 +822,10 @@ fn run_cmd_json_out(
     if c.is_note() {
         return Ok((Vec::new(), Printed::default()));
     }
-    if let Some((dev, content)) = &c.check {
-        super::readback::check(sys, dev, content).map_err(StepFail::of_text)?;
-        log_line(log, &format!("{dev}: read back as the source's"));
-        return Ok((Vec::new(), Printed::default()));
+    if c.check.is_some() {
+        return read_back(c, log, sys)
+            .map(|w| (w, Printed::default()))
+            .map_err(StepFail::of_text);
     }
     if let Some(path) = &c.write {
         return write_file(path, c.stdin.as_deref().unwrap_or(""), c.private)
@@ -378,12 +833,29 @@ fn run_cmd_json_out(
             .map_err(StepFail::of_text);
     }
     let prog = &c.argv[0];
+    // --repo-file's address, as in `run_cmd`.
+    let address = crate::repofile::for_env(&c.env).map_err(StepFail::of_text)?;
+    let no_thread = |e| StepFail::of_text(no_thread(prog, &e));
+    let (tx, rx) = std::sync::mpsc::channel::<Piece>();
+    let feeder = feed(c).map_err(no_thread)?;
+    let out_r = reader(false, tx.clone()).map_err(no_thread)?;
+    let err_r = reader(true, tx).map_err(no_thread)?;
+    // An sftp repository's ssh masters ended when it is done, however
+    // (crate::sftp::Masters): dropped after the wait below.
+    let masters = crate::sftp::Masters::for_env(&c.env);
     let mut cmd = Command::new(prog);
+    masters.set(&mut cmd);
     cmd.args(&c.argv[1..])
         .env("LC_ALL", "C")
         .envs(c.env.iter().map(|(k, v)| (k, v)))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    key_step_env(c, &mut cmd);
+    if let Some(a) = &address {
+        a.set(&mut cmd);
+    }
+    // The archiver's thread cap, when the step has one (archcap.rs).
+    super::archcap::pin(&mut cmd, &c.env);
     // No prompt can be answered: nothing reads a terminal's input.
     cmd.stdin(if c.stdin.is_some() {
         Stdio::piped()
@@ -415,18 +887,16 @@ fn run_cmd_json_out(
     // group, or the child alone when it is in load's.
     let target = if own_group { -pgid } else { pgid };
     hook::note(|h| h.child = (pgid > 0).then_some(target));
-    let feeder = feed(c, &mut child);
-    let (tx, rx) = std::sync::mpsc::channel::<Piece>();
-    let mut readers = Vec::new();
-    if let Some(o) = child.stdout.take() {
-        readers.push(reader(o, false, tx.clone()));
-    }
-    if let Some(e) = child.stderr.take() {
-        readers.push(reader(e, true, tx.clone()));
-    }
-    drop(tx);
+    let feeder = feeder.map(|f| f.with(child.stdin.take()));
+    out_r.with(child.stdout.take());
+    err_r.with(child.stderr.take());
     let stage = at.stage.name();
-    let mut open = readers.len();
+    // Each stream's line not ended yet, and how many of the two are open.
+    let mut rest = [Vec::new(), Vec::new()];
+    let mut open = rest.len();
+    // When the child was seen to have ended.
+    let mut ended: Option<Instant> = None;
+    let mut silence = Silence::new();
     // Standard output's lines in order, each marked when it is one of the
     // archiver's status lines; standard error as it came.
     let mut stdout: Vec<(Vec<u8>, bool)> = Vec::new();
@@ -455,8 +925,20 @@ fn run_cmd_json_out(
         );
     };
     while open > 0 {
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok((false, Some(l))) => {
+        let line = match rx.recv_timeout(DRAIN_POLL) {
+            Ok((is_err, p)) => {
+                silence.broken();
+                open -= usize::from(p.is_none());
+                line_of(&mut rest[usize::from(is_err)], p).map(|l| match &address {
+                    Some(a) if is_err => (is_err, a.scrub(&l)),
+                    _ => (is_err, l),
+                })
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        match line {
+            Some((false, l)) => {
                 let st = if c.archiver {
                     jsonout::archiver_status(&String::from_utf8_lossy(&l))
                 } else {
@@ -472,10 +954,10 @@ fn run_cmd_json_out(
                 }
                 stdout.push((l, st.is_some()));
             }
-            Ok((true, Some(l))) => {
+            Some((true, l)) => {
                 if c.archiver {
                     if let Some((text, item)) =
-                        jsonout::archiver_warning(&String::from_utf8_lossy(&l))
+                        jsonout::archiver_warning(&err_redacted(&l))
                     {
                         warnings += 1;
                         ev.emit(
@@ -491,9 +973,7 @@ fn run_cmd_json_out(
                 }
                 stderr.extend_from_slice(&l);
             }
-            Ok((_, None)) => open -= 1,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            None => {}
         }
         if let Some(p) = pending {
             if sent.is_none_or(|t| t.elapsed() >= progress_every(t0.elapsed())) {
@@ -505,7 +985,7 @@ fn run_cmd_json_out(
         // To the archiver's own process group (or the archiver alone, in
         // load's group), never load's: load, which takes SIGINT as a stop
         // under --json, never gets this one.
-        if ev.stop_asked() && c.archiver && !signalled && pgid > 0 {
+        if ev.stop_asked() && c.archiver && !signalled && pgid > 0 && ended.is_none() {
             signalled = crate::sys::send_signal(target, crate::sys::SIGINT);
             let whom = if own_group {
                 "the archiver's process group"
@@ -514,10 +994,34 @@ fn run_cmd_json_out(
             };
             log_line(log, &format!("STOPPING: SIGINT to {whom} {pgid}"));
         }
+        if let Some(t) = ended {
+            // (SIGINT ends an archiver's shell at once, and the archiver
+            // when it has cleaned up: one still there is waited for.)
+            let cleaning_up = signalled && crate::sys::send_signal(target, 0);
+            if !cleaning_up && drained(t, &silence) {
+                break;
+            }
+        } else if let Ok(Some(_)) = child.try_wait() {
+            // (Its group's number may be another's from here on.)
+            hook::note(|h| h.child = None);
+            ended = Some(Instant::now());
+        } else if let Some(secs) = silence.due() {
+            log_line(log, &silent_text(c, secs));
+            ev.emit(
+                jsonout::event("silent")
+                    .set("stage", stage)
+                    .set("n", at.n)
+                    .set("secs", secs)
+                    .build(),
+            );
+        }
     }
-    for r in readers {
-        let _ = r.join();
-    }
+    let [out_rest, err_rest] = rest;
+    stdout.push((out_rest, false));
+    stderr.extend(match &address {
+        Some(a) => a.scrub(&err_rest),
+        None => err_rest,
+    });
     let waited = child.wait();
     hook::note(|h| h.child = None);
     let status = waited.map_err(|e| StepFail::of_text(format!("{prog}: {e}")))?;
@@ -533,18 +1037,15 @@ fn run_cmd_json_out(
             kept.extend_from_slice(l);
         }
     }
+    // As logged only: the figures are read from it as it came.
+    match &address {
+        Some(a) => log_line(log, &String::from_utf8_lossy(&a.scrub(&kept))),
+        None => log_line(log, &String::from_utf8_lossy(&kept)),
+    }
     let kept = String::from_utf8_lossy(&kept).into_owned();
-    log_line(log, &kept);
     log_line(log, &String::from_utf8_lossy(&stderr));
-    let err = String::from_utf8_lossy(&stderr);
-    let tail: Vec<&str> = err
-        .lines()
-        .rev()
-        .take(5)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
+    let err = err_redacted(&stderr);
+    let tail = stderr_tail(&err);
     let facts = FailFacts {
         status: status.code(),
         signal: status.signal(),
@@ -574,16 +1075,9 @@ fn run_cmd_json_out(
         } else {
             Vec::new()
         };
-        Ok((warned, (kept, err.into_owned())))
+        Ok((warned, (kept, err)))
     } else {
-        let text = format!(
-            "{prog} failed ({status}){}",
-            if tail.is_empty() {
-                String::new()
-            } else {
-                format!(":\n    {}", tail.join("\n    "))
-            }
-        );
+        let text = failed_text(c, &prog, &status, &err, &tail);
         Err(StepFail {
             text,
             facts,
@@ -700,6 +1194,7 @@ fn dry_archiver_cmd(c: &Cmd, archiver: &str, stage: &[Cmd], dest: &str) -> Optio
         env: c.env.clone(),
         why: c.why.clone(),
         archiver: true,
+        repo: c.repo.clone(),
         ..Cmd::default()
     })
 }
@@ -901,6 +1396,22 @@ fn asks_restore_help(c: &Cmd) -> bool {
     c.argv.iter().any(|a| a.contains(" restore --help > "))
 }
 
+/// Close's read-back after a stop before everything was made: close's row
+/// (STATE, WHY) says only that things aren't made, never that anything is
+/// open ("not made: ..." is its word for that alone), and FORMAT, format's
+/// row as close began, says the making wasn't done either.  Close then did
+/// its part.  A "not made" where format read done stays close's failure
+/// (A14, r2stacks-2), and so does one after a copy began (COPY_BEGAN:
+/// restore.started is there, which the partition stage removes): a stop
+/// before format never got that far, and a full run's real close failure
+/// isn't turned into 0 and advice to erase (audit review P-4).
+fn closed_before_made(state: State, why: &str, format: State, copy_began: bool) -> bool {
+    state == State::NotDone
+        && why.starts_with("not made: ")
+        && matches!(format, State::NotDone | State::Partly)
+        && !copy_began
+}
+
 fn state_of(layout: &Layout, opts: &Options, sys: &Sys, s: Stage) -> (State, String) {
     let (rows, _) = status::rows(layout, opts, sys);
     // open's read-back is assemble's row: every node there, every pool in.
@@ -910,7 +1421,7 @@ fn state_of(layout: &Layout, opts: &Options, sys: &Sys, s: Stage) -> (State, Str
         .map_or((State::Unknown, String::new()), |r| (r.1, r.2))
 }
 
-/// What runs one step: `run_cmd`, or a test's stand-in.
+/// What runs one step: a test's stand-in.
 type Runner<'a> = &'a dyn Fn(&Cmd, &mut Option<std::fs::File>, &Sys) -> Result<Vec<String>, String>;
 
 /// The writing stages STAGES, as OPTS asks for them: the exit status, the
@@ -918,18 +1429,9 @@ type Runner<'a> = &'a dyn Fn(&Cmd, &mut Option<std::fs::File>, &Sys) -> Result<V
 /// command runs as `run_cmd_json` runs it, but no event is written (exec's
 /// own tests read the text).
 pub fn run(layout: &Layout, opts: &Options, sys: &Sys, stages: &[Stage]) -> (u8, String, String) {
-    if opts.json {
-        let never = || false;
-        return run_core(
-            layout,
-            opts,
-            sys,
-            stages,
-            &run_cmd_json,
-            &mut Events::none(&never),
-        );
-    }
-    run_with(layout, opts, sys, stages, &run_cmd)
+    let never = || false;
+    let step: Step<'_> = if opts.json { &run_cmd_json } else { &run_text };
+    run_core(layout, opts, sys, stages, step, &mut Events::none(&never))
 }
 
 /// `load ... --json` with a writing stage (holt-json.md, "bko-holt-events"):
@@ -1191,9 +1693,51 @@ fn run_core(
             &format!(
                 "==== bko-holt load {} {:?}",
                 env!("CARGO_PKG_VERSION"),
-                std::env::args().collect::<Vec<_>>()
+                plan::args_shown(&std::env::args().collect::<Vec<_>>())
             ),
         );
+    }
+    // The plan's notes, in text mode, before the first stage (audit b5
+    // text-commit-notes): a run straight from the plan's "To run it" line,
+    // or a rerun, showed none of them, and a WARNING among them can be the
+    // only word that a partition won't come back.  Under --json the plan
+    // document has them, and a --commit needs its hash (--expect-plan).
+    // The WARNINGs are said again on stderr at the end.
+    // (Scrubbed as the plan's text is: plan::render.)
+    // Then each fitted disk's own notes, which the plan says under "Fit"
+    // (A36's XFS made of two groups, among others), as "SRC -> TARGET,
+    // fitted: ..." (audit list A 9).  They stay out of `p.notes`, so the
+    // plan's text and hash are as they were.
+    let fit_notes = p
+        .fit
+        .disks
+        .iter()
+        .filter(|_| opts.fitting())
+        .flat_map(|d| {
+            d.notes
+                .iter()
+                .map(move |n| format!("{} -> {}, fitted: {n}", d.disk, d.target))
+        });
+    let scrubbed = |x: String| {
+        crate::redact::scrub_passwords(&crate::redact::scrub_recovery_keys(&x)).into_owned()
+    };
+    let mut note_texts: Vec<String> = if opts.json {
+        Vec::new()
+    } else {
+        p.notes
+            .iter()
+            .map(|x| x.text.clone())
+            .chain(fit_notes)
+            .map(scrubbed)
+            .collect()
+    };
+    if !note_texts.is_empty() {
+        out += "# Notes (the plan's):\n";
+        for x in &note_texts {
+            out += &format!("#   - {x}\n");
+            log_line(&mut log, &format!("note: {x}"));
+        }
+        out += "#\n";
     }
     // A stop asked for (J7): no later command or stage runs, close
     // included; `end` says so, exit 5.
@@ -1218,21 +1762,50 @@ fn run_core(
     // filesystems and files, still there).  A stage the layout needs
     // nothing from is still skipped, and without --erase nothing changes.
     let mut wiped = false;
-    // The copy marks' text (status::restore_mark_text), and the options
-    // the restore's read-back reads the tree with.
+    // The marks' text (status::restore_mark_text; the copy marks add the
+    // snapshot), and the options the restore's read-back reads the tree
+    // with.
     let mark = status::restore_mark_text(layout, &p.mapping);
     // The target disks, by kernel name, for settle.rs's fsync.
     let disks: Vec<String> = p.mapping.pairs.iter().map(|(_, t)| t.clone()).collect();
     let mut tree_opts = opts.clone();
     tree_opts.json = false;
+    // The stages --through skipped, with what status read.
+    let mut skipped: Vec<(Stage, State)> = Vec::new();
+    // Whether a tree of these targets was mounted as the run began.
+    let mut mounts = p.system.mounts.iter();
+    let mounted = mounts.any(|m| p.built.mount_points.contains(&m.target));
     for &s in stages {
         if ev.stop_asked() {
             return stopped(ev, &mut log, out, err);
+        }
+        // The targets aren't just emptied any more (load/keptwipe.rs), be
+        // the stage skipped or not: assemble may not clear them again.
+        // (Where mount is refused below, assemble is to run again.)
+        let refused = s == Stage::Mount && anew::unfinished(layout, &p.mapping, sys).is_some();
+        if opts.commit && !p.built.kept.is_empty() && keptwipe::ends(s, mounted) && !refused {
+            if let Err(e) = forget_mark(sys, &keptwipe::emptied_marker()) {
+                log_line(&mut log, &format!("FAILED: {e}"));
+                ev.fail(
+                    jsonout::failed_event(
+                        Some(s.name()),
+                        None,
+                        FailureCode::WriteFailed,
+                        None,
+                        &FailFacts::default(),
+                        &e,
+                        log_at,
+                    ),
+                    t0,
+                );
+                return (EXIT_FAILED, out, format!("bko-holt load: {}: {e}\n", s.name()));
+            }
         }
         // --through skips what's done already; --only does what it's told.
         if opts.through.is_some() {
             let (st, why) = state_of(layout, opts, sys, s);
             if st == State::Nothing || (st == State::Done && !wiped) {
+                skipped.push((s, st));
                 out += &format!("# ---- {}: {} already\n", s.name(), st_word(st));
                 ev.emit(
                     jsonout::event("skip")
@@ -1249,6 +1822,65 @@ fn run_core(
                         .build(),
                 );
                 continue;
+            }
+        }
+        // Haiku sees a new table's partitions only after a restart (RT14):
+        // while the restart mark names this boot, no later stage of a
+        // committed run runs, whatever the run's shape (`--only format`
+        // after `--only partition`, a `--through` that skipped partition as
+        // done).  After the restart the same run goes on.
+        // Where a boot can't be told from the next (no identity, or a mark
+        // an older bko-holt left, by the clock), whether the system
+        // restarted since a partition stage can't be: nothing from
+        // partition on is written (fail safe: format on a table not yet
+        // seen could write at the old one's extents).
+        let cant_tell = match &ev.booted_at {
+            Some(Err(why)) if opts.commit && s >= Stage::Partition => Some(format!(
+                "this system's boots can't be told apart ({why}), so whether it restarted since partitioning can't be checked; nothing from {} on was written",
+                s.name()
+            )),
+            Some(Ok(boot)) if opts.commit && s > Stage::Partition
+                && status::partitioned_this_boot(sys, boot) == status::ThisBoot::CantTell =>
+            {
+                Some(format!(
+                    "{} names no boot this bko-holt can tell (an older bko-holt's, by the clock), so whether this system restarted since partitioning can't be checked; nothing from {} on was written, and running this again won't change that. To go on, from the shell: run the partition stage again (`bko-holt load LAYOUT --map ... --only partition --erase TARGET --commit`: it erases the targets), restart, then go on (in bko-rescue, Resume)",
+                    status::restart_marker(),
+                    s.name()
+                ))
+            }
+            _ => None,
+        };
+        if let Some(text) = cant_tell {
+            log_line(&mut log, &format!("FAILED: {text}"));
+            ev.fail(
+                jsonout::failed_event(
+                    Some(s.name()),
+                    None,
+                    FailureCode::CommitRefused,
+                    None,
+                    &FailFacts::default(),
+                    &text,
+                    log_at,
+                ),
+                t0,
+            );
+            return (EXIT_FAILED, out, format!("bko-holt load: {text}\n"));
+        }
+        if let Some(boot) = ev.boot().filter(|_| opts.commit && s > Stage::Partition) {
+            if status::partitioned_this_boot(sys, &boot) == status::ThisBoot::Yes {
+                let text = restart_text(s);
+                log_line(&mut log, &format!("RESTART: {text}"));
+                out += &format!("# Restart needed: {text}\n");
+                err += &format!("bko-holt load: {text}\n");
+                ev.emit(
+                    jsonout::event("restart_needed")
+                        .set("stage", Stage::Partition.name())
+                        .set("next", s.name())
+                        .set("why", text.as_str())
+                        .build(),
+                );
+                ev.end(EXIT_RESTART, false, t0);
+                return (EXIT_RESTART, out, err);
             }
         }
         let marker = crate::other::restored_marker(&layout.v);
@@ -1297,6 +1929,13 @@ fn run_core(
             })
         };
         if !opts.commit {
+            if s == Stage::Boot && !opts.json {
+                let (m, sy) = (&p.mapping, &p.system);
+                let this = kept::Restore::of(layout, m, sy, &opts.target, sys);
+                if let Some(text) = kept::by_hand(&this, sys) {
+                    out += &format!("# WARNING: {text}\n");
+                }
+            }
             match dry_stage(
                 s,
                 cmds,
@@ -1314,16 +1953,207 @@ fn run_core(
                 DryEnd::Failed(e) => return (EXIT_FAILED, out, err + &e),
             }
         }
+        // The plan lets a run copy another snapshot where format is to run
+        // before it (`status::snapshot_problems`), and format reads done
+        // after all where an md array made again gives back what it held:
+        // asked again before anything is copied.  So too before a stage
+        // makes anything anew (`anew::problems`): what is in an array or a
+        // container shows only once that is open.  Nor is a tree mounted
+        // that is older than the partition stage or that an assemble or
+        // format stage didn't end with, or copied into where files are that
+        // this session's load didn't copy.
+        let now = plan::WouldRun {
+            remaking: Vec::from_iter(matches!(s, Stage::Assemble | Stage::Format).then_some(s)),
+            restore: s == Stage::Restore,
+            ..Default::default()
+        };
+        let (m, sy, b) = (&p.mapping, &p.system, &p.built);
+        let older = || anew::older(layout, m, sy, b, sys);
+        let mut again = status::snapshot_problems(m, sy, &now, opts, sys);
+        again.extend(anew::problems(layout, opts, sy, sys, m, b, &now));
+        let mut way = "--only close before --only partition".to_string();
+        let not = match s {
+            Stage::Mount => {
+                let unfinished = anew::unfinished_problem(layout, opts, sy, sys, m, b);
+                let older = || older().map(|node| anew::older_problem(&node));
+                let (x, run) = match unfinished {
+                    Some((x, run)) => (Some(x), run),
+                    None => (older(), "--only format".into()),
+                };
+                again.extend(x);
+                way = run;
+                "mounted"
+            }
+            Stage::Restore => {
+                if again.is_empty() {
+                    let there = super::target::prepare(layout, opts, sys).system;
+                    again = anew::copy_problems(opts, &there, sys, m, b);
+                }
+                "copied"
+            }
+            _ => "made",
+        };
+        if !again.is_empty() {
+            for x in &again {
+                log_line(&mut log, &format!("FAILED: {x}"));
+                err += &format!("bko-holt load: {x}\n");
+            }
+            err += &format!("bko-holt load: nothing was {not}; run {way}\n");
+            ev.emit(
+                jsonout::event("problems")
+                    .set("problems", Problems::from(again).to_json())
+                    .set("exit", EXIT_PLAN_PROBLEMS)
+                    .build(),
+            );
+            ev.end(EXIT_PLAN_PROBLEMS, false, t0);
+            return (EXIT_PLAN_PROBLEMS, out, err);
+        }
+        // Whether the stage's end shows that the file systems it goes on
+        // with are there to stay, whoever made them (`anew::LEFT`).
+        let settles = keptwipe::ends(s, mounted) && older().is_none();
+        let by_hand = settles
+            && matches!(s, Stage::Boot | Stage::Close)
+            && anew::by_hand(layout, opts, sy, sys, m, b);
+        // What load knows of what is there, as a stage that makes something
+        // begins, and once it has ended, stopped or failed.  (Not where it
+        // makes nothing: assemble, with partitions alone.)
+        let makes = s.makes() && b.stage(s).iter().any(|c| !c.is_note());
+        let mut before = makes.then(|| anew::Before::look(layout, m, sy, b, sys));
+        let left_was = status::disk_marked(anew::LEFT, m, sy, sys).into_iter();
+        let left_was = left_was.filter_map(|f| sys.read(&f).map(|text| (f, text)));
+        let left_was: Vec<_> = left_was.collect();
+        // What an earlier attempt of assemble that didn't end made and left
+        // open comes down first.
+        let mut began = status::AssembleBegan::default();
+        let mut signal = None;
+        if s == Stage::Assemble {
+            // (A partition stage before it let go of the pools the plan saw.)
+            let now = (!b.pools.is_empty()).then(|| super::target::prepare(layout, opts, sys));
+            let is_open = |n: &str| {
+                let pools = now.iter().flat_map(|now| &now.system.pools);
+                n.starts_with('/') && sys.exists(n) || pools.into_iter().any(|p| p.name == n)
+            };
+            if let Some(was) = status::assemble_began(layout, m, sys) {
+                signal = undo_assemble(b, &was.open, &is_open, step, sys, ev, &mut log);
+                before = before.map(|x| x.undone(layout, m, sy, b, sys));
+                began = was;
+            } else {
+                let nodes = b.undo.iter().flat_map(|u| &u.nodes);
+                began.open.extend(nodes.filter(|n| is_open(n)).cloned());
+                let whole = before.iter().flat_map(|x| &x.agreed);
+                began.whole.extend(whole.cloned());
+            }
+        }
+        let write_left = |ended: Option<bool>| {
+            let Some(was) = &before else { return Ok(()) };
+            let text = match ended {
+                None => was.begins(s),
+                Some(ended) => was.after(s, ended, layout, m, sy, b, sys),
+            };
+            mark_left(sys, &status::disk_marks(anew::LEFT, &text, m, sy, sys), &p)
+        };
+        // What load keeps for the boot stage (load/kept.rs): the restore that
+        // begins, whether the mark says only since this stage began that the
+        // tree may be gone, and the warnings the events don't have yet.
+        let this = kept::Restore::of(layout, m, sy, &opts.target, sys);
+        let doubted = std::cell::Cell::new(false);
+        let mut discarded: Vec<String> = Vec::new();
+        let part_way = |log: &mut Option<std::fs::File>, begun: bool| {
+            if s == Stage::Format {
+                unmount_format_leftovers(layout, sys, log);
+            }
+            // It left nothing half done where its first command failed and
+            // changed nothing, nor opened anything (else, or after an earlier
+            // attempt, it has BEGUN): what is there, a finished restore
+            // maybe, is as it was, and so is what load knows of it.
+            let mut nodes = b.undo.iter().flat_map(|u| &u.nodes);
+            let opened = s == Stage::Assemble
+                && nodes.any(|n| n.starts_with('/') && sys.exists(n) && !began.open.contains(n));
+            let still = |was: &anew::Before| !opened && was.still(layout, m, sy, b, sys);
+            let nothing = !begun && s != Stage::Partition && before.as_ref().is_some_and(still);
+            let marked = if nothing {
+                let _ = std::fs::remove_file(sys.p(&status::unfinished_marker(s)));
+                let mut now = status::disk_marked(anew::LEFT, m, sy, sys).into_iter();
+                let gone = now.try_for_each(|f| forget_mark(sys, &f));
+                gone.and_then(|()| write_records(sys, &left_was))
+            } else {
+                write_left(Some(false))
+            };
+            let kept = if doubted.get() && before.as_ref().is_some_and(still) {
+                kept::not_begun(sys)
+            } else {
+                Ok(())
+            };
+            if let Err(e) = marked.and(kept) {
+                log_line(log, &format!("note: {e}"));
+            }
+        };
+        if let Some(sig) = signal {
+            part_way(&mut log, true);
+            crate::sys::die_of(sig);
+        }
+        // Whose copy the restore stage makes, and whose is there until that
+        // has written something.
+        let (mut snap, mut there): (Option<String>, Option<String>) = (None, None);
+        let copy_marks = |ended: bool, of: Option<&str>| {
+            status::marks_of_copy(ended, layout, &p.mapping, &p.system, of, sys)
+        };
+        if s == Stage::Restore {
+            there = status::copied_snapshot(&p.mapping, &p.system, sys).map(|(x, _)| x);
+            let unnamed;
+            (snap, unnamed) = status::copying(&p.mapping, &p.system, opts, sys);
+            // Said here where the plan's notes didn't.
+            let note = status::snapshot_note(&p.mapping, &p.system, &now, opts, sys);
+            for x in note.map(|n| n.text).into_iter().chain(unnamed) {
+                let x = scrubbed(x);
+                if !note_texts.contains(&x) {
+                    out += &format!("# {x}\n");
+                    log_line(&mut log, &format!("note: {x}"));
+                    note_texts.push(x);
+                }
+            }
+        }
         log_line(&mut log, &format!("==== stage {}", s.name()));
+        // Assemble or format makes what the copy is in anew (a text run with
+        // --erase over a finished restore, or an array again, as nothing else
+        // here runs them then): this session's copy is no longer complete, so
+        // status's Go on doesn't skip it (audit review P-1).
+        if matches!(s, Stage::Assemble | Stage::Format) {
+            let _ = std::fs::remove_file(sys.p(&status::restore_done_marker()));
+        }
+        // Haiku (RT14): what's on the targets from here is format's, not
+        // as the partition stage left them (`status::format_began_marker`,
+        // with the boot it began in).
+        if let Some(boot) = ev.boot().filter(|_| s == Stage::Format) {
+            let text = status::restart_mark_text(layout, &p.mapping, &boot, ev.clock_boot, &[]);
+            if let Err(e) = write_mark(sys, &status::format_began_marker(), &text) {
+                log_line(&mut log, &format!("FAILED: {e}"));
+                ev.fail(
+                    jsonout::failed_event(
+                        Some(s.name()),
+                        None,
+                        FailureCode::WriteFailed,
+                        None,
+                        &FailFacts::default(),
+                        &e,
+                        log_at,
+                    ),
+                    t0,
+                );
+                return (EXIT_FAILED, out, format!("bko-holt load: format: {e}\n"));
+            }
+        }
         // A new tree needs its own boot stage.
         if s == Stage::Restore {
             let _ = std::fs::remove_file(sys.p(&status::boot_marker()));
+            let _ = std::fs::remove_file(sys.p(&status::boot_started_marker()));
             // Its restored key files are new too: boot's key steps run
             // again for them.
             let _ = std::fs::remove_file(sys.p(&status::keys_done_marker()));
             // The copy begins: not complete until the stage's end (J10).
             let _ = std::fs::remove_file(sys.p(&status::restore_done_marker()));
-            if let Err(e) = write_mark(sys, &status::restore_started_marker(), &mark) {
+            forget_copy(sys, &p);
+            if let Err(e) = write_records(sys, &copy_marks(false, snap.as_deref())) {
                 if opts.json {
                     log_line(&mut log, &format!("FAILED: {e}"));
                     ev.fail(
@@ -1350,16 +2180,118 @@ fn run_core(
             }
             // The disks are new again: no copy has begun on them, and
             // under --json no boot stage has run for them either.
+            forget_copy(sys, &p);
             for m in [
-                status::restore_started_marker(),
                 status::restore_done_marker(),
                 status::opened_marker(),
                 status::keys_done_marker(),
+                keptwipe::emptied_marker(),
+                status::unfinished_marker(Stage::Assemble),
+                status::unfinished_marker(Stage::Format),
+                status::format_began_marker(),
             ] {
                 let _ = std::fs::remove_file(sys.p(&m));
             }
+            // Haiku (RT14): from here the table may be one this boot can't
+            // see; the mark says so before the stage writes anything.
+            if let Some(boot) = ev.boot() {
+                let text = status::restart_mark_text(layout, &p.mapping, &boot, ev.clock_boot, &[]);
+                if let Err(e) = write_mark(sys, &status::restart_marker(), &text) {
+                    log_line(&mut log, &format!("FAILED: {e}"));
+                    ev.fail(
+                        jsonout::failed_event(
+                            Some(s.name()),
+                            None,
+                            FailureCode::WriteFailed,
+                            None,
+                            &FailFacts::default(),
+                            &e,
+                            log_at,
+                        ),
+                        t0,
+                    );
+                    return (EXIT_FAILED, out, format!("bko-holt load: partition: {e}\n"));
+                }
+            }
             if opts.json {
                 let _ = std::fs::remove_file(sys.p(&status::boot_marker()));
+                let _ = std::fs::remove_file(sys.p(&status::boot_started_marker()));
+            }
+        }
+        // A partition, assemble or format stage under way isn't done until
+        // its end, whatever the disks show after a stop or a failure part
+        // way (audit exec-1, exec-3: status::unfinished_marker).  Run again
+        // over an earlier attempt of it that didn't end (AGAIN), format
+        // first takes off what that one left mounted in RUN_DIR.
+        // Partition's names each target's size and kernel identity too,
+        // for the erase gate's rerun exemption (Batch 6 concern 2).
+        let unfinishing = s.makes();
+        // Format's row as close begins, with what's open still open (once
+        // closed, pools and volumes can't be looked into, and format's row
+        // reads partly after any close): `closed_before_made`.
+        let format_before = (s == Stage::Close && opts.commit)
+            .then(|| state_of(layout, opts, sys, Stage::Format).0);
+        let umark = match s {
+            Stage::Partition => {
+                status::partition_unfinished_text(layout, &p.mapping, &p.system, sys)
+            }
+            Stage::Assemble => status::assemble_unfinished_text(layout, &p.mapping, &began),
+            _ => mark.clone(),
+        };
+        let again = unfinishing
+            && sys.read(&status::unfinished_marker(s)).as_deref() == Some(umark.as_str());
+        if s == Stage::Format && again {
+            unmount_format_leftovers(layout, sys, &mut log);
+        }
+        if unfinishing {
+            if let Err(e) = write_mark(sys, &status::unfinished_marker(s), &umark) {
+                if opts.json {
+                    log_line(&mut log, &format!("FAILED: {e}"));
+                    ev.fail(
+                        jsonout::failed_event(
+                            Some(s.name()),
+                            None,
+                            FailureCode::WriteFailed,
+                            None,
+                            &FailFacts::default(),
+                            &e,
+                            log_at,
+                        ),
+                        t0,
+                    );
+                    return (EXIT_FAILED, out, format!("bko-holt load: {}: {e}\n", s.name()));
+                }
+            }
+        }
+        // A boot stage run again isn't done until its end either: the
+        // earlier run's mark goes (audit rewrite-6), and boot.started says
+        // it began, for the mount row (it unmounts the inactive boot
+        // environments and the tree ESPs first), and with the copy marks'
+        // text, for status's `next` once the tree is closed (audit list A,
+        // entry 1).
+        if s == Stage::Boot {
+            let _ = std::fs::remove_file(sys.p(&status::boot_marker()));
+            // What another restore's stages kept isn't this tree's.
+            let mut say = |text: String, warns: bool| {
+                said_of_kept(s, text, warns, &mut log, &mut out, &mut err, &mut discarded);
+            };
+            let taken = kept::take(&this, false, sys, &mut say)
+                .and_then(|()| write_mark(sys, &status::boot_started_marker(), &mark));
+            if let Err(e) = taken {
+                log_line(&mut log, &format!("FAILED: {e}"));
+                ev.fail(
+                    jsonout::failed_event(
+                        Some(s.name()),
+                        None,
+                        FailureCode::WriteFailed,
+                        None,
+                        &FailFacts::default(),
+                        &e,
+                        log_at,
+                    ),
+                    t0,
+                );
+                return (EXIT_FAILED, out, err + &format!("bko-holt load: boot: {e}\n"));
             }
         }
         // Close's commands take the mounts down, and umount reports no
@@ -1399,9 +2331,50 @@ fn run_core(
         // keys are gone (luksAddKey with one would fail), and nothing is
         // asked for them; the wipe after them still runs.
         let keys_were_done = s == Stage::Boot && status::keys_done_here(layout, &p.mapping, sys);
+        if matches!(s, Stage::Partition | Stage::Format) {
+            if let Err(e) = write_left(None) {
+                log_line(&mut log, &format!("note: {e}"));
+            }
+        }
+        if before.is_some() && s != Stage::Assemble {
+            match kept::begins(s.name(), &this, sys) {
+                Ok(only_now) => doubted.set(only_now),
+                Err(e) => {
+                    log_line(&mut log, &format!("FAILED: {e}"));
+                    ev.fail(
+                        jsonout::failed_event(
+                            Some(s.name()),
+                            None,
+                            FailureCode::WriteFailed,
+                            None,
+                            &FailFacts::default(),
+                            &e,
+                            log_at,
+                        ),
+                        t0,
+                    );
+                    return (EXIT_FAILED, out, format!("bko-holt load: {}: {e}\n", s.name()));
+                }
+            }
+        }
+        // The restore's copy is its first archiver command but the check of
+        // the archiver's options.  Where it wrote nothing (an ID the archiver
+        // doesn't know, a repository it can't open), what is there isn't of
+        // the snapshot the marks name.
+        let mut copied = s != Stage::Restore || there == snap;
+        // Whether anything ran before the Nth command, but what gets load's
+        // own files ready.
+        let ready = |c: &Cmd| c.write.is_some() || c.argv.first().is_some_and(|p| p == "mkdir");
+        let any_before = |n: usize| cmds[..n].iter().any(|c| !c.is_note() && !ready(c));
+        let copies = |c: &Cmd| c.archiver && !asks_restore_help(c);
+        let last_copy = cmds.iter().rposition(copies).filter(|_| s == Stage::Restore);
         for (i, c) in cmds.iter().enumerate() {
             // A stop is taken between commands.
             if ev.stop_asked() {
+                if !copied {
+                    nothing_copied(sys, &copy_marks(false, there.as_deref()), &mut log);
+                }
+                part_way(&mut log, again || any_before(i));
                 return stopped(ev, &mut log, out, err);
             }
             if keys_were_done && c.key_step {
@@ -1429,6 +2402,21 @@ fn run_core(
                 at.part,
             ));
             hook::note(|h| h.n = Some(at.n));
+            // The events have a warning only while a command runs.
+            for text in std::mem::take(&mut discarded) {
+                ev.emit(
+                    jsonout::event("warning")
+                        .set("stage", s.name())
+                        .set("n", at.n)
+                        .set("source", "cmd")
+                        .set("text", text)
+                        .set("item", Value::Null)
+                        .build(),
+                );
+            }
+            let tree = sys.p(&opts.target);
+            let copy = !copied && copies(c);
+            let held = if copy { treestate::of(&tree) } else { None };
             let cmd_t0 = Instant::now();
             // The wipe after boot's key steps is bko-holt's own (no `rm`
             // to find): each file zeroed, then the directory removed.
@@ -1444,6 +2432,9 @@ fn run_core(
             } else {
                 step(c, &mut log, sys, ev, &at)
             };
+            if copy {
+                copied = ran.is_ok() || held.is_none_or(|h| !treestate::still(&tree, h));
+            }
             let done = |status: Option<i32>, signal: Option<i32>| {
                 jsonout::event("cmd_done")
                     .set("stage", s.name())
@@ -1503,6 +2494,14 @@ fn run_core(
                 Err(f) => {
                     ev.emit(done(f.facts.status, f.facts.signal));
                     log_line(&mut log, &format!("FAILED: {}", f.text));
+                    if !copied {
+                        nothing_copied(sys, &copy_marks(false, there.as_deref()), &mut log);
+                    }
+                    part_way(&mut log, again || any_before(i));
+                    // Text mode's stop by a signal (`term_stop`).
+                    if let Some(sig) = crate::sys::term_taken() {
+                        crate::sys::die_of(sig);
+                    }
                     // Stopped: the archiver was interrupted, or the command
                     // that ran on after the stop failed; either way no
                     // `failed`, and nothing after it runs.
@@ -1511,8 +2510,49 @@ fn run_core(
                     }
                     err += &format!("bko-holt load: {}: {}\n", s.name(), f.text);
                     // A rerun can't make over what it made before (pvcreate
-                    // refuses a group's PV).
+                    // refuses a group's PV), but where it takes that down
+                    // first (`undo_assemble`).
                     if s == Stage::Assemble {
+                        let was = status::assemble_began(layout, &p.mapping, sys);
+                        let own = was.is_some_and(|was| was.open.is_empty());
+                        let then = if own && !p.built.undo.is_empty() {
+                            "run again, it first takes down what it made"
+                        } else {
+                            "it can't make again what an earlier run of it made"
+                        };
+                        let erase: Vec<String> = disks
+                            .iter()
+                            .map(|d| {
+                                let path = p.system.disk(d).map_or_else(
+                                    || format!("/dev/{d}"),
+                                    super::target::TargetDisk::path,
+                                );
+                                format!("--erase {path}")
+                            })
+                            .collect();
+                        // A pool it made stays imported, holds nothing in
+                        // sysfs for the partition stage to let go of, and
+                        // is load's own (the plan refuses it, naming
+                        // close): close exports it first (open-findings-A
+                        // 2, exec-3's reguid stop).
+                        if p.built.pools.is_empty() {
+                            err += &format!(
+                                "bko-holt load: assemble: {then}; to start again, run --only partition with {}, which lets go of that and wipes it\n",
+                                erase.join(" ")
+                            );
+                        } else {
+                            err += &format!(
+                                "bko-holt load: assemble: {then}; to start again, run --only close, which exports the {} it made ({}), then --only partition with {}, which wipes it\n",
+                                if p.built.pools.len() == 1 { "pool" } else { "pools" },
+                                p.built.pools.join(", "),
+                                erase.join(" ")
+                            );
+                        }
+                    }
+                    // Format run again makes its filesystems anew (each
+                    // mkfs forces), but not a ZFS dataset the earlier
+                    // attempt made.
+                    if s == Stage::Format && again && !p.built.datasets.is_empty() {
                         let erase: Vec<String> = disks
                             .iter()
                             .map(|d| {
@@ -1524,7 +2564,7 @@ fn run_core(
                             })
                             .collect();
                         err += &format!(
-                            "bko-holt load: assemble: it can't make again what an earlier run of it made; to start again, run --only partition with {}, which lets go of that and wipes it\n",
+                            "bko-holt load: format: an earlier attempt of it stopped or failed part way; if this failed on what that one made (a ZFS dataset there already), start again: run --only partition with {}, which wipes it\n",
                             erase.join(" ")
                         );
                     }
@@ -1543,6 +2583,29 @@ fn run_core(
                         t0,
                     );
                     return (EXIT_FAILED, out, err);
+                }
+            }
+            // The whole tree is new: what an earlier boot stage kept goes,
+            // and this restore's own list of the atimes comes next.
+            if last_copy == Some(i) {
+                let mut say = |text: String, warns: bool| {
+                    said_of_kept(s, text, warns, &mut log, &mut out, &mut err, &mut discarded);
+                };
+                if let Err(e) = kept::take(&this, true, sys, &mut say) {
+                    log_line(&mut log, &format!("FAILED: {e}"));
+                    ev.fail(
+                        jsonout::failed_event(
+                            Some(s.name()),
+                            None,
+                            FailureCode::WriteFailed,
+                            None,
+                            &FailFacts::default(),
+                            &e,
+                            log_at,
+                        ),
+                        t0,
+                    );
+                    return (EXIT_FAILED, out, err + &format!("bko-holt load: restore: {e}\n"));
                 }
             }
         }
@@ -1568,8 +2631,48 @@ fn run_core(
             err += &format!("bko-holt load: the log is {RUN_DIR}/log/load.log\n");
             return (EXIT_FAILED, out, err);
         }
+        // First, what is there now: what an array gives back, or a partition
+        // stage leaves, is older than the partitions, and format is due.
+        if let Err(e) = write_left(Some(true)) {
+            log_line(&mut log, &format!("FAILED: {e}"));
+            ev.fail(
+                jsonout::failed_event(
+                    Some(s.name()),
+                    None,
+                    FailureCode::WriteFailed,
+                    None,
+                    &FailFacts::default(),
+                    &e,
+                    log_at,
+                ),
+                t0,
+            );
+            return (
+                EXIT_FAILED,
+                out,
+                format!("bko-holt load: {}: {e}\n", s.name()),
+            );
+        }
         if s == Stage::Partition {
-            if let Err(e) = write_records(sys, &p.mapping.records) {
+            // (And, for a kept header's container, that the disks are empty.)
+            let wrote = write_records(sys, &p.mapping.records)
+                .and_then(|()| {
+                    if p.built.kept.is_empty() {
+                        return Ok(());
+                    }
+                    write_mark(sys, &keptwipe::emptied_marker(), &mark)
+                })
+                .and_then(|()| match ev.boot() {
+                    // (Haiku: the restart mark again, with what the
+                    // partitions begin with, for after the restart.)
+                    Some(boot) => {
+                        let heads = restart_heads(layout, &p, sys);
+                        let text = status::restart_mark_text(layout, &p.mapping, &boot, ev.clock_boot, &heads);
+                        write_mark(sys, &status::restart_marker(), &text)
+                    }
+                    None => Ok(()),
+                });
+            if let Err(e) = wrote {
                 log_line(&mut log, &format!("FAILED: {e}"));
                 ev.fail(
                     jsonout::failed_event(
@@ -1604,16 +2707,66 @@ fn run_core(
                 );
                 return (EXIT_FAILED, out, format!("bko-holt load: boot: {text}\n"));
             }
+            if let Err(e) = kept::not_begun(sys) {
+                log_line(&mut log, &format!("note: {e}"));
+            }
+            if opts.removable {
+                if let Err(e) = kept::fallback_written(sys) {
+                    log_line(&mut log, &format!("note: {e}"));
+                }
+            }
+        }
+        // Every command ran and is on the disks: the stage is no longer
+        // under way, and its read-back decides.
+        if unfinishing {
+            let _ = std::fs::remove_file(sys.p(&status::unfinished_marker(s)));
+        }
+        // Every file system is new: no copy an earlier run began is in them,
+        // nor has a boot stage run for them.
+        if s == Stage::Format {
+            forget_copy(sys, &p);
+            let _ = std::fs::remove_file(sys.p(&status::boot_marker()));
+            let _ = std::fs::remove_file(sys.p(&status::boot_started_marker()));
         }
         // Read the disks back: the stage must show as done.  The restore's
-        // by the tree alone, as text mode reads it: under --json its row
-        // needs the mark written next.
-        let (st, why) = if s == Stage::Restore && opts.json {
-            state_of(layout, &tree_opts, sys, s)
+        // by the tree alone: its row needs the mark written next (under
+        // --json, and in text mode while restore.started is there).
+        let (st, why) = if s == Stage::Restore {
+            status::read_as(layout, &tree_opts, sys, false)
+                .rows
+                .into_iter()
+                .find(|r| r.0 == s)
+                .map_or((State::Unknown, String::new()), |r| (r.1, r.2))
         } else {
             state_of(layout, opts, sys, s)
         };
-        if !matches!(st, State::Done | State::Nothing) {
+        // Close after a stop before everything was made (a stop or failure
+        // in assemble or format, then `--only close`, bko-rescue's Start
+        // again's first run): its row wants everything made as well as
+        // nothing open, and says "not made" only when nothing of load's is
+        // open.  When format's row as close began said the making wasn't
+        // done either, close did its part: a note, not a failure
+        // (open-findings-A 2, exec-3's reguid stop).  Where format read
+        // done, close's "not made" is still a failure (A14, r2stacks-2).
+        let copy_began = sys.exists(&status::restore_started_marker());
+        if format_before.is_some_and(|f| closed_before_made(st, &why, f, copy_began)) {
+            let erase: Vec<String> = disks
+                .iter()
+                .map(|d| {
+                    let path = p
+                        .system
+                        .disk(d)
+                        .map_or_else(|| format!("/dev/{d}"), super::target::TargetDisk::path);
+                    format!("--erase {path}")
+                })
+                .collect();
+            let note = format!(
+                "close: nothing of load's is open now, but the restore isn't made ({why}; format wasn't done as close began); to start again, run --only partition with {}",
+                erase.join(" ")
+            );
+            log_line(&mut log, &format!("note: {note}"));
+            err += &format!("bko-holt load: {note}\n");
+        } else if !matches!(st, State::Done | State::Nothing) {
             let msg = format!(
                 "{} ran, but the disks don't show it done: {}{}",
                 s.name(),
@@ -1638,6 +2791,19 @@ fn run_core(
                 t0,
             );
             return (EXIT_FAILED, out, format!("bko-holt load: {msg}\n"));
+        }
+        // Haiku (RT14): format.began again once the disks show format
+        // done, with what format made on each target, which ties it to the
+        // disk after a restart before anything else writes there
+        // (`target::recorded_ours`).  Unwritten, the mark keeps the boot
+        // alone: after a restart the target is refused without --erase, as
+        // after a format that didn't end.
+        if let Some(boot) = ev.boot().filter(|_| s == Stage::Format) {
+            let heads = restart_heads(layout, &p, sys);
+            let text = status::restart_mark_text(layout, &p.mapping, &boot, ev.clock_boot, &heads);
+            if let Err(e) = write_mark(sys, &status::format_began_marker(), &text) {
+                log_line(&mut log, &format!("note: {e}"));
+            }
         }
         // open (J14): what it opened is load's own, an earlier session's:
         // each target it opened with no record of this session gets one,
@@ -1686,11 +2852,22 @@ fn run_core(
                 log_line(&mut log, &format!("adopted: {path} (an earlier session's restore, opened)"));
             }
         }
+        // The volumes are there, whoever made them: neither assemble nor
+        // format is due any more, or was left half done.
+        if settles && matches!(st, State::Done | State::Nothing) {
+            let marks = anew::settled(s, by_hand, m, sy, sys);
+            if let Err(e) = mark_left(sys, &marks, &p) {
+                log_line(&mut log, &format!("note: {e}"));
+            }
+            for x in [Stage::Assemble, Stage::Format] {
+                let _ = std::fs::remove_file(sys.p(&status::unfinished_marker(x)));
+            }
+        }
         // The copy is complete: after the stage's last command (the shared
         // snapshots' flags, thin_restore, the atimes' capture all come
         // after the archiver) and its read-back (J10).
         if s == Stage::Restore {
-            if let Err(e) = write_mark(sys, &status::restore_done_marker(), &mark) {
+            if let Err(e) = write_records(sys, &copy_marks(true, snap.as_deref())) {
                 if opts.json {
                     log_line(&mut log, &format!("FAILED: {e}"));
                     ev.fail(
@@ -1709,6 +2886,16 @@ fn run_core(
                 }
             }
         }
+        if before.is_some() && s != Stage::Assemble {
+            match kept::made_anew(&this, s == Stage::Format, sys) {
+                Ok(None) => {}
+                Ok(Some(text)) => {
+                    log_line(&mut log, &text);
+                    out += &format!("# {text}\n");
+                }
+                Err(e) => log_line(&mut log, &format!("note: {e}")),
+            }
+        }
         out += &format!("# {} done\n", s.name());
         log_line(&mut log, &format!("==== stage {} done", s.name()));
         ev.emit(
@@ -1719,11 +2906,92 @@ fn run_core(
                 .build(),
         );
     }
+    for x in note_texts.iter().filter(|x| x.contains("WARNING")) {
+        err += &format!("bko-holt load: {x}\n");
+    }
+    if let Some(w) = restored_nothing(layout, opts, sys, &p, stages, &skipped) {
+        log_line(&mut log, &format!("WARNING: {w}"));
+        err += &format!("bko-holt load: WARNING: {w}\n");
+    }
     if !opts.commit {
         out += "\n# Nothing was written: add --commit to run these.\n";
     }
     ev.end(EXIT_OK, false, t0);
     (EXIT_OK, out, err)
+}
+
+/// A --through run that restored nothing, though its stages reach the
+/// restore (audit mut-10b, residual 2 of mut-1's text-mode gate): every
+/// stage that makes or fills the disks (partition, assemble, format,
+/// restore) was skipped as done already (SKIPPED, of STAGES), and this
+/// session has no record of a restore onto these targets (no partition
+/// record, restore.started not this layout's).  That is the source's
+/// own disk as found, unchanged, with no --erase, which text mode takes as
+/// it is, as it always did (it wipes nothing, so the erase gate lets it
+/// by); or an earlier session's restore after a reboot.  Either way the
+/// run ends 0 and nothing was restored: what to say, once.  Under --json it
+/// can't come about: the erase gate refuses every target with no record
+/// and no --erase, and the restore row is done only with this session's
+/// restore.done (J10), written with restore.started.
+fn restored_nothing(
+    layout: &Layout,
+    opts: &Options,
+    sys: &Sys,
+    p: &plan::Planned,
+    stages: &[Stage],
+    skipped: &[(Stage, State)],
+) -> Option<String> {
+    opts.through?;
+    let making = [Stage::Partition, Stage::Assemble, Stage::Format, Stage::Restore];
+    if !stages.contains(&Stage::Restore)
+        || making
+            .iter()
+            .any(|m| stages.contains(m) && !skipped.iter().any(|(s, _)| s == m))
+    {
+        return None;
+    }
+    if status::copy_marked(&status::restore_started_marker(), layout, &p.mapping, sys) {
+        return None;
+    }
+    // (Against the layout as fitted: the records are of the tables the
+    // partition stage wrote.)
+    let r = super::target::prepare(layout, opts, sys);
+    let recorded = r.mapping.pairs.iter().any(|(s, t)| {
+        matches!(
+            (r.layout.disk(s), r.system.disk(t)),
+            (Some(d), Some(t)) if super::target::load_wrote(&r.layout, d, t, sys)
+        )
+    });
+    if recorded {
+        return None;
+    }
+    let done: Vec<&str> = skipped
+        .iter()
+        .filter(|(s, st)| making.contains(s) && *st == State::Done)
+        .map(|(s, _)| s.name())
+        .collect();
+    let paths: Vec<String> = p
+        .mapping
+        .pairs
+        .iter()
+        .map(|(_, t)| {
+            p.system
+                .disk(t)
+                .map_or_else(|| format!("/dev/{t}"), super::target::TargetDisk::path)
+        })
+        .collect();
+    let erase: Vec<String> = paths.iter().map(|x| format!("--erase {x}")).collect();
+    let (was, restored) = if opts.commit {
+        ("were", "nothing was restored")
+    } else {
+        ("would be", "this run would restore nothing")
+    };
+    Some(format!(
+        "{restored}: no stage made or restored anything, because the plan found nothing to do ({} {was} skipped as done already), and this session has no record of a restore onto {}.  They hold what they held before: an earlier session's restore, or the old system as found (the source's own disk, taken as it is without --erase).  To restore onto them anyway, run again with {}, which wipes them first.",
+        done.join(", "),
+        paths.join(", "),
+        erase.join(" ")
+    ))
 }
 
 /// How a dry run's stage ended (`dry_stage`): done; stopped on request;
@@ -1863,8 +3131,9 @@ fn dry_stage(
 // ---- one load at a time (J8) ---------------------------------------------
 
 /// The lock a --json --commit run holds for as long as it runs: a line of
-/// JSON, its pid and its start time (`crate::sys::process_start`), for a
-/// restarted bko-rescue to find it and for the stop to signal it.
+/// JSON, its pid and its start time (`crate::sys::process_start`), and on
+/// Haiku its boot (`crate::sys::boot_id`), for a restarted bko-rescue to
+/// find it and for the stop to signal it.
 pub fn lock_path() -> String {
     format!("{RUN_DIR}/load.lock")
 }
@@ -1878,30 +3147,52 @@ enum Holder {
     Stale,
 }
 
-/// Who holds the lock at PATH.
+/// Who holds the lock at PATH.  Asked only by a run that doesn't hold it
+/// (`Lock::take` before its own is made, text mode's look).
 fn holder(path: &std::path::Path) -> Holder {
-    holder_since(path, crate::sys::boot_time())
+    let boot = crate::sys::boot_id().and_then(Result::ok);
+    holder_since(path, boot.as_ref(), crate::sys::clock_boot_time())
 }
 
-/// holder, the system booted at BOOT where that is known (Haiku's: there
-/// no start time tells a reused pid, and `RUN_DIR` outlives a reboot), when
-/// a lock written before it is stale whatever its pid.
-fn holder_since(path: &std::path::Path, boot: Option<std::time::SystemTime>) -> Holder {
+/// holder, in the boot BOOT where that is known (Haiku's: there no start
+/// time tells a reused pid, and `RUN_DIR` outlives a reboot), when a lock
+/// whose `boot` is another boot's is stale whatever its pid.  Where the
+/// lock's boot and this one can't be compared there (CLOCK_BOOT, this
+/// boot's start by the clock, is Haiku's alone: `crate::sys::
+/// clock_boot_time`), a lock with no `boot` (an older bko-holt's, or one
+/// written in a boot whose identity couldn't be had) or a boot unknown
+/// now: stale when it names this process (no lock is this run's yet, so
+/// its pid has come round again: Haiku's team ids repeat from boot to
+/// boot), or was written before CLOCK_BOOT (the older bko-holt's own test,
+/// no worse than it was; a clock step can mislead it, which a lock with a
+/// `boot` never meets); else by its pid, as elsewhere.
+fn holder_since(
+    path: &std::path::Path,
+    boot: Option<&crate::sys::BootId>,
+    clock_boot: Option<std::time::SystemTime>,
+) -> Holder {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Holder::Stale;
     };
     let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-    if let (Some(m), Some(b)) = (modified, boot) {
-        if m < b {
-            return Holder::Stale;
-        }
-    }
     let v = crate::json::parse(text.trim()).ok();
-    let Some(pid) = v
+    let theirs = v.as_ref().and_then(|v| v.get_str("boot"));
+    let pid = v
         .as_ref()
         .and_then(|v| v.get_u64("pid"))
-        .and_then(|p| u32::try_from(p).ok())
-    else {
+        .and_then(|p| u32::try_from(p).ok());
+    match (boot, theirs) {
+        (Some(b), Some(t)) if t != b.as_str() => return Holder::Stale,
+        (Some(_), Some(_)) => {}
+        _ => {
+            if let Some(cb) = clock_boot {
+                if pid == Some(std::process::id()) || modified.is_some_and(|m| m < cb) {
+                    return Holder::Stale;
+                }
+            }
+        }
+    }
+    let Some(pid) = pid else {
         // Not a lock's line: one being written now, or one left torn long
         // ago.
         let young = modified
@@ -1971,9 +3262,11 @@ impl Lock {
         let guard = sys.p(&format!("{}.takeover", lock_path()));
         let _ = mkdir_private(&sys.p(RUN_DIR));
         let me = std::process::id();
+        let boot = crate::sys::boot_id().and_then(Result::ok);
         let line = Obj::new()
             .set("pid", me)
             .set("start", crate::sys::process_start(me))
+            .set("boot", boot.as_ref().map(crate::sys::BootId::as_str))
             .build()
             .compact()
             + "\n";
@@ -2370,8 +3663,139 @@ fn settle_stage(
 
 /// A copy mark (`status::restore_started_marker`) at PATH, through SYS (the
 /// host's `RUN_DIR`, or a test's tree).
-fn write_mark(sys: &Sys, path: &str, text: &str) -> Result<(), String> {
+pub(super) fn write_mark(sys: &Sys, path: &str, text: &str) -> Result<(), String> {
     write_file(&sys.p(path).to_string_lossy(), text, false)
+}
+
+/// Removes the mark at PATH, where it is.
+pub(super) fn forget_mark(sys: &Sys, path: &str) -> Result<(), String> {
+    match std::fs::remove_file(sys.p(path)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{path}: {e}")),
+        _ => Ok(()),
+    }
+}
+
+/// TEXT, what `kept::take` says in stage S, at once in the log and where the
+/// run's text goes, whatever becomes of the stage, and a warning (WARNS) in
+/// EVENTS too, for the next command's.
+fn said_of_kept(
+    s: Stage,
+    text: String,
+    warns: bool,
+    log: &mut Option<std::fs::File>,
+    out: &mut String,
+    err: &mut String,
+    events: &mut Vec<String>,
+) {
+    log_line(log, &text);
+    if warns {
+        *err += &format!("bko-holt load: {}: {text}\n", s.name());
+        events.push(text);
+    } else {
+        *out += &format!("# {text}\n");
+    }
+}
+
+/// Assemble run again over an earlier attempt of it that didn't end (QA 3):
+/// what of BUILT's that one made comes down first, the last made first, as
+/// nothing is made anew where it is in use, nor by pvcreate over a group's
+/// physical volume.  Not what was open as that one began (WAS), nor, where
+/// one won't come down or load is to stop, the rest: the command that makes
+/// that anew says so.  The signal that stopped it, if one did (text mode).
+fn undo_assemble(
+    built: &super::commands::Built,
+    was: &[String],
+    is_open: &dyn Fn(&str) -> bool,
+    step: Step<'_>,
+    sys: &Sys,
+    ev: &mut Events<'_>,
+    log: &mut Option<std::fs::File>,
+) -> Option<i32> {
+    log_line(
+        log,
+        "what an earlier attempt of the assemble stage left comes down first:",
+    );
+    let at = At {
+        stage: Stage::Assemble,
+        n: 0,
+        part: None,
+    };
+    for u in built.undo.iter().rev() {
+        if u.nodes.iter().any(|n| was.contains(n)) {
+            continue;
+        }
+        let open = !u.wipe.is_empty() || u.nodes.iter().any(|n| is_open(n));
+        for c in open.then_some(&u.close).into_iter().chain(&u.wipe) {
+            if ev.stop_asked() {
+                return None;
+            }
+            if let Err(e) = step(c, log, sys, ev, &at) {
+                log_line(log, &format!("FAILED: {}", e.text));
+                return crate::sys::term_taken();
+            }
+        }
+    }
+    None
+}
+
+/// Format run again over an earlier attempt of it that didn't end (audit
+/// exec-1): the btrfs top levels (`commands::btrfs_top`) and the keystore
+/// it mounts in `RUN_DIR` and unmounts at its end, which that attempt may
+/// have left mounted, come off first, the last mounted first: mkfs refuses
+/// a mounted device.  Only load's own mount points for this layout's
+/// filesystems; one that won't come off is left, and the mkfs over it says
+/// so.
+fn unmount_format_leftovers(layout: &Layout, sys: &Sys, log: &mut Option<std::fs::File>) {
+    let mut ours: Vec<String> = layout
+        .arr(&["storage", "btrfs"])
+        .iter()
+        .filter_map(|f| f.get("uuid").and_then(Value::as_str))
+        .map(super::commands::btrfs_top)
+        .collect();
+    ours.push(format!("{RUN_DIR}/keystore"));
+    let Some(info) = sys.read("/proc/self/mountinfo") else {
+        return;
+    };
+    let mut at: Vec<String> = crate::mounts::parse_mountinfo(&info)
+        .into_iter()
+        .map(|m| m.target)
+        .filter(|t| ours.contains(t))
+        .collect();
+    at.reverse();
+    for a in at {
+        let done = sys.run("umount", &[&a]).is_some();
+        log_line(
+            log,
+            &format!(
+                "{} {a}: an earlier attempt of the format stage left it mounted",
+                if done { "unmounted" } else { "FAILED to unmount" }
+            ),
+        );
+    }
+}
+
+/// The marks `anew::LEFT` of P's targets are MARKS now, and none stays under
+/// another name the disk had.
+fn mark_left(sys: &Sys, marks: &[(String, String)], p: &plan::Planned) -> Result<(), String> {
+    let had = status::disk_marked(anew::LEFT, &p.mapping, &p.system, sys);
+    write_records(sys, marks)?;
+    let mut old = had.iter().filter(|f| marks.iter().all(|(m, _)| m != *f));
+    old.try_for_each(|f| forget_mark(sys, f))
+}
+
+/// Removes the marks of a copy begun on P's targets.
+fn forget_copy(sys: &Sys, p: &plan::Planned) {
+    let _ = forget_mark(sys, &status::restore_started_marker());
+    for m in status::disk_marked(status::COPIED, &p.mapping, &p.system, sys) {
+        let _ = forget_mark(sys, &m);
+    }
+}
+
+/// The restore stage ended before its copy wrote anything: its MARKS name
+/// the snapshot they did before, if any.
+fn nothing_copied(sys: &Sys, marks: &[(String, String)], log: &mut Option<std::fs::File>) {
+    log_line(log, "nothing was copied");
+    let _ = write_records(sys, marks);
 }
 
 /// The partition stage's record of each table it wrote (`target::table_record`),
@@ -2396,6 +3820,70 @@ fn st_word(s: State) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The forms a plan has (tests/corpus).
+    #[test]
+    fn a_shells_commands_are_known() {
+        let by = |a: &[&str]| by_shell(&Cmd::new(a).argv);
+        for a in [
+            &["sh", "-c", "a | b"][..],
+            &["bash", "-c", "a | b"],
+            &["chroot", "/mnt/bko-target", "sh", "-c", "a"],
+            &["chroot", "/mnt/bko-target", "/bin/bash", "-c", "a"],
+        ] {
+            assert!(by(a), "{a:?}");
+        }
+        for a in [
+            &["rustic-bko", "restore", "/mnt/bko-target"][..],
+            &["chroot", "/mnt/bko-target", "update-grub"],
+            &["cp", "/mnt/bko-target/usr/bin/sh", "/mnt/x"],
+        ] {
+            assert!(!by(a), "{a:?}");
+        }
+    }
+
+    /// A panic while text mode's command runs ends the command, whose
+    /// output then ends; the guard's usual end leaves it alone.
+    #[test]
+    fn a_panic_ends_the_running_command() {
+        let cat = || {
+            let mut c = Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let (i, o) = (c.stdin.take().unwrap(), c.stdout.take().unwrap());
+            let c = Running {
+                child: c,
+                shell: true,
+            };
+            (c, i, o)
+        };
+        // Its input stays open, so only the kill ends it.
+        let (child, input, mut output) = cat();
+        let r = std::thread::spawn(move || {
+            let _child = child;
+            panic!("the test's panic");
+        })
+        .join();
+        assert!(r.is_err());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = tx.send(output.read_to_string(&mut s).map(|_| s));
+        });
+        let said = rx.recv_timeout(Duration::from_secs(60));
+        assert_eq!(said.expect("cat still runs").unwrap(), "");
+        drop(input);
+
+        let (child, mut input, mut output) = cat();
+        drop(child);
+        input.write_all(b"still here").unwrap();
+        drop(input);
+        let mut s = String::new();
+        output.read_to_string(&mut s).unwrap();
+        assert_eq!(s, "still here");
+    }
 
     /// A file written into the restored system (Proxmox's
     /// /etc/kernel/proxmox-boot-uuids, rewritten after proxmox-boot-tool
@@ -2611,6 +4099,35 @@ mod tests {
         assert_eq!(std::fs::metadata(&file).unwrap().ino(), ino);
     }
 
+    /// A key step runs with `BKO_HOLT` set to this bko-holt (the test
+    /// binary here), so its `"${BKO_HOLT:-bko-holt}" key-path` finds it on
+    /// PATH or not, in text mode (`run_cmd`) and under --json
+    /// (`run_cmd_json`); a step that isn't a key step gets the
+    /// environment as it is.
+    #[test]
+    fn a_key_step_is_given_bko_holt() {
+        let t = crate::testutil::Tree::new("load-exec-bko-holt-env");
+        let out = t.p("/env");
+        let script = format!("printf %s \"${{BKO_HOLT-unset}}\" > {}", out.display());
+        let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let never = || false;
+        let read = || std::fs::read_to_string(&out).unwrap();
+        let key = Cmd::new(&["sh", "-c", &script]).key_step();
+        let mut plain = Cmd::new(&["sh", "-c", &script]);
+        plain.env.push(("BKO_HOLT".into(), "untouched".into()));
+        assert_eq!(run_cmd(&key, &mut None, &Sys::host()), Ok(Vec::new()));
+        assert_eq!(read(), exe);
+        assert_eq!(run_cmd(&plain, &mut None, &Sys::host()), Ok(Vec::new()));
+        assert_eq!(read(), "untouched");
+        let at = At {
+            stage: Stage::Boot,
+            n: 1,
+            part: None,
+        };
+        assert!(run_cmd_json(&key, &mut None, &Sys::host(), &mut Events::none(&never), &at).is_ok());
+        assert_eq!(read(), exe);
+    }
+
     /// A command that `warns` gives back its stderr's warning lines when it
     /// succeeds; one that doesn't gives back nothing; a failure ends with
     /// its stderr's last lines.
@@ -2639,6 +4156,337 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.ends_with("x: warning: two\n    x: 1 failed"), "{e}");
+    }
+
+    /// The archiver's failure says what its last lines leave out: ssh's
+    /// reason its sftp login failed, which rustic-bko writes above its
+    /// multi-line summary (the real-sftp test, case 3); the tail as before.
+    /// Another command's failure: as before.
+    #[test]
+    fn an_archiver_failure_says_ssh_s_reason() {
+        let t = Tree::new("load-exec-ssh-reason");
+        t.file("/err", crate::sftp::tests::RUSTIC_REFUSED);
+        let script = format!("cat {} >&2; exit 1", t.p("/err").display());
+        let s = Sys::host();
+        let e = run_cmd(&Cmd::new(&["sh", "-c", &script]).archiver(), &mut None, &s).unwrap_err();
+        assert!(
+            e.starts_with("sh failed (exit status: 1): failed to connect to the remote host: bkosftpusr@otterhost-sftp: Permission denied (publickey)\n    Unexpected (temporary) at stat, context: "),
+            "{e}"
+        );
+        assert!(e.ends_with("    disabled backtrace (set 'RUST_BACKTRACE=\"1\"' environment variable to enable)"), "{e}");
+        assert_eq!(e.lines().count(), 6, "{e}");
+        let e = run_cmd(&Cmd::new(&["sh", "-c", &script]), &mut None, &s).unwrap_err();
+        assert!(e.starts_with("sh failed (exit status: 1):\n    Unexpected (temporary)"), "{e}");
+        // Said in the tail already: not twice.
+        let e = run_cmd(
+            &Cmd::new(&["sh", "-c", "echo 'subprocess ssh: Host key verification failed.' >&2; exit 1"]).archiver(),
+            &mut None,
+            &s,
+        )
+        .unwrap_err();
+        assert_eq!(e, "sh failed (exit status: 1):\n    subprocess ssh: Host key verification failed.");
+    }
+
+    /// rustic-bko's exit 1 (B1): the failure names the files it could not
+    /// restore (and how many), not its "Some additional details" lines, and
+    /// points to `check --read-data`; more than the shown few are counted;
+    /// another command's stderr with the same lines is as before.
+    #[test]
+    fn an_archiver_failure_names_the_files_it_could_not_restore() {
+        let t = Tree::new("load-exec-lost-files");
+        let err = "[ERROR] restore srv/b1/big3.bin: contents not restored: blob d212f979 from pack bcb8f0a3 not decrypted: `rustic_core` experienced an error related to `cryptographic operations`.\nerror: `rustic_core` experienced an error related to `restore`.\n\nMessage:\nThe contents of `1` files could not be restored; see the errors above.\n\nSome additional details ...\n\nBacktrace:\ndisabled backtrace (set 'RUST_BACKTRACE=\"1\"' environment variable to enable)\n";
+        t.file("/err", err);
+        let script = format!("cat {} >&2; exit 1", t.p("/err").display());
+        let s = Sys::host();
+        let e = run_cmd(&Cmd::new(&["sh", "-c", &script]).archiver(), &mut None, &s).unwrap_err();
+        assert_eq!(
+            e,
+            "sh failed (exit status: 1): the contents of 1 file could not be restored, so it has no contents on the target:\n    srv/b1/big3.bin\n    To find what is damaged in the repository, run `rustic-bko check --read-data` on it."
+        );
+        assert!(!e.contains("Backtrace"), "{e}");
+        // Many: the first LOST_FILES_SHOWN, then a count.
+        let many: String = (0..13)
+            .map(|i| format!("[ERROR] restore d/f{i}: contents not restored: blob x\n"))
+            .collect();
+        t.file("/err2", &many);
+        let script = format!("cat {} >&2; exit 1", t.p("/err2").display());
+        let e = run_cmd(&Cmd::new(&["sh", "-c", &script]).archiver(), &mut None, &s).unwrap_err();
+        assert!(e.contains("the contents of 13 files could not be restored, so they have no contents"), "{e}");
+        assert!(e.contains("\n    d/f9\n"), "{e}");
+        assert!(!e.contains("d/f10"), "{e}");
+        assert!(e.contains("... and 3 more; the log names every one"), "{e}");
+        // Not the archiver: its stderr is as it was.
+        let e = run_cmd(&Cmd::new(&["sh", "-c", &script]), &mut None, &s).unwrap_err();
+        assert!(e.contains("[ERROR] restore d/f12"), "{e}");
+        assert!(!e.contains("check --read-data"), "{e}");
+    }
+
+    /// With no ssh reason, the archiver's failure says rustic-bko's own
+    /// `Message:`, which sits above its last 5 lines: a missing repository
+    /// path's `No repository config file found` (the real-sftp test, case
+    /// 3); not twice when the tail has it; another command's: as before.
+    #[test]
+    fn an_archiver_failure_says_rustic_s_message() {
+        let t = Tree::new("load-exec-rustic-message");
+        t.file("/err", crate::sftp::tests::RUSTIC_NO_CONFIG);
+        let script = format!("cat {} >&2; exit 1", t.p("/err").display());
+        let s = Sys::host();
+        let e = run_cmd(&Cmd::new(&["sh", "-c", &script]).archiver(), &mut None, &s).unwrap_err();
+        assert!(
+            e.starts_with("sh failed (exit status: 1): No repository config file found for opendal:sftp:. Please check the repository.\n    "),
+            "{e}"
+        );
+        assert!(e.ends_with("    disabled backtrace (set 'RUST_BACKTRACE=\"1\"' environment variable to enable)"), "{e}");
+        assert_eq!(e.lines().count(), 6, "{e}");
+        let e = run_cmd(&Cmd::new(&["sh", "-c", &script]), &mut None, &s).unwrap_err();
+        assert!(e.starts_with("sh failed (exit status: 1):\n    "), "{e}");
+        assert!(!e.contains("No repository"), "{e}");
+        let e = run_cmd(
+            &Cmd::new(&["sh", "-c", "printf 'Message:\\nno such repo\\n' >&2; exit 1"]).archiver(),
+            &mut None,
+            &s,
+        )
+        .unwrap_err();
+        assert_eq!(e, "sh failed (exit status: 1):\n    Message:\n    no such repo");
+        // A paragraph of 2 lines, both in the tail: not twice either.
+        let e = run_cmd(
+            &Cmd::new(&["sh", "-c", "printf 'Message:\\nno such\\nrepo\\n\\nmore\\n' >&2; exit 1"]).archiver(),
+            &mut None,
+            &s,
+        )
+        .unwrap_err();
+        assert_eq!(e, "sh failed (exit status: 1):\n    Message:\n    no such\n    repo\n    \n    more");
+    }
+
+    /// Set in `text_term_child`'s process: `idle`, or the directory of its
+    /// files.
+    const TEXT_TERM_CHILD: &str = "BKO_HOLT_TEST_TEXT_TERM_CHILD";
+
+    /// In a process of its own (`text_mode_sigterm_ends_the_command_first`'s),
+    /// with text mode's handlers: a SIGTERM with no command running ends it
+    /// at once (`idle`); one that comes while a command with an sftp
+    /// repository's variables runs goes on to the command, then its ssh
+    /// master's socket gets `ssh -O exit` (the fake ssh on PATH), then
+    /// run_cmd fails, for the process to die of it.
+    #[test]
+    fn text_term_child() {
+        let Some(v) = std::env::var_os(TEXT_TERM_CHILD) else {
+            return;
+        };
+        assert!(crate::sys::catch_term_signals());
+        let me = std::process::id() as i32;
+        if v == "idle" {
+            crate::sys::send_signal(me, crate::sys::SIGTERM);
+            std::thread::sleep(Duration::from_secs(5));
+            println!("TERM-CHILD-SURVIVED");
+            return;
+        }
+        let d = std::path::PathBuf::from(v);
+        let script = format!(
+            "echo $$ > {0}/pid.t; mv {0}/pid.t {0}/pid; printf %s \"$XDG_STATE_HOME\" > {0}/st.t; mv {0}/st.t {0}/st; exec sleep 30",
+            d.display()
+        );
+        let mut c = Cmd::new(&["sh", "-c", &script]);
+        c.env = vec![("OPENDAL_ENDPOINT".into(), "ssh://nas:22".into())];
+        let st = d.join("st");
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            while !st.exists() && t0.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let dir = std::path::PathBuf::from(std::fs::read_to_string(&st).unwrap());
+            std::fs::create_dir_all(dir.join(".ssh-connectionT")).unwrap();
+            let l = std::os::unix::net::UnixListener::bind(dir.join(".ssh-connectionT/master")).unwrap();
+            std::mem::forget(l);
+            crate::sys::send_signal(me, crate::sys::SIGTERM);
+        });
+        let mut log = Some(std::fs::File::create(d.join("log")).unwrap());
+        let r = run_cmd(&c, &mut log, &Sys::host());
+        assert_eq!(r, Err("stopped by SIGTERM".into()));
+        crate::sys::die_of(crate::sys::term_taken().unwrap());
+    }
+
+    /// Set in `text_interrupt_child`'s process: the signal it gets.
+    const TEXT_INTERRUPT_CHILD: &str = "BKO_HOLT_TEST_TEXT_INTERRUPT_CHILD";
+
+    /// In a process of its own (`text_mode_ctrl_c_leaves_what_was_made`'s):
+    /// text mode's format stage, whose mkswap runs on as a signal comes.
+    #[test]
+    fn text_interrupt_child() {
+        let Some(sig) = std::env::var_os(TEXT_INTERRUPT_CHILD) else {
+            return;
+        };
+        // (Ignored in a background job's children.)
+        crate::sys::sigint_to_default();
+        assert!(crate::sys::catch_term_signals());
+        let l = layout_of(&crate::load::layout::sample::bios_mbr());
+        let (t, s) = blank_rescue("load-exec-interrupt", 33_554_432);
+        let parts = [
+            (0, 2048, 1_953_792),
+            (1, 1_955_840, 3_905_536),
+            (2, 5_861_376, 27_693_056),
+        ];
+        t.file("/dev/vdb", own_mbr(&parts));
+        println!("TREE {}", t.root().display());
+        let o = opts_of(&["--map", "vda=vdb", "--only", "format", "--commit"]);
+        // (This session's partition stage has run.)
+        for (path, text) in crate::load::target::prepare(&l, &o, &s).mapping.records {
+            t.file(&path, text);
+        }
+        let script = format!("kill -{} $PPID; exec sleep 30", sig.to_str().unwrap());
+        let step =
+            |c: &Cmd, log: &mut Option<std::fs::File>, s: &Sys, ev: &mut Events<'_>, at: &At| {
+                if c.argv.first().is_some_and(|p| p == "mkswap") {
+                    return run_text(&Cmd::new(&["sh", "-c", &script]), log, s, ev, at);
+                }
+                mkfs_leaves(&t, &l, c);
+                Ok(Vec::new())
+            };
+        let never = || false;
+        let r = run_core(
+            &l,
+            &o,
+            &s,
+            &[Stage::Format],
+            &step,
+            &mut Events::none(&never),
+        );
+        println!("INTERRUPT-CHILD-RETURNED {r:?}");
+    }
+
+    /// `text_interrupt_child`, run in new processes of this test binary: it
+    /// dies of a Ctrl-C (or a SIGTERM) once the command has ended, and what
+    /// format had made by then is known for load's own, so format runs again
+    /// without --erase.
+    #[test]
+    fn text_mode_ctrl_c_leaves_what_was_made() {
+        use std::os::unix::process::ExitStatusExt;
+        for (sig, n) in [("INT", crate::sys::SIGINT), ("TERM", crate::sys::SIGTERM)] {
+            let t0 = Instant::now();
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "load::exec::tests::text_interrupt_child",
+                    "--nocapture",
+                    "--test-threads",
+                    "1",
+                ])
+                .env(TEXT_INTERRUPT_CHILD, sig)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(out.status.signal(), Some(n), "{:?}: {text}", out.status);
+            assert!(
+                !text.contains("RETURNED") && t0.elapsed() < Duration::from_secs(20),
+                "{text}"
+            );
+            let root = text.split("TREE ").nth(1).unwrap().lines().next().unwrap();
+            let s = Sys::new(
+                std::path::Path::new(root),
+                Box::new(crate::sys::FakeRunner::default()),
+                true,
+            );
+            let l = layout_of(&crate::load::layout::sample::bios_mbr());
+            let log = s.read(&format!("{RUN_DIR}/log/load.log")).unwrap();
+            assert!(log.contains(&format!("STOPPED: SIG{sig}")), "{log}");
+            let again = opts_of(&["--map", "vda=vdb", "--only", "format", "--commit"]);
+            let anew = |s: &Sys| {
+                let p = plan::check(&l, &again, s).problems;
+                p.iter()
+                    .filter(|x| x.text.contains("anew"))
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(anew(&s), Vec::<String>::new());
+            // Not so without its marks.
+            std::fs::remove_dir_all(s.p(&format!("{RUN_DIR}/{}", anew::LEFT))).unwrap();
+            assert_eq!(anew(&s).len(), 1);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// `text_term_child`, run in new processes of this test binary: each
+    /// dies of the SIGTERM; the command's, its master ended and its
+    /// directory gone first, the log telling.
+    #[test]
+    fn text_mode_sigterm_ends_the_command_first() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::ExitStatusExt;
+        let exe = std::env::current_exe().unwrap();
+        let child = |v: &std::ffi::OsStr, path: Option<String>, state: Option<&std::path::Path>| {
+            let mut cmd = Command::new(&exe);
+            cmd.args(["--exact", "load::exec::tests::text_term_child", "--nocapture", "--test-threads", "1"])
+                .env(TEXT_TERM_CHILD, v)
+                .stdin(Stdio::null());
+            if let Some(p) = path {
+                cmd.env("PATH", p);
+            }
+            if let Some(s) = state {
+                cmd.env(crate::sftp::STATE_VAR, s);
+            }
+            cmd.output().unwrap()
+        };
+        let out = child("idle".as_ref(), None, None);
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert_eq!(out.status.signal(), Some(crate::sys::SIGTERM), "{:?}: {text}", out.status);
+        assert!(!text.contains("SURVIVED"), "{text}");
+        // Short, as a socket's path must be (the test directory may not).
+        let short = std::path::PathBuf::from(format!("/tmp/bkoh-tt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&short);
+        let state = short.join("state");
+        let bin = short.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let said = short.join("ssh-said");
+        std::fs::write(bin.join("ssh"), format!("#!/bin/sh\necho \"$@\" >> {}\n", said.display())).unwrap();
+        std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let out = child(short.as_os_str(), Some(path), Some(&state));
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.signal(), Some(crate::sys::SIGTERM), "{:?}: {text}", out.status);
+        assert!(!text.contains("RETURNED"), "{text}");
+        let dir = std::fs::read_to_string(short.join("st")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&said).unwrap(),
+            format!("-S {dir}/.ssh-connectionT/master -O exit bko-master\n")
+        );
+        assert!(!std::path::Path::new(&dir).exists(), "{dir}");
+        let pid: u32 = std::fs::read_to_string(short.join("pid")).unwrap().trim().parse().unwrap();
+        assert!(!crate::sys::process_alive(pid), "the command {pid} still runs");
+        let log = std::fs::read_to_string(short.join("log")).unwrap();
+        assert!(log.contains("STOPPED: SIGTERM"), "{log}");
+        let _ = std::fs::remove_dir_all(&short);
+    }
+
+    /// The crypttab lines dracut's step names as lost reach the terminal
+    /// through a command that `warns`, as that step's is for a source with a
+    /// crypttab (the script itself, its tools sh functions).
+    #[test]
+    fn run_cmd_crypttab_lost() {
+        let s = Sys::host();
+        let t = Tree::new("load-exec-crypttab");
+        t.file("/tab", "swap UUID=bko-no-such none\n");
+        let script = format!(
+            "lsinitrd() {{ case \"$*\" in *95resume*) ;; *-f*) [ -e \"$R/ran\" ] || cat \"$R/tab\" ;; *) echo etc/crypttab ;; esac; }}; \
+             dracut() {{ : > \"$R/ran\"; }}; {}",
+            super::super::commands::DRACUT_ONE_IMAGE_TAB.replace("</etc/crypttab", "<\"$R/tab\"")
+        );
+        let mut c = Cmd::new(&["sh", "-c", &script, "sh", "6.12.0-1", "/boot/i.img"]);
+        c.env.push(("R".into(), t.root().display().to_string()));
+        assert_eq!(run_cmd(&c, &mut None, &s), Ok(Vec::new()));
+        std::fs::remove_file(t.root().join("ran")).unwrap();
+        assert_eq!(
+            run_cmd(&c.warns(), &mut None, &s),
+            Ok(vec!["warning: the remade initramfs /boot/i.img lacks crypttab lines the restored one had: swap (/dev/disk/by-uuid/bko-no-such); device not found".to_string()])
+        );
     }
 
     /// A read-back runs in-process: the device as the source's passes, and
@@ -2826,6 +4674,51 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     }
 
+    /// load.log, which the restored system keeps as /var/log/bko-holt,
+    /// hides what a bug report hides (audit P-7): a CIFS fstab line that a
+    /// heredoc (`--reformat`'s rewritten fstab) carries has its options as
+    /// <mount-options>; pass=, pass2=, password2=, secret= and passwd=
+    /// values, a mount command's -o, and a URL's password are hidden; the
+    /// rest of each line stays.
+    #[test]
+    fn load_log_hides_mount_secrets() {
+        let t = Tree::new("load-exec-log-mount-secrets");
+        let log_path = t.p("/load.log");
+        let mut log = Some(std::fs::File::create(&log_path).unwrap());
+        let fstab = "UUID=1 / ext4 defaults 0 1\n\
+                     //nas/s1 /mnt/b cifs username=alice,pass=PwOne1,uid=1000 0 0\n\
+                     mon:/ /mnt/c ceph name=a,secret=PwTwo2== 0 0 # ceph\n\
+                     /srv/enc /mnt/g fuse.gocryptfs pass2=Pw'Three3,allow_other 0 0\n";
+        log_line(
+            &mut log,
+            &Cmd::write_file("/mnt/bko-target/etc/fstab", fstab.to_string()).shell(),
+        );
+        log_line(
+            &mut log,
+            "mount -t cifs -o password2=PwFour4,uid=1 //nas/s /mnt\n",
+        );
+        log_line(&mut log, "ncpmount -o passwd=PwFive5 x\nsecret: PwSix6\n");
+        log_line(&mut log, "davfs https://u:PwSeven7@h/d\n");
+        drop(log);
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        for n in [
+            "PwOne1", "PwTwo2", "Three3", "PwFour4", "PwFive5", "PwSix6", "PwSeven7",
+        ] {
+            assert!(!logged.contains(n), "{n}: {logged}");
+        }
+        for want in [
+            "UUID=1 / ext4 defaults 0 1\n",
+            "//nas/s1 /mnt/b cifs <mount-options> 0 0\n",
+            "mon:/ /mnt/c ceph <mount-options> 0 0 # ceph\n",
+            "/srv/enc /mnt/g fuse.gocryptfs pass2=<password>,allow_other 0 0\n",
+            "mount -t cifs -o <mount-options> //nas/s /mnt\n",
+            "passwd=<password> x\nsecret: <password>\n",
+            "https://u:REDACTED@h/d",
+        ] {
+            assert!(logged.contains(want), "{want}\n{logged}");
+        }
+    }
+
     /// The password in a repository's URL never reaches the log: not in the
     /// run's header line, the archiver's command, or its stderr however
     /// often the URL is there, a password= item's still scrubbed
@@ -2840,6 +4733,12 @@ mod tests {
             .iter()
             .map(ToString::to_string)
             .collect();
+        log_line(&mut log, &format!("==== bko-holt load 1.0 {args:?}"));
+        // One with no `://` as well, hidden by itself (third review of QA 30).
+        let mut args = args;
+        args[4] = "rest:me:a pw@nas/r".into();
+        let args = plan::args_shown(&args);
+        assert_eq!(args[4], "rest:me:REDACTED@nas/r");
         log_line(&mut log, &format!("==== bko-holt load 1.0 {args:?}"));
         let restore = Cmd::new(&[
             "restic-bko",
@@ -2963,6 +4862,8 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         // Without --erase, as before: the old XFS is taken for format's.
+        // Nothing would be wiped, so text mode's erase gate (audit mut-1)
+        // doesn't refuse it: it is how a resume after a reboot looks.
         assert_eq!(
             heads(&["--map", "vdx=vdb", "--through", "format"]),
             vec![
@@ -2971,6 +4872,16 @@ mod tests {
                 "# ---- format: done already"
             ]
         );
+        // --only format would make it anew over what may be the old
+        // system: that needs --erase.
+        let (code, out, err) = run(
+            &l,
+            &opts_of(&["--map", "vdx=vdb", "--only", "format"]),
+            &s,
+            &[Stage::Format],
+        );
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}{err}");
+        assert!(err.contains("give --erase /dev/vdb to wipe it"), "{err}");
         let erase = [
             "--map",
             "vdx=vdb",
@@ -2998,6 +4909,811 @@ mod tests {
                 "# ---- format: done already"
             ]
         );
+    }
+
+    /// Whether C is close's unmount of the tree at /mnt/bko-target (umount
+    /// --recursive, behind a mountpoint check).
+    fn closes_the_tree(c: &Cmd) -> bool {
+        c.argv.first().is_some_and(|a| a == "sh")
+            && c.argv.last().is_some_and(|a| {
+                a.starts_with("if mountpoint -q /mnt/bko-target; then umount --recursive /mnt/bko-target;")
+            })
+    }
+
+    // ---- --through after a stage that did not finish ----------------------
+
+    /// A corpus guest's dump.
+    fn corpus_layout(name: &str) -> Layout {
+        let file = format!(
+            "{}/tests/corpus/{name}/src.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let text = std::fs::read_to_string(file).unwrap();
+        Layout::from_json(crate::json::parse(&text).unwrap()).unwrap()
+    }
+
+    /// `rescue` with a blank vdb SECTORS long, the tools of the other
+    /// layouts, and the archiver with its password file.
+    fn blank_rescue(name: &str, sectors: u64) -> (Tree, Sys) {
+        use crate::sys::FakeRunner;
+        use std::os::unix::fs::PermissionsExt;
+        let t = rescue(name, &[]);
+        t.file("/sys/block/vdb/size", format!("{sectors}\n"));
+        for p in [
+            "mkfs.fat",
+            "zpool",
+            "zfs",
+            "lvm",
+            "pvcreate",
+            "vgcreate",
+            "lvcreate",
+            "vgchange",
+            "vgcfgrestore",
+            "efibootmgr",
+            "rustic-bko",
+        ] {
+            t.file(&format!("/usr/sbin/{p}"), "");
+        }
+        t.file("/k/pw", "pw");
+        std::fs::set_permissions(t.p("/k/pw"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(t.p("/k"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let s = Sys::new(
+            t.root(),
+            Box::new(FakeRunner::default().with(
+                "/usr/sbin/rustic-bko --version",
+                "rustic 0.12.0+backotter.4\n",
+            )),
+            true,
+        );
+        (t, s)
+    }
+
+    /// SRC's GPT as the partition stage's sfdisk writes it: its protective
+    /// MBR's entry is not marked active.
+    fn written_gpt(l: &Layout, src: &str) -> Vec<u8> {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        let d = l.disk(src).unwrap();
+        let spec = GptSpec {
+            disk_guid: d.table.as_ref().unwrap().id.as_deref().unwrap(),
+            parts: d
+                .parts
+                .iter()
+                .map(|p| {
+                    let uuid = p.uuid.as_deref().unwrap();
+                    let last = p.start_lba + p.sectors - 1;
+                    (p.ptype.as_str(), uuid, p.start_lba, last, 0, "")
+                })
+                .collect(),
+        };
+        let mut img = vec![0u8; 1 << 20];
+        write_gpt(&mut img, 512, &spec);
+        img
+    }
+
+    /// `img` with UUID's 16 bytes at AT.
+    fn with_uuid(mut img: Vec<u8>, at: usize, uuid: &str) -> Vec<u8> {
+        let hex: String = uuid.chars().filter(|c| *c != '-').collect();
+        for i in 0..16 {
+            img[at + i] = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+        }
+        img
+    }
+
+    /// What a mkfs command leaves on its device: the filesystem, with the
+    /// UUID of the source's node of the same number (vdaN's on vdxN).
+    fn mkfs_leaves(t: &Tree, l: &Layout, c: &Cmd) {
+        let Some(tool) = c.argv.first() else { return };
+        if !["mke2fs", "mkfs.fat", "mkswap", "mkfs.btrfs"].contains(&tool.as_str()) {
+            return;
+        }
+        let dev = c
+            .argv
+            .iter()
+            .rev()
+            .find(|a| a.starts_with("/dev/vd"))
+            .unwrap();
+        let src = format!("vda{}", &dev["/dev/vdx".len()..]);
+        let uuid = l
+            .content(&src)
+            .and_then(|v| v.get("uuid"))
+            .and_then(crate::json::Value::as_str)
+            .unwrap();
+        let img = match tool.as_str() {
+            "mke2fs" => with_uuid(
+                crate::probe::ext::sample::image(0, 0, 0, ""),
+                1024 + 104,
+                uuid,
+            ),
+            "mkfs.fat" => crate::probe::fat::sample::fat32(
+                131_072,
+                u32::from_str_radix(&uuid.replace('-', ""), 16).unwrap(),
+                "",
+            ),
+            "mkswap" => with_uuid(crate::probe::misc::sample::swap(16, ""), 1036, uuid),
+            _ => with_uuid(crate::probe::btrfs::sample::image("", 0), 0x10020, uuid),
+        };
+        t.file(dev, img);
+    }
+
+    fn heads(out: &str) -> Vec<String> {
+        out.lines()
+            .filter(|l| l.starts_with("# ---- "))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// A format stage that failed after mkfs had written the filesystem's
+    /// UUID isn't done: the same --through again must not skip it (audit
+    /// exec-1).  tune2fs, the features' read-back and btrfs's subvolume
+    /// steps all run after the UUID is there.
+    #[test]
+    fn through_runs_a_failed_format_stage_again() {
+        use crate::load::layout::sample;
+        let stages = [Stage::Partition, Stage::Assemble, Stage::Format];
+        let a = opts_of(&["--map", "vda=vdb", "--through", "format", "--commit"]);
+        // neon24, UEFI: a vfat ESP (vda1) and an ext4 / (vda2).
+        let neon = corpus_layout("neon24");
+        // The sample layout, its btrfs with a subvolume fstab doesn't name.
+        let j = sample::bios_mbr().replacen(
+            r#""properties": {"compression": "zstd"}}]"#,
+            r#""properties": {"compression": "zstd"}}, {"id": 257, "top_level": 5, "path": "<FS_TREE>/@rootfs/var/lib/machines", "readonly": false, "properties": {}}]"#,
+            1,
+        );
+        let nested = Layout::from_json(crate::json::parse(&j).unwrap()).unwrap();
+        let mbr = {
+            let mut s = vec![0u8; 512];
+            s[440..444].copy_from_slice(&0x1f2e_3d4cu32.to_le_bytes());
+            for (slot, start, n) in [
+                (0, 2048, 1_953_792),
+                (1, 1_955_840, 3_905_536),
+                (2, 5_861_376, 27_693_056),
+            ] {
+                crate::parttable::build::mbr_entry(&mut s, slot, 0, 0x83, start, n);
+            }
+            s
+        };
+        type Fails = fn(&Cmd) -> bool;
+        let ext4_read_back: Fails = |c| c.check.as_ref().is_some_and(|k| k.0 == "/dev/vdb2");
+        let subvolume: Fails = |c| c.argv.join(" ").contains("var/lib/machines");
+        let mut skipped = Vec::new();
+        for (what, l, table, sectors, fails) in [
+            (
+                "neon24, ext4 /'s read-back",
+                &neon,
+                written_gpt(&neon, "vda"),
+                50_331_648,
+                ext4_read_back,
+            ),
+            (
+                "btrfs, the nested subvolume",
+                &nested,
+                mbr,
+                33_554_432,
+                subvolume,
+            ),
+        ] {
+            let (t, s) = blank_rescue("load-exec-format-failed", sectors);
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                if c.argv.first().is_some_and(|p| p == "sfdisk") {
+                    t.file("/dev/vdb", &table);
+                }
+                mkfs_leaves(&t, l, c);
+                if fails(c) {
+                    return Err("this step failed".to_string());
+                }
+                Ok(Vec::new())
+            };
+            let (code, out, err) = run_with(l, &a, &s, &stages, &step);
+            assert_eq!(code, EXIT_FAILED, "{what}: {out}{err}");
+            assert!(
+                err.contains("bko-holt load: format: this step failed"),
+                "{what}: {err}"
+            );
+            // The same command again, nothing failing now.
+            let fine = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                mkfs_leaves(&t, l, c);
+                Ok(Vec::new())
+            };
+            let (code, out, _) = run_with(l, &a, &s, &stages, &fine);
+            if heads(&out).contains(&"# ---- format: done already".to_string()) {
+                skipped.push(format!("{what}: the rerun exits {code}: {:?}", heads(&out)));
+            }
+        }
+        assert!(
+            skipped.is_empty(),
+            "a format stage that failed is taken for done: {skipped:#?}"
+        );
+    }
+
+    /// Another disk's tree mounted under --target (vdb's, as `--through
+    /// restore` onto it left it) is not the mount stage done for vdc (audit
+    /// exec-2): the run refuses or mounts vdc's, and the archiver never
+    /// writes into vdb's.
+    #[test]
+    fn through_does_not_take_another_disks_mounts_for_the_targets() {
+        // A UEFI source: a vfat ESP (vda1) and an ext4 / (vda2).
+        let l = corpus_layout("neon24");
+        let mut wrong = Vec::new();
+        for json in [false, true] {
+            let (t, s) = blank_rescue("load-exec-other-disk", 50_331_648);
+            // vdb: an earlier restore of the same layout, still mounted.
+            // Its partitions are in sysfs, as the kernel shows a disk's.
+            t.file("/dev/vdb", written_gpt(&l, "vda"));
+            for p in &l.disk("vda").unwrap().parts {
+                let b = format!("/sys/block/vdb/vdb{}", p.number);
+                t.file(&format!("{b}/dev"), format!("253:{}\n", 16 + p.number))
+                    .file(&format!("{b}/partition"), format!("{}\n", p.number))
+                    .file(&format!("{b}/start"), format!("{}\n", p.start_lba))
+                    .file(&format!("{b}/size"), format!("{}\n", p.sectors))
+                    .dir(&format!("{b}/holders"));
+            }
+            for dev in ["/dev/vdb1", "/dev/vdb2"] {
+                let tool = if dev.ends_with('1') {
+                    "mkfs.fat"
+                } else {
+                    "mke2fs"
+                };
+                mkfs_leaves(&t, &l, &Cmd::new(&[tool, dev]));
+            }
+            t.file(
+                "/proc/self/mountinfo",
+                "36 35 253:18 / /mnt/bko-target rw - ext4 /dev/vdb2 rw\n37 36 253:17 / /mnt/bko-target/boot/efi rw - vfat /dev/vdb1 rw\n",
+            );
+            t.file("/mnt/bko-target/etc/fstab", "")
+                .file("/mnt/bko-target/etc/os-release", "ID=neon\n");
+            let m = crate::load::target::prepare(&l, &opts_of(&["--map", "vda=vdb"]), &s).mapping;
+            t.file(
+                &status::restore_started_marker(),
+                status::restore_mark_text(&l, &m),
+            );
+            t.file(
+                &status::restore_done_marker(),
+                status::restore_mark_text(&l, &m),
+            );
+            // vdc, blank: the disk that is meant now.
+            t.disk("vdc", "253:32", &[], 512)
+                .file("/sys/block/vdc/size", "50331648\n");
+            let mut a = vec![
+                "--map",
+                "vda=vdc",
+                "--repo",
+                "/srv/r",
+                "--password-file",
+                "/k/pw",
+                "--through",
+                "restore",
+                "--commit",
+            ];
+            if json {
+                a.push("--json");
+            }
+            let into_vdb = Cell::new(false);
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                let tool = c.argv.first().map(String::as_str);
+                if tool == Some("sfdisk") {
+                    t.file("/dev/vdc", written_gpt(&l, "vda"));
+                }
+                mkfs_leaves(&t, &l, c);
+                let mounts = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+                if tool == Some("umount") {
+                    t.file("/proc/self/mountinfo", "");
+                }
+                // A mount goes over what is there (the kernel's stacking):
+                // the archiver writes into the last one mounted at the root.
+                if let ["mount", "-t", ty, "-o", _, dev, dir] =
+                    c.argv.iter().map(String::as_str).collect::<Vec<_>>()[..]
+                {
+                    t.file(
+                        "/proc/self/mountinfo",
+                        format!("{mounts}90 36 0:90 / {dir} rw - {ty} {dev} rw\n"),
+                    );
+                }
+                let top = mounts
+                    .lines()
+                    .rfind(|m| m.split(' ').nth(4) == Some("/mnt/bko-target"))
+                    .unwrap_or_default();
+                if c.archiver && top.ends_with(" - ext4 /dev/vdb2 rw") {
+                    into_vdb.set(true);
+                }
+                Ok(Vec::new())
+            };
+            let o = opts_of(&a);
+            let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
+            // A refusal is fine, one for this test's rescue system isn't.
+            assert!(!err.contains("isn't installed here"), "{err}");
+            let heads = heads(&out);
+            let skipped = heads.contains(&"# ---- mount: done already".to_string());
+            if (code == EXIT_OK && skipped) || into_vdb.get() {
+                wrong.push(format!(
+                    "json={json}: exit {code}, the archiver ran into vdb's tree: {}, {heads:?}",
+                    into_vdb.get()
+                ));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "vdb's mounts are taken for vdc's: {wrong:#?}"
+        );
+    }
+
+    /// The ways around exec-2's fix (audit exec-2-only): vdc's tree mounted
+    /// by its own mount stage, then vdb's (an earlier restore of the same
+    /// layout) mounted over it ("over"); or vdb's alone, none of vdc's
+    /// mounted ("alone").  vdc's `--through restore` must not take its
+    /// hidden mounts for the stage done, and `--only restore` and `--only
+    /// boot` must refuse: neither the archiver nor the boot stage's chroot
+    /// ever runs into vdb's tree.  With vdc's own tree on top ("own"),
+    /// nothing is refused.
+    #[test]
+    fn another_disks_tree_over_the_targets_is_not_theirs() {
+        // A UEFI source: a vfat ESP (vda1) and an ext4 / (vda2).
+        let l = corpus_layout("neon24");
+        // DISK holds the layout's table and filesystems, its partitions in
+        // sysfs as the kernel shows them (DISKN at 253:MINOR+N).
+        let holds_layout = |t: &Tree, disk: &str, minor: u32| {
+            t.file(&format!("/dev/{disk}"), written_gpt(&l, "vda"));
+            for p in &l.disk("vda").unwrap().parts {
+                let b = format!("/sys/block/{disk}/{disk}{}", p.number);
+                t.file(&format!("{b}/dev"), format!("253:{}\n", minor + p.number))
+                    .file(&format!("{b}/partition"), format!("{}\n", p.number))
+                    .file(&format!("{b}/start"), format!("{}\n", p.start_lba))
+                    .file(&format!("{b}/size"), format!("{}\n", p.sectors))
+                    .dir(&format!("{b}/holders"));
+            }
+            for (tool, n) in [("mkfs.fat", 1), ("mke2fs", 2)] {
+                mkfs_leaves(t, &l, &Cmd::new(&[tool, &format!("/dev/{disk}{n}")]));
+            }
+        };
+        let vdc = "40 22 253:34 / /mnt/bko-target rw - ext4 /dev/vdc2 rw\n41 40 253:33 / /mnt/bko-target/boot/efi rw - vfat /dev/vdc1 rw\n";
+        let vdb_on = |under: u32| {
+            format!(
+                "50 {under} 253:18 / /mnt/bko-target rw - ext4 /dev/vdb2 rw\n51 50 253:17 / /mnt/bko-target/boot/efi rw - vfat /dev/vdb1 rw\n"
+            )
+        };
+        let root = "22 22 253:1 / / rw - ext4 /dev/vda1 rw\n";
+        let mut wrong = Vec::new();
+        for (shape, mounts) in [
+            ("over", format!("{root}{vdc}{}", vdb_on(40))),
+            ("alone", format!("{root}{}", vdb_on(22))),
+            ("own", format!("{root}{vdc}")),
+        ] {
+            for (how, stage, json) in [
+                ("--through", "restore", false),
+                ("--through", "restore", true),
+                ("--only", "restore", false),
+                ("--only", "restore", true),
+                ("--only", "boot", false),
+                ("--only", "boot", true),
+            ] {
+                let what = format!("{shape}: {how} {stage}, json={json}");
+                let (t, s) = blank_rescue("load-exec-tree-over", 50_331_648);
+                holds_layout(&t, "vdb", 16);
+                t.disk("vdc", "253:32", &[], 512)
+                    .file("/sys/block/vdc/size", "50331648\n");
+                holds_layout(&t, "vdc", 32);
+                t.file("/proc/self/mountinfo", &mounts);
+                // The tree on top is a restored one: vdb's, or vdc's own.
+                t.file("/mnt/bko-target/etc/fstab", "")
+                    .file("/mnt/bko-target/etc/os-release", "ID=neon\n");
+                // vdb's restore, done in this session.
+                let mb = crate::load::target::prepare(&l, &opts_of(&["--map", "vda=vdb"]), &s);
+                t.file(
+                    &status::restore_started_marker(),
+                    status::restore_mark_text(&l, &mb.mapping),
+                );
+                t.file(
+                    &status::restore_done_marker(),
+                    status::restore_mark_text(&l, &mb.mapping),
+                );
+                // vdc's table, written in this session (--json's gate).
+                let mc = crate::load::target::prepare(&l, &opts_of(&["--map", "vda=vdc"]), &s);
+                let d = l.disk("vda").unwrap();
+                let tc = mc.system.disk("vdc").unwrap();
+                t.file(
+                    &crate::load::target::table_record("vdc"),
+                    crate::load::target::table_record_text(&l, d, tc, &s),
+                );
+                let mut a = vec![
+                    "--map",
+                    "vda=vdc",
+                    "--repo",
+                    "/srv/r",
+                    "--password-file",
+                    "/k/pw",
+                    how,
+                    stage,
+                    "--commit",
+                ];
+                if json {
+                    a.push("--json");
+                }
+                let into_vdb = Cell::new(Vec::<String>::new());
+                let next_id = Cell::new(90u32);
+                let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                    let mounts = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+                    // Where a write under the tree goes: the last mount at
+                    // --target (this mock mounts in the kernel's order).
+                    let top = mounts
+                        .lines()
+                        .rfind(|m| m.split(' ').nth(4) == Some("/mnt/bko-target"))
+                        .unwrap_or_default();
+                    let line = c.argv.join(" ");
+                    if top.ends_with(" /dev/vdb2 rw")
+                        && (c.archiver || line.contains("chroot") || line.contains("grub-install"))
+                    {
+                        let mut v = into_vdb.take();
+                        v.push(line.clone());
+                        into_vdb.set(v);
+                    }
+                    let argv: Vec<&str> = c.argv.iter().map(String::as_str).collect();
+                    // A mount goes over what is at DIR, on the mount that
+                    // holds DIR now; a fresh filesystem has no /etc.
+                    if let ["mount", "-t", ty, "-o", _, dev, dir] = argv[..] {
+                        let on = mounts
+                            .lines()
+                            .rfind(|m| {
+                                m.split(' ')
+                                    .nth(4)
+                                    .is_some_and(|p| dir == p || dir.starts_with(&format!("{p}/")))
+                            })
+                            .and_then(|m| m.split(' ').next())
+                            .unwrap_or("22")
+                            .to_string();
+                        let id = next_id.get();
+                        next_id.set(id + 1);
+                        t.file(
+                            "/proc/self/mountinfo",
+                            format!("{mounts}{id} {on} 0:{id} / {dir} rw - {ty} {dev} rw\n"),
+                        );
+                        if dir == "/mnt/bko-target" {
+                            let _ = std::fs::remove_dir_all(t.p("/mnt/bko-target/etc"));
+                        }
+                    }
+                    Ok(Vec::new())
+                };
+                let o = opts_of(&a);
+                let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
+                assert!(!err.contains("isn't installed here"), "{what}: {err}");
+                let refused = format!("{out}{err}").contains("vdb's, which is no target: --only");
+                let ran = into_vdb.take();
+                let mounted = heads(&out).contains(&"# ---- mount ----".to_string());
+                let bad = match shape {
+                    "own" => refused,
+                    _ if how == "--only" => {
+                        !ran.is_empty() || !refused || code != EXIT_PLAN_PROBLEMS
+                    }
+                    // The mount stage runs, vdc's tree over vdb's.
+                    _ => !ran.is_empty() || !mounted,
+                };
+                if bad {
+                    wrong.push(format!(
+                        "{what}: exit {code}, refused {refused}, into vdb's tree: {ran:?}, {:?}",
+                        heads(&out)
+                    ));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "vdc's run writes into vdb's tree: {wrong:#?}"
+        );
+    }
+
+    /// What a stage does after its structure is there is the stage's too:
+    /// after a run that ended in it, the same --through again must not skip
+    /// it (audit exec-3).  The protective MBR's active flag is written
+    /// after sfdisk, a ZFS pool's GUID set after zpool create.
+    #[test]
+    fn through_redoes_what_a_stage_does_after_its_structure() {
+        use crate::sys::FakeRunner;
+        let mut lost = Vec::new();
+
+        // (1) rocky10-lvm: BIOS, GPT, the protective MBR's entry active.
+        let l = corpus_layout("rocky10-lvm");
+        let (t, s) = blank_rescue("load-exec-pmbr", 33_554_432);
+        let a = opts_of(&["--map", "vda=vdb", "--through", "partition", "--commit"]);
+        let fail = Cell::new(true);
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            if c.argv.first().is_some_and(|p| p == "sfdisk") {
+                t.file("/dev/vdb", written_gpt(&l, "vda"));
+            }
+            if c.argv.join(" ").contains("seek=446") {
+                if fail.get() {
+                    return Err("this step failed".to_string());
+                }
+                let mut disk = std::fs::read(t.p("/dev/vdb")).unwrap();
+                disk[446] = 0x80;
+                t.file("/dev/vdb", disk);
+            }
+            Ok(Vec::new())
+        };
+        let (code, out, err) = run_with(&l, &a, &s, &[Stage::Partition], &step);
+        assert_eq!(code, EXIT_FAILED, "{out}{err}");
+        assert!(
+            err.contains("bko-holt load: partition: this step failed"),
+            "{err}"
+        );
+        fail.set(false);
+        let (code, out, _) = run_with(&l, &a, &s, &[Stage::Partition], &step);
+        let flag = std::fs::read(t.p("/dev/vdb")).unwrap()[446];
+        if code == EXIT_OK && flag != 0x80 {
+            lost.push(format!(
+                "protective MBR: the rerun exits 0 with byte 446 = {flag:#04x}: {:?}",
+                heads(&out)
+            ));
+        }
+
+        // (2) debian13-zfs: rpool on vda3, its GUID set after zpool create.
+        let l = corpus_layout("debian13-zfs");
+        let d = l.disk("vda").unwrap();
+        let (t, s) = blank_rescue("load-exec-reguid", d.size_bytes / 512);
+        let sig = d.table.as_ref().unwrap().id.clone().unwrap();
+        let sig = u32::from_str_radix(sig.trim_start_matches("0x"), 16).unwrap();
+        let mut mbr = vec![0u8; 512];
+        mbr[440..444].copy_from_slice(&sig.to_le_bytes());
+        for (slot, p) in d.parts.iter().enumerate() {
+            let (start, n) = (p.start_lba as u32, p.sectors as u32);
+            crate::parttable::build::mbr_entry(&mut mbr, slot, 0, 0x83, start, n);
+        }
+        let a = opts_of(&["--map", "vda=vdb", "--through", "assemble", "--commit"]);
+        let stages = [Stage::Partition, Stage::Assemble];
+        let reguids = Cell::new(0);
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            if c.argv.first().is_some_and(|p| p == "sfdisk") {
+                t.file("/dev/vdb", &mbr);
+                for p in &d.parts {
+                    let b = format!("/sys/block/vdb/vdb{}", p.number);
+                    t.file(&format!("{b}/dev"), format!("253:{}\n", 16 + p.number))
+                        .file(&format!("{b}/partition"), format!("{}\n", p.number))
+                        .file(&format!("{b}/start"), format!("{}\n", p.start_lba))
+                        .file(&format!("{b}/size"), format!("{}\n", p.sectors))
+                        .dir(&format!("{b}/holders"))
+                        .file(&format!("/dev/vdb{}", p.number), "");
+                }
+            }
+            if c.argv.join(" ").starts_with("zpool reguid -g ") {
+                reguids.set(reguids.get() + 1);
+                if reguids.get() == 1 {
+                    return Err("this step failed".to_string());
+                }
+            }
+            Ok(Vec::new())
+        };
+        let (code, out, err) = run_with(&l, &a, &s, &stages, &step);
+        assert_eq!(code, EXIT_FAILED, "{out}{err}");
+        assert!(
+            err.contains("bko-holt load: assemble: this step failed"),
+            "{err}"
+        );
+        // zpool create had run: the pool is imported under --target.
+        let s = Sys::new(
+            t.root(),
+            Box::new(
+                FakeRunner::default()
+                    .with("zpool list -H -o name,altroot", "rpool\t/mnt/bko-target\n")
+                    .with(
+                        "zpool status -P",
+                        "  pool: rpool\n state: ONLINE\nconfig:\n\n\tNAME         STATE     READ WRITE CKSUM\n\trpool        ONLINE       0     0     0\n\t  /dev/vdb3  ONLINE       0     0     0\n\nerrors: No known data errors\n",
+                    ),
+            ),
+            true,
+        );
+        let (code, out, _) = run_with(&l, &a, &s, &stages, &step);
+        if code == EXIT_OK && reguids.get() == 1 {
+            lost.push(format!(
+                "zpool reguid: the rerun exits 0 and never runs it: {:?}",
+                heads(&out)
+            ));
+        }
+        assert!(
+            lost.is_empty(),
+            "steps after the structure are skipped for good: {lost:#?}"
+        );
+    }
+
+    /// Audit exec-3's reguid way out (open-findings-A 2; VM z-H): debian13-zfs
+    /// stopped in assemble after `zpool create`, rpool imported under
+    /// --target.  The hint named `--only partition --erase`, which planned
+    /// clean and then failed at wipefs ("Device or resource busy": the pool
+    /// takes no holders and was never let go of).  Now the hint names
+    /// `--only close` first, `--only partition --erase` before it is refused
+    /// with nothing run, and after close has exported the pool the same run
+    /// wipes and partitions the disk.
+    #[test]
+    fn a_stop_in_zfs_assemble_has_a_way_out_without_a_reboot() {
+        use crate::sys::FakeRunner;
+        let l = corpus_layout("debian13-zfs");
+        let d = l.disk("vda").unwrap();
+        let (t, s) = blank_rescue("load-exec-reguid-out", d.size_bytes / 512);
+        let sig = d.table.as_ref().unwrap().id.clone().unwrap();
+        let sig = u32::from_str_radix(sig.trim_start_matches("0x"), 16).unwrap();
+        let mut mbr = vec![0u8; 512];
+        mbr[440..444].copy_from_slice(&sig.to_le_bytes());
+        for (slot, p) in d.parts.iter().enumerate() {
+            let (start, n) = (p.start_lba as u32, p.sectors as u32);
+            crate::parttable::build::mbr_entry(&mut mbr, slot, 0, 0x83, start, n);
+        }
+        // The pool load made, while it's imported (wipefs then can't have
+        // the disk).
+        let imported = Cell::new(false);
+        let wiped = Cell::new(0);
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            let all = c.argv.join(" ");
+            if c.argv.first().is_some_and(|p| p == "wipefs") {
+                if imported.get() {
+                    return Err("wipefs: error: /dev/vdb: probing initialization failed: Device or resource busy".to_string());
+                }
+                wiped.set(wiped.get() + 1);
+            }
+            if c.argv.first().is_some_and(|p| p == "sfdisk") {
+                t.file("/dev/vdb", &mbr);
+                for p in &d.parts {
+                    let b = format!("/sys/block/vdb/vdb{}", p.number);
+                    t.file(&format!("{b}/dev"), format!("253:{}\n", 16 + p.number))
+                        .file(&format!("{b}/partition"), format!("{}\n", p.number))
+                        .file(&format!("{b}/start"), format!("{}\n", p.start_lba))
+                        .file(&format!("{b}/size"), format!("{}\n", p.sectors))
+                        .dir(&format!("{b}/holders"))
+                        .file(&format!("/dev/vdb{}", p.number), "");
+                }
+            }
+            if all.starts_with("zpool create ") {
+                imported.set(true);
+            }
+            if all.starts_with("zpool reguid -g ") {
+                return Err("this step failed".to_string());
+            }
+            Ok(Vec::new())
+        };
+        let a = opts_of(&["--map", "vda=vdb", "--through", "assemble", "--commit"]);
+        let (code, out, err) = run_with(&l, &a, &s, &[Stage::Partition, Stage::Assemble], &step);
+        assert_eq!(code, EXIT_FAILED, "{out}{err}");
+        assert!(
+            err.contains("bko-holt load: assemble: run again, it first takes down what it made; to start again, run --only close, which exports the pool it made (rpool), then --only partition with --erase /dev/vdb, which wipes it\n"),
+            "{err}"
+        );
+        assert_eq!(wiped.get(), 1);
+
+        // rpool imported under --target, as zpool create left it.
+        let with_pool = Sys::new(
+            t.root(),
+            Box::new(
+                FakeRunner::default()
+                    .with("/usr/sbin/rustic-bko --version", "rustic 0.12.0+backotter.4\n")
+                    .with("zpool list -H -o name,altroot", "rpool\t/mnt/bko-target\n")
+                    .with(
+                        "zpool status -P",
+                        "  pool: rpool\n state: ONLINE\nconfig:\n\n\tNAME         STATE     READ WRITE CKSUM\n\trpool        ONLINE       0     0     0\n\t  /dev/vdb3  ONLINE       0     0     0\n\nerrors: No known data errors\n",
+                    ),
+            ),
+            true,
+        );
+        // The same stage again exports it before it makes it anew.
+        let ran = RefCell::new(Vec::new());
+        let note = |c: &Cmd, f: &mut Option<std::fs::File>, x: &Sys| {
+            ran.borrow_mut().push(c.argv.join(" "));
+            step(c, f, x)
+        };
+        let assemble = opts_of(&["--map", "vda=vdb", "--only", "assemble", "--commit"]);
+        let (code, out, err) = run_with(&l, &assemble, &with_pool, &[Stage::Assemble], &note);
+        assert_eq!(code, EXIT_FAILED, "{out}{err}");
+        let nth = |what: &str| ran.borrow().iter().position(|c| c.contains(what));
+        let (export, create) = (nth("zpool export rpool"), nth("zpool create "));
+        assert!(export.is_some() && export < create, "{ran:?}");
+        let again = opts_of(&["--map", "vda=vdb", "--only", "partition", "--erase", "/dev/vdb", "--commit"]);
+        let (code, out, err) = run_with(&l, &again, &with_pool, &[Stage::Partition], &step);
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}{err}");
+        assert!(
+            format!("{out}{err}").contains("`--only close` first lets go of it"),
+            "{out}{err}"
+        );
+        assert_eq!(wiped.get(), 1, "nothing runs: {out}{err}");
+
+        // --only close: it exports rpool, and nothing else of load's is
+        // open; format never ran, so close's "not made" is a note, exit 0
+        // (bko-rescue's Start again runs it first, and stops on a failure).
+        let close = opts_of(&["--map", "vda=vdb", "--only", "close", "--commit"]);
+        let exported = Cell::new(false);
+        let close_step = |c: &Cmd, f: &mut Option<std::fs::File>, x: &Sys| {
+            if c.argv.join(" ").contains("zpool export rpool") {
+                exported.set(true);
+                imported.set(false);
+            }
+            step(c, f, x)
+        };
+        let (code, out, err) = run_with(&l, &close, &s, &[Stage::Close], &close_step);
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert!(exported.get(), "{out}{err}");
+        assert!(
+            err.contains("bko-holt load: close: nothing of load's is open now, but the restore isn't made (not made: /dev/vdb1, /dev/vdb2, /dev/vdb3; format wasn't done as close began); to start again, run --only partition with --erase /dev/vdb\n"),
+            "{err}"
+        );
+        // Status agrees with the note: partition next, not assemble (audit
+        // review P-3).
+        let (_, st, _) = status::run(&l, &opts_of(&["--map", "vda=vdb", "--only", "status"]), &s);
+        assert!(st.contains("\nnext: partition\n"), "{st}");
+        // The same close where a copy began (restore.started is there): a
+        // failure, never the note and its advice to erase (audit review
+        // P-4: a full run's real close failure).
+        t.file(&status::restore_started_marker(), "layout x -\n");
+        let (code, out, err) = run_with(&l, &close, &s, &[Stage::Close], &close_step);
+        assert_eq!(code, EXIT_FAILED, "{out}{err}");
+        assert!(
+            err.contains("bko-holt load: close ran, but the disks don't show it done: not done (not made: ")
+                && !err.contains("--erase"),
+            "{err}"
+        );
+        std::fs::remove_file(s.p(&status::restore_started_marker())).unwrap();
+
+        // After --only close: rpool exported, and the same run goes through.
+        assert!(!imported.get());
+        let (code, out, err) = run_with(&l, &again, &s, &[Stage::Partition], &step);
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert_eq!(wiped.get(), 2);
+    }
+
+    /// Close's read-back takes "not made" as close's part done only while
+    /// format's row says the making isn't done: never "still open", never
+    /// where format reads done (A14's set-aside pool, r2stacks-2's NTFS).
+    #[test]
+    fn close_before_everything_was_made_is_close_done_only_then() {
+        let nm = "not made: /dev/vdb1";
+        assert!(closed_before_made(State::NotDone, nm, State::NotDone, false));
+        assert!(closed_before_made(State::NotDone, nm, State::Partly, false));
+        assert!(!closed_before_made(State::NotDone, nm, State::Done, false));
+        assert!(!closed_before_made(State::NotDone, nm, State::Nothing, false));
+        assert!(!closed_before_made(State::NotDone, nm, State::Unknown, false));
+        assert!(!closed_before_made(State::NotDone, "still open", State::NotDone, false));
+        assert!(!closed_before_made(State::NotDone, "", State::NotDone, false));
+        assert!(!closed_before_made(State::Partly, nm, State::NotDone, false));
+        // A copy began (restore.started, audit review P-4): never.
+        assert!(!closed_before_made(State::NotDone, nm, State::NotDone, true));
+        assert!(!closed_before_made(State::NotDone, nm, State::Partly, true));
+    }
+
+    /// The neighbour in a run: a restored tree, format's file systems made
+    /// as close begins; close lets go of it, and a partition then shows
+    /// nothing of the source's (here: its swap signature gone).  Close's
+    /// read-back still fails: format read done as close began.
+    #[test]
+    fn close_after_a_made_restore_still_fails_on_what_isnt_there() {
+        let (t, s, l) = restored("load-exec-close-unmade", "/usr/sbin/rustic-bko");
+        let with_uuid = |mut img: Vec<u8>, at: usize, uuid: &str| {
+            let hex: String = uuid.chars().filter(|c| *c != '-').collect();
+            for i in 0..16 {
+                img[at + i] = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+            }
+            img
+        };
+        t.file(
+            "/dev/vdb1",
+            with_uuid(crate::probe::ext::sample::image(0, 0, 0, ""), 1024 + 104, "0b0e2c6e-1111-4222-8333-444455556666"),
+        );
+        t.file(
+            "/dev/vdb2",
+            with_uuid(crate::probe::misc::sample::swap(16, ""), 1036, "5e5e5e5e-0000-4000-8000-000000000002"),
+        );
+        t.file(
+            "/dev/vdb3",
+            with_uuid(crate::probe::btrfs::sample::image("", 0), 0x10020, "b7b7b7b7-0000-4000-8000-000000000003"),
+        );
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let o = opts_of(&["--map", "vda=vdb", "--only", "close", "--commit"]);
+        assert_eq!(state_of(&lay, &o, &s, Stage::Format).0, State::Done);
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            if closes_the_tree(c) {
+                t.file("/proc/self/mountinfo", "");
+                t.file("/dev/vdb2", vec![0u8; 65536]);
+            }
+            Ok(Vec::new())
+        };
+        let (code, out, err) = run_with(&lay, &o, &s, &[Stage::Close], &step);
+        assert_eq!(code, EXIT_FAILED, "{out}{err}");
+        assert!(
+            err.contains("bko-holt load: close ran, but the disks don't show it done: not done (not made: /dev/vdb2)\n"),
+            "{err}"
+        );
+        assert!(!err.contains("nothing of load's is open now"), "{err}");
     }
 
     // ---- the copy marks (RT10e, J10) --------------------------------------
@@ -3090,7 +5806,8 @@ mod tests {
 
     /// The restore stage writes its start mark as it begins (text mode
     /// too) and removes the complete one: a copy that fails leaves none,
-    /// so under --json its row is partly and it runs again.
+    /// so under --json its row is partly and it runs again.  This one wrote
+    /// nothing, so its start mark names no snapshot.
     #[test]
     fn a_failed_copy_leaves_no_complete_mark() {
         let t0 = Tree::new("load-exec-archiver");
@@ -3111,8 +5828,9 @@ mod tests {
         t.file(&archiver, "");
         let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
         let m = crate::load::target::prepare(&lay, &opts_of(&["--map", "vda=vdb"]), &s).mapping;
-        let mark = status::restore_mark_text(&lay, &m);
-        assert_eq!(mark, "layout deb13 -\ntarget vda vdb\n");
+        let mark = status::copy_mark_text(&lay, &m, Some("latest"));
+        assert_eq!(mark, "layout deb13 -\ntarget vda vdb\nsnapshot latest\n");
+        let no_copy = status::copy_mark_text(&lay, &m, None);
         let a = [
             "--map",
             "vda=vdb",
@@ -3142,7 +5860,7 @@ mod tests {
                 std::fs::read_to_string(t.p(&status::restore_started_marker()))
                     .ok()
                     .as_deref(),
-                Some(mark.as_str()),
+                Some(no_copy.as_str()),
                 "{json}"
             );
             assert!(!t.p(&status::restore_done_marker()).exists(), "{json}");
@@ -3158,9 +5876,111 @@ mod tests {
                 .map(|r| r.1)
                 .unwrap()
         };
-        assert_eq!((row(false), row(true)), (State::Done, State::Partly));
+        // In text mode too, since its start mark is this layout's on these
+        // targets and there's no complete one (audit meta-3).
+        assert_eq!((row(false), row(true)), (State::Partly, State::Partly));
         // RUN_DIR's own files are SYS's: the log is the test's tree's.
         assert!(t.p(&format!("{RUN_DIR}/log/load.log")).exists());
+    }
+
+    /// Audit meta-3 (VM M2-T2), text mode: a restore stage that failed
+    /// after the archiver (the tree has its files) leaves restore.started
+    /// and no restore.done, so text-mode status reads restore as partly
+    /// and the same `--through` runs it again, where it said "done
+    /// already" and exited 0.  Once a rerun ends, it's skipped as before;
+    /// with another layout's start mark, or none, the tree decides.
+    #[test]
+    fn audit_meta3_text_through_runs_a_failed_restore_again() {
+        let (t, s, l) = restored("load-exec-meta3-text", "/usr/sbin/rustic-bko");
+        t.file("/usr/sbin/rustic-bko", "");
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let mark = status::copy_mark_text(
+            &lay,
+            &crate::load::target::prepare(&lay, &opts_of(&["--map", "vda=vdb"]), &s).mapping,
+            Some("latest"),
+        );
+        let archiver = |l: &str| l.contains("rustic-bko -P ") && l.contains(" --repository /srv/r");
+        // The copy ran; a step after it failed.
+        let (code, err, seen) = restore_with(&t, &s, &lay, false, &|_, before| {
+            before.iter().any(|b| archiver(b))
+        });
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        assert!(seen.iter().any(|(l, _)| archiver(l)), "{seen:?}");
+        assert!(!t.p(&status::restore_done_marker()).exists());
+        let row = || {
+            status::rows(&lay, &opts_of(&["--map", "vda=vdb"]), &s)
+                .0
+                .into_iter()
+                .find(|r| r.0 == Stage::Restore)
+                .map(|r| (r.1, r.2))
+                .unwrap()
+        };
+        let (st, why) = row();
+        assert_eq!(st, State::Partly, "{why}");
+        assert!(why.contains("began and didn't end"), "{why}");
+        let through = [
+            "--map",
+            "vda=vdb",
+            "--repo",
+            "/srv/r",
+            "--password-file",
+            "/k/pw",
+            "--through",
+            "restore",
+        ];
+        let stages = [
+            Stage::Partition,
+            Stage::Assemble,
+            Stage::Format,
+            Stage::Mount,
+            Stage::Restore,
+        ];
+        let restore_head = || {
+            let (code, out, err) = run(&lay, &opts_of(&through), &s, &stages);
+            assert_eq!(code, EXIT_OK, "{out}{err}");
+            out.lines()
+                .find(|l| l.starts_with("# ---- restore"))
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(restore_head(), "# ---- restore ----");
+        // The same --through, committed (from mount: this tree's disks
+        // show no format stage): restore runs again and ends.
+        let fine = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Ok(Vec::new());
+        let commit = [&through[..], &["--commit"]].concat();
+        let (code, out, err) = run_with(
+            &lay,
+            &opts_of(&commit),
+            &s,
+            &[Stage::Mount, Stage::Restore],
+            &fine,
+        );
+        assert!(
+            heads(&out).contains(&"# ---- mount: done already".to_string()),
+            "{out}"
+        );
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert!(
+            heads(&out).contains(&"# ---- restore ----".to_string()),
+            "{out}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(t.p(&status::restore_done_marker())).ok(),
+            Some(mark.clone())
+        );
+        assert_eq!(row().0, State::Done);
+        assert_eq!(restore_head(), "# ---- restore: done already");
+        // Another layout's start mark and no complete one: the tree decides.
+        t.file(
+            &status::restore_started_marker(),
+            mark.replace("layout deb13", "layout other"),
+        );
+        let _ = std::fs::remove_file(t.p(&status::restore_done_marker()));
+        assert_eq!(row().0, State::Done);
+        assert_eq!(restore_head(), "# ---- restore: done already");
+        // No marks at all: the tree decides, as before.
+        let _ = std::fs::remove_file(t.p(&status::restore_started_marker()));
+        assert_eq!(restore_head(), "# ---- restore: done already");
     }
 
     /// A restore whose writes the disk refused in the kernel's writeback
@@ -3296,9 +6116,10 @@ mod tests {
         let (t, s, l) = restored("load-exec-done", "/usr/sbin/rustic-bko");
         t.file("/usr/sbin/rustic-bko", "");
         let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
-        let mark = status::restore_mark_text(
+        let mark = status::copy_mark_text(
             &lay,
             &crate::load::target::prepare(&lay, &opts_of(&["--map", "vda=vdb"]), &s).mapping,
+            Some("latest"),
         );
         let archiver = |l: &str| l.contains("rustic-bko -P ") && l.contains(" --repository /srv/r");
         let earlier = || {
@@ -3525,7 +6346,7 @@ mod tests {
                     assert!(in_cmd && !dry, "{n:?}");
                     in_cmd = false;
                 }
-                "stage" | "skip" | "stage_done" | "failed" | "problems" => {
+                "stage" | "skip" | "stage_done" | "failed" | "problems" | "restart_needed" => {
                     assert!(!in_cmd || dry, "{n:?}");
                     (in_cmd, dry) = (false, false);
                 }
@@ -3703,6 +6524,194 @@ mod tests {
         let e = wipe_secret_files(&s, &["/s/dir".to_string()]).unwrap_err();
         assert!(e.contains("not a regular file"), "{e}");
         assert!(t.p("/s/dir/x").exists());
+    }
+
+    /// GELI's setkey step (a FreeBSD provider keyed by a key file alone,
+    /// made with a temporary key: docs/design/geli-zfs-key-link.md), its
+    /// `bko-holt key-path` refusing the restored key file: exec stops at
+    /// that step, so the temporary key's removal after it never runs, nor
+    /// the wipe of `RUN_DIR/keys`, and no keys_done marker is written; the
+    /// temporary key still opens the provider and the boot stage can run
+    /// again.  The script's own texts are geli.rs's and key_path_steps.rs's.
+    #[test]
+    fn a_geli_key_file_key_path_refuses_keeps_the_temporary_key() {
+        use crate::other::geli::tests::{put, ufs_on_geli};
+        let t = rescue("load-exec-geli-keylink", &[0u8; 512]);
+        for p in ["geli", "gpart", "newfs", "diskinfo", "rm"] {
+            t.file(&format!("/usr/sbin/{p}"), "");
+        }
+        t.file(
+            "/proc/self/mountinfo",
+            "36 35 253:19 / /mnt/bko-target rw,relatime - ufs /dev/vdb3.eli rw\n",
+        );
+        t.file("/mnt/bko-target/etc/fstab", "/dev/vtbd0p3.eli\t/\tufs\trw\t1\t1\n")
+            .file("/mnt/bko-target/etc/os-release", "ID=freebsd\n");
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let lay = Layout::from_json(ufs_on_geli(|r| {
+            put(r, "keyed_by", Value::from("keyfile"));
+            put(r, "keyfiles", Value::from(vec!["/boot/keys/root.key"]));
+            put(r, "iterations", Value::from(-1i64));
+        }))
+        .unwrap();
+        let never = || false;
+        let commit = ["--map", "vtbd0=vdb", "--only", "boot", "--commit", "--json"];
+        let p = plan::check(&lay, &opts_of(&commit), &s);
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        let planned: Vec<Cmd> = p
+            .built
+            .stage(Stage::Boot)
+            .iter()
+            .filter(|c| !c.is_note())
+            .cloned()
+            .collect();
+        // The plan: setkey's step, the temporary key's removal, then the wipe.
+        let tmp = format!("{RUN_DIR}/keys/vtbd0p3.key");
+        let keys: Vec<usize> = (0..planned.len()).filter(|&i| planned[i].key_step).collect();
+        let wipe = planned.iter().position(|c| c.wipes_keys).expect("the wipe");
+        assert_eq!(keys.len(), 2, "{planned:?}");
+        assert!(planned[keys[0]].argv.join(" ").contains("key-path /mnt/bko-target /boot/keys/root.key")
+            && planned[keys[0]].argv.join(" ").contains("geli setkey -n 0"), "{planned:?}");
+        assert_eq!(planned[keys[1]].argv, ["rm", "-f", &tmp], "{planned:?}");
+        assert!(keys[1] < wipe, "{planned:?}");
+        // exec: key-path refuses (the step fails); nothing after it runs.
+        t.file(&tmp, "a temporary key");
+        let _ = std::fs::remove_file(t.p(&status::keys_done_marker()));
+        let ran = RefCell::new(Vec::<Cmd>::new());
+        let (code, evs, err) = events_with(
+            &lay,
+            &commit,
+            &s,
+            &[Stage::Boot],
+            &|c, _, _, _, _| {
+                ran.borrow_mut().push(c.clone());
+                if c.key_step && c.argv.join(" ").contains("key-path") {
+                    return Err(StepFail::of_text(
+                        "bko-holt key-path: /boot/keys/root.key: leads to /dev/da1".into(),
+                    ));
+                }
+                Ok(Vec::new())
+            },
+            &never,
+        );
+        assert_eq!(code, EXIT_FAILED, "{err}{evs:?}");
+        assert_order(&evs);
+        let ran: Vec<Cmd> = ran.borrow().iter().filter(|c| !c.is_note()).cloned().collect();
+        assert_eq!(ran.len(), 1, "{ran:?}{err}");
+        assert!(ran[0].argv.join(" ").contains("geli setkey"), "{ran:?}");
+        let failed = of_kind(&evs, "failed");
+        assert_eq!(failed.len(), 1, "{evs:?}");
+        assert_eq!(failed[0].get_str("stage"), Some("boot"));
+        assert!(t.p(&tmp).exists(), "the temporary key stays");
+        assert!(t.p(&format!("{RUN_DIR}/keys")).is_dir(), "no wipe");
+        assert!(of_kind(&evs, "keys_done").is_empty(), "{evs:?}");
+        assert!(!t.p(&status::keys_done_marker()).exists());
+        // Resolved: both key steps run, then the wipe (bko-holt's own).
+        let ran = RefCell::new(Vec::<Cmd>::new());
+        let (code, evs, err) = events_with(
+            &lay,
+            &commit,
+            &s,
+            &[Stage::Boot],
+            &|c, _, _, _, _| {
+                ran.borrow_mut().push(c.clone());
+                Ok(Vec::new())
+            },
+            &never,
+        );
+        assert_eq!(code, EXIT_OK, "{err}{evs:?}");
+        assert_eq!(ran.borrow().iter().filter(|c| c.key_step).count(), 2);
+        assert!(!t.p(&format!("{RUN_DIR}/keys")).exists());
+        assert_eq!(of_kind(&evs, "keys_done").len(), 1);
+    }
+
+    /// crypttab's key file the restored system couldn't read (a link out of
+    /// the restored tree, dangling: `crate::keylink`): the key step resolving
+    /// it fails before any keyslot is added, saying how to go on; the
+    /// temporary key's removal after it never runs, nor the wipe of
+    /// `RUN_DIR/keys`, so the temporary key still opens the container and the
+    /// boot stage can run again.  The step's script, run by sh with a fake
+    /// bko-holt (`BKO_HOLT`, as exec gives a key step) and cryptsetup, calls
+    /// no cryptsetup then; resolved, it gives cryptsetup the resolved file.
+    #[test]
+    fn a_key_file_the_restored_system_cant_read_keeps_the_temporary_key() {
+        let (t, s, _) = restored("load-exec-keylink", "/usr/sbin/rustic-bko");
+        for p in ["rustic-bko", "cryptsetup", "grub-install", "update-grub", "update-initramfs"] {
+            t.file(&format!("/usr/sbin/{p}"), "");
+        }
+        t.bko_holt();
+        let lay = layout_of(&crate::load::layout::sample::luks_keyfile());
+        let never = || false;
+        let commit = ["--map", "vda=vdb", "--only", "boot", "--commit", "--json"];
+        let planned = plan::check(&lay, &opts_of(&commit), &s).built.stage(Stage::Boot).to_vec();
+        let keys: Vec<&Cmd> = planned.iter().filter(|c| c.key_step).collect();
+        assert_eq!(keys.len(), 2, "{planned:?}");
+        let script = keys[0].argv.last().unwrap().clone();
+        assert!(script.starts_with("k=$(\"${BKO_HOLT:-bko-holt}\" key-path /mnt/bko-target /etc/keys/root.key) || {"), "{script}");
+        // exec: the first key step fails; nothing after it runs.
+        let key = format!("{RUN_DIR}/keys/cryptroot");
+        t.file(&key, "a temporary key");
+        let _ = std::fs::remove_file(t.p(&status::keys_done_marker()));
+        let ran = RefCell::new(Vec::<Cmd>::new());
+        let (code, evs, err) = events_with(
+            &lay,
+            &commit,
+            &s,
+            &[Stage::Boot],
+            &|c, _, _, _, _| {
+                ran.borrow_mut().push(c.clone());
+                if c.key_step && c.argv.join(" ").contains("key-path") {
+                    return Err(StepFail::of_text("bko-holt key-path: /etc/keys/root.key: not in the restored tree".into()));
+                }
+                Ok(Vec::new())
+            },
+            &never,
+        );
+        assert_eq!(code, EXIT_FAILED, "{err}{evs:?}");
+        let ran: Vec<Cmd> = ran.borrow().iter().filter(|c| !c.is_note()).cloned().collect();
+        assert_eq!(ran.len(), 1, "{ran:?}");
+        assert!(!ran.iter().any(|c| c.argv.join(" ").contains("luksRemoveKey")), "{ran:?}");
+        assert!(t.p(&key).exists(), "the temporary key stays");
+        assert!(!t.p(&status::keys_done_marker()).exists());
+        // The script itself, under sh: a fake bko-holt refusing, then one
+        // resolving, a fake cryptsetup recording what it is given.
+        let d = crate::testutil::TempDir::new("load-exec-keylink-sh");
+        let log = d.path().join("log");
+        let bin = d.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake = |name: &str, body: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let f = bin.join(name);
+            std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            f
+        };
+        fake("cryptsetup", &format!("echo \"cryptsetup $*\" >> {}; case \"$*\" in *--test-passphrase*) exit 2 ;; esac; exit 0", log.display()));
+        let sh = |holt: &std::path::Path| {
+            let _ = std::fs::remove_file(&log);
+            let o = Command::new("sh")
+                .args(["-c", &script])
+                .env("BKO_HOLT", holt)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap();
+            (o.status.code(), String::from_utf8_lossy(&o.stderr).into_owned(), std::fs::read_to_string(&log).unwrap_or_default())
+        };
+        let refuse = fake("holt-refuses", "echo 'bko-holt key-path: /etc/keys/root.key: leads to /run/keys/k' >&2; exit 4");
+        let (code, err, calls) = sh(&refuse);
+        assert_eq!(code, Some(4), "{err}");
+        assert!(err.contains("leads to /run/keys/k") && err.contains("start again from the format stage with --key-file cryptroot=FILE"), "{err}");
+        assert_eq!(calls, "", "no cryptsetup at all");
+        // No link on its path (missing): fails the same, saying to put the
+        // file back, never labelled a warning.
+        let missing = fake("holt-missing", "echo 'bko-holt key-path: /etc/keys/root.key: not in the restored tree' >&2; exit 3");
+        let (code, err, calls) = sh(&missing);
+        assert_eq!(code, Some(3), "{err}");
+        assert!(err.contains("not in the restored tree") && err.contains("The temporary key is kept") && err.contains("put /etc/keys/root.key back in the restored tree") && !err.contains("warning"), "{err}");
+        assert_eq!(calls, "", "no cryptsetup at all");
+        let resolve = fake("holt-resolves", "echo /mnt/bko-target/root/k");
+        let (code, err, calls) = sh(&resolve);
+        assert_eq!(code, Some(0), "{err}");
+        assert!(calls.contains("--key-file=/mnt/bko-target/root/k ") && calls.contains("luksAddKey --key-file=/run/bko-holt/keys/cryptroot ") && calls.trim_end().ends_with(" /mnt/bko-target/root/k"), "{calls}");
     }
 
     /// Without --commit, under --json: every stage the run asks for, boot
@@ -4078,6 +7087,244 @@ mod tests {
         assert!(!t.p(&lock_path()).exists());
     }
 
+    /// The checks asked again as a stage's turn comes give `problems` too,
+    /// inside that stage, which then runs nothing.
+    #[test]
+    fn problems_at_a_stages_turn() {
+        let (t, s, l) = restored("load-exec-ev-turn", "/usr/sbin/rustic-bko");
+        t.file("/usr/sbin/rustic-bko", "");
+        let lay = layout_of(&l);
+        mkfs_leaves(&t, &lay, &Cmd::new(&["mke2fs", "/dev/vdb1"]));
+        let a = ["--map", "vda=vdb", "--only", "mount", "--commit", "--json"];
+        anew::all_older(&lay, &opts_of(&a), &s);
+        let (code, evs, err) = events_with(
+            &lay,
+            &a,
+            &s,
+            &[Stage::Mount],
+            &|_, _, _, _, _| panic!("nothing runs"),
+            &|| false,
+        );
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{err}");
+        assert_order(&evs);
+        assert_eq!(names(&evs), ["start", "stage", "problems", "end"]);
+        let p = &evs[2].get_arr("problems").unwrap()[0];
+        assert_eq!(
+            (p.get_str("code"), p.get_str("text")),
+            (
+                Some("other"),
+                Some(
+                    "what is on /dev/vdb1 is older than this session's partition stage: format makes it anew"
+                )
+            )
+        );
+        assert_eq!(
+            (evs[2].get_u64("exit"), evs[3].get_u64("exit")),
+            (Some(4), Some(4))
+        );
+        assert!(
+            err.ends_with("nothing was mounted; run --only format\n"),
+            "{err}"
+        );
+        assert!(!t.p(&lock_path()).exists());
+    }
+
+    /// RT14 (haiku6): Haiku sees a new table's partitions only once
+    /// restarted.  A committed partition stage writes the restart mark
+    /// (this boot, and what the partitions begin with), and while it names
+    /// this boot no later stage of a committed run runs, whatever the
+    /// run's shape: a `--through` stops after partition's `stage_done`
+    /// (`restart_needed`, `end` with exit 6, nothing of assemble's), and so
+    /// do a `--through` that skips partition as done and an `--only
+    /// assemble` (bko-rescue's Start again, Try again and Go on run so).
+    /// `--only partition` has no later stage and ends 0.  After a restart
+    /// (another boot), a dry run, and where no restart is needed, nothing
+    /// stops.
+    #[test]
+    fn haiku_stops_after_partition_for_a_restart() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let l = corpus_layout("debian13-zfs");
+        let d = l.disk("vda").unwrap().clone();
+        let (t, s) = blank_rescue("load-exec-restart", d.size_bytes / 512);
+        let sig = d.table.as_ref().unwrap().id.clone().unwrap();
+        let sig = u32::from_str_radix(sig.trim_start_matches("0x"), 16).unwrap();
+        let mut mbr = vec![0u8; 512];
+        mbr[440..444].copy_from_slice(&sig.to_le_bytes());
+        for (slot, p) in d.parts.iter().enumerate() {
+            let (start, n) = (p.start_lba as u32, p.sectors as u32);
+            crate::parttable::build::mbr_entry(&mut mbr, slot, 0, 0x83, start, n);
+        }
+        let ran: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        // (sfdisk's table as the reguid test writes it, for partition's
+        // read-back; and at Haiku's raw node, for the restart mark's heads.)
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys, _: &mut Events<'_>, _: &At| {
+            ran.borrow_mut().push(c.argv.join(" "));
+            if c.argv.first().is_some_and(|p| p == "sfdisk") {
+                t.file("/dev/vdb", &mbr).file("/dev/disk/vdb/raw", &mbr);
+                let raw = std::fs::OpenOptions::new().write(true).open(t.p("/dev/disk/vdb/raw")).unwrap();
+                raw.set_len(d.size_bytes).unwrap();
+                for p in &d.parts {
+                    let b = format!("/sys/block/vdb/vdb{}", p.number);
+                    t.file(&format!("{b}/dev"), format!("253:{}\n", 16 + p.number))
+                        .file(&format!("{b}/partition"), format!("{}\n", p.number))
+                        .file(&format!("{b}/start"), format!("{}\n", p.start_lba))
+                        .file(&format!("{b}/size"), format!("{}\n", p.sectors))
+                        .dir(&format!("{b}/holders"))
+                        .file(&format!("/dev/vdb{}", p.number), "");
+                }
+            }
+            Ok(Vec::new())
+        };
+        let never = || false;
+        let go = |a: &[&str], stages: &[Stage], boot: Option<Result<crate::sys::BootId, String>>| {
+            ran.borrow_mut().clear();
+            let lines = RefCell::new(Vec::new());
+            let mut sink = |l: &str| lines.borrow_mut().push(l.to_string());
+            let (code, _, err) = run_core(
+                &l,
+                &opts_of(a),
+                &s,
+                stages,
+                &step,
+                &mut Events::to(&mut sink, &never).booted_at(boot),
+            );
+            let evs: Vec<Value> = lines
+                .into_inner()
+                .iter()
+                .map(|l| crate::json::parse(l).unwrap())
+                .collect();
+            (code, evs, err)
+        };
+        let id = |c: &str| crate::sys::BootId::parse(&c.repeat(32)).unwrap();
+        let (id0, id1) = (id("0"), id("1"));
+        let b0 = Some(Ok(id0.clone()));
+        let b1 = Some(Ok(id1.clone()));
+        let restarted = |evs: &[Value], next: &str| {
+            let r = &of_kind(evs, "restart_needed");
+            assert_eq!(r.len(), 1, "{:?}", names(evs));
+            assert_eq!((r[0].get_str("stage"), r[0].get_str("next")), (Some("partition"), Some(next)));
+            assert!(r[0].get_str("why").unwrap().contains(&format!("restart it, then run the same load again; it goes on from {next}")));
+            let end = evs.last().unwrap();
+            assert_eq!((end.get_u64("exit"), end.get_bool("stopped")), (Some(6), Some(false)));
+            assert!(!of_kind(evs, "stage").iter().any(|e| e.get_str("stage") == Some(next)), "{:?}", names(evs));
+        };
+        let through = ["--map", "vda=vdb", "--through", "assemble", "--commit", "--json"];
+        let both = [Stage::Partition, Stage::Assemble];
+        let (code, evs, err) = go(&through, &both, b0.clone());
+        assert_eq!(code, EXIT_RESTART, "{err}");
+        assert_order(&evs);
+        let n = names(&evs);
+        assert_eq!(&n[n.len() - 3..], ["stage_done", "restart_needed", "end"], "{n:?}");
+        restarted(&evs, "assemble");
+        assert!(!ran.borrow().iter().any(|c| c.starts_with("zpool")), "{:?}", ran.borrow());
+        assert!(err.contains("bko-holt load: this system sees the new partitions only once restarted"), "{err}");
+        assert!(std::fs::read_to_string(t.p(&format!("{RUN_DIR}/log/load.log"))).unwrap().contains("RESTART: this system sees"));
+        // The mark: the layout's, this boot, what vdb's partitions begin with.
+        let mark = std::fs::read_to_string(t.p(&status::restart_marker())).unwrap();
+        let want = format!("\ntarget vda vdb\nboot_id {}\nheads vdb ", id0.as_str());
+        assert!(mark.starts_with("layout ") && mark.contains(&want), "{mark}");
+        // The same run again, partition skipped as done: it stops before
+        // assemble all the same.
+        let (code, evs, _) = go(&through, &both, b0.clone());
+        assert_eq!(code, EXIT_RESTART);
+        assert!(of_kind(&evs, "skip").iter().any(|e| e.get_str("stage") == Some("partition")), "{:?}", names(&evs));
+        restarted(&evs, "assemble");
+        // `--only assemble` in the same boot: the same.
+        let only_asm = ["--map", "vda=vdb", "--only", "assemble", "--commit", "--json"];
+        let (code, evs, _) = go(&only_asm, &[Stage::Assemble], b0.clone());
+        assert_eq!(code, EXIT_RESTART);
+        restarted(&evs, "assemble");
+        assert!(ran.borrow().is_empty(), "{:?}", ran.borrow());
+        // After the restart (another boot): assemble runs.
+        let (code, evs, err) = go(&only_asm, &[Stage::Assemble], b1.clone());
+        assert!(of_kind(&evs, "restart_needed").is_empty(), "{code} {err}");
+        assert!(of_kind(&evs, "stage").iter().any(|e| e.get_str("stage") == Some("assemble")), "{:?}", names(&evs));
+        // Format after the restart: format.began names this boot as it
+        // begins.  (Here format's read-back fails, the stand-in steps
+        // making nothing: a format that didn't end leaves the boot alone,
+        // no heads, so after another restart its target is no one's.)
+        let only_fmt = ["--map", "vda=vdb", "--only", "format", "--commit", "--json"];
+        let began = RefCell::new(None::<String>);
+        let fmt_step = |c: &Cmd, f: &mut Option<std::fs::File>, x: &Sys, e: &mut Events<'_>, a: &At| {
+            began
+                .borrow_mut()
+                .get_or_insert_with(|| std::fs::read_to_string(t.p(&status::format_began_marker())).unwrap_or_default());
+            step(c, f, x, e, a)
+        };
+        let lines = RefCell::new(Vec::new());
+        let mut sink = |l: &str| lines.borrow_mut().push(l.to_string());
+        let (code, _, err) = run_core(&l, &opts_of(&only_fmt), &s, &[Stage::Format], &fmt_step, &mut Events::to(&mut sink, &never).booted_at(b1.clone()).clock_boot(Some(UNIX_EPOCH + Duration::from_secs(1_800_000_600))));
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        assert!(err.contains("format ran, but the disks don't show it done"), "{err}");
+        let began = began.into_inner().unwrap();
+        // (With the clock's boot beside the identity, for an older
+        // bko-holt, which reads only `boot SECS`.)
+        assert!(began.starts_with("layout ") && began.ends_with(&format!("\ntarget vda vdb\nboot_id {}\nboot 1800000600\n", id1.as_str())), "{began}");
+        assert_eq!(std::fs::read_to_string(t.p(&status::format_began_marker())).unwrap(), began);
+        // The partition stage alone: nothing after it to stop before.
+        let only = ["--map", "vda=vdb", "--only", "partition", "--erase", "/dev/vdb", "--commit", "--json"];
+        let (code, evs, err) = go(&only, &[Stage::Partition], b0.clone());
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(of_kind(&evs, "restart_needed").is_empty());
+        let refused = |evs: &[Value], stage: &str| {
+            let f = &of_kind(evs, "failed");
+            assert_eq!(f.len(), 1, "{:?}", names(evs));
+            assert_eq!((f[0].get_str("code"), f[0].get_str("stage")), (Some("commit_refused"), Some(stage)));
+            assert!(of_kind(evs, "restart_needed").is_empty());
+            assert!(!of_kind(evs, "stage").iter().any(|e| e.get_str("stage") == Some(stage)), "{:?}", names(evs));
+        };
+        // An older bko-holt's restart mark, its boot by the clock (`boot
+        // SECS`): no boot tells whether a restart came since, in this boot
+        // or another, so assemble writes nothing (fail safe), and the
+        // partition stage, which writes the mark anew, still runs.
+        let marked = std::fs::read_to_string(t.p(&status::restart_marker())).unwrap();
+        let old = marked.replace(&format!("boot_id {}", id0.as_str()), "boot 1800000000");
+        assert!(old.contains("\nboot 1800000000\n"), "{old}");
+        t.file(&status::restart_marker(), old.as_str());
+        for b in [&b0, &b1] {
+            ran.borrow_mut().clear();
+            let (code, evs, err) = go(&only_asm, &[Stage::Assemble], b.clone());
+            assert_eq!(code, EXIT_FAILED, "{err}");
+            refused(&evs, "assemble");
+            assert!(err.contains("names no boot this bko-holt can tell") && err.contains("run the partition stage again"), "{err}");
+            assert!(ran.borrow().is_empty(), "{:?}", ran.borrow());
+        }
+        let (code, _, err) = go(&only, &[Stage::Partition], b1.clone());
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(std::fs::read_to_string(t.p(&status::restart_marker())).unwrap().contains(&format!("\nboot_id {}\n", id1.as_str())));
+        let (code, evs, _) = go(&only_asm, &[Stage::Assemble], b1.clone());
+        assert_eq!(code, EXIT_RESTART);
+        restarted(&evs, "assemble");
+        // A boot whose identity can't be had: no committed stage from
+        // partition on writes anything, a dry run as before.
+        let unknown = Some(Err("no rootfs".to_string()));
+        for (a, st, name) in [(&only[..], Stage::Partition, "partition"), (&only_asm[..], Stage::Assemble, "assemble")] {
+            ran.borrow_mut().clear();
+            let (code, evs, err) = go(a, &[st], unknown.clone());
+            assert_eq!(code, EXIT_FAILED, "{err}");
+            refused(&evs, name);
+            assert!(err.contains("this system's boots can't be told apart (no rootfs)"), "{err}");
+            assert!(ran.borrow().is_empty(), "{:?}", ran.borrow());
+        }
+        let dry_only = ["--map", "vda=vdb", "--only", "assemble", "--json"];
+        let (code, evs, err) = go(&dry_only, &[Stage::Assemble], unknown.clone());
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(of_kind(&evs, "failed").is_empty());
+        // A dry run writes nothing: nothing to restart for.
+        let dry = ["--map", "vda=vdb", "--through", "assemble", "--erase", "/dev/vdb", "--json"];
+        let (code, evs, err) = go(&dry, &both, b0.clone());
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(of_kind(&evs, "restart_needed").is_empty());
+        assert!(of_kind(&evs, "stage").iter().any(|e| e.get_str("stage") == Some("assemble")));
+        // Linux and the BSDs (no restart needed): assemble runs after
+        // partition, as before.
+        let again = ["--map", "vda=vdb", "--through", "assemble", "--erase", "/dev/vdb", "--commit", "--json"];
+        let (_, evs, _) = go(&again, &both, None);
+        assert!(of_kind(&evs, "restart_needed").is_empty());
+        assert!(of_kind(&evs, "stage").iter().any(|e| e.get_str("stage") == Some("assemble")), "{:?}", names(&evs));
+        assert_eq!(restart_boot().is_some(), cfg!(target_os = "haiku"));
+    }
+
     /// A stop asked for while a step runs: that step ends, then stopping,
     /// and end with stopped, exit 5; no later step, no `stage_done`, no
     /// complete mark.
@@ -4419,6 +7666,130 @@ mod tests {
         assert!(r.unwrap_err().text.starts_with("/nonexistent/program: "));
     }
 
+    /// C run in both modes: its result, the log and the events (text
+    /// mode's: none).
+    fn both_modes(t: &Tree, c: &Cmd) -> [(Result<Vec<String>, String>, String, Vec<Value>); 2] {
+        let path = t.p("/both.log");
+        let mut log = Some(std::fs::File::create(&path).unwrap());
+        let text = run_cmd(c, &mut log, &Sys::host());
+        drop(log);
+        let text_log = std::fs::read_to_string(&path).unwrap();
+        let (r, evs, log) = stream(t, c, &|_| false);
+        [(text, text_log, Vec::new()), (r.map_err(|f| f.text), log, evs)]
+    }
+
+    /// A-MAJ-32, R-5: a program a step leaves running, with the step's
+    /// output pipes open, doesn't hold the restore.  What the step wrote is
+    /// all there, an unfinished line too, and its failure is its own.
+    #[test]
+    fn a_program_left_running_does_not_hold_the_run() {
+        let t = Tree::new("load-exec-daemon");
+        let ok = Cmd::new(&["sh", "-c", "sleep 40 & echo out; echo err >&2; printf 'last words'"]);
+        let bad = Cmd::new(&["sh", "-c", "sleep 40 & echo why >&2; exit 3"]);
+        let t0 = Instant::now();
+        for (r, log, _) in both_modes(&t, &ok) {
+            assert_eq!(r, Ok(Vec::new()));
+            assert!(log.contains("\nout\nlast words\nerr\n"), "{log}");
+        }
+        for (r, _, _) in both_modes(&t, &bad) {
+            assert_eq!(r, Err("sh failed (exit status: 3):\n    why".to_string()));
+        }
+        assert!(t0.elapsed() < Duration::from_secs(30), "{:?}", t0.elapsed());
+    }
+
+    /// And such a program goes on: its next write doesn't end it.
+    #[test]
+    fn a_program_left_running_can_write_on() {
+        let t = Tree::new("load-exec-daemon-writes");
+        for mode in 0..2 {
+            let mark = t.p(&format!("/alive{mode}"));
+            let script = format!("(sleep 5; echo late; : > {}) & exit 0", mark.display());
+            let c = Cmd::new(&["sh", "-c", &script]);
+            if mode == 0 {
+                assert_eq!(run_cmd(&c, &mut None, &Sys::host()), Ok(Vec::new()));
+            } else {
+                assert_eq!(stream(&t, &c, &|_| false).0, Ok(Vec::new()));
+            }
+            assert!(!mark.exists());
+            let t0 = Instant::now();
+            while !mark.exists() && t0.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(mark.exists());
+        }
+    }
+
+    /// An archiver told to stop, whose shell the same SIGINT ended, is
+    /// waited for while it cleans up, however silent.
+    #[test]
+    fn a_stopped_archiver_is_waited_for() {
+        let t = Tree::new("load-exec-stop-slow");
+        let (fake, mark) = (t.p("/slow-archiver"), t.p("/cleaned-up"));
+        std::fs::write(
+            &fake,
+            format!(
+                "trap 'sleep 5; : > {}; exit 130' INT\necho up >&2\nwhile :; do sleep 0.1; done\n",
+                mark.display()
+            ),
+        )
+        .unwrap();
+        let c = Cmd::new(&["sh", "-c", &format!("sh {}; echo after $?", fake.display())]).archiver();
+        let t0 = Instant::now();
+        let (r, _, log) = stream(&t, &c, &|_| t0.elapsed() > Duration::from_secs(1));
+        assert!(r.unwrap_err().stopped, "{log}");
+        assert!(mark.exists(), "{log}");
+    }
+
+    /// But not a program outside its process group that holds its pipes: one
+    /// the archiver left running (`ssh`'s master) doesn't hold the stop.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_is_not_held_by_a_program_left_running() {
+        let t = Tree::new("load-exec-stop-daemon");
+        let c = Cmd::new(&["sh", "-c", "setsid sleep 40 & while :; do sleep 0.1; done"]).archiver();
+        let t0 = Instant::now();
+        let (r, _, log) = stream(&t, &c, &|_| t0.elapsed() > Duration::from_secs(1));
+        assert!(r.unwrap_err().stopped, "{log}");
+        assert!(t0.elapsed() < Duration::from_secs(30), "{:?}", t0.elapsed());
+    }
+
+    /// R-5: a step long without output (`SILENT`, here 3 s) is said to be
+    /// running, and left to run; one that writes isn't spoken of.
+    #[test]
+    fn a_silent_step_is_said_to_run() {
+        let t = Tree::new("load-exec-silent");
+        let c = Cmd::new(&["sh", "-c", "sleep 7; echo done"]).why("the big copy");
+        for (r, log, evs) in both_modes(&t, &c) {
+            assert_eq!(r, Ok(Vec::new()));
+            assert!(
+                log.contains("still running (a copy, a mkfs or a dd can be silent for hours): the big copy\n")
+                    && log.contains("\ndone\n"),
+                "{log}"
+            );
+            assert!(evs.iter().all(|e| e.get_str("event") == Some("silent")
+                && e.get_str("stage") == Some("restore")
+                && e.get_u64("n") == Some(3)
+                && e.get_u64("secs") >= Some(3)));
+        }
+        let (_, evs, _) = stream(&t, &c, &|_| false);
+        assert!(!evs.is_empty());
+        let c = Cmd::new(&["sh", "-c", "i=0; while [ $i -lt 20 ]; do sleep 0.2; echo $i; i=$((i+1)); done"]);
+        for (r, log, evs) in both_modes(&t, &c) {
+            assert_eq!(r, Ok(Vec::new()));
+            assert!(!log.contains("still running") && evs.is_empty(), "{log}");
+        }
+    }
+
+    /// And without the password of the repository's address, a URL or not.
+    #[test]
+    fn a_silent_step_hides_the_repositorys_password() {
+        let repo = "rest:me:pa ss@nas/r";
+        let mut c = Cmd::new(&["rustic-bko", "--repository", repo, "restore"]);
+        c.repo = Some(repo.into());
+        let text = silent_text(&c, 300);
+        assert!(text.ends_with(": rustic-bko --repository rest:me:REDACTED@nas/r restore"), "{text}");
+    }
+
     /// Under --json a private write's text never reaches the log: its size
     /// and SHA-256 do.  Text mode logs it, as ever.
     #[test]
@@ -4450,6 +7821,106 @@ mod tests {
             text.contains("password=<password>\n") && !text.contains("secret"),
             "{text}"
         );
+    }
+
+    /// The archiver's words as text mode's failure and warning lines quote
+    /// them: every repository URL's password `REDACTED`, in the tail and in
+    /// the `Message:` cause above it alike (ext-audit 006).
+    #[test]
+    fn text_mode_failures_redact_url_passwords() {
+        let s = Sys::host();
+        let err = "Message:\nNo repository config file found for rest:https://zelda:s3cret@nas/r.\n\nerror: at rest:https://zelda:s3cret@nas/r/config\nline a\nline b\nwarning: sftp://u:hunter2@h/r is slow\n";
+        let script = format!("printf '%s' '{err}' >&2; exit 1");
+        let e = run_cmd(&Cmd::new(&["sh", "-c", &script]).archiver(), &mut None, &s).unwrap_err();
+        assert!(!e.contains("s3cret") && !e.contains("hunter2"), "{e}");
+        assert!(
+            e.starts_with("sh failed (exit status: 1): No repository config file found for rest:https://zelda:REDACTED@nas/r.\n")
+                && e.contains("\n    error: at rest:https://zelda:REDACTED@nas/r/config\n")
+                && e.ends_with("\n    warning: sftp://u:REDACTED@h/r is slow"),
+            "{e}"
+        );
+        let ok = format!("printf '%s' '{err}' >&2");
+        let w = run_cmd(&Cmd::new(&["sh", "-c", &ok]).warns(), &mut None, &s).unwrap();
+        assert_eq!(w, vec!["warning: sftp://u:REDACTED@h/r is slow".to_string()]);
+    }
+
+    /// --repo-file (crate::repofile): the archiver has the address in its
+    /// environment, not in its arguments; the login's password, in any
+    /// form, is in no log, failure, event or warning, in text mode and
+    /// under --json; a file that can't be used stops the step unrun.
+    #[test]
+    fn a_repo_files_address_reaches_the_archiver_alone() {
+        use crate::repofile::tests::{ADDRESS, PASSWORD, file};
+        let d = crate::testutil::TempDir::new("load-exec-repofile");
+        let at = file(&d, "url", &format!("{ADDRESS}\n"), 0o600);
+        let got = d.path().join("got");
+        let script = format!(
+            "printf '%s|%s' \"$RUSTIC_REPOSITORY\" \"$*\" > '{}'\nfor p in {}; do echo \"opened as $p\"; echo \"[WARN] at $p\" >&2; echo \"error: login $p\" >&2; done\nexit 1",
+            got.display(),
+            PASSWORD.join(" "),
+        );
+        let mut c = Cmd::new(&["sh", "-c", script.as_str(), "sh", "restore"]).archiver();
+        c.env = vec![(crate::repofile::ENV.to_string(), at.clone())];
+        let clean = |text: &str| {
+            assert!(!PASSWORD.iter().any(|p| text.contains(p)), "{text}");
+            assert!(text.contains("login REDACTED"), "{text}");
+        };
+        let ran = || {
+            let g = std::fs::read_to_string(&got).unwrap();
+            std::fs::remove_file(&got).unwrap();
+            assert_eq!(g, format!("{ADDRESS}|restore"));
+        };
+        // The script here says the password, and is itself logged: only
+        // what it wrote is looked at.
+        let log_path = d.path().join("text.log");
+        let mut log = Some(std::fs::File::create(&log_path).unwrap());
+        let e = run_cmd(&c, &mut log, &Sys::host()).unwrap_err();
+        ran();
+        clean(&e);
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        let wrote = logged.split_once("exit 1' sh restore\n").expect(&logged).1;
+        clean(wrote);
+        assert!(wrote.contains("opened as REDACTED"), "{wrote}");
+        let t = Tree::new("load-exec-repofile-ev");
+        let (r, evs, log) = stream(&t, &c, &|_| false);
+        ran();
+        clean(&r.unwrap_err().text);
+        let wrote = log.split_once("exit 1' sh restore\n").expect(&log).1;
+        clean(wrote);
+        assert!(wrote.contains("opened as REDACTED"), "{wrote}");
+        let warned = of_kind(&evs, "warning");
+        assert_eq!(warned.len(), 3, "{evs:?}");
+        for w in warned {
+            assert_eq!(w.get_str("text"), Some("at REDACTED"));
+        }
+        std::fs::remove_file(&at).unwrap();
+        let e = run_cmd(&c, &mut None, &Sys::host()).unwrap_err();
+        assert_eq!(e, format!("--repo-file {at}: it isn't there"));
+        assert!(stream(&t, &c, &|_| false).0.is_err() && !got.exists());
+    }
+
+    /// Under --json the `failed` event's text and tail and a `warning`
+    /// event's text hold no repository URL's password, redacted before the
+    /// warning's 4096-byte cut, which here falls inside the password (the
+    /// cut text, `https://u:s3c`, has no `@` for a redaction after it).
+    #[test]
+    fn json_failures_and_warnings_redact_url_passwords() {
+        let t = Tree::new("load-exec-ev-urlpw");
+        let head = "restore etc/x: ";
+        let pad = "y".repeat(4096 - head.len() - " https://u:s3c".len());
+        let warn = format!("{head}{pad} https://u:s3cret@nas/r");
+        assert!(jsonout::clipped(&warn, 4096).ends_with("https://u:s3c"));
+        let script = format!(
+            "echo '[WARN] {warn}' >&2; echo 'error: rest:https://zelda:s3cret@nas/r: 401' >&2; exit 1"
+        );
+        let (r, evs, _) = stream(&t, &Cmd::new(&["sh", "-c", &script]).archiver(), &|_| false);
+        let f = r.unwrap_err();
+        assert!(!f.text.contains("s3c") && f.text.contains("zelda:REDACTED@nas"), "{}", f.text);
+        assert!(f.facts.tail.iter().all(|l| !l.contains("s3c")), "{:?}", f.facts.tail);
+        assert_eq!(f.facts.tail[1], "error: rest:https://zelda:REDACTED@nas/r: 401");
+        let w = evs.iter().find(|e| e.get_str("event") == Some("warning")).unwrap();
+        let text = w.get_str("text").unwrap();
+        assert!(!text.contains("s3c") && text.ends_with(" https://u:RED"), "{text}");
     }
 
     /// The codes of a failed step.
@@ -4563,6 +8034,23 @@ mod tests {
             ]),
             FailureCode::CmdFailed
         );
+        // Ubuntu's, its fallback path kept (GRUB_KEEP_FALLBACK): as the
+        // bare command, with and without --no-nvram.
+        let keep = |last: &str| {
+            code(&[
+                "chroot",
+                "/mnt/bko-target",
+                "sh",
+                "-c",
+                crate::load::commands::GRUB_KEEP_FALLBACK,
+                "sh",
+                "grub-install",
+                "--target=x86_64-efi",
+                last,
+            ])
+        };
+        assert_eq!(keep("--no-nvram"), FailureCode::CmdFailed);
+        assert_eq!(keep("--recheck"), FailureCode::EfiVars);
         assert_eq!(
             code(&["chroot", "/mnt/bko-target", "update-grub"]),
             FailureCode::CmdFailed
@@ -4750,10 +8238,12 @@ mod tests {
             let l2 = Lock::take(&s).unwrap_or_else(|e| panic!("{line}: {e:?}"));
             drop(l2);
         }
-        // Held by a live load (this process, as it started).
+        // Held by a live load (this process, as it started, in this boot
+        // where one is told: Haiku's).
         let held = Obj::new()
             .set("pid", me)
             .set("start", crate::sys::process_start(me))
+            .set("boot", crate::sys::boot_id().and_then(Result::ok).as_ref().map(crate::sys::BootId::as_str))
             .build()
             .compact()
             + "\n";
@@ -4815,19 +8305,68 @@ mod tests {
         assert!(err.contains("another bko-holt load is running"), "{err}");
         // Not ours to remove.
         assert_eq!(std::fs::read_to_string(t.p(&lock_path())).unwrap(), held);
-        // Where the boot time is known (Haiku's), a lock older than the
-        // boot is stale, even with a live pid.
+        // Where the boot is known (Haiku's), a lock of another boot is
+        // stale, even with a live pid; one of this boot goes by its pid,
+        // whatever its age or the clock (the clock less the uptime said
+        // nothing once set).
         let at = t.p(&lock_path());
+        let (this, other) = (
+            crate::sys::BootId::parse(&"c".repeat(32)).unwrap(),
+            crate::sys::BootId::parse(&"d".repeat(32)).unwrap(),
+        );
         let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
-        assert_eq!(holder_since(&at, Some(hour_ago)), Holder::Live(Some(me)));
-        std::fs::File::options()
-            .write(true)
-            .open(&at)
-            .unwrap()
-            .set_modified(hour_ago - Duration::from_secs(60))
-            .unwrap();
-        assert_eq!(holder_since(&at, Some(hour_ago)), Holder::Stale);
-        assert_eq!(holder_since(&at, None), Holder::Live(Some(me)));
+        let lock_of = |pid: u32, b: Option<&crate::sys::BootId>| {
+            Obj::new().set("pid", pid).set("start", None::<String>).set("boot", b.map(crate::sys::BootId::as_str)).build().compact() + "\n"
+        };
+        let aged = |secs: u64| {
+            std::fs::File::options()
+                .write(true)
+                .open(&at)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(secs))
+                .unwrap();
+        };
+        // A live pid not ours (a child's), as an older bko-holt's would be.
+        let mut kid = Command::new("sleep").arg("60").spawn().unwrap();
+        let k = kid.id();
+        t.file(&lock_path(), lock_of(k, Some(&other)).as_str());
+        assert_eq!(holder_since(&at, Some(&this), Some(hour_ago)), Holder::Stale);
+        assert_eq!(holder_since(&at, Some(&this), None), Holder::Stale);
+        assert_eq!(holder_since(&at, None, None), Holder::Live(Some(k)));
+        t.file(&lock_path(), lock_of(k, Some(&this)).as_str());
+        aged(30 * 86400);
+        assert_eq!(holder_since(&at, Some(&this), Some(hour_ago)), Holder::Live(Some(k)));
+        // One with no boot (an older bko-holt's, or one written where the
+        // identity couldn't be had), on Haiku (the clock's boot known):
+        // stale once older than the clock's boot, as the older bko-holt
+        // had it (review of 440d50a1: a power-off left it, and its pid
+        // came round again), else by its pid...
+        t.file(&lock_path(), lock_of(k, None).as_str());
+        assert_eq!(holder_since(&at, Some(&this), Some(hour_ago)), Holder::Live(Some(k)));
+        assert_eq!(holder_since(&at, None, Some(hour_ago)), Holder::Live(Some(k)));
+        aged(7200);
+        assert_eq!(holder_since(&at, Some(&this), Some(hour_ago)), Holder::Stale);
+        assert_eq!(holder_since(&at, None, Some(hour_ago)), Holder::Stale);
+        // ...and so is one of a boot unknown now, by the clock.
+        t.file(&lock_path(), lock_of(k, Some(&other)).as_str());
+        aged(7200);
+        assert_eq!(holder_since(&at, None, Some(hour_ago)), Holder::Stale);
+        // Elsewhere (no clock's boot) by its pid alone, as ever.
+        assert_eq!(holder_since(&at, None, None), Holder::Live(Some(k)));
+        t.file(&lock_path(), lock_of(k, None).as_str());
+        aged(7200);
+        assert_eq!(holder_since(&at, None, None), Holder::Live(Some(k)));
+        kid.kill().unwrap();
+        kid.wait().unwrap();
+        // A boot-less lock that names this process, on Haiku: not this
+        // run's (none is yet), its pid come round again; elsewhere by pid.
+        t.file(&lock_path(), lock_of(me, None).as_str());
+        assert_eq!(holder_since(&at, Some(&this), Some(hour_ago)), Holder::Stale);
+        assert_eq!(holder_since(&at, None, Some(hour_ago)), Holder::Stale);
+        assert_eq!(holder_since(&at, None, None), Holder::Live(Some(me)));
+        t.file(&lock_path(), lock_of(me, Some(&this)).as_str());
+        assert_eq!(holder_since(&at, Some(&this), Some(hour_ago)), Holder::Live(Some(me)));
+        t.file(&lock_path(), held.as_str());
         // A takeover under way (its guard young): a stale lock waits for
         // it, and stays as it is.
         let stale = format!("{{\"pid\":{gone},\"start\":null}}\n");
@@ -4981,6 +8520,68 @@ mod tests {
         }
     }
 
+    /// A thread the system refuses (here: a stack bigger than any address
+    /// space, set for a child of the test's own) is the command's error,
+    /// not a panic, and the command wasn't started.
+    #[test]
+    fn a_refused_thread_is_an_error() {
+        const CHILD: &str = "BKO_HOLT_TEST_NO_THREADS";
+        let Some(mark) = std::env::var_os(CHILD) else {
+            let t = Tree::new("load-exec-no-threads");
+            let mark = t.p("/started");
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "load::exec::tests::a_refused_thread_is_an_error",
+                    "--nocapture",
+                    "--test-threads",
+                    "1",
+                ])
+                .env(CHILD, &mark)
+                .env("RUST_MIN_STACK", (1u64 << 50).to_string())
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(
+                out.status.success() && text.contains("NO-THREADS-OK"),
+                "{text}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!mark.exists());
+            return;
+        };
+        use crate::source::host::{Host, RealHost};
+        use crate::sys::Runner;
+        assert!(std::thread::Builder::new().spawn(|| ()).is_err());
+        let mark = mark.to_string_lossy().into_owned();
+        let argv = ["touch", mark.as_str()];
+        let said = "touch: not started, no thread for it: ";
+        for c in [Cmd::new(&argv), Cmd::new(&argv).input("its input".into())] {
+            let e = run_cmd(&c, &mut None, &Sys::host()).unwrap_err();
+            assert!(e.starts_with(said), "{e}");
+            let e = json_step(&c, &Sys::host()).unwrap_err();
+            assert!(e.text.starts_with(said), "{}", e.text);
+        }
+        let argv = argv.map(str::to_string);
+        let Err(crate::luksfetch::DumpFailed::Fetch { why, .. }) =
+            crate::luksfetch::run_dump(&argv, &[], 64, true, false)
+        else {
+            panic!("the archiver ran");
+        };
+        assert!(why.starts_with("touch wasn't started: no thread for it: "), "{why}");
+        let host = RealHost {
+            log_path: "/dev/null".into(),
+        };
+        let o = host.run(&["touch", &mark]);
+        assert!(!o.ok() && o.stderr.starts_with(said), "{}", o.stderr);
+        let r = crate::sys::RealRunner {
+            timeout: Duration::from_secs(5),
+        };
+        assert_eq!(r.run("touch", &[&mark]), None);
+        println!("NO-THREADS-OK");
+    }
+
     /// The progress events' wait: a second for the command's first hour,
     /// then 5 s (open question 7).
     #[test]
@@ -5073,6 +8674,7 @@ mod tests {
             .to_vec(),
             env: vec![("RUSTIC_STRICT_EXIT".into(), "true".into())],
             archiver: true,
+            repo: Some("/srv/r".into()),
             ..Cmd::default()
         };
         let globs = Cmd::write_file("/run/bko-holt/restore.globs", "!/b\n!/c/**\n".into());
@@ -5102,7 +8704,7 @@ mod tests {
                 "/run/bko-holt/dry-restore",
             ]
         );
-        assert!(dc.archiver && dc.env == restore.env);
+        assert!(dc.archiver && dc.env == restore.env && dc.repo == restore.repo);
         // The glob file not among the stage's writes: not run.
         assert!(dry_archiver_cmd(&restore, arch, &[restore.clone()], "/d").is_none());
         // Another archiver's name: not run.
@@ -5436,5 +9038,3432 @@ mod tests {
                 .get("would_restore")
                 .is_none()
         );
+    }
+
+    /// Audit rewrite-6: a boot stage run again that fails leaves the boot
+    /// stage half applied, so the earlier run's boot.done must be gone, as
+    /// restore's complete mark is: status doesn't show boot done, and
+    /// --through runs it again.
+    #[test]
+    fn audit_rewrite6_a_failed_boot_rerun_is_not_left_done() {
+        let (t, s, l) = restored("audit-rewrite6", "/usr/sbin/rustic-bko");
+        for p in [
+            "rustic-bko",
+            "grub-install",
+            "update-grub",
+            "update-initramfs",
+        ] {
+            t.file(&format!("/usr/sbin/{p}"), "");
+        }
+        t.bko_holt();
+        let lay = layout_of(&l);
+        let fine = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Ok(Vec::new());
+        let only = ["--map", "vda=vdb", "--only", "boot", "--commit"];
+        let row = || {
+            status::rows(&lay, &opts_of(&["--map", "vda=vdb"]), &s)
+                .0
+                .into_iter()
+                .find(|r| r.0 == Stage::Boot)
+                .map(|r| r.1)
+                .unwrap()
+        };
+        let mut left = Vec::new();
+        for json in [false, true] {
+            let extra: &[&str] = if json { &["--json"] } else { &[] };
+            // The boot stage runs to its end: done.
+            let o = opts_of(&[&only[..], extra].concat());
+            let (code, _, err) = run_with(&lay, &o, &s, &[Stage::Boot], &fine);
+            assert_eq!(code, EXIT_OK, "{json}: {err}");
+            assert!(t.p(&status::boot_marker()).exists(), "{json}");
+            assert_eq!(row(), State::Done, "{json}");
+            // Run again with --removable: grub-install fails.
+            let fail = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                if c.shell().contains("grub-install") {
+                    Err("grub-install: it failed".to_string())
+                } else {
+                    Ok(Vec::new())
+                }
+            };
+            let o = opts_of(&[&only[..], &["--removable"], extra].concat());
+            let (code, _, err) = run_with(&lay, &o, &s, &[Stage::Boot], &fail);
+            assert_eq!(code, EXIT_FAILED, "{json}: {err}");
+            assert!(err.contains("grub-install: it failed"), "{json}: {err}");
+            let (marked, state) = (t.p(&status::boot_marker()).exists(), row());
+            // Then --through close: boot must run, not be skipped as done.
+            let ran = Cell::new(0);
+            let count = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                ran.set(ran.get() + 1);
+                Ok(Vec::new())
+            };
+            let through = [
+                "--map",
+                "vda=vdb",
+                "--repo",
+                "/srv/r",
+                "--password-file",
+                "/k/pw",
+                "--through",
+                "close",
+                "--commit",
+            ];
+            let o = opts_of(&[&through[..], extra].concat());
+            let (code, out, err) = run_with(&lay, &o, &s, &[Stage::Boot], &count);
+            assert_eq!(code, EXIT_OK, "{json}: {err}");
+            if marked || state == State::Done || ran.get() == 0 {
+                left.push(format!(
+                    "json {json}: after the failed rerun boot.done there: {marked}, status: {}; --through close ran {} of boot's commands: {:?}",
+                    st_word(state),
+                    ran.get(),
+                    out.trim_end()
+                ));
+            }
+        }
+        assert!(left.is_empty(), "{}", left.join("\n"));
+    }
+
+    /// Audit r2rerun-2: the boot stage unmounts the inactive boot
+    /// environments (and the tree ESPs) before anything that can fail, and
+    /// status counts them done while unmounted only once boot.done is there.
+    /// After a failed boot stage the mount row then asks for the mount stage
+    /// again, which can't run over what is still mounted (`zfs mount`), and
+    /// rescue's Try again is refused (the keys are wiped).  TrueNAS, two
+    /// inactive BEs beside the booted one, its boot stage failing at its
+    /// first chroot.
+    #[test]
+    fn audit_r2rerun2_a_failed_boot_stage_leaves_the_mount_row_done() {
+        let l = corpus_layout("truenas25");
+        let (t, s) = blank_rescue("load-exec-boot-failed", 67_108_864);
+        t.file("/dev/vdb", written_gpt(&l, "vda"));
+        // The boot pool's compatibility= set, which the plan looks for.
+        t.file(
+            "/usr/share/zfs/compatibility.d/grub2",
+            "async_destroy\nempty_bpobj\n",
+        );
+        let o = opts_of(&["--map", "vda=vdb", "--only", "boot", "--commit"]);
+        // This session's partition record, as the partition stage leaves
+        // it: without it the erase gate refuses the disk (audit mut-1).
+        for (path, text) in crate::load::target::prepare(&l, &o, &s).mapping.records {
+            t.file(&path, text);
+        }
+        // The tree as the mount stage leaves it, and a system restored in it.
+        let built = plan::check(&l, &o, &s).built;
+        let mounted = RefCell::new(built.mount_points.clone());
+        let write_mounts = || {
+            let text: String = mounted
+                .borrow()
+                .iter()
+                .enumerate()
+                .map(|(i, p)| format!("{} 35 0:{i} / {p} rw - zfs boot-pool rw\n", 40 + i))
+                .collect();
+            t.file("/proc/self/mountinfo", text);
+        };
+        write_mounts();
+        let marker = crate::other::restored_marker(&l.v);
+        t.file(&format!("/mnt/bko-target/{marker}"), "")
+            .file("/mnt/bko-target/etc/fstab", "")
+            .file("/mnt/bko-target/etc/os-release", "ID=debian\n");
+        let mount_row = || {
+            let (rows, _) = status::rows(&l, &o, &s);
+            let r = rows.into_iter().find(|r| r.0 == Stage::Mount).unwrap();
+            (r.1, r.2)
+        };
+        assert_eq!(mount_row(), (State::Done, String::new()), "the control");
+
+        let bes = |m: &[String]| m.iter().filter(|p| p.contains("/run/bko-be/")).count();
+        let before = bes(&mounted.borrow());
+        assert!(before >= 2, "{mounted:?}");
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            if c.argv.first().is_some_and(|a| a == "chroot") {
+                return Err("this step failed".to_string());
+            }
+            if let Some((_, p)) = c.argv.last().and_then(|a| a.split_once("|| umount ")) {
+                mounted.borrow_mut().retain(|m| m != p.trim_matches('\''));
+                write_mounts();
+            }
+            Ok(Vec::new())
+        };
+        let (code, out, err) = run_with(&l, &o, &s, &[Stage::Boot], &step);
+        assert_eq!(code, EXIT_FAILED, "{out}{err}");
+        assert!(
+            err.contains("bko-holt load: boot: this step failed"),
+            "{err}"
+        );
+        assert_eq!(bes(&mounted.borrow()), 0, "the BEs came off first");
+        assert!(!t.p(&status::boot_marker()).exists());
+
+        let (state, why) = mount_row();
+        assert!(
+            state == State::Done,
+            "after the failed boot stage status asks for the mount stage again: mount {}: {why}",
+            st_word(state)
+        );
+        // (Another disk's boot stage says nothing of these.)
+        let began = status::boot_started_marker();
+        let is = s.read(&began).unwrap();
+        t.file(&began, is.replace(" vdb\n", " vdc\n"));
+        assert_eq!(mount_row().0, State::Partly);
+    }
+
+    /// Audit r2rerun-3: format mounts a btrfs top level at
+    /// `RUN_DIR/btrfs/UUID` and unmounts it only with its last command.  A
+    /// failure or a stop between leaves it mounted, close doesn't take it,
+    /// and Start again's `partition --erase` is refused: the target is in
+    /// use, mounted outside --target.  Tumbleweed, its format stage failing
+    /// at its first `btrfs subvolume create`.
+    #[test]
+    #[ignore = "r2rerun-3: a btrfs top level stays mounted after a format stop"]
+    fn audit_r2rerun3_start_again_after_a_failure_inside_a_btrfs_top() {
+        let l = corpus_layout("tumbleweed");
+        let table = {
+            let mut s = vec![0u8; 512];
+            s[440..444].copy_from_slice(&0xbc00_0001u32.to_le_bytes());
+            for (slot, boot, kind, start, n) in [
+                (0, 0x80, 0x83, 2048, 2_097_152),
+                (1, 0, 0x82, 2_099_200, 4_194_304),
+                (2, 0, 0x83, 6_293_504, 27_260_928),
+            ] {
+                crate::parttable::build::mbr_entry(&mut s, slot, boot, kind, start, n);
+            }
+            s
+        };
+        let top = format!("{RUN_DIR}/btrfs/");
+        for failing in [false, true] {
+            let (t, s) = blank_rescue("load-exec-btrfs-top", 33_554_432);
+            let mounted = Cell::new(false);
+            let fail = Cell::new(failing);
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                let tool = c.argv.first().map(String::as_str);
+                let all = c.argv.join(" ");
+                if tool == Some("sfdisk") {
+                    t.file("/dev/vdb", &table);
+                    for (n, start, size) in [
+                        (1, 2048, 2_097_152),
+                        (2, 2_099_200, 4_194_304),
+                        (3, 6_293_504, 27_260_928),
+                    ] {
+                        let devno = format!("253:{}", 16 + n);
+                        t.partition("vdb", &format!("vdb{n}"), &devno, n, start, size, &[]);
+                    }
+                }
+                mkfs_leaves(&t, &l, c);
+                // The top level mounted, and whatever takes it off again.
+                if tool == Some("mount") && all.contains(&top) {
+                    let at = c.argv.last().unwrap();
+                    t.file(
+                        "/proc/self/mountinfo",
+                        format!("40 35 0:45 / {at} rw - btrfs /dev/vdb3 rw,subvolid=5\n"),
+                    );
+                    mounted.set(true);
+                } else if all.contains("umount") && all.contains(top.trim_end_matches('/')) {
+                    t.file("/proc/self/mountinfo", "");
+                    mounted.set(false);
+                }
+                if fail.get() && all.starts_with("btrfs subvolume create ") {
+                    return Err("this step failed".to_string());
+                }
+                Ok(Vec::new())
+            };
+            let run_it = |a: &[&str], stages: &[Stage]| {
+                let a = [&["--map", "vda=vdb", "--commit"], a].concat();
+                run_with(&l, &opts_of(&a), &s, stages, &step)
+            };
+            let (code, out, err) = run_it(
+                &["--through", "format"],
+                &[Stage::Partition, Stage::Assemble, Stage::Format],
+            );
+            if failing {
+                assert!(
+                    code == EXIT_FAILED && err.contains("format: this step failed"),
+                    "{out}{err}"
+                );
+            } else {
+                assert_eq!(code, EXIT_OK, "{out}{err}");
+                assert!(!mounted.get(), "{out}");
+            }
+            fail.set(false);
+            // Start again: close (bko-rescue's first, when something is
+            // open; its own end is r2rerun-1's matter), then a new
+            // partition stage over the disk.
+            let _ = run_it(&["--only", "close"], &[Stage::Close]);
+            let (code, out, err) = run_it(
+                &["--only", "partition", "--erase", "/dev/vdb"],
+                &[Stage::Partition],
+            );
+            assert_eq!(
+                code, EXIT_OK,
+                "format failed inside the btrfs: {failing}; Start again: {out}{err}"
+            );
+            assert!(!mounted.get(), "{failing}: the top level is still mounted");
+        }
+    }
+
+    /// Assemble run again takes down what an earlier attempt of it opened, the
+    /// last first, but not what was open before that: another run's array, or
+    /// somebody's.  A volume group's labels go, open or not.
+    #[test]
+    fn an_assemble_stage_run_again_leaves_open_what_was() {
+        let l = corpus_layout("debian13-stack");
+        let m = super::super::target::Mapping {
+            pairs: vec![("vda".into(), "vdc".into()), ("vdb".into(), "vdd".into())],
+            ..Default::default()
+        };
+        let built = super::super::commands::build(&l, &opts_of(&[]), &m);
+        let undone = |was: &[&str], open: &[&str]| {
+            let ran = std::cell::RefCell::new(Vec::new());
+            let step =
+                |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys, _: &mut Events<'_>, _: &At| {
+                    let w = c.argv.join(" ");
+                    let what = [
+                        "--stop /dev/md/0",
+                        "--stop /dev/md/1",
+                        "cryptsetup close md1_crypt",
+                        "--activate n host-1-vg",
+                        "wipefs --all --types LVM2_member",
+                    ];
+                    ran.borrow_mut()
+                        .push(what.into_iter().find(|x| w.contains(x)));
+                    Ok(Vec::new())
+                };
+            let was: Vec<String> = was.iter().map(|x| (*x).to_string()).collect();
+            let is_open = |n: &str| open.contains(&n);
+            let never = || false;
+            let ev = &mut Events::none(&never);
+            undo_assemble(&built, &was, &is_open, &step, &Sys::host(), ev, &mut None);
+            ran.into_inner()
+                .into_iter()
+                .map(Option::unwrap)
+                .collect::<Vec<_>>()
+        };
+        let (md0, md1, crypt) = ("/dev/md/0", "/dev/md/1", "/dev/mapper/md1_crypt");
+        let group = ["--activate n host-1-vg", "wipefs --all --types LVM2_member"];
+        let all = [
+            "cryptsetup close md1_crypt",
+            "--stop /dev/md/1",
+            "--stop /dev/md/0",
+        ];
+        assert_eq!(undone(&[], &[md0, md1, crypt]), [&group[..], &all].concat());
+        assert_eq!(undone(&[], &[md1]), [&group[..], &all[1..2]].concat());
+        assert_eq!(
+            undone(&[md1, crypt], &[md0, md1, crypt]),
+            [&group[..], &all[2..]].concat()
+        );
+    }
+
+    /// Audit exec-1 as the VM re-run found it: Tumbleweed's format stage
+    /// stopped just before `btrfs subvolume set-default`, its btrfs top
+    /// level still mounted in RUN_DIR.  Status shows format not done, the
+    /// same `--through format` runs it again, first taking off the top
+    /// level that attempt left mounted (mkfs.btrfs refuses a mounted
+    /// device), and ends done.  A format stage that ended is still skipped
+    /// as done: a legitimate rerun is as before.
+    #[test]
+    fn a_format_stage_run_again_takes_off_what_it_left_mounted() {
+        use crate::sys::FakeRunner;
+        let l = corpus_layout("tumbleweed");
+        let table = {
+            let mut s = vec![0u8; 512];
+            s[440..444].copy_from_slice(&0xbc00_0001u32.to_le_bytes());
+            for (slot, boot, kind, start, n) in [
+                (0, 0x80, 0x83, 2048, 2_097_152),
+                (1, 0, 0x82, 2_099_200, 4_194_304),
+                (2, 0, 0x83, 6_293_504, 27_260_928),
+            ] {
+                crate::parttable::build::mbr_entry(&mut s, slot, boot, kind, start, n);
+            }
+            s
+        };
+        let top = super::super::commands::btrfs_top("bc000000-0000-4000-8000-000000000004");
+        let (t, _) = blank_rescue("load-exec-format-again", 33_554_432);
+        let runner = FakeRunner::default();
+        let calls = runner.calls.clone();
+        let s = Sys::new(t.root(), Box::new(runner), true);
+        let fail = Cell::new(true);
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            let tool = c.argv.first().map(String::as_str);
+            let all = c.argv.join(" ");
+            if tool == Some("sfdisk") {
+                t.file("/dev/vdb", &table);
+                for (n, start, size) in [
+                    (1, 2048, 2_097_152),
+                    (2, 2_099_200, 4_194_304),
+                    (3, 6_293_504, 27_260_928),
+                ] {
+                    let devno = format!("253:{}", 16 + n);
+                    t.partition("vdb", &format!("vdb{n}"), &devno, n, start, size, &[]);
+                }
+            }
+            mkfs_leaves(&t, &l, c);
+            if tool == Some("mount") && all.contains(&top) {
+                t.file(
+                    "/proc/self/mountinfo",
+                    format!("40 35 0:45 / {top} rw - btrfs /dev/vdb3 rw,subvolid=5\n"),
+                );
+            } else if all == format!("umount {top}") {
+                t.file("/proc/self/mountinfo", "");
+            }
+            if fail.get() && all.starts_with("btrfs subvolume set-default ") {
+                return Err("stopped".to_string());
+            }
+            Ok(Vec::new())
+        };
+        let a = opts_of(&["--map", "vda=vdb", "--through", "format", "--commit"]);
+        let stages = [Stage::Partition, Stage::Assemble, Stage::Format];
+        let format_row = || {
+            status::rows(&l, &opts_of(&["--map", "vda=vdb"]), &s)
+                .0
+                .into_iter()
+                .find(|r| r.0 == Stage::Format)
+                .map(|r| (r.1, r.2))
+                .unwrap()
+        };
+        let (code, out, err) = run_with(&l, &a, &s, &stages, &step);
+        assert_eq!(code, EXIT_FAILED, "{out}{err}");
+        let (st, why) = format_row();
+        assert_eq!(st, State::Partly, "{why}");
+        assert!(why.contains("stopped or failed"), "{why}");
+        assert!(t.p(&status::unfinished_marker(Stage::Format)).exists());
+        // The same command again: format runs, after the umount.
+        fail.set(false);
+        let (code, out, err) = run_with(&l, &a, &s, &stages, &step);
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert!(heads(&out).contains(&"# ---- format ----".to_string()), "{out}");
+        assert!(
+            calls.borrow().iter().any(|c| *c == format!("umount {top}")),
+            "{:?}",
+            calls.borrow()
+        );
+        assert!(!t.p(&status::unfinished_marker(Stage::Format)).exists());
+        assert_eq!(format_row().0, State::Done);
+        // Control: once it ended, it's done, and skipped.
+        let n = calls.borrow().len();
+        let (code, out, err) = run_with(&l, &a, &s, &stages, &step);
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert!(
+            heads(&out).contains(&"# ---- format: done already".to_string()),
+            "{out}"
+        );
+        assert!(
+            !calls.borrow()[n..].iter().any(|c| c.starts_with("umount ")),
+            "{:?}",
+            calls.borrow()
+        );
+    }
+
+    /// Audit exec-3, partition half, without --erase (the target was
+    /// blank): the stage stopped between sfdisk and the protective MBR's
+    /// active flag runs again on the same command, in text mode and under
+    /// --json, and isn't refused for the table its own first attempt
+    /// wrote (the erase gate let that one through).  The same command once
+    /// it ended skips it, as before.
+    #[test]
+    fn a_partition_stage_run_again_needs_no_erase_for_its_own_table() {
+        let l = corpus_layout("rocky10-lvm");
+        for json in [false, true] {
+            let (t, s) = blank_rescue("load-exec-pmbr-again", 33_554_432);
+            let mut a = vec!["--map", "vda=vdb", "--through", "partition", "--commit"];
+            if json {
+                a.push("--json");
+            }
+            let a = opts_of(&a);
+            let fail = Cell::new(true);
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                if c.argv.first().is_some_and(|p| p == "sfdisk") {
+                    t.file("/dev/vdb", written_gpt(&l, "vda"));
+                }
+                if c.argv.join(" ").contains("seek=446") {
+                    if fail.get() {
+                        return Err("stopped".to_string());
+                    }
+                    let mut disk = std::fs::read(t.p("/dev/vdb")).unwrap();
+                    disk[446] = 0x80;
+                    t.file("/dev/vdb", disk);
+                }
+                Ok(Vec::new())
+            };
+            let (code, out, err) = run_with(&l, &a, &s, &[Stage::Partition], &step);
+            assert_eq!(code, EXIT_FAILED, "{json}: {out}{err}");
+            fail.set(false);
+            let (code, out, err) = run_with(&l, &a, &s, &[Stage::Partition], &step);
+            assert_eq!(code, EXIT_OK, "{json}: {out}{err}");
+            assert_eq!(std::fs::read(t.p("/dev/vdb")).unwrap()[446], 0x80, "{json}");
+            assert!(!t.p(&status::unfinished_marker(Stage::Partition)).exists());
+            let (code, out, err) = run_with(&l, &a, &s, &[Stage::Partition], &step);
+            assert_eq!(code, EXIT_OK, "{json}: {out}{err}");
+            if !json {
+                assert!(
+                    heads(&out).contains(&"# ---- partition: done already".to_string()),
+                    "{out}"
+                );
+            }
+        }
+    }
+
+    /// Audit exec-3, Batch 6 concern 2: the partition stage stopped part
+    /// way on vdb, then within the session another, used disk came up as
+    /// vdb.  The rerun without --erase writes nothing:
+    /// - with a serial: a disk whose serial differs.  Carrying this
+    ///   layout's table (a clone, or the source's own disk), its partition
+    ///   row reads done: text mode skips it, as before batch 6 (with
+    ///   --through past it, the erase gate refuses the format stage), and
+    ///   --json refuses it (`erase_required`); with another table, both
+    ///   refuse it;
+    /// - with none: a disk that isn't blank and doesn't carry this
+    ///   layout's table is refused.
+    ///
+    /// The same disk with its serial runs again (text and --json), as the
+    /// serial-less one does in the test above.
+    #[test]
+    fn audit_exec3_another_disk_under_the_same_name_is_not_wiped_without_erase() {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        let l = corpus_layout("rocky10-lvm");
+        let other_gpt = {
+            let mut img = vec![0u8; 1 << 20];
+            let spec = GptSpec {
+                disk_guid: "0b0b0b0b-0000-4000-8000-000000000001",
+                parts: vec![(
+                    "0fc63daf-8483-4772-8e79-3d69d8477de4",
+                    "0b0b0b0b-0000-4000-8000-000000000002",
+                    2048,
+                    4095,
+                    0,
+                    "",
+                )],
+            };
+            write_gpt(&mut img, 512, &spec);
+            img
+        };
+        // (serial at the first attempt, serial and disk at the rerun,
+        // whether the rerun runs the stage again, its exit in text mode and
+        // under --json)
+        let refused = (EXIT_PLAN_PROBLEMS, EXIT_PLAN_PROBLEMS);
+        let cases: [(Option<&str>, Option<&str>, Vec<u8>, bool, (u8, u8)); 4] = [
+            (
+                Some("NEW1"),
+                Some("OTHER1"),
+                written_gpt(&l, "vda"),
+                false,
+                (EXIT_OK, EXIT_PLAN_PROBLEMS),
+            ),
+            (
+                Some("NEW1"),
+                Some("OTHER1"),
+                other_gpt.clone(),
+                false,
+                refused,
+            ),
+            (None, None, other_gpt.clone(), false, refused),
+            (
+                Some("NEW1"),
+                Some("NEW1"),
+                Vec::new(),
+                true,
+                (EXIT_OK, EXIT_OK),
+            ),
+        ];
+        for (i, (first, then, disk, goes_on, exits)) in cases.into_iter().enumerate() {
+            for json in [false, true] {
+                let exit = if json { exits.1 } else { exits.0 };
+                let (t, s) = blank_rescue("load-exec-pmbr-other", 33_554_432);
+                if let Some(n) = first {
+                    t.file("/sys/block/vdb/device/serial", format!("{n}\n"));
+                }
+                let mut a = vec!["--map", "vda=vdb", "--through", "partition", "--commit"];
+                if json {
+                    a.push("--json");
+                }
+                let a = opts_of(&a);
+                let fail = Cell::new(true);
+                let ran = RefCell::new(Vec::new());
+                let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                    ran.borrow_mut().push(c.argv.join(" "));
+                    if c.argv.first().is_some_and(|p| p == "sfdisk") {
+                        t.file("/dev/vdb", written_gpt(&l, "vda"));
+                    }
+                    if c.argv.join(" ").contains("seek=446") {
+                        if fail.get() {
+                            return Err("stopped".to_string());
+                        }
+                        let mut disk = std::fs::read(t.p("/dev/vdb")).unwrap();
+                        disk[446] = 0x80;
+                        t.file("/dev/vdb", disk);
+                    }
+                    Ok(Vec::new())
+                };
+                let (code, out, err) = run_with(&l, &a, &s, &[Stage::Partition], &step);
+                assert_eq!(code, EXIT_FAILED, "{i} {json}: {out}{err}");
+                assert!(t.p(&status::unfinished_marker(Stage::Partition)).exists());
+                // Another disk under the same name (or, for the control,
+                // the same one as the stop left it).
+                if !disk.is_empty() {
+                    t.file("/dev/vdb", disk.as_slice());
+                }
+                match then {
+                    Some(n) => {
+                        t.file("/sys/block/vdb/device/serial", format!("{n}\n"));
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(t.p("/sys/block/vdb/device/serial"));
+                    }
+                }
+                fail.set(false);
+                ran.borrow_mut().clear();
+                let before = std::fs::read(t.p("/dev/vdb")).unwrap();
+                let (code, out, err) = run_with(&l, &a, &s, &[Stage::Partition], &step);
+                assert_eq!(code, exit, "{i} {json}: {out}{err}");
+                if goes_on {
+                    assert_eq!(std::fs::read(t.p("/dev/vdb")).unwrap()[446], 0x80);
+                } else {
+                    if exit == EXIT_PLAN_PROBLEMS {
+                        assert!(
+                            format!("{out}{err}").contains("--erase /dev/vdb"),
+                            "{i} {json}: {out}{err}"
+                        );
+                    } else if !json {
+                        assert!(
+                            heads(&out).contains(&"# ---- partition: done already".to_string()),
+                            "{i}: {out}"
+                        );
+                    }
+                    assert!(ran.borrow().is_empty(), "{i} {json}: {:?}", ran.borrow());
+                    assert_eq!(
+                        std::fs::read(t.p("/dev/vdb")).unwrap(),
+                        before,
+                        "{i} {json}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Audit Batch 6 re-check, exec-3 X4 and X5: the same, on the virtio
+    /// disks the VM has, whose serial is the block device's own
+    /// (/sys/block/vdb/serial; virtio-blk has no device/serial).  Reading
+    /// device/serial alone, the mark named every virtio disk `serial=
+    /// wwid=`, and a disk carrying the layout's table passed the "neither
+    /// a serial nor a WWID" rule: an earlier restore's disk swapped in
+    /// was wiped without --erase, under --json too (origin/main refuses
+    /// it: `erase_required`).  Now:
+    /// - virtio serial NEW1, then OTHER1 on a disk with the layout's table
+    ///   and a filesystem: text mode skips partition as done (as before
+    ///   batch 6), --json refuses it; nothing runs;
+    /// - no serial at all, the same disk swapped in: refused in both
+    ///   modes, since it holds a filesystem (no longer only "carries the
+    ///   layout's table");
+    /// - the controls: virtio serial NEW1 again on the disk as the stop
+    ///   left it, and no serial on the disk as the stop left it (the
+    ///   layout's table and nothing on it), run again without --erase.
+    #[test]
+    fn audit_b6_recheck_exec3_virtio_serial_and_a_used_disk_with_the_layouts_table() {
+        let l = corpus_layout("rocky10-lvm");
+        let last = l
+            .disk("vda")
+            .unwrap()
+            .parts
+            .iter()
+            .max_by_key(|p| p.number)
+            .unwrap()
+            .clone();
+        // An earlier restore's disk: the layout's table, and an ext4 on
+        // its last partition, which the kernel shows as vdb3.
+        let used = |t: &Tree| {
+            t.file("/dev/vdb", written_gpt(&l, "vda"));
+            t.partition(
+                "vdb",
+                &format!("vdb{}", last.number),
+                "253:19",
+                last.number,
+                last.start_lba,
+                last.sectors,
+                &[],
+            );
+            t.file(
+                &format!("/dev/vdb{}", last.number),
+                with_uuid(
+                    crate::probe::ext::sample::image(0, 0, 0, "precious"),
+                    1024 + 104,
+                    "1aae4b59-0000-4000-8000-0000000000aa",
+                ),
+            );
+        };
+        // (serial at the first attempt, serial at the rerun, a used disk
+        // swapped in, whether the rerun runs the stage again, its exit in
+        // text mode and under --json)
+        type Case = (
+            Option<&'static str>,
+            Option<&'static str>,
+            bool,
+            bool,
+            (u8, u8),
+        );
+        let cases: [Case; 4] = [
+            (
+                Some("NEW1"),
+                Some("OTHER1"),
+                true,
+                false,
+                (EXIT_OK, EXIT_PLAN_PROBLEMS),
+            ),
+            (
+                None,
+                None,
+                true,
+                false,
+                (EXIT_PLAN_PROBLEMS, EXIT_PLAN_PROBLEMS),
+            ),
+            (Some("NEW1"), Some("NEW1"), false, true, (EXIT_OK, EXIT_OK)),
+            (None, None, false, true, (EXIT_OK, EXIT_OK)),
+        ];
+        for (i, (first, then, swap, goes_on, exits)) in cases.into_iter().enumerate() {
+            for json in [false, true] {
+                let exit = if json { exits.1 } else { exits.0 };
+                let (t, s) = blank_rescue("load-exec-pmbr-virtio", 33_554_432);
+                if let Some(n) = first {
+                    t.file("/sys/block/vdb/serial", format!("{n}\n"));
+                }
+                let mut a = vec!["--map", "vda=vdb", "--through", "partition", "--commit"];
+                if json {
+                    a.push("--json");
+                }
+                let a = opts_of(&a);
+                let fail = Cell::new(true);
+                let ran = RefCell::new(Vec::new());
+                let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                    ran.borrow_mut().push(c.argv.join(" "));
+                    if c.argv.first().is_some_and(|p| p == "sfdisk") {
+                        t.file("/dev/vdb", written_gpt(&l, "vda"));
+                    }
+                    if c.argv.join(" ").contains("seek=446") {
+                        if fail.get() {
+                            return Err("stopped".to_string());
+                        }
+                        let mut disk = std::fs::read(t.p("/dev/vdb")).unwrap();
+                        disk[446] = 0x80;
+                        t.file("/dev/vdb", disk);
+                    }
+                    Ok(Vec::new())
+                };
+                let (code, out, err) = run_with(&l, &a, &s, &[Stage::Partition], &step);
+                assert_eq!(code, EXIT_FAILED, "{i} {json}: {out}{err}");
+                let mark =
+                    std::fs::read_to_string(t.p(&status::unfinished_marker(Stage::Partition)))
+                        .unwrap();
+                // The mark names the virtio serial.
+                let want = format!("serial={} wwid=", first.unwrap_or(""));
+                assert!(mark.contains(&want), "{i} {json}: {mark}");
+                if swap {
+                    used(&t);
+                }
+                match then {
+                    Some(n) => {
+                        t.file("/sys/block/vdb/serial", format!("{n}\n"));
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(t.p("/sys/block/vdb/serial"));
+                    }
+                }
+                fail.set(false);
+                ran.borrow_mut().clear();
+                let before = std::fs::read(t.p("/dev/vdb")).unwrap();
+                let fs_before = std::fs::read(t.p(&format!("/dev/vdb{}", last.number))).ok();
+                let (code, out, err) = run_with(&l, &a, &s, &[Stage::Partition], &step);
+                assert_eq!(code, exit, "{i} {json}: {out}{err}");
+                if goes_on {
+                    assert_eq!(
+                        std::fs::read(t.p("/dev/vdb")).unwrap()[446],
+                        0x80,
+                        "{i} {json}"
+                    );
+                    continue;
+                }
+                if exit == EXIT_PLAN_PROBLEMS {
+                    assert!(
+                        format!("{out}{err}").contains("--erase /dev/vdb"),
+                        "{i} {json}: {out}{err}"
+                    );
+                } else {
+                    assert!(
+                        heads(&out).contains(&"# ---- partition: done already".to_string()),
+                        "{i}: {out}"
+                    );
+                }
+                assert!(ran.borrow().is_empty(), "{i} {json}: {:?}", ran.borrow());
+                assert_eq!(
+                    std::fs::read(t.p("/dev/vdb")).unwrap(),
+                    before,
+                    "{i} {json}"
+                );
+                assert_eq!(
+                    std::fs::read(t.p(&format!("/dev/vdb{}", last.number))).ok(),
+                    fs_before,
+                    "{i} {json}"
+                );
+            }
+        }
+    }
+
+    /// BYTES written into the file of DEV at byte AT, the rest of it kept
+    /// (a sparse file: a disk's far end without writing all of it).
+    fn poke(t: &Tree, dev: &str, at: u64, bytes: &[u8]) {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(t.p(dev))
+            .unwrap();
+        f.seek(SeekFrom::Start(at)).unwrap();
+        f.write_all(bytes).unwrap();
+    }
+
+    /// Bytes no probe takes for a filesystem, a container or a pool: raw
+    /// data, or a plain dm-crypt's ciphertext.
+    fn raw_data() -> Vec<u8> {
+        b"raw data, no signature: precious "
+            .iter()
+            .copied()
+            .cycle()
+            .take(8192)
+            .collect()
+    }
+
+    /// Audit open-findings-A entry 5 (exec-3's clone hole, A35's
+    /// narrowing): the partition stage stopped part way on a disk with no
+    /// serial or WWID, then another disk of the same size came up under its
+    /// name, carrying the layout's table (a clone, an earlier restore's, the
+    /// source's own) and content no probe recognises.  It passed the
+    /// exemption (`as_partition_left_it`: the layout's table, no signature,
+    /// nothing holding it), and the rerun wiped it without --erase, in text
+    /// mode and under --json.  The stage zeroes each partition's first 4
+    /// MiB and last 1 MiB before its sfdisk (`commands::zero_parts`), so a
+    /// disk it left has zeros there: one with data there is refused now.
+    /// Neighbours that still run again without --erase: the disk as the
+    /// stop left it; data elsewhere in a partition (the old content the
+    /// stage leaves); a disk with a serial (today's rule: the mark names
+    /// it).
+    #[test]
+    fn audit_la5_exec3_a_serialless_clone_with_the_layouts_table_is_not_wiped_without_erase() {
+        let l = corpus_layout("rocky10-lvm");
+        let part = |n: u32| {
+            l.disk("vda")
+                .unwrap()
+                .parts
+                .iter()
+                .find(|p| p.number == n)
+                .unwrap()
+                .clone()
+        };
+        let (p2, p3) = (part(2), part(3));
+        let head3 = p3.start_lba * 512 + 4096;
+        let tail2 = (p2.start_lba + p2.sectors) * 512 - 8192;
+        let mid3 = p3.start_lba * 512 + (64 << 20);
+        // (serial, data written after the stop at that byte, whether the
+        // rerun runs the stage again, its exit in text mode and under --json)
+        let refused = (false, (EXIT_PLAN_PROBLEMS, EXIT_PLAN_PROBLEMS));
+        let again = (true, (EXIT_OK, EXIT_OK));
+        type Case = (Option<&'static str>, Option<u64>, (bool, (u8, u8)));
+        let cases: [Case; 5] = [
+            (None, Some(head3), refused),
+            (None, Some(tail2), refused),
+            (None, Some(mid3), again),
+            (None, None, again),
+            (Some("NEW1"), Some(head3), again),
+        ];
+        for (i, (serial, at, (goes_on, exits))) in cases.into_iter().enumerate() {
+            for json in [false, true] {
+                let exit = if json { exits.1 } else { exits.0 };
+                let (t, s) = blank_rescue("load-exec-la5-clone", 33_554_432);
+                if let Some(n) = serial {
+                    t.file("/sys/block/vdb/serial", format!("{n}\n"));
+                }
+                let mut a = vec!["--map", "vda=vdb", "--through", "partition", "--commit"];
+                if json {
+                    a.push("--json");
+                }
+                let a = opts_of(&a);
+                let fail = Cell::new(true);
+                let ran = RefCell::new(Vec::new());
+                let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                    ran.borrow_mut().push(c.argv.join(" "));
+                    if c.argv.first().is_some_and(|p| p == "sfdisk") {
+                        t.file("/dev/vdb", written_gpt(&l, "vda"));
+                    }
+                    if c.argv.join(" ").contains("seek=446") {
+                        if fail.get() {
+                            return Err("stopped".to_string());
+                        }
+                        let mut disk = std::fs::read(t.p("/dev/vdb")).unwrap();
+                        disk[446] = 0x80;
+                        t.file("/dev/vdb", disk);
+                    }
+                    Ok(Vec::new())
+                };
+                let (code, out, err) = run_with(&l, &a, &s, &[Stage::Partition], &step);
+                assert_eq!(code, EXIT_FAILED, "{i} {json}: {out}{err}");
+                assert!(t.p(&status::unfinished_marker(Stage::Partition)).exists());
+                // The clone: the layout's table, as the stop left it, and
+                // data no probe takes for anything.
+                if let Some(at) = at {
+                    t.file("/dev/vdb", written_gpt(&l, "vda"));
+                    poke(&t, "/dev/vdb", at, &raw_data());
+                }
+                fail.set(false);
+                ran.borrow_mut().clear();
+                let (code, out, err) = run_with(&l, &a, &s, &[Stage::Partition], &step);
+                assert_eq!(code, exit, "{i} {json}: {out}{err}");
+                if goes_on {
+                    assert_eq!(
+                        std::fs::read(t.p("/dev/vdb")).unwrap()[446],
+                        0x80,
+                        "{i} {json}"
+                    );
+                    continue;
+                }
+                assert!(
+                    format!("{out}{err}").contains("--erase /dev/vdb"),
+                    "{i} {json}: {out}{err}"
+                );
+                assert!(ran.borrow().is_empty(), "{i} {json}: {:?}", ran.borrow());
+                let at = at.unwrap();
+                let mut kept = vec![0u8; 8192];
+                {
+                    use std::os::unix::fs::FileExt;
+                    let f = std::fs::File::open(t.p("/dev/vdb")).unwrap();
+                    f.read_exact_at(&mut kept, at).unwrap();
+                }
+                assert_eq!(kept, raw_data(), "{i} {json}");
+            }
+        }
+    }
+
+    /// Audit open-findings-A entry 5 (regression fixes, residual 5): the
+    /// partition stage ended on a disk with no serial or WWID, and its
+    /// record names the disk by kernel name and size alone.  Another disk
+    /// of the same size came up under that name, carrying this layout's
+    /// identifiers (its GPT's disk GUID) but not its table, with a
+    /// filesystem of its own: the record matched (`load_wrote`), the gate
+    /// let it through, and `--only partition` wiped it without --erase, in
+    /// text mode and under --json.  The gate now also wants the layout's
+    /// table on such a disk (`partition_done`).  Neighbours: the same disk
+    /// runs the stage again and passes the gate for the stages after it
+    /// with no --erase, as before; a disk with a serial is told by it
+    /// (today's rule).
+    #[test]
+    fn audit_la5_a_serialless_disk_swapped_in_after_the_partition_stage_is_not_wiped_without_erase()
+    {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        let l = corpus_layout("rocky10-lvm");
+        let guid = l
+            .disk("vda")
+            .unwrap()
+            .table
+            .as_ref()
+            .unwrap()
+            .id
+            .clone()
+            .unwrap();
+        // The layout's disk GUID, one partition of its own, and an ext4.
+        let swapped = |t: &Tree| {
+            let mut img = vec![0u8; 1 << 20];
+            let spec = GptSpec {
+                disk_guid: &guid,
+                parts: vec![(
+                    "0fc63daf-8483-4772-8e79-3d69d8477de4",
+                    "0b0b0b0b-0000-4000-8000-000000000002",
+                    2048,
+                    2_099_199,
+                    0,
+                    "",
+                )],
+            };
+            write_gpt(&mut img, 512, &spec);
+            t.file("/dev/vdb", img);
+            t.partition("vdb", "vdb1", "253:17", 1, 2048, 2_097_152, &[]);
+            t.file(
+                "/dev/vdb1",
+                with_uuid(
+                    crate::probe::ext::sample::image(0, 0, 0, "precious"),
+                    1024 + 104,
+                    "0b0b0b0b-0000-4000-8000-0000000000aa",
+                ),
+            );
+        };
+        // (serial at the first run, serial at the rerun, the disk swapped,
+        // whether the rerun runs the stage)
+        let cases: [(Option<&str>, Option<&str>, bool, bool); 4] = [
+            (None, None, true, false),
+            (None, None, false, true),
+            (Some("NEW1"), Some("OTHER1"), true, false),
+            (Some("NEW1"), Some("NEW1"), false, true),
+        ];
+        for (i, (first, then, swap, goes_on)) in cases.into_iter().enumerate() {
+            for json in [false, true] {
+                let (t, s) = blank_rescue("load-exec-la5-swap", 33_554_432);
+                if let Some(n) = first {
+                    t.file("/sys/block/vdb/serial", format!("{n}\n"));
+                }
+                let args = |only: bool| {
+                    let mut a = vec!["--map", "vda=vdb", "--commit"];
+                    a.extend(if only {
+                        ["--only", "partition"]
+                    } else {
+                        ["--through", "partition"]
+                    });
+                    if json {
+                        a.push("--json");
+                    }
+                    opts_of(&a)
+                };
+                let ran = RefCell::new(Vec::new());
+                let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                    ran.borrow_mut().push(c.argv.join(" "));
+                    if c.argv.first().is_some_and(|p| p == "sfdisk") {
+                        let _ = std::fs::remove_dir_all(t.p("/sys/block/vdb/vdb1"));
+                        let _ = std::fs::remove_file(t.p("/dev/vdb1"));
+                        t.file("/dev/vdb", written_gpt(&l, "vda"));
+                    }
+                    if c.argv.join(" ").contains("seek=446") {
+                        let mut disk = std::fs::read(t.p("/dev/vdb")).unwrap();
+                        disk[446] = 0x80;
+                        t.file("/dev/vdb", disk);
+                    }
+                    Ok(Vec::new())
+                };
+                let (code, out, err) = run_with(&l, &args(false), &s, &[Stage::Partition], &step);
+                assert_eq!(code, EXIT_OK, "{i} {json}: {out}{err}");
+                assert!(
+                    t.p(&crate::load::target::table_record("vdb")).exists(),
+                    "{i} {json}"
+                );
+                if swap {
+                    swapped(&t);
+                }
+                match then {
+                    Some(n) => {
+                        t.file("/sys/block/vdb/serial", format!("{n}\n"));
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(t.p("/sys/block/vdb/serial"));
+                    }
+                }
+                // The gate as the stages after partition meet it (under
+                // --json, on every stage): the same disk passes.
+                let o = opts_of(&["--map", "vda=vdb", "--only", "format", "--json"]);
+                let p = crate::load::target::prepare(&l, &o, &s);
+                let gate =
+                    crate::load::target::erase_gate(&p.layout, &o, &p.system, &s, &p.mapping);
+                ran.borrow_mut().clear();
+                let before = std::fs::read(t.p("/dev/vdb")).unwrap();
+                let fs_before = std::fs::read(t.p("/dev/vdb1")).ok();
+                let (code, out, err) = run_with(&l, &args(true), &s, &[Stage::Partition], &step);
+                if goes_on {
+                    assert_eq!(code, EXIT_OK, "{i} {json}: {out}{err}");
+                    assert!(
+                        ran.borrow().iter().any(|c| c.starts_with("sfdisk ")),
+                        "{i} {json}: {:?}",
+                        ran.borrow()
+                    );
+                    assert!(gate.is_empty(), "{i} {json}: {gate:?}");
+                    continue;
+                }
+                assert_eq!(code, EXIT_PLAN_PROBLEMS, "{i} {json}: {out}{err}");
+                assert!(
+                    format!("{out}{err}").contains("--erase /dev/vdb"),
+                    "{i} {json}: {out}{err}"
+                );
+                assert!(ran.borrow().is_empty(), "{i} {json}: {:?}", ran.borrow());
+                assert_eq!(
+                    std::fs::read(t.p("/dev/vdb")).unwrap(),
+                    before,
+                    "{i} {json}"
+                );
+                assert_eq!(
+                    std::fs::read(t.p("/dev/vdb1")).ok(),
+                    fs_before,
+                    "{i} {json}"
+                );
+                assert!(
+                    gate.iter()
+                        .any(|p| p.code == crate::load::codes::ProblemCode::EraseRequired),
+                    "{i} {json}: {gate:?}"
+                );
+            }
+        }
+    }
+
+    /// Review-today P-8 (LA5's residual): a source disk with no partition
+    /// table, its target with no serial or WWID.  The partition stage ended
+    /// and its record names the target by kernel name and size alone; the
+    /// gate's table check (`partition_done`) has nothing to check for such
+    /// a disk, so another disk of that size that came up under the name,
+    /// carrying this layout's identifiers (another of its filesystems' UUID:
+    /// the source's own system disk, an earlier restore's), passed the
+    /// mapping (`is_ours`) and the gate, and `--only partition` wiped it
+    /// without --erase, in text mode and under --json.  Now such a disk must
+    /// hold nothing but the source disk's content (its type and UUID), or
+    /// nothing.  Neighbours that go on without --erase: the disk as the
+    /// stage left it, the disk with the swap format makes there; a disk
+    /// with a serial is told by it (the rule before, unchanged), but not
+    /// wiped where a restore may be on it (`anew::problems`).  A disk
+    /// holding something of no UUID of the layout was refused before
+    /// (`not_blank`), and still is.
+    #[test]
+    fn p8_a_serialless_tableless_disk_swapped_in_after_the_partition_stage_is_not_wiped_without_erase()
+     {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        use crate::probe::misc::sample::swap;
+        const SIZE: usize = 64 << 20;
+        let ours = swap(16, "");
+        let swap_uuid = crate::probe::probe_all(&crate::bytes::MemSource(ours.clone()))[0]
+            .uuid
+            .clone()
+            .unwrap();
+        // rocky10-lvm, and vdb: no table, a swap on the whole disk.
+        let l = {
+            let file = format!(
+                "{}/tests/corpus/rocky10-lvm/src.json",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let mut v = crate::json::parse(&std::fs::read_to_string(file).unwrap()).unwrap();
+            let mut vdb = v.at(&["storage", "disks", "0"]).unwrap().clone();
+            for (k, x) in [
+                ("name", Value::from("vdb")),
+                ("path", Value::from("/dev/vdb")),
+                ("devno", Value::from("252:16")),
+                ("size_bytes", Value::from(SIZE as u64)),
+                ("partition_table", Value::Null),
+                ("partitions", Value::from(Vec::<Value>::new())),
+                ("boot_code", Value::Null),
+                ("links", Value::from(Vec::<Value>::new())),
+            ] {
+                vdb.put(k, x);
+            }
+            vdb.put(
+                "content",
+                crate::json::parse(&format!(
+                    r#"{{"type": "swap", "usage": "other", "uuid": "{swap_uuid}", "label": null, "version": "1", "page_size": 4096, "last_page": 15, "size_bytes": 61440, "bad_pages": 0}}"#
+                ))
+                .unwrap(),
+            );
+            v.at_mut(&["storage", "disks"])
+                .and_then(Value::as_array_mut)
+                .unwrap()
+                .push(vdb);
+            Layout::from_json(v).unwrap()
+        };
+        assert!(l.disk("vdb").is_some_and(|d| d.table.is_none() && d.used));
+        // An ext4 "precious" under UUID U.
+        let ext = |u: &str| {
+            with_uuid(
+                crate::probe::ext::sample::image(0, 0, 0, "precious"),
+                1024 + 104,
+                u,
+            )
+        };
+        // The layout's /boot (vda2) UUID: this layout's identifier.
+        let boot = l
+            .content("vda2")
+            .and_then(|c| c.get_str("uuid"))
+            .unwrap()
+            .to_string();
+        let mut other_swap = swap(16, "");
+        other_swap[1036] ^= 0xff;
+        // What vdc holds at the rerun: the whole disk, or a GPT with this
+        // layout's disk GUID and vdc1 holding the second image.
+        enum Holds {
+            AsLeft,
+            Disk(Vec<u8>),
+            Gpt(Vec<u8>),
+        }
+        // What the rerun does.
+        #[derive(PartialEq, Debug, Clone, Copy)]
+        enum Then {
+            GoesOn,
+            Gate,
+            NotBlank,
+            MayBeRestored,
+        }
+        type Case = (Option<&'static str>, Option<&'static str>, Holds, Then);
+        let cases: Vec<Case> = vec![
+            (None, None, Holds::Disk(ext(&boot)), Then::Gate),
+            (None, None, Holds::Gpt(ext(&boot)), Then::Gate),
+            (None, None, Holds::AsLeft, Then::GoesOn),
+            (None, None, Holds::Disk(ours), Then::GoesOn),
+            (
+                None,
+                None,
+                Holds::Disk(ext("0b0b0b0b-0000-4000-8000-0000000000aa")),
+                Then::NotBlank,
+            ),
+            (None, None, Holds::Disk(other_swap), Then::NotBlank),
+            (
+                Some("NEW1"),
+                Some("OTHER1"),
+                Holds::Disk(ext(&boot)),
+                Then::Gate,
+            ),
+            (
+                Some("NEW1"),
+                Some("NEW1"),
+                Holds::Disk(ext(&boot)),
+                Then::MayBeRestored,
+            ),
+            (Some("NEW1"), Some("NEW1"), Holds::AsLeft, Then::GoesOn),
+        ];
+        let guid = l
+            .disk("vda")
+            .unwrap()
+            .table
+            .as_ref()
+            .unwrap()
+            .id
+            .clone()
+            .unwrap();
+        for (i, (first, then, holds, outcome)) in cases.into_iter().enumerate() {
+            for json in [false, true] {
+                let (t, s) = blank_rescue("load-exec-p8-swap", 33_554_432);
+                t.disk("vdc", "253:32", &vec![0u8; SIZE], 512);
+                if let Some(n) = first {
+                    t.file("/sys/block/vdc/serial", format!("{n}\n"));
+                }
+                let args = |only: bool| {
+                    let mut a = vec!["--map", "vda=vdb", "--map", "vdb=vdc", "--commit"];
+                    a.extend(if only {
+                        ["--only", "partition"]
+                    } else {
+                        ["--through", "partition"]
+                    });
+                    if json {
+                        a.push("--json");
+                    }
+                    opts_of(&a)
+                };
+                let ran = RefCell::new(Vec::new());
+                let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                    ran.borrow_mut().push(c.argv.join(" "));
+                    if c.argv.first().is_some_and(|p| p == "sfdisk") {
+                        t.file("/dev/vdb", written_gpt(&l, "vda"));
+                    }
+                    if c.argv.join(" ").contains("seek=446") {
+                        let mut disk = std::fs::read(t.p("/dev/vdb")).unwrap();
+                        disk[446] = 0x80;
+                        t.file("/dev/vdb", disk);
+                    }
+                    Ok(Vec::new())
+                };
+                let (code, out, err) = run_with(&l, &args(false), &s, &[Stage::Partition], &step);
+                assert_eq!(code, EXIT_OK, "{i} {json}: {out}{err}");
+                let record =
+                    std::fs::read_to_string(t.p(&crate::load::target::table_record("vdc")))
+                        .unwrap_or_default();
+                assert!(record.contains("no table: wiped"), "{i} {json}: {record}");
+                match &holds {
+                    Holds::AsLeft => {}
+                    Holds::Disk(img) => {
+                        let mut disk = vec![0u8; SIZE];
+                        disk[..img.len()].copy_from_slice(img);
+                        t.file("/dev/vdc", disk);
+                    }
+                    Holds::Gpt(img) => {
+                        let mut disk = vec![0u8; SIZE];
+                        let spec = GptSpec {
+                            disk_guid: &guid,
+                            parts: vec![(
+                                "0fc63daf-8483-4772-8e79-3d69d8477de4",
+                                "0b0b0b0b-0000-4000-8000-000000000002",
+                                2048,
+                                SIZE as u64 / 512 - 2048,
+                                0,
+                                "",
+                            )],
+                        };
+                        write_gpt(&mut disk, 512, &spec);
+                        disk[1 << 20..(1 << 20) + img.len()].copy_from_slice(img);
+                        t.file("/dev/vdc", &disk);
+                        t.partition(
+                            "vdc",
+                            "vdc1",
+                            "253:33",
+                            1,
+                            2048,
+                            SIZE as u64 / 512 - 4096,
+                            &disk,
+                        );
+                    }
+                }
+                match then {
+                    Some(n) => {
+                        t.file("/sys/block/vdc/serial", format!("{n}\n"));
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(t.p("/sys/block/vdc/serial"));
+                    }
+                }
+                // The gate as the stages after partition meet it (under
+                // --json, on every stage).
+                let o = opts_of(&[
+                    "--map", "vda=vdb", "--map", "vdb=vdc", "--only", "format", "--json",
+                ]);
+                let p = crate::load::target::prepare(&l, &o, &s);
+                let gate =
+                    crate::load::target::erase_gate(&p.layout, &o, &p.system, &s, &p.mapping);
+                let erase_required = gate.iter().any(|p| {
+                    p.code == crate::load::codes::ProblemCode::EraseRequired
+                        && p.str_field("target") == Some("vdc")
+                });
+                ran.borrow_mut().clear();
+                let before = std::fs::read(t.p("/dev/vdc")).unwrap();
+                let (code, out, err) = run_with(&l, &args(true), &s, &[Stage::Partition], &step);
+                if outcome == Then::GoesOn {
+                    assert_eq!(code, EXIT_OK, "{i} {json}: {out}{err}");
+                    assert!(
+                        ran.borrow().iter().any(|c| c == "wipefs --all /dev/vdc"),
+                        "{i} {json}: {:?}",
+                        ran.borrow()
+                    );
+                    assert!(gate.is_empty(), "{i} {json}: {gate:?}");
+                    continue;
+                }
+                assert_eq!(code, EXIT_PLAN_PROBLEMS, "{i} {json}: {out}{err}");
+                assert!(
+                    format!("{out}{err}").contains("--erase /dev/vdc"),
+                    "{i} {json}: {out}{err}"
+                );
+                // Refused once, and the other disk not for it.
+                assert_eq!(
+                    format!("{out}{err}").matches(" -> /dev/vd").count(),
+                    1,
+                    "{i} {json}: {out}{err}"
+                );
+                assert!(ran.borrow().is_empty(), "{i} {json}: {:?}", ran.borrow());
+                assert_eq!(
+                    std::fs::read(t.p("/dev/vdc")).unwrap(),
+                    before,
+                    "{i} {json}"
+                );
+                assert_eq!(
+                    (
+                        erase_required,
+                        format!("{out}{err}").contains("isn't blank")
+                    ),
+                    (outcome == Then::Gate, outcome == Then::NotBlank),
+                    "{i} {json}: {gate:?} {out}{err}"
+                );
+            }
+        }
+    }
+
+    /// Audit Batch 6 re-check, exec-1 J1: the format stage stopped just
+    /// before `btrfs subvolume set-default` (its last mkfs done), under
+    /// --json and in text mode.  Nothing is open and every filesystem's
+    /// UUID is on its device, so close's row reads done; status's `next`
+    /// was null and `all_done` true under a `format partly` row (text:
+    /// "next: nothing; every stage is done"), and bko-rescue's Try again
+    /// ended Done with nothing restored.  Now `next` is format in both
+    /// modes and `all_done` false.  Once the stage ended, mount (nothing
+    /// restored yet: audit list A, entry 1); once the copy and boot ended
+    /// too, next null, all done (close's row done).
+    #[test]
+    fn audit_b6_recheck_exec1_a_stop_in_format_is_next_with_close_done() {
+        let l = corpus_layout("tumbleweed");
+        let table = {
+            let mut s = vec![0u8; 512];
+            s[440..444].copy_from_slice(&0xbc00_0001u32.to_le_bytes());
+            for (slot, boot, kind, start, n) in [
+                (0, 0x80, 0x83, 2048, 2_097_152),
+                (1, 0, 0x82, 2_099_200, 4_194_304),
+                (2, 0, 0x83, 6_293_504, 27_260_928),
+            ] {
+                crate::parttable::build::mbr_entry(&mut s, slot, boot, kind, start, n);
+            }
+            s
+        };
+        let top = super::super::commands::btrfs_top("bc000000-0000-4000-8000-000000000004");
+        for json in [false, true] {
+            let (t, s) = blank_rescue("load-exec-format-next", 33_554_432);
+            let fail = Cell::new(true);
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                let tool = c.argv.first().map(String::as_str);
+                let all = c.argv.join(" ");
+                if tool == Some("sfdisk") {
+                    t.file("/dev/vdb", &table);
+                    for (n, start, size) in [
+                        (1, 2048, 2_097_152),
+                        (2, 2_099_200, 4_194_304),
+                        (3, 6_293_504, 27_260_928),
+                    ] {
+                        let devno = format!("253:{}", 16 + n);
+                        t.partition("vdb", &format!("vdb{n}"), &devno, n, start, size, &[]);
+                    }
+                }
+                mkfs_leaves(&t, &l, c);
+                if tool == Some("mount") && all.contains(&top) {
+                    t.file(
+                        "/proc/self/mountinfo",
+                        format!("40 35 0:45 / {top} rw - btrfs /dev/vdb3 rw,subvolid=5\n"),
+                    );
+                } else if all == format!("umount {top}") {
+                    t.file("/proc/self/mountinfo", "");
+                }
+                if fail.get() && all.starts_with("btrfs subvolume set-default ") {
+                    return Err("stopped".to_string());
+                }
+                Ok(Vec::new())
+            };
+            let mut a = vec!["--map", "vda=vdb", "--through", "format", "--commit"];
+            if json {
+                a.push("--json");
+            }
+            let a = opts_of(&a);
+            let stages = [Stage::Partition, Stage::Assemble, Stage::Format];
+            let (code, out, err) = run_with(&l, &a, &s, &stages, &step);
+            assert_ne!(code, EXIT_OK, "{json}: {out}{err}");
+            assert!(
+                t.p(&status::unfinished_marker(Stage::Format)).exists(),
+                "{json}"
+            );
+            // Status, as bko-rescue's Try again reads it, and as text.
+            let st = || {
+                let (code, text, err) = status::run(&l, &opts_of(&["--map", "vda=vdb"]), &s);
+                assert_eq!(code, EXIT_OK, "{text}{err}");
+                let (code, doc, err) =
+                    status::json_run(&l, &opts_of(&["--map", "vda=vdb", "--json"]), &s);
+                assert_eq!(code, EXIT_OK, "{doc}{err}");
+                (text, crate::json::parse(&doc).unwrap())
+            };
+            let (text, v) = st();
+            let row = |v: &crate::json::Value, name: &str| {
+                v.arr_at(&["stages"])
+                    .iter()
+                    .find(|x| x.get_str("name") == Some(name))
+                    .and_then(|x| x.get_str("state").map(str::to_string))
+            };
+            // The J1 shape: format partly, close done.
+            assert_eq!(
+                row(&v, "format").as_deref(),
+                Some("partly"),
+                "{json}: {text}"
+            );
+            assert_eq!(row(&v, "close").as_deref(), Some("done"), "{json}: {text}");
+            assert!(text.contains("\nnext: format\n"), "{json}: {text}");
+            assert_eq!(v.get_str("next"), Some("format"), "{json}: {text}");
+            assert_eq!(v.get_bool("all_done"), Some(false), "{json}: {text}");
+            // Run again (Try again's --only format, or the same --through):
+            // the stage ends.  This session's partition stage wrote the
+            // disk and nothing has been mounted, restored or booted since
+            // (a lone `--through format`), so status names mount next, not
+            // "nothing" (audit list A, entry 1; this test read "nothing",
+            // null and true here before that fix).
+            fail.set(false);
+            let mut a2 = vec!["--map", "vda=vdb", "--only", "format", "--commit"];
+            if json {
+                a2.push("--json");
+            }
+            let (code, out, err) = run_with(&l, &opts_of(&a2), &s, &[Stage::Format], &step);
+            assert_eq!(code, EXIT_OK, "{json}: {out}{err}");
+            assert!(
+                !t.p(&status::unfinished_marker(Stage::Format)).exists(),
+                "{json}"
+            );
+            let (text, v) = st();
+            assert_eq!(row(&v, "format").as_deref(), Some("done"), "{json}: {text}");
+            assert!(text.contains("\nnext: mount\n"), "{json}: {text}");
+            assert_eq!(v.get_str("next"), Some("mount"), "{json}: {text}");
+            assert_eq!(v.get_bool("all_done"), Some(false), "{json}: {text}");
+            // Once this session's copy and boot stage ended (their marks,
+            // as the stages after it leave them, closed again): as before,
+            // "nothing", null and all done.
+            let lay_mark = status::restore_mark_text(
+                &l,
+                &crate::load::target::prepare(&l, &opts_of(&["--map", "vda=vdb"]), &s).mapping,
+            );
+            t.file(&status::restore_started_marker(), lay_mark.as_str())
+                .file(&status::restore_done_marker(), lay_mark.as_str())
+                .file(&status::boot_started_marker(), lay_mark.as_str())
+                .file(&status::boot_marker(), "");
+            let (text, v) = st();
+            assert!(
+                text.contains("\nnext: nothing; every stage is done\n"),
+                "{json}: {text}"
+            );
+            assert_eq!(
+                v.get("next"),
+                Some(&crate::json::Value::Null),
+                "{json}: {text}"
+            );
+            assert_eq!(v.get_bool("all_done"), Some(true), "{json}: {text}");
+            // Audit review P-1: format over the finished copy (a boot
+            // stage that failed, then `--only format`).  Under --json it is
+            // refused (J19's remake_after_restore) and nothing changes.
+            // In text mode it runs, and the copy it made anew over is no
+            // longer complete: restore.done goes, so Go on's stages hold
+            // the copy again (status skips it while restore.done is there).
+            std::fs::remove_file(t.p(&status::boot_marker())).unwrap();
+            let (code, out, err) = run_with(&l, &opts_of(&a2), &s, &[Stage::Format], &step);
+            if json {
+                assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}{err}");
+                assert!(t.p(&status::restore_done_marker()).exists());
+                assert_eq!(
+                    st().1.at(&["resume", "stages"]).unwrap().compact(),
+                    r#"["mount","boot","close"]"#
+                );
+            } else {
+                assert_eq!(code, EXIT_OK, "{out}{err}");
+                assert!(!t.p(&status::restore_done_marker()).exists());
+                assert_eq!(
+                    st().1.at(&["resume", "stages"]).unwrap().compact(),
+                    r#"["mount","restore","boot","close"]"#
+                );
+            }
+        }
+    }
+    // ---- restore fidelity: what a mutation run found no test held ----------
+
+    /// `run_cmd_json` on C against SYS, no events.
+    fn json_step(c: &Cmd, sys: &Sys) -> Result<Vec<String>, StepFail> {
+        let never = || false;
+        let at = At {
+            stage: Stage::Restore,
+            n: 1,
+            part: None,
+        };
+        run_cmd_json(c, &mut None, sys, &mut Events::none(&never), &at)
+    }
+
+    /// A stop interrupted the archiver: the step is stopped even when the
+    /// archiver takes the SIGINT and exits 0, as its copy is not whole (a
+    /// success here would go on to the complete mark).
+    #[test]
+    fn an_interrupted_archiver_that_exits_0_is_still_stopped() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = Tree::new("load-exec-sigint-exit0");
+        t.file(
+            "/fake-rustic",
+            "#!/bin/sh\ntrap 'exit 0' INT\necho '{\"message_type\":\"status\",\"seconds_elapsed\":1,\"total_bytes\":300,\"bytes_done\":100,\"error_count\":0}'\ni=0; while [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done\nexit 7\n",
+        );
+        std::fs::set_permissions(t.p("/fake-rustic"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let fake = t.p("/fake-rustic").to_string_lossy().into_owned();
+        let c = Cmd::new(&[fake.as_str()]).archiver();
+        let asked = |evs: &[Value]| {
+            evs.iter()
+                .any(|e| e.get_str("event") == Some("progress"))
+        };
+        let (r, _, log) = stream(&t, &c, &asked);
+        let f = r.expect_err(&log);
+        assert!(f.stopped && f.facts.status == Some(0), "{f:?}: {log}");
+    }
+
+    /// Under --json too (bko-rescue's way) a read-back that finds what was
+    /// made unlike the source's fails its step.
+    #[test]
+    fn a_failed_read_back_fails_under_json() {
+        use crate::sys::FakeRunner;
+        let t = Tree::new("load-exec-json-readback");
+        let img = crate::probe::ext::sample::image(0x0004, 0x0002 | 0x0040, 0x0001, "root");
+        t.file("/dev/vdb1", &img);
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let src = crate::probe::probe_all(&crate::bytes::MemSource(img))
+            .remove(0)
+            .to_json();
+        let c = Cmd::read_back("/dev/vdb1", &src);
+        assert_eq!(json_step(&c, &s), Ok(Vec::new()));
+        t.file(
+            "/dev/vdb1",
+            crate::probe::ext::sample::image(0x0004 | 0x1000, 0x0002 | 0x0040, 0x0001, "root"),
+        );
+        let f = json_step(&c, &s).expect_err("orphan_file, which the source's had not");
+        assert!(f.text.contains("orphan_file"), "{f:?}");
+    }
+
+    /// Under --json too a private file a step writes into the restored
+    /// system is 0600, as the source kept it.
+    #[test]
+    fn a_private_write_under_json_is_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = Tree::new("load-exec-json-private");
+        let f = t.p("/etc/lilo.conf.bko-holt");
+        let c = Cmd::write_file(&f.to_string_lossy(), "password=secret\n".to_string()).private();
+        assert_eq!(json_step(&c, &Sys::host()), Ok(Vec::new()));
+        assert_eq!(
+            std::fs::metadata(&f).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+    }
+
+    /// --commit with --sysroot is refused before any step: the checks would
+    /// read the tree under --sysroot while the steps wrote the running
+    /// system's disks.
+    #[test]
+    fn a_commit_with_a_sysroot_runs_nothing() {
+        let (_t, s, l) = restored("load-exec-sysroot", "/usr/sbin/rustic-bko");
+        let lay = layout_of(&l);
+        let a = opts_of(&[
+            "--map", "vda=vdb", "--only", "assemble", "--commit", "--sysroot", "/tmp",
+        ]);
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            panic!("ran: {}", c.shell());
+        };
+        let (code, _, err) = run_with(&lay, &a, &s, &[Stage::Assemble], &step);
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        assert!(err.contains("--commit can't write with --sysroot"), "{err}");
+    }
+
+    /// A stage whose commands all passed but whose read-back shows it only
+    /// partly done fails: here mount, with /boot still not mounted, which a
+    /// restore after it would fill on the root filesystem instead.
+    #[test]
+    fn a_stage_left_partly_done_fails() {
+        let (t, s, l) = restored("load-exec-partly", "/usr/sbin/rustic-bko");
+        t.file(
+            "/proc/self/mountinfo",
+            "36 35 253:19 / /mnt/bko-target rw,relatime - btrfs /dev/vdb3 rw\n",
+        );
+        let lay = layout_of(&l);
+        let a = opts_of(&["--map", "vda=vdb", "--only", "mount", "--commit"]);
+        let fine = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Ok(Vec::new());
+        let (code, out, err) = run_with(&lay, &a, &s, &[Stage::Mount], &fine);
+        assert_eq!(code, EXIT_FAILED, "{out}{err}");
+        assert!(
+            err.contains("mount ran, but the disks don't show it done: partly done"),
+            "{err}"
+        );
+    }
+
+    /// Close syncs and checks the file systems before its first command:
+    /// umount reports no writeback error, so one the kernel made read-only
+    /// after a lost write stops it there, the tree still mounted.
+    #[test]
+    fn close_checks_the_file_systems_before_it_unmounts() {
+        let (t, s, l) = restored("load-exec-close-settle", "/usr/sbin/rustic-bko");
+        let info = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+        t.file(
+            "/proc/self/mountinfo",
+            info.replace("btrfs /dev/vdb3 rw", "btrfs /dev/vdb3 ro"),
+        );
+        let lay = layout_of(&l);
+        let a = opts_of(&["--map", "vda=vdb", "--only", "close", "--commit"]);
+        let ran = Cell::new(0);
+        let step = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            ran.set(ran.get() + 1);
+            Ok(Vec::new())
+        };
+        let (code, _, err) = run_with(&lay, &a, &s, &[Stage::Close], &step);
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        assert!(err.contains("the kernel made it read-only"), "{err}");
+        assert_eq!(ran.get(), 0, "{err}");
+    }
+
+    /// Assemble and restore forget that boot's key steps ran: new
+    /// containers, or new key files in the tree, need their keyslots again,
+    /// or the restored system can't unlock them.
+    #[test]
+    fn assemble_and_restore_forget_the_key_steps() {
+        let (t, s, l) = restored("load-exec-keys-forgotten", "/usr/sbin/rustic-bko");
+        t.file("/usr/sbin/rustic-bko", "");
+        let lay = layout_of(&l);
+        let fine = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Ok(Vec::new());
+        for (name, stage) in [("assemble", Stage::Assemble), ("restore", Stage::Restore)] {
+            let m = crate::load::target::prepare(&lay, &opts_of(&["--map", "vda=vdb"]), &s).mapping;
+            t.file(
+                &status::keys_done_marker(),
+                status::restore_mark_text(&lay, &m),
+            );
+            let a = opts_of(&[
+                "--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", "--only", name,
+                "--commit",
+            ]);
+            assert!(status::keys_done_here(&lay, &m, &s), "{name}");
+            let (code, out, err) = run_with(&lay, &a, &s, &[stage], &fine);
+            assert_eq!(code, EXIT_OK, "{name}: {out}{err}");
+            assert!(!t.p(&status::keys_done_marker()).exists(), "{name}");
+        }
+    }
+
+    /// A restore forgets the copies a boot stage that didn't end kept in
+    /// RUN_DIR (LVM's devices file, audit cmds2-5): they are an earlier
+    /// tree's, maybe another layout's, and the next boot stage keeps only
+    /// what isn't kept.  Assemble leaves them (the tree is the same).
+    #[test]
+    fn restore_forgets_the_boot_stages_kept_copies() {
+        let (t, s, l) = restored("load-exec-boot-copies", "/usr/sbin/rustic-bko");
+        t.file("/usr/sbin/rustic-bko", "");
+        let lay = layout_of(&l);
+        let fine = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Ok(Vec::new());
+        let kept: Vec<String> = kept::groups().into_iter().flat_map(|k| k.1).collect();
+        let dir = format!("{RUN_DIR}/lvm-devices");
+        for (name, stage, gone) in [
+            ("assemble", Stage::Assemble, false),
+            ("restore", Stage::Restore, true),
+        ] {
+            for k in &kept {
+                if k.starts_with(&dir) && !k.contains(".parent") {
+                    t.file(&format!("{k}/system.devices"), "IDTYPE=devname IDNAME=/dev/vdb3\n");
+                } else {
+                    t.file(k, "");
+                }
+            }
+            let a = opts_of(&[
+                "--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", "--only", name,
+                "--commit",
+            ]);
+            let (code, out, err) = run_with(&lay, &a, &s, &[stage], &fine);
+            assert_eq!(code, EXIT_OK, "{name}: {out}{err}");
+            for k in &kept {
+                assert_eq!(t.p(k).exists(), !gone, "{name}: {k}");
+            }
+        }
+    }
+
+    const KEPT_FOR: &str = "/run/bko-holt/kept.for";
+    const DEVICES: &str = "/mnt/bko-target/etc/lvm/devices/system.devices";
+
+    /// The fixture of the leftovers' tests: `restored` with what the boot
+    /// stage of `sample::bios_mbr` runs, and the layouts of two restores
+    /// onto the same disk, A and B.
+    fn two_restores(name: &str) -> (Tree, Sys, Layout, Layout) {
+        let (t, s, l) = restored(name, "/usr/sbin/rustic-bko");
+        for p in ["rustic-bko", "grub-install", "update-grub", "update-initramfs"] {
+            t.file(&format!("/usr/sbin/{p}"), "");
+        }
+        t.bko_holt();
+        let b = l.replace(r#""hostname": "deb13""#, r#""hostname": "other""#);
+        assert_ne!(l, b);
+        (t, s, layout_of(&l), layout_of(&b))
+    }
+
+    /// The boot stage of LAY, for real where a script is about the kept LVM
+    /// devices file (T's paths for `RUN_DIR` and the target); as the chroot's
+    /// binds begin, LVM there names the rescue system's disks, and AT_BIND
+    /// is asked what becomes of the stage.
+    fn boot_with_lvm(
+        t: &Tree,
+        s: &Sys,
+        lay: &Layout,
+        at_bind: &dyn Fn() -> Result<Vec<String>, String>,
+    ) -> (u8, String, String) {
+        let real = |p: &str| t.p(p).to_string_lossy().into_owned();
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            let last = c.argv.last().map_or("", String::as_str);
+            if c.argv.first().is_some_and(|p| p == "mount") && last.ends_with("/dev") {
+                let f = t.p("/mnt/bko-target/etc/lvm/devices/system.devices");
+                if f.exists() {
+                    std::fs::write(f, "the rescue system's").unwrap();
+                }
+                return at_bind();
+            }
+            if !last.contains("lvm-devices") {
+                return Ok(Vec::new());
+            }
+            let script = last
+                .replace(RUN_DIR, &real(RUN_DIR))
+                .replace("/mnt/bko-target", &real("/mnt/bko-target"));
+            let o = Command::new("sh").args(["-c", &script]).output().unwrap();
+            if o.status.success() {
+                Ok(Vec::new())
+            } else {
+                Err(String::from_utf8_lossy(&o.stderr).into_owned())
+            }
+        };
+        let o = opts_of(&["--map", "vda=vdb", "--only", "boot", "--commit"]);
+        run_with(lay, &o, s, &[Stage::Boot], &step)
+    }
+
+    /// A's boot stage stops with LVM's devices file kept; then, in the same
+    /// rescue session, B's runs alone: B's tree keeps its own file, or its
+    /// having none, and what was A's is said to be gone.
+    #[test]
+    fn a_boot_stage_never_puts_back_another_restores_lvm_devices_file() {
+        for (name, has) in [("file", 2), ("lvm-only", 1), ("nothing", 0)] {
+            let (t, s, a, b) = two_restores(&format!("load-exec-lvm-{name}"));
+            let lvm = "/mnt/bko-target/etc/lvm";
+            let file = format!("{lvm}/devices/system.devices");
+            t.file(&file, "A's");
+            let stop = || Err("stopped".to_string());
+            let (code, _, err) = boot_with_lvm(&t, &s, &a, &stop);
+            assert_eq!(code, EXIT_FAILED, "{err}");
+            std::fs::remove_dir_all(t.p(lvm)).unwrap();
+            match has {
+                2 => _ = t.file(&file, "B's"),
+                1 => _ = t.file(&format!("{lvm}/lvm.conf"), ""),
+                _ => {}
+            }
+            let (code, out, err) = boot_with_lvm(&t, &s, &b, &|| Ok(Vec::new()));
+            let now = s.read(&file);
+            assert_eq!(
+                (now.as_deref(), code),
+                ((has == 2).then_some("B's"), EXIT_OK),
+                "{name}: {out}{err}"
+            );
+            assert_eq!(t.p(&format!("{lvm}/devices")).exists(), has == 2, "{name}");
+            let said = err.lines().filter(|l| l.contains("discarded")).collect::<Vec<_>>();
+            assert!(
+                said.len() == 1
+                    && said[0].contains("layout deb13")
+                    && said[0].contains("LVM's devices file"),
+                "{name}: {err}"
+            );
+        }
+    }
+
+    /// The same restore's boot stage run again after a stop has its own.
+    #[test]
+    fn a_boot_stage_run_again_puts_back_its_own_lvm_devices_file() {
+        let (t, s, a, _) = two_restores("load-exec-lvm-same");
+        let file = "/mnt/bko-target/etc/lvm/devices/system.devices";
+        t.file(file, "A's");
+        for _ in 0..2 {
+            let (code, _, err) = boot_with_lvm(&t, &s, &a, &|| Err("stopped".into()));
+            assert_eq!(code, EXIT_FAILED, "{err}");
+            assert_eq!(s.read(file).as_deref(), Some("the rescue system's"));
+        }
+        let (code, out, err) = boot_with_lvm(&t, &s, &a, &|| Ok(Vec::new()));
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert_eq!(s.read(file).as_deref(), Some("A's"));
+        assert!(!err.contains("discarded"), "{err}");
+    }
+
+    /// Everything else kept so: after A's boot stage, whether it ended or
+    /// stopped, B's finds none of it; A's own run again finds it all.
+    #[test]
+    fn a_boot_stage_finds_only_its_own_restores_kept_files() {
+        let kept = [
+            "atimes.before.gz",
+            "atimes.before.dev.gz",
+            "atimes.before.run.gz",
+            "grub-meta",
+            "easyos-wkgdir-times",
+            "easyos-xloaded-times",
+            "slackware-initrd",
+            "slackware-initrd.new",
+            "fallback-is-grub",
+        ]
+        .map(|f| format!("{RUN_DIR}/{f}"));
+        let boot = |t: &Tree, s: &Sys, lay: &Layout, stops: bool| {
+            let found = RefCell::new(None);
+            let step = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                let there = || kept.iter().filter(|f| t.p(f).exists()).count();
+                found.borrow_mut().get_or_insert_with(there);
+                for f in &kept {
+                    t.file(f, "x");
+                }
+                if stops { Err("stopped".into()) } else { Ok(Vec::new()) }
+            };
+            let o = opts_of(&["--map", "vda=vdb", "--only", "boot", "--commit"]);
+            let (code, out, err) = run_with(lay, &o, s, &[Stage::Boot], &step);
+            assert_eq!(code == EXIT_OK, !stops, "{out}{err}");
+            found.into_inner().unwrap()
+        };
+        for stops in [false, true] {
+            let (t, s, a, b) = two_restores(&format!("load-exec-kept-{stops}"));
+            assert_eq!(boot(&t, &s, &a, stops), 0);
+            assert_eq!(boot(&t, &s, &a, stops), kept.len(), "{stops}: A again");
+            assert_eq!(boot(&t, &s, &b, stops), 0, "{stops}: B after A");
+            assert_eq!(boot(&t, &s, &b, stops), kept.len(), "{stops}: B again");
+        }
+    }
+
+    /// What the fallback loader was goes too once a stage with --removable,
+    /// which writes one, has ended.
+    #[test]
+    fn a_boot_stage_with_removable_forgets_the_old_fallback() {
+        let (t, s, a, _) = two_restores("load-exec-kept-removable");
+        let is_grub = kept::fallback_is_grub();
+        let boot = |extra: &[&str], stops: bool| {
+            let o = [&["--map", "vda=vdb", "--only", "boot", "--commit"][..], extra].concat();
+            let step = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                t.file(&is_grub, "");
+                if stops { Err("stopped".into()) } else { Ok(Vec::new()) }
+            };
+            let (code, out, err) = run_with(&a, &opts_of(&o), &s, &[Stage::Boot], &step);
+            assert_eq!(code == EXIT_OK, !stops, "{out}{err}");
+            t.p(&is_grub).exists()
+        };
+        assert!(boot(&[], false));
+        assert!(boot(&["--removable"], true));
+        assert!(!boot(&["--removable"], false));
+    }
+
+    /// The discard under --json: one warning, of the stage's first command;
+    /// atimes alone, which every boot stage leaves, are only noted.
+    #[test]
+    fn what_is_discarded_is_a_warning_event_where_it_matters() {
+        let (t, s, a, b) = two_restores("load-exec-kept-events");
+        let never = || false;
+        let boot = |lay: &Layout| {
+            let a = [
+                "--map", "vda=vdb", "--erase", "/dev/vdb", "--only", "boot", "--commit", "--json",
+            ];
+            let fine: Step<'_> = &|_, _, _, _, _| Ok(Vec::new());
+            let (code, evs, err) = events_with(lay, &a, &s, &[Stage::Boot], fine, &never);
+            assert_eq!(code, EXIT_OK, "{err}{evs:?}");
+            assert_order(&evs);
+            let w = of_kind(&evs, "warning");
+            w.iter().map(|w| w.get_str("text").unwrap().to_string()).collect::<Vec<_>>()
+        };
+        let put = |files: &[&str]| {
+            for f in files {
+                t.file(&format!("{RUN_DIR}/{f}"), "x");
+            }
+        };
+        assert!(boot(&a).is_empty());
+        put(&["grub-meta", "atimes.before.gz"]);
+        let said = boot(&b);
+        assert!(
+            said.len() == 1
+                && said[0].contains("another restore (layout deb13 ")
+                && said[0].contains(", target vda vdb, tree /mnt/bko-target)")
+                && said[0].contains("the metadata of GRUB's files, the files' atimes; if"),
+            "{said:?}"
+        );
+        assert_eq!(boot(&a).len(), 1, "its own were discarded");
+        // Slackware's half-made copy: nothing was changed yet, or all is back.
+        put(&["atimes.before.gz", "slackware-initrd.new/etc.time"]);
+        assert!(boot(&b).is_empty());
+        assert!(!t.p(&format!("{RUN_DIR}/atimes.before.gz")).exists());
+        // An older bko-holt's, which say nothing.
+        std::fs::remove_file(t.p(KEPT_FOR)).unwrap();
+        put(&["lvm-devices.parent"]);
+        let said = boot(&a);
+        assert!(said.len() == 1 && said[0].contains("can't be told"), "{said:?}");
+    }
+
+    /// A committed run of STAGE of LAY, its commands run by STEP.
+    fn stage_with(
+        s: &Sys,
+        lay: &Layout,
+        stage: Stage,
+        step: &dyn Fn(&Cmd, &mut Option<std::fs::File>, &Sys) -> Result<Vec<String>, String>,
+    ) -> (u8, String, String) {
+        let o = opts_of(&[
+            "--map", "vda=vdb", "--erase", "/dev/vdb", "--repo", "/srv/r", "--password-file",
+            "/k/pw", "--only", stage.name(), "--commit",
+        ]);
+        run_with(lay, &o, s, &[stage], &step)
+    }
+
+    /// `two_restores`, and A's boot stage stopped with LVM's devices file
+    /// kept: the tree's own names the rescue system's disks.
+    fn stopped_with_lvm(name: &str) -> (Tree, Sys, Layout, Layout) {
+        let (t, s, a, b) = two_restores(name);
+        t.file(DEVICES, "A's");
+        let (code, _, err) = boot_with_lvm(&t, &s, &a, &|| Err("stopped".into()));
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        assert_eq!(s.read(DEVICES).as_deref(), Some("the rescue system's"));
+        (t, s, a, b)
+    }
+
+    /// A's boot stage to its end: what the devices file says then, and the
+    /// lines about what was kept.
+    fn boot_to_its_end(t: &Tree, s: &Sys, lay: &Layout) -> (String, Vec<String>) {
+        let (code, out, err) = boot_with_lvm(t, s, lay, &|| Ok(Vec::new()));
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        let of = |l: &&str| l.contains("warning:");
+        let said = err.lines().filter(of).map(str::to_string).collect();
+        (s.read(DEVICES).unwrap_or_default(), said)
+    }
+
+    /// A partition, format or restore stage that fails before it changed
+    /// anything (a wrong password, a disk that is busy) costs the boot stage
+    /// nothing that it had kept.
+    #[test]
+    fn a_stage_that_changed_nothing_loses_nothing_kept() {
+        for stage in [Stage::Partition, Stage::Format, Stage::Restore] {
+            let name = stage.name();
+            let (t, s, a, _) = stopped_with_lvm(&format!("load-exec-kept-nothing-{name}"));
+            let ran = Cell::new(false);
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                if stage == Stage::Restore && !c.archiver {
+                    return Ok(Vec::new());
+                }
+                ran.set(true);
+                Err("it failed".into())
+            };
+            let (code, out, err) = stage_with(&s, &a, stage, &step);
+            assert!(code == EXIT_FAILED && ran.get(), "{name}: {out}{err}");
+            let (now, said) = boot_to_its_end(&t, &s, &a);
+            assert_eq!(now, "A's", "{name}: {said:?}");
+            assert_eq!(said, Vec::<String>::new(), "{name}");
+        }
+    }
+
+    /// A restore that wrote part of the tree, or was killed as it did, hasn't
+    /// put the devices file back for sure: the one kept is still good.
+    #[test]
+    fn a_restore_part_way_loses_nothing_kept() {
+        let (t, s, a, _) = stopped_with_lvm("load-exec-kept-part-restore");
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            if !c.archiver {
+                return Ok(Vec::new());
+            }
+            t.file("/mnt/bko-target/etc/hostname", "a");
+            Err("the repository went away".into())
+        };
+        let (code, _, err) = stage_with(&s, &a, Stage::Restore, &step);
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        assert_eq!(boot_to_its_end(&t, &s, &a), ("A's".into(), Vec::new()));
+    }
+
+    /// A partition or format stage that changed something and failed, or was
+    /// killed whatever it had done: nothing tells whose the tree is, so what
+    /// was kept is used, and that is said.
+    #[test]
+    fn a_stage_part_way_leaves_what_was_kept_and_a_warning() {
+        for (stage, killed) in [
+            (Stage::Partition, false),
+            (Stage::Partition, true),
+            (Stage::Format, false),
+            (Stage::Format, true),
+        ] {
+            let name = format!("{}-{killed}", stage.name());
+            let (t, s, a, _) = stopped_with_lvm(&format!("load-exec-kept-part-{name}"));
+            let mark = RefCell::new(None);
+            let step = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                *mark.borrow_mut() = Some(s.read(KEPT_FOR).unwrap_or_default());
+                if !killed {
+                    // The boot partition is another file system.
+                    let mut img = crate::probe::ext::sample::image(0, 0, 0, "");
+                    img[1024 + 120] ^= 1;
+                    t.file("/dev/vdb1", img);
+                }
+                Err("it failed".into())
+            };
+            let (code, _, err) = stage_with(&s, &a, stage, &step);
+            assert_eq!(code, EXIT_FAILED, "{name}: {err}");
+            if killed {
+                t.file(KEPT_FOR, mark.take().unwrap());
+            }
+            let (now, said) = boot_to_its_end(&t, &s, &a);
+            assert_eq!(now, "A's", "{name}: {said:?}");
+            assert!(
+                said.len() == 1
+                    && said[0].contains(&format!("a {} stage began", stage.name()))
+                    && said[0].contains("LVM's devices file"),
+                "{name}: {said:?}"
+            );
+            // Its end shows that the tree is the one they were of.
+            t.file(&format!("{RUN_DIR}/atimes.before.gz"), "x");
+            assert!(!s.read(KEPT_FOR).unwrap().contains("since"), "{name}");
+        }
+    }
+
+    /// The mark of a stage that began goes too where nothing is kept any
+    /// more: what is kept next is of the tree that is there.
+    #[test]
+    fn a_stage_that_began_counts_only_for_what_was_kept_then() {
+        let (t, s, a, _) = stopped_with_lvm("load-exec-kept-since");
+        let was = s.read(KEPT_FOR).unwrap();
+        t.file(KEPT_FOR, was.replace("end\n", "since format\nend\n"));
+        std::fs::remove_file(t.p(&format!("{RUN_DIR}/lvm-devices.parent"))).unwrap();
+        std::fs::remove_dir_all(t.p(&format!("{RUN_DIR}/lvm-devices"))).unwrap();
+        for _ in 0..2 {
+            let (code, _, err) = boot_with_lvm(&t, &s, &a, &|| Err("stopped".into()));
+            assert_eq!(code, EXIT_FAILED, "{err}");
+            assert!(!err.contains("warning:"), "{err}");
+        }
+    }
+
+    /// A disk that has only its name to tell it, made anew, may be another
+    /// one than what was kept is of: that one's boot stage says it is gone.
+    /// Not where a serial number tells, nor once the restore is made anew.
+    #[test]
+    fn a_disk_made_anew_by_its_name_alone_leaves_word() {
+        for (serial, again, says) in [("", false, 1), ("S1", false, 0), ("", true, 0)] {
+            let name = format!("{serial}-{again}");
+            let (t, s, a, b) = two_restores(&format!("load-exec-kept-name-{name}"));
+            t.file("/sys/block/vdb/serial", serial).file(DEVICES, "A's");
+            let (code, _, err) = boot_with_lvm(&t, &s, &a, &|| Err("stopped".into()));
+            assert_eq!(code, EXIT_FAILED, "{err}");
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                mkfs_leaves(&t, &b, c);
+                Ok(Vec::new())
+            };
+            let (code, out, err) = stage_with(&s, &b, Stage::Format, &step);
+            assert_eq!(code, EXIT_OK, "{name}: {out}{err}");
+            let sure = out.contains("went with the tree it was of");
+            assert_eq!(sure, !serial.is_empty(), "{name}: {out}");
+            if again {
+                let (code, out, err) = stage_with(&s, &a, Stage::Format, &step);
+                assert_eq!(code, EXIT_OK, "{name}: {out}{err}");
+            }
+            let (_, said) = boot_to_its_end(&t, &s, &a);
+            assert_eq!(said.len(), says, "{name}: {said:?}");
+            assert!(said.iter().all(|l| l.contains("what may be this restore")), "{said:?}");
+        }
+    }
+
+    /// What may be this restore's, its disk under another name, is said to
+    /// be gone once, and never after a restore or format has made it anew.
+    #[test]
+    fn what_may_be_its_own_is_said_once() {
+        for stage in [None, Some(Stage::Restore), Some(Stage::Format)] {
+            let name = stage.map_or("boot", Stage::name);
+            let (t, s, a, b) = two_restores(&format!("load-exec-kept-once-{name}"));
+            t.file(DEVICES, "A's");
+            let (code, _, err) = boot_with_lvm(&t, &s, &a, &|| Err("stopped".into()));
+            assert_eq!(code, EXIT_FAILED, "{err}");
+            // B's boot stage discards it; then A's disk has another name.
+            assert_eq!(boot_to_its_end(&t, &s, &b).1.len(), 1);
+            let was = s.read(KEPT_FOR).unwrap();
+            let (now, lost) = was.split_once("lost ").unwrap();
+            t.file(KEPT_FOR, format!("{now}lost {}", lost.replace(" vdb ", " vdc ")));
+            if let Some(stage) = stage {
+                let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                    mkfs_leaves(&t, &a, c);
+                    Ok(Vec::new())
+                };
+                let (code, out, err) = stage_with(&s, &a, stage, &step);
+                assert_eq!(code, EXIT_OK, "{name}: {out}{err}");
+            }
+            let said = boot_to_its_end(&t, &s, &a).1;
+            assert_eq!(said.len(), usize::from(stage.is_none()), "{name}: {said:?}");
+            assert_eq!(boot_to_its_end(&t, &s, &a).1, Vec::<String>::new(), "{name}");
+        }
+    }
+
+    /// Once the format stage has ended, or the restore stage's copy, the tree
+    /// what was kept is of has gone, and that goes too; the restore stage's
+    /// own atimes list is its boot stage's.
+    #[test]
+    fn a_new_tree_has_nothing_an_earlier_one_kept() {
+        for stage in [Stage::Format, Stage::Restore] {
+            let name = stage.name();
+            let (t, s, a, _) = stopped_with_lvm(&format!("load-exec-new-tree-{name}"));
+            let list = format!("{RUN_DIR}/atimes.before.gz");
+            t.file(&list, "old");
+            let at_list = Cell::new(None);
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                if c.argv.last().is_some_and(|a| a.contains("atimes.before")) {
+                    at_list.set(Some(t.p(&list).exists()));
+                    t.file(&list, "new");
+                }
+                mkfs_leaves(&t, &a, c);
+                Ok(Vec::new())
+            };
+            let (code, out, err) = stage_with(&s, &a, stage, &step);
+            assert_eq!(code, EXIT_OK, "{name}: {out}{err}");
+            assert!(!t.p(&format!("{RUN_DIR}/lvm-devices")).exists(), "{name}");
+            let restore = stage == Stage::Restore;
+            assert_eq!(at_list.get(), restore.then_some(false), "{name}");
+            assert_eq!(s.read(&list).as_deref(), restore.then_some("new"), "{name}");
+            t.file(DEVICES, "the new tree's");
+            let (now, said) = boot_to_its_end(&t, &s, &a);
+            assert_eq!((now.as_str(), said), ("the new tree's", Vec::new()), "{name}");
+            assert_eq!(s.read(&list).as_deref(), restore.then_some("new"), "{name}");
+        }
+    }
+
+    /// Another restore's copy needs the place: what that discards is said by
+    /// that stage, and by the boot stage it was kept for.
+    #[test]
+    fn a_restore_says_what_it_discards_and_so_does_the_other_boot_stage() {
+        let (t, s, a, b) = stopped_with_lvm("load-exec-kept-restore-b");
+        let fine = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Ok(Vec::new());
+        let (code, out, err) = stage_with(&s, &b, Stage::Restore, &fine);
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert!(
+            err.contains("another restore (layout deb13 ") && err.contains("LVM's devices file"),
+            "{err}"
+        );
+        t.file(DEVICES, "B's");
+        assert_eq!(boot_to_its_end(&t, &s, &b), ("B's".into(), Vec::new()));
+        t.file(DEVICES, "the rescue system's");
+        let (_, said) = boot_to_its_end(&t, &s, &a);
+        assert!(
+            said.len() == 1 && said[0].contains("earlier boot stage of what may be this restore"),
+            "{said:?}"
+        );
+        // Said once: its own are kept anew.
+        assert_eq!(boot_to_its_end(&t, &s, &a).1, Vec::<String>::new());
+    }
+
+    /// What was kept is a restore's onto a disk, whatever the name it has
+    /// now, and wherever the tree is mounted; only the atimes' list has its
+    /// paths.  Another disk under the same name is another restore's.
+    #[test]
+    fn a_disk_under_another_name_is_the_same_one() {
+        let serial = "/sys/block/vdb/serial";
+        let list = format!("{RUN_DIR}/atimes.before.gz");
+        let run = |name: &str, first: &str, change: &dyn Fn(&Tree, &Sys)| {
+            let (t, s, a, _) = two_restores(&format!("load-exec-kept-{name}"));
+            t.file(serial, first).file(DEVICES, "A's");
+            let (code, _, err) = boot_with_lvm(&t, &s, &a, &|| Err("stopped".into()));
+            assert_eq!(code, EXIT_FAILED, "{err}");
+            t.file(&list, "x");
+            change(&t, &s);
+            let (now, said) = boot_to_its_end(&t, &s, &a);
+            (now, said, t.p(&list).exists())
+        };
+        // As it was when the disk was vdc, or the tree elsewhere.
+        let mark = |t: &Tree, s: &Sys, from: &str, to: &str| {
+            let was = s.read(KEPT_FOR).unwrap();
+            assert!(was.contains(from), "{was}");
+            t.file(KEPT_FOR, was.replace(from, to));
+        };
+        let renamed = |t: &Tree, s: &Sys| mark(t, s, "target vda vdb", "target vda vdc");
+        let moved = |t: &Tree, s: &Sys| mark(t, s, "tree /mnt/bko-target", "tree /mnt/old");
+        let swapped = |t: &Tree, _: &Sys| _ = t.file(serial, "S2");
+        let (now, said, listed) = run("renamed", "S1", &renamed);
+        assert_eq!((now.as_str(), said, listed), ("A's", Vec::new(), true));
+        let (now, said, listed) = run("moved", "S1", &moved);
+        assert_eq!((now.as_str(), said, listed), ("A's", Vec::new(), false));
+        let (now, said, _) = run("swapped", "S1", &swapped);
+        assert_eq!(now, "the rescue system's");
+        assert!(said.len() == 1 && said[0].contains("another restore ("), "{said:?}");
+        // Nothing but its name tells this disk from another.
+        let (now, said, _) = run("no-serial", "", &renamed);
+        assert_eq!(now, "the rescue system's");
+        assert!(
+            said.len() == 1 && said[0].contains("may be this very one"),
+            "{said:?}"
+        );
+    }
+
+    /// What a boot stage discards of another restore's is said and logged
+    /// though it is stopped before its first command.
+    #[test]
+    fn a_stop_before_the_first_command_hides_no_discard() {
+        let (_t, s, _, b) = stopped_with_lvm("load-exec-kept-stop");
+        let args = [
+            "--map", "vda=vdb", "--erase", "/dev/vdb", "--only", "boot", "--commit", "--json",
+        ];
+        let none: Step<'_> = &|c, _, _, _, _| panic!("ran: {}", c.shell());
+        let stop = || s.read(KEPT_FOR).is_some_and(|m| m.starts_with("layout other "));
+        let (code, _, err) = events_with(&b, &args, &s, &[Stage::Boot], none, &stop);
+        assert_eq!(code, EXIT_STOPPED, "{err}");
+        assert!(err.contains("LVM's devices file"), "{err}");
+        let log = s.read(&format!("{RUN_DIR}/log/load.log")).unwrap();
+        assert!(log.contains("LVM's devices file"), "{log}");
+    }
+
+    /// One that can't go on part way through that: the other restore's boot
+    /// stage says that its own were discarded, and uses no half of them.
+    #[test]
+    fn a_discard_part_way_is_said_by_the_other_boot_stage() {
+        use std::os::unix::fs::PermissionsExt;
+        let (t, s, a, b) = stopped_with_lvm("load-exec-kept-half");
+        let dir = t.p(&format!("{RUN_DIR}/lvm-devices"));
+        let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o500);
+        if std::fs::write(dir.join("root"), "").is_ok() {
+            eprintln!("skipped: root may remove anything");
+            return;
+        }
+        let (code, _, err) = boot_with_lvm(&t, &s, &b, &|| Ok(Vec::new()));
+        // No part of them is left under their own name.
+        assert!(!dir.exists());
+        let dir = t.p(&format!("{RUN_DIR}/lvm-devices.new"));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        let (_, said) = boot_to_its_end(&t, &s, &a);
+        assert!(
+            said.iter().any(|l| l.contains("earlier boot stage of what may be this restore")),
+            "{said:?}"
+        );
+    }
+
+    /// The printed commands ask nothing: run by hand for B, they would put
+    /// back A's, so the plan says what to remove first.  Where the files may
+    /// be this restore's own, it says that they must stay then.
+    #[test]
+    fn a_printed_boot_stage_says_what_another_restore_kept() {
+        let (t, s, a, b) = stopped_with_lvm("load-exec-kept-printed");
+        let print = |lay: &Layout| {
+            let o = opts_of(&["--map", "vda=vdb", "--only", "boot"]);
+            let (code, out, err) = run(lay, &o, &s, &[Stage::Boot]);
+            assert_eq!(code, EXIT_OK, "{out}{err}");
+            let said = out.lines().find(|l| l.contains("run by hand"));
+            said.unwrap_or_default().to_string()
+        };
+        let own = |l: &str| l.contains("may be this restore's own") && l.contains("must stay");
+        assert_eq!(print(&a), "");
+        let said = print(&b);
+        assert!(
+            said.contains("another restore (layout deb13 ")
+                && said.contains(&format!(
+                    "rm -rf {RUN_DIR}/lvm-devices.parent {RUN_DIR}/lvm-devices {KEPT_FOR}"
+                ))
+                && !own(&said),
+            "{said}"
+        );
+        let was = s.read(KEPT_FOR).unwrap();
+        t.file(KEPT_FOR, was.replace(" vdb ", " vdc "));
+        assert!(own(&print(&a)), "another name");
+        t.file(KEPT_FOR, &was[..was.len() - 5]);
+        assert!(own(&print(&a)), "damaged");
+        std::fs::remove_file(t.p(KEPT_FOR)).unwrap();
+        assert!(own(&print(&a)), "none");
+    }
+
+    /// The partition stage forgets each table's record before it writes, so
+    /// a run that failed part way leaves none; one that ran records every
+    /// disk, so a rerun doesn't wipe the second again.
+    #[test]
+    fn the_partition_stage_records_every_disk_or_none() {
+        let l = corpus_layout("fedora44-raid");
+        let d = l.disk("vda").unwrap();
+        let (t, s) = blank_rescue("load-exec-two-records", d.size_bytes / 512);
+        t.file("/usr/sbin/mdadm", "");
+        t.disk("vdc", "253:32", &[], 512)
+            .file("/sys/block/vdc/size", format!("{}\n", d.size_bytes / 512));
+        let args = [
+            "--map",
+            "vda=vdb",
+            "--map",
+            "vdb=vdc",
+            "--erase",
+            "/dev/vdb",
+            "--erase",
+            "/dev/vdc",
+            "--only",
+            "partition",
+            "--commit",
+        ];
+        let a = opts_of(&args);
+        let records = crate::load::target::prepare(&l, &a, &s).mapping.records;
+        assert_eq!(records.len(), 2);
+        let there = || records.iter().filter(|(p, _)| t.p(p).exists()).count();
+        let fine = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Ok(Vec::new());
+        // Its commands pass (the read-back after the records doesn't, the
+        // step having written nothing).
+        let (_, out, err) = run_with(&l, &a, &s, &[Stage::Partition], &fine);
+        assert_eq!(there(), 2, "{out}{err}");
+        let fails = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Err("it failed".to_string());
+        let (code, out, err) = run_with(&l, &a, &s, &[Stage::Partition], &fails);
+        assert_eq!(code, EXIT_FAILED, "{out}{err}");
+        assert!(err.contains("it failed"), "{err}");
+        assert_eq!(there(), 0, "{out}{err}");
+    }
+
+    /// A pool on the targets: close isn't done while it is imported (skipped,
+    /// it would never be exported and the restored system would refuse it at
+    /// boot).
+    #[test]
+    fn an_imported_pool_leaves_close_not_done() {
+        use crate::sys::FakeRunner;
+        let l = corpus_layout("debian13-zfs");
+        let d = l.disk("vda").unwrap();
+        let (t, _) = blank_rescue("load-exec-pool-open", d.size_bytes / 512);
+        let sig = d.table.as_ref().unwrap().id.clone().unwrap();
+        let sig = u32::from_str_radix(sig.trim_start_matches("0x"), 16).unwrap();
+        let mut mbr = vec![0u8; 512];
+        mbr[440..444].copy_from_slice(&sig.to_le_bytes());
+        for (slot, p) in d.parts.iter().enumerate() {
+            let (start, n) = (p.start_lba as u32, p.sectors as u32);
+            let boot = if slot == 0 { 0x80 } else { 0 };
+            crate::parttable::build::mbr_entry(&mut mbr, slot, boot, 0x83, start, n);
+        }
+        t.file("/dev/vdb", &mbr);
+        for p in &d.parts {
+            let b = format!("/sys/block/vdb/vdb{}", p.number);
+            t.file(&format!("{b}/dev"), format!("253:{}\n", 16 + p.number))
+                .file(&format!("{b}/partition"), format!("{}\n", p.number))
+                .file(&format!("{b}/start"), format!("{}\n", p.start_lba))
+                .file(&format!("{b}/size"), format!("{}\n", p.sectors))
+                .dir(&format!("{b}/holders"));
+        }
+        let uuid = |n: &str| {
+            l.content(n)
+                .and_then(|v| v.get("uuid"))
+                .and_then(|u| {
+                    u.as_str()
+                        .map(str::to_string)
+                        .or_else(|| u.as_u64().map(|n| n.to_string()))
+                })
+                .unwrap()
+        };
+        t.file(
+            "/dev/vdb1",
+            with_uuid(
+                crate::probe::ext::sample::image(0, 0, 0, ""),
+                1024 + 104,
+                &uuid("vda1"),
+            ),
+        );
+        t.file(
+            "/dev/vdb2",
+            with_uuid(crate::probe::misc::sample::swap(16, ""), 1036, &uuid("vda2")),
+        );
+        let guid: u64 = uuid("vda3").parse().unwrap();
+        let label = crate::json::parse(&format!(
+            r#"{{"version": 5000, "name": "rpool", "state": 0, "txg": 4, "pool_guid": {guid}, "guid": 2, "vdev_children": 1, "vdev_tree": {{"type": "disk", "id": 0, "guid": 2, "path": "/dev/vda3"}}}}"#
+        ))
+        .unwrap();
+        t.file(
+            "/dev/vdb3",
+            crate::probe::zfs::pack::vdev(4 << 20, &label),
+        );
+        let o = opts_of(&["--map", "vda=vdb", "--only", "status"]);
+        let rows = |vdevs: &str| {
+            let mut r = FakeRunner::default();
+            if !vdevs.is_empty() {
+                r = r
+                    .with("zpool list -H -o name,altroot", "rpool\t/mnt/bko-target\n")
+                    .with(
+                        "zpool status -P",
+                        &format!("  pool: rpool\n state: ONLINE\nconfig:\n\n\tNAME         STATE     READ WRITE CKSUM\n\trpool        ONLINE       0     0     0\n{vdevs}\nerrors: No known data errors\n"),
+                    );
+            }
+            let s = Sys::new(t.root(), Box::new(r), true);
+            let (rows, _) = status::rows(&l, &o, &s);
+            let of = |st: Stage| rows.iter().find(|x| x.0 == st).unwrap().clone();
+            (of(Stage::Assemble), of(Stage::Close))
+        };
+        // Exported: closed.
+        let (_, close) = rows("");
+        assert_eq!(close.1, State::Done, "{close:?}");
+        // Imported on the target: assembled, and still open.
+        let (assemble, close) = rows("\t  /dev/vdb3  ONLINE       0     0     0\n");
+        assert_eq!(assemble.1, State::Done, "{assemble:?}");
+        assert_eq!(close.1, State::NotDone, "{close:?}");
+    }
+
+    /// The source's own disk under the sample BIOS layout, with /boot, swap
+    /// and / where the dump has them (PARTS: slot, start, sectors).
+    fn own_mbr(parts: &[(usize, u32, u32)]) -> Vec<u8> {
+        let mut table = vec![0u8; 512];
+        table[440..444].copy_from_slice(&0x1f2e_3d4cu32.to_le_bytes());
+        for &(slot, start, n) in parts {
+            crate::parttable::build::mbr_entry(&mut table, slot, 0, 0x83, start, n);
+        }
+        table
+    }
+
+    /// Audit mut-1: text mode, no --erase.  The source's own disk, changed
+    /// since the dump (/ made smaller, a fourth partition with new data),
+    /// keeps the source's MBR signature, so `check_target` takes it for
+    /// load's own and --through runs the partition stage over it.
+    /// layload.md, "Safety" 2: a disk that isn't blank is only wiped when
+    /// named with --erase.
+    #[test]
+    fn through_does_not_wipe_a_changed_disk_without_erase() {
+        use crate::load::layout::sample;
+        use crate::sys::FakeRunner;
+        let table = own_mbr(&[
+            (0, 2048, 1_953_792),
+            (1, 1_955_840, 3_905_536),
+            (2, 5_861_376, 19_972_096),
+            (3, 25_833_472, 7_720_960),
+        ]);
+        let t = rescue("load-exec-changed-disk", &table);
+        t.partition("vdb", "vdb4", "253:20", 4, 25_833_472, 7_720_960, &[]);
+        t.file(
+            "/dev/vdb4",
+            crate::probe::ext::sample::image(0x0004, 0x0002 | 0x0040, 0x0001, "photos"),
+        );
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let l = Layout::from_json(crate::json::parse(&sample::bios_mbr()).unwrap()).unwrap();
+        let o = opts_of(&["--map", "vda=vdb", "--through", "format", "--commit"]);
+        // The disk holds a filesystem the layout doesn't have.
+        let p = crate::load::target::prepare(&l, &o, &s);
+        let uuids = &p.system.disk("vdb").unwrap().uuids;
+        let ours = crate::load::target::layout_uuids(&l);
+        assert!(
+            uuids.iter().any(|u| !ours.contains(u)),
+            "the test's new data isn't seen: {uuids:?}"
+        );
+        let ran = RefCell::new(Vec::new());
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            ran.borrow_mut().push(c.argv.join(" "));
+            Ok(Vec::new())
+        };
+        let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
+        assert!(!err.contains("isn't installed here"), "{err}");
+        let wiped: Vec<String> = ran
+            .borrow()
+            .iter()
+            .filter(|c| c.starts_with("wipefs ") || c.starts_with("sfdisk "))
+            .cloned()
+            .collect();
+        assert!(
+            wiped.is_empty(),
+            "no --erase, yet (exit {code}) the disk was wiped: {wiped:?}\n{out}{err}"
+        );
+    }
+
+    /// Audit mut-10: --erase by a /dev/disk/by-id link (what bko-rescue
+    /// passes, holt-json.md "by_id") isn't matched by `is_erased`.  On the
+    /// source's own disk as found, text mode then takes the old system for
+    /// the restore: partition, format and restore are all "done already",
+    /// boot runs on the old system, and the run ends 0 with nothing
+    /// restored.  By its /dev path the same run wipes and restores.
+    #[test]
+    fn through_takes_erase_by_id_for_the_disk_it_names() {
+        use crate::load::layout::sample;
+        let l = Layout::from_json(crate::json::parse(&sample::bios_mbr()).unwrap()).unwrap();
+        let mut wrong = Vec::new();
+        for erase in ["/dev/vdb", "/dev/disk/by-id/virtio-tgt"] {
+            let (t, s) = blank_rescue("load-exec-erase-by-id", 33_554_432);
+            t.symlink("/dev/disk/by-id/virtio-tgt", "../../vdb");
+            t.file(
+                "/dev/vdb",
+                own_mbr(&[
+                    (0, 2048, 1_953_792),
+                    (1, 1_955_840, 3_905_536),
+                    (2, 5_861_376, 27_693_056),
+                ]),
+            );
+            // The old system: the layout's own filesystems, and its files.
+            for (tool, dev) in [
+                ("mke2fs", "/dev/vdb1"),
+                ("mkswap", "/dev/vdb2"),
+                ("mkfs.btrfs", "/dev/vdb3"),
+            ] {
+                mkfs_leaves(&t, &l, &Cmd::new(&[tool, dev]));
+            }
+            t.file("/mnt/bko-target/etc/fstab", "")
+                .file("/mnt/bko-target/etc/os-release", "ID=debian\n");
+            let o = opts_of(&[
+                "--map",
+                "vda=vdb",
+                "--erase",
+                erase,
+                "--repo",
+                "/srv/r",
+                "--password-file",
+                "/k/pw",
+                "--through",
+                "close",
+                "--commit",
+            ]);
+            let (wiped, archived) = (Cell::new(false), Cell::new(false));
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                let tool = c.argv.first().map(String::as_str);
+                if tool == Some("wipefs") {
+                    wiped.set(true);
+                }
+                if tool == Some("mount") {
+                    t.file("/proc/self/mountinfo", "36 35 0:50 / /mnt/bko-target rw - btrfs /dev/vdb3 rw\n37 36 253:17 / /mnt/bko-target/boot rw - ext4 /dev/vdb1 rw\n");
+                }
+                // Close's, the whole tree.
+                if closes_the_tree(c) {
+                    t.file("/proc/self/mountinfo", "");
+                }
+                mkfs_leaves(&t, &l, c);
+                if c.archiver {
+                    archived.set(true);
+                }
+                Ok(Vec::new())
+            };
+            let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
+            assert!(!err.contains("isn't installed here"), "{err}");
+            // A refusal is fine; a run that ends 0 must have wiped the disk
+            // and run the archiver.
+            if code == EXIT_OK && !(wiped.get() && archived.get()) {
+                wrong.push(format!(
+                    "--erase {erase}: exit 0, wiped: {}, archiver run: {}, {:?}",
+                    wiped.get(),
+                    archived.get(),
+                    heads(&out)
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "nothing was restored: {wrong:#?}");
+    }
+
+    /// Audit mut-1's gate in text mode, on the source's own disk as found,
+    /// unchanged (its table and filesystems the layout's, the old system's
+    /// /etc): a run that would wipe it, `--only partition --commit` with no
+    /// --erase, is refused before any command runs.  With this session's
+    /// partition record for the disk the gate lets it through, where what is
+    /// in the partitions is older than that.
+    #[test]
+    fn only_partition_onto_the_own_disk_without_erase_is_refused_in_text_mode() {
+        use crate::load::layout::sample;
+        let l = Layout::from_json(crate::json::parse(&sample::bios_mbr()).unwrap()).unwrap();
+        let (t, s) = blank_rescue("load-exec-own-disk-no-erase", 33_554_432);
+        t.file(
+            "/dev/vdb",
+            own_mbr(&[
+                (0, 2048, 1_953_792),
+                (1, 1_955_840, 3_905_536),
+                (2, 5_861_376, 27_693_056),
+            ]),
+        );
+        for (tool, dev) in [
+            ("mke2fs", "/dev/vdb1"),
+            ("mkswap", "/dev/vdb2"),
+            ("mkfs.btrfs", "/dev/vdb3"),
+        ] {
+            mkfs_leaves(&t, &l, &Cmd::new(&[tool, dev]));
+        }
+        t.file("/mnt/bko-target/etc/fstab", "")
+            .file("/mnt/bko-target/etc/os-release", "ID=debian\n");
+        let o = opts_of(&[
+            "--map",
+            "vda=vdb",
+            "--repo",
+            "/srv/r",
+            "--password-file",
+            "/k/pw",
+            "--only",
+            "partition",
+            "--commit",
+        ]);
+        let ran = RefCell::new(Vec::new());
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            ran.borrow_mut().push(c.argv.join(" "));
+            Ok(Vec::new())
+        };
+        let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
+        assert!(!err.contains("isn't installed here"), "{err}");
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}{err}");
+        assert!(
+            err.contains("this session has no record that load wrote it; give --erase /dev/vdb to wipe it"),
+            "{err}"
+        );
+        assert!(ran.borrow().is_empty(), "{:?}", ran.borrow());
+        // This session's record: load wrote that table.  But a restore may
+        // be there, until it knows the file systems too: then no gate.
+        let m = crate::load::target::prepare(&l, &o, &s).mapping;
+        let (path, text) = &m.records[0];
+        t.file(path, text.as_str());
+        let gates = || {
+            let p = plan::check(&l, &o, &s).problems;
+            let code = crate::load::codes::ProblemCode::EraseRequired;
+            let p = p.iter().filter(|x| x.code == code);
+            p.map(ToString::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            gates(),
+            [
+                "vda -> /dev/vdb: as far as load can tell, a restore may be in /dev/vdb1 (ext2); give --erase /dev/vdb to wipe it"
+            ]
+        );
+        anew::all_older(&l, &o, &s);
+        assert_eq!(gates(), Vec::<String>::new());
+    }
+
+    /// The VM re-check of audit mut-1's text-mode gate (recheck-erase.md,
+    /// R1, R3 and the loader repair): a rescue reboot forgets this
+    /// session's partition records, and text mode's `--only open` adopts
+    /// no disk it can't tell from the source's own, so the gate refused
+    /// every later stage of a legitimate resume ("give --erase") and
+    /// `--only close` could never end 0.  The restore's disks hold the
+    /// layout's table and filesystems: `--only mount`, `restore`, `boot`,
+    /// `close`, an `--only open` then `--only boot` repair, and `--through
+    /// close` wipe nothing and go on without --erase, as before the gate.
+    /// A stage that would make something anew there (`--only partition`,
+    /// `--only format`) still needs --erase.  On a disk with no serial or
+    /// WWID on either side (virtio), after `--through format` (R3); on the
+    /// source's own disk (its WWID the dump's), after `--through format`
+    /// (R1) and after a finished restore (the repair).
+    #[test]
+    fn a_text_resume_after_a_reboot_needs_no_erase() {
+        use crate::load::codes::ProblemCode;
+        use crate::load::layout::sample;
+        use crate::load::target::{self, NotResumable};
+        let wwid = r#""model": null, "serial": null, "wwid": "naa.5000c500a1b2c3d4","#;
+        for (own, restored) in [(false, false), (true, false), (true, true)] {
+            let j = if own {
+                sample::bios_mbr().replacen(r#""model": null, "serial": null, "wwid": null,"#, wwid, 1)
+            } else {
+                sample::bios_mbr()
+            };
+            let l = Layout::from_json(crate::json::parse(&j).unwrap()).unwrap();
+            let (t, s) = blank_rescue("load-exec-resume-no-erase", 33_554_432);
+            if own {
+                t.file("/sys/block/vdb/device/wwid", "naa.5000c500a1b2c3d4\n");
+            }
+            t.file(
+                "/dev/vdb",
+                own_mbr(&[
+                    (0, 2048, 1_953_792),
+                    (1, 1_955_840, 3_905_536),
+                    (2, 5_861_376, 27_693_056),
+                ]),
+            );
+            for (tool, dev) in [
+                ("mke2fs", "/dev/vdb1"),
+                ("mkswap", "/dev/vdb2"),
+                ("mkfs.btrfs", "/dev/vdb3"),
+            ] {
+                mkfs_leaves(&t, &l, &Cmd::new(&[tool, dev]));
+            }
+            if restored {
+                t.file("/mnt/bko-target/etc/fstab", "")
+                    .file("/mnt/bko-target/etc/os-release", "ID=debian\n");
+            }
+            let case = format!("own {own}, restored {restored}");
+            let a = |extra: &[&str]| {
+                let mut v = vec![
+                    "--map",
+                    "vda=vdb",
+                    "--repo",
+                    "/srv/r",
+                    "--password-file",
+                    "/k/pw",
+                ];
+                v.extend_from_slice(extra);
+                opts_of(&v)
+            };
+            // What the VM saw: no record, and not a disk open adopts.
+            let p = target::prepare(&l, &a(&[]), &s);
+            let tgt = p.system.disk("vdb").unwrap();
+            let src = l.disk("vda").unwrap();
+            assert!(!target::load_wrote(&l, src, tgt, &s), "{case}");
+            let why = if own {
+                NotResumable::SameIdentity
+            } else {
+                NotResumable::UnknownIdentity
+            };
+            assert_eq!(target::resumable(&l, src, tgt), Err(why), "{case}");
+            let gated = |extra: &[&str]| {
+                plan::check(&l, &a(extra), &s)
+                    .problems
+                    .iter()
+                    .any(|x| x.code == ProblemCode::EraseRequired)
+            };
+            for stage in ["mount", "restore", "boot", "close"] {
+                assert!(!gated(&["--only", stage]), "{case}: --only {stage}");
+            }
+            assert!(!gated(&["--through", "close"]), "{case}: --through close");
+            assert!(!gated(&[]), "{case}: the plan");
+            for stage in ["partition", "format"] {
+                assert!(gated(&["--only", stage]), "{case}: --only {stage}");
+            }
+            // The runs themselves: none refused, nothing wiped or made.
+            let ran = RefCell::new(Vec::new());
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                ran.borrow_mut().push(c.argv.join(" "));
+                Ok(Vec::new())
+            };
+            for stage in ["open", "mount", "boot", "close"] {
+                let o = a(&["--only", stage, "--commit"]);
+                let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
+                assert_ne!(code, EXIT_PLAN_PROBLEMS, "{case}: --only {stage}: {out}{err}");
+                assert!(!err.contains("--erase"), "{case}: --only {stage}: {err}");
+            }
+            let made: Vec<String> = ran
+                .borrow()
+                .iter()
+                .filter(|c| {
+                    ["wipefs", "sfdisk", "mke2fs", "mkswap", "mkfs"]
+                        .iter()
+                        .any(|w| c.starts_with(w))
+                })
+                .cloned()
+                .collect();
+            assert!(made.is_empty(), "{case}: {made:?}");
+        }
+    }
+
+    /// Audit mut-1, residual 1 of its text-mode gate: a run that wipes
+    /// nothing (`--only mount`, `restore`, `boot`, `close`, `--through`
+    /// over stages read as done) goes on without --erase onto a target with
+    /// no record, as a resume after a reboot must.  But when this session's
+    /// records (a partition record, restore.started) put the source disk on
+    /// another disk, a run with no --map lands on the source's own disk
+    /// (mapped by its WWID) and would restore over the old system in place:
+    /// still refused, naming the disk the records name and what to pass.
+    /// With no record (a reboot cleared them), as before; under --json the
+    /// gate's own text, unchanged.
+    #[test]
+    fn a_text_resume_onto_another_disk_than_the_records_is_refused() {
+        use crate::load::codes::ProblemCode;
+        use crate::load::layout::sample;
+        use crate::load::target;
+        let wwid = r#""model": null, "serial": null, "wwid": "naa.5000c500a1b2c3d4","#;
+        let j = sample::bios_mbr().replacen(
+            r#""model": null, "serial": null, "wwid": null,"#,
+            wwid,
+            1,
+        );
+        let l = Layout::from_json(crate::json::parse(&j).unwrap()).unwrap();
+        let (t, s) = blank_rescue("load-exec-resume-elsewhere", 33_554_432);
+        // The source's own disk as found: the layout's table, filesystems
+        // and the old system's /etc.
+        t.file("/sys/block/vdb/device/wwid", "naa.5000c500a1b2c3d4\n");
+        t.file(
+            "/dev/vdb",
+            own_mbr(&[
+                (0, 2048, 1_953_792),
+                (1, 1_955_840, 3_905_536),
+                (2, 5_861_376, 27_693_056),
+            ]),
+        );
+        for (tool, dev) in [
+            ("mke2fs", "/dev/vdb1"),
+            ("mkswap", "/dev/vdb2"),
+            ("mkfs.btrfs", "/dev/vdb3"),
+        ] {
+            mkfs_leaves(&t, &l, &Cmd::new(&[tool, dev]));
+        }
+        t.file("/mnt/bko-target/etc/fstab", "")
+            .file("/mnt/bko-target/etc/os-release", "ID=debian\n");
+        // The disk this session's restore went to (--map vda=vdc).
+        t.disk("vdc", "253:32", &[], 512)
+            .file("/sys/block/vdc/size", "33554432\n");
+        let a = |extra: &[&str]| {
+            let mut v = vec!["--repo", "/srv/r", "--password-file", "/k/pw"];
+            v.extend_from_slice(extra);
+            opts_of(&v)
+        };
+        // With no --map, vda goes to its own disk, by its WWID.
+        assert_eq!(
+            target::prepare(&l, &a(&[]), &s).mapping.pairs,
+            vec![("vda".to_string(), "vdb".to_string())]
+        );
+        let gate = |extra: &[&str]| -> Vec<String> {
+            plan::check(&l, &a(extra), &s)
+                .problems
+                .iter()
+                .filter(|x| x.code == ProblemCode::EraseRequired)
+                .map(|x| x.text.clone())
+                .collect()
+        };
+        let resumes: [&[&str]; 5] = [
+            &["--only", "mount"],
+            &["--only", "restore"],
+            &["--only", "boot"],
+            &["--only", "close"],
+            &["--through", "close"],
+        ];
+        // No record (a reboot cleared them): not refused, as on origin/main.
+        for r in resumes {
+            assert!(gate(r).is_empty(), "{r:?}: {:?}", gate(r));
+        }
+        // This session's partition record of vda, on vdc.
+        let other = target::prepare(&l, &a(&["--map", "vda=vdc"]), &s).mapping;
+        let (path, text) = other.records[0].clone();
+        assert!(path.ends_with("/partitioned/vdc"), "{path}");
+        t.file(&path, text.as_str());
+        for r in resumes {
+            let g = gate(r);
+            assert_eq!(g.len(), 1, "{r:?}: {g:?}");
+            assert!(
+                g[0].contains("this session's records put vda on /dev/vdc (its partition record), not on /dev/vdb"),
+                "{r:?}: {}",
+                g[0]
+            );
+            assert!(g[0].contains("give --map vda=vdc"), "{r:?}: {}", g[0]);
+            assert!(g[0].contains("give --erase /dev/vdb"), "{r:?}: {}", g[0]);
+            assert!(g[0].contains("with no --map"), "{r:?}: {}", g[0]);
+        }
+        // Given as --map vda=vdb, the same, without what no --map does.
+        let g = gate(&["--map", "vda=vdb", "--only", "restore"]);
+        assert_eq!(g.len(), 1, "{g:?}");
+        assert!(!g[0].contains("with no --map"), "{}", g[0]);
+        // The run itself: refused before any command, exit 4.
+        let ran = RefCell::new(Vec::new());
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            ran.borrow_mut().push(c.argv.join(" "));
+            Ok(Vec::new())
+        };
+        let o = a(&["--only", "restore", "--commit"]);
+        let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}{err}");
+        assert!(err.contains("--map vda=vdc"), "{err}");
+        assert!(ran.borrow().is_empty(), "{:?}", ran.borrow());
+        // What the message says to pass: the records' disk, not refused.
+        assert!(gate(&["--map", "vda=vdc", "--only", "restore"]).is_empty());
+        // A run that wipes is refused as it was, by the gate's own text.
+        let g = gate(&["--only", "partition"]);
+        assert_eq!(g.len(), 1, "{g:?}");
+        assert!(g[0].contains("this session has no record that load wrote it; give --erase /dev/vdb to wipe it"), "{}", g[0]);
+        // --json: unchanged, the gate's own text.
+        let g = gate(&["--json", "--only", "restore"]);
+        assert_eq!(g.len(), 1, "{g:?}");
+        assert!(!g[0].contains("records put"), "{}", g[0]);
+        // A record of another dump's: none of this layout's.
+        let first = text.lines().next().unwrap();
+        t.file(&path, text.replacen(first, "layout otherhost 2020-01-01T00:00:00Z", 1));
+        for r in resumes {
+            assert!(gate(r).is_empty(), "{r:?}: {:?}", gate(r));
+        }
+        std::fs::remove_file(t.p(&path)).unwrap();
+        // restore.started of this layout, onto vdc.
+        t.file(
+            &status::restore_started_marker(),
+            status::restore_mark_text(&l, &other),
+        );
+        for r in resumes {
+            let g = gate(r);
+            assert_eq!(g.len(), 1, "{r:?}: {g:?}");
+            assert!(
+                g[0].contains("put vda on /dev/vdc (restore.started)"),
+                "{r:?}: {}",
+                g[0]
+            );
+        }
+        // restore.started onto vdb itself: this target's, not refused.
+        let own = target::prepare(&l, &a(&[]), &s).mapping;
+        t.file(
+            &status::restore_started_marker(),
+            status::restore_mark_text(&l, &own),
+        );
+        for r in resumes {
+            assert!(gate(r).is_empty(), "{r:?}: {:?}", gate(r));
+        }
+    }
+
+    /// Audit resume-no-map-in-place (the cross-reboot half of mut-1's
+    /// residual 1; VM b5-resume, case Tm): a restore onto another disk
+    /// (--map vda=vdc --through format), then a rescue reboot, which
+    /// clears this session's records, then a resume with no --map.  The
+    /// mapping takes the source's own disk by its WWID, and `--only
+    /// restore` wrote the backup's older files over the old system in
+    /// place, exit 0.  What tells it from a legitimate in-place resume on
+    /// the own disks (VM Lm, which must still go on): another attached
+    /// disk, known to be another disk (its WWID differs), carries the
+    /// source disk's identifiers (its table's, or its filesystems' UUIDs).
+    /// Such a run is refused, naming that disk, with --map to either disk
+    /// as the way on.  None found (no such disk, one with no identity to
+    /// tell it from the own disk, a second path with the own disk's WWID,
+    /// a bystander, a foreign disk): as before.  A run that wipes keeps the
+    /// gate's own text; --json is unchanged.
+    #[test]
+    fn a_text_resume_with_no_map_beside_an_earlier_restores_disk_is_refused() {
+        use crate::load::codes::ProblemCode;
+        use crate::load::layout::sample;
+        use crate::load::target;
+        let wwid = r#""model": null, "serial": null, "wwid": "naa.5000c500a1b2c3d4","#;
+        let j = sample::bios_mbr().replacen(
+            r#""model": null, "serial": null, "wwid": null,"#,
+            wwid,
+            1,
+        );
+        let l = Layout::from_json(crate::json::parse(&j).unwrap()).unwrap();
+        let (t, s) = blank_rescue("load-exec-resume-carried", 33_554_432);
+        // The source's own disk as found (the machine as it is now).
+        t.file("/sys/block/vdb/device/wwid", "naa.5000c500a1b2c3d4\n");
+        let table = own_mbr(&[
+            (0, 2048, 1_953_792),
+            (1, 1_955_840, 3_905_536),
+            (2, 5_861_376, 27_693_056),
+        ]);
+        t.file("/dev/vdb", table.clone());
+        for (tool, dev) in [
+            ("mke2fs", "/dev/vdb1"),
+            ("mkswap", "/dev/vdb2"),
+            ("mkfs.btrfs", "/dev/vdb3"),
+        ] {
+            mkfs_leaves(&t, &l, &Cmd::new(&[tool, dev]));
+        }
+        t.file("/mnt/bko-target/etc/fstab", "")
+            .file("/mnt/bko-target/etc/os-release", "ID=debian\n");
+        let a = |extra: &[&str]| {
+            let mut v = vec!["--repo", "/srv/r", "--password-file", "/k/pw"];
+            v.extend_from_slice(extra);
+            opts_of(&v)
+        };
+        let gate = |extra: &[&str]| -> Vec<crate::load::codes::Problem> {
+            plan::check(&l, &a(extra), &s)
+                .problems
+                .into_iter()
+                .filter(|x| x.code == ProblemCode::EraseRequired)
+                .collect()
+        };
+        let resumes: [&[&str]; 5] = [
+            &["--only", "mount"],
+            &["--only", "restore"],
+            &["--only", "boot"],
+            &["--only", "close"],
+            &["--through", "close"],
+        ];
+        let not_gated = |case: &str| {
+            for r in resumes {
+                let g = gate(r);
+                assert!(g.is_empty(), "{case}: {r:?}: {g:?}");
+            }
+        };
+        // Lm: the own disk alone, no record: goes on, as on origin/main.
+        assert_eq!(
+            target::prepare(&l, &a(&[]), &s).mapping.pairs,
+            vec![("vda".to_string(), "vdb".to_string())]
+        );
+        not_gated("own disk alone");
+        // A blank disk beside it (a restore that never wrote it).
+        t.disk("vdc", "253:32", &[], 512)
+            .file("/sys/block/vdc/size", "33554432\n")
+            .file("/sys/block/vdc/device/wwid", "naa.5000c500deadbeef\n");
+        not_gated("blank vdc");
+        // Tm: vdc, another disk by its WWID, holds the layout's table, as
+        // the partition stage of a restore onto it left it.
+        t.file("/dev/vdc", table.clone());
+        for r in resumes {
+            let g = gate(r);
+            assert_eq!(g.len(), 1, "{r:?}: {g:?}");
+            let x = &g[0].text;
+            assert!(x.contains("vda -> /dev/vdb: with no --map"), "{r:?}: {x}");
+            assert!(x.contains("/dev/vdc (16 GiB"), "{r:?}: {x}");
+            assert!(x.contains("carries vda's identifiers too"), "{r:?}: {x}");
+            assert!(x.contains("give --map vda=vdc"), "{r:?}: {x}");
+            assert!(x.contains("or --map vda=vdb"), "{r:?}: {x}");
+            assert_eq!(g[0].str_field("target"), Some("vdb"), "{r:?}");
+            assert_eq!(
+                g[0].field("carried_on"),
+                Some(&crate::json::Value::from(vec!["vdc".to_string()])),
+                "{r:?}"
+            );
+        }
+        // The run itself: refused before any command, exit 4.
+        let ran = RefCell::new(Vec::new());
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            ran.borrow_mut().push(c.argv.join(" "));
+            Ok(Vec::new())
+        };
+        for stage in ["mount", "restore", "boot", "close"] {
+            let o = a(&["--only", stage, "--commit"]);
+            let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
+            assert_eq!(code, EXIT_PLAN_PROBLEMS, "--only {stage}: {out}{err}");
+            assert!(err.contains("--map vda=vdc"), "--only {stage}: {err}");
+        }
+        assert!(ran.borrow().is_empty(), "{:?}", ran.borrow());
+        // The ways on: --map to the earlier restore's disk, or to the own
+        // disk, named by hand.  (vdc holds only the table here, so
+        // --through close would format it: the gate's own refusal.)
+        for m in ["vda=vdc", "vda=vdb"] {
+            for r in &resumes[..4] {
+                let mut v = vec!["--map", m];
+                v.extend_from_slice(r);
+                assert!(gate(&v).is_empty(), "--map {m} {r:?}: {:?}", gate(&v));
+            }
+        }
+        // A run that wipes: the gate's own text, as before.
+        let g = gate(&["--only", "partition"]);
+        assert_eq!(g.len(), 1, "{g:?}");
+        assert!(g[0].text.contains("give --erase /dev/vdb to wipe it"), "{}", g[0].text);
+        assert!(!g[0].text.contains("identifiers too"), "{}", g[0].text);
+        // --erase of the own disk: no gate.
+        assert!(gate(&["--erase", "/dev/vdb", "--only", "restore"]).is_empty());
+        // --json: the gate's own text, unchanged.
+        let g = gate(&["--json", "--only", "restore"]);
+        assert_eq!(g.len(), 1, "{g:?}");
+        assert!(!g[0].text.contains("identifiers too"), "{}", g[0].text);
+        // vdc left alone by name: the user knows of it.
+        for by in [&["--exclude-disk", "vdc"][..], &["--only-disk", "vdb"][..]] {
+            for r in resumes {
+                let mut v = by.to_vec();
+                v.extend_from_slice(r);
+                assert!(gate(&v).is_empty(), "{v:?}: {:?}", gate(&v));
+            }
+        }
+        // vdc with the own disk's WWID (a second path to it), or none (it
+        // can't be told from the own disk): not another disk, as before.
+        t.file("/sys/block/vdc/device/wwid", "naa.5000c500a1b2c3d4\n");
+        not_gated("vdc a second path");
+        std::fs::remove_file(t.p("/sys/block/vdc/device/wwid")).unwrap();
+        not_gated("vdc with no WWID");
+        t.file("/sys/block/vdc/device/wwid", "naa.5000c500deadbeef\n");
+        // No table there, only one of vda's filesystems (its /boot's UUID),
+        // as format leaves a disk the table of which was rewritten since.
+        let boot = l
+            .content("vda1")
+            .and_then(|v| v.get("uuid"))
+            .and_then(crate::json::Value::as_str)
+            .unwrap()
+            .to_string();
+        t.file(
+            "/dev/vdc",
+            with_uuid(crate::probe::ext::sample::image(0, 0, 0, ""), 1024 + 104, &boot),
+        );
+        let g = gate(&["--only", "restore"]);
+        assert_eq!(g.len(), 1, "{g:?}");
+        assert!(g[0].text.contains("give --map vda=vdc"), "{}", g[0].text);
+        // A foreign filesystem there: not this layout's, as before.
+        t.file(
+            "/dev/vdc",
+            with_uuid(
+                crate::probe::ext::sample::image(0, 0, 0, ""),
+                1024 + 104,
+                "0badc0de-0000-4000-8000-000000000001",
+            ),
+        );
+        not_gated("a foreign disk");
+        assert!(gate(&["--map", "vda=vdb", "--through", "close"]).is_empty());
+    }
+
+    /// Audit mut-1, residual 2 of its text-mode gate (mut-10b with no
+    /// --erase): `--through close --commit` onto the source's own disk as
+    /// found, unchanged, wipes nothing, so the gate lets it by, and it
+    /// skips partition, format and restore as done already and ends 0, as
+    /// on origin/main.  It now says, as a WARNING, that nothing was
+    /// restored and why; the exit stays 0.  A run after this session's own
+    /// restore (restore.started) says nothing of it; under --json the gate
+    /// refuses the run, so it can't come about there.
+    #[test]
+    fn through_close_onto_the_own_disk_without_erase_says_nothing_was_restored() {
+        use crate::load::codes::ProblemCode;
+        use crate::load::layout::sample;
+        let l = Layout::from_json(crate::json::parse(&sample::bios_mbr()).unwrap()).unwrap();
+        let (t, s) = blank_rescue("load-exec-own-disk-restored-nothing", 33_554_432);
+        t.file(
+            "/dev/vdb",
+            own_mbr(&[
+                (0, 2048, 1_953_792),
+                (1, 1_955_840, 3_905_536),
+                (2, 5_861_376, 27_693_056),
+            ]),
+        );
+        for (tool, dev) in [
+            ("mke2fs", "/dev/vdb1"),
+            ("mkswap", "/dev/vdb2"),
+            ("mkfs.btrfs", "/dev/vdb3"),
+        ] {
+            mkfs_leaves(&t, &l, &Cmd::new(&[tool, dev]));
+        }
+        t.file("/mnt/bko-target/etc/fstab", "")
+            .file("/mnt/bko-target/etc/os-release", "ID=debian\n");
+        let a = |extra: &[&str]| {
+            let mut v = vec![
+                "--map",
+                "vda=vdb",
+                "--repo",
+                "/srv/r",
+                "--password-file",
+                "/k/pw",
+                "--through",
+                "close",
+            ];
+            v.extend_from_slice(extra);
+            opts_of(&v)
+        };
+        let archived = Cell::new(false);
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            if c.argv.first().map(String::as_str) == Some("mount") {
+                t.file("/proc/self/mountinfo", "36 35 0:50 / /mnt/bko-target rw - btrfs /dev/vdb3 rw\n37 36 253:17 / /mnt/bko-target/boot rw - ext4 /dev/vdb1 rw\n");
+            }
+            if closes_the_tree(c) {
+                t.file("/proc/self/mountinfo", "");
+            }
+            if c.archiver {
+                archived.set(true);
+            }
+            Ok(Vec::new())
+        };
+        let o = a(&["--commit"]);
+        let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert!(!archived.get(), "{out}");
+        let h = heads(&out);
+        for st in ["partition", "format", "restore"] {
+            assert!(h.contains(&format!("# ---- {st}: done already")), "{h:?}");
+        }
+        let warns: Vec<&str> = err.lines().filter(|l| l.contains("WARNING")).collect();
+        assert_eq!(warns.len(), 1, "{err}");
+        let w = warns[0];
+        assert!(
+            w.starts_with("bko-holt load: WARNING: nothing was restored: no stage made or restored anything, because the plan found nothing to do (partition, format, restore were skipped as done already)"),
+            "{w}"
+        );
+        assert!(w.contains("run again with --erase /dev/vdb"), "{w}");
+        assert!(
+            std::fs::read_to_string(t.p(&format!("{RUN_DIR}/log/load.log")))
+                .unwrap()
+                .contains("WARNING: nothing was restored"),
+        );
+        // Without --commit, the disks mounted (by an `--only mount`): what
+        // the run would do.
+        t.file("/proc/self/mountinfo", "36 35 0:50 / /mnt/bko-target rw - btrfs /dev/vdb3 rw\n37 36 253:17 / /mnt/bko-target/boot rw - ext4 /dev/vdb1 rw\n");
+        let o = a(&[]);
+        let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert!(
+            err.contains("WARNING: this run would restore nothing: "),
+            "{out}{err}"
+        );
+        // After this session's restore onto the disk: a resume, nothing said
+        // of it (that nothing names the snapshot is said: load/snapid.rs).
+        let m = crate::load::target::prepare(&l, &o, &s).mapping;
+        t.file(
+            &status::restore_started_marker(),
+            status::restore_mark_text(&l, &m),
+        );
+        let o = a(&["--commit"]);
+        let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert!(!err.contains("WARNING: nothing was restored"), "{err}");
+        // Under --json the gate refuses it before any stage.
+        let p = plan::check(&l, &a(&["--json", "--commit"]), &s);
+        assert!(
+            p.problems.iter().any(|x| x.code == ProblemCode::EraseRequired),
+            "{:?}",
+            p.problems
+        );
+    }
+
+    /// Audit b5 text-commit-notes: a text `--through close --commit` printed
+    /// none of the plan's notes (stdout the stage lines alone, stderr
+    /// empty), so a run straight from the plan's "To run it" line, or a
+    /// rerun, never showed a WARNING that a partition won't come back.
+    /// Now the notes come before the first stage, as the plan words them,
+    /// and the WARNINGs again on stderr at the end; a dry run says them
+    /// too.  Nothing the run does changes.  The layout: the bios_mbr
+    /// sample with vda2 an NTFS at /win that fstab mounts at boot (a
+    /// WARNING: format leaves it empty) and /boot's line ambiguous (a plain
+    /// note); the target the source's own disk, every stage done already.
+    #[test]
+    fn audit_b5_text_commit_says_the_plans_notes() {
+        use crate::load::layout::sample;
+        let text = sample::bios_mbr()
+            .replacen(
+                r#"{"type": "swap", "usage": "other", "uuid": "5e5e5e5e-0000-4000-8000-000000000002", "label": null, "page_size": 4096}"#,
+                r#"{"type": "ntfs", "usage": "filesystem", "uuid": "5E5E5E5E00000002", "label": "win"}"#,
+                1,
+            )
+            .replacen(
+                r#"{"spec": "UUID=5e5e5e5e-0000-4000-8000-000000000002", "file": "none", "type": "swap", "options": "sw", "freq": 0, "passno": 0, "resolves_to": "vda2"}"#,
+                r#"{"spec": "UUID=5E5E5E5E00000002", "file": "/win", "type": "ntfs", "options": "defaults", "freq": 0, "passno": 0, "resolves_to": "vda2"}"#,
+                1,
+            )
+            .replacen(
+                r#""passno": 2, "resolves_to": "vda1"}"#,
+                r#""passno": 2, "resolves_to": "vda1", "ambiguous": {"devices": ["vda1", "vda3"], "picked_by": "first"}}"#,
+                1,
+            );
+        let l = Layout::from_json(crate::json::parse(&text).unwrap()).unwrap();
+        let (t, s) = blank_rescue("load-exec-b5-text-notes", 33_554_432);
+        t.file(
+            "/dev/vdb",
+            own_mbr(&[
+                (0, 2048, 1_953_792),
+                (1, 1_955_840, 3_905_536),
+                (2, 5_861_376, 27_693_056),
+            ]),
+        );
+        for (tool, dev) in [("mke2fs", "/dev/vdb1"), ("mkfs.btrfs", "/dev/vdb3")] {
+            mkfs_leaves(&t, &l, &Cmd::new(&[tool, dev]));
+        }
+        t.file("/mnt/bko-target/etc/fstab", "")
+            .file("/mnt/bko-target/etc/os-release", "ID=debian\n");
+        let a = |extra: &[&str]| {
+            let mut v = vec![
+                "--map",
+                "vda=vdb",
+                "--repo",
+                "/srv/r",
+                "--password-file",
+                "/k/pw",
+                "--through",
+                "close",
+            ];
+            v.extend_from_slice(extra);
+            opts_of(&v)
+        };
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            if c.argv.first().map(String::as_str) == Some("mount") {
+                t.file("/proc/self/mountinfo", "36 35 0:50 / /mnt/bko-target rw - btrfs /dev/vdb3 rw\n37 36 253:17 / /mnt/bko-target/boot rw - ext4 /dev/vdb1 rw\n");
+            }
+            if closes_the_tree(c) {
+                t.file("/proc/self/mountinfo", "");
+            }
+            Ok(Vec::new())
+        };
+        let o = a(&["--commit"]);
+        let p = plan::check(&l, &o, &s);
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        let warns: Vec<&str> = p
+            .notes
+            .iter()
+            .map(|n| n.text.as_str())
+            .filter(|n| n.contains("WARNING"))
+            .collect();
+        assert!(
+            warns.iter().any(|n| n.contains("fstab's /win (ntfs)")),
+            "{:?}",
+            p.notes
+        );
+        assert!(
+            p.notes.iter().any(|n| !n.contains("WARNING")),
+            "{:?}",
+            p.notes
+        );
+        for o in [a(&["--commit"]), a(&[])] {
+            let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
+            assert_eq!(code, EXIT_OK, "{out}{err}");
+            // Every note, before the first stage's line.
+            let first = out.find("# ---- ").expect(&out);
+            let notes_at = out.find("# Notes (the plan's):\n").expect(&out);
+            assert!(notes_at < first, "{out}");
+            for n in &p.notes {
+                let at = out.find(&format!("#   - {n}\n")).expect(&out);
+                assert!(at < first, "{out}");
+            }
+            // The WARNINGs again on stderr, each once; no other note.
+            for w in &warns {
+                assert_eq!(
+                    err.matches(&format!("bko-holt load: {w}\n")).count(),
+                    1,
+                    "{err}"
+                );
+            }
+            for n in p.notes.iter().filter(|n| !n.contains("WARNING")) {
+                assert!(!err.contains(n.text.as_str()), "{err}");
+            }
+        }
+        assert!(
+            std::fs::read_to_string(t.p(&format!("{RUN_DIR}/log/load.log")))
+                .unwrap()
+                .contains("note: WARNING: fstab's /win (ntfs)"),
+        );
+    }
+
+    /// Audit list A 9 (A36): a fitted disk's own notes (`fit.disks[].notes`,
+    /// A36's "the XFS's allocation groups are made N each" among them) were
+    /// in the plan's "Fit" lines only: a text `--commit`, and load.log,
+    /// said `p.notes` alone.  Now they follow the plan's notes, each named
+    /// by its disk, in the output and the log; the plan's text and hash
+    /// stay as they were (they are not `p.notes`).  The layout: the
+    /// bios_mbr sample on a 17 GiB vda whose partitions end at 16 GiB; the
+    /// target a blank 16 GiB, so `--fit-largest` changes no partition and
+    /// says so.  Only the partition stage, its steps faked: the notes come
+    /// before it, and nothing here looks at what it does.
+    #[test]
+    fn audit_la9_text_commit_says_the_fits_notes() {
+        use crate::load::layout::sample;
+        let text = sample::bios_mbr().replacen(
+            r#""size_bytes": 17179869184, "logical_sector_size": 512"#,
+            r#""size_bytes": 18253611008, "logical_sector_size": 512"#,
+            1,
+        );
+        let l = Layout::from_json(crate::json::parse(&text).unwrap()).unwrap();
+        let (t, s) = blank_rescue("load-exec-la9-fit-notes", 33_554_432);
+        let a = |extra: &[&str]| {
+            let mut v = vec![
+                "--map",
+                "vda=vdb",
+                "--repo",
+                "/srv/r",
+                "--password-file",
+                "/k/pw",
+                "--fit-largest",
+                "10",
+                "--only",
+                "partition",
+            ];
+            v.extend_from_slice(extra);
+            opts_of(&v)
+        };
+        let step = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Ok(Vec::new());
+        let p = plan::check(&l, &a(&["--commit"]), &s);
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        let fitted: Vec<String> = p.fit.disks[0].notes.clone();
+        assert!(
+            fitted.iter().any(|n| n.starts_with("no partition changes: ")),
+            "{fitted:?}"
+        );
+        // Not the plan's own notes: those, and the plan's hash, unchanged.
+        assert!(
+            p.notes.iter().all(|n| !fitted.contains(&n.text)),
+            "{:?}",
+            p.notes
+        );
+        for o in [a(&["--commit"]), a(&[])] {
+            let (_, out, _) = run_with(&l, &o, &s, &o.stages(), &step);
+            let first = out.find("# ---- ").expect(&out);
+            let notes_at = out.find("# Notes (the plan's):\n").expect(&out);
+            assert!(notes_at < first, "{out}");
+            for n in &fitted {
+                let at = out
+                    .find(&format!("#   - vda -> /dev/vdb, fitted: {n}\n"))
+                    .expect(&out);
+                assert!(at < first, "{out}");
+            }
+        }
+        let log = std::fs::read_to_string(t.p(&format!("{RUN_DIR}/log/load.log"))).unwrap();
+        for n in &fitted {
+            assert!(
+                log.contains(&format!("note: vda -> /dev/vdb, fitted: {n}\n")),
+                "{log}"
+            );
+        }
+    }
+
+    /// Audit mut-1, the multi-disk way in: nothing changed on the target of
+    /// vda, the source's own disk, but the other target is blank.  The
+    /// partition stage runs for the blank one and takes every mapped disk:
+    /// the first is wiped too, and no --erase names it (layload.md,
+    /// "Safety" 2).
+    #[test]
+    fn an_own_disk_is_not_wiped_without_erase_for_another_disks_sake() {
+        use crate::load::layout::sample;
+        let two = sample::bios_mbr().replacen(
+            r#""disks": ["#,
+            r#""disks": [{"name": "vdy", "kind": "disk", "size_bytes": 1073741824, "logical_sector_size": 512, "model": null, "serial": null, "wwid": null,
+              "partition_table": {"type": "dos", "sector_size": 512, "disk_signature": "77aa77aa"},
+              "partitions": [{"name": "vdy1", "number": 1, "start_lba": 2048, "sectors": 100000, "type": "0x83", "bootable": false,
+                "content": {"type": "swap", "usage": "other", "uuid": "77777777-0000-4000-8000-000000000007", "label": null, "page_size": 4096}}],
+              "content": null},"#,
+            1,
+        );
+        let t = rescue(
+            "load-exec-own-disk-and-blank",
+            &own_mbr(&[
+                (0, 2048, 1_953_792),
+                (1, 1_955_840, 3_905_536),
+                (2, 5_861_376, 27_693_056),
+            ]),
+        );
+        t.disk("vdc", "253:32", &[], 512)
+            .file("/sys/block/vdc/size", "2097152\n");
+        let s = Sys::new(
+            t.root(),
+            Box::new(crate::sys::FakeRunner::default()),
+            true,
+        );
+        let l = Layout::from_json(crate::json::parse(&two).unwrap()).unwrap();
+        let o = opts_of(&[
+            "--map",
+            "vda=vdb",
+            "--map",
+            "vdy=vdc",
+            "--through",
+            "partition",
+            "--commit",
+        ]);
+        let ran = RefCell::new(Vec::new());
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            ran.borrow_mut().push(c.argv.join(" "));
+            Ok(Vec::new())
+        };
+        let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
+        assert!(
+            !ran.borrow().iter().any(|c| c == "wipefs --all /dev/vdb"),
+            "no --erase, yet (exit {code}) /dev/vdb was wiped:\n{out}{err}"
+        );
+    }
+
+    /// Audit lead-1: the restore stage's copy succeeds and a shared
+    /// snapshot's step fails.  A `--through` run again must not call the
+    /// stage done for the tree's /etc/fstab and leave the snapshot out for
+    /// good.
+    #[test]
+    fn through_runs_restore_again_after_a_shared_snapshot_failed() {
+        let (t, s, l) = restored("load-exec-snapshot-failed", "/usr/sbin/rustic-bko");
+        t.file("/usr/sbin/rustic-bko", "");
+        let with_snapshot = l.replace(
+            r#""subvolumes": [{"id": 256, "top_level": 5, "path": "<FS_TREE>/@rootfs", "readonly": false, "properties": {"compression": "zstd"}}],"#,
+            r#""subvolumes": [{"id": 256, "uuid": "u256", "parent_uuid": null, "top_level": 5, "path": "<FS_TREE>/@rootfs", "readonly": false, "properties": null},
+                {"id": 257, "uuid": "u257", "parent_uuid": "u256", "top_level": 5, "path": "<FS_TREE>/@rootfs/snap1", "readonly": true, "properties": null}],"#,
+        );
+        assert_ne!(with_snapshot, l);
+        let lay = Layout::from_json(crate::json::parse(&with_snapshot).unwrap()).unwrap();
+        let go = |how: &str, fail: bool| {
+            let o = opts_of(&[
+                "--map",
+                "vda=vdb",
+                "--repo",
+                "/srv/r",
+                "--password-file",
+                "/k/pw",
+                how,
+                "restore",
+                "--commit",
+            ]);
+            let snapshots = Cell::new(0);
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                if c.shell().contains("btrfs subvolume snapshot") {
+                    snapshots.set(snapshots.get() + 1);
+                    if fail {
+                        return Err("no space left".to_string());
+                    }
+                }
+                Ok(Vec::new())
+            };
+            let (code, out, err) = run_with(&lay, &o, &s, &[Stage::Restore], &step);
+            (code, snapshots.get(), out + &err)
+        };
+        let (code, snapshots, text) = go("--only", true);
+        assert_eq!((code, snapshots), (EXIT_FAILED, 1), "{text}");
+        let (code, snapshots, text) = go("--through", false);
+        assert_eq!((code, snapshots), (EXIT_OK, 1), "{text}");
     }
 }

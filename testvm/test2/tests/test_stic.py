@@ -30,7 +30,7 @@ REPO = os.path.dirname(os.path.dirname(T2))
 FIX = os.path.join(TESTS, "fixtures", "p4")
 sys.path.insert(0, T2)
 
-from t2lib import keys, rows_stic, stic  # noqa: E402
+from t2lib import keys, plan as planmod, rows_stic, stic  # noqa: E402
 
 
 def load_module(name, path):
@@ -77,7 +77,7 @@ class TestManifests(unittest.TestCase):
         errs, reps, data = CM.check_stic(files)
         self.assertEqual(errs, [], "\n".join(errs[:20]))
         entries = CM.spec_entries(data)
-        self.assertEqual(len(entries), 91)   # (73, the five arm64 checks of docs/design/arm64.md A6, neon24, openbsd8-crypt, ubuntu24-luks, guix15-luks, guix15-lvm, guix15-zfs, pclinuxos, pclinuxos-bios, mageia10, kdelinux, alpine325, tinyhat64, gnomeos51)
+        self.assertEqual(len(entries), 93)   # (73, the five arm64 checks of docs/design/arm64.md A6, neon24, openbsd8-crypt, ubuntu24-luks, guix15-luks, guix15-lvm, guix15-zfs, pclinuxos, pclinuxos-bios, mageia10, kdelinux, alpine325, tinyhat64, gnomeos51, gentoo-btrfs, steamos3)
         self.assertEqual(sorted(entries), DRIVE.all_guests())
 
     def test_entries_name_what_the_checks_share(self):
@@ -245,7 +245,7 @@ class TestLint(unittest.TestCase):
                     continue        # (a __pycache__ left by a run without -B)
                 with open(os.path.join(base, g, fn), errors="replace") as f:
                     n += "${BKO_TESTVM:-" in f.read()
-        self.assertEqual(n, 93)   # (77, the five arm64 checks of docs/design/arm64.md A6, ubuntu24-luks's check.sh, guix15-luks's, guix15-lvm's, guix15-zfs's, pclinuxos's, pclinuxos-bios's, mageia10's, kdelinux's, tinyhat64's (no manifest entry or estimate yet), alpine325's, gnomeos51's)
+        self.assertEqual(n, 95)   # (77, the five arm64 checks of docs/design/arm64.md A6, ubuntu24-luks's check.sh, guix15-luks's, guix15-lvm's, guix15-zfs's, pclinuxos's, pclinuxos-bios's, mageia10's, kdelinux's, tinyhat64's (no manifest entry or estimate yet), alpine325's, gnomeos51's, gentoo-btrfs's, steamos3's)
 
     def test_torture_edits_match_torture_sh(self):
         # A check that rewrites torture.sh's text with sed must name text torture.sh still
@@ -710,10 +710,10 @@ class TestRowsStic(unittest.TestCase):
 # --- U4.5: stic.run with fake drive events ------------------------------------------------------
 
 class PC:
-    def __init__(self, cell, status, rule=None, reasons=(), key=None, klass=None, rep=None, via=None, inputs=None):
+    def __init__(self, cell, status, rule=None, reasons=(), key=None, klass=None, rep=None, via=None, inputs=None, own_host=None):
         self.cell, self.status, self.rule, self.reasons = cell, status, rule, list(reasons)
         self.keys = {"chopin": key or H64("9")}
-        self.klass, self.rep, self.via = klass, rep, via
+        self.klass, self.rep, self.via, self.own_host = klass, rep, via, own_host
         self.res = {"chopin": argparse.Namespace(inputs=inputs or {"bin": {"x/restic-bko": "sha256:" + H64("a")}},
                                                  spec={"path": "testvm/test2/stic/manifests.json#x", "sha256": H64("b")})}
 
@@ -740,17 +740,16 @@ class Plan:
 
 class RunCtx:
     def __init__(self, mac_dir):
-        self.checkout = REPO
+        # autorewritten
+        self.checkout, self.drive = REPO, DRIVE
         self.hosts = ["chopin"]
         self.facts = {"chopin": {}}
         self.ledger = []
-        with open(os.path.join(REPO, "testvm", "test2", "classes.json")) as f:
-            self.classes = json.load(f)
-        self.drive = DRIVE
+        self.classes = load_json(os.path.join(REPO, "testvm", "test2", "classes.json"))
+        root, copy = "/home/m/backotter-work/t2core-p4", "6fff54b"
         self.options = {"run": {"id": MARK, "word": "SticTest2 rel4", "mac_dir": mac_dir, "hosts": ["chopin"],
-                                "host_root": "/home/m/backotter-work/t2core-p4/state",
-                                "copy": {"id": "6fff54b", "path": "/home/m/backotter-work/t2core-p4/copy/6fff54b",
-                                         "commit": "6fff54b" + "0" * 33, "dirty": {}}}}
+                                "host_root": f"{root}/state",
+                                "copy": {"id": copy, "path": f"{root}/copy/{copy}", "commit": copy + "0" * 33, "dirty": {}}}}
 
 
 class Proc:
@@ -796,7 +795,7 @@ class FakeEnv:
     answers; loads: host_load's; fail_at[mark]: the poll an error comes at."""
 
     def __init__(self, script, gate=None):
-        self.script, self.landed, self.files, self.mac, self.argvs = script, [], {}, [], []
+        self.script, self.landed, self.files, self.argvs = script, [], {}, []
         self.gate_mod = FakeGate() if gate is None else gate
         self.logs, self.rc, self.started, self.busy, self.loads = [], {}, {}, [], []
         self.fail_at, self.stopped, self.imgsums, self.outs = {}, [], [], {}
@@ -815,15 +814,6 @@ class FakeEnv:
 
     def rows(self, hosts):
         return list(self.landed)
-
-    def append_mac(self, rows):
-        out = []
-        for r in rows:
-            dup = [m for m in self.mac if m["origin"] == r["origin"]]
-            out.append((dup[0]["id"] if dup else f"mac-20261108T040000Z-{len(self.mac):08x}", not dup))
-            if not dup:
-                self.mac.append(dict(r, id=out[-1][0]))
-        return out
 
     def spawn(self, argv, log, env):
         self.argvs.append(argv)
@@ -883,7 +873,8 @@ class TestSticRun(unittest.TestCase):
                     classes=[{"class": "B2", "rep": "stic:freebsd15",
                               "members": ["stic:freebsd15", "stic:freebsd15-geli", "stic:ghostbsd26-zfs"]}])
 
-    def test_representative_pass_writes_class_rows(self):
+    def test_representative_pass(self):
+        """run.py's finish() writes the class rows (test_derived_rows.py), by its row."""
         env = FakeEnv({MARK: [(1, row("freebsd15", "PASS", needs={"x": "PASS", "y": "LIMIT"}, n=1))]})
         res = stic.SticRun(self.ctx, self.b2_plan(), env).go()
         cells = env.files[("chopin", "/home/m/backotter-work/t2core-p4/state/runs/" + MARK + "/cells.json")]
@@ -897,16 +888,10 @@ class TestSticRun(unittest.TestCase):
                         ("--bin", "~/backotter-work/roundrel4/bin")):
             self.assertEqual(a[a.index(flag) + 1], v)
         self.assertEqual(a[-2:], ["rel4", "freebsd15"])
-        cls = [m for m in env.mac if m["kind"] == "class"]
-        self.assertEqual(sorted(m["cell"] for m in cls), ["stic:freebsd15-geli", "stic:ghostbsd26-zfs"])
-        for m in cls:
-            self.assertEqual((m["via"], m["rule"], m["verdict"], m["origin"].split(":")[0]),
-                             ("chopin-20261108T030100Z-00000001", "class:B2", "PASS", "derived"))
-            self.assertEqual(m["needs"], {"x": "PASS", "y": "LIMIT"})
         self.assertEqual(res["exit"], 0)
         out = {c["cell"]: c["outcome"] for c in res["cells"]}
-        self.assertEqual(out, {"stic:freebsd15": "ran", "stic:freebsd15-geli": "class", "stic:ghostbsd26-zfs": "class",
-                               "stic:debian12": "skipped"})
+        self.assertEqual(out, {"stic:freebsd15": "ran", "stic:freebsd15-geli": "class-pending",
+                               "stic:ghostbsd26-zfs": "class-pending", "stic:debian12": "skipped"})
 
     def test_representative_fail_reruns_and_fans_out(self):
         env = FakeEnv({MARK: [(1, row("freebsd15", "FAIL", needs={"x": "FAIL"}, n=1))],
@@ -923,7 +908,6 @@ class TestSticRun(unittest.TestCase):
         a2 = env.argvs[1]
         self.assertEqual((a2[a2.index("--logs-mark") + 1], a2[a2.index("--t2-attempt") + 1]), (MARK + "-r2", "2"))
         self.assertTrue(a2[a2.index("--t2-cells") + 1].endswith("/cells-r2.json"))
-        self.assertEqual([m for m in env.mac if m["kind"] == "class"], [])   # they ran themselves
         self.assertEqual(res["exit"], 1)   # FLAKY-FAIL fails the run
         verdicts = {c["cell"]: c["verdict"] for c in res["cells"]}
         self.assertEqual(verdicts["stic:freebsd15"], "FLAKY-FAIL")
@@ -942,7 +926,6 @@ class TestSticRun(unittest.TestCase):
         self.assertEqual((r2["freebsd15"]["flake"], r2["freebsd15"]["attempt"]), (fl, 2))
         self.assertEqual((r2["freebsd15-geli"]["rule"], r2["freebsd15-geli"]["attempt"]), ("fanout:B2", 1))
         self.assertIn("a known flake", r2["freebsd15-geli"]["reasons"][0])
-        self.assertEqual([m for m in env.mac if m["kind"] == "class"], [])   # they ran themselves
         self.assertEqual(res["exit"], 0)
 
     def test_known_flake_representative_failing_again_covers_nothing(self):
@@ -957,7 +940,6 @@ class TestSticRun(unittest.TestCase):
         out = {c["cell"]: (c["outcome"], c["verdict"]) for c in res["cells"]}
         self.assertEqual(out["stic:freebsd15-geli"], ("ran", "PASS"))
         self.assertEqual(out["stic:ghostbsd26-zfs"], ("ran", "FAIL"))
-        self.assertEqual([m for m in env.mac if m["kind"] == "class"], [])
         self.assertEqual(res["exit"], 1)
 
     def test_stop_rules(self):
@@ -982,26 +964,6 @@ class TestSticRun(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.tmp, "stop")))
         self.assertEqual(len(env.argvs), 1)   # stopped: no rerun round
         self.assertTrue(res["stops"][0].startswith("stop-run"), res["stops"])
-
-    def test_carried_rows_on_a_bare_word(self):
-        plan = Plan([PC("stic:dragonfly6", "carried", "carry:affected-v1", ["affected.sh says linux freebsd"],
-                        via="chopin-20261107T010000Z-0000abcd")])
-        env = FakeEnv({})
-        stic.SticRun(self.ctx, plan, env).go()
-        self.assertEqual([(m["kind"], m["cell"], m["via"], m["rule"]) for m in env.mac],
-                         [("carried", "stic:dragonfly6", "chopin-20261107T010000Z-0000abcd", "carry:affected-v1")])
-        env2 = FakeEnv({})
-        plan.word.form = "names"
-        stic.SticRun(self.ctx, plan, env2).go()
-        self.assertEqual(env2.mac, [])   # only bare runs write carried rows
-
-    def test_derived_rows_are_valid_rows(self):
-        from t2lib import ledger
-        env = FakeEnv({MARK: [(1, row("freebsd15", "PASS", n=1))]})
-        stic.SticRun(self.ctx, self.b2_plan(), env).go()
-        for m in env.mac:
-            c = ledger.complete({k: v for k, v in m.items() if k != "id"}, host="mac")
-            self.assertEqual(ledger.validate(c), [], m["origin"])
 
     def test_a_pending_round_needs_a_copy_on_every_build_host(self):
         """--hosts chopin: the round's units are still dealt over every build host of the table
@@ -1052,8 +1014,8 @@ class TestSticRun(unittest.TestCase):
         self.assertEqual(res["notes"][-1], "rekey: {'added': ['stic:pop24'], 'dropped': ['stic:zorin18']}")
 
     def test_under_run_py(self):
-        """Under run.py's lifecycle: its RunState writes cells.json and cells-r2.json, its
-        StopEngine answers, and run.py (not stic) writes the derived rows."""
+        """Under run.py's lifecycle: its RunState writes cells.json and cells-r2.json, and its
+        StopEngine answers."""
         from t2lib import run as runmod
 
         class RS:
@@ -1094,7 +1056,6 @@ class TestSticRun(unittest.TestCase):
         a = env.argvs[0]
         self.assertEqual((a[a.index("--t2-copy") + 1], a[a.index("--t2-cells") + 1]),
                          ("/home/m/c/6fff54b", "/home/m/s/runs/" + MARK + "/cells.json"))
-        self.assertEqual(env.mac, [])   # run.py's finish() writes the derived rows
         rows = {c["cell"]: c["rows"] for c in res["cells"]}
         # the decisive row last (run.py's decisive_id and the report read rows[-1]), and named as final_row
         self.assertEqual(rows["stic:freebsd15"], ["chopin-20261108T030100Z-00000001", "chopin-20261108T030200Z-00000002"])
@@ -1124,11 +1085,73 @@ class TestSticRun(unittest.TestCase):
         a = env.argvs[0]
         self.assertEqual(a[a.index("--logs-mark") + 1], MARK)
         self.assertEqual(a[a.index("--out") + 1], os.path.join(self.tmp, "drive"))
-        self.assertEqual(sorted(c["cell"] for c in res["cells"] if c["outcome"] == "class"),
+        self.assertEqual(sorted(c["cell"] for c in res["cells"] if c["outcome"] == "class-pending"),
                          ["stic:freebsd15-geli", "stic:ghostbsd26-zfs"])
         res2 = stic.resume(self.ctx, self.b2_plan(), env=env)   # done: nothing again
-        self.assertEqual(len(env.argvs), 1)
-        self.assertEqual(len(env.mac), 2)
+        self.assertEqual((len(env.argvs), res2["cells"]), (1, res["cells"]))
+
+
+class TestSticRunOwnHost(unittest.TestCase):
+    """A guest that must pass on one host (PlanCell.own_host): a drive.py round of its own there (script audit issue 7)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="t2-p4-own-host-")
+        self.ctx = RunCtx(self.tmp)
+        self.ctx.hosts = self.ctx.options["run"]["hosts"] = ["chopin", "cinqcent"]
+        self.plan = Plan([PC("stic:debian12", "due", "failed", own_host="chopin"), PC("stic:zorin18", "due", "new"),
+                          PC("stic:mint22", "due", "failed", own_host="cinqcent")])
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def rounds(self, env):
+        at = lambda a, flag: a[a.index(flag) + 1]  # noqa: E731
+        return [(at(a, "--logs-mark"), at(a, "--hosts"), os.path.basename(at(a, "--out")), a[a.index("rel4", a.index("--hosts")) + 1:])
+                for a in env.argvs]
+
+    def test_its_rounds_and_its_rerun(self):
+        env = FakeEnv({MARK: [(1, row("zorin18", "PASS", n=1)), (1, row("debian12", "FAIL", n=2)), (1, row("mint22", "PASS", n=3))],
+                       MARK + "-r2": [(1, row("debian12", "FLAKY-FAIL", mark=MARK + "-r2", attempt=2, n=4))]})
+        res = stic.SticRun(self.ctx, self.plan, env).go()
+        self.assertEqual(self.rounds(env), [(MARK, "chopin,cinqcent", "drive", ["zorin18"]), (MARK, "chopin", "drive-chopin", ["debian12"]),
+                                            (MARK, "cinqcent", "drive-cinqcent", ["mint22"]),
+                                            (MARK + "-r2", "chopin", "drive-r2-chopin", ["debian12"])])
+        self.assertEqual({c["cell"][5:]: c["verdict"] for c in res["cells"]},
+                         {"debian12": "FLAKY-FAIL", "zorin18": "PASS", "mint22": "PASS"})
+        # both hosts' cells.json name it: drive.py reads one path on every host
+        for h in self.ctx.hosts:
+            doc = env.files[(h, "/home/m/backotter-work/t2core-p4/state/runs/" + MARK + "/cells.json")]
+            self.assertEqual(sorted(doc["cells"]), ["debian12", "mint22", "zorin18"])
+
+    def test_resumed(self):
+        env = FakeEnv({MARK: [(1, row(g, "PASS", n=i)) for i, g in enumerate(("zorin18", "debian12", "mint22"))]})
+        sr = stic.SticRun(self.ctx, self.plan, env)
+        sr.setup()
+        sr.state = {"phase": "drive1", "due": [c.cell for c in self.plan.cells], "start": "2026-11-08T03:00:00Z"}
+        sr.save()
+        res = stic.resume(self.ctx, self.plan, env=env)
+        self.assertEqual([r[1:3] for r in self.rounds(env)],
+                         [("chopin,cinqcent", "drive"), ("chopin", "drive-chopin"), ("cinqcent", "drive-cinqcent")])
+        self.assertEqual(res["exit"], 0)
+
+    def test_a_stop_in_the_first_round_starts_no_other(self):
+        self.plan.cells.append(PC("stic:debian13", "due", "new"))
+        env = FakeEnv({MARK: [(1, row("zorin18", "HARNESS", n=1)), (1, row("debian13", "LOST", n=2))]})
+        res = stic.SticRun(self.ctx, self.plan, env).go()
+        self.assertEqual([r[2] for r in self.rounds(env)], ["drive"])
+        self.assertEqual(res["exit"], 1)
+
+    def test_refused_only_when_every_round_is(self):
+        env = FakeEnv({})
+        env.rc = {MARK: 1}
+        env.started = {MARK: []}
+        self.assertEqual(stic.SticRun(self.ctx, self.plan, env).go()["exit"], 2)
+        shutil.rmtree(self.tmp)
+        os.makedirs(self.tmp)
+        env = FakeEnv({MARK: [(1, row("zorin18", "PASS", n=1))]})
+        env.rc = {MARK: 1}
+        env.started = {MARK: []}
+        self.assertEqual(stic.SticRun(self.ctx, self.plan, env).go()["exit"], 1)
 
 
 # --- stic.run's exit, gate, host rules, resume and threads (the reviews of P4) ------------------------
@@ -1248,6 +1271,27 @@ class TestSticRunGate(unittest.TestCase):
         self.assertEqual(sorted(gate.ran), [("fast", ["gate:bin:abi"]), ("slow", ["gate:loop:linux@chopin"])])
         self.assertEqual((res["exit"], len(env.argvs)), (0, 1))
 
+    def test_it_says_whose_pass_stands_for_a_loop(self):
+        """A gate layer one host of a class runs: the log and the report name the host whose PASS
+        stands for the others, or whose run will."""
+        class G(FakeGate):
+            def gate_plan(self, ctx):
+                p = planmod.Plan(None, "gate")
+                p.cells = [planmod.PlanCell(c, "gate") for c in ("gate:loop:linux@cage", "gate:loop:linux@copland")]
+                p.cells[0].status = "due"
+                p.cells[1].status, p.cells[1].klass, p.cells[1].rep = "class-pending", "one small host runs it", "gate:loop:linux@cage"
+                p.notes = ["another host's PASS stands: gate:loop:sparse cage's (cage-1) for copland", "disk differs"]
+                return p
+
+        gate = G()
+        env = FakeEnv({MARK: [(1, row("debian12", "PASS", n=1))]}, gate=gate)
+        res = stic.SticRun(self.ctx, Plan([PC("stic:debian12", "due", "changed:bin")]), env).go()
+        want = ["gate: class-pending: gate:loop:linux@copland (one small host runs it, covered if gate:loop:linux@cage passes)",
+                "gate: another host's PASS stands: gate:loop:sparse cage's (cage-1) for copland"]
+        self.assertEqual([n for n in res["notes"] if n.startswith("gate: ")], want)
+        self.assertEqual([m for m in env.logs if m in want], want)
+        self.assertEqual(gate.ran, [("slow", ["gate:loop:linux@cage"])])
+
     def test_slow_gate_is_in_the_line_before_drive_py(self):
         """The slow gate's layers' jobs go into cmp-run.sh's line before drive.py starts any check
         (2026-11-18: a 13.7 GiB loop layer behind qubes43's check held chopin for 74 min)."""
@@ -1361,25 +1405,25 @@ class TestSticRunHosts(unittest.TestCase):
             return f.read()
 
     def test_swap_out(self):
-        res, env = self.run_with([{"pswpout": 100, "ours": 0, "page": 4096},
-                                  {"pswpout": 100 + (2 << 30) // 4096, "ours": 0, "page": 4096}])
+        res, env = self.run_with([{"swap_out": {"how": "disk:sda3", "bytes": 100}, "ours": 0},
+                                  {"swap_out": {"how": "disk:sda3", "bytes": 100 + (2 << 30)}, "ours": 0}])
         self.assertEqual(res["stops"], [])                       # a host's swap stops no run
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "stop")))
-        self.assertEqual(self.hold_file(), "chopin chopin: 2.00 GiB swapped out in the last 10 min\n")
+        self.assertEqual(self.hold_file(), "chopin chopin: 2.00 GiB swapped out to disk in the last 10 min\n")
         self.assertEqual(res["exit"], 0)
         argv = env.argvs[0]
         self.assertEqual(argv[argv.index("--hold-file") + 1], os.path.join(self.tmp, "hold"))
 
     def test_swap_base_from_the_run_start_facts(self):
         ctx = RunCtx(self.tmp)
-        ctx.options["facts_start"] = {"chopin": {"preflight": {"pswpout": 10}}}
-        res, env = self.run_with([{"pswpout": 10 + (1 << 30) // 4096 + 1, "ours": 0, "page": 4096}], ctx)
+        ctx.options["facts_start"] = {"chopin": {"preflight": {"pswpout": 7, "swap_out": {"how": "disk:sda3", "bytes": 10}}}}
+        res, env = self.run_with([{"swap_out": {"how": "disk:sda3", "bytes": 10 + (1 << 30) + 4096}, "ours": 0}], ctx)
         self.assertEqual(res["stops"], [])
-        self.assertTrue(self.hold_file().startswith("chopin chopin: 1.00 GiB swapped out"), self.hold_file())
+        self.assertTrue(self.hold_file().startswith("chopin chopin: 1.00 GiB swapped out to disk"), self.hold_file())
 
     def test_write_budget_counts_our_jobs_only(self):
-        res, env = self.run_with([{"pswpout": 0, "ours": 3.9e9, "page": 4096},
-                                  {"pswpout": 0, "ours": 4.2e9, "page": 4096}])
+        res, env = self.run_with([{"swap_out": {"how": "disk:sda3", "bytes": 0}, "ours": 3.9e9},
+                                  {"swap_out": {"how": "disk:sda3", "bytes": 0}, "ours": 4.2e9}])
         self.assertEqual(res["stops"], ["stop-starts: chopin: this run's jobs wrote 4.20 GB, over 4 GB"])
 
     def test_under_run_pys_stop_engine(self):
@@ -1388,16 +1432,16 @@ class TestSticRunHosts(unittest.TestCase):
         sr = stic.SticRun(RunCtx(self.tmp), Plan([]), FakeEnv({}))
         sr.engine = eng
         sr.setup()
-        sr.env.loads = [{"pswpout": 0, "ours": 0, "page": 4096}, {"pswpout": (3 << 30) // 4096, "ours": 0, "page": 4096}]
+        sr.env.loads = [{"swap_out": {"how": "disk:sda3", "bytes": 0}, "ours": 0}, {"swap_out": {"how": "disk:sda3", "bytes": 3 << 30}, "ours": 0}]
         sr.check_hosts()
         sr.check_hosts()
         self.assertEqual(sr.stops, [])
-        self.assertTrue(eng.held()["chopin"].startswith("chopin: 3.00 GiB swapped out in the last 10 min"), eng.held())
+        self.assertTrue(eng.held()["chopin"].startswith("chopin: 3.00 GiB swapped out to disk in the last 10 min"), eng.held())
         self.assertEqual(sr.state["held"], eng.held())
         self.assertTrue(self.hold_file().startswith("chopin chopin: 3.00 GiB"))
 
     def test_no_host_figures_stop_nothing(self):
-        res, env = self.run_with([None, {"pswpout": None, "ours": None}])
+        res, env = self.run_with([None, {"swap_out": None, "ours": None}])
         self.assertEqual((res["stops"], res["exit"]), ([], 0))
 
     def test_write_budget_leaves_out_ssd_scratch(self):
@@ -1405,10 +1449,10 @@ class TestSticRunHosts(unittest.TestCase):
         line's scratch=ssd: img-speed F9) wrote there on purpose; the write rule leaves it
         out, as HoltTest2's does.  debian13-zfs on choubox (t2s-20261208T1133-0a63) wrote
         33.13 GB that way and stopped the round's starts and its reruns."""
-        res, env = self.run_with([{"pswpout": 0, "ours": 33.13e9, "kept": 33.13e9, "page": 4096},
-                                  {"pswpout": 0, "ours": 33.15e9, "kept": 33.13e9, "page": 4096}])
+        res, env = self.run_with([{"swap_out": {"how": "disk:sda3", "bytes": 0}, "ours": 33.13e9, "kept": 33.13e9},
+                                  {"swap_out": {"how": "disk:sda3", "bytes": 0}, "ours": 33.15e9, "kept": 33.13e9}])
         self.assertEqual((res["stops"], res["exit"]), ([], 0))
-        res, env = self.run_with([{"pswpout": 0, "ours": 37.2e9, "kept": 33.0e9, "page": 4096}])
+        res, env = self.run_with([{"swap_out": {"how": "disk:sda3", "bytes": 0}, "ours": 37.2e9, "kept": 33.0e9}])
         self.assertEqual(res["stops"], ["stop-starts: chopin: this run's jobs wrote 37.20 GB (33.00 GB of it a failed "
                                         "run's kept state or a job's SSD scratch on /bkoscratch, not counted; 4.20 GB "
                                         "counted), over 4 GB"])
@@ -1419,7 +1463,7 @@ class TestSticRunHosts(unittest.TestCase):
         sr = stic.SticRun(RunCtx(self.tmp), Plan([]), FakeEnv({}))
         sr.engine = eng
         sr.setup()
-        sr.env.loads = [{"pswpout": 0, "ours": 33.13e9, "kept": 33.13e9, "page": 4096}]
+        sr.env.loads = [{"swap_out": {"how": "disk:sda3", "bytes": 0}, "ours": 33.13e9, "kept": 33.13e9}]
         sr.check_hosts()
         self.assertEqual((sr.stops, eng.stops), ([], []))
         self.assertEqual(sr.state["host_load"]["chopin"]["kept_bytes"], 33.13e9)

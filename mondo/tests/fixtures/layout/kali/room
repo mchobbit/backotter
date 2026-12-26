@@ -1,0 +1,8 @@
+sets 4 /
+sets 1 /	/boot/efi
+sets 1 /	/usr
+sets 1 /	/usr	/var
+sets 104 /usr
+sets 7 /var
+big 314572800 /
+big 282136576 /var

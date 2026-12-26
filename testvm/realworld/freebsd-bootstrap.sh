@@ -4,8 +4,15 @@
 # repository staged on BackShot1's lane drive (docs/design/freebsd-bs1.md,
 # "The install", D6).  As root (mdo), on the stick, over SSH:
 #
-#   freebsd-bootstrap.sh SERIAL LAYOUT MEDIA_DIR KEYS_DIR HOSTNAME
+#   freebsd-bootstrap.sh [--release R] SERIAL LAYOUT MEDIA_DIR KEYS_DIR HOSTNAME
 #
+#   --release  the FreeBSD release MEDIA_DIR's repository holds: 15.2 (the
+#              default since 2026-12-19) or 15.1; refused unless
+#              MEDIA_DIR/offline has its FreeBSD-runtime-R.pkg.  The
+#              installer itself is the stick's
+#              (its bsdinstall, zfsboot, pkg and kernel: 15.1's on the lane's
+#              stick, whichever release is installed); the release picks the
+#              packages, and which of the repairs below apply (REPAIRS)
 #   SERIAL     the one disk to ERASE, by its FreeBSD ident (diskinfo -v,
 #              "Disk ident."); it must be bs1.conf's INTERNAL_SERIAL
 #   LAYOUT     zfs        ESP, 8 GiB swap, pool zroot (BE zroot/ROOT/default)
@@ -14,12 +21,23 @@
 #                         passphrase at boot), swap onetime-encrypted; the
 #                         passphrase is KEYS_DIR/disk-passphrase's bytes,
 #                         answered to the installer by bsddialog-bs1
+#              zfs-bootpool-geli
+#                         zfs-geli with the installer's boot pool
+#                         (ZFSBOOT_BOOT_POOL, 2 GiB): ESP, a plain pool
+#                         bootpool for /boot, swap onetime-encrypted, zroot
+#                         on GELI made without GELIBOOT (geli init -b),
+#                         keyed by the passphrase and /boot/encryption.key
+#                         (loader.conf's geli_PROV_keyfile0_*); loader.lua
+#                         asks "GELI Passphrase:" until bs1-adopt's family F
+#                         (bs1-luks, D7) reads it from the lane drive; the
+#                         ESP's fstab entry is made "late" (below)
 #   MEDIA_DIR  the memstick's usr/freebsd-packages (offline/, the repository
 #              the install takes every package from): the lane drive's
-#              backshot1/freebsd/media
+#              backshot1/freebsd/media-15.2 (15.2's: TOOLS_DIR/freebsd/media-15.2,
+#              staged), or backshot1/freebsd/media (15.1's, with --release 15.1)
 #   KEYS_DIR   authorized_keys (root's login) and ssh_host_ed25519_key{,.pub}
 #              (the fixed host key): the lane drive's backshot1/keys
-#   HOSTNAME   the installed system's host name (BackShot1's: thinkpad)
+#   HOSTNAME   the installed system's host name (BackShot1's: a100)
 #
 # It refuses unless this is the FreeBSD rescue stick booted by UEFI, D3's
 # guard (bs1-lane guard --lane, by the bs1.conf beside backshot1/'s scripts)
@@ -39,7 +57,8 @@
 # /mnt would cover the lane drive at /mnt/bs1-backup), and the guests'
 # bsdinstall() wrapper for 15.1's ZFS `umount -F` failure.  Its setup part,
 # chrooted: the host name, DHCP on every interface, sshd with the fixed host
-# key alone (rsa and ecdsa off), root's authorized_keys, PermitRootLogin
+# key alone (rsa and ecdsa off, and 15.2's mldsa44-ed25519 where the new
+# system's rc.d/sshd makes one), root's authorized_keys, PermitRootLogin
 # prohibit-password, root's password locked.  The keys go from KEYS_DIR to
 # this script's directory in /tmp (mode 700) before the install, from there
 # into the new system's /tmp after the installer's config step, and are
@@ -50,13 +69,14 @@
 # dialog when one labelled FreeBSD exists, so this makes it: "FreeBSD", the
 # new ESP's \efi\freebsd\loader.efi (efibootmgr --create puts it first in
 # BootOrder, as the installer does), after deleting the entries labelled
-# FreeBSD that pointed at this disk's partitions before the wipe (the last
-# install's); then BootNext to it.  Prints BKO-FREEBSD-INSTALL-OK.
+# FreeBSD or GhostBSD (ghostbsd-bootstrap.sh's, F13) that pointed at this
+# disk's partitions before the wipe (the last install's); then BootNext to
+# it.  Prints which repairs fired (umount: ...), then BKO-FREEBSD-INSTALL-OK.
 
 set -eu
 PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
 export PATH
-USAGE="usage: freebsd-bootstrap.sh SERIAL LAYOUT MEDIA_DIR KEYS_DIR HOSTNAME"
+USAGE="usage: freebsd-bootstrap.sh [--release R] SERIAL LAYOUT MEDIA_DIR KEYS_DIR HOSTNAME"
 RUNDIR=/var/run/backotter
 OUT=$RUNDIR/freebsd-install.out
 EXIT=$RUNDIR/freebsd-install.exit
@@ -94,21 +114,28 @@ disk_of() {
         if [ "$p" = "$d" ] || echo "$p" | grep -Eq "^$d((p|s)[0-9]+[a-h]?)\$"; then echo "$d"; return 0; fi
     done
 }
-# entries_on GUIDS: the boot entries labelled $LABEL whose HD() node names one
-# of GUIDS (lower case, one per line, in a file).
+# entries_on GUIDS [LABELS]: the boot entries labelled one of LABELS (a
+# comma-separated list; $LABEL without one) whose HD() node names one of
+# GUIDS (lower case, one per line, in a file).
 entries_on() {
-    efibootmgr -v 2>/dev/null | awk -v l="$LABEL" -v f="$1" '
-        BEGIN { while ((getline g <f) > 0) if (g != "") want[g] = 1 }
+    efibootmgr -v 2>/dev/null | awk -v ls="${2:-$LABEL}" -v f="$1" '
+        BEGIN { while ((getline g <f) > 0) if (g != "") want[g] = 1; nl = split(ls, lab, ",") }
         match($0, /^[+ ]?Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][* ] /) {
             n = toupper(substr($0, RSTART + RLENGTH - 6, 4))
             d = substr($0, RSTART + RLENGTH)
-            if (index(d, l " ") != 1 || substr(d, length(l) + 2) !~ /^[A-Za-z]+\(/) next
+            ok = 0
+            for (i = 1; i <= nl; i++) { l = lab[i]; if (index(d, l " ") == 1 && substr(d, length(l) + 2) ~ /^[A-Za-z]+\(/) ok = 1 }
+            if (!ok) next
             h = tolower(d)
             if (match(h, /hd\([0-9]+,gpt,[0-9a-f-]+/)) {
                 g = substr(h, RSTART, RLENGTH); sub(/.*,/, "", g)
                 if (g in want) print n
             }
         }'
+}
+# entry_label N: Boot N's label (its description's first word).
+entry_label() {
+    efibootmgr -v 2>/dev/null | sed -n "s/^[+ ]\{0,1\}Boot$1[* ] \([^ ]*\) .*/\1/p" | head -n 1
 }
 # clear_part P: what the last install left on its partition P, before the
 # new layout's partitions are laid over it: ZFS labels and GELI metadata
@@ -140,7 +167,12 @@ if [ "${1:-}" = --run ]; then
         [ "$p" = "$DISK" ] || clear_part "$p"
     done
     export BSDINSTALL_CHROOT=$CHROOT
-    [ "$LAYOUT" != zfs-geli ] || PATH=$W/bin:$PATH
+    # zfsboot's boot pool mounts a tmpfs on the new root before anything
+    # makes it, and on a failed mount in a script it starts over, for good
+    # (F11: the default /mnt exists, $CHROOT doesn't).  Empty (checked
+    # above), and removed at the end.
+    mkdir -p "$CHROOT"
+    case $LAYOUT in *-geli) PATH=$W/bin:$PATH ;; esac
     step "bsdinstall script ($LAYOUT on $DISK; new root $CHROOT)"
     if ! bsdinstall script "$W/installerconfig"; then
         echo "bsdinstall script failed; its log, the end:"
@@ -148,6 +180,14 @@ if [ "${1:-}" = --run ]; then
         exit 1
     fi
     rm -rf "$W/keys" "$W/geli"
+    # What the wrapper's repairs met (REPAIRS): whether each is still needed.
+    if [ -s "$W/repairs" ]; then sed 's/^/  repair: /' "$W/repairs"; fi
+    # zroot is exported; the boot pool (zfs-bootpool-geli) may not be.
+    for p in $(zpool list -H -o name 2>/dev/null); do
+        if zpool list -vHP "$p" 2>/dev/null | awk '$1 ~ /^\/dev\// { print $1 }' | while read -r v; do [ "$(disk_of "$v")" != "$DISK" ] || exit 1; done; then :; else
+            zpool export "$p" && echo "  pool $p exported"
+        fi
+    done
     # The pool is exported; its GELI provider stays attached until this.
     for g in $(geli status -s 2>/dev/null | awk '{ print $1 }'); do
         [ "$(disk_of "/dev/$g")" != "$DISK" ] || { geli detach "$g" && echo "  $g detached"; }
@@ -164,8 +204,9 @@ if [ "${1:-}" = --run ]; then
     mount -t msdosfs -o ro "/dev/$esp" "$W/esp"
     loader=$W/esp/efi/freebsd/loader.efi
     if [ ! -s "$loader" ]; then umount "$W/esp"; echo "no efi/freebsd/loader.efi on $esp"; exit 1; fi
-    for n in $(entries_on "$W/stale-guids"); do
-        echo "  deleting Boot$n, the last install's $LABEL entry on $DISK"
+    # (GhostBSD's too: the lane's other install, ghostbsd-bootstrap.sh.)
+    for n in $(entries_on "$W/stale-guids" "FreeBSD,GhostBSD"); do
+        echo "  deleting Boot$n, the last install's $(entry_label "$n") entry on $DISK"
         efibootmgr -B -b "$n" >/dev/null
     done
     efibootmgr -v 2>/dev/null | sed -n 's/^[+ ]\{0,1\}Boot\([0-9A-Fa-f]\{4\}\).*/\1/p' | sort >"$W/before"
@@ -188,6 +229,11 @@ fi
 
 # ---------------------------------------------------------------------------
 # The checks, in the foreground, then the start.
+REL=15.2
+if [ "${1:-}" = --release ]; then
+    REL=${2:?$USAGE}
+    shift 2
+fi
 SERIAL=${1:?$USAGE}
 LAYOUT=${2:?$USAGE}
 MEDIA=${3:?$USAGE}
@@ -195,17 +241,41 @@ KEYS=${4:?$USAGE}
 HOST=${5:?$USAGE}
 [ $# -eq 5 ] || die "$USAGE"
 
+# REPAIRS: what each release needs of the bootstrap, each guarded by its
+# flag rather than dropped.  The installer is the stick's whatever the
+# release (15.1's bsdinstall), so FIX_UMOUNT (its umount step's failure on a
+# ZFS root, ignored) and FIX_BOOTPOOL's first half (the boot pool unmounted,
+# not exported, in that step) hang on the stick; FIX_BOOTPOOL's second half
+# (its zpool.cache copied to /etc/zfs) and FIX_ESP_LATE (the ESP's fstab
+# line "late") on the installed release's rc.d.  15.2 (2026-12-18, read off
+# its verified memstick): rc.d/zpool, rc.d/zfs and rc.d/mountcritlocal are
+# 15.1's byte for byte, and so are bsdinstall's script, zfsboot, umount,
+# mount, config and bootconfig, so all three still apply.  15.2's rc.d/sshd
+# makes a fourth host key, mldsa44-ed25519 (on by default), which the setup
+# part turns off by what the new system's rc.d/sshd knows, not by release.
+case $REL in
+15.1) FIX_UMOUNT=1 FIX_BOOTPOOL=1 FIX_ESP_LATE=1 ;;
+15.2) FIX_UMOUNT=1 FIX_BOOTPOOL=1 FIX_ESP_LATE=1 ;;
+*) die "--release is 15.1 or 15.2, not \"$REL\" (a new one: read its memstick against REPAIRS first)" ;;
+esac
+
 [ "$(uname -s)" = FreeBSD ] || die "this is $(uname -s), not FreeBSD"
 [ "$(id -u)" -eq 0 ] || die "run it as root (mdo)"
 [ -e "$MARKER" ] || die "no $MARKER: this isn't the FreeBSD rescue stick"
 [ "$(sysctl -n machdep.bootmethod)" = UEFI ] || die "the stick wasn't booted by UEFI: the install is UEFI's"
-case $LAYOUT in zfs | ufs | zfs-geli) ;; *) die "LAYOUT is zfs, ufs or zfs-geli, not \"$LAYOUT\"" ;; esac
+case $LAYOUT in zfs | ufs | zfs-geli | zfs-bootpool-geli) ;; *) die "LAYOUT is zfs, ufs, zfs-geli or zfs-bootpool-geli, not \"$LAYOUT\"" ;; esac
+GELI=
+case $LAYOUT in *-geli) GELI=1 ;; esac
 echo "$HOST" | grep -Eq '^[a-z0-9][a-z0-9-]*$' || die "HOSTNAME \"$HOST\" isn't a plain host name"
 case $MEDIA in /*) ;; *) die "MEDIA_DIR must be an absolute path" ;; esac
 case $MEDIA/ in "$CHROOT"/*) die "MEDIA_DIR is under $CHROOT, the new system's root" ;; esac
 [ -s "$MEDIA/offline/packagesite.pkg" ] || die "no repository in $MEDIA (offline/packagesite.pkg): stage the memstick's usr/freebsd-packages there"
+if [ ! -s "$MEDIA/offline/FreeBSD-runtime-$REL.pkg" ]; then
+    have=$(cd "$MEDIA/offline" && ls FreeBSD-runtime-*.pkg 2>/dev/null | sed 's/^FreeBSD-runtime-//; s/\.pkg$//' | tr '\n' ' ')
+    die "$MEDIA isn't $REL's repository (no offline/FreeBSD-runtime-$REL.pkg; it holds ${have:-none}): --release names the media's release"
+fi
 for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub; do [ -s "$KEYS/$f" ] || die "no $KEYS/$f"; done
-[ "$LAYOUT" != zfs-geli ] || [ -s "$KEYS/disk-passphrase" ] || die "no $KEYS/disk-passphrase for zfs-geli"
+[ -z "$GELI" ] || [ -s "$KEYS/disk-passphrase" ] || die "no $KEYS/disk-passphrase for $LAYOUT"
 for t in bsdinstall script daemon efibootmgr gpart zpool geli fstyp diskinfo camcontrol; do
     command -v $t >/dev/null || die "this system has no $t"
 done
@@ -216,7 +286,7 @@ BS1=$(dirname "$HERE")
 if [ ! -s "$BS1/bs1.conf" ] || [ ! -s "$BS1/bs1-lane" ]; then
     die "no bs1.conf and bs1-lane in $BS1: run it from the lane drive's backshot1/freebsd/"
 fi
-[ "$LAYOUT" != zfs-geli ] || [ -s "$HERE/bsddialog-bs1" ] || die "no $HERE/bsddialog-bs1"
+[ -z "$GELI" ] || [ -s "$HERE/bsddialog-bs1" ] || die "no $HERE/bsddialog-bs1"
 INTERNAL_SERIAL=$(sh -c '. "$1"; echo "${INTERNAL_SERIAL:-}"' sh "$BS1/bs1.conf")
 [ -n "$INTERNAL_SERIAL" ] || die "$BS1/bs1.conf has no INTERNAL_SERIAL"
 [ "$SERIAL" = "$INTERNAL_SERIAL" ] || die "SERIAL $SERIAL isn't bs1.conf's INTERNAL_SERIAL ($INTERNAL_SERIAL)"
@@ -248,6 +318,7 @@ if [ -e "$CHROOT" ]; then
 fi
 if [ -s "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then die "an install is running already (pid $(cat "$PIDF"))"; fi
 
+echo "FreeBSD $REL from $MEDIA"
 echo "the disk to ERASE: /dev/$DISK ($SERIAL)"
 diskinfo -v "$DISK" | grep -E '# (mediasize in bytes|Disk descr\.|Disk ident\.|Attachment)'
 gpart show -l "$DISK" 2>/dev/null || echo "  (no partition table)"
@@ -261,7 +332,7 @@ for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub; do
     cp "$KEYS/$f" "$W/keys/$f"
 done
 chmod 600 "$W"/keys/*
-if [ "$LAYOUT" = zfs-geli ]; then
+if [ -n "$GELI" ]; then
     mkdir -m 700 "$W/geli"
     (umask 077; cp "$KEYS/disk-passphrase" "$W/geli/disk-passphrase")
     cp "$HERE/bsddialog-bs1" "$W/bin/bsddialog"
@@ -283,7 +354,7 @@ EOF
     echo "export COMPONENTS=base"
     echo "export BSDINSTALL_PKG_REPOS_DIR=$W/repos/"
     case $LAYOUT in
-    zfs | zfs-geli)
+    zfs | zfs-geli | zfs-bootpool-geli)
         echo "export ZFSBOOT_DISKS=$DISK"
         echo "export ZFSBOOT_VDEV_TYPE=stripe"
         echo "export ZFSBOOT_SWAP_MIRROR="
@@ -291,13 +362,21 @@ EOF
         echo "export ZFSBOOT_BOOT_TYPE=UEFI"
         echo "export ZFSBOOT_SWAP_SIZE=8g"
         echo "export ZFSBOOT_CONFIRM_LAYOUT=0"
-        if [ "$LAYOUT" = zfs-geli ]; then
+        if [ -n "$GELI" ]; then
             # The passphrase boxes: bsddialog-bs1, first in PATH.
             echo "export ZFSBOOT_GELI_ENCRYPTION=1"
             echo "export ZFSBOOT_SWAP_ENCRYPTION=1"
         else
             echo "export ZFSBOOT_GELI_ENCRYPTION="
             echo "export ZFSBOOT_SWAP_ENCRYPTION="
+        fi
+        # (Without it, zfsboot's GELI on UEFI is GELIBOOT, geli init -bg,
+        # with no key file: zfs-geli.)
+        if [ "$LAYOUT" = zfs-bootpool-geli ]; then
+            echo "export ZFSBOOT_BOOT_POOL=1"
+            echo "export ZFSBOOT_BOOT_POOL_SIZE=2g"
+        else
+            echo "export ZFSBOOT_BOOT_POOL="
         fi
         ;;
     ufs)
@@ -311,10 +390,49 @@ EOF
 # the keys go into the new system's /tmp for the setup part below.  On a ZFS
 # root 15.1's umount step fails ("umount -F FSTAB -a" with no entry: "fstab
 # reading failure"), which fails the install; the pool is exported cleanly
-# afterwards anyway, so that one step's result is ignored.
+# afterwards anyway, so that one step's result is ignored.  The boot pool
+# (zfs-bootpool-geli) is mounted inside zroot's tree, at the new root's
+# /bootpool, so the installer's "zpool export zroot" after this step found
+# zroot busy and failed the install (F11): it is unmounted first, not
+# exported.  Its zpool.cache (the loader loads it, and the kernel imports
+# the boot pool from it) lists both pools, and an export takes a pool out
+# of its cache file: exported while the file was reachable, the installed
+# system came up without the boot pool, /boot a dangling link.  Unmounted,
+# the file is out of reach of both exports.  And 15.1 doesn't import from
+# that file at boot anyway: the kernel imports only the root pool, and
+# rc.d/zpool reads /etc/zfs/zpool.cache or /boot/zfs/zpool.cache, the
+# latter on the boot pool itself.  So the file is copied to the new root's
+# /etc/zfs, where rc.d/zpool finds it and imports the boot pool (F11,
+# cinqcent 2026-12-15: without it, rc stopped at /boot/efi).  Each repair
+# runs only with its REPAIRS flag ($REL: umount ${FIX_UMOUNT:-off}, boot pool
+# ${FIX_BOOTPOOL:-off}), and says in $W/repairs what it met.
 bsdinstall() {
 	if [ "\$1" = umount ] && [ -n "\${ZFSBOOT_DISKS:-}" ]; then
-		command bsdinstall "\$@" || f_dprintf "BackOtter: ignoring the umount step's failure"
+		if command bsdinstall "\$@"; then
+			echo "umount: the step passed (FIX_UMOUNT not needed)" >>$W/repairs
+		elif [ -n "$FIX_UMOUNT" ]; then
+			echo "umount: the step failed, ignored (FIX_UMOUNT)" >>$W/repairs
+			f_dprintf "BackOtter: ignoring the umount step's failure"
+		else
+			echo "umount: the step failed (FIX_UMOUNT off for $REL)" >>$W/repairs
+			return 1
+		fi
+		if [ -n "\${ZFSBOOT_BOOT_POOL:-}" ] && [ -n "$FIX_BOOTPOOL" ]; then
+			mkdir -p "\$BSDINSTALL_CHROOT/etc/zfs"
+			if cp -p "\$BSDINSTALL_CHROOT/boot/zfs/zpool.cache" "\$BSDINSTALL_CHROOT/etc/zfs/zpool.cache"; then
+				echo "bootpool: zpool.cache copied to /etc/zfs (FIX_BOOTPOOL)" >>$W/repairs
+			else
+				f_dprintf "BackOtter: copying the boot pool's zpool.cache to /etc/zfs failed"
+			fi
+			zfs list -H -o name -r "\${ZFSBOOT_BOOT_POOL_NAME:-bootpool}" | sort -r | while read -r ds; do
+				[ "\$(zfs get -H -o value mounted "\$ds")" = yes ] || continue
+				if zfs unmount "\$ds"; then
+					echo "bootpool: \$ds unmounted, not exported (FIX_BOOTPOOL)" >>$W/repairs
+				else
+					f_dprintf "BackOtter: unmounting \$ds failed"
+				fi
+			done
+		fi
 	elif [ "\$1" = config ]; then
 		command bsdinstall "\$@" && cp -Rp $W/keys "\$BSDINSTALL_CHROOT/tmp/bko-bs1-keys"
 	else
@@ -326,6 +444,8 @@ bsdinstall() {
 # Post-install: runs inside the new system, chrooted.
 set -e
 sysrc hostname=$HOST ifconfig_DEFAULT=DHCP sshd_enable=YES sshd_rsa_enable=NO sshd_ecdsa_enable=NO
+# 15.2's rc.d/sshd makes a mldsa44-ed25519 host key too unless told not to.
+if grep -q 'sshd_mldsa44_ed25519_enable' /etc/rc.d/sshd; then sysrc sshd_mldsa44_ed25519_enable=NO; fi
 # Root's password locked ("*"); root logs in by key alone.
 pw usermod root -h -
 k=/tmp/bko-bs1-keys
@@ -337,6 +457,19 @@ rm -rf \$k
 # FreeBSD's sshd refuses root by default; the first setting in the file wins.
 printf '%s\n' '' '# BackShot1 (freebsd-bootstrap.sh)' 'PermitRootLogin prohibit-password' >>/etc/ssh/sshd_config
 EOF
+    if [ "$LAYOUT" = zfs-bootpool-geli ] && [ -n "$FIX_ESP_LATE" ]; then
+        # 15.1's zfsboot on UEFI with a boot pool puts the ESP in fstab at
+        # /boot/efi, through the /boot -> bootpool/boot link, but the boot
+        # pool is mounted by rc.d/zfs after mountcritlocal mounts fstab's
+        # entries: "mount: /bootpool/boot: No such file or directory", and
+        # rc stops in single-user mode (F11, cinqcent 2026-12-15).  So the
+        # ESP's entry is mounted late (mountlate), once the pool is there.
+        cat <<'EOF'
+awk -v OFS='\t' '$2 == "/boot/efi" && $4 !~ /(^|,)late(,|$)/ { $4 = $4 ",late" } { print }' /etc/fstab >/tmp/bko-fstab
+cat /tmp/bko-fstab >/etc/fstab
+rm -f /tmp/bko-fstab
+EOF
+    fi
 } >"$W/installerconfig"
 
 # Detached: daemon(8) supervises; script(1) gives the installer a terminal;

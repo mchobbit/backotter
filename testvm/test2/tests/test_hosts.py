@@ -14,6 +14,7 @@ import contextlib
 import importlib.machinery
 import importlib.util
 import io
+import json
 import os
 import re
 import subprocess
@@ -27,6 +28,7 @@ from unittest import mock
 # from 2026-11-29); before t2lib reads it.  A BKO_HOSTS_JSON already set wins.
 FARM_HOSTS = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "farm", "hosts.json"))
 os.environ.setdefault("BKO_HOSTS_JSON", FARM_HOSTS)
+HOSTS_JSON = os.environ["BKO_HOSTS_JSON"]   # the table these tests model
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 T2 = os.path.dirname(HERE)
@@ -44,6 +46,19 @@ def load(name, path):
     m = importlib.util.module_from_spec(spec)
     loader.exec_module(m)
     return m
+
+
+def farm(code):
+    """CODE's last expression (JSON) in a fresh python whose t2lib reads HOSTS_JSON: t2lib's
+    KNOWN_HOSTS and DEFAULT_HOSTS (and t2's copies) are set at its first import, which another
+    test module of the same process may have made under another table (test_host_table.py
+    imports it under the live testvm/hosts.json)."""
+    r = subprocess.run([sys.executable, "-I", "-B", "-c",
+                        "import json, sys; sys.path.insert(0, sys.argv[1]); T2 = sys.argv[1]\n" + code, T2],
+                       capture_output=True, text=True, env=dict(os.environ, BKO_HOSTS_JSON=HOSTS_JSON), timeout=60)
+    if r.returncode:
+        raise AssertionError(r.stderr)
+    return json.loads(r.stdout.splitlines()[-1])
 
 
 def read(*parts):
@@ -65,28 +80,40 @@ def write_bins(d, oses=("linux",)):
 
 class Hosts(unittest.TestCase):
     def test_known_and_default(self):
-        self.assertEqual(t2lib.KNOWN_HOSTS,
-                         ("chopin", "cinqcent", "copland", "cage", "czerny", "choubox", "bigfoot"))
-        self.assertEqual(t2lib.DEFAULT_HOSTS, ("chopin", "cinqcent", "copland", "cage", "czerny", "choubox"))
-        self.assertTrue(set(t2lib.DEFAULT_HOSTS) < set(t2lib.KNOWN_HOSTS))
+        known, default = map(tuple, farm("import t2lib; print(json.dumps([t2lib.KNOWN_HOSTS, t2lib.DEFAULT_HOSTS]))"))
+        self.assertEqual(known, ("chopin", "cinqcent", "copland", "cage", "czerny", "choubox", "bigfoot"))
+        self.assertEqual(default, ("chopin", "cinqcent", "copland", "cage", "czerny", "choubox"))
+        self.assertTrue(set(default) < set(known))
         # The one enabled host that is not a default one: bigfoot (docs/design/arm64.md A6).
-        self.assertEqual([h for h in t2lib.KNOWN_HOSTS if h not in t2lib.DEFAULT_HOSTS],
-                         ["bigfoot"])
+        self.assertEqual([h for h in known if h not in default], ["bigfoot"])
+        # (The live table's lists, choubox reserved and clementi a default host since
+        # 2026-12-13: test_host_table.)
 
     def test_t2_hosts_option(self):
-        with contextlib.redirect_stderr(io.StringIO()):
-            t2 = load("t2cli_hosts", os.path.join(T2, "t2"))
-        self.assertEqual(t2.hosts_opt({}), ["chopin", "cinqcent", "copland", "cage", "czerny", "choubox"])
-        self.assertEqual(t2.hosts_opt({"--hosts": "copland"}), ["copland"])
-        self.assertEqual(t2.hosts_opt({"--hosts": "chopin,copland,cinqcent"}), ["chopin", "copland", "cinqcent"])
-        self.assertEqual(t2.hosts_opt({"--hosts": "cage,copland"}), ["cage", "copland"])
-        self.assertEqual(t2.hosts_opt({"--hosts": "bigfoot"}), ["bigfoot"])
-        self.assertEqual(t2.hosts_opt({"--hosts": "choubox"}), ["choubox"])
-        self.assertEqual(t2.hosts_opt({"--hosts": "chopin,czerny"}), ["chopin", "czerny"])
-        with self.assertRaisesRegex(t2.Usage,
-                                    r"no such host liszt \(known: chopin, cinqcent, copland, cage, czerny, "
-                                    r"choubox, bigfoot\)"):
-            t2.hosts_opt({"--hosts": "chopin,liszt"})
+        cases = [None, "copland", "chopin,copland,cinqcent", "cage,copland", "bigfoot", "choubox", "chopin,czerny",
+                 "chopin,liszt"]
+        got = farm(
+            "import contextlib, importlib.machinery, importlib.util, io, os\n"
+            "loader = importlib.machinery.SourceFileLoader('t2cli_hosts', os.path.join(T2, 't2'))\n"
+            "t2 = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))\n"
+            "with contextlib.redirect_stderr(io.StringIO()):\n"
+            "    loader.exec_module(t2)\n"
+            "def one(h):\n"
+            "    try:\n"
+            "        return t2.hosts_opt({} if h is None else {'--hosts': h})\n"
+            "    except t2.Usage as e:\n"
+            "        return 'Usage: ' + str(e)\n"
+            f"print(json.dumps([one(h) for h in {cases!r}]))")
+        self.assertEqual(dict(zip(map(str, cases), got)), {
+            "None": ["chopin", "cinqcent", "copland", "cage", "czerny", "choubox"],
+            "copland": ["copland"],
+            "chopin,copland,cinqcent": ["chopin", "copland", "cinqcent"],
+            "cage,copland": ["cage", "copland"],
+            "bigfoot": ["bigfoot"],
+            "choubox": ["choubox"],   # (enabled in this table; not a known host of the live one: test_host_table)
+            "chopin,czerny": ["chopin", "czerny"],
+            "chopin,liszt": "Usage: --hosts: no such host liszt (known: chopin, cinqcent, copland, cage, czerny, "
+                            "choubox, bigfoot)"})
 
     def test_plan_gate_and_guest_defaults(self):
         self.assertEqual(plan.Ctx.__init__.__defaults__[1], t2lib.DEFAULT_HOSTS)
@@ -103,7 +130,7 @@ class Hosts(unittest.TestCase):
                          [f"loop:{n}@{h}" for n in ("linux", "sparse") for h in t2lib.DEFAULT_HOSTS])
 
     def test_leakscan_knows_every_host(self):
-        self.assertEqual(leakscan.HOSTS, t2lib.KNOWN_HOSTS)
+        self.assertLessEqual(set(t2lib.KNOWN_HOSTS), set(leakscan.HOSTS))   # (the live table's: test_host_table)
         self.assertEqual([c for c, _ in leakscan.pattern_findings("made on Copland, copied to copland.local")],
                          ["host", "host"])
         self.assertEqual(leakscan.pattern_findings("made on copland", True), [])
@@ -111,6 +138,8 @@ class Hosts(unittest.TestCase):
         self.assertEqual([c for c, _ in leakscan.pattern_findings("made on Bigfoot, copied to bigfoot.local")],
                          ["host", "host"])
         self.assertEqual([c for c, _ in leakscan.pattern_findings("made on Choubox, copied to choubox.local")],
+                         ["host", "host"])   # (out of the farm since 2026-12-13, its name still private)
+        self.assertEqual([c for c, _ in leakscan.pattern_findings("made on Clementi, copied to clementi.local")],
                          ["host", "host"])
         self.assertEqual(leakscan.pattern_findings("cages, encaged, a birdcage"), [])   # cage counts as a word only
 

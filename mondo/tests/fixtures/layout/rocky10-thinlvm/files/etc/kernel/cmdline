@@ -1,0 +1,1 @@
+root=/dev/mapper/rl_rocky10--thinlvm-root ro console=tty0 crashkernel=2G-64G:256M,64G-:512M resume=UUID=cd1e93eb-1518-44d6-b138-40afd77e8043 rd.lvm.lv=rl_rocky10-thinlvm/root rd.lvm.lv=rl_rocky10-thinlvm/swap console=ttyS0,115200n8 

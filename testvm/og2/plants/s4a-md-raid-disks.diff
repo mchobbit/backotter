@@ -1,0 +1,11 @@
+--- a/holt/src/probe/md.rs
++++ b/holt/src/probe/md.rs
+@@ -92,7 +92,7 @@
+     let mut d = Obj::new()
+         .set("metadata", version)
+         .set("level", level_name(level))
+-        .set("raid_disks", le32(b, 92))
++        .set("raid_disks", le32(b, 92).saturating_sub(1)) // OG2-PLANT: v1 raid_disks one short
+         .set("layout", le32(b, 76))
+         // Sectors past 2^64 bytes (a crafted or damaged member's) are the
+         // most there is, not wrapped round: load's size checks then report

@@ -687,12 +687,80 @@ class NewForms(unittest.TestCase):
         self.assertEqual(r.inputs["bin"]["linux/test-image"], keys.UNKNOWN_IMG)
 
     def test_wants_images(self):
-        self.assertTrue(keys.wants(self.specs, ("img",))["images"])
-        self.assertNotIn("images", keys.wants(self.specs, ("holt",)))
-
+        """ImgTest2's facts, and HoltTest2's: its +rescue cells boot the pinned images."""
+        for fam, want in (("img", True), ("holt", True), ("stic", None), ("gate", None)):
+            self.assertEqual(keys.wants(self.specs, (fam,)).get("images"), want, fam)
 
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+
+
+class RescueCells(unittest.TestCase):
+    """The repo's GUEST+rescue cells (docs/design/rescue-tui.md "The +rescue cells") key the bko-rescue
+    and the bko-holt the next image carries and the pinned image; no other cell keys a file of theirs."""
+    OF_THEIRS = ("testvm/holttest1d/rescue-drive.py", "testvm/holttest1d/config-part.py", "testvm/rescue/drive.py",
+                 "testvm/rescue/screen.py")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.src = keys.TreeSource(REPO)
+        cls.specs = keys.Specs(cls.src)
+        with open(os.path.join(REPO, "testvm/test2/classes.json"), encoding="utf-8") as f:
+            cls.guests = json.load(f)["holt"]["variants"]["rescue"]
+
+    def facts(self, plat, rescue=A):
+        """A host's facts: rescue-bin with bko-rescue RESCUE, an image that carries another."""
+        return {"host": "h", "versions": {}, "guests": {g: {"generation": "e" * 64, "files": {}} for g in self.guests},
+                "rescuers": {"images": {}, "bin": {}}, "rescue_bin": {"sums": {plat: rescue}, "commits": {}},
+                "images": {plat: {"bins": {"bko-rescue": B, "bko-holt": C}, "pin": {"sha256": D, "current": True}}}}
+
+    def cell(self, g, variant="+rescue", **opts):
+        plat = self.specs.get("holt").entry(g).get("plat") or "linux"
+        rescue = opts.pop("rescue", A)
+        return plat, keys.resolve(f"holt:{g}{variant}", self.src, self.facts(plat, rescue), self.specs, opts or None)
+
+    def test_what_they_key(self):
+        plats = set()
+        for g in self.guests:
+            plat, r = self.cell(g)
+            plats.add(plat)
+            self.assertEqual(sorted(r.inputs["bin"]), [f"{plat}/bko-holt", f"{plat}/bko-rescue"], g)
+            self.assertEqual(r.inputs["bin"][f"{plat}/bko-rescue"], "sha256:" + A, g)
+            self.assertTrue(r.inputs["bin"][f"{plat}/bko-holt"].startswith("code:"), g)
+            self.assertEqual(r.inputs["rescuer"][f"rescuer/img-{plat}"], "sha256:" + D, g)
+            h = r.inputs["harness"]
+            for p in self.OF_THEIRS + (f"testvm/holttest1d/img-boot.d/{plat}.json", "stick/boot-test.py"):
+                self.assertTrue(h.get(p, "").startswith("sha256:"), (g, p))
+            self.assertEqual({p for p in h if p.startswith("stick/haiku/")},
+                             {"stick/haiku/console", "stick/haiku/on-serial.py"} if g == "haiku6" else set())
+            self.assertEqual("stick/bsd/console" in h, plat != "linux")
+            self.assertNotEqual(self.cell(g, rescue="9" * 64)[1].key, r.key, g)     # a refresh of rescue-bin re-keys it
+        self.assertEqual(len(plats), len(self.guests))      # one a platform
+        self.assertEqual(plats, {"linux", "freebsd", "netbsd", "openbsd", "dragonfly", "illumos", "haiku"})
+
+    def test_no_other_cell_keys_theirs(self):
+        """Their lines in ht1.sh and ht1-bsd.sh are '# t2-only: rescue' blocks, their files their own."""
+        for g in self.guests:
+            for v in ("", "+img", "+oneshot"):
+                plat, r = self.cell(g, v)
+                self.assertNotIn(f"{plat}/bko-rescue", r.inputs["bin"])
+                self.assertFalse(set(self.OF_THEIRS) & set(r.inputs["harness"]), (g, v))
+                for p in ("testvm/holttest1d/ht1.sh", "testvm/holttest1d/ht1-bsd.sh"):
+                    if p not in r.inputs["harness"]:
+                        continue
+                    with open(os.path.join(REPO, p), "rb") as f:
+                        whole = f.read()
+                    self.assertNotIn(b"HT_RESCUE_BIN", keys.only_text(whole, v[1:] or None), (g, v, p))
+                    self.assertIn(b"HT_RESCUE_BIN", keys.only_text(whole, "rescue"), p)
+                    self.assertNotEqual(r.inputs["harness"][p], self.cell(g)[1].inputs["harness"][p], (g, v, p))
+
+    def test_a_rows_own_bko_rescue_is_the_one_its_run_drove(self):
+        """opts.rescue_sha256 (rows_holt.py): the sha256 the run read off the binary, not rescue-bin's."""
+        plat, r = self.cell("debian13", rescue_sha256={"linux": "7" * 64})
+        self.assertEqual(r.inputs["bin"]["linux/bko-rescue"], "sha256:" + "7" * 64)
+        plat, r = self.cell("debian13", rescue_sha256={})   # (a run that ended before it had one)
+        self.assertEqual(r.inputs["bin"]["linux/bko-rescue"], "missing")
+        self.assertIn("bin/linux/bko-rescue", r.unknown)
 
 
 class OnlyBlocks(unittest.TestCase):

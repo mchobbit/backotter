@@ -234,7 +234,7 @@ API = header("bko-holt-api", documents=Obj(values=List(INT)), dump_schemas=Opt(L
              platform=Obj({"os": STR, "arch": STR}), run_dir=STR, no_commit=BOOL)
 
 DISK = {"node": STR, "path": STR, "by_id": S_, "size_bytes": INT, "model": S_, "serial": S_, "wwid": S_,
-        "sector": INT, "transport": S_, "removable": B_}
+        "sector": INT, "transport": S_, "removable": B_, "unread": Opt(STR)}
 CONTENT = Obj({"dev": STR, "type": S_, "label": S_, "size_bytes": I_, "used_bytes": I_})
 # fill, grow's mount_stays and unused_bytes: Opt, as recordings from before
 # the RT10n review fixes don't carry them; grow.lv (holt-json.md's open
@@ -291,7 +291,10 @@ STATUS = header(
     exit=INT, target=STR,
     stages=List(Obj({"name": Enum(*STAGES), "state": Enum(*STATES), "why": STR})),
     next=Or(Enum(*STAGES), NULL), all_done=BOOL,
-    marks=Obj({"partitioned": List(STR), "restore_started": BOOL, "restore_complete": BOOL, "boot": BOOL}),
+    # snapshot: the one this session's copy there is of (older recordings
+    # have none).
+    marks=Obj({"partitioned": List(STR), "restore_started": BOOL, "restore_complete": BOOL, "boot": BOOL,
+               "snapshot": Opt(S_)}),
     targets=List(Obj({"source": STR, "node": STR, "ours": BOOL, "same_identity": BOOL, "recorded": BOOL,
                       "resumable": Opt(BOOL)})),
     temporary_keys=List(Obj({"name": STR, "kept": BOOL})),
@@ -366,7 +369,11 @@ DUMP = Obj({"format": Const("bko-holt"), "schema": Const(SCHEMA), "keyboard": Op
 MACHINE = Obj({"install_id": STR, "path": STR, "state": Enum(*MACHINE_STATES), "why": S_, "schema": I_,
                "known_schema": BOOL, "hostname": S_, "os": Obj({"id": S_, "version_id": S_}), "written": S_,
                "sequence": I_, "dmi_uuid": S_, "this_computer": BOOL,
-               "repository": Or(NULL, Obj({"kind": S_, "url": S_})), "repository_id": S_,
+               "repository": Or(NULL, Obj({"kind": S_, "url": S_,
+                                           # drive: bko-backup's local drive by its file
+                                           # system (holt-json.md, 2026-12-22), else absent.
+                                           "drive": Opt(Obj({"uuid": S_, "label": S_, "serial": S_,
+                                                             "fstype": S_, "path": S_}))})), "repository_id": S_,
                "keyboard": Or(NULL, KEYBOARD_ROW), "time": Or(NULL, TIME_ROW), "password_hint": S_,
                # layout: Opt, as recordings from before open question 18
                # don't carry it; null when the file couldn't be judged.
@@ -445,6 +452,7 @@ EVENTS = {
     "progress": Obj({"stage": STR, "n": INT, "part": INT, "parts": INT, "bytes": I_, "total_bytes": I_, "secs": NUM,
                      "errors": INT}),
     "warning": Obj({"stage": STR, "n": INT, "source": Enum("archiver", "cmd"), "text": STR, "item": S_}),
+    "silent": Obj({"stage": STR, "n": INT, "secs": INT}),
     "cmd_done": Obj({"stage": STR, "n": INT, "status": I_, "signal": I_, "secs": NUM}),
     "stage_done": Obj({"stage": STR, "secs": NUM, "checked": BOOL,
                        # open question 5: the dry run's restore, its figures.
@@ -455,6 +463,10 @@ EVENTS = {
     "keys_done": Obj({"stage": Const("boot"), "n": INT}),
     "failed": Obj({"stage": S_, "n": I_, "code": Enum(*FAILURE_CODES), "program": S_, "argv": Or(NULL, List(STR)),
                    "status": I_, "signal": I_, "text": STR, "tail": List(STR), "log": S_}),
+    # RT14 (Haiku only): a committed run came to a stage after partition in
+    # the boot partition ran in; NEXT is the stage it would have run.  Never
+    # inside a stage, and the run ends right after it, exit 6.
+    "restart_needed": Obj({"stage": Const("partition"), "next": Enum(*STAGES), "why": STR}),
     "end": Obj({"exit": INT, "stopped": BOOL, "secs": NUM}),
 }
 
@@ -596,6 +608,7 @@ def check_stream(lines, where):
     commit = None       # start's
     done_n = None       # the n of the last cmd_done, while nothing came after it
     keys_done = False
+    restart = False     # a restart_needed came: only end, exit 6, may follow it
     for i, (n, e) in enumerate(evs):
         at = "%s:%d" % (where, n)
         if not isinstance(e, dict) or not isinstance(e.get("event"), str):
@@ -604,6 +617,9 @@ def check_stream(lines, where):
         name = e["event"]
         if ended:
             errs.append("%s: %s after end" % (at, name))
+            continue
+        if restart and name != "end":
+            errs.append("%s: %s after restart_needed, not end" % (at, name))
             continue
         if i == 0 and name != "start":
             errs.append("%s: %s first, not start" % (at, name))
@@ -659,13 +675,32 @@ def check_stream(lines, where):
             last_n = 0
             continue
         if name == "problems":
-            if seen:
+            # Before any stage, or as one's turn comes: it runs nothing.
+            if seen and (open_stage is None or last_n):
                 errs.append("%s: problems after a stage began" % at)
             problems = True
             continue
         if name == "stopping":
             continue
+        if name == "restart_needed":
+            nx = e["next"]
+            if open_stage is not None or pending is not None:
+                errs.append("%s: restart_needed while %s is still going" % (at, open_stage))
+            if problems:
+                errs.append("%s: restart_needed after problems, when nothing runs" % at)
+            if commit is False:
+                errs.append("%s: restart_needed in a run that doesn't commit" % at)
+            # A stage after partition, the first this run doesn't skip: each
+            # of start's before it ran or was skipped.
+            if nx == "partition" or nx in seen or (stages is not None and (nx not in stages or set(stages[:stages.index(nx)]) - seen)):
+                errs.append("%s: restart_needed names next %s, not the stage after partition this run comes to next" % (at, json.dumps(nx)))
+            restart = True
+            continue
         if name == "end":
+            if restart and e["exit"] != 6:
+                errs.append("%s: end %d after restart_needed, not 6" % (at, e["exit"]))
+            if e["exit"] == 6 and not restart:
+                errs.append("%s: exit 6, but no restart_needed" % at)
             if pending is not None:
                 errs.append("%s: end with command %d of %s still running" % (at, pending, open_stage))
             if problems and e["exit"] != 4:
@@ -682,7 +717,7 @@ def check_stream(lines, where):
                 errs.append("%s: failed in %s while %s is going" % (at, st, open_stage))
             open_stage, pending = None, None
             continue
-        # cmd, progress, warning, cmd_done, stage_done: inside their stage.
+        # cmd, progress, warning, silent, cmd_done, stage_done: inside their stage.
         if st != open_stage:
             errs.append("%s: %s in %s, but the stage going is %s" % (at, name, json.dumps(st), open_stage))
             continue
@@ -695,7 +730,7 @@ def check_stream(lines, where):
             if commit is False and not e["would"]:
                 errs.append("%s: cmd %d runs, but start says the run doesn't commit" % (at, e["n"]))
             pending = None if e["would"] else e["n"]
-        elif name in ("progress", "warning"):
+        elif name in ("progress", "warning", "silent"):
             if e["n"] != last_n:
                 errs.append("%s: %s for command %d, the last was %d" % (at, name, e["n"], last_n))
         elif name == "cmd_done":

@@ -101,6 +101,16 @@
    "why": "Slackware's stock fstab keeps setup's /dev/fd0 /mnt/floppy auto noauto line; the guest has no floppy, so findmnt --verify can't detect that source's file system. Every boot, before and after an update alike (docs/design/slackware.md S4: the before hook on Chopin, 2026-11-15); util-linux 2.42.4 (Slackware 15.0's patches, from 2.37.3) adds strerror to the line, ENOENT: the q35 machine has no /dev/fd0 (run t2v-20261208T0611-2f86, Chopin)"
   }
  },
+ "steamos3": {
+  "after:boot-state": {
+   "lines": ["state degraded"],
+   "why": "kdumpst-init.service fails at every boot of 3.9.5 (below), so the system is degraded (docs/design/steamos.md, What S1 found and What S5 found)"
+  },
+  "after:failed-units": {
+   "lines": ["failed kdumpst-init.service"],
+   "why": "SteamOS 3.9 no longer sets crashkernel= (GRUB_AUTOSET=0), so no memory is reserved and kdumpst can't load its crash kernel: at every boot, in both slots, before and after an update, source and restored alike (docs/design/steamos.md, What S5 found; HoltTest1 s7b on Chopin and s7c on Cinqcent, 2026-12-14)"
+  }
+ },
  "vanilla3": {
   "after:boot-state": {
    "lines": ["state degraded"],

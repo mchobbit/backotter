@@ -1,6 +1,7 @@
 use super::redactor::Redactor;
 use super::scrub::contains_word;
 use super::seal::Sealer;
+use super::shapes::UNABLE;
 use super::tables::{GENERIC_LABELS, release_label, sysupdate_slot_label};
 use super::{Edge, Kind, Sub};
 use crate::report::udev_encode;
@@ -108,6 +109,15 @@ impl Sealer {
         // script, which can't hold it (OG4 H-1), and the redacted dump's
         // plan must be the original's (bugreport::check_plan).
         let quote = kind == Kind::Label && orig.contains(['"', '\\']);
+        // So does a label's text that isn't ASCII, or was read with U+FFFD
+        // for bytes that aren't UTF-8: load refuses such a FAT label, and
+        // such a label that fstab names (load/misread.rs), so the redacted
+        // dump's plan must have one too.
+        let odd = match kind {
+            Kind::Label if orig.contains('\u{fffd}') => Some('\u{fffd}'),
+            Kind::Label if !orig.is_ascii() => Some('\u{e9}'),
+            _ => None,
+        };
         let p = self.next(tag, |n| {
             let base = if dash {
                 format!("{tag}-{n}")
@@ -119,6 +129,10 @@ impl Sealer {
             } else {
                 base
             };
+            let base = match odd {
+                Some(c) => format!("{base}{c}"),
+                None => base,
+            };
             vec![if quote { format!("{base}\"") } else { base }]
         });
         let pseudo = p[0].clone();
@@ -129,6 +143,7 @@ impl Sealer {
             && !self.c.os_words.contains(&orig.to_ascii_lowercase());
         if wordy {
             self.sub(orig, &pseudo, Edge::Word);
+            self.name_bin(orig, &pseudo);
         } else {
             self.whole(kind, orig, &pseudo);
         }
@@ -136,12 +151,47 @@ impl Sealer {
             let trimmed = orig.trim();
             self.sub(trimmed, &pseudo, Edge::Word);
             self.sub(trimmed, &pseudo, Edge::Left);
+            let collapsed = trimmed
+                .split(' ')
+                .filter(|w| !w.is_empty())
+                .collect::<Vec<_>>();
+            // In a blob as a firmware writes it: trimmed, its runs of
+            // spaces as one (EDK2's BmEliminateExtraSpaces, in the
+            // description of a disk's own boot entry), and as udev's
+            // by-id link has it (a kernel command line in optional data).
+            for f in [
+                trimmed.to_string(),
+                collapsed.join(" "),
+                collapsed.join("_"),
+                trimmed.replace(' ', "_"),
+            ] {
+                if f != orig {
+                    self.name_bin(&f, &pseudo);
+                }
+            }
             if orig.contains(' ') {
-                self.sub(
-                    orig.trim().replace(' ', "_"),
-                    pseudo.replace(' ', "_"),
-                    Edge::Word,
-                );
+                // In text as udev's by-id link has it: each run of spaces
+                // as one _ (udev_replace_whitespace), and each space as
+                // one; and with each run as one space, as a firmware's
+                // boot entry has it (the dump's `description` of the
+                // entry, beside its UTF-16 in the load option).  As its
+                // stand-in in a blob (`name_bin` above), not the
+                // pseudonym: that maps back to the serial with its
+                // spaces, so the redacted dump wouldn't map back to the
+                // form (`bugreport::check_plan`).
+                let mut text_forms = vec![collapsed.join("_"), trimmed.replace(' ', "_")];
+                if collapsed.join(" ") != trimmed {
+                    text_forms.push(collapsed.join(" "));
+                }
+                for f in text_forms {
+                    let t = self
+                        .r
+                        .bin_text
+                        .iter()
+                        .find(|(x, _)| *x == f)
+                        .map_or_else(|| pseudo.replace(' ', "_"), |(_, t)| t.clone());
+                    self.sub(f, t, Edge::Word);
+                }
             }
         }
         if dash && wordy {
@@ -151,6 +201,8 @@ impl Sealer {
                 pseudo.replace('-', "--"),
                 Edge::Word,
             );
+            // A kernel command line's /dev/mapper/ path in a load option.
+            self.name_bin(&orig.replace('-', "--"), &pseudo.replace('-', "--"));
         }
         match kind {
             Kind::Label => {
@@ -181,7 +233,18 @@ impl Sealer {
                     for (f, t) in forms {
                         self.sub(format!("{pre}{f}"), format!("{pre}{t}"), Edge::Word);
                         self.sub(format!("{pre}\"{f}\""), format!("{pre}\"{t}\""), Edge::Any);
+                        // In a blob (root=LABEL= in a load option's
+                        // optional data): a wordy name's own forms have
+                        // it there (`name_bin`, and the udev form below),
+                        // a short one has it only here.
+                        if !wordy {
+                            self.name_bin_after(pre, &f, &t, Some(Edge::Word));
+                            self.name_bin_after(&format!("{pre}\""), &f, &t, Some(Edge::Right));
+                        }
                     }
+                }
+                if wordy && udev_encode(orig) != orig {
+                    self.name_bin(&udev_encode(orig), &udev_encode(&pseudo));
                 }
                 // FreeBSD's /dev/gpt/, /dev/label/ and /dev/ufs/ nodes of
                 // it, as GEOM mangles it (my%20disk): fstab's specs and
@@ -202,6 +265,12 @@ impl Sealer {
                     };
                     if let (Some(f), Some(t)) = (node(orig), node(&pseudo)) {
                         if f != format!("{pre}{orig}") || t != format!("{pre}{pseudo}") {
+                            // A GELI metadata backup's name of a gpt/
+                            // node (geli init -B's gpt_NODE.eli), as load's
+                            // boot stage names it.
+                            if pre == "gpt/" {
+                                self.nodes.push((f.replace('/', "_"), t.replace('/', "_"), orig.to_string()));
+                            }
                             self.nodes.push((f, t, orig.to_string()));
                         }
                     }
@@ -240,6 +309,18 @@ impl Sealer {
                     format!("/home/{pseudo}"),
                     Edge::Right,
                 );
+                // The same in a btrfs subvolume's path and in udisks' mount
+                // points.
+                for pre in ["@home/", "/media/"] {
+                    self.sub(
+                        format!("{pre}{orig}"),
+                        format!("{pre}{pseudo}"),
+                        Edge::Right,
+                    );
+                }
+                if !wordy {
+                    self.name_bin_after("/home/", orig, &pseudo, Some(Edge::Right));
+                }
                 self.sub(
                     format!("USERDATA/{orig}_"),
                     format!("USERDATA/{pseudo}_"),
@@ -287,24 +368,105 @@ impl Sealer {
         };
         self.entry(kind, orig, &pseudo);
         self.sub(orig, &pseudo, Edge::Any);
+        self.name_bin(orig, &pseudo);
+    }
+
+    /// A value too short to replace wherever it appears (an sftp folder,
+    /// `/zelda`), replaced in FORMS only: [before, the value as written
+    /// there, after], each with the value's pseudonym (a secret's, the
+    /// one it has as a path when it has one) between the same two.  A
+    /// server's bare name (`//nas`, `nas:/`) and a login name (`amy@`) alike,
+    /// unless it is replaced as a word already.
+    pub(super) fn keyed(&mut self, kind: Kind, orig: &str, forms: &[[String; 3]]) {
+        let tag = match kind {
+            Kind::Hostname => "host",
+            Kind::User => "user",
+            _ => "secret",
+        };
+        if tag != "secret" {
+            if kind == Kind::Hostname && self.generic_host(orig) {
+                self.kept(kind, orig, "an installer's or the system's default");
+                return;
+            }
+            if self.word_sub(orig) || self.c.os_words.contains(&orig.to_ascii_lowercase()) {
+                return;
+            }
+        }
+        let pseudo = match self
+            .r
+            .entries
+            .iter()
+            .find(|e| e.kind == kind && e.original == orig)
+        {
+            Some(e) => e.pseudonym.clone(),
+            None => {
+                let p = self.next(tag, |n| {
+                    vec![if tag == "secret" {
+                        format!("REDACTED{n}")
+                    } else {
+                        format!("{tag}{n}")
+                    }]
+                })[0]
+                    .clone();
+                self.entry(kind, orig, &p);
+                p
+            }
+        };
+        if tag != "secret" {
+            // A name's way back is its pseudonym alone: that of " by user1"
+            // would take " by user10" with it.
+            self.whole(kind, orig, &pseudo);
+        }
+        for [before, value, after] in forms {
+            // `amy@nas`: each side's form leaves the '@' to the other.
+            let (after, edge) = match (before.as_str(), after.as_str()) {
+                (_, a) if tag == "secret" => (a, Edge::Right),
+                ("", "@") | ("@", "") => ("", Edge::Login),
+                ("", ":/") => (":/", Edge::Login),
+                ("", ",") => ("", Edge::List),
+                // A folder there may be named after the user too.
+                ("/media/", "") => ("", Edge::Right),
+                (_, "") => ("", Edge::Name),
+                (_, a) => (a, Edge::Left),
+            };
+            let from = format!("{before}{value}{after}");
+            let to = format!("{before}{pseudo}{after}");
+            if tag == "secret" {
+                self.sub(from, to, edge);
+            } else {
+                self.text_form(from, to, edge);
+            }
+        }
+    }
+
+    /// An IP address with the words mount.cifs prints right after it.
+    pub(super) fn unspaced(&mut self, ip: &str) {
+        if ip.contains('@') {
+            return;
+        }
+        let entry = self.r.entries.iter().find(|e| e.original == ip);
+        if let Some(p) = entry.map(|e| e.pseudonym.clone()) {
+            let (from, to) = (format!("{ip}{UNABLE}"), format!("{p}{UNABLE}"));
+            self.sub(from, to, Edge::Left);
+        }
     }
 
     /// A string to strip: `stripped1`, `stripped2`... anywhere it appears.
     pub(super) fn strip(&mut self, orig: &str) {
-        if self
-            .r
-            .entries
-            .iter()
-            .any(|e| e.kind == Kind::Id && e.original == orig)
-        {
-            return;
-        }
         let p = self.next("stripped", |n| vec![format!("stripped{n}")])[0].clone();
         self.entry(Kind::Id, orig, &p);
         self.r.stripped.push(p.clone());
+        self.name_bin(orig, &p);
+        // A key file's folder holds it: the file's name alone is replaced
+        // then (`path`), not the whole path, which keeps the folder.
+        self.r
+            .subs
+            .retain(|s| !(s.edge == Edge::Any && s.to.contains("/keyfile") && s.to.contains(orig)));
         // In values and text wherever it is, but never in an object key:
-        // bko-holt's keys are its own words, not the user's.
-        if !self.r.subs.iter().any(|s| s.from == orig) {
+        // bko-holt's keys are its own words, not the user's.  Inside words
+        // as well where it is a name that is replaced as a word.
+        let any = |s: &Sub| s.from == orig && s.edge == Edge::Any;
+        if !self.r.subs.iter().any(any) {
             self.r.subs.push(Sub {
                 from: orig.to_string(),
                 to: p,

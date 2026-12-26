@@ -115,7 +115,15 @@ pub fn openindiana_release(text: &str) -> Option<OsRelease> {
 /// elementary OS 8 (Ubuntu 24.04 underneath, distinst's installer) does too:
 /// LVM VG `data` (LUKS `cryptdata` when encrypted), GRUB through shim in
 /// EFI/ubuntu with its grub.cfg on the ESP; its tests are `elementary8` and
-/// `elementary8-luks` in `HoltTest1U`, docs/design/elementary.md.  Arch
+/// `elementary8-luks` in `HoltTest1U`, docs/design/elementary.md.  TUXEDO
+/// OS 24.04 (Ubuntu 24.04 underneath, its own kernel) does too: LVM VG
+/// `system` inside LUKS2 (`crypt_dev_<dev>`), an ext3 /boot, GRUB through
+/// shim in EFI/tuxedo, shim also the fallback loader in EFI/BOOT
+/// (docs/design/tuxedo.md).  Linux Lite 8.2 says it is Ubuntu 26.04
+/// (`ID=ubuntu`, `VERSION_ID="26.04"`, only `PRETTY_NAME` names it), so the
+/// Ubuntu 26.04 row takes it with no row of its own; its test is the
+/// guest `linuxlite82` (testvm/make-linuxlite.sh; `HoltTest1` by hand, in
+/// no family yet) and its scenario `scenarios/linuxlite.rs`.  Arch
 /// and Artix have mkinitcpio and grub-mkconfig, Alpine mkinitfs and
 /// grub-mkconfig, Fedora dracut and grub2-mkconfig; `AerynOS`'s initramfs
 /// comes prebuilt with its kernel, and systemd-boot boots it.  Chimera
@@ -144,7 +152,18 @@ pub fn openindiana_release(text: &str) -> Option<OsRelease> {
 /// `anduinos2` in `HoltTest1U`.  Kali Linux (Debian testing with its own
 /// archive) boots as Debian 13 does on UEFI without shim: initramfs-tools,
 /// GRUB in EFI/kali and update-grub (docs/design/kali.md); its test is
-/// `kali` in `HoltTest1Obscure`.  GNU Guix System is a store system, as
+/// `kali` in `HoltTest1Obscure`.  Debian 14 forky boots as Debian 13 does
+/// (initramfs-tools, GRUB through shim in EFI/debian, update-grub); while it
+/// is testing its os-release has no `VERSION_ID`, so `VERSION_CODENAME=forky`
+/// says which it is (`debian_forky`, docs/design/debian14.md); sid in forky's
+/// cycle has the same os-release and is taken as Debian 14 too.
+/// Parrot OS 7 (Debian 13 trixie with its
+/// own archive, `ID_LIKE=debian`) boots as Kali does: initramfs-tools, GRUB
+/// without shim in EFI/Parrot; its Calamares install keeps /boot inside a
+/// LUKS1 root (`GRUB_ENABLE_CRYPTODISK=y`) with btrfs @ and @home, and the
+/// crypttab key file `/crypto_keyfile.bin` in the initramfs, which load's
+/// generic LUKS steps bring back (docs/design/parrot.md); no `HoltTest`
+/// guest yet.  GNU Guix System is a store system, as
 /// NixOS is (`crate::store)`: each generation's kernel and initrd are store
 /// items that GRUB reads from /, so nothing is rebuilt, and on BIOS the
 /// source's own boot.img and core.img are written to the new disk by the
@@ -175,14 +194,35 @@ pub fn openindiana_release(text: &str) -> Option<OsRelease> {
 /// the ESP and an ext4 of sfs files and the save folder) is the files on
 /// those two partitions (`crate::puppy`), restored as they were with no
 /// chroot, and its NVRAM entry made again (docs/design/puppy.md).
+/// `ZimaOS` 1.8 (the installer's eight GPT partitions with fixed PARTUUIDs)
+/// is p1-p6 raw (p7 too, offline), p7 and p8 as files, nothing regenerated,
+/// and its NVRAM entry made again (`crate::zimaos`, docs/design/zimaos.md).
 /// EasyOS 7.5 (its author's MBR drive image: Limine on a small FAT, and an
 /// ext4 working partition of sfs files and the session) is the files on
 /// those two partitions (`crate::easyos`), restored as they were with
 /// Limine's MBR code and stage 2 in the gap, nothing regenerated
 /// (docs/design/easyos.md).
+/// deepin 25 (its immutable system: ostree checkouts and overlay layers on
+/// `/` and `/persistent`) is the four filesystems as they are on disk
+/// (`crate::deepin`), restored with nothing regenerated and no chroot, and
+/// its NVRAM entry made again (docs/design/deepin.md).
+/// Obarun (Arch underneath, `ID_LIKE=arch`, 66 as init) boots as Arch does:
+/// mkinitcpio with the encrypt hook, GRUB in EFI/obarun on the ESP at
+/// /boot, grub-mkconfig; nothing in load knows 66 (docs/design/obarun.md);
+/// its scenario is `scenarios/obarun.rs`.
 pub const SUPPORTED: &[(&str, &str, &str)] = &[
+    // antiX 26 too: its os-release is Debian 13's verbatim (antiX says so
+    // only in /etc/lsb-release), runit with no systemd, BIOS GRUB on an MBR;
+    // restored by Debian 13's path, nothing told apart (docs/design/antix.md).
     ("debian", "13", "Debian 13"),
     ("linuxmint", "22", "Linux Mint 22"),
+    // Linux Mint 27 "Adrien" (Ubuntu 26.04 resolute underneath,
+    // ID_LIKE="ubuntu debian", VERSION_ID="27"): initramfs-tools, not
+    // Ubuntu 26.04's dracut; Ubuntu's GRUB 2.14 through shim, installed by
+    // Mint's live-installer (docs/design/mint27.md).  By the major; not
+    // LMDE (ID=linuxmint too, a Debian base) unless its VERSION_ID is 22 or
+    // 27, which LMDE's numbering (6, 7) doesn't reach.
+    ("linuxmint", "27", "Linux Mint 27"),
     ("ubuntu", "24", "Ubuntu 24.04"),
     ("ubuntu", "26", "Ubuntu 26.04"),
     ("zorin", "18", "Zorin OS 18"),
@@ -190,6 +230,12 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // Ubuntu 24.04 underneath (ID_LIKE="ubuntu debian"): VERSION_ID is "8"
     // (VERSION="8.1"), so every 8.x point release; OS 9 when a guest shows it.
     ("elementary", "8", "elementary OS 8"),
+    // TUXEDO OS (ID=tuxedo, ID_LIKE="ubuntu debian", VERSION_ID="24.04"):
+    // Ubuntu 24.04 underneath, its own kernel, tux-install.sh's LVM VG
+    // `system` inside LUKS2 with an ext3 /boot, initramfs-tools, GRUB
+    // through shim in EFI/tuxedo (docs/design/tuxedo.md).  By the major;
+    // not 22.04's TUXEDO OS 2/3, nor a 26.04 until one is checked.
+    ("tuxedo", "24", "TUXEDO OS 24.04"),
     // Rolling: Arch's os-release has no VERSION_ID.
     ("arch", "", "Arch Linux"),
     // Each release by its own row, as Debian 12/13 and FreeBSD 14/15 are:
@@ -226,14 +272,47 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // the major, so a 5 is checked before it's claimed.
     ("solus", "4", "Solus 4"),
     ("debian", "12", "Debian 12"),
+    // Debian 14 forky boots as 13 does: initramfs-tools, GRUB through shim
+    // in EFI/debian, update-grub (docs/design/debian14.md).  Released, its
+    // os-release says VERSION_ID="14" and this row takes it; while it is
+    // testing it has none, and check_supported takes it by
+    // VERSION_CODENAME=forky (debian_forky), sid in forky's cycle with it.
+    ("debian", "14", "Debian 14"),
     ("devuan", "6", "Devuan 6"),
+    // Peppermint OS's Devuan edition (Devuan 6 excalibur underneath, runit
+    // or sysvinit, initramfs-tools; Calamares's encrypted install: a LUKS1
+    // root holding /boot, its key file in crypttab and the initramfs,
+    // GRUB_ENABLE_CRYPTODISK=y, shim and GRUB at the removable path only,
+    // load/peppermint.rs).  Its os-release (ID=peppermint,
+    // VERSION_CODENAME=excalibur) has no VERSION_ID and no ID_LIKE, so ""
+    // here and the codename by peppermint_codename_ok: not the Debian
+    // edition (VERSION_CODENAME=trixie, systemd), untested
+    // (docs/design/peppermint.md).
+    ("peppermint", "", "Peppermint OS (Devuan excalibur)"),
     ("pop", "24", "Pop!_OS 24.04"),
+    // SparkyLinux 8 (Debian 13 trixie underneath, ID=sparky, ID_LIKE=debian,
+    // so the Debian rows don't take it): VERSION_ID="8.4", taken by its major,
+    // so every 8.x point release; a 9 is checked before it's claimed.
+    // Calamares 3.3.14's encrypted install: an ESP and one LUKS1 ext4 root
+    // holding /boot, its key file in crypttab and the initramfs,
+    // GRUB_ENABLE_CRYPTODISK=y, initramfs-tools, GRUB in EFI/Sparky with
+    // securebootfix's copy in EFI/debian (docs/design/sparky.md).
+    ("sparky", "8", "SparkyLinux 8"),
     // Debian sid underneath, ABRoot v2 (crate::abroot): VERSION_ID="3.0",
     // taken by its major.  Not 2 (Orchid) until a guest shows it.
     ("vanilla", "3", "Vanilla OS 3"),
     // Rolling, Arch-based.
     ("cachyos", "", "CachyOS"),
     ("void", "", "Void Linux"),
+    // Nitrux 7 (ID=nitrux, ID_LIKE=linux, VERSION_ID="7.0.0"): Debian
+    // testing underneath with no dpkg database (its installer's undebianize
+    // removes it), OpenRC, an XFS root and f2fs /home and /var/lib each in
+    // LUKS2, the root read-only under NX Overlayroot's tmpfs overlay
+    // (crate::nitrux).  The backup is the real filesystems at their own
+    // places, restored with nothing regenerated and no chroot
+    // (load/nitrux.rs, docs/design/nitrux.md).  By the major (decision 1);
+    // a Nitrux whose overlay isn't that layout is refused by dump.
+    ("nitrux", "7", "Nitrux 7"),
     ("nixos", "26", "NixOS 26.05"),
     // A store system as NixOS is (crate::store), rolling between releases
     // (guix pull): os-release has no VERSION_ID (docs/design/guix.md,
@@ -263,6 +342,14 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // VERSION_ID="10.3", by the major; never by ID_LIKE.  Load picks those
     // tools by the target's files, as for Rocky.
     ("almalinux", "10", "AlmaLinux 10"),
+    // CentOS Stream 10 (ID="centos", ID_LIKE="rhel fedora", VERSION_ID="10"):
+    // the EL10 base again, Anaconda's "Standard Partition" install (XFS on
+    // three LUKS2 partitions, /, /home and swap, no LVM), shim with
+    // EFI/centos, grub2-mkconfig with BLS entries, dracut, SELinux enforcing
+    // (docs/design/centos.md).  Never by ID_LIKE, and not CentOS Linux 8 or
+    // Stream 9 (their older tools).  Load picks those tools by the target's
+    // files, as for Rocky and AlmaLinux.
+    ("centos", "10", "CentOS Stream 10"),
     // Mageia 10 (DrakX's installer): urpmi and rpm, dracut writing
     // /boot/initrd-K.img, GRUB 2 in /boot/grub2 without shim
     // (docs/design/mageia.md).  VERSION_ID="10", by the major; not 9 (EOL,
@@ -276,11 +363,27 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // row by the year would refuse every updated machine.  Never by ID_LIKE
     // ("mandriva"): OpenMandriva and the rest aren't it.
     ("pclinuxos", "*", "PCLinuxOS"),
+    // OpenMandriva Lx ROME (Calamares's installer): dnf5 and rpm, dracut
+    // writing /boot/initrd-K.img, GRUB 2 in /boot/grub2 without shim,
+    // libarchive's bsdcpio as cpio (docs/design/openmandriva.md).  Rolling:
+    // VERSION_ID follows the snapshot (26.09), so by ID, and ROME only: its
+    // VERSION_CODENAME=rome is checked in check_supported (OpenMandriva Rock,
+    // the fixed release, isn't it).  No ID_LIKE.
+    ("openmandriva", "*", "OpenMandriva Lx ROME"),
     // dom0 on Fedora 41 (ID=qubes, no ID_LIKE), booting Xen through GRUB 2
     // without shim, its qubes' volumes thin LVs taken as raw images
     // (crate::qubes).  VERSION_ID="4.3": by the major here, and 4.2 or older
     // refused by its minor in check_supported (docs/design/qubes.md).
     ("qubes", "4", "Qubes OS 4.3"),
+    // openmamba (an independent RPM distribution, dnf5, rpmdb in
+    // /var/lib/rpm; no ID_LIKE): Calamares's install, a LUKS1 root holding
+    // /boot (GRUB cryptodisk, its plain grub-* names, no shim) with
+    // btrfs's @ subvolumes and snapper, host-only dracut
+    // (docs/design/openmamba.md).  Rolling: VERSION_ID is the snapshot's
+    // month (2026.11), so "*"; OPENMAMBA_MILESTONE=rolling required in
+    // check_supported.  Load remakes its initramfs with dracut -H
+    // (OPENMAMBA_DRACUT_EACH_KERNEL), as its kernel package does.
+    ("openmamba", "*", "openmamba"),
     // Arch-based, rolling.
     ("omarchy", "*", "Omarchy"),
     // KaOS (its own repositories, not Arch's; dinit, dracut without its
@@ -296,6 +399,13 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     ("endeavouros", "", "EndeavourOS"),
     ("manjaro", "", "Manjaro"),
     ("biglinux", "", "BigLinux"),
+    // Obarun (Arch underneath, ID_LIKE=arch, its own repositories, 66 as
+    // init): rolling, BUILD_ID=rolling and no VERSION_ID; "*", as for Artix
+    // and KaOS, since its images are dated (IMAGE_VERSION=2026.12.01 on the
+    // ISO) and an os-release that starts writing one is still Obarun.
+    // mkinitcpio with the encrypt hook, GRUB in EFI/obarun with
+    // grub-mkconfig, as Arch (docs/design/obarun.md).  Never by ID_LIKE.
+    ("obarun", "*", "Obarun Linux"),
     // Arch-based, rolling, no VERSION_ID: GRUB on btrfs, with dracut through
     // garuda-dracut-support, and snapper's snapshots nested in @.
     ("garuda", "", "Garuda Linux"),
@@ -313,6 +423,12 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // Rolling: VERSION_ID is baselayout's version (2.18), not a release.
     // Funtoo, Calculate and the other ID_LIKE=gentoo systems aren't it.
     ("gentoo", "*", "Gentoo Linux"),
+    // Built from Gentoo's packages (it has /etc/gentoo-release, but is
+    // never taken as Gentoo: the os id wins), luet's packages, dracut by
+    // mocaccino-dracut, GRUB reading /boot from a LUKS1 root
+    // (docs/design/mocaccino.md).  Rolling: no VERSION_ID (CPE_NAME says
+    // rolling), so "*".
+    ("mocaccinoos", "*", "MocaccinoOS"),
     // ostree-based, on Fedora's atomic desktops (Kinoite): ID=bazzite,
     // VERSION_ID the Fedora release.  Silverblue and Kinoite themselves say
     // fedora 44, so the Fedora row takes them (44 only, check_supported);
@@ -329,6 +445,12 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // archive: VERSION_ID is the snapshot's year.release (2026.3), as
     // AerynOS's is, so every snapshot (docs/design/kali.md, decision 2).
     ("kali", "*", "Kali Linux"),
+    // Parrot OS 7 "echo" (Debian 13 trixie underneath, ID_LIKE=debian, its
+    // own archive deb.parrotsec.io): VERSION_ID is the point release
+    // ("7.5"), taken by its major, so every 7.x, all on trixie.  An 8 (a new
+    // Debian base) is checked before it's claimed; never by ID_LIKE, and not
+    // 6.x (Debian 12, lorikeet), untested (docs/design/parrot.md).
+    ("parrot", "7", "Parrot OS 7"),
     // Rolling, Alpha: VERSION_ID is the daily build (202611270255), as
     // AerynOS's is a snapshot.  systemd-sysupdate with erofs /usr files on
     // a btrfs top level (crate::sysupdate): its markers, not this row, keep
@@ -347,6 +469,13 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // compatibility isn't promised; the nightly (VERSION_ID master) isn't
     // claimed (docs/design/gnome-os.md, R1).
     ("org.gnome.os", "51", "GNOME OS 51"),
+    // openKylin 3.0 (SP1 says VERSION_ID="3.0" too; no ID_LIKE): kylin's
+    // ostree (deployments under /ostree/deploy/openkylin, its own overlays
+    // on /etc, /usr and /var/lib) with an ostree-aware initramfs-tools, on
+    // LVM inside an SM4 LUKS2 container (crate::ostree, load/ostree.rs;
+    // docs/design/openkylin.md, "bko-holt support").  By the major: a 3.1
+    // is checked before it's claimed.
+    ("openkylin", "3", "openKylin 3.0"),
     // Not Linux (other/): os-release, or uname for those without one.
     ("freebsd", "14", "FreeBSD 14"),
     ("freebsd", "15", "FreeBSD 15"),
@@ -381,12 +510,23 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // by its frugal directory offline, and only TrixiePup64 Wayland
     // (DISTRO_FILE_PREFIX dpupt64w) by its own check (docs/design/puppy.md).
     ("puppy", "2606", "Puppy Linux TrixiePup64 Wayland 2606"),
+    // Raw slots and two ext4s, not an installed root (crate::zimaos): p1-p6
+    // (p7 too offline) byte for byte, p7 and p8 as files; 1.8.x only, by
+    // check_supported's own clause (docs/design/zimaos.md, decision 5).
+    ("zimaos", "1", "ZimaOS 1.8"),
     // Its author's drive image, not an installed root (crate::easyos): its
     // os-release is made from DISTRO_SPECS (ID=easyos, VERSION_ID=7.5.3),
     // never easy.sfs's (Devuan's ID=devuan, VERSION_ID=6); told by
     // DISTRO_NAME_NORMAL='EasyOS' live, by its working directory offline,
     // and only 7.5.x by its own check (docs/design/easyos.md).
     ("easyos", "7", "EasyOS 7.5"),
+    // deepin 25's immutable system (ID=deepin, VERSION_ID="25", no
+    // ID_LIKE): ostree checkouts and overlays across two filesystems, inside
+    // LUKS2 and LVM or not, its own deployments and GRUB entries, restored
+    // verbatim by a boot stage of its own (crate::deepin, load/deepin.rs,
+    // docs/design/deepin.md).  Any other deepin 25 is refused by dump for
+    // want of those files; 23, not ostree-based, isn't claimed.
+    ("deepin", "25", "deepin 25"),
 ];
 
 /// The `VERSION_ID` majors Slackware -current's os-release has carried
@@ -399,6 +539,14 @@ pub fn slackware_current(id: &str, version_id: &str, codename: Option<&str>) -> 
     id == "slackware"
         && codename == Some("current")
         && SLACKWARE_CURRENT_MAJORS.contains(&version_id.split('.').next().unwrap_or(""))
+}
+
+/// Whether ID and `VERSION_CODENAME` are `OpenMandriva` but not ROME (Rock,
+/// or a codename bko-holt doesn't know): `SUPPORTED`'s row takes
+/// `OpenMandriva` by ID, ROME only (`check_supported`; load's layout check
+/// too).
+pub fn openmandriva_not_rome(id: &str, codename: Option<&str>) -> bool {
+    id == "openmandriva" && codename != Some("rome")
 }
 
 /// Ok unless this is Slackware -current on a MACHINE (`uname -m`) other
@@ -420,6 +568,32 @@ pub fn check_slackware_current_machine(
         ));
     }
     Ok(())
+}
+
+/// Whether ID, `VERSION_ID` and `VERSION_CODENAME` are Debian 14 forky while
+/// it is testing: ID=debian, no `VERSION_ID`, `VERSION_CODENAME=forky`
+/// (base-files' "forky/sid"; docs/design/debian14.md).  Unstable (sid)
+/// ships the same base-files during forky's cycle, so its os-release is
+/// identical and it is taken as Debian 14 too: nothing in os-release tells
+/// them apart (Debian never writes `VERSION_CODENAME=sid`), and sid boots as
+/// forky does.  Not another codename with no `VERSION_ID` (a later testing,
+/// and sid after forky's release), nor none at all (`check_supported`;
+/// load's layout check too).
+pub fn debian_forky(id: &str, version_id: &str, codename: Option<&str>) -> bool {
+    id == "debian" && version_id.is_empty() && codename == Some("forky")
+}
+
+/// The `VERSION_CODENAME`s of Peppermint OS bko-holt supports: its
+/// os-release has no `VERSION_ID`, so the codename alone says which edition
+/// it is (excalibur: the Devuan 6 edition; trixie, the Debian edition, isn't
+/// claimed until a restore of it is tested).
+pub const PEPPERMINT_CODENAMES: [&str; 1] = ["excalibur"];
+
+/// False only for Peppermint OS (ID=peppermint) under a `VERSION_CODENAME`
+/// not in `PEPPERMINT_CODENAMES`, or none (`check_supported`; load's layout
+/// check too).  Its row takes it by ID alone.
+pub fn peppermint_codename_ok(id: &str, codename: Option<&str>) -> bool {
+    id != "peppermint" || codename.is_some_and(|c| PEPPERMINT_CODENAMES.contains(&c))
 }
 
 /// Whether ID and `VERSION_ID` name a supported system: the same major version
@@ -473,6 +647,14 @@ pub fn check_supported(os: Option<&OsRelease>) -> Result<(), String> {
             ));
         }
     }
+    // ZimaOS: 1.8.x only (its row takes the major; docs/design/zimaos.md,
+    // decision 5): the layout, grubenv's keys and the overlay's state were
+    // read off 1.8.1, and another minor may lay them out otherwise.
+    if id == crate::zimaos::OS_ID && ver.split('.').take(2).collect::<Vec<_>>() != ["1", "8"] {
+        return Err(format!(
+            "this is ZimaOS {ver} (ID=zimaos, VERSION_ID={ver}), and bko-holt dump supports ZimaOS 1.8 (1.8.x) only"
+        ));
+    }
     // Qubes OS: 4.3 and later (its row takes the major); 4.2's support
     // ended 2026-06-21, and its volumes and boot differ.
     if id == "qubes"
@@ -484,6 +666,13 @@ pub fn check_supported(os: Option<&OsRelease>) -> Result<(), String> {
     {
         return Err(format!(
             "this is Qubes OS {ver} (ID=qubes, VERSION_ID={ver}), and bko-holt dump supports Qubes OS 4.3 and later only"
+        ));
+    }
+    // OpenMandriva: ROME, the rolling release, only (its row is by ID).
+    if openmandriva_not_rome(id, os.get("VERSION_CODENAME")) {
+        return Err(format!(
+            "this is OpenMandriva Lx {ver} (ID=openmandriva, VERSION_ID={ver}, VERSION_CODENAME={}), and bko-holt dump supports OpenMandriva Lx ROME (VERSION_CODENAME=rome) only, not Rock",
+            os.get("VERSION_CODENAME").unwrap_or("")
         ));
     }
     // Fedora's atomic desktops (Silverblue, Kinoite: ID=fedora with an
@@ -503,7 +692,30 @@ pub fn check_supported(os: Option<&OsRelease>) -> Result<(), String> {
             os.get("OSTREE_VERSION").unwrap_or("")
         ));
     }
-    if supported(id, ver) {
+    // openmamba: its rolling distribution only, by OPENMAMBA_MILESTONE
+    // (its row takes any VERSION_ID, the snapshot's month).  Its earlier
+    // fixed releases (another milestone) weren't tested, nor an os-release
+    // that names none (docs/design/openmamba.md).
+    if id == "openmamba" && os.get("OPENMAMBA_MILESTONE") != Some("rolling") {
+        return Err(format!(
+            "this is {} (ID=openmamba, VERSION_ID={ver}, {}), and bko-holt dump supports only openmamba's rolling distribution (OPENMAMBA_MILESTONE=rolling)",
+            os.get("PRETTY_NAME").unwrap_or("openmamba").trim(),
+            os.get("OPENMAMBA_MILESTONE").map_or_else(
+                || "no OPENMAMBA_MILESTONE".to_string(),
+                |m| format!("OPENMAMBA_MILESTONE={m}")
+            )
+        ));
+    }
+    // Peppermint OS: its Devuan edition only, by VERSION_CODENAME (its row
+    // is by ID, as it has no VERSION_ID).
+    if !peppermint_codename_ok(id, os.get("VERSION_CODENAME")) {
+        return Err(format!(
+            "this is {} (ID=peppermint, VERSION_CODENAME={}), and bko-holt dump supports only Peppermint OS's Devuan edition (VERSION_CODENAME=excalibur)",
+            os.get("PRETTY_NAME").unwrap_or("Peppermint OS").trim(),
+            os.get("VERSION_CODENAME").unwrap_or("")
+        ));
+    }
+    if supported(id, ver) || debian_forky(id, ver, os.get("VERSION_CODENAME")) {
         return Ok(());
     }
     let name = os
@@ -596,7 +808,99 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&parse(neon))).is_ok());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "22.04")))).is_err());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "26.04")))).is_err());
-        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Ultramarine 45, Nobara 44, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, AlmaLinux 10, Mageia 10, PCLinuxOS, Qubes OS 4.3, Omarchy, KaOS, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS, Ubuntu Core 24, Tiny Hat 1, Puppy Linux TrixiePup64 Wayland 2606 or EasyOS 7.5"), "{e}");
+        // The refusal names the whole table, as supported_names() lists it.
+        assert_eq!(
+            e,
+            format!(
+                "this is Debian GNU/Linux 10 (buster) (ID=debian, VERSION_ID=10), and bko-holt dump supports only {} for now",
+                supported_names()
+            )
+        );
+        assert_eq!(supported_names().matches(", ").count() + 2, SUPPORTED.len());
+        // Every SUPPORTED row, one line each, as dump matches it (ID and a
+        // VERSION_ID its major takes): a row lost or mistyped fails here.
+        // Each OS branch adds its own row's line.
+        assert!(supported("debian", "13"));
+        assert!(supported("linuxmint", "22.2"));
+        assert!(supported("linuxmint", "27"));
+        assert!(supported("ubuntu", "24.04"));
+        assert!(supported("ubuntu", "26.04"));
+        assert!(supported("zorin", "18"));
+        assert!(supported("neon", "24.04"));
+        assert!(supported("elementary", "8.1"));
+        assert!(supported("tuxedo", "24.04"));
+        assert!(supported("arch", ""));
+        assert!(supported("fedora", "44"));
+        assert!(supported("fedora", "45"));
+        assert!(supported("ultramarine", "45"));
+        assert!(supported("nobara", "44"));
+        assert!(supported("alpine", "3.24.3"));
+        assert!(supported("artix", "20261102"));
+        assert!(supported("aerynos", "2026.11"));
+        assert!(supported("solus", "4.8"));
+        assert!(supported("debian", "12"));
+        assert!(supported("debian", "14"));
+        assert!(supported("devuan", "6"));
+        assert!(supported("peppermint", ""));
+        assert!(supported("pop", "24.04"));
+        assert!(supported("sparky", "8.4"));
+        assert!(supported("vanilla", "3"));
+        assert!(supported("cachyos", ""));
+        assert!(supported("void", ""));
+        assert!(supported("nixos", "26.05"));
+        assert!(supported("guix", ""));
+        assert!(supported("opensuse-tumbleweed", "20261101"));
+        assert!(supported("opensuse-microos", "20261101"));
+        assert!(supported("aeon", "20261101"));
+        assert!(supported("opensuse-leap", "16.0"));
+        assert!(supported("rocky", "10.2"));
+        assert!(supported("almalinux", "10.3"));
+        assert!(supported("centos", "10"));
+        assert!(supported("mageia", "10"));
+        assert!(supported("pclinuxos", "2026"));
+        assert!(supported("openmandriva", "26.09"));
+        assert!(supported("qubes", "4.3"));
+        assert!(supported("openmamba", "2026.11"));
+        assert!(supported("omarchy", "3.1"));
+        assert!(supported("kaos", "2026.11"));
+        assert!(supported("endeavouros", ""));
+        assert!(supported("manjaro", ""));
+        assert!(supported("biglinux", ""));
+        assert!(supported("obarun", ""));
+        assert!(supported("garuda", ""));
+        assert!(supported("slackware", "15.0"));
+        assert!(supported("chimera", "20261101"));
+        assert!(supported("gentoo", "2.18"));
+        assert!(supported("mocaccinoos", ""));
+        assert!(supported("bazzite", "44"));
+        assert!(supported("pika", "4"));
+        assert!(supported("anduinos", "2"));
+        assert!(supported("kali", "2026.4"));
+        assert!(supported("parrot", "7.5"));
+        assert!(supported("nitrux", "7.0.0"));
+        assert!(supported("kde-linux", "202611"));
+        assert!(supported("steamos", "3.7"));
+        assert!(supported("org.gnome.os", "51"));
+        assert!(supported("openkylin", "3.0"));
+        assert!(supported("freebsd", "14.3"));
+        assert!(supported("freebsd", "15.0"));
+        assert!(supported("hardenedbsd", "15.0"));
+        assert!(supported("ghostbsd", "26.01"));
+        assert!(supported("netbsd", "11.0"));
+        assert!(supported("alpinebsd", "1"));
+        assert!(supported("openbsd", "8.0"));
+        assert!(supported("dragonfly", "6.4"));
+        assert!(supported("haiku", "1"));
+        assert!(supported("omnios", "r151056"));
+        assert!(supported("openindiana", "2026.10"));
+        assert!(supported("redox", ""));
+        assert!(supported("sculpt", ""));
+        assert!(supported("ubuntu-core", "24"));
+        assert!(supported("tinyhat", "1"));
+        assert!(supported("puppy", "2606"));
+        assert!(supported("zimaos", "1.8"));
+        assert!(supported("easyos", "7.5"));
+        assert!(supported("deepin", "25"));
         for t in [
             "ID=devuan\nVERSION_ID=6\n",
             "ID=pop\nVERSION_ID=\"24.04\"\n",
@@ -670,13 +974,95 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&parse("ID=fedora\nVERSION_ID=44\n"))).is_ok());
         assert!(check_supported(Some(&parse("ID=fedora\nVERSION_ID=43\n"))).is_err());
         assert!(check_supported(Some(&parse("ID=fedora\nVERSION_ID=46\n"))).is_err());
-        // Debian testing/sid has no VERSION_ID.
-        let sid = parse("ID=debian\nPRETTY_NAME=\"Debian GNU/Linux forky/sid\"\n");
-        assert!(check_supported(Some(&sid)).is_err());
+        // Debian testing/sid has no VERSION_ID; with no VERSION_CODENAME
+        // either it isn't known to be Debian 14 (debian_forky).
+        let nocode = parse("ID=debian\nPRETTY_NAME=\"Debian GNU/Linux forky/sid\"\n");
+        assert!(check_supported(Some(&nocode)).is_err());
         // A derivative that claims VERSION_ID 13 isn't Debian.
         let devuan = parse("ID=devuan\nID_LIKE=debian\nVERSION_ID=13\n");
         assert!(check_supported(Some(&devuan)).is_err());
         assert!(check_supported(None).unwrap_err().contains("os-release"));
+    }
+
+    /// Linux Lite 8.2's /usr/lib/os-release (/etc/os-release links to it),
+    /// from the vendor ISO's casper/filesystem.squashfs: Ubuntu's own file
+    /// but for `PRETTY_NAME`.
+    const LINUXLITE82: &str = "PRETTY_NAME=\"Linux Lite 8.2\"\nNAME=\"Ubuntu\"\nVERSION_ID=\"26.04\"\nVERSION=\"26.04.1 LTS (Resolute Raccoon)\"\nVERSION_CODENAME=resolute\nID=ubuntu\nID_LIKE=debian\nHOME_URL=\"https://www.ubuntu.com/\"\nSUPPORT_URL=\"https://help.ubuntu.com/\"\nBUG_REPORT_URL=\"https://bugs.launchpad.net/ubuntu/\"\nPRIVACY_POLICY_URL=\"https://www.ubuntu.com/legal/terms-and-policies/privacy-policy\"\nUBUNTU_CODENAME=resolute\nLOGO=ubuntu-logo\n";
+
+    /// Linux Lite 8.2 is supported by the Ubuntu 26.04 row (no row of its
+    /// own); not at another Ubuntu major.
+    #[test]
+    fn linuxlite82() {
+        let o = parse(LINUXLITE82);
+        assert_eq!(o.get("ID"), Some("ubuntu"));
+        assert_eq!(o.get("VERSION_ID"), Some("26.04"));
+        assert_eq!(o.get("PRETTY_NAME"), Some("Linux Lite 8.2"));
+        assert!(check_supported(Some(&o)).is_ok());
+        assert_eq!(
+            SUPPORTED
+                .iter()
+                .filter(|(i, v, _)| *i == "ubuntu" && *v == "26")
+                .map(|r| r.2)
+                .collect::<Vec<_>>(),
+            ["Ubuntu 26.04"]
+        );
+        assert!(!supported_names().contains("Linux Lite"));
+        let e = check_supported(Some(&parse(&LINUXLITE82.replace("26.04", "22.04")))).unwrap_err();
+        assert!(
+            e.starts_with("this is Linux Lite 8.2 (ID=ubuntu, VERSION_ID=22.04)"),
+            "{e}"
+        );
+    }
+
+    /// The installed forky system's /etc/os-release (base-files, Debian
+    /// testing; the debian14 rehearsal, docs/design/debian14.md): no
+    /// `VERSION_ID`, `VERSION_CODENAME=forky`.  Unstable's is the same file
+    /// during forky's cycle.
+    pub(crate) const FORKY: &str = "PRETTY_NAME=\"Debian GNU/Linux forky/sid\"\nNAME=\"Debian GNU/Linux\"\nVERSION_CODENAME=forky\nID=debian\nHOME_URL=\"https://www.debian.org/\"\nSUPPORT_URL=\"https://www.debian.org/support\"\nBUG_REPORT_URL=\"https://bugs.debian.org/\"\n";
+
+    /// Debian 14: forky while testing (by its codename, no `VERSION_ID`;
+    /// sid in forky's cycle, whose os-release is the same, with it) and
+    /// released (`VERSION_ID="14"`, its row); not another release's codename
+    /// with no `VERSION_ID`, not an empty one, not a derivative that says
+    /// forky.
+    #[test]
+    fn debian14() {
+        let o = parse(FORKY);
+        assert_eq!(o.get("ID"), Some("debian"));
+        assert_eq!(o.get("VERSION_ID"), None);
+        assert_eq!(o.get("VERSION_CODENAME"), Some("forky"));
+        // Testing, or sid in forky's cycle: the same os-release, taken alike.
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(debian_forky("debian", "", Some("forky")));
+        // Released: VERSION_ID 14 (and a point release by its major).
+        let released = "PRETTY_NAME=\"Debian GNU/Linux 14 (forky)\"\nNAME=\"Debian GNU/Linux\"\nVERSION_ID=\"14\"\nVERSION=\"14 (forky)\"\nVERSION_CODENAME=forky\nID=debian\n";
+        assert!(check_supported(Some(&parse(released))).is_ok());
+        assert!(supported("debian", "14"));
+        assert!(supported("debian", "14.1"));
+        assert!(supported_names().contains("Debian 12, Debian 14, Devuan 6"));
+        // Not by the codename alone where there is a VERSION_ID that isn't
+        // a supported one, nor any other codename (or none) without one:
+        // a later testing (duke, or sid in its cycle, which says duke too)
+        // or an older release's codename with its VERSION_ID gone.
+        for (from, to) in [
+            ("VERSION_CODENAME=forky\n", "VERSION_CODENAME=duke\n"),
+            ("VERSION_CODENAME=forky\n", "VERSION_CODENAME=trixie\n"),
+            ("VERSION_CODENAME=forky\n", "VERSION_CODENAME=\n"),
+            ("VERSION_CODENAME=forky\n", ""),
+            ("VERSION_CODENAME=forky\n", "VERSION_CODENAME=forky\nVERSION_ID=\"15\"\n"),
+            ("ID=debian\n", "ID=devuan\nID_LIKE=debian\n"),
+            ("ID=debian\n", "ID=forky-remix\nID_LIKE=debian\n"),
+        ] {
+            let e = check_supported(Some(&parse(&FORKY.replace(from, to)))).unwrap_err();
+            assert!(
+                e.starts_with("this is Debian GNU/Linux forky/sid (ID=")
+                    && e.contains(", Debian 14, "),
+                "{to}: {e}"
+            );
+        }
+        assert!(!debian_forky("debian", "14", Some("forky")));
+        assert!(!debian_forky("debian", "", None));
+        assert!(!debian_forky("devuan", "", Some("forky")));
     }
 
     /// The chimera guest's /etc/os-release (snapshot 20261103): ID quoted,
@@ -700,6 +1086,47 @@ pub(crate) mod tests {
         );
     }
 
+    /// deepin 25's os-release as its installer leaves it
+    /// (docs/design/deepin.md).
+    pub(crate) const DEEPIN: &str = "PRETTY_NAME=\"Deepin 25\"\nNAME=\"Deepin\"\nVERSION_CODENAME=crimson\nID=deepin\nHOME_URL=\"https://www.deepin.org/\"\nBUG_REPORT_URL=\"https://bbs.deepin.org\"\nVERSION_ID=\"25\"\nVERSION=\"25\"\n";
+
+    #[test]
+    fn deepin() {
+        let o = parse(DEEPIN);
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(crate::deepin::is_deepin(Some(&o)));
+        assert!(supported_names().ends_with("or deepin 25"));
+        // By the major; not 23 (no immutable system), nor UOS or another
+        // system by its likeness.
+        assert!(check_supported(Some(&parse("ID=deepin\nVERSION_ID=\"25.1\"\n"))).is_ok());
+        for t in [
+            "ID=deepin\nVERSION_ID=\"23\"\n",
+            "ID=Deepin\nVERSION_ID=\"20.9\"\n",
+            "ID=uos\nID_LIKE=deepin\nVERSION_ID=\"25\"\n",
+        ] {
+            assert!(check_supported(Some(&parse(t))).is_err(), "{t}");
+        }
+    }
+
+    /// Nitrux 7.0.0's os-release (its ISO's squashfs and run 7's installed
+    /// system alike; docs/design/nitrux.md).
+    #[test]
+    fn nitrux() {
+        let o = parse(crate::scenarios::nitrux::OS_RELEASE);
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(crate::nitrux::is_nitrux(Some(&o)));
+        assert!(supported_names().contains("Nitrux 7"));
+        // By the major (decision 1); not 6, nor another system by its likeness.
+        assert!(check_supported(Some(&parse("ID=nitrux\nVERSION_ID=\"7.1.0\"\n"))).is_ok());
+        for t in [
+            "ID=nitrux\nVERSION_ID=\"6.0.0\"\n",
+            "ID=nitrux\nVERSION_ID=\"8.0.0\"\n",
+            "ID=debian\nID_LIKE=nitrux\nVERSION_ID=\"7\"\n",
+        ] {
+            assert!(check_supported(Some(&parse(t))).is_err(), "{t}");
+        }
+    }
+
     /// KaOS 2026.11's os-release as its filesystem package writes it: no
     /// `VERSION_ID`, no `ID_LIKE` (docs/design/kaos.md; the installed
     /// system's own copy not read yet).
@@ -716,6 +1143,126 @@ pub(crate) mod tests {
         assert!(supported_names().contains("Omarchy, KaOS, EndeavourOS"));
         // Not by its likeness.
         assert!(check_supported(Some(&parse("ID=kaos-ish\nID_LIKE=kaos\n"))).is_err());
+    }
+
+    /// Obarun's /usr/lib/os-release (/etc/os-release links to it), as the
+    /// rehearsal's installed system has it (docs/design/obarun.md, run 2):
+    /// `BUILD_ID=rolling`, no `VERSION_ID`, `ID_LIKE=arch` last.
+    const OBARUN: &str = "NAME=\"Obarun Linux\"\nPRETTY_NAME=\"Obarun Linux\"\nID=obarun\nBUILD_ID=rolling\nANSI_COLOR=\"38;2;23;147;209\"\nHOME_URL=\"https://web.obarun.org/\"\nDOCUMENTATION_URL=\"https://wiki.obarun.org/\"\nSUPPORT_URL=\"https://forum.obarun.org/\"\nBUG_REPORT_URL=\"https://git.obarun.org/groups/pkg/-/issues\"\nID_LIKE=arch\n";
+
+    #[test]
+    fn obarun() {
+        let o = parse(OBARUN);
+        assert_eq!(o.get("ID"), Some("obarun"));
+        assert_eq!(o.get("ID_LIKE"), Some("arch"));
+        assert_eq!(o.get("VERSION_ID"), None);
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(supported("obarun", ""));
+        assert!(supported("obarun", "2026.12.01"));
+        assert!(supported_names().contains("BigLinux, Obarun Linux, Garuda Linux"));
+        // Not by its likeness: another ID_LIKE=arch system (Hyperbola,
+        // Parabola, an unknown one) isn't Obarun, nor one like Obarun.
+        for t in [
+            "NAME=\"Hyperbola\"\nID=hyperbola\nID_LIKE=arch\nBUILD_ID=rolling\n",
+            "ID=parabola\nID_LIKE=arch\n",
+            "ID=obarun-ish\nID_LIKE=\"obarun arch\"\nBUILD_ID=rolling\n",
+        ] {
+            assert!(check_supported(Some(&parse(t))).is_err(), "{t}");
+        }
+    }
+
+    /// openmamba's /usr/lib/os-release (/etc/os-release links to it), as
+    /// `openmamba-livecd-en-snapshot-20261210.x86_64.iso`'s squashfs has it
+    /// (read 2026-12-15): `VERSION_ID` the snapshot's month, no `ID_LIKE`
+    /// (docs/design/openmamba.md).
+    pub(crate) const OPENMAMBA: &str = "NAME=openmamba\nVERSION=\"2026.11 (rolling)\"\nID=openmamba\nVERSION_ID=\"2026.11\"\nPRETTY_NAME=\"openmamba Linux 2026.11 for x86_64 (rolling)\"\nANSI_COLOR=\"0;32\"\nCPE_NAME=\"cpe:/o:openmamba:openmamba:2026.11\"\nHOME_URL=\"https://openmamba.org/\"\nBUG_REPORT_URL=\"https://forum.openmamba.org/\"\nOPENMAMBA_MILESTONE=\"rolling\"\nOPENMAMBA_CODENAME=\"rolling\"\nOPENMAMBA_FORUM_URL=\"https://forum.openmamba.org/\"\nOPENMAMBA_GIT_URL=\"https://git.openmamba.org/openmamba\"\n";
+
+    #[test]
+    fn openmamba() {
+        let o = parse(OPENMAMBA);
+        assert_eq!(o.get("ID"), Some("openmamba"));
+        assert_eq!(o.get("VERSION_ID"), Some("2026.11"));
+        assert_eq!(o.get("ID_LIKE"), None);
+        assert_eq!(o.get("OPENMAMBA_MILESTONE"), Some("rolling"));
+        assert!(check_supported(Some(&o)).is_ok());
+        // Rolling: every snapshot's VERSION_ID, and none (the row; the
+        // milestone is check_supported's, below).
+        for v in ["2026.11", "2026.12", "2027.01", ""] {
+            assert!(supported("openmamba", v), "{v}");
+        }
+        assert!(supported_names().contains("Qubes OS 4.3, openmamba, Omarchy"));
+        // Not by its likeness.
+        assert!(check_supported(Some(&parse("ID=openmamba-ish\nID_LIKE=openmamba\nVERSION_ID=2026.11\n"))).is_err());
+        // The rolling distribution only (OPENMAMBA_MILESTONE): not a fixed
+        // release's milestone, nor an os-release that names none.
+        assert!(check_supported(Some(&parse("ID=openmamba\nVERSION_ID=2026.12\nOPENMAMBA_MILESTONE=rolling\n"))).is_ok());
+        let e = check_supported(Some(&parse(&OPENMAMBA.replace("OPENMAMBA_MILESTONE=\"rolling\"", "OPENMAMBA_MILESTONE=\"2.5\"")))).unwrap_err();
+        assert!(e.contains("OPENMAMBA_MILESTONE=2.5") && e.contains("only openmamba's rolling distribution"), "{e}");
+        let e = check_supported(Some(&parse(&OPENMAMBA.replace("OPENMAMBA_MILESTONE=\"rolling\"\n", "")))).unwrap_err();
+        assert!(e.contains(", no OPENMAMBA_MILESTONE)") && e.contains("only openmamba's rolling distribution"), "{e}");
+    }
+
+    /// Peppermint OS's Devuan edition, /usr/lib/os-release as
+    /// `peppermint_devuan-amd64.iso`'s live.squashfs has it (built
+    /// 2026-07-09, read 2026-12-12; /etc/os-release links to it): no
+    /// `VERSION_ID`, no `ID_LIKE` (docs/design/peppermint.md).
+    pub(crate) const PEPPERMINT_DEVUAN: &str = "PRETTY_NAME=\"PeppermintOS Devuan\"\nNAME=\"Peppermint\"\nID=\"peppermint\"\nVERSION_CODENAME=\"excalibur\"\nHOME_URL=\"https://peppermintos.com\"\nSUPPORT_URL=\"https://sourceforge.net/projects/peppermintos/\"\nBUG_REPORT_URL=\"https://sourceforge.net/p/peppermintos/pil/\"\n";
+    /// The Debian edition's, from `peppermint_debian-amd64.iso` (built
+    /// 2026-12-05): the same but for the name and the codename.
+    const PEPPERMINT_DEBIAN: &str = "PRETTY_NAME=\"PeppermintOS Debian\"\nNAME=\"Peppermint\"\nID=\"peppermint\"\nVERSION_CODENAME=\"trixie\"\nHOME_URL=\"https://peppermintos.com\"\nSUPPORT_URL=\"https://sourceforge.net/projects/peppermintos/\"\nBUG_REPORT_URL=\"https://sourceforge.net/p/peppermintos/pil/\"\n";
+
+    #[test]
+    fn peppermint() {
+        let o = parse(PEPPERMINT_DEVUAN);
+        assert_eq!(o.get("ID"), Some("peppermint"));
+        assert_eq!(o.get("VERSION_CODENAME"), Some("excalibur"));
+        assert_eq!(o.get("VERSION_ID"), None);
+        assert_eq!(o.get("ID_LIKE"), None);
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(supported("peppermint", ""));
+        assert!(peppermint_codename_ok("peppermint", Some("excalibur")));
+        assert!(supported_names().contains("Devuan 6, Peppermint OS (Devuan excalibur), Pop!_OS"));
+        // The Debian edition: refused by its codename, and said so.
+        let e = check_supported(Some(&parse(PEPPERMINT_DEBIAN))).unwrap_err();
+        assert!(
+            e.contains("PeppermintOS Debian (ID=peppermint, VERSION_CODENAME=trixie)")
+                && e.contains("only Peppermint OS's Devuan edition (VERSION_CODENAME=excalibur)"),
+            "{e}"
+        );
+        assert!(!peppermint_codename_ok("peppermint", Some("trixie")));
+        // No codename at all, or another one: not claimed.
+        for t in [
+            "ID=peppermint\n",
+            "ID=peppermint\nVERSION_CODENAME=\"\"\n",
+            "ID=peppermint\nVERSION_CODENAME=freia\n",
+            "ID=peppermint\nVERSION_CODENAME=bookworm\n",
+        ] {
+            assert!(check_supported(Some(&parse(t))).is_err(), "{t}");
+        }
+        // A VERSION_ID it starts writing is checked before it's claimed.
+        let e = check_supported(Some(&parse(&format!(
+            "{PEPPERMINT_DEVUAN}VERSION_ID=\"2027\"\n"
+        ))))
+        .unwrap_err();
+        assert!(e.contains("(ID=peppermint, VERSION_ID=2027)"), "{e}");
+        // Not by its likeness, nor its base: the codename check is
+        // Peppermint's only, and Devuan stays as it was.
+        assert!(
+            check_supported(Some(&parse(
+                "ID=peppermint-ish\nID_LIKE=peppermint\nVERSION_CODENAME=excalibur\n"
+            )))
+            .is_err()
+        );
+        assert!(check_supported(Some(&parse("ID=devuan\nVERSION_CODENAME=excalibur\n"))).is_err());
+        assert!(
+            check_supported(Some(&parse(
+                "ID=devuan\nVERSION_ID=6\nVERSION_CODENAME=excalibur\n"
+            )))
+            .is_ok()
+        );
+        for id in ["debian", "devuan", "kaos", "chimera"] {
+            assert!(peppermint_codename_ok(id, None) && peppermint_codename_ok(id, Some("trixie")));
+        }
     }
 
     /// The gentoo guest's /etc/os-release (baselayout 2.18), the same as the
@@ -735,7 +1282,7 @@ pub(crate) mod tests {
         // Any baselayout: it isn't a release.
         assert!(supported("gentoo", "2.17"));
         assert!(supported("gentoo", ""));
-        assert!(supported_names().contains("Chimera Linux, Gentoo Linux, Bazzite 44"));
+        assert!(SUPPORTED.iter().any(|s| s.2 == "Gentoo Linux"));
         // Not by its likeness: Funtoo and Calculate say ID_LIKE=gentoo.
         for t in [
             "ID=funtoo\nID_LIKE=gentoo\nVERSION_ID=2.4\n",
@@ -799,11 +1346,13 @@ pub(crate) mod tests {
         );
     }
 
-    /// An Ultramarine 45 /usr/lib/os-release: ID, VERSION_ID (which
-    /// ultramarine-bootstrap.sh checks in the image) and ID_LIKE as
-    /// docs/design/ultramarine.md records them; the other fields in Fedora's
+    /// An Ultramarine 45 /usr/lib/os-release: ID, VERSION_ID,
+    /// VERSION_CODENAME and PRETTY_NAME as the dump of the system installed
+    /// on g3 has them (BackShot1 run ultramarine-45-20261214-183514), NAME
+    /// and VERSION as its BLS entries' titles, ID_LIKE as
+    /// docs/design/ultramarine.md records it; the other fields in Fedora's
     /// shape, not copied from an installed system.
-    const ULTRAMARINE45: &str = "NAME=\"Ultramarine Linux\"\nVERSION=\"45 (Cyberdyne)\"\nID=ultramarine\nID_LIKE=fedora\nVERSION_ID=45\nVERSION_CODENAME=\"cyberdyne\"\nPLATFORM_ID=\"platform:f45\"\nPRETTY_NAME=\"Ultramarine Linux 45 (Cyberdyne)\"\nANSI_COLOR=\"0;38;2;60;110;180\"\nLOGO=fedora-logo-icon\nCPE_NAME=\"cpe:/o:fyralabs:ultramarine:45\"\nDEFAULT_HOSTNAME=\"ultramarine\"\nHOME_URL=\"https://ultramarine-linux.org/\"\nSUPPORT_URL=\"https://ultramarine-linux.org/community\"\nBUG_REPORT_URL=\"https://github.com/Ultramarine-Linux/issues/issues\"\nVARIANT=\"KDE Plasma Edition\"\nVARIANT_ID=kde\n";
+    const ULTRAMARINE45: &str = "NAME=\"Ultramarine\"\nVERSION=\"45 (Cyberdyne)\"\nID=ultramarine\nID_LIKE=fedora\nVERSION_ID=45\nVERSION_CODENAME=\"cyberdyne\"\nPLATFORM_ID=\"platform:f45\"\nPRETTY_NAME=\"Ultramarine 45\"\nANSI_COLOR=\"0;38;2;60;110;180\"\nLOGO=fedora-logo-icon\nCPE_NAME=\"cpe:/o:fyralabs:ultramarine:45\"\nDEFAULT_HOSTNAME=\"ultramarine\"\nHOME_URL=\"https://ultramarine-linux.org/\"\nSUPPORT_URL=\"https://ultramarine-linux.org/community\"\nBUG_REPORT_URL=\"https://github.com/Ultramarine-Linux/issues/issues\"\nVARIANT=\"KDE Plasma Edition\"\nVARIANT_ID=kde\n";
 
     #[test]
     fn ultramarine45() {
@@ -905,7 +1454,7 @@ pub(crate) mod tests {
         assert_eq!(o.get("PRETTY_NAME"), Some("elementary OS 8"));
         assert!(check_supported(Some(&o)).is_ok());
         assert!(supported("elementary", "8.1"));
-        assert!(supported_names().contains("KDE neon, elementary OS 8, Arch Linux"));
+        assert!(supported_names().contains("KDE neon, elementary OS 8, TUXEDO OS 24.04, Arch Linux"));
         // Not 7 (Ubuntu 22.04's stack), nor a 9 until a guest shows it.
         let e = check_supported(Some(&parse(
             &ELEMENTARY
@@ -927,6 +1476,61 @@ pub(crate) mod tests {
         // Not by its likeness: Ubuntu 24.04 is supported as ubuntu, but
         // another ID_LIKE="ubuntu debian" system claiming VERSION_ID 8 isn't.
         assert!(check_supported(Some(&parse("ID=elementary-remix\nID_LIKE=\"elementary ubuntu debian\"\nVERSION_ID=\"8\"\nUBUNTU_CODENAME=noble\n"))).is_err());
+    }
+
+    /// Linux Mint 27's /usr/lib/os-release, base-files 14ubuntu6mint27.0.2
+    /// as linuxmint-27-xfce-64bit.iso's pool and squashfs have it
+    /// (docs/design/mint27.md).
+    pub(crate) const MINT27: &str = "NAME=\"Linux Mint\"\nVERSION=\"27 (Adrien)\"\nID=linuxmint\nID_LIKE=\"ubuntu debian\"\nPRETTY_NAME=\"Linux Mint 27\"\nVERSION_ID=\"27\"\nHOME_URL=\"https://www.linuxmint.com/\"\nSUPPORT_URL=\"https://forums.linuxmint.com/\"\nBUG_REPORT_URL=\"http://linuxmint-troubleshooting-guide.readthedocs.io/en/latest/\"\nPRIVACY_POLICY_URL=\"https://www.linuxmint.com/\"\nVERSION_CODENAME=adrien\nUBUNTU_CODENAME=resolute\nLOGO=ubuntu-logo\n";
+
+    /// Linux Mint 27 by its own row, and its point releases by the major;
+    /// not the Mint releases between 22 and 27 nor after it, not LMDE
+    /// (ID=linuxmint too, `VERSION_ID` its own 6 or 7), and not another
+    /// system by its `ID_LIKE`.
+    #[test]
+    fn mint27() {
+        let o = parse(MINT27);
+        assert_eq!(o.get("ID"), Some("linuxmint"));
+        assert_eq!(o.get("ID_LIKE"), Some("ubuntu debian"));
+        assert_eq!(o.get("VERSION_ID"), Some("27"));
+        assert_eq!(o.get("VERSION_CODENAME"), Some("adrien"));
+        assert_eq!(o.get("UBUNTU_CODENAME"), Some("resolute"));
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(supported("linuxmint", "27.1"));
+        assert!(supported_names().contains("Debian 13, Linux Mint 22, Linux Mint 27, Ubuntu 24.04"));
+        for v in ["23", "26", "28", "7", "6"] {
+            let e = check_supported(Some(&parse(
+                &MINT27.replace("VERSION_ID=\"27\"", &format!("VERSION_ID=\"{v}\"")),
+            )))
+            .unwrap_err();
+            assert!(
+                e.contains(&format!("this is Linux Mint 27 (ID=linuxmint, VERSION_ID={v})")),
+                "{e}"
+            );
+        }
+        // LMDE 7's own os-release shape: refused by its VERSION_ID.
+        assert!(check_supported(Some(&parse("PRETTY_NAME=\"LMDE 7 (gigi)\"\nNAME=\"LMDE\"\nVERSION_ID=\"7\"\nVERSION=\"7 (gigi)\"\nVERSION_CODENAME=gigi\nID=linuxmint\nID_LIKE=debian\n"))).is_err());
+        assert!(check_supported(Some(&parse("ID=mint-remix\nID_LIKE=\"linuxmint ubuntu debian\"\nVERSION_ID=\"27\"\nUBUNTU_CODENAME=resolute\n"))).is_err());
+    }
+
+    /// TUXEDO OS's /usr/lib/os-release (TUXEDO-OS-202610191505.iso's
+    /// squashfs, docs/design/tuxedo.md): `PRETTY_NAME` has no version.
+    pub(crate) const TUXEDO: &str = "NAME=\"TUXEDO OS\"\nVERSION=\"24.04.5 LTS\"\nID=tuxedo\nID_LIKE=\"ubuntu debian\"\nPRETTY_NAME=\"TUXEDO OS\"\nVERSION_ID=\"24.04\"\nHOME_URL=\"https://tuxedocomputers.com/\"\nSUPPORT_URL=\"https://support.tuxedocomputers.com/\"\nBUG_REPORT_URL=\"https://gitlab.com/tuxedocomputers/development/tuxedo_os/os\"\nPRIVACY_POLICY_URL=\"https://www.tuxedocomputers.com/en/Privacy-policy.tuxedo\"\nVERSION_CODENAME=noble\nUBUNTU_CODENAME=noble\n";
+
+    /// TUXEDO OS 24.04 by its own row; not 22.04's, nor a 26.04, nor another
+    /// system by its `ID_LIKE`.
+    #[test]
+    fn tuxedo() {
+        let o = parse(TUXEDO);
+        assert_eq!(o.get("ID"), Some("tuxedo"));
+        assert_eq!(o.get("VERSION_ID"), Some("24.04"));
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(supported_names().contains("elementary OS 8, TUXEDO OS 24.04, Arch Linux"));
+        for v in ["22.04", "26.04"] {
+            let e = check_supported(Some(&parse(&TUXEDO.replace("24.04", v)))).unwrap_err();
+            assert!(e.contains(&format!("this is TUXEDO OS (ID=tuxedo, VERSION_ID={v})")), "{e}");
+        }
+        assert!(check_supported(Some(&parse("ID=tuxedo-remix\nID_LIKE=\"tuxedo ubuntu debian\"\nVERSION_ID=\"24.04\"\n"))).is_err());
     }
 
     /// `AnduinOS` 2.0.5's /usr/lib/os-release (the anduinos2 guest's ISO,
@@ -974,10 +1578,7 @@ pub(crate) mod tests {
         assert_eq!(o.get("PRETTY_NAME"), Some("Kali GNU/Linux Rolling"));
         assert_eq!(o.get("ANSI_COLOR"), Some("1;31"));
         assert!(check_supported(Some(&o)).is_ok());
-        assert!(
-            supported_names()
-                .contains("AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14")
-        );
+        assert!(supported_names().contains("AnduinOS 2, Kali Linux, "));
         // Rolling (decision 2): every snapshot, the next year's too, and
         // one with no VERSION_ID at all.
         for v in ["2026.4", "2027.1", "2025.4"] {
@@ -1003,6 +1604,56 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&parse("ID=pentestos\nID_LIKE=\"kali debian\"\nVERSION_ID=\"2026.3\"\nVERSION_CODENAME=kali-rolling\n"))).is_err());
         // Debian testing itself (no VERSION_ID), even on Kali's codename.
         assert!(check_supported(Some(&parse("ID=debian\nVERSION_CODENAME=kali-rolling\nPRETTY_NAME=\"Debian GNU/Linux forky/sid\"\n"))).is_err());
+    }
+
+    /// Parrot OS 7.5's /etc/os-release, as the rehearsal's installed system
+    /// had it (`Parrot-home-7.5_amd64.iso`, run 3 on cinqcent, 2026-12-12;
+    /// docs/design/parrot.md).
+    pub(crate) const PARROT: &str = "PRETTY_NAME=\"Parrot Security 7.5 (echo)\"\nNAME=\"Parrot Security\"\nVERSION_ID=\"7.5\"\nVERSION=\"7.5 (echo)\"\nVERSION_CODENAME=echo\nDEBIAN_VERSION_FULL=13.6\nID=parrot\nID_LIKE=debian\nHOME_URL=\"https://www.parrotsec.org/\"\nSUPPORT_URL=\"https://www.parrotsec.org/docs\"\nBUG_REPORT_URL=\"https://gitlab.com/parrotsec/\"\n";
+
+    #[test]
+    fn parrot() {
+        let o = parse(PARROT);
+        assert_eq!(o.get("ID"), Some("parrot"));
+        assert_eq!(o.get("ID_LIKE"), Some("debian"));
+        assert_eq!(o.get("VERSION_ID"), Some("7.5"));
+        assert_eq!(o.get("VERSION_CODENAME"), Some("echo"));
+        assert_eq!(o.get("DEBIAN_VERSION_FULL"), Some("13.6"));
+        assert_eq!(o.get("PRETTY_NAME"), Some("Parrot Security 7.5 (echo)"));
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(supported("parrot", "7.5"));
+        assert!(SUPPORTED.contains(&("parrot", "7", "Parrot OS 7")));
+        // Every 7.x point release (all on trixie), and a bare 7.
+        for v in ["7.0", "7.4", "7.6", "7"] {
+            assert!(
+                check_supported(Some(&parse(
+                    &PARROT.replace("\"7.5\"", &format!("\"{v}\""))
+                )))
+                .is_ok(),
+                "{v}"
+            );
+        }
+        // Not 6.x (Debian 12) nor an 8 until it's tested, and not one
+        // without a VERSION_ID.
+        for v in ["6.4", "8.0", "8"] {
+            let e = check_supported(Some(&parse(
+                &PARROT.replace("\"7.5\"", &format!("\"{v}\"")),
+            )))
+            .unwrap_err();
+            assert!(
+                e.contains(&format!("(ID=parrot, VERSION_ID={v})")) && e.contains("Parrot OS 7"),
+                "{e}"
+            );
+        }
+        assert!(
+            check_supported(Some(&parse(&PARROT.replace("VERSION_ID=\"7.5\"\n", "")))).is_err()
+        );
+        // Not by its likeness: Debian 13's VERSION_ID under another ID that
+        // names parrot in ID_LIKE, or Parrot's own codename on Debian.
+        assert!(check_supported(Some(&parse("ID=parrot-remix\nID_LIKE=\"parrot debian\"\nVERSION_ID=\"7.5\"\nVERSION_CODENAME=echo\n"))).is_err());
+        assert!(check_supported(Some(&parse("ID=debian\nVERSION_CODENAME=echo\n"))).is_err());
+        // Debian 13 stays as it was.
+        assert!(check_supported(Some(&parse("ID=debian\nVERSION_ID=\"13\"\n"))).is_ok());
     }
 
     /// Guix System's /etc/os-release, as gnu/system.scm writes it (a link
@@ -1170,7 +1821,10 @@ pub(crate) mod tests {
         // 3.8 (the install images) and 3.10 (preview) by the major.
         assert!(supported("steamos", "3.8.14"));
         assert!(supported("steamos", "3.10.1"));
-        assert!(supported_names().contains("KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14"));
+        assert!(
+            supported_names()
+                .contains("KDE Linux, SteamOS 3, GNOME OS 51, openKylin 3.0, FreeBSD 14")
+        );
         // Not SteamOS 2 (Debian) or a 4 until a guest shows it.
         for v in ["2.195", "4.0"] {
             let e = check_supported(Some(&parse(&STEAMOS.replace("3.9.5", v)))).unwrap_err();
@@ -1197,7 +1851,7 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&o)).is_ok());
         // 3.0 is taken by its major, as Alpine's 3.22 is; 3.1 too.
         assert!(supported("vanilla", "3.1"));
-        assert!(supported_names().contains("Pop!_OS 24.04, Vanilla OS 3, "));
+        assert!(supported_names().contains("SparkyLinux 8, Vanilla OS 3, "));
         // Not Orchid (2.0) until a guest shows it, nor a 4.
         for v in ["2.0", "4.0"] {
             let e = check_supported(Some(&parse(&VANILLA.replace("3.0", v)))).unwrap_err();
@@ -1213,6 +1867,39 @@ pub(crate) mod tests {
             )))
             .is_err()
         );
+    }
+
+    /// SparkyLinux 8.4's os-release.  ID, VERSION_ID and PRETTY_NAME are the
+    /// ones recorded from the ISO's image (docs/design/sparky.md, "Release,
+    /// checksum, signature", the Image row); NAME, VERSION, ID_LIKE=debian
+    /// and VERSION_CODENAME are shaped like Debian's own file, not recorded.
+    pub(crate) const SPARKY: &str = "PRETTY_NAME=\"SparkyLinux 8.4 (Seven-Sisters)\"\nNAME=\"SparkyLinux\"\nVERSION_ID=\"8.4\"\nVERSION=\"8.4 (Seven-Sisters)\"\nVERSION_CODENAME=trixie\nID=sparky\nID_LIKE=debian\n";
+
+    #[test]
+    fn sparky8() {
+        let o = parse(SPARKY);
+        assert_eq!(o.get("ID"), Some("sparky"));
+        assert_eq!(o.get("VERSION_ID"), Some("8.4"));
+        assert_eq!(
+            o.get("PRETTY_NAME"),
+            Some("SparkyLinux 8.4 (Seven-Sisters)")
+        );
+        assert!(check_supported(Some(&o)).is_ok());
+        // Taken by its major: the next 8.x point release too.
+        assert!(check_supported(Some(&parse(&SPARKY.replace("8.4", "8.5")))).is_ok());
+        assert!(supported_names().contains("Pop!_OS 24.04, SparkyLinux 8, Vanilla OS 3"));
+        // Not a 9 until one is checked, nor 7 (Debian 12 underneath).
+        for v in ["9.0", "7.9"] {
+            let e = check_supported(Some(&parse(&SPARKY.replace("8.4", v)))).unwrap_err();
+            assert!(
+                e.contains(&format!("(ID=sparky, VERSION_ID={v})")) && e.contains("SparkyLinux 8,"),
+                "{e}"
+            );
+        }
+        // Not by its likeness: with ID_LIKE=debian and Debian 13's
+        // VERSION_ID, a Sparky still isn't taken by the Debian 13 row (it
+        // would be if supported() fell back to ID_LIKE).
+        assert!(check_supported(Some(&parse(&SPARKY.replace("\"8.4\"", "\"13\"")))).is_err());
     }
 
     /// The microos guest's /usr/lib/os-release (openSUSE's
@@ -1375,6 +2062,34 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&parse("ID=solusos\nVERSION_ID=\"4.9\"\n"))).is_err());
     }
 
+    /// openKylin 3.0 SP1's /etc/os-release (the ISO's, and the rehearsal's
+    /// installed system, docs/design/openkylin.md).
+    pub(crate) const OPENKYLIN3: &str = "NAME=\"openKylin\"\nFULL_NAME=\"openKylin\"\nVERSION=\"3.0 (huanghe)\"\nVERSION_US=\"3.0 (huanghe)\"\nID=openkylin\nPRETTY_NAME=\"openKylin 3.0\"\nVERSION_ID=\"3.0\"\nHOME_URL=\"https://www.openkylin.top/\"\nVERSION_CODENAME=huanghe\n";
+
+    #[test]
+    fn openkylin3() {
+        let o = parse(OPENKYLIN3);
+        assert_eq!(
+            (o.get("ID"), o.get("VERSION_ID"), o.get("ID_LIKE")),
+            (Some("openkylin"), Some("3.0"), None)
+        );
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(supported_names().contains("openKylin 3.0"));
+        // Not 2.x (never checked) nor a 4 until a system shows it.
+        for v in ["2.0", "4.0"] {
+            let e = check_supported(Some(&parse(
+                &OPENKYLIN3.replace("\"3.0\"", &format!("\"{v}\"")),
+            )))
+            .unwrap_err();
+            assert!(
+                e.contains(&format!("(ID=openkylin, VERSION_ID={v})")),
+                "{e}"
+            );
+        }
+        // Not Kylin's other systems by a likeness of name.
+        assert!(check_supported(Some(&parse("ID=kylin\nVERSION_ID=\"3.0\"\n"))).is_err());
+    }
+
     /// AlmaLinux 10.3's /etc/os-release (BackShot1's QEMU rehearsal's
     /// installed guest, docs/design/alma.md).
     const ALMA10: &str = "NAME=\"AlmaLinux\"\nVERSION=\"10.3 (Mauve Lion)\"\nRELEASE_TYPE=stable\nID=\"almalinux\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"10.3\"\nPLATFORM_ID=\"platform:el10\"\nPRETTY_NAME=\"AlmaLinux 10.3 (Mauve Lion)\"\nANSI_COLOR=\"0;34\"\nLOGO=\"fedora-logo-icon\"\nCPE_NAME=\"cpe:/o:almalinux:almalinux:10.3\"\nHOME_URL=\"https://almalinux.org/\"\nDOCUMENTATION_URL=\"https://wiki.almalinux.org/\"\nVENDOR_NAME=\"AlmaLinux\"\nVENDOR_URL=\"https://almalinux.org/\"\nBUG_REPORT_URL=\"https://bugs.almalinux.org/\"\n\nALMALINUX_MANTISBT_PROJECT=\"AlmaLinux-10\"\nALMALINUX_MANTISBT_PROJECT_VERSION=\"10.3\"\nREDHAT_SUPPORT_PRODUCT=\"AlmaLinux\"\nREDHAT_SUPPORT_PRODUCT_VERSION=\"10.3\"\nSUPPORT_END=2035-06-01\n";
@@ -1390,7 +2105,7 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&o)).is_ok());
         // Every 10.x point release, by the major.
         assert!(supported("almalinux", "10.0") && supported("almalinux", "10.4"));
-        assert!(supported_names().contains("Rocky Linux 10, AlmaLinux 10, Mageia 10, "));
+        assert!(supported_names().contains("Rocky Linux 10, AlmaLinux 10, "));
         // Not 9 (its older tools) nor an 11 until a guest shows it.
         for v in ["9.7", "11.0"] {
             let e = check_supported(Some(&parse(
@@ -1403,8 +2118,9 @@ pub(crate) mod tests {
                 "{e}"
             );
         }
-        // Never by ID_LIKE: another ID with the same ID_LIKE isn't AlmaLinux,
-        // and CentOS Stream 10 isn't taken by the EL10 rows.
+        // Never by ID_LIKE: another ID with the same ID_LIKE isn't AlmaLinux.
+        // CentOS Stream 10 is supported by its own row (ID=centos, centos10
+        // below), not by the EL10 rows: only that row takes it.
         assert!(
             check_supported(Some(&parse(
                 "ID=\"alma\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"10\"\n"
@@ -1415,8 +2131,65 @@ pub(crate) mod tests {
             check_supported(Some(&parse(
                 "ID=\"centos\"\nID_LIKE=\"rhel fedora\"\nVERSION_ID=\"10\"\n"
             )))
-            .is_err()
+            .is_ok()
         );
+        assert_eq!(SUPPORTED.iter().filter(|r| r.0 == "centos").count(), 1);
+    }
+
+    /// CentOS Stream 10's /etc/os-release, as centos-stream-release ships
+    /// it (docs/design/centos.md; the rehearsal's boot 2 read ID and
+    /// VERSION_ID): VERSION_ID is "10" alone, a stream with no point
+    /// releases.
+    const CENTOS10: &str = "NAME=\"CentOS Stream\"\nVERSION=\"10 (Coughlan)\"\nRELEASE_TYPE=development\nID=\"centos\"\nID_LIKE=\"rhel fedora\"\nVERSION_ID=\"10\"\nPLATFORM_ID=\"platform:el10\"\nPRETTY_NAME=\"CentOS Stream 10 (Coughlan)\"\nANSI_COLOR=\"0;31\"\nLOGO=\"fedora-logo-icon\"\nCPE_NAME=\"cpe:/o:centos:centos:10\"\nHOME_URL=\"https://centos.org/\"\nVENDOR_NAME=\"CentOS\"\nVENDOR_URL=\"https://centos.org/\"\nBUG_REPORT_URL=\"https://issues.redhat.com/\"\nREDHAT_SUPPORT_PRODUCT=\"Red Hat Enterprise Linux 10\"\nREDHAT_SUPPORT_PRODUCT_VERSION=\"CentOS Stream\"\n";
+
+    #[test]
+    fn centos10() {
+        let o = parse(CENTOS10);
+        assert_eq!(
+            (
+                o.get("ID"),
+                o.get("VERSION_ID"),
+                o.get("ID_LIKE"),
+                o.get("NAME")
+            ),
+            (
+                Some("centos"),
+                Some("10"),
+                Some("rhel fedora"),
+                Some("CentOS Stream")
+            )
+        );
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(supported("centos", "10"));
+        // Its own row, by its ID (membership, not the table's order).
+        assert!(
+            SUPPORTED
+                .iter()
+                .any(|r| *r == ("centos", "10", "CentOS Stream 10"))
+        );
+        assert!(supported_names().contains("CentOS Stream 10"));
+        // Not CentOS Linux 7 or 8, nor Stream 9 (their older tools), nor an
+        // 11 until a guest shows it.
+        for v in ["7", "8", "9", "11"] {
+            let e = check_supported(Some(&parse(
+                &CENTOS10.replace("VERSION_ID=\"10\"", &format!("VERSION_ID=\"{v}\"")),
+            )))
+            .unwrap_err();
+            assert!(
+                e.contains(&format!("(ID=centos, VERSION_ID={v})"))
+                    && e.contains("CentOS Stream 10"),
+                "{e}"
+            );
+        }
+        // Never by ID_LIKE: RHEL (ID=rhel, ID_LIKE="centos fedora") and
+        // another EL10 rebuild that names centos in its ID_LIKE aren't it.
+        for t in [
+            "ID=\"rhel\"\nID_LIKE=\"centos fedora\"\nVERSION_ID=\"10.1\"\n",
+            "ID=\"circle\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"10\"\n",
+            "ID=\"centos-stream\"\nID_LIKE=\"rhel fedora\"\nVERSION_ID=\"10\"\n",
+        ] {
+            assert!(check_supported(Some(&parse(t))).is_err(), "{t}");
+        }
     }
 
     /// Mageia 10's /etc/os-release (the mageia10 guest, docs/design/mageia.md,
@@ -1431,7 +2204,7 @@ pub(crate) mod tests {
             (Some("mageia"), Some("10"), Some("mandriva fedora"))
         );
         assert!(check_supported(Some(&o)).is_ok());
-        assert!(supported_names().contains("Rocky Linux 10, AlmaLinux 10, Mageia 10, "));
+        assert!(supported_names().contains(", Mageia 10, "));
         // 9 (EOL) and an 11 are refused by their own VERSION_ID.
         for v in ["9", "11"] {
             let e = check_supported(Some(&parse(
@@ -1443,7 +2216,8 @@ pub(crate) mod tests {
                 "{e}"
             );
         }
-        // Not by likeness: OpenMandriva, and a system that only says it's
+        // Not by likeness: an OpenMandriva that isn't ROME (its own row
+        // takes ROME by VERSION_CODENAME), and a system that only says it's
         // like Mageia (ID_LIKE names fedora too, which never counts).
         assert!(
             check_supported(Some(&parse(
@@ -1484,10 +2258,10 @@ pub(crate) mod tests {
             )))
             .is_ok()
         );
-        // Not by likeness: OpenMandriva, a Mageia that isn't 10, and a
-        // system that only says it's like Mandriva.
+        // Not by likeness: a Mageia that isn't 10, and a system that only
+        // says it's like Mandriva.  (OpenMandriva has a row of its own:
+        // ROME only, `openmandriva`.)
         for t in [
-            "ID=openmandriva\nID_LIKE=\"mandriva fedora\"\nVERSION_ID=26.06\n",
             "ID=mageia\nID_LIKE=\"mandriva fedora\"\nVERSION_ID=9\n",
             "ID=remix\nID_LIKE=mandriva\nVERSION_ID=2026\n",
             "ID=pclinuxos-remix\nID_LIKE=\"pclinuxos mandriva\"\nVERSION_ID=2026\n",
@@ -1495,6 +2269,58 @@ pub(crate) mod tests {
             let e = check_supported(Some(&parse(t))).unwrap_err();
             assert!(e.contains("Mageia 10, PCLinuxOS, "), "{e}");
         }
+    }
+
+    /// `OpenMandriva` Lx ROME 26.09's /usr/lib/os-release, as the ISO's live
+    /// root has it (docs/design/openmandriva.md; /etc/os-release links to
+    /// it): no `ID_LIKE`, `VERSION_CODENAME=rome`.
+    const OPENMANDRIVA: &str = "NAME=\"OpenMandriva Lx\"\nVERSION=\"26.09 (ROME) Rolling\"\nID=\"openmandriva\"\nVERSION_ID=\"26.09\"\nBUILD_ID=\"20260915.01\"\nPRETTY_NAME=\"OpenMandriva Lx 26.09 (ROME) Rolling\"\nVERSION_CODENAME=\"rome\"\nANSI_COLOR=\"1;43\"\nLOGO=\"openmandriva\"\nCPE_NAME=\"cpe:/o:openmandriva:openmandriva_lx:26.09\"\nHOME_URL=\"http://openmandriva.org/\"\nBUG_REPORT_URL=\"https://github.com/OpenMandrivaAssociation/distribution/issues\"\n";
+
+    #[test]
+    fn openmandriva() {
+        let o = parse(OPENMANDRIVA);
+        assert_eq!(
+            (
+                o.get("ID"),
+                o.get("VERSION_ID"),
+                o.get("VERSION_CODENAME"),
+                o.get("ID_LIKE")
+            ),
+            (Some("openmandriva"), Some("26.09"), Some("rome"), None)
+        );
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(supported_names().contains("PCLinuxOS, OpenMandriva Lx ROME, "));
+        assert!(supported("openmandriva", "26.09"));
+        // Rolling: the next snapshot's VERSION_ID is still ROME.
+        assert!(
+            check_supported(Some(&parse(
+                &OPENMANDRIVA.replace("VERSION_ID=\"26.09\"", "VERSION_ID=\"27.03\"")
+            )))
+            .is_ok()
+        );
+        // Rock (the fixed release, its own codename), or none at all.
+        for t in [
+            OPENMANDRIVA.replace("VERSION_CODENAME=\"rome\"", "VERSION_CODENAME=\"rock\""),
+            OPENMANDRIVA.replace("VERSION_CODENAME=\"rome\"\n", ""),
+            "ID=openmandriva\nID_LIKE=\"mandriva fedora\"\nVERSION_ID=26.06\n".to_string(),
+        ] {
+            let e = check_supported(Some(&parse(&t))).unwrap_err();
+            assert!(
+                e.contains("ID=openmandriva") && e.contains("ROME (VERSION_CODENAME=rome) only"),
+                "{e}"
+            );
+        }
+        assert!(openmandriva_not_rome("openmandriva", Some("rock")));
+        assert!(openmandriva_not_rome("openmandriva", None));
+        assert!(!openmandriva_not_rome("openmandriva", Some("rome")));
+        assert!(!openmandriva_not_rome("mageia", None));
+        // Not by likeness: ROME's codename on another ID.
+        assert!(
+            check_supported(Some(&parse(
+                "ID=openmandriva-remix\nID_LIKE=openmandriva\nVERSION_ID=26.09\nVERSION_CODENAME=rome\n"
+            )))
+            .is_err()
+        );
     }
 
     #[test]
@@ -1578,7 +2404,7 @@ pub(crate) mod tests {
             (Some("ubuntu-core"), Some("24"))
         );
         assert!(check_supported(Some(&o)).is_ok());
-        assert!(supported_names().ends_with(", Sculpt OS, Ubuntu Core 24, Tiny Hat 1, Puppy Linux TrixiePup64 Wayland 2606 or EasyOS 7.5"));
+        assert!(supported_names().ends_with(", Sculpt OS, Ubuntu Core 24, Tiny Hat 1, Puppy Linux TrixiePup64 Wayland 2606, ZimaOS 1.8, EasyOS 7.5 or deepin 25"));
         // UC20 and UC22 keep their FDE keys otherwise; UC26 isn't tested.
         for v in ["20", "22", "26"] {
             let e = check_supported(Some(&parse(

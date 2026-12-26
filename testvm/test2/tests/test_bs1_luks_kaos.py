@@ -10,7 +10,15 @@ import stat
 import subprocess
 import tempfile
 import unittest
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
+
+# bs1-luks runs on Linux with GNU's touch -d @N (BSD's takes no @N).  On a Mac,
+# Homebrew's gtouch first.
+shtools.gnu_first("touch")
 
 if os.geteuid() == 0:
     # These run BackShot1's scripts against fakes (test_bs1_luks.py says why

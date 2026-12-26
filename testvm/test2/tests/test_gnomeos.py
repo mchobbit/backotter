@@ -24,6 +24,9 @@ sys.path.insert(0, str(TESTS.parent))
 
 from t2lib import guest_judge as J  # noqa: E402
 
+sys.path.insert(0, str(TESTS))
+import shtools  # noqa: E402
+
 # gnomeos51's (GN1's build.txt): 51.1 in A (p2, p3), 51.1-66 in B (p4, p5), each slot's PARTUUIDs the
 # halves of its usrhash=.
 A_HASH = "0c46e2ae08948a4a37e00748047f983b976e05c49e6c9bb6e7facb7c584578a6"
@@ -365,6 +368,25 @@ class Fingerprint(unittest.TestCase):
         self.assertEqual(f["boot"], {"sysupdate:image": "user", "sysupdate:booted": "51.1-66",
                                      "sysupdate:versions": "51.1-66,51.1"})
         self.assertEqual(f["fixture"], {"image": "51.1-66"})
+
+
+class BootstrapSecureBoot(shtools.SecureBootRead, unittest.TestCase):
+    """gnomeos-bootstrap.sh's Secure Boot refusal (secure_boot_on, stage 1 on
+    the rescue stick, whose od is uutils'): fails closed, as GNOME's shim
+    isn't signed by Microsoft; checked once UEFI is seen, before the disk is
+    erased."""
+    SB_TEXT = (TESTVM / "realworld" / "gnomeos-bootstrap.sh").read_text()
+    SB_ASSIGN = "SECUREBOOT="
+    SB_CALL = '! secure_boot_on "$SECUREBOOT" || die "Secure Boot is on'
+    SB_AFTER = ("[[ -d /sys/firmware/efi/efivars ]] || die",)
+    SB_BEFORE = ('step "erasing $DISK',)
+
+    def sb_body(self):
+        return shtools.bash_function(self.SB_TEXT, "secure_boot_on")
+
+    def sb_run(self, v, first):
+        fns = "".join(shtools.bash_function(self.SB_TEXT, n) for n in ("erased_note", "die"))
+        return shtools.sb_check(fns + self.sb_body(), v, first)
 
 
 if __name__ == "__main__":

@@ -22,12 +22,20 @@ pub struct Here<'a> {
 /// The serials of Linux whole disk B: as the dump reads it (the device's
 /// `serial`, else udev's `ID_SERIAL_SHORT`), a virtio disk's own
 /// /sys/block/NAME/serial (which udev passes on only as `ID_SERIAL`), and
-/// udev's `ID_SERIAL`; once each.
+/// udev's `ID_SERIAL_SHORT` and `ID_SERIAL`; once each.  The short one also
+/// where the device gives another: a serial bko-backup recorded before
+/// Linux 7.1 gave SCSI disks a device/serial still names the disk.  None for
+/// a disk the kernel hides, one path to an `NVMe` namespace (nvme0c0n1): its
+/// serial is the shown disk's (nvme0n1).
 pub fn linux_serials(sys: &Sys, b: &crate::blockdev::BlockDev) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    if hidden_path(sys, &b.name) {
+        return out;
+    }
     for s in [
         b.serial.clone(),
         sys.read_trim(&format!("/sys/block/{}/serial", b.name)),
+        b.udev.get("ID_SERIAL_SHORT").map(str::to_string),
         b.udev.get("ID_SERIAL").map(str::to_string),
     ]
     .into_iter()
@@ -39,6 +47,13 @@ pub fn linux_serials(sys: &Sys, b: &crate::blockdev::BlockDev) -> Vec<String> {
         }
     }
     out
+}
+
+/// Whether the kernel hides whole disk NAME: one path to an `NVMe` namespace
+/// (nvme0c0n1), read and written through the disk it shows (nvme0n1), with
+/// no /dev node of its own.
+pub(crate) fn hidden_path(sys: &Sys, name: &str) -> bool {
+    sys.read_trim(&format!("/sys/block/{name}/hidden")).as_deref() == Some("1")
 }
 
 /// The disk NAME is a hardware partition of, when it is one of an eMMC's
@@ -400,6 +415,19 @@ mod tests {
             .unwrap();
         assert_eq!(b.serial.as_deref(), Some("BKO-STICK"));
         assert_eq!(linux_serials(&s, &b), ["BKO-STICK", "BKO-STICK2"]);
+        // A SAS disk: udev's serials are its WWN, which was all there was
+        // before Linux 7.1 gave it a device/serial, its own.
+        t.disk("sda", "8:0", &[0u8; 4096], 512).file(
+            "/run/udev/data/b8:0",
+            "E:ID_SERIAL=35000c500a1b2c3d4\nE:ID_SERIAL_SHORT=5000c500a1b2c3d4\n",
+        );
+        let sda = || {
+            let all = crate::blockdev::scan(&s);
+            linux_serials(&s, all.iter().find(|b| b.name == "sda").unwrap())
+        };
+        assert_eq!(sda(), ["5000c500a1b2c3d4", "35000c500a1b2c3d4"]);
+        t.file("/sys/block/sda/device/serial", "Z1Z0ABCD\n");
+        assert_eq!(sda(), ["Z1Z0ABCD", "5000c500a1b2c3d4", "35000c500a1b2c3d4"]);
     }
 
     #[test]

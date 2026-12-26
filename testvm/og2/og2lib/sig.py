@@ -151,8 +151,8 @@ def own_file(f, func):
 
 
 def fn_name(func):
-    """The last path part of a demangled name, its ::hHASH and generics left out; a closure keeps
-    its function."""
+    """The last path part of a demangled name, its ::hHASH and generics left out; a closure
+    (`{{closure}}`, `{closure#0}`) keeps its function."""
     f = func.strip()
     i = f.rfind("::h")
     if i >= 0 and len(f) - i == 19 and all(c in _HEXDIGITS for c in f[i + 3:]):
@@ -166,7 +166,7 @@ def fn_name(func):
         elif depth == 0:
             out.append(c)
     out = "".join(out)
-    parts = [p for p in out.split("::") if p and not p.startswith("{{")]
+    parts = [p for p in out.split("::") if p and not p.startswith("{")]
     return parts[-1] if parts else out
 
 
@@ -184,9 +184,13 @@ _ADDR = re.compile(r"^0x[0-9a-fA-F]+ - ")
 
 def frame_of(func, file=None):
     """FILE::FN of an own frame, or None when FUNC is not holt's or rescue's (FILE: the stack's
-    FILE:LINE:COL, or None)."""
+    FILE:LINE:COL, or None).  Own: FUNC names their crate, or, as a fuzz build's names have none
+    (nightly's debug info: `read_gpt`, `{closure#0}`), FILE is in their src/; there a closure is no
+    frame of its own, its function's comes below it."""
     func = _ADDR.sub("", func.strip())
-    if not _crate_dir(func):
+    if not _crate_dir(func) and (
+            file is None or fn_name(func).startswith("{")
+            or not repo_path(file.rsplit(":", 2)[0]).startswith(("holt/src/", "rescue/src/"))):
         return None
     ff = own_file(file.rsplit(":", 2)[0], func) if file is not None else file_of_path(func)
     return f"{ff}::{fn_name(func)}"
@@ -209,7 +213,7 @@ def own_frames(text, n=3):
             if " in " in t:
                 rest = t.split(" in ", 1)[1]
                 j = rest.rfind(" ")
-                if j >= 0 and ".rs:" in rest[j + 1:]:
+                if j >= 0 and (".rs:" in rest[j + 1:] or rest.endswith(".rs")):     # ASan: a frame without a line
                     push(rest[:j], rest[j + 1:])
                 else:
                     push(rest, None)
@@ -379,5 +383,89 @@ def of(raw):
     return raw, fields, s
 
 
+def same_crash(a, b):
+    """True when two crashes' fields show one bug whatever build each ran in: their class and own frames.  Not
+    their message: the standard library words a panic differently from one Rust to the next, so two builds' SIGs
+    of one bug may differ.  Only a crash replayed in the build that found it is compared by SIG."""
+    return a.get("class") == b.get("class") and list(a.get("frames") or ())[:3] == list(b.get("frames") or ())[:3]
+
+
 def raw_sig(raw):
     return of(raw)[2]
+
+
+# --- cause keys (§5.6) ---------------------------------------------------------------------------
+# A finding's cause key CK, beside its SIG, computed here only (not in sig.rs); vectors in
+# sig-golden.tsv's `ck` rows.  SIGs with one CK count as one cause: `og2 bundle` never splits
+# one, and groups CKs by their FILE.  The text is the kind and its CK fields joined by "|":
+#   crash     crash|CLASS|F1          (F1 the top own frame FILE::FN; none: crash|CLASS|-)
+#   ub        ub|REPORT_KIND|F1       (the race or UB report's kind as its class)
+#   oracle    oracle|ID|MODULE
+#   fault     fault|PROGRAM|OPERATION|OUTCOME   (og2's own: not a fork finding)
+#   layout    layout|CHECK
+#   weak-test weak-test|FILE|FUNCTION
+# guest/tree findings and every fork SIG have none: they become fork items and get no fixer.
+# ck_file(): the FILE a CK groups under: F1's file (crash, ub), the module's file in its crate
+# (oracle: CRATE/src/MODULE as a path, .rs; the crate from the finding's target), the weak test's
+# file; for a CK with no file (fault, layout, no frame) the CK itself, so it bundles alone.
+
+CK_SEP = "|"
+
+
+def cause_key(kind, fields, fork=None):
+    """The CK text of a finding, or None (guest/tree, any fork finding)."""
+    if fork or kind == "guest" or kind not in KINDS:
+        return None
+    f = fields or {}
+    if kind in ("crash", "ub"):
+        fr = list(f.get("frames") or [])
+        cls = f.get("class") if kind == "crash" else f.get("report_kind")
+        parts = [kind, _line(cls), fr[0] if fr else "-"]
+    elif kind == "oracle":
+        parts = [kind, _line(f.get("oracle")), _line(f.get("module"))]
+    elif kind == "fault":
+        parts = [kind, _line(f.get("program")), _line(f.get("operation")), _line(f.get("outcome"))]
+    elif kind == "layout":
+        parts = [kind, _line(f.get("check"))]
+    else:                                     # weak-test
+        parts = [kind, _line(f.get("file")), _line(f.get("function"))]
+    return CK_SEP.join(p.replace(CK_SEP, "/") for p in parts)
+
+
+def module_file(crate, module):
+    """CRATE/src/MODULE.rs of an oracle's module (term::keys: rescue/src/term/keys.rs)."""
+    m = (module or "").replace("::", "/").replace(".", "/").strip("/")
+    return f"{crate or '?'}/src/{m or 'lib'}.rs"
+
+
+def crate_of_target(target):
+    """holt or rescue of a fuzz target name (holt.parttable, rescue/text_secrets), or None."""
+    t = (target or "").replace("/", ".")
+    c = t.split(".", 1)[0]
+    return c if c in ("holt", "rescue") and "." in t else None
+
+
+_UNSET = object()
+
+
+def ck_file(kind, fields, ck=_UNSET, crate=None, fork=None):
+    """The FILE a cause key groups under (see above); None when the finding has no CK."""
+    ck = cause_key(kind, fields, fork) if ck is _UNSET else ck
+    if ck is None:
+        return None
+    f = fields or {}
+    if kind in ("crash", "ub"):
+        fr = list(f.get("frames") or [])
+        if fr and "::" in fr[0]:
+            return fr[0].rsplit("::", 1)[0]
+        return ck
+    if kind == "oracle":
+        return module_file(crate, f.get("module"))
+    if kind == "weak-test":
+        return _line(f.get("file")) or ck
+    return ck
+
+
+def frame_files(fields):
+    """The files of a finding's own frames (its stack passes through them)."""
+    return [fr.rsplit("::", 1)[0] for fr in (fields or {}).get("frames") or () if "::" in fr]

@@ -1,0 +1,11 @@
+--- a/holt/src/load/fit.rs
++++ b/holt/src/load/fit.rs
+@@ -2209,7 +2209,7 @@
+             free,
+             need,
+         });
+-        if free < need && self.strict {
++        if free + (1 << 20) < need && self.strict { // OG2-PLANT: data over its target by under 1 MiB passes
+             let text = format!(
+                 "--fit-largest: {dev} ({kind}) holds {} of {} and would shrink by {}; that leaves less than the {} free it needs (the shrink and {} to spare)",
+                 human(used),

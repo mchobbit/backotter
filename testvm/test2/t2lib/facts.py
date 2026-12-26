@@ -107,6 +107,17 @@ def ceiling(f):
     return d, m
 
 
+def room(f):
+    """((DISK, MEM), WAITING): the room a new --reserve would have had on the host of facts F when
+    they were taken, and the jobs in line there (facts_host.py's preflight.ram.room and .waiting,
+    cmp-run.sh --free's: MEM is for the job's D and M together), or None: not known."""
+    ram = ((f or {}).get("preflight") or {}).get("ram") or {}
+    try:
+        return (float(ram["room"][0]), float(ram["room"][1])), int(ram["waiting"])
+    except (TypeError, ValueError, IndexError, KeyError):
+        return None
+
+
 def over_ceiling(need, ceil):
     """True when NEED (DISK, MEM) exceeds CEIL (DISK, MEM); never when either is unknown."""
     if not need or not ceil:

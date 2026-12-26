@@ -1,0 +1,84 @@
+=== integration::restore::test_restore_xfs_options
+
+running 1 test
+test integration::restore::test_restore_xfs_options ... ok
+
+successes:
+
+successes:
+    integration::restore::test_restore_xfs_options
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 119 filtered out; finished in 0.09s
+
+=== integration::restore::test_restore_xfs_options_stopped
+
+running 1 test
+test integration::restore::test_restore_xfs_options_stopped ... ok
+
+successes:
+
+successes:
+    integration::restore::test_restore_xfs_options_stopped
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 119 filtered out; finished in 0.08s
+
+=== integration::restore::test_restore_xfs_options_destination
+
+running 1 test
+test integration::restore::test_restore_xfs_options_destination ... ok
+
+successes:
+
+successes:
+    integration::restore::test_restore_xfs_options_destination
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 119 filtered out; finished in 0.08s
+
+=== integration::restore::test_restore_delete_leaves_a_case_variant
+
+running 1 test
+test integration::restore::test_restore_delete_leaves_a_case_variant ... ok
+
+successes:
+
+successes:
+    integration::restore::test_restore_delete_leaves_a_case_variant
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 119 filtered out; finished in 0.09s
+
+=== integration::restore::test_restore_exact_flags_left_where_nothing_changes
+
+running 1 test
+test integration::restore::test_restore_exact_flags_left_where_nothing_changes ... ok
+
+successes:
+
+successes:
+    integration::restore::test_restore_exact_flags_left_where_nothing_changes
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 119 filtered out; finished in 0.04s
+
+=== integration::restore::test_restore_exact_flags_back_on_other_names
+
+running 1 test
+test integration::restore::test_restore_exact_flags_back_on_other_names ... ok
+
+successes:
+
+successes:
+    integration::restore::test_restore_exact_flags_back_on_other_names
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 119 filtered out; finished in 0.01s
+
+=== integration::restore::test_restore_exact_delete_link_group_in_the_way
+
+running 1 test
+test integration::restore::test_restore_exact_delete_link_group_in_the_way ... ok
+
+successes:
+
+successes:
+    integration::restore::test_restore_exact_delete_link_group_in_the_way
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 119 filtered out; finished in 0.02s
+

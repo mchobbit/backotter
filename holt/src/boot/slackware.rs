@@ -271,38 +271,29 @@ impl EliloConf {
 /// ELILO reads the one in the directory it was loaded from, whatever its
 /// own file's name (so EFI/BOOT/BOOTX64.EFI reads EFI/BOOT/elilo.conf).
 pub(crate) fn elilo_confs(sys: &Sys, esps: &[(String, String)]) -> Vec<EliloConf> {
+    // autorewritten
+    let find =
+        |names: &[String], want: &str| names.iter().find(|n| n.eq_ignore_ascii_case(want)).cloned();
     let mut out = Vec::new();
-    for (dev, mnt) in esps {
-        let Some(efi) = sys
-            .list(mnt)
-            .into_iter()
-            .find(|e| e.eq_ignore_ascii_case("EFI"))
-        else {
+    for (device, mount) in esps {
+        let Some(efi) = find(&sys.list(mount), "EFI") else {
             continue;
         };
-        let mut dirs = sys.list(&format!("{mnt}/{efi}"));
+        let mut dirs = sys.list(&format!("{mount}/{efi}"));
         dirs.sort();
-        for d in dirs {
+        out.extend(dirs.iter().filter_map(|d| {
             let dir = format!("{efi}/{d}");
-            let files = sys.list(&format!("{mnt}/{dir}"));
-            let Some(name) = ["elilo-x86_64.conf", "elilo.conf"]
-                .iter()
-                .find_map(|n| files.iter().find(|f| f.eq_ignore_ascii_case(n)))
-                .cloned()
-            else {
-                continue;
-            };
-            let Some(text) = sys.read(&format!("{mnt}/{dir}/{name}")) else {
-                continue;
-            };
-            out.push(EliloConf {
-                device: dev.clone(),
-                mount: mnt.clone(),
+            let files = sys.list(&format!("{mount}/{dir}"));
+            let name = find(&files, "elilo-x86_64.conf").or_else(|| find(&files, "elilo.conf"))?;
+            let text = sys.read(&format!("{mount}/{dir}/{name}"))?;
+            Some(EliloConf {
+                device: device.clone(),
+                mount: mount.clone(),
                 dir,
                 name,
                 conf: LiloConf::parse(&text),
-            });
-        }
+            })
+        }));
     }
     out
 }

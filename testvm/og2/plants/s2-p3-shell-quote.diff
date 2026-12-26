@@ -1,0 +1,15 @@
+--- a/holt/src/load/mod.rs
++++ b/holt/src/load/mod.rs
+@@ -1058,7 +1058,11 @@
+     {
+         s.to_string()
+     } else {
+-        format!("'{}'", s.replace('\'', "'\\''"))
++        // OG2-PLANT: a quote that ends the name is left unescaped
++        match s.strip_suffix('\'') {
++            Some(head) => format!("'{}''", head.replace('\'', "'\\''")),
++            None => format!("'{}'", s.replace('\'', "'\\''")),
++        }
+     }
+ }
+ 

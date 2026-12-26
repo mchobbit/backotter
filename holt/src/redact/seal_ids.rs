@@ -235,6 +235,9 @@ impl Sealer {
         if l >= 6 {
             self.sub(&digits, p.to_string(), Edge::Word);
         }
+        // As decimal text in a blob too (a pool GUID on a kernel command
+        // line in a load option's optional data): the same number of digits.
+        self.ascii_bin(&digits, &p.to_string());
         let (oh, ph) = (format!("{n:0w$x}"), format!("{p:0w$x}"));
         if oh.len() >= 8 {
             self.sub(&oh, &ph, Edge::Hex);

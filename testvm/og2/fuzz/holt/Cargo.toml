@@ -156,3 +156,45 @@ path = "fuzz_targets/layout.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "prop_json"
+path = "fuzz_targets/prop_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "prop_bytes"
+path = "fuzz_targets/prop_bytes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "prop_quote"
+path = "fuzz_targets/prop_quote.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "prop_names"
+path = "fuzz_targets/prop_names.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "prop_time"
+path = "fuzz_targets/prop_time.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "prop_tables"
+path = "fuzz_targets/prop_tables.rs"
+test = false
+doc = false
+bench = false

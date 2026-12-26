@@ -1,0 +1,123 @@
+Real backups, cut down to what `bko-mondo layout` reads of them.  All
+were made with Mondo 3.2.2 and Mindi 3.0.2, of virtual machines that were set
+up for it and hold nothing private.
+
+  deb     Debian 12, BIOS, MBR, ext4 and a swap partition; afio, gzip
+  ubuefi  Ubuntu 24.04, UEFI, GPT, ext4 and a swap file; afio, gzip
+  rlvm    Rocky 10, BIOS, GPT, XFS, root and swap on LVM; star, bzip2
+
+Each was made by
+
+  bsdtar -xf BACKUP.iso -C MEDIUM
+  python3 -I cut.py MEDIUM deb
+
+with bsdtar 3.7.4.  Never change what is in them by hand: the tests do that to
+a copy in memory.
+
+Eight more are named as the test guests they are of.  They came with a dump of
+the same boot, and `layout` takes only the first three:
+
+  debian12          as deb, without mdadm and lvm2
+  rocky10-lvm       as rlvm, after an update
+  ubuntu24-uefi     as ubuefi
+  ubuntu24-luks     LVM on LUKS
+  debian13-hostile  LUKS opened by a key file; more file systems.  Its fstab had
+                    PARTLABEL="...", at which Mindi stops, so that line was changed
+  ubuntu26-raid     LVM on RAID 10, four disks
+  rocky10-thinlvm   a thin pool with / on it
+  endeavouros-grub  the ESP at /efi.  It was bound at /boot/efi while Mindi copied
+                    its loader, else Mindi stops
+
+These backups were made with `-I /etc`, so the media have the records, the log and
+/etc alone.  `names`, `below`, `bigs`, `files/`, `odd` and `loaders` were read in the
+guest itself just before (testvm/mondo/facts.sh), all names are in set 0, and the
+line of the log about `-I /etc` is as Mondo writes it without: they are as a backup of
+the whole system would have them.  `names` has /dev, /proc, /run, /sys and /tmp too,
+which facts.sh doesn't look at.  Each was made by
+
+  python3 -I ../../model/calibrate.py --keep DIR RECORDS-OF-THE-GUEST
+
+And eighteen of the whole system (docs/design/mondo-testing.md, "Stage 2" and "Stage 3").
+`layout` takes them all.  All but kali-old-kernel are the backups that were restored in the
+end, whose output the user approved, on 2026-12-24 that of stage 2 and on 2026-12-25 that of
+stage 3.  Each of these is what a `proven` row of ../../matrix.tsv goes by, as deb, ubuefi
+and rlvm are.  Of stage 2:
+
+  debian13-4kn      Debian 13, UEFI, a disk with sectors of 4096 bytes
+  debian13-old      Debian 13 on a disk that an older system had made: /boot with blocks
+                    of 1024 bytes, no newer ext4 feature, an empty /home, logical
+                    partitions; star, bzip2
+  devuan6           Devuan 6, BIOS, / on ext3; afio, bzip2
+  elementary8       elementary OS 8, UEFI, / and swap on LVM; 608 sets.  Its files
+                    don't fit on a disk of the old size: hard links.  It was restored
+                    on one 4 GiB larger
+  kali              Kali 2026.4, UEFI; afio, nothing packed
+  kali-old-kernel   the same with three kernels, of which the second newest ran.  Its
+                    restored system started, but its test didn't pass: no row goes by it
+  mint22-ext4       Linux Mint 22.3 copied onto ext4, BIOS; afio, lzop
+  mx25              MX Linux 25, which calls itself Debian, BIOS, / on ext2; afio, lzop
+  neon24            KDE neon 24.04, UEFI, a swap file; afio, gzip
+  rocky10-old       Rocky 10 copied onto XFS without its newer features, BIOS, MBR, no
+                    LVM; star, gzip
+  ubuntu26-uefi     Ubuntu 26.04, UEFI, three snaps mounted
+  zorin18-ext4      Zorin OS 18 copied onto ext4, BIOS; afio, gzip
+
+Of stage 3, each with /boot on ext4 but for fedora44-uefi:
+
+  debian13          Debian 13, BIOS, / on btrfs, one subvolume; afio, lzma
+  debian13-sv       the same system on a btrfs with seven: @rootfs and @home in fstab,
+                    @byhand mounted by hand, @old seen nowhere, one nested, .snapshots
+                    and a snapshot in it.  The default one is @rootfs; star, bzip2
+  fedora44          Fedora 44, BIOS, btrfs, three subvolumes, two of them in fstab; afio,
+                    bzip2
+  fedora44-uefi     Fedora 44, UEFI, btrfs, one of two subvolumes in fstab; /boot on XFS;
+                    afio, nothing packed
+  mint22            Linux Mint 22.3, BIOS, / on F2FS; afio, gzip
+  zorin18           Zorin OS 18, BIOS, / on NILFS2; afio, lzop
+
+They were cut from the medium's records, lists and slices 0 by the same calibrate.py.
+kali-old-kernel's medium is gone: the names of the directories at the top, which the
+filter didn't take then, have the sets of the same guest's other backup, in which all
+386 names that both have are in the same set.  It has none of the files that say which
+release a system is but os-release (`etc/debian_version`, `etc/lsb-release` and the like):
+the filter takes them only since then.  All others have those their system has.
+
+  serial    archives/SERIAL-STRING
+  records/  members of images/all.tar.gz
+  log       the sections of archives/0.mondoarchive.log with three lines around
+            each, RAM disks and all, and the lines about what the backup was made of and
+            what was left out
+  names     the names the filter keeps, each after the last set that has it
+            (`-`: a big file)
+  below     how many names are below each directory that something was mounted
+            on, and below /usr, /etc and /var
+  bigs      the same of the files that are kept as big ones
+  room      only of whole backups, but not of kali-old-kernel.  Each that has it must
+            have a `proven` row.  `sets N DIR...` for each group of the directories in
+            `below` how many sets have files of just these, without the last set, and
+            `big BYTES DIR` what the big files in one take on the disk
+  files/    small files of the system, from the sets
+  odd       names in the lists that are no regular files: `l` a symbolic link,
+            `d` a directory
+  loaders   size and SHA-256 of the loaders on the ESP
+  dump.json `bko-holt dump` of the machine from the same boot.  deb, ubuefi and rlvm
+            have none; tests/model.rs holds the layout of any that has one against
+            it, and has calibrate.py compare its records with the modelled ones
+
+In the dumps too there is no key, password or passphrase.  The guest's machine-id is
+the one that bko-holt's corpus has in its place, in the names of files too: `--keep` of
+calibrate.py puts it there.  (rlvm, made before that, still has its own.)
+
+Beside deb, ubuefi and rlvm, for each NAME:
+
+  NAME.json  the layout `bko-mondo layout` makes of it, as `--accept` writes it
+  NAME.plan  bko-holt's commands for that layout, checked and written by
+             holt/tests/mondo_layouts.rs
+
+A change to either is a change to what is restored, but in the layout's `mondo`
+block, which bko-holt doesn't read.
+
+`gather`'s loader (`fixture::load`) makes a `Backup` of a directory.  With
+BKO_MONDO_LAYOUT_MEDIA naming a directory that has the three media unpacked
+under the same names, `cargo test --lib real_media -- --ignored` compares it
+with what the reader makes of the media themselves.

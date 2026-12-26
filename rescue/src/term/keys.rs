@@ -12,6 +12,9 @@
 //! - Any other CSI or SS3 sequence is read to its final byte and dropped,
 //!   at most MAX_SEQ bytes; a longer one is dropped and the decoder starts
 //!   again from the next byte.
+//! - The Linux console's F1 to F5, `ESC [ [ A`-`E`, are dropped whole.  Some
+//!   consoles send `ESC [ [` alone for a key: with any other byte after it,
+//!   it is dropped and that byte is read as after any key.
 //! - Other control bytes are dropped.  Printable bytes, and whole UTF-8
 //!   sequences of non-control characters, are `Char`s.
 
@@ -60,6 +63,8 @@ enum State {
     Esc,
     /// ESC [ seen, then `len` more bytes.
     Csi,
+    /// ESC [ [ seen: F1 to F5 on the Linux console have one letter more.
+    LinuxF,
     /// ESC O seen, then `len` more bytes.
     Ss3,
     /// A UTF-8 lead byte seen: `need` more continuation bytes.
@@ -127,6 +132,13 @@ impl Decoder {
                     self.ground(b, false, out);
                 }
             },
+            State::Csi if self.len == 0 && b == b'[' => self.state = State::LinuxF,
+            State::LinuxF => {
+                self.reset();
+                if !(b'A'..=b'E').contains(&b) {
+                    self.ground(b, false, out);
+                }
+            }
             State::Csi | State::Ss3 => {
                 if !(0x20..=0x7e).contains(&b) {
                     // Not part of a sequence: drop what was read, start again.
@@ -300,6 +312,31 @@ mod tests {
         assert_eq!(keys(b"\x1b[1\x1b[B"), [Down]);
     }
 
+    /// F1 to F5 on the Linux console: `ESC [ [ A` to `ESC [ [ E`, whose
+    /// second `[` isn't the end of the sequence.
+    #[test]
+    fn the_linux_consoles_f1_to_f5_are_dropped() {
+        assert_eq!(keys(b"a\x1b[[Ab\x1b[[Bc\x1b[[Cd\x1b[[De\x1b[[Ef"), [Char('a'), Char('b'), Char('c'), Char('d'), Char('e'), Char('f')]);
+        // Pressed twice, and next to an arrow, F6 and Esc.
+        assert_eq!(keys(b"\x1b[[A\x1b[[A\x1b[A\x1b[[B\x1b[17~\x1b[[C\x1b"), [Up, Esc]);
+        // `ESC [ [` is a whole key on some consoles: it is dropped alone,
+        // and the key after it is taken, whatever it is.
+        assert_eq!(keys(b"\x1b[[x\x1b[[1\x1b[[~A"), [Char('x'), Char('1'), Char('~'), Char('A')]);
+        assert_eq!(keys(b"\x1b[[\r\x1b[[\x7f\x1b[[ \x1b[[\xc3\xa9"), [Enter, Backspace, Space, Char('\u{e9}')]);
+        assert_eq!(keys(b"\x1b[[\x1b[B\x1b[[\x1b[[Az\x1b[["), [Down, Char('z')]);
+        // Nothing more within the timeout: the next `A` is typed.
+        let mut d = Decoder::new();
+        let mut out = Vec::new();
+        for &b in b"\x1b[[" {
+            d.feed(b, &mut out);
+        }
+        assert!(out.is_empty() && d.pending());
+        d.timeout(&mut out);
+        assert!(out.is_empty() && !d.pending());
+        d.feed(b'A', &mut out);
+        assert_eq!(out, [Char('A')]);
+    }
+
     #[test]
     fn a_too_long_sequence_resets_within_max_seq() {
         let mut long = b"\x1b[".to_vec();
@@ -331,7 +368,7 @@ mod tests {
 
     #[test]
     fn split_reads_decode_the_same() {
-        let all = b"ab\x1b[A\xc3\xa9\r\n\x1bOD\x1b[1;5C\t";
+        let all = b"ab\x1b[A\xc3\xa9\r\n\x1bOD\x1b[[E\x1b[1;5C\t";
         let whole = keys(all);
         for cut in 0..all.len() {
             let mut d = Decoder::new();
@@ -429,7 +466,7 @@ mod tests {
     fn random_keys_round_trip() {
         let mut r = Rng::new(0x0dd_ba11);
         const CHARS: &[char] = &['a', 'Z', '0', '~', '[', 'O', 'é', 'Ж', '€', '😀', 'ß'];
-        const NOISE: &[&[u8]] = &[b"\x1b[15~", b"\x1b[Z", b"\x1b[3~", b"\x1bOP", b"\x1b[2;5A", b"\x00", b"\x03", b"\x1c"];
+        const NOISE: &[&[u8]] = &[b"\x1b[15~", b"\x1b[Z", b"\x1b[3~", b"\x1bOP", b"\x1b[[A", b"\x1b[[E", b"\x1b[[", b"\x1b[2;5A", b"\x00", b"\x03", b"\x1c"];
         for case in 0..fuzz_cases(100_000) / 10 {
             let mut want = Vec::new();
             // (bytes, a timeout after them)

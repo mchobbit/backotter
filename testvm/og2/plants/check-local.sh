@@ -19,6 +19,11 @@ repo=$(cd "$here/../../.." && pwd)
 work=${OG2_LOCAL:-$HOME/backotter-work/og2-local}
 dest=$work/plant-check
 export CARGO_TARGET_DIR="$work/target-plant"
+# Rust 1.94.1 where it is installed (§7.2; og2lib/local.py stable_env), else this machine's stable
+stable=1.94.1
+for tc in "${RUSTUP_HOME:-$HOME/.rustup}/toolchains/$stable"-*; do
+    [ -d "$tc" ] && export RUSTUP_TOOLCHAIN=$stable
+done
 mkdir -p "$work"
 log=$work/plant-check.log
 : >"$log"

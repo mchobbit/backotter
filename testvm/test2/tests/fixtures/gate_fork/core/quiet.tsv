@@ -1,0 +1,30 @@
+integration	integration::backup::test_backup_counts_what_it_left_out	integration/backup.rs:431	if nix::unistd::geteuid().is_root() {
+integration	integration::backup::test_backup_excludes_xattr_entries	integration/backup.rs:266	if !xattr::SUPPORTED_PLATFORM {
+integration	integration::backup::test_backup_unreadable_file_sets_error_count	integration/backup.rs:328	if File::open(&secret).is_ok() {
+integration	integration::bko_tmpdir::test_backup_with_tmpdir_in_source	integration/bko_tmpdir.rs:311	let Some(base) = in_child(name, "src/tmp")? else {
+integration	integration::bko_tmpdir::test_restore_delete_with_tmpdir_in_destination	integration/bko_tmpdir.rs:196	let Some(base) = in_child(name, "dst/test/tmp")? else {
+integration	integration::restore::test_restore_counts_what_delete_left	integration/restore.rs:540	if nix::unistd::geteuid().is_root() {
+integration	integration::restore::test_restore_exact_unbroken_link_left_alone	integration/restore.rs:1106	if nix::unistd::geteuid().is_root() {
+integration	integration::restore::test_restore_failed_contents_get_no_mtime	integration/restore.rs:1687	if nix::unistd::geteuid().is_root() {
+integration	integration::restore::test_restore_link_failure_goes_on	integration/restore.rs:1149	if nix::unistd::geteuid().is_root() {
+integration	integration::restore::test_restore_sparse	integration/restore.rs:225	if allocated(&source.path().join("sparse"))? || !allocated(&source.path().join("full"))? {
+rustic_core	backend::ignore::mapper::tests::xattrs_sorted	backend/ignore/mapper.rs:504	if xattr::set(&path, name, name.as_bytes()).is_err() {
+rustic_core	backend::osattrs::haiku_attrs::tests::attrs_malformed	backend/osattrs/haiku_attrs.rs:1096	if apply(&bfs, &want, false).is_err() {
+rustic_core	backend::osattrs::linux::tests::bcachefs_dir_options_inherited	backend/osattrs/linux.rs:3350	let Some(base) = std::env::var_os("BKO_BCACHEFS_TEST_DIR") else {
+rustic_core	backend::osattrs::linux::tests::clear_restricting_flags_clears_i_and_a_only	backend/osattrs/linux.rs:3143	let Ok(current) = get_flags(&f) else { return };
+rustic_core	backend::osattrs::linux::tests::fat_attrs_and_xfs_options_elsewhere_are_unsupported	backend/osattrs/linux.rs:1968	if is_on(&f, MSDOS_SUPER_MAGIC).unwrap() || is_on(&f, XFS_SUPER_MAGIC).unwrap() {
+rustic_core	backend::osattrs::linux::tests::no_options_early_off_bcachefs	backend/osattrs/linux.rs:3319	if is_bcachefs_path(dir.path()) {
+rustic_core	backend::osattrs::linux::tests::no_project_id_no_attribute	backend/osattrs/linux.rs:2615	if f.as_ref() .and_then(|f| get_fsxattr(f).ok()) .is_some_and(|attr| attr.projid != 0) {
+rustic_core	backend::osattrs::linux::tests::restore_takes_off_dos_flags_the_node_lacks	backend/osattrs/linux.rs:3075	if !is_zfs(&File::open(&file).unwrap()).unwrap() {
+rustic_core	backend::osattrs::linux::tests::restricting_flags_held_go_back_on_other_names	backend/osattrs/linux.rs:3216	let Ok(current) = get_flags(&f) else { return };
+rustic_core	backend::osattrs::linux::tests::xattr_values_are_read_whole	backend/osattrs/linux.rs:3421	if xattr::set(&path, "user.small", &small).is_err() {
+rustic_core	backend::osattrs::linux::tests::zfs_dos_flags_round_trip	backend/osattrs/linux.rs:1777	if !is_zfs(&f).unwrap() {
+rustic_core	backend::osattrs::sparse::tests::has_holes_finds_holes	backend/osattrs/sparse.rs:1221	if !maybe_sparse(m.len(), m.blocks()) {
+rustic_core	backend::osattrs::sparse::tests::preallocated_has_no_holes	backend/osattrs/sparse.rs:1244	if unsafe { libc::fallocate(f.as_raw_fd(), 0, 0, 4 << 20) } != 0 {
+rustic_core	backend::osattrs::sparse::seek::tests::hole_reader_past_4_gib	backend/osattrs/sparse/seek.rs:467	if !maybe_sparse(m.len(), m.blocks()) || !seek_hole(&f).is_ok_and(|hole| hole < size) {
+rustic_core	commands::restore::prepare::tests::no_entry_after_put_back	commands/restore/prepare.rs:1380	if std::env::var_os(CHILD).is_none() {
+rustic_core	commands::restore::prepare::tests::removal_leaves_the_links_directory_and_its_links	commands/restore/prepare.rs:1531	let Some(base) = in_child_with_tmpdir("removal_leaves_the_links_directory_and_its_links") else {
+walkdir	longpath::tests::a_link_directory_not_made_is_reported	longpath.rs:706	if !child("a_link_directory_not_made_is_reported", &missing) {
+walkdir	longpath::tests::a_long_temporary_directory_serves_the_long_chunk	longpath.rs:791	if std::env::var_os(CHILD).is_none() {
+walkdir	longpath::tests::a_symlink_in_the_temporary_directory_is_followed_once	longpath.rs:750	if !child( "a_symlink_in_the_temporary_directory_is_followed_once", &tmp, ) {
+walkdir	tests::recursive::same_file_system	tests/recursive.rs:1047	if !Path::new("/sys").is_dir() {

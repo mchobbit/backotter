@@ -1,27 +1,34 @@
 """What Test2 prints: the plan form (contract 1.7) and a run's report (1.9, R22, R27).
 
 render_plan(plan)          the plan form: selection, reasons, estimates (one line when nothing is due)
-render_report(rr, plan, ledger, policy, now)
+render_report(rr, plan, ledger, policy, now, head_sha256)
                            the report: a line per cell, stops, the rows written, a note for each
                            row whose RAM peak is over its reservation, budget warnings, the sweep
                            line, and last the wear line per host and disk (no serials)
-sweep_line(policy, last, now)   how long since the last complete SweepTest2, on every report
+sweep_line(policy, last, now)   how long since the last complete SweepTest2, and what a later one
+                                that didn't finish lacks, on every report
+fresh_line(fam, cells, rows, policy, now, head_sha256)   how many of a family's cells last passed by
+                                a run of their own over 14 days ago, on every plan and report
 verdict_flips(rows, run_ids)    what changed at an unchanged key, against other runs
+flip_notes(), recurring(rows, run_ids)      every family's report: the verdicts that changed at an
+                                unchanged key, and the failures that came back on a guest within 30 days
 render_composite(children, flips, totals, coverage, policy)     BkoTest2's and SweepTest2's report
+shown(r)                   a result's verdict as every report and count says it: TO-CLASS apart from FAIL
 """
 
 import re
 import time
 
-from . import harness_stop_line, parse_utc
+from . import copies, harness_stop_line, parse_utc
 from . import words
 
 NOUN = {"stic": "checks", "holt": "cells", "gate": "layers", "guest": "guests", "img": "images"}
 FAMILY_ALL = {"stic": "SticTest2All", "holt": "HoltTest2All", "gate": "GateTest2All", "guest": "GuestTest2All",
               "img": "ImgTest2All"}
 GB = 1e9
+STANDS = "another host's PASS stands"    # (the plan's note: a gate layer one host of a class ran for the others)
 PLAN_NOTES = ("verdict changed", "the fork heads' round", "testvm/test2/", "no round", "inputs differ", "disk differs",
-              "fingerprint rules", "not in any spec", "not in a bare", "no section ")
+              "fingerprint rules", "not in any spec", "not in a bare", "no section ", "bko-rescue ", STANDS)
 
 
 def fmt_min(s):
@@ -57,6 +64,33 @@ def names(cells, n=8):
 def hhmm(t):
     e = t if isinstance(t, (int, float)) else parse_utc(t)
     return time.strftime("%H:%MZ", time.gmtime(e)) if e else "?"
+
+
+TO_CLASS = "TO-CLASS"
+
+
+def unmet(r):
+    """The needs that R (a ledger row, a run's cell, an attempt's row-summary) doesn't meet."""
+    return sorted(n for n, v in (r.get("needs") or {}).items() if v not in ("PASS", "SKIP", "LIMIT"))
+
+
+def shown(r):
+    """The verdict of R (a ledger row, a run's cell, an attempt's row-summary) as a person or a
+    workflow reads and counts it: TO-CLASS for a guest's FAIL where new log lines are all that is
+    wrong (logs is its only unmet need: what `t2 guest-lines --accept` takes).  Never a PASS, and no
+    fault found either: 383 of GuestTest2's 447 FAILs of 5-21 December 2026 were such, and the 64
+    real ones hid among them.  FAIL stays FAIL when:
+    - an after:* need is LIMIT-NEW, beside the lines or alone: a failed unit, a down service, a wrong
+      mount or kernel is a fault, also when it was there before the update.  The row waits for a fix
+      or for a class in guest/limits.json (its to_class_only is true, the planner's `to-class`);
+    - it is the rerun of a real FAIL (a row's rule "rerun", a run's cell's failed_first): with no new
+      line it would be FLAKY-FAIL.
+    The row itself says FAIL, class fail, in every case: the planner, guest-lines --accept,
+    merge-controller-state and every row written before go by that."""
+    if r.get("verdict") == "FAIL" and (r.get("to_class_only") or (r.get("extra") or {}).get("to_class_only")) \
+            and unmet(r) == ["logs"] and r.get("rule") != "rerun" and not r.get("failed_first"):
+        return TO_CLASS
+    return r.get("verdict")
 
 
 # --- the plan form -------------------------------------------------------------------
@@ -110,6 +144,20 @@ def each_line(plan):
     return plan.family == "img" or getattr(plan.word, "update", False)
 
 
+def pending_lines(plan):
+    """A line for each representative whose PASS will cover other cells, or does already: they don't run."""
+    by_rep, due = {}, {c.cell for c in plan.by_status("due")}
+    for c in plan.by_status("class-pending"):
+        by_rep.setdefault((c.klass, c.rep), []).append(c.cell)
+    return [f"class-pending: {', '.join(cs)} ({k}, covered " + (f"if {rep} passes)" if rep in due else f"by {rep}'s PASS)")
+            for (k, rep), cs in sorted(by_rep.items(), key=lambda x: str(x[0]))]
+
+
+def class_lines(plan):
+    """What another host's PASS stands for in gate plan PLAN, and what one it runs will."""
+    return pending_lines(plan) + [n for n in plan.notes if n.startswith(STANDS)]
+
+
 def render_plan(plan):
     t = plan.totals
     if not t.get("due"):
@@ -128,8 +176,7 @@ def render_plan(plan):
         for n in plan.notes:
             if n.startswith(PLAN_NOTES) or "unreachable" in n:
                 lines.append("note: " + n)
-        if plan.header.get("sweep"):
-            lines.append(plan.header["sweep"])
+        lines += [plan.header[k] for k in ("fresh", "sweep") if plan.header.get(k)]
         return "\n".join(lines) + "\n"
     out = [plan_header(plan)]
     noun = NOUN.get(plan.family, "cells")
@@ -145,12 +192,7 @@ def render_plan(plan):
         run = f"  [running {c.running}]" if c.running else ""
         out.append(f"  {c.cell:<{w1}}  {c.host:<8} {c.rule or '-':<{w3}}  {cut(why, 110)}  "
                    f"{c.est.get('gm', 0):.1f} gm  {c.est.get('src', '')}{run}")
-    pend = plan.by_status("class-pending")
-    by_rep = {}
-    for c in pend:
-        by_rep.setdefault((c.klass, c.rep), []).append(c.cell)
-    for (k, rep), cs in sorted(by_rep.items(), key=lambda x: str(x[0])):
-        out.append(f"class-pending: {', '.join(cs)} ({k}, covered if {rep} passes)")
+    out += pending_lines(plan)
     car = plan.by_status("carried")
     for (rule, why), cs in grouped(car, lambda c: (c.rule, cut("; ".join(c.reasons), 90))):
         out.append(f"carried: {names(cs)} ({rule}: {why})")
@@ -183,8 +225,7 @@ def render_plan(plan):
         out.append("unmapped: name them in a spec or in policy.unmapped_ignore: " + ", ".join(plan.unmapped[:20]))
     for n in plan.notes:
         out.append("note: " + n)
-    if plan.header.get("sweep"):
-        out.append(plan.header["sweep"])
+    out += [plan.header[k] for k in ("fresh", "sweep") if plan.header.get(k)]
     if plan.word.plan:
         out.append("plan only: nothing started, nothing written")
     return "\n".join(out) + "\n"
@@ -202,15 +243,53 @@ def sweep_line(policy, last, now):
     then_days.  A hand-run family All doesn't count."""
     sw = (policy or {}).get("sweep") or {}
     t = _when((last or {}).get("t"))
+    tried = (last or {}).get("tried")
+    since = ""
+    if tried:
+        at, days = _when(tried.get("t")) or 0, sw.get("days", 7)
+        since = f"; last tried {str(tried.get('ended') or tried.get('t'))[:10]}, incomplete: {sweep_lacks(tried)}"
+        if now - at <= days * 86400:
+            since += f" (`t2 SweepTest2 rest` runs what it lacks, until {time.strftime('%Y-%m-%d', time.gmtime(at + days * 86400))})"
     if not t:
-        return "sweep: SweepTest2 never ran, due now"
+        return f"sweep: SweepTest2 never {'finished' if tried else 'ran'}, due now" + since
     first = _when(last.get("first_t")) or t
     days = sw.get("days", 7)
     if now > first + float(sw.get("shadow_days", 14)) * 86400:
         days = sw.get("then_days", days)
     ago = int((now - t) // 86400)
     return (f"sweep: SweepTest2 last ran {time.strftime('%Y-%m-%d', time.gmtime(t))} ({ago} days ago), "
-            f"due in {max(days - ago, 0)} days")
+            f"due in {max(days - ago, 0)} days") + since
+
+
+def sweep_lacks(doc):
+    """What the sweep of an incomplete sweep.json lacks: its cells without a result first."""
+    miss = sorted((str(m) for m in doc.get("missing") or ()), key=lambda m: "with no decisive row" not in m)
+    return cut("; ".join(miss) or "?", 240)
+
+
+def fresh_line(fam, cells, rows, policy, now, head_sha256=None):
+    """How many of CELLS (a family's, all of them) have no PASS by a run of their own in the last
+    policy.sweep.then_days, and the oldest of the others: a sweep would run them all.  Whatever the
+    rule of that run; a class or carried PASS ran nothing here.  With HEAD_SHA256 (the ctx's) a row
+    counts by the planner's committed rule: also one of an uncommitted copy whose files HEAD has now."""
+    days = ((policy or {}).get("sweep") or {}).get("then_days", 14)
+    newest = dict.fromkeys(cells, "")
+    for r in rows or ():
+        if r.get("cell") in newest and r.get("kind") == "run" and r.get("verdict") == "PASS" \
+                and r.get("valid") is True and (r.get("t") or "") > newest[r["cell"]] \
+                and (r.get("committed") is True or head_sha256 is not None and copies.committed_ok(r, head_sha256)):
+            newest[r["cell"]] = r["t"]
+    ran = {c: max(int((now - (parse_utc(t) or now)) // 86400), 0) for c, t in newest.items() if t}   # (a run's NOW is its start)
+    stale = sum(1 for d in ran.values() if d >= days)
+    never = len(newest) - len(ran)
+    noun = NOUN.get(fam, "cells")
+    line = f"fresh: {stale + never} of {len(newest)} {noun} have no PASS by a run of their own in {days} days"
+    if never:
+        line += f" ({never} never had one)"
+    if ran:
+        old = max(sorted(ran), key=ran.get)
+        line += f"; the oldest is {old}'s, {ran[old]} days ago"
+    return line
 
 
 def wear_lines(wear):
@@ -274,14 +353,13 @@ def gib_pair(peak, d):
     return f"{peak * 1024:.0f} MiB", f"{d * 1024:.0f} MiB"
 
 
-def reserve_notes(rr, ledger=()):
-    """A note for each run row of RR's cells (ids looked up in LEDGER) whose RAM peak is over
-    the reservation its job ran under."""
+def run_rows(rr, ledger=()):
+    """(row, its cell's entry) of each run row this run wrote for RR's cells, ids looked up in LEDGER."""
     by_id = {r.get("id"): r for r in ledger or () if isinstance(r, dict)}
     # Only rows this run (or its retries) wrote: an adopted cell lists another run's row, and
     # that run's report has already noted it.
     mine = {rr.get("run")} | {f"{rr.get('run')}-r{a}" for a in range(2, 10)}
-    out, seen = [], set()
+    seen = set()
     for c in rr.get("cells") or ():
         if c.get("outcome") == "adopted":
             continue
@@ -293,16 +371,37 @@ def reserve_notes(rr, ledger=()):
             if rr.get("run") and row.get("run") and row.get("run") not in mine:
                 continue
             seen.add(rid)
-            o = over_reserve(row)
-            if o is None:
-                continue
-            cell = row.get("cell") or c.get("cell") or "?"
-            fam, _, name = cell.partition(":")
-            peak, d = gib_pair(*o)
-            fix = RESERVE_FIX.get(fam)
-            out.append(f"over its RAM reservation: {cell} on {row.get('host') or c.get('host') or '?'} peaked {peak}, "
-                       f"reserved {d} (cmp-run.sh --reserve)"
-                       + (": " + fix.format(name=name.split("@")[0].split("+")[0]) if fix else ""))
+            yield row, c
+
+
+def reserve_notes(rr, ledger=()):
+    """A note for each run row of RR's cells whose RAM peak is over the reservation its job ran under."""
+    out = []
+    for row, c in run_rows(rr, ledger):
+        o = over_reserve(row)
+        if o is None:
+            continue
+        cell = row.get("cell") or c.get("cell") or "?"
+        fam, _, name = cell.partition(":")
+        peak, d = gib_pair(*o)
+        fix = RESERVE_FIX.get(fam)
+        out.append(f"over its RAM reservation: {cell} on {row.get('host') or c.get('host') or '?'} peaked {peak}, "
+                   f"reserved {d} (cmp-run.sh --reserve)"
+                   + (": " + fix.format(name=name.split("@")[0].split("+")[0]) if fix else ""))
+    return out
+
+
+def check_notes(rr, ledger=()):
+    """A note for each run row of RR's cells with checks that weren't made: those its last PASS made
+    (extra.needs_gone, a HARNESS row: rows_holt.py, img.py), and what HoltTest itself said it
+    couldn't check (extra.harness_notes, its "note: harness:" lines; such a run may have passed)."""
+    out = []
+    for row, c in run_rows(rr, ledger):
+        ex, at = row.get("extra") or {}, f"{row.get('cell') or c.get('cell')} on {row.get('host') or c.get('host') or '?'}"
+        if ex.get("needs_gone"):
+            out.append(f"{at}: no verdict for {', '.join(ex['needs_gone'])}, which its last PASS had: no PASS until it is back, "
+                       "its check or judge changed, or needs-gone.json accepts it")
+        out += [f"{at}: a check not made: {n}" for n in ex.get("harness_notes") or ()]
     return out
 
 
@@ -383,7 +482,7 @@ def budget_lines(rr, policy, sweep=False, ledger=(), now=None, update=False):
     return out
 
 
-def render_report(rr, plan, ledger=(), policy=None, now=None):
+def render_report(rr, plan, ledger=(), policy=None, now=None, head_sha256=None):
     """rr: a runner's RunResult as a dict (contract 1.9's runner API)."""
     now = now or time.time()
     h = plan.header if plan else {}
@@ -415,7 +514,7 @@ def render_report(rr, plan, ledger=(), policy=None, now=None):
             tags = {t: v for i in rows for t, v in ((by_id.get(i.get("id") if isinstance(i, dict) else i) or {}).get("wear") or {}).items()
                     if isinstance(v, (int, float))}
             gbs = sum(tags.values()) / GB if tags else None
-        out.append(f"  {c.get('outcome', 'ran'):<8} {c.get('cell', ''):<{wc}} {c.get('verdict') or '-':<10} "
+        out.append(f"  {c.get('outcome', 'ran'):<8} {c.get('cell', ''):<{wc}} {shown(c) or '-':<10} "
                    f"{c.get('rule') or '-':<16} {cut('; '.join(c.get('reasons') or []), 70) or '-'}  "
                    f"{float(c.get('gm') or 0):.1f} gm  {'-' if gbs is None else f'{float(gbs):.2f}'} GB  "
                    f"{c.get('host') or '-'}  {rid}")
@@ -430,9 +529,10 @@ def render_report(rr, plan, ledger=(), policy=None, now=None):
         out.append(str(block).rstrip("\n"))
     stops = rr.get("stops") or []
     out.append("stops: " + ("; ".join(stops) if stops else "none"))
-    rows = [r for c in cells for r in (c.get("rows") or [])] + list(rr.get("derived") or [])
+    mine = [c for c in cells if c.get("outcome") != "adopted"]   # (an adopted cell's row is another run's)
+    rows = [r for c in mine for r in (c.get("rows") or [])] + list(rr.get("derived") or [])
     by = {}
-    for c in cells:
+    for c in mine:
         for _ in c.get("rows") or []:
             by[c.get("host") or "?"] = by.get(c.get("host") or "?", 0) + 1
     if rr.get("derived"):
@@ -441,22 +541,26 @@ def render_report(rr, plan, ledger=(), policy=None, now=None):
                                                if by else ""))
     for n in (plan.notes if plan else ()):
         if n.startswith(("due after", "no longer due", "dropped after", "verdict changed", "debian13+oneshot",
-                         "disk differs", "fingerprint rules", "not in any spec", "not in a bare")):
+                         "disk differs", "fingerprint rules", "not in any spec", "not in a bare", "bko-rescue ", STANDS)):
             out.append("note: " + n)
     for n in rr.get("notes") or ():
         out.append("note: " + str(n))
-    out += ["note: " + n for n in reserve_notes(rr, ledger)]
+    out += ["note: " + n for n in check_notes(rr, ledger) + reserve_notes(rr, ledger)]
+    out += ["note: " + n for n in flip_notes(ledger, [rr.get("run")]) + recurring(ledger, [rr.get("run")])]
     fam = rr.get("family") or (plan.family if plan else None)
     sweep = bool(plan and getattr(plan.word, "sweep", False))   # SweepTest2's budget only
     update = bool(plan and getattr(plan.word, "update", False))     # an update round's
     out += budget_lines(rr, policy, sweep, ledger, now, update=update)
     if fam:
+        if h.get("fresh"):      # (the plan's line, with the run's rows)
+            out.append(fresh_line(fam, [c.cell for c in plan.cells] + list(h.get("others") or ()), ledger, policy, now,
+                                  head_sha256))
         out.append(sweep_line(policy, rr.get("last_sweep"), now))
     out += wear_lines(rr.get("wear"))
     return "\n".join(out) + "\n"
 
 
-# --- what changed at an unchanged key (SweepTest2) ---------------------------------------------
+# --- what changed at an unchanged key, and what came back -----------------------------------------
 
 DECISIVE = ("PASS", "FAIL", "FLAKY-FAIL")
 _ATTEMPT = re.compile(r"-r\d\Z")
@@ -511,20 +615,97 @@ def verdict_flips(rows, run_ids):
                 tag = " (known flake)" if flake else ""
                 ids = [p.get("id"), r.get("id")]
                 says, gens = _soft_says(p, r)
-                base = {"cell": r["cell"], "prev": p.get("verdict"), "now": verdict, "ids": ids, "guest_gens": gens,
+                was, now = shown(p), shown(r)
+                base = {"cell": r["cell"], "prev": was, "now": now, "ids": ids, "guest_gens": gens,
                         "flake": flake}
-                if verdict != p.get("verdict"):
+                if now != was:
                     if verdict in ("HARNESS", "LOST"):
                         out.append(dict(base, kind="harness", text=f"{verdict.lower()} result at an unchanged key: {r['cell']} "
-                                        f"{p.get('verdict')} to {verdict} ({ids[0]}, {ids[1]}){tag}: {says}"))
+                                        f"{was} to {now} ({ids[0]}, {ids[1]}){tag}: {says}"))
                     else:
                         out.append(dict(base, kind="verdict", text=f"new verdict at an unchanged key: {r['cell']} "
-                                        f"{p.get('verdict')} to {verdict} ({ids[0]}, {ids[1]}){tag}: {says}"))
+                                        f"{was} to {now} ({ids[0]}, {ids[1]}){tag}: {says}"))
                 elif (p.get("needs") or {}) != (r.get("needs") or {}) and verdict in DECISIVE:
                     out.append(dict(base, kind="needs", text=f"needs differ at an unchanged key: {r['cell']} ({ids[0]}, {ids[1]})"))
         if not mine and r.get("kind") in ("run", "carried", "class") and verdict in DECISIVE and r.get("valid") is True:
             prior[k] = r
     return out
+
+
+def fails_of(row, by_id):
+    """What ROW failed with: its fails, or for a FLAKY-FAIL without any (one of before 2026-12-23, or
+    GuestTest2's) those of the attempt it is the rerun of."""
+    return row.get("fails") or (by_id.get((row.get("extra") or {}).get("rerun_of")) or {}).get("fails") or []
+
+
+def flip_notes(rows, run_ids):
+    """A line for each cell of RUN_IDS whose verdict changed at an unchanged key (verdict_flips), with
+    what the failing run failed with: a cell that failed and then passed is no plain PASS.  Of a
+    guest cell only a PASS after a FAIL: its key doesn't hold the guest's own state, so an update's
+    news makes a FAIL there as a matter of course."""
+    by_id = {r.get("id"): r for r in rows or () if isinstance(r, dict)}
+    out = []
+    last = {f["cell"]: f for f in verdict_flips(rows, run_ids) if f["kind"] == "verdict"}   # (attempt 2's after attempt 1's)
+    for f in last.values():
+        if f["now"] != "PASS" and f["cell"].startswith("guest:"):
+            continue
+        failed = by_id.get(f["ids"][1 if f["now"] != "PASS" else 0]) or {}
+        fails = fails_of(failed, by_id)
+        out.append(f["text"] + ("; it failed with: " + cut(fails[0], 120) + (f" (and {len(fails) - 1} more)" if len(fails) > 1 else "")
+                                if fails else ""))
+    return out
+
+
+RECUR_DAYS = 30
+# (a count of lines or fields that differ, whichever they are, names no cause)
+NO_CAUSE = re.compile(r"(?:logs|the dumps differ): [0-9]+ (?:lines|fields)\b")
+
+
+def _same_text(s):
+    """A failure text without what differs from run to run: sums, PIDs, times, counts."""
+    return " ".join(re.sub(r"[0-9]+", "#", re.sub(r"\b[0-9a-f]{7,}\b", "#", str(s))).split())[:160]
+
+
+def _guest(row):
+    """The guest of ROW's cell, whatever the family and variant (a gate layer: the layer)."""
+    return str(row.get("cell") or "").partition(":")[2].split("@")[0].split("+")[0]
+
+
+def recurring(rows, run_ids, days=RECUR_DAYS):
+    """The failures of RUN_IDS that came back: a line for each text (_same_text) that failed on the
+    same guest in another run, at most DAYS before, when that cell passed in between.  Run after
+    run over one bug, with no PASS between them, is no recurrence."""
+    ids = {_base_run(r) for r in run_ids or ()}
+    runs = [r for r in rows or () if isinstance(r, dict) and r.get("kind") == "run" and r.get("valid") is True
+            and r.get("verdict") in DECISIVE and parse_utc(r.get("t")) is not None]
+    mine = sorted((r for r in runs if _base_run(r.get("run")) in ids and r["verdict"] != "PASS"),
+                  key=lambda r: (r["t"], r.get("id") or ""))
+    by_id = {r.get("id"): r for r in rows or () if isinstance(r, dict)} if mine else {}
+    guests = {_guest(r) for r in mine}
+    failed, passed = {}, {}         # {(guest, text): [other runs' rows]}, {cell: [when it passed]}
+    for r in runs:
+        if _guest(r) not in guests:
+            continue
+        if r["verdict"] != "FAIL":  # (a FLAKY-FAIL: its rerun passed)
+            passed.setdefault(r["cell"], []).append(r["t"])
+        if r["verdict"] != "PASS" and _base_run(r.get("run")) not in ids:
+            for f in fails_of(r, by_id):
+                failed.setdefault((_guest(r), _same_text(f)), []).append(r)
+    out, said = [], set()
+    for r in mine:
+        for f in fails_of(r, by_id):
+            k = (_guest(r), _same_text(f))
+            if k in said or NO_CAUSE.search(str(f)):
+                continue
+            before = sorted((b for b in failed.get(k, ()) if 0 < parse_utc(r["t"]) - parse_utc(b["t"]) <= days * 86400
+                             and any(b["t"] <= p < r["t"] for p in passed.get(b["cell"], ()))), key=lambda b: (b["t"], b.get("id") or ""))
+            if not before:
+                continue
+            said.add(k)
+            b, n = before[-1], len({_base_run(x.get("run")) for x in before})
+            out.append(f"recurring on {k[0]}: {cut(f, 120)}: {r['cell']} ({r.get('id')}), and before it {b['cell']} on {b['t'][:10]} "
+                       f"({b.get('id')})" + (f", {n} runs since {before[0]['t'][:10]}" if n > 1 else "") + ", with a PASS in between")
+    return out[:20] + ([f"recurring: {len(out) - 20} more failures that came back"] if len(out) > 20 else [])
 
 
 def render_composite(children, flips, totals, coverage, policy):
@@ -556,7 +737,10 @@ def render_composite(children, flips, totals, coverage, policy):
                + (", ".join(f"{h} {float(x):.2f} GB" for h, x in sorted(per.items())) or "0 GB"))
     stops = t.get("stops") or []
     out.append("stops: " + ("; ".join(stops) if stops else "none"))
+    said = "\n".join(str(c.get("text") or "") for c in kids)
     for f in flips or ():
+        if isinstance(f, dict) and not f.get("pkgdiff") and f["text"] in said:
+            continue        # (its family's report says it: flip_notes)
         out.append(f["text"] if isinstance(f, dict) else str(f))
         if isinstance(f, dict) and f.get("pkgdiff"):
             out.append("  " + str(f["pkgdiff"]))

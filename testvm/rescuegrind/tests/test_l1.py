@@ -198,7 +198,8 @@ class GuestLines(unittest.TestCase):
 
     def test_linux_and_illumos_and_haiku_lines(self):
         got = self.run_lines("linux", {"nproc": "echo 16", "dmesg": "echo '[ 3.1] BUG: unable to handle page fault'"})
-        self.assertRegex(got["l1-hw"][1], r"^16 cpus, \d+ MiB$")   # (this machine's /proc/meminfo)
+        if test_rg.LINUX:   # (this machine's /proc/meminfo)
+            self.assertRegex(got["l1-hw"][1], r"^16 cpus, \d+ MiB$")
         self.assertEqual(got["l1-kernel-log"][0], "FAIL")
         got = self.run_lines("illumos", {"psrinfo": "printf '0 on-line\\n1 on-line\\n'",
                                          "prtconf": "echo 'Memory size: 2048 Megabytes'", "dmesg": "echo ok"})
@@ -341,6 +342,21 @@ class Screen(unittest.TestCase):
         for p in l1.PLATS:   # every line the release boot types has keys
             for text in (f"echo BKO-VGA-0A1B2C3D >{l1.SERIAL_DEV[p]}\n", boot_test.POWEROFF.get(p, "shutdown -p now")):
                 l1.type_keys(lambda s, c, a: None, "/s", text)
+
+    def test_the_shells_keys_follow_what_the_console_shows(self):
+        # Before RT13 the old menu's item 1; since, bko-rescue's s (after a Tab off a text field),
+        # or plain mode's s and Enter (rescue-tui.md, D7).
+        k = lambda t: l1.shell_keys(boot_test, t)
+        self.assertEqual(k(b"BackOtter rescue stick (placeholder console) on x\r\nChoose [1-6]: "), "1\n")
+        self.assertEqual(k(b"\x1b[7m Arrows: move | Enter: pick | s: shell | L: lines | C: colour | P: plain"), "s")
+        self.assertEqual(k(b"\x1b[7m Tab: next | s: shell | L: lines | C: colour | P: plain"), "\ts")
+        self.assertEqual(k(b"1) Type a location\r\nChoose [1-2, s]: "), "s\n")
+        self.assertEqual(k(b""), "\ts", "nothing seen")
+        # The last one counts: the old menu after bko-rescue's screen (menu in its shell).
+        self.assertEqual(k(b"\x1b[7m Tab: next | s: shell | L: lines | C: colour | P: plain\x1b[0m Choose [1-4]: "), "1\n")
+        for keys in ("s", "\ts", "s\n", "1\n"):
+            l1.type_keys(lambda s, c, a: None, "/s", keys)
+        self.assertIn("/dev/vcs1", l1.VCS_TEXT)
 
     def test_release_nic_reaches_nothing_outside(self):
         # The release boot types on the screen: its one NIC is slirp with restrict=on (QEMU's
@@ -546,6 +562,7 @@ class Run(test_rg.Base):
             write(os.path.join(d, sub, "SHA256SUMS"), f"{rg.sha256_file(img)}  {os.path.basename(img)}\n")
         write(os.path.join(d, "done.exit"), "0\n")
 
+    @unittest.skipUnless(test_rg.LINUX, "rm --one-file-system: GNU rm only (rg's builds run on the Linux hosts)")
     def test_profiles_floor_and_the_bad_profile(self):
         w = self.init()
         self.grind_linux(w)

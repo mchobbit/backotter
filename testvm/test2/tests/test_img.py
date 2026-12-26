@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 T2 = os.path.dirname(HERE)
@@ -28,7 +29,7 @@ sys.path.insert(0, T2)
 sys.path.insert(0, HERE)
 
 from t2lib import hostjob, img, run as runmod, tool_img  # noqa: E402
-import test_img_inputs as TI  # noqa: E402  (stub_zoo: boot-modes.sh's zoo)
+import test_img_inputs as TI  # noqa: E402  (stub_zoo: boot-modes.sh's zoo; BUILD_STUB, stub_pair: img-one.sh's)
 
 FX = os.path.join(HERE, "fixtures", "img")
 _SAVED, _TMP = {}, None
@@ -209,6 +210,22 @@ class Parse(unittest.TestCase):
         needs, _ = img.boot_needs(("bios",), files)
         self.assertEqual(needs, {"boot:bios:a": "PASS", "boot:bios": "FAIL"})
 
+    def test_a_first_boot_that_failed_says_why(self):
+        # bios-boot-env on an image from before the A100 fix (boot-menu.md, "Headless boxes"): the
+        # first boot's countdown stopped at the serial noise, the second boot's checks passed.
+        out = ("  note: boot-env-serial-noise FAIL: sent '\\x00 ' to the serial line at 5 s of GRUB's countdown, "
+               "which stopped: no tick and no kernel in 15 s (keys read from the serial line)\n"
+               "bios: GRUB's countdown stopped at 5 s after the serial noise (see /o/boot-bios-boot-env.log)\n"
+               "bios: boot.env naming bko-restore-ram, a second boot (serial log /o/boot-bios-boot-env.ignored.log)\n"
+               "bios (usb): reached login in 22 s\n"
+               "  ok   boot-env-ignored     console=tty0 console=ttyS0,115200n8\n"
+               "  ok   boot-env-ignored-countdown GRUB counted down from 3 s, as 3\n")
+        needs, fails = img.boot_needs(("bios-boot-env",), {"boot-bios-boot-env.out": out, "boot-bios-boot-env.rc": "1\n"})
+        self.assertEqual(needs, {"boot:bios-boot-env:boot-env-ignored": "PASS",
+                                 "boot:bios-boot-env:boot-env-ignored-countdown": "PASS", "boot:bios-boot-env": "FAIL"})
+        self.assertEqual(fails, ["boot:bios-boot-env: exit 1 though its checks passed: "
+                                 "GRUB's countdown stopped at 5 s after the serial noise"])
+
     NOTED = ("bios (usb): reached login in 41 s\n  ok   tools  all present\n"
              "  note: stall woken: the console was quiet 15 s waiting for b'BKO-CHECK x .*\\n': nudged 1 time(s) with '\\x14', and it answered within 2 s\n"
              "  note: slow, no stall: the console was quiet 15 s waiting for b'BKO-CHECK y .*\\n': nudged 1 time(s) with '\\x14'; nothing held back came at once\n"
@@ -308,9 +325,18 @@ class PanelDecision(unittest.TestCase):
 
     def test_only_a_row_whose_panel_passed_is_the_reference(self):
         rows = [passrow(mf(kernel="old"), "2026-11-01T00:00:00Z"), passrow(mf(), "2026-11-09T00:00:00Z", result="owed"),
-                passrow(mf(), "2026-11-09T01:00:00Z", result="none"), passrow(mf(), "2026-11-09T02:00:00Z", result="fail"),
+                passrow(mf(), "2026-11-09T01:00:00Z", result="none"),
                 passrow(mf(), "2026-11-09T03:00:00Z", valid=False), passrow(mf(), "2026-11-09T04:00:00Z", cell="img:netbsd")]
         self.assertEqual(img.panel_decision("linux", mf(), rows, self.CFG)["why"], "kernel changed")
+
+    def test_a_panel_that_failed_makes_the_next_one_owed(self):
+        """Not that of an older image, which passed: a third image with those storage pieces has what broke since."""
+        rows = [passrow(mf(), "2026-11-01T00:00:00Z"), dict(passrow(mf(), "2026-11-09T02:00:00Z", result="fail", verdict="FAIL"), id="x")]
+        self.assertEqual(img.panel_decision("linux", mf(), rows[:1], self.CFG)["result"], "none")
+        d = img.panel_decision("linux", mf(), rows, self.CFG)
+        self.assertEqual((d["result"], d["why"]), ("owed", "the last panel failed: x"))
+        rows.append(passrow(mf(), "2026-11-10T00:00:00Z"))
+        self.assertEqual(img.panel_decision("linux", mf(), rows, self.CFG)["result"], "none")
 
     def test_a_row_from_a_dirty_copy_is_no_reference(self):
         d = img.panel_decision("linux", mf(), [dict(passrow(mf()), committed=False)], self.CFG)
@@ -598,6 +624,20 @@ class Pin(unittest.TestCase):
         if rel_img:
             wr(os.path.join(self.images, "linux", "rel.img"), "release\n")
         return self.pin("linux", mounts=tool_img.parse_mountinfo("1 0 1:1 / / rw - x y z\n"), xorriso=self.fake_xorriso(release, test))
+
+    def test_the_pair_check_of_this_very_test_image(self):
+        """What img-one.sh's provenance says of the release image, when it is of the image pinned (docs/design/img-speed.md, C2)."""
+        mounts = tool_img.parse_mountinfo("1 0 1:1 / / rw - x y z\n")
+        self.assertNotIn("pair", self.pin(mounts=mounts))       # (no provenance)
+        pair = {"platform": "netbsd", "release_sha256": "9" * 64, "test_sha256": sha_text(self.IMG), "entries": 5,
+                "differs": ["root:/boot.cfg"]}
+        want = {k: pair[k] for k in ("release_sha256", "test_sha256", "differs")}
+        for got, says in ((pair, want), (None, None), (dict(pair, test_sha256="8" * 64), None)):
+            wr(os.path.join(self.images, "netbsd", "provenance.json"), json.dumps({"schema": 1, "pair": got}))
+            r = self.pin(mounts=mounts)
+            self.assertEqual((r["ok"], r["how"], r.get("pair")), (True, "current", says))
+        wr(os.path.join(self.images, "netbsd", "provenance.json"), json.dumps({"schema": 1}))       # (from before the check)
+        self.assertNotIn("pair", self.pin(mounts=mounts))
 
     def test_release_same(self):
         t = "aaa  ./casper/a.squashfs\nbbb  ./boot/grub/grub.cfg\n"
@@ -889,6 +929,34 @@ class Flow(unittest.TestCase):
         self.assertIn("boot.sh", job)
         self.assertEqual(len(io.started), 1)
 
+    def test_a_bko_rescue_no_run_tested_is_said(self):
+        """docs/design/rescue-tui.md, "The +rescue cells": an image let by with a gap of plan.py's
+        judge_rescue says it in its row (refuse:bko-rescue SKIP, never PASS, when no run drove that
+        binary at all) and in the report's line; one with neither says nothing of it."""
+        no_pair = "not tested with its image's own bko-holt"
+        for state, gap, need in (("untested", "untested at its digest", "SKIP"), ("real", no_pair, "PASS"), ("real", None, "PASS")):
+            pc = PC("img:netbsd")
+            pc.binaries["bko-rescue"] = dict({"state": state, "why": "w"}, **({"gap": gap} if gap else {}))
+            self.setUp()       # (a run dir of its own)
+            io = IO({1: passing()}, manifest())
+            res = self.go([pc], io, rows=[passrow(manifest(), cell="img:netbsd")])
+            r = io.rows[0]
+            self.assertEqual((res["exit"], r["verdict"], r["needs"]["refuse:bko-rescue"], r["extra"]["refuse"]["bko-rescue"]),
+                             (0, "PASS", need, state))
+            for text in (r["note"] or "", res["blocks"][0]):
+                self.assertEqual("bko-rescue" in text, bool(gap), text)
+                self.assertIn(f"bko-rescue {gap}" if gap else "", text)
+        # where the hosts' images differ, the row has its own host's
+        pc = PC("img:netbsd")
+        old = {"state": "untested", "gap": "untested at its digest"}
+        pc.binaries["bko-rescue"] = dict(old, hosts={"chopin": {"state": "real"}, "cinqcent": old})
+        self.setUp()
+        io = IO({1: passing()}, manifest())
+        res = self.go([pc], io, rows=[passrow(manifest(), cell="img:netbsd")])
+        r = io.rows[0]
+        self.assertEqual((res["cells"][0]["host"], r["needs"]["refuse:bko-rescue"], r["extra"]["refuse"]["bko-rescue"]), ("chopin", "PASS", "real"))
+        self.assertNotIn("bko-rescue", (r["note"] or "") + res["blocks"][0])
+
     def test_the_console_notes_reach_the_row_and_the_report(self):
         res1 = dict(passing(), bios=(0, Parse.NOTED))
         io = IO({1: res1}, manifest())
@@ -952,6 +1020,27 @@ class Flow(unittest.TestCase):
         self.assertEqual(res["exit"], 0)
         self.assertEqual(res["cells"][0]["rows"], ["id1", "id2"])
         self.assertEqual(res["blocks"][0], "img:netbsd   boot PASS   panel 1/1 PASS (no earlier panel)    release build not tested")
+
+    def test_the_release_image_is_one_build_with_the_tested_one(self):
+        """The row's note, its release_tested and the report's line, by the pin's `pair`; without one they are as before."""
+        T, separate = "d" * 64, "release-same: separate builds; release build not tested"
+        for pair, note, line in (
+                ({"release_sha256": T, "test_sha256": T, "differs": []},
+                 "release-same: one build with the release image, the same bytes", "one build with the release image, the same bytes"),
+                ({"release_sha256": "9" * 64, "test_sha256": T, "differs": ["root:/boot.cfg"]},
+                 "release-same: one build with the release image, but for /boot.cfg",
+                 "one build with the release image, but for /boot.cfg"),
+                (None, separate, "release build not tested")):
+            with self.subTest(pair=pair):
+                self.setUp()        # (a run of its own)
+                pin = {"ok": True, "sha256": T, "how": "link", "stale": [], "bins": BINS}
+                io = IO({1: passing()}, manifest(), pins={"netbsd": dict(pin, **({"pair": pair} if pair else {}))})
+                res = self.go([PC("img:netbsd")], io, panel=lambda cells: {c: "PASS" for c in cells})
+                self.assertEqual(len(io.rows), 2)
+                for r in io.rows:
+                    self.assertIn(note, r["note"])
+                    self.assertEqual((r["needs"]["release-same"], r["extra"]["release_tested"]), ("SKIP", bool(pair)))
+                self.assertEqual(res["blocks"][0], "img:netbsd   boot PASS   panel 1/1 PASS (no earlier panel)    " + line)
 
     def test_a_panel_that_fails(self):
         io = IO({1: passing()}, manifest())
@@ -1074,6 +1163,27 @@ class Flow(unittest.TestCase):
         self.assertEqual(io.rows[0]["origin"], "img:t2i-20261110T0312-4f2a:netbsd:1.panel")
         self.assertEqual((io.rows[0]["needs"], io.rows[0]["extra"]["panel"]["result"]), ({"boot:bios:tools": "PASS", "panel": "PASS"}, "pass"))
         self.assertEqual(res["exit"], 0)
+
+    def test_a_panel_owed_stands_on_the_boot_that_passed(self):
+        """Not on a newer boot row at its key that said nothing, or failed: the panel's PASS would be that one's too."""
+        panel = {"needed": True, "why": "no earlier panel", "cells": ["holt:netbsd11+img"], "result": "owed"}
+        boot = dict(passrow(manifest(), cell="img:netbsd"), key="1" * 64, id="boot1", host="chopin", attempt=1,
+                    origin="img:t2i-old:netbsd:1", needs={"boot:bios:tools": "PASS"}, fails=[])
+        boot["extra"]["panel"] = panel
+        for verdict, valid in (("HARNESS", True), ("FAIL", True), ("PASS", False)):
+            with self.subTest((verdict, valid)):
+                self.setUp()    # (a new run's dir)
+                late = dict(passrow(manifest(), "2026-11-09T01:00:00Z", "none", verdict, valid, "img:netbsd"), key="1" * 64, id="boot2",
+                            host="chopin", attempt=1, origin="img:t2i-late:netbsd:1", needs={"boot:bios:tools": "FAIL"}, fails=["boot"])
+                io = IO({}, manifest())
+                self.go([PC("img:netbsd", rule="img:panel-owed")], io, rows=[boot, late], panel=lambda cs: {c: "PASS" for c in cs})
+                r = io.rows[0]
+                self.assertEqual((r["verdict"], r["needs"], r["extra"]["boot_row"]), ("PASS", {"boot:bios:tools": "PASS", "panel": "PASS"}, "boot1"))
+        # with none that passed in sight, nothing is written
+        self.setUp()
+        io = IO({}, manifest())
+        self.go([PC("img:netbsd", rule="img:panel-owed")], io, rows=[late], panel=lambda cs: {c: "PASS" for c in cs})
+        self.assertEqual(io.rows, [])
 
     def test_a_panel_owed_by_release_says_release(self):
         # (its boot row's panel wasn't needed: "storage pieces unchanged" isn't why it runs now)
@@ -1316,13 +1426,75 @@ class Flow(unittest.TestCase):
         got = {}
 
         def run_panel(self, cells):
-            got.update(self.panel_images)
+            got.update(self.panel_images, hosts=self.panel_hosts)
             return {c: "PASS" for c in cells}
         real = img.Runner.run_panel
         img.Runner.run_panel = run_panel
         self.addCleanup(lambda: setattr(img.Runner, "run_panel", real))
         self.go([PC("img:netbsd")], IO({1: passing()}, manifest()))
-        self.assertEqual(got, {"holt:netbsd11+img": "d" * 64})
+        self.assertEqual(got, {"holt:netbsd11+img": "d" * 64, "hosts": {"holt:netbsd11+img": ["chopin"]}})
+
+    def test_an_owed_panel_is_its_own_hosts(self):
+        """The hosts' images differ: the newest boot row is the other one's, and the panel may run on this one alone."""
+        class F(IO):
+            def sh(self, host, cmd, timeout=60, input=None):
+                rc, out, err = super().sh(host, cmd, timeout, input)
+                return rc, out.replace("d" * 64, "e" * 64) if " tool img pin " in cmd and host == "cinqcent" else out, err
+        got, keys_ = {}, {"chopin": "1" * 64, "cinqcent": "2" * 64}
+        panel = {"needed": True, "why": "no earlier panel", "cells": ["holt:netbsd11+img"]}
+
+        def boot(host, t, result):
+            r = dict(passrow(manifest(), t, cell="img:netbsd"), key=keys_[host], id=host, host=host, attempt=1,
+                     origin=f"img:t2i-{host}:netbsd:1", needs={"boot:bios:tools": "PASS"}, fails=[])
+            r["extra"]["panel"] = dict(panel, result=result)
+            return r
+
+        def run_panel(self, cells):
+            got.update(images=self.panel_images, hosts=self.panel_hosts)
+            return {c: "PASS" for c in cells}
+        real = img.Runner.run_panel
+        img.Runner.run_panel = run_panel
+        self.addCleanup(lambda: setattr(img.Runner, "run_panel", real))
+        for on, sha in (("chopin", "d"), ("cinqcent", "e")):
+            with self.subTest(on):
+                self.setUp()    # (a new run's dir)
+                other = next(h for h in keys_ if h != on)
+                pc = PC("img:netbsd", rule="img:panel-owed", keys_=keys_)
+                pc.placed = on
+                io, plan = F({}, manifest()), Plan([pc])
+                c = self.ctx(plan, [boot(on, "2026-11-09T01:00:00Z", "owed"), boot(other, "2026-11-09T02:00:00Z", "pass")])
+                self.rs.hosts = list(keys_)
+                self.rs.copy = {h: {"id": "c", "path": "/copy/c"} for h in keys_}
+                img.run(c, plan, io=io, sleep=lambda s: None, poll=0.01, pull=lambda: None)
+                self.assertEqual(got, {"images": {"holt:netbsd11+img": sha * 64}, "hosts": {"holt:netbsd11+img": [on]}})
+                self.assertEqual((io.rows[0]["extra"]["boot_row"], io.rows[0]["extra"]["panel"]["result"]), (on, "pass"))
+
+    def test_an_owed_panel_is_of_the_image_that_booted(self):
+        """chopin booted it and has another image now, and cinqcent still has it: that one's panel, there."""
+        class F(IO):
+            def sh(self, host, cmd, timeout=60, input=None):
+                rc, out, err = super().sh(host, cmd, timeout, input)
+                return rc, out.replace("d" * 64, "e" * 64) if " tool img pin " in cmd and host == "chopin" else out, err
+        boot = dict(passrow(manifest(), cell="img:netbsd"), key="2" * 64, id="b", host="chopin", attempt=1, origin="img:t2i-x:netbsd:1",
+                    needs={"boot:bios:tools": "PASS"}, fails=[])
+        boot["extra"]["panel"] = {"needed": True, "why": "no earlier panel", "cells": ["holt:netbsd11+img"], "result": "owed"}
+        got = {}
+
+        def run_panel(self, cells):
+            got.update(self.panel_images)
+            return {c: "PASS" for c in cells}
+        for keys_ in ({"cinqcent": "2" * 64}, {"chopin": "1" * 64, "cinqcent": "2" * 64}):    # (as run_at leaves them, and all)
+            with self.subTest(len(keys_)), unittest.mock.patch.object(img.Runner, "run_panel", run_panel):
+                self.setUp()    # (a new run's dir)
+                pc = PC("img:netbsd", rule="img:panel-owed", keys_=keys_)
+                pc.placed = "cinqcent"
+                io, plan = F({}, manifest()), Plan([pc])
+                c = self.ctx(plan, [boot])
+                self.rs.hosts = ["chopin", "cinqcent"]
+                self.rs.copy = {h: {"id": "c", "path": "/copy/c"} for h in self.rs.hosts}
+                img.run(c, plan, io=io, sleep=lambda s: None, poll=0.01, pull=lambda: None)
+                self.assertEqual(got, {"holt:netbsd11+img": "d" * 64})
+                self.assertEqual([(r["extra"]["boot_row"], r["extra"]["panel"]["result"]) for r in io.rows], [("b", "pass")])
 
     def test_the_panel_row_carries_the_boots_cost(self):
         io = IO({1: passing()}, manifest())
@@ -1376,6 +1548,7 @@ class PanelChild(unittest.TestCase):
 
         def make(w, c):
             got["after_universe"] = c.options.get("universe")
+            self.assertEqual(c.options["cell_hosts"], got["ctx"].options["cell_hosts"])
             got["after_facts"] = c.facts
             return Plan([])
 
@@ -1385,7 +1558,9 @@ class PanelChild(unittest.TestCase):
         runmod.lifecycle, planmod.known_names, planmod.make = lifecycle, lambda c: {}, make
         words.parse = lambda args, known: list(args)
         factsmod.probe_all = lambda hosts, want, **kw: {"chopin": {"ok": True, "fresh": 1}}
-        res = img.Runner(ctx, plan, io=IO({}, None), pull=None).run_panel(["holt:debian12+img", "holt:ubuntu24+img"])
+        runner = img.Runner(ctx, plan, io=IO({}, None), pull=None)
+        runner.panel_hosts = {"holt:debian12+img": ["chopin"], "holt:ubuntu24+img": ["chopin"]}
+        res = runner.run_panel(["holt:debian12+img", "holt:ubuntu24+img"])
         return got, res
 
     def test_bare_uses_the_universe(self):
@@ -1393,6 +1568,7 @@ class PanelChild(unittest.TestCase):
         self.assertEqual(got["word"], ["HoltTest2"])
         self.assertEqual(got["universe"], ["holt:debian12+img", "holt:ubuntu24+img"])
         self.assertEqual(got["after_universe"], got["universe"])
+        self.assertEqual(got["ctx"].options["cell_hosts"], {"holt:debian12+img": ["chopin"], "holt:ubuntu24+img": ["chopin"]})
         self.assertEqual((got["shared"].suffix, got["shared"].stamp), ("img", "20261110T0312-4f2a"))
         self.assertEqual(got["ctx"].facts, {"chopin": {"ok": True, "fresh": 1}})
         self.assertEqual(res, {"holt:debian12+img": None, "holt:ubuntu24+img": None})
@@ -1424,14 +1600,17 @@ class ImgOne(unittest.TestCase):
         wr(self.holt, "holt\n", 0o755)
         self.commit = "ab" * 20
         wr(os.path.join(self.w, "holt-bin", "netbsd", "COMMIT"), self.commit + "\n")
-        wr(os.path.join(self.s, "make-img-bsd.sh"),
-           '#!/bin/sh\nif [ "$1" = --test ]; then d=$3; else d=$2; fi\necho image >"$d/x.img"\necho "Wrote $d/x.img"\n', 0o755)
+        # (every image carries bko-rescue: img-one.sh refuses a rescue-bin without it)
+        wr(os.path.join(self.w, "rescue-bin", "netbsd", "bko-rescue"), "rescue\n", 0o755)
+        wr(os.path.join(self.w, "rescue-bin", "netbsd", "COMMIT"), self.commit + "\n")
+        wr(os.path.join(self.s, "make-img-bsd.sh"), TI.BUILD_STUB, 0o755)
         wr(os.path.join(self.s, "boot-test.py"), "print('  ok   tools  all')\n")
         wr(os.path.join(self.s, "compress-images.sh"), "#!/bin/sh\nexit 0\n", 0o755)
         # The digests and the provenance (I1) are the real ones', and so is the boot runner (I6).
         for f in ("img_inputs.py", "img-inputs.tsv", "img-swap.tsv", "boot-modes.sh"):
             shutil.copy2(os.path.join(WT, "stick", f), os.path.join(self.s, f))
         TI.stub_zoo(self.s)
+        TI.stub_pair(self.s)
         wr(os.path.join(self.path, "flock"), "#!/bin/sh\nexit 0\n", 0o755)
 
     def run_one(self, env=None):
@@ -1716,10 +1895,19 @@ class Refresh(unittest.TestCase):
         self.stubs = os.path.join(self.t, "path")
         os.makedirs(self.stubs)
         self.d = os.path.join(self.w, "holt-bin", "netbsd")
-        wr(os.path.join(self.hr, "holt-bin", self.CODE, "netbsd", "bko-holt"), "new\n", 0o755)
+        self.src = os.path.join(self.hr, "holt-bin", self.CODE)
+        wr(os.path.join(self.src, "netbsd", "bko-holt"), "new\n", 0o755)
+        # HoltTest2's CODE files (t2lib/holt.py's write_code_files) for that build.
+        wr(os.path.join(self.src, "SHA256SUMS"), self.line("netbsd", "new\n"))
+        self.build_info(self.NEW[:7])
         wr(os.path.join(self.d, "bko-holt"), "old\n", 0o755)
         wr(os.path.join(self.d, "COMMIT"), self.OLD + "\n")
         os.makedirs(os.path.join(self.w, "images"))
+
+    def build_info(self, short, code=None):
+        wr(os.path.join(self.src, "BUILD-INFO"),
+           f"bko-holt code {code or self.CODE} (holt {short}), HoltTest2's builds (testvm/test2/t2lib/holt.py)\n"
+           f"sha256 {hashlib.sha256(b'new').hexdigest()} netbsd/bko-holt rustc 1.92 host cage time 0 run r1\n")
 
     def run_it(self):
         e = dict(os.environ, BKO_WORK=self.w, T2_HOST_ROOT=self.hr, PATH=self.stubs + ":" + os.environ["PATH"])
@@ -1787,6 +1975,118 @@ class Refresh(unittest.TestCase):
             r = self.run_it()
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertEqual(rd(os.path.join(self.d, "COMMIT")), self.OLD + "\n")
+
+    def assert_refused(self, r, why):
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn(why, r.stderr)
+        self.assertEqual((rd(os.path.join(self.d, "bko-holt")), rd(os.path.join(self.d, "COMMIT"))),
+                         ("old\n", self.OLD + "\n"))
+
+    def test_no_sha256sums_or_no_line_for_the_binary_refuses(self):
+        os.unlink(os.path.join(self.src, "SHA256SUMS"))
+        self.assert_refused(self.run_it(), f"no {self.src}/SHA256SUMS: nothing to check the builds against")
+        wr(os.path.join(self.src, "SHA256SUMS"), self.line("freebsd", "new\n"))
+        self.assert_refused(self.run_it(), "SHA256SUMS has no line for netbsd/bko-holt")
+        wr(os.path.join(self.src, "SHA256SUMS"), self.line("netbsd", "other\n"))
+        self.assert_refused(self.run_it(), "its SHA256SUMS says")
+
+    def test_no_build_info_refuses(self):
+        os.unlink(os.path.join(self.src, "BUILD-INFO"))
+        self.assert_refused(self.run_it(), "BUILD-INFO: nothing says which commit CODE was built from")
+        wr(os.path.join(self.src, "BUILD-INFO"), "something else\n")
+        self.assert_refused(self.run_it(), "BUILD-INFO's first line isn't HoltTest2's")
+
+    def test_a_commit_build_info_doesnt_name_refuses(self):
+        self.build_info("aaaaaaa")
+        self.assert_refused(self.run_it(), f"was built from holt aaaaaaa, not {self.NEW[:7]}")
+
+    def test_a_dirty_or_unknown_build_refuses(self):
+        self.build_info(self.NEW[:7] + ".dirty")
+        self.assert_refused(self.run_it(), "was built from a dirty tree, holt bbbbbbb.dirty")
+        self.build_info("?")
+        self.assert_refused(self.run_it(), "was built from an unknown commit")
+
+    def test_another_codes_build_info_refuses(self):
+        self.build_info(self.NEW[:7], code="d" * 64)
+        self.assert_refused(self.run_it(), "BUILD-INFO names code dddddddddddd, not cccccccccccc")
+
+    def lines(self, first, own):
+        """BUILD-INFO as HoltTest2 writes it since builds carry their commit: the first
+        line naming FIRST ('?' when the builds' commits differ), netbsd's its own OWN."""
+        wr(os.path.join(self.src, "BUILD-INFO"),
+           f"bko-holt code {self.CODE} (holt {first}), HoltTest2's builds (testvm/test2/t2lib/holt.py)\n"
+           f"sha256 {'1' * 64} bko-holt rustc 1.92 host chopin time 0 run r0 commit eeeeeee.dirty\n"
+           f"sha256 {hashlib.sha256(b'new').hexdigest()} netbsd/bko-holt rustc 1.92 (x 2026-01-01) host cage time 0 run r1 commit {own}\n")
+
+    def test_each_platforms_own_line_names_its_commit(self):
+        # Audit F19 review 2: the first line says '?' (or .dirty) once one build came
+        # from another commit or a dirty tree, and no run of HoltTest2 at that CODE
+        # rebuilds it: the platforms refreshed are taken by their own lines.
+        self.lines(self.NEW[:7], self.NEW[:7] + ".dirty")
+        self.assert_refused(self.run_it(), "netbsd: ")
+        self.assertIn("was built from a dirty tree, holt bbbbbbb.dirty", self.run_it().stderr)
+        self.lines(self.NEW[:7], "?")
+        self.assertIn("was built from an unknown commit", self.run_it().stderr)
+        self.lines(self.NEW[:7], self.OLD[:7])
+        self.assertIn(f"was built from holt {self.OLD[:7]}, not {self.NEW[:7]}", self.run_it().stderr)
+        self.lines("?.dirty", self.NEW[:7])
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((rd(os.path.join(self.d, "bko-holt")), rd(os.path.join(self.d, "COMMIT"))), ("new\n", self.NEW + "\n"))
+
+    def git(self, repo, *args):
+        e = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+                 GIT_COMMITTER_EMAIL="t@t", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        return subprocess.run(["git", "-C", repo] + list(args), env=e, capture_output=True, text=True, check=True).stdout.strip()
+
+    def test_a_build_of_an_earlier_commit_with_the_same_code_is_taken(self):
+        # A Mac run built linux at m1; Bigfoot's round at b1 (only testvm/ and holt's
+        # *.md and tests/ changed since: the same CODE) reuses it: taken for b1, said;
+        # never once bko-holt's code differs.
+        repo = os.path.join(self.t, "repo")
+        os.makedirs(os.path.join(repo, "stick"))
+        shutil.copy(os.path.join(WT, "stick", "img-refresh-holt.sh"), os.path.join(repo, "stick"))
+        self.git(repo, "init", "-q")
+        wr(os.path.join(repo, "holt", "src", "main.rs"), "fn main() {}\n")
+        wr(os.path.join(repo, "holt", "README.md"), "a\n")
+        wr(os.path.join(repo, "testvm", "x"), "1\n")
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-qm", "m1")
+        m1 = self.git(repo, "rev-parse", "HEAD")
+        for f, text in (("testvm/x", "2\n"), ("holt/README.md", "b\n"), ("holt/tests/t.rs", "#[test] fn t() {}\n")):
+            wr(os.path.join(repo, f), text)
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-qm", "b1")
+        b1 = self.git(repo, "rev-parse", "HEAD")
+        wr(os.path.join(repo, "holt", "src", "main.rs"), "fn main() { () }\n")
+        self.git(repo, "commit", "-qam", "b2")
+        b2 = self.git(repo, "rev-parse", "HEAD")
+        self.lines("?", m1[:7])
+        e = dict(os.environ, BKO_WORK=self.w, T2_HOST_ROOT=self.hr, PATH=self.stubs + ":" + os.environ["PATH"])
+        go = lambda commit: subprocess.run([BASH, os.path.join(repo, "stick", "img-refresh-holt.sh"), commit, self.CODE, "netbsd"],
+                                           env=e, capture_output=True, text=True)
+        r = go(b2)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn(f"netbsd: {self.src} was built from holt {m1[:7]}, not {b2[:7]}, and bko-holt's code differs", r.stderr)
+        self.assertEqual(rd(os.path.join(self.d, "COMMIT")), self.OLD + "\n")
+        r = go("f" * 40)
+        self.assertIn("doesn't know both to compare their bko-holt code", r.stderr)
+        r = go(b1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"netbsd: built from holt {m1[:7]}, whose bko-holt code is {b1[:7]}'s", r.stdout)
+        self.assertEqual((rd(os.path.join(self.d, "bko-holt")), rd(os.path.join(self.d, "COMMIT"))), ("new\n", b1 + "\n"))
+        # A dirty build is never taken so: its tree wasn't m1's.
+        self.lines("?", m1[:7] + ".dirty")
+        self.assertIn("was built from a dirty tree", go(b1).stderr)
+
+    def test_a_binary_that_changed_after_the_check_is_not_installed(self):
+        # (cp's stub copies something else: a build that landed between check and copy.)
+        wr(os.path.join(self.stubs, "cp"), f'#!/bin/sh\nfor a; do last=$a; done\necho changed >"$last"\n', 0o755)
+        r = self.run_it()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("netbsd: not refreshed", r.stderr)
+        self.assertEqual(rd(os.path.join(self.d, "bko-holt")), "old\n")
+        self.assertEqual(sorted(os.listdir(self.d)), ["COMMIT", "bko-holt"])
 
     def test_the_lock_is_held_while_it_copies(self):
         # (cp's stub tries the lock: it must find it taken.)
@@ -2030,8 +2330,9 @@ class BootModes(unittest.TestCase):
 
     def test_boot_menu_modes(self):
         # docs/design/boot-menu.md: uefi-backup-ram, uefi-restore-ram-otherdisk (--guest DIR, BKO_WORK's
-        # vms/ubuntu26-uefi by default) and uefi-boot-env; the first two never get the zoo.
-        modes = {"uefi-backup-ram": ["--backup-ram"], "uefi-boot-env": ["--boot-env"],
+        # vms/ubuntu26-uefi by default), uefi-boot-env and bios-boot-env (its serial noise); the first
+        # two never get the zoo.
+        modes = {"uefi-backup-ram": ["--backup-ram"], "uefi-boot-env": ["--boot-env"], "bios-boot-env": ["--boot-env"],
                  "uefi-restore-ram-otherdisk": ["--restore-otherdisk", "/g/ubuntu26-uefi"]}
         r = self.run_modes("--guest", "/g/ubuntu26-uefi", modes=tuple(modes))
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -2039,10 +2340,10 @@ class BootModes(unittest.TestCase):
         zoo = "zoo: ro-boot-zoo@" in notes   # (none on an arm64 host)
         for m, flags in modes.items():
             out = rd(os.path.join(self.out, f"boot-{m}.out")).splitlines()[0].split()
-            self.assertEqual(out[1], "uefi", out)
+            self.assertEqual(out[1], m.split("-")[0], out)
             at = out.index(flags[0])
             self.assertEqual(out[at:at + len(flags)], flags, out)
-            self.assertEqual("--zoo" in out, zoo and m == "uefi-boot-env", out)
+            self.assertEqual("--zoo" in out, zoo and m.endswith("-boot-env"), out)
             self.assertNotIn("--swap-disk", out)
         self.assertIn("zoo: not for uefi-backup-ram", notes)
         self.assertIn("zoo: not for uefi-restore-ram-otherdisk", notes)
@@ -2051,6 +2352,32 @@ class BootModes(unittest.TestCase):
                             "uefi-restore-ram-otherdisk"], env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("--restore-otherdisk /w/vms/ubuntu26-uefi", rd(os.path.join(self.out, "boot-uefi-restore-ram-otherdisk.out")))
+        for m in modes:
+            bsd = subprocess.run([BASH, os.path.join(self.s, "boot-modes.sh"), "freebsd", self.img, self.out, m],
+                                 capture_output=True, text=True, timeout=60)
+            self.assertEqual(bsd.returncode, 2, bsd.stderr)
+
+    def test_splash_modes(self):
+        # docs/design/plymouth.md, "Tests": the entries whose console is the screen (boot-test.py
+        # --screen), Esc in uefi-splash alone, the run from RAM twin's --toram; no swap disk; the
+        # zoo as in any mode; Linux only.
+        modes = {"uefi-splash": ("uefi", ["--screen", "splash", "--esc"]),
+                 "uefi-secureboot-splash": ("uefi-secureboot", ["--screen", "splash"]),
+                 "bios-splash": ("bios", ["--screen", "splash"]),
+                 "uefi-toram-splash": ("uefi", ["--screen", "splash", "--toram"]),
+                 "bios-safe": ("bios", ["--screen", "safe"])}
+        r = self.run_modes(modes=tuple(modes))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        zoo = "zoo: ro-boot-zoo@" in rd(os.path.join(self.out, "boot-modes.txt"))
+        for m, (fw, flags) in modes.items():
+            out = rd(os.path.join(self.out, f"boot-{m}.out")).splitlines()[0].split()
+            self.assertEqual(out[1], fw, out)
+            at = out.index("--screen")
+            self.assertEqual(out[at:at + len(flags)], flags, out)
+            self.assertEqual("--esc" in out, m == "uefi-splash", out)
+            self.assertEqual("--toram" in out, m == "uefi-toram-splash", out)
+            self.assertNotIn("--swap-disk", out)
+            self.assertEqual("--zoo" in out, zoo, out)
         for m in modes:
             bsd = subprocess.run([BASH, os.path.join(self.s, "boot-modes.sh"), "freebsd", self.img, self.out, m],
                                  capture_output=True, text=True, timeout=60)
@@ -2122,7 +2449,7 @@ class LanesSize(unittest.TestCase):
         wr(os.path.join(self.path, "stat"), '#!/bin/sh\nfor a; do f=$a; done\nwc -c <"$f" | tr -d " "\n', 0o755)
 
     def size(self, p):
-        fns = subprocess.run(["sed", "-n", "/^MEM=/p;/^WIDTH=/p;/^twostick() {/,/^}/p;/^size() {/,/^}/p",
+        fns = subprocess.run(["sed", "-n", "/^MEM=/p;/^WIDTH=/p;/^twostick() {/,/^}/p;/^modetmp() {/,/^}/p;/^size() {/,/^}/p",
                               os.path.join(WT, "stick", "img-lanes.sh")], capture_output=True, text=True, check=True).stdout
         self.assertIn("size() {", fns)
         r = subprocess.run([BASH, "-c", f'set -uo pipefail; HERE={self.here}; I={self.i}\n{fns}\nsize {p}'],
@@ -2139,12 +2466,14 @@ class LanesSize(unittest.TestCase):
         wr(os.path.join(self.here, "img-one.sh"), re.sub(r'(?m)^MODES_linux="[^"]*"', f'MODES_linux="{line}"', self.one))
 
     def test_the_round_tests_the_two_stick_modes(self):
-        self.assertRegex(self.one, r'(?m)^MODES_linux="bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick uefi-toram uefi-toram-repo uefi-backup-ram"$')
+        self.assertRegex(self.one, r'(?m)^MODES_linux="bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick uefi-toram uefi-toram-repo uefi-backup-ram uefi-restore-ram-otherdisk bios-boot-env uefi-splash uefi-secureboot-splash bios-splash uefi-toram-splash bios-safe"$')
         self.assertRegex(self.one, r'(?m)^MODES_other="bios uefi"$')
 
     def test_two_stick_copies_on_the_current_numbers(self):
         self.image("linux", 1278279680)
         wr(os.path.join(self.i, "linux", "peak-kib"), "1021400\n")
+        self.assertEqual(self.size("linux"), "9.6")      # 3 x 1.19 + 0.5 + 5.5 (uefi-restore-ram-otherdisk) = 9.57
+        self.modes("bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick uefi-toram uefi-toram-repo uefi-backup-ram")
         self.assertEqual(self.size("linux"), "4.1")      # 3 x 1.19 + 0.5 = 4.07; the peak's 1.32
         self.modes("bios uefi uefi-secureboot cdrom")
         self.assertEqual(self.size("linux"), "1.7")      # the image + 0.5, as before
@@ -2156,7 +2485,11 @@ class LanesSize(unittest.TestCase):
         self.assertEqual(self.size("linux"), "4.7")      # a peak that measured them is larger
 
     def test_no_peak_and_no_image(self):
-        self.assertEqual(self.size("linux"), "5.0")      # 1.6 GB counted: 3 x 1.49 + 0.5 = 4.97
+        self.assertEqual(self.size("linux"), "10.5")     # 1.6 GB counted: 3 x 1.49 + 0.5 + 5.5 = 10.47
+        self.modes("bios uefi uefi-2stick bios-2stick")
+        self.assertEqual(self.size("linux"), "5.0")      # 3 x 1.49 + 0.5 = 4.97
+        self.modes("bios uefi-restore-ram-otherdisk")
+        self.assertEqual(self.size("linux"), "6.0")      # no test image, no 2-stick mode: 0.5 + 5.5
         self.modes("bios uefi")
         self.assertEqual(self.size("linux"), "1.0")
         self.assertEqual(self.size("netbsd"), "6.0")
@@ -2237,6 +2570,9 @@ class BootPlan(unittest.TestCase):
         self.assertEqual(img.boot_reserve(1374389535, 4), (1.8, 18.0))   # Linux's 1.28 GB + 0.5, up to a tenth
         self.assertEqual(img.boot_reserve(536870912, 2), (1.0, 9.0))
         self.assertEqual(img.boot_reserve(None, 1), (2.0, 4.5))           # 1.6 GB, the largest
+        # uefi-restore-ram-otherdisk's guest in the RAM disk (MODE_TMP_GIB); other modes add nothing.
+        self.assertEqual(img.boot_reserve(1374389535, 2, ("bios", "uefi-restore-ram-otherdisk")), (7.3, 9.0))
+        self.assertEqual(img.boot_reserve(1374389535, 2, ("bios", "uefi-backup-ram")), (1.8, 9.0))
         for ceil, n in (((29.0, 23.2), 4), ((9.0, 10.1), 4), ((3.0, 6.0), 4), ((9.0, 10.1), 2)):
             w = img.boot_width(ceil, n)
             self.assertLessEqual(img.boot_reserve(1374389535, w)[1], ceil[1], ceil)
@@ -2253,6 +2589,16 @@ class BootPlan(unittest.TestCase):
         self.assertEqual(r.boot_plan("netbsd", "chopin"), (2, (2.0, 9.0)))
         self.assertEqual(r.boot_plan("netbsd", "cage"), (2, (1.0, 9.0)))
         self.assertEqual(r.boot_plan("linux", "choubox"), (1, (2.0, 4.5)))
+        r.modes = lambda plat: ("bios", "uefi", "uefi-restore-ram-otherdisk")
+        self.assertEqual(r.boot_plan("linux", "chopin"), (3, (7.3, 13.5)))
+        # The spec's own list, through modes_of.
+        r = img.Runner.__new__(img.Runner)
+        r.ctx = type("C", (), {"facts": {"chopin": {"preflight": {"ram": {"ceiling": [29.0, 23.2]}},
+                                                    "images": {"linux": {"test": {"size": 1374389535}}}}}})()
+        r.sf = type("S", (), {"entry": lambda self, p: {"modes": json.load(open(os.path.join(T2, "img", "spec.json")))
+                                                                  ["entries"][p]["modes"]}})()
+        self.assertEqual(r.boot_plan("linux", "chopin"), (4, (7.3, 18.0)))
+        self.assertEqual(img.modes_of(None, "linux"), img.DEFAULT_MODES)
 
 
 class ImgBoot(unittest.TestCase):
@@ -2305,7 +2651,7 @@ class Spec(unittest.TestCase):
             d = json.load(f)
         self.assertEqual(sorted(d["entries"]), sorted(tool_img.PLATFORMS))
         self.assertEqual(d["entries"]["linux"]["modes"], ["bios", "uefi", "uefi-secureboot", "cdrom", "uefi-toram", "uefi-toram-repo",
-                                                          "uefi-backup-ram"])
+                                                          "uefi-backup-ram", "uefi-restore-ram-otherdisk", "bios-boot-env"])
         self.assertEqual(d["entries"]["netbsd"]["modes"], ["bios", "uefi"])
         self.assertEqual(d["soft"], ["qemu", "ovmf"])
         self.assertTrue(d["kinds"]["image"]["bins_from_image"])

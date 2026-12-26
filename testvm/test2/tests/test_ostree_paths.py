@@ -139,6 +139,58 @@ class TestDefault(unittest.TestCase):
         self.assertEqual(OP.default_from_rows({}, {DEP1}), DEP1)
 
 
+OKY0 = f"ostree/deploy/openkylin/deploy/{CSUM}.0"
+OKY1 = f"ostree/deploy/openkylin/deploy/{CSUM}.1"
+
+
+def openkylin(root: Path) -> None:
+    """openKylin 3.0 SP1's shape (holt's scenarios/openkylin.rs): stateroot
+    openkylin, /boot/loader -> loader.0, boot.0 -> boot.0.1, link 0 to .1
+    and 1 to .0; ostree-2.conf (version 2) is .1's, with kylin's aboot
+    lines."""
+    for d in (OKY0, OKY1):
+        (root / d / "etc").mkdir(parents=True)
+        (root / d / "etc" / "ostree-release").write_text("version=openkylin:openkylin/desktop/v3.0sp1\n")
+    links = root / "ostree" / "boot.0.1" / "openkylin" / BOOTCSUM
+    links.mkdir(parents=True)
+    (links / "0").symlink_to(f"../../../deploy/openkylin/deploy/{CSUM}.1")
+    (links / "1").symlink_to(f"../../../deploy/openkylin/deploy/{CSUM}.0")
+    (root / "ostree" / "boot.0").symlink_to("boot.0.1")
+    entries = root / "boot" / "loader.0" / "entries"
+    entries.mkdir(parents=True)
+    (root / "boot" / "loader").symlink_to("loader.0")
+    for v, n, other in ((1, 1, 0), (2, 0, 1)):
+        (entries / f"ostree-{v}.conf").write_text(
+            f"title openkylin v3.0sp1 community amd64\nversion {v}\n"
+            f"options root=UUID=r rw ostree=/ostree/boot.0/openkylin/{BOOTCSUM}/{n}\n"
+            f"linux /ostree/openkylin-{BOOTCSUM}/vmlinuz-7.0.0-3-generic\n"
+            f"initrd /ostree/openkylin-{BOOTCSUM}/initramfs-7.0.0-3-generic.img\n"
+            f"aboot /ostree/deploy/openkylin/deploy/{CSUM}.{other}/usr/lib/ostree-boot/aboot.img\n")
+
+
+class TestOpenKylin(unittest.TestCase):
+    """openKylin's BLS layout (docs/design/openkylin-custom.md, 8.2): loader.0
+    and boot.0, stateroot openkylin; read as Fedora's, no change."""
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        openkylin(self.t)
+
+    def test_default_and_entries(self):
+        self.assertEqual(OP.deployments(str(self.t)), [OKY0, OKY1])
+        self.assertEqual(OP.default_deployment(str(self.t)), OKY1)
+        es = OP.bls_entries(str(self.t / "boot"))
+        self.assertEqual([(e["file"], e["version"]) for e in es], [("ostree-1.conf", "1"), ("ostree-2.conf", "2")])
+        self.assertEqual([OP.resolve(str(self.t), OP.karg(e["options"], "ostree")) for e in es], [OKY0, OKY1])
+
+    def test_from_rows(self):
+        links = {"boot/loader": "loader.0", "ostree/boot.0": "boot.0.1",
+                 f"ostree/boot.0.1/openkylin/{BOOTCSUM}/0": f"../../../deploy/openkylin/deploy/{CSUM}.1",
+                 f"ostree/boot.0.1/openkylin/{BOOTCSUM}/1": f"../../../deploy/openkylin/deploy/{CSUM}.0"}
+        self.assertEqual(OP.default_from_rows(links, {OKY0, OKY1, "ostree", "boot"}), OKY1)
+
+
 class TestLogical(unittest.TestCase):
     def test_mapping(self):
         self.assertEqual(OP.logical(f"{DEP1}/etc/machine-id", DEP1), "etc/machine-id")

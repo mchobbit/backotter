@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -27,6 +28,8 @@ BSD = os.path.join(STICK, "bsd", "remote-access")
 HAIKU = os.path.join(STICK, "haiku", "remote-access")
 SH = shutil.which("sh")
 BASH = shutil.which("bash")
+sys.path.insert(0, HERE)
+import shtools  # noqa: E402
 
 
 def read(path):
@@ -240,6 +243,9 @@ class HaikuFirstBoot(unittest.TestCase):
     def transaction(self, age=0):
         t = os.path.join(self.admin, "transaction-1")
         os.makedirs(t)
+        # first_boot_busy dates it with stat -c %Y, Haiku's GNU coreutils'.
+        if age and not shtools.gnu_bin(self.f.dir, "stat"):
+            self.skipTest("first_boot_busy needs GNU stat (-c %Y) (on a Mac, Homebrew's coreutils)")
         if age:
             b = os.stat(self.booted).st_mtime
             os.utime(t, (b - age, b - age))

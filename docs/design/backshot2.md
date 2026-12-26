@@ -248,8 +248,14 @@ the three rules after each one. A draw that breaks a rule is discarded, not run.
 
 **Alpine's own rule.** mkinitfs includes a feature only if
 `/etc/mkinitfs/mkinitfs.conf` lists it, and `load` regenerates the initramfs
-with the source's list. So a case may change a geometry, but never what needs
-a module the source's list lacks. That keeps the third rule.
+with the source's list. One exception (the user's decision, 2026-12-14):
+when a disk restored onto is NVMe or an SD card/eMMC and the list lacks
+`nvme` or `mmc`, `load` adds that one word to the restored file and says so
+(`holt/src/load/mkinitfs.rs`). Its mode, owner, label and xattrs stay; its
+mtime is the edit's. Any other restore leaves the file byte-identical, and
+the kernel command line is never changed. So a case may change the disk's
+bus to NVMe, and it may change a geometry, but never what needs any other
+module the source's list lacks. That keeps the third rule.
 
 **Content drift, for rustic-bko.**
 - **What it is:** before the backup, a seeded generator plants a tree under

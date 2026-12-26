@@ -4,13 +4,16 @@
   list [--hash] NAME...        ROOT/NAME's files, as JSON: {"root", "avail" (bytes free on ROOT's
                                file system), "dirs": {NAME: {REL: [kind, size, sha256|null]}}};
                                kind f (a file) or l (a symlink; size its target's text length);
-                               a NAME that isn't there is left out
+                               a NAME that isn't there is left out.  ROOT/NAME may be a link to a
+                               vm-store live dir (iso-store.md 1.6): followed, and its record
+                               .vm-store.json left out
   listdir [--hash] DIR FILE... the same for FILEs of DIR (relative: to the home), symlinks
                                followed, as {"dir": ABS, "files": {...}}
   copy SRC SRCDIR DEST [--dedup] [--deref] [FILE...]
                                SRCDIR's FILEs (none: all of it) from host SRC ("local": here),
                                by tar over ssh, into DEST, which must not exist: into a part
-                               folder beside it, then renamed.  --dedup: each copied file over
+                               folder beside it, then renamed (a live dir's .vm-store.json left
+                               behind, its 0555 folders made writable by the owner).  --dedup: each copied file over
                                64 MiB that has a twin (size and SHA-256) elsewhere under ROOT
                                becomes a hard link to it.  --deref: symlinks copied as the
                                files they name (tar -h)
@@ -40,6 +43,7 @@ import subprocess
 import sys
 
 ROOT = os.environ.get("BKO_REBUILD_INPUTS") or "/bkoscratch/rebuild-inputs"
+MARKER = ".vm-store.json"      # a vm-store live dir's record (vmstore.py), never an input
 BIG = int(os.environ.get("BKO_REBUILD_LINK_MIN") or 64 << 20)   # (tests set it smaller)
 
 
@@ -69,13 +73,16 @@ def entry(p, hashed, follow=False):
 
 
 def walk(top, hashed):
+    """TOP's files (TOP itself may be a link: a vm-store live dir, iso-store.md 1.6), less the
+    store's record of a live dir (MARKER)."""
     out = {}
     for d, dns, fns in os.walk(top):
         dns.sort()
         for n in sorted(fns) + [x for x in dns if os.path.islink(os.path.join(d, x))]:
             p = os.path.join(d, n)
-            if os.path.islink(p) or os.path.isfile(p):
-                out[os.path.relpath(p, top)] = entry(p, hashed)
+            rel = os.path.relpath(p, top)
+            if rel != MARKER and (os.path.islink(p) or os.path.isfile(p)):
+                out[rel] = entry(p, hashed)
     return out
 
 
@@ -155,7 +162,9 @@ def cmd_copy(args):
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     part = os.path.join(os.path.dirname(dest), f".{os.path.basename(dest)}.part-{os.getpid()}")
     os.makedirs(part)
-    tar = "tar -C " + shlex.quote(srcdir) + (" -h" if deref else "") + " -cf - -- " + (" ".join(shlex.quote(f) for f in files) or ".")
+    # SRCDIR may be a link into a vm-store live dir (tar -C follows it): its record stays behind.
+    tar = ("tar -C " + shlex.quote(srcdir) + (" -h" if deref else "") + " --exclude=./" + MARKER + " -cf - -- "
+           + (" ".join(shlex.quote(f) for f in files) or "."))
     ssh = shlex.split(os.environ.get("BKO_REBUILD_SSH") or "ssh -o BatchMode=yes -o ConnectTimeout=15")
     send = ["bash", "-c", tar] if src == "local" else ssh + [src, tar]
     try:
@@ -164,6 +173,12 @@ def cmd_copy(args):
         a.stdout.close()
         if a.wait() or b.returncode:
             raise OSError(f"tar from {src}:{srcdir} failed ({a.returncode}, {b.returncode})")
+        # A live dir's folders are 0555: the copy is a real folder of this host's, its folders
+        # writable by m again.
+        for d, _, _ in os.walk(part):
+            m = os.stat(d).st_mode
+            if not m & 0o200:
+                os.chmod(d, (m & 0o7777) | 0o200)
         os.rename(part, dest)
     except OSError as e:
         subprocess.run(["rm", "-rf", part])

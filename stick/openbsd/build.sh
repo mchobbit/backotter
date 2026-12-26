@@ -39,7 +39,7 @@ ESP_START=2048 ESP_SIZE=32768           # 1 MiB in, 16 MiB
 CFG_START=34816 CFG_SIZE=524288         # marker.py's 256 MiB
 ROOT_START=$((CFG_START + CFG_SIZE))    # 559104, 1 MiB aligned; to the end of the image
 LIB=/usr/local/lib/backotter
-BINS="restic-bko rustic-bko bko-holt bko-rescue"   # in /usr/local/bin; bko-rescue optional until RT13
+BINS="restic-bko rustic-bko bko-holt bko-rescue"   # in /usr/local/bin; every image has bko-rescue (make-img-bsd.sh)
 HEADROOM_MIN_KIB=65536                  # the root's free space: at least this (img-speed.md §4.2)
 in=$PWD/in                              # (stick/bsd/refresh-lib.sh's)
 
@@ -251,8 +251,8 @@ fsck_clean() {
 # and a new DUID (D2): in the disklabel (the label editor's i, its other
 # lines checked to be the parent's) and in /etc/fstab, which mounts the root by
 # it, rewritten in place.  The MBR, the ESP and the boot code stay as they
-# are; the host writes config.img into its partition.  The release and the
-# test copy are each refreshed from their own parent, so TEST plays no part.
+# are; the host writes config.img into its partition.  Only the release image
+# is refreshed (the test copy is a copy of it), so TEST plays no part.
 refresh() {
     for f in backotter.json bko-holt refresh-lib.sh; do
         [ -e "in/$f" ] || die "no in/$f"
@@ -481,7 +481,7 @@ install -m 755 in/console in/remote-access "$root$LIB/"
 install -m 755 in/restic-bko "$root/usr/local/bin/"
 [ ! -f in/rustic-bko ] || install -m 755 in/rustic-bko "$root/usr/local/bin/"
 install -m 755 in/bko-holt "$root/usr/local/bin/"
-[ ! -f in/bko-rescue ] || install -m 755 in/bko-rescue "$root/usr/local/bin/"
+install -m 755 in/bko-rescue "$root/usr/local/bin/"
 install -m 644 in/backotter.json "$root/.disk/"
 
 cat >"$root$LIB/boot-setup" <<'EOF'

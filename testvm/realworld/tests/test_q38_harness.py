@@ -80,11 +80,20 @@ class Q38RootRunAfterE2Test(unittest.TestCase):
         s = self.scripts["ubuntu26-raid-ownesp"]
         self.assertIn("mkdir /mnt/q38/run/bko-esp", s)
         self.assertNotIn("$MORE", s)
-        out = ("RESULT: FAIL: the installed system doesn't mount /dev/nvme1n1p1 (vfat), so it wouldn't be "
-               "backed up; bko-stick-backup backs up only what the installed system mounts")
-        self.assertRegex(out, kw["refusal"])
-        # Only the ESP copies' refusal, not the uncovered ext4's.
-        self.assertNotRegex(out.replace("(vfat)", "(ext4)"), kw["refusal"])
+        def says(*devs):
+            return (f"RESULT: FAIL: the installed system doesn't mount {', '.join(devs)}, so it wouldn't be "
+                    "backed up; bko-stick-backup backs up only what the installed system mounts")
+        # What the guest's three ESP copies gave on chopin and cinqcent (2026-12-11), and one.
+        esps = [f"/dev/nvme{i}n1p1 (vfat)" for i in (3, 1, 2)]
+        self.assertRegex(says(*esps), kw["refusal"])
+        self.assertRegex(says(esps[0]), kw["refusal"])
+        # Only the ESP copies' refusal: not the uncovered ext4's, alone or beside them, nor
+        # another reason or none of the devices.
+        ext = "/dev/nvme0n1p2 (ext4)"
+        for out in (says(ext), says(ext, *esps), says(*esps, ext), says(esps[0], ext, esps[1]), says(),
+                    says(*esps).replace("so it wouldn't be backed up", "and it's locked")):
+            with self.subTest(out):
+                self.assertNotRegex(out, kw["refusal"])
 
 
 if __name__ == "__main__":

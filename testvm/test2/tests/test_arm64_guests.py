@@ -31,6 +31,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 T2 = os.path.dirname(HERE)
 TESTVM = os.path.dirname(T2)
 
+sys.path.insert(0, HERE)
+import shtools  # noqa: E402
+
+# The builders' work folder is mktemp -d's under TMPDIR (W/tmp, which norm() makes TMP), as
+# GNU's mktemp does; a Mac's /usr/bin/mktemp takes the per-user temp dir before TMPDIR.
+shtools.gnu_first("mktemp")
+
 
 def bash_major():
     try:
@@ -145,7 +152,8 @@ exit 0
 @unittest.skipUnless(gnu_tools(), "the builders need bash 4, GNU timeout, cpio and gzip (a Linux host)")
 class Builders(unittest.TestCase):
     def setUp(self):
-        self.w = tempfile.mkdtemp(prefix="t2-a5-")
+        # realpath: on macOS /var is a link to /private/var, and the scripts see the latter.
+        self.w = os.path.realpath(tempfile.mkdtemp(prefix="t2-a5-"))
         self.addCleanup(shutil.rmtree, self.w, True)
         w = self.w
         self.tv = os.path.join(w, "testvm")

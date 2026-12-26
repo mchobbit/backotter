@@ -1,11 +1,12 @@
 #!/bin/bash
 # Install CentOS Stream 10 on a real machine from the BackOtter rescue
 # system, with CentOS's own installer: Anaconda, kexec'd from the rescue
-# system with a kickstart, for BackShot1 (docs/design/centos.md).  NOT
-# REHEARSED YET: written 2026-12-11, nothing run (centos-bootstrap-qemu.sh is
-# the rehearsal).  As root, on the rescue:
+# system with a kickstart, for BackShot1 (docs/design/centos.md).  Its QEMU
+# rehearsal (centos-bootstrap-qemu.sh) installs and boots it (rehearsal 2,
+# 2026-12-12); not run on the A100 yet.  As root, on the rescue:
 #
-#   centos-bootstrap.sh [--dry-run] [--installer-sshd] SERIAL ISO KEYS_DIR HOSTNAME
+#   centos-bootstrap.sh [--dry-run] [--installer-sshd] [--keep-screen-on CONNECTOR[,CONNECTOR]]
+#                       SERIAL ISO KEYS_DIR HOSTNAME
 #
 #   --dry-run         everything up to the kexec load, then the loaded kernel
 #                     unloaded again and nothing booted (BKO-CENTOS-KEXEC-DRY);
@@ -17,7 +18,18 @@
 #                     EMPTY password (lorax's runtime-postinstall) and its
 #                     sshd_config.anaconda lets empty passwords in, so on a
 #                     real machine anyone on its network would be root with
-#                     the drive mounted: never on the Thinkpad
+#                     the drive mounted: never on the A100
+#   --keep-screen-on CONNECTOR[,CONNECTOR]
+#                     for a machine whose picture is lost for good once its
+#                     monitor sleeps (g3): the kernel's display output
+#                     CONNECTOR (HDMI-A-1, as in /sys/class/drm/card*-*)
+#                     driven at 1920x1080 whether or not a monitor is
+#                     detected, no console blanking, in the installer and on
+#                     the new system, and no idle blanking or sleep in GDM
+#                     and GNOME.  Name ONLY the connector the monitor is on:
+#                     a forced connector counts as a monitor, so with two of
+#                     them GNOME spreads over two screens, perhaps with the
+#                     login on the one nobody sees
 #
 #   SERIAL    the one disk to ERASE, by serial number (lsblk -dno SERIAL):
 #             not a USB disk, not the one holding ISO or KEYS_DIR, not the
@@ -67,7 +79,12 @@
 # device, "luks-" + the partition's name, and with --type=plain makes no
 # implicit LVM).  Partition numbers are blivet's choice: the checks find
 # each volume by its mount point.  crypttab "luks-<UUID> UUID=<UUID> none
-# discard" for each; GRUB2 with BLS entries, shim, \EFI\centos\shimx64.efi
+# discard" for each, the root's with x-initrd.attach (Anaconda's storage
+# module) and link-volume-key=@u::%logon:kdump-cryptsetup:vk-<UUID> (the
+# kdump addon's `kdumpctl setup-crypttab`) added; blivet types /'s partition
+# Linux root (x86-64) and /home's Linux /home, the Discoverable Partitions
+# types, so systemd-gpt-auto-generator also opens /home's, as "home", at
+# each boot, racing crypttab's unit (rehearsal 2); GRUB2 with BLS entries, shim, \EFI\centos\shimx64.efi
 # in NVRAM (centos.conf: efi_dir centos), rd.luks.uuid=luks-<UUID> for the
 # volumes the initramfs opens (/ and the swap, resume=), dracut with systemd
 # asking for the passphrase through Plymouth.  Software Selection "Server
@@ -124,7 +141,7 @@
 # kexecs into a loaded kernel) can't start the erase.
 
 set -euo pipefail
-USAGE="usage: centos-bootstrap.sh [--dry-run] [--installer-sshd] SERIAL ISO KEYS_DIR HOSTNAME"
+USAGE="usage: centos-bootstrap.sh [--dry-run] [--installer-sshd] [--keep-screen-on CONNECTOR[,CONNECTOR]] SERIAL ISO KEYS_DIR HOSTNAME (--keep-screen-on: only the connector the monitor is on; with two, GNOME spreads over both, perhaps with the login on the unseen one)"
 ISO_NAME=CentOS-Stream-10-20261207.0-x86_64-dvd1.iso
 ISO_SHA256=108b8940f2dd2fb307237b74da3f27e293714c3a1147f41728fad9f6a334640c
 ISO_BYTES=10988158976
@@ -183,7 +200,30 @@ ssh_key() {
 # carry as it is.
 plain_path() { [[ $1 =~ ^/[A-Za-z0-9._/+-]*$ && $1 != *..* ]]; }
 
-# installer_cmdline DRIVE_UUID ISO_PATH SSHD: the installer's kernel command
+# check_connectors LIST: --keep-screen-on's value: the kernel's connector
+# names, comma-separated, each once (they go on kernel command lines).
+check_connectors() {
+    local c seen=,
+    [[ $1 =~ ^[A-Za-z0-9-]+(,[A-Za-z0-9-]+)*$ ]] || die "--keep-screen-on \"$1\" isn't CONNECTOR[,CONNECTOR] (HDMI-A-1)"
+    for c in ${1//,/ }; do
+        [[ $c =~ ^(HDMI-A|DP|eDP|DVI-D|DVI-I|VGA)-[1-9][0-9]?$ ]] || die "--keep-screen-on: \"$c\" isn't a connector's name (HDMI-A-1, DP-1: ls /sys/class/drm)"
+        [[ $seen != *,$c,* ]] || die "--keep-screen-on names $c twice"
+        seen+=$c,
+    done
+}
+
+# screen_args LIST: the kernel arguments that keep LIST's connectors driven.
+# "e" forces a connector on whatever the detection says
+# (Documentation/fb/modedb.rst); "D" differs from it only on DVI-I and
+# HDMI-B (drm_mode_parse_cmdline_extra in the ISO's kernel).  The mode is
+# named because a connector without EDID offers none above 1024x768.
+screen_args() {
+    local c
+    for c in ${1//,/ }; do printf 'video=%s:1920x1080@60e ' "$c"; done
+    printf 'consoleblank=0\n'
+}
+
+# installer_cmdline DRIVE_UUID ISO_PATH SSHD [CONNECTORS]: the installer's kernel command
 # line (ISO_PATH on the drive, from its root): the DVD's own entry's
 # (inst.stage2=hd:..., quiet), the drive's file system by UUID and the ISO
 # by path, and the kickstart in the initrd; text mode, and no copy of the
@@ -192,11 +232,12 @@ plain_path() { [[ $1 =~ ^/[A-Za-z0-9._/+-]*$ && $1 != *..* ]]; }
 # x86-64).  No inst.repo: the DNF source is then "the installation image
 # mounted by Dracut".  No console=: Anaconda carries the installer's
 # console= over to the new system (anaconda.conf's preserved_arguments), and
-# the Thinkpad's has none.
+# the A100's has none.  CONNECTORS: --keep-screen-on's, or nothing.
 installer_cmdline() {
-    local sshd=
+    local sshd='' screen=''
     [[ ${3:-0} != 1 ]] || sshd=' inst.sshd'
-    printf 'inst.stage2=hd:UUID=%s:%s inst.ks=file:/%s inst.text%s inst.nosave=input_ks quiet\n' "$1" "$2" "$KS_FILE" "$sshd"
+    [[ -z ${4:-} ]] || screen=" $(screen_args "$4")"
+    printf 'inst.stage2=hd:UUID=%s:%s inst.ks=file:/%s inst.text%s inst.nosave=input_ks quiet%s\n' "$1" "$2" "$KS_FILE" "$sshd" "$screen"
 }
 
 # udev_rule SERIAL_SHORT: the rule that keeps dracut's anaconda module from
@@ -208,18 +249,59 @@ udev_rule() {
     printf 'SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", ENV{ID_SERIAL_SHORT}=="%s", ENV{ID_FS_TYPE}=="iso9660", ENV{ID_FS_TYPE}=""\n' "$1"
 }
 
-# kickstart_text SERIAL HOSTNAME KEYS_PATH OUT_PATH SSH_KEY DISK_BYTES SSHD:
+# screen_post: --keep-screen-on's part of the second %post.  GDM's profile
+# (/usr/share/dconf/profile/gdm, gdm's own) reads the gdm database, and
+# everyone's (/etc/dconf/profile/user) the local one.  idle-delay 0 is
+# never; the power plugin dims nothing on mains, but may suspend.
+screen_post() {
+    cat <<'KS'
+# --keep-screen-on: no idle blanking or suspend, at GDM and in GNOME; and
+# the arguments that keep the output driven on the new system's command line.
+grep -qsx 'system-db:gdm' /etc/dconf/profile/gdm /usr/share/dconf/profile/gdm || die "GDM's dconf profile doesn't read the gdm database"
+grep -qx 'system-db:local' /etc/dconf/profile/user || die "dconf's user profile doesn't read the local database"
+for db in gdm local; do
+    install -d -m 755 "/etc/dconf/db/$db.d"
+    cat >"/etc/dconf/db/$db.d/90-backshot1-screen" <<'DCONF'
+# BackShot1: the screen stays on (centos-bootstrap.sh --keep-screen-on)
+[org/gnome/desktop/session]
+idle-delay=uint32 0
+
+[org/gnome/settings-daemon/plugins/power]
+sleep-inactive-ac-type='nothing'
+DCONF
+done
+dconf update
+for db in gdm local; do test -s "/etc/dconf/db/$db" || die "dconf update made no /etc/dconf/db/$db"; done
+restorecon -R /etc/dconf
+entry=$(ls /boot/loader/entries/*"$(rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' kernel | tail -n 1)".conf)
+for a in @SCREENARGS@; do
+    grep '^options[[:space:]]' "$entry" | tr -s '[:space:]' '\n' | grep -xF -- "$a" >/dev/null || die "$entry hasn't $a"
+done
+echo "bko-centos %post: the screen kept on: $(grep '^options' "$entry")"
+KS
+}
+
+# kickstart_text SERIAL HOSTNAME KEYS_PATH OUT_PATH SSH_KEY DISK_BYTES SSHD [CONNECTORS]:
 # the kickstart (KEYS_PATH and OUT_PATH on the drive, from its root;
 # OUT_PATH where the logs and RESULT go; DISK_BYTES the disk's size as this
-# script saw it; SSHD 1 for --installer-sshd's sshpw line).  The storage
+# script saw it; SSHD 1 for --installer-sshd's sshpw line; CONNECTORS
+# --keep-screen-on's, or nothing: then no line of it is there).  The storage
 # lines come from %pre (%include), which reads the passphrase on the drive.
 kickstart_text() {
-    local ks sshpw
+    local ks sshpw screen='' screenks='' screenpost=''
     if [[ ${7:-0} == 1 ]]; then
         sshpw='# The installer'"'"'s sshd (--installer-sshd, the rehearsal only): root'"'"'s key.
 sshpw --username=root --sshkey "@SSHKEY@"'
     else
         sshpw='# No installer sshd (no inst.sshd): its root has an empty password.'
+    fi
+    if [[ -n ${8:-} ]]; then
+        # bootloader --append: Anaconda carries only the last video= of its
+        # own command line over, and no consoleblank=.  It keeps one copy of
+        # an argument it gets both ways.
+        screen=$(screen_args "$8")
+        screenks="bootloader --append=\"$screen\""$'\n'
+        screenpost=$(screen_post)$'\n'
     fi
     ks=$(cat <<'KS'
 # BackOtter centos-bootstrap.sh: CentOS Stream 10 for BackShot1 (docs/design/centos.md).
@@ -237,7 +319,7 @@ network --bootproto=dhcp --device=link --onboot=on --activate --hostname=@HOST@
 rootpw --lock
 user --name=@USERNAME@ --gecos="@USERNAME@" --groups=wheel --lock
 @SSHPW@
-%include @INCLUDE@
+@SCREENKS@%include @INCLUDE@
 
 %packages
 @^@ENVIRONMENT@
@@ -315,7 +397,7 @@ printf '# BackShot1: root by key only (centos-bootstrap.sh)\nPermitRootLogin pro
 restorecon -R /root/.ssh /root/tester-password /etc/ssh
 firewall-offline-cmd --add-service=mdns >/dev/null
 systemctl enable sshd.service avahi-daemon.service
-# What Anaconda made, as BackShot1 needs it: three LUKS volumes (/, /home,
+@SCREENPOST@# What Anaconda made, as BackShot1 needs it: three LUKS volumes (/, /home,
 # swap), each in crypttab; no LVM.
 grep -qx 'SELINUX=enforcing' /etc/selinux/config || die "SELinux isn't enforcing in /etc/selinux/config"
 test "$(grep -cv '^#' /etc/crypttab)" = 3 || die "crypttab hasn't three lines (/, /home and swap)"
@@ -411,6 +493,9 @@ mount -o remount,ro "$d"
 reboot
 KS
 )
+    ks=${ks//@SCREENKS@/"$screenks"}
+    ks=${ks//@SCREENPOST@/"$screenpost"}
+    ks=${ks//@SCREENARGS@/"$screen"}
     ks=${ks//@SERIAL@/$1}
     ks=${ks//@HOST@/$2}
     ks=${ks//@KEYS@/$3}
@@ -480,11 +565,18 @@ PY
 }
 
 # --- Arguments --------------------------------------------------------------------------
-DRY=0 SSHD=0
+DRY=0 SSHD=0 SCREEN=
 while [[ ${1:-} == --* ]]; do
     case $1 in
     --dry-run) DRY=1 ;;
     --installer-sshd) SSHD=1 ;;
+    --keep-screen-on)
+        [[ -z $SCREEN ]] || die "--keep-screen-on twice: one list, please"
+        [[ $# -ge 2 ]] || die "$USAGE"
+        check_connectors "$2"
+        SCREEN=$2
+        shift
+        ;;
     *) die "$1? $USAGE" ;;
     esac
     shift
@@ -597,7 +689,7 @@ echo "image: $(treeinfo release name) $(treeinfo release version) $(treeinfo gen
 cp "$W/iso/images/pxeboot/vmlinuz" "$W/vmlinuz"
 cp "$W/iso/images/pxeboot/initrd.img" "$W/initrd.img"
 umount "$W/iso"
-(umask 077; kickstart_text "$SERIAL" "$HOST" "$KEYS_PATH" "$OUT_PATH" "$SSHKEY" "$DISK_BYTES" "$SSHD" >"$W/$KS_FILE")
+(umask 077; kickstart_text "$SERIAL" "$HOST" "$KEYS_PATH" "$OUT_PATH" "$SSHKEY" "$DISK_BYTES" "$SSHD" "$SCREEN" >"$W/$KS_FILE")
 ! grep -q '@[A-Z_]*@' "$W/$KS_FILE" || die "a placeholder is left in the kickstart"
 ! grep -qaF -f "$KEYS/disk-passphrase" "$W/$KS_FILE" || die "the passphrase is in the kickstart"
 pairs=("$W/$KS_FILE" "$KS_FILE")
@@ -607,8 +699,15 @@ if [[ -n $DRIVE_SERIAL ]]; then
     pairs+=("$W/rule/drive.rules" "$UDEV_RULE")
 fi
 initrd_append "$W/initrd.img" "${pairs[@]}"
-CMDLINE=$(installer_cmdline "$DRIVE_UUID" "$ISO_PATH" "$SSHD")
+CMDLINE=$(installer_cmdline "$DRIVE_UUID" "$ISO_PATH" "$SSHD" "$SCREEN")
 echo "the installer's command line: $CMDLINE"
+if [[ -n $SCREEN ]]; then
+    echo "the screen: $SCREEN kept on, also on the new system ($(screen_args "$SCREEN"))"
+    for c in ${SCREEN//,/ }; do
+        compgen -G "/sys/class/drm/card*-$c" >/dev/null || echo "WARNING: this system has no connector $c (/sys/class/drm): the kernel would ignore it"
+    done
+    [[ $SCREEN != *,* ]] || echo "WARNING: more than one connector: GNOME spreads over all of them, perhaps with the login on an unseen one"
+fi
 echo "the kickstart's storage (from %pre): ignoredisk --only-use=<serial $SERIAL's disk>, clearpart --all, autopart --type=plain --encrypted --luks-version=luks2"
 
 ld=/sys/kernel/security/lockdown

@@ -1,0 +1,40 @@
+#!/bin/sh
+# OG2-PLANT: S2 P8 [bb] (docs/design/ottergrind2.md §10).  og2 prove copies this to
+# JOB/plant/s2-p8-xattr-empty.wrap with rustic-bko's absolute path in place of the slot below (no
+# PATH lookup: it works under `sudo -n sh -c`).  It runs the real rustic-bko; after a restore it
+# removes every empty-valued user.* xattr in the restore's target (rustic's `restore SNAP DEST`,
+# or a `--target DEST`), the planted wrong thing.  Never a change to a fork, its tree or binary.
+@OG2_REAL@ "$@" || exit $?
+restore=0 target="" prev="" last=""
+for a in "$@"; do
+    [ "$a" = restore ] && restore=1
+    [ "$prev" = --target ] && target=$a
+    case $a in --target=*) target=${a#--target=} ;; esac
+    prev=$a last=$a
+done
+[ "$restore" = 1 ] || exit 0
+[ -n "$target" ] || target=$last
+python3 - "$target" <<'PY'
+import json, os, sys
+t = os.path.abspath(sys.argv[1]).rstrip("/")
+db = t + ".og2-fake-xattrs.json"          # og2's unit tests: their stand-in filesystem's xattr table
+if os.path.isfile(db):
+    with open(db) as f:
+        table = json.load(f)
+    for xs in table.values():
+        for n in [n for n, v in xs.items() if n.startswith("user.") and v == ""]:
+            del xs[n]
+    with open(db, "w") as f:
+        json.dump(table, f)
+    sys.exit(0)
+for dp, dns, fns in os.walk(t):
+    for n in ([dp] if dp == t else []) + [os.path.join(dp, x) for x in dns + fns]:
+        try:
+            if os.path.islink(n):
+                continue
+            for a in os.listxattr(n, follow_symlinks=False):
+                if a.startswith("user.") and os.getxattr(n, a, follow_symlinks=False) == b"":
+                    os.removexattr(n, a, follow_symlinks=False)
+        except OSError:
+            pass
+PY

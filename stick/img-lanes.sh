@@ -17,6 +17,10 @@
 # second stick (boot-test.py --other-stick, in TMPDIR): the floor holds as many
 # more copies as run at once, min(2, their number).  With no test image yet,
 # a platform with such modes counts its image as 1.6 GB (the largest, §9).
+# And the floor holds uefi-restore-ram-otherdisk's guest, when img-one.sh's
+# modes for P have it: its backup and the restored disks, about 5 GiB in
+# TMPDIR, held at 5.5 (modetmp; img_round_facts.py's OTHERDISK_TMP_GIB, and
+# ImgTest2's img.py MODE_TMP_GIB, say the same).
 # TMPDIR=/mnt/bko-ram/img-RUN-P is set inside the reservation (its
 # sudo -E drops one given to cmp-run.sh), so a BUILD_VM_MODE=snapshot build's
 # QEMU file is inside what's reserved; the directory's peak, with what a QEMU
@@ -58,22 +62,34 @@ twostick() {
     [[ $1 == linux ]] && v=MODES_linux
     sed -n "s/^$v=\"\(.*\)\".*/\1/p" "$HERE/img-one.sh" | head -n 1 | tr -s ' ' '\n' | grep -c -- '-2stick'
 }
+# modetmp P: the GiB of TMPDIR img-one.sh's boot modes for P need beyond the
+# image's copies: 5.5 with uefi-restore-ram-otherdisk, else 0.
+modetmp() {
+    local v=MODES_other
+    [[ $1 == linux ]] && v=MODES_linux
+    if sed -n "s/^$v=\"\(.*\)\".*/\1/p" "$HERE/img-one.sh" | head -n 1 | tr -s ' ' '\n' | grep -qx -- 'uefi-restore-ram-otherdisk'; then
+        echo 5.5
+    else
+        echo 0
+    fi
+}
 # 1.1 x the last peak + 0.25 GiB, else the default; and at least the test
 # image's size + 0.5 GiB (its copy for the boot tests), plus a copy more for
-# each 2-stick mode that runs at once; rounded up to a tenth.
+# each 2-stick mode that runs at once, plus modetmp's; rounded up to a tenth.
 size() {  # P
-    local k b t n
+    local k b t n x
     k=$(cat "$I/$1/peak-kib" 2>/dev/null)
     t=$(ls "$I/$1"/test/*.img 2>/dev/null | tail -n 1)
     b=$( [[ -n $t ]] && stat -Lc %s -- "$t" 2>/dev/null); [[ $b =~ ^[0-9]+$ ]] || b=0
     n=$(twostick "$1"); [[ $n =~ ^[0-9]+$ ]] || n=0
     ((n > WIDTH)) && n=$WIDTH
     ((n > 0 && b == 0)) && b=1600000000
+    x=$(modetmp "$1")
     if [[ $k =~ ^[0-9]+$ && $k -gt 0 ]]; then
-        awk -v k="$k" -v b="$b" -v n="$n" 'BEGIN { d = 1.1 * k / 1048576 + 0.25; i = (1 + n) * b / 1073741824 + 0.5; if (b > 0 && i > d) d = i
+        awk -v k="$k" -v b="$b" -v n="$n" -v x="$x" 'BEGIN { d = 1.1 * k / 1048576 + 0.25; i = (1 + n) * b / 1073741824 + 0.5 + x; if ((b > 0 || x > 0) && i > d) d = i
             c = int(d * 10); if (c < d * 10) c++; printf "%.1f\n", (c < 10 ? 10 : c) / 10 }'
     else
-        awk -v d="$([[ $1 == linux ]] && echo 1 || echo 6)" -v b="$b" -v n="$n" 'BEGIN { i = (1 + n) * b / 1073741824 + 0.5; if (b > 0 && i > d) d = i
+        awk -v d="$([[ $1 == linux ]] && echo 1 || echo 6)" -v b="$b" -v n="$n" -v x="$x" 'BEGIN { i = (1 + n) * b / 1073741824 + 0.5 + x; if ((b > 0 || x > 0) && i > d) d = i
             c = int(d * 10); if (c < d * 10) c++; printf "%.1f\n", c / 10 }'
     fi
 }
@@ -88,22 +104,26 @@ clean() {
 # (Signals ignored first: a second one must not cut the rm.)
 finish() { trap '' TERM INT HUP; clean; exit "$1"; }
 one() {  # P or P@SHA256 (a refresh)
-    local p=${1%%@*} d t rc rcf env=() me=$BASHPID rf=() bv
+    local p=${1%%@*} d t rc rcf env=() me=$BASHPID rf=() bv lp
     [[ $1 != *@* ]] || rf=(--refresh-from "${1#*@}")
     d=$(size "$p") t=$RAM/img-$RUN-$p
     mountpoint -q "$RAM" || { echo "img-lanes: no RAM disk at $RAM" >&2; return 1; }
     # (No -p, and no rm first: another start of this RUN's directory is never this lane's.)
     mkdir "$t" || { echo "img-lanes: can't make $t: this RUN's $p is running, or was cut short" >&2; return 1; }
     tmp=$t pf=$I/.peak-$p.$$
+    # (find -lname reads a pattern: BKO_LANES_RAM's own [, ], *, ? and \ as they are.)
+    lp=$(printf '%s\n' "$tmp" | sed 's/[][*?\\]/\\&/g')
     for v in S ISO SL BKO_WORK BKO_IMG_DIR BKO_HOLT_BIN BKO_BIN BKO_IMG_COMPRESS BKO_IMG_RETAIN BKO_DIGEST_CACHE \
              BKO_RESCUE_BIN BKO_PLAN_BKO_BIN BKO_PLAN_HOLT_BIN BKO_PLAN_RESCUE_BIN; do [[ -z ${!v:-} ]] || env+=("$v=${!v}"); done
     bv=BKO_PLAN_BUILDER_$p; [[ -z ${!bv:-} ]] || env+=("BKO_PLAN_BUILDER=${!bv}")
     ( set +e; m=0
       while [[ ! -e $pf.done ]] && kill -0 "$me" 2>/dev/null; do
           k=$(du -sxk "$tmp" 2>/dev/null | cut -f1); k=${k:-0}
-          for f in /proc/[0-9]*/fd/*; do
-              [[ $(readlink "$f" 2>/dev/null) == "$tmp/"*" (deleted)" ]] && k=$((k + $(stat -L -c %b "$f" 2>/dev/null || echo 0) / 2))
-          done
+          # The deleted files still open there.  (One find: a readlink for every fd of the
+          # host, thousands on a busy one, took a minute a round.)
+          while read -r f; do
+              k=$((k + $(stat -L -c %b "$f" 2>/dev/null || echo 0) / 2))
+          done < <(find /proc/[0-9]*/fd -maxdepth 1 -lname "$lp/* (deleted)" 2>/dev/null)
           ((k > m)) && { m=$k; echo "$m" >"$pf"; }
           sleep 5
       done ) </dev/null >/dev/null 2>&1 &

@@ -597,10 +597,12 @@ def free_port() -> int:
 
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
 # A passphrase prompt on the serial console: Ubuntu's ZFS keystore's,
-# cryptsetup-initramfs's (debian13-stack), FreeBSD's loader's (GELI) or
-# OpenBSD's boot loader's "Passphrase:" at the start of a line (softraid
+# cryptsetup-initramfs's (debian13-stack), FreeBSD's loader's (GELI: its
+# boot code's "GELI Passphrase for DEVICE", or loader.lua's "GELI
+# Passphrase:" when geom_eli_passphrase_prompt is set, the boot-pool layout's)
+# or OpenBSD's boot loader's "Passphrase:" at the start of a line (softraid
 # CRYPTO), as console-boot.py's.
-PROMPT = re.compile(rb"(?i)(enter passphrase[^\n]*|please unlock disk [^\n]*:\s*|geli passphrase for \S+\s*|(?:^|\n)passphrase:\s*)$")
+PROMPT = re.compile(rb"(?i)(enter passphrase[^\n]*|please unlock disk [^\n]*:\s*|geli passphrase for \S+\s*|geli passphrase:\s*|(?:^|\n)passphrase:\s*)$")
 # Typed with no console output at all for this long: one Enter more.
 NUDGE_S = 30
 # A kernel that stopped in its debugger and waits there for a key: ddb's

@@ -176,4 +176,5 @@ FAMILY = Family(
     content=linux.content,
     grow_only=True,
     tier0="plan",
+    tier1="offline",
 )

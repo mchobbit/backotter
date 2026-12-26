@@ -13,11 +13,10 @@ bs1-adopt adds family S's unlock afterwards. `xubuntu-bootstrap-qemu.sh`
 rehearses the install and BackShot1's adopt and unlock boots in QEMU. Unit
 tests are in `testvm/test2/tests/test_xubuntu_bootstrap.py`.
 
-**Status: the QEMU rehearsal passed first time (2026-12-12, Chopin); no run
-on the A100 yet.** Only the unit tests (51, green on the Mac and on Cinqcent,
-where bash 5 and PyYAML run the bs1-luks and cloud-init cases), `bash -n`,
-shellcheck 0.10.0 (clean) and a read-only reading of the ISO have been
-done. The first rehearsal needs the user's go-ahead.
+**Status (2026-12-12): the QEMU rehearsal passes (run 2, Cinqcent, all
+four boots, UNLOCK=drive); no run on the A100 yet.** The work is on branch
+`os/xubuntu` (docs/os-branches.md). Unit tests: 64, green; `bash -n` and
+shellcheck 0.10.0 clean. See "Rehearsal" below for the runs.
 
 The script follows `kubuntu-bootstrap.sh` (docs/design/kubuntu.md) and keeps
 its disk-serial checks, its KEYS_DIR contract and its BackShot1 additions.
@@ -61,6 +60,12 @@ Two points of the first reading were wrong and are corrected here:
   command line (`rd.luks.uuid=`, `rd.lvm.lv=`) and 70crypt copies crypttab
   into the initrd: systemd-cryptsetup in the initrd opens the volume as
   crypttab's `dm_crypt-0`.
+- **The running kernel.** The installer's chroot runs under the live
+  kernel (casper/vmlinuz, 7.0.0-30-generic), the script's under the rescue's.
+  apt and unattended-upgrades keep the booted kernel's packages from
+  auto-removal, so the script hands them that protection for the live kernel
+  through `APT_CONFIG` (see curthooks). Other `uname -r` readers
+  (ubuntu-drivers' warning, postinst messages) see the rescue's kernel.
 - **`/usr/sbin/update-initramfs` exists** (dracut's wrapper). curtin diverts
   it at the start of curthooks (`dpkg-divert --add --rename --divert
   ...curtin-disabled`, then `#!/bin/true`), puts it back at "final kernel
@@ -121,8 +126,44 @@ under 25 GiB.
 - **curthooks**: update-initramfs diverted; cryptsetup, lvm2, efibootmgr,
   grub-efi-amd64, grub-efi-amd64-signed and shim-signed installed (apt
   removes grub-pc, which conflicts); `apt-get install linux-generic`, and if
-  that brought a newer kernel from the archive, the image's kernels purged
-  (`kernel.remove: existing`); the swap file; curtin's write_files (the
+  that brought a newer kernel from the archive, the image's kernels purged.
+  Verified in the snap's code: subiquity's `models/kernel.py` `render()`
+  gives curtin `kernel: {package: linux-generic, remove: existing}` (a list
+  only on the OEM path, `server/controllers/install.py`); curtin's
+  `commands/curthooks.py` `install_kernel` wraps the install in
+  `distro.ensure_one_kernel` (`distro.py`), which lists the `ii` packages
+  providing `linux-image` before and after and, if the set grew, calls
+  `purge_packages(before)`: `run_apt_command("autopurge",
+  assume_downloaded=True)`, that is `eatmydata apt-get --quiet --assume-yes
+  --option=Dpkg::options::=--force-unsafe-io
+  --option=Dpkg::Options::=--force-confold autopurge
+  linux-image-7.0.0-30-generic` (eatmydata because the target has it), no
+  `apt-get update` first, the environment subiquity's plus
+  `DEBIAN_FRONTEND=noninteractive`, in `util.ChrootableTarget`, which binds
+  /dev with a plain `mount --bind` (no /dev/pts, hence apt's "E: Can not
+  write log (Is /dev/pts mounted?)" there too). apt's resolver then installs
+  `linux-image-unsigned-7.0.0-30-generic` in place of the purged signed
+  image, the other half of `linux-main-modules-zfs-7.0.0-30-generic`'s
+  `Depends: linux-image-7.0.0-30-generic |
+  linux-image-unsigned-7.0.0-30-generic` (dpkg warns "removing anyway"
+  first); `purge` and `remove` plan the same. So the old kernel stays,
+  unsigned, with its modules, zfs modules, headers and tools, and
+  `dpkg-reconfigure` makes its initrd. Checked on 2026-12-12 in two chroots
+  of the ISO's minimal and minimal.standard layers after `apt-get install
+  linux-generic` (7.0.0-48): curtin's command and the script's left the same
+  `dpkg -l 'linux-*7.0.0-30*'` (signed image `un`, the unsigned one, modules,
+  zfs, headers and tools `ii`), also with `uname -r` faked to the live
+  kernel. The installer runs all this under the live kernel (7.0.0-30), which
+  apt (libapt's `GetProtectedKernelsFilter`) and unattended-upgrades keep as
+  the booted one; under the rescue's kernel the 7.0.0-30 packages were
+  auto-removable after the purge, and the installer's unattended-upgrades run
+  removed them (rehearsal 1: `linux-image-unsigned-7.0.0-30-generic` left
+  in `rc`, no 7.0.0-30 in /boot). So every apt in the target reads
+  `APT_CONFIG=/run/bko-live-kernel.conf` (the target's /run, a tmpfs),
+  `APT::NeverAutoRemove` entries `^PATTERN-7\.0\.0-30-generic$` for each
+  `APT::VersionedKernelPackages` pattern, the regex libapt adds for a booted
+  kernel; with it nothing is auto-removable, as under the live kernel. The
+  rehearsal checks that state on the installed system; the swap file; curtin's write_files (the
   machine-id 0444, `/etc/default/keyboard` us/pc105, netplan's
   `00-installer-config.yaml` and cloud-init's networking-off file, both 0600);
   fstab; crypttab; update-initramfs back and `dpkg-reconfigure` of each
@@ -184,10 +225,10 @@ under 25 GiB.
   settle it; `lv_bytes scaled` is ready if it is SCALED.
 - **No recovery key** (UNVERIFIED). curtin adds one only if the UI sends one;
   the UI's recovery-key pages may be for TPM installs only.
-- **cryptsetup's defaults** (UNVERIFIED). luksFormat runs with no options,
-  as curtin does, so the live cryptsetup 2.8.4's compiled-in defaults apply
-  (expected LUKS2, aes-xts-plain64, argon2id); the script prints luksDump's
-  summary. The key comes on stdin (`--key-file=-`) instead of subiquity's
+- **cryptsetup's defaults** (verified in the rehearsal). luksFormat runs
+  with no options, as curtin does, so the live cryptsetup 2.8.4's
+  compiled-in defaults apply: luksDump shows LUKS2, aes-xts-plain64,
+  argon2id. The key comes on stdin (`--key-file=-`) instead of subiquity's
   temp file: the same bytes.
 - **The wipe.** wipefs on each node, then the first 4 MiB and last 1 MiB
   zeroed, and the new partitions' first MiB; curtin's is
@@ -223,14 +264,20 @@ under 25 GiB.
   leaves it too.
 - **OEM machines.** A machine for which `ubuntu-drivers list-oem` names a
   metapackage is refused (see setup_target and OEM above); the installer
-  would install it and maybe the OEM kernel. Whether the A100 matches one is
-  not known until the script runs there.
+  would install it and maybe the OEM kernel. Checked 2026-12-12 against the
+  apt sources list-oem reads: the archive's resolute and resolute-updates
+  indexes (all four components) have one `oem-*-meta`, `oem-qemu-meta`
+  (`meta(dmi:*:pnUBUNTUQEMUTEST:*)`), and the ISO's pool has none. So the
+  A100 (Lenovo IdeaCentre A100, F0J6006UFR, BIOS O6MKT0DA) matches nothing,
+  as long as no new OEM metapackage reaches the archive: recheck the indexes
+  just before the real run.
 - **Online only.** The script refuses to run unless archive.ubuntu.com
   resolves: the installer's offline path (no updates, no language packs
   beyond the pool) is not replayed.
 - **The bootloader id** (UNVERIFIED). `ubuntu`, from GRUB_DISTRIBUTOR (the
-  image's os-release NAME). Whether grub-multi-install also writes
-  `EFI/BOOT/BOOTX64.EFI` was not checked; nothing depends on it.
+  image's os-release NAME). grub-multi-install also writes
+  `EFI/BOOT/BOOTX64.EFI` (seen in the rehearsal's ESP listing); nothing
+  depends on it.
 
 ## BackShot1's unlock: family S
 
@@ -253,7 +300,7 @@ GRUB's command line (`root=/dev/mapper/ubuntu--vg-ubuntu--lv ro quiet
 splash`) has none of the `rd.luks.*` options that would override crypttab.
 No change to bs1-luks or other existing code was needed.
 
-## Rehearsal (QEMU, on a KVM host): PASS
+## Rehearsal (QEMU, on a KVM host): PASS (2026-12-12)
 
 ```
 xubuntu-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]     # PORT 2979 by default
@@ -286,27 +333,90 @@ Secure Boot build with an empty store, 8 GiB of RAM, QEMU's user network
 
 No farm guest builder exists for Xubuntu (none was asked for).
 
-### Rehearsal results (2026-12-12)
+Runs 1 and 2 were on Cinqcent (Chopin's RAM disk was full that day), under
+`cmp-run.sh --reserve 10 12` in /mnt/bko-ram, `DISK_DIR=/bkoscratch/xubuntu-wt`,
+from a copy of `os/xubuntu` in `~/backotter-work/xubuntu-wt`, with the test
+image `backotter-live-linux-dev.20261212.cf9c247-amd64.img`. Their logs and
+fact files are kept in `~/backotter-work/xubuntu-wt/runs/run{1,2}/` there.
 
-- Host Chopin (m@chopin.local), work dir /mnt/bko-ram/xubuntu-wt, disk in
-  /bkoscratch/xubuntu-wt, test image backotter-live-linux-dev.20261209.f5c0310,
-  scheduled run (user approved 2026-12-11), exit 0, final line PASS. About
-  32 min in all: the rescue boot (install plus teardown) about 28 min, the
-  three later boots about 4 min together.
-- rescue: BKO-XUBUNTU-INSTALL-OK, then the teardown checks (nothing mounted,
-  no dm_crypt-0 left, NVRAM entry for shimx64.efi, drive unmounts).
-- xubuntu: booted from NVRAM, passphrase typed, all layout/fstab/crypttab/
-  initrd/user/service checks ok; bs1-adopt run twice, ok. The passphrase is in
-  no file of /etc, /root, /var/log, /boot.
-- xubuntu-drive: nothing typed, UNLOCK=drive.
-- xubuntu-nodrive: passphrase typed after keyfile-timeout's 30 s,
-  UNLOCK=attended.
-- Fixes needed: none (no code changed).
-- UNVERIFIED points settled: none. The rehearsal checks the script against
-  itself and the ISO, not against subiquity's output, so the mirror, LV
-  sizing, recovery key, cryptsetup defaults, netplan, bootloader id and
-  /cdrom items stay open until an attended install's /var/log/installer is
-  seen.
+| run | commit | result |
+| --- | --- | --- |
+| 0 | 25848b09's code (b91b5ca4 records it) | Chopin, a scheduled run (the user approved it on 2026-12-11; the task was cancelled after it had run), test image 20261209.f5c0310: PASS, about 32 min. It ran the code from before b6aaa87d, so its install had the old-kernel removal that run 1 found; its checks didn't look for it |
+| 1 | 25848b09 | PASS, 56 checks; about 28 min, the install 23 min (the root copy 250 s, the postinstall 14 min: language packs and unattended-upgrades). But the facts showed the image's 7.0.0-30 kernel packages gone: see below |
+| 2 | b6aaa87d | PASS, 57 checks (the new old-kernel check included); about 26 min, the install 20.5 min. SSH 21 s after power-on with the drive, nothing typed; 72 s with the passphrase typed after keyfile-timeout |
+
+Run 1's finding: `apt-get install linux-generic` brought 7.0.0-48, and
+curtin's autopurge of 7.0.0-30's signed image installs
+`linux-image-unsigned-7.0.0-30-generic` for the zfs modules' OR dependency,
+as curtin does too (checked in chroots of the ISO's layers). But under the
+rescue stick's kernel apt didn't count 7.0.0-30 as the booted kernel, so
+unattended-upgrades later removed its packages; the installer, running under
+7.0.0-30, keeps them. Fixed in b6aaa87d: every apt in the target reads
+`APT_CONFIG=/run/bko-live-kernel.conf`, which marks the live kernel's
+version as booted, and the xubuntu boot checks the old kernel's package
+state and files in /boot.
+
+Settled by the rehearsal: cryptsetup's defaults (LUKS2, aes-xts-plain64,
+argon2id), `EFI/BOOT/BOOTX64.EFI` written, `ubuntu-drivers list-oem` names
+nothing for a QEMU machine. Still open: the LV sizing policy, a recovery
+key, the mirror, netplan's file, /cdrom (an attended install would settle
+them).
+
+## Real run on x13: PASS (2026-12-19)
+
+BackShot1 on x13 (ThinkPad X13 Gen 1, internal disk serial 214532A60C34,
+the user's OK to erase it for this run), Secure Boot off, from Bigfoot.
+Run record: `~/backotter-work/backshot1-runs/214532A60C34/ubuntu-26.04-20261219-073928`
+and the logs in `~/backotter-work/xubuntu-x13/`.
+
+- **OEM check.** x13's DMI modalias is `pn20T3S40Q00` (ThinkPad X13 Gen 1).
+  The archive's only OEM metapackage that day was `oem-qemu-meta`
+  (`dmi:*:pnUBUNTUQEMUTEST:*`), so none matched; the bootstrap log says
+  "OEM metapackages: none".
+- **Install** (`backshot1 --on x13 bootstrap bs-xubuntu xubuntu-bootstrap.sh
+  --erase-serial 214532A60C34 --input
+  cinqcent:/bkoscratch/rebuild-inputs/xubuntu2604/xubuntu-26.04.1-desktop-amd64.iso
+  --ok BKO-XUBUNTU-INSTALL-OK --limit 90 -- {SERIAL}
+  {INPUT:xubuntu-26.04.1-desktop-amd64.iso} {KEYS} {HOST}`): PASS in 15 min
+  plus the ISO's copy (208 s). LUKS2 argon2id aes-xts-plain64; the VG
+  252765536256 B with 0 free, the LV 235.4G (the LV sizing: the whole VG,
+  the user's choice 2026-12-19); kernels 7.0.0-48 and the unsigned
+  7.0.0-30; NVRAM Boot0005 "Ubuntu".
+- **First boot**: the passphrase typed once on the screen; running, no
+  failed unit, cloud-init disabled. btrfs-progs installed (for the
+  `--reformat /=btrfs` restore), and dracut remade the initrd.
+- **Stage, adopt** (family S): crypttab became `dm_crypt-0
+  UUID=e91244e2-… /backshot1/keys/disk-passphrase:LABEL=bs1-x13
+  luks,keyfile-timeout=30s`, both initrds remade; a second adopt changed
+  nothing; the restart unlocked from the drive in 56 s.
+- **Backup** (phase1): 231,993 files, 14.6 GiB, data check OK.
+- **Restores**, each followed by a boot unlocked from the drive and verify:
+
+  | | restore | result |
+  |---|---|---|
+  | R1 | plain | restore PASS; verify FAIL: `etc/lvm/archive` added |
+  | R2 | `--load-wipes` | the same |
+  | R3 | `--load-wipes --reformat /=btrfs` | the same; / is btrfs, `/swap.img` NOCOW and in use |
+  | R4 | plain, bko-holt from fix/lvm-pv-used (7fef1f55) | PASS, 11 of 11 checks, 0 unexpected |
+
+  PV, VG and LV UUIDs were the source's in every round.
+- **etc/lvm/archive** was a bko-holt fault, older than Xubuntu: load wrote
+  the vgcfgrestore file at the source's seqno, so the VG landed one above
+  it; the restored `/etc/lvm/backup` then mismatched and LVM's first
+  command archived and rewrote it. Earlier LVM rows hid it, their sources
+  already having the directory (bs1-manifest's allowance). The fix,
+  branch fix/lvm-pv-used (approved by the user 2026-12-19, pushed; the Mac
+  merges), restores the VG at the source's seqno, keeps the old behaviour
+  for fitted and thin-pool VGs, and warns at close when the seqno is
+  off. HoltTest1 `lvmfix1` on Cinqcent with it: `ubuntu26-luks` and
+  `rocky10-lvm` PASS, fsmeta 0 differences, judge 0 of 820 and 0 of 615
+  fields (judge.py ignores VG seqno, so only BackShot1 shows the fix).
+- **fwupd.conf.** R4's first verify had one more unexpected item,
+  `etc/fwupd/fwupd.conf` 0644 to 0640, nothing else of it changed: the
+  overdue `fwupd-refresh.timer` (3.5 h after the last boot) started fwupd
+  at boot, and fwupd tightens its config at its start (the file's ctime is
+  that second). bs1-manifest now expects that mode change alone (4273a65d);
+  verify again: PASS.
 
 ## Real run (the A100): not run yet
 
@@ -316,10 +426,10 @@ rescue system (one BackOtter disk plugged in, wired network up) and run, as
 root:
 
 ```
-mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup   # thinkpad.conf's BACKUP_LABEL
+mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-a100 /mnt/bs1-backup   # a100.conf's BACKUP_LABEL
 bash /mnt/bs1-backup/backshot1/xubuntu/xubuntu-bootstrap.sh S7XMNF0Y787118 \
     /mnt/bs1-backup/backshot1/xubuntu/xubuntu-26.04.1-desktop-amd64.iso \
-    /mnt/bs1-backup/backshot1/keys thinkpad
+    /mnt/bs1-backup/backshot1/keys a100
 ```
 
 It ends with `BKO-XUBUNTU-INSTALL-OK`. The first boot asks for the
@@ -329,8 +439,11 @@ S), one reboot with the drive plugged in and nothing typed, and the cycle
 
 ## Open points
 
-- The UNVERIFIED items above: the LV sizing policy, a recovery key,
-  cryptsetup's defaults, the mirror, netplan's file, the bootloader id and
-  BOOTX64, /cdrom. One attended install's
+- The UNVERIFIED items above: a recovery key,
+  the mirror, netplan's file, /cdrom. One attended install's
   `/var/log/installer` (curtin's configs and log) would settle most of them.
-- The QEMU rehearsal is done; the real run on the A100 waits for the user's say-so. Also open: the OEM check (ubuntu-drivers list-oem logic against the A100's DMI) and the LV sizing question (whole VG vs capped at 100 GiB).
+- The real run on the A100, after the user says so (the rehearsal passed
+  2026-12-12; x13 passed 2026-12-19, which meets the gate's hardware run).
+- The bs-xubuntu row needs bko-holt with fix/lvm-pv-used.
+- `xubuntu-bootstrap.sh`'s tester password is random, not the fixed
+  BackShot test password.

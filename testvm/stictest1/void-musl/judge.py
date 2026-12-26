@@ -18,6 +18,7 @@ def load(p):
         else: d[l.split("|", 1)[0]] = l
     return d
 src = load(f"{O}/src.dump")
+if "." not in src: out("harness", "FAIL", "no dump of the source: nothing below was compared")
 KIND = {"caps": "security.capability on btrfs (the guest's own iputils-ping cap_net_raw=p, plus cap ep)",
         "xattr": "user/trusted/security xattrs on btrfs (empty, binary, large; files, dirs, symlinks)",
         "acl": "POSIX ACLs, access + default, on btrfs",
@@ -54,10 +55,15 @@ for k in bad:
     if k not in KIND.values(): out(k, "FAIL", bad[k][0])
 if any(e != 0 for e in dirs.values()): out("Restores exit 0 in all four directions", "FAIL", dirsdesc)
 else: out("Restores exit 0 in all four directions", "PASS", dirsdesc)
-ov = re.findall(r"^OVER (\w+) (\d+) (\d+)$", inner, re.M)
-okov = ov and all(e == "0" and n == "0" for _, e, n in ov) and len(ov) == 4
+ov = re.findall(r"^OVER (\w+) (\d+) \d+$", inner, re.M)
+# (From the dumps: the guest's own count, the line's last number, has no path that's gone.)
+ovd = {}
+for d, e in ov:
+    dd = load(f"{O}/{d}-over.dump") if os.path.exists(f"{O}/{d}-over.dump") else {}
+    ovd[d] = sorted(p for p in set(src) | set(dd) if src.get(p) != dd.get(p))
+okov = ov and all(e == "0" and not ovd[d] for d, e in ov) and len(ov) == 4
 out("Restore over an existing tree with immutable/append-only files (Linux, btrfs + ext4)", "PASS" if okov else "FAIL",
-    "; ".join(f"{d} exit {e}, {n} lines differ" for d, e, n in ov) or "did not run")
+    "; ".join(f"{d} exit {e}, {len(ovd[d])} paths differ{': ' + str(ovd[d][:3]) if ovd[d] else ''}" for d, e in ov) or "did not run")
 out("Birth times", "LIMIT", "btrfs/ext4 keep them but Linux can't set them (BACKOTTER.md)")
 out("Project IDs", "LIMIT", "btrfs has no project IDs; the guest's ext4 has no project feature")
 out("SELinux labels / NFSv4 ACLs / BSD flags", "LIMIT", "not on Void (LSMs lockdown,capability,landlock,yama) or Linux btrfs/ext4")

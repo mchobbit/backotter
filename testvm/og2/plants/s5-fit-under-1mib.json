@@ -1,0 +1,17 @@
+{
+ "kind": "patch",
+ "harness": "S5",
+ "target": "layout.outside-rules",
+ "budget_slot_min": 20,
+ "params": {
+  "breaks": [
+   "nofit"
+  ]
+ },
+ "expect": {
+  "kind": "layout",
+  "tier": 0,
+  "check": "accepted:nofit:under-1mib"
+ },
+ "note": "\u00a710 S5 outside the rules: load/fit.rs data_fits passes data that exceeds its target by under 1 MiB; the rule-breaking set's nofit under-1mib cases are 4 KiB to 1 MiB short, so load plans one (exit 0), confirmed by the plan's own mkfs size. Local proof: tests/test_og2_layouts_cargo.py (OG2_CARGO=1)."
+}

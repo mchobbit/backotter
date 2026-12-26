@@ -148,6 +148,34 @@ fn check_says_what_is_wrong() {
     );
 }
 
+/// An argument that isn't UTF-8 may be the words: it isn't shown.
+#[test]
+fn an_argument_that_isnt_utf8_isnt_echoed() {
+    use std::os::unix::ffi::OsStrExt;
+    let o = Command::new(env!("CARGO_BIN_EXE_bko-recovery-words"))
+        .args(["check", "abandon"])
+        .arg(std::ffi::OsStr::from_bytes(b"ability\xfc"))
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(err(&o).starts_with("bko-recovery-words: an argument isn't UTF-8 text\n"));
+    assert!(!err(&o).contains("ability"), "{}", err(&o));
+}
+
+/// A key nobody got to read isn't a new key.
+#[test]
+fn words_that_cant_be_printed_exit_1() {
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    drop(theirs);
+    let o = Command::new(env!("CARGO_BIN_EXE_bko-recovery-words"))
+        .arg("new")
+        .stdout(std::os::fd::OwnedFd::from(ours))
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(err(&o).starts_with("bko-recovery-words: standard output: "), "{}", err(&o));
+}
+
 #[test]
 fn arguments() {
     for a in [

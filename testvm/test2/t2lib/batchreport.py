@@ -6,7 +6,7 @@ summary_rows(entries, ledger_rows) -> [row]: one row per cell, plus one per entr
 (cell "-").  ENTRIES are plain dicts (batchout.entry_facts builds them):
     id, kind, status, exit         the entry, and how it ended (state.json)
     match                          a regex (fullmatch) the ledger rows' `run` field takes
-    plan                           [{cell, status, reasons}]: the cells its run(s) planned
+    plan                           [{cell, status, reasons, shown}]: the cells its run(s) planned
                                    (status due, to-class; the rest are ignored)
     tool                           [{cell, verdict, host, wall_s, reason, log, attempt}]: the
                                    tool's own record (ht1's done rows, drive.py's results.tsv)
@@ -17,8 +17,9 @@ decisive_cells: the newest valid PASS, FAIL or FLAKY-FAIL row of kind run or car
 when there is none, the newest run row, a HARNESS or LOST one, or a PASS that doesn't count,
 INVALID), re-classed by a later kind-class row of that cell; else from the tool's record; else a
 planned cell with no row is NOT-RUN when a run-wide stop rule fired first (the entry's
-`stops`), LOST (class lost) when the entry ran to its end, NOT-RUN when it did not, and a
-to-class cell is TO-CLASS (class to-class).
+`stops`), LOST (class lost) when the entry ran to its end, NOT-RUN when it did not.  A FAIL
+for new log lines alone (report.shown) is TO-CLASS, class to-class, never counted as a FAIL; so
+is a cell the plan had as to-class, unless its `shown` there says FAIL.
 
 diff(rows, prev) sets `since`: new, known (the baseline had the cell failing with the same
 reason head, its first HEAD_N characters), fixed (the baseline failed, this passes) or same.
@@ -26,6 +27,8 @@ reason head, its first HEAD_N characters), fixed (the baseline failed, this pass
 
 import json
 import re
+
+from . import report as runreport     # (report is this module's own function)
 
 HEADER = ("entry", "cell", "verdict", "class", "since", "host", "attempt", "gm", "wall_s", "run", "row", "log",
           "reason")
@@ -38,6 +41,8 @@ RUN_KINDS = ("run",)
 DECISIVE = ("PASS", "FAIL", "FLAKY-FAIL")  # bko.DECISIVE: what decides a cell (HARNESS and LOST never do)
 ENDED = ("PASS", "FAIL", "UNKNOWN")        # an entry that ran to its end: a cell left with no row is LOST
 FAILING_CLASSES = ("fail", "harness", "lost", "to-class")
+VERDICT_ORDER = ("PASS", "FAIL", "FLAKY-FAIL", "HARNESS", "LOST", "TO-CLASS")   # the counts lines' (the rest after)
+CLASS_ORDER = ("pass", "fail", "harness", "lost", "to-class", "known-flake")
 SINCE = ("new", "known", "fixed", "same")
 
 
@@ -87,7 +92,8 @@ def _decisive(rows):
     """The decisive row of one cell's rows, re-classed by a later class row: the newest valid
     PASS, FAIL or FLAKY-FAIL row of kind run or carried (bko.decisive_cells, run.outcome_exit);
     only when there is none, the newest run row (HARNESS, LOST, or an invalid one: a PASS that
-    doesn't count shows as INVALID, class -)."""
+    doesn't count shows as INVALID, class -).  A FAIL for new log lines alone (report.shown), and no
+    class row since, is TO-CLASS, class to-class."""
     newest = (lambda r: (r.get("t") or "", r.get("id") or ""))   # noqa: E731
     dec = [r for r in rows if r.get("kind") in RUN_KINDS + ("carried",) and r.get("verdict") in DECISIVE
            and r.get("valid") is True]
@@ -108,6 +114,8 @@ def _decisive(rows):
         d["id"] = c.get("id") or d.get("id")
         if c.get("fails"):
             d["fails"] = c["fails"]
+    if runreport.shown(d) == runreport.TO_CLASS:
+        d["verdict"], d["class"] = runreport.TO_CLASS, "to-class"
     return d
 
 
@@ -162,8 +170,9 @@ def entry_rows(e, ledger_rows):
             out[-1]["_logs"] = t.get("log")
             continue
         p = plan.get(c) or {}
-        if p.get("status") == "to-class":
-            out.append(_out(eid, c, "TO-CLASS", "to-class", run=e.get("run"),
+        if p.get("status") == "to-class":      # (`shown`: report.shown calls the row it waits on FAIL)
+            v = p.get("shown") or runreport.TO_CLASS
+            out.append(_out(eid, c, v, "to-class" if v == runreport.TO_CLASS else tool_class(v), run=e.get("run"),
                             reason="; ".join(p.get("reasons") or []) or "a new log line to class by hand"))
         elif e.get("stops"):
             out.append(_out(eid, c, "NOT-RUN", "-", run=e.get("run"), reason=f"stopped: {e['stops'][0]}"))
@@ -257,7 +266,10 @@ def parse_tsv(text):
 def groups(rows):
     """The failing cells grouped by (class, reason head), biggest first, then new before known:
     [{class, head, count, cells, hosts, since, entries, rep}] (rep: the representative cell, the
-    first new one)."""
+    first new one).  The classes in this order: fail, harness, lost, the others, and to-class last:
+    each number of new lines makes a group of its own, so a guest round's 60 would fill the screen
+    before the first harness one.  Of the fail groups, one whose cells were only planned
+    (planned_only) comes after those that ran."""
     g = {}
     for r in rows:
         if passing(r):
@@ -277,9 +289,16 @@ def groups(rows):
             x["rows"].append(r["row"])
         if x["rep"] is None or (r.get("since") == "new" and x["rep"].get("since") != "new"):
             x["rep"] = {"entry": r["entry"], "cell": r["cell"], "since": r.get("since"), "log": r.get("log")}
-    order = {"fail": 0, "to-class": 1, "harness": 2, "lost": 3}
-    return sorted(g.values(), key=lambda x: (order.get(x["class"], 4), "new" not in x["since"], -x["count"],
+    order = {"fail": 0, "harness": 1, "lost": 2, "to-class": 4}
+    return sorted(g.values(), key=lambda x: (order.get(x["class"], 3), "new" not in x["since"], planned_only(x), -x["count"],
                                              x["head"]))
+
+
+def planned_only(g):
+    """Whether G is a fail group whose cells were planned and not run, so there is no row and no log
+    of them: each waits to be classed since an earlier run, and that run's row is one that the reports
+    call FAIL, not TO-CLASS (entry_rows, the plan's `shown`)."""
+    return g["class"] == "fail" and not g["hosts"]
 
 
 def counts(rows, key):
@@ -334,12 +353,12 @@ def render(rep, cap=REPORT_MAX, groups_cap=GROUPS_MAX):
          f"exit {m.get('exit') if m.get('exit') is not None else '-'}  prev {rep.get('prev') or 'none'}"]
     L.append(f"{'entry':<40} {'status':<10} {'exit':>4} {'wall':>6}  cells")
     for e in rep["entries"]:
-        cells = _counts_line(e.get("cells") or {}, ("PASS", "FAIL", "FLAKY-FAIL", "HARNESS", "LOST"))
+        cells = _counts_line(e.get("cells") or {}, VERDICT_ORDER)
         L.append(f"{e['id'][:40]:<40} {e.get('status') or '-':<10} {str(e.get('exit') if e.get('exit') is not None else '-'):>4} "
                  f"{fmt_hm(e.get('wall_s')):>6}  {cells if e.get('cells') else '-'}"
                  + (f"  ({cut(e['note'], 70)})" if e.get("note") else ""))
-    L.append("verdicts  " + _counts_line(rep["verdicts"], ("PASS", "FAIL", "FLAKY-FAIL", "HARNESS", "LOST")))
-    L.append("classes   " + _counts_line(rep["classes"], ("pass", "fail", "harness", "lost", "known-flake")))
+    L.append("verdicts  " + _counts_line(rep["verdicts"], VERDICT_ORDER))
+    L.append("classes   " + _counts_line(rep["classes"], CLASS_ORDER))
     for x in m.get("stops") or []:
         L.append(f"stop      {cut(x, 110)}")
     for eid in rep.get("not_finished") or []:
@@ -379,33 +398,41 @@ def render_analyse(rep, procedure, bid):
     PROCEDURE), with the batch id filled in for each <BATCH> and the logs to read named."""
     gs = rep["groups"]
     new_fail = [g for g in gs if g["class"] == "fail" and "new" in g["since"]]
+    ran = [g for g in new_fail if not planned_only(g)]
+    waiting = [c for g in new_fail if planned_only(g) for c in g["cells"]]
     farm = [g for g in gs if g["class"] in ("harness", "lost")]
     L = [f"# Analysing batch {bid}", "",
          f"Read this file first; then `t2 batch report {bid}` (one screen).  The procedure is below, "
          "and these are this batch's own numbers.", "",
          f"- file `{rep['meta'].get('file')}`, hosts {' '.join(rep['meta'].get('hosts') or [])}, "
          f"exit {rep['meta'].get('exit')}, wall {fmt_hm(rep['meta'].get('wall_s'))}, baseline {rep.get('prev') or 'none'}",
-         "- verdicts: " + _counts_line(rep["verdicts"], ("PASS", "FAIL", "FLAKY-FAIL", "HARNESS", "LOST")),
-         "- classes: " + _counts_line(rep["classes"], ("pass", "fail", "harness", "lost", "known-flake")),
+         "- verdicts: " + _counts_line(rep["verdicts"], VERDICT_ORDER),
+         "- classes: " + _counts_line(rep["classes"], CLASS_ORDER),
          f"- diff: new {rep['diff']['new']}, fixed {rep['diff']['fixed']}, known {rep['diff']['known']}",
          f"- failing groups: {len(gs)}; new `fail` groups: {len(new_fail)}; farm (`harness`, `lost`) groups: {len(farm)}"]
     if rep.get("not_finished"):
         L.append("- entries that did not finish: " + ", ".join(f"`{x}`" for x in rep["not_finished"]))
     L += ["", "## The logs to read (step 2)", ""]
-    if not new_fail:
-        L.append("None: no new `fail` group.  Steps 3 and 4 still apply.")
-    for g in new_fail[:LOG_GROUPS]:
+    if not ran:
+        L.append("None: no new `fail` group" + (" that ran" if waiting else "") + ".  Steps 3 and 4 still apply.")
+    for g in ran[:LOG_GROUPS]:
         rep_ = g.get("rep") or {}
         L.append(f"- `t2 batch log {bid} {rep_.get('entry')}:{rep_.get('cell')} --tail 200`: "
                  f"{g['count']} cell(s), {cut(g['head'], 60) or '(no reason)'}")
-    if len(new_fail) > LOG_GROUPS:
-        L.append(f"- and {len(new_fail) - LOG_GROUPS} more new `fail` groups: report the biggest ten, say there are more")
+    if len(ran) > LOG_GROUPS:
+        L.append(f"- and {len(ran) - LOG_GROUPS} more new `fail` groups: report the biggest ten, say there are more")
+    if waiting:
+        # (three rows: a guest gets that many attempts in a run, and the last may have nothing but new log lines left)
+        L.append(f"- no log for {_names(waiting)}: planned, not run.  Each failed in an earlier run and waits to be "
+                 "classed: `t2 ledger show --cell CELL --last 3 --json | jq -c '[.run, .attempt, .fails]'` says what failed, "
+                 "the newest row last.  Where that one is attempt 2 or 3 and has only `logs:`, what failed is in an earlier "
+                 "attempt of the same run")
     # §7.1 step 3: a farm group's log only when three or more cells share its reason head, or
     # when the farm cells outnumber the fail cells; §7.2: the ten logs are shared with step 2's.
     fail_cells = sum(g["count"] for g in gs if g["class"] == "fail")
     farm_cells = sum(g["count"] for g in farm)
     farm_logs = [g for g in farm if g["count"] >= 3 or farm_cells > fail_cells]
-    room = max(0, LOG_GROUPS - min(len(new_fail), LOG_GROUPS))
+    room = max(0, LOG_GROUPS - min(len(ran), LOG_GROUPS))
     for g in farm_logs[:room]:
         rep_ = g.get("rep") or {}
         L.append(f"- (farm, {g['count']} cell(s) share it) `t2 batch log {bid} {rep_.get('entry')}:{rep_.get('cell')} "

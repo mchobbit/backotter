@@ -10,6 +10,10 @@
 #
 # and of svc:/application/backotter/console-release (below).
 #
+# The window size is left to the console, bko-rescue's launcher, which sets
+# 80x24 where the line says 0x0, as COM1 does (docs/design/rescue-tui.md,
+# RT13).
+#
 # The terminal is the instance's ttymon/device.  setpgrp makes the shell a
 # session leader without a controlling terminal, and its first open of the
 # terminal then makes that its controlling terminal (as kayak's

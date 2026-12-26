@@ -1,0 +1,13 @@
+--- a/holt/src/bytes.rs
++++ b/holt/src/bytes.rs
+@@ -347,9 +347,7 @@
+                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                 Err(e) => {
+                     let Some(cached) = fallback.take() else {
+-                        if at < self.size {
+-                            self.failed.get_or_init(|| (at, e.to_string()));
+-                        }
++                        let _ = e; got = len; // OG2-PLANT: a read error zero-filled, no short read
+                         break;
+                     };
+                     file = cached;

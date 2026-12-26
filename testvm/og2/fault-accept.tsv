@@ -1,0 +1,18 @@
+# OtterGrind2 S4b rule 1 (docs/design/ottergrind2.md §4.4): the exact upstream messages an interrupted
+# restic-bko or rustic-bko run may leave in a later `check --read-data`'s output, each with its doc
+# link.  Nothing else: a line here makes a check that prints it pass rule 1, so a row must be a
+# message the tool documents as harmless after an interrupted run, never one about lost or damaged data.
+# Read by og2lib/bbtool.py (load_accept, check_verdict); copied into every S4b fork item's files/.
+#
+# Columns (tab-separated): tool (restic, rustic or *), operation (check or *), the message, its doc.
+# A message is matched against a whole output line (leading and trailing blanks, a log level such as
+# [WARN] and a leading timestamp stripped); {n} stands for digits, {id} for 8-64 hex digits, {path}
+# for one non-blank word, {any} for anything.  OG2-8 wrote these from the tools' documentation and
+# sources; the farm proofs (§16 OG2-8, `bbfault.py exit-probe` and the kill cases) confirm each line
+# against a real interrupted run before OG2-13 counts a S4b plant.
+restic	check	{n} additional files were found in the repo, which likely contain duplicate data.	https://restic.readthedocs.io/en/stable/045_working_with_repos.html#checking-integrity-and-consistency
+restic	check	This is non-critical, you can run `restic prune` to correct this.	https://restic.readthedocs.io/en/stable/045_working_with_repos.html#checking-integrity-and-consistency
+restic	check	pack {id}: not referenced in any index	https://restic.readthedocs.io/en/stable/077_troubleshooting.html
+restic	*	the `unlock` command can be used to remove stale locks	https://restic.readthedocs.io/en/stable/100_references.html#locks
+rustic	check	{n} pack(s) not referenced in index. Can be a parallel backup job. To repair: 'rustic repair index'.	https://rustic.cli.rs/docs/commands/misc/check.html
+rustic	check	pack {id} not referenced in index. Can be a parallel backup job. To repair: 'rustic repair index'.	https://rustic.cli.rs/docs/commands/misc/check.html

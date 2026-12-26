@@ -13,27 +13,51 @@
 //! administrator: `--through mount`, restore by hand, then `--only boot`.
 
 pub mod abroot;
+#[cfg(test)]
+mod again;
+pub(crate) mod anew;
+pub(crate) mod apart;
+pub mod archcap;
 pub mod archprofile;
 pub mod atimesback;
+pub mod biosboot;
+pub(crate) mod bootarea;
 pub mod codes;
 pub mod easyos;
 pub mod commands;
+pub(crate) mod covered;
+pub mod deepin;
+pub mod dmcrypt;
 pub mod efidedupe;
+pub(crate) mod elsewhere;
 pub mod espdir;
 pub mod exec;
 pub mod fatset;
 pub mod fit;
+pub mod gentoo_bls;
 pub mod gnomeos;
+pub mod grubmeta;
 pub mod grubprefix;
 pub mod jsonout;
 pub mod kdelinux;
 pub mod kernelfs;
+pub(crate) mod kept;
+pub mod keptwipe;
+pub(crate) mod landing;
 pub mod layout;
+pub(crate) mod left_out;
 pub mod logcopy;
 pub mod luks1digest;
+pub(crate) mod lukskeys;
+pub(crate) mod luksunread;
+pub mod mkinitfs;
 pub mod mkinitrd_rh;
+pub(crate) mod misread;
+pub mod mocaccino;
+pub mod nitrux;
 pub mod open;
 pub mod ostree;
+pub mod peppermint;
 pub mod plan;
 pub mod puppy;
 pub mod qubes;
@@ -44,23 +68,33 @@ pub mod reformat;
 pub mod release;
 pub mod rewrite;
 pub mod rootmeta;
+pub(crate) mod seeds;
 pub mod settle;
 pub mod shared;
+pub(crate) mod shtools;
 pub mod sizes;
 pub mod snapcore;
+pub(crate) mod snapid;
 pub mod status;
 pub mod steamos;
 pub mod target;
 pub mod tinyhat;
 pub mod transactional;
+pub mod treestate;
+pub(crate) mod trial;
 pub mod truenas;
+pub mod ugrd;
 pub mod umounttree;
 pub mod unflag;
+pub(crate) mod unbacked;
+pub(crate) mod unlisted;
+pub(crate) mod unmakeable;
 pub(crate) mod unrecognised;
 pub mod writetable;
 pub mod zfs_be;
 pub mod zfsbootmenu;
 pub mod zfsmount;
+pub mod zimaos;
 
 use crate::sys::{FakeRunner, Sys};
 
@@ -95,6 +129,13 @@ pub const EXIT_PLAN_PROBLEMS: u8 = 4;
 /// Under --json only: a writing run stopped on request (SIGTERM, SIGHUP or
 /// SIGINT, J7).
 pub const EXIT_STOPPED: u8 = 5;
+/// A writing run that stopped after the partition stage because this
+/// system sees a new table's partitions only once restarted (Haiku): the
+/// `restart_needed` event says so; after the restart the same run goes on
+/// from its next stage (RT14).
+pub const EXIT_RESTART: u8 = 6;
+/// bko-holt panicked: Rust's own status for it.
+pub const EXIT_PANIC: u8 = 101;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Stage {
@@ -156,6 +197,11 @@ impl Stage {
         Self::ALL.into_iter().find(|st| st.name() == s)
     }
 
+    /// Whether it makes what the restore goes into, over what is there.
+    pub(crate) fn makes(self) -> bool {
+        matches!(self, Self::Partition | Self::Assemble | Self::Format)
+    }
+
     pub fn writes(self) -> bool {
         Self::WRITING.contains(&self)
     }
@@ -204,10 +250,27 @@ pub struct Options {
     pub no_nvram: bool,
     pub removable: bool,
     /// restore: the archiver's repository; without it, restore is by hand.
+    /// With `repo_file`, `repofile::STANDS_FOR`: a repository, its address
+    /// not here.
     pub repo: Option<String>,
+    /// --repo-file FILE: the file that holds a rest-server repository's
+    /// address, its login included (crate::repofile): only the path is
+    /// ever in an argument, a plan or a log.
+    pub repo_file: Option<String>,
     pub password_file: Option<String>,
+    /// --ssh-key FILE: the private key that logs in to an sftp repository's
+    /// server (crate::sftp): opendal's `OPENDAL_KEY`, the file left where
+    /// it is.
+    pub ssh_key: Option<String>,
     pub snapshot: String,
     pub archiver: String,
+    /// --archiver-threads N (else `BKO_ARCHIVER_THREADS`, `cap_from_env`):
+    /// every archiver step runs on at most N CPUs (archcap.rs).  None: no
+    /// cap.
+    pub archiver_threads: Option<u32>,
+    /// Whether --archiver-threads was given (0 included): then
+    /// `cap_from_env` leaves `archiver_threads` as it is.
+    pub archiver_threads_given: bool,
     /// --btrfs-snapshots copy: btrfs snapshots restored as full copies, as
     /// before shared snapshots (docs/design/btrfs-snapshots.md).
     pub btrfs_copy: bool,
@@ -216,13 +279,26 @@ pub struct Options {
     /// (layout.rs `only_pools`).  Empty: every pool.
     pub pools: Vec<String>,
     /// --accept-empty VG/LV|DEV: an LV whose content the dump couldn't read
-    /// (inactive then) may come back empty (load/rawvol.rs), or a mounted
-    /// device with nothing recognised on it may be left empty and unmounted
-    /// (load/unrecognised.rs).
+    /// (inactive then), or a raw volume whose image the backup hasn't and
+    /// that load makes nothing on, may come back empty (load/rawvol.rs), or
+    /// a mounted device with nothing recognised on it may be left empty and unmounted
+    /// (load/unrecognised.rs), or a filesystem mounted nowhere at the dump,
+    /// or only in part, or hidden, or outside an own tree, whose only copy a target holds, or
+    /// may hold, may be made anew, empty (load/unbacked.rs
+    /// `only_copy_problems`), or a stale same-named ZFS pool's device a
+    /// target holds may be erased (`stale_pool_problems`),
+    /// or a boot area the dump holds no copy of may come back without it
+    /// (load/bootarea.rs), or a target (`/dev/vdb`) though something isn't
+    /// in the backup (load/left_out.rs).
     pub accept_empty: Vec<String>,
-    /// --leave-out-disk SRC: source disks (kernel names) that get no target
-    /// and aren't made, whose files aren't in the backup (`SteamOS`;
-    /// layout.rs `leave_out_disks`).
+    /// --accept-luks-defaults DEV: a LUKS2 container whose header metadata
+    /// the dump couldn't read (`json_error`) may be made anew with
+    /// cryptsetup's defaults (commands.rs `luks`; `luks_unread`).
+    pub accept_luks_defaults: Vec<String>,
+    /// --leave-out-disk SRC: source disks (as the layout names them) that get
+    /// no target and aren't made, whose files aren't in the backup
+    /// (`SteamOS`, and the other systems whose backup is their own tree,
+    /// unbacked.rs `own_tree`; layout.rs `leave_out_disks`).
     pub leave_out: Vec<String>,
     /// --only-disk DISK: the disks attached here load may use; every other
     /// disk here is a bystander.  As given until `run` resolves every form
@@ -255,6 +331,9 @@ pub struct Options {
     /// Not an argument: what the snapshot holds of the raw images, once the
     /// checks listed it (load/rawlist.rs).
     pub raw_images: Option<rawlist::Listing>,
+    /// Not an argument: the ID `snapshot`'s word has, once the archiver was
+    /// asked (load/snapid.rs).
+    pub snapshot_id: snapid::Asked,
 }
 
 impl Options {
@@ -276,12 +355,17 @@ impl Options {
             no_nvram: false,
             removable: false,
             repo: None,
+            repo_file: None,
             password_file: None,
+            ssh_key: None,
             snapshot: DEFAULT_SNAPSHOT.to_string(),
             archiver: DEFAULT_ARCHIVER.to_string(),
+            archiver_threads: None,
+            archiver_threads_given: false,
             btrfs_copy: false,
             pools: vec![],
             accept_empty: vec![],
+            accept_luks_defaults: vec![],
             leave_out: vec![],
             only_disks: vec![],
             exclude_disks: vec![],
@@ -293,6 +377,7 @@ impl Options {
             expect_plan: None,
             argv: vec![],
             raw_images: None,
+            snapshot_id: snapid::Asked::default(),
         }
     }
 
@@ -362,12 +447,16 @@ pub const USAGE: &str =
                      [--target DIR] [--new-uuids] [--key-file NAME=FILE]...
                      [--wipe-secret FILE]...
                      [--reformat MOUNT=TYPE]... [--accept-empty VG/LV|DEV]...
+                     [--accept-luks-defaults DEV]...
                      [--no-nvram] [--removable] [--pools NAME[,NAME]]
                      [--luks-header-dir DIR] [--new-machine]
                      [--leave-out-disk SRC]... [--no-inactive-bes]
                      [--only-disk DISK]... [--exclude-disk DISK]...
-                     [--repo REPO [--password-file FILE] [--snapshot ID]
-                      [--archiver PROGRAM]] [--btrfs-snapshots shared|copy]
+                     [--repo REPO|--repo-file FILE
+                      [--password-file FILE] [--ssh-key FILE] [--snapshot ID]
+                      [--archiver PROGRAM]
+                      [--archiver-threads N]]
+                     [--btrfs-snapshots shared|copy]
                      [--json [--expect-plan SHA256]]
 
 Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
@@ -417,16 +506,60 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     lines).  Linux layouts only; plan says what changes
   --accept-empty VG/LV
                     an LV that wasn't active when the dump was made, so that
-                    nothing read its content, comes back empty rather than
+                    nothing read its content, or a raw volume whose image
+                    isn't in the backup (--repo), comes back empty rather than
                     being a problem: a thin LV with nothing in it, a linear
                     or striped one with its old signatures cleared, a thin
                     snapshot as an empty thin LV of its own; plan says which.
-                    An LV whose content was read can't be named, but for:
+                    Not a raw volume that load makes something on (a LUKS
+                    container, LVM, md, ZFS or a btrfs over other devices
+                    too): the source must be dumped and backed up again.
+                    An LV whose content the backup has can't be named, but for:
   --accept-empty DEV
                     a partition, volume or disk (sda3, sd0d, vg/data) that
                     the system mounts and that bko-holt recognised nothing on
                     (GEFS, ReiserFS) gets no filesystem and isn't mounted,
-                    rather than being a problem.  Not /
+                    rather than being a problem.  Not /.  Or a filesystem
+                    mounted nowhere when the dump was made, or only in part
+                    (a bind of a directory), or hidden by another mount, or a
+                    partition of your own beside those of KDE Linux, Tiny Hat
+                    or Ubuntu Core (or a LUKS container, LV or md array
+                    there), so not in the backup,
+                    whose only copy a target holds now (the source's own
+                    disk): made anew, without those files, rather than being
+                    a problem.  Such a partition of your own of a type that
+                    load can't make (UFS) is left empty, on any target.  Or
+                    the seed device a btrfs is built on: it comes back empty,
+                    and all the files go to the btrfs's own device.  Or
+                    a device of an exported ZFS pool with an
+                    imported pool's name but another GUID (not in the
+                    backup) whose label a target this run wipes holds now:
+                    erased with the rest, rather than being a problem.  Or a
+                    boot area the dump holds no copy of, as it couldn't be
+                    read or was too big (an unmounted EFI partition, a boot
+                    partition; a whole disk for the code in or after its
+                    MBR): comes back without it, and plan says what is left
+                    to do.  Or a device of a ZFS pool that wasn't imported
+                    when the dump was made: that pool isn't made again,
+                    rather than being a problem.  Or a target (/dev/vdb)
+                    that isn't blank, where the backup names something that
+                    bko-backup left out of it: erased, rather than being a
+                    problem
+  --accept-luks-defaults DEV
+                    a LUKS2 container (sda3, or an LV as VG/LV) whose
+                    header metadata the dump couldn't read is made with
+                    cryptsetup's defaults, rather than being a problem: the
+                    source's cipher, key size, keyslot cost, tokens and
+                    persistent options (such as allow-discards) aren't
+                    known, so they don't come back; its UUID, label and
+                    subsystem do, and its data offset and sector size,
+                    worked out from the opened container (refused where the
+                    dump doesn't show them, and on Ubuntu Core and GNOME OS,
+                    whose TPM and recovery keys open only the source's
+                    volume key).  Not needed where the dump kept
+                    the header, unless its file can't be read either: then
+                    the header isn't written back.  Give every stage the
+                    same
   --key-file NAME=FILE
                     a LUKS container's (crypttab name; for a kept header its
                     LUKS label too, ubuntu-data-enc) or ZFS encryption
@@ -470,12 +603,17 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     layout's other pools and the disks they're on are left
                     untouched, and a target holding one is refused
   --leave-out-disk SRC
-                    SteamOS: the source disk SRC (a disk in the layout, not
-                    one attached here), which isn't the system's (a Steam
-                    Deck's SD card) and whose files aren't in the backup,
-                    gets no target and isn't made; a target that is that
-                    disk is refused.  Without it, a layout with such a disk
-                    is a problem; give every stage the same
+                    a backup that is the system's own tree (SteamOS, KDE
+                    Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS): the
+                    source disk SRC (a disk in the layout, not one attached
+                    here), which holds none of that tree (a Steam Deck's SD
+                    card, a data disk) and whose files aren't in the
+                    backup, gets no target and isn't made; a target that is
+                    that disk is refused.  Without it, a layout with such a
+                    disk is a problem; give every stage the same.  An image
+                    the backup has of an LV on it isn't written either.  Any
+                    other system's: a disk whose partition table load can't
+                    make (the plan says so) and that the system doesn't need
   --only-disk DISK  a disk attached here that load may use (repeat for
                     more); every other disk here is left alone: never a
                     target, never written.  --only-disk nvme0n1
@@ -490,12 +628,38 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     a /dev/disk/by-id link or the disk's serial.  plan and
                     status list the disks left alone; give every stage the
                     same
-  --repo REPO       restore from this repository (rustic-bko's -r)
+  --repo REPO       restore from this repository (rustic-bko's -r).  An
+                    sftp one is sftp://[USER@]HOST[:PORT]/PATH, its path
+                    from / (not from the login's home), the login name
+                    root when it names none; the server's key must be in
+                    root's known_hosts already (nothing asks), and only a
+                    key logs in.  rustic-bko reads it through opendal
+                    (--repository opendal:sftp, the address in OPENDAL_*
+                    variables)
+  --repo-file FILE  instead of --repo: the rest-server repository whose
+                    address, login included
+                    (rest:http[s]://USER:PASSWORD@HOST[:PORT]/PATH, the
+                    password percent-encoded), is FILE's one line.  FILE is
+                    a regular file of bko-holt's own user, mode 0600.  The
+                    archiver gets the address in its environment, never on
+                    its command line; plans and logs name FILE only
   --password-file FILE
                     the repository's password; without it rustic-bko asks
+  --ssh-key FILE    the private key (no passphrase) that logs in to an sftp
+                    repository's server; without it, ssh's own keys
   --snapshot ID     the snapshot to restore (default latest)
   --archiver PROGRAM
                     the archiver to run (default rustic-bko)
+  --archiver-threads N
+                    the archiver runs on at most N CPUs (1 to 1024; 0: no
+                    cap, the default): pinned to N of them, with
+                    GOMAXPROCS and RAYON_NUM_THREADS N, so that a restore
+                    needs less RAM (rustic-bko's has 4 readers a CPU it is
+                    pinned to).  The pinning is Linux's; on FreeBSD and
+                    illumos only the variables apply, which leave
+                    rustic-bko's readers as they are.
+                    Without it, the variable BKO_ARCHIVER_THREADS gives N.
+                    It changes how fast the restore goes, not what it writes
   --btrfs-snapshots shared|copy
                     shared (the default): btrfs snapshots in the backup
                     (snapper's) are made as snapshots of the one before
@@ -512,8 +676,9 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     must have, else it is a plan problem
   -h, --help        show this help
 
-Exit status: 0 done, 1 a stage failed, 2 bad arguments, 3 the layout isn't
-one bko-holt can load, 4 plan found problems.
+Exit status: 0 done, 1 a stage failed (or the text of a plan, a status or a
+run without --commit was cut short), 2 bad arguments, 3 the layout isn't one
+bko-holt can load, 4 plan found problems.
 ";
 
 /// The flags `parse_args` takes a value after: the table `--json`'s first pass
@@ -530,12 +695,16 @@ pub const VALUE_FLAGS: &[&str] = &[
     "--fit",
     "--reformat",
     "--accept-empty",
+    "--accept-luks-defaults",
     "--key-file",
     "--wipe-secret",
     "--repo",
+    "--repo-file",
     "--password-file",
+    "--ssh-key",
     "--snapshot",
     "--archiver",
+    "--archiver-threads",
     "--btrfs-snapshots",
     "--pools",
     "--leave-out-disk",
@@ -559,6 +728,18 @@ fn pair(flag: &str, v: &str) -> Result<(String, String), String> {
         Some((a, b)) if !a.is_empty() && !b.is_empty() => Ok((a.to_string(), b.to_string())),
         _ => Err(format!("{flag} wants NAME=VALUE, not {v:?}")),
     }
+}
+
+/// Whether V names a device or a disk as a layout has it (--accept-empty,
+/// --accept-luks-defaults, --leave-out-disk), or an LV as VG/LV: what `dump
+/// --disk` was given, less /dev/ (sda3, disk/by-id/ata-X1, an image's whole
+/// path), in the letters udev leaves in a link; never a /dev path, `.`,
+/// `..` or a part that starts with `-`.
+fn layout_name(v: &str) -> bool {
+    !v.starts_with("/dev/")
+        && v.strip_prefix('/').unwrap_or(v).split('/').all(|p| {
+            !matches!(p, "." | "..") && !p.starts_with('-') && crate::sys::safe_name(p, b"#+-.:=@_")
+        })
 }
 
 pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
@@ -698,9 +879,23 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             "--no-nvram" => o.no_nvram = true,
             "--removable" => o.removable = true,
             "--repo" => o.repo = Some(value(&mut it, a)?),
+            "--repo-file" => {
+                let f = value(&mut it, a)?;
+                if !f.starts_with('/') {
+                    return Err(format!("--repo-file {f}: not an absolute path"));
+                }
+                o.repo_file = Some(f);
+            }
             "--password-file" => o.password_file = Some(value(&mut it, a)?),
+            "--ssh-key" => o.ssh_key = Some(value(&mut it, a)?),
             "--snapshot" => o.snapshot = value(&mut it, a)?,
             "--archiver" => o.archiver = value(&mut it, a)?,
+            "--archiver-threads" => {
+                let v = value(&mut it, a)?;
+                o.archiver_threads =
+                    archcap::parse(&v).map_err(|e| format!("--archiver-threads {e}"))?;
+                o.archiver_threads_given = true;
+            }
             "--btrfs-snapshots" => {
                 o.btrfs_copy = match value(&mut it, a)?.as_str() {
                     "shared" => false,
@@ -721,29 +916,36 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             }
             "--accept-empty" => {
                 let v = value(&mut it, a)?;
-                let ok = match v.split_once('/') {
-                    Some((vg, lv)) => {
-                        crate::sys::safe_lvm_name(vg) && crate::sys::safe_lvm_name(lv)
-                    }
-                    None => {
-                        !v.is_empty()
-                            && !v.starts_with('-')
-                            && v.bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                    }
+                // As layout_name, or a target.
+                let ok = match v.strip_prefix("/dev/") {
+                    Some(t) => layout_name(t) && !t.contains('/'),
+                    None => layout_name(&v),
                 };
                 if !ok {
                     return Err(format!(
-                        "--accept-empty {v}: give an LV as VG/LV, or a device by its name in the layout (sda3), as the plan names it"
+                        "--accept-empty {v}: give an LV as VG/LV, a device by its name in the layout (sda3) or a target (/dev/vdb), as the plan names it"
                     ));
                 }
                 if !o.accept_empty.contains(&v) {
                     o.accept_empty.push(v);
                 }
             }
+            "--accept-luks-defaults" => {
+                let v = value(&mut it, a)?;
+                if !layout_name(&v) {
+                    return Err(format!(
+                        "--accept-luks-defaults {v}: give an LV as VG/LV, or a device by its name in the layout (sda3), as the plan names it"
+                    ));
+                }
+                if !o.accept_luks_defaults.contains(&v) {
+                    o.accept_luks_defaults.push(v);
+                }
+            }
             "--leave-out-disk" => {
                 let v = value(&mut it, a)?;
-                if v.is_empty() || v.contains('/') {
+                // As the layout has it, which `leave_out_disks` looks it up
+                // in: disk/by-id/ata-X of a `dump --disk` given a link.
+                if !layout_name(&v) {
                     return Err(format!(
                         "--leave-out-disk {v:?}: give a source disk's name in the layout, such as mmcblk0"
                     ));
@@ -791,9 +993,13 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                 }
                 o.json = true;
             }
-            s if s.starts_with('-') => return Err(format!("unknown argument {s:?}")),
+            s if s.starts_with('-') => {
+                let s = crate::redact::address::refused(s);
+                return Err(format!("unknown argument {s:?}"));
+            }
             s => {
                 if layout.is_some() {
+                    let s = crate::redact::address::refused(s);
                     return Err(format!("one layout file only, not also {s:?}"));
                 }
                 layout = Some(s.to_string());
@@ -812,6 +1018,12 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
         );
     }
     o.argv = args.to_vec();
+    if o.repo_file.is_some() {
+        if o.repo.is_some() {
+            return Err("--repo and --repo-file: give one".into());
+        }
+        o.repo = Some(crate::repofile::STANDS_FOR.to_string());
+    }
     if o.repo.is_none()
         && (o.password_file.is_some()
             || o.snapshot != DEFAULT_SNAPSHOT
@@ -820,6 +1032,9 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
         return Err(
             "--password-file, --snapshot and --archiver are for restore; give --repo too".into(),
         );
+    }
+    if let Some(why) = crate::sftp::check(&o.archiver, o.repo.as_deref(), o.ssh_key.as_deref()) {
+        return Err(why);
     }
     if o.repo.is_none() && o.stages().contains(&Stage::Restore) {
         return Err(format!(
@@ -833,19 +1048,92 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
 
 /// `bko-holt load ARGS`: prints the result and returns the exit status.
 /// Each run is recorded in `RUN_DIR` for `bko-holt report-bug`.
+/// Without --archiver-threads, the cap bko-holt's own environment names
+/// (`BKO_ARCHIVER_THREADS`, archcap.rs): a script exports it once for
+/// every run.  Only a run that runs reads it (`main_inner`), not
+/// `parse_args`, so that report-bug's plan of the last run, the scenarios
+/// and the tests never take their own environment's.
+pub fn cap_from_env(o: &mut Options) -> Result<(), String> {
+    if !o.archiver_threads_given {
+        o.archiver_threads = archcap::from_env()?;
+    }
+    Ok(())
+}
+
 pub fn main(args: &[String]) -> u8 {
-    let (code, err) = main_inner(args);
+    let _ = plan::KNOWN.set(crate::redact::address::Known::of(args));
+    let (mut code, mut err) = or_panicked(|| main_inner(args));
+    if let Some(e) = crate::print::lost() {
+        err += &format!("bko-holt: standard output: {e}\n");
+        // A script goes on to erase the disks by a plan's 0, and looks for
+        // what must stop it in the plan's text: cut short, it isn't 0.
+        if code == EXIT_OK && !acts_on_disks(args) {
+            code = EXIT_FAILED;
+        }
+    }
     eprint!("{err}");
     if records_itself(args) {
         // Under --json a password in --repo's URL is refused and never
-        // recorded (holt-json.md, "args"); text mode records ARGS as ever.
-        if jsonout::find_json_flag(args, VALUE_FLAGS).is_some() {
-            crate::bugreport::record_load_run(&plan::args_redacted(args), code, &err);
-        } else {
-            crate::bugreport::record_load_run(args, code, &err);
-        }
+        // recorded (holt-json.md, "args"); text mode's is recorded as
+        // `REDACTED`, in ARGS and ERR alike (record_load_run).
+        crate::bugreport::record_load_run(args, code, &err);
     }
     code
+}
+
+/// Whether a load run of ARGS acts on the disks (open too: it assembles and
+/// unlocks what is on them): its status then says what became of them,
+/// whatever became of its text.  Any other run's text (a plan's, a
+/// status's, a stage's without --commit) is its result.
+fn acts_on_disks(args: &[String]) -> bool {
+    matches!(parse_args(args), Ok(Parsed::Run(o))
+        if o.commit && o.stages().iter().any(|s| s.writes() || *s == Stage::Open))
+}
+
+/// What RUN returns; if it panics, `EXIT_PANIC` and a line with the panic's
+/// own words, so that such a run is recorded for report-bug too.  The panic
+/// has been told on standard error by then, the command it ran killed
+/// (exec.rs, `Running`; under --json the panic hook) and its locks let go.
+fn or_panicked(run: impl FnOnce() -> (u8, String)) -> (u8, String) {
+    caught(run).unwrap_or_else(|why| {
+        // The command run_cmd held signals back for is over: one from here
+        // on ends bko-holt at once again.
+        let _ = crate::sys::term_end();
+        (
+            EXIT_PANIC,
+            format!("bko-holt load: internal error, the run ended here: {why}\n"),
+        )
+    })
+}
+
+/// What F returns, or its panic's own words, a password= among them left
+/// out.
+pub(crate) fn caught<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    // Nothing F could have left half changed is used after it.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| {
+        let why = p
+            .downcast_ref::<&str>()
+            .map(ToString::to_string)
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "a panic".to_string());
+        crate::redact::scrub_passwords(&why).into_owned()
+    })
+}
+
+/// `run` for report-bug: the run it plans again may be one that panicked,
+/// whose report is wanted all the more.
+pub(crate) fn run_or_panicked(
+    opts: &Options,
+    layout_text: &str,
+    sys: &Sys,
+) -> (u8, String, String) {
+    let mut out = String::new();
+    let (code, err) = or_panicked(|| {
+        let (code, o, err) = run(opts, layout_text, sys);
+        out = o;
+        (code, err)
+    });
+    (code, out, err)
 }
 
 /// Whether a load run of ARGS records itself in RUN_DIR/last-load.json for
@@ -892,7 +1180,10 @@ fn main_inner(args: &[String]) -> (u8, String) {
             &format!("\n{USAGE}"),
         );
     }
-    let opts = match parsed {
+    let opts = match parsed.and_then(|p| match p {
+        Parsed::Run(mut o) => cap_from_env(&mut o).map(|()| Parsed::Run(o)),
+        help => Ok(help),
+    }) {
         Ok(Parsed::Run(o)) => o,
         Ok(Parsed::Help) => return (EXIT_OK, String::new()),
         Err(e) => {
@@ -949,6 +1240,10 @@ fn main_inner(args: &[String]) -> (u8, String) {
         if !matches!(opts.stages().as_slice(), [Stage::Plan | Stage::Status]) {
             exec::arm();
         }
+    } else if !matches!(opts.stages().as_slice(), [Stage::Plan | Stage::Status]) {
+        // A writing run in text mode: a SIGTERM or SIGHUP to bko-holt alone
+        // ends the command it runs and its ssh masters before bko-holt.
+        crate::sys::catch_term_signals();
     }
     let (code, out, err) = run(&opts, &text, &sys);
     if opts.json {
@@ -961,9 +1256,10 @@ fn main_inner(args: &[String]) -> (u8, String) {
 
 /// Runs what `opts` asks for on `sys` (the system load runs on, whose disks
 /// are the targets): the exit status, standard output and standard error,
-/// neither of them with a password= item's value in it (a dry run's copy
-/// of lilo.conf, a Problem that quotes an item; `crate::redact::`
-/// `scrub_passwords`, `RustAudit1` HD1-01).
+/// neither of them with a secret in it (a password= item's value in a dry
+/// run's copy of lilo.conf or a Problem that quotes an item, a network
+/// mount's options; `crate::redact::scrub_passwords`, `RustAudit1` HD1-01,
+/// audit P-7).
 pub fn run(opts: &Options, layout_text: &str, sys: &Sys) -> (u8, String, String) {
     let (code, out, err) = run_raw(opts, layout_text, sys);
     let shown = |t: &str| crate::redact::scrub_passwords(t).into_owned();
@@ -996,6 +1292,9 @@ fn run_raw(opts: &Options, layout_text: &str, sys: &Sys) -> (u8, String, String)
     } else {
         reformat::apply(json.clone(), &reformat::work_out(&json, &opts.reformats))
     };
+    // A LUKS2 container whose metadata the dump couldn't read: what its kept
+    // header's file or the opened container tells of it (luksunread.rs).
+    let json = luksunread::completed(&json, opts).unwrap_or(json);
     let layout = match layout::Layout::from_json(json) {
         Ok(l) => l,
         Err(e) => {
@@ -1078,6 +1377,16 @@ pub fn disk_pairs(opts: &Options, layout_text: &str, sys: &Sys) -> Vec<(String, 
     target::map(&layout, opts, &system, sys).pairs
 }
 
+/// What `dump` warns of in the report V as load refuses V for it.  A layout
+/// made of V may have the reason for some of it no longer: bko-backup's, which
+/// is without what its setup left out.
+pub fn refusals_warned(v: &crate::json::Value) -> Vec<String> {
+    let all = unrecognised::dump_warnings(v).into_iter().map(|(t, _)| t);
+    let areas = bootarea::dump_warnings(v).into_iter();
+    let areas = areas.filter(|(_, refused)| *refused).map(|(t, _)| t);
+    all.chain(areas).collect()
+}
+
 /// The suffix `report-bug` gives a boot-area or ESP image's key when it
 /// leaves the image out of a report (`KEY_omitted`: its size and CRC-32).
 pub const OMITTED: &str = "_omitted";
@@ -1107,6 +1416,34 @@ pub fn shell_quote(s: &str) -> String {
     }
 }
 
+/// The shell word at the start of S as `shell_quote` writes one
+/// (bare, or in single quotes with `'\''` for a quote), and how many
+/// bytes of S it takes.
+pub(crate) fn shell_word(s: &str) -> (String, usize) {
+    let mut word = String::new();
+    let mut chars = s.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            ' ' | '\n' => return (word, i),
+            '\'' => {
+                for (_, q) in chars.by_ref() {
+                    if q == '\'' {
+                        break;
+                    }
+                    word.push(q);
+                }
+            }
+            '\\' => {
+                if let Some((_, e)) = chars.next() {
+                    word.push(e);
+                }
+            }
+            _ => word.push(c),
+        }
+    }
+    (word, s.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1120,6 +1457,51 @@ mod tests {
             Parsed::Run(o) => o,
             Parsed::Help => panic!("help"),
         }
+    }
+
+    /// The runs whose status stands though their text was cut short.
+    #[test]
+    fn runs_that_act_on_the_disks() {
+        let acts = |a: &[&str]| {
+            let a: Vec<String> = ["l.json"].iter().chain(a).map(ToString::to_string).collect();
+            assert!(matches!(parse_args(&a), Ok(Parsed::Run(_))), "{a:?}");
+            acts_on_disks(&a)
+        };
+        for a in [
+            &["--through", "mount", "--commit"][..],
+            &["--only", "partition", "--commit"],
+            &["--only", "close", "--commit"],
+            &["--only", "open", "--commit"],
+        ] {
+            assert!(acts(a), "{a:?}");
+        }
+        for a in [
+            &[][..],
+            &["--commit"],
+            &["--only", "partition"],
+            &["--only", "open"],
+            &["--through", "mount"],
+            &["--through", "plan", "--commit"],
+            &["--only", "status", "--commit"],
+        ] {
+            assert!(!acts(a), "{a:?}");
+        }
+        assert!(!acts_on_disks(&["--help".to_string()]) && !acts_on_disks(&[]));
+    }
+
+    /// A panic in a run: exit 101 and the panic's words, a password= among
+    /// them left out; any other run's result as it is.
+    #[test]
+    fn a_panic_is_a_runs_result() {
+        let ok = or_panicked(|| (4, "bko-holt load: x\n".to_string()));
+        assert_eq!(ok, (4, "bko-holt load: x\n".to_string()));
+        let (code, err) = or_panicked(|| panic!("no slot {}", 7));
+        assert_eq!(code, 101);
+        assert_eq!(err, "bko-holt load: internal error, the run ended here: no slot 7\n");
+        let (_, err) = or_panicked(|| panic!("in password=s3cret"));
+        assert!(err.contains("password=") && !err.contains("s3cret"), "{err}");
+        let (code, err) = or_panicked(|| std::panic::panic_any(1u8));
+        assert_eq!((code, err.ends_with("here: a panic\n")), (101, true), "{err}");
     }
 
     /// slackware15's dump (holt/tests/corpus) with a password= in its
@@ -1353,6 +1735,58 @@ mod tests {
         assert!(err(&["a", "--through", "boot"]).contains("restore needs --repo"));
         assert!(err(&["a", "--only", "restore"]).contains("restore needs --repo"));
         assert!(err(&["a", "--snapshot", "x"]).contains("give --repo too"));
+        // --repo-file (crate::repofile): instead of --repo, an absolute path.
+        assert!(err(&["a", "--repo-file", "k"]).contains("absolute"));
+        assert!(err(&["a", "--repo", "/r", "--repo-file", "/k"]).contains("give one"));
+        assert!(err(&["a", "--repo-file", "/k", "--ssh-key", "/s"]).contains("sftp repository"));
+        let o = opts(&[
+            "a",
+            "--through",
+            "boot",
+            "--repo-file",
+            "/k",
+            "--snapshot",
+            "x",
+        ]);
+        assert_eq!(o.repo_file.as_deref(), Some("/k"));
+        assert_eq!(o.repo.as_deref(), Some(crate::repofile::STANDS_FOR));
+        // --ssh-key: an absolute path, for rustic-bko's sftp repository
+        // only, whose address must be one it can be given (crate::sftp).
+        assert!(err(&["a", "--ssh-key", "/k"]).contains("give --repo sftp://"));
+        assert!(err(&["a", "--repo", "/r", "--ssh-key", "/k"]).contains("sftp repository"));
+        assert!(err(&["a", "--repo", "sftp://n/r", "--ssh-key", "k"]).contains("absolute"));
+        assert!(
+            err(&["a", "--repo", "sftp://n/r", "--archiver", "restic-bko", "--ssh-key", "/k"])
+                .contains("ssh's own keys")
+        );
+        assert!(err(&["a", "--repo", "sftp://-x/r"]).starts_with("--repo: an sftp address"));
+        assert!(err(&["a", "--repo", "sftp://n"]).contains("names no path"));
+        let o = opts(&["a", "--repo", "sftp://bko@n/r", "--ssh-key", "/k"]);
+        assert_eq!(o.ssh_key.as_deref(), Some("/k"));
+        // --archiver-threads (archcap.rs): 1 to 1024, 0 no cap; none given:
+        // no cap (parse_args never reads BKO_ARCHIVER_THREADS; a run reads
+        // it, cap_from_env, and only when the flag wasn't given).
+        assert_eq!(opts(&["a"]).archiver_threads, None);
+        assert!(!opts(&["a"]).archiver_threads_given);
+        let mut zero = opts(&["a", "--archiver-threads", "0"]);
+        assert!(zero.archiver_threads_given);
+        zero.archiver_threads = Some(5);
+        cap_from_env(&mut zero).unwrap();
+        assert_eq!(zero.archiver_threads, Some(5), "a given flag isn't overridden");
+        assert_eq!(opts(&["a", "--archiver-threads", "2"]).archiver_threads, Some(2));
+        assert_eq!(opts(&["a", "--archiver-threads", "0"]).archiver_threads, None);
+        assert_eq!(
+            opts(&["a", "--archiver-threads", "3", "--archiver-threads", "1"]).archiver_threads,
+            Some(1)
+        );
+        for bad in ["x", "-1", "1025", ""] {
+            assert!(
+                err(&["a", "--archiver-threads", bad])
+                    .starts_with(&format!("--archiver-threads {bad:?}: give the archiver's threads")),
+                "{bad}"
+            );
+        }
+        assert!(err(&["a", "--archiver-threads"]).contains("needs a value"));
         assert!(err(&["a", "--through", "mount", "--only", "boot"]).contains("don't go together"));
         assert!(err(&["a", "--map", "vda"]).contains("NAME=VALUE"));
         assert!(err(&["a", "--map", "=x"]).contains("NAME=VALUE"));
@@ -1511,6 +1945,17 @@ mod tests {
     }
 
     #[test]
+    fn leave_out_disk_arguments() {
+        for name in ["mmcblk0", "disk/by-id/ata-X_1", "/srv/data.img"] {
+            assert_eq!(opts(&["l", "--leave-out-disk", name]).leave_out, [name]);
+        }
+        for bad in ["", "/dev/sda", "/dev/disk/by-id/ata-X_1", "a//b", "../sda", "disk/-x", "a b", "/"] {
+            let e = parse_args(&args(&["l", "--leave-out-disk", bad])).unwrap_err();
+            assert!(e.contains("give a source disk's name in the layout"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
     fn accept_empty_arguments() {
         let o = opts(&[
             "l",
@@ -1531,9 +1976,43 @@ mod tests {
             "vtbd0p4.eli",
         ]);
         assert_eq!(o.accept_empty, vec!["sd0d", "vtbd0p4.eli"]);
-        for bad in ["", "-x", "a b", "/dev/vg/x", "vg/", "/x", "vg/a/b", "vg/a b"] {
+        // A target (load/left_out.rs).
+        let o = opts(&["l", "--accept-empty", "/dev/vdb"]);
+        assert_eq!(o.accept_empty, vec!["/dev/vdb"]);
+        // Of a disk that dump --disk was given by a link, or an image.
+        for name in [
+            "disk/by-id/ata-X_1-part1",
+            "disk/by-path/pci-0000:00:04.0-ata-1.0p2",
+            "/srv/redox.img2",
+        ] {
+            assert_eq!(opts(&["l", "--accept-empty", name]).accept_empty, [name]);
+        }
+        for bad in [
+            "", "-x", "a b", "/dev/vg/x", "/dev/", "vg/", "/", "vg//b", "vg/../b", "vg/-b",
+            "vg/a b",
+        ] {
             let e = parse_args(&args(&["l", "--accept-empty", bad])).unwrap_err();
             assert!(e.contains("give an LV as VG/LV"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn accept_luks_defaults_arguments() {
+        let o = opts(&[
+            "l",
+            "--accept-luks-defaults",
+            "sda3",
+            "--accept-luks-defaults",
+            "vg/data",
+            "--accept-luks-defaults",
+            "sda3",
+        ]);
+        assert_eq!(o.accept_luks_defaults, vec!["sda3", "vg/data"]);
+        assert!(o.accept_empty.is_empty());
+        assert!(opts(&["l", "--accept-empty", "sda3"]).accept_luks_defaults.is_empty());
+        for bad in ["", "-x", "a b", "/dev/sda3", "vg/", "vg//b"] {
+            let e = parse_args(&args(&["l", "--accept-luks-defaults", bad])).unwrap_err();
+            assert!(e.starts_with("--accept-luks-defaults") && e.contains("give an LV as VG/LV"), "{bad}: {e}");
         }
     }
 
@@ -1626,5 +2105,16 @@ mod tests {
             shell_quote("\\EFI\\DEBIAN\\SHIMX64.EFI"),
             "'\\EFI\\DEBIAN\\SHIMX64.EFI'"
         );
+    }
+
+    /// `shell_word` reads back what `shell_quote` writes, and says where
+    /// the word ends.
+    #[test]
+    fn shell_word_reads_shell_quote() {
+        for s in ["/dev/sda1", "EFI System", "it's", "", "\\EFI\\X", "潲瑯 ' x"] {
+            let q = shell_quote(s);
+            assert_eq!(shell_word(&format!("{q} rest")), (s.to_string(), q.len()));
+            assert_eq!(shell_word(&q), (s.to_string(), q.len()));
+        }
     }
 }

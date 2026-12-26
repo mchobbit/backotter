@@ -15,15 +15,17 @@
 # (immutable and append-only files in place); the two snapshots compared
 # node by node; and a non-root (uid 4321) backup and restore.
 #
-# Writes /root/bko/fails (NEED<TAB>WHERE PATH KEY: A != B), /root/bko/notes
-# (NEED<TAB>detail) and /root/bko/inner.log.
+# Writes /run/bko-fails (NEED<TAB>WHERE PATH KEY: A != B, on a tmpfs so that
+# a full disk loses none, closed with a line "end", without which check.sh
+# takes the list for lost), /root/bko/notes (NEED<TAB>detail) and
+# /root/bko/inner.log.
 set -u
 export LC_ALL=C
 B=/root/bko; cd $B || exit 2
 R=$B/restic-bko U=$B/rustic-bko
 export RT_TMP=/var/tmp
 . $B/rt-common.sh
-W=/var/tmp/bko; FAILS=$B/fails NOTES=$B/notes
+W=/var/tmp/bko; FAILS=/run/bko-fails NOTES=$B/notes
 umount -R /mnt/bkosrc-* $W/m/* 2>/dev/null; losetup -D 2>/dev/null
 rm -rf $W; mkdir -p $W/m $W/bin; : >$FAILS; : >$NOTES
 # Binaries where uid 4321 can run them too (/root is 0700).
@@ -304,4 +306,5 @@ done
 cp $W/*.dump $B/ 2>/dev/null
 for fs in ext4; do chattr -R -i -a /mnt/bkosrc-$fs $W/m/$fs-* 2>/dev/null; done
 umount /mnt/bkosrc-* $W/m/* 2>/dev/null; losetup -D
+echo end >>$FAILS
 echo "== inner done"

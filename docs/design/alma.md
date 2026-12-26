@@ -381,13 +381,13 @@ replace the ram-sizes.tsv estimate.
 
 - judge.py's BOOT_STAGE already covers what load's EL path writes:
   dracut's images (`^boot/initramfs-…`, `var/lib/dracut`), grub2-mkconfig's
-  `/boot/grub2` and the BLS entries' options (`^boot/loader`), the ESP
-  (`^boot/efi[^/]*/EFI`; shim and GRUB come back as restored, only
-  grub.cfg is remade), `/boot`'s times and bko-holt's log, with the
-  policy's SELinux labels for what it wrote (setfiles on `/boot`,
-  `/var/log/bko-holt`, `/etc/kernel`). Not excused: a mode change (EL's
-  initramfs images are 0600, as dracut makes them), `/etc/kernel/cmdline`,
-  and `/etc/lvm/devices` (load puts it back as restored). rocky10 and
+  `/boot/grub2` and the BLS entries' options (`^boot/loader`), `/boot`'s
+  times and bko-holt's log, with the policy's SELinux labels for what it
+  wrote (setfiles on `/boot`, `/var/log/bko-holt`, `/etc/kernel`). Not
+  excused: anything on the ESP (`esp_stage`: load installs no loader
+  beside `/boot/grub2`), a mode change (EL's initramfs images are 0600,
+  as dracut makes them), `/etc/kernel/cmdline`, and `/etc/lvm/devices`
+  (load puts it back as restored). rocky10 and
   rocky10-lvm (the same EL10 dracut, grub2 and BLS) pass under these
   rules. No judge rule is planned: a judge.py change re-keys every
   HoltTest cell.
@@ -420,9 +420,10 @@ replace the ram-sizes.tsv estimate.
   boot) is rebuilt by kdumpctl at a boot that finds it older than what it
   watches: on the restored boot, after fsmeta, so only the dumps could see
   it.
-- ht1.sh's SELinux line (enforcing, no relabel pending, no AVC) is a note
-  for `rocky*` and `fedora*` only; `alma` gets none until ht1.sh's case
-  names it. The rehearsal checks enforcing and no AVC on the source.
+- ht1.sh's SELinux check (enforcing, no relabel pending, no kind of AVC
+  denial that the source's own boot lacked) FAILs `rocky*`, `fedora*` and
+  others; `alma` gets none until ht1.sh's case names it. The rehearsal
+  checks enforcing and no AVC on the source.
 - No holt scenario for AlmaLinux yet: its EL10 path is Rocky 10's, which
   is a HoltTest guest already. One pinning autopart's LUKS2 header
   (argon2id, the key slot and the volume key kept) would be kaos.rs's
@@ -471,14 +472,17 @@ Copy these to mybig512's XFS (`LABEL=mybig512`):
 On the rescue system, as root:
 
 ```
-mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup
+mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-a100 /mnt/bs1-backup
 bash /mnt/bs1-backup/backshot1/alma/alma-bootstrap.sh S7XMNF0Y787118 \
-  /mnt/bs1-backup/backshot1/alma/AlmaLinux-10.3-x86_64-dvd.iso /mnt/bs1-backup/backshot1/keys thinkpad
+  /mnt/bs1-backup/backshot1/alma/AlmaLinux-10.3-x86_64-dvd.iso /mnt/bs1-backup/backshot1/keys a100
 ```
 
 - The script prints `BKO-ALMA-KEXEC`, then SSH drops.
 - No SSH while Anaconda installs. Watch the screen, or read the drive's
   `install-<time>/` afterwards.
+- BackShot1All's row `bs-alma` (g3) does this by `backshot1 bootstrap
+  --kexec` and `wait-install` (docs/design/bs1-all.md); not run yet
+  for AlmaLinux (CentOS's passed in QEMU 2026-12-14).
 - It reboots into AlmaLinux. That first boot needs the passphrase typed
   (Plymouth), as does every boot until bs1-adopt sets up family S.
 

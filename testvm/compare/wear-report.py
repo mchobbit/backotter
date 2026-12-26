@@ -3,7 +3,7 @@
 counts) by wear tag, and per disk per day (SMART), from the wear logs
 wear-setup.sh set up.
 
-Usage: wear-report.py [--since YYYY-MM-DD] [--top N] [--depth N] [--tag PREFIX] [DIR ...]
+Usage: wear-report.py [--mem | --heat] [--since YYYY-MM-DD] [--top N] [--depth N] [--tag PREFIX] [--host H] [DIR ...]
 DIR defaults to /bkoscratch/wear; give one per host (e.g. copies fetched
 from each) for both at once.
 
@@ -35,17 +35,32 @@ used), GiB; then how many jobs had an upeak over their D + M, were over
 memory.high at all (mev's HIGH), hit memory.max, and were OOM-killed.  The
 fields come from iolog.sh (its header); lines from before 2026-11-30 have
 mpeak only.  --host keeps one host's jobs.
+
+--heat prints instead how hot the CPU was while the jobs ran, per host and
+job type (the tag cut to --depth parts, default 1 with --heat too), the
+hottest types first: jobs, hours, and p50/p95/max of the jobs' mean and of
+their highest Tctl, C; then the --top N hottest jobs.  It is the host's
+temperature, everything that ran beside the job included, and to the
+minute.  The readings are bko-temps' lines (testvm/farm-monitor, on the
+hosts since 2026-12): a DIR's temps.log (its README: how to fetch every
+host's), or with none this host's journal.  Jobs with no reading of their
+time are only counted.  --host as for --mem.
 """
 import argparse
 import bisect
+import calendar
 import collections
+import os
 import re
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 GB = 1e9
 STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
 VIRTUAL = re.compile(r"(zram|loop|nbd|md|ram|sr|zd)\d+|dm-\d+")
+TEMPS = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:00Z) (\S+) (\d+\.\d) (\d+\.\d)")   # bko-temps' line
 EXTRA = {"tag", "serial", "swpeak", "mpeak", "host_dswap", "host_zram", "scratch",
          "res", "mhigh", "mmax", "upeak", "rdpeak", "mev"}
 # A --reserve job's WHAT is "reserve CMD...": its wrappers, options, numbers
@@ -310,22 +325,93 @@ def mem_report(lines, since, depth, prefix, host):
               f"  {over:>4} {sum(e[0] > 0 for e in ev):>4} {sum(e[1] > 0 for e in ev):>4} {sum(e[2] > 0 for e in ev):>4}")
 
 
+def read_temps(dirs):
+    """{host: {a minute's start, epoch s: (its mean, its highest)}}, C, from bko-temps' lines:
+    each DIR's temps.log, or with none this host's journal."""
+    texts = [p.read_text(encoding="utf-8", errors="replace") for p in (Path(d) / "temps.log" for d in dirs) if p.exists()]
+    if not texts:
+        cmd = ["journalctl", "-q", "--no-pager", "-o", "cat", "-u", "bko-temps"]
+        if os.geteuid():        # (the system journal is root's and group adm's)
+            cmd = ["sudo", "-n"] + cmd
+        r = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
+        if r.returncode:
+            sys.exit(f"wear-report.py: no temps.log in {', '.join(dirs)}, and no journal to read here: {r.stderr.strip()}")
+        texts = [r.stdout]
+    temps = collections.defaultdict(dict)
+    for m in (TEMPS.fullmatch(ln) for text in texts for ln in text.split("\n")):
+        if m:
+            temps[m[2]][epoch(m[1])] = (float(m[3]), float(m[4]))
+    return temps
+
+
+def epoch(utc):
+    return calendar.timegm(time.strptime(utc, "%Y-%m-%dT%H:%M:%SZ"))
+
+
+def heat_report(lines, temps, since, top, depth, prefix, host):
+    """Per host and job type: the CPU's temperature while its jobs ran (--heat)."""
+    by, each, blind = collections.defaultdict(list), [], 0
+    for f, x, _ in lines:
+        tag = x.get("tag") or guessed_tag(f[6])
+        if (since and f[0][:10] < since) or (host and f[1] != host) or (prefix and not under(tag, prefix)):
+            continue
+        took, at = num(f[4]) or 0, temps.get(f[1], {})
+        end = epoch(f[0])
+        start = end - took
+        # The minutes it ran in: (its seconds there, the minute's mean, its highest).
+        got = [(max(1, min(end, m + 60) - max(start, m)), *at[m])
+               for m in range(start // 60 * 60, max(end, start + 1), 60) if m in at]
+        if not got:
+            blind += 1
+            continue
+        mean = sum(s * a for s, a, _ in got) / sum(s for s, _, _ in got)
+        high = max(b for _, _, b in got)
+        by[(f[1], ":".join(tag.split(":")[:depth]) if depth else tag)].append((mean, high, took))
+        each.append((high, mean, f[0], f[1], took, tag, f[6]))
+    left = f"{blind} jobs with no reading of their time left out"
+    if not by:
+        print("No jobs logged with a temperature" + (f" on {host}" if host else "")
+              + (f" with a tag under {prefix}" if prefix else "") + (f" since {since}" if since else "")
+              + (f": {left}" if blind else "") + ".")
+        return
+
+    def three(v):
+        v = sorted(v)
+        return f"{pct(v, 50):5.1f} {pct(v, 95):5.1f} {v[-1]:5.1f}"
+    print("The host's CPU temperature while each job type's jobs ran, C (p50 p95 max of the jobs' mean and highest"
+          + (f"; {left}" if blind else "") + "):")
+    print(f"  {'host':<9} {'type':<32} {'jobs':>5} {'hours':>6}  {'mean':^17}  {'highest':^17}")
+    rows = [(k, [m for m, _, _ in v], [h for _, h, _ in v], sum(t for _, _, t in v) / 3600) for k, v in by.items()]
+    for (h, t), means, highs, hours in sorted(rows, key=lambda r: (-pct(sorted(r[1]), 50), r[0])):
+        print(f"  {h:<9} {t[:32]:<32} {len(means):>5} {hours:>6.1f}  {three(means)}  {three(highs)}")
+    if top > 0:
+        print(f"The {top} hottest jobs:")
+        for high, mean, utc, h, took, tag, what in sorted(each, key=lambda e: e[:4], reverse=True)[:top]:
+            print(f"  {high:5.1f} (mean {mean:.1f})  {h} {utc} {took} s {tag}  {' '.join(what.split())[:120]}")
+
+
 def main():
     a = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     a.add_argument("--since", help="only jobs and days from YYYY-MM-DD on")
-    a.add_argument("--top", type=int, default=10, help="list the N jobs that wrote most (default 10)")
-    a.add_argument("--depth", type=int, default=None, help="tag parts to group by (default 2, 1 with --mem; 0: the whole tag)")
-    a.add_argument("--mem", action="store_true", help="the jobs' memory, reserved against used, per job type")
-    a.add_argument("--host", help="with --mem: only this host's jobs")
+    a.add_argument("--top", type=int, default=10, help="list the N jobs that wrote most (--heat: the hottest; default 10)")
+    a.add_argument("--depth", type=int, default=None,
+                   help="tag parts to group by (default 2, 1 with --mem or --heat; 0: the whole tag)")
+    kind = a.add_mutually_exclusive_group()
+    kind.add_argument("--mem", action="store_true", help="the jobs' memory, reserved against used, per job type")
+    kind.add_argument("--heat", action="store_true", help="the CPU's temperature while the jobs ran, per host and job type")
+    a.add_argument("--host", help="with --mem or --heat: only this host's jobs")
     a.add_argument("--tag", help="only jobs whose tag starts with these parts (ht1, ht1:r4all), guessed ~ tags too")
     a.add_argument("dirs", nargs="*", default=["/bkoscratch/wear"])
     o = a.parse_args()
     if o.depth is None:
-        o.depth = 1 if o.mem else 2
+        o.depth = 1 if o.mem or o.heat else 2
     if o.depth < 0:
         a.error("--depth: 0 or more")
     if o.mem:
         mem_report(read_jobs(o.dirs), o.since, o.depth, o.tag, o.host)
+        return
+    if o.heat:
+        heat_report(read_jobs(o.dirs), read_temps(o.dirs), o.since, o.top, o.depth, o.tag, o.host)
         return
     rows, names = read_smart(o.dirs)
     per_disk = jobs(read_jobs(o.dirs), o.since, o.top, o.depth, o.tag, names)

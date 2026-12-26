@@ -1,0 +1,12 @@
+{
+ "kind": "patch",
+ "harness": "S5",
+ "target": "layout.tier0",
+ "budget_slot_min": 30,
+ "expect": {
+  "kind": "layout",
+  "tier": 0,
+  "check": "plan-start"
+ },
+ "note": "\u00a710 S5 tier 0: load's plan rounds an unaligned partition start down to 1 MiB (commands.rs sfdisk script). Found by og2's plan-text check plan-start (the sfdisk script read back against the drifted layout, no root); with root and the source's tools the case never reaches the dry runs, which read the same mismatch back. Local proof: tests/test_og2_layouts_cargo.py (OG2_CARGO=1)."
+}

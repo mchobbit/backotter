@@ -1,0 +1,114 @@
+running 66 tests
+test load::commands::tests::a_gap_in_btrfs_devids_is_made_or_said ... FAILED
+test load::commands::tests::a_dropped_tpm2_token_is_said_in_the_text_plan ... FAILED
+test load::commands::tests::an_own_key_signed_loader_is_not_replaced_by_an_unsigned_one ... FAILED
+test load::commands::tests::an_opal_segment_is_not_remade_as_software_luks_silently ... FAILED
+test load::commands::tests::audit_r2fields1_systemd_boots_saved_default_is_not_lost_silently ... FAILED
+test load::commands::tests::audit_r2fields4_uefi_entries_keep_inactive_and_out_of_order ... FAILED
+test load::commands::tests::a_new_passphrases_keyslot_takes_a_pbkdf_that_fits_its_use ... FAILED
+test load::commands::tests::a_mirror_disk_that_held_grub_but_debconf_omits_is_not_left_blank_unsaid ... FAILED
+test load::commands::tests::audit_r2fields7_mkfs_xfs_names_projid16_and_asciici ... FAILED
+test load::commands::tests::a_sparse_zvol_is_made_sparse ... FAILED
+test load::commands::tests::a_disk_that_boots_by_bios_too_gets_its_bios_boot_code_back ... FAILED
+test load::commands::tests::audit_r2fields8_grub_in_a_partition_boots_again ... FAILED
+test load::commands::tests::a_filesystem_smaller_than_its_partition_is_made_at_its_size ... FAILED
+test load::commands::tests::btrfs_devids_that_do_not_follow_the_node_names_are_kept ... FAILED
+test load::commands::tests::btrfs_ids_after_a_long_gap_are_kept_or_said_not_to_be ... FAILED
+test load::commands::tests::audit_r2fields2_md_members_keep_write_mostly_and_failfast ... FAILED
+test load::commands::tests::audit_r2fields6_quota_limits_are_not_lost_silently ... FAILED
+test load::fit::tests::a_filesystem_that_filled_its_device_to_whole_blocks_grows ... FAILED
+test load::commands::tests::audit_r2fields5_md_keeps_its_ppl_and_write_journal ... FAILED
+test load::fit::tests::a_shrinking_group_leaves_thin_volumes_alone ... FAILED
+test load::rewrite::tests::audit_r2names4_text_after_the_closing_quote_keeps_the_quote ... FAILED
+test load::commands::tests::audit_zfs2_a_clone_of_an_encrypted_dataset ... FAILED
+test load::commands::tests::md_create_leaves_no_member_out_unsaid ... FAILED
+test load::commands::tests::audit_zfs4_a_sparse_zvol_stays_sparse ... FAILED
+test load::commands::tests::a_crypttab_key_file_gets_its_keyslot_on_the_image_based_systems_too ... FAILED
+test load::commands::tests::an_os_prober_entry_is_kept_or_its_loss_is_said ... FAILED
+test other::geli::tests::og2_2c5b84305ce2573f_a_provider_size_past_u64 ... FAILED
+test other::freebsd::tests::a_ufsid_root_is_not_restored_under_a_new_id ... FAILED
+test load::commands::tests::audit_zfs1_only_the_booted_be_is_mounted_at_the_root ... FAILED
+test load::commands::tests::audit_r2bsd_1_a_freebsd_vdev_by_label_or_id_is_a_device_of_the_layout ... FAILED
+test other::haiku::tests::audit_r2bsd_6_bfs_indices_are_made_again ... FAILED
+test load::commands::tests::audit_r2numbers2_an_ashift_9_pool_is_made_ashift_9_again ... FAILED
+test other::geli::tests::geli_on_a_whole_disk_is_recorded_and_remade ... FAILED
+test other::geli::tests::key_files_of_a_provider_only_fstab_lists ... FAILED
+test load::commands::tests::audit_r2rerun4_a_failed_zfs_format_stage_can_be_run_again ... FAILED
+test probe::lvm::tests::sizes_past_u64_are_unknown ... FAILED
+test report::zfs::tests::audit_r2names2_property_values_with_newline_or_tab_are_recorded_whole ... FAILED
+test other::labelled::tests::audit_r2bsd_7_netbsd_quotas_are_on_again ... FAILED
+test other::labelled::tests::audit_r2bsd_5_ffsv2ea_is_recreated_with_extended_attributes ... FAILED
+test other::labelled::tests::audit_r2bsd_3_openbsd_on_gpt_is_refused_or_planned_on_real_nodes ... FAILED
+test other::load::tests::audit_r2numbers3_a_netbsd_disk_over_2_tib_keeps_its_size ... FAILED
+test load::exec::tests::audit_r2rerun3_start_again_after_a_failure_inside_a_btrfs_top ... FAILED
+test other::load::tests::audit_r2bsd_2_an_imaged_esps_fallback_loader_is_not_overwritten ... FAILED
+test other::geli::tests::audit_r2errors1_tunefs_acls_are_dumped ... FAILED
+test other::freebsd::tests::a_data_mount_the_dump_cannot_resolve_is_not_dropped ... FAILED
+test other::load::tests::audit_r2bsd_8_a_disklabel_without_an_mbr_is_written ... FAILED
+test other::load::tests::audit_r2bsd_4_a_fat_beside_the_bsd_slice_is_not_made_on_a_missing_node ... FAILED
+test scenarios::puppy::audit_niche2_bios_booted_puppy_is_refused_or_keeps_its_boot_code ... FAILED
+test scenarios::records::records_6_subvolume_names_keep_their_white_space ... FAILED
+test scenarios::records::records_3_md_identity_without_udev ... FAILED
+test scenarios::steamos::steamos_files_under_mnt_are_said ... FAILED
+test scenarios::records::records_4_subvolume_with_a_space_is_a_backup_source ... FAILED
+test scenarios::luks_keys::a_key_file_systemd_finds_by_name_is_not_left_without_its_keyslot_silently ... FAILED
+test scenarios::tinyhat::audit_niche4_gap_read_short_is_not_kept_as_whole ... FAILED
+test source::tests::an_fstab_kernel_name_isnt_read_in_the_sticks_numbering_without_a_word ... FAILED
+test scenarios::rawvol::no_raw_write_under_an_open_luks_on_a_thin_origin ... FAILED
+test scenarios::records::records_5_unmounted_btrfs_raid1_profiles ... FAILED
+test scenarios::zfs_root::audit_r2fields3_zfs_space_quotas_and_delegations_are_asked_for ... FAILED
+test scenarios::records::records_7b_latin1_mount_point ... FAILED
+test scenarios::vanilla::vanilla_future_root_mounted_elsewhere ... FAILED
+test scenarios::records::records_1_fat_label_in_the_oem_code_page ... FAILED
+test scenarios::tinyhat::audit_niche3_esp_keeps_the_tz_of_the_mount_it_was_read_through ... FAILED
+test scenarios::records::records_7a_latin1_ext_label ... FAILED
+test scenarios::tinyhat::audit_niche1_fourth_partition_is_not_made_again_empty ... FAILED
+test other::haiku::tests::an_esp_too_big_to_image_is_said ... FAILED
+test scenarios::centos::r2bugreport_4_a_foreign_package_database_does_not_hide_rpms ... FAILED
+test result: FAILED. 0 passed; 66 failed; 0 ignored; 0 measured; 2364 filtered out; finished in 7.07s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+running 3 tests
+test og2_322f48a8244e45ed ... FAILED
+test og2_cc86b89ed51d83a7 ... FAILED
+test og2_c24ec14ded045932 ... FAILED
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.01s
+error: test failed, to rerun pass `--lib`
+error: test failed, to rerun pass `--test og2_regress`
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+error: 2 targets failed:
+    `--lib`
+    `--test og2_regress`

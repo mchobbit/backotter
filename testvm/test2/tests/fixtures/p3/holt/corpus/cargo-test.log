@@ -250,7 +250,7 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
      Running tests/corpus_build.rs (/mnt/bko-ram/t2core-P3-holt2/target/debug/deps/corpus_build-3ddc8eb1276f7997)
 
 running 3 tests
-test corpus_build ... ignored
+test corpus_build ... ignored, needs BKO_HOLT_CORPUS_RAW and BKO_HOLT_CORPUS_OUT
 test e_mail_shapes ... ok
 test boot_code_is_filled_to_its_length ... ok
 
@@ -301,8 +301,8 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
      Running tests/root_stack.rs (/mnt/bko-ram/t2core-P3-holt2/target/debug/deps/root_stack-05594339638694c4)
 
 running 2 tests
-test md_luks_lvm_stack ... ignored
-test zfs_mirror_pool ... ignored
+test md_luks_lvm_stack ... ignored, root only: loop devices, md, LUKS, LVM, ext4 and XFS
+test zfs_mirror_pool ... ignored, root only: loop devices and a ZFS pool
 
 test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
 

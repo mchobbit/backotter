@@ -15,6 +15,8 @@ contract).  One tree shape serves every role:
     ROOT/forms/OBJECT.json              OBJECT holds its zstd form in its place (compress, section 3.0b)
     $BKO_WORK/vms/G -> ROOT/live/G/VID/G   a cache host's guest, made by link (gc rule f)
     ROOT/lock                           fetch, materialize and gc, one at a time
+    ROOT/holds/in.NAME/TOKEN            a build's hold on an inputs version (docs/design/iso-store.md 1.7)
+    /bkoscratch/rebuild-inputs/NAME -> ROOT/live/in.NAME/VID/in.NAME   link --inputs (reflink copies, 0555 dirs)
 
 Chopin's root is the mirror, the only publisher; Bigfoot's is the master,
 written only by push (rsync into its staging, then mv), and only Chopin
@@ -113,6 +115,27 @@ LINK_TMP_RE = re.compile(r"\.(.+)\.vm-store-link\.(\d+)")      # link's temp lin
 SKIP_GLOBS = ["*.log", "build.exit", "*.png", ".vm-update*", "*.lock", "image-stat.json", "image-fingerprint.json",
               "rebuild-boot*", "*.iso", "*.iso.*", "*.img", "*.img.*", "*.raw*", "*.tar*", "*.tgz", "*.xz",
               "*.bz2", "*.zst", ".vm-store.json"]
+# Rebuild inputs (manifest kind "inputs", docs/design/iso-store.md): entries in.NAME, one per
+# /bkoscratch/rebuild-inputs/NAME folder, linked there by `link --inputs`.
+INPUTS = "inputs"
+INPUTS_PREFIX = "in."
+DEFAULT_INPUTS_DIR = "/bkoscratch/rebuild-inputs"           # VM_STORE_INPUTS_DIR
+DEFAULT_INPUTS_ATTIC = "/bkoscratch/iso-attic"              # VM_STORE_INPUTS_ATTIC: link --adopt's moved folders
+DEFAULT_INPUTS_CAP = "120G"                                 # the mirror's inputs_cap (D7)
+DEFAULT_INPUTS_HOT = "7d"                                   # VM_STORE_INPUTS_HOT: a stamp keeps an inputs version (mirror)
+DEFAULT_WT_GLOB = "/bkoscratch/*-wt"                        # VM_STORE_INPUTS_WT: status --inputs' OS-session dirs
+KEEP_HOT_FILE = Path(__file__).resolve().parent / "inputs-keep-hot"
+HOLD_PID_HOURS = 72                                         # caps a pid hold whose owner can't be checked
+HOLD_HOURS = 12                                             # a hold without a pid
+TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}")
+# Section 1.4: what an inputs folder's walk leaves out (files; dirs), and what refuses it.
+INPUT_SKIP = ["*.part", "*.part.*", "*.joined", ".partial", "*.pid", "*.log", "dl.log"]
+INPUT_DERIVED = ["*-auto-part-*.iso*", "*-bko-*.iso*"]       # a builder's cache (qubes43, proxmox9), not an input
+INPUT_SCRATCH_DIRS = ["x", "peek", "extract", "inspect", "try[0-9]*"]
+PART_N_RE = re.compile(r".+\.part\.\d+")                   # a live split download
+# status --inputs: install media in an OS session's *-wt dir (guest disks, *.qcow2, are not)
+MEDIA_GLOBS = ["*.iso", "*.img", "*.img.*", "*.raw", "*.raw.*", "*.erofs", "*.squashfs", "*.sfs", "*.txz",
+               "*.tar.*", "*.tgz", "*.zst"]
 
 
 class StoreError(Exception):
@@ -137,6 +160,12 @@ class Unreachable(StoreError):
 
 class Unhealthy(Unreachable):
     """Bigfoot answered, but its pool isn't fit to use (bigfoot_gate)."""
+
+
+class NoEntry(StoreError):
+    """No such rebuild-inputs entry (in.NAME) anywhere a source answered: rebuild-one's cue to
+    fall back to vms/G (iso-store.md section 3.1)."""
+    rc = 6
 
 
 def say(msg: str) -> None:
@@ -516,6 +545,7 @@ class Source:
         m = re.fullmatch(r"([^/:]+):(/.*)", spec)
         self.host, self.path = (m[1], m[2].rstrip("/") or "/") if m else (None, spec.rstrip("/") or "/")
         self.cfg = cfg                         # Bigfoot's: stage, bwlimit, health gate, rsync timeout
+        self.compress = True                   # Bigfoot's: zstd on the wire (not for inputs: ISOs don't compress)
         self.down = False                      # it didn't answer: not tried again in this run
         self.gated: str | None = None          # Bigfoot's: "" once its pool passed the gate, else why not
         self.probed = False                    # Bigfoot's: a failed rsync ran the probe once
@@ -588,8 +618,10 @@ class Source:
         if self.host:
             cmd += ["-e", SSH_E]
         if self.bigfoot:
-            cmd += [f"--bwlimit={self.cfg.bwlimit}", "--compress", "--compress-choice=zstd", "--compress-level=1",
-                    xfer_rsync_path(self.cfg), f"--timeout={self.cfg.rsync_timeout}"]
+            cmd += [f"--bwlimit={self.cfg.bwlimit}"]
+            if self.compress:
+                cmd += ["--compress", "--compress-choice=zstd", "--compress-level=1"]
+            cmd += [xfer_rsync_path(self.cfg), f"--timeout={self.cfg.rsync_timeout}"]
         return cmd + [self.url(rel), dest]
 
 
@@ -655,6 +687,15 @@ class Config:
         if not rt.isdigit() or int(rt) == 0:
             raise Usage(f"VM_STORE_RELINK_TIMEOUT is seconds (> 0), not {rt!r}")
         self.relink_timeout = int(rt)
+        # Rebuild inputs (kind inputs, docs/design/iso-store.md): where link --inputs puts its
+        # links, where --adopt moves a real folder, how materialize makes the live copies.
+        self.inputs_dir = Path(env.get("VM_STORE_INPUTS_DIR") or DEFAULT_INPUTS_DIR)
+        self.inputs_attic = Path(env.get("VM_STORE_INPUTS_ATTIC") or DEFAULT_INPUTS_ATTIC)
+        self.inputs_copy = env.get("VM_STORE_INPUTS_COPY") or "reflink"
+        if self.inputs_copy not in ("reflink", "full"):
+            raise Usage(f"VM_STORE_INPUTS_COPY is reflink or full, not {self.inputs_copy!r}")
+        self.keep_hot_file = Path(env.get("VM_STORE_INPUTS_KEEP_HOT") or KEEP_HOT_FILE)
+        self.wt_glob = env.get("VM_STORE_INPUTS_WT") if env.get("VM_STORE_INPUTS_WT") is not None else DEFAULT_WT_GLOB
         self._sources: list[Source] | None = None
 
     @property
@@ -740,8 +781,20 @@ class Store:
         self.live = self.root / "live"
         self.used = self.root / "used"
         self.forms = self.root / "forms"            # zstd forms' records (section 3.0b)
-        for d in (self.incoming, self.guests, self.live, self.used, self.forms):
+        self.holds = self.root / "holds"            # holds/in.NAME/TOKEN: a build's hold (iso-store.md 1.7)
+        for d in (self.incoming, self.guests, self.live, self.used, self.forms, self.holds):
             d.mkdir(parents=True, exist_ok=True)
+        # Kind inputs on this root (iso-store.md 1.7, D7): the mirror's cap for resident inputs,
+        # the switch that lets it prune them at all (default off), and how long a stamp keeps one.
+        env = cfg.env
+        self.inputs_cap = parse_size(env.get("VM_STORE_INPUTS_CAP") or self.meta.get("inputs_cap")
+                                     or (DEFAULT_INPUTS_CAP if self.role == "mirror" else None))
+        ip = str(env.get("VM_STORE_INPUTS_PRUNE") or self.meta.get("inputs_prune") or "0")
+        if ip not in ("0", "1"):
+            raise Usage(f"VM_STORE_INPUTS_PRUNE (or store.json's inputs_prune) is 0 or 1, not {ip!r}")
+        self.inputs_prune = ip == "1"
+        self.inputs_hot = parse_age(str(env.get("VM_STORE_INPUTS_HOT") or self.meta.get("inputs_hot")
+                                        or DEFAULT_INPUTS_HOT))
 
     def lock(self):
         return flocked(self.root / "lock")
@@ -754,8 +807,12 @@ class Store:
                       and OBJ_RE.fullmatch(e.name))
 
     def use(self) -> int:
-        """What the objects and .incoming hold on disk (st_blocks)."""
-        return sum(allocated(self.obj(n)) for n in self.object_names()) + tree_allocated(self.incoming)
+        """What the objects and .incoming hold on disk (st_blocks); with VM_STORE_INPUTS_COPY=full
+        also the inputs' live copies, which then share no blocks with their objects."""
+        n = sum(allocated(self.obj(n)) for n in self.object_names()) + tree_allocated(self.incoming)
+        if self.cfg.inputs_copy == "full" and self.live.is_dir():
+            n += sum(tree_allocated(e) for e in self.live.iterdir() if e.name.startswith(INPUTS_PREFIX))
+        return n
 
     def free(self) -> int:
         return free_bytes(self.root)
@@ -867,6 +924,9 @@ def check_manifest(m: dict, guest: str, vid: str) -> None:
     for o in manifest_objects(m):
         if not OBJ_RE.fullmatch(o):
             raise StoreError(f"manifest {guest}@{vid} names a bad object {o!r}")
+    for rel in m.get("files", {}):
+        if not rel or os.path.isabs(rel) or ".." in Path(rel).parts:
+            raise StoreError(f"manifest {guest}@{vid} names a file outside its folder: {rel!r}")
 
 
 # A version's manifest "kind" (section 1.5): absent for a guest (every manifest before it),
@@ -894,6 +954,26 @@ def disksets(store: Store) -> set[str]:
     """The names here whose latest version is a disk set."""
     return {p.name for p in store.guests.iterdir() if p.is_dir() and latest_kind(store, p.name) == DISKSET} \
         if store.guests.is_dir() else set()
+
+
+# What each kind but a guest is called in messages: neither is ever linked into vms/, relinked
+# or a row of status --farm (iso-store.md 1.1: "kind != guest" wherever a disk set was meant).
+KIND_LABEL = {DISKSET: "a disk set", "inputs": "rebuild inputs"}
+
+
+def nonguests(store: Store) -> dict[str, str]:
+    """{name: kind} of the names here whose latest version is no guest (a disk set, inputs)."""
+    out = {}
+    for p in sorted(store.guests.iterdir()) if store.guests.is_dir() else []:
+        if p.is_dir():
+            k = latest_kind(store, p.name)
+            if k != "guest":
+                out[p.name] = k
+    return out
+
+
+def kind_label(kind: str) -> str:
+    return KIND_LABEL.get(kind, f"a {kind}")
 
 
 def parse_ref(ref: str) -> tuple[str, str | None]:
@@ -1275,9 +1355,11 @@ def crash_point(name: str) -> None:
 
 
 def commit_version(store: Store, guest: str, vid: str, m: dict, staged: list[tuple[Path, str]],
-                   set_latest: bool) -> tuple[bool, str]:
+                   set_latest: bool, whole: bool = False) -> tuple[bool, str]:
     """Section 2.4 step 9, under .publish.lock: objects, then the manifest, then latest.
-    Returns (published, what happened)."""
+    Returns (published, what happened).  WHOLE (an inputs publish, which takes no fleet lock):
+    every object the manifest names that STAGED doesn't bring must be here still (a prune
+    of another version may have deleted a shared one meanwhile); else nothing is installed."""
     with flocked(store.root / ".publish.lock"):
         vd = store.vdir(guest)
         if (vd / f"{vid}.json.sha256").exists():
@@ -1287,6 +1369,15 @@ def commit_version(store: Store, guest: str, vid: str, m: dict, staged: list[tup
                 with contextlib.suppress(FileNotFoundError):
                     tmp.unlink()
             return False, "already published; " + relatest(store, guest, vid, set_latest)
+        if whole:
+            mine = {n for _, n in staged}
+            gone = [o for o in manifest_objects(m) if o not in mine and not store.obj(o).is_file()]
+            if gone:
+                for tmp, _name in staged:
+                    with contextlib.suppress(FileNotFoundError):
+                        tmp.unlink()
+                raise StoreError(f"{guest}: {len(gone)} object(s) it shares with another version went meanwhile "
+                                 f"(a prune; first {gone[0][:19]}…): nothing published; publish it again")
         for tmp, name in staged:
             dst = store.obj(name)
             if dst.exists():
@@ -1353,6 +1444,8 @@ def publish_one(cfg: Config, store: Store, guest: str, gdir: Path, a, follow: bo
     """FOLLOW (publish --changed --stateless): latest follows vms/GUEST, as --set-latest."""
     if not GUEST_RE.fullmatch(guest):
         raise Usage(f"not a guest name: {guest!r}")
+    if getattr(a, "inputs", False):
+        return publish_inputs(cfg, store, guest, gdir, a)
     if not gdir.is_dir():
         raise StoreError(f"no such guest folder: {gdir}")
     kind = DISKSET if getattr(a, "diskset", False) else "guest"
@@ -1526,6 +1619,13 @@ def cmd_publish(cfg: Config, a) -> int:
         raise Usage("--from takes one GUEST")
     if getattr(a, "diskset", False) and not a.from_dir:
         raise Usage("--diskset goes with --from")
+    if getattr(a, "inputs", False):
+        if not a.from_dir:
+            raise Usage("--inputs goes with --from DIR (publish --from DIR --inputs in.NAME)")
+        if getattr(a, "diskset", False):
+            raise Usage("--inputs or --diskset, not both")
+    elif getattr(a, "include", None) or getattr(a, "exclude", None):
+        raise Usage("--include and --exclude go with --inputs")
     stateless = [g for v in a.stateless for g in v.replace(",", " ").split()]
     if stateless and not a.changed:
         raise Usage("--stateless goes with --changed (publish GUEST publishes a state-less guest by name)")
@@ -1571,7 +1671,10 @@ def cmd_publish(cfg: Config, a) -> int:
             + (f"; state-less, to hash: {' '.join(sorted(extra))}" if extra else ""))
     elif a.from_dir:
         d = Path(a.from_dir)
-        jobs = [(a.guests[0] if a.guests else d.resolve().name, d, False)]
+        # inputs: by the path as given (a rebuild-inputs/NAME that is a store link resolves to .../in.NAME)
+        default = (INPUTS_PREFIX + Path(os.path.abspath(d)).name if getattr(a, "inputs", False)
+                   else d.resolve().name)
+        jobs = [(a.guests[0] if a.guests else default, d, False)]
     elif a.guests:
         jobs = [(g, cfg.vms / g, False) for g in a.guests]
     else:
@@ -1588,8 +1691,9 @@ def cmd_publish(cfg: Config, a) -> int:
     # The caches follow: each cache host links the guests whose latest moved, while push
     # (if asked) runs; publish's own locks are released by now.
     moved = [g for g in names if latest_vid(store, g) not in (None, before[g])]
-    for g in [g for g in moved if latest_kind(store, g) == DISKSET]:
-        say(f"{g}: a disk set: no cache host links it")
+    pruned_too = [g for g in moved if latest_kind(store, g) != DISKSET]   # retention follows (inputs too)
+    for g in [g for g in moved if latest_kind(store, g) != "guest"]:
+        say(f"{g}: {kind_label(latest_kind(store, g))}: no cache host links it")
         moved.remove(g)
     remotes, box, bg = Remotes(), {}, None
     if moved and not a.no_relink and not a.dry_run:
@@ -1612,9 +1716,9 @@ def cmd_publish(cfg: Config, a) -> int:
             except StoreError as e:
                 say(f"push failed (the publish stands; status shows what is unpushed): {e}")
                 rc = rc or e.rc
-        if moved and not pushed and not a.dry_run:
+        if pruned_too and not pushed and not a.dry_run:
             # the version it superseded goes here once Bigfoot holds it (else at the next push)
-            auto_prune(cfg, store, "publish", guests=set(moved))
+            auto_prune(cfg, store, "publish", guests=set(pruned_too))
         if bg:
             bg.join()
     finally:
@@ -2086,11 +2190,14 @@ def cmd_push(cfg: Config, a) -> int:
 
 def resolve_latest(store: Store, guest: str, srcs: list[Source], offline: bool) -> tuple[str, str, bytes | None]:
     """(VID, manifest sha, the source's latest line to cache once its manifest checks out, or None)."""
+    inputs = guest.startswith(INPUTS_PREFIX)
     if store.role == "mirror" or offline:
         got = store.latest(guest)
         if not got:
-            raise StoreError(f"no latest for {guest} here" + (" (--offline)" if offline else ""))
+            raise (NoEntry if inputs and store.role == "mirror" else StoreError)(
+                f"no latest for {guest} here" + (" (--offline)" if offline else ""))
         return got[0], got[1], None
+    answered = False
     for s in srcs:
         try:
             data = s.read(f"guests/{guest}/latest")
@@ -2098,12 +2205,14 @@ def resolve_latest(store: Store, guest: str, srcs: list[Source], offline: bool) 
             say(f"{e}")
             continue
         if data is None:
+            answered = True
             continue
         vid, sha = parse_latest(data.decode())
         return vid, sha, data
     got = store.latest(guest)
     if not got:
-        raise StoreError(f"no source has a latest for {guest}, and none is cached here")
+        raise (NoEntry if inputs and answered else StoreError)(
+            f"no source has a latest for {guest}, and none is cached here")
     say(f"warning: no source answered for {guest}; using the cached latest {got[0]}")
     return got[0], got[1], None
 
@@ -2192,8 +2301,10 @@ def marker_ok(leaf: Path, sha: str) -> bool:
         return False
 
 
-def materialize(store: Store, guest: str, vid: str, m: dict, sha: str) -> Path:
+def materialize(store: Store, guest: str, vid: str, m: dict, sha: str, cfg: Config | None = None) -> Path:
     """Section 1.7, under lock: live/G/VID/G/, made in a tmp dir and renamed."""
+    if manifest_kind(m) == INPUTS:
+        return materialize_inputs(cfg or store.cfg, store, guest, vid, m, sha)
     live = store.live / guest / vid
     leaf = live / guest
     if live.exists():
@@ -2232,7 +2343,10 @@ def materialize(store: Store, guest: str, vid: str, m: dict, sha: str) -> Path:
     return leaf
 
 
-def ensure(cfg: Config, store: Store, ref: str, offline: bool) -> dict:
+def ensure(cfg: Config, store: Store, ref: str, offline: bool, skip_token: str | None = None) -> dict:
+    """GUEST@VID whole here (fetched, materialized); its folder.  Kind inputs (iso-store.md):
+    stamped on the mirror too, a pruned version fetched back from Bigfoot on the mirror, and a
+    live copy that changed rebuilt from the objects unless a live hold (but SKIP_TOKEN's) names it."""
     if store.role == "master":
         raise StoreError("ensure doesn't run on the master (Bigfoot)")
     guest, vid = parse_ref(ref)
@@ -2242,6 +2356,7 @@ def ensure(cfg: Config, store: Store, ref: str, offline: bool) -> dict:
     if vid is None:
         vid, want, line = resolve_latest(store, guest, srcs, offline)
     m, sha = resolve_manifest(store, guest, vid, want, srcs)
+    kind = manifest_kind(m)
     lp = store.guests / guest / "latest"
 
     def keep_latest() -> None:
@@ -2250,27 +2365,70 @@ def ensure(cfg: Config, store: Store, ref: str, offline: bool) -> dict:
         if line is not None and (not lp.exists() or lp.read_bytes() != line):
             write_atomic(lp, line)
     objs = manifest_objects(m)
-    if store.role == "cache":
+    if store.role == "cache" or kind == INPUTS:
         for o in objs:                         # first: gc keeps the whole version from now on (rule c)
             store.stamp(o)
     leaf = store.live / guest / vid / guest
     result = {"dir": str(leaf), "version": vid, "disks": [d["name"] for d in m["disks"]], "objects": objs}
-    if all(store.obj(o).is_file() for o in objs) and marker_ok(leaf, sha):
-        keep_latest()
-        return result
-    with store.lock():
-        sizes = object_sizes(m)
-        for o in objs:
-            if store.obj(o).is_file():
-                continue
-            if store.role == "mirror":
-                raise StoreError(f"{guest}@{vid}: object {o} is missing from the mirror (damage): vm-store verify")
+    if kind != "guest":
+        result["kind"] = kind
+    if kind == INPUTS:
+        result["files"] = sorted(m.get("files", {}))
+    # Section 3.2: on the mirror, an inputs version pruned here comes back from Bigfoot.
+    back = store.role == "mirror" and kind == INPUTS and store.is_pruned(guest, vid)
+    whole = all(store.obj(o).is_file() for o in objs)
+    if not (whole and marker_ok(leaf, sha)):
+        if back and not whole:
             if offline:
-                raise StoreError(f"{guest}@{vid}: object {o} isn't here, and --offline fetches nothing")
-            need_room(cfg, store, sizes.get(o, 0), protect=set(objs))
-            fetch_object(store, o, srcs)
-        materialize(store, guest, vid, m, sha)
+                raise StoreError(f"{guest}@{vid} was pruned here (Bigfoot holds it), and --offline fetches nothing")
+            src = bigfoot_source(cfg)
+            try:
+                src.check()
+            except Unreachable as e:           # its pool not ONLINE, or ssh to it failing (section 3.1)
+                raise Unhealthy(f"{guest} is only on Bigfoot and Bigfoot's pool is not readable ({e})")
+            srcs = [src]
+            sizes = object_sizes(m)
+            need = sum(sizes.get(o, 0) for o in set(objs) if not store.obj(o).is_file())
+            inputs_room(cfg, store, need, {(guest, vid)})
+        with store.lock():
+            sizes = object_sizes(m)
+            for o in objs:
+                if store.obj(o).is_file():
+                    continue
+                if store.role == "mirror" and not back:
+                    raise StoreError(f"{guest}@{vid}: object {o} is missing from the mirror (damage): vm-store verify")
+                if offline:
+                    raise StoreError(f"{guest}@{vid}: object {o} isn't here, and --offline fetches nothing")
+                if store.role == "cache":
+                    need_room(cfg, store, sizes.get(o, 0), protect=set(objs))
+                try:
+                    fetch_object(store, o, srcs)
+                except StoreError as e:
+                    if back and srcs[0].down:  # Bigfoot stopped answering, or its pool went
+                        raise Unhealthy(f"{guest} is only on Bigfoot and Bigfoot's pool is not readable ({e})")
+                    raise
+            materialize(store, guest, vid, m, sha, cfg)
+            keep_latest()
+    else:
         keep_latest()
+    if back and all(store.obj(o).is_file() for o in objs):
+        with contextlib.suppress(FileNotFoundError):
+            store.pruned_marker(guest, vid).unlink()
+            say(f"{guest}@{vid}: whole here again (fetched back from Bigfoot); no longer pruned")
+    if kind == INPUTS:
+        changed = inputs_changed(leaf, m)
+        if changed:
+            held = [t for t in live_holds(store).get((guest, vid), []) if t != skip_token]
+            if held:
+                say(f"{guest}@{vid}: live copies changed ({', '.join(changed[:5])}"
+                    + (f" and {len(changed) - 5} more" if len(changed) > 5 else "")
+                    + f"); held by {', '.join(held)}, so left as they are")
+                result["changed"] = changed
+            else:
+                with store.lock():
+                    rebuild_inputs(cfg, store, leaf, m, changed)
+                say(f"{guest}@{vid}: rebuilt {len(changed)} changed live cop{'y' if len(changed) == 1 else 'ies'} "
+                    f"from the objects: {', '.join(changed[:5])}")
     return result
 
 
@@ -2360,9 +2518,13 @@ def link_one(cfg: Config, store: Store, ref: str, offline: bool, dry: bool) -> s
     srcs = [] if offline else [s for s in cfg.sources if not (s.host is None and os.path.realpath(s.path)
                                                                == os.path.realpath(store.root))]
     vid, sha = (want, None) if want else resolve_latest(store, guest, srcs, offline)[:2]
-    if manifest_kind(resolve_manifest(store, guest, vid, sha, srcs)[0]) == DISKSET:
+    kind = manifest_kind(resolve_manifest(store, guest, vid, sha, srcs)[0])
+    if kind == DISKSET:
         raise StoreError(f"{guest} is a disk set (a test's disks, not a guest): link never puts it in "
                          f"{cfg.vms}; `vm-store ensure {guest}@{vid}` gives its folder")
+    if kind != "guest":
+        raise StoreError(f"{guest} is {kind_label(kind)}, not a guest: link never puts it in {cfg.vms}; "
+                         f"`vm-store link --inputs {guest}` links it into {cfg.inputs_dir}")
     if dry:
         if want is None:
             srcs = [] if offline else [s for s in cfg.sources if not (s.host is None and os.path.realpath(s.path)
@@ -2406,6 +2568,10 @@ def link_one(cfg: Config, store: Store, ref: str, offline: bool, dry: bool) -> s
 
 def cmd_link(cfg: Config, a) -> int:
     store = Store(cfg.root, cfg)
+    if getattr(a, "inputs", False):
+        return cmd_link_inputs(cfg, store, a)
+    if a.adopt or a.hold or a.pid is not None or a.hours is not None:
+        raise Usage("--adopt, --hold, --pid and --hours go with --inputs")
     if store.role != "cache":
         raise StoreError(f"link runs on a cache (a host without a full vms/); {store.root} is a {store.role}")
     if a.all == bool(a.refs):
@@ -2437,6 +2603,1105 @@ def cmd_link(cfg: Config, a) -> int:
     if refs and not a.dry_run and 0 in rcs and cfg.env.get("VM_STORE_LINK_PRUNE") != "0":
         auto_prune(cfg, store, "link")
     return next((c for c in (1, 4, 3, 2) if c in rcs), 0)
+
+
+# --- Rebuild inputs: manifest kind "inputs" (docs/design/iso-store.md) -------------------
+# One entry in.NAME per /bkoscratch/rebuild-inputs/NAME folder: its files as sha256-HEX.file
+# objects (0400), a version "i" + 16 hex of its rel/sha/mode lines, latest always the newest
+# publish.  Live dirs hold reflink copies under the files' own names and modes (leaf dirs 0555);
+# link --inputs points rebuild-inputs/NAME at one; holds keep a version while a build runs.
+
+def check_inputs_name(name: str) -> str:
+    """NAME (in.FOLDER) or Usage; returns FOLDER."""
+    if not name.startswith(INPUTS_PREFIX) or not GUEST_RE.fullmatch(name) or len(name) <= len(INPUTS_PREFIX):
+        raise Usage(f"not an inputs entry name: {name!r} (in.NAME, NAME the rebuild-inputs folder)")
+    folder = name[len(INPUTS_PREFIX):]
+    if "/" in folder or folder in (".", ".."):
+        raise Usage(f"not an inputs entry name: {name!r}")
+    return folder
+
+
+def vid_of_inputs(files: dict[str, tuple[str, str]]) -> str:
+    """Section 1.3: "i" + 16 hex of the sorted REL<tab>SHA<tab>MODE lines."""
+    return "i" + sha256_bytes("".join(f"{r}\t{h}\t{md}\n" for r, (h, md) in sorted(files.items())).encode())[:16]
+
+
+def pid_runs(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def input_files(src: Path, include: list[str] = (), exclude: list[str] = ()) -> list[str]:
+    """Section 1.4: the files of the inputs folder SRC to store (rel paths, sorted), with no
+    SKIP_GLOBS and no size cap.  Skipped (and said): dotfiles, partial downloads, pids, logs,
+    a file with X.part beside it, derived ISOs, study and scratch dirs (x, peek, extract,
+    inspect, try[0-9]*, at the top).  Refused (StoreError, nothing taken): a live download (a running
+    fetch.pid, any *.part.N), a symlink, a *.recovery file (guest state).  INCLUDE globs take
+    a file the skip rules drop; EXCLUDE globs drop a file or dir (matched on rel and name).  The
+    study and scratch dirs are skipped at the folder's top only; a top .vm-store.json always."""
+    def match(rel: str, name: str, globs) -> bool:
+        return any(fnmatch.fnmatch(rel, g) or fnmatch.fnmatch(name, g) for g in globs)
+
+    out: list[str] = []
+    links: list[str] = []
+    refuse: list[str] = []
+    hidden: dict[str, int] = {}
+
+    def file_reason(name: str, siblings: set[str]) -> str | None:
+        if name.startswith("."):
+            return "a dotfile"
+        if any(fnmatch.fnmatch(name, g) for g in INPUT_SKIP):
+            return "a partial download, pid or log"
+        if name + ".part" in siblings:
+            return f"an unfinished download ({name}.part beside it)"
+        if any(fnmatch.fnmatch(name, g) for g in INPUT_DERIVED):
+            return "a derived ISO (its builder makes it again)"
+        return None
+
+    def walk(d: str, rel: str, skipped: str | None) -> None:
+        try:
+            ents = sorted(os.scandir(d), key=lambda e: e.name)
+        except OSError as e:
+            raise StoreError(f"{d}: can't read it ({e.strerror})")
+        names = {e.name for e in ents}
+        for e in ents:
+            r = f"{rel}/{e.name}" if rel else e.name
+            isdir = e.is_dir(follow_symlinks=False)
+            if match(r, e.name, exclude):
+                say(f"  skip {r}{'/' if isdir else ''} (--exclude)")
+                continue
+            if e.is_symlink():
+                if skipped and not match(r, e.name, include):
+                    hidden[skipped] = hidden.get(skipped, 0) + 1
+                else:
+                    links.append(f"{r} -> {os.readlink(e.path)}")
+                continue
+            if isdir:
+                why = skipped
+                # study and scratch dirs at the top only (slackware64/x is Slackware's X series)
+                if why is None and (e.name.startswith(".") or not rel and any(fnmatch.fnmatch(e.name, g)
+                                                                              for g in INPUT_SCRATCH_DIRS)):
+                    why = r
+                    kind = "a dot dir" if e.name.startswith(".") else "a study or scratch dir"
+                    if not include:
+                        say(f"  skip {r}/: {kind}")
+                        continue
+                    hidden[why] = 0
+                    say(f"  skip {r}/: {kind} (but what --include names)")
+                walk(e.path, r, why)
+                continue
+            try:
+                st = e.stat(follow_symlinks=False)
+            except OSError as x:
+                raise StoreError(f"{e.path}: {x.strerror}")
+            if not stat.S_ISREG(st.st_mode):
+                say(f"  skip {r}: not a regular file")
+                continue
+            if r == ".vm-store.json":          # a live dir's record has that name: never an input
+                say(f"  skip {r}: vm-store's record name")
+                continue
+            if e.name == "fetch.pid":
+                try:
+                    pid = int(Path(e.path).read_text().split()[0])
+                except (OSError, ValueError, IndexError):
+                    pid = 0
+                if pid > 0 and pid_runs(pid):
+                    refuse.append(f"{r}: a download runs (pid {pid})")
+                    continue
+            if PART_N_RE.fullmatch(e.name):
+                refuse.append(f"{r}: a split download is under way")
+                continue
+            if e.name.endswith(".recovery") and not skipped:
+                refuse.append(f"{r}: a guest's recovery key (guest state, iso-store.md 1.8): move it out first")
+                continue
+            reason = (f"in {skipped}/" if skipped else None) or file_reason(e.name, names)
+            if reason and not match(r, e.name, include):
+                if skipped:
+                    hidden[skipped] = hidden.get(skipped, 0) + 1
+                else:
+                    say(f"  skip {r}: {reason}")
+                continue
+            out.append(r)
+
+    if not src.is_dir():
+        raise StoreError(f"no such inputs folder: {src}")
+    walk(str(src), "", None)
+    for d, n in sorted(hidden.items()):
+        if n:
+            say(f"  skip {n} file(s) under {d}/")
+    for x in links:
+        say(f"  symlink {x}")
+    if links:
+        raise StoreError(f"{src}: {len(links)} symlink(s) (first {links[0]}): an inputs entry takes regular files "
+                         f"only; move them out (or --exclude them)")
+    if refuse:
+        for x in refuse:
+            say(f"  refused: {x}")
+        raise StoreError(f"{src}: {refuse[0]}" + (f" (and {len(refuse) - 1} more)" if len(refuse) > 1 else "")
+                         + "; nothing taken")
+    return sorted(out)
+
+
+def install_staged(store: Store, staged: list[tuple[Path, str]]) -> None:
+    """STAGED's (tmp, object) into objects/ (fsync first, 0400 or 0444, by rename; a dup dropped)."""
+    for tmp, name in staged:
+        dst = store.obj(name)
+        if dst.exists():
+            with contextlib.suppress(FileNotFoundError):
+                tmp.unlink()
+            continue
+        fsync_file(tmp)
+        os.chmod(tmp, 0o444 if name.endswith(".qcow2") else 0o400)
+        os.rename(tmp, dst)
+    fsync_dir(store.objects)
+
+
+def publish_inputs(cfg: Config, store: Store, name: str, src: Path, a) -> int:
+    """Section 2: publish --from DIR --inputs in.NAME, on the mirror: DIR's files (input_files)
+    as .file objects, reflinked into .incoming where the file system can (a reflink counts as no
+    new room, anything else its size), under a lock of this entry's own (not vm-update's fleet
+    lock: it reads no guest folder).  latest always moves to it."""
+    check_inputs_name(name)
+    if store.latest(name) and latest_kind(store, name) != INPUTS:
+        raise StoreError(f"{name}'s latest is a {latest_kind(store, name)}, not a {INPUTS}: a name stays one kind")
+    include, exclude = list(getattr(a, "include", None) or []), list(getattr(a, "exclude", None) or [])
+    gd = store.guests / name
+    gd.mkdir(parents=True, exist_ok=True)
+    tmps: list[Path] = []
+    try:
+        with flocked(gd / ".publish.lock", block=False, busy=f"{name}: another publish of it is running"):
+            rels = input_files(src, include, exclude)
+            if not rels:
+                raise StoreError(f"{src}: no input files to store")
+            info: dict[str, dict] = {}
+            for rel in rels:
+                p = src / rel
+                before = stat_key(p)
+                h = sha256_file(p)
+                st = os.stat(p)
+                if stat_key(p) != before:
+                    raise StoreError(f"{name}: {rel} changed while it was hashed; nothing published")
+                info[rel] = {"sha": h, "mode": f"{st.st_mode & 0o7777:04o}", "size": st.st_size, "key": before}
+            vid = vid_of_inputs({r: (f["sha"], f["mode"]) for r, f in info.items()})
+            total = sum(f["size"] for f in info.values())
+            published = (store.vdir(name) / f"{vid}.json.sha256").exists()
+            if published and not store.is_pruned(name, vid):
+                if a.dry_run:
+                    say(f"{name}: {vid} already published")
+                    return 0
+                with flocked(store.root / ".publish.lock"):
+                    say(f"{name}: {vid} already published; {relatest(store, name, vid, True)}")
+                print(f"{name} {vid}")
+                return 0
+            todo: dict[str, str] = {}          # sha -> the first rel that has it, whose object is missing
+            for rel, f in info.items():
+                if not store.obj(f"sha256-{f['sha']}.file").exists():
+                    todo.setdefault(f["sha"], rel)
+            free_of = {sha: reflink_ok(src / rel, store.incoming) for sha, rel in todo.items()}
+            need = sum(info[rel]["size"] for sha, rel in todo.items() if not free_of[sha])
+            publish_room(store, name, need, reflinked=bool(todo) and need == 0)
+            if a.dry_run:
+                say(f"{name}: would publish {len(rels)} file(s), {gib(total)} ({len(todo)} new object(s), "
+                    f"{gib(need)} new room) as {vid}")
+                return 0
+            staged: list[tuple[Path, str]] = []
+            how: set[str] = set()
+            for h, rel in todo.items():
+                p, tmp = src / rel, store.incoming / f"tmp.{secrets.token_hex(8)}"
+                tmps.append(tmp)
+                if free_of[h]:
+                    try:
+                        how.add(copy_file(p, tmp, "reflink"))
+                    except ReflinkFailed as e:
+                        say(f"{name}: {e}; copying it instead")
+                        publish_room(store, name, info[rel]["size"])
+                        how.add(copy_file(p, tmp, "plain"))
+                else:
+                    how.add(copy_file(p, tmp, cfg.copy))
+                if stat_key(p) != info[rel]["key"] or sha256_file(tmp) != h:
+                    raise StoreError(f"{name}: {rel} changed during the copy; nothing published")
+                staged.append((tmp, f"sha256-{h}.file"))
+            if published:                       # pruned here: these bytes bring its objects back
+                with flocked(store.root / ".publish.lock"):
+                    install_staged(store, staged)
+                    tmps.clear()
+                    got = store.manifest(name, vid)
+                    objs = manifest_objects(got[0]) if got else []
+                    if not got or not all(store.obj(o).is_file() for o in objs):
+                        raise StoreError(f"{name}: {vid} was pruned here, and an object of it went again meanwhile "
+                                         f"(a prune): publish it again")
+                    for o in objs:                 # used now: VM_STORE_INPUTS_HOT keeps it from the next prune
+                        store.stamp(o)
+                    with contextlib.suppress(FileNotFoundError):
+                        store.pruned_marker(name, vid).unlink()
+                    say(f"{name}: {vid} was pruned here; whole again; {relatest(store, name, vid, True)}")
+                print(f"{name} {vid}")
+                return 0
+            m = {"schema": SCHEMA, "guest": name, "version": vid, "kind": INPUTS, "generation": None,
+                 "updates": None, "parent": None, "published": utc_now(),
+                 "publisher": {"host": here(), "from": str(src.resolve()), "testvm_commit": testvm_commit(),
+                               "tool": TOOL, "copy": "reflink" if how == {"reflink"} else "plain" if how else "none"},
+                 "note": a.note or "", "disks": [],
+                 "files": {rel: {"object": f"sha256-{f['sha']}.file", "mode": f["mode"], "size": f["size"]}
+                           for rel, f in sorted(info.items())},
+                 "filter": {"include": include, "exclude": exclude}}
+            done, what = commit_version(store, name, vid, m, staged, True, whole=True)
+            tmps.clear()
+            say(f"{name}: {vid} {'published (' + str(len(rels)) + ' files, ' + gib(total) + '); ' + what if done else what}")
+            print(f"{name} {vid}")
+            return 0
+    finally:
+        for p in tmps:
+            with contextlib.suppress(FileNotFoundError):
+                p.unlink()
+
+
+def inputs_objects(store: Store) -> set[str]:
+    """The objects every inputs manifest here names."""
+    return {o for _, _, m, _ in store.manifests() if manifest_kind(m) == INPUTS for o in manifest_objects(m)}
+
+
+def inputs_resident(store: Store) -> int:
+    """What the objects of the inputs versions not pruned here hold on disk (each once)."""
+    objs = {o for g, v, m, _ in store.manifests() if manifest_kind(m) == INPUTS and not store.is_pruned(g, v)
+            for o in manifest_objects(m)}
+    return sum(allocated(store.obj(o)) for o in objs if store.obj(o).is_file())
+
+
+def keep_hot_names(cfg: Config) -> list[str]:
+    """testvm/store/inputs-keep-hot: entry names (or globs) the mirror never prunes, # comments."""
+    try:
+        text = cfg.keep_hot_file.read_text()
+    except FileNotFoundError:
+        return []
+    return [w for line in text.splitlines() for w in line.split("#", 1)[0].split()]
+
+
+def keep_hot(name: str, names: list[str]) -> bool:
+    return any(fnmatch.fnmatch(name, g) for g in names)
+
+
+def rm_tree(p: Path | str) -> None:
+    """shutil.rmtree, after giving every real dir under P u+rwx (an inputs leaf is 0555)."""
+    p = str(p)
+    with contextlib.suppress(OSError):
+        if not os.path.islink(p):
+            os.chmod(p, 0o755)
+    for dp, dns, _ in os.walk(p):
+        for d in dns:
+            q = os.path.join(dp, d)
+            with contextlib.suppress(OSError):
+                if not os.path.islink(q):
+                    os.chmod(q, 0o755)
+    shutil.rmtree(p, ignore_errors=True)
+
+
+def inputs_link(cfg: Config, name: str) -> Path:
+    return cfg.inputs_dir / check_inputs_name(name)
+
+
+def drop_inputs_link(cfg: Config, store: Store, name: str, vid: str) -> None:
+    """The inputs dir's link for NAME, when it names NAME@VID here: gone with that version."""
+    try:
+        p = inputs_link(cfg, name)
+    except Usage:
+        return
+    if p.is_symlink() and link_into(store, p) == (name, vid):
+        with contextlib.suppress(FileNotFoundError):
+            p.unlink()
+        say(f"gc: removed the link {p} ({name}@{vid} is no longer here)")
+
+
+def input_room(cfg: Config, store: Store, size: int, protect: set[str]) -> None:
+    """A full live copy (VM_STORE_INPUTS_COPY=full) of SIZE bytes: a cache's need_room, the
+    mirror's floor."""
+    if store.role == "cache":
+        need_room(cfg, store, size, protect)
+    elif store.free() - size < store.floor:
+        raise NoRoom(f"a full copy of {gib(size)} would leave {gib(store.free() - size)} free on {store.root}, "
+                     f"below the floor of {gib(store.floor)}")
+
+
+def place_input(cfg: Config, store: Store, obj: Path, dst: Path, f: dict, protect: set[str]) -> str:
+    """Section 1.5: DST, a reflink copy of OBJ (never a full copy, unless VM_STORE_INPUTS_COPY=full,
+    whose size goes through the room check first), with the manifest's mode."""
+    if cfg.inputs_copy == "full":
+        input_room(cfg, store, f.get("size") or os.path.getsize(obj), protect)
+        how = copy_file(obj, dst, "plain")
+    else:
+        try:
+            how = copy_file(obj, dst, "reflink")
+        except ReflinkFailed as e:
+            raise StoreError(f"{e}: the file system refused the clone (VM_STORE_INPUTS_COPY=full makes full copies)")
+    os.chmod(dst, int(f["mode"], 8))
+    return how
+
+
+def inputs_record(leaf: Path) -> dict:
+    try:
+        return json.loads((leaf / ".vm-store.json").read_text()).get("files") or {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def inputs_changed(leaf: Path, m: dict) -> list[str]:
+    """The live copies in LEAF whose size or mtime differ from what materialize recorded (or gone)."""
+    rec = inputs_record(leaf)
+    out = []
+    for rel in sorted(m.get("files", {})):
+        r = rec.get(rel) or {}
+        try:
+            st = os.lstat(leaf / rel)
+        except OSError:
+            out.append(rel)
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_size != r.get("size") or st.st_mtime_ns != r.get("mtime_ns"):
+            out.append(rel)
+    return out
+
+
+def write_inputs_marker(leaf: Path, guest: str, vid: str, sha: str, rec: dict) -> None:
+    (leaf / ".vm-store.json").write_text(json.dumps(
+        {"guest": guest, "version": vid, "manifest_sha256": sha, "kind": INPUTS, "materialized": utc_now(),
+         "files": rec}, indent=1, sort_keys=True) + "\n")
+    fsync_file(leaf / ".vm-store.json")
+
+
+def seal(leaf: Path, mode: int = 0o555) -> None:
+    """LEAF and every dir under it to MODE (0555: a builder can't add files to a live inputs dir)."""
+    for dp, dns, _ in os.walk(leaf, topdown=False):
+        for d in dns:
+            q = os.path.join(dp, d)
+            if not os.path.islink(q):
+                os.chmod(q, mode)
+    os.chmod(leaf, mode)
+
+
+def materialize_inputs(cfg: Config, store: Store, guest: str, vid: str, m: dict, sha: str) -> Path:
+    """Section 1.5, under lock: live/in.NAME/VID/in.NAME/REL, each a reflink copy of its object
+    with the manifest's mode; .vm-store.json records each file's size and mtime; no image-state;
+    the leaf and its subdirs 0555.  Made in a tmp dir and renamed."""
+    live = store.live / guest / vid
+    leaf = live / guest
+    if live.exists():
+        if marker_ok(leaf, sha):
+            return leaf
+        raise StoreError(f"store inconsistency: {live} isn't of manifest {sha[:12]}; it may be in use, "
+                         f"so it is never rebuilt over")
+    tmp = store.live / guest / f".{vid}.tmp.{os.getpid()}"
+    if tmp.exists():
+        rm_tree(tmp)
+    (tmp / guest).mkdir(parents=True)
+    (tmp / "objects").symlink_to("../../../objects")
+    protect = set(manifest_objects(m))
+    rec = {}
+    for rel, f in sorted(m.get("files", {}).items()):
+        p = tmp / guest / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        place_input(cfg, store, store.obj(f["object"]), p, f, protect)
+        fsync_file(p)
+        st = os.stat(p)
+        rec[rel] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    write_inputs_marker(tmp / guest, guest, vid, sha, rec)
+    for dp, _dns, _fns in os.walk(tmp, topdown=False):
+        fsync_dir(dp)
+    seal(tmp / guest)
+    os.rename(tmp, live)
+    fsync_dir(live.parent)
+    return leaf
+
+
+def rebuild_inputs(cfg: Config, store: Store, leaf: Path, m: dict, rels: list[str]) -> None:
+    """Under lock: RELS' live copies in LEAF made again from the objects, the record following."""
+    mk = json.loads((leaf / ".vm-store.json").read_text())
+    rec = mk.get("files") or {}
+    protect = set(manifest_objects(m))
+    seal(leaf, 0o755)
+    try:
+        for rel in rels:
+            f = m["files"][rel]
+            p = leaf / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if os.path.lexists(p):
+                if os.path.isdir(p) and not os.path.islink(p):
+                    rm_tree(p)
+                else:
+                    p.unlink()
+            place_input(cfg, store, store.obj(f["object"]), p, f, protect)
+            fsync_file(p)
+            st = os.stat(p)
+            rec[rel] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+        write_inputs_marker(leaf, mk.get("guest"), mk.get("version"), mk.get("manifest_sha256"), rec)
+    finally:
+        seal(leaf)
+
+
+def bigfoot_source(cfg: Config) -> Source:
+    """Bigfoot as the mirror's source for a pruned inputs version (section 3.2): the pool gate,
+    xfer.lock, the bwlimit and the rsync timeout, without --compress."""
+    s = Source("bigfoot", f"{cfg.bf_host}:{cfg.bf_root}" if cfg.bf_host else cfg.bf_root, cfg)
+    s.compress = False
+    return s
+
+
+def inputs_room(cfg: Config, store: Store, need: int, protect: set[tuple[str, str]]) -> None:
+    """Before the mirror fetches NEED bytes of inputs back from Bigfoot: other prunable inputs go
+    down to inputs_cap less NEED (VM_STORE_INPUTS_PRUNE=1), then the floor.  NoRoom when held and
+    keep-hot ones leave no room; nothing is fetched then."""
+    if store.inputs_prune and store.inputs_cap is not None:
+        if inputs_resident(store) + need > store.inputs_cap:
+            prune(cfg, store, need=need, protect=protect)
+        res = inputs_resident(store)
+        if res + need > store.inputs_cap:
+            raise NoRoom(f"{gib(need)} of inputs to fetch back, {gib(res)} resident against inputs_cap "
+                         f"{gib(store.inputs_cap)}: the held, keep-hot and unpushed ones leave no room")
+    free = store.free()
+    if free - need < store.floor:
+        raise NoRoom(f"{gib(need)} to fetch back would leave {gib(free - need)} free on {store.root}, "
+                     f"below the floor of {gib(store.floor)}")
+
+
+# --- holds (section 1.7) -------------------------------------------------------------
+
+def pid_start(pid: int) -> str | None:
+    """PID's start time (field 22 of /proc/PID/stat), against pid reuse; None without it."""
+    try:
+        data = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    try:
+        return data[data.rindex(")") + 2:].split()[19]
+    except (ValueError, IndexError):
+        return None
+
+
+def hold_alive(rec: dict, now: float | None = None) -> bool:
+    """A hold with a pid lives while that pid runs on its host (start time checked where /proc
+    has it); its expiry caps it only when that can't be checked (another host, no /proc).  A
+    hold without a pid lives until its expiry."""
+    now = time.time() if now is None else now
+    try:
+        expires = float(rec.get("expires") or 0)
+    except (TypeError, ValueError):
+        expires = 0.0
+    pid = rec.get("pid")
+    if not isinstance(pid, int) or pid <= 0:
+        return now < expires
+    if rec.get("host") != here():
+        return now < expires
+    if os.path.isdir("/proc/self"):
+        st = pid_start(pid)
+        if st is None:
+            return False
+        return rec.get("pid_start") in (None, st)
+    return pid_runs(pid) and now < expires
+
+
+def live_holds(store: Store, clean: bool = False) -> dict[tuple[str, str], list[str]]:
+    """{(NAME, VID): [TOKEN...]} of the live holds here; CLEAN: dead hold files go."""
+    out: dict[tuple[str, str], list[str]] = {}
+    hd = store.root / "holds"
+    if not hd.is_dir():
+        return out
+    for nd in sorted(hd.iterdir()):
+        if not nd.is_dir():
+            continue
+        for f in sorted(nd.iterdir()):
+            if f.name.startswith("."):
+                continue
+            try:
+                rec = json.loads(f.read_text())
+                alive = hold_alive(rec)
+                key = (str(rec.get("name") or nd.name), str(rec.get("version")))
+            except (OSError, ValueError, AttributeError):
+                # unreadable: kept as live for HOLD_PID_HOURS after it was written
+                try:
+                    alive = time.time() - f.stat().st_mtime < HOLD_PID_HOURS * 3600
+                except OSError:
+                    continue
+                key = (nd.name, "?")
+            if alive:
+                out.setdefault(key, []).append(f.name)
+            elif clean:
+                with contextlib.suppress(FileNotFoundError):
+                    f.unlink()
+    return out
+
+
+def take_hold(store: Store, name: str, vid: str, token: str, pid: int | None = None,
+              hours: float | None = None) -> Path:
+    """holds/NAME/TOKEN: NAME@VID kept whole here while PID runs (else for HOURS)."""
+    check_inputs_name(name)
+    if not TOKEN_RE.fullmatch(token or ""):
+        raise Usage(f"not a hold token: {token!r} ([A-Za-z0-9][A-Za-z0-9._+-]*)")
+    if not VID_RE.fullmatch(vid or ""):
+        raise Usage(f"not a version id: {vid!r}")
+    if pid is not None and (pid <= 0 or not pid_runs(pid)):
+        raise StoreError(f"hold {token}: pid {pid} doesn't run here")
+    if hours is not None and hours <= 0:
+        raise Usage("--hours is a number of hours (> 0)")
+    hours = hours if hours is not None else (HOLD_PID_HOURS if pid else HOLD_HOURS)
+    rec = {"name": name, "version": vid, "token": token, "host": here(), "pid": pid,
+           "pid_start": pid_start(pid) if pid else None, "made": utc_now(), "expires": time.time() + hours * 3600}
+    d = store.root / "holds" / name
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / token
+    write_atomic(p, json.dumps(rec, indent=1, sort_keys=True) + "\n")
+    return p
+
+
+def release_holds(store: Store, token: str, name: str | None = None) -> list[str]:
+    """TOKEN's holds here (on NAME only, if given) gone; the NAMEs they held."""
+    if not TOKEN_RE.fullmatch(token or ""):
+        raise Usage(f"not a hold token: {token!r}")
+    out = []
+    hd = store.root / "holds"
+    for nd in sorted(hd.iterdir()) if hd.is_dir() else []:
+        if name and nd.name != name:
+            continue
+        p = nd / token
+        if p.is_file():
+            with contextlib.suppress(FileNotFoundError):
+                p.unlink()
+            out.append(nd.name)
+    return out
+
+
+def held_or_linked(cfg: Config, store: Store, name: str) -> str | None:
+    """NAME's version here for a hold without @VID: what its inputs link names, else latest."""
+    p = inputs_link(cfg, name)
+    if p.is_symlink():
+        cur = link_into(store, p)
+        if cur and cur[0] == name:
+            return cur[1]
+    return latest_vid(store, name)
+
+
+def cmd_hold(cfg: Config, a) -> int:
+    store = Store(cfg.root, cfg)
+    if store.role == "master":
+        raise StoreError("hold doesn't run on the master (Bigfoot)")
+    name, vid = parse_ref(a.ref)
+    check_inputs_name(name)
+    vid = vid or held_or_linked(cfg, store, name)
+    if not vid:
+        raise NoEntry(f"{name}: no version here to hold (name one: {name}@VID)")
+    p = take_hold(store, name, vid, a.token, a.pid, a.hours)
+    say(f"{name}@{vid}: held by {a.token}" + (f" while pid {a.pid} runs" if a.pid else "")
+        + f" ({p})")
+    print(f"{name} {vid} {a.token}")
+    return 0
+
+
+def cmd_release(cfg: Config, a) -> int:
+    store = Store(cfg.root, cfg)
+    names = release_holds(store, a.token, a.name)
+    say(f"{a.token}: released {' '.join(names)}" if names else f"{a.token}: no hold of it here")
+    for n in names:
+        print(f"{n} {a.token}")
+    return 0
+
+
+# --- link --inputs (section 1.6) ---------------------------------------------------------
+
+def adopt_objects(cfg: Config, store: Store, name: str, vid: str, p: Path, m: dict) -> None:
+    """--adopt: the real folder P must be NAME@VID's files exactly (by the manifest's filter: every
+    file it takes equal in size and sha256 to an entry file, every entry file there); then each
+    missing object is reflinked in from it (on a cache under need_room).  Nothing is fetched."""
+    flt = m.get("filter") or {}
+    rels = input_files(p, flt.get("include") or [], flt.get("exclude") or [])
+    want = m.get("files", {})
+    diff = [f"{r}: here, not in {name}@{vid}" for r in sorted(set(rels) - set(want))]
+    diff += [f"{r}: in {name}@{vid}, not here" for r in sorted(set(want) - set(rels))]
+    shas: dict[str, str] = {}
+    for r in sorted(set(rels) & set(want)):
+        size = os.path.getsize(p / r)
+        if size != want[r]["size"]:
+            diff.append(f"{r}: {size} bytes here, {want[r]['size']} in {name}@{vid}")
+            continue
+        h = sha256_file(p / r)
+        if h != sha_of(want[r]["object"]):
+            diff.append(f"{r}: other bytes than {name}@{vid}'s ({h[:12]}, the entry has {sha_of(want[r]['object'])[:12]})")
+            continue
+        shas[r] = h
+    if diff:
+        for d in diff:
+            say(f"  {d}")
+        raise StoreError(f"{p} is not {name}@{vid} ({len(diff)} difference(s), first {diff[0]}): "
+                         f"nothing changed (publish its files as a new version first)")
+    objs = manifest_objects(m)
+    tmps: list[Path] = []
+    try:
+        with store.lock():
+            staged: list[tuple[Path, str]] = []
+            for r, f in sorted(want.items()):
+                o = f["object"]
+                if store.obj(o).is_file() or o in {n for _, n in staged}:
+                    continue
+                if store.role == "cache":
+                    need_room(cfg, store, f["size"], protect=set(objs))
+                tmp = store.incoming / f"tmp.{secrets.token_hex(8)}"
+                tmps.append(tmp)
+                if reflink_ok(p / r, store.incoming):
+                    copy_file(p / r, tmp, "reflink")
+                else:
+                    if store.role != "cache":
+                        publish_room(store, name, f["size"])
+                    say(f"{name}: {r} doesn't reflink into {store.incoming}: a full copy ({gib(f['size'])})")
+                    copy_file(p / r, tmp, cfg.copy)
+                if sha256_file(tmp) != shas[r]:
+                    raise StoreError(f"{p / r} changed while it was adopted; nothing changed")
+                staged.append((tmp, o))
+            install_staged(store, staged)
+            tmps.clear()
+            if store.is_pruned(name, vid) and all(store.obj(o).is_file() for o in objs):
+                store.pruned_marker(name, vid).unlink()
+                say(f"{name}@{vid}: whole here again (from {p}); no longer pruned")
+            say(f"{name}@{vid}: {p} matches it; {len(staged)} object(s) taken from it, nothing fetched")
+    finally:
+        for t in tmps:
+            with contextlib.suppress(FileNotFoundError):
+                t.unlink()
+
+
+def attic_check(cfg: Config, folder: str) -> None:
+    """--adopt, before anything is taken: a folder renames from the inputs dir into the attic
+    (a bind mount, as cinqcent's rebuild-inputs, refuses a rename out of it even on one file
+    system), tried with an empty dir of its own.  StoreError naming VM_STORE_INPUTS_ATTIC if not."""
+    cfg.inputs_attic.mkdir(parents=True, exist_ok=True)
+    probe = cfg.inputs_dir / f".{folder}.attic-probe.{os.getpid()}"
+    there = cfg.inputs_attic / probe.name
+    with contextlib.suppress(OSError):
+        probe.rmdir()
+    probe.mkdir()
+    try:
+        os.rename(probe, there)
+    except OSError as e:
+        raise StoreError(f"a folder can't move from {cfg.inputs_dir} to {cfg.inputs_attic} ({e.strerror}): "
+                         f"VM_STORE_INPUTS_ATTIC must be on the inputs dir's own mount; nothing adopted")
+    finally:
+        with contextlib.suppress(OSError):
+            probe.rmdir()
+        with contextlib.suppress(OSError):
+            there.rmdir()
+
+
+def attic_dest(cfg: Config, folder: str) -> Path:
+    cfg.inputs_attic.mkdir(parents=True, exist_ok=True)
+    dst = cfg.inputs_attic / folder
+    if os.path.lexists(dst):
+        dst = cfg.inputs_attic / f"{folder}.{datetime.datetime.now().strftime('%Y%m%dT%H%M%S')}.{os.getpid()}"
+    return dst
+
+
+def link_inputs(cfg: Config, store: Store, ref: str, a) -> str:
+    """rebuild-inputs/NAME -> ROOT/live/in.NAME/VID/in.NAME (ensure first; on a cache or the
+    mirror), by one rename.  A real folder there is unpublished inputs: refused, or with
+    --adopt taken when it matches.  A link held at its version stays there.  Returns the VID."""
+    name, want = parse_ref(ref)
+    folder = check_inputs_name(name)
+    p = cfg.inputs_dir / folder
+    offline = a.offline
+
+    def current() -> tuple[str, str | None] | None:
+        if p.is_symlink():
+            cur = link_into(store, p)
+            if cur is None or cur[0] != name:
+                raise StoreError(f"{p} links to {os.readlink(p)}, not into {store.live}/{name}: "
+                                 f"link --inputs replaces only its own kind of link (remove it by hand)")
+            return cur
+        if os.path.lexists(p):
+            if not p.is_dir():
+                raise StoreError(f"{p} is neither a folder nor a link: left alone")
+            return ("dir", None)
+        return None
+    cur = current()
+    real = cur is not None and cur[0] == "dir"
+    if real and not a.adopt:
+        raise StoreError(f"{p} is a real folder (unpublished inputs): `vm-store link --inputs --adopt {name}` "
+                         f"takes it when it matches the entry; it is never replaced")
+    if a.adopt and not real:
+        say(f"{name}: --adopt: {p} is no real folder; linking as usual")
+    srcs = [] if offline or store.role == "mirror" else [
+        s for s in cfg.sources if not (s.host is None and os.path.realpath(s.path) == os.path.realpath(store.root))]
+    line = None
+    if want:
+        vid = want
+    else:
+        vid, _sha, line = resolve_latest(store, name, srcs, offline)
+    if cur and not real and cur[1] != vid:
+        held = live_holds(store).get((name, cur[1]))
+        if held:
+            say(f"{name}: {p} stays at {cur[1]}, held by {', '.join(held)} (not moved to {vid})")
+            vid, line = cur[1], None
+    m, msha = resolve_manifest(store, name, vid, None, srcs)
+    if manifest_kind(m) != INPUTS:
+        raise StoreError(f"{name}@{vid} is {kind_label(manifest_kind(m))}, not rebuild inputs")
+    if a.dry_run:
+        if cur and not real and cur[1] == vid and os.path.isdir(p):
+            say(f"{name}: already links to {vid}")
+        else:
+            say(f"{name}: would {'adopt ' + str(p) + ' and ' if real else ''}link it to {vid}"
+                + (f" (now {cur[1]})" if cur and not real else ""))
+        return vid
+    made = None
+    if a.hold:
+        had = (store.root / "holds" / name / a.hold).exists()
+        made = take_hold(store, name, vid, a.hold, a.pid, a.hours)
+        made = None if had else made
+    try:
+        if real:
+            attic_check(cfg, folder)
+            adopt_objects(cfg, store, name, vid, p, m)
+        r = ensure(cfg, store, f"{name}@{vid}", offline, skip_token=a.hold)
+        if line is not None:
+            lp = store.guests / name / "latest"
+            if not lp.exists() or lp.read_bytes() != line:
+                write_atomic(lp, line)
+        leaf = Path(r["dir"])
+        if cur and not real and cur[1] == vid and os.path.isdir(p):
+            say(f"{name}: {p} already links to {vid}")
+            return vid
+        cfg.inputs_dir.mkdir(parents=True, exist_ok=True)
+        with store.lock():                     # gc waits: it sees the old link or the new one
+            now = current()
+            if (now is not None and now[0] == "dir") != real:
+                raise StoreError(f"{p} changed meanwhile; left as it is, run link --inputs again")
+            if not marker_ok(leaf, msha):
+                raise StoreError(f"{leaf} is not a whole {name}@{vid} any more; run link --inputs again")
+            tmp = cfg.inputs_dir / f".{folder}.vm-store-link.{os.getpid()}"     # LINK_TMP_RE
+            with contextlib.suppress(FileNotFoundError):
+                tmp.unlink()
+            tmp.symlink_to(leaf)
+            moved = None
+            try:
+                if real:
+                    moved = attic_dest(cfg, folder)
+                    try:
+                        os.rename(p, moved)
+                    except OSError as e:
+                        raise StoreError(f"{p} can't move to {moved} ({e.strerror}): VM_STORE_INPUTS_ATTIC must be "
+                                         f"on the inputs dir's own mount; left as it was")
+                os.rename(tmp, p)              # rebuild-inputs/NAME: the old link or the new one, never absent
+            except BaseException:
+                with contextlib.suppress(FileNotFoundError):
+                    tmp.unlink()
+                if moved is not None and os.path.isdir(moved) and not os.path.lexists(p):
+                    os.rename(moved, p)
+                raise
+            fsync_dir(cfg.inputs_dir)
+        say(f"{name}: {p} -> {leaf}" + (f" (the folder moved to {moved})" if real else
+                                        f" (was {cur[1]})" if cur else " (new)"))
+        return vid
+    except BaseException:
+        if made is not None:
+            with contextlib.suppress(FileNotFoundError):
+                made.unlink()
+        raise
+
+
+def cmd_link_inputs(cfg: Config, store: Store, a) -> int:
+    if store.role not in ("cache", "mirror"):
+        raise StoreError(f"link --inputs runs on a cache or the mirror; {store.root} is a {store.role}")
+    if a.all or not a.refs:
+        raise Usage("link --inputs in.NAME[@VID]... (no --all)")
+    if (a.pid is not None or a.hours is not None) and not a.hold:
+        raise Usage("--pid and --hours go with --hold TOKEN")
+    if cfg.inputs_dir.is_dir():
+        for e in os.scandir(cfg.inputs_dir):
+            mt = LINK_TMP_RE.fullmatch(e.name)
+            if mt and e.is_symlink() and not pid_runs(int(mt[2])):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(e.path)
+    rcs = []
+    for ref in a.refs:
+        try:
+            vid = link_inputs(cfg, store, ref, a)
+            print(f"{parse_ref(ref)[0]} {vid}")
+            rcs.append(0)
+        except StoreError as e:
+            say(f"{ref}: {e}")
+            rcs.append(e.rc)
+    if store.role == "cache" and not a.dry_run and 0 in rcs and cfg.env.get("VM_STORE_LINK_PRUNE") != "0":
+        auto_prune(cfg, store, "link")
+    return next((c for c in (1, 6, 4, 3, 2) if c in rcs), 0)
+
+
+# --- export (iso-store.md section 6) ---------------------------------------------------
+
+def cmd_export(cfg: Config, a) -> int:
+    """export in.NAME[@VID] DIR: a real folder of the entry's files (reflink copies of the
+    objects where the file system can, with their modes), made beside DIR and renamed."""
+    store = Store(cfg.root, cfg)
+    if store.role == "master":
+        raise StoreError("export doesn't run on the master (Bigfoot)")
+    name, _ = parse_ref(a.ref)
+    check_inputs_name(name)
+    dest = Path(a.dir)
+    if os.path.lexists(dest) and not (dest.is_dir() and not dest.is_symlink() and not any(dest.iterdir())):
+        raise StoreError(f"{dest} exists: export makes a new folder")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    token = f"export-{os.getpid()}"
+    r = ensure(cfg, store, a.ref, a.offline)
+    m = store.manifest(name, r["version"])[0]
+    if manifest_kind(m) != INPUTS:
+        raise StoreError(f"{name} is {kind_label(manifest_kind(m))}: export makes a folder of rebuild inputs")
+    take_hold(store, name, r["version"], token, os.getpid())
+    tmp = dest.parent / f".{dest.name}.export.{os.getpid()}"
+    try:
+        files = m.get("files", {})
+        need = sum(f["size"] for f in files.values()
+                   if not reflink_ok(store.obj(f["object"]), dest.parent))
+        same = os.stat(dest.parent).st_dev == os.stat(store.root).st_dev
+        free = free_bytes(dest.parent)
+        if free - need < (store.floor if same else 0):
+            raise NoRoom(f"export of {name}@{r['version']}: {gib(need)} to copy, {gib(free)} free at {dest.parent}")
+        if tmp.exists():
+            rm_tree(tmp)
+        tmp.mkdir()
+        for rel, f in sorted(files.items()):
+            p = tmp / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            copy_file(store.obj(f["object"]), p, "auto" if cfg.copy == "auto" else "plain")
+            os.chmod(p, int(f["mode"], 8))
+        if dest.is_dir():
+            dest.rmdir()
+        os.rename(tmp, dest)
+    finally:
+        if tmp.exists():
+            rm_tree(tmp)
+        release_holds(store, token, name)
+    say(f"{name}@{r['version']}: {len(m.get('files', {}))} file(s) exported to {dest}")
+    print(dest)
+    return 0
+
+
+# --- status --inputs (section 3.3: OS sessions' real dirs and *-wt media) ------------------
+
+# One host's look: each entry of ARGS inputs_dir (a link into ARGS live, another link, a real
+# dir with its files and bytes) and each ARGS wt_glob dir with install media (MEDIA globs,
+# guest folders "vms" and dot dirs not walked).
+INPUTS_SCAN_PY = r"""
+import fnmatch, glob, os, sys
+out = {"host": os.uname().nodename.split(".")[0], "inputs_dir": ARGS["inputs_dir"], "entries": {}, "wt": {}}
+d = ARGS["inputs_dir"]
+live = os.path.realpath(ARGS["live"]) if ARGS.get("live") else None
+def tree(p):
+    n = b = 0
+    for dp, dns, fns in os.walk(p):
+        for f in fns:
+            try:
+                st = os.lstat(os.path.join(dp, f))
+            except OSError:
+                continue
+            n += 1
+            b += st.st_size
+    return n, b
+try:
+    names = sorted(os.listdir(d))
+except OSError as e:
+    names = []
+    out["error"] = str(e)
+for n in names:
+    if n.startswith("."):
+        continue
+    p = os.path.join(d, n)
+    if os.path.islink(p):
+        real = os.path.realpath(p)
+        e = {"kind": "link", "target": os.readlink(p), "exists": os.path.isdir(p), "version": None}
+        if live and (real + "/").startswith(live + "/"):
+            seg = os.path.relpath(real, live).split(os.sep)
+            e["version"] = seg[1] if len(seg) > 1 else None
+            e["entry"] = seg[0]
+        else:
+            e["kind"] = "foreign"
+        if not e["exists"]:
+            e["kind"] = "dangling" if e["kind"] == "link" else e["kind"]
+    elif os.path.isdir(p):
+        files, size = tree(p)
+        e = {"kind": "dir", "files": files, "bytes": size}
+    else:
+        e = {"kind": "other"}
+    out["entries"][n] = e
+for w in sorted(glob.glob(ARGS["wt_glob"])) if ARGS.get("wt_glob") else []:
+    if not os.path.isdir(w) or os.path.islink(w):
+        continue
+    media = []
+    for dp, dns, fns in os.walk(w):
+        dns[:] = [x for x in dns if x != "vms" and not x.startswith(".")]
+        for f in fns:
+            if any(fnmatch.fnmatch(f, g) for g in ARGS["media"]):
+                q = os.path.join(dp, f)
+                try:
+                    st = os.lstat(q)
+                except OSError:
+                    continue
+                if not os.path.islink(q):
+                    media.append([os.path.relpath(q, w), st.st_size])
+    if media:
+        out["wt"][w] = {"media": media, "bytes": sum(m[1] for m in media)}
+_j.dump(out, sys.stdout)
+"""
+
+
+def inputs_summary(cfg: Config, store: Store) -> dict:
+    """This root's inputs entries: per name its latest, resident versions, bytes, holds, last use."""
+    holds = live_holds(store)
+    hot = keep_hot_names(cfg)
+    out = {}
+    for g, v, m, _ in store.manifests():
+        if manifest_kind(m) != INPUTS:
+            continue
+        objs = manifest_objects(m)
+        e = out.setdefault(g, {"latest": latest_vid(store, g), "versions": {}, "keep_hot": keep_hot(g, hot)})
+        e["versions"][v] = {"resident": all(store.obj(o).is_file() for o in objs),
+                            "pruned": store.is_pruned(g, v), "bytes": sum(f["size"] for f in m["files"].values()),
+                            "files": len(m["files"]), "held": holds.get((g, v), []),
+                            "used": max((store.stamp_time(o) for o in objs), default=0.0) or None}
+    return out
+
+
+def cmd_status_inputs(cfg: Config, a) -> int:
+    store = Store(cfg.root, cfg)
+    args = {"inputs_dir": str(cfg.inputs_dir), "live": str(store.live), "wt_glob": cfg.wt_glob, "media": MEDIA_GLOBS}
+    st = {"root": str(store.root), "role": store.role, "inputs": inputs_summary(cfg, store),
+          "resident": inputs_resident(store), "inputs_cap": store.inputs_cap, "inputs_prune": store.inputs_prune,
+          "inputs_hot": store.inputs_hot, "hosts": {}}
+    hosts = cache_hosts(cfg) if store.role == "mirror" else []
+    looks: dict[str, dict] = {}
+
+    def one(name: str, ssh: str | None) -> None:
+        a2 = dict(args, live=f"{DEFAULT_CACHE}/live" if ssh else args["live"])
+        try:
+            looks[name] = {"state": "ok", **remote_py(ssh, INPUTS_SCAN_PY, a2)}
+        except Unreachable as e:
+            looks[name] = {"state": "down", "reason": str(e)}
+        except (StoreError, ValueError) as e:
+            looks[name] = {"state": "error", "reason": str(e)}
+    threads = [threading.Thread(target=one, args=(n, s), daemon=True) for n, s in hosts]
+    for t in threads:
+        t.start()
+    one(here(), None)
+    for t in threads:
+        t.join()
+    st["hosts"] = looks
+    if a.json:
+        print(json.dumps(st, indent=1))
+        return 0
+    cap = gib(store.inputs_cap) if store.inputs_cap is not None else "none"
+    print(f"{store.root}: {len(st['inputs'])} inputs entr{'y' if len(st['inputs']) == 1 else 'ies'}, "
+          f"{gib(st['resident'])} resident of inputs_cap {cap}; pruning "
+          + ("on" if store.inputs_prune else "off (VM_STORE_INPUTS_PRUNE=0)"))
+    for g, e in sorted(st["inputs"].items()):
+        for v, x in sorted(e["versions"].items()):
+            flags = [w for w, on in (("latest", v == e["latest"]), ("resident", x["resident"]),
+                                     ("pruned", x["pruned"]), ("keep-hot", e["keep_hot"])) if on]
+            if x["held"]:
+                flags.append("held by " + ",".join(x["held"]))
+            if x["used"]:
+                flags.append(f"used {(time.time() - x['used']) / 3600:.0f}h ago")
+            print(f"  {g:<28} {v} {x['files']:>5} files {gib(x['bytes']):>10}  {' '.join(flags)}")
+    for h, lk in sorted(looks.items()):
+        if lk["state"] != "ok":
+            print(f"{h}: {lk['state']} ({lk.get('reason')})")
+            continue
+        ents = lk.get("entries", {})
+        kinds: dict[str, list[str]] = {}
+        for n, e in sorted(ents.items()):
+            kinds.setdefault(e["kind"], []).append(n)
+        print(f"{h}: {lk['inputs_dir']}: " + (", ".join(f"{len(v)} {k}" for k, v in sorted(kinds.items())) or "empty")
+              + (f" ({lk['error']})" if lk.get("error") else ""))
+        for n in kinds.get("dir", []):
+            print(f"  unpublished inputs: {n}/ ({ents[n]['files']} files, {gib(ents[n]['bytes'])})")
+        for k in ("dangling", "foreign", "other"):
+            for n in kinds.get(k, []):
+                print(f"  {k}: {n}" + (f" -> {ents[n].get('target')}" if ents[n].get("target") else ""))
+        for w, x in sorted(lk.get("wt", {}).items()):
+            print(f"  media in {w}: {len(x['media'])} file(s), {gib(x['bytes'])}")
+    return 0
+
+
+# --- verify --where bigfoot --sha (section 2, Q9) ----------------------------------------
+
+# Bigfoot's side: under xfer.lock (waited for up to ARGS wait), a niced, ionice-idle sha256sum
+# of each of ARGS objects in ARGS root, read on Bigfoot's own disks.
+SHA_PY = r"""
+import fcntl, hashlib, os, shutil, subprocess, sys, time
+od = os.path.join(ARGS["root"], "objects")
+out = {"sums": {}, "errors": {}, "lock": "taken"}
+lk = open(ARGS["lock"], "a")
+deadline = time.time() + ARGS["wait"]
+while True:
+    try:
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.time() > deadline:
+            out["lock"] = "busy"
+            _j.dump(out, sys.stdout)
+            sys.exit(0)
+        time.sleep(5)
+pre = ["nice", "-n19"] + (["ionice", "-c3"] if shutil.which("ionice") else [])
+tool = shutil.which("sha256sum")
+for n in ARGS["objects"]:
+    p = os.path.join(od, n)
+    if not os.path.isfile(p):
+        out["errors"][n] = "missing"
+        continue
+    if tool:
+        r = subprocess.run(pre + [tool, "--", p], capture_output=True, text=True)
+        if r.returncode != 0:
+            out["errors"][n] = r.stderr.strip() or "sha256sum failed"
+            continue
+        out["sums"][n] = r.stdout.split()[0]
+    else:
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            while True:
+                b = f.read(1 << 20)
+                if not b:
+                    break
+                h.update(b)
+        out["sums"][n] = h.hexdigest()
+_j.dump(out, sys.stdout)
+"""
+
+
+def verify_bigfoot_sha(cfg: Config, store: Store, refs: list[str]) -> dict:
+    """The objects of the named entries (every version here, or NAME@VID's) hashed on Bigfoot."""
+    if not refs:
+        raise Usage("verify --where bigfoot --sha names the entries to read back (in.NAME[@VID]...)")
+    objs: dict[str, int] = {}
+    for ref in refs:
+        g, v = parse_ref(ref)
+        found = False
+        for gg, vv, m, _ in store.manifests():
+            if gg == g and (v is None or vv == v):
+                found = True
+                for o, size in object_sizes(m).items():
+                    objs[o] = size
+        if not found:
+            raise StoreError(f"{ref}: no manifest here")
+    names = sorted(objs)
+    total = sum(objs.values())
+    say(f"verify --sha: {len(names)} object(s), {gib(total)}, read on Bigfoot")
+    timeout = REMOTE_TIMEOUT + XFER_LOCK_WAIT + int(total / (30 << 20))
+    got = remote_py(cfg.bf_host, SHA_PY, {"root": cfg.bf_root, "objects": names, "lock": f"{cfg.bf_stage}/xfer.lock",
+                                          "wait": XFER_LOCK_WAIT}, timeout=timeout)
+    if got.get("lock") == "busy":
+        raise Busy("verify --sha: Bigfoot's xfer.lock stayed busy (another transfer); try later")
+    problems = []
+    for n in names:
+        if n in got["errors"]:
+            problems.append(f"objects/{n}: on bigfoot: {got['errors'][n]}")
+        elif got["sums"].get(n) != sha_of(n):
+            problems.append(f"objects/{n}: its bytes on bigfoot hash to {str(got['sums'].get(n))[:12]}, not its name")
+    return {"problems": problems, "sha_checked": len(names) - len(problems)}
 
 
 # --- share: a full vms/ shares its disks' blocks with the store's objects ---------------
@@ -3899,12 +5164,14 @@ def cmd_relink_caches(cfg: Config, a) -> int:
     missing = [g for g in a.guests if g not in pub]
     if missing:
         raise StoreError(f"not published here: {' '.join(missing)}")
-    ds = disksets(store)
+    ds = nonguests(store)
     named_ds = [g for g in dict.fromkeys(a.guests) if g in ds]
     if named_ds:
-        raise StoreError(f"{' '.join(named_ds)}: a disk set, not a guest: relink-caches never links it")
+        raise StoreError(f"{' '.join(named_ds)}: {kind_label(ds[named_ds[0]])}, not a guest: "
+                         f"relink-caches never links it")
     if ds and not a.guests:
-        say(f"skipping {' '.join(sorted(ds))}: a disk set, not a guest (never linked)")
+        for k in sorted(set(ds.values())):
+            say(f"skipping {' '.join(sorted(g for g in ds if ds[g] == k))}: {kind_label(k)}, not a guest (never linked)")
     guests = list(dict.fromkeys(a.guests)) or sorted(g for g in pub if g not in ds)
     if not hosts or not guests:
         say("no cache hosts" if not hosts else "no guest is published here")
@@ -4006,7 +5273,7 @@ def mirror_cell(e: dict, latest: str) -> str:
 
 
 def farm(cfg: Config, store: Store, hosts: list[tuple[str, str]]) -> dict:
-    ds = disksets(store)                       # a disk set is never in vms/: no cell, no skew
+    ds = nonguests(store)                      # a disk set or inputs is never in vms/: no cell, no skew
     pub = {g: v for g, v in published(store).items() if g not in ds}
     guests = sorted(pub)
     looks: dict[str, dict] = {}
@@ -4386,6 +5653,21 @@ def in_use(cfg: Config, store: Store, protect: set[str] = frozenset(),
     for n in names:
         if qemu_holds(store.obj(n)):
             why[n] = "qemu lock"
+    present0 = set(names)
+    # An inputs version's live copies are inodes of their own (reflinks): a QEMU reading one (a
+    # cdrom) locks that copy, not the object, so each copy is asked (iso-store.md 1.7).
+    for gd in store.live.iterdir() if store.live.is_dir() else []:
+        if not gd.name.startswith(INPUTS_PREFIX) or not gd.is_dir():
+            continue
+        for vd in gd.iterdir():
+            if not VID_RE.fullmatch(vd.name):
+                continue
+            hit = next((os.path.join(dp, f) for dp, _, fns in os.walk(vd / gd.name) for f in sorted(fns)
+                        if f != ".vm-store.json" and qemu_holds(os.path.join(dp, f))), None)
+            if hit:
+                for o in version_objects(store, gd.name, vd.name):
+                    if o in present0:
+                        why.setdefault(o, f"qemu lock on {hit}")
     refs, blind = scan_overlays(cfg, store, os_dirs)
     for n, p in refs.items():
         why.setdefault(n, f"overlay {p}")
@@ -4397,7 +5679,16 @@ def in_use(cfg: Config, store: Store, protect: set[str] = frozenset(),
             why.setdefault(o, f"linked from {p}")
     age = BLIND_AGE if blind else cfg.min_age
     now = time.time()
+    # Kind inputs on the mirror: their stamps are retention's (VM_STORE_INPUTS_HOT, under
+    # inputs_cap), not this rule's.  A hold keeps its version whole on every root.
+    skip = inputs_objects(store) if store.role == "mirror" else set()
+    for (g, v), toks in live_holds(store).items():
+        for o in version_objects(store, g, v):
+            if o in present:
+                why.setdefault(o, f"held by {toks[0]} ({g}@{v})")
     for n in names:
+        if n in skip:
+            continue
         t = store.stamp_time(n)
         if now - t < age:
             why.setdefault(n, f"used {(now - t) / 3600:.0f}h ago" + (" (7-day age: unreadable scan dirs)" if blind else ""))
@@ -4446,6 +5737,7 @@ def gc(cfg: Config, store: Store, need: int = 0, protect: set[str] = frozenset()
         raise StoreError(f"gc evicts on caches only; on {store.root} (a {store.role}) it prunes")
     k = store.keep() if keep == "" else keep
     os_dirs: list[str] = []
+    live_holds(store, clean=not dry)           # dead holds go
     why, blind = in_use(cfg, store, protect, os_dirs)
     if cfg.priv.read:
         say(f"gc: read {len(cfg.priv.read)} unreadable paths with sudo -n")
@@ -4473,6 +5765,10 @@ def gc(cfg: Config, store: Store, need: int = 0, protect: set[str] = frozenset()
 
     candidates = sorted((n for n in store.object_names() if n not in why and n not in ret["evicted"]),
                         key=store.stamp_time)
+    # An inputs object shares its blocks with its live copies (reflinks, iso-store.md 1.5): its
+    # eviction frees nothing until the live dir goes, so that goes with it, before free is read.
+    ins = inputs_objects(store) if not dry else set()
+    vkeep = set(vms_links(cfg, store)[0]) if not dry else set()
     for n in candidates:
         if fits():
             break
@@ -4489,11 +5785,13 @@ def gc(cfg: Config, store: Store, need: int = 0, protect: set[str] = frozenset()
                 (store.used / n).unlink()
             with contextlib.suppress(FileNotFoundError):
                 (store.forms / f"{n}.json").unlink()
+            if n in ins:
+                gc_live(store, keep=vkeep, cfg=cfg, only_inputs=True)
             use, free = store.use(), store.free()
         plan["evicted"].append(n)
         say(f"gc: {'would evict' if dry else 'evicted'} {n} ({gib(size)})")
     if not dry:
-        gc_live(store, keep=set(vms_links(cfg, store)[0]))
+        gc_live(store, keep=set(vms_links(cfg, store)[0]), cfg=cfg)
         cutoff = time.time() - INCOMING_MAX_AGE
         for dp, _dns, fns in os.walk(store.incoming):
             for f in fns:
@@ -4501,6 +5799,7 @@ def gc(cfg: Config, store: Store, need: int = 0, protect: set[str] = frozenset()
                 with contextlib.suppress(OSError):
                     if os.lstat(p).st_mtime < cutoff:
                         os.unlink(p)
+        use, free = store.use(), store.free()      # what the live dirs held is free now too
     plan["use"], plan["free"] = use, free
     if not fits():
         reasons = "; ".join(f"{n[:19]}…: {w}" for n, w in sorted(why.items())[:8])
@@ -4509,10 +5808,16 @@ def gc(cfg: Config, store: Store, need: int = 0, protect: set[str] = frozenset()
     return plan
 
 
-def gc_live(store: Store, keep: set[tuple[str, str]] = frozenset()) -> None:
+def gc_live(store: Store, keep: set[tuple[str, str]] = frozenset(), cfg: Config | None = None,
+            only_inputs: bool = False) -> None:
     """Each live/G/VID whose objects are gone, and dead ensures' tmp dirs.  Never one
-    in KEEP (a vms/ link points into it: removing it would leave the link dangling)."""
+    in KEEP (a vms/ link points into it: removing it would leave the link dangling).
+    An inputs version's link in CFG's inputs dir goes with it, in the same step
+    (iso-store.md 1.6: the link exists exactly while the entry is resident).  ONLY_INPUTS:
+    the live dirs of inputs entries only (gc's eviction loop, after an inputs object)."""
     for gd in store.live.iterdir() if store.live.is_dir() else []:
+        if only_inputs and not gd.name.startswith(INPUTS_PREFIX):
+            continue
         for vd in gd.iterdir():
             if (gd.name, vd.name) in keep:
                 continue
@@ -4521,27 +5826,36 @@ def gc_live(store: Store, keep: set[tuple[str, str]] = frozenset()) -> None:
                 try:
                     os.kill(int(m[2]), 0)
                 except ProcessLookupError:
-                    shutil.rmtree(vd, ignore_errors=True)
+                    rm_tree(vd)
                 except PermissionError:
                     pass
                 continue
             objs = version_objects(store, gd.name, vd.name)
             if any(not store.obj(o).is_file() for o in objs):
-                shutil.rmtree(vd, ignore_errors=True)
+                if cfg is not None and gd.name.startswith(INPUTS_PREFIX):
+                    drop_inputs_link(cfg, store, gd.name, vd.name)
+                rm_tree(vd)
                 say(f"gc: removed {vd}")
 
 
 def retention(cfg: Config, store: Store, keep: int | None, why: dict[str, str], dry: bool = False,
-              guests: set[str] | None = None, there: dict | None = None) -> dict:
+              guests: set[str] | None = None, there: dict | None = None, need: int = 0,
+              protect: set[tuple[str, str]] = frozenset()) -> dict:
     """Keep only each guest's latest version (and KEEP-1 newest others) here: the objects of
     the other versions go, under lock (and .publish.lock on the mirror, which the caller
     holds).  Never one a kept version also names, nor one in WHY (in_use: a QEMU, an
-    overlay, a recent ensure, a vms/ link), and never a version linked from vms/, Chopin's
+    overlay, a recent ensure, a vms/ link, a hold), and never a version linked from vms/, Chopin's
     real vms/G's, or (on the mirror) one Bigfoot doesn't hold whole at its size: Bigfoot's
     masters are the history.  The mirror keeps the manifests, marked VID.pruned before an
     object goes; a cache keeps its manifests anyway.  GUESTS: only theirs.  THERE: Bigfoot's
     listing (the mirror lists it when None).  Returns {"keep","pruned","evicted","kept",
-    "freed","skipped"}; kept is {GUEST@VID: why} for each version besides the latest."""
+    "freed","skipped"}; kept is {GUEST@VID: why} for each version besides the latest.
+
+    Kind inputs on the mirror (iso-store.md 1.7) have a rule of their own, and none while
+    VM_STORE_INPUTS_PRUNE is 0: a version stays while it is held, on inputs-keep-hot, stamped
+    within VM_STORE_INPUTS_HOT, or not whole on Bigfoot (latest is not kept as such); past
+    inputs_cap (less NEED, a fetch-back's room) the coldest hot ones go too.  PROTECT: versions
+    kept whatever the rule says (a fetch-back's own)."""
     plan = {"keep": keep, "pruned": [], "evicted": [], "kept": {}, "freed": 0, "skipped": None}
     if keep is None:
         return plan
@@ -4549,8 +5863,10 @@ def retention(cfg: Config, store: Store, keep: int | None, why: dict[str, str], 
     for g, v, m, sha in store.manifests():
         vers.setdefault(g, []).append((v, m, sha))
     kept: dict[tuple[str, str], str] = {}
+    for gv in protect:
+        kept[gv] = "this fetch's version"
     for (g, v), p in vms_links(cfg, store)[0].items():
-        kept[(g, v)] = f"linked from {p}"
+        kept.setdefault((g, v), f"linked from {p}")
     if store.role == "mirror" and cfg.vms.is_dir():
         for e in sorted(os.scandir(cfg.vms), key=lambda e: e.name):
             if e.is_dir(follow_symlinks=False) and GUEST_RE.fullmatch(e.name) and e.name in vers:
@@ -4565,7 +5881,46 @@ def retention(cfg: Config, store: Store, keep: int | None, why: dict[str, str], 
         for _, m, _ in vers[g]:
             for o in manifest_objects(m):
                 owners[o] = owners.get(o, 0) + 1
+    ins = {g for g in vers if any(manifest_kind(m) == INPUTS for _, m, _ in vers[g])}
+    inp = ins if store.role == "mirror" else set()
+    quiet: set[tuple[str, str]] = set()        # kept by the off switch: not reported per version
+    if store.role != "mirror":
+        # A cache's inputs (iso-store.md 1.7): no retention, only gc's least-recently-used
+        # eviction under the cap and floor.  (A pinned link writes no cached latest, so keep=1
+        # would drop every inputs version a day after its last use, whatever the room.)
+        for g in ins:
+            for v, _, _ in vers[g]:
+                kept.setdefault((g, v), "inputs: a cache's cap and floor only")
+                quiet.add((g, v))
+    hot: list[tuple[float, str, str]] = []     # inputs versions a stamp keeps, unless inputs_cap needs them
+    if inp:
+        holds = live_holds(store)
+        hot_names = keep_hot_names(cfg)
+        now = time.time()
     for g in sorted(vers):
+        if g in inp:
+            for v, m, _ in vers[g]:
+                if guests is not None and g not in guests:
+                    kept.setdefault((g, v), "not this run's guest")
+                elif (g, v) in kept:
+                    continue
+                elif not store.inputs_prune:
+                    kept[(g, v)] = "VM_STORE_INPUTS_PRUNE=0"
+                    quiet.add((g, v))
+                elif holds.get((g, v)):
+                    kept[(g, v)] = f"held by {', '.join(holds[(g, v)])}"
+                elif keep_hot(g, hot_names):
+                    kept[(g, v)] = f"on {cfg.keep_hot_file.name}"
+                else:
+                    objs = manifest_objects(m)
+                    hit = next((o for o in objs if o in why and owners.get(o) == 1), None)
+                    if hit:
+                        kept[(g, v)] = f"in use ({hit[:19]}…: {why[hit]})"
+                        continue
+                    t = max((store.stamp_time(o) for o in objs), default=0.0)
+                    if now - t < store.inputs_hot:
+                        hot.append((t, g, v))
+            continue
         lat = latest_vid(store, g)
         if lat:
             kept.setdefault((g, lat), "latest")
@@ -4601,12 +5956,33 @@ def retention(cfg: Config, store: Store, keep: int | None, why: dict[str, str], 
             if miss:
                 kept[(g, v)] = f"unpushed: Bigfoot hasn't {miss[:19]}… at its size"
         cands = [c for c in cands if (c[0], c[1]) not in kept]
+    if hot:
+        # The hot inputs stay, but past inputs_cap (less NEED) the coldest whole-on-Bigfoot ones go.
+        byv = {(g, v): m for g in inp for v, m, _ in vers[g]}
+        hotset = {(g, v) for _, g, v in hot}
+        going = {(c[0], c[1]) for c in cands if (c[0], c[1]) not in hotset}
+        cap = store.inputs_cap if store.inputs_cap is not None else float("inf")
+
+        def resident() -> int:
+            objs = {o for (g, v), m in byv.items() if (g, v) not in going and not store.is_pruned(g, v)
+                    for o in manifest_objects(m)}
+            return sum(allocated(store.obj(o)) for o in objs if store.obj(o).is_file())
+        hours = lambda t: f"{(time.time() - t) / 3600:.0f}h"     # noqa: E731
+        for t, g, v in sorted(hot):
+            if (g, v) in kept:                 # unpushed: never pruned
+                continue
+            if resident() + need > cap:
+                going.add((g, v))
+                say(f"prune: {g}@{v}, used {hours(t)} ago, goes for inputs_cap ({gib(cap)})")
+            else:
+                kept[(g, v)] = f"used {hours(t)} ago (VM_STORE_INPUTS_HOT)"
+        cands = [c for c in cands if (c[0], c[1]) not in kept]
     keep_objs = {o for g in vers for v, m, _ in vers[g] if (g, v) in kept for o in manifest_objects(m)}
     gone = sorted({o for _, _, m, _ in cands for o in manifest_objects(m)} - keep_objs - set(why))
     gone = [o for o in gone if store.obj(o).is_file()]
-    lats = {(g, latest_vid(store, g)) for g in vers}
+    lats = {(g, latest_vid(store, g)) for g in vers if g not in inp}
     for (g, v), w in sorted(kept.items()):
-        if (g, v) not in lats and w != "not this run's guest":
+        if (g, v) not in lats and w != "not this run's guest" and (g, v) not in quiet:
             plan["kept"][f"{g}@{v}"] = w
     for g, v, m, _ in cands:
         mine = [o for o in manifest_objects(m) if o in gone]
@@ -4629,7 +6005,7 @@ def retention(cfg: Config, store: Store, keep: int | None, why: dict[str, str], 
         say(f"prune: {'would delete' if dry else 'deleted'} {o} ({gib(size)})")
     if gone and not dry:
         fsync_dir(store.objects)
-        gc_live(store, keep=set(vms_links(cfg, store)[0]))
+        gc_live(store, keep=set(vms_links(cfg, store)[0]), cfg=cfg)
     if plan["pruned"]:
         say(f"prune: {'would prune' if dry else 'pruned'} {len(plan['pruned'])} version(s) (keep={keep}), "
             f"{gib(plan['freed'])}: {' '.join(plan['pruned'])}")
@@ -4637,9 +6013,11 @@ def retention(cfg: Config, store: Store, keep: int | None, why: dict[str, str], 
 
 
 def prune(cfg: Config, store: Store, dry: bool = False, guests: set[str] | None = None,
-          there: dict | None = None, keep: int | None | str = "") -> dict:
+          there: dict | None = None, keep: int | None | str = "", need: int = 0,
+          protect: set[tuple[str, str]] = frozenset()) -> dict:
     """retention() under the store's locks, with in_use's reasons: what publish, push and
-    link run after they move a version, and gc on the mirror.  KEEP "": the root's setting."""
+    link run after they move a version, and gc on the mirror.  KEEP "": the root's setting.
+    NEED, PROTECT: a mirror fetch-back's room under inputs_cap, and its own version."""
     k = store.keep() if keep == "" else keep
     if k is None:
         return {"keep": None, "pruned": [], "evicted": [], "kept": {}, "freed": 0, "skipped": None}
@@ -4647,10 +6025,11 @@ def prune(cfg: Config, store: Store, dry: bool = False, guests: set[str] | None 
         stack.enter_context(store.lock())
         if store.role == "mirror":
             stack.enter_context(flocked(store.root / ".publish.lock"))
+        live_holds(store, clean=not dry)       # dead holds go
         why, blind = in_use(cfg, store)
         for d in blind:
             say(f"prune: can't read {d}: objects stamped in the last 7 days are kept")
-        return retention(cfg, store, k, why, dry=dry, guests=guests, there=there)
+        return retention(cfg, store, k, why, dry=dry, guests=guests, there=there, need=need, protect=protect)
 
 
 def need_room(cfg: Config, store: Store, need: int, protect: set[str]) -> None:
@@ -4728,11 +6107,14 @@ def cmd_list(cfg: Config, a) -> int:
         except ValueError:
             continue
         latest = (lst["latest"].get(g) or "").split()[:1]
+        kind = manifest_kind(m)
+        size = sum(d.get("file_size") or 0 for d in m.get("disks", []))
+        if kind != "guest":                    # a guest's sidecars are small; an inputs entry is all files
+            size += sum(f.get("size") or 0 for f in m.get("files", {}).values())
         out.setdefault(g, []).append({"version": m.get("version"), "latest": latest == [m.get("version")],
                                       "published": m.get("published"), "updates": m.get("updates"),
-                                      "parent": m.get("parent"), "note": m.get("note"),
-                                      "pruned": rel in lst.get("pruned", ()),
-                                      "bytes": sum(d.get("file_size") or 0 for d in m.get("disks", []))})
+                                      "parent": m.get("parent"), "note": m.get("note"), "kind": kind,
+                                      "pruned": rel in lst.get("pruned", ()), "bytes": size})
     for g in out:
         out[g].sort(key=lambda r: (r["published"] or "", r["updates"] if r["updates"] is not None else -1))
     if a.json:
@@ -4747,6 +6129,10 @@ def cmd_list(cfg: Config, a) -> int:
 
 
 def cmd_status(cfg: Config, a) -> int:
+    if getattr(a, "inputs", False):
+        if a.farm:
+            raise Usage("status --inputs or --farm, not both (--inputs on the mirror reaches the cache hosts too)")
+        return cmd_status_inputs(cfg, a)
     if a.farm:
         return cmd_status_farm(cfg, a)
     store = Store(cfg.root, cfg)
@@ -4755,7 +6141,9 @@ def cmd_status(cfg: Config, a) -> int:
           "cap": store.cap, "free": store.free(), "floor": store.floor,
           "guests": len([p for p in store.guests.iterdir() if (p / "latest").is_file()]),
           "forms": sum(1 for n in names if n.endswith(".qcow2") and is_form(store, n)),
-          "versions": sum(1 for _ in store.manifests())}
+          "versions": sum(1 for _ in store.manifests()),
+          "inputs": {"entries": len(inputs_summary(cfg, store)), "resident": inputs_resident(store),
+                     "cap": store.inputs_cap, "prune": store.inputs_prune}}
     if store.role == "cache":
         why, blind = in_use(cfg, store)
         st["in_use"], st["blind"] = why, blind
@@ -4775,6 +6163,12 @@ def cmd_status(cfg: Config, a) -> int:
     print(f"{st['root']}: role {st['role']}, {st['objects']} objects ({st['forms']} disk(s) as zstd forms), "
           f"{st['guests']} guests, {st['versions']} versions")
     print(f"use {gib(st['use'])} of cap {cap}; free {gib(st['free'])}, floor {gib(st['floor'])}")
+    if st["inputs"]["entries"]:
+        ic = st["inputs"]
+        print(f"inputs: {ic['entries']} entries, {gib(ic['resident'])} resident"
+              + (f" of inputs_cap {gib(ic['cap'])}" if ic["cap"] is not None else "")
+              + ("" if store.role != "mirror" else "; pruning on" if ic["prune"] else "; pruning off")
+              + " (vm-store status --inputs)")
     for n, w in sorted(st.get("in_use", {}).items()):
         print(f"in use {n}: {w}")
     if "unpushed" in st:
@@ -4786,7 +6180,34 @@ def cmd_status(cfg: Config, a) -> int:
     return 0
 
 
-def verify_local(store: Store, only: list[str]) -> dict:
+def verify_live_inputs(store: Store, only: list[str], deep: bool) -> tuple[list[str], int]:
+    """Each live inputs copy here against its record (size, mtime); DEEP: against its object's
+    sha256 too.  (problems, copies checked)"""
+    problems, n = [], 0
+    for gd in sorted(store.live.iterdir()) if store.live.is_dir() else []:
+        if not gd.name.startswith(INPUTS_PREFIX) or (only and gd.name not in only):
+            continue
+        for vd in sorted(gd.iterdir()):
+            if vd.name.startswith(".") or not VID_RE.fullmatch(vd.name):
+                continue
+            got = store.manifest(gd.name, vd.name)
+            leaf = vd / gd.name
+            if not got or manifest_kind(got[0]) != INPUTS or not leaf.is_dir():
+                continue
+            m = got[0]
+            n += len(m.get("files", {}))
+            for rel in inputs_changed(leaf, m):
+                problems.append(f"{gd.name}@{vd.name}: live copy {rel} changed (size or mtime); "
+                                f"link --inputs or ensure makes it again when no hold names it")
+            if deep:
+                for rel, f in sorted(m.get("files", {}).items()):
+                    p = leaf / rel
+                    if p.is_file() and sha256_file(p) != sha_of(f["object"]):
+                        problems.append(f"{gd.name}@{vd.name}: live copy {rel}: its bytes aren't {f['object'][:19]}…'s")
+    return problems, n
+
+
+def verify_local(store: Store, only: list[str], deep: bool = False) -> dict:
     problems: list[str] = []
     checked = {"objects": 0, "manifests": 0, "latest": 0}
     # A cache keeps its manifests forever and gc evicts their objects (section 1.3):
@@ -4888,6 +6309,10 @@ def verify_local(store: Store, only: list[str]) -> dict:
         checked["absent"] = len(absent)
     if pruned:
         checked["pruned"] = len(pruned)
+    live_problems, copies = verify_live_inputs(store, only, deep)
+    problems += live_problems
+    if copies:
+        checked["live_inputs"] = copies
     return {"where": "local", "root": str(store.root), "checked": checked, "problems": problems}
 
 
@@ -4969,7 +6394,18 @@ def verify_bigfoot(cfg: Config, store: Store, only: list[str]) -> dict:
 
 def cmd_verify(cfg: Config, a) -> int:
     store = Store(cfg.root, cfg)
-    r = verify_local(store, a.guests) if a.where == "local" else verify_bigfoot(cfg, store, a.guests)
+    if a.sha and a.where != "bigfoot":
+        raise Usage("--sha goes with --where bigfoot (verify --deep hashes the live inputs copies here)")
+    if a.deep and a.where != "local":
+        raise Usage("--deep goes with --where local")
+    if a.sha:
+        names = [parse_ref(r)[0] for r in a.guests]
+        r = verify_bigfoot(cfg, store, names)
+        got = verify_bigfoot_sha(cfg, store, a.guests)
+        r["problems"] += got["problems"]
+        r["checked"] = {"sha256 on bigfoot": got["sha_checked"]}
+    else:
+        r = verify_local(store, a.guests, a.deep) if a.where == "local" else verify_bigfoot(cfg, store, a.guests)
     if a.json:
         print(json.dumps(r, indent=1))
     for p in r["problems"]:
@@ -5006,6 +6442,12 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--no-relink", action="store_true", help="don't relink the cache hosts to what moved")
     s.add_argument("--diskset", action="store_true",
                    help="with --from: a test's disks, not a guest (manifest kind diskset: never linked into vms/)")
+    s.add_argument("--inputs", action="store_true",
+                   help="with --from DIR: a rebuild-inputs folder as the entry in.NAME (default in.DIRNAME)")
+    s.add_argument("--include", action="append", default=[], metavar="GLOB",
+                   help="--inputs: take a file the skip rules drop (recorded in the manifest)")
+    s.add_argument("--exclude", action="append", default=[], metavar="GLOB",
+                   help="--inputs: leave out a file or dir (recorded in the manifest)")
     s = sub.add_parser("push", help="send Bigfoot what it lacks (Chopin)")
     s.add_argument("--now", action="store_true")
     s.add_argument("--dry-run", action="store_true")
@@ -5015,11 +6457,29 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true")
     s = sub.add_parser("fetch", help="ensure, printing nothing (prefetch)")
     s.add_argument("refs", nargs="+", metavar="GUEST[@VID]")
-    s = sub.add_parser("link", help="point vms/GUEST at a version (a cache), fetching it first")
+    s = sub.add_parser("link", help="point vms/GUEST at a version (a cache), fetching it first; "
+                       "--inputs: rebuild-inputs/NAME at in.NAME (a cache or the mirror)")
     s.add_argument("refs", nargs="*", metavar="GUEST[@VID]")
     s.add_argument("--all", action="store_true")
     s.add_argument("--offline", action="store_true")
     s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--inputs", action="store_true", help="in.NAME[@VID]: link VM_STORE_INPUTS_DIR/NAME")
+    s.add_argument("--adopt", action="store_true", help="--inputs: take a real folder there that matches the entry")
+    s.add_argument("--hold", metavar="TOKEN", help="--inputs: hold the linked version in the same step")
+    s.add_argument("--pid", type=int, help="--hold: live while this pid runs")
+    s.add_argument("--hours", type=float, help="--hold: expiry (default 12 h; 72 h caps a pid hold)")
+    s = sub.add_parser("hold", help="keep an inputs version whole here while a build runs")
+    s.add_argument("ref", metavar="in.NAME[@VID]")
+    s.add_argument("token")
+    s.add_argument("--pid", type=int)
+    s.add_argument("--hours", type=float)
+    s = sub.add_parser("release", help="drop a hold token's holds here")
+    s.add_argument("token")
+    s.add_argument("name", nargs="?", metavar="in.NAME", help="only this entry's")
+    s = sub.add_parser("export", help="a real folder of an inputs entry's files")
+    s.add_argument("ref", metavar="in.NAME[@VID]")
+    s.add_argument("dir")
+    s.add_argument("--offline", action="store_true")
     s = sub.add_parser("share", help="map a full vms/'s disks onto the store's objects (Chopin's cutover)")
     s.add_argument("guests", nargs="*", metavar="GUEST")
     s.add_argument("--all", action="store_true")
@@ -5052,10 +6512,14 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true")
     s = sub.add_parser("status", help="use, room, what is in use, what is unpushed")
     s.add_argument("--farm", action="store_true", help="each cache host's vms/ against latest (Chopin)")
+    s.add_argument("--inputs", action="store_true",
+                   help="inputs entries here; real dirs in rebuild-inputs and *-wt media (on Chopin: every cache host's too)")
     s.add_argument("--json", action="store_true")
     s = sub.add_parser("verify", help="check the store here, or Bigfoot's against it")
     s.add_argument("--where", choices=["local", "bigfoot"], default="local")
     s.add_argument("guests", nargs="*")
+    s.add_argument("--deep", action="store_true", help="local: hash the live inputs copies too")
+    s.add_argument("--sha", action="store_true", help="--where bigfoot: hash the named entries' objects on Bigfoot")
     s.add_argument("--json", action="store_true")
     s = sub.add_parser("bigfoot-health", help="whether Bigfoot is fit to write to (Chopin): exit 0 yes, 1 no")
     s.add_argument("--pool-only", action="store_true", help="only the pool's health (what a reader needs)")
@@ -5065,7 +6529,7 @@ def parser() -> argparse.ArgumentParser:
 
 COMMANDS = {"init": cmd_init, "publish": cmd_publish, "push": cmd_push, "ensure": cmd_ensure, "fetch": cmd_fetch,
             "link": cmd_link, "share": cmd_share, "compress": cmd_compress, "relink-caches": cmd_relink_caches, "gc": cmd_gc, "list": cmd_list, "status": cmd_status, "verify": cmd_verify,
-            "bigfoot-health": cmd_bigfoot_health}
+            "bigfoot-health": cmd_bigfoot_health, "hold": cmd_hold, "release": cmd_release, "export": cmd_export}
 
 
 def main(argv: list[str] | None = None) -> int:

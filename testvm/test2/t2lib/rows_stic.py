@@ -142,13 +142,15 @@ def known_flake(flakes, guest, fail_lines, run_out=""):
     return None
 
 
-def judge(lines, exit_code, lost=False, limits_classed=None, attempt=1, flake=None, prev_needs=None, rerun_why=None):
+def judge(lines, exit_code, lost=False, limits_classed=None, attempt=1, flake=None, prev_needs=None, rerun_why=None,
+          first_fails=None):
     """(verdict, class, needs, counts, fails, notes) of one run's lines.  EXIT_CODE
     is run.out.exit's number (None: no exit file).  LIMITS_CLASSED: the LIMIT
     needs already classed (None: every LIMIT counts as classed).  FLAKE: cells.json's
     flake for attempt 2 (attempt 1's FAILs were a known flake).  RERUN_WHY: cells.json's
     for attempt 2; host-lost (attempt 1's host went away under it: run.HostWatch) makes a
-    pass a PASS, as no FAIL came before it."""
+    pass a PASS, as no FAIL came before it.  FIRST_FAILS: attempt 1's, which are a FLAKY-FAIL's
+    fails (this run's lines passed)."""
     needs, counts, fails, notes = {}, {"PASS": 0, "FAIL": 0, "LIMIT": 0}, [], []
     classed = None if limits_classed is None else set(limits_classed)
     new_limits = []
@@ -196,7 +198,7 @@ def judge(lines, exit_code, lost=False, limits_classed=None, attempt=1, flake=No
             why = flake.get("why") if isinstance(flake, dict) else str(flake)
             notes.append(f"attempt 1's FAILs are a known flake: {why}"[:MAX_LEN])
         else:
-            verdict, cls = "FLAKY-FAIL", "fail"
+            verdict, cls, fails = "FLAKY-FAIL", "fail", list(first_fails or [])
             notes.append("passed on attempt 2: FLAKY-FAIL")
     return verdict, cls, needs, counts, fails[:MAX_FAILS], notes
 
@@ -585,7 +587,8 @@ def build(argv, hostctx=None):
         lc = set(((data or {}).get(g) or {}).keys()) | last_pass_limits(getattr(hostctx, "ledger_path", None) or "", cell)
     flakes, _ = specs.json(FLAKES)
     verdict, cls, needs, counts, fails, jn = judge(lines, code, a.lost, lc, attempt, (ce or {}).get("flake"),
-                                                   (ce or {}).get("prev_needs"), (ce or {}).get("rerun_why"))
+                                                   (ce or {}).get("prev_needs"), (ce or {}).get("rerun_why"),
+                                                   (ce or {}).get("first_fails"))
     notes += jn
     net = net_stall(verdict, lines)
     if net:

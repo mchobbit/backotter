@@ -1,0 +1,3 @@
+src/luksfetch.rs:161:5: replace check_bytes -> Option<String> with None
+src/luksfetch.rs:164:42: replace != with == in check_bytes
+src/luksfetch.rs:412:5: replace <impl fmt::Display for E>::fmt -> fmt::Result with Ok(Default::default())

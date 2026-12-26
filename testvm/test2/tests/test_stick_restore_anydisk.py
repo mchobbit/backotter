@@ -78,6 +78,18 @@ if me == "lsblk":
         print("/dev/" + n, disks[n].get("type", "disk"))
         for p in disks[n].get("parts", []):
             print(p["name"], "part")
+    elif s == "-nrpo NAME,TYPE":
+        for n in fx["order"]:
+            print("/dev/" + n, disks[n].get("type", "disk"))
+            for p in disks[n].get("parts", []):
+                print(p["name"], "part")
+    elif s.startswith("-snro NAME,TYPE /dev/"):  # a device and what it sits on
+        for n in fx["order"]:
+            if a[-1] == "/dev/" + n:
+                print(n, disks[n].get("type", "disk"))
+            elif any(p["name"] == a[-1] for p in disks[n].get("parts", [])):
+                print(a[-1][5:], "part")
+                print(n, disks[n].get("type", "disk"))
     elif a[0] == "-dno" and a[1] in ("MODEL", "SIZE", "SERIAL", "TRAN"):
         print(disks.get(a[-1][5:], {}).get(a[1].lower(), ""))
     else:
@@ -156,8 +168,9 @@ class AnyDisk(unittest.TestCase):
         os.environ["FAKE_T"] = str(t)
         text = SCRIPT.read_text()
         self.funcs = "".join(function(text, n) for n in (
-            "fs_opts", "scan_backups", "choose_backup", "machine_dir", "machine_layout", "layout_info",
-            "serials_of", "serial_disk", "matches", "src_words", "machine_rest", "machine_id", "machine_text"))
+            "fs_opts", "scan_backups", "bk_disks", "choose_backup", "machine_dir", "machine_layout", "layout_info",
+            "printable", "serials_of", "serial_hits", "serial_disk", "made_elsewhere", "matches", "src_words", "machine_rest", "machine_id",
+            "machine_text"))
         self.funcs += re.search(r"^stamp_text\(\) \{.*\}\n", text, re.M).group(0)
         # The stick (sdb): partition 4 a btrfs with the marker, two machines,
         # restorable.json naming the second, one unfinished and one badly named.
@@ -244,9 +257,9 @@ trap 'echo "TO_MENU=$TO_MENU"' EXIT
         p = self.t / "probe"
         # Read-only, nothing replayed; each unmounted at once; the one mounted already not mounted again.
         self.assertIn(f"mount -t btrfs -o ro,rescue=nologreplay,nodev,nosuid,noexec /dev/sdb4 {p}", calls)
-        self.assertIn(f"mount -t xfs -o ro,norecovery,nodev,nosuid,noexec /dev/sdc4 {p}", calls)
-        self.assertIn(f"mount -t ext4 -o ro,noload,nodev,nosuid,noexec /dev/sda1 {p}", calls)
-        self.assertIn(f"mount -t xfs -o ro,norecovery,nodev,nosuid,noexec /dev/sdd1 {p}", calls)
+        self.assertIn(f"mount -t xfs -o ro,norecovery,loop,nodev,nosuid,noexec /dev/sdc4 {p}", calls)
+        self.assertIn(f"mount -t ext4 -o ro,noload,loop,nodev,nosuid,noexec /dev/sda1 {p}", calls)
+        self.assertIn(f"mount -t xfs -o ro,norecovery,loop,nodev,nosuid,noexec /dev/sdd1 {p}", calls)
         mounts = [c for c in calls if c.startswith("mount ")]
         self.assertEqual(len(mounts), 4, mounts)
         self.assertEqual(len([c for c in calls if c.startswith("umount ")]), 4)
@@ -274,7 +287,24 @@ trap 'echo "TO_MENU=$TO_MENU"' EXIT
         self.assertIn("BKPART=/dev/sdc4 on /dev/sdc (Samsung T7, 476.9G, serial T7)", r.stdout)
         self.assertIn("BKTHING=the disk", r.stdout)
         self.assertIn("The backups found, this stick's first:", r.stdout)
-        self.assertIn(f"mount -t xfs -o ro,norecovery,nodev,nosuid,noexec /dev/sdc4 {self.t}/bk", self.calls())
+        self.assertIn(f"mount -t xfs -o ro,norecovery,loop,nodev,nosuid,noexec /dev/sdc4 {self.t}/bk", self.calls())
+
+    def test_every_disk_of_a_btrfs_on_several_is_held(self):
+        # sdd1 and sde1 are one btrfs (U5): listed once, through sdd1; both disks held.
+        self.fx["disks"]["sdd"]["parts"] = [{"name": "/dev/sdd1", "fs": "btrfs", "uuid": "U5"}]
+        self.fx["mounted"] = {}
+        (self.t / "trees" / "sdd1" / "backotter-backup.json").write_text("{}")
+        self.write_fx(self.fx)
+        r = self.run_bash('choose_backup; echo "MID=$MID BKDEV=$BKDEV HOLD=${HOLD_DISKS[*]:-}"', opt_machine="dddd")
+        self.assertIn("MID=dddd BKDEV=/dev/sdd1 HOLD=sdd sde", r.stdout, r.stdout + r.stderr)
+        self.assertFalse(any("sde1" in c for c in self.calls() if c.startswith("mount ")))
+
+    def test_an_ext4_backup_holds_its_disk_only(self):
+        (self.t / "trees" / "sda1" / "backotter-backup.json").write_text("{}")
+        machine(self.t / "trees" / "sda1", "backotter/machines/ffff", "fermi")
+        r = self.run_bash('choose_backup; echo "MID=$MID HOLD=${HOLD_DISKS[*]:-}"', opt_machine="ffff")
+        self.assertIn("MID=ffff HOLD=sda", r.stdout, r.stdout + r.stderr)
+        self.assertIn(f"mount -t ext4 -o ro,noload,loop,nodev,nosuid,noexec /dev/sda1 {self.t}/bk", self.calls())
 
     def test_enter_takes_the_only_one_made_here(self):
         r = self.run_bash('choose_backup; echo "MID=$MID"', "\n")
@@ -323,7 +353,121 @@ trap 'echo "TO_MENU=$TO_MENU"' EXIT
         r = self.run_bash('choose_backup; echo "MID=$MID TO_MENU_NOW=$TO_MENU"', "\n\n", stick="")
         self.assertIn("Running from RAM: you may unplug the stick now", r.stdout)
         self.assertIn("The backups found:", r.stdout, r.stdout + r.stderr)
-        self.assertIn("MID=cccc TO_MENU_NOW=no", r.stdout, "the only one: Enter takes it")
+        self.assertIn("MID=cccc TO_MENU_NOW=no", r.stdout, "the only one, made here: Enter takes it")
+
+    def only_another_machines(self):
+        # One backup on any disk, and it was made on another machine (eeee's
+        # disk has serial X; this PC's sda is S1).
+        self.write_fx({"order": ["sda", "sde"], "disks": {"sda": self.fx["disks"]["sda"], "sde": self.fx["disks"]["sde"]},
+                       "mounted": self.fx["mounted"]})
+
+    def test_the_only_one_found_is_no_default_when_another_machines(self):
+        self.only_another_machines()
+        r = self.run_bash('choose_backup; echo REACHED', "\n", stick="")
+        # (read -p shows no prompt without a terminal: the answer tells.)
+        self.assertIn("not confirmed; nothing was changed", r.stdout, r.stdout + r.stderr)
+        self.assertNotIn("REACHED", r.stdout, "another machine's backup is never the default: Enter takes nothing")
+        self.assertEqual(r.returncode, 1)
+        self.assertFalse(any(c.endswith("/bk") for c in self.calls()), "nothing mounted at BK")
+
+    def test_the_only_one_found_another_machines_is_taken_by_its_number(self):
+        self.only_another_machines()
+        r = self.run_bash('choose_backup; echo "MID=$MID"', "1\n", stick="")
+        self.assertIn("MID=eeee", r.stdout, r.stdout + r.stderr)
+
+    def test_several_none_made_here_no_default(self):
+        self.fx["disks"]["sda"]["serial"] = "S9"
+        self.write_fx(self.fx)
+        r = self.run_bash('choose_backup; echo REACHED', "\n")
+        self.assertIn("not confirmed; nothing was changed", r.stdout, r.stdout + r.stderr)
+        self.assertNotIn("REACHED", r.stdout)
+
+    def twin_serial(self):
+        # sdd is internal here too, and has sda's serial S1 (NVMe namespaces of
+        # one controller, or two no-name SSDs): S1 names neither disk.
+        self.fx["disks"]["sdd"]["serial"] = "S1"
+        self.write_fx(self.fx)
+        return 'find_disks() { INTERNAL=(sda sdd); }; INTERNAL=(sda sdd); '
+
+    def test_a_serial_two_internal_disks_have_names_none(self):
+        pre = self.twin_serial()
+        r = self.run_bash(pre + 'serial_disk S1 && echo "HIT=$(serial_disk S1)" || echo NONE; '
+                          'serial_disk W1 || echo NONE-W1; INTERNAL=(sda); echo "ONE=$(serial_disk S1)"')
+        out = r.stdout.split()
+        self.assertIn("NONE", out, r.stdout + r.stderr)
+        self.assertNotIn("HIT=sda", r.stdout)
+        self.assertIn("NONE-W1", out, "W1 is no disk's now")
+        self.assertIn("ONE=sda", out, "one disk with it: that disk")
+
+    def test_serial_hits_names_every_disk_with_it(self):
+        # (bko-stick-restore's disk question tells none from several: audit
+        # 2026-12-23 review, F1.)
+        pre = self.twin_serial()
+        r = self.run_bash(pre + 'echo "TWO=$(serial_hits S1 | paste -sd, -)"; echo "NO=$(serial_hits W1 | paste -sd, -)"')
+        self.assertIn("TWO=sda,sdd", r.stdout.split(), r.stdout + r.stderr)
+        self.assertIn("NO=", r.stdout.split())
+
+    def test_the_disk_question_names_the_disks_that_share_a_serial(self):
+        # The text of the mapping loop: several with the serial are named, not
+        # "isn't in this PC".
+        text = SCRIPT.read_text()
+        i = text.index('elif [[ ${#twins[@]} -gt 1 ]]; then')
+        self.assertIn('may be any of the ${#twins[@]} disks here with that serial (${twins[*]})', text[i:i + 400])
+        j = text.index('while IFS= read -r d; do twins+=("/dev/$d"); done < <(serial_hits "$serial")')
+        self.assertLess(j, i)
+        self.assertIn('if [[ $serial != - && -z ${OPT_MAP[$name]+x} ]]; then', text[j - 120:j])
+
+    def test_a_twin_serial_is_no_match_and_no_default(self):
+        pre = self.twin_serial()
+        r = self.run_bash(pre + 'scan_backups; for i in "${!FOUND[@]}"; do echo "F=${FOUND[$i]}|${FOUND_MATCH[$i]}"; done')
+        found = [l[2:] for l in r.stdout.splitlines() if l.startswith("F=")]
+        self.assertEqual([f.split("|")[1] for f in found], ["no", "no", "no", "no"], r.stdout + r.stderr)
+        # cccc was the only one made here: with the serial on two disks, Enter takes nothing.
+        r = self.run_bash(pre + 'choose_backup; echo REACHED', "\n")
+        self.assertNotIn("REACHED", r.stdout, r.stdout + r.stderr)
+        self.assertIn("not confirmed; nothing was changed", r.stdout + r.stderr, r.stdout + r.stderr)
+
+    def test_made_elsewhere(self):
+        pre = self.twin_serial()
+        r = self.run_bash(pre + 'for a in "sda S1" "sdd S1" "sda -" "sda K1"; do '
+                          'set -- $a; echo "$1/$2=$(made_elsewhere "$1" "$2" || echo same)"; done; '
+                          'INTERNAL=(sda); echo "sda/S1/one=$(made_elsewhere sda S1 || echo same)"')
+        out = r.stdout.split()
+        for want in ("sda/S1=twin", "sdd/S1=twin", "sda/-=other", "sda/K1=other", "sda/S1/one=same"):
+            self.assertIn(want, out, r.stdout + r.stderr)
+
+    def test_a_backup_disks_words_reach_the_screen_printable_only(self):
+        # A crafted README.txt and layout (any plugged-in disk's): ESC[8m hides
+        # what follows, ESC[2J clears the screen, \r and a cursor move overwrite
+        # the line, a bell; none of it may reach the confirm screen's lines.
+        esc = "\x1b"
+        d = self.t / "trees" / "sdb4" / "backotter" / "machines" / "aaaa"
+        (d / "README.txt").write_text(f"Machine:     love{esc}[8mlace, Debian{esc}[2J 13\r{esc}[1A\x07\n"
+                                      "Last backup: 20261206-135612\n")
+        lay = json.loads(layout("X"))
+        lay["storage"]["disks"][0]["model"] = f"QEMU{esc}[8m HARDDISK\x9b2J"
+        lay["storage"]["disks"][0]["serial"] = f"X{esc}[1A"
+        lay["os"]["pretty_name"] = f"Evil{esc}]0;title\x07 OS"
+        lj = d / "logs" / "20261206-135612" / "layout.json"
+        lj.write_text(json.dumps(lay))
+        r = self.run_bash(f'BK={self.t}/trees/sdb4; TOPDIR=$BK; '
+                          'IFS=$\'\\t\' read -r h o < <(machine_id aaaa); echo "H=$h"; echo "O=$o"; '
+                          'echo "T=$(machine_text aaaa)"; '
+                          f'mv {d}/README.txt {d}/R; IFS=$\'\\t\' read -r h o < <(machine_id aaaa); echo "LH=$h"; echo "LO=$o"; '
+                          'echo "W=$(src_words "v$(printf \'\\033\')da" 1 "S$(printf \'\\033[8m\')1" "M$(printf \'\\a\')x")"')
+        out = r.stdout
+        self.assertNotIn(esc, out, repr(out))
+        self.assertNotIn("\x07", out)
+        self.assertNotIn("\x9b", out)
+        self.assertNotIn("\r", out)
+        lines = dict(l.split("=", 1) for l in out.splitlines() if "=" in l and l[:2] in ("H=", "O=", "T=", "LH", "LO", "W="))
+        self.assertEqual(lines["H"], "love[8mlace", repr(out))
+        self.assertEqual(lines["O"], "Debian[2J 13[1A")
+        self.assertTrue(lines["T"].startswith("love[8mlace, Debian[2J 13[1A, newest backup 2026-12-06 13:56 UTC; disks: "
+                                              "vda (1073741824 B, QEMU[8m HARDDISK2J, serial X[1A)"), lines["T"])
+        self.assertEqual(lines["LH"], "the-stick", "the layout's own, when README.txt has none")
+        self.assertEqual(lines["LO"], "Evil]0;title OS")
+        self.assertEqual(lines["W"], "vda (1 B, Mx, serial S[8m1)")
 
     def test_no_answer_stops(self):
         self.write_fx({"order": ["sda"], "disks": {"sda": self.fx["disks"]["sda"]}})
@@ -348,6 +492,19 @@ class Texts(unittest.TestCase):
         # (find_disks then leaves the backup's disk out).
         self.assertLess(t.index("\nchoose_backup\n"), t.index('step "the tools"'))
         self.assertLess(t.index("\nchoose_backup\n"), t.index('step "finding this PC\'s backup"'))
+
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_what_a_stopped_backup_left_is_not_listed(self):
+        def snap(n, *paths):
+            return {"id": str(n), "time": "2026-12-22T0%d:00:00Z" % n, "tree": "t", "paths": list(paths), "tags": ["bko-unchecked"]}
+        snaps = [snap(1, "/"), snap(2, "/run/bko-esp"), snap(3, "/run/bko-be"), snap(4, "/", "/run/bko-be", "/run/bko-esp"),
+                 snap(5, "/mnt/bko-src"), snap(6), snap(7, "/run/bko-espx")]
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+            json.dump([{"group_key": {}, "snapshots": snaps}], f)
+            f.flush()
+            r = subprocess.run([BASH, "-c", function(SCRIPT.read_text(), "snapshot_list") + 'snapshot_list "$1"', "x", f.name],
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual([line.split("\t")[0] for line in r.stdout.splitlines()], ["7", "6", "5", "4", "1"], r.stderr)
 
     def test_console(self):
         c = CONSOLE.read_text()

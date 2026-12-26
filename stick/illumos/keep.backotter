@@ -75,11 +75,14 @@
 /usr/lib/mps/*libssl3.so
 
 # Remote access: OpenSSH and OpenSSL, and the kernel crypto framework's
-# daemon (cryptosvc, which sshd needs).
+# daemon (cryptosvc, which sshd needs).  ssh-keyscan for bko-rescue's
+# host-key screen: without it an sftp server is never added to known_hosts,
+# and rustic-bko's strict host-key check refuses every one.
 /usr/lib/crypto/*
 /usr/sbin/sshd
 /usr/bin/ssh
 /usr/bin/ssh-keygen
+/usr/bin/ssh-keyscan
 /usr/bin/scp
 /usr/libexec/*ssh*
 /etc/ssh/*

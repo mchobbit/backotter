@@ -49,7 +49,8 @@
     "partitioned": ["vdb"],
     "restore_started": true,
     "restore_complete": true,
-    "boot": false
+    "boot": false,
+    "snapshot": null
   },
   "targets": [
     {

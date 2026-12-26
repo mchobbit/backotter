@@ -1,0 +1,686 @@
+//! What load keeps in `RUN_DIR` of a restored tree for the boot stage to put
+//! back (`groups`), and whose it is (`kept.for`, layload.md, "The marks").
+//! There is one place for it, and several restores may be made in a session,
+//! so a boot stage must neither put back another's nor lose its own:
+//!
+//! - It is a restore's: of a layout, onto disks, which are told by their size,
+//!   serial number and WWID, for a disk that came loose is back under another
+//!   name.  Where a disk has neither, or another one has the same, its name
+//!   counts too, and one under another name may or may not be the same.
+//! - It goes only when the tree it is of has gone, or another restore needs
+//!   the place: once a partition or format stage has made that one's disks
+//!   anew, or a restore stage's copy has ended, never as they begin, for one
+//!   that fails first has changed nothing.  Until a partition or format stage
+//!   ends, the mark says that it began (`Mark::since`): where it was killed or
+//!   failed part way, nothing tells whether the tree is another one by then.
+//! - What is discarded of another restore is said before it goes, and the mark
+//!   has it (`Mark::lost`), so that one's own boot stage says it too.
+
+use super::RUN_DIR;
+use super::layout::Layout;
+use super::status;
+use super::target::{Mapping, System};
+use crate::sys::Sys;
+use std::fmt;
+use std::fmt::Write as _;
+
+/// The mark's file.
+pub(crate) fn marker() -> String {
+    format!("{RUN_DIR}/kept.for")
+}
+
+/// The files, each group with what it is for a message, its paths in the
+/// order they have to go in (first what says the rest is whole):
+/// - LVM's devices directory and its parent's mtime (commands.rs, `boot`),
+///   with their .new names while they're made;
+/// - the metadata of the files in GRUB's directory (load/grubmeta.rs);
+/// - the times of `EasyOS`'s running flags (load/easyos.rs, `flags_cmd`);
+/// - what Slackware's mkinitrd changes beside its image (commands.rs,
+///   `mkinitrd_wrap`), with its .new name while it's made or removed;
+/// - with --reformat, that the fallback loader was a copy of GRUB before
+///   grub-install ran (commands.rs, `boot`);
+/// - every path's atime (commands.rs, `atimes_script`).
+///
+/// A boot stage that stopped or failed leaves them, and a run again keeps
+/// them, not the tree's (audit cmds2-5).  The atimes' list stays after a
+/// boot stage that ended too: run again, it still has the restore's, and the
+/// tree may have those of what read it since.
+pub(crate) fn groups() -> [(&'static str, Vec<String>); 6] {
+    let at = |names: &[&str]| names.iter().map(|n| format!("{RUN_DIR}/{n}")).collect();
+    let grub = super::grubmeta::list_path();
+    [
+        (
+            "LVM's devices file",
+            at(&[
+                "lvm-devices.parent",
+                "lvm-devices.parent.new",
+                "lvm-devices.new",
+                "lvm-devices",
+            ]),
+        ),
+        (
+            "the metadata of GRUB's files",
+            vec![format!("{grub}.new"), grub],
+        ),
+        (
+            "the times of EasyOS's running flags",
+            super::easyos::flags_refs().into(),
+        ),
+        (
+            "Slackware's library cache and initrd tree",
+            at(&["slackware-initrd.new", "slackware-initrd"]),
+        ),
+        (
+            "that the fallback loader was a copy of GRUB",
+            vec![fallback_is_grub()],
+        ),
+        (
+            ATIMES,
+            at(&[
+                "atimes.before.gz",
+                "atimes.before.gz.part",
+                "atimes.before.dev.gz",
+                "atimes.before.dev.gz.part",
+                "atimes.before.run.gz",
+                "atimes.before.run.gz.part",
+            ]),
+        ),
+    ]
+}
+
+/// There where the fallback loader was a copy of GRUB before grub-install
+/// ran, and isn't renewed yet.
+pub(crate) fn fallback_is_grub() -> String {
+    format!("{RUN_DIR}/fallback-is-grub")
+}
+
+/// A boot stage with --removable has ended: it wrote the fallback loader,
+/// so what the one before was is no matter now.
+pub(crate) fn fallback_written(sys: &Sys) -> Result<(), String> {
+    remove(sys, &[fallback_is_grub()])
+}
+
+/// The group that every boot stage leaves, and the only one with full paths.
+const ATIMES: &str = "the files' atimes";
+
+/// Whether two things are the same one, as far as can be told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Same {
+    Yes,
+    /// Under two names, and nothing else tells them apart.
+    Maybe,
+    No,
+}
+
+/// A source disk of a restore and the target it went to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Disk {
+    src: String,
+    name: String,
+    /// ID alone tells it from the others that are there.
+    sure: bool,
+    /// Its size, serial number and WWID.
+    id: String,
+}
+
+impl Disk {
+    fn same(&self, o: &Self) -> Same {
+        if self.id != o.id {
+            Same::No
+        } else if self.sure && o.sure || self.name == o.name {
+            Same::Yes
+        } else {
+            Same::Maybe
+        }
+    }
+}
+
+/// A restore, and where its tree is mounted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Restore {
+    /// Its host and dump time.
+    layout: String,
+    disks: Vec<Disk>,
+    tree: String,
+}
+
+impl Restore {
+    pub(crate) fn of(
+        layout: &Layout,
+        mapping: &Mapping,
+        system: &System,
+        tree: &str,
+        sys: &Sys,
+    ) -> Self {
+        let disks = mapping.pairs.iter().map(|(src, tgt)| {
+            let t = system.disk(tgt);
+            let (id, sure) =
+                t.map_or_else(Default::default, |t| status::disk_identity(t, system, sys));
+            Disk {
+                src: src.clone(),
+                name: tgt.clone(),
+                sure,
+                id: id.replace('\n', " "),
+            }
+        });
+        Self {
+            layout: format!(
+                "{} {}",
+                layout.hostname(),
+                layout.str_at(&["generated"]).unwrap_or("-")
+            ),
+            disks: disks.collect(),
+            tree: tree.into(),
+        }
+    }
+
+    /// Whether O is this restore, wherever its tree is mounted.
+    fn same(&self, o: &Self) -> Same {
+        if self.layout != o.layout || self.disks.len() != o.disks.len() {
+            return Same::No;
+        }
+        let of = |d: &Disk| {
+            let mut all = o.disks.iter();
+            all.find(|x| x.src == d.src).map_or(Same::No, |x| d.same(x))
+        };
+        let all: Vec<Same> = self.disks.iter().map(of).collect();
+        if all.contains(&Same::No) {
+            Same::No
+        } else if all.contains(&Same::Maybe) {
+            Same::Maybe
+        } else {
+            Same::Yes
+        }
+    }
+
+    /// Whether a disk of O's is one of this restore's.
+    fn shares(&self, o: &Self) -> Same {
+        let mut out = Same::No;
+        for d in &self.disks {
+            for x in &o.disks {
+                match d.same(x) {
+                    Same::Yes => return Same::Yes,
+                    Same::Maybe => out = Same::Maybe,
+                    Same::No => {}
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether a disk of O's is one of this restore's, told by its serial
+    /// number or WWID, not by its name.
+    fn surely_shares(&self, o: &Self) -> bool {
+        let sure = |d: &&Disk| d.sure;
+        let mut mine = self.disks.iter().filter(sure);
+        mine.any(|d| o.disks.iter().filter(sure).any(|x| d.id == x.id))
+    }
+
+    /// The mark's lines of it.
+    fn text(&self) -> String {
+        let mut s = format!("layout {}\n", self.layout);
+        for d in &self.disks {
+            let how = if d.sure { "by-id" } else { "by-name" };
+            let _ = writeln!(s, "target {} {} {how} {}", d.src, d.name, d.id);
+        }
+        s + &format!("tree {}\n", self.tree)
+    }
+}
+
+/// For a message.
+impl fmt::Display for Restore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "layout {}", self.layout)?;
+        for d in &self.disks {
+            write!(f, ", target {} {}", d.src, d.name)?;
+        }
+        write!(f, ", tree {}", self.tree)
+    }
+}
+
+/// What was discarded of a restore, for its boot stage to say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Lost {
+    of: Restore,
+    what: String,
+    /// A boot stage of one that may be it has said so.
+    said: bool,
+}
+
+/// What `kept.for` says.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Mark {
+    /// Whose the files are.
+    of: Option<Restore>,
+    /// The partition or format stage that began on its disks since, and
+    /// didn't end.
+    since: Option<String>,
+    /// The files are being removed: what is left of them is no one's.
+    clearing: bool,
+    lost: Vec<Lost>,
+}
+
+impl Mark {
+    /// The mark that is there; one that isn't whole says nothing, as none.
+    fn read(sys: &Sys) -> Self {
+        let text = sys.read(&marker());
+        text.and_then(|t| Self::parse(&t)).unwrap_or_default()
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let mut lines = text.strip_suffix("end\n")?.lines();
+        let mut mark = Self::default();
+        while let Some(line) = lines.next() {
+            match line.split_once(' ') {
+                None if line == "clearing" => mark.clearing = true,
+                Some(("layout", l)) => mark.of = Some(parse_restore(l, &mut lines)?),
+                Some(("since", stage)) => mark.since = Some(stage.into()),
+                Some((word @ ("lost" | "lost-said"), what)) => {
+                    let l = lines.next()?.strip_prefix("layout ")?;
+                    mark.lost.push(Lost {
+                        of: parse_restore(l, &mut lines)?,
+                        what: what.into(),
+                        said: word == "lost-said",
+                    });
+                }
+                _ => return None,
+            }
+        }
+        Some(mark)
+    }
+
+    fn text(&self) -> String {
+        let mut s = self.of.as_ref().map_or_else(String::new, Restore::text);
+        if let Some(stage) = &self.since {
+            let _ = writeln!(s, "since {stage}");
+        }
+        if self.clearing {
+            s += "clearing\n";
+        }
+        for l in &self.lost {
+            let word = if l.said { "lost-said" } else { "lost" };
+            let _ = write!(s, "{word} {}\n{}", l.what, l.of.text());
+        }
+        s + "end\n"
+    }
+
+    /// Written, or gone where it says nothing.
+    fn write(&self, sys: &Sys) -> Result<(), String> {
+        if *self == Self::default() {
+            return super::exec::forget_mark(sys, &marker());
+        }
+        // Whole under its name: a torn one would be no one's.
+        let new = format!("{}.new", marker());
+        super::exec::write_mark(sys, &new, &self.text())?;
+        std::fs::rename(sys.p(&new), sys.p(&marker())).map_err(|e| format!("{}: {e}", marker()))
+    }
+
+    /// Every file removed, then the mark as THEN.  A kill in between leaves
+    /// one that says so: what is left is never taken for anybody's.
+    fn clear(sys: &Sys, then: &Self) -> Result<(), String> {
+        if !there(sys).is_empty() {
+            let clearing = Self {
+                clearing: true,
+                ..then.clone()
+            };
+            clearing.write(sys)?;
+            for (_, paths) in groups() {
+                remove(sys, &paths)?;
+            }
+        }
+        then.write(sys)
+    }
+}
+
+/// `Restore::text`'s lines from LINES, after its first, which says LAYOUT.
+fn parse_restore(layout: &str, lines: &mut std::str::Lines<'_>) -> Option<Restore> {
+    let mut disks = Vec::new();
+    loop {
+        match lines.next()?.split_once(' ')? {
+            ("tree", tree) => {
+                return Some(Restore {
+                    layout: layout.into(),
+                    disks,
+                    tree: tree.into(),
+                });
+            }
+            ("target", rest) => {
+                let mut w = rest.splitn(4, ' ');
+                disks.push(Disk {
+                    src: w.next()?.into(),
+                    name: w.next()?.into(),
+                    sure: match w.next()? {
+                        "by-id" => true,
+                        "by-name" => false,
+                        _ => return None,
+                    },
+                    id: w.next()?.into(),
+                });
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// The groups that have a file there.  Slackware's copy under its .new name
+/// is none: mkinitrd hasn't run yet, or all of it is back.
+fn there(sys: &Sys) -> Vec<&'static str> {
+    let is = |k: &String| {
+        std::fs::symlink_metadata(sys.p(k)).is_ok() && !k.ends_with("/slackware-initrd.new")
+    };
+    let all = groups().into_iter();
+    all.filter(|(_, paths)| paths.iter().any(is))
+        .map(|(what, _)| what)
+        .collect()
+}
+
+/// PATHS removed, a directory with what's in it: under its .new name, which
+/// is free by then (`groups`' order), so that a kill leaves no part of it
+/// under its own.
+fn remove(sys: &Sys, paths: &[String]) -> Result<(), String> {
+    for k in paths {
+        let p = sys.p(k);
+        let removed = match std::fs::symlink_metadata(&p) {
+            Ok(m) if m.is_dir() && !k.ends_with(".new") => {
+                let new = sys.p(&format!("{k}.new"));
+                std::fs::rename(&p, &new).and_then(|()| std::fs::remove_dir_all(&new))
+            }
+            Ok(m) if m.is_dir() => std::fs::remove_dir_all(&p),
+            Ok(_) => std::fs::remove_file(&p),
+            Err(_) => continue,
+        };
+        removed.map_err(|e| format!("{k}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Whether losing WHAT matters to the restore it is of: its atimes alone are
+/// there after a boot stage that ended, too.
+fn matters(what: &[&str]) -> bool {
+    what.iter().any(|g| *g != ATIMES)
+}
+
+/// Partition or format STAGE begins on NEW's disks: the mark says so, where
+/// the files may be of a tree there.  Whether it says that only now.
+pub(crate) fn begins(stage: &str, new: &Restore, sys: &Sys) -> Result<bool, String> {
+    let mut mark = Mark::read(sys);
+    let on = mark.of.as_ref().map_or(Same::No, |of| of.shares(new));
+    if on == Same::No || mark.since.is_some() || there(sys).is_empty() {
+        return Ok(false);
+    }
+    mark.since = Some(stage.into());
+    mark.write(sys).map(|()| true)
+}
+
+/// That stage changed nothing after all, or a boot stage has ended since: the
+/// files are of the tree that is there.
+pub(crate) fn not_begun(sys: &Sys) -> Result<(), String> {
+    let mut mark = Mark::read(sys);
+    if mark.since.take().is_none() {
+        return Ok(());
+    }
+    mark.write(sys)
+}
+
+/// A partition or format stage has made NEW's disks anew, and with TREE the
+/// file systems too: what is of a tree that was there goes, and what to say
+/// of that.  Not where the disks may be others by their names: then the mark
+/// has what `begins` wrote.  Under the same name, but with nothing else to
+/// tell them, it goes and the mark has it (`Mark::lost`).
+pub(crate) fn made_anew(new: &Restore, tree: bool, sys: &Sys) -> Result<Option<String>, String> {
+    let mut mark = Mark::read(sys);
+    // One's own tree is new: nothing in it is changed.
+    let over = |of: &Restore| of.surely_shares(new) || tree && of.same(new) != Same::No;
+    mark.lost.retain(|l| !over(&l.of));
+    let Some(of) = mark.of.take_if(|of| of.shares(new) == Same::Yes) else {
+        return mark.write(sys).map(|()| None);
+    };
+    let gone = there(sys);
+    let (what, sure) = (gone.join(", "), of.surely_shares(new));
+    let text = format!(
+        "note: what {RUN_DIR} had for the boot stage of {of} {}: {what}",
+        if sure {
+            "went with the tree it was of"
+        } else {
+            "is discarded: the disk made anew has that one's name, and no serial number or WWID of its own to tell whether it is that one"
+        }
+    );
+    let mut then = Mark {
+        lost: mark.lost,
+        ..Mark::default()
+    };
+    if !over(&of) && matters(&gone) {
+        then.lost.push(Lost {
+            of,
+            what,
+            said: false,
+        });
+    }
+    Mark::clear(sys, &then)?;
+    Ok(matters(&gone).then_some(text))
+}
+
+/// The place is NEW's from here: as its boot stage begins, or, with a new
+/// tree of its own (ANEW), once its restore stage's copy has ended.  What is
+/// there of another restore goes, and what is NEW's own stays for the boot
+/// stage, but the atimes where they were listed with the tree elsewhere.
+/// Each thing there is to say goes to SAY before anything of it is done, and
+/// whether it is a warning.
+pub(crate) fn take(
+    new: &Restore,
+    anew: bool,
+    sys: &Sys,
+    say: &mut dyn FnMut(String, bool),
+) -> Result<(), String> {
+    let mark = Mark::read(sys);
+    let had = there(sys);
+    let mut then = Mark {
+        of: Some(new.clone()),
+        ..Mark::default()
+    };
+    for mut l in mark.lost {
+        let same = l.of.same(new);
+        // Its tree is new: nothing in it is changed.
+        if anew && same != Same::No {
+            continue;
+        }
+        if same == Same::Yes || same == Same::Maybe && !l.said {
+            say(
+                format!(
+                    "warning: an earlier boot stage of {} stopped, and what it had kept is gone, discarded for another restore or as the disk was made anew: {}; what it changed of them stays changed in this tree, if it is that one's: --only restore, then --only boot, puts that right",
+                    if l.of.surely_shares(new) {
+                        "this restore".into()
+                    } else {
+                        format!("what may be this restore ({})", l.of)
+                    },
+                    l.what
+                ),
+                true,
+            );
+            l.said = true;
+        }
+        // Killed while it discarded them: said again.
+        if mark.clearing && same == Same::No {
+            say(discarded(Some(&l.of), Same::No, &l.what, true), true);
+        }
+        if same != Same::Yes {
+            then.lost.push(l);
+        }
+    }
+    let same = mark.of.as_ref().map_or(Same::Maybe, |of| of.same(new));
+    if same == Same::Yes && !mark.clearing && !anew {
+        if let Some(stage) = mark.since.as_ref().filter(|_| !had.is_empty()) {
+            let warns = matters(&had);
+            say(
+                format!(
+                    "{}: a {stage} stage began on this restore's disks after an earlier boot stage had kept {}, and didn't end: whether the tree is still the one they are of can't be told, and they are used; if the tree was made anew since by hand, they are the earlier one's",
+                    if warns { "warning" } else { "note" },
+                    had.join(", ")
+                ),
+                warns,
+            );
+            then.since.clone_from(&mark.since);
+        }
+        let was = mark.of.map(|of| of.tree).unwrap_or_default();
+        if was != new.tree && had.contains(&ATIMES) {
+            say(
+                format!(
+                    "note: {ATIMES} were listed with the tree at {was}: discarded, and listed again as they are now at {}",
+                    new.tree
+                ),
+                false,
+            );
+            for (_, paths) in groups().iter().filter(|g| g.0 == ATIMES) {
+                remove(sys, paths)?;
+            }
+        }
+        return then.write(sys);
+    }
+    // (A tree of its own that is new has no use for its old one's.)
+    let own_old = anew && same == Same::Yes;
+    let unsaid = !mark.clearing && !own_old;
+    if unsaid && !had.is_empty() {
+        let (what, warns) = (had.join(", "), matters(&had));
+        say(discarded(mark.of.as_ref(), same, &what, warns), warns);
+        then.lost.extend(mark.of.filter(|_| warns).map(|of| Lost {
+            of,
+            what,
+            said: same == Same::Maybe,
+        }));
+    }
+    Mark::clear(sys, &then)
+}
+
+/// What to say when WHAT is discarded, kept for the restore OF, which is or
+/// may be the one that begins (SAME); WARNS: it matters to that one.
+fn discarded(of: Option<&Restore>, same: Same, what: &str, warns: bool) -> String {
+    let whose = match of {
+        None => "a restore that can't be told, maybe this one".to_string(),
+        Some(of) if same == Same::Maybe => format!(
+            "a restore that may be this very one, its disk under another name now, with no serial number or WWID of its own to tell ({of})"
+        ),
+        Some(of) => format!("another restore ({of})"),
+    };
+    let cost = match (warns, same) {
+        (false, _) => "",
+        (_, Same::Maybe) => {
+            "; if it was this one, what its earlier boot stage changed of them stays changed in this tree: --only restore, then --only boot, puts that right"
+        }
+        _ => {
+            "; if that one's boot stage is run again, it can't put back what an earlier run of it changed of them"
+        }
+    };
+    format!(
+        "{}: what {RUN_DIR} had for the boot stage of {whose} is discarded: {what}{cost}",
+        if warns { "warning" } else { "note" }
+    )
+}
+
+/// For who runs NEW's printed boot stage by hand, which doesn't ask whose the
+/// files are: what to remove first, or, where they may be NEW's own and the
+/// only good copy, when.
+pub(crate) fn by_hand(new: &Restore, sys: &Sys) -> Option<String> {
+    let mark = Mark::read(sys);
+    let same = mark.of.as_ref().map_or(Same::Maybe, |of| of.same(new));
+    if same == Same::Yes && !mark.clearing {
+        return None;
+    }
+    let is = |k: &String| std::fs::symlink_metadata(sys.p(k)).is_ok();
+    let paths = groups().into_iter().flat_map(|g| g.1).filter(is);
+    let paths = paths.collect::<Vec<_>>().join(" ");
+    if paths.is_empty() {
+        return None;
+    }
+    Some(match mark.of {
+        // (The mark too: what is there later may be these commands' own.)
+        Some(of) if same == Same::No && !mark.clearing => format!(
+            "these commands run by hand would use what an earlier boot stage of another restore ({of}) kept (load --commit removes it): before their first run, not one after they stopped, run rm -rf {paths} {}",
+            marker()
+        ),
+        _ => format!(
+            "{RUN_DIR} has what an earlier boot stage kept, which these commands run by hand use, and whose it is can't be told: it may be this restore's own, and the only good copy, which must stay; only if another system was restored in this session, first run rm -rf {paths}"
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Disk, Lost, Mark, Restore, Same};
+
+    fn restore(disks: &[(&str, &str, bool, &str)]) -> Restore {
+        let disks = disks.iter().map(|&(src, name, sure, id)| Disk {
+            src: src.into(),
+            name: name.into(),
+            sure,
+            id: id.into(),
+        });
+        Restore {
+            layout: "a 2026-01-01T00:00:00Z".into(),
+            disks: disks.collect(),
+            tree: "/mnt/a b".into(),
+        }
+    }
+
+    /// A disk is told by its size, serial number and WWID; by its name too
+    /// where another has the same, or it has none.
+    #[test]
+    fn which_restore_is_the_same() {
+        let one = |name, sure, id| restore(&[("vda", name, sure, id)]);
+        for (a, b, same) in [
+            (("vdb", true, "S1"), ("vdc", true, "S1"), Same::Yes),
+            (("vdb", true, "S1"), ("vdb", true, "S2"), Same::No),
+            (("vdb", false, ""), ("vdb", false, ""), Same::Yes),
+            (("vdb", false, ""), ("vdc", false, ""), Same::Maybe),
+            // Another disk with its serial number has come, or gone.
+            (("vdb", true, "S1"), ("vdc", false, "S1"), Same::Maybe),
+            (("vdb", false, "S1"), ("vdb", true, "S1"), Same::Yes),
+        ] {
+            let (a, b) = (one(a.0, a.1, a.2), one(b.0, b.1, b.2));
+            assert_eq!((a.same(&b), b.same(&a)), (same, same), "{a} / {b}");
+        }
+        let two = |x, y| restore(&[("vda", x, true, x), ("vdb", y, true, y)]);
+        assert_eq!(two("x", "y").same(&two("x", "y")), Same::Yes);
+        // The other way round, or one of two.
+        assert_eq!(two("x", "y").same(&two("y", "x")), Same::No);
+        assert_eq!(two("x", "y").shares(&two("y", "z")), Same::Yes);
+        assert_eq!(two("x", "y").shares(&two("v", "z")), Same::No);
+        assert_eq!(two("x", "y").same(&one("x", true, "x")), Same::No);
+        let other = Restore {
+            layout: "b 2026-01-01T00:00:00Z".into(),
+            ..two("x", "y")
+        };
+        assert_eq!(two("x", "y").same(&other), Same::No);
+        assert_eq!(two("x", "y").shares(&other), Same::Yes);
+        // Told by its number, or by its name alone.
+        assert!(two("x", "y").surely_shares(&other));
+        assert!(!one("vdb", false, "").surely_shares(&one("vdb", false, "")));
+    }
+
+    /// The mark reads back as written; one cut short, or an older bko-holt's,
+    /// is none.
+    #[test]
+    fn the_mark_reads_back() {
+        let id = "size=5 serial=S  1 wwid=t10.ATA     DISK";
+        let r = restore(&[("vda", "sdb", true, id), ("vdb", "sdc", false, "")]);
+        let mark = Mark {
+            of: Some(r.clone()),
+            since: Some("format".into()),
+            clearing: true,
+            lost: [("x, y", false), ("z", true)]
+                .map(|(what, said)| Lost {
+                    of: r.clone(),
+                    what: what.into(),
+                    said,
+                })
+                .into(),
+        };
+        let text = mark.text();
+        assert_eq!(Mark::parse(&text), Some(mark));
+        for n in 0..text.len() {
+            assert_eq!(Mark::parse(&text[..n]), None, "{n}");
+        }
+        let old = "layout a 2026\ntarget vda vdb\ntree /mnt\n";
+        assert_eq!(Mark::parse(old), None);
+        assert_eq!(Mark::parse(&format!("{old}end\n")), None);
+    }
+}

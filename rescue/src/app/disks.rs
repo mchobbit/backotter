@@ -65,10 +65,11 @@ pub fn old_disk(i: usize, p: &Pair) -> String {
     s::old_disk(i + 1, &disk_name(p.source.model.as_deref(), &p.source.name), &gb(p.source.size_bytes), &role(p))
 }
 
-/// What is on a disk now, in words.
+/// What is on a disk now, in words.  Never "blank" for one with a read
+/// error: it may be the failing disk with the only copy of the files.
 pub fn contents(d: &Disk) -> String {
     if d.blank || d.contents.is_empty() {
-        return s::BLANK.to_string();
+        return if d.unread.is_some() { s::UNREAD } else { s::BLANK }.to_string();
     }
     let parts: Vec<String> = d
         .contents
@@ -90,6 +91,9 @@ pub fn contents(d: &Disk) -> String {
     if d.contents.len() > 2 {
         t.push_str("; ...");
     }
+    if d.unread.is_some() {
+        t.push_str(&format!("; {}", s::UNREAD));
+    }
     s::has_data(n, &t)
 }
 
@@ -101,6 +105,7 @@ pub fn refusal(code: &str, text: &str) -> String {
         "backup_drive" => s::REFUSED_BACKUP.to_string(),
         "running_root" => s::REFUSED_ROOT.to_string(),
         "in_use" => s::REFUSED_IN_USE.to_string(),
+        "use_unknown" => s::REFUSED_UNKNOWN.to_string(),
         "read_only" => s::REFUSED_READ_ONLY.to_string(),
         "sector_size" => s::REFUSED_SECTOR.to_string(),
         _ => Clean::line(text, cap::LINE).as_str().to_string(),
@@ -216,11 +221,13 @@ impl App {
         let mut l = Load::new(&layout, stage);
         // Once a run's keys_done wiped the secrets (holt-json.md's open
         // question 25), the runs left (boot, close) read no backup: no
-        // repository, password or snapshot is passed until the password is
-        // typed again.
+        // repository, password, sftp key or snapshot is passed until the
+        // password is typed again.
         if !self.secrets_wiped {
             l.repo = self.target().map(|t| t.place.url);
             l.password_file = self.password.clone();
+            l.ssh_key = l.repo.as_deref().and_then(|r| self.ssh_key_for(r));
+            l.repo_file = l.repo.as_deref().and_then(|r| self.repo_file_for(r));
             l.snapshot = self.snap_arg();
         }
         // Whatever secret the session holds now (a passphrase typed again
@@ -238,7 +245,7 @@ impl App {
                 }
             }
         }
-        for (src, _, arg) in &self.map {
+        for (src, _, arg) in self.map.iter().filter(|(src, _, _)| !self.leave_out.contains(src)) {
             l.map.push((src.clone(), arg.clone()));
             if erase {
                 l.erase.push(arg.clone());
@@ -247,6 +254,8 @@ impl App {
         l.fit = self.fit.iter().map(|(s, f, _)| (s.clone(), *f)).collect();
         l.reformat = self.reformat.clone();
         l.accept_empty = self.accept_empty.clone();
+        l.accept_luks_defaults = self.accept_luks_defaults.clone();
+        l.leave_out_disk = self.leave_out.clone();
         Some(l)
     }
 
@@ -270,6 +279,9 @@ impl App {
     /// Run a load that writes one document (a plan, a status): its
     /// document, read; else where to go, its problem screen shown.
     pub(crate) fn holt_doc(&mut self, ui: &mut dyn Ui, l: &Load, format: &str, title: &str, text: &str) -> Result<crate::json::Value, Go> {
+        if let Some(f) = self.holt_lack(&HoltCmd::Load(l)) {
+            return Err(self.problem(ui, super::Problem::holt_lacks(s::SCR_DISKS, f)));
+        }
         let Some(mut cmd) = self.holt_cmd(&HoltCmd::Load(l)) else { return Err(Go::Back) };
         // A status is small; a plan carries the stages and the text.
         cmd.stdout_max = if l.stage == Stage::Status { plan::STATUS_MAX } else { plan::PLAN_MAX };
@@ -373,7 +385,13 @@ impl App {
 
     /// Put old disk SRC on candidate C, with the fit agreed (None: as it
     /// is).
-    fn map_to(&mut self, src: &str, c: &Disk, fit: Option<(Fit, bool)>) {
+    pub(crate) fn map_to(&mut self, src: &str, c: &Disk, fit: Option<(Fit, bool)>) {
+        // What is left to do for a boot area names the disk it was to be on:
+        // on another one, Review asks again.
+        if !self.map.iter().any(|(s, n, _)| s == src && *n == c.node) {
+            let boot = std::mem::take(&mut self.accept_empty_boot);
+            self.accept_empty.retain(|d| !boot.iter().any(|b| b.0 == *d));
+        }
         self.map.retain(|(s, n, _)| s != src && *n != c.node);
         self.map.push((src.to_string(), c.node.clone(), c.arg()));
         self.fit.retain(|(s, _, _)| s != src);
@@ -384,6 +402,8 @@ impl App {
             // Review doesn't offer it again.
             self.reformat.clear();
         }
+        // A yes to erase a target was for the disks chosen then.
+        self.accept_empty.retain(|d| !d.starts_with("/dev/"));
         self.serials.clear();
     }
 
@@ -409,6 +429,21 @@ impl App {
             Err(g) => return g,
         };
         self.plan = Some(p.clone());
+        // An old disk that holds none of the backup (audit 2026-12-14 A6):
+        // asked once, before a disk is chosen for it, No the default.
+        if let Some(x) = p.not_in_backup() {
+            let ask: Vec<String> = x.disks.iter().filter(|d| !self.leave_out.contains(d) && !self.leave_out_asked.contains(d)).cloned().collect();
+            if !ask.is_empty() {
+                self.know_images(x);
+                self.leave_out_asked.extend(ask.iter().cloned());
+                match self.leave_out_question(ui, s::SCR_DISKS, x.os.as_deref().or(p.os_name.as_deref()), &ask) {
+                    // Planned again without it.
+                    Ok(true) => return Go::Stay,
+                    Ok(false) => {}
+                    Err(g) => return g,
+                }
+            }
+        }
         let host = self.host_name();
         let (_, date, _) = self.snap_when();
         let full = ui.full_screen();
@@ -430,6 +465,10 @@ impl App {
                         s::goes_to(&name, &gb(c.size_bytes), serial_of(c.serial.as_deref()).as_deref())
                     };
                     rows.push(format!("  -> {goes}"));
+                    if c.unread.is_some() {
+                        rows.push(format!("     {}", s::UNREAD));
+                        plain.push_str(&format!("  {}.\n", s::it(s::UNREAD)));
+                    }
                     let chosen = if t.matched_by == "map" { s::CHOSEN_BY_YOU } else { "" };
                     let erased = format!("     {}", s::WILL_BE_ERASED);
                     rows.push(format!("{erased}{:>w$}", chosen, w = 66usize.saturating_sub(erased.len())));
@@ -440,6 +479,10 @@ impl App {
                     } else {
                         plain.push_str(&format!("  {}\n", s::PLAIN_ERASED));
                     }
+                }
+                _ if self.leave_out.contains(&pair.source.name) => {
+                    rows.push(format!("  -> {}", s::LEFT_OUT_ROW));
+                    plain.push_str(&format!("  {}\n", s::PLAIN_LEFT_OUT));
                 }
                 _ => {
                     rows.push(format!("  -> {}", s::NO_TARGET));
@@ -467,11 +510,12 @@ impl App {
             }
         }
         let mut m = Menu::new(Chrome::ours(s::SCR_DISKS, s::DISKS_TITLE), o(&s::had_disks_choose(&host, p.disks.len())), items);
-        m.after = Clean::text(&after.join("\n"), cap::PROBLEM);
+        // Room for every disk's words, however many there are.
+        m.after = Clean::text(&after.join("\n"), cap::PROBLEM * (1 + p.candidates.len()));
         m.chrome.keys = Some(o(s::DISKS_KEYS));
         m.notice = self.disks_notice.take().map(|n| Clean::text(&n, cap::PROBLEM));
         // On the first old disk with nowhere to go, else on OK.
-        match p.disks.iter().position(|d| d.target.is_none()) {
+        match p.disks.iter().position(|d| d.target.is_none() && !self.leave_out.contains(&d.source.name)) {
             Some(i) => m.start = i,
             None => m.focus_button = Some(0),
         }
@@ -480,7 +524,7 @@ impl App {
         } else {
             m.buttons = vec![Button::other(s::BTN_THESE_ARE_RIGHT, Some('o'), B_DONE), Button::back(), Button::shell()];
             plain.push_str(&plain_after.join("\n"));
-            m.plain_text = Some(Clean::text(&plain, cap::PROBLEM * 4));
+            m.plain_text = Some(Clean::text(&plain, cap::PROBLEM * (4 + p.candidates.len())));
             m.plain_items = (0..p.disks.len()).map(|i| o(&s::change_where(i + 1))).collect();
         }
         // Inside Disks (a disk's list, its size screens, OK's plans and
@@ -488,6 +532,19 @@ impl App {
         // overview; only its own Back goes to Snapshot.
         let here = |g: Go| if g == Go::Back { Go::Stay } else { g };
         match ui.menu(&m) {
+            // A disk left out: asked again; No takes it back in.
+            Answer::Ok(i) if i < p.disks.len() && self.leave_out.contains(&p.disks[i].source.name) => {
+                let d = p.disks[i].source.name.clone();
+                match self.leave_out_question(ui, s::SCR_DISKS, p.os_name.as_deref(), std::slice::from_ref(&d)) {
+                    Ok(true) => Go::Stay,
+                    Ok(false) => {
+                        self.leave_out.retain(|x| *x != d);
+                        self.serials.clear();
+                        Go::Stay
+                    }
+                    Err(g) => here(g),
+                }
+            }
             Answer::Ok(i) if i < p.disks.len() => match self.one_disk(ui, &p, i) {
                 Some(g) => here(g),
                 None => Go::Stay,
@@ -500,7 +557,7 @@ impl App {
     /// OK on the overview: every old disk has somewhere to go, the plan
     /// with all of them named has no problem of the disks', and on.
     fn disks_done(&mut self, ui: &mut dyn Ui, p: &Plan) -> Go {
-        if let Some(i) = p.disks.iter().position(|d| d.target.is_none()) {
+        if let Some(i) = p.disks.iter().position(|d| d.target.is_none() && !self.leave_out.contains(&d.source.name)) {
             self.disks_notice = Some(s::missing_target(i + 1));
             return Go::Stay;
         }
@@ -573,7 +630,7 @@ impl App {
             after.push(format!("{:<15}{}, {}: {}", s::NOT_OFFERED, disk_name(c.model.as_deref(), &c.node), gb(c.size_bytes), refusal(&code, &t)));
         }
         if offered.is_empty() {
-            let m = Message::new(Chrome::ours(s::SCR_DISKS, &s::one_disk_title(i + 1, p.disks.len())), Clean::text(&format!("{text}\n\n{}\n\n{}", s::NO_CANDIDATES, after.join("\n")), cap::PROBLEM));
+            let m = Message::new(Chrome::ours(s::SCR_DISKS, &s::one_disk_title(i + 1, p.disks.len())), Clean::text(&format!("{text}\n\n{}\n\n{}", s::NO_CANDIDATES, after.join("\n")), cap::PROBLEM * (1 + p.candidates.len())));
             return match ui.message(&m) {
                 Answer::Ok(()) | Answer::Back => None,
                 a => Some(Go::of(a)),
@@ -581,7 +638,7 @@ impl App {
         }
         let current = pair.target.as_ref().and_then(|t| offered.iter().position(|c| c.node == t.node));
         let mut r = Radio::new(Chrome::ours(s::SCR_DISKS, &s::one_disk_title(i + 1, p.disks.len())), Clean::text(&text, cap::PROBLEM), items, Some(current.unwrap_or(0)));
-        r.after = Clean::text(&after.join("\n"), cap::PROBLEM);
+        r.after = Clean::text(&after.join("\n"), cap::PROBLEM * (1 + p.candidates.len()));
         r.blocked = blocked;
         r.plain_items = plain_items;
         r.chrome.keys = Some(o(s::ONE_DISK_KEYS));
@@ -997,6 +1054,12 @@ mod tests {
         d.blank = false;
         d.contents = vec![plan::Content { dev: "sdb1".into(), kind: Some("ext4".into()), label: Some("photos".into()), used_bytes: Some(312_000_000_000) }];
         assert_eq!(contents(&d), "has data: 1 partition, ext4 \"photos\", 312 GB used");
+        // A read error: never "blank", and said of what was found too.
+        d.unread = Some("sdb1 can't be read at byte 0 (Input/output error (os error 5))".into());
+        assert_eq!(contents(&d), format!("has data: 1 partition, ext4 \"photos\", 312 GB used; {}", s::UNREAD));
+        d.contents.clear();
+        assert_eq!(contents(&d), s::UNREAD);
+        assert_eq!(s::it(&contents(&d)), "It can't all be read, and may be failing");
         assert_eq!(refusal("boot_disk", "x"), s::REFUSED_STICK);
         assert_eq!(refusal("frobbed", "sdq is frobbed\u{1b}[2J"), "sdq is frobbed?[2J", "an unknown code: bko-holt's text, cleaned");
     }

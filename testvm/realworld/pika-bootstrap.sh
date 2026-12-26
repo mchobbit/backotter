@@ -14,7 +14,7 @@
 #   INSTALL_SH  testvm/pika/install.sh
 #   KEYS_DIR    authorized_keys (root's login) and ssh_host_ed25519_key{,.pub}
 #               (the fixed host key), BackShot1's keys/ on the backup drive
-#   HOSTNAME    the installed system's host name (BackShot1's: thinkpad)
+#   HOSTNAME    the installed system's host name (BackShot1's: a100)
 #   --luks      root on LUKS2: the GTK installer's "Automatic", Btrfs,
 #               encryption on (install.sh's layout btrfs-luks), outside
 #               BOOTX64 mode, its passphrase KEYS_DIR/disk-passphrase (below)

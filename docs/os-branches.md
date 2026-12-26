@@ -28,8 +28,8 @@ holds the procedure and the prompt that starts a session.
      serial the user confirms;
    - the row in `docs/design/bs1-all.md`, and a memory note.
 4. **Merge.** The session reports "ready to merge" with the gate's evidence.
-   The main machine (`mac-main`) merges the branch into `main` with
-   `--no-ff`, and then the branch is deleted. A branch that stalls for more
+   The main machine (`mac-main`) or Bigfoot (CLAUDE.md, "Merging on
+   Bigfoot") merges the branch into `main` with `--no-ff`, and then the branch is deleted. A branch that stalls for more
    than a week is reported to the user, not left to drift.
 
 What an OS branch never does: run `testvm/sync-hosts.sh` (it tests from a
@@ -73,5 +73,5 @@ sessions want, and only erase the disk with the serial I confirm. At the
 start of each work day merge origin/main into the branch (clean merges
 only). When the gate passes, update the OS's row in docs/design/bs1-all.md,
 write a memory note, and report "ready to merge" with the evidence; the
-main machine merges it.
+main machine or Bigfoot merges it.
 ```

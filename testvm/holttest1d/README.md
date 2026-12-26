@@ -1744,7 +1744,7 @@ Settings for the fsmeta/judge comparisons of one bko-holt against another
 (BASE and FIX, each by `HT_HOLT_BIN=DIR`, DIR/linux/ and DIR/freebsd/
 inside; the user approved the comparisons 2026-12-23).  No Test2 cell
 sets them: their lines are `# t2-only:` blocks (`redump`, `no-t2-row`,
-`key-file-from`, `new-passphrase`, `bootunread`, `guest-key`, `probe`) in
+`key-file-from`, `new-passphrase`, `answer-prompt`, `bootunread`, `guest-key`, `probe`) in
 ht1.sh, ht1-bsd.sh, ht1-offline.sh and ht1-lib.sh, which key no cell
 (`testvm/test2/tests/test_ht1_cmp.py` tests them; `source-disks` in ht1.sh
 and `whole-disks` in vm-mount are cmp-wd-test.py's).  ht1-offline.sh, which
@@ -1798,6 +1798,24 @@ ht1.sh hands `redox`, `sculpt*` and `qubes*` before it reads them, takes
   the prompt would take isn't known), when assemble asked for a passphrase
   itself, when the add or the check fails, or when no container had the
   temporary key.
+- `HT_ANSWER_PROMPT=1` (ht1.sh; with `HT_KEY_FILE_FROM` at format, mount,
+  restore or boot, and `HT_NO_T2_ROW=1`; not with `HT_NEW_PASSPHRASE`):
+  assemble's own prompts for a new passphrase, answered (crypttab-key-link's
+  mixed case on debian13-hostile and linuxlite82, whose GRUB reads /boot
+  through the container).  Load runs `cryptsetup luksAddKey
+  --key-file=TMP ... DEV` with its own standard input; where that is no
+  terminal, cryptsetup takes one line of it as the passphrase.  So assemble
+  gets the share's passphrase there, two lines for each container, read in
+  the rescuer from the share: it is in no argument and no log.  The one
+  difference from a person at a terminal is that cryptsetup doesn't ask a
+  second time to verify.  Nothing can wait: past the last line cryptsetup
+  fails ("Nothing to read on input.").  Then every luksAddKey with a
+  temporary key and no new key file in that call's load.log is a prompt that
+  came, and the passphrase must open its container, in the keyslot the
+  command names (logs/rebuild-answer.txt, with the luksDump, where the
+  temporary key's keyslot is still active; logs/rebuild-answer-load.log).
+  It is HARNESS when no such prompt came, when one was left unanswered, and
+  when the passphrase doesn't open the container.
 - `HT_GUEST_KEY=FILE` (ht1.sh; with `HT_NO_T2_ROW=1`): the guest's key when
   vms/GUEST has none, for a source a prep encrypted (R11's
   prep/zfs-r11-vault.pass on debian13-zfs).  It is the run's gpass: vm-mount
@@ -1815,6 +1833,29 @@ ht1.sh hands `redox`, `sculpt*` and `qubes*` before it reads them, takes
   bko-holt's dump, which judge.py can't be (two dumps that lose a value
   the same way agree).  R11's is probe/zfs-r11-probe.sh, judged by
   `cmp-rig.py r11`.
+- `HT_PROBE_KEY=1` (with `HT_PROBE`, a guest with a passphrase): the
+  passphrase is in the guest's /run/ht-probe-pass, root's alone and in RAM,
+  while the probe runs, sent over ssh's standard input and removed after it.
+- probe/luks-keyslots.sh, an `HT_PROBE` for a LUKS source with
+  `HT_PROBE_KEY=1`: every container's active keyslots, their KDF and cost,
+  and which of them each of the user's keys opens (the passphrase, and the
+  key files crypttab and the initramfs' settings name), each keyslot tried
+  by itself (`cryptsetup open --test-passphrase --key-slot=N`, which an open
+  and mounted container takes too).  It records no key, salt or digest.
+  `cmp-keyslots.py RUN/GUEST` prints both sides per container and what
+  differs: keyslot numbers, costs, a keyslot no key tried opens (load's
+  temporary key, left), and as LOST a key that opened a keyslot in the
+  source and opens none now.  Exit 0 the same, 1 something differs but no
+  key is lost, 3 a key or a container lost, 2 the records can't be compared.
+  It is no part of the run's verdict: run it on the records by hand.  The
+  mixed case, whole:
+
+      cd ~/backotter-work && WEAR_TAG=ht1:RUN:debian13-hostile \
+        HT_NO_T2_ROW=1 HT_KEY_FILE_FROM=boot HT_ANSWER_PROMPT=1 HT_PROBE_KEY=1 \
+        HT_PROBE=$PWD/COPY/testvm/holttest1d/probe/luks-keyslots.sh \
+        COPY/testvm/holttest1d/cmp-launch.sh 2 4 \
+        sudo -E $PWD/COPY/testvm/holttest1d/ht1.sh debian13-hostile RUN
+      COPY/testvm/holttest1d/cmp-keyslots.py /bkoscratch/holttest1d/RUN/debian13-hostile
 - `HT_SOURCE_DISKS='SIZE[,SIZE...]'` (ht1.sh, a plain run of a guest on
   virtio disks; with `HT_NO_T2_ROW=1`): blank disks (`1G`, `512M`) after the
   guest's own, which an `HT_SOURCE_PREP` lays out.  From then on each is a

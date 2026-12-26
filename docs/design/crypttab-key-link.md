@@ -304,10 +304,9 @@ removed while this run has it (after a reboot ...)", its script
 the link warning path and in a recorded key file's warning path). No corpus golden plan has a `--key-file` key step, so none
 changed. Scenarios updated: luks_keys, linuxlite, sparky (their `--key-file`
 plans' expected step text, and "no luksRemoveKey" became "only a
-temporary key's", `removes_only_temp`). Owed: an fsmeta/judge comparison
-for the mixed case (a HoltTest1-style run with no `--key-file` at the
-format stage and one at the boot stage: the restored container's
-keyslots against the source's), and the user's approval of it.
+temporary key's", `removes_only_temp`). The mixed case's
+fsmeta/judge comparison is under "The mixed case on the farm
+(2026-12-26)", below; approved by the user, 2026-12-26.
 
 ## Comparison and rehearsal (2026-12-21)
 
@@ -370,6 +369,80 @@ rehearsal variant a PASS. Against ckl1-new: the same judge differences
 and the same restored key files on every guest, and no `luksRemoveKey`
 ran (HoltTest1 gives `--key-file` at every stage, so there is no
 temporary key to remove).
+
+## The mixed case on the farm (2026-12-26)
+
+HoltTest1 on chopin, run ckmix1, bko-holt 73503982 (holt-bin's, main
+0ebb18c9), the driver from be2ca260 (fix/ht1-mixed-case), records in
+/bkoscratch/holttest1d/ckmix1. No `--key-file` at partition, assemble,
+format, mount or restore, one at boot (`HT_KEY_FILE_FROM=boot`). Both
+guests' /boot is read by GRUB through the container, so assemble asks for
+a new passphrase beside its temporary key: the driver answers that prompt
+(`HT_ANSWER_PROMPT=1`). `probe/luks-keyslots.sh` tried each key on each
+active keyslot, in the source and in the restored system after it booted.
+
+| Guest | RESULT | judge | fsmeta |
+|---|---|---|---|
+| debian13-hostile | PASS | 0 differences, of 916 fields | 0 differences |
+| linuxlite82 | PASS | 0 differences, of 704 fields | 0 differences |
+
+(fsmeta sets apart the boot stage's own changes, 342 and 375; judge
+ignored 14 and 10 fields by its usual rules.)
+
+| Container (LUKS1) | source | after assemble | restored |
+|---|---|---|---|
+| debian13-hostile vda2 | 0, 1 | 0, 7 | 0, 1 |
+| linuxlite82 nvme0n1p2 | 0, 1 | 0, 7 | 0, 1 |
+| linuxlite82 nvme0n1p3 | 0, 1 | 0, 7 | 0, 1 |
+
+On both sides keyslot 0 is the passphrase's and keyslot 1
+/crypto_keyfile.bin's, each at the source's iterations. Keyslot 7 was the
+temporary key's: the boot stage removed it and no other, and no keyslot a
+user's key opens is missing (`cmp-keyslots.py`: "the same keyslots, costs
+and keys" for both guests).
+
+LUKS2 is in the next section. Not covered: a container for which
+assemble has no prompt. There the temporary key is the only one, so a
+boot stage's `--key-file` whose key isn't in the container stops with an
+error (cmpt20-kl-base, chimera-uefi, 2026-12-23). With a passphrase added
+as a stand-in for the prompt, chimera-uefi (LUKS2, cmpt20-klr-fix) kept
+one keyslot, as the source, but numbered 1 where the source has 0.
+
+### LUKS2 (2026-12-26)
+
+At the user's request, the same check on debian13-hostile-l2
+(`make-debian-hostile.sh --luks2`: debian13-hostile with vda2 as LUKS2, a
+prompt in assemble too). Its source has three keyslots, and an ordinary
+restore of it already differs from the source, so an ordinary run is the
+control. Same host, bko-holt (73503982) and driver as ckmix1; records in
+/bkoscratch/holttest1d/ckl2mix2 (mixed) and ckl2ctl2 (control:
+`--key-file` at every stage).
+
+| Keyslot | source | control, restored | mixed, after assemble | mixed, restored |
+|---|---|---|---|---|
+| 0 | passphrase, argon2id | passphrase, pbkdf2 400000 | passphrase, pbkdf2 400000 | passphrase, pbkdf2 400000 |
+| 1 | /crypto_keyfile.bin, pbkdf2 100000 | the same | | the same |
+| 2 | passphrase, pbkdf2 400000 | absent | | absent |
+| 31 | | | temporary key | absent |
+
+- The mixed case restores what the control does: the same keyslots, costs
+  and keys. The boot stage removed the temporary key's keyslot 31 and no
+  other. `cmp-keyslots.py`: "every user key that opened a container opens
+  it still", for both runs (exit 1, for the differences below).
+- Both runs: 0 fsmeta differences, the restored disk boots by itself, and
+  the passphrase and the key file each open the container.
+- Both runs end RESULT: FAIL (1), only because the dumps differ, by 18
+  fields of 956 each. 17 are the same in both: the passphrase's two
+  keyslots come back as one, at the cost of the one GRUB can open. The
+  18th is the LUKS2 header's `sequence_id`, a count of header updates: 5
+  in the source, 4 in the control, 6 in the mixed case.
+
+So the mixed case adds no difference but that count. The two keyslots
+made one are an ordinary restore's behaviour, not this fix's. (ckl2mix1
+and ckl2ctl1 test nothing: started together, they met on one mount point
+and stopped before the backup.)
+
+**Approved by the user, 2026-12-26**: the mixed case, LUKS1 and LUKS2.
 
 ## Follow-ups (not fixed here)
 

@@ -782,6 +782,69 @@ pub fn zfs_section(
         .build()
 }
 
+/// How much each dataset of ZFS (`zfs_section`'s) holds, put into its entry
+/// of `tools.datasets` as `space`, for load's space check
+/// (docs/design/backup-all-zfs-snapshots.md): ZFS's own properties, nothing
+/// measured, within what `Sys::sizes_left` leaves; half of it where a btrfs is
+/// to be measured too (WITH_BTRFS).
+pub(crate) fn add_sizes(sys: &Sys, zfs: &mut Value, with_btrfs: bool) {
+    let began = Instant::now();
+    let all = sys.sizes_left.get();
+    let limit = if with_btrfs { all / 2 } else { all };
+    let listed = zfs
+        .at(&["tools", "datasets"])
+        .and_then(Value::as_array)
+        .is_some_and(|d| !d.is_empty());
+    if all.is_zero() || !listed {
+        return;
+    }
+    let sizes = [
+        "get",
+        "-H",
+        "-p",
+        "-t",
+        "filesystem,volume",
+        "-o",
+        "name,value",
+        "logicalreferenced",
+    ];
+    let out = sys.run_within("zfs", &sizes, limit);
+    // (A test's runner that wasn't told of it: nothing to say.)
+    let late = began.elapsed() >= limit;
+    let why = (out.is_none() && (late || sys.fails("zfs", &sizes))).then(|| {
+        if late {
+            format!("`zfs get` wasn't done after {} seconds", limit.as_secs())
+        } else {
+            "`zfs get` failed".to_string()
+        }
+    });
+    let mut of: BTreeMap<String, u64> = BTreeMap::new();
+    for l in out.unwrap_or_default().lines() {
+        if let Some((name, Ok(n))) = l.split_once('\t').map(|(a, n)| (a, n.parse())) {
+            of.insert(name.to_string(), n);
+        }
+    }
+    if let Value::Obj(top) = zfs {
+        if let Some((_, tools)) = top.iter_mut().find(|(k, _)| k == "tools") {
+            let list = tools.get_mut("datasets").and_then(Value::as_array_mut);
+            for d in list.into_iter().flatten() {
+                let n = d.get_str("name").and_then(|n| of.remove(n));
+                if let (Some(n), Value::Obj(d)) = (n, d) {
+                    let o = Obj::new().set("logical_referenced_bytes", n);
+                    d.push(("space".into(), o.build()));
+                }
+            }
+            if let (Some(why), Value::Obj(t)) = (&why, tools) {
+                t.push(("space_why".into(), Value::from(why.as_str())));
+            }
+        }
+    }
+    if let Some(why) = why {
+        sys.warn(format!("ZFS: how much the datasets hold isn't all recorded ({why}): bko-holt load then can't always say before it writes whether they fit another disk"));
+    }
+    sys.sizes_left.set(all.saturating_sub(began.elapsed()));
+}
+
 /// Dump V's entry of device N (a GELI provider's is its partition's).
 fn entry<'v>(v: &'v Value, n: &str) -> Option<&'v Value> {
     let n = n.strip_suffix(".eli").unwrap_or(n);

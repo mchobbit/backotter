@@ -2,7 +2,7 @@
 
 2026-12-26. Asked for by the user after a comparison with DistroWatch's top
 100. **Approved by the user 2026-12-26, with every recommended choice.** P1 is
-next; nothing is built yet. It extends docs/design/bazzite.md, which holds
+done ("What P1 found", at the end); P2 is next. It extends docs/design/bazzite.md, which holds
 the design; only the differences are here. *Check* marks what no one has
 seen on a running 45 system yet.
 
@@ -103,3 +103,261 @@ open: each laptop run is asked for at the time.
 4. **The real-laptop runs.** P5 erases a100's internal disk. P6 erases the
    testbed the user names (x13, a100 or g3), and needs the user at the
    machine for the install. Each needs the user's word at the time.
+
+## What P1 found
+
+2026-12-26, on Chopin, with bko-holt 0.2.6 from `holt-bin` (0ebb18c9; its
+`osrel.rs`, `ostree.rs` and `load/ostree.rs` are the same as on `main` that
+day). holt was not changed.
+
+**In short.** Kinoite, Bazzite and Aurora 45 have the shape dump and load
+expect. Past the version check, dump reads all three without a warning, and
+load plans all three without a problem. No restore was run: that is P3. One
+thing needs more than the new rows: **dump accepts a system made with bootc's
+own composefs backend, and says nothing.**
+
+### The checks
+
+| Check | Answer |
+|---|---|
+| The repository's shape: `mode=bare`, `.ostree.cfs` in each deployment, no `[ex-fsverity]` | **Yes, on all three.** No object has fs-verity (134,101, 237,527 and 208,550 files looked at). The missing `ostree.commit` label makes no difference on disk |
+| Aurora: a separate /boot, and its label | **Yes, 2 GiB of ext4, with no label. From sources only**; P6 will show it. See "Aurora's installer" |
+| A disk made with bootc's composefs backend is refused with a clear reason | **No.** See "bootc's composefs backend" |
+
+### What was run
+
+| | Kinoite 45 | Bazzite 45 | Aurora 45 |
+|---|---|---|---|
+| Version | 45.20261226.0 | 45.20261221 | 45.20261222.1 |
+| Digest | `sha256:4ff625416bb9e5d4322f0c81c50cbae1cccd4abb9e6e3e8153c042773164f22a` (amd64), from the list `sha256:a1727ecac6a0a4aa857d1e349b1e85c00127b5550cf8d0934ed576eb8cc230a0` | `sha256:f4657136464032661431b24559223ad54e7a1f5181ab5c8718eae0a55259f94c` | `sha256:2efe6af6acf1821d2f7d77f5e369c34f31754bf9213aa6e7300e4807caa063a4` |
+| Kernel | 7.3.11-300.fc45 | 7.3.9-ogc1.1.fc45 | 7.3.9-300.fc45 |
+| ostree, bootupd | 2026.8, 0.4.1 | 2026.4, 0.3.2 | 2026.4, 0.3.2 |
+| Used on btrfs | 4.9 GiB | 11 GiB | 11 GiB |
+| Failed units | `systemd-remount-fs` | `bootloader-update` | both |
+
+The same on all three: bootc 1.17.1, rpm-ostree 2026.3, composefs 1.0.8,
+btrfs-progs 7.1, SELinux enforcing.
+
+- `kinoite45` was built with the command in P1. The ISO's key matches both
+  https://fedoraproject.org/security/ and Fedora's `fedora.gpg`.
+- Bazzite and Aurora came from a plain `bootc switch` in overlays of it. No
+  signature policy stopped them, and none was weakened: Kinoite's own policy
+  accepts any image from ghcr.io, so **their signatures were not checked**.
+  Their digests match what the registry gave separately.
+- **Kept:** `~/backotter-work/kinoite45-wt/` on Chopin has the guest and its
+  keys (`kinoite45/`), the ISO (`iso/`), every fact here (`facts/`) and dump's
+  JSON for each system (`dumps/`). A `.janitor-hold` file protects it.
+  The dumps were made past the version check, with a false os-release: look at
+  them, but don't use them as test data as they are.
+- **Deleted:** the overlays and the composefs disk. P3 makes them again by
+  digest. The downloads took 28 and 22 minutes.
+- The build and part of the Bazzite work ran in the RAM disk. The rest ran on
+  `/bkoscratch`, because other sessions needed the RAM disk.
+
+### The same as on 44
+
+- `prepare-root.conf` says `enabled = yes` and `readonly = true`. There is none
+  in `/etc/ostree`. The journal says "mounted successfully (verity=false)".
+- Mounts, subvolumes and the order of `/etc` before `/sysroot`; both deployment
+  roots have `+i`; two boot entries; `bootupd-state.json`;
+  `bootloader=none`.
+- btrfs features: `extref`, `skinny-metadata`, `no-holes`, `free-space-tree`,
+  `block-group-tree`, zstd. Nothing newer. load's `mkfs.btrfs` line names them all.
+
+### New on 45
+
+Compared with `kinoite44` as built on 2026-11-11:
+
+- **Boot entries start with `/boot`:** `linux /boot/ostree/default-...`, where 44
+  has `/ostree/default-...`. The repository's config has `bootprefix=true`. The
+  link `boot -> .` in /boot, which ostree always makes, lets the path work.
+  Anaconda 45 and `bootc install` both set this at install time (from their
+  sources). A Bazzite upgraded from 44 should therefore keep the old form, so
+  **both forms must work.** load's check of the entries should pass with the new form, because it
+  follows the link; no restore has shown it yet.
+- **fstab mounts /boot with `ro`** (44: `defaults`). Anaconda 45 writes this for
+  every ostree or bootc install (from its source). load's plan leaves the `ro`
+  out while it restores, as it must.
+
+### What dump says today
+
+- Kinoite: "this is a Fedora 45 atomic desktop (ID=fedora, VERSION_ID=45,
+  OSTREE_VERSION=45.20261226.0), and bko-holt dump supports Fedora's atomic
+  desktops (Silverblue, Kinoite) at 44 only"
+- Bazzite: "this is Bazzite (ID=bazzite, VERSION_ID=45), and bko-holt dump
+  supports only Debian 13, ..." (then the whole list)
+- Aurora: "this is Aurora (Version: 45.20261222.1) (ID=aurora, VERSION_ID=45),
+  and bko-holt dump supports only ..." (the same list)
+
+All three exit with 3. To see past that, dump ran in a mount namespace of its
+own where os-release said 44 (and, for Aurora, `ID=bazzite`). So **dump
+has not yet run on a system it knows as `aurora`.** Load planned a restore to a
+blank disk: no problems, and the same format, mount and `efibootmgr` commands
+for all three.
+
+### bootc's composefs backend
+
+Aurora's image, installed as its Justfile does it (`bootc install to-disk
+--bootloader grub --composefs-backend`, from its container), boots. It has
+none of the three signs `ostree::detect` looks for:
+
+| Sign | ostree | composefs backend |
+|---|---|---|
+| `/run/ostree-booted` | there | absent |
+| Source of `/` | `composefs` | `composefs:eb3dbd8f...` |
+| Kernel command line | `ostree=` | `composefs.digest=v1-sha512-12:eb3dbd8f...` |
+
+The image and os-release are the same as on ostree. So with the version check
+passed, **dump exits with 0, no warnings and `boot.ostree` null.** Its
+`backup_sources` are `/boot` and `/sysroot`, with no `/`. load does refuse, but
+only when the user restores, and only because "nothing in fstab or the ZFS
+datasets mounts /": this fstab is empty. An installer that writes `/` to fstab
+would remove even that.
+
+A restore of such a backup should not boot (reasoned, not tried): `/` is mounted
+with `verity=require`, and the archiver doesn't keep fs-verity.
+
+This gap is there today for any such system that says `bazzite 44`. It was
+not tried with other IDs, but nothing in the test above depends on the ID.
+The new rows would open it to Bazzite 45 and Aurora 45.
+
+### Aurora's installer
+
+From sources: get-aurora-dev/iso at 283723f, Anaconda's branch `fedora-45` at
+9be834b. Nothing was downloaded or run.
+
+- Aurora's profile lists `/`, `/home` and `/var` only, but Anaconda always adds
+  the platform's own partitions: `/boot/efi` (500 to 600 MiB) and `/boot`
+  (2 GiB). On x86 with GRUB, /boot is ext4 by default.
+- Nothing sets a label on /boot. Bazzite's `bazzite_xboot` comes from a script
+  of its own (`e2label`), which Aurora doesn't have.
+- Anaconda writes the whole fstab after bootc has finished, so `/` and `/boot`
+  should be in it, as load needs.
+- Anaconda 45 allows /boot on btrfs, so a user who partitions by hand can
+  leave out a separate /boot. That stays refused.
+
+### Where the plan was wrong
+
+- "The design should hold with no change to dump or load beyond the rows": true
+  for ostree, not for the composefs backend.
+- Aurora's published os-release has no `VARIANT` or `VARIANT_ID`, though
+  its current source writes both. Don't rely on them.
+
+### What P2 needs
+
+1. The rows, and Fedora's atomic desktops at 44 and 45. The test
+   `bazzite_and_kinoite` in `osrel.rs` expects a refusal of Bazzite 45 and of
+   Kinoite 45 ("at 44 only"), and must change.
+2. **New: dump refuses bootc's composefs backend, whatever the ID.** Signs: the
+   source of `/` starts with `composefs:` (or `transient:composefs=`, from
+   bootc's source, not seen), or the command line has `composefs.digest=` or
+   `composefs=` and no `ostree=`. The message should name the
+   backend and say that fs-verity isn't kept. This changes no restore output.
+   Do it before the rows, or in the same commit.
+3. A scenario for each system, with `/boot/ostree/...` in the boot entries and
+   `ro` on /boot in fstab; and one for the composefs backend.
+4. A test of load's `check_script` with the `/boot` form and the link
+   `boot -> .`, beside the old form.
+
+### What later pieces should know
+
+- **Bazzite restarts itself on its first boot.** `bazzite-hardware-setup` adds a
+  kernel argument (`bluetooth.disable_ertm=1` here), which makes a second
+  deployment and drops Kinoite's. Wait for that restart before taking a
+  baseline (P3, P5). Aurora doesn't do this: it keeps Kinoite as its rollback,
+  so P3 tests two different systems on one disk.
+- **`uupd.timer` is enabled on both** (04:00, and at the next boot if missed). It
+  would pull a newer image. Turn it off in the overlays.
+- `bootloader-update.service` fails on both switched systems: their bootupd
+  0.3.2 can't read the state that Kinoite's 0.4.1 wrote ("missing field
+  `rpm_evr`"). An install from their own ISO should not have this. Compare
+  failed units before and after the restore, as HoltTest1 does.
+- Bazzite has greenboot, which can boot the rollback after three failed boots.
+  Aurora doesn't.
+- An overlay took 7.2 GiB (Bazzite) and 7.7 GiB (Aurora), on a base of 5.6 GiB.
+
+### The os-release files
+
+Test data for P2, as read from `/usr/lib/os-release`.
+
+Kinoite 45:
+
+```
+NAME="Fedora Linux"
+VERSION="45.20261226.0 (Kinoite)"
+RELEASE_TYPE=stable
+ID=fedora
+VERSION_ID=45
+VERSION_CODENAME=""
+PRETTY_NAME="Fedora Linux 45.20261226.0 (Kinoite)"
+ANSI_COLOR="0;38;2;60;110;180"
+LOGO=fedora-logo-icon
+CPE_NAME="cpe:/o:fedoraproject:fedora:45"
+DEFAULT_HOSTNAME="fedora"
+HOME_URL="https://kinoite.fedoraproject.org"
+DOCUMENTATION_URL="https://docs.fedoraproject.org/en-US/fedora-kinoite/"
+SUPPORT_URL="https://ask.fedoraproject.org/"
+BUG_REPORT_URL="https://pagure.io/fedora-kde/SIG/issues"
+REDHAT_BUGZILLA_PRODUCT="Fedora"
+REDHAT_BUGZILLA_PRODUCT_VERSION=45
+REDHAT_SUPPORT_PRODUCT="Fedora"
+REDHAT_SUPPORT_PRODUCT_VERSION=45
+SUPPORT_END=2027-12-08
+VARIANT="Kinoite"
+VARIANT_ID=kinoite
+OSTREE_VERSION='45.20261226.0'
+```
+
+Bazzite 45:
+
+```
+NAME="Bazzite"
+VERSION="45.20261221 (Kinoite)"
+RELEASE_TYPE=stable
+ID=bazzite
+ID_LIKE="fedora"
+VERSION_ID=45
+VERSION_CODENAME="Kinoite"
+PRETTY_NAME="Bazzite"
+ANSI_COLOR="0;38;2;138;43;226"
+LOGO=bazzite-logo
+CPE_NAME="cpe:/o:universal-blue:bazzite:45"
+DEFAULT_HOSTNAME="bazzite"
+HOME_URL="https://bazzite.gg"
+DOCUMENTATION_URL="https://docs.bazzite.gg"
+SUPPORT_URL="https://discord.bazzite.gg"
+BUG_REPORT_URL="https://github.com/ublue-os/bazzite/issues/"
+SUPPORT_END=2027-12-08
+VARIANT="KDE"
+VARIANT_ID=bazzite
+OSTREE_VERSION='45.20261221'
+BUILD_ID="Stable (F45.20261221)"
+BOOTLOADER_NAME="Bazzite Stable (F45.20261221)"
+IMAGE_ID="bazzite-45.20261221"
+```
+
+Aurora 45 (the same on ostree and on the composefs backend):
+
+```
+NAME="Aurora"
+VERSION="45.20261222.1"
+RELEASE_TYPE=stable
+ID=aurora
+ID_LIKE="fedora"
+VERSION_ID=45
+VERSION_CODENAME="Stargazer"
+PRETTY_NAME="Aurora (Version: 45.20261222.1)"
+ANSI_COLOR="0;38;2;60;110;180"
+LOGO=fedora-logo-icon
+CPE_NAME="cpe:/o:universal-blue:aurora:45"
+DEFAULT_HOSTNAME="aurora"
+HOME_URL="https://getaurora.dev/"
+DOCUMENTATION_URL="https://docs.getaurora.dev"
+SUPPORT_URL="https://github.com/ublue-os/aurora/issues/"
+BUG_REPORT_URL="https://github.com/ublue-os/aurora/issues/"
+SUPPORT_END=2027-12-08
+OSTREE_VERSION='45.20261222.1'
+BUILD_ID="34ca6d5"
+IMAGE_ID="aurora"
+IMAGE_VERSION="45.20261222.1"
+```

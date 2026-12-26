@@ -1182,6 +1182,8 @@ Answered:
 - **Progress from rustic-bko**: upstream rustic has printed it as JSON
   since v0.11.3 (`--json-progress`, one NDJSON status line per interval on
   standard output: percent, bytes done and total, seconds elapsed and
-  remaining).  It carries no phase name or schema version, and errors stay
-  text on standard error, so bko-holt reads it and re-emits it as its own
-  versioned `progress` events.  Front ends never parse rustic-bko.
+  remaining).  It carries no phase name or schema version, and a restore's
+  errors stay text on standard error, so bko-holt reads it and re-emits it
+  as its own versioned `progress` events.  Front ends never parse
+  rustic-bko's progress.  (bko-rescue does run rustic-bko itself for
+  `cat config` and `snapshots --json`, and reads those answers.)

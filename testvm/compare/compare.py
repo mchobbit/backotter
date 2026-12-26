@@ -43,7 +43,9 @@ fresh-install state, and any other disks its vm-run-options name with
      the guest's own mkfs tools (so the guest's GRUB and kernel can read
      them), btrfs subvolumes and ZFS pools (mirrors too, with the original's
      feature flags as far as this host's OpenZFS has them, and its
-     encryption, with the same key) included.
+     encryption, with the same key) included.  A btrfs gets the original's
+     features, each asked for by name, on or off, whatever that mkfs's
+     defaults are (btrfs_mkfs_cmd()), and is read back.
      A LUKS volume gets the key in vms/GUEST/console-passphrase,
      zfs-passphrase, luks-passphrase or luks-keyfile (the first there is),
      and the original's header geometry: data offset, metadata and keyslots
@@ -101,10 +103,11 @@ Ubuntu Core's own limit, not an archiver's.  uc24's boot as new machines.
 KDE Linux (docs/design/kde-linux.md) has no root filesystem to run tools
 from either: its tree is vm-mount's, the raw btrfs top level with the ESP at
 @system/boot, and @system/usr in it is an empty mount point.  So the host's
-mkfs makes the restore's filesystems (btrfs with simple quotas when the
-source has them) and the host's btrfs its subvolumes, every nested one
-(/etc's layers, the homes, snapper's snapshots) as a plain subvolume of its
-own, mounted with the guest's compression.  torture.sh writes into @system.
+mkfs makes the restore's filesystems (btrfs with the source's node size and
+features, simple quotas among them) and the host's btrfs its subvolumes,
+every nested one (/etc's layers, the homes, snapper's snapshots) as a plain
+subvolume of its own, mounted with the guest's compression.  torture.sh
+writes into @system.
 GNOME OS (gnomeos51, gnomeos51-tpm; docs/design/gnome-os.md GN5): its tree
 is vm-mount's without /usr (VM_MOUNT_GNOMEOS_USR=no), the root's btrfs top
 level with the ESP at /boot, which the host's mkfs and btrfs make again as
@@ -126,10 +129,10 @@ gnomeos_usr_empty, gnomeos_usr_v_empty: nothing backed up) "zeros"
 SteamOS 3 (steamos3; docs/design/steamos.md): its tree is vm-mount's eight
 filesystems, one slot at / and the other at /var/mnt.  The restore's are
 made with the source's features (the host's mkfs.ext4, for home's casefold;
-the guest's mkfs.btrfs), both rootfs mounted with zstd forced, as Valve's
-images are (5 GiB each, over that uncompressed), and given their read-only
-property once restored.  torture.sh writes under home's .steamos/offload,
-whose root/ is the running system's /root.
+the guest's mkfs.btrfs, for each slot's rootfs its own), both rootfs mounted
+with zstd forced, as Valve's images are (5 GiB each, over that uncompressed),
+and given their read-only property once restored.  torture.sh writes under
+home's .steamos/offload, whose root/ is the running system's /root.
 Tiny Hat (tinyhat64; docs/design/tinyhat.md) has no root filesystem either:
 its tree is vm-mount's tinyhat mode, a tmpfs holding the disk's three
 partitions at run/tinyhat/esp (the ESP), run/tinyhat/boot (TINYHAT: the
@@ -880,18 +883,82 @@ def restore_rawparts(layout: Layout, dst: Dst, stage: Path, src: dict[str, dict]
                        {u: v["sha256"] for u, v in src.items()}, got) | bad
 
 
+# btrfs's superblock feature bits that mkfs.btrfs chooses, with its names for them (bko-holt
+# load's BTRFS_FEATURES; the last two only in experimental builds).
+BTRFS_FEATURES = [("incompat_flags", 0x40, "extref"), ("incompat_flags", 0x80, "raid56"),
+                  ("incompat_flags", 0x100, "skinny-metadata"), ("incompat_flags", 0x200, "no-holes"),
+                  ("incompat_flags", 0x800, "raid1c34"), ("incompat_flags", 0x1000, "zoned"),
+                  ("incompat_flags", 0x10000, "squota"),
+                  ("compat_ro_flags", 0x1, "free-space-tree"), ("compat_ro_flags", 0x8, "block-group-tree"),
+                  ("incompat_flags", 0x2000, "extent-tree-v2"), ("incompat_flags", 0x4000, "raid-stripe-tree")]
+# The bits left out on purpose: not chosen by mkfs's -O, but by the node size (big_metadata), always
+# (mixed_backref), or by what is done to the filesystem later (default_subvol, compress_lzo,
+# compress_zstd, metadata_uuid; free_space_tree_valid, verity).  And mixed_groups: a restore's
+# block groups aren't mixed, whatever the source's are.
+BTRFS_IGNORED = {"incompat_flags": 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x400, "compat_ro_flags": 0x2 | 0x4}
+
+
+def btrfs_features(dev: str) -> set[str]:
+    """The features of the btrfs on dev, from its superblock's flags (the bits, not the names that
+    dump-super wraps), by mkfs.btrfs's names; a bit without one as "incompat_flags 0x20000"."""
+    sb, got = out(["btrfs", "inspect-internal", "dump-super", dev]), set()
+    for word, ignored in BTRFS_IGNORED.items():
+        m = re.search(rf"^{word}\s+0x([0-9a-f]+)", sb, re.M)
+        if not m:
+            raise SystemExit(f"btrfs inspect-internal dump-super {dev} gave no {word}")
+        bits = int(m[1], 16) & ~ignored
+        names = {bit: name for w, bit, name in BTRFS_FEATURES if w == word}
+        got |= {names.get(1 << i, f"{word} {1 << i:#x}") for i in range(bits.bit_length()) if bits >> i & 1}
+    return got
+
+
+def btrfs_mkfs_cmd(src: str, f: dict[str, str], dev: str, chroot: list[str] = []) -> list[str]:
+    """The mkfs.btrfs (the host's, or the one that the command prefix chroot runs) for a btrfs with
+    src's UUID, label and features, each stated, on or off, as bko-holt load does: a default isn't
+    the source's (block-group-tree became one in btrfs-progs 6.19).  A name this mkfs.btrfs
+    doesn't list is left out when src lacks the feature, and stops the run when src has it.
+    Before 6.1 it took free-space-tree with -R only."""
+    want, known = btrfs_features(src), {}
+    for opt in ("-O", "-R"):
+        r = run(chroot + ["mkfs.btrfs", opt, "list-all"], check=False, quiet=True)      # (it lists on stderr)
+        known[opt] = re.findall(r"^([a-z0-9-]+)\s+- ", r.stdout + r.stderr, re.M)
+        if opt == "-O" and not known[opt]:
+            raise SystemExit(f"mkfs.btrfs -O list-all listed no features: {(r.stderr or r.stdout).strip()[-500:]}")
+    if lost := want - set(known["-O"] + known["-R"]):
+        raise SystemExit(f"{src}'s btrfs has {', '.join(sorted(lost))}, which "
+                         f"{'the guest' if chroot else 'this host'}'s mkfs.btrfs can't make")
+    opts, left = [], [name for _, _, name in BTRFS_FEATURES]
+    for opt, names in known.items():
+        if feats := [name if name in want else f"^{name}" for name in left if name in names]:
+            opts += [opt, ",".join(feats)]
+        left = [name for name in left if name not in names]
+    return (["mkfs.btrfs", "-q", "-f", "-U", f["UUID"]] + (["-L", f["LABEL"]] if f.get("LABEL") else [])
+            + opts + [dev])
+
+
+def btrfs_check(src: str, dev: str) -> None:
+    """Stop unless the btrfs just made on dev has src's features (mkfs.btrfs drops some
+    combinations with a warning only), as bko-holt load's read-back does."""
+    want, got = btrfs_features(src), btrfs_features(dev)
+    if got != want:
+        raise SystemExit(f"mkfs.btrfs made {dev} unlike {src}: "
+                         + "; ".join(f"{what} {', '.join(sorted(s))}" for what, s in
+                                     (("without", want - got), ("with", got - want)) if s))
+
+
 def kdelinux_mkfs_cmd(src: str, f: dict[str, str], dev: str) -> list[str] | None:
-    """The host's mkfs for KDE Linux's filesystems: btrfs with src's UUID, label and node size, and
-    simple quotas when it has them (as bko-holt load's: -O squota, before anything is written);
-    vfat as on Ubuntu Core.  None for anything else."""
+    """The host's mkfs for KDE Linux's filesystems: btrfs with src's UUID, label, features (simple
+    quotas among them, before anything is written) and node size; vfat as on Ubuntu Core.  None for
+    anything else."""
     if f.get("TYPE") != "btrfs":
         return snapcore_mkfs_cmd(src, f, dev) if f.get("TYPE") == "vfat" else None
     sb = out(["btrfs", "inspect-internal", "dump-super", src])
     node = next((l.split()[1] for l in sb.splitlines() if l.startswith("nodesize")), None)
     if node is None:
         raise SystemExit(f"btrfs inspect-internal dump-super {src} gave no nodesize")
-    return (["mkfs.btrfs", "-q", "-f", "-U", f["UUID"]] + (["-L", f["LABEL"]] if f.get("LABEL") else [])
-            + ["-n", node] + (["-O", "squota"] if "SIMPLE_QUOTA" in sb else []) + [dev])
+    cmd = btrfs_mkfs_cmd(src, f, dev)
+    cmd[-1:-1] = ["-n", node]
+    return cmd
 
 
 # Tiny Hat (docs/design/tinyhat.md): vm-mount's tinyhat mode, its tmpfs's three mount points
@@ -1342,9 +1409,10 @@ class Dst:
             raise
 
 
-def mkfs_cmd(f: dict[str, str], dev: str) -> list[str] | None:
-    """The mkfs command that remakes the filesystem (or swap) blkid's fields
-    f describe on dev, with its UUID and label; None for what isn't one."""
+def mkfs_cmd(src: str, f: dict[str, str], dev: str) -> list[str] | None:
+    """The mkfs command (the guest's) that remakes the filesystem (or swap)
+    on src, which blkid's fields f describe, on dev, with its UUID and label;
+    None for what isn't one."""
     fs, uuid, label = f.get("TYPE"), f.get("UUID"), f.get("LABEL")
     lab = ["-L", label] if label else []
     if fs in ("ext4", "ext3", "ext2"):
@@ -1357,7 +1425,7 @@ def mkfs_cmd(f: dict[str, str], dev: str) -> list[str] | None:
     if fs == "xfs":
         return ["mkfs.xfs", "-q", "-f", "-m", f"uuid={uuid}"] + lab + [dev]
     if fs == "btrfs":
-        return ["mkfs.btrfs", "-q", "-f", "-U", uuid] + lab + [dev]
+        return btrfs_mkfs_cmd(src, f, dev, ["chroot", str(tools_root(SRC_MP))])
     if fs == "bcachefs":
         # In the original's on-disk version, which the guest keeps
         # (version_upgrade=none), not the tools' newest or the running
@@ -1537,10 +1605,12 @@ def recreate(layout: Layout, dst: Dst, cfg: GuestConfig) -> None:
                 run(cmd)
             elif deepin(SRC_MP) and (cmd := snapcore_mkfs_cmd(src, f, dev)):
                 run(cmd)                # mkfs.vfat isn't in the base deployment; ext4 with src's features
-            elif cmd := mkfs_cmd(f, dev):
+            elif cmd := mkfs_cmd(src, f, dev):
                 mkfs(cmd)
             else:
                 raise SystemExit(f"don't know how to recreate {fs}")
+            if fs == "btrfs":
+                btrfs_check(src, dev)
     if layout.zfs:
         recreate_pool(layout.zfs, dst)
     subvols, default_subvol = layout.btrfs_subvolumes()

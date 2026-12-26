@@ -15892,6 +15892,241 @@ fn the_lvm_devices_file_survives_a_kill_at_every_step() {
     }
 }
 
+/// STEPS run by bash in order, up to step I killed before its Nth command
+/// (STOP; None: all of them), with `cp` and `rm` half done on the way: a
+/// file made empty first, a directory filled or emptied entry by entry.
+/// Whether it was killed.
+fn run_steps(steps: &[String], bin: &str, stop: Option<(usize, usize)>) -> bool {
+    let mut script = r#"set -T; n=0
+cp() { local r=; [ "$1" != -a ] || { r=-a; shift; }; if [ -d "$1" ]; then mkdir -p "$2"; for i in "$1"/*; do [ ! -e "$i" ] || command cp $r "$i" "$2"; done; touch -r "$1" "$2"; else : > "$2"; command cp $r "$1" "$2"; fi; }
+rm() { shift; for i; do if [ -d "$i" ]; then for j in "$i"/*; do command rm -rf "$j"; done; fi; command rm -rf "$i"; done; }
+"#
+    .to_string();
+    for (i, step) in steps.iter().enumerate() {
+        let trap = match stop {
+            Some((at, _)) if i > at => break,
+            Some((at, n)) if i == at => {
+                format!("trap 'n=$((n+1)); [ $n -le {n} ] || kill -9 $BASHPID' DEBUG\n")
+            }
+            _ => String::new(),
+        };
+        script += &format!("(\n{trap}{step}\n) || exit\n");
+    }
+    let o = std::process::Command::new("bash")
+        .args(["-c", &script])
+        .env("PATH", format!("{bin}:/usr/bin:/bin"))
+        .output()
+        .unwrap();
+    let killed = o.status.code() == Some(128 + 9);
+    assert!(killed || o.status.success(), "{script}: {o:?}");
+    killed
+}
+
+/// STEPS, stopped at every point there is, each time from the tree that
+/// FRESH makes (in the last step also from what a stop before it left), and
+/// run again from the first: what STATE says at the end is what it says
+/// after a run without a stop, and nothing is left in RUN.  Run once more,
+/// after they ended, they change nothing.
+fn stopped_anywhere_and_run_again(
+    name: &str,
+    steps: &[String],
+    bin: &str,
+    run: &std::path::Path,
+    fresh: &dyn Fn(),
+    state: &dyn Fn() -> String,
+) {
+    let anew = || {
+        let _ = std::fs::remove_dir_all(run);
+        std::fs::create_dir_all(run).unwrap();
+        fresh();
+    };
+    let whole = || {
+        assert!(!run_steps(steps, bin, None));
+        state()
+    };
+    anew();
+    let right = whole();
+    assert_eq!(whole(), right, "{name}: run again after its end");
+    let last = steps.len() - 1;
+    for again in [false, true] {
+        for i in if again { last } else { 0 }..=last {
+            for n in 0.. {
+                anew();
+                if again {
+                    assert!(run_steps(steps, bin, Some((last, 0))));
+                }
+                if !run_steps(steps, bin, Some((i, n))) {
+                    assert!(n > 0, "{name}: {}", steps[i]);
+                    break;
+                }
+                assert_eq!(
+                    whole(),
+                    right,
+                    "{name}: step {i} stopped after {n} commands ({again})"
+                );
+            }
+        }
+    }
+    assert_eq!(std::fs::read_dir(run).unwrap().count(), 0, "{name}: left");
+}
+
+/// Slackware's mkinitrd between the step that keeps /etc/ld.so.cache, the
+/// aux-cache, their directories' times and the tree's /dev, and those that
+/// put them back: stopped anywhere and run again, the tree is as after one
+/// run, whatever of them the source had.
+#[test]
+fn slackwares_library_cache_survives_a_stop_anywhere() {
+    if std::process::Command::new("bash").args(["-c", "true"]).output().is_err() {
+        eprintln!("skipped: no bash");
+        return;
+    }
+    let t = crate::testutil::TempDir::new("slackware-again");
+    let (root, run) = (t.path().join("target"), t.path().join("run"));
+    // Made for a kernel more than is there: mkinitrd makes it again.
+    let j = corpus_json("slackware15-uefi").replace("mkinitrd -c -k 5.15.19 ", "mkinitrd -c -k 5.15.18:5.15.19 ");
+    let b = built_from(&j, &["--target", root.to_str().unwrap()]);
+    // From the step that keeps them to the one that puts them back.
+    let boot = b.stage(Stage::Boot);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let is = |c: &Cmd| c.argv.iter().any(|a| a.contains("/slackware-initrd"));
+    let (first, last) = (
+        boot.iter().position(is).unwrap(),
+        boot.iter().rposition(is).unwrap(),
+    );
+    let steps: Vec<String> = boot[first..=last]
+        .iter()
+        .map(|c| match &c.argv[..] {
+            [sh, _, script] if sh == "sh" => script.clone(),
+            argv => argv.join(" "),
+        })
+        .map(|s| s.replace(RUN_DIR, run.to_str().unwrap()))
+        .collect();
+    assert!(
+        steps.len() == 4 && steps[1].contains(" mkinitrd -c -k "),
+        "{steps:?}"
+    );
+    let r = root.display();
+    // mkinitrd: its tree's /dev from the rescue's disks, then ldconfig.
+    let chroot = format!(
+        r#"r={r}
+case "$2" in
+mkinitrd) rm -rf $r/boot/initrd-tree/dev; mkdir -p $r/boot/initrd-tree/dev $r/var/cache/ldconfig
+  echo rescue > $r/boot/initrd-tree/dev/vdb; echo rescue > $r/boot/initrd.gz
+  for f in etc/ld.so.cache var/cache/ldconfig/aux-cache; do echo rescue > $r/$f~; mv $r/$f~ $r/$f; done ;;
+*) cat $r/boot/initrd-tree/dev/* > $r/boot/initrd.gz ;;
+esac"#
+    );
+    let bin = fakes(t.path(), &[("chroot", chroot)]);
+    let put = |f: &str| {
+        let p = root.join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, format!("the source's {f}")).unwrap();
+        age(&p);
+    };
+    const ALL: [&str; 3] = [
+        "etc/ld.so.cache",
+        "var/cache/ldconfig/aux-cache",
+        "boot/initrd-tree/dev/vda",
+    ];
+    for (name, has) in [("all", &ALL[..]), ("nothing", &[])] {
+        let fresh = || {
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("etc")).unwrap();
+            std::fs::create_dir_all(root.join("var/cache")).unwrap();
+            std::fs::create_dir_all(root.join("boot/initrd-tree")).unwrap();
+            has.iter().for_each(|f| put(f));
+            age(&root.join("etc"));
+            if root.join("var/cache/ldconfig").exists() {
+                age(&root.join("var/cache/ldconfig"));
+            }
+        };
+        let state = || {
+            let mut s = String::new();
+            for f in ALL.iter().chain(&["boot/initrd-tree/dev/vdb", "boot/initrd.gz"]) {
+                s += &format!("{f}: {:?}\n", std::fs::read_to_string(root.join(f)).ok());
+            }
+            for f in ["etc", "var/cache/ldconfig", ALL[0], ALL[1]] {
+                let old = std::fs::metadata(root.join(f)).ok().map(|m| m.modified().unwrap());
+                s += &format!("{f}: {old:?}\n");
+            }
+            s
+        };
+        fresh();
+        let was = state();
+        stopped_anywhere_and_run_again(name, &steps, &bin, &run, &fresh, &state);
+        // And that one run is the source's, but for the image.
+        let now = state();
+        let of = |s: &str| {
+            let not = |l: &&str| !l.contains("initrd");
+            s.lines().filter(not).map(str::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(of(&now), of(&was), "{name}");
+        assert_eq!(
+            now.contains("boot/initrd.gz: Some(\"the source's"),
+            has.contains(&ALL[2]),
+            "{name}: {now}"
+        );
+    }
+}
+
+/// --reformat's fallback loader: whether it was a copy of GRUB is told
+/// before the first grub-install, once, so a stage stopped anywhere and run
+/// again renews it as one run does, and never one that was no copy.
+#[test]
+fn a_reformats_fallback_is_renewed_after_a_stop_anywhere() {
+    if std::process::Command::new("bash").args(["-c", "true"]).output().is_err() {
+        eprintln!("skipped: no bash");
+        return;
+    }
+    let t = crate::testutil::TempDir::new("fallback-again");
+    let (root, run) = (t.path().join("target"), t.path().join("run"));
+    let b = built_from(
+        &corpus_json("mageia10"),
+        &["--target", root.to_str().unwrap(), "--reformat", "/=xfs"],
+    );
+    let boot = b.stage(Stage::Boot);
+    let is = |c: &Cmd| c.argv.iter().any(|a| a.contains("/fallback-is-grub"));
+    let at: Vec<usize> = (0..boot.len()).filter(|i| is(&boot[*i])).collect();
+    let [keep, renew] = at[..] else {
+        panic!("{at:?}: {}", text(boot))
+    };
+    let steps: Vec<String> = boot[keep..=renew]
+        .iter()
+        .map(|c| match &c.argv[..] {
+            [sh, _, script] if sh == "sh" => script.clone(),
+            argv => argv.join(" "),
+        })
+        .map(|s| s.replace(RUN_DIR, run.to_str().unwrap()))
+        .collect();
+    assert!(
+        steps.len() == 3 && steps[1].contains(" grub2-install "),
+        "{steps:?}"
+    );
+    let efi = root.join("boot/EFI/EFI");
+    let (own, fallback) = (efi.join("mageia/grubx64.efi"), efi.join("BOOT/BOOTX64.EFI"));
+    let install = format!("echo new > {}", own.display());
+    let bin = fakes(t.path(), &[("chroot", install)]);
+    for (name, grub, fb, then) in [
+        ("a copy", Some("old"), Some("old"), Some("new\n")),
+        ("another loader", Some("old"), Some("other"), Some("other")),
+        ("none", Some("old"), None, None),
+        ("no GRUB there", None, Some("other"), Some("other")),
+    ] {
+        let fresh = || {
+            let _ = std::fs::remove_dir_all(&root);
+            for (p, what) in [(&own, grub), (&fallback, fb)] {
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                if let Some(what) = what {
+                    std::fs::write(p, what).unwrap();
+                }
+            }
+        };
+        let state = || format!("{:?}", std::fs::read_to_string(&fallback).ok());
+        stopped_anywhere_and_run_again(name, &steps, &bin, &run, &fresh, &state);
+        assert_eq!(state(), format!("{:?}", then.map(str::to_string)), "{name}");
+    }
+}
+
 /// cmds2-6: debconf names only disk 1, and grub-install was run on disk 2 of
 /// the md RAID1 by hand (ubuntu26-zfsmirror: /boot is md0 over both disks,
 /// GRUB's boot.img and core in both MBRs).  The partition stage blanks disk

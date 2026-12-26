@@ -14187,8 +14187,12 @@ impl Builder<'_> {
                         self.notes.push(format!("--reformat: the booting fallback {fb} is no copy of EFI/{id}'s loader and is left as restored; if it is this system's GRUB it reads /boot only as the old filesystem type: give --removable to put this system's GRUB there"));
                     }
                 }
+                // Asked once: after grub-install the two differ, so a stage
+                // run again after a stop there goes by the first answer,
+                // which goes once the fallback is renewed (load/kept.rs).
+                let is_grub = format!("{RUN_DIR}/fallback-is-grub");
                 if renew {
-                    out.push(Cmd::new(&["sh", "-c", &format!("rm -f {RUN_DIR}/fallback-is-grub; [ ! -f {qfb} ] || ! cmp -s {qfb} {qld} || touch {RUN_DIR}/fallback-is-grub")]).why("--reformat: is the fallback loader a copy of GRUB?"));
+                    out.push(Cmd::new(&["sh", "-c", &format!("[ ! -s {is_grub} ] || exit 0; if [ -f {qfb} ] && cmp -s {qfb} {qld}; then echo yes; else echo no; fi > {is_grub}.new && mv {is_grub}.new {is_grub}")]).why("--reformat: is the fallback loader a copy of GRUB? (the answer of a boot stage that didn't end stays)"));
                 }
                 if self.opts.removable && debian {
                     out.push(self.debian_grub_removable(&a, &t, &esp, &id, via_shim));
@@ -14206,7 +14210,7 @@ impl Builder<'_> {
                         Cmd::new(&[
                             "sh",
                             "-c",
-                            &format!("[ ! -e {RUN_DIR}/fallback-is-grub ] || cp {qld} {qfb}"),
+                            &format!("[ \"$(cat {is_grub})\" != yes ] || cp {qld} {qfb} && rm -f {is_grub}"),
                         ])
                         .why("--reformat: the fallback loader, a copy of GRUB, renewed with it"),
                     );
@@ -19665,7 +19669,10 @@ impl Builder<'_> {
     /// but for the images: mkinitrd ends with a bare `ldconfig`, which
     /// rewrites /etc/ld.so.cache and /var/cache/ldconfig/aux-cache (and
     /// their directories' times) for libraries the restore left as they
-    /// were, so they are kept before and put back after.  With TREE (the
+    /// were, so they are kept before and put back after.  A stage run again
+    /// after a stop in between has mkinitrd's in the tree, so the copy that
+    /// is there stays: it is whole, for it is made under another name, and
+    /// gets that name again before it is removed (load/kept.rs).  With TREE (the
     /// image mkinitrd packs from /boot/initrd-tree), the tree's /dev, which
     /// mkinitrd fills from the rescue's /proc/partitions (its own disks, by
     /// the rescue's numbers), is put back as the source's tree had it, and
@@ -19683,16 +19690,18 @@ impl Builder<'_> {
         );
         let tdev = q(&format!("{}/dev", crate::boot::INITRD_TREE));
         let mut keep = format!(
-            "rm -rf {d} && mkdir -p {d} && {{ [ ! -e {cache} ] || cp -a {cache} {d}/ld.so.cache; }} && {{ [ ! -e {aux} ] || cp -a {aux} {d}/aux-cache; }} && touch -r {etc} {d}/etc.time && {{ [ ! -d {ldc} ] || touch -r {ldc} {d}/ldconfig.time; }}"
+            "[ ! -d {d} ] || exit 0; rm -rf {d}.new && mkdir -p {d}.new && {{ [ ! -e {cache} ] || cp -a {cache} {d}.new/ld.so.cache; }} && {{ [ ! -e {aux} ] || cp -a {aux} {d}.new/aux-cache; }} && touch -r {etc} {d}.new/etc.time && {{ [ ! -d {ldc} ] || touch -r {ldc} {d}.new/ldconfig.time; }}"
         );
         let mut what = "the restored /etc/ld.so.cache and /var/cache/ldconfig/aux-cache, and their directories' times, kept: mkinitrd's ldconfig rewrites them".to_string();
         if tree.is_some() {
-            keep += &format!(" && {{ [ ! -d {tdev} ] || cp -a {tdev} {d}/dev; }}");
+            keep += &format!(" && {{ [ ! -d {tdev} ] || cp -a {tdev} {d}.new/dev; }}");
             what += &format!(
                 ", and its tree's /dev ({}/dev), which mkinitrd fills from the rescue's disks",
                 crate::boot::INITRD_TREE
             );
         }
+        keep += &format!(" && mv {d}.new {d}");
+        what += " (unless a boot stage that didn't end kept them)";
         let mut out = vec![Cmd::new(&["sh", "-c", &keep]).why(what)];
         out.extend(inner);
         if let Some(image) = tree {
@@ -19711,7 +19720,7 @@ impl Builder<'_> {
                 "sh",
                 "-c",
                 &format!(
-                    "{{ if [ -e {d}/ld.so.cache ]; then cp -a {d}/ld.so.cache {cache}; else rm -f {cache}; fi; }} && {{ if [ -e {d}/aux-cache ]; then cp -a {d}/aux-cache {aux}; else rm -f {aux}; fi; }} && touch -r {d}/etc.time {etc} && {{ if [ -e {d}/ldconfig.time ]; then touch -r {d}/ldconfig.time {ldc}; else rm -rf {ldc}; fi; }} && rm -rf {d}"
+                    "[ ! -d {d} ] || {{ {{ if [ -e {d}/ld.so.cache ]; then cp -a {d}/ld.so.cache {cache}; else rm -f {cache}; fi; }} && {{ if [ -e {d}/aux-cache ]; then cp -a {d}/aux-cache {aux}; else rm -f {aux}; fi; }} && touch -r {d}/etc.time {etc} && {{ if [ -e {d}/ldconfig.time ]; then touch -r {d}/ldconfig.time {ldc}; else rm -rf {ldc}; fi; }} && mv {d} {d}.new && rm -rf {d}.new; }}"
                 ),
             ])
             .why("the restored /etc/ld.so.cache and /var/cache/ldconfig/aux-cache put back as they were, with their directories' times"),

@@ -147,11 +147,11 @@ mount --rbind --make-rslave /proc /mnt/bko-target/proc
 mount --rbind --make-rslave /sys /mnt/bko-target/sys
 mount --rbind --make-rslave /run /mnt/bko-target/run
 chroot /mnt/bko-target update-initramfs -u -k all
-# --reformat: is the fallback loader a copy of GRUB?
-sh -c 'rm -f /run/bko-holt/fallback-is-grub; [ ! -f /mnt/bko-target/boot/efi/EFI/BOOT/BOOTX64.EFI ] || ! cmp -s /mnt/bko-target/boot/efi/EFI/BOOT/BOOTX64.EFI /mnt/bko-target/boot/efi/EFI/ubuntu/grubx64.efi || touch /run/bko-holt/fallback-is-grub'
+# --reformat: is the fallback loader a copy of GRUB? (the answer of a boot stage that didn't end stays)
+sh -c '[ ! -s /run/bko-holt/fallback-is-grub ] || exit 0; if [ -f /mnt/bko-target/boot/efi/EFI/BOOT/BOOTX64.EFI ] && cmp -s /mnt/bko-target/boot/efi/EFI/BOOT/BOOTX64.EFI /mnt/bko-target/boot/efi/EFI/ubuntu/grubx64.efi; then echo yes; else echo no; fi > /run/bko-holt/fallback-is-grub.new && mv /run/bko-holt/fallback-is-grub.new /run/bko-holt/fallback-is-grub'
 chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=ubuntu --no-nvram
 # --reformat: the fallback loader, a copy of GRUB, renewed with it
-sh -c '[ ! -e /run/bko-holt/fallback-is-grub ] || cp /mnt/bko-target/boot/efi/EFI/ubuntu/grubx64.efi /mnt/bko-target/boot/efi/EFI/BOOT/BOOTX64.EFI'
+sh -c '[ "$(cat /run/bko-holt/fallback-is-grub)" != yes ] || cp /mnt/bko-target/boot/efi/EFI/ubuntu/grubx64.efi /mnt/bko-target/boot/efi/EFI/BOOT/BOOTX64.EFI && rm -f /run/bko-holt/fallback-is-grub'
 # os-prober off: it would list the rescue system's disks
 sh -c '[ ! -e /mnt/bko-target/usr/bin/os-prober ] || mount --bind /mnt/bko-target/usr/bin/true /mnt/bko-target/usr/bin/os-prober'
 chroot /mnt/bko-target env LANG=en_US.UTF-8 update-grub

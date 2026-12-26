@@ -10826,6 +10826,9 @@ mod tests {
             "grub-meta",
             "easyos-wkgdir-times",
             "easyos-xloaded-times",
+            "slackware-initrd",
+            "slackware-initrd.new",
+            "fallback-is-grub",
         ]
         .map(|f| format!("{RUN_DIR}/{f}"));
         let boot = |t: &Tree, s: &Sys, lay: &Layout, stops: bool| {

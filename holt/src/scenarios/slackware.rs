@@ -1049,8 +1049,8 @@ fn slackware15_uefi_guest() {
     let (_, b) = slackware_plan(&t, "vda", &[]);
     assert!(b.problems.is_empty(), "{:?}", b.problems);
     let bt: String = b.stage(Stage::Boot).iter().map(Cmd::shell).collect();
-    let keep = bt.find(&format!("# the restored /etc/ld.so.cache and /var/cache/ldconfig/aux-cache, and their directories' times, kept: mkinitrd's ldconfig rewrites them, and its tree's /dev (/boot/initrd-tree/dev), which mkinitrd fills from the rescue's disks\nsh -c 'rm -rf {r}/slackware-initrd && ")).expect(&bt);
-    assert!(bt.contains(&format!(" && touch -r /mnt/bko-target/etc {r}/slackware-initrd/etc.time && ")) && bt.contains(&format!("{{ [ ! -d /mnt/bko-target/boot/initrd-tree/dev ] || cp -a /mnt/bko-target/boot/initrd-tree/dev {r}/slackware-initrd/dev; }}'\n")), "{bt}");
+    let keep = bt.find(&format!("# the restored /etc/ld.so.cache and /var/cache/ldconfig/aux-cache, and their directories' times, kept: mkinitrd's ldconfig rewrites them, and its tree's /dev (/boot/initrd-tree/dev), which mkinitrd fills from the rescue's disks (unless a boot stage that didn't end kept them)\nsh -c '[ ! -d {r}/slackware-initrd ] || exit 0; rm -rf {r}/slackware-initrd.new && ")).expect(&bt);
+    assert!(bt.contains(&format!(" && touch -r /mnt/bko-target/etc {r}/slackware-initrd.new/etc.time && ")) && bt.contains(&format!("{{ [ ! -d /mnt/bko-target/boot/initrd-tree/dev ] || cp -a /mnt/bko-target/boot/initrd-tree/dev {r}/slackware-initrd.new/dev; }} && mv {r}/slackware-initrd.new {r}/slackware-initrd'\n")), "{bt}");
     let mk = bt.find("chroot /mnt/bko-target mkinitrd -c -k 5.15.161 -f xfs -r /dev/vda3 -m xfs -u -o /boot/initrd.gz\n").expect(&bt);
     assert!(bt.contains("for kernel 5.15.161; made again because its command's -k (5.15.161:5.15.19) isn't the kernels the dump found with modules (5.15.161)\n"), "{bt}");
     let dev = bt.find(&format!("rm -rf /mnt/bko-target/boot/initrd-tree/dev && cp -a {r}/slackware-initrd/dev /mnt/bko-target/boot/initrd-tree/dev && chroot /mnt/bko-target /bin/sh -c ")).expect(&bt);

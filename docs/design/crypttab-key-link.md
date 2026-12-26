@@ -306,7 +306,7 @@ changed. Scenarios updated: luks_keys, linuxlite, sparky (their `--key-file`
 plans' expected step text, and "no luksRemoveKey" became "only a
 temporary key's", `removes_only_temp`). The mixed case's
 fsmeta/judge comparison is under "The mixed case on the farm
-(2026-12-26)", below; the user's approval of it is still owed.
+(2026-12-26)", below; approved by the user, 2026-12-26.
 
 ## Comparison and rehearsal (2026-12-21)
 
@@ -442,7 +442,7 @@ made one are an ordinary restore's behaviour, not this fix's. (ckl2mix1
 and ckl2ctl1 test nothing: started together, they met on one mount point
 and stopped before the backup.)
 
-**Not yet approved by the user** (the mixed case, LUKS1 and LUKS2).
+**Approved by the user, 2026-12-26**: the mixed case, LUKS1 and LUKS2.
 
 ## Follow-ups (not fixed here)
 

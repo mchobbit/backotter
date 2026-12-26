@@ -380,7 +380,12 @@ so the drive and nodrive boots did not run:
   adopted before the fix); never `-R`, and a failure is only a note. The
   rehearsal's `labels adopt` check now covers the path, and `sleep_labels`
   checks that the directory and the drop-in exist and are `systemd_conf_t`
-  (`sleep-labels.txt`). No rehearsal has run with these checks yet.
+  (`sleep-labels.txt`). Rehearsed with these checks on 2026-12-26 (czerny,
+  e02628973, the rescue test image `20261225.d5ed3d3`): PASS, every boot.
+  On the real SELinux system both are
+  `unconfined_u:object_r:systemd_conf_t:s0` (restorecon without `-F` keeps
+  the user), and `restorecon -nvR` finds nothing to change. Records:
+  czerny:/bkoscratch/um45-rehearsal-sleep-20261226.
 - Also on the disk, not seen by the check: two AVC denials at boot
   (`nnp_transition` and `connectto` for `udevadm settle` in
   `ultramarine-dgpu-detect.service`). They are the image's own at every

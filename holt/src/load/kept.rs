@@ -35,13 +35,17 @@ pub(crate) fn marker() -> String {
 ///   with their .new names while they're made;
 /// - the metadata of the files in GRUB's directory (load/grubmeta.rs);
 /// - the times of `EasyOS`'s running flags (load/easyos.rs, `flags_cmd`);
+/// - what Slackware's mkinitrd changes beside its image (commands.rs,
+///   `mkinitrd_wrap`), with its .new name while it's made or removed;
+/// - with --reformat, that the fallback loader was a copy of GRUB before
+///   grub-install ran (commands.rs, `boot`);
 /// - every path's atime (commands.rs, `atimes_script`).
 ///
 /// A boot stage that stopped or failed leaves them, and a run again keeps
 /// them, not the tree's (audit cmds2-5).  The atimes' list stays after a
 /// boot stage that ended too: run again, it still has the restore's, and the
 /// tree may have those of what read it since.
-pub(crate) fn groups() -> [(&'static str, Vec<String>); 4] {
+pub(crate) fn groups() -> [(&'static str, Vec<String>); 6] {
     let at = |names: &[&str]| names.iter().map(|n| format!("{RUN_DIR}/{n}")).collect();
     let grub = super::grubmeta::list_path();
     [
@@ -63,6 +67,14 @@ pub(crate) fn groups() -> [(&'static str, Vec<String>); 4] {
             super::easyos::flags_refs().into(),
         ),
         (
+            "Slackware's library cache and initrd tree",
+            at(&["slackware-initrd.new", "slackware-initrd"]),
+        ),
+        (
+            "that the fallback loader was a copy of GRUB",
+            vec![fallback_is_grub()],
+        ),
+        (
             ATIMES,
             at(&[
                 "atimes.before.gz",
@@ -74,6 +86,18 @@ pub(crate) fn groups() -> [(&'static str, Vec<String>); 4] {
             ]),
         ),
     ]
+}
+
+/// There where the fallback loader was a copy of GRUB before grub-install
+/// ran, and isn't renewed yet.
+pub(crate) fn fallback_is_grub() -> String {
+    format!("{RUN_DIR}/fallback-is-grub")
+}
+
+/// A boot stage with --removable has ended: it wrote the fallback loader,
+/// so what the one before was is no matter now.
+pub(crate) fn fallback_written(sys: &Sys) -> Result<(), String> {
+    remove(sys, &[fallback_is_grub()])
 }
 
 /// The group that every boot stage leaves, and the only one with full paths.
@@ -338,20 +362,29 @@ fn parse_restore(layout: &str, lines: &mut std::str::Lines<'_>) -> Option<Restor
     }
 }
 
-/// The groups that have a file there.
+/// The groups that have a file there.  Slackware's copy under its .new name
+/// is none: mkinitrd hasn't run yet, or all of it is back.
 fn there(sys: &Sys) -> Vec<&'static str> {
-    let is = |k: &String| std::fs::symlink_metadata(sys.p(k)).is_ok();
+    let is = |k: &String| {
+        std::fs::symlink_metadata(sys.p(k)).is_ok() && !k.ends_with("/slackware-initrd.new")
+    };
     let all = groups().into_iter();
     all.filter(|(_, paths)| paths.iter().any(is))
         .map(|(what, _)| what)
         .collect()
 }
 
-/// PATHS removed, a directory with what's in it.
+/// PATHS removed, a directory with what's in it: under its .new name, which
+/// is free by then (`groups`' order), so that a kill leaves no part of it
+/// under its own.
 fn remove(sys: &Sys, paths: &[String]) -> Result<(), String> {
     for k in paths {
         let p = sys.p(k);
         let removed = match std::fs::symlink_metadata(&p) {
+            Ok(m) if m.is_dir() && !k.ends_with(".new") => {
+                let new = sys.p(&format!("{k}.new"));
+                std::fs::rename(&p, &new).and_then(|()| std::fs::remove_dir_all(&new))
+            }
             Ok(m) if m.is_dir() => std::fs::remove_dir_all(&p),
             Ok(_) => std::fs::remove_file(&p),
             Err(_) => continue,

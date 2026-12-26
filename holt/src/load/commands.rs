@@ -6012,6 +6012,9 @@ impl Builder<'_> {
                 _ => {}
             }
         }
+        // OpenRC's dmcrypt opens it with a key file whose slot the dump
+        // found: never the passphrase's cost.
+        let dmcrypt_key = self.dmcrypt_key(&name, &open_as, s(&c, "uuid").as_deref());
         if version == "1" {
             if let Some(ci) = s(&c, "cipher") {
                 a.push(format!("--cipher={ci}"));
@@ -6028,8 +6031,10 @@ impl Builder<'_> {
             // The passphrase's keyslot costs what the source's first did
             // (no benchmark), as LUKS2's below: GRUB's cryptomount (Guix,
             // whose installer makes LUKS1) takes as long to open it as it
-            // did there.
-            if let Some(t) = num(&c, "keyslot_iterations").filter(|&t| t > 0) {
+            // did there.  Where the dump found the first to be dmcrypt's
+            // key file's, or may have, the passphrase's own.
+            let own = dmcrypt_key.and_then(|(_, other)| other);
+            if let Some(t) = own.or_else(|| num(&c, "keyslot_iterations")).filter(|&t| t > 0) {
                 a.push(format!("--pbkdf-force-iterations={t}"));
             }
         } else {
@@ -6055,7 +6060,7 @@ impl Builder<'_> {
             // leaves that in doubt, and a note says why.
             let grub = self.grub_reads_boot_through(&name);
             let file_slot = if grub { self.crypttab_key_file_slot(&open_as, &c) } else { None };
-            let view = self.passphrase_cost_view(&name, &c, file_slot);
+            let view = self.passphrase_cost_view(&name, &c, file_slot, dmcrypt_key.map(|(n, _)| n));
             let argon2 = if grub { self.grub_opens_argon2() } else { None };
             let (ks, doubt) = if grub {
                 match luks_grub_passphrase_keyslot(&c, &view, argon2.as_deref()) {
@@ -6304,8 +6309,13 @@ impl Builder<'_> {
         // (crypto-2).
         if unlock == "temporary" && !given {
             if let Some(n) = self.source_open_keyslots(&name).filter(|&n| n >= 2) {
+                let whose = if self.layout.dmcrypt_entry(&open_as, s(&c, "uuid").as_deref()).is_some() {
+                    "/etc/conf.d/dmcrypt's"
+                } else {
+                    "crypttab's"
+                };
                 self.notes.push(format!(
-                    "{open_as}: the source's LUKS header had {n} keyslots a passphrase or key file opens, but only crypttab's key file {} gets one again (the boot stage adds it, then removes the temporary key {dev} is made with): any other way in, such as a passphrase typed when the key file isn't at hand, doesn't come back; to keep a passphrase beside the key file, give it with --key-file {open_as}=FILE",
+                    "{open_as}: the source's LUKS header had {n} keyslots a passphrase or key file opens, but only {whose} key file {} gets one again (the boot stage adds it, then removes the temporary key {dev} is made with): any other way in, such as a passphrase typed when the key file isn't at hand, doesn't come back; to keep a passphrase beside the key file, give it with --key-file {open_as}=FILE",
                     tab_key.as_deref().unwrap_or_default()
                 ));
             }

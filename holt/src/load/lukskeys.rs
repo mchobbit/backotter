@@ -225,29 +225,57 @@ impl Builder<'_> {
     /// GRUB reads /boot through it only: elsewhere the first keyslot's cost
     /// stays, audit A29), when another keyslot no token holds is left, so a
     /// key file's slot never lends its cost to the passphrase.  C itself
-    /// with neither.
-    pub(crate) fn passphrase_cost_view(&self, name: &str, c: &Value, tab: Option<u64>) -> Value {
+    /// with neither.  DMCRYPT, the slot of the key file OpenRC's dmcrypt
+    /// opens it with (`dmcrypt_key`), is left out too, and before
+    /// `key_files`' where those are all the others: the file in one of them
+    /// holds the passphrase then (`gentoo-luks`: crypttab's key file for the
+    /// root is the passphrase of both containers).
+    pub(crate) fn passphrase_cost_view(&self, name: &str, c: &Value, tab: Option<u64>, dmcrypt: Option<u64>) -> Value {
         let (rec, _) = self.recorded_key_files(name, "", None);
-        let files: Vec<u64> = rec.iter().filter_map(|r| r.slot).chain(tab).collect();
+        let own: Vec<u64> = tab.into_iter().chain(dmcrypt).collect();
+        let files: Vec<u64> = rec.iter().filter_map(|r| r.slot).chain(own.iter().copied()).collect();
+        Self::without_keyslots(c, &files)
+            .or_else(|| dmcrypt.and_then(|_| Self::without_keyslots(c, &own)))
+            .unwrap_or_else(|| c.clone())
+    }
+
+    /// The LUKS2 content C without the keyslots FILES; None when there are
+    /// none to leave out, or no keyslot is left that no token holds.
+    fn without_keyslots(c: &Value, files: &[u64]) -> Option<Value> {
         if files.is_empty() {
-            return c.clone();
+            return None;
         }
         let held = crate::lukskeys::token_slots(c);
         let id = |k: &Value| k.get_u64_lenient("id");
-        let Some(slots) = c.get("keyslots").and_then(Value::as_array) else {
-            return c.clone();
-        };
+        let slots = c.get("keyslots").and_then(Value::as_array)?;
         let kept: Vec<Value> = slots
             .iter()
             .filter(|k| !id(k).is_some_and(|i| files.contains(&i)))
             .cloned()
             .collect();
         if !kept.iter().any(|k| id(k).is_some_and(|i| !held.contains(&i))) {
-            return c.clone();
+            return None;
         }
         let mut v = c.clone();
         v.put("keyslots", Value::Arr(kept));
-        v
+        Some(v)
+    }
+
+    /// For the LUKS container NAME (opened as `open_as`, its UUID `uuid`)
+    /// that OpenRC's dmcrypt opens with a key file (`storage.dmcrypt`; not
+    /// crypttab): the source's slot of that file, as the dump found it
+    /// (`tabbed_key`), and LUKS1's iterations of the passphrase's slot
+    /// (`other_iterations`).  None without the record, or with one that
+    /// doesn't fit: the plan of an older dump.
+    pub(crate) fn dmcrypt_key(&self, name: &str, open_as: &str, uuid: Option<&str>) -> Option<(u64, Option<u64>)> {
+        let k = self.layout.dmcrypt_entry(open_as, uuid)?.get_str("key_file").filter(|k| restorable_key_file(k))?;
+        let slot = self.tabbed_key(name, k, None, false)?.0?;
+        let other = self
+            .luks_content(name)?
+            .at(&["crypttab_key_file", "other_iterations"])
+            .and_then(Value::as_u64)
+            .filter(|i| (1000..=u64::from(u32::MAX)).contains(i));
+        Some((slot, other))
     }
 
     /// luksAddKey's options for the source's PBKDF cost of R's key slot:
@@ -312,8 +340,8 @@ impl Builder<'_> {
     }
 
     /// The key slot and luksAddKey's cost options for crypttab's key file K
-    /// of the LUKS container NAME, as the dump found them
-    /// (`content.crypttab_key_file`).  None without that record, or with one
+    /// (or OpenRC's dmcrypt's, where crypttab gives it none) of the LUKS
+    /// container NAME, as the dump found them (`content.crypttab_key_file`).  None without that record, or with one
     /// of another file, of a slot the header hasn't or a token holds, or not
     /// crypttab's own `key-slot=` (PIN): `key_file_keyslot_cost`'s rule then.
     /// The slot is None where it isn't luksAddKey's to say: with PIN, which

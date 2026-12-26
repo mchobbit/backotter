@@ -815,6 +815,21 @@ class GentooShRun(unittest.TestCase):
         self.assertEqual(files["etc/cryptsetup-keys.d/cryptroot.key"], "k3y")
         self.assertNotIn("btrfs", log)
 
+    def test_resolved_drop_ins(self):
+        """Every systemd guest's resolved checks no DNSSEC (QEMU's DNS may
+        drop the signatures, and emerge --sync then fails); a real machine
+        keeps resolved's default and leaves mDNS to avahi; OpenRC has
+        neither."""
+        d = "etc/systemd/resolved.conf.d/"
+        dnssec = {d + "10-backotter-dnssec.conf": "[Resolve]\nDNSSEC=no\n"}
+        mdns = {d + "10-backotter-mdns.conf": "[Resolve]\nMulticastDNS=no\n"}
+        systemd = {"guest-systemd": dnssec, "guest-sdboot": dnssec, "guest-uki": dnssec, "metal-systemd": mdns}
+        for mode in self.MODES:
+            with self.subTest(mode=mode):
+                log, files, _ = self.ok(mode)
+                self.assertEqual({k: v for k, v in files.items() if k.startswith(d)}, systemd.get(mode, {}))
+                self.assertEqual("systemd-resolved.service" in log, mode in systemd)
+
     def test_btrfs_guest(self):
         """gentoo-btrfs (GF4, D5): the A100's btrfs install as a guest, with
         installkernel[dracut] alone (compat), two kernel slots, the newest's

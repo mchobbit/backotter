@@ -231,6 +231,11 @@ services. Every input is checked:
   dracut defaults, plus a serial console (`GRUB_CMDLINE_LINUX`,
   `agetty.ttyS0`). `/var/cache/binpkgs` and `distfiles` are emptied before
   `finish`; the tree stays, as on the Thinkpad.
+- **DNS in the systemd guests** (since 2026-12-26): a drop-in sets
+  `DNSSEC=no` for systemd-resolved. QEMU's DNS server may not pass
+  signatures on; resolved then refused `keys.gentoo.org`, and `emerge --sync`
+  failed on `gentoo-sdboot`. Portage's own signature checks are unchanged. A
+  guest built earlier (`gentoo-systemd`) gets the drop-in only when rebuilt.
 - **A new layout** in `bootstrap/common.sh`: `LAYOUT=efi-lvm`, the
   Thinkpad's in small. GPT, a 1 GiB ESP at **/efi**, 2 GiB swap, and a PV
   with `vg0`: `root` 10G ext4 and `home` 3G XFS, ~4 GiB free. That needs

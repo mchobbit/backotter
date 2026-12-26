@@ -16116,6 +16116,40 @@ fn slackwares_having_no_library_cache_survives_with_var_mounted_late() {
     slackware_stopped_anywhere("late-nothing", false, true);
 }
 
+/// `WHICH_DIR` says the same of a directory whatever the time zone, and its
+/// device and inode where `stat` has no birth time for it: 0, - or, busybox's,
+/// a letter.
+#[test]
+fn a_directory_is_told_by_its_inode_and_birth_or_device() {
+    let t = crate::testutil::TempDir::new("which-dir");
+    let dir = t.path().join("a b");
+    std::fs::create_dir(&dir).unwrap();
+    let says = |sh: &[&str], bin: &str, dir: &std::path::Path, tz: &str| {
+        let o = std::process::Command::new(sh[0])
+            .args(&sh[1..])
+            .args(["-c", &format!("{WHICH_DIR}w \"$1\""), "sh"])
+            .arg(dir)
+            .env("PATH", format!("{bin}:/usr/bin:/bin"))
+            .env("TZ", tz)
+            .output()
+            .unwrap();
+        assert!(o.status.success() && o.stderr.is_empty(), "{o:?}");
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let real = fakes(t.path(), &[]);
+    for sh in shells() {
+        let utc = says(&sh, &real, &dir, "UTC0");
+        assert_eq!(utc, says(&sh, &real, &dir, "JST-9"), "{sh:?}");
+        assert_ne!(utc, says(&sh, &real, t.path(), "UTC0"), "{sh:?}");
+        assert_eq!(says(&sh, &real, &t.path().join("none"), "UTC0"), "\n", "{sh:?}");
+        for (birth, want) in [("1766707200", "7 1766707200\n"), ("0", "3 7\n"), ("-", "3 7\n"), ("W", "3 7\n")] {
+            let stat = format!("case $2 in '%d %i') echo 3 7 ;; *) echo '7 {birth}' ;; esac");
+            let bin = fakes(t.path(), &[("stat", stat)]);
+            assert_eq!(says(&sh, &bin, &dir, "UTC0"), want, "{sh:?}: {birth}");
+        }
+    }
+}
+
 /// --reformat's fallback loader: whether it was a copy of GRUB is told
 /// before the first grub-install, so a stage stopped anywhere and run again
 /// renews it as one run does, and never one that was no copy.  Where the ESP

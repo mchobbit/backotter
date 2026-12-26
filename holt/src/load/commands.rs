@@ -18686,9 +18686,10 @@ const LILO_COPY_SUFFIX: &str = ".bko-holt";
 
 /// Shell for `mkinitrd_wrap`: `w DIR` says which directory DIR is, in one
 /// line that is the same after its file system is mounted again: its inode
-/// and birth time, or its device and inode where there is no birth time.
+/// and birth time (in seconds since 1970, whatever the time zone), or its
+/// device and inode where `stat` has no birth time (0, or no number: busybox).
 /// Empty where there is none.
-const WHICH_DIR: &str = "w() { i=$(stat -c '%i %w' \"$1\" 2>/dev/null); case $i in *' -') i=$(stat -c '%d %i' \"$1\") ;; esac; printf '%s\\n' \"$i\"; }; ";
+const WHICH_DIR: &str = "w() { i=$(stat -c '%i %W' \"$1\" 2>/dev/null); case ${i#* } in '' | 0 | *[!0-9]*) i=$(stat -c '%d %i' \"$1\" 2>/dev/null) ;; esac; printf '%s\\n' \"$i\"; }; ";
 
 /// lilo 24.2's longest kernel command line (lilo.h's `COMMAND_LINE_SIZE`
 /// 512, less its NUL): a longer append= it refuses, a longer line it cuts.

@@ -60,6 +60,8 @@ use super::strings as s;
 use super::sys;
 use super::{App, Go, Step, B_KEYBOARD};
 
+/// The longest of `Plan::room_notes`: 20 snapshots with their paths.
+const NOTE_MAX: usize = 4 * cap::PROBLEM;
 pub(crate) const B_COMMANDS: usize = 40;
 pub(crate) const B_ADVANCED: usize = 41;
 pub(crate) const B_GO_ON: usize = 42;
@@ -712,6 +714,8 @@ impl App {
             [(name, role)] => after.push(s::own_disk_review(name, &host, role, &date)),
             all => after.push(s::own_disks_review(all, &host, &date)),
         }
+        // (Whole, with every snapshot named: what doesn't fit scrolls.)
+        after.extend(p.room_notes().map(|n| Clean::line(&n.text, NOTE_MAX).as_str().to_string()));
         let changes = self.changes(&p);
         let problem = problems.first().map(|x| Clean::line(&x.text, cap::PROBLEM).as_str().to_string());
         let problems_line = match &problem {
@@ -750,7 +754,7 @@ impl App {
         plain.push_str(&after.join("\n"));
         after.push(s::NOTHING_CHANGED.to_string());
         // Room for every disk's words, however many there are.
-        let room = cap::PROBLEM * (2 + p.candidates.len());
+        let room = cap::PROBLEM * (2 + p.candidates.len()) + NOTE_MAX * p.room_notes().count();
         let mut d = Review {
             chrome: Chrome::ours(s::SCR_REVIEW, s::REVIEW_TITLE),
             text: Clean::text(&text, cap::PROBLEM),

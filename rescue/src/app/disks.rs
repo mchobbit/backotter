@@ -775,7 +775,7 @@ impl App {
             text.push_str(s::SLACK_TEXT);
         } else if smaller {
             text.push_str("\n\n");
-            text.push_str(&s::shrink_text(system, &m, &old, &new, &pct(z.change_pct.unwrap_or(0.0)), z.used_bytes.map(gb).as_deref()));
+            text.push_str(&s::shrink_text(system, &m, &old, &new, &pct(z.change_pct.unwrap_or(0.0)), z.used_bytes.map(gb).as_deref(), z.is_roomy()));
         } else {
             // What grows: the mount, or the partition alone where what is
             // mounted keeps its size (bko-holt's `grow.mount_stays`).
@@ -854,7 +854,7 @@ impl App {
         let used = z.used_bytes.map(gb).unwrap_or_default();
         let mut text = s::was_is(n, &old_name, &gb(pair.source.size_bytes), &new_name, &gb(c.size_bytes), &diff, true);
         text.push_str("\n\n");
-        text.push_str(&s::decide_sizes(&m, &pct(z.change_pct.unwrap_or(0.0)), &old, &new, &used, pc.is_some()));
+        text.push_str(&s::decide_sizes(&m, &pct(z.change_pct.unwrap_or(0.0)), &old, &new, &used, pc.is_some(), z.is_roomy()));
         let mut rows = Vec::new();
         match (&refused, pc) {
             (Some(why), _) => {

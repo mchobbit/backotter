@@ -75,6 +75,7 @@ mod rawvol;
 mod records;
 mod slackware;
 mod solus;
+mod space;
 mod sparky;
 mod stacks;
 mod steamos;

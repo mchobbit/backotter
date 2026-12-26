@@ -546,6 +546,94 @@ PY
     ((n > 0)) || { harness "HT_NEW_PASSPHRASE: assemble made no container with load's temporary key, so there is no prompt to stand for, and the run tests nothing"; return 1; }
 }
 # t2-only-end
+# t2-only: answer-prompt
+# HT_ANSWER_PROMPT=1 (README "Comparison runs"; crypttab-key-link's mixed case on
+# debian13-hostile and linuxlite82): load's own prompts for a new passphrase in assemble,
+# answered, where HT_NEW_PASSPHRASE only stands for one.  Load asks beside its temporary
+# key where GRUB reads /boot through the container or a key file crypttab doesn't name
+# opened it: `cryptsetup luksAddKey --key-file=TMP ... DEV` with load's own stdin
+# (load/exec.rs run_cmd).  With no terminal there cryptsetup reads one line of it a
+# prompt, byte by byte, so the next prompt has the next line, and at its end fails
+# ("Nothing to read on input."): it never waits.  So assemble gets the share's
+# passphrase (what --key-file gives the boot stage) on its stdin, as lines, two for each
+# container (one that has no key file at all asks at luksFormat and at open): read in the
+# rescuer from the share, never in an argument or a log.  It goes with HT_KEY_FILE_FROM
+# at format, mount, restore or boot and with HT_NO_T2_ROW=1, not with HT_NEW_PASSPHRASE.
+# (No Test2 cell sets it.)
+ANSWER=""
+if [[ -n ${HT_ANSWER_PROMPT:-} ]]; then
+    [[ $HT_ANSWER_PROMPT == 1 ]] || { echo "HT_ANSWER_PROMPT: 1 or unset, not $HT_ANSWER_PROMPT" >&2; exit 2; }
+    case $KFF in format|mount|restore|boot) ;;
+        *) echo "HT_ANSWER_PROMPT goes with HT_KEY_FILE_FROM=format, mount, restore or boot (assemble without --key-file, so with prompts, and the boot stage with it), not ${KFF:-none}" >&2; exit 2 ;;
+    esac
+    [[ -z $NEWPASS ]] || { echo "HT_ANSWER_PROMPT answers assemble's own prompt, HT_NEW_PASSPHRASE stands for one it hasn't: set one of them" >&2; exit 2; }
+    [[ ${HT_NO_T2_ROW:-} == 1 ]] || { echo "HT_ANSWER_PROMPT goes with HT_NO_T2_ROW=1" >&2; exit 2; }
+    case ${HT_THROUGH:-} in ""|boot|close) ;;
+        *) echo "HT_ANSWER_PROMPT: the boot stage's key step is what it is for, which HT_THROUGH=$HT_THROUGH leaves out" >&2; exit 2 ;;
+    esac
+    ANSWER=1
+fi
+# load_step's assemble call with those lines, then what it asked, from this call's part of
+# load.log (logs/rebuild-answer-load.log): each luksAddKey with a temporary key and no new
+# key file is a prompt, and the passphrase must open its container, in the keyslot it
+# names if it names one (logs/rebuild-answer.txt, with the container's luksDump: the
+# temporary key's keyslot is still there).  Exit 1 with a harness FAIL said: a prompt left
+# unanswered, one answered with something else, or no such prompt at all, so that no run
+# passes that tests nothing.  Any other failure of load is load_step's own FAIL.
+answer_load_step() {  # WANT NAME ARG...
+    local want=$1 name=$2; shift 2
+    local got i out rc dev slot tmp cmd key lines=${#KFF_KEYS[@]} f=$R/logs/rebuild-answer.txt log=$R/logs/rebuild-answer-load.log asked=()
+    : > "$f"
+    ht_load_try "$R/logs/rebuild-$name.out" "$R/logs/rebuild-$name.err" sshk "$rkey" "echo $HT_STARTED; i=0; while [ \$i -lt $lines ]; do cat /mnt/share/passphrase; echo; i=\$((i + 1)); done 2>/dev/null | $RHOLT load /mnt/share/layout.json $*"
+    got=$?
+    if [[ $got != "$want" ]]; then
+        if grep -qF 'Nothing to read on input' "$R/logs/rebuild-$name.err"; then
+            harness "HT_ANSWER_PROMPT: load $name: exit $got, a prompt left unanswered (logs/rebuild-$name.err)"
+        else
+            bad "load $name: exit $got, want $want: $(grep -v '^$' "$R/logs/rebuild-$name.err" | tail -3 | tr '\n' ' ')"
+        fi
+        return 1
+    fi
+    ok "load $name (exit $got)"
+    TMO=120 sshk "$rkey" 'cat /run/bko-holt/log/load.log' > "$log" 2>> "$f" ||
+        { harness "HT_ANSWER_PROMPT: the rescuer's load.log couldn't be read after $name (logs/rebuild-answer.txt)"; return 1; }
+    out=$(python3 -I - "$log" 2>&1 <<'PY'
+import shlex, sys
+# The last load call's `cryptsetup luksAddKey --key-file=TMP ... DEV`: "DEV SLOT TMP", SLOT - for none named.
+asked = []
+with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+    for line in f:
+        if line.startswith("==== bko-holt load "):
+            asked = []
+        if not line.startswith("cryptsetup luksAddKey "):
+            continue
+        w = shlex.split(line)[2:]
+        words = [x for x in w if not x.startswith("--")]
+        opts = dict(x[2:].split("=", 1) for x in w if x.startswith("--") and "=" in x)
+        tmp = opts.get("key-file", "")
+        # (A second word is the new key's file: no prompt.)
+        if len(words) == 1 and words[0].startswith("/dev/") and tmp.startswith("/run/bko-holt/keys/"):
+            asked.append(f"{words[0]} {opts.get('key-slot', '-')} {tmp}")
+print("\n".join(asked))
+PY
+    ); rc=$?
+    ((rc == 0)) || { harness "HT_ANSWER_PROMPT: load.log couldn't be read for assemble's prompts: ${out//$'\n'/ }"; return 1; }
+    while read -r dev slot tmp; do
+        [[ -n $dev ]] || continue
+        cmd="cryptsetup open --test-passphrase$([[ $slot == - ]] || echo " --key-slot=$slot") --key-file=/mnt/share/passphrase $dev"
+        printf '+ %s\n' "$cmd" >> "$f"
+        TMO=600 sshk "$rkey" "$cmd; r=\$?; cryptsetup luksDump $dev; exit \$r" < /dev/null >> "$f" 2>&1 ||
+            { harness "HT_ANSWER_PROMPT: assemble asked for $dev's new passphrase, and the share's doesn't open it$([[ $slot == - ]] || echo " by keyslot $slot") (logs/rebuild-answer.txt)"; return 1; }
+        say "note: HT_ANSWER_PROMPT: assemble asked for $dev's new passphrase beside its temporary key, and has the share's$([[ $slot == - ]] || echo " in keyslot $slot")"
+        asked+=("${tmp##*/}")
+    done <<<"$out"
+    ((${#asked[@]} > 0)) || { harness "HT_ANSWER_PROMPT: assemble asked for no passphrase beside a temporary key, so the run tests nothing (HT_NEW_PASSPHRASE=1 stands for a prompt)"; return 1; }
+    for ((i = 1; i < ${#KFF_KEYS[@]}; i += 2)); do
+        key=${KFF_KEYS[i]%%=*}
+        [[ " ${asked[*]} " == *" ${key//\//_} "* ]] || say "note: HT_ANSWER_PROMPT: $key: assemble asked for no passphrase beside a temporary key"
+    done
+}
+# t2-only-end
 # t2-only: probe
 # HT_PROBE=FILE (README "Comparison runs"; R11's probe/zfs-r11-probe.sh): a read-only
 # script of the test's, copied to /run/ht-probe and run as root by sh (TMO 300) in the
@@ -553,22 +641,29 @@ PY
 # restored system once its boot has settled, before its dump (logs/probe-dst.txt).  Its
 # exit status goes to logs/probe-src.rc and probe-dst.rc and is never a verdict: an
 # oracle that doesn't go through bko-holt's dump, judged by hand or by cmp-rig.py.  It
-# goes with HT_NO_T2_ROW=1: such a run is not its cell's.  (No Test2 cell sets it.)
+# goes with HT_NO_T2_ROW=1: such a run is not its cell's.  HT_PROBE_KEY=1 (probe/luks-keyslots.sh):
+# the guest's passphrase for the script, over ssh's stdin into /run/ht-probe-pass (root's
+# alone, in the guest's RAM) and gone after it.  (No Test2 cell sets them.)
 PROBE=""
 if [[ -n ${HT_PROBE:-} ]]; then
     [[ -f $HT_PROBE && -r $HT_PROBE ]] || { echo "HT_PROBE: no file $HT_PROBE" >&2; exit 2; }
     [[ ${HT_NO_T2_ROW:-} == 1 ]] || { echo "HT_PROBE goes with HT_NO_T2_ROW=1" >&2; exit 2; }
     PROBE=$(realpath "$HT_PROBE")
 fi
+[[ ${HT_PROBE_KEY:-1} == 1 ]] || { echo "HT_PROBE_KEY: 1 or unset, not $HT_PROBE_KEY" >&2; exit 2; }
+[[ -z ${HT_PROBE_KEY:-} || -n $PROBE ]] || { echo "HT_PROBE_KEY goes with HT_PROBE" >&2; exit 2; }
 # ht_probe src|dst KEY: PROBE run in the guest up on PORT, its records in logs/probe-WHO.*.
 ht_probe() {
     [[ -n $PROBE ]] || return 0
     local f=$R/logs/probe-$1 rc
-    if scpk "$2" "$PROBE" root@127.0.0.1:/run/ht-probe 2> "$f.err"; then
-        TMO=300 sshk "$2" 'sh /run/ht-probe; r=$?; rm -f /run/ht-probe; exit $r' > "$f.txt" 2>> "$f.err"; rc=$?
-    else
+    if ! scpk "$2" "$PROBE" root@127.0.0.1:/run/ht-probe 2> "$f.err"; then
         rc=scp; : > "$f.txt"
+    elif [[ ${HT_PROBE_KEY:-} == 1 ]] && ! printf '%s' "$(cat "$gpass")" | sshk "$2" 'umask 077; cat > /run/ht-probe-pass' 2>> "$f.err"; then
+        rc=key; : > "$f.txt"
+    else
+        TMO=300 sshk "$2" 'sh /run/ht-probe; r=$?; rm -f /run/ht-probe; exit $r' > "$f.txt" 2>> "$f.err"; rc=$?
     fi
+    [[ ${HT_PROBE_KEY:-} != 1 ]] || sshk "$2" 'rm -f /run/ht-probe-pass' 2>> "$f.err"
     echo "$rc" > "$f.rc"
     say "note: HT_PROBE ${PROBE##*/} in the $([[ $1 == src ]] && echo source || echo "restored system"): exit $rc, $(wc -l < "$f.txt" | tr -d ' ') lines (logs/probe-$1.txt)"
 }
@@ -1008,11 +1103,15 @@ dbg=""; for v in HT_QUICK HT_THROUGH HT_RESUME HT_KEEP HT_FAIL_AT HT_RESCUER HT_
 # t2-only: new-passphrase
 [[ -z $NEWPASS ]] || ht_note "set for a test: HT_NEW_PASSPHRASE=1"
 # t2-only-end
+# t2-only: answer-prompt
+[[ -z $ANSWER ]] || ht_note "set for a test: HT_ANSWER_PROMPT=1"
+# t2-only-end
 # t2-only: guest-key
 [[ -z ${HT_GUEST_KEY:-} ]] || ht_note "set for a test: HT_GUEST_KEY=$gpass"
 # t2-only-end
 # t2-only: probe
-[[ -z $PROBE ]] || ht_note "set for a test: HT_PROBE=$PROBE"
+[[ ${HT_PROBE_KEY:-} != 1 || -n $gpass ]] || { echo "HT_PROBE_KEY: $G has no passphrase" >&2; exit 2; }
+[[ -z $PROBE ]] || ht_note "set for a test: HT_PROBE=$PROBE${HT_PROBE_KEY:+ HT_PROBE_KEY=1}"
 # t2-only-end
 # t2-only: source-disks
 [[ ${HT_SOURCE_PREP_KEY:-} != 1 || -n $gpass ]] || { echo "HT_SOURCE_PREP_KEY: $G has no passphrase" >&2; exit 2; }
@@ -4838,6 +4937,9 @@ fit_checks() {
 
 # One bko-holt load call in the rescuer: WANT exit, NAME, then load's args.
 load_step() { local want=$1 name=$2; shift 2
+    # t2-only: answer-prompt
+    if [[ -n $ANSWER && $name == assemble ]]; then answer_load_step "$want" "$name" "$@"; return; fi
+    # t2-only-end
     # t2-only: json
     if [[ -n ${JPASS:-} ]] && json_is_stage "$name"; then json_load_step "$want" "$name" "$@"; return; fi
     # t2-only-end

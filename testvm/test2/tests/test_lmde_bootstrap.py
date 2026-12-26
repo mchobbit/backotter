@@ -12,8 +12,9 @@ refusal of an installer that lacks a line it replays; that the live command
 line and those checks come before what depends on them; the way down (the swap
 off, the volume group deactivated, by dmsetup if lvm doesn't).  The
 rehearsal's BackShot1 phase: what it stages and the record and crypttab line
-it wants (family D: the installer's options with the keyscript added).  No
-root, no disk, no ISO: the script stops at its root check.  Not run: the
+it wants (family D: the installer's options with the keyscript added).  The
+private test guest lmde7 (class Guest): the rehearsal's LMDE_GUEST mode, which
+a rehearsal never enters, and make-lmde.sh around it.  No root, no disk, no ISO: the script stops at its root check.  Not run: the
 replay itself (docs/design/lmde.md)."""
 
 import os
@@ -32,6 +33,7 @@ TESTVM = Path(__file__).resolve().parents[2]
 SCRIPT = TESTVM / "realworld" / "lmde-bootstrap.sh"
 QEMU = TESTVM / "realworld" / "lmde-bootstrap-qemu.sh"
 LINUXLITE_QEMU = TESTVM / "realworld" / "linuxlite-bootstrap-qemu.sh"
+MAKE = TESTVM / "make-lmde.sh"
 BASH = shutil.which("bash")
 TEXT = SCRIPT.read_text()
 QTEXT = QEMU.read_text()
@@ -104,7 +106,7 @@ class Arguments(unittest.TestCase):
         self.assertRegex(TEXT, r'(?m)^LIVE_CMDLINE=".* boot=live .*"$')
 
     def test_syntax(self):
-        for f in (SCRIPT, QEMU):
+        for f in (SCRIPT, QEMU, MAKE):
             r = subprocess.run([BASH, "-n", str(f)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
 
@@ -442,11 +444,12 @@ class Rehearsal(unittest.TestCase):
 
     def test_fstab_it_wants_is_the_one_written(self):
         want = re.search(r'printf "(#### Static.*?)" "\$\(u /dev/mapper/lvmlmde-root\)"', QTEXT).group(1)
-        r = subprocess.run([BASH, "-c", f'printf "{want}\\n" R S B E; printf -- "--\\n"; {VARS}' + function("fstab_text")
+        r = subprocess.run([BASH, "-c", f'printf "{want}\\n" R S nvme0n1p B nvme0n1p E; printf -- "--\\n"; {VARS}' + function("fstab_text")
                             + "fstab_text R S /dev/nvme0n1p2 B /dev/nvme0n1p1 E"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         got = r.stdout.split("--\n")
         self.assertEqual(got[0], got[1])
+        self.assertIn('"$TP" "$(u "/dev/${TP}2")" "$TP" "$(u "/dev/${TP}1")")"\'', QTEXT)
 
     def test_runs_the_bootstrap_and_wants_its_line(self):
         self.assertIn("bash $P/lmde-bootstrap.sh $SERIAL $P/$(basename \"$ISO\") $KD $HOST", QTEXT)
@@ -457,6 +460,390 @@ class Rehearsal(unittest.TestCase):
         self.assertIn("PORT=${4:-3059}\n", QTEXT)
         others = [f.name for f in (TESTVM / "realworld").glob("*-qemu.*") if f != QEMU and re.search(r"\b3059\b", f.read_text())]
         self.assertEqual(others, [])
+
+
+def exe(path, text):
+    Path(path).write_text(text)
+    os.chmod(path, 0o755)
+
+
+class Guest(unittest.TestCase):
+    """The lmde7 test guest: the rehearsal's LMDE_GUEST mode (a virtio disk of
+    the rehearsal's size, vm-run --no-secure-boot's firmware, the first boot of
+    the disk alone, a setup script in bs1-adopt's place), and make-lmde.sh
+    around it: the setup script, the check boot's checks, a whole build with
+    stand-ins for the rehearsal and the VM.  lmde-bootstrap.sh has no guest
+    case."""
+
+    NAME = "lmde7"
+    HEAD = re.compile(r"^SERIAL=BKOLMDETEST.*?^fi\n", re.M | re.S)
+    KARGS = "console=tty0 console=ttyS0,115200n8 plymouth.enable=0"
+    PASSPHRASE = "abcdefghij0123456789wxyz"
+    CMDLINE = (f"BOOT_IMAGE=/vmlinuz-6.12.48+deb13-amd64 root=/dev/mapper/lvmlmde-root ro cryptdevice=UUID={UUID}:lvmlmde "
+               "root=/dev/mapper/lvmlmde-root resume=/dev/mapper/lvmlmde-swap quiet splash")
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="lmde-guest-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+        self.make = MAKE.read_text()
+
+    def bash(self, script, stdin=None, **env):
+        r = subprocess.run([BASH, "-c", "set -euo pipefail\n" + script], capture_output=True, text=True, timeout=60, input=stdin,
+                           env={"PATH": f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C", "HOME": str(self.t), **env})
+        return r.returncode, r.stdout, r.stderr
+
+    def vm(self, args, guest=""):
+        """What the rehearsal's head sets, and vm ARGS' QEMU command line."""
+        log = self.t / "qemu-argv"
+        exe(self.bin / "qemu-system-x86_64", f"#!/bin/sh\nprintf '%s\\n' \"$@\" >{log}\n")
+        (self.t / "setup.sh").write_text("true\n")
+        env = {"LMDE_GUEST": guest, "LMDE_GUEST_SETUP": str(self.t / "setup.sh")} if guest else {}
+        rc, out, err = self.bash(f"python3() {{ :; }}\nW={self.t} OVMF=/o PORT=3059 INTERNAL=/i.qcow2 BIG=mybig512\n{self.HEAD.search(QTEXT).group(0)}"
+                                 + function("vm", QTEXT) + f'vm {args}\nwait\necho "$HOST $TDEV $TP $SIZE"\n', **env)
+        self.assertEqual(rc, 0, err)
+        return out.strip(), log.read_text().splitlines()
+
+    def test_the_rehearsal_is_unchanged(self):
+        names, argv = self.vm("lmde drive")
+        self.assertEqual(names, "lmdetest nvme0n1 nvme0n1p 40G")
+        for want in ("nvme,drive=internal,serial=BKOLMDETEST", "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512", "q35,smm=on",
+                     "driver=cfi.pflash01,property=secure,value=on", "if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.secboot.fd"):
+            self.assertIn(want, argv)
+        self.assertEqual(re.findall(r"^GUEST=.*", QTEXT, re.M), ["GUEST=${LMDE_GUEST:-}           # a guest's install (above)"])
+
+    def test_the_guests_hardware(self):
+        names, argv = self.vm("rescue rescue", self.NAME)
+        self.assertEqual(names, "lmde7 vda vda 40G")
+        self.assertIn("usb-storage,bus=usb.0,drive=stick,bootindex=1", argv)
+        # The first boot: the disk alone.
+        names, argv = self.vm("lmde", self.NAME)
+        self.assertEqual([a for a in argv if re.match(r"(virtio-blk-pci|nvme|usb-storage),", a)], ["virtio-blk-pci,drive=internal,serial=BKOLMDETEST"])
+        self.assertEqual([a for a in argv if a.startswith("q35")], ["q35"])
+        self.assertIn("if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.fd", argv)
+        self.assertIn(f"if=pflash,format=raw,unit=1,file={self.t}/vars.fd", argv)
+        self.assertFalse([a for a in argv if "secboot" in a or "property=secure" in a or "bootindex" in a], argv)
+        # One store from the rescue boot on: grub-install's entry is in it.
+        self.assertEqual(QTEXT.count('cp "$OVMF/OVMF_VARS_4M.fd"'), 1)
+
+    def test_no_partition_is_named_by_hand(self):
+        code = "\n".join(x for x in QTEXT.splitlines() if not x.lstrip().startswith("#"))
+        self.assertEqual(re.findall(r"nvme0n1\w*|\bvda\w*", code), ["nvme0n1", "nvme0n1p", "vda", "vda"])
+        # Each command that names one in single quotes is given TP.
+        for quoted in re.findall(r"on root ('[^']*\$\{?TP\b[^']*')", code):
+            self.fail(quoted)
+
+    def test_needs_its_setup_script(self):
+        (self.t / "empty").write_text("")
+        for setup in ("", f"LMDE_GUEST_SETUP={self.t}/none", f"LMDE_GUEST_SETUP={self.t}/empty"):
+            rc, out, err = self.bash(f"LMDE_GUEST={self.NAME}\n{setup}\n{self.HEAD.search(QTEXT).group(0)}echo went on")
+            self.assertEqual((rc, out), (2, ""), setup)
+            self.assertIn("LMDE_GUEST needs LMDE_GUEST_SETUP", err)
+
+    def test_stops_before_adopt_and_the_later_boots(self):
+        setup = QTEXT.index("ON_TIMEOUT=1800 on root 'bash -s' <\"$LMDE_GUEST_SETUP\"")
+        stop = QTEXT.index("    echo INSTALLED\n    exit 0\nfi\n")
+        self.assertLess(QTEXT.index("        vm lmde\n"), setup)
+        self.assertLess(setup, stop)
+        self.assertLess(stop, QTEXT.index("vm lmde-drive drive"))
+        self.assertLess(stop, QTEXT.index("vm lmde-nodrive\n"))
+        self.assertIn("        else\n            echo \"== lmde: BackShot1's bs1-adopt, twice\"\n            adopt lmde\n", QTEXT[setup:stop])
+        self.assertEqual(len(re.findall(r"^\s*adopt lmde$", QTEXT, re.M)), 1)
+        self.assertIn('check "the guest powered off by itself" test "$OFF" = yes', QTEXT[setup:stop])
+        for word in ("GUEST", "ttyS0", "plymouth.enable"):
+            self.assertNotIn(word, TEXT)
+
+    def constants(self):
+        return "".join(re.search(rf"^{n}=.*\n", self.make, re.M).group(0) for n in ("USERNAME", "KARGS"))
+
+    def heredoc_function(self, name):
+        """A function of make-lmde.sh whose heredoc has functions of its own."""
+        return re.search(rf"^{name}\(\) {{\n.*?^SH\n}}\n", self.make, re.M | re.S).group(0)
+
+    def test_setup_script(self):
+        rc, s, err = self.bash(self.constants() + self.heredoc_function("setup_script") + "setup_script '$6$salt$h4sh/x.y'")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(s.startswith("HASH=") and "set -euo pipefail\n" in s)
+        # As little as that: the desktop, Plymouth, the initramfs and the installer's GRUB files stay.
+        for word in ("update-initramfs", "apt", "systemctl", "lightdm", "grub-install", "sed -i"):
+            self.assertNotIn(word, s)
+        d, cfg, grub = self.t / "grub.d", self.t / "grub.cfg", self.t / "grub"
+        d.mkdir()
+        grub.write_text('GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX_DEFAULT="quiet"\nGRUB_CMDLINE_LINUX=""\n')
+        mint = '#! /bin/sh\nset -e\n\nGRUB_DISTRIBUTOR="Debian"\nGRUB_CMDLINE_LINUX_DEFAULT="quiet splash"\n'
+        (d / "50_lmde.cfg").write_text(mint)
+        (d / "61_live-installer.cfg").write_text(f'#! /bin/sh\nset -e\n\nGRUB_CMDLINE_LINUX="cryptdevice=UUID={UUID}:lvmlmde"\n')
+        installed = {f.name: f.read_text() for f in d.iterdir()}
+        password = self.t / "tester-password"
+        password.write_text("x\n")
+        for f in ("id", "hostname"):
+            exe(self.bin / f, "#!/bin/sh\nexit 0\n")
+        # It reads its input, as the real one: else printf's SIGPIPE, under pipefail, ends the script (141).
+        exe(self.bin / "chpasswd", f"#!/bin/sh\necho \"$*\" >{self.t}/chpasswd.args\ncat >{self.t}/chpasswd.in\n")
+        # Debian's title, as update-grub writes it, and another system's entry if there is one.
+        exe(self.bin / "update-grub", f"#!/bin/bash\n. {grub}; for x in {d}/*.cfg; do . $x; done\n"
+                                      f"{{ echo \"menuentry 'Debian GNU/Linux' {{\"; echo \"  linux /vmlinuz ro $GRUB_CMDLINE_LINUX $GRUB_CMDLINE_LINUX_DEFAULT\"; cat {self.t}/more; }} >{cfg}\n")
+        exe(self.t / "adjust", f"#!/bin/sh\nsed \"s|Debian GNU/Linux|LMDE 7 Gigi|\" {cfg} >{cfg}.new && mv {cfg}.new {cfg}\n")
+        (self.t / "more").write_text("")
+        body = s
+        for old, new in (("/etc/default/grub.d", d), ("/etc/default/grub;", f"{grub};"), ("/etc/default/grub $d", f"{grub} $d"), ("/boot/grub/grub.cfg", cfg),
+                         ("/root/tester-password", password), ("/usr/share/debian-system-adjustments/systemd/adjust-grub-title", self.t / "adjust")):
+            self.assertIn(old, body)
+            body = body.replace(old, str(new))
+        farm = d / "99-bko-test-guest.cfg"
+        for _ in range(2):      # a second run changes nothing
+            rc, out, err = self.bash(body)
+            self.assertEqual(rc, 0, out + err)
+            self.assertNotIn("$6$salt", out + err)
+            self.assertEqual(farm.read_text().splitlines()[1:], [f'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash {self.KARGS}"'])
+        self.assertEqual({f.name: f.read_text() for f in d.iterdir() if f != farm}, installed)
+        self.assertIn(f"lvmlmde quiet splash {self.KARGS}\n", cfg.read_text())
+        self.assertFalse(password.exists())
+        self.assertEqual((self.t / "chpasswd.in").read_text(), "root:$6$salt$h4sh/x.y\ntester:$6$salt$h4sh/x.y\n")
+        self.assertEqual((self.t / "chpasswd.args").read_text(), "-e\n")
+        # What the installer didn't leave is refused.
+        (self.t / "more").write_text("menuentry 'Windows (on /dev/vdb1)' {\n")
+        rc, out, err = self.bash(body)
+        self.assertEqual((rc, "names another system" in out), (1, True), out)
+        (self.t / "more").write_text("")
+        (d / "50_lmde.cfg").write_text(mint.replace("quiet splash", "quiet"))
+        rc, out, err = self.bash(body)
+        self.assertEqual((rc, "not the installer's" in out), (1, True), out)
+        (d / "50_lmde.cfg").write_text(mint)
+        exe(self.t / "adjust", "#!/bin/sh\n")
+        rc, out, err = self.bash(body)
+        self.assertEqual((rc, "hasn't the title" in out), (1, True), out)
+
+    def test_console_boot_types_at_cryptroots_prompt(self):
+        """The prompt is cryptsetup-initramfs's own; console-boot.py's PROMPT
+        takes it as it is, and the builder counts it."""
+        cb = (TESTVM / "console-boot.py").read_text()
+        prompt = re.compile(eval(re.search(r'^PROMPT = re\.compile\((rb".*")\)$', cb, re.M).group(1)))
+        self.assertTrue(prompt.search(b"Begin: Running /scripts/local-top ... \nPlease unlock disk lvmlmde: "))
+        self.assertIn("grep -aoE 'Please unlock disk lvmlmde' check-boot-serial.log", self.make)
+        kargs = re.search(r'^KARGS="(.*)"$', self.make, re.M).group(1)
+        self.assertEqual(kargs, self.KARGS)
+        self.assertEqual([k for k in kargs.split() if k.startswith("console=")][-1], "console=ttyS0,115200n8")
+
+    def check_boot(self, **change):
+        """The check boot's script, run here on a fake guest with CHANGE: its
+        exit status and its lines."""
+        g = {"cmdline": f"{self.CMDLINE} {self.KARGS}\n", "crypttab": f"# <target name>\nlvmlmde   UUID={UUID}   none   luks,discard,tries=3\n",
+             "os-release": 'ID=linuxmint\nID_LIKE=debian\nVERSION_ID="7"\n', "hostname": self.NAME, "state": "running", "failed": "", "version": 2,
+             "root_on": "/dev/mapper/lvmlmde-root ext4", "boot": "/dev/vda2 ext4", "pv": "/dev/mapper/lvmlmde lvmlmde", "lv": "root\\n  swap",
+             "swap": "/dev/dm-2", "ps": ["systemd", "lightdm"], "lightdm": 0, "current": "0002", "root": "$6$a$b", "tester": "$6$a$b",
+             "ssh": 0, "password": False, "adopted": False}
+        g.update(change)
+        t = self.t / "guest"
+        shutil.rmtree(t, True)
+        t.mkdir()
+        for f in ("cmdline", "crypttab", "os-release"):
+            (t / f).write_text(g[f])
+        (t / "fstab").write_text("")
+        for f, on in (("tester-password", g["password"]), ("backshot1", g["adopted"])):
+            if on:
+                (t / f).write_text("x\n")
+        efi = ("BootCurrent: %s\\nBootOrder: 0002,0000\\nBoot0000* UiApp\\tFvVol(x)\\n"
+               "Boot0002* debian\\tHD(1,GPT,5,0x1000,0x8f000)/\\\\EFI\\\\debian\\\\shimx64.efi\\n" % g["current"])
+        for name, text in {
+                "hostname": f"echo {g['hostname']}", "efibootmgr": f"printf '{efi}'", "uname": "echo 6.12.48+deb13-amd64",
+                "systemctl": f"case \"$1 $2 $3\" in\n'is-system-running --wait ') echo {g['state']} ;;\n'--failed '*) echo '{g['failed']}' ;;\n"
+                             f"'is-active -q lightdm.service') exit {g['lightdm']} ;;\n'is-enabled -q ssh.service') exit {g['ssh']} ;;\n*) exit 9 ;;\nesac",
+                "ps": "printf '%s\\n' " + " ".join(g["ps"]), "swapon": f"[ $# = 1 ] || echo {g['swap']}",
+                "readlink": 'case $2 in /dev/mapper/lvmlmde-swap) echo /dev/dm-2 ;; *) echo "$2" ;; esac',
+                "lsblk": ":", "find": ":", "df": ":", "vgs": ":", "pvs": f"[ $# = 0 ] || echo '  {g['pv']}'", "lvs": f"[ \"$1\" = --units ] || printf '  {g['lv']}\\n'",
+                "findmnt": f"case \"$2 $3\" in\n'SOURCE,FSTYPE /') echo '{g['root_on']}' ;;\n'SOURCE,FSTYPE /boot') echo '{g['boot']}' ;;\n"
+                           "'SOURCE,FSTYPE /boot/efi') echo /dev/vda1 vfat ;;\nesac",
+                "cryptsetup": f"case \"$1 $2\" in\n'luksUUID /dev/vda3') echo {UUID} ;;\n"
+                              f"'luksDump /dev/vda3') printf 'LUKS header information\\nVersion:       \\t{g['version']}\\n' ;;\nesac",
+                "getent": f"case \"$3$2\" in\nroot) echo 'root:{g['root']}:20000::::::' ;;\ntester) echo 'tester:{g['tester']}:20000::::::' ;;\nesac"}.items():
+            exe(self.bin / name, f"#!/bin/sh\n{text}\n")
+        rc, s, err = self.bash(f"name={self.NAME}\n{self.constants()}{self.heredoc_function('check_script')}check_script")
+        self.assertEqual(rc, 0, err)
+        for old, new in (("/proc/cmdline", "cmdline"), ("/etc/crypttab", "crypttab"), ("/etc/fstab", "fstab"), ("/etc/os-release", "os-release"),
+                         ("/root/tester-password", "tester-password"), ("/etc/backshot1", "backshot1"), ("/usr/local/lib/backshot1", "none")):
+            self.assertIn(old, s)
+            s = re.sub(rf"(?<!\w){re.escape(old)}", str(t / new), s)
+        r = subprocess.run([BASH, "-s"], input=s, capture_output=True, text=True, timeout=60,
+                           env={"PATH": f"{self.bin}:/usr/bin:/bin", "LC_ALL": "C"})
+        self.assertEqual(r.stderr, "")
+        return r.returncode, r.stdout.splitlines()
+
+    def test_check_boot(self):
+        rc, lines = self.check_boot()
+        self.assertEqual((rc, [x for x in lines if x.startswith("FAIL")]), (0, []))
+        self.assertEqual(len([x for x in lines if x.startswith("ok    ")]), 12)
+        self.assertIn("ok    the firmware booted \\EFI\\debian\\shimx64.efi", lines)
+
+    def test_check_boot_fails_one_by_one(self):
+        for change, what in (
+                ({"state": "degraded"}, "the boot finished"), ({"failed": "x.service loaded failed failed x"}, "the boot finished"),
+                ({"hostname": "lmdetest"}, "hostname"), ({"os-release": 'ID=linuxmint\nID_LIKE="ubuntu debian"\nVERSION_ID="7"\n'}, "os-release"),
+                ({"cmdline": f"{self.CMDLINE} {self.KARGS}\n".replace(" plymouth.enable=0", "")}, "the command line"),
+                ({"cmdline": f"{self.CMDLINE} {self.KARGS}\n".replace("resume=/dev/mapper/lvmlmde-swap ", "")}, "the command line"),
+                ({"root_on": "/dev/vda3 ext4"}, "/ is ext4"), ({"boot": "/dev/vda1 vfat"}, "/ is ext4"),
+                ({"version": 1}, "vda3 is LUKS2"), ({"pv": "/dev/vda3 lvmlmde"}, "vda3 is LUKS2"), ({"lv": "root"}, "vda3 is LUKS2"),
+                ({"swap": "/dev/zram0"}, "the swap volume"),
+                ({"crypttab": f"lvmlmde\tUUID={UUID}\tnone\tluks,discard,tries=3,keyscript=/x\n"}, "crypttab"),
+                ({"lightdm": 3}, "LightDM"), ({"ps": ["lightdm", "plymouthd"]}, "LightDM"), ({"current": "0000"}, "the firmware booted"),
+                ({"ssh": 1}, "sshd is enabled"), ({"tester": "$6$a$c"}, "sshd is enabled"), ({"root": "!", "tester": "!"}, "sshd is enabled"),
+                ({"password": True}, "no /root"), ({"adopted": True}, "no /root")):
+            with self.subTest(change=change):
+                rc, lines = self.check_boot(**change)
+                failed = [x[6:] for x in lines if x.startswith("FAIL")]
+                self.assertEqual((rc, len(failed)), (1, 1), failed)
+                # (The path of /root/tester-password is the fake one's here.)
+                self.assertTrue(failed[0].startswith(what.split("/root")[0]), failed)
+
+    # A stand-in for the rehearsal's guest mode, one for vm-run (the serial
+    # console asks as cryptroot does, and SSH answers once the passphrase
+    # came), and one for ssh.
+    REHEARSAL = r"""#!/bin/bash
+set -eu
+[ "$LMDE_GUEST" = lmde7 ] && [ -s "$LMDE_GUEST_SETUP" ] && [ $# = 4 ]
+mkdir -p "$3/keys"
+printf '%s' "$KEY" >"$3/keys/disk-passphrase"; echo k >"$3/keys/id_ed25519"; echo p >"$3/keys/id_ed25519.pub"
+echo vars >"$3/vars.fd"
+for f in bootstrap console-rescue console-lmde guest-setup; do echo "$f" >"$3/$f.log"; done
+echo disk >"$DISK_DIR/internal.qcow2"
+[ "$MODE" != install ] || { echo "FAILED: x"; exit 1; }
+echo INSTALLED
+"""
+    VM_RUN = r"""#!/usr/bin/env python3
+import os, select, sys, time
+t, mode, key = os.environ["T"], os.environ["MODE"], os.environ["KEY"].encode()
+open(t + "/vm-run.args", "w").write(" ".join(sys.argv[1:]))
+def ask(prompt, wait=20):
+    os.write(1, prompt)
+    got = b""
+    while not got.endswith(b"\r"):
+        if not select.select([0], [], [], wait)[0]:
+            sys.exit("nothing is typed")
+        got += os.read(0, 1)
+    assert got[:-1] == key, got
+if mode == "words":
+    ask(b"\nThe passphrase of lvmlmde, please: ", 1)
+if mode == "grub":
+    ask(b"Enter passphrase for hd0,gpt2 (x): ")
+if mode != "silent":
+    ask(b"\nPlease unlock disk lvmlmde: ")
+if mode == "leak":
+    os.write(1, key + b"\n")
+if mode != "nologin":
+    os.write(1, b"\nlmde7 login: ")
+open(t + "/up", "w").close()
+end = time.time() + 60
+while not os.path.exists(t + "/off") and time.time() < end:
+    time.sleep(0.05)
+"""
+    SSH = r"""#!/bin/sh
+for a; do cmd=$a; done
+[ -e "$T/up" ] || exit 255
+case $cmd in
+true) ;;
+"bash -s") cat >"$T/check-script"; echo "ok    all"; [ "$MODE" != check ] || { echo "FAIL  one"; exit 1; } ;;
+"sync; systemctl poweroff") : >"$T/off" ;;
+*) exit 9 ;;
+esac
+"""
+
+    def build(self, mode="good"):
+        """make-lmde.sh with MODE's stand-ins, in a new WORK_DIR: its exit
+        status, its output and that directory."""
+        t = self.t / f"build-{mode}"
+        tv, fakes, tmp = t / "testvm", t / "bin", t / "tmp"
+        for d in (tv / "realworld", fakes, tmp):
+            d.mkdir(parents=True)
+        shutil.copy(MAKE, tv / "make-lmde.sh")
+        # The real one, its waits scaled down (as test_console_boot.py's).
+        boot = (TESTVM / "console-boot.py").read_text()
+        for name, short in (("GUARD_S", "1"), ("SETTLE_S", "0.2")):
+            boot, n = re.subn(rf"(?m)^{name} = \d+", f"{name} = {short}", boot)
+            self.assertEqual(n, 1, name)
+        exe(tv / "console-boot.py", boot)
+        exe(tv / "realworld/lmde-bootstrap-qemu.sh", self.REHEARSAL)
+        exe(tv / "vm-run", self.VM_RUN)
+        exe(tv / "add-ssh-key.sh", "#!/bin/sh\n")
+        exe(fakes / "ssh", self.SSH)
+        exe(fakes / "sleep", f"#!/bin/sh\nexec {shutil.which('sleep')} 0.05\n")
+        exe(fakes / "qemu-img", f"#!/bin/sh\necho \"$@\" >>{t}/qemu-img.args\n")
+        exe(fakes / "virt-fw-vars", "#!/bin/sh\necho 'Boot0002 : attr=1 title=\"debian\" devpath=Partition(1,x)/FilePath(x)'\n")
+        for f in ("qemu-system-x86_64", "mkfs.xfs", "sfdisk", "ssh-keygen"):
+            exe(fakes / f, "#!/bin/sh\n")
+        if not shutil.which("setsid"):
+            exe(fakes / "setsid", '#!/bin/sh\nexec "$@"\n')
+        for f in ("lmde-7-cinnamon-64bit.iso", "rescue.img"):
+            (t / f).write_text("x")
+        r = self.run_make(t, {"TMPDIR": str(tmp), "T": str(t), "MODE": mode, "KEY": self.PASSPHRASE})
+        self.assertEqual(list(tmp.iterdir()), [], "the scratch is left")
+        self.assertNotIn(self.PASSPHRASE, r.stdout + r.stderr)
+        return r.returncode, r.stdout + r.stderr, t / "w"
+
+    def run_make(self, t, env):
+        return subprocess.run([BASH, str(t / "testvm/make-lmde.sh"), self.NAME, str(t / "lmde-7-cinnamon-64bit.iso"), str(t / "rescue.img"), str(t / "w")],
+                              capture_output=True, text=True, timeout=120,
+                              env={**os.environ, "PATH": f"{t}/bin{os.pathsep}{os.environ['PATH']}", "ADD_SSH_KEY": str(t / "testvm/add-ssh-key.sh"), **env})
+
+    @unittest.skipUnless(shutil.which("timeout"), "no timeout(1) here")
+    def test_a_build(self):
+        rc, out, w = self.build()
+        self.assertEqual(rc, 0, out)
+        self.assertIn('snapshot "fresh-install"', out.splitlines()[-1])
+        self.assertIn("ok    the initramfs asked for the passphrase on the serial port", out)
+        self.assertEqual(sorted(p.name for p in w.iterdir()), [
+            "bootstrap.log", "check-boot-serial.log", "check-boot.txt", "console-passphrase", "first-boot-serial.log", "guest-setup.log", "id_ed25519",
+            "id_ed25519.pub", "install-serial.log", "install.log", "lmde7.qcow2", "root-password", "uefi-vars.fd", "vm-run-options"])
+        # What ht1.sh reads, as it reads it; the secrets are the owner's only.
+        self.assertEqual((w / "console-passphrase").read_text(), self.PASSPHRASE)
+        for f in ("console-passphrase", "id_ed25519", "root-password"):
+            self.assertEqual((w / f).stat().st_mode & 0o777, 0o600, f)
+        options = "--uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOLMDETEST --memory 4096"
+        self.assertEqual((w / "vm-run-options").read_text(), options + "\n")
+        self.assertEqual((w.parent / "vm-run.args").read_text(), f"{options} --snapshot lmde7.qcow2")
+        self.assertEqual((w.parent / "qemu-img.args").read_text(), "snapshot -c fresh-install lmde7.qcow2\n")
+        self.assertIn("checks </dev/null 2>&1; exit $fail\n", (w.parent / "check-script").read_text())
+        # A built guest is never overwritten.
+        before = {p.name: p.read_bytes() for p in w.iterdir()}
+        r = self.run_make(w.parent, {})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("already exists; move it away", r.stderr)
+        self.assertEqual({p.name: p.read_bytes() for p in w.iterdir()}, before)
+
+    @unittest.skipUnless(shutil.which("timeout"), "no timeout(1) here")
+    def test_builds_that_fail(self):
+        for mode, why in (("install", "the install failed (exit 1)"), ("check", "the check boot isn't right"),
+                          ("words", "the guest never answered on SSH"), ("silent", "prompt never showed on the serial console"),
+                          ("grub", "GRUB asked for a passphrase"), ("nologin", "no login prompt on ttyS0"),
+                          ("leak", "the passphrase is in ./check-boot-serial.log")):
+            with self.subTest(mode=mode):
+                rc, out, w = self.build(mode)
+                self.assertEqual(rc, 1, out)
+                self.assertIn(why, out)
+                self.assertFalse((w.parent / "qemu-img.args").exists(), "a snapshot of a guest that isn't right")
+                kept = [p for p in w.iterdir() if p.name.startswith("failed-")]
+                self.assertEqual(len(kept), 1)
+                # The keys, while the disk has no other copy of them.
+                if mode == "install":
+                    self.assertEqual((kept[0] / "disk-passphrase").stat().st_mode & 0o777, 0o600)
+                    self.assertTrue((kept[0] / "vars.fd").exists())
+                else:
+                    self.assertEqual([p.name for p in kept[0].iterdir()], ["vm-run.log"])
+
+    def test_refusals(self):
+        self.assertTrue(os.access(MAKE, os.X_OK))
+        iso = self.t / "lmde-6-cinnamon-64bit.iso"
+        iso.write_text("x")
+        for args, why in (([self.NAME], "usage:"), (["lmde", "/x", "/y", "/z"], "NAME is lmde7"),
+                          ([self.NAME, "/nonexistent.iso", "/y", "/z"], "no such ISO"), ([self.NAME, str(iso), "/y", "/z"], "the ISO should be")):
+            r = subprocess.run([BASH, str(MAKE), *args], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(why, r.stderr)
+
+    @unittest.skipUnless(shutil.which("shellcheck"), "no shellcheck here")
+    def test_shellcheck(self):
+        r = subprocess.run(["shellcheck", "-S", "warning", str(MAKE), str(QEMU), str(SCRIPT)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout)
 
 
 if __name__ == "__main__":

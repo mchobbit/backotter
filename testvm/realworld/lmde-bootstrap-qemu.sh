@@ -81,6 +81,19 @@
 # ../../stick's.  PORT defaults to 3059, which no other bootstrap rehearsal
 # uses; vm() stops if it is taken.
 #
+# LMDE_GUEST=NAME, for testvm/make-lmde.sh (a rehearsal never sets it),
+# installs the test guest NAME: the rescue boot as above, its checks made,
+# with the host name NAME, a virtio disk (vda, the farm's bus; the same size
+# and serial) and OVMF without Secure Boot (vm-run --no-secure-boot's
+# firmware, on the same variable store); then the lmde boot alone (the disk
+# only, from NVRAM, the passphrase typed), its checks made, and, in
+# bs1-adopt's place, the script LMDE_GUEST_SETUP=FILE run as root on it
+# (bash -s, its output in WORK_DIR/guest-setup.log), which makes the later
+# boots ask for the passphrase on the serial console.  No drive or nodrive
+# boot.  Prints INSTALLED in PASS's place; WORK_DIR/keys (id_ed25519,
+# disk-passphrase), WORK_DIR/vars.fd and DISK_DIR/internal.qcow2 are then the
+# guest's.
+#
 # Prints PASS and exits 0 if all of that held.
 
 # shellcheck disable=SC2016,SC2029  # strings expanded on the guest, by design
@@ -92,7 +105,13 @@ PORT=${4:-3059}
 HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKOLMDETEST HOST=lmdetest
-TDEV=nvme0n1 SIZE=40G           # the target disk
+GUEST=${LMDE_GUEST:-}           # a guest's install (above)
+TDEV=nvme0n1 TP=nvme0n1p SIZE=40G   # the target disk, its partitions' names without the number
+if [[ -n $GUEST ]]; then
+    [[ -n ${LMDE_GUEST_SETUP:-} && -s $LMDE_GUEST_SETUP ]] ||
+        { echo "lmde-bootstrap-qemu: LMDE_GUEST needs LMDE_GUEST_SETUP, the guest's setup script" >&2; exit 2; }
+    HOST=$GUEST TDEV=vda TP=vda
+fi
 MAP=lvmlmde                     # the LUKS mapping, and the volume group in it
 ROOTDEV=/dev/mapper/lvmlmde-root
 BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the A100's was
@@ -163,13 +182,19 @@ on() { local who=$1; shift; timeout --foreground "${ON_TIMEOUT:-900}" ssh "${OPT
 put() { ON_TIMEOUT=3600 on backotter "sudo -n sh -c 'umask 077 && mkdir -p \"\$(dirname $2)\" && cat >$2 && chmod $3 $2'" <"$1"; }
 
 qemu_pid=
+OFF=
 vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
     local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
     local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
-    # Secure Boot's firmware with an empty store (off, but supported).
+    # Secure Boot's firmware with an empty store (off, but supported); a
+    # guest's: vm-run --no-secure-boot's.
     # shellcheck disable=SC2054  # QEMU's own commas
     local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
               -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")
+    if [[ -n $GUEST ]]; then
+        d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "virtio-blk-pci,drive=internal,serial=$SERIAL")
+        fw=(-machine q35 -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd")
+    fi
     case ${2:-} in
     rescue) d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1" "${big[@]}") ;;
     drive) d+=("${big[@]}") ;;
@@ -198,9 +223,11 @@ wait_ssh() {     # wait_ssh USER SECONDS
     done
     return 1
 }
-vm_off() {      # vm_off USER CMD: CMD powers it off; then waits, and kills only this QEMU
+vm_off() {      # vm_off USER CMD: CMD powers it off; then waits, and kills only this QEMU (OFF: whether it went off by itself)
     ON_TIMEOUT=60 on "$1" "$2" >/dev/null 2>&1 || true
     for _ in $(seq 120); do kill -0 "$qemu_pid" 2>/dev/null || break; sleep 1; done
+    OFF=yes
+    ! kill -0 "$qemu_pid" 2>/dev/null || OFF=no
     vm_kill
 }
 # vm_kill: this QEMU surely gone (TERM, then KILL) and reaped, its typer and
@@ -406,18 +433,23 @@ booted() {
 
 if ((${#fails[@]} == 0)); then
     t0=$SECONDS
-    echo "== lmde: the disk and $BIG, from NVRAM, the passphrase typed"
-    vm lmde drive
+    if [[ -n $GUEST ]]; then
+        echo "== lmde: the guest's disk alone, from NVRAM, the passphrase typed"
+        vm lmde
+    else
+        echo "== lmde: the disk and $BIG, from NVRAM, the passphrase typed"
+        vm lmde drive
+    fi
     typer lmde 30 45 60 80 100 130 160 200 240
     shots lmde 30 60 90 120 180
     if wait_ssh root 500; then
         typer_stop
         echo "  ok    root's SSH, with the fixed host key, $((SECONDS - t0)) s after power-on"
-        uuid=$(on root "cryptsetup luksUUID /dev/${TDEV}p3" || true)
+        uuid=$(on root "cryptsetup luksUUID /dev/${TP}3" || true)
         booted lmde
-        on root 'cat /usr/lib/os-release; hostname; systemctl get-default; systemctl is-enabled ssh.socket ssh.service avahi-daemon.service lightdm.service;
+        on root "TP=$TP; "'cat /usr/lib/os-release; hostname; systemctl get-default; systemctl is-enabled ssh.socket ssh.service avahi-daemon.service lightdm.service;
                  lsblk -o NAME,START,SIZE,FSTYPE,FSVER,LABEL,PARTLABEL,PARTTYPE; cat /etc/fstab /etc/crypttab; ls -la /boot /etc/default/grub.d;
-                 cryptsetup luksDump /dev/nvme0n1p3 | grep -E "^(Version|UUID):|^\s+(cipher|PBKDF|Hash|Key|sector):|^\s+[0-9]+: luks2";
+                 cryptsetup luksDump "/dev/${TP}3" | grep -E "^(Version|UUID):|^\s+(cipher|PBKDF|Hash|Key|sector):|^\s+[0-9]+: luks2";
                  pvs; vgs --units m; lvs --units m; find /boot/efi -type f | sort; grep -h "^GRUB_" /etc/default/grub /etc/default/grub.d/*.cfg;
                  grep -E "^\s*(menuentry|submenu|linux) " /boot/grub/grub.cfg; grep -vE "^\s*(#|$)" /etc/initramfs-tools/modules;
                  cat /etc/sysfs.d/local.conf /sys/power/disk /sys/power/resume /etc/hosts /etc/default/locale /etc/timezone /etc/default/keyboard; ls -l /etc/resolv.conf /etc/mtab;
@@ -428,15 +460,15 @@ if ((${#fails[@]} == 0)); then
         check "sshd (its socket or service) and avahi are enabled" \
             on root '{ systemctl is-enabled -q ssh.socket || systemctl is-enabled -q ssh.service; } && systemctl is-enabled -q avahi-daemon.service'
         check "the ESP: p1, vfat, GPT name \"primary\", the ESP type, 286 MiB at sector 4096, at /boot/efi" \
-            on root 'd=/dev/nvme0n1p1; test "$(findmnt -no SOURCE /boot/efi)" = $d && test "$(findmnt -no FSTYPE /boot/efi)" = vfat &&
-                     test "$(cat /sys/class/block/nvme0n1p1/start)" = 4096 && test "$(cat /sys/class/block/nvme0n1p1/size)" = 585728 &&
+            on root "TP=$TP; "'d=/dev/${TP}1; test "$(findmnt -no SOURCE /boot/efi)" = $d && test "$(findmnt -no FSTYPE /boot/efi)" = vfat &&
+                     test "$(cat /sys/class/block/${TP}1/start)" = 4096 && test "$(cat /sys/class/block/${TP}1/size)" = 585728 &&
                      test "$(lsblk -dno PARTLABEL $d)" = primary && test "$(lsblk -dno PARTTYPE $d)" = c12a7328-f81f-11d2-ba4b-00a0c93ec93b'
         check "/boot: p2, ext4, 977 MiB at sector 591872, GPT name \"primary\"" \
-            on root 'd=/dev/nvme0n1p2; test "$(findmnt -no SOURCE /boot)" = $d && test "$(findmnt -no FSTYPE /boot)" = ext4 &&
-                     test "$(cat /sys/class/block/nvme0n1p2/start)" = 591872 && test "$(cat /sys/class/block/nvme0n1p2/size)" = 2000896 &&
+            on root "TP=$TP; "'d=/dev/${TP}2; test "$(findmnt -no SOURCE /boot)" = $d && test "$(findmnt -no FSTYPE /boot)" = ext4 &&
+                     test "$(cat /sys/class/block/${TP}2/start)" = 591872 && test "$(cat /sys/class/block/${TP}2/size)" = 2000896 &&
                      test "$(lsblk -dno PARTLABEL $d)" = primary'
         check "p3: LUKS2 at sector 2593750 (parted's, not aligned), GPT name \"primary\": aes-xts-plain64, 512-bit key, argon2id, one key slot" \
-            on root "d=/dev/nvme0n1p3; test \"\$(cat /sys/class/block/nvme0n1p3/start)\" = 2593750 &&
+            on root "d=/dev/${TP}3; test \"\$(cat /sys/class/block/${TP}3/start)\" = 2593750 &&
                      test \"\$(lsblk -dno PARTLABEL \$d)\" = primary && test \"\$(lsblk -dno FSTYPE \$d)\" = crypto_LUKS &&
                      x=\$(cryptsetup luksDump \$d) && grep -qE '^Version:\s+2\$' <<<\"\$x\" && grep -qE '^\s+cipher:\s+aes-xts-plain64\$' <<<\"\$x\" &&
                      grep -qE '^\s+Key:\s+512 bits\$' <<<\"\$x\" && grep -qE '^\s+PBKDF:\s+argon2id\$' <<<\"\$x\" &&
@@ -449,8 +481,8 @@ if ((${#fails[@]} == 0)); then
                      test \"\$(blockdev --getsize64 /dev/mapper/lvmlmde-swap)\" = $(( (SWAP_MB + 3) / 4 * 4 * 1048576 ))"
         echo "  note: the volume group: $(on root 'vgs --noheadings --units m -o vg_size,vg_free lvmlmde' | xargs || true) (size, free; about 1024m free is expected: docs/design/lmde.md)"
         check "fstab to the byte as write_fstab writes it (the UUIDs of root, swap, p2 and p1)" \
-            on root 'u() { blkid -s UUID -o value "$1"; }
-                     test "$(cat /etc/fstab)" = "$(printf "#### Static Filesystem Table File\nproc\t/proc\tproc\tdefaults\t0\t0\n# /dev/mapper/lvmlmde-root\nUUID=%s /  ext4 defaults 0 1\n# /dev/mapper/lvmlmde-swap\nUUID=%s none   swap sw 0 0\n# /dev/nvme0n1p2\nUUID=%s /boot  ext4 defaults 0 1\n# /dev/nvme0n1p1\nUUID=%s /boot/efi  vfat defaults 0 1" "$(u /dev/mapper/lvmlmde-root)" "$(u /dev/mapper/lvmlmde-swap)" "$(u /dev/nvme0n1p2)" "$(u /dev/nvme0n1p1)")"'
+            on root "TP=$TP; "'u() { blkid -s UUID -o value "$1"; }
+                     test "$(cat /etc/fstab)" = "$(printf "#### Static Filesystem Table File\nproc\t/proc\tproc\tdefaults\t0\t0\n# /dev/mapper/lvmlmde-root\nUUID=%s /  ext4 defaults 0 1\n# /dev/mapper/lvmlmde-swap\nUUID=%s none   swap sw 0 0\n# /dev/%s2\nUUID=%s /boot  ext4 defaults 0 1\n# /dev/%s1\nUUID=%s /boot/efi  vfat defaults 0 1" "$(u /dev/mapper/lvmlmde-root)" "$(u /dev/mapper/lvmlmde-swap)" "$TP" "$(u "/dev/${TP}2")" "$TP" "$(u "/dev/${TP}1")")"'
         check "crypttab: its only line $MAP   UUID=<UUID>   none   luks,discard,tries=3, after the image's header" \
             on root "test \"\$(grep -cv '^#' /etc/crypttab)\" = 1 && test \"\$(head -n 1 /etc/crypttab)\" = \"\$(printf '# <target name>\t<source device>\t\t<key file>\t<options>')\" &&
                      grep -qx '$MAP   UUID=$uuid   none   luks,discard,tries=3' /etc/crypttab"
@@ -494,16 +526,34 @@ if ((${#fails[@]} == 0)); then
         check "mtab the image's link; no resolv.conf.bk; the build's policy-rc.d gone" \
             on root 'test "$(readlink /etc/mtab)" = ../proc/self/mounts && test ! -e /etc/resolv.conf.bk && test ! -e /usr/sbin/policy-rc.d'
         check "the passphrase is in no file of /etc, /root or /boot" no_leak /etc /root /boot
-        echo "== lmde: BackShot1's bs1-adopt, twice"
-        adopt lmde
-        on root "umount $B" || true
+        if [[ -n $GUEST ]]; then
+            echo "== $GUEST: the guest's setup (guest-setup.log)"
+            if ((${#fails[@]} == 0)); then
+                set +e
+                ON_TIMEOUT=1800 on root 'bash -s' <"$LMDE_GUEST_SETUP" >"$W/guest-setup.log" 2>&1
+                rc=$?
+                set -e
+                check "the guest's setup ran (exit $rc)" test "$rc" = 0
+                check "the passphrase is not in guest-setup.log" sh -c "! grep -qaF -f '$PASS' '$W/guest-setup.log'"
+            fi
+        else
+            echo "== lmde: BackShot1's bs1-adopt, twice"
+            adopt lmde
+            on root "umount $B" || true
+        fi
         vm_off root 'systemctl poweroff'
+        [[ -z $GUEST ]] || check "the guest powered off by itself" test "$OFF" = yes
     else
         typer_stop
         echo "  FAIL  the installed disk never answered on SSH (console-lmde.log, screen-lmde-*.png, typer-lmde.log)"
         fails+=(lmde-boot)
     fi
     vm_kill
+fi
+if [[ -n $GUEST ]]; then
+    if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
+    echo INSTALLED
+    exit 0
 fi
 
 if ((${#fails[@]} == 0)); then

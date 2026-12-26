@@ -6,7 +6,12 @@
 //! size is needed.  It follows the LZMA specification's reference decoder
 //! (the LZMA SDK's LzmaSpec.cpp): a range decoder, the literal, match and
 //! rep coders, and the 12-state machine.  A stream that is corrupt, or
-//! ends before SIZE bytes (without an end marker), is an Err.
+//! ends before SIZE bytes (with an end marker or without one), is an Err.
+//!
+//! The stream is a series of packets.  Each adds to the output either one
+//! byte (a literal) or a copy of earlier output: a match, which names its
+//! distance, or a rep, which reuses one of the last four distances.  A short
+//! rep is one of a single byte, from the latest distance.
 
 // --- The range coder ---------------------------------------------------------
 
@@ -297,13 +302,194 @@ impl LiteralDecoder {
 
 // --- The decoder -------------------------------------------------------------
 
-const NUM_STATES: usize = 12;
+/// What the last packets were, by LZMA's numbers; the probabilities of the
+/// next packet's kind depend on it.  A "copy" is a match or either kind of rep.
+///
+/// - 7, 8, 9: a match, a rep, a short rep, right after a literal
+/// - 10, 11: a match, a rep of either kind, right after another copy
+/// - 4, 5, 6: one literal after state 7 or 10, 8 or 11, 9
+/// - 1, 2, 3: two literals after the same
+/// - 0: three literals or more, or no copy yet
+#[derive(Clone, Copy)]
+struct State(usize);
+
+const STATES: usize = 12;
+
+impl State {
+    fn last_is_literal(self) -> bool {
+        self.0 < 7
+    }
+
+    fn after_literal(self) -> Self {
+        Self(match self.0 {
+            0..=3 => 0,
+            s @ 4..=9 => s - 3,
+            s => s - 6,
+        })
+    }
+
+    fn after_match(self) -> Self {
+        Self(if self.last_is_literal() { 7 } else { 10 })
+    }
+
+    fn after_rep(self) -> Self {
+        Self(if self.last_is_literal() { 8 } else { 11 })
+    }
+
+    fn after_short_rep(self) -> Self {
+        Self(if self.last_is_literal() { 9 } else { 11 })
+    }
+}
+
+/// The output so far, and all that decoding the next packet depends on.
+struct Decoder<'a> {
+    rc: RangeDecoder<'a>,
+    out: Vec<u8>,
+    size: usize,
+    pos_mask: usize,
+    state: State,
+    /// The last four distances, the latest first.  Each is within the output as
+    /// soon as there is any: it is an initial 1, or `new_match` checked it.
+    recent: [usize; 4],
+
+    // The bits that say what the next packet is.
+    is_copy: [[Prob; POS_STATES]; STATES],
+    is_rep: [Prob; STATES],
+    is_not_recent_0: [Prob; STATES],
+    is_not_recent_1: [Prob; STATES],
+    is_not_recent_2: [Prob; STATES],
+    is_long_rep: [[Prob; POS_STATES]; STATES],
+
+    literals: LiteralDecoder,
+    match_lengths: LengthDecoder,
+    rep_lengths: LengthDecoder,
+    distances: DistanceDecoder,
+}
+
+impl<'a> Decoder<'a> {
+    // autorewritten
+    fn new(rc: RangeDecoder<'a>, lc: u32, lp: u32, pb: u32, size: usize) -> Self {
+        Self {
+            rc,
+            out: Vec::with_capacity(size),
+            size,
+            pos_mask: (1 << pb) - 1,
+            state: State(0),
+            recent: [1; 4],
+            is_copy: [[EVEN; POS_STATES]; STATES],
+            is_rep: [EVEN; STATES],
+            is_not_recent_0: [EVEN; STATES],
+            is_not_recent_1: [EVEN; STATES],
+            is_not_recent_2: [EVEN; STATES],
+            is_long_rep: [[EVEN; POS_STATES]; STATES],
+            literals: LiteralDecoder::new(lc, lp),
+            match_lengths: LengthDecoder::new(),
+            rep_lengths: LengthDecoder::new(),
+            distances: DistanceDecoder::new(),
+        }
+    }
+
+    /// Reads one packet and adds what it stands for to the output.
+    // autorewritten
+    fn packet(&mut self) -> Result<(), String> {
+        let state = self.state.0;
+        let pos_state = self.out.len() & self.pos_mask;
+        if self.rc.bit(&mut self.is_copy[state][pos_state])? == 0 {
+            self.literal()
+        } else if self.rc.bit(&mut self.is_rep[state])? == 0 {
+            self.new_match(pos_state)
+        } else {
+            self.rep(pos_state)
+        }
+    }
+
+    // autorewritten
+    fn literal(&mut self) -> Result<(), String> {
+        let match_byte = if self.state.last_is_literal() {
+            None
+        } else {
+            Some(self.out[self.out.len() - self.recent[0]])
+        };
+        let byte = self.literals.decode(&mut self.rc, &self.out, match_byte)?;
+        self.out.push(byte);
+        self.state = self.state.after_literal();
+        Ok(())
+    }
+
+    // autorewritten
+    fn new_match(&mut self, pos_state: usize) -> Result<(), String> {
+        let length = self.match_lengths.decode(&mut self.rc, pos_state)?;
+        let done = self.out.len();
+        let Some(distance) = self.distances.decode(&mut self.rc, length)? else {
+            // The end marker, though bytes are still wanted.
+            return Err(format!(
+                "the LZMA stream ends after {done} of {} bytes",
+                self.size
+            ));
+        };
+        if distance > done {
+            return Err(format!(
+                "a corrupt LZMA stream (a match {distance} back at byte {done})"
+            ));
+        }
+        let [first, second, third, _] = self.recent;
+        self.recent = [distance, first, second, third];
+        self.state = self.state.after_match();
+        self.copy(length);
+        Ok(())
+    }
+
+    // autorewritten
+    fn rep(&mut self, pos_state: usize) -> Result<(), String> {
+        if self.out.is_empty() {
+            return Err("a corrupt LZMA stream (a rep match at the start)".into());
+        }
+        let state = self.state.0;
+        let which = self.which_recent()?;
+        if which == 0 && self.rc.bit(&mut self.is_long_rep[state][pos_state])? == 0 {
+            self.state = self.state.after_short_rep();
+            self.copy(1);
+            return Ok(());
+        }
+        // The distance used moves to the front.
+        self.recent[..=which].rotate_right(1);
+        let length = self.rep_lengths.decode(&mut self.rc, pos_state)?;
+        self.state = self.state.after_rep();
+        self.copy(length);
+        Ok(())
+    }
+
+    /// Which of the recent distances a rep uses.
+    fn which_recent(&mut self) -> Result<usize, String> {
+        let state = self.state.0;
+        if self.rc.bit(&mut self.is_not_recent_0[state])? == 0 {
+            Ok(0)
+        } else if self.rc.bit(&mut self.is_not_recent_1[state])? == 0 {
+            Ok(1)
+        } else {
+            Ok(2 + self.rc.bit(&mut self.is_not_recent_2[state])?)
+        }
+    }
+
+    /// Copies LENGTH bytes, or as many as are still wanted, from the latest
+    /// distance.  A copy may be longer than its distance: it then repeats the
+    /// bytes from START on.  Each run copies those that are there by now, which
+    /// is a whole number of repeats, so the next run goes on from START too.
+    fn copy(&mut self, length: usize) {
+        let start = self.out.len() - self.recent[0];
+        let mut left = length.min(self.size - self.out.len());
+        while left > 0 {
+            let run = left.min(self.out.len() - start);
+            self.out.extend_from_within(start..start + run);
+            left -= run;
+        }
+    }
+}
 
 /// SIZE bytes decoded from the raw LZMA stream B with properties LC, LP and
-/// PB (GRUB's i386-pc core: 3, 0, 2).  An end marker before SIZE bytes, or
-/// past them, ends the output there (Err when short).  SIZE bytes are
-/// reserved up front, so the caller bounds it (`core_prefix` caps it at
-/// `MAX_CORE`, 16 MiB).
+/// PB (GRUB's i386-pc core: 3, 0, 2).  Nothing after them is looked at; an end
+/// marker before them is an Err.  SIZE bytes are reserved up front, so the
+/// caller bounds it (`core_prefix` caps it at `MAX_CORE`, 16 MiB).
 ///
 /// # Errors
 ///
@@ -311,108 +497,18 @@ const NUM_STATES: usize = 12;
 /// doesn't start as a range coder's stream does, when the stream is
 /// corrupt (a match reaching back before the output's start, bad direct
 /// bits), and when it ends before SIZE bytes.
+// autorewritten
 pub fn decode(b: &[u8], lc: u32, lp: u32, pb: u32, size: usize) -> Result<Vec<u8>, String> {
     if lc > 8 || lp > 4 || pb > 4 {
         return Err(format!(
             "LZMA properties lc={lc} lp={lp} pb={pb} out of range"
         ));
     }
-    let mut rc = RangeDecoder::new(b)?;
-    let mut out: Vec<u8> = Vec::with_capacity(size);
-    let mut literals = LiteralDecoder::new(lc, lp);
-    let mut is_match = vec![EVEN; NUM_STATES * POS_STATES];
-    let mut is_rep = [EVEN; NUM_STATES];
-    let mut is_rep_g0 = [EVEN; NUM_STATES];
-    let mut is_rep_g1 = [EVEN; NUM_STATES];
-    let mut is_rep_g2 = [EVEN; NUM_STATES];
-    let mut is_rep0_long = vec![EVEN; NUM_STATES * POS_STATES];
-    let (mut len_dec, mut rep_len_dec) = (LengthDecoder::new(), LengthDecoder::new());
-    let mut distance_dec = DistanceDecoder::new();
-    let (mut rep0, mut rep1, mut rep2, mut rep3) = (0usize, 0usize, 0usize, 0usize);
-    let mut state = 0usize;
-    let pb_mask = (1usize << pb) - 1;
-    while out.len() < size {
-        let pos_state = out.len() & pb_mask;
-        if rc.bit(&mut is_match[state * POS_STATES + pos_state])? == 0 {
-            let match_byte = if state >= 7 {
-                Some(out[out.len() - (rep0 + 1)])
-            } else {
-                None
-            };
-            out.push(literals.decode(&mut rc, &out, match_byte)?);
-            state = if state < 4 {
-                0
-            } else if state < 10 {
-                state - 3
-            } else {
-                state - 6
-            };
-            continue;
-        }
-        let len;
-        if rc.bit(&mut is_rep[state])? != 0 {
-            if out.is_empty() {
-                return Err("a corrupt LZMA stream (a rep match at the start)".into());
-            }
-            if rc.bit(&mut is_rep_g0[state])? == 0 {
-                if rc.bit(&mut is_rep0_long[state * POS_STATES + pos_state])? == 0 {
-                    state = if state < 7 { 9 } else { 11 };
-                    let c = *out
-                        .get(out.len().wrapping_sub(rep0 + 1))
-                        .ok_or("a corrupt LZMA stream (a short rep before the start)")?;
-                    out.push(c);
-                    continue;
-                }
-            } else {
-                let dist;
-                if rc.bit(&mut is_rep_g1[state])? == 0 {
-                    dist = rep1;
-                } else {
-                    if rc.bit(&mut is_rep_g2[state])? == 0 {
-                        dist = rep2;
-                    } else {
-                        dist = rep3;
-                        rep3 = rep2;
-                    }
-                    rep2 = rep1;
-                }
-                rep1 = rep0;
-                rep0 = dist;
-            }
-            len = rep_len_dec.decode(&mut rc, pos_state)?;
-            state = if state < 7 { 8 } else { 11 };
-        } else {
-            rep3 = rep2;
-            rep2 = rep1;
-            rep1 = rep0;
-            len = len_dec.decode(&mut rc, pos_state)?;
-            state = if state < 7 { 7 } else { 10 };
-            let Some(distance) = distance_dec.decode(&mut rc, len)? else {
-                break; // the end marker
-            };
-            rep0 = distance - 1;
-            if rep0 >= out.len() {
-                return Err(format!(
-                    "a corrupt LZMA stream (a match {} back at byte {})",
-                    rep0 + 1,
-                    out.len()
-                ));
-            }
-        }
-        let n = len.min(size - out.len());
-        let from = out.len() - rep0 - 1;
-        for i in 0..n {
-            let c = out[from + i];
-            out.push(c);
-        }
+    let mut decoder = Decoder::new(RangeDecoder::new(b)?, lc, lp, pb, size);
+    while decoder.out.len() < size {
+        decoder.packet()?;
     }
-    if out.len() < size {
-        return Err(format!(
-            "the LZMA stream ends after {} of {size} bytes",
-            out.len()
-        ));
-    }
-    Ok(out)
+    Ok(decoder.out)
 }
 
 // --- Tests -------------------------------------------------------------------

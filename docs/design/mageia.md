@@ -682,7 +682,8 @@ holt/tests/corpus/README.md, testvm/test2/tests/fixtures/guest/README.md.
   /boot is on / and reformat.md allows only ext4 where GRUB reads it.
   F16's own run, mga5r on czerny, was refused the same way.
   `plan+reformat-xfs.txt` is kept as that refusal, as omarchy's are. By
-  that rule only `reformat-ext4` is left (not planned here).
+  that rule only `reformat-ext4` is left, and that is refused too: / is ext4
+  already ("Left for the Mac", 3).
 - **`L-grub` fails the real guest, a judge bug**: "GRUB's default entry isn't
   the first". grub.cfg's `08_fallback_counting` has `set default=1` under "if
   boot_counter is set and boot_success=0", and `l_grub` takes it for the
@@ -746,7 +747,8 @@ On generation `g1f1cec0145d91fe6`, with bko-holt 04bedc01:
   design: GRUB reads /boot from /, and under GRUB `--reformat` makes ext4 only
   (docs/design/reformat.md). So none is registered: no `classes.json` variant,
   no estimate, and `N_HOLT`'s 7 +reformat-TYPE cells stay 7. The corpus keeps
-  `plan+reformat-xfs.txt` as the refusal.
+  `plan+reformat-xfs.txt` as the refusal. `reformat-ext4` is refused as well,
+  since / is ext4 already ("Left for the Mac", 3).
 - The *Check* that ht1's `GV_ENTRY` sees the source's entry and that load
   keeps the ESP's partition GUID is answered by the PASSes: the restored disk
   boots on a copy of the guest's own `uefi-vars.fd`, with no fallback loader,
@@ -852,9 +854,18 @@ FAIL, so the 2026-12-09 PASS is not its current state:
      --nic-slot2 --luks-typed --luks-off`; no record was found), F18b
      (SticTest1, HoltTest1, the golden plan; the ledger has no such rows) and
      its registration in Test2.
-3. **The missing reformat test.** `mageia10` has no `--reformat` cell.
-   `reformat-xfs` is refused by design ("What M5 found"), so only
-   `reformat-ext4` can be tested. It is not in `classes.json` and never ran.
+3. **The missing reformat test.** `mageia10` can't have a `--reformat` cell:
+   `bko-holt` refuses every type for its /, checked on its corpus dump on
+   2026-12-26.
+   - `/=ext4`: "/ is ext4 already". `--reformat` changes a file system's type
+     and keeps its UUID, so ext4 to ext4 is no reformat
+     (docs/design/reformat.md).
+   - `/=xfs` and `/=btrfs`: "GRUB reads /boot from it; under GRUB, --reformat
+     makes ext4 only".
+
+   `mageia10-luks` has a /boot of its own, so `/=xfs` may be allowed there. Its
+   corpus dump will show that. Whether to add `mageia10-luks+reformat-xfs` is
+   open; it would be the only Mageia reformat test.
 4. **The A100 `--luks` panic** (F21). The installed system panicked right after
    systemd's passphrase prompt. The cause is unknown; "What M9 found" has the
    facts. It needs a photo of the panic, or GRUB's recovery entry.
@@ -1159,7 +1170,7 @@ Steps in the same wave can run at the same time. Waves 1 and 2 are Mac-side code
 - User: commit OK.
 
 **F16. Reformat cell (optional, M5).**
-- What: `HT_VARIANT=reformat-xfs HT_REFORMAT=/=xfs`, once. On xfs, `grub2-install` embeds another module, so this tests spec Decision 5's boot stage directly. ext4 would only show a new UUID in `grub.cfg`.
+- What: `HT_VARIANT=reformat-xfs HT_REFORMAT=/=xfs`, once. On xfs, `grub2-install` embeds another module, so this tests spec Decision 5's boot stage directly. ext4 is refused, as / is ext4 already ("Left for the Mac", 3).
 - The cell's golden plan `holt/tests/corpus/mageia10/plan+reformat-xfs.txt` counts as part of the cell (classes.json `variants_why`), so F17 makes it.
 - **Refused by bko-holt by design (run mga5r, czerny): no reformat variant is
   registered.** Its registration would have ridden on F19:
@@ -1704,11 +1715,9 @@ the holttest1d README's row (:42) with a Mageia paragraph, and
   `\EFI\mageia\grubx64.efi`, and the running initrd must be the remade
   `initrd-K.img`: its mtime is after the load, and `lsinitrd` shows its
   modules.
-- **`--reformat` variant (none: "What M5 found"):** `reformat-ext4` (classes.json:61) of
-  `/` only shows the GRUB rebuild for a new UUID; `reformat-xfs` (:62) would
-  show the file-system module too. Either adds a sixth-to-seventh
-  `+reformat-TYPE` cell: `tests/test_plan.py:32` (`N_HOLT = 103`, "6
-  +reformat-TYPE cells") and :1700 (the reformat count of 6) change.
+- **`--reformat` variant: none.** `bko-holt` refuses both: `reformat-ext4` as /
+  is ext4 already, `reformat-xfs` as GRUB reads /boot from / ("What M5
+  found"; "Left for the Mac", 3).
 - Rows in `ram-sizes.tsv` (:113 shape) and in `estimates.tsv`'s holt rows
   (as at :144).
 

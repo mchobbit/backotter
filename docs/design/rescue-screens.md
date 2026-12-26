@@ -1956,7 +1956,8 @@ reverse-video space: the bar is reverse-video spaces in every profile
 - Without `progress` events the bar is a timer only ("running for 21
   min").  A skipped stage shows `[-]` and "nothing to do".
 - `l` shows the log's last 200 lines in a text view; Esc there comes back.
-- `end` with exit 0 goes to Done, once no run is left to start;
+- `end` with exit 0, or with 7 (snapshots missing), goes to Done, once no run
+  is left to start;
   `failed`, or `end` with any other exit, goes to Failure.  If bko-rescue
   restarts, it finds load still running and carries on here; a run it
   only followed goes to Done when it was the restore's last ("10d. A
@@ -2093,6 +2094,14 @@ reverse-video space: the bar is reverse-video spaces in every profile
   "Remove the stick first, or the computer may start from it again", with
   < Restart anyway >.
 - No Back: nothing is left to go back to.
+- `end` with exit 7, or its `snapshots_missing` (btrfs-snapshots.md, "When a
+  snapshot fails"): the title says "lovelace is restored, but not all its
+  snapshots", the warnings name them, and the text says that the system itself
+  is complete, how many weren't restored completely, and that the backup still
+  has them.  One that the backup hasn't got is only a warning.  If something was
+  left of one, < Warnings > says how to get to it.  < Try again > runs the
+  stages that `status` gives; it asks for the backup's password again, as the
+  secrets are gone by then.
 - A dry run's Done ("The dry run of lovelace is done") says "Nothing was
   written: 92 commands would have run, and none did.  Your disks are as
   they were.", then, where the archiver ran read-only (open question 5),
@@ -2545,7 +2554,8 @@ bko-rescue's own, from its `rustic-bko snapshots` and sftp runs:
   │ The system partition can be made smaller to fit.  It is shown as /, and  │
   │ holds the operating system and the home folders.                         │
   │   / will shrink from 465 GB to 445 GB, by 4.3 %.                         │
-  │   Space used on /: 41.7 GB, so it fits with room to spare.               │
+  │   Space used on /: 41.7 GB, so it fits with room to spare, not counting  │
+  │   any snapshots.                                                         │
   │   The other partitions stay as they were.                                │
   │                                                                          │
   │ Or choose another disk.                                                  │
@@ -2598,7 +2608,8 @@ system partition would lose 38.7 %, more than the offer's 10 %, and the
   │ To fit, the system partition (/) would shrink by 38.7 %:                 │
   │   Old size:    465 GB                                                    │
   │   New size:    285 GB                                                    │
-  │   Space used:  41.7 GB at the backup, so it fits with room to spare      │
+  │   Space used:  41.7 GB at the backup, so it fits with room to spare, not │
+  │   counting any snapshots                                                 │
   │ The other partitions stay as they were.                                  │
   │                                                                          │
   │ This stick offers a shrink of up to 10 % with a button.  This is more,   │

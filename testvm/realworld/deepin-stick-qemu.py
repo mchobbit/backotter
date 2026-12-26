@@ -797,7 +797,7 @@ L+=(--key-file "@CRYPT@=@KEY@")
 echo "format=$(grep -v '^#' /run/dsqb/plan.txt | grep -c luksFormat)"
 echo "headerrestore=$(grep -v '^#' /run/dsqb/plan.txt | grep -c luksHeaderRestore)"
 "${L[@]}" --through restore --commit >/run/dsqb/restore.txt 2>&1; rc=$?; echo "restore=$rc"; tail -n 30 /run/dsqb/restore.txt
-if [ $rc -eq 0 ]; then
+if [ $rc -eq 0 ] || [ $rc -eq 7 ]; then      # 7: only btrfs snapshots are missing
     "${L[@]}" --through close --commit >/run/dsqb/close.txt 2>&1; echo "close=$?"; tail -n 30 /run/dsqb/close.txt
     "${L[@]}" --only status >/run/dsqb/status.txt 2>&1; echo "status=$?"; tail -n 5 /run/dsqb/status.txt
 fi

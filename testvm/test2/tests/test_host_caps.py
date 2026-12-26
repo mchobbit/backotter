@@ -337,14 +337,17 @@ class Placement(unittest.TestCase):
         self.assertEqual(sorted(p.cell("holt:pclinuxos-bios").keys), ["chopin"])
 
     def test_own_rescuer_images_in_the_spec(self):
-        """Today's: pclinuxos-bios's alone, in every variant but +img, the guest ht1.sh's RKERN names;
-        it needs the plain rescuer and the debs too (ht1.sh asks for them before RKERN)."""
+        """Today's: pclinuxos-bios's, in every variant but +img, the guest ht1.sh's RKERN names;
+        it needs the plain rescuer and the debs too (ht1.sh asks for them before RKERN).  And
+        openkylin's: a UEFI guest's rescuer anyway, but its LUKS volume's helper VM boots it too, for
+        its kernel's SM4, so a host without it is no fallback to the plain one (openkylin.md)."""
         ctx = plan.Ctx(REPO, hosts=[], options={})
         pl = plan.Planner.__new__(plan.Planner)
         pl.ctx, pl.cls = ctx, ctx.classes
         sf = ctx.specs.get("holt")
         f = lambda n: pl.holt_files(plan.View("holt:" + n, "holt"))
-        self.assertEqual({g: f(g) for g in sf.names() if f(g)}, {"pclinuxos-bios": ["rescuer-uefi.qcow2"]})
+        self.assertEqual({g: f(g) for g in sf.names() if f(g)}, {"openkylin": ["rescuer-uefi.qcow2"], "pclinuxos-bios": ["rescuer-uefi.qcow2"]})
+        self.assertEqual(f("openkylin+img"), [])
         self.assertEqual(f("pclinuxos-bios+reformat-ext4"), ["rescuer-uefi.qcow2"])
         self.assertEqual(f("pclinuxos-bios+img"), [])
         self.assertEqual(pl.holt_files(plan.View("stic:pclinuxos-bios", "stic")), [])

@@ -1,7 +1,6 @@
  BackOtter rescue                                                          Disks
                                                                                 
                                                                                 
-                                                                                
   ┌───────────────────── This disk is a little smaller ──────────────────────┐  
   │                                                                          │  
   │ Old disk 1 (Samsung SSD 870 EVO 500GB) was 500 GB.  The disk you chose,  │  
@@ -11,7 +10,8 @@
   │ made smaller to fit.  It is shown as /, and holds the operating system   │  
   │ and the home folders.                                                    │  
   │   / will shrink from 465 GB to 445 GB, by 4.3 %.                         │  
-  │   Space used on /: 41.7 GB, so it fits with room to spare.               │  
+  │   Space used on /: 41.7 GB, so it fits with room to spare, not counting  │  
+  │ any snapshots.                                                           │  
   │   The other partitions stay as they were.                                │  
   │                                                                          │  
   │ Or choose another disk.                                                  │  
@@ -26,8 +26,8 @@
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
@@ -55,7 +55,6 @@ s 0;40
  BackOtter rescue                                                          Disks
                                                                                 
                                                                                 
-                                                                                
   +--------------------- This disk is a little smaller ----------------------+  
   |                                                                          |  
   | Old disk 1 (Samsung SSD 870 EVO 500GB) was 500 GB.  The disk you chose,  |  
@@ -65,7 +64,8 @@ s 0;40
   | made smaller to fit.  It is shown as /, and holds the operating system   |  
   | and the home folders.                                                    |  
   |   / will shrink from 465 GB to 445 GB, by 4.3 %.                         |  
-  |   Space used on /: 41.7 GB, so it fits with room to spare.               |  
+  |   Space used on /: 41.7 GB, so it fits with room to spare, not counting  |  
+  | any snapshots.                                                           |  
   |   The other partitions stay as they were.                                |  
   |                                                                          |  
   | Or choose another disk.                                                  |  

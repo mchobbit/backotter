@@ -73,7 +73,7 @@ fn is_mounted(ds: &str) -> String {
 }
 
 /// What load runs itself as.
-fn self_exe() -> String {
+pub(super) fn self_exe() -> String {
     std::env::current_exe().map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned())
 }
 

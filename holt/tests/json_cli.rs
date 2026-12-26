@@ -705,7 +705,7 @@ fn no_commit_stops_the_writing_helpers() {
         "write-table",
         "rewrite",
         "fat-set",
-        "clear-restricting-flags",
+        "btrfs-snapshot",
         "log-copy",
         "atimes-back",
     ] {

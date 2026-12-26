@@ -21,9 +21,10 @@
 //!     where the dump is an older one, which doesn't record what hid any
 //!     (`covered::is_older`);
 //!   - of files in a directory that the system itself mounts something on, by
-//!     fstab: such a mount point is empty as a rule (`bare`).  But what was
-//!     mounted by hand over a directory above may have had files at its place.
-//!     Nor of files where the dump saw none (`empty`).
+//!     fstab: such a mount point is empty as a rule (`bare`).  But not where the
+//!     restore doesn't mount that again (`under_notes`); and what was mounted by
+//!     hand over a directory above may have had files at its place.
+//!     Nor of files where the dump saw none (`empty`), nor of a disk's own /run.
 //!
 //! Nor does it look at what the restore leaves out on purpose, whatever is
 //! mounted: scratch directories and the backup tool's own files.
@@ -33,7 +34,10 @@ use super::commands::{Builder, Cmd};
 use super::covered::{as_shown, mounted};
 use super::elsewhere::{in_doubt, over};
 use super::layout::all_devices;
+use super::rawvol::{is_restic, snapshot_path};
 use super::shared::{Plan, let_through_in_order, under_dir};
+use super::shell_quote;
+use super::snapid::is_id;
 use super::unlisted::{Twice, follows_mounts};
 use crate::covered::{self, Hidden, trim};
 use crate::json::{Obj, Value};
@@ -250,8 +254,9 @@ pub(super) struct Only {
     pub is_said: bool,
 }
 
-/// Where a directory that something was mounted on by hand is there for that.
-const FOR_MOUNTS: [&str; 3] = ["/media", "/mnt", "/run"];
+/// Where every system has a memory filesystem, which no dump lists: what a disk has
+/// there is stale, and nothing is said of it.
+const RUN: &str = "/run";
 
 /// The path REST below DIR.
 fn join(dir: &str, rest: &str) -> String {
@@ -348,6 +353,11 @@ impl<'v> Landing<'v> {
         if last.is_some_and(|(_, is_out)| *is_out) {
             return Goes::Out;
         }
+        self.onto(p)
+    }
+
+    /// Where what it restores to P goes.
+    fn onto(&self, p: &str) -> Goes<'_> {
         match nearest(&self.mounts, p) {
             Some((at, on)) => Goes::On(at, on.as_ref().map(|on| on.dir.at(from(p, at)))),
             None => Goes::Nowhere,
@@ -731,22 +741,26 @@ impl<'a> Builder<'a> {
         for f in v.arr_at(&["storage", "btrfs"]) {
             let plan = f.get_str("uuid").and_then(|u| self.btrfs.get(u));
             let device = f.arr_at(&["devices"]).iter().find_map(Value::as_str);
-            for s in plan.into_iter().flat_map(|p| &p.shared) {
-                let own = self.place_on(device.unwrap_or_default(), &s.path);
-                apart.insert(trim(&s.backup).to_string(), own);
+            let shared = plan.into_iter().flat_map(|p| &p.shared);
+            let filled = plan.into_iter().flat_map(|p| &p.filled);
+            let all = shared.map(|s| (&s.backup, &s.path));
+            for (at, path) in all.chain(filled.map(|f| (&f.at, &f.path))) {
+                let own = self.place_on(device.unwrap_or_default(), path);
+                apart.insert(trim(at).to_string(), own);
             }
         }
         let remade = all_devices(v).filter(|d| d.at(&["content", "reformatted_from"]).is_some());
         let remade = remade.filter_map(|d| Some(self.fs_on(d.get_str("name")?)));
         let over = self.over(&places);
+        let mounts = self.made_places(ms);
         Landing {
-            bare: self.bare(&places),
+            bare: self.bare(&places, &mounts),
             empty: empty(&over, &places, &unread),
             over,
             places,
             unread,
             of,
-            mounts: self.made_places(ms),
+            mounts,
             apart,
             globs: by_directory(globs),
             remade: remade.collect(),
@@ -886,8 +900,12 @@ impl<'a> Builder<'a> {
             && covered::by_hand(v, of("fstype"), of("source"))
     }
 
-    /// `Landing::bare`, by PLACES and by what fstab has there.
-    fn bare(&self, places: &BTreeMap<String, Option<Place<'_>>>) -> HashSet<Dir> {
+    /// `Landing::bare`, by PLACES, by the restore's MOUNTS and by what fstab has there.
+    fn bare(
+        &self,
+        places: &BTreeMap<String, Option<Place<'_>>>,
+        mounts: &BTreeMap<String, Option<Place<'_>>>,
+    ) -> HashSet<Dir> {
         let v = &self.dumped.v;
         let mut lines = BTreeMap::new();
         for l in v.arr_at(&["storage", "fstab"]) {
@@ -898,10 +916,12 @@ impl<'a> Builder<'a> {
         }
         let is_point = |(at, place): &(&'_ String, &Option<Place<'_>>)| {
             let is_its = place.as_ref().is_some_and(|p| !p.by_hand);
-            is_its || FOR_MOUNTS.iter().any(|d| under_dir(at, d))
+            is_its || under_dir(at, RUN)
         };
         let mut points: BTreeSet<&str> = lines.keys().copied().collect();
         points.extend(places.iter().filter(is_point).map(|(at, _)| &at[..]));
+        let is_left = |p: &str| places.contains_key(p) && !mounts.contains_key(p);
+        points.retain(|p| under_dir(p, RUN) || !is_left(p));
         let sets = v.arr_at(&["storage", "zfs", "tools", "datasets"]).iter();
         let sets = sets.filter(|d| d.get_str("canmount") != Some("off"));
         let sets = sets.filter_map(|d| d.get_str("mountpoint"));
@@ -992,10 +1012,12 @@ impl<'a> Builder<'a> {
         }
         let landing = self.landing(&self.last.mounts, &self.last.globs);
         let dirs = landing.dirs();
-        let astray = self.astray(&landing, &dirs);
+        let mut astray = self.astray(&landing, &dirs);
         self.twice_notes(&landing, &astray);
-        let mut notes = self.astray_notes(&landing, &dirs, &astray);
-        notes.extend(self.mixed_notes(&landing, &dirs, &astray));
+        let mixed = self.mixed_notes(&landing, &dirs, &astray);
+        let mut notes = self.under_notes(&landing, &dirs, &mut astray);
+        notes.extend(self.astray_notes(&landing, &dirs, &astray));
+        notes.extend(mixed);
         // (What `unbacked_note` says was said before the mount stage was known.)
         self.are_not_empty(&landing.filled());
         for n in notes {
@@ -1075,6 +1097,65 @@ impl<'a> Builder<'a> {
         };
         let its = dirs.iter().filter(is_unsaid);
         its.map(|(dir, _)| dir.clone()).collect()
+    }
+
+    /// The notes of the files that a directory has under a mount which the restore
+    /// doesn't make, and that don't come back there: with the command for that.
+    /// The directories of DIRS, LANDING's, that this restores are out of ASTRAY then.
+    fn under_notes(
+        &self,
+        landing: &Landing<'_>,
+        dirs: &Dirs<'_>,
+        astray: &mut BTreeSet<Dir>,
+    ) -> Vec<Note> {
+        let mut notes = Vec::new();
+        let archiver = &self.opts.archiver;
+        let (flags, to) = match is_restic(archiver) {
+            true => ("", " --target"),
+            false => (" --numeric-id", ""),
+        };
+        // (`latest` may be another backup by then.)
+        let snapshot = &self.opts.snapshot;
+        let word = snapshot.split(':').next().unwrap_or_default();
+        let (snapshot, which) = match is_id(word) {
+            true => (snapshot.clone(), ""),
+            false => (
+                snapshot.replacen(word, "SNAPSHOT", 1),
+                ", SNAPSHOT the ID of the backup you restored",
+            ),
+        };
+        let its = |p: &&String| !landing.mounts.contains_key(*p);
+        for p in landing.places.keys().filter(its) {
+            let on = upwards(p).nth(1).and_then(|d| nearest(&landing.places, d));
+            let Some((at, Some(on))) = on else { continue };
+            let own = on.dir.at(from(p, at));
+            if !astray.contains(&own) || !landing.is_back(&own, &landing.onto(p)) {
+                continue;
+            }
+            let views = &dirs[&own];
+            let x = views.iter().find(|x| x.goes == Goes::Out);
+            let (x, put) = x.map_or((&views[0], ", where the restore puts them"), |x| (x, ""));
+            let seen = format!("in {}{put}{}", x.at, self.by_order());
+            let lost = if landing.goes(p) == Goes::Out {
+                format!("aren't restored there. The backup has them {seen}. To put them back")
+            } else {
+                // (A backup may have what was seen there, or what the directory has.)
+                format!(
+                    "come back only if the backup has them in {p} too, as one that bko-backup made has. It has them {seen}. If they are missing after the restore"
+                )
+            };
+            let e = landing.mount_at(x.place);
+            let text = format!(
+                "{}: WARNING: the files, if any, that the directory {p} has under what was mounted there {lost}, run this on the restored system, with nothing mounted at {p} or below it (REPOSITORY is the backup's{which}): `{} -r REPOSITORY restore{flags} --target-metadata {}{to} {}`",
+                self.subject(e).0,
+                shell_quote(archiver),
+                shell_quote(&snapshot_path(&snapshot, &x.at)),
+                shell_quote(p)
+            );
+            notes.push(self.covered_coded(e, "astray", text));
+            astray.retain(|d| !d.is_below(&own) || dirs[d].iter().all(|y| y.place != x.place));
+        }
+        notes
     }
 
     /// The notes of the filesystems that don't get all of their files back:

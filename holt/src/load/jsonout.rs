@@ -1468,11 +1468,13 @@ pub fn program_of(c: &Cmd) -> Option<String> {
 }
 
 /// The `end` event.
-pub fn end_event(exit: u8, stopped: bool, secs: f64) -> Value {
+/// The last event; LACKING: how many btrfs snapshots the restored system lacks.
+pub fn end_event(exit: u8, stopped: bool, secs: f64, lacking: usize) -> Value {
     event("end")
         .set("exit", exit)
         .set("stopped", stopped)
         .set("secs", secs)
+        .set_some("snapshots_missing", Some(lacking).filter(|n| *n > 0))
         .build()
 }
 

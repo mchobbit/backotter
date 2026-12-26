@@ -5974,6 +5974,25 @@ verify 2 void-zbm(-enc)? ZFSBootMenu: the restored boot of
 verify 1 void-zbm(-enc)? ZFSBootMenu: images, boot environments
 EOF
 }
+# t2-only: kylin
+# openKylin's rows, both guests' (the steps above are openkylin*'s; oky3 and okc1 said both), under
+# ht_always's own conditions.  In a block, not in the list, so that only holt:openkylin keys them
+# (its only: item; docs/design/openkylin.md, "In Test2").
+case $G in
+openkylin*)
+    eval "$(declare -f ht_always | sed '1s/ht_always/ht_always_listed/')"
+    ht_always() {
+        local listed; listed=$(ht_always_listed)
+        [[ -n $listed ]] || return 0
+        printf '%s\n' "$listed"
+        cat <<'EOF'
+verify 1 openkylin(-custom)? the restored disk booted through the source's NVRAM entry
+verify 1 openkylin(-custom)? ostree: the restored rollback boot
+EOF
+    }
+    ;;
+esac
+# t2-only-end
 
 : > "$R/report.txt"
 say "HoltTest1 $G, run $RUN, $(date -u +%FT%TZ), phases: ${PHASES[*]}"

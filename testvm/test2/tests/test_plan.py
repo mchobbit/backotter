@@ -38,7 +38,7 @@ N_STIC = len(STIC)
 N_STIC_LINUX = sum(1 for g in STIC if g not in world.STIC_OS)
 N_RESCUE = 7    # the +rescue cells, one per platform
 N_JSON = 2      # the +json cells: a source with key files on Linux and on FreeBSD
-N_HOLT = 134 + N_RESCUE + N_JSON    # 116 sources, their 11 variant cells, the 7 +reformat-TYPE cells and those
+N_HOLT = 135 + N_RESCUE + N_JSON    # 117 sources, their 11 variant cells, the 7 +reformat-TYPE cells and those
 
 
 def by(p):
@@ -719,18 +719,18 @@ class Estimates(unittest.TestCase):
                                                    "holt:hardenedbsd15-zfs", "holt:microos", "holt:solus49", "holt:slackware15", "holt:slackware15-uefi",
                                                    "holt:alpine324-arm64", "holt:debian13-arm64", "holt:debian13-zfs-arm64",
                                                    "holt:fedora44-arm64", "holt:ubuntu26-arm64",
-                                                   "holt:debian13-hostile", "holt:debian13-4kn", "holt:alpine325", "holt:kubuntu2604", "holt:pearos2611", "holt:kdelinux", "holt:gentoo-btrfs", "holt:gentoo-sdboot", "holt:gentoo-uki", "holt:gentoo-luks", "holt:gentoo-ugrd", "holt:tuxedo", "holt:deepin25", "holt:ultramarine45", "holt:steamos3", "holt:debian14", "holt:rocky10-thinlvm", "holt:lubuntu2604", "holt:peppermint", "holt:sparky",
+                                                   "holt:debian13-hostile", "holt:debian13-4kn", "holt:alpine325", "holt:kubuntu2604", "holt:pearos2611", "holt:kdelinux", "holt:gentoo-btrfs", "holt:gentoo-sdboot", "holt:gentoo-uki", "holt:gentoo-luks", "holt:gentoo-ugrd", "holt:tuxedo", "holt:deepin25", "holt:ultramarine45", "holt:steamos3", "holt:debian14", "holt:rocky10-thinlvm", "holt:lubuntu2604", "holt:peppermint", "holt:sparky", "holt:openkylin",
                                                    "holt:gnomeos51", "holt:gnomeos51-tpm"):
                 fam[c.split(":")[0]] += e["gm"]     # (test2.md's figures are of the 45 sources)
         # test2.md: SticTest2All 282 gm, the checks of st1_marks.tsv (the later ones' rows are their own runs')
         self.assertAlmostEqual(sum(e["gm"] for c, e in tsv.items() if c.startswith("stic:") and c[5:] in marked), 281.9, delta=0.1)
         self.assertAlmostEqual(fam["holt"], 260.2, delta=0.5)     # test2.md: HoltTest2All ~247 gm
-        # 116 sources and 11 variants (kubuntu2604's, pearos2611's, gentoo-btrfs's, deepin25's and rocky10-thinlvm's estimates until their first runs; kdelinux's from K7's HoltTest1 runs, tuxedo's from its tux1 run, ultramarine45's from its um1 run, steamos3's from its s7b, debian14's from its deb14a run, lubuntu2604's as kubuntu2604's until its lub1 wall is read, peppermint's as mx25's until pep1's is, sparky's from its spk1 run, gnomeos51's and gnomeos51-tpm's GN7's runs), and the five arm64 guests' (docs/design/arm64.md A6), and the 7
+        # 117 sources and 11 variants (kubuntu2604's, pearos2611's, gentoo-btrfs's, deepin25's and rocky10-thinlvm's estimates until their first runs; kdelinux's from K7's HoltTest1 runs, tuxedo's from its tux1 run, ultramarine45's from its um1 run, steamos3's from its s7b, debian14's from its deb14a run, lubuntu2604's as kubuntu2604's until its lub1 wall is read, peppermint's as mx25's until pep1's is, sparky's from its spk1 run, openkylin's from its oky3 run, gnomeos51's and gnomeos51-tpm's GN7's runs), and the five arm64 guests' (docs/design/arm64.md A6), and the 7
         # +reformat-TYPE cells' (rel11rf's HT_REFORMAT runs, 2026-11-21);
         # slackware15's and slackware15-uefi's are estimates until their first runs (slackware.md S4);
         # the +rescue cells' are HoltTest1's HT_VARIANT=rescue runs (2026-12-20 and 22), the +json ones' its
         # HT_VARIANT=json runs (2026-11-24)
-        self.assertEqual(sum(1 for c in tsv if c.startswith("holt:") and not c.endswith("+img")), 139 + N_RESCUE + N_JSON)
+        self.assertEqual(sum(1 for c in tsv if c.startswith("holt:") and not c.endswith("+img")), 140 + N_RESCUE + N_JSON)
         self.assertEqual(sum(1 for c in tsv if c.startswith("gate:")), 17)
 
     def test_pack_and_gate_wall(self):
@@ -1801,7 +1801,7 @@ class ClassTable(unittest.TestCase):
         self.assertEqual(plan.check_classes(ctx, holt_names=world.GUESTS), [])
         h = ctx.classes["holt"]
         src = {g for f in h["families"].values() for g in f} | set(h["no_family"])
-        self.assertEqual(len(src), 116)
+        self.assertEqual(len(src), 117)
         self.assertEqual(sum(len(v) for k, v in h["variants"].items() if k not in ("rescue", "json") and not k.startswith("reformat-")), 11)
         self.assertEqual(sum(len(v) for k, v in h["variants"].items() if k.startswith("reformat-")), 7)
         self.assertEqual([len(h["variants"][k]) for k in ("rescue", "json")], [N_RESCUE, N_JSON])

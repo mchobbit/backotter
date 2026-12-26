@@ -216,6 +216,10 @@ if [ "$(uname)" = Linux ] && [ -e /etc/gentoo-release ] && has emerge; then
     # "[ebuild" line in the plan stops the update, by name, before anything
     # is built.  make.conf's getbinpkg makes the plan's -puDN the -uDNg after.
     SOURCE_OK="sys-fs/lvm2 sys-boot/grub sys-kernel/dracut sys-kernel/installkernel sys-kernel/gentoo-kernel-bin virtual/dist-kernel net-dns/avahi app-doc/info-manual sys-apps/systemd net-libs/nghttp2 net-misc/rsync dev-python/charset-normalizer"
+    # And dbus under systemd only, as bootstrap/gentoo.sh adds it: the
+    # binhost's builds of it for systemd are all USE=X.  OpenRC's has a
+    # matching build, so there a new version waits for it (held back, below).
+    if [ -d /run/systemd/system ]; then SOURCE_OK="$SOURCE_OK sys-apps/dbus"; fi
     o="--color=n --nospinner"
     # Again, up to 5 times a minute apart, when the sync fails: an rsync
     # mirror caught mid-update fails the tree's Manifest check
@@ -225,14 +229,32 @@ if [ "$(uname)" = Linux ] && [ -e /etc/gentoo-release ] && has emerge; then
     # and the last try's output is printed whole, stdout and stderr as
     # emerge wrote them (GuestTest2's sweep, as apt-get update's in
     # Linux.apt).
+    # And no try starts once SYNC_BUDGET s have passed since the first began.
+    # A try that can't refresh the tree's signing keys takes 20 min: Portage
+    # itself retries for 1200 s (sync-openpgp-key-refresh-retry-overall-timeout).
+    # Five of those run past t2's 5400 s for the whole job, which stopped it
+    # before the last try's output was printed (t2v-20261225T0654-dcbb-r2).
+    # 1800 s allows a second such try, and one begun at the last moment ends
+    # about 3000 s after the first began.  What is left of the 5400 s is then
+    # 2400 s less what the job did before the sync (the boot, the "before"
+    # hook, the package listing); real updates took 13 to 15 min.
+    SYNC_BUDGET=1800
+    t0=$(date +%s)
     tries=0
     until emerge --sync -q $o >/run/bko-sync.out 2>/run/bko-sync.err; do
         tries=$((tries + 1))
-        if [ $tries -ge 5 ]; then
+        took=$(($(date +%s) - t0))
+        if [ $tries -ge 5 ] || [ $((took + 60)) -ge $SYNC_BUDGET ]; then
+            [ $tries -ge 5 ] || say "emerge --sync failed: no more tries after $took s ($tries of 5 made)"
             cat /run/bko-sync.out; cat /run/bko-sync.err >&2
             rm -f /run/bko-sync.out /run/bko-sync.err; exit 1
         fi
-        why=$(cat /run/bko-sync.out /run/bko-sync.err | grep -m1 -E '^!!! |[Ee]rror' | tr -d '\r')
+        # That line, and the next while it ends in a colon, for the cause:
+        # "!!! Manifest verification impossible due to keyring problem:"
+        why=$(cat /run/bko-sync.out /run/bko-sync.err | tr -d '\r' |
+            awk '/^!!! |[Ee]rror/ { f = 1 }
+                f && NF { $1 = $1; w = w s $0; s = " "; if (!/:$/) exit }
+                END { print w }')
         say "emerge --sync failed: again in 60 s ($tries of 4): ${why:-no !!! or error line}"; sleep 60
     done
     cat /run/bko-sync.out; cat /run/bko-sync.err >&2

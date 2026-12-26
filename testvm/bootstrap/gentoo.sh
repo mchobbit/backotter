@@ -123,6 +123,11 @@
 # USE=native-extensions, off by default (GuestTest2's gentoo try, 2026-11-17).
 SOURCE_OK="sys-fs/lvm2 sys-boot/grub sys-kernel/dracut sys-kernel/installkernel sys-kernel/gentoo-kernel-bin virtual/dist-kernel net-dns/avahi app-doc/info-manual sys-apps/systemd net-libs/nghttp2 net-misc/rsync dev-python/charset-normalizer"
 GENTOO_INIT='@GENTOO_INIT@'            # openrc (gentoo) or systemd (gentoo-systemd)
+# And sys-apps/dbus, for systemd only: every build of it with USE=systemd
+# that the binhost has is USE=X too, which gentoo-systemd is without (its
+# updates stopped on 1.16.6 from 2026-12-14).  OpenRC's has a matching build,
+# and keeps to it.
+[[ $GENTOO_INIT != systemd ]] || SOURCE_OK="$SOURCE_OK sys-apps/dbus"
 GENTOO_METAL=${GENTOO_METAL:-no}       # yes: gentoo-bootstrap.sh's real machine (above)
 ROOT_MNT=${ROOT_MNT:-/mnt}             # where the new system is mounted
 GENTOO_TMP=${GENTOO_TMP:-/tmp}         # emerge -p's plans, lsinitrd's lists (gentoo-bootstrap.sh: its own)

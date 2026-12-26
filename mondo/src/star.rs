@@ -869,20 +869,6 @@ fn has_archive(rest: &Range) -> io::Result<bool> {
     }
 }
 
-fn padded(size: u64) -> Option<u64> {
-    size.checked_next_multiple_of(BLOCK as u64)
-}
-
-fn until_nul(b: &[u8]) -> &[u8] {
-    b.split(|&b| b == 0).next().unwrap_or_default()
-}
-
-/// The bytes a name had, if it was Latin-1 before it was made UTF-8.
-fn latin1(name: &[u8]) -> Option<Vec<u8>> {
-    let s = std::str::from_utf8(name).ok()?;
-    s.chars().map(|c| u8::try_from(u32::from(c)).ok()).collect()
-}
-
 /// One header block, its numbers read.
 #[allow(clippy::struct_excessive_bools)]
 struct Header {
@@ -898,9 +884,10 @@ struct Header {
     gid: u32,
     size: u64,
     mtime: i64,
+    /// Of a device; else 0.
     major: u32,
     minor: u32,
-    /// Of a sparse file.
+    /// Of a sparse file; else 0.
     realsize: u64,
     /// Some of its map, or of something else, is in the header.
     odd_map: bool,
@@ -909,31 +896,39 @@ struct Header {
 }
 
 fn header(b: &[u8; BLOCK]) -> Result<Header, &'static str> {
-    const ODD: &str = "a tar header with something else in a number's place";
     let sum = octal(&b[148..156]).ok_or("not a tar header")?;
-    let own = |i: usize| (148..156).contains(&i);
-    let add = |total: i64, (i, &c): (usize, &u8)| total + if own(i) { 32 } else { i64::from(c) };
-    let unsigned_sum = b.iter().enumerate().fold(0, add);
-    // Old tars added signed bytes; star takes both.
-    let high = b.iter().enumerate().filter(|&(i, &c)| c >= 128 && !own(i));
-    let signed_sum = unsigned_sum - 256 * i64::try_from(high.count()).unwrap_or(0);
-    if sum != unsigned_sum && sum != signed_sum {
+    if !checksums(b).contains(&sum) {
         return Err("not a tar header (its checksum is wrong)");
     }
-    let small = |r: std::ops::Range<usize>| {
-        let v = unsigned(&b[r]).and_then(|v| u32::try_from(v).ok());
-        v.ok_or(ODD)
-    };
+    read_fields(b).ok_or("a tar header with something else in a number's place")
+}
+
+/// The sum of all bytes, blanks in the sum's own place.  Old tars added signed
+/// bytes; star takes both.
+fn checksums(b: &[u8; BLOCK]) -> [i64; 2] {
+    let mut b = *b;
+    b[148..156].fill(b' ');
+    let unsigned = b.iter().map(|&c| i64::from(c)).sum();
+    let signed = b.iter().map(|&c| i64::from(i8::from_ne_bytes([c]))).sum();
+    [unsigned, signed]
+}
+
+/// `None`: there is something else in a number's place.
+fn read_fields(b: &[u8; BLOCK]) -> Option<Header> {
+    // autorewritten
+    let small = |field: &[u8]| u32::try_from(number(field)?).ok();
     let kind = b[156];
-    let gnu = &b[257..263] == b"ustar ";
+    let device = matches!(kind, b'3' | b'4');
     let sparse = kind == b'S';
+    let gnu = &b[257..263] == b"ustar ";
+
     let field = until_nul(&b[..100]);
     // star's prefix has 131 bytes, the last always 0, then come times where
-    // POSIX's goes on.  Up to the first NUL is right for both.
-    let prefix = if &b[257..263] == b"ustar\0" && !sparse {
-        until_nul(&b[345..500])
-    } else {
-        &[]
+    // POSIX's goes on.  Up to the first NUL is right for both.  A sparse file
+    // has something else there: see `odd_map`.
+    let prefix = match &b[257..263] {
+        b"ustar\0" if !sparse => until_nul(&b[345..500]),
+        _ => &[],
     };
     let name = if prefix.is_empty() {
         field.to_vec()
@@ -941,23 +936,22 @@ fn header(b: &[u8; BLOCK]) -> Result<Header, &'static str> {
         [prefix, b"/", field].concat()
     };
     let link = until_nul(&b[157..257]);
-    let device = matches!(kind, b'3' | b'4');
-    Ok(Header {
+    Some(Header {
         kind,
         name,
         whole: !prefix.is_empty() || field.len() < 100,
         link: link.to_vec(),
         link_whole: link.len() < 100,
         // Some tars leave the file's type in it.
-        mode: small(100..108)? & 0o7777,
-        uid: small(108..116)?,
-        gid: small(116..124)?,
-        size: unsigned(&b[124..136]).ok_or(ODD)?,
-        mtime: number(&b[136..148]).ok_or(ODD)?,
-        major: if device { small(329..337)? } else { 0 },
-        minor: if device { small(337..345)? } else { 0 },
+        mode: small(&b[100..108])? & 0o7777,
+        uid: small(&b[108..116])?,
+        gid: small(&b[116..124])?,
+        size: unsigned(&b[124..136])?,
+        mtime: number(&b[136..148])?,
+        major: if device { small(&b[329..337])? } else { 0 },
+        minor: if device { small(&b[337..345])? } else { 0 },
         realsize: if sparse && !gnu {
-            unsigned(&b[452..464]).ok_or(ODD)?
+            unsigned(&b[452..464])?
         } else {
             0
         },
@@ -969,31 +963,29 @@ fn header(b: &[u8; BLOCK]) -> Result<Header, &'static str> {
 /// A number field: octal digits, or with the top bit of its first byte set,
 /// binary.  An empty one is 0.
 fn number(b: &[u8]) -> Option<i64> {
+    // autorewritten
     let (&first, rest) = b.split_first()?;
     if first & 0x80 == 0 {
         return octal(b);
     }
-    // star extends a negative number's sign over the last 8 bytes, GNU tar
-    // over all.  Those 8 are right for both; the ones before say nothing.
-    if let Some((high, low)) = b.split_last_chunk::<8>() {
-        if !high.is_empty() {
-            let more = &high[1..];
-            let plain = first == 0x80 && more.iter().all(|&b| b == 0);
-            let negative = first == 0xff && more.iter().all(|&b| b == 0xff);
-            return (plain || negative).then(|| i64::from_be_bytes(*low));
-        }
+    if let Some(([_, between @ ..], low)) = b.split_last_chunk::<8>() {
+        // star extends a negative number's sign over the last 8 bytes, GNU tar
+        // over all.  Those 8 are right for both; the ones before say nothing.
+        let zeros = first == 0x80 && between.iter().all(|&b| b == 0);
+        let ones = first == 0xff && between.iter().all(|&b| b == 0xff);
+        return (zeros || ones).then(|| i64::from_be_bytes(*low));
     }
-    let mut v = i64::from(first & 0x7f);
-    for &b in rest {
-        v = v << 8 | i64::from(b);
-    }
-    Some(v)
+    // At most 8 bytes, and the top bit isn't part of the number.
+    let high = i64::from(first & 0x7f);
+    Some(rest.iter().fold(high, |v, &b| v << 8 | i64::from(b)))
 }
 
+/// As `number`, for what can't be negative.
 fn unsigned(b: &[u8]) -> Option<u64> {
-    number(b).and_then(|v| u64::try_from(v).ok())
+    u64::try_from(number(b)?).ok()
 }
 
+/// Digits, blanks before them, and blanks or NULs after them.
 fn octal(b: &[u8]) -> Option<i64> {
     let b = b.trim_ascii_start();
     let digits = b.iter().take_while(|c| (b'0'..=b'7').contains(c)).count();
@@ -1003,6 +995,21 @@ fn octal(b: &[u8]) -> Option<i64> {
     }
     // At most 12 digits, so 36 bits.
     Some(digits.iter().fold(0, |v, c| v << 3 | i64::from(c - b'0')))
+}
+
+/// SIZE, filled up to whole blocks.
+fn padded(size: u64) -> Option<u64> {
+    size.checked_next_multiple_of(BLOCK as u64)
+}
+
+fn until_nul(b: &[u8]) -> &[u8] {
+    b.split(|&b| b == 0).next().unwrap_or_default()
+}
+
+/// The bytes a name had, if it was Latin-1 before it was made UTF-8.
+fn latin1(name: &[u8]) -> Option<Vec<u8>> {
+    let s = std::str::from_utf8(name).ok()?;
+    s.chars().map(|c| u8::try_from(u32::from(c)).ok()).collect()
 }
 
 /// The next pax record, `LEN KEY=VALUE\n`: key, value, what follows.  Only

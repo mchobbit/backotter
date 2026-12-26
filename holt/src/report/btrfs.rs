@@ -620,10 +620,9 @@ fn metadata_bytes(sys: &Sys, sysfs: &str) -> Option<u64> {
 /// read at the mount AT: each one's into its entry of SUBVOLS (`space`), and
 /// the whole's, as it goes into the btrfs's own `space`.  First what the main
 /// restore writes in any case: what the mounts REACH show but for snapshots.
-/// Then the snapshots that the live system may need (`crate::load::shared`): the
-/// mounted ones and the writable ones that no tool made; then the others that
-/// load makes, in the order in which it does; then what no mount shows.  None
-/// where nothing measures (`Sys::btrfs_trees`).
+/// Then the snapshots that load makes after it (`crate::load::shared`), in its order,
+/// each by what it hasn't from what it is made from; then what no mount shows.
+/// None where nothing measures (`Sys::btrfs_trees`).
 fn sizes_json(
     sys: &Sys,
     ctx: &Ctx<'_>,
@@ -653,9 +652,18 @@ fn sizes_json(
         })
         .collect();
     let others: Vec<String> = ctx.mounts.iter().map(|m| m.target.clone()).collect();
-    let after = shared::plan_among(&all, &mounts, &others, &BTreeSet::new());
-    // Maybe made as a snapshot too, or filled in place (`shared::plan_mounted`),
-    // with what lies in it: load knows.
+    // As load plans it, which may restore some in full after all.
+    let facts = shared::Facts {
+        all: &all,
+        is_needed: &|at| crate::load::elsewhere::for_the_boot(&Value::Null, at),
+        not_held: &|_| None,
+        is_part: &|_| false,
+        needs_id: &|_| None,
+        line_ids: &BTreeSet::new(),
+    };
+    let after = shared::plan_mounted(&all, &mounts, &others, &facts);
+    // A copy that a mount shows, with what lies in it, isn't the live system's where
+    // that starts without it, however load restores it.
     let old = |s: &Sub| s.readonly || shared::timeshift_name(&s.path).is_some();
     let boots = |path: &str| {
         let its = mounts.iter().filter(|m| m.subvol == path);
@@ -673,11 +681,28 @@ fn sizes_json(
                 .filter(holds)
                 .any(|s| old(s) && boots(&s.path) == Some(false))
     };
+    // What each is made from, and clones from.
+    let from = |path: &str| {
+        let of = after.shared.iter();
+        of.flat_map(|x| {
+            let live = x.clone_from.as_ref().map(|c| c.1.as_str());
+            let kids = x.children.iter();
+            std::iter::once((x.path.as_str(), Some(x.base.as_str()), live))
+                .chain(kids.map(move |c| (c.path.as_str(), c.base.as_deref(), live)))
+        })
+        .find(|(p, ..)| *p == path)
+        .map_or((None, None), |(_, base, live)| (base, live))
+    };
+    let id_of = |path: &str| match path {
+        "" => Some(TOP_LEVEL),
+        _ => all.iter().find(|s| s.path == path)?.id,
+    };
     let place = |path: &str| uncovered_path(ctx.mounts, reach, path);
     let subject = |id: u64, path: &str| {
         let shown = place(path);
         let copy = is_copy(path);
         let live = shown.is_some() && !after.is_shared(path) && !copy;
+        let (base, clone_from) = from(path);
         let below = |m: &Mount| {
             let dir = shown.as_deref()?.trim_end_matches('/');
             let rest = m.target.strip_prefix(dir)?.strip_prefix('/')?;
@@ -693,6 +718,8 @@ fn sizes_json(
                 .filter_map(below)
                 .filter(|_| live || copy)
                 .collect(),
+            base: base.and_then(id_of),
+            clone_from: clone_from.and_then(id_of),
         }
     };
     // What to measure, and which entry of SUBVOLS it is (None: the top level).
@@ -704,15 +731,8 @@ fn sizes_json(
             .shared
             .iter()
             .position(|x| x.path == s.path || x.children.iter().any(|c| c.path == s.path));
-        let class = if sub.live {
-            0
-        } else if is_copy(&s.path) || made.is_some() && !old(s) && !shared::is_snappers(&s.path) {
-            1
-        } else {
-            2
-        };
         let made = made.unwrap_or(usize::MAX);
-        Some(((class, made, s.id), (Some(*at), sub)))
+        Some(((!sub.live, made, s.id), (Some(*at), sub)))
     };
     let mut ranked: Vec<_> = subs.iter().filter_map(rank).collect();
     ranked.sort_by_key(|(order, _)| *order);

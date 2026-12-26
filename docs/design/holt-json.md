@@ -3391,7 +3391,7 @@ files (those are metadata).
 | Field | |
 |---|---|
 | `live_bytes`, `live_disk_bytes` | the live system: every subvolume whose files the restore puts back first (all that a mount shows, but for the snapshots made after it, or mounted where the system starts without them).  Files that share extents count in full, as the restore writes them so; null if not all of it was measured |
-| `live_sure_bytes` | the least of that wherever nothing compresses: only files over 64 KiB without holes or reserved space, and each block of the disk once.  With `why` set, as far as the walk came |
+| `live_sure_bytes` | the least of that wherever nothing compresses: only files over 64 KiB without holes or reserved space, each in full.  With `why` set, as far as the walk came |
 | `live_compressed` | whether a file or directory of it is marked for compression; null if not known |
 | `metadata_bytes` | the metadata in use, one copy of it |
 | `secs`, `why` | how long it took; why not all of it is there, or null |
@@ -3401,9 +3401,9 @@ files (those are metadata).
 | Field | |
 |---|---|
 | `live`, `seen` | whether it is part of the live system; whether a mount shows it, so that a backup has it |
-| `full_bytes`, `full_disk_bytes` | all it holds |
-| `adds_bytes`, `adds_disk_bytes` | not of a live one: the blocks that neither the live system nor a subvolume measured before it has.  They are measured in this order: the mounted snapshots and the writable copies that no tool made, which the live system may need; the other snapshots that load makes, in the order in which it makes them; the rest |
-| `adds_most_bytes`, `adds_most_disk_bytes` | the same, of whole files: every file whose list of extents none before it had |
+| `full_bytes`, `full_disk_bytes` | all it holds, each file by itself: reflinked and deduplicated files take their full size in a restore |
+| `adds_bytes`, `adds_disk_bytes` | not of a live one: of each file the blocks that neither the live system nor a subvolume measured before it has.  Files of one subvolume that share blocks count each, as load doesn't keep that.  They are measured in the order in which load makes them, then the rest |
+| `adds_most_bytes`, `adds_most_disk_bytes` | the same, of whole files: each but those that load doesn't write, which have the inode and the extents of one in the subvolume that it makes this from, or the extents of any in the live one that it clones from |
 
 `storage.zfs.tools.datasets[].space` (every platform): `logical_referenced_bytes`
 (ZFS's `logicalreferenced`).  `storage.zfs.tools.space_why` says why one is

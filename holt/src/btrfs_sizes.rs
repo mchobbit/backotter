@@ -5,12 +5,15 @@
 //! nothing.
 //!
 //! What a figure counts is what a restore writes: a regular file's data up
-//! to its size, in blocks of 4 KiB, once per inode; space reserved and never
-//! written too, which comes back as written zeros.  Not holes, a file without
+//! to its size, in blocks of 4 KiB, once per inode.  Each file by itself: the
+//! archiver writes every one out in full, so what reflinks or deduplication
+//! made two files share, they don't share after it.  Space reserved and never
+//! written counts too, as it comes back as written zeros.  Not holes, a file without
 //! a name (deleted, but open), what a mount point hides, the parts of an
 //! extent that no file refers to, nor what lies in the metadata itself (inline
 //! files: `metadata_bytes` has them).
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
@@ -66,6 +69,10 @@ pub(crate) struct Subject {
     pub seen: bool,
     /// What a mount hides in it: the mount points, as paths from its root.
     pub mount_points: Vec<String>,
+    /// The ID of what load makes it a snapshot of, and of what it clones whole
+    /// files from (`shared::Shared`).
+    pub base: Option<u64>,
+    pub clone_from: Option<u64>,
 }
 
 /// Bytes as files hold them, and as they are on the disk (compressed).
@@ -87,14 +94,15 @@ impl Bytes {
 pub(crate) struct Held {
     /// All of it.
     pub full: Bytes,
-    /// The blocks that no subvolume before it had.
+    /// Of each file the blocks that no subvolume before it had.
     pub adds: Bytes,
-    /// The whole of every file whose list of extents no file before it had.
+    /// Every file that neither its base has (the same inode with the same extents)
+    /// nor what it clones from (any file with the same extents): load writes those
+    /// whole, or what changed in them.
     pub adds_most: Bytes,
-    /// Of a live one's `adds`, the files without a hole, without reserved space and over
+    /// Of a live one the files without a hole, without reserved space and over
     /// 64 KiB, up to their sizes: what they take at least wherever nothing
-    /// compresses, each block of the disk once (so whatever a restore
-    /// shares).
+    /// compresses.
     pub sure: u64,
     /// Something in it is marked for compression, so a restore marks it too.
     pub compressed: bool,
@@ -123,27 +131,47 @@ impl Seen {
     const WORDS: usize = 4096;
     const BLOCKS: u64 = 64 * Self::WORDS as u64;
 
-    /// Marks the COUNT blocks from block FIRST; how many weren't yet.
-    fn mark(&mut self, first: u64, count: u64) -> u64 {
+    /// Marks those of the COUNT blocks from block FIRST that BEFORE hasn't; how many
+    /// these are.
+    fn mark(&mut self, first: u64, count: u64, before: &Seen) -> u64 {
         let (mut at, end) = (first, first.saturating_add(count));
         let mut new = 0;
         while at < end {
-            let chunk = self
-                .0
-                .entry(at / Self::BLOCKS)
-                .or_insert_with(|| vec![0; Self::WORDS].into_boxed_slice());
+            let old = before.0.get(&(at / Self::BLOCKS));
             let stop = end.min((at / Self::BLOCKS + 1) * Self::BLOCKS);
             while at < stop {
                 let bit = at % 64;
                 let n = (64 - bit).min(stop - at);
                 let mask = (u64::MAX >> (64 - n)) << bit;
                 let i = usize::try_from(at % Self::BLOCKS / 64).unwrap_or(0);
-                new += u64::from((mask & !chunk[i]).count_ones());
-                chunk[i] |= mask;
+                let mask = mask & !old.map_or(0, |o| o[i]);
+                if mask != 0 {
+                    new += u64::from(mask.count_ones());
+                    let chunk = self.0.entry(at / Self::BLOCKS);
+                    let empty = || vec![0; Self::WORDS].into_boxed_slice();
+                    chunk.or_insert_with(empty)[i] |= mask;
+                }
                 at += n;
             }
         }
         new
+    }
+
+    /// Has all of O too.
+    fn take(&mut self, o: Seen) {
+        for (at, words) in o.0 {
+            match self.0.entry(at) {
+                Entry::Vacant(e) => {
+                    e.insert(words);
+                }
+                Entry::Occupied(mut e) => {
+                    e.get_mut()
+                        .iter_mut()
+                        .zip(&words)
+                        .for_each(|(a, b)| *a |= b);
+                }
+            }
+        }
     }
 
     fn bytes(&self) -> u64 {
@@ -162,28 +190,76 @@ struct File {
     full: Bytes,
     adds: Bytes,
     list: DefaultHasher,
-    /// The compressed extents first met in this file: which of their blocks
-    /// it has shown.
-    compressed: HashMap<u64, u32>,
+}
+
+/// The files of the subvolumes that others are made from, or clone from.
+#[derive(Default)]
+struct Files {
+    /// The place of each such subvolume among those walked, by its ID.
+    walked: HashMap<u64, u32>,
+    /// Each inode with its list of extents: the first and the last that has it.
+    /// Load makes the snapshots in the source's order: one between has it too.
+    kept: HashMap<u64, (u32, u32)>,
+    /// Each list of extents with the ID of the live subvolume that has it.
+    lists: HashSet<u64>,
+}
+
+impl Files {
+    fn of(x: impl Hash) -> u64 {
+        let mut h = DefaultHasher::new();
+        x.hash(&mut h);
+        h.finish()
+    }
+
+    /// Whether S gets the inode INODE with the extents LIST without a write.
+    fn has(&self, s: &Subject, inode: u64, list: u64) -> bool {
+        let base = s.base.and_then(|b| self.walked.get(&b));
+        let kept = self.kept.get(&Self::of((inode, list)));
+        base.zip(kept)
+            .is_some_and(|(b, (first, last))| (first..=last).contains(&b))
+            || s.clone_from
+                .is_some_and(|c| self.lists.contains(&Self::of((c, list))))
+    }
+
+    /// S, the one walked at AT, has it.
+    fn add(&mut self, s: &Subject, at: u32, inode: u64, list: u64) {
+        let of = self.kept.entry(Self::of((inode, list)));
+        of.or_insert((at, at)).1 = at;
+        if s.live {
+            self.lists.insert(Self::of((s.id, list)));
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.lists.capacity() as u64 * 9 + self.kept.capacity() as u64 * 17
+    }
 }
 
 /// The walk through a btrfs's subvolumes, one after the other.
 pub(crate) struct Walk<'a> {
     trees: &'a mut dyn Trees,
     seen: Seen,
-    /// The hash of each file's list of extents.
-    lists: HashSet<u64>,
+    files: Files,
+    /// The IDs that another's `base` or `clone_from` names.
+    sources: HashSet<u64>,
     until: Instant,
     memory: u64,
 }
 
 impl<'a> Walk<'a> {
-    /// A walk that ends at UNTIL, and before it takes MEMORY bytes.
-    pub(crate) fn new(trees: &'a mut dyn Trees, until: Instant, memory: u64) -> Self {
+    /// A walk of ALL that ends at UNTIL, and before it takes MEMORY bytes.
+    pub(crate) fn new(
+        trees: &'a mut dyn Trees,
+        all: &[Subject],
+        until: Instant,
+        memory: u64,
+    ) -> Self {
+        let of = |s: &Subject| [s.base, s.clone_from];
         Walk {
             trees,
             seen: Seen::default(),
-            lists: HashSet::new(),
+            files: Files::default(),
+            sources: all.iter().flat_map(of).flatten().collect(),
             until,
             memory,
         }
@@ -198,7 +274,14 @@ impl<'a> Walk<'a> {
             Err(e) => return (held, Some(e)),
         };
         let (until, memory) = (self.until, self.memory);
-        let (seen, lists) = (&mut self.seen, &mut self.lists);
+        let (before, files) = (&self.seen, &mut self.files);
+        let mut seen = Seen::default();
+        // (None: no other needs its files.)
+        let at = u32::try_from(files.walked.len()).ok();
+        let at = at.filter(|_| self.sources.contains(&s.id));
+        if let Some(at) = at {
+            files.walked.insert(s.id, at);
+        }
         let mut file: Option<File> = None;
         let mut stop = None;
         let mut n = 0u32;
@@ -216,7 +299,7 @@ impl<'a> Walk<'a> {
             },
             &mut |k, item| {
                 if n % 1024 == 0 {
-                    let used = seen.bytes() + lists.capacity() as u64 * 9;
+                    let used = before.bytes() + seen.bytes() + files.bytes();
                     if Instant::now() >= until {
                         stop = Some(Stop::Time);
                         return false;
@@ -228,7 +311,7 @@ impl<'a> Walk<'a> {
                 }
                 n = n.wrapping_add(1);
                 if file.as_ref().is_some_and(|f| f.inode != k.objectid) {
-                    end(file.take(), s.live, lists, &mut held);
+                    end(file.take(), s, at, files, &mut held);
                 }
                 match k.ty {
                     INODE_ITEM => {
@@ -243,13 +326,12 @@ impl<'a> Walk<'a> {
                                 full: Bytes::default(),
                                 adds: Bytes::default(),
                                 list: DefaultHasher::new(),
-                                compressed: HashMap::new(),
                             });
                         }
                     }
                     EXTENT_DATA => {
                         if let Some(f) = &mut file {
-                            extent(f, k.offset, item, seen);
+                            extent(f, k.offset, item, before, &mut seen);
                         }
                     }
                     _ => {}
@@ -257,7 +339,8 @@ impl<'a> Walk<'a> {
                 true
             },
         );
-        end(file.take(), s.live, lists, &mut held);
+        end(file.take(), s, at, files, &mut held);
+        self.seen.take(seen);
         let failed = searched.err().map(|e| match e.kind() {
             io::ErrorKind::NotFound if !s.live => Stop::Gone,
             _ => Stop::Failed(e.to_string()),
@@ -347,8 +430,9 @@ fn dir_entry(b: &[u8]) -> Option<(Vec<u8>, u64)> {
     Some((b.get(30..30 + name)?.to_vec(), u64_at(b, 0)?))
 }
 
-/// The `btrfs_file_extent_item` ITEM of F, at the file's offset AT.
-fn extent(f: &mut File, at: u64, item: &[u8], seen: &mut Seen) {
+/// The `btrfs_file_extent_item` ITEM of F, at the file's offset AT: into SEEN, what
+/// BEFORE hasn't.
+fn extent(f: &mut File, at: u64, item: &[u8], before: &Seen, seen: &mut Seen) {
     const INLINE: u8 = 0;
     const PREALLOC: u8 = 2;
     let fields = || {
@@ -405,39 +489,34 @@ fn extent(f: &mut File, at: u64, item: &[u8], seen: &mut Seen) {
     let new = if packed {
         // Seen as a whole: which part of one is on which block of the disk
         // nobody can say.
-        if seen.mark(start / BLOCK, on_disk.div_ceil(BLOCK)) > 0 && f.compressed.len() < 1 << 20 {
-            f.compressed.entry(start).or_insert(0);
-        }
-        let first = skip / BLOCK;
-        f.compressed.get_mut(&start).map_or(0, |shown| {
-            let mut new = 0;
-            for b in first..first.saturating_add(blocks).min(COMPRESSED_BLOCKS) {
-                new += u64::from(*shown & (1 << b) == 0);
-                *shown |= 1 << b;
-            }
-            new
-        })
+        let new = seen.mark(start / BLOCK, on_disk.div_ceil(BLOCK), before);
+        if new > 0 { blocks } else { 0 }
     } else {
-        seen.mark((start.saturating_add(skip)) / BLOCK, blocks)
+        seen.mark((start.saturating_add(skip)) / BLOCK, blocks, before)
     };
     f.adds.add(bytes(new));
 }
 
-/// The end of a file: what it adds to HELD.
-fn end(f: Option<File>, live: bool, lists: &mut HashSet<u64>, held: &mut Held) {
+/// The end of a file of S: what it adds to HELD; and to FILES, if S is a source
+/// there, walked at AT.
+fn end(f: Option<File>, s: &Subject, at: Option<u32>, files: &mut Files, held: &mut Held) {
     let Some(f) = f else { return };
     if f.full.data == 0 {
         return;
     }
     held.full.add(f.full);
     held.adds.add(f.adds);
-    if lists.insert(f.list.finish()) {
+    let list = f.list.finish();
+    if !files.has(s, f.inode, list) {
         held.adds_most.add(f.full);
     }
-    if live && f.solid && f.whole_to >= f.size && f.size > SURE_FROM {
+    if let Some(at) = at {
+        files.add(s, at, f.inode, list);
+    }
+    if s.live && f.solid && f.whole_to >= f.size && f.size > SURE_FROM {
         // The last block isn't whole.
         let over = f.size.next_multiple_of(BLOCK) - f.size;
-        held.sure += f.adds.data.saturating_sub(over);
+        held.sure += f.full.data.saturating_sub(over);
     }
 }
 
@@ -501,7 +580,7 @@ pub(crate) fn measure(
                     return;
                 }
             };
-            let mut walk = Walk::new(&mut *trees, until, memory);
+            let mut walk = Walk::new(&mut *trees, &subjects, until, memory);
             for (i, s) in subjects.iter().enumerate() {
                 let (held, stop) = walk.subvolume(s);
                 let last = stop.as_ref().is_some_and(|s| *s != Stop::Gone);
@@ -939,6 +1018,8 @@ pub(crate) mod fake {
             live,
             seen: true,
             mount_points: vec![],
+            base: None,
+            clone_from: None,
         }
     }
 }
@@ -955,7 +1036,7 @@ mod tests {
 
     fn walk(f: &Fake, subjects: &[Subject]) -> Vec<Held> {
         let mut f = f.clone();
-        let mut w = Walk::new(&mut f, Instant::now() + LIMIT, MEMORY);
+        let mut w = Walk::new(&mut f, subjects, Instant::now() + LIMIT, MEMORY);
         let one = |s| {
             let (h, stop) = w.subvolume(s);
             assert_eq!(stop, None);
@@ -1032,15 +1113,36 @@ mod tests {
     }
 
     #[test]
-    fn reflinks_count_in_full_and_are_sure_once() {
+    fn reflinks_count_in_full() {
         // Two files of the same extent, and one with half of it.
         let mut f = Fake::default();
         f.file(256, 257, 0, &[X::Plain(A, 1024)])
             .file(256, 258, 0, &[X::Plain(A, 1024)])
             .file(256, 259, 0, &[X::Plain(A + 512 * KIB, 512)]);
         let h = live(&f);
-        assert_eq!((h.full, h.adds), (kib(2560, 2560), kib(1024, 1024)));
-        assert_eq!(h.sure, MIB);
+        assert_eq!((h.full, h.adds), (kib(2560, 2560), kib(2560, 2560)));
+        assert_eq!(h.sure, 2560 * KIB);
+        // Those of a snapshot too, but for what it gets from its base, or clones.
+        f.file(300, 257, 0, &[X::Plain(A, 1024)]).file(
+            300,
+            270,
+            0,
+            &[X::Plain(A + 512 * KIB, 512)],
+        );
+        for i in 0..4 {
+            f.file(300, 300 + i, 0, &[X::Plain(A + 8 * MIB, 1024)]);
+        }
+        let mut s = subject(300, false);
+        let of = |s: &Subject| {
+            let h = walk(&f, &[subject(256, true), s.clone()])[1];
+            assert_eq!(h.adds, kib(4096, 4096));
+            h.adds_most
+        };
+        assert_eq!(of(&s), kib(5632, 5632));
+        s.base = Some(256);
+        assert_eq!(of(&s), kib(4608, 4608));
+        s.clone_from = Some(256);
+        assert_eq!(of(&s), kib(4096, 4096));
     }
 
     #[test]
@@ -1069,9 +1171,7 @@ mod tests {
         .file(256, 258, 0, &[X::Packed(A, 32, 128, 64, 64)]);
         let h = live(&f);
         assert_eq!(h.full, kib(192, 96));
-        // (Not the second file's half: nobody knows which blocks it is on, so
-        // the lower figure leaves it out.)
-        assert_eq!(h.adds, kib(128, 80));
+        assert_eq!(h.adds, h.full);
         // Of an extent that an earlier subvolume had: nothing.
         f.file(300, 257, 0, &[X::Packed(A, 32, 128, 0, 128)]);
         let h = walk(&f, &[subject(256, true), subject(300, false)]);
@@ -1082,7 +1182,7 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_adds_what_nothing_before_it_has() {
+    fn a_snapshot_adds_what_its_base_hasnt() {
         let mut f = Fake::default();
         f.file(256, 257, 0, &[X::Plain(A, 1024)])
             // The same file; one whose first quarter was written anew; and
@@ -1095,12 +1195,14 @@ mod tests {
                 &[X::Plain(A + 8 * MIB, 256), X::Plain(A + 256 * KIB, 768)],
             )
             .file(300, 259, 0, &[X::Plain(A + 16 * MIB, 512)])
-            // An older one with that file still, and nothing else.
+            // The next one, with that file still, and nothing else.
             .file(301, 259, 0, &[X::Plain(A + 16 * MIB, 512)]);
-        let h = walk(
-            &f,
-            &[subject(256, true), subject(300, false), subject(301, false)],
-        );
+        let from = |id, base| Subject {
+            base: Some(base),
+            clone_from: Some(256),
+            ..subject(id, false)
+        };
+        let h = walk(&f, &[subject(256, true), from(300, 256), from(301, 300)]);
         assert_eq!(h[1].full, kib(2560, 2560));
         assert_eq!(h[1].adds, kib(768, 768));
         // A changed file may come back whole.
@@ -1111,6 +1213,9 @@ mod tests {
         );
         // Nothing of a snapshot is the live system's.
         assert_eq!((h[1].sure, h[2].sure), (0, 0));
+        // Made from the live system, that one shares nothing with the other.
+        let h = walk(&f, &[subject(256, true), from(300, 256), from(301, 256)]);
+        assert_eq!((h[2].adds, h[2].adds_most), (kib(0, 0), kib(512, 512)));
     }
 
     #[test]
@@ -1144,9 +1249,9 @@ mod tests {
     #[test]
     fn a_walk_ends_at_its_time_and_at_its_memory() {
         let mut f = many();
-        let mut w = Walk::new(&mut f, Instant::now(), MEMORY);
+        let mut w = Walk::new(&mut f, &[], Instant::now(), MEMORY);
         assert_eq!(w.subvolume(&subject(256, true)).1, Some(Stop::Time));
-        let mut w = Walk::new(&mut f, Instant::now() + LIMIT, 8 * MIB);
+        let mut w = Walk::new(&mut f, &[], Instant::now() + LIMIT, 8 * MIB);
         let (h, stop) = w.subvolume(&subject(256, true));
         assert_eq!(stop, Some(Stop::Memory));
         // What it came to is a part, and still sure.

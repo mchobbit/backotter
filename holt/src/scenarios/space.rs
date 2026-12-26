@@ -794,8 +794,8 @@ fn the_dump_records_what_each_subvolume_holds() {
     assert!(why.is_none_or(|w| w.as_str().unwrap().contains("root")));
 }
 
-/// A mounted snapshot is measured as one, and before the others: the live system may
-/// need it.  The others go in the order in which load makes them, the oldest first.
+/// Snapshots are measured in the order in which load makes them, a mounted one too,
+/// each by what it hasn't from the one it is made from.
 #[test]
 fn the_dump_measures_in_the_order_that_load_makes_them_in() {
     fn trees(_: &Path) -> std::io::Result<Box<dyn Trees>> {
@@ -808,7 +808,8 @@ fn the_dump_measures_in_the_order_that_load_makes_them_in() {
             .file(261, 301, 0, &[X::Plain(2 * A, 1024)])
             .file(261, 302, 0, &[X::Plain(3 * A, 2048)])
             .file(262, 301, 0, &[X::Plain(2 * A, 1024)])
-            .file(262, 303, 0, &[X::Plain(4 * A, 4096)]);
+            .file(262, 303, 0, &[X::Plain(4 * A, 4096)])
+            .file(263, 304, 0, &[X::Plain(5 * A, 8192)]);
         Ok(Box::new(f))
     }
     let line = |id: u32, parent: u32, of: &str, path: &str| {
@@ -822,12 +823,13 @@ fn the_dump_measures_in_the_order_that_load_makes_them_in() {
         line(260, 256, root, "@rootfs/s1"),
         line(261, 256, root, "@rootfs/s2"),
         line(262, 5, root, "<FS_TREE>/@old"),
+        line(263, 5, "-", "<FS_TREE>/@lone"),
     ];
     let r = super::bios_btrfs_runner()
         .with("btrfs subvolume list -a -p -u -q /", &l.concat())
         .with("btrfs subvolume list -a -r /", &l[1..].concat());
     let t = super::bios_btrfs();
-    let mounted = "26 1 0:25 /@rootfs / rw,relatime shared:1 - btrfs /dev/vda6 rw,space_cache=v2,subvolid=256,subvol=/@rootfs\n27 26 0:25 /@old /mnt/old rw,relatime shared:2 - btrfs /dev/vda6 rw,space_cache=v2,subvolid=262,subvol=/@old\n";
+    let mounted = "26 1 0:25 /@rootfs / rw,relatime shared:1 - btrfs /dev/vda6 rw,space_cache=v2,subvolid=256,subvol=/@rootfs\n27 26 0:25 /@old /mnt/old rw,relatime shared:2 - btrfs /dev/vda6 rw,space_cache=v2,subvolid=262,subvol=/@old\n28 26 0:25 /@lone /mnt/lone ro,relatime shared:3 - btrfs /dev/vda6 rw,space_cache=v2,subvolid=263,subvol=/@lone\n";
     t.file("/proc/self/mountinfo", mounted);
     let mut sys = Sys::new(t.root(), Box::new(r), true);
     sys.btrfs_trees = Some(trees);
@@ -835,16 +837,111 @@ fn the_dump_measures_in_the_order_that_load_makes_them_in() {
     let v = crate::report::build(&sys, os.as_ref(), "2026-11-04T00:00:00Z");
     let fs = &arr(&v, &["storage", "btrfs"])[0];
     let k = 1024;
-    assert_eq!(u(fs, &["space", "live_sure_bytes"]), 1024 * k);
+    // Not @lone: no live subvolume to make it from, but the system starts without it.
+    for figure in ["live_bytes", "live_sure_bytes"] {
+        assert_eq!(u(fs, &["space", figure]), 1024 * k, "{figure}");
+    }
     let adds = |name: &str| {
         let mut l = arr(fs, &["subvolumes"]).iter();
         let v = l.find(|v| s(v, &["path"]).ends_with(name)).unwrap();
-        u(v, &["space", "adds_bytes"])
+        ["adds_bytes", "adds_most_bytes"].map(|x| u(v, &["space", x]) / k)
     };
-    assert_eq!(
-        [adds("@old"), adds("s1"), adds("s2")],
-        [5120 * k, 0, 2048 * k]
+    assert_eq!([adds("s1"), adds("s2")], [[1024, 1024], [2048, 2048]]);
+    // (Made from the live system, which hasn't what s1 has.)
+    assert_eq!(adds("@old"), [4096, 5120]);
+}
+
+/// Reflinks, which a restore writes as files of their own (a real Fedora, 2026-12-26):
+/// 1.8 GiB, a snapshot that fstab mounts, and two old ones, each with a file of its own
+/// and three copies of that by `cp --reflink`.  The dump and the plan by it.
+#[test]
+fn reflinked_copies_in_snapshots_count_in_full() {
+    const OLD: &str = "timeshift-btrfs/snapshots/2026-11-15_10-00-01/@";
+    fn trees(_: &Path) -> std::io::Result<Box<dyn Trees>> {
+        let mut f = Fake::default();
+        for (i, tree) in [256, 260, 261, 262].into_iter().enumerate() {
+            let own = X::Plain((i as u64 + 1) << 32, 954 << 10);
+            f.file(tree, 300, 0, &[X::Packed(1 << 40, 64, 128, 0, 128)])
+                .file(tree, 301, 0, &[X::Plain(1 << 34, 1_887_436)]);
+            for copy in 0..4 {
+                if tree != 256 {
+                    f.file(tree, 400 + copy, 0, &[own]);
+                }
+            }
+        }
+        Ok(Box::new(f))
+    }
+    let line = |id: u32, parent: u32, of: &str, path: &str| {
+        format!(
+            "ID {id} gen {id} parent {parent} top level {parent} parent_uuid {of} uuid 6c8a1b2c-0000-4000-8000-000000000{id} path {path}\n"
+        )
+    };
+    let root = "6c8a1b2c-0000-4000-8000-000000000256";
+    let l = [
+        line(256, 5, "-", "@rootfs"),
+        line(260, 256, root, "@rootfs/.snapshots/1/snapshot"),
+        line(261, 256, root, "@rootfs/.snapshots/2/snapshot"),
+        line(262, 5, root, &format!("<FS_TREE>/{OLD}")),
+    ];
+    let r = super::bios_btrfs_runner()
+        .with("btrfs subvolume list -a -p -u -q /", &l.concat())
+        .with("btrfs subvolume list -a -r /", &l[1..3].concat());
+    let t = super::bios_btrfs();
+    let id = "b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf";
+    t.file("/proc/self/mountinfo", &format!("26 1 0:25 /@rootfs / rw,relatime shared:1 - btrfs /dev/vda6 rw,space_cache=v2,subvolid=256,subvol=/@rootfs\n27 26 0:25 /{OLD} /mnt/old rw,relatime shared:2 - btrfs /dev/vda6 rw,space_cache=v2,subvolid=262,subvol=/{OLD}\n"))
+        .file("/etc/fstab", &format!("UUID={id} / btrfs subvol=@rootfs,compress=zstd:1 0 0\nUUID={id} /mnt/old btrfs subvol={OLD},compress=zstd:1 0 0\n"));
+    let mut sys = Sys::new(t.root(), Box::new(r), true);
+    sys.btrfs_trees = Some(trees);
+    let os = crate::osrel::read(&sys);
+    let v = crate::report::build(&sys, os.as_ref(), "2026-11-04T00:00:00Z");
+    // On a disk whose btrfs has so many MiB; the source's had 13 GiB.
+    let on = |mib: u64| {
+        let mut v = v.clone();
+        crate::load::layout::for_each_device_mut(&mut v, |d| match d.get_str("name") {
+            Some("vda") => d.put("size_bytes", Value::from(mib * MIB + 32 * MIB)),
+            Some("vda6") => {
+                d.put("sectors", Value::from(mib * 2048));
+                let c = d.get_mut("content").unwrap();
+                set_at(c, &["device", "total_bytes"], Value::from(13 * GIB));
+                c.put("bytes_used", Value::from(4 * GIB));
+            }
+            _ => {}
+        });
+        built(&v, &REPO)
+    };
+    let (b, c) = (on(4096), on(8704));
+    let n = notes(&b, NoteCode::LiveMayNotFit);
+    assert_eq!(n.len(), 1, "{:?}", b.coded_notes());
+    let more = format!("restored with it {} more", human(4 * 954 * MIB));
+    assert!(n[0].text.contains(&more), "{}", n[0].text);
+    assert!(notes(&c, NoteCode::LiveMayNotFit).is_empty());
+    let n = notes(&c, NoteCode::SnapshotsMayNotFit);
+    let f = n[0].fields.iter().find(|(k, _)| *k == "snapshots").unwrap();
+    assert_eq!(f.1.as_array().unwrap().len(), 2, "{}", n[0].text);
+}
+
+/// What was compressed on the source may not be here: the warnings give both ends.
+#[test]
+fn a_warning_gives_both_ends_where_something_compresses() {
+    let mut v = text(&fedora(), &[("subvol=root", "subvol=root,compress=zstd:1")]);
+    let size = size(&v);
+    live(&mut v, 3 * size, 2 * size, 0);
+    let n = notes(&built(&v, &REPO), NoteCode::LiveMayNotFit);
+    let said = format!(
+        "about {} to {}, compressed",
+        human(2 * size),
+        human(3 * size)
     );
+    assert!(n[0].text.contains(&said), "{}", n[0].text);
+    live(&mut v, 2 * GIB, GIB, 0);
+    snapshots(&mut v, &[("big", 2 * size, 2 * size)]);
+    let n = notes(&built(&v, &REPO), NoteCode::SnapshotsMayNotFit);
+    let said = format!(
+        "root/big (won't be there: {} to {})",
+        human(size),
+        human(2 * size)
+    );
+    assert!(n[0].text.contains(&said), "{}", n[0].text);
 }
 
 #[test]

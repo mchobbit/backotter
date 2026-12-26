@@ -370,12 +370,12 @@ A stage that can be built and merged by itself.
 - **Never refused where something compresses on the target**, by its
   settings or by a mark on one file: "less 10 %" is no bound, as another level
   or kernel may do better.  Refusal text 2 below isn't built.
-- **`live_sure_bytes` counts each block of the disk once**, so that nothing
-  that shares extents (or a restore that would) makes it too high; and leaves
+- **`live_sure_bytes` counts each file in full**, as the archiver writes each
+  out (2026-12-26; it counted each block of the disk once), hard links once; and leaves
   out files of at most 64 KiB, which may go into the metadata.  A walk that ran
   out of time leaves a lower, still true figure.
 - **"Adds" is against everything measured before**, of all families in one
-  order.  Nothing yet depends on what load leaves out.
+  order; "adds most" against the snapshot's base and its clone source.  Nothing yet depends on what load leaves out.
 - `only_most_bytes` isn't recorded: it needs the choice of stage 1.
   `seen` and `live` are, as a snapshot no mount shows isn't in a backup yet.
 - The refusals' texts are the user's of 2026-12-26: one text for all file
@@ -409,9 +409,9 @@ first seen in.  `btrfs filesystem du` can't count in an order.
 
 | Field | In | Meaning |
 |---|---|---|
-| `full_bytes`, `full_disk_bytes` | each subvolume's `space` | its data as files hold it, and as compressed on the source; no holes |
-| `adds_bytes`, `adds_disk_bytes` | each not live | extents that neither the live system nor one before it has |
-| `adds_most_bytes`, `adds_most_disk_bytes` | each not live | the whole of every file whose list of extents no file of the live system or of one before it has |
+| `full_bytes`, `full_disk_bytes` | each subvolume's `space` | its data as files hold it, each by itself, and as compressed on the source; no holes |
+| `adds_bytes`, `adds_disk_bytes` | each not live | of each file the extents that neither the live system nor one before it has |
+| `adds_most_bytes`, `adds_most_disk_bytes` | each not live | the whole of every file that load writes: not one with the same inode and extents in the snapshot's base, nor one whose extents a file of its clone source has |
 | `only_most_bytes`, `only_most_disk_bytes` | each not live | of these, the files no later one has either |
 | `live_bytes`, `live_disk_bytes`, `live_sure_bytes` | the btrfs's `space` | the live system alone |
 | `metadata_bytes`, `secs`, `why` | the same | all copies of the metadata in use; how long it took; why something is null |
@@ -426,14 +426,23 @@ last stage fit beside these without changing them.
 wrote 145 MiB together (btrfs-snapshots.md).  The lower figure alone is too
 low; full sizes (7 × 1.1 GiB) are far too high.
 
+**Reflinks and deduplicated files.**  The archiver writes every file out in full.
+So what two files of the live system shared, they don't share after a restore, and
+both count in full.  A snapshot keeps what it shares with the one it is made from,
+file by file, and with the live subvolume that it clones from.  It doesn't keep what
+its own files share with each other.  Measured on Fedora 44 (2026-12-26): a file of
+954 MiB with three copies by `cp --reflink`, in a snapshot only, took 3.7 GiB.  Until
+then the higher figure had such files once, and a restore that ran out of room was
+foreseen to fit.  ZFS counts what a dataset's files refer to, cloned and
+deduplicated blocks each time, so its figures don't have this fault.
+
 **Why in the order of making** (2026-12-26; it was newest first).  Load makes
 them in the source's order, so that they get their IDs, and makes no more once
 the disk is full.  So each figure is what is written when its turn comes.  The
 oldest carries what all the others share: if it is deleted again for a live one,
 it frees less than its figure, and more may be missing than the warning names.
 
-The higher one can still be too low: a file that changed and changed back, or
-a directory that was renamed, in snapshots only (the clone source is the live
+The higher one can still be too low: a directory that was renamed, in snapshots only (the clone source is the live
 system); any renamed directory, with an archiver that has no clone check.  The
 reserve holds against those.
 

@@ -458,11 +458,11 @@ fn mint27_backshot1_keyscript() {
 }
 
 /// Refused: a Linux Mint other than 22 or 27 (23 to 26 and 28 don't exist
-/// yet, or aren't checked), at dump and at load, and LMDE (ID linuxmint,
-/// its own `VERSION_ID`).
+/// yet, or aren't checked), at dump and at load.  (LMDE, by the same ID:
+/// `scenarios/lmde7.rs`.)
 #[test]
 fn mint27_refusals() {
-    for ver in ["26", "28", "7"] {
+    for ver in ["26", "28"] {
         let o = crate::osrel::parse(&OS_RELEASE.replace("VERSION_ID=\"27\"", &format!("VERSION_ID=\"{ver}\"")));
         let e = crate::osrel::check_supported(Some(&o)).unwrap_err();
         assert!(e.contains(&format!("(ID=linuxmint, VERSION_ID={ver})")), "{e}");

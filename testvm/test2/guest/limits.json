@@ -69,6 +69,16 @@
    "why": "fstab's proc line mounts /proc again over the one rc.sysinit made, and with it binfmt_misc twice, at every boot of both guests (the installer's fstab has the line); harmless, the same file systems (docs/design/pclinuxos.md PC3: the hooks of update 2 on Cage, 2026-12-02, and PC4's probe on Chopin)"
   }
  },
+ "pearos2611": {
+  "after:boot-state": {
+   "lines": ["state degraded"],
+   "why": "bootsound.service fails at every boot of the guest (below), so the system is degraded (docs/design/pearos.md, What GuestTest2 found)"
+  },
+  "after:failed-units": {
+   "lines": ["failed bootsound.service"],
+   "why": "pearOS's stock unit (package pearos-bootsound 26.6.2-1, unmodified, enabled by the package itself) plays a WAV with mpv at every boot and has no condition on a sound card; the farm's VM has none, so mpv ends with exit status 2, \"Could not open/initialize audio device\" (that command run by hand on the read-only image without /dev/snd, Clementi, 2026-12-26; with --ao=null it plays). Before and after the update alike, in both runs: t2v-20261214T0530-a4ad (Czerny) and t2v-20261225T0654-dcbb (Clementi). On the A100, which has a sound card, no unit failed (BackShot1, 2026-12-12) (docs/design/pearos.md, What GuestTest2 found)"
+  }
+ },
  "pikaos4": {
   "image:sources": {
    "lines": ["no -security suite in apt's sources"],

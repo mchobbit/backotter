@@ -11,10 +11,10 @@ pub const LINE_MAX: usize = 1 << 20;
 /// The most one file's block may take.
 pub const BLOCK_MAX: usize = 16 << 20;
 /// The largest `filelist.N` taken; its names are held for the comparison
-/// with the set.  The real one's largest is 130 KB.
+/// with the set.  The largest seen in a real backup is 1.3 MB.
 pub const FILELIST_MAX: u64 = 256 << 20;
-/// The most names in one: a list of empty lines would take many times its
-/// own size.
+/// The most names in one file list: a list of empty lines would take many
+/// times its own size.
 pub const NAMES_MAX: usize = 4 << 20;
 
 /// Linux's own limits: one attribute's name, and all of a file's together
@@ -26,23 +26,23 @@ const ATTR_NAMES_MAX: usize = 64 << 10;
 ///
 /// # Errors
 ///
-/// It can't be read, or is over `FILELIST_MAX`.
+/// It can't be read, is over `FILELIST_MAX`, or has over `NAMES_MAX` names.
 pub fn names(r: &mut dyn BufRead) -> Result<Vec<Vec<u8>>, String> {
-    let mut all = Vec::new();
-    let mut left = usize::try_from(FILELIST_MAX).unwrap_or(usize::MAX);
+    // autorewritten
+    let mut names = Vec::new();
     let mut lines = Lines::new(r);
+    let mut left = usize::try_from(FILELIST_MAX).unwrap_or(usize::MAX);
     loop {
-        match lines.next(left)? {
-            Line::End => return Ok(all),
+        let name = match lines.next(left)? {
+            Line::Is(name) => name,
             Line::TooLong => return Err(format!("it is over {FILELIST_MAX} bytes")),
-            Line::Is(_) if all.len() == NAMES_MAX => {
-                return Err(format!("it has over {NAMES_MAX} names"));
-            }
-            Line::Is(l) => {
-                left = left.saturating_sub(l.len() + 1);
-                all.push(l);
-            }
+            Line::End => return Ok(names),
+        };
+        if names.len() == NAMES_MAX {
+            return Err(format!("it has over {NAMES_MAX} names"));
         }
+        left = left.saturating_sub(name.len() + 1);
+        names.push(name);
     }
 }
 

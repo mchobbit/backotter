@@ -341,7 +341,7 @@ ON_TIMEOUT=7200 on backotter "sudo -n bash -c 'cd / && bash $P/lmde-bootstrap.sh
 rc=$?
 set -e
 echo "  lmde-bootstrap.sh: exit $rc after $((SECONDS - t0)) s (bootstrap.log)"
-grep -E '^copy took|^swap: |^kernel: |^live packages to purge: |update-initramfs' "$W/bootstrap.log" || true
+grep -E '^copy took|^swap: |^zram-reset: |^kernel: |^live packages to purge: |update-initramfs' "$W/bootstrap.log" || true
 tail -n 3 "$W/bootstrap.log"
 SWAP_MB=$(sed -n 's/^swap: \([0-9][0-9]*\) MB.*/\1/p' "$W/bootstrap.log" | head -n 1)
 check "lmde-bootstrap.sh ran to the end" grep -qx BKO-LMDE-INSTALL-OK "$W/bootstrap.log"

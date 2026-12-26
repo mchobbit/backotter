@@ -12,8 +12,10 @@ branch `os/lmde` (docs/os-branches.md).
 - **The rehearsal passed in run 2 (2026-12-26),** all four boots, BackShot1's
   bs1-adopt included. Run 1, the same day, failed at the teardown only; its
   cause is fixed. See "The rehearsal", below.
-- Written, not built yet: `testvm/make-lmde.sh`, the private test guest
-  `lmde7`. See "HoltTest".
+- Written: `testvm/make-lmde.sh`, the private test guest `lmde7`. **Its first
+  build (2026-12-26) failed on one check:** the rescue stick's own swap didn't
+  come back. The install itself was fine. The fix is in the bootstrap and has
+  had no run yet. See "HoltTest".
 - Still to do: that guest, its restore comparison (HoltTest1), and BackShot1
   on a testbed. LMDE 7 has booted in QEMU only.
 
@@ -462,6 +464,41 @@ because the promoted `bko-holt` refuses LMDE 7.
 
 **The records** land in `/bkoscratch/holttest1d/lmde1/lmde7/` on Chopin:
 `report.txt` (last line `RESULT:`), `logs/`, `dumps/`.
+
+### Guest build 1 (2026-12-26, Chopin): FAIL
+
+Records: `/bkoscratch/lmde-wt/guest1` on Chopin. One check failed, "the
+stick's own swap is back as it was", so the build stopped after the rescue
+boot. The install ended with BKO-LMDE-INSTALL-OK.
+
+**Shown by the logs:**
+
+- The bootstrap stopped `dev-zram0.swap` at 22:41:40, and systemd logged the
+  swap as off.
+- At 22:47:15 it started the unit again. `systemd-zram-setup@zram0.service`
+  failed with "Device or resource busy", and the kernel said "zram: Can't
+  change algorithm for initialized device". So zram0 was still set up.
+- All 4 tries failed. Nothing between them reset zram0.
+
+**Not shown, only likely:** why it was still set up. The setup service resets
+zram0 when it stops, and the kernel refuses that while anything has the device
+open. udev's blkid may have opened it just as the swap went off;
+docs/design/openkylin.md ("Rehearsal nine") names the same narrow window. The
+kept log lines don't cover 22:41:40, so nothing shows a refused reset. It
+doesn't happen each time: run 2 was fine with the same code.
+
+**The fix** (`zram_unset` in `lmde-bootstrap.sh`), after openkylin's:
+
+- When the swap goes off, and before each start, the script waits for the
+  setup service to stop. Then it reads zram0's size.
+- If zram0 is still set up, it runs `zramctl --reset`, up to 5 times.
+- It never does that to a zram in use as a swap or mounted, nor to one the
+  script didn't turn off itself, nor to one that no systemd unit manages.
+- **The next run tells more.** A `zram-reset:` line means the reset was needed.
+  Under it are the processes that have zram0 open and the journal's lines from
+  that moment. No such line: zram0 was reset as it should be.
+
+The rehearsal's check is as strict as before.
 
 ### What to read after the run
 

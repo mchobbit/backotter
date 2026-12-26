@@ -367,7 +367,7 @@ ROOT_MB=$(root_mb "$(blockdev --getsize64 "$DISK")" "$SWAP_MB")
 # namespaces.  The target is mounted at the live root's /target, the
 # squashfs at its /source and the ISO at its /run/live/medium, where the
 # installer has them.
-HOST_SWAPS=() PROC_SWAPS=/proc/swaps OPENED=no VG_UP=no
+HOST_SWAPS=() PROC_SWAPS=/proc/swaps SYS_BLOCK=/sys/block OPENED=no VG_UP=no
 in_chroot_procs() {
     local p r
     for p in /proc/[0-9]*; do
@@ -400,10 +400,55 @@ swap_unit() {
     [[ $(systemctl show --property=ActiveState --value "$u" 2>/dev/null) == active ]] || return 1
     printf '%s\n' "$u"
 }
+# zram_set_up NAME: zram NAME (zram0) is set up (it has a size).  The kernel
+# refuses a new algorithm or size then (EBUSY), and with it the start of
+# zram-generator's setup service.
+zram_set_up() { [[ -r $SYS_BLOCK/$1/disksize && $(<"$SYS_BLOCK/$1/disksize") != 0 ]]; }
+# zram_in_use NAME: zram NAME is a swap or mounted.
+zram_in_use() {
+    awk -v d="/dev/$1" '$1 == d { f = 1 } END { exit !f }' "$PROC_SWAPS" || findmnt -rn -S "/dev/$1" >/dev/null
+}
+# zram_unset DEV: DEV, if it is a zram whose swap unit host_swaps_off stopped
+# (in HOST_SWAPS with a unit) and it isn't in use, emptied for its setup
+# service to set up anew.  The service's own ExecStop does that (a write to
+# the zram's reset); the kernel refuses it while anything has the device
+# open, and the service can still be stopping when systemctl stop of the swap
+# unit is back, so it is waited for first.  Says so if the reset was still
+# needed (guest build 1), with what may show why, then tries it itself, 5
+# times (openkylin-bootstrap.sh's way).  Fails if DEV stays set up.
+zram_unset() {
+    local z=${1#/dev/} r s u ours=no try err
+    [[ $z =~ ^zram[0-9]+$ ]] || return 0
+    for r in ${HOST_SWAPS[@]+"${HOST_SWAPS[@]}"}; do
+        read -r s _ u <<<"$r"
+        [[ $s != "$1" || $u == - ]] || ours=yes
+    done
+    [[ $ours == yes ]] || return 0
+    ! zram_in_use "$z" || return 0
+    systemctl stop "systemd-zram-setup@$z.service" >/dev/null 2>&1 || true
+    zram_set_up "$z" || return 0
+    {
+        echo "zram-reset: $1 is still set up (disksize $(<"$SYS_BLOCK/$z/disksize")) though its setup service has stopped"
+        find /proc/[0-9]*/fd -lname "$1" 2>/dev/null | cut -d/ -f3 | sort -u |
+            while read -r s; do echo "  has it open: $s $(cat "/proc/$s/comm" 2>/dev/null)"; done
+        journalctl -b --no-pager -n 300 2>/dev/null | grep -iF zram | tail -n 6 | sed 's/^/  journal: /'
+    } >&2 || true
+    for try in 1 2 3 4 5; do
+        if command -v udevadm >/dev/null; then udevadm settle --timeout=10 || true; fi
+        if zram_in_use "$z"; then echo "zram-reset: $1 is in use again: left alone" >&2; return 0; fi
+        err=$(zramctl --reset "$1" 2>&1) || true
+        if ! zram_set_up "$z"; then echo "zram-reset: $1 reset on try $try" >&2; return 0; fi
+        sleep 1
+    done
+    echo "zram-reset: couldn't reset $1: ${err:-zramctl --reset said nothing, and it is still set up}" >&2
+    return 1
+}
 # host_swaps_off SWAPS: every swap in SWAPS (/proc/swaps) off until the end,
 # each recorded in HOST_SWAPS as "DEV PRIORITY UNIT" (UNIT - for none).  A
 # swap a systemd unit holds goes off through systemctl (zram-generator's
-# setup service is BindsTo= its swap unit: a bare swapoff resets the device).
+# setup service is BindsTo= its swap unit: a bare swapoff resets the device),
+# and a zram is seen to be reset (zram_unset; only a warning here, since
+# swap_unit_start tries again).
 host_swaps_off() {
     local s prio u
     while read -r s _ _ _ prio; do
@@ -415,17 +460,20 @@ host_swaps_off() {
             swapoff "$s" || die "couldn't turn the rescue's swap $s off"
         fi
         HOST_SWAPS+=("$s $prio $u")
+        zram_unset "$s" || true
         echo "the rescue's swap $s is off until the end (priority $prio$([[ $u == - ]] || echo ", $u"))"
     done < <(tail -n +2 "$1")
 }
-# swap_unit_start UNIT: systemctl start UNIT.  If that fails (once, on a
-# rehearsal: "A dependency job for dev-zram0.swap failed"), a few lines on
+# swap_unit_start UNIT DEV: systemctl start UNIT, whose swap is DEV; before
+# each try, zram_unset DEV.  If that fails (guest build 1, and once in another
+# bootstrap's rehearsal: "A dependency job for dev-zram0.swap failed"), a few lines on
 # why to stderr (systemctl status of UNIT and the services it Requires= or
 # BindsTo=, such as systemd-zram-setup@zram0.service, and the journal's last
 # lines on zram or UNIT), then up to 3 more tries, each after udevadm settle
 # and reset-failed of UNIT and those services.
 swap_unit_start() {
     local u=$1 deps try
+    zram_unset "$2" || true
     systemctl start "$u" && return 0
     deps=$(systemctl show --property=Requires --property=BindsTo --value "$u" 2>/dev/null |
         tr ' ' '\n' | grep -E '^[^[:space:]]+\.service$' | sort -u | tr '\n' ' ') || deps=
@@ -441,6 +489,7 @@ swap_unit_start() {
         # shellcheck disable=SC2086
         systemctl reset-failed "$u" $deps 2>/dev/null || true
         sleep 2
+        zram_unset "$2" || true
         if systemctl start "$u"; then echo "started $u on try $try" >&2; return 0; fi
     done
     return 1
@@ -451,7 +500,7 @@ host_swaps_back() {
     local r s prio u now
     for r in ${HOST_SWAPS[@]+"${HOST_SWAPS[@]}"}; do
         read -r s prio u <<<"$r"
-        if [[ $u != - ]]; then swap_unit_start "$u" || echo "couldn't start $u ($s) again" >&2
+        if [[ $u != - ]]; then swap_unit_start "$u" "$s" || echo "couldn't start $u ($s) again" >&2
         elif (( prio >= 0 )); then swapon -p "$prio" "$s" || echo "couldn't turn $s on again" >&2
         else swapon "$s" || echo "couldn't turn $s on again" >&2
         fi

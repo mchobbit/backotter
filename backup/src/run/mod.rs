@@ -1347,12 +1347,14 @@ struct Window {
     remounted: std::collections::BTreeSet<String>,
 }
 
-/// The dumps of steps 6 and 10: the first's disks, no header kept.
+/// The dumps of steps 6 and 10: the first's disks, no header kept, nothing
+/// measured (they are only compared).
 fn dump_again(req: &bko_holt::DumpRequest) -> bko_holt::DumpRequest {
     bko_holt::DumpRequest {
         compact: true,
         only: req.only.clone(),
         keyboard_desktop: req.keyboard_desktop,
+        no_sizes: true,
         ..Default::default()
     }
 }

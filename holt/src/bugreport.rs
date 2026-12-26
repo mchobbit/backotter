@@ -189,7 +189,7 @@ pub fn main(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
         Some(d) => Sys::sysroot(d, crate::sys::euid() == 0),
-        None => Sys::host(),
+        None => Sys::host().without_sizes(),
     };
     let now = crate::timestamp();
     let path = a.output.clone().unwrap_or_else(|| {

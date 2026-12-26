@@ -11,12 +11,12 @@ not on the install (Rehearsal, below). bko-holt's `ultramarine 45` row is in
 PASSed on Cinqcent on 2026-12-14: fsmeta 0 differences, judge 0 of 819
 fields ("The farm guest (ultramarine45)"); the user approved that restore
 output on 2026-12-15. The gate in docs/os-branches.md is met; the Mac merged the branch
-into main on 2026-12-15 (548c86c6, not pushed; the branch is not deleted yet).
-The farm guest is registered (7ab746b2, held until its first HoltTest2 PASS)
-and published (`i26f8171149163b18`, 2026-12-15; "The farm guest
-(ultramarine45)"). bs1-adopt's `no_sleep()` left /etc/systemd/sleep.conf.d
-labelled etc_t, not systemd_conf_t (Fourth run); fixed on
-`fix/bs1-sleep-label` (restorecon after the write, and on an unchanged
+into main on 2026-12-15 (548c86c6); origin's branch was deleted on 2026-12-26.
+The farm guest is registered (7ab746b2) and published (`i26f8171149163b18`,
+2026-12-15); its first HoltTest2 run PASSed on 2026-12-26, so its dump is in
+the corpus and its Test2 hold is gone ("The farm guest (ultramarine45)").
+bs1-adopt's `no_sleep()` left /etc/systemd/sleep.conf.d labelled etc_t, not
+systemd_conf_t (Fourth run); fixed on `fix/bs1-sleep-label` (restorecon after the write, and on an unchanged
 drop-in), now merged into main.
 
 Ultramarine Linux 45 "Cyberdyne", KDE Plasma edition (FyraLabs, based on
@@ -378,7 +378,14 @@ so the drive and nodrive boots did not run:
   `restorecon -v` on the drop-in, and on its directory when that holds
   nothing else, after writing it and also when it is unchanged (machines
   adopted before the fix); never `-R`, and a failure is only a note. The
-  rehearsal's `labels adopt` check doesn't cover the path yet.
+  rehearsal's `labels adopt` check now covers the path, and `sleep_labels`
+  checks that the directory and the drop-in exist and are `systemd_conf_t`
+  (`sleep-labels.txt`). Rehearsed with these checks on 2026-12-26 (czerny,
+  e02628973, the rescue test image `20261225.d5ed3d3`): PASS, every boot.
+  On the real SELinux system both are
+  `unconfined_u:object_r:systemd_conf_t:s0` (restorecon without `-F` keeps
+  the user), and `restorecon -nvR` finds nothing to change. Records:
+  czerny:/bkoscratch/um45-rehearsal-sleep-20261226.
 - Also on the disk, not seen by the check: two AVC denials at boot
   (`nnp_transition` and `connectto` for `udevadm settle` in
   `ultramarine-dgpu-detect.service`). They are the image's own at every
@@ -436,9 +443,9 @@ BLS entries, load's log, and the directories those are in). judge: 0
 differences and 19 ignored (times, usage, btrfs subvolume UUIDs, zram) of
 819 fields. The restored disk booted through the Ultramarine NVRAM entry,
 its state the source's, `degraded`. Records: Cinqcent
-`/bkoscratch/holttest1d/um1/ultramarine45/`; the guest is kept in
-`/bkoscratch/ultramarine-wt/vms/ultramarine45` there, its `vms/` link and
-the ISO's copy removed.
+`/bkoscratch/holttest1d/um1/ultramarine45/`; the guest was kept in
+`/bkoscratch/ultramarine-wt/vms/ultramarine45` there until 2026-12-26, its
+`vms/` link and the ISO's copy removed before.
 
 **Registered in Test2 (2026-12-15, on main after the merge)**, the way
 main registered tuxedo (b89ae639, ef745b5a) and deepin25 (aa44d14d):
@@ -462,23 +469,45 @@ main registered tuxedo (b89ae639, ef745b5a) and deepin25 (aa44d14d):
   `established` is false until its first GuestTest2 run.
 - `estimates.tsv`: holt 6.45 gm (um1's 387 s), guest 13.98 gm (as
   kubuntu2604's, until measured). `holttest1d/ram-sizes.tsv`: D 14 / MEM 5
-  (um1's peaks 10.2 GiB and 2.7 GiB; the peak rule alone gives 12 and 4).
+  (um1's peaks 10.2 GiB and 2.7 GiB; the peak rule alone gives 12 and 4;
+  the first HoltTest2 run's, 10.2 and 2.5 GiB, change neither).
 - `holttest1all.batch`'s 1F line, the holttest1d README's 1F row, plan.py's
   source count (108), `rebuild-one.sh`'s `ultramarine45` recipe (the ISO in
   rebuild-inputs/ultramarine45, czerny's; the rescue test image
   kubuntu2604-rescue's, cinqcent's; reserve 8 10), with a test.
 - The p2 world has the guest; the goldens were re-blessed (`T2_GOLDEN=bless`:
   the new cells, totals, shifted row ids and gate:selftest's spec digest).
-- `holds.json` holds it until its first HoltTest2 PASS gives
-  holt/tests/corpus its dump. The first run is the owner's, under the farm
-  claim, on Chopin, which has the folder in `vms/ultramarine45`:
+- `holds.json` held it until its first HoltTest2 PASS gave
+  holt/tests/corpus its dump (released 2026-12-26, below). The first run was
+  the owner's, under the farm claim, on Chopin, which has the folder in
+  `vms/ultramarine45`:
   `T2_UNHOLD=ultramarine45 testvm/test2/t2 HoltTest2 ultramarine45 --hosts chopin`.
-  After a PASS: its dump (holt/tests/corpus/README.md, Adding a source), its
-  measured peak in ram-sizes.tsv, then the hold goes.
-- `janitor-rules.tsv` parks Cinqcent's `/bkoscratch/ultramarine-wt` (the
+  After the PASS: its dump (holt/tests/corpus/README.md, Adding a source),
+  its measured peak in ram-sizes.tsv, then the hold went.
+- `janitor-rules.tsv` parked Cinqcent's `/bkoscratch/ultramarine-wt` (the
   guest's first copy, um1's bko-holt and logs) for 30 days, above
-  `/bkoscratch/*-wt`'s 21: once Chopin's copy is published, and with the
-  user's OK, it goes, and `vm-store link ultramarine45` runs there.
+  `/bkoscratch/*-wt`'s 21. It was deleted on 2026-12-26 (below), and its row
+  with it.
+
+**First HoltTest2 run: PASS (2026-12-26).** `t2h-20261226T1923-f27e` on
+Chopin, from Bigfoot, base 583c022fe, bko-holt code `9e8d230fc832`, ledger
+row `chopin-20261226T201255Z-dbb04148`: fsmeta 0 differences, 13 from the
+boot stage; the dumps 0 differences, 20 ignored, of 825 fields; the restored
+disk booted through the `Ultramarine` NVRAM entry with SELinux enforcing, its
+state the source's, `degraded`. Peaks 10.2 GiB of RAM disk and 2.5 GiB of
+memory, 402 s.
+
+The corpus dump went in the same day, from that run (corpus README, "Adding
+a source"): collected and built twice on Chopin in a private directory (the
+same sha256, 21 identifiers, a plan of 142 lines, check_plan ok), `--scan` 0
+findings on all six farm hosts and leakscan 0 on Bigfoot, the plans too.
+golden_plans' report differed in ultramarine45 only (new, no invariant
+broken); plan.txt and plan.json blessed, no other guest's files changed. The
+hold's line is out of holds.json, so HoltTest2 runs ultramarine45 without
+`T2_UNHOLD`. bko-mondo's matrix and model results, which read the corpus,
+have the guest's disks too. A guest with a dump is also a BackShot2 source;
+at D 14 this one is slimmed there (testvm/backshot2/README.md, "Slimming"),
+and no BackShot2 run has prepared it yet.
 
 **HoltTest from this branch.** On os/ultramarine the guest was not
 registered in Test2: that is adding a farm guest, which an OS branch doesn't
@@ -548,7 +577,8 @@ ssh "$H" 'rm ~/backotter-work/vms/ultramarine45'      # once it is done
   the fsmeta/judge comparison: the user approves `report.txt`,
   `logs/fsjudge.txt` and `logs/judge.txt`.
 - Registration, a vm-store publish and the corpus dump go to the main
-  machine after the merge (registration: above, 2026-12-15).
+  machine after the merge (registration: above, 2026-12-15; the dump:
+  2026-12-26).
 
 ## Real run
 
@@ -614,6 +644,9 @@ the qcow2's sha256 `5fe0ce51…` equal to Cinqcent's) went in with
 (the user's choice): the plain publish was refused by the floor (6.11 GiB more
 would have left 162.76 GiB on /bkoscratch/bko-store, under 200 GiB), the
 reflinked copy takes 0.00 GiB new. Version `i26f8171149163b18`, the first.
-Cinqcent still has its copy (parked in janitor-rules.tsv); after the user's OK
-to delete it: remove it and `/bkoscratch/ultramarine-wt`'s guest folder, then
-`vm-store link ultramarine45` there and `vm-store relink-caches ultramarine45`.
+Cinqcent's `/bkoscratch/ultramarine-wt`, with its copy of the guest, was
+deleted on 2026-12-26 with the user's OK (its qcow2's sha256 equal to
+Chopin's published copy). `vm-store link ultramarine45` ran there the same
+day: `vms/ultramarine45` is the published version, the qcow2's sha256 the
+same. Still open: `vm-store relink-caches ultramarine45` on Chopin, for the
+other cache hosts.

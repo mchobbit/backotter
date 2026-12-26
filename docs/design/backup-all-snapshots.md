@@ -355,6 +355,44 @@ snapshot is still made empty with a note, as today.
 
 A stage that can be built and merged by itself.
 
+**Built 2026-12-26** (btrfs_sizes.rs, load/space.rs), without load's
+`--fs-snapshots none`.  What building it changed:
+
+- **The backup is asked before anything is refused.**  `live_sure_bytes` alone
+  is no lower bound of the restore: it is the source's, and a backup may have
+  less (folders left out, files deleted before they were read), which load
+  can't tell from the dump.  So where the figure is over the size, load runs
+  `rustic-bko ls --json --long` with the restore's own exclusions and adds up
+  the files over 64 KiB without holes, hard links once.  It refuses only if
+  that sum doesn't fit either, and names the lower of the two.  Where it can't
+  ask (no `--repo`, restic, a password to type, a listing that fails), it warns.
+  The listing is never run for a restore that the figures say fits.
+- **Never refused where something compresses on the target**, by its
+  settings or by a mark on one file: "less 10 %" is no bound, as another level
+  or kernel may do better.  Refusal text 2 below isn't built.
+- **`live_sure_bytes` counts each file in full**, as the archiver writes each
+  out (2026-12-26; it counted each block of the disk once), hard links once; and leaves
+  out files of at most 64 KiB, which may go into the metadata.  A walk that ran
+  out of time leaves a lower, still true figure.
+- **"Adds" is against everything measured before**, of all families in one
+  order; "adds most" against the snapshot's base and its clone source.  Nothing yet depends on what load leaves out.
+- `only_most_bytes` isn't recorded: it needs the choice of stage 1.
+  `seen` and `live` are, as a snapshot no mount shows isn't in a backup yet.
+- The refusals' texts are the user's of 2026-12-26: one text for all file
+  systems, details at the end.
+- **fit.rs** goes by the live system and the snapshots that a backup has, with
+  both copies of the metadata, where that is less than `used_bytes`.  Not by the
+  live system alone: load still makes the snapshots before the system can
+  start, so a shrink they don't fit would fail half-way.  With stage 1, drop
+  the snapshots there.
+- **Measured** (Fedora 44, 81,000 files, with compressed, reflinked, sparse and
+  reserved data and 3 snapshots): 2920 to 3011 MiB by the figures where the new
+  disk compresses, 2982 MiB after the restore; 4113 to 4204 MiB where it
+  doesn't, 4225 MiB after it (0.5 % over the higher figure).  Reserved space
+  comes back as written zeros, so the figures count it.  The walk took 1.4 s.
+- Without figures load only warns, from the superblock; it doesn't list an
+  older backup.
+
 ### What the backup records
 
 Quotas are never turned on.  Where they are on, their figures are recorded as
@@ -362,20 +400,20 @@ today but not used: "exclusive" misses what two snapshots share and the live
 system no longer has.  `used_bytes` (statvfs) counts the whole btrfs, with its
 snapshots.  So the dump measures itself: it walks each subvolume's inode and
 extent items (`BTRFS_IOC_TREE_SEARCH_V2`, metadata only), **the live ones
-first, then the others in the order load chooses them**: those that aren't
-snapshots, then the snapshots, each newest first (the same code decides both).
+first, then the others in the order load makes them** (`shared::plan_among`
+decides both): what the live system may need, then the other snapshots, in the
+source's order.
 It keeps one bit per 4 KiB of extents already seen (32 MiB of memory per TiB
 of data) and a hash of each file's list of extents, with the subvolume it was
 first seen in.  `btrfs filesystem du` can't count in an order.
 
 | Field | In | Meaning |
 |---|---|---|
-| `full_bytes`, `full_disk_bytes` | each subvolume's `space` | its data as files hold it, and as compressed on the source; no holes |
-| `adds_bytes`, `adds_disk_bytes` | each not live | extents that neither the live system nor one before it has |
-| `adds_most_bytes`, `adds_most_disk_bytes` | each not live | the whole of every file whose list of extents no file of the live system or of one before it has |
+| `full_bytes`, `full_disk_bytes` | each subvolume's `space` | its data as files hold it, each by itself, and as compressed on the source; no holes |
+| `adds_bytes`, `adds_disk_bytes` | each not live | of each file the extents that neither the live system nor one before it has |
+| `adds_most_bytes`, `adds_most_disk_bytes` | each not live | the whole of every file that load writes: not one with the same inode and extents in the snapshot's base, nor one whose extents a file of its clone source has |
 | `only_most_bytes`, `only_most_disk_bytes` | each not live | of these, the files no later one has either |
 | `live_bytes`, `live_disk_bytes`, `live_sure_bytes` | the btrfs's `space` | the live system alone |
-| `all_bytes`, `all_disk_bytes` | the same | live, plus every `adds_most_bytes` |
 | `metadata_bytes`, `secs`, `why` | the same | all copies of the metadata in use; how long it took; why something is null |
 
 `space` is an object of its own everywhere, so that the folder sizes of the
@@ -388,13 +426,23 @@ last stage fit beside these without changing them.
 wrote 145 MiB together (btrfs-snapshots.md).  The lower figure alone is too
 low; full sizes (7 × 1.1 GiB) are far too high.
 
-**Why newest first.**  Measured in the chain's order, the oldest carries what
-all the others share, so dropping it would change every other figure by an
-unknown amount.  Newest first, each figure already assumes that nothing after
-it is there.  Neither figure depends on which base load takes.
+**Reflinks and deduplicated files.**  The archiver writes every file out in full.
+So what two files of the live system shared, they don't share after a restore, and
+both count in full.  A snapshot keeps what it shares with the one it is made from,
+file by file, and with the live subvolume that it clones from.  It doesn't keep what
+its own files share with each other.  Measured on Fedora 44 (2026-12-26): a file of
+954 MiB with three copies by `cp --reflink`, in a snapshot only, took 3.7 GiB.  Until
+then the higher figure had such files once, and a restore that ran out of room was
+foreseen to fit.  ZFS counts what a dataset's files refer to, cloned and
+deduplicated blocks each time, so its figures don't have this fault.
 
-The higher one can still be too low: a file that changed and changed back, or
-a directory that was renamed, in snapshots only (the clone source is the live
+**Why in the order of making** (2026-12-26; it was newest first).  Load makes
+them in the source's order, so that they get their IDs, and makes no more once
+the disk is full.  So each figure is what is written when its turn comes.  The
+oldest carries what all the others share: if it is deleted again for a live one,
+it frees less than its figure, and more may be missing than the warning names.
+
+The higher one can still be too low: a directory that was renamed, in snapshots only (the clone source is the live
 system); any renamed directory, with an archiver that has no clone check.  The
 reserve holds against those.
 
@@ -470,8 +518,10 @@ all of them fit".
 - **How sure**: compression can go either way, reflinked and deduplicated
   files are written apart, and btrfs sets its own space aside.  That is why
   only the sure figure refuses.
-- fit.rs uses the live figure in place of `used_bytes` where it is recorded,
-  so a shrink is no longer refused for snapshots' sake.
+- Where the live figure is recorded, fit.rs refuses a shrink neither for
+  snapshots' sake nor for room to spare, only below what mkfs.btrfs makes: the
+  check here has the last word, and asks the backup.  A tenth of the file system,
+  1 GiB at least and 50 GiB at most, should stay free; with less it warns.
 
 ### Every new refusal, with its text (for the user to approve)
 
@@ -495,10 +545,11 @@ all of them fit".
    > pool made here holds 238.5 GiB at most.  They can't fit.  Nothing was
    > written.  Restore to a bigger disk.
 
-Today's two stay: fit's `data_wont_fit` (now with the live figure, so rarer)
-and the top level's `uncompressed_bytes` problem, for dumps without figures.
+Today's two stay, for dumps without figures: fit's `data_wont_fit` and the top
+level's `uncompressed_bytes` problem.
 
-The snapshots' warning, not a refusal:
+The snapshots' warning, not a refusal (as stage 1's, with the choice above, will
+have it; what is built now is under "By itself"):
 
 > WARNING: btrfs UUID: not all 14 snapshots fit.  The file system made here
 > holds 119.0 GiB; the live system takes 61.2 GiB, and 11.9 GiB are kept free
@@ -512,8 +563,17 @@ The snapshots' warning, not a refusal:
 **By itself**: this stage brings load's `--fs-snapshots none` for the
 snapshots saved today, so that the option exists.  The choice and the reserve
 are stage 1's; alone, stage 1 has no figures and goes by "Without figures".
-Alone, this stage only warns, and says that load would stop before the system
-starts.
+Until then load makes them in the source's order (btrfs-snapshots.md), and the
+warning says so:
+
+> btrfs UUID: WARNING: not all 14 snapshots may fit: the file system made here can
+> hold 119 GiB; the live system takes about 61.2 GiB, and 11.9 GiB should stay
+> free.  That leaves 45.9 GiB, and the snapshots need 81.4 GiB to 96.0 GiB.  Load
+> restores the live system first, then the snapshots in the order in which the
+> source made them, till the disk is full.  By the estimate these will or may be
+> missing: .snapshots/9/snapshot (won't be there: 4 GiB to 5 GiB), ...  The restore
+> goes on without them, names them at its end and ends with exit status 7; they
+> stay in the backup.  Restore to a bigger disk to have them all
 
 ## Leaving snapshots out
 
@@ -602,7 +662,7 @@ Each can be tested and merged by itself.
 | | What | Done when |
 |---|---|---|
 | 1 (agreed) | **Live first**, for the snapshots saved today: the `snapshots` stage, the completeness check, the reserve and the choice, the failure rule, exit 7, Try again | the failure tests below pass on Tumbleweed and Garuda |
-| 2 (agreed) | **The space check**, with the recorded sizes (btrfs and ZFS), the skipped ones named before the erase, `--no-space-check` and load's `--fs-snapshots none` | the estimate tests below give their errors |
+| 2 (built, but for the last) | **The space check**, with the recorded sizes (btrfs and ZFS), the skipped ones named before the erase, `--no-space-check` and load's `--fs-snapshots none` | the estimate tests below give their errors |
 | 3 | **Restore of unreached subvolumes**: the row, step 4, `NotMade` replaced | BigLinux with a hand-made row |
 | 4 | **The dump and the backup tools** write the row: stick, BackShot1, then bko-backup | BigLinux and Nobara end to end |
 | 5 | **Leaving out**: the switch at the backup, patterns, kinds, tags, the screens | plan and dump name each one left out |

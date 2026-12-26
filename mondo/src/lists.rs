@@ -57,6 +57,7 @@ pub struct XattrBlock {
 /// One file's ACL, from `getfacl --all-effective -P`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AclBlock {
+    /// As `XattrBlock::path`.
     pub path: Vec<u8>,
     /// Names, or numbers where the source had no name.
     pub owner: Vec<u8>,
@@ -80,24 +81,34 @@ impl<R: BufRead> XattrList<R> {
     ///
     /// # Errors
     ///
-    /// `Bad` for a block that makes no sense, or the list as a whole.
+    /// `Block` for a block that can't be used, `End` where the list can't be
+    /// read any further.
     pub fn block(&mut self) -> Result<Option<XattrBlock>, ListError> {
+        // autorewritten
         let Some((path, lines)) = self.blocks.next()? else {
             return Ok(None);
         };
-        let attrs: Result<Vec<Xattr>, _> = lines.iter().map(|l| xattr(l)).collect();
-        let text = match attrs {
-            Ok(a) if a.iter().map(|(n, _)| n.len() + 1).sum::<usize>() <= ATTR_NAMES_MAX => {
-                return Ok(Some(XattrBlock { path, attrs: a }));
-            }
-            Ok(_) => "more attributes than a file can have".into(),
-            Err(text) => text,
-        };
-        Err(ListError::Block {
-            path: Some(path),
-            text,
-        })
+        match xattrs_of_one_file(&lines) {
+            Ok(attrs) => Ok(Some(XattrBlock { path, attrs })),
+            Err(text) => Err(ListError::Block {
+                path: Some(path),
+                text,
+            }),
+        }
     }
+}
+
+fn xattrs_of_one_file(lines: &[Vec<u8>]) -> Result<Vec<Xattr>, String> {
+    // autorewritten
+    let attrs = lines
+        .iter()
+        .map(|l| xattr(l))
+        .collect::<Result<Vec<_>, _>>()?;
+    let names: usize = attrs.iter().map(|(name, _)| name.len() + 1).sum();
+    if names > ATTR_NAMES_MAX {
+        return Err("more attributes than a file can have".into());
+    }
+    Ok(attrs)
 }
 
 pub struct AclList<R: BufRead> {
@@ -111,48 +122,49 @@ impl<R: BufRead> AclList<R> {
         }
     }
 
-    /// As `XattrList::block`.
+    /// The next block, `None` at the end.
     ///
     /// # Errors
     ///
-    /// As there.
+    /// As `XattrList::block`.
     pub fn block(&mut self) -> Result<Option<AclBlock>, ListError> {
+        // autorewritten
         let Some((path, lines)) = self.blocks.next()? else {
             return Ok(None);
         };
-        let mut b = AclBlock {
+        let mut block = AclBlock {
             path,
             owner: Vec::new(),
             group: Vec::new(),
             access: Vec::new(),
             default: Vec::new(),
         };
-        for l in &lines {
-            if let Err(text) = b.line(l) {
-                return Err(ListError::Block {
-                    path: Some(b.path),
-                    text,
-                });
-            }
+        match lines.iter().try_for_each(|l| block.add(l)) {
+            Ok(()) => Ok(Some(block)),
+            Err(text) => Err(ListError::Block {
+                path: Some(block.path),
+                text,
+            }),
         }
-        Ok(Some(b))
     }
 }
 
 impl AclBlock {
-    fn line(&mut self, l: &[u8]) -> Result<(), String> {
-        if let Some(l) = l.strip_prefix(b"# owner: ") {
-            self.owner = unescape(l);
-        } else if let Some(l) = l.strip_prefix(b"# group: ") {
-            self.group = unescape(l);
-        } else if l.starts_with(b"#") {
+    /// Takes in one line of the block, as `getfacl` wrote it.
+    fn add(&mut self, line: &[u8]) -> Result<(), String> {
+        // autorewritten
+        if let Some(name) = line.strip_prefix(b"# owner: ") {
+            self.owner = unescape(name);
+        } else if let Some(name) = line.strip_prefix(b"# group: ") {
+            self.group = unescape(name);
+        } else if line.starts_with(b"#") {
             // `# flags:`, which the archive's own mode has.
         } else {
             // What the mask leaves of the entry comes after a tab.
-            let l = l.split(|&b| b == b'\t').next().unwrap_or_default();
-            match l.strip_prefix(b"default:") {
-                Some(d) => self.default.push(acl_entry(d)?),
-                None => self.access.push(acl_entry(l)?),
+            let entry = line.split(|&b| b == b'\t').next().unwrap_or_default();
+            match entry.strip_prefix(b"default:") {
+                Some(entry) => self.default.push(acl_entry(entry)?),
+                None => self.access.push(acl_entry(entry)?),
             }
         }
         Ok(())

@@ -446,6 +446,8 @@ hand, then `--only boot`.
   A filesystem whose every mount is covered by another one is not asked:
   the same marks, `subvolumes` null, and a warning; `load` then makes the
   subvolumes its mounts and fstab name.
+  How much a mounted btrfs and each subvolume of it hold is in `space`
+  (Linux, as root; `docs/design/holt-json.md`, "What the file systems hold").
 - `storage.xfs_external_logs`: which device holds each XFS external log.
 - `storage.mounts`, `swaps`, `fstab`, `crypttab`, `mdadm_conf`, each entry
   resolved to the device it names.  An fstab line's mount point is as the
@@ -881,6 +883,16 @@ lets it on a smaller one.  A disk's own `--fit` wins over `--fit-largest`.
 `--fit SRC=fill-lv` is fill on a bigger disk whose largest partition holds
 LVM (on it, or inside LUKS on it): the new extents all go to one logical
 volume, the root's (else the largest), and its filesystem grows with it.
+
+On Linux `load` also holds what the live system needs to what a btrfs or ZFS
+pool made here can hold (`src/load/space.rs`).  `dump` records how much each
+btrfs subvolume and ZFS dataset holds, in 60 seconds at most
+(`src/btrfs_sizes.rs`).  Where files that were compressed on the source can't
+fit a disk where nothing compresses them, `load` refuses before it erases
+anything; but only if the backup's own list of files says so too, and never
+for a dump without the figures.  `--no-space-check` makes that a warning.  It
+warns too when the live system may not fit, and names the btrfs snapshots that
+may not.
 
 ## Reporting a bug
 

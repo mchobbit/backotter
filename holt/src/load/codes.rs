@@ -120,6 +120,7 @@ codes! {
         ZfsNotImported => "zfs_not_imported",
         DiskNotInBackup => "disk_not_in_backup",
         RawImageMissing => "raw_image_missing",
+        LiveWontFit => "live_wont_fit",
         DumpMisread => "dump_misread",
         FromBugReport => "from_bug_report",
         NotRoot => "not_root",
@@ -153,6 +154,8 @@ codes! {
         DuplicateName => "duplicate_name",
         Bystanders => "bystanders",
         NotRestored => "not_restored",
+        LiveMayNotFit => "live_may_not_fit",
+        SnapshotsMayNotFit => "snapshots_may_not_fit",
         Other => "other",
     }
 }

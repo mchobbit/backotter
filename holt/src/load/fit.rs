@@ -2811,12 +2811,33 @@ impl One<'_> {
         for (m, hidden) in mounts(self.v) {
             if !hidden && s(m, "device").as_deref() == Some(dev) {
                 if let (Some(size), Some(used)) = (u(m, "size_bytes"), u(m, "used_bytes")) {
+                    let restored = self.btrfs_restored(c).unwrap_or(used);
+                    let used = used.min(restored);
                     return Some((used, size.saturating_sub(used)));
                 }
             }
         }
         let (free, bs, blocks) = (u(c, "free_blocks")?, u(c, "block_size")?, u(c, "blocks")?);
         Some(((blocks.saturating_sub(free)) * bs, free * bs))
+    }
+
+    /// The most that a restore writes onto the btrfs of content C, where the
+    /// dump measured it all: the live system, and what a backup has of the
+    /// others, uncompressed, with both copies of the metadata.  The source had
+    /// more in use where it has snapshots that no mount shows.
+    fn btrfs_restored(&self, c: &Value) -> Option<u64> {
+        let uuid = s(c, "uuid").filter(|_| s(c, "type").as_deref() == Some("btrfs"))?;
+        let all = self.v.at(&["storage", "btrfs"])?.as_array()?;
+        let fs = all.iter().find(|f| s(f, "uuid").as_deref() == Some(&uuid))?;
+        let space = fs.get("space").filter(|x| x.get("why").is_none_or(Value::is_null))?;
+        let mut sum = u(space, "live_bytes")?.checked_add(u(space, "metadata_bytes")?.checked_mul(2)?)?;
+        for v in fs.get("subvolumes")?.as_array()? {
+            let of = |k: &str| v.at(&["space", k]);
+            if of("seen").and_then(Value::as_bool)? && !of("live").and_then(Value::as_bool)? {
+                sum = sum.checked_add(of("adds_most_bytes").and_then(Value::as_u64)?)?;
+            }
+        }
+        Some(sum)
     }
 }
 

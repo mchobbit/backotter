@@ -1,0 +1,1197 @@
+//! How much each subvolume of a btrfs holds, for load's space check
+//! (docs/design/backup-all-snapshots.md, "What the backup records"): a walk
+//! of its inode and extent items by `BTRFS_IOC_TREE_SEARCH_V2`.  Metadata
+//! only: it reads no file, opens nothing but one mount point, and writes
+//! nothing.
+//!
+//! What a figure counts is what a restore writes: a regular file's data up
+//! to its size, in blocks of 4 KiB, once per inode; space reserved and never
+//! written too, which comes back as written zeros.  Not holes, a file without
+//! a name (deleted, but open), what a mount point hides, the parts of an
+//! extent that no file refers to, nor what lies in the metadata itself (inline
+//! files: `metadata_bytes` has them).
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// An item's key, in the order a tree has them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Key {
+    pub objectid: u64,
+    pub ty: u32,
+    pub offset: u64,
+}
+
+pub(crate) const INODE_ITEM: u32 = 1;
+pub(crate) const DIR_INDEX: u32 = 96;
+pub(crate) const EXTENT_DATA: u32 = 108;
+/// A directory entry's target that is a subvolume, not an inode.
+const ROOT_ITEM: u8 = 132;
+/// The top level's tree.
+pub(crate) const TOP_LEVEL: u64 = 5;
+/// A subvolume's root directory, the first inode of any.
+pub(crate) const ROOT_DIR: u64 = 256;
+/// The last (`BTRFS_LAST_FREE_OBJECTID`): beyond it are orphan items.
+const LAST_INODE: u64 = u64::MAX - 255;
+/// `BTRFS_INODE_COMPRESS`: set with a compression property.
+const FLAG_COMPRESS: u64 = 1 << 11;
+const BLOCK: u64 = 4096;
+/// What a compressed extent holds at most: 128 KiB, 32 blocks.
+const COMPRESSED_BLOCKS: u64 = 32;
+
+/// A btrfs's trees, as the ioctl gives them (a test's: `Fake`).
+pub(crate) trait Trees: Send {
+    /// Each item of the tree TREE from the key FROM to TO, in order, given
+    /// to EACH with what it holds, until EACH says false.  Err: no such
+    /// tree (`NotFound`), or the search failed.
+    fn search(
+        &mut self,
+        tree: u64,
+        from: Key,
+        to: Key,
+        each: &mut dyn FnMut(Key, &[u8]) -> bool,
+    ) -> io::Result<()>;
+}
+
+/// A subvolume to measure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Subject {
+    pub id: u64,
+    /// Restored with the live system, not as a snapshot after it.
+    pub live: bool,
+    /// A mount shows it, so a backup has it.
+    pub seen: bool,
+    /// What a mount hides in it: the mount points, as paths from its root.
+    pub mount_points: Vec<String>,
+}
+
+/// Bytes as files hold them, and as they are on the disk (compressed).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Bytes {
+    pub data: u64,
+    pub disk: u64,
+}
+
+impl Bytes {
+    fn add(&mut self, o: Bytes) {
+        self.data += o.data;
+        self.disk += o.disk;
+    }
+}
+
+/// What a subvolume holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Held {
+    /// All of it.
+    pub full: Bytes,
+    /// The blocks that no subvolume before it had.
+    pub adds: Bytes,
+    /// The whole of every file whose list of extents no file before it had.
+    pub adds_most: Bytes,
+    /// Of a live one's `adds`, the files without a hole, without reserved space and over
+    /// 64 KiB, up to their sizes: what they take at least wherever nothing
+    /// compresses, each block of the disk once (so whatever a restore
+    /// shares).
+    pub sure: u64,
+    /// Something in it is marked for compression, so a restore marks it too.
+    pub compressed: bool,
+}
+
+/// Why a walk ended before its end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Stop {
+    Time,
+    Memory,
+    /// Deleted since it was listed: the walk of the others goes on.
+    Gone,
+    Failed(String),
+}
+
+/// The files of at most this many bytes aren't counted as `sure`: a btrfs
+/// with another sector size could keep them in its metadata.
+const SURE_FROM: u64 = 64 * 1024;
+
+/// One bit for each 4 KiB block of the disk seen so far.
+#[derive(Default)]
+struct Seen(HashMap<u64, Box<[u64]>>);
+
+impl Seen {
+    /// A chunk is 1 GiB.
+    const WORDS: usize = 4096;
+    const BLOCKS: u64 = 64 * Self::WORDS as u64;
+
+    /// Marks the COUNT blocks from block FIRST; how many weren't yet.
+    fn mark(&mut self, first: u64, count: u64) -> u64 {
+        let (mut at, end) = (first, first.saturating_add(count));
+        let mut new = 0;
+        while at < end {
+            let chunk = self
+                .0
+                .entry(at / Self::BLOCKS)
+                .or_insert_with(|| vec![0; Self::WORDS].into_boxed_slice());
+            let stop = end.min((at / Self::BLOCKS + 1) * Self::BLOCKS);
+            while at < stop {
+                let bit = at % 64;
+                let n = (64 - bit).min(stop - at);
+                let mask = (u64::MAX >> (64 - n)) << bit;
+                let i = usize::try_from(at % Self::BLOCKS / 64).unwrap_or(0);
+                new += u64::from((mask & !chunk[i]).count_ones());
+                chunk[i] |= mask;
+                at += n;
+            }
+        }
+        new
+    }
+
+    fn bytes(&self) -> u64 {
+        self.0.len() as u64 * (Self::WORDS as u64 * 8 + 64)
+    }
+}
+
+/// The file being read.
+struct File {
+    inode: u64,
+    size: u64,
+    /// The offset up to which its extents cover it without a hole.
+    whole_to: u64,
+    /// Without holes, reserved space or an inline extent so far.
+    solid: bool,
+    full: Bytes,
+    adds: Bytes,
+    list: DefaultHasher,
+    /// The compressed extents first met in this file: which of their blocks
+    /// it has shown.
+    compressed: HashMap<u64, u32>,
+}
+
+/// The walk through a btrfs's subvolumes, one after the other.
+pub(crate) struct Walk<'a> {
+    trees: &'a mut dyn Trees,
+    seen: Seen,
+    /// The hash of each file's list of extents.
+    lists: HashSet<u64>,
+    until: Instant,
+    memory: u64,
+}
+
+impl<'a> Walk<'a> {
+    /// A walk that ends at UNTIL, and before it takes MEMORY bytes.
+    pub(crate) fn new(trees: &'a mut dyn Trees, until: Instant, memory: u64) -> Self {
+        Walk {
+            trees,
+            seen: Seen::default(),
+            lists: HashSet::new(),
+            until,
+            memory,
+        }
+    }
+
+    /// What S holds, after those walked before it; and, where the walk
+    /// ended before its end, why: what is counted then is part of it.
+    pub(crate) fn subvolume(&mut self, s: &Subject) -> (Held, Option<Stop>) {
+        let mut held = Held::default();
+        let hidden = match self.hidden(s) {
+            Ok(h) => h,
+            Err(e) => return (held, Some(e)),
+        };
+        let (until, memory) = (self.until, self.memory);
+        let (seen, lists) = (&mut self.seen, &mut self.lists);
+        let mut file: Option<File> = None;
+        let mut stop = None;
+        let mut n = 0u32;
+        let searched = self.trees.search(
+            s.id,
+            Key {
+                objectid: ROOT_DIR,
+                ty: 0,
+                offset: 0,
+            },
+            Key {
+                objectid: LAST_INODE,
+                ty: 255,
+                offset: u64::MAX,
+            },
+            &mut |k, item| {
+                if n % 1024 == 0 {
+                    let used = seen.bytes() + lists.capacity() as u64 * 9;
+                    if Instant::now() >= until {
+                        stop = Some(Stop::Time);
+                        return false;
+                    }
+                    if used > memory {
+                        stop = Some(Stop::Memory);
+                        return false;
+                    }
+                }
+                n = n.wrapping_add(1);
+                if file.as_ref().is_some_and(|f| f.inode != k.objectid) {
+                    end(file.take(), s.live, lists, &mut held);
+                }
+                match k.ty {
+                    INODE_ITEM => {
+                        let Some(i) = inode(item) else { return true };
+                        held.compressed |= i.flags & FLAG_COMPRESS != 0;
+                        if i.regular && i.links > 0 && !hidden.contains(&k.objectid) {
+                            file = Some(File {
+                                inode: k.objectid,
+                                size: i.size,
+                                whole_to: 0,
+                                solid: true,
+                                full: Bytes::default(),
+                                adds: Bytes::default(),
+                                list: DefaultHasher::new(),
+                                compressed: HashMap::new(),
+                            });
+                        }
+                    }
+                    EXTENT_DATA => {
+                        if let Some(f) = &mut file {
+                            extent(f, k.offset, item, seen);
+                        }
+                    }
+                    _ => {}
+                }
+                true
+            },
+        );
+        end(file.take(), s.live, lists, &mut held);
+        let failed = searched.err().map(|e| match e.kind() {
+            io::ErrorKind::NotFound if !s.live => Stop::Gone,
+            _ => Stop::Failed(e.to_string()),
+        });
+        (held, stop.or(failed))
+    }
+
+    /// The inodes of S that its mount points hide.
+    fn hidden(&mut self, s: &Subject) -> Result<HashSet<u64>, Stop> {
+        let mut out = HashSet::new();
+        for p in &s.mount_points {
+            let mut at = Some(ROOT_DIR);
+            for name in p.split('/').filter(|n| !n.is_empty()) {
+                let Some(dir) = at else { break };
+                at = self
+                    .entries(s.id, dir)?
+                    .into_iter()
+                    .find(|(n, _)| n == name.as_bytes())
+                    .map(|(_, i)| i);
+            }
+            let mut dirs: Vec<u64> = at.filter(|&i| i != ROOT_DIR).into_iter().collect();
+            while let Some(d) = dirs.pop() {
+                for (_, i) in self.entries(s.id, d)? {
+                    if out.insert(i) {
+                        dirs.push(i);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The entries of the directory DIR of the tree TREE, but for subvolumes.
+    fn entries(&mut self, tree: u64, dir: u64) -> Result<Vec<(Vec<u8>, u64)>, Stop> {
+        if Instant::now() >= self.until {
+            return Err(Stop::Time);
+        }
+        let mut out = Vec::new();
+        let key = |offset| Key {
+            objectid: dir,
+            ty: DIR_INDEX,
+            offset,
+        };
+        let r = self
+            .trees
+            .search(tree, key(0), key(u64::MAX), &mut |_, item| {
+                out.extend(dir_entry(item));
+                true
+            });
+        r.map(|()| out).map_err(|e| Stop::Failed(e.to_string()))
+    }
+}
+
+fn u16_at(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
+}
+
+fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn u64_at(b: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?))
+}
+
+/// Of a `btrfs_inode_item`.
+struct Inode {
+    size: u64,
+    links: u32,
+    regular: bool,
+    flags: u64,
+}
+
+fn inode(b: &[u8]) -> Option<Inode> {
+    Some(Inode {
+        size: u64_at(b, 16)?,
+        links: u32_at(b, 40)?,
+        regular: u32_at(b, 52)? & 0o170_000 == 0o100_000,
+        flags: u64_at(b, 64)?,
+    })
+}
+
+/// A `btrfs_dir_item`'s name and inode; None for a subvolume.
+fn dir_entry(b: &[u8]) -> Option<(Vec<u8>, u64)> {
+    let name = usize::from(u16_at(b, 27)?);
+    (*b.get(8)? != ROOT_ITEM).then_some(())?;
+    Some((b.get(30..30 + name)?.to_vec(), u64_at(b, 0)?))
+}
+
+/// The `btrfs_file_extent_item` ITEM of F, at the file's offset AT.
+fn extent(f: &mut File, at: u64, item: &[u8], seen: &mut Seen) {
+    const INLINE: u8 = 0;
+    const PREALLOC: u8 = 2;
+    let fields = || {
+        Some((
+            u64_at(item, 21)?,
+            u64_at(item, 29)?,
+            u64_at(item, 37)?,
+            u64_at(item, 45)?,
+        ))
+    };
+    let kind = item.get(20).copied().unwrap_or(INLINE);
+    let packed = item.get(16).is_some_and(|&c| c != 0);
+    let ram = u64_at(item, 8).unwrap_or(0);
+    if kind == INLINE {
+        f.solid = false;
+        return;
+    }
+    let Some((start, on_disk, skip, len)) = fields() else {
+        f.solid = false;
+        return;
+    };
+    // (Address 0 is a hole.)
+    if start == 0 {
+        f.solid = false;
+        return;
+    }
+    let zeros = kind == PREALLOC;
+    if zeros || at > f.whole_to {
+        f.solid = false;
+    }
+    f.whole_to = f.whole_to.max(at.saturating_add(len));
+    // Up to the file's size: what is past it is no data of it.
+    let len = len.min(f.size.saturating_sub(at));
+    if len == 0 {
+        return;
+    }
+    (at, start, skip, len, packed).hash(&mut f.list);
+    let blocks = len.div_ceil(BLOCK);
+    let bytes = |blocks: u64| {
+        let data = blocks * BLOCK;
+        let disk = if zeros {
+            // One block for the 128 KiB of a compressed extent.
+            data / COMPRESSED_BLOCKS
+        } else if packed && ram > 0 {
+            // (A u128: no product of the two fits a u64 for certain.)
+            let d = u128::from(on_disk) * u128::from(data) / u128::from(ram);
+            u64::try_from(d).unwrap_or(data).min(data)
+        } else {
+            data
+        };
+        Bytes { data, disk }
+    };
+    f.full.add(bytes(blocks));
+    let new = if packed {
+        // Seen as a whole: which part of one is on which block of the disk
+        // nobody can say.
+        if seen.mark(start / BLOCK, on_disk.div_ceil(BLOCK)) > 0 && f.compressed.len() < 1 << 20 {
+            f.compressed.entry(start).or_insert(0);
+        }
+        let first = skip / BLOCK;
+        f.compressed.get_mut(&start).map_or(0, |shown| {
+            let mut new = 0;
+            for b in first..first.saturating_add(blocks).min(COMPRESSED_BLOCKS) {
+                new += u64::from(*shown & (1 << b) == 0);
+                *shown |= 1 << b;
+            }
+            new
+        })
+    } else {
+        seen.mark((start.saturating_add(skip)) / BLOCK, blocks)
+    };
+    f.adds.add(bytes(new));
+}
+
+/// The end of a file: what it adds to HELD.
+fn end(f: Option<File>, live: bool, lists: &mut HashSet<u64>, held: &mut Held) {
+    let Some(f) = f else { return };
+    if f.full.data == 0 {
+        return;
+    }
+    held.full.add(f.full);
+    held.adds.add(f.adds);
+    if lists.insert(f.list.finish()) {
+        held.adds_most.add(f.full);
+    }
+    if live && f.solid && f.whole_to >= f.size && f.size > SURE_FROM {
+        // The last block isn't whole.
+        let over = f.size.next_multiple_of(BLOCK) - f.size;
+        held.sure += f.adds.data.saturating_sub(over);
+    }
+}
+
+/// Opens the trees of the btrfs mounted at a path.
+pub(crate) type Open = fn(&Path) -> io::Result<Box<dyn Trees>>;
+
+/// What `measure` found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Measured {
+    /// Of each subject, in their order; None for one not measured to its end.
+    pub held: Vec<Option<Held>>,
+    /// `Held::sure` of the live ones, as far as the walk came: too little
+    /// where `why` is set, never too much.
+    pub live_sure: u64,
+    /// Why not all of them were measured, for a person.
+    pub why: Option<String>,
+}
+
+/// How long all file systems of a dump may take together.
+pub(crate) const LIMIT: Duration = Duration::from_secs(60);
+/// The most memory a walk takes: 8 TiB of data's worth of blocks, less where
+/// the machine has little free (an eighth of that).
+const MEMORY: u64 = 256 << 20;
+
+/// What each of SUBJECTS holds, in that order, of the btrfs mounted at AT:
+/// on a thread of its own that gives way to every other, for LEFT at most.
+/// A thread that hangs (a disk that doesn't answer) is left behind, as
+/// `Sys::statvfs` leaves one, and what came before counts.  FREE: the
+/// memory available, where known.
+pub(crate) fn measure(
+    open: Open,
+    at: std::path::PathBuf,
+    subjects: Vec<Subject>,
+    left: Duration,
+    free: Option<u64>,
+) -> Measured {
+    let n = subjects.len();
+    let mut out = Measured {
+        held: vec![None; n],
+        ..Measured::default()
+    };
+    let late = || format!("it wasn't done after {} seconds", LIMIT.as_secs());
+    if left.is_zero() {
+        out.why = Some(late());
+        return out;
+    }
+    let end = Instant::now() + left;
+    // The walk ends itself a little before it is given up.
+    let until = end.checked_sub(left / 30).unwrap_or(end);
+    let memory = free.map_or(MEMORY / 4, |f| (f / 8).min(MEMORY));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("bko-holt-sizes".into())
+        .spawn(move || {
+            #[cfg(not(test))]
+            give_way();
+            let mut trees = match open(&at) {
+                Ok(t) => t,
+                Err(e) => {
+                    let _ = tx.send((0, Held::default(), Some(Stop::Failed(e.to_string()))));
+                    return;
+                }
+            };
+            let mut walk = Walk::new(&mut *trees, until, memory);
+            for (i, s) in subjects.iter().enumerate() {
+                let (held, stop) = walk.subvolume(s);
+                let last = stop.as_ref().is_some_and(|s| *s != Stop::Gone);
+                if tx.send((i, held, stop)).is_err() || last {
+                    return;
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        out.why = Some(format!("no thread to be had: {e}"));
+        return out;
+    }
+    let mut done = 0;
+    while done < n {
+        let Ok((i, held, stop)) = rx.recv_timeout(end.saturating_duration_since(Instant::now()))
+        else {
+            out.why = Some(late());
+            break;
+        };
+        if stop == Some(Stop::Gone) {
+            done += 1;
+            continue;
+        }
+        out.live_sure += held.sure;
+        out.why = stop.map(|s| match s {
+            Stop::Time => late(),
+            Stop::Memory => "it would have taken too much memory".into(),
+            Stop::Gone => "a subvolume was deleted".into(),
+            Stop::Failed(e) => format!("reading the btrfs's trees failed: {e}"),
+        });
+        if out.why.is_some() {
+            break;
+        }
+        out.held[i] = Some(held);
+        done += 1;
+    }
+    out
+}
+
+#[cfg(all(
+    not(test),
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
+))]
+use kernel::give_way;
+
+#[cfg(all(
+    not(test),
+    not(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))
+))]
+fn give_way() {}
+
+/// The running system's (`kernel::Mounted`); None where this isn't built for
+/// it.
+pub(crate) const RUNNING: Option<Open> = running();
+
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
+))]
+#[allow(clippy::unnecessary_wraps, reason = "None on the other systems")]
+const fn running() -> Option<Open> {
+    Some(|at| Ok(Box::new(kernel::Mounted::open(at)?)))
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
+)))]
+const fn running() -> Option<Open> {
+    None
+}
+
+/// The running kernel's: `BTRFS_IOC_TREE_SEARCH_V2` on an open directory of
+/// the btrfs.
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
+))]
+pub(crate) mod kernel {
+    use super::{Key, Trees};
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::os::raw::c_int;
+
+    #[cfg(target_env = "musl")]
+    type IoctlReq = c_int;
+    #[cfg(not(target_env = "musl"))]
+    type IoctlReq = std::os::raw::c_ulong;
+
+    /// _IOWR(0x94, 17, struct `btrfs_ioctl_search_args_v2`), of 112 bytes.
+    #[allow(
+        clippy::cast_possible_wrap,
+        reason = "musl's request is the same 32 bits as an int"
+    )]
+    const TREE_SEARCH_V2: IoctlReq = 0xC070_9411_u32 as IoctlReq;
+    /// The answers' room, in u64s: 1 MiB, more than the largest item.
+    const ROOM: usize = 1 << 17;
+    const HEAD: usize = 14;
+    const EOVERFLOW: i32 = 75;
+
+    // SAFETY: ioctl(2)'s prototype on glibc and musl (variadic, the request
+    // as IoctlReq); setpriority(2)'s and syscall(2)'s.
+    unsafe extern "C" {
+        fn ioctl(fd: c_int, request: IoctlReq, ...) -> c_int;
+        fn setpriority(which: c_int, who: std::os::raw::c_uint, prio: c_int) -> c_int;
+        fn syscall(number: std::os::raw::c_long, ...) -> std::os::raw::c_long;
+    }
+
+    /// Makes the calling thread give way to all others, for the disk and
+    /// the processor.  Where it can't, the walk's time limit is all.
+    pub(crate) fn give_way() {
+        // ioprio_set(IOPRIO_WHO_PROCESS, this thread, IOPRIO_CLASS_IDLE).
+        #[cfg(target_arch = "x86_64")]
+        const IOPRIO_SET: std::os::raw::c_long = 251;
+        #[cfg(not(target_arch = "x86_64"))]
+        const IOPRIO_SET: std::os::raw::c_long = 30;
+        let (who, idle): (c_int, c_int) = (1, 3 << 13);
+        // SAFETY: three ints, no memory of ours; 0 is the calling thread.
+        let _ = unsafe { syscall(IOPRIO_SET, who, 0 as c_int, idle) };
+        // SAFETY: no memory of ours; PRIO_PROCESS (0) and 0, on Linux the
+        // calling thread alone.
+        let _ = unsafe { setpriority(0, 0, 19) };
+    }
+
+    pub(crate) struct Mounted {
+        dir: std::fs::File,
+        buf: Vec<u64>,
+    }
+
+    impl Mounted {
+        /// The btrfs whose directory AT is.
+        pub(crate) fn open(at: &std::path::Path) -> io::Result<Self> {
+            Ok(Mounted {
+                dir: std::fs::File::open(at)?,
+                buf: vec![0; HEAD + ROOM],
+            })
+        }
+    }
+
+    impl Trees for Mounted {
+        fn search(
+            &mut self,
+            tree: u64,
+            from: Key,
+            to: Key,
+            each: &mut dyn FnMut(Key, &[u8]) -> bool,
+        ) -> io::Result<()> {
+            let mut next = from;
+            loop {
+                // struct btrfs_ioctl_search_key: tree_id, min_objectid,
+                // max_objectid, min_offset, max_offset, min_transid,
+                // max_transid; min_type and max_type; nr_items and unused;
+                // 4 unused; then buf_size.
+                let types = u64::from(next.ty) | u64::from(to.ty) << 32;
+                let head = [
+                    tree,
+                    next.objectid,
+                    to.objectid,
+                    next.offset,
+                    to.offset,
+                    0,
+                    u64::MAX,
+                    types,
+                    u64::from(u32::MAX),
+                    0,
+                    0,
+                    0,
+                    0,
+                    (ROOM * 8) as u64,
+                ];
+                self.buf[..HEAD].copy_from_slice(&head);
+                // SAFETY: buf is aligned to 8 and holds the 112 bytes of
+                // struct btrfs_ioctl_search_args_v2 and the buf_size bytes
+                // after them, which is all that the kernel writes; it lives
+                // for the call.
+                let r =
+                    unsafe { ioctl(self.dir.as_raw_fd(), TREE_SEARCH_V2, self.buf.as_mut_ptr()) };
+                if r != 0 {
+                    let e = io::Error::last_os_error();
+                    if e.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if e.raw_os_error() == Some(EOVERFLOW) {
+                        return Err(io::Error::other("an item of over 1 MiB"));
+                    }
+                    return Err(e);
+                }
+                // The kernel wrote how many items there are over nr_items.
+                let found = self.buf[8] & u64::from(u32::MAX);
+                if found == 0 {
+                    return Ok(());
+                }
+                let room = bytes(&self.buf[HEAD..]);
+                let mut at = 0;
+                let mut last = next;
+                for _ in 0..found {
+                    // struct btrfs_ioctl_search_header: transid, objectid,
+                    // offset, type, len.
+                    let head = room.get(at..at + 32);
+                    let word = |i: usize| head.and_then(|h| super::u64_at(h, i));
+                    let (Some(objectid), Some(offset), Some(tl)) = (word(8), word(16), word(24))
+                    else {
+                        return Err(io::Error::other("a torn answer"));
+                    };
+                    let ty = u32::try_from(tl & u64::from(u32::MAX)).unwrap_or(u32::MAX);
+                    let len = usize::try_from(tl >> 32).unwrap_or(usize::MAX);
+                    at += 32;
+                    let item = at.checked_add(len).and_then(|e| room.get(at..e));
+                    let Some(item) = item else {
+                        return Err(io::Error::other("a torn answer"));
+                    };
+                    last = Key {
+                        objectid,
+                        ty,
+                        offset,
+                    };
+                    if !each(last, item) {
+                        return Ok(());
+                    }
+                    at += len;
+                }
+                if last >= to {
+                    return Ok(());
+                }
+                next = after(last);
+            }
+        }
+    }
+
+    /// The key right after K.
+    fn after(k: Key) -> Key {
+        if k.offset < u64::MAX {
+            Key {
+                offset: k.offset + 1,
+                ..k
+            }
+        } else if k.ty < 255 {
+            Key {
+                ty: k.ty + 1,
+                offset: 0,
+                ..k
+            }
+        } else {
+            Key {
+                objectid: k.objectid + 1,
+                ty: 0,
+                offset: 0,
+            }
+        }
+    }
+
+    /// WORDS as bytes.
+    fn bytes(words: &[u64]) -> &[u8] {
+        // SAFETY: any byte of a u64 is a u8, whose alignment is 1; the
+        // length is the slice's own, and it is borrowed for as long.
+        unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), size_of_val(words)) }
+    }
+}
+
+/// A btrfs for tests: the items of each tree.
+#[cfg(test)]
+pub(crate) mod fake {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[derive(Default, Clone)]
+    pub(crate) struct Fake {
+        pub trees: BTreeMap<u64, BTreeMap<Key, Vec<u8>>>,
+        /// How long each search takes.
+        pub slow: Duration,
+    }
+
+    /// An extent of a file.
+    #[derive(Clone, Copy)]
+    pub(crate) enum X {
+        /// (address on the disk, KiB)
+        Plain(u64, u64),
+        /// (address, KiB there, KiB unpacked, KiB skipped, KiB of it used)
+        Packed(u64, u64, u64, u64, u64),
+        Hole(u64),
+        Reserved(u64, u64),
+        Inline(u64),
+    }
+
+    const KIB: u64 = 1024;
+
+    impl Trees for Fake {
+        fn search(
+            &mut self,
+            tree: u64,
+            from: Key,
+            to: Key,
+            each: &mut dyn FnMut(Key, &[u8]) -> bool,
+        ) -> io::Result<()> {
+            std::thread::sleep(self.slow);
+            let t = self.trees.get(&tree).ok_or(io::ErrorKind::NotFound)?;
+            for (k, v) in t.range(from..=to) {
+                if !each(*k, v) {
+                    break;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Fake {
+        fn put(&mut self, tree: u64, objectid: u64, ty: u32, offset: u64, item: Vec<u8>) {
+            let t = self.trees.entry(tree).or_default();
+            t.insert(
+                Key {
+                    objectid,
+                    ty,
+                    offset,
+                },
+                item,
+            );
+        }
+
+        fn inode(&mut self, tree: u64, ino: u64, size: u64, mode: u32, links: u32, flags: u64) {
+            let mut b = vec![0; 160];
+            b[16..24].copy_from_slice(&size.to_le_bytes());
+            b[40..44].copy_from_slice(&links.to_le_bytes());
+            b[52..56].copy_from_slice(&mode.to_le_bytes());
+            b[64..72].copy_from_slice(&flags.to_le_bytes());
+            self.put(tree, ino, INODE_ITEM, 0, b);
+        }
+
+        /// The directory INO of TREE, with FLAGS and ENTRIES (a name, an
+        /// inode, whether it is a subvolume instead).
+        pub(crate) fn dir(
+            &mut self,
+            tree: u64,
+            ino: u64,
+            flags: u64,
+            entries: &[(&str, u64, bool)],
+        ) -> &mut Self {
+            self.inode(tree, ino, 0, 0o40_755, 1, flags);
+            for (i, (name, to, subvolume)) in entries.iter().enumerate() {
+                let mut b = vec![0; 30];
+                b[..8].copy_from_slice(&to.to_le_bytes());
+                b[8] = if *subvolume { ROOT_ITEM } else { 1 };
+                b[27..29].copy_from_slice(&u16::try_from(name.len()).unwrap().to_le_bytes());
+                b.extend(name.bytes());
+                self.put(tree, ino, DIR_INDEX, 2 + i as u64, b);
+            }
+            self
+        }
+
+        /// The file INO of TREE with EXTENTS one after the other; its size
+        /// is theirs, less LESS.
+        pub(crate) fn file(&mut self, tree: u64, ino: u64, less: u64, extents: &[X]) -> &mut Self {
+            self.named(tree, ino, less, 1, extents)
+        }
+
+        pub(crate) fn named(
+            &mut self,
+            tree: u64,
+            ino: u64,
+            less: u64,
+            links: u32,
+            extents: &[X],
+        ) -> &mut Self {
+            let mut at = 0;
+            for x in extents {
+                let mut b = vec![0; 53];
+                // (address, bytes on the disk, skipped, used, unpacked)
+                let (f, len) = match *x {
+                    X::Plain(a, n) => ([a, n * KIB, 0, n * KIB, n * KIB], n),
+                    X::Reserved(a, n) => {
+                        b[20] = 2;
+                        ([a, n * KIB, 0, n * KIB, n * KIB], n)
+                    }
+                    X::Hole(n) => ([0, 0, 0, n * KIB, n * KIB], n),
+                    X::Packed(a, disk, ram, skip, n) => {
+                        b[16] = 3;
+                        ([a, disk * KIB, skip * KIB, n * KIB, ram * KIB], n)
+                    }
+                    X::Inline(n) => ([0, 0, 0, 0, n * KIB], n),
+                };
+                b[8..16].copy_from_slice(&f[4].to_le_bytes());
+                if matches!(x, X::Inline(_)) {
+                    b.truncate(21);
+                    b.extend(vec![b'x'; 60]);
+                } else {
+                    b[20] = b[20].max(1);
+                    for (i, n) in f[..4].iter().enumerate() {
+                        b[21 + 8 * i..29 + 8 * i].copy_from_slice(&n.to_le_bytes());
+                    }
+                }
+                self.put(tree, ino, EXTENT_DATA, at, b);
+                at += len * KIB;
+            }
+            self.inode(tree, ino, at - less, 0o100_644, links, 0);
+            self
+        }
+    }
+
+    pub(crate) fn subject(id: u64, live: bool) -> Subject {
+        Subject {
+            id,
+            live,
+            seen: true,
+            mount_points: vec![],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::{Fake, X, subject};
+    use super::*;
+
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    /// Somewhere on the disk.
+    const A: u64 = 64 * MIB;
+
+    fn walk(f: &Fake, subjects: &[Subject]) -> Vec<Held> {
+        let mut f = f.clone();
+        let mut w = Walk::new(&mut f, Instant::now() + LIMIT, MEMORY);
+        let one = |s| {
+            let (h, stop) = w.subvolume(s);
+            assert_eq!(stop, None);
+            h
+        };
+        subjects.iter().map(one).collect()
+    }
+
+    fn live(f: &Fake) -> Held {
+        walk(f, &[subject(256, true)])[0]
+    }
+
+    const fn kib(data: u64, disk: u64) -> Bytes {
+        Bytes {
+            data: data * KIB,
+            disk: disk * KIB,
+        }
+    }
+
+    #[test]
+    fn a_file_counts_what_a_restore_writes_of_it() {
+        // 100 KiB less 1000 bytes: its size rounded up to blocks; and what
+        // is sure to the byte.
+        let mut f = Fake::default();
+        f.file(256, 257, 1000, &[X::Plain(A, 100)]);
+        let h = live(&f);
+        assert_eq!(
+            (h.full, h.adds, h.adds_most),
+            (kib(100, 100), kib(100, 100), kib(100, 100))
+        );
+        assert_eq!(h.sure, 100 * KIB - 1000);
+        // What the extent holds past the file's end is no data of it.
+        let mut f = Fake::default();
+        f.file(256, 257, 40 * KIB, &[X::Plain(A, 200)]);
+        assert_eq!((live(&f).full, live(&f).sure), (kib(160, 160), 160 * KIB));
+    }
+
+    #[test]
+    fn files_with_holes_reserved_space_or_inline_data_arent_sure() {
+        for (x, held) in [
+            (X::Hole(4096), kib(100, 100)),
+            // Reserved, it comes back as zeros, which compress well.
+            (X::Reserved(A + MIB, 4096), kib(4196, 228)),
+            (X::Inline(2), kib(100, 100)),
+        ] {
+            let mut f = Fake::default();
+            f.file(256, 257, 0, &[X::Plain(A, 100), x]);
+            assert_eq!((live(&f).full, live(&f).sure), (held, 0));
+        }
+        // Without an item for the hole (`no_holes`): the extents leave one,
+        // in the middle or at the end.
+        let mut f = Fake::default();
+        f.file(
+            256,
+            257,
+            0,
+            &[X::Plain(A, 100), X::Hole(8), X::Plain(A + MIB, 100)],
+        );
+        let t = f.trees.get_mut(&256).unwrap();
+        t.retain(|k, _| k.ty != EXTENT_DATA || k.offset != 100 * KIB);
+        assert_eq!((live(&f).full, live(&f).sure), (kib(200, 200), 0));
+        let mut f = Fake::default();
+        f.file(256, 257, 0, &[X::Plain(A, 100), X::Hole(8)]);
+        let t = f.trees.get_mut(&256).unwrap();
+        t.retain(|k, _| k.ty != EXTENT_DATA || k.offset == 0);
+        assert_eq!((live(&f).full, live(&f).sure), (kib(100, 100), 0));
+    }
+
+    #[test]
+    fn a_small_file_isnt_sure() {
+        let mut f = Fake::default();
+        f.file(256, 257, 0, &[X::Plain(A, 64)]);
+        assert_eq!((live(&f).full, live(&f).sure), (kib(64, 64), 0));
+    }
+
+    #[test]
+    fn reflinks_count_in_full_and_are_sure_once() {
+        // Two files of the same extent, and one with half of it.
+        let mut f = Fake::default();
+        f.file(256, 257, 0, &[X::Plain(A, 1024)])
+            .file(256, 258, 0, &[X::Plain(A, 1024)])
+            .file(256, 259, 0, &[X::Plain(A + 512 * KIB, 512)]);
+        let h = live(&f);
+        assert_eq!((h.full, h.adds), (kib(2560, 2560), kib(1024, 1024)));
+        assert_eq!(h.sure, MIB);
+    }
+
+    #[test]
+    fn a_hard_link_counts_once_and_a_deleted_file_not_at_all() {
+        let mut f = Fake::default();
+        f.named(256, 257, 0, 3, &[X::Plain(A, 1024)]).named(
+            256,
+            258,
+            0,
+            0,
+            &[X::Plain(A + MIB, 1024)],
+        );
+        assert_eq!((live(&f).full, live(&f).sure), (kib(1024, 1024), MIB));
+    }
+
+    #[test]
+    fn compressed_extents_have_both_sizes() {
+        // Two files that share a compressed extent, each with half of it.
+        let mut f = Fake::default();
+        f.file(
+            256,
+            257,
+            0,
+            &[X::Packed(A, 32, 128, 0, 64), X::Plain(A + MIB, 64)],
+        )
+        .file(256, 258, 0, &[X::Packed(A, 32, 128, 64, 64)]);
+        let h = live(&f);
+        assert_eq!(h.full, kib(192, 96));
+        // (Not the second file's half: nobody knows which blocks it is on, so
+        // the lower figure leaves it out.)
+        assert_eq!(h.adds, kib(128, 80));
+        // Of an extent that an earlier subvolume had: nothing.
+        f.file(300, 257, 0, &[X::Packed(A, 32, 128, 0, 128)]);
+        let h = walk(&f, &[subject(256, true), subject(300, false)]);
+        assert_eq!((h[1].full, h[1].adds), (kib(128, 32), kib(0, 0)));
+        assert!(!h[0].compressed);
+        f.dir(256, 256, FLAG_COMPRESS, &[]);
+        assert!(live(&f).compressed);
+    }
+
+    #[test]
+    fn a_snapshot_adds_what_nothing_before_it_has() {
+        let mut f = Fake::default();
+        f.file(256, 257, 0, &[X::Plain(A, 1024)])
+            // The same file; one whose first quarter was written anew; and
+            // one that is only here.
+            .file(300, 257, 0, &[X::Plain(A, 1024)])
+            .file(
+                300,
+                258,
+                0,
+                &[X::Plain(A + 8 * MIB, 256), X::Plain(A + 256 * KIB, 768)],
+            )
+            .file(300, 259, 0, &[X::Plain(A + 16 * MIB, 512)])
+            // An older one with that file still, and nothing else.
+            .file(301, 259, 0, &[X::Plain(A + 16 * MIB, 512)]);
+        let h = walk(
+            &f,
+            &[subject(256, true), subject(300, false), subject(301, false)],
+        );
+        assert_eq!(h[1].full, kib(2560, 2560));
+        assert_eq!(h[1].adds, kib(768, 768));
+        // A changed file may come back whole.
+        assert_eq!(h[1].adds_most, kib(1536, 1536));
+        assert_eq!(
+            (h[2].full, h[2].adds, h[2].adds_most),
+            (kib(512, 512), kib(0, 0), kib(0, 0))
+        );
+        // Nothing of a snapshot is the live system's.
+        assert_eq!((h[1].sure, h[2].sure), (0, 0));
+    }
+
+    #[test]
+    fn what_a_mount_hides_isnt_counted() {
+        let mut f = Fake::default();
+        f.dir(256, 256, 0, &[("srv", 260, false), ("a", 257, false)])
+            .dir(256, 260, 0, &[("data", 261, false), ("home", 256, true)])
+            .dir(256, 261, 0, &[("b", 262, false), ("sub", 263, false)])
+            .dir(256, 263, 0, &[("c", 264, false)])
+            .file(256, 257, 0, &[X::Plain(A, 1024)])
+            .file(256, 262, 0, &[X::Plain(A + MIB, 1024)])
+            .file(256, 264, 0, &[X::Plain(A + 2 * MIB, 1024)]);
+        assert_eq!(live(&f).full, kib(3072, 3072));
+        for at in ["srv/data", "srv"] {
+            let mut s = subject(256, true);
+            s.mount_points = vec![at.into(), "gone/away".into()];
+            let h = walk(&f, &[s])[0];
+            assert_eq!((h.full, h.sure), (kib(1024, 1024), MIB), "{at}");
+        }
+    }
+
+    fn many() -> Fake {
+        let mut f = Fake::default();
+        for i in 0..4000 {
+            f.file(256, 300 + i, 0, &[X::Plain(A + i * (1 << 30), 128)]);
+        }
+        f.file(300, 257, 0, &[X::Plain(A, 1024)]);
+        f
+    }
+
+    #[test]
+    fn a_walk_ends_at_its_time_and_at_its_memory() {
+        let mut f = many();
+        let mut w = Walk::new(&mut f, Instant::now(), MEMORY);
+        assert_eq!(w.subvolume(&subject(256, true)).1, Some(Stop::Time));
+        let mut w = Walk::new(&mut f, Instant::now() + LIMIT, 8 * MIB);
+        let (h, stop) = w.subvolume(&subject(256, true));
+        assert_eq!(stop, Some(Stop::Memory));
+        // What it came to is a part, and still sure.
+        assert!(h.sure > 0 && h.sure < 4000 * 128 * KIB, "{h:?}");
+    }
+
+    #[test]
+    fn measure_keeps_what_it_came_to_and_gives_up_what_hangs() {
+        fn quick(_: &Path) -> io::Result<Box<dyn Trees>> {
+            Ok(Box::new(many()))
+        }
+        fn hangs(_: &Path) -> io::Result<Box<dyn Trees>> {
+            Ok(Box::new(Fake {
+                slow: Duration::from_secs(600),
+                ..many()
+            }))
+        }
+        fn fails(_: &Path) -> io::Result<Box<dyn Trees>> {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+        let of = |open: Open, left, free| {
+            let s = vec![subject(256, true), subject(299, false), subject(300, false)];
+            measure(open, "/".into(), s, left, free)
+        };
+        // One that is gone since is passed by.
+        let m = of(quick, LIMIT, Some(8 << 30));
+        assert_eq!(m.why, None);
+        assert_eq!(m.live_sure, 4000 * 128 * KIB);
+        let seen: Vec<bool> = m.held.iter().map(Option::is_some).collect();
+        assert_eq!(seen, [true, false, true]);
+        // Too little memory: what is sure so far.
+        let m = of(quick, LIMIT, Some(64 * MIB));
+        assert!(m.why.as_deref().unwrap().contains("memory"), "{m:?}");
+        assert!(m.live_sure > 0 && m.held == [None, None, None], "{m:?}");
+        // A disk that doesn't answer: given up at the limit.
+        let began = Instant::now();
+        let m = of(hangs, Duration::from_millis(200), None);
+        assert!(m.why.unwrap().contains("wasn't done after 60 seconds"));
+        assert!(began.elapsed() < Duration::from_secs(60));
+        let m = of(quick, Duration::ZERO, None);
+        assert!(m.why.is_some() && m.live_sure == 0);
+        let m = of(fails, LIMIT, None);
+        assert!(m.why.unwrap().contains("reading the btrfs's trees failed"));
+        // The live system itself missing isn't passed by.
+        let m = measure(quick, "/".into(), vec![subject(7, true)], LIMIT, None);
+        assert!(m.why.is_some());
+    }
+}

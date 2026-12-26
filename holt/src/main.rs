@@ -435,6 +435,7 @@ fn dump(args: &[String]) -> ExitCode {
         }
     }
     let req = bko_holt::DumpRequest {
+        no_sizes: false,
         compact,
         sysroot,
         disks,

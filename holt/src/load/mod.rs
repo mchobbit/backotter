@@ -75,6 +75,7 @@ pub(crate) mod shtools;
 pub mod sizes;
 pub mod snapcore;
 pub(crate) mod snapid;
+pub(crate) mod space;
 pub mod status;
 pub mod steamos;
 pub mod target;
@@ -274,6 +275,9 @@ pub struct Options {
     /// --btrfs-snapshots copy: btrfs snapshots restored as full copies, as
     /// before shared snapshots (docs/design/btrfs-snapshots.md).
     pub btrfs_copy: bool,
+    /// --no-space-check: a live system that can't fit the target is a
+    /// warning, not a refusal (load/space.rs).
+    pub no_space_check: bool,
     /// --pools NAME[,NAME]: only these ZFS pools and their disks are
     /// planned; the layout's other pools are left untouched
     /// (layout.rs `only_pools`).  Empty: every pool.
@@ -363,6 +367,7 @@ impl Options {
             archiver_threads: None,
             archiver_threads_given: false,
             btrfs_copy: false,
+            no_space_check: false,
             pools: vec![],
             accept_empty: vec![],
             accept_luks_defaults: vec![],
@@ -456,7 +461,7 @@ pub const USAGE: &str =
                       [--password-file FILE] [--ssh-key FILE] [--snapshot ID]
                       [--archiver PROGRAM]
                       [--archiver-threads N]]
-                     [--btrfs-snapshots shared|copy]
+                     [--btrfs-snapshots shared|copy] [--no-space-check]
                      [--json [--expect-plan SHA256]]
 
 Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
@@ -598,6 +603,9 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     copies, which can need more room than on the source);
                     the pool's bootfs is the booted one.  Give every stage
                     the same
+  --no-space-check  go on, with a warning, where load would refuse because
+                    the live system's files can't fit the disk by the dump's
+                    figures and by the backup's
   --pools NAME[,NAME]
                     restore only these ZFS pools (TrueNAS: boot-pool): the
                     layout's other pools and the disks they're on are left
@@ -970,6 +978,7 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             }
             "--new-machine" => o.new_machine = true,
             "--no-inactive-bes" => o.no_inactive_bes = true,
+            "--no-space-check" => o.no_space_check = true,
             "--luks-header-dir" => o.luks_header_dir = Some(value(&mut it, a)?),
             "--sysroot" => o.sysroot = Some(value(&mut it, a)?),
             "--expect-plan" => {
@@ -1884,6 +1893,7 @@ mod tests {
             "--removable",
             "--new-machine",
             "--no-inactive-bes",
+            "--no-space-check",
             "--json",
         ] {
             assert_eq!(opts(&[f, "l"]).layout, "l", "{f}");
@@ -1903,6 +1913,7 @@ mod tests {
             "--removable",
             "--new-machine",
             "--no-inactive-bes",
+            "--no-space-check",
             "--json",
         ]) {
             assert!(

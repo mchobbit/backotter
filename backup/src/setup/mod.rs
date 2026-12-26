@@ -335,6 +335,7 @@ fn dump(h: &mut dyn SetupHost, only: &[String]) -> Result<Value, Stop> {
         compact: true,
         only: only.to_vec(),
         keyboard_desktop: true,
+        no_sizes: true,
         ..Default::default()
     };
     let text = h

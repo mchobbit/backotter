@@ -1197,6 +1197,10 @@ pub struct Built {
     /// (`note_restore_options`); empty when it doesn't run it.  The plan
     /// asks the archiver whether it knows them (`archiver_lacks`).
     pub(crate) restore_options: Vec<String>,
+    /// The file systems that the live system can't fit by the dump's figures
+    /// (load/space.rs): the plan asks the backup, and refuses where that says
+    /// so too.
+    pub(crate) space: Vec<super::space::Doubt>,
 }
 
 /// What takes down one thing that assemble makes, for a run of it over an
@@ -1430,7 +1434,7 @@ impl Names<'_> {
 
     /// A source device by a path as the source knew it: /dev/vda3, or a
     /// /dev/disk/by-* link the dump recorded.
-    fn src_of_path(&self, path: &str) -> Option<String> {
+    pub(crate) fn src_of_path(&self, path: &str) -> Option<String> {
         let tail = path.strip_prefix("/dev/").unwrap_or(path);
         if self.layout.device(tail).is_some() {
             return Some(tail.to_string());
@@ -1711,6 +1715,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         &partition, &assemble, &format, &mount, &restore, &boot, &close,
     ]);
     b.landing_notes();
+    let space = b.space(&format, &restore);
     Built {
         stages: vec![
             (Stage::Partition, partition),
@@ -1742,6 +1747,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         closed: b.closed,
         nowhere,
         restore_options: b.restore_options,
+        space,
     }
 }
 
@@ -14896,7 +14902,7 @@ impl Builder<'_> {
 
     /// Whether some fstab line mounting the btrfs FS gives a `compress`
     /// option (compress=, compress-force=).
-    fn btrfs_fstab_compresses(&self, fs: &Value) -> bool {
+    pub(crate) fn btrfs_fstab_compresses(&self, fs: &Value) -> bool {
         let devs: Vec<&str> = fs
             .get("devices")
             .and_then(Value::as_array)
@@ -14919,7 +14925,7 @@ impl Builder<'_> {
 
     /// Whether the btrfs FS, or a subvolume of it, has a compression
     /// property (`btrfs property get -t i`'s, its root directory's).
-    fn btrfs_has_compression_property(fs: &Value) -> bool {
+    pub(crate) fn btrfs_has_compression_property(fs: &Value) -> bool {
         let has = |v: Option<&Value>| {
             v.and_then(|p| p.get("compression"))
                 .and_then(Value::as_str)
@@ -14935,7 +14941,7 @@ impl Builder<'_> {
     }
 
     /// The superblock content (probe's) of the btrfs FS: its first device's.
-    fn btrfs_super(&self, fs: &Value) -> Option<Value> {
+    pub(crate) fn btrfs_super(&self, fs: &Value) -> Option<Value> {
         let uuid = s(fs, "uuid")?;
         self.leaves().into_iter().map(|(_, c)| c).find(|c| {
             s(c, "type").as_deref() == Some("btrfs")
@@ -15083,9 +15089,15 @@ impl Builder<'_> {
     /// `top_level.uncompressed_bytes`) where nothing compresses them, else
     /// at the source's ratio (its superblock's `bytes_used`), against the
     /// smaller of its device's `total_bytes` and the partition holding it.
-    /// Before anything is partitioned: it's a plan problem.
+    /// Before anything is partitioned: it's a plan problem.  Of a dump that
+    /// measured the live system, load/space.rs says it instead; and with
+    /// --no-space-check it is a warning.
     fn btrfs_fit_problems(&mut self) {
         for fs in self.layout.arr(&["storage", "btrfs"]).to_vec() {
+            let live = fs.at(&["space", "live_bytes"]);
+            if live.and_then(Value::as_u64).is_some() {
+                continue;
+            }
             let Some(unc) = fs
                 .at(&["top_level", "uncompressed_bytes"])
                 .and_then(Value::as_u64)
@@ -15141,13 +15153,18 @@ impl Builder<'_> {
             };
             if need > size {
                 let uuid = s(&fs, "uuid").unwrap_or_default();
-                self.problem_once(format!(
+                let text = format!(
                     "btrfs {uuid}: its top level's files take {} {}, more than its {} ({}): the restore can't fit them",
                     crate::report::human(need),
                     if compressed { "at the source's compression ratio" } else { "uncompressed, and nothing would compress them" },
                     crate::report::human(size),
                     first
-                ));
+                );
+                if self.opts.no_space_check {
+                    self.notes.push(format!("WARNING: {text}; it goes on, as --no-space-check was given"));
+                } else {
+                    self.problem_once(text);
+                }
             }
         }
     }

@@ -54,6 +54,7 @@ pub const DISK_CODES: &[&str] = &[
     "fit_over_pct",
     "data_wont_fit",
     "data_unknown",
+    "live_wont_fit",
 ];
 
 /// Problems the typed serials answer: the Review's `--erase` (holt-json.md,

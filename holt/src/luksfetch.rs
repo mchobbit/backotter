@@ -433,6 +433,43 @@ pub(crate) fn run_dump_within(
     asks: bool,
     limit: Option<Duration>,
 ) -> Result<Vec<u8>, DumpFailed> {
+    run_dump_or_to(argv, env, max, stdin_null, asks, limit, None)
+}
+
+/// `run_dump`, each piece of its output given to TO as it comes, and none
+/// kept.
+pub(crate) fn run_dump_to(
+    argv: &[String],
+    env: &[(String, String)],
+    stdin_null: bool,
+    asks: bool,
+    to: &mut dyn FnMut(&[u8]),
+) -> Result<(), DumpFailed> {
+    run_dump_or_to(argv, env, 0, stdin_null, asks, None, Some(to)).map(|_| ())
+}
+
+/// PIPE to its end, each piece given to TO.
+fn read_to(pipe: &mut impl Read, to: &mut dyn FnMut(&[u8])) -> std::io::Result<()> {
+    let mut buf = vec![0; 1 << 16];
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => to(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn run_dump_or_to(
+    argv: &[String],
+    env: &[(String, String)],
+    max: u64,
+    stdin_null: bool,
+    asks: bool,
+    limit: Option<Duration>,
+    to: Option<&mut dyn FnMut(&[u8])>,
+) -> Result<Vec<u8>, DumpFailed> {
     use crate::sys::Aside;
     use std::process::{ChildStderr, ChildStdout, Command, Stdio};
     use std::sync::mpsc::channel;
@@ -490,7 +527,12 @@ pub(crate) fn run_dump_within(
             };
             read
         }
-        (Some(mut pipe), ..) => read_capped(&mut pipe, max),
+        (Some(mut pipe), ..) => match to {
+            Some(to) => read_to(&mut pipe, to)
+                .map(|()| Vec::new())
+                .map_err(|e| (Vec::new(), e.to_string())),
+            None => read_capped(&mut pipe, max),
+        },
         (None, ..) => Ok(Vec::new()),
     };
     // Stopped before its end (more than the dump kept, or a read that

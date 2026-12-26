@@ -355,6 +355,44 @@ snapshot is still made empty with a note, as today.
 
 A stage that can be built and merged by itself.
 
+**Built 2026-12-26** (btrfs_sizes.rs, load/space.rs), without load's
+`--fs-snapshots none`.  What building it changed:
+
+- **The backup is asked before anything is refused.**  `live_sure_bytes` alone
+  is no lower bound of the restore: it is the source's, and a backup may have
+  less (folders left out, files deleted before they were read), which load
+  can't tell from the dump.  So where the figure is over the size, load runs
+  `rustic-bko ls --json --long` with the restore's own exclusions and adds up
+  the files over 64 KiB without holes, hard links once.  It refuses only if
+  that sum doesn't fit either, and names the lower of the two.  Where it can't
+  ask (no `--repo`, restic, a password to type, a listing that fails), it warns.
+  The listing is never run for a restore that the figures say fits.
+- **Never refused where something compresses on the target**, by its
+  settings or by a mark on one file: "less 10 %" is no bound, as another level
+  or kernel may do better.  Refusal text 2 below isn't built.
+- **`live_sure_bytes` counts each block of the disk once**, so that nothing
+  that shares extents (or a restore that would) makes it too high; and leaves
+  out files of at most 64 KiB, which may go into the metadata.  A walk that ran
+  out of time leaves a lower, still true figure.
+- **"Adds" is against everything measured before**, of all families in one
+  order.  Nothing yet depends on what load leaves out.
+- `only_most_bytes` isn't recorded: it needs the choice of stage 1.
+  `seen` and `live` are, as a snapshot no mount shows isn't in a backup yet.
+- The refusals' texts are the user's of 2026-12-26: one text for all file
+  systems, details at the end.
+- **fit.rs** goes by the live system and the snapshots that a backup has, with
+  both copies of the metadata, where that is less than `used_bytes`.  Not by the
+  live system alone: load still makes the snapshots before the system can
+  start, so a shrink they don't fit would fail half-way.  With stage 1, drop
+  the snapshots there.
+- **Measured** (Fedora 44, 81,000 files, with compressed, reflinked, sparse and
+  reserved data and 3 snapshots): 2920 to 3011 MiB by the figures where the new
+  disk compresses, 2982 MiB after the restore; 4113 to 4204 MiB where it
+  doesn't, 4225 MiB after it (0.5 % over the higher figure).  Reserved space
+  comes back as written zeros, so the figures count it.  The walk took 1.4 s.
+- Without figures load only warns, from the superblock; it doesn't list an
+  older backup.
+
 ### What the backup records
 
 Quotas are never turned on.  Where they are on, their figures are recorded as
@@ -602,7 +640,7 @@ Each can be tested and merged by itself.
 | | What | Done when |
 |---|---|---|
 | 1 (agreed) | **Live first**, for the snapshots saved today: the `snapshots` stage, the completeness check, the reserve and the choice, the failure rule, exit 7, Try again | the failure tests below pass on Tumbleweed and Garuda |
-| 2 (agreed) | **The space check**, with the recorded sizes (btrfs and ZFS), the skipped ones named before the erase, `--no-space-check` and load's `--fs-snapshots none` | the estimate tests below give their errors |
+| 2 (built, but for the last) | **The space check**, with the recorded sizes (btrfs and ZFS), the skipped ones named before the erase, `--no-space-check` and load's `--fs-snapshots none` | the estimate tests below give their errors |
 | 3 | **Restore of unreached subvolumes**: the row, step 4, `NotMade` replaced | BigLinux with a hand-made row |
 | 4 | **The dump and the backup tools** write the row: stick, BackShot1, then bko-backup | BigLinux and Nobara end to end |
 | 5 | **Leaving out**: the switch at the backup, patterns, kinds, tags, the screens | plan and dump name each one left out |

@@ -31,7 +31,8 @@ where a file goes that was unpacked before its file system was mounted.
 
 On the ESP the boot stage writes the source's own loaders anew, so that they have another
 date.  Which these are, and which other bytes one can get, is holttest1d/judge.py's to say
-(esp_stage, boot_stage_holds); one that is missing, or that the source hadn't, counts.
+(esp_stage, loader_holds); one that is missing, or that the source hadn't, counts.  Of the
+grub.cfg beside them the other bytes are worked out here: `stub`.
 
 GRUB's grubenv has to come back byte for byte: bko-holt's boot stage has no reason to
 write it.  The block that GRUB 2.14 keeps in a btrfs beside it, where no file is, is held
@@ -189,15 +190,35 @@ class Files:
         """What the restored system's packages have for the boot stage to copy."""
         return self.holt.boot_copies(self.b)
 
+    @functools.cached_property
+    def stub(self):
+        """The SHA-256 of the grub.cfg that grub-install writes on the ESP of the restored system,
+        beside a signed GRUB: where GRUB's own directory is.  The source's can have named another
+        one: elementary OS's installer has it on the ESP (docs/design/elementary.md).  With RAID or
+        LUKS below, whose hints aren't made here, only the old bytes are right."""
+        st = json.load(open(f"{self.d}/dst-dump.json"))["storage"]
+        m = {m["target"]: m for m in st["mounts"]}
+        m, below = (m["/boot"], "/grub") if "/boot" in m else (m["/"], "/boot/grub")
+        uuid = next(((x.get("content") or {}).get("uuid") for _, x in places(st) if x["name"] == m.get("device")), None)
+        hint = next((f"lvmid/{vg['id']}/{lv['id']} " for vg in (st.get("lvm") or {}).get("volume_groups") or [] for lv in vg["logical_volumes"]
+                     if lv.get("active_device") == m.get("device")), "")
+        text = f"search.fs_uuid {uuid} root {hint}\nset prefix=($root)'{(m.get('root') or '').rstrip('/')}{below}'\nconfigfile $prefix/grub.cfg\n"
+        return hashlib.sha256(text.encode()).hexdigest() if uuid else None
+
     def loader(self, kind, p):
         """Whether the boot stage writes the file P on the ESP, and P, there on both sides, has
-        its old bytes or those that holttest1d/judge.py says it can get.  Of KIND, a date or
-        the contents, nothing else is a reason."""
+        its old bytes or those that it can get: a loader by holttest1d/judge.py, grub.cfg by
+        `stub`.  Of KIND, a date or the contents, nothing else is a reason."""
         a, b = self.a.get(p, {}), self.b.get(p, {})
         if not a.get("type") == b.get("type") == "file" or not any(kind in kinds and re.search(pattern, p) for pattern, kinds, _ in self.esp):
             return False
         same = a.get("sha256") and a["sha256"] == b.get("sha256")
-        return bool(same or self.whole(p) and self.holt.boot_stage_holds("content", p, self.a, self.b, lambda: self.copies))
+        if same or not b.get("sha256"):
+            return bool(same)
+        if p.endswith("/grub.cfg"):
+            return b["sha256"] == self.stub
+        # (Not boot_stage_holds: it lets any bytes pass of what is neither .efi nor .csv.)
+        return bool(re.search(r"(?i)\.(efi|csv)$", p) and self.whole(p) and self.holt.loader_holds(p, self.a, self.b, self.copies[1]))
 
     def read_layout(self):
         layout = json.load(open(f"{self.d}/layout.json"))

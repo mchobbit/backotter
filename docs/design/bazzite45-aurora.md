@@ -8,8 +8,8 @@ seen on a running 45 system yet.
 ## Why
 
 - `SUPPORTED` has `bazzite 44` only, so `bko-holt dump` refuses Bazzite 45.
-  Bazzite's stable stream moved to 45 on 2026-11-04. The registry has no
-  `bazzite:44` tag any more, so an updated Bazzite is one we refuse.
+  Bazzite's stable stream moved to 45 on 2026-11-04, so an updated Bazzite
+  is one we refuse.
 - `check_supported` also refuses Fedora's own atomic desktops (Kinoite,
   Silverblue) at 45.
 - Aurora is built from the same kind of image by the same project

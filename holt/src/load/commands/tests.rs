@@ -16162,7 +16162,8 @@ impl HealthChecker {
         std::fs::write(self.p("id"), id).unwrap();
     }
 
-    /// The file restored with TEXT, a hard link to it, and nothing kept.
+    /// The file restored with TEXT, a mode of its own and a hard link to it,
+    /// and nothing kept.
     fn fresh(&self, text: &str) {
         for d in ["target", "run"] {
             let _ = std::fs::remove_dir_all(self.p(d));
@@ -16171,6 +16172,7 @@ impl HealthChecker {
         std::fs::create_dir_all(self.file().parent().unwrap()).unwrap();
         std::fs::write(self.file(), text).unwrap();
         std::fs::hard_link(self.file(), self.p("target/link")).unwrap();
+        std::fs::set_permissions(self.file(), std::os::unix::fs::PermissionsExt::from_mode(0o642)).unwrap();
         let st = std::process::Command::new("touch")
             .args(["-d", "2020-01-02 03:04:05.123456789"])
             .arg(self.file())
@@ -16179,11 +16181,13 @@ impl HealthChecker {
     }
 
     /// What is in the file, by its other link too (so the inode is the
-    /// same), and its time.
+    /// same), its mode, owner and time.
     fn state(&self) -> String {
+        use std::os::unix::fs::MetadataExt;
         let read = |p| String::from_utf8_lossy(&std::fs::read(p).unwrap()).into_owned();
         let (a, b) = (read(self.file()), read(self.p("target/link")));
-        format!("{a:?} {} {:?}", a == b, mtime(&self.file()))
+        let m = std::fs::metadata(self.file()).unwrap();
+        format!("{a:?} {} {:o} {}:{} {:?}", a == b, m.mode(), m.uid(), m.gid(), mtime(&self.file()))
     }
 
     /// What a run without a stop makes of the file restored with TEXT.
@@ -16312,9 +16316,47 @@ fn health_checkers_state_cut_anywhere_is_made_whole() {
     }
 }
 
+/// The file's mode, owner and xattrs are the source's after a stop too, the
+/// last two where the user can set them.
+#[test]
+fn health_checkers_state_keeps_its_mode_owner_and_xattrs() {
+    let h = HealthChecker::new("hc-meta");
+    let py = |script: &str| {
+        let o = std::process::Command::new("python3").args(["-c", script]).arg(h.file()).output();
+        o.ok().filter(|o| o.status.success()).map(|o| String::from_utf8(o.stdout).unwrap())
+    };
+    let set = "import os, sys
+f = sys.argv[1]; root = os.geteuid() == 0; done = []
+gid = 2 if root else next((g for g in os.getgroups() if g != os.getegid()), None)
+if gid is not None: os.chown(f, 1 if root else -1, gid); done.append('owner')
+try: os.setxattr(f, 'user.bko', b'a\\0b'); done.append('xattr')
+except OSError: pass
+os.chmod(f, 0o604); os.utime(f, ns=(1577934245123456789,) * 2); print(*done)";
+    let look = "import os, sys
+f = sys.argv[1]; s = os.stat(f); print(oct(s.st_mode), s.st_uid, s.st_gid, s.st_ino, s.st_mtime_ns, [(n, os.getxattr(f, n)) for n in sorted(os.listxattr(f))])";
+    let Some(done) = py(set) else {
+        eprintln!("skipped: no python3");
+        return;
+    };
+    eprintln!("set: {done}");
+    let was = py(look).unwrap();
+    // As one run, then as a stop with the file half written.
+    assert!(h.run(&["/bin/sh"]).0);
+    assert_eq!(std::fs::read_to_string(h.file()).unwrap(), HealthChecker::THEN);
+    assert_eq!(py(look).unwrap(), was);
+    let kept = h.p("run/health-check.state");
+    std::fs::write(&kept, HealthChecker::WAS).unwrap();
+    let st = std::process::Command::new("touch").arg("-r").args([h.file(), kept]).status();
+    assert!(st.unwrap().success());
+    std::fs::write(h.file(), &HealthChecker::THEN[..50]).unwrap();
+    assert!(h.run(&["/bin/sh"]).0);
+    assert_eq!(std::fs::read_to_string(h.file()).unwrap(), HealthChecker::THEN);
+    assert_eq!(py(look).unwrap(), was);
+}
+
 /// What is kept is used only for the file it is of: nothing is kept where
-/// /var wasn't mounted, it stays where /var isn't mounted later, and a file
-/// that isn't a stopped run's is taken as it is.
+/// /var wasn't mounted, it stays where /var isn't mounted later, and where
+/// another file is there, neither is changed, and the step fails.
 #[test]
 fn health_checkers_kept_state_is_only_for_its_own_file() {
     let h = HealthChecker::new("hc-own");
@@ -16367,18 +16409,63 @@ fn health_checkers_kept_state_is_only_for_its_own_file() {
         assert!(h.run(&sh).0);
         assert_eq!(h.state(), right);
 
-        // Changed since, or another restore's copy: its own text and time.
-        for (text, id) in [("269", "281"), ("281", "281")] {
-            let text = format!("LAST_WORKING_BTRFS_ID={text}\nLAST_WORKING_SNAPSHOT=@/.snapshots/2/snapshot\nnew=1\n");
+        // Another /var is mounted, with a file of its own, its ID right or
+        // not: both stay, and the right one is made whole once it's back.
+        for id in ["269", "281"] {
             stop();
+            let half = h.state();
+            mounted(false);
+            let text = format!("LAST_WORKING_BTRFS_ID={id}\nLAST_WORKING_SNAPSHOT=@/.snapshots/2/snapshot\nnew=1\n");
+            std::fs::create_dir_all(h.file().parent().unwrap()).unwrap();
             std::fs::write(h.file(), &text).unwrap();
-            age(&h.file());
-            let was = h.state();
             let (ok, said) = h.run(&sh);
-            assert!(ok && said.contains("isn't used"), "{said}");
-            assert_eq!(h.state(), was.replace("=269", &format!("={id}")));
-            assert_eq!(h.left(), 0);
+            assert!(!ok && said.contains("another /var is mounted") && said.contains(kept.to_str().unwrap()), "{said}");
+            assert_eq!(std::fs::read_to_string(h.file()).unwrap(), text);
+            assert_eq!(std::fs::read_to_string(&kept).unwrap(), HealthChecker::WAS);
+            std::fs::remove_dir_all(var.join("lib")).unwrap();
+            mounted(true);
+            assert_eq!(h.state(), half);
+            assert!(h.run(&sh).0);
+            assert_eq!(h.state(), right);
         }
+
+        // Changed since, and the copy removed as the message says.
+        stop();
+        std::fs::write(h.file(), HealthChecker::WAS.replace("C=y", "C=z")).unwrap();
+        age(&h.file());
+        let was = h.state();
+        assert!(!h.run(&sh).0);
+        assert_eq!(h.state(), was);
+        std::fs::remove_file(&kept).unwrap();
+        assert!(h.run(&sh).0);
+        assert_eq!(h.state(), was.replace("=269", "=281"));
+
+        // A copy that isn't whole, or no file, is never used.
+        for bad in ["empty", "cut", "link", "gone", "directory"] {
+            stop();
+            let half = h.state();
+            let whole = h.p("whole");
+            std::fs::rename(&kept, &whole).unwrap();
+            match bad {
+                "empty" => std::fs::write(&kept, "").unwrap(),
+                "cut" => std::fs::write(&kept, "A=1\nLAST_WORKING_SNAPSHOT=").unwrap(),
+                "link" => std::os::unix::fs::symlink(&whole, &kept).unwrap(),
+                "gone" => std::os::unix::fs::symlink("nothing", &kept).unwrap(),
+                _ => std::fs::create_dir(&kept).unwrap(),
+            }
+            let (ok, said) = h.run(&sh);
+            assert!(!ok && said.contains("isn't whole"), "{sh:?} {bad}: {said}");
+            assert_eq!(h.state(), half, "{bad}");
+        }
+
+        // Half a copy goes where the ID is right by the next run.
+        h.fresh(HealthChecker::WAS);
+        std::fs::write(h.p("run/health-check.state.new"), "A=").unwrap();
+        h.id("269");
+        let was = h.state();
+        assert!(h.run(&sh).0);
+        h.id("281");
+        assert_eq!((h.state(), h.left()), (was, 0));
     }
 }
 

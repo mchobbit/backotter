@@ -264,11 +264,15 @@ one's programs wrote.
   time, there while the stage sets the file's ID in place.  It is made as
   `health-check.state.new` and renamed, and goes once the file has its time
   back.  The stage run again makes the file from it, but only where the file is
-  the copy or its beginning, whatever the ID: that is all a stop can leave.  A
-  file with any other text was changed or restored since, and is used as it is;
-  one that was only cut short by hand can't be told from a stop's.  Where the
-  file isn't there (`/var` not mounted), the stage fails, keeps nothing new and
-  leaves the copy.
+  the copy or its beginning, whatever the ID: that is all a stop can leave.
+  Where the file has any other text, another `/var` is mounted, or it was
+  changed since.  Nothing tells which, and the copy may be the only good one:
+  the stage fails, changes neither, and names the copy, for the user to mount
+  the right `/var` or remove the copy.  One that was only cut short by hand
+  can't be told from a stop's.  Where the file isn't there (`/var` not
+  mounted), the stage fails too, keeps nothing new and leaves the copy.  A copy
+  that isn't a regular file with a `LAST_WORKING_SNAPSHOT` line isn't used: the
+  stage fails.
 - After a reboot of the rescue system these are gone, and the stage run again
   can't tell: it keeps mkinitrd's files, leaves the fallback as it is, and takes
   health-checker's file as it finds it.

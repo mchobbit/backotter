@@ -175,7 +175,9 @@ echo "transactional: bls: each entry's kernel has its modules in the slot it boo
 /// time.  A copy of it as restored is kept until it is whole (load/kept.rs),
 /// and a run after a stop makes it from that.  But only where the file is
 /// what a stop can have left: the copy or its beginning, whatever the ID.
-/// Any other was changed or restored since, and is taken as it is.
+/// Any other is another /var's, or was changed since: the step fails and
+/// names the copy, which may be the only good one, and leaves both.  Nor
+/// does it go on with a copy that isn't whole.
 pub fn hc_script(t: &str, top: &str) -> String {
     let f = shell_quote(&format!("{t}{}", crate::transactional::HC_STATE));
     let k = super::kept::health_check();
@@ -183,11 +185,12 @@ pub fn hc_script(t: &str, top: &str) -> String {
         r#"f={f}; top={top}
 {SUBVOL_FNS}[ -f "$f" ] || {{ echo "transactional: {hc} isn't in the restored /var" >&2; exit 1; }}
 o=$f; noid() {{ sed 's/^LAST_WORKING_BTRFS_ID=.*/LAST_WORKING_BTRFS_ID=/' "$1"; }}
-if [ -f {k} ]; then
+if [ -e {k} ] || [ -L {k} ]; then
+  [ -f {k} ] && [ ! -L {k} ] && grep -q '^LAST_WORKING_SNAPSHOT=.' {k} || {{ echo "transactional: {k}, the copy of {hc} that an earlier run kept, isn't whole: nothing is changed. Restore again (--only restore, then --only boot), or, if {hc} in the restored system is right, remove the copy and run this again" >&2; exit 1; }}
   a=$(noid {k}) && b=$(noid "$f") || exit 1
   case $a in
   "$b"*) o={k}; echo "transactional: {hc}: an earlier run stopped while it changed it: made again from the copy kept then" ;;
-  *) echo "transactional: {hc} was changed since an earlier run stopped: the copy kept then isn't used"; rm -f {k} || exit 1 ;;
+  *) echo "transactional: {hc} isn't the file that an earlier run was changing when it stopped: another /var is mounted, or the file was changed since. Nothing is changed. Mount the right /var, or, if this file is right, remove {k}, the copy of the other as restored; then run this again" >&2; exit 1 ;;
   esac
 fi
 p=$(sed -n 's/^LAST_WORKING_SNAPSHOT=//p' "$o" | tail -n 1); p=${{p#\"}}; p=${{p%\"}}; p=${{p#\'}}; p=${{p%\'}}
@@ -196,7 +199,7 @@ old=$(sed -n 's/^LAST_WORKING_BTRFS_ID=//p' "$o" | tail -n 1)
 new=$(subid "$top/${{p#/}}")
 [ -n "$new" ] || {{ echo "transactional: {hc}'s LAST_WORKING_SNAPSHOT=$p isn't a subvolume of the restored filesystem: health-checker's rollback would set a default that isn't there" >&2; exit 1; }}
 if [ "$o" = "$f" ]; then
-  if [ "$old" = "$new" ]; then echo "transactional: {hc}: LAST_WORKING_BTRFS_ID=$new is $p's ID here too; kept"; exit 0; fi
+  if [ "$old" = "$new" ]; then rm -f {k}.new; echo "transactional: {hc}: LAST_WORKING_BTRFS_ID=$new is $p's ID here too; kept"; exit 0; fi
   cat "$f" > {k}.new && touch -r "$f" {k}.new && mv {k}.new {k} || exit 1
 fi
 sed "s/^LAST_WORKING_BTRFS_ID=.*/LAST_WORKING_BTRFS_ID=$new/" {k} > "$f" && touch -m -r {k} "$f" && rm -f {k} || exit 1

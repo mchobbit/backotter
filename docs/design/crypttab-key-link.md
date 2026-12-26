@@ -401,14 +401,48 @@ temporary key's: the boot stage removed it and no other, and no keyslot a
 user's key opens is missing (`cmp-keyslots.py`: "the same keyslots, costs
 and keys" for both guests).
 
-Not covered: LUKS2 (both guests are LUKS1), and a container for which
+LUKS2 is in the next section. Not covered: a container for which
 assemble has no prompt. There the temporary key is the only one, so a
 boot stage's `--key-file` whose key isn't in the container stops with an
 error (cmpt20-kl-base, chimera-uefi, 2026-12-23). With a passphrase added
 as a stand-in for the prompt, chimera-uefi (LUKS2, cmpt20-klr-fix) kept
 one keyslot, as the source, but numbered 1 where the source has 0.
 
-**Not yet approved by the user.**
+### LUKS2 (2026-12-26)
+
+At the user's request, the same check on debian13-hostile-l2
+(`make-debian-hostile.sh --luks2`: debian13-hostile with vda2 as LUKS2, a
+prompt in assemble too). Its source has three keyslots, and an ordinary
+restore of it already differs from the source, so an ordinary run is the
+control. Same host, bko-holt (73503982) and driver as ckmix1; records in
+/bkoscratch/holttest1d/ckl2mix2 (mixed) and ckl2ctl2 (control:
+`--key-file` at every stage).
+
+| Keyslot | source | control, restored | mixed, after assemble | mixed, restored |
+|---|---|---|---|---|
+| 0 | passphrase, argon2id | passphrase, pbkdf2 400000 | passphrase, pbkdf2 400000 | passphrase, pbkdf2 400000 |
+| 1 | /crypto_keyfile.bin, pbkdf2 100000 | the same | | the same |
+| 2 | passphrase, pbkdf2 400000 | absent | | absent |
+| 31 | | | temporary key | absent |
+
+- The mixed case restores what the control does: the same keyslots, costs
+  and keys. The boot stage removed the temporary key's keyslot 31 and no
+  other. `cmp-keyslots.py`: "every user key that opened a container opens
+  it still", for both runs (exit 1, for the differences below).
+- Both runs: 0 fsmeta differences, the restored disk boots by itself, and
+  the passphrase and the key file each open the container.
+- Both runs end RESULT: FAIL (1), only because the dumps differ, by 18
+  fields of 956 each. 17 are the same in both: the passphrase's two
+  keyslots come back as one, at the cost of the one GRUB can open. The
+  18th is the LUKS2 header's `sequence_id`, a count of header updates: 5
+  in the source, 4 in the control, 6 in the mixed case.
+
+So the mixed case adds no difference but that count. The two keyslots
+made one are an ordinary restore's behaviour, not this fix's. (ckl2mix1
+and ckl2ctl1 test nothing: started together, they met on one mount point
+and stopped before the backup.)
+
+**Not yet approved by the user** (the mixed case, LUKS1 and LUKS2).
 
 ## Follow-ups (not fixed here)
 

@@ -42,7 +42,8 @@ const DEBIAN_GRUB_IDS: [&str; 11] = [
 ];
 
 /// Of those, the ones whose GRUB is Ubuntu's, for a dump that has no
-/// version of its package (`grub_install_is_ubuntus`).
+/// version of its package (`grub_install_is_ubuntus`).  Not LMDE, whose ID
+/// is Mint's too (`Builder::is_lmde`).
 const UBUNTU_GRUB_IDS: [&str; 7] = [
     "ubuntu",
     "linuxmint",
@@ -56,6 +57,7 @@ const UBUNTU_GRUB_IDS: [&str; 7] = [
 /// Of those, the ones that install their loader in EFI/ubuntu, not in a
 /// directory of their own name (elementary's distinst says so, Mint's
 /// grub-install is Ubuntu's: docs/design/elementary.md, sparky.md S4).
+/// LMDE, by Mint's ID too, does so in EFI/debian (`Builder::is_lmde`).
 const EFI_UBUNTU_IDS: [&str; 2] = ["linuxmint", "elementary"];
 
 /// Directories under EFI/ that an installer names after its system, beside
@@ -16684,6 +16686,14 @@ impl Builder<'_> {
             .find_map(|p| self.layout.str_at(&["boot", "packages", p]))
     }
 
+    /// Whether the source is Linux Mint Debian Edition: Mint's ID, but
+    /// Debian's GRUB, in EFI/debian (its grub.d/50_lmde.cfg says
+    /// `GRUB_DISTRIBUTOR="Debian"`; docs/design/lmde.md).
+    fn is_lmde(&self) -> bool {
+        let os = |k| self.layout.str_at(&["os", k]).unwrap_or("");
+        crate::osrel::is_lmde(os("id"), os("version_id"))
+    }
+
     /// Whether the source's grub-install is Ubuntu's, by its package's
     /// version ("2.12-1ubuntu7.3", also on TUXEDO OS, Mint, elementary,
     /// Zorin), or, where the dump has none, by the os-release ID.  Whether
@@ -16694,6 +16704,7 @@ impl Builder<'_> {
             Some(v) => v.contains("ubuntu"),
             None => {
                 matches!(self.layout.str_at(&["os", "id"]), Some(id) if UBUNTU_GRUB_IDS.contains(&id))
+                    && !self.is_lmde()
             }
         }
     }
@@ -16760,7 +16771,7 @@ impl Builder<'_> {
     /// fallback's directory is picked when no name tells (elementary's,
     /// `esp_bootloader_id`).  The names, in its order: Calamares's label,
     /// the os-release ID, `GRUB_DISTRIBUTOR`'s first word; and "ubuntu" for
-    /// `EFI_UBUNTU_IDS`.  After it, the names
+    /// `EFI_UBUNTU_IDS`, "debian" for LMDE.  After it, the names
     /// themselves, there or not: the installer's directory and the one
     /// grub-install makes of `GRUB_DISTRIBUTOR` can differ (elementary's
     /// EFI/ubuntu and EFI/elementary, Linux Lite's EFI/Linux_Lite and
@@ -16779,8 +16790,12 @@ impl Builder<'_> {
             distributor
                 .and_then(|d| d.split_whitespace().next())
                 .map(str::to_string),
-            os.filter(|i| EFI_UBUNTU_IDS.contains(i))
-                .map(|_| "ubuntu".to_string()),
+            if self.is_lmde() {
+                Some("debian".to_string())
+            } else {
+                os.filter(|i| EFI_UBUNTU_IDS.contains(i))
+                    .map(|_| "ubuntu".to_string())
+            },
         ]
         .into_iter()
         .flatten()
@@ -17723,6 +17738,12 @@ impl Builder<'_> {
             .and_then(|d| d.split_whitespace().next())
             .and_then(|d| named(&all, d))
         {
+            return id;
+        }
+        //    LMDE's is "Debian", in a file of its own (50_lmde.cfg): without
+        //    it EFI/debian is still the one, never a Mint's or an Ubuntu's
+        //    EFI/ubuntu.
+        if let Some(id) = named(&all, "debian").filter(|_| self.is_lmde()) {
             return id;
         }
         // Nothing names the source's directory from here on, and steps 5

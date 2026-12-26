@@ -596,6 +596,15 @@ pub fn peppermint_codename_ok(id: &str, codename: Option<&str>) -> bool {
     id != "peppermint" || codename.is_some_and(|c| PEPPERMINT_CODENAMES.contains(&c))
 }
 
+/// Whether ID and `VERSION_ID` are Linux Mint Debian Edition's, whatever its
+/// release: Mint's own ID, with LMDE's numbers (7 in 2025, when the
+/// Ubuntu-based Mint was at 22).  Load goes by it, as LMDE has Debian's GRUB
+/// and not Ubuntu's; which release is supported is `SUPPORTED`'s to say.
+pub fn is_lmde(id: &str, version_id: &str) -> bool {
+    let major = version_id.split('.').next().unwrap_or("");
+    id == "linuxmint" && major.parse::<u32>().is_ok_and(|m| m < 20)
+}
+
 /// Whether ID and `VERSION_ID` name a supported system: the same major version
 /// ("22.3" is Mint 22).  Derivatives don't count by their `ID_LIKE`.
 pub fn supported(id: &str, version_id: &str) -> bool {

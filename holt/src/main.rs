@@ -143,7 +143,7 @@ const WRITING_HELPERS: [&str; 17] = [
     "write-table",
     "rewrite",
     "fat-set",
-    "clear-restricting-flags",
+    bko_holt::load::snapshots::VERB,
     "log-copy",
     "atimes-back",
     "ovl-origin",
@@ -236,6 +236,7 @@ fn command(args: &[String]) -> ExitCode {
             if matches!(
                 code,
                 bko_holt::load::EXIT_FAILED
+                    | bko_holt::load::EXIT_SNAPSHOTS
                     | bko_holt::load::EXIT_UNSUPPORTED
                     | bko_holt::load::EXIT_PANIC
             ) {
@@ -278,7 +279,9 @@ fn command(args: &[String]) -> ExitCode {
         Some("write-table") => ExitCode::from(bko_holt::load::writetable::main(&args[1..])),
         Some("rewrite") => ExitCode::from(bko_holt::load::rewrite::main(&args[1..])),
         Some("fat-set") => ExitCode::from(bko_holt::load::fatset::main(&args[1..])),
-        Some("clear-restricting-flags") => ExitCode::from(bko_holt::load::unflag::main(&args[1..])),
+        Some(bko_holt::load::snapshots::VERB) => {
+            ExitCode::from(bko_holt::load::snapshots::main(&args[1..]))
+        }
         Some("log-copy") => ExitCode::from(bko_holt::load::logcopy::main(&args[1..])),
         Some("atimes-back") => ExitCode::from(bko_holt::load::atimesback::main(&args[1..])),
         // The snapshot's root directory's own metadata, after the restore

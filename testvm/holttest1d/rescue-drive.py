@@ -369,6 +369,13 @@ def wait_any(d, phrases, secs, since=None):
         d.pump(0.1)
 
 
+def not_all(text):
+    """Stops where TEXT, bko-rescue's end, says that not all snapshots are restored: that
+    title begins as Done's does."""
+    if re.search(r"is restored, but\s+not all its snapshots", text):
+        raise Stop("the restore ended without all its snapshots: %s" % text[-1500:])
+
+
 class Flow:
     def __init__(self, d, a, log):
         self.d, self.a, self.log = d, a, log
@@ -632,6 +639,7 @@ class Flow:
         d.quiet(0.5, 5)
         if "Cancel" in d.screen.text() or "< Restart >" not in d.screen.text():
             raise Stop("Done: the box still shows Restoring's Cancel, or no Restart: %s" % d.screen.text())
+        not_all(d.screen.text())
         self.step("done screen")
 
     # ---- plain mode ----
@@ -783,6 +791,8 @@ class Flow:
             raise Restarted("Restart to go on: Restart pressed")
         if i != 0:
             raise Stop("the restore didn't end in Done: %s" % d.text[m:].decode(errors="replace")[-1500:])
+        d.quiet(0.5, 5)
+        not_all(d.text[m:].decode(errors="replace"))
         if b"\x1b" in d.text:
             raise Stop("plain mode sent an escape sequence")
 

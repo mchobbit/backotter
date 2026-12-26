@@ -519,6 +519,28 @@ def fallback(src, *names):
     return plant
 
 
+def on_luks(below):
+    """The restored / lies on LUKS: straight on it, or BELOW LVM, as elementary8's.  The grub.cfg
+    on the ESP is what grub-install writes without LUKS."""
+    def plant(c):
+        name, own = ("ubuntu", "dm-0") if below else ("debian", "vda3")
+        c.path(f"{ESP}/{name}/grub.cfg", sha256=stub(c), mtime=1798300000 * 10**9)
+        c.path(f"{ESP}/{name}/grub.cfg", "a", sha256="older")
+
+        def change(st):
+            crypt = {"name": "dm-9", "path": "/dev/dm-9", "kind": "dm", "size_bytes": 1 << 33, "slaves": ["vda2" if below else own], "partitions": [], "content": None,
+                     "dm": {"dm_name": "secret", "dm_uuid": "CRYPT-LUKS2-0-secret", "target": "crypt"}}
+            if below:
+                next(v for v in st["dm_devices"] if v["name"] == own)["slaves"] = ["dm-9"]
+            else:
+                part = next(v for v in st["disks"][0]["partitions"] if v["name"] == own)
+                crypt["content"], part["content"] = part["content"], {"type": "crypto_LUKS", "uuid": "x"}
+                next(m for m in st["mounts"] if m["target"] == "/")["device"] = "dm-9"
+            st["dm_devices"].append(crypt)
+        c.dumps(change, ["dst-dump.json"])
+    return plant
+
+
 def large(size):
     """One more file of SIZE bytes, which came from a set and is packed on both sides."""
     def plant(c):
@@ -754,6 +776,9 @@ PLANTS = [
     ("ESP: another system's fallback is this one's now, with the grub.cfg", KN, fallback(True, "BOOTX64.EFI", "grubx64.efi", "mmx64.efi"), "COMPARE", "files: content 1 no document names it.*EFI/BOOT/grub.cfg"),
     ("ESP: a grub.cfg in EFI/BOOT with this one's, and no loader is there", KN, several(fallback(True), *(on_both(f"{ESP}/BOOT/{n}", None) for n in ("BOOTX64.EFI", "grubx64.efi", "mmx64.efi"))),
      "COMPARE", "files: content 1 no document names it.*EFI/BOOT/grub.cfg"),
+    ("ESP: / is on LUKS, and grub.cfg is as without it", KN, on_luks(False), "COMPARE", "files: content 1 no document names it.*EFI/debian/grub.cfg"),
+    ("ESP: / is on LVM on LUKS, and grub.cfg is as without it", EL, on_luks(True), "COMPARE", "files: content 1 no document names it.*EFI/ubuntu/grub.cfg"),
+    ("ESP: / is on LVM on RAID, and grub.cfg is as without it", EL, lambda c: c.dumps(lambda st: st["dm_devices"][0].update(slaves=["md0"]), ["dst-dump.json"]), "COMPARE", "files: content 1 no document names it.*EFI/ubuntu/grub.cfg"),
     # Whose list of packages it is, which older dumps don't say.
     ("package_db: as the layout says", KN, package_db(layout="dpkg", src="dpkg", dst="dpkg"), None, ""),
     ("package_db: the dumps are older", KN, package_db(layout="dpkg"), None, ""),

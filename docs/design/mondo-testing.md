@@ -1338,6 +1338,9 @@ its reason.  It ends with 0, with 3 for SILENT, with 4 for COMPARE, or with 5 fo
   `grub.cfg` beside them must have the old bytes, or the very ones that `grub-install` writes
   for the restored file system with `/boot`: its UUID, LVM's hint and the directory (`stub`).
   Of the kept cells only `elementary8` needs that: its installer's names the GRUB on the ESP.
+  With LUKS or RAID below only the old bytes are right, as `grub-install` writes more then.
+  And in `EFI/BOOT`, which can be another system's, the new ones are right only if every loader
+  there is of this system's own packages, by `loader_holds`, on the source and now.
 - **The judge has a test of its own**, `testvm/mondo/judge-test.py`.  It takes the kept
   records of real cells, first judges them as they are, and then plants one fault after the
   other in a copy: another block size, a partition too many, a lost link, half an initrd, a

@@ -196,12 +196,20 @@ class Files:
     def stub(self):
         """The SHA-256 of the grub.cfg that grub-install writes on the ESP of the restored system,
         beside a signed GRUB: where GRUB's own directory is.  The source's can have named another
-        one: elementary OS's installer has it on the ESP (docs/design/elementary.md).  With RAID or
-        LUKS below, whose hints aren't made here, only the old bytes are right."""
+        one: elementary OS's installer has it on the ESP (docs/design/elementary.md).  None with
+        RAID or LUKS anywhere below, for which it writes more than is made here: then only the
+        old bytes are right."""
         st = json.load(open(f"{self.d}/dst-dump.json"))["storage"]
         m = {m["target"]: m for m in st["mounts"]}
         m, below = (m["/boot"], "/grub") if "/boot" in m else (m["/"], "/boot/grub")
-        uuid = next(((x.get("content") or {}).get("uuid") for _, x in places(st) if x["name"] == m.get("device")), None)
+        on = {x["name"]: x for _, x in places(st)}
+
+        def plain(name):
+            """Whether NAME is a disk or a partition, or a volume of LVM's with only those below."""
+            x = on.get(name)
+            return bool(x) and (x.get("kind") != "dm" or (x.get("dm") or {}).get("target") == "lvm" and bool(x.get("slaves")) and all(map(plain, x["slaves"])))
+
+        uuid = (on[m["device"]].get("content") or {}).get("uuid") if plain(m.get("device")) else None
         hint = next((f"lvmid/{vg['id']}/{lv['id']} " for vg in (st.get("lvm") or {}).get("volume_groups") or [] for lv in vg["logical_volumes"]
                      if lv.get("active_device") == m.get("device")), "")
         text = f"search.fs_uuid {uuid} root {hint}\nset prefix=($root)'{(m.get('root') or '').rstrip('/')}{below}'\nconfigfile $prefix/grub.cfg\n"

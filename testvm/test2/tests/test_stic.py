@@ -98,6 +98,14 @@ class TestManifests(unittest.TestCase):
                 self.assertFalse(p.endswith(("verdict.py", "expected-coverage.json")), (g, p))
         self.assertNotIn("testvm/vm-lib.sh", sum((x["harness"] for x in e.values()), []))   # plumbing only
 
+    def test_an_only_item_without_its_block_is_an_error(self):
+        ok = "only:testvm/vm-umount#luks-vm"
+        self.assertEqual(CM.only_errors([ok, "testvm/vm-umount", "testvm/vm-mount#x"], "g", "S"), [])
+        errs = CM.only_errors(["only:testvm/vm-umount#luks-vm,gone"], "g", "S")
+        self.assertEqual(errs, ["S#g: only:testvm/vm-umount#luks-vm,gone: no t2-only block gone"])
+        self.assertEqual(CM.section_notes([ok], "g", "S"), [])
+        self.assertEqual(CM.listed_paths([ok, "only:testvm/none#x"], {"testvm/vm-umount"}), ({"testvm/vm-umount"}, ["testvm/none"]))
+
     def test_p1_resolves_every_entry(self):
         src = keys.TreeSource(REPO)
         specs = keys.Specs(src)

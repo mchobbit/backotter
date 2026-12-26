@@ -499,7 +499,8 @@ def subst(item, guest, plat=None, kind=None):
 
 def listed_paths(items, files):
     """The repo paths a spec list covers: (set of files, [paths or globs that match nothing]).
-    A "?PATH" that isn't there is no error; PATH#SECTION and pycode:PATH (keys.python_code) are PATH,
+    A "?PATH" that isn't there is no error; PATH#SECTION, pycode:PATH (keys.python_code) and
+    only:PATH#NAME (keys.only_blocks) are PATH,
     tree:GLOB (one input for them all) is GLOB."""
     have, dead = set(), []
     for it in items or []:
@@ -510,6 +511,7 @@ def listed_paths(items, files):
         optional = it.startswith("?")
         it = it[1:] if optional else it
         it = it[len("pycode:"):] if it.startswith("pycode:") else it
+        it = it[len("only:"):] if it.startswith("only:") else it
         it = it[len("tree:"):] if it.startswith("tree:") else it
         if "#" in it and not it.startswith(("entry:", "shared:", "host:", "git:")):
             it = it.split("#", 1)[0]
@@ -672,6 +674,8 @@ def section_notes(items, name, path):
         if not isinstance(it, str):
             continue
         it = it.lstrip("?")
+        if it.startswith("only:"):
+            continue                    # only_errors
         if it.startswith("entry:"):
             p, _, k = it[len("entry:"):].partition("#")
             try:
@@ -697,6 +701,24 @@ def section_notes(items, name, path):
                 continue
             if _keys is not None and _keys.section_text(data, sec) is None:
                 out.append(f"{path}#{name}: {it}: no such section (the whole file keys it)")
+    return out
+
+
+def only_errors(items, name, path):
+    """An error for each only:PATH#NAME of ITEMS whose block PATH lacks (keys.py keys it missing,
+    so no row of the cell would count).  A PATH that isn't there is listed_paths'."""
+    out = []
+    for it in items or ():
+        if not isinstance(it, str) or not it.lstrip("?").startswith("only:") or _keys is None:
+            continue
+        p, names = _keys.only_item(it.lstrip("?"))
+        try:
+            with open(os.path.join(REPO, p), "rb") as f:
+                why = _keys.only_blocks(f.read(), names)[1]
+        except OSError:
+            continue
+        if why:
+            out.append(f"{path}#{name}: {it}: {why}")
     return out
 
 
@@ -761,6 +783,7 @@ def check_spec(path, files):
         plat, kind = e.get("plat") or e.get("platform") or (name if fam == "img" else None), e.get("kind")
         lists = [subst(x, guest, plat, kind) for k in ("harness", "judge", "plumbing") for x in (e.get(k) or [])]
         reps += section_notes(lists, name, path)
+        errs += only_errors(lists, name, path)
         if e.get("driver"):
             lists.append(e["driver"])
         have, dead = listed_paths(lists, fileset)
@@ -837,6 +860,7 @@ def watch_report(files, spec_paths):
             if it.startswith(("entry:", "host:", "git:")):
                 continue
             it = it.split("#", 1)[0]
+            it = it[len("only:"):] if it.startswith("only:") else it
             if it.startswith("shared:"):
                 it = it[len("shared:"):]
                 # ~/backotter-work/cmp-run.sh links into the synced testvm/compare (contract 1.3)

@@ -210,7 +210,11 @@ class Corpus(unittest.TestCase):
     KEY, NVRAM = "crypttab's key files as on the source", "the restored disk booted through the source's NVRAM entry"
     NO_DUMP = {"debian14": (KEY, NVRAM), "sparky": (KEY, NVRAM), "peppermint": (KEY,), "lubuntu2604": (NVRAM,), "tuxedo": (NVRAM,),
                "ultramarine45": (NVRAM,), "kubuntu2604": None, "rocky10-thinlvm": None, "gentoo-btrfs": None, "gentoo-uki": None,
-               "gentoo-luks": None, "gentoo-ugrd": None, "gentoo-sdboot": None}
+               "gentoo-luks": None, "gentoo-ugrd": None, "gentoo-sdboot": None,
+               "openkylin": (NVRAM, "ostree: the restored rollback boot")}
+    # Rows a guest's runs ask for that ht1.sh's ht_always doesn't list it in yet: an edit of that list re-keys
+    # every Linux cell, so it goes in with ht1.sh's next change (openkylin.md, "In Test2").
+    UNLISTED = {"openkylin": (NVRAM, "ostree: the restored rollback boot")}
 
     def test_each_guest_is_in_the_rows_its_dump_asks_for(self):
         spec = json.loads((TESTS.parent / "holt/spec.json").read_text())["entries"]
@@ -223,14 +227,14 @@ class Corpus(unittest.TestCase):
                 with self.subTest(guest=guest):
                     self.assertIn(guest, self.NO_DUMP, "no dump in holt/tests/corpus: say in NO_DUMP which of ht_always's rows its runs ask for")
                     for text in self.NO_DUMP[guest] or ():
-                        self.assertIn(guest, listed[text], text)
+                        self.assertEqual(guest in listed[text], text not in self.UNLISTED.get(guest, ()), text)
                 continue
             d = json.loads(src.read_text())
             for text, has in self.HAS.items():
                 if text.endswith("NVRAM entry") and guest in self.FRESH:
                     continue
                 with self.subTest(guest=guest, row=text):
-                    self.assertTrue(guest in listed[text] or not has(d), "its dump has this, and ht_always's row lacks the guest")
+                    self.assertTrue(guest in listed[text] or not has(d) or text in self.UNLISTED.get(guest, ()), "its dump has this, and ht_always's row lacks the guest")
 
 
 class Records(Tmp):

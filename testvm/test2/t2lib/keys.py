@@ -77,7 +77,14 @@ is Linux).  In strings, the path segments GUEST, PLAT and KIND (or {guest}, {pla
                  a file's "# t2-only: GLOB" ... "# t2-only-end" blocks (markers included) count
                  only in the cells whose variant GLOB matches (only_text): the lines a variant
                  adds to a shared driver (ht1.sh's +reformat-TYPE) re-key that variant's cells
-                 alone, so a block must do nothing in any other cell's run
+                 alone, so a block must do nothing in any other cell's run;
+                 "only:PATH#NAME[,NAME...]": just PATH's "# t2-only: NAME" blocks of those names
+                 (each marker's own text, not matched as a glob; markers included, in the file's
+                 order: only_blocks), beside PATH itself.  For a plain cell that runs blocks whose
+                 glob matches no variant, as one guest's lines in a shared driver (holt:openkylin's
+                 kylin and luks-vm ones in ht1.sh, vm-mount and vm-umount): a change to them
+                 re-keys the cells whose entry names them, and no other.  A NAME with no block
+                 there, or markers that don't pair: missing (and an error of check-manifests.py)
     judge        "?PATH" for an optional one; "entry:FILE#KEY" (R3); "shared:PATH"; t2-only
                  blocks as in harness
     guest_files  the guest's files (default vm-run-options, ssh-user,
@@ -802,6 +809,53 @@ def only_text(data, variant):
     return data if glob is not None else b"".join(out)
 
 
+def only_blocks(data, names):
+    """(blocks, why): the "# t2-only: NAME" ... "# t2-only-end" blocks of DATA whose marker is one of
+    NAMES as written, markers included, joined in the file's order (what an "only:" item keys), or
+    None and why not: a NAME with no block, or markers that don't pair."""
+    out, cur, seen = [], None, set()
+    for line in data.splitlines(keepends=True):
+        s = line.rstrip(b"\r\n")
+        m = ONLY_RE.match(s)
+        if m:
+            if cur is not None:
+                return None, f"a t2-only block inside its {cur} block"
+            cur = m.group(1).decode("utf-8", "replace")
+            seen.add(cur)
+        elif ONLY_END_RE.match(s) and cur is None:
+            return None, "a t2-only-end with no block"
+        if cur in names:
+            out.append(line)
+        if ONLY_END_RE.match(s):
+            cur = None
+    if cur is not None:
+        return None, f"its {cur} block isn't closed"
+    lost = [n for n in names if n not in seen]
+    if lost or not names:
+        return None, "no t2-only block " + (", ".join(lost) or "named")
+    return b"".join(out), None
+
+
+def only_item(item):
+    """(PATH, [NAME...]) of an "only:PATH#NAME[,NAME...]" item."""
+    path, _, names = item[len("only:"):].partition("#")
+    return path, [n for n in names.split(",") if n]
+
+
+def _only_input(r, group, src, item, optional):
+    path, names = only_item(item)
+    data = src.read(path)
+    if data is None:
+        r.put(group, item, "absent" if optional else "missing")
+        return
+    text, why = only_blocks(data, names)
+    if text is None:
+        r.note(f"{item}: {why}")
+        r.put(group, item, "missing")
+        return
+    r.put(group, item, "sha256:" + sha256_hex(text))
+
+
 def _only_sha256(src, path, variant):
     """src.sha256(PATH), less the t2-only blocks VARIANT's cell doesn't key (only_text), cached
     on SRC per path and variant (a file with no block: its sha256 as ever)."""
@@ -855,6 +909,9 @@ def _file_input(r, group, src, specs, item, guest, plat, kind, facts):
         return
     if item.startswith("tree:"):
         _tree_input(r, group, src, item, optional)
+        return
+    if item.startswith("only:"):
+        _only_input(r, group, src, item, optional)
         return
     if "#" in item:
         _section_input(r, group, src, item, optional)

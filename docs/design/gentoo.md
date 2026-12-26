@@ -665,6 +665,13 @@ the user says so.
 - **Binary-package coverage moves.** A rebuild or update may need a source
   build the allowlist doesn't have. It stops and names the package; it is
   added to the allowlist, or its USE flags are changed to match a binpkg.
+  Where only some guests need the source build, only they are allowed it, so
+  that the others still wait for the binhost's: since 2026-12-26
+  `sys-apps/dbus` under systemd (its builds with USE=systemd are all USE=X
+  too), and, from the first builds of gentoo-finish.md's guests,
+  `sys-firmware/intel-microcode` and `sys-apps/iucode_tool` on
+  `gentoo-btrfs`, `dev-python/pyelftools` (systemd[boot]'s build needs it)
+  on `gentoo-sdboot` and `gentoo-uki`, and `sys-kernel/ugrd` on `gentoo-ugrd`.
   A rebuild gets newer packages than the last ([[images-take-os-updates]]).
   Not so, since 2026-11-23, an update's upgrade that the binhost only lags
   on. It builds a version some hours after the tree has it, and its builds

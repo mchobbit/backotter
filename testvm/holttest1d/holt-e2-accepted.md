@@ -328,7 +328,6 @@ Not seen on these systems yet. These are newer than the runs above, and failed o
 - lib-bko_holt load::exec::tests::through_does_not_wipe_a_changed_disk_without_erase
 - lib-bko_holt load::exec::tests::through_redoes_what_a_stage_does_after_its_structure
 - lib-bko_holt load::exec::tests::through_runs_a_failed_format_stage_again
-- lib-bko_holt load::exec::tests::through_runs_restore_again_after_a_shared_snapshot_failed
 - lib-bko_holt load::plan::tests::a_bystander_the_stages_would_touch_stops_the_plan
 - lib-bko_holt load::status::tests::an_lv_of_another_size_is_not_assembled
 - lib-bko_holt load::status::tests::another_backups_complete_mark_is_not_this_ones

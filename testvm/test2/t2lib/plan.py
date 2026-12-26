@@ -2210,6 +2210,7 @@ class Planner:
                         for n in r.inputs.get(g, {}):
                             p = n.split("#", 1)[0] if g in ("judge", "harness") else n
                             p = p[len("pycode:"):] if p.startswith("pycode:") else p
+                            p = p[len("only:"):] if p.startswith("only:") else p
                             if p.startswith("tree:"):     # one input, every file it matches named
                                 named.update(keys.expand_glob(p[len("tree:"):], self.ctx.src.files()))
                                 continue
@@ -2894,7 +2895,7 @@ class Planner:
 
     def holt_code_rule(self, v):
         """bko-holt's code changed: nothing its program is made from or its version alone (carried),
-        plan-visible (R15) or all 117 (holt:code)."""
+        plan-visible (R15) or all 118 (holt:code)."""
         P = v.P
         # R14: rows of a build that isn't CODE's (HoltTest1 runs, --holt-bin sets) count only
         # where equal, whatever the tree's diff says; so does any row when the set is a --holt-bin one.
@@ -3747,8 +3748,8 @@ def check_classes(ctx, holt_names=None, notes=None):
     src = set(fam) | set(h.get("no_family", []))
     if len(fam) != len(set(fam)):
         errs.append("holt: a guest in two families")
-    if len(src - arch_block_names(c)) != 117:
-        errs.append(f"holt: {len(src - arch_block_names(c))} sources, not 117 (and the arm64 block's)")
+    if len(src - arch_block_names(c)) != 118:
+        errs.append(f"holt: {len(src - arch_block_names(c))} sources, not 118 (and the arm64 block's)")
     known = set(holt_names or ())
     if not known:
         for f in ctx.facts.values():

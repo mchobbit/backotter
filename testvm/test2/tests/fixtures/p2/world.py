@@ -277,6 +277,15 @@ UEFI.add("mageia10-luks")
 NEW_GUESTS.add("mageia10-luks")
 PM["urpmi"] += " mageia10-luks"
 PM_OF["mageia10-luks"] = "urpmi"
+# openkylin (2026-12-26, docs/design/openkylin.md "HoltTest guest"): a HoltTest2 source only (family
+# Obscure; HOLT_ONLY: no vm-update path for kylin's ostree yet), UEFI, held until its corpus dump;
+# no SticTest2 check.
+HOLT_ONLY += ("openkylin",)
+GUESTS.append("openkylin")
+UEFI.add("openkylin")
+NEW_GUESTS.add("openkylin")
+PM["apt"] += " openkylin"
+PM_OF["openkylin"] = "apt"
 # gnomeos51 and gnomeos51-tpm (2026-12-12, docs/design/gnome-os.md "What registration did"):
 # HoltTest2 sources (family Obscure, UEFI) on GN7's HoltTest1 PASS; gnomeos51 is a SticTest2
 # check too.  Not GuestTest2's yet: guest/spec.json has no entry and excludes neither, so,

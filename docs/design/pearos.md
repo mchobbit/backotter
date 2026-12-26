@@ -467,6 +467,26 @@ delete its holds.json line; all done (below).
   `plan.json`, no other guest's files changed. Then its holds.json line
   was deleted: Test2 runs its cells now.
 
+### What GuestTest2 found (2026-12-26)
+
+Both runs (`t2v-20261214T0530-a4ad` on Czerny, 401 packages;
+`t2v-20261225T0654-dcbb` on Clementi, 492) updated and rebooted the guest,
+and FAILed only on `degraded`, bootsound.service and log lines not yet
+accepted. The unit is pearOS's own (package pearos-bootsound 26.6.2-1,
+unmodified): at every boot it runs `mpv --volume=80
+/usr/share/extras/boot-sound.wav`, with no condition on a sound card. The
+farm's VM has no sound card, so mpv says "Could not open/initialize audio
+device" and exits 2 (the same command run on the read-only image without
+`/dev/snd`; with `--ao=null` it plays). It is not a fault on every pearOS
+install: on the A100, which has a sound card, both backups' baselines and
+both restored boots list no failed unit and systemd says `running`
+(make-pearos.sh's comment that names the A100 is wrong). The unit stays
+as it is, and `testvm/test2/guest/limits.json` classes its two lines for
+pearos2611. The updates showed no keyring, signature, mirror or cloud-init
+error. The image also enables qemu-guest-agent.service, which waits 90 s
+for a virtio port that vm-run doesn't give, so each boot takes that long
+to settle ("Dependency failed for QEMU Guest Agent"; not a failed unit).
+
 ## Real run (the Thinkpad)
 
 **Done 2026-12-12, from Bigfoot (linux-og), attended.** Result: the

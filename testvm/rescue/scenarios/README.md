@@ -234,6 +234,7 @@ its scenario's api document doesn't list them.  app-test.py's
 | `app-rec-fail` | the run fails in boot (the mock's grub-install, `cmd_failed`, `end` 1); Try again's status, boot and close alone; Install without an entry's plan and runs |
 | `app-rec-wiped` | holt-json.md's open question 25: `app-rec-fail`'s run with bko-holt's wipe and `keys_done` in boot (fake-bko-holt checks the key and password files go then); Try again and Install without an entry pass no secret, nor `--repo` or `--snapshot` |
 | `app-rec-wiped-keys` | as `app-rec-wiped`, but Try again's plan asks for md1_crypt's passphrase again (`key_needed`): typed once, then status, plan, boot and close with it |
+| `app-rec-snapshots` | a restore that lacks two btrfs snapshots (`snapshots_failed`, `end` 7; btrfs-snapshots.md, "When a snapshot fails"), the secrets wiped in boot: Done names them, Try again's status, and from the password on Go on's runs, which restore them |
 | `app-rec-stop` | the copy waits 30 s, for Cancel and Stop; `stopped.events` is the stream the fake writes then |
 
 The Restore's scenarios answer their calls in turn (`FAKE_BKO_HOLT_STATE`,

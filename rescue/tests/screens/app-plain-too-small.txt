@@ -85,7 +85,8 @@ WDC WD3200AAKX, is 320 GB: 180 GB smaller.
 To fit, the system partition (/) would shrink by 38.7 %:
   Old size:    465 GB
   New size:    285 GB
-  Space used:  41.7 GB at the backup, so it fits with room to spare
+  Space used:  41.7 GB at the backup, so it fits with room to spare, not
+counting any snapshots
 The other partitions stay as they were.
 
 This stick offers a shrink of up to 10 % with a button.  This is more,

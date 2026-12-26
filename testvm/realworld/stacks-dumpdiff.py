@@ -175,6 +175,16 @@ def r_mount_state(d, o):
             return out
         if isinstance(_storage(d).get("topology"), dict):
             _storage(d)["topology"] = topo_drop(_storage(d)["topology"])
+    # How much each subvolume and dataset holds (load's space check): of the moment, as the
+    # used bytes below, and of what each had mounted.
+    tools = (_storage(d).get("zfs") or {}).get("tools") or {}
+    tools.pop("space_why", None)
+    for x in (_storage(d).get("btrfs") or []) + (tools.get("datasets") or []):
+        if isinstance(x, dict):
+            x.pop("space", None)
+            for v in x.get("subvolumes") or []:
+                if isinstance(v, dict):
+                    v.pop("space", None)
     om = {m.get("target"): m for m in _storage(o).get("mounts", []) or [] if isinstance(m, dict)}
     for m in _storage(d).get("mounts", []) or []:
         if not isinstance(m, dict):

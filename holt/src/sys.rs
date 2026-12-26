@@ -39,6 +39,20 @@ pub trait Runner {
             .ok_or_else(|| format!("{path} failed"))
     }
 
+    /// `run_archiver`, each piece of its output given to TO as it comes: of
+    /// any length, and kept nowhere.
+    fn read_archiver(
+        &self,
+        path: &str,
+        args: &[&str],
+        env: &[(String, String)],
+        asks: bool,
+        to: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), String> {
+        self.run_archiver(path, args, env, asks)
+            .map(|out| to(out.as_bytes()))
+    }
+
     /// `run_archiver` for an answer load can do without: it asks nothing on
     /// the terminal, and is stopped after `ANSWER_LIMIT`.
     fn ask_archiver(
@@ -152,6 +166,9 @@ const SLOW: u32 = 10;
 /// doesn't answer again for minutes.
 const ANSWER_LIMIT: Duration = Duration::from_secs(20);
 
+/// How long `read_archiver` reads: bko-rescue ends a plan after 5 minutes.
+const LISTING_LIMIT: Duration = Duration::from_secs(120);
+
 /// Runs real commands, from the system directories only (NixOS's
 /// /run/current-system/sw and Guix's /run/current-system/profile among
 /// them), in the C locale,
@@ -199,6 +216,22 @@ impl Runner for RealRunner {
         asks: bool,
     ) -> Result<String, String> {
         archiver_said(path, args, env, asks, None)
+    }
+
+    fn read_archiver(
+        &self,
+        path: &str,
+        args: &[&str],
+        env: &[(String, String)],
+        asks: bool,
+        to: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), String> {
+        let argv: Vec<String> = std::iter::once(&path)
+            .chain(args)
+            .map(ToString::to_string)
+            .collect();
+        crate::luksfetch::run_dump_to(&argv, env, !asks, asks, LISTING_LIMIT, to)
+            .map_err(why_failed)
     }
 
     fn ask_archiver(
@@ -291,10 +324,14 @@ fn archiver_said(
         .collect();
     crate::luksfetch::run_dump_within(&argv, env, MAX_STDOUT, !asks, asks, limit)
         .map(|b| String::from_utf8_lossy(&b).into_owned())
-        .map_err(|e| match e {
-            crate::luksfetch::DumpFailed::Fetch { why, .. }
-            | crate::luksfetch::DumpFailed::TooBig(why) => why,
-        })
+        .map_err(why_failed)
+}
+
+fn why_failed(e: crate::luksfetch::DumpFailed) -> String {
+    match e {
+        crate::luksfetch::DumpFailed::Fetch { why, .. }
+        | crate::luksfetch::DumpFailed::TooBig(why) => why,
+    }
 }
 
 impl RealRunner {
@@ -845,6 +882,8 @@ pub struct Sys {
     /// The places, and what lies below them, where `look_within` gets no
     /// answer, for a test: a dead NFS server's mount (`with_hung`).
     hung: Vec<String>,
+    /// Where `look_beneath` looks, for a test (`with_beneath`).
+    beneath: HashMap<String, String>,
     /// False for dump's --sysroot (`Sys::sysroot`), which runs no command:
     /// what only a command could list (luet's packages) or do (a mount, a
     /// LUKS header's backup) is left out, and nothing is made in the tree
@@ -855,6 +894,15 @@ pub struct Sys {
     /// (`content.key_files`) and `boot.initramfs.dracut_key.opens` both
     /// read that one answer.
     key_tests: RefCell<HashMap<(String, String), crate::lukskeys::KeyTest>>,
+    /// How the dump reads a btrfs's trees to measure its subvolumes
+    /// (`crate::btrfs_sizes`): the running system's alone, so None for a
+    /// --sysroot, a test that gave none, and a dump that measures nothing.
+    pub(crate) btrfs_trees: Option<crate::btrfs_sizes::Open>,
+    /// How long measuring may still take, all file systems together.
+    pub(crate) sizes_left: std::cell::Cell<Duration>,
+    /// What the backup said it holds, for load's space check
+    /// (`crate::load::space::confirm`).
+    pub(crate) space_sums: RefCell<Vec<crate::load::space::Asked>>,
 }
 
 impl Sys {
@@ -873,8 +921,12 @@ impl Sys {
             handles: HashMap::new(),
             xattrs: HashMap::new(),
             hung: Vec::new(),
+            beneath: HashMap::new(),
             runs_commands: true,
             key_tests: RefCell::new(HashMap::new()),
+            btrfs_trees: None,
+            sizes_left: std::cell::Cell::new(crate::btrfs_sizes::LIMIT),
+            space_sums: RefCell::new(Vec::new()),
         }
     }
 
@@ -901,7 +953,16 @@ impl Sys {
             euid() == 0,
         );
         s.sys_tz = kernel_sys_tz();
+        s.btrfs_trees = crate::btrfs_sizes::RUNNING;
         s
+    }
+
+    /// With no size measured (`crate::btrfs_sizes`, ZFS's `space`): a dump
+    /// made only to be compared, or for a bug report.
+    pub fn without_sizes(mut self) -> Self {
+        self.btrfs_trees = None;
+        self.sizes_left.set(Duration::ZERO);
+        self
     }
 
     /// As though the kernel's `sys_tz` were `minuteswest` (tests).
@@ -921,6 +982,13 @@ impl Sys {
     #[cfg(test)]
     pub(crate) fn with_hung(mut self, abs: &str) -> Self {
         self.hung.push(abs.to_string());
+        self
+    }
+
+    /// As though DIR were the directory under what is mounted at ABS (tests).
+    #[cfg(test)]
+    pub(crate) fn with_beneath(mut self, abs: &str, dir: &str) -> Self {
+        self.beneath.insert(abs.to_string(), dir.to_string());
         self
     }
 
@@ -1565,6 +1633,18 @@ impl Sys {
         self.runner.run_archiver(path, args, env, asks)
     }
 
+    /// Reads what load's archiver writes; see `Runner::read_archiver`.
+    pub fn read_archiver(
+        &self,
+        path: &str,
+        args: &[&str],
+        env: &[(String, String)],
+        asks: bool,
+        to: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), String> {
+        self.runner.read_archiver(path, args, env, asks, to)
+    }
+
     /// Asks load's archiver; see `Runner::ask_archiver`.
     pub fn ask_archiver(
         &self,
@@ -1793,7 +1873,7 @@ impl Sys {
         &self,
         abs: &str,
         limit: Option<Duration>,
-        probe: fn(&Path) -> T,
+        probe: impl Fn(&Path) -> T + Copy + Send + 'static,
     ) -> Option<T> {
         // (A test's hung place: no answer, without the wait.)
         let below = |h: &String| {
@@ -1818,6 +1898,30 @@ impl Sys {
             // No thread to be had: asked here, as `usage_within` does.
             Err(_) => Some(probe(&path)),
         }
+    }
+
+    /// `probe`'s answer for the directory under what is mounted at `abs`, by
+    /// `ovlorigin::view_beneath`, whose view goes when bko-holt does, if not before.
+    /// None, without a word, where it can't be had: under a --sysroot, unprivileged, on
+    /// an older kernel; or not within `limit`.
+    pub(crate) fn look_beneath<T: Send + 'static>(
+        &self,
+        abs: &str,
+        limit: Duration,
+        probe: impl Fn(&Path) -> T + Copy + Send + 'static,
+    ) -> Option<T> {
+        if self.root != Path::new("/") {
+            return self.look_within(self.beneath.get(abs)?, Some(limit), probe);
+        }
+        #[cfg(target_os = "linux")]
+        if self.privileged {
+            let look = move |dir: &Path| {
+                let (_view, at) = crate::ovlorigin::view_beneath(dir).ok()?;
+                Some(probe(&at))
+            };
+            return self.look_within(abs, Some(limit), look).flatten();
+        }
+        None
     }
 
     /// Size, free and available bytes of the filesystem mounted at `abs`:

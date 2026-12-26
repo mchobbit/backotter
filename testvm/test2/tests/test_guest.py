@@ -57,9 +57,9 @@ class Spec(unittest.TestCase):
     def test_ninety_four_guests_and_the_exclusion(self):
         self.assertEqual(len(self.sf.names()), 125)   # 120 (mageia10-luks, tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, ultramarine45, steamos3, debian14, rocky10-thinlvm, lubuntu2604, peppermint, sparky), and A6's five arm64 guests
         self.assertNotIn("freebsd15-builder", self.sf.names())
-        # (debian13-hostile and debian13-4kn: HoltTest2 sources only, OtterGrind1 r4 C-GUESTS; deepin25 too, 2026-12-14)
+        # (debian13-hostile and debian13-4kn: HoltTest2 sources only, OtterGrind1 r4 C-GUESTS; deepin25 too, 2026-12-14, and openkylin, 2026-12-26)
         self.assertEqual(sorted(self.sf.data["excluded"]), ["debian13-4kn", "debian13-hostile", "deepin25", "freebsd15-builder",
-                                                            "omnios58", "omnios58-mirror"])
+                                                            "omnios58", "omnios58-mirror", "openkylin"])
         self.assertEqual(self.sf.data["excluded"]["freebsd15-builder"], "a build helper")
         # OmniOS r151058's two: GuestTest2 moved to omnios60 and omnios60-mirror (2026-11-27)
         self.assertNotIn("omnios58", self.sf.names())
@@ -142,7 +142,7 @@ class Spec(unittest.TestCase):
         from t2lib import guest_judge as J
         with open(os.path.join(REPO, "testvm/test2/guest/limits.json"), encoding="utf-8") as f:
             d = json.load(f)
-        self.assertEqual(sorted(d), ["ghostbsd26-zfs", "kali", "kinoite44", "mageia10", "mageia10-luks", "microos", "omnios60", "omnios60-mirror", "pclinuxos", "pclinuxos-bios", "pikaos4", "pikaos4-luks",
+        self.assertEqual(sorted(d), ["ghostbsd26-zfs", "kali", "kinoite44", "mageia10", "mageia10-luks", "microos", "omnios60", "omnios60-mirror", "pclinuxos", "pclinuxos-bios", "pearos2611", "pikaos4", "pikaos4-luks",
                                      "slackware15", "slackware15-uefi", "steamos3", "vanilla3"])
         self.assertEqual(sorted(d["kinoite44"]), ["after:boot-state", "after:failed-units", "after:fstab", "image:free"])
         # PikaOS (pikaos.md): its one apt suite, pika, is rolling (sid's), with no -security suite
@@ -156,6 +156,9 @@ class Spec(unittest.TestCase):
         self.assertEqual(d["steamos3"]["after:failed-units"]["lines"], ["failed kdumpst-init.service"])
         self.assertEqual(d["steamos3"]["after:boot-state"]["lines"], ["state degraded"])
         self.assertEqual(sorted(d["steamos3"]), ["after:boot-state", "after:failed-units"])
+        # pearOS (pearos.md, What GuestTest2 found): its stock boot sound has no sound card to play on in the VM
+        self.assertEqual({k: v["lines"] for k, v in d["pearos2611"].items()},
+                         {"after:boot-state": ["state degraded"], "after:failed-units": ["failed bootsound.service"]})
         # OmniOS (make-omnios.sh): cloud-init:initlocal disabled after the first boot, so the stages
         # that require it stay offline at every boot
         for g in ("omnios60", "omnios60-mirror"):

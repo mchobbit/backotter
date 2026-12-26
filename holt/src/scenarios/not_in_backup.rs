@@ -7158,7 +7158,7 @@ fn ordinary_stacks_are_quiet() {
 }
 
 /// The packages in T that --reformat asks for.
-fn reformat_tools(t: &Tree) {
+pub(super) fn reformat_tools(t: &Tree) {
     let f = "/var/lib/dpkg/status";
     let mut s = std::fs::read_to_string(t.p(f)).unwrap();
     for (p, v) in [("e2fsprogs", "1.47.2-3"), ("xfsprogs", "6.13.0-2")] {
@@ -7171,7 +7171,7 @@ fn reformat_tools(t: &Tree) {
 }
 
 /// Dump V for a restore that makes the filesystem at AT one of the type TO.
-fn reformatted(v: Value, at: &str, to: &str) -> Value {
+pub(super) fn reformatted(v: Value, at: &str, to: &str) -> Value {
     let how = reformat::work_out(&v, &[(at.to_string(), to.to_string())]);
     reformat::apply(v, &how)
 }

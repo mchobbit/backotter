@@ -6,10 +6,11 @@ of the test's; open's refusals; close of a missing or foreign directory),
 testvm/vm-luks-nbd.py's NBD server (the handshake and the commands, by a client
 here, and by qemu-io where it is installed), vm-mount's and vm-umount's
 blocks for it and for openKylin's tree (kylin_etc_file, run from its text),
-and ht1.sh's: every one a t2-only block that keys no HoltTest cell, and
+and ht1.sh's: every one a t2-only block that keys no HoltTest cell but openkylin's own, and
 openKylin's OSTREE_OTHER run on a grub.cfg shaped as grub-mkconfig's.  No
 root, no VM, no nbd device."""
 
+import json
 import os
 import re
 import shutil
@@ -318,7 +319,8 @@ class NbdServer(Base):
 class Blocks(unittest.TestCase):
     """The new code in vm-mount, vm-umount and ht1.sh (HoltTest harness
     files of every Linux cell) sits in t2-only blocks whose globs match no
-    variant, so it keys no cell; and does nothing unless asked."""
+    variant, so it keys no cell but holt:openkylin, whose entry names them;
+    and does nothing unless asked."""
 
     GLOBS = {"luks-vm", "kylin"}
 
@@ -338,16 +340,36 @@ class Blocks(unittest.TestCase):
         return out
 
     def test_keys_no_cell(self):
-        for f, want in ((MOUNT, {"luks-vm", "kylin"}), (UMOUNT, {"luks-vm"}), (HT1, {"luks-vm", "kylin"})):
+        # (How many of each: a marker renamed or lost takes its block out of openkylin's key.  A block
+        # more or less on purpose changes the count here.)
+        for f, want in ((MOUNT, {"luks-vm": 1, "kylin": 6}), (UMOUNT, {"luks-vm": 1}), (HT1, {"luks-vm": 1, "kylin": 5})):
             data = f.read_bytes()
             ours = [(g, b) for g, b in self.blocks(f.read_text()) if g in self.GLOBS]
-            self.assertEqual({g for g, _ in ours}, want, f.name)
+            self.assertEqual({g: [x for x, _ in ours].count(g) for g in {x for x, _ in ours}}, want, f.name)
             for v in (None, "bigger", "smaller", "reformat-ext4", "reformat-xfs", "degraded", "img", "bs2", "c", "d"):
                 kept = keys.only_text(data, v)
                 for _, body in ours:
                     self.assertNotIn(body.encode(), kept, (f.name, v))
         for g in self.GLOBS:
             self.assertFalse(set(g) & set("*?[]"), g)
+
+    def test_openkylins_cell_keys_them(self):
+        """holt/spec.json's openkylin entry names every one of them (keys.py's only: items), and the two
+        files they run; no other entry names any."""
+        specs = json.loads((TESTVM / "test2" / "holt" / "spec.json").read_text())
+        want = {f"only:testvm/{f.relative_to(TESTVM)}#" + ",".join(sorted({g for g, _ in self.blocks(f.read_text())} & self.GLOBS))
+                for f in (MOUNT, UMOUNT, HT1)}
+        want |= {"testvm/vm-luks-vm", "testvm/vm-luks-nbd.py"}
+        for guest, e in specs["entries"].items():
+            own = {x for x in e.get("harness") or () if x.startswith("only:") or "vm-luks" in x}
+            self.assertEqual(own, want if guest == "openkylin" else set(), guest)
+        self.assertIn("rescuer-uefi.qcow2", specs["entries"]["openkylin"]["rescuer"])   # (the helper's, whose kernel has SM4)
+        for f in (MOUNT, UMOUNT, HT1):
+            names = keys.only_item(next(x for x in want if x.startswith(f"only:testvm/{f.relative_to(TESTVM)}#")))[1]
+            text, why = keys.only_blocks(f.read_bytes(), names)
+            self.assertIsNone(why)
+            for g, body in self.blocks(f.read_text()):
+                self.assertEqual(body.encode() in text, g in self.GLOBS, (f.name, g))
 
     def test_only_in_blocks(self):
         for f, words in ((MOUNT, ("vm-luks-vm", "kylin_etc_file", "kmiss", "kspec", "klist", "the physical root lacks")),

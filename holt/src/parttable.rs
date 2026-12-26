@@ -1121,19 +1121,28 @@ pub fn mbr_type_name(t: u8) -> Option<&'static str> {
 pub mod build {
     use super::*;
 
+    /// Entries in a table that `write_gpt` makes, and the size of each.
+    const ENTRY_COUNT: u32 = 128;
+    const ENTRY_SIZE: u32 = 128;
+
+    /// Writes BYTES into BUF, from byte AT.
+    pub(super) fn put(buf: &mut [u8], at: usize, bytes: &[u8]) {
+        buf[at..][..bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// The GUID G, given as text, as EFI stores it: its first three fields
+    /// little-endian.
     pub fn guid_bytes(g: &str) -> [u8; 16] {
-        let h: String = g.chars().filter(|c| *c != '-').collect();
-        let raw: Vec<u8> = (0..16)
-            .map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap())
-            .collect();
-        let mut b = [0u8; 16];
-        b[0..4].copy_from_slice(&[raw[3], raw[2], raw[1], raw[0]]);
-        b[4..6].copy_from_slice(&[raw[5], raw[4]]);
-        b[6..8].copy_from_slice(&[raw[7], raw[6]]);
-        b[8..16].copy_from_slice(&raw[8..16]);
+        let digits = g.replace('-', "");
+        let mut b: [u8; 16] =
+            std::array::from_fn(|i| u8::from_str_radix(&digits[2 * i..2 * i + 2], 16).unwrap());
+        b[0..4].reverse();
+        b[4..6].reverse();
+        b[6..8].reverse();
         b
     }
 
+    /// Writes entry SLOT (0-3) of the MBR or EBR in SECTOR, and signs it.
     pub fn mbr_entry(
         sector: &mut [u8],
         slot: usize,
@@ -1142,13 +1151,13 @@ pub mod build {
         start: u32,
         sectors: u32,
     ) {
-        let o = 446 + 16 * slot;
-        sector[o] = boot;
-        sector[o + 4] = ptype;
-        sector[o + 8..o + 12].copy_from_slice(&start.to_le_bytes());
-        sector[o + 12..o + 16].copy_from_slice(&sectors.to_le_bytes());
-        sector[510] = 0x55;
-        sector[511] = 0xaa;
+        // autorewritten
+        let entry = 446 + 16 * slot;
+        sector[entry] = boot;
+        sector[entry + 4] = ptype;
+        put(sector, entry + 8, &start.to_le_bytes());
+        put(sector, entry + 12, &sectors.to_le_bytes());
+        put(sector, 510, &[0x55, 0xaa]);
     }
 
     pub struct GptSpec<'a> {
@@ -1157,63 +1166,59 @@ pub mod build {
         pub parts: Vec<(&'a str, &'a str, u64, u64, u64, &'a str)>,
     }
 
-    /// Writes protective MBR, primary and backup GPT into `img` (whose size
-    /// sets the disk's size) with `ss`-byte sectors and 128 entries.
+    /// Writes protective MBR, primary and backup GPT into IMG (whose size sets
+    /// the disk's size), with sectors of SS bytes and 128 entries.
     pub fn write_gpt(img: &mut [u8], ss: usize, spec: &GptSpec<'_>) {
-        let total = (img.len() / ss) as u64;
-        let mut pm = vec![0u8; 512];
-        mbr_entry(
-            &mut pm,
-            0,
-            0,
-            0xee,
-            1,
-            (total - 1).min(u64::from(u32::MAX)) as u32,
-        );
-        img[..512].copy_from_slice(&pm);
-        let entries_sectors = (128 * 128) / ss as u64;
-        let mut entries = vec![0u8; 128 * 128];
-        for (i, (t, u, f, l, a, n)) in spec.parts.iter().enumerate() {
-            let e = &mut entries[i * 128..(i + 1) * 128];
-            e[0..16].copy_from_slice(&guid_bytes(t));
-            e[16..32].copy_from_slice(&guid_bytes(u));
-            e[32..40].copy_from_slice(&f.to_le_bytes());
-            e[40..48].copy_from_slice(&l.to_le_bytes());
-            e[48..56].copy_from_slice(&a.to_le_bytes());
-            for (j, c) in n.encode_utf16().take(36).enumerate() {
-                e[56 + 2 * j..58 + 2 * j].copy_from_slice(&c.to_le_bytes());
+        // autorewritten
+        let last_lba = img.len() / ss - 1;
+        img[..512].fill(0);
+        let protected = u32::try_from(last_lba).unwrap_or(u32::MAX);
+        mbr_entry(img, 0, 0, 0xee, 1, protected);
+
+        let entries = gpt_entries(spec);
+        let entries_sectors = entries.len() / ss;
+        let usable = (2 + entries_sectors, last_lba - 1 - entries_sectors);
+        let copies = [(1, last_lba, 2), (last_lba, 1, last_lba - entries_sectors)];
+        for (my_lba, alternate_lba, entries_lba) in copies {
+            let mut h = [0; 92];
+            put(&mut h, 0, GPT_SIG);
+            put(&mut h, 8, &0x0001_0000u32.to_le_bytes());
+            put(&mut h, 12, &92u32.to_le_bytes());
+            put(&mut h, 24, &(my_lba as u64).to_le_bytes());
+            put(&mut h, 32, &(alternate_lba as u64).to_le_bytes());
+            put(&mut h, 40, &(usable.0 as u64).to_le_bytes());
+            put(&mut h, 48, &(usable.1 as u64).to_le_bytes());
+            put(&mut h, 56, &guid_bytes(spec.disk_guid));
+            put(&mut h, 72, &(entries_lba as u64).to_le_bytes());
+            put(&mut h, 80, &ENTRY_COUNT.to_le_bytes());
+            put(&mut h, 84, &ENTRY_SIZE.to_le_bytes());
+            put(&mut h, 88, &crc32(&entries).to_le_bytes());
+            // Last, as it covers all of the header (with zeros in its place).
+            let header_crc = crc32(&h);
+            put(&mut h, 16, &header_crc.to_le_bytes());
+
+            put(img, my_lba * ss, &h);
+            put(img, entries_lba * ss, &entries);
+        }
+    }
+
+    fn gpt_entries(spec: &GptSpec<'_>) -> Vec<u8> {
+        // autorewritten
+        let entry_size = ENTRY_SIZE as usize;
+        let mut entries = vec![0; ENTRY_COUNT as usize * entry_size];
+        for (entry, part) in entries.chunks_exact_mut(entry_size).zip(&spec.parts) {
+            let (type_guid, uuid, first, last, attributes, name) = part;
+            put(entry, 0, &guid_bytes(type_guid));
+            put(entry, 16, &guid_bytes(uuid));
+            put(entry, 32, &first.to_le_bytes());
+            put(entry, 40, &last.to_le_bytes());
+            put(entry, 48, &attributes.to_le_bytes());
+            // There's room for 36 UTF-16 units; the rest of a name is cut off.
+            for (i, unit) in name.encode_utf16().take(36).enumerate() {
+                put(entry, 56 + 2 * i, &unit.to_le_bytes());
             }
         }
-        let ecrc = crc32(&entries);
-        let first_usable = 2 + entries_sectors;
-        let last_usable = total - 2 - entries_sectors;
-        let header = |my: u64, alt: u64, elba: u64| {
-            let mut h = vec![0u8; 92];
-            h[0..8].copy_from_slice(GPT_SIG);
-            h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
-            h[12..16].copy_from_slice(&92u32.to_le_bytes());
-            h[24..32].copy_from_slice(&my.to_le_bytes());
-            h[32..40].copy_from_slice(&alt.to_le_bytes());
-            h[40..48].copy_from_slice(&first_usable.to_le_bytes());
-            h[48..56].copy_from_slice(&last_usable.to_le_bytes());
-            h[56..72].copy_from_slice(&guid_bytes(spec.disk_guid));
-            h[72..80].copy_from_slice(&elba.to_le_bytes());
-            h[80..84].copy_from_slice(&128u32.to_le_bytes());
-            h[84..88].copy_from_slice(&128u32.to_le_bytes());
-            h[88..92].copy_from_slice(&ecrc.to_le_bytes());
-            let c = crc32(&h);
-            h[16..20].copy_from_slice(&c.to_le_bytes());
-            h
-        };
-        let p = header(1, total - 1, 2);
-        img[ss..ss + 92].copy_from_slice(&p);
-        img[2 * ss..2 * ss + entries.len()].copy_from_slice(&entries);
-        let belba = total - 1 - entries_sectors;
-        let b = header(total - 1, 1, belba);
-        let bo = (belba as usize) * ss;
-        img[bo..bo + entries.len()].copy_from_slice(&entries);
-        let ho = (total as usize - 1) * ss;
-        img[ho..ho + 92].copy_from_slice(&b);
+        entries
     }
 }
 
@@ -1222,457 +1227,1200 @@ mod tests {
     use super::build::*;
     use super::*;
     use crate::bytes::MemSource;
+    use std::cell::RefCell;
+    use std::ops::Range;
 
     const ROOT: &str = "4f68bce3-e8cd-4db1-96e7-fbcaf984b709";
-    const DG: &str = "11111111-2222-3333-4444-555555555555";
+    const DISK_GUID: &str = "11111111-2222-3333-4444-555555555555";
+    const OTHER_GUID: &str = "99999999-2222-3333-4444-555555555555";
+    const UUIDS: [&str; 3] = [
+        "aaaaaaaa-0000-0000-0000-000000000001",
+        "aaaaaaaa-0000-0000-0000-000000000002",
+        "aaaaaaaa-0000-0000-0000-000000000003",
+    ];
 
-    fn gpt_disk(ss: usize, sectors: usize) -> Vec<u8> {
-        let mut img = vec![0u8; ss * sectors];
-        write_gpt(
-            &mut img,
-            ss,
-            &GptSpec {
-                disk_guid: DG,
-                parts: vec![
-                    (
-                        BIOS_BOOT,
-                        "aaaaaaaa-0000-0000-0000-000000000001",
-                        34,
-                        2047,
-                        0,
-                        "bios",
-                    ),
-                    (
-                        ESP,
-                        "aaaaaaaa-0000-0000-0000-000000000002",
-                        2048,
-                        4095,
-                        1,
-                        "EFI system partition",
-                    ),
-                    (
-                        ROOT,
-                        "aaaaaaaa-0000-0000-0000-000000000003",
-                        4096,
-                        (sectors - 40) as u64,
-                        (1 << 63) | (1 << 59) | 4,
-                        "root ☃",
-                    ),
-                ],
-            },
-        );
+    // ----- Disks
+
+    /// The sectors of `gpt_disk`: of 512 bytes, with the backup header in the last.
+    const SECTORS: usize = 8192;
+    const LAST: usize = SECTORS - 1;
+    const BACKUP_ENTRIES: usize = LAST - 32;
+
+    /// Where the GPT headers of `gpt_disk` are, in bytes.
+    const PRIMARY: usize = 512;
+    const BACKUP: usize = LAST * 512;
+
+    /// A disk with a GPT of these PARTS, as `GptSpec` has them.
+    fn disk_with_parts(
+        ss: usize,
+        sectors: usize,
+        parts: Vec<(&str, &str, u64, u64, u64, &str)>,
+    ) -> Vec<u8> {
+        let mut img = vec![0; ss * sectors];
+        let disk_guid = DISK_GUID;
+        write_gpt(&mut img, ss, &GptSpec { disk_guid, parts });
         img
     }
 
-    #[test]
-    fn gpt_round_trip() {
-        let img = gpt_disk(512, 8192);
-        let t = read_table(&MemSource(img), 512).unwrap();
-        let Table::Gpt { pmbr, gpt } = &t else {
-            panic!("not gpt")
-        };
-        assert!(gpt.primary_ok);
-        assert_eq!(gpt.backup, GptBackup::Ok);
-        assert_eq!(gpt.backup_lba, 8191);
-        assert_eq!(gpt.disk_guid, DG);
-        assert_eq!(gpt.parts.len(), 3);
-        assert_eq!(gpt.parts[1].type_guid, ESP);
-        assert_eq!(gpt.parts[1].name, "EFI system partition");
-        assert_eq!(gpt.parts[2].name, "root ☃");
-        assert_eq!(gpt.parts[2].number, 3);
-        assert!(gpt.problems.is_empty(), "{:?}", gpt.problems);
-        assert_eq!(pmbr.parts.len(), 1);
-        assert_eq!(pmbr.parts[0].ptype, 0xee);
-        let h = t.header_json(512, 8192);
-        assert_eq!(h.get("type").and_then(Value::as_str), Some("gpt"));
-        assert_eq!(h.get("backup_at_end"), Some(&Value::Bool(true)));
-        assert_eq!(
-            h.at(&["protective_mbr", "hybrid"]),
-            Some(&Value::Bool(false))
-        );
-        // A plain protective MBR: sfdisk's to write, so no CHS recorded.
-        assert!(
-            h.at(&["protective_mbr", "entries", "0", "chs_start"])
-                .is_none()
-        );
-        assert_eq!(h.get("revision").and_then(Value::as_str), Some("1.0"));
-        let p = t.partition_json(3, 512).unwrap().build();
-        assert_eq!(
-            p.get("type_name").and_then(Value::as_str),
-            Some("Linux root (x86-64)")
-        );
-        assert_eq!(
-            p.get("start_bytes").and_then(Value::as_u64),
-            Some(4096 * 512)
-        );
-        assert_eq!(
-            p.get("attribute_flags"),
-            Some(&Value::from(vec![
-                "legacy_bios_bootable",
-                "grow_file_system",
-                "no_automount"
-            ]))
-        );
-        assert_eq!(
-            t.extents(),
-            vec![
-                (1, 34, 2014),
-                (2, 2048, 2048),
-                (3, 4096, 8192 - 40 - 4096 + 1)
-            ]
-        );
-        assert!(t.partition_json(9, 512).is_none());
-    }
-
-    #[test]
-    fn gpt_4k_sectors() {
-        let img = gpt_disk(4096, 2048);
-        let Some(Table::Gpt { gpt, .. }) = read_table(&MemSource(img.clone()), 4096) else {
-            panic!()
-        };
-        assert_eq!(gpt.parts.len(), 3);
-        assert_eq!(gpt.backup, GptBackup::Ok);
-        // Read with the wrong sector size, the header isn't where we look.
-        assert!(matches!(
-            read_table(&MemSource(img), 512),
-            Some(Table::Mbr(_)) | None
-        ));
-    }
-
-    /// A sector size the local OS's tool got wrong (0, or under 512) is no
-    /// table, never a division by zero (ext-audit 013).
-    #[test]
-    fn sector_size_under_512_is_no_table() {
-        let img = gpt_disk(512, 8192);
-        for ss in [0, 1, 511] {
-            assert!(read_gpt(&MemSource(img.clone()), ss).is_none(), "{ss}");
-            assert!(read_mbr(&MemSource(img.clone()), ss).is_none(), "{ss}");
-            assert!(read_table(&MemSource(img.clone()), ss).is_none(), "{ss}");
-        }
-        assert!(read_table(&MemSource(img), 512).is_some());
-    }
-
-    #[test]
-    fn gpt_damaged_primary_uses_backup() {
-        let mut img = gpt_disk(512, 8192);
-        img[512 + 60] ^= 0xff; // corrupt the primary header's disk GUID
-        let Some(Table::Gpt { gpt, .. }) = read_table(&MemSource(img.clone()), 512) else {
-            panic!()
-        };
-        assert!(!gpt.primary_ok);
-        assert_eq!(gpt.backup, GptBackup::Ok);
-        assert_eq!(gpt.disk_guid, DG);
-        assert_eq!(gpt.parts.len(), 3);
-        assert!(gpt.problems[0].contains("backup"));
-        // Damaged entries (not header) are caught by the entries CRC.
-        let mut img2 = gpt_disk(512, 8192);
-        img2[1024 + 200] ^= 1;
-        let Some(Table::Gpt { gpt, .. }) = read_table(&MemSource(img2), 512) else {
-            panic!()
-        };
-        assert!(!gpt.primary_ok);
-        assert_eq!(gpt.parts.len(), 3);
-    }
-
-    #[test]
-    fn gpt_backup_names() {
-        // RustAudit1 H2-07: the names backup_header writes, unchanged.
-        let all = [
-            GptBackup::Ok,
-            GptBackup::BadCrc,
-            GptBackup::Absent,
-            GptBackup::Unreadable,
-            GptBackup::Mismatch,
+    /// A good disk with three partitions, starting at sectors 34, 2048 and 4096.
+    fn gpt_disk_of(ss: usize, sectors: usize) -> Vec<u8> {
+        let root_last = (sectors - 40) as u64;
+        let root_flags = (1 << 63) | (1 << 59) | 4;
+        let parts = vec![
+            (BIOS_BOOT, UUIDS[0], 34, 2047, 0, "bios"),
+            (ESP, UUIDS[1], 2048, 4095, 1, "EFI system partition"),
+            (ROOT, UUIDS[2], 4096, root_last, root_flags, "root ☃"),
         ];
-        let names: Vec<&str> = all.iter().map(|b| b.as_str()).collect();
-        assert_eq!(names, ["ok", "bad-crc", "absent", "unreadable", "mismatch"]);
+        disk_with_parts(ss, sectors, parts)
+    }
+
+    fn gpt_disk() -> Vec<u8> {
+        gpt_disk_of(512, SECTORS)
+    }
+
+    /// `gpt_disk` with DAMAGE done to it.
+    fn gpt_disk_with(damage: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        let mut img = gpt_disk();
+        damage(&mut img);
+        img
+    }
+
+    /// `gpt_disk` with BYTES at OFFSET in its primary header, CRCs right.
+    fn gpt_disk_header(offset: usize, bytes: &[u8]) -> Vec<u8> {
+        gpt_disk_with(|img| {
+            put(img, PRIMARY + offset, bytes);
+            fix_crcs(img, 512, PRIMARY);
+        })
+    }
+
+    /// Makes the CRCs of the GPT header at byte AT right again, so that only
+    /// the other checks can reject it.  Leaves the entries' CRC where they
+    /// don't fit on the disk.
+    fn fix_crcs(img: &mut [u8], ss: usize, at: usize) {
+        // autorewritten
+        let entries_at = le64(img, at + 72).checked_mul(ss as u64);
+        let entries_len = le32(img, at + 80) as usize * le32(img, at + 84) as usize;
+        let entries = entries_at.and_then(|from| {
+            let from = usize::try_from(from).ok()?;
+            img.get(from..from.checked_add(entries_len)?)
+        });
+        if let Some(crc) = entries.map(crc32) {
+            put(img, at + 88, &crc.to_le_bytes());
+        }
+        put(img, at + 16, &[0; 4]);
+        let header_size = le32(img, at + 12) as usize;
+        let crc = crc32(&img[at..at + header_size]);
+        put(img, at + 16, &crc.to_le_bytes());
+    }
+
+    const EXTENDED: u32 = 8190;
+    /// Where the second EBR is, counted from the extended partition.
+    const LINK: u32 = 2050;
+    const EBR1: usize = EXTENDED as usize * 512;
+    const EBR2: usize = (EXTENDED + LINK) as usize * 512;
+
+    /// An MBR like Debian's installer writes: primary /boot, then an extended
+    /// partition holding swap and /, each behind an EBR of its own.
+    fn dos_disk() -> Vec<u8> {
+        let mut img = vec![0; 512 * 20000];
+        put(&mut img, 440, &0x1234_abcd_u32.to_le_bytes());
+        mbr_entry(&mut img, 0, 0x80, 0x83, 2048, 4096);
+        mbr_entry(&mut img, 1, 0, 0x05, EXTENDED, 11810);
+        mbr_entry(&mut img[EBR1..], 0, 0, 0x82, 2, 2048);
+        mbr_entry(&mut img[EBR1..], 1, 0, 0x05, LINK, 9760);
+        mbr_entry(&mut img[EBR2..], 0, 0, 0x83, 2, 9758);
+        img
+    }
+
+    /// A small disk with only these MBR entries: (boot flag, type, start, sectors).
+    fn mbr_disk(entries: &[(u8, u8, u32, u32)]) -> Vec<u8> {
+        let mut img = vec![0; 512 * 100];
+        for (slot, &(boot, ptype, start, sectors)) in entries.iter().enumerate() {
+            mbr_entry(&mut img, slot, boot, ptype, start, sectors);
+        }
+        img
+    }
+
+    /// A disk that can't read some of its bytes, and notes every read.
+    struct FaultyDisk {
+        disk: MemSource,
+        bad: Range<u64>,
+        reads: RefCell<Vec<(u64, usize)>>,
+    }
+
+    impl FaultyDisk {
+        fn new(img: Vec<u8>, bad: Range<u64>) -> Self {
+            Self {
+                disk: MemSource(img),
+                bad,
+                reads: RefCell::default(),
+            }
+        }
+
+        /// The disk IMG with COUNT sectors of 512 bytes from FIRST unreadable.
+        fn bad_sectors(img: Vec<u8>, first: usize, count: usize) -> Self {
+            let bad = first as u64 * 512..(first + count) as u64 * 512;
+            Self::new(img, bad)
+        }
+    }
+
+    impl ByteSource for FaultyDisk {
+        fn size(&self) -> u64 {
+            self.disk.size()
+        }
+        fn read_at(&self, offset: u64, len: usize) -> Vec<u8> {
+            self.reads.borrow_mut().push((offset, len));
+            let mut data = self.disk.read_at(offset, len);
+            let end = offset + data.len() as u64;
+            if self.bad.start < end && offset < self.bad.end {
+                data.truncate(self.bad.start.saturating_sub(offset) as usize);
+            }
+            data
+        }
+    }
+
+    // ----- What the parsers make of them
+
+    fn gpt_of(img: Vec<u8>) -> Option<Gpt> {
+        read_gpt(&MemSource(img), 512)
+    }
+
+    fn mbr_of(img: Vec<u8>) -> Mbr {
+        read_mbr(&MemSource(img), 512).unwrap()
+    }
+
+    fn table_of(img: Vec<u8>) -> Option<Table> {
+        read_table(&MemSource(img), 512)
+    }
+
+    fn kind(table: Option<Table>) -> Option<&'static str> {
+        table.map(|t| match t {
+            Table::Gpt { .. } => "GPT",
+            Table::Mbr(_) => "MBR",
+        })
+    }
+
+    /// (number, type, start, sectors, logical) of each partition.
+    fn summary(mbr: &Mbr) -> Vec<(u32, u8, u64, u64, bool)> {
+        mbr.parts
+            .iter()
+            .map(|p| (p.number, p.ptype, p.start, p.sectors, p.logical))
+            .collect()
+    }
+
+    // ----- MBR
+
+    #[test]
+    fn mbr_fields() {
+        // autorewritten
+        let mut img = mbr_disk(&[
+            (0x80, 0x83, 1, 10),
+            (0, 0, 20, 10),   // no type: not a partition
+            (0, 0x83, 30, 0), // no sectors: nor is this
+            (0x7f, 0x07, 0xffff_fffe, 0xffff_ffff),
+        ]);
+        put(&mut img, 0, &[0xeb; 440]);
+        put(&mut img, 440, &[0x78, 0x56, 0x34, 0x12, 0xff, 0xff]);
+        put(&mut img, 447, &[1, 2, 3]);
+        put(&mut img, 451, &[5, 6, 7]);
+        let part = |number, boot_flag, ptype, start, sectors, chs| MbrPart {
+            number,
+            boot_flag,
+            ptype,
+            start,
+            sectors,
+            logical: false,
+            chs,
+        };
+        let expected = Mbr {
+            disk_signature: 0x1234_5678,
+            boot_code: vec![0xeb; 440],
+            parts: vec![
+                part(1, 0x80, 0x83, 1, 10, [1, 2, 3, 5, 6, 7]),
+                part(4, 0x7f, 0x07, 0xffff_fffe, 0xffff_ffff, [0; 6]),
+            ],
+            problems: vec!["entry 4 has boot flag 0x7f".into()],
+        };
+        assert_eq!(parse_mbr(&img), Some(expected.clone()));
+        assert_eq!(mbr_of(img), expected);
     }
 
     #[test]
-    fn gpt_backup_states() {
-        // Bad backup header.
-        let mut img = gpt_disk(512, 8192);
-        img[8191 * 512 + 40] ^= 1;
-        let Some(Table::Gpt { gpt, .. }) = read_table(&MemSource(img), 512) else {
-            panic!()
-        };
-        assert!(gpt.primary_ok);
-        assert_eq!(gpt.backup, GptBackup::BadCrc);
-        // Backup header missing altogether.
-        let mut img = gpt_disk(512, 8192);
-        img[8191 * 512..].fill(0);
-        let Some(Table::Gpt { gpt, .. }) = read_table(&MemSource(img), 512) else {
-            panic!()
-        };
-        assert_eq!(gpt.backup, GptBackup::Absent);
-        // The image written onto a bigger disk: the backup sits mid-disk.
-        let mut img = gpt_disk(512, 8192);
-        img.extend(vec![0u8; 512 * 4096]);
-        let t = read_table(&MemSource(img), 512).unwrap();
-        let Table::Gpt { gpt, .. } = &t else { panic!() };
-        assert_eq!(gpt.backup, GptBackup::Ok);
-        assert_eq!(gpt.backup_lba, 8191);
-        assert_eq!(
-            t.header_json(512, 8192 + 4096).get("backup_at_end"),
-            Some(&Value::Bool(false))
-        );
-        // A disk truncated below where the backup should be.
-        let img = gpt_disk(512, 8192);
-        let t = read_gpt(&MemSource(img[..512 * 6000].to_vec()), 512).unwrap();
-        assert_eq!(t.backup, GptBackup::Unreadable);
+    fn mbr_needs_a_whole_signed_sector() {
+        // autorewritten
+        let sector = &mbr_disk(&[(0, 0x83, 1, 10)])[..512];
+        assert!(parse_mbr(sector).is_some());
+        assert_eq!(parse_mbr(&sector[..511]), None);
+        assert_eq!(parse_mbr(&sector[..100]), None);
+        for at in [510, 511] {
+            let mut unsigned = sector.to_vec();
+            unsigned[at] = 0;
+            assert_eq!(parse_mbr(&unsigned), None, "byte {at} cleared");
+        }
+    }
+
+    #[test]
+    fn logical_partitions() {
+        // autorewritten
+        let mut img = dos_disk();
+        mbr_entry(&mut img[EBR2..], 0, 0x80, 0x83, 2, 9758);
+        put(&mut img, EBR2 + 447, &[1, 2, 3]);
+        put(&mut img, EBR2 + 451, &[5, 6, 7]);
+        let mbr = mbr_of(img);
+        let expected = [
+            (1, 0x83, 2048, 4096, false),
+            (2, 0x05, 8190, 11810, false),
+            (5, 0x82, 8192, 2048, true),
+            (6, 0x83, 10242, 9758, true),
+        ];
+        assert_eq!(summary(&mbr), expected);
+        assert_eq!(mbr.problems, [""; 0]);
+        assert_eq!(mbr.parts[3].boot_flag, 0x80);
+        assert_eq!(mbr.parts[3].chs, [1, 2, 3, 5, 6, 7]);
+    }
+
+    /// Each case changes one entry of an EBR: what it is then, the entry (its
+    /// EBR and slot, its new type, start and sectors), the numbers of the
+    /// partitions found, and the problems.
+    #[test]
+    fn ebr_chain_cases() {
+        // autorewritten
+        type Entry = (usize, usize, u8, u32, u32);
+        let loops = "EBR chain loops back to sector 10240";
+        let outside = "EBR link at sector 8190 points outside its extended partition";
+        let unsigned = "no EBR signature at sector 19999";
+        let past_5 = "logical partition 5 ends past its extended partition";
+        let past_6 = "logical partition 6 ends past its extended partition";
+        #[rustfmt::skip]
+        let cases: &[(&str, Entry, &[u32], &[&str])] = &[
+            ("a link back to itself",          (EBR2, 1, 0x05, LINK, 100),   &[1, 2, 5, 6], &[loops]),
+            ("a link just past the end",       (EBR1, 1, 0x05, 11810, 10),   &[1, 2, 5],    &[outside]),
+            ("a link to the last sector",      (EBR1, 1, 0x05, 11809, 10),   &[1, 2, 5],    &[unsigned]),
+            ("a link of type 0x85, no length", (EBR1, 1, 0x85, LINK, 0),     &[1, 2, 5, 6], &[]),
+            ("a link of no extended type",     (EBR1, 1, 0x83, LINK, 10),    &[1, 2, 5],    &[]),
+            ("a link to 0",                    (EBR1, 1, 0x05, 0, 10),       &[1, 2, 5],    &[]),
+            ("a partition a sector too long",  (EBR1, 0, 0x82, 2, 11809),    &[1, 2, 5, 6], &[past_5]),
+            ("the same of the last one",       (EBR2, 0, 0x83, 2, 9759),     &[1, 2, 5, 6], &[past_6]),
+            ("an EBR with an untyped entry",   (EBR1, 0, 0, 2, 2048),        &[1, 2, 5],    &[]),
+            ("an EBR with an entry of 0",      (EBR1, 0, 0x82, 2, 0),        &[1, 2, 5],    &[]),
+        ];
+        for &(what, (ebr, slot, ptype, start, sectors), numbers, problems) in cases {
+            let mut img = dos_disk();
+            mbr_entry(&mut img[ebr..], slot, 0, ptype, start, sectors);
+            let mbr = mbr_of(img);
+            let found: Vec<u32> = mbr.parts.iter().map(|p| p.number).collect();
+            assert_eq!(found, numbers, "{what}");
+            assert_eq!(mbr.problems, problems, "{what}");
+        }
+    }
+
+    /// Logical numbers run on from one extended partition to the next.
+    #[test]
+    fn two_extended_partitions_in_4k_sectors() {
+        // autorewritten
+        let mut img = vec![0; 4096 * 60];
+        mbr_entry(&mut img, 0, 0, 0x05, 10, 20);
+        mbr_entry(&mut img, 1, 0, 0x0f, 50, 10);
+        for ebr in [10, 50] {
+            mbr_entry(&mut img[ebr * 4096..], 0, 0, 0x83, 1, 5);
+        }
+        let mbr = read_mbr(&MemSource(img), 4096).unwrap();
+        let logical = [(5, 0x83, 11, 5, true), (6, 0x83, 51, 5, true)];
+        assert_eq!(summary(&mbr)[2..], logical);
+    }
+
+    #[test]
+    fn at_most_256_ebrs_are_followed() {
+        // autorewritten
+        let ebrs = 300;
+        let mut img = vec![0; 512 * (1 + 2 * ebrs as usize)];
+        mbr_entry(&mut img, 0, 0, 0x05, 1, 2 * ebrs);
+        for i in 0..ebrs {
+            let ebr = &mut img[(1 + 2 * i as usize) * 512..];
+            mbr_entry(ebr, 0, 0, 0x83, 1, 1);
+            if i + 1 < ebrs {
+                mbr_entry(ebr, 1, 0, 0x05, 2 * (i + 1), 2);
+            }
+        }
+        let mbr = mbr_of(img);
+        assert_eq!(mbr.parts.len(), 1 + 256);
+        assert_eq!(mbr.problems, [""; 0]);
+    }
+
+    // ----- GPT
+
+    /// What differs with the header that was used; the JSON tests check the
+    /// other fields.
+    #[test]
+    fn gpt_fields_of_either_header() {
+        // autorewritten
+        let damaged = "primary GPT header or its entries are damaged; using the backup";
+        let bad_primary = gpt_disk_with(|img| img[PRIMARY + 60] ^= 0xff);
+        for (what, img, lbas, primary_ok, problems) in [
+            ("primary", gpt_disk(), [1, 8191, 2], true, vec![]),
+            ("backup", bad_primary, [8191, 1, 8159], false, vec![damaged]),
+        ] {
+            let gpt = gpt_of(img).unwrap();
+            let found = [gpt.my_lba, gpt.alternate_lba, gpt.entries_lba];
+            assert_eq!(found, lbas, "{what}");
+            assert_eq!(gpt.primary_ok, primary_ok, "{what}");
+            assert_eq!(gpt.problems, problems, "{what}");
+            assert_eq!(gpt.disk_guid, DISK_GUID, "{what}");
+            assert_eq!(gpt.parts.len(), 3, "{what}");
+        }
+    }
+
+    /// A GPT is found only with the sector size it was made for.  One that the
+    /// local OS's tool got wrong (0, or under 512) is no table, never a
+    /// division by zero (ext-audit 013).
+    #[test]
+    fn sector_sizes() {
+        // autorewritten
+        for made in [512, 4096] {
+            let disk = MemSource(gpt_disk_of(made, SECTORS));
+            for ss in [0, 1, 511, 512, 4096] {
+                let gpt = read_gpt(&disk, ss).map(|g| (g.parts.len(), g.backup));
+                let expected = match ss {
+                    0..512 => (None, None),
+                    _ if ss == made as u64 => (Some("GPT"), Some((3, GptBackup::Ok))),
+                    _ => (Some("MBR"), None),
+                };
+                let what = format!("made for {made}, read as {ss}");
+                assert_eq!((kind(read_table(&disk, ss)), gpt), expected, "{what}");
+                assert_eq!(read_mbr(&disk, ss).is_some(), ss >= 512, "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn smallest_gpt_disk_has_three_sectors() {
+        // autorewritten
+        // MBR, header, and one sector of entries (32 of them).
+        let mut img = gpt_disk_of(4096, 2048);
+        img.truncate(3 * 4096);
+        put(&mut img, 4096 + 80, &32u32.to_le_bytes());
+        fix_crcs(&mut img, 4096, 4096);
+        let read = |img: &[u8]| read_gpt(&MemSource(img.to_vec()), 4096);
+        assert_eq!(read(&img).map(|g| g.parts.len()), Some(3));
+        assert_eq!(read(&img[..3 * 4096 - 1]), None);
+        assert_eq!(gpt_of(vec![0; 1024]), None);
+    }
+
+    /// Damage to a disk, and what is then found: whether the primary is good,
+    /// and the backup's state; None for no GPT at all.
+    #[test]
+    fn gpt_damage() {
+        // autorewritten
+        type Damage = fn(&mut Vec<u8>);
+        type Found = Option<(bool, GptBackup)>;
+        use GptBackup::{Absent, BadCrc, Ok, Unreadable};
+        #[rustfmt::skip]
+        let cases: &[(&str, Damage, Found)] = &[
+            ("none",              |_| (),                                Some((true, Ok))),
+            ("primary header",    |img| img[PRIMARY + 60] ^= 0xff,       Some((false, Ok))),
+            ("primary signature", |img| img[PRIMARY] = 0,                Some((false, Ok))),
+            ("primary entries",   |img| img[1024 + 200] ^= 1,            Some((false, Ok))),
+            ("backup header",     |img| img[BACKUP + 40] ^= 1,           Some((true, BadCrc))),
+            ("backup entries",    |img| img[BACKUP_ENTRIES * 512] ^= 1,  Some((true, BadCrc))),
+            ("backup wiped",      |img| img[BACKUP..].fill(0),           Some((true, Absent))),
+            ("disk cut short",    |img| img.truncate(512 * 6000),        Some((true, Unreadable))),
+            ("both headers",
+             |img| { img[PRIMARY + 60] ^= 1; img[BACKUP + 60] ^= 1; },   None),
+            ("primary header, and backup wiped",
+             |img| { img[PRIMARY + 60] ^= 1; img[BACKUP..].fill(0); },   None),
+        ];
+        for (what, damage, expected) in cases {
+            let found = gpt_of(gpt_disk_with(damage)).map(|g| (g.primary_ok, g.backup));
+            assert_eq!(found, *expected, "damage: {what}");
+        }
     }
 
     #[test]
     fn gpt_mismatched_backup() {
-        let mut a = gpt_disk(512, 8192);
-        let mut other = vec![0u8; 512 * 8192];
-        write_gpt(
-            &mut other,
-            512,
-            &GptSpec {
-                disk_guid: "99999999-2222-3333-4444-555555555555",
-                parts: vec![],
-            },
-        );
-        let n = a.len();
-        a[n - 512 * 33..].copy_from_slice(&other[n - 512 * 33..]);
-        let g = read_gpt(&MemSource(a), 512).unwrap();
-        assert_eq!(g.backup, GptBackup::Mismatch);
+        // autorewritten
+        let guid_differs = gpt_disk_with(|img| {
+            put(img, BACKUP + 56, &guid_bytes(OTHER_GUID));
+            fix_crcs(img, 512, BACKUP);
+        });
+        let entries_differ = gpt_disk_with(|img| {
+            img[BACKUP_ENTRIES * 512 + 56] ^= 1; // the first partition's name
+            fix_crcs(img, 512, BACKUP);
+        });
+        // A damaged primary is nothing to compare the backup with.
+        let mut bad_primary = guid_differs.clone();
+        bad_primary[PRIMARY + 60] ^= 1;
+        for (what, img, backup, disk_guid) in [
+            ("GUID", guid_differs, GptBackup::Mismatch, DISK_GUID),
+            ("entries", entries_differ, GptBackup::Mismatch, DISK_GUID),
+            ("bad primary", bad_primary, GptBackup::Ok, OTHER_GUID),
+        ] {
+            let gpt = gpt_of(img).unwrap();
+            assert_eq!((gpt.backup, &*gpt.disk_guid), (backup, disk_guid), "{what}");
+        }
+    }
+
+    /// Where the primary header says the backup is, where it is then looked
+    /// for, and what is found there.
+    #[test]
+    fn gpt_backup_place() {
+        // autorewritten
+        for (alternate, backup_lba, backup) in [
+            (0, 8191, GptBackup::Ok), // no place for a backup: the disk's end
+            (1, 8191, GptBackup::Ok), // likewise
+            (2, 2, GptBackup::Absent),
+            (8190, 8190, GptBackup::Absent),
+            (8191, 8191, GptBackup::Ok),
+            (8192, 8192, GptBackup::Unreadable),
+            (u64::MAX, u64::MAX, GptBackup::Unreadable),
+        ] {
+            let gpt = gpt_of(gpt_disk_header(32, &alternate.to_le_bytes())).unwrap();
+            let found = (gpt.primary_ok, gpt.backup_lba, gpt.backup);
+            assert_eq!(found, (true, backup_lba, backup), "alternate {alternate}");
+        }
+        // A header with a bad CRC isn't believed: the backup is at the end.
+        let gpt = gpt_of(gpt_disk_with(|img| img[PRIMARY + 32] ^= 1)).unwrap();
+        assert_eq!((gpt.backup_lba, gpt.primary_ok), (8191, false));
+        // The image written onto a bigger disk: the backup sits mid-disk.
+        let gpt = gpt_of(gpt_disk_with(|img| img.resize(512 * 12288, 0))).unwrap();
+        assert_eq!((gpt.backup_lba, gpt.backup), (8191, GptBackup::Ok));
+    }
+
+    /// A header with absurd geometry is rejected, not trusted, though its CRCs
+    /// are right.  Each case: a field, its place in the header, its value, and
+    /// whether the header is good.
+    #[test]
+    fn gpt_header_limits() {
+        // autorewritten
+        for (field, offset, value, good) in [
+            ("header size", 12, 91, false),
+            ("header size", 12, 92, true),
+            ("header size", 12, 512, true),
+            ("header size", 12, 513, false),
+            ("entry count", 80, 0, false),
+            ("entry count", 80, 1, true),
+            ("entry count", 80, 4096, true),
+            ("entry count", 80, 4097, false),
+            ("entry size", 84, 120, false),
+            ("entry size", 84, 128, true),
+            ("entry size", 84, 132, false),
+            ("entry size", 84, 136, true),
+            ("entry size", 84, 4096, true),
+            ("entry size", 84, 4104, false),
+            ("entries' LBA", 72, 8192 - 32, true),
+            ("entries' LBA", 72, 8192 - 31, false), // they don't fit
+        ] {
+            let gpt = gpt_of(gpt_disk_header(offset, &u32::to_le_bytes(value))).unwrap();
+            assert_eq!(gpt.primary_ok, good, "{field} {value}");
+        }
+        // Entries at an LBA whose byte offset doesn't fit in a u64.
+        let gpt = gpt_of(gpt_disk_header(72, &u64::MAX.to_le_bytes())).unwrap();
+        assert!(!gpt.primary_ok);
+        // A header of 512 bytes that can't be read whole.
+        let img = gpt_disk_header(12, &512u32.to_le_bytes());
+        let cut = FaultyDisk::new(img, 1000..1024);
+        assert!(!read_gpt(&cut, 512).unwrap().primary_ok);
     }
 
     #[test]
-    fn gpt_bad_entry_geometry_and_problems() {
-        let mut img = vec![0u8; 512 * 4096];
-        write_gpt(
-            &mut img,
-            512,
-            &GptSpec {
-                disk_guid: DG,
-                parts: vec![
-                    (
-                        ROOT,
-                        "aaaaaaaa-0000-0000-0000-000000000001",
-                        100,
-                        50,
-                        0,
-                        "backwards",
-                    ),
-                    (
-                        ROOT,
-                        "aaaaaaaa-0000-0000-0000-000000000002",
-                        10,
-                        50,
-                        0,
-                        "early",
-                    ),
-                ],
-            },
-        );
-        let g = read_gpt(&MemSource(img), 512).unwrap();
-        assert_eq!(g.problems.len(), 2, "{:?}", g.problems);
-        assert!(g.problems[0].contains("ends before"));
-        assert!(g.problems[1].contains("outside"));
+    fn gpt_entries_of_256_bytes() {
+        // autorewritten
+        let img = gpt_disk_with(|img| {
+            // Every second entry of 128 bytes is now the tail of one of 256.
+            put(img, PRIMARY + 80, &64u32.to_le_bytes());
+            put(img, PRIMARY + 84, &256u32.to_le_bytes());
+            fix_crcs(img, 512, PRIMARY);
+        });
+        let gpt = gpt_of(img).unwrap();
+        assert_eq!((gpt.entry_count, gpt.entry_size), (64, 256));
+        let found: Vec<_> = gpt.parts.iter().map(|p| (p.number, &*p.name)).collect();
+        assert_eq!(found, [(1, "bios"), (2, "root ☃")]);
     }
 
+    /// Partitions of a disk whose usable sectors are 34 to 4062, and the
+    /// problem of each.
     #[test]
-    fn gpt_entry_size_sanity() {
-        // A header claiming absurd entry geometry is rejected, not trusted.
-        let mut img = gpt_disk(512, 8192);
-        img[512 + 84..512 + 88].copy_from_slice(&7u32.to_le_bytes());
-        let mut h = img[512..512 + 92].to_vec();
-        h[16..20].fill(0);
-        let c = crc32(&h);
-        img[512 + 16..512 + 20].copy_from_slice(&c.to_le_bytes());
-        let g = read_gpt(&MemSource(img), 512).unwrap();
-        assert!(!g.primary_ok); // fell back to the intact backup
-        assert_eq!(g.entry_size, 128);
-        assert!(read_gpt(&MemSource(vec![0; 1024]), 512).is_none());
-    }
-
-    #[test]
-    fn hybrid_mbr() {
-        let mut img = gpt_disk(512, 8192);
-        mbr_entry(&mut img[..512], 1, 0x80, 0x0c, 2048, 2048);
-        // Its CHS bytes, as the tool that made it wrote them: recorded as
-        // they are, for load to write back (audit cmds-4).
-        img[463..466].copy_from_slice(&[0x20, 0x21, 0x00]);
-        img[467..470].copy_from_slice(&[0x41, 0x02, 0x01]);
-        let t = read_table(&MemSource(img), 512).unwrap();
-        let h = t.header_json(512, 8192);
-        assert_eq!(
-            h.at(&["protective_mbr", "hybrid"]),
-            Some(&Value::Bool(true))
-        );
-        let e = |k: &str| {
-            h.at(&["protective_mbr", "entries", "1", k])
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        };
-        assert_eq!(e("type").as_deref(), Some("0x0c"));
-        assert_eq!(e("chs_start").as_deref(), Some("202100"));
-        assert_eq!(e("chs_end").as_deref(), Some("410201"));
-    }
-
-    #[test]
-    fn gpt_without_pmbr() {
-        let mut img = gpt_disk(512, 8192);
-        img[..512].fill(0);
-        let Some(Table::Gpt { pmbr, gpt }) = read_table(&MemSource(img), 512) else {
-            panic!()
-        };
-        assert_eq!(gpt.parts.len(), 3);
-        assert_eq!(pmbr.problems, vec!["no protective MBR"]);
-    }
-
-    /// An MBR like Debian's installer writes: primary /boot, then an extended
-    /// partition holding swap and /.
-    fn dos_disk() -> Vec<u8> {
-        let mut img = vec![0u8; 512 * 20000];
-        img[440..444].copy_from_slice(&0x1234_abcdu32.to_le_bytes());
-        mbr_entry(&mut img[..512], 0, 0x80, 0x83, 2048, 4096);
-        mbr_entry(&mut img[..512], 1, 0, 0x05, 8190, 11810);
-        // EBR 1 at 8190: logical 5 (swap) at +2, link to EBR 2.
-        let e1 = 8190 * 512;
-        mbr_entry(&mut img[e1..e1 + 512], 0, 0, 0x82, 2, 2048);
-        mbr_entry(&mut img[e1..e1 + 512], 1, 0, 0x05, 2050, 9760);
-        // EBR 2 at 8190+2050: logical 6 (/), no link.
-        let e2 = (8190 + 2050) * 512;
-        mbr_entry(&mut img[e2..e2 + 512], 0, 0, 0x83, 2, 9758);
-        img
-    }
-
-    #[test]
-    fn dos_with_logicals() {
-        let t = read_table(&MemSource(dos_disk()), 512).unwrap();
-        let Table::Mbr(m) = &t else { panic!() };
-        assert_eq!(m.disk_signature, 0x1234_abcd);
-        let got: Vec<(u32, u8, u64, u64, bool)> = m
-            .parts
-            .iter()
-            .map(|p| (p.number, p.ptype, p.start, p.sectors, p.logical))
+    fn gpt_partition_places() {
+        // autorewritten
+        let cases = [
+            (34, 4062, None),
+            (100, 100, None),
+            (100, 99, Some("ends before it starts")),
+            (10, 5, Some("ends before it starts")),
+            (33, 50, Some("lies outside the usable area")),
+            (100, 4063, Some("lies outside the usable area")),
+        ];
+        let parts = cases.map(|(first, last, _)| (ROOT, UUIDS[0], first, last, 0, ""));
+        let gpt = gpt_of(disk_with_parts(512, 4096, parts.to_vec())).unwrap();
+        let expected: Vec<String> = (1..)
+            .zip(cases)
+            .filter_map(|(number, (.., problem))| Some(format!("partition {number} {}", problem?)))
             .collect();
-        assert_eq!(
-            got,
-            vec![
-                (1, 0x83, 2048, 4096, false),
-                (2, 0x05, 8190, 11810, false),
-                (5, 0x82, 8192, 2048, true),
-                (6, 0x83, 10242, 9758, true)
-            ]
-        );
-        assert!(m.problems.is_empty(), "{:?}", m.problems);
-        let h = t.header_json(512, 20000);
-        assert_eq!(
-            h.get("disk_signature").and_then(Value::as_str),
-            Some("1234abcd")
-        );
-        let p1 = t.partition_json(1, 512).unwrap().build();
-        assert_eq!(p1.get("bootable"), Some(&Value::Bool(true)));
-        assert_eq!(p1.get("uuid").and_then(Value::as_str), Some("1234abcd-01"));
-        assert_eq!(p1.get("type_name").and_then(Value::as_str), Some("Linux"));
-        let p2 = t.partition_json(2, 512).unwrap().build();
-        assert_eq!(p2.get("extended"), Some(&Value::Bool(true)));
-        let p6 = t.partition_json(6, 512).unwrap().build();
-        assert_eq!(p6.get("logical"), Some(&Value::Bool(true)));
-        assert_eq!(p6.get("uuid").and_then(Value::as_str), Some("1234abcd-06"));
+        assert_eq!(gpt.problems, expected);
+        assert_eq!(gpt.parts.len(), cases.len());
     }
 
+    /// An empty entry still takes a number, as in the kernel.
     #[test]
-    fn ebr_chain_faults() {
-        // A loop.
-        let mut img = dos_disk();
-        let e2 = (8190 + 2050) * 512;
-        mbr_entry(&mut img[e2..e2 + 512], 1, 0, 0x05, 2050, 100);
-        let m = read_mbr(&MemSource(img), 512).unwrap();
-        assert!(
-            m.problems.iter().any(|p| p.contains("loops")),
-            "{:?}",
-            m.problems
-        );
-        assert_eq!(m.parts.len(), 4);
-        // A missing EBR signature.
-        let mut img = dos_disk();
-        img[(8190 + 2050) * 512 + 510] = 0;
-        let m = read_mbr(&MemSource(img), 512).unwrap();
-        assert!(m.problems.iter().any(|p| p.contains("no EBR signature")));
-        assert_eq!(m.parts.len(), 3);
-        // A link pointing outside the extended partition.
-        let mut img = dos_disk();
-        let e1 = 8190 * 512;
-        mbr_entry(&mut img[e1..e1 + 512], 1, 0, 0x05, 50000, 10);
-        let m = read_mbr(&MemSource(img), 512).unwrap();
-        assert!(m.problems.iter().any(|p| p.contains("outside")));
-        // A logical partition overrunning its container.
-        let mut img = dos_disk();
-        mbr_entry(&mut img[e1..e1 + 512], 0, 0, 0x82, 2, 999_999);
-        let m = read_mbr(&MemSource(img), 512).unwrap();
-        assert!(m.problems.iter().any(|p| p.contains("ends past")));
+    fn gpt_empty_entries_and_long_names() {
+        // autorewritten
+        let empty = "00000000-0000-0000-0000-000000000000";
+        let one_byte = "00000001-0000-0000-0000-000000000000";
+        let long = "a name of as many as 36 characters..";
+        let too_long = format!("{long}!");
+        let parts = vec![
+            (ROOT, UUIDS[0], 100, 200, 0, long),
+            (empty, UUIDS[1], 300, 400, 0, "deleted"),
+            (ROOT, UUIDS[2], 500, 600, 0, &too_long),
+            (one_byte, UUIDS[2], 700, 800, 0, "odd type"),
+        ];
+        let gpt = gpt_of(disk_with_parts(512, 4096, parts)).unwrap();
+        let found: Vec<_> = gpt.parts.iter().map(|p| (p.number, &*p.name)).collect();
+        assert_eq!(found, [(1, long), (3, long), (4, "odd type")]);
     }
 
+    /// `RustAudit1` H2-07: the names `backup_header` writes, unchanged.
     #[test]
-    fn mbr_odd_cases() {
-        // No signature: no table.
-        assert!(read_table(&MemSource(vec![0u8; 4096]), 512).is_none());
-        // Signature but nothing at all: no table either.
-        let mut s = vec![0u8; 4096];
-        s[510] = 0x55;
-        s[511] = 0xaa;
-        assert!(read_table(&MemSource(s.clone()), 512).is_none());
-        // Boot code but no partitions (e.g. GRUB left on a wiped disk) is
-        // still reported, so its boot code shows.
-        s[0] = 0xeb;
-        assert!(matches!(
-            read_table(&MemSource(s.clone()), 512),
-            Some(Table::Mbr(_))
-        ));
-        // A strange boot flag is a problem; zero-size entries are skipped.
-        mbr_entry(&mut s, 0, 0x7f, 0x83, 1, 10);
-        mbr_entry(&mut s, 1, 0, 0x83, 20, 0);
-        let m = parse_mbr(&s).unwrap();
-        assert_eq!(m.parts.len(), 1);
-        assert_eq!(m.problems.len(), 1);
-        assert!(parse_mbr(&s[..100]).is_none());
+    fn gpt_backup_names() {
+        use GptBackup::{Absent, BadCrc, Mismatch, Ok, Unreadable};
+        let names = [Ok, BadCrc, Absent, Unreadable, Mismatch].map(GptBackup::as_str);
+        assert_eq!(names, ["ok", "bad-crc", "absent", "unreadable", "mismatch"]);
     }
 
+    // ----- Which table a disk has
+
     #[test]
-    fn type_names() {
-        assert_eq!(gpt_type_name(ESP), Some("EFI System"));
-        assert_eq!(
-            gpt_type_name("6a898cc3-1dd2-11b2-99a6-080020736631"),
-            Some("Solaris /usr & Apple ZFS")
-        );
-        assert_eq!(gpt_type_name("00000000-0000-0000-0000-000000000001"), None);
-        assert_eq!(mbr_type_name(0x83), Some("Linux"));
-        assert_eq!(mbr_type_name(0xfd), Some("Linux raid autodetect"));
-        assert_eq!(mbr_type_name(0x99), None);
-        // Every GPT key is a well-formed lower-case GUID, and keys are unique.
-        let mut seen = std::collections::HashSet::new();
-        for (k, _) in GPT_TYPES {
-            assert_eq!(k.len(), 36);
-            assert!(
-                k.chars()
-                    .all(|c| c == '-' || c.is_ascii_digit() || ('a'..='f').contains(&c)),
-                "{k}"
-            );
-            assert!(seen.insert(*k), "duplicate {k}");
-            assert_eq!(guid(&guid_bytes(k)), *k);
+    fn table_kinds() {
+        // autorewritten
+        let signature_only = mbr_disk(&[(0, 0, 0, 0)]);
+        let mut boot_code_only = signature_only.clone();
+        boot_code_only[0] = 0xeb;
+        let no_mbr = gpt_disk_with(|img| img[..512].fill(0));
+        let mut plain_mbr = no_mbr.clone();
+        mbr_entry(&mut plain_mbr, 0, 0, 0x83, 1, 10);
+        let protective_only = mbr_disk(&[(0, 0xee, 1, 99)]);
+        for (what, img, expected) in [
+            ("zeros", vec![0; 4096], None),
+            ("signature only", signature_only, None),
+            // GRUB's left on a wiped disk, say: reported, so its boot code shows.
+            ("boot code only", boot_code_only, Some("MBR")),
+            ("MBR", dos_disk(), Some("MBR")),
+            ("GPT", gpt_disk(), Some("GPT")),
+            ("GPT, MBR wiped", no_mbr, Some("GPT")),
+            ("GPT, MBR not protective", plain_mbr, Some("MBR")),
+            ("protective MBR only", protective_only, Some("MBR")),
+        ] {
+            assert_eq!(kind(table_of(img)), expected, "{what}");
         }
     }
 
     #[test]
+    fn gpt_without_protective_mbr() {
+        // autorewritten
+        let wiped = FaultyDisk::new(gpt_disk_with(|img| img[..512].fill(0)), 0..0);
+        let unreadable = FaultyDisk::bad_sectors(gpt_disk(), 0, 1);
+        for (disk, boot_code, problem) in [
+            (wiped, vec![0; 440], "no protective MBR"),
+            (unreadable, vec![], "LBA 0 can't be read"),
+        ] {
+            let Some(Table::Gpt { pmbr, gpt }) = read_table(&disk, 512) else {
+                panic!("no GPT: {problem}")
+            };
+            assert_eq!(gpt.parts.len(), 3, "{problem}");
+            let expected = Mbr {
+                disk_signature: 0,
+                boot_code,
+                parts: vec![],
+                problems: vec![problem.into()],
+            };
+            assert_eq!(pmbr, expected);
+        }
+    }
+
+    /// A failing disk makes reads slow: these are taken, and no more.
+    #[test]
+    fn reads_of_the_disk() {
+        // autorewritten
+        let sector = |lba: usize| (lba as u64 * 512, 512);
+        let entries = |lba: usize| (lba as u64 * 512, 128 * 128);
+        let gpt_reads = [
+            sector(0),
+            sector(1),
+            entries(2),
+            sector(LAST),
+            entries(BACKUP_ENTRIES),
+        ];
+        let no_mbr = gpt_disk_with(|img| img[..512].fill(0));
+        let no_mbr_reads = [&gpt_reads[..], &[sector(0)]].concat();
+        let mbr_reads = vec![sector(0), sector(8190), sector(10240)];
+        for (what, img, expected) in [
+            ("GPT", gpt_disk(), gpt_reads.to_vec()),
+            ("GPT, no MBR", no_mbr, no_mbr_reads),
+            ("MBR", dos_disk(), mbr_reads),
+        ] {
+            let disk = FaultyDisk::new(img, 0..0);
+            read_table(&disk, 512);
+            assert_eq!(disk.reads.take(), expected, "{what}");
+        }
+
+        let lost = FaultyDisk::new(mbr_disk(&[(0, 0xee, 1, 99)]), 0..0);
+        assert_eq!(unshown(&lost, 512, 51200), Some((Unshown::Lost, 0)));
+        let expected = [
+            sector(0), // can it be read?
+            sector(0), // the MBR
+            sector(1),
+            sector(99),
+            (4096, 4096), // a GPT for sectors of 4096 bytes?
+            (11 * 4096, 4096),
+        ];
+        assert_eq!(lost.reads.take(), expected, "a lost GPT");
+    }
+
+    // ----- Why the kernel shows none of it
+
+    /// (what, the disk, its first bad sector, how many, whether a GPT may be there)
+    #[test]
+    fn gpt_unread_cases() {
+        // autorewritten
+        let bad_header = gpt_disk_with(|img| img[PRIMARY + 60] ^= 1);
+        let grown = || gpt_disk_with(|img| img.resize(512 * 12288, 0));
+        let cut = gpt_disk_with(|img| img.truncate(512 * 6000));
+        let count = |n: u32| gpt_disk_header(80, &n.to_le_bytes());
+        let size = |n: u32| gpt_disk_header(84, &n.to_le_bytes());
+        // On a disk with a sector more, outside its last whole one of 4096 bytes.
+        let backup_at = |lba: u64| {
+            let mut img = gpt_disk_header(32, &lba.to_le_bytes());
+            img.resize(512 * (SECTORS + 1), 0);
+            img
+        };
+        // Bad sectors past 32 KiB, where only these big tables have entries.
+        let far = 500;
+        for (what, img, first, count, expected) in [
+            ("nothing", gpt_disk(), 0, 0, false),
+            ("the MBR", gpt_disk(), 0, 1, false),
+            ("the primary header", gpt_disk(), 1, 1, true),
+            ("the primary entries", gpt_disk(), 33, 1, true),
+            ("a partition", gpt_disk(), 5000, 1, false),
+            ("the backup entries", gpt_disk(), BACKUP_ENTRIES, 1, true),
+            ("the backup header", gpt_disk(), LAST, 1, true),
+            ("a mid-disk backup", grown(), LAST, 1, true),
+            ("the end of a grown disk", grown(), 12280, 1, true), // for 4K sectors
+            ("entries of a bad header", bad_header, 33, 1, false),
+            ("nothing, backup past the end", cut, 0, 0, false),
+            ("the end, backup at 0", backup_at(0), SECTORS, 1, true),
+            ("the end, backup at 1", backup_at(1), SECTORS, 1, true),
+            ("the end, backup at 2", backup_at(2), SECTORS, 1, false),
+            ("4096 entries", count(4096), far, 1, true),
+            ("4097 entries", count(4097), far, 1, false),
+            ("entries of 4096 bytes", size(4096), far, 1, true),
+            ("entries of 4104 bytes", size(4104), far, 1, false),
+        ] {
+            let disk = FaultyDisk::bad_sectors(img, first, count);
+            assert_eq!(gpt_unread(&disk, 512), expected, "unreadable: {what}");
+        }
+    }
+
+    /// The entries of a disk made for sectors of one size can't be read, and it
+    /// is asked about as one of another: 512 and 4096 are always looked for.
+    #[test]
+    fn gpt_unread_tries_other_sector_sizes() {
+        // autorewritten
+        for (made, ss, expected) in [
+            (512, 4096, true),
+            (4096, 512, true),
+            (2048, 2048, true),
+            (2048, 512, false),
+            (512, 0, true),
+        ] {
+            let last_of_entries = 2 * made + 128 * 128 - 512;
+            let img = gpt_disk_of(made, SECTORS);
+            let disk = FaultyDisk::bad_sectors(img, last_of_entries / 512, 1);
+            assert_eq!(gpt_unread(&disk, ss), expected, "made {made}, read as {ss}");
+        }
+        for tiny in [0, 1, 511, 512] {
+            let disk = MemSource(vec![0; tiny]);
+            assert!(!gpt_unread(&disk, 512), "a disk of {tiny} bytes");
+        }
+    }
+
+    /// (what, the disk, its sector size, its size in sectors, the answer)
+    #[test]
+    fn unshown_cases() {
+        // autorewritten
+        let no_mbr = || gpt_disk_with(|img| img[..512].fill(0));
+        let damaged = |mut img: Vec<u8>| {
+            img[PRIMARY + 60] ^= 1;
+            img
+        };
+        let last_usable = |lba: u64| gpt_disk_header(48, &lba.to_le_bytes());
+        let disk_4k = || gpt_disk_of(4096, SECTORS);
+        let mut boot_code = mbr_disk(&[(0, 0, 0, 0)]);
+        boot_code[0] = 0xeb;
+        // As a filesystem's first sector has it: text where the entries are.
+        let odd_flag = mbr_disk(&[(0x80, 0x83, 1, 10), (0x20, 0, 0, 0)]);
+        let dynamic = mbr_disk(&[(0, 0x42, 1, 50), (0, 0x83, 60, 10)]);
+        let protective = mbr_disk(&[(0, 0xee, 1, 99)]);
+
+        let damaged_gpt = |pmbr| Unshown::Damaged { pmbr };
+        let larger = |last, sectors| Unshown::Larger { last, sectors };
+        let sector = |made, here| Unshown::Sector { made, here };
+        let a_gpt = || Unshown::Unread("a GPT");
+        let an_mbr = || Unshown::Unread("an MBR");
+
+        let all = SECTORS as u64;
+        #[rustfmt::skip]
+        let cases = [
+            ("good GPT",                gpt_disk(),            512, all,      Some((a_gpt(), 3))),
+            ("primary damaged",         damaged(gpt_disk()),   512, all,      Some((damaged_gpt(true), 3))),
+            ("the same, no MBR",        damaged(no_mbr()),     512, all,      Some((damaged_gpt(false), 3))),
+            ("no MBR",                  no_mbr(),              512, all,      Some((Unshown::NoPmbr, 3))),
+            ("usable past the disk",    last_usable(all),      512, all,      Some((larger(8192, 8192), 3))),
+            ("usable to the last",      last_usable(all - 1),  512, all,      Some((a_gpt(), 3))),
+            // Partitions that start past the disk's end don't count.
+            ("third just in",           gpt_disk(),            512, 4097,     Some((larger(8158, 4097), 3))),
+            ("third just out",          gpt_disk(),            512, 4096,     Some((larger(8158, 4096), 2))),
+            ("all out",                 gpt_disk(),            512, 34,       None),
+            ("4K GPT read as 512",      disk_4k(),             512, all * 8,  Some((sector(4096, 512), 3))),
+            ("the same, third out",     disk_4k(),             512, 4096 * 8, Some((sector(4096, 512), 2))),
+            ("512 GPT read as 4K",      gpt_disk(),            4096, all / 8, Some((sector(512, 4096), 3))),
+            ("protective MBR, no GPT",  protective,            512, 100,      Some((Unshown::Lost, 0))),
+            ("MBR",                     dos_disk(),            512, 20000,    Some((an_mbr(), 4))),
+            ("MBR, one in",             dos_disk(),            512, 8190,     Some((an_mbr(), 1))),
+            ("dynamic disk",            dynamic,               512, 100,      Some((Unshown::Dynamic, 2))),
+            ("odd boot flag",           odd_flag,              512, 100,      None),
+            ("boot code only",          boot_code,             512, 100,      None),
+            ("no table",                vec![0; 51200],        512, 100,      None),
+        ];
+        for (what, img, ss, sectors, expected) in cases {
+            let answer = unshown(&MemSource(img), ss, sectors * ss);
+            assert_eq!(answer, expected, "{what}");
+        }
+    }
+
+    /// (what is bad, the disk, that sector, the disk's size in bytes, the answer)
+    #[test]
+    fn unshown_with_a_bad_sector() {
+        // autorewritten
+        let mbr = mbr_disk(&[(0, 0x83, 1, 10)]);
+        let unreadable = || Some((Unshown::Unreadable, 0));
+        let an_mbr = Some((Unshown::Unread("an MBR"), 1));
+        for (what, img, bad, size, expected) in [
+            ("the first", gpt_disk(), 0, 51200, unreadable()),
+            ("the only one", gpt_disk(), 0, 512, unreadable()),
+            ("less than a sector", gpt_disk(), 0, 511, None),
+            ("not the MBR", mbr, 1, 51200, an_mbr),
+        ] {
+            let disk = FaultyDisk::bad_sectors(img, bad, 1);
+            assert_eq!(unshown(&disk, 512, size), expected, "{what}");
+        }
+    }
+
+    #[test]
+    fn under_gpt_cases() {
+        // autorewritten
+        let no_gpt = mbr_disk(&[(0, 0x0c, 1, 99)]);
+        for (fstype, on, img, expected) in [
+            ("vfat", "a GPT disk", gpt_disk(), true),
+            ("exfat", "a GPT disk", gpt_disk(), true),
+            ("ntfs", "a GPT disk", gpt_disk(), true),
+            ("ext4", "a GPT disk", gpt_disk(), false),
+            ("", "a GPT disk", gpt_disk(), false),
+            ("vfat", "an MBR disk", no_gpt, false),
+            ("vfat", "zeros", vec![0; 4096], false),
+        ] {
+            let answer = under_gpt(&MemSource(img), fstype);
+            assert_eq!(answer, expected, "{fstype:?} on {on}");
+        }
+    }
+
+    /// (why, how many partitions, what is wrong, what can be done)
+    #[test]
+    fn unshown_says() {
+        // autorewritten
+        let repair = "if anything on it is still wanted, repair the table";
+        let again = "have the table read again (blockdev --rereadpt /dev/sda; \
+                     blockdev --rereadpt /dev/sdb; then udevadm trigger --settle \
+                     --subsystem-match=block)";
+        let if_any = format!("if it has any, {again}");
+        #[rustfmt::skip]
+        let cases = [
+            (Unshown::Damaged { pmbr: true }, 1,
+             "the primary copy of its GPT is damaged and the backup copy is good, \
+              so the kernel shows none of its 1 partition",
+             "`partx -u /dev/sda` shows it with nothing written to the disk; or repair the table"),
+            (Unshown::Damaged { pmbr: true }, 2,
+             "the primary copy of its GPT is damaged and the backup copy is good, \
+              so the kernel shows none of its 2 partitions",
+             "`partx -u /dev/sda` shows them with nothing written to the disk; or repair the table"),
+            (Unshown::Damaged { pmbr: false }, 3,
+             "of its GPT only the backup copy at its end is left (its start was wiped or \
+              written over), so the kernel shows none of its 3 partitions",
+             repair),
+            (Unshown::NoPmbr, 3,
+             "its GPT has no protective MBR, so the kernel shows none of its 3 partitions",
+             repair),
+            (Unshown::Sector { made: 4096, here: 512 }, 3,
+             "its GPT was made for sectors of 4096 bytes and here it has sectors of 512, \
+              so the kernel shows none of its 3 partitions",
+             "attach the disk without the dock or enclosure it is in, which changes its \
+              sector size"),
+            (Unshown::Larger { last: 900, sectors: 800 }, 3,
+             "its GPT was made for a larger disk (it goes to sector 900, and the disk has 800), \
+              so the kernel shows none of its 3 partitions",
+             "reading the table again doesn't help; connect the disk so that it has its \
+              full size"),
+            (Unshown::Dynamic, 1,
+             "it is a Windows dynamic disk (MBR type 42) and the kernel shows no volume on it",
+             &if_any),
+            (Unshown::Unread("a GPT"), 1,
+             "it has a GPT partition table with 1 partition the kernel doesn't show",
+             again),
+            (Unshown::Unread("an MBR"), 2,
+             "it has an MBR partition table with 2 partitions the kernel doesn't show",
+             again),
+            (Unshown::Lost, 0,
+             "it has a protective MBR, but no copy of its GPT can be read, \
+              so the kernel shows no partition of it",
+             repair),
+            (Unshown::Unreadable, 0,
+             "it can't be read, so whether it has partitions the kernel doesn't show isn't known",
+             "find out what is wrong with it (dmesg)"),
+        ];
+        for (why, n, wrong, remedy) in cases {
+            let said = why.says(n, &["/dev/sda", "/dev/sdb"]);
+            assert_eq!(said, (wrong.into(), remedy.into()), "{why:?}, {n}");
+        }
+    }
+
+    // ----- JSON
+
+    /// The JSON in TEXT, which is on several lines, as `compact` writes it.
+    fn one_line(text: &str) -> String {
+        text.lines().map(str::trim).collect()
+    }
+
+    #[test]
+    fn gpt_header_json_whole() {
+        // autorewritten
+        let table = table_of(gpt_disk()).unwrap();
+        // A plain protective MBR: sfdisk's to write, so no CHS recorded.
+        let expected = one_line(
+            r#"{"type":"gpt","sector_size":512,
+                "disk_guid":"11111111-2222-3333-4444-555555555555","revision":"1.0",
+                "header_size":92,"first_usable_lba":34,"last_usable_lba":8158,
+                "entries_lba":2,"entry_count":128,"entry_size":128,
+                "primary_header_ok":true,"backup_header":"ok","backup_lba":8191,
+                "backup_at_end":true,
+                "protective_mbr":{"present":true,"hybrid":false,"entries":[
+                {"number":1,"start_lba":1,"sectors":8191,"start_bytes":512,
+                "size_bytes":4193792,"type":"0xee","type_name":"GPT","bootable":false,
+                "logical":false,"extended":false,"uuid":"00000000-01"}]},
+                "problems":[]}"#,
+        );
+        assert_eq!(table.header_json(512, 8192).compact(), expected);
+        // On a bigger disk, the backup isn't at the end.
+        let on_bigger = table.header_json(512, 8193);
+        assert_eq!(on_bigger.bool_at(&["backup_at_end"]), Some(false));
+        // The revision's halves are its major and minor numbers.
+        let revised = table_of(gpt_disk_header(8, &0x0002_0123_u32.to_le_bytes())).unwrap();
+        let json = revised.header_json(512, 8192);
+        assert_eq!(json.get_str("revision"), Some("2.291"));
+    }
+
+    #[test]
+    fn gpt_header_json_joins_the_problems() {
+        // autorewritten
+        let img = gpt_disk_with(|img| {
+            img[PRIMARY + 60] ^= 1;
+            mbr_entry(img, 1, 0x7f, 0x0c, 1, 10);
+        });
+        let json = table_of(img).unwrap().header_json(512, 8192);
+        let expected = Value::from(vec![
+            "entry 2 has boot flag 0x7f",
+            "primary GPT header or its entries are damaged; using the backup",
+        ]);
+        assert_eq!(json.get("problems"), Some(&expected));
+    }
+
+    /// The CHS bytes of a protective MBR's entries are recorded as they are,
+    /// for load to write back (audit cmds-4), unless the MBR is a plain one.
+    #[test]
+    fn protective_mbr_kinds() {
+        // autorewritten
+        let fat = (0x80, 0x0c, 2048, 2048);
+        let (protective, none) = ((0, 0xee, 1, 8191), (0, 0, 0, 0));
+        // (what, the MBR's entries, present, hybrid, whether CHS is recorded)
+        for (what, entries, present, hybrid, has_chs) in [
+            ("plain", vec![protective], true, false, false),
+            ("in slot 2", vec![none, protective], true, false, true),
+            ("two", vec![protective, protective], true, false, true),
+            ("hybrid", vec![protective, fat], true, true, true),
+            ("missing", vec![], false, false, false),
+        ] {
+            let img = gpt_disk_with(|img| {
+                img[..512].copy_from_slice(&mbr_disk(&entries)[..512]);
+                for slot in 0..4 {
+                    put(img, 447 + 16 * slot, &[0x20, 0x21, 0x00]);
+                    put(img, 451 + 16 * slot, &[0x41, 0x02, 0x01]);
+                }
+            });
+            let header = table_of(img).unwrap().header_json(512, 8192);
+            let mbr = header.get("protective_mbr").unwrap();
+            assert_eq!(mbr.get_bool("present"), Some(present), "{what}");
+            assert_eq!(mbr.get_bool("hybrid"), Some(hybrid), "{what}");
+            let chs = has_chs.then_some(("202100", "410201"));
+            for entry in mbr.arr_at(&["entries"]) {
+                let recorded = entry.get_str("chs_start").zip(entry.get_str("chs_end"));
+                assert_eq!(recorded, chs, "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn mbr_json() {
+        // autorewritten
+        let mut img = dos_disk();
+        mbr_entry(&mut img, 2, 0x7f, 0x99, 7, 8);
+        let table = table_of(img).unwrap();
+        let header = r#"{"type":"dos","sector_size":512,"disk_signature":"1234abcd",
+                         "problems":["entry 3 has boot flag 0x7f"]}"#;
+        assert_eq!(table.header_json(512, 20000).compact(), one_line(header));
+        let linux = r#"{"number":1,"start_lba":2048,"sectors":4096,"start_bytes":1048576,
+                        "size_bytes":2097152,"type":"0x83","type_name":"Linux","bootable":true,
+                        "logical":false,"extended":false,"uuid":"1234abcd-01"}"#;
+        let unnamed = r#"{"number":3,"start_lba":7,"sectors":8,"start_bytes":3584,
+                          "size_bytes":4096,"type":"0x99","type_name":null,"bootable":false,
+                          "logical":false,"extended":false,"uuid":"1234abcd-03"}"#;
+        for (number, expected) in [(1, linux), (3, unnamed)] {
+            let json = table.partition_json(number, 512).unwrap().build();
+            assert_eq!(json.compact(), one_line(expected));
+        }
+        assert!(table.partition_json(4, 512).is_none());
+    }
+
+    #[test]
+    fn mbr_entry_json_has_chs() {
+        // autorewritten
+        let part = MbrPart {
+            number: 10,
+            boot_flag: 0,
+            ptype: 0x0f,
+            start: 3,
+            sectors: 4,
+            logical: true,
+            chs: [0xab, 1, 2, 3, 4, 0xcd],
+        };
+        let expected = one_line(
+            r#"{"number":10,"start_lba":3,"sectors":4,"start_bytes":12288,
+                "size_bytes":16384,"type":"0x0f","type_name":"W95 Ext'd (LBA)",
+                "bootable":false,"logical":true,"extended":true,"uuid":"000000ff-0a",
+                "chs_start":"ab0102","chs_end":"0304cd"}"#,
+        );
+        assert_eq!(entry_json(&part, 4096, 0xff).compact(), expected);
+    }
+
+    #[test]
+    fn gpt_partition_json() {
+        // autorewritten
+        let table = table_of(gpt_disk()).unwrap();
+        let expected = one_line(
+            r#"{"number":3,"start_lba":4096,"end_lba":8152,"sectors":4057,
+                "start_bytes":2097152,"size_bytes":2077184,
+                "type":"4f68bce3-e8cd-4db1-96e7-fbcaf984b709",
+                "type_name":"Linux root (x86-64)",
+                "uuid":"aaaaaaaa-0000-0000-0000-000000000003","partlabel":"root ☃",
+                "attributes":"0x8800000000000004",
+                "attribute_flags":["legacy_bios_bootable","grow_file_system","no_automount"]}"#,
+        );
+        let root = table.partition_json(3, 512).unwrap().build();
+        assert_eq!(root.compact(), expected);
+        assert!(table.partition_json(9, 512).is_none());
+    }
+
+    /// First and last sector of a crafted entry, then its length in sectors and
+    /// its start and size in bytes: they saturate, not overflow (`RustAudit1` H9-06).
+    #[test]
+    fn gpt_sizes_saturate() {
+        // autorewritten
+        let max = u64::MAX;
+        for (first, last, sectors, start_bytes, size_bytes) in [
+            (10, 10, 1, 5120, 512),
+            (10, 5, 1, 5120, 512),
+            (0, max, max, 0, max),
+            (max, max, 1, max, 512),
+        ] {
+            let parts = vec![(ROOT, UUIDS[0], first, last, 0, "")];
+            let table = table_of(disk_with_parts(512, 4096, parts)).unwrap();
+            assert_eq!(table.extents(), [(1, first, sectors)], "{first}-{last}");
+            let json = table.partition_json(1, 512).unwrap().build();
+            let bytes = ["start_bytes", "size_bytes"].map(|key| json.get_u64(key).unwrap());
+            assert_eq!(bytes, [start_bytes, size_bytes], "{first}-{last}");
+        }
+    }
+
+    #[test]
+    fn extents_and_boot_code() {
+        // autorewritten
+        let gpt = [(1, 34, 2014), (2, 2048, 2048), (3, 4096, 4057)];
+        let dos = [
+            (1, 2048, 4096),
+            (2, 8190, 11810),
+            (5, 8192, 2048),
+            (6, 10242, 9758),
+        ];
+        for (what, mut img, extents) in
+            [("GPT", gpt_disk(), &gpt[..]), ("MBR", dos_disk(), &dos[..])]
+        {
+            img[..440].fill(0xeb);
+            let table = table_of(img).unwrap();
+            assert_eq!(table.extents(), extents, "{what}");
+            assert_eq!(table.boot_code(), [0xeb; 440], "{what}");
+        }
+    }
+
+    /// Every bit alone, then all and none, on types that name the high ones and
+    /// one that doesn't.
+    #[test]
     fn attribute_flags() {
-        assert_eq!(gpt_attribute_flags(0, ROOT), Vec::<String>::new());
-        assert_eq!(
-            gpt_attribute_flags(0b111, ESP),
-            vec!["required", "no_block_io_protocol", "legacy_bios_bootable"]
-        );
-        assert_eq!(gpt_attribute_flags(1 << 10, ESP), vec!["bit10"]);
-        assert_eq!(
-            gpt_attribute_flags((1 << 60) | (1 << 62), MS_BASIC_DATA),
-            vec!["read_only", "hidden"]
-        );
-        // On a type that doesn't define them, high bits stay numbered.
-        assert_eq!(gpt_attribute_flags(1 << 60, ESP), vec!["bit60"]);
-        assert_eq!(gpt_attribute_flags(1 << 50, ROOT), vec!["bit50"]);
+        // autorewritten
+        let named = [
+            (0, "required"),
+            (1, "no_block_io_protocol"),
+            (2, "legacy_bios_bootable"),
+            (59, "grow_file_system"),
+            (60, "read_only"),
+            (62, "hidden"),
+            (63, "no_automount"),
+        ];
+        for (type_guid, names) in [
+            (ROOT, &named[..]),
+            (MS_BASIC_DATA, &named[..]),
+            (ESP, &named[..3]),
+            ("no such type", &named[..3]),
+        ] {
+            let name_of = |bit| match names.iter().find(|(named, _)| *named == bit) {
+                Some((_, name)) => name.to_string(),
+                None => format!("bit{bit}"),
+            };
+            let all: Vec<String> = (0..64).map(name_of).collect();
+            for bit in 0..64 {
+                let flags = gpt_attribute_flags(1 << bit, type_guid);
+                assert_eq!(flags, all[bit..=bit], "bit {bit} of {type_guid}");
+            }
+            assert_eq!(gpt_attribute_flags(u64::MAX, type_guid), all, "{type_guid}");
+            assert_eq!(gpt_attribute_flags(0, type_guid), [""; 0], "{type_guid}");
+        }
+    }
+
+    // ----- Partition types
+
+    /// Every GPT type, by the first digits of its GUID.  A report's reader may
+    /// look for any of these names.
+    #[test]
+    fn gpt_type_names() {
+        // autorewritten
+        #[rustfmt::skip]
+        let names = [
+            ("c12a7328", "EFI System"), ("21686148", "BIOS boot"),
+            ("0fc63daf", "Linux filesystem"), ("4f68bce3", "Linux root (x86-64)"),
+            ("44479540", "Linux root (x86)"), ("b921b045", "Linux root (ARM-64)"),
+            ("8484680c", "Linux /usr (x86-64)"), ("b0e01050", "Linux /usr (ARM-64)"),
+            ("77ff5f63", "Linux /usr verity (x86-64)"),
+            ("e7bb33fb", "Linux /usr verity signature (x86-64)"),
+            ("6e11a4e7", "Linux /usr verity (ARM-64)"),
+            ("c23ce4ff", "Linux /usr verity signature (ARM-64)"),
+            ("0657fd6d", "Linux swap"), ("e6d6d379", "Linux LVM"),
+            ("a19d880f", "Linux RAID"), ("ca7d7ccb", "Linux LUKS"),
+            ("7ffec5c9", "Linux dm-crypt"), ("933ac7e1", "Linux /home"),
+            ("3b8f8425", "Linux /srv"), ("4d21b016", "Linux /var"),
+            ("7ec6f557", "Linux /var/tmp"), ("773f91ef", "Linux user's home"),
+            ("bc13c2ff", "Linux extended boot"), ("8da63339", "Linux reserved"),
+            ("6a898cc3", "Solaris /usr & Apple ZFS"), ("6a82cb45", "Solaris boot"),
+            ("6a85cf4d", "Solaris root"), ("6a87c46f", "Solaris swap"),
+            ("6a945a3b", "Solaris reserved 1"), ("e3c9e316", "Microsoft reserved"),
+            ("ebd0a0a2", "Microsoft basic data"), ("de94bba4", "Windows recovery environment"),
+            ("5808c8aa", "Microsoft LDM metadata"), ("af9b60a0", "Microsoft LDM data"),
+            ("48465300", "Apple HFS/HFS+"), ("7c3457ef", "Apple APFS"),
+            ("426f6f74", "Apple boot"), ("83bd6b9d", "FreeBSD boot"),
+            ("516e7cb4", "FreeBSD data"), ("516e7cb5", "FreeBSD swap"),
+            ("516e7cb6", "FreeBSD UFS"), ("516e7cba", "FreeBSD ZFS"),
+            ("824cc7a0", "OpenBSD data"), ("49f48d5a", "NetBSD FFS"),
+            ("2db519c4", "NetBSD concatenated"), ("cef5a9ad", "QNX6 file system"),
+            ("42465331", "Haiku BFS"), ("9d275380", "VMware VMFS"),
+            ("fe3a2a5d", "ChromeOS kernel"), ("3cb8e202", "ChromeOS root fs"),
+        ];
+        for (start, name) in names {
+            let mut types = GPT_TYPES.iter().map(|(type_guid, _)| *type_guid);
+            let type_guid = types.find(|t| t.starts_with(start)).unwrap_or(start);
+            assert_eq!(gpt_type_name(type_guid), Some(name), "{type_guid}");
+            assert!(!types.any(|t| t == type_guid), "{type_guid} is there twice");
+            // As `guid` writes it, or no disk's type would ever match.
+            assert_eq!(guid(&guid_bytes(type_guid)), type_guid);
+        }
+        assert_eq!(GPT_TYPES.len(), names.len(), "a type isn't listed here");
+        let solaris_usr = gpt_type_name("6a898cc3-1dd2-11b2-99a6-080020736631");
+        assert_eq!(solaris_usr, Some("Solaris /usr & Apple ZFS"));
+        for unknown in ["", "c12a7328", "00000000-0000-0000-0000-000000000001"] {
+            assert_eq!(gpt_type_name(unknown), None, "{unknown:?}");
+        }
+    }
+
+    #[test]
+    fn mbr_type_names() {
+        // autorewritten
+        #[rustfmt::skip]
+        let names = [
+            (0x01, "FAT12"), (0x04, "FAT16 <32M"), (0x05, "Extended"), (0x06, "FAT16"),
+            (0x07, "HPFS/NTFS/exFAT"), (0x0b, "W95 FAT32"), (0x0c, "W95 FAT32 (LBA)"),
+            (0x0e, "W95 FAT16 (LBA)"), (0x0f, "W95 Ext'd (LBA)"), (0x11, "Hidden FAT12"),
+            (0x12, "Compaq diagnostics"), (0x14, "Hidden FAT16 <32M"), (0x16, "Hidden FAT16"),
+            (0x17, "Hidden HPFS/NTFS"), (0x1b, "Hidden W95 FAT32"),
+            (0x1c, "Hidden W95 FAT32 (LBA)"), (0x1e, "Hidden W95 FAT16 (LBA)"),
+            (0x27, "Hidden NTFS WinRE"), (0x42, "SFS"), (0x82, "Linux swap / Solaris"),
+            (0x83, "Linux"), (0x84, "OS/2 hidden or Intel hibernation"),
+            (0x85, "Linux extended"), (0x86, "NTFS volume set"), (0x87, "NTFS volume set"),
+            (0x88, "Linux plaintext"), (0x8e, "Linux LVM"), (0x96, "ISO9660"),
+            (0xa5, "FreeBSD"), (0xa6, "OpenBSD"), (0xa8, "Darwin UFS"), (0xa9, "NetBSD"),
+            (0xab, "Darwin boot"), (0xaf, "HFS / HFS+"), (0xbe, "Solaris boot"),
+            (0xbf, "Solaris"), (0xda, "Non-FS data"), (0xeb, "BeOS fs"), (0xee, "GPT"),
+            (0xef, "EFI (FAT-12/16/32)"), (0xfb, "VMware VMFS"), (0xfc, "VMware VMKCORE"),
+            (0xfd, "Linux raid autodetect"),
+        ];
+        for ptype in 0..=255 {
+            let expected = names.iter().find(|(known, _)| *known == ptype);
+            let name = mbr_type_name(ptype);
+            assert_eq!(name, expected.map(|(_, name)| *name), "{ptype:#04x}");
+        }
+        let extended: Vec<u8> = (0..=255).filter(|t| is_extended(*t)).collect();
+        assert_eq!(extended, [0x05, 0x0f, 0x85]);
+    }
+
+    /// By name, or the type itself where the type tables have no name for it.
+    #[test]
+    fn types_with_nothing_to_back_up() {
+        // autorewritten
+        let name_of = |ptype: &'static str| {
+            let name = match ptype.strip_prefix("0x") {
+                Some(hex) => mbr_type_name(u8::from_str_radix(hex, 16).unwrap()),
+                None => gpt_type_name(ptype),
+            };
+            name.unwrap_or(ptype)
+        };
+        let names: Vec<&str> = NOTHING_TO_BACK_UP.iter().map(|t| name_of(t)).collect();
+        let expected = [
+            "BIOS boot",
+            "9e1a2d38-c612-4316-aa26-8b49521e5a8b", // PReP, on a GPT
+            "0x41",                                 // and on an MBR
+            "Microsoft reserved",
+            "Solaris reserved 1",
+            "Linux swap",
+            "Linux swap / Solaris",
+            "FreeBSD swap",
+            "49f48d32-b10e-11dc-b99b-0019d1879648", // NetBSD's swap
+            "Solaris swap",
+            "Extended",
+            "W95 Ext'd (LBA)",
+            "Linux extended",
+        ];
+        assert_eq!(names, expected);
     }
 }

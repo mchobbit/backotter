@@ -2554,7 +2554,8 @@ bko-rescue's own, from its `rustic-bko snapshots` and sftp runs:
   │ The system partition can be made smaller to fit.  It is shown as /, and  │
   │ holds the operating system and the home folders.                         │
   │   / will shrink from 465 GB to 445 GB, by 4.3 %.                         │
-  │   Space used on /: 41.7 GB, so it fits with room to spare.               │
+  │   Space used on /: 41.7 GB, so it fits with room to spare, not counting  │
+  │   any snapshots.                                                         │
   │   The other partitions stay as they were.                                │
   │                                                                          │
   │ Or choose another disk.                                                  │
@@ -2607,7 +2608,8 @@ system partition would lose 38.7 %, more than the offer's 10 %, and the
   │ To fit, the system partition (/) would shrink by 38.7 %:                 │
   │   Old size:    465 GB                                                    │
   │   New size:    285 GB                                                    │
-  │   Space used:  41.7 GB at the backup, so it fits with room to spare      │
+  │   Space used:  41.7 GB at the backup, so it fits with room to spare, not │
+  │   counting any snapshots                                                 │
   │ The other partitions stay as they were.                                  │
   │                                                                          │
   │ This stick offers a shrink of up to 10 % with a button.  This is more,   │

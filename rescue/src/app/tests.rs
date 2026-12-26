@@ -2273,7 +2273,7 @@ fn the_kingstons_offer_then_review_says_the_shrink() {
     let offer = ui.flat("This disk is a little smaller", 0);
     assert!(offer.contains("KINGSTON SA400S37480G, is 480 GB: 20.0 GB smaller"), "{offer}");
     assert!(offer.contains("/ will shrink from 465 GB to 445 GB, by 4.3 %"), "{offer}");
-    assert!(offer.contains("Space used on /: 41.7 GB, so it fits with room to spare."), "{offer}");
+    assert!(offer.contains("Space used on /: 41.7 GB, so it fits with room to spare, not counting any snapshots."), "{offer}");
     let screen = ui.text("This disk is a little smaller", 0);
     assert!(screen.contains("< Shrink the system partition >") && screen.contains("< Another disk >"), "{screen}");
     assert_eq!(t.app.fit, vec![("sda".to_string(), holt_args::Fit::Pct(5), false)]);
@@ -4676,6 +4676,40 @@ fn a_machines_own_disks_share_one_warning_on_review() {
         assert!(r.contains(want), "{want}: {r}");
     }
     ui.golden("Ready to restore", 0, "review-own-disks");
+}
+
+/// app-lovelace's plan with bko-holt's notes: of the two that a restore may run out
+/// of room by, the snapshots' first, and another.
+fn with_room_notes(_: usize, doc: String) -> String {
+    let mut v = crate::json::parse(&doc).unwrap();
+    let note = |code: &str, text: &str| crate::json::Obj::new().set("code", code).set("text", text).build();
+    let names: Vec<String> = (1..=20).map(|i| format!("timeshift-btrfs/snapshots/2026-11-{i:02}_10-00-01/@home (won't be there: 4 GiB to 5 GiB)")).collect();
+    let notes = vec![
+        note("snapshots_may_not_fit", &format!("btrfs U: WARNING: not all 20 snapshots may fit: {}.  Restore to a bigger disk to have them all", names.join(", "))),
+        note("other", "a note that Review doesn't show"),
+        note("live_may_not_fit", "btrfs U: WARNING: the live system may not fit: its files take about 10 GiB"),
+    ];
+    v.put("notes", Value::Arr(notes));
+    v.compact()
+}
+
+/// Before anything is erased Review shows, to its end, what bko-holt says of too
+/// little room: the live system's first.
+#[test]
+fn review_shows_the_notes_of_too_little_room() {
+    let make = || {
+        let t = disks_t("app-lovelace", false);
+        t.seen.borrow_mut().review_plan = Some(with_room_notes);
+        t
+    };
+    let mut t = make();
+    let mut ui = Shots::new(to_review_and_quit());
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let r = ui.text("Ready to restore", 0);
+    assert!(r.contains("WARNING: the live system may not fit") && r.contains("v more below"), "{r}");
+    ui.golden("Ready to restore", 0, "review-room");
+    self::pipe::room_notes_are_whole(&make);
 }
 
 /// app-lovelace's plan with `/` on the WDC, which goes back to itself.

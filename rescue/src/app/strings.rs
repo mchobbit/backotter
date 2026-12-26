@@ -866,9 +866,10 @@ pub fn was_is(n: usize, old: &str, old_size: &str, new: &str, new_size: &str, di
         format!("Old disk {n} ({old}) was {old_size}.  The disk you chose, {new}, is {new_size}: {diff} bigger.")
     }
 }
-/// Of a btrfs that bko-holt measured, and that may not fit: its plan says so, or
-/// refuses.
-const MAY_NOT_FIT: &str = "so it may not fit: bko-holt checks that before anything is erased";
+/// Of a btrfs that bko-holt measured: its plan says whether it fits, or refuses.
+const MAY_NOT_FIT: &str = "so it may not fit.  The Review screen will tell, before anything is erased";
+/// (Snapshots that find no room are left out: the plan names them.)
+const FITS: &str = "so it fits with room to spare, not counting any snapshots";
 /// ROOMY: with the room to spare that bko-holt wants.
 pub fn shrink_text(system: bool, m: &str, old: &str, new: &str, pct: &str, used: Option<&str>, roomy: bool) -> String {
     let what = if system {
@@ -878,7 +879,7 @@ pub fn shrink_text(system: bool, m: &str, old: &str, new: &str, pct: &str, used:
     };
     let used = match used {
         Some(u) if !roomy => format!("  Space used on {m}: {u}, {MAY_NOT_FIT}."),
-        Some(u) => format!("  Space used on {m}: {u}, so it fits with room to spare."),
+        Some(u) => format!("  Space used on {m}: {u}, {FITS}."),
         None => format!("  bko-holt says the data on {m} fits."),
     };
     format!("{what}\n  {m} will shrink from {old} to {new}, by {pct} %.\n{used}\n  The other partitions stay as they were.")
@@ -897,7 +898,7 @@ pub const BTN_GROW: &str = "Grow the system partition";
 pub const BTN_KEEP_SIZES: &str = "Keep the old sizes";
 pub const BTN_ANOTHER_DISK: &str = "Another disk";
 pub fn decide_sizes(m: &str, pct: &str, old: &str, new: &str, used: &str, fits: bool, roomy: bool) -> String {
-    let fit = if fits && !roomy { MAY_NOT_FIT } else if fits { "so it fits with room to spare" } else { "so it would fit" };
+    let fit = if fits && !roomy { MAY_NOT_FIT } else if fits { FITS } else { "so it would fit" };
     let m = &part_name(m);
     if new.is_empty() {
         format!("To fit, {m} would shrink by {pct} %:\n  Old size:    {old}\n  Space used:  {used} at the backup, {fit}\nThe other partitions stay as they were.")

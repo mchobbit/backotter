@@ -562,6 +562,12 @@ impl Plan {
         self.problems.iter().find(|p| p.code == NOT_IN_BACKUP && !p.disks.is_empty())
     }
 
+    /// What the plan says of a restore that may run out of room: first of the live
+    /// system, then of its snapshots.
+    pub fn room_notes(&self) -> impl Iterator<Item = &Problem> {
+        ["live_may_not_fit", "snapshots_may_not_fit"].into_iter().flat_map(|c| self.notes.iter().filter(move |n| n.code == c))
+    }
+
     /// The problems of these codes.
     pub fn problems_in<'a>(&'a self, codes: &'a [&str]) -> impl Iterator<Item = &'a Problem> + 'a {
         self.problems.iter().filter(move |p| codes.contains(&p.code.as_str()))
@@ -963,7 +969,7 @@ mod tests {
             let a = shrink_text(true, "/", "9 GB", "8 GB", "9", Some("7 GB"), roomy);
             let b = decide_sizes("/", "9", "9 GB", "8 GB", "7 GB", true, roomy);
             for t in [a, b] {
-                assert_eq!((t.contains("fits with room to spare"), t.contains("may not fit")), (roomy, !roomy), "{t}");
+                assert_eq!((t.contains("fits with room to spare, not counting any snapshots"), t.contains("may not fit.  The Review screen will tell")), (roomy, !roomy), "{t}");
             }
         }
     }

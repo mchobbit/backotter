@@ -487,6 +487,15 @@ def package_db(**has):
     return several(*(lambda c, n=n, f=f: c.json(f, lambda v: change(v, n)) for n, f in (("layout", "layout.json"), ("src", "src-dump.json"), ("dst", "dst-dump.json"))))
 
 
+def large(size):
+    """One more file of SIZE bytes, which came from a set and is packed on both sides."""
+    def plant(c):
+        for side, v in zip((c.files.a, c.files.b), c.files.volumes):
+            side["srv/large"] = {**c.files.a["etc/hostname"], "size": size, "sha256": "large"}
+            v["packed"] = [*v["packed"], "srv/large"]
+    return plant
+
+
 def of_loader(plant):
     return lambda c: plant(loader(c))(c)
 
@@ -863,6 +872,8 @@ PLANTS = [
     ("compression: the 3 largest aren't", SV, unpacked_all(3), None, ""),
     ("compression: the 4 largest aren't", SV, unpacked_all(4), "COMPARE", "files: compression lost 4 "),
     ("compression: the only big file of Mondo's that was isn't", FE, unpacked(RPMDB), "COMPARE", "files: compression lost 1 .*rpmdb.sqlite$"),
+    ("compression: the only big file of Mondo's that was isn't, of 3.9 GB more", FE, several(large(3_900_000_000), unpacked(RPMDB)), "COMPARE", "files: compression lost 1 .*rpmdb.sqlite$"),
+    ("compression: the largest that isn't Mondo's big file isn't", FE, lambda c: unpacked(max(set(c.files.volumes[0]["packed"]) - c.files.big, key=lambda p: c.files.a[p]["size"]))(c), None, ""),
 ]
 # Of `judge.py layouts`: the name, what `boot` has in the older layout and in the newer one,
 # and the first line that it must say.

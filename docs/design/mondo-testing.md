@@ -1918,7 +1918,9 @@ page):
   1,424, came back unpacked in two restores, in the second with one more file of 2 MB.  Any
   three files may do so now, however large.  The four largest of any of these cells are over
   the limit again.  Mondo's big files always count: they come back in another way than those of
-  a set, and of the four on either Fedora only `rpmdb.sqlite`, 77 MB, was packed.
+  a set, and of the four on either Fedora only `rpmdb.sqlite`, 77 MB, was packed.  They have
+  the same limit by themselves too, one byte in fifty of theirs: beside 3.9 GB of other files
+  those 77 MB wouldn't be over it.
 
   On these three btrfs also has its own mark `m`, for "tried, and it doesn't get smaller", on
   other files than before.  `lsattr` shows it.

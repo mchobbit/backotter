@@ -847,56 +847,54 @@ fn latin1(name: &[u8]) -> Option<Vec<u8>> {
 
 /// What follows can't be told from a part of the backup.
 const FOLLOW: &str = "other data follow what bzip2 unpacked";
-/// The most places in one tail where gzip data are tried out.
-const TRIED_MAX: u32 = 10_000;
 
 impl Reader {
     /// The first zero block has been read.
     fn end(&mut self) -> Result<Step, SetDamage> {
+        // autorewritten
         let mut notes = Vec::new();
-        let mut buf = vec![0; 64 << 10];
-        loop {
-            match self.get(&mut buf) {
-                Ok(0) => break,
-                Ok(n) if buf[..n].iter().all(|&b| b == 0) => {}
-                Ok(_) if notes.is_empty() => {
-                    notes.push("other data follow the archive's end; they weren't read".into());
-                }
-                Ok(_) => {}
-                Err(e) => return Err(self.damage(e)),
-            }
+        let only_zeros = self.only_zeros().map_err(|e| self.damage(e))?;
+        if !only_zeros {
+            notes.push("other data follow the archive's end; they weren't read".into());
         }
-        let more = !notes.is_empty();
-        let nothing = Input::Plain(Box::new(io::empty()));
-        if let Input::Packed(r) = std::mem::replace(&mut self.input, nothing) {
-            let tail = r.finish().map_err(|e| self.damage(e))?;
-            if tail.zeros > 0 {
-                notes.push("zeros follow the compressed archive".into());
-            }
-            if tail.other {
-                let left = if more {
-                    Err(FOLLOW.into())
-                } else {
-                    self.left_over()
-                };
-                notes.push(left.map_err(|text| self.damage(text))?);
-            }
+        let tail = self.finish().map_err(|e| self.damage(e))?;
+        if tail.zeros > 0 {
+            notes.push("zeros follow the compressed archive".into());
         }
-        for k in &self.unknown {
-            notes.push(format!(
-                "the archive has \"{k}\" records, which bko-mondo doesn't use"
-            ));
+        if tail.other {
+            let note = if only_zeros {
+                self.left_over()
+            } else {
+                Err(FOLLOW.into())
+            };
+            notes.push(note.map_err(|e| self.damage(e))?);
         }
-        for name in self.names.doubts() {
-            notes.push(format!(
-                "{name}: star cut other names in this set at a letter that isn't ASCII, and \
-                 may have cut this link's target too"
-            ));
-        }
+        notes.extend(self.unknown.iter().map(|keyword| {
+            format!("the archive has \"{keyword}\" records, which bko-mondo doesn't use")
+        }));
+        notes.extend(self.names.doubts().iter().map(|link| {
+            format!(
+                "{link}: star cut other names in this set at a letter that isn't ASCII, and may \
+                 have cut this link's target too"
+            )
+        }));
         Ok(Step::End(SetEnd {
             split_links: Vec::new(),
             notes,
         }))
+    }
+
+    /// Whether the rest of the input is nothing but zeros.  It's read to its
+    /// end either way: only there does a decompressor know that all was sound.
+    fn only_zeros(&mut self) -> Result<bool, String> {
+        let mut only_zeros = true;
+        let mut buf = vec![0; 64 << 10];
+        loop {
+            match self.get(&mut buf)? {
+                0 => return Ok(only_zeros),
+                n => only_zeros = only_zeros && buf[..n].iter().all(|&b| b == 0),
+            }
+        }
     }
 
     /// What to say of the bytes behind a whole archive, whose stream was
@@ -908,11 +906,14 @@ impl Reader {
     /// and doesn't cut the file off, so what a shorter second try leaves of the
     /// first is still there.  (afio cuts it off.)
     fn left_over(&mut self) -> Result<String, String> {
-        let rest = match self.packed.as_ref().map(codec::after_bzip2) {
-            Some(Ok(Some(rest))) if rest.left() > 0 => rest,
+        // autorewritten
+        let packed = self.packed.as_ref().ok_or(FOLLOW)?;
+        let rest = match codec::after_bzip2(packed) {
+            Ok(Some(rest)) if rest.left() > 0 => rest,
             _ => return Err(FOLLOW.into()),
         };
-        if !matches!(has_archive(&rest), Ok(false)) {
+        // What can't be read may be one.
+        if has_archive(&rest).unwrap_or(true) {
             return Err(FOLLOW.into());
         }
         if self.names.list().is_empty() {
@@ -928,38 +929,23 @@ impl Reader {
     }
 }
 
-/// Whether an archive, packed or not, begins right at B's start.  One of the
-/// bytes it is told by may be damaged; a tail is too short for so many of
-/// them to be right by chance.
-fn is_archive(b: &[u8]) -> bool {
-    let near = |at: usize, magic: &[u8], wrong: usize| {
-        let there = b.get(at..at + magic.len());
-        there.is_some_and(|t| t.iter().zip(magic).filter(|(a, b)| a != b).count() <= wrong)
-    };
-    let gzip = b"\x1f\x8b\x08";
-    // Its flags have three bits that are always 0.
-    let flags = b.get(3).is_some_and(|f| f & 0xe0 == 0);
-    BZIP2_BLOCK.iter().any(|m| near(4, *m, 1))
-        || near(0, gzip, 0)
-        || (near(0, gzip, 1) && flags)
-        || near(0, b"\xfd7zXZ\0", 1)
-        || near(0, b"\x89LZO\0\r\n\x1a\n", 1)
-        || near(5, &[0xff; 8], 1)
-        || CPIO.iter().any(|m| near(0, *m, 1))
-        || near(257, b"ustar", 1)
-}
-
+const GZIP: &[u8] = b"\x1f\x8b\x08";
 /// How a .bz2 stream goes on after `BZh` and its level.
-const BZIP2_BLOCK: [&[u8; 6]; 2] = [b"1AY&SY", b"\x17\x72\x45\x38\x50\x90"];
+const BZIP2_BLOCK: [&[u8]; 2] = [b"1AY&SY", b"\x17\x72\x45\x38\x50\x90"];
+const CPIO: [&[u8]; 5] = [b"070701", b"070702", b"070707", b"070717", b"070727"];
+/// What a tar header has at 257.
+const TAR: &[u8] = b"ustar";
 
-const CPIO: [&[u8; 6]; 5] = [b"070701", b"070702", b"070707", b"070717", b"070727"];
+/// The most places in one tail where gzip data are tried out.
+const TRIED_MAX: u32 = 10_000;
 
 /// Whether an archive, packed or not, begins anywhere in REST.  Packed data
 /// that are only the end of one look like nothing.
 fn has_archive(rest: &Range) -> io::Result<bool> {
+    // autorewritten
     let mut buf = vec![0; 64 << 10];
     let n = rest.peek(0, &mut buf)?;
-    if is_archive(&buf[..n]) {
+    if is_nearly_archive(&buf[..n]) {
         return Ok(true);
     }
     let (mut at, mut tried) = (0, 0);
@@ -970,28 +956,14 @@ fn has_archive(rest: &Range) -> io::Result<bool> {
         let new = if last { n } else { n - BLOCK };
         for i in 0..new {
             let b = &buf[i..n];
-            let begins = match b[0] {
-                b'B' => {
-                    let is_block = |m: &&[u8; 6]| b.get(4..10) == Some(&m[..]);
-                    b.starts_with(b"BZh") && BZIP2_BLOCK.iter().any(is_block)
+            if b.starts_with(GZIP) {
+                // Three bytes are met by chance in some MB, so it is unpacked.
+                tried += 1;
+                if tried > TRIED_MAX || is_gzip(rest.from(at + i as u64)) {
+                    return Ok(true);
                 }
-                // Three bytes are met by chance in some MB.
-                0x1f if b.starts_with(b"\x1f\x8b\x08") => {
-                    tried += 1;
-                    let from = rest.from(at + i as u64);
-                    let mut some = Vec::new();
-                    let mut gzip = Gunzip::new(from, STREAM_MAX).take(4096);
-                    // Something came out, even if it is damaged further on or
-                    // has more behind it.
-                    tried > TRIED_MAX || gzip.read_to_end(&mut some).is_ok() || !some.is_empty()
-                }
-                0x89 | 0xfd => Codec::from_magic(b).is_some(),
-                // An old .lzma whose length wasn't known: from a pipe.
-                0x5d => b.starts_with(b"\x5d\0\0") && b.get(5..13) == Some(&[0xff; 8]),
-                b'0' => CPIO.iter().any(|m| b.starts_with(*m)),
-                _ => false,
-            };
-            if begins || b.get(257..262) == Some(b"ustar") {
+            }
+            if is_archive(b) {
                 return Ok(true);
             }
         }
@@ -1000,6 +972,51 @@ fn has_archive(rest: &Range) -> io::Result<bool> {
         }
         at += new as u64;
     }
+}
+
+/// Whether an archive begins right at B's start: any kind but gzip's, which
+/// has too little to be told by.
+fn is_archive(b: &[u8]) -> bool {
+    // autorewritten
+    let packed = match b {
+        [b'B', b'Z', b'h', _, block @ ..] => BZIP2_BLOCK.iter().any(|m| block.starts_with(m)),
+        [0x89 | 0xfd, ..] => Codec::from_magic(b).is_some(),
+        // An old .lzma whose length wasn't known: from a pipe.
+        [0x5d, 0, 0, _, _, len @ ..] => len.starts_with(&[0xff; 8]),
+        [b'0', ..] => CPIO.iter().any(|m| b.starts_with(m)),
+        _ => false,
+    };
+    packed || b.get(257..262) == Some(TAR)
+}
+
+/// Whether something comes out of FROM, even if it is damaged further on or
+/// has more behind it.
+fn is_gzip(from: Range) -> bool {
+    let mut some = Vec::new();
+    let mut gzip = Gunzip::new(from, STREAM_MAX).take(4096);
+    gzip.read_to_end(&mut some).is_ok() || !some.is_empty()
+}
+
+/// Whether an archive, packed or not, begins right at B's start, though one
+/// of the bytes it is told by may be damaged.  A tail is too short for so many
+/// of them to be right by chance.
+fn is_nearly_archive(b: &[u8]) -> bool {
+    // autorewritten
+    let near = |at: usize, magic: &[u8]| {
+        let there = b.get(at..at + magic.len());
+        there.is_some_and(|there| there.iter().zip(magic).filter(|(a, b)| a != b).count() <= 1)
+    };
+    // gzip's flags have three bits that are always 0.
+    let flags = b.get(3).is_some_and(|flags| flags & 0xe0 == 0);
+    b.starts_with(GZIP)
+        || (near(0, GZIP) && flags)
+        || BZIP2_BLOCK.iter().any(|m| near(4, m))
+        || near(0, b"\xfd7zXZ\0")
+        || near(0, b"\x89LZO\0\r\n\x1a\n")
+        // An old .lzma, see `is_archive`.
+        || near(5, &[0xff; 8])
+        || CPIO.iter().any(|m| near(0, m))
+        || near(257, TAR)
 }
 
 /// One header block, its numbers read.

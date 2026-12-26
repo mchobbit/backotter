@@ -5,12 +5,11 @@ RPM distribution that descends from Mandriva, with its own installer (DrakX),
 package tool (urpmi) and security tool (msec). It is added the same way as
 Solus, Leap 16 and PikaOS. **Status: approved 2026-11-27 by the user with every recommended decision (the last section); being finished by the "Finishing plan (2026-12-01)", approved 2026-12-02.** M1,
 M2, M3 and M8 are built, and the plain BackShot1 run on the A100 passed
-(M9: "What M9 found"; its plain reboot and the Secure Boot state
-afterwards are unconfirmed, and the `--luks` run is skipped). M4, M5, M6 and
+(M9: "What M9 found"). M4, M5, M6 and
 M10 are done for `mageia10`, and F20 is closed for it (2026-12-26, "What M6
-found"). Open: M7 (`mageia10-luks`: its image is built, its test cells are not),
-and `mageia10`'s newest GuestTest2 row, a FAIL on log lines only. "Left for the
-Mac" lists what remains; the plan's Status table has the detail.
+found"). M7
+(`mageia10-luks`) and the A100's `--luks` run are done too (2026-12-26 and 27,
+"What M7 found", "What F21 found").
 
 **Conventions.** est. marks an estimate. *Check* marks a fact the sources
 leave open. The first guest (M2) settles each one before any code that
@@ -878,7 +877,7 @@ FAIL, so the 2026-12-09 PASS is not its current state:
   gives it, by its rule: every need met and both backup cells PASS, but not
   "solid", because of D-B's two LIMITs.
 - At `gcfa46edf7632ca60`: **usable** too (`t2v-20261226T1800-c9fc`).
-- `mageia10-luks`: no grade. No Test2 check has run on it.
+- `mageia10-luks`: **usable**, 2026-12-27 ("What M7 found").
 
 ## What F18b registered (2026-12-26, M7)
 
@@ -920,25 +919,35 @@ FAIL, working on the SSD (`HT_RAM=0`).
   due; the user agreed to it now, as `ht1.sh` had changed on `main` that day
   already and 120 of the 144 cells were due there anyway.
 
+## What M7 found (2026-12-27)
+
+Every check of `mageia10-luks` has passed, so M7 is done.
+
+| Check | Result | Run |
+|---|---|---|
+| HoltTest2 | PASS, 25 needs | `t2h-20261226T1836-23a7`, chopin |
+| SticTest2 | PASS | `t2s-20261226T2107-3512`, chopin |
+| GuestTest2 | PASS, grade usable | `t2v-20261226T2320-9315`, czerny |
+| M7-6, `bs1-qemu.py --nic-slot2 --luks-typed --luks-off` | PASS, 38 checks | chopin, `/bkoscratch/work/mageia-luks-bs1/run-20261226.log` |
+
+- **The first GuestTest2 run froze at boot, twice** (`t2v-20261226T1836-1e1f`).
+  The guest wasn't at fault: another job had filled chopin's RAM disk, and QEMU
+  pauses a VM whose write finds no space. Reproduced: 10 of 10 boots came up
+  with room, 5 of 5 froze without. `fix/vm-update-ram-full` names the cause;
+  it isn't merged, since it makes 102 GuestTest2 cells due.
+- **The second failed on Mageia's mirrors**: many lacked the newest updates
+  index of that day. It passed some hours later.
+- 52 log lines of its first whole run were read and accepted, on Bigfoot only:
+  mageia10's own, and those of LUKS, the separate /boot and a kernel update
+  (6.18.60 to 6.18.64, booted).
+- The guest waits two minutes at boot, as the A100 did ("What F21 found").
+
 ## Left for the Mac (2026-12-26)
 
-1. **`mageia10`'s guest cell:** done, PASS on 2026-12-26 ("What M6 found").
-2. **M7, `mageia10-luks`.** Look at the image that exists before building one:
-   - It was built on Chopin on 2026-12-03 (`/bkoscratch/vms/mageia10-luks`,
-     build exit 0). It booted over SSH, with only `lm_sensors` and
-     `mdmonitor` failed.
-   - `vm-update --try` passed on czerny the same day, by hand
-     (`/bkoscratch/mga-try`).
-   - It is published in vm-store as `i254d26360c85e319`, and linked on all six
-     hosts.
-   - Still open: M7-6 (`bs1-qemu.py --nic-slot2 --luks-typed --luks-off`; no
-     record was found), and a PASS of its SticTest2 and GuestTest2 cells
-     ("What F18b registered"). Under the farm claim, from a synced head:
+All six items are done or settled.
 
-     ```
-     testvm/test2/t2 SticTest2 mageia10-luks
-     testvm/test2/t2 GuestTest2 mageia10-luks
-     ```
+1. **`mageia10`'s guest cell:** done, PASS on 2026-12-26 ("What M6 found").
+2. **M7, `mageia10-luks`:** done ("What M7 found").
 3. **The missing reformat test.** `mageia10` can't have a `--reformat` cell:
    `bko-holt` refuses every type for its /, checked on its corpus dump on
    2026-12-26.
@@ -998,10 +1007,10 @@ A commit "by path" would sweep those hunks into a Mageia commit. For each of the
 | M3 | bko-holt Mageia | done (d1a51241, bda2080d). b3966796 brought fingerprint.py's PACKAGES level with it; stored digests need `vm-update --reproject` |
 | M4 | SticTest1 `mageia10` | PASS on cage and cinqcent 2026-12-03 (`t2s-20261203T1006-33d8`, `t2s-20261203T1045-fe65`) ("What M4 found") |
 | M5 | HoltTest1 1Obscure `mageia10` | PASS on two hosts 2026-12-03 (`mga5a`, `mga5b`); no reformat cell ("What M5 found") |
-| M6 | Test2 (golden plan, S-mga/K-mga, registrations) | built 2026-12-03 for `mageia10` (F8, F9, F17, F19: "What F17 found", "What F19 registered"). F20 closed 2026-12-26: `guest:mageia10` PASS 2026-12-09 (`t2v-20261209T2129-b77b`), `holt:mageia10` PASS 2026-12-17 (`t2h-20261217T0526-4dde`). The guest cell has failed since, on new log lines only, last on 2026-12-25 ("What M6 found") |
-| M7 | `mageia10-luks` | open. The image was built on Chopin and passed `vm-update --try` on czerny, both 2026-12-03 (F11, M7-4, M7-5); published as `i254d26360c85e319`. F18b's test cells are written and registered; `holt:mageia10-luks` PASS 2026-12-26 (`t2h-20261226T1836-23a7`), its dump and golden plan in the corpus ("What F18b registered"); no SticTest2 or GuestTest2 PASS yet; M7-6 is not done ("Left for the Mac") |
-| M8 | BackShot1 plumbing and QEMU rehearsals | done (df6aedae, 11465052, b70769a8, 684f03e9). The leftover is `bs1-qemu.py --luks-typed --luks-off` on `mageia10-luks` (:1280-1283), which waits on M7 |
-| M9 | BackShot1 on the A100 | owned by the Testing on Thinkpad session (memory `mageia-backshot1.md`). The plain run PASSed: `mageia-10-20261201-102000`, 184,092 files, 0 unexpected, a hand install via draklive-install, ext4, no LUKS, after 0a4c39b4. The `--luks` bootstrap install (log `install-20261201-134313-exit0.log` on mybig512) panicked after systemd's passphrase prompt, and the user chose to skip Mageia. Accepted as M9 (D-A); "What M9 found" records it. The plain reboot and Secure Boot are unconfirmed |
+| M6 | Test2 (golden plan, S-mga/K-mga, registrations) | built 2026-12-03 for `mageia10` (F8, F9, F17, F19: "What F17 found", "What F19 registered"). F20 closed 2026-12-26: `guest:mageia10` PASS 2026-12-09 (`t2v-20261209T2129-b77b`), `holt:mageia10` PASS 2026-12-17 (`t2h-20261217T0526-4dde`). The guest cell then failed on new log lines only, and PASSed again on 2026-12-26 (`t2v-20261226T1800-c9fc`; "What M6 found") |
+| M7 | `mageia10-luks` | done 2026-12-27: HoltTest2, SticTest2, GuestTest2 and M7-6 PASS ("What M7 found"); published as `i254d26360c85e319` |
+| M8 | BackShot1 plumbing and QEMU rehearsals | done (df6aedae, 11465052, b70769a8, 684f03e9). The leftover, `bs1-qemu.py --luks-typed --luks-off` on `mageia10-luks`, PASSed 2026-12-26 |
+| M9 | BackShot1 on the A100 | owned by the Testing on Thinkpad session (memory `mageia-backshot1.md`). The plain run PASSed: `mageia-10-20261201-102000`, 184,092 files, 0 unexpected, a hand install via draklive-install, ext4, no LUKS, after 0a4c39b4. The `--luks` bootstrap install (log `install-20261201-134313-exit0.log` on mybig512) panicked after systemd's passphrase prompt, and the user chose to skip Mageia then. Accepted as M9 (D-A); "What M9 found" records it. The `--luks` run PASSed 2026-12-26, `mageia-10-20261226-202611` ("What F21 found") |
 | M10 | Docs | done, checked 2026-12-26: holt/README.md's list and `osrel.rs`'s comment are in, and Test2's README lists no single guests, so it needs no row. The HoltTest1 1Obscure row, the HoltTest1All list and SticTest1's README came with F19 (`layload.md`, the `bs1-all.md` row, the M9 outcome and the memory note came with F1-F3) |
 
 Every Mageia commit is in origin/main already, and no Mageia file is uncommitted.
@@ -1321,7 +1330,7 @@ Steps in the same wave can run at the same time. Waves 1 and 2 are Mac-side code
 - Done when: the suites pass; commit.
 - User: commit OK.
 
-**F20. Validation and close.** Closed for `mageia10` 2026-12-26, from the records ("What M6 found"). "What M7 found" waits for M7.
+**F20. Validation and close.** Closed for `mageia10` 2026-12-26, from the records ("What M6 found"). "What M7 found" is of 2026-12-27.
 - What:
   - `t2 GuestTest2 mageia10` and `t2 HoltTest2 mageia10` (and `-luks`), via pick-host;
   - GuestTest1 grades written into the spec (no grades file exists);

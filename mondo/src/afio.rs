@@ -731,14 +731,23 @@ pub(crate) fn unpack(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::*;
-    use crate::codec::TOOL_DIRS;
-    use crate::set::{NullSink, SinkError};
+    use super::{Header, LINK_SUSPECT, NAME_MAX, Reader, header, header_len, unpack};
+    use crate::codec::{Codec, TOOL_DIRS, Tools};
+    use crate::entry::{Entry, Kind, RelPath, Time};
+    use crate::gzip::tests::pack;
+    use crate::set::{DataEnd, DataError, DataSink, NullSink, SetReader, SinkError, Step};
+    use crate::source::{Range, Source};
+    use std::io::{self, ErrorKind};
     use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // ---- Making sets ----
 
     /// One member with a 070707 header.  FIELDS: dev, ino, mode, uid, gid,
     /// nlink, rdev, mtime.
     pub(crate) fn old(fields: [u32; 8], name: &[u8], data: &[u8]) -> Vec<u8> {
+        // autoreviewed: original kept
         let [dev, ino, mode, uid, gid, nlink, rdev, mtime] = fields;
         let mut out = format!(
             "070707{dev:06o}{ino:06o}{mode:06o}{uid:06o}{gid:06o}{nlink:06o}{rdev:06o}{mtime:011o}\
@@ -759,43 +768,86 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn trailer(padding: usize) -> Vec<u8> {
-        old([0, 0, 0, 0, 0, 1, 0, 0], TRAILER, &vec![0; padding])
+        old([0, 0, 0, 0, 0, 1, 0, 0], b"TRAILER!!!", &vec![0; padding])
     }
 
-    fn large(
-        mode: u32,
-        ids: [u32; 4],
-        mtime: i64,
-        name: &[u8],
-        extra: &[u8],
-        data: &[u8],
-    ) -> Vec<u8> {
-        let [uid, gid, nlink, rdev] = ids;
-        let mut out = format!(
-            "070727{:08X}{:016X}m{mode:06o}{uid:08X}{gid:08X}{nlink:08X}{rdev:08X}{mtime:016X}\
-             n{:04X}{:04X}{:04X}s{:016X}:",
-            0x1_0301,
-            0x1_2345_6789u64,
+    /// What the tests' members are made from.  The lengths don't count:
+    /// `small` and `large` put in the right ones.
+    const FILE: Header = Header {
+        len: 0,
+        dev: 1,
+        ino: 2,
+        mode: 0o100_644,
+        uid: 0,
+        gid: 0,
+        nlink: 1,
+        rdev: 0,
+        mtime: 5,
+        name: 0,
+        extra: 0,
+        size: 0,
+    };
+    const LINKED: Header = Header { nlink: 2, ..FILE };
+    const SYMLINK: Header = Header {
+        mode: 0o120_777,
+        ..FILE
+    };
+
+    /// A member with a 070707 header.
+    fn small(h: &Header, name: &str, data: &[u8]) -> Vec<u8> {
+        let (ino, mtime) = (h.ino.try_into().unwrap(), h.mtime.try_into().unwrap());
+        let fields = [h.dev, ino, h.mode, h.uid, h.gid, h.nlink, h.rdev, mtime];
+        old(fields, name.as_bytes(), data)
+    }
+
+    /// A member with a 070727 header, and EXTRA after its name.
+    fn large(h: &Header, name: &str, extra: &str, data: &[u8]) -> Vec<u8> {
+        // autorewritten
+        let head = format!(
+            "070727{:08X}{:016X}m{:06o}{:08X}{:08X}{:08X}{:08X}{:016X}n{:04X}0000{:04X}s{:016X}:\
+             {name}\0{extra}",
+            h.dev,
+            h.ino,
+            h.mode,
+            h.uid,
+            h.gid,
+            h.nlink,
+            h.rdev,
+            h.mtime,
             name.len() + 1,
-            0,
             extra.len(),
             data.len()
-        )
-        .into_bytes();
-        out.extend(name);
-        out.push(0);
-        out.extend(extra);
-        out.extend(data);
-        out
+        );
+        [head.as_bytes(), data].concat()
     }
+
+    /// A member `name` with four bytes of data, whose header says SIZE.
+    fn of_size(h: &Header, size: u64) -> Vec<u8> {
+        let mut member = large(h, "name", "", b"data");
+        member[99..115].copy_from_slice(format!("{size:016X}").as_bytes());
+        member
+    }
+
+    macro_rules! fixture {
+        ($name:literal) => {
+            include_bytes!(concat!("../tests/fixtures/afio/", $name)).to_vec()
+        };
+    }
+
+    // ---- Telling what a set gives ----
 
     fn tools() -> Tools {
         Tools::find(&TOOL_DIRS.map(Path::new))
     }
 
+    fn reader(set: impl Source + 'static, codec: Option<Codec>) -> Reader {
+        Reader::new(Arc::new(set), codec, tools())
+    }
+
     /// Keeps what it is given.
     #[derive(Default)]
     struct Keep(Vec<u8>);
+
     impl DataSink for Keep {
         fn data(&mut self, buf: &[u8]) -> Result<(), SinkError> {
             self.0.extend(buf);
@@ -806,185 +858,316 @@ pub(crate) mod tests {
         }
     }
 
-    enum Got {
-        Entry(Box<Entry>, Vec<u8>, Option<DataError>, bool),
-        Skipped(Vec<u8>, Code, String),
+    /// BYTES in a line: of more than 40 only the start, and how many.
+    fn short(bytes: &[u8]) -> String {
+        if bytes.len() <= 40 {
+            bytes.escape_ascii().to_string()
+        } else {
+            format!("{}...{}", bytes[..4].escape_ascii(), bytes.len())
+        }
     }
 
-    /// The whole of a set.
-    fn walk(set: Vec<u8>, codec: Option<Codec>) -> (Vec<Got>, Result<SetEnd, SetDamage>) {
-        let mut r = Reader::new(Arc::new(set), codec, tools());
+    fn show(path: &RelPath) -> String {
+        short(path.bytes())
+    }
+
+    /// `KIND#FILE NAME`, where FILE is `Entry::file`, and then a link's end
+    /// or a device's number.
+    fn entry(e: &Entry) -> String {
+        // autorewritten
+        let (kind, more) = match &e.kind {
+            Kind::File => ("file", String::new()),
+            Kind::HardLink { to } => ("link", format!(" -> {}", show(to))),
+            Kind::Dir => ("dir", String::new()),
+            Kind::Symlink { target } => ("symlink", format!(" -> {}", short(target))),
+            Kind::Char { major, minor } => ("char", format!(" {major}:{minor}")),
+            Kind::Block { major, minor } => ("block", format!(" {major}:{minor}")),
+            Kind::Fifo => ("fifo", String::new()),
+            Kind::Socket => ("socket", String::new()),
+        };
+        let file = e.file.map_or(String::new(), |n| format!("#{n}"));
+        format!("{kind}{file} {}{more}", show(&e.path))
+    }
+
+    /// The last entry's data and what is said of them; `summed` if a
+    /// checksum showed that they are right.
+    fn data(r: &mut Reader) -> String {
+        // autorewritten
+        let mut keep = Keep::default();
+        let said = match r.data(&mut keep) {
+            Ok(end) => {
+                assert_eq!(end.bytes, keep.0.len() as u64);
+                let summed = end.bytes > 0 && !end.unsummed;
+                let zeros = if end.zero_tail { ", zeros follow" } else { "" };
+                format!("{}{zeros}", if summed { ", summed" } else { "" })
+            }
+            Err(DataError::Bad(why)) => format!(", but {why}"),
+            Err(DataError::Sink(e)) => panic!("{e:?}"),
+        };
+        format!(" '{}'{said}", short(&keep.0))
+    }
+
+    /// What the next step gives, a line for each thing, and whether it is
+    /// the last.
+    fn next(r: &mut Reader) -> (Vec<String>, bool) {
+        // autorewritten
+        match r.step() {
+            Ok(Step::Entry(e)) => {
+                let has_data = e.kind == Kind::File || e.has_data;
+                let data = if has_data { data(r) } else { String::new() };
+                (vec![entry(&e) + &data], false)
+            }
+            Ok(Step::Skipped { name, code, text }) => {
+                let line = format!("skipped {}: {code:?}: {text}", short(&name));
+                (vec![line], false)
+            }
+            Ok(Step::End(end)) => {
+                let mut lines = Vec::new();
+                for split in end.split_links {
+                    let names: Vec<_> = split.names.iter().map(show).collect();
+                    lines.push(format!("split {} of {}", names.join(" "), split.nlink));
+                }
+                lines.extend(end.notes.iter().map(|n| format!("note: {n}")));
+                lines.push("end".into());
+                (lines, true)
+            }
+            Err(e) => (vec![format!("damage at {}: {}", e.offset, e.text)], true),
+        }
+    }
+
+    /// All that R still gives.
+    fn rest(mut r: Reader) -> Vec<String> {
+        // autorewritten
         let mut all = Vec::new();
-        loop {
+        while all.len() < 1000 {
+            let (lines, last) = next(&mut r);
+            all.extend(lines);
+            if last {
+                return all;
+            }
+        }
+        panic!("it doesn't end: {:?}", &all[..9]);
+    }
+
+    /// All that a set gives whose name has no compressor.
+    fn all(set: &[u8]) -> Vec<String> {
+        rest(reader(set.to_vec(), None))
+    }
+
+    /// The same of an `.afio.gz`.
+    fn all_gz(set: &[u8]) -> Vec<String> {
+        rest(reader(set.to_vec(), Some(Codec::Gzip)))
+    }
+
+    /// What MEMBERS give in a whole set, without the `end`.
+    fn told(members: &[Vec<u8>]) -> Vec<String> {
+        until_end(all(&[&members.concat()[..], &trailer(0)].concat()))
+    }
+
+    fn told_gz(members: &[Vec<u8>]) -> Vec<String> {
+        until_end(all_gz(&[&members.concat()[..], &trailer(0)].concat()))
+    }
+
+    fn until_end(mut lines: Vec<String>) -> Vec<String> {
+        assert_eq!(lines.pop().unwrap(), "end", "{lines:?}");
+        lines
+    }
+
+    /// The entry of a set's first member.
+    fn first(set: Vec<u8>, codec: Option<Codec>) -> Entry {
+        match reader(set, codec).step() {
+            Ok(Step::Entry(e)) => *e,
+            _ => panic!("no entry"),
+        }
+    }
+
+    const NO_TRAILER: &str = "the set ends without afio's trailer";
+    const SHORTER: &str = "note: the set file is shorter than afio made it, after its last member";
+    const MORE: &str = "note: other data follow the set's trailer; they weren't read";
+
+    // ---- The set ----
+
+    /// The tree of tests/fixtures/make.sh, in five forms and whether each
+    /// has a checksum.
+    fn trees() -> Vec<(Vec<u8>, Option<Codec>, bool)> {
+        // autorewritten
+        let mut trees = vec![
+            (fixture!("tree.afio.none"), None, false),
+            (fixture!("tree.afio.gz"), Some(Codec::Gzip), true),
+            (fixture!("tree.afio.bz2"), Some(Codec::Bzip2), true),
+            (fixture!("tree.afio.lzma"), Some(Codec::Lzma), false),
+            (fixture!("tree.afio.xz"), Some(Codec::Xz), true),
+        ];
+        trees.retain(|(_, codec, _)| {
+            let missing = codec.and_then(|c| tools().missing(c));
+            if let Some(program) = missing {
+                eprintln!("skipped: {program} isn't installed");
+            }
+            missing.is_none()
+        });
+        trees
+    }
+
+    #[test]
+    fn afios_own_archives_give_the_tree_they_were_made_of() {
+        // autorewritten
+        for (set, codec, summed) in trees() {
+            let summed = if summed { ", summed" } else { "" };
+            let want = [
+                "dir ", // the tree's top
+                "dir a",
+                "file a/1960 'old\\n'",
+                "file a/2050 'late\\n'",
+                "symlink a/abs -> /nonexistent/x",
+                "dir a/dir",
+                "file#0 a/e1 ''",
+                "link#0 a/e2 -> a/e1 ''",
+                "file a/empty ''",
+                "fifo a/fifo",
+                "file#1 a/h1 'linked'",
+                "link#1 a/h2 -> a/h1 'linked'",
+                "symlink#2 a/s1 -> same",
+                "link#2 a/s2 -> a/s1",
+                "file a/setuid 'su\\n'",
+                "file a/small 'hello\\n'",
+                "socket a/sock",
+                "file a/tab\\there \\xff 'odd\\n'",
+                // The only one that afio found worth compressing.
+                &format!("file a/text '1\\n2\\n...18893'{summed}"),
+                "symlink a/up -> ../../up",
+                "file a/x.z 'stored, though it ends in .z\\n'",
+                "file a/y.gz 'gggg...5000'",
+                "split a/h1 a/h2 of 3",
+                "end",
+            ];
+            assert_eq!(rest(reader(set, codec)), want);
+        }
+    }
+
+    /// Goes on to the member NAME of a tree.
+    fn find(r: &mut Reader, name: &str) -> Entry {
+        for _ in 0..30 {
             match r.step() {
-                Err(e) => return (all, Err(e)),
-                Ok(Step::End(e)) => {
-                    assert_eq!(r.offset(), r.src.size());
-                    return (all, Ok(e));
-                }
-                Ok(Step::Skipped { name, code, text }) => all.push(Got::Skipped(name, code, text)),
-                Ok(Step::Entry(e)) => {
-                    let (mut keep, mut bad, mut tail) = (Keep::default(), None, false);
-                    if e.kind == Kind::File {
-                        match r.data(&mut keep) {
-                            Ok(end) => {
-                                assert_eq!(end.bytes, keep.0.len() as u64);
-                                tail = end.zero_tail;
-                            }
-                            Err(e) => bad = Some(e),
-                        }
-                    }
-                    all.push(Got::Entry(e, keep.0, bad, tail));
-                }
+                Ok(Step::Entry(e)) if show(&e.path) == name => return *e,
+                _ => {}
+            }
+        }
+        panic!("no {name}")
+    }
+
+    #[test]
+    fn afios_own_archives_keep_mode_owner_time_and_size() {
+        // autorewritten
+        for (set, codec, _) in trees() {
+            // A compressed file's own length isn't recorded.
+            let text_size = codec.is_none().then_some(18893);
+            let mut r = reader(set, codec);
+            for (name, mode, owner, time, size) in [
+                ("a/1960", 0o644, (0, 0), -315_521_755, Some(4)),
+                ("a/2050", 0o644, (0, 0), 2_524_705_445, Some(5)),
+                ("a/abs", 0o777, (3, 3), 1_580_702_706, None),
+                ("a/dir", 0o1777, (0, 0), 1_580_702_706, None),
+                ("a/setuid", 0o4755, (1, 4), 1_580_702_706, Some(3)),
+                ("a/text", 0o644, (1, 4), 1_580_702_706, text_size),
+            ] {
+                let e = find(&mut r, name);
+                let got = (e.mode, (e.uid, e.gid), e.mtime.sec, e.size);
+                assert_eq!(got, (mode, owner, time, size), "{name}");
             }
         }
     }
 
-    /// The entries of a set with nothing wrong in it.
-    fn sound(set: Vec<u8>, codec: Option<Codec>) -> (Vec<(Entry, Vec<u8>)>, SetEnd) {
-        let (all, end) = walk(set, codec);
-        let all = all.into_iter().map(|g| match g {
-            Got::Entry(e, data, None, false) => (*e, data),
-            Got::Entry(e, _, bad, tail) => panic!("{e:?}: {bad:?} {tail}"),
-            Got::Skipped(name, code, text) => panic!("{name:?}: {code:?} {text}"),
-        });
-        (all.collect(), end.unwrap())
-    }
-
-    fn file(set: &[Vec<u8>], codec: Option<Codec>) -> (Vec<Got>, Result<SetEnd, SetDamage>) {
-        walk(set.concat(), codec)
-    }
-
-    macro_rules! fixture {
-        ($name:literal) => {
-            include_bytes!(concat!("../tests/fixtures/afio/", $name)).to_vec()
-        };
-    }
-
-    fn rel(s: &[u8]) -> RelPath {
-        RelPath::clean(s).unwrap()
-    }
-
-    /// The tree of tests/fixtures/make.sh, whatever it was packed with.
     #[test]
-    fn afios_own_archives_give_the_tree_they_were_made_of() {
-        let text: String = (1..=4000).fold(String::new(), |s, i| s + &i.to_string() + "\n");
-        for (set, codec) in [
-            (fixture!("tree.afio.none"), None),
-            (fixture!("tree.afio.gz"), Some(Codec::Gzip)),
-            (fixture!("tree.afio.bz2"), Some(Codec::Bzip2)),
-            (fixture!("tree.afio.lzma"), Some(Codec::Lzma)),
-            (fixture!("tree.afio.xz"), Some(Codec::Xz)),
-        ] {
-            if let Some(p) = codec.and_then(|c| tools().missing(c)) {
-                eprintln!("skipped: {p} isn't installed");
-                continue;
-            }
-            let (all, end) = sound(set, codec);
-            let get = |name: &[u8]| {
-                let mut found = all.iter().filter(|(e, _)| e.path == rel(name));
-                let one = found
-                    .next()
-                    .unwrap_or_else(|| panic!("no {}", rel(name).show()));
-                assert!(found.next().is_none());
-                one
-            };
-            let time = |name| get(name).0.mtime;
-            assert_eq!(all.len(), 22);
-            assert!(all[0].0.path.is_root());
-            assert_eq!(get(b"a/small").1, b"hello\n");
-            assert!(get(b"a/text").1 == text.as_bytes());
-            assert_eq!(get(b"a/x.z").1, b"stored, though it ends in .z\n");
-            assert_eq!(get(b"a/y.gz").1, [b'g'; 5000]);
-            assert_eq!(get(b"a/tab\there \xff").1, b"odd\n");
-            assert_eq!(get(b"a/empty").1, b"");
-            let e = &get(b"a/setuid").0;
-            assert_eq!((e.uid, e.gid, e.mode, e.size), (1, 4, 0o4755, Some(3)));
-            let e = &get(b"a/text").0;
-            assert_eq!((e.uid, e.gid, e.mode), (1, 4, 0o644));
-            assert_eq!(e.size, codec.is_none().then_some(text.len() as u64));
-            let e = &get(b"a/dir").0;
-            assert_eq!((&e.kind, e.mode), (&Kind::Dir, 0o1777));
-            assert_eq!(get(b"a/fifo").0.kind, Kind::Fifo);
-            assert_eq!(get(b"a/sock").0.kind, Kind::Socket);
-            let link = |t: &[u8]| Kind::Symlink { target: t.to_vec() };
-            let e = &get(b"a/abs").0;
-            assert_eq!((&e.kind, e.uid), (&link(b"/nonexistent/x"), 3));
-            assert_eq!(get(b"a/up").0.kind, link(b"../../up"));
-            assert_eq!(get(b"a/s1").0.kind, link(b"same"));
-            for (one, to) in [(b"a/s2", b"a/s1"), (b"a/h2", b"a/h1"), (b"a/e2", b"a/e1")] {
-                assert_eq!(get(one).0.kind, Kind::HardLink { to: rel(to) });
-            }
-            assert_eq!(get(b"a/h1").1, b"linked");
-            assert_eq!(get(b"a/e1").0.size, Some(0));
-            let at = |sec| Time { sec, nsec: 0 };
-            assert_eq!(time(b"a/small"), at(1_580_702_706));
-            assert_eq!(time(b"a/1960"), at(-315_521_755));
-            assert_eq!(time(b"a/2050"), at(2_524_705_445));
-            let names = vec![rel(b"a/h1"), rel(b"a/h2")];
-            assert_eq!(end.split_links, [SplitLink { names, nlink: 3 }]);
-            assert!(end.notes.is_empty(), "{:?}", end.notes);
+    fn a_large_file_comes_whole_from_each_form() {
+        // autorewritten
+        let lines: Vec<_> = (1..=4000).map(|i| i.to_string()).collect();
+        let text = lines.join("\n") + "\n";
+        for (set, codec, _) in trees() {
+            let mut r = reader(set, codec);
+            find(&mut r, "a/text");
+            let mut keep = Keep::default();
+            r.data(&mut keep).unwrap();
+            assert!(keep.0 == text.as_bytes(), "{codec:?}");
         }
     }
 
     #[test]
     fn a_file_that_shrank_between_afios_two_passes_is_whole_and_said_to_have() {
-        let (all, end) = walk(fixture!("zero-tail.afio.gz"), Some(Codec::Gzip));
-        let [Got::Entry(e, data, None, true)] = &all[..] else {
-            panic!("not one changed file");
-        };
-        assert_eq!(e.path, rel(b"a/text"));
-        assert!(data.starts_with(b"1\n2\n") && data.ends_with(b"\n4000\n"));
-        assert!(end.is_ok());
+        let want = [
+            "file a/text '1\\n2\\n...18893', summed, zeros follow",
+            "end",
+        ];
+        assert_eq!(all_gz(&fixture!("zero-tail.afio.gz")), want);
     }
 
     #[test]
     fn a_file_with_the_trailers_name_does_not_end_the_set() {
-        let (all, end) = sound(fixture!("fake-trailer.afio.none"), None);
-        let names: Vec<_> = all.iter().map(|(e, _)| e.path.bytes()).collect();
-        assert_eq!(names, [b"TRAILER!!!", &b"z"[..]]);
-        assert_eq!(end, SetEnd::default());
+        let want = [
+            "file TRAILER!!! 'not the end\\n'",
+            "file z 'after\\n'",
+            "end",
+        ];
+        assert_eq!(all(&fixture!("fake-trailer.afio.none")), want);
+    }
+
+    #[test]
+    fn mode_0_without_the_trailers_name_does_not_end_the_set() {
+        assert_eq!(
+            told(&[small(&Header { mode: 0, ..FILE }, "TRAILER!!", b"")]),
+            ["skipped TRAILER!!: Unsupported: a member of an unknown type (0)"]
+        );
+    }
+
+    /// Where each member of SET starts, where its data do and where they
+    /// end.  The last one is the trailer.
+    fn places(set: &[u8]) -> Vec<[usize; 3]> {
+        // autorewritten
+        let mut places = Vec::new();
+        let mut start = 0;
+        loop {
+            let len = header_len(&set[start..start + 6]).unwrap();
+            let h = header(&set[start..start + usize::try_from(len).unwrap()]).unwrap();
+            let data = start + usize::try_from(h.len + h.name).unwrap();
+            let end = data + usize::try_from(h.size).unwrap();
+            places.push([start, data, end]);
+            if h.mode == 0 {
+                return places;
+            }
+            start = end;
+        }
     }
 
     #[test]
     fn a_set_cut_anywhere_gives_what_came_before_and_says_where_it_ends() {
+        // autorewritten
         for (set, codec) in [
             (fixture!("tree.afio.gz"), Some(Codec::Gzip)),
             (fixture!("fake-trailer.afio.none"), None),
         ] {
-            let mut whole = Vec::new();
-            for g in walk(set.clone(), codec).0 {
-                if let Got::Entry(e, data, ..) = g {
-                    whole.push((e, data));
+            let whole = rest(reader(set.clone(), codec));
+            let places = places(&set);
+            for (i, &[start, data, end]) in places.iter().enumerate() {
+                // What it gives from this member on, if it is cut at N.
+                let cut = |n: usize| {
+                    let mut got = rest(reader(set[..n].to_vec(), codec));
+                    assert_eq!(got[..i], whole[..i], "cut at {n}");
+                    got.split_off(i)
+                };
+                assert_eq!(cut(start), [format!("damage at {start}: {NO_TRAILER}")]);
+                for n in start + 1..data {
+                    let want = format!("damage at {start}: the set ends within a header");
+                    assert_eq!(cut(n), [want]);
                 }
-            }
-            // After the trailer only its padding can be cut.
-            let end = set.windows(10).rposition(|w| w == TRAILER).unwrap() + 11;
-            for n in 0..set.len() {
-                // Not every length of the padding and of the largest file.
-                if n % 61 != 0 && (n > end || (4000..end - 200).contains(&n)) {
-                    continue;
-                }
-                let (all, got) = walk(set[..n].to_vec(), codec);
-                if n >= end {
-                    assert_eq!(all.len(), whole.len());
-                    let short = |t: &String| t.contains("shorter than afio made it");
-                    assert!(got.unwrap().notes.iter().any(short), "{n}");
-                    continue;
-                }
-                assert!(got.unwrap_err().offset <= n as u64, "{n}");
-                for (i, (g, w)) in all.iter().zip(&whole).enumerate() {
-                    match g {
-                        Got::Entry(e, data, None, _) => assert!(*e == w.0 && *data == w.1),
-                        // Only the last can have been cut.
-                        Got::Entry(e, data, Some(DataError::Bad(_)), _) => {
-                            assert!(*e == w.0 && w.1.starts_with(data));
-                            assert_eq!(i, all.len() - 1);
-                        }
-                        Got::Skipped(_, code, _) => {
-                            assert_eq!((*code, i), (Code::DataDamaged, all.len() - 1));
-                        }
-                        Got::Entry(..) => panic!("{n}"),
+                // Not every length of the large file and the padding.
+                for n in (data..end).step_by(1 + (end - data) / 50) {
+                    let got = cut(n);
+                    if i + 1 < places.len() {
+                        assert_ne!(got[0], whole[i], "cut at {n}");
+                        assert_eq!(got[1..], [format!("damage at {n}: {NO_TRAILER}")]);
+                    } else {
+                        let mut want = whole[i..].to_vec();
+                        want.insert(want.len() - 1, SHORTER.into());
+                        assert_eq!(got, want);
                     }
                 }
             }
@@ -992,475 +1175,1121 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn no_flipped_bit_makes_it_panic_or_go_astray() {
+    fn a_flipped_bit_costs_nothing_before_it_and_in_data_nothing_after_it() {
+        // autorewritten
         let set = fixture!("tree.afio.gz");
-        for i in (0..set.len()).step_by(5) {
-            let mut s = set.clone();
-            s[i] ^= 1 << (i % 8);
-            let (all, _) = walk(s, Some(Codec::Gzip));
-            assert!(all.len() <= 25);
+        let whole = all_gz(&set);
+        let mut places = places(&set);
+        // Its padding is another test's.
+        let [trailer, name_end, _] = places.pop().unwrap();
+        let flipped = |at: usize| {
+            let mut set = set.clone();
+            set[at] ^= 1 << (at % 8);
+            all_gz(&set)
+        };
+        for (i, &[start, data, end]) in places.iter().enumerate() {
+            for at in (start..data).step_by(5) {
+                assert_eq!(flipped(at)[..i], whole[..i], "a flip at {at}");
+            }
+            for at in (data..end).step_by(1 + (end - data) / 50) {
+                let got = flipped(at);
+                assert_eq!(got[..i], whole[..i], "a flip at {at}");
+                // The next one can be a link to it.
+                assert_eq!(got[i + 2..], whole[i + 2..], "a flip at {at}");
+            }
+        }
+        for at in trailer..name_end {
+            let got = flipped(at);
+            assert_eq!(got[..places.len()], whole[..places.len()], "{at}");
+        }
+    }
+
+    /// A medium that gives a byte at a time, is interrupted before each, and
+    /// can't be read at BAD.
+    struct Worn {
+        bytes: Vec<u8>,
+        bad: u64,
+        interrupted: AtomicBool,
+    }
+
+    impl Source for Worn {
+        fn read_at(&self, buf: &mut [u8], pos: u64) -> io::Result<usize> {
+            if !self.interrupted.fetch_xor(true, Ordering::Relaxed) {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            if pos == self.bad {
+                return Err(io::Error::other("a bad place"));
+            }
+            self.bytes.read_at(&mut buf[..1], pos)
+        }
+        fn size(&self) -> u64 {
+            self.bytes.size()
+        }
+    }
+
+    fn worn(bytes: Vec<u8>, bad: u64) -> Worn {
+        let interrupted = AtomicBool::new(false);
+        Worn {
+            bytes,
+            bad,
+            interrupted,
         }
     }
 
     #[test]
-    fn every_kind_of_header_is_read_and_the_others_are_named() {
-        let set = [
-            old([1, 2, 0o100_644, 3, 4, 1, 1, 5], b"small", b"s"),
-            b"070717000001000000000021006440000030000040000010000010000000000500000600000000001"
-                .iter()
-                .chain(b"inode\0i")
-                .copied()
-                .collect(),
-            large(
-                0o100_600,
-                [100_000, u32::MAX, 1, 1],
-                -5,
-                b"large",
-                b"more",
-                b"l",
-            ),
-        ];
-        let (all, _) = sound([&set.concat()[..], &trailer(9)].concat(), None);
-        let of = |i: usize| {
-            let e = &all[i].0;
-            (
-                e.path.bytes(),
-                e.mode,
-                e.uid,
-                e.gid,
-                e.mtime.sec,
-                &all[i].1[..],
-            )
-        };
-        assert_eq!(of(0), (&b"small"[..], 0o644, 3, 4, 5, &b"s"[..]));
-        assert_eq!(of(1), (&b"inode"[..], 0o644, 3, 4, 5, &b"i"[..]));
-        assert_eq!(
-            of(2),
-            (&b"large"[..], 0o600, 100_000, u32::MAX, -5, &b"l"[..])
-        );
+    fn a_medium_that_reads_slowly_gives_the_same() {
+        let set = fixture!("tree.afio.gz");
+        let slow = reader(worn(set.clone(), u64::MAX), Some(Codec::Gzip));
+        assert_eq!(rest(slow), all_gz(&set));
+    }
+
+    #[test]
+    fn a_bad_place_costs_what_is_there() {
+        // autorewritten
+        // They start at 0, 81 and 161, and their data at 78, 159 and 248.
+        let (file, link) = (small(&FILE, "f", b"one"), small(&SYMLINK, "l", b"to"));
+        let set = [file, link, trailer(3)].concat();
+        let bad = |place| rest(reader(worn(set.clone(), place), None));
+        let (file, link) = ("file f 'one'", "symlink l -> to");
+        for place in [0, 5, 6, 75, 76, 77] {
+            assert_eq!(bad(place), ["damage at 0: can't be read: a bad place"]);
+        }
+        assert_eq!(bad(79), ["file f 'o', but a bad place", link, "end"]);
+        assert_eq!(bad(81), [file, "damage at 81: can't be read: a bad place"]);
+        let no_target = "skipped l: DataDamaged: a symbolic link's target can't be read";
+        assert_eq!(bad(160), [file, no_target, "end"]);
+        let after = "damage at 161: can't be read after its trailer: a bad place";
+        assert_eq!(bad(249), [file, link, after]);
+    }
+
+    #[test]
+    fn only_zeros_can_follow_the_trailer_without_a_note() {
+        // autorewritten
+        let mut set = [trailer(50), vec![0; 200_000]].concat();
+        assert_eq!(all(&set), ["end"]);
+        // Its header and name have 87 bytes.
+        for at in [87, 87 + 65_535, 87 + 65_536, set.len() - 1] {
+            set[at] = 1;
+            assert_eq!(all(&set), [MORE, "end"]);
+            set[at] = 0;
+        }
+        let second = [trailer(0), plain(b"second", b"")].concat();
+        assert_eq!(all(&second), [MORE, "end"]);
+    }
+
+    #[test]
+    fn a_trailer_can_have_a_large_header() {
+        let end = large(&Header { mode: 0, ..FILE }, "TRAILER!!!", "more", b"\0\0");
+        assert_eq!(all(&end), ["end"]);
+    }
+
+    #[test]
+    fn a_trailer_with_an_impossible_size_still_ends_the_set() {
+        let mut end = large(&Header { mode: 0, ..FILE }, "TRAILER!!!", "", b"");
+        end[99..115].copy_from_slice(b"FFFFFFFFFFFFFFFF");
+        assert_eq!(all(&end), [SHORTER, "end"]);
+    }
+
+    #[test]
+    fn a_header_of_another_kind_is_damage() {
+        // autorewritten
+        let newc = "a cpio header of the \"newc\" kind";
+        let binary = "a cpio header of the old binary kind";
         for (start, what) in [
-            (&b"070701"[..], "newc"),
-            (b"070702", "newc"),
-            (b"\xc7\x71\0\0\0\0", "binary"),
-            (b"\x71\xc7\0\0\0\0", "binary"),
+            (&b"070701"[..], newc),
+            (b"070702", newc),
+            (b"\xc7\x71\0\0\0\0", binary),
+            (b"\x71\xc7\0\0\0\0", binary),
+            (b"070708", "not an afio header"),
             (b"\x1f\x8b\x08\0\0\0", "not an afio header"),
         ] {
-            let e = file(&[plain(b"a", b""), start.to_vec()], None)
-                .1
-                .unwrap_err();
-            assert!(e.text.contains(what), "{}", e.text);
-            assert_eq!(e.offset, 78);
+            let set = [&plain(b"a", b"")[..], start].concat();
+            assert_eq!(all(&set), ["file a ''", &format!("damage at 78: {what}")]);
         }
     }
 
     #[test]
-    fn a_header_that_afio_never_writes_is_damage() {
-        let good = plain(b"name", b"data");
-        for (at, with) in [
-            (6, " "),
-            (12, "+"),
-            (18, "8"),
-            (64, "-"),
-            (18, "7777"),
-            (70, "x"),
+    fn a_damaged_header_says_what_is_wrong_and_where() {
+        let mut set = [plain(b"a", b""), plain(b"b", b"")].concat();
+        set[78 + 20] = b'x';
+        let what = "damage at 78: a header with something else in a number's place";
+        assert_eq!(all(&set), ["file a ''", what]);
+    }
+
+    #[test]
+    fn a_names_length_is_checked() {
+        // autorewritten
+        for (len, what) in [
+            ("0000", "a header with a name of 0 bytes"),
+            ("0003", "a header whose name has no end"),
+            ("0006", "a header whose name has no end"),
+            ("1000", "the set ends within a header"),
+            ("1001", "a header with a name of 4097 bytes"),
+            ("FFFF", "a header with a name of 65535 bytes"),
         ] {
-            let mut s = good.clone();
-            s[at..at + with.len()].copy_from_slice(with.as_bytes());
-            // A mode of 0777_7xx is over 16 bits.
-            assert!(walk(s, None).1.is_err(), "{at} {with}");
-        }
-        let good = large(0o100_600, [0, 0, 1, 1], 0, b"name", b"", b"data");
-        for at in [30, 85, 98, 115] {
-            let mut s = good.clone();
-            s[at] = b'x';
-            let e = walk(s, None).1.unwrap_err();
-            assert!(e.text.contains("letters"), "{}", e.text);
+            let mut set = large(&FILE, "name", "", b"data");
+            set[86..90].copy_from_slice(len.as_bytes());
+            assert_eq!(all(&set), [format!("damage at 0: {what}")]);
         }
     }
 
     #[test]
-    fn hostile_lengths_are_damage_and_take_no_memory() {
-        // A name of 0 and of more than Linux has, and one without a NUL.
-        for (name, what) in [
-            ("0000", "0 bytes"),
-            ("FFFF", "65535 bytes"),
-            ("0003", "no end"),
-        ] {
-            let mut s = large(0o100_600, [0, 0, 1, 1], 0, b"name", b"", b"data");
-            s[86..90].copy_from_slice(name.as_bytes());
-            let e = walk(s, None).1.unwrap_err();
-            assert!(e.text.contains(what), "{}", e.text);
+    fn the_longest_name_has_4095_bytes() {
+        assert_eq!(NAME_MAX, 4096);
+        let name = "abc/".repeat(1023) + "abc";
+        assert_eq!(told(&[small(&FILE, &name, b"")]), ["file abc/...4095 ''"]);
+    }
+
+    #[test]
+    fn a_size_past_the_sets_end_costs_the_file_and_the_rest() {
+        // autorewritten
+        // 121 bytes come before the data.
+        for size in [5, 1 << 44, u64::MAX - 121] {
+            let want = [
+                format!("file name 'data', but the set ends after 4 of its {size} bytes"),
+                format!("damage at 125: {NO_TRAILER}"),
+            ];
+            assert_eq!(all(&of_size(&FILE, size)), want);
         }
-        for size in ["FFFFFFFFFFFFFFFF", "7FFFFFFFFFFFFFFF", "0000100000000000"] {
-            for mode in ["m100600", "m040700", "m120777"] {
-                let mut s = large(0o100_600, [0, 0, 1, 1], 0, b"name", b"", b"data");
-                s[99..115].copy_from_slice(size.as_bytes());
-                s[30..37].copy_from_slice(mode.as_bytes());
-                let (all, end) = walk(s, None);
-                assert!(end.is_err());
-                if let Some(Got::Entry(e, data, bad, _)) = all.first() {
-                    if e.kind == Kind::File {
-                        assert!(data == b"data" && bad.is_some());
-                    }
-                }
+        for size in [u64::MAX - 120, u64::MAX] {
+            let want = ["damage at 0: a header with an impossible size"];
+            assert_eq!(all(&of_size(&FILE, size)), want);
+        }
+    }
+
+    #[test]
+    fn the_readers_place_is_after_the_last_members_data_but_within_the_set() {
+        // autorewritten
+        let set = [plain(b"a", b"one"), plain(b"b", b""), trailer(5)].concat();
+        let places = |set: &[u8]| {
+            let mut r = reader(set.to_vec(), None);
+            let mut places = vec![r.offset()];
+            for _ in 0..3 {
+                let _ = r.step();
+                places.push(r.offset());
             }
+            places
+        };
+        assert_eq!(places(&set), [0, 81, 159, 251]);
+        assert_eq!(places(&set[..80]), [0, 80, 80, 80]);
+        assert_eq!(places(&set[..100]), [0, 81, 81, 81]);
+    }
+
+    #[test]
+    fn after_the_end_there_is_only_damage() {
+        let mut r = reader([small(&LINKED, "a", b""), trailer(0)].concat(), None);
+        assert_eq!(next(&mut r).0, ["file#0 a ''"]);
+        assert_eq!(next(&mut r).0, ["split a of 2", "end"]);
+        for _ in 0..2 {
+            let want = format!("damage at 165: {NO_TRAILER}");
+            assert_eq!(next(&mut r).0, [want]);
         }
     }
 
     #[test]
-    fn only_a_set_named_for_a_compressor_has_compressed_files() {
-        let packed = crate::gzip::tests::pack(b"plain");
-        let flagged = old([1, 2, 0o100_644, 0, 0, 1, 0, 0], b"f.z", &packed);
-        let set = [flagged, plain(b"g.z", &packed), trailer(0)].concat();
-        let (all, _) = sound(set.clone(), Some(Codec::Gzip));
-        assert_eq!(
-            (all[0].0.path.bytes(), &all[0].1[..]),
-            (&b"f"[..], &b"plain"[..])
-        );
-        assert_eq!(
-            (all[1].0.path.bytes(), &all[1].1[..]),
-            (&b"g.z"[..], &packed[..])
-        );
-        let (all, _) = sound(set, None);
-        assert_eq!(
-            (all[0].0.path.bytes(), &all[0].1[..]),
-            (&b"f.z"[..], &packed[..])
-        );
-    }
-
-    #[test]
-    fn a_damaged_compressed_file_costs_only_itself() {
-        let packed = |name: &[u8], data: &[u8]| old([1, 2, 0o100_644, 0, 0, 1, 0, 0], name, data);
-        let mut wrong = crate::gzip::tests::pack(b"plain");
-        let n = wrong.len();
-        wrong[n - 6] ^= 1;
-        let set = [
-            packed(b"crc.z", &wrong),
-            packed(b"cut.z", &wrong[..18]),
-            packed(b"not.z", b"no such thing"),
-            packed(b"dir/.z", &wrong),
-            plain(b"next", b"n"),
-            trailer(0),
-        ];
-        let (all, end) = file(&set, Some(Codec::Gzip));
-        for (g, want) in all.iter().zip([&b"plain"[..], b"pla", b""]) {
-            let Got::Entry(e, data, Some(DataError::Bad(_)), _) = g else {
-                panic!("not damaged");
-            };
-            assert_eq!(data, want, "{}", e.path.show());
+    fn after_damage_the_same_damage_comes_again() {
+        let mut r = reader(b"nothing of afio's".to_vec(), None);
+        for _ in 0..2 {
+            assert_eq!(next(&mut r).0, ["damage at 0: not an afio header"]);
         }
-        assert!(matches!(&all[3], Got::Skipped(_, Code::BadName, _)));
-        assert!(matches!(&all[4], Got::Entry(_, d, None, _) if d == b"n"));
-        assert!(end.is_ok());
+    }
+
+    // ---- A file's data ----
+
+    fn nothing_left() -> Result<DataEnd, DataError> {
+        Err(DataError::Bad("no data left to read".into()))
     }
 
     #[test]
-    fn a_device_has_its_number_whichever_way_afio_stored_it() {
-        let dev = |fields| {
-            sound([old(fields, b"d", b""), trailer(0)].concat(), None)
-                .0
-                .remove(0)
-                .0
-        };
-        let numbers = |major, minor| Kind::Block { major, minor };
-        // /dev/vda1, 254:1, and /dev/nvme0n1p1, 259:1.
-        assert_eq!(
-            dev([5, 7, 0o060_660, 0, 6, 1, 254 << 8 | 1, 0]).kind,
-            numbers(254, 1)
-        );
-        assert_eq!(
-            dev([1, 0o1401, 0o060_660, 0, 6, 1, 0, 0]).kind,
-            numbers(259, 1)
-        );
-        // A minor over 255, and overlayfs's whiteout.
-        let r = 0x0010_0801;
-        assert_eq!(
-            dev([r >> 16, r & 0xffff, 0o060_660, 0, 0, 1, 0, 0]).kind,
-            numbers(8, 0x101)
-        );
-        let whiteout = Kind::Char { major: 0, minor: 0 };
-        assert_eq!(dev([0, 0, 0o020_000, 0, 0, 1, 0, 0]).kind, whiteout);
+    fn data_are_given_once_and_only_after_a_member_that_has_some() {
+        // autorewritten
+        let mode = 0o010_644;
+        let fifo = small(&Header { mode, ..FILE }, "p", b"");
+        let set = [plain(b"a", b"one"), fifo, plain(b"b", b"two"), trailer(0)];
+        let mut r = reader(set.concat(), None);
+        let sink = &mut NullSink::default();
+        assert_eq!(r.data(sink), nothing_left());
+        assert!(r.step().is_ok());
+        assert_eq!(r.data(sink).unwrap().bytes, 3);
+        assert_eq!(r.data(sink), nothing_left());
+        assert!(r.step().is_ok());
+        assert_eq!(r.data(sink), nothing_left());
+        // The trailer takes away what wasn't asked for.
+        assert!(r.step().is_ok() && r.step().is_ok());
+        assert_eq!(r.data(sink), nothing_left());
     }
 
     #[test]
-    fn a_link_is_one_only_to_an_earlier_name_with_all_the_same_marks() {
-        let h = |mode, nlink, mtime| [1, 9, mode, 0, 0, nlink, 1, mtime];
-        let f = 0o100_644;
-        let set = [
-            old(h(f, 2, 5), b"one", b"1"),
-            // The same inode number means nothing without more than one link,
-            old(h(f, 1, 5), b"lone", b""),
-            // nor with another time or mode, nor for a directory.
-            old(h(f, 2, 6), b"later", b""),
-            old(h(0o100_600, 2, 5), b"mode", b""),
-            old(h(0o040_755, 2, 5), b"dir", b""),
-            old(h(f, 2, 5), b"link", b""),
-            trailer(0),
-        ];
-        let (all, end) = sound(set.concat(), None);
-        let links: Vec<_> = all
-            .iter()
-            .filter(|(e, _)| matches!(e.kind, Kind::HardLink { .. }))
-            .map(|(e, _)| (e.path.bytes(), e.kind.clone()))
-            .collect();
-        assert_eq!(links, [(&b"link"[..], Kind::HardLink { to: rel(b"one") })]);
-        let split: Vec<_> = end.split_links.iter().map(|s| s.names[0].bytes()).collect();
-        assert_eq!(split, [&b"later"[..], b"mode"]);
-    }
-
-    /// The names a set gives, and the link's first name or what became of it.
-    fn links(set: &[Vec<u8>]) -> Vec<(String, Result<Option<String>, String>)> {
-        let name = |n: &[u8]| String::from_utf8(n.to_vec()).unwrap();
-        let (all, end) = file(set, None);
-        assert!(end.is_ok());
-        let one = |g: Got| match g {
-            Got::Skipped(n, code, text) => {
-                assert_eq!(code, Code::LinkTarget);
-                (name(&n), Err(text))
-            }
-            Got::Entry(e, ..) => {
-                let to = match e.kind {
-                    Kind::HardLink { to } => Some(name(to.bytes())),
-                    _ => None,
-                };
-                (name(e.path.bytes()), Ok(to))
-            }
-        };
-        all.into_iter().map(one).collect()
-    }
-
-    /// An afio before 2.4.8 cut inode numbers to 16 bits, and two files can
-    /// have the same one then.
-    #[test]
-    fn a_link_that_could_be_to_two_files_is_told_by_its_owner_or_not_made() {
-        let h = |mode, uid| [1, 7, mode, uid, 0, 2, 1, 5];
-        let f = 0o100_644;
-        let to = |n: &str, to: &str| (n.to_string(), Ok(Some(to.to_string())));
-        let own = |n: &str| (n.to_string(), Ok(None));
-        let set = [
-            old(h(f, 1000), b"a", b"AAAA"),
-            old(h(f, 0), b"b", b"BBBB"),
-            old(h(f, 1000), b"a2", b""),
-            old(h(f, 0), b"b2", b""),
-            trailer(0),
-        ];
-        let want = [own("a"), own("b"), to("a2", "a"), to("b2", "b")];
-        assert_eq!(links(&set), want);
-
-        // The same owner too, or one that neither has.
-        let set = [
-            old(h(f, 0), b"a", b"AAAA"),
-            old(h(f, 0), b"b", b"BBBB"),
-            old(h(f, 0), b"a2", b""),
-            old(h(f, 9), b"c", b""),
-            // Nothing can be missing from these.
-            old(h(0o010_644, 0), b"p", b""),
-            old(h(0o010_644, 9), b"q", b""),
-            old(h(0o010_644, 9), b"q2", b""),
-            old(h(0o100_600, 0), b"e", b""),
-            old(h(0o100_600, 9), b"e2", b""),
-            trailer(0),
-        ];
-        let mut got = links(&set);
-        assert!(got.remove(3).1.unwrap_err().contains("another owner"));
-        assert!(got.remove(2).1.unwrap_err().contains("several"));
-        let alone = ["a", "b", "p", "q", "e", "e2"].map(own);
-        assert_eq!(got[..4], alone[..4]);
-        assert_eq!(got[4], to("q2", "q"));
-        assert_eq!(got[5..], alone[4..]);
-    }
-
-    /// A file in a snapshot of btrfs has the number of the file it is a snapshot of, its
-    /// owner, link count and times, and another device.
-    #[test]
-    fn a_snapshots_files_are_no_links_to_those_it_is_of() {
-        let h = |dev| [dev, 300, 0o100_644, 0, 0, 2, 1, 5];
-        let set = [
-            old(h(0x2d), b"usr/a", b"data"),
-            old(h(0x2d), b"usr/b", b""),
-            old(h(0x31), b"snap/usr/a", b"data"),
-            old(h(0x31), b"snap/usr/b", b""),
-            trailer(0),
-        ];
-        let (all, end) = sound(set.concat(), None);
-        let kinds: Vec<_> = all.iter().map(|m| m.0.kind.clone()).collect();
-        let to = |n: &[u8]| Kind::HardLink { to: rel(n) };
-        let want = [Kind::File, to(b"usr/a"), Kind::File, to(b"snap/usr/a")];
-        assert_eq!(kinds, want);
-        assert!(end.split_links.is_empty());
+    fn data_nobody_asks_for_are_not_read() {
+        let set = [plain(b"a", b"one"), plain(b"b", b"two"), trailer(0)];
+        // Within the first one's data.
+        let mut r = reader(worn(set.concat(), 79), None);
+        assert!(r.step().is_ok());
+        assert_eq!(rest(r), ["file b 'two'", "end"]);
     }
 
     #[test]
-    fn a_link_count_of_65536_is_0_in_the_header() {
-        let h = |nlink| [1, 7, 0o100_644, 0, 0, nlink, 1, 5];
-        let set = [old(h(0), b"a", b"data"), old(h(0), b"b", b""), trailer(0)].concat();
-        let (all, end) = sound(set, None);
-        assert_eq!(all[1].0.kind, Kind::HardLink { to: rel(b"a") });
-        let names = vec![rel(b"a"), rel(b"b")];
-        let nlink = 65536;
-        assert_eq!(end.split_links, [SplitLink { names, nlink }]);
-    }
-
-    #[test]
-    fn a_links_two_headers_can_be_of_different_kinds() {
-        // Only 070727 has the device's upper bits: 259:1 here.
-        let first = {
-            let mut l = large(0o100_644, [0, 0, 2, 1], 7, b"first", b"", b"x");
-            l[14..30].copy_from_slice(b"0000000000000009");
-            l
-        };
-        let second = old([0x0301, 9, 0o100_644, 0, 0, 2, 1, 7], b"second", b"");
-        let (all, end) = sound([first, second, trailer(0)].concat(), None);
-        assert_eq!(all[1].0.kind, Kind::HardLink { to: rel(b"first") });
-        assert!(end.split_links.is_empty());
-    }
-
-    #[test]
-    fn what_gives_no_file_is_said_and_so_are_the_links_to_it() {
-        let h = |mode, ino, nlink| [1, ino, mode, 0, 0, nlink, 1, 5];
-        let set = [
-            old(h(0o100_644, 1, 3), b"../out", b"data"),
-            old(h(0o100_644, 1, 3), b"in", b""),
-            old(h(0o100_644, 1, 3), b"a/../../b", b""),
-            old(
-                [1, 1, 0o100_644, 0, 0, 1, 2, 5],
-                b"CONTROL_FILE/x",
-                b"rm -rf",
-            ),
-            old(h(0o120_777, 4, 2), b"no-target", b""),
-            old(h(0o120_777, 5, 1), b"nul", b"a\0b"),
-            old(h(0o120_777, 6, 1), b"long", &[b'x'; 4096]),
-            old(h(0o150_000, 7, 1), b"what", b"skipped"),
-            old(h(0o100_644, 8, 1), b"after", b"a"),
-            trailer(0),
-        ];
-        let (all, end) = file(&set, None);
-        let codes: Vec<_> = all
-            .iter()
-            .map(|g| match g {
-                Got::Skipped(name, code, _) => (&name[..], Some(*code)),
-                Got::Entry(e, ..) => (e.path.bytes(), None),
-            })
-            .collect();
-        assert_eq!(
-            codes,
-            [
-                (&b"../out"[..], Some(Code::BadName)),
-                (b"in", Some(Code::LinkTarget)),
-                (b"a/../../b", Some(Code::BadName)),
-                (b"CONTROL_FILE/x", Some(Code::Unsupported)),
-                (b"no-target", Some(Code::DataDamaged)),
-                (b"nul", Some(Code::DataDamaged)),
-                (b"long", Some(Code::DataDamaged)),
-                (b"what", Some(Code::Unsupported)),
-                (b"after", None),
-            ]
-        );
-        assert!(end.unwrap().split_links.is_empty());
-    }
-
-    #[test]
-    fn a_target_afio_may_have_cut_is_reported_and_the_link_still_made() {
-        let link =
-            |ino, name: &[u8], n| old([1, ino, 0o120_777, 0, 0, 2, 0, 0], name, &vec![b'x'; n]);
-        let set = [
-            link(1, b"whole", 1022),
-            link(1, b"whole2", 0),
-            link(2, b"cut", 1023),
-            link(2, b"cut2", 0),
-            trailer(0),
-        ];
-        let (all, end) = file(&set, None);
-        let got: Vec<_> = all
-            .iter()
-            .map(|g| match g {
-                Got::Skipped(name, code, _) => (&name[..], Some(*code)),
-                Got::Entry(e, ..) => (e.path.bytes(), None),
-            })
-            .collect();
-        let bad = Some(Code::DataDamaged);
-        let want: [(&[u8], _); 6] = [
-            (b"whole", None),
-            (b"whole2", None),
-            (b"cut", bad),
-            (b"cut", None),
-            (b"cut2", bad),
-            (b"cut2", None),
-        ];
-        assert_eq!(got, want);
-        assert!(end.unwrap().notes.is_empty());
-    }
-
-    #[test]
-    fn what_follows_the_end_is_noted() {
-        let mut set = [plain(b"a", b""), trailer(50)].concat();
-        assert!(sound(set.clone(), None).1.notes.is_empty());
-        set.extend(plain(b"second archive", b""));
-        let (all, end) = sound(set, None);
-        assert_eq!((all.len(), end.notes.len()), (1, 1));
-        assert!(end.notes[0].contains("follow"));
-    }
-
-    #[test]
-    fn data_without_a_checksum_are_told_from_the_rest() {
-        let packed = crate::gzip::tests::pack(b"plain");
-        let set = [
-            old([1, 2, 0o100_644, 0, 0, 1, 0, 0], b"f.z", &packed),
-            plain(b"stored", b"s"),
-            plain(b"empty", b""),
-            trailer(0),
-        ];
-        let mut r = Reader::new(Arc::new(set.concat()), Some(Codec::Gzip), tools());
-        let mut next = || {
-            assert!(matches!(r.step(), Ok(Step::Entry(_))));
-            r.data(&mut NullSink::default()).unwrap().unsummed
-        };
-        assert_eq!([next(), next(), next()], [false, true, false]);
-    }
-
-    #[test]
-    fn data_can_be_left_or_fail_and_the_next_member_still_comes() {
+    fn a_sink_that_fails_says_how_and_the_next_member_still_comes() {
+        // autorewritten
         struct Full(SinkError);
         impl DataSink for Full {
             fn data(&mut self, _: &[u8]) -> Result<(), SinkError> {
                 Err(self.0.clone())
             }
             fn hole(&mut self, _: u64) -> Result<(), SinkError> {
-                Ok(())
+                unreachable!("afio has no holes")
             }
         }
-        let set = [
-            plain(b"a", b"1"),
-            plain(b"b", b"2"),
-            plain(b"c", b"3"),
-            trailer(0),
-        ]
-        .concat();
-        let mut r = Reader::new(Arc::new(set), None, Tools::default());
-        assert!(r.data(&mut NullSink::default()).is_err());
-        assert!(matches!(r.step(), Ok(Step::Entry(_))));
-        assert!(matches!(r.step(), Ok(Step::Entry(_))));
         for e in [SinkError::File("f".into()), SinkError::Stop("s".into())] {
-            let got = r.data(&mut Full(e.clone()));
-            // Once only: the second time there is nothing left.
-            assert!(got == Err(DataError::Sink(e)) || matches!(got, Err(DataError::Bad(_))));
+            for a in [plain(b"a", b"1"), small(&FILE, "a.z", &pack(b"1"))] {
+                let set = [a, plain(b"b", b"2"), trailer(0)].concat();
+                let mut r = reader(set, Some(Codec::Gzip));
+                assert!(r.step().is_ok());
+                let mut full = Full(e.clone());
+                assert_eq!(r.data(&mut full), Err(DataError::Sink(e.clone())));
+                assert_eq!(r.data(&mut full), nothing_left());
+                assert_eq!(rest(r), ["file b '2'", "end"]);
+            }
         }
-        assert!(matches!(r.step(), Ok(Step::Entry(e)) if e.path == rel(b"c")));
     }
 
     #[test]
-    fn an_old_afios_time_before_1970_is_negative() {
-        let t = |t| {
-            sound(
-                [old([1, 1, 0o100_644, 0, 0, 1, 1, t], b"f", b""), trailer(0)].concat(),
-                None,
-            )
-            .0[0]
-                .0
-                .mtime
-                .sec
+    fn stored_data_have_no_checksum_and_an_empty_file_needs_none() {
+        // autorewritten
+        for (data, unsummed) in [(&b"some"[..], true), (b"", false)] {
+            let mut r = reader(plain(b"f", data), None);
+            assert!(r.step().is_ok());
+            let end = DataEnd {
+                bytes: data.len() as u64,
+                zero_tail: false,
+                unsummed,
+            };
+            assert_eq!(r.data(&mut NullSink::default()), Ok(end));
+        }
+    }
+
+    #[test]
+    fn a_damaged_compressed_file_costs_only_itself() {
+        // autorewritten
+        let good = pack(b"plain");
+        let mut wrong = good.clone();
+        wrong[good.len() - 6] ^= 1;
+        assert_eq!(
+            told_gz(&[
+                small(&FILE, "crc.z", &wrong),
+                small(&FILE, "cut.z", &good[..18]),
+                small(&FILE, "not.z", b"?"),
+                small(&FILE, "good.z", &good),
+            ]),
+            [
+                "file crc 'plain', but damaged gzip data (its CRC is wrong)",
+                "file cut 'pla', but the compressed data end too soon",
+                "file not '', but it should be compressed, and doesn't start like that",
+                "file good 'plain', summed",
+            ]
+        );
+    }
+
+    // ---- A member ----
+
+    const DOTS: &str = "BadName: a name with a \"..\" component";
+
+    #[test]
+    fn an_entry_has_all_that_its_header_says() {
+        // autorewritten
+        let h = Header {
+            mode: 0o106_751,
+            uid: 100_000,
+            gid: u32::MAX,
+            nlink: 3,
+            mtime: -5,
+            ..FILE
         };
-        assert_eq!(t(u32::MAX), -1);
-        assert_eq!(t(0x7fff_ffff), 0x7fff_ffff);
+        let want = Entry {
+            path: RelPath::clean(b"dir/f").unwrap(),
+            kind: Kind::File,
+            file: Some(0),
+            has_data: false,
+            uid: 100_000,
+            gid: u32::MAX,
+            mode: 0o6751,
+            mtime: Time { sec: -5, nsec: 0 },
+            atime: None,
+            xattrs: Vec::new(),
+            acl_access: Vec::new(),
+            acl_default: Vec::new(),
+            size: Some(4),
+        };
+        assert_eq!(first(large(&h, "/dir//f", "", b"data"), None), want);
+    }
+
+    #[test]
+    fn what_follows_a_large_headers_name_is_not_data() {
+        let two = [
+            large(&FILE, "a", "more", b"one"),
+            large(&FILE, "b", "", b""),
+        ];
+        assert_eq!(told(&two), ["file a 'one'", "file b ''"]);
+    }
+
+    #[test]
+    fn only_a_file_that_is_not_compressed_has_a_size() {
+        let size = |h, name, data: &[u8]| first(small(h, name, data), Some(Codec::Gzip)).size;
+        assert_eq!(size(&FILE, "f", b"data"), Some(4));
+        assert_eq!(size(&FILE, "f", b""), Some(0));
+        assert_eq!(size(&FILE, "f.z", &pack(b"data")), None);
+        assert_eq!(size(&SYMLINK, "l", b"to"), None);
+    }
+
+    #[test]
+    fn a_member_is_of_the_kind_its_mode_says() {
+        // autorewritten
+        for (mode, data, want) in [
+            (0o100_000, "data", "file x 'data'"),
+            (0o040_000, "", "dir x"),
+            (0o120_000, "to", "symlink x -> to"),
+            (0o010_000, "", "fifo x"),
+            (0o140_000, "", "socket x"),
+            // FILE's device and inode number make the number.
+            (0o020_000, "", "char x 256:2"),
+            (0o060_000, "", "block x 256:2"),
+        ] {
+            let member = small(&Header { mode, ..FILE }, "x", data.as_bytes());
+            assert_eq!(told(&[member]), [want]);
+        }
+    }
+
+    #[test]
+    fn a_member_of_an_unknown_type_is_passed_over() {
+        // autorewritten
+        for (mode, kind) in [
+            (0o000_777, "0"),
+            (0o030_777, "30000"),
+            (0o110_777, "110000"),
+            (0o150_777, "150000"),
+            (0o170_777, "170000"),
+        ] {
+            let member = small(&Header { mode, ..FILE }, "x", b"data");
+            let why = format!("skipped x: Unsupported: a member of an unknown type ({kind})");
+            assert_eq!(told(&[member, plain(b"f", b"")]), [&why, "file f ''"]);
+        }
+    }
+
+    #[test]
+    fn a_device_has_its_number_from_its_own_field_or_else_from_dev_and_ino() {
+        // autorewritten
+        for (dev, ino, rdev, want) in [
+            // /dev/vda1.
+            (5, 7, 0xfe01, "254:1"),
+            // /dev/nvme0n1p1: too much for a small header's field.
+            (1, 0x0301, 0, "259:1"),
+            // More than afio puts there.
+            (1, 0xffff_0301, 0, "259:1"),
+            (5, 7, 0x1002, "16:2"),
+            // A minor number over 255 is in two pieces.
+            (5, 7, 0x0010_0801, "8:257"),
+            (5, 7, u32::MAX, "4095:1048575"),
+            // overlayfs's whiteout.
+            (0, 0, 0, "0:0"),
+        ] {
+            let mode = 0o020_600;
+            let h = Header {
+                dev,
+                ino,
+                mode,
+                rdev,
+                ..FILE
+            };
+            assert_eq!(told(&[large(&h, "d", "", b"")]), [format!("char d {want}")]);
+        }
+    }
+
+    #[test]
+    fn a_symbolic_link_without_a_sound_target_is_not_made() {
+        // autorewritten
+        let to = |target: &[u8]| told(&[small(&SYMLINK, "name", target)]).remove(0);
+        let bad = |why| format!("skipped name: DataDamaged: a symbolic link{why}");
+        assert_eq!(to(b""), bad(" without its target"));
+        assert_eq!(to(b"a\0b"), bad("'s target with a NUL byte"));
+        assert_eq!(to(&[b'x'; 4095]), "symlink name -> xxxx...4095");
+        let long = bad("'s target longer than Linux allows");
+        assert_eq!(to(&[b'x'; 4096]), long);
+        // However long, it isn't read, nor room made for it.
+        assert_eq!(all(&of_size(&SYMLINK, 1 << 60))[0], long);
+        let cut = all(&of_size(&SYMLINK, 5));
+        assert_eq!(cut[0], bad("'s target can't be read"));
+    }
+
+    #[test]
+    fn a_target_afio_may_have_cut_is_told_before_each_name_of_the_link() {
+        // autorewritten
+        assert_eq!(LINK_SUSPECT, 1023);
+        let doubt = "DataDamaged: its target is 1023 bytes long, and afio cuts a longer one there \
+                     without a word: it may not be whole";
+        let link = |name, len| {
+            let h = Header {
+                nlink: 2,
+                ..SYMLINK
+            };
+            small(&h, name, &vec![b'x'; len])
+        };
+        assert_eq!(
+            told(&[link("a", 1023), link("b", 0)]),
+            [
+                &format!("skipped a: {doubt}"),
+                "symlink#0 a -> xxxx...1023",
+                &format!("skipped b: {doubt}"),
+                "link#0 b -> a",
+            ]
+        );
+        for len in [1022, 1024] {
+            let a = format!("symlink#0 a -> xxxx...{len}");
+            assert_eq!(told(&[link("a", len), link("b", 0)]), [&a, "link#0 b -> a"]);
+        }
+        // Only a target can be cut.
+        let file = small(&FILE, "f", &[b'x'; 1023]);
+        assert_eq!(told(&[file]), ["file f 'xxxx...1023'"]);
+    }
+
+    #[test]
+    fn a_compressed_file_loses_one_z() {
+        let packed = pack(b"plain");
+        assert_eq!(
+            told_gz(&[small(&FILE, "a.z", &packed), small(&FILE, "b.z.z", &packed)]),
+            ["file a 'plain', summed", "file b.z 'plain', summed"]
+        );
+    }
+
+    #[test]
+    fn a_z_is_the_files_own_unless_afio_compressed_it() {
+        // autorewritten
+        // Its flag says that it is stored.
+        assert_eq!(told_gz(&[plain(b"f.z", b"data")]), ["file f.z 'data'"]);
+        // Nothing is compressed in a set without a compressor.
+        assert_eq!(told(&[small(&FILE, "f.z", b"data")]), ["file f.z 'data'"]);
+        // Nor is what has no data, or isn't a regular file.
+        assert_eq!(told_gz(&[small(&FILE, "f.z", b"")]), ["file f.z ''"]);
+        assert_eq!(
+            told_gz(&[small(&SYMLINK, "l.z", b"to")]),
+            ["symlink l.z -> to"]
+        );
+        for name in ["f.Z", "fz", "f.zz"] {
+            let want = format!("file {name} 'data'");
+            assert_eq!(told_gz(&[small(&FILE, name, b"data")]), [want]);
+        }
+    }
+
+    #[test]
+    fn a_compressed_file_needs_a_name_before_its_z() {
+        let packed = pack(b"plain");
+        let why = "BadName: a compressed file without a name";
+        assert_eq!(
+            told_gz(&[small(&FILE, ".z", &packed), small(&FILE, "dir/.z", &packed)]),
+            [format!("skipped : {why}"), format!("skipped dir/: {why}")]
+        );
+    }
+
+    #[test]
+    fn a_name_that_leaves_the_tree_is_not_made() {
+        let packed = small(&FILE, "../b.z", &pack(b"plain"));
+        assert_eq!(
+            told_gz(&[plain(b"../a", b"data"), packed]),
+            [
+                format!("skipped ../a: {DOTS}"),
+                format!("skipped ../b: {DOTS}")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_control_file_is_not_used() {
+        // autorewritten
+        let member = |mode, rdev| {
+            let h = Header { mode, rdev, ..FILE };
+            told_gz(&[small(&h, "x.z", b"rm -rf")])
+        };
+        let why = "skipped x.z: Unsupported: a control file of afio's, which Mondo doesn't make; \
+                   it isn't used";
+        assert_eq!(member(0o100_644, 2), [why]);
+        assert_eq!(member(0o100_644, 3), [why]);
+        // Of a device the same bits are its number.
+        assert_eq!(member(0o020_644, 2), ["char x.z 0:2"]);
+    }
+
+    // ---- Hard links ----
+
+    const NOT_MADE: &str = "LinkTarget: a hard link to a member that can't be made";
+    const OTHER_OWNER: &str =
+        "LinkTarget: a hard link, and the file it seems to be one to has another owner";
+    const SEVERAL: &str = "LinkTarget: a hard link, and the set has several files with its inode \
+                           number, owner, mode and time: it can't be told which it is one to";
+
+    #[test]
+    fn a_later_name_is_a_link_to_the_first_and_has_its_data() {
+        // autorewritten
+        let h = Header { nlink: 3, ..FILE };
+        assert_eq!(
+            told_gz(&[
+                small(&h, "a.z", &pack(b"plain")),
+                plain(b"between", b"1"),
+                small(&h, "b", b""),
+                small(&h, "c", b""),
+            ]),
+            [
+                "file#0 a 'plain', summed",
+                "file between '1'",
+                "link#0 b -> a 'plain', summed",
+                "link#0 c -> a 'plain', summed",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_link_to_a_symbolic_link_has_no_data() {
+        // autorewritten
+        let h = Header {
+            nlink: 2,
+            ..SYMLINK
+        };
+        let set = [small(&h, "a", b"to"), small(&h, "b", b"")].concat();
+        let mut r = reader(set, None);
+        assert!(r.step().is_ok());
+        assert!(matches!(r.step(), Ok(Step::Entry(e)) if !e.has_data));
+        assert_eq!(r.data(&mut NullSink::default()), nothing_left());
+    }
+
+    #[test]
+    fn an_empty_file_can_have_links_too() {
+        assert_eq!(
+            told(&[small(&LINKED, "a", b""), small(&LINKED, "b", b"")]),
+            ["file#0 a ''", "link#0 b -> a ''"]
+        );
+    }
+
+    /// What `b`, empty and with header H, is after `a`, which is LINKED and
+    /// has data.
+    fn after_a(h: &Header) -> String {
+        told(&[small(&LINKED, "a", b"one"), large(h, "b", "", b"")]).remove(1)
+    }
+
+    #[test]
+    fn a_link_agrees_with_its_file_in_inode_device_time_and_mode() {
+        // autorewritten
+        let link = "link#0 b -> a 'one'";
+        assert_eq!(after_a(&LINKED), link);
+        assert_eq!(after_a(&Header { nlink: 3, ..LINKED }), link);
+        assert_eq!(after_a(&Header { rdev: 1, ..LINKED }), link);
+        for other in [
+            Header { ino: 3, ..LINKED },
+            Header {
+                ino: 1 << 32 | 2,
+                ..LINKED
+            },
+            Header { dev: 0, ..LINKED },
+            Header {
+                dev: 0x8001,
+                ..LINKED
+            },
+            Header { mtime: 6, ..LINKED },
+            Header {
+                mode: 0o100_600,
+                ..LINKED
+            },
+        ] {
+            assert_eq!(after_a(&other), "file#1 b ''");
+        }
+    }
+
+    /// A 070707 header has only 16 bits of the device.
+    #[test]
+    fn a_files_names_can_have_headers_of_different_kinds() {
+        let dev = 0x1_0001;
+        assert_eq!(after_a(&Header { dev, ..LINKED }), "link#0 b -> a 'one'");
+    }
+
+    #[test]
+    fn a_member_with_one_name_or_a_directory_is_no_link() {
+        assert_eq!(after_a(&FILE), "file b ''");
+        let dir = Header {
+            mode: 0o040_755,
+            ..LINKED
+        };
+        let two = [small(&dir, "a", b""), small(&dir, "b", b"")];
+        assert_eq!(told(&two), ["dir a", "dir b"]);
+    }
+
+    #[test]
+    fn a_member_with_data_is_no_link() {
+        // autorewritten
+        assert_eq!(
+            told(&[small(&LINKED, "a", b"one"), small(&LINKED, "b", b"2")]),
+            [
+                "file#0 a 'one'",
+                "file#1 b '2'",
+                "split a of 2",
+                "split b of 2"
+            ]
+        );
+    }
+
+    /// A file in a snapshot of btrfs has the inode number of the file it is a
+    /// snapshot of, its owner, link count and times, and another device.
+    #[test]
+    fn a_snapshots_files_are_no_links_to_those_it_is_of() {
+        // autorewritten
+        let h = |dev| Header { dev, ..LINKED };
+        assert_eq!(
+            told(&[
+                small(&h(0x2d), "a", b"data"),
+                small(&h(0x2d), "b", b""),
+                small(&h(0x31), "snap/a", b"data"),
+                small(&h(0x31), "snap/b", b""),
+            ]),
+            [
+                "file#0 a 'data'",
+                "link#0 b -> a 'data'",
+                "file#1 snap/a 'data'",
+                "link#1 snap/b -> snap/a 'data'",
+            ]
+        );
+    }
+
+    /// An afio before 2.4.8 cut inode numbers to 16 bits, and two files can
+    /// have the same one then.
+    #[test]
+    fn of_two_files_with_the_same_marks_a_link_is_to_its_owners() {
+        // autorewritten
+        let h = |uid, gid| Header { uid, gid, ..LINKED };
+        assert_eq!(
+            told(&[
+                small(&h(1, 0), "a", b"1"),
+                small(&h(0, 1), "b", b"2"),
+                small(&h(0, 1), "b2", b""),
+                small(&h(1, 0), "a2", b""),
+                small(&h(1, 1), "c", b""),
+            ]),
+            [
+                "file#0 a '1'",
+                "file#1 b '2'",
+                "link#1 b2 -> b '2'",
+                "link#0 a2 -> a '1'",
+                &format!("skipped c: {OTHER_OWNER}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_link_that_could_be_to_two_files_is_not_made() {
+        // autorewritten
+        assert_eq!(
+            told(&[
+                small(&LINKED, "a", b"one"),
+                small(&LINKED, "a2", b""),
+                small(&LINKED, "b", b"two"),
+                small(&LINKED, "c", b""),
+            ]),
+            [
+                "file#0 a 'one'",
+                "link#0 a2 -> a 'one'",
+                "file#1 b 'two'",
+                &format!("skipped c: {SEVERAL}"),
+                "split b of 2",
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_can_be_missing_from_another_owners_empty_member() {
+        // autorewritten
+        let h = |uid| Header { uid, ..LINKED };
+        assert_eq!(
+            told(&[
+                small(&h(0), "a", b""),
+                small(&h(9), "b", b""),
+                small(&h(9), "b2", b""),
+            ]),
+            [
+                "file#0 a ''",
+                "file#1 b ''",
+                "link#1 b2 -> b ''",
+                "split a of 2"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_link_to_what_cannot_be_made_is_not_made() {
+        // autorewritten
+        let no_target = "DataDamaged: a symbolic link without its target";
+        let unknown = "Unsupported: a member of an unknown type (150000)";
+        for (mode, name, data, why) in [
+            (0o100_644, "..", "data", DOTS),
+            (0o100_644, "..", "", DOTS),
+            (0o120_777, "a", "", no_target),
+            (0o150_000, "a", "data", unknown),
+        ] {
+            let h = Header { mode, ..LINKED };
+            assert_eq!(
+                told(&[small(&h, name, data.as_bytes()), small(&h, "b", b"")]),
+                [
+                    format!("skipped {name}: {why}"),
+                    format!("skipped b: {NOT_MADE}")
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_later_name_that_cannot_be_made_costs_only_itself() {
+        // autorewritten
+        let h = Header { nlink: 3, ..FILE };
+        assert_eq!(
+            told(&[
+                small(&h, "a", b"one"),
+                small(&h, "..", b""),
+                small(&h, "c", b""),
+            ]),
+            [
+                "file#0 a 'one'",
+                &format!("skipped ..: {DOTS}"),
+                "link#0 c -> a 'one'",
+                "split a c of 3",
+            ]
+        );
+    }
+
+    #[test]
+    fn what_has_one_name_and_cannot_be_made_costs_only_itself() {
+        assert_eq!(
+            told(&[small(&FILE, "..", b"one"), small(&LINKED, "b", b"")])[1..],
+            ["file#0 b ''", "split b of 2"]
+        );
+    }
+
+    #[test]
+    fn a_file_with_more_names_than_the_set_holds_is_split() {
+        // autorewritten
+        let member = |ino, name| {
+            let h = Header {
+                ino,
+                nlink: 3,
+                ..FILE
+            };
+            small(&h, name, b"")
+        };
+        let [a, b, c] = ["a", "b", "c"].map(|name| member(7, name));
+        let split = |members: &[Vec<u8>]| told(members).split_off(members.len());
+        assert_eq!(split(&[a.clone(), b.clone()]), ["split a b of 3"]);
+        assert!(split(&[a.clone(), b.clone(), c]).is_empty());
+        // A name that the set has twice is one name.
+        assert_eq!(split(&[a.clone(), b, a.clone()]), ["split a b of 3"]);
+        // They come in the set's order.
+        let more = [member(9, "x"), a, member(8, "y")];
+        assert_eq!(
+            split(&more),
+            ["split x of 3", "split a of 3", "split y of 3"]
+        );
+    }
+
+    #[test]
+    fn a_link_count_of_65536_is_0_in_a_small_header() {
+        // autorewritten
+        let h = Header { nlink: 0, ..FILE };
+        assert_eq!(
+            told(&[small(&h, "a", b"one"), small(&h, "b", b"")]),
+            [
+                "file#0 a 'one'",
+                "link#0 b -> a 'one'",
+                "split a b of 65536"
+            ]
+        );
+    }
+
+    // ---- Headers ----
+
+    const SMALL: &str = concat!(
+        "070707",
+        "000001",      // device
+        "000002",      // inode number
+        "100644",      // mode
+        "000003",      // user
+        "000004",      // group
+        "000005",      // links
+        "000006",      // its number, if it is a device
+        "00000000007", // time
+        "000010",      // the name's length
+        "00000000011", // the data's length
+    );
+    /// 070717: the same fields, with more room for the inode number.
+    const INODE: &str = concat!(
+        "070717",
+        "000001",
+        "77777777777",
+        "100644",
+        "000003",
+        "000004",
+        "000005",
+        "000006",
+        "00000000007",
+        "000010",
+        "00000000011",
+    );
+    const LARGE: &str = concat!(
+        "070727",
+        "0000000A",
+        "000000000000000B",
+        "m100644",
+        "0000000C",
+        "0000000D",
+        "0000000E",
+        "0000000F",
+        "0000000000000010",
+        "n0011",
+        "0012", // flags
+        "0013",
+        "s0000000000000014:",
+    );
+    /// Where LARGE has its fixed letters.
+    const LETTERS: [usize; 4] = [30, 85, 98, 115];
+
+    fn with(header: &str, at: usize, part: &str) -> Vec<u8> {
+        let mut bytes = header.as_bytes().to_vec();
+        bytes[at..at + part.len()].copy_from_slice(part.as_bytes());
+        bytes
+    }
+
+    #[test]
+    fn a_header_has_the_length_of_its_kind() {
+        for h in [SMALL, INODE, LARGE] {
+            assert_eq!(header_len(&h.as_bytes()[..6]), Ok(h.len() as u64));
+        }
+        assert_eq!(header_len(b"07070"), Err("not an afio header".into()));
+    }
+
+    #[test]
+    fn a_small_header_has_its_fields_in_octal() {
+        // autorewritten
+        let want = |len, ino| Header {
+            len,
+            dev: 1,
+            ino,
+            mode: 0o100_644,
+            uid: 3,
+            gid: 4,
+            nlink: 5,
+            rdev: 6,
+            mtime: 7,
+            name: 8,
+            extra: 0,
+            size: 9,
+        };
+        assert_eq!(header(SMALL.as_bytes()), Ok(want(76, 2)));
+        assert_eq!(header(INODE.as_bytes()), Ok(want(81, 0o77_777_777_777)));
+    }
+
+    #[test]
+    fn a_large_header_has_its_fields_in_hex_but_for_the_mode() {
+        // autorewritten
+        let want = Header {
+            len: 116,
+            dev: 10,
+            ino: 11,
+            mode: 0o100_644,
+            uid: 12,
+            gid: 13,
+            nlink: 14,
+            rdev: 15,
+            mtime: 16,
+            name: 17,
+            extra: 19,
+            size: 20,
+        };
+        assert_eq!(header(LARGE.as_bytes()), Ok(want));
+    }
+
+    #[test]
+    fn a_header_can_have_the_largest_numbers() {
+        // autorewritten
+        let numbers = "777777777777177777777777777777777777777777";
+        let h = header(&with(SMALL, 6, numbers)).unwrap();
+        let six = 0o777_777;
+        assert_eq!((h.dev, h.ino, h.mode), (six, u64::from(six), 0xffff));
+        assert_eq!([h.uid, h.gid, h.nlink, h.rdev], [six; 4]);
+        let h = header(&with(LARGE, 6, "ffffffffFFFFFFFFFFFFFFFFm177777")).unwrap();
+        assert_eq!((h.dev, h.ino, h.mode), (u32::MAX, u64::MAX, 0xffff));
+        let h = header(&with(LARGE, 99, "FFFFFFFFFFFFFFFF")).unwrap();
+        assert_eq!(h.size, u64::MAX);
+    }
+
+    #[test]
+    fn a_header_takes_nothing_but_digits_and_its_letters() {
+        // autorewritten
+        let number = "a header with something else in a number's place";
+        let letter = "a header without one of its fixed letters";
+        for other in [" ", "+", "-", "x", "/", ":", "\0"] {
+            for h in [SMALL, INODE] {
+                for at in 6..h.len() {
+                    assert_eq!(header(&with(h, at, other)), Err(number.into()), "{at}");
+                }
+            }
+            for at in 6..115 {
+                let why = if LETTERS.contains(&at) {
+                    letter
+                } else {
+                    number
+                };
+                assert_eq!(header(&with(LARGE, at, other)), Err(why.into()), "{at}");
+            }
+        }
+        assert_eq!(header(&with(LARGE, 115, "0")), Err(letter.into()));
+        // Digits of another kind.
+        assert_eq!(header(&with(SMALL, 75, "8")), Err(number.into()));
+        assert_eq!(header(&with(LARGE, 36, "8")), Err(number.into()));
+        assert_eq!(header(&with(LARGE, 13, "G")), Err(number.into()));
+    }
+
+    #[test]
+    fn a_header_cut_anywhere_is_damage() {
+        // autorewritten
+        for h in [SMALL, INODE, LARGE] {
+            for n in 0..h.len() {
+                let why = if h == LARGE && LETTERS.contains(&n) {
+                    "a header without one of its fixed letters"
+                } else {
+                    "a header that ends too soon"
+                };
+                assert_eq!(header(&h.as_bytes()[..n]), Err(why.into()), "{n}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_mode_has_16_bits() {
+        let why = "a header with an impossible mode";
+        assert_eq!(header(&with(SMALL, 18, "200000")), Err(why.into()));
+        assert_eq!(header(&with(LARGE, 31, "200000")), Err(why.into()));
+        // What is wrong with the rest of the header comes first.
+        let both = with(LARGE, 31, "200000");
+        let why = header(&[&both[..115], b"x"].concat()).unwrap_err();
+        assert_eq!(why, "a header without one of its fixed letters");
+    }
+
+    #[test]
+    fn only_a_small_header_has_too_little_room_for_the_link_count() {
+        let count = |h: Vec<u8>| header(&h).unwrap().nlink;
+        assert_eq!(count(with(SMALL, 36, "000000")), 65536);
+        assert_eq!(count(with(SMALL, 36, "000001")), 1);
+        assert_eq!(count(with(LARGE, 53, "00000000")), 0);
+    }
+
+    #[test]
+    fn a_time_before_1970_is_negative() {
+        // autorewritten
+        let small = |t: i64| {
+            header(&with(SMALL, 48, &format!("{t:011o}")))
+                .unwrap()
+                .mtime
+        };
+        assert_eq!(small(0x7fff_ffff), 0x7fff_ffff);
+        assert_eq!(small(0x8000_0000), -0x8000_0000);
+        assert_eq!(small(0xffff_ffff), -1);
+        // More than the 32 bits that an old afio wrote.
+        assert_eq!(small(0x1_0000_0000), 0x1_0000_0000);
+        let large = |t: &str| header(&with(LARGE, 69, t)).unwrap().mtime;
+        assert_eq!(large("7FFFFFFFFFFFFFFF"), i64::MAX);
+        assert_eq!(large("8000000000000000"), i64::MIN);
+        assert_eq!(large("FFFFFFFFFFFFFFFF"), -1);
+    }
+
+    // ---- Unpacking ----
+
+    /// What is in PACKED, which a name says is compressed with `BY_NAME`, and
+    /// how it ended.
+    fn unpacked(
+        packed: &[u8],
+        by_name: Codec,
+        tools: &Tools,
+    ) -> (Vec<u8>, Result<DataEnd, String>) {
+        // autorewritten
+        let mut keep = Keep::default();
+        let from = Range::whole(Arc::new(packed.to_vec()));
+        let end = unpack(from, by_name, tools, &mut keep).map_err(|e| match e {
+            DataError::Bad(why) => why,
+            DataError::Sink(e) => panic!("{e:?}"),
+        });
+        (keep.0, end)
+    }
+
+    #[test]
+    fn data_are_unpacked_and_what_is_wrong_with_them_is_said() {
+        // autorewritten
+        let good = pack(b"plain");
+        let gz = |packed: &[u8]| unpacked(packed, Codec::Gzip, &Tools::default());
+        let end = |zero_tail| {
+            Ok(DataEnd {
+                bytes: 5,
+                zero_tail,
+                unsummed: false,
+            })
+        };
+        assert_eq!(gz(&good), (b"plain".to_vec(), end(false)));
+        assert_eq!(
+            gz(&[&good[..], &[0]].concat()),
+            (b"plain".to_vec(), end(true))
+        );
+        let (data, end) = gz(&[&good[..], b"x"].concat());
+        let why = "damaged gzip data (other data follow it)";
+        assert_eq!((&data[..], end), (&b"plain"[..], Err(why.into())));
+        let (data, end) = gz(&good[..18]);
+        let why = "the compressed data end too soon";
+        assert_eq!((&data[..], end), (&b"pla"[..], Err(why.into())));
+    }
+
+    #[test]
+    fn the_first_bytes_say_what_it_is_compressed_with_not_the_name() {
+        // autorewritten
+        let none = Tools::default();
+        for by_name in [Codec::Bzip2, Codec::Lzma] {
+            assert_eq!(unpacked(&pack(b"plain"), by_name, &none).0, b"plain");
+        }
+        for (magic, program) in [
+            (&b"BZh"[..], "bzip2"),
+            (b"\x89LZO\0\r\n\x1a\n", "lzop"),
+            (b"\xfd7zXZ\0", "xz"),
+        ] {
+            let why = format!("{program} isn't installed");
+            assert_eq!(unpacked(magic, Codec::Gzip, &none), (vec![], Err(why)));
+        }
+    }
+
+    #[test]
+    fn only_lzma_has_no_first_bytes_of_its_own() {
+        let none = Tools::default();
+        let end = |by_name| unpacked(b"what is this", by_name, &none).1;
+        let why = "it should be compressed, and doesn't start like that";
+        for by_name in [Codec::Gzip, Codec::Bzip2, Codec::Lzop, Codec::Xz] {
+            assert_eq!(end(by_name), Err(why.into()));
+        }
+        assert_eq!(end(Codec::Lzma), Err("xz isn't installed".into()));
+    }
+
+    #[test]
+    fn data_that_cannot_be_read_are_not_unpacked() {
+        // autorewritten
+        let end = |bad| {
+            let from = Range::whole(Arc::new(worn(pack(b"plain"), bad)));
+            unpack(
+                from,
+                Codec::Gzip,
+                &Tools::default(),
+                &mut NullSink::default(),
+            )
+        };
+        assert_eq!(end(0), Err(DataError::Bad("a bad place".into())));
+        assert_eq!(
+            end(12),
+            Err(DataError::Bad("can't be read: a bad place".into()))
+        );
+        assert_eq!(end(u64::MAX).unwrap().bytes, 5);
     }
 }

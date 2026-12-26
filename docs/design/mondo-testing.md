@@ -1342,8 +1342,9 @@ system was mounted.  A lost subvolume is excused by `btrfs_lost` alone, and neve
 record of Mondo's names; a lost default one by `btrfs_default` alone.  What it excuses with a
 reason of ours is by two sections: mondo-layout.md, "btrfs" (the top directory's time), and
 mondo-unpack.md, "Two more systems" (the time of a place where something was mounted by
-hand).  `judge-test.py` has 236 tests with that, none wrong (2026-12-24): records of stage 2
-that are made into a btrfs, on both sides, since no kept cell has one.
+hand).  `judge-test.py` has 288 tests on the cells of stage 2 with that, and 46 on those of
+stage 3, none wrong (2026-12-26): records of stage 2 that are made into a btrfs, on both
+sides, since no kept cell of that stage has one.
 
 **A class for what the source changed meanwhile: "as Mondo read it".**  The source runs
 while it is backed up, and its record is made after that.  So a file can have another mode,
@@ -1902,6 +1903,12 @@ page):
   | `debian13-sv` | 4,850 | 0 |
   | `fedora44` | 3 | 73 |
   | `fedora44-uefi` | 14 | 8,617 |
+
+  So the judge lets one file in fifty differ, and one byte in fifty, without counting the
+  bytes of the three largest that differ.  On 2026-12-26 Fedora's `lto1` alone, 41 MB of
+  1,424, came back unpacked in two restores, in the second with one more file of 2 MB.  Any
+  three files may do so now, however large.  The four largest of any of these cells are over
+  the limit again.
 
   On these three btrfs also has its own mark `m`, for "tried, and it doesn't get smaller", on
   other files than before.  `lsattr` shows it.

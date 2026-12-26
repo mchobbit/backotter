@@ -621,13 +621,20 @@ def sets(d, testvm):
     return 0
 
 
+FEW = 3         # see `compression`
+
+
 def compression(f, out):
     """Whether what btrfs had compressed is so again.  Kernels differ in what they keep
     packed though it isn't smaller for it, down to 1 byte (7.0 does, 6.12 doesn't): such a
     file has btrfs's own mark, that it was tried and doesn't get smaller, and is of two
     blocks at most.  (`blocks` tells nothing: btrfs counts them as if nothing was packed.)
     Of any other it decides anew, by what it writes at once: so one in fifty may differ, and
-    no more than one byte in fifty."""
+    no more than one byte in fifty.  The FEW largest that differ don't count for the bytes,
+    since one alone can be more than that: Fedora's `lto1` is 41 MB of 1,424, and came back
+    unpacked twice (2026-12-26), once with one of 2 MB.  In five restores no more than 8 of
+    31,000 did, and never two of over 2 MB.  A fault loses more than a few: with the 4 largest
+    of any of these systems it is again more than one byte in fifty."""
     if not all(f.volumes):
         return
     now = set(f.volumes[1]["packed"])
@@ -644,8 +651,8 @@ def compression(f, out):
                     "on each says [compare/fsmeta.py, FS_NOCOMP_FL]", ", ".join(repr(p)[1:-1] for p in tried[:6])))
     lost = sorted(set(lost) - set(tried))
     if lost:
-        size = lambda some: sum(f.a[p]["size"] for p in some)
-        many = len(lost) * 50 > len(before) or size(lost) * 50 > size(before)
+        sizes = lambda some: sorted(f.a[p]["size"] for p in some)
+        many = len(lost) * 50 > len(before) or sum(sizes(lost)[:-FEW]) * 50 > sum(sizes(before))
         out.append(("COMPARE" if many else "named", "files: compression lost", len(lost), f"of {len(before)} that btrfs had compressed" +
                     ("" if many else ": it decides by what it writes at once [compare/fsmeta.py, FS_NOCOMP_FL]"), ", ".join(repr(p)[1:-1] for p in lost[:6])))
     elif before:

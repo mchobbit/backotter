@@ -825,7 +825,10 @@ PLANTS = [
     ("compression: nothing is, and each file has btrfs's mark", SV, unpacked_all(flags=0x400), "COMPARE", "files: compression lost"),
     ("compression: the 600 largest aren't", SV, unpacked_all(600), "COMPARE", "files: compression lost 600"),
     ("compression: the 600 largest aren't, and have btrfs's mark", SV, unpacked_all(600, 0x400), "COMPARE", "files: compression lost 600"),
-    ("compression: the largest isn't, and has btrfs's mark", SV, unpacked_all(1, 0x400), "COMPARE", "files: compression lost 1 "),
+    ("compression: the largest isn't", SV, unpacked_all(1), None, ""),
+    ("compression: the largest isn't, and has btrfs's mark", SV, unpacked_all(1, 0x400), None, ""),
+    ("compression: the 3 largest aren't", SV, unpacked_all(3), None, ""),
+    ("compression: the 4 largest aren't", SV, unpacked_all(4), "COMPARE", "files: compression lost 4 "),
 ]
 
 

@@ -7,9 +7,11 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
 ## Repo and git
 - The main machine is the user's Mac (farm-claim label `mac-main`). There,
   work on `main` and commit there; do not create your own branches or
-  worktree branches, except an OS branch (see "OS branches"). Any other machine, for any work, works on a branch and
-  never commits to `main` (see "Two controllers"); if you cannot tell which
-  machine you are on, ask. The forks (restic, rustic, rustic_core) commit on
+  worktree branches, except an OS branch (see "OS branches"). Any other
+  machine, for any work, works on a branch and never commits work straight to
+  `main`. Bigfoot (`linux-og`) may merge finished branches into `main` and push
+  it (user, 2026-12-26; how: "Two controllers"); no other second machine may.
+  If you cannot tell which machine you are on, ask. The forks (restic, rustic, rustic_core) commit on
   their branch `backotter` (main machine only).
 - Push when you think it's appropriate, without asking (user, 2026-12-25), in
   accordance with the best practices at
@@ -30,7 +32,8 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
     are `--no-ff`. A named procedure's own limits on pushing stand too.
   - A second controller pushes only its own `og1/<YYYYMMDD>`, `og2/<YYYYMMDD>`
     or `rg1/<YYYYMMDD>` branch and the branches its sessions made (`fix/...`,
-    `feat/...`, `os/...`), never `main`, never with `--force`.
+    `feat/...`, `os/...`), never with `--force`. Bigfoot also pushes `main`
+    after a merge into it ("Two controllers"); no other second controller does.
 - The checkout is shared with other sessions. Run `git status` first, stage only
   your own hunks (explicit pathspecs, `git add -p`, or `git apply --cached`),
   and never revert, stash, reset or commit another session's uncommitted work.
@@ -164,9 +167,19 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
 - The main machine's sessions keep committing on `main`. The second machine
   works on a branch `og1/<YYYYMMDD>`, `og2/<YYYYMMDD>` or `rg1/<YYYYMMDD>` cut from `origin/main`, merges
   `origin/main` into it at each cycle start (clean merges only), pushes that
-  branch to origin after each commit, and the main machine merges it back
-  (docs/ottergrind1.md "Two controllers"). The second machine makes no fork
+  branch to origin after each commit, and the main machine or Bigfoot merges it
+  back (docs/ottergrind1.md "Two controllers"). The second machine makes no fork
   commits, no `vm-store publish` and adds no guests; those go to the report.
+- Bigfoot merging into `main` (user, 2026-12-26): only merges, `--no-ff`, never
+  work committed straight on `main`. Do it in a clean worktree, not in the
+  shared checkout: `git fetch origin`, `git worktree add --detach DIR
+  origin/main`, merge there, have the tests of what changed pass, then
+  `git push origin HEAD:main`. If the push is refused because `main` moved,
+  fetch, merge the new `origin/main` in, test what changed again and push;
+  never force. Every push rule in "Repo and git" holds, a change to restore
+  output still needs the user's approval first, and a running procedure's own
+  limits stand (an OtterGrind or RescueGrind run never pushes `main`). Either
+  machine fetches before it works on `main`, since the other may have moved it.
 - holt-warm tags start with the claim label (warm dirs live on the hosts).
 - Accepted guest lines and controller ledger rows move between controllers
   only with `testvm/ottergrind/merge-controller-state` (a union, never a copy
@@ -206,7 +219,7 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   `testvm/sync-hosts.sh`, takes the farm claim, publishes images or adds
   guests; it tests from a `~/backotter-work/<name>-wt` copy.
 - It merges when the OS passes the gate in docs/os-branches.md; the main
-  machine merges it into `main` (`--no-ff`) and deletes it.
+  machine or Bigfoot merges it into `main` (`--no-ff`) and deletes it.
 
 ## Naming
 - BackOtter abbreviates to `bko`/`BKO` (restic-bko, BKO-CHECK), never `bo`/`BO`.

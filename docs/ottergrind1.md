@@ -284,7 +284,7 @@ Plain, short sentences:
 - items needing the user;
 - what is unpushed (`git log origin/main..BRANCH`, each fork's
   `origin/backotter..backotter`), and on the second machine that the branch
-  waits for the main machine to merge, what main has that it lacks, and any
+  waits to be merged into main, what main has that it lacks, and any
   merge of main that conflicted;
 - a clear verdict: is the frozen head fit to promote into holt-bin and to
   rebuild the rescue images from, and what must be fixed first if not. On
@@ -323,7 +323,7 @@ reproject logs), REPORT.md. The usual t2 words a loop needs:
 
 See CLAUDE.md "Two controllers". In short: one OtterGrind1 at a time,
 enforced by `testvm/ottergrind/farm-claim`; the second machine runs it on
-`og1/<YYYYMMDD>` (pushed to origin, merged by the main machine) with
+`og1/<YYYYMMDD>` (pushed to origin, merged by the main machine or Bigfoot) with
 `fork_fixes` false; its sync-hosts.sh syncs its branch head while it holds
 the claim, so when it releases the claim the next controller syncs its own
 head before running.
@@ -335,11 +335,13 @@ only guards; the main machine's own farm-wide work (scheduled tasks
 included) should take the claim too (`farm-claim take --owner mac-main`) and
 release it after.
 
-**Merging the branch back** (on the main machine, after the second
-machine's REPORT.md, when the user says so):
+**Merging the branch back** (on the main machine, or on Bigfoot in a clean
+worktree as CLAUDE.md "Two controllers" says; after the second machine's
+REPORT.md, when the user says so):
 1. `git fetch origin`; read `git log --oneline main..origin/og1/DATE` and
    the report.
-2. Under the commit lock, from the primary checkout on main:
+2. Under the commit lock, from the primary checkout on main (Bigfoot: from
+   its worktree at `origin/main`):
    `git merge --no-ff origin/og1/DATE` (no rebase: the branch is published).
    A conflict: resolve it only with the user, or `git merge --abort`.
 3. Retest: `t2 plan <Family> ... stale` per family and run what the merge

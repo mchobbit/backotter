@@ -240,7 +240,7 @@ the first RescueGrind1:
 
 See CLAUDE.md "Two controllers" and OtterGrind1's. RescueGrind1 runs on
 Bigfoot, its branch pushed after each commit and merged back by the main
-machine (`git merge --no-ff`) when the user says so, then the merge's due
+machine or Bigfoot (`git merge --no-ff`) when the user says so, then the merge's due
 cells rerun before anything is promoted. Controller state moves only by
 `merge-controller-state` with the user's OK; the isolated world's ledger
 never does.

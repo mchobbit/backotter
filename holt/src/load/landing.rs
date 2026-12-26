@@ -23,7 +23,7 @@
 //!   - of files in a directory that the system itself mounts something on, by
 //!     fstab: such a mount point is empty as a rule (`bare`).  But what was
 //!     mounted by hand over a directory above may have had files at its place.
-//!     Nor of files where the dump saw none (`empty`).
+//!     Nor of files where the dump saw none (`empty`), nor of a disk's own /run.
 //!
 //! Nor does it look at what the restore leaves out on purpose, whatever is
 //! mounted: scratch directories and the backup tool's own files.
@@ -129,6 +129,8 @@ pub(crate) struct Last {
     pub told: Vec<Told>,
     /// `unlisted_twice`'s notes.
     pub twice: Vec<Twice>,
+    /// `Builder::restore_under_mounts`' globs.
+    pub under: Vec<String>,
 }
 
 /// How a note says that a filesystem gets nothing back, and that it gets others'
@@ -250,8 +252,23 @@ pub(super) struct Only {
     pub is_said: bool,
 }
 
-/// Where a directory that something was mounted on by hand is there for that.
-const FOR_MOUNTS: [&str; 3] = ["/media", "/mnt", "/run"];
+/// Where every system has a memory filesystem, which no dump lists: what a disk has
+/// there is stale, and nothing is said of it.
+const RUN: &str = "/run";
+
+/// A directory with a mount on it in the source, but none in the restore, whose own
+/// files the backup has only where it shows the directory again.
+pub(super) struct Under {
+    /// Where that was mounted.
+    pub at: String,
+    /// Where the backup has the files.
+    pub seen_at: String,
+    /// What was mounted there is no source of the backup, which may have its files
+    /// at AT all the same.
+    pub is_unread: bool,
+    /// The backup has nothing of that elsewhere.
+    pub is_only: bool,
+}
 
 /// The path REST below DIR.
 fn join(dir: &str, rest: &str) -> String {
@@ -533,6 +550,45 @@ impl<'v> Landing<'v> {
         out.into_values().collect()
     }
 
+    /// The directories whose own files the restore leaves out, and could put back
+    /// into them.  (Not where it puts another's: a share's files.)
+    pub(super) fn under(&self) -> Vec<Under> {
+        let made = |p: &str| {
+            let (at, on) = nearest(&self.mounts, p)?;
+            Some(on.as_ref()?.dir.at(from(p, at)))
+        };
+        let own = |(p, place): (&String, &Option<Place<'_>>)| {
+            let unread = self.unread.get(p);
+            // (With nothing below it that comes back: no glob is to leave that out.)
+            let is_read = |q: &String| q != p && under_dir(q, p) && !self.unread.contains_key(q);
+            let is_free = match unread {
+                Some(shown) => shown.is_some() && !self.places.keys().any(is_read),
+                None => place.is_some() && self.goes(p) == Goes::Out,
+            };
+            if !is_free || under_dir(p, RUN) {
+                return None;
+            }
+            let (at, on) = nearest(&self.places, upwards(p).nth(1)?)?;
+            let dir = on.as_ref().filter(|on| !on.in_doubt)?.dir.at(from(p, at));
+            let views = self.views(&dir);
+            let is_back = views.iter().any(|x| self.is_back(&dir, &x.goes));
+            if is_back || made(p)? != dir || dir.is_in(&self.empty) {
+                return None;
+            }
+            let mut views = views.into_iter();
+            let x = views.find(|x| x.goes == Goes::Out && made(&x.at).as_ref() == Some(&dir))?;
+            Some(Under {
+                at: p.clone(),
+                seen_at: x.at,
+                is_unread: unread.is_some(),
+                is_only: unread.is_some_and(|x| x.iter().all(|d| self.views(d).is_empty())),
+            })
+        };
+        let places = self.places.iter();
+        let places = places.filter(|(p, _)| !self.mounts.contains_key(*p));
+        places.filter_map(own).collect()
+    }
+
     /// The directories that SHOWN has at a path where something is mounted, or
     /// anything else is: as the places at and above it show them, hidden or not.
     fn dirs_in(&self, shown: &Shown) -> BTreeSet<Dir> {
@@ -695,7 +751,14 @@ impl<'a> Builder<'a> {
         globs.extend(self.left_empty_globs());
         let reformat = self.layout.arr(&["load_reformat", "restore_globs"]).iter();
         globs.extend(reformat.filter_map(Value::as_str).map(str::to_string));
-        globs.extend([&self.unlisted_globs[..], &self.moved_globs].concat());
+        globs.extend(
+            [
+                &self.unlisted_globs[..],
+                &self.moved_globs,
+                &self.last.under,
+            ]
+            .concat(),
+        );
         globs
     }
 
@@ -898,7 +961,7 @@ impl<'a> Builder<'a> {
         }
         let is_point = |(at, place): &(&'_ String, &Option<Place<'_>>)| {
             let is_its = place.as_ref().is_some_and(|p| !p.by_hand);
-            is_its || FOR_MOUNTS.iter().any(|d| under_dir(at, d))
+            is_its || under_dir(at, RUN)
         };
         let mut points: BTreeSet<&str> = lines.keys().copied().collect();
         points.extend(places.iter().filter(is_point).map(|(at, _)| &at[..]));

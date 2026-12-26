@@ -52,6 +52,15 @@ GRUB work.
   and the like under a tmpfs stays out all the same, and so does whatever only the
   second shows where nothing was mounted below that, as before: the note names those
   places.)
+- **Files under a mount that the restore doesn't make** (a drive that the dump leaves
+  out, a second place, a bind) come back into the mount point where the backup has
+  them from another view of the btrfs, as a mounted top level is, with the
+  directory's own mode, owner, label and times (`Landing::under`, since 2026-12-26).
+  What the backup may have there of the drive itself is left out, as two files of
+  one name would be written into each other, and a note says so. Where they can't
+  come back (a share's files go there, or something below does), a WARNING says
+  where the backup has them. Nothing is said of a disk's own /run: every system has a
+  memory filesystem there, which no dump lists.
 - **A btrfs subvolume's name** may have a space, a tab or a backslash, which the
   kernel writes as `\040`, `\011` and `\134`, or a comma (`\054` on newer kernels).
   The dump keeps the kernel's spelling in `subvol` and `super_options`, and

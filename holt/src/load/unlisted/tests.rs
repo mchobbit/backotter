@@ -1338,7 +1338,10 @@ fn a_subvolume_that_a_mount_below_it_shows() {
     let r = text(b.stage(Stage::Restore));
     let globs = "\n!/srv/**\n/srv/top/**\n/srv/top\n!/srv/top/@rootfs/**\n";
     assert!(r.contains(globs) && r.contains("\n**\n"), "{r}");
-    let said = "its files are restored at /srv/top/@data only, and what the backup has under /srv is left out, but for what was mounted below it, at /srv/top (";
+    // (And / has its own directory /srv there, with what is under the mount.)
+    let own = "\n/srv/top/@rootfs/srv/**\n/srv/top/@rootfs/srv\n";
+    assert!(r.contains(own) && r.contains("\n!/srv\n"), "{r}");
+    let said = "its files are restored at /srv/top/@data only, and what the backup has under /srv is left out, but for what was mounted below it, at /srv/top, and for the files, if any, that the directory /srv has under that mount, which are in /srv/top/@rootfs/srv (";
     assert!(b.notes.iter().any(|n| n.contains(said)), "{:?}", b.notes);
 }
 

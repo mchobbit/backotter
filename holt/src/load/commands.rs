@@ -12263,6 +12263,7 @@ impl Builder<'_> {
             }
         }
         self.leave_seconds_out(&ms);
+        self.restore_under_mounts(&ms);
         self.moved_notes(&ms);
         self.line_notes(&ms);
         self.over_notes(&ms);
@@ -12369,6 +12370,11 @@ impl Builder<'_> {
                     None => format!("but restore {g} (what was mounted there goes back onto that)"),
                 })
             }));
+            let under = self.last.under.iter();
+            let under = under.filter(|g| !g.starts_with('!') && g.ends_with("/**"));
+            v.extend(under.map(|g| {
+                Cmd::note(format!("but restore {g} (what the directory has under a mount that isn't made for the restore)"))
+            }));
             return v;
         };
         // rustic-bko's empty profile (archprofile.rs), in every archiver
@@ -12434,7 +12440,7 @@ impl Builder<'_> {
             .values()
             .flat_map(|p| p.alias_mount_point_globs(&mount_points))
             .collect();
-        let alias_mps_any = !alias_mps.is_empty();
+        let alias_mps_any = !alias_mps.is_empty() || !self.last.under.is_empty();
         // What the aliases' and shared snapshots' exclusions leave out below
         // those directories stays out, and a directory below that comes
         // through again: each glob after those of the paths above it.
@@ -12535,6 +12541,7 @@ impl Builder<'_> {
         globs.extend(pool_globs);
         globs.extend(reformat_globs);
         globs.extend(twice_globs);
+        globs.extend(self.last.under.iter().cloned());
         debug_assert_eq!(globs, self.last.globs, "load/landing.rs goes by these");
         globs.extend(raw_globs);
         globs.extend(puppy_globs);

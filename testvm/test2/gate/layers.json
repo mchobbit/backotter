@@ -746,6 +746,7 @@
     "tree:testvm/ksm/**",
     "tree:testvm/mageia/**",
     "tree:testvm/midnightbsd/**",
+    "tree:testvm/mondo/**",
     "tree:testvm/netbsd/**",
     "tree:testvm/omarchy/**",
     "tree:testvm/omnios/**",

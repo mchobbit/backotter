@@ -22,6 +22,7 @@ mod b5_boot_code;
 mod biglinux;
 mod btrfs_seed;
 mod btrfs_toplevel;
+mod btrfs_two_mounts;
 mod bystanders;
 mod cachyos;
 mod centos;

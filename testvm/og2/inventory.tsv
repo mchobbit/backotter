@@ -76,6 +76,7 @@ holt/src/lukscopy.rs	read_back	waiver	a positioned read of the private header co
 holt/src/lukscopy.rs	read_error	waiver	a read error's text; reads nothing
 holt/src/luksfetch.rs	read_capped	waiver	the archiver's pipe, capped; its bytes go to check_bytes (luksfetch)
 holt/src/luksheader.rs	read_kept	waiver	picks one of the two header copies in a file whose SHA-256 the dump gives, by magic and checksum over bounds-checked slices; its metadata goes to probe::luks::probe (luks)
+holt/src/lvmtext.rs	parse_config	lvmtext	
 holt/src/lzma.rs	decode	lzma	
 holt/src/mounts.rs	parse_crypttab	text	
 holt/src/mounts.rs	parse_dmcrypt	text	
@@ -121,7 +122,6 @@ holt/src/parttable.rs	read_mbr	parttable
 holt/src/parttable.rs	read_table	parttable	
 holt/src/probe/geli.rs	decode	geli	
 holt/src/probe/geli.rs	from_json	geli	
-holt/src/probe/lvm.rs	parse_config	lvmtext	
 holt/src/probe/lvm.rs	read_metadata	probe	an LVM PV's metadata area (probe_all; D9)
 holt/src/probe/zfs.rs	unpack	nvlist	
 holt/src/puppy.rs	parse_distro_specs	text	

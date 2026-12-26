@@ -332,7 +332,6 @@ fn a_named_md_array_is_not_a_disk() {
 /// A subvolume mounted at its own path beside the top level is not a
 /// directory of that mount: a backup reads it, whatever its name.
 #[test]
-#[ignore = "records-4: a btrfs subvolume with a space is not a backup source"]
 fn records_4_subvolume_with_a_space_is_a_backup_source() {
     for name in ["@VMImages", "@VM Images"] {
         let esc = name.replace(' ', "\\040");
@@ -429,7 +428,6 @@ fn records_5_unmounted_btrfs_raid1_profiles() {
 /// btrfs-progs prints as it is: two spaces, a tab and a trailing space stay.
 /// (The single space is the control.)
 #[test]
-#[ignore = "records-6: a btrfs subvolume name loses its white space"]
 fn records_6_subvolume_names_keep_their_white_space() {
     let names = [
         "@rootfs/srv/one space",

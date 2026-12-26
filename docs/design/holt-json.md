@@ -266,7 +266,22 @@ Read from the code, so the protocol is built on what's there.
   mounts that are no disk's (a tmpfs, an overlay) over a directory of a disk with
   files in it, which another mount shows: `target`, `fstype`, and `seen_at`, the
   places where they are seen (holt/README.md).  `load` has a WARNING note for each
-  whose files don't come back, and does nothing else by it.
+  whose files don't come back.
+- `storage.only_seen_at` (2026-12-26, Linux only): in every dump with a filesystem,
+  or a directory of one, mounted at two places, empty or not: the same three keys.
+  Of two mounts of one directory one had such a mount on it: what is seen at
+  `seen_at` isn't seen at `target`, and `mounted_over` doesn't have it.  That is
+  where a mount hides directories alone, or what the dump got no answer for; where
+  what hides it is an autofs, an overlay with a layer in that directory, or at /tmp,
+  /var/tmp, /run, /dev, /proc or /sys; where only a bind of the directory shows it;
+  and a tmpfs, ramfs, overlay or squashfs with anything in it at one of the two
+  alone (not a single file that was bound there).  With an empty `seen_at`: the dump
+  saw, through another mount, that the directory under the mount at `target` has
+  nothing in it; that also for the mounts that `mounts` has.  `load` leaves out the
+  second mount of a filesystem with something mounted below it only by this list: a
+  dump without it can't tell, and what a mount hides counts as seen where the list
+  doesn't say that it is empty (as in the dumps of its first day, which looked under
+  no disk's mount).
 - No keyboard: nothing in `holt/src` reads `vconsole.conf`,
   `/etc/default/keyboard` or any keymap file.  (Since RT10l the dump's
   `keyboard` section: `src/keyboard.rs`.)

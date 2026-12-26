@@ -358,8 +358,10 @@ fn mounted_twice_is_restored_once() {
         "{:?}",
         b.notes
     );
-    // Something mounted below the second: it can't be left out, so the
-    // filesystem's files go there too, said.
+    // Something mounted below the second, and a dump that doesn't tell whether
+    // it has files that the first hid: none is left out, so the filesystem's
+    // files go there too, said.
+    let mut on_efi = v.clone();
     with_p4(&mut v);
     mounted(&mut v, "/srv/debian/data", "nvme0n1p4", "ext4", "/", "rw");
     let b = neon_plan(&v);
@@ -372,13 +374,35 @@ fn mounted_twice_is_restored_once() {
         "{:?}",
         mounts(&b)
     );
-    assert!(
-        b.notes
-            .iter()
-            .any(|n| n.ends_with("since /srv/debian/data is mounted below it")),
-        "{:?}",
-        b.notes
-    );
+    let why = "since /mnt/debian may not have all of them: the dump, one of an older bko-holt, doesn't tell. That copy takes space on the target, but it may have files that are nowhere else";
+    assert!(b.notes.iter().any(|n| n.ends_with(why)), "{:?}", b.notes);
+    // A dump that does: only what is mounted below goes there.
+    with_p4(&mut on_efi);
+    mounted(&mut on_efi, "/efi/data", "nvme0n1p4", "ext4", "/", "rw");
+    for (mut v, first, second, its) in [
+        (v, "/mnt/debian", "/srv/debian", "ext4 on nvme0n1p3"),
+        (on_efi, "/boot/efi", "/efi", "vfat on nvme0n1p1"),
+    ] {
+        recorded(&mut v);
+        let b = neon_plan(&v);
+        let r = text(b.stage(Stage::Restore));
+        let globs = format!("!{second}/**\n{second}/data/**\n{second}/data\n");
+        assert!(r.contains(&globs) && r.contains("\n**\n"), "{r}");
+        let below = format!(" /dev/nvme0n1p4 /mnt/bko-target{second}/data");
+        let ms = mounts(&b);
+        assert!(ms.iter().any(|m| m.ends_with(&below)), "{ms:?}");
+        let said = format!(
+            "the {its} was mounted at {first} and at {second} when backed up: its files are restored at {first} only, and what the backup has under {second} is left out, but for what was mounted below it, at {second}/data (the restored system mounts it again where it wants it)"
+        );
+        assert!(b.notes.contains(&said), "{:?}", b.notes);
+    }
+}
+
+/// Makes V a dump that says what it had hidden, if anything.
+fn recorded(v: &mut Value) {
+    let storage = v.at_mut(&["storage"]).unwrap();
+    storage.put(covered::RECORDED, true);
+    storage.put(covered::ONLY_SEEN_AT, Vec::<Value>::new());
 }
 
 /// A FAT mounted by hand: the options of its source mount that decide the
@@ -1181,7 +1205,7 @@ fn auto_line_of_a_default_that_wasnt_read() {
     ] {
         let what = format!("{ty} {opts} {was_there}");
         let at = [("/data", "@data"), ("/mnt/top", "@data")];
-        let mut v = luks_btrfs(&["@data"], &at[..1 + usize::from(was_there)]);
+        let mut v = luks_btrfs(&["@data"], &at[..=usize::from(was_there)]);
         let fs = v.at_mut(&["storage", "btrfs", "0"]).unwrap();
         fs.put("mounted", true);
         fs.put("default_subvolume", Value::Null);
@@ -1285,8 +1309,7 @@ fn a_nested_subvolume_that_was_hidden_above_its_own_place() {
     // `mount --move` brought it there since: a newer dump says that of no mount
     // that it was hidden.
     let mut moved = old;
-    let storage = moved.at_mut(&["storage"]).unwrap();
-    storage.put(covered::RECORDED, true);
+    recorded(&mut moved);
     let b = vda_plan(&moved);
     let r = text(b.stage(Stage::Restore));
     assert!(!r.contains("!/var/www"), "{r}");
@@ -1308,6 +1331,15 @@ fn a_subvolume_that_a_mount_below_it_shows() {
     assert!(!ms.iter().any(is_its), "{ms:?}");
     let said = "at /srv when backed up: restored at /srv/top/@data, and its files at /srv go into";
     assert!(b.notes.iter().any(|n| n.contains(said)), "{:?}", b.notes);
+    // Where the dump tells that nothing of it was hidden there: only there.
+    recorded(&mut v);
+    let b = vda_plan(&v);
+    assert_eq!(mounts(&b), ms);
+    let r = text(b.stage(Stage::Restore));
+    let globs = "\n!/srv/**\n/srv/top/**\n/srv/top\n!/srv/top/@rootfs/**\n";
+    assert!(r.contains(globs) && r.contains("\n**\n"), "{r}");
+    let said = "its files are restored at /srv/top/@data only, and what the backup has under /srv is left out, but for what was mounted below it, at /srv/top (";
+    assert!(b.notes.iter().any(|n| n.contains(said)), "{:?}", b.notes);
 }
 
 /// A snapper snapshot by hand at /.snapshots, above its own place.
@@ -1324,8 +1356,8 @@ fn a_snapshot_by_hand_above_its_own_place() {
 }
 
 /// The plan of what MAKE gives for a line's options is the same with K=VALUE in
-/// quotes, or after another K (WRONG), as with it alone, but for the option as
-/// that line has it.
+/// quotes, after another K (WRONG), or before one from a quote on that isn't
+/// closed, as with it alone, but for the option as that line has it.
 fn same_as_plain(k: &str, value: &str, wrong: &str, make: &dyn Fn(&str) -> Value) {
     let plain = format!("{k}={value}");
     let want = vda_plan(&make(&plain));
@@ -1334,6 +1366,8 @@ fn same_as_plain(k: &str, value: &str, wrong: &str, make: &dyn Fn(&str) -> Value
         format!(r#"{k}="{value}""#),
         format!("{k}={wrong},{plain}"),
         format!(r#"{k}="{wrong}",{k}="{value}""#),
+        format!(r#"{plain},{k}="{wrong}"#),
+        format!(r#"{plain},x="a,{k}={wrong}"#),
     ] {
         let b = vda_plan(&make(&said.replace('"', r#"\""#)));
         for st in Stage::ALL {
@@ -1498,7 +1532,9 @@ fn compress_on_a_line_whose_subvolume_was_gone() {
     assert!(!forced(&v));
 }
 
-/// A line that names the second device of a btrfs, whose mounts name the first.
+/// A line that names the second device of a btrfs, whose mounts name the first:
+/// only one whose subvolume isn't listed is taken for gone.  (Mounted at the
+/// first access, so that `line_unmounted` leaves both alone.)
 #[test]
 fn a_line_of_a_second_device_whose_subvolume_was_gone() {
     let mut v = luks_btrfs(&["@data"], &[("/data", "@data")]);
@@ -1507,10 +1543,8 @@ fn a_line_of_a_second_device_whose_subvolume_was_gone() {
     arr(&mut v, &["storage", "disks", "0", "partitions"])[1].put("content", c);
     arr(&mut v, &["storage", "fstab"]).retain(|l| l.get_str("type") != Some("swap"));
     arr(&mut v, &["storage", "btrfs", "0", "devices"]).push("vda2".into());
-    for (opts, gone) in [
-        ("nofail,subvol=@old", true),
-        ("x-systemd.automount,subvol=@data", false),
-    ] {
+    for (subvol, gone) in [("@old", true), ("@data", false)] {
+        let opts = &format!("nofail,x-systemd.automount,subvol={subvol}");
         let mut v = v.clone();
         dm1_line(&mut v, "/mnt/old", "btrfs", opts);
         let l = arr(&mut v, &["storage", "fstab"]).last_mut().unwrap();
@@ -1601,8 +1635,9 @@ fn a_line_whose_subvolume_may_be_there_isnt_taken_for_gone() {
     let mut sources = arr(&mut by_source, &["storage", "backup_sources"]).iter_mut();
     let b = sources.find(|b| is_old(b, "path")).unwrap();
     b.put("from", "/var/mnt/old");
-    // It was mounted there, but hidden, and is restored where it was read
-    // (load/elsewhere.rs).
+    // It was mounted there, but hidden by the top level at /mnt, and is restored
+    // where it was read (load/elsewhere.rs): what the backup has at /mnt/old is
+    // the top level's, so the line isn't mounted over that.
     let at = [old[0], ("/mnt", ""), ("/srv/new", "@new")];
     let hidden = luks_btrfs(&["@new"], &at);
     let ts = format!("nofail,subvol={TIMESHIFT}");
@@ -1632,8 +1667,7 @@ fn a_line_whose_subvolume_may_be_there_isnt_taken_for_gone() {
         ("renamed, hidden", &hidden, "nofail,subvol=@old"),
     ] {
         let auto = format!("x-systemd.automount,{opts}");
-        // (Where it was hidden, the backup has what is below.)
-        let was_seen = what.starts_with("renamed") && what != "renamed, hidden";
+        let was_seen = matches!(what, "renamed" | "renamed, a mount" | "renamed, a source");
         for (opts, is_mounted) in [(&auto[..], true), (opts, was_seen)] {
             for ty in ["btrfs", "auto"] {
                 let mut v = v.clone();

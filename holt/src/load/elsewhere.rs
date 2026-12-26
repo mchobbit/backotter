@@ -513,7 +513,7 @@ fn put_right(to: &mut Value, bare: &Value, seen: &Hidden, m: &Moved) -> There {
     let its = |s: &Value| {
         s.get_str("path").map(trim) == Some(at)
             && s.get_str("device") == e.get_str("device")
-            && s.get_str("subvol").map(covered::bare) == covered::subvol(e)
+            && covered::source_subvol(bare, s) == covered::subvol(e)
     };
     let Some(k) = sources.iter().position(its) else {
         return There::Mounts;
@@ -574,7 +574,10 @@ fn source(at: &str, e: &Value) -> Value {
         .set("device", e.get_str("device"))
         .set("fstype", e.get_str("fstype"))
         .set("source", e.get_str("source"))
-        .set("subvol", covered::subvol(e).map(|sv| format!("/{sv}")))
+        .set(
+            "subvol",
+            covered::subvol(e).map(|sv| covered::as_kernel(&sv)),
+        )
         .build()
 }
 

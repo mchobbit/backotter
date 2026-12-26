@@ -611,8 +611,8 @@ pub fn btrfs_reachable_path(mounts: &[&Mount], path: &str) -> Option<String> {
         .unwrap_or(path)
         .trim_matches('/');
     for m in mounts.iter().filter(|m| m.is_subvolume_root()) {
-        let sub = m.btrfs_subvol().unwrap_or_default();
-        let sub = sub.trim_matches('/');
+        let sub = crate::covered::bare(&m.btrfs_subvol().unwrap_or_default());
+        let sub = &sub[..];
         let rest = if sub.is_empty() {
             Some(path)
         } else if path == sub {
@@ -765,7 +765,8 @@ pub fn parse_btrfs_subvol_line(l: &str) -> Option<Value> {
         let (key, n) = match (w[i], w.get(i + 1)) {
             ("top", Some(&"level")) => ("top_level", 2),
             ("path", _) => {
-                o.put("path", w[i + 1..].join(" "));
+                // (With all the white space that is in a name.)
+                o.put("path", l.split_once(" path ").map(|(_, p)| p));
                 break;
             }
             (k, _) => (k, 1),

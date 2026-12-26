@@ -3,6 +3,7 @@
 //! read where it's needed.
 
 use crate::json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The formats `load` reads: this tool's, and the same document from before
 /// the rename (bko-laydump 0.1).
@@ -780,6 +781,151 @@ pub(crate) fn default_unread_warnings(v: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The path of X, one of a dump's list of a btrfs's subvolumes.
+fn listed(x: &Value) -> &str {
+    let p = x.get_str("path").unwrap_or_default();
+    p.trim_start_matches("<FS_TREE>/")
+}
+
+/// A subvolume's path as an older dump lists it: any white space is one space.
+fn shortened(path: &str) -> String {
+    path.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The subvolumes of the btrfs FS that dump V says were mounted, each with its ID,
+/// if the kernel told.
+fn mounted_names(v: &Value, fs: &Value) -> BTreeSet<(String, Option<u64>)> {
+    let devs = fs.arr_at(&["devices"]);
+    let its = |e: &&Value| e.get("device").is_some_and(|d| devs.contains(d));
+    let of = |e: &Value| {
+        let sv = crate::covered::subvol(e).filter(|sv| !sv.is_empty())?;
+        let mut opts = e.get_str("super_options")?.split(',');
+        let id = opts.find_map(|o| o.strip_prefix("subvolid=")?.parse().ok());
+        Some((sv, id))
+    };
+    let all = v.arr_at(&["storage", "mounts"]).iter();
+    all.filter(its).filter_map(of).collect()
+}
+
+/// The names that the list of the btrfs FS in dump V, an older one, has `shortened`,
+/// by the mounts: of which of the list each is, by its ID, or as it is the only
+/// one.  And those of which that isn't clear.
+fn names_shortened(v: &Value, fs: &Value) -> (BTreeMap<usize, String>, Vec<String>) {
+    let subs = fs.arr_at(&["subvolumes"]);
+    let mounted = mounted_names(v, fs);
+    let (mut found, mut unclear) = (BTreeMap::new(), Vec::new());
+    for (sv, id) in &mounted {
+        let as_listed = shortened(sv);
+        if as_listed == *sv || subs.iter().any(|x| listed(x) == sv) {
+            continue;
+        }
+        let its = subs.iter().enumerate();
+        let its: Vec<_> = its.filter(|(_, x)| listed(x) == as_listed).collect();
+        let alike = mounted.iter().filter(|(x, _)| shortened(x) == as_listed);
+        let is_it = |x: &Value| id.is_some() && x.get_u64("id") == *id;
+        match (&its[..], its.iter().find(|(_, x)| is_it(x))) {
+            ([], _) => {}
+            (_, Some((i, _))) => {
+                found.insert(*i, sv.clone());
+            }
+            ([(i, _)], None) if id.is_none() && alike.count() == 1 => {
+                found.insert(*i, sv.clone());
+            }
+            _ => unclear.push(sv.clone()),
+        }
+    }
+    // What is in one of those, and what that is in, has its name in it, or part of
+    // that.
+    let mut todo: Vec<usize> = found.keys().copied().collect();
+    while let Some(i) = todo.pop() {
+        let name = found[&i].clone();
+        let id = |x: &Value, k: &str| x.get_u64(k);
+        let above = id(&subs[i], "parent").or(id(&subs[i], "top_level"));
+        let below = shortened(&format!("{name}/."));
+        for (j, x) in subs.iter().enumerate() {
+            let on = id(x, "parent").or(id(x, "top_level"));
+            let is_in = on.is_some() && on == id(&subs[i], "id");
+            let is_above = above.is_some() && above == id(x, "id");
+            let rest = listed(x).strip_prefix(below.trim_end_matches('.'));
+            let its = if is_above {
+                let mut ends = name.match_indices('/').map(|(n, _)| &name[..n]);
+                ends.find(|p| shortened(p) == listed(x)).map(str::to_string)
+            } else {
+                rest.filter(|_| is_in).map(|r| format!("{name}/{r}"))
+            };
+            if let Some(its) = its.filter(|its| its != listed(x) && !found.contains_key(&j)) {
+                found.insert(j, its);
+                todo.push(j);
+            }
+        }
+    }
+    (found, unclear)
+}
+
+/// Gives the subvolumes that an older dump lists by names `shortened` those of the
+/// mounts, which mount asks for.
+fn names_of_the_mounts(v: &mut Value) {
+    let all = v.arr_at(&["storage", "btrfs"]).iter();
+    let all: Vec<_> = all.map(|fs| names_shortened(v, fs).0).collect();
+    let its = v
+        .at_mut(&["storage", "btrfs"])
+        .and_then(Value::as_array_mut);
+    for (fs, names) in its.into_iter().flatten().zip(all) {
+        for (i, name) in names {
+            let mut id = None;
+            if let Some(x) = fs.at_mut(&["subvolumes", &i.to_string()]) {
+                let was = x.get_str("path").unwrap_or_default();
+                let top = &was[..was.len() - listed(x).len()];
+                x.put("path", format!("{top}{name}"));
+                id = x.get_u64("id");
+            }
+            let default = fs.get_mut("default_subvolume");
+            if let Some(d) = default.filter(|d| id.is_some() && d.get_u64("id") == id) {
+                d.put("path", name);
+            }
+        }
+    }
+}
+
+/// The subvolumes of the btrfs FS that were mounted and that load mounts by their
+/// names: the root's, and those of a line of dump V's fstab.
+fn names_to_mount(v: &Value, fs: &Value) -> BTreeSet<String> {
+    let devs = fs.arr_at(&["devices"]);
+    let at =
+        |x: &Value, k: &str| crate::covered::trim(x.get_str(k).unwrap_or_default()).to_string();
+    let is_mounted = |e: &&Value| {
+        let target = at(e, "target");
+        let is_its = |l: &Value| {
+            let is_there = l.get("resolves_to").is_some_and(|d| devs.contains(d));
+            crate::covered::names(v, l, e) || is_there && at(l, "file") == target
+        };
+        e.get("device").is_some_and(|d| devs.contains(d))
+            && (target == "/" || v.arr_at(&["storage", "fstab"]).iter().any(is_its))
+    };
+    let all = v.arr_at(&["storage", "mounts"]).iter();
+    all.filter(is_mounted)
+        .filter_map(crate::covered::subvol)
+        .collect()
+}
+
+/// Why load can't make a subvolume of dump V that it is to mount by its name.  (One
+/// that was mounted by hand alone isn't mounted for the restore, which says so.)
+pub(crate) fn name_problems(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for fs in v.arr_at(&["storage", "btrfs"]) {
+        let uuid = fs.get_str("uuid").unwrap_or_default();
+        let odd = names_to_mount(v, fs);
+        out.extend(odd.iter().filter(|sv| sv.contains('\n')).map(|sv| format!(
+            "btrfs {uuid}: its subvolume {sv:?} has a newline in its name: load can't restore it; rename it on the source, then dump and back up again"
+        )));
+        let unclear = names_shortened(v, fs).1;
+        out.extend(unclear.iter().filter(|sv| odd.contains(*sv)).map(|sv| format!(
+            "btrfs {uuid}: the dump, one of an older bko-holt, has the white space in the names of its subvolumes shortened, and doesn't tell which of them is {sv:?}, which was mounted: load can't make it by its name; dump and back up again"
+        )));
+    }
+    out
+}
+
 /// A default subvolume the dump couldn't read: the one mounted on the
 /// source where fstab names none, else the one mounted at / (the user,
 /// 2026-12-22).  Left null when that isn't in the dump's list.
@@ -806,8 +952,8 @@ fn unread_default_subvolumes(v: &mut Value) {
                     arr("mounted_subvolumes")
                         .find(|m| s(m, "target").as_deref() == Some(t.as_str()))
                         .and_then(|m| s(m, "subvol"))
-                })
-                .map(|p| strip(&p))?;
+                        .map(|sv| crate::covered::subvol_at(v, &t, &sv))
+                })?;
             let id = if path.is_empty() {
                 5
             } else {
@@ -990,6 +1136,7 @@ impl Layout {
         mbr_efi_entry_devices(&mut v, &disks);
         dracut_for_an_empty_list(&mut v);
         read_only_by_property(&mut v);
+        names_of_the_mounts(&mut v);
         unread_default_subvolumes(&mut v);
         unread_slots(&mut v);
         crate::covered::put_back(&mut v);

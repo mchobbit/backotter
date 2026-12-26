@@ -1532,14 +1532,20 @@ encrypted guest; `openkylin-custom` (below) stays a by-hand HoltTest1 guest.
   claim: `T2_UNHOLD=openkylin testvm/test2/t2 HoltTest2 openkylin --hosts
   chopin`. Then the corpus dump (corpus README, "Adding a source"), the
   measured peak in ram-sizes.tsv, and the hold's line out.
-- **Open.** ht1.sh's `ht_always` (the checks a guest's run must always
-  report) lacks this guest in two rows: the restored disk's boot through the
-  source's NVRAM entry, and ostree's rollback boot. An edit there re-keys
-  every Linux cell, so it goes in with ht1.sh's next change; until then t2
-  holds a run to the checks of the cell's last PASS (`prev_needs`), which
-  starts with the second run. test_ht1_quiet.py's `UNLISTED` names them. A
-  `+img` run can't work: ht1.sh sets up no helper VM for `HT_VARIANT=img`,
-  and runs it in the RAM disk only, where D 32 has no room
+- **Checks every run must report.** A run that says nothing of a check is a
+  PASS like any, so ht1.sh's `ht_always` lists the PASS lines a guest's run
+  always has, and a run with no FAIL that lacks one ends as a harness failure.
+  openKylin's two are the restored disk's boot through the source's NVRAM
+  entry and ostree's restored rollback boot. They are in a `# t2-only: kylin`
+  block after `ht_always`, so that they key this cell alone, and hold from the
+  first run on. They hold openkylin-custom's by-hand runs too: ht1.sh takes the
+  same steps for both, and oky3 and okc1 both reported the two lines.
+- **A block renamed by mistake.** check-manifests.py refuses a `# t2-only:`
+  name that is no variant's, that no `only:` item names for that file and that
+  isn't in its list of by-hand names (`BY_HAND`); test_vm_luks_vm.py counts the
+  blocks of each file.
+- **Open.** A `+img` run can't work: ht1.sh sets up no helper VM for
+  `HT_VARIANT=img`, and runs it in the RAM disk only, where D 32 has no room
   (rescuegrind/img-wide.tsv lists the source as wide, as it does every
   source of its kind).
 
@@ -1935,8 +1941,9 @@ LVM:
   source's;
 - no luks-passphrase: nothing typed, no `--key`, no helper VM.
 
-ram-sizes.tsv's `openkylin-custom` row is the default guest's estimate, D 64
-M 9 (not measured; no LUKS, so the repository compresses): a disk-mode run.
+ram-sizes.tsv's `openkylin-custom` row is D 30 M 9, from okc1's disk peak,
+26.4 GiB (3.6 GiB of anonymous memory; the estimate before it was the default
+guest's D 64): over every host's RAM-disk ceiling, so a disk-mode run.
 
 **The run** on Chopin (`HT_PORT` 2694, a free by-hand port that differs
 from the default guest's 2695; `okc1` the run's name; `HT_HOLT` a bko-holt
@@ -1954,7 +1961,7 @@ Records in `/bkoscratch/holttest1d/okc1/openkylin-custom/` (`report.txt`,
 `logs/backup-mount.log` and `logs/verify-mount.log` with vm-mount's "the
 physical root lacks: /data" lines, `logs/fsjudge.txt`, `logs/judge.txt`).
 
-**What to watch** (none of it run yet):
+**What to watch** (written before the first run; okc1 passed since):
 
 - the installer's custom scripts (10partition-efi-custom,
   13mount-target-custom) on a virtio disk: rehearsal thirteen and the A100

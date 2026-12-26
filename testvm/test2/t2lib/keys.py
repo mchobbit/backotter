@@ -84,7 +84,8 @@ is Linux).  In strings, the path segments GUEST, PLAT and KIND (or {guest}, {pla
                  glob matches no variant, as one guest's lines in a shared driver (holt:openkylin's
                  kylin and luks-vm ones in ht1.sh, vm-mount and vm-umount): a change to them
                  re-keys the cells whose entry names them, and no other.  A NAME with no block
-                 there, or markers that don't pair: missing (and an error of check-manifests.py)
+                 there, an empty one, or markers that don't pair: missing (and an error of
+                 check-manifests.py, which refuses a marker whose name nothing knows too)
     judge        "?PATH" for an optional one; "entry:FILE#KEY" (R3); "shared:PATH"; t2-only
                  blocks as in harness
     guest_files  the guest's files (default vm-run-options, ssh-user,
@@ -812,7 +813,9 @@ def only_text(data, variant):
 def only_blocks(data, names):
     """(blocks, why): the "# t2-only: NAME" ... "# t2-only-end" blocks of DATA whose marker is one of
     NAMES as written, markers included, joined in the file's order (what an "only:" item keys), or
-    None and why not: a NAME with no block, or markers that don't pair."""
+    None and why not: a NAME with no block, an empty one, or markers that don't pair."""
+    if not names or "" in names:
+        return None, "an empty name among its t2-only blocks'" if names else "no t2-only block named"
     out, cur, seen = [], None, set()
     for line in data.splitlines(keepends=True):
         s = line.rstrip(b"\r\n")
@@ -831,15 +834,16 @@ def only_blocks(data, names):
     if cur is not None:
         return None, f"its {cur} block isn't closed"
     lost = [n for n in names if n not in seen]
-    if lost or not names:
-        return None, "no t2-only block " + (", ".join(lost) or "named")
+    if lost:
+        return None, "no t2-only block " + ", ".join(lost)
     return b"".join(out), None
 
 
 def only_item(item):
-    """(PATH, [NAME...]) of an "only:PATH#NAME[,NAME...]" item."""
+    """(PATH, [NAME...]) of an "only:PATH#NAME[,NAME...]" item.  An empty NAME stays in the list:
+    only_blocks refuses it."""
     path, _, names = item[len("only:"):].partition("#")
-    return path, [n for n in names.split(",") if n]
+    return path, names.split(",")
 
 
 def _only_input(r, group, src, item, optional):

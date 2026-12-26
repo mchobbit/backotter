@@ -23,7 +23,9 @@ every check in testvm/stictest1 (contract R4.1, rulings R5 (b)-(d)):
     other than through ${BKO_TESTVM:-...}.
 It also reports (but doesn't fail on) the files under classes.json's
 policy.watch that no spec or plumbing list names and no policy.unmapped_ignore
-glob covers (R5 (a)), so the lists converge; --strict-watch makes each of
+glob covers (R5 (a)), so the lists converge; every "# t2-only: NAME" marker's
+NAME is a variant's glob, an only: item's for that file, or in BY_HAND (any
+other's block keys no cell, and nothing says so); --strict-watch makes each of
 them an error (for t2 self-test, once the lists have converged).
 
 --spec FILE (testvm/test2/holt/spec.json, testvm/test2/gate/layers.json,
@@ -722,6 +724,66 @@ def only_errors(items, name, path):
     return out
 
 
+# The "# t2-only: NAME" blocks no Test2 cell runs, so none keys: HoltTest1's runs by hand, with a
+# setting or a guest of their own (holttest1d/README.md), and BackShot2's cases (bs2lib/ledger.py).
+BY_HAND = {"bootunread", "bs2", "espfmt", "guest-key", "key-file-from", "luksunread", "mx254luks", "new-passphrase",
+           "no-t2-row", "probe", "redump", "source-disks", "whole-disks"}
+
+
+def block_errors(texts, variants, named):
+    """An error for each "# t2-only: NAME" marker of TEXTS ({path: bytes}) whose NAME nothing knows: it
+    is a glob of none of VARIANTS, no only: item names it in that file (NAMED, {(path, name)}) and it
+    isn't in BY_HAND.  A mistyped or renamed marker takes its block out of every cell's key in silence
+    (keys.only_text), and an only: item doesn't notice while the file has another block of the name."""
+    out = []
+    for p in sorted(texts):
+        for n, line in enumerate(texts[p].splitlines(), 1):
+            m = _keys.ONLY_RE.match(line)
+            name = m and m.group(1).decode("utf-8", "replace")
+            if m and not (name in BY_HAND or (p, name) in named or any(fnmatch.fnmatchcase(v, name) for v in variants)):
+                out.append(f"{p}:{n}: t2-only block {name}: no variant, no only: item for this file and not in "
+                           "BY_HAND (check-manifests.py): no cell keys it")
+    return out
+
+
+def block_inputs(files, paths):
+    """block_errors' TEXTS, VARIANTS and NAMED, from FILES and the specs PATHS: every script outside the
+    tests that has a marker, the holt cells' variants, and the only: items."""
+    texts = {}
+    for p in files:
+        if "/tests/" in p or not is_script(p):
+            continue
+        with open(os.path.join(REPO, p), "rb") as f:
+            data = f.read()
+        if b"t2-only:" in data:
+            texts[p] = data
+    variants, named = set(load_json("testvm/test2/classes.json")["holt"]["variants"]), set()
+    for path in paths:
+        if not os.path.exists(os.path.join(REPO, path)):
+            continue
+        data = load_json(path)
+        for k in (data.get("kinds") or {}).values():
+            variants |= set(k.get("variants") or {}) | set(k.get("variants_run") or ())
+        for it in _strings(data):
+            if it.lstrip("?").startswith("only:") and "#" in it:
+                p, names = _keys.only_item(it.lstrip("?"))
+                named |= {(p, n) for n in names}
+    return texts, variants, named
+
+
+def _strings(x):
+    """Every string that is an item of a list somewhere in X."""
+    if isinstance(x, dict):
+        for v in x.values():
+            yield from _strings(v)
+    elif isinstance(x, list):
+        for v in x:
+            if isinstance(v, str):
+                yield v
+            else:
+                yield from _strings(v)
+
+
 def check_spec(path, files):
     """R5 (c) for holt/spec.json or gate/layers.json: every reference of the scripts
     an entry runs is in the entry, its kind or the family's plumbing.  For holt the
@@ -934,8 +996,11 @@ def main(argv=None):
                 e, r = [f"{sp}: {x}"], []
             errs += e
             reps += r
-        wr = watch_report(files, [MANIFESTS, "testvm/test2/holt/spec.json", "testvm/test2/gate/layers.json",
-                                  "testvm/test2/guest/spec.json", "testvm/test2/img/spec.json"])
+        every = [MANIFESTS, "testvm/test2/holt/spec.json", "testvm/test2/gate/layers.json",
+                 "testvm/test2/guest/spec.json", "testvm/test2/img/spec.json"]
+        if _keys is not None:
+            errs += block_errors(*block_inputs(files, every))
+        wr = watch_report(files, every)
         if a.strict_watch:
             errs += [x for x in wr if "isn't there yet" not in x]
             reps += [x for x in wr if "isn't there yet" in x]

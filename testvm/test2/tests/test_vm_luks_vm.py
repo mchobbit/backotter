@@ -340,10 +340,12 @@ class Blocks(unittest.TestCase):
         return out
 
     def test_keys_no_cell(self):
-        for f, want in ((MOUNT, {"luks-vm", "kylin"}), (UMOUNT, {"luks-vm"}), (HT1, {"luks-vm", "kylin"})):
+        # (How many of each: a marker renamed or lost takes its block out of openkylin's key.  A block
+        # more or less on purpose changes the count here.)
+        for f, want in ((MOUNT, {"luks-vm": 1, "kylin": 6}), (UMOUNT, {"luks-vm": 1}), (HT1, {"luks-vm": 1, "kylin": 5})):
             data = f.read_bytes()
             ours = [(g, b) for g, b in self.blocks(f.read_text()) if g in self.GLOBS]
-            self.assertEqual({g for g, _ in ours}, want, f.name)
+            self.assertEqual({g: [x for x, _ in ours].count(g) for g in {x for x, _ in ours}}, want, f.name)
             for v in (None, "bigger", "smaller", "reformat-ext4", "reformat-xfs", "degraded", "img", "bs2", "c", "d"):
                 kept = keys.only_text(data, v)
                 for _, body in ours:

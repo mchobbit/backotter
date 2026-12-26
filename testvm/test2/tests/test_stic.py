@@ -103,8 +103,42 @@ class TestManifests(unittest.TestCase):
         self.assertEqual(CM.only_errors([ok, "testvm/vm-umount", "testvm/vm-mount#x"], "g", "S"), [])
         errs = CM.only_errors(["only:testvm/vm-umount#luks-vm,gone"], "g", "S")
         self.assertEqual(errs, ["S#g: only:testvm/vm-umount#luks-vm,gone: no t2-only block gone"])
+        for bad in ("only:testvm/vm-umount#luks-vm,", "only:testvm/vm-umount#", "only:testvm/vm-umount"):
+            self.assertEqual(CM.only_errors([bad], "g", "S"), [f"S#g: {bad}: an empty name among its t2-only blocks'"])
         self.assertEqual(CM.section_notes([ok], "g", "S"), [])
         self.assertEqual(CM.listed_paths([ok, "only:testvm/none#x"], {"testvm/vm-umount"}), ({"testvm/vm-umount"}, ["testvm/none"]))
+
+    def test_a_t2_only_name_nothing_knows_is_an_error(self):
+        specs = [CM.MANIFESTS, "testvm/test2/holt/spec.json"]
+        texts, variants, named = CM.block_inputs(CM.repo_files(), specs)
+        self.assertEqual(CM.block_errors(texts, variants, named), [])
+        self.assertLessEqual({"testvm/holttest1d/ht1.sh", "testvm/vm-mount", "testvm/vm-umount", "testvm/holttest1d/judge.py"}, set(texts))
+        self.assertLessEqual({"json", "rescue", "rolog", "reformat-ext4"}, variants)
+        self.assertIn(("testvm/vm-mount", "kylin"), named)
+        # One of vm-mount's six kylin markers renamed: only_blocks still finds the name, and this sees it.
+        p, old = "testvm/vm-mount", b"# t2-only: kylin\n"
+        data = texts[p]
+        self.assertGreater(data.count(old), 1)
+        at = data.rindex(old)
+        text = data[:at] + b"# t2-only: kylim\n" + data[at + len(old):]
+        self.assertIsNone(keys.only_blocks(text, ["kylin", "luks-vm"])[1])
+        errs = CM.block_errors({**texts, p: text}, variants, named)
+        self.assertEqual(len(errs), 1, errs)
+        self.assertTrue(errs[0].startswith(f"{p}:{data[:at].count(10) + 1}: t2-only block kylim: "), errs)
+        # (A name an only: item gives for one file is none in another.)
+        self.assertEqual(len(CM.block_errors({"testvm/x.sh": old + b"# t2-only-end\n"}, variants, named)), 1)
+        # BY_HAND holds no name that has no block, and none that something else explains.
+        used = {m.group(1).decode() for t in texts.values() for m in map(keys.ONLY_RE.match, t.splitlines()) if m}
+        self.assertEqual(CM.BY_HAND - used, set())
+        self.assertFalse(CM.BY_HAND & (variants | {n for _, n in named}))
+
+    def test_changed_after_reads_the_file_behind_an_item(self):
+        """rows_stic.input_files: pycode:PATH, only:PATH#NAME and PATH#SECTION are PATH's file."""
+        src = keys.TreeSource(REPO)
+        names = ["only:testvm/vm-mount#kylin,luks-vm", "pycode:testvm/vm-luks-nbd.py", "testvm/update/in-guest.sh#prologue", "testvm/vm-umount"]
+        got = rows_stic.input_files({"inputs": {"harness": dict.fromkeys(names, "sha256:0")}}, src, "/w", "/b", {}, "/h")
+        self.assertEqual(got, [(n, os.path.join(REPO, p)) for n, p in zip(names, (
+            "testvm/vm-mount", "testvm/vm-luks-nbd.py", "testvm/update/in-guest.sh", "testvm/vm-umount"))])
 
     def test_p1_resolves_every_entry(self):
         src = keys.TreeSource(REPO)

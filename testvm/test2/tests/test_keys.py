@@ -821,7 +821,8 @@ class OnlyItem(unittest.TestCase):
         self.assertEqual(keys.only_blocks(data, ["kylin"]), (k1 + k2, None))
         self.assertEqual(keys.only_blocks(data, ["luks-vm", "kylin"]), (k1 + l1 + k2, None))     # the file's order
         # (a marker's own text, never a glob; every name has to be there)
-        for names, why in ((["kylin", "gone"], "gone"), (["kyl*"], "kyl"), ([], "named")):
+        for names, why in ((["kylin", "gone"], "gone"), (["kyl*"], "kyl"), ([], "named"),
+                           (["kylin", ""], "empty name"), ([""], "empty name")):
             text, said = keys.only_blocks(data, names)
             self.assertIsNone(text)
             self.assertIn(why, said)
@@ -839,6 +840,14 @@ class OnlyItem(unittest.TestCase):
         # (a block it doesn't name is no input of it either)
         now = self.keys_of(self.HT1 + "# t2-only: other\no\n# t2-only-end\n")
         self.assertEqual([c for c in was if was[c].key != now[c].key], [])
+
+    def test_an_empty_name_is_unknown(self):
+        self.assertEqual(keys.only_item("only:p#a,,b"), ("p", ["a", "", "b"]))
+        for item in ("only:testvm/ht1.sh#kylin,", "only:testvm/ht1.sh#,kylin", "only:testvm/ht1.sh#kylin,,luks-vm",
+                     "only:testvm/ht1.sh#", "only:testvm/ht1.sh"):
+            r = self.keys_of(self.HT1, item)["ky"]
+            self.assertEqual(r.inputs["harness"][item], "missing", item)
+            self.assertIn("harness/" + item, r.unknown)
 
     def test_a_missing_block_or_file_is_unknown(self):
         for text in (self.HT1.replace("luks-vm", "luksvm"), "a\n", self.HT1 + "# t2-only: kylin\n", None):

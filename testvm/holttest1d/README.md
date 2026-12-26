@@ -1833,6 +1833,29 @@ ht1.sh hands `redox`, `sculpt*` and `qubes*` before it reads them, takes
   bko-holt's dump, which judge.py can't be (two dumps that lose a value
   the same way agree).  R11's is probe/zfs-r11-probe.sh, judged by
   `cmp-rig.py r11`.
+- `HT_PROBE_KEY=1` (with `HT_PROBE`, a guest with a passphrase): the
+  passphrase is in the guest's /run/ht-probe-pass, root's alone and in RAM,
+  while the probe runs, sent over ssh's standard input and removed after it.
+- probe/luks-keyslots.sh, an `HT_PROBE` for a LUKS source with
+  `HT_PROBE_KEY=1`: every container's active keyslots, their KDF and cost,
+  and which of them each of the user's keys opens (the passphrase, and the
+  key files crypttab and the initramfs' settings name), each keyslot tried
+  by itself (`cryptsetup open --test-passphrase --key-slot=N`, which an open
+  and mounted container takes too).  It records no key, salt or digest.
+  `cmp-keyslots.py RUN/GUEST` prints both sides per container and what
+  differs: keyslot numbers, costs, a keyslot no key tried opens (load's
+  temporary key, left), and as LOST a key that opened a keyslot in the
+  source and opens none now.  Exit 0 the same, 1 something differs but no
+  key is lost, 3 a key or a container lost, 2 the records can't be compared.
+  It is no part of the run's verdict: run it on the records by hand.  The
+  mixed case, whole:
+
+      cd ~/backotter-work && WEAR_TAG=ht1:RUN:debian13-hostile \
+        HT_NO_T2_ROW=1 HT_KEY_FILE_FROM=boot HT_ANSWER_PROMPT=1 HT_PROBE_KEY=1 \
+        HT_PROBE=$PWD/COPY/testvm/holttest1d/probe/luks-keyslots.sh \
+        COPY/testvm/holttest1d/cmp-launch.sh 2 4 \
+        sudo -E $PWD/COPY/testvm/holttest1d/ht1.sh debian13-hostile RUN
+      COPY/testvm/holttest1d/cmp-keyslots.py /bkoscratch/holttest1d/RUN/debian13-hostile
 - `HT_SOURCE_DISKS='SIZE[,SIZE...]'` (ht1.sh, a plain run of a guest on
   virtio disks; with `HT_NO_T2_ROW=1`): blank disks (`1G`, `512M`) after the
   guest's own, which an `HT_SOURCE_PREP` lays out.  From then on each is a

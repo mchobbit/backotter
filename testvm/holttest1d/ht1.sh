@@ -641,22 +641,29 @@ PY
 # restored system once its boot has settled, before its dump (logs/probe-dst.txt).  Its
 # exit status goes to logs/probe-src.rc and probe-dst.rc and is never a verdict: an
 # oracle that doesn't go through bko-holt's dump, judged by hand or by cmp-rig.py.  It
-# goes with HT_NO_T2_ROW=1: such a run is not its cell's.  (No Test2 cell sets it.)
+# goes with HT_NO_T2_ROW=1: such a run is not its cell's.  HT_PROBE_KEY=1 (probe/luks-keyslots.sh):
+# the guest's passphrase for the script, over ssh's stdin into /run/ht-probe-pass (root's
+# alone, in the guest's RAM) and gone after it.  (No Test2 cell sets them.)
 PROBE=""
 if [[ -n ${HT_PROBE:-} ]]; then
     [[ -f $HT_PROBE && -r $HT_PROBE ]] || { echo "HT_PROBE: no file $HT_PROBE" >&2; exit 2; }
     [[ ${HT_NO_T2_ROW:-} == 1 ]] || { echo "HT_PROBE goes with HT_NO_T2_ROW=1" >&2; exit 2; }
     PROBE=$(realpath "$HT_PROBE")
 fi
+[[ ${HT_PROBE_KEY:-1} == 1 ]] || { echo "HT_PROBE_KEY: 1 or unset, not $HT_PROBE_KEY" >&2; exit 2; }
+[[ -z ${HT_PROBE_KEY:-} || -n $PROBE ]] || { echo "HT_PROBE_KEY goes with HT_PROBE" >&2; exit 2; }
 # ht_probe src|dst KEY: PROBE run in the guest up on PORT, its records in logs/probe-WHO.*.
 ht_probe() {
     [[ -n $PROBE ]] || return 0
     local f=$R/logs/probe-$1 rc
-    if scpk "$2" "$PROBE" root@127.0.0.1:/run/ht-probe 2> "$f.err"; then
-        TMO=300 sshk "$2" 'sh /run/ht-probe; r=$?; rm -f /run/ht-probe; exit $r' > "$f.txt" 2>> "$f.err"; rc=$?
-    else
+    if ! scpk "$2" "$PROBE" root@127.0.0.1:/run/ht-probe 2> "$f.err"; then
         rc=scp; : > "$f.txt"
+    elif [[ ${HT_PROBE_KEY:-} == 1 ]] && ! printf '%s' "$(cat "$gpass")" | sshk "$2" 'umask 077; cat > /run/ht-probe-pass' 2>> "$f.err"; then
+        rc=key; : > "$f.txt"
+    else
+        TMO=300 sshk "$2" 'sh /run/ht-probe; r=$?; rm -f /run/ht-probe; exit $r' > "$f.txt" 2>> "$f.err"; rc=$?
     fi
+    [[ ${HT_PROBE_KEY:-} != 1 ]] || sshk "$2" 'rm -f /run/ht-probe-pass' 2>> "$f.err"
     echo "$rc" > "$f.rc"
     say "note: HT_PROBE ${PROBE##*/} in the $([[ $1 == src ]] && echo source || echo "restored system"): exit $rc, $(wc -l < "$f.txt" | tr -d ' ') lines (logs/probe-$1.txt)"
 }
@@ -1103,7 +1110,8 @@ dbg=""; for v in HT_QUICK HT_THROUGH HT_RESUME HT_KEEP HT_FAIL_AT HT_RESCUER HT_
 [[ -z ${HT_GUEST_KEY:-} ]] || ht_note "set for a test: HT_GUEST_KEY=$gpass"
 # t2-only-end
 # t2-only: probe
-[[ -z $PROBE ]] || ht_note "set for a test: HT_PROBE=$PROBE"
+[[ ${HT_PROBE_KEY:-} != 1 || -n $gpass ]] || { echo "HT_PROBE_KEY: $G has no passphrase" >&2; exit 2; }
+[[ -z $PROBE ]] || ht_note "set for a test: HT_PROBE=$PROBE${HT_PROBE_KEY:+ HT_PROBE_KEY=1}"
 # t2-only-end
 # t2-only: source-disks
 [[ ${HT_SOURCE_PREP_KEY:-} != 1 || -n $gpass ]] || { echo "HT_SOURCE_PREP_KEY: $G has no passphrase" >&2; exit 2; }

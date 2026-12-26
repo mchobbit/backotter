@@ -3,7 +3,8 @@
 //! sparse `.d9` devices as they are), the corpus dumps (holt/tests/corpus/
 //! */src.json), holt's fixtures, and a few made here where the repo keeps
 //! none in a file (EFI load options from efi.rs's own test text, a stick
-//! marker, events and lock lines).  `og2-replay seeds TARGET DIR` writes
+//! marker, events and lock lines; two corpus dumps given a hidden mount,
+//! `covered_seeds`).  `og2-replay seeds TARGET DIR` writes
 //! them; a fuzz job starts from them and the merged corpus.  squashfs,
 //! grubenv, softraid and atimes start empty (§4.1).
 
@@ -127,6 +128,65 @@ fn efi_load_options(root: &Path) -> Vec<Seed> {
         }
     }
     out
+}
+
+/// A tmpfs mounted over the ESP, the last of the dump's mounts: nothing of
+/// it is seen (no `seen`), and the backup has no source there.
+fn esp_under_tmpfs(d: &mut Value) -> Option<()> {
+    let at = "/boot/efi";
+    let esp = d.at_mut(&["storage", "mounts"])?.as_array_mut()?.last_mut().filter(|m| m.get_str("target") == Some(at))?;
+    // What is asked for its size is what is seen there.
+    esp.put("size_bytes", 1u64 << 30);
+    esp.put("used_bytes", 0u64);
+    esp.put("available_bytes", 1u64 << 30);
+    esp.put("covered_by", json::parse(r#"{"target":"/boot/efi","source":"tmpfs","fstype":"tmpfs","device":null,"root":"/"}"#).ok()?);
+    d.at_mut(&["storage", "backup_sources"])?.as_array_mut()?.retain(|s| s.get_str("from") != Some(at));
+    let said = "vda1 holds vfat \"ESP\" that is mounted at /boot/efi but hidden there by a tmpfs, which is mounted over it: no backup of files has what is on it, and a restore brings back at most the boot loader; if it holds data, unmount what hides it, then dump and back up again, or back it up another way";
+    d.at_mut(&["warnings"])?.as_array_mut()?.push(Value::Str(said.into()));
+    Some(())
+}
+
+/// /home/me bound over /home, a btrfs's subvolume: `seen` is `part`, and the
+/// backup's source there is /home still.  The bind is a mount of the dump
+/// too, one that nothing hides (null).
+fn home_under_bind(d: &mut Value) -> Option<()> {
+    let at = "/home";
+    let mounts = d.at_mut(&["storage", "mounts"])?.as_array_mut()?;
+    let home = mounts.iter_mut().find(|m| m.get_str("target") == Some(at) && m.get_str("root") == Some("/@home"))?;
+    let mut bind = home.clone();
+    home.put("covered_by", json::parse(r#"{"target":"/home","source":"/dev/vda2","fstype":"btrfs","device":"vda2","root":"/@home/me","subvol":"/@home","seen":"part"}"#).ok()?);
+    bind.put("root", "/@home/me");
+    bind.put("alias_of", at);
+    bind.put("covered_by", Value::Null);
+    mounts.push(bind);
+    let fs = d.at_mut(&["storage", "btrfs"])?.as_array_mut()?.first_mut()?;
+    let of = fs.get_mut("mounted_subvolumes")?.as_array_mut()?;
+    let i = of.iter().position(|m| m.get_str("target") == Some(at))?;
+    of.insert(i, of[i].clone());
+    // Those of a hidden subvolume can't be read.
+    fs.get_mut("subvolumes")?.as_array_mut()?.iter_mut().find(|s| s.get_str("path") == Some("<FS_TREE>/@home"))?.put("properties", Value::Null);
+    let said = "vda2 holds btrfs whose subvolume @home is mounted at /home but hidden there by /dev/vda2 (btrfs, only its directory /@home/me), which is mounted over it: no backup of files has the rest of what is on it, and a restore won't bring it back; if it holds data, unmount what hides it, then dump and back up again, or back it up another way";
+    d.at_mut(&["warnings"])?.as_array_mut()?.push(Value::Str(said.into()));
+    Some(())
+}
+
+/// `layout`'s dumps with a mount that another one hides (`covered_by`,
+/// holt/src/covered.rs), which no corpus dump has: two of those, with what
+/// `dump` writes for such a mount.  The mutator (`jsonmut`) has no list of
+/// keys to make one from, so load's reader of it (`Cover::from_json`) is
+/// reached from these.  A dump that is gone or has other mounts gives none
+/// (tests/seeds.rs fails).
+pub fn covered_seeds(root: &Path) -> Vec<Seed> {
+    type Edit = fn(&mut Value) -> Option<()>;
+    let of: [(&str, &str, Edit); 2] = [("debian13-4kn", "esp-under-tmpfs", esp_under_tmpfs), ("garuda", "home-under-bind", home_under_bind)];
+    of.into_iter()
+        .filter_map(|(g, what, edit)| {
+            let mut d = parsed(&read(&root.join("holt/tests/corpus").join(g).join("src.json"))?)?;
+            edit(&mut d)?;
+            d.at_mut(&["storage"])?.put("covered_by_recorded", true);
+            Some((format!("corpus-{g}-{what}"), d.compact().into_bytes()))
+        })
+        .collect()
 }
 
 /// LVM metadata text from D9's lvm sample: its printable runs with a `{`.
@@ -302,7 +362,11 @@ fn all_seeds(target: &str, root: &Path) -> Vec<Seed> {
             }
             v
         }
-        "layout" => dumps.iter().map(|(g, b)| (format!("corpus-{g}"), b.clone())).collect(),
+        "layout" => {
+            let mut v: Vec<Seed> = dumps.iter().map(|(g, b)| (format!("corpus-{g}"), b.clone())).collect();
+            v.extend(covered_seeds(root));
+            v
+        }
         "plan_stick" => {
             let mut v: Vec<Seed> = corpus_plans(root).into_iter().map(|(g, b)| (format!("plan-{g}"), prefixed(0, b.lines_first()))).collect();
             v.extend(fixtures(root, "status-json").into_iter().map(|(n, b)| (n, prefixed(1, &b))));

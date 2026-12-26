@@ -31,7 +31,7 @@ holt/src/bytes.rs	read_exact_at	probe	ByteSource's read_exact_at over read_at
 holt/src/bytes.rs	read_some	waiver	one positioned read for FileSource's read_at; no parsing
 holt/src/bytes.rs	read_tail	waiver	a bounded file reader; no parsing
 holt/src/bytes.rs	read_to_string_bounded	waiver	a bounded file reader; no parsing
-holt/src/covered.rs	from_json	layout	Cover::from_json: a mount's covered_by in the dump load reads
+holt/src/covered.rs	from_json	layout	Cover::from_json: a mount's covered_by in the dump load reads; no corpus dump has one, seeds.rs's covered_seeds do
 holt/src/easyos.rs	parse_cmdline	text	
 holt/src/easyos.rs	parse_pupstate	text	
 holt/src/easyos.rs	parse_specs	text	

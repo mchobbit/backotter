@@ -919,7 +919,8 @@ FAIL, working on the SSD (`HT_RAM=0`).
   HoltTest cell due. Until it is, `test_ht1_quiet.py`'s
   `test_each_guest_is_in_the_rows_its_dump_asks_for` fails for this one guest
   and row: a guest with a dump has no exception there that is true of it.
-  Make the edit with the next change to `ht1.sh`.
+  Make the edit with the next change to `ht1.sh` (the user, 2026-12-26); this
+  branch, `feat/mageia10-luks`, stays unmerged until then.
 
 ## Left for the Mac (2026-12-26)
 

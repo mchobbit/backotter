@@ -111,6 +111,11 @@ chimera	*	Chimera Linux	chimera	workaround	bios mbr ext4 xfs swap	6	os_unsupport
 chimera	*	Chimera Linux	chimera-zfs	unsettled	uefi gpt ext4 vfat swap zfs	6	os_unsupported	?	-	-
 chimera	*	Chimera Linux	chimera-uefi	workaround	uefi gpt ext4 vfat swap lvm luks	7	os_unsupported	?	-	-
 anduinos	2	AnduinOS 2	anduinos2	native	uefi gpt vfat swap btrfs	6	os_unsupported	?	-	-
+linuxmint	27	Linux Mint 27	-	native	uefi gpt vfat luks ext4	6	os_unsupported	?	-	-
+parrot	7	Parrot OS 7	parrot7	native	uefi gpt vfat luks btrfs	6	os_unsupported	?	-	-
+openmandriva	*	OpenMandriva Lx ROME	-	native	uefi gpt vfat luks ext4	6	os_unsupported	?	-	-
+openmamba	*	openmamba	openmamba	native	uefi gpt vfat luks btrfs	6	os_unsupported	?	-	-
+mocaccinoos	*	MocaccinoOS	-	native	uefi gpt vfat luks ext4	6	os_unsupported	?	-	-
 pop	24	Pop!_OS 24.04	pop24	workaround	uefi gpt ext4 vfat swap	7	os_unsupported	build-host	-	-
 solus	4	Solus 4	solus49	workaround	uefi gpt ext4 vfat	7	os_unsupported	?	-	-
 aerynos	*	AerynOS	aerynos	workaround	uefi gpt vfat swap f2fs	7	os_unsupported	?	-	-
@@ -137,6 +142,9 @@ puppy	2606	Puppy Linux TrixiePup64 Wayland 2606	-	no	-	1	os_unsupported	?	-	-
 easyos	7	EasyOS 7.5	easyos	no	-	1	os_unsupported	?	-	-
 zimaos	1	ZimaOS 1.8	-	no	-	1	os_unsupported	?	-	-
 deepin	25	deepin 25	deepin25	no	-	1	os_unsupported	?	-	-
+nitrux	7	Nitrux 7	nitrux7	no	-	1	os_unsupported	?	-	-
+openkylin	3	openKylin 3.0	openkylin	no	-	1	os_unsupported	?	-	-
+openkylin	3	openKylin 3.0	openkylin-custom	no	-	1	os_unsupported	?	-	-
 nixos	26	NixOS 26.05	nixos2605	no	-	1	os_unsupported	?	-	-
 guix	-	Guix System	guix15	no	-	1	os_unsupported	?	-	-
 guix	-	Guix System	guix15-bios	no	-	1	os_unsupported	?	-	-

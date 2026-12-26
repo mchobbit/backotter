@@ -557,6 +557,8 @@ mod tests {
             ("easyos", "7.5"),
             ("zimaos", "1.8"),
             ("deepin", "25"),
+            ("nitrux", "7.0.0"),
+            ("openkylin", "3.0"),
             ("nixos", "26.05"),
             ("guix", ""),
         ] {
@@ -581,8 +583,13 @@ mod tests {
             assert!(old.contains(why), "{old}");
         }
         // Those that Mondo could have backed up are for later.
-        for id in ["arch", "void", "slackware", "opensuse-tumbleweed"] {
-            let version = if id == "slackware" { "15.0" } else { "" };
+        for (id, version) in [
+            ("arch", ""),
+            ("void", ""),
+            ("slackware", "15.0"),
+            ("opensuse-tumbleweed", ""),
+            ("linuxmint", "27"),
+        ] {
             let text = named(id, version).text;
             let why = "; bko-holt can restore it, but not from a Mondo backup yet.  Supported are ";
             assert!(text.contains(why), "{text}");

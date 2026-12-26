@@ -41,6 +41,7 @@ use crate::blockdev::{self, BlockDev, Kind};
 use crate::json::{Obj, Value};
 use crate::load::layout::find_device;
 use crate::load::shared::under_dir;
+pub(crate) use crate::mounts::bare;
 use crate::mounts::{self, Mount};
 use crate::report::BackupSource;
 use crate::sys::Sys;
@@ -219,13 +220,6 @@ pub(crate) fn subvol(e: &Value) -> Option<String> {
         .then(|| mounts::kernel_subvol(o))
         .flatten()
         .map(bare)
-}
-
-/// A subvolume as the kernel writes it, and with it `storage.mounts`,
-/// `storage.backup_sources` and `storage.btrfs`' `mounted_subvolumes`, without
-/// its slashes and escapes.
-pub(crate) fn bare(subvol: &str) -> String {
-    mounts::unescape(subvol).trim_matches('/').to_string()
 }
 
 /// The other way round.  (`bare` needs no more escaped than this.)

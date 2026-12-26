@@ -16770,32 +16770,32 @@ impl Builder<'_> {
     /// the other's, whose GRUB menu lists this one, and with no entry the
     /// fallback's directory is picked when no name tells (elementary's,
     /// `esp_bootloader_id`).  The names, in its order: Calamares's label,
-    /// the os-release ID, `GRUB_DISTRIBUTOR`'s first word; and "ubuntu" for
-    /// `EFI_UBUNTU_IDS`, "debian" for LMDE.  After it, the names
-    /// themselves, there or not: the installer's directory and the one
-    /// grub-install makes of `GRUB_DISTRIBUTOR` can differ (elementary's
-    /// EFI/ubuntu and EFI/elementary, Linux Lite's EFI/Linux_Lite and
-    /// EFI/linux), and the fallback can be a copy of either's loader.
+    /// the os-release ID (for LMDE "debian" ahead of it: its GRUB doesn't
+    /// work from a stale EFI/linuxmint, `esp_bootloader_id`),
+    /// `GRUB_DISTRIBUTOR`'s first word; and "ubuntu" for `EFI_UBUNTU_IDS`
+    /// but LMDE.  After it, the names themselves, there or not: the
+    /// installer's directory and the one grub-install makes of
+    /// `GRUB_DISTRIBUTOR` can differ (elementary's EFI/ubuntu and
+    /// EFI/elementary, Linux Lite's EFI/Linux_Lite and EFI/linux), and the
+    /// fallback can be a copy of either's loader.
     fn own_efi_dirs(&self, id: &str) -> Vec<String> {
         let os = self.layout.str_at(&["os", "id"]);
         let distributor = self
             .layout
             .str_at(&["boot", "grub", "default_grub", "GRUB_DISTRIBUTOR"])
             .filter(|d| !d.contains(['$', '`']));
+        let lmde = self.is_lmde();
         let names: Vec<String> = [
             distributor
                 .filter(|d| d.contains([' ', '/', '(', ')']))
                 .map(calamares_efi_label),
+            lmde.then(|| "debian".to_string()),
             os.map(str::to_string),
             distributor
                 .and_then(|d| d.split_whitespace().next())
                 .map(str::to_string),
-            if self.is_lmde() {
-                Some("debian".to_string())
-            } else {
-                os.filter(|i| EFI_UBUNTU_IDS.contains(i))
-                    .map(|_| "ubuntu".to_string())
-            },
+            os.filter(|i| EFI_UBUNTU_IDS.contains(i) && !lmde)
+                .map(|_| "ubuntu".to_string()),
         ]
         .into_iter()
         .flatten()
@@ -17713,6 +17713,14 @@ impl Builder<'_> {
         //    a leftover EFI/arch gets the stale "arch", and its booting
         //    fallback, a copy of EFI/GRUB's image, is not renewed: the
         //    plan says so (`unrenewed_fallback`).
+        //    LMDE's ID is Mint's, its directory EFI/debian: the signed GRUB
+        //    looks for its menu there only (its 50_lmde.cfg says so and
+        //    sets GRUB_DISTRIBUTOR="Debian"), so an EFI/linuxmint beside it
+        //    is stale, and an EFI/ubuntu another system's, with that file
+        //    or without.
+        if let Some(id) = named(&all, "debian").filter(|_| self.is_lmde()) {
+            return id;
+        }
         if let Some(id) = self
             .layout
             .str_at(&["os", "id"])
@@ -17738,12 +17746,6 @@ impl Builder<'_> {
             .and_then(|d| d.split_whitespace().next())
             .and_then(|d| named(&all, d))
         {
-            return id;
-        }
-        //    LMDE's is "Debian", in a file of its own (50_lmde.cfg): without
-        //    it EFI/debian is still the one, never a Mint's or an Ubuntu's
-        //    EFI/ubuntu.
-        if let Some(id) = named(&all, "debian").filter(|_| self.is_lmde()) {
             return id;
         }
         // Nothing names the source's directory from here on, and steps 5

@@ -606,6 +606,8 @@ pub fn peppermint_codename_ok(id: &str, codename: Option<&str>) -> bool {
 /// release: Mint's own ID, with LMDE's numbers (7 in 2025, when the
 /// Ubuntu-based Mint was at 22).  Load goes by it, as LMDE has Debian's GRUB
 /// and not Ubuntu's; which release is supported is `SUPPORTED`'s to say.
+/// Under 20 are also the old Ubuntu-based Mints (17 to 19, say), for which
+/// this is wrong: load refuses them before it asks (its layout check).
 pub fn is_lmde(id: &str, version_id: &str) -> bool {
     let major = version_id.split('.').next().unwrap_or("");
     id == "linuxmint" && major.parse::<u32>().is_ok_and(|m| m < 20)

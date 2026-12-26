@@ -14,8 +14,9 @@
 //! Debian 13 underneath: initramfs-tools (cryptroot), Debian's GRUB 2.12
 //! and shim from the ISO's pool, `GRUB_DISTRIBUTOR="Debian"`
 //! (grub.d/50_lmde.cfg, as the signed GRUB looks in EFI/debian only), so
-//! EFI/debian and the NVRAM entry "debian"; what Debian's grub-install
-//! writes there is as on Debian 13, not yet seen on an installed LMDE.
+//! EFI/debian and the NVRAM entry "debian".  What Debian's grub-install
+//! writes there, and that it writes no EFI/BOOT, is as seen on an LMDE 7
+//! installed on a virtual disk (rehearsal run 2, before its first boot).
 //! os-release has Mint's ID, so load must tell it from the Ubuntu-based
 //! Mint, whose directory is EFI/ubuntu (`osrel::is_lmde`).
 //! grub.d/61_live-installer.cfg puts `cryptdevice=`, `root=` and `resume=`
@@ -450,15 +451,22 @@ fn lmde7_partitions_to_the_sector() {
 
 /// LMDE 7 is planned exactly as Debian 13 is, whose tools these are: the
 /// same dump read as Debian 13's plans the same, word for word, notes too;
-/// also with --removable (Debian's --force-extra-removable) and
-/// --no-nvram, and with no version of GRUB's package in the dump, where
-/// Mint's ID alone would say that grub-install is Ubuntu's.
+/// also with --removable (Debian's --force-extra-removable), --no-nvram
+/// and --reformat, and with no version of GRUB's package in the dump.  On
+/// the installer's ESP that holds even for a load that takes LMDE for the
+/// Ubuntu-based Mint; on one shared with a real Ubuntu, whose entry started
+/// the source, only for one that knows it.
 #[test]
 fn lmde7_plans_as_debian13() {
-    let v = dump(Kind::Stock);
-    for extra in [&[][..], &["--removable"], &["--no-nvram"], &["--reformat", "/=btrfs"]] {
-        plan_as_debian(&v, extra);
-        plan_as_debian(&no_grub_version(&v), extra);
+    let shared = lmde7(Kind::Stock);
+    beside_ubuntu(&shared, [1, 0], 1);
+    for v in [dump(Kind::Stock), run(&shared, true, FakeRunner::default())] {
+        for extra in [&[][..], &["--removable"], &["--no-nvram"], &["--reformat", "/=btrfs"]] {
+            for v in [&v, &no_grub_version(&v)] {
+                let bt = text(&plan_as_debian(v, extra), Stage::Boot);
+                assert!(bt.contains("--bootloader-id=debian") && !bt.contains("--bootloader-id=ubuntu"), "{extra:?}: {bt}");
+            }
+        }
     }
 }
 
@@ -533,6 +541,49 @@ fn lmde7_beside_ubuntu() {
             assert!(n.contains("is a copy of EFI/ubuntu's loader, not renewed: GRUB is written to EFI/debian"), "{n}");
         }
     }
+}
+
+/// GRUB is written to EFI/debian also when Ubuntu's entry started the
+/// source and 50_lmde.cfg is gone, so that nothing but `osrel::is_lmde`
+/// names the directory; and a stale EFI/linuxmint, by the os-release ID,
+/// never goes before it: with no boot entry, or with Ubuntu's alone.  A
+/// boot entry that names EFI/linuxmint is followed.
+#[test]
+fn lmde7_own_directory_is_debians() {
+    const SHELL: &str = "`( . /etc/os-release && echo ${NAME} )`";
+    let written = |v: &Value| -> String {
+        let bt = text(&plan_of(v, &[]).unwrap(), Stage::Boot);
+        let id = bt.split("--bootloader-id=").nth(1).expect(&bt);
+        id.split_whitespace().next().unwrap().to_string()
+    };
+    let without_50_lmde = |v: &Value| {
+        let mut v = v.clone();
+        set_at(&mut v, &["boot", "grub", "default_grub", "GRUB_DISTRIBUTOR"], Value::Str(SHELL.into()));
+        v
+    };
+    for stale in [false, true] {
+        let t = lmde7(Kind::Stock);
+        beside_ubuntu(&t, [1, 0], 1);
+        if stale {
+            t.file("/boot/efi/EFI/linuxmint/shimx64.efi", vec![5u8; 300])
+                .file("/boot/efi/EFI/linuxmint/grubx64.efi", vec![6u8; 400]);
+        }
+        let v = run(&t, true, FakeRunner::default());
+        // Ubuntu's entry only: LMDE's own is gone from NVRAM.
+        let mut ubuntus = v.clone();
+        let entries: Vec<Value> = arr(&v, &["boot", "efi", "entries"]).iter().filter(|e| s(e, &["file"]) == UBUNTUS).cloned().collect();
+        assert_eq!(entries.len(), 1);
+        set_at(&mut ubuntus, &["boot", "efi", "entries"], Value::Arr(entries));
+        for (what, v) in [("both", v), ("Ubuntu's", ubuntus), ("none", v_without_entries(&t))] {
+            assert_eq!(written(&v), "debian", "entries: {what}, stale: {stale}");
+            assert_eq!(written(&without_50_lmde(&v)), "debian", "no 50_lmde.cfg, entries: {what}, stale: {stale}");
+        }
+    }
+    let t = lmde7(Kind::Stock);
+    t.file(&var("Boot0000"), efi_load_option("mint", 1, 4096, 32768, ESP_PART, "\\EFI\\linuxmint\\shimx64.efi"))
+        .file("/boot/efi/EFI/linuxmint/shimx64.efi", vec![5u8; 300])
+        .file("/boot/efi/EFI/linuxmint/grubx64.efi", vec![6u8; 400]);
+    assert_eq!(written(&run(&t, true, FakeRunner::default())), "linuxmint");
 }
 
 /// T's dump with no boot entry.

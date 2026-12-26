@@ -378,7 +378,9 @@ so the drive and nodrive boots did not run:
   `restorecon -v` on the drop-in, and on its directory when that holds
   nothing else, after writing it and also when it is unchanged (machines
   adopted before the fix); never `-R`, and a failure is only a note. The
-  rehearsal's `labels adopt` check doesn't cover the path yet.
+  rehearsal's `labels adopt` check now covers the path, and `sleep_labels`
+  checks that the directory and the drop-in exist and are `systemd_conf_t`
+  (`sleep-labels.txt`). No rehearsal has run with these checks yet.
 - Also on the disk, not seen by the check: two AVC denials at boot
   (`nnp_transition` and `connectto` for `udevadm settle` in
   `ultramarine-dgpu-detect.service`). They are the image's own at every

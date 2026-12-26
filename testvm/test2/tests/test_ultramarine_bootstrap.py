@@ -741,13 +741,41 @@ class RehearsalBs1(unittest.TestCase):
 
     def test_both_label_checks_use_labels(self):
         self.assertNotIn("restorecon -nvR /", QTEXT)
-        # The paths of rehearsal 4's check, unchanged.  Not yet
-        # /etc/systemd/sleep.conf.d: bs1-adopt leaves it etc_t where the
-        # policy wants systemd_conf_t (docs/design/ultramarine.md, Fourth run).
+        # The paths of rehearsal 4's check, and /etc/systemd/sleep.conf.d,
+        # which bs1-adopt left etc_t then (docs/design/ultramarine.md,
+        # Fourth run).
         self.assertIn("labels adopt /etc/crypttab /etc/backshot1 /etc/dracut.conf.d /usr/local/lib/backshot1 /etc/ssh "
-                      "/root/.ssh\n", QTEXT)
+                      "/root/.ssh /etc/systemd/sleep.conf.d\n", QTEXT)
         self.assertIn("labels ultramarine /root/.ssh /root/tester-password /etc/ssh /etc/crypttab /etc/fstab "
                       "/etc/hostname /home/tester\n", QTEXT)
+
+    def test_sleep_drop_in_is_there_and_systemd_conf_t(self):
+        # labels skips a path that isn't there, so this check asks for both.
+        adopt = function("adopt", QTEXT)
+        self.assertRegex(adopt, r'(?m)^    check "[^"]*\(sleep-labels\.txt\)" sleep_labels$')
+        self.assertLess(adopt.index('"sh $BS1/bs1-adopt" >"$W/adopt.log"'), adopt.index(" sleep_labels\n"))
+        d = "/etc/systemd/sleep.conf.d"
+        f = d + "/90-backshot1.conf"
+        self.assertIn(f, (BS1 / "bs1-adopt").read_text())
+        good, user, etc = "system_u:object_r:systemd_conf_t:s0", "unconfined_u:object_r:systemd_conf_t:s0", "unconfined_u:object_r:etc_t:s0"
+        for labels, ok in (({d: good, f: good}, True), ({d: user, f: user}, True),
+                           ({d: etc, f: etc}, False), ({d: good, f: etc}, False), ({d: etc, f: good}, False),
+                           ({d: good}, False), ({}, False), ({d: "?", f: "?"}, False)):
+            with self.subTest(labels=labels), tempfile.TemporaryDirectory() as t:
+                # A stub stat: the label and name of each path LABELS has.
+                stat = Path(t) / "stat"
+                stat.write_text("#!/bin/sh\ntest \"$1 $2\" = '-c %C %n' || exit 2\nshift 2\nrc=0\n"
+                                'for p; do case $p in\n' + "".join(f"{p}) echo '{c} {p}' ;;\n" for p, c in labels.items()) +
+                                '*) echo "stat: cannot statx $p" >&2; rc=1 ;;\nesac; done\nexit $rc\n')
+                stat.chmod(0o755)
+                script = (f'W={t}\non() {{ shift; sh -c "$*"; }}\n{line("SLEEP_D", QTEXT)}\n' +
+                          function("sleep_labels", QTEXT) + "sleep_labels")
+                r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30,
+                                   env={**os.environ, "PATH": f"{t}:{os.environ['PATH']}"})
+                self.assertEqual((r.returncode == 0, r.stderr), (ok, ""))
+                rec = (Path(t) / "sleep-labels.txt").read_text()
+                for p in (d, f):
+                    self.assertIn(f"{labels[p]} {p}\n" if p in labels else f"cannot statx {p}\n", rec)
 
     def test_installer_line_in_the_rehearsal(self):
         # The rehearsal's view of the installer's crypttab, the script's own.

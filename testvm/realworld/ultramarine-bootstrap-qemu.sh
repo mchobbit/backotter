@@ -192,6 +192,15 @@ labels() {
              test \$# -gt 0 && restorecon -nvR \"\$@\"" >"$W/restorecon-$n.txt" 2>&1 && test ! -s "$W/restorecon-$n.txt"
 }
 
+# sleep_labels: bs1-adopt's sleep drop-in and its directory are there, both
+# systemd_conf_t (labels would skip them if they weren't); kept in
+# $W/sleep-labels.txt.  Only the type: restorecon without -F leaves the user.
+SLEEP_D=/etc/systemd/sleep.conf.d
+sleep_labels() {
+    on root "stat -c '%C %n' $SLEEP_D $SLEEP_D/90-backshot1.conf" >"$W/sleep-labels.txt" 2>&1 &&
+        test "$(grep -cE "^[a-z_]+:object_r:systemd_conf_t:s0 $SLEEP_D(/90-backshot1\.conf)?\$" "$W/sleep-labels.txt")" = 2
+}
+
 qemu_pid=
 vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
     local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
@@ -388,8 +397,9 @@ adopt() {
     on root 'lsinitrd -f etc/crypttab /boot/initramfs-$(uname -r).img' >"$W/initramfs-crypttab.txt" 2>&1 || true
     check "the remade initramfs's crypttab gives luks-<UUID> the drive's key" \
         grep -qE "^luks-${uuid}[[:space:]]+(UUID=|/dev/disk/by-uuid/)${uuid}[[:space:]]+${KEYSPEC}[[:space:]]" "$W/initramfs-crypttab.txt"
-    check "SELinux: crypttab's and the remade files' labels are the policy's (restorecon-adopt.txt)" \
-        labels adopt /etc/crypttab /etc/backshot1 /etc/dracut.conf.d /usr/local/lib/backshot1 /etc/ssh /root/.ssh
+    check "SELinux: crypttab's, the remade files' and the sleep drop-in's labels are the policy's (restorecon-adopt.txt)" \
+        labels adopt /etc/crypttab /etc/backshot1 /etc/dracut.conf.d /usr/local/lib/backshot1 /etc/ssh /root/.ssh /etc/systemd/sleep.conf.d
+    check "SELinux: the sleep drop-in and its directory are there, both systemd_conf_t (sleep-labels.txt)" sleep_labels
     on root "$ADOPT_FILES; $LUKS_FILES" >"$W/adopt-files.txt" || true
     set +e
     on root "sh $BS1/bs1-adopt" >"$W/adopt-2.log" 2>&1

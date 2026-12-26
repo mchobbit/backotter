@@ -2710,6 +2710,11 @@ fn run_core(
             if let Err(e) = kept::not_begun(sys) {
                 log_line(&mut log, &format!("note: {e}"));
             }
+            if opts.removable {
+                if let Err(e) = kept::fallback_written(sys) {
+                    log_line(&mut log, &format!("note: {e}"));
+                }
+            }
         }
         // Every command ran and is on the disks: the stage is no longer
         // under way, and its read-back decides.
@@ -10855,6 +10860,27 @@ mod tests {
         }
     }
 
+    /// What the fallback loader was goes too once a stage with --removable,
+    /// which writes one, has ended.
+    #[test]
+    fn a_boot_stage_with_removable_forgets_the_old_fallback() {
+        let (t, s, a, _) = two_restores("load-exec-kept-removable");
+        let is_grub = kept::fallback_is_grub();
+        let boot = |extra: &[&str], stops: bool| {
+            let o = [&["--map", "vda=vdb", "--only", "boot", "--commit"][..], extra].concat();
+            let step = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                t.file(&is_grub, "");
+                if stops { Err("stopped".into()) } else { Ok(Vec::new()) }
+            };
+            let (code, out, err) = run_with(&a, &opts_of(&o), &s, &[Stage::Boot], &step);
+            assert_eq!(code == EXIT_OK, !stops, "{out}{err}");
+            t.p(&is_grub).exists()
+        };
+        assert!(boot(&[], false));
+        assert!(boot(&["--removable"], true));
+        assert!(!boot(&["--removable"], false));
+    }
+
     /// The discard under --json: one warning, of the stage's first command;
     /// atimes alone, which every boot stage leaves, are only noted.
     #[test]
@@ -10888,7 +10914,8 @@ mod tests {
             "{said:?}"
         );
         assert_eq!(boot(&a).len(), 1, "its own were discarded");
-        put(&["atimes.before.gz"]);
+        // Slackware's half-made copy: nothing was changed yet, or all is back.
+        put(&["atimes.before.gz", "slackware-initrd.new/etc.time"]);
         assert!(boot(&b).is_empty());
         assert!(!t.p(&format!("{RUN_DIR}/atimes.before.gz")).exists());
         // An older bko-holt's, which say nothing.
@@ -11220,7 +11247,10 @@ mod tests {
             return;
         }
         let (code, _, err) = boot_with_lvm(&t, &s, &b, &|| Ok(Vec::new()));
-        mode(0o700);
+        // No part of them is left under their own name.
+        assert!(!dir.exists());
+        let dir = t.p(&format!("{RUN_DIR}/lvm-devices.new"));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(code, EXIT_FAILED, "{err}");
         let (_, said) = boot_to_its_end(&t, &s, &a);
         assert!(

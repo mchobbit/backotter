@@ -15973,14 +15973,14 @@ fn stopped_anywhere_and_run_again(
 /// Slackware's mkinitrd between the step that keeps /etc/ld.so.cache, the
 /// aux-cache, their directories' times and the tree's /dev, and those that
 /// put them back: stopped anywhere and run again, the tree is as after one
-/// run, whatever of them the source had.
-#[test]
-fn slackwares_library_cache_survives_a_stop_anywhere() {
+/// run.  With SOURCE_HAS them, or none.  MOUNTED_LATE: from what a run with
+/// neither /var nor /boot mounted left, stopped after mkinitrd.
+fn slackware_stopped_anywhere(name: &str, source_has: bool, mounted_late: bool) {
     if std::process::Command::new("bash").args(["-c", "true"]).output().is_err() {
         eprintln!("skipped: no bash");
         return;
     }
-    let t = crate::testutil::TempDir::new("slackware-again");
+    let t = crate::testutil::TempDir::new(&format!("slackware-again-{name}"));
     let (root, run) = (t.path().join("target"), t.path().join("run"));
     // Made for a kernel more than is there: mkinitrd makes it again.
     let j = corpus_json("slackware15-uefi").replace("mkinitrd -c -k 5.15.19 ", "mkinitrd -c -k 5.15.18:5.15.19 ");
@@ -16006,72 +16006,120 @@ fn slackwares_library_cache_survives_a_stop_anywhere() {
         "{steps:?}"
     );
     let r = root.display();
-    // mkinitrd: its tree's /dev from the rescue's disks, then ldconfig.
+    // mkinitrd: its tree's /dev from the rescue's disks, then ldconfig,
+    // which makes its own directory in /var/cache, but not that.
     let chroot = format!(
         r#"r={r}
 case "$2" in
-mkinitrd) rm -rf $r/boot/initrd-tree/dev; mkdir -p $r/boot/initrd-tree/dev $r/var/cache/ldconfig
+mkinitrd) rm -rf $r/boot/initrd-tree/dev; mkdir -p $r/boot/initrd-tree/dev
   echo rescue > $r/boot/initrd-tree/dev/vdb; echo rescue > $r/boot/initrd.gz
-  for f in etc/ld.so.cache var/cache/ldconfig/aux-cache; do echo rescue > $r/$f~; mv $r/$f~ $r/$f; done ;;
+  [ ! -d $r/var/cache ] || mkdir -p $r/var/cache/ldconfig
+  for f in etc/ld.so.cache var/cache/ldconfig/aux-cache; do
+    [ ! -d $r/${{f%/*}} ] || {{ echo rescue > $r/$f~; mv $r/$f~ $r/$f; }}
+  done ;;
 *) cat $r/boot/initrd-tree/dev/* > $r/boot/initrd.gz ;;
 esac"#
     );
     let bin = fakes(t.path(), &[("chroot", chroot)]);
-    let put = |f: &str| {
-        let p = root.join(f);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(&p, format!("the source's {f}")).unwrap();
-        age(&p);
-    };
     const ALL: [&str; 3] = [
         "etc/ld.so.cache",
         "var/cache/ldconfig/aux-cache",
         "boot/initrd-tree/dev/vda",
     ];
-    for (name, has) in [("all", &ALL[..]), ("nothing", &[])] {
-        let fresh = || {
-            let _ = std::fs::remove_dir_all(&root);
-            std::fs::create_dir_all(root.join("etc")).unwrap();
-            std::fs::create_dir_all(root.join("var/cache")).unwrap();
-            std::fs::create_dir_all(root.join("boot/initrd-tree")).unwrap();
-            has.iter().for_each(|f| put(f));
-            age(&root.join("etc"));
-            if root.join("var/cache/ldconfig").exists() {
-                age(&root.join("var/cache/ldconfig"));
+    let tree = || {
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["etc", "var/cache", "boot/initrd-tree"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for f in ALL.iter().filter(|_| source_has) {
+            let p = root.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, format!("the source's {f}")).unwrap();
+            age(&p);
+        }
+        for d in ["etc", "var/cache/ldconfig"] {
+            if root.join(d).exists() {
+                age(&root.join(d));
             }
-        };
-        let state = || {
-            let mut s = String::new();
-            for f in ALL.iter().chain(&["boot/initrd-tree/dev/vdb", "boot/initrd.gz"]) {
-                s += &format!("{f}: {:?}\n", std::fs::read_to_string(root.join(f)).ok());
+        }
+    };
+    let mv = |from: &str, to: &str| std::fs::rename(root.join(from), root.join(to)).unwrap();
+    let fresh = || {
+        tree();
+        if mounted_late {
+            for d in ["var", "boot"] {
+                mv(d, &format!("{d}.fs"));
+                std::fs::create_dir(root.join(d)).unwrap();
             }
-            for f in ["etc", "var/cache/ldconfig", ALL[0], ALL[1]] {
-                let old = std::fs::metadata(root.join(f)).ok().map(|m| m.modified().unwrap());
-                s += &format!("{f}: {old:?}\n");
+            assert!(run_steps(&steps, &bin, Some((steps.len() - 1, 0))));
+            for d in ["var", "boot"] {
+                mv(d, &format!("{d}.under"));
+                mv(&format!("{d}.fs"), d);
             }
-            s
-        };
+        }
+    };
+    let state = || {
+        let mut s = String::new();
+        for f in ALL.iter().chain(&["boot/initrd-tree/dev/vdb", "boot/initrd.gz"]) {
+            s += &format!("{f}: {:?}\n", std::fs::read_to_string(root.join(f)).ok());
+        }
+        for f in ["etc", "var/cache/ldconfig", ALL[0], ALL[1]] {
+            let old = std::fs::metadata(root.join(f)).ok().map(|m| m.modified().unwrap());
+            s += &format!("{f}: {old:?}\n");
+        }
+        s
+    };
+    tree();
+    let was = state();
+    stopped_anywhere_and_run_again(name, &steps, &bin, &run, &fresh, &state);
+    // And that one run is the source's, but for the image.
+    let now = state();
+    let of = |s: &str| {
+        let not = |l: &&str| !l.contains("initrd");
+        s.lines().filter(not).map(str::to_string).collect::<Vec<_>>()
+    };
+    assert_eq!(of(&now), of(&was), "{name}");
+    assert_eq!(
+        now.contains("boot/initrd.gz: Some(\"the source's"),
+        source_has,
+        "{name}: {now}"
+    );
+    // The put-back alone, by hand, removes nothing that was restored.
+    if mounted_late && source_has {
+        std::fs::remove_dir_all(&run).unwrap();
+        std::fs::create_dir_all(&run).unwrap();
         fresh();
-        let was = state();
-        stopped_anywhere_and_run_again(name, &steps, &bin, &run, &fresh, &state);
-        // And that one run is the source's, but for the image.
-        let now = state();
-        let of = |s: &str| {
-            let not = |l: &&str| !l.contains("initrd");
-            s.lines().filter(not).map(str::to_string).collect::<Vec<_>>()
-        };
-        assert_eq!(of(&now), of(&was), "{name}");
-        assert_eq!(
-            now.contains("boot/initrd.gz: Some(\"the source's"),
-            has.contains(&ALL[2]),
-            "{name}: {now}"
-        );
+        assert!(!run_steps(&steps[steps.len() - 1..], &bin, None));
+        assert_eq!(of(&state()), of(&was), "{name}: by hand");
     }
 }
 
+#[test]
+fn slackwares_library_cache_survives_a_stop_anywhere() {
+    slackware_stopped_anywhere("all", true, false);
+}
+
+#[test]
+fn slackwares_having_no_library_cache_survives_a_stop_anywhere() {
+    slackware_stopped_anywhere("nothing", false, false);
+}
+
+/// The first run had neither /var nor /boot mounted: what is there of the
+/// source's once they are is kept, never removed as what mkinitrd made.
+#[test]
+fn slackwares_library_cache_survives_a_stop_anywhere_with_var_mounted_late() {
+    slackware_stopped_anywhere("late", true, true);
+}
+
+#[test]
+fn slackwares_having_no_library_cache_survives_with_var_mounted_late() {
+    slackware_stopped_anywhere("late-nothing", false, true);
+}
+
 /// --reformat's fallback loader: whether it was a copy of GRUB is told
-/// before the first grub-install, once, so a stage stopped anywhere and run
-/// again renews it as one run does, and never one that was no copy.
+/// before the first grub-install, so a stage stopped anywhere and run again
+/// renews it as one run does, and never one that was no copy.  Where the ESP
+/// wasn't mounted in the first run, the compare is made in the next.
 #[test]
 fn a_reformats_fallback_is_renewed_after_a_stop_anywhere() {
     if std::process::Command::new("bash").args(["-c", "true"]).output().is_err() {
@@ -16123,7 +16171,13 @@ fn a_reformats_fallback_is_renewed_after_a_stop_anywhere() {
         };
         let state = || format!("{:?}", std::fs::read_to_string(&fallback).ok());
         stopped_anywhere_and_run_again(name, &steps, &bin, &run, &fresh, &state);
-        assert_eq!(state(), format!("{:?}", then.map(str::to_string)), "{name}");
+        let then = format!("{:?}", then.map(str::to_string));
+        assert_eq!(state(), then, "{name}");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(run_steps(&steps, &bin, Some((1, 0))));
+        fresh();
+        assert!(!run_steps(&steps, &bin, None));
+        assert_eq!(state(), then, "{name}: the ESP mounted late");
     }
 }
 

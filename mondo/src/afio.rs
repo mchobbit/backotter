@@ -21,11 +21,6 @@ pub const LINK_SUSPECT: usize = 1023;
 
 const TRAILER: &[u8] = b"TRAILER!!!";
 
-const S_IFMT: u32 = 0o170_000;
-const S_IFREG: u32 = 0o100_000;
-const S_IFDIR: u32 = 0o040_000;
-const S_IFLNK: u32 = 0o120_000;
-
 pub struct Reader {
     src: Arc<dyn Source>,
     codec: Option<Codec>,
@@ -33,50 +28,9 @@ pub struct Reader {
     pos: u64,
     /// The data of the file `step` gave last, until they're asked for.
     data: Option<Data>,
-    /// The group with these marks, as an index into `groups`; `None` for
-    /// more than one, which only an afio before 2.4.8 makes: it cut inode
-    /// numbers to 16 bits.
-    keys: HashMap<(LinkKey, Owner), Option<usize>>,
-    /// Of the groups that have data: another owner's.
-    full: HashSet<LinkKey>,
-    groups: Vec<Group>,
+    links: Links,
     /// An entry whose doubtful target has just been told.
     ready: Option<Step>,
-}
-
-#[derive(Clone)]
-struct Data {
-    range: Range,
-    /// What the header says there is.
-    size: u64,
-    packed: Option<Codec>,
-}
-
-/// What two names of one file have in common in one set.  Of the device
-/// only 16 bits: a 070707 header holds no more, and one file's names can
-/// have headers of both kinds.
-#[derive(PartialEq, Eq, Hash)]
-struct LinkKey {
-    ino: u64,
-    dev: u32,
-    mtime: i64,
-    mode: u32,
-}
-
-/// User and group.  afio doesn't look at them for its links, so two names
-/// with different ones are either two files or one whose owner was changed.
-type Owner = (u32, u32);
-
-/// The names of one file with more than one.
-struct Group {
-    /// The one with the data; `None` if it can't be made.
-    first: Option<RelPath>,
-    others: Vec<RelPath>,
-    nlink: u32,
-    /// A symbolic link whose target may be cut.
-    suspect: bool,
-    /// Where a regular file's data are.
-    data: Option<Data>,
 }
 
 impl Reader {
@@ -89,9 +43,7 @@ impl Reader {
             tools,
             pos: 0,
             data: None,
-            keys: HashMap::new(),
-            full: HashSet::new(),
-            groups: Vec::new(),
+            links: Links::default(),
             ready: None,
         }
     }
@@ -137,237 +89,8 @@ impl Reader {
             }
         }
         self.pos = self.src.size();
-        let split_links = self.groups.drain(..).filter_map(|g| {
-            let mut seen = HashSet::new();
-            let names: Vec<_> = g
-                .first
-                .into_iter()
-                .chain(g.others)
-                .filter(|n| seen.insert(n.clone()))
-                .collect();
-            let split = !names.is_empty() && names.len() < g.nlink as usize;
-            split.then_some(SplitLink {
-                names,
-                nlink: g.nlink,
-            })
-        });
-        Ok(Step::End(SetEnd {
-            split_links: split_links.collect(),
-            notes,
-        }))
-    }
-
-    /// The member's kind, or why it gives no file.  START is where its data
-    /// are.
-    fn kind(&self, h: &Header, start: u64) -> Result<Kind, (Code, String)> {
-        // Linux's own packing of a device number.
-        let device = || {
-            let r = match h.rdev {
-                // Too big for the field, or 0 itself.
-                0 => {
-                    let ino = u32::try_from(h.ino & 0xffff).unwrap_or(0);
-                    h.dev << 16 | ino
-                }
-                r => r,
-            };
-            let major = r >> 8 & 0xfff;
-            (major, r & 0xff | r >> 12 & 0xf_ff00)
-        };
-        Ok(match h.mode & S_IFMT {
-            S_IFREG => Kind::File,
-            S_IFDIR => Kind::Dir,
-            0o020_000 => {
-                let (major, minor) = device();
-                Kind::Char { major, minor }
-            }
-            0o060_000 => {
-                let (major, minor) = device();
-                Kind::Block { major, minor }
-            }
-            0o010_000 => Kind::Fifo,
-            0o140_000 => Kind::Socket,
-            S_IFLNK => {
-                let bad = |t: &str| Err((Code::DataDamaged, t.to_owned()));
-                if h.size == 0 {
-                    return bad("a symbolic link without its target");
-                }
-                if h.size >= NAME_MAX {
-                    return bad("a symbolic link's target longer than Linux allows");
-                }
-                let Ok(target) = self.get(start, h.size) else {
-                    return bad("a symbolic link's target can't be read");
-                };
-                if target.contains(&0) {
-                    return bad("a symbolic link's target with a NUL byte");
-                }
-                Kind::Symlink { target }
-            }
-            t => {
-                return Err((
-                    Code::Unsupported,
-                    format!("a member of an unknown type ({t:o})"),
-                ));
-            }
-        })
-    }
-
-    /// The group that PATH is one more name in.  `None`: it stands for
-    /// itself.
-    fn link(&self, h: &Header) -> Option<Result<usize, (Code, String)>> {
-        if !h.linked() || h.size > 0 {
-            return None;
-        }
-        let why = match self.keys.get(&(h.key(), h.owner())) {
-            Some(&Some(i)) if self.groups[i].first.is_some() => return Some(Ok(i)),
-            Some(Some(_)) => "a hard link to a member that can't be made",
-            Some(None) => {
-                "a hard link, and the set has several files with its inode number, owner, mode \
-                 and time: it can't be told which it is one to"
-            }
-            // An empty file or a device is all there by itself.
-            None if self.full.contains(&h.key()) => {
-                "a hard link, and the file it seems to be one to has another owner"
-            }
-            None => return None,
-        };
-        Some(Err((Code::LinkTarget, why.into())))
-    }
-
-    /// A member with other names to come.  FIRST is `None` if it can't be
-    /// made.
-    fn group(&mut self, h: &Header, first: Option<RelPath>) -> usize {
-        let i = self.groups.len();
-        let known = self.keys.entry((h.key(), h.owner()));
-        known.and_modify(|g| *g = None).or_insert(Some(i));
-        if h.size > 0 {
-            self.full.insert(h.key());
-        }
-        self.groups.push(Group {
-            first,
-            others: Vec::new(),
-            nlink: h.nlink,
-            suspect: false,
-            data: None,
-        });
-        i
-    }
-
-    fn member(&mut self, h: &Header, mut name: Vec<u8>, start: u64) -> Step {
-        let skipped = |name, (code, text)| Step::Skipped { name, code, text };
-        let regular = h.mode & S_IFMT == S_IFREG;
-        // The bits are afio's own, in the device field of a regular file.
-        let (stored, control) = (h.rdev & 1 != 0, h.rdev & 2 != 0);
-        if regular && control {
-            let why = "a control file of afio's, which Mondo doesn't make; it isn't used";
-            return skipped(name, (Code::Unsupported, why.into()));
-        }
-        let mut packed = None;
-        if let Some(c) = self.codec {
-            if regular && !stored && h.size > 0 && name.ends_with(b".z") {
-                name.truncate(name.len() - 2);
-                packed = Some(c);
-                if name.is_empty() || name.ends_with(b"/") {
-                    return skipped(
-                        name,
-                        (Code::BadName, "a compressed file without a name".into()),
-                    );
-                }
-            }
-        }
-        let path = match RelPath::clean(&name) {
-            Ok(p) => p,
-            Err(e) => {
-                // Its other names have no data of their own.
-                if h.linked() && self.link(h).is_none() {
-                    self.group(h, None);
-                }
-                return skipped(name, (Code::BadName, e));
-            }
-        };
-        let (kind, group) = match self.link(h) {
-            Some(Err(e)) => return skipped(name, e),
-            Some(Ok(i)) => {
-                let g = &mut self.groups[i];
-                g.others.push(path.clone());
-                self.data.clone_from(&g.data);
-                let to = g.first.clone().unwrap_or_default();
-                (Kind::HardLink { to }, Some(i))
-            }
-            None => {
-                let kind = self.kind(h, start);
-                let first = kind.is_ok().then(|| path.clone());
-                let group = h.linked().then(|| self.group(h, first));
-                match kind {
-                    Ok(k) => (k, group),
-                    Err(e) => return skipped(name, e),
-                }
-            }
-        };
-        if kind == Kind::File {
-            self.data = Some(Data {
-                range: Range::new(self.src.clone(), start, h.size),
-                size: h.size,
-                packed,
-            });
-        }
-        // A symbolic link's target may be cut, and is for each of its names.
-        let mut suspect = matches!(&kind, Kind::Symlink { target } if target.len() == LINK_SUSPECT);
-        if let Some(g) = group.map(|i| &mut self.groups[i]) {
-            if matches!(kind, Kind::HardLink { .. }) {
-                suspect = g.suspect;
-            } else {
-                g.suspect = suspect;
-                g.data.clone_from(&self.data);
-            }
-        }
-        let has_data = self.data.is_some() && kind != Kind::File;
-        let entry = Step::Entry(Box::new(Entry {
-            size: (kind == Kind::File && packed.is_none()).then_some(h.size),
-            path,
-            kind,
-            file: group.map(|i| i as u64),
-            has_data,
-            uid: h.uid,
-            gid: h.gid,
-            mode: h.mode & 0o7777,
-            mtime: Time {
-                sec: h.mtime,
-                nsec: 0,
-            },
-            atime: None,
-            xattrs: Vec::new(),
-            acl_access: Vec::new(),
-            acl_default: Vec::new(),
-        }));
-        if !suspect {
-            return entry;
-        }
-        self.ready = Some(entry);
-        let text = format!(
-            "its target is {LINK_SUSPECT} bytes long, and afio cuts a longer one there without a \
-             word: it may not be whole"
-        );
-        skipped(name, (Code::DataDamaged, text))
-    }
-}
-
-impl Header {
-    /// Whether it can have other names.
-    fn linked(&self) -> bool {
-        self.nlink > 1 && self.mode & S_IFMT != S_IFDIR
-    }
-
-    fn owner(&self) -> Owner {
-        (self.uid, self.gid)
-    }
-
-    fn key(&self) -> LinkKey {
-        LinkKey {
-            ino: self.ino,
-            dev: self.dev & 0xffff,
-            mtime: self.mtime,
-            mode: self.mode,
-        }
+        let split_links = std::mem::take(&mut self.links).split();
+        Ok(Step::End(SetEnd { split_links, notes }))
     }
 }
 
@@ -440,6 +163,363 @@ fn read_full(src: &dyn Source, buf: &mut [u8], pos: u64) -> io::Result<usize> {
         }
     }
     Ok(n)
+}
+
+const S_IFMT: u32 = 0o170_000;
+const S_IFSOCK: u32 = 0o140_000;
+const S_IFLNK: u32 = 0o120_000;
+const S_IFREG: u32 = 0o100_000;
+const S_IFBLK: u32 = 0o060_000;
+const S_IFDIR: u32 = 0o040_000;
+const S_IFCHR: u32 = 0o020_000;
+const S_IFIFO: u32 = 0o010_000;
+
+// afio's own bits, in the device field of a regular file.
+/// The data are stored as they are.
+const STORED: u32 = 1;
+/// It is a control file of afio's.
+const CONTROL: u32 = 2;
+
+/// Where a regular file's data are.
+#[derive(Clone)]
+struct Data {
+    range: Range,
+    /// What the header says there is.
+    size: u64,
+    /// What the set's name says they are compressed with; `None`: they aren't.
+    packed: Option<Codec>,
+}
+
+/// What a member is, besides what its header says outright.
+struct Content {
+    kind: Kind,
+    /// The file's number, if it can have other names.
+    file: Option<usize>,
+    /// A regular file's, for each of its names.
+    data: Option<Data>,
+    /// A symbolic link whose target afio may have cut.
+    suspect: bool,
+}
+
+/// Why a member gives no file.
+type Refusal = (Code, String);
+
+impl Reader {
+    /// The member with header H, whose data are at START.
+    fn member(&mut self, h: &Header, mut name: Vec<u8>, start: u64) -> Step {
+        match self.entry(h, &mut name, start) {
+            Ok(entry) => entry,
+            Err((code, text)) => Step::Skipped { name, code, text },
+        }
+    }
+
+    /// The member's entry, or why there is none.  A doubt about its target is
+    /// told that way too, and then the entry is `ready` for the next step.
+    fn entry(&mut self, h: &Header, name: &mut Vec<u8>, start: u64) -> Result<Step, Refusal> {
+        // autorewritten
+        if file_type(h) == S_IFREG && h.rdev & CONTROL != 0 {
+            let why = "a control file of afio's, which Mondo doesn't make; it isn't used";
+            return Err((Code::Unsupported, why.into()));
+        }
+        let packed = self.strip_z(h, name)?;
+        let path = RelPath::clean(name).map_err(|e| {
+            self.links.lost(h);
+            (Code::BadName, e)
+        })?;
+        let content = match self.links.find(h)? {
+            Some(file) => self.links.another_name(file, &path),
+            None => self.first_name(h, &path, start, packed)?,
+        };
+        let is_file = content.kind == Kind::File;
+        let entry = Step::Entry(Box::new(Entry {
+            path,
+            kind: content.kind,
+            file: content.file.map(|i| i as u64),
+            has_data: content.data.is_some() && !is_file,
+            uid: h.uid,
+            gid: h.gid,
+            mode: h.mode & 0o7777,
+            mtime: Time {
+                sec: h.mtime,
+                nsec: 0,
+            },
+            atime: None,
+            xattrs: Vec::new(),
+            acl_access: Vec::new(),
+            acl_default: Vec::new(),
+            size: (is_file && packed.is_none()).then_some(h.size),
+        }));
+        self.data = content.data;
+        if content.suspect {
+            // The doubt is told first, and the link is made all the same.
+            self.ready = Some(entry);
+            let text = format!(
+                "its target is {LINK_SUSPECT} bytes long, and afio cuts a longer one there \
+                 without a word: it may not be whole"
+            );
+            return Err((Code::DataDamaged, text));
+        }
+        Ok(entry)
+    }
+
+    /// What the member is compressed with, if it is: then afio has put a `.z`
+    /// after its name, which is taken off.  Any other `.z` is the file's own.
+    fn strip_z(&self, h: &Header, name: &mut Vec<u8>) -> Result<Option<Codec>, Refusal> {
+        // autorewritten
+        let may_be = file_type(h) == S_IFREG && h.rdev & STORED == 0 && h.size > 0;
+        if self.codec.is_none() || !may_be || !name.ends_with(b".z") {
+            return Ok(None);
+        }
+        name.truncate(name.len() - 2);
+        if name.is_empty() || name.ends_with(b"/") {
+            return Err((Code::BadName, "a compressed file without a name".into()));
+        }
+        Ok(self.codec)
+    }
+
+    /// A member that is no link to an earlier one.
+    fn first_name(
+        &mut self,
+        h: &Header,
+        path: &RelPath,
+        start: u64,
+        packed: Option<Codec>,
+    ) -> Result<Content, Refusal> {
+        // autorewritten
+        let kind = self.kind(h, start).inspect_err(|_| self.links.lost(h))?;
+        let data = (kind == Kind::File).then(|| Data {
+            range: Range::new(self.src.clone(), start, h.size),
+            size: h.size,
+            packed,
+        });
+        let suspect = matches!(&kind, Kind::Symlink { target } if target.len() == LINK_SUSPECT);
+        Ok(Content {
+            file: self.links.first_name(h, path, data.as_ref(), suspect),
+            kind,
+            data,
+            suspect,
+        })
+    }
+
+    fn kind(&self, h: &Header, start: u64) -> Result<Kind, Refusal> {
+        // autorewritten
+        let (major, minor) = device(h);
+        Ok(match file_type(h) {
+            S_IFREG => Kind::File,
+            S_IFDIR => Kind::Dir,
+            S_IFLNK => Kind::Symlink {
+                target: self.target(h, start)?,
+            },
+            S_IFCHR => Kind::Char { major, minor },
+            S_IFBLK => Kind::Block { major, minor },
+            S_IFIFO => Kind::Fifo,
+            S_IFSOCK => Kind::Socket,
+            t => {
+                let why = format!("a member of an unknown type ({t:o})");
+                return Err((Code::Unsupported, why));
+            }
+        })
+    }
+
+    /// A symbolic link's target, which is its data.
+    fn target(&self, h: &Header, start: u64) -> Result<Vec<u8>, Refusal> {
+        // autorewritten
+        let bad = |why: &str| Err((Code::DataDamaged, why.to_owned()));
+        if h.size == 0 {
+            return bad("a symbolic link without its target");
+        }
+        if h.size >= NAME_MAX {
+            return bad("a symbolic link's target longer than Linux allows");
+        }
+        match self.get(start, h.size) {
+            Err(_) => bad("a symbolic link's target can't be read"),
+            Ok(target) if target.contains(&0) => bad("a symbolic link's target with a NUL byte"),
+            Ok(target) => Ok(target),
+        }
+    }
+}
+
+fn file_type(h: &Header) -> u32 {
+    h.mode & S_IFMT
+}
+
+/// A device's major and minor number, out of Linux's own packing.
+fn device(h: &Header) -> (u32, u32) {
+    let packed = match h.rdev {
+        // It was too big for its field, or is 0: afio has it in these two.
+        0 => (h.dev << 16) | (h.ino & 0xffff) as u32,
+        rdev => rdev,
+    };
+    let major = (packed >> 8) & 0xfff;
+    let minor = (packed & 0xff) | ((packed >> 12) & 0xf_ff00);
+    (major, minor)
+}
+
+/// The files of a set that can have more than one name.  afio stores a
+/// file's data with its first name only; each later one is a header without
+/// data, and nothing but the marks in it tells which file it is a name of.
+#[derive(Default)]
+struct Links {
+    /// In the set's order; a file's place is its number.
+    files: Vec<LinkedFile>,
+    by_marks: HashMap<(Marks, Owner), Known>,
+    /// The marks of files that came with data, whoever owns them.
+    with_data: HashSet<Marks>,
+}
+
+struct LinkedFile {
+    /// The one with the data comes first.  None at all: the file can't be
+    /// made.
+    names: Vec<RelPath>,
+    nlink: u32,
+    data: Option<Data>,
+    /// See `Content`.
+    suspect: bool,
+}
+
+enum Known {
+    File(usize),
+    /// Only an afio before 2.4.8 makes them: it cut inode numbers to 16
+    /// bits.
+    Several,
+}
+
+/// What two names of one file have in common in one set.
+#[derive(PartialEq, Eq, Hash)]
+struct Marks {
+    ino: u64,
+    /// Only the low 16 bits: a 070707 header holds no more, and one file's
+    /// names can have headers of both kinds.
+    dev: u32,
+    mtime: i64,
+    mode: u32,
+}
+
+/// User and group.  afio doesn't look at them for its links, so two names
+/// with different ones are either two files or one whose owner was changed.
+type Owner = (u32, u32);
+
+impl Links {
+    /// The earlier file that H is one more name of.  `None`: it stands for
+    /// itself.
+    fn find(&self, h: &Header) -> Result<Option<usize>, Refusal> {
+        // autorewritten
+        if !can_have_links(h) || h.size > 0 {
+            return Ok(None);
+        }
+        let why = match self.by_marks.get(&(marks(h), owner(h))) {
+            Some(&Known::File(i)) if !self.files[i].names.is_empty() => return Ok(Some(i)),
+            Some(Known::File(_)) => "a hard link to a member that can't be made",
+            Some(Known::Several) => {
+                "a hard link, and the set has several files with its inode number, owner, mode \
+                 and time: it can't be told which it is one to"
+            }
+            None if self.with_data.contains(&marks(h)) => {
+                "a hard link, and the file it seems to be one to has another owner"
+            }
+            // An empty file or a device is all there by itself.
+            None => return Ok(None),
+        };
+        Err((Code::LinkTarget, why.into()))
+    }
+
+    /// Remembers a file by its first name, and gives its number.  `None`: it
+    /// can't have other names.
+    fn first_name(
+        &mut self,
+        h: &Header,
+        path: &RelPath,
+        data: Option<&Data>,
+        suspect: bool,
+    ) -> Option<usize> {
+        // autorewritten
+        can_have_links(h).then(|| {
+            let file = LinkedFile {
+                names: vec![path.clone()],
+                nlink: h.nlink,
+                data: data.cloned(),
+                suspect,
+            };
+            self.add(h, file)
+        })
+    }
+
+    /// What the file with this number is under PATH too.
+    fn another_name(&mut self, number: usize, path: &RelPath) -> Content {
+        // autorewritten
+        let file = &mut self.files[number];
+        file.names.push(path.clone());
+        Content {
+            kind: Kind::HardLink {
+                to: file.names[0].clone(),
+            },
+            file: Some(number),
+            data: file.data.clone(),
+            suspect: file.suspect,
+        }
+    }
+
+    /// H can't be made, and unless it is itself a later name, neither can
+    /// the later names of its file.
+    fn lost(&mut self, h: &Header) {
+        // autorewritten
+        if can_have_links(h) && matches!(self.find(h), Ok(None)) {
+            let file = LinkedFile {
+                names: Vec::new(),
+                nlink: h.nlink,
+                data: None,
+                suspect: false,
+            };
+            self.add(h, file);
+        }
+    }
+
+    fn add(&mut self, h: &Header, file: LinkedFile) -> usize {
+        // autorewritten
+        let number = self.files.len();
+        self.files.push(file);
+        self.by_marks
+            .entry((marks(h), owner(h)))
+            .and_modify(|known| *known = Known::Several)
+            .or_insert(Known::File(number));
+        if h.size > 0 {
+            self.with_data.insert(marks(h));
+        }
+        number
+    }
+
+    /// The files with more names than the set holds.
+    fn split(self) -> Vec<SplitLink> {
+        // autorewritten
+        let split = self.files.into_iter().filter_map(|mut file| {
+            // The set can have one name twice.
+            let mut seen = HashSet::new();
+            file.names.retain(|n| seen.insert(n.clone()));
+            let lacks = !file.names.is_empty() && file.names.len() < file.nlink as usize;
+            lacks.then_some(SplitLink {
+                names: file.names,
+                nlink: file.nlink,
+            })
+        });
+        split.collect()
+    }
+}
+
+fn can_have_links(h: &Header) -> bool {
+    h.nlink > 1 && file_type(h) != S_IFDIR
+}
+
+fn marks(h: &Header) -> Marks {
+    Marks {
+        ino: h.ino,
+        dev: h.dev & 0xffff,
+        mtime: h.mtime,
+        mode: h.mode,
+    }
+}
+
+fn owner(h: &Header) -> Owner {
+    (h.uid, h.gid)
 }
 
 /// Any of the three kinds of header.

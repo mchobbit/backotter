@@ -10,102 +10,120 @@
 
 // --- The range coder ---------------------------------------------------------
 
-const PROB_INIT: u16 = 1024;
-const NUM_BIT_MODEL_TOTAL_BITS: u32 = 11;
-const NUM_MOVE_BITS: u32 = 5;
-const TOP: u32 = 1 << 24;
+/// How likely a bit is to be 0, in 2048ths.  Each place in the format that a
+/// bit can come from has its own, which adapts to the bits seen there.
+type Prob = u16;
 
-struct Range<'a> {
-    b: &'a [u8],
-    at: usize,
+const PROB_BITS: u32 = 11;
+const CERTAIN: Prob = 1 << PROB_BITS;
+/// What every probability starts as: 0 and 1 are equally likely.
+const EVEN: Prob = CERTAIN / 2;
+/// Each bit seen moves its probability 1/32 of the way towards that bit.
+const ADAPT_SHIFT: u32 = 5;
+
+/// A range below this takes in another byte, so that it stays wide enough
+/// to be split by a probability.
+const MIN_RANGE: u32 = 1 << 24;
+
+/// The stream as a sequence of bits.  RANGE is the width of the interval that
+/// the bits so far have left, and CODE is where in it the stream points, so
+/// CODE is always below RANGE.  Each bit splits the interval in two, and the
+/// part that CODE is in says which bit it was.
+struct RangeDecoder<'a> {
+    rest: std::slice::Iter<'a, u8>,
     range: u32,
     code: u32,
 }
 
-impl<'a> Range<'a> {
-    fn new(b: &'a [u8]) -> Result<Self, String> {
-        if b.len() < 5 {
-            return Err("an LZMA stream of under 5 bytes".into());
+impl<'a> RangeDecoder<'a> {
+    // autorewritten
+    fn new(stream: &'a [u8]) -> Result<Self, &'static str> {
+        let Some(([first, code @ ..], rest)) = stream.split_first_chunk::<5>() else {
+            return Err("an LZMA stream of under 5 bytes");
+        };
+        if *first != 0 {
+            return Err("an LZMA stream whose first byte isn't 0");
         }
-        if b[0] != 0 {
-            return Err("an LZMA stream whose first byte isn't 0".into());
+        let (range, code) = (u32::MAX, u32::from_be_bytes(*code));
+        if code == range {
+            return Err("a corrupt LZMA stream (its first code is all ones)");
         }
-        let code = u32::from_be_bytes([b[1], b[2], b[3], b[4]]);
-        if code == u32::MAX {
-            return Err("a corrupt LZMA stream (its first code is all ones)".into());
-        }
-        Ok(Range {
-            b,
-            at: 5,
-            range: u32::MAX,
+        Ok(Self {
+            rest: rest.iter(),
+            range,
             code,
         })
     }
 
-    fn byte(&mut self) -> Result<u8, String> {
-        let c = *self.b.get(self.at).ok_or("the LZMA stream ends early")?;
-        self.at += 1;
-        Ok(c)
-    }
-
-    fn normalize(&mut self) -> Result<(), String> {
-        if self.range < TOP {
+    /// Takes in the next byte if the range has become too narrow.  One is always
+    /// enough: no bit, however unlikely, leaves less than 2^16 of the range.
+    fn refill(&mut self) -> Result<(), &'static str> {
+        if self.range < MIN_RANGE {
+            let byte = self.rest.next().ok_or("the LZMA stream ends early")?;
             self.range <<= 8;
-            self.code = (self.code << 8) | u32::from(self.byte()?);
+            self.code = (self.code << 8) | u32::from(*byte);
         }
         Ok(())
     }
 
-    fn direct(&mut self, mut n: u32) -> Result<u32, String> {
-        let mut res = 0u32;
-        while n > 0 {
-            self.range >>= 1;
-            self.code = self.code.wrapping_sub(self.range);
-            let t = 0u32.wrapping_sub(self.code >> 31);
-            self.code = self.code.wrapping_add(self.range & t);
-            if self.code == self.range {
-                return Err("a corrupt LZMA stream (direct bits)".into());
-            }
-            self.normalize()?;
-            res = (res << 1).wrapping_add(t.wrapping_add(1));
-            n -= 1;
-        }
-        Ok(res)
-    }
-
-    fn bit(&mut self, p: &mut u16) -> Result<u32, String> {
-        let v = u32::from(*p);
-        let bound = (self.range >> NUM_BIT_MODEL_TOTAL_BITS) * v;
-        let sym = if self.code < bound {
-            *p = (v + (((1 << NUM_BIT_MODEL_TOTAL_BITS) - v) >> NUM_MOVE_BITS)) as u16;
-            self.range = bound;
+    /// The next bit, which is 0 with probability PROB.
+    // autorewritten
+    fn bit(&mut self, prob: &mut Prob) -> Result<usize, &'static str> {
+        let zero_part = (self.range >> PROB_BITS) * u32::from(*prob);
+        let bit = if self.code < zero_part {
+            self.range = zero_part;
+            *prob += (CERTAIN - *prob) >> ADAPT_SHIFT;
             0
         } else {
-            *p = (v - (v >> NUM_MOVE_BITS)) as u16;
-            self.code -= bound;
-            self.range -= bound;
+            self.range -= zero_part;
+            self.code -= zero_part;
+            *prob -= *prob >> ADAPT_SHIFT;
             1
         };
-        self.normalize()?;
-        Ok(sym)
+        self.refill()?;
+        Ok(bit)
     }
 
-    fn tree(&mut self, probs: &mut [u16], bits: u32) -> Result<u32, String> {
-        let mut m = 1usize;
-        for _ in 0..bits {
-            m = (m << 1) + self.bit(&mut probs[m])? as usize;
+    /// A number of COUNT bits, highest first, each as likely 0 as 1.
+    // autorewritten
+    fn direct_bits(&mut self, count: usize) -> Result<usize, &'static str> {
+        let mut number = 0;
+        for _ in 0..count {
+            self.range >>= 1;
+            // Such a bit can't be predicted, so this avoids a branch on it.
+            let bit = u32::from(self.code >= self.range);
+            self.code -= self.range * bit;
+            // An odd range has one value left over, which no encoder uses.
+            if self.code == self.range {
+                return Err("a corrupt LZMA stream (direct bits)");
+            }
+            self.refill()?;
+            number = (number << 1) | bit as usize;
         }
-        Ok(m as u32 - (1 << bits))
+        Ok(number)
     }
 
-    fn reverse(&mut self, probs: &mut [u16], bits: u32) -> Result<u32, String> {
-        let (mut m, mut sym) = (1usize, 0u32);
-        for i in 0..bits {
-            let b = self.bit(&mut probs[m])?;
-            m = (m << 1) + b as usize;
-            sym |= b << i;
+    /// A number below `PROBS.len()` (a power of two), highest bit first.  The
+    /// bits lead down a binary tree with a probability at each node: the root
+    /// is node 1, and node N's children are 2N and 2N + 1.
+    fn tree(&mut self, probs: &mut [Prob]) -> Result<usize, &'static str> {
+        let mut node = 1;
+        while node < probs.len() {
+            node = (node << 1) | self.bit(&mut probs[node])?;
         }
-        Ok(sym)
+        Ok(node - probs.len())
+    }
+
+    /// As `tree`, but the number's lowest bit comes first.
+    fn reverse_tree(&mut self, probs: &mut [Prob]) -> Result<usize, &'static str> {
+        let (mut node, mut number, mut place) = (1, 0, 0);
+        while node < probs.len() {
+            let bit = self.bit(&mut probs[node])?;
+            node = (node << 1) | bit;
+            number |= bit << place;
+            place += 1;
+        }
+        Ok(number)
     }
 }
 
@@ -114,8 +132,8 @@ impl<'a> Range<'a> {
 const POS_BITS_MAX: usize = 4;
 const NUM_LEN_TO_POS_STATES: usize = 4;
 const NUM_ALIGN_BITS: usize = 4;
-const START_POS_MODEL_INDEX: u32 = 4;
-const END_POS_MODEL_INDEX: u32 = 14;
+const START_POS_MODEL_INDEX: usize = 4;
+const END_POS_MODEL_INDEX: usize = 14;
 const NUM_FULL_DISTANCES: usize = 1 << (END_POS_MODEL_INDEX >> 1);
 const MATCH_MIN_LEN: usize = 2;
 
@@ -130,22 +148,22 @@ struct Len {
 impl Len {
     fn new() -> Self {
         Self {
-            choice: PROB_INIT,
-            choice2: PROB_INIT,
-            low: vec![[PROB_INIT; 8]; 1 << POS_BITS_MAX],
-            mid: vec![[PROB_INIT; 8]; 1 << POS_BITS_MAX],
-            high: [PROB_INIT; 256],
+            choice: EVEN,
+            choice2: EVEN,
+            low: vec![[EVEN; 8]; 1 << POS_BITS_MAX],
+            mid: vec![[EVEN; 8]; 1 << POS_BITS_MAX],
+            high: [EVEN; 256],
         }
     }
 
-    fn decode(&mut self, rc: &mut Range<'_>, pos_state: usize) -> Result<usize, String> {
+    fn decode(&mut self, rc: &mut RangeDecoder<'_>, pos_state: usize) -> Result<usize, String> {
         if rc.bit(&mut self.choice)? == 0 {
-            return Ok(rc.tree(&mut self.low[pos_state], 3)? as usize);
+            return Ok(rc.tree(&mut self.low[pos_state])?);
         }
         if rc.bit(&mut self.choice2)? == 0 {
-            return Ok(8 + rc.tree(&mut self.mid[pos_state], 3)? as usize);
+            return Ok(8 + rc.tree(&mut self.mid[pos_state])?);
         }
-        Ok(16 + rc.tree(&mut self.high, 8)? as usize)
+        Ok(16 + rc.tree(&mut self.high)?)
     }
 }
 
@@ -171,18 +189,18 @@ pub fn decode(b: &[u8], lc: u32, lp: u32, pb: u32, size: usize) -> Result<Vec<u8
             "LZMA properties lc={lc} lp={lp} pb={pb} out of range"
         ));
     }
-    let mut rc = Range::new(b)?;
+    let mut rc = RangeDecoder::new(b)?;
     let mut out: Vec<u8> = Vec::with_capacity(size);
-    let mut lit = vec![PROB_INIT; 0x300usize << (lc + lp)];
-    let mut pos_slot = vec![[PROB_INIT; 1 << 6]; NUM_LEN_TO_POS_STATES];
-    let mut pos_dec = vec![PROB_INIT; 1 + NUM_FULL_DISTANCES - END_POS_MODEL_INDEX as usize];
-    let mut align = [PROB_INIT; 1 << NUM_ALIGN_BITS];
-    let mut is_match = vec![PROB_INIT; NUM_STATES << POS_BITS_MAX];
-    let mut is_rep = [PROB_INIT; NUM_STATES];
-    let mut is_rep_g0 = [PROB_INIT; NUM_STATES];
-    let mut is_rep_g1 = [PROB_INIT; NUM_STATES];
-    let mut is_rep_g2 = [PROB_INIT; NUM_STATES];
-    let mut is_rep0_long = vec![PROB_INIT; NUM_STATES << POS_BITS_MAX];
+    let mut lit = vec![EVEN; 0x300usize << (lc + lp)];
+    let mut pos_slot = vec![[EVEN; 1 << 6]; NUM_LEN_TO_POS_STATES];
+    let mut pos_dec = vec![EVEN; 1 + NUM_FULL_DISTANCES - END_POS_MODEL_INDEX];
+    let mut align = [EVEN; 1 << NUM_ALIGN_BITS];
+    let mut is_match = vec![EVEN; NUM_STATES << POS_BITS_MAX];
+    let mut is_rep = [EVEN; NUM_STATES];
+    let mut is_rep_g0 = [EVEN; NUM_STATES];
+    let mut is_rep_g1 = [EVEN; NUM_STATES];
+    let mut is_rep_g2 = [EVEN; NUM_STATES];
+    let mut is_rep0_long = vec![EVEN; NUM_STATES << POS_BITS_MAX];
     let (mut len_dec, mut rep_len_dec) = (Len::new(), Len::new());
     let (mut rep0, mut rep1, mut rep2, mut rep3) = (0usize, 0usize, 0usize, 0usize);
     let mut state = 0usize;
@@ -202,7 +220,7 @@ pub fn decode(b: &[u8], lc: u32, lp: u32, pb: u32, size: usize) -> Result<Vec<u8
                 while sym < 0x100 {
                     let m = (mb >> 7) & 1;
                     mb <<= 1;
-                    let bit = rc.bit(&mut probs[((1 + m) << 8) + sym])? as usize;
+                    let bit = rc.bit(&mut probs[((1 + m) << 8) + sym])?;
                     sym = (sym << 1) | bit;
                     if m != bit {
                         break;
@@ -210,7 +228,7 @@ pub fn decode(b: &[u8], lc: u32, lp: u32, pb: u32, size: usize) -> Result<Vec<u8
                 }
             }
             while sym < 0x100 {
-                sym = (sym << 1) | rc.bit(&mut probs[sym])? as usize;
+                sym = (sym << 1) | rc.bit(&mut probs[sym])?;
             }
             out.push((sym - 0x100) as u8);
             state = if state < 4 {
@@ -262,24 +280,24 @@ pub fn decode(b: &[u8], lc: u32, lp: u32, pb: u32, size: usize) -> Result<Vec<u8
             state = if state < 7 { 7 } else { 10 };
             // The distance.
             let ls = len.min(NUM_LEN_TO_POS_STATES - 1);
-            let slot = rc.tree(&mut pos_slot[ls], 6)?;
-            let dist: u32 = if slot < START_POS_MODEL_INDEX {
+            let slot = rc.tree(&mut pos_slot[ls])?;
+            let dist = if slot < START_POS_MODEL_INDEX {
                 slot
             } else {
                 let nd = (slot >> 1) - 1;
                 let base = (2 | (slot & 1)) << nd;
                 if slot < END_POS_MODEL_INDEX {
-                    let off = (base - slot) as usize;
-                    base + rc.reverse(&mut pos_dec[off..], nd)?
+                    let off = base - slot;
+                    base + rc.reverse_tree(&mut pos_dec[off..off + (1 << nd)])?
                 } else {
-                    base.wrapping_add(rc.direct(nd - NUM_ALIGN_BITS as u32)? << NUM_ALIGN_BITS)
-                        .wrapping_add(rc.reverse(&mut align, NUM_ALIGN_BITS as u32)?)
+                    base + (rc.direct_bits(nd - NUM_ALIGN_BITS)? << NUM_ALIGN_BITS)
+                        + rc.reverse_tree(&mut align)?
                 }
             };
-            if dist == u32::MAX {
+            if dist == u32::MAX as usize {
                 break; // the end marker
             }
-            rep0 = dist as usize;
+            rep0 = dist;
             if rep0 >= out.len() {
                 return Err(format!(
                     "a corrupt LZMA stream (a match {} back at byte {})",

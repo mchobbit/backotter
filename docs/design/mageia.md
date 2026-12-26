@@ -655,14 +655,52 @@ mybig512 and weren't read for this section.
   journal was written, and the panic's text wasn't captured. The initrd
   looked complete (systemd, systemd-cryptsetup, crypttab, plymouth, drm),
   and the QEMU rehearsal boots the same setup. The cause is unknown. The
-  user chose to skip it, so on the A100 `--luks` (family S) is unproven;
-  F21 says how to resume (a photo of the panic, or GRUB's recovery entry).
-- **Unconfirmed: the plain reboot of the restored disk,** which M9's row
-  asks for ("`bs1-manifest` entries from the restored reboot"). The note
-  has only the re-verify. If it wasn't done, it goes first in that
-  session's attended queue.
-- **Unconfirmed: Secure Boot.** It was off for the run, and the user was to
-  turn it back on; nothing records whether that has happened.
+  user chose to skip it. **Run again 2026-12-26: it boots, and passed**
+  ("What F21 found").
+- **The plain reboot of the restored disk: confirmed 2026-12-26 from the
+  run's own records.** Its `verify.log` (2026-12-01 10:33 UTC) has `/` on the
+  restored `nvme0n1`, "the boot finished", and the firmware having booted the
+  restored ESP's entry (`BootCurrent` 0026, `mageia`).
+- **Secure Boot: off, and never turned back on.** The A100's kernel logs from
+  2026-12-01 to 2026-12-13 say "Secure boot disabled", and so does the live
+  system on 2026-12-26.
+
+## What F21 found (2026-12-26)
+
+**BackShot1 on the A100 with `--luks`: PASS**, run
+`mageia-10-20261226-202611`. The user approved erasing the disk for this one
+run and typed the passphrase at the first boot. bko-holt 0.2.6 and rustic-bko
+0.12.0+backotter.11, the stick's.
+
+- **The install:** `mageia-bootstrap.sh --luks --detach` from the stick,
+  `BKO-MAGEIA-INSTALL-OK`, kernel 6.18.64 (6.18.60 on 2026-12-01).
+- **No panic.** Around the passphrase prompt the screen fills with kernel
+  WARNING traces from i915: "Missing case (pin_assignment == 15)",
+  `intel_tc.c:335`, for a USB-C display port (the user's photos; 4 in the
+  boot's journal). The kernel goes on after them. The passphrase was accepted
+  and the system came up. The A100's rescue logs of other systems, from
+  2026-11-19 on, have the same line.
+- **2026-12-01's "panic" was very likely this**, with the next item's wait
+  after it. That isn't proven: nobody kept that screen, and the kernel was
+  older.
+- **The two-minute wait after the passphrase is our install's doing.**
+  dracut's initqueue waits for `/dev/non-hostonly-lvm`, which never exists,
+  and only its timeout ends it. `mageia-bootstrap.sh` runs dracut in a chroot
+  whose `/run` has no `/run/initramfs`, and Mageia's dracut then makes a
+  generic initrd. A dracut run on the installed system makes one without the
+  wait: `bs1-adopt`'s did, and the initrd's time went from about 4.5 min (the typing
+  included) to 7 s. The bootstrap is unchanged; creating `/run/initramfs` there
+  would be the fix, and would need a new install rehearsal, since a host-only
+  initrd has only the drivers seen at the install.
+- **adopt:** family S (`crypt_root`). The next boot needed no typing
+  (`UNLOCK=drive`), 34 s from power-on to the end of the start.
+- **The backup:** 91,254 files, 2.7 GiB, all of its data read back.
+- **The restore:** no differences in the strict comparison before the first
+  boot. On the restored system: 99,748 files compared, 0 unexpected, the
+  layout as the source's, `UNLOCK=drive`.
+- **The plain reboot after it:** up by itself, `UNLOCK=drive`, `BootCurrent`
+  001A (`mageia`).
+- `mdmonitor.service` fails at each boot, as on the guests: there is no RAID.
 
 ## What F17 found (2026-12-03, the live dump)
 
@@ -824,8 +862,14 @@ FAIL, so the 2026-12-09 PASS is not its current state:
 
 - In all four `logs` is the only need that failed. The patterns came with
   f6c6b011f (2026-12-24).
-- Bigfoot has no PASS and no acceptance for `gcfa46edf7632ca60`, and no run
-  dirs of these four. If the Mac accepted the lines, its ledger has the rows,
+- **Closed 2026-12-26: PASS** at `gcfa46edf7632ca60`,
+  `t2v-20261226T1800-c9fc` on chopin, 15 PASS and 2 LIMIT. The run before it
+  (`t2v-20261226T1726-7f3d`) had the aria2 line as its only new one; all 34
+  packages it fetched were installed, so the line was accepted. `Packages are
+  up to date` didn't come and isn't accepted: a later run with nothing to
+  update can FAIL on it.
+- Before that, Bigfoot had no PASS and no acceptance for `gcfa46edf7632ca60`,
+  and it has no run dirs of these four. If the Mac accepted the lines, its ledger has the rows,
   and Bigfoot can't see them.
 
 **GuestTest1's grade** (no grades file exists; it is here):
@@ -833,8 +877,7 @@ FAIL, so the 2026-12-09 PASS is not its current state:
 - `mageia10`: **usable**, at `g1894508959044650`. GuestTest2's report of b77b
   gives it, by its rule: every need met and both backup cells PASS, but not
   "solid", because of D-B's two LIMITs.
-- At today's generation, `gcfa46edf7632ca60`, the same rule gives
-  **unverified** until a PASS or an acceptance there.
+- At `gcfa46edf7632ca60`: **usable** too (`t2v-20261226T1800-c9fc`).
 - `mageia10-luks`: no grade. No Test2 check has run on it.
 
 ## What F18b registered (2026-12-26, M7)
@@ -880,9 +923,7 @@ FAIL, working on the SSD (`HT_RAM=0`).
 
 ## Left for the Mac (2026-12-26)
 
-1. **`mageia10`'s guest cell.** Read the last two lines of the table above and
-   accept them, or fix their cause. The aria2 line says that a download
-   failed, so look at it before accepting it.
+1. **`mageia10`'s guest cell:** done, PASS on 2026-12-26 ("What M6 found").
 2. **M7, `mageia10-luks`.** Look at the image that exists before building one:
    - It was built on Chopin on 2026-12-03 (`/bkoscratch/vms/mageia10-luks`,
      build exit 0). It booted over SSH, with only `lm_sensors` and
@@ -913,12 +954,10 @@ FAIL, working on the SSD (`HT_RAM=0`).
    Problem (`/=ext4` is refused, as "/ is ext4 already"). Whether to add
    `mageia10-luks+reformat-xfs` is open; it would be the only Mageia reformat
    test.
-4. **The A100 `--luks` panic** (F21). The installed system panicked right after
-   systemd's passphrase prompt. The cause is unknown; "What M9 found" has the
-   facts. It needs a photo of the panic, or GRUB's recovery entry.
-5. **The A100's plain reboot** of the restored disk: unconfirmed.
-6. **The A100's Secure Boot:** it was off for the run. Nothing records that it
-   was turned back on.
+4. **The A100 `--luks` "panic"** (F21): done, it boots and the run passed
+   ("What F21 found").
+5. **The A100's plain reboot:** done, confirmed ("What M9 found").
+6. **The A100's Secure Boot:** settled, it is off ("What M9 found").
 
 ## Finishing plan (2026-12-01)
 

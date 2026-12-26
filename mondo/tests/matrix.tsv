@@ -77,7 +77,7 @@ fedora	44	Fedora 44	fedora44-raid	native	uefi gpt several xfs vfat btrfs md	5	md
 fedora	44	Fedora 44	kinoite44	no	-	1	os_unsupported	own	modelled	-
 fedora	45	Fedora 45	-	native	-	4	made	?	modelled	-
 nobara	44	Nobara 44	-	native	luks lvm ext4	4	luks	?	modelled	-
-ultramarine	45	Ultramarine 45	ultramarine45	native	luks btrfs	4	luks	?	modelled	-
+ultramarine	45	Ultramarine 45	ultramarine45	native	uefi gpt ext4 vfat luks btrfs	4	luks	?	modelled	-
 arch	-	Arch Linux	arch	native	bios mbr ext4 swap	6	os_unsupported	?	-	-
 arch	-	Arch Linux	pearos2611	native	uefi gpt ext4 vfat luks	6	os_unsupported	?	-	-
 artix	*	Artix Linux	artix-s6	native	bios mbr ext4 swap	6	os_unsupported	?	-	-

@@ -79,26 +79,6 @@ struct Group {
     data: Option<Data>,
 }
 
-/// Any of the three kinds of header.
-#[derive(Debug, PartialEq, Eq)]
-struct Header {
-    /// Its own length.
-    len: u64,
-    dev: u32,
-    ino: u64,
-    mode: u32,
-    uid: u32,
-    gid: u32,
-    nlink: u32,
-    rdev: u32,
-    mtime: i64,
-    /// With the NUL.
-    name: u64,
-    /// More header after the name, which no afio has written so far.
-    extra: u64,
-    size: u64,
-}
-
 impl Reader {
     /// CODEC is what the set's name says; `None` (level 0) means that no
     /// member is compressed, whatever its flags and name look like.
@@ -449,6 +429,178 @@ impl SetReader for Reader {
     }
 }
 
+fn read_full(src: &dyn Source, buf: &mut [u8], pos: u64) -> io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match src.read_at(&mut buf[n..], pos.saturating_add(n as u64)) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
+}
+
+/// Any of the three kinds of header.
+#[derive(Debug, PartialEq, Eq)]
+struct Header {
+    /// Its own length.
+    len: u64,
+    dev: u32,
+    ino: u64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    nlink: u32,
+    rdev: u32,
+    mtime: i64,
+    /// The length of the name, with the NUL.
+    name: u64,
+    /// The length of what more there is of the header after the name; no afio
+    /// has written any so far.
+    extra: u64,
+    size: u64,
+}
+
+/// How long a header is that starts with MAGIC.
+fn header_len(magic: &[u8]) -> Result<u64, String> {
+    // autoreviewed: original kept
+    Ok(match magic {
+        b"070707" => 76,
+        b"070717" => 81,
+        b"070727" => 116,
+        b"070701" | b"070702" => return Err("a cpio header of the \"newc\" kind".into()),
+        [0xc7, 0x71, ..] | [0x71, 0xc7, ..] => {
+            return Err("a cpio header of the old binary kind".into());
+        }
+        _ => return Err("not an afio header".into()),
+    })
+}
+
+/// A whole header, magic number included.
+fn header(b: &[u8]) -> Result<Header, String> {
+    // autorewritten
+    let len = b.len() as u64;
+    let (magic, rest) = b.split_at_checked(6).ok_or(TOO_SOON)?;
+    let mut f = Fields(rest);
+    let h = match magic {
+        b"070727" => large_header(len, &mut f)?,
+        b"070717" => small_header(len, 11, &mut f)?,
+        _ => small_header(len, 6, &mut f)?,
+    };
+    if h.mode > 0xffff {
+        return Err("a header with an impossible mode".into());
+    }
+    Ok(h)
+}
+
+/// 070707, and 070717 with more digits for the inode number.
+fn small_header(len: u64, ino_digits: usize, f: &mut Fields<'_>) -> Result<Header, String> {
+    // autorewritten
+    Ok(Header {
+        len,
+        dev: f.octal(6)?,
+        ino: f.octal(ino_digits)?,
+        mode: f.octal(6)?,
+        uid: f.octal(6)?,
+        gid: f.octal(6)?,
+        // Only the low 16 bits are here, so 0 is 65536.  65537 can't be told
+        // from 1, where afio's inode numbers aren't one file's own.
+        nlink: match f.octal(6)? {
+            0 => 1 << 16,
+            n => n,
+        },
+        rdev: f.octal(6)?,
+        // Today's afio uses 070727 for anything past 31 bits.  An older one
+        // wrote a time before 1970 as 32 bits here.
+        mtime: match f.octal(11)? {
+            t @ 0x8000_0000..=0xffff_ffff => t - (1 << 32),
+            t => t,
+        },
+        name: f.octal(6)?,
+        extra: 0,
+        size: f.octal(11)?,
+    })
+}
+
+/// 070727: afio's own, in hex but for the mode.
+fn large_header(len: u64, f: &mut Fields<'_>) -> Result<Header, String> {
+    // autorewritten
+    let dev = f.hex(8)?;
+    let ino = f.hex(16)?;
+    f.letter(b'm')?;
+    let mode = f.octal(6)?;
+    let uid = f.hex(8)?;
+    let gid = f.hex(8)?;
+    let nlink = f.hex(8)?;
+    let rdev = f.hex(8)?;
+    // Two's complement: before 1970 it is negative.
+    let mtime = i64::from_ne_bytes(f.hex::<u64>(16)?.to_ne_bytes());
+    f.letter(b'n')?;
+    let name = f.hex(4)?;
+    let _flags: u64 = f.hex(4)?;
+    let extra = f.hex(4)?;
+    f.letter(b's')?;
+    let size = f.hex(16)?;
+    f.letter(b':')?;
+    Ok(Header {
+        len,
+        dev,
+        ino,
+        mode,
+        uid,
+        gid,
+        nlink,
+        rdev,
+        mtime,
+        name,
+        extra,
+        size,
+    })
+}
+
+const TOO_SOON: &str = "a header that ends too soon";
+
+/// The fields of one header, one after another.
+struct Fields<'a>(&'a [u8]);
+
+impl Fields<'_> {
+    fn octal<T: TryFrom<u64>>(&mut self, len: usize) -> Result<T, String> {
+        self.number(len, 8)
+    }
+
+    fn hex<T: TryFrom<u64>>(&mut self, len: usize) -> Result<T, String> {
+        self.number(len, 16)
+    }
+
+    /// Digits only: `sscanf`, which afio reads them with, would also take
+    /// blanks and signs, but its writer never makes any.
+    fn number<T: TryFrom<u64>>(&mut self, len: usize, radix: u32) -> Result<T, String> {
+        // autorewritten
+        let (field, rest) = self.0.split_at_checked(len).ok_or(TOO_SOON)?;
+        self.0 = rest;
+        // The longest are 16 hex digits, so it can't overflow.
+        let mut n = 0;
+        for &b in field {
+            let digit = char::from(b)
+                .to_digit(radix)
+                .ok_or("a header with something else in a number's place")?;
+            n = n * u64::from(radix) + u64::from(digit);
+        }
+        T::try_from(n).map_err(|_| "a header with a number too big for its field".into())
+    }
+
+    /// Passes over the letter C, which some fields have before them.
+    fn letter(&mut self, c: u8) -> Result<(), String> {
+        self.0 = self
+            .0
+            .strip_prefix(&[c])
+            .ok_or("a header without one of its fixed letters")?;
+        Ok(())
+    }
+}
+
 /// FROM unpacked into OUT: a compressed member, or a slice of a big file.
 /// Its first bytes say what it is compressed with.  Only .lzma has no magic
 /// number, so there `by_name` counts: what the name says.
@@ -480,154 +632,6 @@ pub(crate) fn unpack(
         // .lzma has no checksum either.
         unsummed: codec == Codec::Lzma,
     })
-}
-
-fn read_full(src: &dyn Source, buf: &mut [u8], pos: u64) -> io::Result<usize> {
-    let mut n = 0;
-    while n < buf.len() {
-        match src.read_at(&mut buf[n..], pos.saturating_add(n as u64)) {
-            Ok(0) => break,
-            Ok(k) => n += k,
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(n)
-}
-
-fn header_len(magic: &[u8]) -> Result<u64, String> {
-    Ok(match magic {
-        b"070707" => 76,
-        b"070717" => 81,
-        b"070727" => 116,
-        b"070701" | b"070702" => return Err("a cpio header of the \"newc\" kind".into()),
-        [0xc7, 0x71, ..] | [0x71, 0xc7, ..] => {
-            return Err("a cpio header of the old binary kind".into());
-        }
-        _ => return Err("not an afio header".into()),
-    })
-}
-
-/// The fields of one header, one after another.
-struct Fields<'a>(&'a [u8]);
-
-impl Fields<'_> {
-    /// Digits only: `sscanf`, which afio reads them with, would also take
-    /// blanks and signs, but its writer never makes any.
-    fn number(&mut self, len: usize, radix: u32) -> Result<u64, String> {
-        let (field, rest) = self
-            .0
-            .split_at_checked(len)
-            .ok_or("a header that ends too soon")?;
-        self.0 = rest;
-        let mut v = 0u64;
-        for &b in field {
-            let d = char::from(b)
-                .to_digit(radix)
-                .ok_or("a header with something else in a number's place")?;
-            // The longest are 16 hex digits.
-            v = v * u64::from(radix) + u64::from(d);
-        }
-        Ok(v)
-    }
-
-    fn octal(&mut self, len: usize) -> Result<u64, String> {
-        self.number(len, 8)
-    }
-
-    /// Up to 10 octal digits.
-    fn octal32(&mut self, len: usize) -> Result<u32, String> {
-        small(self.number(len, 8)?)
-    }
-
-    fn hex(&mut self, len: usize) -> Result<u64, String> {
-        self.number(len, 16)
-    }
-
-    fn hex32(&mut self) -> Result<u32, String> {
-        small(self.number(8, 16)?)
-    }
-
-    fn letter(&mut self, c: u8) -> Result<(), String> {
-        let rest = self.0.strip_prefix(&[c]);
-        self.0 = rest.ok_or("a header without one of its fixed letters")?;
-        Ok(())
-    }
-}
-
-fn small(v: u64) -> Result<u32, String> {
-    u32::try_from(v).map_err(|_| "a header with a number too big for its field".into())
-}
-
-fn signed(v: u64) -> i64 {
-    i64::from_ne_bytes(v.to_ne_bytes())
-}
-
-/// A whole header, magic number included.
-fn header(b: &[u8]) -> Result<Header, String> {
-    let len = b.len() as u64;
-    let (magic, rest) = b.split_at_checked(6).ok_or("a header that ends too soon")?;
-    let mut f = Fields(rest);
-    let h = if magic == b"070727" {
-        let dev = f.hex32()?;
-        let ino = f.hex(16)?;
-        f.letter(b'm')?;
-        let mode = f.octal32(6)?;
-        let (uid, gid, nlink, rdev) = (f.hex32()?, f.hex32()?, f.hex32()?, f.hex32()?);
-        // Two's complement: before 1970 it is negative.
-        let mtime = signed(f.hex(16)?);
-        f.letter(b'n')?;
-        let name = f.hex(4)?;
-        let _flags = f.hex(4)?;
-        let extra = f.hex(4)?;
-        f.letter(b's')?;
-        let size = f.hex(16)?;
-        f.letter(b':')?;
-        Header {
-            len,
-            dev,
-            ino,
-            mode,
-            uid,
-            gid,
-            nlink,
-            rdev,
-            mtime,
-            name,
-            extra,
-            size,
-        }
-    } else {
-        let ino_len = if magic == b"070717" { 11 } else { 6 };
-        Header {
-            len,
-            dev: f.octal32(6)?,
-            ino: f.octal(ino_len)?,
-            mode: f.octal32(6)?,
-            uid: f.octal32(6)?,
-            gid: f.octal32(6)?,
-            // Only the low 16 bits are here, so 0 is 65536.  65537 can't be
-            // told from 1, where afio's inode numbers aren't one file's own.
-            nlink: match f.octal32(6)? {
-                0 => 1 << 16,
-                n => n,
-            },
-            rdev: f.octal32(6)?,
-            // Today's afio uses 070727 for anything past 31 bits.  An older
-            // one wrote a time before 1970 as 32 bits here.
-            mtime: match f.octal(11)? {
-                t @ 0x8000_0000..=0xffff_ffff => signed(t) - (1 << 32),
-                t => signed(t),
-            },
-            name: f.octal(6)?,
-            extra: 0,
-            size: f.octal(11)?,
-        }
-    };
-    if h.mode > 0xffff {
-        return Err("a header with an impossible mode".into());
-    }
-    Ok(h)
 }
 
 #[cfg(test)]

@@ -153,6 +153,7 @@ fn snapshot_layout(body: &[u8]) -> Verdict {
             stdin_null: true,
             ssh_key: None,
             archiver_threads: None,
+            repo_file: None,
         },
         install_id: None,
     };

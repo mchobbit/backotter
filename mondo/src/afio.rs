@@ -25,11 +25,12 @@ pub struct Reader {
     src: Arc<dyn Source>,
     codec: Option<Codec>,
     tools: Tools,
+    /// Where the next header is.
     pos: u64,
-    /// The data of the file `step` gave last, until they're asked for.
+    /// The data of the entry `step` gave last, until they're asked for.
     data: Option<Data>,
     links: Links,
-    /// An entry whose doubtful target has just been told.
+    /// The entry to give next: the doubt about its target has just been told.
     ready: Option<Step>,
 }
 
@@ -37,6 +38,7 @@ impl Reader {
     /// CODEC is what the set's name says; `None` (level 0) means that no
     /// member is compressed, whatever its flags and name look like.
     pub fn new(src: Arc<dyn Source>, codec: Option<Codec>, tools: Tools) -> Self {
+        // autorewritten
         Self {
             src,
             codec,
@@ -48,58 +50,9 @@ impl Reader {
         }
     }
 
-    fn damage(&self, text: impl Into<String>) -> SetDamage {
-        SetDamage {
-            offset: self.pos,
-            text: text.into(),
-        }
-    }
-
-    /// The LEN bytes at POS, or damage.
-    fn get(&self, pos: u64, len: u64) -> Result<Vec<u8>, SetDamage> {
-        let mut buf = vec![0; usize::try_from(len).unwrap_or(0)];
-        match read_full(&*self.src, &mut buf, pos) {
-            Ok(n) if n == buf.len() => Ok(buf),
-            Ok(_) if pos == self.pos && pos >= self.src.size() => {
-                Err(self.damage("the set ends without afio's trailer"))
-            }
-            Ok(_) => Err(self.damage("the set ends within a header")),
-            Err(e) => Err(self.damage(format!("can't be read: {e}"))),
-        }
-    }
-
-    /// The trailer is in: what follows it, and what the set says as a whole.
-    fn end(&mut self, after: u64, padding: u64) -> Result<Step, SetDamage> {
-        let mut notes = Vec::new();
-        if after.saturating_add(padding) > self.src.size() {
-            notes.push("the set file is shorter than afio made it, after its last member".into());
-        }
-        let mut rest = Range::new(self.src.clone(), after, u64::MAX);
-        let mut buf = vec![0; 64 << 10];
-        loop {
-            match rest.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) if buf[..n].iter().all(|&b| b == 0) => {}
-                Ok(_) => {
-                    notes.push("other data follow the set's trailer; they weren't read".into());
-                    break;
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => return Err(self.damage(format!("can't be read after its trailer: {e}"))),
-            }
-        }
-        self.pos = self.src.size();
-        let split_links = std::mem::take(&mut self.links).split();
-        Ok(Step::End(SetEnd { split_links, notes }))
-    }
-}
-
-impl SetReader for Reader {
-    fn step(&mut self) -> Result<Step, SetDamage> {
-        self.data = None;
-        if let Some(entry) = self.ready.take() {
-            return Ok(entry);
-        }
+    /// The header at `pos` and its name, without the NUL.
+    fn next_header(&self) -> Result<(Header, Vec<u8>), SetDamage> {
+        // autorewritten
         let magic = self.get(self.pos, 6)?;
         let len = header_len(&magic).map_err(|e| self.damage(e))?;
         let h = header(&self.get(self.pos, len)?).map_err(|e| self.damage(e))?;
@@ -110,7 +63,84 @@ impl SetReader for Reader {
         if name.pop() != Some(0) {
             return Err(self.damage("a header whose name has no end"));
         }
-        // None of the three can be near u64's end but the last.
+        Ok((h, name))
+    }
+
+    /// The trailer is in: what follows it, and what the set says as a whole.
+    /// From START there should be PADDING zeros, which fill afio's last block.
+    fn end(&mut self, start: u64, padding: u64) -> Result<Step, SetDamage> {
+        // autorewritten
+        let mut notes = Vec::new();
+        if start.saturating_add(padding) > self.src.size() {
+            notes.push("the set file is shorter than afio made it, after its last member".into());
+        }
+        let only_zeros = self
+            .only_zeros(start)
+            .map_err(|e| self.damage(format!("can't be read after its trailer: {e}")))?;
+        if !only_zeros {
+            notes.push("other data follow the set's trailer; they weren't read".into());
+        }
+        self.pos = self.src.size();
+        Ok(Step::End(SetEnd {
+            split_links: std::mem::take(&mut self.links).split(),
+            notes,
+        }))
+    }
+
+    /// Whether the set has nothing but zeros from POS on.
+    fn only_zeros(&self, pos: u64) -> io::Result<bool> {
+        // autorewritten
+        let mut rest = Range::new(self.src.clone(), pos, u64::MAX);
+        let mut buf = vec![0; 64 << 10];
+        loop {
+            match rest.read(&mut buf) {
+                Ok(0) => return Ok(true),
+                Ok(n) if buf[..n].iter().all(|&b| b == 0) => {}
+                Ok(_) => return Ok(false),
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// The LEN bytes at POS, all of them, or damage.  The caller has made
+    /// sure that LEN is small.
+    fn get(&self, pos: u64, len: u64) -> Result<Vec<u8>, SetDamage> {
+        // autorewritten
+        let mut buf = vec![0; usize::try_from(len).unwrap_or(0)];
+        let mut n = 0;
+        while n < buf.len() {
+            match self.src.read_at(&mut buf[n..], pos + n as u64) {
+                Ok(0) if pos == self.pos && pos >= self.src.size() => {
+                    return Err(self.damage("the set ends without afio's trailer"));
+                }
+                Ok(0) => return Err(self.damage("the set ends within a header")),
+                Ok(k) => n += k,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(self.damage(format!("can't be read: {e}"))),
+            }
+        }
+        Ok(buf)
+    }
+
+    /// The set can't be followed past the header at `pos`.
+    fn damage(&self, text: impl Into<String>) -> SetDamage {
+        SetDamage {
+            offset: self.pos,
+            text: text.into(),
+        }
+    }
+}
+
+impl SetReader for Reader {
+    fn step(&mut self) -> Result<Step, SetDamage> {
+        // autorewritten
+        self.data = None;
+        if let Some(entry) = self.ready.take() {
+            return Ok(entry);
+        }
+        let (h, name) = self.next_header()?;
+        // Can't overflow: `pos` is within the set, and the rest are small.
         let start = self.pos + h.len + h.name + h.extra;
         // A real file can have the trailer's name, but not mode 0.
         if name == TRAILER && h.mode == 0 {
@@ -126,43 +156,28 @@ impl SetReader for Reader {
     }
 
     fn data(&mut self, out: &mut dyn DataSink) -> Result<DataEnd, DataError> {
-        let Some(d) = self.data.take() else {
+        // autorewritten
+        let Some(mut data) = self.data.take() else {
             return Err(DataError::Bad("no data left to read".into()));
         };
-        let Some(by_name) = d.packed else {
-            let mut range = d.range;
-            let bytes = push(&mut range, out)?;
-            if bytes < d.size {
-                return Err(DataError::Bad(format!(
-                    "the set ends after {bytes} of its {} bytes",
-                    d.size
-                )));
-            }
-            return Ok(DataEnd {
-                bytes,
-                zero_tail: false,
-                unsummed: bytes > 0,
-            });
-        };
-        unpack(d.range, by_name, &self.tools, out)
+        if let Some(by_name) = data.packed {
+            return unpack(data.range, by_name, &self.tools, out);
+        }
+        let bytes = push(&mut data.range, out)?;
+        if bytes < data.size {
+            let text = format!("the set ends after {bytes} of its {} bytes", data.size);
+            return Err(DataError::Bad(text));
+        }
+        Ok(DataEnd {
+            bytes,
+            zero_tail: false,
+            unsummed: bytes > 0,
+        })
     }
 
     fn offset(&self) -> u64 {
         self.pos.min(self.src.size())
     }
-}
-
-fn read_full(src: &dyn Source, buf: &mut [u8], pos: u64) -> io::Result<usize> {
-    let mut n = 0;
-    while n < buf.len() {
-        match src.read_at(&mut buf[n..], pos.saturating_add(n as u64)) {
-            Ok(0) => break,
-            Ok(k) => n += k,
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(n)
 }
 
 const S_IFMT: u32 = 0o170_000;

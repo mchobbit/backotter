@@ -9,16 +9,18 @@ branch `os/lmde` (docs/os-branches.md).
 - Written: the bootstrap `testvm/realworld/lmde-bootstrap.sh`, its QEMU
   rehearsal `testvm/realworld/lmde-bootstrap-qemu.sh`, and their unit tests
   `testvm/test2/tests/test_lmde_bootstrap.py`.
-- **Rehearsal run 1 (2026-12-26): FAIL, at the teardown only.** Every step of
-  the install finished; the script then couldn't close the disk. The cause is
-  fixed; no run has shown the fix yet. See "The rehearsal", below.
-- **No installed LMDE 7 has booted yet.** That boot, BackShot1 and the
-  restore comparison are still to do.
+- **The rehearsal passed in run 2 (2026-12-26),** all four boots, BackShot1's
+  bs1-adopt included. Run 1, the same day, failed at the teardown only; its
+  cause is fixed. See "The rehearsal", below.
+- Written, not built yet: `testvm/make-lmde.sh`, the private test guest
+  `lmde7`. See "HoltTest".
+- Still to do: that guest, its restore comparison (HoltTest1), and BackShot1
+  on a testbed. LMDE 7 has booted in QEMU only.
 
 **Read or seen running.** Everything below comes from *reading* the ISO's
 files and the installer's code, without root and without running any of it,
-unless the text says "tried" and how, or "run 1". Run 1 is the rehearsal's
-first run. "Assumptions" lists what each run has shown and what is still
+unless the text says "tried" and how, or "run 1" or "run 2", which are the
+rehearsal's runs. "Assumptions" lists what each run has shown and what is still
 open.
 
 ## The ISO
@@ -255,7 +257,7 @@ The installer always sets hibernation up: a swap volume as big as the RAM and
   being reformatted, because `resume_offset=` would no longer match. Here the
   swap is a volume with no offset, so there should be nothing to refuse, and
   no need for the smaller swap Mint 27's bootstrap uses. btrfs-progs is in
-  the image. Not tried (assumption 8).
+  the image. Not tried (assumption 11).
 
 ## The bootstrap
 
@@ -321,9 +323,26 @@ Give TEST_IMG and ISO as absolute paths. Four boots:
 3. **lmde-drive:** nothing typed; the backup drive unlocks it.
 4. **lmde-nodrive:** the disk alone; the passphrase typed again.
 
+**Run 2 (2026-12-26, Chopin, commit b9172b37e): PASS.** Every check of the
+four boots said ok, in 14 minutes. Records: `/bkoscratch/lmde-wt/run2` on
+Chopin; the installed and adopted disk is
+`/bkoscratch/lmde-wt/rehearse/internal.qcow2` (9.8 GB). Its passphrase and SSH
+key are only in `/mnt/bko-ram/lmde-rehearse/keys`, on the RAM disk.
+
+- **The install** took 508 s, 327 s of it the copy. The swap went off and
+  everything closed: run 1's fault is gone. `/` uses 7.2 GiB of 30.
+- **lmde:** root's SSH answered 56 s after power-on, the passphrase typed at
+  Plymouth's prompt. The firmware used the entry `debian`,
+  `\EFI\debian\shimx64.efi`; no unit failed. The partitions, the volumes,
+  fstab, crypttab and the GRUB file were as "The installer" says.
+- **bs1-adopt** passed twice, the second time with nothing to change:
+  `family=D generator=initramfs-tools volumes=lvmlmde:<LUKS UUID>:D`.
+- **lmde-drive:** 21 s, nothing typed, `UNLOCK=drive`.
+- **lmde-nodrive:** 81 s, 30 s of it the keyscript's wait, the passphrase
+  typed, `UNLOCK=attended`. The passphrase was in no file looked at.
+
 **Run 1 (2026-12-26, Chopin): FAIL.** The first boot only; the other three
-were not reached. Records: `/mnt/bko-ram/lmde-rehearse` and
-`/bkoscratch/lmde-wt` on Chopin.
+were not reached. Records: `/bkoscratch/lmde-wt/run1` on Chopin.
 
 - **What worked:** every step up to "unmounting", in 491 s, 337 s of it the
   copy (7.1 GB). openssh-server's debs were downloaded.
@@ -354,6 +373,119 @@ were not reached. Records: `/mnt/bko-ram/lmde-rehearse` and
 
 ## bko-holt
 
+## HoltTest
+
+### The private guest lmde7
+
+`testvm/make-lmde.sh lmde7 ISO TEST_IMG WORK_DIR` builds it, as
+`make-mx.sh` builds mx254luks. It is not registered (no edit of classes.json,
+holds.json, ram-sizes.tsv or rebuild-one.sh) and not in the vm-store. ht1.sh
+reads it by `HT_GUEST_DIR`, so no link in `~/backotter-work/vms` is needed.
+
+- **The install is the bootstrap's own,** through the rehearsal's
+  `LMDE_GUEST` mode: the same checks as in the rehearsal, at the rescue boot
+  and the first boot. BackShot1's bs1-adopt is not run, so crypttab, the
+  initramfs and the sleep settings stay the installer's.
+- **What differs from the rehearsal:** a virtio disk (`/dev/vda`, which shows
+  in fstab's comments), OVMF without Secure Boot, and the host name `lmde7`.
+  The disk has the same 40 GiB, so every sector and volume should be the same.
+- **What the farm adds:** one password for root and `tester`, and
+  `/etc/default/grub.d/99-bko-test-guest.cfg`. That file puts
+  `console=tty0 console=ttyS0,115200n8 plymouth.enable=0` after the
+  installer's `quiet splash`. cryptroot then asks "Please unlock disk
+  lvmlmde:" on the serial port, where `console-boot.py` answers. The words
+  can't go in `/etc/default/grub`, because `50_lmde.cfg` is read later and
+  sets the variable again. `update-grub` and `adjust-grub-title` run after it.
+- **LightDM and Cinnamon stay on,** as in mx254luks.
+- **The variable store matters.** The ESP has no `EFI/BOOT` fallback, so the
+  guest starts only through its NVRAM entry. ht1.sh gives the source's and
+  the restored disk's boots each a copy of `uefi-vars.fd`.
+- **The builder's check boot** (`check-boot.txt`) must have 12 ok lines, one
+  passphrase prompt on the serial port and a login prompt there.
+
+### The commands
+
+From Bigfoot. `git archive` sends committed files only, so commit the
+`holt/` changes to test first. The branch should also have `origin/main`
+merged in (clean), which brings ht1.sh's newer key-slot comparison.
+
+1. The branch to the host, then this branch's `bko-holt`:
+
+   ```
+   H=m@chopin.local
+   git -C /home/m/git/backotter-os-lmde archive os/lmde | ssh "$H" 'mkdir -p /home/m/backotter-work/lmde-wt && tar -x -C /home/m/backotter-work/lmde-wt'
+   ssh "$H" 'mkdir -p /mnt/bko-ram/lmde-wt/build /bkoscratch/lmde-wt/tools /bkoscratch/lmde-wt/vms && cd /home/m/backotter-work &&
+     WEAR_TAG=lmde:build ./cmp-run.sh --reserve 3 4 env TMPDIR=/mnt/bko-ram/lmde-wt/build \
+       HOLT_SRC=/home/m/backotter-work/lmde-wt/holt HOLT_OUT=/bkoscratch/lmde-wt/tools \
+       HOLT_LOGS=/bkoscratch/lmde-wt/holt-logs /home/m/backotter-work/lmde-wt/testvm/holttest1d/build-holt.sh linux; rc=$?; rm -rf /mnt/bko-ram/lmde-wt/build; exit $rc'
+   ```
+
+2. The guest, about 12 minutes:
+
+   ```
+   ssh "$H" 'mkdir -p /mnt/bko-ram/lmde-wt /bkoscratch/lmde-wt/vms && cd /home/m/backotter-work && WEAR_TAG=lmde:guest \
+     setsid -f ./cmp-run.sh --reserve 8 12 env TMPDIR=/mnt/bko-ram/lmde-wt /home/m/backotter-work/lmde-wt/testvm/make-lmde.sh lmde7 \
+       /bkoscratch/rebuild-inputs/lmde7/lmde-7-cinnamon-64bit.iso \
+       /home/m/backotter-work/images/linux/test/backotter-live-linux-dev.20261225.d5ed3d3-amd64.img \
+       /bkoscratch/lmde-wt/vms/lmde7 >/bkoscratch/lmde-wt/make-lmde.log 2>&1 </dev/null'
+   ```
+
+   It is over when `/bkoscratch/lmde-wt/make-lmde.log` ends with `Done:` or
+   has a `make-lmde:` line. After a failure,
+   `/bkoscratch/lmde-wt/vms/lmde7/failed-TIME/` has the logs and screens. To
+   build again, move `/bkoscratch/lmde-wt/vms/lmde7` aside.
+
+3. HoltTest1, run name `lmde1`, about 7 minutes:
+
+   ```
+   ssh "$H" 'cd /home/m/backotter-work && WEAR_TAG=ht1:lmde1:lmde7 HT_PORT=2699 HT_NO_T2_ROW=1 \
+     HT_GUEST_DIR=/bkoscratch/lmde-wt/vms/lmde7 HT_HOLT=/bkoscratch/lmde-wt/tools/bko-holt \
+     setsid -f ./cmp-run.sh --reserve 18 4 sudo -E /home/m/backotter-work/lmde-wt/testvm/holttest1d/ht1.sh lmde7 lmde1 \
+     >/bkoscratch/lmde-wt/ht1-lmde1.log 2>&1 </dev/null'
+   ssh "$H" 'grep -E "^FAIL|^RESULT" /bkoscratch/holttest1d/lmde1/lmde7/report.txt'
+   ```
+
+**The reservations** (GiB of RAM disk, GiB of memory):
+
+- **3 4** for bko-holt: mx.md's, for the same build.
+- **8 12** for the guest: the rehearsal's. The stick's copy and the drive with
+  the ISO take about 5 GB of RAM disk; the install VM has 8 GiB. The guest's
+  disk is on the SSD.
+- **18 4** for HoltTest1, an estimate until a run gives a peak. mx254luks
+  peaked at 15.9 GiB with 8.2 GiB of files, lubuntu2604 at 13.2. LMDE has
+  about 7.4 GiB, so about 14.3 GiB: 1.10 x 14.3 + 0.25 is 16, plus 2 to
+  spare for the first run. Memory: those two peaked at 2.6 GiB.
+
+**The settings:** `HT_NO_T2_ROW=1`, because no Test2 cell has this guest.
+`HT_PORT=2699`, a by-hand port that no other document uses. `HT_HOLT`,
+because the promoted `bko-holt` refuses LMDE 7.
+
+**The records** land in `/bkoscratch/holttest1d/lmde1/lmde7/` on Chopin:
+`report.txt` (last line `RESULT:`), `logs/`, `dumps/`.
+
+### What to read after the run
+
+- `logs/judge.txt`: the partitions' starts (p3 at 2593750), the volume group's
+  1 GiB left free, the swap volume's UUID, the key slot's argon2 cost.
+- `logs/fsjudge.txt`, the `boot stage` lines: update-grub, grub-install and
+  the initramfs are done again by the restore.
+- The GRUB menu's titles. The restore's update-grub writes "Debian
+  GNU/Linux", and LMDE changes that to "LMDE 7 Gigi" at its first boot.
+- `logs/source-serial.log` and `logs/restored-serial.log`: "Please unlock disk
+  lvmlmde" once in each.
+- Both boots came through `\EFI\debian\shimx64.efi`.
+
+**A PASS isn't the approval.** What the restore writes differently still goes
+to the user.
+
+### If it is merged as it is
+
+`testvm/make-lmde.sh` matches a pattern that Test2's guest class watches, and
+no spec names it. Test2 would then call its guest cells due
+(`changed:unmapped`). The merge should add it to `unmapped_ignore` in
+`testvm/test2/classes.json`, beside `make-mx.sh`. A private run doesn't need
+that, so it isn't done here.
+
 ## Assumptions
 
 **Shown by run 1** (the install, in QEMU):
@@ -371,24 +503,30 @@ were not reached. Records: `/mnt/bko-ram/lmde-rehearse` and
    openssh-client, openssh-sftp-server and libwtmpdb0. `dpkg --audit` was
    clean.
 
+**Shown by run 2** (the installed system, in QEMU):
+
+6. **The installed system boots** through the NVRAM entry and unlocks with the
+   typed passphrase.
+7. **bs1-luks's keyscript works on this crypttab line** with LVM inside, with
+   the drive and without it.
+8. **The `resume=` volume doesn't slow or stop the boot:** 21 s with the
+   drive. The kernel had the swap volume as its resume device
+   (`/sys/power/resume` 254:2). bs1-adopt's new initramfs names it too
+   ("will attempt to resume from /dev/dm-2").
+9. **`cryptdevice=` and the second `root=` are harmless.** Both were on the
+   command line in every boot.
+
 **Not shown yet:**
 
-6. **The installed system boots** and unlocks with the typed passphrase.
-   Nothing has booted from the disk so far, so the NVRAM entry, the initrd
-   and the command line have been looked at but not used.
-7. **LUKS's sector size on a real disk.** It was 512 bytes on the virtual
-   disk. On a disk with 4096-byte physical sectors, cryptsetup may choose
-   4096, or 512 because of p3's start. The bootstrap prints which.
-8. **R3 isn't refused** ("Hibernation, BackShot1 and R3", above).
-9. **bs1-luks's keyscript works on this crypttab line** with LVM inside, as
-   for other family D systems.
-10. **The `resume=` volume doesn't slow or stop the boot.** After bs1-adopt
-    remakes the initramfs on the running system, its resume hook may also
-    write the volume's name into it.
-11. **`cryptdevice=` and the second `root=` are harmless,** as seen on Mint
-    27: initramfs-tools reads only the last `root=`.
+10. **LUKS's sector size on a real disk.** It was 512 bytes on the virtual
+    disk. On a disk with 4096-byte physical sectors, cryptsetup may choose
+    4096, or 512 because of p3's start. The bootstrap prints which.
+11. **R3 isn't refused** ("Hibernation, BackShot1 and R3", above).
+12. **The guest's virtio disk gets the same partitions as the NVMe disk.**
+    make-lmde.sh stops if it doesn't.
 
 ## Open points
 
-- Rehearsal run 2, then BackShot1. Neither has a date.
+- The guest and HoltTest1 ("HoltTest", above), then BackShot1 on a testbed.
+  None has a date.
 - `testvm/realworld/backshot1/bs1-all/rows.json` has no LMDE row yet.

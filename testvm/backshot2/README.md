@@ -537,7 +537,7 @@ tiers 1 and 2 and A8 not.
 
 **Sources** (`bs2lib/sources.py`, read at run time): every guest of
 `holt/tests/corpus/index.tsv` with a `src.json`, amd64 only.  `classify()`
-says "built" (bs2 runs it: today 93, every Linux source with a family, ZFS,
+says "built" (bs2 runs it: today 94, every Linux source with a family, ZFS,
 md and more than one disk too since 2026-12-17, Sculpt OS, and since
 2026-12-20 the 14 BSD sources, illumos' four HoltTest2 guests, Haiku and
 Redox), "tier0"
@@ -711,10 +711,11 @@ written a run), and their preparations and cases filled the big hosts'
 /bkoscratch.  So since 2026-11-25 (`bs2lib/slim.py`) a source whose full room
 is over the small hosts' `cmp-run.sh --ceiling` (copland, cage and czerny: 9.0
 GiB of RAM disk, 10.1 of memory), i.e. every source room.py's ceiling rule
-kept off them, is **slimmed** in its preparation: 20 today (anduinos2,
+kept off them, is **slimmed** in its preparation: 21 today (anduinos2,
 biglinux, elementary8, elementary8-luks, endeavouros, endeavouros-grub,
 manjaro, mint22, mx25, neon24, omarchy, pikaos4, pikaos4-luks, pop24,
-slackware15, slackware15-uefi, solus49, ubuntu26-uefi, vanilla3, zorin18).
+slackware15, slackware15-uefi, solus49, ubuntu26-uefi, ultramarine45 (since
+2026-12-26, not prepared yet), vanilla3, zorin18).
 Sources that already fit everywhere are left alone.
 
 **Full fat**: `ubuntu26-luks`, `kinoite44` and `garuda` stay exactly as they

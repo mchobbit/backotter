@@ -652,7 +652,7 @@ model it until a dump was taken.  "held": Test2 doesn't restore this guest yet
 | | `kinoite44`: an ostree system with Fedora's name | no | `os_unsupported` | refused: done | 1 |
 | Fedora 45 | none found; to build | native | by its disks | proven | 4 |
 | Nobara 44 | none found on the hosts; LUKS2, LVM, ext4 | native | `luks` | proven | 4 |
-| Ultramarine 45 | `ultramarine45` (chopin, copland): LUKS2, btrfs, SELinux; no dump, held | native | `luks` | proven | 4 |
+| Ultramarine 45 | `ultramarine45` (chopin, copland): UEFI, LUKS2, btrfs, 2 sv, ext4 `/boot`, SELinux | native | `luks` | proven | 4 |
 
 The variants `mint22-ext4` and `zorin18-ext4` have the disks most users of these two
 have.  `testvm/mondo/made.sh` copies the system of `mint22` and `zorin18` onto ext4 that
@@ -985,13 +985,13 @@ with the model too, and brought nothing that it hadn't.
 
 **Tier 1: what came out** (2026-12-23, and since stage 3; `mondo/tests/model/results.tsv`, which
 `BKO_MONDO_WRITE=1 cargo test --lib layout::model` writes and the plain test
-checks).  84 rows of the matrix have a dump.  Each gives what its row says, once
+checks).  85 rows of the matrix have a dump (`ultramarine45`'s since 2026-12-26).  Each gives what its row says, once
 five rows were corrected:
 
 | Result | Rows | |
 |---|---|---|
 | made | 18 | `debian12`, `mx25`, `debian13-4kn`, `ubuntu24-uefi`, `ubuntu26-uefi`, Mint and Zorin on ext4, `neon24`, `elementary8`, `devuan6`, `kali`, `rocky10`, `rocky10-lvm`; since stage 3 `debian13`, `mint22`, `zorin18`, `fedora44`, `fedora44-uefi`.  No value differs from the dump in silence, with Mondo's log or without |
-| refused for their disks | 12 | `luks` 5, `zfs` 4, `md` 3 |
+| refused for their disks | 13 | `luks` 6, `zfs` 4, `md` 3 |
 | refused by name | 54 | `os_unsupported` |
 
 All 18 are of kinds that are calibrated, since 2026-12-24 `mx25`'s ext2 and `zorin18`'s
@@ -1917,7 +1917,7 @@ page):
   root file system.
 - The harness gives `load` its key file, and types the passphrase when the
   restored system starts, so these cells go first in any mixed run.
-- `kubuntu2604` and `ultramarine45` need stage 3's btrfs too.  Five of these
+- `kubuntu2604` and `ultramarine45` need stage 3's btrfs too.  Four of these
   guests are held in Test2: where one fails, first see whether bko-holt restores
   that guest from a BackOtter backup.
 - **Done when** all pass: 19 of 19.  A run with `--json` and no key file must

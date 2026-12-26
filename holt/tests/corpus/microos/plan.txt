@@ -372,13 +372,25 @@ sh -c 'f=/mnt/bko-target/var/lib/misc/health-check.state; top=/run/bko-holt/btrf
 subid() { btrfs subvolume show "$1" 2>/dev/null | awk '\''$1 == "Subvolume" && $2 == "ID:" { print $3; exit }'\''; }
 issub() { [ -n "$(subid "$1")" ]; }
 [ -f "$f" ] || { echo "transactional: /var/lib/misc/health-check.state isn'\''t in the restored /var" >&2; exit 1; }
-p=$(sed -n '\''s/^LAST_WORKING_SNAPSHOT=//p'\'' "$f" | tail -n 1); p=${p#\"}; p=${p%\"}; p=${p#\'\''}; p=${p%\'\''}
+o=$f; noid() { sed '\''s/^LAST_WORKING_BTRFS_ID=.*/LAST_WORKING_BTRFS_ID=/'\'' "$1"; }
+if [ -e /run/bko-holt/health-check.state ] || [ -L /run/bko-holt/health-check.state ]; then
+  [ -f /run/bko-holt/health-check.state ] && [ ! -L /run/bko-holt/health-check.state ] && grep -q '\''^LAST_WORKING_SNAPSHOT=.'\'' /run/bko-holt/health-check.state || { echo "transactional: /run/bko-holt/health-check.state, where an earlier run kept a copy of /var/lib/misc/health-check.state, isn'\''t whole or isn'\''t a file: nothing is changed. Restore again (--only restore, then --only boot), or, if /var/lib/misc/health-check.state in the restored system is right, run rm -rf /run/bko-holt/health-check.state, then this again" >&2; exit 1; }
+  a=$(noid /run/bko-holt/health-check.state) && b=$(noid "$f") || exit 1
+  case $a in
+  "$b"*) o=/run/bko-holt/health-check.state; echo "transactional: /var/lib/misc/health-check.state: an earlier run stopped while it changed it: made again from the copy kept then" ;;
+  *) echo "transactional: /var/lib/misc/health-check.state isn'\''t the file that an earlier run was changing when it stopped: another /var is mounted, or the file was changed since. Nothing is changed. Mount the right /var, or, if this file is right, remove /run/bko-holt/health-check.state, the copy of the other as restored; then run this again. Or restore again (--only restore, then --only boot)" >&2; exit 1 ;;
+  esac
+fi
+p=$(sed -n '\''s/^LAST_WORKING_SNAPSHOT=//p'\'' "$o" | tail -n 1); p=${p#\"}; p=${p%\"}; p=${p#\'\''}; p=${p%\'\''}
 [ -n "$p" ] || { echo "transactional: /var/lib/misc/health-check.state has no LAST_WORKING_SNAPSHOT" >&2; exit 1; }
-old=$(sed -n '\''s/^LAST_WORKING_BTRFS_ID=//p'\'' "$f" | tail -n 1)
+old=$(sed -n '\''s/^LAST_WORKING_BTRFS_ID=//p'\'' "$o" | tail -n 1)
 new=$(subid "$top/${p#/}")
 [ -n "$new" ] || { echo "transactional: /var/lib/misc/health-check.state'\''s LAST_WORKING_SNAPSHOT=$p isn'\''t a subvolume of the restored filesystem: health-checker'\''s rollback would set a default that isn'\''t there" >&2; exit 1; }
-if [ "$old" = "$new" ]; then echo "transactional: /var/lib/misc/health-check.state: LAST_WORKING_BTRFS_ID=$new is $p'\''s ID here too; kept"; exit 0; fi
-touch -r "$f" /run/bko-holt/hc.ref && sed "s/^LAST_WORKING_BTRFS_ID=.*/LAST_WORKING_BTRFS_ID=$new/" "$f" > /run/bko-holt/hc.new && cat /run/bko-holt/hc.new > "$f" && touch -r /run/bko-holt/hc.ref "$f" || exit 1
+if [ "$o" = "$f" ]; then
+  if [ "$old" = "$new" ]; then rm -f /run/bko-holt/health-check.state.new; echo "transactional: /var/lib/misc/health-check.state: LAST_WORKING_BTRFS_ID=$new is $p'\''s ID here too; kept"; exit 0; fi
+  cat "$f" > /run/bko-holt/health-check.state.new && touch -r "$f" /run/bko-holt/health-check.state.new && mv /run/bko-holt/health-check.state.new /run/bko-holt/health-check.state || exit 1
+fi
+sed "s/^LAST_WORKING_BTRFS_ID=.*/LAST_WORKING_BTRFS_ID=$new/" /run/bko-holt/health-check.state > "$f" && touch -m -r /run/bko-holt/health-check.state "$f" && rm -f /run/bko-holt/health-check.state || exit 1
 echo "transactional: /var/lib/misc/health-check.state: LAST_WORKING_BTRFS_ID $old -> $new ($p'\''s ID here)"
 '
 # the SELinux label of each mount point in the booted slot, which the backup's / hides under its mounts and load made bare: another slot's, else the mounted file system's root's

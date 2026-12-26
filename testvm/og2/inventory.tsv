@@ -60,6 +60,8 @@ holt/src/load/fatset.rs	parse_oem	text
 holt/src/load/fit.rs	read_lvs	layout	a VG's LVs from the dump's JSON while load fits
 holt/src/load/grubmeta.rs	parse_list	waiver	bko-holt's own list: `grub-meta keep` writes it (mode 0600, in RUN_DIR, root's alone), `keep` and `back` read it; not outside input; grubmeta's own test the_list_holds_any_name_and_refuses_what_it_isnt covers cut and damaged lists
 holt/src/load/grubmeta.rs	parse_record	waiver	one record of that list, under parse_list; the same test covers bad records
+holt/src/load/kept.rs	parse	waiver	Mark::parse reads bko-holt's own mark (RUN_DIR/kept.for), which kept.rs writes whole; not outside input; its test the_mark_reads_back covers a mark cut anywhere
+holt/src/load/kept.rs	parse_restore	waiver	a restore's lines of that mark, under Mark::parse; the same test
 holt/src/load/layout.rs	from_json	layout	the dump load reads (load::run)
 holt/src/load/layout.rs	read_disks	layout	the dump's disks, for from_json
 holt/src/load/layout.rs	read_only_by_property	layout	an older dump's btrfs subvolumes, for from_json

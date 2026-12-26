@@ -5,13 +5,12 @@ supported OSes, as a fourth member of the FreeBSD family after FreeBSD,
 HardenedBSD and GhostBSD. The conclusion is that support is feasible and
 mostly cheap.
 
-Status 2026-12-13 (og1/20261211, from Bigfoot): `testvm/make-midnightbsd.sh`
-(a21e1a10, 8a789bc2) builds ufs and zfs guests unattended; both are built on
-cinqcent ("Guests", below). M1 PASSes for real: bko-holt, rustic-bko and
-restic-bko run on both guests. But the ISO downloaded as 4.1.0 is a 4.0.5
-build ("The mirror's 4.1.0 folder", below), so everything here is 4.0.5 so
-far. The real 4.1.0 is only in the 4.7 GB dvd1 ISO; which release to pin is
-open again (D4).
+Status 2026-12-26 (os/midnightbsd): unattended ufs and zfs guests exist for
+4.0.5 and for 4.1.0. No stock install of "4.1.0" installs 4.1.0 ("The
+mirror's 4.1.0 folder", below), so the 4.1 guests are 4.0.5 guests upgraded
+from source ("4.1 guests by source upgrade", below). M1 PASSes on all four:
+bko-holt, rustic-bko and restic-bko run. In 4.1, prowld(8) is installed but
+off, and process 1 is still `init`. Next is G4, the `SUPPORTED` row.
 
 MidnightBSD is a desktop-oriented FreeBSD derivative. 4.0 was released on
 2025-12-15 for amd64 and i386, built on FreeBSD 13-STABLE, with OpenZFS in
@@ -90,8 +89,8 @@ describes 4.0.5, not 4.1.0, and so does M1's check on paper.
 - **os-release.** base.txz's `etc/os-release` is a symlink to
   `../var/run/os-release`, as on FreeBSD, and `bin/midnightbsd-version`
   exists. osrel.rs reads it with no change.
-- **prowld** is not in base.txz [*check* whether 4.1 installs it from the
-  mports set, and whether it is process 1 by default]. The installed
+- **prowld** is not in base.txz, which is 4.0.5's. 4.1's base has it, off by
+  default ("4.1 guests by source upgrade", below). The installed
   `/sbin/init` and `etc/ttys` are the stock ones.
 - **M1 on paper: PASS** (against 4.0.5's libraries). The libc defines versions up to `FBSD_1.8`. Every
   versioned symbol bko-holt (holt-bin/freebsd, built on freebsd15-builder)
@@ -151,6 +150,116 @@ What they show (4.0.5):
   all start. A restic and a rustic backup of `/etc` work, and rustic reads
   restic's repository. `bko-holt dump` exits 3 ("supports only …") until
   the `SUPPORTED` row exists.
+
+## 4.1 guests by source upgrade (2026-12-13, probed 2026-12-13 and 2026-12-26, chopin)
+
+The user chose 4.1 guests made by a source upgrade (2026-12-13).
+`testvm/midnightbsd/src-upgrade.sh FROM_DIR WORK_DIR` makes one from a 4.0.x
+guest of `make-midnightbsd.sh`, ufs or zfs. It copies FROM_DIR's
+`fresh-install` snapshot and never changes FROM_DIR.
+
+### The method
+
+1. **Source.** MidnightBSD/src at
+   `7c2a7f74a85deaa62fccd9b36de6d95e60e5d653` (stable/4.1), the commit that the
+   dvd1's live kernel names. The script checks that the commit is on the branch
+   and that `newvers.sh` says 4.1.0.
+2. **Build**, in the guest (6 CPUs, 8 GB), on a throwaway second disk that holds
+   `/usr/src` and `/usr/obj`: `buildworld`, `buildkernel` (GENERIC),
+   `installkernel`, reboot, `etcupdate -p`, `installworld`, `etcupdate -B`,
+   `delete-old`, reboot, `delete-old-libs`. `src-upgrade-guest.sh` runs each
+   step under daemon(8), and the host polls for the step's exit status,
+   `/usr/obj/bko/STEP.rc`.
+3. **Check boot** with the guest's normal settings, a clean power-off, and a new
+   `fresh-install` snapshot.
+
+It differs from UPDATING's method in one way: `installworld` runs in multi-user
+mode over ssh, not in single-user mode. On ZFS it upgrades the running boot
+environment and does not run `zpool upgrade`. It does not update the boot
+blocks, so they are still 4.0.5's. `/boot/kernel.old` is the 4.0.5 kernel.
+
+Put the build disk in RAM with `SCRATCH_DIR=/mnt/bko-ram/...`, and share the
+fetched source between runs with `SRC_REPO`.
+
+### The sshd fix
+
+`installworld` replaces `/usr/sbin/sshd` while 4.0.5's sshd is still listening.
+The old listener runs the new binary for each connection, and that fails
+(`send_rexec_state: ssh_msg_send failed`). In the first ufs run, `installworld`
+finished with exit 0, but the host could no longer log in to read that, and
+waited until it was stopped by hand.
+
+Since eb08350b1 the guest step restarts sshd after `installworld`, before it
+writes `installworld.rc`. The host also gives up after 20 minutes without a
+working login. The zfs run had the fix and went through in one go.
+
+### How to resume
+
+A failed run keeps its build disk, and `WORK_DIR/.upgrade-state` lists the
+phases done. To resume, run the same command with `RESUME=1` and the same
+`SCRATCH_DIR` and `SRC_REPO`:
+
+- It goes on from the first phase not done, with a fresh boot.
+- If a step's `.rc` is already on the build disk, the step is not run again: 0
+  counts as done, and anything else fails the run.
+- A step that left no `.rc` is run again, with the newest guest script.
+- If the build disk is gone (a host reboot empties `/mnt/bko-ram`), start again
+  in an empty WORK_DIR.
+
+On chopin, reserve little disk for a resume (`cmp-run.sh --reserve 4 10`),
+because the build disk already takes its room in `/mnt/bko-ram`.
+
+### The guests
+
+Both are in chopin's `~/backotter-work/midnightbsd-wt/vms/`, unpublished:
+
+| | ufs | zfs |
+|---|---|---|
+| Directory | `midnightbsd41` | `midnightbsd41-zfs` |
+| Made from | `midnightbsd4` | `midnightbsd4-zfs` |
+| Image | 3.6 GB | 1.9 GB |
+| Build step | 1 h 49 min | 1 h 52 min |
+| Whole run | resumed twice | 2 h 4 min |
+| Records | `logs/`, `../probe-41-ufs` | `logs/`, `../probe-41-zfs` |
+
+### Results
+
+The same on both:
+
+- **Version.** `uname -r` and `midnightbsd-version -k` and `-u` say 4.1.0. The
+  kernel is `MidnightBSD 4.1.0 stable/4.1-n14581-7c2a7f74a8`, the same string as
+  the dvd1's. os-release has `ID=midnightbsd` and `VERSION_ID=4.1.0`, and is
+  still a symlink to `../var/run/os-release`.
+- **Process 1 is `/sbin/init`, not prowld.** Base has `/sbin/prowld`,
+  `prowlctl`, `prowl-generator`, `/etc/rc.d/prowld` and `/etc/prowld/`, but
+  `prowld_enable="NO"` and no `init_path` is set. This is the default of an
+  upgraded system. No fresh 4.1 install exists to compare with.
+- **M1: PASS**, with the same binaries as on 4.0.5. All three start; restic and
+  rustic back up `/etc`; rustic reads restic's repository. `bko-holt dump` exits
+  3, as expected until the `SUPPORTED` row exists.
+- **etcupdate** had one conflict, `/etc/ssh/sshd_config`; the script answers
+  such conflicts by keeping the guest's file. `delete-old-libs` had OpenSSL
+  1.1.1's `libcrypto.so.111` and `libssl.so.111` to remove.
+- `mport list` is empty, `/usr/src` and `/usr/obj` are empty, and the guests
+  shut down cleanly.
+
+ufs: the same layout as in 4.0.5 (`mnbsd-swap`, `mnbsd-boot`, `mnbsd-ufs`, no GPT
+labels), and `zfs.ko` is not loaded.
+
+zfs:
+
+- The same layout as in 4.0.5 (`mnbsd-boot`, `mnbsd-swap`, `mnbsd-zfs`; labels
+  `gptboot0`, `swap0`, `zfs0`), and one boot environment, `default`.
+- **OpenZFS is still 2.1.15**, as in 4.0.5. The userland says
+  `zfs-2.1.15-FreeBSD_gfb6d53206` and the kernel module
+  `zfs-kmod-2.1.15-FreeBSD_gd99134be8`: the same release, but different commit
+  tags.
+- **Features.** `compatibility=off`. The pool that 4.0.5 made has every feature
+  4.1 supports: 33, up to `draid`, all `enabled` or `active`. `zpool upgrade` has
+  nothing to add. Active are `empty_bpobj`, `lz4_compress`,
+  `spacemap_histogram`, `enabled_txg`, `hole_birth`, `extensible_dataset`,
+  `embedded_data`, `userobj_accounting`, `project_quota`, `spacemap_v2` and
+  `log_spacemap`. A restored pool must have no feature outside these 33.
 
 ## Sources (read through the GitHub API, plus the ISO above)
 
@@ -224,7 +333,8 @@ What they show (4.0.5):
   must be one MidnightBSD's kernel and `fsck_ufs` accept. *check*: format
   with the rescue image, then mount and `fsck -n` on MidnightBSD. The
   fsmeta/judge comparison covers what the restore writes.
-- **M3. ZFS feature set.** *check* the OpenZFS version in MidnightBSD 4.0
+- **M3. ZFS feature set** (4.0.5 and 4.1.0 read 2026-12-26: OpenZFS 2.1.15,
+  33 features, `compatibility=off`; the restored pool is still to check). *check* the OpenZFS version in MidnightBSD 4.0
   base, and that a pool its installer creates uses no feature the rescue
   image lacks (it shouldn't: the rescue image's OpenZFS is newer) and
   carries no `compatibility=` file the rescue image lacks (load/plan.rs:473
@@ -258,9 +368,9 @@ applies as is:
 | Step | What | PASS means |
 |---|---|---|
 | G0 | This doc; D1-D3 answered | the user's answers recorded here |
-| G1 | M1 on paper: `objdump -T` of the FreeBSD bko-holt, restic-bko and rustic-bko against the release's libraries | every needed symbol defined, or D1 chosen. PASS 2026-12-13 against 4.1.0 |
-| G2 | A `midnightbsd4` guest (UFS, plus ZFS if the installer offers it), built by an unattended script (M5) | boots, `ssh` in, os-release read |
-| G3 | The FreeBSD binaries run on the guest: `bko-holt --version`, a dump, a rustic and a restic backup | all exit 0, `kernel_name` = MidnightBSD |
+| G1 | M1 on paper: `objdump -T` of the FreeBSD bko-holt, restic-bko and rustic-bko against the release's libraries | every needed symbol defined, or D1 chosen. PASS 2026-12-13 against 4.0.5's libraries |
+| G2 | A `midnightbsd4` guest (UFS, plus ZFS if the installer offers it), built by an unattended script (M5) | boots, `ssh` in, os-release read. PASS for 4.0.5 and 4.1.0, ufs and zfs |
+| G3 | The FreeBSD binaries run on the guest: `bko-holt --version`, a dump, a rustic and a restic backup | all exit 0, `kernel_name` = MidnightBSD. Versions and backups PASS on 4.0.5 and 4.1.0; the dump waits for G4's row |
 | G4 | `SUPPORTED` row, unit tests (os-release as written by rc.d, and the uname fallback), a `midnightbsd` scenario | `holt-warm test` green |
 | G5 | Adversarial review (High) of every `holt/src` change | no open finding |
 | G6 | HoltTest of a restore from the FreeBSD rescue image, with an fsmeta/judge comparison | the user approves the result (M2-M4) |
@@ -277,11 +387,9 @@ freebsd-bs1.md:848.
 
 ## Decisions for the user
 
-- **D4. Which release to pin** (new, 2026-12-13; the dvd1 finding above
-  changes it: no 4.1.0 media installs 4.1.0). The user chose 4.1.0, but
-  its disc1 is a 4.0.5 build. Options: the 4.1.0 dvd1 ISO (4.7 GB, a real
-  4.1.0, with prowld to check); 4.0.9's disc1 (a true 4.0.9); or 4.0.5, as
-  already built. The support row is `MidnightBSD 4` either way.
+- **D4. Which release to pin: settled** (user, 2026-12-13). 4.1.0, as guests
+  upgraded from source at 7c2a7f74a8, since no 4.1.0 media installs 4.1.0.
+  The support row is `MidnightBSD 4` either way.
 
 - **D1. If M1 fails:** a FreeBSD 13-compatible build of the three binaries,
   used for MidnightBSD only or for every FreeBSD-family system; or no

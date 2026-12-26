@@ -890,9 +890,10 @@ btrfs subvolume and ZFS dataset holds, in 60 seconds at most
 (`src/btrfs_sizes.rs`).  Where files that were compressed on the source can't
 fit a disk where nothing compresses them, `load` refuses before it erases
 anything; but only if the backup's own list of files says so too, and never
-for a dump without the figures.  `--no-space-check` makes that a warning.  It
-warns too when the live system may not fit, and names the btrfs snapshots that
-may not.
+for a dump without the figures.  Reading that list takes 2 minutes at most; if
+it isn't done then, `load` warns and goes on.  `--no-space-check` makes the
+refusal a warning.  It warns too when the live system may not fit, and names the
+btrfs snapshots that may not.
 
 ## Reporting a bug
 

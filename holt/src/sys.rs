@@ -166,6 +166,9 @@ const SLOW: u32 = 10;
 /// doesn't answer again for minutes.
 const ANSWER_LIMIT: Duration = Duration::from_secs(20);
 
+/// How long `read_archiver` reads: bko-rescue ends a plan after 5 minutes.
+const LISTING_LIMIT: Duration = Duration::from_secs(120);
+
 /// Runs real commands, from the system directories only (NixOS's
 /// /run/current-system/sw and Guix's /run/current-system/profile among
 /// them), in the C locale,
@@ -227,7 +230,8 @@ impl Runner for RealRunner {
             .chain(args)
             .map(ToString::to_string)
             .collect();
-        crate::luksfetch::run_dump_to(&argv, env, !asks, asks, to).map_err(why_failed)
+        crate::luksfetch::run_dump_to(&argv, env, !asks, asks, LISTING_LIMIT, to)
+            .map_err(why_failed)
     }
 
     fn ask_archiver(

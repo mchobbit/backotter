@@ -719,7 +719,6 @@ fn sizes_json(
     }
 
     let mut live = Some(Bytes::default());
-    let mut every = Some(Bytes::default());
     let mut compressed = false;
     let sum = |a: Option<Bytes>, b: Option<Bytes>| {
         let (a, b) = (a?, b?);
@@ -730,7 +729,6 @@ fn sizes_json(
     };
     for ((entry, s), h) in work.iter().zip(&held) {
         compressed |= s.live && h.is_some_and(|h| h.compressed);
-        every = sum(every, h.map(|h| if s.live { h.full } else { h.adds_most }));
         if s.live {
             live = sum(live, h.map(|h| h.full));
         }
@@ -760,8 +758,6 @@ fn sizes_json(
             "live_compressed",
             (compressed || live.is_some()).then_some(compressed),
         )
-        .set("all_bytes", every.map(|b| b.data))
-        .set("all_disk_bytes", every.map(|b| b.disk))
         .set("secs", took.as_secs())
         .set("why", why);
     Some(o)

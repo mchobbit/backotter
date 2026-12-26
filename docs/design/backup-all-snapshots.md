@@ -413,7 +413,6 @@ first seen in.  `btrfs filesystem du` can't count in an order.
 | `adds_most_bytes`, `adds_most_disk_bytes` | each not live | the whole of every file whose list of extents no file of the live system or of one before it has |
 | `only_most_bytes`, `only_most_disk_bytes` | each not live | of these, the files no later one has either |
 | `live_bytes`, `live_disk_bytes`, `live_sure_bytes` | the btrfs's `space` | the live system alone |
-| `all_bytes`, `all_disk_bytes` | the same | live, plus every `adds_most_bytes` |
 | `metadata_bytes`, `secs`, `why` | the same | all copies of the metadata in use; how long it took; why something is null |
 
 `space` is an object of its own everywhere, so that the folder sizes of the
@@ -533,7 +532,8 @@ all of them fit".
    > pool made here holds 238.5 GiB at most.  They can't fit.  Nothing was
    > written.  Restore to a bigger disk.
 
-Today's two stay: fit's `data_wont_fit` (now with the live figure, so rarer)
+Today's two stay: fit's `data_wont_fit` (now with the live figure, so rarer,
+and in the refusal's words where the btrfs was measured)
 and the top level's `uncompressed_bytes` problem, for dumps without figures.
 
 The snapshots' warning, not a refusal:

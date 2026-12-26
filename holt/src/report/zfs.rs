@@ -786,9 +786,7 @@ pub fn zfs_section(
 /// of `tools.datasets` as `space`, for load's space check
 /// (docs/design/backup-all-zfs-snapshots.md): ZFS's own properties, nothing
 /// measured, within what `Sys::sizes_left` leaves; half of it where a btrfs is
-/// to be measured too (WITH_BTRFS).  The datasets before their snapshots.  A
-/// snapshot is named by its `createtxg` alone: its name, the user's own words
-/// often, does nothing for the check.
+/// to be measured too (WITH_BTRFS).
 pub(crate) fn add_sizes(sys: &Sys, zfs: &mut Value, with_btrfs: bool) {
     let began = Instant::now();
     let all = sys.sizes_left.get();
@@ -800,23 +798,6 @@ pub(crate) fn add_sizes(sys: &Sys, zfs: &mut Value, with_btrfs: bool) {
     if all.is_zero() || !listed {
         return;
     }
-    let mut why = None;
-    let mut ask = |args: &[&str]| {
-        let left = limit.saturating_sub(began.elapsed());
-        let out = (!left.is_zero()).then(|| sys.run_within("zfs", args, left)).flatten();
-        // (A test's runner that wasn't told of it: nothing to say.)
-        if out.is_none() && (left.is_zero() || sys.fails("zfs", args)) {
-            let late = began.elapsed() >= limit;
-            why.get_or_insert_with(|| {
-                if late {
-                    format!("`zfs {}` wasn't done after {} seconds", args[0], limit.as_secs())
-                } else {
-                    format!("`zfs {}` failed", args[0])
-                }
-            });
-        }
-        out
-    };
     let sizes = [
         "get",
         "-H",
@@ -824,55 +805,32 @@ pub(crate) fn add_sizes(sys: &Sys, zfs: &mut Value, with_btrfs: bool) {
         "-t",
         "filesystem,volume",
         "-o",
-        "name,property,value",
-        "logicalreferenced,usedbysnapshots",
+        "name,value",
+        "logicalreferenced",
     ];
-    let mut of: BTreeMap<String, Obj> = BTreeMap::new();
-    for l in ask(&sizes).unwrap_or_default().lines() {
-        let f: Vec<&str> = l.split('\t').collect();
-        let &[name, prop, value] = &f[..] else { continue };
-        let key = match prop {
-            "logicalreferenced" => "logical_referenced_bytes",
-            "usedbysnapshots" => "used_by_snapshots_bytes",
-            _ => continue,
-        };
-        if let Ok(n) = value.parse::<u64>() {
-            of.entry(name.to_string()).or_default().put(key, n);
+    let out = sys.run_within("zfs", &sizes, limit);
+    // (A test's runner that wasn't told of it: nothing to say.)
+    let late = began.elapsed() >= limit;
+    let why = (out.is_none() && (late || sys.fails("zfs", &sizes))).then(|| {
+        if late {
+            format!("`zfs get` wasn't done after {} seconds", limit.as_secs())
+        } else {
+            "`zfs get` failed".to_string()
         }
-    }
-    if !of.is_empty() {
-        let list = ["list", "-H", "-p", "-t", "snapshot", "-o", "name,createtxg,referenced,written"];
-        let mut snaps: BTreeMap<String, Vec<(u64, String, Value)>> = BTreeMap::new();
-        for l in ask(&list).unwrap_or_default().lines() {
-            let f: Vec<&str> = l.split('\t').collect();
-            let &[name, txg, referenced, written] = &f[..] else { continue };
-            let (Some((ds, snap)), Ok(txg)) = (name.split_once('@'), txg.parse()) else { continue };
-            let one = Obj::new()
-                .set("createtxg", txg)
-                .set("referenced_bytes", referenced.parse::<u64>().ok())
-                .set("written_bytes", written.parse::<u64>().ok());
-            snaps
-                .entry(ds.to_string())
-                .or_default()
-                .push((txg, snap.to_string(), one.build()));
-        }
-        for (ds, mut l) in snaps {
-            l.sort_by_key(|(txg, _, _)| *txg);
-            let since = format!("written@{}", l[0].1);
-            let since = ask(&["get", "-H", "-p", "-o", "value", &since, &ds]);
-            let since = since.and_then(|s| s.trim().parse::<u64>().ok());
-            if let Some(o) = of.get_mut(&ds) {
-                o.put("written_since_oldest_bytes", since);
-                o.put("snapshots", l.into_iter().map(|(_, _, v)| v).collect::<Vec<_>>());
-            }
+    });
+    let mut of: BTreeMap<String, u64> = BTreeMap::new();
+    for l in out.unwrap_or_default().lines() {
+        if let Some((name, Ok(n))) = l.split_once('\t').map(|(a, n)| (a, n.parse())) {
+            of.insert(name.to_string(), n);
         }
     }
     if let Value::Obj(top) = zfs {
         if let Some((_, tools)) = top.iter_mut().find(|(k, _)| k == "tools") {
             let list = tools.get_mut("datasets").and_then(Value::as_array_mut);
             for d in list.into_iter().flatten() {
-                let o = d.get_str("name").and_then(|n| of.remove(n));
-                if let (Some(o), Value::Obj(d)) = (o, d) {
+                let n = d.get_str("name").and_then(|n| of.remove(n));
+                if let (Some(n), Value::Obj(d)) = (n, d) {
+                    let o = Obj::new().set("logical_referenced_bytes", n);
                     d.push(("space".into(), o.build()));
                 }
             }
@@ -882,7 +840,7 @@ pub(crate) fn add_sizes(sys: &Sys, zfs: &mut Value, with_btrfs: bool) {
         }
     }
     if let Some(why) = why {
-        sys.warn(format!("ZFS: how much the datasets and their snapshots hold isn't all recorded ({why}): bko-holt load then can't always say before it writes whether they fit another disk"));
+        sys.warn(format!("ZFS: how much the datasets hold isn't all recorded ({why}): bko-holt load then can't always say before it writes whether they fit another disk"));
     }
     sys.sizes_left.set(all.saturating_sub(began.elapsed()));
 }

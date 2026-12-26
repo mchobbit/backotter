@@ -19,7 +19,9 @@
 use super::codes::{Note, NoteCode, Notes, Problem, ProblemCode};
 use super::commands::{Builder, Built, Cmd};
 use super::covered::mounted;
+use super::fit::{self, By};
 use super::landing::Goes;
+use super::layout::Layout;
 use super::shared::{Sub, slot_child, snapper_slot};
 use super::{Options, Stage};
 use crate::json::Value;
@@ -57,6 +59,9 @@ pub(crate) struct Doubt {
     pub places: Vec<(String, bool)>,
     /// The restore's own exclusions, for the listing.
     pub globs: Vec<String>,
+    /// On a bigger disk whose partition keeps its old size: the flag that
+    /// grows it, and what it can hold then.
+    pub grown: Option<(String, u64)>,
 }
 
 /// A subvolume as a dump lists it; None for one without a path.
@@ -239,7 +244,10 @@ impl Builder<'_> {
             return out;
         }
         for fs in self.layout.arr(&["storage", "btrfs"]).to_vec() {
-            out.extend(self.btrfs_space(&fs, format));
+            if let Some(mut d) = self.btrfs_space(&fs, format) {
+                d.grown = self.grown(&fs, &d);
+                out.push(d);
+            }
         }
         let pools = self
             .layout
@@ -257,17 +265,49 @@ impl Builder<'_> {
         out
     }
 
-    /// The bytes of the source device NAME as the plan makes it.  None for a
-    /// whole disk, which is the target's, of any size.
+    /// `made_bytes` of the plan's own layout.
     fn made_bytes(&self, name: &str) -> Option<u64> {
-        if self.layout.disk(name).is_some() {
-            return None;
+        made_bytes(self.layout, name)
+    }
+
+    /// `Doubt::grown` of the btrfs FS, in doubt D: by fit's own outcome.
+    fn grown(&self, fs: &Value, d: &Doubt) -> Option<(String, u64)> {
+        let raw = |l: &Layout| {
+            let devices = fs.arr_at(&["devices"]).iter();
+            sum(devices.map(|n| made_bytes(l, n.as_str()?)))
+        };
+        let here = raw(self.layout)?;
+        for (src, target) in &self.names.mapping.target_bytes {
+            let old = self.layout.disk(src)?.size_bytes;
+            if *target <= old || self.opts.fit_by(src).is_some() {
+                continue;
+            }
+            let t = fit::Target {
+                disk: src.clone(),
+                path: String::new(),
+                size_bytes: *target,
+            };
+            for by in [By::Fill, By::FillLv] {
+                let f = fit::fit_each(&self.layout.v, &[(t.clone(), by)]);
+                let l = f.v.and_then(|v| Layout::from_json(v).ok());
+                let Some(now) = l.and_then(|l| raw(&l)).filter(|&n| n > here) else {
+                    continue;
+                };
+                let part = f.disks.first().and_then(|d| d.part.as_ref());
+                let pct = part.map(|p| {
+                    (p.new_sectors
+                        .saturating_sub(p.old_sectors)
+                        .saturating_mul(100))
+                    .div_ceil(p.old_sectors.max(1))
+                });
+                let by = match pct {
+                    Some(p) if by == By::Fill && p <= super::FIT_MAX => By::Largest(p),
+                    _ => by,
+                };
+                return Some((by.flag(src), scaled(d.most, (now, here))));
+            }
         }
-        let part = self.layout.disks.iter().find_map(|d| {
-            let p = d.parts.iter().find(|p| p.name == name)?;
-            p.sectors.checked_mul(d.sector_size.max(512))
-        });
-        part.or_else(|| self.layout.device(name)?.get("size_bytes")?.as_u64())
+        None
     }
 
     /// The mount stage's mounts of the file systems IS says, and the places of
@@ -612,6 +652,7 @@ impl Builder<'_> {
                 most,
                 places,
                 globs: vec![],
+                grown: None,
             });
         }
         // What the pool's file systems could use between them on the source,
@@ -634,6 +675,77 @@ impl Builder<'_> {
         None
     }
 }
+
+/// The bytes of the source device NAME as a restore of L makes it.  None for
+/// a whole disk, which is the target's, of any size.
+fn made_bytes(l: &Layout, name: &str) -> Option<u64> {
+    if l.disk(name).is_some() {
+        return None;
+    }
+    let part = l.disks.iter().find_map(|d| {
+        let p = d.parts.iter().find(|p| p.name == name)?;
+        p.sectors.checked_mul(d.sector_size.max(512))
+    });
+    part.or_else(|| l.device(name)?.get("size_bytes")?.as_u64())
+}
+
+/// Whether anything may compress what a restore of the dump V writes onto its
+/// btrfs FS, whose superblock is SB.
+pub(super) fn may_compress(v: &Value, fs: &Value, sb: &Value) -> bool {
+    let on = |m: &Value| {
+        let d = m.get_str("device").or_else(|| m.get_str("resolves_to"));
+        d.is_some_and(|d| {
+            fs.arr_at(&["devices"])
+                .iter()
+                .any(|x| x.as_str() == Some(d))
+        })
+    };
+    let lines = ["mounts", "fstab"]
+        .into_iter()
+        .flat_map(|k| v.arr_at(&["storage", k]));
+    fs.at(&["space", "live_compressed"])
+        .and_then(Value::as_bool)
+        != Some(false)
+        || sb
+            .arr_at(&["features"])
+            .iter()
+            .any(|f| f.as_str().is_some_and(|f| f.starts_with("compress_")))
+        || Builder::btrfs_has_compression_property(fs)
+        || lines
+            .filter(|m| on(m))
+            .any(|m| m.get_str("options").is_some_and(compresses))
+}
+
+/// NEED and MOST for a refusal: one decimal, as `human` rounds from 100 up,
+/// or as many as it takes to tell them apart.
+pub(crate) fn figures(need: u64, most: u64) -> (String, String) {
+    const U: [&str; 6] = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+    let said = |n: u64, digits: usize| {
+        let up = (1..U.len()).filter(|i| n >> (10 * (i + 1)) > 0).count();
+        #[allow(clippy::cast_precision_loss, reason = "for people")]
+        let x = n as f64 / (1u64 << (10 * (up + 1))) as f64;
+        format!("{x:.digits$} {}", U[up])
+    };
+    (1..6)
+        .map(|digits| (said(need, digits), said(most, digits)))
+        .find(|(a, b)| a != b || need == most)
+        .unwrap_or_else(|| (format!("{need} B"), format!("{most} B")))
+}
+
+/// "Nothing was written. ", where that is so of a run by OPTS: a stage after
+/// the partition stage runs on a disk that is erased already.
+pub(super) fn nothing_written(opts: &Options) -> &'static str {
+    let first = |s: &Stage| matches!(s, Stage::Plan | Stage::Partition);
+    if opts.stages().iter().any(first) {
+        "Nothing was written. "
+    } else {
+        ""
+    }
+}
+
+/// How a refusal says what to do, and what turns it off.
+pub(super) const BIGGER_DISK: &str = "Restore to a bigger disk.";
+pub(super) const IF_WRONG: &str = " If you're sure this is wrong, use `--no-space-check`.";
 
 /// The refusal in doubt, for a live system that takes more than SIZE at
 /// the least.
@@ -666,6 +778,7 @@ fn sure_doubt(
         most: size,
         places,
         globs: vec![],
+        grown: None,
     })
 }
 
@@ -724,30 +837,39 @@ pub(crate) fn confirm(
         known.map_or_else(
             || {
                 let sums = listed(sys, opts, exe, ask, &built.space);
-                if sums.is_ok() {
-                    sys.space_sums
-                        .borrow_mut()
-                        .push((built.space.clone(), sums.clone()));
-                }
+                // (A failure too: it may have taken all its time.)
+                sys.space_sums
+                    .borrow_mut()
+                    .push((built.space.clone(), sums.clone()));
                 sums
             },
             |(_, sums)| sums,
         )
     };
     for (i, d) in built.space.iter().enumerate() {
-        let (most, on) = (
-            human(d.most),
-            if d.mounts.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", some_of(&d.mounts))
-            },
-        );
+        let on = if d.mounts.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", some_of(&d.mounts))
+        };
         let details = format!("Details: {}{on}; no compression on the new disk", d.what);
         match &sums {
             Ok(sums) if sums[i] > d.most => {
                 let need = sums[i].min(d.need);
-                let text = format!("Nothing was written. The live system needs at least {}, but this disk can hold only {most}. Restore to a bigger disk. If you're sure this is wrong, use `--no-space-check`. {details}.", human(need));
+                let (needs, most) = figures(need, d.most);
+                let (place, way) = match &d.grown {
+                    Some((flag, then)) if *then >= need => (
+                        "its partition on this disk",
+                        format!(
+                            "The disk is bigger than the old one, but the partition keeps its old size: let it grow with `{flag}` (in bko-rescue: \"Grow the system partition\")."
+                        ),
+                    ),
+                    _ => ("this disk", BIGGER_DISK.to_string()),
+                };
+                let text = format!(
+                    "{}The live system needs at least {needs}, but {place} can hold only {most}. {way}{IF_WRONG} {details}.",
+                    nothing_written(opts)
+                );
                 problems.push(
                     Problem::new(ProblemCode::LiveWontFit, text)
                         .with("fstype", d.fstype)
@@ -757,16 +879,25 @@ pub(crate) fn confirm(
                         .with("most_bytes", d.most),
                 );
             }
-            Ok(sums) => notes.push(tight(
-                d.fstype, &d.id,
-                format!("{}: WARNING: the live system may not fit: on the source it took at least {}, and this disk can hold only {most}; the backup has less than that ({} at least), so the restore goes on.  {details}", d.what, human(d.need), human(sums[i])),
-                d.need, d.most,
-            )),
-            Err(why) => notes.push(tight(
-                d.fstype, &d.id,
-                format!("{}: WARNING: the live system won't fit by the dump's figures: it needs at least {}, and this disk can hold only {most}.  The restore goes on all the same, as the backup wasn't asked how much it holds: {why}.  If the disk runs full, the restore stops before the system can start.  {details}", d.what, human(d.need)),
-                d.need, d.most,
-            )),
+            sums => {
+                let (need, most) = figures(d.need, d.most);
+                let text = match sums {
+                    Ok(sums) => format!(
+                        "the live system may not fit: on the source it took at least {need}, and this disk can hold only {most}; the backup has less than that ({} at least), so the restore goes on",
+                        human(sums[i])
+                    ),
+                    Err(why) => format!(
+                        "the live system won't fit by the dump's figures: it needs at least {need}, and this disk can hold only {most}.  The restore goes on all the same, as how much the backup holds isn't known: {why}.  If the disk runs full, the restore stops before the system can start"
+                    ),
+                };
+                notes.push(tight(
+                    d.fstype,
+                    &d.id,
+                    format!("{}: WARNING: {text}.  {details}", d.what),
+                    d.need,
+                    d.most,
+                ));
+            }
         }
     }
 }
@@ -801,13 +932,11 @@ fn listed(
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let env = super::rawlist::repo_env(opts, repo);
     // Recommended: give this check a progress bar.  It reads all of the
-    // backup's trees, which takes minutes on a slow link, and nothing shows
-    // meanwhile but this line.
-    if !opts.json {
-        eprintln!(
-            "bko-holt load: by the dump's figures the live system won't fit this disk; adding up what the backup holds, to be sure (this can take some minutes)"
-        );
-    }
+    // backup's trees, which on a slow link takes all the time it has
+    // (`Sys::read_archiver`), and nothing shows meanwhile but this line.
+    eprintln!(
+        "bko-holt load: by the dump's figures the live system won't fit this disk; adding up what the backup holds, to be sure (for 2 minutes at most)"
+    );
     let mut sum = Sum::new(doubts);
     let ran = sys.read_archiver(exe, &args, &env, asks, &mut |b| sum.feed(b));
     ran.map_err(|e| format!("listing it failed: {}", super::plan::text_repo_redacted(&e)))?;

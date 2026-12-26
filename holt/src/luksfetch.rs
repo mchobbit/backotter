@@ -437,28 +437,60 @@ pub(crate) fn run_dump_within(
 }
 
 /// `run_dump`, each piece of its output given to TO as it comes, and none
-/// kept.
+/// kept; ended and given up where its output hasn't ended after LIMIT.
+/// (ASKS: counted from its first output, as someone may be typing until then.)
 pub(crate) fn run_dump_to(
     argv: &[String],
     env: &[(String, String)],
     stdin_null: bool,
     asks: bool,
+    limit: Duration,
     to: &mut dyn FnMut(&[u8]),
 ) -> Result<(), DumpFailed> {
-    run_dump_or_to(argv, env, 0, stdin_null, asks, None, Some(to)).map(|_| ())
+    run_dump_or_to(argv, env, 0, stdin_null, asks, Some(limit), Some(to)).map(|_| ())
 }
 
-/// PIPE to its end, each piece given to TO.
-fn read_to(pipe: &mut impl Read, to: &mut dyn FnMut(&[u8])) -> std::io::Result<()> {
+/// A piece of a command's output; an empty one at its end.
+type Piece = std::io::Result<Vec<u8>>;
+
+/// PIPE to its end, or until nobody takes the pieces any more.
+fn send_pieces(pipe: &mut impl Read, to: &std::sync::mpsc::SyncSender<Piece>) {
     let mut buf = vec![0; 1 << 16];
     loop {
-        match pipe.read(&mut buf) {
-            Ok(0) => return Ok(()),
-            Ok(n) => to(&buf[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
+        let piece = match pipe.read(&mut buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            r => r.map(|n| buf[..n].to_vec()),
+        };
+        let last = !matches!(&piece, Ok(p) if !p.is_empty());
+        if to.send(piece).is_err() || last {
+            return;
         }
     }
+}
+
+/// The pieces of OF, each given to TO, for LIMIT from now, or (LATE) from the
+/// first of them.  None: that wasn't time enough.
+fn take_pieces(
+    of: &std::sync::mpsc::Receiver<Piece>,
+    limit: Duration,
+    late: bool,
+    to: &mut dyn FnMut(&[u8]),
+) -> Option<Result<Vec<u8>, (Vec<u8>, String)>> {
+    let gone = |_| Err(std::io::ErrorKind::BrokenPipe.into());
+    let first = late.then(|| of.recv().unwrap_or_else(gone));
+    let end = Instant::now() + limit;
+    let rest = std::iter::from_fn(|| {
+        let left = end.saturating_duration_since(Instant::now());
+        (!left.is_zero()).then(|| of.recv_timeout(left).ok())?
+    });
+    for piece in first.into_iter().chain(rest) {
+        match piece {
+            Ok(p) if p.is_empty() => return Some(Ok(p)),
+            Ok(p) => to(&p),
+            Err(e) => return Some(Err((Vec::new(), e.to_string()))),
+        }
+    }
+    None
 }
 
 fn run_dump_or_to(
@@ -491,7 +523,12 @@ fn run_dump_or_to(
     let errs = errs.map_err(no_thread)?;
     let (out_to, out_of) = channel();
     let outs = |_| Aside::new(move |mut p: ChildStdout| out_to.send(read_capped(&mut p, max)));
-    let outs = limit.map(outs).transpose().map_err(no_thread)?;
+    let outs = limit.filter(|_| to.is_none()).map(outs);
+    let outs = outs.transpose().map_err(no_thread)?;
+    // Where its pieces go to TO: a few at a time, so that none pile up.
+    let (piece_to, piece_of) = std::sync::mpsc::sync_channel(4);
+    let pieces = |_| Aside::new(move |mut p: ChildStdout| send_pieces(&mut p, &piece_to));
+    let pieces = to.as_ref().map(pieces).transpose().map_err(no_thread)?;
     // An sftp repository's ssh masters ended when it is done
     // (crate::sftp::Masters), dropped after the wait below.
     let masters = crate::sftp::Masters::for_env(env);
@@ -517,22 +554,26 @@ fn run_dump_or_to(
         .spawn()
         .map_err(|e| DumpFailed::fetch(format!("{prog} couldn't be started: {e}")))?;
     let _ = errs.with(child.stderr.take());
+    let late = |child: &mut std::process::Child, limit: Duration, how: &str| {
+        end(child);
+        let secs = limit.as_secs();
+        Err(DumpFailed::fetch(format!("{prog} {how} {secs} s")))
+    };
     let read = match (child.stdout.take(), outs, limit) {
+        (Some(pipe), None, Some(limit)) if to.is_some() => {
+            let _ = pieces.map(|p| p.with(Some(pipe)));
+            let read = to.and_then(|to| take_pieces(&piece_of, limit, asks, to));
+            let Some(read) = read else { return late(&mut child, limit, "wasn't done after") };
+            read
+        }
         (Some(pipe), Some(outs), Some(limit)) => {
             let _ = outs.with(Some(pipe));
             let Ok(read) = out_of.recv_timeout(limit) else {
-                end(&mut child);
-                let secs = limit.as_secs();
-                return Err(DumpFailed::fetch(format!("{prog} gave no answer in {secs} s")));
+                return late(&mut child, limit, "gave no answer in");
             };
             read
         }
-        (Some(mut pipe), ..) => match to {
-            Some(to) => read_to(&mut pipe, to)
-                .map(|()| Vec::new())
-                .map_err(|e| (Vec::new(), e.to_string())),
-            None => read_capped(&mut pipe, max),
-        },
+        (Some(mut pipe), ..) => read_capped(&mut pipe, max),
         (None, ..) => Ok(Vec::new()),
     };
     // Stopped before its end (more than the dump kept, or a read that
@@ -873,6 +914,24 @@ mod tests {
     use super::*;
     use crate::testutil::TempDir;
     use std::os::unix::fs::PermissionsExt;
+
+    /// A listing too slow for its limit is given up, whether nothing comes or
+    /// it only goes on; one read in time is given whole.
+    #[test]
+    fn a_listing_has_a_time_limit() {
+        let run = |script: &str, limit: u64| {
+            let argv = ["/bin/sh", "-c", script].map(String::from);
+            let mut got = 0;
+            let began = Instant::now();
+            let r = run_dump_to(&argv, &[], true, false, Duration::from_millis(limit), &mut |b| got += b.len());
+            assert!(began.elapsed() < Duration::from_secs(20), "{script}");
+            (r.is_ok(), got)
+        };
+        assert_eq!(run("echo x; exec sleep 60", 500), (false, 2));
+        assert!(!run("exec yes", 500).0);
+        assert_eq!(run("head -c 3000000 /dev/zero", 15000), (true, 3_000_000));
+        assert_eq!(run("echo x; exit 3", 15000), (false, 2));
+    }
 
     /// An sftp repository's run (`OPENDAL_ENDPOINT` in its variables) gets
     /// a state directory of its own for opendal's ssh masters

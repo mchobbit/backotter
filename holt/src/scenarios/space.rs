@@ -195,12 +195,11 @@ fn a_live_system_that_cant_fit_is_refused_when_the_backup_says_so_too() {
     assert_eq!((p.len(), n.0.len()), (1, 0));
     assert_eq!(p[0].code, ProblemCode::LiveWontFit);
     // The lower of the two figures.
+    let (need, most) = space::figures(size + GIB, size);
     assert_eq!(
         p[0].text,
         format!(
-            "Nothing was written. The live system needs at least {}, but this disk can hold only {}. Restore to a bigger disk. If you're sure this is wrong, use `--no-space-check`. Details: btrfs bc000000-0000-4000-8000-000000000004 (/, /home); no compression on the new disk.",
-            human(size + GIB),
-            human(size)
+            "Nothing was written. The live system needs at least {need}, but this disk can hold only {most}. Restore to a bigger disk. If you're sure this is wrong, use `--no-space-check`. Details: btrfs bc000000-0000-4000-8000-000000000004 (/, /home); no compression on the new disk.",
         )
     );
     assert_eq!(calls.len(), 1);
@@ -219,6 +218,9 @@ fn a_live_system_that_cant_fit_is_refused_when_the_backup_says_so_too() {
     assert!(p.is_empty() && calls.is_empty(), "{p:?} {calls:?}");
     assert_eq!(n.0.len(), 1);
     assert_eq!(n.0[0].code, NoteCode::LiveMayNotFit);
+    // Once the disk is partitioned, "nothing was written" isn't so.
+    let (p, ..) = asked(&v, &[&a[..], &["--only", "format"]].concat(), both.clone());
+    assert!(p[0].text.starts_with("The live system needs"), "{p:?}");
     // Nor for a stage that runs on disks erased already.
     let (p, n, calls) = asked(&v, &[&a[..], &["--only", "restore"]].concat(), both);
     assert!(p.is_empty() && n.0.is_empty() && calls.is_empty());
@@ -256,8 +258,9 @@ fn where_the_backup_cant_be_asked_nothing_is_refused() {
         ),
     ];
     for (args, out, why) in cases {
-        let (p, n, _) = asked(&v, &args, out);
-        assert!(p.is_empty(), "{why}: {p:?}");
+        let (p, n, calls) = asked(&v, &args, out);
+        // (Not once more after a failure, which may have taken 2 minutes.)
+        assert!(p.is_empty() && calls.len() < 2, "{why}: {p:?} {calls:?}");
         assert_eq!(n.0.len(), 1, "{why}");
         assert!(n.0[0].text.contains(why), "{why}: {}", n.0[0].text);
     }
@@ -573,7 +576,7 @@ fn a_zfs_pool_is_refused_only_by_both_figures() {
     );
     assert_eq!((p.len(), calls.len()), (1, 1), "{p:?}");
     assert!(
-        p[0].text.contains(&human(15 * GIB)) && p[0].text.contains("ZFS pool rpool (/"),
+        p[0].text.contains("at least 15.0 GiB,") && p[0].text.contains("ZFS pool rpool (/"),
         "{}",
         p[0].text
     );
@@ -680,7 +683,6 @@ fn the_dump_records_what_each_subvolume_holds() {
         [2048 * k, 2048 * k, 2048 * k, 77]
     );
     assert_eq!(fs.at(&["space", "why"]), Some(&Value::Null));
-    assert_eq!(of(fs, &["all_bytes"]), [(2048 + 4096 + 5120) * k]);
     let sub = |name: &str| {
         let l = arr(fs, &["subvolumes"])
             .iter()
@@ -712,42 +714,17 @@ fn the_dump_records_what_each_subvolume_holds() {
 #[test]
 fn a_dump_records_what_zfs_says_its_datasets_hold() {
     use crate::sys::FakeRunner;
-    let get = "zfs get -H -p -t filesystem,volume -o name,property,value logicalreferenced,usedbysnapshots";
-    let list = "zfs list -H -p -t snapshot -o name,createtxg,referenced,written";
-    let since = "zfs get -H -p -o value written@my%20secret tank/a";
-    let since = since.replace("%20", "-");
-    let with = |r: FakeRunner| {
-        let t = Tree::new("scn-space-zfs");
-        let sys = Sys::new(t.root(), Box::new(r), true);
-        let mut v =
-            crate::json::parse(r#"{"tools":{"datasets":[{"name":"tank"},{"name":"tank/a"}]}}"#)
-                .unwrap();
-        crate::report::add_zfs_sizes(&sys, &mut v, false);
-        v
-    };
-    let full = || {
-        FakeRunner::default()
-            .with(get, "tank\tlogicalreferenced\t10\ntank\tusedbysnapshots\t0\ntank/a\tlogicalreferenced\t500\ntank/a\tusedbysnapshots\t70\n")
-            .with(list, "tank/a@new\t90\t400\t60\ntank/a@my-secret\t80\t300\t300\n")
-            .with(&since, "110\n")
-    };
-    let v = with(full());
-    let of = |i: usize| {
-        arr(&v, &["tools", "datasets"])[i]
-            .get("space")
-            .unwrap()
-            .compact()
-    };
+    let get = "zfs get -H -p -t filesystem,volume -o name,value logicalreferenced";
+    let t = Tree::new("scn-space-zfs");
+    let r = FakeRunner::default().with(get, "tank\t10\ntank/a\t500\n");
+    let sys = Sys::new(t.root(), Box::new(r), true);
+    let mut v = crate::json::parse(r#"{"tools":{"datasets":[{"name":"tank"},{"name":"tank/a"}]}}"#)
+        .unwrap();
+    crate::report::add_zfs_sizes(&sys, &mut v, false);
     assert_eq!(
-        of(0),
-        r#"{"logical_referenced_bytes":10,"used_by_snapshots_bytes":0}"#
+        v.compact(),
+        r#"{"tools":{"datasets":[{"name":"tank","space":{"logical_referenced_bytes":10}},{"name":"tank/a","space":{"logical_referenced_bytes":500}}]}}"#
     );
-    assert_eq!(
-        of(1),
-        r#"{"logical_referenced_bytes":500,"used_by_snapshots_bytes":70,"written_since_oldest_bytes":110,"snapshots":[{"createtxg":80,"referenced_bytes":300,"written_bytes":300},{"createtxg":90,"referenced_bytes":400,"written_bytes":60}]}"#
-    );
-    // Snapshots' names are people's own words.
-    assert!(!v.compact().contains("secret") && v.at(&["tools", "space_why"]).is_none());
 }
 
 #[test]
@@ -814,29 +791,219 @@ fn the_older_refusal_gives_way_to_the_figures_and_the_flag() {
     assert_eq!(of(&v, &[]), (0, 0));
 }
 
+#[test]
+fn a_refusals_figures_have_a_decimal_and_differ() {
+    let of = |a: u64, b: u64| space::figures(a, b);
+    let said = |a: &str, b: &str| (a.to_string(), b.to_string());
+    let gib = |tenths: u64| tenths * GIB / 10;
+    assert_eq!(of(412 * GIB, gib(2385)), said("412.0 GiB", "238.5 GiB"));
+    assert_eq!(of(gib(2394), gib(2386)), said("239.4 GiB", "238.6 GiB"));
+    assert_eq!(
+        of(239 * GIB + 20 * MIB, 239 * GIB),
+        said("239.02 GiB", "239.00 GiB")
+    );
+    assert_eq!(of(2048 * GIB, 100 * MIB), said("2.0 TiB", "100.0 MiB"));
+    assert_eq!(of(u64::MAX, 0), said("16.0 EiB", "0.0 KiB"));
+}
+
+/// On a bigger disk whose partition would keep its size, what helps is the
+/// flag that grows it, and with that flag the check passes.
+#[test]
+fn a_bigger_disk_is_told_to_grow_its_partition() {
+    let mut v = fedora();
+    let size = size(&v);
+    live(&mut v, size + 2 * GIB, size + 2 * GIB, size + 2 * GIB);
+    let disk = u(&arr(&v, &["storage", "disks"])[0], &["size_bytes"]);
+    let said = |more: u64| {
+        let l = Layout::from_json(v.clone()).unwrap();
+        let m = Mapping {
+            pairs: vec![("vda".into(), "vtb".into())],
+            target_bytes: vec![("vda".into(), disk + more)],
+            ..Mapping::default()
+        };
+        let o = opts(&REPO);
+        let b = commands::build(&l, &o, &m);
+        let out = listing(&[file("/usr/a", size + 2 * GIB, "")]);
+        let sys = Sys::new(
+            Tree::new("scn-space-grow").root(),
+            Box::new(Lists(out, Rc::default())),
+            true,
+        );
+        let (mut p, mut n) = (Vec::new(), Notes::new());
+        space::confirm(
+            &sys,
+            &o,
+            Some("/usr/bin/rustic-bko"),
+            &b,
+            true,
+            &mut p,
+            &mut n,
+        );
+        p.remove(0).text
+    };
+    let t = said(4 * GIB);
+    assert!(
+        t.contains("but its partition on this disk can hold only"),
+        "{t}"
+    );
+    assert!(
+        !t.contains("Restore to a bigger disk") && t.contains("Grow the system partition"),
+        "{t}"
+    );
+    let flag = t.split('`').nth(1).unwrap();
+    let pct = flag
+        .strip_prefix("--fit-largest ")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let to = crate::load::fit::Target {
+        disk: "vda".into(),
+        path: "/dev/vtb".into(),
+        size_bytes: disk + 4 * GIB,
+    };
+    let grown = crate::load::fit::fit(&v, &[to], pct).v.unwrap();
+    assert!(built(&grown, &REPO).space.is_empty(), "{flag}");
+    // Too little of it, or as big as the old one.
+    for more in [GIB, 0] {
+        assert!(
+            said(more).contains("this disk can hold only")
+                && said(more).contains("Restore to a bigger disk.")
+        );
+    }
+    // More than --fit-largest takes.
+    let t = said(100 * GIB);
+    assert!(t.contains("`--fit vda=fill`"), "{t}");
+}
+
+/// The dump V as it is planned onto an empty disk of BYTES: what the plan
+/// says, and how often the backup was asked.
+fn planned(
+    v: &Value,
+    bytes: u64,
+    args: &[&str],
+    out: Result<String, String>,
+) -> (Vec<Problem>, String, usize) {
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let runner = Lists(out, Rc::clone(&calls));
+    let t = Tree::new("scn-space-plan");
+    t.file("/usr/bin/rustic-bko", "x")
+        .disk("vdb", "254:16", &[], 512)
+        .file("/sys/block/vdb/size", &format!("{}\n", bytes / 512))
+        .file("/proc/self/mountinfo", "")
+        .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+    let sys = Sys::new(t.root(), Box::new(runner), true);
+    let o = opts(&[&REPO[..], &["--map", "vda=vdb"], args].concat());
+    let p = crate::load::plan::check(&Layout::from_json(v.clone()).unwrap(), &o, &sys);
+    let n = calls.borrow().len();
+    (p.problems.0, format!("{:?}", p.notes), n)
+}
+
+/// A shrink that the data doesn't survive is refused in the same words, and
+/// --no-space-check goes on where a btrfs can be made so small.
+#[test]
+fn a_shrink_is_refused_in_the_same_words() {
+    let mut v = fedora();
+    let disk = u(&arr(&v, &["storage", "disks"])[0], &["size_bytes"]);
+    let mounts = v.get_mut("storage").unwrap().get_mut("mounts").unwrap();
+    for m in mounts.as_array_mut().unwrap() {
+        if m.get_str("device") == Some("vda3") {
+            set_at(m, &["used_bytes"], Value::from(10 * GIB));
+        }
+    }
+    let to = |v: &Value, less: u64, more: &[&str]| {
+        let args = [&["--fit", "vda=fill"], more].concat();
+        let (p, n, _) = planned(v, disk - less, &args, listing(&[file("/a", 10 * GIB, "")]));
+        let p = p
+            .into_iter()
+            .filter(|p| matches!(p.code, ProblemCode::DataWontFit | ProblemCode::LiveWontFit));
+        (p.collect::<Vec<_>>(), n)
+    };
+    // Without figures, as ever.
+    let (p, _) = to(&v, 6 * GIB, &["--no-space-check"]);
+    assert!(
+        p[0].text
+            .contains("would shrink by 6 GiB; that leaves less"),
+        "{p:?}"
+    );
+
+    live(&mut v, 10 * GIB, 10 * GIB, 9 * GIB);
+    let (p, _) = to(&v, 6 * GIB, &[]);
+    assert_eq!((p.len(), p[0].code), (1, ProblemCode::DataWontFit));
+    let t = &p[0].text;
+    assert!(t.starts_with("Nothing was written. The live system needs at least 9.0 GiB, but this disk can hold only "), "{t}");
+    assert!(t.contains(" Restore to a bigger disk. If you're sure this is wrong, use `--no-space-check`. Details: btrfs bc000000-0000-4000-8000-000000000004 (/, /home); "), "{t}");
+    assert!(t.ends_with("no compression on the new disk."), "{t}");
+    // Once the disk is partitioned, something was.
+    let (p, _) = to(&v, 6 * GIB, &["--only", "format"]);
+    assert!(p[0].text.starts_with("The live system"), "{p:?}");
+    // The switch: it goes on, with a warning.
+    let (p, n) = to(&v, 6 * GIB, &["--no-space-check"]);
+    assert!(
+        p.is_empty()
+            && n.contains("WARNING: the live system won't fit")
+            && n.contains("--no-space-check was given"),
+        "{p:?} {n}"
+    );
+    // (The fit's own lines have one too, whatever the check comes to.)
+    let f = {
+        use crate::load::fit::{By, Target, fit_by_opts};
+        let to = Target {
+            disk: "vda".into(),
+            path: "/dev/vdb".into(),
+            size_bytes: disk - 6 * GIB,
+        };
+        fit_by_opts(&v, &[(to, By::Fill)], true)
+    };
+    assert!(
+        f.report()
+            .iter()
+            .any(|l| l.contains("WARNING: its btrfs shrinks by 6 GiB")),
+        "{:?}",
+        f.report()
+    );
+
+    // Where it isn't sure, it doesn't say "at least".
+    let mut unsure = v.clone();
+    set_at(
+        btrfs(&mut unsure),
+        &["space", "live_compressed"],
+        Value::Bool(true),
+    );
+    let (p, _) = to(&unsure, 6 * GIB, &[]);
+    let t = &p[0].text;
+    assert!(
+        t.contains("The live system and any snapshots need about ")
+            && !t.contains("at least")
+            && !t.contains("no compression"),
+        "{t}"
+    );
+    assert!(t.contains("--no-space-check"), "{t}");
+
+    // Smaller than mkfs.btrfs makes: refused all the same, and no switch.
+    let most = size(&v) - 80 * MIB;
+    for more in [&[][..], &["--no-space-check"]] {
+        let (p, _) = to(&v, most, more);
+        assert!(
+            p[0].text
+                .starts_with("Nothing was written. The live system needs at least 9.0 GiB"),
+            "{p:?}"
+        );
+        assert!(!p[0].text.contains("--no-space-check"), "{p:?}");
+    }
+}
+
 /// The dump V as it is planned: the check is part of the plan.
 #[test]
 fn the_plan_has_the_refusal() {
     let mut v = fedora();
     let size = size(&v);
     live(&mut v, 2 * size, 2 * size, 2 * size);
-    let calls = Rc::new(RefCell::new(Vec::new()));
-    let runner = Lists(listing(&[file("/a", 2 * size, "")]), Rc::clone(&calls));
-    let t = Tree::new("scn-space-plan");
-    t.file("/usr/bin/rustic-bko", "x")
-        .disk("vdb", "254:16", &[], 512)
-        .file("/sys/block/vdb/size", "33554432\n")
-        .file("/proc/self/mountinfo", "")
-        .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
-    let sys = Sys::new(t.root(), Box::new(runner), true);
-    let o = opts(&[&REPO[..], &["--map", "vda=vdb"]].concat());
-    let p = crate::load::plan::check(&Layout::from_json(v).unwrap(), &o, &sys);
-    let mine = p
-        .problems
+    let (problems, _, asked) = planned(&v, 16 * GIB, &[], listing(&[file("/a", 2 * size, "")]));
+    let mine = problems
         .iter()
         .filter(|p| p.code == ProblemCode::LiveWontFit)
         .count();
-    assert_eq!((mine, calls.borrow().len()), (1, 1), "{:?}", p.problems);
+    assert_eq!((mine, asked), (1, 1), "{problems:?}");
 }
 
 #[test]

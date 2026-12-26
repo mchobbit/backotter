@@ -64,6 +64,10 @@ impl Why {
         if self.code == ProblemCode::FitRefused {
             p = p.with("reason", self.reason);
         }
+        if self.fields.iter().any(|(k, _)| k == "fstype") {
+            // Load's own words for it, which name the disk themselves.
+            p.text = self.text;
+        }
         for (k, v) in self.fields {
             p = p.with(&k, v);
         }
@@ -736,10 +740,20 @@ impl Fit {
 /// The dump rewritten for TARGETS, each disk's largest partition fitted as
 /// its own flag asks.
 pub fn fit_each(v: &Value, targets: &[(Target, By)]) -> Fit {
+    fit_by_opts(v, targets, false)
+}
+
+/// `fit_each`, with --no-space-check or not: `Strict::Unmeasured`.
+pub fn fit_by_opts(v: &Value, targets: &[(Target, By)], no_space_check: bool) -> Fit {
+    let strict = if no_space_check {
+        Strict::Unmeasured
+    } else {
+        Strict::Yes
+    };
     let mut f = Fit::default();
     let mut out = v.clone();
     for (t, by) in targets {
-        match one_by(v, t, *by) {
+        match one_with(v, t, *by, strict) {
             Err(problems) => {
                 f.problems.extend(problems);
                 if t.size_bytes > source_size(v, &t.disk) {
@@ -815,7 +829,7 @@ pub fn wrote(v: &Value, t: &Target, have: &[(u32, u64, u64)]) -> Option<(u32, i6
     // table: each is rewritten and compared once.
     let mut seen: Vec<u64> = Vec::new();
     for by in tries {
-        let Ok(Outcome::Fitted(d)) = one_by(v, t, by) else {
+        let Ok(Outcome::Fitted(d)) = one_with(v, t, by, Strict::Unmeasured) else {
             continue;
         };
         let Some(p) = &d.part else { continue };
@@ -823,7 +837,7 @@ pub fn wrote(v: &Value, t: &Target, have: &[(u32, u64, u64)]) -> Option<(u32, i6
             continue;
         }
         seen.push(p.new_sectors);
-        let f = fit_each(v, &[(t.clone(), by)]);
+        let f = fit_by_opts(v, &[(t.clone(), by)], true);
         let Some(g) = f.v.as_ref().and_then(|out| geometry(out, &t.disk)) else {
             continue;
         };
@@ -1545,6 +1559,19 @@ impl P {
     }
 }
 
+/// Whether a filesystem whose data wouldn't fit refuses the fit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Strict {
+    /// It does.
+    Yes,
+    /// But for a btrfs that the dump measured and mkfs.btrfs can make so
+    /// small (--no-space-check): load/space.rs warns.
+    Unmeasured,
+    /// Its figures are only recorded (`one_lax`: the size verdicts' figures
+    /// for a disk the data doesn't fit).
+    No,
+}
+
 /// One disk's fit, worked out on the dump as it is.
 struct One<'a> {
     v: &'a Value,
@@ -1562,10 +1589,7 @@ struct One<'a> {
     edits: Vec<(Vec<String>, Value)>,
     notes: Vec<String>,
     fits: Vec<DataFit>,
-    /// Whether a filesystem whose data wouldn't fit refuses the fit (as
-    /// always), or only records its figures (`one_lax`: the size verdicts'
-    /// figures for a disk the data doesn't fit).
-    strict: bool,
+    strict: Strict,
     /// Bigger: the room left unused (`DiskFit`'s `unused_bytes`).
     unused: u64,
     /// Bigger: why what's on the largest keeps its size (`DiskFit`'s
@@ -1579,17 +1603,17 @@ struct One<'a> {
 /// One disk's fit (fit's own, per pair) as BY asks: its outcome, or the
 /// problems that refuse it.
 pub(crate) fn one_by(v: &Value, t: &Target, by: By) -> Result<Outcome, Vec<Problem>> {
-    one_with(v, t, by, true)
+    one_with(v, t, by, Strict::Yes)
 }
 
 /// `one_by()`, where data that wouldn't fit refuses nothing: its `DataFit`
 /// says so.  For the size verdicts' figures only; never a plan's.
 fn one_lax(v: &Value, t: &Target, by: By) -> Result<Outcome, Vec<Problem>> {
-    one_with(v, t, by, false)
+    one_with(v, t, by, Strict::No)
 }
 
 /// `one_raw`, its texts naming the flag BY is (`By::relabel`).
-fn one_with(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<Problem>> {
+fn one_with(v: &Value, t: &Target, by: By, strict: Strict) -> Result<Outcome, Vec<Problem>> {
     let name = |x: &str| by.relabel(x, &t.disk);
     // fill-lv always grows one LV, or is refused: never the partition
     // alone, so the flag never means two things.
@@ -1626,7 +1650,7 @@ fn one_with(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<
     }
 }
 
-fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<Problem>> {
+fn one_raw(v: &Value, t: &Target, by: By, strict: Strict) -> Result<Outcome, Vec<Problem>> {
     // None: fill, which no percentage caps.
     let pct = by.pct();
     let who = format!("{} -> {}", t.disk, t.path);
@@ -2198,7 +2222,7 @@ fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<P
     Ok(o.done(Some(part), shifted))
 }
 
-impl One<'_> {
+impl<'a> One<'a> {
     /// The disk's partition entry as the dump holds it.
     fn part_json(&self, p: &P) -> Value {
         self.disk
@@ -2781,7 +2805,11 @@ impl One<'_> {
             free,
             need,
         });
-        if free < need && self.strict {
+        if free < need && self.strict != Strict::No {
+            if let Some(fs) = self.btrfs_measured(c) {
+                let (need, most) = (size.saturating_sub(free) + (need - shrink), size - shrink);
+                return self.btrfs_wont_fit(dev, c, fs, [need, used, most, shrink]);
+            }
             let text = format!(
                 "--fit-largest: {dev} ({kind}) holds {} of {} and would shrink by {}; that leaves less than the {} free it needs (the shrink and {} to spare)",
                 human(used),
@@ -2805,6 +2833,63 @@ impl One<'_> {
         Ok(())
     }
 
+    /// `data_fits` for the btrfs FS of content C on DEV, which the dump
+    /// measured: it NEEDs, with room to spare, more than the MOST it would
+    /// get, having USED so much, after its SHRINK.  In the space check's words
+    /// (load/space.rs), "at least" only where that is so.
+    fn btrfs_wont_fit(
+        &mut self,
+        dev: &str,
+        c: &Value,
+        fs: &Value,
+        [need, used, most, shrink]: [u64; 4],
+    ) -> Result<(), Why> {
+        use super::space;
+        // mkfs.btrfs makes none so small, whatever is in it.
+        let made = most >= super::seeds::LEAST;
+        if made && self.strict == Strict::Unmeasured {
+            self.notes.push(format!("{dev}: WARNING: its btrfs shrinks by {} though what's on it may not fit then, as --no-space-check was given", human(shrink)));
+            return Ok(());
+        }
+        let sure = fs.at(&["space", "live_sure_bytes"]).and_then(Value::as_u64);
+        let sure = sure.filter(|&n| n > most && !space::may_compress(self.v, fs, c));
+        let (needs, holds) = space::figures(sure.unwrap_or(need), most);
+        let what = match sure {
+            Some(_) => format!("The live system needs at least {needs}"),
+            None => format!("The live system and any snapshots need about {needs} with room to spare"),
+        };
+        let mounts: Vec<String> = mounts(self.v)
+            .filter(|(m, hidden)| !hidden && s(m, "device").as_deref() == Some(dev))
+            .filter_map(|(m, _)| s(m, "target"))
+            .collect();
+        let uuid = s(fs, "uuid").unwrap_or_default();
+        let text = format!(
+            "{what}, but this disk can hold only {holds}. {}{} Details: btrfs {uuid} ({}); --fit-largest makes {dev} smaller by {}{}.",
+            space::BIGGER_DISK,
+            if made { space::IF_WRONG } else { "" },
+            crate::report::some_of(&mounts),
+            human(shrink),
+            if sure.is_some() { "; no compression on the new disk" } else { "" }
+        );
+        Err(Why::coded(ProblemCode::DataWontFit, text)
+            .with("dev", dev)
+            .with("mount", mount_of(self.v, dev))
+            .with("fstype", "btrfs")
+            .with("id", uuid)
+            .with("used_bytes", used)
+            .with("margin_bytes", SPARE_BYTES.max(used.saturating_mul(SPARE_PCT) / 100))
+            .with("needed_bytes", need)
+            .with("most_bytes", most))
+    }
+
+    /// The btrfs of content C, where the dump has figures of what it holds.
+    fn btrfs_measured(&self, c: &Value) -> Option<&'a Value> {
+        let uuid = s(c, "uuid").filter(|_| s(c, "type").as_deref() == Some("btrfs"))?;
+        let all = self.v.at(&["storage", "btrfs"])?.as_array()?;
+        let fs = all.iter().find(|f| s(f, "uuid").as_deref() == Some(&uuid))?;
+        fs.get("space").is_some_and(|x| !x.is_null()).then_some(fs)
+    }
+
     /// What a filesystem holds and what it has free: a mount the dump
     /// recorded, but for a hidden one, else the superblock's own free blocks.
     fn usage(&self, dev: &str, c: &Value) -> Option<(u64, u64)> {
@@ -2826,9 +2911,7 @@ impl One<'_> {
     /// others, uncompressed, with both copies of the metadata.  The source had
     /// more in use where it has snapshots that no mount shows.
     fn btrfs_restored(&self, c: &Value) -> Option<u64> {
-        let uuid = s(c, "uuid").filter(|_| s(c, "type").as_deref() == Some("btrfs"))?;
-        let all = self.v.at(&["storage", "btrfs"])?.as_array()?;
-        let fs = all.iter().find(|f| s(f, "uuid").as_deref() == Some(&uuid))?;
+        let fs = self.btrfs_measured(c)?;
         let space = fs.get("space").filter(|x| x.get("why").is_none_or(Value::is_null))?;
         let mut sum = u(space, "live_bytes")?.checked_add(u(space, "metadata_bytes")?.checked_mul(2)?)?;
         for v in fs.get("subvolumes")?.as_array()? {

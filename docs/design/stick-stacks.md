@@ -2281,10 +2281,16 @@ unattended with (a).
 
 ### Still owed
 
-- The linux image from 3f9d9346 or later (now better from 0c2da53c or
-  later, so that it carries F5/F6's bko-holt), then ImgTest2All, then
-  img-publish (the user).  The "Update BKO recovery images" session owns
-  it; paused until the user says to go on.
+- Done: the linux image with F5/F6's bko-holt (0c2da53c or later), its
+  ImgTest2All and its publish.  First dev.20261217.2dd7d12:
+  t2i-20261217T0853-da13 PASS (panel 11/11), published in round-20261217
+  (all seven platforms).  Then dev.20261225.d5ed3d3 (bko-holt 0ebb18c9,
+  its holt/src the same as d5ed3d3's): t2i-20261225T1735-0ad2 PASS (panel
+  11/11, chopin-20261225T180524Z-83002d3b), published 2026-12-26 (the
+  user's yes) as round-20261225, linux only, on copland
+  (~/backotter-work/images/publish/round-20261225): release image SHA-256
+  c73af822..., the .xz 8c50fdba..., both checked.  bko-holt fixes merged
+  into main since 0ebb18c9 are not in it.
 - Done (86ee536e): bs1-d7 releases what an earlier failed restore left on
   the internal disk (`release_internal`) before install's plan and
   roundtrip's keys; refuses if anything also rests on another disk.
@@ -2306,10 +2312,15 @@ retries for the stick's PerSourcePenalties, each row's own key
 (lib-void-zbm: the A100's, from its zroot.key; staged on the drive for
 phase2 only).
 
-- arch-gptauto publish: for the Mac (see above).
-- HoltTest2 of the 12 Linux ZFS corpus guests (and every HoltTest cell:
-  bko-holt and judge.py changed, so all are re-keyed); the next image
-  round's HoltTest2 covers it.
+- arch-gptauto publish: still open, for the Mac (see above).  2026-12-26:
+  not in Chopin's store; /bkoscratch has 343 GiB free (the floor 200).
+- Done: HoltTest2 of the 12 Linux ZFS corpus guests, and of the other
+  cells due then, with F5/F6: t2h-20261217T0526-4dde (at 23441311), 115
+  PASS, the 12 among them.  Its two FAILs, oi2610-bios and pclinuxos, PASS
+  since (copland-20261217T081516Z-4c453513,
+  chopin-20261217T080752Z-19af0882).  Later holt/src changes re-keyed the
+  cells again; that is no longer owed here (the user, 2026-12-26: no
+  HoltTest2).
 - F6's review leftovers, done 2026-12-17/18 (see "2026-12-17, F6's
   leftovers"): BE places that would nest go under full dataset names
   (3296ddd9, the user approved); the dump refuses BE places that differ

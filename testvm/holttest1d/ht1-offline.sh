@@ -86,6 +86,9 @@ esac
 # t2-only: new-passphrase
 [[ -z ${HT_NEW_PASSPHRASE:-} ]] || { echo "HT_NEW_PASSPHRASE: ht1.sh's alone, not ht1-offline.sh's" >&2; exit 2; }
 # t2-only-end
+# t2-only: answer-prompt
+[[ -z ${HT_ANSWER_PROMPT:-} ]] || { echo "HT_ANSWER_PROMPT: ht1.sh's alone, not ht1-offline.sh's" >&2; exit 2; }
+# t2-only-end
 # t2-only: guest-key
 [[ -z ${HT_GUEST_KEY:-} ]] || { echo "HT_GUEST_KEY: ht1.sh's alone, not ht1-offline.sh's" >&2; exit 2; }
 # t2-only-end

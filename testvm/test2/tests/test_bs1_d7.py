@@ -241,8 +241,8 @@ class Base(unittest.TestCase):
         # release_internal: nothing an earlier restore left, by default.
         self.resp("release_internal", "RELEASE=none\n")
 
-    def d7(self, *args, timeout=120):
-        r = subprocess.run([BASH, str(D7), *args], capture_output=True, text=True, env=self.env, timeout=timeout)
+    def d7(self, *args, timeout=120, script=D7):
+        r = subprocess.run([BASH, str(script), *args], capture_output=True, text=True, env=self.env, timeout=timeout)
         # After begin_run both go to the run's d7.log and stdout.
         r.stderr = r.stdout + r.stderr
         return r
@@ -270,7 +270,17 @@ class Base(unittest.TestCase):
         return p.read_text() if p.exists() else None
 
     def conf(self):
-        r = self.d7("conf")
+        """bs1-d7 conf, from a copy of bs1-d7 beside a g3.conf with D7's own
+        stick: g3 has had another since 2026-12-26 (Conf's refusal).  The
+        other words run the repo's bs1-d7, which reads only g3-d7.conf."""
+        here = self.t / "repo" / "testvm" / "realworld" / "backshot1"
+        here.mkdir(parents=True, exist_ok=True)
+        text, n = re.subn(r"(?m)^STICK_SERIAL=.*$", f"STICK_SERIAL={STICK}", (BS1 / "g3.conf").read_text())
+        self.assertEqual(n, 1, "g3.conf's STICK_SERIAL line")
+        self.g3_conf = here / "g3.conf"
+        self.g3_conf.write_text(text)
+        shutil.copy(D7, here / "bs1-d7")
+        r = self.d7("conf", script=here / "bs1-d7")
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def saved_copy(self, name="original", key=DRIVE_KEY, sums_key=None):
@@ -391,11 +401,20 @@ class Conf(Base):
     def test_conf(self):
         self.conf()
         c = (self.base / "g3-d7.conf").read_text()
-        g3 = (BS1 / "g3.conf").read_text()
+        g3 = self.g3_conf.read_text()
         self.assertEqual(c.split("\n", 1)[1],
                          g3 + "# bs1-d7: g3's onboard MAC alone in backshot1's sweeps (\"Don't use A100\")\nUSB_MACS_NONE=yes\n")
         self.assertIn("BACKUP_LABEL=bs1-g3", c)
         self.assertTrue(self.mark("conf"))
+
+    def test_g3s_stick_of_today_refused(self):
+        """The repo's g3.conf names another stick than D7's: exit 3, no
+        "conf" mark, nothing run on the testbed (backshot1 is asked macs only)."""
+        r = self.d7("conf")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertRegex(r.stderr, rf"g3-d7\.conf's STICK_SERIAL is \S+, not {STICK}: nothing done")
+        self.assertIsNone(self.mark("conf"))
+        self.assertEqual(self.log(), [], "nothing ran")
 
 
 class NoA100(Base):

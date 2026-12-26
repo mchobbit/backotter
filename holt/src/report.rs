@@ -29,6 +29,7 @@ pub use sources::{
 pub(crate) use zfs::idle_pool_warnings;
 use zfs::zfs_json;
 pub(crate) use zfs::{Now, pool_device_taken};
+pub(crate) use zfs::add_sizes as add_zfs_sizes;
 pub use zfs::{parse_zpool_status_text, warns_of_unimported_pool, zfs_section, zfs_tools_json};
 
 pub const FORMAT: &str = "bko-holt";
@@ -2354,7 +2355,7 @@ pub(crate) fn storage_alone(sys: &Sys, devs: &[Dev], kinds: &[String]) -> Value 
     }
     if any("btrfs") {
         let seeds = built_on_seeds(sys, &ctx);
-        o.put("btrfs", btrfs_json(sys, &ctx, &seeds, &[], &[]));
+        o.put("btrfs", btrfs_json(sys, &ctx, &seeds, &[], &[], false));
     }
     o.build()
 }
@@ -3973,7 +3974,9 @@ pub fn build_with(
     // (crate::zfs_be: ZFSBootMenu's, TrueNAS's): each joins backup_sources
     // with the read-only mount a backup makes for it.  On Linux only.
     activated.go_on()?;
-    let zfs = crate::other::freebsd::drop_pools(zfs_json(sys, &ctx, &out_pools), &out_pools);
+    let mut zfs = crate::other::freebsd::drop_pools(zfs_json(sys, &ctx, &out_pools), &out_pools);
+    let with_btrfs = mountinfo.iter().any(|m| m.fstype == "btrfs");
+    add_zfs_sizes(sys, &mut zfs, with_btrfs);
     let zfs_tools = zfs.get("tools").cloned().unwrap_or(Value::Null);
     let (bes, be_sources, be_warnings) =
         crate::zfs_be::dump_sources(crate::other::Family::current(), &zfs_tools);
@@ -4631,6 +4634,7 @@ pub fn build_with(
         steamos
             .as_ref()
             .map_or(&[], |s| s.btrfs_top_levels.as_slice()),
+        true,
     );
     if let Some(st) = &steamos {
         let unread = |fs: &Value| {

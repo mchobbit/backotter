@@ -1459,6 +1459,7 @@ impl Builder<'_> {
             "the boot code (MBR, freebsd-boot) was written with the partition table{}",
             crate::load::bootarea::but_unread_code(&self.layout.v, &disks)
         ))];
+        out.extend(self.freebsd_root_unlock());
         out.extend(self.geli_boot());
         // newfs -U makes /.snap (for UFS snapshots); a source without it
         // gets none.
@@ -1521,6 +1522,9 @@ impl Builder<'_> {
             crate::load::commands::log_copy(&t, &logdir)
                 .why("this restore's log, on the restored system"),
         );
+        // Last: what comes before it changes the root directory.
+        let root = self.freebsd_root_cmds(super::rootmeta::AFTER_BOOT);
+        out.extend(root.into_iter().flatten());
         out
     }
 

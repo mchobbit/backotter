@@ -66,7 +66,8 @@
 //! Each change is a line on stdout; anything that fails is an error on
 //! stderr (`bko-holt root-meta: ...`), the rest still done, exit status 1;
 //! 2 for bad arguments.  Linux on a 64-bit architecture; elsewhere every
-//! set fails.
+//! set fails.  A FreeBSD system's `snapshot_root` has a `freebsd` member and
+//! is other/rootmeta.rs's: `root-meta TARGET --unlock` and `--layout FILE`.
 
 use crate::json::{Obj, Value};
 use std::io;
@@ -173,7 +174,7 @@ pub struct RootMeta {
     pub projid: Option<u32>,
 }
 
-pub(super) fn hex_decode(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn hex_decode(s: &str) -> Option<Vec<u8>> {
     if s.len() % 2 != 0 {
         return None;
     }
@@ -183,7 +184,7 @@ pub(super) fn hex_decode(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-pub(super) fn hex_encode(b: &[u8]) -> String {
+pub(crate) fn hex_encode(b: &[u8]) -> String {
     use std::fmt::Write;
     b.iter()
         .fold(String::with_capacity(b.len() * 2), |mut s, x| {
@@ -725,6 +726,9 @@ impl super::commands::Builder<'_> {
     /// Without --repo: the root's own metadata to put back by hand once
     /// the backup is restored, where the layout keeps it.
     pub(crate) fn root_meta_by_hand_note(&mut self) -> Vec<super::commands::Cmd> {
+        if let Some(note) = self.freebsd_root_by_hand() {
+            return vec![note];
+        }
         match RootMeta::of_layout(&self.layout.v) {
             Ok(Some(m)) if whole_snapshot(&self.opts.snapshot) => {
                 let mut argv = vec![
@@ -771,9 +775,23 @@ impl super::commands::Builder<'_> {
                 self.opts.snapshot
             ))];
         }
+        // FreeBSD's, on FreeBSD (other/rootmeta.rs).
+        if let Some(cmds) = self.freebsd_root_cmds(crate::other::rootmeta::AFTER_ARCHIVER) {
+            return cmds;
+        }
         if self.fam.is_some() {
             return vec![Cmd::note(format!(
                 "the layout keeps the root directory's own metadata ({KEY}); `bko-holt root-meta` puts it back on Linux only, so here the root keeps what the restore gave it"
+            ))];
+        }
+        if self
+            .layout
+            .v
+            .get(KEY)
+            .is_some_and(crate::other::rootmeta::is_freebsds)
+        {
+            return vec![Cmd::note(format!(
+                "the layout's root directory metadata ({KEY}) is a FreeBSD system's, so the root keeps what the restore gave it"
             ))];
         }
         let exe = std::env::current_exe()
@@ -1171,7 +1189,8 @@ impl Sys for Real {
     }
 }
 
-pub const USAGE: &str = "usage: bko-holt root-meta TARGET --mode OCTAL --owner UID:GID --atime SEC.NSEC --mtime SEC.NSEC [--xattr NAME=HEX]... [--flags 0xHEX] [--projid N]";
+pub const USAGE: &str = "usage: bko-holt root-meta TARGET --mode OCTAL --owner UID:GID --atime SEC.NSEC --mtime SEC.NSEC [--xattr NAME=HEX]... [--flags 0xHEX] [--projid N]
+       bko-holt root-meta TARGET {--unlock | --layout FILE | --read}    (FreeBSD)";
 
 /// `bko-holt root-meta TARGET ...`.
 pub fn main(args: &[String]) -> u8 {
@@ -1179,6 +1198,9 @@ pub fn main(args: &[String]) -> u8 {
         eprintln!("{USAGE}");
         return 2;
     };
+    if let Some(status) = crate::other::rootmeta::main(t, rest) {
+        return status;
+    }
     let m = match RootMeta::from_args(rest) {
         Ok(m) => m,
         Err(e) => {
@@ -1186,7 +1208,11 @@ pub fn main(args: &[String]) -> u8 {
             return 2;
         }
     };
-    let r = apply(Path::new(t), &m, &mut Real);
+    report(t, &apply(Path::new(t), &m, &mut Real))
+}
+
+/// R, what was done to T, printed; the exit status.
+pub(crate) fn report(t: &str, r: &Report) -> u8 {
     for d in &r.done {
         println!("root-meta: {t}: {d}");
     }

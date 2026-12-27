@@ -58,9 +58,9 @@
 # its checks.  In place of bs1-adopt and tester's login, the script
 # VITRUVIAN_GUEST_SETUP=FILE runs as root on it (bash -s, its output in
 # WORK_DIR/guest-setup.log).  No rescue2 boot.  Prints INSTALLED in PASS's
-# place; WORK_DIR/keys/id_ed25519, WORK_DIR/vars-disk.fd (the firmware
-# variables after that first boot) and DISK_DIR/internal.qcow2 are then the
-# guest's.
+# place; WORK_DIR/keys/id_ed25519 and DISK_DIR/internal.qcow2 are then the
+# guest's.  (Not WORK_DIR/vars-disk.fd: this VM's firmware variables don't
+# start the disk in vm-run's.)
 #
 # Prints PASS and exits 0 if all of that held.
 

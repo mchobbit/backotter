@@ -336,7 +336,9 @@ gap.
 
 `testvm/make-vitruvian.sh vitruvian070 ISO TEST_IMG OUT_DIR` builds a guest for
 HoltTest1. It is private: not registered, and not in the vm-store. ht1.sh reads it
-through `HT_GUEST_DIR=OUT_DIR`. **It has not been built yet.**
+through `HT_GUEST_DIR=OUT_DIR`. **Status (2026-12-27):** the first build installed,
+but its check boot failed ("No saved firmware variables", below). It has not been
+built again since the fix.
 
 The install is the bootstrap's own, through the rehearsal's `VITRUVIAN_GUEST`
 mode, with the rehearsal's checks at the rescue boot and the first boot. The disk
@@ -359,6 +361,24 @@ BackShot1's bs1-adopt is not run.
 `update-grub` is not run on the source, because it would replace the installer's
 menu. So the comparison shows what the restore changes for a real user ("What the
 restore would change").
+
+**No saved firmware variables.** V\OS's installer makes no firmware boot entry, so
+the guest has no `uefi-vars.fd`. `vm-run` and ht1.sh then give each boot of the
+source and of the restored disk a fresh variable store, with no Secure Boot keys.
+The firmware starts `EFI/BOOT/BOOTX64.EFI`.
+
+The first build (2026-12-27, Chopin) did keep the store from the install's first
+boot, and its check boot ended in the UEFI shell. The same disk was then started
+twice with `vm-run --snapshot`:
+
+| Variable store | Result |
+|---|---|
+| The saved `uefi-vars.fd` | `Shell>` on the serial port; no SSH after 120 s |
+| A blank `OVMF_VARS_4M.fd` | SSH after 10 s |
+
+So the saved store was the cause. The probable reason, not looked into: its
+automatic entries name the disk by the PCI address it had in the rehearsal's VM,
+and `vm-run` puts the disk at another address.
 
 **No login prompt on the serial port.** The image masks
 `serial-getty@ttyS0.service` (read in the ISO), and the guest keeps that. HoltTest1

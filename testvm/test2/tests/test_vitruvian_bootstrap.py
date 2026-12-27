@@ -956,7 +956,7 @@ class Guest(unittest.TestCase):
     ISO = "vos-0.7.0-trixie-amd64-uefi.iso"
     HEAD = re.compile(r"^SERIAL=BKOVOSTEST.*?^SIZE=[^\n]*\n", re.M | re.S)
     KARGS = "console=tty0 console=ttyS0,115200n8"
-    OPTIONS = "--uefi --no-secure-boot --guest-vars uefi-vars.fd --vga virtio --disk-serials BKOVOSTEST --memory 4096"
+    OPTIONS = "--uefi --no-secure-boot --vga virtio --disk-serials BKOVOSTEST --memory 4096"
     KVER = "6.12.121+deb13-amd64"
     WORDS = f"root=UUID={ROOT} rw  quiet splash fsck.mode=auto fsck.repair=preen resume=UUID={SWAP}"
     DEFAULT = "quiet splash loglevel=3 systemd.show_status=0 rd.udev.log_priority=3 fsck.mode=auto fsck.repair=preen"
@@ -1299,13 +1299,12 @@ esac
         self.assertIn('snapshot "fresh-install"', out.splitlines()[-1])
         self.assertEqual(sorted(p.name for p in w.iterdir()), [
             "bootstrap.log", "check-boot-firmware.txt", "check-boot-serial.log", "check-boot.txt", "first-boot-serial.log", "guest-setup.log",
-            "id_ed25519", "id_ed25519.pub", "install-serial.log", "install.log", "root-password", "uefi-vars.fd", "vitruvian070.qcow2", "vm-run-options"])
+            "id_ed25519", "id_ed25519.pub", "install-serial.log", "install.log", "root-password", "vitruvian070.qcow2", "vm-run-options"])
         # What ht1.sh reads, as it reads it; the secrets are the owner's only.
         # No console-passphrase: nothing is encrypted, so nothing is typed.
         for f in ("id_ed25519", "root-password"):
             self.assertEqual((w / f).stat().st_mode & 0o777, 0o600, f)
         self.assertNotIn((w / "root-password").read_text().strip(), out)
-        self.assertEqual((w / "uefi-vars.fd").read_text(), "vars\n")
         self.assertEqual((w / "vm-run-options").read_text(), self.OPTIONS + "\n")
         self.assertEqual((w.parent / "vm-run.args").read_text(), f"--serial-log check-boot-serial.log {self.OPTIONS} --snapshot vitruvian070.qcow2\n")
         self.assertEqual((w.parent / "qemu-img.args").read_text(), "snapshot -c fresh-install vitruvian070.qcow2\n")
@@ -1317,6 +1316,12 @@ esac
         self.assertEqual(r.returncode, 1)
         self.assertIn("already exists; move it away", r.stderr)
         self.assertEqual({p.name: p.read_bytes() for p in w.iterdir()}, before)
+        # Nor is one built beside an older build's variable store, which ht1.sh would use.
+        (w / "vitruvian070.qcow2").unlink()
+        (w / "uefi-vars.fd").write_text("old\n")
+        r = self.run_make(w.parent, {})
+        self.assertEqual((r.returncode, (w / "vitruvian070.qcow2").exists()), (1, False))
+        self.assertIn("uefi-vars.fd is an older build's", r.stderr)
 
     @unittest.skipUnless(shutil.which("timeout"), "no timeout(1) here")
     def test_builds_that_fail(self):
@@ -1344,10 +1349,23 @@ esac
         for word in options.split():
             if word.startswith("--"):
                 self.assertRegex(vm_run, rf"(?m)^\s+{word}\) ", word)
-        # ht1.sh gives each boot a copy of the store only with these two.
+        # The firmware without Secure Boot, and its store without keys.
+        self.assertIn("    else\n        code=OVMF_CODE_4M.fd vars=OVMF_VARS_4M.fd\n    fi\n", vm_run)
+
+    def test_ht1_gives_each_boot_a_fresh_store(self):
+        """ht1.sh's own lines, with the guest's options: with no uefi-vars.fd
+        beside the disk, neither the source's boot nor the restored disk's
+        names a store, so vm-run makes a fresh one.  With one, both would get it."""
         ht1 = (TESTVM / "holttest1d/ht1.sh").read_text()
-        self.assertIn('GVARS=${GVFROM:-$GD/uefi-vars.fd}', ht1)
-        self.assertIn('" ${fw[*]} " == *" --no-secure-boot "*', ht1)
+        lines = re.search(r"^GVARS=\$\{GVFROM:-.*\n\(\(uefi\)\) && .*\n", ht1, re.M).group(0)
+        uefi = re.search(r"^uefi=0; .*\n", ht1, re.M).group(0)
+        script = (f'set +e\nGD={self.t} R={self.t} VARIANT="" GVFROM="" GTPM="" fw=({self.OPTIONS})\n{uefi}{lines}{function("gvars", ht1)}'
+                  'for b in source restored; do gvars $b; echo "$b:${VFW[*]}"; done\n')
+        rc, out, err = self.bash(script)
+        self.assertEqual((rc, out), (0, "source:\nrestored:\n"), err)
+        (self.t / "uefi-vars.fd").write_text("vars\n")
+        rc, out, err = self.bash(script)
+        self.assertEqual((rc, out), (0, "".join(f"{b}:--uefi-vars {self.t}/{b}-vars.fd\n" for b in ("source", "restored"))), err)
 
     def test_refusals(self):
         iso = self.t / "vos-0.7.1-trixie-amd64-uefi.iso"

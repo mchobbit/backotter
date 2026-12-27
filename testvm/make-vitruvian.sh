@@ -61,10 +61,6 @@
 # Results, in OUT_DIR:
 #   NAME.qcow2            the guest's 40 GiB disk (sparse), with a qcow2
 #                         snapshot "fresh-install" taken after the check boot
-#   uefi-vars.fd          its OVMF variable store, as the first boot left it.
-#                         It has no entry for V\OS, so the firmware starts
-#                         EFI/BOOT/BOOTX64.EFI.  ht1.sh gives the source's and
-#                         the restored disk's boots a copy each
 #   vm-run-options        RUN_OPTIONS, below: Secure Boot off, as V\OS needs; a
 #                         virtio graphics card, the one its desktop was
 #                         rehearsed on; the serial that the disk was installed
@@ -76,6 +72,15 @@
 #                         rescue stick's serial console; first-boot-serial.log,
 #                         the installed disk's first boot; guest-setup.log
 #   check-boot.txt, check-boot-firmware.txt, check-boot-serial.log
+#
+# There is no uefi-vars.fd, on purpose.  V\OS's installer makes no firmware boot
+# entry, so the guest has no firmware variables of its own to keep.  Without
+# that file, vm-run and ht1.sh give each boot of the source and of the restored
+# disk a fresh store (OVMF_VARS_4M.fd, which has no Secure Boot keys), and the
+# firmware starts EFI/BOOT/BOOTX64.EFI.  The first build kept the store of the
+# install's first boot; with it, vm-run's boot ended in the UEFI shell
+# (docs/design/vitruvian.md, "No saved firmware variables").  ht1.sh takes a
+# uefi-vars.fd that it finds beside the disk, so an old one there is refused.
 #
 # On a failure, OUT_DIR/failed-<time>/ keeps the rest of the evidence
 # (keep_evidence), and OUT_DIR the disk (internal.qcow2 when the install
@@ -93,7 +98,7 @@ BOOT_TIMEOUT=600
 USERNAME=tester
 # The farm's words, after the installer's.
 KARGS="console=tty0 console=ttyS0,115200n8"
-RUN_OPTIONS="--uefi --no-secure-boot --guest-vars uefi-vars.fd --vga virtio --disk-serials BKOVOSTEST --memory 4096"
+RUN_OPTIONS="--uefi --no-secure-boot --vga virtio --disk-serials BKOVOSTEST --memory 4096"
 # What the check boot writes to /dev/console, to be found on the serial port.
 SERIAL_MARK="bko-test-guest: this is the serial console"
 
@@ -216,6 +221,7 @@ mkdir -p "$4"
 cd "$4"
 wdir=$(pwd)
 [[ -e $DISK ]] && die "$4/$DISK already exists; move it away to rebuild"
+[[ -e uefi-vars.fd ]] && die "$4/uefi-vars.fd is an older build's, and ht1.sh would boot with it; move it away to rebuild"
 
 work=$(mktemp -d)
 qemu_pid=""
@@ -272,15 +278,15 @@ cp "$work/vos/guest-setup.log" guest-setup.log 2>/dev/null || :
     die "the install failed (exit $rc); see install.log, bootstrap.log, install-serial.log, first-boot-serial.log and guest-setup.log"
 }
 mv internal.qcow2 "$DISK"
-cp "$work/vos/vars-disk.fd" uefi-vars.fd
 install -m 600 "$work/vos/keys/id_ed25519" id_ed25519
 install -m 644 "$work/vos/keys/id_ed25519.pub" id_ed25519.pub
 rm -rf "$work/vos"
 echo "$RUN_OPTIONS" >vm-run-options
 
 # --- The check boot -----------------------------------------------------------------
-# As ht1.sh boots it: vm-run in the background on a free SSH port, its serial
-# console in a file, until root answers on SSH (else die).
+# As ht1.sh boots it: vm-run in the background with a fresh variable store, on a
+# free SSH port, its serial console in a file, until root answers on SSH (else
+# die).
 echo "Check boot, alone (vm-run-options, --snapshot); the console goes to $wdir/check-boot-serial.log"
 sport=$(free_port)
 ssh_root=(ssh -q -i id_ed25519 -p "$sport" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
@@ -305,12 +311,14 @@ for _ in $(seq 10); do grep -aqF "$SERIAL_MARK" check-boot-serial.log && break; 
 grep -aqF "$SERIAL_MARK" check-boot-serial.log ||
     die "what the guest wrote to /dev/console isn't on the serial port; see $wdir/check-boot-serial.log"
 echo "ok    the guest's console is on the serial port"
-# The firmware's entries, by BackShot1's bs1-efi (V\OS has no efibootmgr): none
-# on a disk partition (HD), so it was EFI/BOOT/BOOTX64.EFI that started.
+# The firmware's entries, by BackShot1's bs1-efi (V\OS has no efibootmgr).  The
+# store was fresh, so they are the ones that the firmware makes by itself (its
+# menu, the disk, the network).  None may name a disk partition (HD): V\OS adds
+# none when it starts, and it was EFI/BOOT/BOOTX64.EFI that the firmware ran.
 timeout 60 "${ssh_root[@]}" 'python3 - list' <"$BS1_EFI" >check-boot-firmware.txt ||
     die "the firmware's boot entries can't be read; see check-boot-firmware.txt"
 grep -qE '^BootCurrent: *[0-9A-F]{4}' check-boot-firmware.txt || die "no BootCurrent in check-boot-firmware.txt"
-! grep -qF 'HD(' check-boot-firmware.txt || die "a boot entry names a disk partition, though the installer makes none; see check-boot-firmware.txt"
+! grep -qF 'HD(' check-boot-firmware.txt || die "a boot entry names a disk partition, though the store was fresh and V\\OS makes none; see check-boot-firmware.txt"
 echo "ok    started by EFI/BOOT/BOOTX64.EFI: no boot entry names a disk partition"
 timeout 60 "${ssh_root[@]}" 'sync; systemctl poweroff' </dev/null 2>/dev/null || :
 for _ in $(seq 90); do kill -0 "$qemu_pid" 2>/dev/null || break; sleep 2; done

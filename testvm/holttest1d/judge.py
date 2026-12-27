@@ -5746,7 +5746,7 @@ def judge_parrot(src_path, dst_path):
 # copy of the source's own TPM and variable store.  ht1.sh's UCFDE_STATE and UCFDE_REVERT
 # are the records read here, "== NAME" and its lines, "== end" last.  The ucfde-* forms
 # print PASS, FAIL and HARNESS lines, each a line of the run's report, and exit 1 with
-# any but PASS.  (No Test2 cell has this guest, so none keys these blocks.)
+# any but PASS.  ucfde_by_role is the dumps' comparison's.  (No Test2 cell has this guest, so none keys these blocks.)
 #
 # What opened the volumes (snapd 2.76's snap-bootstrap, the guest's initrd):
 # in run mode ubuntu-data by the key the TPM unseals, which the journal says ("... with
@@ -5856,23 +5856,67 @@ def ucfde_evidence(rec):
     return "\n".join([*out, "degraded.json " + ("absent" if rec.get("degraded.json") == "absent" else "there")])
 
 
+# Sections compared as lines in any order, each as often as the source has it: snapd lists
+# the revisions of one snap in no fixed order (the guest's build.txt has the same system's
+# pc 178 before 196, and after it).
+UCFDE_ANY_ORDER = ("snap-list",)
+
+
 def ucfde_same(src, dst, key_sha):
     """Everything of the restored boot's record that must be the source's: [(kind, line)]."""
+    from collections import Counter
     out = []
     src, dst = (dict(r, evidence=ucfde_evidence(r)) for r in (src, dst))
     for k, what, shape in [*UCFDE_SAME, ("evidence", "how its volumes were opened (the journal's lines, unlocked.json's keys)", UCFDE_TPM.pattern)]:
         a, b = src.get(k, ""), dst.get(k, "")
         if not re.search(shape, a):
             out.append(("HARNESS", f"cell c: {what}: the source's record has none to compare with ({a[:80]!r})"))
-        elif a != b:
-            x, y = a.splitlines(), b.splitlines()
-            d = [f"-{v}" for v in x if v not in y] + [f"+{v}" for v in y if v not in x] or ["the same lines in another order"]
+        elif a != b and (k not in UCFDE_ANY_ORDER or sorted(a.splitlines()) != sorted(b.splitlines())):
+            x, y = Counter(a.splitlines()), Counter(b.splitlines())
+            d = [f"-{v}" for v in (x - y).elements()] + [f"+{v}" for v in (y - x).elements()] or ["the same lines in another order"]
             out.append(("FAIL", f"cell c: {what} isn't the source's (- the source's, + the restored disk's): " + " | ".join(v[:160] for v in d[:6])))
         elif k == "recovery-keys" and a.split()[1] != key_sha:
             out.append(("HARNESS", f"cell c: {what}: the source's key isn't the one in the guest's key file"))
         else:
-            out.append(("PASS", f"cell c: {what} is the source's: {len(a.splitlines())} lines"))
+            out.append(("PASS", f"cell c: {what} is the source's: {len(a.splitlines())} lines" + ("" if a == b else ", in another order (snapd's isn't fixed)")))
     return out
+
+
+def ucfde_opened(d):
+    """{the name snap-bootstrap opened a volume by: that name with <opened> for its UUID} of
+    an Ubuntu Core dump: boot.snapcore's own record (luks.opened_as) of the one partition
+    of each role.  Only a name of the form snapd makes, ubuntu-ROLE- and a random (version
+    4) UUID, new at every boot: any other is left, and so compared, as it is."""
+    parts = ((d.get("boot") or {}).get("snapcore") or {}).get("partitions") or []
+    out = {}
+    for role in ("data", "save"):
+        names = [(p.get("luks") or {}).get("opened_as") for p in parts if p.get("role") == role]
+        if len(names) == 1 and re.fullmatch(rf"ubuntu-{role}-[0-9a-f]{{8}}-[0-9a-f]{{4}}-4[0-9a-f]{{3}}-[89ab][0-9a-f]{{3}}-[0-9a-f]{{12}}", names[0] or ""):
+            out[names[0]] = f"ubuntu-{role}-<opened>"
+    return out
+
+
+def ucfde_by_role(src, dst):
+    """(SRC, DST, a line that says what was done or None): each dump with the names its own
+    boot opened ubuntu-data and ubuntu-save by (ucfde_opened) called by their role, wherever
+    that very name stands (the mounts, dm_devices' links and dm_uuid).  Nothing else of a
+    field changes and no field is left out: a volume mounted from the other role's name, or
+    from a name the boot didn't open, and another LUKS UUID in a dm_uuid still differ."""
+    maps = [ucfde_opened(d) for d in (src, dst)]
+
+    def walk(v, m):
+        if isinstance(v, dict):
+            return {walk(k, m): walk(x, m) for k, x in v.items()}
+        if isinstance(v, list):
+            return [walk(x, m) for x in v]
+        if isinstance(v, str):
+            for name, role in m.items():
+                v = v.replace(name, role)
+        return v
+    if not any(maps):
+        return src, dst, None
+    said = "; ".join(f"{who} {', '.join(f'{n} as {r}' for n, r in m.items()) or 'none'}" for who, m in zip(("source", "restored"), maps))
+    return walk(src, maps[0]), walk(dst, maps[1]), f"Ubuntu Core's opened volumes compared by role, their names being new at each boot (boot.snapcore's opened_as): {said}"
 
 
 def ucfde_revert(rec):
@@ -6105,6 +6149,12 @@ def main():
     nl = cmdline_newline(src, dst)
     if nl:
         print(nl)
+# t2-only: uc24-fde
+    # (Before the names are used below: dm-N's numbering, the sorted lists.)
+    src, dst, by_role = ucfde_by_role(src, dst)
+    if by_role:
+        print(by_role)
+# t2-only-end
     # The same device-mapper devices numbered in another order: by name.
     ns, nd = dm_names(src), dm_names(dst)
     if ns != nd and sorted(ns.values()) == sorted(nd.values()):

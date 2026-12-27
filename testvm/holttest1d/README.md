@@ -1366,8 +1366,10 @@ case (`ROOT/rescuer-state/`; the old states are left unused).
 ## Ubuntu Core with full-disk encryption: uc24-fde, cell c
 
 `uc24-fde` is Ubuntu Core 24 with `ubuntu-save` and `ubuntu-data` in LUKS2,
-their keys sealed to its TPM (docs/design/ubuntu-core.md).  **Built
-2026-12-27, not run yet.**  A run is that page's cell c, the same machine:
+their keys sealed to its TPM (docs/design/ubuntu-core.md).  **First run:
+`uc24fde1` on Chopin, 2026-12-27.**  The restore and the unattended boot
+passed.  Two comparisons failed falsely and are fixed since; the rerun is
+still to come.  A run is that page's cell c, the same machine:
 back up, restore onto a blank disk, and boot that disk on copies of the
 source's TPM state and variable store.  Cells d, e and f (a new machine, a
 refresh, revoked keys) aren't built.  It is run by hand only: no Test2 cell
@@ -1404,11 +1406,18 @@ of these the run refuses to start (exit 2).  It takes a plain run only: no
    for both volumes.  (ubuntu-save has no TPM line on any boot: its key is
    kept in ubuntu-data.)  Evidence that is missing is a FAIL.  The source's
    boot is held to the same, where a failure is the harness's.
-3. `snap list --all`, `snap recovery`, `modeenv`, both `bko-mark` files, the
+3. `snap list --all` (its lines in any order: snapd's isn't fixed), `snap recovery`, `modeenv`, both `bko-mark` files, the
    recovery keys, Secure Boot and the evidence of 2 are the source's.
 4. `snap revert hello` works with no route out of the guest.  It comes last.
 5. Both LUKS2 headers, read off the restored disk before its first boot, are
    the kept files byte for byte.
+
+The dumps are compared as every guest's are, but for one thing.
+snap-bootstrap opens the two volumes by a new random name at each boot
+(`ubuntu-data-UUID`, `ubuntu-save-UUID`).  judge.py takes each dump's own
+two names from its `boot.snapcore` record, calls them by role, and says so
+in `logs/judge.txt`.  Nothing else is left out: a volume mounted from the
+other role's name, or from a name the boot didn't open, still differs.
 
 ## The fitting variants
 

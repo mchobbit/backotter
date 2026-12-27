@@ -8945,6 +8945,120 @@ class Ucfde(unittest.TestCase):
         rc, out = self.run_form("ucfde-same", self.rec(), self.rec(), args=["00" * 32])
         self.assertRegex("\n".join(out), "(?m)^HARNESS cell c: snap recovery --show-keys .*isn't the one in the guest's key file$")
 
+    def test_the_snaps_in_another_order(self):
+        """snapd's order of a snap's revisions isn't fixed; every line, and how often, is held."""
+        lines = self.LIST.splitlines()
+        moved = "\n".join([lines[0], lines[1], lines[3], lines[2], *lines[4:]])
+        rc, out = self.run_form("ucfde-same", self.rec(), self.rec(snap_list=moved), args=[self.KEYSHA])
+        self.assertEqual((rc, len(out)), (0, 8), out)
+        self.assertRegex(out[0], r"^PASS cell c: snap list --all .* is the source's: 5 lines, in another order")
+        for what, text, want in (("missing", "\n".join([lines[0], lines[1], lines[3], *lines[4:]]), "-hello         2.10  .*disabled"),
+                                 ("extra", moved + "\nzz            1                1      latest/stable  x             -", r"\+zz "),
+                                 ("twice", moved + "\n" + lines[4], r"\+snapd "),
+                                 ("one for another", "\n".join([lines[0], lines[1], lines[3], lines[3], lines[4]]), r"-hello         2\.10  .* \| \+hello         2\.10\.1"),
+                                 ("Notes", "\n".join([lines[0], lines[1], lines[3] + ",disabled", lines[2].replace("disabled", "-"), lines[4]]), r"\+hello .*-,disabled")):
+            with self.subTest(what):
+                rc, out = self.run_form("ucfde-same", self.rec(), self.rec(snap_list=text), args=[self.KEYSHA])
+                self.assertEqual((rc, [x[:4] for x in out].count("FAIL")), (1, 1), out)
+                self.assertRegex(out[0], "^FAIL cell c: snap list --all .*" + want)
+        # Every other section is held in its order.
+        m = self.SECTIONS["modeenv"].splitlines()
+        rc, out = self.run_form("ucfde-same", self.rec(), self.rec(modeenv="\n".join([m[0], m[2], m[1]])), args=[self.KEYSHA])
+        self.assertRegex("\n".join(out), "(?m)^FAIL cell c: modeenv .*the same lines in another order$")
+
+    # --- the dumps' comparison: the opened volumes by role ---
+    ODATA, OSAVE = "ubuntu-data-bc000000-0000-4000-8000-000000000002", "ubuntu-save-bc000000-0000-4000-8000-000000000001"
+    NDATA, NSAVE = "ubuntu-data-2d28575f-0526-4a35-beb4-c91c7fc899ce", "ubuntu-save-a15f8564-8661-49b0-bc9d-076f2e047a44"
+
+    def dumps(self, change=lambda d: None, guest="uc24-fde"):
+        """The corpus's GUEST against itself with the next boot's names, then CHANGE of that: (exit status, output)."""
+        with open(os.path.join(HERE, "../../holt/tests/corpus", guest, "src.json")) as f:
+            text = f.read()
+        dst = json.loads(text.replace(self.ODATA, self.NDATA).replace(self.OSAVE, self.NSAVE))
+        change(dst)
+        with tempfile.TemporaryDirectory() as t:
+            for n, x in (("src.json", text), ("dst.json", json.dumps(dst))):
+                with open(os.path.join(t, n), "w") as f:
+                    f.write(x)
+            r = subprocess.run([sys.executable, "-I", JUDGE, os.path.join(t, "src.json"), os.path.join(t, "dst.json")], capture_output=True, text=True)
+        self.assertEqual(r.stderr, "")
+        return r.returncode, r.stdout
+
+    def test_the_dumps_with_another_boot_s_names(self):
+        rc, out = self.dumps()
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, "(?m)^Ubuntu Core's opened volumes compared by role.*: "
+                         f"source {self.ODATA} as ubuntu-data-<opened>, {self.OSAVE} as ubuntu-save-<opened>; "
+                         f"restored {self.NDATA} as ubuntu-data-<opened>, {self.NSAVE} as ubuntu-save-<opened>$")
+        self.assertRegex(out, r"(?m)^0 differences, ")
+        # The unencrypted guest opens none: nothing is said or done.
+        rc, out = self.dumps(guest="uc24")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("Ubuntu Core's opened volumes", out)
+
+    def test_the_names_hide_no_real_difference(self):
+        def swap(d):   # (every record of the two names swapped, but not the LUKS UUIDs, labels or devices)
+            x = json.loads(json.dumps(d).replace(self.NDATA, "@").replace(self.NSAVE, self.NDATA).replace("@", self.NSAVE))
+            d.clear()
+            d.update(x)
+
+        def swap_opened(d):
+            p = {p["role"]: p["luks"] for p in d["boot"]["snapcore"]["partitions"] if p["luks"]}
+            p["data"]["opened_as"], p["save"]["opened_as"] = p["save"]["opened_as"], p["data"]["opened_as"]
+
+        def mount(target, source):
+            def f(d):
+                m = [m for m in d["storage"]["mounts"] if m["target"] == target]
+                self.assertEqual(len(m), 1)
+                m[0]["source"] = source
+            return f
+
+        def luks_uuid(d):
+            dm = next(x["dm"] for x in d["storage"]["dm_devices"] if x["dm"]["dm_name"] == self.NDATA)
+            dm["dm_uuid"] = "CRYPT-LUKS2-" + "f" * 32 + "-" + self.NDATA
+
+        def opened(name):
+            def f(d):
+                next(p for p in d["boot"]["snapcore"]["partitions"] if p["role"] == "data")["luks"]["opened_as"] = name
+            return f
+        stray = "ubuntu-data-11111111-2222-4333-8444-555555555555"
+        for what, change, want in (
+                ("roles swapped everywhere", swap, r"boot\.snapcore\.partitions\.\d\.luks\.opened_as: "),
+                ("roles swapped in opened_as", swap_opened, r"storage\.dm_devices\.\d\.dm\.dm_name: "),
+                ("data's mount from save's name", mount("/run/mnt/data", "/dev/mapper/" + self.NSAVE), r'storage\.mounts\.\d+\.source: "/dev/mapper/ubuntu-data-<opened>" -> "/dev/mapper/ubuntu-save-<opened>"'),
+                ("one stray mount source", mount("/run/mnt/data", "/dev/mapper/" + stray), r"storage\.mounts\.\d+\.source: .*" + stray),
+                ("the source's own name on the restored disk", mount("/run/mnt/data", "/dev/mapper/" + self.ODATA), r"storage\.mounts\.\d+\.source: .*" + self.ODATA),
+                ("a LUKS UUID in dm_uuid", luks_uuid, r"storage\.dm_devices\.\d\.dm\.dm_uuid: .*-f{32}-ubuntu-data-<opened>"),
+                ("opened_as another name than the mapper's", opened(stray), r"storage\.dm_devices\.\d\.dm\.dm_name: "),
+                ("opened_as no name of snapd's", opened("cryptdata"), r"boot\.snapcore\.partitions\.\d\.luks\.opened_as: .*cryptdata"),
+                ("opened_as gone", opened(None), r"boot\.snapcore\.partitions\.\d\.luks\.opened_as: .* -> null")):
+            with self.subTest(what):
+                rc, out = self.dumps(change)
+                self.assertEqual(rc, 1, out)
+                self.assertRegex(out, "(?m)^DIFF " + want)
+        # One stray source is one difference: the other fields are still the source's.
+        self.assertRegex(self.dumps(mount("/run/mnt/data", "/dev/mapper/" + stray))[1], "(?m)^1 differences, ")
+
+    def test_dm_devices_numbered_the_other_way(self):
+        """dm-0 and dm-1 the other way round is the same machine still (dm_by_name, as for
+        every guest), and no way to hide a volume opened from the other's container."""
+        def renumber(d):
+            x = json.loads(json.dumps(d).replace("dm-0", "@").replace("dm-1", "dm-0").replace("@", "dm-1"))
+            x["storage"]["dm_devices"].sort(key=lambda v: v["name"])
+            d.clear()
+            d.update(x)
+        rc, out = self.dumps(renumber)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("device-mapper devices compared by name", out)
+
+        def crossed(d):
+            renumber(d)
+            u = [x["dm"] for x in d["storage"]["dm_devices"]]
+            u[0]["dm_uuid"], u[1]["dm_uuid"] = u[1]["dm_uuid"], u[0]["dm_uuid"]
+        rc, out = self.dumps(crossed)
+        self.assertEqual(rc, 1, out)
+        self.assertRegex(out, r"(?m)^DIFF storage\.dm_devices\.\d\.dm\.dm_uuid: ")
+
     REVERT = ("== before\nName   Version  Rev  Tracking     Publisher    Notes\nhello  2.10     42   latest/beta  canonical**  disabled\nhello  2.10.1   29   latest/beta  canonical**  -\n"
               "== offline\n== revert\nhello reverted to 2.10\nexit 0\n"
               "== after\nName   Version  Rev  Tracking     Publisher    Notes\nhello  2.10     42   latest/beta  canonical**  -\nhello  2.10.1   29   latest/beta  canonical**  disabled\n"

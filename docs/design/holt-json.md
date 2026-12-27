@@ -4012,16 +4012,19 @@ fixtures and every scenario (199 files), pass.
     nothing more.
   - "The commands in the events must be the text run's": each command
     the events ran, rendered as `Cmd::shell` logs it (the archiver's
-    `--json-progress --progress-interval 1s` as `--no-progress`), is in
+    `--json-progress --progress-interval 1s` as `--no-progress`; the wipe
+    `keys_done` names, as the one line bko-holt logs for it), is in
     the text run's load.log in order (notes and read-backs not looked
     for), and the `--json` run's load.log is the text run's.
   - "The restored `/var/log/bko-holt` must be the text run's but its
     argv lines": read from the booted restored system; but also for the
     archiver's flag and the one status line the log keeps (What differs
     1 and 7), a private write by its size and SHA-256 (checked against
-    the text log's text), and output that differs between any two runs,
-    text against text too: dd's time and rate, and umount-tree's lines
-    naming the rescuer's own processes by pid and mount namespace.
+    the text log's text), the plan's notes, which only a text run logs
+    (checked against the stage's plan document), and output that differs
+    between any two runs, text against text too: dd's time and rate,
+    settle's time, and umount-tree's lines naming the rescuer's own
+    processes by pid and mount namespace.
   - "The judge's verdict must be the same": judge.py's DIFF lines and
     its count of differences (and judge.py fs's on Linux).  What it
     ignored, a boot's own fields, may differ: omnios58's text run ignored

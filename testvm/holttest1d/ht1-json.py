@@ -14,8 +14,11 @@ with --json beside the text run of the same arguments.
     ht1-json.py inlog LOG COMMIT...
         each command the events ran is in LOG (the text run's load.log), in
         order, as text mode logs it: its shell line, the archiver's
-        --json-progress --progress-interval 1s as text mode's --no-progress
-    ht1-json.py logcmp TEXT JSON [COMMIT...]
+        --json-progress --progress-interval 1s as text mode's --no-progress;
+        the boot stage's wipe of bko-holt's own keys (the command a
+        keys_done event names, which bko-holt does itself) as the one line
+        bko-holt logs for it, and no such wipe in LOG but the events'
+    ht1-json.py logcmp TEXT JSON [--plan PLAN]... [COMMIT...]
         two load.logs (or the restored /var/log/bko-holt of each run) alike
         but for what --json changes there (holt-json.md, "What differs under
         --json" 1 and 7): the argv lines (==== bko-holt load ...), the
@@ -24,7 +27,13 @@ with --json beside the text run of the same arguments.
         flag), and a private write's text, which the JSON log gives as its
         size and SHA-256 (checked against the text log's); and the output
         lines that differ between any two runs (VARIES: dd's time and rate,
-        the rescuer's own pids and mount namespaces in umount-tree's lines).
+        settle's time, the rescuer's own pids and mount namespaces in
+        umount-tree's lines).
+        A text run logs its plan's notes right after its argv line; a --json
+        run doesn't, as its plan document has them.  With the stages' plan
+        documents (--plan, the nth for the logs' nth run), each text run
+        must log that plan's notes there, all of them and in order, and they
+        are then left out; without, they are differences
         With the writing runs' events (COMMIT), every write they mark
         `private` must be one of those size-and-SHA-256 lines: a private
         text logged as it is fails
@@ -72,6 +81,10 @@ import sys
 JSON_FLAG = ["--json-progress", "--progress-interval", "1s"]
 TEXT_FLAG = ["--no-progress"]
 ARGV_LINE = "==== bko-holt load "
+# The boot stage's wipe of bko-holt's own keys (Cmd::keys_wipe): RUN_DIR/keys,
+# on Linux and elsewhere; and a log's line for it, alone or after its why.
+WIPE_ARGV = [["rm", "-rf", d + "/bko-holt/keys"] for d in ("/run", "/var/run")]
+WIPE_LINE = re.compile(r"^(?:# .* / )?rm -rf (?:/var)?/run/bko-holt/keys$", re.M)
 PRIVATE = re.compile(r"^# \((\d+) bytes, sha256 ([0-9a-f]{64}), private: not shown\)$")
 
 
@@ -263,16 +276,31 @@ def shell_line(e):
     return line, e.get("stdin_bytes") is not None
 
 
+def is_wipe(e):
+    return e.get("stage") == "boot" and e.get("kind") == "run" and e.get("argv") in WIPE_ARGV
+
+
 def inlog(log, paths):
     with open(log, encoding="utf-8", errors="surrogateescape") as f:
         text = "\n" + f.read()
     at, found, skipped = 0, 0, 0
-    for e in cmds_of(paths):
+    cmds = cmds_of(paths)
+    # The keys' wipe and the keys_done after it: each has the other.
+    said = [(e.get("stage"), e.get("n")) for p in paths for e in events(p) if e.get("event") == "keys_done"]
+    wipes = [(e.get("stage"), e.get("n")) for e in cmds if is_wipe(e)]
+    if said != wipes:
+        return fail(["the events' keys_done are for %s, their wipes of bko-holt's keys are %s" % tuple(
+            ", ".join("%s %s" % x for x in xs) or "none" for xs in (said, wipes))])
+    for e in cmds:
         s = shell_line(e)
         if s is None:
             skipped += 1
             continue
         line, heredoc = s
+        if is_wipe(e):
+            # bko-holt's own doing, not a command it starts: logged as
+            # shell()'s lines, the why and the command, on one line.
+            line = " / ".join(["# " + w for w in (e.get("why") or "").splitlines()] + [line])
         # A line of its own (a script's newlines are the log's too), or the
         # start of a here-document's.
         needle = "\n" + line + (" <<'" if heredoc else "\n")
@@ -281,6 +309,9 @@ def inlog(log, paths):
             return fail(["%s: %s %s, the %s step, isn't in the text run's log after line %d: %s" % (
                 log, e.get("stage"), e.get("n"), e.get("kind"), text.count("\n", 0, at), line[:300])])
         at, found = hit + len(needle) - (0 if heredoc else 1), found + 1
+    logged = len(WIPE_LINE.findall(text))
+    if logged != len(wipes):
+        return fail(["%s: %d wipes of bko-holt's keys, the events have %d" % (log, logged, len(wipes))])
     print("%d commands found in order in the text run's log%s" % (found, ", %d notes and read-backs not looked for" % skipped if skipped else ""))
     return 0
 
@@ -304,10 +335,43 @@ VARIES = [
     # dd's summary, its time and rate: GNU (Linux, Haiku) and the BSDs'.
     (re.compile(r"^(\d+ bytes \(.*\) copied), [0-9.]+ s, [0-9.,]+ [kMGTP]?B/s$"), r"\1, TIME, RATE"),
     (re.compile(r"^(\d+) bytes transferred in [0-9.]+ secs \(\d+ bytes/sec\)$"), r"\1 bytes transferred in TIME (RATE)"),
+    # settle's last line after a stage's writes: how long it took.
+    (re.compile(r"^# settle: done in \d+\.\d s$"), "# settle: done in TIME"),
     # umount-tree's: a process of the rescuer's own that held the target in
     # its mount namespace, by namespace and pid (listed in pid order).
     (re.compile(r"^unmounting (\S+) in mnt:\[\d+\] \(pid \d+, (.*)\)$"), r"unmounting \1 in mnt:[NS] (pid PID, \2)"),
 ]
+
+
+def drop_notes(t, j, plans):
+    """The text log T without the notes of each run's plan (PLANS, the nth
+    for the nth run), and what is wrong: a run that doesn't log them all, in
+    order, right after its argv line, or a plan that isn't the one the --json
+    log J's nth run gives as --expect-plan."""
+    out, errs, n = [], [], 0
+    lines = t.split("\n")
+    jruns = [l for l in j.split("\n") if l.startswith(ARGV_LINE)]
+    i = 0
+    while i < len(lines):
+        out.append(lines[i])
+        i += 1
+        if not out[-1].startswith(ARGV_LINE):
+            continue
+        n += 1
+        if n > len(plans):
+            continue
+        with open(plans[n - 1], encoding="utf-8") as f:
+            plan = json.load(f)
+        if n > len(jruns) or '"--expect-plan", "%s"' % plan.get("plan_sha256") not in jruns[n - 1]:
+            errs.append("%s isn't the plan of the --json log's run %d" % (plans[n - 1], n))
+            continue
+        want = "".join("note: %s\n" % x["text"] for x in plan.get("notes") or []).split("\n")[:-1]
+        if lines[i:i + len(want)] != want:
+            errs.append("the text log's run %d doesn't say its plan's notes right after its argv line:" % n)
+            errs.extend("  - " + l[:200] for l in want[:8])
+            continue
+        i += len(want)
+    return "\n".join(out), errs
 
 
 def norm(text, is_json):
@@ -353,19 +417,27 @@ def private_ok(text_lines, json_lines):
     return False
 
 
-def logcmp(tpath, jpath, commit=()):
+def logcmp(tpath, jpath, a=()):
+    plans, commit, a = [], [], list(a)
+    while a:
+        x = a.pop(0)
+        if x == "--plan" and a:
+            plans.append(a.pop(0))
+        else:
+            commit.append(x)
     with open(tpath, encoding="utf-8", errors="surrogateescape") as f:
-        t = norm(f.read(), False)
+        t = f.read()
     with open(jpath, encoding="utf-8", errors="surrogateescape") as f:
         raw = f.read()
-    j = norm(raw, True)
+    t, errs = drop_notes(t, raw, plans)
+    t, j = norm(t, False), norm(raw, True)
     # The log keeps each archiver run's last status line, no more: an
     # archiver run is a line of the log's with the flag.
     lines = raw.split("\n")
     nstatus = sum(1 for l in lines if status_line(l))
     nruns = sum(1 for l in lines if " " + " ".join(JSON_FLAG) in l)
     sm = difflib.SequenceMatcher(None, t, j, autojunk=False)
-    errs, privates = [], 0
+    privates = 0
     for op, a0, a1, b0, b1 in sm.get_opcodes():
         if op == "equal":
             continue

@@ -59,7 +59,7 @@ const UBUNTU_GRUB_IDS: [&str; 7] = [
 const EFI_UBUNTU_IDS: [&str; 2] = ["linuxmint", "elementary"];
 
 /// Directories under EFI/ that an installer names after its system, beside
-/// those called by an os-release ID of `osrel::SUPPORTED`
+/// those called by an os-release ID of `osrel::SUPPORTED`, but Aurora's
 /// (`Builder::others_vendor_dir`).  Not MX's and antiX's: their own
 /// os-release says debian, so EFI/MX can be such a "debian"'s own.
 const VENDOR_EFI_DIRS: [&str; 3] = ["microsoft", "opensuse", "redhat"];
@@ -16854,7 +16854,10 @@ impl Builder<'_> {
     /// stale EFI/arch).  Nor is the directory of this system's parent
     /// distribution: some derivatives install there, so a directory by
     /// their own name beside it can be a stale one (and securebootfix's
-    /// EFI/debian on `SparkyLinux` is a copy of Sparky's own).
+    /// EFI/debian on `SparkyLinux` is a copy of Sparky's own).  Nor is
+    /// EFI/aurora, though `SUPPORTED` has Aurora: its image has Fedora's
+    /// shim and GRUB, in EFI/fedora, so no installer of its own makes that
+    /// directory, and one by that name is a chosen one.
     fn others_vendor_dir(&self, dir: &str) -> bool {
         let parents: &[&str] = match self.layout.str_at(&["os", "id"]) {
             Some("biglinux") => &["arch", "manjaro"],
@@ -16866,7 +16869,9 @@ impl Builder<'_> {
         let is = |n: &&str| n.eq_ignore_ascii_case(dir);
         !parents.iter().any(is)
             && (VENDOR_EFI_DIRS.iter().any(is)
-                || crate::osrel::SUPPORTED.iter().any(|(id, ..)| is(id)))
+                || crate::osrel::SUPPORTED
+                    .iter()
+                    .any(|(id, ..)| *id != "aurora" && is(id)))
     }
 
     /// Whose loader the boot entry E starts on the restored machine, by its

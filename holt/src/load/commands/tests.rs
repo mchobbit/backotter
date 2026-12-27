@@ -9703,6 +9703,8 @@ fn grub_passes_over_an_entry_that_is_anothers() {
         // A neutral or chosen name: the live one, beside a stale one by
         // the system's name.
         ("arch", "", "Arch", "GRUB", &["GRUB", "arch"], "GRUB"),
+        // Aurora's own installs are in EFI/fedora, so this is a chosen name.
+        ("arch", "", "Arch", "aurora", &["aurora", "arch"], "aurora"),
         ("ubuntu", ubuntus, lsb, "mine", &["mine", "ubuntu"], "mine"),
         ("arch", "", "Arch", "refind", &["arch"], "refind"),
         // MX's and antiX's os-release ID is debian: theirs.

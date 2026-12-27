@@ -324,8 +324,8 @@ fn system(facts: &Facts) -> Result<Family, Refusal> {
         Some(name.as_str()).filter(|_| facts.os_set.is_none()),
     )?;
     if image_based(facts) {
-        let kinoite = id == "fedora" && version.is_some_and(|v| major(v) == "44");
-        // Fedora's name, but other disks.  bko-holt has it at 44 alone.
+        let kinoite = id == "fedora" && version.is_some_and(|v| ["44", "45"].contains(&major(v)));
+        // Fedora's name, but other disks.  bko-holt has it at these two (its FEDORA_ATOMIC).
         let why = if kinoite { NO_MONDO } else { OSTREE };
         return Err(unsupported(&name, why));
     }
@@ -545,6 +545,8 @@ mod tests {
         for (id, version) in [
             ("vanilla", "3.0"),
             ("bazzite", "44"),
+            ("bazzite", "45"),
+            ("aurora", "45"),
             ("steamos", "3.8"),
             ("kde-linux", "20261201"),
             ("org.gnome.os", "51"),
@@ -599,16 +601,18 @@ mod tests {
                 .text
                 .contains("bko-holt can't restore it")
         );
-        // Kinoite says it is Fedora 44.
-        let mut f = rlvm();
-        f.os_release = shell(&[
-            ("ID", "fedora"),
-            ("VERSION_ID", "44"),
-            ("PRETTY_NAME", "Some OS"),
-        ]);
-        assert_eq!(check(&f), Ok(Family::RedHat));
-        f.names.kept.insert("ostree".into(), Some(1));
-        assert_eq!(check(&f).unwrap_err().text, want);
+        // Kinoite says it is Fedora 44, or 45.
+        for version in ["44", "45"] {
+            let mut f = rlvm();
+            f.os_release = shell(&[
+                ("ID", "fedora"),
+                ("VERSION_ID", version),
+                ("PRETTY_NAME", "Some OS"),
+            ]);
+            assert_eq!(check(&f), Ok(Family::RedHat));
+            f.names.kept.insert("ostree".into(), Some(1));
+            assert_eq!(check(&f).unwrap_err().text, want);
+        }
         // bko-holt knows no such edition of the others.
         let mut f = rlvm();
         assert_eq!(check(&f), Ok(Family::RedHat));

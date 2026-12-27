@@ -614,24 +614,27 @@ pub fn rescue_opens(url: &str) -> Result<(), String> {
 }
 
 fn left_out(v: &Value, at: &str) -> Result<LeftOut, String> {
+    // autorewritten
     keys(
         v,
         at,
         &["uuid", "partuuid", "holds", "dataset", "guid", "path"],
     )?;
-    let more = |k: &str| v.get(k).map(|_| string(v, k, at)).transpose();
-    let id = match (v.get("uuid"), v.get("partuuid"), v.get("dataset")) {
-        (Some(_), None, None) => LeftOutId::Uuid(string(v, "uuid", at)?),
-        (None, Some(_), None) => {
-            let partuuid = string(v, "partuuid", at)?;
-            match more("holds")? {
+    let has = |key: &str| v.get(key).is_some();
+    let required = |key: &str| string(v, key, at);
+    let optional = |key: &str| has(key).then(|| required(key)).transpose();
+    let id = match (has("uuid"), has("partuuid"), has("dataset")) {
+        (true, false, false) => LeftOutId::Uuid(required("uuid")?),
+        (false, true, false) => {
+            let partuuid = required("partuuid")?;
+            match optional("holds")? {
                 Some(holds) => LeftOutId::Held { partuuid, holds },
                 None => LeftOutId::Partuuid(partuuid),
             }
         }
-        (None, None, Some(_)) => {
-            let name = string(v, "dataset", at)?;
-            match more("guid")? {
+        (false, false, true) => {
+            let name = required("dataset")?;
+            match optional("guid")? {
                 Some(guid) => LeftOutId::Pool { name, guid },
                 None => LeftOutId::Dataset(name),
             }
@@ -642,15 +645,12 @@ fn left_out(v: &Value, at: &str) -> Result<LeftOut, String> {
             ));
         }
     };
-    for (k, of) in [("holds", "partuuid"), ("guid", "dataset")] {
-        if v.get(k).is_some() && v.get(of).is_none() {
-            return Err(format!("{at}: {k} without {of}"));
+    for (key, of) in [("holds", "partuuid"), ("guid", "dataset")] {
+        if has(key) && !has(of) {
+            return Err(format!("{at}: {key} without {of}"));
         }
     }
-    let path = match v.get("path") {
-        None => None,
-        Some(_) => Some(string(v, "path", at)?),
-    };
+    let path = optional("path")?;
     Ok(LeftOut { id, path })
 }
 
@@ -662,18 +662,17 @@ fn left_out(v: &Value, at: &str) -> Result<LeftOut, String> {
 ///
 /// It isn't, said.
 fn exclude_plain(e: &str) -> Result<(), String> {
-    let plain = e.starts_with('/')
-        && e.len() > 1
-        && e[1..]
-            .split('/')
-            .all(|c| !c.is_empty() && c != "." && c != "..");
-    if plain {
-        Ok(())
-    } else {
-        Err(format!(
+    // autorewritten
+    // `/` alone, or one at the end, leaves an empty component.
+    let plain = e
+        .strip_prefix('/')
+        .is_some_and(|rest| rest.split('/').all(|c| !matches!(c, "" | "." | "..")));
+    if !plain {
+        return Err(format!(
             "excludes: {e:?} isn't an absolute folder in plain form (not /)"
-        ))
+        ));
     }
+    Ok(())
 }
 
 /// Whether a backup can leave out E: `exclude_plain`, and a path the tag
@@ -685,13 +684,14 @@ fn exclude_plain(e: &str) -> Result<(), String> {
 ///
 /// It can't, said.
 pub fn exclude_ok(e: &str) -> Result<(), String> {
+    // autorewritten
     exclude_plain(e)?;
     if e.contains(',') {
         return Err(format!(
             "excludes: {e:?} has a comma in it, which the tag that names a left-out folder can't hold: rename the folder, or leave out one above it"
         ));
     }
-    if e.chars().any(char::is_control) {
+    if e.contains(char::is_control) {
         return Err(format!("excludes: a control character in {e:?}"));
     }
     Ok(())

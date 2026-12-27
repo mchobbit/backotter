@@ -163,6 +163,9 @@ esac
 # t2-only: new-passphrase
 [[ -z ${HT_NEW_PASSPHRASE:-} ]] || { echo "HT_NEW_PASSPHRASE: ht1.sh's alone (a Linux source's LUKS containers)" >&2; exit 2; }
 # t2-only-end
+# t2-only: answer-prompt
+[[ -z ${HT_ANSWER_PROMPT:-} ]] || { echo "HT_ANSWER_PROMPT: ht1.sh's alone (a Linux source's LUKS containers)" >&2; exit 2; }
+# t2-only-end
 case $VARIANT in ""|bigger|oneshot|img) ;; *) echo "HT_VARIANT: bigger, oneshot or img" >&2; exit 2 ;; esac
 GV=$G${VARIANT:+-$VARIANT}
 # t2-only: json

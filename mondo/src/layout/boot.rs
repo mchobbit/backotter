@@ -4,7 +4,7 @@ use super::disks::ESP;
 use super::facts::{Esp, EspFile, Facts};
 use super::grubcfg::GrubFacts;
 use super::make::{Words, Work, efi_dir};
-use super::names::DPKG;
+use super::names::{DPKG, DPKG_DB, RPM_DB};
 use super::refs::Refs;
 use super::refuse::{self, Family};
 use super::{Found, NotUnderstood, Whence, system};
@@ -75,6 +75,7 @@ pub(super) fn plan(work: &mut Work<'_>, refs: Refs) -> Result<Boot, Refusal> {
     let facts = work.facts;
     let grub = grub(work)?;
     let generator = generator(work)?;
+    let database = package_db(work);
     let (esps, efi, via_shim) = if work.uefi {
         firmware_files(work)?
     } else {
@@ -153,6 +154,8 @@ pub(super) fn plan(work: &mut Work<'_>, refs: Refs) -> Result<Boot, Refusal> {
             "cmdline",
             Obj::new().set("storage", Obj::new().set("resume_offset", offset)),
         )
+        // Never null: `load` asks only whether it is there.
+        .set_some("package_db", database)
         .set("esps", esps)
         .set("efi", efi)
         .build();
@@ -658,6 +661,23 @@ fn generator(work: &mut Work<'_>) -> Result<&'static str, Refusal> {
     Ok(found)
 }
 
+/// `boot.package_db`: the package manager whose list a dump of this system would have, by
+/// the system's family; one that is there beside it is a tool.  `None` where the backup
+/// hasn't got that one's database.
+fn package_db(work: &mut Work<'_>) -> Option<&'static str> {
+    let (name, places, source) = match work.family {
+        Family::Debian => ("dpkg", &[DPKG_DB][..], "the names in /var"),
+        Family::RedHat => ("rpm", &RPM_DB[..], "the names in /usr and /var"),
+    };
+    let kept = &work.facts.names.kept;
+    let here = places.iter().any(|p| kept.contains_key(*p));
+    here.then(|| {
+        let path = "/boot/package_db".to_string();
+        work.marks.value(path, Whence::File, source);
+        name
+    })
+}
+
 fn same(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
@@ -1136,6 +1156,61 @@ mod tests {
             v.str_at(&["boot", "grub", "grub_cfg", "lang"]),
             Some("en_US")
         );
+    }
+
+    /// Another manager's database is a tool's, and no reason to name that one.
+    #[test]
+    fn whose_packages_goes_by_the_family_and_its_own_database() {
+        let db = |f: &Facts, set: &[&str]| {
+            let v = made(f, set);
+            let named = v.arr_at(&["mondo", "values"]).iter();
+            let named = named.filter(|e| e.get_str("path") == Some("/boot/package_db"));
+            let db = v.at(&["boot", "package_db"]).map(|d| d.as_str().unwrap());
+            assert_eq!(named.count(), usize::from(db.is_some()));
+            db.map(str::to_string)
+        };
+        for (f, own, name, other) in [
+            (deb(), &[DPKG_DB][..], "dpkg", &RPM_DB[..]),
+            (rlvm(), &RPM_DB[..], "rpm", &[DPKG_DB][..]),
+        ] {
+            let mut none = f.clone();
+            for n in own.iter().chain(other) {
+                none.names.kept.remove(*n);
+            }
+            assert_eq!(db(&none, &[]), None);
+            for n in own {
+                let mut f = none.clone();
+                keep(&mut f, n);
+                assert_eq!(db(&f, &[]).as_deref(), Some(name), "{n}");
+                keep(&mut f, &other.join(" "));
+                assert_eq!(db(&f, &[]).as_deref(), Some(name), "{n} and {other:?}");
+                // By the user's word for the system as well.
+                f.os_release = Found::Absent;
+                let id = if name == "dpkg" {
+                    "os=debian:12"
+                } else {
+                    "os=rocky:10"
+                };
+                assert_eq!(db(&f, &[id]).as_deref(), Some(name), "{id}");
+            }
+            keep(&mut none, &other.join(" "));
+            assert_eq!(db(&none, &[]), None, "only {other:?}");
+        }
+        // As a dump has it: the names, the places and the families.
+        let holt = include_str!("../../../holt/src/boot/packages.rs");
+        for has in [
+            "Self::Dpkg => \"dpkg\"",
+            "Self::Rpm => \"rpm\"",
+            &format!("Self::Dpkg => sys\n                .read(\"/{DPKG_DB}\")"),
+            &format!(
+                "sys.is_dir(\"/{}\") || sys.is_dir(\"/{}\")",
+                RPM_DB[0], RPM_DB[1]
+            ),
+            "\"debian\" | \"ubuntu\" => PackageDb::Dpkg",
+            "\"fedora\" | \"rhel\" | \"centos\" | ",
+        ] {
+            assert!(holt.contains(has), "{has}");
+        }
     }
 
     #[test]

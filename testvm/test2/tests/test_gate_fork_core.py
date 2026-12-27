@@ -39,7 +39,13 @@ BCACHEFS = "backend::osattrs::linux::tests::bcachefs_dir_options_inherited"
 COMMIT = "3cece1b2f732aff9cca926012dec9eaf45bb5711"
 # The list's run lines for tests the fork got after COMMIT: the fixtures have no output of them.
 SINCE = ("commands::restore::exact::tests::part_names_a_temporary_file_left",
-         "integration::restore::test_restore_files_with_the_same_inode_number_at_one_place")
+         "integration::restore::test_restore_files_with_the_same_inode_number_at_one_place",
+         *("integration::restore::test_restore_" + t for t in (
+             "replaces_anothers_file_in_a_sticky_directory::how_1___exact__",
+             "replaces_anothers_file_in_a_sticky_directory::how_2___plain__",
+             "replaces_anothers_file_in_a_sticky_directory::how_3___clone__",
+             "not_root_leaves_anothers_file", "replaces_anothers_file_by_its_bare_name",
+             "doesnt_make_a_replaced_file_later", "clone_from_other_contents", "clone_from_in_batches")))
 
 _tmp, _saved = None, {}
 
@@ -360,8 +366,8 @@ mod tests {
 class RootList(unittest.TestCase):
     def test_every_line_is_reviewed(self):
         runs, outs = tg.gate.parse_root_list(listing())
-        self.assertEqual((len(runs), len(outs), len(set(runs + outs))), (28, 25, 53))
-        self.assertIn("28 tests, 25 left out", listing())
+        self.assertEqual((len(runs), len(outs), len(set(runs + outs))), (36, 25, 61))
+        self.assertIn("36 tests, 25 left out", listing())
         self.assertLessEqual(set(SINCE), {t for _, t in runs})
         for line in listing().splitlines():
             if line.startswith("run "):

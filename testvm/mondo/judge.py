@@ -6,6 +6,8 @@ docs/design/mondo-testing.md ("Judging a guess", "What counts as proven").
                                        its guest.sh had no word for "nothing" yet
   judge.py sets DIR TESTVM             the numbers of the sets that `cell` wants to look
                                        into and that DIR/medium hasn't
+  judge.py layouts OLD NEW             whether two layouts of one backup restore the same:
+                                       the first line begins with "the same", or 1 at the end
   judge.py result DIR GUEST RESULT STAGE ERROR HOST OPTIONS CODE   writes DIR/result.json
 
 It finds no difference itself, but in btrfs's subvolumes (below).  Of the machine they
@@ -29,6 +31,12 @@ btrfs:/@old/file, for the btrfs that is mounted at / and its subvolume @old.  Wh
 below a mount point, in the file system above it, is held against the source too: that is
 where a file goes that was unpacked before its file system was mounted.
 
+On the ESP the boot stage writes the source's own loaders anew, so that they have another
+date.  Which these are, and which other bytes one can get, is holttest1d/judge.py's to say
+(esp_stage, loader_holds); one that is missing, or that the source hadn't, counts.  Of the
+grub.cfg beside them the other bytes are worked out here: `stub`.  Whose directory it is,
+of several systems on one ESP, is worked out here too: `home` and `ours`.
+
 GRUB's grubenv has to come back byte for byte: bko-holt's boot stage has no reason to
 write it.  The block that GRUB 2.14 keeps in a btrfs beside it, where no file is, is held
 against the layout, and against the source.
@@ -40,6 +48,7 @@ guest prove nothing: HARNESS.  judge-test.py plants each kind of fault.
 """
 import collections
 import datetime
+import functools
 import glob
 import gzip
 import hashlib
@@ -121,7 +130,7 @@ class Files:
 
     def __init__(self, d, testvm):
         self.fsmeta = module(f"{testvm}/compare/fsmeta.py")
-        self.stage = module(f"{testvm}/holttest1d/judge.py").BOOT_STAGE
+        self.holt = module(f"{testvm}/holttest1d/judge.py")
         self.a, self.b = (json.load(gzip.open(f"{d}/{w}-meta.json.gz")) for w in ("src", "dst"))
         self.start = int(open(f"{d}/backup-start").read().split()[0]) * 10**9
         self.sets, self.big = listed(d)
@@ -173,6 +182,88 @@ class Files:
         self.volumes = [json.load(gzip.open(f"{d}/{w}-volumes.json.gz")) if os.path.exists(f"{d}/{w}-volumes.json.gz") else None for w in ("src", "dst")]
         self.by_hand = by_hand(d, dump)
         self.lost = collections.Counter()
+
+    @functools.cached_property
+    def esp(self):
+        """The rules for the ESP: which loaders bko-holt writes there goes by the source's."""
+        return self.holt.esp_stage(self.a)
+
+    @functools.cached_property
+    def copies(self):
+        """What the restored system's packages have for the boot stage to copy."""
+        return self.holt.boot_copies(self.b)
+
+    @functools.cached_property
+    def stub(self):
+        """The SHA-256 of the grub.cfg that grub-install writes on the ESP of the restored system,
+        beside a signed GRUB: where GRUB's own directory is.  The source's can have named another
+        one: elementary OS's installer has it on the ESP (docs/design/elementary.md).  None with
+        RAID or LUKS anywhere below, for which it writes more than is made here: then only the
+        old bytes are right."""
+        st = json.load(open(f"{self.d}/dst-dump.json"))["storage"]
+        m = {m["target"]: m for m in st["mounts"]}
+        m, below = (m["/boot"], "/grub") if "/boot" in m else (m["/"], "/boot/grub")
+        on = {x["name"]: x for _, x in places(st)}
+
+        def plain(name):
+            """Whether NAME is a disk or a partition, or a volume of LVM's with only those below."""
+            x = on.get(name)
+            return bool(x) and (x.get("kind") != "dm" or (x.get("dm") or {}).get("target") == "lvm" and bool(x.get("slaves")) and all(map(plain, x["slaves"])))
+
+        uuid = (on[m["device"]].get("content") or {}).get("uuid") if plain(m.get("device")) else None
+        hint = next((f"lvmid/{vg['id']}/{lv['id']} " for vg in (st.get("lvm") or {}).get("volume_groups") or [] for lv in vg["logical_volumes"]
+                     if lv.get("active_device") == m.get("device")), "")
+        text = f"search.fs_uuid {uuid} root {hint}\nset prefix=($root)'{(m.get('root') or '').rstrip('/')}{below}'\nconfigfile $prefix/grub.cfg\n"
+        return hashlib.sha256(text.encode()).hexdigest() if uuid else None
+
+    @functools.cached_property
+    def home(self):
+        """The directory on the ESP that this system starts from, in lower case: the one that the
+        layout's own entry for the firmware names.  None if it has no entry, or several."""
+        layout = json.load(open(f"{self.d}/layout.json"))
+        entries = at(layout, ["boot", "efi", "entries"]) or []
+        found = {f"{m['target']}{os.path.dirname(e['file'].replace(chr(92), '/'))}".strip("/").lower()
+                 for e in entries for m in layout["storage"]["mounts"] if m.get("device") and m["device"] == (e.get("partition") or {}).get("device")}
+        return found.pop() if len(found) == 1 else None
+
+    def at_home(self, name):
+        """The contents that the files in `home` had on the source, of those whose names end so."""
+        return {v["sha256"] for q, v in self.a.items() if v.get("sha256") and os.path.dirname(q).lower() == self.home and q.lower().endswith(name)}
+
+    def ours(self, p):
+        """Whether the loader P in EFI/BOOT was this system's on the source: it had the bytes of
+        its packages, by loader_holds, or those of a loader in `home`, which can be older."""
+        sha = self.a.get(p, {}).get("sha256")
+        return bool(sha) and (self.holt.loader_holds(p, self.a, self.a, self.holt.boot_copies(self.a)[1]) or sha in self.at_home(".efi"))
+
+    def fallback(self, p):
+        """Whether P, the grub.cfg in EFI/BOOT, was this system's on the source: it had the bytes of
+        the one in `home`, and there are loaders beside it, each `ours` and now the packages'.
+        Systems of one distribution have the same signed loaders, so that these alone don't say."""
+        up = os.path.dirname(p)
+        found = {q for side in (self.a, self.b) for q in side if os.path.dirname(q) == up and q.lower().endswith(".efi")}
+        return self.a[p].get("sha256") in self.at_home("/grub.cfg") and bool(found) and all(
+            self.ours(q) and self.holt.loader_holds(q, self.a, self.b, self.copies[1]) for q in found)
+
+    def loader(self, kind, p):
+        """Whether the boot stage writes the file P on the ESP, and P, there on both sides, has
+        its old bytes or those that it can get: a loader by holttest1d/judge.py, grub.cfg by
+        `stub`.  Other bytes than the old ones are right only in `home`, and in EFI/BOOT if what
+        was there was this system's.  Of KIND, a date or the contents, nothing else is a reason."""
+        a, b = self.a.get(p, {}), self.b.get(p, {})
+        if not a.get("type") == b.get("type") == "file" or not any(kind in kinds and re.search(pattern, p) for pattern, kinds, _ in self.esp):
+            return False
+        same = a.get("sha256") and a["sha256"] == b.get("sha256")
+        if same or not b.get("sha256"):
+            return bool(same)
+        up = os.path.dirname(p).lower()
+        shared = up.endswith("/efi/boot")
+        if not shared and up != self.home:
+            return False
+        if p.endswith("/grub.cfg"):
+            return b["sha256"] == self.stub and (not shared or self.fallback(p))
+        # (Not boot_stage_holds: it lets any bytes pass of what is neither .efi nor .csv.)
+        return bool(re.search(r"(?i)\.(efi|csv)$", p) and self.whole(p) and self.holt.loader_holds(p, self.a, self.b, self.copies[1]) and (not shared or self.ours(p)))
 
     def read_layout(self):
         layout = json.load(open(f"{self.d}/layout.json"))
@@ -476,11 +567,13 @@ class Files:
 
     def rule(self, kind, p):
         a, b = self.a.get(p, {}), self.b.get(p, {})
-        for pattern, kinds, _ in self.stage:
+        for pattern, kinds, _ in self.holt.BOOT_STAGE:
             # Mondo's backup has every label and all of GRUB's files, so that none may be
             # missing or another after the boot stage.
             if kind in kinds - {"missing", "selinux"} and re.search(pattern, p) and (kind != "content" or self.whole(p) and p not in GRUBENV):
                 return "bko-holt's boot stage", "holttest1d/judge.py, BOOT_STAGE"
+        if kind in ("content", "mtime", "atime") and self.loader(kind, p):
+            return "bko-holt's boot stage, on the ESP", "holttest1d/judge.py, esp_stage"
         listed = p in self.sets or p in self.big
         cache = "usr/lib/rc/cache/"
         if kind in ("mtime", "content") and p.startswith(cache) and self.a.get(cache + "softlevel", {}).get("mtime", 0) >= self.start:
@@ -594,13 +687,22 @@ def sets(d, testvm):
     return 0
 
 
+FEW = 3         # see `compression`
+
+
 def compression(f, out):
     """Whether what btrfs had compressed is so again.  Kernels differ in what they keep
     packed though it isn't smaller for it, down to 1 byte (7.0 does, 6.12 doesn't): such a
     file has btrfs's own mark, that it was tried and doesn't get smaller, and is of two
     blocks at most.  (`blocks` tells nothing: btrfs counts them as if nothing was packed.)
     Of any other it decides anew, by what it writes at once: so one in fifty may differ, and
-    no more than one byte in fifty."""
+    no more than one byte in fifty.  The FEW largest that differ don't count for the bytes,
+    since one alone can be more than that: Fedora's `lto1` is 41 MB of 1,424, and came back
+    unpacked twice (2026-12-26), once with one of 2 MB.  In five restores no more than 8 of
+    31,000 did, and never two of over 2 MB.  A fault loses more than a few: with the 4 largest
+    of any of these systems it is again more than one byte in fifty.  But of Mondo's big files,
+    which are in no set and which `unpack` writes in another way, none may differ: a system has
+    few that were packed, and one is nothing beside the 4 GB of another."""
     if not all(f.volumes):
         return
     now = set(f.volumes[1]["packed"])
@@ -615,10 +717,10 @@ def compression(f, out):
     if tried:
         out.append(("named", "files: compression lost", len(tried), f"of {len(before)} that btrfs had compressed: tried after the restore, and no smaller for it, as btrfs's own mark "
                     "on each says [compare/fsmeta.py, FS_NOCOMP_FL]", ", ".join(repr(p)[1:-1] for p in tried[:6])))
-    lost = sorted(set(lost) - set(tried))
+    lost = sorted(set(lost) - set(tried), key=lambda p: (p not in f.big, p))
     if lost:
-        size = lambda some: sum(f.a[p]["size"] for p in some)
-        many = len(lost) * 50 > len(before) or size(lost) * 50 > size(before)
+        sizes = lambda some: sorted(f.a[p]["size"] for p in some)
+        many = lost[0] in f.big or len(lost) * 50 > len(before) or sum(sizes(lost)[:-FEW]) * 50 > sum(sizes(before))
         out.append(("COMPARE" if many else "named", "files: compression lost", len(lost), f"of {len(before)} that btrfs had compressed" +
                     ("" if many else ": it decides by what it writes at once [compare/fsmeta.py, FS_NOCOMP_FL]"), ", ".join(repr(p)[1:-1] for p in lost[:6])))
     elif before:
@@ -1022,6 +1124,20 @@ def entries(layout, dst):
     return bad
 
 
+# The systems that bko-mondo takes, and their families: refuse.rs, SYSTEMS.
+FAMILY = {**dict.fromkeys(("debian", "ubuntu", "linuxmint", "zorin", "neon", "elementary", "tuxedo", "devuan", "kali"), "Debian"),
+          **dict.fromkeys(("rocky", "almalinux", "centos", "fedora", "nobara", "ultramarine"), "RedHat")}
+
+
+def package_db(f, src):
+    """The boot.package_db that a layout must have by the source's own files, or None: as boot.rs
+    works it out from the names in the backup.  The system's family says whose it is.  Another
+    one's that is there too is a tool's: MX Linux has rpm's."""
+    name, places = {"Debian": ("dpkg", ("var/lib/dpkg/status",)), "RedHat": ("rpm", ("var/lib/rpm", "usr/lib/sysimage/rpm"))}.get(
+        FAMILY.get((src.get("os") or {}).get("id")), (None, ()))
+    return name if any(p in f.a for p in places) else None
+
+
 def dumps(d, testvm, f, out):
     layout = json.load(open(f"{d}/layout.json"))
     if layout["storage"].get("swaps"):
@@ -1034,6 +1150,14 @@ def dumps(d, testvm, f, out):
         if theirs:
             out.append((SETUP, "machine", len(theirs), f"entries of the virtual firmware's own, or of a disk that isn't there, on {whose}", "; ".join(theirs)))
     src, dst = both
+    if "package_db" in layout["boot"] and not any("package_db" in v["boot"] for v in both):
+        # (With a dump that has it, `held` finds another one, or one that is lost.)
+        has, want = layout["boot"].pop("package_db"), package_db(f, src)
+        if has == want is not None and "packages" not in layout["boot"]:
+            out.append(("known gap", "machine", 1, "whose list of packages it has a dump says only since 2026-12-19 [mondo/src/layout/judge.rs, GAPS]", f"boot.package_db: {has}"))
+        else:
+            out.append(("SILENT", "machine", 1, "whose list of packages it has isn't what the source's own files say, or there is a list, and the dumps don't say whose",
+                        f"boot.package_db: {json.dumps(has)} and not {json.dumps(want) if want else 'there'}" + (", beside a list of packages" if "packages" in layout["boot"] else "")))
     points, wrong, unjudged = layout["mondo"]["open"], set(), set()
     answered = {i for i, o in enumerate(points) if o["code"] == "not_mounted" and f.by_hand and all(named(x, o["what"]) for x in f.by_hand)}
     subs_off, differ, odd, alike = volumes(layout, both, f)
@@ -1397,6 +1521,39 @@ def cell(d, testvm, guest, earlier=""):
     return {HARNESS: 5, "SILENT": 3, "COMPARE": 4}.get(out[0][0], 0)
 
 
+def layouts(old, new):
+    """Whether what was restored by the layout OLD is what NEW would restore.  bko-holt doesn't
+    read the `mondo` block.  And boot.package_db, which layouts have only since 2026-12-26, it
+    reads only to judge a list of packages (load's foreign_package_list): without boot.packages
+    it is the same whether one of the two that there are is there.  Null isn't: load doesn't take
+    it for a key that is missing, there or elsewhere (without `content` it skips the mkfs)."""
+    a, b = (json.load(open(f)) for f in (old, new))
+    missing = object()
+    show = lambda v: "not there" if v is missing else json.dumps(v)[:200]
+
+    def differ(a, b, at=""):
+        if type(a) is not type(b):      # nor is 1 true, or 1.0
+            yield f"{at[1:]}: {show(a)} -> {show(b)}"
+        elif isinstance(a, dict):
+            for k in sorted(a.keys() | b.keys()):
+                yield from differ(a.get(k, missing), b.get(k, missing), f"{at}.{k}")
+        elif isinstance(a, list):
+            if len(a) != len(b):
+                yield f"{at[1:]}: {len(a)} of them -> {len(b)} of them"
+            for i, (x, y) in enumerate(zip(a, b)):
+                yield from differ(x, y, f"{at}.{i}")
+        elif a != b:
+            yield f"{at[1:]}: {show(a)} -> {show(b)}"
+
+    but = "the mondo block"
+    a.pop("mondo"), b.pop("mondo")
+    if "package_db" not in a["boot"] and b["boot"].get("package_db") in ("dpkg", "rpm") and "packages" not in b["boot"]:
+        but += f", and boot.package_db, which the older one doesn't have: {b['boot'].pop('package_db')}"
+    some = list(differ(a, b))
+    print("\n".join(some) or f"the same, but for {but}")
+    return bool(some)
+
+
 def result(d, guest, word, stage, error, host, options, code):
     def table(path, rows):
         try:
@@ -1429,6 +1586,6 @@ def result(d, guest, word, stage, error, host, options, code):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 3 or sys.argv[1] not in ("cell", "sets", "result"):
+    if len(sys.argv) < 3 or sys.argv[1] not in ("cell", "sets", "layouts", "result"):
         sys.exit(__doc__)
     sys.exit(globals()[sys.argv[1]](*sys.argv[2:]))

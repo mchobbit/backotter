@@ -230,6 +230,7 @@
         "resume_offset": null
       }
     },
+    "package_db": "dpkg",
     "esps": [],
     "efi": null
   },
@@ -513,6 +514,12 @@
         "checked_by": []
       },
       {
+        "path": "/boot/package_db",
+        "from": "file",
+        "source": "the names in /var",
+        "checked_by": []
+      },
+      {
         "path": "/boot/kernels/installed",
         "from": "file",
         "source": "the names in /boot",
@@ -603,7 +610,7 @@
     ],
     "accepted": {
       "when": "2026-12-22T12:30:00Z",
-      "sha256": "a882b14e5099ea9094b7456f3859198e4c7ecb626d39884680846968c5137474"
+      "sha256": "169a91c78aeda0ac728dc25f77b182c059451027a7d74f64d3c852b0f6e2e418"
     }
   }
 }

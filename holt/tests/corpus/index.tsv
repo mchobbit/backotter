@@ -59,6 +59,7 @@ kdelinux	cinqcent	k7f	PASS	2026-12-12T19:38:36Z	2026-12-12T19:29:53Z	0.2.6	-	sam
 kinoite44	chopin	bzb6a	PASS	2026-11-11T14:15:47Z	2026-11-11T14:06:13Z	0.2.4	-	same	20	ok:20:129	0	0	0	same	ok:20	-
 leap16	chopin	l3	dump	-	2026-11-14T17:21:35Z	0.2.6	-	same	25	ok:25:164	0	0	0	same	ok:25	-
 mageia10	chopin	f17	dump	-	2026-12-03T10:02:40Z	0.2.6	1f1cec0145d91fe68e42af8b41056432aa9e461b02fad06d85480e5ca80633dc	same	15	ok:15:133	0	0	0	same	ok:15	-
+mageia10-luks	chopin	t2h-20261226T1836-23a7	PASS	2026-12-26T19:29:47Z	2026-12-26T19:26:35Z	0.2.6	-	same	19	ok:19:157	0	0	0	same	ok:19	-
 manjaro	cinqcent	eosmj2	PASS	2026-11-09T13:36:54Z	2026-11-09T13:31:42Z	0.2.4	-	same	16	ok:16:98	0	0	0	same	ok:16	-
 microos	cinqcent	aeon2c	PASS	2026-11-14T16:49:56Z	2026-11-14T16:41:10Z	0.2.6	-	same	44	ok:44:329	0	0	0	same	ok:44	-
 mint22	cinqcent	r4all	PASS	2026-11-08T02:23:53Z	2026-11-08T02:17:53Z	0.2.4	2e34eb0b95c4e6d43fada1d955062ce211f17cd15040f20127638f697f0508dc	changed	8	ok:8:85	0	0	0	same	ok:8	-
@@ -104,6 +105,7 @@ ubuntu26-zfs	chopin	r4all	PASS	2026-11-08T02:17:44Z	2026-11-08T02:11:02Z	0.2.4	7
 ubuntu26-zfsmirror	chopin	r4all	PASS	2026-11-08T02:24:19Z	2026-11-08T02:19:34Z	0.2.4	e64791228fdb5271eab326a1c573556084b1914690caa062345deba7deaaeb4e	changed	21	ok:21:139	0	0	0	same	ok:21	-
 uc24	copland	u3	dump	-	2026-11-14T19:41:36Z	0.2.6	-	same	20	ok:20:142	0	2	440	same	ok:20	boot.snapcore.boot_areas.mbr_code_b64=440/5dd505bf boot.snapcore.boot_areas.bios_boot.image_b64=0/00000000
 uc24-fde	copland	u3	dump	-	2026-11-14T19:42:14Z	0.2.6	-	same	24	ok:24:149	0	2	440	same	ok:24	boot.snapcore.boot_areas.mbr_code_b64=440/5dd505bf boot.snapcore.boot_areas.bios_boot.image_b64=0/00000000
+ultramarine45	chopin	t2h-20261226T1923-f27e	PASS	2026-12-26T20:12:52Z	2026-12-26T20:06:42Z	0.2.6	-	same	21	ok:21:142	0	0	0	same	ok:21	-
 vanilla3	chopin	v7-1	PASS	2026-11-14T08:05:37Z	2026-11-14T07:26:40Z	0.2.6	-	same	36	ok:36:276	0	0	0	same	ok:36	-
 void-musl	chopin	r4all	PASS	2026-11-08T02:28:37Z	2026-11-08T02:26:35Z	0.2.4	2aaa1c9e3ba07ccd1d9e973b1766015f0f4b67e07ef8356cf2f95cc734b5cd81	changed	8	ok:8:85	0	0	0	same	ok:8	-
 void-zbm	chopin	z4	dump	-	2026-11-14T16:58:15Z	0.2.6	-	same	12	ok:12:122	0	0	0	same	ok:12	-

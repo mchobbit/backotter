@@ -8,6 +8,7 @@ the script stops at its root check, and its functions run from its own
 text against a fake lsblk and findmnt.  Nothing here needs more than bash
 3.2."""
 
+import json
 import os
 import re
 import shutil
@@ -815,6 +816,21 @@ class GentooShRun(unittest.TestCase):
         self.assertEqual(files["etc/cryptsetup-keys.d/cryptroot.key"], "k3y")
         self.assertNotIn("btrfs", log)
 
+    def test_resolved_drop_ins(self):
+        """Every systemd guest's resolved checks no DNSSEC (QEMU's DNS may
+        drop the signatures, and emerge --sync then fails); a real machine
+        keeps resolved's default and leaves mDNS to avahi; OpenRC has
+        neither."""
+        d = "etc/systemd/resolved.conf.d/"
+        dnssec = {d + "10-backotter-dnssec.conf": "[Resolve]\nDNSSEC=no\n"}
+        mdns = {d + "10-backotter-mdns.conf": "[Resolve]\nMulticastDNS=no\n"}
+        systemd = {"guest-systemd": dnssec, "guest-sdboot": dnssec, "guest-uki": dnssec, "metal-systemd": mdns}
+        for mode in self.MODES:
+            with self.subTest(mode=mode):
+                log, files, _ = self.ok(mode)
+                self.assertEqual({k: v for k, v in files.items() if k.startswith(d)}, systemd.get(mode, {}))
+                self.assertEqual("systemd-resolved.service" in log, mode in systemd)
+
     def test_btrfs_guest(self):
         """gentoo-btrfs (GF4, D5): the A100's btrfs install as a guest, with
         installkernel[dracut] alone (compat), two kernel slots, the newest's
@@ -1005,6 +1021,31 @@ class GentooShRun(unittest.TestCase):
             self.assertIn(f'{g}) cmd=(asm $T/make-bootstrap.sh {g} "$W") ;;', ro)
             r = subprocess.run([BASH, str(TESTVM / "rebuild-one.sh"), "--inputs", g], capture_output=True, text=True)
             self.assertEqual(r.stdout.split("\n")[:2], [f"own {g}", f"own {src}"], r.stdout + r.stderr)
+
+    def test_vm_run_options(self):
+        """vm-run-options as make-bootstrap.sh writes it: 4 GiB for
+        gentoo-luks alone (bko-holt's dump needs twice a key slot's Argon2
+        memory to try the key file), none for a BIOS guest; and GuestTest2
+        reserves for the same."""
+        mb = (TESTVM / "make-bootstrap.sh").read_text()
+        m = re.search(r"^if \[\[ \$firmware != bios \]\]; then\n(?:    .*\n)*?    echo .*>vm-run-options\nfi\n", mb, re.M)
+        self.assertTrue(m, "no vm-run-options in make-bootstrap.sh")
+        self.assertEqual(mb.count(">vm-run-options"), 1)
+        plain = "--uefi --no-secure-boot\n"
+        for name, firmware, want in (("gentoo", "uefi", plain), ("gentoo-systemd", "uefi", plain),
+                                     ("gentoo-btrfs", "uefi", plain), ("gentoo-sdboot", "uefi", plain),
+                                     ("gentoo-uki", "uefi", plain), ("gentoo-ugrd", "uefi", plain),
+                                     ("chimera-uefi", "uefi", plain), ("alpine324", "bios", None),
+                                     ("gentoo-luks", "uefi", "--uefi --no-secure-boot --memory 4096\n")):
+            with self.subTest(name=name), tempfile.TemporaryDirectory(prefix="gentoo-opts-") as d:
+                r = subprocess.run([BASH, "-euo", "pipefail", "-c", f"name={name} firmware={firmware}\n" + m.group(0)],
+                                   cwd=d, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                f = Path(d, "vm-run-options")
+                self.assertEqual(f.read_text() if f.exists() else None, want)
+        spec = json.loads((TESTVM / "test2" / "guest" / "spec.json").read_text())["entries"]
+        self.assertEqual({g: e["memory"] for g, e in spec.items() if g.startswith("gentoo") and "memory" in e},
+                         {"gentoo-luks": 4096})
 
 
 class Lifecycle(unittest.TestCase):

@@ -1,8 +1,9 @@
 """The fsmeta/judge comparisons' knobs in HoltTest1's drivers (2026-12-23;
 testvm/holttest1d/README.md, "Comparison runs"): HT_SOURCE_REDUMP (ht1-lib.sh's
 ht_redump_parse and ht_redump, called by ht1.sh and ht1-bsd.sh), HT_NO_T2_ROW,
-ht1.sh's HT_KEY_FILE_FROM, HT_NEW_PASSPHRASE (KL-M's option (b)), HT_GUEST_KEY and
-HT_PROBE (R11, ~/backotter-work/r10-r11-cmp) and ht1-bsd.sh's HT_VARIANT=bootunread;
+ht1.sh's HT_KEY_FILE_FROM, HT_NEW_PASSPHRASE (KL-M's option (b)), HT_ANSWER_PROMPT,
+HT_GUEST_KEY, HT_PROBE (R11, ~/backotter-work/r10-r11-cmp) and HT_PROBE_KEY
+(probe/luks-keyslots.sh, cmp-keyslots.py: the LUKS keyslots of both sides) and ht1-bsd.sh's HT_VARIANT=bootunread;
 ht1-offline.sh's HT_NO_T2_ROW, and its refusal of the others.
 The drivers' blocks and functions run in bash with a fake ssh: no VM, no root, no host."""
 
@@ -55,6 +56,9 @@ class Cells(unittest.TestCase):
              (BSD, b"HT_KEY_FILE_FROM"), (BSD, b"bu_kf"), (LIB, b"ht_redump"), (LIB, b"REDUMP_"),
              (HT1, b"HT_GUEST_KEY"), (HT1, b"HT_PROBE"), (HT1, b"ht_probe"), (HT1, b"[[ -n $PROBE ]]"),
              (HT1, b"HT_NEW_PASSPHRASE"), (HT1, b"NEWPASS"), (HT1, b"newpass_add"), (HT1, b"rebuild-newpass"),
+             (HT1, b"HT_ANSWER_PROMPT"), (HT1, b"ANSWER"), (HT1, b"answer_load_step"), (HT1, b"rebuild-answer"),
+             (HT1, b"HT_PROBE_KEY"), (HT1, b"ht-probe-pass"),
+             (BSD, b"HT_ANSWER_PROMPT"), (OFF, b"HT_ANSWER_PROMPT"),
              (BSD, b"HT_NEW_PASSPHRASE"), (OFF, b"HT_NO_T2_ROW"), (OFF, b"HT_SOURCE_REDUMP"), (OFF, b"HT_KEY_FILE_FROM"),
              (OFF, b"HT_NEW_PASSPHRASE"), (OFF, b"HT_GUEST_KEY"), (OFF, b"HT_PROBE"))
 
@@ -203,7 +207,8 @@ class Offline(unittest.TestCase):
     settings) refuses the comparison settings it doesn't do, before anything is made."""
 
     SETTINGS = (("redump", "HT_SOURCE_REDUMP", "base=/x/bko-holt"), ("key-file-from", "HT_KEY_FILE_FROM", "boot"),
-                ("new-passphrase", "HT_NEW_PASSPHRASE", "1"), ("guest-key", "HT_GUEST_KEY", "/x/key"),
+                ("new-passphrase", "HT_NEW_PASSPHRASE", "1"), ("answer-prompt", "HT_ANSWER_PROMPT", "1"),
+                ("guest-key", "HT_GUEST_KEY", "/x/key"),
                 ("probe", "HT_PROBE", "/x/probe.sh"))
 
     def test_refused(self):
@@ -480,6 +485,166 @@ class NewPassphrase(unittest.TestCase):
         self.assertLess(call, body.index('TMO=3600 load_step 0 "$tag" "${map[@]}"'))
 
 
+# A bko-holt whose `load ... --only assemble` runs what holt/src/load/commands.rs's `ask` makes:
+# per container of ASKS ("NAME:DEV:SLOT", SLOT - for none named) a luksAddKey with the temporary
+# key, which reads a line of load's own stdin and stores it in T/keys/DEV; PLAIN names one made
+# with the temporary key alone.  EATER: a step before them that takes a line of its own.
+FAKE_LOAD = r"""#!/bin/bash
+T=%(t)s
+log() { printf '%%s\n' "$*" >> "$T/load.log"; }
+printf '%%s\n' "$*" >> "$T/argv"
+log '==== bko-holt load 0.2.6 ["load"]'; log "==== stage assemble"
+[ -z "${EATER:-}" ] || read -r _
+for c in ${PLAIN:-}; do log "cryptsetup luksFormat --batch-mode --type=luks1 --key-file=/run/bko-holt/keys/$c /dev/vdz"; done
+for c in ${ASKS:-}; do
+    IFS=: read -r name dev slot <<<"$c"
+    log "# $name: GRUB reads /boot from it: asks for the new passphrase"
+    log "cryptsetup luksFormat --batch-mode --type=luks1 --key-slot=7 --key-file=/run/bko-holt/keys/$name $dev"
+    opt=; [ "$slot" = - ] || opt="--key-slot=$slot "
+    log "cryptsetup luksAddKey --key-file=/run/bko-holt/keys/$name $opt--pbkdf-force-iterations=2000 $dev"
+    if ! IFS= read -r line; then
+        log "Nothing to read on input."
+        echo "bko-holt load: assemble: cryptsetup exit 1: Nothing to read on input." >&2; exit 5
+    fi
+    printf %%s "$line" > "$T/keys/${dev##*/}"
+done
+[ "${LOAD_RC:-0}" = 0 ] || echo "bko-holt load: assemble: mdadm said no" >&2
+exit "${LOAD_RC:-0}"
+"""
+
+
+class AnswerPrompt(unittest.TestCase):
+    """HT_ANSWER_PROMPT: load's own prompts in assemble, answered on its stdin."""
+
+    PASS = "made up words"
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory(prefix="ht1-cmp-")
+        self.addCleanup(t.cleanup)
+        self.t = Path(t.name)
+        self.r = self.t / "r"
+        for d in (self.r / "logs", self.t / "keys"):
+            d.mkdir(parents=True)
+        (self.t / "passphrase").write_text(self.PASS)
+        (self.t / "load").write_text(FAKE_LOAD % {"t": self.t})
+        (self.t / "load").chmod(0o755)
+
+    def settings(self, **env):
+        script = "set -uo pipefail; KFF=${K:-} NEWPASS=${NP:-}\n" + blocks(HT1, "answer-prompt")[0] + 'echo "[$ANSWER]"\n'
+        return bash(script, env)
+
+    def test_settings(self):
+        self.assertEqual(self.settings().stdout, "[]\n")
+        good = {"HT_ANSWER_PROMPT": "1", "K": "boot", "HT_NO_T2_ROW": "1"}
+        for change in ({}, {"K": "format"}, {"K": "mount"}, {"K": "restore"}, {"HT_THROUGH": "boot"}, {"HT_THROUGH": "close"}):
+            r = self.settings(**dict(good, **change))
+            self.assertEqual((r.stdout, r.returncode), ("[1]\n", 0), (change, r))
+        for change, said in (({"HT_ANSWER_PROMPT": "yes"}, "1 or unset"), ({"K": ""}, "not none"), ({"K": "partition"}, "not partition"),
+                             ({"K": "assemble"}, "not assemble"), ({"K": "close"}, "not close"), ({"NP": "1"}, "HT_NEW_PASSPHRASE"),
+                             ({"HT_NO_T2_ROW": ""}, "HT_NO_T2_ROW=1"), ({"HT_THROUGH": "restore"}, "HT_THROUGH=restore")):
+            r = self.settings(**dict(good, **change))
+            self.assertEqual((r.returncode, r.stdout), (2, ""), (change, r))
+            self.assertIn("HT_ANSWER_PROMPT", r.stderr, change)
+            self.assertIn(said, r.stderr, change)
+        r = bash("set -uo pipefail\n" + blocks(BSD, "answer-prompt")[0], {"HT_ANSWER_PROMPT": "1"})
+        self.assertEqual(r.returncode, 2, "ht1-bsd.sh refuses it")
+        self.assertEqual(bash("set -uo pipefail\n" + blocks(BSD, "answer-prompt")[0]).returncode, 0)
+
+    TWO = "root:/dev/vdb2:0 swap:/dev/vdb3:0"
+
+    def load(self, keys="--key-file root=/mnt/share/passphrase --key-file swap=/mnt/share/passphrase", name="assemble", **env):
+        """ht1.sh's own load_step over a fake ssh that runs the rescuer's command here, by sh."""
+        for f in ("load.log", "ssh", "argv"):
+            (self.t / f).unlink(missing_ok=True)
+        script = (STUBS + f"R={self.r} rkey=rk JPASS= HT_STARTED=ht1-started HT_PHASE=rebuild RHOLT={self.t}/load KFF_KEYS=({keys})\n"
+                  + "ht_stage() { :; }\nsleep() { :; }\n" + function(LIB, "ht_load_try") + blocks(HT1, "answer-prompt")[0]
+                  + "ANSWER=${ANS-1}\n" + function(HT1, "load_step")
+                  + 'json_is_stage() { return 1; }\n'
+                  + 'sshk() { shift; printf "%s\\n" "$1" >> ' + f"{self.t}/ssh\n"
+                  + '  case $1 in\n'
+                  + '    "cat /run/bko-holt/log/load.log") [ "${CAT_RC:-0}" = 0 ] || return "$CAT_RC"; cat ' + f"{self.t}/load.log ;;\n"
+                  + '    "cryptsetup open "*) local c=${1%%;*}; echo "LUKS header information"; '
+                  + f'cmp -s "{self.t}/keys/${{c##*/}}" {self.t}/passphrase || return 2 ;;\n'
+                  + f'    *) timeout 20 sh -c "${{1//\\/mnt\\/share\\/passphrase/{self.t}/passphrase}}" < /dev/null ;;\n  esac\n}}\n'
+                  + f'load_step 0 {name} --map vda=vdb --only {name} --commit; echo "rc=$?"\n')
+        r = bash(script, {k: str(v) for k, v in env.items()})
+        self.no_secret(r)
+        return r
+
+    def no_secret(self, r):
+        """The passphrase is in no log, output, argument or command."""
+        for f in [*(self.r / "logs").iterdir(), self.t / "load.log", self.t / "ssh", self.t / "argv"]:
+            if f.exists():
+                self.assertNotIn(self.PASS, f.read_text(), f.name)
+        self.assertNotIn(self.PASS, r.stdout + r.stderr)
+
+    def test_two_containers(self):
+        r = self.load(ASKS=self.TWO)
+        self.assertEqual(r.stderr, "")
+        self.assertEqual(r.stdout.splitlines(), [
+            "PASS load assemble (exit 0)",
+            "note: HT_ANSWER_PROMPT: assemble asked for /dev/vdb2's new passphrase beside its temporary key, and has the share's in keyslot 0",
+            "note: HT_ANSWER_PROMPT: assemble asked for /dev/vdb3's new passphrase beside its temporary key, and has the share's in keyslot 0",
+            "rc=0"])
+        for dev in ("vdb2", "vdb3"):
+            self.assertEqual((self.t / "keys" / dev).read_text(), self.PASS)
+            self.assertIn(f"+ cryptsetup open --test-passphrase --key-slot=0 --key-file=/mnt/share/passphrase /dev/{dev}\nLUKS header",
+                          (self.r / "logs/rebuild-answer.txt").read_text())
+        self.assertEqual((self.t / "argv").read_text(), "load /mnt/share/layout.json --map vda=vdb --only assemble --commit\n")
+
+    def test_no_slot_named(self):
+        r = self.load(ASKS="root:/dev/vdb2:-", PLAIN="swap")
+        self.assertIn("beside its temporary key, and has the share's\n", r.stdout)
+        self.assertIn("note: HT_ANSWER_PROMPT: swap: assemble asked for no passphrase beside a temporary key\nrc=0\n", r.stdout)
+        self.assertIn("cryptsetup open --test-passphrase --key-file=/mnt/share/passphrase /dev/vdb2;", (self.t / "ssh").read_text())
+
+    def test_no_prompt(self):
+        r = self.load(PLAIN="root swap")
+        self.assertIn("HARNESS HT_ANSWER_PROMPT: assemble asked for no passphrase beside a temporary key, so the run tests nothing", r.stdout)
+        self.assertIn("rc=1\n", r.stdout)
+
+    def test_an_earlier_calls_prompt_does_not_count(self):
+        # (load.log goes on over load's calls: only the last one's prompts are assemble's.)
+        script = (self.t / "load").read_text().replace("log '==== bko-holt", "log 'cryptsetup luksAddKey --key-file=/run/bko-holt/keys/root /dev/vdb2'\nlog '==== bko-holt")
+        (self.t / "load").write_text(script)
+        self.assertIn("HARNESS HT_ANSWER_PROMPT: assemble asked for no passphrase", self.load(PLAIN="root").stdout)
+
+    def test_unanswered(self):
+        # Five prompts, four lines: the fifth finds the end of its input, and nothing waits.
+        r = self.load(ASKS=" ".join(f"c{i}:/dev/vdb{i}:0" for i in range(2, 7)))
+        self.assertIn("HARNESS HT_ANSWER_PROMPT: load assemble: exit 5, a prompt left unanswered (logs/rebuild-assemble.err)", r.stdout)
+        self.assertIn("rc=1\n", r.stdout)
+        self.assertNotIn("PASS", r.stdout)
+
+    def test_answered_with_something_else(self):
+        (self.t / "load").write_text((self.t / "load").read_text().replace('printf %s "$line"', "printf %s other"))
+        r = self.load(ASKS=self.TWO)
+        self.assertIn("HARNESS HT_ANSWER_PROMPT: assemble asked for /dev/vdb2's new passphrase, and the share's doesn't open it by keyslot 0", r.stdout)
+        self.assertIn("rc=1\n", r.stdout)
+
+    def test_a_step_that_reads_a_line(self):
+        # (Every line is the passphrase, two a container: a step that took one leaves enough.)
+        self.assertIn("rc=0\n", self.load(ASKS=self.TWO, EATER="1").stdout)
+
+    def test_other_failures(self):
+        r = self.load(ASKS=self.TWO, LOAD_RC="6")
+        self.assertIn("FAIL load assemble: exit 6, want 0: bko-holt load: assemble: mdadm said no", r.stdout)
+        self.assertNotIn("HARNESS", r.stdout)
+        r = self.load(ASKS=self.TWO, CAT_RC="255")
+        self.assertIn("HARNESS HT_ANSWER_PROMPT: the rescuer's load.log couldn't be read after assemble", r.stdout)
+
+    def test_only_assemble_and_only_when_set(self):
+        for kw in ({"name": "format"}, {"ANS": ""}):
+            r = self.load(ASKS=self.TWO, **kw)
+            self.assertNotIn("HT_ANSWER_PROMPT", r.stdout, kw)
+            self.assertNotIn("passphrase", (self.t / "ssh").read_text(), kw)
+
+    def test_where_it_is(self):
+        text = HT1.read_text()
+        self.assertEqual(len(blocks(HT1, "answer-prompt")), 3)
+        self.assertLess(text.index("    NEWPASS=1\n"), text.index("# HT_ANSWER_PROMPT=1 (README"), "it reads KFF and NEWPASS")
+
+
 def bsd_dump(boot_code, name="vtbd0p1", disk="vtbd0", more=()):
     parts = [{"name": name, "number": 1, "type": FREEBSD_BOOT, "size_bytes": 524288}]
     if boot_code is not None:
@@ -748,6 +913,34 @@ class Probe(unittest.TestCase):
         self.assertIn("exit scp, 0 lines", out.stdout)
         self.assertNotIn("ssh", (self.r / "calls").read_text())
 
+    def test_the_key(self):
+        (self.t / "pass").write_text("made up words\n")
+        env = {"HT_PROBE": str(self.t / "probe.sh"), "HT_NO_T2_ROW": "1", "HT_PROBE_KEY": "1"}
+        self.assertEqual(self.settings(**env).returncode, 0)
+        for change, said in (({"HT_PROBE_KEY": "yes"}, "1 or unset"), ({"HT_PROBE": ""}, "goes with HT_PROBE")):
+            r = self.settings(**dict(env, **change))
+            self.assertEqual(r.returncode, 2, change)
+            self.assertIn(said, r.stderr)
+        g = self.t / "guest-pass"
+        script = (STUBS + f"R={self.r} gpass={self.t}/pass\n" + blocks(HT1, "probe")[0] + "scpk() { :; }\n"
+                  + 'sshk() { echo "$2" >> "$R/calls"; case $2 in\n'
+                  + f'  *"cat > /run/ht-probe-pass") [ "${{PUT_RC:-0}}" = 0 ] || return 255; cat > {g} ;;\n'
+                  + f'  "rm -f /run/ht-probe-pass") rm -f {g} ;;\n'
+                  + f'  *) wc -c < {g}; return "${{PROBE_RC:-0}}" ;;\n  esac; }}\nht_probe src gk; echo rc=$?\n')
+        put, probe, rm = ("umask 077; cat > /run/ht-probe-pass", "sh /run/ht-probe; r=$?; rm -f /run/ht-probe; exit $r",
+                          "rm -f /run/ht-probe-pass")
+        for rc in ("0", "124"):   # (a probe that ran out of time too)
+            r = bash(script, dict(env, PROBE_RC=rc))
+            self.assertIn(f"exit {rc}, 1 lines", r.stdout)
+            self.assertEqual((self.r / "calls").read_text().splitlines(), [put, probe, rm])
+            self.assertEqual((self.r / "logs/probe-src.txt").read_text().strip(), "13", "typed: no final newline")
+            self.assertFalse(g.exists())
+            for f in (self.r / "logs").iterdir():
+                self.assertNotIn("made up words", f.read_text(), f.name)
+            (self.r / "calls").unlink()
+        self.assertIn("exit key, 0 lines", bash(script, dict(env, PUT_RC="1")).stdout)
+        self.assertEqual((self.r / "calls").read_text().splitlines(), [put, rm], "no probe without its key")
+
     def test_none_without_it(self):
         r = bash(STUBS + f"R={self.r}\n" + blocks(HT1, "probe")[0] + "sshk() { echo called; }\nscpk() { echo called; }\nht_probe src gk; echo rc=$?\n")
         self.assertEqual(r.stdout, "rc=0\n")
@@ -764,6 +957,200 @@ class Probe(unittest.TestCase):
         self.assertLess(ver.index('bootstate "$gkey" > "$R/logs/restored-bootstate.txt"'), at)
         self.assertLess(at, ver.index('> "$R/dumps/dst.json" 2> "$R/logs/restored-dump.err"'))
         self.assertEqual(len(blocks(HT1, "probe")), 4)
+
+
+# A cryptsetup over container files of JSON: {"uuid", "version", "slots": {N: [KEY, COST...]}}.
+FAKE_CRYPTSETUP = r"""#!/usr/bin/env python3
+import json, sys
+cmd, args = sys.argv[1], sys.argv[2:]
+try:
+    c = json.load(open(args[-1]))
+except (OSError, ValueError):
+    sys.exit(1)
+opts = dict(a[2:].split("=", 1) for a in args if a.startswith("--") and "=" in a)
+if cmd == "luksUUID":
+    print(c["uuid"])
+elif cmd == "luksDump" and c["version"] == 1:
+    print("LUKS header information for x\n\nVersion:       \t1\nHash spec:     \tsha256\nMK digest:     \taa bb \nMK iterations: \t1000\n")
+    for n in range(8):
+        s = c["slots"].get(str(n))
+        print(f"Key Slot {n}: ENABLED\n\tIterations:         \t{s[1]}\n\tSalt:  \tSECRETSALT\n\tAF stripes:            \t4000" if s else f"Key Slot {n}: DISABLED")
+elif cmd == "luksDump":
+    print("LUKS header information\nVersion:       \t2\n\nData segments:\n  0: crypt\n\tsector: 512 [bytes]\n\nKeyslots:")
+    for n, s in c["slots"].items():
+        print(f"  {n}: luks2\n\tKey:        512 bits\n\tPBKDF:      {s[1]}")
+        print(f"\tHash:       sha256\n\tIterations: {s[2]}" if s[1] == "pbkdf2" else f"\tTime cost:  {s[2]}\n\tMemory:     {s[3]}\n\tThreads:    {s[4]}")
+        print("\tSalt:       SECRETSALT\n\tAF hash:    sha256\n\tDigest ID:  0")
+    print("Tokens:\nDigests:\n  0: pbkdf2\n\tHash:       sha256\n\tIterations: 1000")
+elif cmd == "open":
+    assert "--test-passphrase" in args
+    key = open(opts["key-file"]).read()[int(opts.get("keyfile-offset", 0)):]
+    key = key[:int(opts.get("keyfile-size", len(key)))]
+    if c.get("broken"):
+        print("Device is busy.", file=sys.stderr); sys.exit(5)
+    s = c["slots"].get(opts["key-slot"])
+    sys.exit(1 if s is None else 0 if s[0] == key else 2)
+elif cmd != "isLuks":
+    sys.exit(99)
+"""
+CMPSLOTS = HOLT / "cmp-keyslots.py"
+
+
+class KeySlots(unittest.TestCase):
+    """probe/luks-keyslots.sh, by sh over a made-up root, and cmp-keyslots.py on its two records."""
+
+    U2, U3 = "8c1c30fd-0000-4000-8000-000000000002", "d7c7efae-0000-4000-8000-000000000003"
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory(prefix="ht1-cmp-")
+        self.addCleanup(t.cleanup)
+        self.t = Path(t.name)
+        (self.t / "bin").mkdir()
+        (self.t / "bin/cryptsetup").write_text(FAKE_CRYPTSETUP)
+        (self.t / "bin/cryptsetup").chmod(0o755)
+        (self.t / "run/logs").mkdir(parents=True)
+
+    def side(self, who, containers, files=(), crypttab="", passphrase="words", etc=()):
+        """One system's record: CONTAINERS {device: JSON}, FILES {path: text}."""
+        root = self.t / who
+        for d in ("run", "etc", "proc", "dev", "sys/class/block/loop0", "sys/class/block/sda"):
+            (root / d).mkdir(parents=True, exist_ok=True)
+        for dev, c in containers.items():
+            (root / "sys/class/block" / dev / "holders/dm-0/dm").mkdir(parents=True)
+            (root / "sys/class/block" / dev / "holders/dm-0/dm/name").write_text(f"luks-{dev}\n")
+            (root / "dev" / dev).write_text(json.dumps(c))
+        for path, text in dict(files, **dict(etc)).items():
+            (root / path.lstrip("/")).parent.mkdir(parents=True, exist_ok=True)
+            (root / path.lstrip("/")).write_text(text)
+        (root / "etc/crypttab").write_text(crypttab)
+        if passphrase is not None:
+            (root / "run/ht-probe-pass").write_text(passphrase)
+        r = subprocess.run(["sh", str(HOLT / "probe/luks-keyslots.sh")], capture_output=True, text=True,
+                           env={"PATH": f"{self.t}/bin:{os.environ['PATH']}", "KEYSLOTS_ROOT": str(root)})
+        (self.t / f"run/logs/probe-{who}.txt").write_text(r.stdout)
+        self.assertEqual([p.name for p in (root / "run").iterdir()], ["ht-probe-pass"] if passphrase is not None else [])
+        for secret in ("words", "KEYBYTES", "SECRETSALT", "aa bb"):
+            self.assertNotIn(secret, r.stdout + r.stderr)
+        return r
+
+    def cmp(self):
+        return subprocess.run([sys.executable, str(CMPSLOTS), str(self.t / "run")], capture_output=True, text=True)
+
+    KEY = {"/crypto_keyfile.bin": "KEYBYTES"}
+
+    def lite(self, *slots, uuid=None):
+        return {"uuid": uuid or self.U2, "version": 1, "slots": dict(slots)}
+
+    P, K, TMP = ("0", ["words", 4301850]), ("1", ["KEYBYTES", 5753502]), ("7", ["random", 4301850])
+
+    def two(self, *slots):
+        return {"nvme0n1p2": self.lite(*slots), "nvme0n1p3": self.lite(*slots, uuid=self.U3)}
+
+    def test_the_record(self):
+        r = self.side("src", self.two(self.P, self.K), self.KEY, f"luks-x UUID={self.U2} none luks\n")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        want = []
+        for u, d in ((self.U2, "nvme0n1p2"), (self.U3, "nvme0n1p3")):
+            want += [f"LUKS\t{u}\t/dev/{d}\t1\tluks-{d}", f"SLOT\t{u}\t0\tpbkdf2 sha256 iterations=4301850",
+                     f"SLOT\t{u}\t1\tpbkdf2 sha256 iterations=5753502", f"KEY\t{u}\tpassphrase\t0", f"KEY\t{u}\t/crypto_keyfile.bin\t1"]
+        self.assertEqual(r.stdout.splitlines(), [*want, "END PROBE"])
+
+    def test_luks2_and_the_keys(self):
+        c = {"uuid": self.U2, "version": 2, "slots": {"0": ["words", "argon2id", 4, 1048576, 4], "3": ["YB", "pbkdf2", 1000],
+                                                      "4": ["words", "pbkdf2", 9]}}
+        r = self.side("src", {"vda2": c}, {"/etc/k one": "x", "/etc/keys/a.key": "KEYBYTES", "/etc/cryptsetup-keys.d/r.key": "z"},
+                      "# a comment\nroot UUID=x /etc/keys/a.key luks,keyfile-offset=2,keyfile-size=2\nd UUID=y /dev/disk/k luks\ne UUID=z /gone luks\n",
+                      etc={"/etc/cryptsetup-initramfs/conf-hook": 'KEYFILE_PATTERN="/etc/keys/*.key:/nothing"\n',
+                           "/etc/mkinitcpio.conf": "FILES=(/hook.bin)\n", "/hook.bin": "h",
+                           "/etc/dracut.conf.d/k.conf": 'install_items+=" /dracut.bin "\n', "/dracut.bin": "d",
+                           "/proc/cmdline": f"quiet rd.luks.key={self.U2}=/line.bin:UUID=1\n", "/line.bin": "l"})
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertIn("\t0\targon2id time=4 memory=1048576 threads=4\n", r.stdout)
+        self.assertIn("\t3\tpbkdf2 sha256 iterations=1000\n", r.stdout)
+        keys = [line.split("\t")[2:] for line in r.stdout.splitlines() if line.startswith("KEY")]
+        self.assertEqual(keys, [["passphrase", "0,4"], ["/etc/keys/a.key from 2 size 2", "3"], ["/gone", "missing"],
+                                ["/etc/cryptsetup-keys.d/r.key", "none"], ["/etc/keys/a.key", "none"], ["/hook.bin", "none"],
+                                ["/dracut.bin", "none"], ["/line.bin", "none"]])
+
+    def test_the_same(self):
+        for who in ("src", "dst"):
+            self.side(who, self.two(self.P, self.K), self.KEY)
+        r = self.cmp()
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r)
+        self.assertIn("  source   (/dev/nvme0n1p3, open as luks-nvme0n1p3): active keyslots 0, 1\n"
+                      "    0: pbkdf2 sha256 iterations=4301850; opened by passphrase\n"
+                      "    1: pbkdf2 sha256 iterations=5753502; opened by /crypto_keyfile.bin\n", r.stdout)
+        self.assertTrue(r.stdout.endswith("RESULT: the same keyslots, costs and keys\n"))
+
+    def test_a_lost_key(self):
+        self.side("src", self.two(self.P, self.K), self.KEY)
+        c = self.two(self.P, self.K)
+        del c["nvme0n1p3"]["slots"]["0"]
+        self.side("dst", c, self.KEY)
+        r = self.cmp()
+        self.assertEqual(r.returncode, 3, r)
+        self.assertEqual(r.stdout.count("LOST:"), 1)
+        self.assertLess(r.stdout.index(self.U3), r.stdout.index("  LOST: passphrase opened keyslot 0 in the source and opens none now\n"))
+        self.assertIn("  DIFFERS: keyslot numbers: 0, 1 -> 1\n", r.stdout)
+        self.assertIn("RESULT: 1 LOST", r.stdout)
+
+    def test_a_lost_key_file_and_container(self):
+        self.side("src", self.two(self.P, self.K), self.KEY)
+        self.side("dst", {"vda2": self.lite(self.P, self.K)})
+        r = self.cmp()
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("LOST: /crypto_keyfile.bin opened keyslot 1 in the source and opens none now (no such file in the restored system)", r.stdout)
+        self.assertIn("LOST: no such container in the restored system", r.stdout)
+
+    def test_other_differences(self):
+        self.side("src", {"vda2": self.lite(self.P, self.K)}, self.KEY)
+        self.side("dst", {"vda2": self.lite(("1", ["words", 4301850]), ("2", ["KEYBYTES", 9]), self.TMP)}, self.KEY)
+        r = self.cmp()
+        self.assertEqual(r.returncode, 1, r)
+        for said in ("keyslot numbers: 0, 1 -> 1, 2, 7", "passphrase: opened keyslot 0, opens 1 now", "/crypto_keyfile.bin: opened keyslot 1, opens 2 now",
+                     "keyslot 1's cost: pbkdf2 sha256 iterations=5753502 -> pbkdf2 sha256 iterations=4301850",
+                     "the restored keyslot 7 is opened by no key tried (load's temporary key, left?)"):
+            self.assertIn(f"  DIFFERS: {said}\n", r.stdout)
+        self.assertNotIn("LOST", r.stdout)
+
+    def test_one_of_a_keys_two_slots_gone(self):
+        self.side("src", {"vda2": self.lite(self.P, ("2", ["words", 5]))})
+        self.side("dst", {"vda2": self.lite(self.P)})
+        r = self.cmp()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("  DIFFERS: passphrase: opened keyslot 0, 2, opens 0 now\n", r.stdout)
+
+    def test_what_cannot_be_compared(self):
+        good = {"vda2": self.lite(self.P, self.K)}
+        self.side("src", good, self.KEY)
+        self.assertEqual(self.cmp().returncode, 2, "no probe-dst.txt")
+        dst = self.t / "run/logs/probe-dst.txt"
+        src = (self.t / "run/logs/probe-src.txt").read_text()
+        for text, said in ((src.replace("END PROBE\n", ""), "no END PROBE line"), ("", "no END PROBE line"), ("END PROBE\n", "no LUKS container"),
+                           (src.replace("SLOT", "SLAT"), "isn't the probe's"),
+                           (src.replace("passphrase\t0", "passphrase\tmissing"), "tried on one side only")):
+            dst.write_text(text)
+            r = self.cmp()
+            self.assertEqual((r.returncode, "RESULT" in r.stdout), (2, False), (said, r))
+            self.assertIn(said, r.stderr)
+        r = self.side("dst", {"vda2": dict(good["vda2"], broken=True)}, self.KEY)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"ERR\t{self.U2}\tpassphrase\tkeyslot 0: exit 5: Device is busy.\n", r.stdout)
+        r = self.cmp()
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("exit 5", r.stderr)
+
+    def test_no_key_opened_the_source(self):
+        for who in ("src", "dst"):
+            self.side(who, {"vda2": self.lite(self.TMP)}, passphrase=None)
+        r = self.cmp()
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("NOTE: the passphrase was tried on neither side", r.stdout)
+        self.assertIn("no key tried opened a container of the source", r.stderr)
+
+    def test_no_container(self):
+        r = self.side("src", {})
+        self.assertEqual((r.stdout, r.returncode), ("END PROBE\n", 3))
 
 
 if __name__ == "__main__":

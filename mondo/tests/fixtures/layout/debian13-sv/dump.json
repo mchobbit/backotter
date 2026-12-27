@@ -3,9 +3,10 @@
   "schema": 1,
   "tool": {
     "name": "bko-holt",
-    "version": "0.2.6"
+    "version": "0.2.6",
+    "features": ["whole_disk_content"]
   },
-  "generated": "2026-12-24T19:23:32Z",
+  "generated": "2026-12-26T23:02:17Z",
   "privileged": true,
   "host": {
     "hostname": "deb13",
@@ -68,7 +69,7 @@
         "read_only": false,
         "discard": true,
         "links": [
-          "/dev/disk/by-diskseq/9",
+          "/dev/disk/by-diskseq/10",
           "/dev/disk/by-path/pci-0000:00:04.0",
           "/dev/disk/by-path/virtio-pci-0000:00:04.0"
         ],
@@ -77,7 +78,7 @@
         "partition_table": {
           "type": "dos",
           "sector_size": 512,
-          "disk_signature": "be0742cf",
+          "disk_signature": "4eafd19f",
           "problems": []
         },
         "partitions": [
@@ -95,23 +96,23 @@
             "bootable": true,
             "logical": false,
             "extended": false,
-            "uuid": "be0742cf-01",
+            "uuid": "4eafd19f-01",
             "matches_kernel": true,
             "links": [
-              "/dev/disk/by-diskseq/9-part1",
-              "/dev/disk/by-partuuid/be0742cf-01",
+              "/dev/disk/by-diskseq/10-part1",
+              "/dev/disk/by-partuuid/4eafd19f-01",
               "/dev/disk/by-path/pci-0000:00:04.0-part/by-partnum/1",
-              "/dev/disk/by-path/pci-0000:00:04.0-part/by-partuuid/be0742cf-01",
-              "/dev/disk/by-path/pci-0000:00:04.0-part/by-uuid/52191ea8-a42d-4c0e-9697-5ecc291d564c",
+              "/dev/disk/by-path/pci-0000:00:04.0-part/by-partuuid/4eafd19f-01",
+              "/dev/disk/by-path/pci-0000:00:04.0-part/by-uuid/f2ab57c8-372d-4164-b9aa-04cc8977618d",
               "/dev/disk/by-path/pci-0000:00:04.0-part1",
               "/dev/disk/by-path/virtio-pci-0000:00:04.0-part1",
-              "/dev/disk/by-uuid/52191ea8-a42d-4c0e-9697-5ecc291d564c"
+              "/dev/disk/by-uuid/f2ab57c8-372d-4164-b9aa-04cc8977618d"
             ],
             "holders": [],
             "content": {
               "type": "ext4",
               "usage": "filesystem",
-              "uuid": "52191ea8-a42d-4c0e-9697-5ecc291d564c",
+              "uuid": "f2ab57c8-372d-4164-b9aa-04cc8977618d",
               "label": null,
               "version": "1.0",
               "block_size": 4096,
@@ -152,8 +153,8 @@
               "creator_os": "Linux",
               "reserved_gdt_blocks": 121,
               "default_hash": "half_md4",
-              "hash_seed": "02b3e356-7f38-4f7b-a600-5ebe04a76120",
-              "mkfs_time": 1798139962,
+              "hash_seed": "a5f7dcf4-7208-41d3-9d89-814c990ea09e",
+              "mkfs_time": 1798325924,
               "last_mounted_on": "/boot",
               "flex_bg_size": 16,
               "descriptor_size": 64,
@@ -177,23 +178,23 @@
             "bootable": false,
             "logical": false,
             "extended": false,
-            "uuid": "be0742cf-02",
+            "uuid": "4eafd19f-02",
             "matches_kernel": true,
             "links": [
-              "/dev/disk/by-diskseq/9-part2",
-              "/dev/disk/by-partuuid/be0742cf-02",
+              "/dev/disk/by-diskseq/10-part2",
+              "/dev/disk/by-partuuid/4eafd19f-02",
               "/dev/disk/by-path/pci-0000:00:04.0-part/by-partnum/2",
-              "/dev/disk/by-path/pci-0000:00:04.0-part/by-partuuid/be0742cf-02",
-              "/dev/disk/by-path/pci-0000:00:04.0-part/by-uuid/ca17f644-9462-4e88-8836-ccc4ac82a87b",
+              "/dev/disk/by-path/pci-0000:00:04.0-part/by-partuuid/4eafd19f-02",
+              "/dev/disk/by-path/pci-0000:00:04.0-part/by-uuid/5fd7300d-fbbf-431f-a5b4-faab92f9948a",
               "/dev/disk/by-path/pci-0000:00:04.0-part2",
               "/dev/disk/by-path/virtio-pci-0000:00:04.0-part2",
-              "/dev/disk/by-uuid/ca17f644-9462-4e88-8836-ccc4ac82a87b"
+              "/dev/disk/by-uuid/5fd7300d-fbbf-431f-a5b4-faab92f9948a"
             ],
             "holders": [],
             "content": {
               "type": "swap",
               "usage": "other",
-              "uuid": "ca17f644-9462-4e88-8836-ccc4ac82a87b",
+              "uuid": "5fd7300d-fbbf-431f-a5b4-faab92f9948a",
               "label": null,
               "version": "1",
               "page_size": 4096,
@@ -217,27 +218,27 @@
             "bootable": false,
             "logical": false,
             "extended": false,
-            "uuid": "be0742cf-03",
+            "uuid": "4eafd19f-03",
             "matches_kernel": true,
             "links": [
-              "/dev/disk/by-diskseq/9-part3",
-              "/dev/disk/by-partuuid/be0742cf-03",
+              "/dev/disk/by-diskseq/10-part3",
+              "/dev/disk/by-partuuid/4eafd19f-03",
               "/dev/disk/by-path/pci-0000:00:04.0-part/by-partnum/3",
-              "/dev/disk/by-path/pci-0000:00:04.0-part/by-partuuid/be0742cf-03",
-              "/dev/disk/by-path/pci-0000:00:04.0-part/by-uuid/58383e4d-2c6b-4a43-868c-b9f6a7bf18c9",
+              "/dev/disk/by-path/pci-0000:00:04.0-part/by-partuuid/4eafd19f-03",
+              "/dev/disk/by-path/pci-0000:00:04.0-part/by-uuid/77ba1ee1-eefe-46a5-a3e2-5ff99c03f796",
               "/dev/disk/by-path/pci-0000:00:04.0-part3",
               "/dev/disk/by-path/virtio-pci-0000:00:04.0-part3",
-              "/dev/disk/by-uuid/58383e4d-2c6b-4a43-868c-b9f6a7bf18c9"
+              "/dev/disk/by-uuid/77ba1ee1-eefe-46a5-a3e2-5ff99c03f796"
             ],
             "holders": [],
             "content": {
               "type": "btrfs",
               "usage": "filesystem",
-              "uuid": "58383e4d-2c6b-4a43-868c-b9f6a7bf18c9",
+              "uuid": "77ba1ee1-eefe-46a5-a3e2-5ff99c03f796",
               "label": null,
               "version": null,
               "total_bytes": 14106492928,
-              "bytes_used": 1082896384,
+              "bytes_used": 1083203584,
               "num_devices": 1,
               "sector_size": 4096,
               "node_size": 16384,
@@ -256,7 +257,7 @@
               "compat_ro_features": ["free_space_tree", "free_space_tree_valid"],
               "device": {
                 "devid": 1,
-                "uuid": "9fcd8dd5-20d5-43fa-8d75-e531f303690c",
+                "uuid": "b5ab815f-6ff1-4bea-83bf-af4015e77b7d",
                 "total_bytes": 14106492928,
                 "bytes_used": 3783262208
               }
@@ -299,11 +300,11 @@
         "read_only": false,
         "discard": true,
         "links": [
-          "/dev/disk/by-diskseq/10",
+          "/dev/disk/by-diskseq/11",
           "/dev/disk/by-label/mondo-work",
           "/dev/disk/by-path/pci-0000:00:05.0",
           "/dev/disk/by-path/virtio-pci-0000:00:05.0",
-          "/dev/disk/by-uuid/333b63e1-24a8-4367-80a7-fe5ab6bd4e75"
+          "/dev/disk/by-uuid/432257ae-129e-457a-903e-217238cc7185"
         ],
         "holders": [],
         "slaves": [],
@@ -316,13 +317,13 @@
         "content": {
           "type": "ext4",
           "usage": "filesystem",
-          "uuid": "333b63e1-24a8-4367-80a7-fe5ab6bd4e75",
+          "uuid": "432257ae-129e-457a-903e-217238cc7185",
           "label": "mondo-work",
           "version": "1.0",
           "block_size": 4096,
           "blocks": 8388608,
           "size_bytes": 34359738368,
-          "free_blocks": 8164118,
+          "free_blocks": 8163069,
           "reserved_blocks": 0,
           "inodes": 2097152,
           "free_inodes": 2093144,
@@ -357,8 +358,8 @@
           "creator_os": "Linux",
           "reserved_gdt_blocks": 1024,
           "default_hash": "half_md4",
-          "hash_seed": "2f727a90-a5ab-42e3-875f-f1718783e8b5",
-          "mkfs_time": 1798140018,
+          "hash_seed": "78d5cf44-3c53-4617-abca-fa1e63d3ea1c",
+          "mkfs_time": 1798325974,
           "last_mounted_on": "/mnt/work",
           "flex_bg_size": 16,
           "descriptor_size": 64,
@@ -428,7 +429,7 @@
     },
     "btrfs": [
       {
-        "uuid": "58383e4d-2c6b-4a43-868c-b9f6a7bf18c9",
+        "uuid": "77ba1ee1-eefe-46a5-a3e2-5ff99c03f796",
         "label": null,
         "devices": ["vda3"],
         "mounted": true,
@@ -466,11 +467,17 @@
             "parent": 5,
             "top_level": 5,
             "parent_uuid": null,
-            "uuid": "9035f1d4-92f6-6b4e-9997-d587b7b53e22",
+            "uuid": "d21d2680-c042-b348-9e90-de172bb01d55",
             "path": "<FS_TREE>/@rootfs",
             "readonly": false,
             "properties": {
               "ro": "false"
+            },
+            "space": {
+              "live": true,
+              "seen": true,
+              "full_bytes": 1537863680,
+              "full_disk_bytes": 1016477288
             }
           },
           {
@@ -479,11 +486,17 @@
             "parent": 5,
             "top_level": 5,
             "parent_uuid": null,
-            "uuid": "b7197a1d-bcf0-1b4a-9167-1de8514031e6",
+            "uuid": "5aa4ab5d-8c94-8b4e-ad35-194f4f5da02e",
             "path": "<FS_TREE>/@home",
             "readonly": false,
             "properties": {
               "ro": "false"
+            },
+            "space": {
+              "live": true,
+              "seen": true,
+              "full_bytes": 0,
+              "full_disk_bytes": 0
             }
           },
           {
@@ -492,11 +505,17 @@
             "parent": 5,
             "top_level": 5,
             "parent_uuid": null,
-            "uuid": "7941609e-0dd1-d941-90ab-44879820508b",
+            "uuid": "da0ab9d8-9d61-884d-821d-77c482f88072",
             "path": "<FS_TREE>/@byhand",
             "readonly": false,
             "properties": {
               "ro": "false"
+            },
+            "space": {
+              "live": true,
+              "seen": true,
+              "full_bytes": 0,
+              "full_disk_bytes": 0
             }
           },
           {
@@ -505,10 +524,20 @@
             "parent": 5,
             "top_level": 5,
             "parent_uuid": null,
-            "uuid": "9ea26d21-0f41-0c42-bebc-db29aef62457",
+            "uuid": "511465b7-1a27-4d46-84f1-211334ee2088",
             "path": "<FS_TREE>/@old",
             "readonly": false,
-            "properties": null
+            "properties": null,
+            "space": {
+              "live": false,
+              "seen": false,
+              "full_bytes": 0,
+              "full_disk_bytes": 0,
+              "adds_bytes": 0,
+              "adds_disk_bytes": 0,
+              "adds_most_bytes": 0,
+              "adds_most_disk_bytes": 0
+            }
           },
           {
             "id": 260,
@@ -516,11 +545,17 @@
             "parent": 256,
             "top_level": 256,
             "parent_uuid": null,
-            "uuid": "2cc2c11a-f104-6447-8d2c-db7ed975fced",
+            "uuid": "735d0ffc-3ea6-c342-b836-2bfb91726c07",
             "path": "@rootfs/srv/nested",
             "readonly": false,
             "properties": {
               "ro": "false"
+            },
+            "space": {
+              "live": true,
+              "seen": true,
+              "full_bytes": 0,
+              "full_disk_bytes": 0
             }
           },
           {
@@ -529,11 +564,17 @@
             "parent": 256,
             "top_level": 256,
             "parent_uuid": null,
-            "uuid": "1b6366db-043f-8e40-a112-00bf66f02422",
+            "uuid": "36cd24db-40ac-2349-be1c-2d621d79bd29",
             "path": "@rootfs/.snapshots",
             "readonly": false,
             "properties": {
               "ro": "false"
+            },
+            "space": {
+              "live": true,
+              "seen": true,
+              "full_bytes": 0,
+              "full_disk_bytes": 0
             }
           },
           {
@@ -541,12 +582,22 @@
             "gen": 16,
             "parent": 261,
             "top_level": 261,
-            "parent_uuid": "9035f1d4-92f6-6b4e-9997-d587b7b53e22",
-            "uuid": "51245f68-66fb-ce4e-9a14-abb47b0ceafa",
+            "parent_uuid": "d21d2680-c042-b348-9e90-de172bb01d55",
+            "uuid": "279432b1-6f56-6e49-8fea-500d910963f1",
             "path": "<FS_TREE>/@rootfs/.snapshots/1/snapshot",
             "readonly": true,
             "properties": {
               "ro": "true"
+            },
+            "space": {
+              "live": false,
+              "seen": true,
+              "full_bytes": 822870016,
+              "full_disk_bytes": 466788352,
+              "adds_bytes": 7032832,
+              "adds_disk_bytes": 1695744,
+              "adds_most_bytes": 12668928,
+              "adds_most_disk_bytes": 2293760
             }
           }
         ],
@@ -558,7 +609,16 @@
         },
         "top_level": null,
         "quota_enabled": false,
-        "qgroups": null
+        "qgroups": null,
+        "space": {
+          "live_bytes": 1537863680,
+          "live_disk_bytes": 1016477288,
+          "live_sure_bytes": 1233671343,
+          "live_compressed": true,
+          "secs": 0,
+          "why": null,
+          "metadata_bytes": 64143360
+        }
       }
     ],
     "xfs_external_logs": [],
@@ -573,8 +633,8 @@
         "options": "rw,relatime",
         "super_options": "rw,compress=zstd:1,discard=async,space_cache=v2,subvolid=256,subvol=/@rootfs",
         "size_bytes": 14106492928,
-        "used_bytes": 1152970752,
-        "available_bytes": 12533207040
+        "used_bytes": 1153130496,
+        "available_bytes": 12532752384
       },
       {
         "target": "/home",
@@ -586,8 +646,8 @@
         "options": "rw,relatime",
         "super_options": "rw,compress=zstd:1,discard=async,space_cache=v2,subvolid=257,subvol=/@home",
         "size_bytes": 14106492928,
-        "used_bytes": 1152970752,
-        "available_bytes": 12533207040
+        "used_bytes": 1153130496,
+        "available_bytes": 12532752384
       },
       {
         "target": "/boot",
@@ -612,8 +672,8 @@
         "options": "rw,relatime",
         "super_options": "rw,discard",
         "size_bytes": 33501757440,
-        "used_bytes": 61530112,
-        "available_bytes": 33423450112
+        "used_bytes": 65826816,
+        "available_bytes": 33419153408
       },
       {
         "target": "/srv/byhand",
@@ -625,8 +685,8 @@
         "options": "rw,relatime",
         "super_options": "rw,compress=zstd:1,discard=async,space_cache=v2,subvolid=258,subvol=/@byhand",
         "size_bytes": 14106492928,
-        "used_bytes": 1152970752,
-        "available_bytes": 12533207040
+        "used_bytes": 1153130496,
+        "available_bytes": 12532752384
       }
     ],
     "physical_root": "/",
@@ -684,7 +744,7 @@
     ],
     "fstab": [
       {
-        "spec": "UUID=58383e4d-2c6b-4a43-868c-b9f6a7bf18c9",
+        "spec": "UUID=77ba1ee1-eefe-46a5-a3e2-5ff99c03f796",
         "file": "/",
         "type": "btrfs",
         "options": "defaults,compress=zstd:1,subvol=@rootfs",
@@ -693,7 +753,7 @@
         "resolves_to": "vda3"
       },
       {
-        "spec": "UUID=52191ea8-a42d-4c0e-9697-5ecc291d564c",
+        "spec": "UUID=f2ab57c8-372d-4164-b9aa-04cc8977618d",
         "file": "/boot",
         "type": "ext4",
         "options": "defaults",
@@ -702,7 +762,7 @@
         "resolves_to": "vda1"
       },
       {
-        "spec": "UUID=ca17f644-9462-4e88-8836-ccc4ac82a87b",
+        "spec": "UUID=5fd7300d-fbbf-431f-a5b4-faab92f9948a",
         "file": "none",
         "type": "swap",
         "options": "sw",
@@ -729,7 +789,7 @@
         "resolves_to": null
       },
       {
-        "spec": "UUID=58383e4d-2c6b-4a43-868c-b9f6a7bf18c9",
+        "spec": "UUID=77ba1ee1-eefe-46a5-a3e2-5ff99c03f796",
         "file": "/home",
         "type": "btrfs",
         "options": "defaults,compress=zstd:1,subvol=@home",
@@ -740,7 +800,8 @@
     ],
     "crypttab": null,
     "mdadm_conf": null,
-    "sys_tz_minuteswest": 0
+    "sys_tz_minuteswest": 0,
+    "covered_by_recorded": true
   },
   "boot": {
     "loader": {
@@ -764,7 +825,7 @@
           "Advanced options for Debian GNU/Linux>Debian GNU/Linux, with Linux 6.12.118+deb13-amd64 (recovery mode)",
           "UEFI Firmware Settings"
         ],
-        "search_uuids": ["52191ea8-a42d-4c0e-9697-5ecc291d564c"],
+        "search_uuids": ["f2ab57c8-372d-4164-b9aa-04cc8977618d"],
         "modules": [
           "all_video",
           "efi_gop",
@@ -779,7 +840,7 @@
           "ext2",
           "bli"
         ],
-        "default_linux": "/vmlinuz-6.12.121+deb13-amd64 root=UUID=58383e4d-2c6b-4a43-868c-b9f6a7bf18c9 ro rootflags=subvol=@rootfs console=tty0 console=ttyS0,115200n8 quiet",
+        "default_linux": "/vmlinuz-6.12.121+deb13-amd64 root=UUID=77ba1ee1-eefe-46a5-a3e2-5ff99c03f796 ro rootflags=subvol=@rootfs console=tty0 console=ttyS0,115200n8 quiet",
         "default_initrd": "/initrd.img-6.12.121+deb13-amd64",
         "lang": null
       },
@@ -809,7 +870,7 @@
         {
           "version": "6.12.118+deb13-amd64",
           "vmlinuz_bytes": 12179392,
-          "initrd_bytes": 37545265,
+          "initrd_bytes": 37545271,
           "config": true,
           "running": false,
           "modules_installed": true
@@ -817,7 +878,7 @@
         {
           "version": "6.12.121+deb13-amd64",
           "vmlinuz_bytes": 12195776,
-          "initrd_bytes": 37578462,
+          "initrd_bytes": 37578456,
           "config": true,
           "running": true,
           "modules_installed": true
@@ -831,19 +892,19 @@
       }
     },
     "cmdline": {
-      "raw": "BOOT_IMAGE=/vmlinuz-6.12.121+deb13-amd64 root=UUID=58383e4d-2c6b-4a43-868c-b9f6a7bf18c9 ro rootflags=subvol=@rootfs console=tty0 console=ttyS0,115200n8 quiet",
+      "raw": "BOOT_IMAGE=/vmlinuz-6.12.121+deb13-amd64 root=UUID=77ba1ee1-eefe-46a5-a3e2-5ff99c03f796 ro rootflags=subvol=@rootfs console=tty0 console=ttyS0,115200n8 quiet",
       "words": [
         "BOOT_IMAGE=/vmlinuz-6.12.121+deb13-amd64",
-        "root=UUID=58383e4d-2c6b-4a43-868c-b9f6a7bf18c9",
+        "root=UUID=77ba1ee1-eefe-46a5-a3e2-5ff99c03f796",
         "ro",
         "rootflags=subvol=@rootfs",
         "console=tty0",
         "console=ttyS0,115200n8",
-        "quiet\n"
+        "quiet"
       ],
       "storage": {
         "BOOT_IMAGE": "/vmlinuz-6.12.121+deb13-amd64",
-        "root": "UUID=58383e4d-2c6b-4a43-868c-b9f6a7bf18c9",
+        "root": "UUID=77ba1ee1-eefe-46a5-a3e2-5ff99c03f796",
         "ro": "",
         "rootflags": "subvol=@rootfs"
       }
@@ -853,7 +914,7 @@
       "generator": "initramfs-tools",
       "modules": "most",
       "compress": "zstd",
-      "resume": "UUID=ca17f644-9462-4e88-8836-ccc4ac82a87b",
+      "resume": "UUID=5fd7300d-fbbf-431f-a5b4-faab92f9948a",
       "crypttab_in_initramfs": false
     },
     "packages": {
@@ -868,7 +929,8 @@
       "e2fsprogs": "1.47.2-3+b12",
       "dosfstools": "4.2-1.2",
       "linux-base": "4.12.1"
-    }
+    },
+    "package_db": "dpkg"
   },
   "keyboard": {
     "console": null,
@@ -894,7 +956,7 @@
     "posix_rule": "UTC0",
     "utc_offset_seconds": 0,
     "abbreviation": "UTC",
-    "measured_at": "2026-12-24T19:23:32Z",
+    "measured_at": "2026-12-26T23:02:17Z",
     "rtc": "utc",
     "rtc_from": "default"
   },

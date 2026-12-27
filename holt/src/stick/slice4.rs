@@ -772,7 +772,7 @@ fn or_none(names: &[String]) -> String {
     }
 }
 
-/// "da0 (SanDisk Ultra, 57.3 GiB)".
+/// "da0 (`SanDisk` Ultra, 57.3 GiB)".
 fn disk_words(d: &RawDisk) -> String {
     let model = d
         .model

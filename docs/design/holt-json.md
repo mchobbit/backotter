@@ -2310,6 +2310,11 @@ wiped), `release` (what holds a target is stopped first), `source_empty`
 container, and what of the source's isn't kept),
 `luks_integrity_dropped` (`dev`: a LUKS2 container with inline integrity,
 the requirement `inline-hw-tags`, made anew without it),
+`luks_keyslots_lost` (`dev`, `keyslots`, `back`: a LUKS container made
+anew whose header had `keyslots` keyslots a passphrase or key file opens
+(a token's own, in `tokens`, not counted; a passphrase's that deepin's token
+or a `luks2-keyring` one marks is), and the most that come back, `back`; not
+where a note of code `other` says so already),
 `kept_header_requirement` (`dev`, `requirements`: a kept LUKS2 header's
 that not every cryptsetup restores), `reformat` (`mount`,
 `from`, `to`), `token`

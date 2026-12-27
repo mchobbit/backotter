@@ -49,6 +49,7 @@
 //! one write here, in `boot`.
 
 pub mod boot;
+pub mod slice4;
 
 use crate::bytes::{ByteSource, FileSource, OffsetSource};
 use crate::fatfs::{Entry, Volume};

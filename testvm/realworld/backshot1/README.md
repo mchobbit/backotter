@@ -2614,7 +2614,8 @@ and 15.2 on 2026-12-19 (`tools-20261218b-152`, the 15.1-based stick):
 | `ufs` | none | PASS, `cycle` | 52,837 | `freebsd-15.2-20261219-065200` |
 | `zfs-bootpool-geli` | drive (family F), typed once at the install's first boot | PASS, `cycle` | 52,854 | `freebsd-15.2-20261219-083232` |
 
-**Hardware.**  The FreeBSD stick (`STICK_SERIAL` 20240418000000, keyed:
+**Hardware.**  The FreeBSD stick (`STICK_SERIAL` 20240418000000 for these runs; since
+2026-12-27 a 58 GB PNY, 07188A90D1861099, not yet booted; keyed:
 `backotter@` by key, root by `mdo`) and the lane drive, a 128 GB PNY USB
 2.0 stick (`LANE_SERIAL` 0719940DA82A3D44), GPT + UFS2 labelled `BS1BSD`,
 in one of the A100's own ports: the card reader it replaced, behind the

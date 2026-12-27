@@ -150,7 +150,8 @@ def judge(lines, exit_code, lost=False, limits_classed=None, attempt=1, flake=No
     flake for attempt 2 (attempt 1's FAILs were a known flake).  RERUN_WHY: cells.json's
     for attempt 2; host-lost (attempt 1's host went away under it: run.HostWatch) makes a
     pass a PASS, as no FAIL came before it.  FIRST_FAILS: attempt 1's, which are a FLAKY-FAIL's
-    fails (this run's lines passed)."""
+    fails (this run's lines passed).  PREV_NEEDS: the needs the cell's last pass had, less its
+    LIMITs: one missing now FAILs, one that is a LIMIT now gives a note and no more."""
     needs, counts, fails, notes = {}, {"PASS": 0, "FAIL": 0, "LIMIT": 0}, [], []
     classed = None if limits_classed is None else set(limits_classed)
     new_limits = []
@@ -172,6 +173,10 @@ def judge(lines, exit_code, lost=False, limits_classed=None, attempt=1, flake=No
     harness_fails = [n for n, v in needs.items() if v == "FAIL" and n in HARNESS_NEEDS]
     for n in new_limits[:5]:
         notes.append(f"LIMIT-NEW {n}: not in limits.json or the last pass")
+    # A known LIMIT is accepted by its name alone, and a check may print one name for several causes.
+    now_limits = [n for n in sorted(set(prev_needs or ())) if needs.get(n) == "LIMIT"]
+    if now_limits:
+        notes.append(("was PASS, is LIMIT now: " + ", ".join(now_limits))[:MAX_LEN])
     if lost or exit_code is None:
         notes.append("lost: no exit file (the host rebooted, or the check was killed)" if lost
                      else "no exit file")

@@ -355,9 +355,11 @@ that changes output (rule 5) goes to the user first.
 ### RA9: keep it (one High agent)
 
 `testvm/audit/rust-lint.sh`: RA2's runs as one command, exit non-zero on a
-new warning in scope.  It joins CarpetBeater (D8) and the fork-rebase
-checklist in `testvm/audit/README.md`; `audited-heads` gets a
-`rust-practice audit` line per fork.
+new warning in scope.  It joins CarpetBeater (D8), as a `manual` line of
+`testvm/test2/batches/carpetbeater.batch` (since 2026-12-27) that a person
+runs: it informs, and never fails the run.  Not done yet: a step in the
+fork-rebase checklist in `testvm/audit/README.md`, and a `rust-practice audit`
+line per fork in `audited-heads`.
 
 ## Estimate
 
@@ -398,6 +400,8 @@ runs.  Most of the cost is the reviewers reading ~85,000 lines.
   proposal, not done in this audit.  Alternative: do the typed model too.
 - **D8: CarpetBeater.**  Recommended: `rust-lint.sh` in every CarpetBeater
   and before each fork rebase is pushed.  Alternative: by hand only.
+  Wired in on 2026-12-27 as a line the batch prints and doesn't run (RA9):
+  a style warning is no reason for a red run.
 - **D9: input tests for the parsers.**  Recommended: a test in holt's own
   `cargo test`, no dependencies: every corpus image's structures truncated at
   each length and bit-flipped, each parser required to return an error, never

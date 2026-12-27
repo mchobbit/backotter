@@ -399,6 +399,7 @@ systemd-escape() { echo dev-zram0.swap; }
 zramctl() { echo "zramctl $*" >>"$D/log"; rm -r "$D/sys/zram0"; }      # the stick's: the device is gone too
 findmnt() { [[ -e $D/mounted ]]; }
 find() { echo "/proc/$$/fd/3"; }
+[[ -e /proc/$$/comm ]] || cat() { if [[ ${1:-} == "/proc/$$/comm" ]]; then echo bash; else command cat "$@"; fi; }     # (macOS has no /proc)
 udevadm() { :; }
 journalctl() { echo "kernel: zram: Can't change algorithm for initialized device"; }
 sleep() { :; }

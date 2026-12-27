@@ -213,9 +213,12 @@ need_of() {  # a dump path: its checklist item
         *) echo other ;;
     esac
 }
-# Report a cmp.pl diff: one FAIL line per need it touches.
+# Report a cmp.pl diff: one FAIL line per need it touches.  A cmp.pl that was
+# killed names none, and the other restores' PASS lines would stand alone.
+DIED="cmp.pl failed and named no difference"
 report_diff() {  # CONTEXT DIFFFILE
     local need line
+    [[ -s $2 ]] || r "harness FAIL $1: $DIED"
     while IFS= read -r line; do
         p=${line%%:*}; need=$(need_of "${p%%/*}")
         r "$need FAIL $1: $line"
@@ -315,7 +318,8 @@ for fs in $FSS; do
         perl /root/dump.pl $T >$L/$fs-over-$d.dump
         if perl /root/cmp.pl $L/$fs-src.nosock $L/$fs-over-$d.dump >$L/$fs-over-$d.diff; then
             r "restore_over_immutable PASS $ctx tree matches the source again"
-        else while IFS= read -r line; do r "restore_over_immutable FAIL $ctx: $line"; done <$L/$fs-over-$d.diff; fi
+        else [[ -s $L/$fs-over-$d.diff ]] || r "harness FAIL $ctx: $DIED"
+            while IFS= read -r line; do r "restore_over_immutable FAIL $ctx: $line"; done <$L/$fs-over-$d.diff; fi
     done
     # Birth times: ext4 keeps them, Linux can't set one (BACKOTTER.md).
     bt=$(stat -c %W $SRC/fx/hl-a)

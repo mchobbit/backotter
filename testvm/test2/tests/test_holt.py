@@ -960,7 +960,7 @@ class SpecJson(unittest.TestCase):
 
     def test_entries_and_kinds(self):
         names = self.sf.names()
-        self.assertEqual(len(names), 123)   # 118 (mageia10-luks, tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, deepin25, ultramarine45, steamos3, debian14, gnomeos51, gnomeos51-tpm, rocky10-thinlvm, lubuntu2604, peppermint, sparky, openkylin), and A6's five arm64 sources
+        self.assertEqual(len(names), 124)   # 119 (mageia10-luks, tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, deepin25, ultramarine45, steamos3, debian14, gnomeos51, gnomeos51-tpm, rocky10-thinlvm, lubuntu2604, peppermint, sparky, openkylin, qubes43), and A6's five arm64 sources
         text = rd(os.path.join(WT, "testvm", "holttest1d", "ht1.sh"))
         m = re.search(r'case \$G in\n(.*?)\nesac', text, re.S)
         bsd = re.search(r"^\s*(\S+)\)\s*\n\s*exec .*ht1-bsd\.sh", m.group(1), re.M).group(1).split("|")
@@ -1002,7 +1002,7 @@ class SpecJson(unittest.TestCase):
         fams |= set(x for v in (a.get("families") or {}).values() for x in v)
         self.assertEqual(fams, set(self.sf.names()))
         uefi = {n for n in self.sf.names() if self.sf.entry(n).get("firmware") == "uefi"
-                and self.sf.entry(n)["kind"] == "linux"}
+                and self.sf.entry(n)["kind"] in ("linux", "offline")}    # (as plan.py's check_classes: qubes43 is offline)
         self.assertEqual(uefi, set(h.get("uefi") or ()) | set(a.get("uefi") or ()))
         for var, gs in h["variants"].items():
             for g in gs:

@@ -244,6 +244,106 @@ class RoundSums(unittest.TestCase):
         self.assertIn("--arch: amd64, arm64, amd64,arm64 or all, not sparc", r.stderr)
 
 
+# --- build-round.sh: a host's lanes ---------------------------------------------------------
+
+# Between the script's own text (Lanes): what its builds ask of a host, answered here.  reuse, which
+# each build calls before anything is built, ends the unit $STOP names as an exit in it would.
+FAKE_BUILDS = r'''
+prepare() { PREP_DIGEST="s1 s2" PREPPED=$rdir/prepped; }
+guest_size() { GUEST_CPUS=2 GUEST_MEMORY=8192 GUEST_SIZE_WHY=test; }
+build_restic() { local d; for d in "$@"; do row restic-bko "$d" built 1; done; }
+rust_check() { :; }
+rustc() { :; }
+cargo() { :; }
+stat() { echo "1 2"; }
+inputs_digest() { echo d1; }
+hash_files() { :; }
+cargo_env_inputs() { :; }
+shasums() { :; }
+reuse() {
+    local u=$3
+    [[ $BIN == "$CHK" ]] && u+=-check
+    [[ $u != "$STOP" ]] || exit 7
+}
+'''
+
+
+class Lanes(unittest.TestCase):
+    """The host part from its rows to its end, as stick/build-round.sh has it, each unit reused: a
+    unit whose lane stops early is a FAILED row and fails the part, under every unit's name."""
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="t2-lanes-")
+        self.addCleanup(shutil.rmtree, self.t, True)
+        with open(BUILD_ROUND, encoding="utf-8") as f:
+            s = f.read()
+        self.units = s.split('KNOWN_UNITS="')[1].split('"')[0].split()
+        self.rustic = [u for u in self.units if not u.startswith("restic")]
+        split = "split_units() {" + s.split("\nsplit_units() {")[1].split("\n}\n")[0] + "\n}\n"
+        port = "port_of() { echo 1; }\n"
+        rows, run = s.split("\n# --- Rows, the store ")[1].split("\n# --- Run ---")
+        self.script = os.path.join(self.t, "part.sh")
+        with open(self.script, "w", encoding="utf-8") as f:
+            f.write("set -uo pipefail\n"
+                    'log() { echo "$*"; }\ndie() { echo "$*" >&2; exit 2; }\nhas_unit() { [[ " $ul " == *" $1 "* ]]; }\n'
+                    f"mode=chopin host=chopin round=r1 verified=yes rdir={self.t} here={self.t}/stick WORK={self.t}/work\n"
+                    "BIN=$rdir/bin CHK=$rdir/check LOGS=$rdir/logs CACHE=$rdir/cache STORE=$rdir/cache/store SRC=$rdir/src\n"
+                    'rows=$LOGS/rows profile=release gprofile=release cpu_lanes=3 guest_lanes=2 grange=1-9 ul=$UNITS dry=$DRY\n'
+                    'rm -rf "$rdir/bin" "$rows"; mkdir -p "$BIN" "$rows"\n'
+                    + split + port + "# " + rows + FAKE_BUILDS + "# " + run)
+        for p in ("stick/zig-tools.sh", "testvm/compare/guest-slot.sh", "work/vms/haiku6/haiku6.qcow2",
+                  *(f"work/vms/{g}/{g}.qcow2" for g in ("freebsd14", "netbsd11", "openbsd8", "omnios58"))):
+            os.makedirs(os.path.dirname(os.path.join(self.t, p)), exist_ok=True)
+            with open(os.path.join(self.t, p), "w") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(os.path.join(self.t, p), 0o755)
+
+    def part(self, units, stop="", dry="no"):
+        r = subprocess.run(["bash", self.script], capture_output=True, text=True, timeout=60,
+                           env=clean_env(UNITS=" ".join(units), STOP=stop, DRY=dry))
+        try:
+            with open(os.path.join(self.t, "bin", "build-chopin.tsv"), encoding="utf-8") as f:
+                rows = [x.split("\t") for x in f.read().splitlines()]
+        except OSError:
+            rows = []
+        # (BINARY, OS, RESULT): a check build that ended says so in RESULT, a FAILED one doesn't
+        return r, sorted((x[1], x[2], x[3]) for x in rows)
+
+    @staticmethod
+    def row(unit, failed=False):
+        check = unit.endswith("-check")
+        return ("rustic-bko", unit[:-6] if check else unit, "FAILED" if failed else "check-reused" if check else "reused")
+
+    def test_a_round_whose_units_all_end_has_no_failed_row(self):
+        for units in [self.units] + [[u] for u in self.rustic]:
+            with self.subTest(units=units):
+                r, rows = self.part(units)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual([x for x in rows if x[0] == "rustic-bko"], sorted(self.row(u) for u in units if u in self.rustic))
+
+    def test_a_unit_that_stops_is_a_failed_row(self):
+        for u in self.rustic:
+            with self.subTest(unit=u):
+                r, rows = self.part(self.units, stop=u)
+                self.assertIn(self.row(u, failed=True), rows)
+                self.assertEqual(len([x for x in rows if x[0] == "rustic-bko"]), len(self.rustic))   # its lane's later ones too
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+
+    def test_a_dry_run_writes_no_row(self):
+        r, rows = self.part(self.rustic, dry="yes")
+        self.assertEqual((r.returncode, rows), (0, []), r.stdout + r.stderr)
+        self.assertEqual(os.listdir(os.path.join(self.t, "logs", "rows")), [])
+
+    def test_the_guests_build_release_unless_told(self):
+        for env, want in (({}, "profile=release guests=release"), ({"BKO_GUEST_PROFILE": "fast"}, "profile=release guests=fast")):
+            for d in ("restic", "rustic", "rustic_core"):
+                os.makedirs(os.path.join(self.t, "roundr1", "src", d), exist_ok=True)
+            e = {k: v for k, v in clean_env().items() if not k.startswith(("BKO_", "RESTIC_", "RUSTIC_")) and k != "SRC"}
+            r = subprocess.run(["bash", BUILD_ROUND, "--host", "chopin", "--units", "haiku", "--dry-run", "r1"], capture_output=True,
+                               text=True, timeout=60, env=dict(e, HOME=self.t, BKO_WORK=self.t, BKO_HOSTS_JSON=RD.FARM_HOSTS, **env))
+            self.assertIn(want, r.stdout, r.stderr)   # (it stops after this line: it was given no digests)
+
+
 # --- build-round.sh: the Mac part with --arch arm64 -----------------------------------------
 
 FAKE_PART = r'''#!/usr/bin/env bash

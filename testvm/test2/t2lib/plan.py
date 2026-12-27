@@ -19,7 +19,7 @@ import re
 import subprocess
 import time
 
-from . import AUDIT_LEDGER, DEFAULT_HOSTS, HARD, HOLT_SPEC, canonical, gate_hosts, parse_utc, sha256_hex, utc_now
+from . import AUDIT_LEDGER, DEFAULT_HOSTS, HARD, HOLT_SPEC, MONDO_READ, canonical, gate_hosts, parse_utc, sha256_hex, utc_now
 from . import bko_git as default_bko_git
 from . import carry, copies, estimates, evidence, keys, rustcode, words
 from . import hosts as hosts_table
@@ -2895,7 +2895,7 @@ class Planner:
 
     def holt_code_rule(self, v):
         """bko-holt's code changed: nothing its program is made from or its version alone (carried),
-        plan-visible (R15) or all 118 (holt:code)."""
+        plan-visible (R15) or all 119 (holt:code)."""
         P = v.P
         # R14: rows of a build that isn't CODE's (HoltTest1 runs, --holt-bin sets) count only
         # where equal, whatever the tree's diff says; so does any row when the set is a --holt-bin one.
@@ -3525,10 +3525,10 @@ class Planner:
         return self.plan
 
     def gate_commit_pass(self, views):
-        """gate:rescue tests rescue/, and gate:holt reads two files of docs/, as the copies' commit has
-        them (keys.CheckoutSource): with something else there in the checkout, the cell's
+        """gate:rescue tests rescue/, and gate:holt reads two files of docs/ and parts of mondo/, as the copies' commit
+        has them (keys.CheckoutSource): with something else there in the checkout, the cell's
         reasons and a note say what isn't tested."""
-        for cell, root in (("gate:rescue", "rescue"), ("gate:holt", HOLT_SPEC), ("gate:holt", AUDIT_LEDGER)):
+        for cell, root in (("gate:rescue", "rescue"), *(("gate:holt", x) for x in (HOLT_SPEC, AUDIT_LEDGER, *MONDO_READ))):
             v = next((x for x in views if x.cell == cell and x.res), None)
             if v is None or not self.ctx.head or not os.path.exists(os.path.join(self.ctx.checkout, root)):
                 continue
@@ -3748,8 +3748,8 @@ def check_classes(ctx, holt_names=None, notes=None):
     src = set(fam) | set(h.get("no_family", []))
     if len(fam) != len(set(fam)):
         errs.append("holt: a guest in two families")
-    if len(src - arch_block_names(c)) != 118:
-        errs.append(f"holt: {len(src - arch_block_names(c))} sources, not 118 (and the arm64 block's)")
+    if len(src - arch_block_names(c)) != 119:
+        errs.append(f"holt: {len(src - arch_block_names(c))} sources, not 119 (and the arm64 block's)")
     known = set(holt_names or ())
     if not known:
         for f in ctx.facts.values():

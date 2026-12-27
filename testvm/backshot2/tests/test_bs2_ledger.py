@@ -22,7 +22,7 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 BS2_DIR = os.path.dirname(HERE)
 sys.path.insert(0, BS2_DIR)
-from bs2lib import allrun as AR, ledger as L  # noqa: E402
+from bs2lib import allrun as AR, ledger as L, tier0 as T0, tier1 as T1  # noqa: E402
 
 
 def load(name, file):
@@ -130,6 +130,44 @@ class Recording(unittest.TestCase):
         from bs2lib import case as C
         h = C.case_hash({"source": "debian13@gen:x", "edits": [], "target": {}})
         self.assertTrue(L.done("debian13", h, 1, "gen:" + "d" * 64, BINS, path=self.path))
+
+
+class Record(unittest.TestCase):
+    """What a row says of how its case ran: a plan alone, a second attempt, the copy it ran from."""
+    CASE = {"source": "debian13@gen:x", "edits": [], "target": {}}
+
+    def rows(self, verdict, why, tier=0, **kw):
+        return L.rows("bs2a-x", "debian13", "gen:" + "d" * 64, [("debian13-x", self.CASE, verdict, why)], tier, 60, BINS, **kw)
+
+    def test_a_pass_of_the_plan_alone_says_so(self):
+        res = {"maps": [], "code": 0, "out": "", "err": "", "violations": []}
+        with mock.patch.object(T0, "rescue_names", lambda d: {}):
+            v, why = T0.judge_one("debian13-x", self.CASE, {}, {}, res, None, {})
+        self.assertEqual(v, "PASS")
+        r, = self.rows(v, why)
+        self.assertEqual((r["verdict"], r["extra"]["dry_runs"]), ("PASS", False))
+        from t2lib import ledger
+        self.assertEqual(ledger.validate(r), [])
+        for v, why, tier in (("PASS", ["planned, fits; dry runs agree"], 0), ("PASS", [""], 1), ("FAIL", ["load plan exit 1"], 0)):
+            self.assertNotIn("dry_runs", self.rows(v, why, tier)[0]["extra"])
+
+    def test_the_copy_is_the_directory_it_runs_from(self):
+        self.assertEqual(self.rows("PASS", [])[0]["copy"], os.path.basename(os.path.dirname(os.path.dirname(BS2_DIR))))
+
+    def test_a_second_attempt_says_2(self):
+        for verdicts, want in ((["PASS"], 1), (["HARNESS", "PASS"], 2)):
+            with self.subTest(verdicts=verdicts), tempfile.TemporaryDirectory() as d:
+                os.makedirs(os.path.join(d, "runs", "r"))
+                got, path = iter(verdicts), os.path.join(d, "host.jsonl")
+                with mock.patch.dict(os.environ, {"T2_LEDGER": path, "BS2_WORD": "BackShot2"}), \
+                        mock.patch.object(T1, "run_once", lambda *a: (next(got), None, [], 1.0, d)), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    os.environ.pop("BS2_NO_LEDGER", None)
+                    self.assertEqual(T1.run(self.CASE, "debian13-x", "debian13", "gen:" + "d" * 64, {}, 1, "r", 2943, BS2_DIR,
+                                            os.path.dirname(BS2_DIR), d, "/h", BINS), 0)
+                with open(path) as f:
+                    r, = [json.loads(x) for x in f]
+                self.assertEqual((r["verdict"], r["attempt"]), ("PASS", want))
 
 
 class Words(unittest.TestCase):

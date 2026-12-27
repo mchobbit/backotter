@@ -363,6 +363,9 @@ def wait(host, d, tag):
             st = {"exit": None}
         if st["exit"] is not None:
             break
+        if st.get("died"):
+            say("\n".join(st.get("log") or []))
+            raise Refused(f"{host}: {tag}'s job is gone and left no exit code: see {d}/rebuild-on/{tag}.log there")
         time.sleep(poll)
     say("\n".join(st.get("log") or []))
     say(f"{tag} on {host}: exit {st['exit']}")

@@ -2733,7 +2733,8 @@ For the user:
      anew.
 
 For later: LUKS, md, thin volumes and a btrfs on several devices; a file system on a whole disk;
-systemd-boot; 3.3's log and records, of which there is no backup yet; Mondo's
+systemd-boot; what only 3.3's log and records have (its list of the subvolumes; one backup by it
+was restored without: mondo-testing.md, "Older systems and Mondo 3.3"); Mondo's
 own `-x` images.
 
 Not proven: btrfs, F2FS and NILFS2 in any other place than the six restores had them ("How

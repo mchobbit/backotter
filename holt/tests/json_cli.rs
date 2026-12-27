@@ -700,6 +700,7 @@ fn no_commit_stops_the_writing_helpers() {
         "umount-tree",
         "efi-dedupe",
         "grub-prefix",
+        "no-label",
         "luks1-digest",
         "raw-write",
         "write-table",

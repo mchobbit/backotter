@@ -1347,6 +1347,7 @@
   "gentoo-luks": {
    "kind": "ssh",
    "plat": "linux",
+   "memory": 4096,
    "harness": [
     "testvm/make-bootstrap.sh",
     "testvm/bootstrap/**",

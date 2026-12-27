@@ -462,11 +462,20 @@ else
     printf '[Match]\nName=en* eth*\n\n[Network]\nDHCP=yes\n' >"$ROOT_MNT/etc/systemd/network/50-wired.network"
     in_gentoo systemd-machine-id-setup
     in_gentoo systemctl enable sshd.service systemd-networkd.service systemd-resolved.service
-    if [[ $GENTOO_METAL == yes ]]; then
+    mkdir -p "$ROOT_MNT/etc/systemd/resolved.conf.d"
+    if [[ $GENTOO_METAL == no ]]; then
+        # No DNSSEC checks in resolved, in a guest: the DNS server that QEMU's
+        # user network gives it (10.0.2.3) may not pass the signatures on.
+        # resolved's default (allow-downgrade) then refuses signed names, such
+        # as keys.gentoo.org ("no-signature"), and emerge --sync can't refresh
+        # its keys (gentoo-sdboot, 2026-12-26).  Portage still checks the
+        # tree's and the packages' own signatures.  A real machine
+        # (GENTOO_METAL) keeps the default.
+        printf '[Resolve]\nDNSSEC=no\n' >"$ROOT_MNT/etc/systemd/resolved.conf.d/10-backotter-dnssec.conf"
+    else
         # avahi answers for HOSTNAME.local (BackShot1 reaches the machine
         # so), and resolved leaves mDNS to it.  dbus by its socket, if its
         # package left that to be enabled.
-        mkdir -p "$ROOT_MNT/etc/systemd/resolved.conf.d"
         printf '[Resolve]\nMulticastDNS=no\n' >"$ROOT_MNT/etc/systemd/resolved.conf.d/10-backotter-mdns.conf"
         in_gentoo systemctl enable avahi-daemon.service
         if [[ $(in_gentoo systemctl is-enabled dbus.socket 2>/dev/null || true) == disabled ]]; then

@@ -228,8 +228,8 @@ class Confs(unittest.TestCase):
     def test_the_switch_is_g3s(self):
         """Its stick's serial with it, as the switch writes to that stick."""
         self.assertEqual({n: (c["STICK_SWITCH"], c["STICK_SERIAL"]) for n in ("a100", "a100-bsd", "x13", "x13-bsd", "g3") for c in [self.read(f"{n}.conf")]},
-                         {"a100": ("", ""), "a100-bsd": ("", "20240418000000"), "x13": ("", ""),
-                          "x13-bsd": ("", "20240418000000"), "g3": ("yes", "FC27186B4E209")})
+                         {"a100": ("", ""), "a100-bsd": ("", "07188A90D1861099"), "x13": ("", ""),
+                          "x13-bsd": ("", "07188A90D1861099"), "g3": ("yes", "FC27186B4E209")})
 
     def test_the_freebsd_lane_is_the_a100(self):
         a, b = self.read("a100.conf"), self.read("a100-bsd.conf")

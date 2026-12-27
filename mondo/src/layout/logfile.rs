@@ -257,22 +257,53 @@ fn next_line(r: &mut dyn BufRead, line: &mut Vec<u8>) -> io::Result<Option<bool>
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{EXCLUDED_LINE_MAX, EXCLUDED_MAX, LINE_MAX, Log, SECTION_MAX, SOCKETS_MAX, read};
     use crate::layout::gather::fixture;
+    use crate::layout::{Bad, Found};
+    use std::io::{self, BufReader, Read};
 
-    fn log(text: &str) -> Log {
-        read(&mut text.as_bytes()).unwrap()
+    const DASHES: &str = "----------\n";
+
+    fn log(text: impl AsRef<[u8]>) -> Log {
+        read(&mut text.as_ref()).unwrap()
+    }
+
+    /// A df section with TEXT in it.
+    fn df(text: &str) -> String {
+        format!("df result:\n{DASHES}{text}{DASHES}")
+    }
+
+    fn here(text: &str) -> Found<Vec<u8>> {
+        Found::Here(text.into())
     }
 
     fn why(f: &Found<Vec<u8>>) -> &str {
         match f {
             Found::Bad(Bad::Unreadable { why, .. }) => why,
+            // Not what is in it: that can be megabytes.
+            Found::Here(text) => panic!("{} good bytes", text.len()),
             other => panic!("{other:?}"),
         }
     }
 
+    fn socket(name: &str) -> String {
+        format!("star: '{name}' unsupported file type 'socket'. Not dumped.\n")
+    }
+
+    fn excluding(device: &str, why: &str) -> String {
+        format!("INFO: Excluding {device} from mountlist (due to {why})\n")
+    }
+
+    fn including(path: &str) -> String {
+        format!(
+            "DBG1: [Main] libmondo-filelist.c->mondo_makefilelist#1587: Including {path} in \
+             filelist /tmp/x/filelist.full\n"
+        )
+    }
+
     #[test]
     fn the_real_logs_have_every_section() {
+        // autorewritten
         for name in fixture::ALL {
             let l = fixture::load(name).log;
             let all = [
@@ -296,102 +327,213 @@ mod tests {
     }
 
     #[test]
+    fn each_title_has_its_own_section_and_name() {
+        // autorewritten
+        type Section = fn(&Log) -> &Found<Vec<u8>>;
+        let all: [(&str, &str, Section); 8] = [
+            ("mount result:", "mount", |l| &l.mounts),
+            ("cat /proc/cmdline", "cmdline", |l| &l.cmdline),
+            ("cat /proc/swaps:", "swaps", |l| &l.swaps),
+            ("cat /proc/mdstat:", "mdstat", |l| &l.mdstat),
+            ("cat /proc/partitions:", "partitions", |l| &l.partitions),
+            ("df result:", "df", |l| &l.df),
+            ("df -i result:", "df -i", |l| &l.df_inodes),
+            ("Full fdisk info", "fdisk", |l| &l.fdisk),
+        ];
+        for (title, name, section) in all {
+            let one = |before: &str| log(format!("{before}{title}\n{DASHES}x\n{DASHES}"));
+            assert_eq!(section(&one("")), &here("x\n"), "{title}");
+            assert_eq!(section(&one("INFO: ")), &here("x\n"), "{title}");
+            for not in ["INFO: INFO: ", "INFO:", " "] {
+                assert_eq!(section(&one(not)), &Found::Absent, "{not}{title}");
+            }
+            let cut_off = log(format!("{title}\n{DASHES}x\n"));
+            let bad = Bad::Unreadable {
+                what: format!("the log's {name} section"),
+                why: "the log ends in it".into(),
+            };
+            assert_eq!(section(&cut_off), &Found::Bad(bad));
+        }
+    }
+
+    #[test]
     fn a_section_is_told_by_its_title_and_the_dashes() {
+        // autorewritten
         let l = log(
             "df result:\nno dashes\ncat /proc/cmdline\n-------------\nro a\nb\n-------------\n\
              INFO: df result:\n----------\nx\r\nNo file /etc/raidtab\n-------------\n\
              mount result: x\n----------\ny\n----------\n\
              mount result:\n---------\nz\n",
         );
-        assert_eq!(l.cmdline, Found::Here(b"ro a\nb\n".to_vec()));
-        assert_eq!(l.df, Found::Here(b"x\n".to_vec()));
+        assert_eq!(l.cmdline, here("ro a\nb\n"));
+        assert_eq!(l.df, here("x\n"));
         assert_eq!((l.mounts, l.fdisk), (Found::Absent, Found::Absent));
         // One's end isn't the next one's beginning.
         let l = log("df result:\n----------\ndf -i result:\n----------\nx\n----------\n");
-        assert_eq!(l.df, Found::Here(b"df -i result:\n".to_vec()));
+        assert_eq!(l.df, here("df -i result:\n"));
         assert_eq!(l.df_inodes, Found::Absent);
-        assert_eq!(
-            log("df result:\n----------\n----------\n").df,
-            Found::Here(vec![])
-        );
+        // Nothing in it isn't the same as not there.
+        assert_eq!(log(df("")).df, here(""));
+        assert_eq!(log("df result:\n").df, Found::Absent);
     }
 
     #[test]
-    fn twice_cut_off_or_too_long_is_bad_and_not_absent() {
-        let one = "df result:\n----------\na\n----------\n";
-        let two = "df result:\n----------\nb\n----------\n";
-        assert_eq!(log(&[one, one].concat()).df, Found::Here(b"a\n".to_vec()));
-        assert!(why(&log(&[one, two].concat()).df).contains("differ"));
-        // A third can't make it good again.
-        assert!(why(&log(&[one, two, one].concat()).df).contains("differ"));
-        assert!(why(&log("df result:\n----------\na\n").df).contains("ends in it"));
-        assert!(
-            why(&log(&[one, "df result:\n----------\na\n"].concat()).df).contains("ends in it")
-        );
-        let line = "x".repeat(LINE_MAX);
-        let long = |l: &str| log(&format!("df result:\n----------\n{l}\n----------\n{two}")).df;
-        assert!(why(&long(&line.repeat(3))).contains("line"));
-        assert!(why(&long(&format!("{line}\n").repeat(65))).contains("too long"));
-        let l = log(&format!("{}\n{one}", line.repeat(5)));
-        assert_eq!(l.df, Found::Here(b"a\n".to_vec()));
+    fn a_section_ends_at_dashes_or_at_a_file_that_is_not_there() {
+        // autorewritten
+        for end in ["----------", "No file /etc/raidtab", "No pseudo file /x"] {
+            let l = log(format!("df result:\n{DASHES}a\n{end}\nb\n"));
+            assert_eq!(l.df, here("a\n"), "{end}");
+        }
+        for text in [
+            "---------\n",
+            "----------x\n",
+            "No file x\n",
+            " No file /x\n",
+        ] {
+            assert_eq!(log(df(text)).df, here(text));
+        }
     }
 
     #[test]
-    fn what_was_left_out_and_why() {
+    fn a_line_ends_with_or_without_a_carriage_return() {
+        let l = log("df result:\r\n----------\r\na\r\n\r\nb\r\r\n----------\r");
+        assert_eq!(l.df, here("a\n\nb\r\n"));
+        for end in ["", "\n", "\r", "\r\n"] {
+            let l = log(format!("include_paths = '/'{end}"));
+            assert_eq!(l.include.as_deref(), Some("/"), "{end:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_in_a_section_is_no_remark() {
+        // autorewritten
+        let remarks = [
+            socket("/run/x"),
+            "include_paths = '/'\n".into(),
+            excluding("/dev/sdb1", "noauto"),
+        ]
+        .concat();
+        let l = log(df(&remarks));
+        assert_eq!(l.df, here(&remarks));
+        assert!(l.sockets.is_empty() && l.include.is_none() && l.excluded.is_empty());
+        // Nor is the line that ends it.
+        let l = log(format!(
+            "df result:\n{DASHES}No file /include_paths = '/'\n"
+        ));
+        assert_eq!((l.df, l.include), (here(""), None));
+        // The next one is.
+        let l = log(df("") + &remarks);
+        assert_eq!(l.include.as_deref(), Some("/"));
+        assert_eq!((l.sockets.len(), l.excluded.len()), (1, 1));
+    }
+
+    #[test]
+    fn twice_and_different_or_cut_off_is_bad_and_stays_so() {
+        // autorewritten
+        let differ = "it is there twice, and the two differ";
+        let cut_off = "the log ends in it";
+        let (one, two) = (df("a\n"), df("b\n"));
+        let open = format!("df result:\n{DASHES}a\n");
+        assert_eq!(log([&*one, &one].concat()).df, here("a\n"));
+        for (text, reason) in [
+            ([&*one, &two, ""], differ),
+            // A third can't make it good again.
+            ([&one, &two, &one], differ),
+            ([&one, &two, &two], differ),
+            ([&open, "", ""], cut_off),
+            ([&one, &open, ""], cut_off),
+            // Of two reasons the later one.
+            ([&one, &two, &open], cut_off),
+        ] {
+            assert_eq!(why(&log(text.concat()).df), reason, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_has_a_longest_length() {
+        // autorewritten
+        let too_long = "a line in it is too long";
+        // It and its end are LINE_MAX + 2 bytes at most.
+        for (len, end) in [(LINE_MAX, "\r\n"), (LINE_MAX + 1, "\n")] {
+            let line = "x".repeat(len);
+            assert!(log(df(&format!("{line}{end}"))).df == here(&format!("{line}\n")));
+            let l = log(df(&format!("{line}x{end}")));
+            assert_eq!(why(&l.df), too_long);
+        }
+        let long = "x".repeat(3 * LINE_MAX) + "\n";
+        assert_eq!(why(&log(df(&long)).df), too_long);
+        // The same section, whole this time, doesn't help, nor does one before.
+        assert_eq!(why(&log(df(&long) + &df("b\n")).df), too_long);
+        assert_eq!(why(&log(df("b\n") + &df(&long)).df), too_long);
+        // Being cut off weighs more.
+        let l = log(format!("df result:\n{DASHES}{long}"));
+        assert_eq!(why(&l.df), "the log ends in it");
+        // Outside it spoils nothing.
+        assert_eq!(log(long + &df("a\n")).df, here("a\n"));
+    }
+
+    #[test]
+    fn of_a_long_line_only_the_beginning_counts() {
+        let list = "include_paths = '";
+        let path = "x".repeat(LINE_MAX + 2 - list.len() - 1);
+        let l = log(format!("{list}{path}' and more\n"));
+        assert!(l.include == Some(path));
+        // The rest is skipped, and is no line of its own.
+        let start = "x".repeat(LINE_MAX + 2);
+        let l = log(format!("{start}include_paths = '/'\n{}", df("a\n")));
+        assert_eq!((l.include, l.df), (None, here("a\n")));
+    }
+
+    #[test]
+    fn a_section_has_a_greatest_size() {
+        // autorewritten
+        let line = "x".repeat(LINE_MAX - 1) + "\n";
+        let full = line.repeat(SECTION_MAX / LINE_MAX);
+        let long = "x".repeat(2 * LINE_MAX) + "\n";
+        assert!(log(df(&full)).df == here(&full));
+        // An empty line has an end too.
+        for (text, last) in [
+            ([&*full, "\n", ""], "it is too long"),
+            ([&full, &line, ""], "it is too long"),
+            // Of two reasons the last.
+            ([&long, &full, "\n"], "it is too long"),
+            ([&full, "\n", &long], "a line in it is too long"),
+        ] {
+            assert_eq!(why(&log(df(&text.concat())).df), last);
+        }
+    }
+
+    #[test]
+    fn the_last_list_of_paths_wins() {
+        // autorewritten
         let l = log(
             "x: include_paths is now '/a|/b'\ninclude_paths = '/'\nexclude_paths is now '|/x'\n\
-             exclude_paths is now ''\nexclude_paths is now 'z\n\
-             INFO: Excluding /dev/sdb1 from mountlist (due to noauto)\n\
-             INFO: Excluding /dev/sdb1 from mountlist (due to noauto)\n\
-             INFO: Excluding a from b\n",
+             exclude_paths is now ''\nexclude_paths is now 'z\n",
         );
-        assert_eq!(
-            (l.include.as_deref(), l.exclude.as_deref()),
-            (Some("/"), Some(""))
-        );
-        assert_eq!(l.excluded, [("/dev/sdb1".into(), "noauto".into())].into());
-        let one = |n| format!("Excluding {n} from mountlist (due to x)\n");
-        let many = (0..5000).map(one).collect::<Vec<_>>().concat();
-        assert_eq!(log(&many).excluded.len(), EXCLUDED_MAX);
-        // One that is too long is none.
-        let long = format!("Excluding {} from mountlist (due to x)\n", "a".repeat(5000));
-        assert!(log(&long).excluded.is_empty());
-        assert!(
-            read(&mut &b"\xff\xfe include_paths = '/'\n"[..])
-                .unwrap()
-                .include
-                .is_none()
-        );
-    }
-
-    /// The lines of a backup with `-I /etc|/srv/a`, of one with a lower loglevel, and
-    /// of one with `-J`.
-    #[test]
-    fn what_it_was_made_of() {
-        let at = "DBG1: [Main] libmondo-filelist.c->mondo_makefilelist#1587: ";
-        let including = |p: &str| format!("{at}Including {p} in filelist /tmp/x/filelist.full\n");
-        let all = ["", "/etc", "/srv/a"].map(including).concat();
-        let list = "a#1549: include_paths = '|/etc|/srv/a'\n";
-        for (text, include, own) in [
-            (format!("{list}{all}"), Some("|/etc|/srv/a"), None),
-            (all, Some("|/etc|/srv/a"), None),
-            (including("/"), Some("|/"), None),
-            // `include_paths` was empty.
-            ("a#1: Including only '/' in /tmp/x\n".into(), None, None),
-            (
-                "a#1: include_paths is now '/root/files'\na#1: Using the user-specified filelist - \
-                 /root/files - instead of calculating one\n"
-                    .into(),
-                Some("/root/files"),
-                Some("/root/files"),
-            ),
+        assert_eq!(l.include.as_deref(), Some("/"));
+        assert_eq!(l.exclude.as_deref(), Some(""));
+        for none in [
+            "include_paths = '\n",
+            "include_paths='/'\n",
+            "include_paths = '/' \n",
+            // Only the first place in the line counts.
+            "include_paths, include_paths = '/'\n",
         ] {
-            let l = log(&text);
-            assert_eq!(l.include.as_deref(), include, "{text}");
-            assert_eq!(l.own_list.as_deref(), own, "{text}");
+            assert_eq!(log(none).include, None, "{none}");
         }
-        let many = (0..5000).map(|i| including(&format!("/{i}")));
-        assert!(log(&many.collect::<String>()).include.unwrap().len() < 5000);
+        assert_eq!(log(b"\xff\xfe include_paths = '/'\n").include, None);
+        // These lines can be longer than the others.
+        let long = "/x".repeat(EXCLUDED_LINE_MAX);
+        let l = log(format!("include_paths = '{long}'\n"));
+        assert!(l.include == Some(long));
+        // One line can have more than one.
+        let l = log("include_paths = 'exclude_paths = 'Excluding paths = '/a'\n");
+        assert_eq!(
+            l.include.as_deref(),
+            Some("exclude_paths = 'Excluding paths = '/a")
+        );
+        assert_eq!(l.exclude.as_deref(), Some("Excluding paths = '/a"));
+        assert_eq!(l.left_out.as_deref(), Some("/a"));
     }
 
     /// The list that Mondo worked with: its own paths, and the user's.
@@ -404,44 +546,173 @@ mod tests {
         assert_eq!(log("Excluding /dev/x from mountlist\n").left_out, None);
     }
 
+    /// The lines of a backup with `-I /etc|/srv/a`, of one with a lower loglevel, and
+    /// of one with `-J`.
+    #[test]
+    fn what_it_was_made_of() {
+        // autorewritten
+        let all = ["", "/etc", "/srv/a"].map(including).concat();
+        let list = "a#1549: include_paths = '|/etc|/srv/a'\n";
+        for (text, include, own) in [
+            (format!("{list}{all}"), Some("|/etc|/srv/a"), None),
+            (all.clone(), Some("|/etc|/srv/a"), None),
+            // The list replaces what was added before.
+            (
+                format!("{all}include_paths = '/b'\n"),
+                Some("/b"),
+                None,
+            ),
+            (including("/"), Some("|/"), None),
+            // Only a whole path is there already.
+            (
+                ["/srv/a", "/srv", "/a"].map(including).concat(),
+                Some("|/srv/a|/srv|/a"),
+                None,
+            ),
+            // The first of the one and the last of the other.
+            (
+                "Including /a Including /b in filelist c in filelist d\n".into(),
+                Some("|/a Including /b in filelist c"),
+                None,
+            ),
+            // `include_paths` was empty.
+            ("a#1: Including only '/' in /tmp/x\n".into(), None, None),
+            (
+                "a#1: Including only '/' in filelist /tmp/x\n".into(),
+                None,
+                None,
+            ),
+            // Both in one line.
+            (
+                "include_paths = '/a' Including /b in filelist '\n".into(),
+                Some("/a' Including /b in filelist |/b"),
+                None,
+            ),
+            (
+                "a#1: include_paths is now '/root/files'\na#1: Using the user-specified filelist - \
+                 /root/files - instead of calculating one\n"
+                    .into(),
+                Some("/root/files"),
+                Some("/root/files"),
+            ),
+            (
+                "Using the user-specified filelist - /a - instead of x\n\
+                 Using the user-specified filelist - /b - instead of c - instead of x\n"
+                    .into(),
+                None,
+                Some("/b - instead of c"),
+            ),
+        ] {
+            let l = log(&text);
+            assert_eq!(l.include.as_deref(), include, "{text}");
+            assert_eq!(l.own_list.as_deref(), own, "{text}");
+        }
+    }
+
+    #[test]
+    fn what_including_adds_has_an_end() {
+        let many: String = (0..5000).map(|i| including(&format!("/{i}"))).collect();
+        assert!(log(many).include.unwrap().len() < 5000);
+        // What is there counts, not what it would grow to.
+        for (len, added) in [(EXCLUDED_LINE_MAX - 1, 3), (EXCLUDED_LINE_MAX, 0)] {
+            let list = format!("include_paths = '{}'\n", "x".repeat(len));
+            let l = log(list + &including("/a"));
+            assert_eq!(l.include.unwrap().len(), len + added);
+        }
+    }
+
+    #[test]
+    fn what_was_left_out_and_why() {
+        // autorewritten
+        let l = log([
+            &*excluding("/dev/sdb1", "noauto"),
+            &excluding("/dev/sdb1", "noauto"),
+            &excluding("/dev/sdc1", "x (y)"),
+            // The first of each text is the one that counts.
+            &excluding("Excluding a", "b from mountlist (due to c"),
+            "INFO: Excluding a from b\n",
+            "INFO: Excluding /dev/sdd1 from mountlist (due to noauto\n",
+        ]
+        .concat());
+        let want = [
+            ("/dev/sdb1", "noauto"),
+            ("/dev/sdc1", "x (y)"),
+            ("Excluding a", "b from mountlist (due to c"),
+        ];
+        assert_eq!(l.excluded, want.map(|(d, w)| (d.into(), w.into())).into());
+    }
+
+    #[test]
+    fn only_so_many_exclusions_are_kept_and_none_that_is_too_long() {
+        // autorewritten
+        let many: String = (0..5000).map(|i| excluding(&i.to_string(), "x")).collect();
+        let excluded = log(many).excluded;
+        assert_eq!(excluded.len(), EXCLUDED_MAX);
+        // The first ones.
+        let last = |i: usize| excluded.contains(&(i.to_string(), "x".into()));
+        assert!(last(EXCLUDED_MAX - 1) && !last(EXCLUDED_MAX));
+        let around = excluding("", "x").trim_end().len();
+        for (len, kept) in [(EXCLUDED_LINE_MAX, 1), (EXCLUDED_LINE_MAX + 1, 0)] {
+            let device = "a".repeat(len - around);
+            assert_eq!(log(excluding(&device, "x")).excluded.len(), kept);
+        }
+    }
+
     /// The first line is a real one: `rocky9`, 2026-12-27.
     #[test]
     fn the_sockets_that_star_names_are_read_and_nothing_else() {
-        let says = |name: &str, kind: &str| {
-            format!("star: '{name}' unsupported file type '{kind}'. Not dumped.\n")
-        };
+        // autorewritten
         let real = "star: '/var/lib/gssproxy/default.sock' unsupported file type 'socket'. Not \
                     dumped.\n";
-        let all = [
-            real.to_owned(),
-            real.to_owned(),
-            says("/srv/it's' unsupported file type 'x", "socket"),
-            says("/srv/door", "door"),
-            says("/srv/cut", "socket").replace(" Not dumped.", ""),
-            format!("x{}", says("/srv/later in a line", "socket")),
-            "star: '/srv/big' file too big for current mode. Not dumped.\n".into(),
-        ];
+        let l = log([
+            real,
+            real,
+            &socket("/srv/it's' unsupported file type 'x"),
+            &socket("/srv/door").replace("'socket'", "'door'"),
+            &socket("/srv/cut").replace(" Not dumped.", ""),
+            &format!("x{}", socket("/srv/later in a line")),
+            "star: '/srv/big' file too big for current mode. Not dumped.\n",
+        ]
+        .concat());
         let want = [
             &b"/srv/it's' unsupported file type 'x"[..],
             b"/var/lib/gssproxy/default.sock",
         ];
-        assert!(log(&all.concat()).sockets.iter().eq(want));
+        assert!(l.sockets.iter().eq(want));
         // A name needn't be UTF-8.
         let odd = b"star: '/\xff' unsupported file type 'socket'. Not dumped.\n";
-        assert!(read(&mut &odd[..]).unwrap().sockets.contains(&b"/\xff"[..]));
-        let many = (0..5000).map(|i| says(&format!("/{i}"), "socket"));
-        assert_eq!(log(&many.collect::<String>()).sockets.len(), SOCKETS_MAX);
+        assert!(log(odd).sockets.contains(&b"/\xff"[..]));
+    }
+
+    #[test]
+    fn a_socket_is_no_other_remark_until_there_are_too_many() {
+        let odd = socket("Including /a in filelist ");
+        let l = log(&odd);
+        assert_eq!((l.sockets.len(), l.include), (1, None));
+        let many: String = (0..5000).map(|i| socket(&format!("/{i}"))).collect();
+        let l = log(many + &odd);
+        assert_eq!(l.sockets.len(), SOCKETS_MAX);
+        assert_eq!(l.include.as_deref(), Some("|/a"));
     }
 
     #[test]
     fn a_log_that_cannot_be_read_on_is_an_error() {
-        struct Bad;
-        impl Read for Bad {
+        // autorewritten
+        /// Only once: an error that is passed over isn't made again.
+        struct Damaged(bool);
+        impl Read for Damaged {
             fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                if std::mem::replace(&mut self.0, true) {
+                    return Ok(0);
+                }
                 Err(io::Error::other("damaged"))
             }
         }
-        let mut r = io::BufReader::new("df result:\n----------\na\n".as_bytes().chain(Bad));
-        assert!(read(&mut r).is_err());
+        // At its start, after a line, in one, and in what is skipped of one.
+        let long = "x".repeat(2 * LINE_MAX);
+        for text in ["", &df("a\n"), "df result:\n----------\na", &long] {
+            let mut r = BufReader::new(text.as_bytes().chain(Damaged(false)));
+            assert_eq!(read(&mut r).unwrap_err().to_string(), "damaged");
+        }
     }
 }

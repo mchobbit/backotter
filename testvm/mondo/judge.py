@@ -565,6 +565,30 @@ class Files:
         lines = ((self.records("xattr", n) or {}).get(p) or []) if n is not None else []
         return "security.selinux=0x" + b"system_u:object_r:dosfs_t:s0\0".hex() in lines
 
+    @functools.cached_property
+    def installed(self):
+        """The platforms that the boot stage ran GRUB's installer for, by bko-holt's own log."""
+        try:
+            log = open(f"{self.d}/restore/load.log", encoding="utf-8", errors="replace").read()
+        except OSError:
+            return set()
+        return set(re.findall(r"^chroot \S+ grub2?-install --target=(\S+)", log, re.M))
+
+    def by_grub(self, p):
+        """Whether GRUB's installer wrote the file P anew in the boot stage, with the bytes it had:
+        a file in one of the installer's own directories, that it copies from the restored system's
+        package or makes itself; from before the backup on the source, and written now after that
+        and before bko-holt put its log into the restored system, which it does after GRUB."""
+        a, b = self.a.get(p, {}), self.b.get(p, {})
+        m = re.fullmatch(r"boot/grub2?/(([^/]+)/[^/]+)", p)
+        if not m or not a.get("type") == b.get("type") == "file" or not a.get("sha256") or a["sha256"] != b.get("sha256"):
+            return False
+        if not (m[2] in self.installed or m[2] in ("locale", "fonts") and self.installed):
+            return False
+        if not a["mtime"] < self.start < b["mtime"] <= self.b.get("var/log/bko-holt/load.log", {}).get("mtime", 0):
+            return False
+        return b["sha256"] in self.copies[0].get(m[1], ()) or bool(self.holt.GRUB_MADE.match(m[1]))
+
     def rule(self, kind, p):
         a, b = self.a.get(p, {}), self.b.get(p, {})
         for pattern, kinds, _ in self.holt.BOOT_STAGE:
@@ -585,8 +609,8 @@ class Files:
             return "the time of the top of a btrfs, which nothing mounts, so that Mondo never sees it", f"{LAYOUT}, btrfs"
         if p == RPC and kind == "mtime (dirs)" and self.kernels.get(RPC) == "rpc_pipefs" and a["mtime"] < b["mtime"] < self.start:
             return "the time of what was mounted there", f"{UNPACK}, {KERNEL}"
-        if kind == "selinux" and re.fullmatch(r"boot/(initramfs-[^/]+\.img|loader/entries/[^/]+\.conf)", p) and a.get("sha256") != b.get("sha256") \
-                and (self.label(p, self.a), self.label(p, self.b)) == ("unconfined_u:object_r:boot_t:s0", "system_u:object_r:boot_t:s0"):
+        if kind == "selinux" and (self.label(p, self.a), self.label(p, self.b)) == ("unconfined_u:object_r:boot_t:s0", "system_u:object_r:boot_t:s0") and (
+                re.fullmatch(r"boot/(initramfs-[^/]+\.img|loader/entries/[^/]+\.conf)", p) and a.get("sha256") != b.get("sha256") or self.by_grub(p)):
             return "the policy's SELinux user on what bko-holt's boot stage wrote anew", f"{UNPACK}, btrfs, F2FS and NILFS2"
         if p in self.mounted:
             # The mount point itself is compared as any other directory, but for the times

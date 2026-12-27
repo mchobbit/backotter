@@ -1164,7 +1164,11 @@ instead of the test rescuer: a `--test` image, on an overlay, whose console
 cell is the image.  Its header has the options and the results.  Three things are its own:
 
 - **Which programs ran** is recorded by absolute path and SHA-256, and what was handed in
-  must be what runs.  The image of 2026-12-17 has neither bko-mondo nor `bzip2` nor `lzop`
+  must be what runs.  A watcher in the image looks once a second at what runs, and a run in
+  which it didn't see bko-mondo is HARNESS.  (In the first three, 2026-12-27, it saw systemd
+  alone.  It gave all links in `/proc` to one `readlink`, and the image's, of uutils 0.12,
+  ends at the first that it can't read, as a kernel thread's: so it looks, the program itself
+  wasn't tried.)  The image of 2026-12-17 has neither bko-mondo nor `bzip2` nor `lzop`
   (seen).  With `IMAGE_ONLY=1` nothing is handed in, and a missing program ends the run.
 - **No other disk may change.**  The backup's disk and one that has nothing to do with it
   can be written to, and their ext4 says that its journal needs a replay.  A plain
@@ -1173,8 +1177,10 @@ cell is the image.  Its header has the options and the results.  Three things ar
   2026-12-22, of whose sources only the files were recorded, and of two what `blkid`,
   `sfdisk`, `tune2fs`, `xfs_info`, `pvs`, `lvs` and `efibootmgr` said: the same tools are
   asked on the restored system.  Their files unpacked anew (2026-12-27, on Bigfoot, without a
-  boot stage) need no rule that `judge.py` hasn't.  What nothing was recorded of is called
-  "not checked", in the last line after PASS too.  There is no run without the files' record.
+  boot stage) needed no rule that `judge.py` hadn't.  With the boot stage `rlvm` needed one, for
+  the SELinux user of GRUB's files (mondo-unpack.md, "btrfs, F2FS and NILFS2").  What nothing
+  was recorded of is called "not checked", in the last line after PASS too.  There is no run
+  without the files' record.
 
 ### The backup recipe
 
@@ -1391,9 +1397,19 @@ system was mounted.  A lost subvolume is excused by `btrfs_lost` alone, and neve
 record of Mondo's names; a lost default one by `btrfs_default` alone.  What it excuses with a
 reason of ours is by two sections: mondo-layout.md, "btrfs" (the top directory's time), and
 mondo-unpack.md, "Two more systems" (the time of a place where something was mounted by
-hand).  `judge-test.py` has 347 tests on the cells of stage 2 with that, and 52 on those of
+hand).  `judge-test.py` has 347 tests on the cells of stage 2 with that, and 76 on those of
 stage 3, none wrong (2026-12-27): records of stage 2 that are made into a btrfs, on both
 sides, since no kept cell of that stage has one.
+
+It has to be given the newest judgement of the cells, by its name:
+
+    judge-test.py /home/m/mondostuff/stage2 judged-a7a36efe
+    judge-test.py /home/m/mondostuff/stage3 judged-final
+
+Without the name it takes the layouts of the day of the restore.  Those of stage 2 are of an
+older bko-mondo, and then `devuan6`, `elementary8` and `kali` are wrong as they were kept (seen):
+two layouts don't say yet that `/media` is left out, and for the third bko-mondo's tests had no
+reason yet for the name of an LVM device.
 
 **A class for what the source changed meanwhile: "as Mondo read it".**  The source runs
 while it is backed up, and its record is made after that.  So a file can have another mode,

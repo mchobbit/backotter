@@ -6,6 +6,10 @@ planted in them must be found, each by itself.
                                            of stage 3; only the plants whose names match
                                            PATTERN
 
+SUB is the newest judgement of them: judged-a7a36efe for stage 2, judged-final for stage 3.
+Without it the layouts are those of the restore.  In stage 2 an older bko-mondo made them,
+and three kept cells are WRONG by them: devuan6, elementary8 and kali.
+
 Nothing in RECORDS is changed: a plant works on a directory of links, in which the file
 that it changes is a copy, or on the two file records in memory.  It ends with 1 if a
 plant passes, or fails for another reason than its own.
@@ -580,6 +584,30 @@ def large_big(size):
     return plant
 
 
+MOD, PC = "boot/grub2/i386-pc/acpi.mod", "boot/grub2/i386-pc"
+
+
+def by_root(*paths, user="unconfined_u"):
+    """PATHS had that user in their SELinux label on the source, as what root installs has."""
+    return several(*(path(p, "a", xattrs={"security.selinux": f"{user}:object_r:boot_t:s0\0".encode().hex()}) for p in paths))
+
+
+def grubs(c):
+    """All that GRUB's installer wrote anew with the bytes that it had, as root had it before."""
+    some = [p for p, v in c.files.a.items() if re.match(r"boot/grub2/(i386-pc|locale|fonts)/", p) and v["type"] == "file" and v["sha256"] == c.files.b.get(p, {}).get("sha256")]
+    assert len(some) == 231 and {MOD, "boot/grub2/locale/de.mo", "boot/grub2/fonts/unicode.pf2"} <= set(some), len(some)
+    by_root(*some)(c)
+
+
+def both(p, like=MOD, **new):
+    """P on both sides, as the file LIKE is there but for what is NEW, and root's on the source."""
+    def plant(c):
+        for side in "a", "b":
+            c.path(p, side, **{**getattr(c.files, side)[like], **new})
+        by_root(p)(c)
+    return plant
+
+
 def of_loader(plant):
     return lambda c: plant(loader(c))(c)
 
@@ -965,6 +993,27 @@ PLANTS = [
     ("boot stage: another user on a loader entry", FU, of_loader(lambda p: xattr(p, "security.selinux", b"user_u:object_r:boot_t:s0\0".hex())), "COMPARE", "files: selinux 1 no document.*loader/entries"),
     ("boot stage: another user on a loader entry that it left as it was", FU, of_loader(lambda p: lambda c: c.path(p, sha256=c.files.a[p]["sha256"])), "COMPARE", "files: selinux 1 no document.*loader/entries"),
     ("boot stage: the policy's user on another file of /boot", FU, lambda c: label(next(p for p in sorted(c.files.b) if p.startswith("boot/config-")), "boot_t")(c), "COMPARE", "files: selinux 1 no document.*boot/config-"),
+    ("boot stage: root's files that GRUB's installer wrote anew", FE, grubs, None, ""),
+    ("boot stage: root's core.img, which GRUB's installer makes", FE, both(f"{PC}/core.img"), None, ""),
+    ("boot stage: a module that GRUB's installer left as it was", FE, several(by_root(MOD), lambda c: c.path(MOD, mtime=c.files.a[MOD]["mtime"])), "COMPARE", "files: selinux 1 no document.*acpi.mod$"),
+    ("boot stage: a module with a time from before the backup", FE, several(by_root(MOD), lambda c: c.path(MOD, mtime=c.files.start - 1)), "COMPARE", "files: selinux 1 no document.*acpi.mod$"),
+    ("boot stage: a module written after bko-holt's log", FE, several(by_root(MOD), lambda c: c.path(MOD, mtime=c.files.b["var/log/bko-holt/load.log"]["mtime"] + 1)), "COMPARE", "files: selinux 1 no document.*acpi.mod$"),
+    ("boot stage: a module that the source wrote after the backup began", FE, several(by_root(MOD), lambda c: c.path(MOD, "a", mtime=c.files.start + 1)), "COMPARE", "files: selinux 1 no document.*acpi.mod$"),
+    ("boot stage: a module with other bytes than the source's", FE, several(by_root(MOD), path(MOD, "a", sha256="planted")), "COMPARE", "files: selinux 1 no document.*acpi.mod$"),
+    ("boot stage: a module with other bytes than the package's", FE, both(MOD, sha256="planted"), "COMPARE", "files: selinux 1 no document.*acpi.mod$"),
+    ("boot stage: a module of another SELinux user on the source", FE, by_root(MOD, user="staff_u"), "COMPARE", "files: selinux 1 no document.*acpi.mod$"),
+    ("boot stage: a module that isn't the policy's user's", FE, several(by_root(MOD), xattr(MOD, "security.selinux", b"user_u:object_r:boot_t:s0\0".hex())), "COMPARE", "files: selinux 1 no document.*acpi.mod$"),
+    ("boot stage: a module that is root's now, and was the policy's", FE, xattr(MOD, "security.selinux", b"unconfined_u:object_r:boot_t:s0\0".hex()), "COMPARE", "files: selinux 1 no document.*acpi.mod$"),
+    ("boot stage: a module of another type", FE, several(by_root(MOD), label(MOD, "etc_t")), "COMPARE", "files: selinux 1 no document.*acpi.mod$"),
+    ("boot stage: a module without a label", FE, several(by_root(MOD), xattr(MOD, "security.selinux", None)), "COMPARE", "files: selinux 1 no document.*acpi.mod$"),
+    ("boot stage: the log has no run of GRUB's installer", FE, several(grubs, text("restore/load.log", lambda t: t.replace("grub2-install --target", "planted --target"))), "COMPARE", "files: selinux 231 no document"),
+    ("boot stage: GRUB's installer ran for another platform", FE, several(by_root(MOD), text("restore/load.log", lambda t: t.replace("--target=i386-pc", "--target=x86_64-efi"))), "COMPARE", "files: selinux 1 no document.*acpi.mod$"),
+    ("boot stage: a file beside the modules that GRUB doesn't have", FE, both(f"{PC}/planted.mod"), "COMPARE", "files: selinux 1 no document.*planted.mod$"),
+    ("boot stage: a font that GRUB doesn't have", FE, both("boot/grub2/fonts/planted.pf2"), "COMPARE", "files: selinux 1 no document.*planted.pf2$"),
+    ("boot stage: a module in a directory below", FE, both(f"{PC}/planted/acpi.mod"), "COMPARE", "files: selinux 1 no document.*planted/acpi.mod$"),
+    ("boot stage: a link beside the modules", FE, both(MOD, type="symlink"), "COMPARE", "files: selinux 1 no document.*acpi.mod$"),
+    ("boot stage: the modules' directory", FE, by_root(PC), "COMPARE", "files: selinux 1 no document.*i386-pc$"),
+    *((f"boot stage: {n}, which GRUB's installer doesn't write", FE, both(f"boot/grub2/{n}"), "COMPARE", f"files: selinux 1 no document.*{n}$") for n in ("grub.cfg", "grubenv", "device.map", "user.cfg")),
     ("FAT: another attribute", FU, unpack("/boot/efi/EFI: security.selinux: Not", "/boot/efi/EFI: user.planted: Not"), "COMPARE", "unpack 1 .*user.planted: Not supported"),
     ("FAT: another error", FU, unpack("/boot/efi/EFI: security.selinux: Not supported (os error 95)", "/boot/efi/EFI: security.selinux: Permission denied (os error 13)"), "COMPARE", "unpack 1 .*Permission denied"),
     ("FAT: the same of a file that isn't on a FAT", FU, unpack("/boot/efi/EFI: security.selinux", "/boot/grub2: security.selinux"), "COMPARE", "unpack 1 .*security.selinux: Not supported.*boot/grub2"),

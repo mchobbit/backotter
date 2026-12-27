@@ -441,12 +441,17 @@ TOP_BAND = 0.22
 # its own pixels (GRUB scales it to fill the screen and cuts what is over, the same on both
 # sides: desktop-image-scale-method "crop"), for the first screen and Other Options...; "text":
 # points in thousandths of the screen, for terminal.jpg, which GRUB stretches to it (the frame
-# after Enter, "c", "e").  A frame shows the design when DESIGN_SHARE of the points on the
-# screen, and DESIGN_POINTS of them at least, are within DESIGN_NEAR of their colour.  An entry
+# after Enter, "c", "e"); "upright", if a design has it: the same, for the picture that the
+# theme stretches over upright screens.  A frame shows the design when DESIGN_SHARE of the points on the
+# screen, and DESIGN_POINTS of them at least, are within DESIGN_NEAR of their colour; and when the
+# lighter half of these is lighter than the darker half on the screen too, by DESIGN_STEP of what it
+# should be.  "text"'s points are all near one dark colour, and a flat screen of it, or the splash with
+# a panel on it, is no design.  (On real frames the step is 0.95 and more.)  An entry
 # is what "stick/art/make-grub-art.py --probes NAME" prints; test_grub_theme.py checks it.
 DESIGN_SHARE = 0.8
 DESIGN_POINTS = 8
 DESIGN_NEAR = 16
+DESIGN_STEP = 0.7
 GRUB_DESIGNS = [
     {"name": "golden-river", "size": (2520, 1080),
      "menu": [
@@ -463,6 +468,28 @@ GRUB_DESIGNS = [
          (981, 540, "422119"), (379, 570, "5A382C"), (768, 596, "4F2D23"), (585, 622, "59372B"),
          (256, 629, "4D2B21"), (93, 662, "371A14"), (506, 685, "45211B"), (172, 762, "44231C"),
          (918, 766, "371B15"), (725, 807, "3D211B"), (306, 833, "5A3932"), (270, 862, "371D17")]},
+    {"name": "hello", "size": (2520, 1080),
+     "menu": [
+         (1333, 145, "FDF3E7"), (1891, 145, "FDF4E8"), (1681, 205, "FDF5E8"), (1921, 277, "F7EDE1"),
+         (1483, 289, "F7EDE1"), (1333, 367, "FAF0E4"), (1543, 511, "130A07"), (1927, 523, "150C08"),
+         (1885, 529, "FAFAFA"), (1525, 535, "FAFAFA"), (1903, 559, "130A07"), (1537, 565, "140B07"),
+         (1633, 637, "35231D"), (1807, 637, "35231D"), (1651, 661, "0D0705"), (1741, 661, "291A16"),
+         (1783, 667, "0C0705"), (1741, 679, "251614"), (1693, 685, "231613"), (1735, 703, "1E1311"),
+         (1927, 991, "FEFDF9"), (1519, 1003, "FDFBF5"), (1747, 1063, "F9F1E4"), (1393, 1069, "F4EBDD")],
+     "upright": [
+         (9, 572, "F7EDE1"), (985, 572, "F7EDE1"), (900, 660, "EFE5D9"), (87, 674, "F0E6DA"),
+         (485, 738, "271815"), (493, 738, "271815"), (501, 738, "271815"), (509, 738, "271815"),
+         (517, 738, "261814"), (485, 743, "251614"), (493, 743, "251714"), (501, 743, "251714"),
+         (509, 743, "241713"), (517, 743, "241613"), (485, 748, "221512"), (509, 748, "221512"),
+         (9, 777, "F2E8DC"), (985, 782, "F1E8DC"), (71, 826, "EAE0D4"), (985, 889, "EAE1D4"),
+         (40, 918, "FDFDF8"), (314, 918, "FDFDF8"), (985, 918, "FDFDF8"), (509, 928, "FDFBF5")],
+     "text": [
+         (4, 7, "333C4B"), (856, 7, "333C4B"), (429, 74, "333C4B"), (664, 251, "2D3645"),
+         (939, 362, "222B3A"), (527, 374, "1C2534"), (525, 377, "1B2433"), (916, 396, "1C2533"),
+         (743, 429, "182231"), (854, 474, "121B2A"), (660, 481, "101928"), (816, 574, "1B2433"),
+         (650, 577, "1C2533"), (475, 585, "323B4A"), (766, 618, "101927"), (87, 625, "313A49"),
+         (720, 725, "303948"), (904, 833, "1B2433"), (493, 837, "1B2534"), (581, 922, "192231"),
+         (993, 922, "192231"), (587, 937, "1E2736"), (991, 937, "1C2534"), (325, 988, "323B4A")]},
 ]
 # A screendump every SCREEN_STEP s while the system comes up, every SHUTDOWN_STEP s while it
 # powers off (plymouth's shutdown splash is up for a few seconds), and QEMU given SHUTDOWN_WAIT_S
@@ -1520,20 +1547,26 @@ def write_png(path: str, w: int, h: int, px: bytes) -> None:
 def grub_design(w: int, h: int, px: bytes) -> str:
     """The name of the design in GRUB_DESIGNS that a screendump shows, "" when it shows none."""
     def shows(points: list[tuple[int, int, str]], place) -> bool:
-        near = seen = 0
+        seen, near = 0, []                          # near: (what the point's colour adds up to, what it should)
         for x, y, colour in points:
             sx, sy = place(x, y)
             if 0 <= sx < w and 0 <= sy < h:
                 at, want = (sy * w + sx) * 3, bytes.fromhex(colour)
                 seen += 1
-                near += all(abs(a - b) <= DESIGN_NEAR for a, b in zip(px[at:at + 3], want))
-        return seen >= DESIGN_POINTS and near >= DESIGN_SHARE * seen
+                if all(abs(a - b) <= DESIGN_NEAR for a, b in zip(px[at:at + 3], want)):
+                    near.append((sum(px[at:at + 3]), sum(want)))
+        if seen < DESIGN_POINTS or len(near) < DESIGN_SHARE * seen:
+            return False
+        near.sort(key=lambda n: n[1])
+        half = len(near) // 2
+        step, wanted = (sum(n[i] for n in near[-half:]) - sum(n[i] for n in near[:half]) for i in (0, 1))
+        return step >= DESIGN_STEP * wanted
 
     for d in GRUB_DESIGNS:
         pw, ph = d["size"]
         scale = max(w / pw, h / ph)
         if (shows(d["menu"], lambda x, y: (int((x - pw / 2) * scale + w / 2), int((y - ph / 2) * scale + h / 2)))
-                or shows(d["text"], lambda x, y: (x * w // 1000, y * h // 1000))):
+                or any(shows(d.get(k, []), lambda x, y: (x * w // 1000, y * h // 1000)) for k in ("upright", "text"))):
             return d["name"]
     return ""
 

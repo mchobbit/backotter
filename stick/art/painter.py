@@ -159,6 +159,18 @@ def flat(path, n):
     return out + [p]
 
 
+def flat_all(path):
+    """The points of a closed curve of any pieces, 12 to each."""
+    out, p = [], path.c[0][1]
+    for k in path.c[1:]:
+        if k[0] == "C":
+            out += [bezier(p, k, i / 12) for i in range(12)]
+        elif k[0] == "L":
+            out.append(p)
+        p = k[-1] if k[0] != "Z" else p
+    return out
+
+
 def taper(pts, widths, caps=False):
     """A brush stroke: the outline of varying width along a smooth curve through PTS."""
     S = flat(spl(pts, False), 12)
@@ -359,6 +371,69 @@ class Group:
         t._box(x, y, x + a.shape[1], y + a.shape[0])
         t.a = np.concatenate([a[..., None] * rgb(col)[None, None], a[..., None]], -1) * al
         self.put(t)
+
+    def under(self, x, y):
+        """The picture's own premultiplied RGBA at the point X, Y (of the nearest pixel inside it)."""
+        x, y = app(self.m, (x, y))
+        return self.a[min(max(int(y) - self.y0, 0), self.h - 1), min(max(int(x) - self.x0, 0), self.w - 1)]
+
+    def hairs(self, hairs, width, al):
+        """Fine hairs over the picture: (x, y, angle, angle of the outer half, length, colour)."""
+        su = cairo.ImageSurface(cairo.FORMAT_ARGB32, self.w, self.h)
+        c = cairo.Context(su)
+        c.translate(-self.x0, -self.y0)
+        c.transform(cairo.Matrix(*self.m))
+        for x, y, a, b, ln, col in hairs:
+            a, b = math.radians(a), math.radians(b)
+            mx, my = x + math.cos(a) * ln / 2, y + math.sin(a) * ln / 2
+            ex, ey = mx + math.cos(b) * ln / 2, my + math.sin(b) * ln / 2
+            nx, ny = -math.sin(a) * width / 2, math.cos(a) * width / 2
+            c.set_source_rgba(*(float(v) for v in col), al)
+            c.move_to(x + nx, y + ny)
+            c.curve_to(mx + nx, my + ny, mx + nx, my + ny, ex, ey)
+            c.curve_to(mx - nx, my - ny, mx - nx, my - ny, x - nx, y - ny)
+            c.fill()
+        su.flush()
+        a = np.frombuffer(su.get_data(), np.uint8).reshape(self.h, self.w, 4).astype(np.float32) / 255
+        t = Group.__new__(Group)
+        t._box(self.x0, self.y0, self.x0 + self.w, self.y0 + self.h)
+        t.a = a[..., [2, 1, 0, 3]]
+        self.put(t)
+
+    def fur(self, region, angle, length, n, seed, width, var, al=.55):
+        """N hairs with their roots in REGION where the picture is opaque, each in the colour under it, a
+        little varied (VAR).  ANGLE(x, y) and LENGTH(x, y) say how they lie."""
+        rng, out = np.random.default_rng(seed), []
+        xs, ys = rng.uniform(region[0], region[2], n), rng.uniform(region[1], region[3], n)
+        for x, y, j, k, b, c in zip(xs, ys, rng.normal(0, 1, n), rng.uniform(.7, 1.25, n), rng.normal(0, 9, n),
+                                    rng.normal(0, 12, n)):
+            q = self.under(x, y)
+            if q[3] >= .9:
+                a = angle(x, y) + b
+                out.append((x, y, a, a + c, length(x, y) * k, np.clip(q[:3] * (1 + var * j) + .02 * j, 0, 1)))
+        self.hairs(out, width, al)
+
+    def edge_fur(self, path, length, seed, width, var=.08, al=.7, step=2.2, spread=12, lean=lambda x, y: 0,
+                 short=lambda x, y: 1, keep=lambda x, y: True):
+        """Hairs all along the closed curve PATH, outwards and LEAN(x, y) degrees more, so that its edge
+        is soft; SHORT(x, y) shortens them."""
+        rng, pts, out, carry = np.random.default_rng(seed), flat_all(path), [], 0
+        turn = 90 if sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(pts, pts[1:] + pts[:1])) > 0 else -90
+        for a, b in zip(pts, pts[1:] + pts[:1]):
+            ln, t = math.dist(a, b), carry
+            if ln < 1e-6:
+                continue
+            th = math.degrees(math.atan2(b[1] - a[1], b[0] - a[0])) - turn
+            while t < ln:
+                x, y, q = a[0] + (b[0] - a[0]) * t / ln, a[1] + (b[1] - a[1]) * t / ln, rng.uniform(1, 5)
+                x, y = x - math.cos(math.radians(th)) * q, y - math.sin(math.radians(th)) * q
+                u, w = self.under(x, y), th + lean(x, y) + rng.normal(0, spread)
+                size, tone = rng.uniform(.6, 1.3), 1 + var * rng.normal()
+                if u[3] >= .6 and keep(x, y):
+                    out.append((x, y, w, w, (length * size + 3) * short(x, y), np.clip(u[:3] / u[3] * tone, 0, 1)))
+                t += step
+            carry = t - ln
+        self.hairs(out, width, al)
 
     def text(self, x, y, t, font, size, col, anchor="l", track=0):
         """T on baseline Y in the font file FONT; its width.  ANCHOR l or m; TRACK in 1/1000 em."""

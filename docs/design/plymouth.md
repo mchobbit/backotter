@@ -31,11 +31,12 @@ PL10. Linux image only (`backotter-live-linux-*.img`, from
 `stick/make-img.sh`): amd64 first, arm64 as far as the facts below allow.
 The other six platforms keep their own loaders and consoles.
 
-**GRUB's look changed on 2026-12-27.** The user chose "Golden River", a
-sunset picture with an otter, from five designs. GRUB's menu no longer looks
-like the splash. The splash itself is unchanged. The sections "The look" and
-"GRUB theme" describe what is built now; the results of PL1 and PL10 are
-from the older, plain blue-grey menu.
+**GRUB's look changed on 2026-12-27.** The user chose three of five designs.
+Two are built: "Golden River", a sunset picture with an otter, and "Hello", a
+large otter beside a white card, which the menu shows. "Origami" is the
+third. GRUB's menu no longer looks like the splash. The splash itself is
+unchanged. The sections "The look" and "GRUB theme" describe what is built
+now; the results of PL1 and PL10 are from the older, plain blue-grey menu.
 
 The plan builds on the branch `bko-rescue` (RT13, built 2026-12-19:
 the launcher on tty1, its font pick, the dry-run entry, boot-test.py's new
@@ -369,17 +370,23 @@ Proposed (OQ1, OQ2):
 - **No Secure Boot warning badge:** the theme ships no `emblem-warning.png`
   (two-step draws it only when SB is off and the file is there).
 - **No end animation:** `UseEndAnimation=false`, for the boot-time budget.
-- **GRUB:** the design "Golden River": a picture of an otter that floats on
-  its back in a river at sunset, the name BackOtter, the line "Take your
-  time. We'll do this together.", three tall rows with an icon and smooth
-  lettering, and a white pill behind the selected one. "GRUB theme" has the
-  rest.
+- **GRUB** has designs of its own ("GRUB theme" has the rest):
+  - **Hello**, the one the menu shows: a cream wall, a small "BackOtter", a very
+    large "Hello.", the line "Let's look after this PC.", and a white card with
+    three rows. Each row has a coloured icon, a title, a short explanation and
+    an arrow. The selected row is honey yellow. A very large otter looks over
+    a ledge beside the card, its paws on the edge.
+  - **Golden River**: a picture of an otter that floats on its back in a river
+    at sunset, the name BackOtter, the line "Take your time. We'll do this
+    together.", three tall rows with an icon and smooth lettering, and a white
+    pill behind the selected one.
 
 HiDPI: plymouth has no @2x lookup. It draws 1x images upscaled by its device
 scale (2 at 2880x1620 and above, force-scale-guessing.patch). Ship 1x assets
 only; they go a little soft on 4K screens. GRUB does not scale fonts at all:
 Unifont 16 is small on a 4K panel (OQ7). GRUB's first screen has no such text:
-its words are pictures, in four sizes.
+its words are pictures, in four sizes (Golden River) or five (Hello). In Hello
+the same is true of "Other Options...".
 
 ## Where everything goes
 
@@ -416,12 +423,17 @@ since a missing or bad picture costs a "Press any key" wait at every menu
 level (PL1a; "GRUB theme"). `stick/grub/check-theme.py` does that check, for
 every directory in `stick/grub/themes/`:
 
-- theme.txt, options.txt, terminal.jpg and the three entries' icons are there;
-- so is every picture the two theme files name, quoted or bare (comments don't
+- theme.txt, options.txt and terminal.jpg are there, and the three entries'
+  icons, unless the design has the file drawn-rows.txt: then theme.txt has the
+  rows' words in other pictures and says which (`# row: TITLE`);
+- so is every picture the theme files name, quoted or bare (comments don't
   count), and at least one piece of each `NAME_*.png` box;
 - each PNG has 8-bit RGB or RGBA and is not interlaced, and each JPEG is
   baseline, 8-bit, in three colours: what GRUB's png.c and jpeg.c read;
 - no font is named but "GNU Unifont Regular 16".
+
+After make-img.sh has written the menu, `check-theme.py --rows` compares each
+`# row:` list with the menu's titles ("GRUB theme", "Rows that are pictures").
 
 **Size budget.** At most 10 MiB more in the squashfs and 6 MiB more in the
 casper initrd (today 779.3 MB and 83 MB). The run-from-RAM copy (849 MiB,
@@ -852,7 +864,7 @@ amd64 only:
 if [ "$grub_platform" = "pc" ]; then insmod vbe; insmod png; insmod jpeg; insmod gfxmenu; insmod gfxterm_background; fi
 set gfxmode=auto
 set bko_design_dir=
-if [ -z "$bko_design" -o ! -f "$prefix/themes/$bko_design/theme.txt" ]; then set bko_design=golden-river; fi
+if [ -z "$bko_design" -o ! -f "$prefix/themes/$bko_design/theme.txt" ]; then set bko_design=hello; fi
 if [ "$bko_menu" != "text" -a -f "$prefix/themes/$bko_design/theme.txt" ]; then
     if loadfont unicode; then
         if terminal_output --append gfxterm; then
@@ -888,7 +900,8 @@ the $bko_entry line                    (still last)
   variable earlier today. If something does one day and names a design that
   is not in the image, the block takes `GRUB_DESIGN`'s. If that one is
   missing too, the menu is plain. How a user will choose a design is not
-  decided ("Open questions", OQ21).
+  decided ("Open questions", OQ21). The next points are about Golden River;
+  "Hello" below says what is different there.
 - **The first screen** (theme.txt). GRUB can load no smooth font under Secure
   Boot, so each row is a picture, with its icon and its words. GRUB finds it by
   the entry's class: `--class restore` gives `icons/restore.png`. The
@@ -896,7 +909,9 @@ the $bko_entry line                    (still last)
   tests; the theme moves it out of the screen (`item_icon_space`). So an entry
   with no picture would show nothing. Two things prevent that: make-img.sh
   refuses to build without the three pictures, and the menu's head takes
-  options.txt, which shows titles, when one is missing on the stick.
+  options.txt, which shows titles, when one is missing on the stick, or all of
+  them. (A design with the file drawn-rows.txt, such as Hello, is not asked for
+  them: its rows are other pictures.)
 - **Sizes.** GRUB scales the background picture to the screen, but not the
   rows, and a theme can't ask for the screen's size. It can calculate, though:
   a box as high as `700%-7620` is tall on a screen of 1270 lines and has no
@@ -942,6 +957,74 @@ the $bko_entry line                    (still last)
   which is built into the signed grubx64.efi and is in the ISO's `i386-pc`).
   It has no border: with one, GRUB shrinks the window at 640x480 and the
   sunset shows around it.
+- **Hello.** Its menu is laid out by `stick/art/hello_layout.py`, which writes
+  all its theme files:
+  - *Sharp words.* GRUB makes pictures larger or smaller, but not well. So
+    each picture with words is drawn for each size it shows at: 50, 75, 100,
+    133 and 200 per cent. The words are plain pictures, which GRUB does not
+    draw again after an arrow key. Only the honey bar behind them moves.
+  - *Sizes.* The canvases are Golden River's. Exactly one menu shows, whole,
+    at every size from 600x480 up:
+
+    | Screen's lines | Screen's columns | Menu | Where |
+    |---|---|---|---|
+    | 480 to 622 | any | 50% | left |
+    | 627 to 864 | 798 and more | 75% | left |
+    | 871 to 1252 | 798 to 1258 | 75% | left |
+    | 871 to 1252 | 1277 and more | 100% | left |
+    | 1268 to 1700 | 1310 and more | 133% | left |
+    | 1723 to 4320 | 2534 and more | 200% | left |
+    | 627 to 4320 | up to 790 | 50% | middle |
+    | 1268 to 1700 | 798 to 1290 | 75% | middle |
+    | 1723 to 4320 | 798 to 2400 | 100% | middle |
+
+    The key line has no room beside the paw on some nearly square screens. So
+    it is smaller there: at 1268 to 1700 lines and 1310 to 1700 columns; and
+    at 871 to 1252 lines and 798 to 1258 columns, where it also leaves out "e"
+    and "c" (both keys still work). In the last menu of the table it is in the
+    middle under the upright picture, and at the left beside the wide one.
+
+    Between two of these sizes (for example at 623 to 626 lines, or 1259 to
+    1276 columns) the menu shows, but not in its right place. We know of no
+    screen of such a size.
+  - *Every shape.* Wide screens show the middle of one picture, 21:9, with the
+    otter at the right. On narrower ones the card covers an ear and a cheek, but
+    never an eye, the nose or the mouth. Upright screens show a second
+    picture, with the otter below the menu. Some shapes are not solved so
+    well. Upright screens with fewer than 1268 lines and 798 or more columns
+    (810x1080, 864x1152, 900x1200) keep the wide picture, and show a bit less
+    than half of the face. So do 1920x2160 and 2560x2880, with about half of
+    it, and square screens, with about 60 per cent. The menu and the key line
+    are whole and readable on all of these. On screens wider than 21:9 GRUB
+    enlarges the picture and cuts its top and bottom. The ledge is then out of
+    sight at 32:9 and the key line stands on the wall. No letter is lost.
+  - *Two strips of wall.* A menu that is switched off still has 32 lines or 32
+    columns, with its pictures pressed into them. Two strips of plain wall,
+    at the top and at the left, cover that. So the wall has one colour from
+    left to right, and every menu keeps 32 pixels free on those sides.
+  - *Rows that are pictures.* "Other Options..." has the same look, with 11 rows
+    under UEFI (options-efi.txt) and 9 under BIOS (options-pc.txt). The words
+    are drawn, so they could become wrong when the menu changes: another
+    serial port, or other firmware entries from Ubuntu. Each file
+    therefore lists the titles it shows, and make-img.sh compares them with the
+    menu it has just written. An entry whose title it can't read counts as
+    different. If the list in options-efi.txt or
+    options-pc.txt is different, make-img.sh warns and leaves that file out.
+    The submenu then takes options.txt, which shows GRUB's own titles in
+    Unifont 16. If theme.txt's list is different, the build stops. Any design
+    can have such files: Golden River could too, and has none so far.
+  - *After Enter* the same room is dark, in the tint of the splash's #1F2937,
+    with the otter still there, out of focus. So the step from the light menu
+    to the splash looks like a lamp that goes out. On upright screens GRUB
+    stretches this picture, and the otter looks tall and thin.
+  - *The countdown* is at the top right.
+  - *Cost* (one KVM host, 2026-12-27; the old blue-grey theme in brackets).
+    The menu is on the screen 0.6 to 0.8 s later than with the old theme:
+    1920x1080 under UEFI 2.8 s (2.2 s), BIOS 1.3 s (0.7 s); 3840x2160 with the
+    disk at 5 MB/s 3.7 s (2.9 s), BIOS 2.0 s (1.2 s). An arrow key takes 0.4 s
+    (0.3 s). Esc from "Other Options..." takes up to 2.5 s (0.7 s; Golden River
+    1.4 s), since GRUB then loads both theme files again. The design adds
+    about 1.5 MB to the image, Golden River 0.65 MB.
 - **The pictures** come from `stick/art/make-grub-art.py`, which needs cairo,
   numpy, Pillow and the fonts Quicksand and Lato (both under the SIL Open Font
   License 1.1; only drawn letters ship, no font). No image build runs it. The
@@ -1052,7 +1135,7 @@ and later) it writes PNGs directly.
 - New checks there:
   - `grub-theme`: a screendump while GRUB waits shows a design of GRUB's
     (UEFI, UEFI+SB and BIOS). boot-test.py has a list of them, `GRUB_DESIGNS`:
-    for each, points of its two pictures with their colours. It still knows
+    for each, points of its pictures with their colours. It still knows
     the older menu, #1F2937 with the logo at the top, for older images.
   - `splash-shown`: some screendump between kernel start and tty1's console
     is mostly #1F2937.
@@ -1287,8 +1370,8 @@ img-publish.
   HiDPI variants, since plymouth has no @2x lookup.
 - **OQ2. Which colours?** Recommendation: the GUI branch's palette (#1F2937
   background, #2563EB accent, #F3F4F6 text, #B91C1C for errors), so splash,
-  GRUB and the coming GUI look like one product. (Since 2026-12-27 GRUB has
-  Golden River's colours; the splash keeps these.) The TUI keeps Whiptail's
+  GRUB and the coming GUI look like one product. (Since 2026-12-27 GRUB's
+  designs have colours of their own; the splash keeps these.) The TUI keeps Whiptail's
   blue (rescue-tui.md, approved).
 - **OQ3. Spinner or progress bar at boot?** Recommendation: the spinner. A
   boot-up bar on a live medium is a 60 s guess. The bar is for the RAM copy
@@ -1401,12 +1484,12 @@ img-publish.
 - **OQ21. Who chooses GRUB's design, and when?** Open. The user wants three
   designs in the end (Golden River, Hello, Origami), with Hello as the default,
   and has not decided whether the user of a stick chooses at backup time or at
-  restore time. Golden River is the only one built, so it is the default for
-  now. All that is ready: every image holds every design, and `$bko_design`
+  restore time. Golden River and Hello are built, and Hello is the default.
+  All that is ready: every image holds every design, and `$bko_design`
   names the one to show.
 - **OQ22. Should the splash get GRUB's look?** Open. The menu is now a warm
   picture and the splash after it a flat blue-grey. The dark picture that GRUB
-  shows after Enter softens the change.
+  shows after Enter softens the change. Hello's is blue-grey already.
 
 ## Order of work (after approval; source changes by High-effort Opus subagents)
 

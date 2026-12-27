@@ -222,14 +222,17 @@ if [ "$bko_menu" != "text" -a -f "$prefix/themes/$bko_design/theme.txt" ]; then
             if [ -f "$bko_design_dir/terminal.jpg" ]; then background_image "$bko_design_dir/terminal.jpg"; fi
             set theme=$bko_design_dir/theme.txt
             for i in restore backup options; do
-                if [ ! -f "$bko_design_dir/icons/$i.png" ]; then set theme=$bko_design_dir/options.txt; fi
+                if [ ! -f "$bko_design_dir/drawn-rows.txt" -a ! -f "$bko_design_dir/icons/$i.png" ]; then set theme=$bko_design_dir/options.txt; fi
             done
             export theme
         fi
     fi
 fi
 export bko_design_dir""" % GRUB_DESIGN
-GRUB_SUBMENU = 'if [ -n "$bko_design_dir" ]; then set theme=$bko_design_dir/options.txt; fi'
+GRUB_SUBMENU = """if [ -n "$bko_design_dir" ]; then
+    set theme=$bko_design_dir/options.txt
+    if [ -f "$bko_design_dir/options-$grub_platform.txt" ]; then set theme=$bko_design_dir/options-$grub_platform.txt; fi
+fi""".replace("\n", "\n    ")
 
 
 def spec_menu(test=True, serial="ttyS0", hide_restore=False, timeout=None, lowmem_everywhere=False):
@@ -1983,7 +1986,8 @@ def fake_esp(path, arch):
         subprocess.run(c, check=True, capture_output=True, env=env)
 
 
-def fake_inputs(tmp, arch, holt_runs=True, api_file=None, initrd_drop=(), theme_drop=(), initrd_over=None):
+def fake_inputs(tmp, arch, holt_runs=True, api_file=None, initrd_drop=(), theme_drop=(), initrd_over=None,
+                stock_grub=None):
     """A stock ISO with the files make-img.sh reads and drops, its UEFI El Torito
     image appended as partition 2, and slim and layer directories as
     slim-base-layer.sh and build-backotter-layer.sh would leave them.  API_FILE:
@@ -1991,11 +1995,12 @@ def fake_inputs(tmp, arch, holt_runs=True, api_file=None, initrd_drop=(), theme_
     layer from before it).  HOLT_RUNS=False: the layer's bko-holt can't run on
     this host (an arm64 layer on an amd64 host).  INITRD_DROP: the slim initrd's files
     (SLIM_INITRD's keys) left out; INITRD_OVER: {file: text} in place of SLIM_INITRD's;
-    THEME_DROP: the layer theme's (THEME_FILES') left out."""
+    THEME_DROP: the layer theme's (THEME_FILES') left out.  STOCK_GRUB: the stock menu, not
+    STOCK_GRUB[ARCH]."""
     iso = os.path.join(tmp, "iso")
     base = "ubuntu-server-minimal"
     files = {
-        "boot/grub/grub.cfg": STOCK_GRUB[arch],
+        "boot/grub/grub.cfg": stock_grub or STOCK_GRUB[arch],
         ".disk/info": f'Ubuntu-Server 26.04.1 LTS "Resolute Raccoon" - Release {arch} (20260826)\n',
         ".disk/casper-uuid-generic": "0a1b2c3d-0000-4000-8000-00000000abcd\n",
         f"casper/{base}.squashfs": "stock base\n", f"casper/{base}.manifest.full": "x\n",
@@ -2065,10 +2070,15 @@ def bash_major():
     tool(c) for c in ("xorriso", "mksquashfs", "cpio", "unmkinitramfs", "mkfs.vfat", "mtype", "blkid")),
     "needs Linux's xorriso, mksquashfs, cpio, initramfs-tools, dosfstools, mtools, blkid and bash 4")
 class MakeImgMenu(unittest.TestCase):
-    def make(self, arch, *opts, **inputs):
+    def make(self, arch, *opts, rows_check="", **inputs):
+        """ROWS_CHECK: shell to run in place of check-theme.py --rows."""
         tmp = tempfile.mkdtemp(prefix=f"a4-img-{arch}-")
         self.addCleanup(shutil.rmtree, tmp)
         iso, slim, layer, stubs = fake_inputs(tmp, arch, **inputs)
+        if rows_check:
+            with open(os.path.join(stubs, "python3"), "w") as f:
+                f.write(f'#!/bin/sh\ncase "$*" in *"check-theme.py --rows"*) {rows_check} ;; esac\nexec {tool("python3")} "$@"\n')
+            os.chmod(f.name, 0o755)
         out = os.path.join(tmp, "out")
         os.mkdir(out)
         env = dict(os.environ, PATH=stubs + ":" + TOOL_PATH)
@@ -2246,7 +2256,7 @@ class MakeImgMenu(unittest.TestCase):
                              [("bko-restore-ram", "restore"), ("bko-backup-ram", "backup"), ("other", "options")])
             lines = grub.splitlines()
             (sub,) = [n for n, ln in enumerate(lines) if ln.startswith("submenu ")]
-            self.assertEqual(lines[sub + 1], "    " + GRUB_SUBMENU)
+            self.assertEqual("\n".join(lines[sub + 1:sub + 5]), "    " + GRUB_SUBMENU)
             self.assertGreater(at, max(n for n, ln in enumerate(head) if "load_env" in ln or "bko_default" in ln))
             self.assertGreater(hook[0], at + len(block) - 1)
         else:
@@ -2283,7 +2293,6 @@ class MakeImgMenu(unittest.TestCase):
         themes = os.path.join(STICK, "grub", "themes")
         names = sorted(os.path.relpath(os.path.join(d, n), themes) for d, _, fs in os.walk(themes) for n in fs)
         self.assertIn(f"{GRUB_DESIGN}/theme.txt", names)
-        self.assertIn(f"{GRUB_DESIGN}/icons/restore.png", names)
         import hashlib
         for n in names:
             with open(os.path.join(themes, n), "rb") as f:
@@ -2294,6 +2303,29 @@ class MakeImgMenu(unittest.TestCase):
         self.assertNotIn("-partition_offset 16", self.layout)
         self.assertIn("  ./boot/grub/grub.cfg\n", md5)
         self.assertNotIn("./pool/", md5)
+
+    def test_other_firmware_entries_than_the_design_shows(self):
+        # Another Ubuntu's menu: Hello's pictures of "Other Options..."'s UEFI rows would be wrong, so
+        # that theme file stays out, and GRUB takes options.txt, which shows the titles.
+        for title in ("'Boot from the next disk'", "Memtest"):
+            stock = STOCK_GRUB["amd64"].replace("'Boot from next volume'", title)
+            self.assertNotEqual(stock, STOCK_GRUB["amd64"])
+            _, out, r = self.make("amd64", stock_grub=stock)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("warning: other rows than the menu's, so not in the image: hello/options-efi.txt\n", r.stderr)
+        (img,) = os.listdir(out)
+        r = subprocess.run(["xorriso", "-indev", os.path.join(out, img), "-find", "/boot/grub/themes/hello", "-name", "*.txt"],
+                           capture_output=True, text=True)
+        self.assertEqual(sorted(re.findall(r"/hello/([^']+)'$", r.stdout, re.M)),
+                         ["drawn-rows.txt", "options-pc.txt", "options.txt", "theme.txt"])
+
+    def test_the_rows_check_says_why_it_stops(self):
+        other, broken = "has other rows than the menu", "couldn't compare the GRUB designs' rows with the menu"
+        for code, says, not_says in ((3, other, broken), (1, broken, other), (2, broken, other)):
+            _, out, r = self.make("amd64", rows_check=f"exit {code}")
+            self.assertEqual((r.returncode, os.listdir(out)), (1, []), code)
+            self.assertIn(says, r.stderr)
+            self.assertNotIn(not_says, r.stderr)
 
     @unittest.skipUnless(shutil.which("busybox"), "needs busybox, whose ash is the initrd's shell")
     def test_live_media_that_never_comes(self):

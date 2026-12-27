@@ -46,12 +46,18 @@ def main(argv):
         print(f"make-grub-art.py: can't draw here: {grub_pieces.DRAWING}", file=sys.stderr)
         return 1
     if show:
-        print("\n".join(grub_pieces.probes(name) for name in argv))
+        for name in argv:
+            design = importlib.import_module(name.replace("-", "_"))
+            print(grub_pieces.probes(name, *getattr(design, "PROBES", ())))
         return 0
     for name in argv:
         design = importlib.import_module(name.replace("-", "_"))
         grub_pieces.write(name, design.outputs())
-        grub_menus.write(grub_pieces.directory(name), design.ROWS_AT)
+        # A design with a menu of its own shape writes its theme files itself (hello_layout.py).
+        if hasattr(design, "write_themes"):
+            design.write_themes(grub_pieces.directory(name))
+        else:
+            grub_menus.write(grub_pieces.directory(name), design.ROWS_AT)
     return 0
 
 

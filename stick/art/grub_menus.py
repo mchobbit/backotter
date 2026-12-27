@@ -15,6 +15,20 @@ ROWS_AT = 43
 FONT = '"GNU Unifont Regular 16"'
 OFF = 32                                # what GRUB makes of a size of 0 or less (grub_pieces.py)
 
+# The menu's entries as make-img.sh writes them, (picture, title), for the designs whose rows are
+# pictures: the first screen's; Other Options'; and those that only UEFI has, after them.
+FIRST_ROWS = (("restore", "Restore this PC"), ("backup", "Back up this PC"), ("options", "Other Options..."))
+OPTION_ROWS = (("restore", "Restore this PC (serial console ttyS0)"),
+               ("backup", "Back up this PC (serial console ttyS0)"),
+               ("menu", "BackOtter menu"),
+               ("menu", "BackOtter menu (safe graphics)"),
+               ("menu", "BackOtter menu (serial console ttyS0)"),
+               ("menu", "BackOtter menu (run from RAM)"),
+               ("menu", "BackOtter menu (run from RAM, serial console ttyS0)"),
+               ("look", "BackOtter rescue (dry run)"),
+               ("reboot", "Reboot"))
+UEFI_ROWS = (("chip", "UEFI firmware settings"), ("next", "Boot from next volume"))
+
 # (lines from, to, columns from, to; the rows' and the key line's per cent).  None: no limit.
 # A "to" is not quite sharp: for a few lines or columns more (beyond()) the menu stands as if the
 # screen were smaller.  The next menu starts right after them, so there is always exactly one.

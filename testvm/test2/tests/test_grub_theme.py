@@ -35,7 +35,18 @@ DESIGNS = sorted(p.name for p in THEMES.iterdir() if p.is_dir())
 HEIGHTS = [*range(480, 2401), *range(2401, 4321, 7), 4320]
 SHAPES = ((4, 3), (5, 4), (16, 10), (16, 9), (21, 9), (1, 1), (3, 4), (10, 16), (9, 16))
 UPRIGHT = ((600, 1024), (720, 1280), (768, 1024), (800, 1280), (1080, 1920), (1200, 1920), (1440, 2560), (2160, 3840))
+OTHERS = ((1152, 864), (1280, 720), (1280, 1024), (1366, 768), (1440, 900), (1600, 900), (1600, 1200), (1680, 1050),
+          (1920, 1200), (1920, 1440), (2256, 1504), (2560, 1080), (2560, 1600), (2880, 1800), (3440, 1440), (3840, 2400),
+          (4096, 2160), (5120, 2880), (2304, 1728))
+# Upright screens of other shapes, and nearly square ones.
+ODD = ((960, 1280), (1024, 1366), (1200, 1600), (1400, 2160), (1440, 1920), (1440, 2160), (1504, 2256), (1536, 2048), (1600, 2560),
+       (1620, 2160), (1668, 2224), (1800, 2880), (1824, 2736), (2000, 3000), (2048, 2732), (2160, 2880))
+SQUARE = ((1000, 1000), (1024, 1024), (1440, 1440), (1600, 1280), (1600, 1600), (1800, 1440), (1920, 1920), (1920, 2160), (2560, 2048),
+          (2560, 2880), (810, 1080), (864, 1152), (900, 1200))
 SIZES = ((640, 480), (800, 600), (1024, 768), (1280, 800), (1920, 1080), (2560, 1440), (3840, 2160))
+
+
+REAL = {*SIZES, *UPRIGHT, *OTHERS, *ODD, *SQUARE}
 
 
 def load(name, path):
@@ -47,7 +58,12 @@ def load(name, path):
 
 
 BT = load("grub_theme_boot_test", STICK / "boot-test.py")
-MENUS = load("grub_theme_menus", STICK / "art" / "grub_menus.py")
+sys.path.insert(0, str(STICK / "art"))          # hello_layout.py imports grub_menus
+MENUS = load("grub_menus", STICK / "art" / "grub_menus.py")
+HELLO = load("hello_layout", STICK / "art" / "hello_layout.py")
+sys.path.pop(0)
+# The designs whose menu grub_menus.py places, in the middle; Hello's has a test of its own.
+MIDDLE = [d for d in DESIGNS if d != "hello"]
 
 
 def png(path):
@@ -120,7 +136,16 @@ def length(value, whole):
 
 @functools.lru_cache(None)
 def size(path):
-    return struct.unpack(">II", path.read_bytes()[16:24]) if path.is_file() else None
+    """A picture's width and height; None when there is none."""
+    if not path.is_file():
+        return None
+    data = path.read_bytes()
+    if path.suffix == ".png":
+        return struct.unpack(">II", data[16:24])
+    at = 2
+    while data[at + 1] != 0xC0:                 # up to the frame's header
+        at += 2 + struct.unpack(">H", data[at + 2:at + 4])[0]
+    return struct.unpack(">HH", data[at + 5:at + 9])[::-1]
 
 
 @functools.lru_cache(None)
@@ -173,13 +198,15 @@ def layout(design, theme, w, h):
     def place(comps, cx, cy, cw, ch):
         for kind, props, inner in comps:
             what, props = props, props.props if kind == "boot_menu" else props
-            mw, mh = what.least() if kind == "boot_menu" else (0, 0)
+            mw, mh = (what.least() if kind == "boot_menu"
+                      else size(THEMES / design / props["file"]) if kind == "image" else (0, 0))
             pw, ph = (max(length(props.get(k, "0"), of), least) for k, of, least in (("width", cw, mw), ("height", ch, mh)))
             x, y = length(props.get("left", "0"), cw), length(props.get("top", "0"), ch)
             pw, ph = pw if pw > 0 else 32, ph if ph > 0 else 32
             x, y = max(0, cw - 32 if x >= cw else x), max(0, ch - 32 if y >= ch else y)
             pw, ph = min(pw, cw - x), min(ph, ch - y)
             if kind == "canvas":
+                out.append((kind, what, cx + x, cy + y, pw, ph))
                 place(inner, cx + x, cy + y, pw, ph)
             else:
                 out.append((kind, what, cx + x, cy + y, pw, ph))
@@ -191,20 +218,32 @@ def screens():
     for h in HEIGHTS:
         for w in {max(600, h * a // b) for a, b in SHAPES}:
             yield w, h
-    yield from UPRIGHT
+    yield from sorted(REAL)
     for h in (480, 600, 627, 800, 805, 1024, 1200, 1270, 1440, 1920, 2560):
         for w in range(600, 2000):
             yield w, h
     yield 7680, 4320
 
 
-def between(w, h):
+@functools.lru_cache(None)
+def fewer():
+    """For Hello, whose layout takes longer: every 24th of screens(), and all near a line or column where its
+    menus change, all of REAL, and the corners where one key line takes over from another."""
+    def ends(lo, hi):
+        return [lo] + ([(off := MENUS.beyond(lo, hi)[1]) - 1, off] if hi else [])
+    corners = {(w, h) for top, bottom, left, right, *_ in HELLO.KEY_LINES for h in ends(top, bottom) for w in ends(left, right)}
+    edges = {v for m in HELLO.MENUS + HELLO.KEY_LINES + HELLO.UPRIGHT for v in m[:4] if v}
+    return [(w, h) for i, (w, h) in enumerate(screens())
+            if i % 24 == 0 or (w, h) in REAL or min(abs(v - x) for v in edges for x in (w, h)) <= 1] + sorted(corners)
+
+
+def between(w, h, menus=MENUS.SIZES):
     """Whether a menu's "to" is just passed: it still shows, but as on a smaller screen."""
     return any(hi and hi < x < MENUS.beyond(lo, hi)[1]
-               for top, bottom, left, right, *_ in MENUS.SIZES for lo, hi, x in ((top, bottom, h), (left, right, w)))
+               for top, bottom, left, right, *_ in menus for lo, hi, x in ((top, bottom, h), (left, right, w)))
 
 
-class Layout(unittest.TestCase):
+class MiddleMenus(unittest.TestCase):
     def split(self, design, theme, w, h):
         """The menus on the screen as (rows' menus, key lines, the rest), those switched off left out
         once it is sure that they show nothing."""
@@ -212,7 +251,7 @@ class Layout(unittest.TestCase):
         for c in layout(design, theme, w, h):
             kind, m, x, y, cw, ch = c
             if kind != "boot_menu":
-                rest.append(c)
+                rest += [c] if kind != "canvas" else []
                 continue
             at = f"{design} {theme} {w}x{h}: {m.style} "
             if m.piece("c"):
@@ -250,7 +289,7 @@ class Layout(unittest.TestCase):
         return worst
 
     def test_the_first_screen(self):
-        for design in DESIGNS:
+        for design in MIDDLE:
             seen = set()
             for w, h in screens():
                 rows, keys, _ = self.split(design, "theme.txt", w, h)
@@ -288,7 +327,7 @@ class Layout(unittest.TestCase):
         want = {(640, 480): 50, (800, 600): 50, (1024, 768): 75, (1280, 800): 75, (1920, 1080): 100, (2560, 1440): 175,
                 (3840, 2160): 175, (600, 1024): 50, (768, 1024): 50, (800, 1280): 100, (1080, 1920): 100,
                 (1200, 1920): 100, (1440, 2560): 175}
-        for design in DESIGNS:
+        for design in MIDDLE:
             for (w, h), scale in want.items():
                 self.assertFalse(between(w, h), f"{w}x{h}")
                 ((_, m, *_),), _, _ = self.split(design, "theme.txt", w, h)
@@ -301,7 +340,7 @@ class Layout(unittest.TestCase):
         self.assertEqual(columns, {*range(783, 790), *range(1315, 1336)})
 
     def test_other_options(self):
-        for design in DESIGNS:
+        for design in MIDDLE:
             for w, h in screens():
                 at = f"{design} {w}x{h}: "
                 rows, keys, _ = self.split(design, "options.txt", w, h)
@@ -318,16 +357,8 @@ class Layout(unittest.TestCase):
                 if not between(w, h) and w >= 640:
                     self.assertLessEqual(abs(2 * kx + kw - w), 2, at)
 
-    def test_the_terminal_window_is_the_screen(self):
-        # A border makes GRUB shrink the window at 640x480 (view.c, terminal_sanity_check).
-        for design in DESIGNS:
-            for theme in ("theme.txt", "options.txt"):
-                text = (THEMES / design / theme).read_text()
-                got = dict(re.findall(r'^terminal-(left|top|width|height|border): "(.*)"', text, re.M))
-                self.assertEqual(got, {"left": "0", "top": "0", "width": "100%", "height": "100%", "border": "0"}, theme)
-
     def test_the_countdown(self):
-        for design in DESIGNS:
+        for design in MIDDLE:
             for w, h in screens():
                 rows, keys, rest = self.split(design, "theme.txt", w, h)
                 (bar,) = [c for c in rest if c[0] == "progress_bar"]
@@ -341,6 +372,171 @@ class Layout(unittest.TestCase):
                 self.assertLessEqual(rows[0][3] + rows[0][5] + rows[0][1].space // 2, bar[3], f"{w}x{h}")
                 if not between(w, h):
                     self.assertLessEqual(bar[3] + bar[5], keys[0][3], f"{design} {w}x{h}: the countdown over the key line")
+
+class HelloMenus(unittest.TestCase):
+    """The design "Hello": hello_layout.py's menus."""
+
+    KINDS = {"theme.txt": ({"hello", "rows", "card", "card-shade", "keys"}, "bar", 3),
+             "options-efi.txt": ({"title", "tools", "firmware", "efi", "efi-shade", "keys-other"}, "slim", 11),
+             "options-pc.txt": ({"title", "tools", "pc", "pc-shade", "keys-other"}, "slim", 9),
+             "options.txt": ({"keys-other"}, None, 0)}
+
+    @functools.lru_cache(None)
+    def shown(self, theme, w, h):
+        """{name: (x, y, width, height)} of the pictures that show, each once, and the menus' bars.  What
+        else GRUB draws is under one of the two strips, or blank."""
+        out, bars, d, ledge = {}, [], THEMES / "hello", length("91%+1", h)
+        at = f"{theme} {w}x{h}: "
+        for kind, m, x, y, cw, ch in layout("hello", theme, w, h):
+            if kind not in ("image", "boot_menu"):
+                continue
+            file = m["file"] if kind == "image" else m.style
+            name = re.match(r"[a-z]+(-[a-z]+)?", file)[0]
+            if name.startswith("wall"):
+                self.assertEqual((x, y, cw, ch) in ((0, 0, w, 32), (0, 0, 32, ledge)), True, at + name)
+            elif name == "line":                    # options.txt's list
+                continue
+            elif cw <= 32 or y + ch <= 32:
+                # Off.  Below the left strip can only be: the key line's blank columns; of a card's shadow or a
+                # bar, its last lines (on narrow screens of 627 to 660 lines alone); a column of the upright picture, one
+                # wide or under the same picture.
+                shadow = 0
+                if name.endswith("-shade"):
+                    shadow = 2 * HELLO.MARGIN * ch / HELLO.PLACES[name][3]
+                elif name == "slim":
+                    shadow = 14 * int(re.search(r"\d+", file)[0]) / 100
+                self.assertTrue(y + ch <= 32 or x + cw <= 32 and (
+                    y + ch <= ledge or name.startswith("keys") or name == "upright" and (cw == 1 or name in out)
+                    or shadow and y + ch - shadow <= ledge), f"{at}{name} is off, and shows")
+            elif kind == "image":
+                self.assertNotIn(name, out, at + "twice")
+                own = size(d / file)
+                if name == "upright":
+                    self.assertTrue((x, y) == (0, 0) and (cw, ch) == (w, h) or between(w, h, HELLO.UPRIGHT), at + name)
+                elif name in HELLO.STRETCHED:
+                    self.assertEqual((cw, ch), (int(m["width"]), int(m["height"])) if "width" in m else own, at + name)
+                else:
+                    self.assertEqual((cw, ch), own, at + name + " is whole")
+                out[name] = (x, y, cw, ch)
+            elif name.startswith("keys"):
+                self.assertNotIn(name, out, at + "twice")
+                self.assertEqual((m.piece("w")[1], m.rows(ch)), (m.item, 1), at + name)
+                self.assertGreaterEqual(ch, m.item, at + name)
+                out[name] = (x + 32, y, m.piece("w")[0] - 32, m.item)
+            else:
+                bars.append((m, x, y, cw, ch))
+        return out, bars
+
+    def test_the_menus(self):
+        for theme, (kinds, style, count) in self.KINDS.items():
+            for w, h in fewer():
+                at = f"{theme} {w}x{h}: "
+                got, bars = self.shown(theme, w, h)
+                self.assertEqual(set(got) - {"upright"}, kinds, at)
+                for name, (x, y, cw, ch) in got.items():
+                    self.assertTrue(x + cw <= w and y + ch <= h, f"{at}{name} is off the screen")
+                    if name != "upright" and not between(w, h, HELLO.MENUS + HELLO.KEY_LINES):
+                        self.assertTrue(x >= 32 and y >= 32, f"{at}{name} is under a strip")
+                keys = got["keys" if theme == "theme.txt" else "keys-other"]
+                self.assertEqual(len(bars), 1 if style else 0, at)
+                if not style:
+                    continue
+                (m, x, y, cw, ch), = bars
+                s = int(re.search(r"\d+", m.style)[0]) / 100
+                card = got[{"theme.txt": "card"}.get(theme, theme[8:-4])]
+                cx, cy, cr, cb = card[0], card[1], card[0] + card[2], card[1] + card[3]
+                # The bar: one right piece at its drawn size, COUNT rows, inside the card, the titles right of the list.
+                self.assertEqual((m.left, m.piece("c"), m.piece("e")), (0, None, (cw, m.item)), at)
+                self.assertEqual((m.rows(ch), m.props["scrollbar_left_pad"]), (count, "0"), at)
+                self.assertGreater(m.icon[2], cw)           # GRUB draws nothing outside the list's own box
+                self.assertLessEqual(ch, count * m.item + (count - 1) * m.space, at)
+                glow, step = 14 * s, m.item + m.space
+                self.assertTrue(cx - 2 <= x + glow and x + cw - glow <= cr + 2 and cy - 2 <= y + glow
+                                and y + (count - 1) * step + m.item - glow <= cb + 2, at + "the bar is in the card")
+                # Each row's words are in the middle of its bar.
+                words = got["rows" if theme == "theme.txt" else "tools"]
+                self.assertLessEqual(abs(y + m.item / 2 - words[1] - (38 if theme == "theme.txt" else 27) * s), 3, at + "words and bar")
+                self.assertLessEqual(cb, keys[1], at + "the card and the key line apart")
+                self.face(at, w, h, "upright" in got, cr, cb, keys)
+
+    def face(self, at, w, h, upright, right, bottom, keys):
+        """The card doesn't cover the otter's eyes, nose or mouth, nor, on the shapes of screen there
+        are, an upright screen's card the head, or the key line a paw."""
+        x0, x1, x, y, size_ = HELLO.UPRIGHT_ROOM if upright else HELLO.WIDE
+        if upright:
+            fx, fy, off, down = w / (x1 - x0), h / 1080, 0, 0
+        else:
+            fx = fy = max(w / (x1 - x0), h / 1080)
+            off, down = (w - (x1 - x0) * fx) / 2, (h - 1080 * fy) / 2
+        eyes = (x + HELLO.EYES * size_ - x0) * fx + off
+        crown = (y + (HELLO.CROWN if (w, h) in REAL else HELLO.BROWS) * size_) * fy + down
+        self.assertTrue(right <= eyes or bottom <= crown, f"{at}the card ends at {right:.0f}, {bottom:.0f}; the eyes begin at "
+                                                          f"{eyes:.0f}, the head at {crown:.0f}")
+        if (w, h) not in REAL:
+            return
+        paw = (x + HELLO.PAW_X * size_ - x0) * fx + off
+        between = paw + HELLO.PAWS * size_ * fx, 2 * (x - x0) * fx + 2 * off - paw - HELLO.PAWS * size_ * fx
+        self.assertTrue(keys[0] + keys[2] <= paw or between[0] <= keys[0] and keys[0] + keys[2] <= between[1]
+                        or keys[1] >= (HELLO.LEDGE + 62 * size_) * fy + down, f"{at}the key line and a paw")
+
+    def test_switched_off_shows_nothing(self):
+        # shown() says where; here, that a key line's first columns are blank, and the strips paint
+        # over the menus: what comes first in the file is on top.
+        for f in (THEMES / "hello").glob("keys*.png"):
+            _, _, n, rows = png(f)
+            self.assertEqual((n, max(max(r[3:32 * 4:4]) for r in rows)), (4, 0), f.name)
+        for theme in self.KINDS:
+            files = [c[1]["file"] for c in layout("hello", theme, 1920, 1080) if c[0] == "image"]
+            self.assertEqual([f.startswith("wall") for f in files], [True] * 2 + [False] * (len(files) - 2), theme)
+
+    def test_which_size(self):
+        want = {(640, 480): 50, (800, 600): 50, (1024, 768): 75, (1280, 720): 75, (1280, 800): 75, (1366, 768): 75,
+                (1280, 1024): 100, (1920, 1080): 100, (1920, 1200): 100, (2560, 1440): 133, (3840, 2160): 200,
+                (600, 1024): 50, (768, 1024): 50, (720, 1280): 50, (800, 1280): 75, (1080, 1920): 100, (1200, 1920): 100,
+                (1440, 2560): 100, (2160, 3840): 100, (1152, 864): 75, (1440, 900): 100, (1600, 1200): 100,
+                (1920, 1440): 133, (2560, 1600): 133, (3440, 1440): 133, (4096, 2160): 200}
+        for (w, h), scale in want.items():
+            self.assertFalse(between(w, h, HELLO.MENUS), f"{w}x{h}")
+            got, ((m, *_),) = self.shown("theme.txt", w, h)
+            self.assertEqual((m.style, "upright" in got), (f"bar{scale}_*.png", h > w), f"{w}x{h}")
+        for w, h in REAL:                       # with the otter whole on every upright screen but SQUARE's
+            self.assertFalse(between(w, h, HELLO.MENUS), f"{w}x{h}")
+            for theme in ("theme.txt", "options-efi.txt"):
+                self.assertEqual("upright" in self.shown(theme, w, h)[0], h > w and (w, h) not in SQUARE, f"{theme} {w}x{h}")
+
+    def test_the_plain_list(self):
+        # options.txt: GRUB's own font, in a card that holds eleven rows on every screen, and the longest title.
+        sides = sum(size(THEMES / "hello" / f"{p}.png")[0] for p in ("list_w", "list_e", "line_w", "line_e"))
+        self.assertGreaterEqual(512 - sides, 8 * max(len(t) for _, t in HELLO.OPTION_ROWS + HELLO.UEFI_ROWS))
+        for w, h in fewer():
+            at = f"{w}x{h}: "
+            comps = layout("hello", "options.txt", w, h)
+            (_, m, x, y, cw, ch), = [c for c in comps if c[0] == "boot_menu" and c[1].style.startswith("line")]
+            self.assertEqual((cw, m.props["scrollbar"]), (512, "true"), at)
+            self.assertGreaterEqual(m.rows(ch), 11, at)
+            self.assertTrue(x + cw <= w and y + ch <= self.shown("options.txt", w, h)[0]["keys-other"][1], at)
+
+    def test_the_countdown(self):
+        # Top right, above or beside the words: "Hello." and "Other Options" are 480 design pixels wide at most.
+        for theme in ("theme.txt", "options-efi.txt"):
+            for w, h in fewer():
+                (_, p, x, y, cw, ch), = [c for c in layout("hello", theme, w, h) if c[0] == "progress_bar"]
+                got, ((m, *_),) = self.shown(theme, w, h)
+                s = int(re.search(r"\d+", m.style)[0]) / 100
+                name, wide = ("hello", 200) if theme == "theme.txt" else ("title", 414)
+                self.assertEqual((p["id"], cw, ch), ("__timeout__", 200, 32))
+                cw += 32                    # its two ends
+                self.assertTrue(x + cw + 16 <= w and (got[name][0] + wide * s <= x or y + ch <= got[name][1] + 4), f"{theme} {w}x{h}")
+
+
+class Terminal(unittest.TestCase):
+    def test_the_terminal_window_is_the_screen(self):
+        # A border makes GRUB shrink the window at 640x480 (view.c, terminal_sanity_check).
+        for design in DESIGNS:
+            for theme in sorted(p.name for p in (THEMES / design).glob("*.txt") if p.name != "drawn-rows.txt"):
+                text = (THEMES / design / theme).read_text()
+                got = dict(re.findall(r'^terminal-(left|top|width|height|border): "(.*)"', text, re.M))
+                self.assertEqual(got, {"left": "0", "top": "0", "width": "100%", "height": "100%", "border": "0"}, theme)
 
 
 # --- The files ----------------------------------------------------------------------------------
@@ -371,8 +567,9 @@ class Files(unittest.TestCase):
         for design in DESIGNS:
             d = THEMES / design
             picture = re.search(r'^desktop-image: "(.+)"', (d / "theme.txt").read_text(), re.M)[1]
-            for gone in ("theme.txt", "options.txt", "terminal.jpg", picture, "icons/restore.png",
-                         "icons/backup.png", "icons/options.png"):
+            icons = [f"icons/{n}.png" for n in ("restore", "backup", "options") if (d / "icons").is_dir()]
+            some = (icons or re.findall(r'"([a-z0-9]+\.png)"', (d / "theme.txt").read_text()))[-1]
+            for gone in ("theme.txt", "options.txt", "terminal.jpg", picture, some, *icons):
                 c = self.copy(design)
                 (c / gone).unlink()
                 code, err = self.check(THEMES / design, c)
@@ -383,8 +580,7 @@ class Files(unittest.TestCase):
                 for p in c.glob(style + "_*.png"):
                     p.unlink()
                 self.assertIn(f"{style}_*.png: no piece of it", self.check(c)[1])
-            for name, data in (("icons/options.png", head(colour=3)), ("icons/options.png", head(depth=16)),
-                               ("icons/options.png", head(lace=1)), ("icons/options.png", b"GIF89a")):
+            for name, data in ((some, head(colour=3)), (some, head(depth=16)), (some, head(lace=1)), (some, b"GIF89a")):
                 c = self.copy(design)
                 (c / name).write_bytes(data)
                 code, err = self.check(c)
@@ -406,13 +602,90 @@ class Files(unittest.TestCase):
             self.assertEqual(code, 1 if bad else 0, line + err)
             self.assertIn(bad, err)
 
+    def rows(self, cfg, *dirs):
+        with tempfile.NamedTemporaryFile("w", suffix=".cfg", encoding="utf-8", errors="surrogateescape") as f:
+            f.write(cfg)
+            f.flush()
+            r = subprocess.run([sys.executable, str(CHECK), "--rows", f.name, *map(str, dirs)], capture_output=True, text=True)
+        return r.returncode, r.stdout.split(), r.stderr.split()
+
+    def test_the_menu_s_entries_are_found(self):
+        rows = load("grub_check_theme", CHECK).menu_rows
+        for cfg, first in (
+                ("menuentry Memtest {\n}", ["Memtest"]), ("if true; then menuentry 'Memtest' {\n true\n}; fi", [None]),
+                ("true; menuentry 'a b' { true; }; menuentry \"it's \\\"c\\\"\" {\n}", ["a b", 'it\'s "c"']),
+                ("menuentry --class x --id 'y' \"Title\" --unrestricted {\n}", ["Title"]), ("menuentry\t'a'\"b\"c {\n}", ["abc"]),
+                ('menuentry "$t" {\n}', [None]), ("menuentry '$t' {\n}", ["$t"]), ("menuentry ${t}x {\n}", [None]),
+                ("menuentry \\\n  'next line' {\n}", ["next line"]),
+                ("# menuentry 'x' {\necho 'menuentry x {' \"\nmenuentry y { \" # menuentry z {\necho menuentry submenu a#b", []),
+                ("menuentry 'menuentry b {' {\n    menuentry inner {\n    }\n}", ["menuentry b {"]),
+                ('if [ "$grub_platform" = "efi" ]; then\nmenuentry a {\n}\nelse menuentry b {\n}\nfi', ["a"]),
+                ('if [ "$grub_platform" = "pc" ]; then\nmenuentry a {\n}\nelif [ x ]; then menuentry b {\n}\nfi', [None]),
+                ('if [ "$grub_platform" = "efi" ]\nthen\nmenuentry a {\n}\nfi', ["a"]),
+                ('if [ "$grub_platform" = "pc" ]; then if true; then menuentry a {\n}\nfi; fi\nmenuentry b {\n}', ["b"]),
+                ("for i in 1 2; do menuentry $i {\n}\ndone", [None]), ("function f {\n    menuentry a {\n}\n}\nf", [None]),
+                ("menuentry a {\n}\n}\nmenuentry b {\n}", [None]), ("if true; then menuentry a {\n}", [None])):
+            self.assertEqual(rows(cfg, "efi")[0], first, cfg)
+        self.assertEqual(rows("submenu s {\nmenuentry a {\n}\nsubmenu 't' {\nmenuentry deep {\n}\n}\n}\nmenuentry b {\n}", "efi"),
+                         (["s", "b"], ["a", "t"]))
+
+    def test_rows_that_are_pictures_fit_the_menu(self):
+        """check-theme.py --rows, by which make-img.sh leaves out a theme file that shows other rows."""
+        entry = lambda t: f'menuentry "{t}" --id x {{\n    if [ "$grub_platform" = "pc" ]; then set gfxpayload=text; else set gfxpayload=keep; fi\n}}\n'
+        firmware = MENUS.UEFI_ROWS[0][1]
+        cfg = "".join(entry(t) for _, t in MENUS.FIRST_ROWS[:2]) + f'submenu "{MENUS.FIRST_ROWS[2][1]}" --id other {{\n'
+        cfg += "".join("    " + entry(t).replace("\n}", "\n    }") for _, t in MENUS.OPTION_ROWS)
+        cfg += f'    if [ "$grub_platform" = "efi" ]; then\n        menuentry "{firmware}" {{\n        fwsetup\n        }}\n    fi\n'
+        cfg += f"    if [ \"$grub_platform\" = \"efi\" ]; then\n    menuentry '{MENUS.UEFI_ROWS[1][1]}' {{\n    \texit 1\n    }}\n    fi\n}}\n"
+        every = [THEMES / d for d in DESIGNS]
+        self.assertEqual(self.rows(cfg, *every), (0, [], []))
+        efi, pc = "hello/options-efi.txt", "hello/options-pc.txt"
+        for old, new, out in (("ttyS0", "ttyS1", [efi, pc]), ("Boot from next volume", "Boot from the next volume", [efi]),
+                              ('"Reboot"', '"Restart"', [efi, pc]), ('"$grub_platform" = "efi"', '-n "$x"', [efi, pc])):
+            self.assertIn(old, cfg)
+            self.assertEqual(self.rows(cfg.replace(old, new), *every), (0, out, []), new)
+        # Another entry, however it is written: in Other Options... the pictures are left out, on the first screen
+        # the build stops.  A word in a title, a comment or an entry's body is no entry.
+        end = cfg.rindex("}")
+        for extra in ("menuentry Memtest {\n    true\n}\n", "if true; then menuentry 'Memtest' {\n    true\n}\nfi\n",
+                      "true; menuentry 'Memtest' { true; }\n", 'menuentry "$name" {\n    true\n}\n'):
+            self.assertEqual(self.rows(cfg[:end] + extra + cfg[end:], *every), (0, [efi, pc], []), extra)
+            self.assertEqual(self.rows(cfg + extra, *every), (3, [], ["hello/theme.txt"]), extra)
+        for none in ("# menuentry Memtest {\n", "echo 'menuentry Memtest {'\n", "set x=\"; menuentry Memtest {\"\n"):
+            self.assertEqual(self.rows(cfg[:end] + none + cfg[end:] + none, *every), (0, [], []), none)
+        self.assertEqual(self.rows(cfg.replace('"Back up this PC"', '"Copy this PC"'), *every), (3, [], ["hello/theme.txt"]))
+        # A title or a comment that isn't UTF-8 is no reason to stop; what is unreadable isn't "other rows".
+        self.assertEqual(self.rows(cfg + "# caf\udce9\n", *every), (0, [], []))
+        self.assertEqual(self.rows(cfg[:end] + "menuentry 'caf\udce9' {\n}\n" + cfg[end:], *every), (0, [efi, pc], []))
+        r = subprocess.run([sys.executable, str(CHECK), "--rows", "/nonexistent/grub.cfg", str(every[0])], capture_output=True)
+        self.assertNotIn(r.returncode, (0, 3))
+
+    def test_a_design_without_icons_names_its_rows(self):
+        c = self.copy("hello")
+        for theme in ("theme.txt", "options-pc.txt"):
+            text = (c / theme).read_text()
+            (c / theme).write_text(re.sub(r"(?m)^# row: .*\n", "", text))
+            code, err = self.check(c)
+            self.assertEqual((code, f'{theme}: no "# row: TITLE" lines' in err), (1, True), err)
+            (c / theme).write_text(text)
+        (c / "drawn-rows.txt").unlink()
+        self.assertIn("icons/restore.png", self.check(c)[1])
+        (c / "drawn-rows.txt").write_text("")
+        (c / "options-pc.txt").unlink()             # optional: options.txt takes its place
+        self.assertEqual(self.check(c), (0, ""))
+
     def test_the_committed_pictures_are_the_drawn_ones(self):
         # An isolated interpreter without site-packages: what a machine without cairo has.
         r = subprocess.run([sys.executable, "-S", str(ART), "--check"], capture_output=True, text=True)
         self.assertEqual((r.returncode, r.stderr), (0, ""))
 
     def test_the_menus_fit_the_pictures(self):
-        for design in DESIGNS:
+        d = THEMES / "hello"
+        self.assertEqual({p.name for p in d.glob("*.txt")}, {*HELLO.FILES, "drawn-rows.txt"})
+        self.assertEqual((d / HELLO.MARK[0]).read_text(), HELLO.MARK[1])
+        for theme in HELLO.FILES:
+            self.assertEqual((d / theme).read_text(), HELLO.theme(d, theme), f"hello/{theme}: make-grub-art.py hello writes it")
+        for design in MIDDLE:
             art = (STICK / "art" / (design.replace("-", "_") + ".py")).read_text()
             at = int(re.search(r"^ROWS_AT = (\d+)", art, re.M)[1])
             for theme in ("theme.txt", "options.txt"):
@@ -426,7 +699,7 @@ class Files(unittest.TestCase):
         shutil.copytree(THEMES, tmp / "grub" / "themes")
         run = lambda: subprocess.run([sys.executable, "-S", str(tmp / "art" / ART.name), "--check"], capture_output=True, text=True)
         self.assertEqual(run().returncode, 0)
-        d = tmp / "grub" / "themes" / DESIGNS[0]
+        d = tmp / "grub" / "themes" / "golden-river"
         (d / "terminal.jpg").write_bytes((d / "terminal.jpg").read_bytes()[:-1] + b"\0")
         (d / "icons" / "options.png").unlink()
         (d / "new.png").write_bytes(b"x")
@@ -467,7 +740,7 @@ class FrameKind(unittest.TestCase):
         """A screen of any size with a design's colours at its points, and nothing else right."""
         for d in BT.GRUB_DESIGNS:
             for w, h in SIZES + UPRIGHT + ((1366, 768), (1680, 1050), (3440, 1440), (1280, 1024)):
-                for key in ("menu", "text"):
+                for key in ("menu", "text", "upright") if "upright" in d else ("menu", "text"):
                     px = bytearray(b"\x00\xff\x00" * (w * h))
                     scale = max(w / d["size"][0], h / d["size"][1])
                     n = 0
@@ -477,6 +750,8 @@ class FrameKind(unittest.TestCase):
                         if 0 <= sx < w and 0 <= sy < h:
                             n += 1
                             px[(sy * w + sx) * 3:(sy * w + sx) * 3 + 3] = bytes.fromhex(c)
+                    if key == "menu" and "upright" in d and w < h:
+                        continue            # an upright screen shows the other picture
                     self.assertGreaterEqual(n, BT.DESIGN_POINTS, f"{w}x{h}")
                     self.assertEqual(BT.grub_design(w, h, bytes(px)), d["name"], f"{key} {w}x{h}")
 
@@ -488,8 +763,36 @@ class FrameKind(unittest.TestCase):
         text = b"".join(b"\xc8\xc8\xc8" if y % 6 < 3 and x < 120 else b"\0\0\0" for y in range(h) for x in range(w))
         for px, want in ((logo(4), "grub"), (logo(36), "splash"), (flat((0, 0, 0)), "black"), (text, "text"),
                          (flat((0, 0, 170)), "other"), (flat((255, 255, 255)), "other"), (flat((0xF9, 0xB7, 0x65)), "other"),
-                         (flat((80, 42, 32)), "other")):
+                         (flat((80, 42, 32)), "other"), (flat((0xFB, 0xF2, 0xE5)), "other"), (flat((0x30, 0x3B, 0x4D)), "other")):
             self.assertEqual(self.kind(w, h, px), (want, ""))
+
+    def test_flat_screens_and_panels_are_no_design(self):
+        """A flat screen of any colour near a design's points; and the splash, or a flat screen of the
+        points' own middle colour, with a panel on it."""
+        w, h = 160, 100
+        flat = lambda rgb: bytes(rgb) * (w * h)
+
+        def panel(base, on, x0, y0, x1, y1):
+            px = bytearray(flat(base))
+            for y in range(y0, y1):
+                px[(y * w + x0) * 3:(y * w + x1) * 3] = bytes(on) * (x1 - x0)
+            return bytes(px)
+        for d in BT.GRUB_DESIGNS:
+            for key in ("menu", "text", "upright"):
+                points = [bytes.fromhex(c) for *_, c in d.get(key, [])]
+                if points:
+                    lo, hi = ([f(c[i] for c in points) for i in range(3)] for f in (min, max))
+                    for n in range(33):
+                        for off in ((0, 0, 0), (6, 0, 0), (0, 6, 0), (0, 0, 6), (-6, 0, 6)):
+                            rgb = [min(255, max(0, a + (b - a) * n // 32 + o)) for a, b, o in zip(lo, hi, off)]
+                            self.assertEqual(BT.grub_design(w, h, flat(rgb)), "", f"{d['name']}: {key}: flat {rgb}")
+        for rgb in ("283040", "252F3F", "232F3E", "1F2937", "4C3028"):
+            self.assertEqual(BT.grub_design(w, h, flat(bytes.fromhex(rgb))), "", rgb)
+        splash, light = BT.THEME_RGB, (0x37, 0x41, 0x51)
+        for on in (light, (0x30, 0x3B, 0x4D), (0x11, 0x18, 0x27), (0, 0, 0)):
+            for at in ((0, 0, w, h // 4), (0, 3 * h // 4, w, h), (0, 0, w, h // 10), (0, 0, w // 2, h), (w // 2, 0, w, h), (20, 20, 140, 80)):
+                self.assertEqual(BT.grub_design(w, h, panel(splash, on, *at)), "", f"the splash, {on} at {at}")
+                self.assertEqual(BT.grub_design(w, h, panel(on, splash, *at)), "", f"{on}, the splash's colour at {at}")
 
     def test_the_entries_are_the_pictures(self):
         try:

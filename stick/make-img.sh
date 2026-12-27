@@ -454,16 +454,20 @@ BOOT_ENV_CFG=${BOOT_ENV_CFG//$'@SERIAL_KEYS@\n'/$SERIAL_KEYS}
 # missing or bad picture is not silent (an error and a 10 s "Press any key" at
 # every menu level), hence the check below.
 #   The first screen's rows are pictures, and its theme doesn't show an entry's
-# title (theme.txt): should one of the three be missing, options.txt, which
-# shows titles, is the first screen's theme too.  The theme and the design's
+# title (theme.txt).  They are the entries' own pictures, in icons/: should
+# one of the three be missing, options.txt, which shows titles, is the first
+# screen's theme too.  A design that has the file drawn-rows.txt draws its
+# rows in theme.txt itself, and has no icons/.  The theme and the design's
 # directory are exported: submenus see only exported variables, and Other
-# Options... sets its own theme from $bko_design_dir (empty with a plain menu).
+# Options... sets its own theme from $bko_design_dir (empty with a plain menu):
+# options-efi.txt or options-pc.txt, whose rows are pictures too, if the
+# design has it and it fits the menu (GRUB_LEFT_OUT below), else options.txt.
 #   background_image (gfxterm_background: built into the signed grubx64.efi,
 # in the ISO's i386-pc) puts terminal.jpg under gfxterm's own window, which is
 # black without it: GRUB shows that window after Enter while it loads the
 # kernel and initrd, and for "c" and "e".  It needs gfxterm's video mode, so it
 # comes after --append.
-GRUB_DESIGN=golden-river
+GRUB_DESIGN=hello
 GFX_CFG=
 themes_src=$(dirname "$0")/grub/themes
 if [[ $arch == amd64 ]]; then
@@ -481,7 +485,7 @@ if [ "$bko_menu" != "text" -a -f "$prefix/themes/$bko_design/theme.txt" ]; then
             if [ -f "$bko_design_dir/terminal.jpg" ]; then background_image "$bko_design_dir/terminal.jpg"; fi
             set theme=$bko_design_dir/theme.txt
             for i in restore backup options; do
-                if [ ! -f "$bko_design_dir/icons/$i.png" ]; then set theme=$bko_design_dir/options.txt; fi
+                if [ ! -f "$bko_design_dir/drawn-rows.txt" -a ! -f "$bko_design_dir/icons/$i.png" ]; then set theme=$bko_design_dir/options.txt; fi
             done
             export theme
         fi
@@ -606,7 +610,12 @@ EOF
     echo "submenu \"Other Options...\" --id other${GFX_CFG:+ --class options} {"
     # The submenu's own theme; it ends with the submenu.
     # shellcheck disable=SC2016  # GRUB's variables, not the shell's
-    [[ -z $GFX_CFG ]] || echo '    if [ -n "$bko_design_dir" ]; then set theme=$bko_design_dir/options.txt; fi'
+    [[ -z $GFX_CFG ]] || cat <<'EOF'
+    if [ -n "$bko_design_dir" ]; then
+        set theme=$bko_design_dir/options.txt
+        if [ -f "$bko_design_dir/options-$grub_platform.txt" ]; then set theme=$bko_design_dir/options-$grub_platform.txt; fi
+    fi
+EOF
     {
         # Everything here runs from the stick, but the two run-from-RAM menus,
         # which copy whatever the RAM (no bko.lowmem=auto).  No entry has
@@ -639,6 +648,21 @@ EOF
     } | indent
     echo '}'
 } >"$work/grub.cfg"
+# A design's theme file whose rows are pictures (a "# row:" line for each) must show this menu's
+# very titles.  One for Other Options... that doesn't, say because Ubuntu's firmware entries have
+# changed, stays out of the image, and GRUB shows the titles in its own font (options.txt).
+GRUB_LEFT_OUT=
+if [[ -n $GFX_CFG ]]; then
+    rc=0
+    GRUB_LEFT_OUT=$(python3 "$(dirname "$0")/grub/check-theme.py" --rows "$work/grub.cfg" "$themes_src"/*/) || rc=$?
+    case $rc in
+        0) ;;
+        3) die "a GRUB design's first screen has other rows than the menu: draw it again (stick/art/make-grub-art.py)" ;;
+        *) die "couldn't compare the GRUB designs' rows with the menu: check-theme.py --rows ended with exit code $rc" ;;
+    esac
+    [[ -z $GRUB_LEFT_OUT ]] ||
+        echo "make-img.sh: warning: other rows than the menu's, so not in the image: ${GRUB_LEFT_OUT//$'\n'/ }" >&2
+fi
 
 # --- The EFI partition: GRUB reads its menu from its own stick ----------------------
 # The stock ISO's appended partition 2, its UEFI El Torito image too, which
@@ -1156,6 +1180,7 @@ declare -A files=(
 # GFX_CFG's designs, amd64 only: their theme files and pictures (checked above).
 if [[ -n $GFX_CFG ]]; then
     while IFS= read -r f; do
+        [[ $'\n'$GRUB_LEFT_OUT$'\n' != *$'\n'"$f"$'\n'* ]] || continue
         files[./boot/grub/themes/$f]=$themes_src/$f
     done < <(cd "$themes_src" && find . -type f \( -name '*.txt' -o -name '*.png' -o -name '*.jpg' \) | sed 's|^\./||')
 fi

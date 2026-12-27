@@ -23,7 +23,7 @@ try:
     import numpy as np
     from PIL import Image
 
-    from painter import SS, Group, Lin, T, arc, ell, line, rr, straight
+    from painter import SS, Group, Lin, T, arc, ell, line, rr, spl, straight
 except ImportError as e:                # --check does without
     DRAWING = str(e)
 else:
@@ -64,6 +64,25 @@ def icon(g, kind, col, w):
             g.stroke(line((s * 10, -9), (s * 12.5, -9), (s * 19, 7)), col, w)
         g.stroke(rr(-19, 7, 38, 13, 4), col, w)
         g.fill(ell(11.6, 13.5, 2.1), col)
+    elif kind == "menu":                # a list
+        for y in (-11, 0, 11):
+            g.fill(ell(-15, y, 2.7), col)
+            g.stroke(line((-6, y), (16, y)), col, w)
+    elif kind == "look":                # an eye: it only looks
+        g.stroke(spl([(-19, 0, 0), (-9, -10), (0, -12.4), (9, -10), (19, 0, 0), (9, 10), (0, 12.4), (-9, 10)]), col, w)
+        g.stroke(ell(0, 0, 4.6), col, w)
+    elif kind == "reboot":              # the power sign
+        g.stroke(arc(0, 1, 15, -52, 232), col, w)
+        g.stroke(line((0, -18), (0, -2)), col, w)
+    elif kind == "chip":
+        g.stroke(rr(-11, -11, 22, 22, 4), col, w)
+        for v in (-6, 6):
+            for a, b in ((-18, -12), (12, 18)):
+                g.stroke(line((v, a), (v, b)), col, w)
+                g.stroke(line((a, v), (b, v)), col, w)
+    elif kind == "next":                # on to the next one
+        g.stroke(line((-13, -12), (0, 0), (-13, 12)), col, w)
+        g.stroke(line((1, -12), (14, 0), (1, 12)), col, w)
     else:                               # three sliders
         for y, x in ((-12, 7), (0, -7), (12, 4)):
             g.stroke(line((-17, y), (x - 5.6, y)), col, w)
@@ -166,10 +185,19 @@ def strip(w, h, r, fill, edge=None):
     return {"w": a[:, :r], "c": a[:, w // 2 - 4:w // 2 + 4], "e": a[:, -r:]}
 
 
-def encode(a, jpeg=None):
+def encode(a, jpeg=None, smooth=False):
+    """A picture's bytes: a PNG, or a JPEG of quality JPEG.  SMOOTH keeps a JPEG's slow changes of
+    colour finer than its quality does, or a plain light wall shows blocks of pink and green."""
     out = io.BytesIO()
     if jpeg:                            # baseline, full colour resolution: GRUB's reader takes no more
         Image.fromarray(a).save(out, "JPEG", quality=jpeg, subsampling=0, optimize=True, progressive=False)
+        if smooth:
+            tables = [list(t) for t in Image.open(out).quantization.values()]
+            for t in tables:
+                for i in (0, 1, 2, 8, 9, 16):       # the lowest frequencies, in rows of 8
+                    t[i] = 1
+            out = io.BytesIO()
+            Image.fromarray(a).save(out, "JPEG", qtables=tables, subsampling=0, optimize=True, progressive=False)
     else:
         Image.fromarray(a).save(out, "PNG", optimize=True)
     return out.getvalue()
@@ -195,9 +223,11 @@ def pictures(name):
     return sorted(found)
 
 
-def spread(a, inside, count):
+def spread(a, inside, count, dark=False):
     """COUNT points of the picture A, as (x, y, colour), far apart in place and in colour, each in
-    a patch of one colour (so that scaling and JPEG change it little) and where INSIDE(x, y) is true."""
+    a patch of one colour (so that scaling and JPEG change it little) and where INSIDE(x, y) is true.
+    DARK: half of them from the darkest third of the picture's range, so that a light picture's
+    points can't be those of any plain light screen."""
     h, w = a.shape[:2]
     r, step = max(2, h // 150), max(1, h // 180)
     found = []
@@ -208,31 +238,47 @@ def spread(a, inside, count):
                 if (patch.max(0) - patch.min(0)).max() <= 10:
                     found.append((x, y, *patch.mean(0).round().astype(int)))
     f = np.array(found, float)
-    place = f * (2 / h, 2 / h, 1 / 100, 1 / 100, 1 / 100)
-    picked = [0]
-    while len(picked) < count:
-        away = np.min([np.abs(place - place[k]).sum(1) for k in picked], axis=0)
-        picked.append(int(away.argmax()))
-    return sorted((int(y), int(x), "%02X%02X%02X" % tuple(int(c) for c in rgb)) for x, y, *rgb in f[picked])
+    tone = f[:, 2:].sum(1)
+    low = tone < tone.min() + (tone.max() - tone.min()) / 3
+    out = []
+    for f in (f[low], f[~low]) if dark else (f,):
+        place = f * (2 / h, 2 / h, 1 / 100, 1 / 100, 1 / 100)
+        picked = [0]
+        while len(picked) < (count // 2 if dark else count):
+            away = np.min([np.abs(place - place[k]).sum(1) for k in picked], axis=0)
+            picked.append(int(away.argmax()))
+        out += [(int(y), int(x), "%02X%02X%02X" % tuple(int(c) for c in rgb)) for x, y, *rgb in f[picked]]
+    return sorted(out)
 
 
-def probes(name):
-    """The design's entry in boot-test.py's GRUB_DESIGNS.  The first screen's points are where no
-    menu, card or key line is at any size from 640x480 up: near the top, and in the bottom corners
-    of a 4:3 screen, the narrowest."""
+def free(x, y, w, h):
+    """Where no centred menu, card or key line is at any size from 640x480 up: near the top, and in
+    the bottom corners of a 4:3 screen, the narrowest."""
+    return abs(x - w / 2) < .64 * h and (y < .185 * h or y > .9 * h and abs(x - w / 2) > .59 * h)
+
+
+def probes(name, free=free, upright=None, dark=False):
+    """The design's entry in boot-test.py's GRUB_DESIGNS.  FREE(x, y, width, height) is true where the
+    first screen shows the picture alone at every size; UPRIGHT is the same of upright.jpg, which
+    a design may stretch over upright screens.  DARK is spread()'s."""
     with open(os.path.join(THEMES, name, "theme.txt"), encoding="utf-8") as f:
         picture = re.search(r'^desktop-image: "([^"]+)"', f.read(), re.M)[1]
     a, b = (np.asarray(Image.open(os.path.join(THEMES, name, n)).convert("RGB")) for n in (picture, "terminal.jpg"))
     (h, w), (th, tw) = a.shape[:2], b.shape[:2]
     out = [f'    {{"name": "{name}", "size": ({w}, {h}),']
-    menu = spread(a, lambda x, y: abs(x - w / 2) < .64 * h and (y < .185 * h or y > .9 * h and abs(x - w / 2) > .59 * h), 24)
-    text = [(1000 * y // th, 1000 * x // tw, c) for y, x, c in
-            spread(b, lambda x, y: b[y, x].max() >= 56, 24)]
-    for key, points in (("menu", menu), ("text", text)):
+    lists = [("menu", spread(a, lambda x, y: free(x, y, w, h), 24, dark)),
+             ("text", [(1000 * y // th, 1000 * x // tw, c) for y, x, c in
+              spread(b, lambda x, y: dark or b[y, x].max() >= 56, 24, dark)])]
+    if upright:
+        c = np.asarray(Image.open(os.path.join(THEMES, name, "upright.jpg")).convert("RGB"))
+        uh, uw = c.shape[:2]
+        lists.insert(1, ("upright", [(1000 * y // uh, 1000 * x // uw, rgb) for y, x, rgb in
+                                     spread(c, lambda x, y: upright(x, y, uw, uh), 24, dark)]))
+    for key, points in lists:
         out.append(f'     "{key}": [')
         for i in range(0, len(points), 4):
             out.append("         " + ", ".join(f'({x}, {y}, "{c}")' for y, x, c in points[i:i + 4]) + ",")
-        out[-1] = out[-1][:-1] + ("]," if key == "menu" else "]},")
+        out[-1] = out[-1][:-1] + ("]}," if key == "text" else "],")
     return "\n".join(out)
 
 

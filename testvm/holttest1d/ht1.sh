@@ -4960,6 +4960,35 @@ src_record_beside() {  # KIB
     return 1
 }
 
+# unmounted_sources DUMP MP TARGETS: the backup sources of the dump DUMP that
+# aren't among TARGETS (findmnt -rno TARGET's lines) under MP, one a line.
+# Not asked for: a raw volume (rawvol_stage's), a tmpfs, and a btrfs subvolume
+# that lies at its path inside /'s own, which / shows with no mount: microos's
+# /etc, in each slot, whose fstab line vm-mount can't resolve.
+unmounted_sources() {
+    python3 -I - "$@" <<'PY'
+import json, re, sys
+dump, mp, targets = sys.argv[1:]
+have = {re.sub(r"\\x([0-9a-f]{2})", lambda m: chr(int(m[1], 16)), t) for t in targets.splitlines()}
+sources = json.load(open(dump))["storage"]["backup_sources"]
+inside = [(s["device"], s["subvol"].rstrip("/")) for s in sources if s["path"] == "/" and s["subvol"]]
+for s in sources:
+    if s["fstype"] in ("raw", "tmpfs") or any((s["device"], s["subvol"]) == (d, v + s["path"]) for d, v in inside):
+        continue
+    if (mp + s["path"]).rstrip("/") not in have:
+        print(s["path"])
+PY
+}
+# What vm-mount skipped (it says so and goes on) would be neither backed up
+# nor compared, so the run could pass without it.
+source_mounts_check() {
+    local at left
+    if ! { at=$(findmnt -Rrno TARGET "$SRC_MP") && left=$(unmounted_sources "$R/dumps/src.json" "$SRC_MP" "$at" 2>&1); }; then
+        harness "mount the source: its mounts couldn't be held to its dump's backup sources: $(tail -n 1 <<<"${left:-findmnt lists none at $SRC_MP}")"; return 1
+    fi
+    [[ -z $left ]] || { harness "mount the source: vm-mount left out ${left//$'\n'/ }, listed in its dump's backup sources (logs/backup-mount.log)"; return 1; }
+}
+
 phase_backup() {
     [[ $VARIANT != bs2 ]] || { phase_backup_bs2; return; }
     say "== backup"
@@ -4979,7 +5008,7 @@ phase_backup() {
     # runs once it returns.
     (trap '' TERM INT HUP; exec "$T/vm-mount" --ro "${extra_src[@]}" "${key[@]}" "${src[0]}" "$SRC_MP") > "$R/logs/backup-mount.log" 2>&1 || { bad "mount the source read-only"; return; }
     HT_MOUNTED=$SRC_MP
-    if ! rawpart_stage "$SRC_MP"; then
+    if ! source_mounts_check || ! rawpart_stage "$SRC_MP"; then
         (trap '' TERM INT HUP; exec "$T/vm-umount" "$SRC_MP") >> "$R/logs/backup-mount.log" 2>&1; HT_MOUNTED=
         return
     fi

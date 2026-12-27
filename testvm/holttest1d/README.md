@@ -990,6 +990,14 @@ That works on a failure's state, which comes back into RAM from
 /bkoscratch for it, but not on a pass's records, which keep no disks or
 repository: run those from `source`.
 
+`backup` first holds what `vm-mount` mounted to the source dump's
+`storage.backup_sources` (`source_mounts_check`): each path there must be a
+mount point of the tree, less raw volumes, tmpfs and a btrfs subvolume that
+lies at its path inside `/`'s own (`microos`'s `/etc`, read through `/`).  `vm-mount`
+skips a filesystem it can't find on the disks and goes on, on the source and
+on the restored disk alike, so nothing later would miss it: one left out is a
+HARNESS failure that names it, before the backup.
+
 Two phases do two things at once where the run's reservation holds the
 memory both need (since 2026-12-23): `backup` has fsmeta.py record the source
 while rustic-bko backs it up, and `verify` boots the restored disk while the

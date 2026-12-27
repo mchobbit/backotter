@@ -321,7 +321,7 @@ runs.  A fresh word's cells always run.  `T2_GATE_ADOPT=0` in the shell that sta
 The loops also check that an upgrade keeps deduplicating (SPEC3 2's snapshot identity): each
 tool's new build and an old one must cut every file into the same blobs.  loop.sh takes the old
 one from the host, per tool (`old_build`): the newest from before the one under test that isn't
-the same binary, of the sets bko-bin has been (`bko-bin`, Chopin's `bko-bin.prev-*`), else of the
+the same binary, of the sets bko-bin has been (`bko-bin`, each host's `bko-bin.prev-*`), else of the
 host's rounds.  The row's `meta.loop` has the sha256 of both (`new`, `old`, the old one's path
 too).  A host with none has a SKIP need for it (`sparse-xfs/old-restic`), which isn't counted as
 a PASS and fails nothing; the row's note and the report's line say so (`no older restic-bko on
@@ -487,7 +487,8 @@ the row (`extra.skipped`, `extra.ignored`), their counts into the report, with w
 the layer's last PASS (in HoltTest2's report, whose fast gate it is, in short with the cell's
 reasons).  docs/design/holt-json.md, which `the_spec_lists_every_code` compares holt's codes with,
 is COMMIT_SCOPE's too: the copies' commit's is put into the copy, and
-`BKO_HOLT_NEED_SPEC=1` fails the test without it.  With `holt/src/load/codes.rs` uncommitted, which
+`BKO_HOLT_NEED_SPEC=1` fails the test without it.  mondo/'s sources and layout fixtures, which
+holt/tests/mondo_layouts.rs reads, are too: a mondo test that finds none FAILs the layer.  With `holt/src/load/codes.rs` uncommitted, which
 a commit's protocol can't have yet, that test is left out, the report says so and the row doesn't
 count (`valid: false`).
 

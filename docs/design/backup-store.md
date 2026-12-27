@@ -70,6 +70,20 @@ As built, beside the spec:
   bko-stick-restore.  Tests: bko-rescue's app/tests/found.rs
   (a Gigastone-shaped folder, its files compared before and after),
   app/scan.rs, test_stick_backup_store.py and test_stick_restore_stacks.py.
+- The BSD rescue sticks' store (freebsd-stick-backup.md, step 4; built
+  2026-12-27) is bko-holt's `src/backupstore.rs`, a library for its
+  `stick-backup` (step 5) and for bko-rescue's list (step 6).  It writes
+  store.json, the two README.txt files, backups.txt, excluded.txt, logs/ and
+  system.json, and makes the same `bko-store-scan` document.  What differs
+  between systems (which file systems there are, a read-only mount) is its
+  trait `scan::Host`; no system has one yet.  Differences from `bko-store`:
+  a store.json that isn't JSON any more is written anew (without it no scan
+  lists the store), one of another format or a later schema is refused; old
+  sticks' folders, raw volumes and `snapshot_root` are left out; the
+  machine's README.txt has the same `Machine:`, `Folder:`, `Last backup:` and
+  `Checked snapshot:` lines, and a restore by hand its caller gives.
+  `bko-holt store` runs it by hand.  Tests: holt/tests/backup_store.rs gives
+  both programs the same input.
 
 ## Decision
 

@@ -42,7 +42,8 @@ const DEBIAN_GRUB_IDS: [&str; 11] = [
 ];
 
 /// Of those, the ones whose GRUB is Ubuntu's, for a dump that has no
-/// version of its package (`grub_install_is_ubuntus`).
+/// version of its package (`grub_install_is_ubuntus`).  Not LMDE, whose ID
+/// is Mint's too (`Builder::is_lmde`).
 const UBUNTU_GRUB_IDS: [&str; 7] = [
     "ubuntu",
     "linuxmint",
@@ -56,6 +57,7 @@ const UBUNTU_GRUB_IDS: [&str; 7] = [
 /// Of those, the ones that install their loader in EFI/ubuntu, not in a
 /// directory of their own name (elementary's distinst says so, Mint's
 /// grub-install is Ubuntu's: docs/design/elementary.md, sparky.md S4).
+/// LMDE, by Mint's ID too, does so in EFI/debian (`Builder::is_lmde`).
 const EFI_UBUNTU_IDS: [&str; 2] = ["linuxmint", "elementary"];
 
 /// Directories under EFI/ that an installer names after its system, beside
@@ -952,6 +954,25 @@ pub(crate) fn btrfs_top(uuid: &str) -> String {
     )
 }
 
+/// Where format mounts what holds a pool's key file (`Builder::keystores`).
+pub(crate) const KEYSTORE: &str = "keystore";
+
+/// Load's own mount points for LAYOUT outside --target, which a run that was
+/// killed may have left mounted: its btrfs top levels (the format, restore
+/// and boot stages'), and format's keystore.  Those of a btrfs that --reformat
+/// makes another type of too: the run that was killed may have been one
+/// without it, and LAYOUT has that btrfs in `load_reformat.was` alone.
+pub(crate) fn run_mounts(layout: &Layout) -> Vec<String> {
+    let btrfs = layout.arr(&["storage", "btrfs"]).iter();
+    let was = layout.v.at(&["load_reformat", "was"]).and_then(Value::as_object);
+    let was = was.into_iter().flatten().map(|(_, content)| content);
+    let was = was.filter(|c| c.get_str("type") == Some("btrfs"));
+    let uuids = btrfs.chain(was).filter_map(|f| f.get("uuid").and_then(Value::as_str));
+    let mut all: Vec<String> = uuids.map(btrfs_top).collect();
+    all.push(format!("{RUN_DIR}/{KEYSTORE}"));
+    all
+}
+
 /// A subvolume the plan makes: what it is a snapshot of, and the
 /// directories in it, by their path there, where one is nested (Some: its
 /// path) and on the way to one (None).  A snapshot starts with those its
@@ -1578,6 +1599,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         closers: vec![],
         openers: vec![],
         undo: vec![],
+        opened: vec![],
         kept: vec![],
         pools: vec![],
         filesystems: vec![],
@@ -1591,6 +1613,8 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         be_mounts: vec![],
         be_restored: vec![],
         key_asks: vec![],
+        luks_anew: vec![],
+        key_files_added: BTreeMap::new(),
         under: BTreeMap::new(),
         accepted: BTreeSet::new(),
         luks_unread: Vec::new(),
@@ -1704,6 +1728,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     b.misread_problems(&[&partition, &assemble, &format], &mount);
     let restore = b.restore();
     let boot = b.boot();
+    b.lost_keyslot_notes();
     let close = b.close();
     let thin_snapshots = b.thin_snapshots();
     #[cfg(debug_assertions)]
@@ -1770,6 +1795,8 @@ pub(crate) struct Builder<'a> {
     pub(crate) openers: Vec<Cmd>,
     /// Built's `undo`.
     pub(crate) undo: Vec<Undo>,
+    /// The LUKS mappings assemble has opened, in its order (load/vgname.rs).
+    pub(crate) opened: Vec<super::vgname::Opened>,
     /// Built's `kept`.
     pub(crate) kept: Vec<super::keptwipe::KeptWipe>,
     pub(crate) pools: Vec<String>,
@@ -1795,6 +1822,12 @@ pub(crate) struct Builder<'a> {
     pub(crate) be_restored: Vec<crate::zfs_be::BootEnv>,
     /// Built's keys.
     pub(crate) key_asks: Vec<KeyAsk>,
+    /// The LUKS containers assemble makes anew whose source keyslots the
+    /// dump counts (load/lukskeys.rs, `lost_keyslot_notes`).
+    pub(crate) luks_anew: Vec<super::lukskeys::MadeAnew>,
+    /// The containers (source names) the boot stage gives a restored key
+    /// file a keyslot in, and that file (`restored_key_files`).
+    pub(crate) key_files_added: BTreeMap<String, String>,
     /// Each device assemble makes (a source name), and the source disks it
     /// sits on: its item's inputs', walked down (`disks_under`).
     pub(crate) under: BTreeMap<String, Vec<String>>,
@@ -4995,8 +5028,9 @@ impl Builder<'_> {
     /// restore output the user approved it for, whose Calamares puts
     /// `/crypto_keyfile.bin` into the LUKS1 root's second keyslot and
     /// calamares-luks.conf's `install_items`.  Any other dracut system gets
-    /// no keyslot of it and no note, as before the field: its plan is
-    /// unchanged.  mkinitcpio's key file (pearOS) isn't gated here.
+    /// no keyslot of it and no note of it, as before the field: its steps are
+    /// unchanged (`lost_keyslot_notes` counts what doesn't come back).
+    /// mkinitcpio's key file (pearOS) isn't gated here.
     fn dracut_key_restored(&self) -> bool {
         self.layout.str_at(&["boot", "initramfs", "generator"]) != Some("dracut")
             || self.layout.str_at(&["os", "id"]).is_some_and(|id| crate::keyboard::DRACUT_KEY_SYSTEMS.contains(&id))
@@ -5819,17 +5853,7 @@ impl Builder<'_> {
     /// later cryptsetup's): a note.
     fn kept_requirements(&mut self, under: &str, c: &Value) {
         let n = self.luks_called(under);
-        let all: Vec<String> = c
-            .at(&["config_requirements", "mandatory"])
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|r| r.as_str().map_or_else(|| r.compact(), str::to_string))
-            .filter(|r| r != "online-reencrypt-v2")
-            .collect();
-        let (never, perhaps): (Vec<String>, Vec<String>) = all
-            .into_iter()
-            .partition(|r| matches!(r.as_str(), "offline-reencrypt" | "opal"));
+        let (never, perhaps) = kept_header_requirements(c);
         if !never.is_empty() {
             let r = never.join(", ");
             let mut steps = String::new();
@@ -6290,12 +6314,15 @@ impl Builder<'_> {
             None
         };
         let hook_key = untabbed.as_ref().map(|u| u.path.clone());
+        // A note here says already which keyslots don't come back.
+        let mut keyslots_said = false;
         // A dracut dump with no record of its key file, on the systems
         // that would get its keyslot back (`dracut_key_unrecorded_note`).
         if tab_key.is_none() && !keyctl && hook_key.is_none() {
             let uuid = s(&c, "uuid");
             if let Some(n) = self.dracut_key_unrecorded_note(&name, &open_as, uuid.as_deref()) {
                 self.notes.push(n);
+                keyslots_said = true;
             }
         }
         let unlock = match &tab_key {
@@ -6324,6 +6351,7 @@ impl Builder<'_> {
                     "{open_as}: the source's LUKS header had {n} keyslots a passphrase or key file opens, but only {whose} key file {} gets one again (the boot stage adds it, then removes the temporary key {dev} is made with): any other way in, such as a passphrase typed when the key file isn't at hand, doesn't come back; to keep a passphrase beside the key file, give it with --key-file {open_as}=FILE",
                     tab_key.as_deref().unwrap_or_default()
                 ));
+                keyslots_said = true;
             }
         }
         self.key_asks.push(KeyAsk {
@@ -6427,6 +6455,32 @@ impl Builder<'_> {
                 tmp
             }),
         };
+        // For `lost_keyslot_notes`, once the boot stage has said which key
+        // files it adds.  Not where the keyslots aren't known (unread), nor
+        // where this is refused anyway: a key load can't bring back and no
+        // --key-file, or a container its system opens by sealed keys.
+        if unread.is_none()
+            && !keyslots_said
+            && (key.is_some() || tab_key.is_none())
+            && super::luksunread::sealed_system(&self.layout.v, &under).is_none()
+        {
+            let passphrase = if given {
+                Some("--key-file's key")
+            } else {
+                (tab_key.is_none() || cryptodisk).then_some("the new passphrase")
+            };
+            let made = super::lukskeys::MadeAnew {
+                name: name.clone(),
+                open_as: open_as.clone(),
+                called: self.luks_called(&under),
+                passphrase,
+                grub: self.grub_reads_boot_through(&name),
+                link_said: given && tab_link.is_some(),
+                tabbed: tab_key.is_some(),
+                slot: untabbed.as_ref().and_then(|u| u.slot),
+            };
+            self.luks_anew.push(made);
+        }
         // The recorded key file's slot is the source's: luksFormat's key
         // and the new passphrase keep out of it (load/lukskeys.rs,
         // `slots_around`).
@@ -7105,11 +7159,12 @@ impl Builder<'_> {
                 &["--uuid", id, "--restorefile", &file, dev],
             )));
         }
-        out.push(Cmd::new(&lvm_argv(
+        let restore = Cmd::new(&lvm_argv(
             "vgcfgrestore",
             &devices,
             &["--file", &file, &name],
-        )));
+        ));
+        out.push(super::vgname::restore_step(&self.opened, &name, restore));
         out.push(Cmd::new(&lvm_argv(
             "vgchange",
             &devices,
@@ -10172,7 +10227,7 @@ impl Builder<'_> {
                     }
                 },
             };
-            let mnt = format!("{RUN_DIR}/keystore");
+            let mnt = format!("{RUN_DIR}/{KEYSTORE}");
             let base = m.0.trim_end_matches('/');
             let rel = &path[base.len()..];
             let dest = format!("{mnt}{rel}");
@@ -15120,6 +15175,7 @@ impl Builder<'_> {
                 if untabbed.is_none() && key_file_link_refusal(&e, &k).is_some() {
                     continue;
                 }
+                self.key_files_added.insert(name.clone(), k.clone());
                 let (r, g, u) = (keylink::VAR, shell_quote(given), shell_quote(&under));
                 let tmp = temp_key_name(&open_as).map(|n| format!("{RUN_DIR}/keys/{n}"));
                 // A luksAddKey that fails ends the step there, with its
@@ -15217,6 +15273,7 @@ impl Builder<'_> {
                 self.problem_once_coded(Problem::new(ProblemCode::KeyNameUnusable, format!("{open_as}: a LUKS name bko-holt can't keep a temporary key under: give --key-file {open_as}=FILE")).with("name", &open_as));
                 continue;
             };
+            self.key_files_added.insert(name.clone(), k.clone());
             let tmp = format!("{RUN_DIR}/keys/{safe_open}");
             // GRUB reads /boot through it, or the key file is the encrypt
             // hook's: assemble gave it a passphrase of its own beside the
@@ -16716,6 +16773,14 @@ impl Builder<'_> {
             .find_map(|p| self.layout.str_at(&["boot", "packages", p]))
     }
 
+    /// Whether the source is Linux Mint Debian Edition: Mint's ID, but
+    /// Debian's GRUB, in EFI/debian (its grub.d/50_lmde.cfg says
+    /// `GRUB_DISTRIBUTOR="Debian"`; docs/design/lmde.md).
+    fn is_lmde(&self) -> bool {
+        let os = |k| self.layout.str_at(&["os", k]).unwrap_or("");
+        crate::osrel::is_lmde(os("id"), os("version_id"))
+    }
+
     /// Whether the source's grub-install is Ubuntu's, by its package's
     /// version ("2.12-1ubuntu7.3", also on TUXEDO OS, Mint, elementary,
     /// Zorin), or, where the dump has none, by the os-release ID.  Whether
@@ -16726,6 +16791,7 @@ impl Builder<'_> {
             Some(v) => v.contains("ubuntu"),
             None => {
                 matches!(self.layout.str_at(&["os", "id"]), Some(id) if UBUNTU_GRUB_IDS.contains(&id))
+                    && !self.is_lmde()
             }
         }
     }
@@ -16791,27 +16857,31 @@ impl Builder<'_> {
     /// the other's, whose GRUB menu lists this one, and with no entry the
     /// fallback's directory is picked when no name tells (elementary's,
     /// `esp_bootloader_id`).  The names, in its order: Calamares's label,
-    /// the os-release ID, `GRUB_DISTRIBUTOR`'s first word; and "ubuntu" for
-    /// `EFI_UBUNTU_IDS`.  After it, the names
-    /// themselves, there or not: the installer's directory and the one
-    /// grub-install makes of `GRUB_DISTRIBUTOR` can differ (elementary's
-    /// EFI/ubuntu and EFI/elementary, Linux Lite's EFI/Linux_Lite and
-    /// EFI/linux), and the fallback can be a copy of either's loader.
+    /// the os-release ID (for LMDE "debian" ahead of it: its GRUB doesn't
+    /// work from a stale EFI/linuxmint, `esp_bootloader_id`),
+    /// `GRUB_DISTRIBUTOR`'s first word; and "ubuntu" for `EFI_UBUNTU_IDS`
+    /// but LMDE.  After it, the names themselves, there or not: the
+    /// installer's directory and the one grub-install makes of
+    /// `GRUB_DISTRIBUTOR` can differ (elementary's EFI/ubuntu and
+    /// EFI/elementary, Linux Lite's EFI/Linux_Lite and EFI/linux), and the
+    /// fallback can be a copy of either's loader.
     fn own_efi_dirs(&self, id: &str) -> Vec<String> {
         let os = self.layout.str_at(&["os", "id"]);
         let distributor = self
             .layout
             .str_at(&["boot", "grub", "default_grub", "GRUB_DISTRIBUTOR"])
             .filter(|d| !d.contains(['$', '`']));
+        let lmde = self.is_lmde();
         let names: Vec<String> = [
             distributor
                 .filter(|d| d.contains([' ', '/', '(', ')']))
                 .map(calamares_efi_label),
+            lmde.then(|| "debian".to_string()),
             os.map(str::to_string),
             distributor
                 .and_then(|d| d.split_whitespace().next())
                 .map(str::to_string),
-            os.filter(|i| EFI_UBUNTU_IDS.contains(i))
+            os.filter(|i| EFI_UBUNTU_IDS.contains(i) && !lmde)
                 .map(|_| "ubuntu".to_string()),
         ]
         .into_iter()
@@ -17735,6 +17805,14 @@ impl Builder<'_> {
         //    a leftover EFI/arch gets the stale "arch", and its booting
         //    fallback, a copy of EFI/GRUB's image, is not renewed: the
         //    plan says so (`unrenewed_fallback`).
+        //    LMDE's ID is Mint's, its directory EFI/debian: the signed GRUB
+        //    looks for its menu there only (its 50_lmde.cfg says so and
+        //    sets GRUB_DISTRIBUTOR="Debian"), so an EFI/linuxmint beside it
+        //    is stale, and an EFI/ubuntu another system's, with that file
+        //    or without.
+        if let Some(id) = named(&all, "debian").filter(|_| self.is_lmde()) {
+            return id;
+        }
         if let Some(id) = self
             .layout
             .str_at(&["os", "id"])
@@ -18923,6 +19001,20 @@ fn cipher_key_max(cipher: &str) -> Option<u64> {
     } else {
         Some(256)
     }
+}
+
+/// The requirements of the LUKS2 content C's header (config.requirements)
+/// that decide whether a kept one can be written back: those for which every
+/// cryptsetup refuses it, and those for which some do
+/// (`Builder::kept_requirements`).
+pub(crate) fn kept_header_requirements(c: &Value) -> (Vec<String>, Vec<String>) {
+    c.at(&["config_requirements", "mandatory"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|r| r.as_str().map_or_else(|| r.compact(), str::to_string))
+        .filter(|r| r != "online-reencrypt-v2")
+        .partition(|r| matches!(r.as_str(), "offline-reencrypt" | "opal"))
 }
 
 /// Whether the LUKS2 content C has inline integrity: the requirement

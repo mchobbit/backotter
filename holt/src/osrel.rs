@@ -220,10 +220,16 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // Linux Mint 27 "Adrien" (Ubuntu 26.04 resolute underneath,
     // ID_LIKE="ubuntu debian", VERSION_ID="27"): initramfs-tools, not
     // Ubuntu 26.04's dracut; Ubuntu's GRUB 2.14 through shim, installed by
-    // Mint's live-installer (docs/design/mint27.md).  By the major; not
-    // LMDE (ID=linuxmint too, a Debian base) unless its VERSION_ID is 22 or
-    // 27, which LMDE's numbering (6, 7) doesn't reach.
+    // Mint's live-installer (docs/design/mint27.md).  By the major; LMDE
+    // (ID=linuxmint too) has numbers and a row of its own.
     ("linuxmint", "27", "Linux Mint 27"),
+    // Linux Mint Debian Edition 7 "gigi" (Debian 13 trixie underneath:
+    // ID=linuxmint, ID_LIKE=debian, VERSION_ID="7", NAME="LMDE"): told from
+    // the Ubuntu-based Mints by its number alone (is_lmde).  Boots as
+    // Debian 13 does: initramfs-tools, Debian's GRUB 2.12 through shim in
+    // EFI/debian, update-grub (docs/design/lmde.md).  Not LMDE 6 (Debian
+    // 12), nor an 8 until one is checked.
+    ("linuxmint", "7", "LMDE 7"),
     ("ubuntu", "24", "Ubuntu 24.04"),
     ("ubuntu", "26", "Ubuntu 26.04"),
     ("zorin", "18", "Zorin OS 18"),
@@ -604,6 +610,17 @@ pub fn peppermint_codename_ok(id: &str, codename: Option<&str>) -> bool {
     id != "peppermint" || codename.is_some_and(|c| PEPPERMINT_CODENAMES.contains(&c))
 }
 
+/// Whether ID and `VERSION_ID` are Linux Mint Debian Edition's, whatever its
+/// release: Mint's own ID, with LMDE's numbers (7 in 2025, when the
+/// Ubuntu-based Mint was at 22).  Load goes by it, as LMDE has Debian's GRUB
+/// and not Ubuntu's; which release is supported is `SUPPORTED`'s to say.
+/// Under 20 are also the old Ubuntu-based Mints (17 to 19, say), for which
+/// this is wrong: load refuses them before it asks (its layout check).
+pub fn is_lmde(id: &str, version_id: &str) -> bool {
+    let major = version_id.split('.').next().unwrap_or("");
+    id == "linuxmint" && major.parse::<u32>().is_ok_and(|m| m < 20)
+}
+
 /// The releases at which Fedora's ostree editions are supported: any system
 /// with ID=fedora and an `OSTREE_VERSION`, whatever its variant
 /// (docs/design/bazzite.md, decision 2).  Silverblue and Kinoite are the ones
@@ -842,6 +859,7 @@ pub(crate) mod tests {
         assert!(supported("debian", "13"));
         assert!(supported("linuxmint", "22.2"));
         assert!(supported("linuxmint", "27"));
+        assert!(supported("linuxmint", "7"));
         assert!(supported("ubuntu", "24.04"));
         assert!(supported("ubuntu", "26.04"));
         assert!(supported("zorin", "18"));
@@ -983,7 +1001,7 @@ pub(crate) mod tests {
         assert!(
             check_supported(Some(&parse("ID=kdeos\nID_LIKE=kde-linux\nVERSION_ID=1\n"))).is_err()
         );
-        // Linux Mint 22.x; not 21, and not Mint's Debian edition (LMDE).
+        // Linux Mint 22.x; not 21, and not by another ID that says LMDE.
         let mint = parse("ID=linuxmint\nID_LIKE=\"ubuntu debian\"\nVERSION_ID=\"22.3\"\n");
         assert!(check_supported(Some(&mint)).is_ok());
         assert!(check_supported(Some(&parse("ID=linuxmint\nVERSION_ID=\"21.3\"\n"))).is_err());
@@ -1602,9 +1620,9 @@ IMAGE_VERSION="45.20261222.1"
     pub(crate) const MINT27: &str = "NAME=\"Linux Mint\"\nVERSION=\"27 (Adrien)\"\nID=linuxmint\nID_LIKE=\"ubuntu debian\"\nPRETTY_NAME=\"Linux Mint 27\"\nVERSION_ID=\"27\"\nHOME_URL=\"https://www.linuxmint.com/\"\nSUPPORT_URL=\"https://forums.linuxmint.com/\"\nBUG_REPORT_URL=\"http://linuxmint-troubleshooting-guide.readthedocs.io/en/latest/\"\nPRIVACY_POLICY_URL=\"https://www.linuxmint.com/\"\nVERSION_CODENAME=adrien\nUBUNTU_CODENAME=resolute\nLOGO=ubuntu-logo\n";
 
     /// Linux Mint 27 by its own row, and its point releases by the major;
-    /// not the Mint releases between 22 and 27 nor after it, not LMDE
-    /// (ID=linuxmint too, `VERSION_ID` its own 6 or 7), and not another
-    /// system by its `ID_LIKE`.
+    /// not the Mint releases between 22 and 27 nor after it (LMDE, by the
+    /// same ID, has a row of its own: `lmde7`), and not another system by
+    /// its `ID_LIKE`.
     #[test]
     fn mint27() {
         let o = parse(MINT27);
@@ -1615,8 +1633,8 @@ IMAGE_VERSION="45.20261222.1"
         assert_eq!(o.get("UBUNTU_CODENAME"), Some("resolute"));
         assert!(check_supported(Some(&o)).is_ok());
         assert!(supported("linuxmint", "27.1"));
-        assert!(supported_names().contains("Debian 13, Linux Mint 22, Linux Mint 27, Ubuntu 24.04"));
-        for v in ["23", "26", "28", "7", "6"] {
+        assert!(supported_names().contains("Linux Mint 22, Linux Mint 27, "));
+        for v in ["21", "23", "26", "28"] {
             let e = check_supported(Some(&parse(
                 &MINT27.replace("VERSION_ID=\"27\"", &format!("VERSION_ID=\"{v}\"")),
             )))
@@ -1626,9 +1644,48 @@ IMAGE_VERSION="45.20261222.1"
                 "{e}"
             );
         }
-        // LMDE 7's own os-release shape: refused by its VERSION_ID.
-        assert!(check_supported(Some(&parse("PRETTY_NAME=\"LMDE 7 (gigi)\"\nNAME=\"LMDE\"\nVERSION_ID=\"7\"\nVERSION=\"7 (gigi)\"\nVERSION_CODENAME=gigi\nID=linuxmint\nID_LIKE=debian\n"))).is_err());
         assert!(check_supported(Some(&parse("ID=mint-remix\nID_LIKE=\"linuxmint ubuntu debian\"\nVERSION_ID=\"27\"\nUBUNTU_CODENAME=resolute\n"))).is_err());
+    }
+
+    /// LMDE 7's /usr/lib/os-release, as its ISO's squashfs has it
+    /// (docs/design/lmde.md).
+    pub(crate) const LMDE7: &str = "PRETTY_NAME=\"LMDE 7 (gigi)\"\nNAME=\"LMDE\"\nVERSION_ID=\"7\"\nVERSION=\"7 (gigi)\"\nVERSION_CODENAME=gigi\nID=linuxmint\nHOME_URL=\"https://www.linuxmint.com/\"\nSUPPORT_URL=\"https://forums.linuxmint.com/\"\nBUG_REPORT_URL=\"http://linuxmint-troubleshooting-guide.readthedocs.io/en/latest/\"\nPRIVACY_POLICY_URL=\"https://www.linuxmint.com/\"\nID_LIKE=debian\nDEBIAN_CODENAME=trixie\nDEBIAN_VERSION_FULL=13.0\n";
+
+    /// LMDE 7 by its own row, under its own name; not LMDE 6 nor 8, and not
+    /// by its `ID_LIKE` or `DEBIAN_CODENAME`.  LMDE's numbers are told from
+    /// the Ubuntu-based Mint's.
+    #[test]
+    fn lmde7() {
+        let o = parse(LMDE7);
+        assert_eq!(o.get("ID"), Some("linuxmint"));
+        assert_eq!(o.get("ID_LIKE"), Some("debian"));
+        assert_eq!(o.get("VERSION_ID"), Some("7"));
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(supported("linuxmint", "7.1"));
+        assert!(SUPPORTED.contains(&("linuxmint", "7", "LMDE 7")));
+        for v in ["6", "8", "70"] {
+            let e = check_supported(Some(&parse(
+                &LMDE7
+                    .replace("VERSION_ID=\"7\"", &format!("VERSION_ID=\"{v}\""))
+                    .replace("LMDE 7", &format!("LMDE {v}")),
+            )))
+            .unwrap_err();
+            let (this, rest) = e.split_once("), and ").expect(&e);
+            assert_eq!(this, format!("this is LMDE {v} (gigi) (ID=linuxmint, VERSION_ID={v}"));
+            assert!(rest.contains("LMDE 7, "), "{rest}");
+        }
+        let other = LMDE7.replace("ID=linuxmint", "ID=mint-remix");
+        assert!(check_supported(Some(&parse(&other))).is_err());
+        for (id, v, lmde) in [
+            ("linuxmint", "7", true),
+            ("linuxmint", "6", true),
+            ("linuxmint", "22.3", false),
+            ("linuxmint", "27", false),
+            ("linuxmint", "", false),
+            ("debian", "13", false),
+        ] {
+            assert_eq!(is_lmde(id, v), lmde, "{id} {v}");
+        }
     }
 
     /// TUXEDO OS's /usr/lib/os-release (TUXEDO-OS-202610191505.iso's

@@ -180,6 +180,8 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   `src/load/peppermint.rs`), Ubuntu 24.04 and 26.04, Linux Mint 22,
   Linux Mint 27 (Ubuntu 26.04 underneath with initramfs-tools; live-installer's
   encrypted install: LUKS2 ext4 / without LVM, ext4 /boot, a swapfile; docs/design/mint27.md),
+  LMDE 7 (Linux Mint Debian Edition: Debian 13 underneath, GRUB in EFI/debian; live-installer's encrypted install:
+  LVM inside LUKS2, ext4 /boot; not LMDE 6; docs/design/lmde.md),
   SparkyLinux 8 (Debian 13 underneath, its Calamares encrypted install: /boot inside LUKS1; docs/design/sparky.md),
   Pop!_OS 24.04, Vanilla OS 3, Zorin OS 18, KDE neon 24.04, AnduinOS 2, elementary OS 8, TUXEDO OS 24.04, Arch Linux, CachyOS, Artix Linux, Omarchy,
   EndeavourOS, Manjaro, Garuda Linux, BigLinux, Alpine Linux 3, AerynOS, Solus 4, Void Linux (also on a ZFS root with ZFSBootMenu, its boot environments), Chimera Linux,
@@ -726,7 +728,13 @@ hand, then `--only boot`.
 `bko-holt load --help` lists the stages and flags.  `plan` (the default)
 makes every check and prints every command the writing stages would run;
 `status` says what's on the target disks now, read from the disks, and which
-stage is next.  The writing stages, `partition`, `assemble`, `format`,
+stage is next.  It looks at tables, file systems and mounts, not at every
+file: files that somebody changed or deleted after the restore, or damage
+that leaves a file system's identifier as it was, aren't seen.  On NetBSD,
+OpenBSD and DragonFly, a restored disk may show nothing that is the source's;
+`status` knows it by what this session's stages noted; every other run needs
+`--erase` for it, which wipes only where a stage makes something anew.  The
+writing stages, `partition`, `assemble`, `format`,
 `mount`, `restore`, `boot` and `close`, run those commands with `--commit`
 (without it they print them), and read the disks back after each stage to
 see it took.  `--through close` with `--repo` is a whole restore.
@@ -762,6 +770,21 @@ source's volume key.  Where GRUB reads /boot from the container, its
 passphrase's keyslot is PBKDF2.  A kept header with a LUKS2 requirement no
 cryptsetup restores (`opal`, `offline-reencrypt`) is a problem too
 (`kept_header_requirement`).
+
+A LUKS container that load makes anew gets one passphrase's keyslot
+(`--key-file`'s, or the one asked for) and one for the restored key file it
+knows (crypttab's, the initramfs's or one the dump found).  Where the source
+had more keyslots than that, a second passphrase's for one, the plan has a
+note (`luks_keyslots_lost`): how many there were, how many come back, and that
+any other passphrase or key file has to be added again on the restored system
+(`cryptsetup luksAddKey`, with `--pbkdf=pbkdf2` where GRUB reads /boot from a
+LUKS2 one).  A LUKS2 token's keyslot isn't counted, unless the token only marks
+a passphrase's (deepin's, `luks2-keyring`); a LUKS1 one clevis bound is, as the
+dump doesn't record luksmeta, which says so.  Where crypttab has a key file, no
+`--key-file` is given and no passphrase is asked for, an older note stands
+instead: only the key file's keyslot comes back (its code in `--json` is
+`other`).  A LUKS2 header kept by `dump --keep-luks-header` brings them all
+back, but for one with a requirement that load refuses (above).
 
 A volume group whose LVM metadata the dump couldn't read on any of its PVs
 (a PV's content has `metadata_error`) isn't in `storage.lvm`: `dump` warns of

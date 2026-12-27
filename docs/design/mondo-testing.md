@@ -78,8 +78,8 @@ That is 62 restores and about 39 hours of guest time.  Allow twice that for
 failures.  Mostly two run at once, one each on chopin and cinqcent: only small
 guests fit the other hosts.
 
-**What Mondo can back up**, of the 68 Linux systems bko-holt supports, by
-reading its source: 36 as it is, 14 with a workaround, 18 not at all.  The 18
+**What Mondo can back up**, of the 69 Linux systems bko-holt supports, by
+reading its source: 37 as it is, 14 with a workaround, 18 not at all.  The 18
 stay refused, with a text that says why.
 
 **Not in this plan**: bko-rescue's screens (step 4 of "Order of work" in
@@ -563,8 +563,8 @@ after the restore: anyone who has the disk can read it.`
 
 ## 2. The systems
 
-68 of the 81 rows in `SUPPORTED` (`holt/src/osrel.rs`) are Linux (seen, 2026-12-26).
-All 68 are below.
+69 of the 82 rows in `SUPPORTED` (`holt/src/osrel.rs`) are Linux (seen, 2026-12-27).
+All 69 are below.
 
 **Mondo** says whether Mondo can make a backup there:
 
@@ -658,7 +658,7 @@ The variants `mint22-ext4` and `zorin18-ext4` have the disks most users of these
 have.  `testvm/mondo/made.sh` copies the system of `mint22` and `zorin18` onto ext4 that
 their own `mkfs` makes ("Counting guesses").  They aren't added as guests.
 
-### 24 more with GRUB 2
+### 25 more with GRUB 2
 
 Refused today by name (`os_unsupported`), whatever their disks.  The first
 guest is the one restored; those after "Later" give records only.
@@ -685,14 +685,15 @@ guest is the one restored; those after "Later" give records only.
 | Chimera | `chimera`: BIOS, XFS, ext4 `/boot`.  `chimera-uefi`: systemd-boot, stage 7.  `chimera-zfs`: refused | workaround: musl | initramfs-tools on a system that isn't Debian's |
 | AnduinOS 2 | `anduinos2`: UEFI, btrfs, several sv | native | dracut on Ubuntu |
 | Linux Mint 27 | none; its installer makes UEFI, LUKS2, ext4 | native | the Debian family's: Ubuntu 26.04 with initramfs-tools |
+| LMDE 7 | none; its installer makes UEFI, LUKS2, LVM, ext4, swap | native | the Debian family's: Debian 13, under Linux Mint's `ID` |
 | Parrot OS 7 | `parrot7` (cinqcent only): UEFI, LUKS1, btrfs, `/boot` in it; no dump | native | the Debian family's |
 | OpenMandriva ROME | none; its installer makes UEFI, LUKS1, ext4, `/boot` in it | native | dracut without shim |
 | openmamba | `openmamba` (cinqcent only): UEFI, LUKS1, btrfs, `/boot` in it; no dump | native | dracut with `/boot/grub` |
 | MocaccinoOS | none; its installer makes UEFI, LUKS1, ext4, `/boot` in it | native | its kernel's name, `kernel-vanilla-x86_64-VERSION-mocaccino` |
 
-The last five joined bko-holt's list after this plan was written, and were added on
-2026-12-26 from their design documents.  Mondo never ran on them, and the plan's 19 cells
-and hours of stage 6 don't count them.
+The last six joined bko-holt's list after this plan was written, and were added from
+their design documents, LMDE 7 on 2026-12-27 and the others on 2026-12-26.  Mondo never
+ran on them, and the plan's 19 cells and hours of stage 6 don't count them.
 
 Kernel names: `layout` takes only `/boot/vmlinuz-V` where V is a version and
 `/usr/lib/modules/V` is there (seen, `boot.rs`).  (1) has no version in the name
@@ -764,8 +765,8 @@ ZFS alone would get it refused, and the test would prove nothing.  Backup Server
 Mail Gateway and a Debian with Backup Server's client are modelled on `debian13-4kn`
 by the names of their packages; the first two must be refused, the third made.
 
-**Counted**: 19 + 24 + 7 + 18 = 68.  By the column "Mondo", for each system's
-first guest: 36 native (19 + 16 + 1), 14 workaround (0 + 8 + 6), 18 no.
+**Counted**: 19 + 25 + 7 + 18 = 69.  By the column "Mondo", for each system's
+first guest: 37 native (19 + 17 + 1), 14 workaround (0 + 8 + 6), 18 no.
 
 ## 3. What else varies
 

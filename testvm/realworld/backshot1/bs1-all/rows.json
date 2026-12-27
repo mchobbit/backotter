@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "updated": "2026-12-25",
+ "updated": "2026-12-27",
  "about": "BackShot1All's queue (docs/design/bs1-all.md, 'rows.json'). Order within a lane is run order. Rows with 'waiting' are skipped.",
  "lanes": {
   "x13": {
@@ -1884,6 +1884,47 @@
    ],
    "est_min": 55,
    "notes": "First run on a100 2026-12-25 (run debian-13-20261225-091458, I and R; B not run yet; docs/design/mx.md \"Real run\"): install about 15 with the ISO copy, phase1 under 3, the R round 8, 0 unexpected. Typed once, at the first boot before adopt. est: install 15, first boot + stage + adopt + restart 8, R 12, B 12, margin 8.",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": true
+  },
+  {
+   "id": "bs-lmde7",
+   "os": "LMDE 7 Cinnamon",
+   "stack": "live-installer replay: 286M ESP, 977M ext4 /boot, LUKS2 with LVM inside (VG lvmlmde: ext4 /, swap as big as the RAM, 1 GiB free), shim+GRUB in EFI/debian; initramfs-tools; family D",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "lmde-bootstrap.sh",
+    "args": [
+     "{SERIAL}",
+     "{INPUT:lmde-7-cinnamon-64bit.iso}",
+     "{KEYS}",
+     "{HOST}"
+    ],
+    "inputs": [
+     {
+      "name": "lmde-7-cinnamon-64bit.iso",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/lmde7"
+      ]
+     }
+    ],
+    "ok": "BKO-LMDE-INSTALL-OK",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "a100",
+   "attended": true,
+   "unlock": "drive",
+   "extra_checks": [
+    "luks-uuid"
+   ],
+   "est_min": 50,
+   "notes": "First run on a100 2026-12-27 (run linuxmint-7-20261227-055550, I and R; B not run yet; docs/design/lmde.md \"Real run\"): install 9 with the ISO copy, phase1 under 10, the R round 8, 0 unexpected. The image has no openssh-server: the bootstrap downloads its debs over the stick's wired network before it erases, unless the drive already has them beside the ISO (the driver stages no lmde-7-cinnamon-64bit.debs). Typed once, at the first boot before adopt. est: install 10, first boot + stage + adopt + restart 8, R 12, B 12, margin 8.",
    "mode": "cycle",
    "halves": [
     "I",

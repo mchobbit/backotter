@@ -404,12 +404,14 @@ It will:
 It won't:
 
 - **N1** write anything to the PC's disks during a backup;
-- **N2** write to any disk but the stick it was started from;
+- **N2** write to any disk but the stick it was started from during a backup
+  (a restore writes to the disk the person picks and confirms);
 - **N3** touch external USB disks or SD cards (it lists them);
 - **N4** guess which disk a name means: it refuses, by name;
 - **N5** back up an encrypted (GELI or ZFS) disk in the first version: it
   refuses;
-- **N6** show, log or store the password;
+- **N6** show or log the password, or store it on any disk (it is kept in
+  memory while the program runs);
 - **N7** know about disks that aren't plugged in, or data it can't see: the
   README says that this stays the person's to check.
 

@@ -92,6 +92,31 @@ pub fn parse_tunefs_p(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// What `tunefs -p DEV` says of DEV's UFS, for the dump: each flag and its
+/// value.  FreeBSD's prints all of it on standard error (warnx) and nothing
+/// on standard output, exit 0; what a release says on standard output counts
+/// too.  None, with a warning, when it fails (or isn't there, or runs out of
+/// time) or says nothing this reads: an empty record would look like an
+/// answer, and `load` goes by the mount options for a UFS without one, or
+/// says that its ACLs aren't known.
+/// No warning where no command runs (--sysroot).
+pub(super) fn tunefs_of(sys: &Sys, dev: &str) -> Option<Value> {
+    let (out, err) = sys.run_both("tunefs", &["-p", dev]).unwrap_or_default();
+    let mut o = Obj::new();
+    for (k, v) in [out, err].iter().flat_map(|t| parse_tunefs_p(t)) {
+        o.put(&k, v);
+    }
+    if o.is_empty() {
+        if sys.runs_commands() {
+            sys.warn(format!(
+                "{dev}: `tunefs -p` gives nothing bko-holt can read: this UFS's settings aren't in the dump (whether ACLs are on, load then takes from its mount options, if it is mounted)"
+            ));
+        }
+        return None;
+    }
+    Some(o.build())
+}
+
 /// dumpfs -m's newfs command, with the device as DEVICE.
 pub fn newfs_of(dumpfs_m: &str, dev: &str) -> Option<String> {
     let l = dumpfs_m.lines().find(|l| l.starts_with("newfs "))?;
@@ -884,13 +909,7 @@ pub fn report_only(
                 if let Some(t) = sys.run("dumpfs", &["-m", &dev]) {
                     extra.put("newfs", newfs_of(&t, &dev));
                 }
-                if let Some(t) = sys.run("tunefs", &["-p", &dev]) {
-                    let mut o = Obj::new();
-                    for (k, v) in parse_tunefs_p(&t) {
-                        o.put(&k, v);
-                    }
-                    extra.put("tunefs", o.build());
-                }
+                extra.put_some("tunefs", tunefs_of(sys, &dev));
             }
             let gl = labels
                 .iter()

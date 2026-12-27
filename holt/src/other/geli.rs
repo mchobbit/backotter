@@ -357,13 +357,7 @@ pub fn dump_partition(
             if let Some(t) = sys.run("dumpfs", &["-m", &dev]) {
                 ufs.put("newfs", freebsd::newfs_of(&t, &dev));
             }
-            if let Some(t) = sys.run("tunefs", &["-p", &dev]) {
-                let mut o = Obj::new();
-                for (k, v) in freebsd::parse_tunefs_p(&t) {
-                    o.put(&k, v);
-                }
-                ufs.put("tunefs", o.build());
-            }
+            ufs.put_some("tunefs", freebsd::tunefs_of(sys, &dev));
         }
     }
     let (files, no_pass) = keyfiles(&names, &src.loader, &src.rc);
@@ -1789,7 +1783,7 @@ pub(crate) mod tests {
             .with("geli list", GUEST_LIST)
             .with("diskinfo /dev/vtbd0p3.eli", "/dev/vtbd0p3.eli\t4096\t131072\t32\n")
             .with("dumpfs -m /dev/vtbd0p3.eli", "# newfs command for /dev/vtbd0p3.eli (/dev/vtbd0p3.eli)\nnewfs -O 2 -U -a 32 -b 32768 -j -s 32 -t /dev/vtbd0p3.eli \n")
-            .with("tunefs -p /dev/vtbd0p3.eli", "tunefs: POSIX.1e ACLs: (-a)                                disabled\ntunefs: volume label: (-L)                                 \n")
+            .with_stderr("tunefs -p /dev/vtbd0p3.eli", "tunefs: POSIX.1e ACLs: (-a)                                disabled\ntunefs: volume label: (-L)                                 \n")
             .with("mount -p", "/dev/vtbd0p3.eli\t/\tufs\trw\t1 1\n/dev/gpt/efiboot0\t/boot/efi\tmsdosfs\trw\t2 2\n")
             .with("swapctl -l", "Device:       1024-blocks      Used:\n/dev/vtbd0p2.eli     971 0\n");
         (t, r)
@@ -1842,6 +1836,7 @@ pub(crate) mod tests {
             .with("sysctl -n kern.geom.conftxt", "")
             .with("diskinfo -v vtbd1", &disk("vtbd1"))
             .with("diskinfo -v da0", &disk("da0"))
+            .with_stderr("tunefs -p /dev/vtbd1p1", "tunefs: volume label: (-L)                                 BS1LANE\n")
             .with(
                 "mount -p",
                 concat!(
@@ -2244,45 +2239,65 @@ pub(crate) mod tests {
     /// line of its report is a warnx (sbin/tunefs/tunefs.c, `printfs`), so
     /// on stderr, and it exits 0.  The child runs through `RealRunner`, with
     /// the pipes the dump's own commands get.  /dev/vtbd0p3.eli has POSIX.1e
-    /// ACLs on, any other device `NFSv4` ACLs.  The rest is the table's.
+    /// ACLs on, any other device `NFSv4` ACLs (FreeBSD 15.1's lines).  The
+    /// rest is the table's.
     struct TunefsOnStderr(crate::sys::FakeRunner);
+
+    impl TunefsOnStderr {
+        fn script(args: &[&str]) -> String {
+            let (a, n) = if args.last() == Some(&"/dev/vtbd0p3.eli") {
+                ("enabled", "disabled")
+            } else {
+                ("disabled", "enabled")
+            };
+            format!(
+                "printf '%s\\n' \
+                 'tunefs: POSIX.1e ACLs: (-a)                                {a}' \
+                 'tunefs: NFSv4 ACLs: (-N)                                   {n}' \
+                 'tunefs: MAC multilabel: (-l)                               disabled' \
+                 'tunefs: soft updates: (-n)                                 enabled' \
+                 'tunefs: volume label: (-L)                                 ' >&2"
+            )
+        }
+
+        fn real() -> crate::sys::RealRunner {
+            crate::sys::RealRunner {
+                timeout: crate::sys::TIME_LIMIT,
+            }
+        }
+    }
 
     impl crate::sys::Runner for TunefsOnStderr {
         fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
             if prog != "tunefs" {
                 return self.0.run(prog, args);
             }
-            let (a, n) = if args.last() == Some(&"/dev/vtbd0p3.eli") {
-                ("enabled", "disabled")
-            } else {
-                ("disabled", "enabled")
-            };
-            let script = format!(
-                "printf '%s\\n' \
-                 'tunefs: POSIX.1e ACLs: (-a)                                {a}' \
-                 'tunefs: NFSv4 ACLs: (-N)                                   {n}' >&2"
-            );
-            crate::sys::RealRunner {
-                timeout: crate::sys::TIME_LIMIT,
+            Self::real().run("sh", &["-c", &Self::script(args)])
+        }
+
+        fn run_both(&self, prog: &str, args: &[&str]) -> Option<(String, String)> {
+            if prog != "tunefs" {
+                return self.0.run_both(prog, args);
             }
-            .run_file("/bin/sh", &["-c", &script])
+            Self::real().run_both("sh", &["-c", &Self::script(args)])
         }
     }
 
-    /// r2errors-1: UFS with ACLs turned on by tunefs, plain and inside GELI,
-    /// is dumped with them on.  `load` replays `tunefs -a|-N enable` from
-    /// these fields alone, and newfs has no option for either.
-    #[test]
-    #[ignore = "r2errors-1: tunefs ACLs are not dumped"]
-    fn audit_r2errors1_tunefs_acls_are_dumped() {
+    /// `freebsd_ufs_on_geli` with a second disk, vtbd1, whose one partition
+    /// is a plain UFS.
+    fn with_plain_ufs() -> (crate::testutil::Tree, crate::sys::FakeRunner) {
         let (t, r) = freebsd_ufs_on_geli();
         t.file("/dev/vtbd1", one_part_disk("data", Some("data")));
         let r = r.with("sysctl -n kern.disks", "vtbd1 vtbd0").with(
             "diskinfo -v vtbd1",
             "vtbd1\n\t512         \t# sectorsize\n\t4194304     \t# mediasize in bytes (4.0M)\n",
         );
-        let sys = Sys::new(t.root(), Box::new(TunefsOnStderr(r)), true);
-        let v = freebsd::report(&sys, super::super::Family::FreeBsd, None, "x");
+        (t, r)
+    }
+
+    /// The `tunefs` records of a dump of `with_plain_ufs`: vtbd1p1's own,
+    /// and vtbd0p3's in its geli record.
+    fn tunefs_records(v: &Value) -> [Option<&Value>; 2] {
         let part = |name: &str| {
             v.at(&["storage", "disks"])
                 .and_then(Value::as_array)
@@ -2293,22 +2308,319 @@ pub(crate) mod tests {
                 .find(|p| p.get("name").and_then(Value::as_str) == Some(name))
                 .unwrap_or_else(|| panic!("no {name}: {}", v.pretty()))
         };
-        let plain = part("vtbd1p1").get("tunefs");
-        let geli = part("vtbd0p3").at(&["geli", "tunefs"]);
-        // Both were asked, and each tunefs exited 0.
-        assert!(plain.is_some() && geli.is_some(), "{}", v.pretty());
-        let on = |tunefs: Option<&Value>, flag: &str| {
-            tunefs
-                .and_then(|o| o.get(flag))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        };
+        [part("vtbd1p1").get("tunefs"), part("vtbd0p3").at(&["geli", "tunefs"])]
+    }
+
+    /// r2errors-1: UFS with ACLs turned on by tunefs, plain and inside GELI,
+    /// is dumped with them on.  `load` replays `tunefs -a|-N enable` from
+    /// these fields alone, and newfs has no option for either.
+    #[test]
+    fn audit_r2errors1_tunefs_acls_are_dumped() {
+        let (t, r) = with_plain_ufs();
+        let sys = Sys::new(t.root(), Box::new(TunefsOnStderr(r)), true);
+        let v = freebsd::report(&sys, super::super::Family::FreeBsd, None, "x");
+        let [plain, geli] = tunefs_records(&v).map(|r| r.map(Value::compact));
         assert_eq!(
-            (on(plain, "-N"), on(geli, "-a")),
-            (Some("enabled".to_string()), Some("enabled".to_string())),
-            "tunefs recorded: plain {plain:?}, on GELI {geli:?}; warnings {:?}",
+            plain.as_deref(),
+            Some(r#"{"-a":"disabled","-N":"enabled","-l":"disabled","-n":"enabled","-L":""}"#),
+            "warnings {:?}",
             v.get("warnings")
         );
+        assert_eq!(
+            geli.as_deref(),
+            Some(r#"{"-a":"enabled","-N":"disabled","-l":"disabled","-n":"enabled","-L":""}"#),
+            "warnings {:?}",
+            v.get("warnings")
+        );
+    }
+
+    /// A tunefs that says it on standard output is read too.  One that says
+    /// nothing readable, or fails, leaves no record, not an empty one that
+    /// looks like an answer, and the dump warns.  Where no command runs
+    /// there is nothing to warn of.
+    #[test]
+    fn a_tunefs_that_says_nothing_leaves_no_record() {
+        let dump = |change: &dyn Fn(crate::sys::FakeRunner) -> crate::sys::FakeRunner| {
+            let (t, r) = with_plain_ufs();
+            let sys = Sys::new(t.root(), Box::new(change(r)), true);
+            let v = freebsd::report(&sys, super::super::Family::FreeBsd, None, "x");
+            let plain = tunefs_records(&v)[0].map(Value::compact);
+            let warned: Vec<String> = sys
+                .warnings()
+                .into_iter()
+                .filter(|w| w.contains("tunefs"))
+                .collect();
+            (plain, warned)
+        };
+        let cmd = "tunefs -p /dev/vtbd1p1";
+        let line = "tunefs: NFSv4 ACLs: (-N)                                   enabled\n";
+        assert_eq!(
+            dump(&|r| r.with(cmd, line)),
+            (Some(r#"{"-N":"enabled"}"#.to_string()), vec![])
+        );
+        let said = "/dev/vtbd1p1: `tunefs -p` gives nothing bko-holt can read: this UFS's settings aren't in the dump (whether ACLs are on, load then takes from its mount options, if it is mounted)";
+        for (out, err) in [("", ""), ("", "tunefs: something else\n")] {
+            assert_eq!(
+                dump(&|r| r.with_stderr(cmd, err).with(cmd, out)),
+                (None, vec![said.to_string()]),
+                "{err:?}"
+            );
+        }
+        for fails in [&(|r| r) as &dyn Fn(_) -> _, &|r: crate::sys::FakeRunner| {
+            r.without("tunefs")
+        }] {
+            let (none, warned) = dump(fails);
+            // (Without tunefs at all, the UFS on GELI's is said too.)
+            assert!(none.is_none() && warned.contains(&said.to_string()), "{warned:?}");
+        }
+        let t = crate::testutil::Tree::new("tunefs-sysroot");
+        let sys = Sys::sysroot(t.root(), true);
+        assert_eq!(freebsd::tunefs_of(&sys, "/dev/vtbd1p1"), None);
+        assert!(sys.warnings().is_empty(), "{:?}", sys.warnings());
+    }
+
+    /// `load` turns on the ACLs the dump has on, right after newfs, so before
+    /// the mount and the restore: a plain UFS's (hardenedbsd15) and those of
+    /// two on GELI.  None that are off.  A dump that doesn't say (the
+    /// corpus's `"tunefs": {}`, or no record) goes by the options each was
+    /// mounted with, and one that wasn't mounted gets a note.
+    #[test]
+    fn load_turns_ufs_acls_on_again() {
+        use crate::load::Stage;
+        const HARD: &str = include_str!("../../tests/corpus/hardenedbsd15/src.json");
+        const GELI: &str = include_str!("../../tests/corpus/freebsd15-geli-ufs/src.json");
+        const REPO: [&str; 6] = [
+            "--repo",
+            "/root/repo",
+            "--password-file",
+            "/root/pw",
+            "--archiver",
+            "/root/rustic-bko",
+        ];
+        let geli_args = [
+            &[
+                "--key-file",
+                "vtbd0p3=/k/geli.pass",
+                "--key-file",
+                "vtbd0p3:1=/k/geli1.pass",
+            ][..],
+            &REPO,
+        ]
+        .concat();
+        // The dump, its UFS's partitions with where their record is, and the
+        // nodes load makes them on.
+        type Case<'a> = (&'a str, &'a [&'a str], &'a [(&'a str, &'a [&'a str], &'a str)]);
+        let cases: [Case<'_>; 2] = [
+            (HARD, &REPO, &[("2", &[], "/dev/vtbd1p3")]),
+            (
+                GELI,
+                &geli_args,
+                &[
+                    ("2", &["geli"], "/dev/vtbd1p3.eli"),
+                    ("3", &["geli"], "/dev/vtbd1p4.eli"),
+                ],
+            ),
+        ];
+        // What load does with every UFS's record TUNEFS: the tunefs lines
+        // on each node, and the notes about ACLs.
+        let load_with = |(text, args, parts): Case<'_>, tunefs: Option<&str>, change: &dyn Fn(&mut Vec<Value>)| {
+            let mut v = j(text);
+            let Value::Arr(mounts) = at_mut(&mut v, &["storage", "mounts"]) else {
+                unreachable!()
+            };
+            change(mounts);
+            for (n, inside, _) in parts {
+                let path = [&["storage", "disks", "0", "partitions", n][..], inside].concat();
+                let rec = at_mut(&mut v, &path);
+                match (tunefs, &mut *rec) {
+                    (Some(t), rec) => put(rec, "tunefs", j(t)),
+                    (None, Value::Obj(o)) => o.retain(|(k, _)| k != "tunefs"),
+                    _ => unreachable!(),
+                }
+            }
+            let b = plan(v, args);
+            assert!(b.problems.is_empty(), "{:?}", b.problems);
+            let format = stage(&b, Stage::Format);
+            for s in [Stage::Partition, Stage::Assemble, Stage::Mount, Stage::Restore, Stage::Boot] {
+                assert!(!stage(&b, s).iter().any(|c| c.contains("tunefs -")), "{s:?}");
+            }
+            let did: Vec<Vec<String>> = parts
+                .iter()
+                .map(|(_, _, dev)| {
+                    let at = format
+                        .iter()
+                        .position(|c| c.starts_with("newfs ") && c.ends_with(&format!(" {dev}")))
+                        .unwrap_or_else(|| panic!("no newfs of {dev}: {format:#?}"));
+                    let after: Vec<String> = format[at + 1..]
+                        .iter()
+                        .take_while(|c| c.starts_with("tunefs "))
+                        .cloned()
+                        .collect();
+                    // All of its tunefs lines are the ones right after newfs.
+                    let all = format.iter().filter(|c| c.starts_with("tunefs ") && c.ends_with(dev));
+                    assert_eq!(all.count(), after.len(), "{format:#?}");
+                    after
+                })
+                .collect();
+            let notes: Vec<String> = b.notes.into_iter().filter(|n| n.contains("ACLs")).collect();
+            (did, notes)
+        };
+        let load = |case: Case<'_>, tunefs: Option<&str>| load_with(case, tunefs, &|_| {});
+        let is_ufs = |m: &Value| m.str_at(&["fstype"]) == Some("ufs");
+        let options = |o: &'static str| {
+            move |mounts: &mut Vec<Value>| {
+                for m in mounts.iter_mut().filter(|m| is_ufs(m)) {
+                    put(m, "options", Value::from(o));
+                }
+            }
+        };
+        for case in cases {
+            let devs: Vec<&str> = case.2.iter().map(|p| p.2).collect();
+            let each = |cmd: &str| -> Vec<Vec<String>> {
+                devs.iter().map(|d| vec![format!("{cmd} {d}")]).collect()
+            };
+            assert_eq!(
+                load(case, Some(r#"{"-a": "enabled", "-N": "disabled", "-L": ""}"#)),
+                (each("tunefs -a enable"), vec![])
+            );
+            assert_eq!(
+                load(case, Some(r#"{"-a": "disabled", "-N": "enabled", "-L": ""}"#)),
+                (each("tunefs -N enable"), vec![])
+            );
+            let none: Vec<Vec<String>> = vec![vec![]; devs.len()];
+            assert_eq!(
+                load(case, Some(r#"{"-a": "disabled", "-N": "disabled", "-L": ""}"#)),
+                (none.clone(), vec![])
+            );
+            // What the dump's tunefs has wins over the mount options.
+            for o in ["rw,acls", "rw,nfsv4acls"] {
+                let off = r#"{"-a": "disabled", "-N": "disabled"}"#;
+                assert_eq!(load_with(case, Some(off), &options(o)), (none.clone(), vec![]));
+            }
+            assert_eq!(
+                load_with(case, Some(r#"{"-a": "enabled", "-N": "disabled"}"#), &options("rw,nfsv4acls")),
+                (each("tunefs -a enable"), vec![])
+            );
+            for unknown in [Some("{}"), None] {
+                // Mounted: its options say it (as FreeBSD 15.1 prints them).
+                assert_eq!(load(case, unknown), (none.clone(), vec![]));
+                assert_eq!(
+                    load_with(case, unknown, &options("rw,acls")),
+                    (each("tunefs -a enable"), vec![])
+                );
+                assert_eq!(
+                    load_with(case, unknown, &options("rw,multilabel,nfsv4acls")),
+                    (each("tunefs -N enable"), vec![])
+                );
+                // Listed twice, and shown by a nullfs, whose options aren't
+                // the UFS's.
+                let twice = |mounts: &mut Vec<Value>| {
+                    for mut m in mounts.clone().into_iter().filter(is_ufs) {
+                        put(&mut m, "target", Value::from("/again"));
+                        put(&mut m, "options", Value::from("ro,acls"));
+                        mounts.push(m.clone());
+                        put(&mut m, "fstype", Value::from("nullfs"));
+                        put(&mut m, "options", Value::from("ro,nfsv4acls"));
+                        mounts.push(m);
+                    }
+                };
+                assert_eq!(
+                    load_with(case, unknown, &twice),
+                    (each("tunefs -a enable"), vec![])
+                );
+                // Not mounted (a nullfs alone says nothing), or with both
+                // kinds, which no UFS has: a note.
+                for change in [
+                    &(|m: &mut Vec<Value>| m.retain(|m| !is_ufs(m))) as &dyn Fn(&mut Vec<Value>),
+                    &|mounts| {
+                        for m in mounts.iter_mut().filter(|m| is_ufs(m)) {
+                            put(m, "fstype", Value::from("nullfs"));
+                            put(m, "options", Value::from("rw,acls"));
+                        }
+                    },
+                    &options("rw,acls,nfsv4acls"),
+                ] {
+                    let (did, notes) = load_with(case, unknown, change);
+                    assert_eq!((&did, notes.len()), (&none, devs.len()), "{notes:?}");
+                    for (n, d) in notes.iter().zip(&devs) {
+                        assert!(
+                            n.contains("--through format")
+                                && n.contains(&format!("`tunefs -a enable {d}`"))
+                                && n.contains(&format!("`tunefs -N enable {d}`")),
+                            "{n}"
+                        );
+                    }
+                }
+            }
+        }
+        // The one that is on, of two: each goes by its own mount.  The step
+        // says where it comes from.
+        let data_on = |mounts: &mut Vec<Value>| {
+            let m = mounts.iter_mut().find(|m| m.str_at(&["target"]) == Some("/data"));
+            put(m.unwrap(), "options", Value::from("rw,acls"));
+        };
+        assert_eq!(
+            load_with(cases[1], Some("{}"), &data_on),
+            (vec![vec![], vec!["tunefs -a enable /dev/vtbd1p4.eli".to_string()]], vec![])
+        );
+        let mut v = j(GELI);
+        let Value::Arr(mounts) = at_mut(&mut v, &["storage", "mounts"]) else {
+            unreachable!()
+        };
+        data_on(mounts);
+        let b = plan(v, &geli_args);
+        let whys: Vec<&str> = b
+            .stage(Stage::Format)
+            .iter()
+            .filter(|c| c.argv.first().is_some_and(|a| a == "tunefs"))
+            .filter_map(|c| c.why.as_deref())
+            .collect();
+        assert_eq!(whys, ["vtbd0p4.eli: POSIX.1e ACLs, which the options it was mounted with show (the dump has no tunefs settings)"]);
+        // MAC multilabel and a volume label: newfs's words have both, and
+        // tunefs says them again, which changes nothing.
+        let said = r#""newfs": "newfs -O 2 -U "#;
+        let labelled = HARD.replace(said, r#""newfs": "newfs -L x -O 2 -l -U "#);
+        assert_ne!(labelled, HARD);
+        let case = (labelled.as_str(), cases[0].1, cases[0].2);
+        assert_eq!(
+            load(case, Some(r#"{"-a": "disabled", "-N": "disabled", "-l": "enabled", "-L": "x"}"#)),
+            (
+                vec![vec![
+                    "tunefs -l enable /dev/vtbd1p3".to_string(),
+                    "tunefs -L x /dev/vtbd1p3".to_string(),
+                ]],
+                vec![]
+            )
+        );
+        // An fstab line that turns them on itself, which load mounts with:
+        // no tunefs and no note for its UFS, however it was mounted.
+        for opt in ["acls", "nfsv4acls"] {
+            let with_opt = |text: &str, file: &str| {
+                let mut v = j(text);
+                let Value::Arr(fstab) = at_mut(&mut v, &["storage", "fstab"]) else {
+                    unreachable!()
+                };
+                let e = fstab.iter_mut().find(|e| e.str_at(&["file"]) == Some(file));
+                put(e.unwrap(), "options", Value::from(format!("rw,{opt}").as_str()));
+                let Value::Arr(mounts) = at_mut(&mut v, &["storage", "mounts"]) else {
+                    unreachable!()
+                };
+                let m = mounts.iter_mut().find(|m| m.str_at(&["target"]) == Some(file));
+                put(m.unwrap(), "options", Value::from(format!("rw,{opt}").as_str()));
+                v
+            };
+            let quiet = |b: &crate::load::commands::Built| {
+                assert!(!b.notes.iter().any(|n| n.contains("ACLs")), "{:?}", b.notes);
+                let f = stage(b, Stage::Format);
+                assert!(!f.iter().any(|c| c.starts_with("tunefs ")), "{f:?}");
+            };
+            let b = plan(with_opt(HARD, "/"), &REPO);
+            quiet(&b);
+            let mount = stage(&b, Stage::Mount);
+            let with = format!("mount -t ufs -o rw,{opt} /dev/vtbd1p3 /mnt/bko-target");
+            assert!(mount.contains(&with), "{mount:?}");
+            quiet(&plan(with_opt(GELI, "/data"), &geli_args));
+        }
     }
 
     #[test]

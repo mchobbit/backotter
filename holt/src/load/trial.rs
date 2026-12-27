@@ -153,6 +153,32 @@ fn plan(mut storage: Value) -> Says {
     }
 }
 
+/// Why load would refuse a restore of the whole dump LAYOUT, whatever disks it
+/// is given: its own checks and plan, each disk to a blank one of its size.
+/// For a backup, to say so before it is made.  Not what depends on the PC or
+/// the stick it is restored with.
+pub(crate) fn whole(layout: &Value) -> Vec<String> {
+    let l = match Layout::from_json(layout.clone()) {
+        Ok(l) => l,
+        Err(e) => return vec![e],
+    };
+    let of = || {
+        let disks = l.disks.iter().filter(|d| d.used);
+        let mapping = Mapping {
+            pairs: disks.map(|d| (d.name.clone(), d.name.clone())).collect(),
+            ..Mapping::default()
+        };
+        let sizes = super::sizes::problems(&l.v).into_iter().map(|p| p.text);
+        let b = commands::build(&l, &Options::new(""), &mapping);
+        let nowhere = b.nowhere.iter().map(|d| format!("{d} has no device"));
+        let mut out: Vec<String> = sizes.collect();
+        out.extend(b.coded_problems().into_iter().map(|p| p.text));
+        out.extend(nowhere);
+        out
+    };
+    super::caught(of).unwrap_or_else(|_| vec!["bko-holt load can't plan it".into()])
+}
+
 /// Whether load refuses the content C whatever else a dump has: the only
 /// thing on its only disk, of 1 PiB.  Never of a part of something on several
 /// devices: that may take the others.

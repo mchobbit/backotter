@@ -1498,7 +1498,7 @@ impl<'a> Opener<'a> {
     // ---- what is left over -------------------------------------------------------------------
 
     /// Refuses a file system on the internal disks that the system doesn't
-    /// mount.
+    /// mount; names it, with `allow_uncovered`.
     fn covered(&mut self) -> R<()> {
         for (name, holds) in self.holds.clone() {
             if self.mounted.iter().any(|m| m.part.as_ref() == Some(&name)) {
@@ -1521,6 +1521,20 @@ impl<'a> Opener<'a> {
                 }
                 _ => continue,
             };
+            if self.o.allow_uncovered {
+                self.unmounted.push(
+                    Obj::new()
+                        .set("kind", "partition")
+                        .set("name", dev.as_str())
+                        .set(
+                            "why",
+                            format!("it has a file system ({kind}) that this PC's system doesn't mount at its start: its files aren't saved"),
+                        )
+                        .set("partial", true)
+                        .build(),
+                );
+                continue;
+            }
             return refuse_dev(
                 "uncovered",
                 &dev,

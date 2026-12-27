@@ -187,6 +187,31 @@ pub(super) fn umount(sys: &Sys, at: &str) -> Result<(), String> {
     ))
 }
 
+/// What a run of this program that was killed left mounted or made: slice 4,
+/// the stick's config partition, the device of `look_at_backups`.  Only for a
+/// caller that knows no other run is alive.  What was put away, a line each.
+///
+/// # Errors
+///
+/// It stays mounted.
+pub fn put_away(sys: &Sys) -> Result<Vec<String>, String> {
+    let config = format!("{RUN_DIR}/stick-config-");
+    let all = mounts(sys).ok_or("`mount -p` gives no answer")?;
+    let mut said = Vec::new();
+    for m in all.iter().rev() {
+        if m.file == AT || m.file.starts_with(&config) {
+            umount(sys, &m.file)?;
+            said.push(format!("{} was still mounted: unmounted", m.file));
+        }
+    }
+    for d in sys.list("/dev").iter().filter(|d| d.ends_with(".nop")) {
+        if sys.run("gnop", &["destroy", d]).is_some() {
+            said.push(format!("/dev/{d} was still there: taken away"));
+        }
+    }
+    Ok(said)
+}
+
 /// Slice 4's file system, mounted for writing at `AT`.
 #[derive(Debug)]
 pub struct Store {
@@ -835,6 +860,89 @@ impl Plan {
             stick_id: id,
             sector0,
         })
+    }
+}
+
+impl Plan {
+    /// Whether there are backups to look at before anything is written.
+    pub fn has_backups(&self) -> bool {
+        matches!(self.state, State::Ours | State::Older)
+    }
+
+    /// Slice 4's length in bytes, less what UFS needs for itself and keeps
+    /// back, for one that will be formatted.
+    pub fn new_free(&self) -> Free {
+        let bytes = self.slice_bytes();
+        Free {
+            bytes: bytes / 100 * 91,
+            inodes: new_inodes(bytes),
+        }
+    }
+
+    /// The backups that are there, mounted read-only at `AT`, before the YES:
+    /// to see whose they are, try the password, and count the room.  The room
+    /// there is now.  Older backups that no table entry names are read
+    /// through a gnop(4) device of their place, which can't be written: only
+    /// this rescue system's memory knows of it.  End it with `look_ends`.
+    ///
+    /// # Errors
+    ///
+    /// They can't be mounted; nothing is left mounted then.
+    pub fn look_at_backups(&self, sys: &Sys) -> Result<Option<Free>, Failed> {
+        let dev = if self.entry {
+            format!("/dev/{}", self.stick.slice(4))
+        } else {
+            // (There already, or built in: `gnop create` says when not.)
+            let _ = sys.run_said("kldload", &["-n", "geom_nop"], SHORT);
+            let (from, size) = (START * SECTOR, self.slice_bytes());
+            let (from, size) = (from.to_string(), size.to_string());
+            let argv = ["create", "-o", &from, "-s", &size, &self.stick.disk.name];
+            match sys.run_said("gnop", &argv, SHORT) {
+                Some((0, _)) => {}
+                said => {
+                    let why = said.map_or("no answer".into(), |(_, e)| last_words(&e));
+                    return failed(format!(
+                        "the older backups on the stick can't be looked at: gnop: {why}"
+                    ));
+                }
+            }
+            format!("/dev/{}.nop", self.stick.disk.name)
+        };
+        let made = std::fs::create_dir_all(sys.p(AT)).map_err(|e| format!("{AT}: {e}"));
+        let mounted = made.and_then(|()| {
+            match sys.run_said("mount", &["-t", "ufs", "-o", "ro,noatime", &dev, AT], SHORT) {
+                Some((0, _)) => Ok(()),
+                Some((_, e)) => Err(last_words(&e)),
+                None => Err("no answer".into()),
+            }
+        });
+        if let Err(e) = mounted {
+            let _ = self.look_ends(sys);
+            return failed(format!(
+                "the stick's partition 4 can't be mounted read-only: {e}"
+            ));
+        }
+        Ok(parse_df(&sys.run("df", &["-ki", AT]).unwrap_or_default()))
+    }
+
+    /// Ends `look_at_backups`.
+    ///
+    /// # Errors
+    ///
+    /// Something stays mounted, or the gnop device stays.
+    pub fn look_ends(&self, sys: &Sys) -> Result<(), Failed> {
+        umount(sys, AT).or_else(failed)?;
+        if self.entry {
+            return Ok(());
+        }
+        let nop = format!("{}.nop", self.stick.disk.name);
+        match sys.run_said("gnop", &["destroy", &nop], SHORT) {
+            Some((0, _)) => Ok(()),
+            said => {
+                let why = said.map_or("no answer".into(), |(_, e)| last_words(&e));
+                failed(format!("the device {nop} can't be taken away: {why}"))
+            }
+        }
     }
 }
 

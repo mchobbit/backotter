@@ -33,6 +33,7 @@ def module(name):
 
 
 test, stick = module("judge-test"), module("stick-judge")
+repack = module("repack")
 test.READS += ["src-truth.txt", "dst-truth.txt", "repack.json.gz", "writes.tsv", "image-facts.tsv"]
 BAD = "HARNESS", "COMPARE"
 several, path, xattr, text = test.several, test.path, test.xattr, test.text
@@ -132,6 +133,17 @@ def lost(change):
     return plant
 
 
+def loses(n):
+    """N more small files came back unpacked, and stayed so in the proof."""
+    def plant(c):
+        gone = [p for p in c.files.volumes[1]["packed"] if c.files.proof["files"].get(p, {}).get("packed")][:n]
+        assert len(gone) == n
+        for p in gone:
+            c.files.proof["files"][p] = {**c.files.proof["files"][p], "packed": False}
+        c.files.volumes[1]["packed"] = sorted(set(c.files.volumes[1]["packed"]) - set(gone))
+    return plant
+
+
 def tried(**new):
     """All files that did come back packed have something else in the proof."""
     def plant(c):
@@ -143,6 +155,38 @@ def tried(**new):
 def options(old, new):
     """The btrfs that the files were written anew to was mounted with NEW for OLD."""
     return proof(lambda r: r["scratch"].update(options=[x for x in (new if x == old else x for x in r["scratch"]["options"]) if x]))
+
+
+def restore(change, both=True, log=False):
+    """The restore had its btrfs mounted with other options, by CHANGE of a mount's options as
+    text: by findmnt then, and if BOTH in the proof too, which is mounted in the same way.  If LOG
+    the source had them too."""
+    def plant(c):
+        c.text("restore/mounted", lambda t: re.sub(r"(?m)( btrfs +)(\S+)$", lambda m: m[1] + change(m[2]), t))
+        if both:
+            for r in c.files.proof, c.files.proof["scratch"]:
+                r["options"] = sorted(change(",".join(r["options"])).split(","))
+        if log:
+            c.files.btrfs_options = {k: {change(x) for x in v} for k, v in c.files.btrfs_options.items()}
+    return plant
+
+
+def packs(new):
+    """A change for `restore`: NEW for compress=zstd:1."""
+    return lambda line: line.replace("compress=zstd:1", new)
+
+
+def flags(restored, scratch):
+    """The features of the restored btrfs and of the one that the files were written anew to."""
+    return proof(lambda r: (r["made"].update(incompat_flags=restored), r["scratch"]["made"].update(incompat_flags=scratch)))
+
+
+def by_log(change):
+    """CHANGE gets what `mount` said of the btrfs in Mondo's log: place -> its options."""
+    def plant(c):
+        c.files.btrfs_options = copy.deepcopy(c.files.btrfs_options)
+        change(c.files.btrfs_options)
+    return plant
 
 
 def written(name):
@@ -182,8 +226,12 @@ def by_fstab(c):
     c.json("layout.json", change)
 
 
+PASS = "PASS"       # for a plant: no row is HARNESS or COMPARE
 PACKED = r"^COMPARE files: compression lost %s of 38242 that btrfs had compressed: .*%s"
 ALL, NOT = r"49\d\d", "the proof doesn't count: its btrfs was "
+WEAKER = "^COMPARE files 1 they were unpacked with another compression.*: %s and not compress=zstd:1$"
+HAD = "the proof doesn't count: the restore had its btrfs mounted with another compression than the source"
+UNSAID = "the proof doesn't count: nothing says with which compression"
 LOST = "guessed wrong", "open point btrfs_lost.*@byhand is lost, and 3 files in it.*@old is lost, and 3 files in it.*srv/nested is lost"
 NOPOINT, OFF = "no open point names what became of these subvolumes", "restored subvolumes aren't what the layout says"
 NORECORD = "a btrfs, and there is no record by volumes.py"
@@ -250,6 +298,26 @@ PLANTS = [
     ("a proof of another btrfs", proof(lambda r: r.update(uuid="0")), "COMPARE", PACKED % (ALL, "it is of another btrfs")),
     ("a proof on a btrfs that packs nothing", tried(packed=False), "COMPARE", PACKED % (ALL, "didn't get packed there")),
     ("a proof without files that come back packed", proof(lambda r: [r["files"].pop(p) for p in [p for p, x in r["files"].items() if x["packed"]]]), "COMPARE", PACKED % (ALL, "didn't get packed there, or weren't tried")),
+    # With which compression the restore wrote them.  The proof is made in the same way, so that a
+    # weaker one leaves the same files unpacked there.
+    ("... the compression while they were unpacked", None, "same", "with the source's compression while the files were unpacked.*: compress=zstd:1$"),
+    *((f"restored with {new or 'no compression'}, and proven so", restore(packs(new)), "COMPARE", PACKED % (ALL, HAD))
+      for new in ("compress=lzo", "compress=zlib:9", "compress=zstd:3", "compress-force=zstd:1", "nodatasum,nodatacow", "compress=zstd:1,max_inline=0")),
+    ("restored with lzo, though all came back packed", several(marked, restore(packs("compress=lzo"), both=False)), "COMPARE", WEAKER % "compress=lzo"),
+    ("restored without compression, though all came back packed", several(marked, restore(lambda x: x.replace("compress=zstd:1,", ""), both=False)), "COMPARE", WEAKER % "none"),
+    ("restored with lzo, and 9000 more lost and proven", several(restore(packs("compress=lzo")), loses(9000)), "COMPARE", PACKED % (r"139\d\d", HAD)),
+    ("the log doesn't have the btrfs's options", by_log(lambda v: v.clear()), "COMPARE", PACKED % (ALL, UNSAID)),
+    ("... and that is said", by_log(lambda v: v.clear()), "not checked", "files 1 whether they were unpacked with the compression"),
+    ("the log has two kinds of options", by_log(lambda v: v["/home"].add("rw,compress=lzo")), "COMPARE", PACKED % (ALL, UNSAID)),
+    ("nothing says how the restore had it mounted", lambda c: os.remove(c.own("restore/mounted")), "HARNESS", "nothing says how each btrfs was mounted"),
+    # What a sound restore can have, and has no say in what is packed.
+    ("the source and the restore had force", restore(packs("compress-force=zstd:1"), log=True), PASS, None),
+    ("a default subvolume was set", flags("0x373", "0x371"), PASS, None),
+    ("something was packed with lzo by its own property", flags("0x379", "0x371"), PASS, None),
+    ("/home is noatime, and / isn't", text("restore/mounted", lambda t: re.sub(r"(/home .* btrfs +rw,)relatime", r"\1noatime,nodev,nosuid", t)), PASS, None),
+    ("all of it is noatime", restore(lambda x: x.replace("relatime", "noatime"), both=False), PASS, None),
+    ("the list of free space is kept in another way", restore(lambda x: x.replace("space_cache=v2", "nospace_cache"), both=False), PASS, None),
+    ("holes are kept in another way", flags("0x171", "0x371"), "COMPARE", PACKED % (ALL, NOT + "made in another way")),
     ("the restored disk was written to meanwhile", written("after-proof"), "HARNESS", "the restored disk was written to"),
     ("nothing says that it wasn't", text("writes.tsv", lambda t: re.sub(r"(?m)^\w+-proof\t.*\n", "", t)), "HARNESS", "or nothing says that it wasn't"),
     ("the small ones have btrfs's mark", marked, "named", r"files: compression lost 49\d\d of 38242 .*btrfs's own mark"),
@@ -317,6 +385,23 @@ def words():
     return ok
 
 
+def settings():
+    """Name -> whether repack.py makes and mounts its btrfs as the restored one: what it takes
+    from that one's superblock and mount."""
+    made = lambda flags, ro="0x3": repack.features({"incompat_flags": flags, "compat_ro_flags": ro})
+    now = "extref,skinny-metadata,no-holes,^raid56,^raid1c34,^zoned,^squota,free-space-tree,^block-group-tree"
+    mount = "/mnt/bko-target /dev/vdb3[/@] btrfs  rw,relatime,compress=zstd:1,subvolid=256,subvol=/@\n└─/mnt/bko-target/home /dev/vdb3[/@home] btrfs  ro,noatime,nodev,compress=zstd:1,subvolid=257,subvol=/@home\n"
+    return {
+        "mkfs.btrfs gets the features of the restored btrfs": made("0x371") == ["-O", now],
+        "... and no default subvolume": made("0x373") == ["-O", now],
+        "... without no-holes": made("0x171") == ["-O", now.replace("no-holes", "^no-holes")],
+        "... with a tree of block groups, and none of free space": made("0x371", "0x8") == ["-O", now.replace("free-space-tree,^", "^free-space-tree,")],
+        "... with data and metadata in the same blocks": made("0x375") == ["-O", now, "--mixed"],
+        "two mounts of a btrfs differ in their own options alone": repack.restored_with(mount) == [["compress=zstd:1"]] * 2,
+        "... and not if one has another compression": len(set(map(tuple, repack.restored_with(mount.replace("compress=zstd:1,subvolid=257", "compress=lzo,subvolid=257"))))) == 2,
+    }
+
+
 def main(d):
     d, wrong = os.path.abspath(d), 0
     kept, line = Restore(d), lambda r: " ".join(map(str, r))
@@ -335,11 +420,11 @@ def main(d):
     for name, plant, word, says in PLANTS:
         rows = judged(plant) if plant else real
         # The records as they are must not have it, or the plant proves nothing.
-        assert not plant or not has(real, word, says), name
-        ok = has(rows, word, says)
+        assert not plant or word == PASS or not has(real, word, says), name
+        ok = has(rows, word, says) if word != PASS else not any(r[0] in BAD for r in rows)
         wrong += not ok
         print("ok   " if ok else "WRONG", name, "" if ok else " | ".join(line(r)[:300] for r in rows if r[0] in BAD), flush=True)
-    more = words()
+    more = {**words(), **settings()}
     for name, ok in more.items():
         wrong += not ok
         print("ok   " if ok else "WRONG", name)

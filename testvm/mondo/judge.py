@@ -179,6 +179,10 @@ class Files:
         for what, at_, type_ in re.findall(rb"^(\S+) on /(\S*) type (\S+) \(", log, re.M):
             table[at_.decode()], self.kernels[at_.decode()] = what.decode(), type_.decode()
         self.mounted = [t for t in self.TOPS if t in table]
+        # Place -> what else that table says of each btrfs there.
+        self.btrfs_options = collections.defaultdict(set)
+        for at_, said in re.findall(rb"^\S+ on (/\S*) type btrfs \(([^)\n]*)\)", log, re.M):
+            self.btrfs_options[os.fsdecode(at_)].add(os.fsdecode(said))
         self.disks = [t for t in self.mounted if table[t].startswith("/dev/")]
         # Whether the disk for the backup, which was at /mnt/work, has a label on its top
         # directory: `rescuer.sh media` says so.  The cells of before 2026-12-24, 6:00,
@@ -191,6 +195,7 @@ class Files:
         self.volumes = [json.load(gzip.open(f"{d}/{w}-volumes.json.gz")) if os.path.exists(f"{d}/{w}-volumes.json.gz") else None for w in ("src", "dst")]
         # What the kernel that restored it does with the files that aren't packed any more
         # (repack.py), and which kernel that was.  STRICT: only that, or btrfs's mark, will do.
+        self.repack = module(f"{testvm}/mondo/repack.py")
         self.proof = json.load(gzip.open(f"{d}/repack.json.gz")) if os.path.exists(f"{d}/repack.json.gz") else None
         self.strict = self.proof is not None
         self.by_hand = by_hand(d, dump)
@@ -821,20 +826,37 @@ def sets(d, testvm):
     return 0
 
 
+# The options of a btrfs that say which files it packs, and how.
+PACKING = "compress", "compress-force", "nodatacow", "nodatasum", "max_inline"
+
+
+def packed_with(f):
+    """[device, PACKING's options there, the source's], for each btrfs that the restore had mounted
+    while the files were unpacked: by findmnt then (restore/mounted), and by what `mount` said in
+    Mondo's log of the same places.  None where that isn't known, or isn't one thing."""
+    name, places = f"{f.d}/restore/mounted", collections.defaultdict(list)
+    text = open(name, errors="surrogateescape").read() if os.path.exists(name) else ""
+    for at_, dev, options in re.findall(r"(?m)(/\S*) +(\S+) +btrfs +(\S+)$", text):
+        places[dev.partition("[")[0]].append((at_.removeprefix("/mnt/bko-target") or "/", options))
+    one = lambda some: next(iter(some)) if len(some) == 1 else None
+    those = lambda some: one({tuple(sorted(x for x in line.split(",") if x.partition("=")[0] in PACKING)) for line in some})
+    return [[dev, those(o for _, o in some), those(o for at_, _ in some for o in f.btrfs_options.get(at_, ()))] for dev, some in sorted(places.items())]
+
+
 def proof(f, lost):
     """What repack.py's record proves of the LOST files, which btrfs had compressed and hasn't now:
     (those that it leaves unpacked by itself, why the others aren't proven).  It has to be of this
-    btrfs, by the kernel that restored it, with the settings that the files were written with;
-    all files of that size that did come back packed must have got packed there too; and a file
-    counts only by its own line, with its own SHA-256."""
+    btrfs, by the kernel that restored it, with the settings that the files were written with,
+    and these must be the source's: a restore with a weaker compression has the same loss in its
+    proof.  All files of that size that did come back packed must have got packed there too; and
+    a file counts only by its own line, with its own SHA-256."""
     if f.proof is None:
         return [], "nothing proves that btrfs leaves them so by itself"
     r, now, trees = f.proof, set(f.volumes[1]["packed"]), list(f.volumes[1]["btrfs"].values())
     text = lambda name: open(f"{f.d}/{name}", errors="surrogateescape").read() if os.path.exists(f"{f.d}/{name}") else ""
-    options = lambda line: {x for x in line.split(",") if not x.startswith(("subvol=", "subvolid="))}
     # By what others wrote: the image's own facts, and findmnt before the files were unpacked.
     kernel = re.findall(r"(?m)^kernel\t(\S+)$", text("image-facts.tsv"))
-    mounted = [options(x) for x in re.findall(r"(?m) btrfs +(\S+)$", text("restore/mounted"))]
+    mounted, packing = f.repack.restored_with(text("restore/mounted")), packed_with(f)
     most = max((f.b[p]["size"] for p in lost if p in r["files"]), default=0)
     like = [p for p in now if p in f.a and p in f.b and f.a[p].get("sha256") == f.b[p]["sha256"] and f.b[p]["size"] <= most]
     of = lambda p: r["files"].get(p) or {}
@@ -842,9 +864,13 @@ def proof(f, lost):
         why = "it was made by another kernel"
     elif [r["uuid"]] != [x["uuid"] for x in trees]:
         why = "it is of another btrfs"
-    elif not mounted or any(x != set(r["scratch"]["options"]) for x in mounted):
+    elif not packing or any(None in x for x in packing):
+        why = "nothing says with which compression the source had its btrfs mounted, or the restore"
+    elif any(restored != source for _, restored, source in packing):
+        why = "the restore had its btrfs mounted with another compression than the source"
+    elif not mounted or any(x != f.repack.options(",".join(r["scratch"]["options"])) for x in mounted):
         why = "its btrfs was mounted with other options"
-    elif len(r["made"]) != 4 or r["made"] != r["scratch"]["made"]:
+    elif not f.repack.alike(r["made"], r["scratch"]["made"]):
         why = "its btrfs was made in another way"
     elif not like or any(of(p).get("packed") is not True or of(p)["sha256"] != f.b[p]["sha256"] for p in like):
         why = "files that did come back packed didn't get packed there, or weren't tried"

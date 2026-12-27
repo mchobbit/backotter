@@ -1206,6 +1206,18 @@ cell is the image.  Its header has the options and the results.  Three things ar
     features; and if every file of up to the same size that did come back packed was packed
     there too.  Else a btrfs that packs nothing would excuse all.  A file with a compression
     property or flag of its own is never excused by it.
+  - **The restore must have used the source's compression**, or the record doesn't count: with a
+    weaker one the same files stay unpacked on the scratch btrfs too.  `restore/mounted` (findmnt,
+    before the files are unpacked) is held against what `mount` said in Mondo's log of the same
+    places: `compress`, `compress-force`, `nodatacow`, `nodatasum` and `max_inline`.  Another
+    value is COMPARE, also if no file lost its compression; what the log doesn't say is "not
+    checked", and then the record doesn't count.
+  - The scratch btrfs gets the restored one's features by `mkfs.btrfs -O`, each named, as
+    `bko-holt` does.  Not compared, since they have no say in what gets packed: the flags that
+    come from use (`DEFAULT_SUBVOL`, `COMPRESS_LZO`, `COMPRESS_ZSTD`), the options that each
+    mount has for itself (`noatime`, `nodev` and the like), and how the list of free space is
+    kept (`space_cache`).  Tried with 13 kinds of btrfs in the image and in the test rescuer
+    (`kinds/` of the records below): each gave a proof that `judge.py` can take.
   - The restored disk is never written to for this: it is set read-only and mounted so, and its
     counters of writes and discards must be the same afterwards, or there is no proof and the
     run is HARNESS.  Tried in the test rescuer (`guards/` of the records below): a `dd` to that
@@ -1218,15 +1230,17 @@ cell is the image.  Its header has the options and the results.  Three things ar
   without `compress=zstd` would have passed.  Where the log has no options for a mount, they are
   "not checked".  The log's and the restored system's were the same in the four restores in the
   image that are kept whole.
-- `stick-judge-test.py DIR` plants faults in the records of the restore of a btrfs below: 80
+- `stick-judge-test.py DIR` plants faults in the records of the restore of a btrfs below: 108
   tests, none wrong (2026-12-27).  Among them: a path without proof, a proof with another
-  checksum, one that says that it packed, and one made with other settings; each is COMPARE.
+  checksum, one that says that it packed, one made with other settings, and a restore with
+  another compression whose proof was made in the same way; each is COMPARE.  Others plant what
+  a sound restore can have, such as a default subvolume or `noatime` on `/home`, and stay a PASS.
 
 #### lzop and btrfs in the image
 
 2026-12-27, on `cinqcent`, with `IMAGE_ONLY=1` and the private test image of febc2ba57.  Records:
-`/home/m/mondostuff/stick3-20261227`, and of the first tries `stick2-20261227`.  **Both pass**, each
-twice.  One fault of the product was found on the way, and is open.
+`/home/m/mondostuff/stick3-20261227`, and of the first tries `stick2-20261227`.  **Both pass**, `lzop`
+twice and `btrfs` three times.  One fault of the product was found on the way, and is open.
 
 **`lzop`: pass**, with a backup of `debian12`.
 
@@ -1274,10 +1288,11 @@ checksum type of its btrfs.
   it, and the first try was COMPARE for that alone.
 - **The cause is the kernel, not the restore**, and that is now proven for each file by the rule
   above.  Written anew on the image's kernel 7.3, with `compress=zstd:1` as in the restore, all
-  4,956 stayed unpacked, and all 15,649 others of up to 2,028 bytes got packed.  Both restores
-  had the same record, file by file.  It took 7 seconds, and the restored disk's counters didn't
-  move.  An earlier test by hand had the same outcome, and on 6.12 the same files as in its
-  cell (`causes/packed.txt` of `stick2-20261227`).
+  4,956 stayed unpacked, and all 15,649 others of up to 2,028 bytes got packed.  All three
+  restores had the same record, file by file; the third (`again/`) had its scratch btrfs made
+  with the features of the restored one, and its compression held against the source's.  It took
+  7 seconds, and the restored disk's counters didn't move.  An earlier test by hand had the same
+  outcome, and on 6.12 the same files as in its cell (`causes/packed.txt` of `stick2-20261227`).
 
 ### The backup recipe
 

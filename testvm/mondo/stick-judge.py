@@ -17,7 +17,8 @@ there is goes the same way as there:
                volumes.py read of the source (stick.sh's --volumes) in place of a dump: the
                subvolumes with their numbers, read-only flags and snapshots, the default one,
                the files in all of them, what is compressed, what lies below the mount points.
-               A file that isn't compressed any more needs btrfs's mark, or repack.py's proof
+               A file that isn't compressed any more needs btrfs's mark, or repack.py's proof.
+               And the restore must have written them with the compression that Mondo's log has
   unpack       judge.py's rules for each line of its report
   disks        the restored machine must have what the layout says (judge.py's `held` and
                `entries`), and, if there is a truth.txt, what the tools said on the source:
@@ -173,6 +174,22 @@ def profiles_said(text):
         if some:
             out[m[1]] = {k: sorted(v) for k, v in some.items()}
     return out
+
+
+def packing(f, j, layout, out):
+    """Whether the restore wrote the files of each btrfs with the source's compression.  What is
+    mounted in the restored system can't show it: that goes by its own fstab."""
+    rows = j.packed_with(f)
+    if len(rows) < sum(any(m.get("device") in fs["devices"] for m in layout["storage"]["mounts"]) for fs in layout["storage"].get("btrfs") or []):
+        out.append(("HARNESS", "files", 1, "nothing says how each btrfs was mounted while the files were unpacked", ", ".join(x[0] for x in rows)))
+    show = lambda some: "none" if some == () else ",".join(some or ["?"])
+    for dev, now, was in rows:
+        if now is None or was is None:
+            out.append(("not checked", "files", 1, "whether they were unpacked with the compression that the source's btrfs was mounted with: Mondo's log doesn't say it, or its places had several", f"{dev}: {show(now)}, and the source {show(was)}"))
+        elif now != was:
+            out.append(("COMPARE", "files", 1, "they were unpacked with another compression than the source's btrfs was mounted with, by Mondo's log", f"{dev}: {show(now)} and not {show(was)}"))
+        else:
+            out.append(("same", "files", 1, "a btrfs, mounted with the source's compression while the files were unpacked", f"{dev}: {show(now)}"))
 
 
 def btrfs_made(text, layout, dst, out):
@@ -357,6 +374,7 @@ def judged(d, j, f, uefi):
         if not said.get("before-proof") or said["before-proof"] != said.get("after-proof"):
             out.append(("HARNESS", "files", 1, "the restored disk was written to while files were written anew elsewhere (repack.py), or nothing says that it wasn't", ""))
     j.unpacked(d, f, layout, out)
+    packing(f, j, layout, out)
     if os.path.exists(f"{d}/dst-dump.json"):
         told = machine(d, j, f, layout, uefi, out)
     else:

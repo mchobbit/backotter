@@ -7,7 +7,8 @@ system, by the reasons of judge.py.
   unpacked.py sets DIR TESTVM          the numbers of the sets that `compare` wants to look into
 
 There is no layout here and no boot stage, so that what these bring about is no reason.
-What Mondo left out goes by its own log.  judge.py asks for a dump and a layout: they are
+What Mondo left out goes by its own log.  What no mount of the source showed is in neither
+tree: each such subvolume is a line of its own, a `known gap`.  judge.py asks for a dump and a layout: they are
 written here, with only the mounts in the one and nothing but Mondo's list in the other.
 
 Ends with 0, with 4 if a difference has no reason, and with 5 if the records prove nothing.
@@ -24,10 +25,13 @@ import judge  # noqa: E402
 SETUP = "test set-up"
 
 
-def stand_ins(d):
+def mondo_log(d):
     log = open(f"{d}/medium/archives/0.mondoarchive.log", "rb").read()
-    log = gzip.decompress(log) if log[:2] == b"\x1f\x8b" else log
-    line = re.search(rb"Excluding paths = '(.*)'", log)
+    return gzip.decompress(log) if log[:2] == b"\x1f\x8b" else log
+
+
+def stand_ins(d):
+    line = re.search(rb"Excluding paths = '(.*)'", mondo_log(d))
     note = {"code": "left_out", "text": " ".join(line[1].decode().split("|")) if line else ""}
     mounts = [{"target": m["target"], "device": m["source"], "fstype": m["fstype"], "devno": m["maj:min"]}
               for m in json.load(open(f"{d}/mounts.json"))["filesystems"]]
@@ -49,13 +53,37 @@ class Files(judge.Files):
         return super().rule(kind, p)
 
 
+def unseen(d, f, out):
+    """The files of the source that no mount of its fstab shows (volumes.py), so that Mondo
+    never saw them: by subvolume, and those below a mount point."""
+    if not f.volumes[0]:
+        out.append((judge.HARNESS, "files", 1, "no record of what the source's mounts don't show", ""))
+        return
+    log = mondo_log(d)
+    for at, fs in f.volumes[0]["btrfs"].items():
+        lost = {p: [] for p, v in fs["subvolumes"].items() if not v["place"]}
+        for p in fs["files"]:
+            of = max((x for x in fs["subvolumes"] if p == x or p.startswith(x + "/")), key=len, default="")
+            if p not in (of, "."):
+                lost.setdefault(of, []).append(p)
+        for v, names in sorted(lost.items()):
+            # Mindi 3.3 writes the whole `btrfs subvolume list -a /` into its log.
+            listed = v and re.search(rb"^ID \d+ .* path (<FS_TREE>/)?" + re.escape(os.fsencode(v)) + rb"$", log, re.M)
+            out.append(("known gap", "files: not in the backup", len(names), f"{'subvolume ' + v if v else 'the top level'} of the btrfs of {at}: no mount of fstab shows it, so Mondo never saw it"
+                        + (f"; the log on the medium {'lists' if listed else 'does not list'} it" if v else ""), ", ".join(repr(p)[1:-1] for p in sorted(names)[:6])))
+    for at, names in f.volumes[0]["beneath"].items():
+        if names:
+            out.append(("known gap", "files: not in the backup", len(names), f"below the mount point {at}, so Mondo never saw it", ", ".join(repr(p)[1:-1] for p in names[:6])))
+
+
 def compare(d, testvm):
     f, out = Files(d, testvm), []
     if not f.changed - {""}:
         out.append((judge.HARNESS, "files", 1, "no list of what changed on the source since the backup began", ""))
     judge.unpacked(d, f, f.read_layout(), out)
     judge.files(d, f, out)
-    order = [judge.HARNESS, "COMPARE", judge.READ, "named", "same"]
+    unseen(d, f, out)
+    order = [judge.HARNESS, "COMPARE", "known gap", judge.READ, "named", "same"]
     out.sort(key=lambda r: order.index(r[0]))
     for row in out:
         print("\t".join(str(x).replace("\t", " ").replace("\n", " ") for x in row).encode("utf-8", "backslashreplace").decode())

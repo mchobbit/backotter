@@ -17,9 +17,12 @@
 # All goes to OUT/NAME.  `result` is one line:
 #   READ      bko-mondo read it all, and each difference in the files has a known reason
 #   COMPARE   one or more have none: comparison.txt
+#             After either: how many known gaps there are, which are files of the source that
+#             Mondo never saw (`known gap` in comparison.txt), and a layout that FAILED
 #   BACKUP, CHECK, UNPACK or HARNESS, and why: that is where it ended
-# `layout-result` says what became of the layout, which is no failure: for an old system
-# a refusal is right.  The page is in restore/layout.{out,err}.
+# `layout-result` says what became of the layout: made, refused, which is no failure, for
+# with an old system it is right, or FAILED: bko-mondo ended in no way that it should.
+# The page is in restore/layout.{out,err}.
 #
 #   ROOM=D    GiB in the RAM disk that were reserved (8): with more it ends
 #   ISO=N     the ISO files are kept too, in OUT/NAME/iso, if they have no more than N MiB (0)
@@ -31,7 +34,7 @@ W=$HOME/backotter-work HERE=$(cd "$(dirname "$0")" && pwd) T=$(cd "$(dirname "$0
 FILES=${FILES:-$W/mondo-files} BIN=${BIN:-$(dirname "$T")/bin} IMAGES=${IMAGES:-$W/mondo-clouds}
 R=/mnt/bko-ram/mondo-old-$G O=${OUT:-/bkoscratch/mondo-old}/$G WORK=/mnt/work RESC=/bkoscratch/holttest1d/rescuer
 export SSH_PORT=$export_port TMPDIR=$R LC_ALL=C.UTF-8
-GIB=$((1 << 30)) t0=$SECONDS vm="" watch="" key="" stage=HARNESS result=""
+GIB=$((1 << 30)) WORK_BYTES=34359738368 t0=$SECONDS vm="" watch="" key="" stage=HARNESS result="" also=""
 
 # How each is backed up: another kind of set and another compressor each time.
 mondo=3.2.2 star=""
@@ -44,7 +47,7 @@ debian13-sv) opts=(-Y -3 -s 4480m) mondo=3.3 ;;             # afio, and -Y is xz
 esac
 
 say() { echo "$((SECONDS - t0)) s: $*" | tee -a "$O/times.txt"; }
-fail() { result="$1: $2"; exit 1; }
+fail() { result="$1: $2$also"; exit 1; }
 on() { timeout "${TMO:-120}" ssh -q -i "$key" -p "$SSH_PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
     -o ConnectTimeout=5 -o ServerAliveInterval=15 root@127.0.0.1 "$@"; }
 alive() { [[ -n $vm ]] && kill -0 "$vm" 2>/dev/null; }
@@ -53,7 +56,7 @@ up() {
     local log=$2 i; key=$1; shift 2
     ! ss -ltnH | grep -q "127.0.0.1:$SSH_PORT " || fail HARNESS "port $SSH_PORT is in use"
     "$T/vm-run" --discard --cpus 4 --memory 4096 --serial-log "$O/$log-console.log" "$@" < /dev/null > "$O/$log-vm-run.log" 2>&1 &
-    vm=$!; echo "$vm" > "$R/vm"
+    vm=$!; echo "$vm $key" > "$R/vm"
     for ((i = 0; i < 200; i++)); do
         ! TMO=8 on true || { alive || break; say "$log is up"; return; }
         alive || break; sleep 2
@@ -76,7 +79,7 @@ finish() {
     down
     [[ -z $watch ]] || kill "$watch" 2>/dev/null
     say "${result:=HARNESS: old.sh ended early}"; echo "$result" > "$O/result"
-    if [[ $result != READ && $result != COMPARE* ]] && (($(du -sm "$R" | cut -f1) <= ${KEEP:-5000})); then
+    if [[ $result != READ* && $result != COMPARE* || $result == *FAILED* ]] && (($(du -sm "$R" | cut -f1) <= ${KEEP:-5000})); then
         mkdir -p "$O/state" && mv "$R"/{source,work}.qcow2 "$R"/key* "$O/state/" 2>/dev/null
     fi
     # By name: if something is left, rmdir says so and it stays to be looked at.
@@ -88,11 +91,16 @@ finish() {
 mkdir -p "$O" && mkdir "$R" || exit 1
 trap finish EXIT
 # The most that the RAM disk held.  Mondo asks some questions without end where nobody
-# answers, and its log then fills the disk: so it is stopped.
+# answers, and its log then fills the disk: so it is stopped, first Mondo alone, so that
+# there is time to fetch the ends of the logs (log/tails), and then the machine.
 (m=0; while sleep 5; do
     n=$(du -sm "$R" 2>/dev/null | cut -f1); ((${n:-0} > m)) || continue
     m=$n; echo "$m" > "$O/ram-mib"
-    ((m <= ${ROOM:-8} * 1024)) || { echo "$m" > "$O/over"; kill "$(cat "$R/vm")"; break; }
+    ((m <= ${ROOM:-8} * 1024)) || {
+        echo "$m" > "$O/over"; mkdir -p "$O/log"; read -r _ key < "$R/vm"
+        TMO=20 on "killall -STOP mondoarchive; tail -c 1M $WORK/log/mondoarchive /var/log/mondoarchive.log /var/log/mindi.log" > "$O/log/tails" 2>&1
+        read -r pid _ < "$R/vm" && kill "$pid"; break
+    }
 done) & watch=$!
 
 # The machine.
@@ -127,9 +135,11 @@ EOF
         for u in apt-daily.timer apt-daily-upgrade.timer dnf-makecache.timer; do systemctl disable --now $u; done; true' > "$O/first.log" 2>&1 || fail HARNESS "the first start: $(tail -n 1 "$O/first.log")"
     down
 fi
-qemu-img create -q -f qcow2 "$R/work.qcow2" $((16 * GIB))
+# (The machine knows it by its size, which no source has.)
+qemu-img create -q -f qcow2 "$R/work.qcow2" $WORK_BYTES
 up "$gkey" source --disk "$R/work.qcow2" "$R/source.qcow2"
-on "d=\$(lsblk -bdnro PATH,SIZE | awk '\$2 == $((16 * GIB)) {print \$1}'); mkfs.ext4 -q -m 0 -L mondo-work \$d && mkdir -p $WORK && mount -o discard \$d $WORK && mkdir $WORK/recipe" || fail HARNESS "no work disk"
+on "set -- \$(lsblk -bdnro PATH,SIZE | awk '\$2 == $WORK_BYTES {print \$1}'); [ \$# = 1 ] && mkfs.ext4 -q -m 0 -L mondo-work \$1 && mkdir -p $WORK && mount -o discard \$1 $WORK && mkdir $WORK/recipe" ||
+    fail HARNESS "no work disk, or more than one disk of its size"
 for f in "$FILES"/*.* "$FILES"/busybox* "$HERE"/{recipe,facts,guest}.sh "$BIN/bko-holt"; do
     on "cat > $WORK/recipe/${f##*/}" < "$f" || fail HARNESS "copying ${f##*/}"
 done
@@ -152,7 +162,7 @@ getent passwd daemon || useradd -r daemon || exit 1
 # Mindi 3.3 writes down how to make btrfs's subvolumes only if fstab has subvol= as the
 # first option, as openSUSE does.
 sed -i -E '/\sbtrfs\s/s/(\sbtrfs\s+)([^ \t]+),(subvol=[^ \t,]+)/\1\3,\2/' /etc/fstab
-cat /etc/fstab; findmnt --verify
+cat /etc/fstab; findmnt --verify || true     # only to be read
 EOF
 stage=BACKUP
 TMO=3600 on "chmod 755 $WORK/recipe/*; WORK=$WORK MONDO=$mondo $WORK/recipe/recipe.sh install $star" > "$O/install.log" 2>&1 ||
@@ -198,21 +208,23 @@ fetch() { (set -o pipefail; on 'tar -cf - -C /root/cell out' | tar -xf - -C "$O"
 last() { echo "$(tail -n 1 "$O/restore/steps.tsv" | tr '\t' ' '): $(cat "$O/restore/$1".{out,err} | grep . | tail -n 1 | cut -c1-300)"; }
 
 TMO=1800 on "SINCE=$(cat "$O/backup-start") /root/cell/rescuer.sh record /root/cell/src.json.gz /dev/vdb" > "$O/src-record.log" 2>&1 || fail HARNESS "fsmeta of the source: $(tail -n 1 "$O/src-record.log")"
-get src.json.gz src-meta.json.gz; get changed src-changed
+get src.json.gz src-meta.json.gz; get volumes.json.gz src-volumes.json.gz; get changed src-changed
 r media > "$O/media" 2>&1 || fail HARNESS "the media: $(tail -n 1 "$O/media")"
 mkdir "$O/medium"
 (set -o pipefail; TMO=900 r keep | tar -xf - -C "$O/medium") || fail HARNESS "the media's records"
 stage=CHECK
 TMO=3600 r check; rc=$?; fetch
 ((rc == 0 || rc == 4)) || fail CHECK "$(last check-media)"
-if TMO=900 r layout; then rc=0; else rc=$?; fi; fetch
-if ((rc == 0)); then
-    get layout.json layout-draft.json; echo "made" > "$O/layout-result"
-else
-    c=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get("code", "?"))' "$O/restore/layout-json.out" 2>/dev/null)
-    echo "refused ${c:-?}: $(cat "$O"/restore/layout.{err,out} | grep . | head -n 1 | cut -c1-300)" > "$O/layout-result"
-fi
-say "layout: $(cat "$O/layout-result")"
+TMO=900 r layout; rc=$?; fetch
+st=$(awk -F'\t' '$1 == "layout" {print $2}' "$O/restore/steps.tsv")
+c=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get("code", ""))' "$O/restore/layout-json.out" 2>/dev/null)
+said=$(cat "$O"/restore/layout.{err,out} | grep . | head -n 1 | cut -c1-300)
+case $rc:$st:$c in
+0:[04]:*) get layout.json layout-draft.json; said=made ;;       # 4: something waits for a yes
+*:3:?*) said="refused $c: $said" ;;
+*) said="FAILED (status ${st:-none}, and $rc of rescuer.sh): $said" also="; the layout FAILED: layout-result" ;;
+esac
+echo "$said" > "$O/layout-result"; say "layout: $said"
 stage=UNPACK
 TMO=5400 r unpack /dev/vdc; rc=$?; fetch
 ((rc == 0)) || fail UNPACK "$(last unpack)"
@@ -225,4 +237,6 @@ if [[ -n $some ]]; then
 fi
 down
 python3 -I -B "$HERE/unpacked.py" compare "$O" "$T" > "$O/comparison.txt" 2>&1
-case $? in 0) result=READ ;; 4) result="COMPARE: $(grep -c ^COMPARE "$O/comparison.txt") kinds of difference without a known reason" ;; *) fail HARNESS "$(tail -n 1 "$O/comparison.txt" | cut -c1-300)" ;; esac
+rc=$?
+gaps=$(grep -c '^known gap' "$O/comparison.txt"); ((gaps == 0)) || also="; known gaps: $gaps$also"
+case $rc in 0) result=READ$also ;; 4) result="COMPARE: $(grep -c ^COMPARE "$O/comparison.txt") kinds of difference without a known reason$also" ;; *) fail HARNESS "$(tail -n 1 "$O/comparison.txt" | cut -c1-300)" ;; esac

@@ -1222,7 +1222,14 @@ of a layout.
   then goes into the table, and `old.sh` takes no image without that.  The machine gets a
   key made for the run, and no password.  It is never published.
 - **What is compared**: `unpacked.py`, by the reasons of `judge.py`, but none that has to do
-  with a layout or with bko-holt's boot stage.
+  with a layout or with bko-holt's boot stage.  A subvolume that no mount of the source's
+  fstab shows is in neither tree: `comparison.txt` has a line `known gap` for each, with the
+  number of its files, and says whether the log on the medium lists it.  The result says
+  how many there are: with `debian13-sv` two are right, `@old` and `@byhand`.
+- **A layout** that is refused, with a code and status 3, is no failure.  With any other
+  end but 0 and 4, `layout-result` and the result say `FAILED`.
+- **A backup that never ends**: Mondo asks some questions without end, and its log fills the
+  RAM disk.  Above `ROOM` the run stops it; `log/tails` has the ends of its logs.
 - **Mondo 3.3** is the development snapshot of 2026-03-07.  As it is, it makes no backup on
   any machine: `src33.sh` says what is changed for that, in four places, and `recipe.sh`
   works around two more faults (`MONDO=3.3`).  None changes a record.  Tried on 2026-12-27

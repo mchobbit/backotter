@@ -770,6 +770,11 @@ fn a_degraded_pool_is_opened_with_a_warning() {
     m.scan = SCAN_DEGRADED.into();
     m.answers
         .insert("zpool status -P zroot".into(), Out::text(STATUS_DEGRADED));
+    m.answers
+        .insert("zpool list -H -o health".into(), Out::text("DEGRADED\n"));
+    // (The swap of the disk that isn't here: the PC starts without it.)
+    m.content.get_mut("zroot/ROOT/default").unwrap()[2].1 =
+        "/dev/vtbd0p2 none swap sw 0 0\n/dev/vtbd1p2 none swap sw 0 0\n".into();
     let doc = Pc::new(m).opened();
     let d = &doc.arr_at(&["degraded"])[0];
     assert_eq!(
@@ -796,6 +801,31 @@ fn a_degraded_pool_is_opened_with_a_warning() {
     assert_eq!(doc.arr_at(&["degraded"]).len(), 0);
     let note = doc.arr_at(&["notes"])[0].as_str().unwrap().to_string();
     assert!(note.contains("not every device: 1234 UNAVAIL"), "{note}");
+}
+
+/// A mount point that is a link is followed in the tree, not out of it.
+#[test]
+fn a_mount_point_that_is_a_link() {
+    let mut m = zfs_pc();
+    let root = m.content.get_mut("zroot/ROOT/default").unwrap();
+    root.retain(|f| f.0 != "/home/");
+    root.push(("/home".into(), "->/usr/home".into()));
+    root.push(("/usr/home/".into(), String::new()));
+    let pc = Pc::new(m);
+    let doc = pc.opened();
+    assert_eq!(
+        mounts_of(&doc),
+        [
+            "/ zroot/ROOT/default",
+            "/usr/home zroot/home",
+            "/zroot zroot"
+        ]
+    );
+    let calls = pc.m.calls.borrow();
+    assert!(
+        calls.iter().any(|c| c.starts_with("mount -t zfs -o ro ")
+            && c.ends_with("zroot/home /mnt/bko-src/usr/home"))
+    );
 }
 
 /// A device that was taken out of the pool: the PC doesn't use it.
@@ -1223,16 +1253,6 @@ fn pools_that_cannot_be_opened_whole_are_refused() {
             "zroot/home is mounted at /home on this PC, after zroot/var at /home/x",
         ),
         (
-            "a link in the way",
-            |m| {
-                let root = m.content.get_mut("zroot/ROOT/default").unwrap();
-                root.retain(|f| f.0 != "/home/");
-                root.push(("/home".into(), "->/usr/home".into()));
-            },
-            "target_unsafe",
-            "a link to another place",
-        ),
-        (
             "ZFS not started",
             |m| {
                 m.content.get_mut("zroot/ROOT/default").unwrap()[5]
@@ -1382,7 +1402,7 @@ fn an_nvme_disk_by_its_old_name() {
         pc
     };
     pc(true).refused("two disks", "fstab_device_missing", "/dev/nvd0p1");
-    let (_, doc) = pc(false).open();
+    let doc = pc(false).opened();
     assert_eq!(mounts_of(&doc), ["/ /dev/nda0p3", "/boot/efi /dev/nda0p1"]);
 }
 

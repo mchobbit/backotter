@@ -27,8 +27,9 @@ use crate::bytes::{FileSource, OffsetSource};
 use crate::json::{Obj, Value};
 use crate::load::jsonout;
 use crate::mounts::{self, FstabEntry};
-use crate::other::freebsd::{disks as list_disks, geom_disks, part_name, resolve};
+use crate::other::freebsd::{ReadDisk, disks as list_disks, geom_disks, part_name, resolve_all};
 use crate::other::{Found, RawDisk, glabel, parse_diskinfo_v, read_disk, tree, try_open};
+use crate::probe::Content;
 use crate::sys::Sys;
 use disks::{Holds, Listed, Member, Place, failed, look, place};
 
@@ -85,14 +86,6 @@ const PSEUDO: &[&str] = &[
     "tmpfs",
     "unionfs",
 ];
-/// Where rc(8) reads its settings, for `zfs_enable`.
-const RC_CONF: [&str; 5] = [
-    "/etc/defaults/rc.conf",
-    "/etc/defaults/vendor.conf",
-    "/etc/rc.conf",
-    "/etc/rc.conf.local",
-    "/etc/rc.conf.d/zfs",
-];
 const NETWORK: &[&str] = &["nfs", "oldnfs", "newnfs", "nfsv4", "smbfs", "p9fs"];
 
 /// A dataset of an open pool.
@@ -142,8 +135,6 @@ struct Mounted {
     part: Option<String>,
 }
 
-type Seen = Vec<(RawDisk, Vec<Found>, Vec<(String, String)>)>;
-
 /// The systems the opener reads files of: the rescue system itself (""), or
 /// the one mounted at a directory (`Sys::with_tree`).
 pub type SysAt<'a> = &'a dyn Fn(&str) -> Sys;
@@ -162,8 +153,10 @@ struct Opener<'a> {
     conftxt: String,
     /// The internal disks' names.
     internal: Vec<String>,
-    /// Every disk with a medium, but the stick.
-    seen: Seen,
+    /// Every disk with a medium, the stick too, and what is on each one
+    /// without a table: as `dump --altroot` has them.
+    seen: Vec<ReadDisk>,
+    whole: Vec<Vec<Content>>,
     stick: Vec<String>,
     left_out: Vec<String>,
     /// What each device on the internal disks holds.
@@ -258,6 +251,7 @@ impl<'a> Opener<'a> {
             conftxt: String::new(),
             internal: Vec::new(),
             seen: Vec::new(),
+            whole: Vec::new(),
             stick: Vec::new(),
             left_out: Vec::new(),
             holds: Vec::new(),
@@ -566,9 +560,6 @@ impl<'a> Opener<'a> {
     fn read_disks(&mut self) -> R<()> {
         for d in list_disks(&self.here) {
             let inside = self.internal.contains(&d.name);
-            if !inside && !self.left_out.contains(&d.name) {
-                continue;
-            }
             self.not_stopped()?;
             let src = match try_open(&self.here, &d) {
                 Some(Ok(s)) => s,
@@ -577,6 +568,7 @@ impl<'a> Opener<'a> {
                     return unreadable(&d.path, &why.unwrap_or_default());
                 }
                 _ => {
+                    self.whole.push(Vec::new());
                     self.seen.push((d, Vec::new(), Vec::new()));
                     continue;
                 }
@@ -586,12 +578,12 @@ impl<'a> Opener<'a> {
                 .iter()
                 .filter_map(|f| Some((f.name.clone(), glabel(&part_of(&src, f))?)))
                 .collect();
+            let whole = if table.is_none() {
+                crate::probe::probe_all(&src)
+            } else {
+                Vec::new()
+            };
             if inside {
-                let whole = if table.is_none() {
-                    crate::probe::probe_all(&src)
-                } else {
-                    Vec::new()
-                };
                 let on = look(&d, &src, table.as_ref(), &found, &whole);
                 // (A bad sector may be why something isn't recognised.)
                 if let Some(why) = src.read_error() {
@@ -611,6 +603,7 @@ impl<'a> Opener<'a> {
                 }
                 self.holds.extend(on);
             }
+            self.whole.push(whole);
             self.seen.push((d, found, labels));
         }
         Ok(())
@@ -734,9 +727,7 @@ impl<'a> Opener<'a> {
     fn vdev_path(&self, m: &Member) -> String {
         m.path
             .clone()
-            .filter(|p| {
-                resolve(p, &self.seen).as_deref() == Some(m.part.as_str()) && self.h.lexists(p)
-            })
+            .filter(|p| matches!(&self.named(p)[..], [one] if *one == m.part) && self.h.lexists(p))
             .unwrap_or_else(|| format!("/dev/{}", m.part))
     }
 
@@ -854,7 +845,7 @@ impl<'a> Opener<'a> {
             // (A missing one's line ends with "was /dev/NAME".)
             let devs = status.lines().filter_map(|l| l.split_whitespace().next());
             let devs = devs.filter(|w| w.starts_with("/dev/"));
-            used.extend(devs.filter_map(|w| resolve(w, &self.seen)));
+            used.extend(devs.flat_map(|w| self.named(w)));
         }
         for m in self.members.iter().filter(|m| !used.contains(&m.part)) {
             self.unmounted.push(
@@ -944,11 +935,25 @@ impl<'a> Opener<'a> {
 
     // ---- the installed system ---------------------------------------------------------
 
-    /// SPEC's partition, as `resolve`, and by the name an `NVMe` disk had
+    /// The partitions here that SPEC may name: more than one when disks share
+    /// a label.  The stick's aren't the PC's.
+    fn named(&self, spec: &str) -> Vec<String> {
+        let sticks = |p: &String| {
+            self.seen
+                .iter()
+                .filter(|(d, _, _)| self.stick.contains(&d.name))
+                .any(|(d, f, _)| d.name == *p || f.iter().any(|x| x.name == *p))
+        };
+        let mut all = resolve_all(spec, &self.seen);
+        all.retain(|p| !sticks(p));
+        all
+    }
+
+    /// SPEC's partition, as `named`, and by the name an `NVMe` disk had
     /// before FreeBSD 14: /dev/nvd0p4 is a link to nda0p4 on the stick.  Only
     /// with one such disk: with two, the numbers may be the other way round.
     fn dev_of(&self, spec: &str) -> Option<String> {
-        if let Some(d) = resolve(spec, &self.seen) {
+        if let Some(d) = self.named(spec).into_iter().next() {
             return Some(d);
         }
         spec.strip_prefix("/dev/nvd")
@@ -959,7 +964,7 @@ impl<'a> Opener<'a> {
         }
         let to = self.h.readlink(spec)?;
         let to = to.strip_prefix("/dev/").unwrap_or(&to);
-        resolve(&format!("/dev/{to}"), &self.seen)
+        self.named(&format!("/dev/{to}")).into_iter().next()
     }
 
     /// Our own mount point, to look into a file system.
@@ -1087,6 +1092,8 @@ impl<'a> Opener<'a> {
         fstype: &str,
         options: &str,
     ) -> R<()> {
+        // (/home may be a link to /usr/home: followed in the tree.)
+        let at = &self.tree.real_in_tree(at)[..];
         if let Some(m) = self.mounted.iter().find(|m| m.at == at) {
             return refuse_dev(
                 "target_unsafe",
@@ -1151,8 +1158,8 @@ impl<'a> Opener<'a> {
         Ok(())
     }
 
-    /// AT's place in the tree: folders all the way, and no link among them,
-    /// which would lead out of the tree.
+    /// AT's place in the tree (its links followed already): folders all the
+    /// way.
     fn place(&self, source: &str, at: &str) -> R<String> {
         let unsafe_at = |why: &str| {
             refuse_dev(
@@ -1169,9 +1176,6 @@ impl<'a> Opener<'a> {
         let mut path = self.o.altroot.clone();
         for c in at.split('/').filter(|c| !c.is_empty()) {
             path = format!("{path}/{c}");
-            if self.h.readlink(&path).is_some() {
-                return unsafe_at("where the PC has a link to another place");
-            }
             if !self.h.is_real_dir(&path) {
                 return unsafe_at(
                     "a folder that isn't there.  Start this PC normally once, shut it down, and try again",
@@ -1432,8 +1436,7 @@ impl<'a> Opener<'a> {
         let Some((first, _, _)) = own.first() else {
             return Ok(());
         };
-        let on = tree::setting(&self.tree, &RC_CONF, "zfs_enable").unwrap_or_default();
-        if !["yes", "true", "on", "1"].contains(&on.to_ascii_lowercase().as_str()) {
+        if !tree::zfs_enabled(&self.tree) {
             return refuse_dev(
                 "uncovered",
                 &first.name,
@@ -1455,7 +1458,8 @@ impl<'a> Opener<'a> {
                     ),
                 );
             }
-            if legacy {
+            // (`zfs mount` would follow a link out of the tree.)
+            if legacy || self.tree.real_in_tree(&at) != at {
                 self.mount(
                     &["mount", "-t", "zfs", "-o", "ro", &d.name, ""],
                     &d.name,
@@ -1702,10 +1706,11 @@ impl<'a> Opener<'a> {
     fn as_dump_sees(&self) -> R<()> {
         let table = self.must("command_failed", &["mount", "-p"])?;
         let own = tree::own_mounts(&self.tree, mounts::parse_fstab(&table));
-        if let Some(why) = tree::geli_refusal(&self.seen, &self.internal, &self.fstab) {
+        let (seen, whole) = (&self.seen, &self.whole);
+        if let Some(why) = tree::geli_refusal(seen, whole, &self.internal, &self.fstab) {
             return refuse("encrypted", why);
         }
-        match tree::fstab_devices(&self.tree, &self.fstab, &own, &self.seen, &self.left_out) {
+        match tree::names(&self.tree, &self.fstab, &own, seen, whole, &self.internal) {
             Ok(_) => Ok(()),
             Err(why) => refuse("fstab_unsure", why),
         }
@@ -1713,7 +1718,7 @@ impl<'a> Opener<'a> {
 }
 
 /// The value of NAME in the loader.conf files of the system SYS, the last one
-/// that sets it (`tree::setting` takes no name with a dot in it).
+/// that sets it (`tree`'s own takes no name with a dot in it).
 fn loader_setting(sys: &Sys, name: &str) -> Option<String> {
     ["/boot/loader.conf", "/boot/loader.conf.local"]
         .iter()

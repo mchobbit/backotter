@@ -1299,6 +1299,21 @@ impl Sys {
     /// followed there (the last part's only when FOLLOW): an absolute target
     /// is the tree's own path, and `..` doesn't leave it.
     fn in_tree(&self, abs: &str, follow: bool) -> PathBuf {
+        self.root.join(self.words_in_tree(abs, follow).join("/"))
+    }
+
+    /// ABS of the tree of a dump from outside, its links followed there, as
+    /// the system in the tree names it: /usr/home for /home, a link to it.
+    /// ABS itself on the running system.
+    pub fn real_in_tree(&self, abs: &str) -> String {
+        if self.outside.is_none() {
+            return abs.to_string();
+        }
+        format!("/{}", self.words_in_tree(abs, true).join("/"))
+    }
+
+    /// `in_tree`'s path, its parts.
+    fn words_in_tree(&self, abs: &str, follow: bool) -> Vec<String> {
         let mut at: Vec<String> = Vec::new();
         let words = |p: &str| -> Vec<String> { p.split('/').rev().map(str::to_string).collect() };
         let mut left = words(abs);
@@ -1318,7 +1333,8 @@ impl Sys {
             if let Ok(t) = std::fs::read_link(self.root.join(at.join("/"))) {
                 links += 1;
                 if links > 32 {
-                    return self.root.join(".bko-holt-link-loop").join(at.join("/"));
+                    at.insert(0, ".bko-holt-link-loop".into());
+                    return at;
                 }
                 let t = t.to_string_lossy();
                 if t.starts_with('/') {
@@ -1329,7 +1345,7 @@ impl Sys {
                 left.extend(words(&t));
             }
         }
-        self.root.join(at.join("/"))
+        at
     }
 
     /// The source `bko-holt source open` mounted that the dump runs in;

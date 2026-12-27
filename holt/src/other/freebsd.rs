@@ -268,20 +268,24 @@ pub fn gpt_node(name: &str) -> Option<String> {
 /// and `DragonFly`'s /dev/part-by-label/NAME.LETTER, the partition LETTER of
 /// the slice whose disklabel64 is named NAME.  Each disk's list of names
 /// holds its GEOM labels (FreeBSD) or its slices' disklabel64 names
-/// (`DragonFly`), as (partition, name).
+/// (`DragonFly`), as (partition, name).  Of several, the first
+/// (`resolve_all`).
 pub fn resolve(
     spec: &str,
     disks: &[(RawDisk, Vec<Found>, Vec<(String, String)>)],
 ) -> Option<String> {
+    resolve_all(spec, disks).into_iter().next()
+}
+
+/// Every partition of DISKS that SPEC may name, in their order: a label may
+/// be on more than one (installers name each disk's swap0, efiboot0).
+pub(crate) fn resolve_all(spec: &str, disks: &[ReadDisk]) -> Vec<String> {
     // A GELI provider (/dev/X.eli, onetime swap's too): X's partition.
     if let Some(x) = spec.strip_suffix(".eli") {
-        return resolve(x, disks);
+        return resolve_all(x, disks);
     }
-    let s = spec.strip_prefix("/dev/")?;
-    let parts = || {
-        disks
-            .iter()
-            .flat_map(|(_, f, g)| f.iter().map(move |p| (p, g)))
+    let Some(s) = spec.strip_prefix("/dev/") else {
+        return Vec::new();
     };
     let pj = |p: &Found, k: &str| {
         p.json
@@ -290,55 +294,54 @@ pub fn resolve(
             .find(|(key, _)| key == k)
             .and_then(|(_, v)| v.as_str().map(str::to_string))
     };
+    let those = |is: &dyn Fn(&Found, &[(String, String)]) -> bool| -> Vec<String> {
+        disks
+            .iter()
+            .flat_map(|(_, f, g)| f.iter().filter(|p| is(p, g)).map(|p| p.name.clone()))
+            .collect()
+    };
     if let Some(l) = s.strip_prefix("part-by-label/") {
-        let (name, letter) = l.rsplit_once('.')?;
+        let Some((name, letter)) = l.rsplit_once('.') else {
+            return Vec::new();
+        };
         if letter.len() != 1 || !letter.bytes().all(|c| c.is_ascii_lowercase()) {
-            return None;
+            return Vec::new();
         }
-        return parts()
-            .find(|(p, g)| g.iter().any(|(n, gl)| *n == p.name && gl == name))
-            .map(|(p, _)| format!("{}{letter}", p.name));
+        return those(&|p, g| g.iter().any(|(n, gl)| *n == p.name && gl == name))
+            .into_iter()
+            .map(|p| format!("{p}{letter}"))
+            .collect();
     }
     if s.starts_with("gpt/") {
-        return parts()
-            .find(|(p, _)| pj(p, "partlabel").and_then(|n| gpt_node(&n)).as_deref() == Some(s))
-            .map(|(p, _)| p.name.clone());
+        return those(&|p, _| pj(p, "partlabel").and_then(|n| gpt_node(&n)).as_deref() == Some(s));
     }
     if let Some(u) = s.strip_prefix("gptid/") {
-        return parts()
-            .find(|(p, _)| pj(p, "uuid").is_some_and(|x| x.eq_ignore_ascii_case(u)))
-            .map(|(p, _)| p.name.clone());
+        return those(&|p, _| pj(p, "uuid").is_some_and(|x| x.eq_ignore_ascii_case(u)));
     }
     if s.starts_with("label/") {
-        return parts()
-            .find(|(p, g)| {
-                g.iter().any(|(n, gl)| {
-                    *n == p.name && glabel_node("label/", gl.as_bytes()).as_deref() == Some(s)
-                })
+        return those(&|p, g| {
+            g.iter().any(|(n, gl)| {
+                *n == p.name && glabel_node("label/", gl.as_bytes()).as_deref() == Some(s)
             })
-            .map(|(p, _)| p.name.clone());
+        });
     }
     if let Some(u) = s.strip_prefix("ufsid/") {
-        return parts()
-            .find(|(p, _)| p.contents.first().and_then(|c| c.uuid.as_deref()) == Some(u))
-            .map(|(p, _)| p.name.clone());
+        return those(&|p, _| p.contents.first().and_then(|c| c.uuid.as_deref()) == Some(u));
     }
     if s.starts_with("ufs/") {
-        return parts()
-            .find(|(p, _)| {
-                p.contents
-                    .first()
-                    .and_then(|c| c.label.as_deref())
-                    .and_then(|l| glabel_node("ufs/", l.as_bytes()))
-                    .as_deref()
-                    == Some(s)
-            })
-            .map(|(p, _)| p.name.clone());
+        return those(&|p, _| {
+            p.contents
+                .first()
+                .and_then(|c| c.label.as_deref())
+                .and_then(|l| glabel_node("ufs/", l.as_bytes()))
+                .as_deref()
+                == Some(s)
+        });
     }
-    if disks.iter().any(|(d, _, _)| d.name == s) || parts().any(|(p, _)| p.name == s) {
-        return Some(s.to_string());
+    if disks.iter().any(|(d, _, _)| d.name == s) || !those(&|p, _| p.name == s).is_empty() {
+        return vec![s.to_string()];
     }
-    None
+    Vec::new()
 }
 
 /// The disks a FreeBSD dump keeps for --only-disk ONLY and --exclude-disk
@@ -397,9 +400,29 @@ pub fn geom_disks(conftxt: &str) -> Vec<(String, Vec<String>)> {
     out
 }
 
+/// The provider right under each provider of conftxt: (gpt/swap0, ada0p2),
+/// (ada0p2, ada0).
+pub(super) fn geom_parents(conftxt: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut on: Vec<&str> = Vec::new();
+    for l in conftxt.lines() {
+        let mut w = l.split_whitespace();
+        let depth = w.next().and_then(|d| d.parse::<usize>().ok());
+        let (Some(depth), Some(name)) = (depth, w.nth(1)) else {
+            continue;
+        };
+        on.truncate(depth);
+        if let Some(under) = on.last() {
+            out.push((name.to_string(), (*under).to_string()));
+        }
+        on.push(name);
+    }
+    out
+}
+
 /// A disk as `resolve` takes it: the disk, its partitions, its GEOM
 /// labels.
-type ReadDisk = (RawDisk, Vec<Found>, Vec<(String, String)>);
+pub(crate) type ReadDisk = (RawDisk, Vec<Found>, Vec<(String, String)>);
 
 /// NAMES's disks, each read for `resolve` (an unreadable one with no
 /// partitions).
@@ -704,6 +727,9 @@ pub fn try_report(
 ) -> Result<Value, String> {
     // A system described from outside, mounted in a tree (super::tree).
     let offline = sys.tree().is_some();
+    if offline && tree::arch(sys).is_none() {
+        return Err("no kernel or init in the installed system says which machine it is for".into());
+    }
     let hostname = if offline {
         tree::hostname(sys)
     } else {
@@ -775,16 +801,23 @@ pub fn try_report(
     let mount_list = mounts::parse_fstab(&super::listed(sys, "mount", &["-p"], super::NO_MOUNTS));
     let mut mount_list = tree::own_mounts(sys, mount_list);
     let fstab_text = sys.read("/etc/fstab");
-    // From outside: what each fstab line resolves to, told for sure.
-    let mut fstab_devs: Option<Vec<Option<String>>> = None;
+    // From outside: what each device name in fstab and among the mounts is
+    // here, told for sure.
+    let mut names: Option<tree::Names> = None;
     if offline {
         let fstab = mounts::parse_fstab(fstab_text.as_deref().unwrap_or_default());
-        if let Some(why) = tree::geli_refusal(&seen, only, &fstab) {
+        if let Some(why) = tree::geli_refusal(&seen, &whole, only, &fstab) {
             return Err(why);
         }
-        fstab_devs = Some(tree::fstab_devices(sys, &fstab, &mount_list, &seen, &left_out)?);
-        tree::mounts_as_running(&mut mount_list, &fstab, &seen);
+        let told = tree::names(sys, &fstab, &mount_list, &seen, &whole, only)?;
+        tree::mounts_as_running(sys, &mut mount_list, &fstab, &told);
+        names = Some(told);
     }
+    // The partition a name stands for.
+    let dev_of = |spec: &str| match &names {
+        Some(n) => n.get(spec),
+        None => resolve(spec, &seen),
+    };
     // What --only-disk leaves out: the devices (disks and partitions) of
     // the disks not chosen, the pools only they hold, and the mounts of
     // those, with what's mounted below them or nullfs-mounted from there.
@@ -795,7 +828,7 @@ pub fn try_report(
             std::iter::once(d.name.clone()).chain(f.iter().map(|p| p.name.clone()))
         })
         .collect();
-    let on_out = |spec: &str| resolve(spec, &seen).is_some_and(|n| out_devs.contains(&n));
+    let on_out = |spec: &str| dev_of(spec).is_some_and(|n| out_devs.contains(&n));
     let kept_pools = label_pools(
         seen.iter()
             .enumerate()
@@ -871,6 +904,9 @@ pub fn try_report(
         }
         gone.extend(more);
     }
+    if offline && !gone.is_empty() {
+        return Err(tree::on_a_disk_left_out(sys, &gone));
+    }
     let mount_list: Vec<mounts::FstabEntry> = mount_list
         .into_iter()
         .filter(|m| !gone.contains(&m.file))
@@ -878,7 +914,7 @@ pub fn try_report(
     let mounted_at = |name: &str| -> Vec<String> {
         let mut t: Vec<String> = mount_list
             .iter()
-            .filter(|m| resolve(&m.spec, &seen).as_deref() == Some(name))
+            .filter(|m| dev_of(&m.spec).as_deref() == Some(name))
             .map(|m| m.file.clone())
             .collect();
         t.sort();
@@ -938,7 +974,7 @@ pub fn try_report(
                 // remove it), where it's mounted.
                 if let Some(mp) = mount_list
                     .iter()
-                    .find(|m| resolve(&m.spec, &seen).as_deref() == Some(f.name.as_str()))
+                    .find(|m| dev_of(&m.spec).as_deref() == Some(f.name.as_str()))
                     .map(|m| m.file.clone())
                 {
                     extra.put(
@@ -998,7 +1034,7 @@ pub fn try_report(
                     .set("source", m.spec.as_str())
                     .set("fstype", m.vfstype.as_str())
                     .set("options", m.options.as_str())
-                    .set("device", resolve(&m.spec, &seen))
+                    .set("device", dev_of(&m.spec))
                     .build(),
                 &m.spec,
             )
@@ -1010,22 +1046,13 @@ pub fn try_report(
         Some(t) => Value::Arr(
             mounts::parse_fstab(&t)
                 .iter()
-                .enumerate()
-                // (From outside a line on a disk left out keeps its place,
-                // without a device: the name may be another disk's here.)
-                .filter(|(_, e)| offline || !on_out(&e.spec))
-                .map(|(i, e)| {
-                    let dev = match &fstab_devs {
-                        Some(d) => d.get(i).cloned().flatten(),
-                        None => resolve(&e.spec, &seen),
-                    };
-                    super::geli::mark(e.to_json(dev.as_deref()), &e.spec)
-                })
+                .filter(|e| !on_out(&e.spec))
+                .map(|e| super::geli::mark(e.to_json(dev_of(&e.spec).as_deref()), &e.spec))
                 .collect(),
         ),
         None => Value::Null,
     };
-    let swaps: Vec<Value> = super::swaps_listed(Family::FreeBsd, sys)
+    let mut swaps: Vec<Value> = super::swaps_listed(Family::FreeBsd, sys)
         .lines()
         .skip(1)
         .filter_map(|l| {
@@ -1038,7 +1065,7 @@ pub fn try_report(
                 Obj::new()
                     .set("file", f[0])
                     .set("size_bytes", kib * 1024)
-                    .set("device", resolve(f[0], &seen))
+                    .set("device", dev_of(f[0]))
                     .build(),
                 f[0],
                 &seen,
@@ -1074,6 +1101,7 @@ pub fn try_report(
     );
     if offline {
         tree::zfs_as_running(sys, &mut zfs, &mut mounts_json)?;
+        tree::add_zvol_swap(sys, &zfs, &mut swaps);
     }
     crate::report::add_zfs_sizes(sys, &mut zfs, false);
     let storage = Obj::new()
@@ -1108,7 +1136,9 @@ pub fn try_report(
         let stick = bootmethod.as_deref();
         let (mode, why) = tree::firmware(sys, stick, efi.as_deref(), &seen, only, &boot_blocks)
             .unwrap_or_else(|| (unknown(), "nothing says how this system starts".into()));
-        let efi = efi.filter(|_| mode == "uefi").map(|t| tree::efibootmgr(sys, &t));
+        let efi = efi
+            .filter(|_| mode == "uefi")
+            .map(|t| tree::efibootmgr(sys, &t, &seen, only));
         (mode, efi, why)
     } else {
         let said = format!("machdep.bootmethod says {}", firmware.to_uppercase());

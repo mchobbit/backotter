@@ -243,10 +243,11 @@ pub fn colon_pairs(text: &str) -> Vec<(String, String)> {
 pub fn os_json(sys: &Sys, fam: Family, os: Option<&crate::osrel::OsRelease>) -> Value {
     let g = |k: &str| os.and_then(|o| o.get(k)).map(str::to_string);
     let uname = |a: &str| sys.run("uname", &[a]).map(|s| s.trim().to_string());
-    let [name, release, version] = if sys.tree().is_some() {
-        tree::uname(sys)
+    let arch = || Some(std::env::consts::ARCH.to_string());
+    let ([name, release, version], arch) = if sys.tree().is_some() {
+        (tree::uname(sys), tree::arch(sys))
     } else {
-        [uname("-s"), uname("-r"), uname("-v")]
+        ([uname("-s"), uname("-r"), uname("-v")], arch())
     };
     Obj::new()
         .set("family", fam.name())
@@ -256,7 +257,7 @@ pub fn os_json(sys: &Sys, fam: Family, os: Option<&crate::osrel::OsRelease>) -> 
         .set("kernel_name", name)
         .set("kernel_release", release)
         .set("kernel_version", version)
-        .set("architecture", std::env::consts::ARCH)
+        .set("architecture", arch)
         .build()
 }
 

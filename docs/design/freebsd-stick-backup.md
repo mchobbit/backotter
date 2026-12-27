@@ -270,8 +270,8 @@ A refusal names the partition and the reason, and nothing has been written.
 
 rustic-bko saves mode, owner, times, hard links, file flags, ACLs and extended
 attributes; the dump saves the partition table, boot code, file system
-settings, pool and dataset properties **[read]**.  The restore output doesn't
-change in this plan.
+settings, pool and dataset properties **[read]**.  The restore output changes
+in one place only: the top folder's own metadata comes back (D5).
 
 Not saved, and said on the first screen when present:
 
@@ -438,6 +438,12 @@ rules; step 5 needs 2, 3 and 4.
 
 All four answered as recommended (user, 2026-12-27).  For D4, x13 now runs the
 user's own FreeBSD: ask again before anything erases it.
+
+- **D5** (user, 2026-12-27: yes).  With `--as-path /` a snapshot has no entry
+  for `/` itself, so its mode, owner, flags, times, ACLs and extended
+  attributes would be lost.  The backup records them (`snapshot_root`, as on
+  Linux) and `bko-holt load` puts them back on FreeBSD.  This changes restore
+  output: the user sees the comparison before it goes into `main`.
 
 - **D1.** Partition 4 will be FreeBSD's own file system, UFS, so a Linux or
   Windows PC can't be relied on to open it.  Is that all right?

@@ -5,8 +5,11 @@
 //! the layout's and `target::check_target` can't tell the restore's own from
 //! somebody else's.  So once a partition, assemble or format stage has ended,
 //! the marks (`MADE`) say what each partition of the targets holds, by its
-//! kind and the identifier it was made with.  A mount, a copy and a boot
-//! stage change none of that; another newfs, a dd over it or another disk do.
+//! kind and the identifier it was made with, and by nothing else.  A mount, a
+//! copy and a boot stage change none of that; another newfs or another disk
+//! do, and so does a dd that reaches the superblock (or HAMMER2's volume
+//! header).  What changes behind an identifier that stays isn't seen: files
+//! that somebody changed or deleted, or a dd further in.
 //!
 //! Only status goes by it (`status::read_as`).  Every run that may write
 //! refuses such a target without --erase, as before.

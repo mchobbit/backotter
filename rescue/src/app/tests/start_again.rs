@@ -409,7 +409,9 @@ fn the_help_says_what_try_again_does_before_the_erase() {
         let title = ui.titles().last().unwrap().clone();
         ui.whole(&title, 0)
     };
-    let due = "Try again starts again and erases the disks. They have not been erased yet.";
+    // Not that the disks weren't erased: an earlier restore may have.
+    let yet = "This attempt has not erased the disks yet.";
+    let due = &format!("Try again starts again and erases the disks. {yet}");
     let ask = "Try again asks you to confirm the disks again.";
     let report = "If it fails the same way, make a report.";
     let stop = || run_of(&["close"], &[r#"{"event":"stage","stage":"close","commands":2}"#], 5);
@@ -418,7 +420,7 @@ fn the_help_says_what_try_again_does_before_the_erase() {
     let t = words(help(vec![fails("close")], false));
     assert!(t.contains(&format!("{due} {report}")) && !t.contains("runs the stage again"), "{t}");
     let t = words(help(vec![fails("close")], true));
-    assert!(t.contains(&format!("{ask} {report}")) && !t.contains("have not been erased"), "{t}");
+    assert!(t.contains(&format!("{ask} {report}")) && !t.contains(yet), "{t}");
     // Once it began, failed or stopped: they may have been.
     let t = words(help(vec![None, fails("partition")], false));
     assert!(t.contains(&format!("Try again starts again and erases the disks. {report}")), "{t}");
@@ -434,7 +436,7 @@ fn the_help_says_what_try_again_does_before_the_erase() {
     t.seen.borrow_mut().try_status = Some(unmarked);
     let ui = go(&mut t, &[&start_again(), &[P, P, B(R_TRY), P, P, P, B(B_HELP), Reply::Quit]]);
     let t = words(ui.whole(ui.titles().last().unwrap(), 0));
-    assert!(t.contains("you stopped the restore") && !t.contains("have not been erased"), "{t}");
+    assert!(t.contains("you stopped the restore") && !t.contains(yet), "{t}");
 }
 
 #[test]
@@ -501,7 +503,7 @@ fn stop_and_power_off_say_whether_the_disks_were_erased() {
     let close = failing("close");
     let part = failing("partition");
     let boot = failing("boot");
-    let yet = "the disks had not been erased yet. On the next screen, Try again starts again and erases them.";
+    let yet = "this attempt had not erased the disks yet. On the next screen, Try again starts again and erases them.";
     let begun = "The disks may be erased by then. On the next screen, Try again starts again and erases them.";
     let asked = "The disks may be erased by then. On the next screen, Try again asks you to confirm the disks again.";
     let over = "The disks are then half written";
@@ -529,7 +531,7 @@ fn stop_and_power_off_say_whether_the_disks_were_erased() {
             assert_eq!(text.contains(x), x == want, "case {i}: {text}");
         }
     }
-    let kept = "The disks stay as they are. They have not been erased yet. After a restart, the restore has to start again from the beginning.";
+    let kept = "The disks stay as they are. This attempt has not erased the disks yet. After a restart, the restore has to start again from the beginning.";
     let unsure = "The disks stay as they are. After a restart, the restore may have to start again from the beginning.";
     let half = "The disks stay as they are, half written.";
     let ended = || run_of(super::plan::STAGES, &boot.each_ref().map(String::as_str), 1);

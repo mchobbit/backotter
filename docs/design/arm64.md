@@ -394,8 +394,8 @@ rustic-bko a byte-for-byte check.
 - `~/backotter-work/bko-bin/linux-arm64` holds restic-bko, rustic-bko, their
   commit files, a `BUILD-INFO` and a `SHA256SUMS`.
 - `~/backotter-work/holt-bin/linux-arm64` holds bko-holt, `COMMIT` and a
-  `SHA256SUMS`. (Since 2026-12-27 a refresh puts `bko-mondo` and its `.build`
-  there too: mondo-unpack.md, "In the rescue image".)
+  `SHA256SUMS`. (Since 2026-12-27 a refresh puts `bko-mondo` and the record
+  `holt-mondo` there too: mondo-unpack.md, "In the rescue image".)
 - Bigfoot has no amd64 binary.
 - Chopin's master sets were left unchanged. Adding `linux-arm64/` there
   (then `promote-bins.sh bigfoot`) is the user's promotion to make. It would

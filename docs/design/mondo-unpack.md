@@ -950,7 +950,7 @@ don't: a Mondo backup is of a Linux system.
 | What | Where in the image | From |
 |---|---|---|
 | `bko-mondo`, static | `/usr/local/bin/bko-mondo` | `holt-bin/linux/`, beside bko-holt |
-| the record of both programs | `/usr/lib/backotter/holt-mondo` | the layer's build writes it |
+| the record of both programs | `/usr/lib/backotter/holt-mondo` | `holt-bin/linux/holt-mondo`, as it is |
 | `bzip2`, `lzop` | `/usr/bin` | Ubuntu's packages, their signatures checked by apt like the other packages' |
 | `xz` | `/usr/bin` | the base has it |
 
@@ -965,17 +965,28 @@ reads.  So the two go into an image from one commit only:
   and the SHA-256 beside it, in `bko-mondo.build`.
 - `stick/img-refresh-holt.sh` puts it into holt-bin together with bko-holt.  Without a
   `bko-mondo` of the same commit it refuses before it writes anything.  So a new bko-holt
-  can't leave an older `bko-mondo` beside it.
-- `testvm/promote-bins.sh` and `stick/img-xcopy.sh` take both along.  From a set or an image
-  that has no `bko-mondo` they take the other host's away, and say so.
-- The round's plan, the layer's build, a refresh and `img-publish` each refuse a pair of two
-  commits, and a missing `bko-mondo`.
+  can't leave an older `bko-mondo` beside it.  It writes the record of the two there,
+  `holt-mondo`: the commit, and the SHA-256 of each program.
+- The round's plan, `stick/img-lanes.sh` (before it starts a Linux build), the layer's build and
+  a refresh each compare **both** files with that record, and the record with `COMMIT`.  They
+  refuse a missing program, another commit, and a bko-holt or `bko-mondo` that was swapped
+  alone, even if `SHA256SUMS` was written after the swap.  `img-publish` refuses an image
+  whose provenance doesn't name both programs with one commit.
+- `testvm/promote-bins.sh` takes both and the record along.  A folder without `bko-mondo` goes
+  too: the script names it, says which image can't be built from it, and removes the other
+  host's `bko-mondo` in that folder.
+- `stick/img-xcopy.sh` brings the other host's pair to the image's, and writes the record from
+  the image's own data.  With an image from before `bko-mondo` it leaves a whole pair that has
+  the same bko-holt, and otherwise removes the `bko-mondo` there and says so.  Without a
+  readable `provenance.json` it changes nothing in that folder and reports a failure.
 - The image's own checks (`stick/linux/checks.sh`, `bko-mondo` and `unpackers`) compare both
   programs with the record, run `bko-mondo`, and pack and unpack with `bzip2` and `lzop`.
 
 `bko-mondo` has no line in `bko-bin.sha256`, which `stick/img-one.sh` writes: that script is
 an input of all seven images, and a change to it would have all seven built anew.  The
-image's `provenance.json` names it instead (`bko-mondo`, `mondo_commit`).
+image's `provenance.json` names it instead (`bko-mondo`, `mondo_commit`).  For the same
+reason `img-one.sh`, started by hand without `img-lanes.sh`, finds a bad pair only in the
+layer's build, after it has moved the last image set to `prev-*`.
 
 Both architectures are covered: `linux`, the amd64 image that a round builds, and
 `linux-arm64`, which is built by hand with `BKO_ARCH=arm64`.  bko-backup's bundle needs

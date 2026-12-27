@@ -15,7 +15,8 @@
 #                               missing, or isn't the one that was handed in; with `image`,
 #                               if bko-holt or bko-mondo isn't the one of the image's record
 #   stick-inner.sh watch        until out/stop is there: the memory, each second, in
-#                               out/memory.tsv; and in out/ran each program seen running
+#                               out/memory.tsv; and in out/ran each program seen running,
+#                               in out/ran-in.tsv with the number of steps that had ended then
 #   stick-inner.sh disks WHEN   WHEN, disk, serial number, writes and sectors written so far
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd); cd "$HERE" && mkdir -p out || exit 1
@@ -115,6 +116,7 @@ tools() {
 
 watch() {
     local n
+    touch out/ran out/ran-in.tsv
     printf 'time\tsteps\tavailable\tswap\trun\troot\n' > out/memory.tsv
     while [ ! -e out/stop ]; do
         n=$(wc -l < out/steps.tsv 2> /dev/null)
@@ -123,7 +125,10 @@ watch() {
         # (Of a program in the new system the path begins with its place in here.  Not by one
         # readlink for all: the image's, of uutils, seems to end at the first link that it can't read,
         # and a kernel thread has none.  find goes on, and -lname leaves those out.)
-        { cat out/ran 2> /dev/null; find /proc/[0-9]*/exe -maxdepth 0 -lname '?*' -printf '%l\n' 2> /dev/null; } | sort -u > out/ran.new; mv out/ran.new out/ran
+        # (The new files are made outside of out/, which is copied while this runs.)
+        find /proc/[0-9]*/exe -maxdepth 0 -lname '?*' -printf '%l\n' 2> /dev/null | sort -u > ran.now
+        sort -u ran.now out/ran > ran.new; mv ran.new out/ran
+        sed "s/^/${n:-0}\t/" ran.now | sort -u - out/ran-in.tsv > ran.new; mv ran.new out/ran-in.tsv
         sleep 1
     done
 }

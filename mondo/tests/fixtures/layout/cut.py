@@ -105,7 +105,8 @@ lines = log.decode("utf-8", "surrogateescape").split("\n")
 keep = set()
 for i, line in enumerate(lines[:-1]):
     if re.search(r"(in|ex)clude_paths (is now|=) '|Excluding (paths = '|.* from mountlist)"
-                 "|Using the user-specified filelist", line):
+                 "|Using the user-specified filelist"
+                 r"|^star: '.*' unsupported file type 'socket'\. Not dumped\.$", line):
         keep.add(i)
     if re.sub("^INFO: ", "", line) in TITLES and re.fullmatch("-{10,}", lines[i + 1]):
         end = i + 2

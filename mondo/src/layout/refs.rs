@@ -5,7 +5,7 @@ use super::facts::Facts;
 use super::make::{NO_RECORD, Words, Work, guid};
 use super::mountlist::MountRow;
 use super::tables::{FstabLine, Mounted, share};
-use super::{Level, Whence, btrfs, flow, fs, refuse, signs, volumes};
+use super::{Level, Whence, btrfs, flow, fs, refuse, signs, twice, volumes};
 use crate::entry::show;
 use crate::json::{Obj, Value};
 use crate::report::Refusal;
@@ -1085,7 +1085,13 @@ fn unmounted(work: &mut Work<'_>, fstab: &[Value]) {
         let bigs = facts.names.bigs.get(refuse::slashless(at));
         refuse::files_at(facts, at) >= MANY || bigs.is_some()
     };
-    let (many, few): (BTreeSet<_>, _) = again.into_iter().partition(|(_, at)| many(at));
+    let (many, mut few): (BTreeSet<_>, BTreeSet<_>) =
+        again.into_iter().partition(|(_, at)| many(at));
+    for s in twice::of_facts(facts) {
+        few.retain(|(_, at)| *at != s.at);
+        let text = format!("{}: {}", show(s.at.as_bytes()), s.text());
+        work.marks.note("esp_twice", text);
+    }
     let list = |all: BTreeSet<(&str, &str)>| {
         let one = |(d, at): (&str, &str)| {
             let (d, at) = (show(d.as_bytes()), show(at.as_bytes()));

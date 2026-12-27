@@ -46,6 +46,7 @@ guest prove nothing: HARNESS.  judge-test.py plants each kind of fault.
 
 `cell` ends with 0, with 3 for SILENT, with 4 for COMPARE and with 5 for HARNESS.
 """
+import bz2
 import collections
 import datetime
 import functools
@@ -53,7 +54,9 @@ import glob
 import gzip
 import hashlib
 import importlib.util
+import itertools
 import json
+import lzma
 import os
 import re
 import struct
@@ -65,6 +68,7 @@ import zlib
 # What bko-mondo shows by its bytes, as nobody sees it (entry.rs, unseen).
 UNSEEN = re.compile("[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufffb\U000e0000-\U000e0fff]")
 GRUBENV = "boot/grub/grubenv", "boot/grub2/grubenv"
+BLKID = "dev/.blkid.tab"
 UNPACK, LAYOUT, OPTIONS = "mondo-unpack.md", "mondo-layout.md", "mondo-options.md, What can't come back"
 # The entries of the kernel's file systems that mondo-unpack.md names there, and no others.
 KERNEL, RPC = "What the kernel shows in a mount", "var/lib/nfs/rpc_pipefs"
@@ -141,6 +145,8 @@ class Files:
             self.changed = set(open(f"{d}/src-changed", encoding="utf-8", errors="surrogateescape").read().split("\0"))
         log = open(f"{d}/medium/archives/0.mondoarchive.log", "rb").read()
         log = gzip.decompress(log) if log[:2] == b"\x1f\x8b" else log
+        # What star itself says that it can't store.
+        self.sockets = {os.fsdecode(x) for x in re.findall(rb"^star: '/(.+)' unsupported file type 'socket'\. Not dumped\.$", log, re.M)}
         # Where a snap was mounted whose image is in the backup and came back whole.
         self.snaps = set()
         for image, at_ in set(re.findall(rb"^/?(var/lib/snapd/snaps/\S+\.snap) on /(snap/\S+) type squashfs ", log, re.M)):
@@ -340,6 +346,10 @@ class Files:
         """Whether P can have been gone when Mondo came to it, or not one that it reads."""
         return p not in self.a or self.busy(p) or p in self.mounted or self.under(p)
 
+    def refused(self, p):
+        """Whether P is a socket that star said it can't store, and that didn't come back."""
+        return p in self.sockets and self.a.get(p, {}).get("type") == "socket" and p not in self.b
+
     def renamed(self, p):
         """Whether P is on the source what another name in its directory is in the
         backup, as cups makes X.O of X."""
@@ -436,6 +446,42 @@ class Files:
                 return mode, int(uid), int(gid)
         return None
 
+    def star_holes(self, p):
+        """The length of the file P, the bytes of its holes and its SHA-256, by the map and the
+        data that its star set has of it; or None."""
+        archive = self.archive(p)
+        if not archive or ".star" not in os.path.basename(archive):
+            return None
+        packed = open(archive, "rb").read()
+        opener = {b"BZh": bz2, b"\x1f\x8b\x08": gzip, b"\xfd7z": lzma}.get(packed[:3])
+        try:
+            tar = opener.decompress(packed) if opener else packed
+            at_, long = 0, None
+            while any(head := tar[at_:at_ + 512]):
+                size, at_ = int(head[124:136].rstrip(b" \0"), 8), at_ + 512
+                name = (long or head[:100].split(b"\0")[0]).lstrip(b"/")
+                if head[156:157] == b"x":
+                    path = re.search(rb"^\d+ path=(.*)$", tar[at_:at_ + size], re.M)
+                    long = path and path[1]
+                else:
+                    long = None
+                    if head[156:157] == b"S" and name == os.fsencode(p):
+                        # Pairs of offset and length, up to the first that is empty.
+                        pairs = [tar[at_ + i:at_ + i + 24] for i in range(0, 504, 24)]
+                        used = [(int(x[:12].rstrip(b" "), 8), int(x[12:].rstrip(b" "), 8)) for x in itertools.takewhile(any, pairs)]
+                        length, data = int(head[452:464].rstrip(b" \0"), 8), at_ + 512
+                        if len(used) == len(pairs) or length > 1 << 30:
+                            return None
+                        whole = bytearray(length)
+                        for offset, n in used:
+                            whole[offset:offset + n] = tar[data:data + n]
+                            data += n
+                        return length, length - sum(n for _, n in used), hashlib.sha256(whole).hexdigest()
+                at_ += -(-size // 512) * 512
+        except (OSError, ValueError, EOFError, lzma.LZMAError):
+            pass
+        return None
+
     def number(self, name, field, n):
         """The number of an owner or group NAME, by the source's other files."""
         if name.isdigit():
@@ -490,6 +536,15 @@ class Files:
             # What the kernel mounts for itself always has one.
             if not restored and not theirs and p in self.disks and (self.disk_label is False or self.disk_label is None and self.earlier):
                 return "the disk that was mounted there while Mondo ran has no label on its top directory, so Mondo's list has none", sides
+            return None
+        if kind == "holes gained" and self.star and a["size"] == b["size"] and not a["hole_blocks"] and a["blocks"] * 512 >= a["size"]:
+            # Room that was set aside and not written yet, as journald does.  The kernel tells
+            # star that there is a hole, and fsmeta.py that there is none.
+            # The contents must be the set's: the source may have written to the file since.
+            length, holes, digest = self.star_holes(p) or (None, None, None)
+            if length == b["size"] and holes and holes == b["hole_blocks"] * self.fsmeta.HOLE_BLOCK and digest == b["sha256"]:
+                return "room set aside on the source and not written yet, which star saves as a hole", \
+                    f"source {a['hole_blocks']} blocks of holes; archive {holes // self.fsmeta.HOLE_BLOCK}; restored {b['hole_blocks']}"
             return None
         if kind not in ("mode", "owner", "acl") or a["type"] != "file" or p not in self.changed:
             return None
@@ -552,6 +607,39 @@ class Files:
             return self.kernels.get("dev/mqueue") == "mqueue" and b["type"] == "file" and b["size"] == 80
         name = p[len(RPC) + 1:]
         return p.startswith(RPC + "/") and self.kernels.get(RPC) == "rpc_pipefs" and b["type"] == RPC_HAS.get(name) and not b.get("size")
+
+    def node(self, kind, p):
+        """Whether P is one of four entries of /dev that a maker's image has a stand-in for,
+        below devtmpfs, and was restored as the running system had it."""
+        a, b = self.a[p], self.b[p]
+        if kind == "type":
+            return p == "dev/null" and (a["type"], a.get("size")) == ("file", 0) and (b["type"], b.get("rdev")) == ("chardev", [1, 3])
+        n = {"dev/stdin": 0, "dev/stdout": 1, "dev/stderr": 2}.get(p)
+        return kind == "symlink target" and n is not None and (a["target"], b["target"]) == (f"fd/{n}", f"/proc/self/fd/{n}")
+
+    def member(self, p):
+        """The bytes of the file P in its set, if that has just the one, stored as it is; or None."""
+        archive = self.archive(p)
+        for inside in ("/" + p, p) if archive else ():
+            name = re.sub(r"([\\*?\[\]])", r"\\\1", inside)
+            rows = subprocess.run(["bsdtar", "-tvf", archive, name], capture_output=True, text=True, errors="replace").stdout.splitlines()
+            if rows:
+                got = subprocess.run(["bsdtar", "-xOf", archive, name], capture_output=True)
+                return got.stdout if len(rows) == 1 and rows[0][0] == "-" and not got.returncode else None
+        return None
+
+    def blkid(self, p):
+        """Whether P is the cache of libblkid, or the one before, that the running system had in
+        its own /dev: the source's blkid.conf puts it there, and what came back is what the set has."""
+        b, conf = self.b[p], "etc/blkid.conf"
+        if p not in (BLKID, BLKID + ".old") or self.kernels.get("dev") != "devtmpfs" or (b["type"], b["mode"], b["uid"], b["gid"]) != ("file", 0o644, 0, 0):
+            return False
+        text, says = self.member(p), self.member(conf)
+        if not text or not says or {self.a.get(conf, {}).get("sha256"), self.b.get(conf, {}).get("sha256")} != {hashlib.sha256(says).hexdigest()}:
+            return False
+        lines = [x for x in text.decode(errors="replace").split("\n") if x]
+        return bool(lines) and bool(re.search(rb"^CACHE_FILE=/" + re.escape(BLKID.encode()) + rb"$", says, re.M)) and hashlib.sha256(text).hexdigest() == b["sha256"] and all(
+            re.fullmatch(r'<device DEVNO="0x[0-9a-f]+" TIME="[0-9.]+"( [A-Z_]+="[^"<>]*")*>/dev/[^<>]+</device>', x) for x in lines)
 
     def label(self, p, side):
         """The SELinux label of P on that side, as text."""
@@ -648,11 +736,13 @@ class Files:
                 return "below a place where something else was mounted", f"{UNPACK}, Two more systems"
             if not listed and p not in self.TOPS and (a["mtime"] >= self.start or self.copied(p) or self.named_late(p)):
                 return "made, or named so, after Mondo made its list", f"{UNPACK}, Two more systems"
-            if not listed and a["type"] == "socket":
+            if a["type"] == "socket" and (not listed or p in self.sockets):
                 return "a socket", f"{UNPACK}, star sets"
         elif kind == "extra":
             if self.under(p, ("dev",)) and listed and b["type"] != "file":
                 return "device nodes of the running system, which Mondo backs up", f"{UNPACK}, Results"
+            if listed and self.blkid(p):
+                return "the cache of libblkid in the running system's own /dev, which Mondo backs up", f"{UNPACK}, Two more systems"
             if self.shows(p):
                 return "what the kernel showed in a mount, which Mondo saves as files", f"{UNPACK}, {KERNEL}"
             if listed and self.busy(p) and not self.under(p):
@@ -662,7 +752,7 @@ class Files:
                 # Mondo's list has it, and its directory was changed since, by the ctime.
                 # systemd-tmpfiles sets the time back when it cleans up: seen on zorin18.
                 return "removed on the source after Mondo read it, by what set the time of the directory back, as systemd-tmpfiles does", OPTIONS
-        elif self.under(p, ("dev",)) and kind.split(" ")[0] in ("mode", "mtime", "atime", "owner", "selinux"):
+        elif self.under(p, ("dev",)) and kind.split(" ")[0] in ("mode", "mtime", "atime", "owner", "selinux") or listed and self.node(kind, p):
             return "the node of the running system, not the one below devtmpfs", f"{UNPACK}, Two more systems"
         elif kind.startswith("atime"):
             return "atime, which Mondo doesn't record", f"{UNPACK}, Results"
@@ -717,8 +807,10 @@ def sets(d, testvm):
     """The sets whose headers as_read() will ask for."""
     f = Files(d, testvm)
     diff = f.fsmeta.differences(f.a, f.b)
-    print(*sorted({f.one_set(p) for kind in ("mode", "owner", "acl") for p in diff.get(kind, ())
-                   if p in f.changed and f.a[p]["type"] == "file" and f.one_set(p) is not None and not f.archive(p) and not (f.why(kind, p) or (0, 0))[1]}))
+    # (And the set of the one kind of file that a rule reads the contents of.)
+    caches = [p for p in diff.get("extra", ()) if p in (BLKID, BLKID + ".old")]
+    print(*sorted({f.one_set(x) for p in caches for x in (p, "etc/blkid.conf") if f.one_set(x) is not None and not f.archive(x)} | {f.one_set(p) for kind in ("mode", "owner", "acl", "holes gained") for p in diff.get(kind, ())
+                   if (f.star if kind == "holes gained" else p in f.changed) and f.a[p]["type"] == "file" and f.one_set(p) is not None and not f.archive(p) and not (f.why(kind, p) or (0, 0))[1]}))
     return 0
 
 
@@ -1370,7 +1462,12 @@ def dumps(d, testvm, f, out):
 # the document that names it.  All else that it says is COMPARE.
 SAYS = [
     (r"part of a name with a newline in it, which Mondo can't back up", lambda f, p, m: f.half(p), OPTIONS),
+    # (Of a socket these aren't right: it was neither.  bko-mondo said it of one until 2026-12-27,
+    # and had a second line for it, about its attributes.)
     (r"it is listed, and isn't in the set: gone or unreadable at the time", lambda f, p, m: f.half(p) or f.gone(p), OPTIONS),
+    (r"it is listed, and isn't in the set: it was gone or unreadable when Mondo came to it, or it is a socket, which star can't store",
+     lambda f, p, m: f.star and p not in f.sockets and (f.half(p) or f.gone(p)), OPTIONS),
+    (r"it is a socket, which star can't store\.  The program that uses it normally makes a new one when it starts", lambda f, p, m: f.refused(p), f"{UNPACK}, star sets"),
     # (Of a mounted snap's file the source's record has nothing: a snap is one file there.)
     (r"a hard link: \d+ of its (\d+) names are together in the backup, the others are separate files or weren't backed up",
      lambda f, p, m: len(f.a.get(p, {}).get("links") or ()) == int(m[1]) or p not in f.a and any(p.startswith(x + "/") for x in f.snaps), f"{UNPACK}, Hard links"),
@@ -1380,6 +1477,8 @@ SAYS = [
     (r"it has a swap signature, so it was written without holes", lambda f, p, m: p in f.swaps, f"{UNPACK}, Holes"),
     (r"security\.selinux: Not supported \(os error 95\)", lambda f, p, m: f.on_fat(p), f"{UNPACK}, FAT"),
     (r"a device that was gone when Mondo came to it", lambda f, p, m: p.startswith("dev/") and p not in f.b, f"{UNPACK}, Results"),
+    (r"a device that was gone when Mondo came to it, or a socket, which star can't store",
+     lambda f, p, m: f.star and p.startswith("dev/") and p not in f.b and p not in f.sockets, f"{UNPACK}, Results"),
     (r"the set is whole; the \d+ bytes after its end aren't part of it and weren't used .*", lambda f, p, m: f.star, f"{UNPACK}, Sets that star wrote twice"),
     (r"the backup has no checksum for .*: damage there can't be seen", lambda f, p, m: True, f"{UNPACK}, Damage"),
 ]
@@ -1513,7 +1612,7 @@ def said(d, f, guest, earlier, out):
     items, bad = check["incomplete"], []
     for i in items["items"]:
         p = i["path"].lstrip("/")
-        if i["code"] == "newline_name" and f.half(p) or i["code"] == "not_in_set" and (f.half(p) or f.gone(p)):
+        if i["code"] == "newline_name" and f.half(p) or i["code"] == "not_in_set" and (f.half(p) or f.gone(p) or f.refused(p)):
             out.append(("named", "check", 1, f"{i['code']} [{OPTIONS}]", f"{i['path']}: {i['text'][:200]}"))
         else:
             bad.append(i)

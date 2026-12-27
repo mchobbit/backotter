@@ -1228,6 +1228,106 @@ None of these changes what a record says, but for `mr-parted2fdisk`: the real
 one can print another table.  One cell of stage 2 also runs the original and
 keeps both texts.
 
+### Older systems and Mondo 3.3
+
+Nobody has a real backup of Debian 11, Rocky
+Linux 9 or openSUSE Leap 15.6 here, nor one by Mondo 3.3.  `testvm/mondo/old.sh NAME PORT`
+makes them, the whole system each, and holds what `bko-mondo unpack --target` writes
+against the source.  There is no restored machine, so this proves the reading and nothing
+of a layout.
+
+| NAME | From | Mondo | Options | |
+|---|---|---|---|---|
+| `debian11` | the maker's cloud image | 3.2.2 | | afio, bzip2 |
+| `rocky9` | the same, the one with LVM | 3.2.2 | `-R -G -3` | star, gzip |
+| `leap15.6` | the same | 3.2.2 | `-Y -3` | afio, lzma |
+| `debian13-sv` | the disk that `cell.sh debian13-sv made` leaves | 3.3 | `-Y -3` | afio, xz |
+
+- **The images** are in `testvm/mondo/clouds.tsv`, with the maker's checksum list.
+  `cloud-fetch.sh NAME DIR` downloads one, from the hosts in the table only; its SHA-256
+  then goes into the table, and `old.sh` takes no image without that.  The machine gets a
+  key made for the run, and no password.  It is never published.
+- **Debian 11's packages**: seen on 2026-12-27, security.debian.org still lists the security
+  updates of bullseye, but seven of the files that the guest needs are gone there (404).
+  Debian's archive has them, so `old.sh` takes these lists and files from there.  The rest of
+  bullseye still comes from deb.debian.org, and from the archive once that has no lists either.
+  Signatures are always checked.  The lists' date is not, for the lines of the archive alone.
+  Tried with apt on another machine: all 111 files that the packages then asked for are there,
+  and without Debian's key apt refuses the list.
+- **What is compared**: `unpacked.py`, by the reasons of `judge.py`, but none that has to do
+  with a layout or with bko-holt's boot stage.  A subvolume that no mount of the source's
+  fstab shows is in neither tree: `comparison.txt` has a line `known gap` for each, with the
+  number of its files, and says whether the log on the medium lists it.  The result says
+  how many there are: with `debian13-sv` two are right, `@old` and `@byhand`.
+- **`rocky9`, the first run** (2026-12-27): every regular file that the system hadn't written
+  to since came back with the source's contents.  What else differed, and why:
+  - a socket, which star doesn't store; and room that journald had set aside, which star saves
+    as a hole (mondo-unpack.md, "star sets" and "Holes").  `judge.py` reads star's own word
+    in the log.  Of the hole it reads the map and the data in the set: the length, the bytes
+    of holes and the SHA-256 of the file that they make must be those of the restored one;
+  - the ESP a second time, at `/efi` (mondo-unpack.md, "The ESP twice").  `unpacked.py` allows
+    it only if the log has both mounts, and if each file is as at `/boot/efi`;
+  - the stand-ins of the maker's image in `/dev` (mondo-unpack.md, "Two more systems");
+  - the modes on the FAT at `/boot/efi`: the test's own fault.  `rescuer.sh` mounted it without
+    the `umask=0077` of the source's fstab, so the record had 0755 where Mondo saw 0700.  It
+    goes by fstab now; the records of that run still have it.
+
+  **A source's record made before that change (cbe8eafaa, 2026-12-27) can't be used again**
+  if the machine's fstab gives its FAT a `umask`, `fmask`, `dmask`, `uid` or `gid`.  The
+  restored disk is always recorded anew, so its FAT would have 0700 where the old record has
+  0755, and each path there would be a false `COMPARE`.  `cell.sh GUEST restore` keeps the old
+  `src-meta.json.gz`, and `stick.sh --src` takes the one it is given.  Make the record of the
+  source again first, with today's `rescuer.sh`, or the whole backup if its disk is gone.
+  Known to be such: `debian13-4kn`, `elementary8` and `kali` of stage 2, and `fedora44-uefi`
+  of stage 3.  Two old records, one of each side, still fit each other.
+
+  Two lines of that run's own report stay `COMPARE`: it is from before `bko-mondo` was mended
+  (2026-12-27), and calls the socket "gone or unreadable".  `unpacked-test.py DIR` plants
+  faults in the records of that run, and of `leap15.6`.  With the plants for all this
+  `judge-test.py` has 381 tests on stage 2 (SUB is `judged-a7a36efe`: the cells themselves
+  have older reports) and 81 on stage 3 (`judged-final`), none wrong.
+- **`leap15.6`, the first run** (2026-12-27): every difference has its reason.  New is
+  libblkid's cache in `/dev`; the stand-ins of the maker's image are there too, as on `rocky9`
+  (mondo-unpack.md, "Two more systems").  `unpacked.py sets` asks for the set with the cache and
+  with `blkid.conf`, since `compare` reads both files in it.
+- **A layout** that is refused, with a code and status 3, is no failure.  With any other
+  end but 0 and 4, `layout-result` and the result say `FAILED`.
+- **A backup that never ends**: Mondo asks some questions without end, and its log fills the
+  RAM disk.  Above `ROOM` the run stops it; `log/tails` has the ends of its logs.
+- **Mondo 3.3** is the development snapshot of 2026-03-07.  As it is, it makes no backup on
+  any machine: `src33.sh` says what is changed for that, in five places, and `recipe.sh`
+  works around two more faults (`MONDO=3.3`).  None changes a record.  Tried on 2026-12-27
+  with a small backup (`-I`) on an ARM machine, in namespaces of its own and with stand-ins
+  for disks, mounts and btrfs: Mondo finished, and `bko-mondo check` found no damage.
+  That backup had few sets.  The first whole system, `debian13-sv` with 117 sets, had all of
+  them saved, and then Mondo waited without end: the counters that its threads share lie
+  among the bits that say which set is ready, and set 32 changes the count of threads that
+  run.  That is the fifth change.  Tried the same day, on an ARM machine, with a stand-in for
+  Mindi and sets of 1 MiB instead of 16, so that little data makes many: without the change,
+  31 sets finished and 46 never did; with it, 101 sets (a BIOS machine) and 201 (UEFI)
+  finished, with big files, the ISO and the clean-up.  A whole system on the farm is still
+  to be run with it.
+
+What 3.3's media have that 3.2.2's haven't (source, `mindi` 1473 to 1530 and 2417 to 2455;
+all but `mbr.bin` seen in that small backup).  bko-mondo reads none of it today:
+
+- the log on the medium has the whole of `btrfs subvolume list -a /`, below "btrfs
+  subvolumes layout is:": every subvolume with its number and its parent, those too that
+  nothing mounts.  With 3.2.2 such a one is lost without a word of it in the records;
+- `tmp/create-btrfs-subvol`, `tmp/mount-btrfs-subvol` and `tmp/umount-btrfs-subvol` in
+  `all.tar.gz`: scripts.  They are right only where a single subvolume lies directly in
+  the top of the btrfs, as openSUSE's `@`; with Debian's `@rootfs` and `@home` the names
+  run into one another.  The list in the log is the better source;
+- both only if fstab has `subvol=` as the *first* option.  `old.sh` puts it there;
+- `tmp/mbr.bin` and `tmp/gptmbr.bin`, syslinux's, if the machine has them: nothing of the
+  machine's own.
+
+Other differences: `-Y` makes `.xz`, not lzma, though the record is still `use-lzma`; with
+`-z` there is no list of ACLs, for the program is looked up by a wrong name, but the lists
+of attributes have the ACLs in them; `mountlist.txt` has one line for a btrfs that fstab
+mounts several times, where 3.2.2 has several that run on.  bko-mondo read the first two in
+the small backup.
+
 ### Judging a guess
 
 The comparison is one program for all tiers.  It walks the layout and the

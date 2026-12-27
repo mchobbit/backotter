@@ -5,6 +5,7 @@
 //! what FreeBSD 15.1's said in the lab (2026-12-27).
 
 use super::*;
+use crate::fsstat::Mounted;
 use crate::parttable::build::{GptSpec, mbr_entry, write_gpt};
 use crate::source::close as close_doc;
 use crate::testutil::Tree;
@@ -62,8 +63,8 @@ struct Model {
     pools: Vec<(&'static str, &'static str)>,
     wants_force: bool,
     bootfs: &'static str,
-    /// (source, target, type).
-    mounts: RefCell<Vec<(String, String, String)>>,
+    /// (source, target, type, which mount it is).
+    mounts: RefCell<Vec<(String, String, String, u64)>>,
     imported: RefCell<Vec<(String, String)>>,
     calls: RefCell<Vec<String>>,
     lock_held: bool,
@@ -91,8 +92,8 @@ impl Model {
             return out_err(1, &format!("mount: {target}: No such file or directory"));
         }
         // What was there is hidden until the unmount.
-        let n = self.mounts.borrow().len();
-        std::fs::rename(&at, self.p(&format!("/hidden{n}"))).unwrap();
+        let id = self.calls.borrow().len();
+        std::fs::rename(&at, self.p(&format!("/hidden{id}"))).unwrap();
         std::fs::create_dir(&at).unwrap();
         for (path, text) in files {
             let f = at.join(path.trim_start_matches('/'));
@@ -106,9 +107,31 @@ impl Model {
                 std::fs::write(f, text).unwrap();
             }
         }
-        let rec = (source.to_string(), target.to_string(), ty.to_string());
-        self.mounts.borrow_mut().push(rec);
+        self.over(source, target, ty);
         Out::text("")
+    }
+
+    /// SOURCE is in the mount table at TARGET, on top of what is there.
+    fn over(&self, source: &str, target: &str, ty: &str) {
+        let id = self.calls.borrow().len() as u64;
+        self.mounts
+            .borrow_mut()
+            .push((source.into(), target.into(), ty.into(), id));
+    }
+
+    /// The kernel's mount table, taken apart as the real one.
+    fn table(&self) -> Result<Vec<Mounted>, String> {
+        let own = [
+            ("/dev/ufs/BACKOTTER-bcb1496d", "/", "ufs", 1),
+            ("devfs", "/dev", "devfs", 2),
+        ];
+        let more = self.mounts.borrow();
+        let more = more
+            .iter()
+            .map(|(s, t, ty, id)| (&s[..], &t[..], &ty[..], *id));
+        crate::fsstat::parse(&crate::fsstat::raw(
+            &own.into_iter().chain(more).collect::<Vec<_>>(),
+        ))
     }
 
     fn umount(&self, target: &str) -> Out {
@@ -118,20 +141,29 @@ impl Model {
                 &format!("umount: unmount of {target} failed: Device busy"),
             );
         }
-        let last = self.mounts.borrow().last().cloned();
-        match last {
-            Some((_, t, _)) if t == target => {
-                self.mounts.borrow_mut().pop();
-                let n = self.mounts.borrow().len();
-                std::fs::remove_dir_all(self.p(target)).unwrap();
-                std::fs::rename(self.p(&format!("/hidden{n}")), self.p(target)).unwrap();
-                Out::text("")
-            }
-            _ => out_err(
+        // The last one there, when nothing is mounted in it.
+        let mut all = self.mounts.borrow_mut();
+        let Some(n) = all.iter().rposition(|m| m.1 == target) else {
+            return out_err(
                 1,
-                &format!("umount: {target}: not the last file system mounted"),
-            ),
+                &format!("umount: {target}: not a file system root directory"),
+            );
+        };
+        if all[n + 1..]
+            .iter()
+            .any(|m| m.1.starts_with(&format!("{target}/")))
+        {
+            return out_err(
+                1,
+                &format!("umount: unmount of {target} failed: Device busy"),
+            );
         }
+        let hidden = self.p(&format!("/hidden{}", all.remove(n).3));
+        if hidden.exists() {
+            std::fs::remove_dir_all(self.p(target)).unwrap();
+            std::fs::rename(hidden, self.p(target)).unwrap();
+        }
+        Out::text("")
     }
 
     fn conftxt(&self) -> String {
@@ -206,16 +238,22 @@ impl Model {
             ["swapctl", "-l"] => Out::text("Device:       512-blocks      Used:\n"),
             ["mount", "-p"] => {
                 let mut t = "/dev/ufs/BACKOTTER-bcb1496d\t/\t\t\tufs\tro\t\t1 1\ndevfs\t\t\t/dev\t\t\tdevfs\trw\t\t0 0\n".to_string();
-                for (s, at, ty) in self.mounts.borrow().iter() {
+                for (s, at, ty, _) in self.mounts.borrow().iter() {
+                    // (FreeBSD's own way with an accent.)
+                    let at = at.replace(|c: char| !c.is_ascii(), "\u{fffd}");
                     t += &format!("{s}\t{at}\t{ty}\tro,noatime\t0 0\n");
                 }
-                Out::text(&t)
+                let fits = crate::fsstat::agreed(|| Some(t.clone()), || self.table());
+                fits.map_or_else(|| out_err(1, "no fit"), |t| Out::text(&t))
             }
             ["mount", "-t", ty, "-o", o, source, target] => {
                 assert!(o.split(',').any(|x| x == "ro"), "{line}");
                 self.mount(source, target, ty)
             }
             ["umount", target] => self.umount(target),
+            ["bectl", "-r", _, "list", "-H"] => {
+                Out::text("default\tR\t-\t561M\t2026-11-02 06:30\n")
+            }
             ["zfs", "mount", ds] => {
                 let mp = self.datasets.iter().find(|d| d.0 == *ds).map(|d| d.2);
                 let at = mp.unwrap().trim_end_matches('/');
@@ -281,6 +319,9 @@ impl Host for Model {
     }
     fn mounted(&self, target: &str) -> Result<bool, String> {
         Ok(self.mounts.borrow().iter().any(|m| m.1 == target))
+    }
+    fn mount_table(&self) -> Result<Vec<Mounted>, String> {
+        self.table()
     }
     fn stopped(&self) -> Option<&'static str> {
         let at = self.stop_at?;
@@ -393,6 +434,20 @@ fn ufs(clean: bool) -> Vec<u8> {
     img
 }
 
+/// One half of a mirror, vtbd0p3, whose other half was vtbd1p3.
+fn half(pool: &str, id: u64) -> Vec<u8> {
+    let leaf = |i: u8, guid: u64| {
+        format!(r#"{{"type": "disk", "id": {i}, "guid": {guid}, "path": "/dev/vtbd{i}p3"}}"#)
+    };
+    let cfg = crate::json::parse(&format!(
+        r#"{{"version": 5000, "name": "{pool}", "state": 0, "txg": 469, "pool_guid": {id}, "top_guid": 76, "guid": 77, "vdev_children": 1, "vdev_tree": {{"type": "mirror", "id": 0, "guid": 76, "ashift": 12, "children": [{}, {}]}}}}"#,
+        leaf(0, 77),
+        leaf(1, 13_835_058_055_282_163_712)
+    ))
+    .unwrap();
+    crate::probe::zfs::pack::vdev(2 << 20, &cfg)
+}
+
 /// A pool's only device, GUID its own.
 fn vdev(pool: &str, id: u64, guid: u64, state: u64) -> Vec<u8> {
     let cfg = crate::json::parse(&format!(
@@ -488,6 +543,7 @@ impl Pc {
                 "swapctl -l",
                 "mount -p",
                 "umount /",
+                "bectl -r zroot/ROOT list -H",
                 "zfs list ",
                 "zfs mount ",
                 "zpool list ",
@@ -766,16 +822,30 @@ fn what_is_not_saved_is_named() {
 /// A mirror without one of its disks is read as it is, and marked.
 #[test]
 fn a_degraded_pool_is_opened_with_a_warning() {
-    let mut m = zfs_pc();
-    m.scan = SCAN_DEGRADED.into();
-    m.answers
-        .insert("zpool status -P zroot".into(), Out::text(STATUS_DEGRADED));
-    m.answers
-        .insert("zpool list -H -o health".into(), Out::text("DEGRADED\n"));
+    let pc = |fstab: &str| {
+        let mut m = zfs_pc();
+        m.scan = SCAN_DEGRADED.into();
+        m.answers
+            .insert("zpool status -P zroot".into(), Out::text(STATUS_DEGRADED));
+        m.answers
+            .insert("zpool list -H -o health".into(), Out::text("DEGRADED\n"));
+        put(&mut m.disks[0].image, 2048, &half("zroot", POOL_ID));
+        m.content.get_mut("zroot/ROOT/default").unwrap()[2].1 = fstab.into();
+        Pc::new(m)
+    };
     // (The swap of the disk that isn't here: the PC starts without it.)
-    m.content.get_mut("zroot/ROOT/default").unwrap()[2].1 =
-        "/dev/vtbd0p2 none swap sw 0 0\n/dev/vtbd1p2 none swap sw 0 0\n".into();
-    let doc = Pc::new(m).opened();
+    let swap = "/dev/vtbd0p2 none swap sw 0 0\n/dev/vtbd1p2 none swap sw 0 0\n";
+    let doc = pc(swap).opened();
+    let notes = doc.arr_at(&["notes"]);
+    let note = notes[1].as_str().unwrap();
+    assert!(
+        notes.len() == 2 && note.contains("/dev/vtbd1p2 (swap) has no device in the dump"),
+        "{note}"
+    );
+    // Swap that the missing disk doesn't explain.
+    for spec in ["/dev/vtbd7p2", "/dev/gpt/swap9"] {
+        pc(&format!("{swap}{spec} none swap sw 0 0\n")).refused(spec, "fstab_unsure", spec);
+    }
     let d = &doc.arr_at(&["degraded"])[0];
     assert_eq!(
         (d.get_str("kind"), d.get_str("name"), d.get_str("health")),
@@ -1135,9 +1205,9 @@ fn fstab_lines_that_cannot_be_opened_are_refused() {
             "a folder that isn't there",
         ),
         (
-            "/dev/vtbd0p1 /my\\040disk msdosfs rw 2 2",
+            "/dev/vtbd0p1 /my\\011disk msdosfs rw 2 2",
             "target_unsafe",
-            "a space",
+            "can't be shown",
         ),
         ("/dev/da0p1 none swap sw 0 0", "fstab_unsure", "/dev/da0p1"),
     ] {
@@ -1493,4 +1563,189 @@ fn the_pools_of_a_zpool_cache() {
     assert_eq!(disks::cached_pools(&b), ["zroot", "data"]);
     assert!(disks::cached_pools(&b[..20]).is_empty());
     assert!(disks::cached_pools(b"").is_empty());
+}
+
+/// The loader's other files count too, and those of a /boot of its own.
+#[test]
+fn the_loader_starts_another_system() {
+    let from = |d: &str| format!("vfs.root.mountfrom=\"{d}\"\n");
+    let zfs = |files: &[(&str, String)]| {
+        let mut m = zfs_pc();
+        let root = m.content.get_mut("zroot/ROOT/default").unwrap();
+        root.extend(files.iter().map(|(p, t)| ((*p).to_string(), t.clone())));
+        Pc::new(m)
+    };
+    let (x, y) = ("/boot/loader.conf.d/x.conf", "/boot/loader.conf.d/y.conf");
+    let old = "zfs:zroot/ROOT/old";
+    zfs(&[(x, from(old))]).refused("loader.conf.d", "root_elsewhere", old);
+    zfs(&[("/boot/loader.conf.local", from(old))]).refused("local", "root_elsewhere", old);
+    let own = "zfs:zroot/ROOT/default";
+    zfs(&[(x, from(own)), (y, from(old))]).refused("two files", "root_elsewhere", "no fixed order");
+    zfs(&[(x, from(own))]).opened();
+
+    // /boot on the first partition, which hides the /boot of the root.
+    let mut m = ufs_pc();
+    m.content.insert(
+        "/dev/vtbd0p3".into(),
+        system(&format!("{UFS_FSTAB}/dev/vtbd0p1 /boot msdosfs rw 2 2\n")),
+    );
+    let boot = files(&[("/loader.conf", "vfs.root.mountfrom=\"ufs:/dev/vtbd0p4\"\n")]);
+    m.content.insert("/dev/vtbd0p1".into(), boot);
+    Pc::new(m).refused("a /boot of its own", "root_elsewhere", "ufs:/dev/vtbd0p4");
+}
+
+/// A boot environment that starts once is named; the usual one is opened.
+#[test]
+fn a_boot_environment_for_one_start_is_named() {
+    let with = |list: Out| {
+        let mut m = zfs_pc();
+        m.answers.insert("bectl -r zroot/ROOT list -H".into(), list);
+        let doc = Pc::new(m).opened();
+        assert_eq!(doc.str_at(&["root", "dataset"]), Some("zroot/ROOT/default"));
+        let notes = doc.arr_at(&["notes"]);
+        assert_eq!(notes.len(), 1);
+        notes[0].as_str().unwrap().to_string()
+    };
+    let t = "default\tR\t-\t561M\t2026-11-02 06:30\nnew\tT\t-\t8K\t2026-12-27 22:44\n";
+    let note = with(Out::text(t));
+    assert!(
+        note.starts_with("WARNING: this PC is set to start the boot environment new the next time"),
+        "{note}"
+    );
+    let note = with(out_err(1, "libbe_init failed."));
+    assert!(note.contains("can't be told: exit 1: libbe_init"), "{note}");
+}
+
+/// The kernel took the other half of a mirror from a USB disk.
+#[test]
+fn a_pool_that_took_a_usb_disk_is_refused() {
+    let status = "  pool: zroot\n state: ONLINE\nconfig:\n\n\tNAME                            STATE     READ WRITE CKSUM\n\tzroot                           ONLINE       0     0     0\n\t  mirror-0                      ONLINE       0     0     0\n\t    /dev/vtbd0p3                ONLINE       0     0     0\n\t    /dev/diskid/DISK-BKOUSB2p3  ONLINE       0     0     0\n\nerrors: No known data errors\n";
+    let mut m = zfs_pc();
+    let mut usb = disk("da1", vec![0; 1 << 20]);
+    usb.at = "umass-sim1";
+    m.disks.push(usb);
+    m.geom = "1 LABEL diskid/DISK-BKOUSB2 1048576 512 i 0 o 0\n2 PART diskid/DISK-BKOUSB2p3 1 512 i 3 o 1 ty freebsd-zfs xs GPT xt x\n".into();
+    m.answers
+        .insert("zpool status -P zroot".into(), Out::text(status));
+    Pc::new(m).refused(
+        "a half on USB",
+        "not_internal",
+        "/dev/diskid/DISK-BKOUSB2p3, which is on /dev/da1, a USB disk or a memory card",
+    );
+    // A stripe: ZFS can't open it with the internal disk alone.
+    let mut m = zfs_pc();
+    let mut usb = disk("da1", gpt(3, &[(ZFS, 40, 4000)]));
+    put(&mut usb.image, 40, &vdev("zroot", POOL_ID, 88, 0));
+    usb.at = "umass-sim1";
+    m.disks.push(usb);
+    m.scan = SCAN.replace("ONLINE", "UNAVAIL");
+    Pc::new(m).refused("a stripe with USB", "not_internal", "/dev/da1");
+}
+
+/// Mount points and datasets with a space or an accent.
+#[test]
+fn names_with_a_space_or_an_accent() {
+    let mut m = zfs_pc();
+    m.datasets
+        .push(("zroot/My Files", "on", "/Bücher é", "off", "off"));
+    m.content
+        .insert("zroot/My Files".into(), files(&[("/f", "x")]));
+    let root = m.content.get_mut("zroot/ROOT/default").unwrap();
+    root.push(("/Bücher é/".into(), String::new()));
+    let pc = Pc::new(m);
+    let doc = pc.opened();
+    assert!(mounts_of(&doc).contains(&"/Bücher é zroot/My Files".to_string()));
+    assert_eq!(pc.close().0, 0);
+    pc.all_closed();
+
+    let ufs = |line: &str| {
+        let mut m = ufs_pc();
+        let mut root = system(&format!("{UFS_FSTAB}{line}\n"));
+        root.push(("/My Disk/".into(), String::new()));
+        m.content.insert("/dev/vtbd0p3".into(), root);
+        m.content.insert("/dev/vtbd0p1".into(), Files::new());
+        Pc::new(m)
+    };
+    let pc = ufs("/dev/vtbd0p1 /My\\040Disk msdosfs rw 2 2");
+    assert_eq!(mounts_of(&pc.opened())[1], "/My Disk /dev/vtbd0p1");
+    assert_eq!(pc.close().0, 0);
+    pc.all_closed();
+    // (vis(3) has other ways to write one.)
+    ufs("/dev/vtbd0p1 /My\\sDisk msdosfs rw 2 2").refused("\\s", "fstab_unsure", "/My\\sDisk");
+}
+
+/// A close undoes its own mount and no other's.
+#[test]
+fn a_mount_of_somebody_else_is_left_alone() {
+    let home = format!("{ALT}/home");
+    let pc = Pc::new(zfs_pc());
+    pc.opened();
+    // Over ours: ours can't be undone, and it says why.
+    pc.m.calls.borrow_mut().push("a person's mount".into());
+    pc.m.over("/tmp/x", &home, "nullfs");
+    let (rc, doc) = pc.close();
+    assert_eq!(rc, 1);
+    let problems = doc.arr_at(&["close_problems"]);
+    let why = problems[0].get_str("why").unwrap();
+    assert!(why.contains("/tmp/x was mounted over it there"), "{why}");
+    assert!(pc.m.mounts.borrow().iter().any(|m| m.0 == "zroot/home"));
+    assert!(pc.m.lexists(STATE));
+    assert!(
+        !pc.m
+            .calls
+            .borrow()
+            .iter()
+            .any(|c| c.starts_with("zpool export"))
+    );
+    pc.m.umount(&home);
+    assert_eq!(pc.close().0, 0);
+    pc.all_closed();
+
+    // In the place of ours, which somebody unmounted: not ours to undo.
+    let pc = Pc::new(ufs_pc());
+    pc.opened();
+    pc.m.umount(ALT);
+    pc.m.calls.borrow_mut().push("a person's mount".into());
+    pc.m.over("/dev/vtbd0p3", ALT, "ufs");
+    let (rc, _) = pc.close();
+    assert_eq!((rc, pc.m.mounts.borrow().len()), (0, 1));
+}
+
+/// `zpool export` would unmount what a person mounted elsewhere.
+#[test]
+fn a_dataset_mounted_by_hand_stops_the_export() {
+    for (source, ty) in [("zroot/spare", "zfs"), ("/dev/zvol/zroot/vm", "ufs")] {
+        let pc = Pc::new(zfs_pc());
+        pc.opened();
+        pc.m.over(source, "/tmp/mine", ty);
+        pc.m.mounts.borrow_mut().rotate_right(1);
+        let (rc, doc) = pc.close();
+        assert_eq!((rc, doc.arr_at(&["left"]).len()), (1, 1));
+        let why = doc.arr_at(&["close_problems"])[0].get_str("why").unwrap();
+        assert!(why.contains(&format!("{source} at /tmp/mine")), "{why}");
+        assert!(
+            !pc.m
+                .calls
+                .borrow()
+                .iter()
+                .any(|c| c.starts_with("zpool export"))
+        );
+        pc.m.umount("/tmp/mine");
+        assert_eq!(pc.close().0, 0);
+        pc.all_closed();
+    }
+}
+
+/// MidnightBSD is refused by its name for as long as `osrel` doesn't have it.
+#[test]
+fn midnightbsd_is_refused_by_name() {
+    if crate::osrel::supported("midnightbsd", "4.1") {
+        return;
+    }
+    let mut m = ufs_pc();
+    let mut f = system(UFS_FSTAB);
+    f[3].1 = "NAME=MidnightBSD\nID=midnightbsd\nVERSION_ID=4.1\nPRETTY_NAME=\"MidnightBSD 4.1\"\n"
+        .into();
+    m.content.insert("/dev/vtbd0p3".into(), f);
+    Pc::new(m).refused("MidnightBSD", "unsupported_system", "MidnightBSD 4.1");
 }

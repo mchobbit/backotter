@@ -9,6 +9,22 @@ const GIB: u64 = 1 << 30;
 const PW: &str = "correct horse";
 const LAYOUT: &str = include_str!("../../../tests/corpus/freebsd15/src.json");
 
+/// rustic-bko 0.12's own words.
+const WRONG: &str = "[INFO] using no config file
+error: `rustic_core` experienced an error related to `credentials handling`.
+
+Message:
+The password that has been entered, seems to be incorrect. No suitable key found for the given password. Please check your password and try again.
+
+For more information, see: https://rustic.cli.rs/docs/errors/C002
+
+
+Some additional details ...
+
+Backtrace:
+disabled backtrace (set 'RUST_BACKTRACE=\"1\"' environment variable to enable)
+";
+
 #[derive(Clone)]
 struct Snap {
     id: String,
@@ -45,6 +61,8 @@ struct Lab {
     log: String,
     open: bool,
     mounted: bool,
+    /// The stick was pulled out.
+    gone: bool,
 }
 
 fn source() -> Value {
@@ -112,6 +130,7 @@ impl Lab {
             log: String::new(),
             open: false,
             mounted: false,
+            gone: false,
         }
     }
 
@@ -323,6 +342,9 @@ impl Pc for Lab {
         self.mounted = false;
         self.call("close_stick")
     }
+    fn stick_gone(&self) -> bool {
+        self.gone
+    }
     fn top(&self) -> PathBuf {
         self.top.root().to_path_buf()
     }
@@ -347,7 +369,7 @@ impl Pc for Lab {
         self.call("read_back")
     }
 
-    fn rustic(&mut self, repo: &Path, args: &[String], _: bool) -> Ran {
+    fn rustic(&mut self, repo: &Path, args: &[String], _: Show) -> Ran {
         const VERBS: [&str; 8] = [
             "init",
             "backup",
@@ -366,7 +388,7 @@ impl Pc for Lab {
             return ran(130, "", "");
         }
         if self.password.as_deref() != Some(PW) {
-            return ran(1, "", "error: password is incorrect");
+            return ran(1, "", WRONG);
         }
         let end = self.ends.iter().find(|(v, _)| *v == verb);
         let end = end.map(|(_, r)| r.clone());
@@ -549,8 +571,11 @@ fn w7_a_menu_is_no_yes() {
 fn w10_every_refusal_comes_before_the_first_write() {
     for call in ["tidy", "look", "open_source", "dump"] {
         let mut l = Lab::new("w10");
-        l.fails.push((call, format!("{call} says no")));
+        l.fails
+            .push((call, format!("{call} says no.  Nothing was written.")));
         l.refused(&[], &format!("{call} says no"));
+        assert!(l.said(&format!("STOPPED: {call} says no.")));
+        assert!(!l.said("no.  Nothing was written"));
         assert_eq!(l.at("ask"), None);
         assert_eq!(l.at("secret"), None);
     }
@@ -565,7 +590,7 @@ fn w11_a_dry_run_makes_every_check_and_writes_nothing() {
     let mut l = Lab::new("w11");
     assert_eq!(l.go(&["--dry-run"]), End::Dry);
     l.nothing_written();
-    assert_eq!(l.at("ask"), None);
+    assert_eq!((l.at("ask"), l.at("secret")), (None, None));
     assert!(l.said("Partition 4 will be added") && l.said("DRY RUN"));
     assert!(l.at("dump").is_some() && l.at("look").is_some());
     let mut l = Lab::second("w11b");
@@ -584,6 +609,18 @@ fn w18_a_wrong_password_stops_before_any_write() {
     let mut l = Lab::second("w18");
     l.secrets = [Some("wrong".into())].into();
     l.refused(&[], "the password doesn't open");
+    assert!(
+        ran(1, "", WRONG)
+            .why()
+            .starts_with("exit 1: The password that has")
+    );
+    let mut l = Lab::second("w18bad");
+    l.ends
+        .push(("snapshots", ran(1, "", "error: index is broken")));
+    l.refused(
+        &[],
+        "can't be opened: rustic-bko: exit 1: error: index is broken",
+    );
     let mut l = Lab::second("w18none");
     l.secrets = [None].into();
     l.refused(&[], "no password was typed");
@@ -680,8 +717,11 @@ fn w5_what_is_never_saved_is_said_before_the_yes_and_stays_a_pass() {
             format!(r#"{{"kind": "{kind}", "name": "zroot", "why": "{why}", "partial": false}}"#);
         s = with(s, "unmounted", &item);
     }
-    l.source = s;
+    // One that every PC has, and that holds nothing, is no news.
+    let empty = r#"{"kind": "dataset", "name": "zroot/usr", "why": "canmount=off: it holds no files", "partial": false}"#;
+    l.source = with(s, "unmounted", empty);
     assert_eq!(l.go(&[]), End::Pass);
+    assert!(!l.said("zroot/usr") && l.log.contains("not mounted: zroot/usr"));
     let yes = l.at("ask Type YES").unwrap();
     for w in [
         "3 snapshots",
@@ -720,7 +760,10 @@ fn n4_w12_a_name_that_fits_nothing_is_refused() {
     let mut l = Lab::new("n4b");
     l.refused(&["--leave-out", "zroot/vm"], "no ZFS volume of that name");
     let mut l = Lab::new("n4c");
-    l.refused(&["--exclude", "/nowhere"], "not one of the folders");
+    l.refused(
+        &["--exclude", "/nowhere"],
+        "not one of the folders that can be left out (the big ones are /data)",
+    );
 }
 
 #[test]
@@ -794,6 +837,7 @@ fn w12_the_systems_own_folders_are_never_left_out() {
     ] {
         assert!(room::may_leave(p, false), "{p}");
     }
+    assert!(!room::may_leave("/.snap", false) && !room::may_leave("/data/.snap", false));
     assert!(room::may_leave("/var/db/mysql", true));
     assert!(!room::may_leave("/var/db/mysql", false));
     assert!(!room::may_leave("/var/db/pkg", true));
@@ -866,6 +910,8 @@ fn w13_when_it_may_not_fit_you_choose() {
                 "no number"
             },
         );
+        // Before a new password is asked for.
+        assert_eq!(l.at("secret"), None);
     }
     let mut l = tight("w13d");
     l.terminal = false;
@@ -898,6 +944,15 @@ fn w13_w6_a_full_stick_fails_and_the_older_backups_stay() {
         l.restorable().unwrap().get_str("snapshot"),
         Some(l.snaps[0].id.as_str())
     );
+}
+
+#[test]
+fn w3_a_pulled_stick_is_named() {
+    let mut l = Lab::second("w3gone");
+    l.ends.push(("backup", ran(1, "", "Device not configured")));
+    l.gone = true;
+    l.failed("the stick isn't there any more");
+    assert!(l.said("Device not configured"));
 }
 
 // ---- the restore, and a pool with a missing disk ------------------------------------
@@ -1051,8 +1106,16 @@ fn the_archivers_words() {
             ("/", "saved without its attributes: no", false),
         ]
     );
-    let f = archive::far(r#"{"message_type":"status","seconds_elapsed":9,"seconds_remaining":600,"percent_done":0.5,"total_bytes":2147483648,"bytes_done":1073741824,"error_count":0}"#).unwrap();
+    let f = archive::far(r#"{"message_type":"status","seconds_elapsed":9,"seconds_remaining":600,"percent_done":0.5,"total_bytes":2147483648,"bytes_done":1073741824,"error_count":0}"#, None).unwrap();
     assert_eq!(f.says(), "  50% (1 GiB of 2 GiB), about 10 minutes left");
+    // A backup on FreeBSD doesn't say how much there is.
+    let l =
+        r#"{"message_type":"status","seconds_elapsed":60,"bytes_done":1073741824,"error_count":0}"#;
+    assert_eq!(archive::far(l, None), None);
+    let f = archive::far(l, Some(4 * GIB)).unwrap();
+    assert_eq!(f.says(), "  25% (1 GiB of 4 GiB), about 3 minutes left");
+    let f = archive::far(l, Some(GIB / 2)).unwrap();
+    assert!(f.says().starts_with("  98% ("), "{}", f.says());
     assert_eq!(archive::time(3), "1 minute");
     assert_eq!(archive::time(3 * 3600), "3 hours");
 }
@@ -1259,4 +1322,9 @@ fn the_command_line() {
     let mut l = Lab::new("wipe");
     l.go(&["--wipe-old-backups"]);
     assert!(l.at("wipe").is_some());
+    // It doesn't say that the older backups are there still.
+    let mut l = Lab::new("wipe2");
+    l.fails.push(("speed", "gone".into()));
+    assert!(matches!(l.go(&["--wipe-old-backups"]), End::Fail(_)));
+    assert!(l.said("Nothing was written to this PC's disks") && !l.said("older backups"));
 }

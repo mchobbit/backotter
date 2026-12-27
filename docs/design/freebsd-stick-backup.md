@@ -341,13 +341,42 @@ Settled or corrected while building it:
   can be.  Read-only it writes nothing on FreeBSD either **[lab]**.
 - **Names**: `/dev/nvd0p4` in the fstab of a PC upgraded from FreeBSD 13 is
   `/dev/nda0p4`, by the stick's own link, and only with one NVMe disk.
-- **Refused for now**: a mount point with a space or an accent, because
-  `mount -p` doesn't list it safely.  One that is a link (`/home` to
-  `/usr/home`) is followed inside the tree.
+- **Names with a space or an accent** (`tank/My Files`) work, for datasets
+  and for fstab's lines (`\040`).  `mount -p` can't show them: it prints a
+  space as it is and an accent as a broken letter **[lab]**.  So bko-holt
+  writes those lines again from the kernel's own table, getfsstat(2)
+  (`holt/src/fsstat.rs`), for the open and for every dump, live ones too.
+  Without such a name the text is used as it is.  A restore of such a
+  dataset and of such a UFS line works and starts **[lab]**; `load close`
+  finds them by `mount`'s words then.  Refused by name: a mount
+  point with a tab, a line break or bytes that aren't UTF-8, and an fstab
+  name written in another of vis(3)'s ways (`\s`), with the advice to
+  write `\040`.
+- **A mount point that is a link** (`/home` to `/usr/home`) is followed
+  inside the tree.
+- **Another root set for the loader** (`vfs.root.mountfrom`) is refused.  It
+  is looked for once everything is mounted, as `/boot` may be a file system
+  of its own, and in every file the loader reads: `loader.conf`, the files of
+  `loader.conf.d`, `loader.conf.local`.
+- **A boot environment for one start only** (`bectl activate -t`): the usual
+  one is opened, and a warning says so before the YES.
+- **A mirror with one half on a USB disk**: the import is told to use the
+  internal disk only, but the kernel finds the other half by its ID, on any
+  disk **[lab]**.  So after the import each device of the pool must be on an
+  internal disk; else it is refused by name: disconnect that disk.  Nothing
+  was written to it: the pool is open read-only.
 - **Swap of a missing disk**: when a pool lacks a disk, fstab may still name
   that disk's swap, or the disk that is left has another number now.  Such a
-  swap line has no device in the dump, with a warning, and doesn't stop it:
-  the PC starts without it too.
+  swap line has no device in the dump, with a warning (in the open's notes
+  too), and doesn't stop it: the PC starts without it too.  Only a line that
+  the missing disk explains: its name is that of the disk in the pool's
+  label, or of a disk here that has another name now, or its label has the
+  same number (`gpt/swap1` beside `gpt/zfs1`).  Any other is refused.
+- **Closing undoes its own mounts only.**  Each is recorded with its source
+  and the kernel's ID of the mount, compared before the unmount and looked
+  for after it.  What a person mounted over one, or from the pool at another
+  place, is named and stops the close: `zpool export` would unmount that too
+  **[lab]**.
 - **Closing after a backup**: `zpool export` right after ZFS's own unmounts can
   say "pool is busy", as ZFS lets go of them a moment later; the next try
   works **[lab]**.  So close unmounts each file system itself, last first, and
@@ -569,7 +598,8 @@ A layout without `snapshot_root`, or a snapshot named `ID:PATH`, restores
 exactly as before.
 
 **The comparison** (for the user, before it goes to `main`).  FreeBSD 15.1 in
-throwaway guests, 2026-12-27.  Backup with `rustic-bko --as-path /`; restore
+throwaway guests, 2026-12-27, all of it run again with the final code that
+night.  Backup with `rustic-bko --as-path /`; restore
 to a blank disk with bko-holt from before the change ("old") and after it
 ("new").
 
@@ -594,6 +624,13 @@ attributes, set times and, on ZFS, a project:
 | All other files (`mtree` with SHA-256, ACLs, attributes) | the same, with a special and a plain `/`, but for load's own log, `zpool.cache` and the UFS journal, which every restore writes anew |
 | Datasets and mounts below `/` (`/var/log` and `/home` with 0711, group, ACL, `nodump`, attribute) | already came back before, and still do.  `/var/log` gets a new mtime from load's log, as before |
 
+The new restore of the special `/` was also run on FreeBSD 14.5 (ZFS) and
+MidnightBSD 4.1 (UFS; bko-holt from this branch merged with
+`os/midnightbsd`): `/` as the source after the restore, Try again, Start again
+and the boot, and all other files the same.  Before each Try again some files
+of `/`, two of them hard links, were deleted: they came back as the source had
+them.
+
 A booted system may write in `/` itself and so move its mtime.  With a plain
 `/` it did, on UFS and ZFS, after the old and the new restore; `schg` prevents
 it.
@@ -611,10 +648,10 @@ it.
   and the restore warns of it again.
 
 **Not tested in a guest:** a restore onto the other kind of file system, a
-refused call and an unreadable item (unit tests with a simulated file system
-only); `uchg` (`schg` was used); FreeBSD 14, GhostBSD and HardenedBSD (unit
-tests of the restore plan cover FreeBSD 14 and GhostBSD); bko-rescue's own
-Try again and Start again (the same `load` stages were run by hand).
+refused call and most unreadable items (unit tests with a simulated file
+system only; an ACL hidden by the mount was tried in a guest); `uchg` (`schg`
+was used); GhostBSD, HardenedBSD and MidnightBSD on ZFS; arm64; bko-rescue's
+own Try again and Start again (the same `load` stages were run by hand).
 
 ## 5. Which systems count
 
@@ -665,8 +702,9 @@ can leave folders out, as on Linux, or use a larger stick.
 **Time.**  The user's stick wrote 4.4 MB/s on 2026-12-27.  At that speed
 10 GB takes about 40 minutes and 100 GB over 6 hours.  So:
 
-- the program times the first 64 MB it writes and shows an estimate, updated
-  as it goes;
+- after the `YES` the program writes a 64 MiB test file, times it, deletes it,
+  and says how long the most it may have to write takes; how far it is and
+  what is left show as it goes;
 - under 10 MB/s it says a USB 3 stick or drive would be much faster;
 - a stronger compression could save writing time.  In the lab 979.5 MiB of
   new data became 365.1 MiB at the default level.  Other levels weren't
@@ -684,13 +722,55 @@ compared byte for byte, and `bko-holt snapshot-layout`.  Only then does the
 tag go.  The slice is unmounted and mounted again before the check, so that
 it reads the stick and not memory **[inferred to be enough]**.
 
+**The command** (`bko-holt stick-backup`; `bko-stick-backup` on the stick):
+
+| Option | What it does |
+|---|---|
+| `--dry-run` | every check, what it would do, no write (W11) |
+| `--exclude FOLDER` | leaves out what is in FOLDER; PARTIAL (W12) |
+| `--leave-empty PARTITION` | goes on without a partition that it can't save; PARTIAL (W12, W15) |
+| `--leave-out POOL/VOLUME` | says that you know this ZFS volume's contents aren't saved; they never are (W5) |
+| `--try-anyway` | goes on when it may not fit (W13) |
+| `--wipe-old-backups` | writes over something else, or over damaged backups, in partition 4's place (N11) |
+| `--password-file FILE` | the password, from a file in memory only |
+| `--poweroff` | turns the PC off after PASS or PARTIAL |
+
+Without a terminal it needs `--password-file`, and `YES` on standard input.
+
+The order: the stick; the PC's disks; the dump; load's own plan of it (W14);
+the older backups, read-only, and the password; the room, with the choices
+(leave a folder out, try anyway, stop); a new password; the confirm screen;
+`YES`; partition 4; speed; backup; check.  Older backups that a new image left
+without a table entry are looked at through gnop(4), so that a wrong password
+stops before the first write there too.
+
+What it holds on to: a lock, so that no second run starts (exit 2); it is held
+too while a command of a killed run still works.  A run after a killed one
+first unmounts and closes what that one left.
+
+**Which PC is it?**  The folder on the stick is the install ID if the PC has
+one, else `root-` and UFS's own ID, or the **pool's** GUID on ZFS.  Linux
+takes the root dataset's GUID.  Here an update can start another boot
+environment, and the same PC would then look like another one.
+
+**Folders you can leave out**: file systems of their own, the ones at the top,
+in `/var` and in `/home`, and `/usr/src`, `/usr/ports`, `/usr/obj` and
+`/usr/doc`.  Never `/etc`, `/boot`, `/usr/local`, `/var/db` or what else the
+system needs.
+
+**Tags on the snapshot**: `excluded:/FOLDER`, `excluded:DATASET`,
+`left-empty:PARTITION`, `degraded:POOL`, `partial:N` (N things missing),
+`restore-refused` or `restore-asks`, and `bko-unchecked` until it is checked.
+
 **Results.**
 
 | Result | Exit | Meaning |
 |---|---|---|
-| PASS | 0 | complete and checked |
-| PARTIAL | 3 | checked, but the listed things are missing |
+| PASS | 0 | complete and checked; also with a pool's missing disk, as a warning |
+| PARTIAL | 3 | checked, but the listed things are missing, or a restore will refuse or need a decision |
 | FAIL | 1 | don't rely on this backup; older ones are untouched |
+| STOPPED | 1 | refused, or stopped by you, before anything was written |
+| | 2 | a wrong option, not root, not this stick, or another run is going on |
 
 **Errors.**
 
@@ -746,7 +826,8 @@ It won't:
 - **N1** write anything to the PC's disks during a backup;
 - **N2** write to any disk but the stick it was started from during a backup
   (a restore writes to the disk the person picks and confirms);
-- **N3** touch external USB disks or SD cards (it lists them);
+- **N3** write to external USB disks or SD cards, or back them up (it reads
+  their labels and lists them);
 - **N4** guess which disk a name means: it refuses, by name;
 - **N5** back up an encrypted (GELI or ZFS) disk in the first version: it
   refuses;

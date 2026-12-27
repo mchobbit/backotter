@@ -1063,6 +1063,10 @@ fn imaged_esps(layout: &Layout, d: &Disk) -> String {
     )
 }
 
+/// The places where something is mounted, by FreeBSD's `mount`: "NAME on
+/// PLACE (zfs, local)", with every name as it is.
+const LIST_ODD: &str = "mount | sed -n 's|^.* on \\(/.*\\) (.*|\\1|p'";
+
 impl Builder<'_> {
     /// The table, written by bko-holt itself from the dump (GUIDs, names
     /// and attributes exactly), with the boot code the source's MBR and
@@ -1749,6 +1753,19 @@ impl Builder<'_> {
         out
     }
 
+    /// Whether the source has something mounted at a name with a space or an
+    /// accent, which `mount -p` can't show (`fsstat`).
+    fn odd_mount_point(&self) -> bool {
+        let at = |list: &[&str], key: &str| {
+            let odd = |t: &str| !t.bytes().all(|b| b.is_ascii_graphic());
+            let all = self.layout.arr(list).iter();
+            all.filter_map(|m| m.get_str(key)).any(odd)
+        };
+        at(&["storage", "mounts"], "target")
+            || at(&["storage", "fstab"], "file")
+            || at(&["storage", "zfs", "tools", "datasets"], "mountpoint")
+    }
+
     pub(crate) fn other_close(&mut self, _fam: Family) -> Vec<Cmd> {
         let mut out = Vec::new();
         let mut mps = self.mount_points.clone();
@@ -1769,6 +1786,7 @@ impl Builder<'_> {
             Family::NetBsd | Family::OpenBsd => {
                 "mount | sed -n 's/^.* on \\(.*\\) type .*/\\1/p'".to_string()
             }
+            Family::FreeBsd if self.odd_mount_point() => LIST_ODD.to_string(),
             _ => "mount -p | awk '{ print $2 }'".to_string(),
         };
         // On a softraid volume (OpenBSD), umount can find the restored

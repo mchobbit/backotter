@@ -157,14 +157,23 @@ pub(super) struct Far {
     pub left: Option<u64>,
 }
 
-pub(super) fn far(l: &str) -> Option<Far> {
+/// ABOUT: how many bytes there are, about, for a command that doesn't say.
+pub(super) fn far(l: &str, about: Option<u64>) -> Option<Far> {
     let v = json::parse(l).ok()?;
     (v.get_str("message_type") == Some("status")).then_some(())?;
-    Some(Far {
-        done: v.get_u64("bytes_done")?,
-        of: v.get_u64("total_bytes").filter(|n| *n > 0)?,
-        left: v.get_u64("seconds_remaining"),
-    })
+    let done = v.get_u64("bytes_done")?;
+    if let Some(of) = v.get_u64("total_bytes").filter(|n| *n > 0) {
+        let left = v.get_u64("seconds_remaining");
+        return Some(Far { done, of, left });
+    }
+    // (More than it was thought to be: it isn't done before it says so.)
+    let of = about?.max(done.saturating_add(done / 50)).max(1);
+    let secs = v.get_u64("seconds_elapsed").unwrap_or(0);
+    let left = (done > 0 && secs > 0).then(|| {
+        let t = u128::from(secs) * u128::from(of - done) / u128::from(done);
+        u64::try_from(t).unwrap_or(u64::MAX)
+    });
+    Some(Far { done, of, left })
 }
 
 impl Far {

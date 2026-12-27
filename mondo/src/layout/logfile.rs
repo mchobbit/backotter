@@ -44,6 +44,7 @@ impl Log {
     /// Where the section goes that LINE is the title of, and its name for
     /// people.
     fn section(&mut self, line: &[u8]) -> Option<(&mut Found<Vec<u8>>, &'static str)> {
+        // autorewritten
         let title = line.strip_prefix(b"INFO: ").unwrap_or(line);
         Some(match title {
             b"mount result:" => (&mut self.mounts, "the log's mount section"),
@@ -60,6 +61,7 @@ impl Log {
 
     /// What isn't in a section: only to explain why something is missing.
     fn remark(&mut self, line: &[u8]) {
+        // autorewritten
         if let Some(name) = socket(line).filter(|_| self.sockets.len() < SOCKETS_MAX) {
             self.sockets.insert(name.to_vec());
             return;
@@ -67,48 +69,68 @@ impl Log {
         let Ok(line) = std::str::from_utf8(line) else {
             return;
         };
-        for (name, slot) in [
-            ("include_paths", &mut self.include),
-            ("exclude_paths", &mut self.exclude),
-            ("Excluding paths", &mut self.left_out),
-        ] {
-            let value = line.split_once(name).and_then(|(_, v)| {
-                let v = v
-                    .strip_prefix(" is now '")
-                    .or_else(|| v.strip_prefix(" = '"))?;
-                v.strip_suffix('\'')
-            });
-            if let Some(v) = value {
-                *slot = Some(v.into());
-            }
-        }
+        set(&mut self.include, paths(line, "include_paths"));
+        set(&mut self.exclude, paths(line, "exclude_paths"));
+        set(&mut self.left_out, paths(line, "Excluding paths"));
         if line.len() > EXCLUDED_LINE_MAX {
             return;
         }
-        let between = |before: &str, after: &str| {
-            let (_, rest) = line.split_once(before)?;
-            rest.rsplit_once(after).map(|(v, _)| v)
-        };
-        // Of these two one is there with a lower loglevel (`-K 1`) too.
-        if let Some(v) = between("Using the user-specified filelist - ", " - instead of ") {
-            self.own_list = Some(v.into());
-        }
-        if let Some(v) = between("Including ", " in filelist ").filter(|v| v.starts_with('/')) {
-            let all = self.include.get_or_insert_default();
-            if all.len() < EXCLUDED_LINE_MAX && !all.split('|').any(|p| p == v) {
-                all.push('|');
-                all.push_str(v);
+        // Of `Using` and `Including` one is there with a lower loglevel (`-K 1`) too.
+        let own_list = between(
+            line,
+            "Using the user-specified filelist - ",
+            " - instead of ",
+        );
+        set(&mut self.own_list, own_list);
+        // `Including only '/' in ...` names no path of the user's.
+        let path = between(line, "Including ", " in filelist ").filter(|p| p.starts_with('/'));
+        if let Some(path) = path {
+            let include = self.include.get_or_insert_default();
+            if include.len() < EXCLUDED_LINE_MAX && !include.split('|').any(|p| p == path) {
+                include.push('|');
+                include.push_str(path);
             }
         }
-        if self.excluded.len() >= EXCLUDED_MAX {
-            return;
+        if self.excluded.len() < EXCLUDED_MAX {
+            self.excluded.extend(excluded(line));
         }
-        let excluded = line.split_once("Excluding ").and_then(|(_, rest)| {
-            let (device, why) = rest.split_once(" from mountlist (due to ")?;
-            Some((device.to_owned(), why.strip_suffix(')')?.to_owned()))
-        });
-        self.excluded.extend(excluded);
     }
+}
+
+/// The last line that has a value wins.
+fn set(slot: &mut Option<String>, value: Option<&str>) {
+    if let Some(value) = value {
+        *slot = Some(value.to_owned());
+    }
+}
+
+/// The name in star's complaint about a socket.  star 1.6 has these words in
+/// create.c, for every kind of file that its format has no place for.
+fn socket(line: &[u8]) -> Option<&[u8]> {
+    line.strip_prefix(b"star: '")?
+        .strip_suffix(b"' unsupported file type 'socket'. Not dumped.")
+}
+
+/// The value in `NAME is now '...'` or `NAME = '...'`, at the end of LINE.
+fn paths<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let (_, rest) = line.split_once(name)?;
+    rest.strip_prefix(" is now '")
+        .or_else(|| rest.strip_prefix(" = '"))?
+        .strip_suffix('\'')
+}
+
+/// What stands between BEFORE and the last AFTER: a path may have AFTER in it.
+fn between<'a>(line: &'a str, before: &str, after: &str) -> Option<&'a str> {
+    let (_, rest) = line.split_once(before)?;
+    let (value, _) = rest.rsplit_once(after)?;
+    Some(value)
+}
+
+/// Device and reason in `Excluding DEV from mountlist (due to ...)`.
+fn excluded(line: &str) -> Option<(String, String)> {
+    let (_, rest) = line.split_once("Excluding ")?;
+    let (device, why) = rest.split_once(" from mountlist (due to ")?;
+    Some((device.to_owned(), why.strip_suffix(')')?.to_owned()))
 }
 
 /// R is the log, unpacked.
@@ -206,13 +228,6 @@ fn next_line(r: &mut dyn BufRead, line: &mut Vec<u8>) -> io::Result<Option<bool>
     }
     r.skip_until(b'\n')?;
     Ok(Some(false))
-}
-
-/// The name in star's complaint about a socket.  star 1.6 has these words in
-/// create.c, for every kind of file that its format has no place for.
-fn socket(line: &[u8]) -> Option<&[u8]> {
-    line.strip_prefix(b"star: '")?
-        .strip_suffix(b"' unsupported file type 'socket'. Not dumped.")
 }
 
 fn dashes(line: &[u8]) -> bool {

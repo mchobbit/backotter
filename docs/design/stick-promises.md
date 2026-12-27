@@ -71,10 +71,9 @@ Backing up:
 
 After a power cut:
 
-- **W9** still have the older backups, or tell you which can't be read.  It
-  explains any deeper repair of partition 4 and what it may cost, says first
-  which backups can still be read as it is, and repairs only after a typed
-  `YES`.  Without a `YES` it changes nothing.
+- **W9** go on as usual when the file system's own quick recovery is enough.
+  When it isn't, say plainly that partition 4 is damaged and that BackOtter
+  can't repair it, and stop (N13).
 
 Restoring:
 
@@ -111,6 +110,10 @@ Restoring:
   so.
 - **N12** restore onto the stick itself, or onto the disk that holds the
   backup.
+- **N13** recover a damaged backup, or repair a damaged partition 4.  This is
+  the policy for the moment (user, 2026-12-27: "we can't recover from corrupted
+  archives").  The README says so, and advises keeping a second copy of
+  anything you can't lose.
 
 ## 2. Who keeps what today
 
@@ -173,7 +176,7 @@ is a build step in freebsd-stick-backup.md.  Line numbers are those of
 
 | | Linux stick | FreeBSD stick |
 |---|---|---|
-| **W9** | **Not kept.**  See "A damaged partition 4" below.  What does work: a run killed in the middle leaves a sound repository, and the next run passes [Q9], [Q11]. | Quick repair built, not merged.  The offer of a deeper one is planned (D7); the code on `feat/fsb-slice` stops and names a command instead |
+| **W9** | **Partly.**  A run killed in the middle leaves a sound repository, and the next run passes [Q9], [Q11].  When btrfs won't mount it says "can't mount" and stops (backup 1402) [code]: right, but it doesn't say that partition 4 is damaged and can't be repaired. | Quick recovery built, not merged; it stops when that isn't enough.  Its text is being corrected |
 | **W8** | **Kept.**  `holt/src/load/rootmeta.rs`; backup 2084-2093; restore 2562 [code]; store 164, 926; rootmeta.rs 1578, 1959, 2151 [test]; [Q40].  A few ZFS-only file flags aren't kept. | Built, not merged (`feat/fsb-root`); the user sees the comparison first |
 | **W23** | **Partly.**  The newest checked backup is the default (restore 1951-2010) [code]; store 394 [test]; [Q33].  But when none was checked, bko-stick-restore says so and still makes the newest the default [code].  bko-rescue chooses none: `rescue/src/app/tests.rs` 6294, 6353 [test]. | Kept by the same bko-rescue, once step 6 lets it find slice 4 |
 | **W24** | **Kept.**  `ERASE` typed (restore 2522) [code].  bko-rescue asks for the last six characters of each disk's serial: `rescue/src/app/review.rs` 1510, `tests.rs` 3523, 3552 [test]. | Kept by the same bko-rescue, as W23 |
@@ -196,6 +199,7 @@ is a build step in freebsd-stick-backup.md.  Line numbers are those of
 | **N10** | **Kept** by the code: nothing removes a finished backup [code]; [Q3] counts them. | Planned: "older backups stay" |
 | **N11** | **BROKEN** (a damaged partition 4, below).  Otherwise another partition's name or file system is refused (backup 1382, 1399) [code]; p4 173 [test], [Q7]. | **BROKEN**, the same fault.  Otherwise built, not merged (slice4 tests 887-958) |
 | **N12** | **Kept** for the stick: `rescue/src/app/strings.rs` 646 [code]; `rescue/src/app/tests.rs` 2229 [test].  For another disk that holds the backup (strings.rs 647): **untested**. | Kept by the same bko-rescue, once it knows slice 4 [inferred] |
+| **N13** | **Partly.**  It attempts no repair [code]; no README says so. | The same: nothing beyond the quick recovery; README in step 6 |
 
 ### PASS, PARTIAL and FAIL on Linux
 
@@ -237,7 +241,7 @@ don't type `YES`.
 On Linux:
 
 - If btrfs won't mount, the program says "can't mount" and stops (backup
-  1402).  It offers no repair, and doesn't say what can still be read.
+  1402).  That fits the policy (N13), but it should say it more plainly (W9).
 - **If the start of the file system is damaged, the older backups can be
   lost.**  The program then takes partition 4 for one that a stopped run left
   empty (backup 1389-1396).  The confirm screen says it will "finish the
@@ -293,8 +297,8 @@ output changes, so the user decides first.
 
 | | Stick | What changes | Size | Approval |
 |---|---|---|---|---|
-| 1 | both | **Never format a partition 4 that can't be recognised** (W6, N11).  Only one that is really blank counts as "unfinished": look at the file system's spare superblocks too, and at the marker.  Else stop, and say it may hold backups. | small | behaviour: it stops where it formatted; a bug fix |
-| 2 | both | **Repair after a power cut** (W9, D7).  Open it read-only first and name the backups that can be read, with how to copy them off.  Explain; repair after `YES`; then check every older backup.  Linux: put the superblock back from its spare copy, never `btrfs check --repair`, which can do harm.  FreeBSD: `fsck_ffs -y` as in D7; it can remove damaged files, so the look before it matters. | medium each | Linux behaviour |
+| 1 | both | **Not now** (user, 2026-12-27).  **Never format a partition 4 that can't be recognised** (W6, N11).  Only one that is really blank counts as "unfinished": look at the file system's spare superblocks too, and at the marker.  Else stop, and say it may hold backups. | small | behaviour: it stops where it formatted; a bug fix |
+| 2 | both | **Say plainly that partition 4 is damaged and can't be repaired** (W9, N13), then stop.  Linux: better words than "can't mount".  A repair offer is off the list for the moment (user, 2026-12-27). | small | no |
 | 3 | Linux | **Read the backup back from the stick, not from memory** (W3): unmount and mount partition 4 before the check, as FreeBSD plans. | small | no: the result can only get stricter |
 | 4 | Linux | **PASS, PARTIAL and FAIL mean the same** (W3, W4, W17): the table in section 2.  Q10, Q31 and some unit tests change with it, and bko-rescue then calls such a backup incomplete. | medium | behaviour |
 | 5 | Linux | **Say what is missing before the `YES`** (W1, W2, W4, W5, N4): snapshots, holds, bookmarks, sockets; skipped fstab lines on plain partitions; read-only disks.  Look into `noauto` datasets.  Refuse an fstab disk name that could mean another disk. | medium | N4 only: it refuses more PCs |

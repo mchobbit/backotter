@@ -653,42 +653,216 @@ impl Crc {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    /// DATA as a gzip stream of stored blocks, made here.
-    pub(crate) fn pack(data: &[u8]) -> Vec<u8> {
-        let mut out = b"\x1f\x8b\x08\0\0\0\0\0\0\x03".to_vec();
-        let mut blocks = data.chunks(0xffff).peekable();
-        if data.is_empty() {
-            out.extend(b"\x01\0\0\xff\xff");
-        }
-        while let Some(b) = blocks.next() {
-            let n = u16::try_from(b.len()).unwrap();
-            out.push(u8::from(blocks.peek().is_none()));
-            out.extend(n.to_le_bytes());
-            out.extend((!n).to_le_bytes());
-            out.extend(b);
-        }
-        let mut crc = Crc::default();
-        crc.update(data);
-        out.extend(crc.value().to_le_bytes());
-        out.extend(u32::try_from(data.len()).unwrap().to_le_bytes());
-        out
+    // How the streams are made: by `Packer` here, or by the system's gzip.
+
+    /// Writes a gzip stream part by part, and any nonsense it's told to.
+    struct Packer {
+        packed: Vec<u8>,
+        /// How many bits of the last byte are still free.
+        free: u32,
+        /// What the stream should unpack to.
+        data: Vec<u8>,
+        /// The lengths of the block's codes.
+        lits: Vec<u8>,
+        dists: Vec<u8>,
     }
 
-    /// Everything it gives, and how it ended.
-    fn all(packed: &[u8], limit: u64) -> (Vec<u8>, Result<Tail, String>) {
-        let mut g = Box::new(Gunzip::new(packed, limit));
-        let mut out = Vec::new();
-        let r = g.read_to_end(&mut out);
-        let end = g.finish();
-        assert_eq!(r.is_err(), end.is_err(), "{r:?} {end:?}");
-        (out, end)
+    impl Packer {
+        fn new() -> Self {
+            Self {
+                packed: b"\x1f\x8b\x08\0\0\0\0\0\0\x03".to_vec(),
+                free: 0,
+                data: Vec::new(),
+                lits: Vec::new(),
+                dists: Vec::new(),
+            }
+        }
+
+        /// The lowest N bits of VALUE, the lowest first.
+        fn bits(&mut self, n: usize, value: usize) {
+            // autorewritten
+            for i in 0..n {
+                if self.free == 0 {
+                    self.packed.push(0);
+                    self.free = 8;
+                }
+                if (value >> i) & 1 == 1 {
+                    *self.packed.last_mut().unwrap() |= 1 << (8 - self.free);
+                }
+                self.free -= 1;
+            }
+        }
+
+        fn block(&mut self, last: bool, kind: usize) {
+            self.bits(1, last.into());
+            self.bits(2, kind);
+        }
+
+        fn stored(&mut self, last: bool, data: &[u8]) {
+            let len = u16::try_from(data.len()).unwrap();
+            self.block(last, 0);
+            self.free = 0;
+            self.packed.extend(len.to_le_bytes());
+            self.packed.extend((!len).to_le_bytes());
+            self.packed.extend(data);
+            self.data.extend(data);
+        }
+
+        /// A block in the fixed codes, up to its first symbol.
+        fn fixed(&mut self, last: bool) {
+            self.block(last, 1);
+            self.lits = [vec![8; 144], vec![9; 112], vec![7; 24], vec![8; 8]].concat();
+            self.dists = vec![5; 32];
+        }
+
+        /// The same for a block in codes of its own.
+        fn dynamic(&mut self, last: bool, lits: &[u8], dists: &[u8]) {
+            self.lengths_code(last, lits.len(), dists.len());
+            for &len in lits.iter().chain(dists) {
+                self.symbol(&LENGTHS_CODE, len.into());
+            }
+            self.lits = lits.to_vec();
+            self.dists = dists.to_vec();
+        }
+
+        /// The start of a dynamic block, up to the first code length.
+        fn lengths_code(&mut self, last: bool, lits: usize, dists: usize) {
+            // autorewritten
+            self.block(last, 2);
+            self.bits(5, lits - 257);
+            self.bits(5, dists - 1);
+            self.bits(4, 19 - 4);
+            for symbol in [
+                16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+            ] {
+                self.bits(3, LENGTHS_CODE[symbol].into());
+            }
+        }
+
+        /// SYMBOL in the code whose codes have these lengths: the number of
+        /// codes of its length that would fit before it, highest bit first.
+        fn symbol(&mut self, lens: &[u8], symbol: usize) {
+            let len = lens[symbol];
+            let code: usize = (0..lens.len())
+                .filter(|&s| lens[s] > 0 && (lens[s], s) < (len, symbol))
+                .map(|s| 1 << (len - lens[s]))
+                .sum();
+            for i in (0..len).rev() {
+                self.bits(1, code >> i);
+            }
+        }
+
+        fn lit(&mut self, symbol: usize) {
+            let lens = self.lits.clone();
+            self.symbol(&lens, symbol);
+        }
+
+        fn dist(&mut self, symbol: usize) {
+            let lens = self.dists.clone();
+            self.symbol(&lens, symbol);
+        }
+
+        fn bytes(&mut self, data: &[u8]) {
+            for &b in data {
+                self.lit(b.into());
+                self.data.push(b);
+            }
+        }
+
+        fn repeat(&mut self, len: &Number, dist: &Number) {
+            self.lit(257 + len.symbol);
+            self.bits(len.bits, len.extra);
+            self.dist(dist.symbol);
+            self.bits(dist.bits, dist.extra);
+            for _ in 0..len.value {
+                self.data.push(self.data[self.data.len() - dist.value]);
+            }
+        }
+
+        fn end_block(&mut self) {
+            self.lit(256);
+        }
+
+        /// The whole stream, its sums added.
+        fn end(mut self) -> Vec<u8> {
+            self.packed.extend(crc(&self.data).to_le_bytes());
+            let len = u32::try_from(self.data.len()).unwrap();
+            self.packed.extend(len.to_le_bytes());
+            self.packed
+        }
+    }
+
+    /// The code `Packer` sends code lengths in: 13 of 4 bits, 6 of 5.
+    const LENGTHS_CODE: [u8; 19] = [4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5];
+
+    /// A length or a distance as it is sent.
+    struct Number {
+        /// Of lengths, counted from the first one's, 257.
+        symbol: usize,
+        bits: usize,
+        extra: usize,
+        value: usize,
+    }
+
+    /// The lowest and the highest number of a symbol.
+    fn both_ends(symbol: usize, bits: usize, base: usize) -> [Number; 2] {
+        [0, (1 << bits) - 1].map(|extra| Number {
+            symbol,
+            bits,
+            extra,
+            value: base + extra,
+        })
+    }
+
+    /// Every length's symbol.  From the ninth on, four share a number of
+    /// extra bits; the last is for the longest match alone.
+    fn lengths() -> Vec<Number> {
+        // autorewritten
+        let of = |symbol| match symbol {
+            0..8 => both_ends(symbol, 0, 3 + symbol),
+            28 => both_ends(symbol, 0, 258),
+            _ => {
+                let bits = symbol / 4 - 1;
+                both_ends(symbol, bits, 3 + ((4 + symbol % 4) << bits))
+            }
+        };
+        (0..29).flat_map(of).collect()
+    }
+
+    /// Every distance's symbol.  From the fifth on, two share a number of
+    /// extra bits.
+    fn distances() -> Vec<Number> {
+        let of = |symbol| {
+            if symbol < 4 {
+                return both_ends(symbol, 0, 1 + symbol);
+            }
+            let bits = symbol / 2 - 1;
+            both_ends(symbol, bits, 1 + ((2 + symbol % 2) << bits))
+        };
+        (0..30).flat_map(of).collect()
+    }
+
+    /// DATA as a gzip stream of stored blocks, made here.
+    pub(crate) fn pack(data: &[u8]) -> Vec<u8> {
+        // autorewritten
+        let mut p = Packer::new();
+        let mut blocks = data.chunks(0xffff).peekable();
+        if data.is_empty() {
+            p.stored(true, b"");
+        }
+        while let Some(b) = blocks.next() {
+            p.stored(blocks.peek().is_none(), b);
+        }
+        p.end()
     }
 
     /// The system's own gzip, which every Debian has.
     fn gzip(level: &str, data: &[u8]) -> Vec<u8> {
+        // autorewritten
         let mut p = Command::new("gzip")
             .args(["-c", level])
             .stdin(Stdio::piped())
@@ -706,6 +880,7 @@ pub(crate) mod tests {
 
     /// Bytes that repeat now and then, near and far.
     fn mixed(len: usize) -> Vec<u8> {
+        // autorewritten
         let mut x = 1u32;
         let mut out: Vec<u8> = Vec::new();
         while out.len() < len {
@@ -723,8 +898,75 @@ pub(crate) mod tests {
         out
     }
 
+    fn crc(data: &[u8]) -> u32 {
+        let mut crc = Crc::default();
+        crc.update(data);
+        crc.value()
+    }
+
+    // How the streams are read.
+
+    /// Everything it gives, and how it ended.
+    fn all(packed: &[u8], limit: u64) -> (Vec<u8>, Result<Tail, String>) {
+        let mut g = Box::new(Gunzip::new(packed, limit));
+        let mut out = Vec::new();
+        let r = g.read_to_end(&mut out);
+        let end = g.finish();
+        assert_eq!(r.is_err(), end.is_err(), "{r:?} {end:?}");
+        (out, end)
+    }
+
+    /// PACKED is sound, and is DATA.
+    fn gives(packed: &[u8], data: &[u8]) {
+        let (out, end) = all(packed, 1 << 30);
+        assert_eq!(end, Ok(Tail::default()));
+        assert!(out == data, "{} bytes, not {}", out.len(), data.len());
+    }
+
+    /// INPUT gives GIVEN, then this error each time it's asked, and `finish`
+    /// says the same.
+    fn fails_with(input: impl Read, limit: u64, given: &[u8], kind: ErrorKind, text: &str) {
+        // autorewritten
+        let mut g = Box::new(Gunzip::new(input, limit));
+        let mut out = Vec::new();
+        let first = g.read_to_end(&mut out).unwrap_err();
+        let second = g.read(&mut [0; 9]).unwrap_err();
+        for e in [first, second] {
+            assert_eq!((e.kind(), e.to_string().as_str()), (kind, text));
+        }
+        assert!(out == given, "{text}: {} bytes given", out.len());
+        assert_eq!(g.finish(), Err(text.into()));
+    }
+
+    /// PACKED gives GIVEN, and then is found damaged.
+    fn is_damaged(packed: &[u8], given: &[u8], what: &str) {
+        let text = format!("damaged gzip data ({what})");
+        fails_with(packed, 1 << 30, given, ErrorKind::InvalidData, &text);
+    }
+
+    const TOO_SHORT: &str = "the compressed data end too soon";
+
+    /// An input that does as it's told, one step a read, and then ends.
+    struct Steps<'a, I> {
+        steps: I,
+        reads: &'a Cell<usize>,
+    }
+
+    impl<'a, I: Iterator<Item = Result<&'a [u8], ErrorKind>>> Read for Steps<'a, I> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            assert_eq!(buf.len(), 24 << 10);
+            self.reads.set(self.reads.get() + 1);
+            let piece = self.steps.next().unwrap_or(Ok(b""))?;
+            buf[..piece.len()].copy_from_slice(piece);
+            Ok(piece.len())
+        }
+    }
+
+    // Sound streams.
+
     #[test]
     fn what_gzip_packed_comes_back() {
+        // autorewritten
         let samples = [
             Vec::new(),
             b"a".to_vec(),
@@ -734,70 +976,407 @@ pub(crate) mod tests {
         ];
         for data in &samples {
             for level in ["-1", "-6", "-9"] {
-                let (out, end) = all(&gzip(level, data), 1 << 30);
-                assert_eq!(end, Ok(Tail::default()));
-                assert!(out == *data, "{} bytes at {level}", data.len());
+                gives(&gzip(level, data), data);
             }
-            let (out, end) = all(&pack(data), 1 << 30);
-            assert!(end.is_ok() && out == *data);
+            gives(&pack(data), data);
         }
     }
 
     #[test]
-    fn the_pieces_it_is_read_in_change_nothing() {
-        /// Gives one byte at a time.
-        struct Slow<'a>(&'a [u8]);
-        impl Read for Slow<'_> {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                let n = buf.len().min(self.0.len()).min(1);
-                buf[..n].copy_from_slice(&self.0[..n]);
-                self.0 = &self.0[n..];
-                Ok(n)
+    fn every_byte_length_and_distance_comes_back() {
+        // autorewritten
+        let far = mixed(33_000);
+        let bytes: Vec<u8> = (0..=255).collect();
+        let (lengths, distances) = (lengths(), distances());
+        let mut p = Packer::new();
+        // Often enough to come by the end of the buffer.
+        for _ in 0..4 {
+            p.stored(false, &far);
+            p.fixed(false);
+            p.bytes(&bytes);
+            for len in &lengths {
+                p.repeat(len, &distances[0]);
+                p.repeat(len, &distances[59]);
             }
-        }
-        let data = mixed(120_000);
-        let packed = gzip("-6", &data);
-        let mut g = Gunzip::new(Slow(&packed), 1 << 30);
-        let mut out: Vec<u8> = Vec::new();
-        let mut buf = [0; 777];
-        loop {
-            match g.read(&mut buf).unwrap() {
-                0 => break,
-                n => out.extend(&buf[..n]),
+            for dist in &distances {
+                // Behind a run of one byte, all near distances are alike.
+                p.bytes(b"varied");
+                p.repeat(&lengths[0], dist);
+                p.bytes(b"varied");
+                p.repeat(&lengths[56], dist);
             }
+            p.end_block();
         }
-        assert!(out == data);
-        assert!(Box::new(g).finish().is_ok());
+        p.stored(true, b"");
+        let data = p.data.clone();
+        gives(&p.end(), &data);
     }
 
     #[test]
-    fn a_header_with_every_optional_part_is_passed_over() {
+    fn codes_of_every_length_come_back() {
+        // autorewritten
+        let up: Vec<u8> = (1..=15).chain([15]).collect();
+        let down: Vec<u8> = up.iter().rev().copied().collect();
+        let (lengths, distances) = (lengths(), distances());
+        for of in [up, down] {
+            // Eleven bytes, the end and four lengths; and every other distance.
+            let mut lits = vec![0; 286];
+            lits[100..111].copy_from_slice(&of[..11]);
+            for (symbol, len) in [256, 257, 265, 284, 285].into_iter().zip(&of[11..]) {
+                lits[symbol] = *len;
+            }
+            let mut dists = vec![0; 30];
+            for (i, len) in of[..15].iter().enumerate() {
+                dists[2 * i] = *len;
+            }
+            dists[29] = of[15];
+
+            let mut p = Packer::new();
+            p.stored(false, &mixed(33_000));
+            p.dynamic(true, &lits, &dists);
+            p.bytes(&(100..111).collect::<Vec<u8>>());
+            for len in lengths.iter().filter(|n| lits[257 + n.symbol] > 0) {
+                for dist in distances.iter().filter(|n| dists[n.symbol] > 0) {
+                    p.repeat(len, dist);
+                    p.bytes(b"defghijklmn");
+                }
+            }
+            p.end_block();
+            let data = p.data.clone();
+            gives(&p.end(), &data);
+        }
+    }
+
+    #[test]
+    fn blocks_of_every_kind_follow_each_other() {
+        // autorewritten
+        let mut lits = vec![0; 257];
+        lits[usize::from(b'x')] = 1;
+        lits[256] = 1;
+        let mut p = Packer::new();
+        // Each kind behind each, itself too.
+        for kind in [0, 0, 1, 1, 2, 2, 0, 2, 1, 0] {
+            match kind {
+                0 => p.stored(false, b"stored"),
+                1 => p.fixed(false),
+                _ => p.dynamic(false, &lits, &[1, 1]),
+            }
+            if kind > 0 {
+                p.bytes(b"xx");
+                p.end_block();
+            }
+            p.stored(false, b"");
+        }
+        p.fixed(true);
+        p.end_block();
+        let data = p.data.clone();
+        gives(&p.end(), &data);
+    }
+
+    /// A dynamic block whose code lengths are sent as these symbols, each
+    /// with its extra bits: 257 for lits, 4 for distances.
+    fn with_lengths(sent: &[(usize, usize)]) -> Packer {
+        let mut p = Packer::new();
+        p.lengths_code(true, 257, 4);
+        for &(symbol, extra) in sent {
+            p.symbol(&LENGTHS_CODE, symbol);
+            let bits = [2, 3, 7];
+            p.bits(symbol.checked_sub(16).map_or(0, |i| bits[i]), extra);
+        }
+        p
+    }
+
+    /// 97 zeros, 12 fours for a to l, 147 zeros, and then a 2 for the end of
+    /// the block.  Four more for the distances are up to the test.  The
+    /// shortest and the longest run of each kind are there.
+    const RUNS: [(usize, usize); 12] = [
+        (18, 0),
+        (18, 73 - 11),
+        (17, 10 - 3),
+        (17, 0),
+        (4, 0),
+        (16, 0),
+        (16, 6 - 3),
+        (4, 0),
+        (4, 0),
+        (18, 138 - 11),
+        (17, 9 - 3),
+        (2, 0),
+    ];
+
+    #[test]
+    fn runs_of_code_lengths_go_from_one_code_into_the_other() {
+        // autorewritten
+        // The four one by one, or as a repeat of the first code's last.
+        for four in [&[(2, 0); 4][..], &[(16, 4 - 3)]] {
+            let mut p = with_lengths(&[&RUNS[..], four].concat());
+            p.lits = vec![0; 257];
+            p.lits[97..109].fill(4);
+            p.lits[256] = 2;
+            p.bytes(b"abcdefghijkl");
+            p.end_block();
+            gives(&p.end(), b"abcdefghijkl");
+        }
+        // One more than there is room for.
+        for last in [(16, 5 - 3), (17, 5 - 3), (18, 0)] {
+            let packed = with_lengths(&[&RUNS[..], &[last]].concat()).end();
+            is_damaged(&packed, b"", "too many code lengths");
+        }
+    }
+
+    #[test]
+    fn a_header_with_any_optional_part_is_passed_over() {
+        // autorewritten
         let plain = pack(b"data");
-        let mut p = b"\x1f\x8b\x08\x1f\0\0\0\0\0\x03\x03\0abcname\0comment\0\x12\x34".to_vec();
-        p.extend(&plain[10..]);
-        assert_eq!(all(&p, 100).0, b"data");
-        p[3] |= 0x20;
-        assert!(all(&p, 100).1.is_err());
+        let long = [&b"\x03\x01"[..], &[7; 0x103]].concat();
+        let parts: [(u8, &[u8]); 7] = [
+            (0, b""),
+            // It's only said to be text.
+            (1, b""),
+            (2, b"\x12\x34"),
+            (4, &long),
+            (8, b"name\0"),
+            (16, b"comment\0"),
+            (0x1f, b"\x03\0abcname\0comment\0\x12\x34"),
+        ];
+        for (flags, part) in parts {
+            let mut p = [&plain[..10], part, &plain[10..]].concat();
+            p[3] = flags;
+            // The time, the level and the system say nothing.
+            p[4..10].fill(0xff);
+            gives(&p, b"data");
+        }
     }
 
     #[test]
-    fn a_stream_cut_anywhere_is_said_to_be_and_gives_what_it_had() {
-        let data = mixed(3000);
-        for packed in [gzip("-9", &data), pack(&data), gzip("-9", b"aaaaaaaab")] {
-            for n in 0..packed.len() {
-                let mut g = Gunzip::new(&packed[..n], 1 << 20);
-                let mut out = Vec::new();
-                let e = g.read_to_end(&mut out).unwrap_err();
-                assert_eq!(e.kind(), ErrorKind::UnexpectedEof, "{n}");
-                assert!(data.starts_with(&out) || b"aaaaaaaab".starts_with(&out[..]));
-                // It says so as often as it's asked.
-                assert!(g.read(&mut [0; 9]).is_err());
+    fn zeros_after_the_stream_are_counted_and_anything_else_is_damage() {
+        // autorewritten
+        // Fewer than are held as bits, and more than the input buffer has.
+        for zeros in [1, 3, 10_000, 100_000] {
+            let mut p = pack(b"x");
+            p.resize(p.len() + zeros, 0);
+            let tail = Tail {
+                zeros: zeros as u64,
+                other: false,
+            };
+            assert_eq!(all(&p, 9), (b"x".to_vec(), Ok(tail)));
+            p.push(1);
+            is_damaged(&p, b"x", "other data follow it");
+        }
+    }
+
+    #[test]
+    fn the_crc_is_zlibs_whatever_pieces_it_is_made_of() {
+        // autorewritten
+        assert_eq!(crc(b""), 0);
+        assert_eq!(crc(b"123456789"), 0xcbf4_3926);
+        let data = mixed(300);
+        let mut bitwise = u32::MAX;
+        for &b in &data {
+            bitwise ^= u32::from(b);
+            for _ in 0..8 {
+                bitwise = (bitwise >> 1) ^ if bitwise & 1 == 1 { 0xedb8_8320 } else { 0 };
             }
+        }
+        for size in 1..20 {
+            let mut crc = Crc::default();
+            data.chunks(size).for_each(|piece| crc.update(piece));
+            assert_eq!(crc.value(), !bitwise, "{size}");
+        }
+    }
+
+    // Damaged ones.
+
+    #[test]
+    fn what_is_no_gzip_header_is_said_to_be_none() {
+        // autorewritten
+        let good = pack(b"data");
+        let magic_and_method = 0..24;
+        let reserved_flags = 29..32;
+        for bit in magic_and_method.chain(reserved_flags) {
+            let mut p = good.clone();
+            p[bit / 8] ^= 1 << (bit % 8);
+            is_damaged(&p, b"", "not a gzip header");
+        }
+        // Not before all ten bytes are there.
+        fails_with(&[0; 9][..], 9, b"", ErrorKind::UnexpectedEof, TOO_SHORT);
+        is_damaged(&[0; 10], b"", "not a gzip header");
+    }
+
+    #[test]
+    fn a_damaged_block_is_damage_after_what_came_before_it() {
+        // autorewritten
+        /// What MAKE adds to "abc" is damage of this kind.
+        fn check(what: &str, make: impl FnOnce(&mut Packer)) {
+            let mut p = Packer::new();
+            p.stored(false, b"abc");
+            make(&mut p);
+            let given = p.data.clone();
+            is_damaged(&p.end(), &given, what);
+        }
+        check("a block type", |p| p.block(true, 3));
+        for byte in 0..4 {
+            check("a stored block's length", |p| {
+                p.stored(true, b"data");
+                let at = p.packed.len() - 8 + byte;
+                p.packed[at] ^= 0x10;
+                p.data.truncate(3);
+            });
+        }
+        for symbol in [286, 287] {
+            check("a match's length", |p| {
+                p.fixed(true);
+                p.bytes(b"de");
+                p.lit(symbol);
+            });
+        }
+        for symbol in [30, 31] {
+            check("a match's distance", |p| {
+                p.fixed(true);
+                p.bytes(b"de");
+                p.lit(257);
+                p.dist(symbol);
+            });
+        }
+        // Five bytes back is the first; then there are eight, and not nine.
+        check("a match from before the start", |p| {
+            p.fixed(true);
+            p.bytes(b"de");
+            p.repeat(&lengths()[0], &distances()[8]);
+            p.lit(257);
+            p.dist(6);
+            p.bits(2, 0);
+        });
+    }
+
+    #[test]
+    fn a_dynamic_block_needs_sound_codes() {
+        // autorewritten
+        /// A block in these codes, which ends at once.
+        fn block(lits: &[u8], dists: &[u8]) -> Vec<u8> {
+            let mut p = Packer::new();
+            p.dynamic(true, lits, dists);
+            p.end_block();
+            p.end()
+        }
+        /// The lengths for the first bytes, and for the end of the block.
+        fn lits(first: &[u8], end: u8) -> Vec<u8> {
+            let mut lens = vec![0; 257];
+            lens[..first.len()].copy_from_slice(first);
+            lens[256] = end;
+            lens
+        }
+        let whole = lits(&[1], 1);
+        gives(&block(&whole, &[1, 1]), b"");
+        gives(&block(&whole, &[2, 1, 2]), b"");
+        // None, or a single one of one bit, is as good.
+        gives(&block(&whole, &[0]), b"");
+        gives(&block(&whole, &[1]), b"");
+        gives(&block(&whole, &[0, 0, 1]), b"");
+        gives(&block(&lits(&[], 1), &[0]), b"");
+
+        let bad = |lits: &[u8], dists: &[u8], what| is_damaged(&block(lits, dists), b"", what);
+        let missing = "codes are missing";
+        bad(&lits(&[], 2), &[1, 1], missing);
+        bad(&lits(&[2], 2), &[1, 1], missing);
+        bad(&lits(&[1, 3], 3), &[1, 1], missing);
+        bad(&whole, &[2], missing);
+        bad(&whole, &[2, 2], missing);
+        bad(&whole, &[1, 15], missing);
+        let too_many = "more codes than fit";
+        bad(&lits(&[1, 1], 1), &[1, 1], too_many);
+        bad(&lits(&[1, 1], 15), &[1, 1], too_many);
+        bad(&whole, &[1, 1, 1], too_many);
+        bad(&whole, &[1, 2, 2, 15], too_many);
+        // The first code is looked at first.
+        bad(&lits(&[1, 1], 1), &[2], too_many);
+        bad(&lits(&[], 2), &[1, 1, 1], missing);
+
+        bad(&lits(&[1, 1], 0), &[1, 1], "a block without an end");
+        bad(&[1; 287], &[1], "too many codes");
+        bad(&whole, &[5; 31], "too many codes");
+        is_damaged(&with_lengths(&[(16, 0)]).end(), b"", "a repeat of nothing");
+    }
+
+    #[test]
+    fn the_code_of_the_code_lengths_must_be_whole() {
+        // autorewritten
+        // The lengths sent are for the symbols 16, 17, 18, 0, 8 and on.
+        let block = |lens: &[usize]| {
+            let mut p = Packer::new();
+            p.block(true, 2);
+            p.bits(10, 0);
+            p.bits(4, lens.len() - 4);
+            lens.iter().for_each(|&len| p.bits(3, len));
+            p.bits(32, 0);
+            p.end()
+        };
+        for (lens, what) in [
+            ([1, 0, 0, 0], "codes are missing"),
+            ([0, 2, 2, 0], "codes are missing"),
+            ([1, 1, 1, 0], "more codes than fit"),
+            ([0, 0, 0, 0], "an unknown code"),
+            ([1, 1, 0, 0], "a repeat of nothing"),
+        ] {
+            is_damaged(&block(&lens), b"", what);
+        }
+    }
+
+    #[test]
+    fn a_code_that_no_symbol_has_is_unknown() {
+        // autorewritten
+        let mut lits = vec![0; 258];
+        lits[usize::from(b'a')] = 1;
+        lits[256..].fill(2);
+        // No distance at all, or only that of one byte.
+        for dists in [[0, 0], [1, 0]] {
+            let mut p = Packer::new();
+            p.dynamic(true, &lits, &dists);
+            p.bytes(b"aa");
+            p.lit(257);
+            p.bits(1, 1);
+            is_damaged(&p.end(), b"aa", "an unknown code");
+        }
+        // With fewer bits left than the longest code's 15, it could still
+        // become a known one.
+        for left in [14, 15] {
+            let mut p = Packer::new();
+            p.dynamic(true, &lits, &[0]);
+            // So that the bits of the length and those left fill a byte.
+            while p.free != (2 + left) % 8 {
+                p.bytes(b"a");
+            }
+            p.lit(257);
+            p.bits(left as usize, 0);
+            if left < 15 {
+                let kind = ErrorKind::UnexpectedEof;
+                fails_with(&p.packed[..], 99, &p.data, kind, TOO_SHORT);
+            } else {
+                is_damaged(&p.packed, &p.data, "an unknown code");
+            }
+        }
+    }
+
+    #[test]
+    fn wrong_sums_are_damage_after_all_the_data() {
+        // autorewritten
+        let good = pack(b"some data");
+        let sums = good.len() - 8;
+        for i in 0..8 {
+            let mut p = good.clone();
+            p[sums + i] ^= 1;
+            let what = ["its CRC is wrong", "its length is wrong"][i / 4];
+            is_damaged(&p, b"some data", what);
+            // The CRC is what is said when both are wrong.
+            p[sums] ^= 2;
+            p[sums + 7] ^= 2;
+            is_damaged(&p, b"some data", "its CRC is wrong");
         }
     }
 
     #[test]
     fn no_flipped_bit_gives_other_data_without_an_error() {
+        // autorewritten
         let data = mixed(2000);
         for packed in [gzip("-9", &data), pack(&data), gzip("-9", b"aaaaaaaab")] {
             let good = all(&packed, 1 << 13).0;
@@ -811,46 +1390,231 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn wrong_sums_are_damage_after_all_the_data() {
-        for (i, what) in [(8, "CRC"), (4, "length")] {
-            let mut p = pack(b"some data");
-            let at = p.len() - i;
-            p[at] ^= 1;
-            let (out, end) = all(&p, 100);
-            assert_eq!(out, b"some data");
-            assert!(end.unwrap_err().contains(what));
+    fn a_stream_cut_anywhere_is_said_to_be_and_gives_what_it_had() {
+        // autorewritten
+        let data = mixed(3000);
+        for (packed, data) in [
+            (gzip("-9", &data), &data[..]),
+            (pack(&data), &data),
+            (gzip("-9", b"aaaaaaaab"), b"aaaaaaaab"),
+        ] {
+            let mut before = 0;
+            for n in 0..packed.len() {
+                let given = all(&packed[..n], 1 << 20).0;
+                assert!(data.starts_with(&given) && given.len() >= before);
+                before = given.len();
+                fails_with(
+                    &packed[..n],
+                    1 << 20,
+                    &given,
+                    ErrorKind::UnexpectedEof,
+                    TOO_SHORT,
+                );
+            }
+            // Only the sums were missing.
+            assert_eq!(before, data.len());
+        }
+        // Of a stored block, each byte that is there.
+        let packed = pack(&data);
+        for n in [15, 16, 17, 18, 22, 23, 1000, 3014] {
+            assert_eq!(all(&packed[..n], 1 << 20).0, data[..n - 15]);
         }
     }
 
-    #[test]
-    fn zeros_after_the_stream_are_counted_and_anything_else_is_damage() {
-        let mut p = pack(b"x");
-        p.extend([0; 10_000]);
-        let tail = Tail {
-            zeros: 10_000,
-            other: false,
-        };
-        assert_eq!(all(&p, 9), (b"x".to_vec(), Ok(tail)));
-        p.push(1);
-        assert!(all(&p, 9).1.unwrap_err().contains("follow"));
-    }
+    // The limit, the input and the end.
 
     #[test]
     fn it_gives_its_limit_and_no_more() {
+        // autorewritten
         let bomb = gzip("-9", &vec![0; 3_000_000]);
         assert!(all(&bomb, 3_000_000).1.is_ok());
         for limit in [0, 1, 65_536, 2_999_999] {
-            let (out, end) = all(&bomb, limit);
-            assert_eq!(out.len() as u64, limit);
-            assert!(end.unwrap_err().contains("over"));
+            let text = format!("it unpacks to over {limit} bytes");
+            let given = vec![0; usize::try_from(limit).unwrap()];
+            fails_with(&bomb[..], limit, &given, ErrorKind::InvalidData, &text);
+        }
+        assert_eq!(all(&pack(b""), 0), (Vec::new(), Ok(Tail::default())));
+        // Damage found along with it is what is said.
+        let mut p = Packer::new();
+        p.fixed(true);
+        p.bytes(b"abc");
+        p.lit(286);
+        let text = "damaged gzip data (a match's length)";
+        fails_with(&p.end()[..], 2, b"ab", ErrorKind::InvalidData, text);
+    }
+
+    #[test]
+    fn the_pieces_it_is_read_in_change_nothing() {
+        // autorewritten
+        let data = mixed(120_000);
+        let packed = gzip("-6", &data);
+        let mut pieces = Vec::new();
+        for piece in packed.chunks(1) {
+            // An interrupted read is only tried again.
+            pieces.extend([Err(ErrorKind::Interrupted), Ok(piece)]);
+        }
+        let reads = Cell::new(0);
+        let mut g = Gunzip::new(
+            Steps {
+                steps: pieces.into_iter(),
+                reads: &reads,
+            },
+            1 << 30,
+        );
+        let mut out: Vec<u8> = Vec::new();
+        let mut buf = [0; 777];
+        loop {
+            match g.read(&mut buf).unwrap() {
+                0 => break,
+                n => out.extend(&buf[..n]),
+            }
+        }
+        assert!(out == data);
+        // The end was asked for once.
+        assert_eq!(reads.get(), 2 * packed.len() + 1);
+        assert_eq!(Box::new(g).finish(), Ok(Tail::default()));
+    }
+
+    #[test]
+    fn the_input_is_read_only_for_a_buffer_that_was_all_given() {
+        // autorewritten
+        let data = mixed(100_000);
+        let packed = pack(&data);
+        let reads = Cell::new(0);
+        let steps = packed.chunks(1).map(Ok);
+        let mut g = Gunzip::new(
+            Steps {
+                steps,
+                reads: &reads,
+            },
+            1 << 30,
+        );
+        assert_eq!(g.read(&mut []).unwrap(), 0);
+        assert_eq!(reads.get(), 0);
+
+        // The buffer is full when a match of 258 might not fit in its 96 KiB.
+        // Before it: the stream's header, and those of two blocks.
+        let full = (96 << 10) - 257;
+        let mut out = vec![0; data.len()];
+        g.read_exact(&mut out[..1]).unwrap();
+        assert_eq!(reads.get(), 10 + 5 + 5 + full);
+        g.read_exact(&mut out[1..full]).unwrap();
+        assert_eq!(reads.get(), 10 + 5 + 5 + full);
+
+        // The rest, the sums and the end, and never again.
+        g.read_exact(&mut out[full..=full]).unwrap();
+        assert_eq!(reads.get(), packed.len() + 1);
+        g.read_exact(&mut out[full + 1..]).unwrap();
+        assert_eq!(g.read(&mut [0; 9]).unwrap(), 0);
+        assert_eq!(reads.get(), packed.len() + 1);
+        assert!(out == data);
+    }
+
+    #[test]
+    fn an_input_that_ended_or_failed_is_not_asked_again() {
+        // autorewritten
+        let mut p = Packer::new();
+        p.fixed(true);
+        p.bytes(b"some data");
+        p.end_block();
+        let packed = p.end();
+        let cut = &packed[..packed.len() - 1];
+        let denied = ErrorKind::PermissionDenied;
+        for (piece, stop, kind, text) in [
+            (cut, Ok(&b""[..]), ErrorKind::UnexpectedEof, TOO_SHORT),
+            (cut, Err(denied), denied, "can't be read: permission denied"),
+            // Even where only the end was to come.
+            (
+                &packed,
+                Err(denied),
+                denied,
+                "can't be read: permission denied",
+            ),
+        ] {
+            let reads = Cell::new(0);
+            let steps = [Ok(piece), stop, Ok(&packed)].into_iter();
+            let input = Steps {
+                steps,
+                reads: &reads,
+            };
+            fails_with(input, 99, b"some data", kind, text);
+            assert_eq!(reads.get(), 2);
+        }
+    }
+
+    /// The input is read ahead, 7 bytes and more, but no further than that:
+    /// so much comes out before it fails.
+    #[test]
+    fn an_input_that_fails_midway_gives_what_was_unpacked_before() {
+        // autorewritten
+        // The first five have codes of 9 bits, the others of 8.
+        let data = b"\xf0\xf1\xf2\xf3\xf4, and more bytes of data";
+        let mut p = Packer::new();
+        p.fixed(true);
+        p.bytes(data);
+        p.end_block();
+        let coded = p.end();
+        // Before each code 48 bits are wanted, and then two bytes are read.
+        let from_codes = |n: usize| match n {
+            ..18 => 0,
+            _ => (2 + (n - 18) / 2 * 2).min(data.len()),
+        };
+        // The first five bytes come with the block's length.
+        let from_stored = |n: usize| match n {
+            ..20 => 0,
+            _ => (n - 15).min(data.len()),
+        };
+        for n in 0..coded.len() {
+            fails_at(&coded, n, &data[..from_codes(n)]);
+        }
+        let stored = pack(data);
+        for n in 0..stored.len() {
+            fails_at(&stored, n, &data[..from_stored(n)]);
+        }
+        // An error among the optional parts isn't passed over with them.
+        let header = b"\x1f\x8b\x08\x1f\0\0\0\0\0\x03\x09\0nine bytename\0comment\0\x12\x34";
+        for n in 0..header.len() {
+            fails_at(header, n, b"");
+        }
+    }
+
+    /// Only GIVEN comes out when reading fails after N bytes, in whatever
+    /// pieces they came.
+    fn fails_at(packed: &[u8], n: usize, given: &[u8]) {
+        // autorewritten
+        for size in [1, 5, 1000] {
+            let steps = packed[..n].chunks(size).map(Ok);
+            let input = Steps {
+                steps: steps.chain([Err(ErrorKind::TimedOut)]),
+                reads: &Cell::new(0),
+            };
+            let text = "can't be read: timed out";
+            fails_with(input, 99, given, ErrorKind::TimedOut, text);
         }
     }
 
     #[test]
     fn a_stream_not_read_to_its_end_is_not_called_sound() {
-        let p = pack(b"some data");
-        let mut g = Box::new(Gunzip::new(&p[..], 100));
-        assert_eq!(g.read(&mut [0; 4]).unwrap(), 4);
-        assert!(g.finish().is_err());
+        // autorewritten
+        let not_all = Err("not read to its end".into());
+        let good = pack(b"some data");
+        let finish_after = |p: &[u8], n: usize| {
+            let mut g = Box::new(Gunzip::new(p, 1 << 20));
+            g.read_exact(&mut vec![0; n]).unwrap();
+            g.finish()
+        };
+        assert_eq!(finish_after(&good, 0), not_all);
+        assert_eq!(finish_after(&good, 4), not_all);
+        // The sums were seen to with the last of the data.
+        assert_eq!(finish_after(&good, 9), Ok(Tail::default()));
+        // Here the buffer was full before them.
+        let long = pack(&vec![7; 98_047]);
+        assert_eq!(finish_after(&long, 98_047), not_all);
+
+        // Damage is told as soon as it's known.
+        let mut p = good.clone();
+        p[good.len() - 1] ^= 1;
+        let wrong = "damaged gzip data (its length is wrong)";
+        assert_eq!(finish_after(&p, 4), Err(wrong.into()));
     }
 }

@@ -114,5 +114,140 @@ class FarmClaim(unittest.TestCase):
         self.assertEqual(self.run_("take", owner="b")[0], 0)
 
 
+class Testbed(unittest.TestCase):
+    """--testbed SERIAL: one claim per BackShot1 testbed, ours by the machine alone, apart from the farm's."""
+    A, B = "S7XMNF0Y787118", "TTSMA259LX00914"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.farm = os.path.join(self.tmp.name, "farm-claim")
+        self.dir = os.path.join(self.tmp.name, "testbed-claim")
+        self.locks = os.path.join(self.tmp.name, "locks")       # never the controller's own: release --force removes a record
+        os.mkdir(self.locks)
+
+    def run_(self, *args, machine="m1", testbed=A, label=None, **env):
+        e = dict(os.environ, FARM_CLAIM_HOST="local", FARM_CLAIM_DIR=self.farm, TESTBED_CLAIM_DIR=self.dir,
+                 FARM_CLAIM_ID=machine, BS1_LOCK_DIR=self.locks, **env)
+        e.pop("FARM_CLAIM_OWNER", None)
+        if label:
+            e["FARM_CLAIM_OWNER"] = label
+        cmd = [sys.executable, TOOL] + list(args) + ["--json"] + (["--testbed", testbed] if testbed is not None else [])
+        p = subprocess.run(cmd, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        self.err = p.stderr.decode()
+        return p.returncode, (json.loads(p.stdout) if p.stdout.strip() else None)
+
+    def expire(self, serial=A):
+        p = os.path.join(self.dir, serial, "claim.json")
+        with open(p) as f:
+            c = json.load(f)
+        c["expires_epoch"] = int(time.time()) - 5
+        with open(p, "w") as f:
+            json.dump(c, f)
+
+    def test_two_machines(self):
+        rc, out = self.run_("take", "--purpose", "phase2 x")
+        self.assertEqual((rc, out["claim"]["testbed"], out["claim"]["machine_id"]), (0, self.A, "m1"))
+        self.assertTrue(out["claim"]["owner"])          # no label: the host's name
+        for op in ("take", "refresh", "check"):
+            rc, out = self.run_(op, machine="m2")
+            self.assertEqual(rc, 2, op)
+            self.assertIn("phase2 x", out["said"])
+        self.assertEqual(self.run_("take", machine="m2", testbed=self.B)[0], 0)     # another testbed
+
+    def test_the_label_is_only_said(self):
+        self.assertEqual(self.run_("take", label="one")[0], 0)
+        rc, out = self.run_("take", label="two")
+        self.assertEqual((rc, out["claim"]["owner"]), (0, "two"))
+        self.assertEqual(self.run_("take", label="two", machine="m2")[0], 2)        # the label isn't enough
+        self.assertEqual(self.run_("release", "--force")[0], 0)
+        self.assertEqual(self.run_("show")[1]["said"], "free")
+
+    def test_expired(self):
+        """Ours: taken again.  Another machine's: exit 4, untouched, until --takeover."""
+        self.run_("take")
+        self.expire()
+        rc, out = self.run_("take", machine="m2")
+        self.assertEqual((rc, out["claim"]["machine_id"]), (4, "m1"))
+        self.assertEqual(self.run_("refresh", machine="m2")[0], 2)
+        self.assertEqual(self.run_("refresh")[0], 0)
+        self.assertEqual(self.run_("take", "--takeover", machine="m2")[0], 2)       # live again
+        self.expire()
+        self.assertEqual(self.run_("take", "--takeover", machine="m2")[0], 0)
+        self.assertEqual(self.run_("take")[0], 2)
+        with open(os.path.join(self.dir, self.A, "history.log")) as f:
+            self.assertIn("take over the expired claim of", f.read())
+
+    def test_force(self):
+        self.run_("take")
+        self.assertEqual(self.run_("take", "--force", machine="m2")[0], 0)
+        self.assertEqual(self.run_("release", "--force")[0], 0)
+
+    def test_release_is_backshot1s(self):
+        """Refused, and pointed there; --force takes this machine's own record away too."""
+        rec, other = (os.path.join(self.locks, s + ".claim") for s in (self.A, self.B))
+        for p in (rec, other):
+            with open(p, "w"):
+                pass
+        self.run_("take")
+        self.assertEqual(self.run_("release"), (2, None))
+        self.assertIn("claim release", self.err)
+        self.assertTrue(self.run_("show")[1]["live"])
+        self.assertTrue(os.path.exists(rec))
+        self.assertEqual(self.run_("release", "--force")[0], 0)
+        self.assertEqual((self.run_("show")[1]["said"], os.path.exists(rec), os.path.exists(other)), ("free", False, True))
+
+    def test_never_cut_short(self):
+        """Ours, live: its end only moves on.  The farm's own claim is as it was."""
+        self.run_("take", "--hours", "20")
+        for args in (("refresh", "--hours", "2"), ("take", "--hours", "2")):
+            c = self.run_(*args)[1]
+            self.assertEqual(c["claim"]["hours"], 20, args)
+            self.assertGreater(c["claim"]["expires_epoch"], time.time() + 19 * 3600, args)
+            self.assertAlmostEqual(c["left"], 20 * 3600, delta=30)
+        self.assertEqual(self.run_("refresh", "--hours", "30")[1]["claim"]["hours"], 30)
+        self.assertEqual(self.run_("take", "--force", "--hours", "2", machine="m2")[1]["claim"]["hours"], 2)     # another's: anew
+        self.run_("take", "--hours", "20", testbed=None, label="a")
+        rc, out = self.run_("refresh", "--hours", "2", testbed=None, label="a")
+        self.assertEqual((out["claim"]["hours"], "left" in out), (2, False))
+
+    def test_apart_from_the_farms(self):
+        self.assertEqual(self.run_("take", testbed=None, label="a")[0], 0)
+        self.assertEqual(self.run_("take", machine="m2")[0], 0)
+        self.assertEqual(self.run_("release", "--force", machine="m2")[0], 0)
+        rc, out = self.run_("show", testbed=None)
+        self.assertIn("held by a", out["said"])
+        self.assertNotIn("testbed", out["claim"])
+        self.assertEqual(sorted(os.listdir(self.farm)), [".lock", "claim.json", "history.log"])
+        # The farm's own: an expired claim is free, --takeover isn't its.
+        self.assertEqual(self.run_("take", "--takeover", testbed=None, label="a")[0], 3)
+
+    def test_hostile_serials(self):
+        for s in ("", ".", "..", "../x", "a/b", "/etc", ".lock", "-x", "a b", "a\n", "a\nb", "$(id)", "x" * 65, "\u00e9"):
+            with self.subTest(serial=s):
+                rc, out = self.hostile(s)
+                self.assertEqual((rc, out), (3, None))
+                self.assertIn("isn't a plain serial number", self.err)
+        self.assertFalse(os.path.exists(self.dir))
+
+    def hostile(self, serial):
+        e = dict(os.environ, FARM_CLAIM_HOST="local", TESTBED_CLAIM_DIR=self.dir, FARM_CLAIM_ID="m1")
+        p = subprocess.run([sys.executable, TOOL, "take", "--json", "--testbed=" + serial], env=e, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=30)
+        self.err = p.stderr.decode()
+        return p.returncode, (p.stdout or None)
+
+    def test_two_at_once_agree_on_a_new_machine_id(self):
+        """The first claims of a machine, for two testbeds at once: one id."""
+        env = dict(os.environ, FARM_CLAIM_HOST="local", TESTBED_CLAIM_DIR=self.dir, HOME=self.tmp.name)
+        env.pop("FARM_CLAIM_ID", None)
+        ps = [subprocess.Popen([sys.executable, TOOL, "take", "--testbed", f"T{i}", "--json"], env=env, stdout=subprocess.PIPE)
+              for i in range(6)]
+        ids = {json.loads(p.communicate(timeout=60)[0])["claim"]["machine_id"] for p in ps}
+        self.assertEqual(len(ids), 1)
+        with open(os.path.join(self.tmp.name, ".config/backotter/farm-claim-id")) as f:
+            self.assertEqual({f.read().strip()}, ids)
+
+
 if __name__ == "__main__":
     unittest.main()

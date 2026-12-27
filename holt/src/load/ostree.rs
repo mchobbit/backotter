@@ -1,5 +1,5 @@
-//! `load` for an ostree system (Fedora's atomic desktops, Bazzite:
-//! docs/design/bazzite.md).  The mount stage builds fstab's tree as for any
+//! `load` for an ostree system (Fedora's atomic desktops, Bazzite, Aurora:
+//! docs/design/bazzite.md, bazzite45-aurora.md).  The mount stage builds fstab's tree as for any
 //! system: the physical root (fstab's `/`, which holds ostree/repo and the
 //! deployments, each with its own etc), /boot, the ESP, and the other
 //! subvolumes.  Its boot stage regenerates nothing: /boot (the Boot Loader
@@ -29,7 +29,9 @@ pub fn of(layout: &Value) -> Option<&Value> {
 
 /// The consistency check of a restored tree at T, as a shell script.  For
 /// every loader entry ostree wrote (boot/loader/entries/ostree-*.conf): its
-/// `linux` and `initrd` files are on the restored /boot, its `ostree=` path
+/// `linux` and `initrd` files are on the restored /boot (named from its top,
+/// or, on a system installed at 45, with `/boot` before that: the link
+/// `boot -> .` that ostree keeps in /boot leads there), its `ostree=` path
 /// leads to a deployment directory (ostree/deploy/STATEROOT/deploy/NAME)
 /// of the restored physical root, and its boot.N is /boot/loader's
 /// loader.N.  Each mismatch is said, and fails the stage: a live backup can
@@ -835,6 +837,45 @@ mod tests {
         assert!(!text(plan(&v, &["--no-nvram"]).stage(Stage::Boot)).contains("efibootmgr"));
     }
 
+    /// The three 45 systems, on the same disk as `kinoite`, plan as it does:
+    /// no problem, the same mounts (/boot writable, though fstab has it `ro`
+    /// since 45), nothing regenerated, and the entries' check with the
+    /// loader.N the dump saw.
+    #[test]
+    fn atomic_45_plans() {
+        let commands = |b: &crate::load::commands::Built, st: Stage| {
+            text(b.stage(st))
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+                .map(|l| format!("{l}\n"))
+                .collect::<String>()
+        };
+        let mounts44 = commands(&plan(&kinoite(), &["--repo", "/srv/repo"]), Stage::Mount);
+        assert!(
+            mounts44.contains("mount -t ext4 -o defaults /dev/vdb2 /mnt/bko-target/boot\n"),
+            "{mounts44}"
+        );
+        for (name, loader) in [
+            ("kinoite45_ostree", "loader.1"),
+            ("bazzite45_ostree", "loader.1"),
+            ("aurora45_ostree", "loader.0"),
+        ] {
+            let v = with(
+                &crate::scenarios::dump(name),
+                &["boot", "efi", "entries", "0", "partition"],
+                crate::json::parse(r#"{"device": "vda1"}"#).unwrap(),
+            );
+            let b = plan(&v, &["--repo", "/srv/repo"]);
+            assert!(b.problems.is_empty(), "{name}: {:?}", b.problems);
+            assert_eq!(commands(&b, Stage::Mount), mounts44, "{name}");
+            let boot = commands(&b, Stage::Boot);
+            assert!(boot.contains(&format!(" want={loader};")), "{name}: {boot}");
+            for no in ["chroot", "dracut", "grub2-mkconfig", "grub2-install"] {
+                assert!(!boot.contains(no), "{name}: {no}: {boot}");
+            }
+        }
+    }
+
     /// The running /var bound from a directory of the physical root (as
     /// openKylin's is, from the root LV's top-level var): that directory,
     /// from the physical root's top; never one outside the physical root's
@@ -1159,6 +1200,15 @@ mod tests {
     /// (.1, the default), the kernel and initramfs, the boot.1 chain.
     #[cfg(target_os = "linux")]
     fn restored(t: &crate::testutil::TempDir) -> String {
+        restored_as(t, "")
+    }
+
+    /// `restored`, the entries' `linux` and `initrd` with PREFIX before
+    /// ostree's path: "" on a system installed at 44 (and, as nothing is
+    /// known to change it, on that one upgraded to 45); "/boot" on one
+    /// installed at 45.
+    #[cfg(target_os = "linux")]
+    fn restored_as(t: &crate::testutil::TempDir, prefix: &str) -> String {
         let root = t.path().to_str().unwrap().to_string();
         let c = "10e6a37fe91449ab0256dc707f50023505f76d29b6d34844b63843d0950f7de6";
         let b = "1cc099369334fad8952283b3221e6d78fd79263e6dedc35ce40302458681d413";
@@ -1194,7 +1244,7 @@ mod tests {
         let v = "7.3.3-200.fc44.x86_64";
         let bls = |ser: u32| {
             format!(
-                "title Fedora\nversion {}\noptions ostree=/ostree/boot.1/default/{b}/{ser} root=UUID=x rw\nlinux /ostree/default-{b}/vmlinuz-{v}\ninitrd /ostree/default-{b}/initramfs-{v}.img\n",
+                "title Fedora\nversion {}\noptions ostree=/ostree/boot.1/default/{b}/{ser} root=UUID=x rw\nlinux {prefix}/ostree/default-{b}/vmlinuz-{v}\ninitrd {prefix}/ostree/default-{b}/initramfs-{v}.img\n",
                 2 - ser
             )
         };
@@ -1330,6 +1380,53 @@ mod tests {
         std::fs::remove_file(format!("{r}/boot/loader")).unwrap();
         let (ok, _, err) = sh(&check_script(&r, None));
         assert!(!ok && err.contains("/boot/loader isn't a symlink"), "{err}");
+    }
+
+    /// Both forms of the loader entries pass the check, on /boot as ostree
+    /// leaves it (with its link `boot -> .`), and in both a missing kernel
+    /// fails it.  The new form needs that link, as GRUB does.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn consistency_check_takes_both_entry_forms() {
+        let b = "1cc099369334fad8952283b3221e6d78fd79263e6dedc35ce40302458681d413";
+        let v = "7.3.3-200.fc44.x86_64";
+        for prefix in ["", "/boot"] {
+            let d = crate::testutil::TempDir::new("ostree-check-forms");
+            let r = restored_as(&d, prefix);
+            let link = format!("{r}/boot/boot");
+            std::os::unix::fs::symlink(".", &link).unwrap();
+            let entry =
+                std::fs::read_to_string(format!("{r}/boot/loader/entries/ostree-2.conf")).unwrap();
+            assert!(
+                entry.contains(&format!(
+                    "\nlinux {prefix}/ostree/default-{b}/vmlinuz-{v}\n"
+                )),
+                "{entry}"
+            );
+            let (ok, out, err) = sh(&check_script(&r, Some("loader.1")));
+            assert!(ok && err.is_empty(), "{prefix:?}: {out}{err}");
+            assert_eq!(
+                out,
+                "ostree: 2 loader entries, each with its kernel, initramfs and deployment\n"
+            );
+
+            let says = |err: &str, file: &str| {
+                err.contains(&format!(
+                    "ostree-2.conf: {prefix}/ostree/default-{b}/{file} isn't on the restored /boot"
+                ))
+            };
+            let kernel = format!("{r}/boot/ostree/default-{b}/vmlinuz-{v}");
+            std::fs::remove_file(&kernel).unwrap();
+            let (ok, _, err) = sh(&check_script(&r, None));
+            assert!(!ok && says(&err, &format!("vmlinuz-{v}")), "{err}");
+            std::fs::write(&kernel, "k").unwrap();
+
+            std::fs::remove_file(&link).unwrap();
+            let (ok, _, err) = sh(&check_script(&r, None));
+            assert_eq!(ok, prefix.is_empty(), "{prefix:?}: {err}");
+            let missed = says(&err, &format!("initramfs-{v}.img"));
+            assert_eq!(missed, !prefix.is_empty(), "{prefix:?}: {err}");
+        }
     }
 
     /// The labeller, with a user attribute in place of security.selinux

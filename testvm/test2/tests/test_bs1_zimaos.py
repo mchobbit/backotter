@@ -1715,6 +1715,8 @@ class Faked(unittest.TestCase):
     def run_it(self, *args, **env):
         r = subprocess.run([BASH, str(DRIVER), *args], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
                            env={"PATH": f"{self.t}/bin:{os.environ['PATH']}", "T": str(self.t), "BS1_CONF": str(self.conf),
+                                # (The testbed's claim: here, never on Chopin.)
+                                "FARM_CLAIM_HOST": "local", "FARM_CLAIM_ID": "test", "TESTBED_CLAIM_DIR": str(self.t / "claims"),
                                 "BS1_KEYS": str(self.t / "keys"), "BS1_STATE": str(self.t / "state"), "HOME": str(self.t),
                                 "TMPDIR": str(self.t), "BS1_PREFIX": "192.0.2",
                                 # Byte order for the driver's globs (zimaos_flush's files): with no
@@ -2178,6 +2180,32 @@ class Restarts(Faked):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.steps(log)[-7:], ["rescue save-run", "rescue entry", "rescue reboot", "sleep 30", *self.GUARD])
         self.assertIn("warning: to-stick's \"BKO rescue\" boot entry may still be in thinkpad's firmware", r.stderr)
+
+    def lose_the_claim(self, at):
+        """The testbed's claim is another controller's from the first ssh command that has AT in it."""
+        (self.t / "theirs").write_text(json.dumps({"owner": "mac-main", "machine": "macbook", "machine_id": "mac", "purpose": "p",
+                                                   "expires": "SOON", "expires_epoch": int(time.time()) + 3600}))
+        M.exe(self.t / "bin/ssh", SSH.replace("\n", f'\ncase "$*" in *{at}*) cp "$T/theirs" "$T/claims/S/claim.json" ;; esac\n', 1))
+
+    def test_phase1_offline_asks_for_the_claim_before_the_backup(self):
+        self.switch("")
+        self.lose_the_claim("bs1-to-stick")
+        r, log = self.run_it("phase1-offline")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("the backup not started", r.stderr)
+        self.assertIn("mac-main", r.stderr)
+        self.assertIn("host to-stick", log)
+        self.assertFalse([x for x in log if x.startswith("rescue backup")], log)
+
+    def test_cycle_offline_asks_for_the_claim_before_each_round(self):
+        """Lost in round 1's last step: round 2's to-stick isn't started."""
+        self.switch("")
+        self.lose_the_claim("boot-check")
+        r, log = self.run_it("cycle-offline", "zimaos-1.8.1", "2", "--erase-serial", "S")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("round 2's to-stick not started", r.stderr)
+        self.assertEqual(log.count("host to-stick"), 1, log)
+        self.assertEqual(log.count("rescue phase2"), 1, log)
 
     def test_cycle_offline_rounds(self):
         for switch in ("", "yes"):

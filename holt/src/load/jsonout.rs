@@ -1443,8 +1443,13 @@ pub fn failed_event(
 /// The program step C runs, by its file name: past a leading `chroot DIR`
 /// and `env NAME=VALUE...` (`chroot /mnt/bko-target grub-install ...` is
 /// grub-install's), and past `sh -c GRUB_KEEP_FALLBACK sh`, which runs
-/// grub-install as its arguments say.  None for a step that runs nothing.
+/// grub-install as its arguments say; vgcfgrestore's behind its look at the
+/// mappings (load/vgname.rs) is vgcfgrestore's.  None for a step that runs
+/// nothing.
 pub fn program_of(c: &Cmd) -> Option<String> {
+    if let Some(argv) = super::vgname::vgcfgrestore_of(c) {
+        return argv.first().cloned();
+    }
     let base = |a: &str| a.rsplit('/').next().unwrap_or(a).to_string();
     let mut i = 0;
     while i < c.argv.len() {

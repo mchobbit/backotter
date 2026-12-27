@@ -56,7 +56,8 @@ Decided 2026-12-14 (decision 5). What it means:
 - **Where things live.** bs1-all, backshot1 and bs1-import-library run on
   Bigfoot as m, from its checkout. Their state is Bigfoot's own: the runs
   (`~/backotter-work/bs1all/`), backshot1's locks
-  (`~/backotter-work/backshot1-locks`, one per testbed disk, per controller)
+  (`~/backotter-work/backshot1-locks`, one per testbed disk, per controller;
+  the claims that keep the other controller off are on Chopin, below)
   and per-testbed state, the run records (`~/backotter-work/backshot1-runs`)
   and the keys (`~/.ssh/backshot1`, with `rest-password`). Nothing of it is
   shared with the Mac.
@@ -85,9 +86,12 @@ Decided 2026-12-14 (decision 5). What it means:
   starts no `sync-hosts`, no image round and no vm work that would starve
   that link or the server, and the session watching BackShot1All says so
   before anything else starts on Bigfoot.
-- **One controller per testbed.** backshot1's locks are per controller, so
-  the Mac can't see Bigfoot's: the Mac drives none of x13, a100, g3 while
-  the run lives (not even `backshot1 --on LANE where`).
+- **One controller per testbed.** backshot1's locks are per controller; the
+  testbed's claim on Chopin (d, "The lane loop") refuses the Mac's changing
+  steps while a lane lives. The Mac runs none that only looks either (not
+  even `backshot1 --on LANE where`: its ssh tries can make a stick refuse
+  others for a while), and a checkout from before the claim must be kept off
+  by hand.
 - **Only Chopin talks to Bigfoot** still holds for every other machine.
   Bigfoot itself asks the REST store's free space locally (`df` of
   `/media/DantePool/backotter-backshots`); from the Mac the probe still goes
@@ -113,7 +117,7 @@ Decided 2026-12-14 (decision 5). What it means:
 
 Show that today's `bko-holt` and `rustic-bko` (one build of each, staged on
 all three drives) do a full bare-metal round trip on real machines for every
-row of `testvm/realworld/backshot1/bs1-all/rows.json`: 56 library rows and 14
+row of `testvm/realworld/backshot1/bs1-all/rows.json`: 56 library rows and 16
 bootstrap rows, 12 more set aside (rows.json `waiting`, below). The
 FreeBSD lane's four rows are outside rows.json ("The FreeBSD block").
 
@@ -121,7 +125,7 @@ FreeBSD lane's four rows are outside rows.json ("The FreeBSD block").
 
 | Lane | conf | Disk | Limits that steer rows | Rows (est. min) |
 |---|---|---|---|---|
-| a100 | `a100.conf` | Samsung 512 GB `S7XMNF0Y787118` | Secure Boot off (since 2026-12-01); its own runs from mybig512 (KDE Linux's from the REST server) | 36 library, 1 bootstrap (1089) |
+| a100 | `a100.conf` | Samsung 512 GB `S7XMNF0Y787118` | Secure Boot off (since 2026-12-01); its own runs from mybig512 (KDE Linux's from the REST server) | 36 library, 3 bootstrap (1194) |
 | x13 | `x13.conf` | Micron 256 GB `214532A60C34` | 256 GB disk; stick in a laptop port, never a hub; USB Ethernet only | 14 library, 3 bootstrap (716) |
 | g3 | `g3.conf` | TWSC 512 GB SATA `TTSMA259LX00914` | the stick's switch (README, "g3's switch"); full runs so far: TUXEDO, ZimaOS, CentOS, Debian 14, Obarun, PCLinuxOS, Linux Lite, Nobara (btrfs; LVM, the default) | 6 library, 10 bootstrap (995) |
 
@@ -129,8 +133,8 @@ The minutes are rows.json's `est_min` summed. A library row's figure is the
 old table's A+B est. (its round on mybig512, A about R+1, B about 2R+3); a
 bootstrap row's is install + 10 (first boot, stage, adopt) + R's two rounds
 + B, with 20 min for an install no run has measured; each row's `notes` says
-which. The a100 lane is the longest: every one of its rows is a library
-run, which goes back to the A100 by Decision 2. g3's comes close, a quarter
+which. The a100 lane is the longest: all but three of its rows are library
+runs, which go back to the A100 by Decision 2. g3's comes next, a quarter
 of it Nobara's LVM run (`lib-nobara-lvm-g3`, its 100 GiB raw volume sent
 both ways). Typing waits aren't
 counted. Three lanes share Bigfoot's link: the 110 MB/s restores measured
@@ -277,7 +281,7 @@ NAME, "serial": SERIAL}}, "rows": [ROW...]}`. A row:
 | `waiting` | string | set aside, and why: the driver skips the row |
 | `notes` | string | |
 
-**Classifying the 43 bootstraps.** A bootstrap row runs when the driver can do
+**Classifying the 44 bootstraps.** A bootstrap row runs when the driver can do
 it end to end from the stick, a person typing a passphrase at a boot being the
 one exception (NEED-PASSPHRASE). Anything else a person must do, an input the
 farm doesn't have, support that isn't on main, or hardware only another
@@ -286,7 +290,7 @@ testbed has sets it aside with `waiting`:
 - 16 are covered by a library row (no reinstall): debian14, deepin, gentoo
   (two runs), guix, kaos, kdelinux, linuxlite, mageia, neon, nitrux, obarun, pika,
   slackware, steamos, tuxedo, void-zbm.
-- 15 are bootstrap rows: alma, anduinos, centos, easyos, kubuntu, lubuntu, mint27, mx, nobara,
+- 16 are bootstrap rows: alma, anduinos, centos, easyos, kubuntu, lmde7, lubuntu, mint27, mx, nobara,
   pclinuxos, pearos, peppermint, puppy, sparky, ultramarine. Six of them have a passing library
   run (Kubuntu, EasyOS, Puppy, pearOS, AlmaLinux, Peppermint), but on
   mybig512 alone: they are newer than the 2026-12-06 copy. If that later
@@ -357,8 +361,8 @@ many rows of each lane need a person.
 
 - **a100:** Ubuntu 26.10's ZFS keystore (typed once at A; Q8 makes B
   hands-free), Manjaro's GRUB cryptodisk (two prompts at A's and at B's boot),
-  Alpine LUKS (one each), Lubuntu and MX 25.4 (their installs, typed at the
-  first boot only); then Aeon, the canary (the newest L, the first
+  Alpine LUKS (one each), Lubuntu, MX 25.4 and LMDE 7 (their installs,
+  typed at the first boot only); then Aeon, the canary (the newest L, the first
   `cycle --hold` and the first relabel); Bazzite, Proxmox, Void ZBM, Gentoo
   systemd LUKS, PikaOS LUKS (run pika-4-20261127-070909, the newest whose
   restore passed; 064355 isn't on mybig512); the other LUKS rows (Devuan to
@@ -385,7 +389,8 @@ The person's part of each lane is over once its last attended row has passed
 its last typed boot: x13's and g3's take longer, since a bootstrap's first
 boot comes after an install of about 20 min (est.). By est_min (typed waits
 not counted): a100's five typed boots fall in the first 80 min, about 15 min
-apart (Guix's GRUB, if it asks, near 95); x13's eight in the first 215 min,
+apart, then the first boots of Lubuntu, MX and LMDE near 95, 150 and 200
+(Guix's GRUB, if it asks, near 255); x13's eight in the first 215 min,
 15 to 25 min apart but about 75 between Kubuntu's first boot and pearOS's;
 g3's seven over about 345 min: one at each bootstrap's first boot, 50 to 90
 min apart (each install, then its hands-free R and B), and Peppermint's three
@@ -761,7 +766,7 @@ found something missing; 2 usage.
 - `LANE/state.json` (temp and rename): `queue` (ids), `current` (`row`,
   `half`, `step`, `since`), `done` (id to halves passed and run names),
   `parked` (id to `step`, `log`, `at`, `reason`), `label_mode`,
-  `entries_baseline`, `where`; `LANE/journal`, the lane's own lines;
+  `entries_baseline`, `where`, `claim_doubt`; `LANE/journal`, the lane's own lines;
   `LANE/bs1-state/` (`BS1_STATE`); `LANE/logs/ROW/NN-STEP.log`, each
   step's whole output; `LANE/WAIT-USER` (the question, while waiting);
   `LANE/continue`; `LANE/pid`.
@@ -771,7 +776,7 @@ found something missing; 2 usage.
 **Journal line:** `ISO-TIME LANE ROW STEP STATUS DETAIL`, UTC
 `2026-12-14T10:00:00Z`, one `write()` of under 4 KiB, `-` for an empty
 field. STEP is `HALF.step` (`A.cycle`, `B.phase1`, `I.bootstrap`, `R.xcheck`)
-or `lane.start|lane.end|label|stage|inputs`. STATUS is one of `START`, `OK`,
+or `lane.start|lane.claim|lane.end|label|stage|inputs`. STATUS is one of `START`, `OK`,
 `FAIL`, `PARKED` (DETAIL: the failed step and its log path), `WAIT-USER`,
 `NEED-PASSPHRASE`, `CONTINUE`, `ALL-DONE` (LANE and ROW `-`; DETAIL `passed=N
 parked=N waiting=N`). The session's Monitor turns `NEED-PASSPHRASE`,
@@ -780,7 +785,30 @@ parked=N waiting=N`). The session's Monitor turns `NEED-PASSPHRASE`,
 **The lane loop** (one process per lane; it holds the testbed's lock on fd 9,
 the file `~/backotter-work/backshot1-locks/SERIAL.lock`, for its whole life
 and passes fd 9 to every backshot1 it starts, so another session's driver is
-refused; env `BS1_STATE`, `BS1_RESTORE_LIMIT=90`):
+refused; env `BS1_STATE`, `BS1_RESTORE_LIMIT=90`). Another controller's is
+refused by the testbed's **claim** on Chopin (`bs1-claim`; README.md,
+"Testbeds"), which the lane takes next:
+
+- Refused at the start, it asks WAIT-USER, as for the lock (`retry` once it is
+  settled, `park` ends the lane).
+- Refreshed every 30 min as long as the lane lives, also while it waits in
+  WAIT-USER for days. A refresh that fails, whatever the reason, is said
+  (`lane.claim FAIL`), stops nothing and is tried again within 10 min.
+- Asked for again before each step that takes backshot1's own lock: more than
+  the steps a resume parks (`verify`, `hold` and `wait-install` too), and
+  lane.end's. Lost (the user forced it elsewhere), or Chopin unreachable with
+  less left of the claim than the step needs (README.md, "Testbeds"):
+  WAIT-USER before that step, `park` parking the row.
+- Released at the lane's end (done, stopped or ended by the user), unless a
+  backup or restore is seen running on the testbed, or it answers but can't
+  say. After a failed or interrupted `phase1`, `phase2`, `cycle`, `bootstrap`
+  or `wait-install`, or once a kexec installer was started, only if the
+  testbed answers that nothing runs. That doubt is `claim_doubt` in the lane's
+  state.json, so it outlasts stops and resumes; only that answer clears it.
+  Killed or crashed, the lane leaves the claim to run out (12 h).
+- What `bs1-claim` said is in `LANE/claim.log`.
+
+The loop:
 
 1. **lane.start:** `where` (none: WAIT-USER "boot LANE's stick or its
    system"); `stage TOOLS` (or `stage --rescue TOOLS` from the stick);
@@ -839,8 +867,8 @@ refused; env `BS1_STATE`, `BS1_RESTORE_LIMIT=90`):
    it and the row goes on, `park` parks it, `retry` runs verify again.
 4. **WAIT-USER:** the lane writes `LANE/WAIT-USER` and the journal line, then
    waits for `LANE/continue` (read and deleted; `go` by default).
-5. **lane.end:** `drive-label own`, `hold off` if on an installed system,
-   `lane.end OK done=N parked=N`.
+5. **lane.end:** `drive-label own`, `hold off` if on an installed system, the
+   claim released (above), `lane.end OK done=N parked=N`.
 
 ### e. bs1-import-library (piece e)
 
@@ -974,7 +1002,7 @@ succeeds. Now per row, not per run:
   on its UPS, and the Mac driving none of the three testbeds.
 - **At the start:** type the disk passphrase when a push asks: an old
   library run's is mybig512's, a bootstrap's the testbed's own
-  `keys/disk-passphrase`; the push says which. About 7 prompts on a100, 8 on
+  `keys/disk-passphrase`; the push says which. About 10 prompts on a100, 8 on
   x13 and 7 on g3 (rows.json's `prompts` per typed boot, counted over each
   row's typed boots).
 - **Any time:** a push that a testbed shows no system: boot its stick (F12;

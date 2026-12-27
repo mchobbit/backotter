@@ -1,0 +1,286 @@
+# Spec: getting BackOtter to users (kotter.dev)
+
+Status: draft 2026-12-27. The user agreed the direction that day: the website
+hosts packages, tarballs and rescue images, and one script downloads,
+installs, upgrades and caches them. The decisions in "Decisions for the
+user" are open. Nothing is built.
+
+Labels: **[D…]** is a decision for the user, with a recommendation.
+**[A…]** is an assumption that a test must check.
+
+## Goal
+
+A Linux user runs one command and gets:
+
+1. BackOtter installed, in the way that suits their system, and easy to
+   upgrade and remove.
+2. The rescue image that belongs to that version, checked, and offered for
+   writing to a USB stick.
+
+Out of scope: installing on the BSDs, illumos and Haiku (their rescue images
+are still offered for download); the systems `bko-backup setup` refuses in v1
+(bko-backup.md, "Refused in v1").
+
+## What exists today
+
+- **The bundle.** `stick/backup-tarball.sh` makes
+  `backotter-backup-VERSION-linux-ARCH.tar` for amd64 and arm64: three static
+  programs (bko-backup, bko-holt, rustic-bko), about 48 MB an architecture,
+  with SHA256SUMS. The same set gives the same bytes.
+- **Its install.** `bko-backup setup`, as root, checks the bundle and copies it
+  to `/usr/local/lib/backotter/`. Every run checks it again and refuses a
+  folder that anyone but root can write.
+- **Fixed paths.** That folder is a constant in two places:
+  `BUNDLE` (backup/src/run/mod.rs) and `BUNDLE_HOLT` (backup/src/tree/mod.rs).
+- **Images.** `stick/img-publish.sh SET` compresses a proven set of images on a
+  build host. It doesn't upload anything. The Linux image was 1.28 GB raw and
+  0.99 GB as `.xz` when measured (img-speed.md). The bundle isn't on the image.
+- **Missing.** No packages, no signatures, no upgrade or uninstall command, no
+  download site. `https://kotter.dev/` answered 404 on 2026-12-27.
+- arm64: the scripts can make its bundle, but bko-backup.md (BB13) records none
+  assembled or tested yet, and img-publish's set of images has no arm64 one.
+
+## What the website holds
+
+```
+https://kotter.dev/sh                      the script
+https://kotter.dev/release/latest.json     the manifest, and latest.json.minisig
+https://kotter.dev/release/VERSION/        tarballs, .deb, .rpm, SHA256SUMS
+https://kotter.dev/deb/                    the APT repository
+https://kotter.dev/rpm/                    the DNF and Zypper repository
+https://kotter.dev/key/                    the public keys
+```
+
+**The manifest** is the one list of what is current. For each file it gives
+the kind, version, architecture, size, SHA-256 and URL. It also has a release
+number that only goes up, and its date. It names which rescue image belongs
+to which bundle version, and says so when an architecture has no image.
+
+The URLs may point elsewhere. [D1] *Recommend:* kotter.dev serves everything
+small, and the images are GitHub release files. GitHub sets no bandwidth
+limit on those; each file must be under 2 GiB, so the Linux image fits. A
+mirror can't change a file unnoticed, because the signed manifest has its
+SHA-256.
+
+A published file never changes. A new build gets a new version. Old versions
+stay available, because an old backup may be easiest to restore with the
+image of its time.
+
+## Which kind each system gets
+
+| System | Gets | Upgraded by |
+|---|---|---|
+| Debian, Ubuntu and their relatives (`apt-get`) | `.deb` from the APT repository | the system's own updates |
+| Fedora, RHEL and relatives (`dnf`), openSUSE (`zypper`) | `.rpm` from the RPM repository | the system's own updates |
+| Any other Linux that setup accepts | the tarball | running the script again |
+| A system in "Refused in v1" | no install; the image and "try it" are offered | |
+
+The choice follows the package manager that is there, not a list of distro
+names. An immutable system is recognised first and never gets a package.
+
+The programs are static, so one `.deb` and one `.rpm` for each architecture
+serve every version of every distro. [D2] *Recommend:* no Arch, Alpine, Void
+or other packages at first; those systems use the tarball.
+
+## The packages
+
+- **Same bytes.** Each package holds the three programs from the same
+  `backup-bin` set as the tarball, with its SHA256SUMS. The build must not
+  strip or change them (that would break SHA256SUMS).
+- **Place.** Packages may not own files in `/usr/local`. They use
+  `/usr/libexec/backotter/`, and `/usr/sbin/bko-backup` is a link to it.
+  [A1] SELinux on Fedora lets the timer run programs from there.
+- **What this needs in bko-backup.** The two fixed paths become "the folder
+  this program runs from", if it is one of the two known places. The service
+  file and cron line already name a path, so setup writes the right one.
+  Setup run from the package's folder copies nothing.
+- **The package doesn't set up backups.** It installs files and prints "now run
+  `sudo bko-backup setup`". Setup needs answers and a password.
+- **Upgrade during a backup.** A package manager may replace the programs while
+  a run is using them. The run must not mix versions: it opens bko-holt and
+  rustic-bko when it checks them, and starts them from those open files
+  afterwards. [A2] This works inside the run's private mount namespace.
+- **Removing.** Removing the package stops and removes the timer or cron file.
+  It never touches backups, and it leaves `/var/lib/backotter/` (the settings
+  and the repository password) and says so. An APT purge doesn't delete it
+  either: that password may be the user's only copy.
+- **One kind at a time.** If the tarball's copy is there, the script asks to
+  switch: it installs the package, points the timer at it, checks that, then
+  removes the old copy. Setup refuses to continue while both are there.
+
+## The script
+
+One POSIX `sh` file. It is also shipped inside the bundle and the packages as
+`backotter-get`, so an installed machine can fetch an image without piping
+anything from the web.
+
+```
+curl -fsSL https://kotter.dev/sh | sh
+wget -qO- https://kotter.dev/sh | sh
+```
+
+The site shows both, and a third way: download, read, then run.
+
+### Rules
+
+- Everything is inside functions, and the last line calls `main`. A download
+  that is cut short runs nothing.
+- Questions are read from `/dev/tty`, since the pipe is the script's input.
+  With no terminal it does only what its options say, or stops.
+- It starts as the normal user and downloads as that user. It says why it
+  needs root before it asks, then uses `sudo`, `doas` or `run0`, whichever is
+  there. If none is, it prints the commands for root to run.
+- It never installs other software without asking.
+- Running it again is safe: it upgrades what is old and says "up to date"
+  when nothing is.
+- It sends nothing about the machine. The server sees only which files are
+  downloaded.
+
+### Menu
+
+1. **Install or upgrade BackOtter.**
+2. **Get the rescue image**, and offer to write it to a USB stick.
+3. **Try it without installing.**
+4. **Remove BackOtter.**
+
+As options: `sh -s -- install | image | try | remove`, with `--yes`,
+`--tarball` (no package) and `--version V`.
+
+After an install it always offers the image. It says plainly that an image
+kept only on this computer is no help when this computer's disk fails.
+
+### Try it without installing
+
+bko-holt and rustic-bko run without being installed, so "try it" can show the
+machine's layout (`bko-holt dump`) and make a manual backup. `bko-backup run`
+can't do this today: it needs the settings that setup writes, and it runs only
+the installed bundle.
+
+[D3] *Recommend:* "try it" uses the tarball (about 48 MB), unpacked in a
+temporary folder that belongs to root and is removed afterwards. Running
+straight from the image means downloading over 1 GB and mounting it as root
+for the same three programs. The files should still go on the image
+(bko-backup.md, open question 2), so that a stick can install or run BackOtter
+on a machine with no network.
+
+## The cache
+
+- **Place.** `/var/cache/backotter/images/`, owned by root. The user's own
+  `~/.cache/backotter/` holds a download only until it has been checked and
+  moved.
+- **Not `~/.backotter`:** root would be trusting files that a normal user can
+  change, and every whole-machine backup would hold the image. bko-backup
+  leaves out only `/var/cache/backotter/rustic` today. [D4] *Recommend:* leave
+  out the contents of `images/` as well. That is a small exception to "a
+  restore gives back everything", for files that can be downloaded again.
+- **Downloads** go to a `.part` file, resume where they stopped, and get their
+  final name only after the SHA-256 matches. Free space is checked first.
+- **Old images** are removed only after the new one is checked. [D5]
+  *Recommend:* keep the previous one too, so a bad image leaves a way back.
+- **Raw or `.xz`:** `.xz` saves about a quarter of the Linux image and needs `xz`
+  on the machine. [D6] *Recommend:* the script downloads the raw Linux image.
+  img-publish-host.sh deletes the raw copy today, so it must learn to keep it.
+  The other images shrink far more and stay `.xz`.
+
+## Writing the USB stick
+
+This erases a disk, so it belongs in bko-backup (Rust, tested), not in the
+script: `bko-backup stick write IMAGE`.
+
+- It lists only removable or USB disks, with model, size and serial. It
+  refuses any disk that the running system uses. It asks the user to type the
+  word `ERASE`.
+- **A stick that is already BackOtter's** may hold things a raw write destroys:
+  other machines' settings on the config partition, and whole backups on
+  partition 4 (stick-backup.md). It refuses a stick with a partition 4. It
+  copies the config partition's `backotter/` folder off first and puts it back
+  afterwards, checking it.
+- It reads the stick back and compares it with the image before saying "done".
+- Then, if setup has been done, it runs the existing `bko-backup stick`, so the
+  stick knows this machine.
+
+## Trust
+
+| Danger | Protection |
+|---|---|
+| Someone alters the download on the way | HTTPS |
+| A mirror serves another file | SHA-256 in the manifest |
+| kotter.dev is broken into, on an installed machine | the signature: the public key is inside the installed program |
+| kotter.dev is broken into, on a first install | **none that is automatic**: the script itself could be replaced |
+| The site offers an old version with a known bug | the release number may not go down; the manifest's date is shown |
+| A normal user swaps a file before root uses it | root copies the file first, then checks its own copy |
+
+- **First install.** The script holds the version and the SHA-256 of the
+  tarballs and packages, written in when a release is made. So `sh`'s first
+  check needs only `sha256sum`. Few systems have a signature checker that a
+  shell script could count on.
+- **After that,** a new `bko-backup verify-release` checks the manifest's
+  signature. The script calls the *installed* program, never the one it has
+  just downloaded.
+- **Keys.** [D7] *Recommend:* a minisign key for the manifest, and a separate
+  GPG key for the APT and RPM repositories (both need GPG). Both are kept
+  offline by the user, with a backup copy. Claude never handles them. The
+  program holds a second, unused public key, so a lost first key can be
+  replaced.
+- **Checking in Rust.** bko-holt and bko-backup have no outside dependencies on
+  purpose. [D8] *Recommend:* allow one, `minisign-verify` (it has none of its
+  own), copied into the repository so builds stay offline. Writing our own
+  signature code would be riskier.
+- The site also publishes the key's fingerprint, and the README in the public
+  repository repeats it. A careful user can compare the two.
+
+## Making a release
+
+`stick/release.sh VERSION`, on Bigfoot under its farm claim, only on the
+user's say-so:
+
+1. Refuses unless the bundle is a whole `backup-bin` set and the images passed
+   img-publish's checks.
+2. Makes the tarballs, packages, repositories, manifest and the script with
+   its SHA-256 values.
+3. Stops. The user signs on their own machine.
+4. Uploads to a staging address, and installs from there in the test guests
+   below.
+5. On the user's yes: uploads the files first, and the manifest and script
+   last, so nobody is pointed at a file that isn't there yet.
+
+A broken release is withdrawn by a new release with a higher number.
+
+## Before the first public release: legal checks
+
+These need an answer from someone qualified; this spec only names them.
+
+- **Source code.** Publishing the images means passing on GPL programs (Linux,
+  GRUB and many more), which brings a duty to offer their source.
+- **Ubuntu's name.** The Linux image is a changed Ubuntu. Canonical's rules on
+  passing on changed versions, and on its trademarks, must be read.
+- **ZFS and firmware** on the images: the terms for passing them on.
+
+## Build steps
+
+| Step | What | Proof |
+|---|---|---|
+| DI1 | bko-backup runs from either folder; programs started from open files | unit tests; a QEMU run with the bundle swapped halfway |
+| DI2 | `.deb` and `.rpm` from the backup-bin set; removal | install, setup, run, upgrade, remove in debian13, ubuntu26, a Fedora guest with SELinux on, and leap16 |
+| DI3 | the manifest, `verify-release`, the keys' procedure | tests with a wrong key, an altered file and an older release |
+| DI4 | the script: install, upgrade, remove, try, cache | `dash`, `bash` and busybox `sh`; every guest family, and a cut-off at each step |
+| DI5 | `bko-backup stick write` | QEMU USB disks: a blank one, one with settings, one with partition 4, the system's own disk |
+| DI6 | release.sh, repositories, staging site | a full release to staging, installed from there |
+| DI7 | the bundle on the Linux image | an image round; install and run from the stick with no network |
+| DI8 | the public site and the first release | the user's go, after the legal checks |
+
+DI1, DI3 and DI5 don't depend on each other. DI2 needs DI1. DI4 needs DI1 to
+DI3. DI7 can come later.
+
+## Decisions for the user
+
+| | Question | Recommended |
+|---|---|---|
+| D1 | Where do the large images live? | GitHub releases; everything else on kotter.dev |
+| D2 | Which packages first? | `.deb` and `.rpm` only; tarball for the rest |
+| D3 | What does "try it" run from? | The small tarball; the image when there is no network |
+| D4 | Leave cached images out of backups? | Yes |
+| D5 | How many old images to keep? | One |
+| D6 | Raw or `.xz` Linux image? | Raw |
+| D7 | Which keys, and who holds them? | minisign and GPG, offline, only the user |
+| D8 | Allow one outside Rust library? | Yes, `minisign-verify` |

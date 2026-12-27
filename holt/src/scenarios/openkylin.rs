@@ -86,7 +86,7 @@ fn vg_text() -> String {
 /// with /home and /root bound from it; /backup noauto.  GRUB (no shim) in
 /// EFI/openkylin, /boot/loader -> loader.0 with ostree-1.conf and
 /// ostree-2.conf, kylin's ostree-aware update-initramfs, dpkg's database.
-fn openkylin_tree() -> Tree {
+pub(super) fn openkylin_tree() -> Tree {
     use crate::efi::GLOBAL;
     let (c, b, k) = (CSUM, BOOTCSUM, KV);
     let t = Tree::new("scn-openkylin3");
@@ -727,6 +727,10 @@ fn openkylin_refusals() {
         ),
         "opens with the key file \"/etc/keys/root.key\"",
     );
+    // With no key of it back, no count of the lost keyslots either.
+    let keyed = with(&["storage", "crypttab", "0", "key_file"], Value::from("/etc/keys/root.key"));
+    let notes = openkylin_plan(&keyed, &[]).notes;
+    assert!(!notes.iter().any(|n| n.contains("keyslots a passphrase")), "{notes:?}");
     has(
         &with(
             &["storage", "crypttab", "0", "options"],

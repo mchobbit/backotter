@@ -212,7 +212,9 @@ chmod 755 "$W/bin/ssh"
 echo 127.0.0.1 >"$W/state/rescue-ip"
 # (TMPDIR: stage's temporary tree, where GhostBSD's ISO is linked, not copied.)
 mkdir -p "$W/tmp"
-b() { BS1_CONF=$W/bs1.conf BS1_KEYS=$K BS1_STATE=$W/state BS1_LOCK_DIR=$W/lock TMPDIR=$W/tmp PATH=$W/bin:$PATH bash "$HERE/backshot1/backshot1" "$@" </dev/null; }
+# (The testbed's claim in $W too, never on Chopin.)
+b() { FARM_CLAIM_HOST=local FARM_CLAIM_ID=qemu TESTBED_CLAIM_DIR=$W/claims \
+    BS1_CONF=$W/bs1.conf BS1_KEYS=$K BS1_STATE=$W/state BS1_LOCK_DIR=$W/lock TMPDIR=$W/tmp PATH=$W/bin:$PATH bash "$HERE/backshot1/backshot1" "$@" </dev/null; }
 
 T=$W/tools
 rm -rf "$T"

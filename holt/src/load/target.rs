@@ -3264,6 +3264,10 @@ pub(crate) fn partition_heads(record: &str, tgt: &str, ss: u64, sys: &Sys) -> Op
     Some(crate::bytes::sha256_hex(&all))
 }
 
+/// What `check_target` says of a target that this session's restore wrote and
+/// that shows no identifier of the layout's: status asks `asmade` then.
+pub(crate) const UNTOLD: &str = "what is on it now isn't told for the restore's own";
+
 /// OWN: load's own is on T (`loads_own`), from an earlier stage of this
 /// layout: a mount under --target, or one of the layout's pools imported
 /// there.  Neither need be in `in_use` (load's own mounts aren't, and a
@@ -3418,7 +3422,7 @@ fn check_target(
             m.problems.push(about(
                 ProblemCode::Other,
                 format!(
-                    "{who}: this session's restore wrote the target, and what is on it now isn't told for the restore's own ({what}): nothing is done to it; if something else wrote there since, the restore on it is damaged, and is to be made again from the start"
+                    "{who}: this session's restore wrote the target, and {UNTOLD} ({what}): nothing is done to it; if something else wrote there since, the restore on it is damaged, and is to be made again from the start"
                 ),
             ));
             return;

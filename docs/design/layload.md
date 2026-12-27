@@ -227,6 +227,7 @@ others:
 | Mark | Written | Gone | What goes by it |
 |---|---|---|---|
 | `left/DISK` | as `partition` or `format` begins, and as `partition`, `assemble` or `format` ends, stops or fails (not `assemble` or `format` whose first command failed and changed nothing) | its contents, as soon as `mount`, `restore`, `boot` or (with the tree mounted) `close` has ended well: the volumes are there, whoever made them (the file stays: load made something on the disk, and `boot` or `close` ended with files there that load didn't copy) | what may be made anew without `--erase`, and whether `format` is due (below); whether the copy was made by hand, and `boot` has ended on it; `next` |
+| `made/DISK` (not on Linux, nor where every target shows the layout's own identifiers) | as `partition`, `assemble` or `format` ends: the kind and identifier of what is on each partition of the targets; not where something the stages made shows no identifier | as one of the three begins | `status` alone: whether a target with none of the layout's identifiers (an MBR with signature 0, and UFS and HAMMER2, which get an identifier of their own: NetBSD, OpenBSD, DragonFly) still holds what load made there, so that the rows are shown.  Only the kind and the identifier of each are compared: what changed behind an identifier that stayed (files, a dd that misses the superblock) isn't seen.  Beside a next stage, status says to name the disk with `--erase`, and which stages then make anew.  Any other run without `--erase` is refused on it (`load/asmade.rs`) |
 | `copied/DISK` | as `restore` begins: the snapshot; as it ends, that the copy is whole | as `partition` begins or `format` ends; after a copy that wrote nothing it names the one it named before | which backup's files are there; in text mode, whether the copy of them ended |
 | `partitioned/TARGET` | as `partition` ends | as `partition` begins | the target's table is load's ("Safety", 2) |
 | `STAGE.unfinished` (`partition`, `assemble`, `format`) | as STAGE begins; `assemble`'s says too what of what it makes was open then, and the members of the arrays that hold what they held (below) | as it ends, or its first command failed and changed nothing; `assemble`'s and `format`'s also as `partition` begins, and where `left` goes | STAGE's row is "partly", and `--through` runs it again; `mount` is refused (not for `partition`'s) |
@@ -849,7 +850,8 @@ efivarfs bound in):
      `ESP/EFI/Linux` (each checked against the dump's size), nothing
      remade.  Refused by name: genkernel, an unknown generator (images in
      /boot, no install.conf, no dracut), dracut- and ukify-made UKIs, other
-     layouts, an image at `/lib/modules/K/initrd`; at plan time also a ZFS
+     layouts, an image at `/lib/modules/K/initrd` (but not the kept
+     generic UKI's own, from the backup); at plan time also a ZFS
      root and split-usr (a musl CHOST is a note).  All of GF1-GF8 is code
      only so far: the guests that test it aren't built (gentoo.md,
      "Status").  installkernel's `.old` copies come back as they were,
@@ -2508,7 +2510,14 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   key and its keyslot in `boot` (Gentoo, gentoo-finish.md GF6a and GF7).
   load refuses a dmcrypt entry whose device the layout doesn't restore,
   whose key file wasn't there or isn't in the backup, and a detached
-  header or loop file.
+  header or loop file.  Where the dump recorded which slot dmcrypt's key
+  file opens (`content.crypttab_key_file`; 2026-12-26), that slot comes back
+  as crypttab's does, above, and the new passphrase never takes its cost:
+  LUKS2, the first keyslot's that no token holds and no recorded key file
+  opened, or, when `key_files` has all the others, the first of those (such
+  a file holds the passphrase itself: `gentoo-luks`); LUKS1, the first
+  active slot's, or, where that is the key file's, the record's
+  `other_iterations`.  With no record: as in the next item.
 - The restored keyslots of such a container (as on Manjaro's GRUB-read
   path, and the hook's without a recorded slot) aren't the source's slot
   for slot (a recorded one is, above): without `--key-file`, slot 0 is

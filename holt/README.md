@@ -180,6 +180,8 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   `src/load/peppermint.rs`), Ubuntu 24.04 and 26.04, Linux Mint 22,
   Linux Mint 27 (Ubuntu 26.04 underneath with initramfs-tools; live-installer's
   encrypted install: LUKS2 ext4 / without LVM, ext4 /boot, a swapfile; docs/design/mint27.md),
+  LMDE 7 (Linux Mint Debian Edition: Debian 13 underneath, GRUB in EFI/debian; live-installer's encrypted install:
+  LVM inside LUKS2, ext4 /boot; not LMDE 6; docs/design/lmde.md),
   SparkyLinux 8 (Debian 13 underneath, its Calamares encrypted install: /boot inside LUKS1; docs/design/sparky.md),
   Pop!_OS 24.04, Vanilla OS 3, Zorin OS 18, KDE neon 24.04, AnduinOS 2, elementary OS 8, TUXEDO OS 24.04, Arch Linux, CachyOS, Artix Linux, Omarchy,
   EndeavourOS, Manjaro, Garuda Linux, BigLinux, Alpine Linux 3, AerynOS, Solus 4, Void Linux (also on a ZFS root with ZFSBootMenu, its boot environments), Chimera Linux,
@@ -193,7 +195,7 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   docs/design/steamos.md), GNOME OS 51 (its systemd-sysupdate A/B `/usr`,
   erofs on dm-verity, as raw GPT partitions, `src/sysupdate/gnomeos.rs`;
   `load` by `src/load/gnomeos.rs`, the root's LUKS2 header kept; `master`,
-  50 and 52 refused; docs/design/gnome-os.md), Fedora 44 and 45, Ultramarine 45 (a Fedora 45 remix, its Anaconda install; docs/design/ultramarine.md), Nobara 44 (a Fedora 44 remix, its Calamares install; docs/design/nobara.md), Bazzite 44, Rocky Linux 10, AlmaLinux 10 (Rocky 10's EL10 base, shim in EFI/almalinux; docs/design/alma.md), CentOS Stream 10 (the EL10 base, shim in EFI/centos, three LUKS2 partitions without LVM; docs/design/centos.md), Mageia 10 (urpmi, GRUB 2 without shim, docs/design/mageia.md), PCLinuxOS (any VERSION_ID, which is the year; Red Hat's nash mkinitrd, GRUB 2 without shim; its root not on LUKS, LVM or md, docs/design/pclinuxos.md), OpenMandriva Lx ROME (any VERSION_ID, which follows the rolling snapshot, with VERSION_CODENAME=rome, not Rock; GRUB 2 without shim, dracut with libarchive's bsdcpio; docs/design/openmandriva.md), openSUSE
+  50 and 52 refused; docs/design/gnome-os.md), Fedora 44 and 45, Ultramarine 45 (a Fedora 45 remix, its Anaconda install; docs/design/ultramarine.md), Nobara 44 (a Fedora 44 remix, its Calamares install; docs/design/nobara.md), Bazzite 44 and 45, Aurora 45, Rocky Linux 10, AlmaLinux 10 (Rocky 10's EL10 base, shim in EFI/almalinux; docs/design/alma.md), CentOS Stream 10 (the EL10 base, shim in EFI/centos, three LUKS2 partitions without LVM; docs/design/centos.md), Mageia 10 (urpmi, GRUB 2 without shim, docs/design/mageia.md), PCLinuxOS (any VERSION_ID, which is the year; Red Hat's nash mkinitrd, GRUB 2 without shim; its root not on LUKS, LVM or md, docs/design/pclinuxos.md), OpenMandriva Lx ROME (any VERSION_ID, which follows the rolling snapshot, with VERSION_CODENAME=rome, not Rock; GRUB 2 without shim, dracut with libarchive's bsdcpio; docs/design/openmandriva.md), openSUSE
   Tumbleweed, openSUSE Leap 16, openSUSE MicroOS and Aeon (transactional-update, any snapshot: their own boot arm,
   docs/design/aeon.md), NixOS 26.05 and Guix System (no VERSION_ID; its store GRUB-less, docs/design/guix.md),
   Slackware 15 (and -current, by its VERSION_CODENAME, at VERSION_ID 15.0 or
@@ -233,10 +235,15 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   container, or on plain GPT partitions from its installer's custom
   mode: XFS physical root, btrfs /data, ext4 /srv and noauto /backup;
   docs/design/openkylin.md, openkylin-custom.md);
-- ostree (image-mode) systems among them: Bazzite 44, Fedora's atomic
-  desktops (Silverblue and Kinoite 44, which say `fedora 44`; not 45), and
-  openKylin 3.0, told apart
-  by ostree's own markers (`src/ostree.rs`).  `load` version 1 refuses
+- ostree (image-mode) systems among them: Bazzite 44 and 45, Aurora 45,
+  Fedora's atomic desktops at 44 and 45 (Silverblue and Kinoite, which say
+  `fedora`; `dump` takes any Fedora with an `OSTREE_VERSION` at those
+  releases, but only Kinoite has been looked at), and openKylin 3.0, told apart
+  by ostree's own markers (`src/ostree.rs`).  None of these at 45 has been
+  restored yet (docs/design/bazzite45-aurora.md, P3).  `dump` refuses the
+  same images when bootc's own composefs backend installed them, not ostree
+  (`/` is mounted from a composefs image by its digest), whatever os-release
+  says: that backend can require fs-verity, which a backup doesn't keep.  `load` version 1 refuses
   some of their layouts: BIOS boot, LUKS and LVM unless the system is
   openKylin (whose update-initramfs makes its own initramfs under
   /boot/ostree), no
@@ -708,7 +715,7 @@ hand, then `--only boot`.
   or the top-level `cryptsetup_key_type`, and a container with one
   (gpg's) needs --key-file.
 - `boot.ostree`, on an ostree system (Fedora's atomic desktops, Bazzite,
-  openKylin): the booted deployment, every deployment, the loader entries
+  Aurora, openKylin): the booted deployment, every deployment, the loader entries
   and the deployment each leads to, composefs's and the repository's
   settings, bootupd's state file, whether `update-initramfs` writes under
   /boot/ostree (`update_initramfs_ostree`), grubenv's boot counting keys,
@@ -721,7 +728,13 @@ hand, then `--only boot`.
 `bko-holt load --help` lists the stages and flags.  `plan` (the default)
 makes every check and prints every command the writing stages would run;
 `status` says what's on the target disks now, read from the disks, and which
-stage is next.  The writing stages, `partition`, `assemble`, `format`,
+stage is next.  It looks at tables, file systems and mounts, not at every
+file: files that somebody changed or deleted after the restore, or damage
+that leaves a file system's identifier as it was, aren't seen.  On NetBSD,
+OpenBSD and DragonFly, a restored disk may show nothing that is the source's;
+`status` knows it by what this session's stages noted; every other run needs
+`--erase` for it, which wipes only where a stage makes something anew.  The
+writing stages, `partition`, `assemble`, `format`,
 `mount`, `restore`, `boot` and `close`, run those commands with `--commit`
 (without it they print them), and read the disks back after each stage to
 see it took.  `--through close` with `--repo` is a whole restore.
@@ -757,6 +770,21 @@ source's volume key.  Where GRUB reads /boot from the container, its
 passphrase's keyslot is PBKDF2.  A kept header with a LUKS2 requirement no
 cryptsetup restores (`opal`, `offline-reencrypt`) is a problem too
 (`kept_header_requirement`).
+
+A LUKS container that load makes anew gets one passphrase's keyslot
+(`--key-file`'s, or the one asked for) and one for the restored key file it
+knows (crypttab's, the initramfs's or one the dump found).  Where the source
+had more keyslots than that, a second passphrase's for one, the plan has a
+note (`luks_keyslots_lost`): how many there were, how many come back, and that
+any other passphrase or key file has to be added again on the restored system
+(`cryptsetup luksAddKey`, with `--pbkdf=pbkdf2` where GRUB reads /boot from a
+LUKS2 one).  A LUKS2 token's keyslot isn't counted, unless the token only marks
+a passphrase's (deepin's, `luks2-keyring`); a LUKS1 one clevis bound is, as the
+dump doesn't record luksmeta, which says so.  Where crypttab has a key file, no
+`--key-file` is given and no passphrase is asked for, an older note stands
+instead: only the key file's keyslot comes back (its code in `--json` is
+`other`).  A LUKS2 header kept by `dump --keep-luks-header` brings them all
+back, but for one with a requirement that load refuses (above).
 
 A volume group whose LVM metadata the dump couldn't read on any of its PVs
 (a PV's content has `metadata_error`) isn't in `storage.lvm`: `dump` warns of

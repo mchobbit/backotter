@@ -112,6 +112,7 @@ chimera	*	Chimera Linux	chimera-zfs	unsettled	uefi gpt ext4 vfat swap zfs	6	os_u
 chimera	*	Chimera Linux	chimera-uefi	workaround	uefi gpt ext4 vfat swap lvm luks	7	os_unsupported	?	-	-
 anduinos	2	AnduinOS 2	anduinos2	native	uefi gpt vfat swap btrfs	6	os_unsupported	?	-	-
 linuxmint	27	Linux Mint 27	-	native	uefi gpt vfat luks ext4	6	os_unsupported	?	-	-
+linuxmint	7	LMDE 7	-	native	uefi gpt ext4 vfat swap lvm luks	6	os_unsupported	?	-	-
 parrot	7	Parrot OS 7	parrot7	native	uefi gpt vfat luks btrfs	6	os_unsupported	?	-	-
 openmandriva	*	OpenMandriva Lx ROME	-	native	uefi gpt vfat luks ext4	6	os_unsupported	?	-	-
 openmamba	*	openmamba	openmamba	native	uefi gpt vfat luks btrfs	6	os_unsupported	?	-	-
@@ -127,6 +128,8 @@ slackware	15	Slackware 15	slackware15	native	bios mbr ext4 swap	7	os_unsupported
 slackware	15	Slackware 15	slackware15-uefi	workaround	uefi gpt xfs vfat swap	7	os_unsupported	?	-	-
 vanilla	3	Vanilla OS 3	vanilla3	no	-	1	os_unsupported	?	-	-
 bazzite	44	Bazzite 44	-	no	-	1	os_unsupported	?	-	-
+bazzite	45	Bazzite 45	-	no	-	1	os_unsupported	?	-	-
+aurora	45	Aurora 45	-	no	-	1	os_unsupported	?	-	-
 steamos	3	SteamOS 3	steamos3	no	-	1	os_unsupported	?	-	-
 kde-linux	*	KDE Linux	kdelinux	no	-	1	os_unsupported	?	-	-
 kde-linux	*	KDE Linux	kdelinux-luks	no	-	1	os_unsupported	?	-	-

@@ -18,6 +18,7 @@
 //! (`dry_stage`).
 
 use super::anew;
+use super::asmade;
 use super::codes::{FailureCode, Problems};
 use super::commands::Cmd;
 use super::jsonout::{self, FailFacts};
@@ -406,7 +407,8 @@ fn stderr_tail(err: &str) -> Vec<&str> {
     tail
 }
 
-/// How step C, PROG, failed with STATUS: `PROG failed (STATUS)`, then its
+/// How step C, PROG (vgcfgrestore where vgname.rs's script runs it, as in
+/// the events), failed with STATUS: `PROG failed (STATUS)`, then its
 /// standard error's TAIL, a line each.  For the archiver, the cause its
 /// standard error ERR gives where its last lines don't
 /// (`crate::sftp::archiver_cause`: ssh's reason an sftp login failed, which
@@ -424,6 +426,8 @@ fn failed_text(
     err: &str,
     tail: &[&str],
 ) -> String {
+    let behind = super::vgname::vgcfgrestore_of(c).and_then(|a| a.first());
+    let prog = behind.map_or(prog, String::as_str);
     // Said already: in the tail's lines joined as the cause joins its own
     // (a `Message:` paragraph of 2 or 3 lines is in no one tail line).
     let joined = tail
@@ -2306,6 +2310,12 @@ fn run_core(
             let _ = unmount_leftovers(s, layout, sys, &mut log);
         }
         if unfinishing {
+            // What it makes anew isn't as the last one left it.
+            for f in status::disk_marked(asmade::MADE, &p.mapping, &p.system, sys) {
+                if let Err(e) = forget_mark(sys, &f) {
+                    log_line(&mut log, &format!("note: {e}"));
+                }
+            }
             if let Err(e) = write_mark(sys, &status::unfinished_marker(s), &umark) {
                 if opts.json {
                     log_line(&mut log, &format!("FAILED: {e}"));
@@ -2977,6 +2987,13 @@ fn run_core(
             let heads = restart_heads(layout, &p, sys);
             let text = status::restart_mark_text(layout, &p.mapping, &boot, ev.clock_boot, &heads);
             if let Err(e) = write_mark(sys, &status::format_began_marker(), &text) {
+                log_line(&mut log, &format!("note: {e}"));
+            }
+        }
+        // What the targets hold now, for status (load/asmade.rs).  Unwritten,
+        // status refuses the targets that it can't tell otherwise.
+        if s.makes() {
+            if let Err(e) = write_records(sys, &asmade::marks(s, layout, opts, sys)) {
                 log_line(&mut log, &format!("note: {e}"));
             }
         }
@@ -4533,6 +4550,23 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.ends_with("x: warning: two\n    x: 1 failed"), "{e}");
+    }
+
+    /// vgcfgrestore's failure names it where vgname.rs's script runs it, as
+    /// the events do; any other script's says sh.
+    #[test]
+    fn a_failed_vgcfgrestore_behind_its_script() {
+        use std::os::unix::process::ExitStatusExt;
+        let opened = [super::super::vgname::Opened { name: "vg0".into(), uuid: None }];
+        let plain = Cmd::new(&["vgcfgrestore", "--file", "/run/x.vg", "vg0"]);
+        let c = super::super::vgname::restore_step(&opened, "vg0", plain.clone());
+        let other = Cmd::new(&["sh", "-c", "vgcfgrestore vg0"]);
+        let status = std::process::ExitStatus::from_raw(5 << 8);
+        for (c, prog) in [(&c, "vgcfgrestore"), (&plain, "vgcfgrestore"), (&other, "sh")] {
+            let e = failed_text(c, &c.argv[0], &status, "no", &["no"]);
+            assert_eq!(e, format!("{prog} failed (exit status: 5):\n    no"));
+        }
+        assert_eq!(c.argv[0], "sh");
     }
 
     /// The archiver's failure says what its last lines leave out: ssh's

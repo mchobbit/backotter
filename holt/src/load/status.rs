@@ -984,6 +984,9 @@ pub fn rows(
 pub(crate) struct Reading<'a> {
     pub rows: Vec<(Stage, State, String)>,
     pub problems: Problems,
+    /// Those left out of them because this session's load made what is on the
+    /// target (`known_as_made`).  Any other run is still refused for them.
+    pub untold: Problems,
     pub system: target::System,
     pub mapping: target::Mapping,
     /// The layout as the stages build from it (--fit-largest's, --pools').
@@ -1633,6 +1636,7 @@ pub(crate) fn read_as<'a>(
         &built.pools,
     ));
     problems.retain(|p| !p.contains("isn't blank"));
+    let untold = known_as_made(&mut problems, layout, &mapping, &system, &built, sys);
     let unfinished = [Stage::Assemble, Stage::Format]
         .into_iter()
         .filter(|s| unfinished_here(*s, layout, &mapping, sys))
@@ -1642,6 +1646,7 @@ pub(crate) fn read_as<'a>(
     Reading {
         rows: out,
         problems,
+        untold,
         system,
         mapping,
         layout: prepared,
@@ -1654,6 +1659,46 @@ pub(crate) fn read_as<'a>(
         missing,
         assembled_seen: assembled_seen && !sys.exists(&restore_started_marker()),
     }
+}
+
+impl Reading<'_> {
+    /// The paths of the targets that `untold` is about.
+    fn untold_paths(&self) -> Vec<String> {
+        let tgts = self.untold.iter().filter_map(|p| p.str_field("target"));
+        tgts.filter_map(|t| Some(self.system.disk(t)?.path()))
+            .collect()
+    }
+}
+
+/// Takes out of PROBLEMS what says of a target that what is on it isn't told
+/// for this session's restore (`target::UNTOLD`), where it has the layout's
+/// table and holds the very file systems that load made there (`asmade`): the
+/// rows then say how far the restore is.  All of them or none.
+fn known_as_made(
+    problems: &mut Problems,
+    layout: &Layout,
+    mapping: &target::Mapping,
+    system: &target::System,
+    built: &commands::Built,
+    sys: &Sys,
+) -> Problems {
+    let mut untold = problems.clone();
+    untold.retain(|p| p.contains(target::UNTOLD));
+    let tgts: Vec<&str> = untold.iter().filter_map(|p| p.str_field("target")).collect();
+    let table = |tgt: &&str| {
+        let mut pairs = mapping.pairs.iter().filter(|(_, t)| t == tgt);
+        pairs.all(|(src, _)| {
+            matches!((layout.disk(src), system.disk(tgt)), (Some(d), Some(t)) if target::partition_done(d, t))
+        })
+    };
+    if tgts.is_empty()
+        || !tgts.iter().all(table)
+        || !super::asmade::as_made(&tgts, layout, mapping, system, built, sys)
+    {
+        return Problems::default();
+    }
+    problems.retain(|p| !p.contains(target::UNTOLD));
+    untold
 }
 
 /// Load's own mount points for LAYOUT outside --target
@@ -1794,7 +1839,7 @@ fn closed_after_a_stop_in_making(
 
 pub fn run(layout: &Layout, opts: &Options, sys: &Sys) -> (u8, String, String) {
     let r = read(layout, opts, sys);
-    let (rows, problems) = (r.rows, r.problems.texts());
+    let (rows, problems) = (&r.rows, r.problems.texts());
     let mut out = format!(
         "# bko-holt load status for {} (target tree {})\n",
         opts.layout, opts.target
@@ -1818,7 +1863,7 @@ pub fn run(layout: &Layout, opts: &Options, sys: &Sys) -> (u8, String, String) {
         }
         return (EXIT_PLAN_PROBLEMS, out, STATUS_PROBLEMS.into());
     }
-    for (stage, state, why) in &rows {
+    for (stage, state, why) in rows {
         out += &format!(
             "{:<10} {:<14}{}\n",
             stage.name(),
@@ -1834,10 +1879,22 @@ pub fn run(layout: &Layout, opts: &Options, sys: &Sys) -> (u8, String, String) {
     // restore, `next_stage`'s mount needs what assemble made opened first,
     // which `--only open` does (audit review P-2; status_doc's `resume`
     // says so with `opening`).
-    let next = match next_stage(&rows, &r.unfinished, r.left_unfinished, r.assembled_seen) {
+    let next = match next_stage(rows, &r.unfinished, r.left_unfinished, r.assembled_seen) {
         Some(Stage::Mount) if r.openable => Some(Stage::Open),
         n => n,
     };
+    // Status alone knows the restore there (`known_as_made`): a run is refused
+    // without --erase.  With it, a stage that makes something does so over the
+    // restore, as `--only format` once the copy began, or `--through` while
+    // what assemble made is closed.
+    let untold = r.untold_paths();
+    if next.is_some() && !untold.is_empty() {
+        let erase: Vec<String> = untold.iter().map(|p| format!("--erase {p}")).collect();
+        out += &format!(
+            "# Give {} with the next stage, or it is refused: nothing on the disk shows that it is this session's restore.  With it, partition, assemble and format make their part anew over what is there (--only always does, --through where the stage isn't done above); open, mount, restore, boot and close wipe nothing\n",
+            erase.join(" ")
+        );
+    }
     match next {
         None => out += "next: nothing; every stage is done\n",
         Some(s) => out += &format!("next: {}\n", s.name()),
@@ -2023,7 +2080,13 @@ fn temporary_keys(
 }
 
 fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
-    let r = read(given, opts, sys);
+    let mut r = read(given, opts, sys);
+    // bko-rescue acts on the document, and its Go on gives no --erase, so it
+    // would be refused on a target that only status can tell
+    // (`Reading::untold`): that stays a problem while a stage is left to run.
+    if next_stage(&r.rows, &r.unfinished, r.left_unfinished, r.assembled_seen).is_some() {
+        r.problems.extend(std::mem::take(&mut r.untold));
+    }
     let layout = &*r.layout;
     let ok = r.problems.is_empty();
     let row = |s: Stage| r.rows.iter().find(|x| x.0 == s).map(|x| x.1);
@@ -2174,6 +2237,9 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     if !ok {
         why.insert(0, "the disks can't all be matched to the layout".into());
     }
+    why.extend(r.untold_paths().iter().map(|path| {
+        format!("{path}: every stage is done, but only status can tell that what is on it is this session's restore, and any other run is refused; to start again, run --only partition with --erase {path}, which wipes it first")
+    }));
     for (t, w) in &refused {
         why.push(format!(
             "{}: {}, and this session has no record that load's partition stage wrote it (a reboot forgets them)",

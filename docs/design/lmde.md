@@ -19,19 +19,17 @@ Done:
   See "HoltTest".
 - **HoltTest1:** PASS in runs lmde2 and lmde3 (2026-12-27). lmde3 tested the
   branch with `origin/main` merged in (556075780).
+- **The restore comparison is approved** (user, 2026-12-27): HoltTest1 lmde3, on
+  556075780. See "What lmde3 showed".
+- **bko-mondo's tests** (user, 2026-12-27): `mondo/tests/matrix.tsv` has a row
+  for LMDE 7, and a test holds that bko-mondo refuses it. See "bko-mondo".
 
 Still open:
 
-- **The user's approval of the restore comparison.** Not given yet. What there
-  is to approve: "What lmde3 showed".
 - **BackShot1 on real hardware.** No testbed is chosen. LMDE 7 has booted in
   QEMU only.
 - **The row in docs/design/bs1-all.md** (and in
   `testvm/realworld/backshot1/bs1-all/rows.json`), and the memory note.
-- **A row in bko-mondo's `mondo/tests/matrix.tsv`.** This waits for the user's
-  answer. bko-mondo's test `the_matrix_has_every_linux_that_holt_restores`
-  wants a row there for every Linux that bko-holt supports, so it should fail
-  on this branch until then (read, not run).
 - **At the merge:** `testvm/make-lmde.sh` in `unmapped_ignore`. See "If it is
   merged as it is".
 
@@ -470,6 +468,19 @@ The installer then makes a GPT with no BIOS boot partition, and its
 which should refuse. This gap is older than LMDE's support and isn't only
 LMDE's.
 
+### bko-mondo
+
+bko-mondo, which restores Mondo Rescue backups, still refuses LMDE 7
+(`os_unsupported`). Its own code is unchanged. Its tests want a row in
+`mondo/tests/matrix.tsv` for every Linux that bko-holt supports, so LMDE 7 has
+one beside Linux Mint 27's: no guest, `native`, stage 6. `native` says that Mondo
+can make a backup there. That is assumed from Debian 13, not tried on LMDE 7.
+
+The test `lmde_7_is_refused_and_not_taken_for_linux_mint_or_debian`
+(`mondo/tests/model.rs`) gives the records of a Mint 22 and of a Debian 13 LMDE's
+os-release. Both are refused as LMDE 7, and `--set os=linuxmint:22` or
+`os=debian:13` doesn't get round it.
+
 ## HoltTest
 
 ### The private guest lmde7
@@ -685,7 +696,7 @@ lmde1 stopped there, so it says nothing about the stages after assemble.
 
 ### What lmde3 showed
 
-lmde2 gave the same counts. **The user has not approved this yet.**
+lmde2 gave the same counts. **The user approved this on 2026-12-27.**
 
 **Files** (`logs/fsmeta-compare.txt`, `logs/fsjudge.txt`): 0 differences, and
 344 that the boot stage is expected to make:

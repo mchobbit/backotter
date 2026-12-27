@@ -2,11 +2,10 @@
 
 2026-12-27, branch `os/vitruvian` (docs/os-branches.md).
 
-**Gate state:** the bootstrap's QEMU rehearsal passed on 2026-12-27
-("Rehearsal"). Nothing has been restored, bko-holt has not been run on this
-system, and no real machine has been used. What the rehearsal didn't check was
-read in the project's source code and in the ISO's files. "Unverified
-assumptions" lists what is still open.
+**Gate state (2026-12-27):** the bootstrap's QEMU rehearsal passed, and
+HoltTest1 restored the system to one that starts and gives its desktop
+("HoltTest1: run vos1"). Only GRUB's files and what follows from them differ.
+**The user has not yet approved that output.** No real machine has been used.
 
 VitruvianOS is Debian with a desktop and API from BeOS and Haiku. It has
 Debian's kernel, systemd, apt, initramfs-tools and GRUB. Its own part is the
@@ -29,7 +28,7 @@ not Haiku: BackOtter's Haiku image has nothing to do with it.
 - Files carry many `user.beos.*` extended attributes, and the desktop depends
   on them. The restore comparison must cover them.
 - Reading bko-holt's code, its Debian path seems to cover the default layout
-  with no new restore step. HoltTest1 must prove it.
+  with no new restore step. HoltTest1 showed that it does.
 
 ## Sources
 
@@ -242,7 +241,8 @@ replays none of this.
 
 ## bko-holt
 
-Read in `holt/src` at `aee2baf97`; no test has been run.
+Read in `holt/src` at `aee2baf97`. Its plans are tested in
+`holt/src/scenarios/vitruvian.rs`, a restore in HoltTest1.
 
 ### Recognising the system
 
@@ -385,26 +385,76 @@ and `vm-run` puts the disk at another address.
 logs in by SSH, so it needs none. The builder's check boot writes a line to
 `/dev/console` and looks for it on the serial port.
 
+## HoltTest1: run vos1 (2026-12-27, Chopin)
+
+`bko-holt` 0.2.6 built from `7af553010`, the guest from `0e76d9591`. The records
+and screenshots are in
+`bigfoot:~/backotter-work/vitruvian-iso/holttest-vos1/`.
+
+HoltTest1's own verdict is FAIL (2), for the differences below. Every step of the
+backup and restore passed. The restored disk started by itself from blank
+firmware variables, no unit failed, and fstab and the swap were right.
+
+**Files:** about 80600 compared.
+
+- 4 differences, all in two files: the contents and times of
+  `EFI/Vitruvian/grubx64.efi` and `EFI/BOOT/BOOTX64.EFI`.
+- 337 more that HoltTest1 puts down to the boot stage: 330 under `/boot/grub`,
+  the initramfs, and load's log.
+- All 1546 `user.beos.*` attributes on 332 files are equal, names and values,
+  those of `app_server` and `Locale` included. The modes of `/boot/grub` and
+  `grub.cfg` are kept.
+
+**The machine:** 36 of 577 fields differ, all from the new GRUB image and menu:
+
+| | Source | Restored |
+|---|---|---|
+| First menu entry | `Vitruvian` | `Vitruvian GNU/Linux, with Linux 6.12.121+deb13-amd64` |
+| Safe Mode, Recovery, SSH Debug | there | there, with the right root |
+| Kernel words gone | `resume=UUID=<swap>` | |
+| Kernel words new | | `ro` (before `rw`), `loglevel=3`, `systemd.show_status=0`, `rd.udev.log_priority=3` |
+| `/boot/grub/x86_64-efi` | not there | there |
+
+The initramfs still has its resume setting. Waking from hibernation wasn't tested.
+
+**The desktop:** a typed login gave Tracker and Deskbar on the source and on the
+restored disk alike. For this, tester's password was changed in throwaway copies of
+both disks, because the typing tool can't type the guest's.
+
+## Open: an ESP shared with a real Debian
+
+Found by a temporary unit test, not by a restore. If the ESP also holds
+`EFI/debian`, bko-holt's plan runs `grub-install --bootloader-id=debian`. It would
+write V\OS's GRUB over the other system's, and leave `EFI/Vitruvian` and the
+fallback with the old images.
+
+The cause: V\OS's os-release says `ID=debian`, and step 2 of
+`esp_bootloader_id` prefers the directory with that name. `GRUB_DISTRIBUTOR` says
+`Vitruvian`, but a one-word value is only looked at in step 4. That order was
+chosen for EndeavourOS, whose value `Arch` names its parent. The installer's
+default, which erases the disk, is not affected.
+
+A fix would change restore output, so the user decides.
+
 ## What is left of the gate
 
-1. **bko-holt:** a comment on the Debian 13 row and
-   `holt/src/scenarios/vitruvian.rs`; more only if a test shows the need.
-2. **HoltTest1**, with the fsmeta/judge comparison, including `user.beos.*` on
-   `/home`, `/system`, `/system/servers/app_server` and
-   `/system/preferences/Locale`. Then the user's approval.
+1. The user's approval of the restore output above.
+2. The user's decision on the shared ESP.
 3. **BackShot1** on a testbed, only after the user names it and says yes.
+4. At the merge: `testvm/make-vitruvian.sh` in `unmapped_ignore` of
+   `testvm/test2/classes.json`, as make-lmde.sh has.
 
 ## Unverified assumptions
 
 A1 to A4 (os-release, the kernel, no `efibootmgr`, the helper being the tag's)
 were settled by the ISO on 2026-12-27, and A5 and A9 (the helper runs without
-the desktop; the desktop starts in QEMU) by the rehearsal. All six held.
+the desktop; the desktop starts in QEMU) by the rehearsal. HoltTest1 settled A6
+(`grub-install` works with only the `-bin` packages). All seven held.
 
 | # | Assumption | How to settle it |
 |---|---|---|
-| A6 | `grub-install` works in the restored system with only the `-bin` packages. | HoltTest1 |
-| A7 | `update-grub` in the chroot writes 15_vos's entries with the right root. It calls `findmnt` on `/`. | HoltTest1, on ext4 and on Btrfs |
-| A8 | Nothing the desktop needs depends on inode numbers. Only the indexes were checked. | the restored desktop |
+| A7 | On Btrfs too, `update-grub` in the chroot writes 15_vos's entries with the right root. On ext4 it does (vos1). | HoltTest1 on Btrfs, if we support it |
+| A8 | Nothing the desktop needs depends on inode numbers. The restored desktop starts and shows its icons; searches by attribute weren't tried. | a query on the restored desktop |
 
 ## After 0.7.0
 

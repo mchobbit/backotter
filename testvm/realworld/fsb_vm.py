@@ -8,10 +8,12 @@ serial port."""
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import re
 import select
 import shutil
+import socket
 import subprocess
 import time
 from pathlib import Path
@@ -47,8 +49,8 @@ def write_image(img: str | Path, dst: str | Path) -> None:
 
 
 class Vm:
-    """One boot of STICK.  EXTRA: more raw disks (virtio, vtbd0 on, in
-    order); USB: more raw sticks (da1 on); BPS/IOPS: the stick's write limits."""
+    """One boot of STICK.  EXTRA: more disks (virtio, vtbd0 on, in order), raw
+    files or whole -drive options ("driver=..."); USB: more raw sticks (da1 on); BPS/IOPS: the stick's write limits."""
 
     def __init__(self, stick: str | Path, log: str | Path, mode: str = "bios", extra: list[str | Path] = (),
                  usb: list[str | Path] = (), bps: int = 0, iops: int = 0, mem: int = 2048,
@@ -60,12 +62,15 @@ class Vm:
                "-device", "usb-ehci,id=usb"]
         limits = "".join([f",throttling.bps-write={bps}" if bps else "", f",throttling.iops-write={iops}" if iops else ""])
         cmd += ["-drive", f"if=none,id=stick,format=raw,cache={cache},file={stick}{limits}{stick_opts}",
-                "-device", "usb-storage,bus=usb.0,drive=stick,bootindex=1,removable=on,serial=BKOSTICK0"]
+                "-device", "usb-storage,id=thestick,bus=usb.0,drive=stick,bootindex=1,removable=on,serial=BKOSTICK0"]
+        self.qmp_path = str(Path(tmp or Path(stick).parent) / (Path(stick).name + ".qmp"))
+        cmd += ["-qmp", f"unix:{self.qmp_path},server=on,wait=off"]
         for i, u in enumerate(usb):
             cmd += ["-drive", f"if=none,id=usb{i},format=raw,file={u}",
                     "-device", f"usb-storage,bus=usb.0,drive=usb{i},removable=on,serial=BKOSTICK{i + 1}"]
         for i, e in enumerate(extra):
-            cmd += ["-drive", f"if=none,id=x{i},format=raw,file={e}",
+            what = e if str(e).startswith("driver=") else f"format=raw,file={e}"
+            cmd += ["-drive", f"if=none,id=x{i},{what}",
                     "-device", f"virtio-blk-pci,drive=x{i},serial=BKOX{i}"]
         if mode == "uefi":
             v = Path(tmp or Path(stick).parent) / (Path(stick).name + ".vars")
@@ -113,6 +118,33 @@ class Vm:
         rc, out = self.run(cmd, timeout)
         if rc:
             raise RuntimeError(f"{cmd!r}: status {rc}: {out[-1500:]}")
+        return out
+
+    def qmp(self, command: str, **arguments: object) -> object:
+        """One QMP command's answer."""
+        with socket.socket(socket.AF_UNIX) as c:
+            c.settimeout(30)
+            c.connect(self.qmp_path)
+            f = c.makefile("rw")
+            f.readline()
+            for m in ({"execute": "qmp_capabilities"}, {"execute": command, "arguments": arguments}):
+                f.write(json.dumps(m) + "\n")
+                f.flush()
+                while "event" in (a := json.loads(f.readline())):
+                    pass
+            if "error" in a:
+                raise RuntimeError(f"{command}: {a['error']}")
+            return a["return"]
+
+    def writes(self) -> dict[str, int]:
+        """What the guest wrote to each disk of EXTRA since QEMU started:
+        writes and discards, in number."""
+        out = {}
+        for d in self.qmp("query-blockstats"):  # type: ignore[attr-defined]
+            if re.fullmatch(r"x\d+", d.get("device", "")):
+                st = d["stats"]
+                out[d["device"]] = sum(st.get(k, 0) for k in ("wr_operations", "unmap_operations", "failed_wr_operations",
+                                                              "wr_bytes", "unmap_bytes"))
         return out
 
     def cut(self) -> None:

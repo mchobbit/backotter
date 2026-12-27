@@ -97,7 +97,8 @@ pub(super) fn may_leave(p: &str, mount: bool) -> bool {
     if p == "/" || p.contains(',') || p.chars().any(char::is_control) {
         return false; // (A tag can't hold a comma.)
     }
-    if VITAL.iter().any(|v| within(v, p)) {
+    // (A UFS's snapshots are never saved.)
+    if p.ends_with("/.snap") || VITAL.iter().any(|v| within(v, p)) {
         return false;
     }
     if USR.iter().any(|d| within(p, d)) {

@@ -135,7 +135,12 @@ impl Ran {
             .err
             .lines()
             .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with("[INFO]"))
+            // (rustic-bko's own error: its message is between these.)
+            .take_while(|l| {
+                !l.starts_with("For more information, see") && !l.starts_with("Some additional")
+            })
+            .filter(|l| !l.is_empty() && !l.starts_with("[INFO]") && *l != "Message:")
+            .filter(|l| !l.starts_with("error: `rustic_core` experienced"))
             .collect();
         let said = l[l.len().saturating_sub(4)..].join("; ");
         match self.code {
@@ -329,6 +334,12 @@ impl Default for Found {
     }
 }
 
+/// A refusal without what the result says anyway.
+fn bare(why: &str) -> &str {
+    let w = why.trim_end_matches('.');
+    w.strip_suffix(".  Nothing was written").unwrap_or(w)
+}
+
 /// Bytes for a person.
 fn size(b: u64) -> String {
     crate::report::human(b)
@@ -410,6 +421,11 @@ impl Run<'_> {
         self.look_at_store()?;
         self.go_on()?;
         self.leave_out()?;
+        // (After it: a stick that is too small says so first.)
+        if !self.f.again && !self.o.dry {
+            self.new_password()?;
+            self.go_on()?;
+        }
         self.confirm();
         if self.o.dry {
             return Ok(false);
@@ -546,10 +562,6 @@ impl Run<'_> {
             self.pc.look_ends()?;
             r?;
         }
-        if !self.f.again {
-            // A stick that is too small says so before a password is typed.
-            self.new_password()?;
-        }
         Ok(())
     }
 
@@ -577,10 +589,14 @@ impl Run<'_> {
         let ran = self.pc.rustic(&repo, &words("snapshots --json"), false);
         if ran.code != Some(0) {
             self.go_on()?;
-            return Err(format!(
-                "the password doesn't open this PC's backups on the stick (rustic-bko: {}).  A lost password can't be recovered",
-                ran.why()
-            ));
+            return Err(if ran.err.contains("password") {
+                "the password doesn't open this PC's backups on the stick.  Type it again in a new run; a lost password can't be recovered".into()
+            } else {
+                format!(
+                    "this PC's backups on the stick can't be opened: rustic-bko: {}.  Damaged backups can't be repaired for now",
+                    ran.why()
+                )
+            });
         }
         let list = snaps::parse(&ran.out)?;
         self.f.last = archive::last_size(&ran.out);
@@ -598,9 +614,6 @@ impl Run<'_> {
         if let Some(p) = &self.o.password_file {
             let p = self.pc.password_of(p)?;
             return self.pc.keep_password(&p);
-        }
-        if self.o.dry && !self.pc.terminal() {
-            return Ok(());
         }
         self.pc.say("");
         self.pc
@@ -640,10 +653,15 @@ impl Run<'_> {
             let real = tree.real_in_tree(p.trim_end_matches('/'));
             let all = list(self);
             let Some(f) = all.iter().find(|f| f.path == real) else {
-                let names: Vec<&str> = all.iter().map(|f| f.path.as_str()).collect();
+                let big = all.iter().rev().take(20).filter(|f| f.bytes >= 1 << 20);
+                let names: Vec<&str> = big.map(|f| f.path.as_str()).collect();
                 return Err(format!(
-                    "--exclude {p}: not one of the folders that can be left out ({})",
-                    names.join(", ")
+                    "--exclude {p}: not one of the folders that can be left out{}",
+                    if names.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (the big ones are {})", names.join(", "))
+                    }
                 ));
             };
             let e = Excluded::new(&f.path, f.bytes)?;
@@ -1252,12 +1270,17 @@ impl Run<'_> {
             }
             End::Dry => t.push("DRY RUN: every check is made.  Nothing was written, to the stick or to this PC's disks.".into()),
             End::Refused(w) => {
-                t.push(format!("STOPPED: {}.", w.trim_end_matches('.')));
+                t.push(format!("STOPPED: {}.", bare(w)));
                 t.push("Nothing was written: the stick and this PC's disks are as they were.".into());
             }
             End::Fail(w) => {
-                t.push(format!("RESULT: FAIL.  Don't rely on this backup: {}.", w.trim_end_matches('.')));
-                t.push("The older backups on the stick were not changed.  Nothing was written to this PC's disks.".into());
+                t.push(format!("RESULT: FAIL.  Don't rely on this backup: {}.", bare(w)));
+                let old = if self.o.wipe {
+                    ""
+                } else {
+                    "The older backups on the stick were not changed.  "
+                };
+                t.push(format!("{old}Nothing was written to this PC's disks."));
             }
         }
         if matches!(end, End::Pass | End::Partial) {

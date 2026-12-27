@@ -260,7 +260,8 @@ be empty offline, so `freebsd-version` is the second source **[inferred]**.
 | Swap | noted, not read | |
 | gmirror, graid, gstripe, gconcat, gjournal | refused | only once load makes them |
 | MBR disk with a BSD label inside | refused | when dump and load are shown to handle it |
-| A file system the system doesn't mount | refused | |
+| A file system the system doesn't mount, not ZFS | refused | |
+| A ZFS dataset the system doesn't mount at start | named; PARTIAL if it holds files (D6) | |
 | Two installed systems | refused | |
 | Linux or Windows, alone or beside FreeBSD | refused; for Linux, "use the Linux stick" | |
 
@@ -372,6 +373,46 @@ it reads the stick and not memory **[inferred to be enough]**.
 - *Always*: unmount, export, detach, in reverse order.  If that fails, say
   what is still open; the PC's disk is still only open for reading.
 
+## What the stick promises
+
+The user's rule (2026-12-27): the software does what we say it does, and
+doesn't do what we say it doesn't.  So each line here is said to users in the
+README in the same sense, and has a test that fails when the line is untrue.
+Step 7 lists the test beside each line; a line without one is taken out of the
+README or the first version isn't done.  Whoever changes the behaviour changes
+the line, the README and the test in the same commit.
+
+It will:
+
+- **W1** open everything the PC would open at a normal start, or stop and name
+  what it couldn't open;
+- **W2** back up everything it opened, or name what it left out;
+- **W3** end PASS only when the backup is complete, but for what W5 names, and
+  was read back and checked; PARTIAL when it is checked but data is missing;
+  FAIL otherwise;
+- **W4** name every ZFS dataset the PC doesn't mount at start, back up the
+  rest, and end PARTIAL if one of them holds files;
+- **W5** say before the start what is never saved: ZFS snapshots, holds,
+  bookmarks and clones, the contents of ZFS volumes, other boot environments,
+  sockets, swap (volumes and boot environments also make it PARTIAL);
+- **W6** keep the older backups on the stick, whatever happens to a new one;
+- **W7** ask for `YES` before the first write to the stick, but for its own
+  notes in memory;
+- **W8** restore `/`'s own mode, owner, flags, times, ACLs and extended
+  attributes (D5).
+
+It won't:
+
+- **N1** write anything to the PC's disks during a backup;
+- **N2** write to any disk but the stick it was started from;
+- **N3** touch external USB disks or SD cards (it lists them);
+- **N4** guess which disk a name means: it refuses, by name;
+- **N5** back up an encrypted (GELI or ZFS) disk in the first version: it
+  refuses;
+- **N6** show, log or store the password;
+- **N7** know about disks that aren't plugged in, or data it can't see: the
+  README says that this stays the person's to check.
+
 ## 8. The other BSD images
 
 Not in this plan.  Their menu stays `1` to `4`.  The store, the room sums and
@@ -427,7 +468,7 @@ One agent each.  Effort is a rough estimate, before review.
 | 4 | The store and the scan list in Rust; the same-files test against `bko-store` | medium |
 | 5 | `stick-backup`: room, password, confirm, backup, check, results | large |
 | 6 | bko-rescue lists slice 4's backups; loader entry, console items 5 and 6, image size check, README | medium |
-| 7 | QEMU rehearsals for UFS and ZFS, fidelity, compression levels; **first version done** | medium |
+| 7 | QEMU rehearsals for UFS and ZFS, fidelity, compression levels, a test beside each promise; **first version done** | medium |
 | 8 | GELI: opener, dump, restore through bko-rescue, rehearsals | medium |
 | 9 | The real run, then the image round, both when the user says so | small |
 

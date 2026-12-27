@@ -722,6 +722,54 @@ class BinInstall(unittest.TestCase):
         self.assertEqual(self.install("a", "b").returncode, 2)
 
 
+@unittest.skipUnless(RD.REAL_RSYNC, "no rsync here")
+class BinInstallProfile(unittest.TestCase):
+    """stick/bko-bin-install.sh and the profile that each rustic-bko.digest names, as
+    build-round.sh writes it.  On a host with no bko-bin and no images/ yet: no flock or GNU cp."""
+
+    # (the host-side builds' lines go on after the profile: a blank, or cargo's settings)
+    RELEASE = {"linux": "profile release ", "linux-arm64": "profile release ", "dragonfly": "profile release ",
+               "freebsd": "profile release", "illumos": "profile release", "omnios": "profile release", "haiku": "profile release"}
+    CARGO_FAST = "profile fast CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16"
+
+    def setUp(self):
+        self.t = os.path.realpath(tempfile.mkdtemp(prefix="t2-bin-profile-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+
+    def install(self, env=None, **lines):
+        """A round of RELEASE's platforms, LINES' ones with another profile line, installed."""
+        r, sums = os.path.join(self.t, "roundrel19", "bin"), ""
+        for p, line in dict(self.RELEASE, **lines).items():
+            for n, text in (("restic-bko", "x"), ("rustic-bko", "y"), ("restic-bko.digest", "go version go1.26.10 linux/amd64\n"),
+                            ("rustic-bko.digest", f"rustic-bko {p}, native\nsources 1 2\n{line}\ndigest 3\n")):
+                wr(os.path.join(r, p, n), text)
+                sums += f"{sha(text)}  ./{p}/{n}\n"
+        wr(os.path.join(r, "SHA256SUMS"), sums)
+        e = {k: v for k, v in os.environ.items() if k != "BKO_ALLOW_FAST_PROFILE"}
+        return subprocess.run([BASH, os.path.join(STICK, "bko-bin-install.sh"), "rel19"],
+                              env=dict(e, BKO_WORK=self.t, **(env or {})), capture_output=True, text=True, timeout=120)
+
+    def test_a_release_round_is_taken(self):
+        r = self.install()
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout)
+        self.assertEqual(sorted(p for p in os.listdir(os.path.join(self.t, "bko-bin")) if p.islower()), sorted(self.RELEASE))
+
+    def test_a_fast_one_is_refused_with_its_platforms(self):
+        for lines, names in (({"freebsd": "profile fast", "haiku": "profile fast"}, "freebsd haiku"),
+                             ({"linux": self.CARGO_FAST}, "linux")):
+            with self.subTest(names=names):
+                r = self.install(**lines)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn(f"a rustic-bko of the fast profile for {names}: build the round again", r.stderr)
+                self.assertEqual(os.listdir(self.t), ["roundrel19"])
+
+    def test_the_users_override(self):
+        r = self.install({"BKO_ALLOW_FAST_PROFILE": "1"}, haiku="profile fast")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("WARNING: a rustic-bko of the fast profile for haiku: taken anyway", r.stderr)
+        self.assertTrue(os.path.exists(os.path.join(self.t, "bko-bin", "haiku", "rustic-bko")))
+
+
 class BundleCheck(unittest.TestCase):
     """testvm/backup-bundle-check.sh's refusals (its run needs a KVM host and a guest)."""
 

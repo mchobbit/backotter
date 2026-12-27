@@ -195,6 +195,8 @@ mod tests {
     ];
 
     const UNTOLD: &str = "this session's restore wrote the target, and what is on it now isn't told for the restore's own (";
+    /// What status says beside a next stage.
+    const HINT: &str = "# Give --erase /dev/vdb with the next stage, or it is refused: nothing on the disk shows that it is this session's restore.  With it, partition, assemble and format make their part anew over what is there (--only always does, --through where the stage isn't done above); open, mount, restore, boot and close wipe nothing\n";
     const ALL: [&str; 5] = ["--erase", "/dev/vdb", "--through", "close", "--commit"];
 
     /// A UFS or HAMMER2 with an identifier that says N.
@@ -419,6 +421,7 @@ mod tests {
             let what = format!("{} {what}: {text}{}", self.of.guest, doc.compact());
             assert_eq!(code, EXIT_PLAN_PROBLEMS, "{what}");
             assert!(text.contains(UNTOLD) && !text.contains("next:"), "{what}");
+            assert!(!text.contains("# Give"), "{what}");
             self.no_way_on(&doc, &what);
         }
 
@@ -446,7 +449,7 @@ mod tests {
             for s in done {
                 assert!(text.contains(&format!("\n{s:<10} done ")), "{what}");
             }
-            assert!(text.ends_with(&format!("next: {next}\n")), "{what}");
+            assert!(text.ends_with(&format!("\n{HINT}next: {next}\n")), "{what}");
             self.no_way_on(&doc, &what);
         }
 
@@ -458,7 +461,7 @@ mod tests {
                 assert!(text.contains(&format!("\n{s:<10} done ")), "{what}");
             }
             assert!(
-                text.ends_with("next: nothing; every stage is done\n"),
+                text.ends_with("next: nothing; every stage is done\n") && !text.contains("--erase"),
                 "{what}"
             );
             assert_eq!(doc.get_u64("exit"), Some(0), "{what}");
@@ -620,6 +623,63 @@ mod tests {
             }
             r.only("close");
             r.unfinished(&["partition", "format", "close"], "mount");
+        }
+    }
+
+    /// What status says beside the next stage is so: without --erase nothing
+    /// runs; with it the restore goes on and keeps its file systems, but for
+    /// the stages that make them.
+    #[test]
+    fn going_on_with_erase_keeps_what_is_done() {
+        for of in &THREE {
+            let all = of.nodes.len();
+            for fails in ["newfs", "rustic-bko", "log-copy"] {
+                let r = Rescue::new(of);
+                *r.fails.borrow_mut() = Some(fails);
+                let (code, text, _) = r.go(&ALL);
+                assert_eq!(code, EXIT_FAILED, "{fails}: {text}");
+                if fails == "newfs" {
+                    r.ok(&ALL);
+                    assert_eq!(usize::from(r.newfs.get()), all, "{}", of.guest);
+                    r.finished();
+                    continue;
+                }
+                r.only("close");
+                r.unfinished(&["partition", "format", "close"], "mount");
+                // (--erase answers it: the rows are the same, and no hint.)
+                let status = |a: &[&str]| status::run(&r.lay, &r.opts(a), &r.s).1;
+                let erase = status(&["--erase", "/dev/vdb", "--only", "status"]);
+                assert_eq!(status(&["--only", "status"]).replace(HINT, ""), erase);
+                for a in [
+                    &["--only", "mount", "--commit"][..],
+                    &["--through", "close", "--commit"],
+                ] {
+                    let (code, text, ran) = r.go(a);
+                    assert_eq!((code, ran), (EXIT_PLAN_PROBLEMS, 0), "{a:?}: {text}");
+                }
+                let table = std::fs::read(r.t.p("/dev/vdb")).unwrap();
+                for s in ["mount", "restore", "boot", "close"] {
+                    r.only(s);
+                }
+                r.finished();
+                assert_eq!(usize::from(r.newfs.get()), all, "{}", of.guest);
+                // Or all at once.
+                let r = Rescue::new(of);
+                *r.fails.borrow_mut() = Some(fails);
+                r.go(&ALL);
+                r.only("close");
+                let (code, text, _) = r.go(&ALL);
+                assert_eq!(code, EXIT_OK, "{fails}: {text}");
+                for s in ["partition", "format"] {
+                    let skipped = format!("# ---- {s}: done already\n");
+                    assert!(text.contains(&skipped), "{text}");
+                }
+                assert_eq!(usize::from(r.newfs.get()), all, "{}", of.guest);
+                assert_eq!(std::fs::read(r.t.p("/dev/vdb")).unwrap(), table);
+                r.finished();
+                r.only("format");
+                assert_eq!(usize::from(r.newfs.get()), 2 * all, "{}", of.guest);
+            }
         }
     }
 

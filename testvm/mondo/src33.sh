@@ -14,6 +14,10 @@
 #     Mondo ends with a memory fault, or the shell refuses the line;
 #   - the heading of its progress display is made from itself instead of the text, which
 #     it takes for a fault of its own, and asks about without end;
+#   - the threads that write the file sets share a block of memory with the one that stores
+#     them: two counters, and then a bit for each set.  Two brackets are in the wrong place,
+#     so the counters lie among the bits.  Set 32 changes the count of threads that run, and
+#     Mondo waits without end for them; set 160 changes which set is next;
 #   - the manual pages that `make install` asks for: empty.
 # Nothing of that is in a backup but the version.
 set -eu -o pipefail
@@ -32,6 +36,10 @@ change() {
 }
 change mondo/src/common/libmondo-tools.c 'if (g_kernel_version < 2.6)' 'if (d < 2.6)'
 change mondo/src/common/libmondo-archive.c "'%ld' '%s' '%s' '%s' '%s' '%ld' '%s' %s' '%s' 2>&1" "'%ld' '%s' '%s' '%s' '%ld' '%d' '%s' '%s' '%s' 2>&1"
+for block in inbuf transfer_block; do
+    change mondo/src/common/libmondo-archive.c "(int *) ($block) + 4;" "(int *) ($block + 4);"
+    change mondo/src/common/libmondo-archive.c "(int *) ($block) + 8;" "(int *) ($block + 8);"
+done
 change mondo/src/common/newt-specific.c 'b1c = mr_center_string(b1c, 80);' 'b1c = mr_center_string(blurb1, 80);'
 
 (cd mondo && ./bootstrap && rm -rf autoscan.log configure.scan autom4te.cache && [ -x configure ]) > "$d/log" 2>&1 || { tail -n 15 "$d/log" >&2; exit 1; }

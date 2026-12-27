@@ -25,7 +25,7 @@ c64ca14109df547e25702c9f3a9ca877881cd4bf38dcbe90fbd09c8d294f42b9  afio_2.5.2.ori
 MONDO=${MONDO:-3.2.2} TAR=mondo-3.2.2-mindi-3.0.2.tar.gz SRC=$WORK/build/m322
 if [ "$MONDO" = 3.3 ]; then
     TAR=mondo-3.3-20260307.tar.gz SRC=$WORK/build/m33
-    SUMS="2d0bb5e5d5d589dcd9b8dc097630640c19f582fe6686d9cba9b3d6243bdbd351  $TAR
+    SUMS="bb5d3d896f7436cc333dc17e51ae84c17ec84e5ae84ac6da3c2ed7fc03f50b4e  $TAR
 $(tail -n +2 <<< "$SUMS")"
 fi
 

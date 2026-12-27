@@ -1204,7 +1204,7 @@ keeps both texts.
 
 ### Older systems and Mondo 3.3
 
-Written, and not run on a farm host yet.  Nobody has a real backup of Debian 11, Rocky
+Nobody has a real backup of Debian 11, Rocky
 Linux 9 or openSUSE Leap 15.6 here, nor one by Mondo 3.3.  `testvm/mondo/old.sh NAME PORT`
 makes them, the whole system each, and holds what `bko-mondo unpack --target` writes
 against the source.  There is no restored machine, so this proves the reading and nothing
@@ -1231,10 +1231,18 @@ of a layout.
 - **A backup that never ends**: Mondo asks some questions without end, and its log fills the
   RAM disk.  Above `ROOM` the run stops it; `log/tails` has the ends of its logs.
 - **Mondo 3.3** is the development snapshot of 2026-03-07.  As it is, it makes no backup on
-  any machine: `src33.sh` says what is changed for that, in four places, and `recipe.sh`
+  any machine: `src33.sh` says what is changed for that, in five places, and `recipe.sh`
   works around two more faults (`MONDO=3.3`).  None changes a record.  Tried on 2026-12-27
   with a small backup (`-I`) on an ARM machine, in namespaces of its own and with stand-ins
   for disks, mounts and btrfs: Mondo finished, and `bko-mondo check` found no damage.
+  That backup had few sets.  The first whole system, `debian13-sv` with 117 sets, had all of
+  them saved, and then Mondo waited without end: the counters that its threads share lie
+  among the bits that say which set is ready, and set 32 changes the count of threads that
+  run.  That is the fifth change.  Tried the same day, on an ARM machine, with a stand-in for
+  Mindi and sets of 1 MiB instead of 16, so that little data makes many: without the change,
+  31 sets finished and 46 never did; with it, 101 sets (a BIOS machine) and 201 (UEFI)
+  finished, with big files, the ISO and the clean-up.  A whole system on the farm is still
+  to be run with it.
 
 What 3.3's media have that 3.2.2's haven't (source, `mindi` 1473 to 1530 and 2417 to 2455;
 all but `mbr.bin` seen in that small backup).  bko-mondo reads none of it today:

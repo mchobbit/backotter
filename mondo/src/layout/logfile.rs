@@ -4,8 +4,6 @@ use super::{Bad, Found};
 use std::collections::BTreeSet;
 use std::io::{self, BufRead, Read};
 
-/// A longer line is cut, and can't be used.
-const LINE_MAX: usize = 64 << 10;
 /// `Excluding ...` lines: one for each line of an fstab, at most.
 const EXCLUDED_MAX: usize = 4096;
 /// And how long one can be.
@@ -227,23 +225,34 @@ impl Open {
     }
 }
 
+/// A longer line is cut, and spoils the section it is in.  Elsewhere its
+/// beginning still counts.
+const LINE_MAX: usize = 64 << 10;
+
 /// The next line into LINE, without its end: `None` at the end of the log,
 /// else whether it is the whole line.
 fn next_line(r: &mut dyn BufRead, line: &mut Vec<u8>) -> io::Result<Option<bool>> {
+    // autorewritten
+    // With its `\r\n`.
+    const MAX: usize = LINE_MAX + 2;
     line.clear();
-    let mut r = r;
-    let got = (&mut r).take(LINE_MAX as u64 + 2).read_until(b'\n', line)?;
+    let got = Read::take(&mut *r, MAX as u64).read_until(b'\n', line)?;
     if got == 0 {
         return Ok(None);
     }
     let ended = line.ends_with(b"\n");
-    line.truncate(line.len() - usize::from(ended));
-    line.truncate(line.len() - usize::from(line.ends_with(b"\r")));
-    if ended || got < LINE_MAX + 2 {
-        return Ok(Some(true));
+    if ended {
+        line.pop();
     }
-    r.skip_until(b'\n')?;
-    Ok(Some(false))
+    if line.ends_with(b"\r") {
+        line.pop();
+    }
+    // The log's last line may have no end.
+    let whole = ended || got < MAX;
+    if !whole {
+        r.skip_until(b'\n')?;
+    }
+    Ok(Some(whole))
 }
 
 #[cfg(test)]

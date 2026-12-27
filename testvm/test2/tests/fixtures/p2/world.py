@@ -269,6 +269,14 @@ UEFI.add("sparky")
 NEW_GUESTS.add("sparky")
 PM["apt"] += " sparky"
 PM_OF["sparky"] = "apt"
+# mageia10-luks (2026-12-26, docs/design/mageia.md "What F18b registered"): SticTest2's and
+# GuestTest2's, and a HoltTest2 source; held (holds.json) until its corpus dump, which this
+# world doesn't have.
+GUESTS.append("mageia10-luks")
+UEFI.add("mageia10-luks")
+NEW_GUESTS.add("mageia10-luks")
+PM["urpmi"] += " mageia10-luks"
+PM_OF["mageia10-luks"] = "urpmi"
 # openkylin (2026-12-26, docs/design/openkylin.md "HoltTest guest"): a HoltTest2 source only (family
 # Obscure; HOLT_ONLY: no vm-update path for kylin's ostree yet), UEFI, held until its corpus dump;
 # no SticTest2 check.

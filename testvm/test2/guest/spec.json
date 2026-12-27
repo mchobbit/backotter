@@ -1928,6 +1928,51 @@
     "established": false
    }
   },
+  "mageia10-luks": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-mageia-luks.sh",
+    "testvm/mageia/check_luks_boot.py",
+    "testvm/realworld/mageia-bootstrap.sh",
+    "testvm/realworld/mageia-bootstrap-qemu.sh",
+    "testvm/console-boot.py",
+    "stick/add-ssh-key.sh",
+    "testvm/realworld/backshot1/bs1-abroot",
+    "testvm/realworld/backshot1/bs1-adopt",
+    "testvm/realworld/backshot1/bs1-backup",
+    "testvm/realworld/backshot1/bs1-common",
+    "testvm/realworld/backshot1/bs1-efi",
+    "testvm/realworld/backshot1/bs1-list",
+    "testvm/realworld/backshot1/bs1-luks",
+    "testvm/realworld/backshot1/bs1-manifest",
+    "testvm/realworld/backshot1/bs1-ostree",
+    "testvm/realworld/backshot1/bs1-restore",
+    "testvm/realworld/backshot1/bs1-unlock-key",
+    "testvm/realworld/backshot1/bs1-verify",
+    "testvm/ostree_paths.py",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.urpmi",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#urpmi"
+   ],
+   "checks": {
+    "pm": "urpmi",
+    "rules": {
+     "source": "S-mga",
+     "loader": "L-grub",
+     "kernel": "K-mga",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "Mageia 10 (Xfce) as BackShot1's mageia-bootstrap.sh --luks installs it (make-mageia-luks.sh around realworld/mageia-bootstrap.sh, in realworld/mageia-bootstrap-qemu.sh's MAGEIA_GUEST mode): a 300 MiB ESP at /boot/EFI, ext4 /boot, LUKS2 crypt_root holding ext4 /, plain swap, systemd in dracut's initramfs; GRUB 2 as EFI/mageia/grubx64.efi through its NVRAM entry, with no EFI/BOOT fallback (vm-run-options --uefi --no-secure-boot --guest-vars uefi-vars.fd); the initramfs asks for the passphrase on the serial console at every boot and console-boot.py, or vm-update, types console-passphrase; the harness lists the bs1-* files and ostree_paths.py, which only the rehearsal's adopt and drive paths use (MAGEIA_GUEST stops before them), because check-manifests --spec follows mageia-bootstrap-qemu.sh's references; established false until its first GuestTest2 run"
+  },
   "manjaro": {
    "kind": "ssh",
    "plat": "linux",

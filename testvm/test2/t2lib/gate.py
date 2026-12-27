@@ -768,35 +768,40 @@ def fork_commits(env, names):
 FRESH_SLACK_S = 600   # the hosts' clocks against the Mac's
 
 
-def fork_results_date(local, name):
-    """The epoch of the date= line of NAME's fetched info.txt (audit-host.sh writes it when
-    its job reaches NAME's spec), or None when there's none to read."""
-    import datetime
+def fork_results_info(local, name):
+    """NAME's fetched info.txt (audit-host.sh's: name, date, seconds, ...), {} when there's none to read."""
     base = os.path.join(local, "fork-tests")
     try:
         dirs = sorted(os.listdir(base))
     except OSError:
-        return None
+        return {}
     for d in dirs:
         try:
             with open(os.path.join(base, d, "info.txt"), encoding="utf-8", errors="replace") as f:
                 kv = parse_kv(f.read())
         except OSError:
             continue
-        if kv.get("name") != name or not kv.get("date"):
-            continue
-        try:
-            return datetime.datetime.strptime(kv["date"], "%Y-%m-%d %H:%M:%S %z").timestamp()
-        except ValueError:
-            return None
-    return None
+        if kv.get("name") == name and kv.get("date"):
+            return kv
+    return {}
+
+
+def fork_results_date(local, name):
+    """The epoch of the date= line of NAME's fetched info.txt (audit-host.sh writes it when
+    its job reaches NAME's spec), or None when there's none to read."""
+    import datetime
+    try:
+        return datetime.datetime.strptime(fork_results_info(local, name).get("date", ""), "%Y-%m-%d %H:%M:%S %z").timestamp()
+    except ValueError:
+        return None
 
 
 def run_forks(env, names, attempt, commits):
     """gate:fork:NAME for NAMES: fork-tests.sh --force on the Mac, one run per host (the
     hosts' jobs carry their own wear tags): {name: Outcome}.  A NAME.report is judged only
     when that host's fork-tests.sh finished (exit 0 or 1: every job of it completed) and its
-    results date from this attempt: else HARNESS, whatever report there is."""
+    results date from this attempt: else HARNESS, whatever report there is.  waits_s is what the
+    call took beyond NAME's own seconds: the wait in cmp-run.sh's line, and the host's other fork."""
     from . import bko_git
     out = {n: harness(f"no backotter branch of {n} in BKO_GIT") for n in names if n not in commits}
     names = [n for n in names if n in commits]
@@ -824,6 +829,7 @@ def run_forks(env, names, attempt, commits):
             [f"{n}={commits[n]}" for n in ns]
         env.log(f"fork-tests.sh {' '.join(argv[2:])} (job {run}-{host})")
         t0, start = time.time(), utc_now()
+        # (with the wait in cmp-run.sh's line; the job has audit-lib.sh's JOB_LIMIT from its start)
         r = env.io.local(argv, cwd=os.path.join(env.checkout, "testvm", "audit"), env=e, timeout=4 * 3600)
         with lock:
             results[host] = (r[0], r[1], start, t0, int(time.time() - t0))
@@ -844,7 +850,8 @@ def run_forks(env, names, attempt, commits):
             may_run = not (r2 == 0 and ans.strip() == "over")
         for n in ns:
             if rc not in (0, 1):   # a job didn't complete: what's there may be an earlier run's (R13)
-                o = harness(JobFailure(f"fork-tests.sh exit {rc} on {host}: " + tail(text),
+                ended = re.search(r"^.* was ended at its limit of .*$", text or "", re.M)     # (audit-lib.sh's wait_tag)
+                o = harness(JobFailure(f"fork-tests.sh exit {rc} on {host}: " + (ended.group(0) if ended else tail(text)),
                                        still_running=may_run))
             else:
                 try:
@@ -860,6 +867,8 @@ def run_forks(env, names, attempt, commits):
                 else:
                     o = fork_outcome(n, report, env.baseline, f"fork-tests.sh exit {rc}, no {n}.report: " + tail(text))
             o.wall_s, o.start = wall, start
+            secs = fork_results_info(local, n).get("seconds", "") if rc in (0, 1) else ""
+            o.waits_s = max(wall - int(secs), 0) if secs.isdigit() else 0
             o.logs = f"{host}:~/backotter-work/bko-audit/logs/{run}-{host}.log"
             o.wear = {f"gate:{run}:fork@{host}": None}
             o.meta["commits"] = {k: v for k, v in commits.items() if k == n or (n == "rustic" and k == "rustic_core")}

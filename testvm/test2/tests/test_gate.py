@@ -644,14 +644,22 @@ class Parsers(unittest.TestCase):
         self.assertEqual((o.needs["suite"], o.verdict), ("FAIL", "FAIL"))
         self.assertIn("the fork's suite passed no test", "\n".join(o.fails))
 
+    # A classed failure, as baseline.json's fork.NAME has them; the fork has repaired this one (2026-11-14).
+    CLASSED = {"fork": {"rustic": [{"suite": "tests/backup_restore.rs [backup_restore]", "test": "test_backup_and_check_passes",
+                                    "expect": "failed var.contains(Added to the repo: 0 B)", "why": "the shared TMPDIR"}]}}
+
+    def test_a_failure_of_rustic_is_no_longer_classed(self):
+        o = gate.fork_outcome("rustic", fx("fork", "rustic.report"), baseline())
+        self.assertEqual((o.needs["suite"], o.verdict, o.extra.get("limits")), ("FAIL", "FAIL", None))
+
     def test_fork_reports(self):
-        base = baseline()
+        base = self.CLASSED
         r = gate.fork_outcome("restic", fx("fork", "restic.report"), base)
         self.assertEqual(r.needs, {"suite": "PASS", "build-targets": "PASS"})
         self.assertEqual(r.extra["added"], 187)
         self.assertEqual(r.extra["counts"], "tests: 1873 pass, 0 fail, 48 skip; builds: 13 pass, 0 fail")
         u = gate.fork_outcome("rustic", fx("fork", "rustic.report"), base)
-        self.assertEqual(u.needs, {"suite": "LIMIT", "build-targets": "PASS"})   # baseline.json's known failure
+        self.assertEqual(u.needs, {"suite": "LIMIT", "build-targets": "PASS"})
         self.assertEqual(u.verdict, "PASS")
         self.assertIn("tests/backup_restore.rs [backup_restore] :: test_backup_and_check_passes", u.extra["limits"])
         n = gate.fork_outcome("rustic", fx("fork", "rustic.report"), {})
@@ -1519,7 +1527,7 @@ class RunnerFailures(unittest.TestCase):
             os.environ["HOME"] = saved
         self.assertEqual(json.loads(buf.getvalue()), {".exit": "0\n"})
 
-    def fork_env(self, rc, info_date=None, write=True, ans=None):
+    def fork_env(self, rc, info_date=None, write=True, ans=None, more="", said=None):
         local_calls, sh_calls = [], []
 
         class IO(FakeIO):
@@ -1533,7 +1541,9 @@ class RunnerFailures(unittest.TestCase):
                             f.write(fx("fork", "rustic.report"))
                         if info_date:
                             with open(os.path.join(d, "rustic-x", "info.txt"), "w") as f:
-                                f.write(f"name=rustic\ndate={info_date}\ncommit={'3' * 40}\n")
+                                f.write(f"name=rustic\ndate={info_date}\ncommit={'3' * 40}\n{more}")
+                    if said:
+                        return rc, said
                     return rc, "cinqcent t2g-20261108T0500-4f2a-cinqcent: failed; see its log" if rc == 2 else "done"
                 return 0, ""
 
@@ -1543,6 +1553,23 @@ class RunnerFailures(unittest.TestCase):
         env, _ = env_with(IO(), ["gate:fork:rustic"])
         out = gate.run_forks(env, ["rustic"], 1, {"rustic": "3" * 40, "rustic_core": "2" * 40})
         return out["rustic"], local_calls, sh_calls
+
+    def test_a_fork_rows_wait_is_what_its_job_didnt_take(self):
+        """The planner's estimate is wall_s less waits_s (estimates.py, plan.py): the job's own seconds."""
+        t = time.time()
+        day = time.strftime("%Y-%m-%d %H:%M:%S +0000", time.gmtime(t))
+        for rc, more, want in ((0, "seconds=67\n", 958), (1, "seconds=2000\n", 0), (0, "", 0), (2, "seconds=67\n", 0)):
+            clock = iter([t, t + 1025])
+            with mock.patch.object(gate.time, "time", lambda: next(clock, t + 1025)):
+                o = self.fork_env(rc, day, more=more)[0]
+            self.assertEqual((o.wall_s, o.waits_s), (1025, want), (rc, more))
+
+    def test_a_fork_job_ended_at_its_limit_says_so(self):
+        """Not only its log's place, the last lines of fork-tests.sh."""
+        ended = "m@cinqcent.local: RUN-cinqcent was ended at its limit of 90m"
+        o = self.fork_env(2, said=f"{ended}\nm@cinqcent.local RUN-cinqcent: failed; see its log in ~/x\n"
+                                  "rustic: no complete results on m@cinqcent.local:x\n")[0]
+        self.assertEqual((o.verdict, o.still_running, o.fails), ("HARNESS", False, [f"harness: fork-tests.sh exit 2 on cinqcent: {ended}"]))
 
     def test_wait_tag_takes_no_answer_for_no_answer(self):
         """ssh exit 255 isn't 'the job ended': wait_tag asks again until the host answers."""
@@ -1615,7 +1642,7 @@ class RunnerFailures(unittest.TestCase):
         self.assertFalse(o.still_running)
         ok, _, _ = self.fork_env(1, time.strftime("%Y-%m-%d %H:%M:%S +0000", time.gmtime()))
         self.assertNotEqual(ok.verdict, "HARNESS")                        # this attempt's results: judged
-        self.assertEqual(ok.needs["suite"], "LIMIT")
+        self.assertEqual(ok.needs["suite"], "FAIL")                       # (the old report's failure)
         self.assertRegex(ok.start, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")  # the attempt's own start
         old, _, _ = self.fork_env(1, "2026-11-01 10:00:00 +0100")
         self.assertEqual(old.verdict, "HARNESS")

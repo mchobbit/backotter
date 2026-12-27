@@ -2025,6 +2025,9 @@ empty), and these differences:
 - `degraded` is Linux's for ZFS: a pool that lacks a disk but not its data
   (a mirror or raidz) is opened read-only as it is, with a note that starts
   with `WARNING: `.  Nothing of it is repaired.
+- `notes` also has the warnings that `dump --altroot` will give about fstab,
+  and a `WARNING: ` when the PC starts another boot environment the next time
+  only (`bectl activate -t`).
 - `unmounted` is what isn't saved.  `partial` says whether data is missing
   from the backup because of it, so that the run ends PARTIAL.  `kind` is:
   - `dataset`: a ZFS dataset the PC doesn't mount at its start
@@ -2053,9 +2056,10 @@ empty), and these differences:
   `windows`, `other_system`, `unclean` (a UFS that wasn't shut down
   properly), `disk_copies`, `pool_unreadable`, `pool_names`,
   `pool_features`, `missing_disk`, `pool_import_failed`, `not_read_only`,
-  `name_unsafe`, `no_root`, `two_roots`, `root_elsewhere` (loader.conf
-  starts another one), `system_unknown`, `unsupported_system`,
-  `config_unreadable`, `fstab_device_missing`, `not_internal`,
+  `name_unsafe`, `no_root`, `two_roots`, `root_elsewhere` (one of
+  the loader's files starts another one), `system_unknown`, `unsupported_system`,
+  `config_unreadable`, `fstab_device_missing`, `not_internal` (something of
+  the PC is on a USB disk or a memory card, or a pool took a device there),
   `fs_unhandled`, `fstab_unsure` (`dump --altroot`'s own check of fstab),
   `target_unsafe`, `mount_failed`, `uncovered` (a file system or pool that
   the system doesn't open at its start).
@@ -2066,7 +2070,9 @@ empty), and these differences:
   close waits up to 10 seconds for it.
 - `close_problems` say what holds a file system that can't be unmounted: the
   programs with something of it open, and the mounts in it or of its files.
-  Nothing is unmounted or exported by force.
+  Nothing is unmounted or exported by force, and nothing that the open didn't
+  mount: a mount over one of its own, and one from its pools elsewhere, are
+  named and left.
 - Text mode: one line per mount, degraded layer and unmounted item on
   stdout; refusals on stderr.
 

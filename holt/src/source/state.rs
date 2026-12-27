@@ -130,7 +130,8 @@ impl Step {
             Self::Vg { vg, .. } => format!("vgchange -an {vg}"),
             Self::Dm { name } => format!("dmsetup remove {name}"),
             Self::Pool { pool, .. } => format!("zpool export {pool}"),
-            Self::Mount { target } | Self::MountOf { target, .. } => format!("umount {target}"),
+            Self::Mount { target } => format!("umount {target}"),
+            Self::MountOf { target, .. } => super::shell_words(&["umount", target]),
         }
     }
 }

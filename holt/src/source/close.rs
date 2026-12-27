@@ -186,8 +186,9 @@ fn undo_mount(h: &dyn Host, target: &str, source: &str, fsid: &str) -> Result<()
     }
     if let Some(over) = now.last().filter(|m| !ours(m)) {
         return Err(format!(
-            "{} was mounted over it there: unmount that first (umount {target})",
-            over.source
+            "{} was mounted over it there: unmount that first ({})",
+            over.source,
+            super::shell_words(&["umount", target])
         ));
     }
     let argv = ["umount", target];

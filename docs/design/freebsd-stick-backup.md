@@ -439,6 +439,12 @@ rules; step 5 needs 2, 3 and 4.
 All four answered as recommended (user, 2026-12-27).  For D4, x13 now runs the
 user's own FreeBSD: ask again before anything erases it.
 
+- **D6** (user, 2026-12-27: agreed).  The stick opens everything the PC would
+  open at a normal start, or refuses, naming what it couldn't open: the person
+  can't mount anything on a PC that is switched off.  A ZFS dataset the PC
+  itself wouldn't mount at start (`canmount=noauto`, no real mount point) is
+  looked into read-only and named, as on Linux; if it holds files, the rest is
+  backed up and the run ends PARTIAL.
 - **D5** (user, 2026-12-27: yes).  With `--as-path /` a snapshot has no entry
   for `/` itself, so its mode, owner, flags, times, ACLs and extended
   attributes would be lost.  The backup records them (`snapshot_root`, as on

@@ -11,7 +11,7 @@
 
 use super::codes::{Problem, ProblemCode};
 use super::commands::{Built, Cmd, Names, lv_ends, md_layout_name};
-use super::layout::Layout;
+use super::layout::{Disk, Layout};
 use super::plan::WouldRun;
 use super::status::{self, disk_says};
 use super::target::{self, Mapping, System};
@@ -171,27 +171,37 @@ impl Place {
     }
 }
 
-/// The disks and partitions, and the file systems format makes.  (Not what
-/// assemble makes on what it made: it shows in the partition.)
-fn places(layout: &Layout, mapping: &Mapping, system: &System, built: &Built) -> Vec<Place> {
-    let names = Names {
+fn names<'a>(layout: &'a Layout, mapping: &'a Mapping) -> Names<'a> {
+    Names {
         layout,
         mapping,
         made: BTreeMap::new(),
         nowhere: std::cell::RefCell::default(),
-    };
+    }
+}
+
+/// The source disk D and its partitions, a BSD disklabel's too, each with its
+/// node on the target.
+fn devs<'a>(layout: &'a Layout, names: &Names<'_>, d: &'a Disk) -> Vec<(&'a str, String)> {
+    let label = layout
+        .device(&d.name)
+        .and_then(|v| v.get("label_partitions"));
+    let label = label.and_then(Value::as_array).into_iter().flatten();
+    std::iter::once(d.name.as_str())
+        .chain(d.parts.iter().map(|p| p.name.as_str()))
+        .chain(label.filter_map(|p| p.get_str("name")))
+        .filter_map(|dev| Some((dev, names.dev(dev)?)))
+        .collect()
+}
+
+/// The disks and partitions, and the file systems format makes.  (Not what
+/// assemble makes on what it made: it shows in the partition.)
+fn places(layout: &Layout, mapping: &Mapping, system: &System, built: &Built) -> Vec<Place> {
+    let names = names(layout, mapping);
     let mut out: Vec<Place> = Vec::new();
     for (src, tgt) in &mapping.pairs {
         let Some(d) = layout.disk(src) else { continue };
-        // A BSD disklabel's partitions too.
-        let label = layout
-            .device(&d.name)
-            .and_then(|v| v.get("label_partitions"));
-        let label = label.and_then(Value::as_array).into_iter().flatten();
-        let devs = std::iter::once(d.name.as_str())
-            .chain(d.parts.iter().map(|p| p.name.as_str()))
-            .chain(label.filter_map(|p| p.get_str("name")));
-        let named = devs.filter_map(|dev| Some((dev, names.dev(dev)?)));
+        let named = devs(layout, &names, d).into_iter();
         // And those that are there: somebody may have added one.
         let there = system.disk(tgt).map_or(&[][..], |t| &t.parts);
         for (dev, node) in named.chain(there.iter().map(|p| ("", p.dev_path()))) {
@@ -540,6 +550,27 @@ fn looked_at(
             let volumes = p.volumes.as_deref().unwrap_or_default();
             found(sys, fam, &p.node, volumes).map(|f| (p, f))
         })
+        .collect()
+}
+
+/// `places`' nodes that are on the targets themselves, not in what assemble
+/// makes there, each with its stage.
+pub(crate) fn on_the_disks(
+    layout: &Layout,
+    mapping: &Mapping,
+    system: &System,
+    built: &Built,
+) -> Vec<(Stage, String)> {
+    let names = names(layout, mapping);
+    let disks = mapping.pairs.iter().filter_map(|(src, _)| layout.disk(src));
+    let own: Vec<String> = disks
+        .flat_map(|d| devs(layout, &names, d))
+        .map(|(_, node)| node)
+        .collect();
+    let places = places(layout, mapping, system, built).into_iter();
+    places
+        .filter(|p| p.stage != Stage::Format || own.contains(&p.node))
+        .map(|p| (p.stage, p.node))
         .collect()
 }
 

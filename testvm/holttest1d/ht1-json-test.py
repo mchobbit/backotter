@@ -267,6 +267,39 @@ def test_logcmp_settle():
         check(rc == 1, "logcmp: %s fails (%s)" % (what, " ".join(out.split())[-160:]))
 
 
+def closer(gone, cmd):
+    return "sh -c '%s || { echo gone; exit 0; }; i=0; until udevadm settle; %s; do i=$((i + 1)); [ $i -lt 5 ] || exit 1; sleep 1; done'\n" % (gone, cmd)
+
+
+def test_logcmp_busy():
+    """A closer's try that found its device busy, in either log (HoltTest2
+    debian13-stack+json, t2h-20261227T2017-4924), is no difference."""
+    vg = closer("vgs vg0", "vgchange --activate n vg0") + '  0 logical volume(s) in volume group "vg0" now active\n'
+    luks = closer("cryptsetup status c0", "cryptsetup close c0") + "\n"
+    md = closer("test -e /dev/md/1", "mdadm --stop /dev/md/1") + "\n"
+    vg_busy = "  Logical volume vg0/srv contains a filesystem in use.\n  Can't deactivate volume group \"vg0\" with 1 open logical volume(s)\n"
+    luks_busy = "Device c0 is still in use.\n"
+    md_busy = "mdadm: Cannot get exclusive access to /dev/md/1:Perhaps a running process, mounted filesystem or active volume group?\n"
+    stopped = "mdadm: stopped /dev/md/1\n"
+    end = "==== stage close done\n"
+    calm = vg + "\n" + luks + "\n" + md + stopped + end
+    busy = vg + vg_busy * 2 + luks + luks_busy + md + md_busy + stopped + end
+    a, b = put("b-calm.log", calm), put("b-busy.log", busy)
+    for t, j, what in ((b, a, "text"), (a, b, "--json"), (b, b, "both")):
+        rc, out = run("logcmp", t, j)
+        check(rc == 0, "logcmp: a closer's busy tries in the %s log are no difference (%s)" % (what, " ".join(out.split())[-160:]))
+    for what, text in {
+        "another volume group's busy line": busy.replace('group "vg0" with', 'group "vg9" with'),
+        "a busy line after another command": calm.replace(end, "sh -c 'true'\n" + luks_busy + end),
+        "a closer's other error": calm.replace(vg + "\n", vg + "  WARNING: VG vg0 is missing PV\n"),
+        "a closer missing": busy.replace(luks + luks_busy, ""),
+        "a group still active": busy.replace("  0 logical", "  1 logical"),
+        "an array not said stopped": busy.replace(stopped, ""),
+    }.items():
+        rc, out = run("logcmp", a, put("b-bad.log", text))
+        check(rc == 1, "logcmp: %s fails (%s)" % (what, " ".join(out.split())[-160:]))
+
+
 def test_logcmp_notes():
     """The plan's notes: a text run's log has them, a --json run's doesn't."""
     n1, n2 = "note: GELI on vtbd0p3: --key-file takes vtbd0p3, gpt/zfs0\n", "note: WARNING: /win is left empty\n"
@@ -483,7 +516,7 @@ def test_recorded_scenarios():
         check(rc == 0, "replay %s: %s" % (r, o.strip().splitlines()[-1] if o.strip() else "?"))
 
 
-for t in (test_stream, test_same, test_inlog, test_inlog_wipe, test_logcmp, test_logcmp_settle, test_logcmp_notes, test_refused, test_verdict_doc_status, test_record, test_record_replay,
+for t in (test_stream, test_same, test_inlog, test_inlog_wipe, test_logcmp, test_logcmp_settle, test_logcmp_busy, test_logcmp_notes, test_refused, test_verdict_doc_status, test_record, test_record_replay,
           test_recorded_scenarios):
     t()
 shutil.rmtree(TMP)

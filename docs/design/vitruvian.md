@@ -2,10 +2,11 @@
 
 2026-12-27, branch `os/vitruvian` (docs/os-branches.md).
 
-**Gate state:** this design doc is a draft. Nothing has been installed,
-rehearsed or restored. Everything below was read in the project's source code
-and in the ISO's files ("What the ISO holds"), not seen on a running system.
-"Unverified assumptions" lists what an installed system must confirm.
+**Gate state:** the bootstrap's QEMU rehearsal passed on 2026-12-27
+("Rehearsal"). Nothing has been restored, bko-holt has not been run on this
+system, and no real machine has been used. What the rehearsal didn't check was
+read in the project's source code and in the ISO's files. "Unverified
+assumptions" lists what is still open.
 
 VitruvianOS is Debian with a desktop and API from BeOS and Haiku. It has
 Debian's kernel, systemd, apt, initramfs-tools and GRUB. Its own part is the
@@ -28,7 +29,7 @@ not Haiku: BackOtter's Haiku image has nothing to do with it.
 - Files carry many `user.beos.*` extended attributes, and the desktop depends
   on them. The restore comparison must cover them.
 - Reading bko-holt's code, its Debian path seems to cover the default layout
-  with no new restore step. A rehearsal must prove it.
+  with no new restore step. HoltTest1 must prove it.
 
 ## Sources
 
@@ -152,15 +153,14 @@ are out of scope.
 
 ## What the helper does, in order
 
-A bootstrap script must replay this for the ISO's own files, and stop if the
-checksum of the helper, `vos-partition-lib.sh` or `vos-firstboot-commit` isn't
-the pinned one.
+The bootstrap runs the ISO's own helper, after checking its files' sums, so it
+replays none of this.
 
 1. **Partition and format** with `sfdisk`, by the plan. Each partition is
    appended and wiped with `wipefs`.
 2. **Copy** the live root with `rsync -aAX` and
    `/usr/share/vos/installer/excludes.list`. There is no `-H`, so hard links
-   become separate files, and a replay must do the same.
+   become separate files.
 3. **Identity:** a new `/etc/machine-id` and new SSH host keys.
 4. **`/etc/fstab`:** all by UUID.
    - `/`: `errors=remount-ro`, check 1 (on XFS and Btrfs `defaults`, check 0)
@@ -184,7 +184,8 @@ the pinned one.
 ### The boot loader
 
 - The helper writes `/boot/grub/grub.cfg` itself. Its entries are "Vitruvian",
-  "Vitruvian (Safe Mode)", "Vitruvian (Recovery)" and the firmware settings. The
+  "Vitruvian (Safe Mode)", "Vitruvian (Recovery)", "Vitruvian (SSH Debug)" and
+  the firmware settings. The
   first kernel update replaces that file with `update-grub`'s, which adds the
   Safe Mode and Recovery entries from `/etc/grub.d/15_vos`.
 - `grub-mkstandalone` makes `EFI/Vitruvian/grubx64.efi`. The menu inside it finds
@@ -199,6 +200,19 @@ the pinned one.
   should leave it unticked, as the default is.**
 - Under BIOS: `grub-install --target=i386-pc` to the disk, with no `grub-pc`
   package and so no debconf answer.
+
+### Quirks of the installer, kept as they are
+
+- The helper works with `umask 077`, so `/etc/hostname`, `/etc/default/keyboard`
+  and `/boot/grub/grub.cfg` are readable by root only (seen). A restore must keep
+  those modes, though `update-grub` writes `grub.cfg` anew.
+- "Keep SSH enabled" doesn't enable SSH. It only stops the helper from disabling
+  it, and the image already has it disabled.
+- The image ships `/etc/ssh/sshd_config.d/debug.conf`, which allows root and
+  password logins. The bootstrap's own drop-in makes root's login key-only.
+- `/etc/resolv.conf` names 127.0.0.53, but the image has no systemd-resolved.
+- At boot only `janus.service` runs of the desktop's units. It starts
+  `app_server`, Tracker and Deskbar when a person logs in.
 
 ## What is special for a backup
 
@@ -276,33 +290,68 @@ root by UUID, so it would start. But it would need code for this one system, and
 it could fail after `--reformat`, because the image loads only the old file
 system's driver by name. **Recommendation:** use the ordinary path.
 
-## Plan
+## Rehearsal (QEMU, on a KVM host)
 
-1. **Look at the ISO:** done 2026-12-27; it settled A1 to A4.
-2. **Bootstrap:** `testvm/realworld/vitruvian-bootstrap.sh` and its `-qemu.sh`
-   rehearsal, taking `SERIAL ISO KEYS_DIR HOSTNAME` as sparky-bootstrap.sh does.
-   Run the ISO's own helper with a pinned plan if it works without the desktop.
-   It refuses to run without `/etc/vos/live`, which the live root has. That is
-   closer to the real installer than a rewrite.
-3. **Rehearse in QEMU** under UEFI: install, start, adopt. Check the desktop too:
-   `janus.service` running and `/dev/nexus` there.
-4. **bko-holt:** the row or the comment, and `holt/src/scenarios/vitruvian.rs`.
-5. **HoltTest1**, with the fsmeta/judge comparison, including `user.beos.*` on
-   `/home`, `/system` and a file with an icon. Then the user's approval.
-6. **BackShot1** on a testbed, only after the user names it and says yes.
+`testvm/realworld/vitruvian-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME` runs the
+ISO's own helper with the plan, options and account settings that the Installer
+program sends by default. It runs in a chroot of the ISO's live system, with a
+mount and a process namespace of its own, because `udevadm settle` doesn't wait
+in a plain chroot. Nothing of the helper is changed or replayed. The script then
+adds root's SSH key, the fixed host key and an enabled `ssh.service`.
+
+Run it on Chopin from a `~/backotter-work/vitruvian-wt` copy of this branch:
+
+```
+cd /mnt/bko-ram && WEAR_TAG=vitruvian:rehearse DISK_DIR=/bkoscratch/vitruvian-wt \
+  ~/backotter-work/cmp-run.sh --reserve 6 12 ~/backotter-work/vitruvian-wt/testvm/realworld/vitruvian-bootstrap-qemu.sh \
+  /bkoscratch/rebuild-inputs/kubuntu2604-rescue/rescue-test.img \
+  /bkoscratch/rebuild-inputs/vitruvian070/vos-0.7.0-trixie-amd64-uefi.iso /mnt/bko-ram/vitruvian-wt
+```
+
+The installed disk's image is 3.7 GB. Delete both directories on a pass.
+
+**Result, 2026-12-27, at 502c2fa50: PASS, 72 checks.** The logs and screenshots
+are in `bigfoot:~/backotter-work/vitruvian-iso/rehearsal-2026-12-27/`.
+
+1. **rescue:** the script refused the USB drive, an unknown serial and a mounted
+   disk, and left the disks unchanged. Then it installed. Nothing stayed mounted.
+   Every `user.beos.*` attribute it compared was there. There was no new firmware
+   entry.
+2. **vitruvian:** with an empty variable store, the firmware started the disk by
+   `EFI/BOOT/BOOTX64.EFI`. The layout, fstab, swap, resume settings, modules and
+   `/dev/nexus` were as described above, and no unit had failed. `bs1-adopt` ran
+   twice; the second run changed nothing. A typed login gave the desktop, with
+   icons.
+3. **rescue2:** the stick started again and found the disk unchanged and its root
+   file system clean.
+
+An earlier run the same day (a4644930b) installed too, but stopped at a check of
+ours that could never pass.
+
+**Known gap:** the script doesn't detect a Btrfs file system or a stopped md array
+that covers both the named disk and another one. sparky-bootstrap.sh has the same
+gap.
+
+## What is left of the gate
+
+1. **bko-holt:** a comment on the Debian 13 row and
+   `holt/src/scenarios/vitruvian.rs`; more only if a test shows the need.
+2. **HoltTest1**, with the fsmeta/judge comparison, including `user.beos.*` on
+   `/home`, `/system`, `/system/servers/app_server` and
+   `/system/preferences/Locale`. Then the user's approval.
+3. **BackShot1** on a testbed, only after the user names it and says yes.
 
 ## Unverified assumptions
 
 A1 to A4 (os-release, the kernel, no `efibootmgr`, the helper being the tag's)
-were settled by the ISO on 2026-12-27; all four held.
+were settled by the ISO on 2026-12-27, and A5 and A9 (the helper runs without
+the desktop; the desktop starts in QEMU) by the rehearsal. All six held.
 
 | # | Assumption | How to settle it |
 |---|---|---|
-| A5 | The helper runs from a script, without the desktop. | rehearsal |
 | A6 | `grub-install` works in the restored system with only the `-bin` packages. | HoltTest1 |
 | A7 | `update-grub` in the chroot writes 15_vos's entries with the right root. It calls `findmnt` on `/`. | HoltTest1, on ext4 and on Btrfs |
 | A8 | Nothing the desktop needs depends on inode numbers. Only the indexes were checked. | the restored desktop |
-| A9 | The desktop starts in QEMU with a virtual graphics card. | rehearsal |
 
 ## After 0.7.0
 
@@ -311,13 +360,11 @@ were settled by the ISO on 2026-12-27; all four held.
 external XFS log, and new contents in `installed-by-vos`. A bootstrap for 0.7.0
 won't fit the next release unread. The default layout must be checked again then.
 
-## Decisions for the user
+## Decisions
 
-1. **Release:** pin 0.7.0 trixie amd64 now (recommended), or wait for the next
-   release, whose installer will differ.
-2. **Layout:** the installer's default, ext4 with a swap partition (recommended).
-   Btrfs can follow as a second case.
-3. **No encryption:** the installer offers none, so the BackShot1 run would be on
-   an unencrypted disk, as antiX's was.
-4. **GRUB:** the ordinary `grub-install` and `update-grub` path (recommended), or
-   keep the restored files.
+The user chose "Build and rehearse" on 2026-12-27, with these as recommended:
+0.7.0 trixie amd64; the default ext4 layout, Btrfs perhaps later; no encryption,
+since the installer offers none.
+
+Still open: the user's approval of the restore's GRUB changes ("What the restore
+would change"), with the comparison in hand.

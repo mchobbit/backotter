@@ -10,7 +10,6 @@ const WINDOW: usize = 32 << 10;
 /// The window, and room for what is unpacked in one go.  Under malloc's
 /// mmap limit, since one of these is made for every file.
 const OUT: usize = WINDOW + (64 << 10);
-const IN: usize = 24 << 10;
 /// The longest match.
 const MATCH_MAX: usize = 258;
 
@@ -56,15 +55,7 @@ impl<R: Read> Gunzip<R> {
     pub fn new(input: R, limit: u64) -> Self {
         Self {
             limit,
-            bits: Bits {
-                input,
-                buf: vec![0; IN],
-                at: 0,
-                end: 0,
-                eof: false,
-                hold: 0,
-                held: 0,
-            },
+            bits: Bits::new(input),
             out: vec![0; OUT],
             made: 0,
             given: 0,
@@ -296,21 +287,46 @@ impl<R: Read> Unpack for Gunzip<R> {
     }
 }
 
+/// The size of the input buffer, and of each read from the input.
+const IN: usize = 24 << 10;
+
 /// The input as bits, the lowest of each byte first.
 struct Bits<R: Read> {
     input: R,
+    /// Read from the input, but not taken yet: from `at` to `end`.
     buf: Vec<u8>,
     at: usize,
     end: usize,
     eof: bool,
-    /// Its lowest `held` bits are next.
+    /// Its lowest `held` bits are next, and the others are 0.
     hold: u64,
     held: u32,
 }
 
+fn too_short() -> Fail {
+    (
+        ErrorKind::UnexpectedEof,
+        "the compressed data end too soon".into(),
+    )
+}
+
 impl<R: Read> Bits<R> {
-    /// More input, if there is any.
+    fn new(input: R) -> Self {
+        // autorewritten
+        Self {
+            input,
+            buf: vec![0; IN],
+            at: 0,
+            end: 0,
+            eof: false,
+            hold: 0,
+            held: 0,
+        }
+    }
+
+    /// Whether `buf` has more, which is read if need be.
     fn more(&mut self) -> Result<bool, Fail> {
+        // autorewritten
         while self.at == self.end && !self.eof {
             match self.input.read(&mut self.buf) {
                 Ok(0) => self.eof = true,
@@ -324,29 +340,28 @@ impl<R: Read> Bits<R> {
 
     /// At least 56 bits held, or all there are.
     fn refill(&mut self) -> Result<(), Fail> {
-        if let Some(b) = self.buf[self.at..self.end].first_chunk::<8>() {
-            self.hold |= u64::from_le_bytes(*b) << self.held;
-            let n = (63 - self.held) / 8;
-            self.at += n as usize;
-            self.held += n * 8;
-            // Bits past `held` would be there twice after the next refill.
-            self.hold &= u64::MAX >> (64 - self.held);
+        // autorewritten
+        // Nearly always 8 bytes are there, and as many as fit go in at once.
+        if let Some(eight) = self.buf[self.at..self.end].first_chunk() {
+            let fit = (63 - self.held) / 8;
+            let new = u64::from_le_bytes(*eight) & ((1 << (8 * fit)) - 1);
+            self.hold |= new << self.held;
+            self.held += 8 * fit;
+            self.at += fit as usize;
             return Ok(());
         }
         while self.held < 56 && self.more()? {
             self.hold |= u64::from(self.buf[self.at]) << self.held;
-            self.at += 1;
             self.held += 8;
+            self.at += 1;
         }
         Ok(())
     }
 
+    /// Passes over N bits that were looked at in `hold`.
     fn drop(&mut self, n: u32) -> Result<(), Fail> {
         if n > self.held {
-            return Err((
-                ErrorKind::UnexpectedEof,
-                "the compressed data end too soon".into(),
-            ));
+            return Err(too_short());
         }
         self.hold >>= n;
         self.held -= n;
@@ -358,18 +373,18 @@ impl<R: Read> Bits<R> {
         if self.held < n {
             self.refill()?;
         }
-        let v = self.hold & ((1 << n) - 1);
+        let bits = self.hold & ((1 << n) - 1);
         self.drop(n)?;
-        Ok(u32::try_from(v).unwrap_or(0))
-    }
-
-    fn byte(&mut self) -> Result<u8, Fail> {
-        Ok(self.take(8)?.to_le_bytes()[0])
+        Ok(u32::try_from(bits).unwrap_or(0))
     }
 
     /// N bits, up to 8.
     fn byte_of(&mut self, n: u32) -> Result<u8, Fail> {
         Ok(self.take(n)?.to_le_bytes()[0])
+    }
+
+    fn byte(&mut self) -> Result<u8, Fail> {
+        self.byte_of(8)
     }
 
     /// To the next whole byte.
@@ -378,26 +393,28 @@ impl<R: Read> Bits<R> {
         self.held -= self.held % 8;
     }
 
-    /// Some whole bytes, 0 at the end; call `align` before.
+    /// Some whole bytes, 0 at the end; call `align` before.  Those held come
+    /// alone, so that no input is waited for while there are any.
     fn bytes_or_end(&mut self, out: &mut [u8]) -> Result<usize, Fail> {
-        let mut n = 0;
-        while self.held > 0 && n < out.len() {
-            out[n] = self.hold.to_le_bytes()[0];
-            self.hold >>= 8;
-            self.held -= 8;
-            n += 1;
+        // autorewritten
+        if self.held > 0 {
+            let n = out.len().min(self.held as usize / 8);
+            for b in &mut out[..n] {
+                *b = self.byte()?;
+            }
+            return Ok(n);
         }
-        if n == 0 && self.more()? {
-            n = out.len().min(self.end - self.at);
-            out[..n].copy_from_slice(&self.buf[self.at..][..n]);
-            self.at += n;
-        }
+        self.more()?;
+        let n = out.len().min(self.end - self.at);
+        out[..n].copy_from_slice(&self.buf[self.at..][..n]);
+        self.at += n;
         Ok(n)
     }
 
+    /// Some whole bytes, at least one; OUT has room for that.
     fn bytes(&mut self, out: &mut [u8]) -> Result<usize, Fail> {
         match self.bytes_or_end(out)? {
-            0 if !out.is_empty() => self.drop(u32::MAX).map(|()| 0),
+            0 => Err(too_short()),
             n => Ok(n),
         }
     }

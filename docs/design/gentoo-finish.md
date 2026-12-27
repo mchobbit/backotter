@@ -26,8 +26,8 @@ on 2026-11-12, so a day here is a unit of work, not a calendar day.
 GF1-GF8 are code on `main`, merged from `og1/20261211`. The five new guests
 are built, each on two hosts, and tested by hand from the second controller
 (Bigfoot, `linux-og`). They are not published, have no corpus dump and stay
-held in `testvm/test2/holds.json`. The user has four things to decide
-("Open" below). "Where it stands" and "What's left" further down describe
+held in `testvm/test2/holds.json`. The user settled the four decisions
+these runs raised on 2026-12-27 ("Open" below). "Where it stands" and "What's left" further down describe
 2026-12-01, before the code.
 
 The first table is the one of 2026-12-13: the code, and what each piece
@@ -56,30 +56,41 @@ all five. Peaks are HoltTest1's RAM-disk peaks.
 | GF1 | HoltTest1 1G with the excuse gone: `gentoo` PASS on cage and czerny (4.3 GiB), `gentoo-systemd` PASS on cage and clementi (4.5 GiB) | nothing; the Secure Boot refusal stays scenario-only (Risks) |
 | GF2 | nothing | the corpus rows and the re-dumps (below) |
 | GF3 | bs1-qemu rehearsals PASS: `gentoo` and `ubuntu26-uefi` with `--detach --ssh-drop`, `fedora44-uefi` with `--detach` and the subvolume check | nothing; that a missing subvolume fails verify is covered by a unit test only |
-| GF4 | `gentoo-btrfs` on cage and copland: HoltTest1 PASS on both (6.1 GiB); `vm-update --try` ok on copland; bs1-qemu `--detach` with the subvolume check PASS on cage (3 subvolumes, the same); SticTest1 on both: 33 PASS, 4 LIMIT, 1 FAIL | the user's decision on the FAIL; publish, corpus dump, GuestTest2 |
-| GF5 | `gentoo-sdboot` on czerny and clementi, rebuilt with `DNSSEC=no` (9426633cc): `--try` ok on both; HoltTest1 FAIL on both, on one field only (4.7 GiB) | the user's decision on that field; K-gentoo; publish, corpus dump, GuestTest2 |
-| GF6a | `gentoo-luks` on cage and copland, with 4 GiB of memory (71cea7195): `--try` ok on both. HoltTest1 with main's bko-holt: PASS on cage, FAIL on copland; with the branch `fix/dmcrypt-key-slot`: PASS on both (5.0 GiB) | the user's approval of that branch, and its merge; publish, corpus dump, GuestTest2 |
+| GF4 | `gentoo-btrfs` on cage and copland: HoltTest1 PASS on both (6.1 GiB); `vm-update --try` ok on copland; bs1-qemu `--detach` with the subvolume check PASS on cage (3 subvolumes, the same); SticTest1 on both: 33 PASS, 4 LIMIT, 1 FAIL | the FAIL is a known limit since 2026-12-27; publish, corpus dump, GuestTest2 |
+| GF5 | `gentoo-sdboot` on czerny and clementi, rebuilt with `DNSSEC=no` (9426633cc): `--try` ok on both; HoltTest1 FAIL on both, on one field only (4.7 GiB) | HoltTest1 again, with the judge rule of 2026-12-27; K-gentoo; publish, corpus dump, GuestTest2 |
+| GF6a | `gentoo-luks` on cage and copland, with 4 GiB of memory (71cea7195): `--try` ok on both. HoltTest1 with main's bko-holt: PASS on cage, FAIL on copland; with the branch `fix/dmcrypt-key-slot`: PASS on both (5.0 GiB) | the merge of that branch (approved 2026-12-27); publish, corpus dump, GuestTest2 |
 | GF6b | `bs1-qemu.py --luks-typed --strip-embedded-key` on `gentoo-luks` PASS | nothing |
 | GF7 | `gentoo-ugrd` on cage and copland: HoltTest1 PASS (4.9 GiB) and `--try` ok on both. ugrd's own validation passes in the rescue chroot, which answers GF7's *check* | publish, corpus dump, GuestTest2 |
-| GF8 | `gentoo-uki` on czerny and clementi, rebuilt as `gentoo-sdboot` was: `--try` ok on both. HoltTest1 with main's bko-holt: load refuses it (`/lib/modules/K/initrd`); with the branch `fix/gentoo-uki-initrd`: PASS on both (5.0 GiB), the UKI's SHA-256 unchanged | the user's approval of that branch, and its merge; K-gentoo; publish, corpus dump, GuestTest2 |
+| GF8 | `gentoo-uki` on czerny and clementi, rebuilt as `gentoo-sdboot` was: `--try` ok on both. HoltTest1 with main's bko-holt: load refuses it (`/lib/modules/K/initrd`); with the branch `fix/gentoo-uki-initrd`: PASS on both (5.0 GiB), the UKI's SHA-256 unchanged | the merge of that branch (approved 2026-12-27); K-gentoo; publish, corpus dump, GuestTest2 |
 
 Open, and why:
 
-- **Four decisions for the user.**
-  - `gentoo-btrfs`, SticTest1's FAIL. Files compressed one by one
-    (`chattr +c` or `btrfs.compression`), on a file system mounted without
-    `compress=`, come back uncompressed on disk. Their contents, flags and
-    property are right. Both tools write the data first and set the flags
-    last. Accept it as a known limit, or change the tools.
-  - `gentoo-sdboot`, HoltTest1's FAIL. The one field is
-    `boot.gentoo.bls.kernels.0.initrd_bytes`: the remade initrd is about
-    65 KB larger, mostly `dm-multipath.ko` and `binfmt_misc.ko`, which the
-    rescue machine had loaded. The restored system boots to "running" with 0
-    file differences. Accept it with a narrow judge rule, or fix the restore.
-  - `gentoo-luks`: approve `fix/dmcrypt-key-slot`. On copland the two key
-    slots' costs, 10 and 9, came back as 9 and 10. On cage both cost 9, which
-    hides the fault.
-  - `gentoo-uki`: approve `fix/gentoo-uki-initrd`.
+- **Four decisions, settled by the user on 2026-12-27.**
+  - `gentoo-btrfs`, SticTest1's FAIL: accepted as a known limit. Files
+    compressed one by one (`chattr +c` or `btrfs.compression`), on a file
+    system mounted without `compress=`, come back uncompressed on disk. Their
+    contents, flags and property are right. Both tools write the data first
+    and set the flags last. The check now has a row of its own for this,
+    classed in `testvm/test2/stic/limits.json`. Wrong contents, flags or
+    property still fail in their own rows. So does a file that comes back
+    uncompressed on a target mounted with `compress=`. On the logs of
+    2026-12-26 from cage and copland, the new judge gives 33 PASS, 5 LIMIT
+    and no FAIL.
+  - `gentoo-sdboot`, HoltTest1's FAIL: accepted with a narrow judge rule. The
+    one field is `boot.gentoo.bls.kernels.0.initrd_bytes`: the remade initrd
+    is about 65 KB larger, mostly `dm-multipath.ko` and `binfmt_misc.ko`,
+    which the rescue machine had loaded. The restored system boots to
+    "running" with 0 file differences. The rule (`gentoo_bls_initrd_why` in
+    `testvm/holttest1d/judge.py`) covers only the entries that load remakes,
+    and only where the rest of `boot.gentoo.bls` is the same. A missing size
+    still fails, and so does one under three quarters of the source's. On the
+    dumps of 2026-12-26 from czerny and clementi, the judge now finds 0
+    differences. HoltTest1 itself hasn't run with the rule yet: that is next.
+  - `gentoo-luks`: `fix/dmcrypt-key-slot` is approved, and is being merged
+    into `main`. On copland the two key slots' costs, 10 and 9, came back as
+    9 and 10. On cage both cost 9, which hides the fault.
+  - `gentoo-uki`: `fix/gentoo-uki-initrd` is approved, and is being merged
+    into `main`.
 - **Publishing the five guests.** The main machine's: a second controller
   publishes nothing. The builds are in
   `/bkoscratch/gentoofin-wt/GUEST/vms/GUEST` on the hosts named above.
@@ -92,8 +103,9 @@ Open, and why:
   For `gentoo-sdboot` and `gentoo-uki`, K-gentoo must first read the ESP:
   `testvm/test2/guest/check-image.sh` lists only `/boot/vmlinuz-*` and
   `/boot/kernel-*`, and their kernels are `ESP/MACHINE-ID/KV/linux` and
-  `ESP/EFI/Linux/MACHINE-ID-KV.efi`. That edit needs the user's OK, because
-  it re-keys every GuestTest2 cell.
+  `ESP/EFI/Linux/MACHINE-ID-KV.efi`. That edit re-keys every GuestTest2
+  cell, so it waits until another change re-keys them anyway (the user,
+  2026-12-27).
 - **GF2's corpus rows.** `bs1-gentoo-btrfs` and `bs1-gentoo-luks` need the
   two A100 runs' dumps. Both runs are on Bigfoot, in its copy of mybig512
   (`mybig512-20261213/tree/backshot1/runs`). The dump isn't beside the

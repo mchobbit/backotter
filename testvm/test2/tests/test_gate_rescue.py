@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "fixtures", "p2"))
 
-from t2lib import COMMIT_SCOPE, SCOPE, canonical, copies, gate, hostjob, hostrun, keys, ledger, words  # noqa: E402
+from t2lib import COMMIT_SCOPE, RESCUE_SCAN, SCOPE, canonical, copies, gate, hostjob, hostrun, keys, ledger, words  # noqa: E402
 from t2lib import gate_judge_rescue as judge  # noqa: E402
 import shtools  # noqa: E402
 import test_gate as tg  # noqa: E402 - its fakes and facts
@@ -138,7 +138,8 @@ class Inputs(unittest.TestCase):
         self.assertEqual([p for p in docs + lists if not self.keyed(p)], [])
 
     def test_no_other_cell_names_rescue(self):
-        """rescue/ in another cell's inputs would make its edits re-key that cell."""
+        """rescue/ in another cell's inputs would make its edits re-key that cell: only gate:holt
+        names a file of it, the reader that a test of holt's builds."""
         for fam in ("gate", "stic", "holt", "guest", "img"):
             sf = keys.Specs(self.src).get(fam)
             for n in sf.names():
@@ -147,7 +148,7 @@ class Inputs(unittest.TestCase):
                 e = sf.entry(n)
                 bad = [x for g in ("harness", "judge", "plumbing", "xguest") for x in e.get(g) or []
                        if isinstance(x, str) and x.lstrip("?").split(":")[-1].startswith("rescue/")]
-                self.assertEqual(bad, [], f"{fam}:{n}")
+                self.assertEqual(bad, [RESCUE_SCAN] if (fam, n) == ("gate", "holt") else [], f"{fam}:{n}")
 
 
 class FromACommit(unittest.TestCase):

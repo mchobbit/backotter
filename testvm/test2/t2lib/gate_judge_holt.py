@@ -5,7 +5,8 @@ more, in cargo test's output (holt/README.md, `tests/suite.rs` and after it): th
 marker with why, and the line of an ignored one has its reason.  holt_outcome() reads both, FAILs
 the layer for a test that checked nothing where none should ("skips"), for an ignored one that
 hides something ("pinned": it pins no open bug docs/audit-ledger.md knows, or the bug is fixed)
-and for a bug open there that none pins, writes both to the row (extra.skipped, extra.ignored)
+and for a bug open there that none pins, asks that the backup store's tests passed where they
+have all they need ("backup-store"), writes both to the row (extra.skipped, extra.ignored)
 and says in the note what is new since the layer's last PASS.
 
 A file of its own, as gate_judge_rescue.py is: gate_judge.py, whose rules it starts from, is a
@@ -36,7 +37,10 @@ SKIPS_OK = {
         "redacted_dumps_plan_the_same": "the redact-corpus step (BKO_HOLT_DUMPS)",
         "redacted_plan_documents_leave_nothing": "the redact-corpus step (BKO_HOLT_DUMPS)",
         "load::unflag::tests::kernel_flags_cleared_as_root": "gate:holt-root (holt-root.sh)",
+        "a_real_repository_from_backup_to_scan": "the backup-store step (BKO_HOLT_TEST_RUSTIC)",
+        "bko_rescue_reads_the_scan": "the backup-store step (BKO_HOLT_TEST_RESCUE)",
     },
+    "backup-store.log": {},
     "pinned.log": {},
     "golden.log": {},
     "redact-corpus.log": {},
@@ -119,9 +123,24 @@ def pinned(step, logs, dirty=False):
     return (bad, lost) if dirty else (bad + lost, [])
 
 
+def backup_store(step, log):
+    """What is wrong with STEP, holt-test.sh's backup-store with its output LOG, or None: cargo-test
+    lets two of its tests check nothing because this one runs them."""
+    if step is None:
+        return "didn't run"
+    if step["rc"] == "skip":
+        return f"skipped: {step['note']}"
+    c = gate_judge.parse_cargo(log or "")
+    if step["rc"] == 0 and c["results"] and not c["failed"]:
+        return None
+    if c["failed_tests"]:
+        return f"{c['failed']} failed: " + ", ".join(c["failed_tests"][:8])
+    return c["errors"][0] if c["errors"] else f"exit {step['rc']}, {c['results']} test binaries reported"
+
+
 def holt_outcome(steps, logs, diff, raw_tsv=None, info=None, last=None, dirty=False):
     """gate:holt's outcome: gate_judge.holt_outcome's; "skips": every test that checked nothing
-    is one of SKIPS_OK's for its step; and "pinned" (pinned(); DIRTY: holt/ has uncommitted
+    is one of SKIPS_OK's for its step; "backup-store" (backup_store()); and "pinned" (pinned(); DIRTY: holt/ has uncommitted
     files).  LAST: the layer's newest valid PASS row, whose
     ignored and skipped tests this run's are compared with, in the note and in short in .say
     (gate.run_one: the cell's reasons).  A cargo test that failed ran only some of the test
@@ -140,6 +159,10 @@ def holt_outcome(steps, logs, diff, raw_tsv=None, info=None, last=None, dirty=Fa
         o.invalid = f"holt's codes weren't compared with the protocol: {info['no_spec']}"
     whole = o.needs.get("cargo-test") == "PASS"
     o.needs["skips"] = "FAIL" if wrong else "PASS" if whole else "SKIP"
+    why = backup_store(steps.get("backup-store"), logs.get("backup-store.log"))
+    o.needs["backup-store"] = "FAIL" if why else "PASS"
+    if why:
+        wrong.append(f"backup-store: {why}")
     bad, lost = pinned(steps.get("pinned"), logs, dirty) if whole else ([], [])
     o.needs["pinned"] = "FAIL" if bad else "PASS" if whole else "SKIP"
     wrong += [f"pinned: {b}" for b in bad]

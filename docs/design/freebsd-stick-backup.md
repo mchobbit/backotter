@@ -153,11 +153,8 @@ it.  The read-back check after each backup is therefore not optional.
 Before every mount the program runs `fsck_ffs -p`.  A file system that isn't
 clean can't be mounted for writing anyway, unless soft updates are on
 **[lab]**.  If that quick repair
-gives up, the program explains it and offers the deeper one (`fsck_ffs -y`):
-it runs only after a typed `YES`, on partition 4 alone (D7).  Then it checks
-that the older backups can still be read, and names any that can't, before a
-new backup starts.  Without a `YES`, or without a terminal, it stops and has
-repaired nothing.
+gives up, the program says that partition 4 is damaged, that it can't repair
+it and that the older backups may not be readable, and stops (D9).
 
 ### Marker and layout
 
@@ -415,6 +412,9 @@ it reads the stick and not memory **[inferred to be enough]**.
 
 ## What the stick promises
 
+The shared list for both sticks is stick-promises.md, and it covers the FreeBSD
+stick too.
+
 The user's rule (2026-12-27): the software does what we say it does, and
 doesn't do what we say it doesn't.  So each line here is said to users in the
 README in the same sense, and has a test that fails when the line is untrue.
@@ -435,14 +435,16 @@ It will:
 - **W5** say before the start what is never saved: ZFS snapshots, holds,
   bookmarks and clones, the contents of ZFS volumes, other boot environments,
   sockets, swap (volumes and boot environments also make it PARTIAL);
-- **W6** keep the older backups on the stick, whatever happens to a new one;
+- **W6** keep the older backups on the stick, whatever happens to a new one
+  (**BROKEN** for a damaged partition 4, known and not fixed for now, user,
+  2026-12-27: stick-promises.md);
 - **W7** ask for `YES` before the first write to the stick, but for its own
   notes in memory;
 - **W8** restore `/`'s own mode, owner, flags, times, ACLs and extended
   attributes (D5);
-- **W9** after a power cut, offer a deeper repair of partition 4 when the quick
-  one isn't enough, do it only after a typed `YES`, then check the older
-  backups and name any that can't be read (D7).
+- **W9** after a power cut, go on as usual when the quick repair of partition 4
+  is enough; when it isn't, say that partition 4 is damaged and can't be
+  repaired, and stop (D9).
 
 It won't:
 
@@ -534,7 +536,11 @@ user's own FreeBSD: ask again before anything erases it.
 - **D8** (user, 2026-12-27).  "Unless the OS explicitly makes something
   impossible, all promises must be identical", on the Linux stick and the BSD
   sticks alike.  More work or another design is no reason for a difference.
-- **D7** (user, 2026-12-27: offer the repair).  When the quick repair of
+- **D9** (user, 2026-12-27; replaces D7 for the moment).  "Our policy is that
+  we can't recover from corrupted archives."  The quick `fsck_ffs -p` after a
+  power cut stays.  When it isn't enough, the program says that partition 4 is
+  damaged and can't be repaired, and stops.
+- **D7** (user, 2026-12-27; **set aside by D9**: offer the repair).  When the quick repair of
   partition 4 isn't enough after a power cut, the program explains, repairs
   only after `YES`, then checks the older backups.
 - **D5** (user, 2026-12-27: yes).  With `--as-path /` a snapshot has no entry

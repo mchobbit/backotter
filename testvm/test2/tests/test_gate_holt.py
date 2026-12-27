@@ -27,7 +27,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "fixtures", "p2"))
 
-from t2lib import AUDIT_LEDGER, COMMIT_SCOPE, HOLT_SPEC, SCOPE, copies, gate, hostrun, keys  # noqa: E402
+from t2lib import AUDIT_LEDGER, COMMIT_SCOPE, HOLT_SPEC, RESCUE_SCAN, SCOPE, copies, gate, hostrun, keys  # noqa: E402
 from t2lib import gate_judge_holt as judge  # noqa: E402
 import test_gate as tg  # noqa: E402 - its fakes and facts
 import test_gate_rescue as tgr  # noqa: E402 - its I/O that counts, on this machine
@@ -114,6 +114,28 @@ class Sources(unittest.TestCase):
         self.assertIn(f"left_out+=(--skip {name})", text)
         need = re.search(r'const NEED_SPEC: &str = "([^"]+)";', self.src["holt/tests/common/skip.rs"]).group(1)
         self.assertIn(f"env {need}=1 ", text)
+
+    def test_the_step_backup_store_gives_its_tests_what_they_ask_for(self):
+        """Its variables, and the layer's inputs, by the names the tests know them by."""
+        text, rs = tg.read_file(tg.HoltTestScript.SCRIPT), self.src["holt/tests/backup_store.rs"]
+        need = re.search(r'const NEED_STICK: &str = "([^"]+)";', self.src["holt/tests/common/skip.rs"]).group(1)
+        call = re.search(r"step backup-store .*?--test backup_store\n", text, re.S).group(0)
+        self.assertIn(f"{need}=1", call)
+        self.assertIn(f"export CARGO_TARGET_DIR=$dir/target TMPDIR=$WARM_TMP {need}=1\n",
+                      tg.read_file(os.path.join(REPO, "testvm", "holt-warm-host.sh")))
+        for var in ("BKO_HOLT_TEST_RUSTIC", "BKO_HOLT_TEST_RESCUE"):
+            self.assertIn(f'var_os("{var}")', rs)
+            self.assertIn(f"{var}=", call)
+        e = gate.layer_entry(gate.load_layers(REPO), "holt")
+        self.assertIn({"path": "~/backotter-work/bko-bin/linux/rustic-bko", "need": True}, e["host_inputs"])
+        self.assertIn("$HOME/backotter-work/bko-bin/linux/rustic-bko", call)
+        sticks = [p for p in e["harness"] if p.startswith("stick/")]
+        self.assertEqual(sorted(sticks), sorted("stick/layer/usr/local/bin/" + n for n in set(re.findall(
+            r'join\("(bko-(?!holt)[a-z-]+)"\)', rs))))
+        warm = tg.read_file(os.path.join(REPO, "testvm", "holt-warm"))
+        for p in sticks:
+            self.assertIn("$STICK_BIN/" + os.path.basename(p), warm)
+        self.assertIn(RESCUE_SCAN, e["harness"])
 
 
 # --- what it is keyed on ---------------------------------------------------------------------
@@ -274,9 +296,9 @@ def ledger():
 def passed():
     """(steps, logs, diff) of a run whose every step passed."""
     logs = {"cargo-test.log": fx("cargo-test.log"), "golden.log": "test result: ok. 18 passed; 0 failed; 0 ignored; "
-            "0 measured; 0 filtered out; finished in 6.2s\n", "redact-corpus.log": tg.fx("holt", "redact-corpus-pass.log"),
+            "0 measured; 0 filtered out; finished in 6.2s\n", "backup-store.log": tg.STORE_LOG, "redact-corpus.log": tg.fx("holt", "redact-corpus-pass.log"),
             "pinned.log": fx("pinned.log"), "audit-ledger.md": ledger()}
-    steps = {s: {"rc": 0, "secs": 9, "note": ""} for s in ("msrv", "cargo-test", "golden-plans", "redact-corpus")}
+    steps = {s: {"rc": 0, "secs": 9, "note": ""} for s in ("msrv", "cargo-test", "backup-store", "golden-plans", "redact-corpus")}
     return dict(steps, pinned={"rc": 101, "secs": 13, "note": ""}), logs, tg.fx_json("holt", "diff-clean.json")
 
 
@@ -311,6 +333,29 @@ class Judge(unittest.TestCase):
                                  "nothing (bs2_plan_jobs, kernel_flags_cleared_as_root, redacted_dumps_plan_the_same, "
                                  "redacted_plan_documents_leave_nothing)")
         self.assertIsNone(o.say)
+
+    def test_the_backup_stores_tests_check_something_in_their_own_step(self):
+        """cargo-test may skip the two that need a rustic-bko and bko-rescue: the step backup-store has both."""
+        two = ("a_real_repository_from_backup_to_scan", "bko_rescue_reads_the_scan")
+        said = "".join(marker(t, "names none") for t in two)
+        o = self.judge({"cargo-test.log": said})
+        self.assertEqual((o.verdict, o.needs["backup-store"], o.fails), ("PASS", "PASS", []))
+        self.assertEqual([t for t in two if t not in o.extra["skipped"]], [])
+        for t in two:
+            self.assertIn("backup-store step", judge.SKIPS_OK["cargo-test.log"][t])
+        o = self.judge({"cargo-test.log": said, "backup-store.log": marker(two[0], "names none")})
+        self.assertEqual((o.verdict, o.needs["skips"], o.fails), ("FAIL", "FAIL", [f"skips: {two[0]} checked nothing: names none"]))
+        failed = tg.STORE_LOG.replace("scan ... ok\n\n", "scan ... FAILED\n\n").replace("ok. 2 passed; 0", "FAILED. 1 passed; 1")
+        for step, log, why in ((None, "", "didn't run"),
+                               ({"rc": "skip", "secs": 0, "note": "no such file"}, "", "skipped: no such file"),
+                               ({"rc": 101, "secs": 3, "note": ""}, failed, "1 failed: " + two[1]),
+                               ({"rc": 0, "secs": 3, "note": ""}, "", "exit 0, 0 test binaries reported")):
+            s, logs, d = passed()
+            s.pop("backup-store")
+            if step:
+                s["backup-store"] = step
+            o = judge.holt_outcome(s, dict(logs, **{"backup-store.log": log}), d)
+            self.assertEqual((o.verdict, o.needs["backup-store"], o.fails), ("FAIL", "FAIL", ["backup-store: " + why]))
 
     def test_a_test_that_should_have_checked_fails_the_layer(self):
         o = self.judge({"cargo-test.log": marker("lukscopy::tests::real_header", "no cryptsetup here")})
@@ -485,6 +530,8 @@ tc=${1#+}; shift
 echo "$* SPEC=${BKO_HOLT_NEED_SPEC-unset} ROOT=${BKO_HOLT_NEED_ROOT-unset} DUMPS=${BKO_HOLT_DUMPS:+set}" >>"$FAKE_LOG"
 case "$*" in
     *golden_plans*) cp "$FAKE_FX/../p3/holt/diff-clean.json" "$BKO_HOLT_PLANS_OUT/diff.json"; cat "$FAKE_FX/../p3/holt/golden-pass.log" ;;
+    *backup_store*) echo "store RUSTIC=${BKO_HOLT_TEST_RUSTIC-} RESCUE=${BKO_HOLT_TEST_RESCUE-}" >>"$FAKE_LOG"
+        cat "$FAKE_STORE" ;;
     *redact_dumps*) cat "$FAKE_FX/../p3/holt/redact-corpus-pass.log" ;;
     *--exact*) cat "$FAKE_FX/pinned.log"; exit 101 ;;
     test*) cat "$FAKE_FX/cargo-test.log" ;;
@@ -505,18 +552,20 @@ class Script(unittest.TestCase):
             world.write(self.bin, n, FAKE_CARGO, 0o755)
         world.write(self.bin, "rustup", "#!/bin/bash\nexit 0\n", 0o755)
         world.write(self.bin, "mountpoint", "#!/bin/bash\nexit 0\n", 0o755)
-        for p, t in {"holt/Cargo.toml": tg.HOLT_TOML % "1.85", "holt/tests/golden_plans.rs": "",
+        for p, t in {"holt/Cargo.toml": tg.HOLT_TOML % "1.85", "holt/tests/golden_plans.rs": "", "holt/tests/backup_store.rs": "",
                      "holt/tests/corpus/debian12/src.json": "{}", AUDIT_LEDGER: ledger()}.items():
             world.write(self.top, p, t)
         text = tg.read_file(tg.HoltTestScript.SCRIPT)
         self.assertIn("/mnt/bko-ram", text)
         world.write(self.top, "testvm/test2/gate/holt-test.sh", text.replace("/mnt/bko-ram", self.ram), 0o755)
         self.log, self.out = os.path.join(self.d, "calls.log"), os.path.join(self.d, "out")
+        self.store = os.path.join(self.d, "store.log")
+        world.write(self.d, "store.log", tg.STORE_LOG)
 
     def sh(self, *args, **env):
         e = {k: v for k, v in os.environ.items() if not k.startswith(("HOLT_", "RUSTUP_", "CARGO", "BKO_HOLT"))}
         e.update(CARGO=os.path.join(self.bin, "cargo"), PATH=self.bin + os.pathsep + os.environ["PATH"], FAKE_LOG=self.log,
-                 FAKE_FX=FX, **env)
+                 FAKE_FX=FX, FAKE_STORE=self.store, **env)
         return subprocess.run(["bash", os.path.join(self.top, "testvm/test2/gate/holt-test.sh"), *args],
                               capture_output=True, text=True, env=e, timeout=120)
 
@@ -533,8 +582,12 @@ class Script(unittest.TestCase):
 
     def test_cargo_test_asks_for_the_spec(self):
         # none of the caller's settings reaches a step
-        o, info, calls = self.run_it(BKO_HOLT_NEED_ROOT="1", BKO_HOLT_NEED_SPEC="", BKO_HOLT_DUMPS="/x", BS2_PLAN_JOBS="/x")
+        o, info, calls = self.run_it(BKO_HOLT_NEED_ROOT="1", BKO_HOLT_NEED_SPEC="", BKO_HOLT_DUMPS="/x", BS2_PLAN_JOBS="/x",
+                                     BKO_HOLT_TEST_RUSTIC="/x", BKO_HOLT_TEST_RESCUE="/x")
         self.assertEqual((o.verdict, o.fails), ("PASS", []))
+        self.assertEqual([c for c in calls if c.startswith("store")],
+                         [f"store RUSTIC={os.path.expanduser('~')}/backotter-work/bko-bin/linux/rustic-bko "
+                          f"RESCUE={self.top}/holt/../rescue"])
         self.assertNotIn("no_spec", info)
         self.assertEqual([c for c in calls if c.startswith("test") and "--test" not in c and "--exact" not in c],
                          ["test --locked --offline -- --skip golden_ SPEC=1 ROOT=unset DUMPS="])

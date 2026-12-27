@@ -256,6 +256,8 @@ fn command(args: &[String]) -> ExitCode {
         Some("luks-headers") => ExitCode::from(bko_holt::luksfetch::main(&args[1..])),
         Some("snapshot-layout") => ExitCode::from(bko_holt::snaplayout::main(&args[1..])),
         Some("source") => ExitCode::from(bko_holt::source::main(&args[1..])),
+        // Not in the usage: the backup store by hand, for tests.
+        Some("store") => ExitCode::from(bko_holt::backupstore::cmd::main(&args[1..])),
         // Not in the usage: run by load's close, partition and boot stages.
         Some("snapcore-boot-areas" | "boot-areas") => {
             ExitCode::from(bko_holt::load::snapcore::boot_areas_main(&args[1..]))

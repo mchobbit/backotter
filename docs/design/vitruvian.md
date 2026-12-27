@@ -423,8 +423,8 @@ both disks, because the typing tool can't type the guest's.
 
 ## An ESP shared with a real Debian
 
-Fixed in the code on 2026-12-27, at the user's request. Unit tests cover it; it
-**has not yet been restored for real**, and the user has not seen a comparison.
+Fixed on 2026-12-27, at the user's request. **The restore output is approved**: the
+user approved the fix on condition that the comparison below passed, and it did.
 
 **The fault:** with `EFI/debian` on the ESP too, bko-holt's plan ran `grub-install
 --bootloader-id=debian`. It would have written V\OS's GRUB over the other
@@ -478,7 +478,32 @@ it did before. The plan then has a WARNING, if the name is a fixed text other th
 Debian's, MX's or antiX's, both `EFI/debian` and `EFI/Vitruvian` have a GRUB, and
 GRUB isn't written to `EFI/Vitruvian` already.
 
-**Known limits:**
+### The comparison (HoltTest1, 2026-12-27, Chopin)
+
+Two copies of the guest vitruvian070 had Debian's signed shim and GRUB put in
+`EFI/debian`. On A, the fallback was V\OS's and there was no boot entry. On B, Debian's
+entry came first and the fallback was Debian's shim. Each was restored with the
+`bko-holt` from before the fix (runs vsh1a, vsh1b) and with the fix (`bc8fae459`: vsh3a,
+vsh3b). The later `95aef8d7b` changes only notes and WARNINGs.
+
+| File on the ESP | A, before | A, fixed | B, before | B, fixed |
+|---|---|---|---|---|
+| `EFI/debian/grubx64.efi` | **overwritten** | unchanged | **overwritten** | unchanged |
+| the rest of `EFI/debian` | unchanged | unchanged | unchanged | unchanged |
+| `EFI/Vitruvian/grubx64.efi` | left old | renewed | left old | renewed |
+| the fallback | left old | renewed | unchanged | unchanged |
+
+Both restored disks started by themselves, B through Debian's boot entry as its source
+did. A's dump differs from its source's in the 36 fields approved for vos1, and in no
+other. B's differs in the same ones, and the list of evidence for the boot loader moves
+down one line (37 fields). HoltTest1 says FAIL (2), as for vos1, because it counts
+GRUB's renewed files.
+
+There was no complete Debian on the disks, so this shows that Debian's files and entry
+are kept, not that a whole Debian starts afterwards. Making a new entry for V\OS
+(the table's last row) has unit tests only.
+
+### Known limits
 
 - If the ESP wasn't mounted when the dump was made, the dump has no list of its
   files. Load can't tell then whose the fallback is.
@@ -491,13 +516,31 @@ GRUB isn't written to `EFI/Vitruvian` already.
 - MX and antiX have `ID=debian` too, and the same fault beside a real Debian if
   no boot entry of their own comes first. That isn't fixed.
 
-## What is left of the gate
+## Real run: BackShot1 on g3 (2026-12-27)
 
-1. A real restore with the fix for the shared ESP, and its comparison for the user
-   to approve.
-2. **BackShot1** on a testbed, only after the user names it and says yes.
-3. At the merge: `testvm/make-vitruvian.sh` in `unmapped_ignore` of
-   `testvm/test2/classes.json`, as make-lmde.sh has.
+The user named g3. Its disk TTSMA259LX00914 was erased, V\OS installed by
+`vitruvian-bootstrap.sh`, backed up to the store on Bigfoot, and restored to the same
+disk with `bko-holt` `bc8fae459` (run debian-13-20261227-171420, one round, I and R).
+**PASS.**
+
+- The installed and the restored system each started by themselves from the fallback
+  loader, with no failed units, and with nexus's modules and janus running.
+- Before the first start, the strict comparison found no differences. After it,
+  80,614 files were compared, with nothing unexpected.
+- The layout dump differs in 32 of 491 fields, all of the kinds approved for vos1:
+  GRUB's menu and the kernel's words. `resume=` is no longer among those words; the
+  initramfs has `RESUME=`. Hibernation wasn't tried.
+- **Not tested:** the desktop, since g3 shows no monitor on either HDMI port. The
+  restored desktop did work in QEMU (vos1).
+- The first try stopped before it erased anything: the stick's sshd shut the
+  controller out for a while after logins as root. That is the driver's fault, not
+  V\OS's (branch `fix/bs1-ssh-lockout`).
+
+The row is `bs-vitruvian` in `testvm/realworld/backshot1/bs1-all/rows.json`.
+
+## The gate
+
+All of docs/os-branches.md's points are met, once the review of `95aef8d7b` is in.
 
 ## Unverified assumptions
 
@@ -525,4 +568,5 @@ The user chose "Build and rehearse" on 2026-12-27, with these as recommended:
 since the installer offers none.
 
 The user approved the restore output of HoltTest1 run vos1 on 2026-12-27: GRUB's
-ordinary images, menu and kernel words in place of the installer's.
+ordinary images, menu and kernel words in place of the installer's. The same day
+the user approved the shared-ESP fix, once its comparison passed.

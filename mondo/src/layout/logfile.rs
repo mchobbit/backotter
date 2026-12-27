@@ -6,8 +6,6 @@ use std::io::{self, BufRead, Read};
 
 /// A longer line is cut, and can't be used.
 const LINE_MAX: usize = 64 << 10;
-/// What is kept of one section.
-const SECTION_MAX: usize = 4 << 20;
 /// `Excluding ...` lines: one for each line of an fstab, at most.
 const EXCLUDED_MAX: usize = 4096;
 /// And how long one can be.
@@ -180,10 +178,14 @@ fn ends(line: &[u8]) -> bool {
     dashes(line) || line.starts_with(b"No file /") || line.starts_with(b"No pseudo file /")
 }
 
+/// What is kept of one section.
+const SECTION_MAX: usize = 4 << 20;
+
 /// A section while it is read.
 struct Open {
     title: Vec<u8>,
     text: Vec<u8>,
+    /// Why it can't be used: the last reason, if there are more.
     bad: Option<&'static str>,
 }
 
@@ -199,21 +201,24 @@ impl Open {
         }
     }
 
-    /// Mindi writes each section once.  Of two that differ nothing says
-    /// which is right.
+    /// CUT: why it has no end.
     fn close(&mut self, log: &mut Log, cut: Option<&str>) {
+        // autorewritten
         let Some((slot, what)) = log.section(&self.title) else {
             return;
         };
         let text = std::mem::take(&mut self.text);
-        let why = match (cut.or(self.bad), slot.here()) {
+        let why = match (cut.or(self.bad), &*slot) {
             (Some(why), _) => why,
-            (None, Some(old)) if *old != text => "it is there twice, and the two differ",
-            (None, _) if matches!(slot, Found::Bad(_)) => return,
-            (None, _) => {
+            (None, Found::Absent) => {
                 *slot = Found::Here(text);
                 return;
             }
+            // Mindi writes each section once.  Of two that differ nothing says
+            // which is right.
+            (None, Found::Here(first)) if *first != text => "it is there twice, and the two differ",
+            // The same again, or a bad one, which nothing makes good.
+            (None, _) => return,
         };
         *slot = Found::Bad(Bad::Unreadable {
             what: what.into(),

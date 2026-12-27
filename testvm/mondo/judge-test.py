@@ -508,14 +508,34 @@ def stub(c):
 
 
 def fallback(src, *names):
-    """EFI/BOOT's grub.cfg is what grub-install writes and was another on the source, and the
-    loaders NAMES there aren't of this system's packages: on the source, or on both sides."""
+    """EFI/BOOT's grub.cfg is what grub-install writes and was another on the source, the same
+    as in EFI/debian, and the loaders NAMES there aren't of this system's packages: on the
+    source, or on both sides."""
     def plant(c):
         c.path(f"{ESP}/BOOT/grub.cfg", sha256=stub(c))
-        c.path(f"{ESP}/BOOT/grub.cfg", "a", sha256="other")
+        for d in "BOOT", "debian":
+            c.path(f"{ESP}/{d}/grub.cfg", "a", sha256="other")
         for n in names:
             for side in ("a",) if src else ("a", "b"):
                 c.path(f"{ESP}/BOOT/{n}", side, sha256=f"other {n}")
+    return plant
+
+
+def others(c):
+    """The loaders in EFI/BOOT were another system's on the source, and are this one's now."""
+    for n in "BOOTX64.EFI", "grubx64.efi", "mmx64.efi":
+        c.path(f"{ESP}/BOOT/{n}", "a", sha256=f"other {n}")
+
+
+def twin(name, **src):
+    """Another system with the same signed loaders, in EFI/mx: its file NAME there had SRC on
+    the source, and is this system's now."""
+    def plant(c):
+        for side in c.files.a, c.files.b:
+            for p in [p for p in side if p == f"{ESP}/debian" or p.startswith(f"{ESP}/debian/")]:
+                side[p.replace(f"{ESP}/debian", f"{ESP}/mx")] = dict(side[p])
+        c.path(f"{ESP}/mx/{name}", "a", **src)
+        c.path(f"{ESP}/mx/{name}", mtime=1798300000 * 10**9)
     return plant
 
 
@@ -550,6 +570,16 @@ def large(size):
     return plant
 
 
+def large_big(size):
+    """One of Mondo's big files is of SIZE bytes, and is packed on both sides."""
+    def plant(c):
+        assert BIG[0] in c.files.big
+        for side, v in zip(("a", "b"), c.files.volumes):
+            c.path(BIG[0], side, size=size)
+            v["packed"] = [*v["packed"], BIG[0]]
+    return plant
+
+
 def of_loader(plant):
     return lambda c: plant(loader(c))(c)
 
@@ -570,16 +600,6 @@ CUT = "no whole record of its state"
 PACKAGE_DB = "isn't what the source's own files say.*boot.package_db: "
 
 # The name, the cell, what is planted, the class it must get, and what its row must say.
-def large_big(size):
-    """One of Mondo's big files is of SIZE bytes, and is packed on both sides."""
-    def plant(c):
-        assert BIG[0] in c.files.big
-        for side, v in zip(("a", "b"), c.files.volumes):
-            c.path(BIG[0], side, size=size)
-            v["packed"] = [*v["packed"], BIG[0]]
-    return plant
-
-
 # The class None is for what must pass as the kept cell does, and "as Mondo read it" for
 # what must pass by a row of that class.
 PLANTS = [
@@ -783,9 +803,17 @@ PLANTS = [
     ("ESP: this system's fallback has another grub.cfg now", KN, fallback(True), None, ""),
     ("ESP: another system's fallback has this one's grub.cfg", KN, fallback(False, "BOOTX64.EFI", "grubx64.efi", "mmx64.efi"), "COMPARE", "files: content 1 no document names it.*EFI/BOOT/grub.cfg"),
     ("ESP: another system's fallback has this one's grub.cfg, and only its GRUB says so", KN, fallback(False, "grubx64.efi"), "COMPARE", "files: content 1 no document names it.*EFI/BOOT/grub.cfg"),
-    ("ESP: another system's fallback is this one's now, with the grub.cfg", KN, fallback(True, "BOOTX64.EFI", "grubx64.efi", "mmx64.efi"), "COMPARE", "files: content 1 no document names it.*EFI/BOOT/grub.cfg"),
+    ("ESP: another system's fallback is this one's now, with the grub.cfg", KN, fallback(True, "BOOTX64.EFI", "grubx64.efi", "mmx64.efi"), "COMPARE", "files: content 4 no document names it.*EFI/BOOT/grub.cfg"),
     ("ESP: a grub.cfg in EFI/BOOT with this one's, and no loader is there", KN, several(fallback(True), *(on_both(f"{ESP}/BOOT/{n}", None) for n in ("BOOTX64.EFI", "grubx64.efi", "mmx64.efi"))),
      "COMPARE", "files: content 1 no document names it.*EFI/BOOT/grub.cfg"),
+    ("ESP: another system's fallback has this one's grub.cfg, and had the same loaders", KN, lambda c: (c.path(f"{ESP}/BOOT/grub.cfg", sha256=stub(c)), c.path(f"{ESP}/BOOT/grub.cfg", "a", sha256="other")),
+     "COMPARE", "files: content 1 no document names it.*EFI/BOOT/grub.cfg"),
+    ("ESP: another system's fallback is this one's now, and has its old grub.cfg", KN, others, "COMPARE", "files: content 3 no document names it.*EFI/BOOT/BOOTX64.EFI"),
+    ("ESP: another system's fallback is this one's now, and no grub.cfg is there", KN, several(others, on_both(f"{ESP}/BOOT/grub.cfg", None)), "COMPARE", "files: content 3 no document names it.*EFI/BOOT/BOOTX64.EFI"),
+    ("ESP: this system's fallback had the older shim of its own directory", KN, several(*(path(f"{ESP}/{n}", "a", sha256="older") for n in ("BOOT/BOOTX64.EFI", "debian/shimx64.efi"))), None, ""),
+    ("ESP: the fallback had an older shim than this system's directory", KN, path(f"{ESP}/BOOT/BOOTX64.EFI", "a", sha256="older"), "COMPARE", "files: content 1 no document names it.*EFI/BOOT/BOOTX64.EFI"),
+    ("ESP: another system with the same loaders has this one's grub.cfg", KN, twin("grub.cfg", sha256="other"), "COMPARE", "files: content 1 no document names it.*EFI/mx/grub.cfg"),
+    ("ESP: another system with the same GRUB has this one's shim", KN, twin("shimx64.efi", sha256="other"), "COMPARE", "files: content 1 no document names it.*EFI/mx/shimx64.efi"),
     ("ESP: / is on LUKS, and grub.cfg is as without it", KN, on_luks(False), "COMPARE", "files: content 1 no document names it.*EFI/debian/grub.cfg"),
     ("ESP: / is on LVM on LUKS, and grub.cfg is as without it", EL, on_luks(True), "COMPARE", "files: content 1 no document names it.*EFI/ubuntu/grub.cfg"),
     ("ESP: / is on LVM on RAID, and grub.cfg is as without it", EL, lambda c: c.dumps(lambda st: st["dm_devices"][0].update(slaves=["md0"]), ["dst-dump.json"]), "COMPARE", "files: content 1 no document names it.*EFI/ubuntu/grub.cfg"),
@@ -957,6 +985,7 @@ PLANTS = [
     ("compression: the 4 largest aren't", SV, unpacked_all(4), "COMPARE", "files: compression lost 4 "),
     ("compression: the only big file of Mondo's that was isn't", FE, unpacked(RPMDB), "COMPARE", "files: compression lost 1 .*rpmdb.sqlite$"),
     ("compression: the only big file of Mondo's that was isn't, of 3.9 GB more", FE, several(large(3_900_000_000), unpacked(RPMDB)), "COMPARE", "files: compression lost 1 .*rpmdb.sqlite$"),
+    ("compression: a big file of Mondo's isn't, beside a larger one that is", FE, several(large_big(4_000_000_000), unpacked(RPMDB)), "COMPARE", "files: compression lost 1 .*rpmdb.sqlite$"),
     ("compression: the largest that isn't Mondo's big file isn't", FE, lambda c: unpacked(max(set(c.files.volumes[0]["packed"]) - c.files.big, key=lambda p: c.files.a[p]["size"]))(c), None, ""),
 ]
 # Of `judge.py layouts`: the name, what `boot` has in the older layout and in the newer one,
@@ -985,7 +1014,6 @@ LAYOUTS = [
     ("1 is 1.0", {"planted": 1}, {"planted": 1.0}, "boot.planted: 1 -> 1.0$"),
     ("an empty list is an empty object", {"planted": []}, {"planted": {}}, r"boot.planted: \[\] -> {}$"),
 ]
-    ("compression: a big file of Mondo's isn't, beside a larger one that is", FE, several(large_big(4_000_000_000), unpacked(RPMDB)), "COMPARE", "files: compression lost 1 .*rpmdb.sqlite$"),
 
 
 def layouts(kept):

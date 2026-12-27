@@ -34,7 +34,8 @@ where a file goes that was unpacked before its file system was mounted.
 On the ESP the boot stage writes the source's own loaders anew, so that they have another
 date.  Which these are, and which other bytes one can get, is holttest1d/judge.py's to say
 (esp_stage, loader_holds); one that is missing, or that the source hadn't, counts.  Of the
-grub.cfg beside them the other bytes are worked out here: `stub`.
+grub.cfg beside them the other bytes are worked out here: `stub`.  Whose directory it is,
+of several systems on one ESP, is worked out here too: `home` and `ours`.
 
 GRUB's grubenv has to come back byte for byte: bko-holt's boot stage has no reason to
 write it.  The block that GRUB 2.14 keeps in a btrfs beside it, where no file is, is held
@@ -215,29 +216,54 @@ class Files:
         text = f"search.fs_uuid {uuid} root {hint}\nset prefix=($root)'{(m.get('root') or '').rstrip('/')}{below}'\nconfigfile $prefix/grub.cfg\n"
         return hashlib.sha256(text.encode()).hexdigest() if uuid else None
 
-    def fallback(self, up):
-        """Whether UP, EFI/BOOT on the ESP, is this system's: there are loaders in it, and each has
-        the bytes of its packages, by loader_holds; on the source too, or the boot stage has
-        taken it from another system.  (So a loader there that is older than its package counts
-        as another's: then only the old grub.cfg is right.)"""
-        sides = (self.a, self.holt.boot_copies(self.a)[1]), (self.b, self.copies[1])
-        found = {p for side, _ in sides for p in side if os.path.dirname(p) == up and p.lower().endswith(".efi")}
-        return bool(found) and all(self.holt.loader_holds(p, self.a, side, efi) for p in found for side, efi in sides)
+    @functools.cached_property
+    def home(self):
+        """The directory on the ESP that this system starts from, in lower case: the one that the
+        layout's own entry for the firmware names.  None if it has no entry, or several."""
+        layout = json.load(open(f"{self.d}/layout.json"))
+        entries = at(layout, ["boot", "efi", "entries"]) or []
+        found = {f"{m['target']}{os.path.dirname(e['file'].replace(chr(92), '/'))}".strip("/").lower()
+                 for e in entries for m in layout["storage"]["mounts"] if m.get("device") and m["device"] == (e.get("partition") or {}).get("device")}
+        return found.pop() if len(found) == 1 else None
+
+    def at_home(self, name):
+        """The contents that the files in `home` had on the source, of those whose names end so."""
+        return {v["sha256"] for q, v in self.a.items() if v.get("sha256") and os.path.dirname(q).lower() == self.home and q.lower().endswith(name)}
+
+    def ours(self, p):
+        """Whether the loader P in EFI/BOOT was this system's on the source: it had the bytes of
+        its packages, by loader_holds, or those of a loader in `home`, which can be older."""
+        sha = self.a.get(p, {}).get("sha256")
+        return bool(sha) and (self.holt.loader_holds(p, self.a, self.a, self.holt.boot_copies(self.a)[1]) or sha in self.at_home(".efi"))
+
+    def fallback(self, p):
+        """Whether P, the grub.cfg in EFI/BOOT, was this system's on the source: it had the bytes of
+        the one in `home`, and there are loaders beside it, each `ours` and now the packages'.
+        Systems of one distribution have the same signed loaders, so that these alone don't say."""
+        up = os.path.dirname(p)
+        found = {q for side in (self.a, self.b) for q in side if os.path.dirname(q) == up and q.lower().endswith(".efi")}
+        return self.a[p].get("sha256") in self.at_home("/grub.cfg") and bool(found) and all(
+            self.ours(q) and self.holt.loader_holds(q, self.a, self.b, self.copies[1]) for q in found)
 
     def loader(self, kind, p):
         """Whether the boot stage writes the file P on the ESP, and P, there on both sides, has
         its old bytes or those that it can get: a loader by holttest1d/judge.py, grub.cfg by
-        `stub`.  Of KIND, a date or the contents, nothing else is a reason."""
+        `stub`.  Other bytes than the old ones are right only in `home`, and in EFI/BOOT if what
+        was there was this system's.  Of KIND, a date or the contents, nothing else is a reason."""
         a, b = self.a.get(p, {}), self.b.get(p, {})
         if not a.get("type") == b.get("type") == "file" or not any(kind in kinds and re.search(pattern, p) for pattern, kinds, _ in self.esp):
             return False
         same = a.get("sha256") and a["sha256"] == b.get("sha256")
         if same or not b.get("sha256"):
             return bool(same)
+        up = os.path.dirname(p).lower()
+        shared = up.endswith("/efi/boot")
+        if not shared and up != self.home:
+            return False
         if p.endswith("/grub.cfg"):
-            return b["sha256"] == self.stub and (not p.lower().endswith("/efi/boot/grub.cfg") or self.fallback(os.path.dirname(p)))
+            return b["sha256"] == self.stub and (not shared or self.fallback(p))
         # (Not boot_stage_holds: it lets any bytes pass of what is neither .efi nor .csv.)
-        return bool(re.search(r"(?i)\.(efi|csv)$", p) and self.whole(p) and self.holt.loader_holds(p, self.a, self.b, self.copies[1]))
+        return bool(re.search(r"(?i)\.(efi|csv)$", p) and self.whole(p) and self.holt.loader_holds(p, self.a, self.b, self.copies[1]) and (not shared or self.ours(p)))
 
     def read_layout(self):
         layout = json.load(open(f"{self.d}/layout.json"))

@@ -71,7 +71,7 @@ fn inside(path: &str, tree: &str) -> Option<String> {
 
 /// `mount -p`'s entries ALL: the system's own mounts, by its own paths.  All
 /// of them on the running system.
-pub(super) fn own_mounts(sys: &Sys, all: Vec<FstabEntry>) -> Vec<FstabEntry> {
+pub(crate) fn own_mounts(sys: &Sys, all: Vec<FstabEntry>) -> Vec<FstabEntry> {
     let Some(tree) = sys.tree() else {
         return all;
     };
@@ -243,7 +243,7 @@ pub(super) fn hostname(sys: &Sys) -> Option<String> {
 
 /// Whether the system mounts its datasets, and turns volumes into swap, at
 /// its start (rc.d/zfs, zfsbe and zvol: `zfs_enable`, `checkyesno`).
-fn zfs_enabled(sys: &Sys) -> bool {
+pub(crate) fn zfs_enabled(sys: &Sys) -> bool {
     rc_setting(sys, "zfs", "zfs_enable")
         .is_some_and(|v| ["yes", "true", "on", "1"].contains(&v.to_ascii_lowercase().as_str()))
 }
@@ -439,7 +439,7 @@ pub(super) fn uname(sys: &Sys) -> [Option<String>; 3] {
 /// # Errors
 ///
 /// When neither says which system this is.
-pub(super) fn os_release(sys: &Sys) -> Result<OsRelease, String> {
+pub(crate) fn os_release(sys: &Sys) -> Result<OsRelease, String> {
     let here = || crate::osrel::read(sys).filter(|o| o.get("ID").is_some_and(|i| !i.is_empty()));
     let anew = |t: String| t.contains("var/run/");
     if !sys.readlink("/etc/os-release").is_some_and(anew) {
@@ -829,7 +829,7 @@ fn link_target(sys: &Sys, name: &str) -> Option<String> {
 
 /// What each device name that fstab and the mounts in the tree have stands
 /// for here (`names`).
-pub(super) struct Names(Vec<(String, Option<String>)>);
+pub(crate) struct Names(Vec<(String, Option<String>)>);
 
 impl Names {
     /// The disk or partition that SPEC names; None when it is none here.
@@ -1026,6 +1026,12 @@ fn known_names(
         .collect()
 }
 
+/// Whether an imported pool lacks a disk, but not its data.
+fn short_of_a_disk(sys: &Sys) -> bool {
+    sys.run("zpool", &["list", "-H", "-o", "health"])
+        .is_some_and(|t| t.lines().any(|l| l.trim() == "DEGRADED"))
+}
+
 /// What each device name in the system's FSTAB and of its MOUNTS in the tree
 /// is on the disks here (SEEN, WHOLE; KEPT of them are in the dump), told
 /// for sure: a disk's name may be another one than when the system itself
@@ -1038,8 +1044,9 @@ fn known_names(
 /// sure, by name: its device isn't here, is another one than what the tree
 /// has at that place, or may be; and every device mounted where fstab has
 /// nothing.  Not for a noauto line, nor for a failok one whose device isn't
-/// here: those have no device then.
-pub(super) fn names(
+/// here: those have no device then.  Nor for swap on a PC whose pool lacks
+/// a disk (a warning says so).
+pub(crate) fn names(
     sys: &Sys,
     fstab: &[FstabEntry],
     mounts: &[FstabEntry],
@@ -1123,6 +1130,15 @@ pub(super) fn names(
             (Ok(d), Some(m)) if disks.here(&m.spec) == *d => None,
             (_, Some(m)) => Some(format!("what is mounted at {tree}{place} is {}", m.spec)),
         };
+        if let Some(why) = why.as_ref().filter(|_| swap && short_of_a_disk(sys)) {
+            // (Its swap was on the missing disk, or the disk that is left has
+            // another number now.  The system starts without it too.)
+            sys.warn(format!(
+                "fstab's {line} has no device in the dump, as a ZFS pool here lacks a disk: {why}"
+            ));
+            out.push((e.spec.clone(), None));
+            continue;
+        }
         if let Some(why) = why {
             whys.push(format!("{line}: {why}"));
             naming |= !matches!(dev, Ok(Some(_))) || at.is_some();
@@ -1158,7 +1174,7 @@ pub(super) fn names(
 /// Why this system can't be described from outside yet: GELI on one of its
 /// disks (SEEN; WHOLE: what is on each without a table), or GELI swap.
 /// (docs/design/freebsd-stick-backup.md, step 8.)
-pub(super) fn geli_refusal(
+pub(crate) fn geli_refusal(
     seen: &Seen,
     whole: &[Vec<Content>],
     kept: &[String],

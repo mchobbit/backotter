@@ -17,7 +17,7 @@ const POOL_EXPORT_TRIES: u32 = 5;
 /// Whether TARGET is a mount point here (this namespace's mountinfo),
 /// however its slashes are.  No link in it is followed: one of the installed
 /// system's may lead to a mount that isn't TARGET's.
-pub fn is_mounted(h: &dyn Host, target: &str) -> bool {
+pub fn is_mounted<H: Host + ?Sized>(h: &H, target: &str) -> bool {
     let target = mount_point(target);
     h.read("/proc/self/mountinfo")
         .is_some_and(|t| parse_mountinfo(&t).iter().any(|m| m.target == target))
@@ -101,6 +101,11 @@ pub fn undo(h: &dyn Host, step: &Step) -> Result<(), String> {
             // exported it.  So a busy pool gets up to 5 tries, a second apart
             // after udev settles, as load's export (and OpenZFS's own tests).
             let argv = ["zpool", "export", pool.as_str()];
+            // (FreeBSD's zpool export says nothing and waits, as long as a
+            // program has one of the pool's volumes open.)
+            if let Some(by) = h.held_by(&format!("/dev/zvol/{pool}")) {
+                return Err(format!("a volume of the pool {pool} is {by}"));
+            }
             let mut tries = 0;
             loop {
                 let here = h.run(&["zpool", "list", "-H", "-o", "guid", pool]);
@@ -142,11 +147,13 @@ pub fn undo(h: &dyn Host, step: &Step) -> Result<(), String> {
             }
         }
         Step::Mount { target } => {
-            if is_mounted(h, target) {
-                run(&["umount", target])
-            } else {
-                Ok(())
+            if !h.mounted(target)? {
+                return Ok(());
             }
+            run(&["umount", target]).map_err(|e| match h.held_by(target) {
+                Some(by) => format!("{e} ({by})"),
+                None => e,
+            })
         }
     }
 }

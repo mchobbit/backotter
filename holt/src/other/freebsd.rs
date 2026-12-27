@@ -279,7 +279,7 @@ pub fn resolve(
 
 /// Every partition of DISKS that SPEC may name, in their order: a label may
 /// be on more than one (installers name each disk's swap0, efiboot0).
-pub(super) fn resolve_all(spec: &str, disks: &[ReadDisk]) -> Vec<String> {
+pub(crate) fn resolve_all(spec: &str, disks: &[ReadDisk]) -> Vec<String> {
     // A GELI provider (/dev/X.eli, onetime swap's too): X's partition.
     if let Some(x) = spec.strip_suffix(".eli") {
         return resolve_all(x, disks);
@@ -422,7 +422,7 @@ pub(super) fn geom_parents(conftxt: &str) -> Vec<(String, String)> {
 
 /// A disk as `resolve` takes it: the disk, its partitions, its GEOM
 /// labels.
-pub(super) type ReadDisk = (RawDisk, Vec<Found>, Vec<(String, String)>);
+pub(crate) type ReadDisk = (RawDisk, Vec<Found>, Vec<(String, String)>);
 
 /// NAMES's disks, each read for `resolve` (an unreadable one with no
 /// partitions).

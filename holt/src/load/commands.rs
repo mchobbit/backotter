@@ -12991,6 +12991,7 @@ impl Builder<'_> {
             // (illumos' inactive boot environments, before all.)
             let mut out = self.be_remount_cmds();
             out.extend(pre);
+            out.extend(self.freebsd_root_unlock());
             out.extend(self.msdosfs_roots_spared(Cmd {
                 argv: a,
                 why,

@@ -291,6 +291,56 @@ read-only, and the tests prove it by counting writes from outside.
 - **EFI partition**: mounted read-only by the system's own fstab.  One fstab
   doesn't name is kept by the dump as an image **[read]**.
 
+**Built (step 2):** `bko-holt source open` and `source close` on the FreeBSD
+stick (`holt/src/source/freebsd/`; holt-json.md, "On FreeBSD").  It finds the
+PC's disks and its one system, opens it at `/mnt/bko-src`, and closes it
+again, also after a refusal, a stop signal or a killed run.
+
+Settled or corrected while building it:
+
+- **Which disks are internal.**  USB is told by the disk's attachment
+  (`umass`), a memory card by its description.  What can't be told counts as
+  internal, and is then refused by name if it isn't the PC's.  A disk in a
+  Thunderbolt or eSATA case therefore counts as internal: disconnect it.
+- **RAID is found by its metadata**, not by asking GEOM.  The stick's
+  `loader.conf` turns graid off and gmirror isn't loaded, so neither shows
+  in the GEOM tree.  The last sectors of each disk and partition say what
+  they belong to.
+- **A pool with a missing disk** (W16 of stick-promises.md): a mirror or raidz
+  that still has all its data is opened read-only as it is, named in
+  `degraded`, with a warning, as on Linux.  One that ZFS can't open is
+  refused.
+- **Swap partitions** are looked at too, but only for GELI and RAID.
+- **What the PC mounts at its start** is worked out as its own start scripts
+  do it: `/`, fstab, the running boot environment's own datasets, `zfs mount
+  -a`, then fstab's `late` lines.  Pools count when they hold `/` or are in the
+  PC's `zpool.cache`; another pool on its disks is refused.
+- **ZFS after a crash**: a UFS that wasn't shut down properly is refused, but
+  a ZFS pool doesn't show it: a running FreeBSD never exports its root pool,
+  so the label always says "active".  The open can't warn about the last few
+  seconds; only a general remark on the screen can.
+- **`-f`**: added only when ZFS says that another system used the pool last:
+  one whose host ID isn't the stick's, as a PC's with its own `/etc/hostid`
+  can be.  Read-only it writes nothing on FreeBSD either **[lab]**.
+- **Names**: `/dev/nvd0p4` in the fstab of a PC upgraded from FreeBSD 13 is
+  `/dev/nda0p4`, by the stick's own link, and only with one NVMe disk.
+- **Refused for now**: a mount point with a space or an accent, because
+  `mount -p` doesn't list it safely.  One that is a link (`/home` to
+  `/usr/home`) is followed inside the tree.
+- **Swap of a missing disk**: when a pool lacks a disk, fstab may still name
+  that disk's swap, or the disk that is left has another number now.  Such a
+  swap line has no device in the dump, with a warning, and doesn't stop it:
+  the PC starts without it too.
+- **Closing after a backup**: `zpool export` right after ZFS's own unmounts can
+  say "pool is busy", as ZFS lets go of them a moment later; the next try
+  works **[lab]**.  So close unmounts each file system itself, last first, and
+  tries a busy pool five times, a second apart.  What really holds one (a
+  program, a nullfs mount, a snapshot looked into) is named, and nothing is
+  forced.  While a program has a ZFS volume open, `zpool export` waits without
+  a word **[lab]**, so close looks for that first.
+- **A disk without a GPT**: refused when it has a UFS or a BSD label; a ZFS
+  pool on whole disks is taken.
+
 ### The layout dump
 
 `bko-holt dump` must describe the PC, not the stick.  Two ways were tried:
@@ -404,7 +454,8 @@ one.  The PC's disk images kept their SHA-256.
 |---|---|---|
 | One FreeBSD on UFS, GPT | yes | |
 | One FreeBSD on ZFS, one or more disks in the pool | yes | |
-| ZFS pool with a missing disk | refused | PARTIAL, as Linux |
+| ZFS pool with a missing disk, all data there | yes, with a warning, and marked (W16) | |
+| ZFS pool that lacks a disk it needs | refused | |
 | GELI under UFS, ZFS or swap | refused | step 8 |
 | ZFS's own encryption | refused | after GELI |
 | Swap | noted, not read | |
@@ -434,8 +485,119 @@ Not saved, and said on the first screen when present:
 - sockets, and swap's contents.
 
 With volumes or other boot environments the run ends `PARTIAL`, not `PASS`,
-because data is missing.  Snapshots get a warning only, as on Linux.
+because data is missing.  `source open` lists each of these in `unmounted`, and
+its `partial` says which of them count.  Snapshots get a warning only, as on Linux.
 backup-all-zfs-snapshots.md is the plan that would close these gaps.
+
+### The top folder's own metadata
+
+Built 2026-12-27 (D5; `holt/src/other/rootmeta.rs`).
+
+**Reading.**  `bko_holt::other::rootmeta::snapshot_root(DIR)` takes the path
+of the mounted tree and returns the layout's `snapshot_root`.  It writes
+nothing and moves no times.  `unread(&value)` lists what it couldn't read, a
+line each, for the backup's screen and log.  By hand, on FreeBSD:
+`bko-holt root-meta DIR --read`.
+
+**For steps 2 and 5:** the source must be mounted with its own ACL option, as
+its fstab or `tunefs` sets it (`acls` or `nfsv4acls` on UFS).  Without it the
+kernel shows no ACLs, and rustic-bko saves none, for any file.  The reader
+says so when `/` itself has such an ACL; it can't see the other files'.
+
+**The schema.**  Linux documents are unchanged.  A FreeBSD one has the same
+members, `schema` still 1, with Linux's own three empty (`xattrs` `[]`,
+`flags` and `projid` null), and one more member, `freebsd`:
+
+| Member of `freebsd` | What it holds |
+|---|---|
+| `schema` | 1 |
+| `btime_ns` | the birth time, or null |
+| `flags` | the file flags, as `chflags` sets them |
+| `acls` | each ACL that says more than the mode: `type` (`access`, `default` or `nfs4`) and `entries` (`tag`, `id`, `perm`, `type`, `flags`: the numbers of `sys/acl.h`) |
+| `xattrs` | `namespace` (`user` or `system`), `name` (or `name_hex`, when it isn't UTF-8) and `hex`, the value |
+| `project` | ZFS's project, `id` and `inherit`, or null |
+| `unread` | what couldn't be read: `what` and `why` |
+
+| Who reads it | What happens |
+|---|---|
+| An older bko-holt | restores as before, and notes that it puts the top folder's metadata back on Linux only |
+| A layout of another system with this member | a note, and nothing is set |
+| A newer schema, or a bad value | the plan is refused by name.  That includes a system attribute with the name UFS stores an ACL under: its bytes would be an ACL nobody checked |
+
+**Restoring.**  `bko-holt load` puts it back twice: after the files, and as
+the last step of the boot stage, which itself changes the top folder.  Before
+both it takes off what an earlier try put on the top folder and would get in
+the way: the flags, the inheritance of a ZFS project, and an ACL that new
+files inherit.  So Try again and Start again work, and a second run changes
+nothing.
+
+The order is: owner, project, extended attributes, mode, ACLs, times, flags.
+Then it reads the folder back.  What the target's file system can't hold is a
+warning that names it.  Any other difference makes the step fail, and with it
+the stage: the restore stops before the boot stage, as on Linux.  An item that
+can never be set therefore stops every try.  The files are restored by then,
+and the message names the item.
+
+**An access ACL the backup couldn't read** (a choice for the user).  With a
+POSIX.1e ACL, the group digit of the mode isn't the group's rights but the
+ACL's mask, the most that anyone named in the ACL can have.  Putting such a
+mode back without its ACL could give the group more than it had.  So load
+clears the group digit: 0770 comes back as 0700.  It warns, and says how to
+put it right by hand.  It already did this for an ACL the target refuses.
+
+**The log.**  The restored system gets load's log in `/var/log/bko-holt`.  It
+is copied a second time after the last step, so it holds that step too.
+
+A layout without `snapshot_root`, or a snapshot named `ID:PATH`, restores
+exactly as before.
+
+**The comparison** (for the user, before it goes to `main`).  FreeBSD 15.1 in
+throwaway guests, 2026-12-27.  Backup with `rustic-bko --as-path /`; restore
+to a blank disk with bko-holt from before the change ("old") and after it
+("new").
+
+The special source's `/` had mode 0711, group 20, `schg` and `nodump`, an ACL
+with a user and a group entry (on UFS a default ACL too), three extended
+attributes, set times and, on ZFS, a project:
+
+| `/` after the restore | UFS, old | UFS, new | ZFS, old | ZFS, new |
+|---|---|---|---|---|
+| Mode, group | 0755, 0 | as the source | 0755, 0 | as the source |
+| `schg`, `nodump` | lost | as the source | lost | as the source |
+| ACLs | lost | as the source | lost | as the source |
+| User and system attributes | lost | as the source | lost | as the source |
+| Access, modification and birth time | the restore's | as the source | the restore's | as the source |
+| ZFS project | - | - | lost | as the source |
+| After Try again, and Start again | not run | as the source | not run | as the source |
+| In the booted system | boots | boots, `/` as the source | boots | boots, `/` as the source |
+
+| Everything else | Old against new |
+|---|---|
+| A plain `/` (0755, no flags, no ACL) | only its three times differ: the restore's before, the source's now |
+| All other files (`mtree` with SHA-256, ACLs, attributes) | the same, with a special and a plain `/`, but for load's own log, `zpool.cache` and the UFS journal, which every restore writes anew |
+| Datasets and mounts below `/` (`/var/log` and `/home` with 0711, group, ACL, `nodump`, attribute) | already came back before, and still do.  `/var/log` gets a new mtime from load's log, as before |
+
+A booted system may write in `/` itself and so move its mtime.  With a plain
+`/` it did, on UFS and ZFS, after the old and the new restore; `schg` prevents
+it.
+
+**What can't be put back:**
+
+- the ctime (when the metadata last changed): no call sets it, on any file
+  system;
+- a birth time later than the mtime (a warning);
+- what the target's file system doesn't have, when it isn't the source's kind:
+  the other kind of ACL, a ZFS project on UFS, and on ZFS the flags `uchg`,
+  `uappnd`, `uunlnk`, `opaque` and `arch` (a warning; refused flags share one);
+- a mode's group digit when the access ACL is missing (above; a warning);
+- what the backup couldn't read: `unread` names it for the backup's screen,
+  and the restore warns of it again.
+
+**Not tested in a guest:** a restore onto the other kind of file system, a
+refused call and an unreadable item (unit tests with a simulated file system
+only); `uchg` (`schg` was used); FreeBSD 14, GhostBSD and HardenedBSD (unit
+tests of the restore plan cover FreeBSD 14 and GhostBSD); bko-rescue's own
+Try again and Start again (the same `load` stages were run by hand).
 
 ## 5. Which systems count
 

@@ -175,7 +175,7 @@ class VmPair(Case):
                 # make-img-bsd.sh takes them into the VM.
                 conf = subprocess.run([T.BASH, "-c", f'. "{STICK}/{p}/platform.conf"; echo "${{BUILD_FILES[*]}}"'],
                                       capture_output=True, text=True)
-                self.assertEqual(conf.stdout, "boot-tail.release boot-tail.test\n", conf.stderr)
+                self.assertEqual(conf.stdout.split()[:2], ["boot-tail.release", "boot-tail.test"], conf.stderr)
 
     def test_a_copy_needs_the_boot_file_as_the_listing_has_it_in_one_place(self):
         for p in P.BOOT_FILE:

@@ -143,6 +143,35 @@ impl Store {
         Ok(Self { path, repaired })
     }
 
+    /// The folder of the machine ID in the store at the top of the file system
+    /// mounted at TOP, as it is: nothing is made or written, so TOP may be
+    /// mounted read-only.  None where there is none.
+    ///
+    /// # Errors
+    ///
+    /// As `open` and `machine`, for what is there.
+    pub fn look(top: &Path, id: &str) -> Result<Option<Machine>, String> {
+        if !valid_id(id) {
+            return Err(format!("{id:?} can't name a machine's folder"));
+        }
+        let store = top.join(STORE);
+        let path = store.join(MACHINES).join(id);
+        for d in [&store, &store.join(MACHINES), &path] {
+            if !files::is_dir(d)? {
+                return Ok(None);
+            }
+        }
+        let p = store.join(STORE_JSON);
+        if let Some(b) = files::read(&p, FILE_MAX)?.filter(|b| !cut_short(b)) {
+            check_store_json(&b).map_err(|e| format!("{} {e}", p.display()))?;
+        }
+        files::is_dir(&path.join(REPO))?;
+        Ok(Some(Machine {
+            path,
+            id: id.to_string(),
+        }))
+    }
+
     /// `.../backotter`.
     pub fn path(&self) -> &Path {
         &self.path
@@ -217,6 +246,15 @@ fn check_store_json(b: &[u8]) -> Result<(), String> {
         )),
         _ => Err("has no schema this program knows".into()),
     }
+}
+
+/// The file P with BYTES: written beside it, flushed, and renamed over it.
+///
+/// # Errors
+///
+/// It can't be written; the old one is as it was then.
+pub(crate) fn write_file(p: &Path, bytes: &[u8]) -> Result<(), String> {
+    files::write(p, bytes, 0o644)
 }
 
 // ---- a machine's folder --------------------------------------------------------

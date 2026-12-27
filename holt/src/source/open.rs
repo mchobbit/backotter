@@ -93,7 +93,7 @@ pub struct Refusal {
 
 pub type R<T> = Result<T, Refusal>;
 
-fn refuse<T>(code: &'static str, text: impl Into<String>) -> R<T> {
+pub(super) fn refuse<T>(code: &'static str, text: impl Into<String>) -> R<T> {
     Err(Refusal {
         code,
         text: text.into(),
@@ -101,7 +101,7 @@ fn refuse<T>(code: &'static str, text: impl Into<String>) -> R<T> {
     })
 }
 
-fn refuse_dev<T>(code: &'static str, dev: &str, text: impl Into<String>) -> R<T> {
+pub(super) fn refuse_dev<T>(code: &'static str, dev: &str, text: impl Into<String>) -> R<T> {
     Err(Refusal {
         code,
         text: text.into(),
@@ -343,6 +343,7 @@ impl<'a> Opener<'a> {
                 tree_esps: Vec::new(),
                 tree_bes: Vec::new(),
                 view: Vec::new(),
+                opening: false,
                 steps: Vec::new(),
             },
             disks: Vec::new(),

@@ -29,6 +29,11 @@ Haiku; Redox and Sculpt OS from Linux):
   file OUT for `load`: the `bko-holt dump` its system.json carries as
   `layout`, parsed from the bytes whose `.sha256` it checked and printed as
   dump prints it (`src/stick.rs`; holt-json.md, "bko-holt-stick-copy").
+- `bko-holt stick-backup` (on FreeBSD's rescue stick: `bko-stick-backup`)
+  backs a FreeBSD, GhostBSD or HardenedBSD PC up to partition 4 of the stick
+  it was started from, and reads it all back. It writes nothing to the PC's
+  own disks, and nothing to the stick before you type YES
+  (`docs/design/freebsd-stick-backup.md`, section 7).
 - `bko-holt --version --json` lists the dump schemas `load` reads
   (`dump_schemas`), which an image build copies into the stick's marker.
   `stick::schema_warnings` is the backup tool's write-time check against
@@ -101,6 +106,16 @@ Haiku; Redox and Sculpt OS from Linux):
   replaying, a LUKS volume only a TPM2, FIDO2 or clevis token opens, an
   array that needs `--force`, or an fstab, crypttab or mdadm.conf that can't
   be read stops it.  Root and Linux only.
+- `bko-holt source open [--altroot DIR] [--json]` and `bko-holt source close
+  [--json]` on the FreeBSD rescue stick (`src/source/freebsd/`;
+  holt-json.md, "On FreeBSD"; docs/design/freebsd-stick-backup.md, section
+  4) find the PC's internal disks and its one FreeBSD, GhostBSD or
+  HardenedBSD on UFS or unencrypted ZFS, and mount it read-only at
+  `/mnt/bko-src` as it mounts itself, for `dump --altroot` and a backup.
+  Nothing is written to the disks.  Encryption, RAID, Linux, Windows, a
+  second system, a file system that wasn't shut down properly or that the
+  system doesn't mount, and a pool that lacks a disk it needs are refused by
+  name.  A mirror or raidz with a missing disk is opened with a warning.
 - `bko-holt dump --altroot DIR` (FreeBSD, HardenedBSD and GhostBSD only;
   `src/other/tree.rs`; docs/design/freebsd-stick-backup.md, section 4)
   describes the installed system whose file systems a rescue stick mounted

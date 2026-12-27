@@ -378,6 +378,7 @@ install -m 755 in/restic-bko root/usr/local/bin/
 [ ! -f in/rustic-bko ] || install -m 755 in/rustic-bko root/usr/local/bin/
 install -m 755 in/bko-holt root/usr/local/bin/
 install -m 755 in/bko-rescue root/usr/local/bin/
+install -m 755 in/bko-stick-backup root/usr/local/bin/
 install -m 644 in/backotter.json root/.disk/
 
 # /etc, /root and /home in memory (see the top).  rc.initdiskless copies each

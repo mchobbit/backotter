@@ -48,6 +48,7 @@
 //! its GRUB menu's own default (docs/design/boot-menu.md, step B4): the
 //! one write here, in `boot`.
 
+pub mod backup;
 pub mod boot;
 pub mod slice4;
 

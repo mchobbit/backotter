@@ -14,8 +14,12 @@
 //! refusal open closes it all again, and `close` does the same from the
 //! file, last first, idempotently.  Key files are named by path only;
 //! their contents are never read here, logged or printed.
+//!
+//! On the FreeBSD rescue stick the opener is `freebsd`; closing, the state
+//! file and the document are the same.
 
 pub mod close;
+pub mod freebsd;
 pub mod host;
 pub mod open;
 pub mod parse;
@@ -427,7 +431,19 @@ fn text_of(doc: &Value) -> (String, String) {
                 d.get_str("name").unwrap_or("")
             );
         }
+        for d in list("left_out") {
+            let _ = writeln!(
+                out,
+                "  left out: {} ({})",
+                d.get_str("dev").unwrap_or(""),
+                d.get_str("why").unwrap_or("")
+            );
+        }
         for u in list("unmounted") {
+            // (An empty dataset, which FreeBSD's open lists too.)
+            if u.get_bool("holds_files") == Some(false) {
+                continue;
+            }
             let _ = writeln!(
                 out,
                 "  not backed up: {} {}: {}",
@@ -461,8 +477,10 @@ fn text_of(doc: &Value) -> (String, String) {
 #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
 pub fn main(args: &[String]) -> u8 {
     const VALUE_FLAGS: &[&str] = &["--disk", "--key-file", "--altroot"];
+    let bsd = cfg!(target_os = "freebsd");
+    let usage = if bsd { freebsd::USAGE } else { USAGE };
     if jsonout::asks_for_help(args, VALUE_FLAGS) {
-        print!("{USAGE}");
+        print!("{usage}");
         return 0;
     }
     let json = jsonout::find_json_flag(args, VALUE_FLAGS).is_some();
@@ -471,7 +489,7 @@ pub fn main(args: &[String]) -> u8 {
             jsonout::write_stdout(&jsonout::error_doc(exit, code, &line));
         }
         if code == E::BadArgs {
-            eprintln!("{line}\n\n{USAGE}");
+            eprintln!("{line}\n\n{usage}");
         } else {
             eprintln!("{line}");
         }
@@ -486,8 +504,8 @@ pub fn main(args: &[String]) -> u8 {
     let say = |what: &str| format!("bko-holt source {action}: {what}");
     let mut o = Opts {
         altroot: ALTROOT.into(),
-        state_path: STATE.into(),
-        work: WORK.into(),
+        state_path: if bsd { freebsd::STATE } else { STATE }.into(),
+        work: if bsd { freebsd::WORK } else { WORK }.into(),
         ..Opts::default()
     };
     let mut it = args[1..].iter();
@@ -497,6 +515,10 @@ pub fn main(args: &[String]) -> u8 {
             continue;
         }
         if action == "close" {
+            return refuse(2, E::BadArgs, say(&format!("unknown argument {a:?}")));
+        }
+        if bsd && a != "--altroot" {
+            // (The disks are found; nothing is opened with a key yet.)
             return refuse(2, E::BadArgs, say(&format!("unknown argument {a:?}")));
         }
         match a {
@@ -551,25 +573,35 @@ pub fn main(args: &[String]) -> u8 {
             _ => return refuse(2, E::BadArgs, say(&format!("unknown argument {a:?}"))),
         }
     }
-    if action == "open" && o.disks.is_empty() {
+    if action == "open" && o.disks.is_empty() && !bsd {
         return refuse(2, E::BadArgs, say("name the internal disks with --disk"));
     }
-    if !cfg!(target_os = "linux") {
-        return refuse(2, E::BadArgs, say("this runs on Linux only"));
+    if !cfg!(target_os = "linux") && !bsd {
+        return refuse(2, E::BadArgs, say("this runs on Linux and FreeBSD only"));
     }
     if crate::sys::euid() != 0 {
         return refuse(2, E::NotRoot, say("run it as root"));
     }
     let h = host::RealHost {
-        log_path: LOG.into(),
+        log_path: if bsd { freebsd::LOG } else { LOG }.into(),
     };
     // The log's directory (open makes its own beneath it too).
-    let _ = h.mkdir(crate::sys::RUN_DIR);
+    let _ = h.mkdir(if bsd { freebsd::RUN_DIR } else { crate::sys::RUN_DIR });
+    if bsd {
+        // Stopped between two commands, and everything is closed again; a
+        // close goes on to its end.
+        crate::sys::catch_stop_signals();
+    }
     h.log(&format!(
         "bko-holt source {}",
         shell_words(&args.iter().map(String::as_str).collect::<Vec<_>>())
     ));
-    let (code, doc) = if action == "open" {
+    let (code, doc) = if action == "open" && bsd {
+        freebsd::open(&h, &o, &|dir: &str| match dir {
+            "" => crate::sys::Sys::host(),
+            d => crate::sys::Sys::host().with_tree(d),
+        })
+    } else if action == "open" {
         open(&h, &o)
     } else {
         close(&h, &o.state_path)

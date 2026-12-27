@@ -79,6 +79,7 @@ check bko-holt '/usr/local/bin/bko-holt --version | grep "^bko-holt [0-9]"'
 # (the user, 2026-12-14), so an image without it fails; its own checks on this serial
 # console: the raw-mode round trip, and a profile of a serial console drawing ASCII.
 check bko-rescue 'test -x /usr/local/bin/bko-rescue || { echo "no bko-rescue on this image (every image has one)"; exit 1; }; /usr/local/bin/bko-rescue --version | grep "^bko-rescue [0-9]"'
+check stick-backup '/usr/local/bin/bko-stick-backup --help | grep "^Usage: bko-stick-backup"'
 check rescue-tty 'test -x /usr/local/bin/bko-rescue || { echo "no bko-rescue on this image (every image has one)"; exit 1; }; /usr/local/bin/bko-rescue --check-tty'
 check rescue-profile 'sh /tmp/bko-rp.sh'
 check dump-schemas 'sh /tmp/bko-ds.sh'

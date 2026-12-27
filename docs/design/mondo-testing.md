@@ -1169,7 +1169,9 @@ cell is the image.  Its header has the options and the results.  Three things ar
   alone.  It gave all links in `/proc` to one `readlink`, and the image's, of uutils 0.12,
   ends at the first that it can't read, as a kernel thread's: so it looks, the program itself
   wasn't tried.)  The image of 2026-12-17 has neither bko-mondo nor `bzip2` nor `lzop`
-  (seen).  With `IMAGE_ONLY=1` nothing is handed in, and a missing program ends the run.
+  (seen); from the next one that is built on they are in it (mondo-unpack.md, "In the
+  rescue image").  With `IMAGE_ONLY=1` nothing is handed in, and a missing program ends the
+  run; so does a bko-mondo or bko-holt that isn't the one of the image's record.
 - **No other disk may change.**  The backup's disk and one that has nothing to do with it
   can be written to, and their ext4 says that its journal needs a replay.  A plain
   `mount -o ro` changes such a disk (tried); both must have the same SHA-256 afterwards.
@@ -2147,6 +2149,8 @@ under the 80 GiB that must stay free.
    `stick/*.sh`; the finished image wasn't looked at.
    *Recommended: check the image before stage 2; add what is missing in the
    next image round.*  Until then cells bring the programs along.
+   **Decided** (the user, 2026-12-27): `bzip2` and `lzop` go into the image;
+   `xz` is there (mondo-unpack.md, "In the rescue image").
 7. **The systems real Mondo backups come from.**  RHEL, Oracle Linux, SLES,
    Debian 11, CentOS 7, Leap 15 and older ones are refused, as bko-holt itself
    doesn't support them (seen: `load` refuses the name too).  Their files can be

@@ -101,7 +101,8 @@ Example: "until Sunday 16:00" (+0100) on Thu 2026-12-17: report_by
    `origin/main` merged (clean merges only) and pushed; the tree `rg1-wt`
    made from the cycle's commit by `git archive` and rsynced to the hosts.
    Cycle 0 also: `rg preflight`, `rg t2 init` (the isolated t2 world in
-   NOTES_DIR/t2), `rg --host H world init --commit C` on each host, and
+   NOTES_DIR/t2), `rg --host H world init --commit C` on each host (which needs
+   bko-mondo built from C there, `HOLT_CRATE=mondo build-holt.sh linux`), and
    `rg seed P` (the farm's current set copied read-only into the grind, so
    cycle 0 can refresh from it).
 3. **Build** (light, scripted; §5.2). Cycle 0: every platform. Later: only

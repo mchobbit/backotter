@@ -939,9 +939,53 @@ their length, and .xz (3.3) and its LZMA2 would still need `xz`.  A bzip2
 reader of our own would help far more, since bzip2 is Mondo's default: a
 later step, behind the same `codec::open`.
 
-The rescue image must have `bzip2`, `xz-utils` and `lzop`.  None of the three
-is named in the image's build scripts; whether its base brings some of them
-wasn't checked.
+The rescue image must have `bzip2`, `xz` and `lzop`: next section.
+
+## In the rescue image
+
+The Linux rescue image carries what a restore of a Mondo backup needs, so that nothing
+has to be brought along (`bzip2` and `lzop`: the user, 2026-12-27).  The other six images
+don't: a Mondo backup is of a Linux system.
+
+| What | Where in the image | From |
+|---|---|---|
+| `bko-mondo`, static | `/usr/local/bin/bko-mondo` | `holt-bin/linux/`, beside bko-holt |
+| the record of both programs | `/usr/lib/backotter/holt-mondo` | the layer's build writes it |
+| `bzip2`, `lzop` | `/usr/bin` | Ubuntu's packages, their signatures checked by apt like the other packages' |
+| `xz` | `/usr/bin` | the base has it |
+
+The packages' versions are in the layer's package list and in the manifest that ImgTest2
+reads (`unpackers`), their licences in `/usr/share/doc/PACKAGE/copyright`.  `bko-mondo
+--license` prints its own, as `bko-holt --license` does.
+
+**One commit.**  `bko-mondo` includes parts of `holt/src`, and writes layouts that bko-holt
+reads.  So the two go into an image from one commit only:
+
+- `HOLT_CRATE=mondo testvm/holttest1d/build-holt.sh linux` builds it, and writes the commit
+  and the SHA-256 beside it, in `bko-mondo.build`.
+- `stick/img-refresh-holt.sh` puts it into holt-bin together with bko-holt.  Without a
+  `bko-mondo` of the same commit it refuses before it writes anything.  So a new bko-holt
+  can't leave an older `bko-mondo` beside it.
+- `testvm/promote-bins.sh` and `stick/img-xcopy.sh` take both along.  From a set or an image
+  that has no `bko-mondo` they take the other host's away, and say so.
+- The round's plan, the layer's build, a refresh and `img-publish` each refuse a pair of two
+  commits, and a missing `bko-mondo`.
+- The image's own checks (`stick/linux/checks.sh`, `bko-mondo` and `unpackers`) compare both
+  programs with the record, run `bko-mondo`, and pack and unpack with `bzip2` and `lzop`.
+
+`bko-mondo` has no line in `bko-bin.sha256`, which `stick/img-one.sh` writes: that script is
+an input of all seven images, and a change to it would have all seven built anew.  The
+image's `provenance.json` names it instead (`bko-mondo`, `mondo_commit`).
+
+Both architectures are covered: `linux`, the amd64 image that a round builds, and
+`linux-arm64`, which is built by hand with `BKO_ARCH=arm64`.  bko-backup's bundle needs
+holt-bin's `linux-arm64/` too, so its refresh now wants an arm64 `bko-mondo` as well.
+
+`testvm/mondo/stick.sh` with `IMAGE_ONLY=1` restores a backup with the image's programs
+alone (mondo-testing.md, "In the real rescue image").
+
+**Open**: img-refresh-rescue.sh takes a `bko-rescue` only with its tests passed at that
+commit.  Nothing asks that of `bko-mondo`: no gate layer runs `mondo/`'s tests yet.
 
 ## Room
 

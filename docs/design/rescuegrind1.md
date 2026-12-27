@@ -526,8 +526,9 @@ farm claim was OtterGrind1's). t2 is untouched.
   init`). Subcommands, each with `--host H` (run on H from `--tree` there)
   where it acts on a host: `world init` (dirs, the four links, the real
   digest and image-sum caches copied, holt-bin by img-refresh-holt.sh from
-  `--commit`'s CODE, rescue-bin by img-refresh-rescue.sh from
-  `--rescue-build`, else empty), `build P [--refresh [--parent SHA]]`
+  `--commit`'s CODE, and bko-mondo of `--commit` from `--mondo-build` (by
+  default `/bkoscratch/mondo-build/bin`; refused without it), rescue-bin by
+  img-refresh-rescue.sh from `--rescue-build`, else empty), `build P [--refresh [--parent SHA]]`
   (img-one.sh under `cmp-run.sh --reserve D M`, D as img-lanes.sh sizes it,
   WEAR_TAG `rg1:RUN:P`, the inputs scrubbed and set to the world, a
   `builds.jsonl` line), `seed P` (the farm's current set copied in, read

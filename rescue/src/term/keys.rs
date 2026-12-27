@@ -68,7 +68,10 @@ enum State {
     /// ESC O seen, then `len` more bytes.
     Ss3,
     /// A UTF-8 lead byte seen: `need` more continuation bytes.
-    Utf8 { need: u8, len: u8 },
+    Utf8 {
+        need: u8,
+        len: u8,
+    },
 }
 
 pub struct Decoder {
@@ -87,7 +90,13 @@ impl Default for Decoder {
 
 impl Decoder {
     pub fn new() -> Decoder {
-        Decoder { state: State::Ground, seq: [0; MAX_SEQ], len: 0, cp: 0, after_cr: false }
+        Decoder {
+            state: State::Ground,
+            seq: [0; MAX_SEQ],
+            len: 0,
+            cp: 0,
+            after_cr: false,
+        }
     }
 
     /// True while a sequence is half read: the caller then waits only the
@@ -146,7 +155,11 @@ impl Decoder {
                     self.ground(b, false, out);
                 } else if (0x40..=0x7e).contains(&b) {
                     let params = &self.seq[..self.len];
-                    let k = if self.state == State::Csi { csi_key(params, b) } else { ss3_key(params, b) };
+                    let k = if self.state == State::Csi {
+                        csi_key(params, b)
+                    } else {
+                        ss3_key(params, b)
+                    };
                     if let Some(k) = k {
                         out.push(k);
                     }
@@ -167,7 +180,10 @@ impl Decoder {
                 }
                 self.cp = (self.cp << 6) | u32::from(b & 0x3f);
                 if need > 1 {
-                    self.state = State::Utf8 { need: need - 1, len };
+                    self.state = State::Utf8 {
+                        need: need - 1,
+                        len,
+                    };
                     return;
                 }
                 let min = match len {
@@ -227,27 +243,26 @@ fn arrow(b: u8) -> Option<Key> {
 /// `ESC [ A`, and the modifier form `ESC [ 1 ; 5 A`, are arrows; every
 /// other CSI sequence is dropped.
 fn csi_key(params: &[u8], fin: u8) -> Option<Key> {
-    let plain = params.is_empty()
-        || (params.len() > 2
-            && params.starts_with(b"1;")
-            && params[2..].iter().all(u8::is_ascii_digit));
-    if plain {
-        arrow(fin)
-    } else {
-        None
+    match params {
+        [] => arrow(fin),
+        [b'1', b';', digits @ ..] if !digits.is_empty() && all_digits(digits) => arrow(fin),
+        _ => None,
     }
 }
 
 /// `ESC O A`, the old modifier form `ESC O 5 A`, and keypad Enter
 /// `ESC O M` (a keypad left in application mode); the rest is dropped.
 fn ss3_key(params: &[u8], fin: u8) -> Option<Key> {
-    if !params.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
     match fin {
+        _ if !all_digits(params) => None,
         b'M' => Some(Key::Enter),
         _ => arrow(fin),
     }
+}
+
+/// True for no bytes at all, too.
+fn all_digits(bytes: &[u8]) -> bool {
+    bytes.iter().all(u8::is_ascii_digit)
 }
 
 #[cfg(test)]
@@ -264,7 +279,7 @@ mod tests {
         out
     }
 
-    use crate::testkit::{fuzz_cases, Rng};
+    use crate::testkit::{Rng, fuzz_cases};
     use Key::*;
 
     #[test]
@@ -304,7 +319,10 @@ mod tests {
     #[test]
     fn other_sequences_are_dropped() {
         // Delete, F1 (both forms), F5, Shift-Tab, a mouse report's start.
-        assert_eq!(keys(b"\x1b[3~x\x1bOPy\x1b[11~\x1b[15~\x1b[Zz"), [Char('x'), Char('y'), Char('z')]);
+        assert_eq!(
+            keys(b"\x1b[3~x\x1bOPy\x1b[11~\x1b[15~\x1b[Zz"),
+            [Char('x'), Char('y'), Char('z')]
+        );
         assert_eq!(keys(b"\x1b[2A"), []);
         // A control byte inside a sequence ends it; the byte counts afresh.
         assert_eq!(keys(b"\x1b[12\rk"), [Enter, Char('k')]);
@@ -316,13 +334,32 @@ mod tests {
     /// second `[` isn't the end of the sequence.
     #[test]
     fn the_linux_consoles_f1_to_f5_are_dropped() {
-        assert_eq!(keys(b"a\x1b[[Ab\x1b[[Bc\x1b[[Cd\x1b[[De\x1b[[Ef"), [Char('a'), Char('b'), Char('c'), Char('d'), Char('e'), Char('f')]);
+        assert_eq!(
+            keys(b"a\x1b[[Ab\x1b[[Bc\x1b[[Cd\x1b[[De\x1b[[Ef"),
+            [
+                Char('a'),
+                Char('b'),
+                Char('c'),
+                Char('d'),
+                Char('e'),
+                Char('f')
+            ]
+        );
         // Pressed twice, and next to an arrow, F6 and Esc.
-        assert_eq!(keys(b"\x1b[[A\x1b[[A\x1b[A\x1b[[B\x1b[17~\x1b[[C\x1b"), [Up, Esc]);
+        assert_eq!(
+            keys(b"\x1b[[A\x1b[[A\x1b[A\x1b[[B\x1b[17~\x1b[[C\x1b"),
+            [Up, Esc]
+        );
         // `ESC [ [` is a whole key on some consoles: it is dropped alone,
         // and the key after it is taken, whatever it is.
-        assert_eq!(keys(b"\x1b[[x\x1b[[1\x1b[[~A"), [Char('x'), Char('1'), Char('~'), Char('A')]);
-        assert_eq!(keys(b"\x1b[[\r\x1b[[\x7f\x1b[[ \x1b[[\xc3\xa9"), [Enter, Backspace, Space, Char('\u{e9}')]);
+        assert_eq!(
+            keys(b"\x1b[[x\x1b[[1\x1b[[~A"),
+            [Char('x'), Char('1'), Char('~'), Char('A')]
+        );
+        assert_eq!(
+            keys(b"\x1b[[\r\x1b[[\x7f\x1b[[ \x1b[[\xc3\xa9"),
+            [Enter, Backspace, Space, Char('\u{e9}')]
+        );
         assert_eq!(keys(b"\x1b[[\x1b[B\x1b[[\x1b[[Az\x1b[["), [Down, Char('z')]);
         // Nothing more within the timeout: the next `A` is typed.
         let mut d = Decoder::new();
@@ -351,7 +388,10 @@ mod tests {
 
     #[test]
     fn utf8_characters() {
-        assert_eq!(keys("é€😀a".as_bytes()), [Char('é'), Char('€'), Char('😀'), Char('a')]);
+        assert_eq!(
+            keys("é€😀a".as_bytes()),
+            [Char('é'), Char('€'), Char('😀'), Char('a')]
+        );
         // Overlong, surrogate, cut short, stray continuation, C1 control.
         assert_eq!(keys(b"\xc0\xaf\xe0\x80\xafx"), [Char('x')]);
         assert_eq!(keys(b"\xed\xa0\x80y"), [Char('y')]);
@@ -425,7 +465,10 @@ mod tests {
             let mut d = feed_split(&mut r, &bytes, true, &mut out);
             d.timeout(&mut out);
             assert!(!d.pending(), "case {case}: not at rest after a timeout");
-            assert!(out.iter().all(|k| !matches!(k, Char(c) if c.is_control())), "case {case}: a control Char");
+            assert!(
+                out.iter().all(|k| !matches!(k, Char(c) if c.is_control())),
+                "case {case}: a control Char"
+            );
             out.clear();
         }
     }
@@ -466,7 +509,19 @@ mod tests {
     fn random_keys_round_trip() {
         let mut r = Rng::new(0x0dd_ba11);
         const CHARS: &[char] = &['a', 'Z', '0', '~', '[', 'O', 'é', 'Ж', '€', '😀', 'ß'];
-        const NOISE: &[&[u8]] = &[b"\x1b[15~", b"\x1b[Z", b"\x1b[3~", b"\x1bOP", b"\x1b[[A", b"\x1b[[E", b"\x1b[[", b"\x1b[2;5A", b"\x00", b"\x03", b"\x1c"];
+        const NOISE: &[&[u8]] = &[
+            b"\x1b[15~",
+            b"\x1b[Z",
+            b"\x1b[3~",
+            b"\x1bOP",
+            b"\x1b[[A",
+            b"\x1b[[E",
+            b"\x1b[[",
+            b"\x1b[2;5A",
+            b"\x00",
+            b"\x03",
+            b"\x1c",
+        ];
         for case in 0..fuzz_cases(100_000) / 10 {
             let mut want = Vec::new();
             // (bytes, a timeout after them)
@@ -481,7 +536,10 @@ mod tests {
                 let (k, b): (Key, Vec<u8>) = match r.below(10) {
                     0 => {
                         let k = *r.pick(&[Up, Down, Right, Left]);
-                        let f = b"ABCD"[[Up, Down, Right, Left].iter().position(|&x| x == k).unwrap_or(0)];
+                        let f = b"ABCD"[[Up, Down, Right, Left]
+                            .iter()
+                            .position(|&x| x == k)
+                            .unwrap_or(0)];
                         let form = match r.below(4) {
                             0 => vec![0x1b, b'[', f],
                             1 => vec![0x1b, b'O', f],
@@ -491,7 +549,11 @@ mod tests {
                         (k, form)
                     }
                     1 => {
-                        let forms: &[&[u8]] = if last_cr { &[b"\r", b"\r\n"] } else { &[b"\r", b"\n", b"\r\n", b"\x1bOM"] };
+                        let forms: &[&[u8]] = if last_cr {
+                            &[b"\r", b"\r\n"]
+                        } else {
+                            &[b"\r", b"\n", b"\r\n", b"\x1bOM"]
+                        };
                         (Enter, r.pick(forms).to_vec())
                     }
                     2 => (Esc, vec![0x1b]),
@@ -511,7 +573,11 @@ mod tests {
             let mut got = Vec::new();
             let all: Vec<(u8, bool)> = parts
                 .iter()
-                .flat_map(|(b, t)| b.iter().enumerate().map(move |(i, &x)| (x, *t && i + 1 == b.len())))
+                .flat_map(|(b, t)| {
+                    b.iter()
+                        .enumerate()
+                        .map(move |(i, &x)| (x, *t && i + 1 == b.len()))
+                })
                 .collect();
             let mut i = 0;
             while i < all.len() {

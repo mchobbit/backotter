@@ -1911,6 +1911,7 @@ impl Here<'_> {
                 };
                 Some(spl.or_else(file).unwrap_or(0))
             }
+            Some(Family::FreeBsd) if self.sys.tree().is_some() => crate::other::tree::hostid(self.sys),
             Some(Family::FreeBsd) => {
                 let t = self.sys.run("sysctl", &["-n", "kern.hostid"])?;
                 t.trim().parse().ok()

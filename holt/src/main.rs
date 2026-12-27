@@ -7,7 +7,7 @@ use bko_holt::{eprint, eprintln, print, println};
 use std::io::Write;
 use std::process::ExitCode;
 
-const USAGE: &str = "Usage: bko-holt dump [--compact] [--sysroot DIR]
+const USAGE: &str = "Usage: bko-holt dump [--compact] [--sysroot DIR | --altroot DIR]
        bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit] ...
        bko-holt report-bug [--output FILE] [--stderr FILE]... [-- LOAD-ARGS...]
        bko-holt recovery-key-file OUT
@@ -64,7 +64,7 @@ const LICENSE: &str = include_str!("../LICENSE");
 
 const DUMP_USAGE: &str =
     "Usage: bko-holt dump [--compact] [--only-disk DISK]... [--exclude-disk DISK]...
-                     [--sysroot DIR | --disk DEV...]
+                     [--sysroot DIR | --altroot DIR | --disk DEV...]
                      [--keep-luks-header DEV]... [--luks-header-dir DIR]
                      [--keyboard-desktop]
 
@@ -102,6 +102,12 @@ records and says so under \"warnings\".
   --sysroot DIR   describe the tree under DIR (its own sys/, proc/, dev/,
                   etc/, run/ and boot/) instead of this system, running no
                   commands; for tests
+  --altroot DIR   describe the installed system whose own file systems are
+                  mounted at DIR (/mnt/bko-src), read-only, as a dump run on
+                  that system itself would, its ZFS pools imported with -R
+                  DIR; run from a rescue stick, which is left out.  An fstab
+                  line whose device can't be told for sure from here is
+                  refused by name.  FreeBSD only
   --keep-luks-header DEV
                   save the LUKS2 header on DEV (vda5) byte for byte, for load
                   to write back instead of making a new one (its volume key,
@@ -158,6 +164,7 @@ const DUMP_VALUE_FLAGS: &[&str] = &[
     "--keep-luks-header",
     "--luks-header-dir",
     "--sysroot",
+    "--altroot",
 ];
 
 fn main() -> ExitCode {
@@ -381,6 +388,7 @@ fn dump(args: &[String]) -> ExitCode {
     bko_holt::sys::no_core_dumps();
     let mut compact = false;
     let mut sysroot: Option<String> = None;
+    let mut altroot: Option<String> = None;
     let mut disks: Vec<String> = Vec::new();
     let mut only: Vec<String> = Vec::new();
     let mut exclude: Vec<String> = Vec::new();
@@ -422,6 +430,13 @@ fn dump(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
+            "--altroot" => match args.next() {
+                Some(d) => altroot = Some(d.clone()),
+                None => {
+                    eprintln!("bko-holt dump: --altroot needs a directory\n\n{DUMP_USAGE}");
+                    return ExitCode::from(2);
+                }
+            },
             "--sysroot" => match args.next() {
                 Some(d) => sysroot = Some(d.clone()),
                 None => {
@@ -443,6 +458,7 @@ fn dump(args: &[String]) -> ExitCode {
         no_sizes: false,
         compact,
         sysroot,
+        altroot,
         disks,
         only,
         exclude,

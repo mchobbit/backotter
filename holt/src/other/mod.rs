@@ -21,6 +21,7 @@ pub mod labelled;
 pub mod load;
 pub mod offline;
 pub mod softraid;
+pub mod tree;
 
 use crate::bytes::{ByteSource, FileSource, OffsetSource};
 use crate::json::{Obj, Value};
@@ -242,15 +243,21 @@ pub fn colon_pairs(text: &str) -> Vec<(String, String)> {
 pub fn os_json(sys: &Sys, fam: Family, os: Option<&crate::osrel::OsRelease>) -> Value {
     let g = |k: &str| os.and_then(|o| o.get(k)).map(str::to_string);
     let uname = |a: &str| sys.run("uname", &[a]).map(|s| s.trim().to_string());
+    let arch = || Some(std::env::consts::ARCH.to_string());
+    let ([name, release, version], arch) = if sys.tree().is_some() {
+        (tree::uname(sys), tree::arch(sys))
+    } else {
+        ([uname("-s"), uname("-r"), uname("-v")], arch())
+    };
     Obj::new()
         .set("family", fam.name())
         .set("id", g("ID"))
         .set("version_id", g("VERSION_ID"))
         .set("pretty_name", g("PRETTY_NAME"))
-        .set("kernel_name", uname("-s"))
-        .set("kernel_release", uname("-r"))
-        .set("kernel_version", uname("-v"))
-        .set("architecture", std::env::consts::ARCH)
+        .set("kernel_name", name)
+        .set("kernel_release", release)
+        .set("kernel_version", version)
+        .set("architecture", arch)
         .build()
 }
 
@@ -315,6 +322,9 @@ pub fn diskinfo(sys: &Sys, args: &[&str], name: &str) -> Option<String> {
 /// `swapctl -l`, asked twice; None without an answer.  FreeBSD's says "no
 /// swap" with its header alone; others may fail to say it.
 pub fn swapctl(fam: Family, sys: &Sys) -> Option<String> {
+    if sys.tree().is_some() {
+        return Some(tree::swapctl(sys));
+    }
     if fam == Family::FreeBsd {
         return sys.ask("swapctl", &["-l"]);
     }
@@ -807,10 +817,15 @@ pub fn found_json(f: &Found, mounted_at: Vec<String>, extra: Obj) -> Value {
 /// `only` (--only-disk) leaves out every whole disk not in it; FreeBSD's
 /// only (`crate::dump_with` refuses it elsewhere).
 pub fn dump(sys: &Sys, fam: Family, generated: &str, only: &[String]) -> Result<Value, String> {
-    let os = os_release(sys);
+    let os = if sys.tree().is_some() {
+        tree::check_mounted(sys)?;
+        Some(tree::os_release(sys)?)
+    } else {
+        os_release(sys)
+    };
     crate::osrel::check_supported(os.as_ref())?;
     let report = match fam {
-        Family::FreeBsd => Ok(freebsd::report_only(sys, fam, os.as_ref(), generated, only)),
+        Family::FreeBsd => freebsd::try_report(sys, fam, os.as_ref(), generated, only),
         Family::NetBsd | Family::OpenBsd => Ok(labelled::report(sys, fam, os.as_ref(), generated)),
         Family::DragonFly => Ok(dfly::report(sys, fam, os.as_ref(), generated)),
         Family::Haiku => Ok(haiku::report(sys, fam, os.as_ref(), generated)),

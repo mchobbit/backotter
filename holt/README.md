@@ -101,6 +101,16 @@ Haiku; Redox and Sculpt OS from Linux):
   replaying, a LUKS volume only a TPM2, FIDO2 or clevis token opens, an
   array that needs `--force`, or an fstab, crypttab or mdadm.conf that can't
   be read stops it.  Root and Linux only.
+- `bko-holt dump --altroot DIR` (FreeBSD, HardenedBSD and GhostBSD only;
+  `src/other/tree.rs`; docs/design/freebsd-stick-backup.md, section 4)
+  describes the installed system whose file systems a rescue stick mounted
+  read-only under DIR (its ZFS pools imported with `-o readonly=on -R DIR`),
+  as a dump run on that system itself would: the stick's tools run outside,
+  files are read under DIR, DIR is taken off the mount points, and the
+  stick's own disk is left out.  An fstab line whose device can't be told
+  for sure (disk names change with what is plugged in), a ZFS dataset that
+  the system mounts at its start and that isn't mounted under DIR, and GELI
+  are refused by name.
 - `bko-holt zfs-mount [-r] DATASET DIR` (illumos only; `src/load/zfsmount.rs`)
   mounts a ZFS dataset at DIR whatever its mountpoint says, which illumos'
   own `mount -F zfs` does for legacy ones only, and changes no property:

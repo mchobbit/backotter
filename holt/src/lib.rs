@@ -250,6 +250,9 @@ pub struct DumpRequest {
     pub compact: bool,
     /// --sysroot DIR: the tree under DIR instead of this system.
     pub sysroot: Option<String>,
+    /// --altroot DIR: the installed system mounted at DIR instead, described
+    /// from outside it (`other::tree`; FreeBSD only).
+    pub altroot: Option<String>,
     /// --disk DEV...: the system on these disks instead (`other::offline`).
     pub disks: Vec<String>,
     /// --only-disk DISK...: as given (`choose_disks` resolves them).
@@ -345,8 +348,15 @@ pub fn dump_layout_warned(
             false,
         ));
     }
-    let sys = match &req.sysroot {
-        Some(d) => {
+    if req.altroot.is_some() && (req.sysroot.is_some() || !req.disks.is_empty()) {
+        let why = "--altroot doesn't go with --sysroot or --disk";
+        return Err(DumpError::new(2, why, true, false));
+    }
+    let sys = match (&req.altroot, &req.sysroot) {
+        (Some(d), _) => {
+            other::tree::host(d).map_err(|(code, e)| DumpError::new(code, e, false, false))?
+        }
+        (None, Some(d)) => {
             if !std::path::Path::new(d).is_dir() {
                 return Err(DumpError::new(
                     2,
@@ -360,7 +370,7 @@ pub fn dump_layout_warned(
         // Chrooted into a system `bko-holt source open` mounted (the
         // stick's dump), the dump reads from the disks what the stick's own
         // boot would show; on the running system this is None.
-        None => {
+        (None, None) => {
             let source = source::chrooted_source();
             if source.is_some() {
                 if let Err(e) = source::enter_source_view() {
@@ -460,6 +470,20 @@ mod dump_layout_tests {
             e,
             DumpError::new(2, "--keyboard-desktop doesn't go with --disk", true, false)
         );
+    }
+
+    #[test]
+    fn altroot_goes_alone() {
+        for (sysroot, disks) in [(Some("/x".to_string()), vec![]), (None, vec!["vdb".to_string()])] {
+            let e = err(&DumpRequest {
+                altroot: Some("/mnt/bko-src".into()),
+                sysroot,
+                disks,
+                ..DumpRequest::default()
+            });
+            let why = "--altroot doesn't go with --sysroot or --disk";
+            assert_eq!(e, DumpError::new(2, why, true, false));
+        }
     }
 
     #[test]

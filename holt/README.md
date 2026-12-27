@@ -280,7 +280,15 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   NetBSD 11, AlpineBSD 1 and OpenBSD 8 (`labelled.rs`), DragonFly 6
   (`dfly.rs`), OmniOS and OpenIndiana Hipster (illumos, `illumos.rs`;
   OpenIndiana has no os-release, so its `/etc/release` stands in) and Haiku
-  (`haiku.rs`): built for and run on each system itself;
+  (`haiku.rs`): built for and run on each system itself.  FreeBSD 14 and
+  later call an NVMe disk `nda0`, and an fstab from FreeBSD 13 may still
+  have `/dev/nvd0p2`, which `/dev` has as a link to `nda0p2`: the dump gives
+  such a line the partition the link leads to, and the restored fstab keeps
+  the name it had.  For an older dump, which gives those lines no device,
+  `load` takes `nda0p2` for `/dev/nvd0p2` only when the dump shows that the
+  kernel had such a name mounted, that `nda0p2` is on its disks and that
+  `nvd0p2` isn't; else the line stays without a device, as before.  (Also
+  `sdda0` and `mmcsd0`; MidnightBSD's kernel calls the disk itself `nvd0`);
 - Redox and Sculpt OS (`offline.rs`), which can't run it: `dump --disk DEV`
   reads them off their disks from Linux, and `load` rebuilds them from Linux.
   Their images boot with BIOS and with UEFI (Secure Boot off): the dump lists

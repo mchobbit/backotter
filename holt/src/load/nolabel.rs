@@ -32,9 +32,11 @@
 //! A run of the stage again goes by the first one's list, for the tree has that
 //! one's new files by then, and setfiles's labels: the list stays where `back`
 //! wasn't reached or gave a warning, and goes on as `RUN_DIR/no-label.done`
-//! once all is done. Whose it is says `kept.for` (load/kept.rs), and a restore
-//! stage's new tree has no use for it; without that mark the stage's commands
-//! are run by hand, nothing says it, and the list is made again.
+//! once all is done. None of that one's paths had a label then, so one that has
+//! one now was given it by somebody since, and keeps it. Whose it is says
+//! `kept.for` (load/kept.rs), and a restore stage's new tree has no use for it;
+//! without that mark the stage's commands are run by hand, nothing says it, and
+//! the list is made again.
 //!
 //! That list may be gone too: after a restore stage run again, which leaves in
 //! the tree what the backup hasn't got, or a rescue system started again. So
@@ -124,9 +126,17 @@ fn made_there(p: &Path) -> bool {
     let Ok(m) = std::fs::symlink_metadata(p) else {
         return false;
     };
-    let most = if m.is_file() { SLOW } else { COARSE };
-    !m.is_symlink()
-        && born(p).is_some_and(|b| (-COARSE..=most).contains(&m.mtime().saturating_sub(b.0)))
+    !m.is_symlink() && born(p).is_some_and(|b| made(b.0, m.mtime(), m.ctime(), m.is_file()))
+}
+
+/// `made_there` by the seconds of the birth, the mtime and the ctime.  A write
+/// sets the last two from one clock.  So a file whose mtime is after its ctime
+/// was restored, by a rescue system whose clock is behind the source's (not
+/// asked within `COARSE` of the birth).
+fn made(born: i64, mtime: i64, ctime: i64, file: bool) -> bool {
+    let after = mtime.saturating_sub(born);
+    (-COARSE..=COARSE).contains(&after)
+        || file && (COARSE..=SLOW).contains(&after) && mtime <= ctime
 }
 
 /// A path of the tree.
@@ -139,9 +149,10 @@ struct Found {
 
 /// AT, NAME in the list, and all below it, through its directories but no
 /// symbolic link, into OUT, with whether it has the attribute ATTR; what can't
-/// be read into WARNED.  Not what is on a file system that keeps none.  (Into
-/// other mounts, though: where setfiles leaves them out, what is listed there
-/// has nothing to take off.)
+/// be read into WARNED.  It goes into other mounts too: where setfiles leaves
+/// them out, what is listed there has nothing to take off.  But it stops at a
+/// file system that keeps no attributes (an ESP), and so leaves out whatever
+/// is mounted below that, also what would keep them.
 fn walk(at: &Path, name: &Path, attr: &str, out: &mut Vec<Found>, warned: &mut Vec<String>) {
     let is_dir = match std::fs::symlink_metadata(at) {
         Ok(m) => m.is_dir(),
@@ -233,13 +244,53 @@ pub(crate) fn is_empty_list(b: &[u8]) -> bool {
     parse_list(b).is_some_and(|l| l.is_empty())
 }
 
-/// LIST's paths, by an earlier run of this stage, one that was through too;
-/// None without a whole one, which is said where a part of one is there.
-fn earlier(list: &Path, warned: &mut Vec<String>) -> Result<Option<BTreeSet<PathBuf>>, String> {
-    let fails = |e: &io::Error| format!("{}: {e}", list.display());
-    let was = done_path(list);
-    if !list.exists() && std::fs::read(&was).is_ok_and(|b| parse_list(&b).is_some()) {
-        std::fs::rename(&was, list).map_err(|e| fails(&e))?;
+/// PATHS as LIST, whole under its name or not there; a .done one goes.
+fn write_list(list: &Path, paths: &BTreeSet<PathBuf>) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let part = list.with_extension("new");
+    let write = || {
+        let _ = std::fs::remove_file(&part);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&part)?;
+        f.write_all(&list_bytes(paths))?;
+        std::fs::rename(&part, list)?;
+        match std::fs::remove_file(done_path(list)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    };
+    write().map_err(|e| format!("{}: {e}", list.display()))
+}
+
+/// The paths by an earlier run of this stage: LIST's, all of them, of one that
+/// stopped; or of one that was through (.done), without those that have a
+/// label now.  None had one when it ended, so somebody else gave it (a
+/// relabelling, a start of the restored system), and it stays.  None without a
+/// whole list, which is said where a part of one is there.
+fn earlier(
+    list: &Path,
+    target: &str,
+    dirs: &[&str],
+    attr: &str,
+    warned: &mut Vec<String>,
+) -> Result<Option<BTreeSet<PathBuf>>, String> {
+    let was = std::fs::read(done_path(list)).ok();
+    if let Some(mut l) = was.filter(|_| !list.exists()).and_then(|b| parse_list(&b)) {
+        if !l.is_empty() {
+            let found = paths(target, dirs, attr, warned).unwrap_or_else(|e| {
+                warned.push(e);
+                Vec::new()
+            });
+            for f in found.iter().filter(|f| f.label) {
+                l.remove(&f.name);
+            }
+        }
+        write_list(list, &l)?;
+        return Ok(Some(l));
     }
     let why = match std::fs::read(list) {
         Ok(b) => match parse_list(&b) {
@@ -265,12 +316,10 @@ fn keep(
     dirs: &[&str],
     attr: &str,
 ) -> Result<(String, Vec<String>), String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let mut warned = Vec::new();
     let all = dirs.join(" and ");
     if owner.exists() {
-        if let Some(l) = earlier(list, &mut warned)? {
+        if let Some(l) = earlier(list, target, dirs, attr, &mut warned)? {
             let said = format!(
                 "{} paths of {all} had no SELinux label, by an earlier run's list",
                 l.len()
@@ -292,23 +341,7 @@ fn keep(
         .filter(|f| !f.label && !made_there(&f.at))
         .map(|f| f.name)
         .collect();
-    // Whole under its name, or not there.
-    let part = list.with_extension("new");
-    let write = || {
-        let _ = std::fs::remove_file(&part);
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&part)?;
-        f.write_all(&list_bytes(&none))?;
-        std::fs::rename(&part, list)?;
-        match std::fs::remove_file(done_path(list)) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        }
-    };
-    write().map_err(|e| format!("{}: {e}", list.display()))?;
+    write_list(list, &none)?;
     Ok((
         format!("{} paths of {all} have no SELinux label", none.len()),
         warned,
@@ -812,8 +845,7 @@ for d, ds, fs in os.walk(top):\n        for n in ds + fs: label(os.path.join(d, 
 
     /// A labelled /boot gets the policy's labels, where the source's are
     /// stale (Tumbleweed's new kernel) and where the stage made a file again;
-    /// so too after a run that stopped and whose list is gone, with an
-    /// initramfs that took a minute to write.
+    /// so too after a run that stopped and whose list is gone.
     #[test]
     fn a_labelled_boot_gets_the_policys_labels() {
         let files = [VMLINUZ, INITRAMFS, GRUB[0], GRUB[1]];
@@ -828,7 +860,6 @@ for d, ds, fs in os.walk(top):\n        for n in ds + fs: label(os.path.join(d, 
                     crate::skip::skip("no birth times here");
                     return;
                 }
-                set_mtime(&b.t.join(INITRAMFS), 60);
             }
             assert!(b.keep().starts_with("0 paths"), "{again}");
             boot_writers(&b);
@@ -836,6 +867,71 @@ for d, ds, fs in os.walk(top):\n        for n in ds + fs: label(os.path.join(d, 
             assert_eq!(b.back(), 0);
             assert_eq!(b.labels(&all), ["policy"; 6], "{again}");
         }
+    }
+
+    /// A boot stage run once more after one that was through: a label that
+    /// somebody gave since stays, on a file, a directory and one the stage
+    /// makes again.  With the list of one that stopped, setfiles gave them,
+    /// and they go.
+    #[test]
+    fn a_label_given_after_the_stage_stays() {
+        let files = [VMLINUZ, INITRAMFS, GRUB[0]];
+        let given = [VMLINUZ, INITRAMFS, "boot/grub2"];
+        for through in [true, false] {
+            let Some(b) = Bed::new("no-label-since", &files, &["boot"]) else {
+                return;
+            };
+            std::fs::write(&b.owner, "").unwrap();
+            assert!(b.keep().starts_with("4 paths"));
+            boot_writers(&b);
+            b.setfiles();
+            if through {
+                assert_eq!(b.back(), 4);
+                for f in given {
+                    Real.set_xattr(&b.t.join(f), ATTR, b"since").unwrap();
+                }
+            }
+            let n = if through { 1 } else { 4 };
+            assert!(b.keep().starts_with(&format!("{n} paths")), "{through}");
+            assert!(!done_path(&b.list).exists());
+            boot_writers(&b);
+            b.setfiles();
+            assert_eq!(b.back(), n);
+            let want = if through { "policy" } else { "none" };
+            assert_eq!(b.labels(&given), [want; 3], "{through}");
+            assert_eq!(b.label(GRUB[0]), "none", "{through}");
+        }
+    }
+
+    /// Made in the tree, by the times: at once, or a file that took a while
+    /// to write.  Not one restored, its mtime from before, long after, or,
+    /// with the rescue system's clock behind, after its own ctime.
+    #[test]
+    fn made_there_goes_by_the_times() {
+        for (mtime, ctime, file, want) in [
+            (1000, 1000, true, true),
+            (1002, 1000, false, true),
+            (1060, 1061, true, true),
+            (1060, 1060, true, true),
+            (1060, 1061, false, false),
+            (1060, 1001, true, false),
+            (1601, 2000, true, false),
+            (900, 1001, true, false),
+        ] {
+            assert_eq!(
+                made(1000, mtime, ctime, file),
+                want,
+                "{mtime} {ctime} {file}"
+            );
+        }
+        let Some(b) = Bed::new("no-label-clock", &[VMLINUZ], &["boot"]) else {
+            return;
+        };
+        set_mtime(&b.t.join(VMLINUZ), 60);
+        assert!(
+            b.keep().starts_with("1 paths"),
+            "restored, the clock behind"
+        );
     }
 
     /// Links in and at /etc/kernel aren't followed; one above it is, as in the

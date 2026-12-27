@@ -404,8 +404,11 @@ fn none_unlabelled(sys: &Sys) -> bool {
 /// The groups that have a file there.  Slackware's copy under its .new name
 /// is none: mkinitrd hasn't run yet, or all of it is back.  Nor is
 /// health-checker's: its file isn't changed yet.  Nor is no-label's, nor its
-/// list without a path, which has nothing to put back, nor its .done: all is
-/// back.
+/// list without a path, which has nothing to put back.  Nor is its .done: the
+/// labels are off again.  Its loss is unsaid, and has a price: after A's boot
+/// stage, then B's (which discards it), A's once more has no list, takes the
+/// files that its first one made again for made in the tree, and leaves them
+/// the policy's label, though the source's had none.
 fn there(sys: &Sys) -> Vec<&'static str> {
     let is = |k: &String| {
         std::fs::symlink_metadata(sys.p(k)).is_ok()

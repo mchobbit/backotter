@@ -1073,9 +1073,10 @@ efivarfs bound in):
    nor of an ESP); `no-label back`, right after setfiles, takes theirs off
    again. What is made anew where the source had nothing keeps the policy's
    label. A boot stage run again, after one that stopped or one that ended
-   (`no-label.done`), goes by the first one's list. With that gone, a path
-   that was last written as it was made isn't listed, for an archiver gives
-   it the source's mtime (`made_there`).
+   (`no-label.done`), goes by the first one's list; what was given a label
+   after one that ended keeps it. With that gone, a path that was last
+   written as it was made isn't listed, for an archiver gives it the
+   source's mtime (`made_there`).
 
 On ABRoot (Vanilla OS 3, `boot.abroot`: docs/design/vanillaos.md) the
 stage runs none of 1 to 4 and no chroot.  The master grub.cfg on /boot,
